@@ -12,7 +12,7 @@ def _has_cuda_ddp_gradients(leaves):
         if (state is not None and state.sync_enabled
                 and getattr(state, "process_group", None) is None
                 and not getattr(state, "find_unused_parameters", False)
-                and leaf.device.type == 'cuda'):
+                and leaf.device.type in ('cuda', 'npu')):
             return True
     return False
 
@@ -25,9 +25,14 @@ def _ddp_backward_bucket_scope(leaves, create_graph):
     owner = import_module(__package__)
     jt = owner.jt
     nccl = getattr(jt.compile_extern, 'nccl', None)
+    hccl = jt.compile_extern.get_library("hccl") if hasattr(jt.compile_extern, "get_library") else None
+    has_bucket_comm = (
+        callable(getattr(nccl, 'nccl_all_reduce_buckets', None))
+        or callable(getattr(hccl, 'hccl_ddp_all_reduce_buckets', None))
+    )
     if (create_graph or not jt.flags.lazy_execution or jt.flags.keep_graph
             or step_capture.tracing()
-            or not callable(getattr(nccl, 'nccl_all_reduce_buckets', None))
+            or not has_bucket_comm
             or owner._collectives._world_size() <= 1
             or not _has_cuda_ddp_gradients(leaves)):
         yield
@@ -214,47 +219,23 @@ def _ddp_all_reduce_grads(leaves):
 
 
 def _ddp_all_reduce_hccl_bucketed(owner, pending, hccl_ops, world_size,
-                                  bucket_bytes=128 << 20, max_bucket_tensors=256):
-    """Pack same-dtype ACL gradients into contiguous HCCL buckets before all-reduce.
+                                  bucket_bytes=None, max_bucket_tensors=256):
+    """Pack same-dtype ACL gradients into backward-ordered HCCL buckets and overlap.
 
-    ``pending`` is already sorted by ``_jittor_ddp_order`` (identical on every
-    rank). Grouping by first-seen dtype with deterministic byte and tensor-count
-    caps guarantees rank-identical bucket schedules while turning hundreds of
-    serial ``hccl_all_reduce`` + ``cast/div`` ops into a handful of bulk
-    collectives and one scalar multiply per bucket. Uses raw ``jt.core.ops``
-    primitives inside ``no_grad`` so packing/unpacking never enters Torch
-    wrapper-subclass ``__torch_function__`` dispatch.
+    On the first non-captured step of a DDP instance, inspects the lazy backward
+    graph via ``_gradient_producer_orders`` before any sync and broadcasts rank
+    0's parameter order via ``hccl_broadcast`` so every rank builds the exact
+    same backward-ready bucket schedule. Subsequent steps materialize and launch
+    each bucket as its backward producers complete, overlapping ``HcclAllReduce``,
+    in-place averaging, and unpack on ``comm_stream`` with the remaining backward
+    compute on ``aclstream``.
     """
     from jittor._core.dtypes import dtype_name as _dtype_name
     from jittor._core.var import device_scope_like
+    from jittor._runtime import step_capture
     jt = owner.jt
     collectives = owner._collectives
     with jt.no_grad():
-        raw_ops = collectives._raw_collective_ops(jt)
-        var_cls = raw_ops[1]
-        mapped_concat = raw_ops[6]
-        broadcast_op = raw_ops[7]
-        binary_op = raw_ops[8]
-        eff_max_tensors = max_bucket_tensors if mapped_concat is not None else min(max_bucket_tensors, 64)
-        buckets, open_by_dtype = [], {}
-        for _order, grad, _state in pending:
-            count = int(grad.numel())
-            if count == 0:
-                continue
-            key = str(grad.dtype)
-            size = int(grad.nbytes)
-            bucket = open_by_dtype.get(key)
-            if (bucket is None
-                    or (bucket[1] > 0 and bucket[1] + size > bucket_bytes)
-                    or len(bucket[0]) >= eff_max_tensors):
-                bucket = [[], 0]
-                open_by_dtype[key] = bucket
-                buckets.append(bucket[0])
-            bucket[0].append((grad, count))
-            bucket[1] += size
-        if not buckets:
-            return
-        inv_world = 1.0 / float(world_size)
         groups = {getattr(s, "process_group", None) for _, _, s in pending}
         resolved_group_id = None
         if groups == {None}:
@@ -265,6 +246,103 @@ def _ddp_all_reduce_hccl_bucketed(owner, pending, hccl_ops, world_size,
                     and isinstance(getattr(pg, "_backend_handle", None), int)
                     and pg._backend_handle >= 0):
                 resolved_group_id = int(pg._backend_handle)
+
+        state = pending[0][2]
+        same_state = state is not None and all(item[2] is state for item in pending)
+        capturing = bool(step_capture.active() or getattr(jt.flags, "keep_graph", 0))
+
+        # Discover a rank-agreed backward-production order once during warmup.
+        if (same_state and not capturing and resolved_group_id is not None
+                and not hasattr(state, "hccl_bucket_param_order")
+                and len(pending) > 1
+                and callable(getattr(hccl_ops, "hccl_broadcast", None))
+                and callable(getattr(jt.core, "_gradient_producer_orders", None))):
+            estimates = jt.core._gradient_producer_orders([g for _, g, _ in pending])
+            # Only cache when the backward graph actually has pending producers;
+            # if already flushed (all equal), keep reverse registration order as
+            # a deterministic backward approximation on rank 0.
+            if len(set(estimates)) > 1:
+                ranked = sorted(range(len(pending)), key=lambda i: (estimates[i], i))
+            else:
+                ranked = list(range(len(pending) - 1, -1, -1))
+            local_order = [int(pending[i][0]) for i in ranked]
+            with device_scope_like(pending[0][1]):
+                order_var = jt.array(local_order, dtype="int64").stop_grad()
+                agreed = hccl_ops.hccl_broadcast(order_var, 0, resolved_group_id).numpy().reshape(-1)
+            expected_orders = {int(o) for o, _, _ in pending}
+            agreed_tuple = tuple(int(o) for o in agreed)
+            if len(agreed_tuple) == len(pending) and set(agreed_tuple) == expected_orders:
+                state.hccl_bucket_param_order = agreed_tuple
+
+        ordered_pending = pending
+        if same_state:
+            cached_order = getattr(state, "hccl_bucket_param_order", None)
+            if cached_order is not None and len(cached_order) == len(pending):
+                by_order = {int(item[0]): item for item in pending}
+                if all(o in by_order for o in cached_order):
+                    ordered_pending = [by_order[o] for o in cached_order]
+
+        if bucket_bytes is None:
+            bucket_bytes = int(getattr(state, "bucket_cap_bytes", 25 * 1024 * 1024)) if same_state else (25 << 20)
+        bucket_bytes = max(bucket_bytes, 1 << 20)
+        total_bytes = sum(int(g.nbytes) for _, g, _ in ordered_pending if int(g.numel()) > 0)
+        if same_state and getattr(state, "first_bucket_bytes", None) is not None:
+            first_limit = min(bucket_bytes, int(state.first_bucket_bytes))
+        elif total_bytes >= (32 << 20):
+            first_limit = min(bucket_bytes, 2 << 20)
+        else:
+            first_limit = bucket_bytes
+
+        raw_ops = collectives._raw_collective_ops(jt)
+        var_cls = raw_ops[1]
+        mapped_concat = raw_ops[6]
+        broadcast_op = raw_ops[7]
+        binary_op = raw_ops[8]
+        eff_max_tensors = max_bucket_tensors if mapped_concat is not None else min(max_bucket_tensors, 64)
+
+        # Build buckets sequentially in backward-ready order (splitting on dtype
+        # change) so bucket 0 always contains the earliest-ready gradients.
+        buckets = []
+        cur_items, cur_dtype, cur_size = [], None, 0
+        limit = first_limit
+        for _order, grad, _state in ordered_pending:
+            count = int(grad.numel())
+            if count == 0:
+                continue
+            key = str(grad.dtype)
+            size = int(grad.nbytes)
+            if cur_items and (
+                    key != cur_dtype
+                    or (cur_size + size > limit and (limit == bucket_bytes or cur_size * 2 >= limit))
+                    or len(cur_items) >= eff_max_tensors):
+                buckets.append(cur_items)
+                cur_items, cur_dtype, cur_size = [], None, 0
+                limit = min(bucket_bytes, 4 * limit)
+            if size >= bucket_bytes:
+                if cur_items and cur_dtype == key and cur_size < (bucket_bytes // 2) and len(cur_items) < eff_max_tensors:
+                    cur_items.append((grad, count))
+                    buckets.append(cur_items)
+                    cur_items, cur_dtype, cur_size = [], None, 0
+                else:
+                    if cur_items:
+                        buckets.append(cur_items)
+                        cur_items, cur_dtype, cur_size = [], None, 0
+                    buckets.append([(grad, count)])
+                limit = bucket_bytes
+                continue
+            if cur_dtype is None:
+                cur_dtype = key
+            cur_items.append((grad, count))
+            cur_size += size
+            if cur_size >= limit or len(cur_items) >= eff_max_tensors:
+                buckets.append(cur_items)
+                cur_items, cur_dtype, cur_size = [], None, 0
+                limit = min(bucket_bytes, 4 * limit)
+        if cur_items:
+            buckets.append(cur_items)
+        if not buckets:
+            return
+        inv_world = 1.0 / float(world_size)
         if resolved_group_id is not None and not getattr(jt.flags, "keep_graph", 0):
             hccl_lib = jt.compile_extern.get_library("hccl")
             fast_ddp = getattr(hccl_lib, "hccl_ddp_all_reduce_buckets", None) if hccl_lib is not None else None

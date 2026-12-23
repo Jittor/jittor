@@ -1,0 +1,284 @@
+"""Regression tests for HCCL DDP bucketed backward-allreduce overlap.
+
+Covers:
+1. Static contract check (runs on CPU-only hosts as well): verifies that
+   `hccl_wrapper.cc` performs per-bucket incremental `sync(..., false, false)`
+   (weak_sync=false), triple-buffers flat slots (`kNumSlots = 3`), and
+   preserves the `JT_HCCL_COLLECTIVE_SYNC=full` serialization path.
+2. Real 2-NPU hardware parity test (runs via `jittor.distributed.launch
+   --backend hccl -n 2` when >=2 Ascend NPUs are visible; skips cleanly on
+   CPU-only or single-NPU hosts): verifies multi-bucket FP32 and BF16 DDP
+   training under BOTH `JT_HCCL_COLLECTIVE_SYNC=stream-order` and `full`
+   against an independent single-NPU exact gradient-average oracle subprocess
+   (zero shared HCCL/process state), checks backward-order discovery, enforces
+   `backend_fallback="error"`, and performs clean symmetric shutdown.
+"""
+
+from pathlib import Path
+import json
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import textwrap
+
+import numpy as np
+import pytest
+import jittor as jt
+
+
+_ROOT = Path(__file__).resolve().parents[4]
+_HCCL_WRAPPER = _ROOT / "backends" / "comm" / "hccl" / "src" / "hccl_wrapper.cc"
+
+
+def test_hccl_ddp_overlap_static_invariants():
+    src = _HCCL_WRAPPER.read_text()
+    assert "kNumSlots = 3" in src
+    assert "sync(pb.unfinished_holders, /*device_sync=*/false, /*weak_sync=*/false)" in src
+    assert "hccl_collective_full_sync()" in src
+
+
+def _visible_ascend_devices():
+    if not getattr(jt.compiler, "has_acl", False):
+        return []
+    vis = os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "").strip()
+    if vis:
+        return [d.strip() for d in vis.split(",") if d.strip()]
+    try:
+        out = subprocess.check_output(["npu-smi", "info", "-l"], text=True, timeout=10)
+        ids = []
+        for line in out.splitlines():
+            if "NPU ID" in line and ":" in line:
+                ids.append(line.split(":", 1)[1].strip())
+        return ids
+    except Exception:
+        return []
+
+
+def _run_subprocess_clean(cmd, env, timeout=120):
+    proc = subprocess.Popen(
+        cmd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+        return proc.returncode, stdout, stderr
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        stdout, stderr = proc.communicate()
+        raise AssertionError(
+            f"Command timed out after {timeout}s: {' '.join(cmd)}\n"
+            f"stdout={stdout[-1000:]}\nstderr={stderr[-1000:]}"
+        )
+
+
+_COMMON_HEADER = textwrap.dedent(r"""
+import json, os, sys
+import numpy as np
+import jittor as jt
+jt.flags.use_cuda = 1
+if hasattr(jt.flags, "acl_allow_hf32"):
+    jt.flags.acl_allow_hf32 = 0
+import torch
+import torch.nn as nn
+
+dtype_name = sys.argv[1]
+out_prefix = sys.argv[2]
+torch_dtype = torch.float32 if dtype_name == "float32" else torch.bfloat16
+
+def build_model():
+    torch.manual_seed(1234)
+    # 6-layer MLP (>21 MB FP32 / >10.5 MB BF16) with bucket_cap_mb=8 forces
+    # multiple progressive buckets in reverse-layer backward order.
+    return nn.Sequential(
+        nn.Linear(1024, 1024), nn.GELU(),
+        nn.Linear(1024, 1024), nn.GELU(),
+        nn.Linear(1024, 1024), nn.GELU(),
+        nn.Linear(1024, 1024), nn.GELU(),
+        nn.Linear(1024, 1024), nn.GELU(),
+        nn.Linear(1024, 256),
+    ).to(device="cuda", dtype=torch_dtype)
+
+rng0 = np.random.default_rng(100)
+rng1 = np.random.default_rng(200)
+steps_x = [
+    (rng0.standard_normal((16, 1024)).astype(np.float32),
+     rng1.standard_normal((16, 1024)).astype(np.float32))
+    for _ in range(4)
+]
+steps_t = [
+    (rng0.standard_normal((16, 256)).astype(np.float32),
+     rng1.standard_normal((16, 256)).astype(np.float32))
+    for _ in range(4)
+]
+""")
+
+
+_ORACLE_SCRIPT = _COMMON_HEADER + textwrap.dedent(r"""
+with jt.flag_scope(use_cuda=1, backend_fallback="error"):
+    ref = build_model()
+    ref_opt = torch.optim.SGD(ref.parameters(), lr=0.05)
+    ref_losses = []
+    for step in range(4):
+        x0 = torch.from_numpy(steps_x[step][0]).to(device="cuda", dtype=torch_dtype)
+        t0 = torch.from_numpy(steps_t[step][0]).to(device="cuda", dtype=torch_dtype)
+        ref_opt.zero_grad()
+        y0 = ref(x0)
+        l0 = ((y0 - t0) ** 2).mean()
+        (0.5 * l0).backward()
+        jt.sync_all(True)
+        ref_losses.append(float(l0.detach().float().cpu().item()))
+
+        x1 = torch.from_numpy(steps_x[step][1]).to(device="cuda", dtype=torch_dtype)
+        t1 = torch.from_numpy(steps_t[step][1]).to(device="cuda", dtype=torch_dtype)
+        y1 = ref(x1)
+        l1 = ((y1 - t1) ** 2).mean()
+        (0.5 * l1).backward()
+        ref_opt.step()
+        jt.sync_all(True)
+
+    ref_params = [p.detach().float().cpu().numpy().copy() for p in ref.parameters()]
+    np.savez(out_prefix + "_params.npz", *ref_params)
+    with open(out_prefix + ".json", "w") as f:
+        json.dump({"losses": ref_losses, "num_params": len(ref_params)}, f)
+""")
+
+
+_DDP_WORKER_SCRIPT = _COMMON_HEADER + textwrap.dedent(r"""
+import torch.distributed as dist
+
+dist.init_process_group(backend="hccl")
+rank = int(dist.get_rank())
+world_size = int(dist.get_world_size())
+assert world_size == 2
+
+with jt.flag_scope(use_cuda=1, backend_fallback="error"):
+    model = build_model()
+    ddp = nn.parallel.DistributedDataParallel(model, device_ids=[0], bucket_cap_mb=8)
+    opt = torch.optim.SGD(ddp.parameters(), lr=0.05)
+
+    ddp_losses = []
+    for step in range(4):
+        x = torch.from_numpy(steps_x[step][rank]).to(device="cuda", dtype=torch_dtype)
+        t = torch.from_numpy(steps_t[step][rank]).to(device="cuda", dtype=torch_dtype)
+        opt.zero_grad()
+        y = ddp(x)
+        loss = ((y - t) ** 2).mean()
+        loss.backward()
+        opt.step()
+        jt.sync_all(True)
+        ddp_losses.append(float(loss.detach().float().cpu().item()))
+
+    if rank == 0:
+        ddp_params = [p.detach().float().cpu().numpy().copy() for p in model.parameters()]
+        st = next(iter(model.parameters()))._jittor_ddp_state
+        cached_order = list(getattr(st, "hccl_bucket_param_order", ()) or ())
+        np.savez(out_prefix + "_params.npz", *ddp_params)
+        with open(out_prefix + ".json", "w") as f:
+            json.dump({
+                "losses": ddp_losses,
+                "cached_order": cached_order,
+                "num_params": len(ddp_params),
+            }, f)
+
+dist.barrier()
+dist.destroy_process_group()
+""")
+
+
+_ORACLE_CACHE = {}
+
+
+def _get_single_rank_oracle(dtype_name, device_id):
+    if dtype_name in _ORACLE_CACHE:
+        return _ORACLE_CACHE[dtype_name]
+    with tempfile.TemporaryDirectory(prefix="jt_hccl_oracle_") as tmp:
+        script_py = os.path.join(tmp, "oracle.py")
+        out_prefix = os.path.join(tmp, "ref")
+        with open(script_py, "w") as f:
+            f.write(_ORACLE_SCRIPT)
+        env = os.environ.copy()
+        for k in list(env):
+            if k.startswith("JT_HCCL_"):
+                env.pop(k, None)
+        env["ASCEND_RT_VISIBLE_DEVICES"] = str(device_id)
+        rc, stdout, stderr = _run_subprocess_clean(
+            [sys.executable, script_py, dtype_name, out_prefix],
+            env=env,
+            timeout=120,
+        )
+        if rc != 0:
+            raise AssertionError(
+                f"Single-NPU oracle failed (rc={rc}, dtype={dtype_name})\n"
+                f"stdout={stdout[-1000:]}\nstderr={stderr[-1000:]}"
+            )
+        meta = json.loads(Path(out_prefix + ".json").read_text())
+        npz = np.load(out_prefix + "_params.npz")
+        params = [npz[f"arr_{i}"].copy() for i in range(meta["num_params"])]
+        result = (meta["losses"], params)
+        _ORACLE_CACHE[dtype_name] = result
+        return result
+
+
+@pytest.mark.parametrize("sync_mode", ["stream-order", "full"])
+@pytest.mark.parametrize("dtype_name", ["float32", "bfloat16"])
+def test_hccl_ddp_bucket_overlap_matches_exact_oracle(sync_mode, dtype_name):
+    devices = _visible_ascend_devices()
+    if len(devices) < 2:
+        pytest.skip("requires at least 2 Ascend NPUs for real 2-rank HCCL DDP verification")
+    dev_pair = f"{devices[0]},{devices[1]}"
+
+    ref_losses, ref_params = _get_single_rank_oracle(dtype_name, devices[0])
+
+    with tempfile.TemporaryDirectory(prefix="jt_hccl_ddp_ovl_") as tmp:
+        worker_py = os.path.join(tmp, "worker.py")
+        out_prefix = os.path.join(tmp, "ddp")
+        log_dir = os.path.join(tmp, "logs")
+        with open(worker_py, "w") as f:
+            f.write(_DDP_WORKER_SCRIPT)
+
+        env = os.environ.copy()
+        env["JT_HCCL_COLLECTIVE_SYNC"] = sync_mode
+        env.pop("ASCEND_RT_VISIBLE_DEVICES", None)
+        cmd = [
+            sys.executable, "-m", "jittor.distributed.launch",
+            "--backend", "hccl",
+            "-n", "2",
+            "--device-ids", dev_pair,
+            "--log-dir", log_dir,
+            worker_py, dtype_name, out_prefix,
+        ]
+        rc, stdout, stderr = _run_subprocess_clean(cmd, env=env, timeout=120)
+        if rc != 0:
+            r0 = Path(log_dir) / "rank0.log"
+            r1 = Path(log_dir) / "rank1.log"
+            tail0 = r0.read_text()[-2000:] if r0.exists() else ""
+            tail1 = r1.read_text()[-2000:] if r1.exists() else ""
+            raise AssertionError(
+                f"2-NPU HCCL DDP worker failed (rc={rc}, sync={sync_mode}, dtype={dtype_name})\n"
+                f"stdout={stdout[-1000:]}\nstderr={stderr[-1000:]}\nrank0={tail0}\nrank1={tail1}"
+            )
+
+        meta = json.loads(Path(out_prefix + ".json").read_text())
+        npz = np.load(out_prefix + "_params.npz")
+        ddp_params = [npz[f"arr_{i}"].copy() for i in range(meta["num_params"])]
+
+        cached_order = meta["cached_order"]
+        assert len(cached_order) == meta["num_params"]
+        # Verify backward-order discovery placed the output layer's grads first,
+        # not registration order 0.
+        assert cached_order[0] >= meta["num_params"] - 2, f"unexpected order: {cached_order}"
+
+        max_loss_diff = max(abs(a - b) for a, b in zip(meta["losses"], ref_losses))
+        max_param_diff = max(float(np.max(np.abs(a - b))) for a, b in zip(ddp_params, ref_params))
+        tol = 1e-5 if dtype_name == "float32" else 3e-2
+        assert max_loss_diff <= tol, f"loss mismatch ({max_loss_diff}): ddp={meta['losses']} ref={ref_losses}"
+        assert max_param_diff <= tol, f"param mismatch ({max_param_diff}) for {dtype_name}/{sync_mode}"

@@ -317,7 +317,7 @@ struct HcclDdpSlot {
 };
 
 struct HcclDdpDeviceState {
-    static constexpr int kNumSlots = 2;
+    static constexpr int kNumSlots = 3;
     aclrtStream comm_stream = nullptr;
     HcclDdpSlot slots[kNumSlots];
 };
@@ -491,8 +491,12 @@ bool hccl_ddp_all_reduce_buckets(vector<VarHolder*> flat_grads, vector<int> buck
         return false;
     if (bucket_sizes.empty()) return flat_grads.empty();
 
+    const int dev_id = acl_runtime_current_device();
+    if (dev_id < 0) return false;
+
     struct ParsedBucket {
         vector<Var*> vars;
+        vector<VarHolder*> unfinished_holders;
         NanoString dt = ns_float32;
         int64_t total_elems = 0;
         size_t total_bytes = 0;
@@ -501,7 +505,17 @@ bool hccl_ddp_all_reduce_buckets(vector<VarHolder*> flat_grads, vector<int> buck
     parsed.reserve(bucket_sizes.size());
     vector<Var*> all_vars;
     all_vars.reserve(flat_grads.size());
-    vector<VarHolder*> unfinished_holders;
+    vector<VarHolder*> all_unfinished;
+    std::unordered_set<Var*> seen_vars;
+    seen_vars.reserve(flat_grads.size() * 2u);
+
+    const bool full_sync = hccl_collective_full_sync();
+    // Per-bucket incremental sync overlaps bucket i's HcclAllReduce + scale +
+    // unpack on comm_stream with bucket (i+1)'s backward compute on aclstream.
+    // Only enable when every pending grad is a pure, non-view leaf so all ranks
+    // take the exact same atomic fast-or-fallback decision before bucket 0.
+    bool can_overlap = !full_sync;
+    size_t max_expected_bytes = 0;
 
     size_t cursor = 0;
     for (int bsz : bucket_sizes) {
@@ -510,12 +524,14 @@ bool hccl_ddp_all_reduce_buckets(vector<VarHolder*> flat_grads, vector<int> buck
         if (bsz == 0) continue;
         ParsedBucket pb;
         pb.vars.reserve(static_cast<size_t>(bsz));
+        size_t est_bytes = 0;
         for (int i = 0; i < bsz; ++i) {
             VarHolder* vh = flat_grads[cursor++];
             if (!vh || !vh->var || vh->view) return false;
             Var* v = vh->var;
+            if (!seen_vars.insert(v).second) return false;
             if (v->flag(VarFlags::_execution_failed) || v->flag(VarFlags::_kept)) return false;
-            if (v->share_src || v->share_next || v->storage_offset_bytes != 0) return false;
+            if (v->storage_offset_bytes != 0) return false;
             const NanoString dt = v->dtype();
             if (dt != ns_float32 && dt != ns_float16 && dt != ns_bfloat16)
                 return false;
@@ -523,29 +539,74 @@ bool hccl_ddp_all_reduce_buckets(vector<VarHolder*> flat_grads, vector<int> buck
                 return false;
             if (pb.vars.empty()) pb.dt = dt;
             else if (dt != pb.dt) return false;
-            if (v->num <= 0) return false;
+            if (v->num <= 0 || v->size <= 0) return false;
+            if (v->device_id >= 0 && v->device_id != dev_id) return false;
+            if (v->is_finished()) {
+                if (v->share_src || v->share_next)
+                    return false;
+                if (!v->mem_ptr || !v->allocator || !v->allocator->is_cuda() || !v->is_contiguous())
+                    return false;
+            } else {
+                // Pending gradients created via `gr.detach()` are wrapped in a
+                // zero-copy CloneOp whose infer_shape calls `y->share_with(x)`,
+                // leaving `v->share_src = x` until sync() runs and transfers the
+                // allocation. Walk single-consumer pending share chains to verify
+                // the gradient will materialize into a unique, contiguous buffer.
+                if (v->share_next || !v->_outputs.empty())
+                    can_overlap = false;
+                Var* cur = v;
+                int depth = 0;
+                while (cur && !cur->is_finished() && depth < 8) {
+                    Op* prod = cur->input();
+                    if (!prod) { can_overlap = false; break; }
+                    if (cur->share_src) {
+                        Var* src = cur->share_src;
+                        if (src->is_finished() || src->holder != nullptr
+                                || src->_outputs.size() != 1u
+                                || src->storage_offset_bytes != 0
+                                || !src->is_contiguous()
+                                || src->share_next != nullptr
+                                || src->size != cur->size) {
+                            can_overlap = false;
+                            break;
+                        }
+                        cur = src;
+                        ++depth;
+                        continue;
+                    }
+                    if (prod->is_storage_view()) {
+                        can_overlap = false;
+                    }
+                    break;
+                }
+                if (depth >= 8) can_overlap = false;
+                pb.unfinished_holders.push_back(vh);
+                all_unfinished.push_back(vh);
+            }
             pb.vars.push_back(v);
             all_vars.push_back(v);
-            if (!v->is_finished()) unfinished_holders.push_back(vh);
+            est_bytes += static_cast<size_t>(v->size);
         }
-        if (!pb.vars.empty())
+        if (!pb.vars.empty()) {
+            max_expected_bytes = std::max(max_expected_bytes, est_bytes);
             parsed.push_back(std::move(pb));
+        }
     }
     if (cursor != flat_grads.size()) return false;
     if (parsed.empty()) return true;
-
-    // Materialize any pending backward grads asynchronously onto aclstream (no host sync).
-    if (!unfinished_holders.empty()) {
-        sync(unfinished_holders, /*device_sync=*/false);
+    if (parsed.size() <= 1u || all_unfinished.empty())
+        can_overlap = false;
+    {
+        vector<Var*> finished_vars;
+        finished_vars.reserve(all_vars.size());
+        for (Var* v : all_vars) {
+            if (v->is_finished()) finished_vars.push_back(v);
+        }
+        if (!finished_vars.empty() && !saved_storage_readers(finished_vars).empty())
+            return false;
     }
 
-    // Validate EVERY bucket up front before issuing ANY collective so all ranks
-    // take the exact same fast-or-fallback decision.
-    const int dev_id = acl_runtime_current_device();
-    if (dev_id < 0) return false;
-    std::unordered_set<void*> seen_ptrs;
-    seen_ptrs.reserve(all_vars.size() * 2u);
-    for (auto& pb : parsed) {
+    auto validate_bucket = [&](ParsedBucket& pb, std::unordered_set<void*>& seen_ptrs) -> bool {
         pb.total_elems = 0;
         pb.total_bytes = 0;
         for (Var* v : pb.vars) {
@@ -568,18 +629,27 @@ bool hccl_ddp_all_reduce_buckets(vector<VarHolder*> flat_grads, vector<int> buck
         }
         if (pb.total_elems <= 0 || pb.total_bytes == 0)
             return false;
+        if (can_overlap && !saved_storage_readers(pb.vars).empty())
+            return false;
+        return true;
+    };
+
+    std::unordered_set<void*> seen_ptrs;
+    seen_ptrs.reserve(all_vars.size() * 2u);
+    if (!can_overlap) {
+        // Materialize all pending backward grads before validating everything up front.
+        if (!all_unfinished.empty()) {
+            sync(all_unfinished, /*device_sync=*/false);
+        }
+        for (auto& pb : parsed) {
+            if (!validate_bucket(pb, seen_ptrs))
+                return false;
+        }
+        if (!saved_storage_readers(all_vars).empty())
+            return false;
     }
-    if (!saved_storage_readers(all_vars).empty())
-        return false;
 
     HcclComm comm = hccl_process_group_comm(group_id);
-    const bool full_sync = hccl_collective_full_sync();
-
-    auto& mgr = hccl_ddp_manager();
-    std::lock_guard<std::mutex> lk(mgr.mu);
-    auto& st = mgr.by_device[dev_id];
-    if (!full_sync && !ensure_ddp_device_state(st))
-        LOGf << "HCCL DDP comm_stream/event initialization failed on device " << dev_id;
 
     auto pack_bucket = [](const ParsedBucket& pb, void* flat_buf, aclrtStream stream) {
         char* dst = static_cast<char*>(flat_buf);
@@ -606,7 +676,10 @@ bool hccl_ddp_all_reduce_buckets(vector<VarHolder*> flat_grads, vector<int> buck
         }
     };
 
+    auto& mgr = hccl_ddp_manager();
     if (full_sync) {
+        std::lock_guard<std::mutex> lk(mgr.mu);
+        auto& st = mgr.by_device[dev_id];
         auto& slot = st.slots[0];
         for (const auto& pb : parsed) {
             if (!ensure_slot_flat_buf(st, slot, pb.total_bytes))
@@ -623,38 +696,72 @@ bool hccl_ddp_all_reduce_buckets(vector<VarHolder*> flat_grads, vector<int> buck
             unpack_bucket(pb, slot.flat_buf, aclstream);
         }
     } else {
+        // Initialize stream/events and pre-size all slot flat buffers before bucket 0
+        // so growing a later bucket never forces a mid-backward aclrtSynchronizeStream.
+        {
+            std::lock_guard<std::mutex> lk(mgr.mu);
+            auto& st = mgr.by_device[dev_id];
+            if (!ensure_ddp_device_state(st))
+                LOGf << "HCCL DDP comm_stream/event initialization failed on device " << dev_id;
+            const size_t pre_slots = std::min<size_t>(parsed.size(), HcclDdpDeviceState::kNumSlots);
+            for (size_t s = 0; s < pre_slots; ++s) {
+                if (max_expected_bytes > 0 && !ensure_slot_flat_buf(st, st.slots[s], max_expected_bytes))
+                    LOGf << "HCCL DDP flat buffer allocation failed (" << max_expected_bytes << " bytes)";
+            }
+        }
+
         const size_t nb = parsed.size();
         for (size_t i = 0; i < nb; ++i) {
+            auto& pb = parsed[i];
+            if (can_overlap) {
+                // Execute ONLY the backward subgraph producing bucket i's gradients
+                // while prior buckets execute HcclAllReduce + scale + unpack on comm_stream.
+                if (!pb.unfinished_holders.empty()) {
+                    sync(pb.unfinished_holders, /*device_sync=*/false, /*weak_sync=*/false);
+                }
+                if (!validate_bucket(pb, seen_ptrs)) {
+                    LOGf << "HCCL DDP overlapped bucket " << i
+                         << " materialized an incompatible gradient tensor";
+                }
+            }
+
+            std::lock_guard<std::mutex> lk(mgr.mu);
+            auto& st = mgr.by_device[dev_id];
             const int s = static_cast<int>(i % HcclDdpDeviceState::kNumSlots);
             auto& slot = st.slots[s];
             if (i >= static_cast<size_t>(HcclDdpDeviceState::kNumSlots)) {
-                const size_t prev = i - static_cast<size_t>(HcclDdpDeviceState::kNumSlots);
                 ACLCHECK(aclrtStreamWaitEvent(aclstream, slot.comm_done));
                 ACLCHECK(aclrtResetEvent(slot.comm_done, aclstream));
-                unpack_bucket(parsed[prev], slot.flat_buf, aclstream);
             }
-            if (!ensure_slot_flat_buf(st, slot, parsed[i].total_bytes))
-                LOGf << "HCCL DDP flat buffer allocation failed (" << parsed[i].total_bytes << " bytes)";
-            pack_bucket(parsed[i], slot.flat_buf, aclstream);
+            if (!ensure_slot_flat_buf(st, slot, pb.total_bytes))
+                LOGf << "HCCL DDP flat buffer allocation failed (" << pb.total_bytes << " bytes)";
+            pack_bucket(pb, slot.flat_buf, aclstream);
             ACLCHECK(aclrtRecordEvent(slot.pack_done, aclstream));
             ACLCHECK(aclrtStreamWaitEvent(st.comm_stream, slot.pack_done));
             ACLCHECK(aclrtResetEvent(slot.pack_done, st.comm_stream));
             HCCLCHECK(HcclAllReduce(
                 slot.flat_buf, slot.flat_buf,
-                static_cast<uint64_t>(parsed[i].total_elems),
-                hccl_dtype(parsed[i].dt), HcclReduceOp::HCCL_REDUCE_SUM,
+                static_cast<uint64_t>(pb.total_elems),
+                hccl_dtype(pb.dt), HcclReduceOp::HCCL_REDUCE_SUM,
                 comm, st.comm_stream));
-            scale_flat_inplace(st, slot, parsed[i].total_elems, parsed[i].dt, inv_world, st.comm_stream);
+            scale_flat_inplace(st, slot, pb.total_elems, pb.dt, inv_world, st.comm_stream);
+            // Unpack directly on comm_stream while aclstream runs subsequent backward ops;
+            // flat_grads holds every VarHolder alive until after the final drain below.
+            unpack_bucket(pb, slot.flat_buf, st.comm_stream);
             ACLCHECK(aclrtRecordEvent(slot.comm_done, st.comm_stream));
         }
-        const size_t drain_start = (nb > static_cast<size_t>(HcclDdpDeviceState::kNumSlots))
-            ? (nb - static_cast<size_t>(HcclDdpDeviceState::kNumSlots)) : 0u;
-        for (size_t j = drain_start; j < nb; ++j) {
-            const int s = static_cast<int>(j % HcclDdpDeviceState::kNumSlots);
-            auto& slot = st.slots[s];
-            ACLCHECK(aclrtStreamWaitEvent(aclstream, slot.comm_done));
-            ACLCHECK(aclrtResetEvent(slot.comm_done, aclstream));
-            unpack_bucket(parsed[j], slot.flat_buf, aclstream);
+
+        {
+            std::lock_guard<std::mutex> lk(mgr.mu);
+            auto& st = mgr.by_device[dev_id];
+            const size_t drain_start = (nb > static_cast<size_t>(HcclDdpDeviceState::kNumSlots))
+                ? (nb - static_cast<size_t>(HcclDdpDeviceState::kNumSlots)) : 0u;
+            for (size_t j = drain_start; j < nb; ++j) {
+                const int s = static_cast<int>(j % HcclDdpDeviceState::kNumSlots);
+                auto& slot = st.slots[s];
+                ACLCHECK(aclrtStreamWaitEvent(aclstream, slot.comm_done));
+                ACLCHECK(aclrtResetEvent(slot.comm_done, aclstream));
+            }
         }
     }
 

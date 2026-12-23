@@ -2,7 +2,7 @@
 from importlib import import_module
 from ...context import get_install_context
 from ...tensor_object_state import _GRAD_PUBLICATION_PROTOCOL
-from .distributed import _ddp_backward_bucket_scope
+from .distributed import _EAGER_BUCKETS, _ddp_backward_bucket_scope
 from jittor._runtime import step_capture as _step_capture
 from jittor._runtime.graph_replay import _capture_state as _GRAPH_REPLAY_STATE
 _owner = import_module(__package__)
@@ -460,6 +460,7 @@ def _backward_impl(self, gradient=None, retain_graph=None, create_graph=False, i
         # before per-parameter accumulation or post-accumulate hooks consume
         # them one by one (which would otherwise split backward into N tiny batches).
         if (not create_graph and not retain_graph and _owner.jt.flags.use_cuda
+                and not _EAGER_BUCKETS.get()
                 and not _step_capture.active() and not _step_capture.tracing()
                 and not getattr(_GRAPH_REPLAY_STATE, "stack", ())):
             pending_grads = [
