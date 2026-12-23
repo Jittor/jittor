@@ -145,6 +145,19 @@ def _native_conv2d_state(nn):
             getattr(nn.functional, 'conv2d', conv2d), namespace_checks)
 
 
+def _bind_native_dispatch(target, nn, name, fallback, implementation, core):
+    """Update only the public aliases still pointing to the original function."""
+    from ...fidelity import register_dispatch
+
+    for namespace, prefix in ((target, 'torch.'), (nn, 'torch.nn.')):
+        if getattr(namespace, name, None) is fallback:
+            setattr(namespace, name, implementation)
+            register_dispatch(prefix + name, implementation, fallback)
+    if (name == 'conv2d' and getattr(jt.compiler, 'has_rocm', False)
+            and hasattr(core, '_bind_rocm_torch_conv2d_state')):
+        core._bind_rocm_torch_conv2d_state(_native_conv2d_state(nn))
+
+
 def install(ctx):
     nn = ctx.target_namespace.nn
     for name, fn, transposed in (

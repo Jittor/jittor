@@ -62,6 +62,35 @@ def test_exp_keeps_its_explicit_dtype_adapter_when_native_apis_are_installed(fro
     assert pickle.loads(pickle.dumps(exp)) is exp
 
 
+def test_rebinding_keeps_fast_paths_and_their_python_fallbacks(frontend, monkeypatch):
+    from jittor.compat.torch.native_api import install
+
+    tensor = frontend.Tensor
+    functional = frontend.nn.functional
+    owners = (
+        (tensor, ("view", "reshape", "transpose", "permute", "unsqueeze",
+                  "squeeze", "contiguous", "__matmul__")),
+        (frontend, ("where", "stack", "clamp", "no_grad")),
+        (frontend.nn.Module, ("__call__",)),
+        (functional, ("linear", "softmax", "silu")),
+    )
+    before = [(owner, name, getattr(owner, name)) for owner, names in owners for name in names]
+    context = get_install_context(jt)
+    for _ in range(2):
+        install(context)
+        # A scalar fill takes the where fallback. Wrapping the fast path
+        # around its own descriptor here would recurse until stack overflow.
+        assert frontend.fill(frontend.tensor(3.), 4.).item() == 4.
+        assert all(getattr(owner, name) is fn for owner, name, fn in before)
+
+    def override(*args, **kwargs):
+        return 42
+
+    monkeypatch.setattr(functional, "linear", override)
+    install(context)
+    assert functional.linear is override
+
+
 def test_native_module_facades_do_not_publish_imported_modules(frontend, monkeypatch):
     assert frontend.fft is not jt.fft
     assert frontend.linalg is not jt.linalg

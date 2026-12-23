@@ -27,6 +27,7 @@ def _on_acl():
 def test_npu_namespace_refuses_rather_than_inventing_a_device():
     if _on_acl():
         pytest.skip("this is the CPU half; the ACL half is the next case")
+    assert torch.npu.is_initialized() is False
     assert torch.npu.is_available() is False
     assert torch.npu.device_count() == 0
     assert torch.npu.manual_seed(1729) is None
@@ -37,6 +38,22 @@ def test_npu_namespace_refuses_rather_than_inventing_a_device():
                       torch.npu.empty_cache):
         with pytest.raises(RuntimeError, match="ACL"):
             operation()
+
+
+@pytest.mark.skipif(os.environ.get("JITTOR_TEST_DEVICES") != "npu",
+                    reason="requires a selected ACL device")
+def test_npu_initialization_tracks_the_native_process():
+    state = jt.core._backend_initialization_state
+    before = tuple(state("acl"))
+    initialized = torch.npu.is_initialized()
+    assert type(initialized) is bool
+    assert tuple(state("acl")) == before  # querying cannot create a device context
+    if initialized:
+        assert before == (os.getpid(), True)
+
+    torch.npu.init()
+    assert tuple(state("acl")) == (os.getpid(), True)
+    assert torch.npu.is_initialized() is True
 
 
 @pytest.mark.skipif(os.environ.get("JITTOR_TEST_DEVICES") != "npu",
@@ -112,9 +129,9 @@ def test_torch_npu_primitives_match_their_definitions():
     assert torch.allclose(torch_npu.npu_swiglu(paired),
                           gate * torch.sigmoid(gate) * value, atol=1e-5)
 
-    # Fused attention is refused, not quietly replaced with an unfused stand-in.
-    with pytest.raises(NotImplementedError):
-        torch_npu.npu_fusion_attention()
+    query = torch.zeros((1, 3, 2, 16), device="npu", dtype=torch.bfloat16)
+    with pytest.raises(NotImplementedError, match="options"):
+        torch_npu.npu_fusion_attention(query, query, query, 2, "BSND", keep_prob=0.5)
 
 
 @pytest.mark.skipif(os.environ.get("JITTOR_TEST_DEVICES") != "npu",
@@ -153,7 +170,6 @@ def test_scalar_flatten_stays_on_acl():
 @pytest.mark.skipif(os.environ.get("JITTOR_TEST_DEVICES") != "npu",
                     reason="requires a selected ACL device")
 def test_unsupported_npu_apis_refuse_instead_of_reporting_zero():
-    for name in ("memory_allocated", "max_memory_allocated", "memory_stats",
-                 "get_device_properties", "current_stream", "mem_get_info"):
+    for name in ("set_compile_mode", "ipc_collect"):
         with pytest.raises(NotImplementedError):
             getattr(torch.npu, name)()

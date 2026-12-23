@@ -27,12 +27,18 @@ class TestCoreMiscOwner(unittest.TestCase):
         from jittor.compat.torch.installers import core
         from jittor.compat.torch.fidelity import fidelity_of
 
-        for name, implementation in core._MISC_BINDINGS.items():
+        for name, original in core._MISC_BINDINGS.items():
             with self.subTest(name=name):
-                self.assertIs(getattr(torch, name), implementation)
-                self.assertIs(fidelity_of("torch." + name).implementation, implementation)
-                self.assertEqual(implementation.__module__,
-                                 _FOREIGN_OWNERS.get(name, core.__name__))
+                implementation = getattr(torch, name)
+                record = fidelity_of("torch." + name)
+                self.assertIs(record.implementation, implementation)
+                self.assertEqual(original.__module__, _FOREIGN_OWNERS.get(name, core.__name__))
+                if name == "where" and hasattr(torch.Tensor._frontend_backend.core, "_make_fast_where"):
+                    self.assertIs(record.python_fallback, original)
+                    self.assertEqual(implementation.__module__, "torch")
+                    self.assertEqual(implementation.__name__, name)
+                else:
+                    self.assertIs(implementation, original)
                 restored = pickle.loads(pickle.dumps(implementation))
                 if name == "default_generator":
                     # Real PyTorch pickles generator state into a new object.
@@ -147,12 +153,13 @@ class TestCoreMiscOwner(unittest.TestCase):
 
         dtype = torch.get_default_dtype()
         random = torch.random
+        before = {name: getattr(torch, name) for name in core._MISC_BINDINGS}
         try:
             torch.set_default_dtype(torch.float64)
             core.install_misc(get_install_context(jt))
             self.assertIs(torch.random, random)
             self.assertIs(torch.get_default_dtype(), torch.float64)
-            for name, implementation in core._MISC_BINDINGS.items():
+            for name, implementation in before.items():
                 self.assertIs(getattr(torch, name), implementation)
         finally:
             torch.set_default_dtype(dtype)

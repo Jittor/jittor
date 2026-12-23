@@ -45,14 +45,13 @@ from _helpers.device_types import instantiate_device_type_tests
 
 #: Promoted into ``installers/tensor.py`` and bound to both spellings.
 TENSOR_OWNED_BOTH = ("argmax", "argmin", "max", "min", "var", "std",
-                     "broadcast_to", "addcmul", "addcdiv")
+                     "broadcast_to", "addcmul", "addcdiv", "diagonal")
 #: Promoted into ``installers/tensor.py``; Torch has no module-level spelling
 #: for ``unfold`` at all, and the remaining ones stay methods so this promotion
 #: does not widen the published surface.
 TENSOR_OWNED_METHOD_ONLY = ("masked_scatter", "masked_scatter_", "unfold")
 #: Already had a final owner elsewhere; install only re-exports it.
 REEXPORTED = {
-    "diagonal": "jittor.ops.shape_ops",
     "masked_select": "jittor.compat.torch.installers.numerical.indexing",
     "softmax": "jittor.compat.torch.installers.numerical.elementwise",
     "log_softmax": "jittor.compat.torch.installers.numerical.elementwise",
@@ -85,7 +84,7 @@ class TestReductionOwnerMetadata(unittest.TestCase):
                 self.assertTrue(callable(implementation))
                 self.assertIs(getattr(torch, name), implementation)
                 self.assertIs(getattr(torch.Var, name), implementation)
-                family = ".indexing" if name in ("broadcast_to", "addcmul", "addcdiv") else ".reductions"
+                family = ".indexing" if name in ("broadcast_to", "addcmul", "addcdiv", "diagonal") else ".reductions"
                 self.assertEqual(implementation.__module__, owner.__name__ + family)
                 self.assertEqual(implementation.__name__, name)
 
@@ -102,10 +101,8 @@ class TestReductionOwnerMetadata(unittest.TestCase):
     def test_reexported_apis_point_at_their_existing_owner(self):
         """No second copy of an API that already had a final owner.
 
-        ``diagonal`` had a full reindex implementation here on top of the one
-        in ``jittor.misc.tensor_ops`` that ``torch.diagonal`` was already
-        resolving to; ``masked_select``/``softmax``/``log_softmax`` each had a
-        method-side copy on top of the ``numerical`` owner.
+        Masked selection and the softmax variants belong to numerical
+        installers. Diagonal is a Torch storage view, unlike native reindex.
         """
         for name, module_name in REEXPORTED.items():
             with self.subTest(name=name):
@@ -114,6 +111,17 @@ class TestReductionOwnerMetadata(unittest.TestCase):
                 self.assertIs(getattr(torch, name), implementation)
                 self.assertIs(getattr(torch.Var, name), implementation)
                 self.assertEqual(implementation.__module__, module_name)
+
+    def test_diagonal_has_shared_storage_through_both_public_spellings(self):
+        value = torch.arange(12, dtype=torch.float32, device="cpu").reshape(3, 4)
+        first = torch.diagonal(input=value, offset=1)
+        second = value.T.diagonal(offset=-1)
+        self.assertEqual(first.data_ptr(), second.data_ptr())
+        self.assertEqual(first.storage_offset(), 1)
+        self.assertEqual(tuple(first.stride()), (5,))
+        first.add_(10)
+        np.testing.assert_array_equal(second.numpy(), [11., 16., 21.])
+        self.assertEqual(value[2, 3].item(), 21.)
 
     def test_the_installer_holds_no_closures_at_all(self):
         """The installer has no nested def/class/lambda left in it.
@@ -215,9 +223,10 @@ class TestReductionOwnerMetadata(unittest.TestCase):
 
     def test_fidelity_records_the_reexported_owners(self):
         fidelity = importlib.import_module("jittor.compat.torch.fidelity")
-        record = fidelity.fidelity_of("torch.diagonal")
-        self.assertIs(record.implementation, _tensor_owner().diagonal)
-        self.assertIn("re-exports", record.detail)
+        for entry in ("torch.diagonal", "torch.Tensor.diagonal"):
+            record = fidelity.fidelity_of(entry)
+            self.assertIs(record.implementation, _tensor_owner().diagonal)
+            self.assertIn("shared-storage", record.detail)
         for name in ("softmax", "log_softmax"):
             record = fidelity.fidelity_of("torch." + name)
             with self.subTest(name=name):
@@ -536,6 +545,26 @@ class TestReductionOwner(cu.JittorTestCase):
 
 
 instantiate_device_type_tests(TestReductionOwner, globals())
+
+
+class TestVarianceAxes(unittest.TestCase):
+    def test_variance_checks_axes_before_dispatch(self):
+        x = torch.arange(24, dtype=torch.float32).reshape(2, 3, 4)
+        for op in (torch.var, torch.std):
+            with self.subTest(name=op.__name__):
+                with self.assertRaisesRegex(RuntimeError, "multiple times"):
+                    op(x, dim=(1, -2))
+                for dim in (3, -4, (0, 3), (-4, 1)):
+                    with self.assertRaisesRegex(IndexError, "out of range"):
+                        op(x, dim=dim)
+                with self.assertRaises(TypeError):
+                    op(x, dim=(1.5, 0))
+                reduced = op(x, dim=(), correction=0)
+                self.assertEqual(reduced.ndim, 0)
+                self.assertAlmostEqual(reduced.item(), op(x, correction=0).item(), places=5)
+                expected = getattr(np, op.__name__)(x.numpy(), axis=(2, 0), keepdims=True, ddof=.5)
+                np.testing.assert_allclose(op(x, dim=(-1, 0), keepdim=True, correction=.5).numpy(),
+                                           expected, rtol=1e-5)
 
 
 if __name__ == "__main__":

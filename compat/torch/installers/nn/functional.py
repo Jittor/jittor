@@ -5,13 +5,14 @@ import warnings
 from jittor.nn.functional.interpolation import _interpolate_antialiased
 from jittor.nn.functional.loss import _checked_class_target, _legacy_reduction, smooth_l1_loss as _native_smooth_l1
 from ...fidelity import Fidelity, register_api_bindings
-from ...frontend import tensor_frontend
+from ...frontend import tensor_frontend, tensor_frontend_like
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 import jittor as jt
 from jittor import nn
 from ...types import _dtype_to_str
 
 from jittor._runtime.dispatch import backend_op
+from jittor._runtime.amp_context import torch_autocast_active_for
 
 _CUDA_EAGER_UNARY = getattr(jt.core, "_cuda_eager_unary", None)
 _CUDA_EAGER_RMS_NORM = getattr(jt.core, "_cuda_eager_rms_norm", None)
@@ -410,7 +411,6 @@ def _max_pool1d(input, kernel_size, stride=None, padding=0, dilation=1,
         _max_pool1d as _native_max_pool1d,
         _max_pool1d_parameters,
     )
-    from ...frontend import tensor_frontend
     from ...tensor_state import compatibility_owner
     params = _max_pool1d_parameters(
         _pool1d_scalar(kernel_size),
@@ -430,7 +430,6 @@ def _avg_pool1d(input, kernel_size, stride=None, padding=0, ceil_mode=False,
         _avg_pool1d as _native_avg_pool1d,
         _avg_pool1d_parameters,
     )
-    from ...frontend import tensor_frontend
     from ...tensor_state import compatibility_owner
     params = _avg_pool1d_parameters(
         _pool1d_scalar(kernel_size),
@@ -1000,17 +999,44 @@ def _interpolate(input=None, size=None, scale_factor=None,
 def _cross_entropy(input, target, weight=None, size_average=None,
                    ignore_index=-100, reduce=None, reduction="mean",
                    label_smoothing=0.0):
-    from jittor._runtime.amp_context import torch_autocast_active
+    options = weight, ignore_index, reduction, label_smoothing, size_average, reduce
+    if not isinstance(input, jt.Var):
+        return _cross_entropy_impl(input, target, *options)
+    # The class range, class mask and constants belong on the logits' device.
+    from jittor._runtime.dispatch import dispatch_context
+    with tensor_frontend_like(input):
+        if dispatch_context(input).backend == "acl":
+            dtype = _jittor_dtype_name(input.dtype)
+            autocast = torch_autocast_active_for(input)
+            # The class-index kernel selects FP32 logits at dispatch. Widening
+            # inside the portable loss would require reindex during backward.
+            narrow = dtype in ("float16", "bfloat16")
+            indexed = (narrow and weight is None and not label_smoothing
+                       and isinstance(target, jt.Var)
+                       and _jittor_dtype_name(target.dtype) in ("int32", "int64"))
+            if indexed or (autocast and (narrow or dtype == "float32")):
+                with jt.flag_scope(amp_reg=jt.amp_flags.disabled):
+                    if indexed:
+                        classes = int(input.shape[1] if input.ndim > 1 else input.shape[0])
+                        target = _checked_class_target(target, classes, ignore_index)
+                        input = input.float32()
+                    loss = _cross_entropy_impl(input, target, *options)
+                    return loss.float32() if autocast else loss.cast(dtype)
+        return _cross_entropy_impl(input, target, *options)
+
+
+def _cross_entropy_impl(input, target, weight, ignore_index, reduction, label_smoothing,
+                        size_average=None, reduce=None):
     from jittor.nn.functional._amp import prefers_half
     # Cross entropy is a float32 autocast operation, including its reduction
     # and log-softmax. Merely casting the input leaves the AMP register able
     # to lower the intermediates again.
-    if (torch_autocast_active() and prefers_half()
+    if (isinstance(input, jt.Var) and torch_autocast_active_for(input) and prefers_half()
             and _jittor_dtype_name(input.dtype) in ("float32", "float16", "bfloat16")):
         with jt.flag_scope(amp_reg=jt.amp_flags.disabled):
-            return _cross_entropy(input.float32(), target,
-                None if weight is None else weight.float32(), size_average,
-                ignore_index, reduce, reduction, label_smoothing)
+            return _cross_entropy_impl(
+                input.float32(), target, None if weight is None else weight.float32(),
+                ignore_index, reduction, label_smoothing, size_average, reduce)
     # torch: a floating-point target with the SAME shape as input is a
     # class-probability ("soft label") target (mixup / distillation / soft
     # label-smoothing). jittor's cross_entropy_loss only understands integer
@@ -1331,6 +1357,59 @@ def _smooth_l1_loss(input, target, size_average=None, reduce=None, reduction="me
     return _native_smooth_l1(input, target, reduction=reduction, beta=beta)
 
 
+def _dropout(input, p=0.5, training=True, inplace=False):
+    if p < 0.0 or p > 1.0:
+        raise ValueError(
+            "dropout probability has to be between 0 and 1, but got %s" % (p,)
+        )
+    inplace = bool(inplace)
+    if not isinstance(training, bool):
+        raise TypeError(
+            "dropout(): argument 'train' (position 3) must be bool, not %s"
+            % (type(training).__name__,)
+        )
+    p_val = float(p)
+    if math.isnan(p_val):
+        raise RuntimeError(
+            "dropout probability has to be between 0 and 1, but got %s" % (p,)
+        )
+    if not training or p_val == 0.0 or input.numel() == 0:
+        return input
+    dtype_name = _dtype_to_str(input.dtype)
+    is_float = dtype_name in ("float16", "bfloat16", "float32", "float64")
+    if p_val < 1.0 and not is_float:
+        if getattr(getattr(input, "device", None), "type", None) == "cuda" and not inplace:
+            raise NotImplementedError(
+                '"dropout" not implemented for \'%s\'' % (dtype_name,)
+            )
+        raise RuntimeError(
+            "result type Float can't be cast to the desired output type %s"
+            % (dtype_name,)
+        )
+    if inplace:
+        _check_inplace_trainable(input)
+    nn = get_install_context(jt).target_namespace.nn
+    if not input.requires_grad and not jt.flags.no_grad:
+        with jt.no_grad():
+            out = nn.dropout(input, p=p_val, is_train=True)
+    else:
+        out = nn.dropout(input, p=p_val, is_train=True)
+    if inplace:
+        input.copy_(out)
+        return input
+    return out
+
+
+def _torch_gelu(input, approximate="none"):
+    native = get_install_context(jt).state["nn_functional_native"]
+    return native["_orig_gelu"](input, approximate=approximate)
+
+
+def _torch_layer_norm(input, normalized_shape, weight=1, bias=0, eps=1e-5, elementwise_affine=True):
+    native = get_install_context(jt).state["nn_functional_native"]
+    return native["_orig_ln"](input, normalized_shape, weight, bias, eps, elementwise_affine)
+
+
 def _install_functional(ctx):
     nn = ctx.target_namespace.nn
     _modules = ctx.registry.module_map
@@ -1347,49 +1426,9 @@ def _install_functional(ctx):
     else:
         F = nn.functional
     if hasattr(F, "batch_norm"):
-        from ...fx.proxy import wrap
-        F.batch_norm = wrap(F.batch_norm)
+        from ...fx.proxy import wrap_functional
+        F.batch_norm = wrap_functional("batch_norm", F.batch_norm)
     if hasattr(nn, "dropout"):
-        def _dropout(input, p=0.5, training=True, inplace=False):
-            if p < 0.0 or p > 1.0:
-                raise ValueError(
-                    "dropout probability has to be between 0 and 1, but got %s" % (p,)
-                )
-            inplace = bool(inplace)
-            if not isinstance(training, bool):
-                raise TypeError(
-                    "dropout(): argument 'train' (position 3) must be bool, not %s"
-                    % (type(training).__name__,)
-                )
-            p_val = float(p)
-            if math.isnan(p_val):
-                raise RuntimeError(
-                    "dropout probability has to be between 0 and 1, but got %s" % (p,)
-                )
-            if not training or p_val == 0.0 or input.numel() == 0:
-                return input
-            dtype_name = _dtype_to_str(input.dtype)
-            is_float = dtype_name in ("float16", "bfloat16", "float32", "float64")
-            if p_val < 1.0 and not is_float:
-                if getattr(getattr(input, "device", None), "type", None) == "cuda" and not inplace:
-                    raise NotImplementedError(
-                        '"dropout" not implemented for \'%s\'' % (dtype_name,)
-                    )
-                raise RuntimeError(
-                    "result type Float can't be cast to the desired output type %s"
-                    % (dtype_name,)
-                )
-            if inplace:
-                _check_inplace_trainable(input)
-            if not input.requires_grad and not jt.flags.no_grad:
-                with jt.no_grad():
-                    out = nn.dropout(input, p=p_val, is_train=True)
-            else:
-                out = nn.dropout(input, p=p_val, is_train=True)
-            if inplace:
-                input.copy_(out)
-                return input
-            return out
         F.dropout = _dropout
     if hasattr(nn, "relu"): F.relu = nn.relu
     if hasattr(nn, "gelu"): F.gelu = nn.gelu
@@ -1567,13 +1606,9 @@ def _install_functional(ctx):
     else:
         if hasattr(F, "gelu"):
             _orig_gelu = F.gelu
-            def _torch_gelu(input, approximate="none"):
-                return _orig_gelu(input, approximate=approximate)
             F.gelu = _torch_gelu
         if hasattr(F, "layer_norm"):
             _orig_ln = F.layer_norm
-            def _torch_layer_norm(input, normalized_shape, weight=1, bias=0, eps=1e-5, elementwise_affine=True):
-                return _orig_ln(input, normalized_shape, weight, bias, eps, elementwise_affine)
             F.layer_norm = _torch_layer_norm
     if hasattr(nn, "embedding"): F.embedding = _embedding_compat
     if getattr(jt.compiler, "has_rocm", False):
@@ -1591,6 +1626,8 @@ def _install_functional(ctx):
 
     ctx.state["nn_functional_native"] = MappingProxyType({
         "loss_functions": MappingProxyType(_loss_functions),
+        "_orig_gelu": locals().get("_orig_gelu"),
+        "_orig_ln": locals().get("_orig_ln"),
         "_jt_softmax": locals().get("_jt_softmax"),
         "_jt_log_softmax": locals().get("_jt_log_softmax"),
         "_jt_interpolate": locals().get("_jt_interpolate"),

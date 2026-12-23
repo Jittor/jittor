@@ -207,6 +207,60 @@ for restored in (pickle.loads(pickle.dumps(parameter)), copy.deepcopy(parameter)
     np.testing.assert_allclose(restored.numpy(), [2., 3.])
 copied_tagged = copy.deepcopy(tagged)
 assert type(copied_tagged) is TaggedParameter and copied_tagged.label == "weight"
+# BF16 rebuilds must be detached leaves before requires_grad is restored.
+bf16_payload = torch.tensor([2., 3.], dtype=torch.float32).to(dtype=torch.bfloat16)
+bf16_parameter = torch.nn.Parameter(bf16_payload)
+bf16_copy = copy.deepcopy(bf16_parameter)
+assert type(bf16_copy) is torch.nn.Parameter
+assert bf16_copy.dtype is torch.bfloat16 and bf16_copy.requires_grad and bf16_copy.is_leaf
+assert bf16_copy.grad_fn is None and bf16_copy.data_ptr() != bf16_parameter.data_ptr()
+with torch.no_grad():
+    bf16_copy.add_(1.)
+np.testing.assert_array_equal(bf16_parameter.detach().float().numpy(), [2., 3.])
+np.testing.assert_array_equal(bf16_copy.detach().float().numpy(), [3., 4.])
+
+bf16_leaf = bf16_parameter.detach().requires_grad_()
+bf16_tensor_copy = copy.deepcopy(bf16_leaf)
+assert type(bf16_tensor_copy) is torch.Tensor
+assert bf16_tensor_copy.dtype is torch.bfloat16 and bf16_tensor_copy.requires_grad
+assert bf16_tensor_copy.is_leaf and bf16_tensor_copy.grad_fn is None
+assert bf16_tensor_copy.data_ptr() != bf16_leaf.data_ptr()
+
+frozen_bf16 = torch.nn.Parameter(bf16_payload, requires_grad=False)
+frozen_copy = copy.deepcopy(frozen_bf16)
+assert not frozen_copy.requires_grad and frozen_copy.is_leaf
+assert frozen_copy.dtype is torch.bfloat16 and frozen_copy.data_ptr() != frozen_bf16.data_ptr()
+
+class TaggedBFloat16Parameter(torch.nn.Parameter):
+    def __new__(cls, data, label):
+        return super().__new__(cls, data)
+    def __init__(self, data, label):
+        super().__init__(data)
+        self.label = label
+
+tagged_bf16 = TaggedBFloat16Parameter(bf16_payload, "bf16")
+tagged_bf16_copy = copy.deepcopy(tagged_bf16)
+assert type(tagged_bf16_copy) is TaggedBFloat16Parameter
+assert tagged_bf16_copy.label == "bf16" and tagged_bf16_copy.requires_grad
+assert tagged_bf16_copy.is_leaf and tagged_bf16_copy.dtype is torch.bfloat16
+assert tagged_bf16_copy.data_ptr() != tagged_bf16.data_ptr()
+
+pickle_bf16 = pickle.loads(pickle.dumps(bf16_parameter))
+assert type(pickle_bf16) is torch.nn.Parameter and pickle_bf16.is_leaf
+assert pickle_bf16.requires_grad and pickle_bf16.dtype is torch.bfloat16
+assert pickle_bf16.data_ptr() != bf16_parameter.data_ptr()
+
+memo_copy = copy.deepcopy([bf16_parameter, bf16_parameter])
+assert memo_copy[0] is memo_copy[1]
+nonleaf_bf16 = bf16_parameter * 2
+assert not nonleaf_bf16.is_leaf
+try:
+    copy.deepcopy(nonleaf_bf16)
+except RuntimeError as error:
+    assert "Only Tensors created explicitly by the user" in str(error)
+else:
+    raise AssertionError("Native Torch deepcopy must reject non-leaf tensors")
+
 restored_tensor = pickle.loads(pickle.dumps(source))
 assert type(restored_tensor) is torch.Tensor and restored_tensor.requires_grad
 parameters = torch.nn.ParameterList([source, parameter])

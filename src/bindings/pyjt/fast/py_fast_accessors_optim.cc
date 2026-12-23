@@ -12,7 +12,9 @@ bool pending_cuda_code_is(VarHolder* value, const string& source, const string& 
     auto* op = var->input();
     if (var->is_finished() || !op || !op->is_op(get_op_id("code"))) return false;
     const auto* code = static_cast<const CodeOp*>(op);
-    return code->cuda_src == source && code->cuda_header == header;
+    const string *actual_header, *actual_source;
+    return code->cuda_source_text(actual_header, actual_source)
+        && *actual_source == source && *actual_header == header;
 }
 
 bool pending_cuda_code_data_eq(VarHolder* value, const string& key, int64 expected) {
@@ -2130,13 +2132,13 @@ PyObject* make_fast_grad_mode(PyObject* fallback, int mode) {
         return nullptr;
     }
     static PyMethodDef defs[3] = {
-        {"no_grad", reinterpret_cast<PyCFunction>(fast_grad_mode_call),
+        {"no_grad", reinterpret_cast<PyCFunction>(public_call<fast_grad_mode_call>),
          METH_FASTCALL | METH_KEYWORDS,
          "no_grad($self, /, func=None)\n--\n\nContext-manager that disables gradient calculation."},
-        {"enable_grad", reinterpret_cast<PyCFunction>(fast_grad_mode_call),
+        {"enable_grad", reinterpret_cast<PyCFunction>(public_call<fast_grad_mode_call>),
          METH_FASTCALL | METH_KEYWORDS,
          "enable_grad($self, /, func=None)\n--\n\nContext-manager that enables gradient calculation."},
-        {"inference_mode", reinterpret_cast<PyCFunction>(fast_grad_mode_call),
+        {"inference_mode", reinterpret_cast<PyCFunction>(public_call<fast_grad_mode_call>),
          METH_FASTCALL | METH_KEYWORDS,
          "inference_mode($self, /, mode=True)\n--\n\nContext-manager that enables or disables inference mode."},
     };
@@ -2144,14 +2146,7 @@ PyObject* make_fast_grad_mode(PyObject* fallback, int mode) {
     PyObjHolder mode_obj(PyLong_FromLong(idx));
     PyObjHolder state(PyTuple_Pack(2, fallback, mode_obj.obj));
     if (!state.obj) return nullptr;
-    PyObject* owner = PyObject_GetAttrString(fallback, "__module__");
-    if (!owner) {
-        PyErr_Clear();
-        owner = Py_None;
-        Py_INCREF(owner);
-    }
-    PyObjHolder owner_hold(owner);
-    return PyCFunction_NewEx(&defs[idx], state.obj, owner_hold.obj);
+    return public_builtin(&defs[idx], state.obj);
 }
 
 bool is_inference_mode_enabled() {

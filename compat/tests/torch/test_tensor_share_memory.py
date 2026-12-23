@@ -45,6 +45,21 @@ class TensorShareMemoryTest(unittest.TestCase):
         detached.add_(2)
         np.testing.assert_array_equal(value.numpy(), [3., 4., 5.])
 
+    def test_detached_nested_views_retain_the_mapping_but_clones_are_independent(self):
+        import torch
+        base = torch.tensor([0., 1., 2., 3.]).share_memory_()
+        view = base[1:][1:].detach()
+        independent = view.clone()
+        self.assertFalse(independent.is_shared())
+        for alias in (view, view.data, view.detach(), view.data.detach()):
+            self.assertTrue(alias.is_shared())
+            with self.assertRaisesRegex(NotImplementedError, "shared-memory views"):
+                pickle.dumps(alias)
+        del base
+        view.add_(1)
+        np.testing.assert_array_equal(view.numpy(), [3., 4.])
+        np.testing.assert_array_equal(independent.numpy(), [2., 3.])
+
     def test_spawned_process_writes_are_visible(self):
         import torch
         value = torch.tensor([1.0, 2.0, 3.0])

@@ -2370,27 +2370,21 @@ PyObject* fast_split_impl(PyObject* self, PyObject* split_size_or_sections, int6
 } // namespace compat_fast_detail
 
 PyObject* make_fast_chunk(PyObject* fallback, PyObject* tensor_type, PyObject* param_type) {
-    static PyMethodDef def = {"chunk", reinterpret_cast<PyCFunction>(fast_chunk_cfunc),
+    static PyMethodDef def = {"chunk", reinterpret_cast<PyCFunction>(public_call<fast_chunk_cfunc>),
         METH_FASTCALL | METH_KEYWORDS,
         "chunk($self, /, input, chunks, dim=0)\n--\n\nSplit a tensor into a specific number of chunks."};
     PyObjHolder state(PyTuple_Pack(3, fallback, tensor_type, param_type ? param_type : Py_None));
     if (!state.obj) return nullptr;
-    PyObject* owner = PyObject_GetAttrString(fallback, "__module__");
-    if (!owner) { PyErr_Clear(); owner = Py_None; Py_INCREF(owner); }
-    PyObjHolder owner_hold(owner);
-    return PyCFunction_NewEx(&def, state.obj, owner_hold.obj);
+    return public_builtin(&def, state.obj);
 }
 
 PyObject* make_fast_split(PyObject* fallback, PyObject* tensor_type, PyObject* param_type) {
-    static PyMethodDef def = {"split", reinterpret_cast<PyCFunction>(fast_split_cfunc),
+    static PyMethodDef def = {"split", reinterpret_cast<PyCFunction>(public_call<fast_split_cfunc>),
         METH_FASTCALL | METH_KEYWORDS,
         "split($self, /, tensor, split_size_or_sections, dim=0)\n--\n\nSplit a tensor into chunks."};
     PyObjHolder state(PyTuple_Pack(3, fallback, tensor_type, param_type ? param_type : Py_None));
     if (!state.obj) return nullptr;
-    PyObject* owner = PyObject_GetAttrString(fallback, "__module__");
-    if (!owner) { PyErr_Clear(); owner = Py_None; Py_INCREF(owner); }
-    PyObjHolder owner_hold(owner);
-    return PyCFunction_NewEx(&def, state.obj, owner_hold.obj);
+    return public_builtin(&def, state.obj);
 }
 
 } // namespace jittor

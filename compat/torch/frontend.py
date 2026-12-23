@@ -2,12 +2,18 @@
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 from jittor_core import ops as _native_ops
 
+from contextlib import contextmanager
 from functools import update_wrapper
 import numbers as _numbers
 import operator as _operator
 from types import MethodType
 import weakref
 from typing import Any, Callable, Optional
+
+from ._shared_storage import (
+    _SHARED_MEMORY_HANDLE, _SHARED_MEMORY_SPEC, _shared_numpy_dtype,
+    _tensor_from_shared_memory, share_tensor_memory,
+)
 
 
 def _is_size_argument(value):
@@ -178,6 +184,11 @@ def _placement_request(backend, device, like=None, default_placement=True):
         return 0, 0
     if name not in ("cuda", "npu"):
         raise NotImplementedError("native Tensor placement does not support device %r" % str(device))
+    if name == "npu":
+        # The caller still owns a Python/GIL boundary here, before native
+        # execution may enter a worker or a driver wait.
+        from .installers.npu_lifecycle import _lazy_init
+        _lazy_init()
     core = backend.core
     registered, default_accel, counts = _backend_accel_info(core)
     selected = "acl" if name == "npu" else default_accel
@@ -283,6 +294,15 @@ class tensor_frontend:
         return False
 
 
+@contextmanager
+def tensor_frontend_like(reference):
+    """Allocate internal operands on the input device, including its ordinal."""
+    from jittor._core.var import device_scope_like
+    with tensor_frontend(type(reference), like=reference, default_placement=False):
+        with device_scope_like(reference, prefer_reference=True):
+            yield
+
+
 class FrontendFactory:
     """Explicit callable/descriptor holding a native factory and frontend type."""
 
@@ -376,7 +396,7 @@ def make_tensor_type(backend):
     from .wrapper_subclass import tensor_make_wrapper_subclass
     tensor_type = _TensorMeta("Tensor", (backend.Var,), {
         "__module__": "torch",
-        "__slots__": ("__weakref__",),
+        "__slots__": () if getattr(backend.Var, "__weakrefoffset__", 0) else ("__weakref__",),
         "__torch_function__": staticmethod(_api_c_mod__disabled_torch_function_impl),
         "_frontend_backend": backend,
         "_frontend_autograd_policy": 3,
@@ -532,6 +552,8 @@ def parameter_new(cls, data=None, requires_grad=True):
         else:
             source = data if isinstance(data, backend.Var) else backend.array(data)
             value = backend.Var.detach(source)
+            if getattr(source, "_jittor_torch_meta", False):
+                value._jittor_torch_meta = True
     value.requires_grad = bool(requires_grad)
     return value
 
@@ -563,7 +585,11 @@ def make_parameter_type(backend, tensor_type):
     """Bind the native backend and Tensor subtype to stable parameter methods."""
     from .installers.cuda.api import _api_c_mod__disabled_torch_function_impl
     return _ParameterMeta("Parameter", (tensor_type,), {
-        "__module__": "torch.nn.parameter", "__slots__": (),
+        "__module__": "torch.nn.parameter",
+        # Keep framework-owned meta bookkeeping out of Parameter.__dict__.
+        # Empty-weight loaders forward that public dictionary to the original
+        # Parameter constructor, whose signature accepts no internal keywords.
+        "__slots__": ("_jittor_torch_meta",),
         "_parameter_backend": backend, "_frontend_result_type": tensor_type,
         "_torch_compat_type": True, "_torch_is_base_parameter": True,
         "__torch_function__": staticmethod(_api_c_mod__disabled_torch_function_impl),
@@ -587,13 +613,6 @@ def make_buffer_type(backend, tensor_type):
 #: has seen, see `jittor/nn/backends/cudnn.py` -- which a pickle or a copy of
 #: the tensor must not carry.
 _RUNTIME_CACHES = ("_jittor_conv_filter",)
-
-# A shared-memory tensor keeps the OS mapping alive on its Python holder.  The
-# handle itself is deliberately not pickled; a spawned process reopens the
-# mapping by name in rebuild_shared_tensor below.
-_SHARED_MEMORY_HANDLE = "_torch_shared_memory_handle"
-_SHARED_MEMORY_SPEC = "_torch_shared_memory_spec"
-
 
 def _python_state(value):
     state = value.__dict__.copy()
@@ -642,104 +661,6 @@ def reduce_tensor(value):
     )
 
 
-def _shared_numpy_dtype(dtype):
-    import numpy as np
-    return {
-        "bool": np.bool_, "uint8": np.uint8, "int8": np.int8,
-        "uint16": np.uint16, "int16": np.int16,
-        "uint32": np.uint32, "int32": np.int32,
-        "uint64": np.uint64, "int64": np.int64,
-        "float16": np.float16, "float32": np.float32,
-        "float64": np.float64, "complex64": np.complex64,
-        "complex128": np.complex128,
-    }.get(dtype)
-
-
-def _tensor_from_shared_memory(tensor_type, name, shape, dtype):
-    """Open name and make a CPU Var that aliases its bytes without a copy."""
-    import numpy as np
-    from multiprocessing import shared_memory
-
-    backend = tensor_type._frontend_backend
-    np_dtype = _shared_numpy_dtype(dtype)
-    raw_dtype = np.uint16 if dtype == "bfloat16" else np_dtype
-    if raw_dtype is None:
-        raise TypeError("share_memory_ does not support dtype %s" % dtype)
-    handle = shared_memory.SharedMemory(name=name)
-    array = np.ndarray(tuple(shape), dtype=raw_dtype, buffer=handle.buf)
-    # reuse_array makes ArrayOp retain the ndarray allocation instead of
-    # copying it.  Disable the usual 64->32 narrowing and force host placement:
-    # both are required for the reopened Var to address the exact shared bytes.
-    with backend.flag_scope(use_cuda=0, reuse_array=1,
-                            auto_convert_64_to_32=0):
-        value = backend.array(array)
-        if dtype == "bfloat16":
-            value = backend.reinterpret_view(value, tuple(shape), "bfloat16")
-    value = tensor_type(value).detach()
-    setattr(value, _SHARED_MEMORY_HANDLE, handle)
-    setattr(value, _SHARED_MEMORY_SPEC,
-            (name, tuple(int(s) for s in shape), dtype))
-    return value
-
-
-def share_tensor_memory(value):
-    """Share an independent CPU tensor before creating views or aliases.
-
-    Shared base tensors and full detached aliases support spawn transport.
-    Derived views must be recreated in the child from the shared base.
-    """
-    if getattr(value, _SHARED_MEMORY_SPEC, None) is not None:
-        return value
-    if bool(getattr(value, "is_cuda", False)):
-        # Matches Torch's no-op for CUDA; this does not provide CUDA IPC.
-        return value
-
-    if value._is_view() or value._has_storage_aliases():
-        raise NotImplementedError(
-            "share_memory_ requires an independent CPU tensor; "
-            "call it before creating views or detached aliases")
-
-    import numpy as np
-    from multiprocessing import shared_memory
-
-    dtype = _jittor_dtype_name(value.dtype)
-    np_dtype = _shared_numpy_dtype(dtype)
-    raw_dtype = np.uint16 if dtype == "bfloat16" else np_dtype
-    if raw_dtype is None:
-        raise TypeError("share_memory_ does not support dtype %s" % dtype)
-    shape = tuple(int(s) for s in value.shape)
-    nbytes = int(value.numel()) * np.dtype(raw_dtype).itemsize
-    # SharedMemory refuses size=0.  A one-byte mapping still correctly backs a
-    # zero-element ndarray and has no observable tensor element.
-    handle = shared_memory.SharedMemory(create=True, size=max(1, nbytes))
-    shared_array = np.ndarray(shape, dtype=raw_dtype, buffer=handle.buf)
-    source = np.asarray(value.numpy())
-    if dtype == "bfloat16":
-        # Jittor exports bfloat16 through float32.  Preserve the high 16 bits
-        # that form the actual bfloat16 storage representation.
-        shared_array[...] = (source.astype(np.float32).view(np.uint32) >> 16).astype(np.uint16)
-    else:
-        shared_array[...] = source.astype(raw_dtype, copy=False)
-
-    shared = _tensor_from_shared_memory(type(value), handle.name, shape, dtype)
-    # Keep the creating handle as the owner.  The temporary opener is no longer
-    # needed once its ndarray-backed Var has retained the mapping.
-    opener = getattr(shared, _SHARED_MEMORY_HANDLE)
-    handles = (handle, opener)
-    setattr(shared, _SHARED_MEMORY_HANDLE, handles)
-
-    target = getattr(value, "_torch_data_owner", None)
-    if target is None:
-        target = value
-    target._update(shared, logical_write=False)
-    spec = (handle.name, shape, dtype)
-    setattr(target, _SHARED_MEMORY_HANDLE, handles)
-    setattr(target, _SHARED_MEMORY_SPEC, spec)
-    setattr(value, _SHARED_MEMORY_HANDLE, handles)
-    setattr(value, _SHARED_MEMORY_SPEC, spec)
-    return value
-
-
 def rebuild_shared_tensor(tensor_type, name, shape, dtype, requires_grad):
     value = _tensor_from_shared_memory(tensor_type, name, shape, dtype)
     if requires_grad:
@@ -751,21 +672,25 @@ def rebuild_tensor(tensor_type, array, dtype, requires_grad, device=None):
     # Rebuild the holder without rerunning an application subclass's __init__;
     # pickle restores its Python state after this object has entered the memo.
     backend = tensor_type._frontend_backend
-    with tensor_frontend(tensor_type, device=device):
-        value = backend.array(array, dtype=dtype)
-        # This is a fresh tensor reconstructed from materialized data. Some
-        # factory paths (notably bfloat16, which constructs float32 then casts)
-        # record a producer under enabled gradients, but deepcopy/unpickle must
-        # always yield a leaf. Cut any construction edge before restoring the
-        # saved requires_grad flag.
-        value = value.stop_grad()
-        value.requires_grad = requires_grad
+    # Rebuilt tensors own a fresh leaf. BF16 input requires a cast from
+    # NumPy's float32 representation, which otherwise records a grad edge.
+    with tensor_frontend(tensor_type, device=device), backend.no_grad():
+        value = backend.Var.detach(backend.array(array, dtype=dtype))
+    value.requires_grad = requires_grad
     return value
 
 
 def deepcopy_tensor(value, memo):
     from copy import deepcopy
     from .tensor_object_state import TensorObjectState, get_tensor_object_state
+    if not value.is_leaf:
+        raise RuntimeError(
+            "Only Tensors created explicitly by the user (graph leaves) support the "
+            "deepcopy protocol at the moment. If you were attempting to deepcopy a "
+            "module, this may be because of a torch.nn.utils.weight_norm usage, see "
+            "https://github.com/pytorch/pytorch/pull/103001")
+    if id(value) in memo:
+        return memo[id(value)]
     result = rebuild_tensor(type(value), value.numpy(), _jittor_dtype_name(value.dtype),
                             value.requires_grad, str(value.device))
     memo[id(value)] = result

@@ -22,9 +22,28 @@ import unittest
 import warnings
 
 import numpy as np
+import pytest
 
 import jittor as jt
 import torch
+
+
+@pytest.mark.parametrize("shape", [(), (2,)])
+def test_integer_scalar_multiply_and_loss_reset_keep_detached_inputs(shape):
+    accumulator = torch.zeros(shape)
+    parameter = torch.full(shape, 2.0, requires_grad=True)
+    loss = parameter * 3
+    loss.sum().backward()
+    assert torch.equal(parameter.grad, torch.full_like(parameter, 3.0))
+    for _ in range(2):
+        detached = loss.detach()
+        assert not (detached * 2).requires_grad
+        accumulator = accumulator + detached
+        alias = accumulator.detach()
+        accumulator -= accumulator
+        assert not accumulator.requires_grad
+        assert accumulator.is_leaf
+        assert torch.equal(alias, torch.zeros_like(accumulator))
 
 
 class TestPythonScalarsNeverRequireGrad(unittest.TestCase):

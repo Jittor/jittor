@@ -1104,7 +1104,7 @@ PyObject* make_fast_empty(PyObject* fallback, PyObject* tensor_type,
 #if PY_VERSION_HEX >= 0x03090000
     init_empty_interns();
     static PyMethodDef empty_method = {
-        "empty", reinterpret_cast<PyCFunction>(eager_empty_call),
+        "empty", reinterpret_cast<PyCFunction>(public_call<eager_empty_call>),
         METH_FASTCALL | METH_KEYWORDS, nullptr};
     PyObject* def_dt = get_default_dtype ? get_default_dtype : Py_None;
     PyObjHolder expected_func, expected_args;
@@ -1114,10 +1114,7 @@ PyObject* make_fast_empty(PyObject* fallback, PyObject* tensor_type,
         orig_fresh_empty, dtype_cache, default_impl, ctx_state, def_dt,
         expected_func.obj, expected_args.obj);
     if (!state.obj) return nullptr;
-    PyObjHolder owner;
-    owner.obj = PyObject_GetAttrString(fallback, "__module__");
-    if (!owner.obj) PyErr_Clear();
-    return PyCFunction_NewEx(&empty_method, state.obj, owner.obj);
+    return public_builtin(&empty_method, state.obj);
 #else
     (void)tensor_type; (void)factories_dict; (void)orig_fresh_empty;
     (void)dtype_cache; (void)default_impl; (void)ctx_state; (void)get_default_dtype;
@@ -1132,7 +1129,7 @@ PyObject* make_fast_zeros(PyObject* fallback, PyObject* tensor_type,
 #if PY_VERSION_HEX >= 0x03090000
     init_empty_interns();
     static PyMethodDef zeros_method = {
-        "zeros", reinterpret_cast<PyCFunction>(eager_zeros_call),
+        "zeros", reinterpret_cast<PyCFunction>(public_call<eager_zeros_call>),
         METH_FASTCALL | METH_KEYWORDS, nullptr};
     PyObject* def_dt = get_default_dtype ? get_default_dtype : Py_None;
     PyObjHolder expected_func, expected_args;
@@ -1142,10 +1139,7 @@ PyObject* make_fast_zeros(PyObject* fallback, PyObject* tensor_type,
         Py_None, dtype_cache, default_impl, ctx_state, def_dt,
         expected_func.obj, expected_args.obj);
     if (!state.obj) return nullptr;
-    PyObjHolder owner;
-    owner.obj = PyObject_GetAttrString(fallback, "__module__");
-    if (!owner.obj) PyErr_Clear();
-    return PyCFunction_NewEx(&zeros_method, state.obj, owner.obj);
+    return public_builtin(&zeros_method, state.obj);
 #else
     (void)tensor_type; (void)dtype_cache; (void)default_impl; (void)ctx_state; (void)get_default_dtype;
     Py_INCREF(fallback);
@@ -4935,27 +4929,27 @@ PyObject* make_fast_functional_dispatch(PyObject* name_obj, PyObject* fallback,
     if (!name) return nullptr;
 
     static PyMethodDef defs[11] = {
-        {"dropout",     reinterpret_cast<PyCFunction>(fast_functional_call<FOP_DROPOUT>),     METH_FASTCALL | METH_KEYWORDS,
+        {"dropout",     reinterpret_cast<PyCFunction>(public_call<fast_functional_call<FOP_DROPOUT>>),     METH_FASTCALL | METH_KEYWORDS,
          "dropout($self, /, input, p=0.5, training=True, inplace=False)\n--\n\nRandomly zeroes some elements of the input tensor during training."},
-        {"relu",        reinterpret_cast<PyCFunction>(fast_functional_call<FOP_RELU>),        METH_FASTCALL | METH_KEYWORDS,
+        {"relu",        reinterpret_cast<PyCFunction>(public_call<fast_functional_call<FOP_RELU>>),        METH_FASTCALL | METH_KEYWORDS,
          "relu($self, /, x, inplace=False)\n--\n\nApplies the rectified linear unit function element-wise."},
-        {"silu",        reinterpret_cast<PyCFunction>(fast_functional_call<FOP_SILU>),        METH_FASTCALL | METH_KEYWORDS,
+        {"silu",        reinterpret_cast<PyCFunction>(public_call<fast_functional_call<FOP_SILU>>),        METH_FASTCALL | METH_KEYWORDS,
          "silu($self, /, x, inplace=False)\n--\n\nApplies the Sigmoid Linear Unit (SiLU) function element-wise."},
-        {"gelu",        reinterpret_cast<PyCFunction>(fast_functional_call<FOP_GELU>),        METH_FASTCALL | METH_KEYWORDS,
+        {"gelu",        reinterpret_cast<PyCFunction>(public_call<fast_functional_call<FOP_GELU>>),        METH_FASTCALL | METH_KEYWORDS,
          "gelu($self, /, x, approximate='none')\n--\n\nApplies the Gaussian Error Linear Units function."},
-        {"softmax",     reinterpret_cast<PyCFunction>(fast_functional_call<FOP_SOFTMAX>),     METH_FASTCALL | METH_KEYWORDS,
+        {"softmax",     reinterpret_cast<PyCFunction>(public_call<fast_functional_call<FOP_SOFTMAX>>),     METH_FASTCALL | METH_KEYWORDS,
          "softmax($self, /, input, dim=-1, _stacklevel=3, dtype=None)\n--\n\nApplies a softmax function."},
-        {"log_softmax", reinterpret_cast<PyCFunction>(fast_functional_call<FOP_LOG_SOFTMAX>), METH_FASTCALL | METH_KEYWORDS,
+        {"log_softmax", reinterpret_cast<PyCFunction>(public_call<fast_functional_call<FOP_LOG_SOFTMAX>>), METH_FASTCALL | METH_KEYWORDS,
          "log_softmax($self, /, input, dim=None, _stacklevel=3, dtype=None)\n--\n\nApplies a softmax followed by a logarithm."},
-        {"rms_norm",    reinterpret_cast<PyCFunction>(fast_functional_call<FOP_RMS_NORM>),    METH_FASTCALL | METH_KEYWORDS,
+        {"rms_norm",    reinterpret_cast<PyCFunction>(public_call<fast_functional_call<FOP_RMS_NORM>>),    METH_FASTCALL | METH_KEYWORDS,
          "rms_norm($self, /, input, normalized_shape, weight=None, eps=None)\n--\n\nApplies Root Mean Square Layer Normalization."},
-        {"layer_norm",  reinterpret_cast<PyCFunction>(fast_functional_call<FOP_LAYER_NORM>),  METH_FASTCALL | METH_KEYWORDS,
+        {"layer_norm",  reinterpret_cast<PyCFunction>(public_call<fast_functional_call<FOP_LAYER_NORM>>),  METH_FASTCALL | METH_KEYWORDS,
          "layer_norm($self, /, x, normalized_shape, weight=1, bias=0, eps=1e-05, elementwise_affine=True)\n--\n\nApplies Layer Normalization."},
-        {"conv2d",      reinterpret_cast<PyCFunction>(fast_functional_call<FOP_CONV2D>),      METH_FASTCALL | METH_KEYWORDS,
+        {"conv2d",      reinterpret_cast<PyCFunction>(public_call<fast_functional_call<FOP_CONV2D>>),      METH_FASTCALL | METH_KEYWORDS,
          "conv2d($self, /, input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1)\n--\n\nApplies a 2D convolution."},
-        {"conv1d",      reinterpret_cast<PyCFunction>(fast_functional_call<FOP_CONV1D>),      METH_FASTCALL | METH_KEYWORDS,
+        {"conv1d",      reinterpret_cast<PyCFunction>(public_call<fast_functional_call<FOP_CONV1D>>),      METH_FASTCALL | METH_KEYWORDS,
          "conv1d($self, /, input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1)\n--\n\nApplies a 1D convolution."},
-        {"embedding",   reinterpret_cast<PyCFunction>(fast_functional_call<FOP_EMBEDDING>),   METH_FASTCALL | METH_KEYWORDS,
+        {"embedding",   reinterpret_cast<PyCFunction>(public_call<fast_functional_call<FOP_EMBEDDING>>),   METH_FASTCALL | METH_KEYWORDS,
          "embedding($self, /, input, weight, padding_idx=None, max_norm=None, norm_type=2.0, scale_grad_by_freq=False, sparse=False)\n--\n\nA simple lookup table that looks up embeddings in a fixed dictionary and size."},
     };
     int idx = -1;
@@ -4981,10 +4975,7 @@ PyObject* make_fast_functional_dispatch(PyObject* name_obj, PyObject* fallback,
         param_type ? param_type : Py_None, autocast_order, tid_obj.obj,
         extra ? extra : Py_None));
     if (!state.obj) return nullptr;
-    PyObject* owner = PyObject_GetAttrString(fallback, "__module__");
-    if (!owner) { PyErr_Clear(); owner = Py_None; Py_INCREF(owner); }
-    PyObjHolder owner_hold(owner);
-    return PyCFunction_NewEx(&defs[idx], state.obj, owner_hold.obj);
+    return public_builtin(&defs[idx], state.obj, "torch.nn.functional");
 }
 
 } // namespace jittor

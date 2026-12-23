@@ -64,6 +64,44 @@ class TestTensorMeanDtype(unittest.TestCase):
                     with self.assertRaises(TypeError):
                         operation(dtype=output_dtype)
 
+    def test_reduction_dtype_is_keyword_only_and_rejects_strings(self):
+        x = torch.tensor([2, 3], dtype=torch.int32)
+        for name in ("mean", "prod"):
+            method = getattr(x, name)
+            function = getattr(torch, name)
+            for invalid in (torch.float64, float, "float64", "torch.float64"):
+                with self.subTest(name=name, argument=invalid):
+                    with self.assertRaises(TypeError):
+                        method(invalid)
+                    with self.assertRaises(TypeError):
+                        function(x, invalid)
+            with self.assertRaises(TypeError):
+                function(x, dtype="torch.int64")
+
+    def test_mean_checks_input_before_inferring_an_output_dtype(self):
+        for dtype in (torch.bool, torch.int32, torch.int64):
+            with self.subTest(dtype=dtype):
+                x = torch.tensor([1, 0], dtype=dtype)
+                with self.assertRaisesRegex(RuntimeError, "floating point or complex"):
+                    x.mean()
+                target = torch.tensor(17., dtype=torch.float64)
+                with self.assertRaises(RuntimeError):
+                    torch.mean(x, dim=0, out=target)
+                self.assertEqual(target.item(), 17.)
+                result = torch.mean(x, dim=0, dtype=torch.float64, out=target)
+                self.assertIs(result, target)
+                self.assertEqual(result.item(), 0.5)
+                self.assertEqual(x.prod().dtype, torch.int64)
+
+    def test_bad_product_dtype_does_not_reach_cast_or_change_the_output(self):
+        x = torch.tensor([2., 3.])
+        target = torch.tensor(17., dtype=torch.float64)
+        with self.assertRaises(TypeError):
+            torch.prod(x, dim=0, dtype="float64", out=target)
+        with self.assertRaises(RuntimeError):
+            torch.prod(x, dim=0, dtype=torch.float32, out=target)
+        self.assertEqual(target.item(), 17.)
+
     def test_python_float_dtype_alias(self):
         tensor = torch.tensor([1.0, 3.0])
         for operation, expected in ((tensor.mean, 2.0), (tensor.prod, 3.0)):

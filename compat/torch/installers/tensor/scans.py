@@ -1,17 +1,12 @@
-"""Torch tensor scans ownership."""
-from importlib import import_module as _import_module
+"""Torch tensor scans using the installer's original sum and product functions."""
+from importlib import import_module
+
+import jittor as jt
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 
-_OWNER = None
+from .reductions import _reduction_dtype
 
-
-def _get_owner():
-    global _OWNER
-    owner = _OWNER
-    if owner is None:
-        owner = _import_module(__package__)
-        _OWNER = owner
-    return owner
+_owner = import_module(__package__)
 
 
 def _assign_out(out, value):
@@ -20,49 +15,27 @@ def _assign_out(out, value):
     return out
 
 
-def _cumulative(native, input, dim, dtype, out):
-    # ACL's aclnnCumsum SEGFAULTs on bool input (transformers builds position_ids
-    # via mask.cumsum(-1)); Torch promotes bool/uint8 to int64 anyway, so casting
-    # first matches Torch and dodges the crash.
-    _owner = _get_owner()
-    if dtype is not None and out is not None:
-        if _owner._dtype_to_str(dtype) != _jittor_dtype_name(out.dtype):
-            raise RuntimeError("cumsum: dtype must match the out tensor dtype")
-    if isinstance(input, _owner.jt.Var):
-        target_dtype = dtype if dtype is not None else (out.dtype if out is not None else None)
-        if target_dtype is None and _jittor_dtype_name(input.dtype) in (
-                "bool", "uint8", "uint16", "uint32", "uint64", "int8", "int16", "int32"):
-            target_dtype = "int64"
-        if target_dtype is not None:
-            input = input.cast(_owner._dtype_to_str(target_dtype))
-    result = native(input, dim)
-    if out is not None:
-        return _owner._assign_out(out, result)
-    return result
-
-
 def cumsum(input, dim=-1, dtype=None, out=None, axis=None, **kwargs):
-    """Return a cumulative sum along ``dim`` with Torch's dtype promotion."""
-    _owner = _get_owner()
-    return _owner._cumulative(
-        _owner._NATIVE_CUMSUM, input, dim if axis is None else axis, dtype, out)
+    """Return a cumulative sum along dim with Torch's dtype promotion."""
+    # Promote before dispatch. On ACL this also keeps boolean position masks
+    # out of the unsupported native aclnnCumsum path.
+    if isinstance(input, jt.Var):
+        target = _reduction_dtype("cumsum", input, dtype, out)
+        if target is not None:
+            input = input.cast(target)
+    result = _owner._NATIVE_CUMSUM(input, dim if axis is None else axis)
+    return _assign_out(out, result) if out is not None else result
 
 
 def cumprod(input, dim=-1, dtype=None, out=None, axis=None, **kwargs):
     """Return a cumulative product along ``dim`` with Torch's dtype promotion."""
     from jittor._core.var import device_scope_like
-    owner = _get_owner()
     dim = dim if axis is None else axis
     if not -max(input.ndim, 1) <= dim < max(input.ndim, 1):
         raise IndexError("cumprod dimension out of range")
-    target = dtype if dtype is not None else (out.dtype if out is not None else None)
-    if dtype is not None and out is not None and dtype != out.dtype:
-        raise RuntimeError("cumprod: dtype must match the out tensor dtype")
+    target_name = _reduction_dtype("cumprod", input, dtype, out)
     input_name = _jittor_dtype_name(input.dtype)
-    if target is None and (input_name == "bool" or input_name.startswith(("int", "uint"))):
-        target = "int64"
-    target_name = owner._dtype_to_str(target) if target is not None else None
-    result = input if target is None else input.cast(target_name)
+    result = input if target_name is None else input.cast(target_name)
     name = _jittor_dtype_name(result.dtype)
     with device_scope_like(input):
         if result.ndim == 0 or result.numel() == 0:
@@ -82,7 +55,7 @@ def cumprod(input, dim=-1, dtype=None, out=None, axis=None, **kwargs):
                     candidate = input.cast("int64").cast(target_name)
                 dispatched = kernel(candidate, actual_dim)
                 if dispatched is not None:
-                    return owner._assign_out(out, dispatched) if out is not None else dispatched
+                    return _assign_out(out, dispatched) if out is not None else dispatched
             if name == "float64" or name.startswith(("int", "uint")):
                 # Inclusive doubling scan keeps integer products exact, including
                 # wraparound, and keeps double products in the autograd graph.
@@ -95,8 +68,8 @@ def cumprod(input, dim=-1, dtype=None, out=None, axis=None, **kwargs):
                     prefix = result.narrow(actual_dim, 0, stride)
                     tail = result.narrow(actual_dim, stride, width - stride)
                     earlier = result.narrow(actual_dim, 0, width - stride)
-                    result = owner.jt.concat((prefix, earlier * tail), dim=actual_dim)
+                    result = jt.concat((prefix, earlier * tail), dim=actual_dim)
                     stride *= 2
             else:
-                result = owner._NATIVE_CUMPROD(result, dim)
-    return owner._assign_out(out, result) if out is not None else result
+                result = _owner._NATIVE_CUMPROD(result, dim)
+    return _assign_out(out, result) if out is not None else result

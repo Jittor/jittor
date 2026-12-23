@@ -16,11 +16,25 @@ vmap.py's ``_apply_real``/``_apply_imag``); this was purely a recognition gap
 in the compat alias.
 """
 import numpy as np
-import torch
 
 
 def test_real_imag_recognize_batched_var():
+    # Native vmap permanently patches grad and matmul. Keep the numerical
+    # check out of the worker that also verifies their initial bindings.
     import jittor as jt
+    from _helpers.child_process import run_python_child
+
+    grad, matmul = jt.grad, jt.Var.__matmul__
+    child = run_python_child([__file__], merge_stderr=True)
+    assert child.returncode == 0, child.stdout
+    assert "verified batched real and imag" in child.stdout.splitlines(), child.stdout
+    assert jt.grad is grad
+    assert jt.Var.__matmul__ is matmul
+
+
+def _check_real_imag_recognize_batched_var():
+    import jittor as jt
+    import torch
 
     x = jt.array((np.random.RandomState(0).randn(4, 3)
                   + 1j * np.random.RandomState(1).randn(4, 3)).astype("complex64"))
@@ -39,6 +53,7 @@ def test_vmap_preserves_tuple_list_dict_and_namedtuple_outputs():
     # D-10: per-example vmap fallback must preserve structured outputs and
     # honor per-leaf out_dims instead of flattening through jt.array(r).
     import collections
+    import torch
 
     x = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
 
@@ -69,3 +84,8 @@ def test_vmap_preserves_tuple_list_dict_and_namedtuple_outputs():
     assert out_nested.first.tolist() == [[1.0, 2.0], [3.0, 4.0]]
     assert out_nested.rest[0].tolist() == [3.0, 7.0]
     assert out_nested.rest[1].tolist() == [1.5, 3.5]
+
+
+if __name__ == "__main__":
+    _check_real_imag_recognize_batched_var()
+    print("verified batched real and imag")

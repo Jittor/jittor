@@ -320,8 +320,6 @@ class device:
     def __eq__(self, other):
         if isinstance(other, device):
             return self.type == other.type and self.index == other.index
-        if isinstance(other, str):
-            return str(self) == other or self.type == other
         return NotImplemented
 
     def __hash__(self):
@@ -476,6 +474,8 @@ def _normalize_device_arg(raw_dev, api_name):
                     raise RuntimeError("Invalid device string: %r" % (raw_dev,)) from None
                 if idx < 0:
                     raise RuntimeError("Device index must be non-negative: %r" % (raw_dev,))
+                if head == "meta":
+                    return device("meta", idx)
             return bare
         device(head)
     else:

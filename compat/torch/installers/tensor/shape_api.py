@@ -1,11 +1,19 @@
 """Stable Torch shape and reduction adapters using native Tensor operations."""
-from ...context import get_install_context
-from . import jt, np, dtype, _jittor_dtype_name, _dtype_to_str, _diff, _trapz, nn
-from .method_api import _ip, _tensor_pow
-from ...amp import _autocast_fp32_call
+import numpy as np
+
+import jittor as jt
+from jittor import nn
+from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 from jittor.backends.cuda.kernels.indexing.index_add_cuda import (
     try_index_add_inplace_cuda as _try_index_add_inplace_cuda,
 )
+
+from ...amp import _autocast_fp32_call
+from ...context import get_install_context
+from ...functional import _diff, _trapz
+from ...types import _dtype_to_str, dtype
+from .method_api import _ip, _tensor_pow
+from .reductions import _is_scalar_dtype_alias, _reduction_dtype
 
 
 def _torch_view_base(self):
@@ -518,6 +526,10 @@ def _validate_scalar_reduce_dims(requested):
 def _plain_reduce(name, self, *a, **k):
     orig = get_install_context(jt).state["tensor_shape_api"]["reductions"][name]
     a, k = _norm_reduce_kw(a, k)
+    if name == 'mean':
+        # Mean keeps the selected input dtype, including explicit dtype/out.
+        # Native AMP must not narrow an FP32 sum/divide inside Torch autocast.
+        return _autocast_fp32_call(orig, self, *a, eligible=False, **k)
     return orig(self, *a, **k)
 
 
@@ -538,33 +550,22 @@ def _axis_reduce(name, self, *a, **k):
     return orig(self, *a, **k)
 
 
-def _reduction_dtype(name, requested):
-    if (not isinstance(requested, dtype)
-            and not any(requested is scalar for scalar in (bool, int, float, complex))):
-        raise TypeError("%s(): argument 'dtype' must be torch.dtype" % name)
-    target = 'complex128' if requested is complex else _dtype_to_str(requested)
-    if name == 'mean' and not target.startswith(('float', 'bfloat', 'complex')):
-        raise RuntimeError(
-            'mean(): could not infer output dtype. Optional dtype must be '
-            'either a floating point or complex dtype. Got: %s' % target)
-    return target
+def _reduction_options(name, tensor, args, kwargs):
+    # Torch takes dtype by keyword. Validate the public argument before
+    # introducing any internal Jittor dtype names for cast or promotion.
+    if args and (_looks_like_dtype(args[0]) or _is_scalar_dtype_alias(args[0])):
+        raise TypeError("%s(): dtype must be passed by keyword" % name)
+
+    requested = kwargs.pop("dtype", None)
+    out = kwargs.pop("out", None)
+    return _reduction_dtype(name, tensor, requested, out), out
 
 
 def _method_mean(self, *a, **k):
-    # torch casts the input before reducing when dtype is supplied. The native
-    # reduction has no dtype keyword, and passing it through raises TypeError.
-    out = k.pop('out', None)
-    reduce_dtype = k.pop('dtype', None)
-    if reduce_dtype is None and len(a) == 1 and _looks_like_dtype(a[0]):
-        reduce_dtype = a[0]
-        a = a[1:]
-    if out is not None:
-        if reduce_dtype is not None and _reduction_dtype('mean', reduce_dtype) != _jittor_dtype_name(out.dtype):
-            raise RuntimeError("mean(): dtype must match the dtype of out")
-        if reduce_dtype is None:
-            reduce_dtype = out.dtype
+    # The native reduction has no dtype keyword. Cast before reducing.
+    reduce_dtype, out = _reduction_options("mean", self, a, k)
     if reduce_dtype is not None:
-        self = self.cast(_reduction_dtype('mean', reduce_dtype))
+        self = self.cast(reduce_dtype)
     if self.ndim == 0:
         _, k_norm = _norm_reduce_kw(a, dict(k))
         if 'dim' in k_norm or 'dims' in k_norm:
@@ -598,21 +599,8 @@ def _method_mean(self, *a, **k):
 
 
 def _method_prod(self, *a, **k):
-    out = k.pop('out', None)
-    reduce_dtype = k.pop('dtype', None)
-    if reduce_dtype is None and len(a) == 1 and _looks_like_dtype(a[0]):
-        reduce_dtype = a[0]
-        a = a[1:]
-    if out is not None:
-        if reduce_dtype is not None and _reduction_dtype('prod', reduce_dtype) != _jittor_dtype_name(out.dtype):
-            raise RuntimeError("prod(): dtype must match the dtype of out")
-        if reduce_dtype is None:
-            reduce_dtype = out.dtype
-    if reduce_dtype is None and _jittor_dtype_name(self.dtype) in (
-            "bool", "uint8", "int8", "uint16", "int16", "uint32", "int32", "uint64"):
-        reduce_dtype = "int64"
+    reduce_dtype, out = _reduction_options("prod", self, a, k)
     if reduce_dtype is not None:
-        reduce_dtype = reduce_dtype if isinstance(reduce_dtype, str) else _reduction_dtype('prod', reduce_dtype)
         self = self.cast(reduce_dtype)
     if self.ndim == 0:
         a_norm, k_norm = _norm_reduce_kw(a, dict(k))

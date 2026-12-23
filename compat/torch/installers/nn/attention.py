@@ -638,6 +638,15 @@ def _scaled_dot_product_attention_body(query, key, value, attn_mask,
     if route_key is not None and kernel is not None \
             and miss in ("mask", "no_backend", "dtype", "head_dim", "no_training_backend") and len(_ROUTES) < 256:
         _ROUTES[route_key] = (miss, kernel)
+    # CPU SDPA keeps dense heads inside sequence rows even when a packed
+    # projection leaves a gap for K and V. A following transpose and view
+    # must be able to merge the heads without another copy.
+    if (backend == "cpu" and not dropout_p and not enable_gqa
+            and len(q_shape) == 4 and q_shape == out.shape
+            and q_shape[1] > 1 and q_shape[2] > 1):
+        _, head, row, last = query._storage_strides()
+        if last == 1 and head == q_shape[-1] and row >= q_shape[1] * head:
+            return out.transpose(1, 2).contiguous().transpose(1, 2)
     return out
 
 

@@ -1,5 +1,6 @@
 """Publish the stable CUDA API objects on an explicit installation target."""
 
+from ....diagnostics import swallowed
 from .api import (
     CUDAGraph,
     CUDAPluggableAllocator,
@@ -8,12 +9,7 @@ from .api import (
     _EnableTorchFunction,
     _DisableAutocast,
     _DisableTorchDispatch,
-    EXPECTED,
     OutOfMemoryError,
-    ProcessContext,
-    ProcessExitedException,
-    ProcessRaisedException,
-    StorageWeakRef,
     TensorType,
     TorchFunctionMode,
     _CUDA_TENSOR_TYPES,
@@ -105,14 +101,6 @@ from .api import (
     _api_mod_seed,
     _api_mod_set_device,
     _api_mod_synchronize,
-    _api_mp_get_all_sharing_strategies,
-    _api_mp_get_sharing_strategy,
-    _api_mp_reductions_rebuild_cuda_tensor,
-    _api_mp_reductions_rebuild_tensor,
-    _api_mp_reductions_reduce_tensor,
-    _api_mp_set_sharing_strategy,
-    _api_mp_spawn,
-    _api_mp_start_processes,
     _api_mps_current_allocated_memory,
     _api_mps_driver_allocated_memory,
     _api_mps_is_available,
@@ -149,9 +137,14 @@ from .api import (
     is_available,
     jt,
     set_device,
-    swallowed,
 )
 from ...context import InstallContext, registry_for
+
+
+class _LinAlgError(RuntimeError):
+    """Shim-side counterpart of torch._C._LinAlgError."""
+
+    __module__ = "torch._C"
 
 
 def _install_cuda(g, registry=None):
@@ -338,46 +331,6 @@ def _install_cuda(g, registry=None):
                 _mod, "driver_allocated_memory", _api_mps_driver_allocated_memory)
         setattr(g, _dev_ns, _mod)
 
-    if "torch.multiprocessing" not in _modules:
-        import multiprocessing as _mp
-        _modules["torch.multiprocessing"] = _mp
-    g.multiprocessing = _modules["torch.multiprocessing"]
-    # PyTorch's torch.multiprocessing.spawn reports worker failures with these
-    # exceptions; the stdlib spawn module Jittor aliases does not define them.
-    # transformers.test_tensor_parallel_mixin imports them at module load, and
-    # causal-LM test modules import that mixin. The alias can be imported under
-    # either name, and an import performed before this one would create a
-    # second module object, so publish one patched module under both names.
-    import importlib as _importlib
-    _mp_spawn = _importlib.import_module("multiprocessing.spawn")
-    _modules["torch.multiprocessing.spawn"] = _mp_spawn
-    _mp_spawn.ProcessRaisedException = ProcessRaisedException
-    _mp_spawn.ProcessExitedException = ProcessExitedException
-    _mp_spawn.ProcessContext = ProcessContext
-    _mp_spawn.start_processes = _api_mp_start_processes
-    _mp_spawn.spawn = _api_mp_spawn
-    _mp_reductions = _types.ModuleType("torch.multiprocessing.reductions")
-    _mp_reductions.reduce_tensor = _api_mp_reductions_reduce_tensor
-    _mp_reductions.rebuild_cuda_tensor = _api_mp_reductions_rebuild_cuda_tensor
-    _mp_reductions.rebuild_tensor = _api_mp_reductions_rebuild_tensor
-    _mp_reductions.StorageWeakRef = StorageWeakRef
-    _modules["torch.multiprocessing.reductions"] = _mp_reductions
-    try:
-        g.multiprocessing.reductions = _mp_reductions
-        g.multiprocessing.spawn = _api_mp_spawn
-        g.multiprocessing.start_processes = _api_mp_start_processes
-        g.multiprocessing.ProcessContext = ProcessContext
-        g.multiprocessing.ProcessRaisedException = ProcessRaisedException
-        g.multiprocessing.ProcessExitedException = ProcessExitedException
-        if not hasattr(g.multiprocessing, "get_all_sharing_strategies"):
-            g.multiprocessing.get_all_sharing_strategies = _api_mp_get_all_sharing_strategies
-        if not hasattr(g.multiprocessing, "get_sharing_strategy"):
-            g.multiprocessing.get_sharing_strategy = _api_mp_get_sharing_strategy
-        if not hasattr(g.multiprocessing, "set_sharing_strategy"):
-            g.multiprocessing.set_sharing_strategy = _api_mp_set_sharing_strategy
-    except (AttributeError, TypeError) as exc:
-        swallowed("torch/installers/cuda/bindings.py _install_cuda: g.multiprocessing.reductions = _mp_reductions", exc)
-
     if "torch.overrides" not in _modules:
         overrides = _types.ModuleType("torch.overrides")
 
@@ -394,8 +347,6 @@ def _install_cuda(g, registry=None):
 
     if "torch._C" not in _modules:
         c_mod = _types.ModuleType("torch._C")
-        c_mod._TensorMeta = type(getattr(g, "Tensor", jt.Var))
-        c_mod._has_xpu = "xpu" in jt.core.registered_backends()
         # TorchScript/ONNX symbolic functions annotate their arguments and
         # return values with these C++ types. Several transformers models
         # define such annotations at class-creation time (for example
@@ -416,13 +367,6 @@ def _install_cuda(g, registry=None):
         c_mod._EnableTorchFunction = _EnableTorchFunction
         c_mod._DisableAutocast = _DisableAutocast
         c_mod._DisableTorchDispatch = _DisableTorchDispatch
-        c_mod._disabled_torch_function_impl = _api_c_mod__disabled_torch_function_impl
-        for _cls in (getattr(g, "Tensor", None), getattr(getattr(g, "nn", None), "Parameter", None)):
-            if _cls is not None and not hasattr(_cls, "__torch_function__"):
-                try:
-                    _cls.__torch_function__ = staticmethod(_api_c_mod__disabled_torch_function_impl)
-                except TypeError as exc:
-                    swallowed("torch/installers/cuda/bindings.py _install_cuda: _cls.__torch_function__", exc)
         if hasattr(g, "Size"):
             c_mod.Size = g.Size
         functorch_c = _types.ModuleType("torch._C._functorch")
@@ -455,6 +399,23 @@ def _install_cuda(g, registry=None):
         _modules["torch._C._cpu"] = cpu_c
         _modules["torch._C._functorch"] = functorch_c
     g._C = _modules["torch._C"]
+    # A registry may already contain _C when the frontend classes arrive.
+    if not hasattr(g._C, "_disabled_torch_function_impl"):
+        g._C._disabled_torch_function_impl = _api_c_mod__disabled_torch_function_impl
+    for cls in (getattr(g, "Tensor", None), getattr(getattr(g, "nn", None), "Parameter", None)):
+        if cls is not None and not hasattr(cls, "__torch_function__"):
+            try:
+                cls.__torch_function__ = staticmethod(g._C._disabled_torch_function_impl)
+            except TypeError as exc:
+                swallowed("install default __torch_function__ on the frontend type", exc)
+    # A detached registry can bind the device namespaces before its Tensor
+    # frontend. Only publish unbound methods from the owning frontend.
+    if hasattr(g, "Tensor") and not hasattr(g._C, "TensorBase"):
+        g._C.TensorBase = g.Tensor
+        g._C._TensorMeta = type(g.Tensor)
+    g._C._has_xpu = "xpu" in jt.core.registered_backends()
+    if not hasattr(g._C, "_LinAlgError"):
+        g._C._LinAlgError = _LinAlgError
     if not hasattr(g, "TensorType"):
         g.TensorType = TensorType
     if not hasattr(g, "DeviceObjType") and hasattr(g, "device"):
@@ -563,70 +524,9 @@ def _install_cuda(g, registry=None):
 
 
 def _install_version(g, registry=None):
-    """Install torch.version for libraries that probe torch.cuda/hip versions."""
-    _modules = registry_for(g, registry).module_map
-    import types as _types
-    torch_api_version = "2.11.0"
-    jittor_version = getattr(g, "__jittor_version__", getattr(g, "__version__", getattr(jt, "__version__", None)))
-    g.__jittor_version__ = jittor_version
-    g.__torch_version__ = torch_api_version
-    version = _types.ModuleType("torch.version")
-    version.__version__ = torch_api_version
-    version.jittor = jittor_version
-    compiler = getattr(jt, "compiler", None)
-    config = getattr(compiler, "build_config", None)
-    if getattr(config, "has_rocm", False):
-        version.cuda = None
-        version.hip = config.resources.get("hip_version")
-        if not isinstance(version.hip, str) or not version.hip:
-            raise RuntimeError("ROCm build metadata is missing the HIP SDK version")
-    else:
-        try:
-            nv = getattr(compiler, "nvcc_version", None)
-            version.cuda = ".".join(map(str, nv[:2])) if nv else None
-        except EXPECTED as exc:
-            swallowed("torch/installers/cuda/bindings.py _install_version: nv = getattr(getattr(jt, 'compiler', None), 'nvcc_versi...", exc)
-            version.cuda = None
-        version.hip = None
-    version.xpu = None
-    version.git_version = "jittor"
-    _modules["torch.version"] = version
-    g.version = version
-    from ...core_install_api import TorchVersion
-    torch_version_mod = _types.ModuleType("torch.torch_version")
-    torch_version_mod.TorchVersion = TorchVersion
-    torch_version_mod.internal_version = torch_api_version
-    torch_version_mod.__version__ = TorchVersion(torch_api_version)
-    _modules["torch.torch_version"] = torch_version_mod
-    g.torch_version = torch_version_mod
-    # Configuration queries describe the actual Jittor build behind the
-    # Torch namespace. Do not advertise PyTorch's MKL sparse implementation
-    # based on Jittor's optional oneDNN/BLAS libraries.
-    build_info = getattr(g, "__config__", None)
-    if build_info is None:
-        build_info = _modules.get("torch.__config__")
-    if build_info is None:
-        build_info = _types.ModuleType("torch.__config__")
-    if not hasattr(build_info, "show"):
-        def _show_config():
-            toolkit = (f"HIP Runtime {version.hip}" if version.hip else
-                       f"CUDA {version.cuda}" if version.cuda else "CPU")
-            return (f"Jittor {jittor_version} (Torch API {torch_api_version})\n"
-                    f"  - {toolkit}\n"
-                    "  - Torch native backend: USE_MKL=OFF")
-        build_info.show = _show_config
-    if not hasattr(build_info, "parallel_info"):
-        build_info.parallel_info = lambda: (
-            f"Jittor parallel backend (HIP {version.hip})" if version.hip
-            else f"Jittor parallel backend (CUDA {version.cuda})" if version.cuda
-            else "Jittor parallel backend (CPU)"
-        )
-    if not hasattr(build_info, "_cxx_flags"):
-        build_info._cxx_flags = lambda: ""
-    _modules["torch.__config__"] = build_info
-    g.__config__ = build_info
-
-
+    """Route legacy version installation through the frontend's publisher."""
+    from ...torch_version import publish_version
+    publish_version(g, jt, registry_for(g, registry))
 def _install_accelerator(g, registry=None):
     """torch.accelerator: the device-agnostic surface newer torch code uses.
 
@@ -681,6 +581,5 @@ def _install_accelerator(g, registry=None):
 def install(ctx):
     g = ctx.jittor_module
     _install_cuda(g, ctx.registry)
-    _install_version(g, ctx.registry)
     _install_accelerator(g, ctx.registry)
     _register_cuda_fidelity(ctx)

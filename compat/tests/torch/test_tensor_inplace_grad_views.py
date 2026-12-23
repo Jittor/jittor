@@ -75,6 +75,34 @@ class TestInplaceGradViews:
                 assert rhs.grad is not None
                 np.testing.assert_array_equal(rhs.grad.cpu().numpy(), rhs_gradient)
 
+    def test_bfloat16_division_of_nonleaf_view_retains_its_gradient(self, device):
+        for explicit in (False, True):
+            data = [
+                [[-2., -1.], [0., 1.], [2., 3.], [4., 5.]],
+                [[3., 2.], [1., 0.], [-1., -2.], [-3., -4.]],
+            ]
+            coefficients = [[1., 2.], [-2., 3.], [3., -1.]]
+            inputs = torch.tensor(data, dtype=torch.bfloat16, device=device, requires_grad=True)
+            weights = torch.tensor(coefficients, dtype=torch.bfloat16, device=device, requires_grad=True)
+            reference_inputs = inputs.detach().clone().requires_grad_()
+            reference_weights = weights.detach().clone().requires_grad_()
+            base = torch.nn.functional.linear(inputs, weights)
+            view = base[:, 1:-1]
+            version = base._version
+            if explicit:
+                assert view.div_(0.7 + 1e-7) is view
+            else:
+                view /= 0.7 + 1e-7
+            assert base._version == view._version == version + 1
+            reference = torch.nn.functional.linear(reference_inputs, reference_weights)[:, 1:-1] / (0.7 + 1e-7)
+            view.float().sum().backward()
+            reference.float().sum().backward()
+            for actual, expected in ((base[:, 1:-1], reference), (inputs.grad, reference_inputs.grad),
+                                     (weights.grad, reference_weights.grad)):
+                assert actual is not None and actual.device == expected.device
+                np.testing.assert_allclose(actual.detach().float().cpu().numpy(),
+                                           expected.detach().float().cpu().numpy(), rtol=8e-3, atol=8e-3)
+
     def test_freezing_a_leaf_keeps_detached_storage_aliases(self, device):
         for mutation, expected in _mutations(device):
             root = torch.tensor([3., 4.], device=device, requires_grad=True)

@@ -138,4 +138,3 @@ out0_p[1] = jittor::minstd_float_draw_is_single_step<P0952RejectionUniform>() ? 
     assert bulk[0][0] < 1.0 and bulk[0][0] == np.nextafter(np.float32(1.0), np.float32(0.0))
     for actual, expected in zip(bulk, serial):
         np.testing.assert_array_equal(actual, expected)
-

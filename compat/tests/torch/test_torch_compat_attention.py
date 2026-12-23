@@ -117,13 +117,61 @@ def _acl_sdpa_kernel(implementation):
 
 
 class TestSDPA(Base):
+    def test_cpu_sdpa_packed_query_keeps_heads_mergeable(self):
+        # A packed projection and a dense projection both place heads
+        # inside a sequence row. The result must drop any projection gap.
+        batch, length, heads, width = 2, 7, 3, 8
+        rng = np.random.default_rng(9133)
+        packed = rng.normal(size=(batch, length, 3, heads, width)).astype(np.float32)
+        q, k, v = packed.transpose(2, 0, 3, 1, 4).astype(np.float64)
+        scores = q @ k.swapaxes(-2, -1) / np.sqrt(width)
+        weights = _softmax(scores)
+        expected = weights @ v
+        grad = 2 * expected / expected.size
+        dw = grad @ v.swapaxes(-2, -1)
+        ds = weights * (dw - (dw * weights).sum(axis=-1, keepdims=True))
+        dq = ds @ k / np.sqrt(width)
+        dk = ds.swapaxes(-2, -1) @ q / np.sqrt(width)
+        dv = weights.swapaxes(-2, -1) @ grad
+        reference_grad = np.stack([dq, dk, dv]).transpose(1, 3, 0, 2, 4)
+        with jt.flag_scope(use_cuda=0):
+            x = torch.tensor(packed, requires_grad=True)
+            qkv = x.permute(2, 0, 3, 1, 4)
+            query = qkv[0]
+            key, value = qkv[1].contiguous(), qkv[2].contiguous()
+            attention = torch.nn.functional.scaled_dot_product_attention
+            out = attention(query, key, value)
+            rows = out.transpose(1, 2)
+            self.assertTrue(rows.is_contiguous(), (query.stride(), out.stride()))
+            self.assertEqual(tuple(out.stride()), (length * heads * width, width, heads * width, 1))
+            merged = rows.view(batch, length, -1)
+            self.assertEqual(merged.data_ptr(), out.data_ptr())
+            np.testing.assert_allclose(out.detach().numpy(), expected, rtol=2e-5, atol=2e-6)
+            merged.square().mean().backward()
+            np.testing.assert_allclose(x.grad.numpy(), reference_grad, rtol=2e-5, atol=2e-6)
+            dense_query = query.detach().transpose(1, 2).contiguous().transpose(1, 2)
+            dense = attention(dense_query, key.detach(), value.detach())
+            self.assertTrue(dense.transpose(1, 2).is_contiguous())
+            flat = attention(query.detach().contiguous(), key.detach(), value.detach())
+            self.assertTrue(flat.is_contiguous())
+            np.testing.assert_allclose(flat.numpy(), expected, rtol=2e-5, atol=2e-6)
+            other = attention(dense_query, key.detach(), value.detach()[..., :4].contiguous())
+            self.assertTrue(other.is_contiguous())
+            mask = torch.ones((length, length), dtype=torch.bool, device="cpu")
+            masked = attention(query.detach(), key.detach(), value.detach(), attn_mask=mask)
+            self.assertEqual(masked.stride(), out.stride())
+            np.testing.assert_allclose(masked.numpy(), expected, rtol=2e-5, atol=2e-6)
+            causal = attention(query.detach(), key.detach(), value.detach(), is_causal=True)
+            self.assertEqual(causal.stride(), out.stride())
+            np.testing.assert_allclose(causal[:, :, 0].numpy(), v[:, :, 0], rtol=2e-5, atol=2e-6)
+            dropped = attention(query.detach(), key.detach(), value.detach(), dropout_p=0.25)
+            self.assertTrue(dropped.is_contiguous())
+
     def test_cudnn_layout_survives_execution_between_queries(self):
         from types import SimpleNamespace
         from jittor.backends.cuda.kernels.nn import cudnn_attention_cuda as attention
 
         def check(device):
-            value = torch.zeros((1, 9, 2, 32), device=device).transpose(1, 2)
-
             class SubmittedTranspose:
                 def _transpose_view_axes(self):
                     return ()
@@ -132,15 +180,26 @@ class TestSDPA(Base):
                     value.sync()
                     return (0, 2, 1, 3)
 
-                def _inputs(self):
-                    return value._inputs()
+                def __getattr__(self, name):
+                    # After submission the graph edge may be gone. Keep the
+                    # actual shape and storage descriptors for the stride path.
+                    return getattr(value, name)
 
-                def _input(self, index):
-                    return value._input(index)
-
-            tensor = SubmittedTranspose()
+            source = torch.arange(9 * 2 * 32, dtype=torch.float32, device=device).reshape(1, 9, 2, 32)
             with mock.patch.object(attention, "jt", SimpleNamespace(Var=SubmittedTranspose)):
-                self.assertEqual(attention._physical(tensor), (tensor, False))
+                for contiguous in (True, False):
+                    value = source.transpose(1, 2)
+                    if contiguous:
+                        value = value.contiguous()
+                    tensor = SubmittedTranspose()
+                    physical, sequence_major = attention._physical(tensor)
+                    self.assertEqual(sequence_major, not contiguous)
+                    if contiguous:
+                        self.assertIs(physical, tensor)
+                    else:
+                        self.assertEqual(tuple(physical.shape), tuple(source.shape))
+                        self.assertEqual(physical.data_ptr(), value.data_ptr())
+                        np.testing.assert_array_equal(physical.numpy(), source.numpy())
 
         both_devices(check)
 

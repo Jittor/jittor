@@ -252,18 +252,32 @@ def wrap(f):
             return wrap(candidate)
         module = __import__(module_name, fromlist=[attr])
         return wrap(getattr(module, attr))
+    return _wrap_call(f)
 
+
+def wrap_functional(name, function):
+    """Record the published callable even when a native dispatcher fronts it."""
+    wrapper = _wrap_call(function, name)
+    wrapper.__name__ = wrapper.__qualname__ = name
+    wrapper.__module__ = "torch.nn.functional"
+    return wrapper
+
+
+def _wrap_call(f, functional_name=None):
     @functools.wraps(f)
     def wrapped(*args, **kwargs):
         if not _HAS_FX_PROXY:
             return f(*args, **kwargs)
         proxy = _find_proxy((args, kwargs))
         if proxy is not None:
-            return proxy.tracer.create_proxy(
-                "call_function", f, args, kwargs)
+            target = f
+            if functional_name is not None:
+                from ..context import get_install_context
+                namespace = get_install_context(jt).target_namespace
+                target = getattr(namespace.nn.functional, functional_name)
+            return proxy.tracer.create_proxy("call_function", target, args, kwargs)
         return f(*args, **kwargs)
 
-    wrapped.__wrapped__ = f
     return wrapped
 
 

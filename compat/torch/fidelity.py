@@ -4,6 +4,7 @@ from __future__ import absolute_import
 
 from dataclasses import dataclass
 from enum import Enum
+from types import MethodDescriptorType
 from typing import Dict, Iterable
 from ..transaction import current_transaction, _MISSING
 
@@ -20,15 +21,16 @@ class FidelityRecord:
     level: Fidelity
     detail: str
     implementation: object
+    python_fallback: object = None
 
 
 _REGISTRY: Dict[str, FidelityRecord] = {}
 
 
-def register_fidelity(api, implementation, level, detail):
+def register_fidelity(api, implementation, level, detail, *, python_fallback=None):
     """Register one stable API object and return it unchanged."""
     level = level if isinstance(level, Fidelity) else Fidelity(level)
-    record = FidelityRecord(str(api), level, str(detail), implementation)
+    record = FidelityRecord(str(api), level, str(detail), implementation, python_fallback)
     transaction = current_transaction()
     if transaction is not None:
         transaction.record(_REGISTRY, record.api,
@@ -36,7 +38,7 @@ def register_fidelity(api, implementation, level, detail):
     _REGISTRY[record.api] = record
     # Native descriptors are first-class API owners too, but CPython does not
     # give them a writable attribute dictionary. The registry is authoritative.
-    module = getattr(implementation, "__module__", "")
+    module = getattr(implementation, "__module__", None) or ""
     shared_native = (module == "jittor" or module.startswith("jittor.")) and not module.startswith("jittor.compat.")
     if not shared_native and (
             isinstance(getattr(implementation, "__dict__", None), dict)
@@ -48,6 +50,26 @@ def register_fidelity(api, implementation, level, detail):
             transaction.mutate_attr(implementation, "__torch_fidelity__", level.value)
             transaction.mutate_attr(implementation, "__torch_fidelity_detail__", record.detail)
     return implementation
+
+
+def register_dispatch(api, implementation, fallback):
+    """Keep the published entry and its Python semantics in the same record."""
+    if implementation is fallback:
+        return
+    previous = _REGISTRY.get(api)
+    register_fidelity(
+        api, implementation, previous.level if previous else Fidelity.APPROXIMATE,
+        previous.detail if previous else "Native dispatch with a Python fallback.",
+        python_fallback=fallback,
+    )
+
+
+def register_method_dispatch(owner, prefix, before):
+    """A native installer can replace several methods in one call."""
+    for name, implementation in vars(owner).items():
+        fallback = before.get(name)
+        if isinstance(implementation, MethodDescriptorType) and callable(fallback):
+            register_dispatch(prefix + "." + name, implementation, fallback)
 
 
 def register_api_bindings(namespace, prefix, names, level, detail):
@@ -89,7 +111,9 @@ def fidelity_table(prefix=None):
             "| --- | --- | --- | --- |"]
     for record in fidelity_report(prefix):
         implementation = record.implementation
-        owner = getattr(implementation, "__module__", type(implementation).__module__)
+        owner = getattr(implementation, "__module__", None)
+        if not owner:
+            owner = getattr(implementation, "__objclass__", type(implementation)).__module__
         name = getattr(implementation, "__qualname__", type(implementation).__qualname__)
         rows.append("| %s | %s | %s | %s |" % (
             cell(record.api), record.level.value, cell(owner + "." + name),

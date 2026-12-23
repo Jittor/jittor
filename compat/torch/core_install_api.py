@@ -1,11 +1,9 @@
 """Stable policy APIs and the explicit owner of the Pillow bridge."""
-import operator
 import weakref
-
-from packaging.version import InvalidVersion, Version
 
 import jittor as jt
 from .context import get_install_context
+from .torch_version import TorchVersion
 from .api_delegates import bind_delegates
 from .fidelity import Fidelity, register_fidelity
 from ..stub_policy import allow_stub, set_allow_stub
@@ -13,41 +11,8 @@ from ..diagnostics import EXPECTED, swallowed
 from ..transaction import set_attr
 
 
-class _TorchVersion(str):
-    """Keep the reported version string comparable to release tuples and strings."""
-
-    def _compare(self, other, compare, compare_str):
-        if isinstance(other, tuple):
-            release = Version(".".join(map(str, other)))
-            return compare(Version(self), release)
-        if isinstance(other, str):
-            try:
-                return compare(Version(self), Version(other))
-            except InvalidVersion:
-                return compare_str(self, other)
-        return compare_str(self, other)
-
-    @property
-    def base_version(self):
-        try:
-            return Version(self).base_version
-        except InvalidVersion:
-            return str(self)
-
-    def __lt__(self, other):
-        return self._compare(other, operator.lt, str.__lt__)
-
-    def __le__(self, other):
-        return self._compare(other, operator.le, str.__le__)
-
-    def __gt__(self, other):
-        return self._compare(other, operator.gt, str.__gt__)
-
-    def __ge__(self, other):
-        return self._compare(other, operator.ge, str.__ge__)
-
-
-TorchVersion = _TorchVersion
+# Keep the private spelling for callers of the old version helper.
+_TorchVersion = TorchVersion
 
 
 def compat_allow_stub(value=None):

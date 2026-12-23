@@ -9,6 +9,20 @@ const char* data_keys[] = {
     "_torch_shared_memory_spec", "_torch_shared_memory_view_owner", "_view_base_object"
 };
 
+// Parameter keeps its private meta flag in a slot so loaders can reuse its
+// public __dict__ as constructor kwargs. Only inspect the original CPython
+// member descriptor: a property or a changed descriptor needs Python lookup.
+bool inactive_meta_slot(PyObject* value, PyObject* descriptor, PyObject* key) {
+    if (Py_TYPE(descriptor) != &PyMemberDescr_Type
+            || PyDescr_TYPE(descriptor) != Py_TYPE(value)) return false;
+    PyObjHolder marker;
+    marker.obj = PyObject_GenericGetAttr(value, key);
+    if (marker.obj) return marker.obj == Py_False || marker.obj == Py_None;
+    if (!PyErr_ExceptionMatches(PyExc_AttributeError)) return false;
+    PyErr_Clear();  // An ordinary materialized parameter has an unset slot.
+    return true;
+}
+
 bool plain_data_holder(PyObject* context, PyObject* value) {
     PyObject* records = PyTuple_GET_ITEM(context, 0);
     PyObject* keys = PyTuple_GET_ITEM(context, 2);
@@ -20,17 +34,22 @@ bool plain_data_holder(PyObject* context, PyObject* value) {
             break;
         }
     }
-    bool plain = descriptors && is_var(value);
-    for (Py_ssize_t i=0; plain && i<PyTuple_GET_SIZE(keys); ++i) {
-        PyObject* actual = _PyType_Lookup(Py_TYPE(value), PyTuple_GET_ITEM(keys, i));
+    if (!descriptors || !is_var(value)) return false;
+    // The native meta flag also covers tensors without a Python marker.
+    auto* holder = GET_RAW_PTR(VarHolder, value);
+    if (!holder->var || holder->is_meta()) return false;
+    for (Py_ssize_t i=0; i<PyTuple_GET_SIZE(keys); ++i) {
+        PyObject* key = PyTuple_GET_ITEM(keys, i);
+        PyObject* actual = _PyType_Lookup(Py_TYPE(value), key);
         PyObject* expected = PyTuple_GET_ITEM(descriptors, i);
-        if (actual != (expected == Py_Ellipsis ? nullptr : expected)) plain = false;
+        if (actual != (expected == Py_Ellipsis ? nullptr : expected)) return false;
         // Private descriptors need their Python lookup semantics. Plain None
         // defaults and the false meta flag are equivalent to an absent key.
-        if (i>=4 && i<9 && actual && actual!=Py_None
-                && !(i==5 && actual==Py_False)) plain = false;
+        if (i<4 || i>=9 || !actual || actual==Py_None) continue;
+        if (i==5 && (actual==Py_False || inactive_meta_slot(value, actual, key))) continue;
+        return false;
     }
-    if (!plain || _PyType_Lookup(Py_TYPE(value), PyTuple_GET_ITEM(keys, 9))
+    if (_PyType_Lookup(Py_TYPE(value), PyTuple_GET_ITEM(keys, 9))
             != _PyType_Lookup(&PyjtVarHolder.ht_type, PyTuple_GET_ITEM(keys, 9))) return false;
     PyObject** slot = _PyObject_GetDictPtr(value);
     PyObject* dict = slot ? *slot : nullptr;
@@ -57,7 +76,10 @@ PyObject* plain_metadata_call(PyObject* context, PyObject* value) {
         PyObjHolder parent;
         PyObject* current = value;
         for (int depth=0; ; ++depth) {
-            if (depth==64 || !plain_data_holder(context, current)) Py_RETURN_FALSE;
+            if (depth==64 || !plain_data_holder(context, current)) {
+                if (PyErr_Occurred()) return nullptr;
+                Py_RETURN_FALSE;
+            }
             PyObjHolder next(GET_RAW_PTR(VarHolder, current)->view_base_object());
             if (next.obj == Py_None) Py_RETURN_TRUE;
             // PyObjHolder::assign adopts once; swap releases each previous

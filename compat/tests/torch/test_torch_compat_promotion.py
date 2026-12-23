@@ -277,6 +277,117 @@ class TestBinaryOpPromotion(Base):
                              "int16", dev)
         both_devices(body)
 
+    def test_bitwise_wrapped_scalar_and_nibble_packing_on_cpu(self):
+        with jt.flag_scope(use_cuda=0):
+            codes = torch.tensor([0, 15, 1, 0, 7, 15, 8, 0, 10, 11, 15, 15],
+                                 dtype=torch.uint8, device="cpu")
+            packed = ((codes[::2] << 4) | codes[1::2]).unsqueeze(1)
+            unpacked = torch.empty(codes.numel(), dtype=torch.int32, device="cpu")
+            unpacked[1::2] = packed.reshape(-1) & 0xF
+            unpacked[::2] = packed.reshape(-1) >> 4
+            self.assertEqual(packed.dtype, torch.uint8)
+            self.assertEqual((packed.reshape(-1) >> 4).dtype, torch.uint8)
+            self.assertEqual((packed.reshape(-1) & 0xF).dtype, torch.uint8)
+            self.assertEqual(unpacked.dtype, torch.int32)
+            self.ae(packed.numpy(), [[15], [16], [127], [128], [171], [255]], "pack")
+            self.ae(unpacked.numpy(), codes.numpy(), "unpack")
+
+    def test_bitwise_tensor_promotion_and_reflection_on_cpu(self):
+        with jt.flag_scope(use_cuda=0):
+            values = torch.tensor([128, 2], dtype=torch.uint8, device="cpu")
+            shifts = torch.tensor([[1], [2]], dtype=torch.uint8, device="cpu")
+            shifted = torch.bitwise_right_shift(values, shifts)
+            self.assertEqual(shifted.dtype, torch.uint8)
+            self.ae(shifted.numpy(), [[64, 1], [32, 0]], "tensor broadcasting")
+            mixed = values | torch.tensor([-1, 1], dtype=torch.int8, device="cpu")
+            self.assertEqual(mixed.dtype, torch.int16)
+            self.ae(mixed.numpy(), [-1, 3], "signed and unsigned promotion")
+            reflected = 128 >> torch.tensor([1, 2], dtype=torch.uint8, device="cpu")
+            self.assertEqual(reflected.dtype, torch.uint8)
+            self.ae(reflected.numpy(), [64, 32], "wrapped reflected scalar")
+            self.ae(torch.bitwise_xor(input=values, other=3).numpy(), [131, 1],
+                    "standard function input/other")
+            with self.assertRaisesRegex(TypeError, "multiple values"):
+                torch.bitwise_and(values, 1, input=values)
+            with self.assertRaisesRegex(TypeError, "unexpected keyword"):
+                torch.bitwise_and(values, 1, out=values)
+            signed = torch.tensor([-4, 2], dtype=torch.int16, device="cpu") >> 1
+            self.assertEqual(signed.dtype, torch.int16)
+            self.ae(signed.numpy(), [-2, 1], "arithmetic signed right shift")
+            bools = torch.tensor([False, True], dtype=torch.bool, device="cpu") ^ True
+            self.assertEqual(bools.dtype, torch.bool)
+            self.ae(bools.numpy(), [True, False], "boolean XOR")
+
+    def test_bitwise_shift_out_writes_the_supplied_tensor(self):
+        def body(dev):
+            values = torch.tensor([1, 4], dtype=torch.int16, device=dev)
+            shifts = torch.tensor([[1], [2]], dtype=torch.int16, device=dev)
+            for name, expected in (
+                    ("bitwise_left_shift", [[2, 8], [4, 16]]),
+                    ("bitwise_right_shift", [[0, 2], [0, 1]])):
+                fn = getattr(torch, name)
+                for shape in ((2, 2), (0,)):
+                    out = torch.empty(shape, dtype=values.dtype, device=dev)
+                    result = fn(input=values, other=shifts, out=out)
+                    self.assertIs(result, out)
+                    self.assertEqual(result.device, values.device)
+                    self.assertEqual(result.dtype, values.dtype)
+                    self.assertEqual(tuple(result.shape), (2, 2))
+                    self.ae(result.cpu().numpy(), expected, name)
+                with self.assertRaises(TypeError):
+                    fn(values, shifts, out)
+                with self.assertRaises(TypeError):
+                    getattr(values, name)(shifts, out=out)
+                with self.assertRaises(RuntimeError):
+                    fn(values, shifts, out=torch.empty((2, 2), dtype=torch.bool, device=dev))
+                self.ae(values.cpu().numpy(), [1, 4], "input retained")
+
+        both_devices(body)
+
+    def test_bitwise_raw_var_and_public_tensor_share_the_placement_rule(self):
+        with jt.flag_scope(use_cuda=0):
+            native = jt.array([6, 5], dtype="int32")
+            tensor = torch.tensor([2, 1], dtype=torch.int32, device="cpu")
+            self.assertIs(type(native), jt.Var)
+            for result, expected in (
+                    (native & tensor, [2, 1]), (tensor | native, [6, 5]),
+                    (torch.bitwise_xor(native, tensor), [4, 4]),
+                    (native >> tensor, [1, 2]), (tensor << native, [128, 32])):
+                self.assertIs(type(result), torch.Tensor)
+                self.assertEqual(result.device.type, "cpu")
+                self.assertEqual(result.dtype, torch.int32)
+                self.ae(result.numpy(), expected, "mixed native and frontend")
+
+    def test_bitwise_native_converters_and_reflection_protocol_on_cpu(self):
+        with jt.flag_scope(use_cuda=0):
+            values = torch.tensor([128, 2], dtype=torch.uint8, device="cpu")
+            other = np.array([15, 6], dtype=np.uint8)
+            masked = torch.bitwise_and(values, other)
+            self.assertEqual(masked.dtype, torch.uint8)
+            self.ae(masked.numpy(), [0, 2], "native ndarray conversion")
+            self.ae((values | other).numpy(), [143, 6], "native ndarray operator")
+            self.ae(torch.bitwise_xor(values, [1, 2]).numpy(), [129, 0], "native list conversion")
+            self.ae(([1, 2] & values).numpy(), [0, 2], "native reflected list operator")
+
+            and_token, shift_token = object(), object()
+
+            class ReflectedOperand:
+                def __rand__(self, left):
+                    if left is values:
+                        return and_token
+                    return NotImplemented
+
+                def __rrshift__(self, left):
+                    if left is values:
+                        return shift_token
+                    return NotImplemented
+
+            reflected = ReflectedOperand()
+            self.assertIs(values & reflected, and_token)
+            self.assertIs(values >> reflected, shift_token)
+            with self.assertRaises(TypeError):
+                torch.bitwise_and(values, reflected)
+
     def test_integer_modulo_scalar_follows_divisor_sign(self):
         def body(dev):
             for dtype in ("int32", "int64"):

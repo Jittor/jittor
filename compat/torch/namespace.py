@@ -14,6 +14,9 @@ from typing import Any, cast
 
 _PARENT_BINDING_EXCEPTIONS = frozenset((
     "torch.distributed._composable.fsdp.fully_shard",
+    # The public parent binding is the API function; the registered child is
+    # the Torch spawn module carrying that same function.
+    "torch.multiprocessing.spawn",
 ))
 
 

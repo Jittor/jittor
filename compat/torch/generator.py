@@ -42,9 +42,21 @@ class Generator:
         result._native = None
         return result
 
+    @classmethod
+    def _from_global_acl(cls, index):
+        # A view of the actual per-device runtime RNG, never a CUDA private handle.
+        result = cls.__new__(cls)
+        result.device = _device("npu:%d" % index)
+        result._native = None
+        result._acl_index = int(index)
+        return result
+
     def manual_seed(self, seed):
         from .installers.core import _normalize_seed
         seed = _normalize_seed(seed, integer=True)
+        if hasattr(self, "_acl_index"):
+            jt.core.rng_manual_seed("acl", seed, self._acl_index)
+            return self
         if self._native is None:
             from .installers.core import _manual_seed_cpu
             _manual_seed_cpu(seed)
@@ -56,6 +68,9 @@ class Generator:
         return self
 
     def get_state(self):
+        if hasattr(self, "_acl_index"):
+            from .installers.npu import _pack_rng_state
+            return _pack_rng_state(jt.core.rng_state("acl", self._acl_index))
         from .context import get_install_context
         if self._native is None:
             from .installers.core import _get_rng_state
@@ -69,6 +84,10 @@ class Generator:
                             dtype=owner.uint8, device="cpu")
 
     def set_state(self, state):
+        if hasattr(self, "_acl_index"):
+            from .installers.npu import _unpack_rng_state
+            jt.core.set_rng_state("acl", _unpack_rng_state(state), self._acl_index)
+            return self
         if self._native is None:
             from .installers.core import _set_rng_state
             _set_rng_state(state)
@@ -95,6 +114,8 @@ class Generator:
         return int(self._native.seed()) & ((1 << 64) - 1)
 
     def initial_seed(self):
+        if hasattr(self, "_acl_index"):
+            return int(jt.core.rng_initial_seed("acl", self._acl_index))
         if self._native is None:
             return int(jt.core.rng_initial_seed("cpu"))
         return int(self._native.initial_seed()) & ((1 << 64) - 1)
@@ -106,5 +127,7 @@ class Generator:
         self.set_state(state)
 
     def __reduce__(self):
+        if hasattr(self, "_acl_index"):
+            raise NotImplementedError("Pickling ACL global generator views requires a private ACL owner")
         return type(self), (str(self.device),), self.get_state()
 

@@ -1,5 +1,7 @@
 """Wave 49B regression tests: eager interleaved RoPE pair-assignment and cuBLASLt BF16 GEMM tuning."""
 
+import re
+
 import numpy as np
 import pytest
 import torch
@@ -25,6 +27,17 @@ def _wan_rope(x, freqs_cos, freqs_sin, *, reverse_order=False):
     return out.type_as(x)
 
 
+def _assert_plan(source, *, max_splits, allow_3stage, allow_small_rank=False):
+    calls = re.findall(r"\bjt_lt_check_algo_plans\s*\(([^()]*)\)\s*;", source)
+    assert len(calls) == 1
+    args = [arg.strip() for arg in calls[0].split(",")]
+    assert args[:8] == ["lt", "op", "CUDA_R_16BF", "la", "lb", "lc", "candidates", "wsize"]
+    # The optional trailing flag defaults to false in the shared header.
+    if len(args) == 10:
+        args.append("0")
+    assert tuple(map(int, args[8:])) == (max_splits, int(allow_3stage), int(allow_small_rank))
+
+
 def test_lt_linear_wave49_plan_search_contracts():
     from jittor.backends.cuda.kernels.cublas import lt_linear_cuda as lt
 
@@ -34,19 +47,20 @@ def test_lt_linear_wave49_plan_search_contracts():
     assert "CUBLASLT_MATMUL_STAGES_64x3" in lt._HEADER
     assert "CUBLASLT_MATMUL_STAGES_32x3" in lt._HEADER
     assert "bool allow_3stage" in lt._HEADER
+    assert "bool allow_small_rank = false" in lt._HEADER
 
     # Large compute-bound BF16 biased linear gets 16B alignment hint, unsplit broadcast_op query, and allow_3stage=1.
     src_large = lt._source_cublaslt(2240, 5120, 13824, "bfloat16", capture=False, act="gelu_tanh")
     assert "CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES" in src_large
     assert "add_candidates(broadcast_op, la, bias_layout, wsize, true, false);" in src_large
-    assert "jt_lt_check_algo_plans(lt, op, CUDA_R_16BF, la, lb, lc, candidates, wsize, 0, 1);" in src_large
+    _assert_plan(src_large, max_splits=0, allow_3stage=True)
 
     # Medium-row LLM-like BF16 shape keeps COMPUTE_TYPE primary reduction and allow_3stage=0
     # so DRAM-cold multi-layer LLMs stay on >=4-stage schedules.
     src_llm = lt._source_cublaslt(512, 5120, 5120, "bfloat16", capture=False, act="")
     assert "CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE;" in src_llm
     assert "CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES" not in src_llm
-    assert "jt_lt_check_algo_plans(lt, op, CUDA_R_16BF, la, lb, lc, candidates, wsize, 2, 0);" in src_llm
+    _assert_plan(src_llm, max_splits=2, allow_3stage=False)
 
     # Bias-free _gemm_source keeps COMPUTE_TYPE primary reduction on small LLM shapes
     # while enabling 16B alignment + allow_3stage=1 + unsplit query on compute-bound shapes.
@@ -54,13 +68,18 @@ def test_lt_linear_wave49_plan_search_contracts():
                                      capture_tuning=True, bf16_inference=True, act="")
     assert "CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE;" in src_gemm_small
     assert "CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES" not in src_gemm_small
-    assert "jt_lt_check_algo_plans(lt, op, CUDA_R_16BF, la, lb, lc, candidates, wsize, 0, 0);" in src_gemm_small
+    _assert_plan(src_gemm_small, max_splits=0, allow_3stage=False)
 
     src_gemm_large = lt._gemm_source("fwd", 2048, 2048, 2048, "bfloat16",
                                      capture_tuning=False, bf16_inference=True, act="")
     assert "CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES" in src_gemm_large
     assert "if (8)" in src_gemm_large
-    assert "jt_lt_check_algo_plans(lt, op, CUDA_R_16BF, la, lb, lc, candidates, wsize, 2, 1);" in src_gemm_large
+    _assert_plan(src_gemm_large, max_splits=2, allow_3stage=True)
+
+    src_train = lt._gemm_source("dw", 512, 64, 1024, "bfloat16", capture_tuning=True)
+    _assert_plan(src_train, max_splits=8, allow_3stage=False, allow_small_rank=True)
+    src_infer = lt._gemm_source("fwd", 512, 64, 1024, "bfloat16", capture_tuning=True, bf16_inference=True)
+    _assert_plan(src_infer, max_splits=0, allow_3stage=False)
 
 
 @pytest.mark.cuda

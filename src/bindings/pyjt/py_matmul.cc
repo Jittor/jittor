@@ -898,7 +898,7 @@ PyObject* make_fast_linear(PyObject* fallback, PyObject* tensor_type,
                            PyObject* cublas_matmul_provider,
                            PyObject* lt_linear_header,
                            PyObject* lt_linear_source) {
-    static PyMethodDef def = {"linear", reinterpret_cast<PyCFunction>(fast_linear_call),
+    static PyMethodDef def = {"linear", reinterpret_cast<PyCFunction>(compat_fast_detail::public_call<fast_linear_call>),
         METH_FASTCALL | METH_KEYWORDS,
         "linear($self, /, input, weight, bias=None)\n--\n\nApplies a linear transformation."};
     if (param_type && param_type != Py_None) {
@@ -918,10 +918,7 @@ PyObject* make_fast_linear(PyObject* fallback, PyObject* tensor_type,
         lt_linear_source ? lt_linear_source : Py_None,
         weak_slot.obj));
     if (!state.obj) return nullptr;
-    PyObject* owner = PyObject_GetAttrString(fallback, "__module__");
-    if (!owner) { PyErr_Clear(); owner = Py_None; Py_INCREF(owner); }
-    PyObjHolder owner_hold(owner);
-    PyObject* fn = PyCFunction_NewEx(&def, state.obj, owner_hold.obj);
+    PyObject* fn = compat_fast_detail::public_builtin(&def, state.obj, "torch.nn.functional");
     if (!fn) return nullptr;
     // Store a weak reference to the CFunction itself inside the 1-item list
     // slot (zero ref-cycle and no post-publish PyTuple mutation) so the fast

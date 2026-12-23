@@ -613,11 +613,22 @@ def test_torch_module_npu_raises_when_unavailable_and_never_moves_to_cuda():
 
     if getattr(jt.compiler, "has_acl", False):
         pytest.skip("requires non-ACL build")
-    module = torch.nn.Linear(2, 2)
+    with jt.flag_scope(use_cuda=0):
+        module = torch.nn.Linear(2, 2)
+    weight, bias = module.weight, module.bias
+    before = [(p.device, p.location()) for p in (weight, bias)]
+    assert all(device.type == "cpu" and location in ("none", "cpu")
+               for device, location in before)
     with pytest.raises(RuntimeError):
         module.npu()
-    assert module.weight.device.type == "cpu"
-    assert module.weight.location() == "cpu"
+    assert module.weight is weight and module.bias is bias
+    for p, (device, location) in zip((module.weight, module.bias), before):
+        assert p.device == device and p.location() == location
+    # Syncing either parameter can also materialize its sibling.
+    for p in (weight, bias):
+        p.sync()
+        assert p.location() == "cpu"
+        assert np.isfinite(p.detach().numpy()).all()
 
 
 def test_torch_module_apply_handles_native_child_and_grandchild_override():

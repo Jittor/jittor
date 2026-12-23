@@ -61,6 +61,54 @@ PyObject* bind_rocm_silu_provider(PyObject* fallback, PyObject* checks, PyObject
 
 namespace compat_fast_detail {
 
+// A public builtin must pickle by its published module and name. Binding the
+// argument tuple as "self" makes CPython pickle a bound method (including its
+// private closures). Keep each installation's arguments in GC-visible module
+// state instead. They must not be replaceable through a Python attribute.
+inline PyObject** dispatch_state(PyObject* module) {
+    return static_cast<PyObject**>(PyModule_GetState(module));
+}
+
+inline int visit_dispatch(PyObject* module, visitproc visit, void* arg) {
+    if (auto state = dispatch_state(module)) Py_VISIT(*state);
+    return 0;
+}
+
+inline int clear_dispatch(PyObject* module) {
+    if (auto state = dispatch_state(module)) Py_CLEAR(*state);
+    return 0;
+}
+
+inline void free_dispatch(void* module) {
+    clear_dispatch(static_cast<PyObject*>(module));
+}
+
+inline PyObject* public_builtin(PyMethodDef* method, PyObject* state,
+                                const char* owner = "torch") {
+    if (!state) return nullptr;
+    static PyModuleDef def = {
+        PyModuleDef_HEAD_INIT, "_dispatch", nullptr, sizeof(PyObject*),
+        nullptr, nullptr, visit_dispatch, clear_dispatch, free_dispatch
+    };
+    PyObjHolder scope(PyModule_Create(&def));
+    PyObjHolder name(PyUnicode_FromString(owner));
+    if (!scope.obj || !name.obj) return nullptr;
+    Py_INCREF(state);
+    *dispatch_state(scope.obj) = state;
+    return PyCFunction_NewEx(method, scope.obj, name.obj);
+}
+
+template <PyObject* (*Call)(PyObject*, PyObject* const*, Py_ssize_t, PyObject*)>
+inline PyObject* public_call(PyObject* module, PyObject* const* args,
+                             Py_ssize_t n, PyObject* keywords) {
+    auto state = dispatch_state(module);
+    if (!state || !*state) {
+        PyErr_SetString(PyExc_RuntimeError, "native dispatch state was cleared");
+        return nullptr;
+    }
+    return Call(*state, args, n, keywords);
+}
+
 // Shared state bound by compat_fast_bind / compat_eager_arithmetic
 extern PyObject* tracing_fn;
 extern PyObject* concat_fallback_fn;

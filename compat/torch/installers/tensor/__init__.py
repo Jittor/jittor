@@ -3,7 +3,9 @@
 This module contains source moved from the former monolithic installer without
 changing the compatibility semantics.
 """
-from ...fidelity import Fidelity, register_api_bindings
+from ...fidelity import (
+    Fidelity, register_api_bindings, register_dispatch, register_fidelity, register_method_dispatch,
+)
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 from jittor._core.dtypes import var_dtype_name as _var_dtype_name
 
@@ -17,7 +19,7 @@ import numbers
 
 import numpy as _numpy
 
-from ...functional import _diff, _torch_norm_impl, _torch_where_select, _trapz
+from ...functional import _torch_norm_impl, _torch_where_select
 from ...generator import Generator
 from ...context import get_install_context
 
@@ -32,9 +34,12 @@ from ..factories import _install_random_and_linspace, _is_meta_device_request, _
 
 from ..numerical import log_softmax as _numerical_log_softmax, masked_select as _numerical_masked_select, softmax as _numerical_softmax
 
-from ...types import _device_is_cpu, _device_is_cuda, _dtype_to_str, _make_cpu_resident, _make_cuda_resident, _mark_cpu_like, _var_has_cpu_residency_hint, _var_is_cpu_resident, current_accelerator_index, device, dtype, in_meta_device_context, _cuda_index_of, _is_index, _move_to_cuda_index
-
-from ...fidelity import Fidelity, register_fidelity
+from ...types import (
+    _device_is_cpu, _device_is_cuda, _dtype_to_str, _is_index,
+    _make_cpu_resident, _make_cuda_resident, _mark_cpu_like, _move_to_cuda_index,
+    _var_has_cpu_residency_hint, _var_is_cpu_resident, current_accelerator_index,
+    in_meta_device_context,
+)
 
 import collections as _collections
 
@@ -43,10 +48,19 @@ from ....diagnostics import EXPECTED, swallowed
 from .... import fsdp_hooks as _fsdp_hooks
 
 from .... import collectives as _collectives
+from .reductions import (
+    corrcoef, broadcast_shapes, amax, amin, count_nonzero, argmax, argmin, max, min, var, std,
+)
+from .order_statistics import mode
+from .arithmetic import foreach_zero_, nan_to_num, logaddexp
+from .ordering import sort, argsort, topk, median, nanmedian
+from .scans import cumsum, cumprod
+from .distributed import _ddp_all_reduce_grads
+from .indexing import (
+    masked_scatter, masked_scatter_, unfold, addcmul, addcdiv, broadcast_to, diagonal,
+)
 
-from .reductions import corrcoef
-
-# Shared shape helpers import this module's NumPy binding.
+# Reduction and tensor method adapters import this NumPy binding.
 np = _numpy
 
 register_fidelity(
@@ -54,8 +68,6 @@ register_fidelity(
     "matches Torch correlation values for CPU tensors through NumPy; device, "
     "dtype, gradient, and keyword semantics are not implemented",
 )
-
-from .reductions import broadcast_shapes
 
 register_fidelity(
     "torch.broadcast_shapes", broadcast_shapes, Fidelity.APPROXIMATE,
@@ -75,13 +87,6 @@ _REDUCTION_EXTRAS_FIDELITY_DETAIL = (
     "tensors; device, layout, dtype, and out keyword semantics are not "
     "implemented"
 )
-
-from .reductions import amax
-
-from .reductions import amin
-
-from .reductions import count_nonzero
-from .order_statistics import mode
 
 for _reduction_extra in (amax, amin, count_nonzero):
     # ``install_methods`` retrofits an axis->dim adapter onto the Var reduction
@@ -111,15 +116,11 @@ _LOGADDEXP_FIDELITY_DETAIL = (
     "layout, dtype, and out keyword semantics are not implemented"
 )
 
-from .arithmetic import foreach_zero_, nan_to_num
-
 register_fidelity(
     "torch._foreach_zero_", foreach_zero_, Fidelity.APPROXIMATE,
     "Existing Tensor.zero_ clears contiguous detached or no-grad lists in place, including physical storage views. "
     "Differentiable non-leaf, materialized logical views and non-contiguous lists are explicitly unsupported; fused batching is not provided.",
 )
-
-from .arithmetic import logaddexp
 
 register_fidelity(
     "torch.nan_to_num", nan_to_num, Fidelity.APPROXIMATE,
@@ -152,14 +153,6 @@ _ORDERING_FIDELITY_DETAIL = (
     "named-dimension semantics are not implemented"
 )
 
-from .ordering import sort
-
-from .ordering import argsort
-
-from .ordering import topk
-
-from .ordering import median, nanmedian
-
 for _ordering_impl in (sort, argsort, topk, median, nanmedian):
     register_fidelity(
         "torch." + _ordering_impl.__name__,
@@ -184,14 +177,6 @@ _CUMULATIVE_FIDELITY_DETAIL = (
     "implemented"
 )
 
-from .scans import _assign_out
-
-from .scans import _cumulative
-
-from .scans import cumsum
-
-from .scans import cumprod
-
 for _cumulative_name in (cumsum, cumprod):
     _cumulative_name._torch_accepts_axis = True
     register_fidelity(
@@ -202,8 +187,6 @@ for _cumulative_name in (cumsum, cumprod):
     )
 
 del _cumulative_name
-
-from .distributed import _ddp_all_reduce_grads
 
 _MinMax = _collections.namedtuple("torch_return_types", ["values", "indices"])
 
@@ -234,12 +217,6 @@ _ARG_REDUCTION_FIDELITY_DETAIL = (
     "layout, and named-dimension semantics are not implemented"
 )
 
-from .reductions import _reduce_index
-
-from .reductions import argmax
-
-from .reductions import argmin
-
 _MINMAX_FIDELITY_DETAIL = (
     "matches Torch's values-only full reduction, the (values, indices) pair "
     "for a dim, the elementwise two-tensor form, the int64 index dtype, and "
@@ -248,12 +225,6 @@ _MINMAX_FIDELITY_DETAIL = (
     "values-only callers, while out, device, layout, and named-dimension "
     "semantics are not implemented"
 )
-
-from .reductions import _maxmin
-
-from .reductions import max
-
-from .reductions import min
 
 _VARIANCE_FIDELITY_DETAIL = (
     "matches Torch's unbiased default (correction=1), the correction, "
@@ -264,14 +235,6 @@ _VARIANCE_FIDELITY_DETAIL = (
     "the parallel reduction the more accurate of the two), while out, device, "
     "layout, and named-dimension semantics are not implemented"
 )
-
-from .reductions import _correction_to_unbiased
-
-from .reductions import _multidim_var
-
-from .reductions import var
-
-from .reductions import std
 
 _MASKED_SCATTER_FIDELITY_DETAIL = (
     "matches Torch's row-major consumption of the source, mask broadcasting, "
@@ -301,26 +264,10 @@ _BROADCAST_TO_FIDELITY_DETAIL = (
     "keyword semantics"
 )
 
-from .indexing import masked_scatter
-
-from .indexing import masked_scatter_
-
-from .indexing import unfold
-
-from .indexing import addcmul
-
-from .indexing import addcdiv
-
-from .indexing import broadcast_to
-
-diagonal = jt.diagonal
-
-_NATIVE_DIAGONAL_FIDELITY_DETAIL = (
-    "re-exports Jittor's native diagonal owner, whose signature and values "
-    "already match Torch for supported real tensors, negative offset and "
-    "negative dim1/dim2 included, and CPU and CUDA agree bit for bit; the "
-    "result is materialized rather than the stride view Torch returns, and "
-    "out, device, layout, and dtype keyword semantics are not implemented"
+_DIAGONAL_FIDELITY_DETAIL = (
+    "returns a shared-storage diagonal view for supported non-negative "
+    "strides, including negative offsets and dimensions; out, device, layout, "
+    "and dtype keyword semantics are not implemented"
 )
 
 for _reduction_impl, _reduction_api, _reduction_detail in (
@@ -342,7 +289,8 @@ for _reduction_impl, _reduction_api, _reduction_detail in (
         (addcmul, "torch.addcmul", _ADDC_FIDELITY_DETAIL),
         (addcdiv, "torch.addcdiv", _ADDC_FIDELITY_DETAIL),
         (broadcast_to, "torch.broadcast_to", _BROADCAST_TO_FIDELITY_DETAIL),
-        (diagonal, "torch.diagonal", _NATIVE_DIAGONAL_FIDELITY_DETAIL)):
+        (diagonal, "torch.diagonal", _DIAGONAL_FIDELITY_DETAIL),
+        (diagonal, "torch.Tensor.diagonal", _DIAGONAL_FIDELITY_DETAIL)):
     register_fidelity(
         _reduction_api, _reduction_impl, Fidelity.APPROXIMATE,
         _reduction_detail)
@@ -351,6 +299,7 @@ for _reduction_impl in (argmax, argmin, max, min, var, std):
     _reduction_impl._torch_accepts_axis = True
 
 del _reduction_impl, _reduction_api, _reduction_detail
+
 
 def _install_reductions(g):
     """Bind the reduction/mask/view family; every object here is module level.
@@ -599,27 +548,33 @@ class _TypedTensorMeta(type):
     def __instancecheck__(cls, obj):
         return isinstance(obj, compatibility_owner(jt).Var) and _jittor_dtype_name(obj.dtype) == cls._jdtype
     def __call__(cls, *args, **kw):
-        with tensor_frontend(compatibility_owner(jt).Var):
-            tensor_input = len(args) == 1 and isinstance(args[0], compatibility_owner(jt).Var)
-            if tensor_input:
-                v = args[0]
-            elif len(args) == 1 and not isinstance(args[0], int):
-                data = args[0]
-                if cls._jdtype == "uint8":
-                    data = _byte_tensor_constructor_data(data)
-                v = jt.array(data, dtype=cls._jdtype)
-            elif len(args) == 0:
-                v = jt.zeros((0,), dtype=cls._jdtype)
-            else:
-                v = jt.zeros(tuple(int(a) for a in args), dtype=cls._jdtype)
-            result = v.cast(cls._jdtype)
-            # torch.FloatTensor()/IntTensor()/... return a leaf with
-            # requires_grad=False. Jittor's cast result is a non-leaf that
-            # reports requires_grad=True, so the leaf-only public setter raises;
-            # stop_grad() is the native way to clear the flag on a fresh result.
-            if not tensor_input:
-                result = result.stop_grad()
-            return result
+        return _typed_tensor_construct(cls, args)
+
+
+def _typed_tensor_construct(cls, args, *, device=None):
+    with tensor_frontend(compatibility_owner(jt).Var, device=device):
+        tensor_input = len(args) == 1 and isinstance(args[0], compatibility_owner(jt).Var)
+        if tensor_input:
+            v = args[0]
+            if device is not None:
+                v = v.to(device=device)
+        elif len(args) == 1 and not isinstance(args[0], int):
+            data = args[0]
+            if cls._jdtype == "uint8":
+                data = _byte_tensor_constructor_data(data)
+            v = jt.array(data, dtype=cls._jdtype)
+        elif len(args) == 0:
+            v = jt.zeros((0,), dtype=cls._jdtype)
+        else:
+            v = jt.zeros(tuple(int(a) for a in args), dtype=cls._jdtype)
+        result = v.cast(cls._jdtype)
+        # torch.FloatTensor()/IntTensor()/... return a leaf with
+        # requires_grad=False. Jittor's cast result is a non-leaf that
+        # reports requires_grad=True, so the leaf-only public setter raises;
+        # stop_grad() is the native way to clear the flag on a fresh result.
+        if not tensor_input:
+            result = result.stop_grad()
+        return result
 
 
 def _array_keep_dtype(data):
@@ -867,8 +822,9 @@ def tensor(data, dtype=None, device=None, requires_grad=False, pin_memory=False,
     meta = _is_meta_device_request(device) or (device is None and in_meta_device_context())
     source_device = "meta" if meta else (data.device if isinstance(data, jt.Var) else device)
     with tensor_frontend(Var, device=source_device, like=data):
+        # Pinned scalars need the same host allocation as sequences.
         if (type(data) in (int, float, bool) and not kw
-                and not requires_grad and not meta and not pin_memory):
+                and not requires_grad and not pin_memory and not meta):
             if dtype is None:
                 if type(data) is bool:
                     ds = "bool"
@@ -1833,8 +1789,8 @@ def _check_is_size(i, message=None, **kwargs):
     return _check(int(i) >= 0, message)
 
 
-def _assert_async(t, *args, **kwargs):
-    return _check(_check_to_pybool(t), "torch._assert_async failed")
+def _assert_async(t, assert_msg="torch._assert_async failed"):
+    return _check(_check_to_pybool(t), assert_msg)
 
 
 def _assert(condition, message):
@@ -1864,7 +1820,6 @@ def install(ctx):
     g.inference_mode = inference_mode
 
     Var = ctx.state["Var"]
-    from ...frontend import frontend_factory
     g.index_select = _index_select
     Var.index_select = _tensor_index_select
     g.select = _select
@@ -2031,13 +1986,9 @@ from .shape_api import (
     _shape_remainder,
     _shape_softplus,
 
-    _bitcast,
-    _dtype_itemsize_name,
     _index_add_inplace,
     _scatter_inplace,
     _scatter_add_inplace,
-    _looks_like_dtype,
-    _norm_reduce_kw,
     _torch_reshape,
     _torch_permute,
     _torch_transpose,
@@ -2060,12 +2011,16 @@ def install_methods(ctx):
     from ...amp import _autocast_state
     from .method_api import _BINARY_APIS, _FAST_BINARY_OPERATORS
 
+    before = dict(vars(Var))
     if jt.compiler.has_rocm:
         from jittor.backends.rocm.kernels.rope import bind_eager
         bind_eager(Var)
     g.cat = g.concat = g.concatenate = jt.core._compat_eager_arithmetic(
         Var, tuple(_BINARY_APIS[name] for name in _FAST_BINARY_OPERATORS[:6]),
         _autocast_state.order, cat)
+    register_method_dispatch(Var, "torch.Tensor", before)
+    for alias in ("cat", "concat", "concatenate"):
+        register_dispatch("torch." + alias, g.cat, cat)
     # torch's Tensor.size() returns a torch.Size (tuple subclass) when called with
     # no arg, and an int for size(dim); jittor's native size() returns a NanoVector,
     # which breaks torch idioms like `(n,) + data.size()[1:]` (mmdet's unmap()).

@@ -1631,7 +1631,9 @@ def install_misc(ctx):
     random.seed = _torch_seed
     owner.random = random
     for name, implementation in _MISC_BINDINGS.items():
-        setattr(owner, name, implementation)
+        # A published namespace already owns its fast entries and caller overrides.
+        if not getattr(owner, "_sealed", False) or name not in vars(owner):
+            setattr(owner, name, implementation)
     var_type.bincount = bincount
     owner.Tensor.bincount = bincount
     for name, implementation in (

@@ -69,6 +69,31 @@ def test_special_metadata_keeps_original_getter(kind, monkeypatch):
         assert alias._torch_shared_memory_spec is False
 
 
+def test_parameter_meta_slot_distinguishes_materialized_and_empty_weights(monkeypatch):
+    value = torch.nn.Parameter(torch.ones(2))
+    meta = torch.nn.Parameter(torch.empty(2, device="meta"))
+    predicate = jt.core._plain_data_metadata
+    assert "_jittor_torch_meta" not in vars(meta)
+    assert predicate(value) and not predicate(meta)
+    value._jittor_torch_meta = False
+    assert predicate(value)
+    value._jittor_torch_meta = True
+    assert not predicate(value)
+    del value._jittor_torch_meta
+    assert predicate(value)
+    value._torch_shared_memory_spec = ("owned", 1)
+    assert not predicate(value)
+    del value._torch_shared_memory_spec
+
+    def unexpected_read(self):
+        raise AssertionError("the native predicate must not run a Python descriptor")
+
+    monkeypatch.setattr(torch.nn.Parameter, "_jittor_torch_meta", property(unexpected_read))
+    assert not predicate(value)
+    # Descriptors present before binding are just as unsafe as late replacements.
+    assert not jt.core._make_plain_data_metadata((torch.nn.Parameter,))(value)
+
+
 def test_native_data_and_scalar_data_remain_distinct():
     native = jt.array([1., 2.])
     assert isinstance(native.data, np.ndarray)

@@ -1537,6 +1537,28 @@ def _rebuild_from_type_v2(func, new_type, args, state):
     return ret
 
 
+def _api_python_dispatch_is_traceable_wrapper_subclass(t):
+    """Recognize the active Tensor wrapper flatten/unflatten protocol."""
+    tensor_type = _utilities_context().target_namespace.Tensor
+    return (
+        isinstance(t, tensor_type)
+        and type(t) is not tensor_type
+        and hasattr(t, "__tensor_flatten__")
+        and hasattr(t, "__tensor_unflatten__")
+    )
+
+
+def _api_python_dispatch_is_traceable_wrapper_subclass_type(t):
+    """Type form of the Tensor wrapper flatten/unflatten protocol check."""
+    tensor_type = _utilities_context().target_namespace.Tensor
+    return (
+        issubclass(t, tensor_type)
+        and t is not tensor_type
+        and hasattr(t, "__tensor_flatten__")
+        and hasattr(t, "__tensor_unflatten__")
+    )
+
+
 def _api_python_dispatch__disable_current_modes():
     import contextlib as _cl
     return _cl.nullcontext()
@@ -1669,6 +1691,11 @@ def _register_utility_fidelity(ctx):
     for namespace, module in namespaces:
         for name, implementation in tuple(vars(module).items()):
             if not callable(implementation) or getattr(implementation, "__module__", None) != __name__:
+                continue
+            if implementation in (_api_python_dispatch_is_traceable_wrapper_subclass,
+                                   _api_python_dispatch_is_traceable_wrapper_subclass_type):
+                register_fidelity(namespace + "." + name, implementation, Fidelity.EXACT,
+                                  "Active Tensor subclass flatten/unflatten predicate only; no torch.compile support claim.")
                 continue
             placeholder = implementation in _UTILITY_PLACEHOLDERS
             detail = ("Unsupported placeholder; existing no-op or explicit refusal is retained."
@@ -2083,6 +2110,8 @@ def install_parity(ctx):
     python_dispatch._get_current_dispatch_mode = _api_python_dispatch__get_current_dispatch_mode
     python_dispatch._disable_current_modes = _api_python_dispatch__disable_current_modes
     python_dispatch.return_and_correct_aliasing = _return_and_correct_aliasing
+    python_dispatch.is_traceable_wrapper_subclass = _api_python_dispatch_is_traceable_wrapper_subclass
+    python_dispatch.is_traceable_wrapper_subclass_type = _api_python_dispatch_is_traceable_wrapper_subclass_type
     g.utils._python_dispatch = python_dispatch
     _register_utility_fidelity(ctx)
 

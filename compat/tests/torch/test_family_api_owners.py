@@ -8,6 +8,7 @@ import textwrap
 import numpy as np
 
 import jittor as jt
+from _helpers.child_process import run_python_child
 from jittor.compat.torch.tensor_state import compatibility_owner
 
 
@@ -27,13 +28,16 @@ def test_family_installers_only_bind_objects():
         "compiler": ("install", "install_parity"),
         "numerical": ("install", "install_parity", "install_signal"),
     }
+    violations = {}
     for family, names in entries.items():
         module = importlib.import_module("jittor.compat.torch.installers." + family)
         for name in names:
             node = ast.parse(textwrap.dedent(inspect.getsource(getattr(module, name)))).body[0]
             nested = [child for child in ast.walk(node) if child is not node and
-                      isinstance(child, (ast.FunctionDef, ast.ClassDef, ast.Lambda))]
-            assert not nested, (family, name, [getattr(child, "name", "lambda") for child in nested])
+                      isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda))]
+            if nested:
+                violations[family + "." + name] = [getattr(child, "name", "lambda") for child in nested]
+    assert not violations, violations
 
 
 def test_public_family_objects_have_real_importable_owners():
@@ -65,11 +69,68 @@ def test_public_family_objects_have_real_importable_owners():
               (torch.func.functional_call, compiler._functional_call),
               (torch.func.grad, compiler._func_grad),
               (torch.vmap, batching.vmap)]
+    from jittor.compat.torch.fidelity import fidelity_of
+    dispatch = {getattr(tensor, name): "torch." + name
+                for name in ("cat", "stack", "no_grad", "enable_grad", "inference_mode")}
+    dispatch.update({
+        methods._tensor_add: "torch.Tensor.__add__",
+        methods._copy_: "torch.Tensor.copy_",
+        functional._softmax: "torch.nn.functional.softmax",
+    })
+    errors = []
     for actual, expected in pairs:
-        assert actual is expected
-        assert "<locals>" not in actual.__qualname__
-        assert getattr(importlib.import_module(actual.__module__), actual.__name__) is actual
-        assert pickle.loads(pickle.dumps(actual)) is actual
+        try:
+            if expected in dispatch:
+                api = dispatch[expected]
+                record = fidelity_of(api)
+                assert record.implementation is actual
+                if actual is not expected:
+                    assert record.python_fallback is expected
+                    assert actual.__name__ == api.rsplit(".", 1)[1]
+                    if api.startswith("torch.Tensor."):
+                        assert inspect.ismethoddescriptor(actual)
+                        assert actual.__objclass__ is torch.Tensor
+                    else:
+                        assert inspect.isbuiltin(actual)
+                        assert actual.__module__ == api.rsplit(".", 1)[0]
+            else:
+                assert actual is expected
+            assert "<locals>" not in actual.__qualname__
+            if inspect.ismethoddescriptor(actual):
+                owner = getattr(importlib.import_module("torch"), "Tensor")
+            else:
+                owner = importlib.import_module(actual.__module__)
+            assert getattr(owner, actual.__name__) is actual
+            assert pickle.loads(pickle.dumps(actual)) is actual
+        except Exception as exc:
+            errors.append((expected, exc))
+    assert not errors, errors
+
+
+def test_dispatchers_pickle_by_public_name_in_a_new_process():
+    torch = compatibility_owner(jt)
+    bindings = {}
+    for owner, names in (
+        (torch, "add cat clamp clip concat concatenate empty enable_grad inference_mode "
+                "no_grad stack where zeros"),
+        (torch.nn.functional, "batch_norm conv1d conv2d dropout gelu layer_norm linear "
+                              "log_softmax relu rms_norm silu softmax"),
+        (torch.Tensor, "__add__ __sub__ contiguous copy_ view"),
+    ):
+        for name in names.split():
+            bindings[(owner.__name__, name)] = getattr(owner, name)
+    script = """
+import pickle, sys, torch
+from jittor.compat.torch.fidelity import fidelity_of
+owners = {o.__name__: o for o in (torch, torch.nn.functional, torch.Tensor)}
+for (module, name), actual in pickle.load(sys.stdin.buffer).items():
+    assert actual is getattr(owners[module], name), (module, name)
+    prefix = 'torch.Tensor' if module == 'Tensor' else module
+    assert fidelity_of(prefix + '.' + name).implementation is actual, (module, name)
+"""
+    child = run_python_child(["-c", script], input=pickle.dumps(bindings),
+                             text=False, merge_stderr=True, timeout=120)
+    assert child.returncode == 0, child.stdout.decode(errors="replace")
 
 
 def test_imported_apis_preserve_training_shapes_and_data_values():

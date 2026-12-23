@@ -54,9 +54,14 @@ def test_symbolic_trace_keeps_functional_operations_and_rank_assertion():
     traced.graph.eliminate_dead_code()
     traced.recompile()
     ops = [node.target for node in traced.graph.nodes if node.op == "call_function"]
+    import pickle
+    norm, linear = torch.nn.functional.batch_norm, torch.nn.functional.linear
+    assert ops.index(torch._assert) < ops.index(norm) < ops.index(linear)
     assert torch._assert in ops
-    assert torch.nn.functional.batch_norm.__wrapped__ in ops
+    assert norm.__wrapped__ in [inspect.unwrap(target) for target in ops]
     assert inspect.unwrap(torch.nn.functional.linear) in ops
+    for target in (norm, linear):
+        assert pickle.loads(pickle.dumps(target)) is target
     inputs = torch.randn(2, 4, 7, 9)
     with torch.inference_mode():
         torch.testing.assert_close(traced(inputs), model(inputs))
@@ -74,7 +79,15 @@ def test_symbolic_trace_linear_keeps_keyword_operands_and_target(device):
 
     traced = torch.fx.symbolic_trace(project)
     call, = [node for node in traced.graph.nodes if node.op == "call_function"]
+    # Native dispatch publishes a builtin. Its Python fallback has a
+    # separate wrapper registered with the same API.
+    from jittor.compat.torch.fidelity import fidelity_of
+    from jittor.compat.torch.installers.nn.extra_api import _linear
+    assert call.target is torch.nn.functional.linear
     assert call.target is inspect.unwrap(torch.nn.functional.linear)
+    record = fidelity_of("torch.nn.functional.linear")
+    assert record.implementation is call.target
+    assert inspect.unwrap(record.python_fallback) is _linear
     x_node, weight_node = [node for node in traced.graph.nodes if node.op == "placeholder"]
     assert call.args == (x_node,)
     assert call.kwargs == {"weight": weight_node}

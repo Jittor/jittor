@@ -170,3 +170,8 @@ Record persistent limitations in the
 [historical record](https://github.com/Jittor/jittor/blob/3679de22c02c83b982432a0e1bdb3da148411c50/agent/manuals/known-issues.md),
 with an owner and a test or reproduction that signals when the limitation is
 gone. Record a reproducible maintainer conclusion in [results](https://github.com/Jittor/jittor/blob/866d5d3e721e9f1d101742b8fe4f97106651491e/docs/results/index.en.md).
+
+torch._C._dynamo.guards.GuardManager exposes an importable namespace and annotation identity so compiler wrappers
+can resolve type annotations while defining classes. Its fidelity is UNIMPLEMENTED: construction and installation
+of global-state or Torch function mode stack guards explicitly raise NotImplementedError. Native Torch Dynamo guard
+execution is unavailable; successful imports grant no compilation or model-forward acceptance.

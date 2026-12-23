@@ -40,6 +40,117 @@ class TestInstallContext(unittest.TestCase):
         modules = {root.__name__: root}
         return InstallContext(root, ModuleRegistry(root, modules))
 
+    def test_cuda_installer_exposes_false_xpu_build_capability(self):
+        from jittor.compat.torch.installers.cuda import bindings
+
+        context = self.context()
+        root = context.jittor_module
+        import multiprocessing
+
+        missing = object()
+        before = vars(multiprocessing).get("reductions", missing)
+        bindings._install_cuda(root, context.registry)
+        self.assertIs(vars(multiprocessing).get("reductions", missing), before)
+
+        self.assertIs(root._C, context.registry.module_map["torch._C"])
+        self.assertIs(type(root._C._has_xpu), bool)
+        self.assertIs(root._C._has_xpu, False)
+        self.assertIs(root.xpu, context.registry.module_map["torch.xpu"])
+        self.assertIs(root.xpu.is_available(), False)
+        self.assertEqual(root.xpu.device_count(), 0)
+        self.assertFalse(hasattr(root._C, "TensorBase"))
+        c_module = root._C
+        root.Tensor = type("LocalTensor", (), {})
+        bindings._install_cuda(root, context.registry)
+        self.assertIs(vars(multiprocessing).get("reductions", missing), before)
+        self.assertIs(root._C, c_module)
+        self.assertIs(c_module.TensorBase, root.Tensor)
+        self.assertIs(c_module._TensorMeta, type(root.Tensor))
+        self.assertIs(root.Tensor.__torch_function__, c_module._disabled_torch_function_impl)
+
+    def test_cuda_installer_handles_immutable_and_user_owned_tensor_types(self):
+        from jittor.compat.torch.installers.cuda import bindings
+
+        context = self.context()
+        root = context.jittor_module
+        root.Tensor = int  # A real immutable type.
+        sentinel = object()
+
+        class Base:
+            __torch_function__ = sentinel
+
+        class Parameter(Base):
+            pass
+
+        root.nn = types.SimpleNamespace(Parameter=Parameter)
+        with mock.patch.object(bindings, "swallowed") as record:
+            bindings._install_cuda(root, context.registry)
+        record.assert_called_once()
+        message, error = record.call_args.args
+        self.assertIn("__torch_function__", message)
+        self.assertIsInstance(error, TypeError)
+        self.assertNotIn("__torch_function__", vars(int))
+        self.assertIs(Parameter.__torch_function__, sentinel)
+        self.assertNotIn("__torch_function__", vars(Parameter))
+
+    def test_cuda_installer_publishes_the_same_hook_on_an_existing_c_module(self):
+        from jittor.compat.torch.installers.cuda import bindings
+
+        context = self.context()
+        root = context.jittor_module
+        module = types.ModuleType("torch._C")
+        context.registry.module_map["torch._C"] = module
+        root.Tensor = type("LocalTensor", (), {})
+        root.nn = types.SimpleNamespace(Parameter=type("LocalParameter", (), {}))
+        bindings._install_cuda(root, context.registry)
+        hook = module._disabled_torch_function_impl
+        self.assertIs(root.Tensor.__torch_function__, hook)
+        self.assertIs(root.nn.Parameter.__torch_function__, hook)
+        self.assertEqual(hook(sum, (), args=([1, 2, 3],)), 6)
+        bindings._install_cuda(root, context.registry)
+        self.assertIs(root.Tensor.__torch_function__, hook)
+
+    def test_cuda_installer_reused_c_module_keeps_false_xpu_capability(self):
+        from jittor.compat.torch.installers.cuda import bindings
+
+        context, other = self.context(), self.context()
+        c_module = types.ModuleType("torch._C")
+        marker = c_module.existing_marker = object()
+        context.registry.module_map["torch._C"] = c_module
+        other_modules = dict(other.registry.module_map)
+        import multiprocessing
+
+        missing = object()
+        before = vars(multiprocessing).get("reductions", missing)
+        bindings._install_cuda(context.jittor_module, context.registry)
+        self.assertIs(vars(multiprocessing).get("reductions", missing), before)
+
+        self.assertIs(context.jittor_module._C, c_module)
+        self.assertIs(context.registry.module_map["torch._C"], c_module)
+        self.assertIs(c_module.existing_marker, marker)
+        self.assertIs(c_module._has_xpu, False)
+        self.assertEqual(other.registry.module_map, other_modules)
+        self.assertNotIn("_C", vars(other.jittor_module))
+
+    def test_multiprocessing_exports_are_local_to_the_target_registry(self):
+        import importlib
+        import multiprocessing
+        from jittor.compat.torch.installers import multiprocessing as installer
+
+        stdlib_spawn = importlib.import_module("multiprocessing.spawn")
+        first, second = self.context(), self.context()
+        installer.install(first)
+        installer.install(second)
+        for context in (first, second):
+            modules = context.registry.module_map
+            parent = context.target_namespace.multiprocessing
+            self.assertIs(parent, modules["torch.multiprocessing"])
+            self.assertIs(parent.spawn, modules["torch.multiprocessing.spawn"].spawn)
+            self.assertIs(parent.reductions, modules["torch.multiprocessing.reductions"])
+            self.assertIsNot(parent, multiprocessing)
+        self.assertIsNot(first.target_namespace.multiprocessing, second.target_namespace.multiprocessing)
+        self.assertIs(multiprocessing.spawn, stdlib_spawn)
+
     def test_detached_namespace_owns_context_markers_and_completion(self):
         native = types.ModuleType("_native_context_owner")
         native_context = InstallContext.for_module(native)

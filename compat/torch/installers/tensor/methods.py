@@ -332,6 +332,17 @@ def _bind_native_binary(jt, natives, mark_cpu_like):
 def _api_iter(self):
     if not self.ndim:
         raise TypeError("iteration over a 0-d tensor")
+    if (self.ndim == 1 and self.placement_backend == 0
+            and _jittor_dtype_name(self.dtype) == "bool"):
+        from . import jt
+        from .shape_api import _torch_unbind
+        if (type(self) is get_install_context(jt).target_namespace.Tensor
+                and getattr(self.unbind, "__func__", None) is _torch_unbind):
+            # Preserve scalar views and short-circuiting without keeping an
+            # entire tuple of views alive. Bind to the original storage even
+            # if the caller later rebinds the source tensor.
+            view = self[:]
+            return map(view.__getitem__, range(int(view.shape[0])))
     elems = self.unbind(0)
     if self.placement_backend in (1, 2):
         from jittor._runtime.host_cache import tag_iter_elements
@@ -550,8 +561,9 @@ def _install_tensor_methods(g, Var, _DTYPE_OBJS=None):
     Var.record_stream = _record_stream
     register_fidelity(
         "torch.Tensor.record_stream", _record_stream, Fidelity.APPROXIMATE,
-        "Synchronizes native work before storage can be reused; logical CUDA "
-        "streams have no independent allocator lifetime.")
+        "ACL streams retain the allocation/view's actual native-stream leases "
+        "and fence on its last owner release; CUDA logical streams retain their "
+        "existing synchronization behavior.")
     if not hasattr(Var, "data_ptr"):
         # Tensor.data_ptr is the first element address, not Python object
         # identity. The native accessor synchronizes without migrating it.
@@ -924,6 +936,9 @@ def _install_tensor_methods(g, Var, _DTYPE_OBJS=None):
         if _native_operators[name] is not None:
             setattr(Var, name, implementation)
 
+    from .bitwise import install as install_bitwise
+    install_bitwise(_context, Var)
+
     # These native white-listed ops widen half results by design. Keep that
     # native policy separate from Torch's public Tensor/function boundaries.
     from ..numerical.elementwise import exp, pow
@@ -937,7 +952,7 @@ def _install_tensor_methods(g, Var, _DTYPE_OBJS=None):
         'Shares the public function implementation and preserves native explicit autocast policy')
 
     register_api_bindings(Var, 'torch.Tensor',
-        ('T', '__array__', '__bool__', '__iadd__', '__isub__', '__imul__', '__itruediv__', '__deepcopy__', '__getitem__', '__hash__', '__invert__', '__ne__', '__reduce__', '__reduce_ex__', '__setitem__', 'add_', 'addcdiv_', 'addcmul_', 'addmm', 'argwhere', 'as_strided', 'backward', 'baddbmm', 'clamp', 'clamp_', 'clip', 'clip_', 'contiguous', 'copy_', 'cpu', 'cuda', 'cumprod', 'cumsum', 'data', 'data_ptr', 'detach', 'device', 'div_', 'dtype', 'element_size', 'exponential_', 'fill_', 'fill_diagonal_', 'get_device', 'grad', 'grad_fn', 'is_complex', 'is_contiguous', 'is_cpu', 'is_cuda', 'is_floating_point', 'is_leaf', 'is_meta', 'is_mps', 'is_nested', 'is_pinned', 'is_shared', 'is_signed', 'is_xpu', 'item', 'lerp', 'lerp_', 'mT', 'mul_', 'multiply_', 'narrow', 'ndimension', 'ne', 'nelement', 'new', 'new_empty', 'new_full', 'new_ones', 'new_tensor', 'new_zeros', 'nonzero', 'norm', 'normal_', 'numpy', 'pin_memory', 'random_', 'requires_grad', 'requires_grad_', 'retain_grad', 'retains_grad', 'set_', 'share_memory_', 'squeeze', 'storage', 'storage_offset', 'stride', 'sub', 'sub_', 'subtract', 'tile', 'to', 'tolist', 'type', 'type_as', 'uniform_', 'untyped_storage', 'where', 'zero_') + tuple(_BINARY_APIS.keys() | _CAST_APIS.keys() | _UNARY_INPLACE_APIS.keys()),
+        ('T', '__array__', '__bool__', '__iadd__', '__isub__', '__imul__', '__itruediv__', '__deepcopy__', '__getitem__', '__hash__', '__invert__', '__ne__', '__reduce__', '__reduce_ex__', '__setitem__', 'add_', 'addcdiv_', 'addcmul_', 'addmm', 'argwhere', 'as_strided', 'backward', 'baddbmm', 'clamp', 'clamp_', 'clamp_min_', 'clip', 'clip_', 'contiguous', 'copy_', 'cpu', 'cuda', 'cumprod', 'cumsum', 'data', 'data_ptr', 'detach', 'device', 'div_', 'dtype', 'element_size', 'exponential_', 'fill_', 'fill_diagonal_', 'get_device', 'grad', 'grad_fn', 'is_complex', 'is_contiguous', 'is_cpu', 'is_cuda', 'is_floating_point', 'is_leaf', 'is_meta', 'is_mps', 'is_nested', 'is_pinned', 'is_shared', 'is_signed', 'is_xpu', 'item', 'lerp', 'lerp_', 'mT', 'mul_', 'multiply_', 'narrow', 'ndimension', 'ne', 'nelement', 'new', 'new_empty', 'new_full', 'new_ones', 'new_tensor', 'new_zeros', 'nonzero', 'norm', 'normal_', 'numpy', 'pin_memory', 'random_', 'requires_grad', 'requires_grad_', 'retain_grad', 'retains_grad', 'set_', 'share_memory_', 'squeeze', 'storage', 'storage_offset', 'stride', 'sub', 'sub_', 'subtract', 'tile', 'to', 'tolist', 'type', 'type_as', 'uniform_', 'untyped_storage', 'where', 'zero_') + tuple(_BINARY_APIS.keys() | _CAST_APIS.keys() | _UNARY_INPLACE_APIS.keys()),
         Fidelity.APPROXIMATE, 'Tensor operations share the native Var/Op graph and explicit frontend state; unsupported layouts, device capabilities, and retained compatibility approximations remain restricted')
     register_api_bindings(Var, 'torch.Tensor', ('bernoulli_',), Fidelity.APPROXIMATE,
         'Device RNG sampling with scalar or broadcast floating probabilities, generator ownership, dtype and shared in-place write semantics; native streams do not match PyTorch sample sequences')

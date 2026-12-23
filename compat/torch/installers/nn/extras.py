@@ -494,6 +494,8 @@ def _install_nn_extras(nn, registry=None):
 
     _clip_grad._get_total_norm = _get_total_norm
     _clip_grad._clip_grads_with_norm_ = _clip_grads_with_norm_
+    _u.get_total_norm = _get_total_norm
+    _u.clip_grads_with_norm_ = _clip_grads_with_norm_
     _clip_grad.clip_grad_norm_ = getattr(_u, "clip_grad_norm_", None)
     _clip_grad.clip_grad_value_ = getattr(_u, "clip_grad_value_", None)
     _modules["torch.nn.utils.clip_grad"] = _clip_grad
@@ -739,7 +741,8 @@ def _install_nn_extras(nn, registry=None):
         # torch's F.linear accepts a 1-D weight (matrix-vector product), e.g. GFL's
         # Integral does F.linear(x[N,K], project[K]) -> [N]; jittor's linear asserts 2-D.
         _jt_linear = F.linear
-        F.linear = _linear
+        from ...fx.proxy import wrap_functional
+        F.linear = wrap_functional("linear", _linear)
         F._torch_linear_wrapped = True
     if not hasattr(F, "relu_"):
         F.relu_ = _api_F_relu_   # in-place relu (graph-equivalent)

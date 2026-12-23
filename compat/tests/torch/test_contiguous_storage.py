@@ -350,6 +350,18 @@ def test_contiguous_restores_context_and_respects_native_override(device, monkey
         monkeypatch.setattr(jt, "contiguous", lambda tensor: sentinel)
         assert source.contiguous() is source
         assert view.contiguous() is sentinel
+        assert source.contiguous() is source
+
+        def fail(tensor):
+            assert tensor is view
+            raise ValueError("contiguous override")
+
+        monkeypatch.setattr(jt, "contiguous", fail)
+        original = jt.core._current_tensor_placement()
+        with pytest.raises(ValueError, match="contiguous override"):
+            view.contiguous()
+        assert jt.core._current_tensor_placement() == original
+        assert type(jt.core.ops.empty((0,), "float32")) is jt.Var
         with pytest.raises(NotImplementedError, match="contiguous_format"):
             view.contiguous(memory_format="channels_last")
 

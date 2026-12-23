@@ -141,3 +141,7 @@ CUDA、ROCm 或 NPU 的 API 之后。只有以下条件全部成立时，后端�
 [历史记录](https://github.com/Jittor/jittor/blob/3679de22c02c83b982432a0e1bdb3da148411c50/agent/manuals/known-issues.md)，
 并附 owner 以及一个能指示限制何时消失的测试或复现。可复现的维护者结论记录到
 [结果](https://github.com/Jittor/jittor/blob/866d5d3e721e9f1d101742b8fe4f97106651491e/docs/results/index.md)。
+
+torch._C._dynamo.guards.GuardManager 提供可导入的命名空间与类型注解身份，供编译包装器在类定义时解析注解。
+该类型的 fidelity 为 UNIMPLEMENTED；构造 guard manager 或安装全局状态、Torch function mode stack guard
+均明确抛出 NotImplementedError。这不提供原生 Torch Dynamo guard 执行能力，导入成功不能作为编译或模型 forward 验收。

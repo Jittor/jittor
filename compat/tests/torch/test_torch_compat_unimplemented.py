@@ -27,6 +27,7 @@ import unittest
 import warnings
 
 import numpy as np
+import pytest
 
 import jittor as jt
 import torch
@@ -610,12 +611,25 @@ class TestBackwardGradient(StubPolicyBase):
         np.testing.assert_allclose(x.grad.numpy(), expect, rtol=1e-5)
 
     def test_unweighted_backward_is_unchanged(self):
-        x = torch.tensor(np.arange(4, dtype="float32"))
-        x.requires_grad = True
+        values = np.arange(4, dtype="float32")
+        for explicit in (False, True):
+            with self.subTest(explicit=explicit):
+                x = torch.tensor(values, requires_grad=True)
+                y = x * x
+                if explicit:
+                    y.backward(gradient=torch.ones_like(y))
+                else:
+                    y.sum().backward()
+                np.testing.assert_allclose(x.grad.numpy(), 2 * values, rtol=1e-5)
+
+    def test_implicit_gradient_requires_a_single_output_element(self):
+        x = torch.tensor(np.arange(4, dtype="float32"), requires_grad=True)
         y = x * x
-        y.backward()
-        np.testing.assert_allclose(x.grad.numpy(),
-                                   2 * np.arange(4, dtype="float32"), rtol=1e-5)
+        with self.assertRaisesRegex(RuntimeError, "only for scalar outputs"):
+            y.backward()
+        self.assertIsNone(x.grad)
+        y[2:3].backward()
+        np.testing.assert_allclose(x.grad.numpy(), [0., 0., 4., 0.], rtol=1e-5)
 
     def test_gradient_of_the_wrong_shape_is_rejected(self):
         x = torch.tensor(np.arange(4, dtype="float32"))
@@ -1030,23 +1044,27 @@ class TestDistributedStubs(StubPolicyBase):
         with self.assertRaisesRegex(ValueError, "file_name"):
             dist.FileStore()
 
+    @pytest.mark.usefixtures("single_rank_world")
     def test_whole_world_subgroup_enumeration_is_allowed(self):
         dist = self._dist()
-        groups, cur = dist.new_subgroups_by_enumeration([[0]])
+        cur, groups = dist.new_subgroups_by_enumeration([[0]])
         self.assertIs(cur, dist.group.WORLD)
+        self.assertEqual(groups, [dist.group.WORLD])
 
+    @pytest.mark.usefixtures("single_rank_world")
     def test_partitioning_subgroup_enumeration_is_refused(self):
+        from types import SimpleNamespace
+        from unittest import mock
+        from jittor.distributed import process_group as native
+
         dist = self._dist()
-        saved = getattr(jt, "world_size", 1)
-        jt.world_size = 4
-        os.environ.setdefault("JT_NCCL_WORLD_SIZE", "4")
-        try:
+        # Simulate launcher metadata without mutating the process environment
+        # or the backend library queries shared by the other tests.
+        job = SimpleNamespace(world_size=4, rank=0, in_mpi=True, compile_extern=SimpleNamespace())
+        with mock.patch.object(native, "jt", job), mock.patch.dict(native._STATE, backend=None):
             self.assertRefuses(
                 lambda: dist.new_subgroups_by_enumeration([[0, 1], [2, 3]]),
                 "new_subgroups_by_enumeration")
-        finally:
-            jt.world_size = saved
-            os.environ.pop("JT_NCCL_WORLD_SIZE", None)
 
     def test_single_rank_autograd_all_reduce_is_the_identity(self):
         dist = self._dist()

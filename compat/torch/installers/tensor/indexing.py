@@ -1,6 +1,59 @@
 """Torch tensor indexing ownership."""
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 
+
+def diagonal(input, offset=0, dim1=0, dim2=1):
+    """Return Torch's diagonal view over two input dimensions."""
+    from operator import index as _index
+
+    offset = _index(offset)
+    dim1 = _index(dim1)
+    dim2 = _index(dim2)
+    rank = int(input.ndim)
+    if rank < 2:
+        raise RuntimeError("diagonal requires at least 2 dimensions")
+
+    def normalize_dim(dim):
+        normalized = dim + rank if dim < 0 else dim
+        if normalized < 0 or normalized >= rank:
+            raise IndexError(
+                "Dimension out of range (expected to be in range of "
+                "[%d, %d], but got %d)" % (-rank, rank - 1, dim)
+            )
+        return normalized
+
+    dim1 = normalize_dim(dim1)
+    dim2 = normalize_dim(dim2)
+    if dim1 == dim2:
+        raise RuntimeError(
+            "diagonal dimensions cannot be identical %d, %d" % (dim1, dim2)
+        )
+
+    shape = tuple(int(size) for size in input.shape)
+    strides = tuple(int(stride) for stride in input.stride())
+    if offset >= 0:
+        diagonal_size = max(min(shape[dim1], shape[dim2] - offset), 0)
+    else:
+        diagonal_size = max(min(shape[dim1] + offset, shape[dim2]), 0)
+
+    remaining_dims = [axis for axis in range(rank) if axis not in (dim1, dim2)]
+    output_shape = [shape[axis] for axis in remaining_dims]
+    output_stride = [strides[axis] for axis in remaining_dims]
+    output_shape.append(diagonal_size)
+    output_stride.append(strides[dim1] + strides[dim2])
+
+    # Native Torch keeps the input's storage offset for an empty diagonal;
+    # offsets affect the first element only when the result has elements.
+    storage_offset = int(input.storage_offset())
+    if diagonal_size:
+        if offset >= 0:
+            storage_offset += offset * strides[dim2]
+        else:
+            storage_offset += (-offset) * strides[dim1]
+
+    return input.as_strided(output_shape, output_stride, storage_offset)
+
+
 def _validate_masked_scatter(input, mask, source, op_name, inplace=False):
     mask_dt = _jittor_dtype_name(mask.dtype)
     is_cuda = bool(getattr(input, "is_cuda", False)) or bool(getattr(mask, "is_cuda", False))

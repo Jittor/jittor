@@ -176,14 +176,31 @@ class SlowSamples(ProcessSamples):
         return super().__getitem__(index)
 
 
+def _slow_init(worker_id):
+    time.sleep(10)
+
+
+def test_first_batch_deadline_includes_worker_startup():
+    loader = torch.utils.data.DataLoader(ProcessSamples(), batch_size=1, num_workers=2,
+                                         timeout=0.5, worker_init_fn=_slow_init)
+    iterator = iter(loader)
+    with pytest.raises(RuntimeError, match=r'timed out after 0\.5 seconds'):
+        next(iterator)
+    pool = iterator._process_pool
+    assert pool.closed and len(pool.actors) == 2
+    assert all(process.poll() is not None for _, process in pool.actors)
+
+
 def test_timeout_and_abandoned_iterator_stop_processes():
-    # Batch 0 runs inside a freshly spawned worker process and shares DataLoader.timeout
-    # with worker startup; 4.0s gives subprocess boot headroom while still well below
-    # SlowSamples' 10s stall on batch 1.
-    iterator = iter(torch.utils.data.DataLoader(SlowSamples(), batch_size=1, num_workers=2, timeout=4.0))
-    next(iterator)
-    processes = [process for _, process in iterator._process_pool.actors]
-    with pytest.raises(RuntimeError, match='timed out'):
+    # Spawn and import time depends on system load. Start the four-second
+    # batch deadline only after both workers are ready and batch 0 arrived.
+    iterator = iter(torch.utils.data.DataLoader(SlowSamples(), batch_size=1, num_workers=2, timeout=60.0))
+    assert next(iterator)['value'].tolist() == [[0, 1]]
+    pool = iterator._process_pool
+    assert pool.timeout == 60.0 and len(pool.actors) == 2
+    pool.timeout = 4.0
+    processes = [process for _, process in pool.actors]
+    with pytest.raises(RuntimeError, match=r'timed out after 4\.0 seconds'):
         next(iterator)
     assert all(process.poll() is not None for process in processes)
     iterator = iter(torch.utils.data.DataLoader(ProcessSamples(), batch_size=1, num_workers=2))

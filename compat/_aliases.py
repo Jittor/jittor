@@ -127,6 +127,24 @@ def torch_namespace_owned(root_module):
     ):
         return False
     for name, module in owned.items():
+        if name == "torch.multiprocessing.spawn":
+            parent = owned.get("torch.multiprocessing")
+            api_module = sys.modules.get(
+                "jittor.compat.torch.installers.multiprocessing"
+            )
+            canonical_spawn = (
+                vars(api_module).get("spawn")
+                if api_module is not None else None
+            )
+            child_spawn = vars(module).get("spawn")
+            if not (
+                parent is not None
+                and callable(canonical_spawn)
+                and child_spawn is canonical_spawn
+                and vars(parent).get("spawn") is canonical_spawn
+            ):
+                return False
+            continue
         if "." not in name or name in _TORCH_PARENT_BINDING_EXCEPTIONS:
             continue
         parent_name, attr = name.rsplit(".", 1)

@@ -1,5 +1,6 @@
 """Execute installation adapters without importing or compiling native Jittor."""
 import ast
+import functools
 import unittest
 from collections import namedtuple
 from pathlib import Path
@@ -68,6 +69,7 @@ class TestInstallationOwners(unittest.TestCase):
             def __int__(self): return 2
             def __float__(self): return 2.0
         ns = {"jt": SimpleNamespace(set_global_seed=seeds.append), "EXPECTED": (ValueError,),
+              "functools": functools,
               "swallowed": lambda *args: None, "_dtype_to_str": str,
               "_draw_from_generator": draw_from_generator}
         definitions("installers/factories.py", ["_linspace_adapter", "_random_adapter"], ns)

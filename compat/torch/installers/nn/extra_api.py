@@ -22,7 +22,6 @@ from jittor._core.flags import _output_requires_grad as _output_requires_grad_fn
 from jittor._runtime.dispatch import try_dispatch as _try_dispatch
 from ...tensor_state import latest_optimizer
 from ...grad import _clip_grad_norm_device
-from ...fx.proxy import wrap as _fx_wrap
 from ....diagnostics import EXPECTED, swallowed
 from .... import fsdp_hooks as _fsdp_hooks
 from .... import collectives as _collectives
@@ -1725,7 +1724,6 @@ def _adaptive_max_pool2d(input, output_size, return_indices=False):
     return nn.AdaptiveMaxPool2d(output_size, return_indices=return_indices)(input)
 
 
-@_fx_wrap
 def _linear(input, weight, bias=None):
     _context = get_install_context(jt)
     target = _context.target_namespace
@@ -1777,9 +1775,10 @@ def linear_init(self, in_features, out_features, bias=True,
     with tensor_frontend(target.Tensor, device=device):
         self.in_features = in_features
         self.out_features = out_features
-        self.weight = target.nn.Parameter(target.empty(
-            (out_features, in_features), device=device, dtype=target_dtype))
-        self.bias = (target.nn.Parameter(target.empty(
+        # Empty-weight loaders intercept the public registration hook.
+        self.register_parameter("weight", target.nn.Parameter(target.empty(
+            (out_features, in_features), device=device, dtype=target_dtype)))
+        self.register_parameter("bias", target.nn.Parameter(target.empty(
             (out_features,), device=device, dtype=target_dtype)) if bias else None)
         self.reset_parameters()
 

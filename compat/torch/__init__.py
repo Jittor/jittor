@@ -73,11 +73,13 @@ from .installers import (
     autograd as autograd_installer,
     compiler,
     core,
+    cpu,
     cuda,
     data,
     distributed,
     distributions,
     export as export_installer,
+    multiprocessing,
     nn,
     npu,
     numerical,
@@ -86,7 +88,7 @@ from .installers import (
     tensor,
     utilities,
 )
-from . import serialization
+from . import serialization, torch_version
 from . import checkpoint_io
 from ..diagnostics import swallowed
 
@@ -164,7 +166,10 @@ _REQUIRED_STEPS: Tuple[InstallStep, ...] = (
     ("nn", nn.install),
     ("optim", _install_optim_and_schedulers),
     ("autograd", autograd_installer.install),
+    ("multiprocessing", multiprocessing.install),
+    ("cpu", cpu.install),
     ("cuda", cuda.install),
+    ("version", torch_version.install),
     ("npu", npu.install),
     ("distributed", distributed.install),
     ("core.extended", core.install_misc),

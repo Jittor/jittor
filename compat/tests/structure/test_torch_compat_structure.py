@@ -503,7 +503,10 @@ class TestTorchCompatStructure(unittest.TestCase):
             "nn",
             "optim",
             "autograd",
+            "multiprocessing",
+            "cpu",
             "cuda",
+            "version",
             "npu",
             "distributed",
             "core.extended",
@@ -569,7 +572,9 @@ class TestTorchCompatStructure(unittest.TestCase):
         installers = package_root / "installers"
         expected = {
             "core.py", "tensor", "factories.py", "autograd.py", "nn",
-            "nn_init.py", "cuda", "npu.py", "distributed.py", "data.py",
+            "nn_init.py", "multiprocessing.py", "cpu.py", "cuda", "npu.py",
+            "npu_streams.py", "npu_lifecycle.py", "npu_types.py",
+            "distributed.py", "data.py",
             "distributions.py", "numerical", "compiler.py", "package.py",
             "export.py", "pipelining.py", "utilities.py",
         }

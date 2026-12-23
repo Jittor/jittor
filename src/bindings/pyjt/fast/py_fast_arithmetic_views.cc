@@ -531,9 +531,8 @@ auto make_eager_binary = op_constructor<VarPtr, Var*, Var*, NanoString>("binary"
 inline void install_eager_mean_if_ready();
 
 void replace_reference(PyObject*& slot, PyObject* value) {
-    Py_INCREF(value);
-    Py_XDECREF(slot);
-    slot = value;
+    Py_XINCREF(value);
+    Py_XSETREF(slot, value);
 }
 
 bool eager_cuda_arithmetic(PyObject* autocast_order, uint64 thread) {
@@ -1805,14 +1804,13 @@ PyObject* compat_eager_arithmetic(PyObject* tensor_type, PyObject* operators,
             if (PyObject_SetAttrString(tensor_type, "__setitem__", descr.obj) < 0) return nullptr;
         }
     }
-    static PyMethodDef cat_method = {"cat", reinterpret_cast<PyCFunction>(eager_cat),
+    static PyMethodDef cat_method = {"cat", reinterpret_cast<PyCFunction>(public_call<eager_cat>),
         METH_FASTCALL | METH_KEYWORDS,
         "cat($self, /, tensors, dim=0, out=None, axis=None)\n--\n\n"
         "Concatenate tensors along a dimension."};
     PyObjHolder thread(PyLong_FromUnsignedLongLong(eager_binding_thread));
     PyObjHolder state(PyTuple_Pack(4, tensor_type, autocast_order, cat, thread.obj));
-    PyObjHolder owner(PyObject_GetAttrString(cat, "__module__"));
-    return PyCFunction_NewEx(&cat_method, state.obj, owner.obj);
+    return public_builtin(&cat_method, state.obj);
 #else
     Py_INCREF(cat);
     return cat;
@@ -3472,14 +3470,7 @@ PyObject* make_op_cfunc(PyMethodDef* def, PyObject* fallback, PyObject* tensor_t
     PyObjHolder state(PyTuple_Pack(5, fallback, tensor_type,
         param_type ? param_type : Py_None, autocast_order, tid_obj.obj));
     if (!state.obj) return nullptr;
-    PyObject* owner = PyObject_GetAttrString(fallback, "__module__");
-    if (!owner) {
-        PyErr_Clear();
-        owner = Py_None;
-        Py_INCREF(owner);
-    }
-    PyObjHolder owner_hold(owner);
-    return PyCFunction_NewEx(def, state.obj, owner_hold.obj);
+    return public_builtin(def, state.obj);
 }
 
 } // namespace
@@ -3489,6 +3480,7 @@ void install_fast_tensor_views(PyObject* tensor_type, PyObject* param_type,
 #if PY_VERSION_HEX >= 0x03090000
     USER_CHECK(PyType_Check(tensor_type)) << "tensor_type must be a type";
     USER_CHECK(PyDict_Check(jt_dict)) << "jt_dict must be a dict";
+    USER_CHECK(PyCallable_Check(native_contiguous)) << "native_contiguous must be callable";
     replace_reference(fast_view_jt_dict, jt_dict);
     replace_reference(fast_view_native_contiguous, native_contiguous);
     replace_reference(fast_view_tensor_type, tensor_type);
@@ -3535,7 +3527,7 @@ void install_fast_tensor_views(PyObject* tensor_type, PyObject* param_type,
 
 PyObject* make_fast_add(PyObject* fallback, PyObject* tensor_type,
                         PyObject* param_type, PyObject* autocast_order) {
-    static PyMethodDef def = {"add", reinterpret_cast<PyCFunction>(fast_add_call),
+    static PyMethodDef def = {"add", reinterpret_cast<PyCFunction>(public_call<fast_add_call>),
         METH_FASTCALL | METH_KEYWORDS,
         "add($self, /, input, other, *, alpha=1, out=None)\n--\n\nElementwise addition."};
     return make_op_cfunc(&def, fallback, tensor_type, param_type, autocast_order);
@@ -3543,7 +3535,7 @@ PyObject* make_fast_add(PyObject* fallback, PyObject* tensor_type,
 
 PyObject* make_fast_clamp(PyObject* fallback, PyObject* tensor_type,
                           PyObject* param_type, PyObject* autocast_order) {
-    static PyMethodDef def = {"clamp", reinterpret_cast<PyCFunction>(fast_clamp_call),
+    static PyMethodDef def = {"clamp", reinterpret_cast<PyCFunction>(public_call<fast_clamp_call>),
         METH_FASTCALL | METH_KEYWORDS,
         "clamp($self, /, input, min=None, max=None, min_v=None, max_v=None)\n--\n\nClamp elements into [min, max]."};
     return make_op_cfunc(&def, fallback, tensor_type, param_type, autocast_order);
@@ -3551,7 +3543,7 @@ PyObject* make_fast_clamp(PyObject* fallback, PyObject* tensor_type,
 
 PyObject* make_fast_where(PyObject* fallback, PyObject* tensor_type,
                           PyObject* param_type, PyObject* autocast_order) {
-    static PyMethodDef def = {"where", reinterpret_cast<PyCFunction>(fast_where_call),
+    static PyMethodDef def = {"where", reinterpret_cast<PyCFunction>(public_call<fast_where_call>),
         METH_FASTCALL | METH_KEYWORDS,
         "where($self, /, condition, input=None, other=None, *, out=None)\n--\n\nSelect elements by condition."};
     return make_op_cfunc(&def, fallback, tensor_type, param_type, autocast_order);
@@ -3559,7 +3551,7 @@ PyObject* make_fast_where(PyObject* fallback, PyObject* tensor_type,
 
 PyObject* make_fast_stack(PyObject* fallback, PyObject* tensor_type,
                           PyObject* param_type, PyObject* autocast_order) {
-    static PyMethodDef def = {"stack", reinterpret_cast<PyCFunction>(fast_stack_call),
+    static PyMethodDef def = {"stack", reinterpret_cast<PyCFunction>(public_call<fast_stack_call>),
         METH_FASTCALL | METH_KEYWORDS,
         "stack($self, /, tensors, dim=0, *, axis=None, out=None)\n--\n\nConcatenate tensors along a new dimension."};
     return make_op_cfunc(&def, fallback, tensor_type, param_type, autocast_order);

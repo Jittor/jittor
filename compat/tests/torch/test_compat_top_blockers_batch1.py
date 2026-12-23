@@ -306,6 +306,7 @@ def test_shape_functional_and_math_ops(device):
     # #22 Tensor.__setitem__ with numpy bool/int arrays and bool lists
     arr_t = torch.zeros((4,), dtype=torch.float32, device=device)
     arr_t[np.array([True, False, True, False])] = 2.0
+    assert not arr_t.requires_grad
     np.testing.assert_allclose(arr_t.cpu().numpy(), np.array([2.0, 0.0, 2.0, 0.0], dtype=np.float32))
     arr_t[[False, True, False, True]] = 5.0
     np.testing.assert_allclose(arr_t.cpu().numpy(), np.array([2.0, 5.0, 2.0, 5.0], dtype=np.float32))

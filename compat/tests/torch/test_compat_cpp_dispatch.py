@@ -195,6 +195,19 @@ def test_activations_norms_softmax_dropout_parity():
 
 
 def test_conv1d_and_conv2d_parity():
+    from jittor.compat.torch.fidelity import fidelity_of
+
+    for name in ("conv1d", "conv2d"):
+        fn = getattr(F, name)
+        assert getattr(torch, name) is getattr(nn, name) is fn
+        if inspect.isbuiltin(fn):
+            record = fidelity_of("torch.nn.functional." + name)
+            assert record.implementation is fn and callable(record.python_fallback)
+            for prefix in ("torch.", "torch.nn."):
+                alias = fidelity_of(prefix + name)
+                assert alias.implementation is fn
+                assert alias.python_fallback is record.python_fallback
+
     for dev in _devices():
         for dt in _dtypes_for(dev):
             tol = 1e-3 if dt == torch.float32 else 5e-2

@@ -61,3 +61,20 @@ def test_cumsum_rejects_conflicting_dtype_before_writing_out(device, dtype, out_
         torch.cumsum(x, 0, dtype=dtype, out=out)
     assert out.dtype == out_dtype
     assert out.cpu().tolist() == [7, 8]
+
+
+@pytest.mark.parametrize('device', get_all_device_types())
+@pytest.mark.parametrize('operation', ['cumsum', 'cumprod'])
+def test_scans_share_dtype_validation_and_preserve_out_on_rejection(device, operation):
+    call = getattr(torch, operation)
+    value = torch.tensor([2, 3], device=device, dtype=torch.int32)
+    target = torch.tensor([13, 17], device=device, dtype=torch.float64)
+    with pytest.raises(TypeError):
+        call(value, 0, dtype='float64', out=target)
+    with pytest.raises(RuntimeError):
+        call(value, 0, dtype=torch.float32, out=target)
+    assert target.cpu().tolist() == [13., 17.]
+    result = call(value, 0, dtype=float, out=target)
+    assert result is target
+    assert result.cpu().tolist() == ([2., 5.] if operation == 'cumsum' else [2., 6.])
+    assert call(value, 0).dtype == torch.int64

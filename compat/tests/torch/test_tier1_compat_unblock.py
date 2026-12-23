@@ -265,3 +265,14 @@ class TestModuleViewsHooksOptimAndDistributions(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+
+def test_dynamo_compile_capability_is_importable_for_downstream_libraries():
+    from torch._dynamo.utils import is_compile_supported
+    from torch._dynamo.eval_frame import is_dynamo_supported
+
+    assert is_compile_supported is torch._dynamo.utils.is_compile_supported
+    assert is_dynamo_supported() is False
+    for device_type in ("cpu", "cuda", "xpu", "npu"):
+        assert is_compile_supported(device_type) is False

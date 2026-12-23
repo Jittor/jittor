@@ -274,9 +274,9 @@ class _ModelGraph:
             self.ranks[node] = self.ranks[node.args[0]]
             return self.emit("Relu", [self.values[node.args[0]]])
         nn_functional = torch.nn.functional
-        if node.target is getattr(nn_functional.batch_norm, "__wrapped__", nn_functional.batch_norm):
+        if node.target is nn_functional.batch_norm:
             return self.functional_normalization(node)
-        if node.target is getattr(nn_functional.linear, "__wrapped__", nn_functional.linear):
+        if node.target is nn_functional.linear:
             return self.functional_linear(node, *node.args, **node.kwargs)
         raise NotImplementedError(f"ONNX export has no lowering for FX function {node.target}")
 
