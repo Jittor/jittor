@@ -5,6 +5,7 @@
 // ***************************************************************
 #include "ops/nn/fast_layer_norm_op.h"
 #include "core/var.h"
+#include "mem/allocator.h"
 #include "ops/op_register.h"
 #include "runtime/cuda_fast_ops.h"
 #include "runtime/device.h"
@@ -116,6 +117,11 @@ void FastLayerNormOp::infer_shape() {
 void FastLayerNormOp::run() {
 #if defined(IS_CUDA) && !defined(IS_COREX)
     if (!out->num) return;
+    USER_CHECK(out->allocator && out->allocator->is_cuda()
+               && x->allocator && x->allocator->is_cuda()
+               && (!weight || (weight->allocator && weight->allocator->is_cuda()))
+               && (!bias || (bias->allocator && bias->allocator->is_cuda())))
+        << "fast_layer_norm requires CUDA storage";
     int64_t hidden = x->shape[x->shape.size() - 1];
     if (hidden <= 0) return;
     int64_t rows = x->num / hidden;

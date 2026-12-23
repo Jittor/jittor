@@ -5,6 +5,7 @@
 // ***************************************************************
 #include "ops/nn/fast_softmax_op.h"
 #include "core/var.h"
+#include "mem/allocator.h"
 #include "ops/op_register.h"
 #include "runtime/cuda_fast_ops.h"
 #include "runtime/device.h"
@@ -68,6 +69,9 @@ void FastSoftmaxOp::infer_shape() {
 void FastSoftmaxOp::run() {
 #if defined(IS_CUDA) && !defined(IS_COREX)
     if (!out->num) return;
+    USER_CHECK(out->allocator && out->allocator->is_cuda()
+               && x->allocator && x->allocator->is_cuda())
+        << "fast_softmax requires CUDA storage";
     int64_t width = x->shape[dim];
     if (width <= 0) return;
     int64_t rows = x->num / width;
