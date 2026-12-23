@@ -88,9 +88,15 @@ def _reshard_module_params(module):
         if jt.flags.no_grad or not entry.requires_grad or hasattr(state, "checkpoint_shards"):
             entry.full_param = None
         elif full is not None and full.placement_backend > 0:
-            # Backward needs the same Var identity, but its allocation may
-            # reside on the host. The executor restores storage on first use.
-            full.migrate_to_cpu()
+            # On Ascend ACL (64 GiB HBM), avoid expensive PCIe D2H + H2D round-trips
+            # for root non-checkpointed params unless CPU offloading/staging is requested.
+            import os as _os
+            if not (bool(getattr(jt.flags, "use_acl", 0))
+                    and not getattr(state, "offload_params", False)
+                    and _os.environ.get("JT_FSDP2_ACL_CPU_STAGE", "0") != "1"):
+                # Backward needs the same Var identity, but its allocation may
+                # reside on the host. The executor restores storage on first use.
+                full.migrate_to_cpu()
     state.true_fsdp_flat_full_param = None
     state.true_fsdp_unsharded = False
     return module

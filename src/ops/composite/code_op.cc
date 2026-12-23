@@ -1,3 +1,4 @@
+#include "core/grad.h"
 // ***************************************************************
 // Copyright (c) 2023 Jittor. All Rights Reserved. 
 // Maintainers: Dun Liang <randonlang@gmail.com>. 
@@ -588,7 +589,8 @@ void CodeOp::grads(Var** douts, VarPtr* dins) {
         if (p_idx >= 0 && p_idx < static_cast<int>(_outputs.size())
                 && ((out_mask >> p_idx) & 1ull)) {
             Var* p = _outputs[p_idx];
-            if (p && !p->holder && p->_outputs.empty()
+            if (!current_grad_retain_graph() && p && !p->holder && p->_outputs.empty()
+                    && !p->capture_owners && !p->flag(VarFlags::_kept)
                     && !p->share_src && !p->share_prev && !p->share_next
                     && p->shape == _inputs[0]->shape
                     && p->dtype() == _inputs[0]->dtype()

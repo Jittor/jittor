@@ -1,7 +1,8 @@
 from jittor._core.flags import flags
 """Shape ops tensor operations."""
 from jittor._core.dtypes import dtype_name
-from jittor._core.flags import flags as _jittor_dtype_name
+from jittor._core.dtypes import dtype_name as _jittor_dtype_name
+from jittor._core.flags import flags
 
 from collections.abc import Sequence, Iterable
 from jittor_core import Var

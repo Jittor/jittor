@@ -548,7 +548,12 @@ def cross_entropy_loss_acl(output, target, weight=None, ignore_index=None,
             and not getattr(jt.flags, "no_grad", 0)
             and os.environ.get("JT_ACL_FUSED_LINEAR_CE", "1") != "0"
             and not jt.core.graph_capture_active()
-            and not jt.core._state_capture_active()):
+            and not jt.core._state_capture_active()
+            and not getattr(output, "_torch_retains_grad", False)
+            and not getattr(output, "_retains_grad", False)
+            and not getattr(output, "_jittor_gradient_hooks", None)
+            and not getattr(output, "_torch_hooks", None)
+            and not getattr(output, "_hooks", None)):
         extract = getattr(jt.core, "_try_extract_acl_linear_ce_inputs", None)
         if extract is not None:
             extracted = extract(output)

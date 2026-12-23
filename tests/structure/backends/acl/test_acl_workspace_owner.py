@@ -44,6 +44,7 @@ namespace jittor {
 aclrtStream acl_current_stream();
 int acl_runtime_current_device();
 int acl_live_graphs();
+bool acl_backend_is_alive();
 }
 ''',
         "mem/allocator.h": r'''
@@ -59,6 +60,13 @@ struct Allocator {
     virtual ~Allocator() = default;
 };
 Allocator* get_allocator(int, bool);
+void register_pinned_gc_hook(void (*hook)());
+}
+''',
+        "runtime/async_exec.h": r'''
+#pragma once
+namespace jittor {
+bool on_async_worker();
 }
 ''',
         "core/executor.h": r'''
@@ -139,6 +147,10 @@ aclrtStream acl_current_stream() {
 int acl_runtime_current_device() { return current; }
 int live_graphs = 0;
 int acl_live_graphs() { return live_graphs; }
+bool acl_backend_is_alive() { return true; }
+bool on_async_worker() { return false; }
+void (*registered_gc_hook)() = nullptr;
+void register_pinned_gc_hook(void (*hook)()) { registered_gc_hook = hook; }
 }
 void expect_error(const std::function<void()>& call, const std::string& message) {
     bool caught = false;
@@ -211,6 +223,22 @@ int main() {
     release_all_acl_workspaces();
     assert(current == 1 && first.blocks.empty() && second.blocks.empty());
     release_all_acl_workspaces();
+    // Verify GC hook registration, live_graphs guard, and RAII device restore on sync failure.
+    assert(registered_gc_hook != nullptr);
+    current = 0;
+    mallocWorkSpace(80);
+    assert(first.blocks.size() == 1);
+    live_graphs = 1;
+    registered_gc_hook();
+    assert(first.blocks.size() == 1);
+    live_graphs = 0;
+    current = 1;
+    sync_failure = 0;
+    expect_error([] { registered_gc_hook(); }, "synchronization failed");
+    assert(current == 1);
+    sync_failure = -1;
+    registered_gc_hook();
+    assert(current == 1 && first.blocks.empty());
 }
 ''', encoding="utf-8")
     executable = tmp_path / "probe"

@@ -1175,6 +1175,7 @@ PyObject* eager_cat(PyObject* state, PyObject* const* args, Py_ssize_t n, PyObje
     if (n == 1 && keywords && PyTuple_GET_SIZE(keywords) == 1
             && PyTuple_GET_ITEM(keywords, 0) == cat_dim_key) dim = args[1];
 #ifdef IS_ACL
+    try {
     if (((n == 1 && !keywords) || (dim && PyLong_CheckExact(dim)))
             && runtime_flag_no_grad() && !amp_reg && !save_mem && !profiler_enable
             && !step_trace_active() && runtime_use_cuda()
@@ -1241,6 +1242,10 @@ PyObject* eager_cat(PyObject* state, PyObject* const* args, Py_ssize_t n, PyObje
                 }
             }
         }
+    }
+    } catch (const std::exception& error) {
+        if (!PyErr_Occurred()) PyErr_SetString(python_error_class(error), error.what());
+        return nullptr;
     }
 #endif
     if (((n == 1 && !keywords) || (dim && PyLong_CheckExact(dim)))

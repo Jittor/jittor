@@ -2,6 +2,8 @@
 #include "acl_runtime.h"
 #include "core/executor.h"
 #include "mem/allocator.h"
+#include "runtime/async_exec.h"
+#include <mutex>
 
 #include <cstdio>
 #include <limits>
@@ -76,11 +78,35 @@ void release_workspace_and_gc(Workspace& workspace) {
         allocator->gc();
 }
 
-void gc_release_acl_workspaces() {
-    if (!workspace_state() || !acl_backend_is_alive() || acl_live_graphs() > 0)
-        return;
+thread_local bool g_in_acl_workspace_alloc = false;
+
+struct WorkspaceAllocGuard {
+    bool prev;
+    WorkspaceAllocGuard() : prev(g_in_acl_workspace_alloc) {
+        g_in_acl_workspace_alloc = true;
+    }
+    ~WorkspaceAllocGuard() {
+        g_in_acl_workspace_alloc = prev;
+    }
+};
+
+struct AclDeviceRestoreGuard {
     int32_t prev_dev = 0;
-    const auto prev_st = aclrtGetDevice(&prev_dev);
+    bool valid = false;
+    AclDeviceRestoreGuard() {
+        valid = (aclrtGetDevice(&prev_dev) == ACL_SUCCESS);
+    }
+    ~AclDeviceRestoreGuard() {
+        if (valid)
+            aclrtSetDevice(prev_dev);
+    }
+};
+
+void gc_release_acl_workspaces() {
+    if (g_in_acl_workspace_alloc || on_async_worker()
+            || !workspace_state() || !acl_backend_is_alive() || acl_live_graphs() > 0)
+        return;
+    AclDeviceRestoreGuard device_guard;
     for (auto& entry : workspaces()) {
         if (!entry.second.address)
             continue;
@@ -88,16 +114,13 @@ void gc_release_acl_workspaces() {
             continue;
         release_workspace(entry.second);
     }
-    if (prev_st == ACL_SUCCESS)
-        aclrtSetDevice(prev_dev);
 }
 
 void ensure_workspace_gc_hook() {
-    static bool registered = false;
-    if (!registered) {
-        registered = true;
+    static std::once_flag registered;
+    std::call_once(registered, []() {
         register_pinned_gc_hook(&gc_release_acl_workspaces);
-    }
+    });
 }
 
 } // namespace
@@ -117,6 +140,7 @@ void* mallocWorkSpace(uint64_t size) {
     if (size == 0)
         return nullptr;
     ensure_workspace_gc_hook();
+    WorkspaceAllocGuard alloc_guard;
     if (size > std::numeric_limits<size_t>::max() - 31)
         LOGf << "ACL workspace allocation failed: workspace requested bytes"
              << size << "overflow alignment";

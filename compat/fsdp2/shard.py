@@ -465,7 +465,7 @@ def _execute_with_true_fsdp(module, orig_execute, *args, **kwargs):
                 for entry in entries:
                     value = getattr(entry.owner, entry.attr)
                     if value.requires_grad and value.placement_backend > 0:
-                        value.register_hook(_evict_replay_gradient)
+                        value.register_hook(lambda g, _s=state: _evict_replay_gradient(g, _s))
             return orig_execute(*args, **kwargs)
     return _storage._execute_with_true_fsdp(
         module, orig_execute, *args, api=sys.modules[__name__], **kwargs
@@ -556,9 +556,16 @@ class _CheckpointGather(jt.Function):
         return (None,) * len(grads)
 
 
-def _evict_replay_gradient(gradient):
+def _acl_stage_on_device(state=None):
     import os as _os
-    if (bool(getattr(jt.flags, "use_acl", 0))
-            and _os.environ.get("JT_FSDP2_ACL_CPU_STAGE", "0") != "1"):
+    return (
+        bool(getattr(jt.flags, "use_acl", 0))
+        and not getattr(state, "offload_params", False)
+        and _os.environ.get("JT_FSDP2_ACL_CPU_STAGE", "0") != "1"
+    )
+
+
+def _evict_replay_gradient(gradient, state=None):
+    if _acl_stage_on_device(state):
         return
     gradient.migrate_to_cpu()

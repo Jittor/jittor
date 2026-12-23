@@ -652,12 +652,29 @@ struct GradScratchLease {
 
 } // namespace
 
+static thread_local bool g_current_grad_retain_graph = true;
+
+bool current_grad_retain_graph() {
+    return g_current_grad_retain_graph;
+}
+
+struct GradRetainScope {
+    bool prev;
+    explicit GradRetainScope(bool retain) : prev(g_current_grad_retain_graph) {
+        g_current_grad_retain_graph = retain;
+    }
+    ~GradRetainScope() {
+        g_current_grad_retain_graph = prev;
+    }
+};
+
 vector<VarPtr> grad(
     Var* loss,
     vector<Var*> targets,
     bool retain_graph,
     bool materialize_grads
 ) {
+    GradRetainScope retain_scope(retain_graph);
     LOGvv << "loss:" >> loss << "targets:" >> targets;
     USER_CHECK(loss->is_float()) << "Loss should be float, got dtype"
         << loss->dtype() << "with shape" << loss->shape

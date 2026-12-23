@@ -36,6 +36,7 @@ class _FusedChunkedLinearCEReduced(jt.Function):
         need_grad = not bool(getattr(jt.flags, "no_grad", 0))
         self.h_req = need_grad and bool(h.requires_grad)
         self.w_req = need_grad and bool(weight.requires_grad)
+        self.h_dt = h_dt
 
         ce_op = _get_ce_acl()
         with jt.no_grad():
@@ -77,14 +78,24 @@ class _FusedChunkedLinearCEReduced(jt.Function):
                         dlogits_f32 = jt.grad(loss_c, logits_f32)
                     lc_det = loss_c.detach()
                     total_loss = lc_det if total_loss is None else (total_loss + lc_det)
-                    dlogits_c = dlogits_f32.detach().cast(h_dt) if h_dt != "float32" else dlogits_f32.detach()
+                    # For float16, keep dlogits/dh/dW accumulation in float32 until
+                    # grad(grad_loss) applies dynamic loss scaling, preventing FP16
+                    # underflow on small normalized gradients (e.g. 2^-28 * 65536).
+                    keep_f32_grad = (h_dt == "float16")
+                    dlogits_c = (
+                        dlogits_f32.detach()
+                        if (h_dt == "float32" or keep_f32_grad)
+                        else dlogits_f32.detach().cast(h_dt)
+                    )
+                    w_grad_in = w_det.float32() if keep_f32_grad else w_det
+                    h_grad_in = hc.float32() if keep_f32_grad else hc
                     to_sync = [total_loss]
                     if self.h_req:
-                        dh_c = _matmul_dh(dlogits_c, w_det, trans_b)
+                        dh_c = _matmul_dh(dlogits_c, w_grad_in, trans_b)
                         dh_chunks.append(dh_c)
                         to_sync.append(dh_c)
                     if self.w_req:
-                        dw_c = _matmul_dw(dlogits_c, hc, trans_b)
+                        dw_c = _matmul_dw(dlogits_c, h_grad_in, trans_b)
                         dW_acc = dw_c if dW_acc is None else (dW_acc + dw_c)
                         to_sync.append(dW_acc)
                     jt.sync(to_sync, False)
@@ -98,19 +109,29 @@ class _FusedChunkedLinearCEReduced(jt.Function):
                     total_loss = loss_c if total_loss is None else (total_loss + loss_c)
                     jt.sync([total_loss], False)
 
+            if reduction == "mean":
+                total_loss = jt.where(
+                    total_valid > 0,
+                    total_loss,
+                    jt.array(float("nan"), dtype="float32"),
+                )
             self.saved_dh = jt.concat(dh_chunks, dim=0) if self.h_req else None
             self.saved_dW = dW_acc if self.w_req else None
         return total_loss.start_grad() if (self.h_req or self.w_req) else total_loss
 
     def grad(self, grad_loss):
+        # Multiply in FP32 so FP16 dynamic loss scaling (e.g. 65536) never overflows
+        # before scaling small gradients; keep saved_dh/saved_dW for retain_graph=True.
+        scale = grad_loss.float32().detach()
         dh = None
         dW = None
+        out_dt = self.h_dt
         if self.h_req and self.saved_dh is not None:
-            dh = self.saved_dh * grad_loss.cast(self.saved_dh.dtype)
+            dh = (self.saved_dh.float32() * scale).cast(out_dt)
+            dh._set_first_order_only()
         if self.w_req and self.saved_dW is not None:
-            dW = self.saved_dW * grad_loss.cast(self.saved_dW.dtype)
-        self.saved_dh = None
-        self.saved_dW = None
+            dW = (self.saved_dW.float32() * scale).cast(out_dt)
+            dW._set_first_order_only()
         return dh, dW, None
 
 
@@ -161,7 +182,6 @@ class _FusedChunkedLinearCENone(jt.Function):
         if not (self.h_req or self.w_req) or self.saved is None:
             return None, None, None
         h_det, w_det, target, valid_all = self.saved
-        self.saved = None
         N = int(h_det.shape[0])
         h_dt = self.h_dt
         trans_b = self.trans_b
@@ -200,6 +220,10 @@ class _FusedChunkedLinearCENone(jt.Function):
                 if to_sync:
                     jt.sync(to_sync, False)
             dh = jt.concat(dh_chunks, dim=0) if self.h_req else None
+            if dh is not None:
+                dh._set_first_order_only()
+            if dW_acc is not None:
+                dW_acc._set_first_order_only()
             return dh, dW_acc, None
 
 

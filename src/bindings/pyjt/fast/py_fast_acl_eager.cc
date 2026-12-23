@@ -589,7 +589,11 @@ PyObject* try_extract_acl_linear_ce_inputs(PyObject* logits_obj) {
 
     Var* cur = v;
     for (int hop = 0; hop < 6; ++hop) {
-        if (!cur || cur->is_finished() || cur->mem_ptr)
+        if (!cur || cur->is_finished() || cur->mem_ptr || cur->is_stop_grad() || cur->grad_hook)
+            Py_RETURN_NONE;
+        if (hop == 0 && !cur->_outputs.empty())
+            Py_RETURN_NONE;
+        if (hop > 0 && cur->_outputs.size() > 1)
             Py_RETURN_NONE;
         Op* op = cur->input();
         if (!op)
@@ -610,7 +614,9 @@ PyObject* try_extract_acl_linear_ce_inputs(PyObject* logits_obj) {
             continue;
         }
         if (auto* mm = dynamic_cast<MappedMatmulOp*>(op)) {
-            if (!mm->bias.empty() || mm->trans_a || !mm->a || !mm->b)
+            if (!mm->bias.empty() || mm->trans_a || !mm->a || !mm->b || mm->constructed_no_grad)
+                Py_RETURN_NONE;
+            if (mm->a->dtype() == ns_float32 && mm->allow_reduced_precision != effective_acl_allow_hf32())
                 Py_RETURN_NONE;
             if (mm->a->shape.size() != 2 || mm->b->shape.size() != 2)
                 Py_RETURN_NONE;
