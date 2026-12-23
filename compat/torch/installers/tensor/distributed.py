@@ -230,7 +230,7 @@ def _ddp_all_reduce_hccl_bucketed(owner, pending, hccl_ops, world_size,
     jt = owner.jt
     collectives = owner._collectives
     with jt.no_grad():
-        raw_ops = collectives._raw_collective_ops(jt)
+        raw_ops = collectives._raw_collective_ops(jt, is_hccl=True)
         var_cls = raw_ops[1]
         mapped_concat = raw_ops[6]
         broadcast_op = raw_ops[7]
