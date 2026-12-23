@@ -334,13 +334,19 @@ jobs:
           if any(path.startswith(("jittor/compat/", "torch/")) for path in core_files):
               raise SystemExit("core jittor distribution must not own compat/torch files")
 
+          compat_files = {path.as_posix() for path in (compat.files or ())}
+          if (compat.read_text("top_level.txt") or "").splitlines() != ["jittor"]:
+              raise SystemExit("compat top_level.txt must list only jittor")
+          if any(path.startswith("torch/") for path in compat_files):
+              raise SystemExit("jittor-compat must not overwrite PyTorch files")
           compat_required = (
               "jittor/compat/__init__.py",
               "jittor/compat/shim/deploy.py",
-              "torch/__init__.py",
+              "jittor/compat/shim/_entry/torch/__init__.py",
+              "jittor_compat_entry.pth",
           )
           for relative in compat_required:
-              if not compat.locate_file(relative).is_file():
+              if relative not in compat_files or not compat.locate_file(relative).is_file():
                   raise SystemExit("installed compat resource is missing: %s" % relative)
           print("installed canonical wheels", core.version, compat.version)
           PY

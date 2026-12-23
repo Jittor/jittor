@@ -58,10 +58,31 @@ class TestWheelContents(unittest.TestCase):
             status = checker.main([str(argument) for argument in arguments])
         return status, stdout.getvalue(), stderr.getvalue()
 
+    def _compat_members(self):
+        members = dict.fromkeys(checker.COMPAT_REQUIRED_MEMBERS, b"resource\n")
+        members[checker.COMPAT_ENTRY_PATH] = b"jittor/compat/shim/_entry\n"
+        members["jittor_compat-2.dist-info/top_level.txt"] = b"jittor\n"
+        return members
+
+    def test_compat_rejects_owned_torch_or_untrusted_fallback(self):
+        for path, content in (
+            ("torch/__init__.py", b"resource\n"),
+            (checker.COMPAT_ENTRY, b"different"),
+            ("jittor_compat-2.dist-info/top_level.txt", b"jittor\ntorch\n"),
+            (checker.COMPAT_ENTRY_PATH, b"import something\n"),
+            (checker.COMPAT_ENTRY_PATH, b"jittor/compat/shim/resources\n"),
+            ("jittor/compat/shim/_entry/unrelated.py", b"unrelated"),
+        ):
+            with self.subTest(path=path):
+                members = self._compat_members()
+                members[path] = content
+                wheel = self._wheel("bad-fallback.whl", members)
+                self.assertEqual(self._run(["audit", wheel, "--profile", "compat"])[0], 1)
+
     def test_distribution_profiles_reject_cross_owned_payloads(self):
         core = self._wheel("core.whl", self.base_members)
         self.assertEqual(self._run(["audit", core])[0], 0)
-        compat_members = dict.fromkeys(checker.COMPAT_REQUIRED_MEMBERS, b"resource\n")
+        compat_members = self._compat_members()
         compat = self._wheel("compat.whl", compat_members)
         self.assertEqual(self._run(["audit", compat, "--profile", "compat"])[0], 0)
         self.assertEqual(self._run(["audit", compat])[0], 1)
@@ -71,24 +92,24 @@ class TestWheelContents(unittest.TestCase):
             self.assertEqual(self._run(["audit", mixed, "--profile", profile])[0], 1)
 
     def test_compat_profile_requires_torch_entry_and_explicit_comparison_reference(self):
-        members = dict.fromkeys(checker.COMPAT_REQUIRED_MEMBERS, b"resource\n")
+        members = self._compat_members()
         wheel = self._wheel("compat.whl", members)
         self.assertEqual(self._run(["compare", wheel, "--profile", "compat"])[0], 2)
-        del members["torch/__init__.py"]
+        del members[checker.COMPAT_ENTRY]
         broken = self._wheel("broken.whl", members)
         status, _, errors = self._run(["audit", broken, "--profile", "compat"])
         self.assertEqual(status, 1)
         self.assertIn("torch/__init__.py", errors)
 
     def test_compat_profile_rejects_leaked_tests_and_missing_deploy_module(self):
-        members = dict.fromkeys(checker.COMPAT_REQUIRED_MEMBERS, b"resource\n")
+        members = self._compat_members()
         members["jittor/compat/tests/test_leak.py"] = b"assert True\n"
         leaked = self._wheel("compat-leaked-tests.whl", members)
         status, _stdout, errors = self._run(["audit", leaked, "--profile", "compat"])
         self.assertEqual(status, 1)
         self.assertIn("jittor/compat/tests/test_leak.py", errors)
 
-        missing = dict.fromkeys(checker.COMPAT_REQUIRED_MEMBERS, b"resource\n")
+        missing = self._compat_members()
         del missing["jittor/compat/shim/deploy.py"]
         incomplete = self._wheel("compat-missing-deploy.whl", missing)
         status, _stdout, errors = self._run(["audit", incomplete, "--profile", "compat"])

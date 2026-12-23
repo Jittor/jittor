@@ -243,6 +243,34 @@ class TestTorchShimDeploy(unittest.TestCase):
         self.assertIn("modified: flash_attn/flash_attn_interface.py", output.getvalue())
         self.assertIn("missing: torchaudio/__init__.py", output.getvalue())
 
+    def test_deploy_refuses_a_distribution_owned_path_before_any_write(self):
+        for relative in ("torch/__init__.py", "torchaudio/__init__.py"):
+            with self.subTest(path=relative), tempfile.TemporaryDirectory() as folder:
+                target = Path(folder)
+                record = target / "torch-2.0.dist-info" / "RECORD"
+                record.parent.mkdir()
+                record.write_text(relative + ",,\n", encoding="utf-8")
+                owned = target / relative
+                owned.parent.mkdir()
+                owned.write_bytes(b"original")
+                with self.assertRaisesRegex(RuntimeError, "owned by torch-2.0"):
+                    deploy_module.deploy(target)
+                self.assertEqual(owned.read_bytes(), b"original")
+                self.assertEqual({p for p in target.rglob("*") if p.is_file()}, {owned, record})
+
+    def test_deploy_refuses_unknown_torch_but_repairs_a_prior_shim(self):
+        with tempfile.TemporaryDirectory() as folder:
+            entry = Path(folder) / "torch" / "__init__.py"
+            entry.parent.mkdir()
+            entry.write_bytes(b"original")
+            with self.assertRaisesRegex(RuntimeError, "unmanaged"):
+                deploy_module.deploy(folder)
+            self.assertEqual(entry.read_bytes(), b"original")
+        target = self._deployed_target()
+        (target / "torch" / "__init__.py").write_bytes(b"damaged")
+        deploy_module.deploy(target)
+        self.assertEqual(deploy_module.check_details(target)[1], [])
+
     def test_repeated_deploy_is_byte_identical(self):
         target = self._deployed_target()
         first = {

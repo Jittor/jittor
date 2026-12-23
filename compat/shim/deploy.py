@@ -17,6 +17,7 @@ It copies:
 
 Idempotent and safe to re-run after editing the packaged resources.
 """
+import csv
 import hashlib
 import os
 import sys
@@ -363,6 +364,37 @@ def _remove_stale_xla(target, resource_root):
     shutil.rmtree(package)
 
 
+def _check_ownership(target, plan):
+    """Reject collisions before copying even the first shim file."""
+    if not os.path.isdir(target):
+        return
+    destinations = {os.path.normcase(os.path.relpath(dst, target)) for _, dst in plan}
+    for name in os.listdir(target):
+        if not name.lower().endswith(".dist-info"):
+            continue
+        record = os.path.join(target, name, "RECORD")
+        if not os.path.isfile(record):
+            continue
+        with open(record, encoding="utf-8", newline="") as stream:
+            for row in csv.reader(stream):
+                if row and os.path.normcase(os.path.normpath(row[0])) in destinations:
+                    raise RuntimeError(
+                        "refusing to overwrite {} owned by {}. Use a separate shim target."
+                        .format(row[0], name)
+                    )
+
+    # A manually deployed shim has metadata but no wheel RECORD. Allow a
+    # repair of that deployment, while protecting unpacked PyTorch trees.
+    metadata = [(src, dst) for src, dst in plan if os.path.basename(dst) == "METADATA"]
+    redeploy = all(os.path.isfile(dst) and _sha256(src) == _sha256(dst)
+                   for src, dst in metadata)
+    for src, dst in plan:
+        if os.path.exists(dst) and (
+            os.stat(dst).st_nlink > 1 or (not redeploy and _sha256(src) != _sha256(dst))
+        ):
+            raise RuntimeError("refusing to replace an unmanaged file: " + dst)
+
+
 def deploy(target=None, resource_root=None, include_xla=False):
     requested_target = target or _default_site_packages()
     normalised_target = _normalise_target(requested_target)
@@ -375,6 +407,7 @@ def deploy(target=None, resource_root=None, include_xla=False):
     for src, dst in plan:
         _ensure_safe_parent(normalised_target, dst)
         _ensure_distinct_files(src, dst)
+    _check_ownership(normalised_target, plan)
     os.makedirs(normalised_target, exist_ok=True)
     for src, dst in plan:
         os.makedirs(os.path.dirname(dst), exist_ok=True)
