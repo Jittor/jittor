@@ -254,6 +254,18 @@ print("SUBPROCESS_PIN_OK")
     assert "SUBPROCESS_PIN_OK" in proc.stdout
 
 
+@pytest.mark.parametrize("value,dtype", [
+    (True, torch.bool), (37, torch.int64), (1.25, torch.float32),
+    (2.5, torch.float64), (0.125, torch.bfloat16),
+])
+def test_pinned_scalar_preserves_dtype_and_value(value, dtype):
+    scalar = torch.tensor(value, dtype=dtype, device="cpu", pin_memory=True)
+    assert scalar.ndim == 0 and scalar.device.type == "cpu"
+    assert scalar.is_pinned() and scalar.is_leaf and not scalar.requires_grad
+    assert scalar.dtype == dtype and scalar.item() == value
+    assert not torch.tensor(value, dtype=dtype, device="cpu").is_pinned()
+
+
 @pytest.mark.skipif(not _HAS_PINNED_MEMORY, reason="pinned host allocator requires CPU-only or NVIDIA CUDA")
 def test_tensor_constructor_pin_memory_parity():
     """torch.tensor(..., pin_memory=True) pins CPU tensors (including 0-d and requires_grad) and ignores CUDA."""

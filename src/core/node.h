@@ -155,6 +155,9 @@ struct VarFlags {
         // GraphedModule whose bytes are overwritten on every replay. Backend
         // static-weight layout caches must never cache or freeze this storage.
         _capture_dynamic_input,
+        // A graph-wide sync has already reported this failed root. Direct
+        // reads must still execute the graph and report its own failure.
+        _failure_reported_by_sync_all,
         _end,
     };
 };

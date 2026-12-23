@@ -360,6 +360,88 @@ def test_autocast_preserves_registered_buffer_dtype(native_device):
     assert module.offset.dtype == torch.float32
 
 
+@pytest.mark.parametrize("capture_phase", ["bind_parameters", "replay"])
+def test_managed_parameter_replay_preserves_hook_identity_and_gradients(native_device, capture_phase):
+    from jittor.autograd._checkpoint_capture import Capture, parameter_materialization_scope
+
+    layer = torch.nn.Linear(2, 1, bias=False, device=native_device)
+    holder = layer.weight
+    full = torch.tensor([[2., 3.]], device=native_device)
+    value = torch.tensor([[4., 5.]], device=native_device, requires_grad=True)
+    observed = []
+
+    def materialize(module, args):
+        assert module.weight is holder
+        holder.data = full.detach().clone()
+        observed.append("pre")
+
+    def release(module, args, output):
+        assert module.weight is holder
+        holder.data = torch.empty(0, device=native_device)
+        observed.append("post")
+
+    def shape(parameter):
+        return tuple(full.shape) if parameter is holder else None
+
+    holder.data = torch.empty(0, device=native_device)
+    layer.register_forward_pre_hook(materialize)
+    layer.register_forward_hook(release)
+    capture = Capture(layer.__call__, (value,), {})
+    assert len(capture.values) == 2 and capture.values[0] is value and capture.values[1] is holder
+    capture.prepare_buffers()
+    replay_value = value.detach().clone().requires_grad_(True)
+    replay_weight = torch.nn.Parameter(torch.empty(0, device=native_device))
+
+    with parameter_materialization_scope(shape), getattr(capture, capture_phase)((replay_value, replay_weight)) as function:
+        result = function(replay_value)
+        value_grad, weight_grad = torch.autograd.grad(result.sum(), (replay_value, replay_weight))
+
+    assert observed == ["pre", "post"]
+    assert layer.weight is holder and holder.numel() == 0
+    assert "_dispatch_call" not in vars(layer)
+    np.testing.assert_array_equal(snapshot(result), [[23.]])
+    np.testing.assert_array_equal(snapshot(weight_grad), [[4., 5.]])
+    np.testing.assert_array_equal(snapshot(value_grad), [[2., 3.]])
+
+
+def test_checkpoint_refreshes_container_slots_on_a_warm_module(native_device):
+    def parameter(value):
+        return torch.nn.Parameter(torch.tensor([value], device=native_device))
+
+    class Product(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.factors = torch.nn.ParameterDict({"a": parameter(2.)})
+            self.scales = torch.nn.ParameterList([parameter(3.)])
+
+        def forward(self, x):
+            for value in self.factors.values():
+                x = x * value
+            for value in self.scales:
+                x = x * value
+            return x
+
+    model = Product()
+    x = torch.tensor([1.], device=native_device, requires_grad=True)
+    old = model.factors["a"]
+    checkpoint(model, x).sum().backward()
+    np.testing.assert_array_equal(snapshot(old.grad), [3.])
+    del model.factors["a"]
+    model.factors["b"] = parameter(4.)
+    model.scales[0] = parameter(5.)
+    # A tied parameter has two slots but needs a single replay leaf.
+    model.scales.append(model.factors["b"])
+    fresh = torch.tensor([2.], device=native_device, requires_grad=True)
+    out = checkpoint(model, fresh)
+    out.sum().backward()
+    assert model.factors["b"] is model.scales[1]
+    np.testing.assert_array_equal(snapshot(out), [160.])
+    np.testing.assert_array_equal(snapshot(fresh.grad), [80.])
+    np.testing.assert_array_equal(snapshot(model.factors["b"].grad), [80.])
+    np.testing.assert_array_equal(snapshot(model.scales[0].grad), [32.])
+    np.testing.assert_array_equal(snapshot(old.grad), [3.])
+
+
 def test_checkpoint_replays_parameter_dict_and_parameter_list(native_device):
     class ContainerAdapter(torch.nn.Module):
         def __init__(self):
@@ -446,3 +528,34 @@ def test_checkpoint_preserves_pending_random_draws(native_device):
     expected = run(False)
     for actual, reference in zip(run(True), expected):
         np.testing.assert_array_equal(actual, reference)
+
+
+@pytest.mark.parametrize("input_grad", [False, True])
+@pytest.mark.parametrize("use_reentrant", [False, True])
+def test_partial_bound_module_call_keeps_parameter_edges(native_device, input_grad, use_reentrant):
+    class Layer(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.scale = torch.nn.Parameter(torch.tensor([2.0], device=native_device))
+
+        def forward(self, x, *, offset):
+            return x * self.scale + offset
+
+        def __call__(self, x):
+            call = functools.partial(super().__call__, offset=1.0)
+            return torch.utils.checkpoint.checkpoint(call, x, use_reentrant=use_reentrant)
+
+    first, second = Layer(), Layer()
+    x = torch.tensor([3.0], requires_grad=input_grad, device=native_device)
+    # The small direct term alone would leave a nonzero but wrong gradient
+    # if the main loss were disconnected from either captured parameter.
+    y = second(first(x))
+    loss = (y + (first.scale + second.scale) * 0.125).sum()
+    loss.backward()
+    np.testing.assert_allclose(snapshot(y), [15.0])
+    np.testing.assert_allclose(snapshot(first.scale.grad), [6.125])
+    np.testing.assert_allclose(snapshot(second.scale.grad), [7.125])
+    if input_grad:
+        np.testing.assert_allclose(snapshot(x.grad), [4.0])
+    else:
+        assert x.grad is None

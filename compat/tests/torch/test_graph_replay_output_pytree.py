@@ -71,6 +71,20 @@ def test_replay_returns_fresh_custom_outputs_and_preserves_tensor_aliases(device
             np.testing.assert_array_equal(tensor.cpu().numpy(), number**2 + 2)
 
 
+def test_replay_preserves_explicit_device_index():
+    def forward(source):
+        return source + 1, torch.device("cpu", 2)
+
+    with torch.no_grad(), jt.flag_scope(auto_graph_replay=0):
+        call = torch.compile(forward, mode="reduce-overhead")
+        for number in range(7):
+            result, descriptor = call(torch.full((2,), float(number), device="cpu"))
+            assert type(descriptor) is torch.device
+            assert descriptor.type == "cpu" and descriptor.index == 2
+            np.testing.assert_array_equal(result.numpy(), number + 1)
+        assert call.refused is None and call.stats["replayed"] > 0
+
+
 def test_cyclic_output_refuses_capture():
     def forward(source):
         value = source + 1

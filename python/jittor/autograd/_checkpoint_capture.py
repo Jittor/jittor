@@ -4,6 +4,7 @@ import dataclasses
 import functools
 import types
 from contextlib import contextmanager
+from contextvars import ContextVar
 
 from jittor_core import Var
 from jittor._core.module import Module, _walk_modules
@@ -112,6 +113,68 @@ def _contains_tensor(value, replacements, seen):
     return False
 
 
+_parameter_shape = ContextVar("checkpoint_managed_parameter_shape", default=None)
+
+
+@contextmanager
+def parameter_materialization_scope(resolve_shape):
+    """Keep managed holders visible to hooks during checkpoint replay.
+
+    An integration returns the full logical shape of a managed parameter, or
+    None for a regular parameter. The owner's forward hooks must materialize
+    the parameter before dispatch. The private replay leaf is visible only
+    inside the dispatch, while pre- and post-hooks see the original holder.
+    """
+    if not callable(resolve_shape):
+        raise TypeError("parameter shape resolver must be callable")
+    token = _parameter_shape.set(resolve_shape)
+    try:
+        yield
+    finally:
+        _parameter_shape.reset(token)
+
+
+def _dispatch_with_materialized_parameters(owner, dispatch, bindings, initialized):
+    def bound(*args, **kwargs):
+        saved = []
+        try:
+            for name, parameter, leaf, shape in bindings:
+                if _read_slot(owner, name) is not parameter or tuple(parameter.shape) != shape:
+                    raise RuntimeError("checkpoint forward hook did not materialize parameter " + name)
+                if id(leaf) not in initialized:
+                    leaf.data = parameter.detach().clone()
+                    leaf.start_grad()
+                    initialized.add(id(leaf))
+                saved.append((name, parameter))
+                _write_slot(owner, name, leaf)
+            return dispatch(*args, **kwargs)
+        finally:
+            for name, parameter in reversed(saved):
+                _write_slot(owner, name, parameter)
+    return bound
+
+
+@contextmanager
+def _materialized_dispatches(owners):
+    initialized = set()
+    saved = []
+    missing = object()
+    try:
+        for owner, bindings in owners.values():
+            namespace = vars(owner)
+            previous = namespace.get("_dispatch_call", missing)
+            namespace["_dispatch_call"] = _dispatch_with_materialized_parameters(
+                owner, owner._dispatch_call, bindings, initialized)
+            saved.append((namespace, previous))
+        yield
+    finally:
+        for namespace, previous in reversed(saved):
+            if previous is missing:
+                del namespace["_dispatch_call"]
+            else:
+                namespace["_dispatch_call"] = previous
+
+
 def _read_slot(owner, name):
     getter = getattr(owner, "_get_var_slot", None)
     if getter is not None:
@@ -177,7 +240,7 @@ class Capture:
                     self.modules.append(owner)
                 for name, tensor, role in owner._var_roles():
                     key = (id(owner), name)
-                    if key in self._slot_seen:
+                    if key in self._slot_seen or not isinstance(tensor, Var):
                         continue
                     self._slot_seen.add(key)
                     if role == "parameter":
@@ -315,17 +378,26 @@ class Capture:
         replacements = {old.id: new for old, new in zip(self.values, values)}
         saved = []
         memo = {}
+        managed = {}
+        resolve_shape = _parameter_shape.get()
         try:
             for owner, name, key in self.slots:
-                saved.append((owner, name, _read_slot(owner, name)))
-                _write_slot(owner, name, replacements[key])
+                original = _read_slot(owner, name)
+                leaf = replacements[key]
+                shape = resolve_shape(original) if resolve_shape is not None and leaf is not original else None
+                if shape is not None:
+                    managed.setdefault(id(owner), (owner, []))[1].append((name, original, leaf, tuple(shape)))
+                else:
+                    saved.append((owner, name, original))
+                    _write_slot(owner, name, leaf)
             for owner, name in self.attr_slots:
                 previous = _read_slot(owner, name)
                 rebound = self._rebind(previous, replacements, memo)
                 if rebound is not previous:
                     saved.append((owner, name, previous))
                     _write_slot(owner, name, rebound)
-            yield self._rebind(self.function, replacements, memo)
+            with _materialized_dispatches(managed):
+                yield self._rebind(self.function, replacements, memo)
         finally:
             for owner, name, previous in reversed(saved):
                 _write_slot(owner, name, previous)
@@ -337,10 +409,18 @@ class Capture:
         replacements = {old.id: new for old, new in zip(self.values, values)}
         saved = []
         memo = {}
+        managed = {}
+        resolve_shape = _parameter_shape.get()
         try:
             for owner, name, key in self.slots:
-                saved.append((owner, name, _read_slot(owner, name)))
-                _write_slot(owner, name, replacements[key])
+                original = _read_slot(owner, name)
+                leaf = replacements[key]
+                shape = resolve_shape(original) if resolve_shape is not None and leaf is not original else None
+                if shape is not None:
+                    managed.setdefault(id(owner), (owner, []))[1].append((name, original, leaf, tuple(shape)))
+                else:
+                    saved.append((owner, name, original))
+                    _write_slot(owner, name, leaf)
             for owner, name in self.attr_slots:
                 previous = _read_slot(owner, name)
                 rebound = self._rebind(previous, replacements, memo)
@@ -356,7 +436,8 @@ class Capture:
             for owner, name, key, _ in self.buffer_slots:
                 saved.append((owner, name, _read_slot(owner, name)))
                 _write_slot(owner, name, buffers[key])
-            yield self._rebind(self.function, replacements, memo)
+            with _materialized_dispatches(managed):
+                yield self._rebind(self.function, replacements, memo)
         finally:
             for owner, name, previous in reversed(saved):
                 _write_slot(owner, name, previous)

@@ -220,6 +220,30 @@ def test_native_history_query_consumes_epoch_but_metadata_does_not(observe_befor
         np.testing.assert_array_equal(gradients[1].numpy(), [3., 3.])
 
 
+@pytest.mark.parametrize('layout', ['empty', 'offset', 'chain'])
+def test_replayed_view_keeps_its_own_edge_while_the_source_is_frozen(layout):
+    with policy_scope(EXPLICIT_REQUIRES_GRAD):
+        data = [] if layout == 'empty' else [1., 2., 3.]
+        source = jt.array(np.array(data, dtype='float32'))
+        if layout == 'offset':
+            view = source[1:]._set_view_of(source, slice(1, None), True)
+        elif layout == 'chain':
+            view = alias_of(alias_of(source))
+        else:
+            view = alias_of(source)
+        source.requires_grad = False
+        with jt.no_grad():
+            source._copy_into(source)
+        assert view.grad_fn_node_id >= 0
+        # Only replaying an existing view can preserve a producer here.
+        assert not jt.ops.clone(source).requires_grad
+        source.requires_grad = True
+        root_grad, view_grad = jt.core.grad_optional((view * 3).sum(), [source, view], True)
+        assert root_grad is None
+        assert_device(view_grad)
+        np.testing.assert_array_equal(view_grad.numpy(), np.full(tuple(view.shape), 3., dtype='float32'))
+
+
 @pytest.mark.parametrize('device', get_all_device_types())
 def test_frozen_write_keeps_a_recorded_slice_nonleaf(device):
     with policy_scope(EXPLICIT_REQUIRES_GRAD), jt.flag_scope(**device_flags_for(device)):

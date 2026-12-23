@@ -53,11 +53,28 @@ def test_ready_strong_sync_does_not_submit_empty_batches_or_siblings(sync_device
 def test_ready_root_preserves_explicit_device_and_weak_syncs(sync_device):
     ready = jt.array(np.array([1., 2.], dtype="float32")) + 1
     ready.sync(False, False)
+    sibling = jt.array(np.array([5., 9.], dtype="float32")) * 3
     for device_sync, weak_sync in [(True, False), (False, True)]:
         before = jt.runtime.exec_called
         ready.sync(device_sync, weak_sync)
-        assert jt.runtime.exec_called > before
+        assert jt.runtime.exec_called == before
+        assert sibling.location() == "none"
+    before = jt.runtime.exec_called
+    sibling.sync(False, True)
+    assert jt.runtime.exec_called > before
+    assert sibling.location() == ("device" if sync_device == "cuda" else "cpu")
     np.testing.assert_array_equal(ready.numpy(), [2., 3.])
+    np.testing.assert_array_equal(sibling.numpy(), [15., 27.])
+
+
+def test_failed_root_is_not_treated_as_ready():
+    with jt.flag_scope(use_cuda=0, async_flush_ops=0, auto_flush_ops=0):
+        x = jt.array(np.arange(5, dtype="float32"))
+        bad = x[jt.array([99])]
+        for device_sync in (False, True):
+            with pytest.raises(jt.JittorIndexError):
+                bad.sync(device_sync, False)
+        np.testing.assert_array_equal((x + 1).numpy(), np.arange(1, 6))
 
 
 @pytest.mark.parametrize("include_ready_and_duplicate", [False, True])

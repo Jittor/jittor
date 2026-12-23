@@ -52,6 +52,8 @@ void start_gate(bool copy) {
 void release_gate() { released.store(true); }
 // @pyjt(gate_expired)
 bool gate_expired() { return expired.load(); }
+// @pyjt(stream_ready)
+bool stream_ready() { return backend_ops(gated_stream.device.backend).stream_query(gated_stream); }
 // @pyjt(drain_gate)
 void drain_gate() { backend_ops(gated_stream.device.backend).stream_synchronize(gated_stream); }
 }''', jt.compiler.cc_flags)
@@ -114,3 +116,22 @@ def test_copy_wait_does_not_drain_unrelated_compute(stream_gate):
             stream_gate.release_gate()
             stream_gate.drain_gate()
         np.testing.assert_array_equal(dst.numpy(), values)
+
+
+def test_ready_root_honors_an_explicit_stream_barrier(stream_gate):
+    with jt.flag_scope(use_cuda=1, auto_graph_replay=0, backend_fallback="error"):
+        ready = jt.ones((4,)) + 1
+        ready.sync(True, False)
+        assert ready.location() == "device"
+        stream_gate.start_gate(False)
+        try:
+            ready.sync(False, True)
+            assert not stream_gate.gate_expired()
+            assert not stream_gate.stream_ready()
+            stream_gate.release_gate()
+            ready.sync(True, False)
+            assert stream_gate.stream_ready()
+        finally:
+            stream_gate.release_gate()
+            stream_gate.drain_gate()
+        np.testing.assert_array_equal(ready.numpy(), np.full(4, 2.0))

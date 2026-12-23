@@ -15,7 +15,7 @@ def test_storage_only_views_do_not_record_compute_launches():
     _require_cuda()
     import jittor as jt
 
-    with jt.flag_scope(auto_flush_ops=0):
+    with jt.runtime.scope(use_cuda=1, auto_flush_ops=0):
         source = jt.arange(12).float32()
         source.sync()
         assert source.location() == "device"

@@ -59,6 +59,18 @@ class TestFunctionalSeeds(unittest.TestCase):
 
 
 class TestAutogradGradSeedAlignment(unittest.TestCase):
+    def test_jvp_constant_seed_supports_double_backward(self):
+        for dtype, tol in (("float32", 1e-5), ("float64", 1e-12)):
+            with self.subTest(dtype=dtype):
+                x = jt.array(X, dtype=dtype).start_grad()
+                direction = jt.array([-2., 0.5, 1.], dtype=dtype).stop_grad()
+                _, tangent = jvp(lambda a: a ** 3, x, direction, create_graph=True)
+                derivative = jt.grad(tangent.sum(), x)
+                self.assertEqual(str(tangent.dtype), dtype)
+                self.assertFalse(direction.requires_grad)
+                np.testing.assert_allclose(tangent.numpy(), 3 * X ** 2 * direction.numpy(), rtol=tol)
+                np.testing.assert_allclose(derivative.numpy(), 6 * X * direction.numpy(), rtol=tol)
+
     def test_vjp_skips_non_differentiable_first_output(self):
         """The seed of a dropped output must not slide onto the next one."""
 

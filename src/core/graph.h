@@ -7,6 +7,7 @@
 #pragma once
 #include <unordered_map>
 #include "core/node.h"
+#include "type/nano_vector.h"
 #include "runtime/traversal_epoch.h"
 #include "runtime/node_index.h"
 // For Op::flag: the edge test below has to read an *Op* flag, and only an Op*
@@ -21,10 +22,23 @@ DECLARE_FLAG(int, check_graph);
 // this struct is used for debug and visualization
 // @pyjt(DumpGraphs)
 struct DumpGraphs {
+    // Python owns the vectors for the lifetime of each snapshot.
+    // @pyjt(__init__)
+    DumpGraphs() {}
+    // @pyjt(__dealloc__)
+    ~DumpGraphs() {}
+    DumpGraphs(const DumpGraphs&) = default;
+    DumpGraphs(DumpGraphs&&) noexcept = default;
+    DumpGraphs& operator=(const DumpGraphs&) = default;
+    DumpGraphs& operator=(DumpGraphs&&) noexcept = default;
+
     // @pyjt(hold_vars)
     vector<string> hold_vars;
     // @pyjt(nodes_info)
     vector<string> nodes_info;
+    // Per-node layout. Dense Vars and operators have no explicit strides.
+    // @pyjt(storage_strides)
+    vector<NanoVector> storage_strides;
     // @pyjt(inputs)
     vector<vector<int>> inputs;
     // @pyjt(outputs)

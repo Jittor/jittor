@@ -68,10 +68,12 @@ GRADIENT_TOLERANCE = 1e-4
 #: `run_child_script` writes the source and runs it with no arguments, so the
 #: two parameters are formatted in rather than read from argv.
 CHILD = textwrap.dedent('''
-    import json, numpy as np, jittor as jt
+    import hashlib, json, numpy as np, jittor as jt
     from jittor import nn
     jt.flags.use_cuda = 1
-    jt.flags.auto_flush_ops = {flush}
+    # The global cuRAND stream advances in execution order. Finish model
+    # initialization identically before changing how the graph is batched.
+    jt.flags.auto_flush_ops = 0
     n = {blocks}
 
     # cuDNN picks its algorithm by measuring, and what is resident when it
@@ -95,11 +97,21 @@ CHILD = textwrap.dedent('''
 
     model = nn.Sequential(*([BK(512, 256, stride=2)] + [BK(1024, 256) for _ in range(n-1)]))
     x = jt.array(np.random.RandomState(7).randn(1, 512, 8, 8).astype("float32"))
+    jt.sync_all(True)
+    weights = hashlib.sha256()
+    for parameter in model.parameters():
+        weights.update(parameter.numpy().tobytes())
+    jt.flags.auto_flush_ops = {flush}
     loss = model(x).sum()
     params = [p for p in model.parameters() if p.requires_grad]
     grads = jt.grad(loss, params)
     flat = np.concatenate([np.asarray(g.numpy()).ravel() for g in grads])
+    # Compare the first read to an independent post-sync snapshot. A missing
+    # worker-to-caller dependency can corrupt just the first read.
+    jt.sync_all(True)
+    np.testing.assert_array_equal(flat, np.concatenate([g.numpy().ravel() for g in grads]))
     print("RESULT " + json.dumps({{
+        "weights": weights.hexdigest(),
         "loss": float(loss.numpy()),
         "grad_norm": float(np.linalg.norm(flat)),
         "grad_sum": float(flat.sum()),
@@ -138,6 +150,7 @@ class TestAutoFlushGraphSplit(unittest.TestCase):
         """The crash itself. `_run` raises with the child's output if not."""
         for flush in FLUSH_SETTINGS:
             with self.subTest(auto_flush_ops=flush):
+                self.assertEqual(self.results[flush]["weights"], self.results[0]["weights"])
                 self.assertEqual(self.results[flush]["nelem"],
                                  self.results[0]["nelem"])
 

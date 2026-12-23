@@ -107,19 +107,19 @@ def check_fused(dim):
     """
     jt.clean()
     graph = jt.dump_all_graphs()
-    narrow_buffers = set()
-    for node in graph.nodes_info:
-        buffer = _node_buffer(node)
-        if _node_rank(node) <= dim and buffer != '0':
-            narrow_buffers.add(buffer)
-    fused = True
-    has_v = False
-    for node in graph.nodes_info:
-        if _node_rank(node) > dim:
-            has_v = True
-            if 's0' not in node and _node_buffer(node) not in narrow_buffers:
-                fused = False
-    assert fused and has_v, graph.nodes_info
+    nodes, strides = graph.nodes_info, graph.storage_strides
+    assert len(nodes) == len(strides)
+    narrow_buffers = {_node_buffer(node) for node in nodes if _node_rank(node) <= dim}
+    narrow_buffers.discard('0')
+    wide = [(node, layout) for node, layout in zip(nodes, strides) if _node_rank(node) > dim]
+    assert wide, nodes
+    for node, layout in wide:
+        if 's0' in node or _node_buffer(node) in narrow_buffers:
+            continue
+        # The last consumer can release the narrow source before the dump.
+        # A broadcast still has its zero strides. A dense copy does not.
+        assert len(layout) == _node_rank(node) and sum(s != 0 for s in layout) <= dim, (node, layout)
+
 
 def resize_and_crop(x, bbox, interpolation="nearest"):
     N, k = bbox.shape

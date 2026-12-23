@@ -300,7 +300,7 @@ def test_backward_rechecks_capture_context(device, monkeypatch, guard):
 
 def test_shared_pool_preserves_array_constants(device):
     if device != "cuda" or torch.cuda.device_count() < 2:
-        pytest.skip("requires a device outside the dual allocator")
+        pytest.skip("requires two CUDA devices, one outside the dual allocator")
 
     def record(root):
         plan = replay._Plan([])

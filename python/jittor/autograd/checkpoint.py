@@ -118,22 +118,17 @@ def _is_differentiable_dtype(dtype):
     return bool(dtype.is_float() or _jittor_dtype_name(dtype).startswith("complex"))
 
 
-_NATIVE_DETACH_FN = None
-
-
 def _get_native_detach(jt):
-    global _NATIVE_DETACH_FN
-    if _NATIVE_DETACH_FN is not None:
-        return _NATIVE_DETACH_FN
-    # A plain checkpoint must not load the optional Torch frontend. A later
-    # installation can still provide the fast detach path on the next call.
-    if "jittor.compat.torch.context" not in sys.modules:
+    # Native rematerialization must not activate a frontend. Look up the
+    # current owner on each replay so uninstall/reinstall cannot leave us
+    # holding another context's detach method.
+    context = sys.modules.get("jittor.compat.torch.context")
+    if context is None:
         return None
-    from jittor.compat.torch.context import get_install_context
-    ctx = get_install_context(jt, required=False)
-    if ctx is not None:
-        _NATIVE_DETACH_FN = ctx.state.get("tensor_native_api", {}).get("_native_detach")
-    return _NATIVE_DETACH_FN
+    ctx = context.get_install_context(jt, required=False)
+    if ctx is None:
+        return None
+    return ctx.state.get("tensor_native_api", {}).get("_native_detach")
 
 
 def _make_detached_leaves(capture, needs_grad):

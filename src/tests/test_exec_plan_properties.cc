@@ -33,6 +33,7 @@
 #include "core/op.h"
 #include "core/var.h"
 #include "core/var_holder.h"
+#include "ops/op_register.h"
 
 namespace jittor {
 
@@ -70,6 +71,22 @@ static VarPtr make_probe(const vector<Var*>& inputs, NanoVector shape,
     op->set_inputs(nodes);
     op->init();
     return output;
+}
+
+JIT_TEST(graph_only_op_identity_is_optional_but_execution_is_strict) {
+    auto value = make_probe({}, NanoVector{2}, OpType::reduce);
+    auto* probe = static_cast<PlanProbeOp*>(value->input());
+    CHECKop(probe->type_id_if_registered(),==,0u);
+    CHECK(!probe->is_op(0));
+    CHECK(!probe->is_op(op_ids::reduce()));
+    bool rejected = false;
+    try {
+        probe->definition();
+    } catch (const UserError& e) {
+        rejected = true;
+        CHECK(string(e.what()).find("plan_probe") != string::npos);
+    }
+    CHECK(rejected);
 }
 
 // ---------------------------------------------------------------------------
@@ -404,6 +421,9 @@ JIT_TEST(exec_plan_is_deterministic_for_the_same_graph) {
     ExecPlan first;
     build_exec_plan(vars, false, first);
     check_all_properties(first);
+    // Looking up a plan must not require registering the graph-only probes.
+    for (Op* op : first.ops)
+        CHECK(!op->registered_definition);
     // Positions, not pointers: `ops` is ordered by the BFS, so comparing the
     // two plans' index vectors compares the decisions, not the addresses.
     auto first_queue = first.queue;

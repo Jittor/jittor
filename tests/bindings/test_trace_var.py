@@ -61,6 +61,27 @@ class Linear(Module):
 
 
 class TestTraceVar(unittest.TestCase):
+    def test_batched_slice_grad_restores_the_next_forward_trace(self):
+        # Start tracing only after constructing the batched scatter. An
+        # unrelated forward op must have its own Python frames even when
+        # the earlier getitem nodes have no entry in the trace.
+        with jt.flag_scope(batch_slice_grads=4, trace_py_var=0):
+            x = jt.array(np.arange(8, dtype="float32"))
+            loss = sum(x[i] * (i + 1) for i in range(6))
+            np.testing.assert_array_equal(jt.grad(loss, x).numpy(), [1, 2, 3, 4, 5, 6, 0, 0])
+
+        jt.clear_trace_data()
+        try:
+            with jt.flag_scope(trace_py_var=3):
+                y = jt.array([2.0, 3.0])
+                (y * y).sync()
+                data = jt.dump_trace_data()
+            frames = [s for node in data["node_data"].values() for s in node["stacks"]]
+            self.assertTrue(any(s["file_path"] == __file__ for s in frames), frames)
+            self.assertFalse(any(s["type"] == "Grad" for s in frames), frames)
+        finally:
+            jt.clear_trace_data()
+
     def test_lifecycle_observer_is_registered_by_trace_flag(self):
         jt.clear_trace_data()
         with jt.flag_scope(trace_py_var=2):

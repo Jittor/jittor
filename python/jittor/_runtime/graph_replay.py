@@ -102,7 +102,7 @@ speedup is worse than none.
 
 from collections import OrderedDict as _OrderedDict
 from contextlib import contextmanager, nullcontext as _nullcontext
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 import copy as _copy
 import dataclasses as _dataclasses
 import struct as _struct
@@ -227,7 +227,8 @@ class _no_auto:
 
 class _Capture:
     __slots__ = ("inputs", "host_inputs", "outputs", "template", "params", "bindings",
-                 "training", "amp_state", "signature", "other_refs", "graph_bytes", "output_bytes")
+                 "training", "amp_state", "use_cuda", "device_id",
+                 "signature", "other_refs", "graph_bytes", "output_bytes")
 
 
 class _Unreplayable(Exception):
@@ -429,7 +430,10 @@ def _output_container(value, leaves, index, passthrough, active):
         children, context = node.flatten_fn(value)
         return ("pytree", node.unflatten_fn, context, [visit(child) for child in children])
     torch = sys.modules.get("torch")
-    if isinstance(value, type) or type(value) is getattr(torch, "dtype", None):
+    # Device descriptors have read-only type/index fields. Their context
+    # manager state lives on the calling thread, outside the descriptor.
+    if (isinstance(value, type) or type(value) is getattr(torch, "dtype", None)
+            or type(value) is getattr(torch, "device", None)):
         return ("const", value)
     state = _plain_output_state(value)
     if state is not None:
@@ -994,11 +998,10 @@ class GraphReplay:
         # Without this a capture outlives everything: its nodes are marked so
         # the executor never finishes them, and nobody else knows to ask.
         try:
-            # Python may drop globally held modules only after the native
-            # atexit cleanup. Invalidation would execute the kept graph and
-            # recreate already destroyed library plans in that late phase.
+            # Late interpreter shutdown must not recreate destroyed device plans.
+            # During normal GC, sync can reenter a frontend ContextVar update.
             if not _runtime_exiting and not sys.is_finalizing():
-                self.invalidate()
+                copy_context().run(self.invalidate)
         except Exception:
             pass
 
@@ -1138,6 +1141,8 @@ class GraphReplay:
         cap.bindings = _ModuleBindings(self._module)
         cap.training = _training(self._module)
         cap.amp_state = (int(jt.flags.amp_reg), _amp_context.torch_autocast_active())
+        cap.use_cuda = int(jt.flags.use_cuda)
+        cap.device_id = int(jt.flags.device_id)
         other_objs = []
         cap.signature = _signature(args, kwargs, other_objs)
         other_refs = []
@@ -1173,6 +1178,10 @@ class GraphReplay:
                 return "an identity-keyed argument changed since the graph was captured"
         if (int(jt.flags.amp_reg), _amp_context.torch_autocast_active()) != cap.amp_state:
             return "the AMP or autocast state changed since the graph was captured"
+        if int(jt.flags.use_cuda) != cap.use_cuda:
+            return "use_cuda changed since the graph was captured"
+        if cap.use_cuda and int(jt.flags.device_id) != cap.device_id:
+            return "device_id changed since the graph was captured"
         if _training(self._module) != cap.training:
             return "the module changed training mode"
         if not cap.bindings.valid():
@@ -1728,8 +1737,19 @@ class GraphReplay:
         if not pending:
             return
         before = jt.flags.keep_graph
+        before_cuda = int(jt.flags.use_cuda)
+        before_device = int(jt.flags.device_id)
+        cap_cuda = getattr(cap, "use_cuda", before_cuda)
+        cap_device = getattr(cap, "device_id", before_device)
         jt.flags.keep_graph = 0
         try:
+            # Retire the kept graph on the backend/device it was captured for;
+            # invalidating a CUDA capture after leaving `flag_scope(use_cuda=1)`
+            # would otherwise execute CUDA-only ops against migrated CPU storage.
+            if cap_cuda != before_cuda:
+                jt.flags.use_cuda = cap_cuda
+            if cap_cuda and cap_device >= 0 and int(jt.flags.device_id) != cap_device:
+                jt.flags.device_id = cap_device
             # Take the mark off first: a marked node is never finished, by
             # design, so the sync below would otherwise run the graph and
             # leave it exactly as it was.
@@ -1742,6 +1762,10 @@ class GraphReplay:
             # whatever call happened to notice the capture was stale.
             pass
         finally:
+            if before_cuda and before_device >= 0 and int(jt.flags.device_id) != before_device:
+                jt.flags.device_id = before_device
+            if int(jt.flags.use_cuda) != before_cuda:
+                jt.flags.use_cuda = before_cuda
             jt.flags.keep_graph = before
 
     @property
@@ -2142,6 +2166,10 @@ def try_fast_auto_replay(module, args, kw):
     if not flags.no_grad or _core.graph_capture_active():
         return _NO_AUTO_FAST
     attributes = module.__dict__
+    # Route instance forward overrides through auto_replay_for so it can
+    # retire a previously captured graph before running Python side effects.
+    if "forward" in attributes:
+        return _NO_AUTO_FAST
     if "base_model" in attributes and "_peft_config" in attributes:
         return _NO_AUTO_FAST
     state = attributes.get("_auto_graph_replay")
@@ -2179,6 +2207,12 @@ def auto_replay_for(module, args, kw):
     # Automatic replay cannot observe this host-side control state.  Keep
     # explicit graph_replay/torch.compile opt-in available to the caller.
     attributes = module.__dict__
+    # A per-instance forward may contain ordinary Python observation/control
+    # state. Capturing it repeats those effects; replaying an earlier graph
+    # skips it altogether. Retire that graph and keep the eager public call.
+    if "forward" in attributes:
+        reset_auto_replay(module)
+        return None
     if "base_model" in attributes and "_peft_config" in attributes:
         return None
     state = attributes.get("_auto_graph_replay")

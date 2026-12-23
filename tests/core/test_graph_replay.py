@@ -154,6 +154,41 @@ class _Strided(nn.Module):
             return h.transpose(1, 0)
 
 
+class TestCaptureFinalizers(unittest.TestCase):
+    def test_collection_inherits_but_does_not_modify_the_callers_context(self):
+        import gc
+        import weakref
+        from contextvars import ContextVar
+        from jittor._runtime.graphed_module import GraphedModule
+        from jittor._runtime.step_capture import StepCapture
+
+        marker = ContextVar("replay_cleanup")
+        for owner in (GraphReplay, StepCapture, GraphedModule):
+            with self.subTest(owner=owner.__name__):
+                observed = []
+
+                class Capture(owner):
+                    def invalidate(self):
+                        super().invalidate()
+                        observed.append(marker.get())
+                        # Model the context write made by a nested frontend
+                        # binding, without depending on a particular GC tick.
+                        marker.set("cleanup")
+
+                token = marker.set("caller")
+                try:
+                    capture = Capture(_Net())
+                    object.__setattr__(capture, "_cycle", capture)
+                    reference = weakref.ref(capture)
+                    del capture
+                    gc.collect()
+                    self.assertIsNone(reference())
+                    self.assertEqual(observed, ["caller"])
+                    self.assertEqual(marker.get(), "caller")
+                finally:
+                    marker.reset(token)
+
+
 @_test_preserve_policy(jt, 'keep_graph', 'auto_graph_replay')
 class TestGraphReplay(unittest.TestCase):
 

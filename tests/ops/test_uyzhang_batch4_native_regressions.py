@@ -213,3 +213,63 @@ def test_18399_native_view_as_real_aliasing_and_grad(device):
         g = jt.grad(loss, xg)
         _check_device(g, device)
         np.testing.assert_allclose(g.numpy(), np.array([2 + 3j, 4 + 5j], dtype=np.complex64))
+
+
+@pytest.mark.parametrize("device", _devices())
+def test_detached_index_writes_preserve_previous_readers(device):
+    with jt.flag_scope(use_cuda=1 if device == "cuda" else 0), _guard(device):
+        for dtype in ("complex64", "complex128"):
+            for writer in ("view", "base", "detached"):
+                for materialized in (False, True):
+                    base = _to_device(jt.array([1 + 2j, 3 + 4j], dtype=dtype), device)
+                    view = jt.nn.view_as_real(base)
+                    alias = base.detach()
+                    if materialized:
+                        base.sync()
+                        view.sync()
+                        alias.sync()
+                    inc = _to_device(jt.array([1, 1], dtype=dtype), device)
+                    earlier = (alias if writer != "detached" else base) + inc
+                    snapshot = alias.clone()
+                    unrelated = _to_device(jt.arange(7, dtype="float32"), device) * 3
+                    deferred = not unrelated.is_finished
+                    if writer == "view":
+                        view[1, 0] = -9.0
+                    else:
+                        target = alias if writer == "detached" else base
+                        target[1:2] = _to_device(jt.array([-9 + 4j], dtype=dtype), device)
+                    if deferred:
+                        assert not unrelated.is_finished
+                    other = (base if writer == "detached" else alias) + inc
+                    for value in (other, earlier, snapshot, base, alias, view):
+                        _check_device(value, device)
+                    np.testing.assert_array_equal(other.numpy(), [2 + 2j, -8 + 4j])
+                    np.testing.assert_array_equal(earlier.numpy(), [2 + 2j, 4 + 4j])
+                    np.testing.assert_array_equal(snapshot.numpy(), [1 + 2j, 3 + 4j])
+                    np.testing.assert_array_equal(base.numpy(), [1 + 2j, -9 + 4j])
+                    np.testing.assert_array_equal(alias.numpy(), base.numpy())
+                    np.testing.assert_array_equal(view.numpy(), [[1, 2], [-9, 4]])
+                    assert alias._storage_address == base._storage_address
+
+
+@pytest.mark.parametrize("device", _devices())
+def test_detached_reshape_tracks_indexed_writes_and_rhs_gradient(device):
+    with jt.flag_scope(use_cuda=1 if device == "cuda" else 0), _guard(device):
+        root = _to_device(jt.array([1., 2., 3., 4.], dtype="float32"), device)
+        matrix = root.reshape(2, 2)
+        alias = matrix.detach()
+        prior = alias * 2
+        rhs = _to_device(jt.array([[6., 7.]], dtype="float32"), device)
+        rhs.start_grad()
+        version = alias._autograd_version()
+        matrix[:1] = rhs
+        current = alias + 1
+        for value in (current, prior, matrix, root):
+            _check_device(value, device)
+        np.testing.assert_array_equal(current.numpy(), [[7, 8], [4, 5]])
+        np.testing.assert_array_equal(prior.numpy(), [[2, 4], [6, 8]])
+        np.testing.assert_array_equal(root.numpy(), [6, 7, 3, 4])
+        assert alias._autograd_version() == matrix._autograd_version() == version + 1
+        gradient = jt.grad((matrix * 2).sum(), rhs)
+        _check_device(gradient, device)
+        np.testing.assert_array_equal(gradient.numpy(), [[2, 2]])

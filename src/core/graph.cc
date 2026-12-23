@@ -194,8 +194,10 @@ DumpGraphs dump_all_graphs() {
     index.reset(queue.size());
     for (uint i=0; i<queue.size(); i++)
         index[queue[i]] = i;
+    graphs.storage_strides.reserve(queue.size());
     for (Node* node : queue) {
         graphs.nodes_info.emplace_back(ss_convert(node));
+        graphs.storage_strides.push_back(node->is_var() ? node->var()->storage_strides : NanoVector());
         
         graphs.inputs.emplace_back();
         auto& inputs = graphs.inputs.back();

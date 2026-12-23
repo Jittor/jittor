@@ -95,6 +95,10 @@ with jt.flag_scope(use_cuda=1, async_execution=1, auto_graph_replay=0,
         y = jt.matmul(inputs[-1], x)
         assert jt.core.graph_capture_begin()
         try:
+            # Capture must observe even a previously materialized root.
+            submitted = jt.runtime.exec_called
+            jt.sync([x], False, False)
+            assert jt.runtime.exec_called > submitted
             jt.sync([y], False, False)
         finally:
             graph = jt.core.graph_capture_end()

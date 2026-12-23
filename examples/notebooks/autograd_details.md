@@ -139,19 +139,27 @@ except RuntimeError as exc:
     print(str(exc)[:420], "...")
 ```
 
-Jittor 的梯度存在**优化器**里。而且必须在 `backward` 之后才能取：
+训练时，Jittor 的参数梯度由**优化器**保存。即使权重已经在参数组里，首次 `backward`
+之前也还没有对应的梯度。此时调用 `opt_grad` 会抛出 `RuntimeError`。先确认权重归属，
+再对照反向传播前后的结果。
 
 ```{code-cell} ipython3
 loss = nn.mse_loss(model(data), target)
 
+assert any(p is model.weight for group in optimizer.param_groups for p in group["params"])
 try:
     model.weight.opt_grad(optimizer)
 except RuntimeError as exc:
-    assert "not managed by this optimizer" in str(exc)
-    print("backward 之前取梯度:", repr(exc), " <- 还没算呢")
+    if "not managed by this optimizer" not in str(exc):
+        raise
+    print("首次 backward 之前还取不到梯度", exc)
+else:
+    raise AssertionError("首次 backward 之前不应有权重梯度")
 
 optimizer.backward(loss)                   # 求梯度，存进优化器
 gradient = model.weight.opt_grad(optimizer)
+assert tuple(gradient.shape) == tuple(model.weight.shape)
+assert np.isfinite(gradient.numpy()).all()
 print("backward 之后取到梯度:", [round(float(v), 5) for v in gradient.numpy().ravel()])
 ```
 
@@ -176,10 +184,12 @@ twice = one_backward()
 
 print("一次 backward :", once.ravel())
 print("两次 backward :", twice.ravel())
+np.testing.assert_allclose(twice, 2 * once, atol=1e-6)
 print("正好是两倍吗  :", np.allclose(twice, 2 * once, atol=1e-6))
 
 optimizer.zero_grad()
 after = one_backward()
+np.testing.assert_allclose(after, once, atol=1e-6)
 print("zero_grad 之后:", after.ravel(), " 回到单次:", np.allclose(after, once))
 ```
 
