@@ -5,6 +5,7 @@
 // ***************************************************************
 #include "ops/composite/mapped_matmul_op.h"
 #include "core/var.h"
+#include "core/matmul_layout.h"
 #include "ops/op_register.h"
 
 namespace jittor {
@@ -48,6 +49,46 @@ MappedMatmulOp::MappedMatmulOp(Var* a, Var* b, bool trans_a, bool trans_b, bool 
     USER_CHECK(!(trans_a && trans_b))
         << "mapped_matmul transposes at most one operand; transpose the other"
         << "one in the graph instead";
+
+    auto layout_supported = [](const Var* v, bool trans) noexcept -> bool {
+        if (!v) return false;
+        if (v->is_contiguous()) return true;
+        const size_t rank = v->shape.size();
+        if (rank < 2 || rank > 4) return false;
+        if (rank == 2) {
+            const auto layout = classify_matmul_2d_or_flat(v, trans);
+            return layout.valid && !layout.dynamic_shape;
+        }
+        const auto layout = classify_matmul_batched(v, trans);
+        return layout.valid && !layout.dynamic_shape
+            && layout.batch_layout != MatmulBatchLayout::Unsupported;
+    };
+    auto bias_supported = [](const Var* v) noexcept -> bool {
+        if (!v || v->is_contiguous()) return true;
+        if (v->shape.size() != 1 || matmul_layout_detail::has_dynamic_extent(v->shape))
+            return false;
+        return v->storage_stride(0) >= 0;
+    };
+
+    VarPtr at, bt, biast;
+    if (!a->is_contiguous() && a->shape.size() >= 2 && !layout_supported(a, trans_a))
+        at = contiguous_storage(a);
+    if (!b->is_contiguous() && b->shape.size() >= 2 && !layout_supported(b, trans_b))
+        bt = contiguous_storage(b);
+    if (!this->bias.empty() && !this->bias[0]->is_contiguous() && !bias_supported(this->bias[0]))
+        biast = contiguous_storage(this->bias[0]);
+    if (at || bt || biast) {
+        vector<Var*> next_bias;
+        if (!this->bias.empty())
+            next_bias.push_back(biast ? biast.ptr : this->bias[0]);
+        VarPtr cp = make_mapped_matmul(
+            at ? at.ptr : a, bt ? bt.ptr : b,
+            trans_a, trans_b, allow_reduced_precision, move(next_bias));
+        if (auto* mm = dynamic_cast<MappedMatmulOp*>(cp->input()))
+            mm->constructed_no_grad = constructed_no_grad;
+        forward(cp);
+        return;
+    }
     c = create_output(nullptr, a->dtype());
 }
 

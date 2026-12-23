@@ -277,10 +277,7 @@ def linear_bias_supported(x, weight, bias):
         return False
     if dt == "float32" and not (supports_fp32_cube() or allow_reduced_precision()):
         return False
-    return (
-        weight._storage_is_contiguous()
-        and bias._storage_is_contiguous()
-    )
+    return True
 
 
 def linear_bias_acl(x, weight, bias):
@@ -329,11 +326,7 @@ def addmm_supported(mat1, mat2, bias):
         return False
     if dt == "float32" and not (supports_fp32_cube() or allow_reduced_precision()):
         return False
-    return (
-        mat1._storage_is_contiguous()
-        and mat2._storage_is_contiguous()
-        and bias._storage_is_contiguous()
-    )
+    return True
 
 
 def addmm_acl(mat1, mat2, bias):
