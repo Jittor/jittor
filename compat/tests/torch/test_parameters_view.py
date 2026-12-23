@@ -3,8 +3,9 @@
 Transformers reads ``model.dtype`` as the first floating parameter of
 ``parameters()`` once per generated token, and ``model.device`` as
 ``next(model.parameters())``. Built as a list, each read walked every module
-of the model first. It is now produced as it is iterated, and still answers
-``len``, indexing and repeated iteration the way the list did.
+of the model first. The view supports list operations and repeated traversal
+until ``next()`` starts consuming it as an iterator. After that, iteration
+yields the remaining parameters exactly once.
 """
 
 import pickle
@@ -49,8 +50,13 @@ class TestParametersView(unittest.TestCase):
         self.assertEqual(len(params), 4)
         self.assertIs(params[3], expected[3])
         self.assertIs(next(params), expected[1])
-        self.assertEqual([id(p) for p in params], [id(p) for p in expected])
-        self.assertEqual([id(p) for p in params], [id(p) for p in expected])
+        self.assertEqual([id(p) for p in params], [id(p) for p in expected[2:]])
+        self.assertEqual(list(params), [])
+        with self.assertRaises(StopIteration):
+            next(params)
+        fresh = model.parameters()
+        for _ in range(2):
+            self.assertEqual([id(p) for p in fresh], [id(p) for p in expected])
         self.assertEqual([id(p) for p in list(model.parameters())],
                          [id(p) for p in expected])
         self.assertIn(expected[2], model.parameters())

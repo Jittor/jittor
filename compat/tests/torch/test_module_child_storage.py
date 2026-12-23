@@ -158,6 +158,34 @@ class TestModuleChildStorage:
         assert reference() is None
         del storage
 
+    def test_copying_parameter_and_buffer_views_keeps_the_owner_unchanged(self, device):
+        root = torch.nn.Module()
+        root.weight = torch.nn.Parameter(torch.ones(2, device=device))
+        root.register_buffer("running", torch.zeros(2, device=device))
+        assert root._parameters is vars(root)["_parameters"]
+        assert root._buffers is vars(root)["_buffers"]
+        for warm in (False, True):
+            if warm:
+                list(root.parameters())
+            keys = tuple(vars(root))
+            snapshot = copy.deepcopy(vars(root))
+            assert tuple(vars(root)) == keys
+            assert snapshot["_parameters"]["weight"] is snapshot["weight"]
+            assert snapshot["_buffers"]["running"] is snapshot["running"]
+            assert snapshot["weight"] is not root.weight
+            assert snapshot["running"] is not root.running
+
+    def test_copying_cold_parameter_view_does_not_modify_owner(self, device):
+        root = torch.nn.Module()
+        root.weight = torch.nn.Parameter(torch.ones((2,), device=device))
+        before = tuple(vars(root))
+        snapshot = copy.deepcopy(vars(root))
+        assert tuple(vars(root)) == before
+        assert snapshot["_parameters"]["weight"] is snapshot["weight"]
+        assert snapshot["weight"] is not root.weight
+        assert snapshot["weight"].device == root.weight.device
+        np.testing.assert_array_equal(snapshot["weight"].cpu().detach().numpy(), [1, 1])
+
     def test_detached_registry_copy_and_pickle_remain_usable(self, device):
         root = torch.nn.Module()
         root.child = torch.nn.Linear(2, 1).to(device)

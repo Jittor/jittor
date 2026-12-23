@@ -321,6 +321,61 @@ class TestLazyTraversal(unittest.TestCase):
                          [(n, id(v)) for n, v in params])
         self.assertNotIn("scale", [n for n, _ in m.named_modules()])
 
+    def test_partial_parameter_walk_does_not_inspect_or_cache_the_tail(self):
+        class Tail(jt.Module):
+            def dfs(self, *args, **kwargs):
+                raise AssertionError("the consumer stopped before this subtree")
+
+        m = _Tree()
+        m.head = Tail()
+        self.assertEqual(next(m._iter_named_vars())[0], "stem.weight")
+        self.assertNotIn("_jt_var_mods_cache", vars(m))
+
+    def test_parameter_walk_tracks_replaced_children_after_resuming(self):
+        for warm in (False, True):
+            m = _Tree()
+            if warm:
+                list(m._iter_named_vars())
+            it = m._iter_named_vars()
+            first = next(it)
+            m.head = jt.nn.Linear(4, 2)
+            items = [first, *it]
+            self.assertIs(dict(items)["head.weight"], m.head.weight)
+            _, expected = _dfs_views(m)
+            self.assertEqual([(k, id(v)) for k, v in items],
+                             [(k, id(v)) for k, v in expected])
+
+    def test_sequential_walk_reads_pending_slots_on_resume(self):
+        for named in (False, True):
+            m = jt.nn.Sequential(jt.nn.Linear(2, 2), jt.nn.Linear(2, 2),
+                                 jt.nn.Linear(2, 2))
+            it = m._iter_named_vars() if named else m._iter_param_vars()
+            first = next(it)
+            replacement = jt.nn.Linear(2, 3)
+            m[1] = replacement
+            del m[2]
+            items = [first, *it]
+            values = [v for _, v in items] if named else items
+            self.assertEqual([id(v) for v in values],
+                             [id(m[0].weight), id(m[0].bias),
+                              id(replacement.weight), id(replacement.bias)])
+            if named:
+                self.assertEqual([k for k, _ in items],
+                                 ["0.weight", "0.bias", "1.weight", "1.bias"])
+
+    def test_parameter_walk_skips_removed_siblings_and_new_cycles(self):
+        m = _Tree()
+        it = m._iter_named_vars()
+        first = next(it)
+        del m.scale
+        m.head = m
+        try:
+            keys = [k for k, _ in [first, *it]]
+            self.assertTrue(any(k.startswith("body.") for k in keys))
+            self.assertTrue(all(k.startswith(("stem.", "body.")) for k in keys))
+        finally:
+            del m.head
+
     def test_the_first_parameter_does_not_walk_the_rest(self):
         m = _Tree()
         seen = []

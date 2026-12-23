@@ -189,6 +189,25 @@ class TestNativeMetaTensor(unittest.TestCase):
         self.assertFalse(source._is_meta)
         np.testing.assert_array_equal(source.numpy(), np.ones((2, 3), dtype=np.float32))
 
+    def test_detached_meta_rebind_does_not_write_through_previous_storage(self):
+        original = jt.ones((2, 3)).stop_grad()
+        alias = original.detach()
+        version = alias._autograd_version()
+        metadata = jt.core.meta_empty((2, 3), "float32").stop_grad()
+        original._rebind_detached(metadata)
+        self.assert_meta(original, (2, 3))
+        self.assertTrue(original.is_stop_grad())
+        self.assertFalse(alias._is_meta)
+        self.assertEqual(alias._autograd_version(), version)
+        np.testing.assert_array_equal(alias.numpy(), np.ones((2, 3), dtype=np.float32))
+        with self.assertRaisesRegex(RuntimeError, "meta"):
+            alias.assign(original)
+        original._rebind_detached(jt.zeros((2, 3)).stop_grad())
+        self.assert_meta(metadata, (2, 3))
+        self.assertFalse(original._is_meta)
+        np.testing.assert_array_equal(original.numpy(), np.zeros((2, 3), dtype=np.float32))
+        np.testing.assert_array_equal(alias.numpy(), np.ones((2, 3), dtype=np.float32))
+
     def test_upstream_physical_and_async_storage_boundaries_reject_meta(self):
         metadata = jt.core.meta_empty((2,), "float32").stop_grad()
         real = jt.empty((2,)).stop_grad()

@@ -4,6 +4,7 @@
 # This file is subject to the terms and conditions defined in
 # file 'LICENSE.txt', which is part of this source code package.
 # ***************************************************************
+import sys
 import unittest
 import jittor as jt
 import numpy as np
@@ -62,6 +63,7 @@ class TestParamList(unittest.TestCase):
             net.load_state_dict({"weights.0": jt.ones(2)})
 
     def test_checkpoint_backward_with_native_parameter_list_and_dict(self):
+        frontend_before = sys.modules.get("jittor.compat.torch")
         from jittor.autograd.checkpoint import checkpoint
 
         class Net(jt.Module):
@@ -83,6 +85,7 @@ class TestParamList(unittest.TestCase):
         np.testing.assert_allclose(gs.numpy(), [10.0])
         self.assertIs(net.weights[0], orig_w)
         self.assertIs(net.named["scale"], orig_s)
+        self.assertIs(sys.modules.get("jittor.compat.torch"), frontend_before)
 
     def test_parameters_view_writes_and_deletes_backing_storage(self):
         old = jt.array([1.0])

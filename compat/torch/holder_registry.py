@@ -9,8 +9,8 @@ _ABSENT = object()
 class HolderRegistry(dict):
     """Weak independent Tensor entries, with explicit legacy Var ownership.
 
-    Native legacy Vars have no weakref slot. Their existing pruning remains a
-    compatibility path; an independent Tensor must never silently take it.
+    Explicit pruning preserves the legacy ownership policy, including for
+    older native Vars without a weakref slot. Frontend Tensors use weak refs.
     Keys are identities solely to avoid Tensor equality in this holder index.
     """
 

@@ -38,7 +38,7 @@ class Linear(Module):
             if hasattr(self.weight, "copy_"):
                 self.weight.copy_(new_w)
             else:
-                self.weight.update(new_w)
+                self.weight.update(new_w.cast(self.weight.dtype))
             if self.bias is not None:
                 bound = 1.0 / math.sqrt(self.in_features)
                 new_b = init.uniform(
@@ -47,7 +47,7 @@ class Linear(Module):
                 if hasattr(self.bias, "copy_"):
                     self.bias.copy_(new_b)
                 else:
-                    self.bias.update(new_b)
+                    self.bias.update(new_b.cast(self.bias.dtype))
 
 
 class Conv1d_sp(Linear):

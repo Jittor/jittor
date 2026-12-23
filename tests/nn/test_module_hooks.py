@@ -86,6 +86,21 @@ class TestSeveralHooksAllRun(unittest.TestCase):
 
 
 class TestHandlesRemoveExactlyOneHook(unittest.TestCase):
+    def test_pre_hook_handle_id_reorders_its_registration(self):
+        m = Twice()
+        seen = []
+        first = m.register_forward_pre_hook(lambda mod, args: seen.append("first"))
+        second = m.register_forward_pre_hook(lambda mod, args: seen.append("second"))
+
+        self.assertEqual(list(m._forward_pre_hooks), [first.id, second.id])
+        m._forward_pre_hooks.move_to_end(first.id)
+        m(_x())
+        self.assertEqual(seen, ["second", "first"])
+
+        first.remove()
+        first.remove()
+        self.assertEqual(list(m._forward_pre_hooks), [second.id])
+
     def test_a_handle_removes_only_its_own(self):
         seen = []
         m = Twice()

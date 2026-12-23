@@ -7,6 +7,7 @@ import weakref
 class _RemovableHandle:
     ''' torch-compatible handle returned by ``register_forward_hook`` etc.
 
+    The ``id`` is the key used in the owning hook table.
     Calling ``.remove()`` (idempotent) detaches the hook. Also usable as a
     context manager, mirroring ``torch.utils.hooks.RemovableHandle``.
     '''

@@ -94,13 +94,32 @@ def _walk(module, recurse=True, memo=None):
     tree: 1.1 ms on the DDPM UNet, against 2 us in torch, whose views are
     generators. The root's own key never appears in a prefix.
     """
-    todo = [("", module, recurse)]
+    return _walk_impl(module, recurse, memo, named=True)
+
+
+def _walk_modules(module, recurse=True):
+    """Yield every reachable module in DFS order without building prefix strings."""
+    return _walk_impl(module, recurse, None, named=False)
+
+
+def _walk_impl(module, recurse, memo, named):
+    # Keep the order of child slots but look up each value when we reach it.
+    # A consumer can replace or remove an unvisited sibling between yields.
+    # A None prefix marks the end of a subtree, a None parent the root.
+    todo = [("", None, None)]
     ancestors = set()
     while todo:
-        prefix, current, descend = todo.pop()
-        if descend is None:
-            ancestors.remove(id(current))
+        prefix, parent, key = todo.pop()
+        if prefix is None:
+            ancestors.remove(id(parent))
             continue
+        if parent is None:
+            current = module
+        else:
+            slots = parent.layers if type(parent).dfs is _SEQ_DFS else parent.__dict__
+            current = slots.get(key)
+            if not isinstance(current, Module):
+                continue
         cid = id(current)
         if cid in ancestors:
             continue
@@ -110,49 +129,20 @@ def _walk(module, recurse=True, memo=None):
             memo.add(current)
         children = _WALK_CHILDREN.get(type(current).dfs)
         if children is None:
-            yield from _walk_by_dfs(current, prefix, descend)
+            for name, child in _walk_by_dfs(current, prefix, recurse):
+                yield (name, child) if named else child
             continue
-        yield prefix, current
-        if descend:
-            child_pairs = children(current)
-            if type(child_pairs) is list and not child_pairs:
-                del child_pairs
+        yield (prefix, current) if named else current
+        if recurse:
+            pairs = children(current)
+            if not pairs:
                 continue
+            ancestors.add(cid)
+            todo.append((None, current, None))
             dot = prefix + "." if prefix else ""
-            ancestors.add(cid)
-            todo.append(("", current, None))
-            for key, child in reversed(child_pairs):
-                todo.append((dot + str(key), child, True))
-            del child_pairs
-
-
-def _walk_modules(module, recurse=True):
-    """Yield every reachable module in ``dfs`` pre-order without building prefix strings."""
-    todo = [(module, recurse)]
-    ancestors = set()
-    walk_children = _WALK_CHILDREN
-    while todo:
-        current, descend = todo.pop()
-        if descend is None:
-            ancestors.remove(id(current))
-            continue
-        cid = id(current)
-        if cid in ancestors:
-            continue
-        children = walk_children.get(type(current).dfs)
-        if children is None:
-            for _, mod in _walk_by_dfs(current, "", descend):
-                yield mod
-            continue
-        yield current
-        if descend:
-            child_pairs = children(current)
-            if type(child_pairs) is list and not child_pairs:
-                continue
-            ancestors.add(cid)
-            todo.append((current, None))
-            for _, child in reversed(child_pairs):
-                todo.append((child, True))
+            for key, child in reversed(pairs):
+                todo.append((dot + str(key) if named else "", current, key))
+            del pairs, child
 
 
 def _walk_by_dfs(module, prefix, recurse):
@@ -380,6 +370,13 @@ class Module:
         self._modules
         self._parameters
         self._buffers
+        # Explicit base initialization must reach a later cooperative mixin.
+        # The frontend first initializes us without arguments; its caller may
+        # then continue past torch.nn.Module with the mixin constructor args.
+        if args or kw:
+            mro = type(self).__mro__
+            if mro[mro.index(__class__) + 1] is not object:
+                super().__init__(*args, **kw)
 
     def __getstate__(self):
         state = vars(self).copy()
@@ -703,6 +700,16 @@ class Module:
             return fast
         return [v for _, v in self._named_vars("parameters", recurse)]
 
+    def _save_to_state_dict(self, destination, prefix, keep_vars):
+        """Write this module's own state, including every name of a tied Var."""
+        for key, value, role in self._var_roles():
+            if role not in _VIEW_ROLES["state"]:
+                continue
+            if (keep_vars is False and isinstance(value, Var)
+                    and not getattr(type(value), "_torch_uninitialized", False)):
+                value = value.detach()
+            destination[prefix + str(key)] = value
+
     def state_dict(self, to=None, recurse=True, destination=None, prefix="",
                    keep_vars=None):
         ''' Returns a dictionary containing
@@ -741,15 +748,13 @@ class Module:
             torch_model.load_state_dict(jittor_model.state_dict(to="torch"))
 
         '''
-        # A tied weight is written under EVERY name it is registered as, like
-        # torch. De-duplicating by id kept only whichever name ``__dict__`` order
-        # happened to reach first, so the checkpoint silently lost the other key.
         from collections import OrderedDict as _OrderedDict
-        ps = _OrderedDict(self._named_vars("state", recurse, remove_duplicate=False))
-        if keep_vars is False:
-            for k, v in ps.items():
-                if isinstance(v, Var) and not getattr(type(v), "_torch_uninitialized", False):
-                    ps[k] = v.detach()
+        # Subclasses can replace local entries or add auxiliary state such as
+        # quantization scales. Traversal stays here, even without a super call.
+        ps = destination if destination is not None and to is None else _OrderedDict()
+        for name, module in _walk(self, recurse):
+            local_prefix = prefix + name + "." if name else prefix
+            module._save_to_state_dict(ps, local_prefix, keep_vars)
         if to == "numpy":
             for k,v in ps.items():
                 if isinstance(v, Var):
@@ -768,9 +773,7 @@ class Module:
                     # v.numpy() returns is already a fresh copy, so sharing its
                     # storage costs nothing.
                     ps[k] = torch.from_numpy(v.numpy())
-        if prefix:
-            ps = _OrderedDict((prefix + k, v) for k, v in ps.items())
-        if destination is not None:
+        if destination is not None and ps is not destination:
             destination.update(ps)
             ps = destination
         if isinstance(ps, _OrderedDict):
@@ -988,6 +991,8 @@ class Module:
 
     def _iter_named_modules(self, memo=None):
         ''' `named_modules` as a generator, for a caller that may stop early. '''
+        # A caller can replace children after receiving their parent. A
+        # caller-supplied memo also prunes a subtree, not just its root.
         for name, module in _walk(self, memo=memo):
             if isinstance(module, Module):
                 yield name, module

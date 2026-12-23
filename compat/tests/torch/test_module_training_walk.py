@@ -159,3 +159,23 @@ def test_empty_parameter_dict_instance_override(method):
     assert len(module.parameters()) == 1
     module.zero_grad()
     assert p.grad is None
+
+
+def test_named_walk_prunes_a_memoized_subtree_and_keeps_duplicate_paths():
+    root = torch.nn.Module()
+    shared = torch.nn.Sequential(torch.nn.ReLU())
+    root.left = root.right = shared
+    list(root.named_parameters())  # Populate the traversal cache.
+    memo = {shared}
+    assert list(root.named_modules(memo=memo)) == [("", root)]
+    assert memo == {root, shared}
+    assert list(root.named_modules(remove_duplicate=False)) == [
+        ("", root), ("left", shared), ("left.0", shared[0]),
+        ("right", shared), ("right.0", shared[0]),
+    ]
+    walk = root.named_modules()
+    assert next(walk) == ("", root)
+    root.left = torch.nn.Dropout()
+    assert list(walk) == [
+        ("left", root.left), ("right", shared), ("right.0", shared[0]),
+    ]

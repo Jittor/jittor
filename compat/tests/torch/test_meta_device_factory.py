@@ -1,8 +1,10 @@
 """A ``device="meta"`` factory argument creates a genuine storage-free meta tensor."""
 
 import tracemalloc
+
 import numpy as np
 import pytest
+
 import jittor as jt
 import torch
 
@@ -517,3 +519,87 @@ def test_meta_inferred_empty_dense_stride_overflow_rejected():
     assert xe.is_meta and tuple(xe.shape) == (1, 2**32, 0, 2**32)
     with pytest.raises(RuntimeError, match="overflow"):
         _ = xe + 1
+
+
+def test_linear_meta_parameter_assignment_materializes_only_the_selected_holder():
+    with torch.device("meta"):
+        layer = torch.nn.Linear(4, 3, dtype=torch.float32)
+        explicit_cpu = torch.nn.Linear(4, 3, device="cpu", dtype=torch.float32)
+    explicit_meta = torch.nn.Linear(4, 3, bias=False, device="meta")
+    assert layer.weight.is_meta and layer.bias.is_meta
+    assert explicit_meta.weight.is_meta and explicit_meta.bias is None
+    assert explicit_cpu.weight.device.type == explicit_cpu.bias.device.type == "cpu"
+    bias = torch.arange(3, dtype=torch.float32, device="cpu")
+    layer.load_state_dict({"bias": bias}, strict=False, assign=True)
+    assert layer.weight.is_meta and layer.bias.device.type == "cpu"
+    assert layer.bias.tolist() == [0., 1., 2.]
+    weight = torch.ones((3, 4), dtype=torch.float32, device="cpu")
+    layer.load_state_dict({"weight": weight}, strict=False, assign=True)
+    assert layer.weight.device.type == "cpu"
+    assert layer.weight.tolist() == [[1.] * 4] * 3
+    assert layer.weight.requires_grad and layer.bias.requires_grad
+
+
+
+def test_parameter_from_meta_conversion_preserves_shape_dtype_and_grad():
+    real = torch.ones((2, 3), dtype=torch.float32, requires_grad=True)
+    for device in ("meta", torch.device("meta")):
+        moved = real.to(device, torch.float64)
+        parameter = torch.nn.Parameter(moved)
+        assert parameter.is_meta and moved.is_meta
+        assert parameter.requires_grad and moved.requires_grad
+        assert parameter.dtype == torch.float64 and tuple(parameter.shape) == (2, 3)
+        assert real.device.type == "cpu" and real.tolist() == [[1.] * 3] * 2
+        assert moved.to(device) is moved
+
+
+def test_linear_uses_public_parameter_registration_with_accelerate():
+    import pytest
+
+    accelerate = pytest.importorskip("accelerate")
+    with accelerate.init_empty_weights(include_buffers=False):
+        layer = torch.nn.Linear(4, 3)
+    assert layer.weight.is_meta and layer.bias.is_meta
+    layer.load_state_dict({"weight": torch.ones((3, 4))}, strict=False, assign=True)
+    assert layer.weight.device.type == "cpu" and layer.bias.is_meta
+    layer.load_state_dict({"bias": torch.zeros(3)}, strict=False, assign=True)
+    assert layer.bias.device.type == "cpu"
+    assert layer(torch.ones((1, 4))).tolist() == [[4.] * 3]
+
+
+def test_meta_parameter_internal_state_does_not_leak_into_constructor_keywords():
+    original = torch.nn.Parameter(torch.empty((2, 3), device="meta"))
+    assert original.is_meta and original.requires_grad
+    assert "_jittor_torch_meta" not in original.__dict__
+    assert original.device == torch.device("meta") and not original.is_cpu
+    ordinary = torch.nn.Parameter(torch.empty((2, 3), device="cpu"))
+    assert ordinary.is_cpu and not ordinary.is_meta
+    assert original.device.type == "meta" and original.data_ptr() == 0
+    constructor_kwargs = dict(original.__dict__, requires_grad=original.requires_grad)
+    recreated = type(original)(original.to("meta"), **constructor_kwargs)
+    assert recreated.is_meta and recreated.requires_grad
+    assert tuple(recreated.shape) == (2, 3)
+    assert recreated.dtype == original.dtype
+
+
+def test_meta_parameter_registration_hook_reconstructs_public_parameter():
+    old_registration = torch.nn.Module.register_parameter
+
+    def register_meta(module, name, parameter):
+        old_registration(module, name, parameter)
+        if parameter is not None:
+            current = module._parameters[name]
+            kwargs = dict(current.__dict__, requires_grad=parameter.requires_grad)
+            module._parameters[name] = type(current)(current.to("meta"), **kwargs)
+
+    torch.nn.Module.register_parameter = register_meta
+    try:
+        layer = torch.nn.Linear(4, 3)
+    finally:
+        torch.nn.Module.register_parameter = old_registration
+    assert layer.weight.is_meta and layer.bias.is_meta
+    assert layer.weight.requires_grad and layer.bias.requires_grad
+    layer.load_state_dict(
+        {"weight": torch.ones((3, 4)), "bias": torch.zeros(3)}, assign=True)
+    assert layer.weight.device.type == layer.bias.device.type == "cpu"
+    assert layer(torch.ones((1, 4))).tolist() == [[4.] * 3]

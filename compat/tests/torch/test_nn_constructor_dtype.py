@@ -46,6 +46,32 @@ def test_explicit_dtype_overrides_default(factory, args):
     assert all(value.dtype == torch.float32 for value in layer.parameters())
 
 
+def test_embedding_reset_preserves_default_bfloat16_dtype():
+    torch.set_default_dtype(torch.bfloat16)
+    embedding = torch.nn.Embedding(4, 3, padding_idx=0)
+    weight = embedding.weight
+    assert weight.dtype == torch.bfloat16
+
+    embedding.reset_parameters()
+    assert embedding.weight is weight
+    assert weight.dtype == torch.bfloat16
+    values = embedding(torch.tensor([0, 2]))
+    assert values.dtype == torch.bfloat16
+    assert torch.equal(values[0], torch.zeros(3, dtype=torch.bfloat16))
+
+
+def test_embedding_reset_keeps_explicit_dtype_and_external_weight():
+    torch.set_default_dtype(torch.bfloat16)
+    explicit = torch.nn.Embedding(4, 3, dtype=torch.float32)
+    assert explicit.weight.dtype == torch.float32
+
+    external = torch.ones((4, 3), dtype=torch.bfloat16)
+    initialized = torch.nn.Embedding(4, 3, _weight=external, _freeze=True)
+    assert initialized.weight.dtype == torch.bfloat16
+    assert not initialized.weight.requires_grad
+    assert torch.equal(initialized.weight, external)
+
+
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 def test_group_norm_constructor_allocates_on_requested_device(device):
     if device == "cuda" and not torch.cuda.is_available():

@@ -216,3 +216,8 @@ class TestGenuineMetaMaterialization(unittest.TestCase):
         module.to_empty(device="cpu")
         self.assertFalse(module.child.weight._is_meta)
         self.assertIsNot(module.weight, module.tied)
+        # Recursing into the meta child must not discard initialized state.
+        np.testing.assert_array_equal(module.weight.detach().numpy(), np.full((2, 3), 7))
+        np.testing.assert_array_equal(module.weight.grad.numpy(), np.full((2, 3), 2))
+        np.testing.assert_array_equal(module.tied.detach().numpy(), np.full((2, 3), 9))
+        np.testing.assert_array_equal(module.ids.numpy(), np.full((2,), 3))
