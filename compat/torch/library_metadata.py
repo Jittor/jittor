@@ -6,6 +6,7 @@ import inspect
 import typing
 
 from ..diagnostics import EXPECTED, swallowed
+from ._library_dispatch import _device_type_to_dispatch_key
 
 
 class Tag(enum.Enum):
@@ -30,86 +31,8 @@ class Tag(enum.Enum):
     view_copy = 16
 
 
-# Dispatch keys, in the order torch's dispatcher would consider them for a real
-# (non-meta) tensor of each residency.  "Meta" is deliberately absent from both
-# lists: a meta kernel returns a correctly-shaped tensor holding NOTHING, so
-# serving a real call from it produces fake numbers silently.
-_CUDA_DISPATCH_ORDER = (
-    "CUDA", "AutogradCUDA", "PrivateUse1", "AutogradPrivateUse1",
-    "CompositeExplicitAutograd", "CompositeExplicitAutogradNonFunctional",
-    "CompositeImplicitAutograd", "Autograd", "BackendSelect", "",
-)
-_CPU_DISPATCH_ORDER = (
-    "CPU", "AutogradCPU",
-    "CompositeExplicitAutograd", "CompositeExplicitAutogradNonFunctional",
-    "CompositeImplicitAutograd", "Autograd", "BackendSelect", "",
-)
-_FAKE_ONLY_KEYS = ("Meta", "FakeTensor", "SparseCPU", "SparseCUDA")
-_DEVICE_DISPATCH_KEYS = {
-    "cpu": "CPU",
-    "cuda": "CUDA",
-    "default": "CompositeExplicitAutograd",
-}
-
-
-def _dispatch_order(residency):
-    order = _CUDA_DISPATCH_ORDER if residency == "cuda" else _CPU_DISPATCH_ORDER
-
-    # Autocast is a thread-local dtype policy and its dispatch key outranks the
-    # ordinary backend key in torch.  Query the policy for the tensor's actual
-    # residency: a CPU autocast context must not affect a CUDA registration (or
-    # vice versa), and an enabled=False nested context returns None here.
-    from .amp import autocast_dtype
-
-    if autocast_dtype(residency) is None:
-        return order
-    key = "AutocastCUDA" if residency == "cuda" else "AutocastCPU"
-    return (key,) + order
-
-
-_JT_MOD = None
-_JT_VAR_CLS = None
-_VAR_IS_CPU_FN = None
-
-
-def _argument_residency(args, kwargs):
-    """"cuda" or "cpu", from the first tensor argument -- as torch dispatches."""
-    global _JT_MOD, _JT_VAR_CLS, _VAR_IS_CPU_FN
-    jt = _JT_MOD
-    if jt is None:
-        import jittor as jt
-        from .types import _var_is_cpu_resident
-        _JT_MOD = jt
-        _JT_VAR_CLS = jt.Var
-        _VAR_IS_CPU_FN = _var_is_cpu_resident
-
-    var_cls = _JT_VAR_CLS
-    is_cpu = _VAR_IS_CPU_FN
-    if args:
-        first = args[0]
-        if type(first) is var_cls or isinstance(first, var_cls):
-            return "cpu" if is_cpu(first) else "cuda"
-
-    def walk(value):
-        if isinstance(value, var_cls):
-            return "cpu" if is_cpu(value) else "cuda"
-        if isinstance(value, (list, tuple)):
-            for item in value:
-                found = walk(item)
-                if found is not None:
-                    return found
-        return None
-
-    for value in args:
-        found = walk(value)
-        if found is not None:
-            return found
-    if kwargs:
-        for value in kwargs.values():
-            found = walk(value)
-            if found is not None:
-                return found
-    return "cuda" if getattr(jt.flags, "use_cuda", 0) else "cpu"
+_DEVICE_DISPATCH_KEYS = {name: _device_type_to_dispatch_key(name)
+                         for name in ('cpu', 'cuda', 'default', 'npu', 'privateuseone')}
 
 
 _EMPTY = inspect.Parameter.empty

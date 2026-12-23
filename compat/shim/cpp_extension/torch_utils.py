@@ -15,6 +15,7 @@ import sys
 import sysconfig
 import types
 import hashlib
+import re
 from ...diagnostics import EXPECTED, swallowed
 from ...transaction import runtime_hook, TransactionConflict
 
@@ -335,6 +336,95 @@ def verify_ninja_availability():
             "Ninja is required to load C++ extensions (pip install ninja to get it)")
 
 
+
+def get_default_build_root():
+    """Return the Native Torch user-cache root for the current Linux host."""
+    cache_root = os.environ.get("XDG_CACHE_HOME", os.path.join(
+        os.path.expanduser("~"), ".cache"))
+    return os.path.realpath(os.path.join(cache_root, "torch_extensions"))
+
+
+def _get_build_directory(name, verbose):
+    """Mirror torch.utils.cpp_extension's versioned per-extension directory."""
+    root = os.environ.get("TORCH_EXTENSIONS_DIR")
+    if root is None:
+        root = get_default_build_root()
+        torch = sys.modules.get("torch")
+        if torch is None:
+            raise RuntimeError("torch namespace is not installed")
+        version = getattr(torch, "version", None)
+        cuda_version = getattr(version, "cuda", None)
+        cu = "cpu" if cuda_version is None else "cu" + str(cuda_version).replace(".", "")
+        py = "py{}{}{}".format(sys.version_info.major, sys.version_info.minor, getattr(sys, "abiflags", ""))
+        root = os.path.join(root, py + "_" + cu)
+    if verbose:
+        import logging
+        logging.getLogger(__name__).info("Using %s as Torch extensions root...", root)
+    directory = os.path.join(root, name)
+    os.makedirs(directory, exist_ok=True)
+    return directory
+
+
+def _get_cuda_arch_flags(cflags=None):
+    """Match Native Torch arch selection, including its no-visible-device error."""
+    if cflags is not None:
+        for flag in cflags:
+            if "TORCH_EXTENSION_NAME" in flag:
+                continue
+            if "arch" in flag:
+                return []
+    named = {
+        "Kepler+Tesla":"3.7", "Kepler":"3.5+PTX", "Maxwell+Tegra":"5.3",
+        "Maxwell":"5.0;5.2+PTX", "Pascal":"6.0;6.1+PTX", "Volta+Tegra":"7.2",
+        "Volta":"7.0+PTX", "Turing":"7.5+PTX", "Ampere+Tegra":"8.7",
+        "Ampere":"8.0;8.6+PTX", "Ada":"8.9+PTX", "Hopper":"9.0+PTX",
+        "Blackwell+Tegra":"11.0", "Blackwell":"10.0;10.3;12.0;12.1+PTX",
+    }
+    supported = ['3.5','3.7','5.0','5.2','5.3','6.0','6.1','6.2','7.0','7.2','7.5','8.0','8.6','8.7','8.9','9.0','9.0a','10.0','10.0a','11.0','11.0a','10.3','10.3a','12.0','12.0a','12.1','12.1a']
+    valid = supported + [x + "+PTX" for x in supported]
+    arch_text = os.environ.get("TORCH_CUDA_ARCH_LIST")
+    if not arch_text or arch_text == "native":
+        torch = sys.modules.get("torch")
+        if torch is None or not hasattr(torch, "cuda"):
+            raise RuntimeError("torch CUDA namespace is unavailable")
+        device_count = torch.cuda.device_count()
+        if device_count and not hasattr(torch.cuda, "get_arch_list"):
+            raise RuntimeError(
+                "automatic CUDA architecture inventory is unsupported by the "
+                "Jittor Torch facade; set TORCH_CUDA_ARCH_LIST explicitly"
+            )
+        arches = []
+        for index in range(device_count):
+            capability = torch.cuda.get_device_capability(index)
+            supported_sms = [int("".join(re.findall(r"\d+", item.split("_")[1])))
+                             for item in torch.cuda.get_arch_list() if "sm_" in item]
+            max_sm = max((sm // 10, sm % 10) for sm in supported_sms)
+            capability = min(max_sm, capability)
+            arch = "{}.{}".format(*capability)
+            if arch not in arches:
+                arches.append(arch)
+        arches.sort()
+        arches[-1] += "+PTX"
+        if not arch_text and (not torch.distributed.is_available() or not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0):
+            import logging
+            logging.getLogger(__name__).debug("TORCH_CUDA_ARCH_LIST is not set; using %s", ";".join(arches))
+    else:
+        arch_text = arch_text.replace(" ", ";")
+        for key, value in named.items():
+            arch_text = arch_text.replace(key, value)
+        arches = arch_text.split(";")
+    flags=[]
+    for arch in arches:
+        if arch not in valid:
+            raise ValueError("Unknown CUDA arch ({}) or GPU not supported".format(arch))
+        version=arch.split("+")[0]
+        major,minor=version.split(".")
+        num=major+minor
+        flags.append("-gencode=arch=compute_{},code=sm_{}".format(num,num))
+        if arch.endswith("+PTX"):
+            flags.append("-gencode=arch=compute_{},code=compute_{}".format(num,num))
+    return sorted(set(flags))
+
 def make_cpp_extension_module():
     mod = types.ModuleType("torch.utils.cpp_extension")
     mod.LIB_EXT = ".pyd" if sys.platform == "win32" else ".so"
@@ -343,17 +433,29 @@ def make_cpp_extension_module():
     mod.CppExtension = CppExtension
     mod.load = load
     mod.load_inline = load_inline
+    mod.get_default_build_root = get_default_build_root
+    mod._get_build_directory = _get_build_directory
+    mod._get_cuda_arch_flags = _get_cuda_arch_flags
     mod.include_paths = include_paths
     mod.library_paths = library_paths
     mod.is_ninja_available = is_ninja_available
     mod.verify_ninja_availability = verify_ninja_availability
     mod.IS_HIP_EXTENSION = False
     mod.ROCM_HOME = None
-    try:
-        mod.CUDA_HOME = _jt_cuda_home()
-    except EXPECTED as exc:
-        swallowed("shim/cpp_extension/torch_utils.py make_cpp_extension_module: mod.CUDA_HOME = _jt_cuda_home()", exc)
-        mod.CUDA_HOME = os.environ.get("CUDA_HOME") or os.environ.get("CUDA_PATH")
+    torch = sys.modules.get("torch")
+    cuda_version = getattr(getattr(torch, "version", None), "cuda", None)
+    cuda_module = getattr(torch, "cuda", None)
+    is_compiled = getattr(cuda_module, "_is_compiled", None)
+    if cuda_version is not None and callable(is_compiled) and is_compiled():
+        try:
+            mod.CUDA_HOME = _jt_cuda_home()
+        except EXPECTED as exc:
+            swallowed("shim/cpp_extension/torch_utils.py make_cpp_extension_module: mod.CUDA_HOME = _jt_cuda_home()", exc)
+            mod.CUDA_HOME = os.environ.get("CUDA_HOME") or os.environ.get("CUDA_PATH")
+    else:
+        # Native Torch sets CUDA_HOME=None for a CPU-only build, even if a CUDA
+        # toolkit happens to be installed on the host.
+        mod.CUDA_HOME = None
     mod._jittor_cpp_extension = True
     return mod
 

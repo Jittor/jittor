@@ -445,7 +445,7 @@ def _atomic_write_json(path, data):
             try:
                 os.unlink(tmp)
             except OSError as exc:
-                swallowed("shim/cpp_extension/__init__.py _atomic_write_json: os.unlink(tmp)", exc)
+                swallowed("cpp_extension: remove temporary metadata stamp", exc)
 
 
 def _write_stamp(output_path, payload):
@@ -538,7 +538,7 @@ def _compile_jobs(pending_count):
                 requested = int(str(raw).strip())
                 return max(1, min(pending_count, requested))
             except ValueError as exc:
-                swallowed("shim/cpp_extension/__init__.py _compile_jobs: int(env)", exc)
+                swallowed("cpp_extension: parse %s job limit" % env_name, exc)
     cpu = os.cpu_count() or 1
     jobs = min(cpu, 8)
     mem_gib = _available_memory_gib()
@@ -768,7 +768,7 @@ def build(name, sources, build_dir, output_path=None,
                 try:
                     os.unlink(tmp_obj)
                 except OSError as exc:
-                    swallowed("shim/cpp_extension/__init__.py _compile_one: os.unlink(tmp_obj)", exc)
+                    swallowed("cpp_extension: remove temporary object", exc)
 
     jobs = _compile_jobs(len(pending))
     if jobs <= 1:
@@ -831,7 +831,7 @@ def build(name, sources, build_dir, output_path=None,
             try:
                 os.unlink(tmp_out)
             except OSError as exc:
-                swallowed("shim/cpp_extension/__init__.py build: os.unlink(tmp_out)", exc)
+                swallowed("cpp_extension: remove temporary link output", exc)
     if verbose:
         print(f"[cpp_extension.build] OK -> {output_path}")
     _write_stamp(output_path, stamp_payload)

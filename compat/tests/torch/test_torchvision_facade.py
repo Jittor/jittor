@@ -17,6 +17,43 @@ _DEVICES = [("cpu", 0)] + (
 
 class TestTorchvisionFacade(unittest.TestCase):
 
+    def test_video_statistics_are_channel_first_and_preserve_input(self):
+        from torchvision.transforms._transforms_video import NormalizeVideo
+        from torchvision.transforms._functional_video import normalize
+
+        pixels = np.arange(3 * 2 * 4 * 5, dtype=np.float32).reshape(3, 2, 4, 5)
+        mean = [1., 3., 5.]
+        std = [2., 4., 8.]
+        expected = np.stack([(plane - m) / s for plane, m, s in zip(pixels, mean, std)])
+        clip = torch.tensor(pixels.copy(), device="cpu")
+        result = NormalizeVideo(mean, std)(clip)
+        self.assertIsInstance(result, torch.Tensor)
+        np.testing.assert_array_equal(result.numpy(), expected)
+        np.testing.assert_array_equal(clip.numpy(), pixels)
+        self.assertIs(normalize(clip, mean, std, inplace=True), clip)
+        np.testing.assert_array_equal(clip.numpy(), expected)
+        with self.assertRaises(ValueError):
+            NormalizeVideo(mean, std)(clip[0])
+        with self.assertRaises(TypeError):
+            NormalizeVideo(mean, std)(pixels)
+        with self.assertRaises(RuntimeError):
+            NormalizeVideo([0., 1.], std)(clip)
+
+    def test_video_center_crop_uses_frame_axes_and_rounds_half_to_even(self):
+        from torchvision.transforms._transforms_video import CenterCropVideo
+        from torchvision.transforms._functional_video import center_crop
+
+        pixels = np.arange(2 * 3 * 7 * 9, dtype=np.float32).reshape(2, 3, 7, 9)
+        clip = torch.tensor(pixels, device="cpu")
+        for shape in (4, (2, 6)):
+            result = CenterCropVideo(shape)(clip)
+            height, width = (4, 4) if shape == 4 else shape
+            self.assertIsInstance(result, torch.Tensor)
+            np.testing.assert_array_equal(result.numpy(), pixels[:, :, 2:2 + height, 2:2 + width])
+        np.testing.assert_array_equal(center_crop(clip, (7, 9)).numpy(), pixels)
+        with self.assertRaises(ValueError):
+            CenterCropVideo((7, 10))(clip)
+
     def test_color_crop_and_multidimensional_pad(self):
         for name, use_cuda in _DEVICES:
             with self.subTest(device=name), jt.flag_scope(use_cuda=use_cuda):

@@ -2,8 +2,12 @@
 
 import collections as _collections
 import contextlib as _contextlib
+import importlib.util as _import_util
+from pathlib import Path as _Path
 import sys as _sys
 import threading as _threading
+import types as _types2
+import warnings as _warnings
 import weakref as _weakref
 
 import jittor as jt
@@ -23,6 +27,7 @@ from ..quantization import (
     qscheme,
 )
 from ..context import get_install_context
+from ..jit_overloads import _overload_method as _api_jit_overload_method
 from ..context import TransformGetItemToIndex as _TransformGetItemToIndex
 from ..fx import (
     Argument, Attribute, CodeGen, Graph, GraphAppendingTracer, GraphModule, Node,
@@ -32,6 +37,26 @@ from ..fx import (
     map_arg, set_public_graph_module_class, symbolic_trace, wrap,
 )
 from .factories import _install_empty_like
+
+
+
+class _DynamoGuardManager:
+    """Importable annotation owner; native Dynamo guard execution is unavailable."""
+
+    def __new__(cls, *args, **kwargs):
+        raise NotImplementedError(
+            "Native Torch Dynamo guards are unavailable in the Jittor frontend."
+        )
+
+    def add_global_state_guard(self, *args, **kwargs):
+        raise NotImplementedError(
+            "Native Torch Dynamo guards are unavailable in the Jittor frontend."
+        )
+
+    def add_torch_function_mode_stack_guard(self, *args, **kwargs):
+        raise NotImplementedError(
+            "Native Torch Dynamo guards are unavailable in the Jittor frontend."
+        )
 
 
 _COMPILE_DEFAULT_BACKENDS = (None, "", "inductor", "eager", "aot_eager")
@@ -83,6 +108,24 @@ def compile(model=None, *args, **kwargs):
     the call, with no differentiable caller inputs. Any other mode runs as written.
     """
     from ...stub_policy import unimplemented
+    if (model is None and kwargs.get("fullgraph")
+            and kwargs.get("backend") in _COMPILE_DEFAULT_BACKENDS):
+        # Decorating a function need not execute it. Keep an unused kernel
+        # importable, but enforce the single-graph contract before it can run.
+        from functools import wraps
+        from types import FunctionType
+
+        def decorate(fn):
+            if not isinstance(fn, FunctionType):
+                return compile(fn, *args, **kwargs)
+
+            @wraps(fn)
+            def checked(*call_args, **call_kwargs):
+                return compile(fn, *args, **kwargs)(*call_args, **call_kwargs)
+
+            return checked
+
+        return decorate
     if kwargs.get("fullgraph"):
         unimplemented(
             "torch.compile(fullgraph=True)",
@@ -125,6 +168,13 @@ def compile(model=None, *args, **kwargs):
 def script(obj=None, **kwargs):
     """TorchScript scripting remains an explicit eager pass-through."""
     return obj if obj is not None else (lambda value: value)
+
+
+def script_method(fn):
+    """Keep decorated methods bound to their Python class in eager mode."""
+    if not callable(fn):
+        raise TypeError("torch.jit.script_method expects a callable")
+    return fn
 
 
 def trace(func=None, example_inputs=None, *args, **kwargs):
@@ -680,6 +730,29 @@ def _api_dynamo_is_dynamo_compiling():
     return _api_compiler_is_compiling()
 
 
+def _api_dynamo_mark_static(t, index=None):
+    """Record eager static dimensions or mark a module class for specialization."""
+    if isinstance(t, type) and issubclass(t, jt.nn.Module):
+        t._dynamo_marked_static = True
+        return t
+    if not isinstance(t, jt.Var):
+        raise TypeError("mark_static expects a tensor or nn.Module class")
+    if index is None:
+        indices = range(t.dim())
+    elif isinstance(index, int):
+        indices = (index,)
+    elif isinstance(index, (list, tuple)):
+        for dim in index:
+            _api_dynamo_mark_static(t, dim)
+        return
+    else:
+        raise AssertionError("Expected an integer or a sequence of dimensions")
+    for dim in indices:
+        if not hasattr(t, "_dynamo_static_indices"):
+            t._dynamo_static_indices = set()
+        t._dynamo_static_indices.add(dim)
+
+
 def _api_dynamo_mark_static_address(*a, **k):
     return None
 
@@ -734,6 +807,15 @@ def _api_inductor_fresh_cache(cache_entries=None, dir=None, delete=True):
     raise NotImplementedError(
         "torch._inductor.utils.fresh_cache requires the PyTorch Inductor "
         "compiler; Jittor does not implement Inductor cache isolation")
+
+
+def _api_dynamo_warn_once(msg, stacklevel=1):
+    """Emit each warning message once on the active Dynamo utils facade."""
+    utils = _compiler_context().registry.module_map["torch._dynamo.utils"]
+    if msg in utils.warn_once_cache:
+        return
+    utils.warn_once_cache.add(msg)
+    _warnings.warn(msg, stacklevel=stacklevel + 1)
 
 
 def _api_dynamo_reset(*a, **k):
@@ -796,6 +878,20 @@ class _TensorProtoDataType:
     DOUBLE = 11
 
 
+@_contextlib.contextmanager
+def _api_dynamo_timed(key, phase_name=None, log_pt2_compile_event=False, metadata=None,
+                      dynamo_compile_column_us=None, compile_id=None, is_backward=None,
+                      log_waitcounter=False, waitcounter_name_override=None):
+    """Record local wall time only. The eager backend has no PT2 event stream."""
+    import time
+    metrics = _compiler_context().registry.module_map["torch._dynamo.utils"].compilation_time_metrics
+    start = time.perf_counter()
+    try:
+        yield
+    finally:
+        metrics[key].append(time.perf_counter() - start)
+
+
 def _register_fx_fidelity(graph_module_cls):
     """Record what the FX surface does and does not promise.
 
@@ -831,7 +927,34 @@ def _register_fx_fidelity(graph_module_cls):
         "Reports membership in the side-effectful callable registry.")
 
 
-_COMPILER_PLACEHOLDERS = frozenset((OptimizedModule,))
+
+class _FXGraphPickler:
+    """Allow importing optional AOT tools while rejecting graph artifacts."""
+
+    def __init__(self, *args, **kwargs):
+        raise NotImplementedError("Serializing compiled FX graphs requires a graph compiler")
+
+    @staticmethod
+    def dumps(obj, options=None):
+        raise NotImplementedError("Serializing compiled FX graphs requires a graph compiler")
+
+    @staticmethod
+    def loads(data, fake_mode):
+        raise NotImplementedError("Loading compiled FX graphs requires a graph compiler")
+
+    def reducer_override(self, obj):
+        raise NotImplementedError("FX graph reducers require a graph compiler")
+
+
+class _FXPicklerOptions:
+    def __init__(self, ops_filter=None, node_metadata_key_filter=None, ignore_raw_node=False):
+        self.ops_filter = ops_filter
+        self.node_metadata_key_filter = node_metadata_key_filter
+        self.ignore_raw_node = ignore_raw_node
+
+
+_COMPILER_PLACEHOLDERS = frozenset((OptimizedModule, _FXGraphPickler, _FXPicklerOptions))
+
 
 
 def _register_compiler_fidelity(ctx):
@@ -847,6 +970,10 @@ def _register_compiler_fidelity(ctx):
                 continue
             # Keep the existing compile/script/trace limitations more specific.
             if implementation in (compile, script, trace):
+                continue
+            if implementation is _api_dynamo_warn_once:
+                register_fidelity(namespace + "." + name, implementation, Fidelity.EXACT,
+                                  "Message-keyed warning deduplication only; no Dynamo compilation or reset-equivalence claim.")
                 continue
             placeholder = implementation in _COMPILER_PLACEHOLDERS
             detail = ("Annotation or unsupported export placeholder; no compiler execution is provided."
@@ -1159,6 +1286,32 @@ def _jit_state_disable(proxy):
     proxy.enabled = False
 
 
+def _resolve_triton_helper(name):
+    if name != "libdevice":
+        raise AttributeError(name)
+    from triton.language.extra import libdevice
+    return libdevice
+
+
+class _DynamoConfig(_types2.SimpleNamespace):
+    # Match the mutable aliases exposed by PyTorch's _dynamo.config.
+    @property
+    def cache_size_limit(self):
+        return self.recompile_limit
+
+    @cache_size_limit.setter
+    def cache_size_limit(self, value):
+        self.recompile_limit = value
+
+    @property
+    def accumulated_cache_size_limit(self):
+        return self.accumulated_recompile_limit
+
+    @accumulated_cache_size_limit.setter
+    def accumulated_cache_size_limit(self, value):
+        self.accumulated_recompile_limit = value
+
+
 def install(ctx):
     _modules = ctx.registry.module_map
     g = ctx.jittor_module
@@ -1189,7 +1342,6 @@ def install(ctx):
     _bind_missing(g, "_disable_dynamo", _api_dynamo_disable)
     # torch.jit: jittor has no TorchScript; the script/trace decorators are pass-throughs
     # (the eager fn already runs), and is_scripting/is_tracing report False.
-    import types as _types2
     import typing as _typing
     _compiler = getattr(g, "compiler", None) or _types2.ModuleType("torch.compiler")
     _cid = _api_cid
@@ -1213,19 +1365,21 @@ def install(ctx):
     _custom_graph_pass.CustomGraphPassType = _typing.Union[
         CustomGraphPass, _typing.Callable, type(None)]
     _inductor.custom_graph_pass = _custom_graph_pass
-    # torch._inductor.config: read and written by serving stacks that decide
-    # graph partitioning from it (vLLM sets custom_should_partition_ops and
-    # reads triton.cudagraphs). There is no inductor behind the shim, so these
-    # are settings nothing acts on -- but the module has to exist and hold them,
-    # or `import torch._inductor.config` fails outright.
-    _inductor_config = _types2.ModuleType("torch._inductor.config")
-    _inductor_config.custom_should_partition_ops = []
-    # torchao reads this at module scope and only treats "EXHAUSTIVE" as the
-    # opt-in tuning mode; upstream's default is "DEFAULT".
-    _inductor_config.max_autotune_gemm_search_space = "DEFAULT"
-    _inductor_config._config = {}
-    _inductor_config.triton = _types2.SimpleNamespace(cudagraphs=False)
+    # Load fresh settings for each install. Consumers inspect the source to
+    # discover options, so a synthetic module with attributes is insufficient.
+    _spec = _import_util.spec_from_file_location(
+        "torch._inductor.config",
+        _Path(__file__).parent.parent / "inductor_config.py",
+    )
+    _inductor_config = _import_util.module_from_spec(_spec)
+    _spec.loader.exec_module(_inductor_config)
     _inductor.config = _inductor_config
+    # Importers may replace the progress callback. Expose only that hook,
+    # leaving asynchronous compilation APIs unavailable.
+    _async_compile = _types2.ModuleType("torch._inductor.async_compile")
+    _async_compile.tqdm = g.hub.tqdm
+    _inductor.async_compile = _async_compile
+    _modules["torch._inductor.async_compile"] = _async_compile
     # Upstream test harnesses import this helper even for eager-only cases.
     # The module is real and narrowly exported: using the unsupported cache
     # context raises, rather than fabricating a successful no-op context.
@@ -1243,6 +1397,15 @@ def install(ctx):
     _modules["torch._inductor.decomposition"] = _inductor_decomposition
     _modules["torch._inductor.utils"] = _inductor_utils
     _modules["torch._inductor"] = _inductor
+    _iruntime = _types2.ModuleType("torch._inductor.runtime")
+    _iruntime.__path__ = []
+    _triton_helpers = _types2.ModuleType("torch._inductor.runtime.triton_helpers")
+
+    _triton_helpers.__getattr__ = _resolve_triton_helper
+    _iruntime.triton_helpers = _triton_helpers
+    _inductor.runtime = _iruntime
+    _modules["torch._inductor.runtime"] = _iruntime
+    _modules["torch._inductor.runtime.triton_helpers"] = _triton_helpers
     _modules["torch._inductor.custom_graph_pass"] = _custom_graph_pass
     _modules["torch._inductor.config"] = _inductor_config
     g._inductor = _inductor
@@ -1355,10 +1518,11 @@ def install(ctx):
     _opaque_base.OpaqueBase = OpaqueBase
     _modules["torch._opaque_base"] = _opaque_base
     g._opaque_base = _opaque_base
-    _jit = _types2.SimpleNamespace()
+    _jit = getattr(g, "jit", None) or _types2.SimpleNamespace()
 
 
     _jit.script = script
+    _jit.script_method = script_method
     _jit.trace = trace
     _jit.trace_module = trace
     # TorchScript's annotate() is an eager identity at runtime: it carries a
@@ -1373,6 +1537,9 @@ def install(ctx):
         "torch.jit.script", script, Fidelity.APPROXIMATE,
         "Jittor does not emit a TorchScript artifact.")
     register_fidelity(
+        "torch.jit.script_method", script_method, Fidelity.APPROXIMATE,
+        "Method binding and execution are eager. No TorchScript artifact is emitted.")
+    register_fidelity(
         "torch.jit.trace", trace, Fidelity.APPROXIMATE,
         "Jittor returns the eager callable instead of a traced artifact.")
     _jit.script_if_tracing = _api_jit_script_if_tracing
@@ -1380,7 +1547,10 @@ def install(ctx):
     _jit._script_if_tracing = _api_jit_script_if_tracing
     # Script overload decorators are registration-only in eager execution.
     _jit._overload = _api_jit_overload
-    _jit._overload_method = _api_jit_overload
+    _jit._overload_method = _api_jit_overload_method
+    register_fidelity(
+        "torch.jit._overload_method", _api_jit_overload_method, Fidelity.EXACT,
+        "Validates and registers original Python method declarations; no TorchScript artifact is emitted.")
     _jit.ignore = _api_jit_ignore
     _jit.unused = _api_jit_unused
     _jit.export = _api_jit_export
@@ -1528,6 +1698,11 @@ def install(ctx):
     _fx.interpreter = _fx_interpreter
     _fx._symbolic_trace = _fx_symbolic
     _fx._compatibility = _fx_compat
+    _fx_pickler = _types2.ModuleType("torch.fx._graph_pickler")
+    _fx_pickler.GraphPickler = _FXGraphPickler
+    _fx_pickler.Options = _FXPicklerOptions
+    _fx._graph_pickler = _fx_pickler
+    _modules["torch.fx._graph_pickler"] = _fx_pickler
     _modules["torch.fx"] = _fx
     _modules["torch.fx.node"] = _fx_node
     _modules["torch.fx.graph"] = _fx_graph
@@ -1551,6 +1726,22 @@ def install(ctx):
     _modules["torch.fx._pytree"] = _fx_pytree
     # torch._dynamo: minimal importable stubs for libraries that probe or
     # decorate with Dynamo APIs. Jittor runs eagerly/JIT through its own stack.
+    # Compiler wrappers resolve this private type in annotations during import.
+    # Publish its hierarchy without promising native Dynamo guard evaluation.
+    _c_dynamo = _types2.ModuleType("torch._C._dynamo")
+    _c_dynamo.__path__ = []
+    _c_guards = _types2.ModuleType("torch._C._dynamo.guards")
+    _c_guards.GuardManager = _DynamoGuardManager
+    _c_dynamo.guards = _c_guards
+    active_transaction().mutate_attr(g._C, "_dynamo", _c_dynamo)
+    _modules["torch._C._dynamo"] = _c_dynamo
+    _modules["torch._C._dynamo.guards"] = _c_guards
+    register_fidelity(
+        "torch._C._dynamo.guards.GuardManager", _DynamoGuardManager,
+        Fidelity.UNIMPLEMENTED,
+        "Import and type annotations only; native Dynamo guard construction "
+        "and evaluation fail explicitly. Jittor uses its own compiler.",
+    )
     _dynamo = _types2.ModuleType("torch._dynamo")
     # A package, so the submodules below and the permissive ones further down
     # can be imported rather than only read as attributes.
@@ -1562,7 +1753,11 @@ def install(ctx):
     _dynamo.assume_constant_result = _api_dynamo_assume_constant_result
     _dynamo.is_compiling = _api_dynamo_is_compiling
     _dynamo.is_dynamo_compiling = _api_dynamo_is_dynamo_compiling
-    _dynamo.config = _types2.SimpleNamespace()
+    _dynamo.config = _DynamoConfig(
+        recompile_limit=8,
+        accumulated_recompile_limit=256,
+    )
+    _dynamo.mark_static = _api_dynamo_mark_static
     _dynamo.mark_static_address = _api_dynamo_mark_static_address
     _dynamo.mark_dynamic = _api_dynamo_mark_dynamic
     _dynamo.maybe_mark_dynamic = _api_dynamo_maybe_mark_dynamic
@@ -1572,6 +1767,7 @@ def install(ctx):
     _modules["torch._dynamo"] = _dynamo
     setattr(g, "_dynamo", _dynamo)
     _dynamo_decorators = _types2.ModuleType("torch._dynamo.decorators")
+    _dynamo_decorators.mark_static = _api_dynamo_mark_static
     _dynamo_decorators.mark_unbacked = _api_dynamo_mark_unbacked
     _dynamo.decorators = _dynamo_decorators
     _modules["torch._dynamo.decorators"] = _dynamo_decorators
@@ -1582,6 +1778,10 @@ def install(ctx):
     _dynamo.eval_frame = _eval_frame
     _modules["torch._dynamo.eval_frame"] = _eval_frame
     _dynamo_utils = _types2.ModuleType("torch._dynamo.utils")
+    _dynamo_utils.warn_once_cache = set()
+    _dynamo_utils.compilation_time_metrics = _collections.defaultdict(list)
+    _dynamo_utils.dynamo_timed = _api_dynamo_timed
+    _dynamo_utils.warn_once = _api_dynamo_warn_once
     _dynamo_utils.disable_cache_limit = _contextlib.nullcontext
     _dynamo_utils.counters = _collections.defaultdict(_collections.Counter)
     _dynamo_utils.is_compile_supported = _api_dynamo_is_compile_supported
@@ -1592,25 +1792,8 @@ def install(ctx):
     _dynamo_utils.call_size = _dynamo_call_size
     _dynamo_utils.object_setattr_ignore_descriptor = _dynamo_object_setattr_ignore_descriptor
     _dynamo_utils.dict_keys_getitem = _dynamo_dict_keys_getitem
-    class _DynamoTimed(_contextlib.ContextDecorator):
-        def __init__(self, *args, **kwargs):
-            pass
-        def __enter__(self):
-            return self
-        def __exit__(self, *exc):
-            return False
-    _dynamo_utils.dynamo_timed = _DynamoTimed
     _dynamo.utils = _dynamo_utils
     _modules["torch._dynamo.utils"] = _dynamo_utils
-    _ind_rt = _types2.ModuleType("torch._inductor.runtime")
-    _ind_th = _types2.ModuleType("torch._inductor.runtime.triton_helpers")
-    _ind_lib = _types2.ModuleType("torch._inductor.runtime.triton_helpers.libdevice")
-    _ind_th.libdevice = _ind_lib
-    _ind_rt.triton_helpers = _ind_th
-    _modules.setdefault("torch._inductor", _types2.ModuleType("torch._inductor"))
-    _modules["torch._inductor"].runtime = _ind_rt
-    _modules["torch._inductor.runtime"] = _ind_rt
-    _modules["torch._inductor.runtime.triton_helpers"] = _ind_th
     _dynamo_exc = _types2.ModuleType("torch._dynamo.exc")
     _dynamo_exc.TorchDynamoException = TorchDynamoException
     _dynamo_exc.Unsupported = Unsupported

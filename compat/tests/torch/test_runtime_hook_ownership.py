@@ -3,6 +3,7 @@ import importlib
 import ast
 import pathlib
 import sys
+import sysconfig
 import tempfile
 import threading
 import types
@@ -344,6 +345,7 @@ class RuntimeHookOwnership(unittest.TestCase):
             builder = types.ModuleType("jittor.compat.shim.cpp_extension")
             builder.cfg = lambda: {"ext_suffix": ".py"}
             builder.build = lambda **kwargs: pathlib.Path(kwargs["output_path"]).write_text("raise ValueError('loader failure')\n")
+            builder.build = mock.Mock(wraps=builder.build)
             shim = types.ModuleType("jittor.compat.shim")
             shim.cpp_extension = builder
             old = types.ModuleType(name)
@@ -351,10 +353,17 @@ class RuntimeHookOwnership(unittest.TestCase):
             namespace = dict(importlib=importlib, os=__import__("os"), sys=sys,
                              runtime_hook=tx.runtime_hook, TransactionConflict=tx.TransactionConflict,
                              _extension_import_name=lambda value, identity: value)
-            load = self.source_function("shim/cpp_extension/torch_utils.py", "load", namespace)
+            source = "shim/cpp_extension/torch_utils.py"
+            namespace["sysconfig"] = sysconfig
+            self.source_function(source, "_with_host_release_cflags", namespace)
+            load = self.source_function(source, "load", namespace)
             with mock.patch.dict(sys.modules, {"jittor.compat.shim": shim, name: old}):
                 with self.assertRaisesRegex(ValueError, "loader failure"):
                     load(name, [], build_directory=root, force=True)
+                builder.build.assert_called_once()
+                flags = builder.build.call_args.kwargs["extra_cflags"]
+                host_flags = (sysconfig.get_config_var("CFLAGS") or "").split()
+                self.assertEqual("-DNDEBUG" in flags, "-DNDEBUG" in host_flags)
                 self.assertIs(sys.modules[name], old)
             self.assert_lock_available(tx.InstallTransaction._lock)
 

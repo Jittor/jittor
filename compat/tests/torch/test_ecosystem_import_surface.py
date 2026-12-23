@@ -1,5 +1,6 @@
 """The import-time API surface torchao, transformers and peft touch."""
 import importlib
+import inspect
 import typing
 from types import SimpleNamespace
 
@@ -222,3 +223,141 @@ def test_inductor_config_holds_the_tuning_default():
     from torch._inductor.config import max_autotune_gemm_search_space
 
     assert max_autotune_gemm_search_space == "DEFAULT"
+
+
+def test_inductor_config_has_inspectable_source_and_eager_defaults():
+    config = importlib.import_module("torch._inductor.config")
+
+    assert config is torch._inductor.config
+    assert config.__name__ == "torch._inductor.config"
+    assert config.__spec__.origin == inspect.getsourcefile(config)
+    source = inspect.getsource(config)
+    assert "max_autotune_gemm_search_space" in source
+    assert "custom_should_partition_ops" in source
+    assert config.custom_should_partition_ops == []
+    assert config.triton.cudagraphs is False
+    assert config._config == {}
+
+
+def test_inductor_progress_hook_is_separate_from_hub(monkeypatch):
+    async_compile = importlib.import_module("torch._inductor.async_compile")
+    assert async_compile is torch._inductor.async_compile
+    progress = torch.hub.tqdm
+    assert async_compile.tqdm is progress
+    monkeypatch.setattr(async_compile, "tqdm", iter)
+    assert list(async_compile.tqdm([1, 2])) == [1, 2]
+    assert torch.hub.tqdm is progress
+    assert not hasattr(async_compile, "AsyncCompile")
+
+
+def test_fullgraph_decorator_preserves_metadata_and_refuses_before_execution():
+    calls = []
+
+    @torch.compile(fullgraph=True, dynamic=True)
+    def kernel(value):
+        calls.append(value)
+        return value
+
+    assert kernel.__name__ == "kernel"
+    assert list(inspect.signature(kernel).parameters) == ["value"]
+    with pytest.raises(NotImplementedError, match="fullgraph"):
+        kernel(3)
+    assert calls == []
+    with pytest.raises(NotImplementedError, match="fullgraph"):
+        torch.compile(kernel.__wrapped__, fullgraph=True)
+
+
+def test_tensor_base_unbound_data_ptr_tracks_the_view_offset():
+    base = torch._C.TensorBase
+    tensor = torch.arange(6, dtype=torch.float32, device="cpu")
+    view = tensor[2:]
+    assert isinstance(view, base)
+    assert base.data_ptr(tensor) == tensor.data_ptr()
+    assert base.data_ptr(view) == view.data_ptr()
+    assert base.data_ptr(view) == tensor.data_ptr() + 2 * tensor.element_size()
+
+
+def test_aten_overload_queries_do_not_dispatch_or_register_probed_names():
+    packet = torch.ops.aten.mm
+    assert packet.overloads() == ["default", "out"]
+    assert packet.out.overloadpacket is packet
+    packet.overloads().append("extra")
+    assert packet.overloads() == ["default", "out"]
+    assert torch.ops.aten.no_such_matrix_op.overloads() == []
+    left = torch.tensor([[2.0, 3.0]], device="cpu")
+    right = torch.tensor([[4.0], [5.0]], device="cpu")
+    out = torch.empty((1, 1), device="cpu")
+    assert packet.out(left, right, out=out) is out
+    assert packet.default(left, right).item() == out.item() == 23.0
+
+
+def test_aten_assert_async_message_overload_propagates_the_message():
+    packet = torch.ops.aten._assert_async
+    assert packet.overloads() == ["default", "msg"]
+    packet.default(torch.tensor(True, device="cpu"))
+    with pytest.raises(RuntimeError, match="expected scalar"):
+        packet.msg(torch.tensor(False, device="cpu"), "expected scalar")
+
+
+def test_custom_op_direct_and_dispatch_calls_share_setup_context():
+    @torch.library.custom_op("context_check::scale", mutates_args=())
+    def scale(x, factor):
+        return x.detach() * factor
+
+    def setup(ctx, inputs, output):
+        ctx.factor = inputs[1]
+
+    def backward(ctx, grad):
+        return grad * ctx.factor, None
+
+    scale.register_autograd(backward, setup_context=setup)
+    for fn in (scale, torch.ops.context_check.scale):
+        x = torch.tensor([2.0], requires_grad=True, device="cpu")
+        y = fn(x, 3.0)
+        assert y.item() == 6.0
+        grad, = torch.autograd.grad(y.sum(), (x,))
+        assert grad.item() == 3.0
+
+
+def test_mm_out_updates_empty_buffer_and_rejects_invalid_destinations():
+    left = torch.tensor([[2.0, 3.0]], device="cpu")
+    right = torch.tensor([[4.0], [5.0]], device="cpu")
+    out = torch.empty((0,), device="cpu")
+    assert torch.mm(left, right, out=out) is out
+    assert tuple(out.shape) == (1, 1)
+    assert out.item() == 23.0
+    wrong = torch.tensor([[9]], dtype=torch.int64, device="cpu")
+    with pytest.raises(RuntimeError, match="dtype"):
+        torch.ops.aten.mm.out(left, right, out=wrong)
+    assert wrong.item() == 9
+    with pytest.raises(RuntimeError, match="automatic differentiation"):
+        torch.mm(left.requires_grad_(True), right, out=out)
+    assert out.item() == 23.0
+
+
+def test_mark_static_preserves_tensor_dimension_annotations():
+    from torch._dynamo.decorators import mark_static
+
+    assert mark_static is torch._dynamo.mark_static
+    x = torch.empty(2, 3, 4)
+    assert mark_static(x, [0, 2]) is None
+    assert x._dynamo_static_indices == {0, 2}
+    mark_static(x, (0, -1))
+    assert x._dynamo_static_indices == {0, 2, -1}
+    mark_static(x)
+    assert x._dynamo_static_indices == {0, 1, 2, -1}
+    assert not hasattr(torch.empty(3), "_dynamo_static_indices")
+    with pytest.raises(AssertionError):
+        mark_static(x, "1")
+
+
+def test_mark_static_preserves_module_class_identity_and_rejects_instances():
+    class Block(torch.nn.Module):
+        pass
+
+    assert torch._dynamo.mark_static(Block) is Block
+    assert Block._dynamo_marked_static is True
+    assert not getattr(torch.nn.Module, "_dynamo_marked_static", False)
+    for value in (Block(), object, 1):
+        with pytest.raises(TypeError):
+            torch._dynamo.mark_static(value)

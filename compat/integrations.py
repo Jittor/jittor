@@ -13,16 +13,35 @@ def _warning(logger, message):
         logger.w(message)
 
 
+def _vllm_report(entries):
+    """Keep the legacy report key. Only the installed plugin owns activation."""
+    selected = [entry for entry in entries
+                if entry.kind == "entry_point" and entry.name == "jittor_vllm"]
+    if not selected:
+        from .module_patcher import MODULE_PATCH_ENTRY_POINT
+        for item in entries:
+            if (item.kind == "entry_point" and item.name == MODULE_PATCH_ENTRY_POINT
+                    and item.status == "failed"):
+                return {"ok": False, "armed": False, "status": "failed", "error": item.detail}
+        return {"ok": True, "armed": False, "status": "unavailable"}
+    if len(selected) != 1:
+        return {"ok": False, "armed": False, "status": "ambiguous",
+                "error": "Multiple jittor_vllm entry points"}
+    entry = selected[0]
+    armed = entry.status in ("loaded", "already_loaded")
+    result = {"ok": armed or entry.status == "unavailable", "armed": armed, "status": entry.status}
+    if not result["ok"]:
+        result["error"] = entry.detail or "vLLM registration failed"
+    return result
+
+
 def _optional_shim(name, logger):
     path = "jittor.compat." + name
     try:
         if find_spec(path) is None:
             return {"ok": False, "status": "unavailable", "error": path + " is not installed"}
-        shim = import_module(path)
-        result = {"ok": True}
-        if name == "vllm":
-            result["armed"] = bool(shim.register())
-        return result
+        import_module(path)
+        return {"ok": True}
     except EXPECTED as error:
         # A missing dependency inside an installed shim is a real failure.
         swallowed("integrations.py optional shim " + name, error)
@@ -31,7 +50,7 @@ def _optional_shim(name, logger):
 
 
 def apply_external_runtime_patches(logger=None, transaction=None):
-    report = {name + "_shim": _optional_shim(name, logger) for name in ("triton", "vllm")}
+    report = {"triton_shim": _optional_shim("triton", logger)}
 
     try:
         from jittor.compat.module_patcher import install_module_patches
@@ -49,6 +68,7 @@ def apply_external_runtime_patches(logger=None, transaction=None):
             for item in patch_report.results
         ]
         report["module_patches"] = {"ok": patch_report.ok, "results": results}
+        report["vllm_shim"] = _vllm_report(patch_report.results)
         for item in patch_report.failures:
             _warning(
                 logger,
@@ -61,6 +81,7 @@ def apply_external_runtime_patches(logger=None, transaction=None):
             "ok": False,
             "error": "%s: %s" % (type(error).__name__, error),
         }
+        report["vllm_shim"] = dict(report["module_patches"], armed=False, status="failed")
         _warning(logger, "external module patch registry failed: %s" % error)
 
     try:
