@@ -127,6 +127,7 @@ static inline T0UnaryOp to_t0_unary(NanoString ns) {
     if (ns == ns_exp) return T0UnaryOp::Exp;
     if (ns == ns_log) return T0UnaryOp::Log;
     if (ns == ns_log1p) return T0UnaryOp::Log1p;
+    if (ns == ns_expm1) return T0UnaryOp::Expm1;
     if (ns == ns_sqrt) return T0UnaryOp::Sqrt;
     if (ns == ns_round) return T0UnaryOp::Round;
     if (ns == ns_floor) return T0UnaryOp::Floor;
@@ -616,6 +617,7 @@ static inline float cpu_apply_unary_f32(T0UnaryOp op, float x, T0DType ty) {
         case T0UnaryOp::Exp:      return std::exp(x);
         case T0UnaryOp::Log:      return std::log(x);
         case T0UnaryOp::Log1p:    return std::log1p(x);
+        case T0UnaryOp::Expm1:    return std::expm1(x);
         case T0UnaryOp::Sqrt:     return std::sqrt(x);
         case T0UnaryOp::Round:    return std::nearbyint(x);
         case T0UnaryOp::Floor:    return std::floor(x);
@@ -656,6 +658,7 @@ static inline double cpu_apply_unary_f64(T0UnaryOp op, double x) {
         case T0UnaryOp::Exp:      return std::exp(x);
         case T0UnaryOp::Log:      return std::log(x);
         case T0UnaryOp::Log1p:    return std::log1p(x);
+        case T0UnaryOp::Expm1:    return std::expm1(x);
         case T0UnaryOp::Sqrt:     return std::sqrt(x);
         case T0UnaryOp::Round:    return std::nearbyint(x);
         case T0UnaryOp::Floor:    return std::floor(x);

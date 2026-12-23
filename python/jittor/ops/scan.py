@@ -38,28 +38,26 @@ def cub_cumsum(x, dim=None):
 
         This function should not be called directly. Instead, jittor.misc.cumsum is recommended.
     '''
-    from jittor.backends.cuda.kernels.misc.tensor_ops import (
-        _repeat_interleave_dim0_cuda, _stack_no_grad_cuda_fast,
-        _unbind_no_grad_cuda_fast, _unique_code_cuda, _scan_2d_cuda,
-    )
-    result = try_dispatch("tensor.cumsum", x, -1 if dim is None else dim)
+    from jittor.backends.cuda.kernels.misc.tensor_ops import _scan_2d_cuda
+
+    # Strided kernels split the shape on either side of a canonical axis.
+    dim = _cumsum_dim(dim, x.ndim)
+    if x.ndim == 0 or x.numel() == 0:
+        return x.clone()
+    result = try_dispatch("tensor.cumsum", x, dim)
     if result is not None:
         return result
-    dim = _cumsum_dim(dim, len(x.shape))
-    shape = list(x.shape)
-    if (dim != -1 and dim != len(shape) - 1):
-        order = list(range(len(shape)))
-        order[dim], order[-1] = order[-1], order[dim]
-        shape[dim], shape[-1] = shape[-1], shape[dim]
-        x = x.permute(order)
-    if (len(shape) > 2):
+
+    last = x.ndim - 1
+    if dim != last:
+        x = x.transpose(dim, last)
+    shape = x.shape
+    if len(shape) > 2:
         x = x.reshape([-1, shape[-1]])
     x = _scan_2d_cuda(x, False)
-    if (len(shape) > 2):
+    if len(shape) > 2:
         x = x.reshape(shape)
-    if (dim != -1 and dim != len(shape) - 1):
-        x = x.permute(order)
-    return x
+    return x.transpose(dim, last) if dim != last else x
 
 
 def _cumsum_dim(dim, ndim):

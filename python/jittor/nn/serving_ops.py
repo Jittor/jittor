@@ -20,6 +20,7 @@ from jittor._runtime.dispatch import (
 )
 
 from .backends import hooks as _backend_hooks
+from .functional._layout import physical_row_order
 from jittor.backends.cuda.kernels.nn.rms_norm_cuda import (
     _fused_add_rms_norm_cuda, _fused_add_rms_norm_single_round_cuda,
 )
@@ -140,6 +141,16 @@ def rms_norm(x, weight, eps=1e-6, *, round_before_weight=True, weight_offset=0.0
         fused = try_dispatch(operation, x, backend_weight, eps, offset)
     if fused is not None:
         return fused
+    # A dense permutation of entire rows changes no reduction. Normalize
+    # the physical rows to keep CPU multiply/accumulate fusion identical,
+    # then restore the caller's axes with a view.
+    order = None
+    if (not x._storage_is_contiguous() and weight.ndim == 1
+            and not _output_requires_grad(x, weight)
+            and _query_backend(dispatch_context, x, weight) == "cpu"):
+        order = physical_row_order(x)
+        if order is not None:
+            x = order[0]
     dtype = x.dtype
     # The upcast protects a *narrow* input: fp16/bf16 accumulate the sum of
     # squares badly, so the normalisation is computed in float32 and cast back.
@@ -154,11 +165,13 @@ def rms_norm(x, weight, eps=1e-6, *, round_before_weight=True, weight_offset=0.0
     scale = jt.rsqrt((value * value).mean(-1, keepdims=True) + eps)
     normalized = value * scale
     if round_before_weight:
-        return normalized.cast(dtype) * weight
-    scale_weight = weight.cast(value.dtype)
-    if offset:
-        scale_weight = offset + scale_weight
-    return (normalized * scale_weight).cast(dtype)
+        result = normalized.cast(dtype) * weight
+    else:
+        scale_weight = weight.cast(value.dtype)
+        if offset:
+            scale_weight = offset + scale_weight
+        result = (normalized * scale_weight).cast(dtype)
+    return result if order is None else result._storage_permute(order[1])
 
 
 def rms_norm_gated(x, weight, gate, eps=1e-6, *, round_before_weight=True):

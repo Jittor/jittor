@@ -9,6 +9,8 @@ import jittor as jt
 from jittor._runtime.core_api import _output_requires_grad, _stop_grad_outputs
 from jittor._runtime.dispatch import backend_op, dispatch_context, native_rule, optional_kernel
 
+from jittor.nn.functional._layout import physical_row_order
+
 from ._inference import cached_source
 
 _BACKEND_RMS_NORM = backend_op("rms_norm")
@@ -807,7 +809,7 @@ def _rms_norm_cuda(x, gamma, epsilon=1e-6):
                             gamma, epsilon, round_before_weight=True)
                 return result
         elif dispatch_context(x, gamma).backend == "cuda":
-            layout = _physical_row_order(x)
+            layout = physical_row_order(x)
             if layout is not None:
                 result = jt.core._try_rms_norm_cuda(
                     layout[0], gamma, epsilon, _rms_norm_source)
@@ -1478,11 +1480,11 @@ def _rms_norm_view_cuda(x, gamma, epsilon):
         base, strides, offset, is_packed = layout
         # Prefer the strided view kernel when reading directly from a PackedLinears
         # buffer or a non-dense-permutation view so the upstream slice copy drops out.
-        if is_packed or _physical_row_order(x) is None:
+        if is_packed or physical_row_order(x) is None:
             return _emit_packed_rms_norm_view(
                 x, base, strides, offset, gamma, epsilon,
                 round_before_weight=False)
-    if _physical_row_order(x) is not None:
+    if physical_row_order(x) is not None:
         return _rms_norm_cuda_code(x, gamma, epsilon, round_before_weight=False)
     return None
 
@@ -1510,7 +1512,7 @@ def _rms_norm_single_round_cuda(x, gamma, epsilon=1e-6):
                     round_before_weight=False)
             out = None
             if (not x._storage_is_contiguous()
-                    and _physical_row_order(x) is None
+                    and physical_row_order(x) is None
                     and _jittor_dtype_name(gamma.dtype) == dtype
                     and _rms_norm_contract(x, gamma, epsilon) is not None):
                 out = _BACKEND_RMS_NORM(x, gamma, float(epsilon), False)
@@ -1522,29 +1524,13 @@ def _rms_norm_single_round_cuda(x, gamma, epsilon=1e-6):
     if (not x._storage_is_contiguous()
             and dtype in ("float32", "float16", "bfloat16")
             and _jittor_dtype_name(gamma.dtype) == dtype
-            and _physical_row_order(x) is None
+            and physical_row_order(x) is None
             and dispatch_context(x, gamma).backend == "cuda"
             and _rms_norm_contract(x, gamma, epsilon) is not None):
         out = _BACKEND_RMS_NORM(x, gamma, float(epsilon), False)
         if out is not None:
             return out
     return _rms_norm_cuda_code(x, gamma, epsilon, round_before_weight=False)
-
-
-def _physical_row_order(x):
-    """A dense permutation of the row axes, plus its inverse, if one exists."""
-    strides = tuple(x._storage_strides())
-    last = len(strides) - 1
-    if strides[last] != 1 or any(s <= 0 for s in strides):
-        return None
-    axes = tuple(sorted(range(last), key=strides.__getitem__, reverse=True)) + (last,)
-    if axes == tuple(range(last + 1)):
-        return None
-    matrix = x._storage_permute(jt.NanoVector(axes))
-    if not matrix._storage_is_contiguous():
-        return None
-    inverse = jt.NanoVector(tuple(axes.index(axis) for axis in range(last + 1)))
-    return matrix, inverse
 
 
 def _rms_norm_cuda_code(x, gamma, epsilon, *, round_before_weight):
@@ -1555,7 +1541,7 @@ def _rms_norm_cuda_code(x, gamma, epsilon, *, round_before_weight):
     cuda_src = _rms_norm_source(hidden_size, threads, warps, epsilon_value, round_before_weight)
     layout = None
     if not x._storage_is_contiguous() and dispatch_context(x, gamma).backend == "cuda":
-        layout = _physical_row_order(x)
+        layout = physical_row_order(x)
     matrix = x if layout is None else layout[0]
     normalized = _stop_grad_outputs(
         jt.code(matrix.shape, matrix.dtype, [matrix, gamma], cuda_src=cuda_src,

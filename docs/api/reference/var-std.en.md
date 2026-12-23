@@ -12,12 +12,12 @@ Compute the sample standard deviation. For N observations in a group, sum square
 |---|---|---|---|
 | `x` | jt.Var | required | Input tensor, supplied automatically in `x.std(...)`. Floating-point data is recommended. |
 | `dim` | int or None | `None` | One axis to reduce. The default treats the entire tensor as one group. |
-| `keepdim` | bool | `False` | Keep a specified reduction axis with length one. |
+| `keepdim` | bool | `False` | Keep each reduced axis with length 1. |
 | `keepdims` | bool or None | `None` | Overrides `keepdim` when given a Boolean value. |
 
 ## Return value and correction
 
-Returns a `jt.Var`. For shape `(B, C)`, `x.std(1)` gives `(B,)` and `x.std(1, keepdim=True)` gives `(B, 1)`. In the current implementation the `dim=None` branch always returns a scalar of shape `()`, even with the dimension retention option enabled.
+Returns a `jt.Var`. For shape `(B, C)`, `x.std(1)` gives `(B,)` and `x.std(1, keepdim=True)` gives `(B, 1)`. When `dim=None`, `x.std()` returns a scalar of shape `()`. For the same input, `x.std(keepdim=True)` retains both axes and returns shape `(1, 1)`.
 
 Use at least two observations per group for a meaningful sample standard deviation. Complex inputs use squared magnitudes of deviations. This method fixes the denominator at `N-1`, while [var](var-var.en.md) defaults to N. For population standard deviation use `x.var(dim=1).sqrt()`. For sample standard deviation across several axes, use `x.var(dims=(1, 2), correction=1).sqrt()`.
 
@@ -35,8 +35,11 @@ x = jt.array([[1., 3., 5.], [4., 4., 4.]])
 s = x.std(dim=1, keepdim=True)
 assert s.sync().location() == "cpu" and tuple(s.shape) == (2, 1)
 np.testing.assert_allclose(s.numpy(), [[2.], [0.]], atol=1e-6)
-overall = x.std(keepdim=True)
+overall = x.std()
 assert tuple(overall.shape) == ()
 np.testing.assert_allclose(overall.item(), np.std(x.numpy(), ddof=1), atol=1e-6)
+retained = x.std(keepdim=True)
+assert tuple(retained.shape) == (1, 1)
+np.testing.assert_allclose(retained.numpy(), np.std(x.numpy(), ddof=1, keepdims=True), atol=1e-6)
 print(s.tolist())
 ```

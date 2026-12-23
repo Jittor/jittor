@@ -67,15 +67,24 @@ def test_exact_half_gelu_reads_pending_dense_gemm():
 
 @pytest.mark.cuda
 def test_exact_gelu_backward_can_accumulate_bias_in_the_same_pass():
+    _check_fused_gelu_gradient("none", 73)
+
+
+@pytest.mark.cuda
+def test_tanh_gelu_backward_can_accumulate_bias_in_the_same_pass():
+    _check_fused_gelu_gradient("tanh", 80)
+
+
+def _check_fused_gelu_gradient(approximate, columns):
     require_accelerator("cuda")
     from jittor.backends.cuda.kernels.nn.gelu_training_cuda import _gelu_backward_bias_cuda
 
     rng = np.random.default_rng(19)
-    shape = (3, 43, 73)
+    shape = (3, 43, columns)
     with jt.flag_scope(use_cuda=1, auto_flush_ops=0, backend_fallback="error", cuda_kernel_math="strict"):
         x = jt.array(rng.normal(size=shape).astype(np.float32)).start_grad()
         cotangent = jt.array(rng.normal(size=shape).astype(np.float32)).stop_grad()
-        (original,) = jt.grad((jt.nn.gelu(x) * cotangent).sum(), [x])
+        (original,) = jt.grad((jt.nn.gelu(x, approximate=approximate) * cotangent).sum(), [x])
         fused = _gelu_backward_bias_cuda(original)
         assert fused is not None
         dx, db = fused

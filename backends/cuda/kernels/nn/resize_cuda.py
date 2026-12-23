@@ -1,6 +1,9 @@
-"""Fused CUDA kernel for 2-D bilinear resize / interpolate."""
+"""CUDA kernels for 2-D nearest, bilinear and bicubic interpolation."""
+
+import math
 
 import jittor as jt
+from jittor._core.flags import _output_requires_grad, flags
 from jittor._core.dtypes import dtype_name as _dtype_name
 from jittor._core.var import device_scope_like
 from jittor._runtime.dispatch import backend_op, register_kernel
@@ -795,14 +798,19 @@ def _nearest2x_nhwc_fwd_code(source):
     )
 
 
+def _supports_linear_or_nearest(img, size, mode="nearest", align_corners=False, tf_mode=False):
+    if img.ndim != 4:
+        return False
+    dtype = _dtype_name(img.dtype)
+    if mode == "bilinear":
+        return dtype in ("float32", "float64", "float16", "bfloat16")
+    return (mode in ("nearest", "nearest-exact") and not (mode == "nearest" and align_corners)
+            and dtype in ("float32", "float16", "bfloat16"))
+
+
 def _resize_bilinear_cuda(img, size, mode="nearest", align_corners=False, tf_mode=False):
-    if (mode == "bicubic" and img.ndim == 4 and _dtype_name(img.dtype) == "float32"
-            and _supports_bicubic(img, size, mode, align_corners, tf_mode)):
-        return _resize_bicubic_cuda(img, size, mode, align_corners, tf_mode)
     dname = _dtype_name(img.dtype)
-    if (img.ndim == 4 and mode in ("bilinear", "nearest", "nearest-exact")
-            and not (mode == "nearest" and align_corners)
-            and dname in ("float32", "float16", "bfloat16")):
+    if dname != "float64":
         from jittor.nn.functional._layout import (
             channels_last_source, channels_last_view, records_no_grad,
         )
@@ -819,9 +827,7 @@ def _resize_bilinear_cuda(img, size, mode="nearest", align_corners=False, tf_mod
             res = _BACKEND_RESIZE(img, out_h, out_w, _rm, bool(align_corners), bool(tf_mode))
             if res is not None:
                 return res
-    if mode != "bilinear" or img.ndim != 4:
-        return None
-    if dname not in ("float32", "float64", "float16", "bfloat16"):
+    if mode != "bilinear":
         return None
     from jittor.nn.functional._layout import (
         channels_last_source, channels_last_view, records_no_grad,
@@ -842,12 +848,6 @@ def _resize_bilinear_cuda(img, size, mode="nearest", align_corners=False, tf_mod
             )
         return _ResizeBilinear2dCuda(out_h, out_w, bool(align_corners), bool(tf_mode))(img)
 
-
-register_kernel("nn.resize", "cuda", _resize_bilinear_cuda)
-
-
-import math
-from jittor._core.flags import _output_requires_grad, flags
 
 _BICUBIC_HEADER = r"""
 struct CubicTaps {
@@ -952,8 +952,9 @@ if (width % 4 == 0 && (((size_t)out0_p | (size_t)out1_p) & 15) == 0) {
 """
 
 
-def _supports_bicubic(img, size, mode, align_corners, tf_mode):
-    if (mode != "bicubic" or flags.amp_reg or _output_requires_grad(img)
+def _supports_bicubic(img, size, mode="nearest", align_corners=False, tf_mode=False):
+    if (mode != "bicubic" or img.ndim != 4 or _dtype_name(img.dtype) != "float32"
+            or flags.amp_reg or _output_requires_grad(img)
             or not img._storage_is_contiguous()):
         return False
     n, c, h, w = img.shape
@@ -963,12 +964,14 @@ def _supports_bicubic(img, size, mode, align_corners, tf_mode):
             and math.prod((n, c, h, w)) < (1 << 31))
 
 
-def _resize_bicubic_cuda(img, size, mode, align_corners, tf_mode):
-    import jittor as jt
-
+def _resize_bicubic_cuda(img, size, mode="bicubic", align_corners=False, tf_mode=False):
     n, c, h, _ = img.shape
     H, W = size
     result, _ = jt.code([[n, c, H, W], [n, c, h, W]], [img.dtype, img.dtype], [img],
                         cuda_header=_BICUBIC_HEADER, cuda_src=_BICUBIC_SOURCE,
                         data={"align_corners": float(align_corners)}, backend="cuda")
     return result.stop_grad()
+
+
+register_kernel("nn.resize", "cuda", _resize_bilinear_cuda, supports=_supports_linear_or_nearest)
+register_kernel("nn.resize", "cuda", _resize_bicubic_cuda, supports=_supports_bicubic)

@@ -25,7 +25,7 @@ kernelspec:
 
 * 用**离线合成数据**跑一次真正的分类训练（不需要下载任何东西）；
 * 说明为什么**必须有验证集**——只看训练集准确率会被骗；
-* 用一个对照实验给出残差连接的作用：深度 6 时验证准确率 **0.73 对 0.48**；
+* 用一个对照实验给出残差连接的作用：一次深度为 6 的对照中，验证准确率为 **0.83 对 0.31**；
 * 记录一个**量出来和教科书说法相反**的读数，并解释为什么不能照搬结论；
 * 讲清 `state_dict`、`eval()` 与 BatchNorm 运行统计量之间的关系。
 
@@ -177,13 +177,20 @@ def train(residual, depth=6, epochs=8, batch=32, lr=1e-2, seed=0):
 
 ## 4. 对照实验：残差 vs 普通卷积
 
-同一个网络，`residual=True` 与 `False` 各训一遍。
+同一个网络，`residual=True` 与 `False` 各训一遍。浮点乘法和加法合并执行时只舍入一次，
+细微的数值差异可能在多轮训练后改变分类结果。为了让两组对照便于复现，使用 GCC 或
+Clang 的 CPU 在这两次训练里让 JIT 内核的乘法和加法分别舍入。离开作用域后恢复原设置。
 
 ```{code-cell} ipython3
+options = {}
+if not jt.flags.use_cuda and jt.config.cc_type in ("g++", "clang"):
+    options["FLAGS: -ffp-contract=off "] = 1
+
 models, results = {}, {}
 for residual in (True, False):
     t0 = time.time()
-    models[residual], results[residual] = train(residual)
+    with jt.runtime.scope(compile_options=options):
+        models[residual], results[residual] = train(residual)
     print("residual=%-5s 训练用时 %5.1fs" % (residual, time.time() - t0))
 
 print("\n%-6s %s" % ("epoch", " ".join("%6d" % e for e in range(8))))
@@ -196,14 +203,14 @@ for residual in (True, False):
 print("\n随机猜 = %.3f" % CHANCE)
 ```
 
-读这张表：
+下面列出一次 CPU 训练的结果。处理器和编译器不同，具体读数也可能不同。
 
 | | 最终训练准确率 | 最终验证准确率 | 过程 |
 | --- | --- | --- | --- |
-| **残差** | **0.84** | **0.73** | 第 4 个 epoch 就到 0.75，随后在 0.59–0.75 之间，最终 0.73 |
-| **普通** | 0.59 | 0.48 | 第 2 个 epoch 起在 **0.31–0.56 之间来回**，最后三个 epoch 停在 0.48 |
+| **残差** | **0.91** | **0.83** | 第 4 个 epoch 到 0.75，第 6、7 个 epoch 回落到 0.59，最后升到 0.83 |
+| **普通** | 0.41 | 0.31 | 第 2 到 4 个 epoch 先升后降，第 4 至 7 个 epoch 停在 0.48 |
 
-- 加上残差连接，验证准确率从 **0.48 提到 0.73**。同样的数据、同样的步数、同样的种子，
+- 加上残差连接，验证准确率从 **0.31 提到 0.83**。同样的数据、同样的步数、同样的种子，
   **唯一的变化是那一行加法**。
 - 普通网络的验证准确率在中间几个 epoch **上下摆动**（0.31 → 0.56 → 0.48），并不是单调上升——
   它不是单纯的「学得慢」，而是没有稳定推进。
@@ -362,7 +369,7 @@ print("卷积权重的梯度拿到了吗:", net_t[0].weight.grad is not None)
 3. 评估前切 eval()            —— BatchNorm 用运行统计量；忘了会抖动并污染统计量
 4. state_dict 要连统计量一起存 —— 只存权重会让 eval() 下的输出静默改变
 5. 对照实验只改一个变量       —— 结构、参数、数据、步数、种子全同，只动那一行加法
-6. 有常数基线                —— 这里是「随机猜 = 0.167」；0.48 只有配上它才有意义
+6. 有常数基线                —— 这里是「随机猜 = 0.167」；0.31 只有配上它才有意义
 7. 教科书因果链要量过再引用    —— 第 5 节的梯度模长量出来是反的
 ```
 

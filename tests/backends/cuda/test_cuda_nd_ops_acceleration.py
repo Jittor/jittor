@@ -418,6 +418,8 @@ class TestIstftCudaOverlapAdd(unittest.TestCase):
     def tearDown(self):
         jt.sync_all()
         jt.fft._dft_mat_cache.clear()
+        jt.fft._interleaved_dft_cache.clear()
+        jt.fft._interleaved_dft_cache_bytes = 0
         jt.gc()
 
     def test_istft_real_and_complex_fwd_bwd(self):

@@ -27,6 +27,13 @@ using namespace std;
 
 namespace jittor {
 
+static inline void log_batched_gemm_mode(const CublasGemmMode& mode) {
+    LOGvvv << "cublas_batched_matmul algo select:"
+        << "precision=" >> float32_precision_tier_name(mode.tier)
+        << "computeType=" >> cublas_compute_type_name(mode.compute)
+        << "algo=" >> cublas_gemm_algo_name(mode.algo);
+}
+
 static bool operand_triggers_batched_pointer_array(const MatmulOperandLayout& l) noexcept {
     return l.batch_layout == MatmulBatchLayout::TwoAxis
         || (l.batch_layout == MatmulBatchLayout::Uniform && l.batch_stride == 0);
@@ -309,7 +316,7 @@ void CublasBatchedMatmulOp::run() {
     const auto dtype = a->dtype();
     const bool has_fp16 = dtype == ns_float16;
     const bool has_bf16 = dtype == ns_bfloat16;
-    const auto mode = cublas_gemm_mode(has_fp16, has_bf16, false, false);
+    auto mode = cublas_gemm_mode(has_fp16, has_bf16, false, false);
     const bool packed_batch = la.matrix_tight && lb.matrix_tight
         && la.batch_packed && lb.batch_packed && c->is_contiguous();
     if (dtype == ns_float32 && !la.effective_transpose && lb.effective_transpose
@@ -329,8 +336,6 @@ void CublasBatchedMatmulOp::run() {
     const int64 stride_b = lb.batch_layout == MatmulBatchLayout::Single
         ? dense_b : lb.batch_stride;
 
-    auto compute_type = mode.compute;
-    auto algo = mode.algo;
 #if CUDART_VERSION >= 11000
     if (dtype == ns_float32 && mode.tier != F32_HIGHEST) {
         const uint64_t elem = sizeof(float);
@@ -344,12 +349,13 @@ void CublasBatchedMatmulOp::run() {
             | (static_cast<uint64_t>(stride_b) * elem)
             | (static_cast<uint64_t>(stride_c) * elem);
         if ((ptr_bits & 15u) != 0 || (stride_bytes & 15u) != 0) {
-            compute_type = CUBLAS_COMPUTE_32F;
-            algo = CUBLAS_GEMM_DEFAULT;
+            mode.compute = CUBLAS_COMPUTE_32F;
+            mode.algo = CUBLAS_GEMM_DEFAULT;
         }
     }
 #endif
     const float beta = 0.0f;
+    log_batched_gemm_mode(mode);
     checkCudaErrors(cublasGemmStridedBatchedEx(cublas_bind_stream(),
         lb.effective_transpose ? CUBLAS_OP_T : CUBLAS_OP_N,
         la.effective_transpose ? CUBLAS_OP_T : CUBLAS_OP_N,
@@ -359,7 +365,7 @@ void CublasBatchedMatmulOp::run() {
         a->mem_ptr, get_dtype(a->dtype()), static_cast<int>(la.ld), stride_a,
         &beta,
         c->mem_ptr, get_dtype(c->dtype()), static_cast<int>(prob.columns), stride_c,
-        static_cast<int>(prob.batches), compute_type, algo));
+        static_cast<int>(prob.batches), mode.compute, mode.algo));
 #endif
 }
 
@@ -493,16 +499,10 @@ void CublasBatchedMatmulOp::jit_run() {
 #endif
     // a: [b,n,m], b: [b,m,k], c: [b,n,k]
     CublasGemmMode mode = cublas_gemm_mode(has_fp16, has_bf16, has_fp64, c->dtype().is_complex());
-    auto computeType = mode.compute;
-    auto algo = mode.algo;
     if (mode.typed_alpha) {
         alpha_p = &alpha_t;
         beta_p = &beta_t;
     }
-    LOGvvv << "cublas_batched_matmul algo select:"
-        << "precision=" >> float32_precision_tier_name(mode.tier)
-        << "computeType=" >> cublas_compute_type_name(computeType)
-        << "algo=" >> cublas_gemm_algo_name(algo);
 #ifndef IS_ROCM
     if (needs_batched_pointer_array(la, lb, c)) {
         const int64 ldc64 = c->is_contiguous() ? k : c->storage_stride(2);
@@ -565,11 +565,12 @@ void CublasBatchedMatmulOp::jit_run() {
                 | (static_cast<uint64_t>(ldb) * elem)
                 | (static_cast<uint64_t>(ldc) * elem);
             if ((ptr_bits & 15u) != 0 || ((ld_bytes | batch_stride_bytes) & 15u) != 0) {
-                computeType = CUBLAS_COMPUTE_32F;
-                algo = CUBLAS_GEMM_DEFAULT;
+                mode.compute = CUBLAS_COMPUTE_32F;
+                mode.algo = CUBLAS_GEMM_DEFAULT;
             }
         }
 #endif
+        log_batched_gemm_mode(mode);
         // Safety net for FP16/BF16: cublasGemmBatchedEx cannot inspect device
         // pointer arrays on the host and faults if any matrix pointer violates
         // 16-byte alignment when a vectorized Tensor Core kernel is chosen.
@@ -590,7 +591,7 @@ void CublasBatchedMatmulOp::jit_run() {
                     b_mat, get_dtype(b->dtype()), ldb,
                     a_mat, get_dtype(a->dtype()), lda,
                     beta_p, c_mat, get_dtype(c->dtype()), ldc,
-                    computeType, algo));
+                    mode.compute, mode.algo));
             }
             return;
         }
@@ -613,7 +614,7 @@ void CublasBatchedMatmulOp::jit_run() {
             reinterpret_cast<const void* const*>(b_ptrs), get_dtype(b->dtype()), ldb,
             reinterpret_cast<const void* const*>(a_ptrs), get_dtype(a->dtype()), lda,
             beta_p, reinterpret_cast<void**>(c_ptrs), get_dtype(c->dtype()), ldc,
-            static_cast<int>(batch_size), computeType, algo));
+            static_cast<int>(batch_size), mode.compute, mode.algo));
         return;
     }
 #endif
@@ -641,18 +642,19 @@ void CublasBatchedMatmulOp::jit_run() {
             | (static_cast<uint64_t>(stride_b) * elem)
             | (static_cast<uint64_t>(stride_c) * elem);
         if ((ptr_bits & 15u) != 0 || (stride_bytes & 15u) != 0) {
-            computeType = CUBLAS_COMPUTE_32F;
-            algo = CUBLAS_GEMM_DEFAULT;
+            mode.compute = CUBLAS_COMPUTE_32F;
+            mode.algo = CUBLAS_GEMM_DEFAULT;
         }
     }
 #endif
+    log_batched_gemm_mode(mode);
     checkCudaErrors(cublasGemmStridedBatchedEx(handle_,
         CUBLAS_OP_@PhysTransB, CUBLAS_OP_@PhysTransA,
         static_cast<int>(k), static_cast<int>(n), static_cast<int>(m), alpha_p,
         b->ptr<T>(), get_dtype(b->dtype()), ldb, stride_b,
         a->ptr<T>(), get_dtype(a->dtype()), lda, stride_a, beta_p,
         c->ptr<T>(), get_dtype(c->dtype()), static_cast<int>(k), stride_c,
-        static_cast<int>(batch_size), computeType, algo));
+        static_cast<int>(batch_size), mode.compute, mode.algo));
 }
 #endif
 #endif // JIT

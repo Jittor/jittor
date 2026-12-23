@@ -10,6 +10,22 @@ and undo the layout for the next convolution too.
 import jittor as jt
 
 
+def physical_row_order(x):
+    """A dense permutation of the row axes, plus its inverse, if one exists."""
+    strides = tuple(x._storage_strides())
+    last = len(strides) - 1
+    if last < 2 or strides[last] != 1 or any(s <= 0 for s in strides):
+        return None
+    axes = tuple(sorted(range(last), key=strides.__getitem__, reverse=True)) + (last,)
+    if axes == tuple(range(last + 1)):
+        return None
+    matrix = x._storage_permute(jt.NanoVector(axes))
+    if not matrix._storage_is_contiguous():
+        return None
+    inverse = jt.NanoVector(tuple(axes.index(axis) for axis in range(last + 1)))
+    return matrix, inverse
+
+
 def channels_last_source(x):
     """The dense NHWC tensor `x` is an NCHW view of, or None."""
     if len(x.shape) != 4 or x._storage_is_contiguous() or x._storage_offset():
@@ -110,9 +126,14 @@ def _packed_slice_source(contig, bases):
     if (not isinstance(src, jt.Var) or src._storage_is_contiguous()
             or src.ndim != 3 or tuple(src.shape) != tuple(contig.shape)):
         return None
-    base = src._view_base_object()
+    base = src._storage_view_base_object()
     if base is None and src.is_finished and _dtype_name(src.dtype) == contig_dtype:
-        base = _materialized_packed_base(src, contig_dtype, bases)
+        # A standalone request borrows an existing owner. A Q/K/V group can
+        # instead bind all slices to one verified root in its local cache.
+        if bases is None:
+            base = src._materialized_storage_base()
+        else:
+            base = _materialized_packed_base(src, contig_dtype, bases)
     if base is None and not src.is_finished and src._producer_name() in ("getitem", "slice"):
         s_inputs = src._inputs()
         if s_inputs:
@@ -135,9 +156,16 @@ def _packed_slice_source(contig, bases):
     return base, start, stop
 
 
-def _shared_packed_4d_view(base, view_shape):
+def _shared_packed_4d_view(base, view_shape, ready_views):
     """Return a shared contiguous 4-D view of ``base`` so Q/K/V share one root ``var_ptr``."""
-    cache = base.__dict__.setdefault("_jt_packed_4d_views", {})
+    # A ready user tensor may outlive this call and change storage. Keep
+    # aliases of it local to the current Q/K/V group.
+    if base.is_finished:
+        if ready_views is None:
+            return base.reshape(view_shape)
+        cache = ready_views
+    else:
+        cache = base.__dict__.setdefault("_jt_packed_4d_views", {})
     key = (base.id, view_shape)
     reshaped = cache.get(key)
     if reshaped is None:
@@ -218,14 +246,14 @@ def _peel_slice_view_with_meta(tensor, bases=None):
     blk0 = (start + sub_off) // dh
     c0, c1 = int(contig.shape[0]), int(contig.shape[1])
     if axes == (0, 2, 1, 3) and c0 == b and c1 == length:
-        reshaped = _shared_packed_4d_view(base, (b, length, total // dh, dh))
+        reshaped = _shared_packed_4d_view(base, (b, length, total // dh, dh), bases)
         view = reshaped[:, :, blk0 : blk0 + h, :]
         out = view._storage_permute((0, 2, 1, 3))
         out._set_transpose_view_of(view, (0, 2, 1, 3))
         out.__dict__["_jt_view_root_keepalive"] = (base, reshaped, view)
         return out, base, total
     if axes == (1, 2, 0, 3) and c0 == length and c1 == b:
-        reshaped = _shared_packed_4d_view(base, (length, b, total // dh, dh))
+        reshaped = _shared_packed_4d_view(base, (length, b, total // dh, dh), bases)
         view = reshaped[:, :, blk0 : blk0 + h, :]
         out = view._storage_permute((1, 2, 0, 3))
         out._set_transpose_view_of(view, (1, 2, 0, 3))

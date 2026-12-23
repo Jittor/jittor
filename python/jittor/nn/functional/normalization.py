@@ -10,7 +10,7 @@ from ... import _arg_policy
 from ._amp import prefers_half as _amp_prefers_half
 from ..backends import hooks as _backend_hooks
 from jittor._runtime.dispatch import dispatch_context, select_kernel as _select_kernel
-from jittor._runtime.amp_context import torch_autocast_active as _torch_autocast_active
+from jittor._runtime.amp_context import torch_autocast_active_for
 from jittor.backends.cuda.kernels.nn.batch_norm_training_cuda import (
     _batch_norm_cuda,
     _batch_norm_cuda_statistics,
@@ -177,7 +177,7 @@ def _batch_norm_train(x, dims, weight, bias, eps, sync=False, process_group=None
             if fast is not None:
                 return fast
     input_dtype = _jittor_dtype_name(x.dtype)
-    if (_amp_prefers_half() and _torch_autocast_active()
+    if (_amp_prefers_half() and torch_autocast_active_for(x)
             and input_dtype in ("float32", "float16", "bfloat16")):
         # BatchNorm's statistics and affine use FP32 opmath. Torch preserves
         # the activation dtype at the output, even inside autocast.
@@ -629,19 +629,13 @@ def layer_norm(
     input_dtype = _jittor_dtype_name(x.dtype)
     if (_amp_prefers_half()
             and (input_dtype in ("float16", "bfloat16")
-                 or (input_dtype == "float32" and _torch_autocast_active()))):
-        # Widen the whole body, not just the input: every float op built while
-        # the register is set is lowered again, so an fp32-spelled intermediate
-        # does not survive. ATen keeps layer_norm on its float32 autocast list
-        # -- the inputs are cast, the op runs in float32, and the result stays
-        # float32 for the next op to cast -- so a Torch autocast region must
-        # not narrow it back here. Narrowing added one rounding in the middle
-        # of a network: CPU bf16 autocast training ended 29.3% from its
-        # float32 loss, above the 25% gate, and keeping the float32 result
-        # brings it inside (KI-COMPAT-020). Native AMP is a different policy:
-        # it describes itself only through the register, whose inferred result
-        # dtype for a half input is half, so that path keeps the narrowing.
+                 or (input_dtype == "float32" and torch_autocast_active_for(x)))):
+        # CPU autocast preserves storage dtype. Accelerator autocast keeps
+        # the widened result while native AMP restores its input dtype.
+        autocast = torch_autocast_active_for(x)
         with jt.flag_scope(amp_reg=jt.amp_flags.disabled):
+            if autocast and dispatch_context(x).backend == "cpu":
+                return layer_norm(x, normalized_shape, weight, bias, eps, elementwise_affine)
             wide = None
             if (_output_requires_grad(x, weight, bias) and len(normalized_shape) == 1
                     and isinstance(weight, jt.Var) and isinstance(bias, jt.Var)):
@@ -651,7 +645,7 @@ def layer_norm(
             if wide is None:
                 wide = layer_norm(x.float32(), normalized_shape, weight, bias,
                                   eps, elementwise_affine)
-        if _torch_autocast_active():
+        if autocast:
             return wide
         return wide.cast(_jittor_dtype_name(x.dtype))
     # The two relays are mutually exclusive by construction: the training one

@@ -106,6 +106,7 @@ constexpr int ns_max_len = 16;
     \
     m(uniform) \
     m(normal) \
+    m(expm1) \
 
 struct NanoString;
 #define DECLEAR_NS(T) EXTERN_LIB NanoString ns_##T;

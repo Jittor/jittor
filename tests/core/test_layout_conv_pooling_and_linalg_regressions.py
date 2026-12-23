@@ -91,6 +91,23 @@ def test_singular_det_backward_multiple_zeros_no_nan(device):
         np.testing.assert_allclose(g, np.zeros((4, 4), dtype=np.float32), atol=1e-6)
 
 
+@pytest.mark.parametrize("python_guard", [False, True])
+def test_first_replay_snapshot_survives_parameter_discovery(monkeypatch, python_guard):
+    from jittor._runtime import module_replay
+
+    if python_guard:
+        monkeypatch.setattr(module_replay, "_NATIVE_MODULE_STATE_VALID", None)
+    block = jt.nn.Sequential(jt.nn.Linear(3, 2), jt.nn.ReLU())
+    block.eval()
+    state = _ModuleState(block)
+    assert state.valid()
+    list(block.parameters())
+    list(block.named_buffers())
+    assert state.valid()
+    block[0].weight = jt.ones((2, 3))
+    assert not state.valid()
+
+
 def test_module_replay_state_guards_nested_dict_mutation():
     class _CfgMod(jt.Module):
         def __init__(self):

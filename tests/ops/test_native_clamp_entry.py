@@ -103,8 +103,31 @@ class _Clamp:
                 np.testing.assert_array_equal(got.numpy(), want.numpy())
         b = jt.array(np.array([True, False]))
         np.testing.assert_array_equal(b.clamp(0, 1).numpy(), jt.array(np.array([True, False])).clamp(0, 1).numpy())
-        empty = jt.zeros((0,), "float32")
+        empty = jt.zeros((0,), "float32").stop_grad()
         self.assertIs(empty.clamp(0, 1), empty)
+
+    def test_empty_clamp_preserves_gradients_and_broadcasts_bounds(self):
+        empty = jt.zeros((0,), "float32").start_grad()
+        out = empty.clamp(0, 1)
+        self.assertIsNot(out, empty)
+        self.assertEqual(tuple(out.shape), (0,))
+        self.assertEqual(out.dtype, empty.dtype)
+        with jt.flag_scope(missing_grad_error=1):
+            grad = jt.grad(out.sum(), empty)
+        self.assertEqual(tuple(grad.shape), (0,))
+        self.assertEqual(grad.dtype, empty.dtype)
+        self.assertEqual(grad.numpy().size, 0)
+
+        lower = jt.ones((3, 1), "float64").start_grad()
+        out = empty.clamp(lower, None)
+        self.assertEqual(tuple(out.shape), (3, 0))
+        self.assertEqual(str(out.dtype), "float64")
+        with jt.flag_scope(missing_grad_error=1):
+            dx, dlower = jt.grad(out.sum(), [empty, lower])
+        self.assertEqual(tuple(dx.shape), (0,))
+        np.testing.assert_array_equal(dlower.numpy(), np.zeros((3, 1)))
+        with self.assertRaisesRegex(RuntimeError, "not broadcastable"):
+            empty.clamp(jt.ones((2,)), None)
 
     def test_a_registered_kernel_is_still_dispatched(self):
         calls = []
@@ -113,10 +136,14 @@ class _Clamp:
             calls.append((lo, hi))
             return x
 
+        x = jt.array(_data("float32"))
+        empty = jt.zeros((0,), "float32").start_grad()
+        self.assertIsNot(x.clamp(0, 1), x)
         with dispatch.override_kernel("clamp", "cpu" if not self.use_cuda else "cuda", kernel):
-            x = jt.array(_data("float32"))
             self.assertIs(x.clamp(0, 1), x)
-        self.assertEqual(calls, [(0, 1)])
+            self.assertIs(empty.clamp(-1, 2), empty)
+        self.assertEqual(calls, [(0, 1), (-1, 2)])
+        self.assertIsNot(x.clamp(0, 1), x)
 
 
 class TestNativeClampCPU(_Clamp, unittest.TestCase):

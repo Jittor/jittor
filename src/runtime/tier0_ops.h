@@ -68,6 +68,7 @@ enum class T0UnaryOp : uint8_t {
     Sigmoid,
     Erf,
     Erfinv,
+    Expm1,
     Invalid = 255,
 };
 

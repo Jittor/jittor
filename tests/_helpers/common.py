@@ -106,6 +106,17 @@ def use_cuda_for(device):
     return 0 if device == "cpu" else 1
 
 
+def fp32_reference(fn):
+    """Compare to full-precision oracles without changing model defaults.
+
+    cuDNN may round float32 inputs to TF32 by default. Neither the CPU
+    counterpart nor the independent NumPy reference does that rounding.
+    """
+    if not HAS_CUDA:
+        return fn
+    return jt.runtime.scope(float32_cudnn_precision="highest")(fn)
+
+
 def device_flags_for(device):
     """The complete ``jt.flag_scope`` keyword set that puts jittor on ``device``.
 

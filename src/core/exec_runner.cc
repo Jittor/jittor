@@ -2380,6 +2380,7 @@ static inline int fast_unary_op_id(NanoString ns) {
     if (ns == ns_exp) return (int)FastUnaryOp::Exp;
     if (ns == ns_log) return (int)FastUnaryOp::Log;
     if (ns == ns_log1p) return (int)FastUnaryOp::Log1p;
+    if (ns == ns_expm1) return (int)FastUnaryOp::Expm1;
     if (ns == ns_sqrt) return (int)FastUnaryOp::Sqrt;
     if (ns == ns_abs) return (int)FastUnaryOp::Abs;
     if (ns == ns_negative) return (int)FastUnaryOp::Neg;

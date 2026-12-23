@@ -3,8 +3,8 @@
 The amp register is shared: ``torch.autocast`` and native
 ``auto_mixed_precision_level`` both describe themselves by setting
 ``jt.flags.amp_reg``.  Operators that ATen keeps on its float32 autocast list
-need the distinction -- ``layer_norm`` returns float32 inside an autocast
-region, while native AMP keeps the half input's public dtype.  The Torch
+need the distinction. For example, ``layer_norm`` widens under CUDA autocast
+and preserves the input dtype on CPU and in native AMP.  The Torch
 frontend records its region here, per thread, and native code reads it.
 """
 

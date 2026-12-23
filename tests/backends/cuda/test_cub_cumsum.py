@@ -162,6 +162,23 @@ class TestCubToolchain(unittest.TestCase):
     def test_non_last_axis_scan_and_gradient(self):
         self._check((5, 6, 7), 1, "float32")
 
+    def test_negative_axes_use_the_same_scan_geometry(self):
+        self._check((5, 6, 7), -2, "float32")
+        self._check((5, 6, 7), -1, "float32")
+        self._check((5, 6), -2, "float64")
+
+    @jt.flag_scope(use_cuda=1)
+    def test_default_scalar_empty_and_invalid_axes(self):
+        values = np.arange(35, dtype=np.float32).reshape(5, 7)
+        x = jt.array(values)
+        with forbid_backend_fallbacks():
+            np.testing.assert_array_equal(jt.cub_cumsum(x).numpy(), np.cumsum(values, axis=-1))
+            self.assertEqual(jt.cub_cumsum(jt.array(3.0)).item(), 3.0)
+            self.assertEqual(tuple(jt.cub_cumsum(jt.empty((0, 7)), 0).shape), (0, 7))
+            for dim in (-3, 2):
+                with self.assertRaisesRegex(IndexError, "out of range"):
+                    jt.cub_cumsum(x, dim)
+
     @jt.flag_scope(use_cuda=1)
     def test_wide_rows_scan_and_gradient_do_not_cross_row_boundaries(self):
         rng = np.random.default_rng(270)

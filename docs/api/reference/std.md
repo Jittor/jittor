@@ -12,12 +12,12 @@
 |---|---|---|---|
 | `x` | jt.Var | 必填 | 输入观测值，推荐使用浮点张量。复数输入使用偏差模长的平方。 |
 | `dim` | int 或 None | `None` | 默认合并所有元素。指定一个轴时沿该轴计算，可用负轴号。 |
-| `keepdim` | bool | `False` | 指定轴时，设为 `True` 以保留长度为 1 的归约轴。 |
+| `keepdim` | bool | `False` | 设为 `True` 时，每个归约轴都保留，长度为 1。 |
 | `keepdims` | bool 或 None | `None` | 非 `None` 时覆盖 `keepdim`。 |
 
 ## 计算与返回值
 
-返回 `jt.Var`。对均值为 `m` 的一组实数，结果为 `sqrt(sum((x - m) ** 2) / (N - 1))`。输入形状为 `(B, T, D)` 时，沿 `dim=1` 得到 `(B, D)`，保留轴后得到 `(B, 1, D)`。当前 `dim=None` 分支直接返回全局标量，即使设置保留维度也不会补回长度为 1 的轴。
+返回 `jt.Var`。对均值为 `m` 的一组实数，结果为 `sqrt(sum((x - m) ** 2) / (N - 1))`。输入形状为 `(B, T, D)` 时，沿 `dim=1` 得到 `(B, D)`，保留轴后得到 `(B, 1, D)`。当 `dim=None` 时，默认返回形状为 `()` 的标量。对这个三维输入，设置 `keepdim=True` 会保留全部三个轴，输出形状为 `(1, 1, 1)`。
 
 ## 修正项和梯度
 
@@ -40,4 +40,5 @@ assert s.sync().location() == "cpu" and list(s.shape) == [2, 1]
 assert s.tolist() == [[2.], [0.]]
 assert dx.tolist() == [[-0.5, 0., 0.5], [0., 0., 0.]]
 assert jt.var(x, dim=1, correction=1).tolist() == [4., 0.]
+assert tuple(jt.std(x, keepdims=True).shape) == (1, 1)
 ```

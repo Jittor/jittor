@@ -113,7 +113,7 @@ Var* rotary_table(Var* table, Var* shape_owner, NanoString dtype) {
         !pending_rotary_producer(table, op_ids::broadcast_to(), arity) ||
         (arity == 2 && expand->input(1) != shape_owner) ||
         table->shape != shape_owner->shape) return nullptr;
-    Var* source = expand->x;
+    auto* source = expand->x;
     auto shape = shape_owner->shape;
     auto source_shape = source->shape;
     if (source->dtype() != dtype || !source->is_contiguous() || source->storage_offset_bytes ||
@@ -162,28 +162,27 @@ VarPtr try_rocm_rotary_mix(Var* lhs, Var* rhs) {
     if (!second || second->ns != ns_multiply) return nullptr;
     auto* rotated = second->input(0);
 
-    Var* input = nullptr;
-    Var* cosine_bcast = nullptr;
-    if (lhs->is_contiguous()) {
-        auto* first = pending_rotary_producer(lhs, op_ids::binary(), 2);
-        if (!first || first->ns != ns_multiply) return nullptr;
-        input = first->input(0);
-        cosine_bcast = first->input(1);
-    } else if (is_interleaved_4d(lhs)) {
-        // Layout propagation rewrites `x * cosine` on a token-major [B,H,L,D]
-        // view into `transpose(mul(transpose(x), transpose(bcast(cos))))`.
+    auto* product = lhs;
+    const bool transposed = !lhs->is_contiguous();
+    if (transposed) {
+        // Layout propagation rewrites multiplication on a token-major
+        // [B,H,L,D] view into a transpose around the product.
+        if (!is_interleaved_4d(lhs)) return nullptr;
         auto* lhs_tr = pending_rotary_producer(lhs, op_ids::transpose(), 1);
         if (!lhs_tr || !lhs_tr->is_storage_view()) return nullptr;
-        auto* first = pending_rotary_producer(lhs_tr->input(0), op_ids::binary(), 2);
-        if (!first || first->ns != ns_multiply) return nullptr;
-        auto* in_tr = pending_rotary_producer(first->input(0), op_ids::transpose(), 1);
+        product = lhs_tr->input(0);
+    }
+    auto* first = pending_rotary_producer(product, op_ids::binary(), 2);
+    if (!first || first->ns != ns_multiply) return nullptr;
+    auto* input = first->input(0);
+    auto* cosine_bcast = first->input(1);
+    if (transposed) {
+        auto* in_tr = pending_rotary_producer(input, op_ids::transpose(), 1);
         if (!in_tr || !in_tr->is_storage_view()) return nullptr;
-        auto* cos_tr = pending_rotary_producer(first->input(1), op_ids::transpose(), 1);
+        auto* cos_tr = pending_rotary_producer(cosine_bcast, op_ids::transpose(), 1);
         if (!cos_tr || !cos_tr->is_storage_view()) return nullptr;
         input = in_tr->input(0);
         cosine_bcast = cos_tr->input(0);
-    } else {
-        return nullptr;
     }
     // A common projected-head view is logically B,H,L,D over dense B,L,H,D
     // storage. Use its ordinary contiguous owner before the same paired
@@ -198,7 +197,7 @@ VarPtr try_rocm_rotary_mix(Var* lhs, Var* rhs) {
         // the native frontend's storage-view clone), with no control edges on
         // that view chain. Other strided views keep their existing owner.
         static const auto clone_id = get_op_id("clone");
-        Var* view = input;
+        auto* view = input;
         if (auto* clone = pending_rotary_producer(view, clone_id, 1)) {
             if (!clone->is_storage_view() || clone->input(0)->shape != shape ||
                 clone->input(0)->dtype() != dtype) return nullptr;

@@ -13,6 +13,12 @@ namespace jittor {
 // head dimension is dense, requires no JIT compilation, and captures cleanly
 // inside CUDA Graphs.
 struct SdpaDecodeOp : Op {
+    // The precompiled decoder has no CPU or non-CUDA implementation.
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    static constexpr uint32 backend_mask = OpBackendAccelerator;
+#else
+    static constexpr uint32 backend_mask = 0;
+#endif
     static constexpr bool accepts_storage_strides = true;
     Var* q;
     Var* k;

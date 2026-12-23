@@ -33,6 +33,7 @@ import unittest
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 import jittor as jt
 
@@ -126,6 +127,44 @@ class TestTheRewrittenLiteralsAreTheSameNumbers(unittest.TestCase):
     def test_array_and_random_used_sixteen_one_and_two(self):
         f = jt.amp_flags
         self.assertEqual((f.array_prefer, f.prefer32, f.prefer16), (16, 1, 2))
+
+    def test_gamma_draw_restores_the_callers_precision_policy(self):
+        with jt.flag_scope(use_cuda=0):
+            self._check_gamma_policy("cpu")
+
+    @pytest.mark.cuda
+    def test_cuda_gamma_draw_restores_the_callers_precision_policy(self):
+        from _helpers.capability import require_accelerator
+
+        require_accelerator("cuda")
+        with jt.flag_scope(use_cuda=1):
+            self._check_gamma_policy("device")
+
+    def _check_gamma_policy(self, location):
+        from unittest.mock import patch
+        from jittor.contrib.math_util.gamma import sample_gamma
+
+        alpha = jt.array([1.5, 2.0])
+        previous = jt.flags.amp_reg
+        policy = jt.amp_flags.keep_reduce
+        with jt.flag_scope(amp_reg=policy):
+            draw = sample_gamma(alpha, (2,), dtype="float32")
+            self.assertEqual(jt.flags.amp_reg, policy)
+            self.assertEqual(str(draw.dtype), "float32")
+            self.assertEqual(draw.device_id, alpha.device_id)
+            draw.sync()
+            self.assertEqual(draw.location(), location)
+            self.assertTrue(np.isfinite(draw.numpy()).all())
+
+            def reject_seed(*args, **kwargs):
+                self.assertEqual(jt.flags.amp_reg, jt.amp_flags.disabled)
+                raise RuntimeError("seed error")
+
+            with patch.object(jt, "random", reject_seed):
+                with self.assertRaisesRegex(RuntimeError, "seed error"):
+                    sample_gamma(alpha, (2,))
+            self.assertEqual(jt.flags.amp_reg, policy)
+        self.assertEqual(jt.flags.amp_reg, previous)
 
     def test_no_bare_amp_reg_integer_is_left_in_the_python_tree(self):
         """``amp_reg`` must never meet a numeric literal in Python again.

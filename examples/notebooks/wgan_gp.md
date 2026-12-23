@@ -33,8 +33,8 @@ WGAN 换掉了这把尺子：让判别器（改叫 **critic**）输出一个**�
 * 用 `jt.grad` 把梯度惩罚（gradient penalty）写出来，并指出一个**会把惩罚项悄悄变成
   常数**的写法陷阱；
 * 跑通 WGAN-GP，并看到 `|∇|` 被拉到 1 附近——约束真的在起作用；
-* 用一次只改 critic 学习率的对照实验，看到 **W 的符号**能正确区分「学到了」和「没学到」；
-* 顺带看到「识别率高但模式不均衡」这种单个数字掩盖不了的情况。
+* 只改变 critic 的学习率，对照 **W 的符号**、识别数和各模式计数；
+* 看看单个识别率会掩盖怎样的模式偏差。
 
 > 这一篇和 `dcgan.md` 用同一套网络、同一份数据，只换损失。整篇在 CPU 上约五分钟。
 > 卷积算子的即时编译占其中一大部分（原因见 [JIT、算子融合与异步执行](jit_and_async.md) 第 5 节）。
@@ -338,8 +338,17 @@ def train(steps=STEPS, c_lr=2e-3, g_lr=2e-2, n_critic=N_CRITIC, lam=LAMBDA, seed
 
 ## 7. 基线：W 转正，`|∇|` 被按在 1 上
 
+两次训练都从相同的种子开始。多轮对抗训练会放大舍入误差。为了让对照便于复现，
+在 GCC 或 Clang 的 CPU 上，下面两组训练都让 JIT 内核中的乘法和加法分别舍入。
+用作用域将这个设置限制在训练期间。
+
 ```{code-cell} ipython3
-generator, critic, baseline, baseline_seconds = train()
+options = {}
+if not jt.flags.use_cuda and jt.config.cc_type in ("g++", "clang"):
+    options["FLAGS: -ffp-contract=off "] = 1
+
+with jt.runtime.scope(compile_options=options):
+    generator, critic, baseline, baseline_seconds = train()
 print("基线用时 %.0f s" % baseline_seconds)
 print()
 print("步数    W估计     识别      中位距离   平均|∇|   各模式的样本数")
@@ -348,16 +357,16 @@ for step, w_est, grad_mean, hit, median, mode_counts in baseline:
           % (step, w_est, hit, median, grad_mean, mode_counts))
 ```
 
-这一格要等一两分钟（卷积算子的即时编译都在这里）。三列一起看：
+这一格包含卷积算子的即时编译。下面列出一次 CPU 训练的读数，处理器和编译器不同，
+具体数值可能有变化。
 
-* **`|∇|` 从 0.14 爬到 1.06 后就稳住了**——第 4 节看到的那个弹簧在工作；
-* **W 估计从 −0.06 一路转正，稳定在 +1 到 +2.6**；critic 学会了把真假分开；
-* **中位距离从 0.695 降到 0.253**，识别数从 0 涨到 75/128。
+* 平均梯度模长从 0.14 升到 1 附近，最后一项为 1.05。
+* W 估计从 −0.063 开始，第 25 步转正，第 50 步又降到 −0.794，最后达到 +1.936。
+* 中位距离从 0.695 降到 0.270，识别数从 0 涨到 71/128。
 
-还有一处值得单独看：**最后三行的四个模式都在，但计数并不均匀**
-（`{0: 27, 1: 30, 2: 6, 3: 12}`）。第 2 行更极端——66/128 里有 60 张全是模板 1。
-如果只报「识别 66/128」这一个数字，你完全看不出它当时几乎只会画竖条。
-**这就是为什么要连着计数一起看。**
+第 50 步虽然识别了 94 张，其中 88 张都属于模板 1。到了最后一行，识别数较低，
+却覆盖了全部四种模板（`{0: 19, 1: 36, 2: 7, 3: 9}`）。每次记录时都要把**总数和
+各模式计数**放在一起看。
 
 ## 8. 生成结果检验
 
@@ -407,7 +416,8 @@ axes[1, 0].set_ylabel("生成", fontsize=9)
 生成器的学习率、步数、种子都不动。
 
 ```{code-cell} ipython3
-weak_generator, weak_critic, weak_history, weak_seconds = train(c_lr=2e-4)
+with jt.runtime.scope(compile_options=options):
+    weak_generator, weak_critic, weak_history, weak_seconds = train(c_lr=2e-4)
 print("对照用时 %.0f s" % weak_seconds)
 print()
 print("步数    W估计     识别      中位距离   平均|∇|   各模式的样本数")
@@ -429,14 +439,11 @@ assert weak_w < 0, "对照组的 W 估计没有落到负值，这次对照没成
 assert weak_recognised < recognised, "对照组反而更好，说明对照变量没起作用"
 ```
 
-两列读数的差别不在大小，而在**符号**：
+这次独立采样中，基线的 W 为 **+1.936**，识别了 86/128，四种模式都有样本。对照组
+在所有记录点的 W 都为负，最后为 **−0.221**，识别了 0/128。
 
-* 基线的 W 从第 25 步起一直是**正的**（+1 到 +2.6）；
-* 对照组的 W **整场都是负的**（−0.13 → −2.04 → −0.76），识别始终是 0。
-
-W 是负的意味着 `critic(假) > critic(真)`——critic 不但没学会区分，还把顺序搞反了。
-这时候它的数字**不含任何关于生成质量的信息**，所以「W 是负的」这条读数的用处是：
-**它先告诉你这把尺子现在不可信，而不是给你一个错误的小数。**
+W 为负表示这一批里 `critic(假) > critic(真)`。基线中途也出现过负值，
+所以要结合后续读数、生成结果和模式覆盖来判断训练是否有效。
 
 还有一个容易忽略的细节：对照组的 `|∇|` 最后还是爬到了 0.96。也就是说
 **惩罚项是可以被满足的，但它不保证 critic 有用**——一个几乎不学习的 critic 也能把

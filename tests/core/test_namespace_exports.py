@@ -175,6 +175,22 @@ class TestRootExportsAreDeclared(unittest.TestCase):
                             if not name.startswith("_"))
         self.assertEqual(declared, set(jt.__all__))
 
+    def test_compiler_stub_signatures_follow_the_runtime(self):
+        import inspect
+
+        tree = ast.parse(ROOT_STUB.read_text(encoding="utf-8"))
+        for name in ("compile_code", "compile_cuda_kernel"):
+            node, = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == name]
+            signature = inspect.signature(getattr(jt, name))
+            params = list(signature.parameters.values())
+            self.assertEqual([p.name for p in params if p.kind == p.POSITIONAL_OR_KEYWORD],
+                             [arg.arg for arg in node.args.args])
+            self.assertEqual([p.name for p in params if p.kind == p.KEYWORD_ONLY],
+                             [arg.arg for arg in node.args.kwonlyargs])
+            self.assertEqual(sum(p.default is not p.empty for p in params),
+                             len(node.args.defaults) + sum(v is not None for v in node.args.kw_defaults))
+            self.assertIsNotNone(node.returns)
+
     def test_every_relative_module_the_stub_imports_from_is_importable(self):
         """The stub's module *paths*, not just the names it pulls out of them.
 

@@ -20,8 +20,9 @@ def test_separable_bicubic_preserves_fp32_order(shape, size, align_corners):
         source = jt.array(data)
         source.sync()
         params = (source, size, "bicubic", align_corners)
-        assert select_kernel("nn.resize", *params, False) is not None
+        # The public entry point lazily registers the CUDA kernels.
         actual = jt.nn.resize(*params)
+        assert select_kernel("nn.resize", *params, False) is not None
         assert actual._producer_op() == "code"
         actual.sync()
         assert actual.location() == "device" and not actual.requires_grad
@@ -35,6 +36,9 @@ def test_bicubic_declines_training_and_strided_input():
     require_accelerator("cuda")
     with jt.flag_scope(use_cuda=1, transpose_storage_view=1, backend_fallback="error"):
         source = jt.ones((1, 32, 5, 7)).start_grad()
+        with jt.no_grad():
+            jt.nn.resize(source, (64, 64), "bicubic", False)
+            assert select_kernel("nn.resize", source, (64, 64), "bicubic", False, False) is not None
         assert select_kernel("nn.resize", source, (64, 64), "bicubic", False, False) is None
         with jt.no_grad():
             view = source.transpose(2, 3)

@@ -450,7 +450,8 @@ def _generated_sources(repo):
     declarations('src/utils/jit_utils.cc', r'add_error_class\(m, "(Jittor\w*Error)"', ['jittor'])
     declarations('python/jittor/linalg/results.py', r'^(SVD|INVEX) = ', ['jittor.linalg', 'torch.linalg'])
     declarations('compat/torch/types.py', r'^(SymInt|SymBool|SymFloat) = ', ['torch'])
-    declarations('compat/torch/frontend.py', r'return _TensorMeta\("(Tensor)"', ['torch'])
+    declarations('python/jittor/nn/functional/activation.py', r'^def (silu)\(', ['torch.nn.functional'])
+    declarations('compat/torch/frontend.py', r'(?:return |tensor_type = )_TensorMeta\("(Tensor)"', ['torch'])
     declarations('compat/torch/installers/distributed.py',
                  r'dist\.(GroupMember|group) = type\(', ['torch.distributed'])
     declarations('src/runtime/init.h', r'@pyjt\(set_seed, (seed)\)', ['jittor'])

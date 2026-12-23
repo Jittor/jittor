@@ -36,8 +36,11 @@ FastSiluOp::FastSiluOp(Var* x) : x(x), y(nullptr), out(nullptr) {
     set_flag(OpFlags::_cpu, 0);
     set_flag(OpFlags::_manual_set_vnbb);
     out = create_output(nullptr, x->dtype());
-    bool grad_off = runtime_flag_no_grad() || x->is_stop_grad() || x->flag(VarFlags::_requires_grad_disabled);
-    if (!grad_off) {
+    // Match the ready-input path for frozen tensors. A temporarily disabled
+    // leaf still follows the edge snapshot rules in Op::init.
+    if (x->is_stop_grad()) {
+        out->set_stop_grad();
+    } else if (!runtime_flag_no_grad() && !x->flag(VarFlags::_requires_grad_disabled)) {
         x->set_flag(VarFlags::_needed_by_backward);
     }
 }
@@ -61,7 +64,9 @@ FastSiluOp::FastSiluOp(Var* x, Var* y) : x(x), y(y), out(nullptr) {
     auto grad_off = [](const Var* v) {
         return v->is_stop_grad() || v->flag(VarFlags::_requires_grad_disabled);
     };
-    if (!runtime_flag_no_grad() && !(grad_off(x) && grad_off(y))) {
+    if (x->is_stop_grad() && y->is_stop_grad()) {
+        out->set_stop_grad();
+    } else if (!runtime_flag_no_grad() && !(grad_off(x) && grad_off(y))) {
         x->set_flag(VarFlags::_needed_by_backward);
         if (!grad_off(x)) {
             y->set_flag(VarFlags::_needed_by_backward);

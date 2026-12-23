@@ -19,6 +19,55 @@ def _devices():
 
 
 @pytest.mark.parametrize("device", _devices())
+@pytest.mark.parametrize("ready", (False, True))
+@pytest.mark.parametrize("amp", (jt.amp_flags.disabled, jt.amp_flags.keep_reduce))
+def test_packed_projection_storage_and_precision_are_independent(device, ready, amp):
+    values = np.arange(2 * 5 * 24, dtype=np.float32).reshape(2, 5, 24)
+    with torch.no_grad(), jt.flag_scope(amp_reg=amp, auto_flush_ops=0):
+        base = torch.tensor(values, device=device)
+        if ready:
+            base.sync()
+        parts = [base[..., i:i+8].contiguous().reshape(2, 5, 2, 4).transpose(1, 2)
+                 for i in range(0, 24, 8)]
+        peeled = peel_attention_qkv_views(*parts, None)[:3]
+        for i, (result, original) in enumerate(zip(peeled, parts)):
+            assert result is not original
+            assert tuple(result._storage_strides()) == (120, 4, 24, 1)
+            assert result._storage_offset() == 8 * i
+            assert result.device_id == base.device_id
+            assert result._saved_storage_version()[1:] == base._saved_storage_version()[1:]
+            assert not original.is_finished
+        if ready:
+            assert "_jt_packed_4d_views" not in vars(base)
+        for result, original in zip(peeled, parts):
+            np.testing.assert_array_equal(result.cpu().numpy(), original.cpu().numpy())
+
+
+@pytest.mark.parametrize("device", _devices())
+def test_materialized_projection_declines_after_owner_release(device):
+    import gc
+
+    with torch.no_grad(), jt.flag_scope(auto_flush_ops=0):
+        data = np.arange(2 * 5 * 24, dtype=np.float32).reshape(2, 5, 24)
+        base = torch.tensor(data, device=device)
+        # Reading a graph input may temporarily own the Var's holder pointer.
+        temp = base * 2
+        temp._inputs()
+        del temp
+        base.sync()
+        packed = base[..., 8:16].contiguous()
+        source = packed._input(0)
+        assert source._materialized_storage_base() is base
+        projection = packed.reshape(2, 5, 2, 4).transpose(1, 2)
+        del base
+        gc.collect()
+        assert source._materialized_storage_base() is None
+        assert peel_pending_contiguous_slice_view(projection) is projection
+        np.testing.assert_array_equal(
+            projection.cpu().numpy(), data[..., 8:16].reshape(2, 5, 2, 4).transpose(0, 2, 1, 3))
+
+
+@pytest.mark.parametrize("device", _devices())
 def test_peel_pending_contiguous_slice_view_qkv_and_kv_subslice(device):
     rng = np.random.default_rng(101)
     with torch.no_grad():

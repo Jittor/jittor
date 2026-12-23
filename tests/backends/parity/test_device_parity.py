@@ -31,7 +31,7 @@ import jittor as jt
 
 from _helpers.common import (
     JittorTestCase, to_numpy, net_scaled_max_err, per_element_max_rel_err,
-    HAS_CUDA, HAS_ACL,
+    HAS_CUDA, HAS_ACL, fp32_reference,
 )
 from _helpers import reference_cache
 from opinfo.database import op_db
@@ -126,6 +126,7 @@ def _cotangent(shape, index):
         dtype="float32")
 
 
+@fp32_reference
 def _run(op, sample, use_cuda):
     """Run op forward+backward on one device from the sample's materialized numpy.
 

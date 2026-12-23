@@ -54,6 +54,7 @@ import platform
 import jittor as jt
 
 from jittor._runtime.backend_libraries import LIBRARY_NAMES, get_library
+from backends.parity import cuda_fast_contracts
 
 
 #: A cell that ran and agreed with the oracle.
@@ -282,6 +283,65 @@ def _probe_reinterpret_view(jt_):
     return jt_.array(_fixed((4, 6))).view(3, 8).numpy()
 
 
+def _probe_strided_view(jt_):
+    import numpy as np
+
+    values = np.arange(12, dtype="float32")
+    indices = np.array([[1, 4, 7], [2, 5, 8]])
+    weights = np.arange(1, 7, dtype="float32").reshape(2, 3)
+    before = jt_.core.backend_fallback_count()
+    with jt_.flag_scope(backend_fallback="error"):
+        base = jt_.array(values.copy())
+        view = base._strided_view((2, 3), (1, 3), 1)
+        assert view._producer_op() == "strided_view"
+        view.sync()
+        assert view.location() == ("device" if jt_.flags.use_cuda else "cpu")
+        assert tuple(view._storage_strides()) == (1, 3)
+        assert view._storage_offset() == 1
+        assert view.raw_ptr == base.raw_ptr + values.itemsize
+        np.testing.assert_array_equal(view.numpy(), values[indices])
+        grad = jt_.grad((view * jt_.array(weights)).sum(), base).numpy()
+        expected = np.zeros_like(values)
+        expected[indices] = weights
+        np.testing.assert_array_equal(grad, expected)
+        view[0, 1] = 88.0
+        values[4] = 88.0
+        np.testing.assert_array_equal(base.numpy(), values)
+        base[8] = -7.0
+        values[8] = -7.0
+        np.testing.assert_array_equal(view.numpy(), values[indices])
+    assert jt_.core.backend_fallback_count() == before
+    return np.concatenate((base.numpy(), grad))
+
+
+def decode_inputs():
+    return (_fixed((1, 4, 1, 64), 0.5), _fixed((1, 2, 17, 64), 1.0),
+            _fixed((1, 2, 17, 64), 2.0), 0.125)
+
+
+def _probe_sdpa_decode(jt_):
+    import numpy as np
+
+    q, k, v, scale = decode_inputs()
+    if not jt_.flags.use_cuda:
+        # A numerical oracle for the CUDA cell. The CPU does not declare
+        # the single-token operator and gets no coverage credit for it.
+        k = np.repeat(k, 2, axis=1)
+        v = np.repeat(v, 2, axis=1)
+        scores = (q.astype(np.float64) @ k.swapaxes(-1, -2)) * scale
+        probs = np.exp(scores - scores.max(axis=-1, keepdims=True))
+        return ((probs / probs.sum(axis=-1, keepdims=True)) @ v).astype("float32")
+    before = jt_.core.backend_fallback_count()
+    with jt_.no_grad(), jt_.flag_scope(backend_fallback="error"):
+        result = jt_.core.ops.sdpa_decode(jt_.array(q), jt_.array(k), jt_.array(v), scale)
+        assert result._producer_op() == "sdpa_decode"
+        result.sync()
+        assert result.location() == "device"
+        actual = result.numpy()
+    assert jt_.core.backend_fallback_count() == before
+    return actual
+
+
 def _probe_empty(jt_):
     # An allocation has no value to compare, so compare what it *does* promise:
     # shape and dtype. A cell still runs on every backend.
@@ -494,6 +554,7 @@ def _probe_cumsum(jt_):
 #: that is how the ``argsort``/``cub_argsort`` pair becomes one comparable cell
 #: instead of two half-covered ones.
 PROBES = {
+    **cuda_fast_contracts.PROBES,
     "array": _probe_array,
     "arg_reduce": _probe_arg_reduce,
     "cub_arg_reduce": _probe_arg_reduce,
@@ -537,6 +598,8 @@ PROBES = {
     "reindex": _probe_reindex,
     "reindex_reduce": _probe_reindex_reduce,
     "reinterpret_view": _probe_reinterpret_view,
+    "sdpa_decode": _probe_sdpa_decode,
+    "strided_view": _probe_strided_view,
     "reshape": _probe_reshape,
     "safe_clip": _probe_safe_clip,
     "setitem": _probe_setitem,
@@ -654,9 +717,6 @@ UNPROBED_REASONS = {
                              "compat/tests/torch/test_captured_indexed_storage_write.py",
     "write_back": "an in-place write into existing storage, stateful like fused_sgd; "
                   "covered by compat/tests/torch/test_torch_compile_replay.py",
-    "indexed_storage_write": "a CUDA storage mutation during step capture. "
-                             "Alias handling and replay are checked by "
-                             "compat/tests/torch/test_captured_indexed_storage_write.py",
     # Graph plumbing with no standalone value: `tapes` is only reachable from a
     # multi-output custom gradient, which `tape` already exercises.
     "tapes": "only reachable through a multi-output custom gradient; `tape` covers the mechanism",

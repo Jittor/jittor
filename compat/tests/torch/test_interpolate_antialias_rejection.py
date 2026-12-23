@@ -10,6 +10,31 @@ from jittor._runtime.fallback import forbid_backend_fallbacks
 
 
 @pytest.mark.parametrize("device", ["cpu", "acl"])
+@pytest.mark.parametrize("axis", [2, 3])
+@pytest.mark.parametrize("index_dtype", ["int64", "float32"])
+@pytest.mark.parametrize("padding", [np.nan, np.inf, -np.inf])
+def test_antialias_gather_masks_padding_and_accumulates_gradient(device, axis, index_dtype, padding):
+    if device == "acl" and not capability.check_accelerator("acl", backend=jt).enabled:
+        pytest.skip("real ACL device required")
+    from jittor.nn.functional.interpolation import _antialias_gather_samples
+
+    with jt.runtime.scope(use_cuda=int(device == "acl"), use_acl=int(device == "acl")), forbid_backend_fallbacks():
+        shape = (2, 3, 3, 1) if axis == 2 else (2, 3, 1, 3)
+        values = np.broadcast_to(np.asarray([2., 3., padding], np.float32), (2, 3, 3)).copy()
+        x = torch.tensor(values.reshape(shape), device="npu" if device == "acl" else "cpu", requires_grad=True)
+        indices = torch.tensor([[0, 1], [1, 3]], dtype=getattr(torch, index_dtype), device=x.device)
+        sampled = _antialias_gather_samples(x, 2, axis, indices)
+        sampled.sum().backward()
+        jt.sync_all(True)
+        np.testing.assert_array_equal(sampled.detach().cpu().numpy().reshape(6, 4), np.broadcast_to([2., 3., 3., 0.], (6, 4)))
+        np.testing.assert_array_equal(x.grad.cpu().numpy().reshape(6, 3), np.broadcast_to([1., 2., 0.], (6, 3)))
+        assert sampled.device.type == x.grad.device.type == x.device.type
+        if device == "acl":
+            assert sampled.location() == x.grad.location() == "device"
+            assert sampled.placement_backend == x.grad.placement_backend == 2
+
+
+@pytest.mark.parametrize("device", ["cpu", "acl"])
 @pytest.mark.parametrize("mode", ["bilinear", "bicubic"])
 def test_unsupported_antialias_inputs_reject_and_ordinary_interpolation_works(device, mode):
     if device == "acl" and not capability.check_accelerator("acl", backend=jt).enabled:
@@ -17,12 +42,8 @@ def test_unsupported_antialias_inputs_reject_and_ordinary_interpolation_works(de
     before = jt.core.backend_fallback_count()
     with jt.runtime.scope(use_cuda=int(device == "acl"), use_acl=int(device == "acl")), forbid_backend_fallbacks(), torch.no_grad():
         x = torch.ones((1, 2, 4, 5), device="cuda" if device == "acl" else "cpu")
-        if device == "acl":
-            with pytest.raises(NotImplementedError, match="antialias=True.*not implemented"):
-                torch.nn.functional.interpolate(x, size=(2, 3), mode=mode, antialias=True)
-        else:
-            with pytest.raises(ValueError, match="antialias=True.*bilinear or bicubic"):
-                torch.nn.functional.interpolate(x, size=(2, 3), mode="nearest", antialias=True)
+        with pytest.raises(ValueError, match="antialias=True.*bilinear or bicubic"):
+            torch.nn.functional.interpolate(x, size=(2, 3), mode="nearest", antialias=True)
         # Exercise a supported ordinary path on each backend. The ACL
         # bilinear provider is currently restricted to Ascend 310P.
         ordinary_mode = "nearest" if device == "acl" and mode == "bilinear" else mode
@@ -32,6 +53,37 @@ def test_unsupported_antialias_inputs_reject_and_ordinary_interpolation_works(de
             jt.sync_all(True)
             assert result.device.type == ("npu" if device == "acl" else "cpu")
             assert bool((result == x).all().item())
+    assert jt.core.backend_fallback_count() == before
+
+
+@pytest.mark.parametrize("mode, output, gradient", [
+    ("bilinear", [1.857142857142857, 4.5, 5.571428571428571],
+     [0.428571428571429, 0.678571428571429, 0.892857142857143,
+      1.178571428571429, 1.535714285714286, 1.285714285714286]),
+    ("bicubic", [1.615062761506276, 4.625954198473282, 5.648535564853557],
+     [0.395732856367179, 0.648152288479351, 0.855696445111629,
+      1.173688076910792, 1.602127183876840, 1.324603149254208]),
+])
+@pytest.mark.parametrize("axis", [2, 3])
+def test_acl_antialias_float32_reference_and_gradient(mode, output, gradient, axis):
+    if not capability.check_accelerator("acl", backend=jt).enabled:
+        pytest.skip("real ACL device required")
+    before = jt.core.backend_fallback_count()
+    with jt.runtime.scope(use_cuda=1, use_acl=1), forbid_backend_fallbacks():
+        pixels = np.broadcast_to(np.asarray([0., 4., 1., 9., 2., 8.], np.float32), (2, 3, 6)).copy()
+        shape = (2, 3, 6, 1) if axis == 2 else (2, 3, 1, 6)
+        x = torch.tensor(pixels.reshape(shape), device="npu",
+                         dtype=torch.float32, requires_grad=True)
+        size = (3, 1) if axis == 2 else (1, 3)
+        result = torch.nn.functional.interpolate(x, size=size, mode=mode, antialias=True)
+        weights = torch.tensor([1., 2., 3.], device="npu").reshape((1, 1, *size))
+        (result * weights).sum().backward()
+        jt.sync_all(True)
+        assert result.device.type == x.grad.device.type == "npu"
+        assert result.location() == x.grad.location() == "device"
+        assert result.placement_backend == x.grad.placement_backend == 2
+        np.testing.assert_allclose(result.detach().cpu().numpy().reshape(6, 3), np.broadcast_to(output, (6, 3)), rtol=2e-6, atol=2e-6)
+        np.testing.assert_allclose(x.grad.cpu().numpy().reshape(6, 6), np.broadcast_to(gradient, (6, 6)), rtol=2e-6, atol=2e-6)
     assert jt.core.backend_fallback_count() == before
 
 

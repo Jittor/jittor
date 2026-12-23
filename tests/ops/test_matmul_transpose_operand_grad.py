@@ -149,6 +149,39 @@ def test_forward_still_skips_the_transpose_copy(device):
     assert not any("transpose" in name for name in names), names
 
 
+@pytest.mark.parametrize("dtype", ["float32", "complex64"])
+def test_transpose_copy_is_deferred_until_a_dense_consumer_reads_it(device, dtype):
+    a_np, b_np = _operands(dtype)
+    with jt.flag_scope(transpose_storage_view=0, auto_flush_ops=0):
+        a, base = _operand(a_np, True, dtype)
+        b = jt.array(b_np, dtype=dtype)
+        product = jt.matmul(a, b)
+        product.sync(weak_sync=False)
+        assert not a.is_finished
+        # An independent dense consumer must still see the requested layout.
+        np.testing.assert_array_equal(a.numpy(), a_np)
+        assert a.is_finished and a.raw_ptr != base.raw_ptr
+        np.testing.assert_allclose(product.numpy(), a_np @ b_np, rtol=_TOL[dtype], atol=_TOL[dtype])
+
+
+def test_matmul_keeps_saved_operand_after_assignment(device):
+    a_np, b_np = _operands("float32")
+    source = jt.array(np.ascontiguousarray(a_np.T))
+    # Assignment through the transpose also rebinds its base. The leaf
+    # preceding that alias group still denotes the original graph input.
+    base = source + 0.0
+    a = base.transpose((1, 0))
+    b = jt.array(b_np)
+    result = jt.matmul(a, b)
+    a.assign(jt.zeros(a.shape, a.dtype))
+    np.testing.assert_array_equal(base.numpy(), np.zeros_like(a_np.T))
+    with jt.flag_scope(missing_grad_error=1):
+        db, dbase = jt.grad(result.sum(), [b, source])
+    upstream = np.ones(result.shape, dtype=np.float32)
+    np.testing.assert_allclose(db.numpy(), a_np.T @ upstream, atol=1e-6)
+    np.testing.assert_allclose(dbase.numpy(), (upstream @ b_np.T).T, atol=1e-6)
+
+
 @pytest.mark.parametrize("case", ["cancel", "compose"])
 def test_transpose_of_a_transpose_keeps_the_intermediate(device, case):
     if case == "cancel":

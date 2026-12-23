@@ -314,6 +314,7 @@ Example::
 def scatter_(x, dim, index, src=None, reduce='void', *, value=None):
     ''' In-place scatter, matching ``torch.Tensor.scatter_``: writes into ``x``
     and returns it. '''
+    import jittor as jt
     if src is None:
         if value is None:
             raise TypeError("scatter_() missing required argument 'src' or 'value'")

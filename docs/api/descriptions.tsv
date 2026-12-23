@@ -330,6 +330,7 @@ StackDataset	将多个数据集中同一下标的内容组成一个样本。	Com
 StepLR	每隔固定轮数降低学习率。	Decay the learning rate at fixed intervals.
 Store	用于进程间交换初始化信息的键值存储基类。	Base key-value store for coordinating workers.
 Stream	表示按顺序执行设备任务的流。	Represent an ordered stream of device work.
+ExternalStream	借用仍然有效的 CUDA 流句柄。使用期间须由创建者保持该流有效。	Borrow a CUDA stream handle. Its owner must keep the stream alive while the handle is in use.
 StudentT	用自由度控制厚尾程度的 t 分布。	Model heavy tails controlled by degrees of freedom.
 Subset	仅暴露原数据集指定下标的样本。	Expose dataset entries at specified indices.
 SubsetRandomSampler	在给定的下标子集中随机抽样。	Sample randomly within an index subset.
@@ -909,7 +910,6 @@ make_grid	将多张图片排成一张网格图。	Arrange images into one grid.
 make_module	将函数包装为可复用的网络层。	Wrap a function as a reusable layer.
 manual_seed set_seed	设置随机数种子以复现采样序列。	Seed the generator to repeat a sampling sequence.
 manual_seed_all	为所有可见设备设置随机种子。	Seed all visible devices with a supplied seed.
-mapped_add_layer_norm	通过映射算子执行相加后做层归一化。	Use the mapped implementation to add then normalize layers.
 mapped_concat	通过映射算子拼接张量。	Concatenate tensors through the mapped operator.
 mapped_conv2d	通过映射算子执行对 2 维输入特征执行卷积。	Use the mapped implementation to apply convolution to 2D features.
 mapped_conv2d_bwd	计算 conv2d 的反向梯度。	Compute backward gradients for conv2d.
@@ -1308,13 +1308,17 @@ torch.distributed.all_reduce	对组内各进程的张量逐元素归约，默认
 torch.distributed.broadcast	将源进程的张量发送到全组，结果写入每个进程传入的张量。	Broadcast the source tensor to the group, writing into the supplied tensor on each rank.
 torch.distributed.gather	把组内各进程的张量收集到目标进程。	Collect tensors from all ranks on a destination rank.
 torch.distributed.reduce_scatter	每个进程提供一个张量列表，每个目标进程对应一项。将对应项求和后写入目标进程的 output，目前仅支持求和。	Supply one tensor per destination rank in input_list. Sum corresponding entries into each destination’s output. Only SUM is supported.
+torch.distributed.scatter_object_list	源进程按组内编号顺序给每个成员发送一个 Python 对象。	Send one Python object from the source to each group member in group rank order.
 torch.max torch.Tensor.max	返回最大值，按 dim 归约时同时返回下标。	Return maxima and, when reducing along dim, their indices.
 torch.min torch.Tensor.min	返回最小值，按 dim 归约时同时返回下标。	Return minima and, when reducing along dim, their indices.
 torch.nn.Module	管理参数、缓冲区和子模块。子类定义 forward，调用实例执行前向和钩子。	Manage parameters, buffers and submodules. Define forward and call the instance to run it with hooks.
 torch.nn.init.ones_	将已有张量的全部元素原地设为 1。	Fill an existing tensor with ones in place.
 torch.nn.init.zeros_	将已有张量的全部元素原地设为 0。	Fill an existing tensor with zeros in place.
 torch.nn.utils.clip_grad_norm_	当总范数超过 max_norm 时原地缩小参数梯度，返回裁剪前的总范数。	Rescale parameter gradients in place if their total norm exceeds max_norm. Return the norm before clipping.
+torch.nn.utils.clip_grads_with_norm_	用给定的总范数计算同一个缩放系数，原地裁剪各参数的梯度。	Use the supplied total norm to clip parameter gradients in place by a common factor.
+torch.nn.utils.get_total_norm	计算一组张量的总范数，可将结果传给 clip_grads_with_norm_。	Compute the total norm of a collection of tensors for use with clip_grads_with_norm_.
 torch.transpose torch.Tensor.transpose swapaxes swapdims	交换指定的两个维度。	Exchange two specified axes.
+torch.utils.cpp_extension.get_default_build_root	返回扩展默认使用的构建缓存根目录。	Return the default root directory for cached extension builds.
 torch.utils.cpp_extension.load	使用 Jittor 的 LibTorch 兼容接口从源码文件编译并导入扩展。	Build and import source files against Jittor’s LibTorch compatibility interface.
 trace	对主对角线元素求和。	Sum main diagonal entries.
 train	切换到训练行为，影响 Dropout 和批归一化等层。	Switch to training behavior for layers such as dropout and batch normalization.

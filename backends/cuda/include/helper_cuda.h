@@ -26,7 +26,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-#ifdef IS_CUDA
+// findCudaDevice is also compiled when a CUDA library includes the
+// runtime headers before this file in a host translation unit.
+#if defined(IS_CUDA) || defined(__CUDA_RUNTIME_H__)
 #include <helper_string.h>
 #endif
 

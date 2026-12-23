@@ -29,6 +29,7 @@ unordered_map<string,string> common_op_type_cuda_map = {
     {"conj", "($2)"},   // conj(real) is identity (torch parity)
     {"log", "@if(@strcmp($1,float32)==0,::logf(($1)($2)),::log(($1)($2)))"},
     {"log1p", "@if(@strcmp($1,float32)==0,(($1)::log1pf(($1)($2))),(($1)::log1p(($1)($2))))"},
+    {"expm1", "@if(@strcmp($1,float32)==0,(($1)::expm1f(($1)($2))),(($1)::expm1(($1)($2))))"},
     {"exp", "@if(@strcmp($1,float32)==0,::expf(($1)($2)),::exp(($1)($2)))"},
     {"sqrt", "@if(@strcmp($1,float32)==0,::sqrtf(($1)($2)),::sqrt(($1)($2)))"},
     // numpy and torch round halves to even (round(0.5)==0, round(2.5)==2);
@@ -112,6 +113,7 @@ struct CommonOpType : OpByType {
             {"conj", "($2)"},   // conj(real) is identity (torch parity)
             {"log", "std::log(($1)($2))"},
             {"log1p", "(($1)std::log1p(($1)($2)))"},
+            {"expm1", "(($1)std::expm1(($1)($2)))"},
             {"exp", "std::exp(($1)($2))"},
             {"sqrt", "std::sqrt(($1)($2))"},
             // half-to-even for floats; identity for integers so int64/uint64

@@ -66,3 +66,20 @@ def test_weighted_rms_norm_keeps_a_dense_row_permutation(device, dtype):
         if device == "cuda":
             assert actual.stride() == transposed.stride()
         np.testing.assert_array_equal(actual.float().cpu().numpy(), expected.float().cpu().numpy())
+
+
+@pytest.mark.parametrize("shape,axes", [((2, 7, 3, 128), (2, 0, 1, 3)), ((7, 3, 65), (1, 0, 2))])
+@pytest.mark.parametrize("round_first", [True, False])
+def test_cpu_rms_norm_preserves_row_views_without_reordering_features(shape, axes, round_first):
+    rng = np.random.default_rng(77)
+    with torch.no_grad(), forbid_backend_fallbacks():
+        x = torch.tensor(rng.normal(size=shape), device="cpu", dtype=torch.float32)
+        weight = torch.tensor(rng.uniform(0.5, 1.5, size=shape[-1]), device="cpu", dtype=x.dtype)
+        view = x.permute(*axes)
+        result = jt.nn.rms_norm(view, weight, round_before_weight=round_first)
+        expected = jt.nn.rms_norm(x, weight, round_before_weight=round_first).permute(*axes)
+        assert result.stride() == view.stride()
+        np.testing.assert_array_equal(result.numpy(), expected.numpy())
+        values = view.numpy().astype(np.float64)
+        reference = values * weight.numpy() / np.sqrt(np.mean(values ** 2, axis=-1, keepdims=True) + 1e-6)
+        np.testing.assert_allclose(result.numpy(), reference, rtol=2e-6, atol=1e-7)

@@ -176,38 +176,30 @@ class _ConvParity:
                                          dilation=2, bias=False)
         self._assert_module_matches_functional(layer, x)
 
+    def _check_conv2d_inputs(self, conv):
+        x = jt.array(self.rng.standard_normal((4, 9, 10)).astype("float32"))
+        expected = conv(x.unsqueeze(0)).squeeze(0)
+        np.testing.assert_allclose(conv(x).numpy(), expected.numpy(), rtol=1e-5, atol=1e-5)
+        for bad, needle in (
+            ((9, 10), "3-D or 4-D input"),
+            ((2, 5, 9, 10), "4 channels"),
+            ((2, 4, 2, 2), "non-positive"),
+        ):
+            with self.subTest(shape=bad):
+                with self.assertRaises(jt.JittorShapeError) as ctx:
+                    conv(jt.array(self.rng.standard_normal(bad).astype("float32")))
+                for expected_text in ("Conv2d", needle, str(list(bad))):
+                    self.assertIn(expected_text, str(ctx.exception))
+
     def test_functional_validates_what_the_module_used_to_validate_alone(self):
-        weight = jt.array(self.rng.standard_normal((6, 4, 3, 3)).astype("float32"))
         with jt.flag_scope(use_cuda=self.use_cuda):
-            with self.assertRaises(ValueError) as ctx:
-                jt.nn.conv2d(jt.array(self.rng.standard_normal(
-                    (4, 9, 10)).astype("float32")), weight)
-            self.assertIn("4-D input", str(ctx.exception))
-
-            with self.assertRaises(ValueError) as ctx:
-                jt.nn.conv2d(jt.array(self.rng.standard_normal(
-                    (2, 5, 9, 10)).astype("float32")), weight)
-            self.assertIn("4 channels", str(ctx.exception))
-
-            with self.assertRaises(ValueError) as ctx:
-                jt.nn.conv2d(jt.array(self.rng.standard_normal(
-                    (2, 4, 2, 2)).astype("float32")), weight)
-            self.assertIn("non-positive", str(ctx.exception))
+            weight = jt.array(self.rng.standard_normal((6, 4, 3, 3)).astype("float32"))
+            self._check_conv2d_inputs(lambda x: jt.nn.conv2d(x, weight))
 
     def test_module_raises_the_same_way_as_the_functional(self):
         layer, _ = self._layer_and_input(4, 6, 1)
         with jt.flag_scope(use_cuda=self.use_cuda):
-            for bad, needle in (
-                ((4, 9, 10), "4-D input"),
-                ((2, 5, 9, 10), "4 channels"),
-                ((2, 4, 2, 2), "non-positive"),
-            ):
-                with self.subTest(shape=bad):
-                    with self.assertRaises(ValueError) as ctx:
-                        layer(jt.array(
-                            self.rng.standard_normal(bad).astype("float32")))
-                    self.assertIn(needle, str(ctx.exception))
-
+            self._check_conv2d_inputs(layer)
 
     def test_padding_modes_and_same_padding_match_explicit_padding(self):
         """torch's ``padding_mode`` and ``'same'``/``'valid'`` for 1-, 2- and 3-D.

@@ -88,7 +88,8 @@ static VarPtr try_checked_rows(Var* x, const VarSlices& slices) {
 
 GetitemOp::GetitemOp(Var* x, VarSlices&& slices)
     : vs(move(slices)), raw_vs(vs) {
-    if (auto result = try_checked_rows(x, vs); result.ptr) {
+    auto result = try_checked_rows(x, vs);
+    if (result.ptr) {
         forward(move(result));
         return;
     }

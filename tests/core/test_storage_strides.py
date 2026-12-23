@@ -99,8 +99,12 @@ def test_expanded_view_and_explicit_dense_library_boundary():
     v = b.view(2, 1, 3)
     v.sync()
     assert v.raw_ptr == a.raw_ptr
-    with pytest.raises(RuntimeError, match="incompatible with input shape .*and storage strides"):
+    with pytest.raises(jt.JittorShapeError, match="incompatible with input shape .*and storage strides") as exc:
         b.view(6)
+    message = str(exc.value)
+    for detail in ("view shape [6,]", "incompatible", "input shape [2,3,]",
+                   "storage strides", "contiguous()"):
+        assert detail in message
     np.testing.assert_array_equal(b.reshape(6).numpy(), [1, 1, 1, 2, 2, 2])
     # Opaque code kernels declare dense input access; the graph gets an
     # explicit contiguous node instead of reinterpreting physical storage.

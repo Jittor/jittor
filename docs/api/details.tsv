@@ -1057,16 +1057,18 @@ jittor.nn.clip_coordinates torch.nn.clip_coordinates	@return	形状与 x 相同�
 jittor.nn.clip_coordinates torch.nn.clip_coordinates	clip_limit	该轴的长度，最大有效坐标比它小 1。	Axis length, one greater than the largest valid coordinate.
 jittor.nn.clip_coordinates torch.nn.clip_coordinates	x	沿某一轴的坐标张量。	Coordinate tensor for a single axis.
 jittor.nn.conv jittor.nn.conv2d torch.nn.conv torch.nn.conv2d	@return	形状为 (N, Cout, Hout, Wout) 的卷积结果。无批次维的输入对应无批次维的输出。	Result of the convolution with shape (N, Cout, Hout, Wout). Unbatched inputs produce unbatched outputs.
-jittor.nn.conv jittor.nn.conv2d torch.nn.conv torch.nn.conv2d	_depthwise_fast_path	内部开关，控制满足逐通道卷积条件时是否尝试专用内核。	Internal switch allowing a specialized kernel for eligible depthwise convolutions.
+jittor.nn.conv jittor.nn.conv2d torch.nn.conv	_depthwise_fast_path	内部开关，控制满足逐通道卷积条件时是否尝试专用内核。	Internal switch allowing a specialized kernel for eligible depthwise convolutions.
 jittor.nn.conv jittor.nn.conv1d jittor.nn.conv2d jittor.nn.conv3d jittor.nn.conv_transpose jittor.nn.conv_transpose1d jittor.nn.conv_transpose2d jittor.nn.conv_transpose3d torch.nn.conv torch.nn.conv1d torch.nn.conv2d torch.nn.conv3d torch.nn.conv_transpose torch.nn.conv_transpose1d torch.nn.conv_transpose2d torch.nn.conv_transpose3d	bias	可选的长度为 Cout 的偏置向量。	Optional bias vector of length Cout.
 jittor.nn.conv jittor.nn.conv2d torch.nn.conv torch.nn.conv2d	weight	形状为 (Cout, Cin/groups, Kh, Kw) 的卷积核。	Kernel tensor of shape (Cout, Cin/groups, Kh, Kw).
-jittor.nn.conv jittor.nn.conv2d torch.nn.conv torch.nn.conv2d	x	形状为 (N, Cin, H, W) 的输入张量，可省略 N。	Input tensor of shape (N, Cin, H, W) with optional batch dimension N.
+jittor.nn.conv jittor.nn.conv2d torch.nn.conv	x	形状为 (N, Cin, H, W) 的输入张量，可省略 N。	Input tensor of shape (N, Cin, H, W) with optional batch dimension N.
+torch.nn.conv2d	input	形状为 (N, Cin, H, W) 的输入张量，可省略 N。	Input tensor of shape (N, Cin, H, W) with optional batch dimension N.
 jittor.nn.conv1d torch.nn.conv1d	@return	形状为 (N, Cout, Lout) 的卷积结果。无批次维的输入对应无批次维的输出。	Result of the convolution with shape (N, Cout, Lout). Unbatched inputs produce unbatched outputs.
 jittor.nn.conv1d jittor.nn.conv_transpose1d torch.nn.conv1d torch.nn.conv_transpose1d	input	形状为 (N, Cin, L) 的输入张量，可省略 N。	Input tensor of shape (N, Cin, L) with optional batch dimension N.
 jittor.nn.conv1d torch.nn.conv1d	weight	形状为 (Cout, Cin/groups, K) 的卷积核。	Kernel tensor of shape (Cout, Cin/groups, K).
 jittor.nn.conv3d torch.nn.conv3d	@return	形状为 (N, Cout, Dout, Hout, Wout) 的卷积结果。无批次维的输入对应无批次维的输出。	Result of the convolution with shape (N, Cout, Dout, Hout, Wout). Unbatched inputs produce unbatched outputs.
 jittor.nn.conv3d torch.nn.conv3d	weight	形状为 (Cout, Cin/groups, Kd, Kh, Kw) 的卷积核。	Kernel tensor of shape (Cout, Cin/groups, Kd, Kh, Kw).
-jittor.nn.conv3d torch.nn.conv3d	x	形状为 (N, Cin, D, H, W) 的输入张量，可省略 N。	Input tensor of shape (N, Cin, D, H, W) with optional batch dimension N.
+jittor.nn.conv3d	x	形状为 (N, Cin, D, H, W) 的输入张量，可省略 N。	Input tensor of shape (N, Cin, D, H, W) with optional batch dimension N.
+torch.nn.conv3d	input	形状为 (N, Cin, D, H, W) 的输入张量，可省略 N。	Input tensor of shape (N, Cin, D, H, W) with optional batch dimension N.
 jittor.nn.conv_transpose jittor.nn.conv_transpose1d jittor.nn.conv_transpose2d jittor.nn.conv_transpose3d torch.nn.conv_transpose torch.nn.conv_transpose1d torch.nn.conv_transpose2d torch.nn.conv_transpose3d	@note	每轴输出长度为 (输入长度 − 1) × stride − 2 × padding + dilation × (核大小 − 1) + output_padding + 1。	Output length per axis is (input length − 1) × stride − 2 × padding + dilation × (kernel size − 1) + output_padding + 1.
 jittor.nn.conv_transpose jittor.nn.conv_transpose2d torch.nn.conv_transpose torch.nn.conv_transpose2d	@return	形状为 (N, Cout, Hout, Wout) 的转置卷积结果。无批次维的输入对应无批次维的输出。	Result of the transposed convolution with shape (N, Cout, Hout, Wout). Unbatched inputs produce unbatched outputs.
 jittor.nn.conv_transpose jittor.nn.conv_transpose2d torch.nn.conv_transpose torch.nn.conv_transpose2d	input	形状为 (N, Cin, H, W) 的输入张量，可省略 N。	Input tensor of shape (N, Cin, H, W) with optional batch dimension N.
@@ -1574,6 +1576,23 @@ jittor.optim.LRScheduler torch.optim.LRScheduler	@return	学习率调度基类�
 jittor.optim.LRScheduler torch.optim.LRScheduler torch.optim.LambdaLR torch.optim.lr_scheduler.ConstantLR torch.optim.lr_scheduler.CosineAnnealingLR torch.optim.lr_scheduler.CosineAnnealingWarmRestarts torch.optim.lr_scheduler.ExponentialLR torch.optim.lr_scheduler.LRScheduler torch.optim.lr_scheduler.LambdaLR torch.optim.lr_scheduler.LinearLR torch.optim.lr_scheduler.MultiStepLR torch.optim.lr_scheduler.MultiplicativeLR torch.optim.lr_scheduler.PolynomialLR	last_epoch	上次完成的调度步号。初次使用填 -1，恢复时各参数组应含 initial_lr。	Last completed schedule index. Use -1 for a fresh start. Resuming requires initial_lr in each parameter group.
 jittor.optim.Optimizer.add_param_group torch.optim.Optimizer.add_param_group	@return	补齐组内缺省选项并将新组追加到 param_groups，返回 None。参数与已有组重复时会报错。	Fills missing group options and appends the group to param_groups. Returns None. Parameters shared with an existing group raise an error.
 jittor.optim.Optimizer.add_param_group	group	包含 params 的字典，可用 lr 等键覆盖默认设置。	Dictionary with a params entry and optional overrides such as lr.
+torch.distributed.scatter_object_list	@note	对象会经 pickle 序列化和反序列化，请仅在互相信任的进程间使用。	Use this operation only with trusted peers. Objects are serialized and deserialized with pickle.
+torch.distributed.scatter_object_list	@return	每个成员将收到的对象写入输出列表首项，返回 None。组外进程直接返回 None。	Each member stores the received object in the first output slot and returns None. Nonmembers return None immediately.
+torch.distributed.scatter_object_list	group	参与通信的进程组。传 None 时使用已初始化的默认组。	Participating process group. None selects the initialized default group.
+torch.distributed.scatter_object_list	group_src	源进程在组内的编号，不能与 src 同时指定。	Rank of the source within the group. Specify at most one of group_src and src.
+torch.distributed.scatter_object_list	scatter_object_input_list	源进程必须为每个成员提供一个可序列化的对象，按组内编号排列。其他成员可传 None。	On the source, supply one picklable object per member in group rank order. Other members may pass None.
+torch.distributed.scatter_object_list	scatter_object_output_list	接收对象的非空列表，每个组成员都需提供。	Nonempty destination list supplied by each group member.
+torch.distributed.scatter_object_list	src	源进程的全局编号。若两种源编号均省略，则使用全局编号 0。	Global rank of the source. If both source arguments are omitted, global rank 0 is used.
+torch.nn.utils.clip_grads_with_norm_	@return	原地缩小梯度，返回 None。没有梯度时无需更新。	Rescales the gradients in place and returns None. Parameters without gradients require no update.
+torch.nn.utils.clip_grads_with_norm_	foreach	为兼容调用签名而保留，本实现忽略此参数。	Accepted for compatibility and ignored by this implementation.
+torch.nn.utils.clip_grads_with_norm_	max_norm	裁剪后总范数的上限。	Upper bound on the total norm after clipping.
+torch.nn.utils.clip_grads_with_norm_	parameters	待裁剪梯度所属的单个参数或可迭代的参数集合。	A parameter or iterable of parameters whose gradients need clipping.
+torch.nn.utils.clip_grads_with_norm_	total_norm	裁剪前的总范数张量，可用 get_total_norm 计算。	Pre-clipping total norm tensor, as computed by get_total_norm.
+torch.nn.utils.get_total_norm	@return	返回总范数张量。输入集合为空时返回值为零的张量。	Returns the total norm as a tensor. An empty collection yields a zero tensor.
+torch.nn.utils.get_total_norm	error_if_nonfinite	为 True 时，若总范数为 NaN 或无穷大则抛出 RuntimeError。	Raise RuntimeError if the total norm is NaN or infinite when this flag is True.
+torch.nn.utils.get_total_norm	foreach	为兼容调用签名而保留，本实现忽略此参数。	Accepted for compatibility and ignored by this implementation.
+torch.nn.utils.get_total_norm	norm_type	范数的阶数，默认 2 表示欧氏范数。	Order of the norm. The default of 2 gives the Euclidean norm.
+torch.nn.utils.get_total_norm	tensors	单个张量或一组待计算范数的张量。计算梯度范数时传入梯度本身。	One tensor or an iterable of tensors. For gradient norms, pass the gradients themselves.
 torch.optim.Optimizer.add_param_group	param_group	包含 params 的字典，可用 lr 等键覆盖默认设置。	Dictionary with a params entry and optional overrides such as lr.
 jittor.optim.Optimizer.find_grad jittor.optim.opt_grad torch.optim.Optimizer.find_grad torch.optim.opt_grad	@return	返回该参数对应的同形状梯度张量。找不到匹配的梯度缓冲区时抛出 RuntimeError。	Returns the parameter’s gradient tensor with the same shape. Raises RuntimeError if no matching gradient buffer is found.
 jittor.optim.Optimizer.find_grad jittor.optim.opt_grad torch.optim.Optimizer.find_grad torch.optim.opt_grad	v	优化器管理的参数张量，按对象身份查找。	Parameter tensor managed by the optimizer, looked up by object identity.
@@ -1886,16 +1905,15 @@ torch.conv1d torch.conv2d torch.conv3d	padding	每侧补零量，可为整数或
 torch.conv1d	stride	卷积窗口的滑动步长，取正整数或长度为 1 的逐轴元组。	Window step as a positive integer or a tuple of length 1, one entry per spatial axis.
 torch.conv1d	weight	卷积核张量，形状为 (Cout, Cin/groups, Kl)。	Kernel tensor of shape (Cout, Cin/groups, Kl).
 torch.conv2d torch.conv_transpose2d	@return	返回形状为 (N, Cout, Hout, Wout) 的张量。输入无批次轴时输出也省略该轴。	Returns a tensor of shape (N, Cout, Hout, Wout). Unbatched inputs produce unbatched outputs.
-torch.conv2d	_depthwise_fast_path	用于核对逐通道卷积优化实现的内部开关，通常保留默认值。	Internal switch for checking the optimized depthwise convolution path. Normally left at its default.
 torch.conv2d torch.conv_transpose2d	dilation	核内相邻采样点之间的距离，取正整数或长度为 2 的逐轴元组。	Spacing between neighboring kernel taps, as a positive integer or a tuple of length 2.
 torch.conv2d	stride	卷积窗口的滑动步长，取正整数或长度为 2 的逐轴元组。	Window step as a positive integer or a tuple of length 2, one entry per spatial axis.
 torch.conv2d	weight	卷积核张量，形状为 (Cout, Cin/groups, Kh, Kw)。	Kernel tensor of shape (Cout, Cin/groups, Kh, Kw).
-torch.conv2d	x	形状为 (N, Cin, H, W) 的输入张量，单个样本可省略批次轴 N。	Input tensor of shape (N, Cin, H, W). The batch axis N may be omitted for a single sample.
+torch.conv2d	input	形状为 (N, Cin, H, W) 的输入张量，单个样本可省略批次轴 N。	Input tensor of shape (N, Cin, H, W). The batch axis N may be omitted for a single sample.
 torch.conv3d torch.conv_transpose3d	@return	返回形状为 (N, Cout, Dout, Hout, Wout) 的张量。输入无批次轴时输出也省略该轴。	Returns a tensor of shape (N, Cout, Dout, Hout, Wout). Unbatched inputs produce unbatched outputs.
 torch.conv3d torch.conv_transpose3d	dilation	核内相邻采样点之间的距离，取正整数或长度为 3 的逐轴元组。	Spacing between neighboring kernel taps, as a positive integer or a tuple of length 3.
 torch.conv3d	stride	卷积窗口的滑动步长，取正整数或长度为 3 的逐轴元组。	Window step as a positive integer or a tuple of length 3, one entry per spatial axis.
 torch.conv3d	weight	卷积核张量，形状为 (Cout, Cin/groups, Kd, Kh, Kw)。	Kernel tensor of shape (Cout, Cin/groups, Kd, Kh, Kw).
-torch.conv3d	x	形状为 (N, Cin, D, H, W) 的输入张量，单个样本可省略批次轴 N。	Input tensor of shape (N, Cin, D, H, W). The batch axis N may be omitted for a single sample.
+torch.conv3d	input	形状为 (N, Cin, D, H, W) 的输入张量，单个样本可省略批次轴 N。	Input tensor of shape (N, Cin, D, H, W). The batch axis N may be omitted for a single sample.
 torch.conv_transpose1d torch.conv_transpose2d torch.conv_transpose3d	@note	按轴计算空间尺寸。输入长度为 S、核大小为 K 且采用数值填充时，输出长度为 (S − 1) × stride − 2 × padding + dilation × (K − 1) + output_padding + 1。	For an axis with input size S, kernel size K and numeric padding, the output size is (S − 1) × stride − 2 × padding + dilation × (K − 1) + output_padding + 1.
 torch.conv_transpose1d torch.conv_transpose2d torch.conv_transpose3d	output_padding	各轴输出长度的非负增量，应小于该轴步长与膨胀率中的较大值。	Nonnegative increment to each output size, smaller than the larger of stride and dilation on that axis.
 torch.conv_transpose1d torch.conv_transpose2d torch.conv_transpose3d	padding	每个空间轴两端各自扣除的长度，可为整数或逐轴元组。	Amount subtracted at each end of a spatial axis, as an integer or per-axis tuple.
@@ -1934,6 +1952,10 @@ torch.cuda.Event	@return	返回尚未记录的事件。首次 record 时可创�
 torch.cuda.Event	blocking	兼容性标志，仅保存该值，不改变原生等待方式。	Compatibility flag stored on the object without changing native wait behavior.
 torch.cuda.Event	enable_timing	是否在创建原生事件时启用计时。	Whether to enable timing when creating the native event.
 torch.cuda.Event	interprocess	兼容性标志，仅保存该值，不启用跨进程共享。	Compatibility flag stored on the object without enabling interprocess sharing.
+torch.cuda.ExternalStream	@note	需要可用的 CUDA 后端。请让流的所有者保留句柄，直到所有使用该流的操作结束。可选关键字 priority 只接受 0，不能用它更改流的优先级。	Requires a CUDA backend. The owner must keep the stream alive until all work on it finishes. The optional priority keyword accepts only 0 and cannot change the stream priority.
+torch.cuda.ExternalStream	@return	返回借用该句柄的流对象。创建对象不会切换当前流，销毁对象也不会释放外部流。	Returns a stream object that borrows the handle. Construction leaves the current stream unchanged and deleting the wrapper leaves the external stream alive.
+torch.cuda.ExternalStream	device	流所属的 CUDA 设备。可传入设备编号或 CUDA 设备，省略时使用当前设备。	CUDA device that owns the stream. Pass a device index or a CUDA device. The default is the current device.
+torch.cuda.ExternalStream	stream_ptr	有效的 cudaStream_t 句柄，以非零的 64 位无符号整数传入。	Live cudaStream_t handle expressed as a nonzero unsigned 64-bit integer.
 torch.cuda.FloatTensor	@return	返回 float32 类型的 CUDA 张量。传入一组整数维度时创建全零张量，无参时形状为 (0,)。	Returns a CUDA tensor of dtype float32. Integer dimensions create a zero-filled tensor. With no arguments the shape is (0,).
 torch.cuda.HalfTensor	@return	返回 float16 类型的 CUDA 张量。传入一组整数维度时创建全零张量，无参时形状为 (0,)。	Returns a CUDA tensor of dtype float16. Integer dimensions create a zero-filled tensor. With no arguments the shape is (0,).
 torch.cuda.IntTensor	@return	返回 int32 类型的 CUDA 张量。传入一组整数维度时创建全零张量，无参时形状为 (0,)。	Returns a CUDA tensor of dtype int32. Integer dimensions create a zero-filled tensor. With no arguments the shape is (0,).
@@ -2769,6 +2791,8 @@ torch.utils.cpp_extension.CUDAExtension torch.utils.cpp_extension.CppExtension	i
 torch.utils.cpp_extension.CUDAExtension torch.utils.cpp_extension.CppExtension torch.utils.cpp_extension.load torch.utils.cpp_extension.load_inline	name	扩展的 Python 模块名。	Python module name of the extension.
 torch.utils.cpp_extension.CUDAExtension torch.utils.cpp_extension.CppExtension	sources	源文件路径序列，每项对应一个编译单元。	Sequence of source paths, one per translation unit.
 torch.utils.cpp_extension.CppExtension	@return	返回带有 C++ 构建配置的 setuptools.Extension 对象，供 ext_modules 使用。实际编译由 BuildExtension 执行。	Returns a setuptools.Extension object with C++ build metadata for ext_modules. BuildExtension performs the compilation.
+torch.utils.cpp_extension.get_default_build_root	@note	构建扩展时可用 TORCH_EXTENSIONS_DIR 单独指定目录。该设置不改变此函数的返回值。	TORCH_EXTENSIONS_DIR can override the directory used by a build. It has no effect on this function’s return value.
+torch.utils.cpp_extension.get_default_build_root	@return	返回用户缓存目录下 torch_extensions 的规范路径字符串。缓存目录取 XDG_CACHE_HOME，未设置时取 ~/.cache。	Returns the resolved path to torch_extensions under XDG_CACHE_HOME, or under ~/.cache when the variable is unset.
 torch.utils.cpp_extension.include_paths	@return	返回扩展编译所需的头文件目录列表，包含兼容层、Jittor 和 Python 的头文件路径。	Returns a list of header search directories for the compatibility layer, Jittor and Python.
 torch.utils.cpp_extension.include_paths	cuda	是否追加配置中的 CUDA 工具包头文件目录。	Whether to append configured CUDA toolkit include directories.
 torch.utils.cpp_extension.is_ninja_available	@return	成功执行 ninja --version 时返回 True，命令不存在或执行失败时返回 False。	Returns True if ninja --version succeeds and False if the command is missing or fails.
@@ -3557,6 +3581,7 @@ jittor.nn.rms_norm	x	输入张量，沿最后一维计算均方根，不减去�
 jittor.nn.rms_norm	weight	归一化后的缩放张量，通常为与最后一维等长的逐特征向量。	Scale tensor applied after normalization, typically a per-feature vector matching the last dimension.
 jittor.nn.rms_norm	eps	浮点稳定项，在求平方根的倒数之前加到平方均值上，默认 1e-6。	Floating-point stabilizer added to the mean square before the reciprocal square root. Defaults to 1e-6.
 jittor.nn.rms_norm	round_before_weight	仅限关键字的布尔值，默认 True。True 在乘权重前舍入归一化值，False 在累加精度下完成两步后才转换到输入类型。	Keyword-only boolean, True by default. True rounds the normalized values before weighting. False performs both operations in accumulation precision before casting to the input dtype.
+jittor.nn.rms_norm torch.nn.rms_norm	weight_offset	仅限关键字的权重偏移量，默认 0.0。设置非零值时须传入 round_before_weight=False，此时在累加精度下将偏移量加到权重上，再缩放归一化结果。	Keyword-only offset added to the weight in the accumulation dtype before scaling the normalized result. Defaults to 0.0. A nonzero offset requires round_before_weight=False.
 jittor.nn.rms_norm	@return	返回最后一维经过 RMS 归一化和缩放的张量。使用逐特征权重时，形状与 x 相同。	Returns the tensor normalized and scaled along its last axis. With per-feature weights, the result has the same shape as x.
 jittor.nn.rms_norm	@note	回退实现将窄精度输入转换为 float32 后计算平方均值，并保留 float64 输入的精度。	The fallback computes the mean square in float32 for narrow-precision inputs and preserves float64 precision for float64 inputs.
 jittor.nn.rotary_emb	xq	查询张量。最后一维应为偶数，以便分成两半并配对。	Query tensor. Its last dimension should be even so it can be split into paired halves.
@@ -3769,7 +3794,7 @@ jittor.submit_pending	@return	只提交以传入 Var 为根的待执行子图。
 jittor.submit_pending	@note	至少需要一个 Var 作为位置参数。没有位置参数时引发 ValueError，位置参数不是 Var 时引发 TypeError。此操作不会提交无关的待执行子图。	Requires at least one Var positional argument. No positional arguments raises ValueError, and a positional argument that is not a Var raises TypeError. Unrelated pending subgraphs are not submitted.
 jittor.sync_all	device_sync	布尔值，是否等待设备完成工作。默认为 False。	Boolean flag controlling whether to wait for device completion. Defaults to False.
 jittor.sync_all	@return	提交待处理的工作并进行同步，返回 None。	Flushes pending work and synchronizes. Returns None.
-jittor.sync_all	@note	测量设备执行耗时时，请设为 device_sync=True，避免只测到工作提交的时间。	Use device_sync=True when measuring device execution so the timer does not stop at submission.
+jittor.sync_all	@note	测量设备执行耗时时，请设为 device_sync=True，避免只测到工作提交的时间。阻塞同步会报告此前单独读取时失败的待计算结果。全局同步报告过该结果后，后续同步跳过它，直接读取仍会重试。	Use device_sync=True when measuring device execution so the timer does not stop at submission. A blocking sync also reports pending outputs that failed on direct reads. After a global sync reports an output, later sweeps skip it. Direct reads still retry it.
 jittor.to_bool	v	恰含一个元素的 Jittor Var，数据类型必须为整数或布尔型。	Jittor Var containing exactly one element, with an integer or Boolean dtype.
 jittor.to_bool	@return	返回 Python bool。整数零为 False，非零为 True，布尔值保持不变。	Returns a Python bool. Integer zero becomes False, nonzero becomes True, and Boolean values are preserved.
 jittor.to_bool	@note	其他数据类型会引发 TypeError，即使张量只有一个元素。	Other dtypes raise TypeError even when the tensor contains just one element.
@@ -4864,13 +4889,6 @@ jittor.Var.logical_or torch.Tensor.logical_or	@note	这是逻辑运算，不是�
 jittor.Var.logical_xor	y	第二个输入 Var，与当前 Var 进行逻辑异或运算。	The second input Var, combined with the current Var by logical XOR.
 jittor.Var.logical_xor	@return	返回逐元素逻辑异或的结果 Var。仅当两个对应输入值恰有一个为真时，结果才为真。	Returns a Var containing the elementwise logical XOR. A result element is true only when exactly one of the corresponding input values is true.
 jittor.Var.logical_xor torch.Tensor.logical_xor	@note	这是逻辑运算，不是按位异或。	This is a logical operation, not bitwise XOR.
-jittor.Var.mapped_add_layer_norm	b	与当前 Var 相加的输入 Var，数据类型须与当前 Var 一致。	The input Var to add to the current Var. Its dtype must match the receiver's.
-jittor.Var.mapped_add_layer_norm	weight	层归一化后的缩放系数 Var，数据类型须与输入一致。	The Var containing the scale factors applied after layer normalization. Its dtype must match the inputs'.
-jittor.Var.mapped_add_layer_norm	bias	层归一化后的偏移量 Var，数据类型须与输入一致。	The Var containing the offsets applied after layer normalization. Its dtype must match the inputs'.
-jittor.Var.mapped_add_layer_norm	normalized_shape	指定参与层归一化的末尾维度大小的非空序列。	Nonempty sequence specifying the sizes of the trailing dimensions to normalize.
-jittor.Var.mapped_add_layer_norm	eps	加到方差上的稳定项，必须是有限的非负数，默认为 1e-5。	Stability term added to the variance. Must be finite and nonnegative. Defaults to 1e-5.
-jittor.Var.mapped_add_layer_norm	@return	返回包含层归一化结果和归一化前的和的 Var 元组。	Returns a tuple of Vars containing the layer-normalized result and the sum before normalization.
-jittor.Var.mapped_add_layer_norm	@note	需要加速器后端。所有输入的数据类型须一致，并且为 float16、bfloat16 或 float32。	Requires an accelerator backend. All inputs must have the same dtype, chosen from float16, bfloat16, or float32.
 jittor.Var.mapped_conv2d	weight	卷积核 Var。维数和数据类型须与输入一致。其每组输入通道数乘以 groups 必须等于输入通道数。	Convolution kernel Var. Its rank and dtype must match the input's, and its input channels per group times groups must equal the input channel count.
 jittor.Var.mapped_conv2d	bias	偏置 Var 的序列，可为空或包含一个与输入数据类型相同的 Var。	Sequence of bias Vars. It can be empty or contain one Var with the same dtype as the input.
 jittor.Var.mapped_conv2d	stride	各空间轴上的卷积步幅，每个空间轴提供一个值。	Convolution strides, with one value per spatial axis.
@@ -5587,14 +5605,6 @@ jittor.ops.getitem	x	要读取元素的输入张量。	Input tensor to index.
 jittor.ops.getitem	slices	索引说明，可使用整数、切片或张量索引，也可组合多个轴的索引。	Index specification, such as an integer, slice, or tensor index. May combine indices across axes.
 jittor.ops.getitem	@return	返回包含所选元素的张量，数据类型与 x 相同，形状由索引决定。	Returns a tensor containing the selected elements, with the same dtype as x and a shape determined by the indices.
 jittor.ops.getitem	@note	如果多个张量索引被基本索引隔开，广播后的高级索引维度会放在结果最前面。	If tensor indices are separated by a basic index, the broadcast advanced-index dimensions are placed at the front of the result.
-jittor.ops.mapped_add_layer_norm	a	相加的第一个输入张量，支持 float16、bfloat16 或 float32。	First tensor to add. Supports float16, bfloat16, or float32.
-jittor.ops.mapped_add_layer_norm	b	相加的第二个输入张量，数据类型与 a 相同。	Second tensor to add, with the same dtype as a.
-jittor.ops.mapped_add_layer_norm	weight	层归一化的缩放权重，数据类型与 a 相同。	Layer normalization scale, with the same dtype as a.
-jittor.ops.mapped_add_layer_norm	bias	层归一化的偏移量，数据类型与 a 相同。	Layer normalization offset, with the same dtype as a.
-jittor.ops.mapped_add_layer_norm	normalized_shape	指定参与归一化的末尾维度大小的非空形状。	Nonempty shape specifying the trailing dimensions to normalize.
-jittor.ops.mapped_add_layer_norm	eps	加到方差上的数值稳定项，必须有限且非负，默认为 1e-5。	Numerical stability term added to the variance. Must be finite and nonnegative. Defaults to 1e-5.
-jittor.ops.mapped_add_layer_norm	@return	返回张量元组，前两项依次为 a + b 的层归一化结果和未归一化的和。启用梯度时，后续两项为保存的均值和标准差倒数，不参与求导。	Returns a tuple whose first two tensors are the layer-normalized a + b and the unnormalized sum, in that order. With gradients enabled, the next two tensors are the saved mean and reciprocal standard deviation, which do not track gradients.
-jittor.ops.mapped_add_layer_norm	@note	需要启用加速器后端。	Requires an enabled accelerator backend.
 jittor.ops.mapped_concat	tensors	非空张量序列。所有张量的数据类型和维数必须相同，且除拼接轴外，各轴长度必须一致。	Nonempty sequence of tensors with the same dtype, rank, and sizes outside the concatenation axis.
 jittor.ops.mapped_concat	dim	拼接轴，默认为 0。负轴从末尾计数，取值范围为 −rank 到 rank−1。	Concatenation axis, defaulting to 0. Negative axes count from the end. Valid values range from −rank to rank−1.
 jittor.ops.mapped_concat	@return	返回按输入顺序拼接得到的张量。输出保留输入的数据类型，拼接轴的长度为各输入在该轴上的长度之和，其余轴不变。	Returns one tensor formed by concatenating the inputs in order. It retains the input dtype, sums the input sizes along the concatenation axis, and leaves all other sizes unchanged.
@@ -5957,15 +5967,20 @@ torch.Tensor.binary	y	右操作数张量。其形状必须与当前张量的形�
 torch.Tensor.binary	p	指定逐元素二元运算的名称字符串。	Name of the elementwise binary operation to apply.
 torch.Tensor.binary	@return	返回逐元素运算结果张量，形状为两个操作数广播后的形状。	Returns the elementwise result tensor with the broadcast shape of the two operands.
 torch.Tensor.binary	@note	广播从最右侧维度开始对齐。对齐的维度大小必须相同，或其中一个为 1。	Broadcasting aligns dimensions from the right. Aligned sizes must match or one of them must be 1.
-torch.Tensor.bitwise_and torch.Tensor.bitwise_or torch.Tensor.bitwise_xor	y	右操作数张量，数据类型为整数或布尔类型。	Right-hand tensor operand with an integer or Boolean dtype.
-torch.Tensor.bitwise_and	@return	返回当前张量与 y 逐元素按位与的结果张量。	Returns a tensor containing the elementwise bitwise AND of the receiver and y.
-torch.Tensor.bitwise_and	@note	当前张量也必须为整数或布尔类型。也可写作 self & y。	The receiver must also have an integer or Boolean dtype. This operation is also available as self & y.
+torch.Tensor.bitwise_and torch.Tensor.bitwise_or torch.Tensor.bitwise_xor	input	调用方法的整数或布尔张量，使用实例调用时自动传入。	Integer or Boolean tensor supplied automatically by a bound method call.
+torch.Tensor.bitwise_and torch.Tensor.bitwise_or torch.Tensor.bitwise_xor	other	与当前张量可广播的整数或布尔张量，也可以是整数或布尔标量。	Integer or Boolean tensor broadcastable with the receiver, or an integer or Boolean scalar.
+torch.Tensor.bitwise_left_shift torch.Tensor.bitwise_right_shift	input	调用方法的整数张量，使用实例调用时自动传入。	Integer tensor supplied automatically by a bound method call.
+torch.Tensor.bitwise_left_shift torch.Tensor.bitwise_right_shift	other	移位位数，可传入整数或与当前张量可广播的整数张量。	Shift counts as an integer or an integer tensor broadcastable with the receiver.
+torch.Tensor.bitwise_left_shift	@return	返回将当前张量各元素左移相应位数后的张量。	Returns the elements of the receiver shifted left by the corresponding bit counts.
+torch.Tensor.bitwise_right_shift	@return	返回将当前张量各元素右移相应位数后的张量。	Returns the elements of the receiver shifted right by the corresponding bit counts.
+torch.Tensor.bitwise_and	@return	返回当前张量与 other 逐元素按位与的结果张量。	Returns a tensor containing the elementwise bitwise AND of the receiver and other.
+torch.Tensor.bitwise_and	@note	当前张量也必须为整数或布尔类型。也可写作 self & other。	The receiver must also have an integer or Boolean dtype. This operation is also available as self & other.
 torch.Tensor.bitwise_not	@return	返回对当前张量逐元素按位取反的结果张量。	Returns a tensor containing the elementwise bitwise complement of the receiver.
 torch.Tensor.bitwise_not	@note	当前张量的数据类型须为整数或布尔类型。	The receiving tensor must have an integer or Boolean dtype.
-torch.Tensor.bitwise_or	@return	返回当前张量与 y 逐元素按位或的结果张量。	Returns a tensor containing the elementwise bitwise OR of the receiver and y.
-torch.Tensor.bitwise_or	@note	当前张量也必须为整数或布尔类型。也可写作 self | y。	The receiver must also have an integer or Boolean dtype. This operation is also available as self | y.
-torch.Tensor.bitwise_xor	@return	返回当前张量与 y 逐元素按位异或的结果张量。	Returns a tensor containing the elementwise bitwise XOR of the receiver and y.
-torch.Tensor.bitwise_xor	@note	当前张量也必须为整数或布尔类型。也可写作 self ^ y。	The receiver must also have an integer or Boolean dtype. This operation is also available as self ^ y.
+torch.Tensor.bitwise_or	@return	返回当前张量与 other 逐元素按位或的结果张量。	Returns a tensor containing the elementwise bitwise OR of the receiver and other.
+torch.Tensor.bitwise_or	@note	当前张量也必须为整数或布尔类型。也可写作 self | other。	The receiver must also have an integer or Boolean dtype. This operation is also available as self | other.
+torch.Tensor.bitwise_xor	@return	返回当前张量与 other 逐元素按位异或的结果张量。	Returns a tensor containing the elementwise bitwise XOR of the receiver and other.
+torch.Tensor.bitwise_xor	@note	当前张量也必须为整数或布尔类型。也可写作 self ^ other。	The receiver must also have an integer or Boolean dtype. This operation is also available as self ^ other.
 torch.Tensor.bmm	other	右侧三维张量。若当前张量的形状为 (B, M, K)，则其形状为 (B, K, N)。	Right-hand 3-D tensor of shape (B, K, N) when the receiving tensor has shape (B, M, K).
 torch.Tensor.bmm	@return	返回形状为 (B, M, N) 的张量，每个批次位置分别计算对应矩阵的乘积。	Returns a tensor of shape (B, M, N) containing the matrix product for each corresponding pair in the batches.
 torch.Tensor.bmm	@note	此方法调用 Jittor 的 matmul。	This method delegates to Jittor's matmul.
@@ -6102,13 +6117,7 @@ torch.Tensor.logical_xor	@return	返回逐元素逻辑异或的结果张量，�
 torch.Tensor.lt_	other	逐元素小于比较的右操作数。	Right-hand operand of the elementwise less-than comparison.
 torch.Tensor.lt_	@return	逐元素判断当前张量的值是否小于 other，将比较结果转换为当前张量的数据类型后原地写回，并返回当前张量。	Compares each element of the current tensor with other, casts the comparison result to the current tensor’s dtype, writes it back in place, and returns the current tensor.
 torch.Tensor.lt_	@note	如果当前张量是数值类型，比较为真写入 1，为假写入 0。	For a numeric tensor, true is written as 1 and false as 0.
-torch.Tensor.mapped_add_layer_norm	b	与接收张量相加的张量。	Tensor to add to the receiver.
-torch.Tensor.mapped_add_layer_norm	weight	层归一化的缩放张量。	Scale tensor for layer normalization.
-torch.Tensor.mapped_add_layer_norm	bias	层归一化的偏移张量。	Offset tensor for layer normalization.
-torch.Tensor.mapped_add_layer_norm	normalized_shape	参与归一化的末尾维度的形状，不能为空。	Nonempty shape of the trailing dimensions to normalize.
-torch.Tensor.mapped_add_layer_norm torch.Tensor.mapped_layer_norm	eps	加到方差上的数值稳定项，必须有限且非负，默认为 1e-5。	Stability term added to the variance. Must be finite and nonnegative. Defaults to 1e-5.
-torch.Tensor.mapped_add_layer_norm	@return	生成归一化后的张量和归一化前的逐元素和，两者的数据类型均与接收张量相同。	Produces the normalized tensor and the elementwise sum before normalization, both with the receiver's dtype.
-torch.Tensor.mapped_add_layer_norm	@note	需要映射加速器后端。所有张量参数的数据类型必须一致，为 float16、bfloat16 或 float32。	Requires a mapped accelerator backend. All tensor operands must share a dtype, chosen from float16, bfloat16, or float32.
+torch.Tensor.mapped_layer_norm	eps	加到方差上的数值稳定项，必须有限且非负，默认为 1e-5。	Stability term added to the variance. Must be finite and nonnegative. Defaults to 1e-5.
 torch.Tensor.mapped_conv2d	weight	卷积核张量，秩必须与输入相同。	Convolution kernel tensor. Its rank must match the input rank.
 torch.Tensor.mapped_conv2d	bias	偏置张量序列。传空序列表示无偏置，或传入一个与输入数据类型相同的张量。	Bias tensor sequence, empty for no bias, or containing one tensor with the input dtype.
 torch.Tensor.mapped_conv2d	stride	各空间轴上的卷积步幅。	Convolution stride along each spatial axis.
@@ -6597,6 +6606,8 @@ torch.baddbmm	@return	返回 beta 缩放的 input 与 alpha 缩放的批量矩�
 torch.baddbmm	@note	input 是加数，batch1 和 batch2 是矩阵乘法的左右操作数。alpha 和 beta 默认均为 1。beta 为 0 时忽略 input 的值。	input is the addend, and batch1 and batch2 are the left and right matrix operands. alpha and beta both default to 1. When beta is zero, the values of input are ignored.
 torch.bernoulli	@return	返回与输入形状相同的张量，每个元素为 0 或 1。对应的概率值决定该元素取 1 的概率。	Returns a tensor of the same shape as the input, with each element sampled as either 0 or 1. The corresponding probability determines the chance of drawing 1.
 torch.bernoulli	@note	默认使用输入张量的元素作为概率，也可通过 p 为所有元素指定同一个概率。概率应在 [0, 1] 内。可通过 generator 指定随机数生成器。	By default, the input tensor supplies the probabilities. Pass p to use one probability for all elements. Probabilities should lie in [0, 1]. Pass generator to specify the random number generator.
+torch.bitwise_and torch.bitwise_or torch.bitwise_xor	input	按位运算的左操作数，通常是整数或布尔张量。	Left operand, usually an integer or Boolean tensor.
+torch.bitwise_and torch.bitwise_or torch.bitwise_xor	other	与 input 可广播的右操作数。至少一个操作数须为张量。	Right operand broadcastable with input. At least one operand must be a tensor.
 torch.bitwise_and	@return	返回两个操作数逐元素按位与的结果。对于布尔张量，结果等同于逐元素逻辑与。	Returns the elementwise bitwise AND of the two operands. For Boolean tensors, this is elementwise logical AND.
 torch.bitwise_and	@note	可传入两个整数或布尔类型的张量作为操作数。	Pass two integer or Boolean tensors as operands.
 torch.bitwise_left_shift	input	要进行按位左移的整数输入。	Integer input whose bits are shifted left.

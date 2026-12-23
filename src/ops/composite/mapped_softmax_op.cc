@@ -30,6 +30,14 @@ MappedSoftmaxOp::MappedSoftmaxOp(Var* x, int dim) : x(x), dim(dim) {
 }
 
 VarPtr MappedSoftmaxOp::grad(Var* out, Var* dout, Var* v, int v_index) {
+    // Low-precision router weights can return a reduced-precision adjoint.
+    // Evaluate the softmax Jacobian in the saved probability's FP32 dtype.
+    if (y->dtype() == ns_float32 &&
+        (dout->dtype() == ns_bfloat16 || dout->dtype() == ns_float16)) {
+        static auto cast = op_constructor<VarPtr, Var*, NanoString>("unary");
+        auto promoted = cast(dout, ns_float32);
+        return make_mapped_softmax_bwd(promoted.ptr, y, dim);
+    }
     return make_mapped_softmax_bwd(dout, y, dim);
 }
 

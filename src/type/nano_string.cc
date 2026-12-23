@@ -68,6 +68,7 @@ static unordered_set<string> unary_ops = {
     "bitwise_not",
     "log",
     "log1p",
+    "expm1",
     "exp",
     "sqrt",
     "round",
@@ -107,6 +108,7 @@ static unordered_set<string> unary_ops = {
 static unordered_set<string> float_ops = {
     "log",
     "log1p",
+    "expm1",
     "exp",
     "sqrt",
     "mean",
@@ -198,8 +200,11 @@ static unordered_set<string> no_need_back_in = {
     "isfinite",
 };
 
+// Divide is intentionally absent: its denominator gradient reads the
+// forward quotient, so the output must remain live until backward consumes it.
 static unordered_set<string> no_need_back_out = {
     "log1p",
+    "expm1",
     "void",
     "cast",
     "negative",

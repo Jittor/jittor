@@ -82,6 +82,22 @@ class TestNeoxRopeInference(unittest.TestCase):
         for dtype in ("float32", "bfloat16"):
             self._check((2, 4, 17, 64), (2, 1, 17, 64), dtype, seq_major=True)
 
+    def test_pending_bf16_source_is_released_with_the_output(self):
+        from jittor.backends.cuda.kernels.nn import rms_norm_cuda as kernels
+
+        with jt.no_grad(), jt.flag_scope(auto_flush_ops=0, backend_fallback="error"):
+            x = jt.array(self.rs.randn(2, 4, 17, 64).astype(np.float32)).bfloat16()
+            # Dense, independent rotation factors retain the full head width.
+            cos = jt.array(self.rs.randn(2, 1, 17, 64).astype(np.float32)).bfloat16()
+            sin = jt.array(self.rs.randn(2, 1, 17, 64).astype(np.float32)).bfloat16()
+            out = try_dispatch("nn.neox_rope.inference", x, cos, sin)
+            self.assertIsNotNone(out)
+            key = int(out.var_ptr)
+            self.assertIs(kernels._lookup_neox_rope_bf16_src(out)[0], x)
+            self.assertIn(key, kernels._NEOX_ROPE_BF16_SRC)
+            del out
+            self.assertNotIn(key, kernels._NEOX_ROPE_BF16_SRC)
+
     def test_declines_with_grad(self):
         x = jt.randn((1, 4, 8, 64), dtype="float32").start_grad()
         c = jt.randn((1, 1, 8, 64), dtype="float32")

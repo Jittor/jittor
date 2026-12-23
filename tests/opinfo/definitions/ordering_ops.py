@@ -37,13 +37,11 @@ jittor module at import) overrides these:
     test_ops compares ``.values``; ``.values`` is differentiable (argsort-gather).
   * ``jt.topk(x, k, dim=-1, largest=True, sorted=True)`` -> ``_TopK(values, indices)``.
     Built as ``gather(x, dim, argsort(...)[:k])`` -> values are differentiable.
-  * ``jt.argsort(x, dim=-1, descending=False)`` -> indices-only int64 Var
-    (NB: jittor's *native* argsort returns ``(index, value)``; the torch-compat
-    module-level override returns indices only -- the form ``jt.argsort`` resolves to).
-``jt.kthvalue(input, k, dim=None, keepdim=False)`` (``jittor.misc``) ->
-``(values, indices)`` plain tuple. ``jt.median(x)`` returns the global value;
-``jt.median(x, dim=..., keepdim=...)`` returns Torch-style ``(values, indices)``
-under the compatibility installer, and this harness compares ``.values``.
+  * ``jt.argsort(x, dim=-1, descending=False)`` returns indices and values.
+    The reference here checks the indices.
+  * ``jt.kthvalue(input, k, dim=None, keepdim=False)`` returns values and indices.
+  * ``jt.median(x)`` returns a scalar. With a dimension the compatibility
+    installer returns a pair and the harness compares its ``.values``.
 
 WHAT IS MARKED NON-DIFFERENTIABLE / WHY
 ---------------------------------------
@@ -104,23 +102,11 @@ def argsort_ref(x, dim=-1, descending=False):
 
 
 def kthvalue_ref(x, k, dim=None, keepdim=False):
-    """torch kthvalue(input, k) -> (values, indices) for the k-th SMALLEST (1-indexed);
-    we wrap the op to return values only, so the ref returns the k-th smallest VALUE.
-    dim=None reduces the last axis (jittor's kthvalue maps None -> -1).
-
-    Matches a jittor quirk: ``jittor.misc.tensor_ops.kthvalue`` only squeezes the
-    reduced axis when ``indices.ndim > 1``, so for a 1-D INPUT the result stays (1,)-shaped
-    even with keepdim=False. The ref reproduces that (squeeze only when x.ndim > 1)."""
-    d = -1 if dim is None else dim
-    s = np.sort(x, axis=d)
-    nd = x.ndim
-    dd = d if d >= 0 else d + nd
-    sl = [slice(None)] * nd
-    sl[dd] = slice(k - 1, k)                 # k is 1-indexed
-    out = s[tuple(sl)]
-    if not keepdim and nd > 1:               # 1-D input: op leaves the (1,) axis intact
-        out = np.squeeze(out, axis=dd)
-    return np.ascontiguousarray(out)
+    """Select the 1-indexed k-th smallest value, preserving only requested axes."""
+    axis = -1 if dim is None else dim
+    index = [k - 1] if keepdim else k - 1
+    # ascontiguousarray would promote the result of a vector reduction to (1,).
+    return np.asarray(np.take(np.sort(x, axis=axis), index, axis=axis))
 
 
 def median_ref(x, dim=None, keepdim=False):
@@ -148,21 +134,11 @@ def median_ref(x, dim=None, keepdim=False):
 
 
 # ---------------------------------------------------------------- op wrappers
-# kthvalue returns a bare (values, indices) tuple (NOT a namedtuple), so the harness'
-# ``hasattr(out, "values")`` check would not fire and it would try to compare the
-# 2-tuple against a single ref array. Wrap to return VALUES only -- the differentiable
-# half -- so both the forward compare and gradcheck see a single Var.
-
+# Select the differentiable half of each reduction here. A blanket
+# "take [0]" in the harness would lose outputs of split, chunk and slogdet.
 def _kthvalue_values(x, k, dim=None, keepdim=False):
     return jt.kthvalue(x, k, dim=dim, keepdim=keepdim)[0]
 
-
-# Same reason for the rest of this file's multi-output reductions: jittor returns
-# a plain 2-tuple, not the namedtuple the harness knows how to unwrap, so the
-# compare saw a 2-tuple against one array and failed on shape before any value
-# was looked at. Which half to keep is per operator and belongs here, not in the
-# harness: a blanket "take [0]" also catches `split`, `chunk` and `slogdet`,
-# whose tuples ARE the answer.
 
 def _sort_values(x, dim=-1, descending=False):
     return jt.sort(x, dim, descending=descending)[0]

@@ -13,7 +13,8 @@ def _median_reference(x, dim, keepdim):
     if dim is None:
         flat = x.reshape(-1)
         k = (flat.size - 1) // 2
-        values = np.sort(flat)[k:k + 1]
+        shape = (1,) * x.ndim if keepdim else ()
+        values = np.sort(flat)[k].reshape(shape)
         grad_indices = np.array([np.argsort(flat)[k]], dtype=np.int64)
         return values, grad_indices
 
@@ -56,6 +57,7 @@ class _MedianMixin:
                     expected, selected = _median_reference(source, dim, keepdim)
                     x = jt.array(source)
                     actual = jt.median(x, dim=dim, keepdim=keepdim)
+                    self.assertEqual(tuple(actual.shape), expected.shape)
                     np.testing.assert_array_equal(actual.numpy(), expected)
 
                     weights = np.arange(
@@ -75,6 +77,15 @@ class _MedianMixin:
                             expected_grad, expanded_indices, expanded_weights, axis=axis
                         )
                     np.testing.assert_array_equal(grad, expected_grad)
+
+    def test_full_reduction_splits_the_gradient_between_tied_values(self):
+        for keepdim in (False, True):
+            x = jt.array([[1., 2.], [2., 9.]])
+            median = jt.median(x, keepdim=keepdim)
+            self.assertEqual(tuple(median.shape), (1, 1) if keepdim else ())
+            self.assertEqual(median.item(), 2.)
+            np.testing.assert_array_equal(jt.grad(median.sum(), x).numpy(),
+                                          [[0., 0.5], [0.5, 0.]])
 
     def test_invalid_dimension_raises(self):
         x = jt.array(np.ones((2, 3), dtype=np.float32))

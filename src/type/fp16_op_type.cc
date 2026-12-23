@@ -46,6 +46,7 @@ struct FP16OpType : OpByType {
             {"conj", "($2)"},   // conj(real) is identity (torch parity)
             {"log", "::hlog(($1)($2))"},
             {"log1p", "(($1)::log1pf(float32($2)))"},
+            {"expm1", "(($1)::expm1f(float32($2)))"},
             {"exp", "::hexp(($1)($2))"},
             {"sqrt", "::hsqrt(($1)($2))"},
             // half-to-even, matching numpy/torch and the float32/float64
@@ -97,6 +98,7 @@ struct FP16OpType : OpByType {
             {"conj", "($2)"},   // conj(real) is identity (torch parity)
             {"log", "std::log(($1)($2))"},
             {"log1p", "(($1)std::log1p(float32($2)))"},
+            {"expm1", "(($1)std::expm1(float32($2)))"},
             {"exp", "std::exp(($1)($2))"},
             {"sqrt", "std::sqrt(($1)($2))"},
             {"round", "(($1)std::nearbyint(($2)))"},

@@ -1003,6 +1003,15 @@ UnaryOp::UnaryOp(Var* x, NanoString op) : x(x) {
     set_type(OpType::element);
     ns = op;
     USER_CHECK(ns.is_unary() | ns.is_dtype());
+    if (ns == ns_expm1) {
+        // The public entry tries the device-specific implementation first.
+        // Preserve the existing decomposition for complex and unmatched ACL inputs.
+        const auto backend = query_dispatch_context({x}).backend;
+        if (x->dtype().is_complex() || backend == "acl" || backend == "acl_legacy") {
+            forward(make_binary(make_unary(x, ns_exp), make_number(1, x), ns_subtract));
+            return;
+        }
+    }
     if (ns == ns_log1p) {
         // Complex log and ACL already support this same-device graph. Keep
         // that existing behavior where a precise log1p kernel is unavailable;
@@ -1164,6 +1173,9 @@ VarPtr UnaryOp::grad(Var* out, Var* dout, Var* v, int v_index) {
     }
     if (ns == ns_exp)
         return make_binary(dout, y, ns_multiply);
+    if (ns == ns_expm1)
+        // expm1(x) can round to -1 even when exp(x) is representable.
+        return make_binary(dout, make_unary(x, ns_exp), ns_multiply);
     if (ns == ns_sqrt){
         auto two = make_number(2, x);
         auto twoy = make_binary(two, y, ns_multiply);

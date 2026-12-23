@@ -44,7 +44,6 @@
 #include "ops/broadcast_to_op.h"
 #include "ops/composite/array_op.h"
 #include "ops/composite/code_op.h"
-#include "ops/composite/code_source.h"
 #include "ops/composite/fuse_transpose_op.h"
 #include "ops/composite/index_op.h"
 #include "ops/op_register.h"
@@ -518,7 +517,7 @@ static bool unary_op_supported(NanoString op, NvrtcDType tx, NvrtcDType ty) {
     if (op == ns_relu) return true;
     if (op == ns_round_int || op == ns_floor_int || op == ns_ceil_int)
         return is_float_dtype(tx) && (ty == NvrtcDType::I32 || ty == NvrtcDType::I64);
-    if (op == ns_exp || op == ns_log || op == ns_log1p || op == ns_sqrt ||
+    if (op == ns_exp || op == ns_expm1 || op == ns_log || op == ns_log1p || op == ns_sqrt ||
         op == ns_round || op == ns_floor || op == ns_ceil ||
         op == ns_sin || op == ns_asin || op == ns_sinh || op == ns_asinh ||
         op == ns_cos || op == ns_acos || op == ns_cosh || op == ns_acosh ||
@@ -751,6 +750,7 @@ static std::string emit_unary_expr(NanoString op, const std::string& x, NvrtcDTy
     if (op == ns_exp) return math_fn("expf", "exp");
     if (op == ns_log) return math_fn("logf", "log");
     if (op == ns_log1p) return math_fn("log1pf", "log1p");
+    if (op == ns_expm1) return math_fn("expm1f", "expm1");
     if (op == ns_sqrt) return math_fn("sqrtf", "sqrt");
     if (op == ns_round) return math_fn("rintf", "rint");
     if (op == ns_floor) return math_fn("floorf", "floor");
@@ -3941,14 +3941,8 @@ jit_op_entry_t nvrtc_try_compile_code_op(Op* op, const std::string& jit_key) {
     }
     if (total_dims > 120) return nullptr;
 
-    // Retrieve raw header & src
-    const std::string* hdr_ptr = &cop->cuda_header;
-    const std::string* src_ptr = &cop->cuda_src;
-    if (cop->prepared_cuda_source) {
-        if (!code_source_raw(*cop->prepared_cuda_source, hdr_ptr, src_ptr))
-            return nullptr;
-    }
-    if (!src_ptr || src_ptr->empty()) return nullptr;
+    const std::string *hdr_ptr, *src_ptr;
+    if (!cop->cuda_source_text(hdr_ptr, src_ptr)) return nullptr;
     if (has_disallowed_code_op_construct(*hdr_ptr) || has_disallowed_code_op_construct(*src_ptr))
         return nullptr;
     // Fast eligibility check: requires canonical @ARGS_DEF + @ARGS launch pattern

@@ -284,6 +284,17 @@ def test_backends_without_hardware_are_marked_unverified_not_skipped(snapshot):
             "%s is unverified and the report does not name it" % row.name)
 
 
+def test_decode_reference_agrees_with_generic_grouped_attention(snapshot):
+    assert "sdpa_decode" not in snapshot.row("cpu").ops
+    reference = _run_probe(contract.PROBES["sdpa_decode"], use_cuda=0)
+    with jt.flag_scope(use_cuda=0), jt.no_grad():
+        q, k, v, scale = contract.decode_inputs()
+        generic = jt.nn.scaled_dot_product_attention(
+            jt.array(q), jt.array(k), jt.array(v), scale=scale, enable_gqa=True)
+        np.testing.assert_allclose(generic.numpy(), reference, rtol=2e-4, atol=1e-5)
+
+
+@pytest.mark.cuda
 def test_a_cuda_build_actually_executed_its_cuda_column(snapshot):
     """A build with CUDA may not report its CUDA column as unverified.
 
@@ -303,6 +314,9 @@ def test_a_cuda_build_actually_executed_its_cuda_column(snapshot):
     assert runnable, (
         "jt.has_cuda is true but no registered accelerator row is runnable; "
         "registered=%s" % [(row.name, row.devices) for row in accelerators])
+    if jt.compiler.is_cuda:
+        for op in ("sdpa_decode", "strided_view"):
+            assert snapshot.statuses[("cuda", op)][0] == contract.PASSED, snapshot.cells_for(op)
     passed = sum(1 for row in runnable for op in snapshot.ops
                  if snapshot.statuses[(row.name, op)][0] == contract.PASSED)
     assert passed >= 20, (

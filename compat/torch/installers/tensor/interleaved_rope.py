@@ -53,9 +53,17 @@ def _without_broadcast(value):
 
 def _pair_slice(value, lane, unpacked):
     value = _without_clone(_without_broadcast(value))
-    if value._producer_name() != "getitem":
+    if value.is_finished:
+        # Materializing either unbind(reshape(x)) or x[..., lane::2] drops
+        # its getitem producer. Prove the same lane directly in dense storage.
+        parent = value._materialized_storage_base()
+        if parent is None:
+            return None
+        unpacked = False
+    elif value._producer_name() == "getitem":
+        parent = value._input(0)
+    else:
         return None
-    parent = value._input(0)
     shape, strides = tuple(parent.shape), tuple(parent._storage_strides())
     offset = value._storage_offset() - parent._storage_offset()
     if unpacked:

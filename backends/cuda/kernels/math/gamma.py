@@ -261,7 +261,7 @@ class _CudaGammaSampler(Function):
         from jittor._core.var import device_scope_like
 
         self.alpha = jt.contiguous(alpha)
-        with device_scope_like(alpha, prefer_reference=True), jt.flag_scope(amp_reg=0):
+        with device_scope_like(alpha, prefer_reference=True), jt.flag_scope(amp_reg=jt.amp_flags.disabled):
             seed = jt.random((2,), dtype="float64")
         if seed.device_id != self.alpha.device_id:
             seed = seed.to_device(self.alpha.device_id)

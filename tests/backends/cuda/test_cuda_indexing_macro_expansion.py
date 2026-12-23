@@ -6,6 +6,17 @@ from pathlib import Path
 import pytest
 
 
+def _tokens(body):
+    # Whitespace may separate two identifiers as well as punctuation.
+    return re.findall(r"\w+|[^\s\w]", body)
+
+
+def test_tokenization_preserves_identifier_and_cast_boundaries():
+    assert _tokens("(Ti) dp[did]") == _tokens("(Ti)dp[did]")
+    assert _tokens("atomic Add") != _tokens("atomicAdd")
+    assert _tokens("(Td) dp[did]") != _tokens("(Ti) dp[did]")
+
+
 @pytest.mark.parametrize("operation,expected", [
     ("void", "op[iid] = (Ti)dp[did]"),
     ("add", "atomicAdd(&op[iid], (Ti)dp[did])"),
@@ -26,10 +37,8 @@ def test_cuda_scatter_update_expands_the_selected_atomic_implementation(operatio
     # Macro declarations contain every atomic spelling even in the broken
     # implementation. Inspect the expanded function, not the prefix or defines.
     body = expanded.split("void indexing_probe()", 1)[1]
-    # The macro expander may add spaces after the cast. Match the entire
-    # statement so an extra plain assignment cannot mask a broken atomic.
-    tokens = re.compile(r"\w+|[^\s\w]")
-    assert tokens.findall(body) == tokens.findall("{ " + expected + "; }"), body
+    # An extra plain assignment next to a correct atomic call must fail.
+    assert _tokens(body) == ["{", *_tokens(expected), ";", "}"], body
 
 
 def test_cuda_scatter_update_retains_the_general_operator_expansion():

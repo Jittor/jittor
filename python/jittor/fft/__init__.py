@@ -27,9 +27,8 @@ _interleaved_dft_cache_bytes = 0
 def _cached_interleaved_dft(kind, length, scale, real_dtype, like):
     """Build and cache a single interleaved real GEMM matrix for 1-D FFT/RFFT/IRFFT.
 
-    Using a single interleaved matrix lets rfft/irfft/fft/ifft execute in ONE
-    aclnnMatmul plus zero-copy view_as_real/view_as_complex (no separate cos/sin
-    matmuls, no .real/.imag extraction, no stack/_make_complex copy).
+    A single matmul on paired real and imaginary components avoids separate
+    sine and cosine products and the mirrored half-spectrum in irfft.
     """
     global _interleaved_dft_cache_bytes
     context = dispatch_context(like)
@@ -556,19 +555,21 @@ def _cpu_fft(value, kind, length, dim, norm):
     return _CPUFFT.apply(value, shape, out_dtype, forward, adjoint)
 
 
-def _fft_core(value, size, dim, inverse, norm=None):
+def _fft_core(value, size, dim, inverse, norm=None, *, keep=None):
     probe = value.real if isinstance(value, _ComplexNumber) else value
     backend = dispatch_context(probe).backend
     if backend == "cpu":
         length = probe.shape[dim] if size is None else size
-        return _cpu_fft(value, "ifft" if inverse else "fft", length, dim, norm)
+        kind = "rfft" if keep is not None else ("ifft" if inverse else "fft")
+        return _cpu_fft(value, kind, length, dim, norm)
     if backend == "cuda":
-        fast = _cufft_1d(value, size, dim, inverse, norm=norm)
+        fast = _cufft_1d(value, size, dim, inverse, norm=norm, keep=keep)
         if fast is not None:
             return fast
     value, restore = _to_last(value, dim)
     if (
         isinstance(value, jt.Var)
+        and keep is None
         and _jittor_dtype_name(value.dtype) == "complex64"
         and dispatch_context(value).backend == "acl"
     ):
@@ -592,7 +593,24 @@ def _fft_core(value, size, dim, inverse, norm=None):
     real = _resize_last(real0, size)
     imag = _resize_last(imag0, size) if imag0 is not None else None
     length = real.shape[-1]
+    if (keep is not None and imag is None and not inverse and 0 < length <= 4096
+            and _jittor_dtype_name(real.dtype) != "float64"
+            and dispatch_context(real).backend == "acl"):
+        with device_scope_like(real):
+            scale = _fft_norm_scale(length, False, norm)
+            weights = _cached_interleaved_dft("rfft", length, scale, "float32", real)
+            pairs = jt.matmul(real.float32(), weights).reshape(list(real.shape[:-1]) + [keep, 2])
+            output = jt.nn.view_as_complex(pairs)
+            return output if restore is None else output.permute(*restore)
+
     cosine, sine = _dft_mats(length, inverse, real)
+    if keep is not None:
+        # Compute the nonnegative frequencies before packing complex storage.
+        cosine, sine = cosine[:keep], sine[:keep]
+        if real.dtype != cosine.dtype:
+            real = real.cast(cosine.dtype)
+        if imag is not None and imag.dtype != cosine.dtype:
+            imag = imag.cast(cosine.dtype)
 
     out_real = jt.matmul(real, cosine.transpose(1, 0))
     out_imag = jt.matmul(real, sine.transpose(1, 0))
@@ -717,59 +735,7 @@ def rfft(input, n=None, dim=-1, norm=None):
                 return res
     length = input.shape[dim] if n is None else n
     keep = length // 2 + 1
-    probe = input.real if isinstance(input, _ComplexNumber) else input
-    backend = dispatch_context(probe).backend
-    if backend == "cpu":
-        return _cpu_fft(input, "rfft", length, dim, norm)
-    if backend == "cuda":
-        fast = _cufft_1d(input, n, dim, False, norm=norm, keep=keep)
-        if fast is not None:
-            return fast
-    value, restore = _to_last(input, dim)
-    if (
-        isinstance(value, jt.Var)
-        and not value.dtype.is_complex()
-        and dispatch_context(value).backend == "acl"
-    ):
-        real = _resize_last(value, n)
-        length = int(real.shape[-1])
-        keep = length // 2 + 1
-        real_dtype = "float64" if _jittor_dtype_name(real.dtype) == "float64" else "float32"
-        if real_dtype == "float32" and length > 0 and length <= 4096:
-            scale = _fft_norm_scale(length, False, norm)
-            w_mat = _cached_interleaved_dft("rfft", length, scale, real_dtype, real)
-            x_in = real if _jittor_dtype_name(real.dtype) == real_dtype else real.cast(real_dtype)
-            out_ri = jt.matmul(x_in, w_mat)
-            out_pair = out_ri.reshape(list(x_in.shape[:-1]) + [keep, 2])
-            output = jt.nn.view_as_complex(out_pair)
-            if restore is not None:
-                output = output.permute(*restore)
-            return output
-    real0, imag0 = _real_imag(value)
-    real = _resize_last(real0, n)
-    length = real.shape[-1]
-    keep = length // 2 + 1
-    cosine, sine = _dft_mats(length, False, real)
-    if real.dtype != cosine.dtype:
-        real = real.cast(cosine.dtype)
-    cos_t = cosine[:keep].transpose(1, 0)
-    sin_t = sine[:keep].transpose(1, 0)
-    out_real = jt.matmul(real, cos_t)
-    out_imag = jt.matmul(real, sin_t)
-    if imag0 is not None:
-        imag = _resize_last(imag0, n)
-        if imag.dtype != cosine.dtype:
-            imag = imag.cast(cosine.dtype)
-        out_real = out_real - jt.matmul(imag, sin_t)
-        out_imag = out_imag + jt.matmul(imag, cos_t)
-    scale = _fft_norm_scale(length, False, norm)
-    if scale != 1.0:
-        out_real = out_real * scale
-        out_imag = out_imag * scale
-    output = _make_complex(out_real, out_imag)
-    if restore is not None:
-        output = output.permute(*restore)
-    return output
+    return _fft_core(input, n, dim, False, norm, keep=keep)
 
 
 def _resize_at(value, dim, size):
@@ -856,6 +822,15 @@ def _cufft_irfft_1d(value, length, dim, norm=None):
         return out_real
 
 
+def _use_interleaved_irfft(value):
+    if not isinstance(value, jt.Var) or _jittor_dtype_name(value.dtype) != "complex64":
+        return False
+    backend = dispatch_context(value).backend
+    # CUDA inference already uses cuFFT. For a differentiable transform,
+    # keep the half-spectrum packed for both the forward and adjoint GEMMs.
+    return backend == "acl" or (backend == "cuda" and not jt.flags.no_grad and value.requires_grad)
+
+
 def irfft(input, n=None, dim=-1, norm=None):
     transformed = try_dispatch("fft.irfft", input, n, dim, norm)
     if transformed is not None:
@@ -872,11 +847,7 @@ def irfft(input, n=None, dim=-1, norm=None):
                 res = _cufft_eager_irfft(input, length, float(scale))
                 if res is not None:
                     return res
-    if (
-        isinstance(input, jt.Var)
-        and _jittor_dtype_name(input.dtype) == "complex64"
-        and dispatch_context(input).backend == "acl"
-    ):
+    if _use_interleaved_irfft(input):
         moved, restore = _to_last(input, dim)
         half = int(moved.shape[-1])
         length = (2 * (half - 1)) if n is None else int(n)

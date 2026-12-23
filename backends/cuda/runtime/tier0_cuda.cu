@@ -250,6 +250,7 @@ __device__ __forceinline__ float t0_apply_unary_f32(T0UnaryOp op, float x, T0DTy
         case T0UnaryOp::Exp:      return ::expf(x);
         case T0UnaryOp::Log:      return ::logf(x);
         case T0UnaryOp::Log1p:    return ::log1pf(x);
+        case T0UnaryOp::Expm1:    return ::expm1f(x);
         case T0UnaryOp::Sqrt:     return ::sqrtf(x);
         case T0UnaryOp::Round:    return ::rintf(x);
         case T0UnaryOp::Floor:    return ::floorf(x);
@@ -290,6 +291,7 @@ __device__ __forceinline__ double t0_apply_unary_f64(T0UnaryOp op, double x) {
         case T0UnaryOp::Exp:      return ::exp(x);
         case T0UnaryOp::Log:      return ::log(x);
         case T0UnaryOp::Log1p:    return ::log1p(x);
+        case T0UnaryOp::Expm1:    return ::expm1(x);
         case T0UnaryOp::Sqrt:     return ::sqrt(x);
         case T0UnaryOp::Round:    return ::rint(x);
         case T0UnaryOp::Floor:    return ::floor(x);

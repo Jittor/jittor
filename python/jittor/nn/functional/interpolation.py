@@ -81,6 +81,29 @@ def _antialias_weights(in_size, out_size, ratio, mode, dtype):
     return jt.ternary(valid, index, in_size), weights / jt.ternary(total != 0, total, 1)
 
 
+def _antialias_gather_samples(image, extent, axis, index):
+    """Sample one spatial axis through gather's additive-scatter gradient."""
+    before = math.prod(image.shape[:axis])
+    after = math.prod(image.shape[axis + 1:])
+    in_size = image.shape[axis]
+    taps = index.shape[1]
+    # The portable reindex uses in_size as an out-of-bounds zero sentinel.
+    # Gather requires bounded indices. Mask the sampled values explicitly,
+    # rather than only their weights, so a padded tap never reads NaN/Inf.
+    valid = index < in_size
+    bounded = index.minimum(in_size - 1).cast("int64").reshape((1, extent * taps, 1))
+    bounded = bounded.broadcast((before, extent * taps, after))
+    samples = jt.gather(image.reshape((before, in_size, after)), 1, bounded)
+    mask = valid.reshape((1, extent * taps, 1)).broadcast(samples.shape)
+    samples = jt.ternary(mask, samples, 0)
+    shape = list(image.shape)
+    shape[axis:axis + 1] = [extent, taps]
+    samples = samples.reshape(shape)
+    order = list(range(samples.ndim))
+    order.append(order.pop(axis + 1))
+    return samples.permute(order)
+
+
 def _antialias_axis(image, extent, axis, ratio, mode, dtype, byte_image):
     # Index and filter coefficients depend on geometry alone.
     with jt.no_grad():
@@ -98,7 +121,12 @@ def _antialias_axis(image, extent, axis, ratio, mode, dtype, byte_image):
     shape[axis] = extent
     indices = ["i0", "i1", "i2", "i3"]
     indices[axis] = f"@e0(i{axis}, i4)"
-    samples = image.reindex([*shape, taps], indices, extras=[index])
+    if dispatch_context(image).backend == "acl":
+        # ACL provides gather/scatter-add, while a reindex gradient would
+        # require an unsupported generic reindex_reduce fusion.
+        samples = _antialias_gather_samples(image, extent, axis, index)
+    else:
+        samples = image.reindex([*shape, taps], indices, extras=[index])
     weights_shape = [1, 1, 1, 1, taps]
     weights_shape[axis] = extent
     result = (samples * weights.reshape(weights_shape)).sum(-1)
@@ -120,16 +148,19 @@ def _interpolate_antialiased(image, size, scale_factor, mode, align_corners,
     if image.ndim != 4 or mode not in ("bilinear", "bicubic", "lanczos"):
         raise ValueError("antialias=True requires a 4-D input and bilinear or bicubic (or lanczos) mode")
     backend = dispatch_context(image).backend
-    if backend not in ("cpu", "cuda", "rocm"):
+    if backend not in ("cpu", "cuda", "acl", "rocm"):
         raise NotImplementedError(f"antialias=True is not implemented for {backend}")
     input_size = tuple(image.shape[-2:])
     size, factors = _antialias_size(input_size, size, scale_factor, recompute_scale_factor)
     if min(*input_size, *size) <= 0 or image.shape[1] <= 0:
         raise RuntimeError("antialiased interpolation requires positive channel and spatial sizes")
     dtype = dtype_name(image.dtype)
-    supported = ("float32", "float64", "uint8") if backend == "cpu" else (
-        "float16", "bfloat16", "float32", "float64"
-    )
+    if backend == "cpu":
+        supported = ("float32", "float64", "uint8")
+    elif backend == "acl":
+        supported = ("float16", "bfloat16", "float32")
+    else:
+        supported = ("float16", "bfloat16", "float32", "float64")
     if dtype not in supported:
         raise NotImplementedError(f"antialias=True is not implemented for {dtype} on {backend}")
     tracks_grad = not jt.flags.no_grad and image.requires_grad

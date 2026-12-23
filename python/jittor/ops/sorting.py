@@ -149,7 +149,7 @@ def unique(
 
     if dim is None and isinstance(input, Var) and 0 < input.numel() <= 2147483647:
         from .._runtime.dispatch import try_dispatch
-        fast_u = try_dispatch("tensor.unique", input, bool(sorted), bool(return_inverse), bool(return_counts), dim)
+        fast_u = try_dispatch("tensor.unique", input, sorted, return_inverse, return_counts, dim)
         if fast_u is not None:
             return fast_u
     if (dim is None and not return_inverse and not return_counts
@@ -314,8 +314,13 @@ def unique_consecutive(input, return_inverse=False, return_counts=False, dim=Non
             # Build the run starts without concatenating into a temporary
             # via setitem. The read-only mask can run in a step shape prefix.
             with placement_scope_like(flat):
-                first = jt.index(flat.shape, 0) == 0
-            previous = flat.reindex(flat.shape, ["i0-1"])
+                position = jt.index(flat.shape, 0)
+                first = position == 0
+            # Clamp the preceding coordinate at the first element, whose
+            # value is ignored by `first`. Gather keeps the shift in the
+            # device indexing path, including ACL, where a generic reindex
+            # expression has no registered fused implementation.
+            previous = flat.gather(0, (position - 1).maximum(0))
             keep = first | (flat != previous)
             indices = jt.where(keep)[0]
             from .._runtime.step_capture import keep_shape_dependency

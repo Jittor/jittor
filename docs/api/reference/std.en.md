@@ -12,12 +12,12 @@ Compute sample standard deviation to measure how far observations spread around 
 |---|---|---|---|
 | `x` | jt.Var | Required | Observations, preferably floating point. Complex inputs use squared magnitudes of deviations. |
 | `dim` | int or None | `None` | Combine all elements by default or specify a single axis. Negative axis indices are supported. |
-| `keepdim` | bool | `False` | For a specified axis, set to `True` to retain the reduced axis at length 1. |
+| `keepdim` | bool | `False` | Keep each reduced axis with length 1. |
 | `keepdims` | bool or None | `None` | Overrides `keepdim` when supplied with a non-`None` value. |
 
 ## Calculation and return value
 
-Returns a `jt.Var`. For real observations with mean `m`, the result is `sqrt(sum((x - m) ** 2) / (N - 1))`. For input `(B, T, D)`, `dim=1` gives `(B, D)` or `(B, 1, D)` with the axis retained. The current `dim=None` branch returns a global scalar even when axis retention is requested.
+Returns a `jt.Var`. For real observations with mean `m`, the result is `sqrt(sum((x - m) ** 2) / (N - 1))`. For input `(B, T, D)`, `dim=1` gives `(B, D)` or `(B, 1, D)` with the axis retained. When `dim=None`, the default result is a scalar of shape `()`. With `keepdim=True`, all three axes remain and the shape is `(1, 1, 1)`.
 
 ## Correction and gradients
 
@@ -40,4 +40,5 @@ assert s.sync().location() == "cpu" and list(s.shape) == [2, 1]
 assert s.tolist() == [[2.], [0.]]
 assert dx.tolist() == [[-0.5, 0., 0.5], [0., 0., 0.]]
 assert jt.var(x, dim=1, correction=1).tolist() == [4., 0.]
+assert tuple(jt.std(x, keepdims=True).shape) == (1, 1)
 ```

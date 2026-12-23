@@ -45,7 +45,7 @@ class TestCuttUnavailableIsNotSkipped(unittest.TestCase):
         helper.get_library_ops = lambda name, load=False: None
         raised = None
         try:
-            with unittest.mock.patch.dict(os.environ, {"use_cutt": "1"}):
+            with unittest.mock.patch.dict(os.environ, {"JT_BUILD_USE_CUTT": "1"}):
                 try:
                     helper.require_cutt_ops()
                 except BaseException as exc:  # SkipTest is not an Exception
@@ -67,7 +67,7 @@ class TestCuttUnavailableIsNotSkipped(unittest.TestCase):
         if not _test_capability.check_accelerator('cuda', backend=jt).enabled:
             self.skipTest("no CUDA on this machine")
         import _helpers.cutt as helper
-        with unittest.mock.patch.dict(os.environ, {"use_cutt": "0"}):
+        with unittest.mock.patch.dict(os.environ, {"JT_BUILD_USE_CUTT": "0"}):
             with self.assertRaises(unittest.SkipTest):
                 helper.require_cutt_ops()
 

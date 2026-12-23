@@ -604,7 +604,7 @@ def iinfo(dtype):
 
 
 def expm1(x):
-    import jittor as jt
+    """Compute exp(x) - 1 without cancelling small real inputs."""
     res = _BACKEND_UNARY_EXT(x, 5, 0.0, 0.0, 0)
     if res is not None:
         return res
@@ -613,6 +613,11 @@ def expm1(x):
     fast = try_dispatch("math.expm1", x)
     if fast is not None:
         return fast
+    # The native unary kernel preserves signed zero and the exponential
+    # derivative even when the forward result has rounded to -1.
+    if isinstance(x, Var) and _jittor_dtype_name(x.dtype) in ("float32", "float64"):
+        return _native_ops.unary(x, "expm1")
+    import jittor as jt
     # exp(x) rounds to 1 for small x. Use sinh(x) + 2*sinh(x/2)**2
     # near zero, keeping the leading x unhalved even for subnormals.
     # Bound the arguments of both branches so inactive gradients stay finite.
