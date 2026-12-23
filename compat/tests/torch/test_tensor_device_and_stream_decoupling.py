@@ -14,7 +14,6 @@ Covers:
 import ctypes
 import gc
 import os
-import subprocess
 import sys
 import threading
 
@@ -28,6 +27,7 @@ import jittor as jt
 import jittor_utils
 import jittor._core.var as _var_mod
 from _helpers.capability import require_accelerator
+from _helpers.child_process import run_python_child
 from jittor._core.var import device_scope_like, placement_scope_like
 from jittor._runtime.fallback import forbid_backend_fallbacks
 
@@ -933,10 +933,8 @@ def test_external_stream_cublas_lifecycle_and_multigpu_placement():
             "    assert y.device.index == dev and z.device.index == dev\n"
             "print('MULTIGPU_TEARDOWN_OK')\n"
         )
-        proc = subprocess.run(
-            [sys.executable, "-c", child_code],
-            capture_output=True,
-            text=True,
+        proc = run_python_child(
+            ["-c", child_code],
             timeout=120,
             check=False,
         )
@@ -1669,14 +1667,9 @@ with torch.no_grad():
     np.testing.assert_allclose(out_final.cpu().numpy(), ref_bmm, atol=1e-4, rtol=1e-4)
 print("PRIMARY_CTX_CONTRACT_OK")
 '''
-    env = os.environ.copy()
-    env["JITTOR_TORCH_SHIM"] = "1"
-    env["REAL_TORCH_SITE"] = ""
-    proc = subprocess.run(
-        [sys.executable, "-c", child_code],
-        env=env,
-        capture_output=True,
-        text=True,
+    proc = run_python_child(
+        ["-c", child_code],
+        env={"JITTOR_TORCH_SHIM": "1", "REAL_TORCH_SITE": ""},
         timeout=120,
         check=False,
     )

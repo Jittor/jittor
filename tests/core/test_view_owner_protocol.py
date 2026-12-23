@@ -2,7 +2,6 @@
 
 import gc
 import os
-import subprocess
 import sys
 import weakref
 from concurrent.futures import ThreadPoolExecutor
@@ -12,6 +11,7 @@ import pytest
 
 import jittor as jt
 from jittor._runtime.fallback import forbid_backend_fallbacks
+from _helpers.child_process import run_python_child
 from _helpers.device_types import instantiate_device_type_tests
 from _helpers.torch_runtime import torch_shim_loaded
 
@@ -205,12 +205,12 @@ def test_transpose_storage_view_default_and_env_opt_out():
         env.pop("transpose_storage_view", None)
         if override is not None:
             env["JT_TRANSPOSE_STORAGE_VIEW"] = override
-        proc = subprocess.run(
-            [sys.executable, "-c", script],
+        proc = run_python_child(
+            ["-c", script],
             env=env,
+            inherit=False,
+            without_torch_mode=True,
             check=True,
-            capture_output=True,
-            text=True,
         )
         assert expected in proc.stdout.splitlines(), (override, proc.stdout, proc.stderr)
 
