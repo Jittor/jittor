@@ -198,9 +198,30 @@ class TestInstanceDictParticipatesInGC(unittest.TestCase):
         del v.foo
         self.assertFalse(hasattr(v, "foo"))
 
+    def test_native_var_weakrefs_expire_once_with_and_without_cycles(self):
+        for cyclic in (False, True):
+            released = []
+            value = jt.array([1.0])
+            self.assertIs(type(value), jt.Var)
+            if cyclic:
+                value.peer = value
+            reference = weakref.ref(value)
+            finalizer = weakref.finalize(value, released.append, "done")
+            self.assertIs(reference(), value)
+            del value
+            if cyclic:
+                gc.collect()
+            self.assertIsNone(reference())
+            self.assertFalse(finalizer.alive)
+            gc.collect()
+            self.assertEqual(released, ["done"])
+
     def test_var_subtype_converts_and_releases_its_type_and_slots(self):
         class Tensor(jt.Var):
-            __slots__ = ("peer", "__weakref__")
+            __slots__ = ("peer",)
+
+        self.assertGreater(jt.Var.__weakrefoffset__, 0)
+        self.assertEqual(Tensor.__weakrefoffset__, jt.Var.__weakrefoffset__)
 
         type_ref = weakref.ref(Tensor)
         value = Tensor([1.0, 2.0])

@@ -99,5 +99,10 @@ reference/logsumexp.en
 ```
 -->
 
+Native `jt.Var` supports `weakref.ref` and `weakref.finalize`. Weak references track the Python
+wrapper. Other views of the underlying storage can outlive it. Subclasses with `__slots__`
+inherit the weak reference slot. When upgrading, remove any explicit `"__weakref__"`
+entry from the subclass's `__slots__`.
+
 :::{autopublicmodule} jittor
 :::

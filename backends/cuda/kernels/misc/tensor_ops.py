@@ -1212,12 +1212,8 @@ def _record_pending_cumprod(y, x, dim, outer, dim_size, inner, dname):
     if dim_size < 2:
         return
     yid = y.id
-    try:
-        x_ref = weakref.ref(x)
-        weakref.finalize(y, _CUMPROD_PENDING.pop, yid, None)
-    except TypeError:
-        # Native jittor_core.Var does not support weakrefs; skip optional fusion cache.
-        return
+    x_ref = weakref.ref(x)
+    weakref.finalize(y, _CUMPROD_PENDING.pop, yid, None)
     _CUMPROD_PENDING[yid] = (x_ref, int(dim), int(outer), int(dim_size), int(inner), dname)
 
 
