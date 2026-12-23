@@ -23,8 +23,11 @@ struct SetitemOp : Op {
     int bmask;
     NanoString op;
     bool has_const_val = false;
+    bool pending_dynamic_infer = false;
     NanoString const_dtype;
     int64 const_bits = 0;
+    bool needs_shape_reinfer() const override { return pending_dynamic_infer || pending_dynamic_inputs; }
+    bool needs_concrete_shapes_for_grad() const override;
 
     SetitemOp(Var* x, VarSlices&& slices, Var* y, NanoString op=ns_void);
     SetitemOp(Var* x, VarSlices&& slices, int64 const_bits, NanoString const_dtype, NanoString op=ns_void);

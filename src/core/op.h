@@ -52,6 +52,11 @@ struct Op : Node {
     // forward input/output Vars (consumed saved backward state). Fits in the
     // natural alignment padding before `rematerialization_owner`.
     bool saved_state_released = false;
+    // Set when Op::init() ran with at least one unresolved dynamic input;
+    // stays true until resolve_dynamic_inputs re-runs infer_shape() with
+    // concrete inputs (even when the op's own output shape is concrete, e.g.
+    // scalar max/min empty-reduction validation). Fits in alignment padding.
+    bool pending_dynamic_inputs = false;
     // Functional construction provenance; temporary fused wrappers never
     // replace the ownership of their original member producers.
     uint64 rematerialization_owner = 0;
@@ -66,7 +71,16 @@ struct Op : Node {
     // has already established view->share_with(source, offset) in infer_shape(),
     // and requires no deferred gopt or execution-time side effect.
     virtual bool supports_eager_storage_view() const { return false; }
-    virtual bool needs_shape_reinfer() const { return false; }
+    virtual bool needs_shape_reinfer() const { return pending_dynamic_inputs; }
+    // True when this op may materialize or inherit non-contiguous storage
+    // strides once dynamic shape re-inference completes. Dense-output ops
+    // (BinaryOp, UnaryOp, ReduceOp, WhereOp, ContiguousOp, etc.) stay false
+    // even while shapes are dynamic so they do not spawn redundant copies.
+    virtual bool has_unresolved_storage_layout() const { return false; }
+    // True if constructing this op's backward VJP requires concrete shapes
+    // (e.g. dynamic broadcast reduction axes, setitem value-gradient reduction,
+    // reshape target shape) while dynamic inputs/inference are still pending.
+    virtual bool needs_concrete_shapes_for_grad() const { return false; }
     static constexpr uint32 backend_mask = OpBackendAny;
     // The outputs until the op maker takes them over. Inline: almost every op
     // has exactly one, and a heap vector here was an allocation per operator.

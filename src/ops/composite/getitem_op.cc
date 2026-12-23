@@ -190,11 +190,20 @@ void infer_index_slices(Var* in, VarSlices& vs, int& first_oid_of_var, int& var_
             for (int j=0; j<niv; j++) {
                 auto iv_shape_j = iv_shape[niv-j-1];
                 auto& out_shape_j = out_shape[first_oid_of_var+var_dim-j-1];
-                USER_CHECK(out_shape_j == iv_shape_j || out_shape_j == 1 || iv_shape_j == 1) << "Shape not match " >> out_shape_j >> "!="
-                    >> iv_shape_j << "data shape:" << in_shape <<
-                    "slice shape:" << iv_shape;
-                if (out_shape_j == 1)
+                if (out_shape_j >= 0 && iv_shape_j >= 0) {
+                    USER_CHECK(out_shape_j == iv_shape_j || out_shape_j == 1 || iv_shape_j == 1) << "Shape not match " >> out_shape_j >> "!="
+                        >> iv_shape_j << "data shape:" << in_shape <<
+                        "slice shape:" << iv_shape;
+                    if (out_shape_j == 1)
+                        out_shape_j = iv_shape_j;
+                } else if (out_shape_j == 1) {
                     out_shape_j = iv_shape_j;
+                } else if (iv_shape_j != 1) {
+                    if (out_shape_j == 0 || iv_shape_j == 0)
+                        out_shape_j = 0;
+                    else
+                        out_shape_j = -std::max(std::abs(out_shape_j), std::abs(iv_shape_j));
+                }
             }
         } else
         if (s.is_ellipsis()) {
@@ -223,11 +232,13 @@ void infer_index_slices(Var* in, VarSlices& vs, int& first_oid_of_var, int& var_
             i_to_vs[i] = vid++;
             i_to_o[i] = -1;
             auto in_shape_i = in_shape[i];
-            auto& v = s.slice.start;
-            auto index = v;
-            if (v<0) v += in_shape_i;
-            USER_INDEX_CHECK(v>=0 && v<in_shape_i) << "index" << index
-                << "is out of bounds for dimension" << i << "with size" << in_shape_i;
+            if (in_shape_i >= 0) {
+                auto& v = s.slice.start;
+                auto index = v;
+                if (v<0) v += in_shape_i;
+                USER_INDEX_CHECK(v>=0 && v<in_shape_i) << "index" << index
+                    << "is out of bounds for dimension" << i << "with size" << in_shape_i;
+            }
         } else 
         if (s.is_str()) {
             i_to_vs[i] = vid++;
@@ -308,10 +319,15 @@ void GetitemOp::infer_shape() {
     // shape return to use
     StackVector<> out_shape;
     infer_slices(i_to_vs, i_to_o, out_shape);
-    bool known_shape = in->num >= 0;
-    for (int i=0; i<nin && known_shape; ++i)
-        if (in_shape[i] < 0) known_shape = false;
-    storage_view = outputs().size() == 1 && known_shape;
+    bool known_shape = !in->has_dynamic_shape();
+    bool known_layout = known_shape && !in->has_unresolved_storage_layout();
+    bool has_dyn_var_slice = false;
+    for (int i=0; i<vs.n && !has_dyn_var_slice; ++i) {
+        if (vs.slices[i].is_var() && vs.slices[i].var->has_dynamic_shape())
+            has_dyn_var_slice = true;
+    }
+    pending_dynamic_infer = !known_layout || has_dyn_var_slice;
+    storage_view = outputs().size() == 1 && known_layout && !has_dyn_var_slice;
     vector<int64> storage_steps(out_shape.size(), 0);
     int64 storage_offset = 0;
     for (int i=0; i<nin && storage_view; ++i) {
@@ -411,7 +427,10 @@ void GetitemOp::infer_shape() {
     out->set_shape(out_shape.to_nano_vector());
     if (storage_view) {
         out->set_storage_strides(storage_steps);
+        auto old_token = out->peek_storage_version();
         out->share_with(in, storage_offset * in->dsize());
+        if (!out->_outputs.empty() && out->peek_storage_version() != old_token)
+            propagate_deferred_view_saved_versions(this, in, out, old_token);
     }
     if (!out_shape.size()) out->set_flag(VarFlags::_is_scalar);
 
@@ -421,7 +440,13 @@ void GetitemOp::infer_shape() {
     if (outputs().size() > 1) {
         auto out2 = output(1);
         out2->set_shape(in->shape);
-        out2->storage_strides = in->storage_strides;
+        if (known_layout) {
+            out2->storage_strides = in->storage_strides;
+            auto old_tok2 = out2->peek_storage_version();
+            out2->share_with(in);
+            if (!out2->_outputs.empty() && out2->peek_storage_version() != old_tok2)
+                propagate_deferred_view_saved_versions(this, in, out2, old_tok2);
+        }
     }
 
     LOGV(999) << "\ni_to_vs:" << i_to_vs

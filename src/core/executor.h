@@ -113,5 +113,14 @@ void flush_at_module_boundary_entry();
 void flush_pending_non_kept_entry();
 
 Op* load_fused_op(FusedOp& fused_op, vector<int>& fuse_ops, vector<Op*>& ops, int ll, int rr, int64 tt);
+
+// Resolve dynamic-shape producers in wavefront batches and re-infer shapes
+// and infer_shape() validations on pending consumers up to `roots`.
+void resolve_dynamic_inputs(Executor& executor, const vector<Var*>& roots);
+
+// Run `op->infer_shape()` and clear `op->pending_dynamic_inputs` on success;
+// on exception, mark unfinished outputs of `op` and its forward dependents in
+// `ordered[op_index + 1 ..)` as `_execution_failed` before rethrowing.
+void infer_shape_or_mark_failed(Op* op, const vector<Op*>& ordered, size_t op_index);
     
 } // jittor

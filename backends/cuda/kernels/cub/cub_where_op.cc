@@ -37,7 +37,7 @@ CubWhereOp::CubWhereOp(Var* cond, NanoString dtype) : cond(cond) {
 
 void CubWhereOp::infer_shape() {
     auto ndim = cond->shape.size();
-    auto num = -cond->num;
+    auto num = -std::abs(cond->num);
     for (uint i=0; i<ndim; i++)
         outs[i]->set_shape({num});
 }

@@ -35,6 +35,16 @@ def _state():
     return get_install_context(jt).state["autograd_api"]
 
 
+def snapshot_saved_storage_version(tensor):
+    """Capture a saved-tensor version tuple, resolving provisional dynamic
+    shapes or deferred storage layouts first so later materialization cannot
+    trigger a false in-place modification error during backward()."""
+    if not isinstance(tensor, jt.Var):
+        return None
+    tensor._resolve_dynamic_layout_if_needed()
+    return tuple(tensor._saved_storage_version())
+
+
 def save_for_backward(self, *tensors):
     # Forward receives native input tapes. Saving a direct input must retain
     # the caller's gradient edge so a differentiable backward can reach it.
@@ -43,8 +53,7 @@ def save_for_backward(self, *tensors):
     # Keep the existing holder-rebinding guard on the tensors actually saved.
     # Forward intermediates retain their own identity and history.
     self._saved_versions = tuple(
-        (tuple(t._saved_storage_version()) if isinstance(t, jt.Var) else None)
-        for t in self._saved_tensors)
+        snapshot_saved_storage_version(t) for t in self._saved_tensors)
 
 
 def save_for_forward(self, *tensors):

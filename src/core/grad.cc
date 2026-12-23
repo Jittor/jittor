@@ -703,75 +703,192 @@ vector<VarPtr> grad(
     };
     // successors of targets
     auto& ts = scratch.ts;
-    ts.assign(targets.begin(), targets.end());
-    LOGvv << "Size of successors:" << ts.size();
-    {
-        TraversalEpoch epoch("grad_bfs_forward");
-        size_t i = 0;
-        for (Node* node : ts) epoch.mark(node);
-        while (i < ts.size()) {
-            Node* node = ts[i++];
-            if (!can_traverse_forward(node))
-                continue;
-            for (auto& o : node->_outputs) {
-                if (o.index < 0)
+    auto& successors = scratch.successors;
+    auto& gnodes = scratch.gnodes;
+    auto& sorted = scratch.sorted;
+
+    auto collect_grad_subgraph = [&]() {
+        released = loss->flag(VarFlags::_graph_freed) ? static_cast<Node*>(loss) : nullptr;
+        ts.assign(targets.begin(), targets.end());
+        LOGvv << "Size of successors:" << ts.size();
+        {
+            TraversalEpoch epoch("grad_bfs_forward");
+            size_t i = 0;
+            for (Node* node : ts) epoch.mark(node);
+            while (i < ts.size()) {
+                Node* node = ts[i++];
+                if (!can_traverse_forward(node))
                     continue;
-                if (!is_requires_grad_disabled_edge(node, o.node)
-                        && !epoch.marked(o.node)
-                        && can_traverse_forward(o.node)) {
-                    epoch.mark(o.node);
-                    ts.push_back(o.node);
+                for (auto& o : node->_outputs) {
+                    if (o.index < 0)
+                        continue;
+                    if (!is_requires_grad_disabled_edge(node, o.node)
+                            && !epoch.marked(o.node)
+                            && can_traverse_forward(o.node)) {
+                        epoch.mark(o.node);
+                        ts.push_back(o.node);
+                    }
                 }
             }
         }
-    }
-    auto& successors = scratch.successors;
-    successors.reset(ts.size());
-    for (Node* node : ts) successors[node] = 1;
-    auto& gnodes = scratch.gnodes;
-    gnodes.clear();
-    gnodes.reserve(ts.size());
-    if (successors.has(loss))
-        gnodes.push_back(loss);
-    {
-        TraversalEpoch epoch("grad_bfs_backward");
-        size_t i = 0;
-        for (Node* node : gnodes) epoch.mark(node);
-        while (i < gnodes.size()) {
-            Node* node = gnodes[i++];
-            for (auto& in : node->_inputs) {
-                if (in.is_control())
-                    continue;
-                Node* next = in.node;
-                if (is_requires_grad_disabled_edge(next, node)
-                        || epoch.marked(next)
-                        || !successors.has(next))
-                    continue;
-                if (next->is_var() && next->var()->flag(VarFlags::_graph_freed))
-                    released = next;
-                else if (!next->is_var() && next->op()->saved_state_released)
-                    released = next;
-                if (next->is_stop_grad()
-                        || (next->is_var()
-                            && next->var()->flag(VarFlags::_requires_grad_disabled)))
-                    continue;
-                epoch.mark(next);
-                gnodes.push_back(next);
+        successors.reset(ts.size());
+        for (Node* node : ts) successors[node] = 1;
+        gnodes.clear();
+        gnodes.reserve(ts.size());
+        if (successors.has(loss))
+            gnodes.push_back(loss);
+        {
+            TraversalEpoch epoch("grad_bfs_backward");
+            size_t i = 0;
+            for (Node* node : gnodes) epoch.mark(node);
+            while (i < gnodes.size()) {
+                Node* node = gnodes[i++];
+                for (auto& in : node->_inputs) {
+                    if (in.is_control())
+                        continue;
+                    Node* next = in.node;
+                    if (is_requires_grad_disabled_edge(next, node)
+                            || epoch.marked(next)
+                            || !successors.has(next))
+                        continue;
+                    if (next->is_var() && next->var()->flag(VarFlags::_graph_freed))
+                        released = next;
+                    else if (!next->is_var() && next->op()->saved_state_released)
+                        released = next;
+                    if (next->is_stop_grad()
+                            || (next->is_var()
+                                && next->var()->flag(VarFlags::_requires_grad_disabled)))
+                        continue;
+                    epoch.mark(next);
+                    gnodes.push_back(next);
+                }
             }
         }
+        if (released)
+            USER_ERROR << "Trying to backward through the graph a second time. This"
+                << "backward graph was released by an earlier backward with"
+                << "retain_graph=False and cannot be walked again; continuing would"
+                << "silently produce zero gradients. Pass retain_graph=True to the"
+                << "first backward if you need to backward through the same graph"
+                << "twice, or rebuild the forward pass. Released node:" << released;
+        LOGvv << "Size of grad nodes:" << gnodes.size();
+        sorted.clear();
+        toplogical_sort_backward(gnodes, sorted, scratch.topo_deps, [](Node*){});
+    };
+
+    collect_grad_subgraph();
+
+    // Resolve dynamic-shape producers ahead of backward construction ONLY when
+    // an op in the differentiated subgraph builds a shape-dependent VJP (e.g.
+    // dynamic broadcast reduction axes, setitem value-gradient reduction, or
+    // reshape target shapes). Re-collect the subgraph after resolution because
+    // `run_sync` (graph_optimize / BroadcastToOp dropping `y`) may retire nodes.
+    // Purely shape-agnostic dynamic chains (like `(x[x>0]**2).sum()` or
+    // `x[x>0].mean()`) stay completely lazy.
+    bool resolved_any_dynamic = false;
+    unordered_set<Op*> visited_grad_dyn_ops;
+    for (;;) {
+        vector<VarPtr> dyn_hold;
+        vector<Var*> dyn_roots;
+        for (Node* node : sorted) {
+            if (node->is_var()) continue;
+            Op* op = node->op();
+            if (op->needs_concrete_shapes_for_grad() && visited_grad_dyn_ops.insert(op).second) {
+                for (Var* out : op->outputs())
+                    if (out && !out->is_finished()) {
+                        dyn_hold.emplace_back(out);
+                        dyn_roots.push_back(out);
+                    }
+            }
+        }
+        if (dyn_roots.empty()) break;
+        // Retain every unfinished Var in the differentiated subgraph before
+        // prerequisite resolution so failure recovery can propagate
+        // `_execution_failed` to downstream nodes (like `loss`) without ever
+        // dereferencing raw `Node*` pointers retired during `run_sync`.
+        vector<VarPtr> subgraph_vars;
+        subgraph_vars.reserve(sorted.size());
+        for (auto it = sorted.rbegin(); it != sorted.rend(); ++it) {
+            Node* node = *it;
+            if (node->is_var() && !node->var()->is_finished())
+                subgraph_vars.emplace_back(node->var());
+        }
+        try {
+            resolve_dynamic_inputs(runtime_executor(), dyn_roots);
+        } catch (...) {
+            unordered_set<Var*> failed_vars;
+            for (auto& vp : subgraph_vars) {
+                if (vp.ptr && vp.ptr->flag(VarFlags::_execution_failed))
+                    failed_vars.insert(vp.ptr);
+            }
+            if (failed_vars.empty()) {
+                for (auto& vp : dyn_hold) {
+                    if (vp.ptr && !vp.ptr->is_finished()) {
+                        vp.ptr->set_flag(VarFlags::_execution_failed);
+                        failed_vars.insert(vp.ptr);
+                    }
+                }
+            }
+            bool progress = true;
+            while (progress) {
+                progress = false;
+                for (auto& vp : subgraph_vars) {
+                    Var* v = vp.ptr;
+                    if (!v || v->is_finished() || failed_vars.count(v)) continue;
+                    Op* prod = v->input();
+                    if (!prod) continue;
+                    bool dep_failed = false;
+                    for (Var* in : prod->inputs()) {
+                        if (failed_vars.count(in) || in->flag(VarFlags::_execution_failed)) {
+                            dep_failed = true;
+                            break;
+                        }
+                    }
+                    if (dep_failed) {
+                        v->set_flag(VarFlags::_execution_failed);
+                        failed_vars.insert(v);
+                        progress = true;
+                    }
+                }
+            }
+            throw;
+        }
+        resolved_any_dynamic = true;
+        collect_grad_subgraph();
     }
-    if (released)
-        USER_ERROR << "Trying to backward through the graph a second time. This"
-            << "backward graph was released by an earlier backward with"
-            << "retain_graph=False and cannot be walked again; continuing would"
-            << "silently produce zero gradients. Pass retain_graph=True to the"
-            << "first backward if you need to backward through the same graph"
-            << "twice, or rebuild the forward pass. Released node:" << released;
-    LOGvv << "Size of grad nodes:" << gnodes.size();
-    
-    auto& sorted = scratch.sorted;
-    sorted.clear();
-    toplogical_sort_backward(gnodes, sorted, scratch.topo_deps, [](Node*){});
+    if (resolved_any_dynamic) {
+        // Forward-propagate concrete shapes along the fresh backward subgraph
+        // so downstream ops and gradient shape checks observe exact extents.
+        // Share executor.cc's failure-marking helper so a gradient-time
+        // infer_shape() error taints failing outputs & downstream loss vars
+        // and lets subsequent sync_all() / unrelated work recover cleanly.
+        vector<Op*> forward_ops;
+        forward_ops.reserve(sorted.size());
+        for (auto it = sorted.rbegin(); it != sorted.rend(); ++it) {
+            Node* node = *it;
+            if (!node->is_var()) forward_ops.push_back(node->op());
+        }
+        for (size_t idx = 0; idx < forward_ops.size(); ++idx) {
+            Op* op = forward_ops[idx];
+            if (op->is_finished() || op->flag(OpFlags::_no_input_storage)) continue;
+            bool has_dyn_in = false;
+            for (Var* in : op->inputs()) {
+                if (in->has_dynamic_shape() || in->has_unresolved_storage_layout()) {
+                    has_dyn_in = true;
+                    break;
+                }
+            }
+            if (has_dyn_in) continue;
+            bool need_reinfer = op->needs_shape_reinfer();
+            if (!need_reinfer) {
+                for (Var* out : op->outputs()) {
+                    if (out->has_dynamic_shape()) { need_reinfer = true; break; }
+                }
+            }
+            if (need_reinfer)
+                infer_shape_or_mark_failed(op, forward_ops, idx);
+        }
+    }
     auto& grad_nodes = scratch.grad_nodes;
     grad_nodes.reset(sorted.size());
     for (Node* node : sorted) grad_nodes[node] = 1;

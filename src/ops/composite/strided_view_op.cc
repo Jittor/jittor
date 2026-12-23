@@ -219,9 +219,13 @@ StridedViewOp::StridedViewOp(
 }
 
 void StridedViewOp::infer_shape() {
-    CHECK(x->num >= 0) << "strided_view requires known input size";
     y->set_shape(shape);
     if (shape.size() == 0) y->set_flag(VarFlags::_is_scalar);
+    if (x->has_dynamic_shape() || x->has_unresolved_storage_layout()) {
+        y->share_with(x);
+        return;
+    }
+    CHECK(x->num >= 0) << "strided_view requires known input size";
     if (y->num > 0) {
         int64 hi = storage_offset;
         for (size_t i = 0; i < shape.size(); ++i) {
@@ -239,10 +243,16 @@ void StridedViewOp::infer_shape() {
             ? (storage_offset * elem_bytes - x_offset_bytes)
             : (storage_offset * elem_bytes);
         y->set_storage_strides(strides);
+        auto old_token = y->peek_storage_version();
         y->share_with(x, rel_offset_bytes);
+        if (!y->_outputs.empty() && y->peek_storage_version() != old_token)
+            propagate_deferred_view_saved_versions(this, x, y, old_token);
     } else {
         y->set_storage_strides(strides);
+        auto old_token = y->peek_storage_version();
         y->share_with(x, 0);
+        if (!y->_outputs.empty() && y->peek_storage_version() != old_token)
+            propagate_deferred_view_saved_versions(this, x, y, old_token);
     }
 }
 

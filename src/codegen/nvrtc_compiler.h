@@ -38,6 +38,7 @@ struct NvrtcInputBinding {
     bool is_strided = false;
     bool is_scalar = false;
     uint32_t stride_mask = 0;
+    int transpose_op_idx = -1;
 };
 
 struct NvrtcOutputBinding {
@@ -69,6 +70,7 @@ struct NvrtcCompileSnapshot {
     std::string cuda_source;
     std::string math_policy;
     int sm_arch = 0;
+    int test_compile_delay_ms = 0;
 #ifdef IS_ROCM
     std::string hip_arch;
 #endif
@@ -131,6 +133,21 @@ const void* nvrtc_find_code_kernel(const char* jit_key, size_t len);
 // [available, compile_count, disk_cache_hit_count, launch_count, fallback_count]
 // @pyjt(_nvrtc_stats)
 vector<int64> nvrtc_stats();
+
+// In-memory NVRTC binary deduplication cache counters:
+// [unique_binaries, retained_source_bytes, retained_image_bytes,
+//  singleflight_owners, singleflight_waiters]
+// @pyjt(_nvrtc_binary_cache_stats)
+vector<int64> nvrtc_binary_cache_stats();
+
+// Internal diagnostic helper exercising `nvrtc_compile_snapshot` directly
+// (empty `jit_key` bypasses persistent disk cache for isolated singleflight tests).
+// @pyjt(_nvrtc_compile_snapshot_for_test)
+bool py_nvrtc_compile_snapshot_for_test(
+    const string& cuda_source,
+    const string& math_policy = "strict",
+    const string& jit_key = "",
+    int test_hold_ms = 0);
 
 // Validate whether a serialized jit_key `choices` string permits NVRTC compilation.
 // @pyjt(_nvrtc_choices_allowed)

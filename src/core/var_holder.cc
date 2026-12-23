@@ -1997,8 +1997,13 @@ bool VarHolder::is_last2_transpose_view() {
 VarHolder* VarHolder::set_storage_view_of(VarHolder* base, bool expand) {
     USER_CHECK(base) << "Storage view requires a source";
     drop_view();
+    NanoVector target_shape(var->shape);
+    if (!expand && var->has_dynamic_shape()) {
+        if (auto* prod = dynamic_cast<ReshapeOp*>(var->input()))
+            target_shape = prod->shape;
+    }
     attach_view(base, VarViewStep(expand ? VarViewStep::Expand : VarViewStep::Reshape,
-                                  NanoVector(var->shape)));
+                                  move(target_shape)));
     return this;
 }
 
@@ -2216,7 +2221,19 @@ static bool view_step_fits(Var* value, const VarViewStep& step) {
     // from ever reaching the base again -- no error, no warning.
     if (step.kind == VarViewStep::Reshape) {
         int64 target = 1;
-        for (int i = 0; i < (int)step.axes.size(); i++) target *= step.axes[i];
+        int neg_dims = 0;
+        for (int i = 0; i < (int)step.axes.size(); i++) {
+            if (step.axes[i] < 0) {
+                ++neg_dims;
+            } else {
+                target *= step.axes[i];
+            }
+        }
+        if (neg_dims > 1) return false;
+        if (neg_dims == 1) {
+            if (value->num == 0) return true;
+            return target > 0 && (value->num % target) == 0;
+        }
         return target == value->num;
     }
     // Expand: the target is still usable when, aligned from the right, every
@@ -2225,7 +2242,9 @@ static bool view_step_fits(Var* value, const VarViewStep& step) {
     int extra = (int)step.axes.size() - (int)value->shape.size();
     if (extra < 0) return false;
     for (int i = 0; i < (int)value->shape.size(); i++)
-        if (value->shape[i] != step.axes[i + extra] && value->shape[i] != 1)
+        if (step.axes[i + extra] >= 0
+                && value->shape[i] != step.axes[i + extra]
+                && value->shape[i] != 1)
             return false;
     return true;
 }
@@ -2880,6 +2899,8 @@ VarHolder* VarHolder::storage_data_alias() {
     } else {
         alias = new VarHolder(jittor::detach(var));
         alias->stop_grad();
+        if (auto* cop = dynamic_cast<CloneOp*>(alias->var->input()))
+            cop->preserve_storage_version = true;
     }
     // Tensor.data shares bytes but has an independent version counter and
     // trainability. Detach above shares the counter for its distinct contract.
@@ -2934,7 +2955,25 @@ VarHolder* VarHolder::strided_view_from(
     return out;
 }
 
+void VarHolder::resolve_dynamic_shape() {
+    if (PREDICT_BRANCH_NOT_TAKEN(!var->is_meta && var_has_dynamic_shape(var))) {
+        sync(false, false);
+        CHECK(!var_has_dynamic_shape(var)) << var << "has an unresolved dynamic shape";
+    }
+}
+
+void VarHolder::resolve_dynamic_layout() {
+    if (PREDICT_BRANCH_NOT_TAKEN(!var->is_meta
+            && (var->has_dynamic_shape() || var->has_unresolved_storage_layout()))) {
+        sync(false, false);
+        CHECK(!var->has_dynamic_shape() && !var->has_unresolved_storage_layout())
+            << var << "has an unresolved dynamic shape or storage layout";
+    }
+}
+
 int64 VarHolder::physical_storage_nbytes() {
+    if (PREDICT_BRANCH_NOT_TAKEN(var->has_dynamic_shape() || var->has_unresolved_storage_layout()))
+        resolve_dynamic_layout();
     size_t elem_bytes = var->dsize();
     std::unique_lock<std::mutex> ring_lock(share_ring_mutex(), std::defer_lock);
     if (async_exec_inflight.load(std::memory_order_acquire) != 0)
@@ -4054,11 +4093,11 @@ ArrayArgs VarHolder::read_array(bool weak_sync) {
     {
         ReadSnapshot snapshot(var);
         Var* target = snapshot.var;
+        sync_owned_vars({target}, readback_waits_for_devices(), weak_sync);
+        target->set_flag(VarFlags::_execution_failed, 0);
         result.shape = target->shape;
         result.dtype = target->dtype();
         result.storage_strides = target->storage_strides;
-        sync_owned_vars({target}, readback_waits_for_devices(), weak_sync);
-        target->set_flag(VarFlags::_execution_failed, 0);
         #ifdef HAS_ACCELERATOR
         if (!host_copy_without_migration(target, result))
         #endif
@@ -4358,6 +4397,7 @@ bool scalar_read_key_matches(const ScalarReadKey& key, const ScalarRead& entry) 
 } // namespace
 
 ItemData VarHolder::read_item(bool migrate) {
+    if (PREDICT_BRANCH_NOT_TAKEN(var_has_dynamic_shape(var))) resolve_dynamic_shape();
     if (!check_graph && async_exec_inflight.load(std::memory_order_acquire)
             && use_scalar_read_cache(var, migrate)) {
         // An inference shape read can hit the scalar cache while unrelated
@@ -4395,7 +4435,8 @@ ItemData VarHolder::read_item(bool migrate) {
             if (prior && scalar_read_key_matches(key, *prior)) return prior->item;
         }
         auto try_read_pending_host_scalar = [&](Var* v) -> bool {
-            if (!v || v->is_finished() || v->num != 1 || v->flag(VarFlags::_execution_failed))
+            if (!v || v->is_finished() || v->num != 1 || v->has_dynamic_shape()
+                    || v->flag(VarFlags::_execution_failed))
                 return false;
             static OpId clone_id = has_op("clone") ? get_op_id("clone") : OpId{};
             static OpId reshape_id = has_op("reshape") ? get_op_id("reshape") : OpId{};
@@ -4405,6 +4446,8 @@ ItemData VarHolder::read_item(bool migrate) {
             bool has_getitem_off = false;
             for (int hops = 0; hops < 4 && cur && !cur->is_finished(); ++hops) {
                 Op* op = cur->input();
+                if (cur->has_dynamic_shape() || (op && op->needs_shape_reinfer()))
+                    return false;
                 // Sharing an allocation does not imply sharing its current value.
                 // A pending writer (e.g. fused SGD) must run before we read it.
                 if (cur->share_src && op && op->is_storage_view()
@@ -4427,7 +4470,8 @@ ItemData VarHolder::read_item(bool migrate) {
                 if ((has_op("clone") && op->is_op(clone_id))
                         || (has_op("reshape") && op->is_op(reshape_id))) {
                     Var* prev = op->inputs().front();
-                    if (!prev || prev->dtype() != dt || prev->num != cur->num)
+                    if (!prev || prev->dtype() != dt || prev->num != cur->num
+                            || prev->has_dynamic_shape())
                         return false;
                     cur = prev;
                     continue;
@@ -4435,7 +4479,8 @@ ItemData VarHolder::read_item(bool migrate) {
                 if (!has_getitem_off && op->is_op(op_ids::getitem())) {
                     auto* gop = static_cast<GetitemOp*>(op);
                     Var* prev = op->inputs().front();
-                    if (!prev || prev->dtype() != dt || !prev->is_contiguous()
+                    if (!prev || prev->dtype() != dt || prev->has_dynamic_shape()
+                            || !prev->is_contiguous()
                             || gop->vs.n != static_cast<int>(prev->shape.size()))
                         return false;
                     int64 flat = 0;

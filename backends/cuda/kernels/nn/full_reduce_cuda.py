@@ -42,12 +42,13 @@ _THREADS = 256
 # where the float32 sum of the same magnitudes was 1e-7 off.
 _COMPLEX_SRC = """
                 __global__ static void full_reduce_partial(
-                        const in0_type* x, float* partial, int total) {{
+                        const in0_type* x, float* partial, int64_t total) {{
                     typedef cub::BlockReduce<float, {threads}> BlockReduce;
                     __shared__ typename BlockReduce::TempStorage storage;
                     float re = 0.0f, im = 0.0f;
-                    int stride = gridDim.x * blockDim.x;
-                    for (int i = blockIdx.x * blockDim.x + threadIdx.x;
+                    int64_t stride = static_cast<int64_t>(gridDim.x) * static_cast<int64_t>(blockDim.x);
+                    for (int64_t i = static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x)
+                                     + static_cast<int64_t>(threadIdx.x);
                          i < total; i += stride) {{
                         re += x[i].real;
                         im += x[i].imag;
@@ -62,7 +63,7 @@ _COMPLEX_SRC = """
                 }}
 
                 __global__ static void full_reduce_finish(
-                        const float* partial, out0_type* out, int blocks) {{
+                        const float* partial, out0_type* out, int blocks{finish_param}) {{
                     typedef cub::BlockReduce<float, {threads}> BlockReduce;
                     __shared__ typename BlockReduce::TempStorage storage;
                     float re = 0.0f, im = 0.0f;
@@ -79,37 +80,26 @@ _COMPLEX_SRC = """
 
 
 @lru_cache(maxsize=8)
-def _full_sum_cuda_cls(dtype, divisor):
+def _full_sum_cuda_cls(dtype, is_mean):
     header = f"#include <{library_resource('cub', 'home')}cub/cub.cuh>"
-    # repr keeps the decimal point that a plain %g drops for round values;
-    # "32768f" is not a float literal, "32768.0f" is.
-    scale = "" if divisor is None else " / %rf" % float(divisor)
+    # Pass divisor at runtime via CodeOp::data so varying shapes share a single
+    # compiled CUB kernel instead of triggering a per-shape nvcc compile.
+    finish_param = ", float divisor" if is_mean else ""
+    scale = " / divisor" if is_mean else ""
+    finish_arg = ", static_cast<float>(data.at(\"divisor\"))" if is_mean else ""
     is_complex = dtype == "complex64"
     parts = 2 if is_complex else 1
-
-    class FullSumCUDA(jt.Function):
-        def execute(self, x):
-            self.input_shape = tuple(int(size) for size in x.shape)
-            self.input_dtype = _jittor_dtype_name(x.dtype)
-            total = 1
-            for size in self.input_shape:
-                total *= size
-            # The partials are a second output rather than scratch memory: an
-            # op's outputs are the only buffers it may allocate through.
-            kernels = _COMPLEX_SRC.format(threads=_THREADS, scale=scale) if is_complex else None
-            out, _partial = jt.code(
-                [(1,), (_BLOCKS * parts,)],
-                [dtype, "float32"],
-                [x],
-                cuda_header=header,
-                cuda_src=(kernels or f"""
+    kernels = (
+        _COMPLEX_SRC.format(threads=_THREADS, finish_param=finish_param, scale=scale)
+        if is_complex else f"""
                 __global__ static void full_reduce_partial(
-                        const in0_type* x, float* partial, int total) {{
+                        const in0_type* x, float* partial, int64_t total) {{
                     typedef cub::BlockReduce<float, {_THREADS}> BlockReduce;
                     __shared__ typename BlockReduce::TempStorage storage;
                     float local = 0.0f;
-                    int stride = gridDim.x * blockDim.x;
-                    for (int i = blockIdx.x * blockDim.x + threadIdx.x;
+                    int64_t stride = static_cast<int64_t>(gridDim.x) * static_cast<int64_t>(blockDim.x);
+                    for (int64_t i = static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x)
+                                     + static_cast<int64_t>(threadIdx.x);
                          i < total; i += stride)
                         local += static_cast<float>(x[i]);
                     float folded = BlockReduce(storage).Sum(local);
@@ -117,7 +107,7 @@ def _full_sum_cuda_cls(dtype, divisor):
                 }}
 
                 __global__ static void full_reduce_finish(
-                        const float* partial, out0_type* out, int blocks) {{
+                        const float* partial, out0_type* out, int blocks{finish_param}) {{
                     typedef cub::BlockReduce<float, {_THREADS}> BlockReduce;
                     __shared__ typename BlockReduce::TempStorage storage;
                     float local = 0.0f;
@@ -126,17 +116,34 @@ def _full_sum_cuda_cls(dtype, divisor):
                     float folded = BlockReduce(storage).Sum(local);
                     if (threadIdx.x == 0) out[0] = out0_type(folded{scale});
                 }}
-                """) + f"""
-                int total = in0->num;
-                int blocks = {_BLOCKS};
-                if (blocks > (total + {_THREADS} - 1) / {_THREADS})
-                    blocks = (total + {_THREADS} - 1) / {_THREADS};
+                """
+    )
+    cuda_src = kernels + f"""
+                int64_t total = static_cast<int64_t>(in0->num);
+                int64_t needed_blocks = (total + {_THREADS} - 1) / {_THREADS};
+                int blocks = static_cast<int>(needed_blocks < {_BLOCKS} ? needed_blocks : {_BLOCKS});
                 if (blocks < 1) blocks = 1;
                 full_reduce_partial<<<blocks, {_THREADS}>>>(
                     in0_p, out1_p, total);
-                full_reduce_finish<<<1, {_THREADS}>>>(out1_p, out0_p, blocks);
+                full_reduce_finish<<<1, {_THREADS}>>>(out1_p, out0_p, blocks{finish_arg});
                 CHECK(0 == cudaGetLastError());
-                """,
+                """
+
+    class FullSumCUDA(jt.Function):
+        def execute(self, x, divisor=None):
+            self.input_shape = tuple(int(size) for size in x.shape)
+            self.input_dtype = _jittor_dtype_name(x.dtype)
+            self.divisor = divisor
+            # The partials are a second output rather than scratch memory: an
+            # op's outputs are the only buffers it may allocate through.
+            code_data = {"divisor": float(divisor)} if is_mean else {}
+            out, _partial = jt.code(
+                [(1,), (_BLOCKS * parts,)],
+                [dtype, "float32"],
+                [x],
+                cuda_header=header,
+                cuda_src=cuda_src,
+                data=code_data,
             )
             return out.reshape(())
 
@@ -144,8 +151,8 @@ def _full_sum_cuda_cls(dtype, divisor):
             # d(sum)/dx is one everywhere, so the incoming scalar broadcasts; a
             # mean divides it by the element count the forward already applied.
             grad = grad_out.reshape((1,) * len(self.input_shape))
-            if divisor is not None:
-                grad = grad / float(divisor)
+            if self.divisor is not None:
+                grad = grad / float(self.divisor)
             return grad.broadcast(self.input_shape).cast(self.input_dtype)
 
     return FullSumCUDA
@@ -154,7 +161,7 @@ def _full_sum_cuda_cls(dtype, divisor):
 def _supports_full_reduce(x, divisor=None):
     if not isinstance(x, jt.Var):
         return False
-    shape = tuple(int(size) for size in x.shape)
+    shape = tuple(int(size) for size in x.uncertain_shape)
     if not shape or any(size <= 0 for size in shape):
         return False
     total = 1
@@ -177,18 +184,19 @@ def _full_reduce_cuda(x, divisor=None):
     # full-axis generated reduction would accumulate unordered global atomics.
     options = dict(jt.flags.compile_options or {})
     options.update(x.compile_options or {})
-    if (len(x.shape) >= 2 and dispatch_context(x).backend == "cuda"
+    is_mean = divisor is not None
+    if (x.ndim >= 2 and dispatch_context(x).backend == "cuda"
             and jt.flags.para_opt_level >= 3
             and options.get("use_shared_reduce", 1) != 0):
-        partial = jt.reduce(x, "add", [len(x.shape) - 1])
+        partial = jt.reduce(x, "add", [x.ndim - 1])
         if _jittor_dtype_name(x.dtype) != "complex64":
             # The block-shared fold is written for real accumulators; a
             # complex row partial keeps the generated reduction's own form.
             options.update(partial.compile_options or {})
             options["use_shared_reduce"] = 2
             partial.compile_options = options
-        return _full_sum_cuda_cls(_jittor_dtype_name(x.dtype), divisor).apply(partial)
-    return _full_sum_cuda_cls(_jittor_dtype_name(x.dtype), divisor).apply(x)
+        return _full_sum_cuda_cls(_jittor_dtype_name(x.dtype), is_mean).apply(partial, divisor=divisor)
+    return _full_sum_cuda_cls(_jittor_dtype_name(x.dtype), is_mean).apply(x, divisor=divisor)
 
 
 def _is_full_reduction(args, kwargs):
@@ -287,14 +295,17 @@ def _route(native, mean):
     """
 
     def reduce_entry(x, *args, **kwargs):
-        if mean and isinstance(x, jt.Var) and len(x.shape) == 4:
+        is_var = isinstance(x, jt.Var)
+        if is_var and any(s < 0 for s in x.uncertain_shape):
+            return native(x, *args, **kwargs)
+        if mean and is_var and x.ndim == 4:
             keep = _spatial_reduction(args, kwargs)
             if keep is not None:
                 from .spatial_mean_cuda import _spatial_mean_cuda
                 fast = _spatial_mean_cuda(x, keepdim=keep)
                 if fast is not None:
                     return fast
-        if (not mean and jt.flags.no_grad and isinstance(x, jt.Var)
+        if (not mean and jt.flags.no_grad and is_var
                 and x.placement_backend == 1 and not x.is_finished
                 and x._producer_op() == "binary.multiply"):
             axis_spec = _single_axis_reduction(x.ndim, args, kwargs)
@@ -304,13 +315,13 @@ def _route(native, mean):
                 if fused is not None:
                     return fused
         if _is_full_reduction(args, kwargs):
-            divisor = int(x.numel()) if mean and isinstance(x, jt.Var) else None
+            divisor = int(x.numel()) if mean and is_var else None
             if mean and divisor is None:
                 return native(x, *args, **kwargs)
             fast = _full_reduce_cuda(x, divisor=divisor)
             if fast is not None:
                 return fast
-        elif (jt.compiler.has_rocm and jt.flags.use_cuda and isinstance(x, jt.Var)
+        elif (jt.compiler.has_rocm and jt.flags.use_cuda and is_var
               and (x.numel() >= (1 << 22)
                    or (x.ndim and x.numel() >= (1 << 19) and x.shape[-1] <= 32)
                    or (x.ndim and x.shape[-1] >= (1 << 14) and x.numel() <= 64 * x.shape[-1]))):

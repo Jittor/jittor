@@ -39,8 +39,17 @@ VarPtr CloneOp::grad(Var* out, Var* dout, Var* v, int v_index) {
 
 void CloneOp::infer_shape() {
     y->set_shape(x->shape);
-    y->storage_strides = x->storage_strides;
+    input_layout_unresolved = x->has_unresolved_storage_layout();
+    if (!input_layout_unresolved)
+        y->storage_strides = x->storage_strides;
+    auto old_token = y->peek_storage_version();
     y->share_with(x);
+    if (preserve_storage_version && old_token) {
+        y->set_storage_version(move(old_token));
+        return;
+    }
+    if (!y->_outputs.empty() && y->peek_storage_version() != old_token)
+        propagate_deferred_view_saved_versions(this, x, y, old_token);
 }
 
 VarPtr detach(Var* x) {

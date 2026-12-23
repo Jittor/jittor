@@ -32,6 +32,16 @@ struct GetitemOp : Op {
     NanoVector o_shape;
     int first_oid_of_var, var_dim;
     bool storage_view = false;
+    bool pending_dynamic_infer = false;
+    bool needs_shape_reinfer() const override { return pending_dynamic_infer || pending_dynamic_inputs; }
+    bool has_unresolved_storage_layout() const override {
+        if (!needs_shape_reinfer()) return false;
+        // A 2-output GetitemOp's second output aliases `x` even when tensor-indexed.
+        if (_outputs.size() > 1) return true;
+        for (int i = 0; i < vs.n; ++i)
+            if (vs.slices[i].is_var()) return false;
+        return true;
+    }
 
     GetitemOp(Var* x, VarSlices&& slices);
     // @attrs(multiple_outputs)

@@ -563,7 +563,20 @@ int64 Var::storage_span_bytes() const {
     return bytes;
 }
 
+bool Var::has_unresolved_storage_layout() const {
+    if (is_finished() || _inputs.empty()) return false;
+    const Op* prod = static_cast<const Op*>(_inputs.front().node);
+    return prod && prod->has_unresolved_storage_layout();
+}
+
 bool Var::is_contiguous() const {
+    if (shape.size() == 0) return true;
+    // Unresolved view-capable producers (deferred slicing, broadcasting,
+    // strided/reinterpret views, transpose views, or reshape/clone over an
+    // unresolved layout) may materialize non-contiguous storage strides once
+    // shape re-inference completes; never elide contiguous() before layout is
+    // concrete. Dense-output ops remain contiguous even while dynamic.
+    if (has_unresolved_storage_layout()) return false;
     if (!storage_strides.size() || !num) return true;
     int64 expected = 1;
     for (int i=int(shape.size())-1; i>=0; --i) {
@@ -576,7 +589,7 @@ bool Var::is_contiguous() const {
 uint Var::stride_pattern() const {
     uint mask = 0;
     for (uint i=0; i<shape.size(); ++i)
-        if (storage_stride(i) != 0) mask |= 1u << i;
+        if (shape[i] != 1 && storage_stride(i) != 0) mask |= 1u << i;
     return mask;
 }
 

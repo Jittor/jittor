@@ -65,11 +65,10 @@ static int tiled_cuda_transpose_axis(const Var* input) {
     return unit_axis;
 }
 
-ContiguousOp::ContiguousOp(Var* input) : x(input) {
-    set_flag(OpFlags::_cpu);
-    set_flag(OpFlags::_cuda);
-    set_flag(OpFlags::_manual_set_vnbb);
-    if (x->is_contiguous()) { forward(x); return; }
+void ContiguousOp::update_cuda_specialization() {
+    cuda_copy_width = 1;
+    cuda_transpose_axis = -1;
+    if (x->has_dynamic_shape() || x->has_unresolved_storage_layout()) return;
     const auto backend = x->placement.explicit_backend
         ? x->placement.device.backend : execution_target_backend();
     if (backend == BackendId::Cuda && x->num > 0 && x->shape.size() >= 2) {
@@ -77,10 +76,20 @@ ContiguousOp::ContiguousOp(Var* input) : x(input) {
         if (cuda_copy_width == 1)
             cuda_transpose_axis = tiled_cuda_transpose_axis(x);
     }
+}
+
+ContiguousOp::ContiguousOp(Var* input) : x(input) {
+    set_flag(OpFlags::_cpu);
+    set_flag(OpFlags::_cuda);
+    set_flag(OpFlags::_manual_set_vnbb);
+    if (x->is_contiguous()) { forward(x); return; }
     set_type(OpType::element);
     y = create_output(nullptr, x->dtype());
 }
-void ContiguousOp::infer_shape() { y->set_shape(x->shape); }
+void ContiguousOp::infer_shape() {
+    y->set_shape(x->shape);
+    update_cuda_specialization();
+}
 VarPtr ContiguousOp::grad(Var*, Var* dout, Var*, int) { return dout; }
 
 namespace {
@@ -379,7 +388,14 @@ void ContiguousOp::jit_prepare(JK& jk) {
     // deliberately no `offset = i` shortcut here, unlike the elementwise ops:
     // this kernel may be handed a view whose every stride is zero, where `i`
     // would index past the four bytes the source actually owns.
-    uint mask = x->stride_pattern();
+    // Standalone CUDA packed/tiled contiguous kernels iterate all axes at runtime
+    // without consulting XSMASK; keeping XSMASK=0 avoids recompiling separate .so
+    // files when a single extent transitions between 1 and >1 (e.g. KV-cache len 1->2).
+    const bool standalone_cuda_fast =
+        execution_backend() == BackendId::Cuda
+        && (cuda_copy_width > 1 || cuda_transpose_axis >= 0)
+        && jk.size >= 10 && std::memcmp(jk.buffer, "contiguous", 10) == 0;
+    uint mask = standalone_cuda_fast ? 0u : x->stride_pattern();
     uint last_log2 = 0;
 #ifdef IS_ROCM
     // Attention and other blocked layouts often permute outer axes while
@@ -629,8 +645,11 @@ void ContiguousOp::jit_run() {
         @for(d, 0, DIM, index_t xshape@d = x->shape[@d];)
         @for(d, 0, DIM, index_t xstride@d = x->storage_stride(@d);)
         // The product of the higher axes' shapes gives one division per axis.
-        index_t xabove@{DIM-1} = 1;
-        @for(d, DIM-2, -1, -1, index_t xabove@d = xabove@{d+1} * xshape@{d+1};)
+        // Avoid naming this `xabove@d`: FusedOp's `KernelIR::replace()` matches
+        // `opN_x` as a prefix and strips `!inside_loop` defines when fusing an
+        // upstream producer into ContiguousOp.
+        index_t above@{DIM-1} = 1;
+        @for(d, DIM-2, -1, -1, index_t above@d = above@{d+1} * xshape@{d+1};)
         index_t num = y->num;
         for (index_t i=0; i<num; ++i) {
             @if(XBLOCK_LOG2,
@@ -638,14 +657,14 @@ void ContiguousOp::jit_run() {
                 index_t offset = i & ((1 << @{XBLOCK_LOG2})-1);
                 @for(d, 0, DIM-1,
                     @if(XSMASK>>d&1,
-                        offset += @if(d, (row / (xabove@d >> @{XBLOCK_LOG2}) % xshape@d), (row / (xabove@d >> @{XBLOCK_LOG2}))) * xstride@d;
+                        offset += @if(d, (row / (above@d >> @{XBLOCK_LOG2}) % xshape@d), (row / (above@d >> @{XBLOCK_LOG2}))) * xstride@d;
                     )
                 )
             ,
                 index_t offset = 0;
                 @for(d, 0, DIM,
                     @if(XSMASK>>d&1,
-                        offset += @if(d, (i / xabove@d % xshape@d), (i / xabove@d)) * xstride@d;
+                        offset += @if(d, (i / above@d % xshape@d), (i / above@d)) * xstride@d;
                     )
                 )
             )

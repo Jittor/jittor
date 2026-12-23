@@ -3008,11 +3008,16 @@ bool try_run_single_cuda_op_fast(
         return false;
 #endif
     if (op->is_finished()
+            || op->needs_shape_reinfer()
             || op->flag(OpFlags::_has_gopt)
             || op->flag(OpFlags::_must_stay_pending)
             || op->flag(OpFlags::_no_input_storage)
             || op->flag(OpFlags::_manual_device))
         return false;
+    for (Var* in : op->inputs()) {
+        if (in->has_dynamic_shape() || in->has_unresolved_storage_layout())
+            return false;
+    }
     if (accel == BackendId::Acl && op->is_op(op_ids::array()))
         return false;
 
@@ -3026,14 +3031,14 @@ bool try_run_single_cuda_op_fast(
                 || out->flag(VarFlags::_execution_failed)
                 || out->flag(VarFlags::_is_swapped)
                 || out->flag(VarFlags::_host_resident)
-                || (out->num < 0 && op->type() != OpType::other)
+                || (out->has_dynamic_shape() && op->type() != OpType::other)
                 || out->flags.get(NodeFlags::_fetch)
                 || graph_capture_host_leaf(out) || step_readout_ready(out))
             return false;
         for (auto& edge : out->_outputs) {
             if (!edge.node->is_finished() && !graph_capture_host_leaf(edge.node)
                     && !step_readout_ready(edge.node)
-                    && (out->num < 0
+                    && (out->has_dynamic_shape()
                         || edge.node->flags.get(NodeFlags::_fetch)
                         || (weak_sync && edge.node->liveness.pending.active()
                             && edge.node->id <= max_root_id)))
@@ -3065,7 +3070,7 @@ bool try_run_single_cuda_op_fast(
         }
         Var* in = edge.node->var();
         if (!in->is_finished() || in->flag(VarFlags::_kept)
-                || in->flag(VarFlags::_is_swapped) || in->num < 0
+                || in->flag(VarFlags::_is_swapped) || in->has_dynamic_shape()
                 || in->flags.get(NodeFlags::_fetch))
             return false;
         if (in->size > 0) {
@@ -3398,7 +3403,10 @@ bool try_eager_materialize_storage_view(Op* op) {
     if (in_eager_storage_view)
         return false;
 
-    if (!op->is_storage_view() || !op->supports_eager_storage_view())
+    if (!op->is_storage_view() || !op->supports_eager_storage_view()
+            || op->needs_shape_reinfer())
+        return false;
+    if (source->has_dynamic_shape() || view->has_dynamic_shape())
         return false;
     if (op->is_finished()
             || op->flag(OpFlags::_must_stay_pending)
@@ -3591,7 +3599,7 @@ bool try_eager_dispatch_cuda_other_op(Op* op) {
         }
         Var* in = edge.node->var();
         if (!in->is_finished() || in->flag(VarFlags::_kept)
-                || in->flag(VarFlags::_is_swapped) || in->num < 0
+                || in->flag(VarFlags::_is_swapped) || in->has_dynamic_shape()
                 || in->flags.get(NodeFlags::_fetch))
             return false;
         if (in->size > 0) {

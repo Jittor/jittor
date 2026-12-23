@@ -528,7 +528,9 @@ PyObject* cuda_dispatch_masked_select(PyObject* const* args, Py_ssize_t nargs) {
     if (nargs != 2) return nullptr;
     VarHolder* x = check_cuda_vh(args[0], kDtypeAll);
     VarHolder* m = check_cuda_vh(args[1], kDtypeBool);
-    if (!x || !m || !dsize_1_2_4_8(x->var) || x->var->shape != m->var->shape
+    if (!x || !m || !dsize_1_2_4_8(x->var)
+            || x->var->has_dynamic_shape() || m->var->has_dynamic_shape()
+            || x->var->shape != m->var->shape
             || !same_cuda_device(x->var, m->var))
         return nullptr;
     static auto ctor = op_constructor<VarPtr, Var*, Var*>("fast_masked_select");

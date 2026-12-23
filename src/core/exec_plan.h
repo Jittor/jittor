@@ -55,11 +55,11 @@ struct PlanOpDesc {
     // bit4: inputs_empty, bit5: inputs_gt_2, bit6: two_in_bcast_prod, bit7: outputs_eq_1
     uint8_t flags = 0;
     int8_t op_scalar_rank = -1;
-    int8_t op_tiny_numel = 0;
+    uint8_t pad0 = 0;
     uint16_t in_count = 0;
     uint32_t reduce_mask = 0;
     uint16_t out_count = 0;
-    uint16_t first_out_shape_class = 0;
+    uint16_t pad = 0;
 };
 
 struct PlanVarDesc {
@@ -67,15 +67,18 @@ struct PlanVarDesc {
     // bit0: is_half, bit1: is_bool, bit2: stop_fuse, bit3: out_hint,
     // bit4: force_fuse, bit5: is_kept, bit6: has_holder, bit7: fused_before,
     // bit8: needed_by_bwd_active, bit9: outputs_ge_16, bit10: has_ext_data_cons,
-    // bit11: has_int_ctrl_cons, bit12: is_number_const, bit13: size_ge_16k,
+    // bit11: has_int_ctrl_cons, bit12: is_number_const, bit13: terminal_size_ge_16k,
     // bit14: num_eq_0, bit15: num_le_1
     uint16_t flags = 0;
-    uint8_t num_class = 0; // 0, 1..16, 17 (>16)
+    uint8_t pad0 = 0;
     uint8_t rank = 0;
+    // Local shape equality class within a reduce-feeding {element,broadcast}
+    // component (only when fuse_into_reduce != 0; 0 otherwise).
     uint16_t shape_class = 0;
     uint16_t consumers_count = 0;
     uint16_t producer_out_slot = 0;
-    uint16_t pad = 0;
+    // bit0: force_fuse_cleared_by_shape_mismatch
+    uint16_t flags2 = 0;
 };
 
 struct PlanSiblingEdge {
@@ -155,12 +158,6 @@ struct CachedSegmentWire {
     vector<std::tuple<uint,uint,uint,uint>> edges_plan;
 };
 
-struct SizeCmpCheck {
-    int a = 0;
-    int b = 0;
-    bool strict_gt = true;
-};
-
 // Immutable cached output of Phases 3-5 + hold-release schedule + per-segment
 // wiring templates. Holds ZERO Var*/Op*/Node*/VarHolder* or device pointers.
 struct CachedExecPlan {
@@ -178,9 +175,8 @@ struct CachedExecPlan {
     vector<int> release_after_flat;
     vector<int> release_after_begin;
 
-    // Exact Phase 4 ordering verification predicates:
+    // Exact Phase 4 ordering verification predicate:
     vector<int> id_sorted_ops;
-    vector<SizeCmpCheck> size_cmp_checks;
 
     // Exact count_fuse flag side-effect replay lists:
     vector<int> clear_force_fuse_vars;
@@ -253,10 +249,10 @@ struct PlanScratch {
     ExecPlanKey key_scratch;
     NodeIndex ext_var_index;
     vector<NanoVector> shape_classes;
+    vector<pair<uint32_t, Var*>> tiny_sib_edges;
     vector<uint8_t> pre_force_fuse;
     vector<uint8_t> pre_fused_before;
     vector<pair<int64, int>> id_order_buf;
-    vector<SizeCmpCheck> size_cmp_buf;
     NodeIndex wire_op_index;
     NodeIndex wire_var_index;
 };

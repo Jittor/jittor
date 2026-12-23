@@ -89,6 +89,7 @@ struct ReindexReduceOp : Op {
     ReindexReduceOp(Var* y, NanoString op, NanoVector shape, vector<string>&& indexes, vector<string>&& overflow_conditions={}, vector<Var*>&& extras={});
     
     const char* name() const override { return "reindex_reduce"; }
+    bool needs_concrete_shapes_for_grad() const override { return pending_dynamic_inputs; }
     VarPtr grad(Var* out, Var* dout, Var* v, int v_index) override;
     void infer_shape() override;
     DECLARE_jit_run;

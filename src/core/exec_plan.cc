@@ -501,12 +501,6 @@ struct ExecPlanCache {
     }
 };
 
-static inline uint8_t encode_num_class(int64 num) noexcept {
-    if (num <= 0) return 0;
-    if (num <= kTinyVarNumel) return (uint8_t)num;
-    return (uint8_t)(kTinyVarNumel + 1);
-}
-
 static inline bool is_number_constant_var(Var* var) noexcept {
     for (int depth = 0; depth < 2; depth++) {
         if (var->flag(VarFlags::_python_number)) return true;
@@ -519,19 +513,12 @@ static inline bool is_number_constant_var(Var* var) noexcept {
     return var->flag(VarFlags::_python_number);
 }
 
-static inline bool verify_order_and_sizes(
+static inline bool verify_op_id_order(
         const CachedExecPlan& cached,
-        const vector<Op*>& ops,
-        const vector<Var*>& all_vars) noexcept {
+        const vector<Op*>& ops) noexcept {
     const auto& perm = cached.id_sorted_ops;
     for (size_t k = 1; k < perm.size(); ++k) {
         if (!(ops[perm[k - 1]]->id < ops[perm[k]]->id))
-            return false;
-    }
-    for (const auto& sc : cached.size_cmp_checks) {
-        const int64 sa = all_vars[sc.a]->size;
-        const int64 sb = all_vars[sc.b]->size;
-        if (sc.strict_gt ? !(sa > sb) : !(sa >= sb))
             return false;
     }
     return true;
@@ -672,6 +659,11 @@ static bool extract_exec_plan_key(
     key.consumers_edges.reserve(plan.op_inputs.size());
     key.sibling_edges.clear();
 
+    auto& op_tiny_numel = scratch.op_tiny_numel;
+    op_tiny_numel.resize(op_num);
+    auto& tiny_sib_edges = scratch.tiny_sib_edges;
+    tiny_sib_edges.clear();
+
     NodeIndex& ext_var_index = scratch.ext_var_index;
     ext_var_index.reset(plan.op_inputs.size() + 16);
     int32_t next_ext_id = 0;
@@ -751,7 +743,8 @@ static bool extract_exec_plan_key(
                 if (plan.op_outputs[k]->num != 1) { scalar = 0; break; }
         }
         desc.op_scalar_rank = scalar_rank;
-        desc.op_tiny_numel = tiny_numel;
+        desc.pad0 = 0;
+        op_tiny_numel[i] = tiny_numel;
 
         uint8_t oflags = 0;
         if (o->flags.get(NodeFlags::_node_order_low)) oflags |= 1u << 0;
@@ -768,11 +761,6 @@ static bool extract_exec_plan_key(
         }
         if (out_cnt == 1) oflags |= 1u << 7;
         desc.flags = oflags;
-
-        if (!get_shape_class(plan.op_outputs[out_b]->shape, desc.first_out_shape_class)) {
-            ok = false;
-            break;
-        }
         key.ops[i] = desc;
 
         // Walk live `_inputs` in lockstep with `plan.op_inputs[in_b..in_e)`
@@ -802,17 +790,20 @@ static bool extract_exec_plan_key(
                 if (other && other->tflag == tt) {
                     const int other_id = other->batch_index_at(tt);
                     if (other_id != i) {
-                        const size_t vrank = v->shape.size();
-                        if (vrank >= 255) { ok = false; break; }
                         uint32_t vprops = 0;
                         if (self.index < 0 || sib.index < 0) vprops |= 1u << 0;
                         if (v->flag(VarFlags::_stop_fuse)) vprops |= 1u << 1;
                         if (v->dtype() == ns_float16 || v->dtype() == ns_bfloat16) vprops |= 1u << 2;
                         if (v->outputs().size() >= 16) vprops |= 1u << 3;
                         if (v->tflag == tt) vprops |= 1u << 4;
-                        vprops |= (uint32_t)encode_num_class(v->num) << 5;
-                        vprops |= (uint32_t)vrank << 10;
+                        // bit 5 (is_tiny_sibling) is resolved right after this loop
+                        // once all ops' op_scalar_rank and op_tiny_numel are populated.
+                        const uint32_t edge_idx = (uint32_t)key.sibling_edges.size();
                         key.sibling_edges.push_back({(uint32_t)i, (uint32_t)other_id, vprops});
+                        if (fuse_scalar_chains && fuse_tiny_op_limit > 0
+                                && v->num >= 1 && v->num <= kTinyVarNumel) {
+                            tiny_sib_edges.emplace_back(edge_idx, v);
+                        }
                     }
                 }
             }
@@ -823,9 +814,29 @@ static bool extract_exec_plan_key(
 
     ext_var_index.clear_and_cap(8192);
     if (!ok) {
+        tiny_sib_edges.clear();
         shape_classes.clear();
         return false;
     }
+
+    // Resolve exact 1-bit tiny_sibling_edge predicate (matching fuser.cc:248-264)
+    // instead of encoding exact 2..16 element counts on every op and var.
+    for (const auto& te : tiny_sib_edges) {
+        auto& se = key.sibling_edges[te.first];
+        Var* v = te.second;
+        bool is_tiny_sib = false;
+        if (v->num == 1) {
+            const int rank = (int)v->shape.size();
+            is_tiny_sib = (int)key.ops[se.op_i].op_scalar_rank == rank
+                && (int)key.ops[se.other_id].op_scalar_rank == rank;
+        } else if (v->outputs().size() < 16) {
+            const int8_t numel = (int8_t)v->num;
+            is_tiny_sib = op_tiny_numel[se.op_i] == numel
+                && op_tiny_numel[se.other_id] == numel;
+        }
+        if (is_tiny_sib) se.var_props |= 1u << 5;
+    }
+    tiny_sib_edges.clear();
 
     for (int i = 0; i < var_num; ++i) {
         if (i + 8 < var_num) __builtin_prefetch(all_vars[i + 8]);
@@ -842,6 +853,7 @@ static bool extract_exec_plan_key(
         consumers_begin[i] = (int)consumers.size();
         bool has_ext_data_cons = false;
         bool has_int_ctrl_cons = false;
+        bool has_terminal_other_cons = false;
         for (auto o : v->_outputs) {
             Op* c = o.node->op();
             const bool is_ctrl = o.index < 0;
@@ -850,6 +862,8 @@ static bool extract_exec_plan_key(
                 consumers.push_back(cid);
                 key.consumers_edges.push_back(((uint32_t)cid << 1) | (uint32_t)is_ctrl);
                 if (is_ctrl) has_int_ctrl_cons = true;
+                if (c->type() == OpType::other && !(key.ops[cid].flags & (1u << 2)))
+                    has_terminal_other_cons = true;
             } else if (!is_ctrl) {
                 has_ext_data_cons = true;
             }
@@ -876,22 +890,19 @@ static bool extract_exec_plan_key(
         if (has_ext_data_cons) vflags |= 1u << 10;
         if (has_int_ctrl_cons) vflags |= 1u << 11;
         if (v->num == 1 && is_number_constant_var(v)) vflags |= 1u << 12;
-        if (v->size >= 16384) vflags |= 1u << 13;
+        if (has_terminal_other_cons && v->size >= 16384) vflags |= 1u << 13;
         if (v->num == 0) vflags |= 1u << 14;
         if (v->num <= 1) vflags |= 1u << 15;
         vdesc.flags = vflags;
-        vdesc.num_class = encode_num_class(v->num);
+        vdesc.pad0 = 0;
         vdesc.rank = (uint8_t)v->shape.size();
-        if (!get_shape_class(v->shape, vdesc.shape_class)) {
-            shape_classes.clear();
-            return false;
-        }
+        vdesc.shape_class = 0;
         vdesc.consumers_count = (uint16_t)ccount;
         vdesc.producer_out_slot = (uint16_t)prod_slot;
+        vdesc.flags2 = 0;
         key.vars[i] = vdesc;
     }
     consumers_begin[var_num] = (int)consumers.size();
-    shape_classes.clear();
 
     for (size_t k = 0; k < plan.op_outputs.size(); ++k) {
         Var* v = plan.op_outputs[k];
@@ -899,6 +910,138 @@ static bool extract_exec_plan_key(
         out_var[k] = vi;
         key.op_out_edges[k] = vi;
     }
+
+    // Exact 1-bit per-_force_fuse-var shape agreement matching fuser.cc:397-420.
+    // Avoids recording global output shape classes on ops that never trigger _force_fuse.
+    for (int i = 0; i < op_num; ++i) {
+        const int out_b = out_begin[i];
+        const int out_e = out_begin[i + 1];
+        bool any_force_fuse = false;
+        for (int k = out_b; k < out_e; ++k) {
+            int vi = out_var[k];
+            if (vi >= 0 && (key.vars[vi].flags & (1u << 4)) && !(key.vars[vi].flags & (1u << 9))) {
+                any_force_fuse = true;
+                break;
+            }
+        }
+        if (!any_force_fuse) continue;
+        NanoVector forced_shape;
+        for (int k = out_b; k < out_e; ++k) {
+            int vi = out_var[k];
+            if (vi < 0) continue;
+            Var* v = all_vars[vi];
+            if (!v->flag(VarFlags::_force_fuse) || v->outputs().size() >= 16) continue;
+            bool cleared = false;
+            for (auto& e : v->_outputs) {
+                if (e.index < 0) continue;
+                Op* other = e.node->op();
+                if (!other || other->tflag != tt) continue;
+                if (other->outputs().size() == 0) continue;
+                auto shape = other->outputs().front()->shape;
+                if (!forced_shape.size()) {
+                    forced_shape = shape;
+                } else if (forced_shape != shape) {
+                    cleared = true;
+                    break;
+                }
+            }
+            if (cleared) key.vars[vi].flags2 |= 1u << 0;
+        }
+    }
+
+    // Localized shape_class for Stage 3c (fuse_into_reduce): fuser.cc:934 only
+    // compares shapes among {element, broadcast} ops in the same fusible group
+    // feeding a ReduceOp. Computing shape_class per connected {element, broadcast}
+    // component eliminates spurious cache splits when unrelated dimensions happen
+    // to match (e.g. sequence length S == head_dim D == 64 across a matmul).
+    if (fuse_into_reduce) {
+        bool has_reduce = false;
+        for (int i = 0; i < op_num; ++i) {
+            if (ops[i]->type() == OpType::reduce) { has_reduce = true; break; }
+        }
+        if (has_reduce) {
+            vector<int>& uf = scratch.father;
+            uf.resize(op_num);
+            for (int i = 0; i < op_num; ++i) uf[i] = i;
+            auto find_root = [&](int x) -> int {
+                int r = x;
+                while (uf[r] != r) r = uf[r];
+                while (x != r) { int p = uf[x]; uf[x] = r; x = p; }
+                return r;
+            };
+            auto is_eb = [&](int idx) -> bool {
+                auto t = ops[idx]->type();
+                return t == OpType::element || t == OpType::broadcast;
+            };
+            auto unite = [&](int a, int b) {
+                if (!is_eb(a) || !is_eb(b)) return;
+                int ra = find_root(a), rb = find_root(b);
+                if (ra != rb) uf[ra] = rb;
+            };
+            for (int i = 0; i < op_num; ++i) {
+                if (!is_eb(i)) continue;
+                for (int k = in_begin[i]; k < in_begin[i + 1]; ++k) {
+                    if (plan.op_inputs[k].second < 0) continue;
+                    int vi = in_var[k];
+                    if (vi < 0) continue;
+                    int p = producer[vi];
+                    if (p >= 0) unite(p, i);
+                }
+            }
+            for (const auto& se : key.sibling_edges) {
+                if (!(se.var_props & 1u)) unite((int)se.op_i, (int)se.other_id);
+            }
+            vector<int>& comp_tag = scratch.fuser_seen;
+            comp_tag.assign(op_num, 0);
+            bool any_comp = false;
+            for (int i = 0; i < op_num; ++i) {
+                if (ops[i]->type() != OpType::reduce) continue;
+                for (int k = in_begin[i]; k < in_begin[i + 1]; ++k) {
+                    if (plan.op_inputs[k].second < 0) continue;
+                    int vi = in_var[k];
+                    if (vi < plan.start_var_num) continue;
+                    int p = producer[vi];
+                    if (p >= 0 && is_eb(p)) {
+                        comp_tag[find_root(p)] = 1;
+                        any_comp = true;
+                    }
+                }
+            }
+            if (any_comp) {
+                vector<int>& head = scratch.gm_head;
+                vector<int>& nxt = scratch.gm_next;
+                head.assign(op_num, -1);
+                nxt.assign(op_num, -1);
+                // Link members in reverse so iterating head->nxt visits in ascending op index order.
+                for (int i = op_num - 1; i >= 0; --i) {
+                    if (!is_eb(i)) continue;
+                    int r = find_root(i);
+                    if (!comp_tag[r]) continue;
+                    nxt[i] = head[r];
+                    head[r] = i;
+                }
+                for (int r = 0; r < op_num; ++r) {
+                    if (!comp_tag[r] || head[r] < 0) continue;
+                    shape_classes.clear();
+                    for (int u = head[r]; u >= 0; u = nxt[u]) {
+                        if (out_begin[u + 1] - out_begin[u] != 1) continue;
+                        int ovi = out_var[out_begin[u]];
+                        if (ovi < 0 || all_vars[ovi]->num == 1) continue;
+                        uint16_t sc = 0;
+                        if (!get_shape_class(all_vars[ovi]->shape, sc)) {
+                            ok = false;
+                            break;
+                        }
+                        key.vars[ovi].shape_class = (uint16_t)(sc + 1);
+                    }
+                    if (!ok) break;
+                }
+                shape_classes.clear();
+                if (!ok) return false;
+            }
+        }
+    }
+    shape_classes.clear();
 
     PlanHeader hdr;
     hdr.op_num = (uint32_t)op_num;
@@ -1060,7 +1203,6 @@ static void populate_cached_release_and_wires(
     entry.release_after_flat.shrink_to_fit();
     entry.release_after_begin.shrink_to_fit();
     entry.id_sorted_ops.shrink_to_fit();
-    entry.size_cmp_checks.shrink_to_fit();
     entry.clear_force_fuse_vars.shrink_to_fit();
     entry.set_fused_before_vars.shrink_to_fit();
     entry.seg_wires.shrink_to_fit();
@@ -1081,7 +1223,6 @@ static void populate_cached_release_and_wires(
         + vbytes(entry.id_sorted_ops.capacity(), sizeof(int))
         + vbytes(entry.clear_force_fuse_vars.capacity(), sizeof(int))
         + vbytes(entry.set_fused_before_vars.capacity(), sizeof(int))
-        + vbytes(entry.size_cmp_checks.capacity(), sizeof(SizeCmpCheck))
         + vbytes(entry.seg_wires.capacity(), sizeof(CachedSegmentWire))
         + vbytes(entry.seg_kernels.capacity(), sizeof(shared_ptr<const CachedSegmentKernel>))
         + vbytes(entry.seg_kernel_bytes.capacity(), sizeof(size_t));
@@ -1394,7 +1535,7 @@ void build_exec_plan(vector<Var*>& vars, bool weak_sync, ExecPlan& plan,
                     plan_key_hash = hash_exec_plan_key(scratch.key_scratch);
                     auto hit = ExecPlanCache::instance().lookup(
                         scratch.key_scratch, plan_key_hash, plan_cache_admit);
-                    if (hit && verify_order_and_sizes(*hit, ops, all_vars)) {
+                    if (hit && verify_op_id_order(*hit, ops)) {
                         g_plan_hits.fetch_add(1, std::memory_order_relaxed);
                         // Replay exact count_fuse flag side-effects.
                         for (int vi : hit->clear_force_fuse_vars)
@@ -1408,7 +1549,7 @@ void build_exec_plan(vector<Var*>& vars, bool weak_sync, ExecPlan& plan,
                         plan.cached_plan = std::move(hit);
                         return;
                     }
-                    // If an existing key failed verify_order_and_sizes, refresh it immediately.
+                    // If an existing key failed Op::id order verification, refresh it immediately.
                     if (hit) plan_cache_admit = true;
                     g_plan_misses.fetch_add(1, std::memory_order_relaxed);
                 } else {
@@ -1536,8 +1677,6 @@ void build_exec_plan(vector<Var*>& vars, bool weak_sync, ExecPlan& plan,
         }
         consumers_begin[var_num] = consumers.size();
     }
-
-    scratch.size_cmp_buf.clear();
 
     // == phase 4: order the segments ==
     {
@@ -1678,7 +1817,6 @@ void build_exec_plan(vector<Var*>& vars, bool weak_sync, ExecPlan& plan,
                 }
             });
             int64 preferred_size = -1;
-            int preferred_vi = -1;
             #endif
             for (int i=op_id; i>=0; i=next[i]) {
                 for (int k = out_begin[i]; k < out_begin[i + 1]; k++) {
@@ -1704,21 +1842,9 @@ void build_exec_plan(vector<Var*>& vars, bool weak_sync, ExecPlan& plan,
                             if (op2_id == op_id || done[op2_id] || deps[op2_id]) continue;
                             if (fusible[op2_id]) {
                                 const int64 sz = all_vars[vi]->size;
-                                if (preferred_vi >= 0) {
-                                    if (sz > preferred_size) {
-                                        if (plan_cache_admit)
-                                            scratch.size_cmp_buf.push_back({vi, preferred_vi, true});
-                                        preferred = op2_id;
-                                        preferred_size = sz;
-                                        preferred_vi = vi;
-                                    } else {
-                                        if (plan_cache_admit)
-                                            scratch.size_cmp_buf.push_back({preferred_vi, vi, false});
-                                    }
-                                } else {
+                                if (sz > preferred_size) {
                                     preferred = op2_id;
                                     preferred_size = sz;
-                                    preferred_vi = vi;
                                 }
                             } else if (all_vars[vi]->size >= 16384 && is_non_cascading_terminal(op2_id)) {
                                 terminal_ready.push_back(op2_id);
@@ -1866,7 +1992,6 @@ void build_exec_plan(vector<Var*>& vars, bool weak_sync, ExecPlan& plan,
         entry->queue = plan.queue;
         entry->fuse_ops = plan.fuse_ops;
         entry->range = plan.range;
-        entry->size_cmp_checks = scratch.size_cmp_buf;
 
         // Build exact Op::id order permutation for ops using `id` in `Op::order()`.
         auto& id_buf = scratch.id_order_buf;

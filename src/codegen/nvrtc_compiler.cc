@@ -8,7 +8,9 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cstdint>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -16,6 +18,7 @@
 #include <limits>
 #include <mutex>
 #include <sstream>
+#include <thread>
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
@@ -30,8 +33,6 @@
 #include <hip/hip_runtime.h>
 #include <hip/hiprtc.h>
 #include <sys/stat.h>
-
-#include "ops/composite/index_op.h"
 #endif
 
 #include "bindings/pyjt/gil.h"
@@ -44,6 +45,8 @@
 #include "ops/composite/array_op.h"
 #include "ops/composite/code_op.h"
 #include "ops/composite/code_source.h"
+#include "ops/composite/fuse_transpose_op.h"
+#include "ops/composite/index_op.h"
 #include "ops/op_register.h"
 #include "ops/ternary_op.h"
 #include "ops/unary_op.h"
@@ -57,9 +60,7 @@
 #include "runtime/profiler/step_trace.h"
 #include "utils/cache_compile.h"
 #include "utils/flags.h"
-#ifdef IS_ROCM
 #include "utils/hash.h"
-#endif
 
 namespace jittor {
 
@@ -91,7 +92,8 @@ constexpr uint32_t kNvrtcCacheVersion = 1u;
 // check (allow empty, zero-valued entries, CPU-only "FLAGS: -O3 ", and optional
 // ROCm HIPRTC `compile_shapes:1`). Rejects empty tokens (e.g. ",", ",,"),
 // missing keys (":0"), empty values ("FLAGS: -O3 :,"), and non-integer values.
-bool parse_rtc_choices_allowed(const string& choices, bool allow_compile_shapes) {
+bool parse_rtc_choices_allowed(const string& choices, bool allow_compile_shapes,
+                               bool allow_high_rank_parallel_depth = false) {
     if (choices.empty()) return true;
     size_t end = choices.size();
     if (choices.back() == ',') {
@@ -112,7 +114,12 @@ bool parse_rtc_choices_allowed(const string& choices, bool allow_compile_shapes)
         for (; vi < val.size(); ++vi) {
             if (val[vi] < '0' || val[vi] > '9') return false;
         }
-        if (val != "0" && key != "FLAGS: -O3 "
+        bool high_rank_pd = false;
+        if (allow_high_rank_parallel_depth && key == "max_parallel_depth" && val.size() == 1
+                && val[0] >= '5' && val[0] <= '8') {
+            high_rank_pd = true;
+        }
+        if (val != "0" && key != "FLAGS: -O3 " && !high_rank_pd
                 && !(allow_compile_shapes && key == "compile_shapes" && val == "1")) {
             return false;
         }
@@ -144,6 +151,8 @@ constexpr int CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR = 76;
 struct NvrtcApi {
     bool initialized = false;
     bool available = false;
+    bool version_ok = false;
+    std::string version;
     void* builtins_handle = nullptr;
     void* nvrtc_handle = nullptr;
     void* cuda_handle = nullptr;
@@ -341,7 +350,11 @@ static NvrtcApi& nvrtc_api() {
 
         int maj = 0, min = 0;
         if (api->nvrtcVersion(&maj, &min) == NVRTC_SUCCESS) {
+            api->version = std::to_string(maj) + "." + std::to_string(min);
+            api->version_ok = true;
             LOGv << "NVRTC initialized: version" << maj >> "." >> min;
+        } else {
+            LOGv << "NVRTC nvrtcVersion failed; persistent NVRTC disk cache disabled";
         }
         api->available = true;
     });
@@ -1158,9 +1171,24 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
     if (!nvrtc_api().available) return false;
 #endif
 
+    static const OpId id_fuse_transpose = get_op_id("fuse_transpose");
+    bool has_high_rank_fuse_transpose = false;
+#ifndef IS_ROCM
+    for (Op* op : fop->ops) {
+        if (op->type_id() == id_fuse_transpose && op->type() == OpType::broadcast) {
+            auto* ftop = static_cast<FuseTransposeOp*>(op);
+            if (ftop->axes.size() > 4 && ftop->axes.size() <= 8) {
+                has_high_rank_fuse_transpose = true;
+                break;
+            }
+        }
+    }
+#endif
+
     bool use_fixed_shapes = false;
     // Loop options: allow empty, zero-valued options, or CPU-specific "FLAGS: -O3 "
-    // (plus `compile_shapes:1` on ROCm HIPRTC, which specializes shape constants in-process).
+    // (plus `compile_shapes:1` on ROCm HIPRTC, and FuseTransposeOp's automatic
+    // `max_parallel_depth` for rank 5..8 pure permutes on CUDA NVRTC).
     // Check both serialized jit_key choices (when provided) and fop->loop_options.
     if (jit_key && !jit_key->empty()) {
         for (const auto& kv : parse_jit_keys(*jit_key)) {
@@ -1177,7 +1205,8 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
             constexpr bool allow_compile_shapes = false;
 #endif
             if (kv.first == "choices" && !kv.second.empty()
-                    && !parse_rtc_choices_allowed(kv.second, allow_compile_shapes)) {
+                    && !parse_rtc_choices_allowed(
+                        kv.second, allow_compile_shapes, has_high_rank_fuse_transpose)) {
                 return false;
             }
         }
@@ -1186,6 +1215,8 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
         for (const auto& kv : *fop->loop_options) {
             if (kv.second == 0) continue;
             if (kv.first == "FLAGS: -O3 ") continue;
+            if (has_high_rank_fuse_transpose && kv.first == "max_parallel_depth"
+                    && kv.second >= 5 && kv.second <= 8) continue;
 #ifdef IS_ROCM
             if (kv.first == "compile_shapes" && kv.second == 1) continue;
 #endif
@@ -1239,18 +1270,20 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
     static const OpId id_ternary = get_op_id("ternary");
     static const OpId id_broadcast = get_op_id("broadcast_to");
     static const OpId id_contiguous = op_ids::contiguous();
+    static const OpId id_index = get_op_id("index");
     uint32_t index_axes = 0;
 #ifdef IS_ROCM
-    static const OpId id_index = get_op_id("index");
     // A standalone scalar ArrayOp already has a precompiled HIP kernel.
     if (nops == 1 && fop->ops[0]->type_id() == id_array) return false;
 #endif
 
     // Determine structural var roles purely from the DAG (invariant under jit_key!):
-    //   0 = unreached, 1 = scalar broadcast source (always 1 element), 2 = main grid.
+    //   0 = unreached, 1 = scalar broadcast source (always 1 element),
+    //   2 = main grid, 3 = permuted external input of a single BC=1 FuseTransposeOp.
     // This guarantees that a kernel cached from a 1-element main_shape run never
     // misclassifies a scalar BroadcastToOp input as non-scalar on a later larger run.
     std::vector<uint8_t> var_role(nvars, 0);
+    std::vector<int> transpose_input_op(nvars, -1);
     for (int vi = 0; vi < nvars; ++vi) {
         if (fop->vars[vi].type == 2) var_role[vi] = 2;
     }
@@ -1312,7 +1345,6 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
             if (var_role[zvi] != 2) return false;
 #endif
             if (!assign_role(xvi, 1)) return false;
-#ifdef IS_ROCM
         } else if (oid == id_index) {
             // Shape-dependent IndexOps can carry additional graph inputs.
             // Only accept the form with no inputs and main-grid outputs.
@@ -1327,6 +1359,29 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
                     is_half_dtype(to_nvrtc_dtype(idx->x[k]->dtype()))) return false;
                 index_axes |= 1u << (all_axes ? k : (int)idx->dim);
             }
+#ifndef IS_ROCM
+        } else if (oid == id_fuse_transpose) {
+            // BC=1 FuseTransposeOp is a pure strided gather over output coordinates:
+            // pxstride[d] = x->storage_stride(axes[d]). Because FuseTransposeOp::jit_prepare
+            // omits `axes` from jit_key, NVRTC passes all `main_rank` permuted strides at
+            // launch time so one kernel handles every permutation of a given rank/dtype.
+            if (op->type() != OpType::broadcast) return false;
+            auto* ftop = static_cast<FuseTransposeOp*>(op);
+            if (main_rank < 2 || main_rank > 8 || (int)ftop->axes.size() != main_rank) return false;
+            if ((int)ftop->x->shape.size() != main_rank || ftop->x->dtype() != ftop->y->dtype())
+                return false;
+            int xvi = fop->var_index.get(ftop->x);
+            int yvi = fop->var_index.get(ftop->y);
+            if (xvi < 0 || yvi < 0 || fop->vars[xvi].type != 0 || var_role[yvi] != 2)
+                return false;
+            if (transpose_input_op[xvi] != -1) return false;
+            for (int d = 0; d < main_rank; ++d) {
+                int ax = (int)ftop->axes[d];
+                if (ax < 0 || ax >= main_rank || ftop->x->shape[ax] != main_shape[d])
+                    return false;
+            }
+            if (!assign_role(xvi, 3)) return false;
+            transpose_input_op[xvi] = oi;
 #endif
         } else {
             return false;
@@ -1339,6 +1394,8 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
         if (var_role[vi] == 0) return false;
         if (var_role[vi] == 1) {
             if (v->num != 1) return false;
+        } else if (var_role[vi] == 3) {
+            if ((int)v->shape.size() != main_rank) return false;
         } else {
             if (v->shape != main_shape) return false;
         }
@@ -1353,9 +1410,15 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
         int vtype = fop->vars[vi].type;
         if (vtype == 0) {
             bool scalar_in = (var_role[vi] == 1);
-            bool strided = (!scalar_in) && !v->is_contiguous();
-            uint32_t smask = strided ? v->stride_pattern() : 0u;
-            plan.inputs.push_back({vi, to_nvrtc_dtype(v->dtype()), strided, scalar_in, smask});
+            int ftop_idx = (var_role[vi] == 3) ? transpose_input_op[vi] : -1;
+            bool strided = (ftop_idx >= 0) || ((!scalar_in) && !v->is_contiguous());
+            uint32_t smask = 0u;
+            if (ftop_idx >= 0) {
+                smask = (1u << main_rank) - 1u;
+            } else if (strided) {
+                smask = v->stride_pattern();
+            }
+            plan.inputs.push_back({vi, to_nvrtc_dtype(v->dtype()), strided, scalar_in, smask, ftop_idx});
             if (strided) {
                 plan.any_strided = true;
                 plan.coordinate_mask |= smask;
@@ -1464,7 +1527,11 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
                 d.out_vi = zvi;   d.out_dt = tz;
                 descs.push_back(d);
             }
-        } else if (oid == id_broadcast || oid == id_contiguous) {
+        } else if (oid == id_broadcast || oid == id_contiguous
+#ifndef IS_ROCM
+                   || oid == id_fuse_transpose
+#endif
+        ) {
             if (out) {
                 auto* x = op->input(0);
                 auto* z = op->output(0);
@@ -1476,7 +1543,6 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
                 d.out_dt = to_nvrtc_dtype(z->dtype());
                 descs.push_back(d);
             }
-#ifdef IS_ROCM
         } else if (oid == id_index) {
             auto* idx = static_cast<IndexOp*>(op);
             if (out) {
@@ -1489,7 +1555,6 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
                     descs.push_back(d);
                 }
             }
-#endif
         } else {
             return false;
         }
@@ -1884,15 +1949,14 @@ static void save_cached_image(const std::string& path, int sm_arch, uint64_t src
 
 #endif // IS_CUDA && !IS_COREX && !_WIN32
 
-} // namespace
-
-struct NvrtcFusedKernel {
-    NvrtcKernelPlan plan;
+#if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
+// Shared compiled CUBIN/PTX binary + per-CUcontext loaded module cache,
+// deduplicated across distinct jit_keys that emit identical CUDA kernel source.
+struct NvrtcCompiledBinary {
     std::vector<char> image;
     bool is_cubin = true;
     int sm_arch = 0;
 
-#if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
     struct DeviceFunc {
         CUmodule mod = nullptr;
         CUfunction func = nullptr;
@@ -1975,7 +2039,50 @@ struct NvrtcFusedKernel {
         if (api.cuCtxGetCurrent(&ctx) != CUDA_SUCCESS || !ctx) return;
         get_or_load_for_current_context(true);
     }
+};
+
+struct NvrtcInflightCompile {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;
+    std::shared_ptr<NvrtcCompiledBinary> result;
+};
+
+struct NvrtcBinaryCache {
+    std::mutex mu;
+    std::unordered_map<std::string, std::shared_ptr<NvrtcCompiledBinary>> by_source;
+    std::unordered_map<std::string, std::shared_ptr<NvrtcInflightCompile>> inflight;
+    std::atomic<int64_t> unique_binaries{0};
+    std::atomic<int64_t> source_bytes{0};
+    std::atomic<int64_t> image_bytes{0};
+    std::atomic<int64_t> singleflight_owners{0};
+    std::atomic<int64_t> singleflight_waiters{0};
+};
+
+static NvrtcBinaryCache& nvrtc_binary_cache() {
+    static auto* cache = new NvrtcBinaryCache();
+    return *cache;
+}
+#endif
+
+} // namespace
+
+struct NvrtcFusedKernel {
+    NvrtcKernelPlan plan;
+#if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
+    std::shared_ptr<NvrtcCompiledBinary> binary;
+
+    CUfunction get_or_load_for_current_context(bool allow_load = true) {
+        return binary->get_or_load_for_current_context(allow_load);
+    }
+
+    void preload_if_context_active() {
+        binary->preload_if_context_active();
+    }
 #elif defined(IS_ROCM)
+    std::vector<char> image;
+    bool is_cubin = true;
+    int sm_arch = 0;
     std::mutex mu;
     // Modules remain resident for graph replay and asynchronous launches.
     std::unordered_map<int, hipFunction_t> loaded;
@@ -2046,20 +2153,124 @@ std::shared_ptr<NvrtcFusedKernel> nvrtc_compile_snapshot(const NvrtcCompileSnaps
     auto& api = nvrtc_api();
     if (!api.available || snap.sm_arch <= 0 || snap.cuda_source.empty()) return nullptr;
 
-    std::string cache_tag = snap.math_policy + "|arch=" + std::to_string(snap.sm_arch) + "\n" + snap.cuda_source;
-    uint64_t src_hash = fnv1a_64(cache_tag.data(), cache_tag.size());
-    std::string disk_path;
-    if (!cache_path.empty() && !snap.jit_key.empty()) {
-        disk_path = Op::get_filename_from_jit_key(snap.jit_key, ".nvrtc.cubin");
+    // Build the exact normalized compile option list and target mode BEFORE
+    // computing the cache fingerprint so in-memory and disk keys always cover
+    // the real NVRTC invocation (including sm_XX CUBIN vs compute_XX PTX).
+    const bool emit_cubin = (api.nvrtcGetCUBINSize != nullptr && api.nvrtcGetCUBIN != nullptr);
+    std::string arch_opt = std::string("--gpu-architecture=") +
+        (emit_cubin ? "sm_" : "compute_") + std::to_string(snap.sm_arch);
+    std::vector<const char*> opts;
+    opts.push_back(arch_opt.c_str());
+    if (snap.math_policy == "strict") {
+        opts.push_back("--fmad=false");
+        opts.push_back("--prec-div=true");
+        opts.push_back("--prec-sqrt=true");
+    } else if (snap.math_policy == "fast" || snap.math_policy == "default") {
+        opts.push_back("--use_fast_math");
     }
+
+    std::string cache_tag = (api.version_ok ? api.version : std::string("unknown"))
+        + "|" + snap.math_policy
+        + "|target=" + (emit_cubin ? "cubin" : "ptx");
+    for (const char* opt : opts) {
+        cache_tag.push_back('|');
+        cache_tag += opt;
+    }
+    cache_tag.push_back('\n');
+    cache_tag += snap.cuda_source;
 
     auto kernel = std::make_shared<NvrtcFusedKernel>();
     kernel->plan = snap.plan;
-    kernel->sm_arch = snap.sm_arch;
+
+    // 1. In-memory source-content deduplication + per-key singleflight
+    //    coordination: concurrent threads with distinct jit_keys emitting the
+    //    same CUDA program wait on the first compiler instead of compiling
+    //    redundantly. Failure erases the inflight entry so future calls retry.
+    auto& bin_cache = nvrtc_binary_cache();
+    std::shared_ptr<NvrtcInflightCompile> my_inflight;
+    {
+        std::shared_ptr<NvrtcInflightCompile> wait_inflight;
+        {
+            std::lock_guard<std::mutex> lock(bin_cache.mu);
+            auto it = bin_cache.by_source.find(cache_tag);
+            if (it != bin_cache.by_source.end()) {
+                kernel->binary = it->second;
+                return kernel;
+            }
+            auto inf = bin_cache.inflight.find(cache_tag);
+            if (inf != bin_cache.inflight.end()) {
+                wait_inflight = inf->second;
+                bin_cache.singleflight_waiters.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                my_inflight = std::make_shared<NvrtcInflightCompile>();
+                bin_cache.inflight.emplace(cache_tag, my_inflight);
+                bin_cache.singleflight_owners.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        if (wait_inflight) {
+            {
+                GILReleaseScope gil_release;
+                std::unique_lock<std::mutex> wlock(wait_inflight->mu);
+                wait_inflight->cv.wait(wlock, [&]() { return wait_inflight->done; });
+            }
+            if (wait_inflight->result) {
+                kernel->binary = wait_inflight->result;
+                return kernel;
+            }
+            return nullptr;
+        }
+    }
+
+    struct InflightGuard {
+        NvrtcBinaryCache& cache;
+        const std::string& key;
+        std::shared_ptr<NvrtcInflightCompile> slot;
+        std::shared_ptr<NvrtcCompiledBinary> published;
+        void publish(std::shared_ptr<NvrtcCompiledBinary>& bin) {
+            std::lock_guard<std::mutex> lock(cache.mu);
+            auto res = cache.by_source.emplace(key, bin);
+            if (res.second) {
+                cache.unique_binaries.fetch_add(1, std::memory_order_relaxed);
+                cache.source_bytes.fetch_add((int64_t)key.size(), std::memory_order_relaxed);
+                cache.image_bytes.fetch_add((int64_t)bin->image.size(), std::memory_order_relaxed);
+            } else {
+                bin = res.first->second;
+            }
+            published = bin;
+        }
+        ~InflightGuard() noexcept {
+            {
+                std::lock_guard<std::mutex> lock(cache.mu);
+                auto it = cache.inflight.find(key);
+                if (it != cache.inflight.end() && it->second == slot) {
+                    cache.inflight.erase(it);
+                }
+            }
+            {
+                std::lock_guard<std::mutex> wlock(slot->mu);
+                slot->result = published;
+                slot->done = true;
+            }
+            slot->cv.notify_all();
+        }
+    } inflight_guard{bin_cache, cache_tag, my_inflight, nullptr};
+
+    uint64_t src_hash = fnv1a_64(cache_tag.data(), cache_tag.size());
+    std::string disk_path;
+    // Skip persistent disk cache when nvrtcVersion() could not be queried.
+    if (api.version_ok && !cache_path.empty() && !snap.jit_key.empty()) {
+        disk_path = cache_path + "/jit/nvrtc_" + content_hash(cache_tag)
+            + (emit_cubin ? ".nvrtc.cubin" : ".nvrtc.ptx");
+    }
+
+    auto bin = std::make_shared<NvrtcCompiledBinary>();
+    bin->sm_arch = snap.sm_arch;
 
     if (!disk_path.empty() &&
-        load_cached_image(disk_path, snap.sm_arch, src_hash, kernel->image, kernel->is_cubin)) {
+        load_cached_image(disk_path, snap.sm_arch, src_hash, bin->image, bin->is_cubin)) {
         g_nvrtc_disk_hit_count.fetch_add(1, std::memory_order_relaxed);
+        inflight_guard.publish(bin);
+        kernel->binary = bin;
         LOGvv << "NVRTC disk cache hit:" << disk_path;
         return kernel;
     }
@@ -2073,22 +2284,12 @@ std::shared_ptr<NvrtcFusedKernel> nvrtc_compile_snapshot(const NvrtcCompileSnaps
         return nullptr;
     }
 
-    const bool emit_cubin = (api.nvrtcGetCUBINSize != nullptr && api.nvrtcGetCUBIN != nullptr);
-    std::string arch_opt = std::string("--gpu-architecture=") +
-        (emit_cubin ? "sm_" : "compute_") + std::to_string(snap.sm_arch);
-
-    std::vector<const char*> opts;
-    opts.push_back(arch_opt.c_str());
-    if (snap.math_policy == "strict") {
-        opts.push_back("--fmad=false");
-        opts.push_back("--prec-div=true");
-        opts.push_back("--prec-sqrt=true");
-    } else if (snap.math_policy == "fast" || snap.math_policy == "default") {
-        opts.push_back("--use_fast_math");
-    }
-
     {
         GILReleaseScope gil_release;
+        if (PREDICT_BRANCH_NOT_TAKEN(snap.test_compile_delay_ms > 0)) {
+            int ms = std::min(snap.test_compile_delay_ms, 5000);
+            std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+        }
         rc = api.nvrtcCompileProgram(prog, (int)opts.size(), opts.data());
     }
     if (rc != NVRTC_SUCCESS) {
@@ -2108,21 +2309,21 @@ std::shared_ptr<NvrtcFusedKernel> nvrtc_compile_snapshot(const NvrtcCompileSnaps
     if (emit_cubin) {
         rc = api.nvrtcGetCUBINSize(prog, &img_sz);
         if (rc == NVRTC_SUCCESS && img_sz > 0) {
-            kernel->image.resize(img_sz);
-            rc = api.nvrtcGetCUBIN(prog, kernel->image.data());
-            kernel->is_cubin = true;
+            bin->image.resize(img_sz);
+            rc = api.nvrtcGetCUBIN(prog, bin->image.data());
+            bin->is_cubin = true;
         }
     } else {
         rc = api.nvrtcGetPTXSize(prog, &img_sz);
         if (rc == NVRTC_SUCCESS && img_sz > 0) {
-            kernel->image.resize(img_sz);
-            rc = api.nvrtcGetPTX(prog, kernel->image.data());
-            kernel->is_cubin = false;
+            bin->image.resize(img_sz);
+            rc = api.nvrtcGetPTX(prog, bin->image.data());
+            bin->is_cubin = false;
         }
     }
     api.nvrtcDestroyProgram(&prog);
 
-    if (rc != NVRTC_SUCCESS || kernel->image.empty()) {
+    if (rc != NVRTC_SUCCESS || bin->image.empty()) {
         g_nvrtc_fallback_count.fetch_add(1, std::memory_order_relaxed);
         LOGv << "nvrtcGetCUBIN/PTX failed (code=" >> rc << "), falling back to nvcc";
         return nullptr;
@@ -2130,9 +2331,12 @@ std::shared_ptr<NvrtcFusedKernel> nvrtc_compile_snapshot(const NvrtcCompileSnaps
 
     g_nvrtc_compile_count.fetch_add(1, std::memory_order_relaxed);
     if (!disk_path.empty()) {
-        save_cached_image(disk_path, snap.sm_arch, src_hash, kernel->image, kernel->is_cubin);
+        save_cached_image(disk_path, snap.sm_arch, src_hash, bin->image, bin->is_cubin);
     }
-    LOGvv << "NVRTC compiled CUBIN (" >> kernel->image.size() << "bytes) for" << snap.jit_key;
+    inflight_guard.publish(bin);
+    kernel->binary = bin;
+    LOGvv << "NVRTC compiled" << (bin->is_cubin ? "CUBIN" : "PTX")
+          << "(" >> kernel->binary->image.size() << "bytes) for" << snap.jit_key;
     return kernel;
 #elif defined(IS_ROCM)
     auto& api = hiprtc_api();
@@ -2230,6 +2434,14 @@ void nvrtc_fused_entry(Op* op) {
         out_ptrs[k] = v->ptr<void>();
     }
 
+    auto input_stride = [&](const NvrtcInputBinding& ib, int d) -> int64 {
+        if (ib.transpose_op_idx >= 0) {
+            auto* ftop = static_cast<FuseTransposeOp*>(fop->ops[ib.transpose_op_idx]);
+            return ftop->x->storage_stride((uint)ftop->axes[d]);
+        }
+        return fop->vars[ib.fop_var_idx].var->storage_stride((uint)d);
+    };
+
     auto check_vec_align = [&](int w) -> bool {
         if (w <= 1 || num < w) return false;
         if (plan.coordinate_mask) {
@@ -2245,7 +2457,6 @@ void nvrtc_fused_entry(Op* op) {
         for (size_t k = 0; k < plan.inputs.size(); ++k) {
             const auto& input = plan.inputs[k];
             if (input.is_scalar) continue;
-            Var* v = fop->vars[input.fop_var_idx].var;
             if (input.is_strided) {
                 if (!(input.stride_mask & (1u << inner_dim))) {
                     int d_last = -1;
@@ -2260,18 +2471,18 @@ void nvrtc_fused_entry(Op* op) {
                     }
                     continue;
                 }
-                if (v->storage_stride(inner_dim) != 1) return false;
+                if (input_stride(input, inner_dim) != 1) return false;
                 int d_contig = inner_dim;
                 int64_t contig_span = (int64_t)ref_out->shape[inner_dim];
                 while (d_contig > 0 && (input.stride_mask & (1u << (d_contig - 1)))
-                       && v->storage_stride(d_contig - 1) == contig_span) {
+                       && input_stride(input, d_contig - 1) == contig_span) {
                     --d_contig;
                     contig_span *= (int64_t)ref_out->shape[d_contig];
                 }
                 if (contig_span % w != 0) return false;
                 for (int d = 0; d < d_contig; ++d) {
                     if (input.stride_mask & (1u << d)) {
-                        if ((v->storage_stride(d) % w) != 0) return false;
+                        if ((input_stride(input, d) % w) != 0) return false;
                     }
                 }
             }
@@ -2328,10 +2539,9 @@ void nvrtc_fused_entry(Op* op) {
     if (plan.any_strided) {
         for (size_t k = 0; k < plan.inputs.size(); ++k) {
             if (!plan.inputs[k].is_strided) continue;
-            Var* v = fop->vars[plan.inputs[k].fop_var_idx].var;
             for (int d = 0; d < plan.rank; ++d) {
                 if (plan.inputs[k].stride_mask & (1u << d)) {
-                    stride_vals[stride_val_count++] = (int)v->storage_stride((uint)d);
+                    stride_vals[stride_val_count++] = (int)input_stride(plan.inputs[k], d);
                 }
             }
         }
@@ -2498,6 +2708,38 @@ std::vector<int64> nvrtc_stats() {
         g_nvrtc_launch_count.load(std::memory_order_relaxed),
         g_nvrtc_fallback_count.load(std::memory_order_relaxed),
     };
+}
+
+std::vector<int64> nvrtc_binary_cache_stats() {
+#if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
+    auto& bin_cache = nvrtc_binary_cache();
+    return {
+        bin_cache.unique_binaries.load(std::memory_order_relaxed),
+        bin_cache.source_bytes.load(std::memory_order_relaxed),
+        bin_cache.image_bytes.load(std::memory_order_relaxed),
+        bin_cache.singleflight_owners.load(std::memory_order_relaxed),
+        bin_cache.singleflight_waiters.load(std::memory_order_relaxed),
+    };
+#else
+    return {0, 0, 0, 0, 0};
+#endif
+}
+
+bool py_nvrtc_compile_snapshot_for_test(
+        const string& cuda_source, const string& math_policy,
+        const string& jit_key, int test_hold_ms) {
+#if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
+    NvrtcCompileSnapshot snap;
+    snap.jit_key = jit_key;
+    snap.cuda_source = cuda_source;
+    snap.math_policy = math_policy;
+    snap.sm_arch = detect_sm_arch();
+    snap.test_compile_delay_ms = test_hold_ms > 0 ? test_hold_ms : 0;
+    return nvrtc_compile_snapshot(snap) != nullptr;
+#else
+    (void)cuda_source; (void)math_policy; (void)jit_key; (void)test_hold_ms;
+    return false;
+#endif
 }
 
 std::vector<int64> nvrtc_code_stats() {

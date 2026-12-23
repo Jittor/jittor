@@ -38,7 +38,7 @@ FastMaskedSelectOp::FastMaskedSelectOp(Var* x, Var* mask)
 }
 
 void FastMaskedSelectOp::infer_shape() {
-    int64 n = x->num;
+    int64 n = std::abs(x->num);
     out->set_shape(n > 0 ? NanoVector(-n) : NanoVector(0));
 }
 
