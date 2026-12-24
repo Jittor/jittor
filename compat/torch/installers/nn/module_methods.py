@@ -1364,7 +1364,9 @@ def _module_replace_vars(self, convert, recurse=True):
                             if bool(gradient._is_meta) != bool(new_gradient._is_meta):
                                 parameter._torch_grad = new_gradient
                             elif new_gradient is not gradient:
-                                gradient.assign(new_gradient)
+                                # Rebind the gradient without writing through a view
+                                # that still points at the old storage.
+                                gradient._rebind_detached(new_gradient.detach())
                     elif replacement is not value:
                         for attribute in ("is_buffer", "persistent"):
                             if hasattr(value, attribute):
