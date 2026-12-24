@@ -2,6 +2,7 @@
 
 from functools import lru_cache
 import math
+import sys
 
 import jittor as jt
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
@@ -749,7 +750,8 @@ def _supports_layer_norm_training(x, normalized_shape, weight, bias, eps):
         and isinstance(bias, jt.Var)
     ):
         return False
-    if x.dtype != weight.dtype or x.dtype != bias.dtype:
+    dtype = x.dtype
+    if dtype != weight.dtype or dtype != bias.dtype:
         return False
     if len(normalized_shape) != 1:
         return False
@@ -1910,22 +1912,13 @@ def _has_retained_or_hook(v):
             or getattr(v, "retains_grad", False)
             or getattr(v, "_torch_retains_grad", False)):
         return True
-    import sys
-    mod = sys.modules.get("jittor.compat.torch.tensor_state")
-    if mod is not None:
-        try:
-            retained = getattr(mod.get_tensor_state(jt), "retained", None)
-            if retained and any(t.var_ptr == v.var_ptr for t in retained.values()):
-                return True
-        except Exception:
-            pass
-    return False
+    return _is_ptr_retained(v.var_ptr)
 
 
 def _match_dropout_mul_f32(var, shape, device_id):
     """Match ``src * (mask.cast('float32') * inv_keep).stop_grad()`` emitted by F.dropout."""
-    if (var.is_finished or var.is_backward_leaf or _has_retained_or_hook(var)
-            or var._producer_op() != "binary.multiply"):
+    if (var.is_finished or var._producer_op() != "binary.multiply"
+            or var.is_backward_leaf or _has_retained_or_hook(var)):
         return None
     ins = var._inputs()
     if len(ins) != 2:
@@ -1937,7 +1930,7 @@ def _match_dropout_mul_f32(var, shape, device_id):
                 or ks._producer_op() != "binary.multiply"
                 or _jittor_dtype_name(ks.dtype) != "float32"):
             continue
-        if (tuple(src.shape) != shape or _jittor_dtype_name(src.dtype) != "float32"
+        if (src.shape != shape or _jittor_dtype_name(src.dtype) != "float32"
                 or src.placement_backend != 1 or src.device_id != device_id
                 or not src._storage_is_contiguous()):
             continue
@@ -1968,7 +1961,7 @@ def _match_dropout_mul_f32(var, shape, device_id):
             if len(m_ins) != 1:
                 continue
             mask = m_ins[0]
-            if (tuple(mask.shape) == shape
+            if (mask.shape == shape
                     and _jittor_dtype_name(mask.dtype) in ("bool", "uint8")
                     and mask.placement_backend == 1 and mask.device_id == device_id
                     and mask._storage_is_contiguous()
@@ -1978,16 +1971,16 @@ def _match_dropout_mul_f32(var, shape, device_id):
 
 
 def _is_ptr_retained(ptr):
-    import sys
     mod = sys.modules.get("jittor.compat.torch.tensor_state")
     if mod is None:
         return False
     try:
-        state = mod.get_tensor_state(jt)
-        retained = getattr(state, "retained", None)
+        retained = mod.get_tensor_state(jt).retained
         if retained:
-            return any(t.var_ptr == ptr for t in retained.values())
-    except Exception:
+            for tensor in retained.values():
+                if tensor.var_ptr == ptr:
+                    return True
+    except (AttributeError, ReferenceError, RuntimeError):
         pass
     return False
 
@@ -1995,31 +1988,38 @@ def _is_ptr_retained(ptr):
 @lru_cache(maxsize=256)
 def _add_layer_norm_training_cls(hidden, a_dtype, b_dtype, s_dtype, out_dtype, param_dtype, eps):
     split_ab = a_dtype != b_dtype
+    # Both jt.code entry points copy the scalar data into a native map.
+    data_eps = {"eps": eps}
 
     class AddLayerNormTrainingCUDA(jt.Function):
-        def __init__(self, inv_keep=0.0, dropout_out_ptr=None):
+        def __init__(self, inv_keep=0.0, dropout_out_ptr=None, *, checked_rows=None):
             super().__init__()
             self._inv_keep = float(inv_keep)
             self._dropout_out_ptr = dropout_out_ptr
+            self._checked_rows = checked_rows
 
         def execute(self, a, b, weight, bias, drop_mask=None, dropout_out=None):
-            if not a._storage_is_contiguous():
-                a = a.contiguous()
-            if not b._storage_is_contiguous():
-                b = b.contiguous()
-            if not weight._storage_is_contiguous():
-                weight = weight.contiguous()
-            if not bias._storage_is_contiguous():
-                bias = bias.contiguous()
-            rows = int(a.numel()) // hidden
+            # Only the fused matcher has already checked every input's layout.
+            rows = self._checked_rows
+            if rows is None:
+                if not a._storage_is_contiguous():
+                    a = a.contiguous()
+                if not b._storage_is_contiguous():
+                    b = b.contiguous()
+                if not weight._storage_is_contiguous():
+                    weight = weight.contiguous()
+                if not bias._storage_is_contiguous():
+                    bias = bias.contiguous()
+                if drop_mask is not None and not drop_mask._storage_is_contiguous():
+                    drop_mask = drop_mask.contiguous()
+                rows = a.numel() // hidden
+            shape = a.shape
             self.warp = hidden <= _WARP_ROW_LIMIT and rows >= _WARP_ROWS_MIN
             fwd_wpb = _warp_warps_per_block(rows, hidden, False) if self.warp else 8
             if drop_mask is not None:
-                if not drop_mask._storage_is_contiguous():
-                    drop_mask = drop_mask.contiguous()
                 header, fwd_src = _add_dropout_layer_norm_fwd_sources(hidden, fwd_wpb)
                 y, s_out, mean, rstd = jt.code(
-                    [a.shape, a.shape, (rows,), (rows,)],
+                    [shape, shape, (rows,), (rows,)],
                     ["float32", "float32", "float32", "float32"],
                     [a, b, weight, bias, drop_mask],
                     cuda_header=header,
@@ -2031,12 +2031,12 @@ def _add_layer_norm_training_cls(hidden, a_dtype, b_dtype, s_dtype, out_dtype, p
                 return y, s_out
             header, fwd_src = _add_layer_norm_fwd_sources(hidden, self.warp, fwd_wpb)
             y, s_out, mean, rstd = jt.code(
-                [a.shape, a.shape, (rows,), (rows,)],
+                [shape, shape, (rows,), (rows,)],
                 [out_dtype, s_dtype, "float32", "float32"],
                 [a, b, weight, bias],
                 cuda_header=header,
                 cuda_src=fwd_src,
-                data={"eps": eps},
+                data=data_eps,
             )
             self.saved = (s_out, mean, rstd, weight, None)
             return y, s_out
@@ -2062,16 +2062,19 @@ def _add_layer_norm_training_cls(hidden, a_dtype, b_dtype, s_dtype, out_dtype, p
                     if has_dropout_out:
                         return ga, gs, None, None, None, None
                     return ga, gs, None, None, None
-                ga = grad_s if _jittor_dtype_name(grad_s.dtype) == a_dtype else grad_s.cast(a_dtype)
+                gs_dtype = _jittor_dtype_name(grad_s.dtype)
+                ga = grad_s if gs_dtype == a_dtype else grad_s.cast(a_dtype)
                 gb = ga if not split_ab else (
-                    grad_s if _jittor_dtype_name(grad_s.dtype) == b_dtype else grad_s.cast(b_dtype)
+                    grad_s if gs_dtype == b_dtype else grad_s.cast(b_dtype)
                 )
                 return ga, gb, None, None
-            if _jittor_dtype_name(grad_y.dtype) != out_dtype:
+            dy_dtype = grad_y.dtype
+            if ((out_dtype != s_dtype or dy_dtype != s_out.dtype)
+                    and _jittor_dtype_name(dy_dtype) != out_dtype):
                 grad_y = grad_y.cast(out_dtype)
             if not grad_y._storage_is_contiguous():
                 grad_y = grad_y.contiguous()
-            rows = int(s_out.numel()) // hidden
+            rows = mean.shape[0]
             bwd_wpb = _warp_warps_per_block(rows, hidden, True) if self.warp else 8
             blocks = min(_FUSED_BLOCKS, -(-rows // bwd_wpb)) if self.warp else 0
             has_gs = grad_s is not None
@@ -2145,65 +2148,63 @@ def _add_layer_norm_training_cls(hidden, a_dtype, b_dtype, s_dtype, out_dtype, p
 def _try_fused_add_layer_norm_cuda(x, weight, bias, eps, *, out_dtype=None):
     if jt.flags.no_grad or jt.flags.amp_reg:
         return None
-    if getattr(x, "_backward_hooks", None):
+    if (x._producer_op() != "binary.add" or not jt.core._can_replace_pending_var_training(x)
+            or getattr(x, "_backward_hooks", None)):
         return None
-    shape = tuple(int(d) for d in x.shape)
-    hidden = shape[-1]
-    rows = int(x.numel()) // hidden
-    if rows * hidden < 16384 and jt.flags.keep_graph != 2:
+    numel = x.numel()
+    if numel < 16384 and jt.flags.keep_graph != 2:
         return None
-    if dispatch_context(x, weight, bias).backend != "cuda":
-        return None
-    if not jt.core._can_replace_pending_var_training(x):
-        return None
-    if x._producer_op() != "binary.add":
-        return None
+    # The normal training entry also serves legacy backends. Only explicit,
+    # co-located CUDA placements make the second dispatch query redundant.
+    dev_id = x.device_id
+    if not (x.placement_backend == weight.placement_backend == bias.placement_backend == 1
+            and dev_id >= 0 and dev_id == weight.device_id == bias.device_id):
+        if dispatch_context(x, weight, bias).backend != "cuda":
+            return None
     ins = x._inputs()
     if len(ins) != 2:
         return None
     a, b = ins
-    a_dtype = _jittor_dtype_name(a.dtype)
-    b_dtype = _jittor_dtype_name(b.dtype)
-    s_dtype = _jittor_dtype_name(x.dtype)
-    if (tuple(int(d) for d in a.shape) != shape or tuple(int(d) for d in b.shape) != shape
-            or a_dtype not in ("float32", "bfloat16", "float16")
-            or b_dtype not in ("float32", "bfloat16", "float16")
-            or s_dtype not in ("float32", "bfloat16", "float16")
+    shape = x.shape
+    if (a.shape != shape or b.shape != shape
             or not a._storage_is_contiguous() or not b._storage_is_contiguous()
             or not weight._storage_is_contiguous() or not bias._storage_is_contiguous()
             or (a.is_stop_grad() and b.is_stop_grad())):
         return None
-    eff_out = out_dtype or s_dtype
-    param_dtype = _jittor_dtype_name(weight.dtype)
-    if _jittor_dtype_name(bias.dtype) != param_dtype:
+    dtype = x.dtype
+    s_dtype = _jittor_dtype_name(dtype)
+    if s_dtype not in ("float32", "bfloat16", "float16"):
         return None
+    ad, bd, wd, bias_dt = a.dtype, b.dtype, weight.dtype, bias.dtype
+    if ad == bd == wd == bias_dt == dtype:
+        a_dtype = b_dtype = param_dtype = s_dtype
+    else:
+        a_dtype = _jittor_dtype_name(ad)
+        b_dtype = _jittor_dtype_name(bd)
+        param_dtype = _jittor_dtype_name(wd)
+        if (a_dtype not in ("float32", "bfloat16", "float16")
+                or b_dtype not in ("float32", "bfloat16", "float16")
+                or _jittor_dtype_name(bias_dt) != param_dtype):
+            return None
+    hidden = shape[-1]
+    rows = numel // hidden
+    eff_out = out_dtype or s_dtype
+    cls = _add_layer_norm_training_cls(
+        hidden, a_dtype, b_dtype, s_dtype, eff_out, param_dtype, float(eps))
     # Fuse upstream F.dropout (src * (mask.cast(f32) * inv_keep)) into Add+LayerNorm.
     if (a_dtype == "float32" and b_dtype == "float32" and s_dtype == "float32"
             and eff_out == "float32" and param_dtype == "float32"
             and hidden <= _WARP_ROW_LIMIT and (hidden & 3) == 0
             and rows >= _WARP_ROWS_MIN):
-        dev_id = x.device_id
-        dm = _match_dropout_mul_f32(a, shape, dev_id)
-        if dm is not None:
-            src, mask, inv_keep = dm
-            y, s_new = _add_layer_norm_training_cls(
-                hidden, a_dtype, b_dtype, s_dtype, eff_out, param_dtype, float(eps)
-            )(inv_keep=inv_keep, dropout_out_ptr=int(a.var_ptr))(src, b, weight, bias, mask, a)
-            if jt.core._replace_pending_var_training(x, s_new):
-                return y
-            return None
-        dm = _match_dropout_mul_f32(b, shape, dev_id)
-        if dm is not None:
-            src, mask, inv_keep = dm
-            y, s_new = _add_layer_norm_training_cls(
-                hidden, a_dtype, b_dtype, s_dtype, eff_out, param_dtype, float(eps)
-            )(inv_keep=inv_keep, dropout_out_ptr=int(b.var_ptr))(src, a, weight, bias, mask, b)
-            if jt.core._replace_pending_var_training(x, s_new):
-                return y
-            return None
-    y, s_new = _add_layer_norm_training_cls(
-        hidden, a_dtype, b_dtype, s_dtype, eff_out, param_dtype, float(eps)
-    ).apply(a, b, weight, bias)
+        for branch, residual in ((a, b), (b, a)):
+            dm = _match_dropout_mul_f32(branch, shape, dev_id)
+            if dm is not None:
+                src, mask, inv_keep = dm
+                fn = cls(inv_keep, int(branch.var_ptr), checked_rows=rows)
+                y, s_new = fn._run_call(src, residual, weight, bias, mask, branch)
+                return y if jt.core._replace_pending_var_training(x, s_new) else None
+    # As in Function.apply, a fresh instance is already a one-shot context.
+    y, s_new = cls(checked_rows=rows)._run_call(a, b, weight, bias)
     if jt.core._replace_pending_var_training(x, s_new):
         return y
     return None
@@ -2215,7 +2216,6 @@ def _supports_add_layer_norm_amp(x, normalized_shape, weight, bias, eps):
         and isinstance(weight, jt.Var)
         and isinstance(bias, jt.Var)
         and len(normalized_shape) == 1
-        and len(x.shape) > 0
     ):
         return False
     in_dt = _jittor_dtype_name(x.dtype)
@@ -2223,11 +2223,15 @@ def _supports_add_layer_norm_amp(x, normalized_shape, weight, bias, eps):
         return False
     if _jittor_dtype_name(weight.dtype) != "float32" or _jittor_dtype_name(bias.dtype) != "float32":
         return False
-    hidden = int(x.shape[-1])
+    shape = x.shape
+    if not len(shape):
+        return False
+    hidden = shape[-1]
     if normalized_shape[0] != hidden or weight.numel() != hidden or bias.numel() != hidden:
         return False
-    if any(size <= 0 for size in x.shape):
-        return False
+    for size in shape:
+        if size <= 0:
+            return False
     eps_v = float(eps)
     return eps_v > 0.0 and math.isfinite(eps_v)
 
