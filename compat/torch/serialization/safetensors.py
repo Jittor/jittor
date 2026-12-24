@@ -31,8 +31,11 @@ _NP_TO_ST = {
     "int64": "I64", "int32": "I32", "int16": "I16", "int8": "I8",
     "uint8": "U8", "uint16": "U16", "uint32": "U32", "uint64": "U64",
     "bool": "BOOL", "bfloat16": "BF16",
-    "complex64": "C64",  # C128 is read-only for legacy checkpoints.
 }
+
+# C64 is a tensor format here. Bare complex arrays use safetensors.numpy.
+# C128 remains read-only for legacy checkpoints.
+_TENSOR_TO_ST = {**_NP_TO_ST, "complex64": "C64"}
 
 
 def _bytes_to_np(raw, st_dtype, shape):
@@ -175,6 +178,9 @@ class _PySafeSlice:
         raw = self._read_all()
         if idx is Ellipsis:
             return _raw_to_tensor(raw, self._dtype, self._shape, self._device)
+        if self._dtype == "BF16":
+            words = np.frombuffer(raw, dtype=np.uint16).reshape(tuple(self._shape))[idx]
+            return _raw_to_tensor(words.tobytes(), self._dtype, words.shape, self._device)
         arr = _bytes_to_np(raw, self._dtype, self._shape)[idx]
         return _to_tensor(arr, self._dtype, self._device)
 
@@ -376,6 +382,20 @@ def _load_file(filename, device="cpu", *, backend="mmap"):
         return {key: safe.get_tensor(key) for key in ordered}
 
 
+def _view_byte_range(shape, strides, offset, itemsize):
+    """Return the half-open byte span of a view with element strides."""
+    if len(shape) != len(strides) or any(dim < 0 for dim in shape):
+        raise RuntimeError("invalid shape/stride in safetensors snapshot")
+    if 0 in shape:
+        return offset, offset
+    low, high = offset, offset + itemsize
+    for dim, stride in zip(shape, strides):
+        delta = (dim - 1) * stride * itemsize
+        low += min(0, delta)
+        high += max(0, delta)
+    return low, high
+
+
 def _reject_shared_storage(tensors):
     """Refuse tensors that share storage, as ``safetensors.torch`` does.
 
@@ -386,14 +406,36 @@ def _reject_shared_storage(tensors):
     Storage identity is the frontend's ``untyped_storage().data_ptr()``, the
     same key those libraries deduplicate on.
     """
+    from .portable import _snapshot_storage, _snapshot_storage_offset, _snapshot_stride, _STORAGE_DTYPE_BYTES
+
     allocations = {}
     for key, value in tensors.items():
-        storage = getattr(value, "untyped_storage", None)
-        if storage is not None and value.numel():
-            pointer = storage().data_ptr()
+        if isinstance(value, jt.Var):
+            if getattr(value, "is_meta", False):
+                raise NotImplementedError("Cannot copy out of meta tensor; no data!")
+            if not value.numel():
+                continue
+            storage = _snapshot_storage(value)
+            pointer = storage.data_ptr()
+            dtype = _jittor_dtype_name(value.dtype)
+            if dtype not in _STORAGE_DTYPE_BYTES:
+                raise NotImplementedError("safetensors cannot save dtype %s" % dtype)
+            size = _STORAGE_DTYPE_BYTES[dtype]
+            # nbytes() describes the whole allocation, even for a narrow shard.
+            # Only the span addressed by this view can overlap another shard.
+            shape = tuple(int(dim) for dim in value.shape)
+            low, high = _view_byte_range(
+                shape, _snapshot_stride(value), _snapshot_storage_offset(value) * size, size)
+            start, end = pointer + low, pointer + high
+            device = tuple(jt.core.dispatch_context([value]))
+        elif callable(getattr(value, "untyped_storage", None)) and value.numel():
+            pointer = value.untyped_storage().data_ptr()
             start = value.data_ptr()
             end = start + value.numel() * value.element_size()
-            allocations.setdefault((str(value.device), pointer), []).append((start, end, key))
+            device = str(value.device)
+        else:
+            continue
+        allocations.setdefault((device, pointer), []).append((start, end, key))
     shared = []
     for ranges in allocations.values():
         group, last_end = [], 0
@@ -415,81 +457,132 @@ def _reject_shared_storage(tensors):
             % [set(group) for group in shared])
 
 
-def _fetch_var_arrays(snapshot_input):
-    """Fetch Var values to host NumPy arrays without changing source residency."""
-    vars_list = []
-    var_ids = []
-    seen = set()
-    for value in snapshot_input.values():
-        if isinstance(value, jt.Var) and id(value) not in seen:
-            seen.add(id(value))
-            vars_list.append(value)
-            var_ids.append(id(value))
-    if not vars_list:
-        return {}
-    operands = [v if v.is_contiguous() else v.contiguous() for v in vars_list]
-    jt.sync(operands, device_sync=False, weak_sync=False)
-    done = threading.Event()
-    captured = None
+def _snapshot_array(value, snapshots, shared_storages, tensor_groups):
+    """Return one tensor's logical values from a portable snapshot.
 
-    def _capture(*arrays):
-        nonlocal captured
-        captured = arrays
-        done.set()
+    Portable snapshots keep views as a shared flat storage plus per-tensor
+    shape/stride/offset metadata. Safetensors stores each accepted tensor as
+    its own contiguous payload, so materialize that logical view here rather
+    than serializing the backing allocation.
+    """
+    from .portable import _snapshot_storage_offset, _snapshot_stride
 
-    from jittor._core.var import core as _core
-    fetch_op = _core.ops.fetch(operands, _capture)
-    _core.submit_pending_fetches()
-    jt.sync([fetch_op], device_sync=True, weak_sync=False)
-    done.wait()
-    if captured is None or len(captured) != len(var_ids):
-        raise RuntimeError("safetensors tensor fetch did not complete")
-    return {vid: np.array(arr, copy=True) for vid, arr in zip(var_ids, captured)}
+    oid = id(value)
+    if oid in snapshots:
+        return snapshots[oid]
+    group = tensor_groups.get(oid)
+    storage = shared_storages.get(group)
+    if storage is None:
+        raise RuntimeError("safetensors snapshot is missing tensor values/storage")
+    dtype_name = _jittor_dtype_name(value.dtype)
+    st_dtype = _TENSOR_TO_ST.get(dtype_name)
+    if st_dtype is None:
+        raise NotImplementedError("safetensors cannot snapshot dtype %s" % dtype_name)
+    np_dtype, itemsize = _ST[st_dtype]
+    if st_dtype == "BF16":
+        np_dtype = np.uint16
+    elif np_dtype is None:
+        raise NotImplementedError("safetensors cannot materialize dtype %s" % dtype_name)
+
+    storage_data = np.asarray(storage["data"])
+    storage_dtype = storage.get("dtype")
+    if storage_dtype == "bfloat16":
+        # A BF16 storage fetch may be exposed by Jittor as exactly representable
+        # float32 values. Recover each original 16-bit BF16 word before indexing
+        # any view (bfloat16, uint16, int16, uint8, ...); never expose those
+        # float32 bytes as the backing storage.
+        if storage_data.dtype == np.dtype("uint16"):
+            backing = np.ascontiguousarray(storage_data).reshape(-1)
+        elif storage_data.dtype == np.dtype("float32"):
+            words = np.ascontiguousarray(storage_data).reshape(-1).view(np.uint32)
+            backing = (words >> 16).astype(np.uint16)
+        else:
+            raise RuntimeError("unsupported BF16 snapshot storage representation")
+    else:
+        backing = np.ascontiguousarray(storage_data).reshape(-1)
+    raw = backing.view(np.uint8).reshape(-1)
+    shape = tuple(int(dim) for dim in value.shape)
+    strides = _snapshot_stride(value)
+    offset = _snapshot_storage_offset(value) * itemsize
+    if offset < 0 or offset % itemsize:
+        raise RuntimeError("invalid storage offset in safetensors snapshot")
+    low, high = _view_byte_range(shape, strides, offset, itemsize)
+    if low < 0 or high > raw.nbytes:
+        if 0 in shape:
+            raise RuntimeError("empty tensor offset exceeds snapshot storage")
+        raise RuntimeError("strided tensor exceeds snapshot storage bounds")
+    return np.ndarray(shape=shape, dtype=np_dtype, buffer=raw, offset=offset,
+                      strides=tuple(stride * itemsize for stride in strides))
+
+
+def _writable_dtype(value):
+    dtype = _jittor_dtype_name(value.dtype)
+    if dtype == "complex128":
+        raise ValueError("SafeTensors has no standard C128 dtype. Convert to complex64 before saving.")
+    return dtype
+
+
+def _snapshot_values(tensors):
+    """Group by actual placement. Each fetch stays on one backend and ordinal."""
+    from jittor._runtime.dispatch import dispatch_context
+    from jittor._core.var import device_scope_like
+    from .portable import _snapshot_is_contiguous, _snapshot_storages, _snapshot_tensors
+
+    batches = {}
+    values = {}
+    for key, value in tensors.items():
+        if not isinstance(value, jt.Var):
+            values[key] = np.asarray(value.numpy() if hasattr(value, "numpy") else value)
+            continue
+        ctx = dispatch_context(value)
+        if _writable_dtype(value) == "bfloat16":
+            # Fetch the words themselves, including signed zeros and NaN payloads.
+            if not _snapshot_is_contiguous(value):
+                value = value.contiguous()
+            value = jt.reinterpret_view(value, value.shape, "uint16")
+        batches.setdefault((ctx.backend, ctx.device_id), {})[key] = value
+    for (backend, _), batch in batches.items():
+        with device_scope_like(next(iter(batch.values())), prefer_reference=True):
+            if backend == "acl":
+                snapshot = _snapshot_storages(batch)
+                for key, value in batch.items():
+                    values[key] = _snapshot_array(value, *snapshot)
+            else:
+                snapshot = _snapshot_tensors(batch)
+                for key, value in batch.items():
+                    values[key] = snapshot[id(value)]
+    return values
+
+
+def _encode_array(value, array):
+    """Return the file dtype and contiguous payload, preserving the original rank."""
+    is_tensor = isinstance(value, jt.Var)
+    dtype = _writable_dtype(value if is_tensor else array)
+    codes = _TENSOR_TO_ST if is_tensor else _NP_TO_ST
+    if dtype not in codes:
+        raise NotImplementedError("safetensors cannot save dtype %s" % dtype)
+    code = codes[dtype]
+    if code == "BF16":
+        if array.dtype != np.dtype("uint16"):
+            # Native BF16 arrays may expose the values as float32.
+            bits = array.astype(np.float32, copy=False).view(np.uint32)
+            array = (bits >> 16).astype(np.uint16)
+        return code, np.ascontiguousarray(array)
+    return code, np.ascontiguousarray(array, dtype=_ST[code][0])
 
 
 def _serialize_parts(tensors, metadata=None):
     _reject_shared_storage(tensors)
-    # A state_dict's entries alias live parameters, and `numpy()` would move
-    # their sharing group to the host: fetch them directly without migration.
-    bf16_views = {}
-    snapshot_input = {}
-    for key, value in tensors.items():
-        if isinstance(value, jt.Var) and _jittor_dtype_name(value.dtype) == "bfloat16":
-            contig = value if value.is_contiguous() else value.contiguous()
-            bf16_views[key] = contig.reinterpret_view(contig.shape, "uint16")
-            snapshot_input[key] = bf16_views[key]
-            continue
-        snapshot_input[key] = value
-    snapshots = _fetch_var_arrays(snapshot_input)
+    arrays = _snapshot_values(tensors)
     header = {}
     parts = []
     offset = 0
     for key, value in tensors.items():
-        tensor_dtype = _jittor_dtype_name(value.dtype) if isinstance(value, jt.Var) else None
-        snapshot_object = bf16_views.get(key, value)
-        arr = (snapshots[id(snapshot_object)] if isinstance(value, jt.Var) else
-               value.numpy() if hasattr(value, "numpy") else np.asarray(value))
-        arr = np.asarray(arr)
-        shape = list(arr.shape)
-        dtype = tensor_dtype or arr.dtype.name
-        if dtype == "complex128":
-            raise ValueError("SafeTensors has no standard C128 dtype. Convert to complex64 before saving.")
-        if dtype not in _NP_TO_ST:
-            raise NotImplementedError("safetensors cannot save dtype %s" % _jittor_dtype_name(dtype))
-        st_dtype = _NP_TO_ST[dtype]
-        if _jittor_dtype_name(st_dtype) == "BF16":
-            if key in bf16_views:
-                part = np.ascontiguousarray(arr.astype(np.uint16, copy=False))
-            else:
-                # Native BF16 numpy() exposes exact values in float32. Encode
-                # their upper 16 bits, not a float32 payload with a BF16 label.
-                bits = arr.astype(np.float32, copy=False).view(np.uint32)
-                part = np.ascontiguousarray((bits >> 16).astype(np.uint16))
-        else:
-            part = np.ascontiguousarray(arr.astype(_ST[st_dtype][0], copy=False))
+        array = arrays[key]
+        code, part = _encode_array(value, array)
         header[key] = {
-            "dtype": st_dtype,
-            "shape": shape,
+            "dtype": code,
+            "shape": list(array.shape),
             "data_offsets": [offset, offset + int(part.nbytes)],
         }
         parts.append(part)
