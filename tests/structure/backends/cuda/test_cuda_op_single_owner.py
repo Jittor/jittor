@@ -76,3 +76,15 @@ def test_cuda_python_kernels_do_not_call_core_ops_fast_directly():
         "backends/cuda/kernels/ must dispatch precompiled ops via backend_op(...):\n"
         + "\n".join(violations)
     )
+
+
+def test_cuda_grad_norm_has_one_order_aware_binding():
+    """The ACL translation unit must not carry an obsolete CUDA overload."""
+    bindings = ROOT / "src/bindings/pyjt"
+    definition = re.compile(r"\bPyObject\s*\*\s*try_cuda_eager_clip_grad_norm\s*\(([^)]*)\)\s*\{")
+    signatures = [
+        args for path in bindings.rglob("*.cc")
+        for args in definition.findall(path.read_text(encoding="utf-8"))
+    ]
+    assert len(signatures) == 1
+    assert re.search(r",\s*double\s+order\s*$", signatures[0])
