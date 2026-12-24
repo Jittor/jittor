@@ -1,11 +1,14 @@
 """cuDNN adapters shared by convolution functional implementations."""
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 
+from functools import partial, wraps
 import math
 import os
 
 import jittor as jt
-from jittor._runtime.dispatch import dispatch_context, native_rule, optional_kernel, register_kernel, select_kernel
+from jittor._runtime.dispatch import (
+    _query_backend, dispatch_context, native_rule, optional_kernel, register_kernel, select_kernel,
+)
 from jittor._runtime.backend_libraries import get_library_ops
 from jittor._runtime.core_api import _output_requires_grad
 from jittor.nn.functional._amp import bias_for_compute_dtype
@@ -43,7 +46,8 @@ def _is_ohwi_storage(weight):
     """Whether an OIHW-shaped weight is a view of dense OHWI storage."""
     if weight._storage_is_contiguous() or weight._storage_offset():
         return False
-    o, i, kh, kw = (int(size) for size in weight.shape)
+    _, i, kh, kw = weight.shape
+    i, kh, kw = int(i), int(kh), int(kw)
     return tuple(weight._storage_strides()) == (kh * kw * i, 1, kw * i, i)
 
 
@@ -63,10 +67,10 @@ def _inference_filter(x, weight, groups):
     explicitly so constant folding can hoist it and guard its source. Computed
     filters stay on the cuDNN path when their reorder cannot be hoisted.
     """
-    if (groups != 1 or _jittor_dtype_name(weight.dtype) not in ("float16", "bfloat16")
-            or _output_requires_grad(x, weight)):
+    if (groups != 1 or _jittor_dtype_name(weight.dtype) not in _HALF
+            or (not jt.flags.no_grad and _output_requires_grad(x, weight))):
         return weight, "oihw"
-    out_channels, in_channels, kh, kw = (int(size) for size in weight.shape)
+    out_channels, in_channels, kh, kw = map(int, weight.shape)
     if kh == 1 and kw == 1 and weight._storage_is_contiguous():
         return weight.reshape((out_channels, 1, 1, in_channels)), "ohwi"
     state = getattr(weight, "__dict__", None)
@@ -128,11 +132,87 @@ _HALF = ("float16", "bfloat16")
 channels_last_training = True
 
 
-def _training_channels_last(x, weight, bias, groups, dtype):
-    """Whether a call that records a gradient may run channels-last."""
-    return (channels_last_training and groups == 1
-            and (dtype in _HALF or dtype == "float32")
-            and not jt.flags.no_grad and _output_requires_grad(x, weight, bias))
+def _run_channels_last(source, x, filter_, bias, sh, sw, ph, pw, dh, dw, groups, layout, cudnn, dtype):
+    x_in = x if source is None else source
+    x_nchw = source is None
+    w_oihw = (layout == "oihw")
+    can_epilogue = (jt.flags.no_grad and not jt.flags.amp_reg and groups == 1
+                    and dtype in _HALF
+                    and x_in._storage_is_contiguous() and filter_._storage_is_contiguous())
+    b_var = bias_for_compute_dtype(x_in, bias) if (can_epilogue and bias is not None) else None
+    fused_bias = None
+    if can_epilogue:
+        x_ver = x_in._saved_storage_version()
+        w_ver = filter_._saved_storage_version()
+        b_ver = b_var._saved_storage_version() if isinstance(b_var, jt.Var) else None
+
+        def _build_epilogue(scale=None, shift=None, residual=None, act=""):
+            if (not jt.flags.no_grad or jt.flags.amp_reg
+                    or x_in._saved_storage_version() != x_ver
+                    or filter_._saved_storage_version() != w_ver):
+                return None
+            if b_var is not None:
+                if b_var._saved_storage_version() != b_ver or scale is not None or shift is not None:
+                    return None
+                eff_bias = b_var
+            else:
+                eff_bias = shift
+            epilogue = select_kernel("conv2d.epilogue", x_in)
+            if epilogue is None:
+                global _epilogue_loaded
+                if not _epilogue_loaded:
+                    _epilogue_loaded = True
+                    try:
+                        from jittor.backends.cuda.kernels.nn import cudnn_conv_epilogue_cuda as _  # noqa: F401
+                    except ImportError:
+                        pass
+                    epilogue = select_kernel("conv2d.epilogue", x_in)
+                if epilogue is None:
+                    return None
+            return epilogue(
+                x_in, filter_,
+                x_nchw=x_nchw, w_oihw=w_oihw,
+                stride=(sh, sw), padding=(ph, pw), dilation=(dh, dw),
+                scale=scale, bias=eff_bias, residual=residual, act=act,
+            )
+
+        if not w_oihw and b_var is not None:
+            fused_bias = _build_epilogue()
+
+    if fused_bias is not None:
+        view, y_out = fused_bias
+    else:
+        y = cudnn.cudnn_conv(
+            x_in, filter_, sh, sw, ph, pw, dh, dw, groups,
+            "abcd" if x_nchw else "acdb", layout, "acdb")
+        if bias is not None:
+            y_out = y + bias_for_compute_dtype(y, bias)
+        else:
+            y_out = y
+        view = channels_last_view(y_out)
+
+    if can_epilogue:
+        from jittor.nn.functional.activation import offer_activation
+
+        def _activate(kind):
+            if kind not in ("relu", "silu", "gelu_tanh", "sigmoid"):
+                return None
+            res = _build_epilogue(act=kind)
+            return None if res is None else res[0]
+
+        def _residual(kind, r, storage=False):
+            if kind not in ("relu", "silu", "gelu_tanh", "sigmoid"):
+                return None
+            r_nhwc = r if storage else channels_last_source(r)
+            if r_nhwc is None:
+                return None
+            res = _build_epilogue(residual=r_nhwc, act=kind)
+            return None if res is None else res[0]
+
+        if b_var is None:
+            view.__dict__["_jt_conv_affine"] = (view.id, _build_epilogue)
+        offer_activation(view, _activate, residual=_residual, storage=y_out)
+    return view
 
 
 @native_rule("same_float:cudnn_conv")
@@ -141,6 +221,23 @@ def _supports_conv2d(x, weight, bias, stride, padding, dilation, groups,
     return x.dtype == weight.dtype and get_library_ops("cudnn") is not None
 
 
+def _pair_direct_conv2d_args(optional):
+    # Direct callers of the optional entry also pass scalars. Normalize
+    # before selection, since other candidates inspect pairs. The registered
+    # implementation (and its identity for native selection) stays unchanged.
+    @wraps(optional.__wrapped__)
+    def direct(x, weight, bias, stride, padding, dilation, groups, **kwargs):
+        if type(stride) is int:
+            stride = (stride, stride)
+        if type(padding) is int:
+            padding = (padding, padding)
+        if type(dilation) is int:
+            dilation = (dilation, dilation)
+        return optional(x, weight, bias, stride, padding, dilation, groups, **kwargs)
+    return direct
+
+
+@_pair_direct_conv2d_args
 @optional_kernel("conv2d", "cuda", dtypes={"float16", "float32", "bfloat16"},
                  supports=_supports_conv2d, priority=10)
 def _try_cudnn_conv2d(x, weight, bias, stride, padding, dilation, groups,
@@ -150,106 +247,35 @@ def _try_cudnn_conv2d(x, weight, bias, stride, padding, dilation, groups,
     sh, sw = stride   if isinstance(stride, tuple)   else (stride, stride)
     ph, pw = padding  if isinstance(padding, tuple)  else (padding, padding)
     dh, dw = dilation if isinstance(dilation, tuple) else (dilation, dilation)
-    filter_, layout = _inference_filter(x, weight, groups)
+    # Native same_float selection normally skips the Python predicate.
+    # Read live ops before touching storage, even if the library was reset.
     cudnn = get_library_ops("cudnn")
-
-    def channels_last(source):
-        x_in = x if source is None else source
-        x_nchw = source is None
-        w_oihw = (layout == "oihw")
-        can_epilogue = (jt.flags.no_grad and not jt.flags.amp_reg and groups == 1
-                        and _jittor_dtype_name(x.dtype) in _HALF
-                        and x_in._storage_is_contiguous() and filter_._storage_is_contiguous())
-        b_var = bias_for_compute_dtype(x_in, bias) if (can_epilogue and bias is not None) else None
-        fused_bias = None
-        if can_epilogue:
-            x_ver = x_in._saved_storage_version()
-            w_ver = filter_._saved_storage_version()
-            b_ver = b_var._saved_storage_version() if isinstance(b_var, jt.Var) else None
-
-            def _build_epilogue(scale=None, shift=None, residual=None, act=""):
-                if (not jt.flags.no_grad or jt.flags.amp_reg
-                        or x_in._saved_storage_version() != x_ver
-                        or filter_._saved_storage_version() != w_ver):
-                    return None
-                if b_var is not None:
-                    if b_var._saved_storage_version() != b_ver or scale is not None or shift is not None:
-                        return None
-                    eff_bias = b_var
-                else:
-                    eff_bias = shift
-                epilogue = select_kernel("conv2d.epilogue", x_in)
-                if epilogue is None:
-                    global _epilogue_loaded
-                    if not _epilogue_loaded:
-                        _epilogue_loaded = True
-                        try:
-                            from jittor.backends.cuda.kernels.nn import cudnn_conv_epilogue_cuda as _  # noqa: F401
-                        except ImportError:
-                            pass
-                        epilogue = select_kernel("conv2d.epilogue", x_in)
-                    if epilogue is None:
-                        return None
-                return epilogue(
-                    x_in, filter_,
-                    x_nchw=x_nchw, w_oihw=w_oihw,
-                    stride=(sh, sw), padding=(ph, pw), dilation=(dh, dw),
-                    scale=scale, bias=eff_bias, residual=residual, act=act,
-                )
-
-            if not w_oihw and b_var is not None:
-                fused_bias = _build_epilogue()
-
-        if fused_bias is not None:
-            view, y_out = fused_bias
-        else:
-            y = cudnn.cudnn_conv(
-                x_in, filter_, sh, sw, ph, pw, dh, dw, groups,
-                "abcd" if x_nchw else "acdb", layout, "acdb")
-            if bias is not None:
-                y_out = y + bias_for_compute_dtype(y, bias)
-            else:
-                y_out = y
-            view = channels_last_view(y_out)
-
-        if can_epilogue:
-            from jittor.nn.functional.activation import offer_activation
-
-            def _activate(kind):
-                if kind not in ("relu", "silu", "gelu_tanh", "sigmoid"):
-                    return None
-                res = _build_epilogue(act=kind)
-                return None if res is None else res[0]
-
-            def _residual(kind, r, storage=False):
-                if kind not in ("relu", "silu", "gelu_tanh", "sigmoid"):
-                    return None
-                r_nhwc = r if storage else channels_last_source(r)
-                if r_nhwc is None:
-                    return None
-                res = _build_epilogue(residual=r_nhwc, act=kind)
-                return None if res is None else res[0]
-
-            if b_var is None:
-                view.__dict__["_jt_conv_affine"] = (view.id, _build_epilogue)
-            offer_activation(view, _activate, residual=_residual, storage=y_out)
-        return view
-
+    if cudnn is None:
+        return None
     dtype = _jittor_dtype_name(x.dtype)
+    needs_grad = not jt.flags.no_grad and _output_requires_grad(x, weight, bias)
+    filter_, layout = weight, "oihw"
+    # A trainable bias alone needs a differentiable output but still
+    # permits packing. Keep the three-argument filter hook for capture.
+    if (groups == 1 and dtype in _HALF
+            and (not needs_grad or (bias is not None and not weight.requires_grad
+                                    and not x.requires_grad))):
+        filter_, layout = _inference_filter(x, weight, groups)
+
     # Preserve an existing FP32 channels-last chain without changing the
     # layout of ordinary NCHW inference. Pack the filter as a graph operation:
     # unlike the half-precision cache above, it must observe later writes too.
-    if (channels_last_activations and groups == 1 and not jt.flags.amp_reg
-            and dtype == "float32"
-            and not _output_requires_grad(x, weight, bias)):
+    if (not needs_grad and channels_last_activations and groups == 1
+            and dtype == "float32" and not jt.flags.amp_reg):
         source = channels_last_source(x)
         if source is not None:
             filter_, layout = weight._storage_permute((0, 2, 3, 1)).contiguous(), "ohwi"
-            return channels_last(source).stop_grad()
+            return _run_channels_last(source, x, filter_, bias, sh, sw, ph, pw, dh, dw,
+                                      groups, layout, cudnn, dtype).stop_grad()
 
-    training = _training_channels_last(x, weight, bias, groups, dtype)
-    if training or (channels_last_activations and dtype in _HALF
-                    and (jt.flags.no_grad or not _output_requires_grad(x, weight, bias))):
+    training = (needs_grad and channels_last_training and groups == 1
+                and (dtype in _HALF or dtype == "float32"))
+    if training or (channels_last_activations and dtype in _HALF and not needs_grad):
         source = channels_last_source(x)
         if source is None:
             # A dense copy still to be made of a channels-last activation --
@@ -259,13 +285,15 @@ def _try_cudnn_conv2d(x, weight, bias, stride, padding, dilation, groups,
             if x._is_pending_contiguous():
                 source = channels_last_source(x._input(0))
         if source is not None or not training:
-            return channels_last(source)
+            return _run_channels_last(source, x, filter_, bias, sh, sw, ph, pw, dh, dw,
+                                      groups, layout, cudnn, dtype)
     y = cudnn.cudnn_conv(x, filter_, sh, sw, ph, pw, dh, dw, groups, "abcd", layout)
     if bias is not None:
         y = y + bias_for_compute_dtype(y, bias).broadcast(y.shape, [0, 2, 3])
-    if training and (dtype in _HALF or dispatch_context(x, weight).backend != "cuda"
+    if training and (dtype in _HALF or _query_backend(dispatch_context, x, weight) != "cuda"
                      or jt.core.float32_precision_state()[1] != "highest"):
-        offer_channels_last(y, lambda: channels_last(None))
+        offer_channels_last(y, partial(_run_channels_last, None, x, filter_, bias, sh, sw,
+                                       ph, pw, dh, dw, groups, layout, cudnn, dtype))
     return y
 
 # Same story for the transpose: the forward *is* the conv-backward-x op, and

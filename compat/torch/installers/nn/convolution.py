@@ -3,11 +3,19 @@ from functools import wraps
 
 import jittor as jt
 
+from ..cuda import api as _cuda_api
+
+_original_override = _cuda_api._torch_function_override
+_tensor_type = _parameter_type = None
+
 
 def _with_batch(function, ndim, input, *args):
     if input.ndim == ndim + 1:
         return function(input.unsqueeze(0), *args).squeeze(0)
     return function(input, *args)
+
+
+_original_with_batch = _with_batch
 
 
 def _public(fn):
@@ -17,8 +25,24 @@ def _public(fn):
     def public(*args, **kwargs):
         # Invoke a Tensor/duck-type override on the original public call,
         # before inspecting ranks or calling a tensor method on its input.
-        from ..cuda.api import _torch_function_override
-        operands = args[:3] + tuple(kwargs[k] for k in ('input', 'weight', 'bias') if k in kwargs)
+        override = _cuda_api._torch_function_override
+        if not kwargs and len(args) >= 2 and override is _original_override:
+            # Exact frontend types only. Check the live hooks once per type,
+            # including when the bias and weight are both Parameters.
+            tensor, parameter = _tensor_type, _parameter_type
+            x, w = type(args[0]), type(args[1])
+            b = type(args[2]) if len(args) > 2 and args[2] is not None else w
+            disabled = _cuda_api._api_c_mod__disabled_torch_function_impl
+            if ((x is tensor or x is parameter) and (w is tensor or w is parameter)
+                    and (b is tensor or b is parameter)
+                    and getattr(tensor, '__torch_dispatch__', None) is None
+                    and getattr(parameter, '__torch_dispatch__', None) is None
+                    and getattr(tensor, '__torch_function__', None) is disabled
+                    and getattr(parameter, '__torch_function__', None) is disabled):
+                return fn(*args)
+        operands = args[:3]
+        if kwargs:
+            operands += tuple(kwargs[k] for k in ('input', 'weight', 'bias') if k in kwargs)
         overloaded = []
         has_dispatch = False
         for operand in operands:
@@ -27,7 +51,7 @@ def _public(fn):
                 has_dispatch = True
             if getattr(typ, '__torch_function__', None) is None or typ in overloaded:
                 continue
-            if _torch_function_override(typ) is not None:
+            if override(typ) is not None:
                 pos = next((i for i, parent in enumerate(overloaded) if issubclass(typ, parent)), len(overloaded))
                 overloaded.insert(pos, typ)
         if overloaded:
@@ -50,16 +74,22 @@ def _public(fn):
 
 @_public
 def conv1d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
+    if _with_batch is _original_with_batch and input.ndim == 3:
+        return jt.nn.conv1d(input, weight, bias, stride, padding, dilation, groups)
     return _with_batch(jt.nn.conv1d, 1, input, weight, bias, stride, padding, dilation, groups)
 
 
 @_public
 def conv2d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
+    if _with_batch is _original_with_batch and input.ndim == 4:
+        return jt.nn.conv2d(input, weight, bias, stride, padding, dilation, groups)
     return _with_batch(jt.nn.conv2d, 2, input, weight, bias, stride, padding, dilation, groups)
 
 
 @_public
 def conv3d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
+    if _with_batch is _original_with_batch and input.ndim == 5:
+        return jt.nn.conv3d(input, weight, bias, stride, padding, dilation, groups)
     return _with_batch(jt.nn.conv3d, 3, input, weight, bias, stride, padding, dilation, groups)
 
 
@@ -79,16 +109,19 @@ def conv_transpose3d(input, weight, bias=None, stride=1, padding=0, output_paddi
 
 
 def _conv_forward(self, input, weight, bias):
-    fn = getattr(self._torch_conv_namespace, self._torch_conv_name)
+    namespace, name = self._torch_conv_namespace, self._torch_conv_name
+    if name == 'conv2d' and self.padding_mode == 'zeros':
+        return namespace.conv2d(input, weight, bias, self.stride, self.padding, self.dilation, self.groups)
+    fn = getattr(namespace, name)
     stride, padding, dilation = self.stride, self.padding, self.dilation
     # The native 1D layer keeps (length, 1) geometry for an inner 2D layer.
-    if self._torch_conv_name == 'conv1d':
+    if name == 'conv1d':
         stride, dilation = stride[:1], dilation[:1]
         if not isinstance(padding, str):
             padding = padding[:1]
     if self.padding_mode == 'zeros':
         return fn(input, weight, bias, stride, padding, dilation, self.groups)
-    if self._torch_conv_name == 'conv1d':
+    if name == 'conv1d':
         widths = self._conv[0]._reversed_padding_repeated_twice[-2:]
     else:
         widths = self._reversed_padding_repeated_twice
@@ -146,7 +179,9 @@ def _native_conv2d_state(nn):
 
 
 def install(ctx):
+    global _tensor_type, _parameter_type
     nn = ctx.target_namespace.nn
+    _tensor_type, _parameter_type = nn.Module._frontend_tensor_type, nn.Parameter
     for name, fn, transposed in (
         ('Conv1d', conv1d, False), ('Conv2d', conv2d, False), ('Conv3d', conv3d, False),
         ('ConvTranspose1d', conv_transpose1d, True), ('ConvTranspose2d', conv_transpose2d, True),
