@@ -943,4 +943,88 @@ JIT_TEST(sfrl_lazy_ptds_promotion_and_stream_tagged_list) {
     }
 }
 
+// Regression for N1: device-wide `sfrl_release_stream_blocks(dev, kStreamAny, sync_epoch)`
+// must retire pre-epoch owned-stream and external-quarantined (`kStreamMulti`) blocks
+// while preserving blocks freed after `sync_epoch` until a subsequent sync epoch.
+JIT_TEST(sfrl_release_stream_blocks_any_respects_epoch_boundary) {
+    constexpr uint64 S1 = 0x50050050ull;
+    constexpr uint64 S2 = 0x60060060ull;
+    constexpr uint64 EXT = 0x70070070ull;
+    UserStreamResetGuard stream_guard(0);
+    SyntheticOwnedStreamGuard s1_reg(0, S1);
+    SyntheticOwnedStreamGuard s2_reg(0, S2);
+
+    FakeCudaAddressAllocator under;
+    SFRLAllocator pool(&under);
+
+    // Keep live spacer blocks between `p_pre`, `p_ext`, and `p_post` so retiring
+    // `p_pre` and `p_ext` to `kStreamAny` does not coalesce them together before
+    // we inspect each cached block's owner tag individually.
+    cuda_user_stream_set_current(0, S1);
+    size_t id_pre = 0, id_g1 = 0, id_ext = 0, id_g2 = 0, id_post = 0, id_g3 = 0;
+    void* p_pre = pool.alloc(512, id_pre);
+    cuda_user_stream_set_current(0, 0);
+    void* g1 = pool.alloc(512, id_g1);
+
+    cuda_test_set_external_stream(0, EXT);
+    void* p_ext = pool.alloc(512, id_ext);
+    cuda_user_stream_set_current(0, 0);
+    void* g2 = pool.alloc(512, id_g2);
+
+    cuda_user_stream_set_current(0, S2);
+    void* p_post = pool.alloc(512, id_post);
+    cuda_user_stream_set_current(0, 0);
+    void* g3 = pool.alloc(512, id_g3);
+
+    // Pre-epoch owned-stream free (S1) and external-stream quarantine (kStreamMulti).
+    cuda_user_stream_set_current(0, S1);
+    pool.free(p_pre, 512, id_pre);
+
+    cuda_test_set_external_stream(0, EXT);
+    pool.free(p_ext, 512, id_ext);
+
+    uint64 tag = 0;
+    ASSERT(sfrl_cached_block_owner_tag(0, reinterpret_cast<uint64>(p_pre), tag));
+    ASSERTop(tag, ==, s1_reg.tag);
+    ASSERT(sfrl_cached_block_owner_tag(0, reinterpret_cast<uint64>(p_ext), tag));
+    ASSERTop(tag, ==, SFRLAllocator::kStreamMulti);
+
+    // Capture sync epoch BEFORE a concurrent post-sync free on S2.
+    const uint64 sync_epoch = sfrl_advance_stream_epoch();
+
+    cuda_user_stream_set_current(0, S2);
+    pool.free(p_post, 512, id_post);
+    ASSERT(sfrl_cached_block_owner_tag(0, reinterpret_cast<uint64>(p_post), tag));
+    ASSERTop(tag, ==, s2_reg.tag);
+
+    // Device-wide retirement at `sync_epoch` retires pre-epoch owned + external blocks
+    // but MUST NOT retire `p_post` (whose free epoch > sync_epoch).
+    sfrl_release_stream_blocks(0, SFRLAllocator::kStreamAny, sync_epoch);
+
+    ASSERT(sfrl_cached_block_owner_tag(0, reinterpret_cast<uint64>(p_pre), tag));
+    ASSERTop(tag, ==, SFRLAllocator::kStreamAny);
+    ASSERT(sfrl_cached_block_owner_tag(0, reinterpret_cast<uint64>(p_ext), tag));
+    ASSERTop(tag, ==, SFRLAllocator::kStreamAny);
+    ASSERT(sfrl_cached_block_owner_tag(0, reinterpret_cast<uint64>(p_post), tag));
+    ASSERTop(tag, ==, s2_reg.tag);
+    ASSERTop(pool.stream_tagged_count, ==, size_t(1));
+
+    // A later device sync epoch retires `p_post` cleanly.
+    const uint64 next_epoch = sfrl_advance_stream_epoch();
+    sfrl_release_stream_blocks(0, SFRLAllocator::kStreamAny, next_epoch);
+    ASSERT(sfrl_cached_block_owner_tag(0, reinterpret_cast<uint64>(p_post), tag));
+    ASSERTop(tag, ==, SFRLAllocator::kStreamAny);
+    ASSERTop(pool.stream_tagged_count, ==, size_t(0));
+
+    // Release spacer blocks and verify full segment reclamation.
+    cuda_user_stream_set_current(0, 0);
+    pool.free(g1, 512, id_g1);
+    pool.free(g2, 512, id_g2);
+    pool.free(g3, 512, id_g3);
+    const uint64 final_epoch = sfrl_advance_stream_epoch();
+    sfrl_release_stream_blocks(0, SFRLAllocator::kStreamAny, final_epoch);
+    pool.gc();
+    ASSERTop(under.live, ==, 0u);
+}
+
 } // jittor

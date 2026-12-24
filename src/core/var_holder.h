@@ -800,8 +800,9 @@ public:
     inline uint64 storage_address() {
         if (var->is_meta) return 0;
         // Materialize the tensor in its current placement without migrating
-        // it merely to observe the first element's address.
-        sync(true, false);
+        // it or stalling unrelated streams with a device-wide synchronize
+        // merely to observe the first element's address.
+        sync(false, false);
         var->storage_version_token()->externally_visible.store(true, std::memory_order_relaxed);
         return var->mem_ptr
             ? reinterpret_cast<uint64>(var->mem_ptr)
