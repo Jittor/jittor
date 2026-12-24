@@ -14,6 +14,8 @@ serve falls back instead of failing.
 from _helpers import capability as _test_capability
 import itertools
 import unittest
+from contextlib import nullcontext
+from unittest.mock import patch
 
 import numpy as np
 
@@ -70,6 +72,197 @@ class TestFusedSgdCuda(unittest.TestCase):
                         np.testing.assert_allclose(
                             u, v, rtol=1e-5, atol=1e-6,
                             err_msg=f"step {step} with {opts}")
+
+    @jt.flag_scope(cuda_kernel_math="strict")
+    def test_maximize_rounds_like_portable_sgd(self):
+        # Non-dyadic coefficients expose contraction and scalar-cast differences.
+        rng = np.random.default_rng(7)
+        for size, options in ((64, dict(dampening=.6)), (65, dict(nesterov=True))):
+            initial = rng.standard_normal(size).astype("float32")
+            params = [jt.array(initial.copy()) for _ in range(2)]
+            opts = [nn.SGD([p], lr=.01, momentum=.9, weight_decay=.03,
+                           maximize=True, fused=fused, **options)
+                    for p, fused in zip(params, (False, True))]
+            for _ in range(3):
+                grad = jt.array(rng.standard_normal(size).astype("float32")).stop_grad()
+                for opt in opts:
+                    opt.param_groups[0]["grads"] = [grad]
+                    opt.step()
+                for left, right in (params, [o.param_groups[0]["values"][0] for o in opts]):
+                    np.testing.assert_array_equal(jt.device_copy(left, -1).numpy(),
+                                                  jt.device_copy(right, -1).numpy())
+
+    def test_maximize_rejects_duplicate_and_overlapping_writes(self):
+        def run(kind, fused):
+            base = jt.array([1., 2., 3., 4.]).sync()
+            if kind == "duplicate":
+                params = [base, base]
+            else:
+                params = [base[:3].start_grad(), base[1:].start_grad()]
+                if kind == "ready":
+                    jt.sync(params)
+            warning = self.assertWarnsRegex(UserWarning, "duplicate parameters")
+            with warning if kind == "duplicate" else nullcontext():
+                opt = nn.SGD(params, lr=.125, momentum=.5, maximize=True, fused=fused)
+            grad = jt.array([.5] * params[0].numel()).stop_grad()
+            opt.param_groups[0]["grads"] = [grad, grad]
+            with patch.object(jt, "fused_sgd", wraps=jt.fused_sgd) as launch:
+                opt.step()
+                launch.assert_not_called()
+            return [jt.device_copy(p, -1).numpy().copy() for p in params]
+
+        for kind in ("duplicate", "pending", "ready"):
+            with self.subTest(kind=kind):
+                np.testing.assert_array_equal(run(kind, True), run(kind, False))
+
+    def test_maximize_tensor_rate_alias_across_blocks(self):
+        # A block writing p[0] must not change the rate read by later blocks.
+        ones = np.ones(4_194_304, dtype="float32")
+        p = jt.array(ones).sync()
+        rate = p[:1].sync()
+        self.assertEqual(rate._mem_ptr_now, p._mem_ptr_now)
+        opt = nn.SGD([p], lr=rate, maximize=True, fused=True)
+        opt.param_groups[0]["grads"] = [jt.array(ones.copy()).stop_grad().sync()]
+        with patch.object(jt, "fused_sgd", wraps=jt.fused_sgd) as launch:
+            opt.step()
+            p.sync()
+            launch.assert_not_called()
+        self.assertEqual(p.location(), "device")
+        self.assertEqual(np.count_nonzero(jt.device_copy(p, -1).numpy() != 2.), 0)
+
+    def test_maximize_capture_tracks_tensor_rate_rebinding(self):
+        p = jt.array([1., -1.])
+        rate = jt.array([.125]).stop_grad().sync()
+        opt = nn.SGD([p], lr=rate, maximize=True)
+
+        def step(g):
+            loss = (p * g).sum()
+            opt.step(loss)
+            return loss.detach().stop_grad()
+
+        run = jt.capture_step(step)
+        try:
+            def advance(count):
+                for _ in range(count):
+                    run(jt.array([1., 2.]).stop_grad()).sync()
+
+            advance(6)
+            self.assertGreater(run.stats["replayed"], 0)
+            captures = run.stats["captured"]
+            original = rate.var_ptr
+            rate._copy_into(jt.array([.25]).stop_grad())
+            self.assertEqual(rate.var_ptr, original)
+            advance(2)
+            self.assertEqual(run.stats["captured"], captures)
+            np.testing.assert_array_equal(jt.device_copy(p, -1).numpy(), [2.25, 1.5])
+
+            rate.update(jt.array([.5]).stop_grad().sync())
+            self.assertNotEqual(rate.var_ptr, original)
+            advance(4)
+            self.assertIsNone(run.refused)
+            self.assertGreater(run.stats["captured"], captures)
+            np.testing.assert_array_equal(jt.device_copy(p, -1).numpy(), [4.25, 5.5])
+        finally:
+            run.invalidate()
+
+    def test_maximize_capture_replays_live_lr_and_guards_direction(self):
+        p = jt.array([1., -1.])
+        opt = nn.SGD([p], lr=.125, momentum=.5, maximize=True)
+        group = opt.param_groups[0]
+
+        def step(g):
+            loss = (p * g).sum()
+            opt.step(loss)
+            return loss.detach().stop_grad()
+
+        run = jt.capture_step(step)
+        grad = np.array([.5, -.25], dtype="float32")
+        expected = np.array([1., -1.], dtype="float32")
+        velocity = np.zeros_like(expected)
+        try:
+            for lr in (.125, .125, .25, .0625, .125, .25):
+                group["lr"] = lr
+                run(jt.array(grad).stop_grad()).sync()
+                velocity = .5 * velocity - grad
+                expected -= lr * velocity
+            self.assertIsNone(run.refused)
+            self.assertEqual(run.stats["captured"], 1, run.stats)
+            self.assertGreaterEqual(run.stats["replayed"], 4, run.stats)
+            np.testing.assert_array_equal(jt.device_copy(p, -1).numpy(), expected)
+            for maximize in (False, True, False, True):
+                group["maximize"] = maximize
+                for lr in (.25, .125, .0625):
+                    group["lr"] = lr
+                    run(jt.array(grad).stop_grad()).sync()
+                    velocity = .5 * velocity + (-grad if maximize else grad)
+                    expected -= lr * velocity
+                np.testing.assert_array_equal(jt.device_copy(p, -1).numpy(), expected)
+        finally:
+            run.invalidate()
+
+    def test_maximize_mixed_devices_bypass_dispatch(self):
+        params = [jt.device_copy(jt.array([1.]), d).start_grad() for d in (-1, 0)]
+        grads = [jt.device_copy(jt.array([.5]), d).stop_grad() for d in (-1, 0)]
+        opt = nn.SGD(params, lr=.125, maximize=True, momentum=.5)
+        opt.param_groups[0]["grads"] = grads
+        with patch("jittor.optim.algorithms.sgd.select_kernel") as select:
+            opt.step()
+            select.assert_not_called()
+        for p, location in zip(params, ("cpu", "device")):
+            p.sync()
+            self.assertEqual(p.location(), location)
+            self.assertEqual(p.item(), 1.0625)
+
+    def test_maximize_unsupported_dtypes_use_portable_rounding(self):
+        for dtype, grad_dtype in (("float16", "float16"), ("bfloat16", "bfloat16"),
+                                  ("float64", "float64"), ("float32", "float16")):
+            with self.subTest(dtype=dtype, grad_dtype=grad_dtype):
+                results = []
+                for fused in (False, True):
+                    p = jt.array([.123, -.456], dtype=dtype)
+                    opt = nn.SGD([p], lr=.01, momentum=.9, weight_decay=.03,
+                                 maximize=True, fused=fused, torch_math=True)
+                    with patch.object(jt, "fused_sgd", wraps=jt.fused_sgd) as launch:
+                        for _ in range(3):
+                            g = jt.array([.37, -.29], dtype=grad_dtype).stop_grad()
+                            opt.param_groups[0]["grads"] = [g]
+                            opt.step()
+                        launch.assert_not_called()
+                    p.sync()
+                    self.assertEqual(p.location(), "device")
+                    self.assertEqual(str(p.dtype), dtype)
+                    values = [p, opt.param_groups[0]["values"][0]]
+                    results.append([jt.device_copy(v.float32() if dtype == "bfloat16" else v,
+                                                   -1).numpy().copy() for v in values])
+                np.testing.assert_array_equal(*results)
+
+    @jt.flag_scope(cuda_kernel_math="default")
+    def test_maximize_default_math_pause_and_resume(self):
+        p = jt.array([1., -2.])
+        opt = nn.SGD([p], lr=.125, maximize=True)
+        group = opt.param_groups[0]
+        with patch.object(jt, "fused_sgd", wraps=jt.fused_sgd) as launch:
+            for momentum, expected, buffer in ((.5, 1.25, -2.), (0., 1.5, -2.), (.5, 1.875, -3.)):
+                group.update(momentum=momentum, grads=[jt.array([2., 0.])])
+                opt.step()
+                np.testing.assert_array_equal(jt.device_copy(p, -1).numpy(), [expected, -2.])
+                np.testing.assert_array_equal(jt.device_copy(group["values"][0], -1).numpy(),
+                                              [buffer, 0.])
+            self.assertEqual([c.args[8] for c in launch.call_args_list], [True] * 3)
+
+    def test_maximize_special_values_and_non_dyadic_lr(self):
+        results = []
+        for fused in (False, True):
+            p = jt.array([0., -0., 1., 1., 1., .7, .25, -.875])
+            g = jt.array([-0., -0., np.inf, -np.inf, np.nan, .37, -.4, .57])
+            opt = nn.SGD([p], lr=.123456789, maximize=True, fused=fused)
+            opt.param_groups[0]["grads"] = [g]
+            with patch.object(jt, "fused_sgd", wraps=jt.fused_sgd) as launch:
+                opt.step()
+                self.assertEqual(launch.call_count, int(fused))
+            results.append(jt.device_copy(p, -1).numpy().copy())
+        np.testing.assert_array_equal(*results)
+        np.testing.assert_array_equal(np.signbit(results[0][:2]), np.signbit(results[1][:2]))
 
     def test_a_dtype_it_cannot_serve_falls_back(self):
         model = nn.Linear(6, 5)

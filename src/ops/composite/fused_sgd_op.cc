@@ -1,6 +1,7 @@
 #include "ops/composite/fused_sgd_op.h"
 #include "core/var.h"
 #include <algorithm>
+#include <cmath>
 
 namespace jittor {
 
@@ -72,7 +73,9 @@ static void run_fused_sgd_cpu_one(
     T lr,
     T momentum,
     T weight_decay,
-    T dampening,
+    double dampening,
+    bool plain,
+    bool has_weight_decay,
     bool nesterov,
     bool maximize,
     bool first_step
@@ -82,9 +85,8 @@ static void run_fused_sgd_cpu_one(
     const T* p_in = param->ptr<T>();
     T* p_out = new_param->ptr<T>();
     const T* g = grad->ptr<T>();
-    const bool plain = momentum == T(0);
     if (plain) {
-        if (weight_decay == T(0) && !maximize) {
+        if (!has_weight_decay && !maximize) {
             #pragma omp parallel for if(numel >= 65536)
             for (int64 j = 0; j < numel; ++j)
                 p_out[j] = p_in[j] - g[j] * lr;
@@ -93,21 +95,32 @@ static void run_fused_sgd_cpu_one(
             for (int64 j = 0; j < numel; ++j) {
                 T pj = p_in[j];
                 T gj = maximize ? -g[j] : g[j];
-                T dp = weight_decay == T(0) ? gj : (gj + pj * weight_decay);
+                T dp = has_weight_decay ? (gj + pj * weight_decay) : gj;
                 p_out[j] = pj - dp * lr;
             }
         }
         return;
     }
-    const T one_minus_damp = T(1) - dampening;
+    // Portable maximize computes 1 - dampening in Python before the dtype cast.
+    const T one_minus_damp = maximize ? T(1.0 - dampening) : T(1) - T(dampening);
     const T* v_in = vel->ptr<T>();
     T* v_out = new_vel->ptr<T>();
     #pragma omp parallel for if(numel >= 65536)
     for (int64 j = 0; j < numel; ++j) {
         T pj = p_in[j];
         T gj = maximize ? -g[j] : g[j];
-        T dp = weight_decay == T(0) ? gj : (gj + pj * weight_decay);
-        T vj = first_step ? dp : (v_in[j] * momentum + dp * one_minus_damp);
+        T dp = has_weight_decay ? (gj + pj * weight_decay) : gj;
+        T vj = dp;
+        if (!first_step) {
+            // With a single use of the negated gradient, the CPU expression
+            // rounds the momentum product before accumulating the gradient.
+#if defined(__FMA__) || defined(__ARM_FEATURE_FMA)
+            if (maximize && !has_weight_decay && !nesterov)
+                vj = std::fma(dp, one_minus_damp, v_in[j] * momentum);
+            else
+#endif
+                vj = v_in[j] * momentum + dp * one_minus_damp;
+        }
         v_out[j] = vj;
         T upd = nesterov ? (dp + vj * momentum) : vj;
         p_out[j] = pj - upd * lr;
@@ -118,18 +131,21 @@ static void run_fused_sgd_cpu_one(
 
 void FusedSgdOp::run() {
     const double eff_lr = rate.size() ? (double)rate[0]->ptr<float>()[0] : lr;
+    // A nonzero coefficient may round to zero in the parameter dtype.
+    const bool plain = momentum == 0.0;
+    const bool has_weight_decay = weight_decay != 0.0;
     for (uint i = 0; i < new_parameters.size(); ++i) {
         const NanoString dt = new_parameters[i]->dtype();
         if (dt == ns_float32) {
             run_fused_sgd_cpu_one<float>(
                 parameters[i], new_parameters[i], velocities[i], new_velocities[i], gradients[i],
-                (float)eff_lr, (float)momentum, (float)weight_decay, (float)dampening,
-                nesterov, maximize, first_step);
+                (float)eff_lr, (float)momentum, (float)weight_decay, dampening,
+                plain, has_weight_decay, nesterov, maximize, first_step);
         } else if (dt == ns_float64) {
             run_fused_sgd_cpu_one<double>(
                 parameters[i], new_parameters[i], velocities[i], new_velocities[i], gradients[i],
                 eff_lr, momentum, weight_decay, dampening,
-                nesterov, maximize, first_step);
+                plain, has_weight_decay, nesterov, maximize, first_step);
         } else {
             USER_ERROR << "fused_sgd CPU path supports float32/float64, got " << dt;
         }
@@ -169,20 +185,26 @@ struct SgdLaunch {
 };
 
 struct SgdStep {
-    float lr, momentum, weight_decay, dampening;
-    bool nesterov, maximize, plain, first_step;
+    float lr, momentum, weight_decay, one_minus_damp;
+    bool nesterov, maximize, plain, first_step, has_weight_decay;
 };
+
+// The formerly portable maximize path rounds the product before addition
+// in strict mode. Keep the existing fused rounding for minimization.
+__device__ __forceinline__ float sgd_madd(const SgdStep& s, float a, float b, float c) {
+    return s.maximize ? a * b + c : fmaf(a, b, c);
+}
 
 __device__ __forceinline__ void sgd_element(const SgdStep& s, float grad, float& p, float& v) {
     float g = s.maximize ? -grad : grad;
-    float dp = s.weight_decay == 0.f ? g : fmaf(p, s.weight_decay, g);
+    float dp = s.has_weight_decay ? sgd_madd(s, p, s.weight_decay, g) : g;
     if (s.plain) {
         p = p - dp * s.lr;
         return;
     }
     // The first update seeds the buffer with the undampened dp.
-    v = s.first_step ? dp : fmaf(s.momentum, v, dp * (1.0f - s.dampening));
-    p = p - (s.nesterov ? fmaf(s.momentum, v, dp) : v) * s.lr;
+    v = s.first_step ? dp : sgd_madd(s, s.momentum, v, dp * s.one_minus_damp);
+    p = p - (s.nesterov ? sgd_madd(s, s.momentum, v, dp) : v) * s.lr;
 }
 
 __global__ void fused_sgd_kernel(SgdLaunch launch, const float* rate, SgdStep s) {
@@ -234,7 +256,8 @@ void FusedSgdOp::jit_run() {
     s.lr = (float)lr;
     s.momentum = (float)momentum;
     s.weight_decay = (float)weight_decay;
-    s.dampening = (float)dampening;
+    s.has_weight_decay = weight_decay != 0.0;
+    s.one_minus_damp = maximize ? float(1.0 - dampening) : 1.0f - float(dampening);
     s.nesterov = nesterov;
     s.maximize = maximize;
     // torch.optim.SGD touches the buffer only while momentum is on: with it
