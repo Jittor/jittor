@@ -21,78 +21,113 @@ def _supports_spatial_mean(x, keepdim=False):
     return n > 0 and c > 0 and 32 <= h * w <= 16384 and n * c * h * w < 2**31
 
 
-@lru_cache(maxsize=32)
-def _spatial_source_template(vector, split, rows_per_block, low_precision):
-    # Four independent accumulators retain a reproducible FP32 reduction tree.
-    # A warp handles each short row; long rows use all sixteen warps, folding
-    # each warp before the shared-memory fold. No atomic summation is needed.
-    # Shape extents (rows, spatial) are passed at runtime so varying batch sizes
-    # and resolutions reuse a single compiled kernel.
+@lru_cache(maxsize=8)
+def _spatial_source_template(vector, split, low_precision):
+    # Keep the four independent accumulators and the order of both folds.
     stride = 512 if split else 32
-    warps = 16 if split else rows_per_block
     scale_expr = "1.f / float(spatial)" if low_precision else "1.f"
     finish_scale_expr = "1.f" if low_precision else "float(rows) / float((long long)rows * spatial)"
+    if split:
+        row = "blockIdx.x"
+        launch = "int rpb = 1, warps = 16;"
+        fold = '''
+        __shared__ float partial[16];
+        if (lane == 0) partial[warp] = total;
+        __syncthreads();
+        if (warp != 0) return;
+        total = lane < 16 ? partial[lane] : 0.f;
+        for (int offset = 8; offset; offset /= 2)
+            total += __shfl_down_sync(0xffffffffu, total, offset);
+        '''
+    else:
+        row = "blockIdx.x * blockDim.y + warp"
+        # Spread short batches over more SMs without specializing on batch size.
+        launch = '''
+    int rpb = rows <= 128 ? 1 : rows <= 2048 ? 4 : (spatial < 128 ? 16 : 8);
+    int warps = rpb;'''
+        fold = ""
+
+    if vector:
+        # Each row has a multiple of four elements, so one alignment check
+        # covers the entire tensor, including storage-offset views.
+        packed = "uint2" if low_precision else "float4"
+        accumulate = f'''
+                const {packed} group = groups[pos];
+                in0_type values[4];
+                memcpy(values, &group, sizeof(group));
+                a0 += float(values[0]) * scale;
+                a1 += float(values[1]) * scale;
+                a2 += float(values[2]) * scale;
+                a3 += float(values[3]) * scale;'''
+        if split:
+            # Each of the 512 threads processes at most eight groups.
+            aligned_loop = f'''
+            #pragma unroll 4
+            for (int pos = idx; pos < spatial / 4; pos += {stride}) {{
+                {accumulate}
+            }}'''
+        else:
+            # Guard each group separately so the tail loads can overlap too.
+            aligned_loop = f'''
+            for (int base = idx; base < spatial / 4; base += 4 * {stride}) {{
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {{
+                    int pos = base + i * {stride};
+                    if (pos < spatial / 4) {{
+                        {accumulate}
+                    }}
+                }}
+            }}'''
+        load = f'''
+        if ((reinterpret_cast<uintptr_t>(x) & (sizeof({packed}) - 1)) == 0) {{
+            const {packed}* groups = reinterpret_cast<const {packed}*>(input);
+            {aligned_loop}
+        }} else {{
+            for (; idx < spatial / 4; idx += {stride}) {{
+                a0 += float(input[idx * 4]) * scale;
+                a1 += float(input[idx * 4 + 1]) * scale;
+                a2 += float(input[idx * 4 + 2]) * scale;
+                a3 += float(input[idx * 4 + 3]) * scale;
+            }}
+        }}'''
+    else:
+        load = '''
+        if (idx < spatial) a0 += float(input[idx]) * scale;
+        if (idx + 32 < spatial) a1 += float(input[idx + 32]) * scale;
+        if (idx + 64 < spatial) a2 += float(input[idx + 64]) * scale;
+        if (idx + 96 < spatial) a3 += float(input[idx + 96]) * scale;'''
+
     return f'''
     __global__ static void jt_spatial_mean(const in0_type* x, out0_type* y, int rows, int spatial) {{
-        __shared__ float shared[512];
         int lane = threadIdx.x, warp = threadIdx.y;
-        int row = blockIdx.x * {rows_per_block} + ({0 if split else 'warp'});
+        int row = {row};
+        if (row >= rows) return;
+        const in0_type* input = x + row * spatial;
+        const float scale = {scale_expr};
         float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
-        int idx = lane + {32 if split else 0} * warp;
-        if (row < rows) {{
-            const in0_type* input = x + (long long)row * spatial;
-            const float scale = {scale_expr};
-            if ({int(vector)}) {{
-                for (; idx * 4 + 3 < spatial; idx += {stride}) {{
-                    a0 += float(input[idx * 4]) * scale;
-                    a1 += float(input[idx * 4 + 1]) * scale;
-                    a2 += float(input[idx * 4 + 2]) * scale;
-                    a3 += float(input[idx * 4 + 3]) * scale;
-                }}
-            }} else {{
-                for (; idx + 3 * {stride} < spatial; idx += 4 * {stride}) {{
-                    a0 += float(input[idx]) * scale;
-                    a1 += float(input[idx + {stride}]) * scale;
-                    a2 += float(input[idx + 2 * {stride}]) * scale;
-                    a3 += float(input[idx + 3 * {stride}]) * scale;
-                }}
-                if (idx < spatial) a0 += float(input[idx]) * scale;
-                if (idx + {stride} < spatial) a1 += float(input[idx + {stride}]) * scale;
-                if (idx + 2 * {stride} < spatial) a2 += float(input[idx + 2 * {stride}]) * scale;
-                if (idx + 3 * {stride} < spatial) a3 += float(input[idx + 3 * {stride}]) * scale;
-            }}
-        }}
+        int idx = {"lane + 32 * warp" if split else "lane"};
+        {load}
         float total = ((a0 + a1) + a2) + a3;
-        __syncthreads();
         for (int offset = 16; offset; offset /= 2)
             total += __shfl_down_sync(0xffffffffu, total, offset);
-        if ({int(split)}) {{
-            shared[warp * 32 + lane] = total;
-            for (int offset = 8; offset; offset /= 2) {{
-                __syncthreads();
-                if (warp < offset) {{
-                    total += shared[(warp + offset) * 32 + lane];
-                    shared[warp * 32 + lane] = total;
-                }}
-            }}
-        }}
-        if (lane == 0 && ({int(not split)} || warp == 0) && row < rows) {{
+        {fold}
+        if (lane == 0) {{
             const float finish_scale = {finish_scale_expr};
             y[row] = static_cast<out0_type>(total * finish_scale);
         }}
     }}
     int rows = in0_shape0 * in0_shape1;
     int spatial = in0_shape2 * in0_shape3;
-    jt_spatial_mean<<<(rows + {rows_per_block} - 1) / {rows_per_block}, dim3(32, {warps})>>>(
-        in0_p, out0_p, rows, spatial);
+    {launch}
+    jt_spatial_mean<<<(rows + rpb - 1) / rpb, dim3(32, warps)>>>(in0_p, out0_p, rows, spatial);
     '''
 
 
 def _spatial_source(rows, spatial, low_precision):
-    vector = spatial >= 128
-    split = spatial >= 8192
-    rows_per_block = 1 if split else (4 if low_precision and rows < 512 else 16)
-    return _spatial_source_template(vector, split, rows_per_block, bool(low_precision))
+    # With very few long rows a warp per row leaves most of the GPU idle.
+    # The extra split changes FP32 rounding but retains a fixed reduction order.
+    split = spatial >= 8192 or (rows <= 128 and spatial >= 2048)
+    return _spatial_source_template(spatial >= 128, split, bool(low_precision))
 
 
 _NHWC_SPATIAL_TILE = 256
