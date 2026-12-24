@@ -30,8 +30,13 @@ def fused_adamw_acl(parameters, moments, variances, gradients, step, lr,
         if p_dt != dt_f32 and p_dt != dt_bf16 and p_dt != dt_f16:
             if _jittor_dtype_name(p_dt) not in ("bfloat16", "float16", "float32"):
                 raise TypeError("fused AdamW requires bfloat16, float16, or float32")
-    if step.numel() != 1 or _jittor_dtype_name(step.dtype) not in ("float32", "int64"):
-        raise TypeError("fused AdamW step must be one float32 or int64 value")
+    step_dt = _jittor_dtype_name(step.dtype)
+    step_n = int(step.numel())
+    if step_dt == "int64" and step_n == 1:
+        # FusedAdamwOp requires float32/float64 step metadata; normalize scalar int64 consistently.
+        step = step.float32()
+    elif not (step_dt == "float32" and step_n in (1, 2, 3, 7)):
+        raise TypeError("fused AdamW step must be a float32 scalar/live header (1, 2, 3, or 7 elems) or int64 scalar")
 
     if not jt.flags.use_acl:
         raise RuntimeError("fused AdamW ACL op requires the ACL backend")

@@ -19,7 +19,10 @@ EXTERN_LIB bool acl_op_may_fallback(Op* op);
 // kept instead of freed, and no stream is waited on for it (the stream may be
 // the one being recorded). Kept blocks go when the last graph does.
 EXTERN_LIB int acl_live_graphs();
+EXTERN_LIB bool acl_graph_capture_active();
 EXTERN_LIB void acl_scalar_cache_release_retired();
+EXTERN_LIB void acl_adamw_descs_release_retired() noexcept;
+EXTERN_LIB int64 acl_adamw_graph_desc_count() noexcept;
 EXTERN_LIB bool acl_eager_memset_zero(void* ptr, size_t size, int dev_id);
 EXTERN_LIB bool acl_eager_gather(Var* x, int dim, Var* idx, Var* out);
 EXTERN_LIB bool acl_eager_matmul(

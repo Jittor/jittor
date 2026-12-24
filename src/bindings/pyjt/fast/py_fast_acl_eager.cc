@@ -567,4 +567,12 @@ PyObject* try_acl_eager_clip_grad_norm(PyObject* grads_obj, double max_norm,
 #endif
 }
 
+int64 acl_adamw_graph_desc_count_py() {
+#ifdef IS_ACL
+    return acl_adamw_graph_desc_count();
+#else
+    return 0;
+#endif
+}
+
 } // namespace jittor
