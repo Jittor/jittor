@@ -119,6 +119,10 @@ VarPtr FastCrossEntropyBwdOp::grad(Var* out_v, Var* ddout, Var* v, int v_index) 
         gf = gf_h.ptr;
     }
 
+    // The VRAM saving covers forward and first backward. Higher derivatives
+    // (both logits and upstream seed) need unrounded FP32 probabilities.
+    VarPtr xf = x->dtype() == ns_float32 ? VarPtr(x) : make_unary(x, ns_float32);
+    VarPtr pf = make_softmax(xf.ptr, 1, false);
     if (v_index == 0) {
         // d/dx of (softmax(x) - one_hot(t)) * scale = softmax_bwd(p, ddout * scale[:, None])
         VarPtr df = (dout->dtype() == ns_float32) ? VarPtr(dout) : make_unary(dout, ns_float32);
@@ -135,16 +139,12 @@ VarPtr FastCrossEntropyBwdOp::grad(Var* out_v, Var* ddout, Var* v, int v_index) 
         }
         VarPtr scale = make_ternary(active.ptr, scale_raw.ptr, zero_n.ptr);
         VarPtr scale2d = make_broadcast(make_reshape(scale.ptr, NanoVector(N, 1)).ptr, x->shape, NanoVector());
-        VarPtr p = make_softmax(x, 1, false);
-        VarPtr pf = (p->dtype() == ns_float32) ? move(p) : make_unary(p.ptr, ns_float32);
         VarPtr dy_p = make_binary(gf, scale2d.ptr, ns_multiply);
         VarPtr gx = make_softmax_bwd(pf.ptr, dy_p.ptr, 1, false);
         return (gx->dtype() != x->dtype()) ? make_unary(gx.ptr, x->dtype()) : gx;
     }
 
     // v_index == 3: d/d(dout) = sum_c((softmax(x) - one_hot(t)) * ddout) * rw (/ total_w)
-    VarPtr p = make_softmax(x, 1, false);
-    VarPtr pf = (p->dtype() == ns_float32) ? move(p) : make_unary(p.ptr, ns_float32);
     VarPtr pg = make_binary(pf.ptr, gf, ns_multiply);
     VarPtr row_sum = make_reduce(pg.ptr, ns_add, NanoVector(1), false);
     VarPtr tgt_i64 = (target->dtype() == ns_int64) ? VarPtr(target) : make_unary(target, ns_int64);
