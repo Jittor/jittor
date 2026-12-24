@@ -10,6 +10,15 @@ from __future__ import annotations
 import torch
 
 
+def index_first_axis(input, indices):
+    """Select packed token rows while retaining the head and feature dimensions."""
+    if input.ndim < 2 or indices.ndim != 1:
+        raise ValueError("expected a token tensor and a one-dimensional index")
+    tail = tuple(input.shape[1:])
+    rows = indices.reshape((indices.numel(),) + (1,) * len(tail))
+    return torch.gather(input, 0, rows.expand((indices.numel(),) + tail))
+
+
 def unpad_input(hidden_states, attention_mask, unused_mask=None):
     """Flatten valid positions and return their packed sequence metadata."""
     if hidden_states.ndim < 2 or attention_mask.ndim != 2:
@@ -44,4 +53,4 @@ def pad_input(hidden_states, indices, batch, seqlen):
     return output.reshape(batch, seqlen, *hidden_states.shape[1:])
 
 
-__all__ = ["pad_input", "unpad_input"]
+__all__ = ["index_first_axis", "pad_input", "unpad_input"]

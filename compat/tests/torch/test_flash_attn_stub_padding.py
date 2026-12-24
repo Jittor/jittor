@@ -1,7 +1,34 @@
 import torch
 
 from flash_attn import flash_attn_varlen_func
-from flash_attn.bert_padding import pad_input, unpad_input
+from flash_attn.bert_padding import index_first_axis, pad_input, unpad_input
+
+
+def test_index_first_axis_preserves_layout_and_gradient():
+    tokens = torch.arange(24, dtype=torch.float32).reshape(4, 2, 3).requires_grad_(True)
+    ids = torch.tensor([3, 1], dtype=torch.long, device=tokens.device)
+    result = index_first_axis(tokens, ids)
+    assert result.device == tokens.device and result.dtype == tokens.dtype
+    assert tuple(result.shape) == (2, 2, 3)
+    torch.testing.assert_close(result, torch.stack([tokens[3], tokens[1]]))
+    result.sum().backward()
+    mask = torch.tensor([0., 1., 0., 1.], device=tokens.device).reshape(4, 1, 1)
+    torch.testing.assert_close(tokens.grad, mask.expand(4, 2, 3))
+
+
+def test_index_first_axis_empty_selection():
+    tokens = torch.ones(4, 3)
+    ids = torch.empty(0, dtype=torch.long, device=tokens.device)
+    assert tuple(index_first_axis(tokens, ids).shape) == (0, 3)
+
+
+def test_index_first_axis_accumulates_repeated_rows():
+    tokens = torch.tensor([[1., 2.], [3., 4.], [5., 6.]], requires_grad=True)
+    ids = torch.tensor([1, 0, 1], dtype=torch.long, device=tokens.device)
+    selected = index_first_axis(tokens, ids)
+    weights = torch.tensor([[1., 2.], [3., 4.], [5., 6.]], device=tokens.device)
+    (selected * weights).sum().backward()
+    assert tokens.grad.tolist() == [[3., 4.], [6., 8.], [0., 0.]]
 
 
 def test_flash_attn_padding_round_trip():
