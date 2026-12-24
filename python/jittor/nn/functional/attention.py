@@ -86,9 +86,10 @@ def _exactly_causal(mask, query_length, source_length, batch=1):
 
     def _cache_key():
         base = mask._view_base_id() if mask._is_view() else -1
+        sv = mask._saved_storage_version()
+        ver = tuple(sv[1:]) if base >= 0 and len(sv) >= 3 else tuple(sv)
         return (base, mask.var_ptr if base < 0 else 0, tuple(mask.shape),
-                mask._storage_offset(), tuple(mask._storage_strides()),
-                mask._saved_storage_version())
+                mask._storage_offset(), tuple(mask._storage_strides()), ver)
 
     global _EXACT_CAUSAL
     try:
@@ -227,9 +228,10 @@ def _exactly_padded_causal(mask, query_length, source_length, batch=1):
 
     def _cache_key():
         base = mask._view_base_id() if mask._is_view() else -1
+        sv = mask._saved_storage_version()
+        ver = tuple(sv[1:]) if base >= 0 and len(sv) >= 3 else tuple(sv)
         return (base, mask.var_ptr if base < 0 else 0, tuple(mask.shape),
-                mask._storage_offset(), tuple(mask._storage_strides()),
-                mask._saved_storage_version())
+                mask._storage_offset(), tuple(mask._storage_strides()), ver)
 
     global _EXACT_PADDED_CAUSAL
     try:

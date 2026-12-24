@@ -191,3 +191,54 @@ class TestStepCaptureFastGuardsAndStatefulReplay(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_exact_causal_cache_hits_across_distinct_slice_views_and_invalidates():
+    """Distinct slice views of the same base mask share the cache key and invalidate on write."""
+    import jittor.nn.functional.attention as jt_attn
+
+    jt_attn._EXACT_CAUSAL = (None, False)
+    jt_attn._EXACT_PADDED_CAUSAL = (None, False)
+    base_sq = torch.tril(torch.ones((1, 1, 8, 8), dtype=torch.bool, device="cuda"))
+    v1 = base_sq[:, :, :, :8]
+    v2 = base_sq[:, :, :, :8]
+    assert v1._is_view() and v2._is_view()
+    assert v1._saved_storage_version()[0] != v2._saved_storage_version()[0]
+    assert jt_attn._exactly_causal(v1, 8, 8, 1) is True
+    cached_key_1 = jt_attn._EXACT_CAUSAL[0]
+    # Second distinct view must hit the exact cached key without re-evaluating.
+    orig_make = jt_attn._make_on_device
+    called = [0]
+    def _spy(*a, **kw):
+        called[0] += 1
+        return orig_make(*a, **kw)
+    jt_attn._make_on_device = _spy
+    try:
+        assert jt_attn._exactly_causal(v2, 8, 8, 1) is True
+        assert called[0] == 0
+        assert jt_attn._EXACT_CAUSAL[0] == cached_key_1
+        # Mutating the base storage must invalidate the cached verdict.
+        base_sq.fill_(True)
+        v3 = base_sq[:, :, :, :8]
+        assert jt_attn._exactly_causal(v3, 8, 8, 1) is False
+        assert called[0] == 1
+    finally:
+        jt_attn._make_on_device = orig_make
+
+    # Padded causal cache must behave identically across views and mutations.
+    base_pad = torch.zeros((1, 1, 8, 16), dtype=torch.bool, device="cuda")
+    base_pad[:, :, :, :8] = torch.tril(torch.ones((8, 8), dtype=torch.bool, device="cuda"))
+    p1 = base_pad[:, :, :, :16]
+    p2 = base_pad[:, :, :, :16]
+    assert jt_attn._exactly_padded_causal(p1, 8, 16, 1) is True
+    called[0] = 0
+    jt_attn._make_on_device = _spy
+    try:
+        assert jt_attn._exactly_padded_causal(p2, 8, 16, 1) is True
+        assert called[0] == 0
+        base_pad[:, :, :, 8:] = True
+        p3 = base_pad[:, :, :, :16]
+        assert jt_attn._exactly_padded_causal(p3, 8, 16, 1) is False
+        assert called[0] == 1
+    finally:
+        jt_attn._make_on_device = orig_make
