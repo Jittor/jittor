@@ -1158,6 +1158,11 @@ __device__ __forceinline__ long long _jt_fmod_i64(long long x, long long y) {
 }
 )CUDA";
 
+// At most 24 input slots. The high bits describe pack-wide indexing.
+constexpr uint32_t kGatherInputs = (1u << 24) - 1;
+constexpr uint32_t kTransposeTile = 1u << 30;
+constexpr uint32_t kCrossRow = 1u << 31;
+
 // Validate eligibility and optionally build the complete snapshot.
 static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCompileSnapshot* out) {
     if (!use_nvrtc || profiler_enable || jit_search_kernel) return false;
@@ -1690,6 +1695,11 @@ struct JtIndexDivisor {
     ss << "extern \"C\" __global__ __launch_bounds__(256) void jittor_nvrtc_kernel(\n";
     ss << "    int num";
     if (plan.vec_width > 1) ss << ",\n    int vec_num";
+#ifndef IS_ROCM
+    // Alignment and pitches can change on a jit-key hit. The source-keyed
+    // binary includes both load modes and selects one per input at launch.
+    if (plan.vec_width > 1) ss << ",\n    unsigned int gather_mask";
+#endif
     for (size_t k = 0; k < plan.inputs.size(); ++k) {
         ss << ",\n    const " << storage_ctype(plan.inputs[k].dtype) << "* in" << k;
     }
@@ -1722,10 +1732,11 @@ struct JtIndexDivisor {
 
     // Use the same indexing for the first lane of a pack and each
     // scalar lane. Stride metadata remains a launch argument.
-    const auto emit_offsets = [&]() {
+    const auto emit_offsets = [&](int only_input = -1) {
+        uint32_t axes = only_input < 0 ? plan.coordinate_mask : plan.inputs[only_input].stride_mask;
         if (!plan.any_strided && !index_axes) return;
         for (int d = 0; d < plan.rank; ++d) {
-            if (!(plan.coordinate_mask & (1u << d))) continue;
+            if (!(axes & (1u << d))) continue;
             ss << "        int c" << d << " = ";
             if (plan.rank == 1) ss << "i";
             else if (plan.fixed_coordinates) {
@@ -1740,7 +1751,7 @@ struct JtIndexDivisor {
         }
         for (size_t k = 0; k < plan.inputs.size(); ++k) {
             const auto& input = plan.inputs[k];
-            if (!input.is_strided) continue;
+            if (!input.is_strided || (only_input >= 0 && (int)k != only_input)) continue;
             ss << "        int off" << k << " = 0";
             for (int d = 0; d < plan.rank; ++d) {
                 if (input.stride_mask & (1u << d))
@@ -1753,6 +1764,15 @@ struct JtIndexDivisor {
         const auto& input = plan.inputs[k];
         if (input.is_scalar) return "0";
         return input.is_strided ? "off" + std::to_string(k) : "i";
+    };
+    // A zero inner stride permits one load unless a pack crosses the
+    // broadcast span. Only the crossing case needs distinct lane values.
+    const auto broadcast_lanes = [&](const NvrtcInputBinding& input) {
+#ifdef IS_ROCM
+        return false;
+#else
+        return input.is_strided && input.stride_mask && lane_broadcast(input);
+#endif
     };
     const auto emit_eval = [&](int lane, bool use_raw) {
         constexpr const char* fields[] = {".x", ".y", ".z", ".w"};
@@ -1771,7 +1791,8 @@ struct JtIndexDivisor {
         for (size_t k = 0; k < plan.inputs.size(); ++k) {
             sep();
             ss << "iv" << k;
-            if (!lane_broadcast(plan.inputs[k])) ss << suffix;
+            if (lane >= 0 && broadcast_lanes(plan.inputs[k])) ss << "[" << lane << "]";
+            else if (!lane_broadcast(plan.inputs[k])) ss << suffix;
         }
         for (size_t k = 0; k < plan.scalar_arrays.size(); ++k) {
             sep();
@@ -1784,22 +1805,84 @@ struct JtIndexDivisor {
         ss << ");\n";
     };
 
+#ifndef IS_ROCM
+    const auto emit_crossing_load = [&](size_t k, int w, const std::string& target) {
+        ss << "            #pragma unroll\n"
+           << "            for (int j = 0; j < " << w << "; ++j) {\n"
+           << "                int i = (int)(vi * " << w << ") + j;\n";
+        emit_offsets((int)k);
+        ss << "                " << target << "[j] = in" << k << "[off" << k << "];\n"
+           << "            }\n";
+    };
+#endif
     const auto emit_vec_loop = [&](int w, bool use_raw, const char* count_expr) {
         // Load every input before storing outputs so a dying input buffer
         // can also serve as an output.
         ss << "    for (long long vi = tid; vi < (long long)" << count_expr << "; vi += gstride) {\n";
         ss << "        int i = (int)(vi * " << w << ");\n";
+        std::string pack_index = "vi";
+#ifndef IS_ROCM
+        if (plan.any_strided && plan.rank >= 2 && (plan.coordinate_mask & inner_axis)) {
+            // Within each 16-row tile, consecutive threads take the same
+            // pack from adjacent rows. A transposed operand then reads adjacent
+            // words, and every output pack still belongs to exactly one thread.
+            ss << "        if (gather_mask & " << kTransposeTile << "u) {\n";
+            if (plan.fixed_coordinates) {
+                ss << "            unsigned cols = " << main_shape[plan.rank - 1] << "u;\n"
+                   << "            unsigned row = (unsigned)i / cols;\n";
+            } else {
+                ss << "            unsigned cols = shape" << (plan.rank - 1) << ".value;\n"
+                   << "            unsigned row = shape" << (plan.rank - 1) << ".div(i);\n";
+            }
+            ss << "            unsigned base = (row & ~15u) * cols;\n"
+               << "            unsigned col = (((unsigned)i - base) >> 4) & ~" << (w - 1) << "u;\n"
+               << "            i = base + ((unsigned)vi & 15u) * cols + col;\n"
+               << "        }\n";
+            pack_index = "(unsigned)i / " + std::to_string(w) + "u";
+        }
+#endif
         emit_offsets();
         for (size_t k = 0; k < plan.inputs.size(); ++k) {
             auto dtype = plan.inputs[k].dtype;
             auto offset = input_offset(k);
+#ifndef IS_ROCM
+            if (broadcast_lanes(plan.inputs[k])) {
+                ss << "        " << storage_ctype(dtype) << " iv" << k << "[" << w << "];\n"
+                   << "        if (gather_mask & " << (1u << k) << "u) {\n";
+                emit_crossing_load(k, w, "iv" + std::to_string(k));
+                ss << "        } else {\n"
+                   << "            auto value = in" << k << "[" << offset << "];\n"
+                   << "            #pragma unroll\n"
+                   << "            for (int j = 0; j < " << w << "; ++j) iv" << k << "[j] = value;\n"
+                   << "        }\n";
+                continue;
+            }
+#endif
             if (lane_broadcast(plan.inputs[k])) {
                 ss << "        " << storage_ctype(dtype) << " iv" << k
                    << " = in" << k << "[" << offset << "];\n";
             } else {
                 const char* pack = use_raw ? nvrtc_raw_pack_ctype(dtype, w) : nvrtc_pack_ctype(dtype, w);
-                ss << "        " << pack << " iv" << k << (use_raw ? "_raw" : "")
-                   << " = *reinterpret_cast<const " << pack << "*>(in" << k << " + " << offset << ");\n";
+                const std::string var = "iv" + std::to_string(k) + (use_raw ? "_raw" : "");
+                ss << "        " << pack << " " << var << ";\n";
+#ifndef IS_ROCM
+                ss << "        if (gather_mask & " << (1u << k) << "u) {\n"
+                   << "            auto* lanes = reinterpret_cast<" << storage_ctype(dtype)
+                   << "*>(&" << var << ");\n";
+                if (plan.inputs[k].is_strided && plan.rank > 1) {
+                    ss << "            if (gather_mask & " << kCrossRow << "u) {\n";
+                    emit_crossing_load(k, w, "lanes");
+                    ss << "            } else\n";
+                }
+                ss << "            #pragma unroll\n"
+                   << "            for (int j = 0; j < " << w << "; ++j) lanes[j] = in"
+                   << k << "[" << offset << " + j";
+                if (plan.inputs[k].is_strided)
+                    ss << " * stride_" << k << "_" << (plan.rank - 1);
+                ss << "];\n        } else\n";
+#endif
+                ss << "        " << var << " = *reinterpret_cast<const " << pack
+                   << "*>(in" << k << " + " << offset << ");\n";
                 if (use_raw) {
                     ss << "        const auto* iv" << k << " = reinterpret_cast<const "
                        << storage_ctype(dtype) << "*>(&iv" << k << "_raw);\n";
@@ -1820,7 +1903,7 @@ struct JtIndexDivisor {
             const char* pack = use_raw ? nvrtc_raw_pack_ctype(plan.outputs[k].dtype, w)
                                        : nvrtc_pack_ctype(plan.outputs[k].dtype, w);
             ss << "        reinterpret_cast<" << pack
-               << "*>(out" << k << ")[vi] = ov" << k << (use_raw ? "_raw" : "") << ";\n";
+               << "*>(out" << k << ")[" << pack_index << "] = ov" << k << (use_raw ? "_raw" : "") << ";\n";
         }
         ss << "    }\n";
     };
@@ -2442,65 +2525,79 @@ void nvrtc_fused_entry(Op* op) {
         return fop->vars[ib.fop_var_idx].var->storage_stride((uint)d);
     };
 
-    auto check_vec_align = [&](int w) -> bool {
-        if (w <= 1 || num < w) return false;
+    uint32_t gather_mask = 0;
+    auto select_pack = [&](int w) -> bool {
+        if (num < w || (plan.any_strided && plan.rank <= 0)) return false;
+        bool crossing = false;
         if (plan.coordinate_mask) {
-            if (plan.rank <= 0) return false;
-            int64_t pack_row = (int64_t)ref_out->shape[inner_dim];
+            int64 span = ref_out->shape[inner_dim];
             if (!(plan.coordinate_mask & (1u << inner_dim))) {
                 for (int d = inner_dim - 1; d >= 0 && !(plan.coordinate_mask & (1u << d)); --d)
-                    pack_row *= (int64_t)ref_out->shape[d];
+                    span *= ref_out->shape[d];
             }
-            if (pack_row % w != 0) return false;
+            if (span % w) {
+#ifdef IS_ROCM
+                return false;
+#else
+                // Prefer four row-local lanes to eight general gathers.
+                if (!plan.any_strided || (w == 8 && span % 4 == 0)) return false;
+                // IndexOp evaluates c_inner + lane, which cannot cross a row.
+                static const OpId index_id = get_op_id("index");
+                for (Op* member : fop->ops)
+                    if (member->type_id() == index_id) return false;
+                crossing = true;
+#endif
+            }
         }
-        if (plan.any_strided && plan.rank <= 0) return false;
+        const auto aligned = [w](void* ptr, NvrtcDType dtype) {
+            return !(reinterpret_cast<uintptr_t>(ptr) & (nvrtc_dtype_size(dtype) * w - 1u));
+        };
+        for (size_t k = 0; k < plan.outputs.size(); ++k)
+            if (!aligned(out_ptrs[k], plan.outputs[k].dtype)) return false;
+
+        uint32_t mask = crossing ? kCrossRow : 0;
         for (size_t k = 0; k < plan.inputs.size(); ++k) {
             const auto& input = plan.inputs[k];
             if (input.is_scalar) continue;
+            bool direct = aligned(in_ptrs[k], input.dtype);
             if (input.is_strided) {
+                if (!input.stride_mask) continue;
                 if (!(input.stride_mask & (1u << inner_dim))) {
-                    int d_last = -1;
-                    for (int d = inner_dim - 1; d >= 0; --d) {
-                        if (input.stride_mask & (1u << d)) { d_last = d; break; }
-                    }
-                    if (d_last >= 0) {
-                        int64_t trailing_span = 1;
-                        for (int d = d_last + 1; d <= inner_dim; ++d)
-                            trailing_span *= (int64_t)ref_out->shape[d];
-                        if (trailing_span % w != 0) return false;
+                    if (crossing) {
+                        int64 span = 1;
+                        for (int d = inner_dim; d >= 0 && !(input.stride_mask & (1u << d)); --d)
+                            span *= ref_out->shape[d];
+                        if (span % w) mask |= 1u << k;
                     }
                     continue;
                 }
-                if (input_stride(input, inner_dim) != 1) return false;
-                int d_contig = inner_dim;
-                int64_t contig_span = (int64_t)ref_out->shape[inner_dim];
-                while (d_contig > 0 && (input.stride_mask & (1u << (d_contig - 1)))
-                       && input_stride(input, d_contig - 1) == contig_span) {
-                    --d_contig;
-                    contig_span *= (int64_t)ref_out->shape[d_contig];
-                }
-                if (contig_span % w != 0) return false;
-                for (int d = 0; d < d_contig; ++d) {
-                    if (input.stride_mask & (1u << d)) {
-                        if ((input_stride(input, d) % w) != 0) return false;
-                    }
-                }
+                const int64 step = input_stride(input, inner_dim);
+#ifndef IS_ROCM
+                if (!crossing && step >= 32 && inner_dim > 0 &&
+                    (input.stride_mask & (1u << (inner_dim - 1))) &&
+                    input_stride(input, inner_dim - 1) == 1 &&
+                    ref_out->shape[inner_dim - 1] % 16 == 0)
+                    mask |= kTransposeTile;
+#endif
+                direct &= !crossing && step == 1;
+                for (int d = 0; direct && d < inner_dim; ++d)
+                    if (input.stride_mask & (1u << d))
+                        direct = input_stride(input, d) % w == 0;
             }
-            size_t align_req = (size_t)nvrtc_dtype_size(input.dtype) * (size_t)w;
-            if ((reinterpret_cast<uintptr_t>(in_ptrs[k]) & (align_req - 1u)) != 0) return false;
+            if (!direct) mask |= 1u << k;
         }
-        for (size_t k = 0; k < plan.outputs.size(); ++k) {
-            size_t align_req = (size_t)nvrtc_dtype_size(plan.outputs[k].dtype) * (size_t)w;
-            if ((reinterpret_cast<uintptr_t>(out_ptrs[k]) & (align_req - 1u)) != 0) return false;
-        }
+#ifdef IS_ROCM
+        if (mask) return false;
+#endif
+        gather_mask = mask;
         return true;
     };
 
     int vec_num = 0;
     if (width > 1) {
-        if (check_vec_align(width)) {
+        if (select_pack(width)) {
             vec_num = num / width;
-        } else if (width == 8 && plan.any_strided && check_vec_align(4)) {
+        } else if (width == 8 && plan.any_strided && select_pack(4)) {
             vec_num = -(num / 4);
         }
     }
@@ -2587,7 +2684,10 @@ void nvrtc_fused_entry(Op* op) {
     void* params[256];
     int pi = 0;
     params[pi++] = &num;
-    if (plan.vec_width > 1) params[pi++] = &vec_num;
+    if (plan.vec_width > 1) {
+        params[pi++] = &vec_num;
+        params[pi++] = &gather_mask;
+    }
     for (size_t k = 0; k < plan.inputs.size(); ++k) params[pi++] = &in_ptrs[k];
     for (size_t k = 0; k < plan.outputs.size(); ++k) params[pi++] = &out_ptrs[k];
     for (size_t k = 0; k < plan.scalar_arrays.size(); ++k) params[pi++] = scalar_buf[k];
@@ -2639,6 +2739,15 @@ void nvrtc_fused_entry(Op* op) {
         LOGf << "cuLaunchKernel failed for NVRTC fused kernel (code=" >> rc << "):" << err >> take_device_index_fault();
     }
 #endif
+    if (V_ON(10) && vec_num) {
+        bool alias = false;
+        for (size_t k = 0; k < plan.inputs.size(); ++k)
+            for (size_t j = 0; j < plan.outputs.size(); ++j)
+                alias |= in_ptrs[k] == out_ptrs[j];
+        LOGvv << "NVRTC pack" << (vec_num < 0 ? 4 : width)
+              << "gather" << (gather_mask & kGatherInputs) << "alias" << int(alias)
+              << "tiled" << int((gather_mask & kTransposeTile) != 0);
+    }
     g_nvrtc_launch_count.fetch_add(1, std::memory_order_relaxed);
 #else
     (void)op;
