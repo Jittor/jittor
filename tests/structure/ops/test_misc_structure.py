@@ -34,7 +34,7 @@ _PUBLIC_NAMES = {
     "from_torch", "gather", "get_max_memory_treemap", "histc", "hypot",
     "iinfo", "index_add", "index_add_", "index_fill", "index_fill_", "indexing",
     "index_select", "isfinite", "isin", "isinf", "isnan", "isneginf",
-    "isposinf", "knn", "kthvalue", "linspace", "log2", "make_grid",
+    "isposinf", "knn", "kthvalue", "linspace", "log2", "logspace", "make_grid",
     "median", "meshgrid", "multinomial", "ne", "new", "nms",
     "nonzero", "normalize", "numpy_cumprod", "numpy_cumsum", "peek",
     "peek_s", "print_tree", "python_pass_wrapper", "rad2deg", "randperm",

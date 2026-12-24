@@ -56,7 +56,7 @@ def _set_use_cuda():
 #: instead -- it enters its own `tensor_frontend(..., device=device)`.
 _FACTORY_NAMES = (
     "arange", "bernoulli", "empty", "empty_like", "full", "full_like",
-    "linspace", "multinomial", "normal", "ones", "ones_like", "rand",
+    "linspace", "logspace", "multinomial", "normal", "ones", "ones_like", "rand",
     "rand_like", "randint", "randn", "randn_like", "randperm", "tril",
     "triu", "zeros", "zeros_like",
 )
@@ -229,6 +229,7 @@ _META_EXTRA_KWARGS = {
     "full_like": frozenset({"fill_value"}),
     "randint_like": frozenset({"low", "high"}),
     "arange": frozenset({"start", "end", "step"}),
+    "logspace": frozenset({"start", "end", "steps", "base"}),
     "linspace": frozenset({"start", "end", "steps"}),
     "randint": frozenset({"low", "high", "size"}),
     "randperm": frozenset({"n"}),
@@ -335,6 +336,12 @@ def _meta_parse_linspace(name, args, kwargs, owner):
         raise TypeError(f"{name}() takes at most 3 positional arguments")
     if start is None or end is None or steps is None:
         raise TypeError(f"{name}() missing required arguments 'start', 'end', 'steps'")
+    for bound_name, bound in (("start", start), ("end", end)):
+        if isinstance(bound, (jt.Var, np.ndarray)) and bound.ndim != 0:
+            raise RuntimeError(
+                f"{name} only supports 0-dimensional start and end tensors, "
+                f"but got {bound_name} with {bound.ndim} dimension(s)."
+            )
     steps_i = _meta_int_dim(steps)
     if steps_i < 0:
         raise RuntimeError("number of steps must be non-negative")
@@ -411,7 +418,7 @@ def _meta_factory(name, args, kwargs, owner):
                 raise TypeError("full_like() missing required argument 'fill_value'")
     elif name == "arange":
         shape, dt = _meta_parse_arange(args, kwargs, owner)
-    elif name == "linspace":
+    elif name in ("linspace", "logspace"):
         shape, dt = _meta_parse_linspace(name, args, kwargs, owner)
     elif name == "randint":
         shape, dt = _meta_parse_randint(args, kwargs, owner)
@@ -732,6 +739,8 @@ def _range_out(name, args, *, out, dtype=None, device=None, layout=None,
             elif not args and bounds.keys() == {"end"}:
                 args = (0,)
             values = _arange_values(dtype, *args, **bounds)
+        elif name == "logspace":
+            values = _native_random.logspace(*args, dtype=dtype, **bounds)
         else:
             values = _linspace_values(dtype, *args, **bounds)
         # Range factories preserve an existing shape when the count matches.
@@ -1127,6 +1136,13 @@ def linspace(*args, **kwargs):
     return _invoke_factory("linspace", args, kwargs)
 
 
+def logspace(start, end, steps, base=10.0, *, out=None, **kwargs):
+    args = (start, end, steps)
+    if out is not None:
+        return _range_out("logspace", args, base=base, out=out, **kwargs)
+    return _invoke_factory("logspace", args, dict(kwargs, base=base))
+
+
 def multinomial(*args, **kwargs):
     if "input" in kwargs and not args:
         kwargs = dict(kwargs)
@@ -1476,9 +1492,9 @@ _DROP = ("device", "requires_grad", "layout", "pin_memory", "memory_format", "ou
 _EMPTY_PINNED_HOST = getattr(jt.core, "_empty_pinned_host", None)
 _PIN_HOST_TENSOR = getattr(jt.core, "_pin_host_tensor", None)
 _IS_PINNED_HOST_VAR = getattr(jt.core, "_is_pinned_host_var", None)
-_DEFAULT_FLOAT_FACTORIES = {"zeros", "ones", "empty", "rand", "randn", "eye", "linspace"}
+_DEFAULT_FLOAT_FACTORIES = {"zeros", "ones", "empty", "rand", "randn", "eye", "linspace", "logspace"}
 _FRESH_LEAF_FACTORIES = frozenset({
-    "empty", "zeros", "ones", "full", "arange", "linspace",
+    "empty", "zeros", "ones", "full", "arange", "linspace", "logspace",
     "empty_like", "zeros_like", "ones_like", "full_like",
     "rand", "randn", "randint", "randperm", "rand_like", "randn_like",
 })
@@ -1673,11 +1689,11 @@ def _constructor_adapter(name, orig, _accepts_dtype, *args, **kwargs):
     # the matrix to transform, and a 1x1 matrix holds a single element,
     # so shape conversion would collapse it into an integer dimension.
     _takes_shape = not (name.endswith("_like") or name in _TENSOR_ARGUMENT)
-    if args and name == "arange":
-        # arange takes bounds and a step, not dimensions: a 0-D float tensor
+    if args and name in ("arange", "logspace"):
+        # These take bounds, not dimensions. A 0-D float tensor
         # step (`1 / count`) must stay fractional, which `_shape_arg` would
         # truncate to 0. Only numpy scalars need unwrapping; Vars are read by
-        # the native arange itself.
+        # the native implementation.
         args = tuple(a.item() if isinstance(a, np.generic) else a for a in args)
     elif args and _takes_shape:
         args = tuple(_shape_arg(a) for a in args)
@@ -2146,6 +2162,8 @@ def _random_adapter(original, *args, generator=None, _name=None, **kwargs):
 
 
 def _install_random_and_linspace(g):
+    _publish_factory(g, "logspace", functools.partial(
+        _constructor_adapter, "logspace", _native_random.logspace, True))
     original = _factory_implementation(getattr(g, "linspace", None))
     if original is not None:
         _publish_factory(g, "linspace", functools.partial(_linspace_adapter, original))
