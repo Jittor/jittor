@@ -433,16 +433,17 @@ def _align16_contiguous(tensor):
     return tensor
 
 
-def _forward(query, key, value, scale, causal, training, bias=None, layout=0):
+def _forward(query, key, value, scale, causal, training, bias=None, layout=0, *, aligned=False):
     dtype = _DTYPES[_jittor_dtype_name(query.dtype)]
     bias_b, bias_h = _bias_dims(bias)
     packed_qkv = bool(layout & _PACKED_QKV)
     packed_kv = bool(layout & _PACKED_KV)
-    query = _align16_contiguous(query)
-    if not packed_qkv:
-        key = _align16_contiguous(key)
-        if not packed_kv:
-            value = _align16_contiguous(value)
+    if not aligned:
+        query = _align16_contiguous(query)
+        if not packed_qkv:
+            key = _align16_contiguous(key)
+            if not packed_kv:
+                value = _align16_contiguous(value)
     b, h, sq, d = _logical(query, layout & _Q)
     out_shape = (b, h, sq, d) if layout & _DENSE_OUTPUT else (
         (b, sq, h, d) if packed_qkv else query.shape)
@@ -526,6 +527,24 @@ def _forward_source(dtype, layout, scale, causal, training, has_bias, bias_b, bi
         """
 
 
+@functools.lru_cache(maxsize=256)
+def _backward_source(dtype, layout, scale, causal, has_bias, bias_b, bias_h):
+    dims = _dims(layout)
+    return f"""
+        cudnnHandle_t handle = jittor::cudnn_bind_stream();
+        int64_t size = jt_cudnn_sdpa_backward_workspace(handle, {dtype}, {dims},
+            {scale!r}f, {int(causal)}, {layout}, {bias_b}, {bias_h});
+        if (size < 0) LOGf << "cuDNN attention backward:" << jt_cudnn_sdpa_last_error();
+        jittor::CudnnWorkspace workspace(size);
+        if (jt_cudnn_sdpa_backward(handle, {dtype}, {dims}, {scale!r}f, {int(causal)},
+                {layout}, {bias_b}, {bias_h},
+                in0_p, in1_p, in2_p, in3_p, in4_p, in5_p,
+                {"in6_p" if has_bias else "nullptr"}, out0_p, out1_p, out2_p,
+                workspace.ptr))
+            LOGf << "cuDNN attention backward:" << jt_cudnn_sdpa_last_error();
+        """
+
+
 def _backward(query, key, value, out, grad_out, stats, scale, causal, layout=0, bias=None):
     query = _align16_contiguous(query)
     key = _align16_contiguous(key)
@@ -534,26 +553,16 @@ def _backward(query, key, value, out, grad_out, stats, scale, causal, layout=0, 
     grad_out = _align16_contiguous(grad_out)
     stats = _align16_contiguous(stats)
     dtype = _DTYPES[_jittor_dtype_name(query.dtype)]
-    dims = _dims(layout)
     bias_b, bias_h = _bias_dims(bias)
+    if _HEADER_TEXT[0] is None:
+        _HEADER_TEXT[0] = _header()
     return jt.code(
         [query.shape, key.shape, value.shape],
         [query.dtype, key.dtype, value.dtype],
         [query, key, value, out, grad_out, stats] + ([] if bias is None else [bias]),
-        cuda_header=_header(),
-        cuda_src=f"""
-        cudnnHandle_t handle = jittor::cudnn_bind_stream();
-        int64_t size = jt_cudnn_sdpa_backward_workspace(handle, {dtype}, {dims},
-            {float(scale)!r}f, {int(causal)}, {layout}, {bias_b}, {bias_h});
-        if (size < 0) LOGf << "cuDNN attention backward:" << jt_cudnn_sdpa_last_error();
-        jittor::CudnnWorkspace workspace(size);
-        if (jt_cudnn_sdpa_backward(handle, {dtype}, {dims}, {float(scale)!r}f, {int(causal)},
-                {layout}, {bias_b}, {bias_h},
-                in0_p, in1_p, in2_p, in3_p, in4_p, in5_p,
-                {"in6_p" if bias is not None else "nullptr"}, out0_p, out1_p, out2_p,
-                workspace.ptr))
-            LOGf << "cuDNN attention backward:" << jt_cudnn_sdpa_last_error();
-        """)
+        cuda_header=_HEADER_TEXT[0],
+        cuda_src=_backward_source(dtype, int(layout), float(scale), bool(causal),
+                                  bias is not None, bias_b, bias_h))
 
 
 _UNPACK_QKV_SRC = r'''
@@ -1562,6 +1571,22 @@ def _fa2_unpacked_backward(query, key, value, out, grad_out, stats, scale, causa
     return dq, dk, dv
 
 
+def _to_physical_view(tensor, seq_major):
+    """Zero-copy [b, h, s, d] -> [b, s, h, d] view for seq-major storage."""
+    if not seq_major:
+        return tensor
+    view = jt.ops.transpose(tensor, (0, 2, 1, 3))
+    if view._storage_is_contiguous():
+        return view
+    if tensor._producer_name() == "tape":
+        inputs = tensor._inputs()
+        if inputs:
+            phys, ok = _physical(inputs[0])
+            if ok:
+                return phys
+    return view
+
+
 class _CudnnAttention(jt.Function):
     """Fused attention that saves one float per query row for its backward."""
 
@@ -1591,10 +1616,10 @@ class _CudnnAttention(jt.Function):
             out, stats = _forward(q, k, v, scale, causal, True, bias, inner_layout)
             self.saved = (q, k, v, out, stats, bias, query.shape, query.dtype, False)
             return out
-        query = _align16_contiguous(query)
-        key = _align16_contiguous(key)
-        value = _align16_contiguous(value)
-        out, stats = _forward(query, key, value, scale, causal, True, bias, layout)
+        query = _align16_contiguous(_to_physical_view(query, bool(layout & _Q)))
+        key = _align16_contiguous(_to_physical_view(key, bool(layout & _K)))
+        value = _align16_contiguous(_to_physical_view(value, bool(layout & _V)))
+        out, stats = _forward(query, key, value, scale, causal, True, bias, layout, aligned=True)
         self.saved = (query, key, value, out, stats, bias, None, None, False)
         return out
 
@@ -1613,9 +1638,15 @@ class _CudnnAttention(jt.Function):
         if _fa2_unpacked_bwd_supported(query, key, value, bias, self.layout):
             grad_query, grad_key, grad_value = _fa2_unpacked_backward(
                 query, key, value, out, grad_out, stats, self.scale, self.causal, self.layout)
-            return grad_query, grad_key, grad_value, None, None, None, None
-        grad_query, grad_key, grad_value = _backward(
-            query, key, value, out, grad_out, stats, self.scale, self.causal, self.layout, bias)
+        else:
+            grad_query, grad_key, grad_value = _backward(
+                query, key, value, out, grad_out, stats, self.scale, self.causal, self.layout, bias)
+        if self.layout & _Q:
+            grad_query = jt.ops.transpose(grad_query, (0, 2, 1, 3))
+        if self.layout & _K:
+            grad_key = jt.ops.transpose(grad_key, (0, 2, 1, 3))
+        if self.layout & _V:
+            grad_value = jt.ops.transpose(grad_value, (0, 2, 1, 3))
         return grad_query, grad_key, grad_value, None, None, None, None
 
 
@@ -1639,19 +1670,17 @@ class _CudnnRoundedAttention(_CudnnAttention):
             _attention_gradients, _attention_probabilities,
         )
 
-        def logical(tensor, flag):
-            return tensor.transpose(0, 2, 1, 3) if self.layout & flag else tensor
+        def logical_q(tensor):
+            return tensor.transpose(0, 2, 1, 3) if self.layout & _Q else tensor
 
-        query, key, value = (logical(tensor, flag)
-                             for tensor, flag in zip(self.inputs, (_Q, _K, _V)))
-        out = logical(self.saved[3], _Q)
+        query, key, value = self.inputs
+        out = logical_q(self.saved[3])
         with jt.flag_scope(amp_reg=0):
             probabilities = _attention_probabilities(query, key, None, False, self.scale)
             gradients = _attention_gradients(
-                query, key, value, probabilities, logical(grad_out, _Q), self.scale,
+                query, key, value, probabilities, logical_q(grad_out), self.scale,
                 rounded_output=out)
-        return tuple(logical(tensor, flag) for tensor, flag in
-                     zip(gradients, (_Q, _K, _V))) + (None, None, None, None)
+        return tuple(gradients) + (None, None, None, None)
 
 
 def _mask_bias(attn_mask, query_dims, key_dims, dtype):
@@ -1834,7 +1863,7 @@ def _cudnn_fused_attention(query, key, value, attn_mask=None, dropout_p=0.0,
     def logical(out):
         # The output is laid out as the query is; hand it back as the
         # [b, h, s, d] view the caller asked for.
-        return out.transpose(0, 2, 1, 3) if q_seq else out
+        return jt.ops.transpose(out, (0, 2, 1, 3)) if q_seq else out
 
     if attn_mask is None:
         if not training and min(_logical(query, q_seq)[2], _logical(key, k_seq)[2]) >= 256:
@@ -1866,7 +1895,7 @@ def _cudnn_fused_attention(query, key, value, attn_mask=None, dropout_p=0.0,
                         _PACKED_QKV).transpose(0, 2, 1, 3)
             implementation = _CudnnRoundedAttention if reduced_precision else _CudnnAttention
             return logical(implementation.apply(
-                query, key, value, None, scale, bool(is_causal), layout))
+                orig_query, orig_key, orig_value, None, scale, bool(is_causal), layout))
         return logical(_forward(query, key, value, scale, bool(is_causal), False,
                                 layout=layout)[0])
     # Constant masks can use cuDNN's biased backward.
@@ -1888,7 +1917,7 @@ def _cudnn_fused_attention(query, key, value, attn_mask=None, dropout_p=0.0,
     if io_bias:
         bias = _cast_io_bias(bias, query.dtype)
     if training:
-        out = _CudnnAttention.apply(query, key, value, bias, scale, bool(is_causal), layout)
+        out = _CudnnAttention.apply(orig_query, orig_key, orig_value, bias, scale, bool(is_causal), layout)
     else:
         out = _forward(query, key, value, scale, bool(is_causal), False, bias, layout)[0]
     # Empty rows were made safe before cuDNN computes statistics. This masks

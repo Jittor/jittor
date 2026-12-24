@@ -185,20 +185,53 @@ def _native_function_for(name, head_dim, dtype):
     return None
 
 
+_FAST_NATIVE_CACHE = {}
+_TENSOR_FRONTEND = None
+
+
 def _call_native(name, *args, **kwargs):
+    global _TENSOR_FRONTEND
     if _native_function is _DEFAULT_NATIVE_FUNCTION:
-        head_dim, dtype = _infer_native_capability(args)
-        fn = _native_function_for(name, head_dim, dtype)
+        fn = None
+        if _flashattn_jittor is not None and args:
+            first = args[0]
+            shape = getattr(first, "shape", None)
+            if shape:
+                tok_fn = getattr(_flashattn_jittor, "backend_cache_token", None)
+                tok = tok_fn() if tok_fn is not None else None
+                if tok is not None:
+                    ckey = (name, int(shape[-1]), getattr(first, "dtype", None))
+                    entry = _FAST_NATIVE_CACHE.get(ckey)
+                    if entry is not None and entry[0] == tok:
+                        fn = entry[1]
+                    else:
+                        head_dim, dtype = _infer_native_capability(args)
+                        fn = _native_function_for(name, head_dim, dtype)
+                        tok2 = tok_fn()
+                        if tok2 is not None:
+                            if len(_FAST_NATIVE_CACHE) > 64:
+                                _FAST_NATIVE_CACHE.clear()
+                            _FAST_NATIVE_CACHE[ckey] = (tok2, fn)
+                else:
+                    head_dim, dtype = _infer_native_capability(args)
+                    fn = _native_function_for(name, head_dim, dtype)
+            else:
+                fn = _native_function(name)
+        else:
+            head_dim, dtype = _infer_native_capability(args)
+            fn = _native_function_for(name, head_dim, dtype)
     else:
         fn = _native_function(name)
     if fn is None:
         return None
     if args and isinstance(args[0], torch.Tensor):
-        from jittor.compat.torch.frontend import tensor_frontend
-
+        tf = _TENSOR_FRONTEND
+        if tf is None:
+            from jittor.compat.torch.frontend import tensor_frontend as tf
+            _TENSOR_FRONTEND = tf
         # Extension factories must publish Torch tensors at this public API
         # boundary, including calls made outside a Module.forward scope.
-        with tensor_frontend(torch.Tensor, like=args[0], default_placement=False):
+        with tf(torch.Tensor, like=args[0], default_placement=False):
             out = fn(*args, **kwargs)
     else:
         out = fn(*args, **kwargs)
@@ -313,8 +346,41 @@ def _sdpa_segment(q, k, v, causal, softmax_scale, dropout_p):
 
 
 def _varlen_core(q, k, v, cu_seqlens_q, cu_seqlens_k, causal, softmax_scale,
-                 dropout_p):
-    """Per-segment SDPA over packed [total,H,C] var-len tensors -> [total,H,Cv]."""
+                 dropout_p, max_seqlen_q=None, max_seqlen_k=None):
+    """Packed [total,H,C] var-len attention -> [total,H,Cv].
+
+    Prefers the native device varlen SDPA kernel (e.g. cuDNN 9 varlen) for
+    inference calls so packed attention avoids host-syncing ``cu_seqlens`` and
+    launching per-segment SDPA kernels when the external FA2 bridge is absent.
+    """
+    if (max_seqlen_q is not None and max_seqlen_k is not None
+            and (dropout_p is None or float(dropout_p) == 0.0)
+            and isinstance(q, torch.Tensor) and isinstance(k, torch.Tensor)
+            and isinstance(v, torch.Tensor)
+            and isinstance(cu_seqlens_q, torch.Tensor)
+            and isinstance(cu_seqlens_k, torch.Tensor)
+            and q.ndim == 3 and k.ndim == 3 and v.ndim == 3
+            and not (torch.is_grad_enabled() and (q.requires_grad or k.requires_grad or v.requires_grad))):
+        import jittor as jt
+        if (getattr(jt.flags, "use_cuda", 0)
+                and not bool(getattr(getattr(jt, "compiler", None), "has_acl", False))
+                and str(q.dtype) in ("bfloat16", "float16", "torch.bfloat16", "torch.float16")
+                and k.dtype == q.dtype and v.dtype == q.dtype):
+            try:
+                from jittor.nn.attention import varlen_scaled_dot_product_attention as _jt_varlen_sdpa
+                out = _jt_varlen_sdpa(
+                    q, k, v,
+                    cu_seqlens_q=cu_seqlens_q,
+                    cu_seqlens_k=cu_seqlens_k,
+                    max_seqlen_q=int(max_seqlen_q),
+                    max_seqlen_k=int(max_seqlen_k),
+                    scale=softmax_scale,
+                    is_causal=bool(causal),
+                )
+                if out is not None:
+                    return out
+            except (NotImplementedError, RuntimeError):
+                pass
     q_seqlen = _to_int_list(cu_seqlens_q)
     kv_seqlen = q_seqlen if cu_seqlens_k is cu_seqlens_q else _to_int_list(cu_seqlens_k)
     assert len(q_seqlen) == len(kv_seqlen), \
@@ -354,7 +420,8 @@ def flash_attn_varlen_func(q, k, v, cu_seqlens_q, cu_seqlens_k,
     if out is not None:
         return out
     return _varlen_core(
-        q, k, v, cu_seqlens_q, cu_seqlens_k, causal, softmax_scale, dropout_p)
+        q, k, v, cu_seqlens_q, cu_seqlens_k, causal, softmax_scale, dropout_p,
+        max_seqlen_q=max_seqlen_q, max_seqlen_k=max_seqlen_k)
 
 
 def flash_attn_varlen_qkvpacked_func(qkv, cu_seqlens, max_seqlen,

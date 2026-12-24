@@ -52,6 +52,9 @@ def _maybe_cast_float32_tensor(x, target: Optional[str]):
 
 
 def _ensure_contiguous(x):
+    sc = getattr(x, "_storage_is_contiguous", None)
+    if sc is not None:
+        return x if sc() else x.contiguous()
     check = getattr(x, "is_contiguous", None)
     if callable(check):
         return x if check() else x.contiguous()
@@ -102,6 +105,31 @@ def _make_official_backend(low_level: ModuleType, root: pathlib.Path,
     import importlib as _importlib
     _facade = _importlib.import_module(__package__)
     import jittor as jt
+    from jittor._runtime import step_capture as _step_capture
+    from . import hopper_fa3 as _hopper_fa3
+
+    _jt_flags = jt.flags
+    _native_dtypes = (jt.float16, jt.bfloat16)
+    _cuda_archs = tuple(getattr(_jt_flags, "cuda_archs", ()))
+    _has_sm90 = bool(_cuda_archs) and all(int(a) == 90 for a in _cuda_archs)
+    _packed_fwd = getattr(packed_low_level, "fwd", None) if packed_low_level is not None else None
+    _packed_varlen_fwd = getattr(packed_low_level, "varlen_fwd", None) if packed_low_level is not None else None
+    _packed_fwd_train = getattr(packed_low_level, "fwd_train", None) if packed_low_level is not None else None
+    _packed_varlen_fwd_train = getattr(packed_low_level, "varlen_fwd_train", None) if packed_low_level is not None else None
+    _packed_bwd_fast = getattr(packed_low_level, "bwd_fast", None) if packed_low_level is not None else None
+    _packed_varlen_bwd_fast = getattr(packed_low_level, "varlen_bwd_fast", None) if packed_low_level is not None else None
+
+    _native_dtype_cache = {}
+
+
+    def _is_native_dtype(tensor):
+        dt = getattr(tensor, "dtype", None)
+        ok = _native_dtype_cache.get(dt)
+        if ok is None:
+            ok = dt in _native_dtypes or _jittor_dtype_name(dt or "") in ("float16", "bfloat16")
+            if len(_native_dtype_cache) < 32:
+                _native_dtype_cache[dt] = ok
+        return ok
 
     mod = _facade.ModuleType("flashattn_jittor_official")
     mod.__file__ = _facade.os.fspath(root)
@@ -205,6 +233,11 @@ using FlashDenseLaunch = void (*)(void*, void*, void*, void*, float*,
 
         def execute(self, q, k, v):
             dropout, scale, causal, wl, wr, _, return_attn_probs = self.config
+            if _packed_fwd_train is not None and dropout == 0.0 and not return_attn_probs:
+                out, softmax_lse = _packed_fwd_train(q, k, v, scale, causal, wl, wr)
+                out.start_grad()
+                self.saved = (q, k, v, out, softmax_lse, None)
+                return out
             saved = _facade._mark_readonly_borrow(q, k, v)
             try:
                 result = low_fwd(
@@ -226,6 +259,14 @@ using FlashDenseLaunch = void (*)(void*, void*, void*, void*, float*,
             q, k, v, out, softmax_lse, rng_state = self.saved
             dropout, scale, causal, wl, wr, deterministic, _ = self.config
             grad_out = _ensure_contiguous(grad_out)
+            if _packed_bwd_fast is not None and dropout == 0.0 and rng_state is None:
+                dq, dk, dv = _packed_bwd_fast(
+                    grad_out, q, k, v, out, softmax_lse,
+                    scale, causal, wl, wr, deterministic)
+                dq._set_first_order_only()
+                dk._set_first_order_only()
+                dv._set_first_order_only()
+                return dq, dk, dv
             saved = _facade._mark_readonly_borrow(
                 grad_out, q, k, v, out, softmax_lse, rng_state)
             try:
@@ -253,6 +294,12 @@ using FlashDenseLaunch = void (*)(void*, void*, void*, void*, float*,
         def execute(self, q, k, v):
             cu_q, cu_k = self.cu_seqlens
             max_q, max_k, dropout, scale, causal, wl, wr, _, return_probs = self.config
+            if _packed_varlen_fwd_train is not None and dropout == 0.0 and not return_probs:
+                out, softmax_lse = _packed_varlen_fwd_train(
+                    q, k, v, cu_q, cu_k, max_q, max_k, scale, causal, wl, wr)
+                out.start_grad()
+                self.saved = (q, k, v, out, softmax_lse, None)
+                return out
             saved = _facade._mark_readonly_borrow(q, k, v, cu_q, cu_k)
             try:
                 result = low_varlen_fwd(
@@ -273,6 +320,15 @@ using FlashDenseLaunch = void (*)(void*, void*, void*, void*, float*,
             cu_q, cu_k = self.cu_seqlens
             max_q, max_k, dropout, scale, causal, wl, wr, deterministic, _ = self.config
             grad_out = _ensure_contiguous(grad_out)
+            if _packed_varlen_bwd_fast is not None and dropout == 0.0 and rng_state is None:
+                dq, dk, dv = _packed_varlen_bwd_fast(
+                    grad_out, q, k, v, out, softmax_lse,
+                    cu_q, cu_k, max_q, max_k,
+                    scale, causal, wl, wr, deterministic)
+                dq._set_first_order_only()
+                dk._set_first_order_only()
+                dv._set_first_order_only()
+                return dq, dk, dv
             saved = _facade._mark_readonly_borrow(
                 grad_out, q, k, v, out, softmax_lse, rng_state, cu_q, cu_k)
             try:
@@ -290,8 +346,9 @@ using FlashDenseLaunch = void (*)(void*, void*, void*, void*, float*,
     def flash_attn_func(q, k, v, dropout_p=0.0, softmax_scale=None, causal=False,
                         window_size=(-1, -1), softcap=0.0, alibi_slopes=None,
                         deterministic=False, return_attn_probs=False, *args, **kwargs):
-        _check_args(dropout_p, softcap, alibi_slopes, return_attn_probs)
-        if not (_facade._native_supported_dtype(q) and _facade._native_supported_dtype(k) and _facade._native_supported_dtype(v)):
+        if dropout_p or softcap or alibi_slopes is not None or return_attn_probs:
+            _check_args(dropout_p, softcap, alibi_slopes, return_attn_probs)
+        if not (_is_native_dtype(q) and _is_native_dtype(k) and _is_native_dtype(v)):
             target = _facade._float32_cast_target()
             if target and _facade._dtype_name(q) == _facade._dtype_name(k) == _facade._dtype_name(v) == "float32":
                 q0 = q
@@ -304,38 +361,35 @@ using FlashDenseLaunch = void (*)(void*, void*, void*, void*, float*,
                     *args, **kwargs)
                 return _cast_result(result, q0.dtype, return_attn_probs)
             return None
-        wl, wr = _facade._window_size_pair(kwargs.get("window_size", window_size))
+        ws = kwargs.get("window_size", window_size) if kwargs else window_size
+        if ws == (-1, -1):
+            wl = wr = -1
+        else:
+            wl, wr = _facade._window_size_pair(ws)
         if softmax_scale is None:
             softmax_scale = q.shape[-1] ** -0.5
-        # A Function rebinds saved tapes to its original inputs after forward.
-        # Normalize before taping: the extension bridge exposes dense strides,
-        # while clone() may preserve a Torch input's noncontiguous layout.
-        needs_grad = _grad_enabled(q, k, v)
-        dropout = float(dropout_p or 0.0)
-        _check_dropout_backward(q, dropout, needs_grad)
-        if (not needs_grad and dropout == 0.0 and not return_attn_probs
-                and alibi_slopes is None and float(softcap or 0.0) == 0.0):
-            from . import hopper_fa3 as _hopper_fa3
+        needs_grad = (not _jt_flags.no_grad) and (q.requires_grad or k.requires_grad or v.requires_grad)
+        dropout = float(dropout_p) if dropout_p else 0.0
+        if needs_grad and dropout > 0.0:
+            _check_dropout_backward(q, dropout, needs_grad)
+        if (_has_sm90 and not needs_grad and dropout == 0.0 and not return_attn_probs
+                and alibi_slopes is None and not softcap):
             fa3_out = _hopper_fa3.dense_fwd_graph(
                 q, k, v, float(softmax_scale), bool(causal), wl, wr, root=root)
             if fa3_out is not None:
                 return fa3_out
-        q, k, v = (_ensure_contiguous(x) for x in (q, k, v))
-        from jittor._runtime import step_capture
-        if step_capture.active():
+        q = _ensure_contiguous(q)
+        k = _ensure_contiguous(k)
+        v = _ensure_contiguous(v)
+        if _step_capture._ACTIVE is not None:
             if (not needs_grad and dropout == 0.0 and not return_attn_probs
                     and packed_low_level is not None
                     and hasattr(packed_low_level, '_raw_dense_fwd_address')
                     and _can_graph_dense(q, k, v)):
                 return _graph_dense_forward(q, k, v, float(softmax_scale), causal, wl, wr)
-            # Opaque extension launches are not lazy graph nodes. A replay
-            # would otherwise reuse settled outputs unrelated to new inputs.
-            step_capture.refuse('this FlashAttention call requires its Python extension boundary')
-        if (packed_low_level is not None and not needs_grad and dropout == 0.0
-                and not return_attn_probs):
-            # Materialize logical views before exposing pointers to the native
-            # bridge, so their physical storage matches the reported strides.
-            return packed_low_level.fwd(q, k, v, float(softmax_scale), bool(causal), wl, wr)
+            _step_capture.refuse('this FlashAttention call requires its Python extension boundary')
+        if _packed_fwd is not None and not needs_grad and dropout == 0.0 and not return_attn_probs:
+            return _packed_fwd(q, k, v, float(softmax_scale), bool(causal), wl, wr)
         if needs_grad:
             return _DenseNativeAttention(
                 dropout, softmax_scale, causal, wl, wr, deterministic,
@@ -405,8 +459,9 @@ using FlashDenseLaunch = void (*)(void*, void*, void*, void*, float*,
                                alibi_slopes=None, deterministic=False,
                                return_attn_probs=False, block_table=None,
                                *args, **kwargs):
-        _check_args(dropout_p, softcap, alibi_slopes, return_attn_probs)
-        if not (_facade._native_supported_dtype(q) and _facade._native_supported_dtype(k) and _facade._native_supported_dtype(v)):
+        if dropout_p or softcap or alibi_slopes is not None or return_attn_probs:
+            _check_args(dropout_p, softcap, alibi_slopes, return_attn_probs)
+        if not (_is_native_dtype(q) and _is_native_dtype(k) and _is_native_dtype(v)):
             target = _facade._float32_cast_target()
             if target and _facade._dtype_name(q) == _facade._dtype_name(k) == _facade._dtype_name(v) == "float32":
                 q0 = q
@@ -420,33 +475,38 @@ using FlashDenseLaunch = void (*)(void*, void*, void*, void*, float*,
                     *args, **kwargs)
                 return _cast_result(result, q0.dtype, return_attn_probs)
             return None
-        wl, wr = _facade._window_size_pair(kwargs.get("window_size", window_size))
+        ws = kwargs.get("window_size", window_size) if kwargs else window_size
+        if ws == (-1, -1):
+            wl = wr = -1
+        else:
+            wl, wr = _facade._window_size_pair(ws)
         if softmax_scale is None:
             softmax_scale = q.shape[-1] ** -0.5
-        seqused_k = kwargs.get("seqused_k", None)
-        leftpad_k = kwargs.get("leftpad_k", None)
-        needs_grad = _grad_enabled(q, k, v)
-        dropout = float(dropout_p or 0.0)
-        _check_dropout_backward(q, dropout, needs_grad)
+        seqused_k = kwargs.get("seqused_k", None) if kwargs else None
+        leftpad_k = kwargs.get("leftpad_k", None) if kwargs else None
+        needs_grad = (not _jt_flags.no_grad) and (q.requires_grad or k.requires_grad or v.requires_grad)
+        dropout = float(dropout_p) if dropout_p else 0.0
+        if needs_grad and dropout > 0.0:
+            _check_dropout_backward(q, dropout, needs_grad)
         simple_varlen = (seqused_k is None and leftpad_k is None
                          and block_table is None and alibi_slopes is None)
-        if (simple_varlen and not needs_grad
-                and dropout == 0.0 and not return_attn_probs
-                and float(softcap or 0.0) == 0.0):
-            from . import hopper_fa3 as _hopper_fa3
+        if (_has_sm90 and simple_varlen and not needs_grad
+                and dropout == 0.0 and not return_attn_probs and not softcap):
             fa3_out = _hopper_fa3.varlen_fwd_graph(
                 q, k, v, cu_seqlens_q, cu_seqlens_k,
                 int(max_seqlen_q), int(max_seqlen_k),
                 float(softmax_scale), bool(causal), wl, wr, root=root)
             if fa3_out is not None:
                 return fa3_out
-        q, k, v = (_ensure_contiguous(x) for x in (q, k, v))
+        q = _ensure_contiguous(q)
+        k = _ensure_contiguous(k)
+        v = _ensure_contiguous(v)
         cu_seqlens_q = _ensure_contiguous(cu_seqlens_q)
         cu_seqlens_k = _ensure_contiguous(cu_seqlens_k)
-        _opaque_capture_boundary()
-        if (packed_low_level is not None and simple_varlen and not needs_grad
-                and dropout == 0.0 and not return_attn_probs):
-            return packed_low_level.varlen_fwd(
+        if _step_capture._ACTIVE is not None:
+            _step_capture.refuse('this FlashAttention call requires its Python extension boundary')
+        if _packed_varlen_fwd is not None and simple_varlen and not needs_grad and dropout == 0.0 and not return_attn_probs:
+            return _packed_varlen_fwd(
                 q, k, v, cu_seqlens_q, cu_seqlens_k,
                 int(max_seqlen_q), int(max_seqlen_k),
                 float(softmax_scale), bool(causal), wl, wr)

@@ -59,6 +59,8 @@ replay. `stats` says what happened.
 
 import copy
 import functools
+import ctypes
+import sys
 import threading
 import weakref
 from contextvars import copy_context
@@ -77,6 +79,142 @@ from .graph_replay import (_TRACING, _ModuleBindings, _auto_inputs, _capture_bar
                            _input_vars, _map_inputs, _no_auto, _output_template,
                            _rebuild, _signature)
 
+
+
+def _probe_dict_version_offset():
+    """Return CPython 3.11 PyDictObject.ma_version_tag byte offset if verified."""
+    if (sys.implementation.name != "cpython"
+            or sys.version_info[:2] != (3, 11)
+            or ctypes.sizeof(ctypes.c_void_p) != 8):
+        return None
+    d = {"a": 1}
+    off = 24
+    try:
+        v0 = ctypes.c_uint64.from_address(id(d) + off).value
+        d["b"] = 2
+        v1 = ctypes.c_uint64.from_address(id(d) + off).value
+        d["a"] = 3
+        v2 = ctypes.c_uint64.from_address(id(d) + off).value
+        del d["b"]
+        v3 = ctypes.c_uint64.from_address(id(d) + off).value
+        d.clear()
+        v4 = ctypes.c_uint64.from_address(id(d) + off).value
+    except Exception:
+        return None
+    if v0 != 0 and len({v0, v1, v2, v3, v4}) == 5:
+        return off
+    return None
+
+
+_DICT_VER_OFFSET = _probe_dict_version_offset()
+
+
+def _make_fast_module_bindings_guard(bindings):
+    """O(1)-per-dict fast path for _ModuleBindings.valid() with exact fallback."""
+    off = _DICT_VER_OFFSET
+    if off is None or bindings.custom:
+        return bindings.valid
+    u64 = ctypes.c_uint64.from_address
+    dict_checks = []
+    slow_modes = []
+    for (child_ref, fast_mode, mode, expected_keys,
+         _var_slots, _mod_slots, _none_slots, _other_keys) in bindings.entries:
+        child = child_ref()
+        if child is None:
+            return bindings.valid
+        if expected_keys is None or not fast_mode:
+            slow_modes.append((child_ref, mode))
+            if expected_keys is None:
+                continue
+        attrs = child.__dict__
+        did = id(attrs)
+        dict_checks.append((child_ref, did, u64(did + off).value))
+    cdict_checks = []
+    list_checks = []
+    kind_to_attr = {"layers": "layers", "params": "params", "_values_dict": "_values"}
+    for child_ref, kind, _keys, expected_vals in bindings.containers:
+        child = child_ref()
+        if child is None:
+            return bindings.valid
+        attr = kind_to_attr.get(kind)
+        if attr is not None:
+            cur = child.__dict__.get(attr)
+            if not isinstance(cur, dict):
+                return bindings.valid
+            did = id(cur)
+            cdict_checks.append((child_ref, attr, did, u64(did + off).value))
+        elif kind == "_values_list":
+            list_checks.append((child_ref, expected_vals))
+        else:
+            return bindings.valid
+    dict_checks = tuple(dict_checks)
+    cdict_checks = tuple(cdict_checks)
+    list_checks = tuple(list_checks)
+    slow_modes = tuple(slow_modes)
+    fallback = bindings.valid
+
+    def _fast_valid(_dict_checks=dict_checks, _cdict_checks=cdict_checks,
+                    _list_checks=list_checks, _slow_modes=slow_modes,
+                    _u64=u64, _off=off, _fallback=fallback):
+        for ref, did, dver in _dict_checks:
+            child = ref()
+            if child is None:
+                return False
+            d = child.__dict__
+            if id(d) != did or _u64(did + _off).value != dver:
+                return _fallback()
+        for ref, attr, did, dver in _cdict_checks:
+            child = ref()
+            if child is None:
+                return False
+            d = child.__dict__.get(attr)
+            if id(d) != did or _u64(did + _off).value != dver:
+                return _fallback()
+        for ref, expected_vals in _list_checks:
+            child = ref()
+            if child is None:
+                return False
+            cur = child.__dict__.get("_values")
+            if not isinstance(cur, list) or len(cur) != len(expected_vals):
+                return _fallback()
+            for val, exp in zip(cur, expected_vals):
+                if val is not exp:
+                    return _fallback()
+        for ref, mode in _slow_modes:
+            child = ref()
+            if child is None or _training(child) != mode:
+                return False
+        return True
+
+    return _fast_valid
+
+
+def _collect_pending_inputs(args, kwargs):
+    """Collect unfinished Var inputs from args/kwargs for stateful fast replay."""
+    pending = None
+    var_cls = jt.Var
+
+    def _visit(val):
+        nonlocal pending
+        if isinstance(val, var_cls):
+            if not val.is_finished:
+                if pending is None:
+                    pending = [val]
+                else:
+                    pending.append(val)
+        elif isinstance(val, (tuple, list)):
+            for item in val:
+                _visit(item)
+        elif isinstance(val, dict):
+            for item in val.values():
+                _visit(item)
+
+    for val in args:
+        _visit(val)
+    if kwargs:
+        for val in kwargs.values():
+            _visit(val)
+    return pending
 
 #: The capture in progress on this thread, or None. Captures do not nest.
 _ACTIVE = None
@@ -1061,6 +1199,8 @@ class StepCapture:
         self._fast_replay = None
         self._fast_replay_output_kind = -1
         self._fast_rebuilder = None
+        self._fast_has_state = False
+        self._fast_has_constant_inputs = False
         self._owner_thread = threading.get_ident()
         self._multi_thread = False
         self._init_cudagraph_epoch = _core._step_cudagraph_mark_epoch()
@@ -2074,6 +2214,8 @@ class StepCapture:
         self._fast_replay = None
         self._fast_replay_output_kind = -1
         self._fast_rebuilder = None
+        self._fast_has_state = False
+        self._fast_has_constant_inputs = False
         if (not self._cuda_graph or self._graph_out is None
                 or self._graph_has_host_prefix or cap.host_inputs
                 or cap.dynamic_prefix is not None
@@ -2126,12 +2268,24 @@ class StepCapture:
             self._fast_replay = cap_obj
             self._fast_replay_output_kind = output_kind
             self._fast_rebuilder = _compile_rebuilder(template) if output_kind == 3 else None
+            self._fast_has_state = bool(olds)
+            self._fast_has_constant_inputs = bool(cap.constant_inputs)
 
     def __call__(self, *args, **kwargs):
         fast = self._fast_replay
         if (fast is not None
                 and _DEFAULT_TRY_STAGE_CUDA_STEP_INPUTS is not None
                 and _core._try_stage_cuda_step_inputs is _DEFAULT_TRY_STAGE_CUDA_STEP_INPUTS):
+            if (self._fast_has_state and not self._fast_has_constant_inputs
+                    and jt.flags.no_grad and not _core.graph_capture_active()):
+                pending = _collect_pending_inputs(args, kwargs)
+                if pending:
+                    prev_kg = jt.flags.keep_graph
+                    jt.flags.keep_graph = 0
+                    try:
+                        jt.sync(pending, False, False)
+                    finally:
+                        jt.flags.keep_graph = prev_kg
             out = _core._try_fast_cuda_step_replay(fast, args, kwargs if kwargs else None)
             if out is not None:
                 self._cap_replays += 1
@@ -2297,6 +2451,8 @@ class StepCapture:
         self._fast_replay = None
         self._fast_replay_output_kind = -1
         self._fast_rebuilder = None
+        self._fast_has_state = False
+        self._fast_has_constant_inputs = False
         if self._direct_out_state is not None and self._graph_out:
             try:
                 _core._prepare_cuda_step_direct_outputs(
@@ -2368,7 +2524,7 @@ class _PolicyStep(StepCapture):
         ref = self._module_ref
         cap.leaf_ptr_guards = [(v, v.var_ptr) for v in leaves]
         bindings = _ModuleBindings(module)
-        cap.guards.append((bindings.valid, True))
+        cap.guards.append((_make_fast_module_bindings_guard(bindings), True))
         cap.guards.append((lambda: _training(ref()), _training(module)))
         return cap, result
 

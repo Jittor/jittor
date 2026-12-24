@@ -7,7 +7,9 @@ from jittor._runtime import dispatch as _dispatch_module
 from jittor.nn.backends import hooks as _backend_hooks
 from jittor.nn.functional._layout import peel_attention_qkv_views as _peel_attention_qkv_views
 from jittor.nn.functional.attention import (
+    _repeated_heads,
     causal_mask_rewrite,
+    padded_causal_mask_rewrite,
     scaled_dot_product_attention as _native_scaled_dot_product_attention,
     _scaled_dot_product_attention as _native_attention_dispatch,
     LAST_FUSED_KERNEL as _NATIVE_LAST_FUSED,
@@ -494,14 +496,31 @@ def _hopper_fa3_available():
 def _scaled_dot_product_attention_body(query, key, value, attn_mask,
                                        dropout_p, is_causal, scale,
                                        enable_gqa, causal_alignment, backend):
-    if attn_mask is not None and causal_mask_rewrite(query, key, attn_mask, is_causal):
-        # The mask states exactly what `is_causal` states, and every backend
-        # runs the latter more cheaply: cuDNN one engine call instead of a
-        # score-sized bias. Decided here, before the flash hook and the native
-        # call, because either can answer first. `causal_mask_rewrite` keeps
-        # Ascend out of it: the verdict's host read defeats that backend's
-        # graph replay (35.5 -> 84 ms a qwen3 prefill, device 4.5 ms better).
-        attn_mask, is_causal = None, True
+    if attn_mask is not None:
+        if causal_mask_rewrite(query, key, attn_mask, is_causal):
+            # The mask states exactly what `is_causal` states, and every backend
+            # runs the latter more cheaply: cuDNN one engine call instead of a
+            # score-sized bias. Decided here, before the flash hook and the native
+            # call, because either can answer first. `causal_mask_rewrite` keeps
+            # Ascend out of it: the verdict's host read defeats that backend's
+            # graph replay (35.5 -> 84 ms a qwen3 prefill, device 4.5 ms better).
+            attn_mask, is_causal = None, True
+        elif causal_alignment == "top_left" and padded_causal_mask_rewrite(
+                query, key, attn_mask, is_causal):
+            # Static KV-cache prefill: keys at index >= Lq are masked out and
+            # [:Lq] is strictly lower-triangular. Unwrap any repeat_kv before
+            # slicing so GQA kernels read the compact KV prefix directly.
+            if not enable_gqa:
+                rk, rv = _repeated_heads(key), _repeated_heads(value)
+                if (rk is not None and rv is not None and rk[1] == rv[1]
+                        and int(rk[0].shape[1]) == int(rv[0].shape[1])
+                        and int(rk[0].shape[1]) > 0
+                        and int(query.shape[1]) % int(rk[0].shape[1]) == 0):
+                    key, value, enable_gqa = rk[0], rv[0], True
+            q_len = int(query.shape[-2])
+            key = key[:, :, :q_len, :]
+            value = value[:, :, :q_len, :]
+            attn_mask, is_causal = None, True
     q_shape = query.shape
     if causal_alignment == "top_left" and len(q_shape) == 4 and q_shape[2] == 1:
         k_shape = key.shape

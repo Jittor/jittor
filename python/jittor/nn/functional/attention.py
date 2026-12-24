@@ -193,6 +193,124 @@ def causal_mask_rewrite(query, key, attn_mask, is_causal):
                            int(query.shape[0]))
 
 
+#: The mask whose padded-tail causal verdict `_exactly_padded_causal` last computed.
+_EXACT_PADDED_CAUSAL = (None, False)
+
+
+def _padded_causal_expr(mask, query_length, source_length, batch):
+    blocks = int(mask.shape[0])
+    expected = _make_on_device(
+        mask,
+        lambda: jt.tril(jt.ones((query_length, query_length), dtype="bool")),
+    )
+    prefix = mask[:, :, :, :query_length].reshape((blocks, query_length, query_length))
+    suffix = mask[:, :, :, query_length:]
+    if blocks == 1:
+        prefix_ok = (prefix.reshape((query_length, query_length)) == expected).all()
+    else:
+        prefix_ok = (prefix == expected.broadcast(prefix.shape)).all()
+    return prefix_ok & jt.logical_not(suffix.any())
+
+
+def _exactly_padded_causal(mask, query_length, source_length, batch=1):
+    """Whether a rectangular [1|B, 1, Lq, Lk] (Lq < Lk) bool mask is [tril(Lq), False]."""
+    if _jittor_dtype_name(mask.dtype) != "bool":
+        return False
+    if len(mask.shape) != 4 or query_length < 2 or source_length <= query_length:
+        return False
+    blocks = int(mask.shape[0])
+    if int(mask.shape[1]) != 1 or blocks not in (1, int(batch)):
+        return False
+    if int(mask.shape[-2]) != query_length or int(mask.shape[-1]) != source_length:
+        return False
+    mask = _skip_clones(mask)
+
+    def _cache_key():
+        base = mask._view_base_id() if mask._is_view() else -1
+        return (base, mask.var_ptr if base < 0 else 0, tuple(mask.shape),
+                mask._storage_offset(), tuple(mask._storage_strides()),
+                mask._saved_storage_version())
+
+    global _EXACT_PADDED_CAUSAL
+    try:
+        key = _cache_key()
+    except (AttributeError, RuntimeError, TypeError):
+        key = None
+    cached_key, cached_verdict = _EXACT_PADDED_CAUSAL
+    if key is not None and cached_key == key:
+        return cached_verdict
+    with jt.no_grad():
+        verdict = bool(_padded_causal_expr(mask, query_length, source_length, batch).item())
+    try:
+        key = _cache_key()
+    except (AttributeError, RuntimeError, TypeError):
+        key = None
+    if key is not None:
+        _EXACT_PADDED_CAUSAL = (key, verdict)
+    return verdict
+
+
+def _exactly_padded_causal_traced(mask, query_length, source_length, batch=1, *, pure_const=False):
+    if _jittor_dtype_name(mask.dtype) != "bool":
+        return False
+    if len(mask.shape) != 4 or query_length < 2 or source_length <= query_length:
+        return False
+    blocks = int(mask.shape[0])
+    if int(mask.shape[1]) != 1 or blocks not in (1, int(batch)):
+        return False
+    if int(mask.shape[-2]) != query_length or int(mask.shape[-1]) != source_length:
+        return False
+    from jittor._runtime.step_capture import guarded_predicate
+    with jt.no_grad():
+        expr = _padded_causal_expr(mask, query_length, source_length, batch)
+    if pure_const:
+        res = expr._step_guarded_predicate(-1)
+        if res is None or len(res[1]) != 0:
+            return False
+        return bool(res[0])
+    verdict = guarded_predicate(expr)
+    return bool(verdict) if verdict is not None else False
+
+
+def padded_causal_mask_rewrite(query, key, attn_mask, is_causal):
+    """Whether a rectangular bool mask is causal on ``[:Lq]`` and all-False on ``[Lq:]``.
+
+    Static KV-cache prefill passes ``K, V`` of shape ``[B, H, max_cache_len, D]``
+    with a ``[1|B, 1, Lq, max_cache_len]`` mask whose ``[:Lq]`` prefix is lower
+    triangular and whose tail ``[Lq:]`` is masked out. Slicing ``K, V`` to ``[:Lq]``
+    and setting ``is_causal=True`` lets prefill use fused BF16/FP16 Flash/cuDNN
+    attention instead of FP32 composite math attention.
+    """
+    if attn_mask is None or is_causal:
+        return False
+    if len(query.shape) != 4 or len(key.shape) != 4:
+        return False
+    q_len, k_len = int(query.shape[-2]), int(key.shape[-2])
+    if q_len < 2 or k_len <= q_len:
+        return False
+    if dispatch_context().backend not in ("cuda", "rocm", "cpu"):
+        return False
+    if jt.core.graph_capture_active():
+        return False
+    from jittor._runtime import graph_replay, step_capture
+    if bool(graph_replay._TRACING[0]):
+        return False
+    batch = int(query.shape[0])
+    if step_capture.tracing():
+        cap = step_capture._ACTIVE
+        if cap is None:
+            return False
+        cache_key = ("padded_causal", attn_mask.var_ptr, q_len, k_len, batch)
+        cached = cap.mask_terms.get(cache_key)
+        if cached is not None:
+            return cached
+        verdict = _exactly_padded_causal_traced(
+            attn_mask, q_len, k_len, batch, pure_const=(cap.scalar_epoch is None))
+        cap.mask_terms[cache_key] = verdict
+        return verdict
+    return _exactly_padded_causal(attn_mask, q_len, k_len, batch)
+
+
 def _product(a, b, trans_a=False, trans_b=False):
     """``a @ b`` reading either operand transposed in place.
 

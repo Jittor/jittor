@@ -54,14 +54,18 @@ struct Forward {
 };
 
 struct VarlenForward {
+    std::mutex plan_mutex;
     std::shared_ptr<fe::graph::Graph> graph;
     std::shared_ptr<fe::graph::Tensor_attributes> q, k, v, o;
     std::shared_ptr<fe::graph::Tensor_attributes> seq_q, seq_kv, ro_q, ro_kv;
+    std::unordered_map<int64_t, void*> bindings;
 };
 
 struct Backward {
+    std::mutex plan_mutex;
     std::shared_ptr<fe::graph::Graph> graph;
     std::shared_ptr<fe::graph::Tensor_attributes> q, k, v, bias, o, dout, stats, dq, dk, dv;
+    std::unordered_map<int64_t, void*> bindings;
 };
 
 std::mutex cache_mutex;
@@ -205,9 +209,18 @@ std::shared_ptr<Backward> backward_graph(cudnnHandle_t handle, int dtype, int64_
         int64_t hk, int64_t sq, int64_t skv, int64_t d, float scale, int causal, int layout,
         int64_t bias_b, int64_t bias_h) {
     Key key{1, dtype, b, h, hk, sq, skv, d, layout * 2 + causal, bits(scale), bias_b, bias_h, handle};
+    struct Recent {
+        Key key{};
+        std::shared_ptr<Backward> plan;
+    };
+    static thread_local Recent recent;
+    if (recent.plan && recent.key == key) return recent.plan;
     std::lock_guard<std::mutex> lock(cache_mutex);
     auto found = backward_cache.find(key);
-    if (found != backward_cache.end()) return found->second;
+    if (found != backward_cache.end()) {
+        recent = {key, found->second};
+        return recent.plan;
+    }
     if (unsupported.count(key)) return nullptr;
     auto entry = std::make_shared<Backward>();
     entry->graph = std::make_shared<fe::graph::Graph>();
@@ -248,7 +261,11 @@ std::shared_ptr<Backward> backward_graph(cudnnHandle_t handle, int dtype, int64_
         unsupported[key] = true;
         return nullptr;
     }
+    for (const auto& tensor : {entry->q, entry->k, entry->v, entry->o, entry->dout,
+                               entry->stats, entry->dq, entry->dk, entry->dv, entry->bias})
+        if (tensor) entry->bindings.emplace(tensor->get_uid(), nullptr);
     backward_cache[key] = entry;
+    recent = {key, entry};
     return entry;
 }
 
@@ -257,9 +274,18 @@ std::shared_ptr<VarlenForward> varlen_forward_graph(cudnnHandle_t handle, int dt
         int64_t b, int64_t h, int64_t hk, int64_t max_sq, int64_t max_skv, int64_t d,
         float scale, int causal) {
     Key key{2, dtype, b, h, hk, max_sq, max_skv, d, causal, bits(scale), 0, 0, handle};
+    struct Recent {
+        Key key{};
+        std::shared_ptr<VarlenForward> plan;
+    };
+    static thread_local Recent recent;
+    if (recent.plan && recent.key == key) return recent.plan;
     std::lock_guard<std::mutex> lock(cache_mutex);
     auto found = varlen_forward_cache.find(key);
-    if (found != varlen_forward_cache.end()) return found->second;
+    if (found != varlen_forward_cache.end()) {
+        recent = {key, found->second};
+        return recent.plan;
+    }
     if (unsupported.count(key)) return nullptr;
     auto entry = std::make_shared<VarlenForward>();
     entry->graph = std::make_shared<fe::graph::Graph>();
@@ -303,19 +329,12 @@ std::shared_ptr<VarlenForward> varlen_forward_graph(cudnnHandle_t handle, int dt
         unsupported[key] = true;
         return nullptr;
     }
+    for (const auto& tensor : {entry->q, entry->k, entry->v, entry->o,
+                               entry->seq_q, entry->seq_kv, entry->ro_q, entry->ro_kv})
+        if (tensor) entry->bindings.emplace(tensor->get_uid(), nullptr);
     varlen_forward_cache[key] = entry;
+    recent = {key, entry};
     return entry;
-}
-
-int run(fe::graph::Graph& graph, cudnnHandle_t handle,
-        std::unordered_map<std::shared_ptr<fe::graph::Tensor_attributes>, void*>& pack,
-        void* workspace) {
-    auto status = graph.execute(handle, pack, workspace);
-    if (!status.is_good()) {
-        last_error = status.get_message();
-        return 1;
-    }
-    return 0;
 }
 
 } // namespace
@@ -469,12 +488,22 @@ int jt_cudnn_sdpa_backward(cudnnHandle_t handle, int dtype, int64_t b, int64_t h
         auto backward = backward_graph(handle, dtype, b, h, hk, sq, skv, d, scale, causal,
                                    layout, bias_b, bias_h);
         if (!backward) return 1;
-        std::unordered_map<std::shared_ptr<fe::graph::Tensor_attributes>, void*> pack = {
-            {backward->q, q}, {backward->k, k}, {backward->v, v}, {backward->o, o},
-            {backward->dout, dout}, {backward->stats, stats},
-            {backward->dq, dq}, {backward->dk, dk}, {backward->dv, dv}};
-        if (bias_b) pack[backward->bias] = bias;
-        return run(*backward->graph, handle, pack, workspace);
+        std::lock_guard<std::mutex> lock(backward->plan_mutex);
+        auto& pack = backward->bindings;
+        pack.at(backward->q->get_uid()) = q;
+        pack.at(backward->k->get_uid()) = k;
+        pack.at(backward->v->get_uid()) = v;
+        pack.at(backward->o->get_uid()) = o;
+        pack.at(backward->dout->get_uid()) = dout;
+        pack.at(backward->stats->get_uid()) = stats;
+        pack.at(backward->dq->get_uid()) = dq;
+        pack.at(backward->dk->get_uid()) = dk;
+        pack.at(backward->dv->get_uid()) = dv;
+        if (bias_b) pack.at(backward->bias->get_uid()) = bias;
+        auto status = backward->graph->execute(handle, pack, workspace);
+        if (status.is_good()) return 0;
+        last_error = status.get_message();
+        return 1;
     } catch (const std::exception& e) {
         last_error = e.what();
         return 1;
@@ -540,11 +569,20 @@ int jt_cudnn_sdpa_varlen_forward(cudnnHandle_t handle, int dtype, int64_t b, int
         auto forward = varlen_forward_graph(handle, dtype, b, h, hk, max_sq, max_skv, d,
                                             scale, causal);
         if (!forward) return 1;
-        std::unordered_map<std::shared_ptr<fe::graph::Tensor_attributes>, void*> pack = {
-            {forward->q, q}, {forward->k, k}, {forward->v, v}, {forward->o, o},
-            {forward->seq_q, seq_q}, {forward->seq_kv, seq_kv},
-            {forward->ro_q, ro_q}, {forward->ro_kv, ro_kv}};
-        return run(*forward->graph, handle, pack, workspace);
+        std::lock_guard<std::mutex> lock(forward->plan_mutex);
+        auto& pack = forward->bindings;
+        pack.at(forward->q->get_uid()) = q;
+        pack.at(forward->k->get_uid()) = k;
+        pack.at(forward->v->get_uid()) = v;
+        pack.at(forward->o->get_uid()) = o;
+        pack.at(forward->seq_q->get_uid()) = seq_q;
+        pack.at(forward->seq_kv->get_uid()) = seq_kv;
+        pack.at(forward->ro_q->get_uid()) = ro_q;
+        pack.at(forward->ro_kv->get_uid()) = ro_kv;
+        auto status = forward->graph->execute(handle, pack, workspace);
+        if (status.is_good()) return 0;
+        last_error = status.get_message();
+        return 1;
     } catch (const std::exception& e) {
         last_error = e.what();
         return 1;

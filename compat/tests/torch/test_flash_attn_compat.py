@@ -132,7 +132,7 @@ class TestPackedEntryDeviceGuard(unittest.TestCase):
         self.assertEqual(accessors, 1)
         entries = source.count("m.def(") - accessors
         guards = source.count("at::cuda::CUDAGuard device_guard{")
-        self.assertEqual(entries, 6, "the generated entry set changed")
+        self.assertEqual(entries, 10, "the generated entry set changed")
         self.assertEqual(
             guards, entries,
             "every generated entry needs its own device guard")

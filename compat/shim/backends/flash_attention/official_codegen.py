@@ -197,9 +197,9 @@ static void jt_fill_params(
     if (window_size_left >= seqlen_k) { window_size_left = -1; }
     if (window_size_right >= seqlen_k) { window_size_right = -1; }
     if (is_causal) { window_size_right = 0; }
+    params.is_causal = window_size_left < 0 && window_size_right == 0;
     if (window_size_left < 0 && window_size_right >= 0) { window_size_left = seqlen_k; }
     if (window_size_left >= 0 && window_size_right < 0) { window_size_right = seqlen_k; }
-    params.is_causal = window_size_left < 0 && window_size_right == 0;
     params.window_size_left = window_size_left;
     params.window_size_right = window_size_right;
     params.is_seqlens_k_cumulative = true;
@@ -242,9 +242,9 @@ static void jt_raw_dense_fwd(
     if (wl >= n) wl = -1;
     if (wr >= n) wr = -1;
     if (causal) wr = 0;
+    p.is_causal = wl < 0 && wr == 0;
     if (wl < 0 && wr >= 0) wl = n;
     if (wl >= 0 && wr < 0) wr = n;
-    p.is_causal = wl < 0 && wr == 0;
     p.window_size_left = wl; p.window_size_right = wr;
     p.is_seqlens_k_cumulative = true;
     p.num_splits = 1;
@@ -289,9 +289,8 @@ jt_fwd(py::handle q_obj,
     auto opts = jt_cuda_options(q.dtype());
     auto out = torch::empty({batch_size, seqlen_q, num_heads, head_size}, opts);
     auto softmax_lse = torch::empty({batch_size, num_heads, seqlen_q}, opts.dtype(torch::kFloat));
-    auto rng_state = torch::empty({2}, opts.dtype(torch::kInt64));
-    void *ptrs[6];
-    ::jtorch::detail::data_ptrs({q, k, v, out, softmax_lse, rng_state}, ptrs);
+    void *ptrs[5];
+    ::jtorch::detail::data_ptrs({q, k, v, out, softmax_lse}, ptrs);
     jt_check_cuda(q, "q");
     jt_check_cuda(k, "k");
     jt_check_cuda(v, "v");
@@ -304,7 +303,7 @@ jt_fwd(py::handle q_obj,
                    q.stride(2), k.stride(2), v.stride(2),
                    out, ptrs[3], nullptr, nullptr, softmax_lse, ptrs[4], softmax_scale,
                    is_causal, window_size_left, window_size_right, false);
-    jt_finish_and_run(params, ptrs[5]);
+    jt_finish_and_run(params, nullptr);
     return out;
 }
 
@@ -353,10 +352,9 @@ jt_varlen_fwd(py::handle q_obj,
     auto opts = jt_cuda_options(q.dtype());
     auto out = torch::empty({total_q, num_heads, head_size}, opts);
     auto softmax_lse = torch::empty({num_heads, total_q}, opts.dtype(torch::kFloat));
-    auto rng_state = torch::empty({2}, opts.dtype(torch::kInt64));
-    void *ptrs[8];
+    void *ptrs[7];
     ::jtorch::detail::data_ptrs({q, k, v, cu_seqlens_q, cu_seqlens_k,
-                                 out, softmax_lse, rng_state}, ptrs);
+                                 out, softmax_lse}, ptrs);
     jt_check_cuda(q, "q");
     jt_check_cuda(k, "k");
     jt_check_cuda(v, "v");
@@ -374,7 +372,7 @@ jt_varlen_fwd(py::handle q_obj,
                    ptrs[4],
                    softmax_lse, ptrs[6], softmax_scale, is_causal,
                    window_size_left, window_size_right, true);
-    jt_finish_and_run(params, ptrs[7]);
+    jt_finish_and_run(params, nullptr);
     return out;
 }
 
@@ -604,6 +602,309 @@ jt_kvpacked_fwd(py::handle q_obj,
     return out;
 }
 
+
+void run_mha_bwd(Flash_bwd_params &params, cudaStream_t stream);
+
+static inline int jt_num_sm(int dev) {
+    int n = 1;
+    cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev);
+    return n > 0 ? n : 1;
+}
+
+static void jt_fill_bwd_params(
+        Flash_bwd_params &params,
+        at::ScalarType dtype,
+        int batch_size,
+        int seqlen_q,
+        int seqlen_k,
+        int seqlen_q_rounded,
+        int seqlen_k_rounded,
+        int num_heads,
+        int num_heads_k,
+        int head_size,
+        int head_size_rounded,
+        void *q_ptr, void *k_ptr, void *v_ptr, void *o_ptr, void *do_ptr,
+        void *dq_ptr, void *dk_ptr, void *dv_ptr,
+        int64_t q_bs, int64_t k_bs, int64_t v_bs, int64_t o_bs, int64_t do_bs,
+        int64_t dq_bs, int64_t dk_bs, int64_t dv_bs,
+        int64_t q_rs, int64_t k_rs, int64_t v_rs, int64_t o_rs, int64_t do_rs,
+        int64_t dq_rs, int64_t dk_rs, int64_t dv_rs,
+        int64_t q_hs, int64_t k_hs, int64_t v_hs, int64_t o_hs, int64_t do_hs,
+        int64_t dq_hs, int64_t dk_hs, int64_t dv_hs,
+        void *cu_seqlens_q, void *cu_seqlens_k,
+        void *dq_accum_ptr,
+        void *softmax_lse_ptr, void *dsoftmax_sum_ptr,
+        float softmax_scale, bool is_causal,
+        int window_size_left, int window_size_right,
+        bool deterministic, bool unpadded_lse, int total_q,
+        int64_t dq_accum_split_stride) {
+    params = {};
+    params.is_bf16 = dtype == torch::kBFloat16;
+    params.q_ptr = q_ptr; params.k_ptr = k_ptr; params.v_ptr = v_ptr; params.o_ptr = o_ptr;
+    params.q_batch_stride = q_bs; params.k_batch_stride = k_bs; params.v_batch_stride = v_bs; params.o_batch_stride = o_bs;
+    params.q_row_stride = q_rs; params.k_row_stride = k_rs; params.v_row_stride = v_rs; params.o_row_stride = o_rs;
+    params.q_head_stride = q_hs; params.k_head_stride = k_hs; params.v_head_stride = v_hs; params.o_head_stride = o_hs;
+    params.do_ptr = do_ptr;
+    params.do_batch_stride = do_bs; params.do_row_stride = do_rs; params.do_head_stride = do_hs;
+    params.dq_ptr = dq_ptr; params.dk_ptr = dk_ptr; params.dv_ptr = dv_ptr;
+    params.dq_batch_stride = dq_bs; params.dk_batch_stride = dk_bs; params.dv_batch_stride = dv_bs;
+    params.dq_row_stride = dq_rs; params.dk_row_stride = dk_rs; params.dv_row_stride = dv_rs;
+    params.dq_head_stride = dq_hs; params.dk_head_stride = dk_hs; params.dv_head_stride = dv_hs;
+    params.dq_accum_ptr = dq_accum_ptr;
+    params.dk_accum_ptr = nullptr;
+    params.dv_accum_ptr = nullptr;
+    params.dq_accum_split_stride = dq_accum_split_stride;
+    params.p_ptr = nullptr;
+    params.softmax_lse_ptr = softmax_lse_ptr;
+    params.dsoftmax_sum = dsoftmax_sum_ptr;
+    params.b = batch_size;
+    params.h = num_heads;
+    params.h_k = num_heads_k;
+    params.h_h_k_ratio = num_heads / num_heads_k;
+    params.seqlen_q = seqlen_q;
+    params.seqlen_k = seqlen_k;
+    params.seqlen_q_rounded = seqlen_q_rounded;
+    params.seqlen_k_rounded = seqlen_k_rounded;
+    params.d = head_size;
+    params.d_rounded = head_size_rounded;
+    params.cu_seqlens_q = static_cast<int *>(cu_seqlens_q);
+    params.cu_seqlens_k = static_cast<int *>(cu_seqlens_k);
+    params.scale_softmax = softmax_scale;
+    params.scale_softmax_log2 = softmax_scale * M_LOG2E;
+    params.p_dropout = 1.f;
+    params.p_dropout_in_uint8_t = 255;
+    params.rp_dropout = 1.f;
+    params.scale_softmax_rp_dropout = softmax_scale;
+    if (window_size_left >= seqlen_k) { window_size_left = -1; }
+    if (window_size_right >= seqlen_k) { window_size_right = -1; }
+    if (is_causal) { window_size_right = 0; }
+    params.is_causal = window_size_left < 0 && window_size_right == 0;
+    if (window_size_left < 0 && window_size_right >= 0) { window_size_left = seqlen_k; }
+    if (window_size_left >= 0 && window_size_right < 0) { window_size_right = seqlen_k; }
+    params.window_size_left = window_size_left;
+    params.window_size_right = window_size_right;
+    params.is_seqlens_k_cumulative = true;
+    params.unpadded_lse = unpadded_lse;
+    params.total_q = unpadded_lse ? total_q : 0;
+    params.deterministic = deterministic;
+    params.rng_state = nullptr;
+}
+
+std::vector<at::Tensor>
+jt_fwd_train(py::handle q_obj, py::handle k_obj, py::handle v_obj,
+             float softmax_scale, bool is_causal,
+             int window_size_left, int window_size_right) {
+    auto q = jt_readonly_tensor(q_obj, "q");
+    auto k = jt_readonly_tensor(k_obj, "k");
+    auto v = jt_readonly_tensor(v_obj, "v");
+    at::cuda::CUDAGuard device_guard{q.device()};
+    const int batch_size = q.size(0);
+    const int seqlen_q = q.size(1);
+    const int seqlen_k = k.size(1);
+    const int num_heads = q.size(2);
+    const int num_heads_k = k.size(2);
+    const int head_size = q.size(3);
+    auto opts = jt_cuda_options(q.dtype());
+    auto out = torch::empty({batch_size, seqlen_q, num_heads, head_size}, opts);
+    auto softmax_lse = torch::empty({batch_size, num_heads, seqlen_q}, opts.dtype(torch::kFloat));
+    void *ptrs[5];
+    ::jtorch::detail::data_ptrs({q, k, v, out, softmax_lse}, ptrs);
+    Flash_fwd_params params;
+    jt_fill_params(params, q.dtype(), batch_size, seqlen_q, seqlen_k,
+                   num_heads, num_heads_k, head_size,
+                   ptrs[0], ptrs[1], ptrs[2],
+                   q.stride(0), k.stride(0), v.stride(0),
+                   q.stride(1), k.stride(1), v.stride(1),
+                   q.stride(2), k.stride(2), v.stride(2),
+                   out, ptrs[3], nullptr, nullptr, softmax_lse, ptrs[4], softmax_scale,
+                   is_causal, window_size_left, window_size_right, false);
+    jt_finish_and_run(params, nullptr);
+    return {out, softmax_lse};
+}
+
+std::vector<at::Tensor>
+jt_varlen_fwd_train(py::handle q_obj, py::handle k_obj, py::handle v_obj,
+                    py::handle cu_seqlens_q_obj, py::handle cu_seqlens_k_obj,
+                    int max_seqlen_q, int max_seqlen_k,
+                    float softmax_scale, bool is_causal,
+                    int window_size_left, int window_size_right) {
+    auto q = jt_readonly_tensor(q_obj, "q");
+    auto k = jt_readonly_tensor(k_obj, "k");
+    auto v = jt_readonly_tensor(v_obj, "v");
+    auto cu_seqlens_q = jt_readonly_tensor(cu_seqlens_q_obj, "cu_seqlens_q");
+    auto cu_seqlens_k = jt_readonly_tensor(cu_seqlens_k_obj, "cu_seqlens_k");
+    at::cuda::CUDAGuard device_guard{q.device()};
+    const int batch_size = cu_seqlens_q.numel() - 1;
+    const int total_q = q.size(0);
+    const int num_heads = q.size(1);
+    const int num_heads_k = k.size(1);
+    const int head_size = q.size(2);
+    auto opts = jt_cuda_options(q.dtype());
+    auto out = torch::empty({total_q, num_heads, head_size}, opts);
+    auto softmax_lse = torch::empty({num_heads, total_q}, opts.dtype(torch::kFloat));
+    void *ptrs[7];
+    ::jtorch::detail::data_ptrs({q, k, v, cu_seqlens_q, cu_seqlens_k, out, softmax_lse}, ptrs);
+    Flash_fwd_params params;
+    jt_fill_params(params, q.dtype(), batch_size, max_seqlen_q, max_seqlen_k,
+                   num_heads, num_heads_k, head_size,
+                   ptrs[0], ptrs[1], ptrs[2],
+                   0, 0, 0,
+                   q.stride(0), k.stride(0), v.stride(0),
+                   q.stride(1), k.stride(1), v.stride(1),
+                   out, ptrs[5], ptrs[3], ptrs[4],
+                   softmax_lse, ptrs[6], softmax_scale, is_causal,
+                   window_size_left, window_size_right, true);
+    jt_finish_and_run(params, nullptr);
+    return {out, softmax_lse};
+}
+
+std::vector<at::Tensor>
+jt_bwd_fast(py::handle dout_obj, py::handle q_obj, py::handle k_obj, py::handle v_obj,
+            py::handle out_obj, py::handle softmax_lse_obj,
+            float softmax_scale, bool is_causal,
+            int window_size_left, int window_size_right, bool deterministic) {
+    auto dout = jt_readonly_tensor(dout_obj, "dout");
+    auto q = jt_readonly_tensor(q_obj, "q");
+    auto k = jt_readonly_tensor(k_obj, "k");
+    auto v = jt_readonly_tensor(v_obj, "v");
+    auto out = jt_readonly_tensor(out_obj, "out");
+    auto softmax_lse = jt_readonly_tensor(softmax_lse_obj, "softmax_lse");
+    at::cuda::CUDAGuard device_guard{q.device()};
+    const int batch_size = q.size(0);
+    const int seqlen_q = q.size(1);
+    const int seqlen_k = k.size(1);
+    const int num_heads = q.size(2);
+    const int num_heads_k = k.size(2);
+    const int head_size = q.size(3);
+    const int head_size_rounded = head_size <= 192 ? jt_round_multiple(head_size, 32) : 256;
+    const int seqlen_q_rounded = jt_round_multiple(seqlen_q, 128);
+    const int seqlen_k_rounded = jt_round_multiple(seqlen_k, 128);
+    auto opts = jt_cuda_options(q.dtype());
+    auto dq = torch::empty({batch_size, seqlen_q, num_heads, head_size}, opts);
+    auto dk = torch::empty({batch_size, seqlen_k, num_heads_k, head_size}, opts);
+    auto dv = torch::empty({batch_size, seqlen_k, num_heads_k, head_size}, opts);
+    auto softmax_d = torch::empty({batch_size, num_heads, seqlen_q_rounded}, opts.dtype(torch::kFloat));
+    auto stream = at::cuda::getCurrentCUDAStream().stream();
+    at::Tensor dq_accum;
+    int64_t dq_accum_split_stride = 0;
+    if (!deterministic) {
+        dq_accum = torch::empty({batch_size, seqlen_q_rounded, num_heads, head_size_rounded}, opts.dtype(torch::kFloat));
+    } else {
+        const int nsplits = (jt_num_sm(q.device().index()) + batch_size * num_heads - 1) / (batch_size * num_heads);
+        dq_accum = torch::empty({nsplits, batch_size, seqlen_q_rounded, num_heads, head_size_rounded}, opts.dtype(torch::kFloat));
+        dq_accum_split_stride = dq_accum.stride(0);
+    }
+    const bool is_gqa = (num_heads_k != num_heads);
+    auto dk_exp = is_gqa ? torch::empty({batch_size, seqlen_k, num_heads, head_size}, opts) : dk;
+    auto dv_exp = is_gqa ? torch::empty({batch_size, seqlen_k, num_heads, head_size}, opts) : dv;
+    void *ptrs[11];
+    ::jtorch::detail::data_ptrs({dout, q, k, v, out, softmax_lse, dq, dk_exp, dv_exp, softmax_d, dq_accum}, ptrs);
+    if (deterministic) {
+        cudaMemsetAsync(ptrs[10], 0, (size_t)dq_accum.numel() * sizeof(float), stream);
+    }
+    Flash_bwd_params params;
+    jt_fill_bwd_params(
+        params, q.dtype(), batch_size, seqlen_q, seqlen_k,
+        seqlen_q_rounded, seqlen_k_rounded, num_heads, num_heads_k, head_size, head_size_rounded,
+        ptrs[1], ptrs[2], ptrs[3], ptrs[4], ptrs[0], ptrs[6], ptrs[7], ptrs[8],
+        q.stride(0), k.stride(0), v.stride(0), out.stride(0), dout.stride(0),
+        dq.stride(0), dk_exp.stride(0), dv_exp.stride(0),
+        q.stride(1), k.stride(1), v.stride(1), out.stride(1), dout.stride(1),
+        dq.stride(1), dk_exp.stride(1), dv_exp.stride(1),
+        q.stride(2), k.stride(2), v.stride(2), out.stride(2), dout.stride(2),
+        dq.stride(2), dk_exp.stride(2), dv_exp.stride(2),
+        nullptr, nullptr, ptrs[10], ptrs[5], ptrs[9],
+        softmax_scale, is_causal, window_size_left, window_size_right,
+        deterministic, false, 0, dq_accum_split_stride);
+    if (seqlen_q > 0) {
+        run_mha_bwd(params, stream);
+    } else {
+        cudaMemsetAsync(ptrs[7], 0, (size_t)dk_exp.numel() * dk_exp.element_size(), stream);
+        cudaMemsetAsync(ptrs[8], 0, (size_t)dv_exp.numel() * dv_exp.element_size(), stream);
+    }
+    if (is_gqa) {
+        at::sum_out(dk, at::reshape(dk_exp, {batch_size, seqlen_k, num_heads_k, num_heads / num_heads_k, head_size}), {3});
+        at::sum_out(dv, at::reshape(dv_exp, {batch_size, seqlen_k, num_heads_k, num_heads / num_heads_k, head_size}), {3});
+    }
+    return {dq, dk, dv};
+}
+
+std::vector<at::Tensor>
+jt_varlen_bwd_fast(py::handle dout_obj, py::handle q_obj, py::handle k_obj, py::handle v_obj,
+                   py::handle out_obj, py::handle softmax_lse_obj,
+                   py::handle cu_seqlens_q_obj, py::handle cu_seqlens_k_obj,
+                   int max_seqlen_q, int max_seqlen_k,
+                   float softmax_scale, bool is_causal,
+                   int window_size_left, int window_size_right, bool deterministic) {
+    auto dout = jt_readonly_tensor(dout_obj, "dout");
+    auto q = jt_readonly_tensor(q_obj, "q");
+    auto k = jt_readonly_tensor(k_obj, "k");
+    auto v = jt_readonly_tensor(v_obj, "v");
+    auto out = jt_readonly_tensor(out_obj, "out");
+    auto softmax_lse = jt_readonly_tensor(softmax_lse_obj, "softmax_lse");
+    auto cu_seqlens_q = jt_readonly_tensor(cu_seqlens_q_obj, "cu_seqlens_q");
+    auto cu_seqlens_k = jt_readonly_tensor(cu_seqlens_k_obj, "cu_seqlens_k");
+    at::cuda::CUDAGuard device_guard{q.device()};
+    const int batch_size = cu_seqlens_q.numel() - 1;
+    const int total_q = q.size(0);
+    const int total_k = k.size(0);
+    const int num_heads = q.size(1);
+    const int num_heads_k = k.size(1);
+    const int head_size = q.size(2);
+    const int head_size_rounded = head_size <= 192 ? jt_round_multiple(head_size, 32) : 256;
+    const int seqlen_q_rounded = jt_round_multiple(max_seqlen_q, 128);
+    const int seqlen_k_rounded = jt_round_multiple(max_seqlen_k, 128);
+    const int total_q_padded_rounded = total_q + batch_size * 128;
+    auto opts = jt_cuda_options(q.dtype());
+    auto dq = torch::empty({total_q, num_heads, head_size}, opts);
+    auto dk = torch::empty({total_k, num_heads_k, head_size}, opts);
+    auto dv = torch::empty({total_k, num_heads_k, head_size}, opts);
+    auto softmax_d = torch::empty({num_heads, total_q_padded_rounded}, opts.dtype(torch::kFloat));
+    auto stream = at::cuda::getCurrentCUDAStream().stream();
+    at::Tensor dq_accum;
+    int64_t dq_accum_split_stride = 0;
+    if (!deterministic) {
+        dq_accum = torch::empty({total_q_padded_rounded, num_heads, head_size_rounded}, opts.dtype(torch::kFloat));
+    } else {
+        const int nsplits = (jt_num_sm(q.device().index()) + batch_size * num_heads - 1) / (batch_size * num_heads);
+        dq_accum = torch::empty({nsplits, total_q_padded_rounded, num_heads, head_size_rounded}, opts.dtype(torch::kFloat));
+        dq_accum_split_stride = dq_accum.stride(0);
+    }
+    const bool is_gqa = (num_heads_k != num_heads);
+    auto dk_exp = is_gqa ? torch::empty({total_k, num_heads, head_size}, opts) : dk;
+    auto dv_exp = is_gqa ? torch::empty({total_k, num_heads, head_size}, opts) : dv;
+    void *ptrs[13];
+    ::jtorch::detail::data_ptrs({dout, q, k, v, out, softmax_lse, cu_seqlens_q, cu_seqlens_k,
+                                 dq, dk_exp, dv_exp, softmax_d, dq_accum}, ptrs);
+    if (deterministic) {
+        cudaMemsetAsync(ptrs[12], 0, (size_t)dq_accum.numel() * sizeof(float), stream);
+    }
+    Flash_bwd_params params;
+    jt_fill_bwd_params(
+        params, q.dtype(), batch_size, max_seqlen_q, max_seqlen_k,
+        seqlen_q_rounded, seqlen_k_rounded, num_heads, num_heads_k, head_size, head_size_rounded,
+        ptrs[1], ptrs[2], ptrs[3], ptrs[4], ptrs[0], ptrs[8], ptrs[9], ptrs[10],
+        0, 0, 0, 0, 0, 0, 0, 0,
+        q.stride(0), k.stride(0), v.stride(0), out.stride(0), dout.stride(0),
+        dq.stride(0), dk_exp.stride(0), dv_exp.stride(0),
+        q.stride(1), k.stride(1), v.stride(1), out.stride(1), dout.stride(1),
+        dq.stride(1), dk_exp.stride(1), dv_exp.stride(1),
+        ptrs[6], ptrs[7], ptrs[12], ptrs[5], ptrs[11],
+        softmax_scale, is_causal, window_size_left, window_size_right,
+        deterministic, true, total_q, dq_accum_split_stride);
+    if (max_seqlen_q > 0) {
+        run_mha_bwd(params, stream);
+    } else {
+        cudaMemsetAsync(ptrs[9], 0, (size_t)dk_exp.numel() * dk_exp.element_size(), stream);
+        cudaMemsetAsync(ptrs[10], 0, (size_t)dv_exp.numel() * dv_exp.element_size(), stream);
+    }
+    if (is_gqa) {
+        at::sum_out(dk, at::reshape(dk_exp, {total_k, num_heads_k, num_heads / num_heads_k, head_size}), {2});
+        at::sum_out(dv, at::reshape(dv_exp, {total_k, num_heads_k, num_heads / num_heads_k, head_size}), {2});
+    }
+    return {dq, dk, dv};
+}
+
 } // namespace FLASH_NAMESPACE
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -616,6 +917,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("varlen_kvpacked_fwd", &FLASH_NAMESPACE::jt_varlen_kvpacked_fwd, "Jittor direct varlen kvpacked forward");
     m.def("qkvpacked_fwd", &FLASH_NAMESPACE::jt_qkvpacked_fwd, "Jittor direct qkvpacked forward");
     m.def("kvpacked_fwd", &FLASH_NAMESPACE::jt_kvpacked_fwd, "Jittor direct kvpacked forward");
+    m.def("fwd_train", &FLASH_NAMESPACE::jt_fwd_train, "Jittor direct training forward");
+    m.def("varlen_fwd_train", &FLASH_NAMESPACE::jt_varlen_fwd_train, "Jittor direct varlen training forward");
+    m.def("bwd_fast", &FLASH_NAMESPACE::jt_bwd_fast, "Jittor direct backward");
+    m.def("varlen_bwd_fast", &FLASH_NAMESPACE::jt_varlen_bwd_fast, "Jittor direct varlen backward");
 }
 '''
     try:
