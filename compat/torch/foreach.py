@@ -6,6 +6,8 @@ out-of-place ops and mutating tensors in place (returning ``None``) for ``*_``
 variants.
 """
 import numbers as _numbers
+from functools import wraps as _wraps
+from itertools import repeat as _repeat
 
 import jittor as jt
 from .tensor_state import compatibility_owner
@@ -28,6 +30,317 @@ def _broadcast_other(tensors, other, op_name):
     if isinstance(other, (_numbers.Number, jt.Var)):
         return [other] * len(tensors)
     raise TypeError("%s: unsupported second operand type %s" % (op_name, type(other).__name__))
+
+
+def _plain_scalar(value):
+    return type(value) is float or (type(value) is int and -(1 << 63) <= value < (1 << 63))
+
+
+def _can_stream(torch_mod, items, columns):
+    """Prove that no write can affect a subsequent read, without materializing."""
+    tensor = torch_mod.Tensor
+    if (tensor.__torch_function__ is not torch_mod._C._disabled_torch_function_impl
+            or jt.core._state_capture_active() or jt.core.graph_capture_active()):
+        return False
+    no_grad = jt.flags.no_grad
+    written = set()
+    written_ptrs = set()
+    floats = (torch_mod.float32, torch_mod.float16, torch_mod.bfloat16, torch_mod.float64)
+    # Only a scale/weight can be scalar for ternary operations. Sending
+    # unsupported combinations through the staged path keeps errors atomic.
+    scalar_index = len(columns)
+    for row in zip(items, *columns):
+        dst = row[0]
+        for index, t in enumerate(row):
+            if type(t) is not tensor:
+                if index and index == scalar_index and _plain_scalar(t):
+                    continue
+                return False
+            # Unlike _saved_storage_version(), this also declines unfinished
+            # tensors, ForeignAllocator (including DLPack) and exposed storage.
+            # The second field is shared even by distinct detached holders.
+            version = t._step_guarded_storage_version()
+            if not version or version[1] in written or t._is_view():
+                return False
+            # Replacing .data can give two independent tokens the same
+            # allocation. Check only resolved layouts (see guard above).
+            ptr = t._mem_ptr_now
+            if not ptr or ptr in written_ptrs or t._storage_offset():
+                return False
+            state = t.__dict__
+            if state and (len(state) != 1 or "_jittor_torch_ext_mutable" not in state):
+                return False
+            if not no_grad and not t.is_stop_grad():
+                return False
+            if not index:
+                token = version[1]
+                dst_ptr = ptr
+                dtype = dst.dtype
+                if dtype not in floats or not dst._storage_is_contiguous():
+                    return False
+            elif (t.dtype != dtype or t.shape != dst.shape
+                  or t.placement_backend != dst.placement_backend or t.device_id != dst.device_id):
+                return False
+        # Same-index self use is safe. Check repetitions and later readers
+        # against all earlier writes, including a broadcast tensor operand.
+        written.add(token)
+        written_ptrs.add(dst_ptr)
+    return True
+
+
+_STREAMABLE = frozenset(("add", "sub", "mul", "div", "neg", "abs", "addcmul", "lerp"))
+
+
+def _staged_results(torch_mod, name, items, columns, alpha):
+    # Select the operation once per list. In particular, a staged operation
+    # must not flush each lazy result separately.
+    if not columns:
+        return [_apply_unary_op(torch_mod, name, t) for t in items]
+    if name == "pow":
+        # For plain tensors, scalar ** uses the same Torch _tensor_pow
+        # (including square/cube rules) without entering a frontend per row.
+        tensor = torch_mod.Tensor
+        power = torch_mod.pow
+        return [x ** y if type(x) is tensor and _plain_scalar(y) else power(x, y)
+                for x, y in zip(items, columns[0])]
+    if name in ("maximum", "minimum"):
+        return list(map(getattr(torch_mod, name), items, columns[0]))
+    if name in ("clamp_min", "clamp_max"):
+        clamp = torch_mod.clamp
+        if name == "clamp_min":
+            return [clamp(x, min=y) for x, y in zip(items, columns[0])]
+        return [clamp(x, max=y) for x, y in zip(items, columns[0])]
+    if name == "add" and _plain_scalar(alpha):
+        if alpha == 1:
+            return [a + b for a, b in zip(items, columns[0])]
+        return [a + b * alpha for a, b in zip(items, columns[0])]
+    if name == "addcdiv":
+        return [a + v * (b / c) for a, b, c, v in zip(items, *columns)]
+    if name == "addcmul":
+        return [a + v * (b * c) for a, b, c, v in zip(items, *columns)]
+    if name == "lerp":
+        return list(map(torch_mod.lerp, items, *columns))
+    return [_apply_binary_op(torch_mod, name, a, b, alpha=alpha)
+            for a, b in zip(items, columns[0])]
+
+
+def _try_staged_extrema(torch_mod, name, items, others):
+    """Stage already-validated CUDA results without checking shapes twice."""
+    from .amp import _autocast_state
+    from .native_api import _EAGER_BINARY_OP_IDS
+
+    tensor = torch_mod.Tensor
+    if (not jt.compiler.has_cuda or jt.flags.amp_reg or _autocast_state.order
+            or tensor.__torch_function__ is not torch_mod._C._disabled_torch_function_impl):
+        return False
+
+    # The CUDA delegates admit only ready contiguous FP32 inputs. Binary
+    # inputs must have equal shapes and devices. All reads complete before
+    # the first write, including those through independent foreign imports.
+    if set(map(type, items)) != {tensor} or any(map(tensor._is_view, items)):
+        return False
+    if name in ("clamp_min", "clamp_max"):
+        if not all(_plain_scalar(v) and v == v for v in others):
+            return False
+        # Unary clamp opcode (27): flag 1 selects the lower bound and 2 the upper bound.
+        flag = 1 if name == "clamp_min" else 2
+        results = list(map(jt.core._cuda_eager_unary, items, _repeat(27),
+                           others, others, _repeat(flag)))
+    else:
+        if set(map(type, others)) != {tensor}:
+            return False
+        op = _EAGER_BINARY_OP_IDS[name]
+        results = list(map(jt.core._cuda_eager_binary, items, others, _repeat(op)))
+    if any(result is None for result in results):
+        return False
+    for dst, result in zip(items, results):
+        dst.copy_(result)
+    return True
+
+
+def _backward_inputs(name, items, columns):
+    """Save only values a derivative can read after the writes."""
+    if name in ("add", "sub", "neg", "floor", "ceil", "round", "trunc", "frac", "sign"):
+        return items, columns
+    groups = (items, *columns)
+    if not any(isinstance(t, jt.Var) and t.requires_grad for group in groups for t in group):
+        return items, columns
+
+    tokens = set()
+    pointers = set()
+    for t in items:
+        if isinstance(t, jt.Var):
+            tokens.add(t._saved_storage_version()[1])
+            if t._mem_ptr_now:
+                pointers.add(t._mem_ptr_now)
+                if t.is_finished and t._storage_offset():
+                    pointers.add(t._mem_ptr_now - t._storage_offset() * t.element_size())
+
+    saved = {}
+
+    def snapshot(t):
+        if not isinstance(t, jt.Var):
+            return t
+        key = id(t)
+        if key in saved:
+            return saved[key]
+        version = t._step_guarded_storage_version()
+        # Foreign imports, exposed storage and unresolved layouts have no
+        # reliable token. A .data replacement can also share physical bytes
+        # with another token, including at an offset within that allocation.
+        if (not version or version[1] in tokens or t._mem_ptr_now in pointers
+                or t._mem_ptr_now - t._storage_offset() * t.element_size() in pointers):
+            saved[key] = t.clone()
+            return saved[key]
+        return t
+
+    result = [list(group) for group in groups]
+    for i, row in enumerate(zip(*groups)):
+        grad = [isinstance(t, jt.Var) and t.requires_grad for t in row]
+        if not any(grad):
+            continue
+        if name == "mul":
+            needed = (grad[1], grad[0])
+        elif name == "div":
+            needed = (grad[1], True)
+        elif name in ("addcmul", "addcdiv"):
+            needed = (False, grad[2] or grad[3], grad[1] or grad[3] or
+                      (name == "addcdiv" and grad[2]), grad[1] or grad[2])
+        elif name == "lerp":
+            needed = (grad[2], grad[2], grad[0] or grad[1])
+        else:
+            needed = (True,) * len(row)
+        for group, t, need in zip(result, row, needed):
+            if need:
+                group[i] = snapshot(t)
+    return result[0], result[1:]
+
+
+def _check_operand_types(torch_mod, name, items, columns):
+    if name == "sub":
+        for a, b in zip(items, columns[0]):
+            if ((isinstance(a, jt.Var) and a.dtype is torch_mod.bool) or isinstance(b, bool)
+                    or (isinstance(b, jt.Var) and b.dtype is torch_mod.bool)):
+                raise RuntimeError("Subtraction with bool tensors is not supported")
+    elif name == "addcdiv":
+        for b, c in zip(*columns[:2]):
+            if (isinstance(b, jt.Var) and isinstance(c, jt.Var)
+                    and not b.dtype.is_floating_point and not b.dtype.is_complex
+                    and not c.dtype.is_floating_point and not c.dtype.is_complex):
+                raise RuntimeError("Integer division with addcdiv is not supported")
+
+
+def _staged_inplace(torch_mod, name, items, columns, alpha):
+    tensor = torch_mod.Tensor
+    _check_operand_types(torch_mod, name, items, columns)
+    sources = items
+    if not jt.flags.no_grad:
+        for dst in items:
+            if isinstance(dst, jt.Var):
+                dst._check_inplace_autograd()
+        sources, columns = _backward_inputs(name, items, columns)
+    elif (name in ("maximum", "minimum", "clamp_min", "clamp_max")
+          and _try_staged_extrema(torch_mod, name, items, columns[0])):
+        return
+
+    results = _staged_results(torch_mod, name, sources, columns, alpha)
+    # Validate all writes before the first copy. A completed result already
+    # captured its reads, even for independently imported DLPack slices.
+    # Dispatch has already run. Parameter and Buffer inherit Tensor's
+    # write constraints even though only plain tensors may stream.
+    pending = False
+    for dst, res in zip(items, results):
+        if not isinstance(dst, tensor):
+            if not hasattr(dst, "copy_"):
+                raise TypeError("expected Tensor in destination list")
+            continue
+        if isinstance(res, tensor):
+            if dst.shape != res.shape:
+                raise RuntimeError("in-place result shape does not match destination shape")
+            source_dtype, target_dtype = res.dtype, dst.dtype
+            if source_dtype != target_dtype and not torch_mod.can_cast(source_dtype, target_dtype):
+                raise RuntimeError("result type can't be cast to the destination type")
+            if not dst._is_meta and not dst._storage_is_contiguous():
+                dst._validate_copy_from(res if source_dtype == target_dtype else res.to(target_dtype))
+            pending = pending or not res.is_finished
+    for group in columns:
+        for dst, arg in zip(items, group):
+            if (isinstance(arg, tensor) and isinstance(dst, tensor)
+                    and (arg.placement_backend != dst.placement_backend or arg.device_id != dst.device_id)
+                    and not (dst.placement_backend == 1 and arg.placement_backend == 0 and arg.ndim == 0)
+                    and arg.device != dst.device):
+                raise RuntimeError("foreach operands must be on the same device")
+    if pending and any(isinstance(t, tensor) and (t.is_finished or t._is_view())
+                       and not t._step_guarded_storage_version() and not t._is_meta
+                       for t in items):
+        jt.sync(results, False, False)
+    if pending and jt.flags.no_grad and (name == "addcdiv" or
+            (name in ("add", "sub") and _plain_scalar(alpha) and alpha != 1)):
+        # The whole list of right-hand sides is staged. Use the same ordered
+        # storage write as Tensor.addcdiv_ where possible. copy_ alone would
+        # first materialize each lazy result for the fast CUDA copy.
+        from .installers.tensor.method_api import _copy_detached_storage
+        for dst, res in zip(items, results):
+            if (type(dst) is tensor and type(res) is tensor and dst.placement_backend == 1
+                    and not dst._is_view() and not res.is_finished
+                    and _copy_detached_storage(dst, res)):
+                continue
+            dst.copy_(res)
+        return
+    for dst, res in zip(items, results):
+        dst.copy_(res)
+
+
+def _foreach_inplace(name, items, *columns, alpha=1):
+    torch_mod = compatibility_owner(jt)
+    # A floating alpha is invalid for integral destinations even when
+    # its value is 1.0 and the arithmetic would skip scaling.
+    if name in ("add", "sub") and isinstance(alpha, float):
+        for dst in items:
+            if isinstance(dst, torch_mod.Tensor):
+                dtype = dst.dtype
+                if not dtype.is_floating_point and not dtype.is_complex:
+                    raise RuntimeError("For integral input tensors, alpha must not be a floating point number.")
+    if name in ("add", "sub") and type(alpha) is int and alpha != 1:
+        for rhs in columns[0]:
+            if type(rhs) is int and not -(1 << 63) <= rhs * alpha < (1 << 63):
+                raise OverflowError("scaled scalar is outside the signed 64-bit range")
+    # Let the staged graph order scaled updates. A fused CUDA alpha can
+    # round differently from the product followed by addition/subtraction.
+    if (name not in _STREAMABLE or not _plain_scalar(alpha) or alpha != 1
+            or not _can_stream(torch_mod, items, columns)):
+        return _staged_inplace(torch_mod, name, items, columns, alpha)
+
+    rows = zip(items, *columns)
+    if name == "add":
+        for dst, rhs in rows:
+            dst.add_(rhs)
+    elif name == "sub":
+        for dst, rhs in rows:
+            dst.sub_(rhs)
+    elif name == "mul":
+        for dst, rhs in rows:
+            dst.mul_(rhs)
+    elif name == "div":
+        for dst, rhs in rows:
+            dst.div_(rhs)
+    elif name == "neg":
+        for dst in items:
+            dst.mul_(-1)
+    elif name == "addcmul":
+        for dst, b, c, value in rows:
+            dst.addcmul_(b, c, value=value)
+    elif name == "lerp":
+        for dst, end, weight in rows:
+            dst.lerp_(end, weight)
+    elif name == "abs":
+        # Tensor.abs_ can rebind the holder and leave aliases behind.
+        for dst in items:
+            result = torch_mod.abs(dst)
+            if not result.is_finished:
+                result.sync(False, False)
+            dst.copy_(result)
+            del result
 
 
 def _apply_unary_op(torch_mod, name, tensor):
@@ -110,11 +423,7 @@ def _make_unary_foreach_inplace(name):
 
     def _foreach_unary_(tensors):
         items = _validate_tensor_list(tensors, op_name)
-        torch_mod = compatibility_owner(jt)
-        results = [_apply_unary_op(torch_mod, name, t) for t in items]
-        for dst, res in zip(items, results):
-            dst.copy_(res)
-        return None
+        return _foreach_inplace(name, items)
 
     _foreach_unary_.__name__ = op_name
     _foreach_unary_.__qualname__ = op_name
@@ -160,12 +469,29 @@ def _foreach_add(self, other, *, alpha=1):
 def _foreach_add_(self, other, *, alpha=1):
     items = _validate_tensor_list(self, "_foreach_add_")
     others = _broadcast_other(items, other, "_foreach_add_")
-    torch_mod = compatibility_owner(jt)
-    results = [_apply_binary_op(torch_mod, "add", a, b, alpha=alpha)
-               for a, b in zip(items, others)]
-    for dst, res in zip(items, results):
-        dst.copy_(res)
-    return None
+    # Reciprocal updates must stage both reads. For a pair of plain CUDA
+    # FP32 tensors the two sums are identical, so both copies can consume
+    # the same snapshot. Keep independent expressions for autograd.
+    if (len(items) == 2 and items[0] is others[1] and items[1] is others[0]
+            and _plain_scalar(alpha) and alpha == 1 and jt.flags.no_grad):
+        a, b = items
+        mod = compatibility_owner(jt)
+        if (type(a) is type(b) is mod.Tensor
+                and a.placement_backend == b.placement_backend == 1
+                and a.device_id == b.device_id and a.shape == b.shape
+                and a.dtype is b.dtype is mod.float32
+                and a._storage_is_contiguous() and b._storage_is_contiguous()
+                and not a._is_view() and not b._is_view()
+                and a._step_guarded_storage_version() and b._step_guarded_storage_version()
+                and a._mem_ptr_now != b._mem_ptr_now
+                and not a._storage_offset() and not b._storage_offset()
+                and a.__torch_function__ is b.__torch_function__ is mod._C._disabled_torch_function_impl
+                and not jt.core._state_capture_active() and not jt.core.graph_capture_active()):
+            result = a + b
+            a.copy_(result)
+            b.copy_(result)
+            return None
+    return _foreach_inplace("add", items, others, alpha=alpha)
 
 
 def _foreach_sub(self, other, *, alpha=1):
@@ -179,12 +505,7 @@ def _foreach_sub(self, other, *, alpha=1):
 def _foreach_sub_(self, other, *, alpha=1):
     items = _validate_tensor_list(self, "_foreach_sub_")
     others = _broadcast_other(items, other, "_foreach_sub_")
-    torch_mod = compatibility_owner(jt)
-    results = [_apply_binary_op(torch_mod, "sub", a, b, alpha=alpha)
-               for a, b in zip(items, others)]
-    for dst, res in zip(items, results):
-        dst.copy_(res)
-    return None
+    return _foreach_inplace("sub", items, others, alpha=alpha)
 
 
 def _foreach_pow(self, exponent):
@@ -201,11 +522,7 @@ def _foreach_pow(self, exponent):
 def _foreach_pow_(self, exponent):
     items = _validate_tensor_list(self, "_foreach_pow_")
     exps = _broadcast_other(items, exponent, "_foreach_pow_")
-    torch_mod = compatibility_owner(jt)
-    results = [torch_mod.pow(a, b) for a, b in zip(items, exps)]
-    for dst, res in zip(items, results):
-        dst.copy_(res)
-    return None
+    return _foreach_inplace("pow", items, exps)
 
 
 def _make_binary_foreach(name):
@@ -229,12 +546,7 @@ def _make_binary_foreach_inplace(name):
     def _foreach_bin_(self, other):
         items = _validate_tensor_list(self, op_name)
         others = _broadcast_other(items, other, op_name)
-        torch_mod = compatibility_owner(jt)
-        results = [_apply_binary_op(torch_mod, name, a, b)
-                   for a, b in zip(items, others)]
-        for dst, res in zip(items, results):
-            dst.copy_(res)
-        return None
+        return _foreach_inplace(name, items, others)
 
     _foreach_bin_.__name__ = op_name
     _foreach_bin_.__qualname__ = op_name
@@ -253,11 +565,7 @@ def _foreach_lerp_(self, tensors1, weight):
     items = _validate_tensor_list(self, "_foreach_lerp_")
     t1 = _broadcast_other(items, tensors1, "_foreach_lerp_")
     w = _broadcast_other(items, weight, "_foreach_lerp_")
-    torch_mod = compatibility_owner(jt)
-    results = [torch_mod.lerp(a, b, c) for a, b, c in zip(items, t1, w)]
-    for dst, res in zip(items, results):
-        dst.copy_(res)
-    return None
+    return _foreach_inplace("lerp", items, t1, w)
 
 
 def _foreach_addcmul(self, tensor1, tensor2, value=1):
@@ -273,10 +581,7 @@ def _foreach_addcmul_(self, tensor1, tensor2, value=1):
     t1 = _broadcast_other(items, tensor1, "_foreach_addcmul_")
     t2 = _broadcast_other(items, tensor2, "_foreach_addcmul_")
     vals = _broadcast_other(items, value, "_foreach_addcmul_")
-    results = [a + v * (b * c) for a, b, c, v in zip(items, t1, t2, vals)]
-    for dst, res in zip(items, results):
-        dst.copy_(res)
-    return None
+    return _foreach_inplace("addcmul", items, t1, t2, vals)
 
 
 def _foreach_addcdiv(self, tensor1, tensor2, value=1):
@@ -292,10 +597,7 @@ def _foreach_addcdiv_(self, tensor1, tensor2, value=1):
     t1 = _broadcast_other(items, tensor1, "_foreach_addcdiv_")
     t2 = _broadcast_other(items, tensor2, "_foreach_addcdiv_")
     vals = _broadcast_other(items, value, "_foreach_addcdiv_")
-    results = [a + v * (b / c) for a, b, c, v in zip(items, t1, t2, vals)]
-    for dst, res in zip(items, results):
-        dst.copy_(res)
-    return None
+    return _foreach_inplace("addcdiv", items, t1, t2, vals)
 
 
 def _foreach_norm(self, ord=2, dtype=None):
@@ -354,3 +656,31 @@ for _name in _UNARY_NAMES:
 for _name in _SIMPLE_BINARY_NAMES:
     FOREACH_OPS["_foreach_" + _name] = _make_binary_foreach(_name)
     FOREACH_OPS["_foreach_" + _name + "_"] = _make_binary_foreach_inplace(_name)
+
+
+def _with_torch_function(fn):
+    # Preserve the public callable, argument containers and keyword spelling.
+    # Exact frontend tensors and Python scalars have no custom dispatch.
+    @_wraps(fn)
+    def public(*args, **kwargs):
+        tensor = compatibility_owner(jt).Tensor
+        for arg in ((*args, *kwargs.values()) if kwargs else args):
+            kind = type(arg)
+            if kind is list or kind is tuple:
+                for value in arg:
+                    if type(value) is not tensor and type(value) not in (int, float, bool):
+                        break
+                else:
+                    continue
+            elif kind is tensor or kind in (int, float, bool, type(None)):
+                continue
+            from .wrapper_subclass import dispatch_torch_function
+            handled, result = dispatch_torch_function(public, args, kwargs)
+            if handled:
+                return result
+            break
+        return fn(*args, **kwargs)
+    return public
+
+
+FOREACH_OPS = {name: _with_torch_function(fn) for name, fn in FOREACH_OPS.items()}
