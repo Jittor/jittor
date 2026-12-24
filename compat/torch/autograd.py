@@ -81,53 +81,39 @@ def _saved_tensors(self):
     return saved
 
 
-def _sum_grad_to(grad, shape):
+def _sum_grad_to(grad, shape, *, requires_grad=True, fn_name=None, input_index=None):
     if grad is None or shape is None or not isinstance(grad, jt.Var):
         return grad
-    gshape = grad.shape
-    if list(gshape) == list(shape):
+    gshape = tuple(int(s) for s in grad.shape)
+    tshape = tuple(int(s) for s in shape)
+    if gshape == tshape:
         return grad
-    # Incompatible element counts: the returned grad does not correspond to
-    # this input's true gradient. A custom Function may return a fully-shaped
-    # grad for an input it actually ignores (3DGS's rasterizer returns a
-    # [P,C] grad for the EMPTY placeholder inputs colors_precomp / cov3Ds_precomp
-    # that aren't requires_grad in torch). torch discards grads for such
-    # inputs; emulate by returning a correctly-shaped zero (jittor still tapes
-    # the placeholder Var, so it needs a shape-matching grad, not None).
-    tgt_items = 1
-    for s in shape:
-        tgt_items *= int(s)
-    g_items = 1
-    for s in gshape:
-        g_items *= int(s)
-    if tgt_items == 0 or (tgt_items != g_items and g_items % max(tgt_items, 1) != 0):
-        # The returned grad cannot be reduced to this input's shape by any
-        # broadcast rule, so it is almost certainly a mistake in the
-        # Function's backward. Substituting zeros keeps the 3DGS-style
-        # placeholder case working, but doing it SILENTLY hides a genuinely
-        # wrong backward -- the gradient just becomes zero and the model
-        # quietly stops learning through that input.
-        import warnings as _warnings
-        _warnings.warn(
-            "a custom autograd Function returned a gradient of shape %s "
-            "for an input of shape %s; the element counts (%d vs %d) are "
-            "not broadcast-compatible, so a zero gradient is used for that "
-            "input. Check the backward's return order."
-            % (tuple(gshape), tuple(shape), g_items, tgt_items),
-            RuntimeWarning, stacklevel=3)
-        return jt.zeros([int(s) for s in shape], dtype=grad.dtype)
-    # drop leading dims that the input doesn't have (broadcast prepended them)
-    extra = len(gshape) - len(shape)
-    if extra > 0:
-        grad = grad.sum(dims=tuple(range(extra)))
-        gshape = grad.shape
-    # sum over dims where the input was size-1 but grad is larger (keepdim)
-    reduce_dims = [i for i in range(len(shape))
-                   if int(shape[i]) == 1 and int(gshape[i]) != 1]
-    if reduce_dims:
-        grad = grad.sum(dims=tuple(reduce_dims), keepdims=True)
-    if list(grad.shape) != list(shape):
-        grad = grad.reshape(tuple(int(s) for s in shape))
+
+    # The input must expand to the returned gradient, including its rank.
+    extra = len(gshape) - len(tshape)
+    if extra < 0 or any(t != g and t != 1 for t, g in zip(tshape, gshape[extra:])):
+        if requires_grad:
+            name = f"Function {fn_name}" if fn_name is not None else "Function"
+            index = f" at index {input_index}" if input_index is not None else ""
+            raise RuntimeError(
+                f"{name} returned an invalid gradient{index} - got {list(gshape)} "
+                f"but expected shape compatible with {list(tshape)}")
+        # Torch silently ignores gradients for frozen placeholders (e.g. 3DGS).
+        # Keep the slot shape-correct until the native Function filters it out.
+        from jittor._core.var import device_scope_like
+        with device_scope_like(grad, prefer_reference=True):
+            return jt.zeros(tshape, dtype=grad.dtype).stop_grad()
+
+    # Reduce all leading and broadcast-singleton dimensions in one pass so
+    # intermediate sums do not overflow narrow dtypes (e.g. float16).
+    reduce_dims = tuple(range(extra)) + tuple(
+        extra + i for i, (t, g) in enumerate(zip(tshape, gshape[extra:]))
+        if t == 1 and g != 1)
+    if extra and len(reduce_dims) > extra:
+        grad = grad.sum(dims=reduce_dims, keepdims=True)
+        grad = grad.reshape(tshape)
+    else:
+        grad = grad.sum(dims=reduce_dims, keepdims=(extra == 0))
     return grad
 
 
@@ -296,8 +282,16 @@ def function_grad(self, *grad_outputs):
                 f"(expected {len(shapes)}, got {len(grads)})")
         del grads[len(shapes):]
     # reduce each input-grad to its forward input shape (torch broadcast bwd)
+    needs = getattr(self, "needs_input_grad", None)
+    tensor_index = 0
     for i in range(min(len(grads), len(shapes))):
-        grads[i] = _sum_grad_to(grads[i], shapes[i])
+        if shapes[i] is None:
+            continue
+        requires_grad = needs is None or i >= len(needs) or bool(needs[i])
+        grads[i] = _sum_grad_to(
+            grads[i], shapes[i], requires_grad=requires_grad,
+            fn_name=type(self).__name__, input_index=tensor_index)
+        tensor_index += 1
     return grads[0] if single else tuple(grads)
 
 
