@@ -56,11 +56,14 @@ _EAGER_UNARY_OP_IDS = {
     "neg": 10, "sin": 11, "cos": 12, "tan": 13, "tanh": 14, "sigmoid": 15,
     "relu": 16, "erf": 17, "floor": 18, "ceil": 19, "round": 20, "trunc": 21,
     "sign": 22, "deg2rad": 23, "rad2deg": 24, "lgamma": 25, "digamma": 26,
+    "asin": 41, "arcsin": 41, "acos": 42, "arccos": 42, "atan": 43, "arctan": 43,
+    "sinh": 44, "cosh": 45, "asinh": 46, "arcsinh": 46, "acosh": 47, "arccosh": 47,
+    "atanh": 48, "arctanh": 48, "erfinv": 49,
 }
 
 _EAGER_BINARY_OP_IDS = {
     "pow": 0, "atan2": 1, "arctan2": 1, "maximum": 6, "minimum": 7, "hypot": 8,
-    "logaddexp": 9,
+    "logaddexp": 9, "floor_divide": 10, "fmod": 11,
 }
 
 

@@ -105,6 +105,8 @@ inline bool is_backward_leaf(Var* v) {
              && !v->flag(VarFlags::_requires_grad_disabled));
 }
 
+bool current_grad_retain_graph();
+
 vector<VarPtr> grad(
     Var* loss,
     vector<Var*> targets,

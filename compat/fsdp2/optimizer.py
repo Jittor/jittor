@@ -289,18 +289,21 @@ def optimizer_step(opt, loss=None, retain_graph=False, *, native_kind=None):
         if not pending_flat_writes:
             return
         to_sync = []
-        for _, _, _, new_param, new_value, new_momentum in pending_flat_writes:
+        targets = []
+        for state, local_start, local_len, new_param, new_value, new_momentum in pending_flat_writes:
             to_sync.append(new_param)
             if isinstance(new_value, jt.Var):
                 to_sync.append(new_value)
             if isinstance(new_momentum, jt.Var):
                 to_sync.append(new_momentum)
-        jt.sync(to_sync)
-        for state, local_start, local_len, new_param, _, _ in pending_flat_writes:
             with common._frontend_scope(state), jt.no_grad():
                 target = common._slice_flat(
                     state.true_fsdp_flat_shard, local_start, local_len)
-                target.sync()
+            targets.append(target)
+            to_sync.append(target)
+        jt.sync(to_sync)
+        for (state, _, _, new_param, _, _), target in zip(pending_flat_writes, targets):
+            with common._frontend_scope(state), jt.no_grad():
                 target._copy_into(common._flatten_var(new_param).stop_grad())
             flat_inplace_states.add(id(state))
         pending_flat_writes.clear()
@@ -333,7 +336,97 @@ def optimizer_step(opt, loss=None, retain_graph=False, *, native_kind=None):
         if momentums is not None:
             while len(momentums) < len(pg.get("params", [])):
                 momentums.append(None)
+
+        acl_fused_handled = set()
+        decoupled_pg = (
+            kind == "adamw"
+            or (kind == "adam" and bool(pg.get("decoupled_weight_decay",
+                                               getattr(opt, "decoupled_weight_decay", False))))
+        )
+        if (decoupled_pg and common._is_acl_active()
+                and pg.get("fused", getattr(opt, "fused", None)) is not False):
+            lr_pg, eps_pg, wd_pg, betas_pg = _adam_hparams(opt, pg)
+            if all(isinstance(x, (int, float)) for x in (lr_pg, eps_pg, wd_pg, *betas_pg)):
+                from jittor._runtime.dispatch import select_kernel as _select_kernel
+                b0_pg, b1_pg = betas_pg
+                cand_meta = []
+                cand_active = []
+                for idx_i, p_cand in enumerate(pg.get("params", [])):
+                    st_c, en_c = shard._fsdp_param_entry(p_cand)
+                    if st_c is None:
+                        continue
+                    g_c = grads[idx_i] if idx_i < len(grads) else None
+                    if not isinstance(g_c, jt.Var):
+                        g_c = getattr(p_cand, "_torch_grad", None)
+                    if not isinstance(g_c, jt.Var):
+                        continue
+                    p_s = en_c.shard
+                    if p_s.numel() <= 0 or not p_s._storage_is_contiguous():
+                        continue
+                    v_s = values[idx_i]
+                    if not isinstance(v_s, jt.Var) or list(v_s.shape) != list(p_s.shape):
+                        v_s = jt.zeros_like(p_s).stop_grad()
+                        values[idx_i] = v_s
+                    m_s = momentums[idx_i]
+                    if not isinstance(m_s, jt.Var) or list(m_s.shape) != list(p_s.shape):
+                        m_s = jt.zeros_like(p_s).stop_grad()
+                        momentums[idx_i] = m_s
+                    if p_s.dtype == m_s.dtype == v_s.dtype == g_c.dtype:
+                        cand_meta.append((idx_i, st_c, en_c, g_c))
+                        cand_active.append((p_s, m_s, v_s, g_c, int(param_steps[idx_i])))
+                if cand_active:
+                    fused_fn = _select_kernel("optim.adamw_fused", cand_active)
+                    if fused_fn is not None:
+                        _ACL_FUSED_CHUNK = 64 * 1024 * 1024
+                        ch_start = 0
+                        while ch_start < len(cand_active):
+                            ch_end = ch_start
+                            ch_num = 0
+                            while ch_end < len(cand_active):
+                                n_e = int(cand_active[ch_end][0].numel())
+                                if ch_end > ch_start and ch_num + n_e > _ACL_FUSED_CHUNK:
+                                    break
+                                ch_num += n_e
+                                ch_end += 1
+                            with jt.no_grad():
+                                sub_out = fused_fn(
+                                    cand_active[ch_start:ch_end],
+                                    lr_pg, b0_pg, b1_pg, wd_pg, eps_pg,
+                                )
+                            for (idx_i, st_c, en_c, g_c), (np_v, nm_v, nv_v) in zip(
+                                    cand_meta[ch_start:ch_end], sub_out):
+                                acl_fused_handled.add(idx_i)
+                                param_steps[idx_i] = int(param_steps[idx_i]) + 1
+                                new_param = np_v.stop_grad()
+                                new_value = nv_v.stop_grad()
+                                new_momentum = nm_v.stop_grad()
+                                values[idx_i] = new_value
+                                momentums[idx_i] = new_momentum
+                                if getattr(st_c, "true_fsdp_flat", False):
+                                    key = (id(st_c), id(en_c))
+                                    flat_public_grads[key] = g_c
+                                    local_start, local_len = shard._flat_local_overlap(st_c, en_c)
+                                    if (id(st_c) in flat_ready_states and local_len > 0
+                                            and str(new_param.dtype) == str(st_c.true_fsdp_flat_shard.dtype)
+                                            and common._param_numel(new_param) == local_len):
+                                        pending_flat_writes.append(
+                                            (st_c, local_start, local_len, new_param, new_value, new_momentum))
+                                        pending_flat_numel += local_len
+                                    else:
+                                        flat_updates[key] = new_param
+                                else:
+                                    _assign_preserve_trainability(
+                                        en_c.shard, new_param,
+                                        entry_trainable[(id(st_c), id(en_c))])
+                                    object.__setattr__(en_c.shard, "_torch_grad", g_c)
+                                    object.__setattr__(en_c.owner, en_c.attr, en_c.shard)
+                                    en_c.full_param = None
+                            _flush_pending_flat_writes()
+                            ch_start = ch_end
+
         for i, param in enumerate(pg.get("params", [])):
+            if i in acl_fused_handled:
+                continue
             state, entry = shard._fsdp_param_entry(param)
             if state is None:
                 continue

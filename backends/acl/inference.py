@@ -27,8 +27,8 @@ def _require_acl_inference(*values):
             raise TypeError("FrozenLinear expects Jittor tensors")
         # The frontend dtype property would build a Torch dtype only for us
         # to turn it back into a native name on every Linear invocation.
-        if str(_NATIVE_DTYPE.__get__(value)) != "float16":
-            raise TypeError("FrozenLinear supports float16 tensors only")
+        if str(_NATIVE_DTYPE.__get__(value)) not in ("float16", "bfloat16"):
+            raise TypeError("FrozenLinear supports float16 or bfloat16 tensors only")
         tensors.append(value)
     # The inputs are already flat and type-checked. Ask the canonical native
     # placement owner directly instead of walking them and collecting dtypes

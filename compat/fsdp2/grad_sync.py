@@ -89,13 +89,13 @@ def _globally_used_grads(local_used, state=None):
                 raise RuntimeError("FSDP2 unused-gradient synchronization requires all_reduce")
             reduced = reduced.mpi_all_reduce("sum")
         elif shard_group.size() > 1:
-            if (shard_group._get_backend_name() == "nccl"
+            if (shard_group._get_backend_name() in ("nccl", "hccl")
                     and getattr(reduced, "placement_backend", None) == 0):
                 reduced = reduced.cuda(jt.current_device())
             reduced = shard_group._all_reduce(reduced, "sum")
     replicate = getattr(state, "replicate_group", None)
     if replicate is not None and replicate.size() > 1:
-        if (replicate._get_backend_name() == "nccl"
+        if (replicate._get_backend_name() in ("nccl", "hccl")
                 and getattr(reduced, "placement_backend", None) == 0):
             reduced = reduced.cuda(jt.current_device())
         reduced = replicate._all_reduce(reduced, "sum")
@@ -296,6 +296,8 @@ class _OffloadReplay:
                 continue
             state = value._jittor_fsdp2_state
             if state.reshard_after_forward:
+                if common._acl_stage_on_device(state):
+                    continue
                 if grad is not None:
                     grad.migrate_to_cpu()
                 value.migrate_to_cpu()
@@ -358,6 +360,69 @@ def fill_fsdp_optimizer_grads_from_grad_map(optimizers, grad_by_id, *,
                 for param, grad in zip(group["params"], group.get("grads") or ()):
                     if isinstance(grad, jt.Var):
                         accumulating[id(param)] = grad
+    # Pre-compute boolean-only local_used flags across peer-synced states sharing
+    # the same collective groups so we execute ONE all_reduce + ONE .numpy()
+    # instead of 1 per FSDP unit (saves 36 blocking syncs with ZERO extra HBM).
+    batched_globally_used = {}
+    group_buckets = {}
+    for state in states:
+        if not getattr(state, "requires_gradient_sync", True) or not _state_has_peers(state):
+            continue
+        staged_peek = getattr(state, "checkpoint_backward", False)
+        pending_peek = getattr(state, "true_fsdp_pending_full_grads", None)
+        if pending_peek is not None:
+            for opt in optimizers or ():
+                if getattr(opt, "_Optimizer__zero_grad", True):
+                    _clear_pending_full_grads_for_optimizer(state, opt)
+            pending_peek = getattr(state, "true_fsdp_pending_full_grads", None)
+        local_flags = []
+        for idx_e, entry in enumerate(state.true_fsdp_params):
+            if not getattr(entry, "requires_grad", True):
+                local_flags.append(False)
+                continue
+            full = getattr(entry, "full_param", None)
+            pending_fulls = getattr(entry, "pending_full_params", None)
+            full_ids = []
+            if pending_fulls:
+                full_ids = [id(item) for item in pending_fulls if item is not None]
+            if full is not None and id(full) not in full_ids:
+                full_ids.append(id(full))
+            if not full_ids:
+                saved_ids = getattr(entry, "_jittor_fsdp_full_param_ids", None)
+                if saved_ids:
+                    full_ids = list(saved_ids)
+                else:
+                    saved_one = getattr(entry, "_jittor_fsdp_full_param_id", None)
+                    full_ids = [saved_one] if saved_one is not None else []
+            has_local = bool(staged_peek and vars(entry).get("backward_contribution") is not None)
+            if not has_local:
+                has_local = any(grad_by_id.get(fid) is not None for fid in full_ids)
+            if not has_local and pending_peek is not None:
+                has_local = pending_peek[idx_e] is not None
+            local_flags.append(has_local)
+        shard_grp = getattr(state, "shard_group", None)
+        rep_grp = getattr(state, "replicate_group", None)
+        gkey = (
+            int(getattr(state, "true_fsdp_world_size", 1)) > 1,
+            id(shard_grp),
+            id(rep_grp),
+        )
+        group_buckets.setdefault(gkey, []).append((state, local_flags))
+    for _, items in group_buckets.items():
+        if len(items) == 1:
+            st0, fl0 = items[0]
+            batched_globally_used[id(st0)] = _globally_used_grads(fl0, st0)
+        else:
+            flat_flags = []
+            for _, fl in items:
+                flat_flags.extend(fl)
+            reduced_all = _globally_used_grads(flat_flags, items[0][0])
+            pos = 0
+            for st, fl in items:
+                n_fl = len(fl)
+                batched_globally_used[id(st)] = reduced_all[pos:pos + n_fl]
+                pos += n_fl
+
     for state in states:
         staged = getattr(state, "checkpoint_backward", False)
         state.checkpoint_backward = False
@@ -428,7 +493,7 @@ def fill_fsdp_optimizer_grads_from_grad_map(optimizers, grad_by_id, *,
             # skip it rather than reduce zeros over the shards and overwrite the
             # gradients a previous pass left in the state.
             continue
-        globally_used = _globally_used_grads(local_used, state)
+        globally_used = batched_globally_used.get(id(state)) or _globally_used_grads(local_used, state)
         sharded = _sync_sharded_grads_from_full_grads(
             state, full_grads, divide_by_world_size=divide_by_world_size)
         if staged and not state.true_fsdp_flat:
@@ -516,7 +581,7 @@ def _foreach_norm(self, ord=2, dtype=None):
     p = float(ord)
     for group, indices in groups.items():
         values = jt.concat([norms[i].reshape((1,)) for i in indices])
-        if group._get_backend_name() == "nccl":
+        if group._get_backend_name() in ("nccl", "hccl"):
             values = values.cuda(jt.current_device())
         if abs(p) == float("inf"):
             values = group._all_reduce(values, "max" if p > 0 else "min")

@@ -80,7 +80,9 @@ can also be None)::
         alive exactly as long as its backward might run.
         """
         ctx = object.__new__(type(self))
-        ctx.__dict__.update(self.__dict__)
+        d = self.__dict__
+        if d:
+            ctx.__dict__.update(d)
         return ctx
 
     @staticmethod
@@ -127,6 +129,8 @@ can also be None)::
         # Only a keyword argument can be un-taped, so the check is entered
         # only when there are keyword arguments. Every Function in a model --
         # every fused layer_norm, softmax and attention -- runs this line.
+        if flags.no_grad and not kw:
+            return self.execute(*args)
         return self._run_call_impl(args, kw, None)
 
     def _run_call_impl(self, args, kw, post_execute):
@@ -293,9 +297,16 @@ can also be None)::
 
     @classmethod
     def apply(cls, *args, **kw):
-        # Same contract as __call__, which now also accepts **kw (it used to
-        # reject it outright, so `apply` could not actually forward keywords).
+        # `cls()` is already a fresh one-shot instance, so bypass the extra
+        # `_new_call_context()` copy that `__call__` performs for shared instances
+        # when the subclass inherits `Function.__call__` and `_new_call_context`
+        # unmodified (preserving overrides such as `torch.autograd.Function.__call__`).
         func = cls()
+        if (
+            cls.__call__ is Function.__call__
+            and cls._new_call_context is Function._new_call_context
+        ):
+            return func._run_call(*args, **kw)
         return func(*args, **kw)
 
 

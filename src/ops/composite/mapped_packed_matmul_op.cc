@@ -19,8 +19,8 @@ MappedPackedMatmulOp::MappedPackedMatmulOp(Var* a, Var* packed_weight,
     : a(a), b(packed_weight), in_features(in_features), out_features(out_features) {
     USER_CHECK(runtime_flag_no_grad())
         << "mapped_packed_matmul requires no_grad; training is unsupported";
-    USER_CHECK(a->dtype() == ns_float16 && b->dtype() == ns_float16)
-        << "mapped_packed_matmul requires float16 operands, but got activation:"
+    USER_CHECK((a->dtype() == ns_float16 || a->dtype() == ns_bfloat16) && b->dtype() == a->dtype())
+        << "mapped_packed_matmul requires matching float16 or bfloat16 operands, but got activation:"
         << a->dtype() << "packed weight:" << b->dtype();
     USER_CHECK(runtime_use_cuda())
         << "mapped_packed_matmul requires the ACL device backend";

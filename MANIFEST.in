@@ -64,6 +64,7 @@ include backends/acl/include/aclops/upsample_op_acl.h
 include backends/acl/include/aclops/utils.h
 include backends/acl/include/aclops/vector_norm_op_acl.h
 include backends/acl/include/aclops/where_op_acl.h
+include backends/acl/kernels/native/acl_eager_ops.cc
 include backends/acl/kernels/native/adamw_op_acl.cc
 include backends/acl/kernels/native/arg_reduce_op_acl.cc
 include backends/acl/kernels/native/base_op_acl.cc
@@ -133,6 +134,8 @@ include backends/comm/hccl/ops/hccl_broadcast_op.cc
 include backends/comm/hccl/ops/hccl_broadcast_op.h
 include backends/comm/hccl/ops/hccl_reduce_op.cc
 include backends/comm/hccl/ops/hccl_reduce_op.h
+include backends/comm/hccl/ops/hccl_reduce_scatter_op.cc
+include backends/comm/hccl/ops/hccl_reduce_scatter_op.h
 include backends/comm/hccl/src/hccl_mpi_bootstrap.cc
 include backends/comm/hccl/src/hccl_wrapper.cc
 include backends/comm/mpi/inc/mpi_wrapper.h

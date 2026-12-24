@@ -16,6 +16,10 @@ __all__ = [
     "has_acl_fused_infer_attention", "acl_fused_infer_attention",
     "acl_paged_incre_flash_attention", "acl_incre_flash_attention",
     "acl_rotary_position_embedding",
+    "acl_pack_linear_weight", "acl_packed_linear",
+    "acl_pack_int8_weight_nz", "acl_weight_quant_matmul_nz",
+    "acl_gemma_rms_norm",
+    "fused_linear_cross_entropy",
 ]
 
 
@@ -337,3 +341,49 @@ def acl_rotary_position_embedding(*args, **kwargs):
     """Construct an ACL RotaryPositionEmbedding operator instance."""
     from jittor.backends.acl.kernels.ops.rope_op import RotaryPositionEmbeddingACL
     return RotaryPositionEmbeddingACL(*args, **kwargs)
+
+
+def acl_pack_linear_weight(weight):
+    """Pack a 2D BF16/FP16 weight into ACL FRACTAL_NZ layout."""
+    from jittor.backends.acl.inference import pack_linear_weight
+    return pack_linear_weight(weight)
+
+
+def acl_packed_linear(x, packed_weight, in_features, out_features, bias=None):
+    """Run ACL linear GEMM against a FRACTAL_NZ packed weight."""
+    from jittor.backends.acl.inference import packed_linear
+    return packed_linear(x, packed_weight, in_features, out_features, bias=bias)
+
+
+def acl_pack_int8_weight_nz(weight):
+    """Pack a 2D INT8 [out_features, in_features] weight into FRACTAL_NZ."""
+    from jittor.backends.acl.kernels.ops.matmul_op import pack_int8_weight_nz
+    return pack_int8_weight_nz(weight)
+
+
+def acl_weight_quant_matmul_nz(x, packed_weight, antiquant_scale, antiquant_offset=None, out_features=None):
+    """Run ACL W8A16 per-channel GEMM with FRACTAL_NZ INT8 weight."""
+    from jittor.backends.acl.kernels.ops.matmul_op import weight_quant_matmul_nz
+    return weight_quant_matmul_nz(
+        x, packed_weight, antiquant_scale,
+        antiquant_offset=antiquant_offset, out_features=out_features,
+    )
+
+
+def acl_gemma_rms_norm(x, weight, eps=1e-6, residual=None):
+    """Run native ACL GemmaRmsNorm (optionally fused with residual add)."""
+    from jittor.backends.acl.kernels.ops.norms_op import gemma_rms_norm_acl
+    return gemma_rms_norm_acl(x, weight, eps=eps, residual=residual)
+
+
+def fused_linear_cross_entropy(hidden, weight, target, *, bias=None,
+                               ignore_index=-100, reduction="mean",
+                               chunk_size=1024):
+    """Explicit opt-in chunked Linear + Cross-Entropy without full logits materialization."""
+    from jittor.backends.acl.kernels.ops.fused_linear_ce import (
+        fused_linear_cross_entropy as _fused_linear_cross_entropy,
+    )
+    return _fused_linear_cross_entropy(
+        hidden, weight, target, bias=bias, ignore_index=ignore_index,
+        reduction=reduction, chunk_size=chunk_size,
+    )
