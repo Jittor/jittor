@@ -2,6 +2,9 @@
 #include "acl_runtime.h"
 #include "core/executor.h"
 #include "mem/allocator.h"
+#include "runtime/async_exec.h"
+#include "runtime/executor_entry.h"
+#include <mutex>
 
 #include <cstdio>
 #include <limits>
@@ -18,6 +21,15 @@ struct Workspace {
     size_t allocation = 0;
     aclrtStream stream = nullptr;
 };
+
+// Immortal mutex guarding per-device workspace slots, fast_workspace cache,
+// and retired_workspaces across executor launches, explicit releases, GC hooks,
+// and process shutdown. Recursive because allocator->free() probes
+// acl_workspace_address() on the releasing thread.
+std::recursive_mutex& workspace_mutex() {
+    static auto* mu = new std::recursive_mutex();
+    return *mu;
+}
 
 std::map<int, Workspace>*& workspace_state() {
     // The backend explicitly drains these before destroying CANN resources.
@@ -76,14 +88,74 @@ void release_workspace_and_gc(Workspace& workspace) {
         allocator->gc();
 }
 
+thread_local bool g_in_acl_workspace_alloc = false;
+
+struct WorkspaceAllocGuard {
+    bool prev;
+    WorkspaceAllocGuard() : prev(g_in_acl_workspace_alloc) {
+        g_in_acl_workspace_alloc = true;
+    }
+    ~WorkspaceAllocGuard() {
+        g_in_acl_workspace_alloc = prev;
+    }
+};
+
+struct AclDeviceRestoreGuard {
+    int32_t prev_dev = 0;
+    bool valid = false;
+    AclDeviceRestoreGuard() {
+        valid = (aclrtGetDevice(&prev_dev) == ACL_SUCCESS);
+    }
+    ~AclDeviceRestoreGuard() {
+        if (valid)
+            aclrtSetDevice(prev_dev);
+    }
+};
+
+void gc_release_acl_workspaces() {
+    if (g_in_acl_workspace_alloc || on_async_worker()
+            || async_exec_inflight.load(std::memory_order_acquire) != 0
+            || !workspace_state() || !acl_backend_is_alive() || acl_live_graphs() > 0)
+        return;
+    // Exclude concurrent executor/eager launches before synchronizing and
+    // releasing shared per-device workspaces. Using TryExecutorEntryScope when
+    // outside the executor avoids lock-order inversion with allocator retry
+    // paths (e.g. TempAllocator::mutex -> gc_all()) while still permitting
+    // same-thread OOM reclamation inside Executor::run_sync().
+    TryExecutorEntryScope try_exec;
+    if (!inside_executor() && !try_exec.owns)
+        return;
+    std::lock_guard<std::recursive_mutex> ws_lock(workspace_mutex());
+    if (async_exec_inflight.load(std::memory_order_acquire) != 0
+            || !workspace_state() || !acl_backend_is_alive() || acl_live_graphs() > 0)
+        return;
+    AclDeviceRestoreGuard device_guard;
+    for (auto& entry : workspaces()) {
+        if (!entry.second.address)
+            continue;
+        if (aclrtSetDevice(entry.first) != ACL_SUCCESS)
+            continue;
+        release_workspace(entry.second);
+    }
+}
+
+void ensure_workspace_gc_hook() {
+    static std::once_flag registered;
+    std::call_once(registered, []() {
+        register_pinned_gc_hook(&gc_release_acl_workspaces);
+    });
+}
+
 } // namespace
 
 void* acl_workspace_address() {
+    std::lock_guard<std::recursive_mutex> ws_lock(workspace_mutex());
     const int device = acl_runtime_current_device();
     return device < 0 ? nullptr : workspace_for(device).address;
 }
 
 void releaseWorkSpace() {
+    std::lock_guard<std::recursive_mutex> ws_lock(workspace_mutex());
     const int device = acl_runtime_current_device();
     if (device >= 0)
         release_workspace_and_gc(workspace_for(device));
@@ -92,6 +164,9 @@ void releaseWorkSpace() {
 void* mallocWorkSpace(uint64_t size) {
     if (size == 0)
         return nullptr;
+    ensure_workspace_gc_hook();
+    WorkspaceAllocGuard alloc_guard;
+    std::lock_guard<std::recursive_mutex> ws_lock(workspace_mutex());
     if (size > std::numeric_limits<size_t>::max() - 31)
         LOGf << "ACL workspace allocation failed: workspace requested bytes"
              << size << "overflow alignment";
@@ -141,11 +216,13 @@ void* mallocWorkSpace(uint64_t size) {
 }
 
 void acl_workspace_release_retired() {
+    std::lock_guard<std::recursive_mutex> ws_lock(workspace_mutex());
     for (auto& retired : retired_workspaces) release_workspace_and_gc(retired);
     retired_workspaces.clear();
 }
 
 void release_all_acl_workspaces() noexcept {
+    std::lock_guard<std::recursive_mutex> ws_lock(workspace_mutex());
     if (!workspace_state())
         return;
     int32_t previous_device = 0;
@@ -179,5 +256,6 @@ void release_all_acl_workspaces() noexcept {
                          previous_device, static_cast<int>(status));
     }
 }
+
 
 } // namespace jittor

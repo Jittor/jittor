@@ -78,4 +78,15 @@ namespace jittor
         RmsNormGradOpRunner();
     };
 
+    // Native CANN aclnnGemmaRmsNorm: y = rms_norm(x) * (1 + gamma),
+    // with optional 3-input fused residual add (x, residual, gamma) -> (y, x+res, rstd).
+    class GemmaRmsNormOpRunner : public BaseOpRunner
+    {
+    protected:
+        void executeOp(AclOpRegistry::const_iterator &it) override;
+    public:
+        double eps = 1e-6;
+        GemmaRmsNormOpRunner();
+    };
+
 }

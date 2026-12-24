@@ -120,3 +120,16 @@ def acl_float_ok(x, var_type, dtype_name_fn):
     if dt == "bfloat16":
         return supports_bfloat16()
     return dt in ("float32", "float16")
+
+
+_LAZY_OPS = {}
+
+
+def _lazy_op(mod_name, attr_name):
+    import importlib
+    key = (mod_name, attr_name)
+    obj = _LAZY_OPS.get(key)
+    if obj is None:
+        obj = getattr(importlib.import_module(f".ops.{mod_name}", __package__), attr_name)
+        _LAZY_OPS[key] = obj
+    return obj

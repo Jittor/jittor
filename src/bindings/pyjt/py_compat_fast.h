@@ -494,6 +494,11 @@ PyObject* try_cuda_eager_clip_grad_norm(PyObject* grads_obj, double max_norm,
 // @pyjt(_try_acl_eager_clip_grad_norm)
 PyObject* try_acl_eager_clip_grad_norm(PyObject* grads_obj, double max_norm,
     double eps, PyObject* result_type);
+// Inspect a lazy 2-D logits Var for an unmaterialized Linear -> [Cast] -> Reshape
+// producer chain so ACL large-vocab cross-entropy can fuse & chunk without
+// ever allocating the full [N, V] logits/logProb/dlogits tensors.
+// @pyjt(_try_extract_acl_linear_ce_inputs)
+PyObject* try_extract_acl_linear_ce_inputs(PyObject* logits_obj);
 // Direct eager CUDA contiguous tensor clone via stream-ordered D2D memcpy.
 // @pyjt(_cuda_eager_clone)
 PyObject* cuda_eager_clone(PyObject* x_obj, PyObject* result_type);

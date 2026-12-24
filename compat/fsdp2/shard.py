@@ -465,7 +465,7 @@ def _execute_with_true_fsdp(module, orig_execute, *args, **kwargs):
                 for entry in entries:
                     value = getattr(entry.owner, entry.attr)
                     if value.requires_grad and value.placement_backend > 0:
-                        value.register_hook(_evict_replay_gradient)
+                        value.register_hook(lambda g, _s=state: _evict_replay_gradient(g, _s))
             return orig_execute(*args, **kwargs)
     return _storage._execute_with_true_fsdp(
         module, orig_execute, *args, api=sys.modules[__name__], **kwargs
@@ -527,19 +527,35 @@ class _CheckpointGather(jt.Function):
 
     def grad(self, *grads):
         # Autograd may visit independent branches in different orders on
-        # different ranks. Stage local contributions here and perform NCCL
-        # in the optimizer's deterministic state order once replay finishes.
+        # different ranks. Stage local contributions here and perform
+        # reduce-scatter in the optimizer's deterministic state order once
+        # replay finishes. On Ascend ACL (64 GiB HBM), avoid 396 synchronous
+        # per-parameter D2H copies and stage detached gradients on device with
+        # one non-blocking flush per FSDP unit unless CPU staging is requested.
+        stage_on_device = _acl_stage_on_device(self.state)
+        to_flush = []
         for entry, grad in zip(self.state.true_fsdp_params, grads):
             if grad is None or not entry.requires_grad:
                 continue
-            contribution = grad.detach().cpu()
+            contribution = grad.detach() if stage_on_device else grad.detach().cpu()
             previous = getattr(entry, "backward_contribution", None)
             if previous is not None:
                 contribution = previous + contribution
-            contribution.sync()
+            if stage_on_device:
+                to_flush.append(contribution)
+            else:
+                contribution.sync()
             entry.backward_contribution = contribution
+        if to_flush:
+            jt.sync(to_flush, False, False)
         return (None,) * len(grads)
 
 
-def _evict_replay_gradient(gradient):
+def _acl_stage_on_device(state=None):
+    return common._acl_stage_on_device(state)
+
+
+def _evict_replay_gradient(gradient, state=None):
+    if _acl_stage_on_device(state):
+        return
     gradient.migrate_to_cpu()

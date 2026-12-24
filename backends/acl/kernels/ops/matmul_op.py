@@ -137,3 +137,66 @@ class PackedMatmulACL:
 
 
 __all__ = ["LinearBiasACL", "MatmulACL", "PackedMatmulACL", "align_operands", "mapped_matmul"]
+
+
+_WQ_NZ_SYM_SRC = """
+    // aclop
+    WeightQuantMatMulNzOpRunner op;
+    op.add(in0, true);
+    op.add(in1, true);
+    op.add(in2, true);
+    op.add(out0, false);
+    op.antiquant_group_size = 0;
+    op.jt_name = "acl_weight_quant_matmul_nz_sym";
+    op.run();
+"""
+
+_WQ_NZ_ASYM_SRC = """
+    // aclop
+    WeightQuantMatMulNzOpRunner op;
+    op.add(in0, true);
+    op.add(in1, true);
+    op.add(in2, true);
+    op.add(in3, true);
+    op.add(out0, false);
+    op.antiquant_group_size = 0;
+    op.jt_name = "acl_weight_quant_matmul_nz_asym";
+    op.run();
+"""
+
+
+def pack_int8_weight_nz(weight):
+    """Pack a 2D INT8 ``[out_features, in_features]`` weight to FRACTAL_NZ ``[ceil(K/32), ceil(N/16), 16, 32]``."""
+    if weight.ndim != 2 or str(weight.dtype).removeprefix("torch.") != "int8":
+        raise ValueError("pack_int8_weight_nz expects a 2D int8 tensor [N, K]")
+    out_features, in_features = map(int, weight.shape)
+    n_blocks = (out_features + 15) // 16
+    k_blocks = (in_features + 31) // 32
+    snapshot = jt.Var.copy(weight).stop_grad()
+    pad_n = n_blocks * 16 - out_features
+    pad_k = k_blocks * 32 - in_features
+    if pad_n or pad_k:
+        snapshot = jt.nn.pad(snapshot, (0, pad_k, 0, pad_n), value=0)
+    blocked = snapshot.reshape((n_blocks, 16, k_blocks, 32))
+    packed = jt.core.ops.transpose(blocked, (2, 0, 1, 3)).contiguous().stop_grad()
+    packed.sync(True)
+    return packed
+
+
+def weight_quant_matmul_nz(x, packed_weight, antiquant_scale, antiquant_offset=None, out_features=None):
+    """Run ACL W8A16 per-channel GEMM with FRACTAL_NZ INT8 weight (ACLGraph-capturable)."""
+    if not x._storage_is_contiguous():
+        x = x.contiguous()
+    if out_features is None:
+        out_features = int(antiquant_scale.shape[-1])
+    out_shape = list(x.shape[:-1]) + [int(out_features)]
+    inputs = [x, packed_weight, antiquant_scale] if antiquant_offset is None else [x, packed_weight, antiquant_scale, antiquant_offset]
+    src = _WQ_NZ_SYM_SRC if antiquant_offset is None else _WQ_NZ_ASYM_SRC
+    return jt.code(
+        out_shape,
+        x.dtype,
+        inputs,
+        cuda_header='#include "aclops/aclops.h"\n',
+        cuda_src=src,
+        backend="acl",
+    )

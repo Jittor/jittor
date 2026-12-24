@@ -24,7 +24,7 @@ _GRAD_SRC = """
             CrossEntropyLossBackwardOpRunner op;
             op.add(dout, true);
             op.add(pout1, true);
-            op.add(in1, true);
+            op.add(pin1, true);
             op.add(out0, false);
             op.jt_name = "cross_entropy_loss_backward";
             op.run();
@@ -46,6 +46,11 @@ def _cross_entropy_program():
             multi_grad_output=0,
             multi_grad_input_count=1,
             multi_grad_src=_GRAD_SRC,
+            extra_data={
+                "multi_grad_read_inputs_mask": 2,
+                "multi_grad_read_outputs_mask": 2,
+                "multi_grad_inplace_out0_from_pout": 1,
+            },
         )
     return _PROGRAM
 

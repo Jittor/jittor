@@ -219,6 +219,10 @@ def cumsum(x, dim=None):
     jt = _JT_SCAN
     dim = _cumsum_dim(dim, x.ndim)
     if isinstance(x, jt.Var) and x.ndim > 0 and x.numel() > 0:
+        if _CUDA_EAGER_SCAN is not None and (jt.flags.no_grad or x.is_stop_grad()):
+            res = _CUDA_EAGER_SCAN(x, int(dim), False)
+            if res is not None:
+                return res
         res = _BACKEND_SCAN(x, int(dim), False)
         if res is not None:
             return res

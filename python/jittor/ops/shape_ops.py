@@ -586,16 +586,6 @@ def diagonal(input, offset=0, dim1=0, dim2=1):
         diag_size = max(min(x.shape[dim1], x.shape[dim2] - offset), 0)
     else:
         diag_size = max(min(x.shape[dim1] + offset, x.shape[dim2]), 0)
-    is_registered = getattr(try_dispatch, "_is_registered", None)
-    if (isinstance(x, Var) and x.ndim == 2 and diag_size > 0
-            and (is_registered is None or is_registered("tensor.diag"))):
-        from .._runtime.dispatch import dispatch_context
-        if dispatch_context(x).backend == "acl":
-            mat = x if dim1 == 0 else x.transpose(1, 0)
-            diag_res = try_dispatch("tensor.diag", mat, int(offset))
-            if diag_res is not None:
-                return diag_res
-
     sizes = []
     indices = []
     lsizes = 0
@@ -617,6 +607,30 @@ def diagonal(input, offset=0, dim1=0, dim2=1):
             sizes.append(s)
             lsizes += 1
     out_shape = tuple(sizes + [diag_size])
+    is_registered = getattr(try_dispatch, "_is_registered", None)
+    if isinstance(x, Var) and (is_registered is None or is_registered("tensor.diag")):
+        from .._runtime.dispatch import dispatch_context
+        if dispatch_context(x).backend == "acl":
+            if diag_size == 0:
+                return x.reshape((-1,))[:0].reshape(out_shape)
+            if x.ndim == 2:
+                mat = x if dim1 == 0 else x.transpose(1, 0)
+                diag_res = try_dispatch("tensor.diag", mat, int(offset))
+                if diag_res is not None:
+                    return diag_res
+                return diag(mat, offset)
+            perm = [i for i in range(x.ndim) if i != dim1 and i != dim2] + [dim1, dim2]
+            x_p = x.permute(perm)
+            h = int(x_p.shape[-2])
+            w = int(x_p.shape[-1])
+            r0 = 0 if offset >= 0 else -offset
+            c0 = offset if offset >= 0 else 0
+            import jittor as _jt
+            k = _jt.arange(diag_size).cast("int64")
+            flat_idx = (k + r0) * w + (k + c0)
+            x_flat = x_p.reshape((-1, h * w))
+            gathered = x_flat.index_select(1, flat_idx)
+            return gathered.reshape(out_shape)
     return x.reindex(out_shape, indices)
 
 

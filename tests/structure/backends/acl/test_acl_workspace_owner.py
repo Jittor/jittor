@@ -44,6 +44,7 @@ namespace jittor {
 aclrtStream acl_current_stream();
 int acl_runtime_current_device();
 int acl_live_graphs();
+bool acl_backend_is_alive();
 }
 ''',
         "mem/allocator.h": r'''
@@ -59,6 +60,28 @@ struct Allocator {
     virtual ~Allocator() = default;
 };
 Allocator* get_allocator(int, bool);
+void register_pinned_gc_hook(void (*hook)());
+}
+''',
+        "runtime/async_exec.h": r'''
+#pragma once
+#include <atomic>
+namespace jittor {
+extern std::atomic<int> async_exec_inflight;
+bool on_async_worker();
+}
+''',
+        "runtime/executor_entry.h": r'''
+#pragma once
+namespace jittor {
+bool inside_executor();
+struct TryExecutorEntryScope {
+    bool owns;
+    TryExecutorEntryScope();
+    ~TryExecutorEntryScope();
+    TryExecutorEntryScope(const TryExecutorEntryScope&) = delete;
+    TryExecutorEntryScope& operator=(const TryExecutorEntryScope&) = delete;
+};
 }
 ''',
         "core/executor.h": r'''
@@ -79,6 +102,8 @@ Executor& runtime_executor();
 #include "acl_workspace.h"
 #include "acl_runtime.h"
 #include "core/executor.h"
+#include "runtime/async_exec.h"
+#include "runtime/executor_entry.h"
 #include <cassert>
 #include <cstdlib>
 #include <functional>
@@ -139,6 +164,28 @@ aclrtStream acl_current_stream() {
 int acl_runtime_current_device() { return current; }
 int live_graphs = 0;
 int acl_live_graphs() { return live_graphs; }
+bool acl_backend_is_alive() { return true; }
+std::atomic<int> async_exec_inflight{0};
+bool on_async_worker() { return false; }
+bool executor_busy_other_thread = false;
+bool inside_exec_flag = false;
+int active_try_entries = 0;
+bool inside_executor() { return inside_exec_flag; }
+TryExecutorEntryScope::TryExecutorEntryScope()
+    : owns(!inside_exec_flag && !executor_busy_other_thread) {
+    if (owns) {
+        inside_exec_flag = true;
+        ++active_try_entries;
+    }
+}
+TryExecutorEntryScope::~TryExecutorEntryScope() {
+    if (owns) {
+        --active_try_entries;
+        inside_exec_flag = false;
+    }
+}
+void (*registered_gc_hook)() = nullptr;
+void register_pinned_gc_hook(void (*hook)()) { registered_gc_hook = hook; }
 }
 void expect_error(const std::function<void()>& call, const std::string& message) {
     bool caught = false;
@@ -211,6 +258,40 @@ int main() {
     release_all_acl_workspaces();
     assert(current == 1 && first.blocks.empty() && second.blocks.empty());
     release_all_acl_workspaces();
+    // Verify GC hook registration, live_graphs guard, and RAII device restore on sync failure.
+    assert(registered_gc_hook != nullptr);
+    current = 0;
+    mallocWorkSpace(80);
+    assert(first.blocks.size() == 1);
+    live_graphs = 1;
+    registered_gc_hook();
+    assert(first.blocks.size() == 1);
+    live_graphs = 0;
+    current = 1;
+    sync_failure = 0;
+    expect_error([] { registered_gc_hook(); }, "synchronization failed");
+    assert(current == 1);
+    sync_failure = -1;
+    registered_gc_hook();
+    assert(current == 1 && first.blocks.empty());
+    assert(active_try_entries == 0 && !inside_exec_flag);
+    // Verify GC hook excludes races with concurrent executor launches or async batches.
+    current = 0;
+    mallocWorkSpace(80);
+    assert(first.blocks.size() == 1);
+    executor_busy_other_thread = true;
+    registered_gc_hook();
+    assert(first.blocks.size() == 1);
+    executor_busy_other_thread = false;
+    async_exec_inflight.store(1);
+    registered_gc_hook();
+    assert(first.blocks.size() == 1);
+    async_exec_inflight.store(0);
+    // Same-thread executor OOM reclamation still succeeds without self-deadlock.
+    inside_exec_flag = true;
+    registered_gc_hook();
+    assert(first.blocks.empty());
+    inside_exec_flag = false;
 }
 ''', encoding="utf-8")
     executable = tmp_path / "probe"

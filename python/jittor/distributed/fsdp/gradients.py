@@ -59,7 +59,14 @@ def _sync_sharded_grads_from_full_grads(state, full_grads, *, divide_by_world_si
         return [None] * len(full_grads)
     # Checkpoint replay stages contributions on the host independently of
     # shard placement. Restore this unit only, before its NCCL collectives.
-    if getattr(getattr(state, "mesh", None), "device_type", None) == "cuda":
+    _shard_grp = getattr(state, "shard_group", None)
+    _mesh_dev = getattr(getattr(state, "mesh", None), "device_type", None)
+    _needs_accel = (
+        _mesh_dev in ("cuda", "npu", "acl")
+        or (_shard_grp is not None and _shard_grp._get_backend_name() in ("nccl", "hccl"))
+        or (replicate is not None and replicate._get_backend_name() in ("nccl", "hccl"))
+    )
+    if _needs_accel:
         full_grads = [grad.cuda(jt.current_device())
                       if grad is not None and (offload or grad.placement_backend == 0) else grad
                       for grad in full_grads]

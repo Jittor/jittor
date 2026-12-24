@@ -37,7 +37,7 @@ namespace jittor
         ~AddmmOpRunner() override = default;
     };
 
-    // The right operand is an explicitly packed FP16 weight snapshot. Its
+    // The right operand is an explicitly packed FP16/BF16 weight snapshot. Its
     // physical NZ dimensions are distinct from the logical transposed matrix.
     class PackedMatMulOpRunner : public BaseOpRunner
     {
@@ -48,5 +48,19 @@ namespace jittor
     public:
         PackedMatMulOpRunner();
         ~PackedMatMulOpRunner() override;
+    };
+
+    // W8A16 per-channel (symmetric or asymmetric) GEMM with FRACTAL_NZ INT8 weight.
+    // Inputs: [x, packed_int8_weight, antiquant_scale, (optional) antiquant_offset].
+    class WeightQuantMatMulNzOpRunner : public BaseOpRunner
+    {
+    protected:
+        void setupInputDesc() override;
+        void setupOutputDesc() override;
+        void executeOp(AclOpRegistry::const_iterator &it) override;
+    public:
+        int antiquant_group_size = 0;
+        WeightQuantMatMulNzOpRunner();
+        ~WeightQuantMatMulNzOpRunner() override;
     };
 }

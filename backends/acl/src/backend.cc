@@ -54,9 +54,12 @@ struct StreamRecord { int device; bool subscribed = false; };
 struct EventRecord { int device; bool timing; aclrtStream recorded_on = nullptr; };
 struct MemoryRecord { int device; BackendMemoryKind kind; };
 
+constexpr aclError kAclErrorRepeatInitialize = static_cast<aclError>(100002);
+
 struct AclState {
     std::recursive_mutex mutex;
     bool initialized = false;
+    bool owns_acl_runtime = false;
     bool shutdown = false;
     bool drained = false;
     bool resources_closed = false;
@@ -146,7 +149,16 @@ void initialize_locked() {
     std::lock_guard<std::recursive_mutex> guard(owner.mutex);
     USER_CHECK(!owner.shutdown) << "ACL backend has been shut down";
     if (owner.initialized) { publish_fast_state(true, owner.count); return; }
-    check_acl(aclInit(nullptr), "aclInit");
+    bool owned_init = false;
+    {
+        auto _st = aclInit(nullptr);
+        if (_st == ACL_SUCCESS) {
+            owned_init = true;
+        } else if (_st != kAclErrorRepeatInitialize) {
+            check_acl(_st, "aclInit");
+        }
+    }
+    owner.owns_acl_runtime = owned_init;
     try {
         uint32_t count = 0;
         check_acl(aclrtGetDeviceCount(&count), "aclrtGetDeviceCount");
@@ -167,7 +179,10 @@ void initialize_locked() {
         owner.initialized = true;
         publish_fast_state(true, owner.count);
     } catch (...) {
-        report_acl(aclFinalize(), "aclFinalize after failed initialization");
+        if (owned_init) {
+            report_acl(aclFinalize(), "aclFinalize after failed initialization");
+        }
+        owner.owns_acl_runtime = false;
         throw;
     }
 }
@@ -646,9 +661,11 @@ void finalize_if_unused() noexcept {
     std::lock_guard<std::recursive_mutex> guard(owner.mutex);
     if (!owner.drained || !owner.resources_closed || owner.finalized || !owner.memory.empty()) return;
     owner.finalized = true;
-    for (int device : owner.touched)
-        report_acl(aclrtResetDevice(device), "aclrtResetDevice");
-    report_acl(aclFinalize(), "aclFinalize");
+    if (owner.owns_acl_runtime) {
+        for (int device : owner.touched)
+            report_acl(aclrtResetDevice(device), "aclrtResetDevice");
+        report_acl(aclFinalize(), "aclFinalize");
+    }
 }
 
 namespace {

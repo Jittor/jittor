@@ -421,10 +421,10 @@ Allocator* get_regular_allocator(Device device, bool temp_allocator) {
 }
 
 static void collect_allocators(bool device_only, int device = -1) {
-    run_pinned_gc_hooks();
-    // After the batch on the worker thread, if any (runtime/async_exec.h): it
-    // allocates and frees as it goes.
+    // Wait for any in-flight async worker batch BEFORE pinned GC hooks
+    // release backend scratch/workspaces that the worker may be using.
     async_exec_wait();
+    run_pinned_gc_hooks();
     // Copy under the lock, collect outside it: `gc()` walks and releases memory
     // and must not hold up every other thread's allocations while it does.
     vector<Allocator*> all;
