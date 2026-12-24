@@ -365,3 +365,110 @@ with jt.flag_scope(use_cuda=1), torch.no_grad():
 """
     proc = run_python_child(["-c", code.strip()], env={"JITTOR_TORCH_SHIM": "1"}, timeout=120)
     assert proc.returncode == 0, f"Expected JittorIndexError rc=0, got rc={proc.returncode}\nstderr={proc.stderr[-500:]}"
+
+
+def test_selective_log_softmax_unit_slice_autograd_and_late_hook():
+    """P0-A: unit-leading slice unwrapping preserves autograd.grad(loss, row) and late row hooks."""
+    with jt.flag_scope(use_cuda=1):
+        x = torch.zeros((1, 4, 8192), device="cuda", requires_grad=True)
+        row = x[0]
+        idx = torch.zeros((4, 1), device="cuda", dtype=torch.long)
+        lp = F.log_softmax(row, -1)
+        out = lp.gather(-1, idx)
+        g_row = torch.autograd.grad(out.sum(), row, allow_unused=True)[0]
+        assert g_row is not None
+        assert abs(float(g_row[0, 0].item()) - (1.0 - 1.0 / 8192)) < 1e-4
+
+        x2 = torch.zeros((1, 4, 8192), device="cuda", requires_grad=True)
+        row2 = x2[0]
+        lp2 = F.log_softmax(row2, -1)
+        out2 = lp2.gather(-1, idx)
+        hits = [0]
+        def dbl(g):
+            hits[0] += 1
+            return g * 2.0
+        row2.register_hook(dbl)
+        out2.sum().backward()
+        assert hits[0] == 1
+        assert abs(float(x2.grad[0, 0, 0].item()) - 2.0 * (1.0 - 1.0 / 8192)) < 1e-4
+
+
+@pytest.mark.parametrize("mode", ["contiguous", "view_alias", "noncontig_view", "retained_lp"])
+def test_selective_log_softmax_mutated_index_raises_inplace_error(mode):
+    """P0-B: mutating gather indices (contiguous, views, aliases, retained lp) raises inplace error."""
+    with jt.flag_scope(use_cuda=1):
+        x = torch.zeros((4, 8192), device="cuda", requires_grad=True)
+        if mode == "view_alias":
+            raw = torch.zeros((4, 2), device="cuda", dtype=torch.long)
+            raw.sync()
+            idx = raw[:, :1]
+        elif mode == "noncontig_view":
+            raw = torch.zeros((2, 4), device="cuda", dtype=torch.long)
+            raw.sync()
+            idx = raw[:1, :].transpose(0, 1)
+        else:
+            idx = torch.zeros((4, 1), device="cuda", dtype=torch.long)
+            idx.sync()
+        lp = F.log_softmax(x, -1)
+        if mode == "retained_lp":
+            lp.retain_grad()
+        out = lp.gather(-1, idx)
+        out.sync()
+        if mode in ("view_alias", "noncontig_view"):
+            raw.fill_(2)
+        else:
+            idx.fill_(2)
+        with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+            out.sum().backward()
+
+
+@pytest.mark.parametrize("dtype,expected", [
+    (torch.bfloat16, -9.098758),
+    (torch.float16, -9.035789),
+])
+def test_auto_entropy_fusion_rejects_widening_casts(dtype, expected):
+    """P0-D: widened FP16/BF16 log_softmax().float() entropy preserves low-precision rounding."""
+    with jt.flag_scope(use_cuda=1), torch.no_grad():
+        x = torch.zeros((4, 8192), dtype=dtype, device="cuda")
+        lp = F.log_softmax(x, -1).float()
+        res = (lp.exp() * lp).sum(-1)
+        assert abs(float(res[0].item()) - expected) < 1e-4
+
+
+def test_explicit_safe_entropy_grad_enabled_neg_inf_parity():
+    """P1-A: explicit fused_entropy_from_logits(ieee_neg_inf=False) is finite in forward & backward."""
+    import math
+    from jittor.backends.cuda.kernels.nn.softmax_cuda import fused_entropy_from_logits
+    with jt.flag_scope(use_cuda=1):
+        x_ng = torch.zeros((1, 8192), dtype=torch.float32, device="cuda")
+        x_ng[0, 0] = float("-inf")
+        with torch.no_grad():
+            h_ng = float(fused_entropy_from_logits(x_ng, ieee_neg_inf=False)[0].item())
+        x_g = torch.zeros((1, 8192), dtype=torch.float32, device="cuda", requires_grad=True)
+        with torch.no_grad():
+            x_g[0, 0] = float("-inf")
+        h_g = fused_entropy_from_logits(x_g, ieee_neg_inf=False)
+        assert math.isfinite(float(h_g[0].item()))
+        assert abs(float(h_g[0].item()) - h_ng) < 1e-4
+        g = torch.autograd.grad(h_g.sum(), x_g)[0]
+        assert bool(torch.isfinite(g).all().item())
+        assert float(g[0, 0].item()) == 0.0
+
+
+def test_hooked_var_ids_released_on_tensor_gc():
+    """P1-C: _HOOKED_VAR_IDS does not leak when hooked tensors are garbage-collected."""
+    import gc
+    from jittor._core.hooks import _HOOKED_VAR_IDS
+    with jt.flag_scope(use_cuda=1):
+        gc.collect()
+        jt.gc()
+        before = len(_HOOKED_VAR_IDS)
+        for _ in range(100):
+            t = torch.ones((4,), device="cuda", requires_grad=True)
+            t.register_hook(lambda g: g)
+            del t
+        jt.sync_all()
+        gc.collect()
+        jt.gc()
+        gc.collect()
+        assert len(_HOOKED_VAR_IDS) == before

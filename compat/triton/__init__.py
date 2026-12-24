@@ -645,20 +645,15 @@ def _install_fast_autotuner_hooks(at_mod, _backend=None):
                     config = cache.get(key)
                     if config is not None and config.pre_hook is None:
                         self.best_config = config
-                        cfg_snap = (
-                            tuple(config.kwargs.items()) if config.kwargs else (),
-                            config.num_warps,
-                            config.num_stages,
-                            config.num_ctas,
-                            getattr(config, "maxnreg", None),
-                            config.pre_hook,
-                        )
-                        if getattr(config, "_jt_cfg_snap", None) != cfg_snap:
-                            all_kw = config.all_kwargs()
+                        all_kw_now = config.all_kwargs()
+                        pre_hook_now = getattr(config, "pre_hook", None)
+                        if (getattr(config, "_jt_all_kwargs", None) != all_kw_now
+                                or getattr(config, "_jt_cfg_pre_hook", None) != pre_hook_now):
+                            all_kw = dict(all_kw_now)
                             config._jt_all_kwargs = all_kw
+                            config._jt_cfg_pre_hook = pre_hook_now
                             config._jt_disjoint_keys = set()
                             config._jt_merged_bkeys = {}
-                            config._jt_cfg_snap = cfg_snap
                         else:
                             all_kw = config._jt_all_kwargs
                         disj = config._jt_disjoint_keys
@@ -667,7 +662,7 @@ def _install_fast_autotuner_hooks(at_mod, _backend=None):
                                 disj.add(kw_keys)
                             fn = self.fn
                             hot_cache = getattr(fn, "_jt_hot_direct_cache", None)
-                            if hot_cache:
+                            if hot_cache and all_kw.get("ir_override") is None:
                                 caller_kw_snap = dict(kwargs) if _compile_at_fused is not None else None
                                 grid = kwargs.pop("grid", None)
                                 warmup = kwargs.pop("warmup", False)

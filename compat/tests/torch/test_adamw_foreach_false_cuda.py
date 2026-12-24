@@ -134,5 +134,49 @@ class TestAdamwForeachFalseCuda(unittest.TestCase):
             self.assertIsNot(opt.__dict__["_torch_param_slots"], old_index)
 
 
+
+    def test_tracked_param_list_reorder_exception_and_serialization(self):
+        import copy
+        import pickle
+        from jittor.compat.torch.installers.tensor.autograd_api import _param_slots
+        from jittor.compat.torch.optim_frontend import _TrackedParamList
+
+        with jt.flag_scope(use_cuda=1):
+            u = torch.nn.Parameter(torch.tensor([1.0], device="cuda"))
+            v = torch.nn.Parameter(torch.tensor([2.0], device="cuda"))
+            opt = torch.optim.SGD([u, v], lr=0.1)
+            u.grad = torch.ones_like(u)
+            v.grad = torch.ones_like(v)
+            opt.param_groups[0]["params"].reverse()
+            u.grad = None
+            v.grad = torch.ones_like(v) * 3.0
+            opt.step()
+            self.assertAlmostEqual(float(u.item()), 1.0, places=5)
+            self.assertAlmostEqual(float(v.item()), 1.7, places=5)
+
+            opt.param_groups[0]["params"].sort(key=lambda t: id(t))
+            self.assertEqual(len(_param_slots(opt, u)), 1)
+            self.assertEqual(len(_param_slots(opt, v)), 1)
+
+            w = torch.nn.Parameter(torch.tensor([5.0], device="cuda"))
+            def bad_gen():
+                yield w
+                raise ValueError("partial extend failure")
+            with self.assertRaises(ValueError):
+                opt.param_groups[0]["params"].extend(bad_gen())
+            self.assertEqual(len(_param_slots(opt, w)), 1)
+
+        pl = _TrackedParamList([10, 20, 30])
+        pl.append(40)
+        for proto in range(pickle.HIGHEST_PROTOCOL + 1):
+            pl2 = pickle.loads(pickle.dumps(pl, protocol=proto))
+            self.assertIsInstance(pl2, _TrackedParamList)
+            self.assertEqual(list(pl2), [10, 20, 30, 40])
+            pl2.reverse()
+            self.assertEqual(list(pl2), [40, 30, 20, 10])
+        pl3 = copy.deepcopy(pl)
+        self.assertIsInstance(pl3, _TrackedParamList)
+        self.assertEqual(list(pl3), [10, 20, 30, 40])
+
 if __name__ == "__main__":
     unittest.main()

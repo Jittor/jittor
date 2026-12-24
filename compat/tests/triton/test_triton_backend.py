@@ -1828,12 +1828,31 @@ def _mut_add_k(x_ptr, y_ptr, n, BLOCK: tl.constexpr):
             for _ in range(4):
                 mod._mut_add_k[gfn](a, b, 2048)
                 torch.cuda.synchronize()
+            self.assertGreaterEqual(len(getattr(mod._mut_add_k, "_jt_fused_plans", {})), 1)
             cfg = next(iter(mod._mut_add_k.cache.values()))
             cfg.kwargs["BLOCK"] = 1024
+            # P2-A: change input and fill output with sentinel so stale output cannot pass.
+            a.fill_(5.0)
+            b.fill_(-999.0)
             mod._mut_add_k[gfn](a, b, 2048)
             torch.cuda.synchronize()
             self.assertEqual(seen[-1], 1024)
-            self.assertEqual(float((b - 2.0).abs().max().item()), 0.0)
+            self.assertEqual(float((b - 6.0).abs().max().item()), 0.0)
+            # P1-B: mutating ir_override invalidates fused plan and forwards ir_override.
+            recorded = []
+            class _Rec:
+                def run(self, *rargs, **rkwargs):
+                    recorded.append(dict(rkwargs))
+                    return None
+            orig_fn = mod._mut_add_k.fn
+            mod._mut_add_k.fn = _Rec()
+            cfg.ir_override = "audit-placeholder.ttgir"
+            try:
+                mod._mut_add_k[gfn](a, b, 2048)
+            finally:
+                mod._mut_add_k.fn = orig_fn
+            self.assertEqual(len(recorded), 1)
+            self.assertEqual(recorded[0].get("ir_override"), "audit-placeholder.ttgir")
         finally:
             os.unlink(mod_path)
 

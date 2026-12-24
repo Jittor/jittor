@@ -8,50 +8,95 @@ import jittor as jt
 
 
 class _TrackedParamList(list):
-    """List subclass tracking in-place mutations for O(1) optimizer slot cache validation."""
+    """List subclass tracking all in-place mutations for O(1) optimizer slot cache validation."""
     __slots__ = ("_version",)
+
+    def __new__(cls, *args, **kwargs):
+        obj = super().__new__(cls)
+        obj._version = 0
+        return obj
 
     def __init__(self, iterable=()):
         super().__init__(iterable)
         self._version = 0
 
     def __setitem__(self, index, value):
-        super().__setitem__(index, value)
-        self._version += 1
+        try:
+            super().__setitem__(index, value)
+        finally:
+            self._version += 1
 
     def __delitem__(self, index):
-        super().__delitem__(index)
-        self._version += 1
+        try:
+            super().__delitem__(index)
+        finally:
+            self._version += 1
 
     def append(self, value):
-        super().append(value)
-        self._version += 1
+        try:
+            super().append(value)
+        finally:
+            self._version += 1
 
     def extend(self, values):
-        super().extend(values)
-        self._version += 1
+        try:
+            super().extend(values)
+        finally:
+            self._version += 1
 
     def insert(self, index, value):
-        super().insert(index, value)
-        self._version += 1
+        try:
+            super().insert(index, value)
+        finally:
+            self._version += 1
 
     def pop(self, index=-1):
-        res = super().pop(index)
-        self._version += 1
-        return res
+        try:
+            return super().pop(index)
+        finally:
+            self._version += 1
 
     def remove(self, value):
-        super().remove(value)
-        self._version += 1
+        try:
+            super().remove(value)
+        finally:
+            self._version += 1
 
     def clear(self):
-        super().clear()
-        self._version += 1
+        try:
+            super().clear()
+        finally:
+            self._version += 1
+
+    def reverse(self):
+        try:
+            super().reverse()
+        finally:
+            self._version += 1
+
+    def sort(self, *, key=None, reverse=False):
+        try:
+            super().sort(key=key, reverse=reverse)
+        finally:
+            self._version += 1
 
     def __iadd__(self, values):
-        res = super().__iadd__(values)
-        self._version += 1
-        return res
+        try:
+            return super().__iadd__(values)
+        finally:
+            self._version += 1
+
+    def __imul__(self, count):
+        try:
+            return super().__imul__(count)
+        finally:
+            self._version += 1
+
+    def __getstate__(self):
+        return self._version
+
+    def __setstate__(self, state):
+        self._version = int(state) if isinstance(state, int) else 0
 
 
 def _group_parameters(params):

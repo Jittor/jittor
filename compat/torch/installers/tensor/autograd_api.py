@@ -591,17 +591,20 @@ def _param_slots(opt, param):
                     break
             else:
                 return slots
-        cached_sig = opt.__dict__.get("_torch_param_slots_sig")
-        if cached_sig is not None:
-            pgs = getattr(opt, "param_groups", ())
-            if len(pgs) == len(cached_sig):
-                for pg, (exp_pg_id, exp_pl_id, exp_ver) in zip(pgs, cached_sig):
-                    pl = pg.get("params")
-                    if (id(pg) != exp_pg_id or type(pl) is not _TrackedParamList
-                            or id(pl) != exp_pl_id or pl._version != exp_ver):
-                        break
-                else:
-                    return ()
+        else:
+            # Only trust cached_sig on a genuine miss; a stale positive slot
+            # above must unconditionally force a full rebuild below.
+            cached_sig = opt.__dict__.get("_torch_param_slots_sig")
+            if cached_sig is not None:
+                pgs = getattr(opt, "param_groups", ())
+                if len(pgs) == len(cached_sig):
+                    for pg, (exp_pg_id, exp_pl_id, exp_ver) in zip(pgs, cached_sig):
+                        pl = pg.get("params")
+                        if (id(pg) != exp_pg_id or type(pl) is not _TrackedParamList
+                                or id(pl) != exp_pl_id or pl._version != exp_ver):
+                            break
+                    else:
+                        return ()
     index = {}
     sig = []
     all_tracked = True

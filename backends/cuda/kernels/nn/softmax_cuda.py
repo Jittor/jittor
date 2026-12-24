@@ -1706,23 +1706,13 @@ def _fused_entropy_fwd_src(dtype_id, save_stats, threads, ieee_neg_inf=0):
 
 
 _ENT_DTYPE_IDS = {"float32": 0, "float16": 1, "bfloat16": 2}
-_LOSSLESS_FLOAT_CASTS = {
-    ("float16", "float16"),
-    ("bfloat16", "bfloat16"),
-    ("float32", "float32"),
-    ("float64", "float64"),
-    ("float16", "float32"),
-    ("bfloat16", "float32"),
-    ("float16", "float64"),
-    ("bfloat16", "float64"),
-    ("float32", "float64"),
-}
 
 
 def fused_entropy_from_logits(logits, keepdim=False, sign=1.0, *, ieee_neg_inf=False):
     """1-pass online Shannon entropy ``sign * (-sum(p * log(p), dim=-1))`` on CUDA.
 
-    When ``ieee_neg_inf=False`` (explicit safe entropy), ``-inf`` entries contribute ``0``.
+    When ``ieee_neg_inf=False`` (explicit safe entropy), ``-inf`` entries contribute ``0``
+    in both forward and gradient-enabled modes (with zero gradient at masked entries).
     When ``ieee_neg_inf=True`` (used by automatic expression fusion), ``-inf`` entries
     preserve IEEE ``exp(-inf) * (-inf) = NaN`` semantics.
     """
@@ -1754,7 +1744,12 @@ def fused_entropy_from_logits(logits, keepdim=False, sign=1.0, *, ieee_neg_inf=F
         lp = _BACKEND_SOFTMAX(logits, -1, True)
         if lp is None:
             return None
-        out = (jt.exp(lp) * lp).sum(-1)
+        p = jt.exp(lp)
+        if ieee_neg_inf:
+            out = (p * lp).sum(-1)
+        else:
+            safe_lp = jt.where(p > 0, lp, jt.zeros_like(lp))
+            out = (p * safe_lp).sum(-1)
         if out_sign > 0.0:
             out = -out
     if keepdim:
@@ -1762,17 +1757,15 @@ def fused_entropy_from_logits(logits, keepdim=False, sign=1.0, *, ieee_neg_inf=F
     return out
 
 
-def _peel_lossless_float_cast(var):
+def _peel_noop_same_dtype_cast(var):
+    """Peel only strict identity casts (same dtype) so FP16/BF16 rounding semantics stay intact."""
     cur = var
     for _ in range(2):
         if not cur.is_finished and cur._producer_op() == "unary.cast":
             ins = cur._inputs()
-            if len(ins) == 1:
-                src_dt = _dtype_name(ins[0].dtype)
-                dst_dt = _dtype_name(cur.dtype)
-                if (src_dt, dst_dt) in _LOSSLESS_FLOAT_CASTS:
-                    cur = ins[0]
-                    continue
+            if len(ins) == 1 and _dtype_name(ins[0].dtype) == _dtype_name(cur.dtype):
+                cur = ins[0]
+                continue
         break
     return cur
 
@@ -1786,17 +1779,19 @@ def _try_fused_entropy_sum(prod_var, norm_dim, keepdim=False):
         return None
     lhs, rhs = ins
     for lp_cand, exp_cand in ((lhs, rhs), (rhs, lhs)):
-        lp = _peel_lossless_float_cast(lp_cand)
+        lp = _peel_noop_same_dtype_cast(lp_cand)
         src = lookup_pending_log_softmax(lp)
         if src is None:
             continue
-        exp_node = _peel_lossless_float_cast(exp_cand)
+        if _dtype_name(prod_var.dtype) != _dtype_name(src.dtype):
+            continue
+        exp_node = _peel_noop_same_dtype_cast(exp_cand)
         if exp_node.is_finished or exp_node._producer_op() != "unary.exp":
             continue
         exp_ins = exp_node._inputs()
         if len(exp_ins) != 1:
             continue
-        exp_arg = _peel_lossless_float_cast(exp_ins[0])
+        exp_arg = _peel_noop_same_dtype_cast(exp_ins[0])
         if exp_arg.id != lp.id:
             continue
         if (src.placement_backend != 1 or not src._storage_is_contiguous()

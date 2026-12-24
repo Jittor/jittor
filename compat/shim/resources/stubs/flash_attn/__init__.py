@@ -259,7 +259,15 @@ def is_flashattn_jittor_available():
     return _flashattn_jittor is not None and _flashattn_jittor.is_available()
 
 
+import weakref as _weakref
+
 _CU_SEQLENS_CACHE = {}
+
+
+def _evict_cu_seqlens(cid, ref):
+    entry = _CU_SEQLENS_CACHE.get(cid)
+    if entry is not None and entry[0] is ref:
+        _CU_SEQLENS_CACHE.pop(cid, None)
 
 
 def _to_int_list(cu_seqlens):
@@ -280,7 +288,7 @@ def _to_int_list(cu_seqlens):
             cid = id(cu_seqlens)
             shape = tuple(int(d) for d in cu_seqlens.shape)
             entry = _CU_SEQLENS_CACHE.get(cid)
-            if entry is not None and entry[0] is cu_seqlens and entry[1] == ver and entry[2] == shape:
+            if entry is not None and entry[0]() is cu_seqlens and entry[1] == ver and entry[2] == shape:
                 return entry[3]
         source = cu_seqlens
         try:
@@ -293,7 +301,9 @@ def _to_int_list(cu_seqlens):
         if ver >= 0:
             if len(_CU_SEQLENS_CACHE) >= 32:
                 _CU_SEQLENS_CACHE.clear()
-            _CU_SEQLENS_CACHE[id(cu_seqlens)] = (cu_seqlens, ver, tuple(int(d) for d in cu_seqlens.shape), res)
+            cid = id(cu_seqlens)
+            ref = _weakref.ref(cu_seqlens, lambda r, _cid=cid: _evict_cu_seqlens(_cid, r))
+            _CU_SEQLENS_CACHE[cid] = (ref, ver, tuple(int(d) for d in cu_seqlens.shape), res)
         return res
     vals = [int(x) for x in cu_seqlens]
     return [vals[i + 1] - vals[i] for i in range(len(vals) - 1)]

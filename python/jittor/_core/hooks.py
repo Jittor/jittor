@@ -112,7 +112,34 @@ class _ModuleBackwardHooks:
         return result
 
 
-_HOOKED_VAR_IDS = set()
+_HOOKED_VAR_IDS = {}
+
+
+def _release_hooked_var_id(var_id, active_box):
+    if active_box[0]:
+        active_box[0] = False
+        cnt = _HOOKED_VAR_IDS.get(var_id, 0) - 1
+        if cnt <= 0:
+            _HOOKED_VAR_IDS.pop(var_id, None)
+        else:
+            _HOOKED_VAR_IDS[var_id] = cnt
+
+
+def _track_hook_state(state, var_id):
+    if var_id is None or state._tracked_var_id is not None:
+        return
+    state._tracked_var_id = var_id
+    _HOOKED_VAR_IDS[var_id] = _HOOKED_VAR_IDS.get(var_id, 0) + 1
+    active_box = [True]
+    state._finalizer = weakref.finalize(state, _release_hooked_var_id, var_id, active_box)
+
+
+def _untrack_hook_state(state):
+    fin = state._finalizer
+    if fin is not None:
+        state._finalizer = None
+        fin()
+    state._tracked_var_id = None
 
 
 def has_registered_grad_hook(v):
@@ -126,6 +153,8 @@ class _TensorGradientHooks:
     def __init__(self):
         self.hooks = {}
         self.next_id = 0
+        self._tracked_var_id = None
+        self._finalizer = None
 
     def __call__(self, gradient):
         for key, hook in tuple(self.hooks.items()):
@@ -163,15 +192,14 @@ def register_hook(v, hook):
     state.next_id += 1
     state.hooks[key] = hook
     var_id = getattr(v, "id", None)
-    if var_id is not None:
-        _HOOKED_VAR_IDS.add(var_id)
+    _track_hook_state(state, var_id)
     reference = weakref.ref(state)
     def remove():
         current = reference()
         if current is not None:
             current.hooks.pop(key, None)
-            if not current.hooks and var_id is not None:
-                _HOOKED_VAR_IDS.discard(var_id)
+            if not current.hooks:
+                _untrack_hook_state(current)
     return _RemovableHandle(remove, key)
 
 Var.register_hook = register_hook
