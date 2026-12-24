@@ -5,6 +5,48 @@ from .flags import flags
 from .module import Module
 
 
+_CONTAINER_TYPES = (tuple, list, dict)
+_SCALAR_TYPES = (int, float, bool, str)
+
+
+def _saved_vars(attrs, skip):
+    """Walk flat saves directly. Only nested containers need a worklist."""
+    pending = None
+    for key, value in attrs.items():
+        if key in skip or value is None:
+            continue
+        kind = type(value)
+        if kind is tuple or kind is list:
+            for item in value:
+                if isinstance(item, Var):
+                    yield item
+                elif type(item) in _CONTAINER_TYPES:
+                    if pending is None:
+                        pending = []
+                    pending.append(item)
+        elif kind is dict:
+            if pending is None:
+                pending = []
+            pending.append(value)
+        elif kind not in _SCALAR_TYPES and isinstance(value, Var):
+            yield value
+
+    if not pending:
+        return
+    # A saved container can be shared or contain itself. Keep the walk
+    # iterative so even a very deep save needs no Python recursion.
+    seen = set()
+    while pending:
+        value = pending.pop()
+        kind = type(value)
+        if kind is tuple or kind is list or kind is dict:
+            if value and id(value) not in seen:
+                seen.add(id(value))
+                pending.extend(value.values() if kind is dict else value)
+        elif isinstance(value, Var):
+            yield value
+
+
 class Function(Module):
     ''' Function Module for customized backward operations
 
@@ -141,53 +183,69 @@ can also be None)::
             if post_execute is not None:
                 post_execute(self, ori_res)
             return ori_res
-        args = list(args)
-        taped_inputs = []
-        # The caller's Var behind each tape, for `_rebind_saved_inputs`.
-        input_sources = []
-        taped_outputs = []
-        input_mask = [-1] * len(args)
-        for i,v in enumerate(args):
-            if isinstance(v, Var):
-                if not v.requires_grad:
-                    # -2 in input_mask represents it is stop_grad
-                    input_mask[i] = -2
-                    continue
-                input_sources.append(v)
-                v = v.tape()
-                input_mask[i] = len(taped_inputs)
-                args[i] = v
-                taped_inputs.append(v)
-        ori_res = self.execute(*args, **kw)
+        if len(args) == 1:
+            value = args[0]
+            if isinstance(value, Var) and value.requires_grad:
+                taped_inputs = [value.tape()]
+                input_sources = args
+                input_mask = (0,)
+                value = taped_inputs[0]
+            else:
+                taped_inputs = []
+                input_mask = (-2,) if isinstance(value, Var) else (-1,)
+            ori_res = self.execute(value, **kw) if kw else self.execute(value)
+        else:
+            taped_inputs = []
+            input_mask = []
+            call_args = args
+            for value in args:
+                if not isinstance(value, Var):
+                    input_mask.append(-1)
+                elif not value.requires_grad:
+                    input_mask.append(-2)
+                else:
+                    # Don't copy arguments or collect sources for an all-stopped call.
+                    if not taped_inputs:
+                        call_args = list(args)
+                        input_sources = []
+                    input_sources.append(value)
+                    tape = value.tape()
+                    call_args[len(input_mask)] = tape
+                    input_mask.append(len(taped_inputs))
+                    taped_inputs.append(tape)
+            ori_res = self.execute(*call_args, **kw) if kw else self.execute(*call_args)
         if post_execute is not None:
             post_execute(self, ori_res)
-        # `Sequence` is an ABC, so a bare isinstance against it reaches
-        # `ABCMeta.__instancecheck__`. A Function returns one Var, a tuple or a
-        # list; the exact types settle it without that, and anything else still
-        # asks the ABC.
-        res_type = type(ori_res)
-        many = (res_type is tuple or res_type is list
-                or (not isinstance(ori_res, Var)
-                    and isinstance(ori_res, Sequence)))
-        if many:
-            res = list(ori_res)
+
+        if isinstance(ori_res, Var):
+            result = ori_res.tape()
+            taped_outputs = [result]
+            output_mask = (0,)
         else:
-            res = [ori_res]
-        output_mask = [-1] * len(res)
-        for i,v in enumerate(res):
-            if isinstance(v, Var):
-                v = v.tape()
-                output_mask[i] = len(taped_outputs)
-                res[i] = v
-                taped_outputs.append(v)
+            # Keep the ABC check off the common tuple/list path.
+            taped_outputs = []
+            if type(ori_res) in (tuple, list) or isinstance(ori_res, Sequence):
+                result = list(ori_res)
+                output_mask = []
+                for i, value in enumerate(result):
+                    if isinstance(value, Var):
+                        result[i] = value.tape()
+                        output_mask.append(len(taped_outputs))
+                        taped_outputs.append(result[i])
+                    else:
+                        output_mask.append(-1)
+            else:
+                result = ori_res
+                output_mask = (-1,)
+
         self.input_mask = input_mask
         self.output_mask = output_mask
-        # tape output and input together so
-        # backward treat them as one operator
+        # Even without taped inputs this releases the output tapes from
+        # their pending state and cuts off the forward's own gradient path.
         tape_together(taped_inputs, taped_outputs, self._grad)
         if taped_inputs:
             self._rebind_saved_inputs(taped_inputs, input_sources)
-        return res if many else res[0]
+        return result
 
     def _rebind_saved_inputs(self, taped_inputs, input_sources=None):
         """Point the inputs this call saved back at the caller's Vars.
@@ -221,44 +279,38 @@ can also be None)::
         swapped onto ``input_sources``, the caller's Vars in tape order,
         instead, which is the same Var the tape would have named.
         """
-        if input_sources is None:
-            sources = None
-            taped = {t.id for t in taped_inputs}
-        else:
-            sources = {t.id: s for t, s in zip(taped_inputs, input_sources)}
-            taped = sources
-        skip = self._SKIP_REBIND_KEYS
-        pending = [v for k, v in self.__dict__.items()
-                   if k not in skip and v is not None
-                   and type(v) not in (int, float, bool, str)]
-        if not pending:
-            return
-        rebinds = {}
-        # Containers already walked, by id: a container saved twice, or one
-        # that holds itself, is walked once. An explicit stack rather than a
-        # recursive local function: one that calls itself refers to itself
-        # through its closure, so every Function call left a reference cycle
-        # for the cyclic GC.
-        seen = set()
-        while pending:
-            value = pending.pop()
-            kind = type(value)
-            if kind is int or kind is float or kind is bool or kind is str or value is None:
-                continue
-            if kind is tuple or kind is list or kind is dict:
-                if value and id(value) not in seen:
-                    seen.add(id(value))
-                    pending.extend(value.values() if kind is dict else value)
-            elif isinstance(value, Var):
-                old = value.id
-                if old in taped:
-                    if not value.is_finished:
-                        value.swap(value._input(0))
-                    elif sources is not None and old in sources:
-                        value.swap(sources[old]._alias())
+        sources = None
+        single_id = None
+        rebinds = None
+        for value in _saved_vars(self.__dict__, self._SKIP_REBIND_KEYS):
+            old = value.id
+            # Snapshot ids before the first swap: the saved holder may be
+            # the tape itself, and other holders can still have its old id.
+            if len(taped_inputs) == 1:
+                if single_id is None:
+                    single_id = taped_inputs[0].id
+                if old != single_id:
+                    continue
+                source = input_sources[0] if input_sources is not None else None
+            else:
+                if sources is None:
+                    if input_sources is None:
+                        sources = {t.id: None for t in taped_inputs}
                     else:
-                        continue
-                    rebinds[old] = value.id
+                        sources = {t.id: s for t, s in zip(taped_inputs, input_sources)}
+                if old not in sources:
+                    continue
+                source = sources[old]
+
+            if not value.is_finished:
+                value.swap(value._input(0))
+            elif source is not None:
+                value.swap(source._alias())
+            else:
+                continue
+            if rebinds is None:
+                rebinds = {}
+            rebinds[old] = value.id
         if rebinds:
             self._taped_input_rebinds = rebinds
 
