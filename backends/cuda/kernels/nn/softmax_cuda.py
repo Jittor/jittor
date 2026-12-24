@@ -1045,7 +1045,12 @@ def _softmax_v1(a, log=False, zero_all_neg_inf=False, dim=-1):
                 rel_spec, rel_args = matched_rel
                 cls = _softmax_v1_cls(length, False, False)
                 return cls(rel_spec)(*rel_args)
-    if not zero_all_neg_inf and length > 0:
+    use_wide_tiled = (
+        not log and _dtype_name(a.dtype) == "float32"
+        and a.ndim == 2 and 0 < a.shape[0] <= 8
+        and 65536 < length <= 262144 and a._storage_is_contiguous()
+    )
+    if not zero_all_neg_inf and length > 0 and not use_wide_tiled:
         result = _BACKEND_SOFTMAX(a, -1, bool(log))
         if result is not None:
             no_grad = jt.flags.no_grad

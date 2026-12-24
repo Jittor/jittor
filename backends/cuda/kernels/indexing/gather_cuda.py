@@ -480,9 +480,11 @@ def _has_grad_observer(v):
     )
 
 
-def _is_lp_grad_observed(lp_ref, lp_id):
+def _is_lp_grad_observed(lp_ref, lp_id, lp_ptr=0):
     from jittor._core.hooks import _HOOKED_VAR_IDS
     if lp_id in _HOOKED_VAR_IDS:
+        return True
+    if lp_ptr and jt.core._any_active_grad_target_ptrs([lp_ptr]):
         return True
     import sys
     ag_mod = sys.modules.get("jittor.compat.torch.autograd")
@@ -528,8 +530,12 @@ class _FusedLogSoftmaxGather(jt.Function):
 
     def __init__(self, orig_lp, src_orig, out_shape, lp_shape, lp_dtype, idx_orig, idx_flat_orig, src_shape, n, c):
         import weakref
-        self.orig_lp_ref = weakref.ref(orig_lp)
+        try:
+            self.orig_lp_ref = weakref.ref(orig_lp)
+        except TypeError:
+            self.orig_lp_ref = None
         self.lp_id = orig_lp.id
+        self.lp_ptr = orig_lp.var_ptr
         self.out_shape = tuple(int(d) for d in out_shape)
         self.lp_shape = tuple(int(d) for d in lp_shape)
         self.lp_dtype = lp_dtype
@@ -561,9 +567,12 @@ class _FusedLogSoftmaxGather(jt.Function):
         if grad_out is None:
             return None, None, None
         _assert_saved_versions_intact(self._saved_ver_checks)
-        if _is_lp_grad_observed(self.orig_lp_ref, self.lp_id):
+        if _is_lp_grad_observed(self.orig_lp_ref, self.lp_id, self.lp_ptr):
             g = grad_out if grad_out.dtype == self.lp_dtype else grad_out.cast(self.lp_dtype)
-            grad_lp = jt.zeros(self.lp_shape, dtype=self.lp_dtype).scatter(-1, self.idx_orig, g)
+            base_zeros = jt.zeros_like(self._saved_src)
+            if base_zeros.dtype != self.lp_dtype:
+                base_zeros = base_zeros.cast(self.lp_dtype)
+            grad_lp = base_zeros.scatter(-1, self.idx_orig, g)
             return grad_lp, None, None
         g_flat = -grad_out.reshape((self.n,))
         import sys

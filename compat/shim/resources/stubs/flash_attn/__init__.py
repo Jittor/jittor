@@ -302,8 +302,12 @@ def _to_int_list(cu_seqlens):
             if len(_CU_SEQLENS_CACHE) >= 32:
                 _CU_SEQLENS_CACHE.clear()
             cid = id(cu_seqlens)
-            ref = _weakref.ref(cu_seqlens, lambda r, _cid=cid: _evict_cu_seqlens(_cid, r))
-            _CU_SEQLENS_CACHE[cid] = (ref, ver, tuple(int(d) for d in cu_seqlens.shape), res)
+            try:
+                ref = _weakref.ref(cu_seqlens, lambda r, _cid=cid: _evict_cu_seqlens(_cid, r))
+            except TypeError:
+                ref = None
+            if ref is not None:
+                _CU_SEQLENS_CACHE[cid] = (ref, ver, tuple(int(d) for d in cu_seqlens.shape), res)
         return res
     vals = [int(x) for x in cu_seqlens]
     return [vals[i + 1] - vals[i] for i in range(len(vals) - 1)]

@@ -556,3 +556,32 @@ def test_explicit_safe_entropy_low_precision_grad_parity(dtype, tol):
         g = torch.autograd.grad(h_g.sum(), x_g)[0]
         assert bool(torch.isfinite(g).all().item())
         assert float(g[0, 0].item()) == 0.0
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_selective_log_softmax_native_grad_targets(dtype):
+    """P0-J: native jt.grad(loss, lp), jt.grad(loss, [lp, x]), and multi-consumer jt.grad(loss, lp)."""
+    with jt.flag_scope(use_cuda=1):
+        x = torch.zeros((4, 8192), device="cuda", dtype=dtype, requires_grad=True)
+        idx = torch.zeros((4, 1), device="cuda", dtype=torch.long)
+
+        # Single-target jt.grad(loss, lp)
+        lp1 = F.log_softmax(x, -1)
+        g_lp1 = jt.grad(lp1.gather(-1, idx).sum(), lp1)
+        assert float(g_lp1[0, 0].item()) == 1.0
+        assert float(g_lp1[0, 1].item()) == 0.0
+
+        # Simultaneous-target jt.grad(loss, [lp, x])
+        lp2 = F.log_softmax(x, -1)
+        g_lp2, g_x2 = jt.grad(lp2.gather(-1, idx).sum(), [lp2, x])
+        assert float(g_lp2[0, 0].item()) == 1.0
+        assert float(g_lp2[0, 1].item()) == 0.0
+        assert abs(float(g_x2[0, 0].item()) - (1.0 - 1.0 / 8192)) < 2e-2
+
+        # Multi-consumer jt.grad(loss, lp): gather + direct slice consumer must both contribute
+        lp3 = F.log_softmax(x, -1)
+        loss3 = lp3.gather(-1, idx).sum() + lp3[:, :2].sum()
+        g_lp3 = jt.grad(loss3, lp3)
+        assert float(g_lp3[0, 0].item()) == 2.0
+        assert float(g_lp3[0, 1].item()) == 1.0
+        assert float(g_lp3[0, 2].item()) == 0.0
