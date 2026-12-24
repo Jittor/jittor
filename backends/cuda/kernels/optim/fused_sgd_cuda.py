@@ -12,8 +12,13 @@ parameters and velocities in place.
 """
 
 import jittor as jt
-from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 from jittor._runtime.dispatch import register_kernel
+
+
+def _supports_fused_sgd_layout(tensors, *args, **kwargs):
+    from jittor.optim.algorithms.sgd import _supports_sgd_storage
+
+    return _supports_sgd_storage(tensors)
 
 
 def _supports_fused_sgd(tensors, *args, **kwargs):
@@ -26,19 +31,16 @@ def _supports_fused_sgd(tensors, *args, **kwargs):
     `auto_mixed_precision_level` 4/5/6 produce. See the call site in
     `jittor/optim/algorithms/sgd.py`.
     """
-    if not tensors:
-        return False
+    cls = jt.core.Var
+    dtype = (getattr(cls, "_frontend_native_dtype", None) or cls.__dict__["dtype"]).__get__
+    f32 = jt.core.NanoString("float32")
     for p in tensors:
-        if not isinstance(p, jt.Var):
+        if not isinstance(p, cls) or dtype(p) != f32:
             return False
-        if _jittor_dtype_name(p.dtype) != "float32":
-            return False
-        if not p._storage_is_contiguous():
-            return False
-    return True
+    return _supports_fused_sgd_layout(tensors)
 
 
-def _fused_sgd_cuda(entries, lr, momentum, weight_decay, dampening, nesterov, step=1):
+def _fused_sgd_cuda(entries, lr, momentum, weight_decay, dampening, nesterov, step=1, maximize=False):
     """`entries` is a list of (param, grad, velocity). Returns [(new_p, new_v)].
 
     `lr` may be a one-element float32 Var instead of a number: the kernel then
@@ -62,15 +64,18 @@ def _fused_sgd_cuda(entries, lr, momentum, weight_decay, dampening, nesterov, st
     vels = [e[2] for e in entries]
     outs = jt.fused_sgd(params, vels, grads, 0.0 if live else float(lr),
                         float(momentum), float(weight_decay), float(dampening),
-                        bool(nesterov), False, bool(step <= 1), live)
+                        bool(nesterov), bool(maximize), bool(step <= 1), live)
     plain = momentum == 0
     return list(zip(outs[:len(entries)], vels if plain else outs[len(entries):]))
 
 
 #: Takes the learning rate as a device Var as well as a number.
 _fused_sgd_cuda.accepts_live_lr = True
+_fused_sgd_cuda.supports_maximize = True
 
+# The dispatcher already checks every dtype in native code. Overrides that
+# omit the dtype filter can use the full predicate above.
 register_kernel("optim.sgd_fused", "cuda", _fused_sgd_cuda,
-                dtypes=("float32",), supports=_supports_fused_sgd)
+                dtypes=("float32",), supports=_supports_fused_sgd_layout)
 
 __all__ = ["_fused_sgd_cuda"]

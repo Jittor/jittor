@@ -1,5 +1,8 @@
 """Stochastic gradient descent optimizer."""
 
+from functools import lru_cache
+from operator import attrgetter
+
 import jittor as jt
 
 from ..._core.dtypes import dtype_name
@@ -7,6 +10,10 @@ from ..._runtime.dispatch import dispatch_context, register_kernel, select_kerne
 
 from ..base import (
     Optimizer,
+    _EFFECTIVE_DEVICE_FAST,
+    _OPTIM_PARAMS_PLAIN,
+    _OPTIM_STATE_BUFFERS_ALIGNED,
+    _effective_device,
     _grad_matches_param,
     _normalize_param_group,
     _param_requires_grad,
@@ -181,24 +188,106 @@ def _acl_fused_sgd_updates(entries, lr, momentum, weight_decay, dampening, neste
 register_kernel("optim.sgd_fused", "acl", _acl_fused_sgd_updates, dtypes=("float32",))
 
 
-def _supports_fused_sgd_cpu(tensors, *args, **kwargs):
-    if not tensors or len(tensors) % 3 != 0:
+_sgd_address = attrgetter("_mem_ptr_now")
+_sgd_nbytes = attrgetter("nbytes")
+
+
+def _supports_sgd_storage(tensors):
+    """Check the flat (parameter, gradient, velocity) list without materializing it."""
+    if not tensors or len(tensors) % 3 or not all(map(jt.core.Var._storage_is_contiguous, tensors)):
         return False
+    addresses = tuple(map(_sgd_address, tensors))
+    if 0 in addresses:
+        pending = {}
+        for i, start in enumerate(addresses):
+            if start:
+                continue
+            # Pending views may acquire aliases on execution. Never sync to find out.
+            value = tensors[i]
+            if value._producer_is_view() or value._has_view_provenance():
+                return False
+            node = value.var_ptr
+            writable = i % 3 != 1
+            if node in pending and (writable or pending[node]):
+                return False
+            pending[node] = writable
+        sizes = tuple(t.nbytes if start else 0 for start, t in zip(addresses, tensors))
+    else:
+        sizes = tuple(map(_sgd_nbytes, tensors))
+    return _sgd_regions_disjoint(addresses, sizes)
+
+
+@lru_cache(maxsize=8)
+def _sgd_regions_disjoint(addresses, sizes):
+    # Recheck addresses and byte lengths every step. Only the sort is reused,
+    # without retaining any Var or relying on holder identities across updates.
+    regions = [(start, start + sizes[i], i % 3 != 1)
+               for i, start in enumerate(addresses) if start and sizes[i]]
+    # Multiple gradients can share bytes. A writer must be disjoint from both
+    # other writers and all readers, including those in another launch chunk.
+    read_end = write_end = 0
+    regions.sort()
+    for start, end, writable in regions:
+        if start < write_end or (writable and start < read_end):
+            return False
+        if writable:
+            write_end = end
+        elif end > read_end:
+            read_end = end
+    return True
+
+
+def _supports_fused_sgd_cpu(tensors, *args, **kwargs):
+    cls = jt.core.Var
+    if not tensors or len(tensors) % 3 or not all(isinstance(t, cls) for t in tensors):
+        return False
+    dtype = (getattr(cls, "_frontend_native_dtype", None) or cls.__dict__["dtype"]).__get__
+    f32, f64 = jt.core.NanoString("float32"), jt.core.NanoString("float64")
     for i in range(0, len(tensors), 3):
-        p, g, v = tensors[i], tensors[i + 1], tensors[i + 2]
-        if not (isinstance(p, jt.Var) and isinstance(g, jt.Var) and isinstance(v, jt.Var)):
+        dt = dtype(tensors[i])
+        if ((dt != f32 and dt != f64)
+                or dtype(tensors[i + 1]) != dt or dtype(tensors[i + 2]) != dt):
             return False
-        dt = dtype_name(p.dtype)
-        if dt not in ("float32", "float64"):
+    return _supports_sgd_storage(tensors)
+
+
+def _sgd_rate_disjoint(tensors, lr):
+    """The rate is read by every block, including after other blocks write."""
+    start = lr._mem_ptr_now
+    if not start:
+        # A pending view has no reliable byte range yet. Do not force a sync.
+        if lr._producer_is_view() or lr._has_view_provenance():
             return False
-        if dtype_name(g.dtype) != dt or dtype_name(v.dtype) != dt:
-            return False
-        if not (p._storage_is_contiguous() and g._storage_is_contiguous() and v._storage_is_contiguous()):
+        node = lr.var_ptr
+        return all(t.var_ptr != node for i, t in enumerate(tensors) if i % 3 != 1)
+
+    end = start + lr.nbytes
+    for i, tensor in enumerate(tensors):
+        if i % 3 == 1:  # Gradients and the rate are both read-only.
+            continue
+        other = tensor._mem_ptr_now
+        if other and other < end and start < other + tensor.nbytes:
             return False
     return True
 
 
-def _fused_sgd_cpu(entries, lr, momentum, weight_decay, dampening, nesterov, step=1):
+def _sgd_dispatchable(tensors, lr):
+    # An unplaced Var follows the runtime device, even when staged on the host.
+    device = _EFFECTIVE_DEVICE_FAST or _effective_device
+    if len(set(map(device, tensors))) != 1:
+        return False
+    return not isinstance(lr, jt.Var) or (
+        lr.numel() == 1 and dtype_name(lr.dtype) == "float32"
+        and device(lr) == device(tensors[0]) and _sgd_rate_disjoint(tensors, lr)
+    )
+
+
+def _sgd_rate_key(rate):
+    # update() rebinds the holder. Writes into the same Var stay live on replay.
+    return (id(rate), rate.var_ptr) if isinstance(rate, jt.Var) else rate
+
+
+def _fused_sgd_cpu(entries, lr, momentum, weight_decay, dampening, nesterov, step=1, maximize=False):
     live = [lr] if isinstance(lr, jt.Var) else []
     params = [e[0] for e in entries]
     grads = [e[1] for e in entries]
@@ -212,7 +301,7 @@ def _fused_sgd_cpu(entries, lr, momentum, weight_decay, dampening, nesterov, ste
         float(weight_decay),
         float(dampening),
         bool(nesterov),
-        False,
+        bool(maximize),
         bool(step <= 1),
         live,
     )
@@ -221,6 +310,7 @@ def _fused_sgd_cpu(entries, lr, momentum, weight_decay, dampening, nesterov, ste
 
 
 _fused_sgd_cpu.accepts_live_lr = True
+_fused_sgd_cpu.supports_maximize = True
 register_kernel(
     "optim.sgd_fused",
     "cpu",
@@ -256,9 +346,7 @@ class SGD(Optimizer):
         maximize=False,
     ):
         super().__init__(params, lr)
-        # None means "wherever a backend publishes a fused update"; only ACL
-        # does, and only for the dtypes its kernels cover, so everything else
-        # keeps the portable path without asking for it. False turns it off.
+        # None lets the backend select a supported fused update. False opts out.
         self.fused = fused
         self.momentum = momentum
         self.weight_decay = weight_decay
@@ -346,14 +434,30 @@ class SGD(Optimizer):
             grads = pg.get("grads")
             if not grads:
                 continue
-            active_index = [
-                i
-                for i, (p, g) in enumerate(zip(pg["params"], grads))
-                if _param_requires_grad(p) and _grad_matches_param(p, g) and id(p) not in absent
-            ]
+            params = pg["params"]
+            velocities = pg["values"]
+            # In a dense native group the batched checks already establish Var
+            # types, trainability and per-triplet placement. Still check shapes.
+            plain_group = (
+                not absent and _OPTIM_PARAMS_PLAIN is not None
+                and _OPTIM_STATE_BUFFERS_ALIGNED is not None
+                and _OPTIM_PARAMS_PLAIN(params, jt.Var, True)
+                and _OPTIM_PARAMS_PLAIN(grads, jt.Var, False)
+                and _OPTIM_STATE_BUFFERS_ALIGNED(params, [grads, velocities], jt.Var)
+                and all(p.shape == g.shape for p, g in zip(params, grads))
+            )
+            if plain_group:
+                active_index = range(len(params))
+                active = list(zip(params, grads, velocities))
+            else:
+                active_index = [
+                    i
+                    for i, (p, g) in enumerate(zip(params, grads))
+                    if _param_requires_grad(p) and _grad_matches_param(p, g) and id(p) not in absent
+                ]
+                active = [(params[i], grads[i], velocities[i]) for i in active_index]
             if not active_index:
                 continue
-            active = [(pg["params"][i], pg["grads"][i], pg["values"][i]) for i in active_index]
             uses_momentum = momentum != 0
             if not uses_momentum:
                 # Dampening only scales momentum's recurrence. The fused ACL
@@ -364,7 +468,7 @@ class SGD(Optimizer):
             requested_foreach = pg.get("foreach", getattr(self, "foreach", None))
             if requested_fused and requested_foreach:
                 raise RuntimeError("`fused` and `foreach` cannot be `True` together.")
-            if not maximize and requested_fused is not False and (
+            if requested_fused is not False and (
                 requested_fused is True or requested_foreach is not False
             ):
                 # Momentum-free is considered too. That shortcut is a single
@@ -373,54 +477,57 @@ class SGD(Optimizer):
                 # which measured 1.11 ms of a 7.41 ms training step. A fused
                 # kernel does the whole list in one launch, which is what
                 # PyTorch's `foreach` SGD does.
-                # Every Var the kernel will dereference, not just the
-                # parameters. `_fused_sgd_cuda` declares `float* param[]`,
-                # `float* grad[]` and `float* vel[]` and is registered
-                # `dtypes=("float32",)`, and the dispatcher filters on the
-                # dtypes of the Vars it is *shown*. Shown the parameters alone,
-                # it selected the float32 kernel under
-                # `auto_mixed_precision_level` 4, 5 and 6 -- where the
-                # parameters stay float32 and dtype inference lowers the
-                # *gradients* to float16, which is the entire point of those
-                # levels -- and handed it a `__half*`. nvcc refused at the first
-                # optimizer step with "a value of type \"jittor::float16 *\"
-                # cannot be assigned to an entity of type \"float *\"" pointed
-                # at `src/ops/composite/code_op.cc`, so native mixed-precision
-                # training on CUDA did not run at all. On CPU there is no fused
-                # kernel to select and the same script trained.
+                # Dispatch on everything the kernel reads. Under AMP, even
+                # float32 parameters can have float16 gradients.
                 fused_vars = [var for item in active for var in item]
-                if all(isinstance(var, jt.Var) for var in fused_vars):
+                if ((plain_group or all(isinstance(var, jt.Var) for var in fused_vars))
+                        and _sgd_dispatchable(fused_vars, lr)):
                     fused = select_kernel("optim.sgd_fused", fused_vars)
+                    # ACL and older overrides only implement minimization.
+                    if maximize and getattr(fused, "supports_maximize", False) is not True:
+                        fused = None
             if fused is not None:
                 rate = lr
                 if step_capture.active():
-                    rate = step_capture.live_rate(
-                        fused,
-                        lambda pg=pg: pg.get("lr", self.lr),
-                        lambda pg=pg: (
-                            pg.get("momentum", self.momentum),
-                            pg.get("weight_decay", self.weight_decay),
-                            pg.get("dampening", self.dampening),
-                            pg.get("nesterov", self.nesterov),
-                            bool(pg.get("maximize", getattr(self, "maximize", False))),
-                        ),
-                    )
+                    def read_lr(pg=pg):
+                        return pg.get("lr", self.lr)
+
+                    def frozen(pg=pg):
+                        return (pg.get("momentum", self.momentum),
+                                pg.get("weight_decay", self.weight_decay),
+                                pg.get("dampening", self.dampening),
+                                pg.get("nesterov", self.nesterov),
+                                bool(pg.get("maximize", getattr(self, "maximize", False))))
+
+                    # The live scalar slot is float32. Retain a double rate
+                    # verbatim and recapture if the scheduler changes it.
+                    if isinstance(rate, jt.Var):
+                        step_capture.guard(frozen)
+                        step_capture.guard(lambda read=read_lr: _sgd_rate_key(read()))
+                    elif any(dtype_name(p.dtype) == "float64" for p, _, _ in active):
+                        step_capture.guard(frozen)
+                        step_capture.guard(read_lr)
+                    else:
+                        rate = step_capture.live_rate(fused, read_lr, frozen)
                 # The fused kernels take one first-step switch per launch, so
                 # buffers seeding now and buffers continuing their recurrence
                 # go in separate launches (`step` 1 and 2). Without momentum
                 # the switch is unused and the list stays one launch.
-                batches = [active_index]
-                if uses_momentum:
-                    batches = [
-                        [i for i in active_index if not initialized[i]],
-                        [i for i in active_index if initialized[i]],
-                    ]
-                for step, batch in zip((1, 2), batches):
-                    if not batch:
+                if not uses_momentum:
+                    batches = ((1, active),)
+                elif all(initialized):
+                    batches = ((2, active),)
+                else:
+                    first, continuing = [], []
+                    for i, entry in zip(active_index, active):
+                        (continuing if initialized[i] else first).append(entry)
+                    batches = ((1, first), (2, continuing))
+                for step, entries in batches:
+                    if not entries:
                         continue
                     if (
                         fused is _acl_fused_sgd_updates
-                        and len(batch) == len(pg["params"])
+                        and len(entries) == len(pg["params"])
                         and type(rate) in (float, int)
                     ):
                         params_b = pg["params"]
@@ -433,10 +540,12 @@ class SGD(Optimizer):
                             _update_many_preserve_dtype(vels_b, new_vels)
                         _update_many_preserve_dtype(params_b, new_params)
                         continue
-                    entries = [(pg["params"][i], pg["grads"][i], pg["values"][i]) for i in batch]
-                    updates = fused(
-                        entries, rate, momentum, weight_decay, dampening, nesterov, step
-                    )
+                    if maximize:
+                        updates = fused(entries, rate, momentum, weight_decay, dampening,
+                                        nesterov, step, maximize=True)
+                    else:
+                        updates = fused(entries, rate, momentum, weight_decay, dampening,
+                                        nesterov, step)
                     targets = []
                     values = []
                     for (p, _, v), (new_p, new_v) in zip(entries, updates):
@@ -456,7 +565,7 @@ class SGD(Optimizer):
                 # when they change.
                 step_capture.guard(
                     lambda pg=pg: (
-                        pg.get("lr", self.lr),
+                        _sgd_rate_key(pg.get("lr", self.lr)),
                         pg.get("momentum", self.momentum),
                         pg.get("weight_decay", self.weight_decay),
                         pg.get("dampening", self.dampening),
