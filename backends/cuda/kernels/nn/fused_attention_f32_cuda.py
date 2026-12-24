@@ -35,6 +35,7 @@ import weakref
 import jittor as jt
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 from jittor._core.flags import _output_requires_grad
+from jittor._runtime import step_capture
 from jittor._runtime.dispatch import register_kernel
 
 _MAX_HEAD_DIM = 128
@@ -3130,20 +3131,25 @@ def _row_delta_launch(d, call, strided=False):
 
 
 def _row_delta_fused_launch(d, call, dout_seq=None):
+    d_seq = bool(call.seq[0] if dout_seq is None else dout_seq)
+    return _row_delta_fused_source(d, call.source_key(), d_seq)
+
+
+@lru_cache(maxsize=256)
+def _row_delta_fused_source(d, key, d_seq):
+    call = _Call.from_key(key)
     lq, lk = call.lengths()
     heads = f"in0->shape[0] * {call.heads_expr()}"
     kernel = f"mea::row_delta_fused<{d}, {call.template()}>"
     rows_per_block = 16 if (d <= 64 and d % 4 == 0) else 8
     if call.packed_qkv:
         q_off = f"((long long)({call.heads_expr()}) * {d})"
-        d_seq = call.seq[0] if dout_seq is None else dout_seq
         ol_arg = _rows_args("in2", True, call.heads_expr(), 1)
         dol_arg = _rows_args("in1", d_seq, call.heads_expr(), 1)
         args = (f"in0_p, in0_p + {q_off}, in0_p + 2 * {q_off}, in1_p, in2_p, in3_p, out0_p, "
                 f"{lq}, {lk}, (int)({heads}), {float(call.scale)!r}f, {_RECOMPUTE_INV_ABOVE_FUSED!r}f, "
                 f"{call.args(4, extra_rows=[ol_arg, dol_arg])}")
     else:
-        d_seq = call.seq[0] if dout_seq is None else dout_seq
         ol_arg = _rows_args("in4", call.seq[0], call.heads_expr(), 1)
         dol_arg = _rows_args("in3", d_seq, call.heads_expr(), 1)
         args = (f"in0_p, in1_p, in2_p, in3_p, in4_p, in5_p, out0_p, {lq}, {lk}, (int)({heads}), "
@@ -3160,9 +3166,15 @@ def _row_delta_fused_launch(d, call, dout_seq=None):
 
 
 def _backward_launch(d, call, delta_type="double", dout_seq=None, strided=False):
+    d_seq = bool(call.seq[0] if dout_seq is None else dout_seq)
+    return _backward_source(d, call.source_key(), d_seq, delta_type, bool(strided))
+
+
+@lru_cache(maxsize=256)
+def _backward_source(d, key, d_seq, delta_type, strided):
+    call = _Call.from_key(key)
     lq_expr, lk_expr = call.lengths()
     heads = f"in0->shape[0] * {call.heads_expr()}"
-    d_seq = call.seq[0] if dout_seq is None else dout_seq
     if call.packed_qkv:
         q_off = f"((long long)({call.heads_expr()}) * {d})"
         dol_arg = _rows_args("in1", d_seq, call.heads_expr(), 1)
@@ -3308,6 +3320,7 @@ def _forward_launch(d, rpt, call, out_normalizer="out1_p", strided=False):
 #: the shape it was for. Transformers builds one mask a forward and hands it
 #: to every layer; the entry holds the mask, so its id is not reused.
 _LAST_MASK = [None, None, None, None]
+_NO_MASK = (0, None, (0, 0, 0, 0))
 
 
 def _mask_layout(mask, shape):
@@ -3318,7 +3331,7 @@ def _mask_layout(mask, shape):
     dimension gets stride 0.
     """
     if mask is None:
-        return 0, None, (0, 0, 0, 0)
+        return _NO_MASK
     last = _LAST_MASK
     if last[0] is not None and last[0]() is mask and last[1] == mask.var_ptr \
             and last[2] == shape and not _output_requires_grad(mask):
@@ -3457,12 +3470,33 @@ class _Call:
         # extra multiply+cast kernel per layer).
         self.seed = jt.random((2,)).stop_grad() if dropout_p > 0 else None
 
-    def extras(self):
+    def inputs(self, tensors):
+        """Append runtime inputs to a fresh operand list, in launch order."""
         if self.mask[0] == 3:
-            biases = list(self.mask[1])
-        else:
-            biases = [self.mask[1]] if self.mask[0] else []
-        return biases + ([self.seed] if self.seed is not None else [])
+            tensors.extend(self.mask[1])
+        elif self.mask[0]:
+            tensors.append(self.mask[1])
+        if self.seed is not None:
+            tensors.append(self.seed)
+        return tensors
+
+    def source_key(self):
+        # Never cache a tensor, even indirectly via self. The seed is read at
+        # runtime. Only its presence and the keep probability affect the text.
+        scale = float(self.scale)
+        return (bool(self.packed_qkv), bool(self.causal), self.mask[0], self.mask[2],
+                self.seq, self.group, scale if scale else repr(scale),
+                self.seed is not None, self.keep)
+
+    @staticmethod
+    def from_key(key):
+        call = object.__new__(_Call)
+        (call.packed_qkv, call.causal, kind, strides, call.seq, call.group,
+         scale, seeded, call.keep) = key
+        call.scale = float(scale)  # distinguish the literals 0.0f and -0.0f
+        call.mask = (kind, None, strides)
+        call.seed = True if seeded else None
+        return call
 
     def args(self, first_extra, grads=False, extra_rows=(), strided=False):
         index = first_extra
@@ -3550,11 +3584,34 @@ def _packed_qkv_rows_args(t, heads):
             f"(long long)3LL * {t}->shape[3] * {t}->shape[4], 1}}")
 
 
-#: The forward's launch source by everything it is formatted from: a model
-#: calls attention with the same settings in every layer, and formatting it
-#: was half of what building the operator cost in Python.
-_FORWARD_SOURCES = {}
-_SHORT_FORWARD_SOURCES = {}
+# Reuse the actual str objects: jt.code looks up (source, header) by
+# Python object identity before it reads the large CUDA header.
+@lru_cache(maxsize=256)
+def _forward_source(d, rpt, key):
+    return _forward_launch(d, rpt, _Call.from_key(key), "out1_p")
+
+
+@lru_cache(maxsize=256)
+def _short_forward_source(kernel, rows_per_block, key):
+    call = _Call.from_key(key)
+    heads = call.heads_expr()
+    mask_arg = _mask_args(call.mask, heads, 3 if call.mask[0] else 0)
+    rows = [_rows_args(f"in{i}", seq, heads, 1 if i == 0 else call.group)
+            for i, seq in enumerate(call.seq)]
+    lq_expr, lk_expr = call.lengths()
+    carveout = (
+        f"cudaFuncSetAttribute({kernel}, cudaFuncAttributePreferredSharedMemoryCarveout, 100);\n"
+        if "forward_short_tile" in kernel else ""
+    )
+    return (
+        carveout +
+        kernel +
+        f"<<<dim3(({lq_expr} + {rows_per_block - 1}) / {rows_per_block}, "
+        f"in0->shape[0] * {heads}), {rows_per_block * 32}>>>("
+        f"in0_p, in1_p, in2_p, out0_p, {lq_expr}, {lk_expr}, {float(call.scale)!r}f, "
+        f"{mask_arg}, {', '.join(rows)}, "
+        f"{_rows_args('out0', call.seq[0], heads, 1)});\n"
+    )
 
 
 def _use_short_forward(lq, lk, depth, batch_heads):
@@ -3576,23 +3633,36 @@ def _short_forward_kernel(d, lq, lk, causal, mask_kind):
     return f"mea_fwd::forward_short<{d}, {flags}>", _KERNELS, 4
 
 
-def _dense_storage_layout(tensor):
-    """A dense backing tensor, logical strides and its relative element offset.
+_VIEW_PRODUCERS = frozenset(("getitem", "reshape", "transpose", "fuse_transpose"))
 
-    CodeOp requires dense inputs. Passing the backing storage lets the kernel
-    read a view through Rows without an intermediate contiguous copy.
-    """
-    strides = tuple(int(s) for s in tensor._storage_strides())
-    if (any(int(n) == 0 for n in tensor.shape)
-            or strides[-1] != 1 or any(s < 0 for s in strides)):
-        return None
-    _VIEW_PRODUCERS = ("getitem", "reshape", "transpose", "fuse_transpose")
+
+def _has_gradient_observer(t):
+    # Native hooks live on the holder. Torch's retains_grad property reads
+    # that same dict (via _torch_object_state). Subclasses can use descriptors.
+    if type(t) is jt.Var and not t.__dict__:
+        return False
+    return (getattr(t, "_jittor_gradient_hooks", None)
+            or getattr(t, "_backward_hooks", None)
+            or getattr(t, "_retains_grad", False)
+            or getattr(t, "retains_grad", False))
+
+
+def _view_root(tensor, training):
+    """Walk storage views, including pending producers without a Python base."""
     root = tensor
-    seen = set()
+    depth = 0
     while not root._storage_is_contiguous():
-        if id(root) in seen:
+        # Short chains need no allocation. A cycle also repeats after hop 4.
+        if depth >= 4:
+            if depth == 4:
+                seen = set()
+            ptr = root.var_ptr
+            if ptr in seen:
+                return None
+            seen.add(ptr)
+        depth += 1
+        if training and (root.is_stop_grad() or _has_gradient_observer(root)):
             return None
-        seen.add(id(root))
         parent = root._view_base_object()
         if not isinstance(parent, jt.Var):
             if root._producer_name() not in _VIEW_PRODUCERS:
@@ -3602,14 +3672,34 @@ def _dense_storage_layout(tensor):
                 return None
             parent = inputs[0]
         root = parent
-    if (_jittor_dtype_name(root.dtype) != _jittor_dtype_name(tensor.dtype)
-            or int(root.placement_backend) != int(tensor.placement_backend)):
+    if training and not root.requires_grad:
+        return None
+    a, b = root.dtype, tensor.dtype
+    if a != b and _jittor_dtype_name(a) != _jittor_dtype_name(b):
+        return None
+    if root.placement_backend != tensor.placement_backend:
         return None
     if root.device_id >= 0 and tensor.device_id >= 0 and root.device_id != tensor.device_id:
         return None
-    offset = int(tensor._storage_offset()) - int(root._storage_offset())
-    end = offset + sum((int(n) - 1) * s for n, s in zip(tensor.shape, strides))
-    if offset < 0 or end >= int(root.numel()):
+    return root
+
+
+def _dense_storage_layout(tensor):
+    """A dense backing tensor, logical strides and its relative element offset.
+
+    CodeOp requires dense inputs. Passing the backing storage lets the kernel
+    read a view through Rows without an intermediate contiguous copy.
+    """
+    strides = tuple(tensor._storage_strides())
+    shape = tensor.shape
+    if 0 in shape or strides[-1] != 1 or min(strides) < 0:
+        return None
+    root = _view_root(tensor, training=False)
+    if root is None:
+        return None
+    offset = tensor._storage_offset() - root._storage_offset()
+    end = offset + sum((n - 1) * s for n, s in zip(shape, strides))
+    if offset < 0 or end >= root.numel():
         return None
     # A detached view can have a trainable backing tensor. Reading that root
     # must not restore the gradient connection the caller detached.
@@ -3618,12 +3708,13 @@ def _dense_storage_layout(tensor):
 
 def _forward_view(query, key, value, scale, causal, mask):
     """Gradient-free attention over views with a contiguous last dimension."""
-    if all(t._storage_is_contiguous() for t in (query, key, value)):
+    if (query._storage_is_contiguous() and key._storage_is_contiguous()
+            and value._storage_is_contiguous()):
         return None
     layouts = [_dense_storage_layout(t) for t in (query, key, value)]
     if any(layout is None for layout in layouts):
         return None
-    b, h, lq, d = (int(size) for size in query.shape)
+    b, h, lq, d = query.shape
     lk = int(key.shape[2])
     # When the query (or self-attention value, e.g. after RoPE materializes Q/K)
     # packs heads within each token, write the result the same way so unpacking
@@ -3636,10 +3727,23 @@ def _forward_view(query, key, value, scale, causal, mask):
              or (lq == lk and value_strides[1] == d and value_strides[2] >= h * d))
     )
     output_shape = (b, lq, h, d) if sequence_major else query.shape
-    output_rows = _rows_args('out0', sequence_major, str(h), 1)
     call = _Call(scale, causal, mask, (False, False, False), 0.)
+    header, src = _view_source(b, h, lq, lk, d, call.source_key(), sequence_major,
+                               tuple((st, off) for _, st, off in layouts))
+    output = jt.code(
+        output_shape, "float32",
+        call.inputs([layout[0] for layout in layouts]),
+        cuda_header=header, cuda_src=src)
+    return output._storage_permute((0, 2, 1, 3)) if sequence_major else output
+
+
+@lru_cache(maxsize=256)
+def _view_source(b, h, lq, lk, d, key, sequence_major, layouts):
+    call = _Call.from_key(key)
+    scale, causal, mask = call.scale, call.causal, call.mask
+    output_rows = _rows_args('out0', sequence_major, str(h), 1)
     pointers, rows = [], []
-    for index, (_, strides, offset) in enumerate(layouts):
+    for index, (strides, offset) in enumerate(layouts):
         pointers.append(f"(in{index}_p + {offset})")
         rows.append(f"mea::Rows{{{h}, {strides[0]}LL, {strides[1]}LL, {strides[2]}LL, 1}}")
     if _use_short_forward(lq, lk, d, b * h):
@@ -3667,11 +3771,7 @@ def _forward_view(query, key, value, scale, causal, mask):
             f"{_mask_args(mask, str(h), 3 if mask[0] else 0)}, {', '.join(rows)}, "
             f"mea::Dropout{{nullptr, 1.f}}, {output_rows}",
             threads="mea_fwd::THREADS")
-    output = jt.code(
-        output_shape, "float32",
-        [layout[0] for layout in layouts] + call.extras(),
-        cuda_header=header, cuda_src=src)
-    return output._storage_permute((0, 2, 1, 3)) if sequence_major else output
+    return header, src
 
 
 @lru_cache(maxsize=1)
@@ -3687,17 +3787,9 @@ def _native_vjp_factory():
 
 
 @lru_cache(maxsize=256)
-def _native_vjp_programs(d, rpt, causal, mask_kind, mask_strides, seq, scale,
-                         keep, seeded):
+def _native_vjp_programs(d, rpt, key):
     """Immutable launch programs shared by newly constructed attention Ops."""
-    call = object.__new__(_Call)
-    call.scale, call.causal = scale, causal
-    call.mask = (mask_kind, None, mask_strides)
-    call.seq, call.group, call.keep = seq, 1, keep
-    call.packed_qkv = False
-    # Only the presence of dropout enters source generation. The actual seed
-    # remains a fresh tensor input of each forward and its backward.
-    call.seed = True if seeded else None
+    call = _Call.from_key(key)
     forward = _forward_launch(d, rpt, call, "out1_p", strided=True)
     row = _row_delta_launch(d, call, strided=True)
     backward = _backward_launch(d, call, "double", strided=True)
@@ -3706,85 +3798,55 @@ def _native_vjp_programs(d, rpt, causal, mask_kind, mask_strides, seq, scale,
 
 def _native_forward(query, key, value, call):
     factory = _native_vjp_factory()
-    b, h, lq, d = (int(size) for size in query.shape)
+    b, h, lq, d = query.shape
     if call.seq[0]:
         h, lq = lq, h
     rpt = _choose_rpt(lq, b, h, d)
-    sources = _native_vjp_programs(
-        d, rpt, call.causal, call.mask[0], tuple(call.mask[2]), tuple(call.seq),
-        float(call.scale), call.keep, call.seed is not None)
+    sources = _native_vjp_programs(d, rpt, call.source_key())
     output = factory.attention_f32_with_native_vjp(
-        [query, key, value] + call.extras(), [query.shape, (b, h, lq, 2)],
+        call.inputs([query, key, value]), [query.shape, (b, h, lq, 2)],
         _KERNELS, *sources, bool(call.seq[0]))
     return output, None  # the native Op owns its saved normalizer
 
 
 def _forward(query, key, value, call, native_vjp=False, need_normalizer=True):
     if call.packed_qkv:
-        b, lq, _, h, d = (int(size) for size in query.shape)
+        b, lq, _, h, d = query.shape
         rpt = _choose_rpt(lq, b, h, d)
-        key_ = ("packed", d, rpt, call.causal, call.mask[0], call.mask[2],
-                float(call.scale), call.seed is not None, call.keep)
-        src = _FORWARD_SOURCES.get(key_)
-        if src is None:
-            src = _FORWARD_SOURCES[key_] = _forward_launch(d, rpt, call, "out1_p")
+        src = _forward_source(d, rpt, call.source_key())
         return jt.code(
             [(b, lq, h, d), (b, h, lq, 2)], ["float32", "float32"],
-            [query] + call.extras(),
+            call.inputs([query]),
             cuda_header=_KERNELS, cuda_src=src)
     if native_vjp:
         return _native_forward(query, key, value, call)
     if call.seq[0]:
-        b, lq, h, d = (int(size) for size in query.shape)
+        b, lq, h, d = query.shape
     else:
-        b, h, lq, d = (int(size) for size in query.shape)
+        b, h, lq, d = query.shape
     lk = int(key.shape[1] if call.seq[1] else key.shape[2])
     if not need_normalizer and call.seed is None and _use_short_forward(lq, lk, d, b * h):
         kernel, header, rows_per_block = _short_forward_kernel(d, lq, lk, call.causal, call.mask[0])
-        key_ = (kernel, call.mask[2], call.seq, call.group, float(call.scale))
-        src = _SHORT_FORWARD_SOURCES.get(key_)
-        if src is None:
-            heads = call.heads_expr()
-            mask_arg = _mask_args(call.mask, heads, 3 if call.mask[0] else 0)
-            rows = [_rows_args(f"in{i}", seq, heads, 1 if i == 0 else call.group)
-                    for i, seq in enumerate(call.seq)]
-            lq_expr, lk_expr = call.lengths()
-            carveout = (
-                f"cudaFuncSetAttribute({kernel}, cudaFuncAttributePreferredSharedMemoryCarveout, 100);\n"
-                if "forward_short_tile" in kernel else ""
-            )
-            src = _SHORT_FORWARD_SOURCES[key_] = (
-                carveout +
-                kernel +
-                f"<<<dim3(({lq_expr} + {rows_per_block - 1}) / {rows_per_block}, "
-                f"in0->shape[0] * {heads}), {rows_per_block * 32}>>>("
-                f"in0_p, in1_p, in2_p, out0_p, {lq_expr}, {lk_expr}, {float(call.scale)!r}f, "
-                f"{mask_arg}, {', '.join(rows)}, "
-                f"{_rows_args('out0', call.seq[0], heads, 1)});\n"
-            )
+        src = _short_forward_source(kernel, rows_per_block, call.source_key())
         out = jt.code(
-            query.shape, "float32", [query, key, value] + call.extras(),
+            query.shape, "float32", call.inputs([query, key, value]),
             cuda_header=header, cuda_src=src)
         return out, None
     # Four query rows a thread; one where that leaves the grid smaller than
     # the device, which is what BERT at batch 1 (24 tiles of 64) did.
     rpt = _choose_rpt(lq, b, h, d)
-    key_ = (d, rpt, call.causal, call.mask[0], call.mask[2], call.seq, call.group,
-            float(call.scale), call.seed is not None, call.keep)
-    src = _FORWARD_SOURCES.get(key_)
-    if src is None:
-        src = _FORWARD_SOURCES[key_] = _forward_launch(d, rpt, call, "out1_p")
+    src = _forward_source(d, rpt, call.source_key())
     return jt.code(
-        [query.shape, (b, h, lq, 2)], ["float32", "float32"], [query, key, value] + call.extras(),
+        [query.shape, (b, h, lq, 2)], ["float32", "float32"], call.inputs([query, key, value]),
         cuda_header=_KERNELS, cuda_src=src)
 
 
 def _row_delta_fused(query, key, value, grad_out, out, normalizer, call, dout_seq=None):
     if call.packed_qkv:
-        b, lq, _, h, d = (int(size) for size in query.shape)
+        b, lq, _, h, d = query.shape
         return jt.code(
             (b, h, lq), "float32",
-            [query, grad_out, out, normalizer] + call.extras(),
+            call.inputs([query, grad_out, out, normalizer]),
             cuda_header=_KERNELS,
             cuda_src=_row_delta_fused_launch(d, call, dout_seq=dout_seq))
     b = int(query.shape[0])
@@ -3793,7 +3855,7 @@ def _row_delta_fused(query, key, value, grad_out, out, normalizer, call, dout_se
     d = int(query.shape[3])
     return jt.code(
         (b, h, lq), "float32",
-        [query, key, value, grad_out, out, normalizer] + call.extras(),
+        call.inputs([query, key, value, grad_out, out, normalizer]),
         cuda_header=_KERNELS,
         cuda_src=_row_delta_fused_launch(d, call, dout_seq=dout_seq))
 
@@ -3804,7 +3866,7 @@ def _backward(query, key, value, grad_out, normalizer, delta, call, dout_seq=Non
         d = int(query.shape[4])
         return jt.code(
             query.shape, "float32",
-            [query, grad_out, normalizer, delta] + call.extras(),
+            call.inputs([query, grad_out, normalizer, delta]),
             cuda_header=_KERNELS,
             cuda_src=_backward_launch(d, call, delta_type, dout_seq=dout_seq))
     d = int(query.shape[3])
@@ -3817,14 +3879,14 @@ def _backward(query, key, value, grad_out, normalizer, delta, call, dout_seq=Non
                        for t, seq in ((key, call.seq[1]), (value, call.seq[2]))]
     return jt.code(
         [query.shape] + grad_shapes, ["float32"] * 3,
-        [query, key, value, grad_out, normalizer, delta] + call.extras(),
+        call.inputs([query, key, value, grad_out, normalizer, delta]),
         cuda_header=_KERNELS,
         cuda_src=_backward_launch(d, call, delta_type, dout_seq=dout_seq))
 
 
 def _sum_groups(grad, like, seq, group):
     """A per-query-head key/value gradient summed into `like`'s heads and layout."""
-    b, heads, length, d = (int(size) for size in grad.shape)
+    b, heads, length, d = grad.shape
     grad = grad.reshape((b, heads // group, group, length, d)).sum(2)
     return grad.transpose(0, 2, 1, 3) if seq else grad
 
@@ -3849,7 +3911,8 @@ class _FusedAttentionF32(jt.Function):
     def grad(self, grad_out):
         query, key, value, out, normalizer = self.saved
         call = self.call
-        grad_out = grad_out.float32()
+        if _jittor_dtype_name(grad_out.dtype) != "float32":
+            grad_out = grad_out.float32()
         dout_seq = call.seq[0]
         if not grad_out._storage_is_contiguous():
             # Unwrap a `(0, 2, 1, 3)` transpose view without copying, or
@@ -3881,83 +3944,46 @@ def _packed_qkv_root_for_training(query, key, value):
     """Return differentiable dense ``(b, s, 3, h, d)`` root if ``q, k, v`` are
     hook-free view slices (or capture-time pending `.contiguous()` copies of
     view slices) of one contiguous packed QKV tensor, else None."""
-    if tuple(query.shape) != tuple(key.shape) or tuple(query.shape) != tuple(value.shape):
+    shape = tuple(query.shape)
+    if shape != tuple(key.shape) or shape != tuple(value.shape) or jt.flags.no_grad:
         return None
-    b, h, s, d = (int(size) for size in query.shape)
-    if b <= 0 or h <= 0 or s <= 0 or d <= 0:
+    b, h, s, d = shape
+    if min(shape) <= 0:
         return None
-    unwrapped = []
-    allow_unwrap = None
-    for t in (query, key, value):
-        cur = t
-        if cur._is_pending_contiguous():
-            if allow_unwrap is None:
-                from jittor._runtime import step_capture
-                allow_unwrap = step_capture.tracing() or step_capture.active()
-            if (allow_unwrap
-                    and not getattr(cur, "_retains_grad", False)
-                    and not getattr(cur, "retains_grad", False)
-                    and not getattr(cur, "_backward_hooks", None)
-                    and not getattr(cur, "_jittor_gradient_hooks", None)):
-                cur = cur._input(0)
-        unwrapped.append(cur)
-    query, key, value = unwrapped
-    if all(t._storage_is_contiguous() for t in (query, key, value)):
+    tensors = (query, key, value)
+    if (query._is_pending_contiguous() or key._is_pending_contiguous()
+            or value._is_pending_contiguous()):
+        if step_capture.tracing() or step_capture.active():
+            tensors = tuple(t._input(0) if t._is_pending_contiguous()
+                            and not _has_gradient_observer(t) else t for t in tensors)
+    if (tensors[0]._storage_is_contiguous() and tensors[1]._storage_is_contiguous()
+            and tensors[2]._storage_is_contiguous()):
         return None
-    expected = (3 * s * h * d, d, 3 * h * d, 1)
-    for t in (query, key, value):
-        if not _output_requires_grad(t):
+    row = h * d
+    expected = (3 * s * row, d, 3 * row, 1)
+    root = None
+    for index, t in enumerate(tensors):
+        if not t.requires_grad:
             return None
-        st = tuple(int(v) for v in t._storage_strides())
-        if len(st) != 4 or st[-1] != 1 or any(v < 0 for v in st):
-            return None
-        for dim_size, actual_s, exp_s in zip((b, h, s, d), st, expected):
-            if dim_size > 1 and actual_s != exp_s:
+        st = tuple(t._storage_strides())
+        if st != expected:
+            if len(st) != 4 or st[-1] != 1 or min(st) < 0:
                 return None
-    # Walk the differentiable view chain (using Python view records when present,
-    # or pure-view pending graph producers when intermediate holders were
-    # dropped, as in `qkv.split(c, dim=2)`).
-    _VIEW_PRODUCERS = ("getitem", "reshape", "transpose", "fuse_transpose")
-    roots_diff = []
-    for t in (query, key, value):
-        cur = t
-        seen = set()
-        while not cur._storage_is_contiguous():
-            if id(cur) in seen:
-                return None
-            seen.add(id(cur))
-            if (cur.is_stop_grad()
-                    or getattr(cur, "_jittor_gradient_hooks", None)
-                    or getattr(cur, "_backward_hooks", None)
-                    or getattr(cur, "_retains_grad", False)
-                    or getattr(cur, "retains_grad", False)):
-                return None
-            nxt = cur._view_base_object()
-            if not isinstance(nxt, jt.Var):
-                if cur._producer_name() not in _VIEW_PRODUCERS:
+            for size, stride, exp in zip(shape, st, expected):
+                if size > 1 and stride != exp:
                     return None
-                inputs = cur._inputs()
-                if not inputs or not isinstance(inputs[0], jt.Var):
-                    return None
-                nxt = inputs[0]
-            cur = nxt
-        if not _output_requires_grad(cur):
+        cur = _view_root(t, training=True)
+        if cur is None:
             return None
-        if (_jittor_dtype_name(cur.dtype) != _jittor_dtype_name(t.dtype)
-                or int(cur.placement_backend) != int(t.placement_backend)):
+        if root is None:
+            root = cur
+            if root.numel() != b * s * 3 * row:
+                return None
+            root_off = root._storage_offset()
+        elif cur.var_ptr != root.var_ptr:
             return None
-        if cur.device_id >= 0 and t.device_id >= 0 and cur.device_id != t.device_id:
+        if t._storage_offset() - root_off != index * row:
             return None
-        roots_diff.append(cur)
-    root = roots_diff[0]
-    if roots_diff[1].var_ptr != root.var_ptr or roots_diff[2].var_ptr != root.var_ptr:
-        return None
-    if int(root.numel()) != b * s * 3 * h * d:
-        return None
-    root_off = int(root._storage_offset())
-    offsets = [int(t._storage_offset()) - root_off for t in (query, key, value)]
-    if offsets != [0, h * d, 2 * h * d]:
-        return None
     return root.reshape((b, s, 3, h, d))
 
 
@@ -3968,8 +3994,7 @@ def _physical(t, preserve_gradient_edge=False):
         return t, False
     if t._is_pending_contiguous():
         allow_unwrap = not preserve_gradient_edge
-        if not allow_unwrap and not getattr(t, "_retains_grad", False):
-            from jittor._runtime import step_capture
+        if not allow_unwrap and not _has_gradient_observer(t):
             allow_unwrap = step_capture.tracing() or step_capture.active()
         if allow_unwrap:
             view = t._input(0)
@@ -3985,7 +4010,7 @@ def _physical(t, preserve_gradient_edge=False):
     if not is_view and tuple(t._producer_transpose_axes()) != (0, 2, 1, 3):
         if (not preserve_gradient_edge and len(t.shape) == 4
                 and not t._storage_is_contiguous() and not t._storage_offset()):
-            b, h, s, d = (int(size) for size in t.shape)
+            b, h, s, d = t.shape
             if min(b, h, s, d) > 0:
                 expected = (s * h * d, d, h * d, 1)
                 if not any(size > 1 and stride != exp
@@ -4010,7 +4035,9 @@ def _physical(t, preserve_gradient_edge=False):
 
 def _supports(query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False,
               scale=None, allow_reduced_precision=False):
-    if not all(_jittor_dtype_name(t.dtype) == "float32" for t in (query, key, value)):
+    if (_jittor_dtype_name(query.dtype) != "float32"
+            or _jittor_dtype_name(key.dtype) != "float32"
+            or _jittor_dtype_name(value.dtype) != "float32"):
         return False
     # Specialized 64x64 FP32 FlashAttention-2 forward/backward for 32 <= D <= 64 (D % 4 == 0)
     # outperforms materialized batched scores even during CUDA-graph capture.
@@ -4048,19 +4075,21 @@ def _fused_attention_f32(query, key, value, attn_mask=None, dropout_p=0.0,
     # A mask used to decline outright, and Transformers builds an explicit
     # causal one whenever `torch.compiler.is_compiling()` -- so a captured
     # Qwen3 step materialized every [L, L] score matrix instead.
-    b, h, lq, _ = (int(size) for size in query.shape)
+    b, h, lq, _ = query.shape
     lk = int(key.shape[2])
     training = _output_requires_grad(query, key, value)
     if training and jt.core.backend_deterministic_algorithms_enabled():
         return None
-    shape = (b, h, lq, lk)
-    mask = None
-    if not training and not dropout_p and not _use_short_forward(lq, lk, query.shape[-1], b * h):
-        mask = _factorized_mask(attn_mask, shape)
-    if mask is None:
-        mask = _mask_layout(attn_mask, shape)
-    if mask is None:
-        return None
+    mask = _NO_MASK
+    if attn_mask is not None:
+        shape = (b, h, lq, lk)
+        mask = None
+        if not training and not dropout_p and not _use_short_forward(lq, lk, query.shape[-1], b * h):
+            mask = _factorized_mask(attn_mask, shape)
+        if mask is None:
+            mask = _mask_layout(attn_mask, shape)
+        if mask is None:
+            return None
     scale = float(scale) if scale is not None else float(query.shape[3]) ** -0.5
     if not training and not dropout_p and group == 1:
         viewed = _forward_view(query, key, value, scale, bool(is_causal), mask)
@@ -4073,13 +4102,13 @@ def _fused_attention_f32(query, key, value, attn_mask=None, dropout_p=0.0,
                          dropout_p, 1, packed_qkv=True, packed_qkv_var=packed_qkv)
             out = _FusedAttentionF32.apply(query, key, value, call)
             return out.transpose(0, 2, 1, 3)
-    (query, q_seq), (key, k_seq), (value, v_seq) = (
-        _physical(t, preserve_gradient_edge=training) for t in (query, key, value))
+    query, q_seq = _physical(query, training)
+    key, k_seq = _physical(key, training)
+    value, v_seq = _physical(value, training)
     call = _Call(scale, bool(is_causal), mask, (q_seq, k_seq, v_seq), dropout_p, group)
     if training:
         # Ordinary non-grouped training builds the same backward with native
         # graph operations. Kept/captured graphs retain their existing owner.
-        from jittor._runtime import step_capture
         native_vjp = (group == 1 and not jt.flags.keep_graph
                       and not step_capture.active() and not step_capture.tracing()
                       and _native_vjp_factory().native_vjp_enabled)
