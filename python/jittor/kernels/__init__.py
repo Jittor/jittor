@@ -16,6 +16,7 @@ __all__ = [
     "has_acl_fused_infer_attention", "acl_fused_infer_attention",
     "acl_paged_incre_flash_attention", "acl_incre_flash_attention",
     "acl_rotary_position_embedding",
+    "acl_pack_linear_weight", "acl_packed_linear",
     "acl_pack_int8_weight_nz", "acl_weight_quant_matmul_nz",
     "acl_gemma_rms_norm",
 ]
@@ -339,6 +340,18 @@ def acl_rotary_position_embedding(*args, **kwargs):
     """Construct an ACL RotaryPositionEmbedding operator instance."""
     from jittor.backends.acl.kernels.ops.rope_op import RotaryPositionEmbeddingACL
     return RotaryPositionEmbeddingACL(*args, **kwargs)
+
+
+def acl_pack_linear_weight(weight):
+    """Pack a 2D BF16/FP16 weight into ACL FRACTAL_NZ layout."""
+    from jittor.backends.acl.inference import pack_linear_weight
+    return pack_linear_weight(weight)
+
+
+def acl_packed_linear(x, packed_weight, in_features, out_features, bias=None):
+    """Run ACL linear GEMM against a FRACTAL_NZ packed weight."""
+    from jittor.backends.acl.inference import packed_linear
+    return packed_linear(x, packed_weight, in_features, out_features, bias=bias)
 
 
 def acl_pack_int8_weight_nz(weight):
