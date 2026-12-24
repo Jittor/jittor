@@ -41,7 +41,6 @@ VarPtr try_eager_cuda_code(const NanoVector& shape, NanoString dtype, Var* const
     }
     TryExecutorEntryScope entry;
     if (!entry.owns) return {};
-    backend_compute_stream_acquire();
     // Normal batches acquire/release this same stream under the same lock.
     // Once the worker is idle (entry.owns && !async_exec_inflight), acquire
     // transfers stream ownership via a non-blocking GPU event wait.
@@ -50,10 +49,13 @@ VarPtr try_eager_cuda_code(const NanoVector& shape, NanoString dtype, Var* const
     launch.origin = capture_launch_origin();
     std::strncpy(launch.name, name, sizeof(launch.name) - 1);
     LaunchOperationScope launch_scope(launch);
-    record_active_launch(backend_stream(placement.device, BackendStreamKind::Compute));
+    DirectLaunchScope launch_guard;
+    const auto compute_stream = launch_guard.begin_compute(placement.device, true);
+    LaunchErrorScope error_scope(placement.device, true,
+                                 reinterpret_cast<uintptr_t>(compute_stream.handle));
     StepTraceDirectOpScope trace(name, placement.device.index, output->size);
     kernel.launch(inputs, output, kernel);
-    backend_compute_stream_release(1ull << placement.device.index);
+    launch_guard.complete();
     output->finish_pending_liveness();
     return output;
 }

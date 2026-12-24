@@ -157,7 +157,10 @@ DispatchContext query_dispatch(const Inputs& inputs) {
     // Like Op::execution_backend for dual-source ops, runtime policy selects
     // the implementation even when an input is pending or staged on the host.
     if (!runtime_use_cuda()) return {backend_ops(BackendId::Cpu).name, -1};
-    if (device < 0) device = runtime_device_state().current_device;
+    if (device < 0) {
+        const int isolated_dev = thread_execution_device_override();
+        device = isolated_dev >= 0 ? isolated_dev : runtime_device_state().current_device;
+    }
     USER_CHECK(device >= 0)
         << "Accelerator dispatch requires an initialized current device";
     return {backend_ops(accelerator_backend_id()).name, device};
