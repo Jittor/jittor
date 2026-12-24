@@ -7,14 +7,18 @@ import jittor as jt
 from jittor._runtime.core_api import _output_requires_grad
 
 from ... import _arg_policy
+from ._layout import channels_last_source
+from .activation import offer_activation
 from ._amp import prefers_half as _amp_prefers_half
 from ..backends import hooks as _backend_hooks
+from jittor._runtime import dispatch as _dispatch
 from jittor._runtime.dispatch import dispatch_context, select_kernel as _select_kernel
 from jittor._runtime.amp_context import torch_autocast_active_for
 from jittor.backends.cuda.kernels.nn.batch_norm_training_cuda import (
     _batch_norm_cuda,
     _batch_norm_cuda_statistics,
     _batch_norm_eval_cuda,
+    _supports_batch_norm_eval,
 )
 from jittor.backends.cuda.kernels.nn.group_norm_cuda import _group_norm_cuda
 from jittor.backends.cuda.kernels.nn.layer_norm_cuda import _layer_norm_no_grad_cuda
@@ -22,6 +26,9 @@ from jittor.backends.cuda.kernels.nn.layer_norm_training_cuda import _layer_norm
 
 _ORIG_LN_CUDA = _layer_norm_cuda
 _ORIG_LN_NO_GRAD_CUDA = _layer_norm_no_grad_cuda
+_ORIG_BN_EVAL_CUDA = _batch_norm_eval_cuda
+_ORIG_BACKEND_HOOKS = _backend_hooks
+_ORIG_DISPATCH_CONTEXT = dispatch_context
 _ACL_FAST_LAYER_NORM = getattr(jt.core, "_acl_fast_layer_norm", None)
 
 
@@ -150,8 +157,9 @@ def _affine(xhat, weight, bias, num_features, ndim):
 
 def _cast_half_output(out, x):
     """Preserve float16/bfloat16 activation dtype after FP32 normalization."""
-    if out.dtype != x.dtype and _jittor_dtype_name(x.dtype) in ("float16", "bfloat16"):
-        return out.cast(x.dtype)
+    dtype = x.dtype
+    if out.dtype != dtype and _jittor_dtype_name(dtype) in ("float16", "bfloat16"):
+        return out.cast(dtype)
     return out
 
 
@@ -219,106 +227,172 @@ def _batch_norm_train(x, dims, weight, bias, eps, sync=False, process_group=None
     return _cast_half_output(_affine(xhat, weight, bias, x.shape[1], x.ndim), x), xmean, xvar
 
 
+@lru_cache(maxsize=1)
+def _eval_requires_grad(generation):
+    # The built-in predicate always declines no_grad. Check *all* entries,
+    # including wildcard and other backend providers, once per registry change.
+    with _dispatch._lock:
+        return all(entry.supports is _supports_batch_norm_eval
+                   for (op, _), entries in _dispatch._kernels.items()
+                   if op == "nn.batch_norm.eval" for entry in entries)
+
+
 def _batch_norm_eval(x, dims, running_mean, running_var, weight, bias, eps):
     """Eval-mode batch norm: normalize with the tracked statistics."""
-    backend = _backend_hooks.batch_norm_eval_cuda or _batch_norm_eval_cuda
-    fast = backend(
-        x, weight, bias, running_mean, running_var, eps)
-    if fast is not None:
-        return fast
+    no_grad = jt.flags.no_grad
+    # The read-only legacy hook proxies the same registry as the optional
+    # kernel. Respect an explicit replacement and any custom selector/context.
+    backend = (
+        _backend_hooks.__dict__.get("batch_norm_eval_cuda")
+        if _backend_hooks is _ORIG_BACKEND_HOOKS
+        else getattr(_backend_hooks, "batch_norm_eval_cuda", None)
+    )
+    if (backend is not None or not no_grad
+            or _batch_norm_eval_cuda is not _ORIG_BN_EVAL_CUDA
+            or _dispatch.select_kernel is not _select_kernel
+            or _dispatch.dispatch_context is not _ORIG_DISPATCH_CONTEXT
+            or not _eval_requires_grad(_dispatch.generation)):
+        fast = (backend or _batch_norm_eval_cuda)(
+            x, weight, bias, running_mean, running_var, eps)
+        if fast is not None:
+            return fast
     scale, shift = _batch_norm_eval_coefficients(running_mean, running_var, weight, bias, eps)
-    offer = getattr(x, "_jt_depthwise_affine", None)
-    if (offer is not None and offer[0] == x.id and not x.is_finished
-            and jt.flags.no_grad and not jt.flags.amp_reg
-            and all(isinstance(term, jt.Var) and term.dtype == x.dtype
-                    and tuple(term.shape) == (x.shape[1],) for term in (scale, shift))):
-        build = offer[1]
+    if no_grad:
+        attrs = getattr(x, "__dict__", None)
+        if attrs:
+            depthwise = attrs.get("_jt_depthwise_affine")
+            conv = attrs.get("_jt_conv_affine")
+            if depthwise is not None or conv is not None:
+                fused = _batch_norm_affine_offer(x, scale, shift, depthwise, conv)
+                if fused is not None:
+                    return fused
+    return _cast_half_output(x * scale.broadcast(x, dims) + shift.broadcast(x, dims), x)
+
+
+def _batch_norm_affine_offer(x, scale, shift, depthwise, conv):
+    """Only convolution outputs need to check epilogue eligibility or build closures."""
+    if (x.is_finished or jt.flags.amp_reg
+            or not isinstance(scale, jt.Var) or not isinstance(shift, jt.Var)):
+        return None
+    channels = x.shape[1]
+    if (scale.ndim != 1 or shift.ndim != 1
+            or scale.shape[0] != channels or shift.shape[0] != channels):
+        return None
+    dtype, sd, bd = x.dtype, scale.dtype, shift.dtype
+    if depthwise is not None and depthwise[0] == x.id and sd == dtype and bd == dtype:
+        build = depthwise[1]
         fused = build(scale, shift)
         if fused is not None:
-            from .activation import offer_activation
-
-            stamps = scale._saved_storage_version(), shift._saved_storage_version()
+            scale_stamp, shift_stamp = scale._saved_storage_version(), shift._saved_storage_version()
 
             def activate(kind):
                 if (kind == "silu" and jt.flags.no_grad and not jt.flags.amp_reg
-                        and (scale._saved_storage_version(), shift._saved_storage_version()) == stamps):
+                        and scale._saved_storage_version() == scale_stamp
+                        and shift._saved_storage_version() == shift_stamp):
                     return build(scale, shift, silu=True)
                 return None
 
             offer_activation(fused, activate)
             return fused
-    conv_offer = getattr(x, "__dict__", {}).get("_jt_conv_affine")
-    if (conv_offer is not None and conv_offer[0] == x.id and not x.is_finished
-            and jt.flags.no_grad and not jt.flags.amp_reg
-            and all(isinstance(term, jt.Var)
-                    and tuple(term.shape) == (x.shape[1],)
-                    and (term.dtype == x.dtype or _jittor_dtype_name(term.dtype) == "float32")
-                    for term in (scale, shift))):
-        build_conv = conv_offer[1]
-        built = build_conv(scale=scale, shift=shift)
-        if built is not None:
-            from .activation import offer_activation
-            from ._layout import channels_last_source
+    if (conv is None or conv[0] != x.id
+            or (sd != dtype and _jittor_dtype_name(sd) != "float32")
+            or (bd != dtype and _jittor_dtype_name(bd) != "float32")):
+        return None
+    build_conv = conv[1]
+    built = build_conv(scale=scale, shift=shift)
+    if built is None:
+        return None
+    fused_view, fused_storage = built
+    scale_stamp, shift_stamp = scale._saved_storage_version(), shift._saved_storage_version()
 
-            fused_view, fused_storage = built
-            stamps = scale._saved_storage_version(), shift._saved_storage_version()
+    def can_activate(kind):
+        return (kind in ("relu", "silu", "gelu_tanh", "sigmoid")
+                and jt.flags.no_grad and not jt.flags.amp_reg
+                and scale._saved_storage_version() == scale_stamp
+                and shift._saved_storage_version() == shift_stamp)
 
-            def _conv_activate(kind):
-                if (kind in ("relu", "silu", "gelu_tanh", "sigmoid")
-                        and jt.flags.no_grad and not jt.flags.amp_reg
-                        and (scale._saved_storage_version(), shift._saved_storage_version()) == stamps):
-                    res = build_conv(scale=scale, shift=shift, act=kind)
-                    return None if res is None else res[0]
-                return None
+    def activate_conv(kind):
+        if not can_activate(kind):
+            return None
+        res = build_conv(scale=scale, shift=shift, act=kind)
+        return None if res is None else res[0]
 
-            def _conv_residual(kind, r, storage=False):
-                if (kind in ("relu", "silu", "gelu_tanh", "sigmoid")
-                        and jt.flags.no_grad and not jt.flags.amp_reg
-                        and (scale._saved_storage_version(), shift._saved_storage_version()) == stamps):
-                    r_nhwc = r if storage else channels_last_source(r)
-                    if r_nhwc is None:
-                        return None
-                    res = build_conv(scale=scale, shift=shift, residual=r_nhwc, act=kind)
-                    return None if res is None else res[0]
-                return None
+    def activate_residual(kind, r, storage=False):
+        if not can_activate(kind):
+            return None
+        r_nhwc = r if storage else channels_last_source(r)
+        if r_nhwc is None:
+            return None
+        res = build_conv(scale=scale, shift=shift, residual=r_nhwc, act=kind)
+        return None if res is None else res[0]
 
-            offer_activation(fused_view, _conv_activate, residual=_conv_residual, storage=fused_storage)
-            return fused_view
-    return _cast_half_output(x * scale.broadcast(x, dims) + shift.broadcast(x, dims), x)
+    offer_activation(fused_view, activate_conv, residual=activate_residual, storage=fused_storage)
+    return fused_view
 
 
-#: Where the tracked statistics keep the per-channel scale and shift an
-#: inference batch norm was last computed with, and what they were computed
-#: from.
 _EVAL_COEFFICIENTS = "_jittor_batch_norm_eval_coefficients"
 
 
-def _batch_norm_eval_coefficients(running_mean, running_var, weight, bias, eps):
-    """``(weight / sqrt(var + eps), bias - mean * scale)``, kept between calls.
+def _eval_scalar_token(value):
+    """Hashable/comparable token for non-Var scalar affine arguments."""
+    if isinstance(value, (int, float)):
+        return type(value), value
+    if getattr(value, "ndim", None) == 0 and hasattr(value, "item"):
+        return type(value), getattr(value, "dtype", None), value.item()
+    return None
 
-    They only change when a parameter or a statistic does, and every one of
-    those changes rebinds the holder to a new Var -- so the Vars' identities
-    are the key. Recomputing them was a kernel per batch norm per step: 53 of
-    a batch-1 ResNet-50's 212, and a tenth of its device time. Only when no
-    gradient flows through them: a kept Var must not carry one step's
-    graph into the next.
+
+def _batch_norm_eval_coefficients(running_mean, running_var, weight, bias, eps):
+    """Keep one scale/shift pair on the variance while its inputs are unchanged.
+
+    A host cache stamp includes the Var id, storage identity and mutation
+    counter. An empty stamp means external writes cannot be tracked. Keep
+    the pair together in a 2-tuple so the pointer-only native reader defers
+    to this versioned path instead of reusing stale in-place mutations or
+    bypassing dynamically registered eval kernels.
     """
     weight = 1.0 if weight is None else weight
     bias = 0.0 if bias is None else bias
+    flags = jt.flags
+    no_grad = flags.no_grad
+    w_var = isinstance(weight, jt.Var)
+    b_var = isinstance(bias, jt.Var)
     tracked = isinstance(running_var, jt.Var) and isinstance(running_mean, jt.Var)
-    inputs = (weight, bias, running_mean, running_var)
-    keep = tracked and (jt.flags.no_grad or all(
-        v.is_stop_grad() for v in inputs if isinstance(v, jt.Var)))
+    keep = (tracked and (no_grad or (
+        (not w_var or weight.is_stop_grad()) and (not b_var or bias.is_stop_grad())
+        and running_mean.is_stop_grad() and running_var.is_stop_grad())))
+    attrs = getattr(running_var, "__dict__", None) if tracked else None
     if keep:
-        key = tuple(v.var_ptr if isinstance(v, jt.Var) else v for v in inputs) + (float(eps),)
-        cached = getattr(running_var, _EVAL_COEFFICIENTS, None)
-        if cached is not None and cached[0] == key:
-            return cached[1], cached[2]
+        m = running_mean._host_cache_version()
+        v = running_var._host_cache_version()
+        w = weight._host_cache_version() if w_var else _eval_scalar_token(weight)
+        b = bias._host_cache_version() if b_var else _eval_scalar_token(bias)
+        eps_f = float(eps)
+        ctx = _dispatch.dispatch_context()
+        backend = ctx.backend
+        device_id = ctx.device_id
+        amp_reg = flags.amp_reg
+        if m and v and w and b:
+            cached = attrs.get(_EVAL_COEFFICIENTS) if attrs is not None else None
+            if cached is not None:
+                key = cached[0]
+                if (key[0] == m and key[1] == v
+                        and key[2] is w_var and key[3] == w
+                        and key[4] is b_var and key[5] == b
+                        and key[6] == eps_f and key[7] == no_grad
+                        and key[8] == amp_reg and key[9] == backend
+                        and key[10] == device_id):
+                    return cached[1]
+        else:
+            keep = False
     scale = weight / jt.sqrt(running_var + eps)
-    shift = bias - running_mean * scale
+    pair = scale, bias - running_mean * scale
     if keep:
-        setattr(running_var, _EVAL_COEFFICIENTS, (key, scale, shift))
-    return scale, shift
+        key = (m, v, w_var, w, b_var, b, eps_f, no_grad, amp_reg, backend, device_id)
+        setattr(running_var, _EVAL_COEFFICIENTS, (key, pair))
+    elif attrs is not None:
+        attrs.pop(_EVAL_COEFFICIENTS, None)
+    return pair
 
 
 def _unbiased(var, x, dims, world_size=1, total_count=None):
@@ -335,6 +409,9 @@ def _unbiased(var, x, dims, world_size=1, total_count=None):
     return var * (count / (count - 1)) if count > 1 else var
 
 
+_BATCH_NORM_DIMS = ((), (), (0,), (0, 2), (0, 2, 3), (0, 2, 3, 4))
+
+
 def batch_norm(x, running_mean, running_var, weight=1, bias=0, training=False,
                momentum=0.1, eps=1e-05):
     """Batch normalization, ``torch.nn.functional.batch_norm``'s signature.
@@ -346,12 +423,15 @@ def batch_norm(x, running_mean, running_var, weight=1, bias=0, training=False,
     """
     weight = 1.0 if weight is None else weight
     bias = 0.0 if bias is None else bias
-    num_features = next((int(v.shape[0]) for v in (running_mean, weight)
-                         if isinstance(v, jt.Var)), None)
+    if isinstance(running_mean, jt.Var):
+        num_features = int(running_mean.shape[0])
+    else:
+        num_features = int(weight.shape[0]) if isinstance(weight, jt.Var) else None
     _check_batch_norm_input(x, num_features, "batch_norm")
-    dims = [0] + list(range(2, x.ndim))
-    tracking = isinstance(running_mean, jt.Var) and isinstance(running_var, jt.Var)
+    ndim = x.ndim
+    dims = _BATCH_NORM_DIMS[ndim] if ndim < len(_BATCH_NORM_DIMS) else (0, *range(2, ndim))
     if training:
+        tracking = isinstance(running_mean, jt.Var) and isinstance(running_var, jt.Var)
         norm_x, xmean, xvar = _batch_norm_train(x, dims, weight, bias, eps)
         if tracking:
             _update_running_stat(running_mean, xmean, momentum)
