@@ -169,7 +169,8 @@ def _transformers_grouped_mm_fallback(input, weight, offs=None, *, offsets=None)
             raise RuntimeError("grouped_mm offsets must be nondecreasing and within the input rows")
         start = end
     context = get_install_context(jt)
-    with tensor_frontend(context.state["Var"], like=input):
+    from jittor._core.var import device_scope_like
+    with device_scope_like(input, prefer_reference=True), tensor_frontend(context.state["Var"], like=input):
         # Each weight's existing transpose/view is passed to matmul. One join
         # replaces repeated writes through slices of a large destination; no
         # operand data are transferred through the host.

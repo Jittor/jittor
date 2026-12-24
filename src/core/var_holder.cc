@@ -3287,7 +3287,8 @@ VarHolder* VarHolder::rebind_detached(VarHolder* v) {
 }
 
 VarHolder* VarHolder::assign_impl(VarHolder* v, bool preserve_grad_policy, bool detached) {
-    if (var->is_meta != v->var->is_meta && metadata_write(this, v)) return this;
+    // Detached rebinding replaces the holder without reading either storage.
+    if (!detached && var->is_meta != v->var->is_meta && metadata_write(this, v)) return this;
     if (!detached && preserve_grad_policy && autograd_policy.preserve_requires_grad_on_assignment) {
         v->set_requires_grad_impl(get_requires_grad());
     }
