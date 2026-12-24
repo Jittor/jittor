@@ -5,6 +5,7 @@
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
 #include <chrono>
+#include <cmath>
 #include <limits>
 #include <algorithm>
 #include <functional>
@@ -12,17 +13,18 @@
 #include "codegen/opt/pass_manager.h"
 #include "codegen/jit_compiler.h"
 #include "core/fused_op.h"
+#include "runtime/backend.h"
 
 namespace jittor {
 
 DEFINE_FLAG(int, jit_search_kernel, 0, "Jit search for the fastest kernel.");
 DEFINE_FLAG(int, jit_search_warmup, 2,
     "Untimed runs of a candidate kernel before the jit kernel search starts "
-    "timing it, so the measurement is not paying for cold caches.");
+    "timing it, so the measurement is not paying for cold caches. Negative values mean no warmup.");
 DEFINE_FLAG(int, jit_search_rerun, 10,
     "Timed runs of a candidate kernel per measurement. The search keeps the "
     "minimum, so a higher value costs proportionally more search time and is "
-    "less sensitive to other load on the machine.");
+    "less sensitive to other load on the machine. At least one run is timed.");
 DEFINE_FLAG(int, jit_search_timeout, 0,
     "Wall-clock budget in seconds for the jit kernel search, 0 means no limit. "
     "The search compiles and times one kernel per combination of the tuner's "
@@ -60,24 +62,54 @@ int64_t Searcher::get_time_of_current_choices() {
     string src = pm.all.to_string();
     // compile
     auto jit_entry = oc->compile(jit_key, src);
-    for (int i=0; i<jit_search_warmup; i++) jit_entry((Op*)op);
-    // Time each repetition and keep the fastest rather than summing them. The
-    // sum lets a single interrupted run -- a page fault, another process taking
-    // the core -- decide which candidate wins, and on a busy machine the search
-    // then picks an order that is not actually faster. The minimum is the usual
-    // robust statistic here. Callers divide by jit_search_rerun to report a
-    // per-run figure, so scale back up and leave that arithmetic alone.
+    const int warmup = std::max(0, jit_search_warmup);
+    const int reruns = std::max(1, jit_search_rerun);
+    for (int i = 0; i < warmup; ++i) jit_entry(op);
+
+    // Keep the fastest single run in ns so a stall cannot decide the winner.
     int64_t best_ns = std::numeric_limits<int64_t>::max();
-    for (int i=0; i<jit_search_rerun; i++) {
-        auto start = std::chrono::high_resolution_clock::now();
-        jit_entry((Op*)op);
-        auto finish = std::chrono::high_resolution_clock::now();
-        auto ns = (int64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
-            finish-start).count();
-        // 25ns function call overhead
-        best_ns = std::min(best_ns, (int64_t)(ns - 25));
+    if (op->executes_on_accelerator()) {
+        // The executor has selected the target device and entered any stream
+        // relay needed by generated kernels. The start event follows warmup.
+        const auto& ops = backend_ops(op->execution_backend());
+        const Device device{ops.id, ops.current_device()};
+        const auto stream = backend_stream(device, BackendStreamKind::Compute);
+        struct TimingEvent {
+            BackendEvent event;
+            explicit TimingEvent(Device device) : event(backend_event(device, true)) {}
+            TimingEvent(const TimingEvent&) = delete;
+            TimingEvent& operator=(const TimingEvent&) = delete;
+            ~TimingEvent() noexcept {
+                try {
+                    backend_ops(event.device.backend).event_destroy(event);
+                } catch (const std::exception& error) {
+                    LOGe << "JIT timing event cleanup failed:" << error.what();
+                }
+            }
+        };
+        TimingEvent start(device), stop(device);
+        for (int i = 0; i < reruns; ++i) {
+            ops.event_record(start.event, stream);
+            jit_entry(op);
+            ops.event_record(stop.event, stream);
+            ops.event_synchronize(stop.event);
+            double ms = static_cast<double>(ops.event_elapsed(start.event, stop.event));
+            if (std::isfinite(ms) && ms >= 0.0) {
+                double ns_f = std::min(ms * 1e6, static_cast<double>(std::numeric_limits<int64_t>::max() / 2));
+                best_ns = std::min(best_ns, static_cast<int64_t>(ns_f));
+            }
+        }
+    } else {
+        for (int i = 0; i < reruns; ++i) {
+            auto start = std::chrono::steady_clock::now();
+            jit_entry(op);
+            auto elapsed = std::chrono::steady_clock::now() - start;
+            int64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count();
+            best_ns = std::min(best_ns, ns - 25); // function call overhead
+        }
     }
-    return std::max((int64_t)1, best_ns * jit_search_rerun);
+    if (best_ns == std::numeric_limits<int64_t>::max()) return 1;
+    return std::max<int64_t>(1, best_ns);
 }
 
 void Searcher::reset() {
@@ -91,7 +123,7 @@ void Searcher::reset() {
     best_time = 1ll<<62;
 }
 
-void Searcher::search(const loop_option_candidates_t& candidates) {
+bool Searcher::search(const loop_option_candidates_t& candidates) {
     FusedOp* op = oc->op;
     auto& choices = op->get_loop_options_tuned();
 
@@ -115,7 +147,7 @@ void Searcher::search(const loop_option_candidates_t& candidates) {
                 best_time = time;
                 best_choices = choices;
             }
-            LOGvvv << "Choices(">> time/1.0e6/jit_search_rerun >> "ms, best " >> best_time/1.0e6/jit_search_rerun >> ")" << choices;
+            LOGvvv << "Choices(">> time/1.0e6 >> "ms, best " >> best_time/1.0e6 >> ")" << choices;
             auto elapsed = (int64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now() - search_start).count();
             if (elapsed > timeout)
@@ -138,10 +170,11 @@ void Searcher::search(const loop_option_candidates_t& candidates) {
             << "candidate(s): the" << jit_search_timeout
             << "second budget (flag jit_search_timeout) ran out."
             << "The best candidate found so far is used.";
-    if (best_time == (1ll<<62)) return;
-    LOGvv << "Best choices(" >> best_time/1.0e6/jit_search_rerun >> "ms" >>"):" << best_choices;
+    if (best_time == (1ll<<62)) return false;
+    LOGvv << "Best choices(" >> best_time/1.0e6 >> "ms" >>"):" << best_choices;
     choices = best_choices;
     op->update_jit_key();
+    return true;
 }
 
 }

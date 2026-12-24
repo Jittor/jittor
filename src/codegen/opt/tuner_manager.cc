@@ -66,27 +66,27 @@ string TunerManager::tune() {
     run_tuner<MatmulTuner>(&pm);
     run_tuner<ConvTuner>(&pm);
 
-    // use the best tuner if it is confidence enough
-    if (best_tuner && best_tuner->confidence) {
-        if (jit_search_kernel)
-            searcher.search(best_tuner->candidates);
-        else {
-            if (best_tuner->confidence >= 10) {
-                auto& loop_options = oc->op->get_loop_options_tuned();
-                for (auto& kv : best_tuner->candidates)
-                    loop_options[kv.first] = kv.second.front();
-                oc->op->update_jit_key();
-                auto u0 = std::chrono::steady_clock::now();
-                PassManager pm(oc);
-                auto u1 = std::chrono::steady_clock::now();
-                pm.run_passes();
-                auto u2 = std::chrono::steady_clock::now();
-                src_after_passes = pm.all.to_string();
-                auto u3 = std::chrono::steady_clock::now();
-                log_phases("2", ns(u0,u1), ns(u1,u2), ns(u2,u3));
-            }
-        }
+    if (!best_tuner || !best_tuner->confidence) return src_after_passes;
+    if (jit_search_kernel) {
+        if (!searcher.search(best_tuner->candidates)) return src_after_passes;
+    } else {
+        if (best_tuner->confidence < 10) return src_after_passes;
+        auto& loop_options = oc->op->get_loop_options_tuned();
+        for (auto& kv : best_tuner->candidates)
+            loop_options[kv.first] = kv.second.front();
+        oc->op->update_jit_key();
     }
+
+    // Both paths installed new loop options and a new key. Generate the
+    // matching source from the original IR, including split and reorder.
+    auto u0 = std::chrono::steady_clock::now();
+    PassManager tuned(oc);
+    auto u1 = std::chrono::steady_clock::now();
+    tuned.run_passes();
+    auto u2 = std::chrono::steady_clock::now();
+    src_after_passes = tuned.all.to_string();
+    auto u3 = std::chrono::steady_clock::now();
+    log_phases("2", ns(u0,u1), ns(u1,u2), ns(u2,u3));
     return src_after_passes;
 }
 
