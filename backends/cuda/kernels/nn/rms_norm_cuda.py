@@ -1022,34 +1022,48 @@ def _resolve_rms_entry(entry, stamp):
     )
 
 
+def _first_input_if_pending(tensor):
+    """Return producer input 0 while ``tensor`` is unexecuted, or None if flushed."""
+    if not isinstance(tensor, jt.Var) or tensor.is_finished:
+        return None
+    ins = tensor._inputs()
+    return ins[0] if ins else None
+
+
 def _lookup_rms_norm_src(x):
     if not isinstance(x, jt.Var) or x.is_finished:
         return None
     ptr = int(x.var_ptr)
     stamp = (ptr, x._saved_storage_version())
+    if x.is_finished:
+        return None
     entry = getattr(x, "_jt_rms_norm_src", None)
     resolved = _resolve_rms_entry(entry, stamp)
     if resolved is not None:
-        return resolved
+        return None if x.is_finished else resolved
     resolved = _resolve_rms_entry(_RMS_NORM_SRC.get(ptr), stamp)
     if resolved is not None:
-        return resolved
+        return None if x.is_finished else resolved
     # Unwrap an optional pending contiguous/clone + zero-copy transpose/permute
     # that leaves the normalized last axis intact (e.g. norm_q -> transpose(1, 2) -> RoPE).
     cur = x
     if not cur.is_finished and cur._producer_name() in ("contiguous", "clone"):
-        parent = cur._input(0)
+        parent = _first_input_if_pending(cur)
         if isinstance(parent, jt.Var) and not parent.is_finished:
             cur = parent
+    if cur.is_finished:
+        return None
     axes = tuple(int(a) for a in cur._producer_transpose_axes())
     src = None
     if axes and axes[-1] == len(axes) - 1:
-        src = cur._input(0)
+        src = _first_input_if_pending(cur)
     else:
+        if cur.is_finished:
+            return None
         cand = cur._view_base_object()
         if not isinstance(cand, jt.Var) and not cur.is_finished and cur._producer_is_view():
-            cand = cur._input(0)
-        if (isinstance(cand, jt.Var) and not cand.is_finished
+            cand = _first_input_if_pending(cur)
+        if (isinstance(cand, jt.Var) and not cand.is_finished and not cur.is_finished
                 and cand.ndim == cur.ndim and cand._storage_is_contiguous()
                 and int(cand._storage_offset()) == int(cur._storage_offset())):
             cur_st = tuple(int(s) for s in cur._storage_strides())
@@ -1075,8 +1089,12 @@ def _lookup_rms_norm_src(x):
     if axes and axes[-1] == len(axes) - 1 and isinstance(src, jt.Var) and not src.is_finished:
         sptr = int(src.var_ptr)
         sstamp = (sptr, src._saved_storage_version())
+        if cur.is_finished or src.is_finished:
+            return None
         sentry = _resolve_rms_entry(_RMS_NORM_SRC.get(sptr), sstamp)
         if sentry is not None and len(sentry[2]) == len(axes):
+            if cur.is_finished or src.is_finished:
+                return None
             perm_strides = tuple(sentry[2][a] for a in axes)
             return (
                 stamp, sentry[1], perm_strides, sentry[3],
@@ -2980,7 +2998,9 @@ def _resolve_neox_freq_layout(freqs, target_shape):
     """Unwrap broadcast_to views on NeoX cos/sin and compute per-axis strides."""
     cur = freqs
     while not cur.is_finished and cur._producer_name() == "broadcast_to":
-        parent = cur._input(0)
+        parent = _first_input_if_pending(cur)
+        if not isinstance(parent, jt.Var):
+            break
         extra = cur.ndim - parent.ndim
         pshape = (1,) * extra + tuple(int(d) for d in parent.shape)
         pstrides = (0,) * extra + tuple(int(s) for s in parent._storage_strides())
