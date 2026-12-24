@@ -3735,6 +3735,33 @@ def _try_ultra_fast_direct_bkey(jitfn, args, kwargs, grid, cache, bkey):
     return None
 
 
+import struct as _cfg_struct
+
+
+def _triton_cfg_val_fp(v):
+    tv = type(v)
+    if tv is float:
+        return (float, _cfg_struct.unpack("<Q", _cfg_struct.pack("<d", v))[0])
+    if tv is int or tv is bool or tv is str or v is None or tv is bytes:
+        return (tv, v)
+    if tv is tuple:
+        return (tuple, tuple(_triton_cfg_val_fp(x) for x in v))
+    if tv is list:
+        return (list, tuple(_triton_cfg_val_fp(x) for x in v))
+    if tv is dict:
+        return (dict, tuple(sorted((_triton_cfg_val_fp(k), _triton_cfg_val_fp(val)) for k, val in v.items())))
+    return (tv, id(v), v)
+
+
+def _triton_cfg_fingerprint(config):
+    """Type- and IEEE-bit-sensitive fingerprint of a Triton Config's effective options."""
+    all_kw = config.all_kwargs()
+    return (
+        tuple(sorted((k, _triton_cfg_val_fp(v)) for k, v in all_kw.items())),
+        getattr(config, "pre_hook", None),
+    )
+
+
 def _compile_at_fused_fn(at_obj, config, jitfn, caller_args, caller_kwargs, caller_kw_keys, all_kw, plan_desc):
     """Compile a single straight-line fused Autotuner -> cuLaunchKernel function."""
     import struct as _struct
@@ -3849,7 +3876,8 @@ def _compile_at_fused_fn(at_obj, config, jitfn, caller_args, caller_kwargs, call
     cfg_all_kw_snap = dict(config.all_kwargs())
     if cfg_all_kw_snap.get("ir_override") is not None:
         return None
-    ns["_exp_cfg_all_kw"] = cfg_all_kw_snap
+    ns["_cfg_fp"] = _triton_cfg_fingerprint
+    ns["_exp_cfg_fp"] = _triton_cfg_fingerprint(config)
     lines = [
         "def _at_fused(at_obj, args, kwargs, fast, guard_def, jt_cur_dev, sync_fn, preserve_fn):",
         "    if not fast.env_ok(_env_data, guard_def): return False",
@@ -3858,7 +3886,7 @@ def _compile_at_fused_fn(at_obj, config, jitfn, caller_args, caller_kwargs, call
         "    if (_bmod._compile is not _def_compile or _bmod._Driver is not _def_drv"
         " or _bmod._guard_enabled is not _def_guard or _bmod._stats_on is not _def_stats): return False",
         "    if (at_obj.fn is not _jitfn or _exp_cfg.pre_hook is not None"
-        " or _exp_cfg.all_kwargs() != _exp_cfg_all_kw"
+        " or _cfg_fp(_exp_cfg) != _exp_cfg_fp"
         " or _jitfn.params is not _params_ref or _jitfn.signature is not _sig_ref"
         " or _COMPILE_CACHE.get(_compile_key) is not _info"
         " or _Driver_insts.get(_launch_dev) is not _drv"

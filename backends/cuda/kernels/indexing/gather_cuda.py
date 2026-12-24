@@ -524,14 +524,12 @@ def _assert_saved_versions_intact(checks):
 
 
 class _FusedLogSoftmaxGather(jt.Function):
-    """Fused K=1 ``log_softmax(src, -1).gather(-1, idx)`` preserving ``lp`` and source-slice autograd semantics."""
+    """Fused K=1 ``log_softmax(src, -1).gather(-1, idx)`` preserving ``lp`` and ``src`` autograd semantics."""
 
-    def __init__(self, orig_lp, src_orig, src_opt, bypassed_src_vars, out_shape, lp_shape, lp_dtype, idx_orig, idx_flat_orig, src_shape, n, c):
+    def __init__(self, orig_lp, src_orig, out_shape, lp_shape, lp_dtype, idx_orig, idx_flat_orig, src_shape, n, c):
         import weakref
         self.orig_lp_ref = weakref.ref(orig_lp)
         self.lp_id = orig_lp.id
-        self.bypassed_src_obs = tuple((weakref.ref(v), v.id) for v in bypassed_src_vars)
-        self.has_src_orig = bool(bypassed_src_vars)
         self.out_shape = tuple(int(d) for d in out_shape)
         self.lp_shape = tuple(int(d) for d in lp_shape)
         self.lp_dtype = lp_dtype
@@ -540,18 +538,13 @@ class _FusedLogSoftmaxGather(jt.Function):
         self.n = int(n)
         self.c = int(c)
         self._saved_ver_checks = _collect_saved_version_checks(
-            idx_orig, idx_flat_orig, src_orig, src_opt
+            idx_orig, idx_flat_orig, src_orig
         )
 
-    def execute(self, lp_taped, *rest):
-        if self.has_src_orig:
-            src_orig_taped, src_opt_taped, idx_flat = rest
-        else:
-            src_orig_taped = None
-            src_opt_taped, idx_flat = rest
-        self._saved_src = src_opt_taped
+    def execute(self, lp_taped, src_taped, idx_flat):
+        self._saved_src = src_taped
         self._idx_flat = idx_flat
-        src_leaf = src_opt_taped.detach()
+        src_leaf = src_taped.detach()
         src_leaf.start_grad()
         ce = _BACKEND_CROSS_ENTROPY(
             src_leaf.reshape((self.n, self.c)),
@@ -566,83 +559,38 @@ class _FusedLogSoftmaxGather(jt.Function):
 
     def grad(self, grad_out):
         if grad_out is None:
-            return (None, None, None, None) if self.has_src_orig else (None, None, None)
+            return None, None, None
         _assert_saved_versions_intact(self._saved_ver_checks)
         if _is_lp_grad_observed(self.orig_lp_ref, self.lp_id):
             g = grad_out if grad_out.dtype == self.lp_dtype else grad_out.cast(self.lp_dtype)
             grad_lp = jt.zeros(self.lp_shape, dtype=self.lp_dtype).scatter(-1, self.idx_orig, g)
-            return (grad_lp, None, None, None) if self.has_src_orig else (grad_lp, None, None)
+            return grad_lp, None, None
         g_flat = -grad_out.reshape((self.n,))
-        if not jt.flags.no_grad and grad_out.requires_grad:
+        import sys
+        ag_mod = sys.modules.get("jittor.compat.torch.autograd")
+        cg = ag_mod._backward_create_graph.get() if ag_mod is not None else None
+        need_graph = (not jt.flags.no_grad) and grad_out.requires_grad and (cg is not False)
+        if need_graph:
+            # Differentiate w.r.t. a fresh reshape node rather than self._saved_src
+            # directly so any tensor hook on self._saved_src runs only once in the
+            # outer backward pass instead of also firing inside this local jt.grad.
+            src_2d = (
+                self._saved_src.reshape((1, self.n, self.c)).reshape((self.n, self.c))
+                if self._saved_src.ndim == 2
+                else self._saved_src.reshape((self.n, self.c))
+            )
             ce = _BACKEND_CROSS_ENTROPY(
-                self._saved_src.reshape((self.n, self.c)),
+                src_2d,
                 self._idx_flat,
                 False, 0, 0, False,
             )
-            g_src = jt.grad((ce * g_flat).sum(), self._saved_src)
+            g_src = jt.grad((ce * g_flat).sum(), src_2d)
         else:
             with jt.enable_grad():
-                g_src = jt.grad((self._ce_out * g_flat).sum(), self._ce_src_leaf)
+                g_src = jt.grad((self._ce_out * g_flat).sum(), self._ce_src_leaf, retain_graph=True)
             g_src = g_src.detach()
             g_src.stop_grad()
-        g_src = g_src.reshape(self.src_shape)
-        if self.has_src_orig:
-            if any(_is_lp_grad_observed(ref, vid) for ref, vid in self.bypassed_src_obs):
-                return None, g_src, None, None
-            return None, None, g_src, None
-        return None, g_src, None
-
-
-def _unwrap_unit_leading_slice(src):
-    """Return ``(src_opt, bypassed_vars)`` replacing ``base[0]`` on ``base.shape[0] == 1`` with ``base.reshape(...)``.
-
-    Avoids allocating a full-vocab zero tensor + Copy8 + packed_slice_write in
-    ``getitem`` backward when iterating over a batch-1 logits tensor while
-    recording every bypassed view so autograd observers/targets on the original
-    slice remain honored.
-    """
-    if (not isinstance(src, jt.Var)
-            or not src._is_view() or not src._storage_is_contiguous()
-            or not src._storage_view_is_physical()):
-        return src, ()
-    if _has_grad_observer(src):
-        return src, ()
-    base = src._view_base_object()
-    if (not isinstance(base, jt.Var) or base.id == src.id
-            or base.dtype != src.dtype
-            or base.placement_backend != src.placement_backend
-            or base.device_id != src.device_id
-            or not base._storage_is_contiguous()
-            or int(base.numel()) != int(src.numel())
-            or src._storage_offset() != base._storage_offset()
-            or src.is_stop_grad() != base.is_stop_grad()
-            or bool(getattr(src, "requires_grad", False)) != bool(getattr(base, "requires_grad", False))):
-        return src, ()
-    src_shape = tuple(int(d) for d in src.shape)
-    if (tuple(int(d) for d in base.shape) != (1,) + src_shape
-            or tuple(int(s) for s in src._storage_strides()) != tuple(int(s) for s in base._storage_strides())[1:]):
-        return src, ()
-    if src.is_finished:
-        gfn = getattr(src, "grad_fn_name", None)
-        if gfn in (None, "", "getitem", "reshape"):
-            return base.reshape(src_shape), (src,)
-        return src, ()
-    prod = src._producer_op()
-    ins = src._inputs()
-    if prod == "getitem":
-        if len(ins) == 1 and ins[0].id == base.id:
-            return base.reshape(src_shape), (src,)
-    elif prod == "reshape" and len(ins) == 1:
-        g = ins[0]
-        if (isinstance(g, jt.Var) and not g.is_finished
-                and g._producer_op() == "getitem"
-                and not _has_grad_observer(g)
-                and g.is_stop_grad() == base.is_stop_grad()):
-            gins = g._inputs()
-            if len(gins) == 1 and gins[0].id == base.id:
-                return base.reshape(src_shape), (src, g)
-    return src, ()
-
+        return None, g_src.reshape(self.src_shape), None
 
 def _match_pending_log_softmax_gather(x, dim, index):
     if jt.flags.amp_reg:
@@ -720,16 +668,15 @@ def _gather_last_dim_cuda(x, dim, index):
     matched = _match_pending_log_softmax_gather(x, dim, index)
     if matched is not None:
         src, need_grad = matched
-        src_opt, bypassed_src_vars = _unwrap_unit_leading_slice(src)
         k = int(index.shape[-1])
-        c = int(src_opt.shape[-1])
-        n = int(src_opt.numel()) // c
+        c = int(src.shape[-1])
+        n = int(src.numel()) // c
         if k == 1:
             idx_flat = (index if index._storage_is_contiguous() else index.contiguous()).reshape((n,))
             if not need_grad:
                 with jt.no_grad():
                     ce = _BACKEND_CROSS_ENTROPY(
-                        src_opt.reshape((n, c)),
+                        src.reshape((n, c)),
                         idx_flat,
                         False, 0, 0, False,
                     )
@@ -741,22 +688,18 @@ def _gather_last_dim_cuda(x, dim, index):
                 fn = _FusedLogSoftmaxGather(
                     orig_lp=x,
                     src_orig=src,
-                    src_opt=src_opt,
-                    bypassed_src_vars=bypassed_src_vars,
                     out_shape=index.shape,
                     lp_shape=x.shape,
                     lp_dtype=x.dtype,
                     idx_orig=index,
                     idx_flat_orig=idx_flat,
-                    src_shape=src_opt.shape,
+                    src_shape=src.shape,
                     n=n,
                     c=c,
                 )
-                if bypassed_src_vars:
-                    return fn(x, src, src_opt, idx_flat)
-                return fn(x, src_opt, idx_flat)
+                return fn(x, src, idx_flat)
         if not need_grad:
-            xc = src_opt if src_opt._storage_is_contiguous() else src_opt.contiguous()
+            xc = src if src._storage_is_contiguous() else src.contiguous()
             ic = index if index._storage_is_contiguous() else index.contiguous()
             dtype_id = _SLS_DTYPE_IDS[_dtype_name(xc.dtype)]
             threads = 512 if c >= 4096 else 256

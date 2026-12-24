@@ -1857,5 +1857,71 @@ def _mut_add_k(x_ptr, y_ptr, n, BLOCK: tl.constexpr):
             os.unlink(mod_path)
 
 
+
+    @unittest.skipUnless(_test_capability.check_accelerator("cuda", backend=jt).enabled, "CUDA required")
+    def test_mutating_signed_zero_and_int_float_config_invalidates_fused_plan(self):
+        """P1-F: +0.0 vs -0.0 and 1 vs 1.0 config mutations invalidate cached Triton fused plans."""
+        import importlib.util, math, os, tempfile
+        import triton
+        import torch
+
+        src = """
+import triton, triton.language as tl
+@triton.autotune(
+    configs=[
+        triton.Config({"BLOCK": 128, "VAL": 0.0}, num_warps=4),
+        triton.Config({"BLOCK": 256, "VAL": 0.0}, num_warps=4),
+    ],
+    key=["n"],
+)
+@triton.jit
+def _mut_sz_k(x_ptr, y_ptr, n, BLOCK: tl.constexpr, VAL: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    m = offs < n
+    tl.store(y_ptr + offs, tl.load(x_ptr + offs, mask=m) * VAL, mask=m)
+"""
+        with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as tf:
+            tf.write(src)
+            mod_path = tf.name
+        try:
+            spec = importlib.util.spec_from_file_location("_jt_mut_sz_mod", mod_path)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            a = torch.ones((2048,), device="cuda", dtype=torch.float32)
+            b = torch.empty_like(a)
+            seen = []
+            def gfn(meta):
+                seen.append((type(meta["VAL"]), meta["VAL"], math.copysign(1.0, float(meta["VAL"]))))
+                return (triton.cdiv(2048, meta["BLOCK"]),)
+            for _ in range(4):
+                mod._mut_sz_k[gfn](a, b, 2048)
+                torch.cuda.synchronize()
+            self.assertGreaterEqual(len(getattr(mod._mut_sz_k, "_jt_fused_plans", {})), 1)
+            self.assertEqual(math.copysign(1.0, float(b[0].item())), 1.0)
+            cfg = next(iter(mod._mut_sz_k.cache.values()))
+            # Mutate +0.0 -> -0.0
+            cfg.kwargs["VAL"] = -0.0
+            b.fill_(1.0)
+            mod._mut_sz_k[gfn](a, b, 2048)
+            torch.cuda.synchronize()
+            self.assertEqual(seen[-1][2], -1.0)
+            self.assertEqual(math.copysign(1.0, float(b[0].item())), -1.0)
+            # Mutate -0.0 -> 1 (int), then 1 -> 1.0 (float)
+            cfg.kwargs["VAL"] = 1
+            b.fill_(-999.0)
+            mod._mut_sz_k[gfn](a, b, 2048)
+            torch.cuda.synchronize()
+            self.assertIs(seen[-1][0], int)
+            self.assertEqual(float(b[0].item()), 1.0)
+            cfg.kwargs["VAL"] = 1.0
+            b.fill_(-999.0)
+            mod._mut_sz_k[gfn](a, b, 2048)
+            torch.cuda.synchronize()
+            self.assertIs(seen[-1][0], float)
+            self.assertEqual(float(b[0].item()), 1.0)
+        finally:
+            os.unlink(mod_path)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

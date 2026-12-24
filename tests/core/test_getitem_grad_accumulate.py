@@ -94,6 +94,47 @@ class TestGetitemGradAccumulate(unittest.TestCase):
         np.testing.assert_allclose(g.numpy(), 3 * a ** 2, rtol=1e-5)
         np.testing.assert_allclose(jt.grad(g.sum(), p).numpy(), 6 * a, rtol=1e-5)
 
+    def test_bijective_full_slice_grad_and_fallbacks(self):
+        rs = np.random.RandomState(7)
+        a = rs.randn(1, 4, 6).astype("float32")
+        w = rs.randn(4, 6).astype("float32")
+        p = jt.array(a)
+        # Unit-leading int slice, negative index on unit axis, full slice, None unsqueeze, ellipsis
+        for fn in (
+            lambda t: t[0],
+            lambda t: t[-1],
+            lambda t: t[0, :, :],
+            lambda t: t[0:1, 0:4:1, :].reshape(4, 6),
+            lambda t: t[None, 0, :, None, :].reshape(4, 6),
+            lambda t: t[0, ...],
+        ):
+            g = jt.grad((fn(p) * jt.array(w)).sum(), p)
+            np.testing.assert_allclose(g.numpy(), w.reshape(1, 4, 6), rtol=1e-6)
+        # Non-contiguous dout (broadcast from sum, and transposed weighting)
+        g_sum = jt.grad(p[0].sum(), p)
+        np.testing.assert_allclose(g_sum.numpy(), np.ones((1, 4, 6), dtype="float32"), rtol=1e-6)
+        # Second-order derivative through bijective full-slice grad
+        g1 = jt.grad((p[0] ** 3).sum(), p)
+        g2 = jt.grad(g1.sum(), p)
+        np.testing.assert_allclose(g1.numpy(), 3 * a ** 2, rtol=1e-5)
+        np.testing.assert_allclose(g2.numpy(), 6 * a, rtol=1e-5)
+        # Negative cases that MUST NOT take reshape fast path:
+        # reversed slice, non-unit dim0 int slice, repeated tensor index
+        g_rev = jt.grad((p[:, ::-1, :] * jt.array(w.reshape(1, 4, 6))).sum(), p)
+        np.testing.assert_allclose(g_rev.numpy(), w.reshape(1, 4, 6)[:, ::-1, :], rtol=1e-6)
+        a2 = rs.randn(2, 4, 6).astype("float32")
+        p2 = jt.array(a2)
+        g_part = jt.grad((p2[0] * jt.array(w)).sum(), p2)
+        want_part = np.zeros_like(a2)
+        want_part[0] = w
+        np.testing.assert_allclose(g_part.numpy(), want_part, rtol=1e-6)
+        idx_rep = jt.array(np.array([0, 0, 2, 2], "int32"))
+        g_rep = jt.grad((p[0, idx_rep, :] * jt.array(w)).sum(), p)
+        want_rep = np.zeros_like(a)
+        want_rep[0, 0] = w[0] + w[1]
+        want_rep[0, 2] = w[2] + w[3]
+        np.testing.assert_allclose(g_rep.numpy(), want_rep, rtol=1e-6)
+
     def test_complex_slices(self):
         rs = np.random.RandomState(2)
         a = (rs.randn(4, 3) + 1j * rs.randn(4, 3)).astype("complex64")

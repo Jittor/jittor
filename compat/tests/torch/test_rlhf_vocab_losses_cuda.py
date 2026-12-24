@@ -472,3 +472,87 @@ def test_hooked_var_ids_released_on_tensor_gc():
         jt.gc()
         gc.collect()
         assert len(_HOOKED_VAR_IDS) == before
+
+
+def test_selective_log_softmax_collected_hooked_slice_and_finished_reshape():
+    """P0-A: collected hooked wrapper and finished reshape(slice) preserve autograd observers."""
+    import gc
+    with jt.flag_scope(use_cuda=1):
+        # Case 1: hooked Python wrapper collected before gather
+        x = torch.zeros((1, 4, 8192), device="cuda", requires_grad=True)
+        idx = torch.zeros((4, 1), device="cuda", dtype=torch.long)
+        row = x[0]
+        hits = []
+        row.register_hook(lambda g: hits.append(1) or g * 2.0)
+        lp = F.log_softmax(row, -1)
+        del row
+        gc.collect()
+        lp.gather(-1, idx).sum().backward()
+        assert len(hits) == 1
+        assert abs(float(x.grad[0, 0, 0].item()) - 2.0 * (1.0 - 1.0 / 8192)) < 1e-4
+
+        # Case 2: finished reshape of a unit-leading slice
+        x2 = torch.zeros((1, 4, 8192), device="cuda", requires_grad=True)
+        row2 = x2[0]
+        src2 = row2.reshape(4, 8192)
+        src2.sync()
+        lp2 = F.log_softmax(src2, -1)
+        out2 = lp2.gather(-1, idx)
+        g_row2 = torch.autograd.grad(out2.sum(), row2, allow_unused=True)[0]
+        assert g_row2 is not None
+        assert abs(float(g_row2[0, 0].item()) - (1.0 - 1.0 / 8192)) < 1e-4
+
+        x3 = torch.zeros((1, 4, 8192), device="cuda", requires_grad=True)
+        row3 = x3[0]
+        src3 = row3.reshape(4, 8192)
+        src3.sync()
+        lp3 = F.log_softmax(src3, -1)
+        out3 = lp3.gather(-1, idx)
+        hits3 = []
+        row3.register_hook(lambda g: hits3.append(1) or g * 2.0)
+        out3.sum().backward()
+        assert len(hits3) == 1
+        assert abs(float(x3.grad[0, 0, 0].item()) - 2.0 * (1.0 - 1.0 / 8192)) < 1e-4
+
+        # Case 3: hooked 2D slice under create_graph=True and retain_graph=True double-backward
+        x4 = torch.zeros((1, 4, 8192), device="cuda", requires_grad=True)
+        row4 = x4[0]
+        hits4 = []
+        row4.register_hook(lambda g: hits4.append(1) or g * 2.0)
+        out4 = F.log_softmax(row4, -1).gather(-1, idx)
+        g4 = torch.autograd.grad(out4.sum(), x4, create_graph=True)[0]
+        assert len(hits4) == 1
+        assert abs(float(g4[0, 0, 0].item()) - 2.0 * (1.0 - 1.0 / 8192)) < 1e-4
+
+        x5 = torch.zeros((1, 4, 8192), device="cuda", requires_grad=True)
+        out5 = F.log_softmax(x5[0], -1).gather(-1, idx)
+        out5.sum().backward(retain_graph=True)
+        out5.sum().backward()
+        assert abs(float(x5.grad[0, 0, 0].item()) - 2.0 * (1.0 - 1.0 / 8192)) < 1e-4
+
+
+@pytest.mark.parametrize("dtype,tol", [
+    (torch.float32, 1e-4),
+    (torch.float16, 1e-2),
+    (torch.bfloat16, 2e-2),
+])
+def test_explicit_safe_entropy_low_precision_grad_parity(dtype, tol):
+    """P1-G: explicit fused_entropy_from_logits matches FP64 reference and no-grad dtype across FP32/FP16/BF16."""
+    import math
+    from jittor.backends.cuda.kernels.nn.softmax_cuda import fused_entropy_from_logits
+    ref_h = math.log(8191.0)
+    with jt.flag_scope(use_cuda=1):
+        x_ng = torch.zeros((1, 8192), dtype=dtype, device="cuda")
+        x_ng[0, 0] = float("-inf")
+        with torch.no_grad():
+            h_ng = fused_entropy_from_logits(x_ng, ieee_neg_inf=False)
+        x_g = torch.zeros((1, 8192), dtype=dtype, device="cuda", requires_grad=True)
+        with torch.no_grad():
+            x_g[0, 0] = float("-inf")
+        h_g = fused_entropy_from_logits(x_g, ieee_neg_inf=False)
+        assert h_g.dtype == dtype and h_ng.dtype == dtype
+        assert abs(float(h_g[0].item()) - ref_h) < tol
+        assert abs(float(h_g[0].item()) - float(h_ng[0].item())) <= tol
+        g = torch.autograd.grad(h_g.sum(), x_g)[0]
+        assert bool(torch.isfinite(g).all().item())
+        assert float(g[0, 0].item()) == 0.0

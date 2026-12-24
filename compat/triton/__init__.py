@@ -600,6 +600,7 @@ def _install_fast_autotuner_hooks(at_mod, _backend=None):
 
         _try_ufd_bkey = getattr(_backend, "_try_ultra_fast_direct_bkey", None) if _backend is not None else None
         _compile_at_fused = getattr(_backend, "_compile_at_fused_fn", None) if _backend is not None else None
+        _cfg_fp = getattr(_backend, "_triton_cfg_fingerprint", None) if _backend is not None else None
         _get_fast_mod = getattr(_backend, "_fast_launcher", None) if _backend is not None else None
         _get_hot_hooks = getattr(_backend, "_get_hot_hooks", None) if _backend is not None else None
 
@@ -645,13 +646,11 @@ def _install_fast_autotuner_hooks(at_mod, _backend=None):
                     config = cache.get(key)
                     if config is not None and config.pre_hook is None:
                         self.best_config = config
-                        all_kw_now = config.all_kwargs()
-                        pre_hook_now = getattr(config, "pre_hook", None)
-                        if (getattr(config, "_jt_all_kwargs", None) != all_kw_now
-                                or getattr(config, "_jt_cfg_pre_hook", None) != pre_hook_now):
-                            all_kw = dict(all_kw_now)
+                        fp_now = _cfg_fp(config) if _cfg_fp is not None else (tuple(sorted(config.all_kwargs().items())), getattr(config, "pre_hook", None))
+                        if getattr(config, "_jt_cfg_fp", None) != fp_now:
+                            all_kw = dict(config.all_kwargs())
                             config._jt_all_kwargs = all_kw
-                            config._jt_cfg_pre_hook = pre_hook_now
+                            config._jt_cfg_fp = fp_now
                             config._jt_disjoint_keys = set()
                             config._jt_merged_bkeys = {}
                         else:

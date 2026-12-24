@@ -25,6 +25,8 @@ namespace jittor {
 
 static auto make_number = op_constructor<VarPtr, float, Var*>("number");
 static auto make_unary = op_constructor<VarPtr, Var*, NanoString>("unary");
+static auto make_reshape = op_constructor<VarPtr, Var*, NanoVector>("reshape");
+static auto make_contiguous = op_constructor<VarPtr, Var*>("contiguous");
 static auto make_setitem = op_constructor<VarPtr, Var*, VarSlices&&, Var*, NanoString>("setitem");
 static auto make_reindex = op_constructor<VarPtr, Var*, NanoVector, vector<string>&&, float64, vector<string>&&, vector<Var*>&&>("reindex");
 
@@ -454,9 +456,46 @@ void GetitemOp::infer_shape() {
         << "\no_shape:" << o_shape;
 }
 
+static bool is_bijective_full_slice(const GetitemOp* op, const Var* v, const Var* out) {
+    if (op->pending_dynamic_infer || op->_outputs.size() != 1)
+        return false;
+    if (!v || !out || v->has_dynamic_shape() || out->has_dynamic_shape())
+        return false;
+    const int nin = (int)v->shape.size();
+    if (nin <= 0 || v->num <= 0 || out->num != v->num || (int)op->i_to_vs.size() != nin)
+        return false;
+    for (int k = 0; k < op->vs.n; ++k) {
+        if (op->vs.slices[k].is_var() || op->vs.slices[k].is_str())
+            return false;
+    }
+    for (int i = 0; i < nin; ++i) {
+        const int vid = op->i_to_vs[i];
+        if (vid < 0) continue;
+        if (vid >= op->vs.n) return false;
+        const auto& s = op->vs.slices[vid];
+        if (s.is_int()) {
+            if (v->shape[i] != 1) return false;
+        } else if (s.is_slice()) {
+            if (s.slice.mask == 7) continue;
+            if (s.slice.step != 1 || s.slice.start != 0 || s.slice.stop != v->shape[i])
+                return false;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
 VarPtr GetitemOp::grad(Var* out, Var* dout, Var* v, int v_index) {
     if (v_index)
         return nullptr;
+    if (is_bijective_full_slice(this, v, out)) {
+        VarPtr value = dout;
+        if (value->dtype() != v->dtype()) value = make_unary(value, v->dtype());
+        if (value->has_dynamic_shape() || value->has_unresolved_storage_layout() || !value->is_contiguous())
+            value = make_contiguous(value);
+        return make_reshape(value, v->shape);
+    }
     auto zeros = make_number(0, v);
     // TODO: maybe add here?
     // need analysis the overlap attr os var slices

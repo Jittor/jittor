@@ -1258,52 +1258,6 @@ _PENDING_LOG_SOFTMAX = {}
 _PENDING_LOG_SOFTMAX_MAX = 32
 
 
-def _extract_unit_slice_base(src):
-    """If ``src`` is an identity unit-leading slice view of ``base`` (``base.shape == (1,) + src.shape``), return ``base``."""
-    if (not isinstance(src, jt.Var)
-            or not src._is_view() or not src._storage_is_contiguous()
-            or not src._storage_view_is_physical()):
-        return None
-    if (getattr(src, "_torch_retains_grad", False)
-            or getattr(src, "_grad_hooks", None)
-            or getattr(src, "_backward_hooks", None)):
-        return None
-    base = src._view_base_object()
-    if (not isinstance(base, jt.Var) or base.id == src.id
-            or base.dtype != src.dtype
-            or base.placement_backend != src.placement_backend
-            or base.device_id != src.device_id
-            or not base._storage_is_contiguous()
-            or int(base.numel()) != int(src.numel())
-            or src._storage_offset() != base._storage_offset()
-            or src.is_stop_grad() != base.is_stop_grad()
-            or bool(getattr(src, "requires_grad", False)) != bool(getattr(base, "requires_grad", False))):
-        return None
-    src_shape = tuple(int(d) for d in src.shape)
-    if (tuple(int(d) for d in base.shape) != (1,) + src_shape
-            or tuple(int(s) for s in src._storage_strides()) != tuple(int(s) for s in base._storage_strides())[1:]):
-        return None
-    if src.is_finished:
-        gfn = getattr(src, "grad_fn_name", None)
-        return base if gfn in (None, "", "getitem", "reshape") else None
-    prod = src._producer_op()
-    ins = src._inputs()
-    if prod == "getitem":
-        return base if (len(ins) == 1 and ins[0].id == base.id) else None
-    if prod == "reshape" and len(ins) == 1:
-        g = ins[0]
-        if (isinstance(g, jt.Var) and not g.is_finished
-                and g._producer_op() == "getitem"
-                and not getattr(g, "_torch_retains_grad", False)
-                and not getattr(g, "_grad_hooks", None)
-                and not getattr(g, "_backward_hooks", None)
-                and g.is_stop_grad() == base.is_stop_grad()):
-            gins = g._inputs()
-            if len(gins) == 1 and gins[0].id == base.id:
-                return base
-    return None
-
-
 def _record_pending_log_softmax(out, src):
     if len(_PENDING_LOG_SOFTMAX) >= _PENDING_LOG_SOFTMAX_MAX:
         _PENDING_LOG_SOFTMAX.pop(next(iter(_PENDING_LOG_SOFTMAX)))
@@ -1311,17 +1265,6 @@ def _record_pending_log_softmax(out, src):
         src_ref = weakref.ref(src)
     except TypeError:
         src_ref = None
-    unit_base = _extract_unit_slice_base(src)
-    base_ref = None
-    base_id = -1
-    base_ver = -1
-    if unit_base is not None:
-        try:
-            base_ref = weakref.ref(unit_base)
-            base_id = unit_base.id
-            base_ver = unit_base._saved_storage_version()
-        except TypeError:
-            base_ref = None
     lp_req_grad = (not jt.flags.no_grad) and (not out.is_stop_grad())
     _PENDING_LOG_SOFTMAX[out.var_ptr] = (
         out.id,
@@ -1330,9 +1273,6 @@ def _record_pending_log_softmax(out, src):
         src.id,
         src._saved_storage_version(),
         src_ref,
-        base_id,
-        base_ver,
-        base_ref,
         lp_req_grad,
     )
 
@@ -1344,7 +1284,7 @@ def lookup_pending_log_softmax_with_grad(var):
     entry = _PENDING_LOG_SOFTMAX.get(var.var_ptr)
     if entry is None:
         return None, False
-    node_id, prod_op, ver, src_id, src_ver, src_ref, base_id, base_ver, base_ref, lp_req_grad = entry
+    node_id, prod_op, ver, src_id, src_ver, src_ref, lp_req_grad = entry
     if (var.id != node_id
             or var._producer_op() != prod_op
             or var._saved_storage_version() != ver):
@@ -1355,20 +1295,10 @@ def lookup_pending_log_softmax_with_grad(var):
     eff_req_grad = bool(lp_req_grad) and (not var.is_stop_grad())
     orig = src_ref() if src_ref is not None else None
     src = orig if (isinstance(orig, jt.Var) and orig.id == src_id) else ins[0]
-    src_shape = tuple(int(d) for d in var.shape)
     if (src._saved_storage_version() != src_ver
-            or tuple(int(d) for d in src.shape) != src_shape):
+            or tuple(int(d) for d in src.shape) != tuple(int(d) for d in var.shape)):
         return None, False
-    # If the temporary slice wrapper (e.g. inline ``F.log_softmax(x[0], -1).gather(...)``)
-    # was collected before gather ran, unwrap via the captured live parent base tensor.
-    if (orig is None and base_ref is not None):
-        base = base_ref()
-        if (isinstance(base, jt.Var) and base.id == base_id
-                and base._saved_storage_version() == base_ver
-                and tuple(int(d) for d in base.shape) == (1,) + src_shape):
-            return base.reshape(src_shape), eff_req_grad
     return src, eff_req_grad
-
 
 def lookup_pending_log_softmax(var):
     """Return the unmaterialized source logits if ``var`` is a pending last-dim log_softmax."""
@@ -1741,7 +1671,8 @@ def fused_entropy_from_logits(logits, keepdim=False, sign=1.0, *, ieee_neg_inf=F
             backend="cuda",
         ).stop_grad()
     else:
-        lp = _BACKEND_SOFTMAX(logits, -1, True)
+        x_f32 = logits if dname == "float32" else logits.cast("float32")
+        lp = _BACKEND_SOFTMAX(x_f32, -1, True)
         if lp is None:
             return None
         p = jt.exp(lp)
@@ -1752,6 +1683,8 @@ def fused_entropy_from_logits(logits, keepdim=False, sign=1.0, *, ieee_neg_inf=F
             out = (p * safe_lp).sum(-1)
         if out_sign > 0.0:
             out = -out
+        if dname != "float32":
+            out = out.cast(logits.dtype)
     if keepdim:
         out = out.reshape(tuple(int(d) for d in logits.shape[:-1]) + (1,))
     return out
