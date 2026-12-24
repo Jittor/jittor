@@ -863,12 +863,23 @@ def test_cublas_batched_matmul_batch_shape_is_a_catchable_user_error():
 
 def test_cublas_acc_matmul_dtype_user_boundary_migration_is_explicit_and_bounded():
     source = (ROOT / "backends/cuda/kernels/cublas/cublas_acc_matmul_op.cc").read_text()
+    # Stride/offset bounds checks are pinned explicitly right below.
     actual = source.count("USER_CHECK(")
+    for marker in (
+        "USER_CHECK(stride_a == -1 ||",
+        "USER_CHECK(stride_b == -1 ||",
+        "USER_CHECK(offset_a >= 0 &&",
+        "USER_CHECK(offset_b >= 0 &&",
+    ):
+        assert source.count(marker) == 1
+        actual -= 1
     assert actual == MIGRATED_CUBLAS_ACC_MATMUL_DTYPE_USER_BOUNDARIES[
         "backends/cuda/kernels/cublas/cublas_acc_matmul_op.cc"]
     negative = (ROOT / "tests/backends/cuda/test_cublas_matmul_grad.py").read_text()
     assert "test_acc_non_float_inputs_are_rejected_clearly" in negative
     assert "test_acc_mixed_input_dtypes_are_rejected_clearly" in negative
+    bounds_negative = (ROOT / "tests/backends/cuda/test_cublas_acc_matmul.py").read_text()
+    assert "test_invalid_stride_and_offset_bounds_are_rejected" in bounds_negative
 
 
 def test_cublas_acc_matmul_rank_is_a_catchable_user_error():
