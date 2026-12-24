@@ -257,6 +257,8 @@ const AclOpRegistry& acl_op_registry() {
         {"SmoothL1LossBackward", AclOpFunctions::direct(aclnnSmoothL1LossBackward)},
         {"NLLLoss", AclOpFunctions::direct(aclnnNLLLoss)},
         {"NLLLossBackward", AclOpFunctions::direct(aclnnNLLLossBackward)},
+        {"CrossEntropyNLL", AclOpFunctions::direct(aclnnNLLLoss)},
+        {"CrossEntropyNLLBackward", AclOpFunctions::direct(aclnnNLLLossBackward)},
         {"LogSumExp", AclOpFunctions::direct(aclnnLogSumExp)},
         {"Std", AclOpFunctions::direct(aclnnStd)},
         {"VarCorrection", AclOpFunctions::direct(aclnnVarCorrection)},

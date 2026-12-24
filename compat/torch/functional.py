@@ -227,12 +227,17 @@ def _torch_where_select(condition, input, other):
             return x.reshape((1,) * len(bcast_shape)).broadcast(bcast_shape)
         return x.broadcast(bcast_shape)
 
-    result = jt.ternary(_bcast(cond).bool(), _bcast(a), _bcast(b))
+    cond_b = _bcast(cond)
+    if _jittor_dtype_name(cond_b.dtype) != "bool":
+        cond_b = cond_b.bool()
+    result = jt.ternary(cond_b, _bcast(a), _bcast(b))
     if is_scalar and result.ndim != 0:
         result = result.reshape(())
     if jt.flags.no_grad or not any(isinstance(x, jt.Var) and x.requires_grad
                                    for x in (input, other)):
-        return result.detach()
+        if not result.is_stop_grad():
+            result.stop_grad()
+        return result
     return result
 
 

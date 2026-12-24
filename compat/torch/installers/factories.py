@@ -1187,6 +1187,13 @@ def tril(*args, **kwargs):
                 res = _BACKEND_SHAPE(x, 0, int(diag), 3)
                 if res is not None:
                     return res
+                if (getattr(jt.compiler, "has_acl", False)
+                        and (x.placement_backend == 2
+                             or (x.placement_backend < 0 and jt.flags.use_cuda))):
+                    from jittor._runtime.dispatch import try_dispatch
+                    res = try_dispatch("tensor.tril", x, int(diag))
+                    if res is not None:
+                        return res
     return _invoke_factory("tril", args, kwargs)
 
 
@@ -1203,6 +1210,13 @@ def triu(*args, **kwargs):
                 res = _BACKEND_SHAPE(x, 0, int(diag), 2)
                 if res is not None:
                     return res
+                if (getattr(jt.compiler, "has_acl", False)
+                        and (x.placement_backend == 2
+                             or (x.placement_backend < 0 and jt.flags.use_cuda))):
+                    from jittor._runtime.dispatch import try_dispatch
+                    res = try_dispatch("tensor.triu", x, int(diag))
+                    if res is not None:
+                        return res
     return _invoke_factory("triu", args, kwargs)
 
 

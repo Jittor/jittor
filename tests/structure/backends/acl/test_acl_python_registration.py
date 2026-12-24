@@ -146,7 +146,8 @@ def test_acl_install_publishes_real_owners_idempotently_without_facade_writes(pr
     # kernel that appears because an import side effect grew the table.
     # 59: +nn.sdpa_decode, +nn.fused_attention_gqa, +nn.dropout, +nn.neox_rope.inference, +nn.rms_norm.training, +nn.silu_and_mul.split, +tensor.chunk_last_dim.
     # 103: +tensor.scatter_reduce, +tensor.index_add.
-    assert len(operations) == 103, "ACL kernel count changed; update deliberately"
+    # 104: +nn.torch_cross_entropy.
+    assert len(operations) == 104, "ACL kernel count changed; update deliberately"
     assert len(first) == len(operations)
     assert providers.dispatch.registered_kernel("conv3d", "acl") is providers.neural.conv3d_acl
     assert providers.dispatch.registered_kernel("conv_transpose2d", "acl") is providers.neural.conv_transpose2d_acl

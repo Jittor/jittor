@@ -1080,8 +1080,46 @@ def nll_loss_acl(output, target, weight=None, ignore_index=-100, reduction="mean
             ):
                 return None
         from .ops.loss_op import NLLLossACL
+        fast = getattr(NLLLossACL, "_acl_fast_emit", None)
+        if fast is not None and (getattr(jt.flags, "no_grad", 0) or output.is_stop_grad()):
+            return fast(output, target, weight, int(ignore_index), reduction)
         return NLLLossACL.apply(output, target, weight, int(ignore_index), reduction)
     return None
+
+
+def torch_cross_entropy_acl(output, target, weight=None, ignore_index=-100, reduction="mean"):
+    """Single-op ACL cross_entropy via LogSoftmax + NLLLoss (PyTorch ignore_index semantics)."""
+    if (
+        not _acl_act_ok(output)
+        or not isinstance(target, jt.Var)
+        or output.ndim != 2
+        or target.ndim != 1
+        or int(output.shape[0]) != int(target.shape[0])
+        or int(output.shape[0]) <= 0
+        or int(output.shape[1]) <= 0
+        or not _dtype_in(target, _INT32_INT64)
+        or reduction not in ("none", "mean", "sum")
+    ):
+        return None
+    if weight is not None:
+        if (
+            not isinstance(weight, jt.Var)
+            or not weight.is_stop_grad()
+            or weight.ndim != 1
+            or int(weight.shape[0]) != int(output.shape[1])
+            or _jittor_dtype_name(weight.dtype) != _jittor_dtype_name(output.dtype)
+        ):
+            return None
+    from .ops.loss_op import CrossEntropyNLLACL
+    fast = getattr(CrossEntropyNLLACL, "_acl_fast_emit", None)
+    if fast is not None and (getattr(jt.flags, "no_grad", 0) or output.is_stop_grad()):
+        return fast(output, target, weight, int(ignore_index), reduction)
+    # For large unweighted training logits (>8M elements, e.g. large-vocab LLM
+    # heads), defer to cross_entropy_loss_acl (aclnnCrossEntropyLoss) whose fused
+    # backward avoids materializing an extra [N, C] d_log_prob HBM buffer.
+    if weight is None and int(output.shape[0]) * int(output.shape[1]) > 8_000_000:
+        return None
+    return CrossEntropyNLLACL.apply(output, target, weight, int(ignore_index), reduction)
 
 
 def logsumexp_acl(x, dim, keepdim=False):

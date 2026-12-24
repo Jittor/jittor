@@ -15,6 +15,28 @@ def _triu_program(diagonal):
     return program
 
 
+def triu_acl_emit(x, diagonal=0):
+    return acl_emit(_triu_program(int(diagonal)), [x], [x.dtype], [x.shape])[0]
+
+
+def tril_acl_emit(x, diagonal=0):
+    return acl_emit(_tril_program(int(diagonal)), [x], [x.dtype], [x.shape])[0]
+
+
+def diag_acl_emit(x, diagonal=0):
+    d = int(diagonal)
+    in_shape = tuple(int(s) for s in x.shape)
+    if x.ndim == 1:
+        n = in_shape[0] + abs(d)
+        out_shape = (n, n)
+    else:
+        rows, cols = in_shape
+        length = max(0, min(rows, cols - d)) if d >= 0 else max(0, min(rows + d, cols))
+        out_shape = (length,)
+    src = x if x._storage_is_contiguous() else x.contiguous()
+    return acl_emit(_diag_program(d), [src], [src.dtype], [out_shape])[0]
+
+
 class TriuACL(jt.Function):
     def execute(self, input, diagonal):
         self.diagonal = diagonal
@@ -199,3 +221,7 @@ class Atan2ACL(jt.Function):
         dy = grad_out * (x / denom)
         dx = -grad_out * (y / denom)
         return _reduce_bcast(dy, y.shape), _reduce_bcast(dx, x.shape)
+
+TriuACL._acl_fast_emit = staticmethod(triu_acl_emit)
+TrilACL._acl_fast_emit = staticmethod(tril_acl_emit)
+DiagACL._acl_fast_emit = staticmethod(diag_acl_emit)
