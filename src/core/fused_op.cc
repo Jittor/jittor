@@ -512,7 +512,7 @@ void FusedOp::execute_fused_prepared(JK& jk) {
     // Thread-safe locked writes (background Tier-1 promotion may insert concurrently).
     jit_fused_ops.set(prev_jit_key, context_owner);
     jit_fused_ops.set(new_jit_key, context_owner);
-    jit_key_mapper.set(prev_jit_key, new_jit_key);
+    publish_jit_key_mapping(prev_jit_key, new_jit_key);
     LOGvv << "Get jit op entry:" << (void*)(context->entry);
     Profiler::record_and_run(context->entry, this, new_jit_key.c_str());
 }

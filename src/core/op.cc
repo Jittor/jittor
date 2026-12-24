@@ -4,6 +4,7 @@
 // This file is subject to the terms and conditions defined in
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
+#include <atomic>
 #include <limits>
 #include <cstring>
 
@@ -57,6 +58,16 @@ DEFINE_FLAG(int, jit_cache_size, 4096,
 
 jit_cache_map<jit_op_entry_t> jit_ops;
 jit_cache_map<string> jit_key_mapper;
+static std::atomic<uint64_t> g_jit_key_mapper_publish_gen{0};
+
+uint64_t jit_key_mapper_publish_generation() {
+    return g_jit_key_mapper_publish_gen.load(std::memory_order_acquire);
+}
+
+void publish_jit_key_mapping(const string& prev_key, const string& new_key) {
+    jit_key_mapper.set(prev_key, new_key);
+    g_jit_key_mapper_publish_gen.fetch_add(1, std::memory_order_release);
+}
 
 std::atomic<int64> Op::number_of_lived_ops{0};
 std::atomic<int64> Op::number_of_created_ops{0};
@@ -1385,7 +1396,7 @@ void Op::jit_run(JK& jk) {
     }
     CHECK(get_jit_key(jk) == jit_key) << "Non-fused compilation changed its JIT key";
     jit_ops.set(jit_key, op_entry);
-    jit_key_mapper.set(jit_key, jit_key);
+    publish_jit_key_mapping(jit_key, jit_key);
     if (code_op && code_op->entry_cache_slot && !code_op->has_custom_loop_options()) {
         const BackendId actual_backend = execution_backend();
         code_op->entry_cache_slot->try_publish(
