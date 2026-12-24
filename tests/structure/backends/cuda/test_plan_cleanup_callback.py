@@ -15,6 +15,8 @@ def test_cutt_free_callback_reports_failure_without_crossing_noexcept(tmp_path):
     declarations = source[source.index("struct CuttAllocation"):source.index("void jt_alloc")]
     callback = source[source.index("void jt_free"):source.index("int cutt_max_cache_size")]
     code = r'''
+#include <atomic>
+#include <mutex>
 #include <unordered_map>
 #include <stdexcept>
 #include <iostream>

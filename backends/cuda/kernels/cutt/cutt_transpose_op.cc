@@ -8,6 +8,7 @@
 #include "ops/op_register.h"
 #include "cutt.h"
 #include "cutt_wrapper.h"
+#include "stream_compat.h"
 #include "utils/stack_vector.h"
 #include "helper_cuda.h"
 
@@ -94,8 +95,11 @@ void CuttTransposeOp::jit_run() {
         reverse[i] = dim-1-new_axes[dim-1-i];
     for (int i=0; i<dim; i++)
         x_shape[i] = new_shape[dim-1-i];
+    int device = 0;
+    checkCudaErrors(cudaGetDevice(&device));
     if (dim == 1 || x->num==1) {
-        checkCudaErrors(cudaMemcpyAsync(yp, xp, x->size, cudaMemcpyDeviceToDevice, cudaStreamPerThread));
+        checkCudaErrors(cudaMemcpyAsync(yp, xp, x->size, cudaMemcpyDeviceToDevice,
+                                        cuda_compute_stream(device)));
         return;
     }
     // The plan key is a POD whose bytes are compared directly: no string is
@@ -108,17 +112,13 @@ void CuttTransposeOp::jit_run() {
     std::memset(&key, 0, sizeof(key));
     key.rank = dim;
     key.dsize = x->dtype().dsize();
-    int device = 0;
-    checkCudaErrors(cudaGetDevice(&device));
     key.device = device;
     for (int i=0; i<dim; i++) {
         key.shape[i] = x_shape[i];
         key.permutation[i] = reverse[i];
     }
     LOGvvv << "Run cutt_transpose with key rank=" >> dim >> " dsize=" >> key.dsize;
-    cuttHandle plan;
-    if (!cutt_get_plan(key, plan)) return;
-    cuttExecute(plan, xp, yp);
+    cutt_execute(key, xp, yp);
 }
 #endif // JIT
 

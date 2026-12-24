@@ -7,7 +7,10 @@
 // This file is subject to the terms and conditions defined in
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
+#include <atomic>
 #include <map>
+#include <mutex>
+#include <vector>
 #include "stream_compat.h"
 #include "cufft_wrapper.h"
 #include "runtime/device.h"
@@ -27,6 +30,8 @@ namespace jittor {
 DECLARE_RUNTIME_FLAG(bool, no_grad);
 
 int cufft_max_cache_size = 32;
+static constexpr uint64 kCufftExternalStreamTag = ~uint64(0);
+
 struct DestroyCufftPlan {
     static bool destroy(cufftHandle plan) {
         auto status = cufftDestroy(plan);
@@ -36,13 +41,122 @@ struct DestroyCufftPlan {
 };
 using CufftDeviceCache = DevicePlanCache<CufftPlanKey, cufftHandle,
     CufftPlanKeyHash, CufftPlanKeyEq, DestroyCufftPlan>;
+static std::mutex cufft_cache_mu;
 static std::map<int, std::unique_ptr<CufftDeviceCache>> cufft_devices;
+// Kept across `cufft_shutdown()` so `cufft_on_user_stream_destroy` still
+// retires owned stream tags and waits for any in-flight/detached plans to
+// finish synchronizing before `cudaStreamDestroy` runs.
+static std::map<int, std::shared_ptr<CufftDeviceCache::BankState>> cufft_bank_states;
+static bool cufft_destroy_cb_registered = false;
+static std::atomic<bool> cufft_shutting_down{false};
+static std::atomic<bool> cufft_retirement_degraded{false};
 
-static CufftDeviceCache& cufft_cache(int device) {
+static std::shared_ptr<CufftDeviceCache::BankState> cufft_state_locked(int device) {
+    auto found = cufft_bank_states.find(device);
+    if (found != cufft_bank_states.end()) return found->second;
+    auto st = std::make_shared<CufftDeviceCache::BankState>(device);
+    cufft_bank_states.emplace(device, st);
+    return st;
+}
+
+static void cufft_on_user_stream_destroy(int device, uint64 stream_handle) {
+    if (!stream_handle) return;
+    cudaStream_t target_stream = reinterpret_cast<cudaStream_t>(stream_handle);
+    // Query the stream's globally unique monotonic tag while the runtime still
+    // holds it in `owned_user_streams`.
+    const uint64 owned_tag = cuda_user_stream_owned_tag(device, stream_handle);
+    std::shared_ptr<CufftDeviceCache::BankState> state;
+    {
+        std::lock_guard<std::mutex> lock(cufft_cache_mu);
+        if (owned_tag) {
+            try {
+                state = cufft_state_locked(device);
+                state->retire_owned_stream_tag(owned_tag);
+            } catch (const std::exception& error) {
+                // Fail closed at the library level if even initial BankState
+                // materialization throws (e.g. OOM).
+                cufft_retirement_degraded.store(true, std::memory_order_release);
+                LOGe << "cuFFT stream retirement bookkeeping failed; failing closed:" << error.what();
+                auto st_it = cufft_bank_states.find(device);
+                if (st_it != cufft_bank_states.end()) {
+                    state = st_it->second;
+                    state->retirement_degraded.store(true, std::memory_order_release);
+                }
+            } catch (...) {
+                cufft_retirement_degraded.store(true, std::memory_order_release);
+                auto st_it = cufft_bank_states.find(device);
+                if (st_it != cufft_bank_states.end()) {
+                    state = st_it->second;
+                    state->retirement_degraded.store(true, std::memory_order_release);
+                }
+            }
+        } else {
+            auto st_it = cufft_bank_states.find(device);
+            if (st_it != cufft_bank_states.end()) state = st_it->second;
+        }
+    }
+    // Detach and destroy matching cached plans one by one without allocating
+    // temporary vectors, so cached references are always released outside
+    // `cufft_cache_mu` before waiting for any active execution leases.
+    for (;;) {
+        std::shared_ptr<CufftDeviceCache::Plan> detached;
+        uint64 matched_tag = 0;
+        {
+            std::lock_guard<std::mutex> lock(cufft_cache_mu);
+            auto dev_it = cufft_devices.find(device);
+            if (dev_it != cufft_devices.end()) {
+                if (!state) state = dev_it->second->state;
+                detached = dev_it->second->pop_one_by_stream(
+                    target_stream, owned_tag, &matched_tag);
+            }
+            if (state && matched_tag && matched_tag != owned_tag) {
+                state->retire_owned_stream_tag(matched_tag);
+            }
+        }
+        if (!detached) break;
+        detached.reset();
+        if (state && matched_tag && matched_tag != owned_tag) {
+            // Detach all remaining cached plans for this mismatched generation
+            // before waiting so none stay pinned in the cache.
+            for (;;) {
+                std::shared_ptr<CufftDeviceCache::Plan> extra;
+                {
+                    std::lock_guard<std::mutex> lock(cufft_cache_mu);
+                    auto dev_it = cufft_devices.find(device);
+                    if (dev_it != cufft_devices.end()) {
+                        extra = dev_it->second->pop_one_by_stream(nullptr, matched_tag, nullptr);
+                    }
+                }
+                if (!extra) break;
+                extra.reset();
+            }
+            state->wait_owned_stream_drained(matched_tag);
+        }
+    }
+    if (state && owned_tag) {
+        state->wait_owned_stream_drained(owned_tag);
+    }
+}
+
+static void cufft_ensure_destroy_cb_registered() {
+    bool need_register = false;
+    {
+        std::lock_guard<std::mutex> lock(cufft_cache_mu);
+        if (!cufft_destroy_cb_registered) {
+            cufft_destroy_cb_registered = true;
+            need_register = true;
+        }
+    }
+    if (need_register) {
+        register_cuda_user_stream_destroy_callback(&cufft_on_user_stream_destroy);
+    }
+}
+
+static CufftDeviceCache& cufft_cache_locked(int device) {
     auto found = cufft_devices.find(device);
     if (found != cufft_devices.end()) return *found->second;
-    auto cache = std::unique_ptr<CufftDeviceCache>(
-        new CufftDeviceCache(device, cuda_compute_stream(device)));
+    auto st = cufft_state_locked(device);
+    auto cache = std::unique_ptr<CufftDeviceCache>(new CufftDeviceCache(device, st));
     auto* result = cache.get();
     cufft_devices.emplace(device, std::move(cache));
     return *result;
@@ -50,30 +164,104 @@ static CufftDeviceCache& cufft_cache(int device) {
 
 int cufft_plan_cache_size(int device) {
     ExecutorEntryScope entry;
+    std::lock_guard<std::mutex> lock(cufft_cache_mu);
     int total = 0;
     for (const auto& bank : cufft_devices)
-        if (device < 0 || bank.first == device) total += bank.second->plans.size();
+        if (device < 0 || bank.first == device) total += (int)bank.second->plans.size();
     return total;
 }
 
 void cufft_set_plan_cache_size(int size) {
     ExecutorEntryScope entry;
-    cufft_max_cache_size = size < 1 ? 1 : size;
-    for (auto& bank : cufft_devices) bank.second->trim(cufft_max_cache_size);
+    std::vector<std::shared_ptr<CufftDeviceCache::Plan>> evicted;
+    {
+        std::lock_guard<std::mutex> lock(cufft_cache_mu);
+        cufft_max_cache_size = size < 1 ? 1 : size;
+        for (auto& bank : cufft_devices)
+            bank.second->trim_into(cufft_max_cache_size, evicted);
+    }
+    evicted.clear();
 }
 
-static cufftHandle cufft_get_plan_locked(const CufftPlanKey& key, bool bind_on_hit) {
-    auto& cache = cufft_cache(key.device);
-    if (auto* found = cache.find(key)) {
-        if (bind_on_hit) {
-            CUFFT_CALL(cufftSetStream(found->value, cache.stream));
-            cache.binds++;
+static std::shared_ptr<CufftDeviceCache::Plan> cufft_acquire_plan(
+        CufftPlanKey key, cudaStream_t cur_stream, uint64 stream_tag) {
+    CHECK(!cufft_shutting_down.load(std::memory_order_acquire))
+        << "cuFFT plan cache cannot be used during shutdown";
+    cufft_ensure_destroy_cb_registered();
+    const bool is_external = (stream_tag == kCufftExternalStreamTag);
+    const bool is_owned_user_stream =
+        !is_external && cur_stream != nullptr && cur_stream != cudaStreamPerThread;
+    key.stream_tag = stream_tag;
+
+    CufftDeviceCache* cache_ptr = nullptr;
+    std::shared_ptr<CufftDeviceCache::BankState> state;
+    std::shared_ptr<CufftDeviceCache::Plan> found;
+    std::shared_ptr<CufftDeviceCache::Plan> plan;
+    std::vector<std::shared_ptr<CufftDeviceCache::Plan>> evicted;
+    {
+        std::lock_guard<std::mutex> lock(cufft_cache_mu);
+        CHECK(!cufft_shutting_down.load(std::memory_order_acquire))
+            << "cuFFT plan cache cannot be used during shutdown";
+        cache_ptr = &cufft_cache_locked(key.device);
+        state = cache_ptr->state;
+        if (is_owned_user_stream) {
+            // Reject BOTH streams currently in callback-to-cudaStreamDestroy
+            // retirement AND streams destroyed before first cache use (whose
+            // generation is no longer live in the runtime registry).
+            const uint64 live_tag = cuda_user_stream_owned_tag(
+                (int)key.device, reinterpret_cast<uint64>(cur_stream));
+            USER_CHECK(!cufft_retirement_degraded.load(std::memory_order_acquire)
+                       && live_tag == stream_tag && !state->is_owned_tag_retired(stream_tag))
+                << "Cannot use cuFFT on a CUDA stream that is being destroyed or already retired";
         }
-        return found->value;
+        found = cache_ptr->find(key);
+        if (!found) {
+            // Allocate unarmed `Plan` BEFORE registering the owned-stream count
+            // so `std::bad_alloc` can never leak an unregistered count.
+            cudaStream_t owner_stream = is_external ? nullptr : cur_stream;
+            plan = std::make_shared<CufftDeviceCache::Plan>(
+                state, owner_stream, stream_tag, cur_stream, false);
+            if (is_owned_user_stream) {
+                USER_CHECK(state->try_register_owned_stream_plan(stream_tag))
+                    << "Cannot build cuFFT plan on a CUDA stream that is being destroyed";
+                plan->tracks_owned_stream = true;
+            }
+            cache_ptr->reserve_one_into(cufft_max_cache_size, evicted);
+        }
+    }
+    if (found) {
+        if (is_external) {
+            if (found->unfenced_external_use) {
+                sync_device_for_plan_reuse();
+                found->unfenced_external_use = false;
+                found->has_pending_event = false;
+            } else if (found->has_pending_event && found->done_event) {
+                checkCudaErrors(cudaStreamWaitEvent(cur_stream, found->done_event, 0));
+            }
+            // Fail closed before execution: mark unfenced until the caller
+            // successfully records `done_event` after `cufftExec*`.
+            found->has_pending_event = false;
+            found->unfenced_external_use = true;
+            CUFFT_CALL(cufftSetStream(found->value, cur_stream));
+            found->last_raw_stream = cur_stream;
+            state->binds.fetch_add(1, std::memory_order_relaxed);
+        } else if (found->last_raw_stream != cur_stream) {
+            CUFFT_CALL(cufftSetStream(found->value, cur_stream));
+            found->last_raw_stream = cur_stream;
+            state->binds.fetch_add(1, std::memory_order_relaxed);
+        }
+        return found;
     }
 
-    cache.reserve_one(cufft_max_cache_size);
-    std::unique_ptr<CufftDeviceCache::Plan> plan(new CufftDeviceCache::Plan(&cache));
+    // Destroy any LRU-evicted plans outside `cufft_cache_mu` before building.
+    evicted.clear();
+
+    if (is_external) {
+        checkCudaErrors(cudaEventCreateWithFlags(&plan->done_event, cudaEventDisableTiming));
+        // Fail closed until execution records `done_event`.
+        plan->unfenced_external_use = true;
+        plan->has_pending_event = false;
+    }
     // MakePlanMany initializes this existing handle (unlike PlanMany, which
     // creates another one). The owner is armed before workspace setup so a
     // failed build or stream bind also releases the handle.
@@ -98,12 +286,37 @@ static cufftHandle cufft_get_plan_locked(const CufftPlanKey& key, bool bind_on_h
             nullptr, 1, n[0] * n[1], nullptr, 1, n[0] * n[1],
             (cufftType)key.type, (int)key.batch, &workspace));
     }
-    CUFFT_CALL(cufftSetStream(plan->value, cache.stream));
-    cache.binds++;
-    return cache.publish(key, std::move(plan));
+    CUFFT_CALL(cufftSetStream(plan->value, cur_stream));
+    state->binds.fetch_add(1, std::memory_order_relaxed);
+
+    // Keep `plan` alive outside `cufft_cache_mu` so even if `publish` throws,
+    // `~Plan()` runs after the mutex is released.
+    std::shared_ptr<CufftDeviceCache::Plan> result;
+    {
+        std::lock_guard<std::mutex> lock(cufft_cache_mu);
+        if (cufft_shutting_down.load(std::memory_order_acquire)
+                || (is_owned_user_stream && (cufft_retirement_degraded.load(std::memory_order_acquire) || state->is_owned_tag_retired(stream_tag)))) {
+            result = plan;
+        } else if (auto existing = cache_ptr->find(key)) {
+            result = std::move(existing);
+        } else {
+            result = cache_ptr->publish(key, plan);
+        }
+    }
+    plan.reset();
+    return result;
 }
 
-cufftHandle cufft_get_plan(const CufftPlanKey& key) {
+inline void cufft_note_exec_done(CufftDeviceCache::Plan* plan_entry, cudaStream_t stream) {
+    if (plan_entry->done_event) {
+        checkCudaErrors(cudaEventRecord(plan_entry->done_event, stream));
+        plan_entry->has_pending_event = true;
+        plan_entry->unfenced_external_use = false;
+    }
+}
+
+void cufft_execute_c2c(const CufftPlanKey& key, void* idata, void* odata,
+                       bool is_double, bool inverse) {
     ExecutorEntryScope entry;
     int device = -1;
     checkCudaErrors(cudaGetDevice(&device));
@@ -111,54 +324,84 @@ cufftHandle cufft_get_plan(const CufftPlanKey& key) {
     // cudaGetDevice() immediately before calling in, so this is an internal
     // invariant and not a caller-supplied value.
     ASSERT(device == key.device) << "cuFFT plan key must name the current device";
-    return cufft_get_plan_locked(key, true);
+    cudaStream_t cur_stream = cuda_compute_stream(key.device);
+    uint64 stream_tag = cuda_active_compute_stream_tag(key.device);
+    auto plan = cufft_acquire_plan(key, cur_stream, stream_tag);
+    if (is_double) {
+        CUFFT_CALL(cufftExecZ2Z(plan->value, (cufftDoubleComplex*)idata,
+                                (cufftDoubleComplex*)odata,
+                                inverse ? CUFFT_INVERSE : CUFFT_FORWARD));
+    } else {
+        CUFFT_CALL(cufftExecC2C(plan->value, (cufftComplex*)idata,
+                                (cufftComplex*)odata,
+                                inverse ? CUFFT_INVERSE : CUFFT_FORWARD));
+    }
+    cufft_note_exec_done(plan.get(), cur_stream);
 }
 
 uint64 cufft_stream_bind_count(int device) {
     ExecutorEntryScope entry;
-    auto found = cufft_devices.find(device);
-    return found == cufft_devices.end() ? 0 : found->second->binds;
+    std::lock_guard<std::mutex> lock(cufft_cache_mu);
+    auto found = cufft_bank_states.find(device);
+    return found == cufft_bank_states.end() ? 0 : found->second->binds.load(std::memory_order_relaxed);
 }
 
 uint64 cufft_plan_build_count(int device) {
     ExecutorEntryScope entry;
+    std::lock_guard<std::mutex> lock(cufft_cache_mu);
     uint64 total = 0;
-    for (const auto& bank : cufft_devices)
-        if (device < 0 || bank.first == device) total += bank.second->builds;
+    for (const auto& bank : cufft_bank_states)
+        if (device < 0 || bank.first == device) total += bank.second->builds.load(std::memory_order_relaxed);
     return total;
 }
 
 uint64 cufft_plan_destroy_count(int device) {
     ExecutorEntryScope entry;
+    std::lock_guard<std::mutex> lock(cufft_cache_mu);
     uint64 total = 0;
-    for (const auto& bank : cufft_devices)
-        if (device < 0 || bank.first == device) total += bank.second->destroys;
+    for (const auto& bank : cufft_bank_states)
+        if (device < 0 || bank.first == device) total += bank.second->destroys.load(std::memory_order_relaxed);
     return total;
 }
 
 uint64 cufft_plan_destroy_failures(int device) {
     ExecutorEntryScope entry;
+    std::lock_guard<std::mutex> lock(cufft_cache_mu);
     uint64 total = 0;
-    for (const auto& bank : cufft_devices)
-        if (device < 0 || bank.first == device) total += bank.second->destroy_failures;
+    for (const auto& bank : cufft_bank_states)
+        if (device < 0 || bank.first == device) total += bank.second->destroy_failures.load(std::memory_order_relaxed);
     return total;
 }
 
 void cufft_clear_plan_cache(int device) {
     ExecutorEntryScope entry;
-    for (auto& bank : cufft_devices)
-        if (device < 0 || bank.first == device) bank.second->clear();
+    std::vector<std::shared_ptr<CufftDeviceCache::Plan>> evicted;
+    {
+        std::lock_guard<std::mutex> lock(cufft_cache_mu);
+        for (auto& bank : cufft_devices)
+            if (device < 0 || bank.first == device) bank.second->clear_into(evicted);
+    }
+    evicted.clear();
 }
 
 void cufft_shutdown() {
-    // No Runtime access or executor entry during static destruction. Each bank
+    // No Runtime access or executor entry during static destruction. Each plan
     // remembers its device/stream and restores the caller's raw CUDA device.
-    for (auto& bank : cufft_devices) bank.second->clear();
-    cufft_devices.clear();
+    // `cufft_bank_states` is intentionally retained so any concurrent stream
+    // destruction still drains detached plans before `cudaStreamDestroy`.
+    cufft_shutting_down.store(true, std::memory_order_release);
+    std::map<int, std::unique_ptr<CufftDeviceCache>> banks;
+    {
+        std::lock_guard<std::mutex> lock(cufft_cache_mu);
+        banks.swap(cufft_devices);
+    }
+    for (auto& bank : banks) bank.second->clear();
+    banks.clear();
     LOGv << "cufftDestroy finished";
 }
 
 struct cufft_initer {
+    cufft_initer() { cufft_ensure_destroy_cb_registered(); }
     ~cufft_initer() { cufft_shutdown(); }
 } init;
 
@@ -199,10 +442,12 @@ inline bool cufft_can_eager(PyObject* obj, Var*& out_var, int& dev_id) {
     return true;
 }
 
-inline cufftHandle cufft_get_plan_eager(const CufftPlanKey& key) {
+inline std::shared_ptr<CufftDeviceCache::Plan> cufft_get_plan_eager(
+        const CufftPlanKey& key, cudaStream_t stream, uint64 stream_tag) {
     // Caller already holds CufftEagerStreamScope (ExecutorEntryScope + current device set).
-    // Avoid double-locking ExecutorEntryScope and skip redundant cufftSetStream on cache hits.
-    return cufft_get_plan_locked(key, false);
+    // Hold a shared lease on the plan across execution and skip redundant
+    // cufftSetStream on same-stream hits for PTDS and owned user streams.
+    return cufft_acquire_plan(key, stream, stream_tag);
 }
 
 inline VarPtr cufft_alloc_var(const NanoVector& shape, NanoString dtype, int dev_id) {
@@ -225,18 +470,59 @@ inline VarPtr cufft_alloc_var(const NanoVector& shape, NanoString dtype, int dev
     return vp;
 }
 
+struct CufftOwnedStreamLease {
+    std::shared_ptr<CufftDeviceCache::BankState> state;
+    uint64 tag = 0;
+
+    void acquire(int device, cudaStream_t cur_stream, uint64 stream_tag) {
+        cufft_ensure_destroy_cb_registered();
+        std::lock_guard<std::mutex> lock(cufft_cache_mu);
+        CHECK(!cufft_shutting_down.load(std::memory_order_acquire))
+            << "cuFFT plan cache cannot be used during shutdown";
+        auto st = cufft_state_locked(device);
+        const uint64 live_tag = cuda_user_stream_owned_tag(
+            device, reinterpret_cast<uint64>(cur_stream));
+        USER_CHECK(!cufft_retirement_degraded.load(std::memory_order_acquire)
+                   && live_tag == stream_tag
+                   && !st->is_owned_tag_retired(stream_tag)
+                   && st->try_register_owned_stream_plan(stream_tag))
+            << "Cannot use cuFFT on a CUDA stream that is being destroyed or already retired";
+        state = std::move(st);
+        tag = stream_tag;
+    }
+
+    ~CufftOwnedStreamLease() noexcept {
+        if (state && tag) state->unregister_owned_stream_plan(tag);
+    }
+};
+
 struct CufftEagerStreamScope {
     ExecutorEntryScope entry;
+    // Member destruction order guarantees `~CufftEagerStreamScope()` finishes
+    // `backend_compute_stream_release()` BEFORE `owned_lease` unregisters the
+    // owned stream tag (and releases cleanly if `backend_compute_stream_acquire`
+    // throws). This closes both entry and exit stream-handoff windows.
+    CufftOwnedStreamLease owned_lease;
     int dev_id;
     explicit CufftEagerStreamScope(int d) : dev_id(d) {
         if (d != current_device()) set_current_device(d);
+        cudaStream_t cur_stream = cuda_compute_stream(d);
+        uint64 stream_tag = cuda_active_compute_stream_tag(d);
+        if (stream_tag != kCufftExternalStreamTag
+                && cur_stream != nullptr && cur_stream != cudaStreamPerThread) {
+            owned_lease.acquire(d, cur_stream, stream_tag);
+        }
         backend_compute_stream_acquire();
     }
     ~CufftEagerStreamScope() {
         if (dev_id >= 0 && dev_id < 64) {
             try {
                 backend_compute_stream_release(1ull << dev_id);
-            } catch (...) {}
+            } catch (const std::exception& error) {
+                LOGe << "cuFFT eager stream handoff release failed:" << error.what();
+            } catch (...) {
+                LOGe << "cuFFT eager stream handoff release failed with an unknown exception";
+            }
         }
     }
 };
@@ -268,6 +554,8 @@ PyObject* cufft_eager_rfft_1d(PyObject* x, double scale) {
     int64 batch = xv->num / L;
     CufftEagerStreamScope stream_scope(dev_id);
 
+    auto stream = cuda_compute_stream(dev_id);
+    uint64 stream_tag = cuda_active_compute_stream_tag(dev_id);
     CufftPlanKey key;
     std::memset(&key, 0, sizeof(key));
     key.batch = batch;
@@ -275,7 +563,8 @@ PyObject* cufft_eager_rfft_1d(PyObject* x, double scale) {
     key.n1 = L;
     key.type = (int64)(dt == ns_float64 ? CUFFT_D2Z : CUFFT_R2C);
     key.device = dev_id;
-    cufftHandle plan = cufft_get_plan_eager(key);
+    auto plan_entry = cufft_get_plan_eager(key, stream, stream_tag);
+    cufftHandle plan = plan_entry->value;
 
     NanoVector out_shape;
     for (int i = 0; i < nd - 1; ++i) out_shape.push_back(xv->shape[i]);
@@ -285,13 +574,15 @@ PyObject* cufft_eager_rfft_1d(PyObject* x, double scale) {
 
     if (dt == ns_float32) {
         CUFFT_CALL(cufftExecR2C(plan, (cufftReal*)xv->mem_ptr, (cufftComplex*)out->mem_ptr));
+        cufft_note_exec_done(plan_entry.get(), stream);
         if (scale != 1.0) {
-            cufft_scale_inplace_f32((float*)out->mem_ptr, out->num * 2, (float)scale, cuda_compute_stream(dev_id));
+            cufft_scale_inplace_f32((float*)out->mem_ptr, out->num * 2, (float)scale, stream);
         }
     } else {
         CUFFT_CALL(cufftExecD2Z(plan, (cufftDoubleReal*)xv->mem_ptr, (cufftDoubleComplex*)out->mem_ptr));
+        cufft_note_exec_done(plan_entry.get(), stream);
         if (scale != 1.0) {
-            cufft_scale_inplace_f64((double*)out->mem_ptr, out->num * 2, scale, cuda_compute_stream(dev_id));
+            cufft_scale_inplace_f64((double*)out->mem_ptr, out->num * 2, scale, stream);
         }
     }
     return cufft_wrap(x, std::move(out));
@@ -309,6 +600,8 @@ PyObject* cufft_eager_irfft_1d(PyObject* x, int64 length, double scale) {
     int64 batch = xv->num / keep;
     CufftEagerStreamScope stream_scope(dev_id);
 
+    auto stream = cuda_compute_stream(dev_id);
+    uint64 stream_tag = cuda_active_compute_stream_tag(dev_id);
     CufftPlanKey key;
     std::memset(&key, 0, sizeof(key));
     key.batch = batch;
@@ -316,9 +609,9 @@ PyObject* cufft_eager_irfft_1d(PyObject* x, int64 length, double scale) {
     key.n1 = length;
     key.type = (int64)(dt == ns_complex128 ? CUFFT_Z2D : CUFFT_C2R);
     key.device = dev_id;
-    cufftHandle plan = cufft_get_plan_eager(key);
+    auto plan_entry = cufft_get_plan_eager(key, stream, stream_tag);
+    cufftHandle plan = plan_entry->value;
 
-    auto stream = cuda_compute_stream(dev_id);
     Allocator* talloc = get_allocator(Device{BackendId::Cuda, dev_id}, true);
     Allocation scratch(talloc, xv->size);
     checkCudaErrors(cudaMemcpyAsync(scratch.ptr, xv->mem_ptr, xv->size, cudaMemcpyDeviceToDevice, stream));
@@ -331,11 +624,13 @@ PyObject* cufft_eager_irfft_1d(PyObject* x, int64 length, double scale) {
 
     if (dt == ns_complex64) {
         CUFFT_CALL(cufftExecC2R(plan, (cufftComplex*)scratch.ptr, (cufftReal*)out->mem_ptr));
+        cufft_note_exec_done(plan_entry.get(), stream);
         if (scale != 1.0) {
             cufft_scale_inplace_f32((float*)out->mem_ptr, out->num, (float)scale, stream);
         }
     } else {
         CUFFT_CALL(cufftExecZ2D(plan, (cufftDoubleComplex*)scratch.ptr, (cufftDoubleReal*)out->mem_ptr));
+        cufft_note_exec_done(plan_entry.get(), stream);
         if (scale != 1.0) {
             cufft_scale_inplace_f64((double*)out->mem_ptr, out->num, scale, stream);
         }
@@ -355,6 +650,8 @@ PyObject* cufft_eager_c2c_1d(PyObject* x, bool inverse, double scale) {
     int64 batch = xv->num / L;
     CufftEagerStreamScope stream_scope(dev_id);
 
+    auto stream = cuda_compute_stream(dev_id);
+    uint64 stream_tag = cuda_active_compute_stream_tag(dev_id);
     CufftPlanKey key;
     std::memset(&key, 0, sizeof(key));
     key.batch = batch;
@@ -362,19 +659,21 @@ PyObject* cufft_eager_c2c_1d(PyObject* x, bool inverse, double scale) {
     key.n1 = L;
     key.type = (int64)(dt == ns_complex128 ? CUFFT_Z2Z : CUFFT_C2C);
     key.device = dev_id;
-    cufftHandle plan = cufft_get_plan_eager(key);
+    auto plan_entry = cufft_get_plan_eager(key, stream, stream_tag);
+    cufftHandle plan = plan_entry->value;
 
     VarPtr out = cufft_alloc_var(xv->shape, dt, dev_id);
-    auto stream = cuda_compute_stream(dev_id);
     if (dt == ns_complex64) {
         CUFFT_CALL(cufftExecC2C(plan, (cufftComplex*)xv->mem_ptr, (cufftComplex*)out->mem_ptr,
                                 inverse ? CUFFT_INVERSE : CUFFT_FORWARD));
+        cufft_note_exec_done(plan_entry.get(), stream);
         if (scale != 1.0) {
             cufft_scale_inplace_f32((float*)out->mem_ptr, out->num * 2, (float)scale, stream);
         }
     } else {
         CUFFT_CALL(cufftExecZ2Z(plan, (cufftDoubleComplex*)xv->mem_ptr, (cufftDoubleComplex*)out->mem_ptr,
                                 inverse ? CUFFT_INVERSE : CUFFT_FORWARD));
+        cufft_note_exec_done(plan_entry.get(), stream);
         if (scale != 1.0) {
             cufft_scale_inplace_f64((double*)out->mem_ptr, out->num * 2, scale, stream);
         }
@@ -395,6 +694,8 @@ PyObject* cufft_eager_fft_real_1d(PyObject* x, bool inverse, double scale) {
     int64 batch = xv->num / L;
     CufftEagerStreamScope stream_scope(dev_id);
 
+    auto stream = cuda_compute_stream(dev_id);
+    uint64 stream_tag = cuda_active_compute_stream_tag(dev_id);
     CufftPlanKey key;
     std::memset(&key, 0, sizeof(key));
     key.batch = batch;
@@ -402,9 +703,9 @@ PyObject* cufft_eager_fft_real_1d(PyObject* x, bool inverse, double scale) {
     key.n1 = L;
     key.type = (int64)(dt == ns_float64 ? CUFFT_D2Z : CUFFT_R2C);
     key.device = dev_id;
-    cufftHandle plan = cufft_get_plan_eager(key);
+    auto plan_entry = cufft_get_plan_eager(key, stream, stream_tag);
+    cufftHandle plan = plan_entry->value;
 
-    auto stream = cuda_compute_stream(dev_id);
     Allocator* talloc = get_allocator(Device{BackendId::Cuda, dev_id}, true);
     size_t half_bytes = (size_t)batch * (size_t)keep * (dt == ns_float64 ? 16u : 8u);
     Allocation half_buf(talloc, half_bytes);
@@ -413,10 +714,12 @@ PyObject* cufft_eager_fft_real_1d(PyObject* x, bool inverse, double scale) {
     VarPtr out = cufft_alloc_var(xv->shape, out_dt, dev_id);
     if (dt == ns_float32) {
         CUFFT_CALL(cufftExecR2C(plan, (cufftReal*)xv->mem_ptr, (cufftComplex*)half_buf.ptr));
+        cufft_note_exec_done(plan_entry.get(), stream);
         cufft_expand_hermitian_f32((const float*)half_buf.ptr, (float*)out->mem_ptr,
                                    batch, keep, L, (float)scale, inverse ? 1 : 0, stream);
     } else {
         CUFFT_CALL(cufftExecD2Z(plan, (cufftDoubleReal*)xv->mem_ptr, (cufftDoubleComplex*)half_buf.ptr));
+        cufft_note_exec_done(plan_entry.get(), stream);
         cufft_expand_hermitian_f64((const double*)half_buf.ptr, (double*)out->mem_ptr,
                                    batch, keep, L, scale, inverse ? 1 : 0, stream);
     }

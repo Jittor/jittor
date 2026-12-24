@@ -68,16 +68,11 @@ void CufftFftOp::jit_run() {
     checkCudaErrors(cudaGetDevice(&device));
     key.device = device;
 
-    cufftHandle plan = cufft_get_plan(key);
     /*
      * Note:
      *  Identical pointers to data and output arrays implies in-place transformation
      */
-    if (TS == "float32") {
-        CUFFT_CALL(cufftExecC2C(plan, (cufftComplex *)xp, (cufftComplex *)yp, I ? CUFFT_INVERSE : CUFFT_FORWARD));
-    } else if (TS == "float64") {
-        CUFFT_CALL(cufftExecZ2Z(plan, (cufftDoubleComplex *)xp, (cufftDoubleComplex *)yp, I ? CUFFT_INVERSE : CUFFT_FORWARD));
-    }
+    cufft_execute_c2c(key, xp, yp, TS == "float64", I);
 
 }
 #endif // JIT_cpu
