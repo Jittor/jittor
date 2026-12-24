@@ -1171,26 +1171,18 @@ _POINTER_SIGNATURES = {
     for name, code in _DT.items()
     for prefix in ("", "torch.")
 }
-_DTYPE_OBJ_PTR_SIG = {}
 
 
 def _ptr_sig(var):
-    dt = var.dtype
-    sig = _DTYPE_OBJ_PTR_SIG.get(dt)
-    if sig is not None:
-        return sig
-    spelling = str(dt)
+    # Native NanoString dtypes need not be hashable. Both launch paths
+    # share the spelling table, including the torch-prefixed aliases.
+    spelling = str(var.dtype)
     signature = _POINTER_SIGNATURES.get(spelling)
     if signature is None:
         name = _dtype_name(spelling)
         signature = _POINTER_SIGNATURES.get(name)
         if signature is None:
             raise JittorTritonError("unsupported jittor Var dtype for triton: %r" % name)
-    if len(_DTYPE_OBJ_PTR_SIG) < 128:
-        try:
-            _DTYPE_OBJ_PTR_SIG[dt] = signature
-        except TypeError as exc:
-            swallowed("triton/backend.py _DTYPE_OBJ_PTR_SIG cache insert", exc)
     return signature
 
 
@@ -3427,7 +3419,6 @@ def _try_rocm_fast_run(jitfn, args, kwargs, grid, *, _skip_cap_check=False, _res
     vals = []
     align_mask = 0
     launch_dev = -1
-    dtype_cache = _DTYPE_OBJ_PTR_SIG
     i32_sigs = _I32_SIGS
     i64_sigs = _I64_SIGS
 
@@ -3459,11 +3450,7 @@ def _try_rocm_fast_run(jitfn, args, kwargs, grid, *, _skip_cap_check=False, _res
                 launch_dev = d
             elif d != launch_dev:
                 return False
-            dt = val.dtype
-            sig = dtype_cache.get(dt)
-            if sig is None:
-                sig = _ptr_sig(val)
-            key_parts.append(sig)
+            key_parts.append(_ptr_sig(val))
             operand_vars.append(val)
             tensor_fixups.append((len(vals), val, idx, allow_align))
             vals.append(0)
