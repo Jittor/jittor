@@ -454,12 +454,105 @@ void GetitemOp::infer_shape() {
         << "\no_shape:" << o_shape;
 }
 
+// Neither native grad nor Torch grad consistently disables recording during
+// first-order backward. Reindex's additive adjoint loses the sign of -0.
+// Only bypass setitem for stopped values or an internal seed with no live
+// differentiable source. Broadcast's second input only supplies the shape.
+static bool slice_grad_is_first_order(Var* value) {
+    if (runtime_flag_no_grad()) return true;
+    while (!value->is_stop_grad()) {
+        if (value->holder || value->grad_hook || value->is_finished()) return false;
+        Op* producer = value->input();
+        if (!producer) return false;
+        if (producer->is_op(op_ids::array()))
+            return value->flag(VarFlags::_is_constant) && !value->shape.size();
+        if (producer->is_op(op_ids::broadcast_to())
+                || (producer->is_op(op_ids::unary()) && producer->ns == ns_cast)) {
+            value = producer->input(0);
+        } else if (producer->is_op(op_ids::binary()) && producer->ns == ns_multiply
+                && producer->input(0)->is_stop_grad()) {
+            // Torch's detached grad_outputs times the implicit unit seed.
+            value = producer->input(1);
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Invert the forward basic slice before allocating a zero-filled accumulator.
+// Use the uncollapsed axis map: infer_shape's loop map folds adjacent full
+// axes and drops inserted singleton axes.
+static VarPtr try_slice_grad_reindex(GetitemOp* op, Var* v, Var* out, Var* dout) {
+    if (construction_target_backend(v) != BackendId::Cuda
+            || construction_target_backend(dout) != BackendId::Cuda
+            || v->device_id != dout->device_id || v->dtype() != dout->dtype() || !v->is_float()
+            || v->num <= 0 || dout->num <= 0 || !v->shape.size() || !dout->shape.size()
+            || op->needs_shape_reinfer() || v->has_unresolved_storage_layout()
+            || dout->has_unresolved_storage_layout())
+        return nullptr;
+
+    // A memset plus a small scatter beats visiting every output element.
+    // Strided seeds also save a dense copy. Round up without overflowing.
+    const bool dense = dout->is_contiguous();
+    const int divisor = dense ? 2 : 4;
+    if (out->num < 1 + (v->num - 1) / divisor || !slice_grad_is_first_order(dout))
+        return nullptr;
+
+    for (int k = 0; k < op->raw_vs.n; ++k) {
+        const auto& s = op->raw_vs.slices[k];
+        if (s.is_slice()) {
+            if (!(s.slice.mask & 4) && s.slice.step != 1) return nullptr;
+        } else if (!s.is_int() && !s.is_none() && !s.is_ellipsis()) {
+            return nullptr;
+        }
+    }
+
+    VarSlices slices(op->raw_vs);
+    StackVector<> slice_axis, out_axis, shape;
+    int first_var, var_rank;
+    infer_index_slices(v, slices, first_var, var_rank, slice_axis, out_axis, shape);
+    if (shape.to_nano_vector() != dout->shape) return nullptr;
+
+    // Each retained axis is a translation, each dropped axis is pinned to
+    // one coordinate, and None axes stay at zero. Thus each dout element
+    // has exactly one preimage, including in ReindexOp's additive adjoint.
+    vector<string> indexes(shape.size(), "0"), overflow;
+    bool inner_crop = false;
+    int64 remaining = INT_MAX;
+    for (int d = 0; d < slice_axis.size(); ++d) {
+        const int k = slice_axis[d], j = out_axis[d];
+        string coord = "i" + S(d);
+        if (j < 0) {
+            overflow.emplace_back(coord + "!=" + S(slices.slices[k].i));
+            if (d) inner_crop = true;
+            continue;
+        }
+        if (d && shape[j] != v->shape[d]) inner_crop = true;
+        // Reindex computes the flat offset even for padded coordinates.
+        // Bound those intermediate products for arbitrary strided views.
+        if (dout->storage_strides.size() && v->shape[d] > 1) {
+            const int64 stride = dout->storage_stride(j);
+            if (stride > remaining / (v->shape[d] - 1)) return nullptr;
+            remaining -= stride * (v->shape[d] - 1);
+        }
+        const int64 start = k < 0 ? 0 : slices.slices[k].slice.start;
+        // Reindex checks the signed coordinate against dout's extent
+        // before loading, so both ends pad with +0 without touching dout.
+        indexes[j] = start ? "int64(" + coord + ")-" + S(start) : coord;
+    }
+    // A dense outer interval can already receive its producer directly
+    // through setitem_inplace. Keep that path (including whole tensors).
+    if (!inner_crop && dense) return nullptr;
+    return make_reindex(dout, v->shape, move(indexes), 0, move(overflow), {});
+}
+
 VarPtr GetitemOp::grad(Var* out, Var* dout, Var* v, int v_index) {
     if (v_index)
         return nullptr;
+    if (auto dx = try_slice_grad_reindex(this, v, out, dout); dx.ptr)
+        return dx;
     auto zeros = make_number(0, v);
-    // TODO: maybe add here?
-    // need analysis the overlap attr os var slices
     for (int i=0; i<vs.n; i++)
         if (vs.slices[i].is_var()) {
             auto gradient = make_setitem(zeros, VarSlices(vs, true), dout, ns_add);
