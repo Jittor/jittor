@@ -1063,27 +1063,6 @@ __global__ void k_layer_norm_block(
     }
 }
 
-template <int DTYPE>
-static void dispatch_layer_norm(
-    const void* x, const void* weight, const void* bias, void* y,
-    int64_t rows, int64_t hidden, float eps
-) {
-    if (hidden <= 512 && rows >= 64) {
-        int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
-        k_layer_norm_warp<DTYPE><<<blocks, 256, 0, fast_ops_stream()>>>(
-            x, weight, bias, y, rows, hidden, eps);
-    } else if (hidden <= 2048) {
-        int threads = (hidden <= 128) ? 64 : ((hidden <= 512) ? 128 : 256);
-        int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
-        k_layer_norm_block<DTYPE, true><<<blocks, threads, 0, fast_ops_stream()>>>(
-            x, weight, bias, y, rows, hidden, eps);
-    } else {
-        int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
-        k_layer_norm_block<DTYPE, false><<<blocks, 256, 0, fast_ops_stream()>>>(
-            x, weight, bias, y, rows, hidden, eps);
-    }
-}
-
 static inline bool norm_outer_strides_aligned(
     const FastStridedLayout& layout, int64_t align_elems
 ) {
@@ -1111,13 +1090,28 @@ __device__ __forceinline__ double subwarp_allsum_f64(double v) {
     return v;
 }
 
-template <int DTYPE, int GROUP>
-__global__ void k_layer_norm_16f_subwarp_vec8_strided(
+// Dense launches need neither a stride descriptor nor a per-row divmod.
+struct DenseNormRows {};
+
+template <int SHIFT>
+__device__ __forceinline__ int64_t norm_vec_offset(int64_t row, int64_t n_vec, DenseNormRows) {
+    return row * n_vec;
+}
+
+template <int SHIFT>
+__device__ __forceinline__ int64_t norm_vec_offset(
+    int64_t row, int64_t, const FastStridedDesc& desc
+) {
+    return strided_offset(row, desc) >> SHIFT;
+}
+
+template <int DTYPE, int GROUP, typename RowLayout>
+__global__ void k_layer_norm_16f_subwarp_vec8(
     const int4* __restrict__ x8,
     const int4* __restrict__ w8,
     const int4* __restrict__ b8,
     int4* __restrict__ y8,
-    FastStridedDesc outer_desc,
+    RowLayout outer_desc,
     int64_t rows, int64_t hidden, float eps
 ) {
     constexpr bool IS_BF16 = (DTYPE == 2);
@@ -1130,7 +1124,7 @@ __global__ void k_layer_norm_16f_subwarp_vec8_strided(
     for (int64_t blk_row = static_cast<int64_t>(blockIdx.x) * spb; blk_row < rows; blk_row += stride_blk) {
         const int64_t row = blk_row + sub;
         const bool active = (row < rows) && (lane < n_vec);
-        const int64_t x_row_off = (row < rows) ? (strided_offset(row, outer_desc) >> 3) : 0;
+        const int64_t x_row_off = (row < rows) ? norm_vec_offset<3>(row, n_vec, outer_desc) : 0;
         float vals[8];
         float sum = 0.0f;
         if (active) {
@@ -1208,13 +1202,13 @@ __global__ void k_layer_norm_16f_subwarp_vec8_strided(
     }
 }
 
-template <int GROUP>
-__global__ void k_layer_norm_f32_subwarp_vec4_strided(
+template <int GROUP, typename RowLayout>
+__global__ void k_layer_norm_f32_subwarp_vec4(
     const float4* __restrict__ x4,
     const float4* __restrict__ w4,
     const float4* __restrict__ b4,
     float4* __restrict__ y4,
-    FastStridedDesc outer_desc,
+    RowLayout outer_desc,
     int64_t rows, int64_t hidden, float eps
 ) {
     const int lane = threadIdx.x & (GROUP - 1);
@@ -1226,7 +1220,7 @@ __global__ void k_layer_norm_f32_subwarp_vec4_strided(
     for (int64_t blk_row = static_cast<int64_t>(blockIdx.x) * spb; blk_row < rows; blk_row += stride_blk) {
         const int64_t row = blk_row + sub;
         const bool active = (row < rows) && (lane < n_vec);
-        const int64_t x_row_off = (row < rows) ? (strided_offset(row, outer_desc) >> 2) : 0;
+        const int64_t x_row_off = (row < rows) ? norm_vec_offset<2>(row, n_vec, outer_desc) : 0;
         float4 vx = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         float sum = 0.0f;
         if (active) {
@@ -1295,13 +1289,13 @@ __global__ void k_layer_norm_f32_subwarp_vec4_strided(
     }
 }
 
-template <int DTYPE, int UNROLL>
-__global__ void k_layer_norm_16f_vec8_strided(
+template <int DTYPE, int UNROLL, typename RowLayout>
+__global__ void k_layer_norm_16f_vec8(
     const int4* __restrict__ x8,
     const int4* __restrict__ w8,
     const int4* __restrict__ b8,
     int4* __restrict__ y8,
-    FastStridedDesc outer_desc,
+    RowLayout outer_desc,
     int64_t rows, int64_t hidden, float eps
 ) {
     __shared__ float s_buf[16];
@@ -1317,7 +1311,7 @@ __global__ void k_layer_norm_16f_vec8_strided(
     const int64_t n_vec = hidden >> 3;
 
     for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
-        const int64_t x_row_off = strided_offset(row, outer_desc) >> 3;
+        const int64_t x_row_off = norm_vec_offset<3>(row, n_vec, outer_desc);
         const int64_t y_row_off = row * n_vec;
         float vals[UNROLL][8];
         float sum = 0.0f;
@@ -1465,13 +1459,13 @@ __global__ void k_layer_norm_16f_vec8_strided(
     }
 }
 
-template <int UNROLL>
-__global__ void k_layer_norm_f32_vec4_strided(
+template <int UNROLL, typename RowLayout>
+__global__ void k_layer_norm_f32_vec4(
     const float4* __restrict__ x4,
     const float4* __restrict__ w4,
     const float4* __restrict__ b4,
     float4* __restrict__ y4,
-    FastStridedDesc outer_desc,
+    RowLayout outer_desc,
     int64_t rows, int64_t hidden, float eps
 ) {
     __shared__ float s_buf[16];
@@ -1486,7 +1480,7 @@ __global__ void k_layer_norm_f32_vec4_strided(
     const int64_t n_vec = hidden >> 2;
 
     for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
-        const int64_t x_row_off = strided_offset(row, outer_desc) >> 2;
+        const int64_t x_row_off = norm_vec_offset<2>(row, n_vec, outer_desc);
         const int64_t y_row_off = row * n_vec;
         float4 vals[UNROLL];
         float sum = 0.0f;
@@ -1859,6 +1853,76 @@ __global__ void k_layer_norm_block_strided(
 }
 
 template <int DTYPE>
+static void dispatch_layer_norm(
+    const void* x, const void* weight, const void* bias, void* y,
+    int64_t rows, int64_t hidden, float eps
+) {
+    constexpr int pack = DTYPE == 0 ? 4 : 8;
+    const int64_t n_vec = hidden / pack;
+    if (hidden % pack == 0 && n_vec >= 8 && n_vec <= 1024 &&
+        is_aligned16(x) && is_aligned16(y) && is_aligned16(weight) && is_aligned16(bias)) {
+        const int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
+        const int threads = static_cast<int>(std::min<int64_t>((n_vec + 31) & ~31LL, 512));
+        if (DTYPE == 0) {
+            auto x4 = static_cast<const float4*>(x);
+            auto w4 = static_cast<const float4*>(weight);
+            auto b4 = static_cast<const float4*>(bias);
+            auto y4 = static_cast<float4*>(y);
+            if (n_vec <= 16)
+                k_layer_norm_f32_subwarp_vec4<16><<<grid_blocks(rows, 16), 256, 0, fast_ops_stream()>>>(
+                    x4, w4, b4, y4, DenseNormRows{}, rows, hidden, eps);
+            else if (n_vec <= 32)
+                k_layer_norm_f32_subwarp_vec4<32><<<grid_blocks(rows, 8), 256, 0, fast_ops_stream()>>>(
+                    x4, w4, b4, y4, DenseNormRows{}, rows, hidden, eps);
+            else if (n_vec <= 512)
+                k_layer_norm_f32_vec4<1><<<blocks, threads, 0, fast_ops_stream()>>>(
+                    x4, w4, b4, y4, DenseNormRows{}, rows, hidden, eps);
+            else
+                k_layer_norm_f32_vec4<2><<<blocks, 512, 0, fast_ops_stream()>>>(
+                    x4, w4, b4, y4, DenseNormRows{}, rows, hidden, eps);
+        } else {
+            auto x8 = static_cast<const int4*>(x);
+            auto w8 = static_cast<const int4*>(weight);
+            auto b8 = static_cast<const int4*>(bias);
+            auto y8 = static_cast<int4*>(y);
+            if (n_vec <= 8)
+                k_layer_norm_16f_subwarp_vec8<DTYPE, 8><<<grid_blocks(rows, 32), 256, 0, fast_ops_stream()>>>(
+                    x8, w8, b8, y8, DenseNormRows{}, rows, hidden, eps);
+            else if (n_vec <= 16)
+                k_layer_norm_16f_subwarp_vec8<DTYPE, 16><<<grid_blocks(rows, 16), 256, 0, fast_ops_stream()>>>(
+                    x8, w8, b8, y8, DenseNormRows{}, rows, hidden, eps);
+            else if (n_vec <= 32)
+                k_layer_norm_16f_subwarp_vec8<DTYPE, 32><<<grid_blocks(rows, 8), 256, 0, fast_ops_stream()>>>(
+                    x8, w8, b8, y8, DenseNormRows{}, rows, hidden, eps);
+            else if (n_vec <= (DTYPE == 2 ? 384 : 512))
+                k_layer_norm_16f_vec8<DTYPE, 1><<<blocks, threads, 0, fast_ops_stream()>>>(
+                    x8, w8, b8, y8, DenseNormRows{}, rows, hidden, eps);
+            else {
+                // Two packs per thread. Round up to whole warps for the reduction.
+                const int threads2 = static_cast<int>(((n_vec + 63) / 64) * 32);
+                k_layer_norm_16f_vec8<DTYPE, 2><<<blocks, threads2, 0, fast_ops_stream()>>>(
+                    x8, w8, b8, y8, DenseNormRows{}, rows, hidden, eps);
+            }
+        }
+        return;
+    }
+    if (hidden <= 512 && rows >= 64) {
+        int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
+        k_layer_norm_warp<DTYPE><<<blocks, 256, 0, fast_ops_stream()>>>(
+            x, weight, bias, y, rows, hidden, eps);
+    } else if (hidden <= 2048) {
+        int threads = (hidden <= 128) ? 64 : ((hidden <= 512) ? 128 : 256);
+        int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
+        k_layer_norm_block<DTYPE, true><<<blocks, threads, 0, fast_ops_stream()>>>(
+            x, weight, bias, y, rows, hidden, eps);
+    } else {
+        int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
+        k_layer_norm_block<DTYPE, false><<<blocks, 256, 0, fast_ops_stream()>>>(
+            x, weight, bias, y, rows, hidden, eps);
+    }
+}
+
+template <int DTYPE>
 static void dispatch_layer_norm_strided(
     const void* x, const void* weight, const void* bias, void* y,
     const FastStridedLayout& outer_layout,
@@ -1876,7 +1940,7 @@ static void dispatch_layer_norm_strided(
             if (aligned && (hidden & 7) == 0 && norm_outer_strides_aligned(outer_layout, 8)) {
                 if (hidden <= 64) {
                     int blocks = static_cast<int>(std::min<int64_t>((rows + 31) / 32, 65535));
-                    k_layer_norm_16f_subwarp_vec8_strided<DTYPE, 8><<<blocks, 256, 0, fast_ops_stream()>>>(
+                    k_layer_norm_16f_subwarp_vec8<DTYPE, 8><<<blocks, 256, 0, fast_ops_stream()>>>(
                         static_cast<const int4*>(x), static_cast<const int4*>(weight),
                         static_cast<const int4*>(bias), static_cast<int4*>(y),
                         outer_desc, rows, hidden, eps);
@@ -1884,7 +1948,7 @@ static void dispatch_layer_norm_strided(
                 }
                 if (hidden <= 128) {
                     int blocks = static_cast<int>(std::min<int64_t>((rows + 15) / 16, 65535));
-                    k_layer_norm_16f_subwarp_vec8_strided<DTYPE, 16><<<blocks, 256, 0, fast_ops_stream()>>>(
+                    k_layer_norm_16f_subwarp_vec8<DTYPE, 16><<<blocks, 256, 0, fast_ops_stream()>>>(
                         static_cast<const int4*>(x), static_cast<const int4*>(weight),
                         static_cast<const int4*>(bias), static_cast<int4*>(y),
                         outer_desc, rows, hidden, eps);
@@ -1892,7 +1956,7 @@ static void dispatch_layer_norm_strided(
                 }
                 if (hidden <= 256) {
                     int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
-                    k_layer_norm_16f_subwarp_vec8_strided<DTYPE, 32><<<blocks, 256, 0, fast_ops_stream()>>>(
+                    k_layer_norm_16f_subwarp_vec8<DTYPE, 32><<<blocks, 256, 0, fast_ops_stream()>>>(
                         static_cast<const int4*>(x), static_cast<const int4*>(weight),
                         static_cast<const int4*>(bias), static_cast<int4*>(y),
                         outer_desc, rows, hidden, eps);
@@ -1901,20 +1965,20 @@ static void dispatch_layer_norm_strided(
                 if (hidden >= 512 && hidden <= 8192) {
                     int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
                     if (hidden <= 2048) {
-                        k_layer_norm_16f_vec8_strided<DTYPE, 1><<<blocks, 256, 0, fast_ops_stream()>>>(
+                        k_layer_norm_16f_vec8<DTYPE, 1><<<blocks, 256, 0, fast_ops_stream()>>>(
                             static_cast<const int4*>(x), static_cast<const int4*>(weight),
                             static_cast<const int4*>(bias), static_cast<int4*>(y),
                             outer_desc, rows, hidden, eps);
                         return;
                     }
                     if (hidden <= 4096) {
-                        k_layer_norm_16f_vec8_strided<DTYPE, 1><<<blocks, 512, 0, fast_ops_stream()>>>(
+                        k_layer_norm_16f_vec8<DTYPE, 1><<<blocks, 512, 0, fast_ops_stream()>>>(
                             static_cast<const int4*>(x), static_cast<const int4*>(weight),
                             static_cast<const int4*>(bias), static_cast<int4*>(y),
                             outer_desc, rows, hidden, eps);
                         return;
                     }
-                    k_layer_norm_16f_vec8_strided<DTYPE, 2><<<blocks, 512, 0, fast_ops_stream()>>>(
+                    k_layer_norm_16f_vec8<DTYPE, 2><<<blocks, 512, 0, fast_ops_stream()>>>(
                         static_cast<const int4*>(x), static_cast<const int4*>(weight),
                         static_cast<const int4*>(bias), static_cast<int4*>(y),
                         outer_desc, rows, hidden, eps);
@@ -1925,7 +1989,7 @@ static void dispatch_layer_norm_strided(
             if (aligned && (hidden & 3) == 0 && norm_outer_strides_aligned(outer_layout, 4)) {
                 if (hidden <= 64) {
                     int blocks = static_cast<int>(std::min<int64_t>((rows + 15) / 16, 65535));
-                    k_layer_norm_f32_subwarp_vec4_strided<16><<<blocks, 256, 0, fast_ops_stream()>>>(
+                    k_layer_norm_f32_subwarp_vec4<16><<<blocks, 256, 0, fast_ops_stream()>>>(
                         static_cast<const float4*>(x), static_cast<const float4*>(weight),
                         static_cast<const float4*>(bias), static_cast<float4*>(y),
                         outer_desc, rows, hidden, eps);
@@ -1933,7 +1997,7 @@ static void dispatch_layer_norm_strided(
                 }
                 if (hidden <= 128) {
                     int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
-                    k_layer_norm_f32_subwarp_vec4_strided<32><<<blocks, 256, 0, fast_ops_stream()>>>(
+                    k_layer_norm_f32_subwarp_vec4<32><<<blocks, 256, 0, fast_ops_stream()>>>(
                         static_cast<const float4*>(x), static_cast<const float4*>(weight),
                         static_cast<const float4*>(bias), static_cast<float4*>(y),
                         outer_desc, rows, hidden, eps);
@@ -1942,20 +2006,20 @@ static void dispatch_layer_norm_strided(
                 if (hidden >= 512 && hidden <= 4096) {
                     int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
                     if (hidden <= 1024) {
-                        k_layer_norm_f32_vec4_strided<1><<<blocks, 256, 0, fast_ops_stream()>>>(
+                        k_layer_norm_f32_vec4<1><<<blocks, 256, 0, fast_ops_stream()>>>(
                             static_cast<const float4*>(x), static_cast<const float4*>(weight),
                             static_cast<const float4*>(bias), static_cast<float4*>(y),
                             outer_desc, rows, hidden, eps);
                         return;
                     }
                     if (hidden <= 2048) {
-                        k_layer_norm_f32_vec4_strided<1><<<blocks, 512, 0, fast_ops_stream()>>>(
+                        k_layer_norm_f32_vec4<1><<<blocks, 512, 0, fast_ops_stream()>>>(
                             static_cast<const float4*>(x), static_cast<const float4*>(weight),
                             static_cast<const float4*>(bias), static_cast<float4*>(y),
                             outer_desc, rows, hidden, eps);
                         return;
                     }
-                    k_layer_norm_f32_vec4_strided<2><<<blocks, 512, 0, fast_ops_stream()>>>(
+                    k_layer_norm_f32_vec4<2><<<blocks, 512, 0, fast_ops_stream()>>>(
                         static_cast<const float4*>(x), static_cast<const float4*>(weight),
                         static_cast<const float4*>(bias), static_cast<float4*>(y),
                         outer_desc, rows, hidden, eps);
@@ -2276,6 +2340,120 @@ __global__ void k_rms_norm_f32_vec4(
     }
 }
 
+template <int DTYPE, bool ROUND_BEFORE_WEIGHT, int GROUP, bool HAS_ADD = false, typename RowLayout>
+__global__ void k_rms_norm_16f_subwarp_vec8(
+    const int4* __restrict__ x8,
+    const int4* __restrict__ w8,
+    int4* __restrict__ y8,
+    const int4* __restrict__ add, RowLayout outer_desc,
+    int64_t rows, int64_t hidden, float eps
+) {
+    constexpr bool IS_BF16 = (DTYPE == 2);
+    const int lane = threadIdx.x & (GROUP - 1);
+    const int sub = threadIdx.x / GROUP;
+    const int spb = blockDim.x / GROUP;
+    const int64_t n_vec = hidden >> 3;
+    const int64_t stride_blk = static_cast<int64_t>(gridDim.x) * spb;
+
+    for (int64_t blk_row = static_cast<int64_t>(blockIdx.x) * spb; blk_row < rows; blk_row += stride_blk) {
+        const int64_t row = blk_row + sub;
+        const bool active = (row < rows) && (lane < n_vec);
+        const int64_t x_row_off = (row < rows) ? norm_vec_offset<3>(row, n_vec, outer_desc) : 0;
+        float vals[8];
+        float sq = 0.0f;
+        if (active) {
+            int4 ax = x8[x_row_off + lane];
+            uint16_t ux[8];
+            memcpy(ux, &ax, 16);
+            uint16_t ub[8];
+            if (HAS_ADD) {
+                int4 ab = add[x_row_off + lane];
+                memcpy(ub, &ab, 16);
+            }
+            #pragma unroll
+            for (int c = 0; c < 8; ++c) {
+                float v = IS_BF16 ? bf16_bits_to_f32(ux[c]) : fp16_bits_to_f32(ux[c]);
+                if (HAS_ADD) {
+                    float b = IS_BF16 ? bf16_bits_to_f32(ub[c]) : fp16_bits_to_f32(ub[c]);
+                    v = round_norm_elem<DTYPE>(v + b);
+                }
+                vals[c] = v;
+                sq += v * v;
+            }
+        }
+        sq = subwarp_allsum_f32<GROUP>(sq);
+        if (active) {
+            const float inv_rms = ::rsqrtf(sq / static_cast<float>(hidden) + eps);
+            uint16_t uo[8];
+            if (w8) {
+                int4 aw = w8[lane];
+                uint16_t uw[8];
+                memcpy(uw, &aw, 16);
+                #pragma unroll
+                for (int c = 0; c < 8; ++c) {
+                    float norm = ROUND_BEFORE_WEIGHT
+                        ? round_norm_elem<DTYPE>(vals[c] * inv_rms)
+                        : (vals[c] * inv_rms);
+                    float wt = IS_BF16 ? bf16_bits_to_f32(uw[c]) : fp16_bits_to_f32(uw[c]);
+                    float ov = norm * wt;
+                    uo[c] = IS_BF16 ? f32_to_bf16_bits(ov) : f32_to_fp16_bits(ov);
+                }
+            } else {
+                #pragma unroll
+                for (int c = 0; c < 8; ++c) {
+                    float ov = vals[c] * inv_rms;
+                    uo[c] = IS_BF16 ? f32_to_bf16_bits(ov) : f32_to_fp16_bits(ov);
+                }
+            }
+            int4 out_v;
+            memcpy(&out_v, uo, 16);
+            y8[row * n_vec + lane] = out_v;
+        }
+    }
+}
+
+template <int GROUP, bool HAS_ADD = false, typename RowLayout>
+__global__ void k_rms_norm_f32_subwarp_vec4(
+    const float4* __restrict__ x4,
+    const float4* __restrict__ w4,
+    float4* __restrict__ y4,
+    const float4* __restrict__ add, RowLayout outer_desc,
+    int64_t rows, int64_t hidden, float eps
+) {
+    const int lane = threadIdx.x & (GROUP - 1);
+    const int sub = threadIdx.x / GROUP;
+    const int spb = blockDim.x / GROUP;
+    const int64_t n_vec = hidden >> 2;
+    const int64_t stride_blk = static_cast<int64_t>(gridDim.x) * spb;
+
+    for (int64_t blk_row = static_cast<int64_t>(blockIdx.x) * spb; blk_row < rows; blk_row += stride_blk) {
+        const int64_t row = blk_row + sub;
+        const bool active = (row < rows) && (lane < n_vec);
+        const int64_t x_row_off = (row < rows) ? norm_vec_offset<2>(row, n_vec, outer_desc) : 0;
+        float4 vx = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float sq = 0.0f;
+        if (active) {
+            vx = x4[x_row_off + lane];
+            if (HAS_ADD) {
+                float4 b = add[x_row_off + lane];
+                vx.x += b.x; vx.y += b.y; vx.z += b.z; vx.w += b.w;
+            }
+            sq = vx.x * vx.x + vx.y * vx.y + vx.z * vx.z + vx.w * vx.w;
+        }
+        sq = subwarp_allsum_f32<GROUP>(sq);
+        if (active) {
+            const float inv_rms = ::rsqrtf(sq / static_cast<float>(hidden) + eps);
+            float4 ov = make_float4(
+                vx.x * inv_rms, vx.y * inv_rms, vx.z * inv_rms, vx.w * inv_rms);
+            if (w4) {
+                float4 wt = w4[lane];
+                ov.x *= wt.x; ov.y *= wt.y; ov.z *= wt.z; ov.w *= wt.w;
+            }
+            y4[row * n_vec + lane] = ov;
+        }
+    }
+}
+
 template <int DTYPE, bool HAS_ADD, bool ROUND_BEFORE_WEIGHT>
 static void dispatch_rms_norm_impl(
     const void* x, const void* b, const void* weight, void* y,
@@ -2284,10 +2462,32 @@ static void dispatch_rms_norm_impl(
     if constexpr (DTYPE == 1 || DTYPE == 2) {
         const bool aligned = is_aligned16(x) && is_aligned16(y)
             && (!HAS_ADD || is_aligned16(b)) && (!weight || is_aligned16(weight));
-        if (aligned && hidden >= 512 && hidden <= 8192 && (hidden & 7) == 0) {
+        if (aligned && hidden >= 64 && hidden <= 8192 && (hidden & 7) == 0) {
+            if (hidden <= 64) {
+                k_rms_norm_16f_subwarp_vec8<DTYPE, ROUND_BEFORE_WEIGHT, 8, HAS_ADD>
+                    <<<grid_blocks(rows, 32), 256, 0, fast_ops_stream()>>>(
+                        static_cast<const int4*>(x), static_cast<const int4*>(weight),
+                        static_cast<int4*>(y), static_cast<const int4*>(b), DenseNormRows{}, rows, hidden, eps);
+                return;
+            }
+            if (hidden <= 128) {
+                k_rms_norm_16f_subwarp_vec8<DTYPE, ROUND_BEFORE_WEIGHT, 16, HAS_ADD>
+                    <<<grid_blocks(rows, 16), 256, 0, fast_ops_stream()>>>(
+                        static_cast<const int4*>(x), static_cast<const int4*>(weight),
+                        static_cast<int4*>(y), static_cast<const int4*>(b), DenseNormRows{}, rows, hidden, eps);
+                return;
+            }
+            if (hidden <= 256) {
+                k_rms_norm_16f_subwarp_vec8<DTYPE, ROUND_BEFORE_WEIGHT, 32, HAS_ADD>
+                    <<<grid_blocks(rows, 8), 256, 0, fast_ops_stream()>>>(
+                        static_cast<const int4*>(x), static_cast<const int4*>(weight),
+                        static_cast<int4*>(y), static_cast<const int4*>(b), DenseNormRows{}, rows, hidden, eps);
+                return;
+            }
             int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
             if (hidden <= 2048) {
-                k_rms_norm_16f_vec8<DTYPE, HAS_ADD, ROUND_BEFORE_WEIGHT, 1><<<blocks, 256, 0, fast_ops_stream()>>>(
+                const int threads = hidden < 512 ? 64 : 256;
+                k_rms_norm_16f_vec8<DTYPE, HAS_ADD, ROUND_BEFORE_WEIGHT, 1><<<blocks, threads, 0, fast_ops_stream()>>>(
                     static_cast<const int4*>(x), static_cast<const int4*>(b),
                     static_cast<const int4*>(weight), static_cast<int4*>(y),
                     rows, hidden, eps);
@@ -2309,10 +2509,25 @@ static void dispatch_rms_norm_impl(
     } else {
         const bool aligned = is_aligned16(x) && is_aligned16(y)
             && (!HAS_ADD || is_aligned16(b)) && (!weight || is_aligned16(weight));
-        if (aligned && hidden >= 512 && hidden <= 4096 && (hidden & 3) == 0) {
+        if (aligned && hidden >= 64 && hidden <= 4096 && (hidden & 3) == 0) {
+            if (hidden <= 64) {
+                k_rms_norm_f32_subwarp_vec4<16, HAS_ADD>
+                    <<<grid_blocks(rows, 16), 256, 0, fast_ops_stream()>>>(
+                        static_cast<const float4*>(x), static_cast<const float4*>(weight),
+                        static_cast<float4*>(y), static_cast<const float4*>(b), DenseNormRows{}, rows, hidden, eps);
+                return;
+            }
+            if (hidden <= 128) {
+                k_rms_norm_f32_subwarp_vec4<32, HAS_ADD>
+                    <<<grid_blocks(rows, 8), 256, 0, fast_ops_stream()>>>(
+                        static_cast<const float4*>(x), static_cast<const float4*>(weight),
+                        static_cast<float4*>(y), static_cast<const float4*>(b), DenseNormRows{}, rows, hidden, eps);
+                return;
+            }
             int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
             if (hidden <= 1024) {
-                k_rms_norm_f32_vec4<HAS_ADD, 1><<<blocks, 256, 0, fast_ops_stream()>>>(
+                const int threads = hidden < 512 ? 128 : 256;
+                k_rms_norm_f32_vec4<HAS_ADD, 1><<<blocks, threads, 0, fast_ops_stream()>>>(
                     static_cast<const float4*>(x), static_cast<const float4*>(b),
                     static_cast<const float4*>(weight), static_cast<float4*>(y),
                     rows, hidden, eps);
@@ -2350,107 +2565,6 @@ static void dispatch_rms_norm_impl(
         int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
         k_rms_norm_block<DTYPE, HAS_ADD, false, ROUND_BEFORE_WEIGHT><<<blocks, 256, 0, fast_ops_stream()>>>(
             x, b, weight, y, rows, hidden, eps);
-    }
-}
-
-template <int DTYPE, bool ROUND_BEFORE_WEIGHT, int GROUP>
-__global__ void k_rms_norm_16f_subwarp_vec8_strided(
-    const int4* __restrict__ x8,
-    const int4* __restrict__ w8,
-    int4* __restrict__ y8,
-    FastStridedDesc outer_desc,
-    int64_t rows, int64_t hidden, float eps
-) {
-    constexpr bool IS_BF16 = (DTYPE == 2);
-    const int lane = threadIdx.x & (GROUP - 1);
-    const int sub = threadIdx.x / GROUP;
-    const int spb = blockDim.x / GROUP;
-    const int64_t n_vec = hidden >> 3;
-    const int64_t stride_blk = static_cast<int64_t>(gridDim.x) * spb;
-
-    for (int64_t blk_row = static_cast<int64_t>(blockIdx.x) * spb; blk_row < rows; blk_row += stride_blk) {
-        const int64_t row = blk_row + sub;
-        const bool active = (row < rows) && (lane < n_vec);
-        const int64_t x_row_off = (row < rows) ? (strided_offset(row, outer_desc) >> 3) : 0;
-        float vals[8];
-        float sq = 0.0f;
-        if (active) {
-            int4 ax = x8[x_row_off + lane];
-            uint16_t ux[8];
-            memcpy(ux, &ax, 16);
-            #pragma unroll
-            for (int c = 0; c < 8; ++c) {
-                float v = IS_BF16 ? bf16_bits_to_f32(ux[c]) : fp16_bits_to_f32(ux[c]);
-                vals[c] = v;
-                sq += v * v;
-            }
-        }
-        sq = subwarp_allsum_f32<GROUP>(sq);
-        if (active) {
-            const float inv_rms = ::rsqrtf(sq / static_cast<float>(hidden) + eps);
-            uint16_t uo[8];
-            if (w8) {
-                int4 aw = w8[lane];
-                uint16_t uw[8];
-                memcpy(uw, &aw, 16);
-                #pragma unroll
-                for (int c = 0; c < 8; ++c) {
-                    float norm = ROUND_BEFORE_WEIGHT
-                        ? round_norm_elem<DTYPE>(vals[c] * inv_rms)
-                        : (vals[c] * inv_rms);
-                    float wt = IS_BF16 ? bf16_bits_to_f32(uw[c]) : fp16_bits_to_f32(uw[c]);
-                    float ov = norm * wt;
-                    uo[c] = IS_BF16 ? f32_to_bf16_bits(ov) : f32_to_fp16_bits(ov);
-                }
-            } else {
-                #pragma unroll
-                for (int c = 0; c < 8; ++c) {
-                    float ov = vals[c] * inv_rms;
-                    uo[c] = IS_BF16 ? f32_to_bf16_bits(ov) : f32_to_fp16_bits(ov);
-                }
-            }
-            int4 out_v;
-            memcpy(&out_v, uo, 16);
-            y8[row * n_vec + lane] = out_v;
-        }
-    }
-}
-
-template <int GROUP>
-__global__ void k_rms_norm_f32_subwarp_vec4_strided(
-    const float4* __restrict__ x4,
-    const float4* __restrict__ w4,
-    float4* __restrict__ y4,
-    FastStridedDesc outer_desc,
-    int64_t rows, int64_t hidden, float eps
-) {
-    const int lane = threadIdx.x & (GROUP - 1);
-    const int sub = threadIdx.x / GROUP;
-    const int spb = blockDim.x / GROUP;
-    const int64_t n_vec = hidden >> 2;
-    const int64_t stride_blk = static_cast<int64_t>(gridDim.x) * spb;
-
-    for (int64_t blk_row = static_cast<int64_t>(blockIdx.x) * spb; blk_row < rows; blk_row += stride_blk) {
-        const int64_t row = blk_row + sub;
-        const bool active = (row < rows) && (lane < n_vec);
-        const int64_t x_row_off = (row < rows) ? (strided_offset(row, outer_desc) >> 2) : 0;
-        float4 vx = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        float sq = 0.0f;
-        if (active) {
-            vx = x4[x_row_off + lane];
-            sq = vx.x * vx.x + vx.y * vx.y + vx.z * vx.z + vx.w * vx.w;
-        }
-        sq = subwarp_allsum_f32<GROUP>(sq);
-        if (active) {
-            const float inv_rms = ::rsqrtf(sq / static_cast<float>(hidden) + eps);
-            float4 ov = make_float4(
-                vx.x * inv_rms, vx.y * inv_rms, vx.z * inv_rms, vx.w * inv_rms);
-            if (w4) {
-                float4 wt = w4[lane];
-                ov.x *= wt.x; ov.y *= wt.y; ov.z *= wt.z; ov.w *= wt.w;
-            }
-            y4[row * n_vec + lane] = ov;
-        }
     }
 }
 
@@ -2720,23 +2834,23 @@ static void dispatch_rms_norm_strided_impl(
             if (aligned && (hidden & 7) == 0 && norm_outer_strides_aligned(outer_layout, 8)) {
                 if (hidden <= 64) {
                     int blocks = static_cast<int>(std::min<int64_t>((rows + 31) / 32, 65535));
-                    k_rms_norm_16f_subwarp_vec8_strided<DTYPE, ROUND_BEFORE_WEIGHT, 8><<<blocks, 256, 0, fast_ops_stream()>>>(
+                    k_rms_norm_16f_subwarp_vec8<DTYPE, ROUND_BEFORE_WEIGHT, 8><<<blocks, 256, 0, fast_ops_stream()>>>(
                         static_cast<const int4*>(x), static_cast<const int4*>(weight),
-                        static_cast<int4*>(y), outer_desc, rows, hidden, eps);
+                        static_cast<int4*>(y), nullptr, outer_desc, rows, hidden, eps);
                     return;
                 }
                 if (hidden <= 128) {
                     int blocks = static_cast<int>(std::min<int64_t>((rows + 15) / 16, 65535));
-                    k_rms_norm_16f_subwarp_vec8_strided<DTYPE, ROUND_BEFORE_WEIGHT, 16><<<blocks, 256, 0, fast_ops_stream()>>>(
+                    k_rms_norm_16f_subwarp_vec8<DTYPE, ROUND_BEFORE_WEIGHT, 16><<<blocks, 256, 0, fast_ops_stream()>>>(
                         static_cast<const int4*>(x), static_cast<const int4*>(weight),
-                        static_cast<int4*>(y), outer_desc, rows, hidden, eps);
+                        static_cast<int4*>(y), nullptr, outer_desc, rows, hidden, eps);
                     return;
                 }
                 if (hidden <= 256) {
                     int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
-                    k_rms_norm_16f_subwarp_vec8_strided<DTYPE, ROUND_BEFORE_WEIGHT, 32><<<blocks, 256, 0, fast_ops_stream()>>>(
+                    k_rms_norm_16f_subwarp_vec8<DTYPE, ROUND_BEFORE_WEIGHT, 32><<<blocks, 256, 0, fast_ops_stream()>>>(
                         static_cast<const int4*>(x), static_cast<const int4*>(weight),
-                        static_cast<int4*>(y), outer_desc, rows, hidden, eps);
+                        static_cast<int4*>(y), nullptr, outer_desc, rows, hidden, eps);
                     return;
                 }
                 if (hidden >= 512 && hidden <= 8192) {
@@ -2763,16 +2877,16 @@ static void dispatch_rms_norm_strided_impl(
             if (aligned && (hidden & 3) == 0 && norm_outer_strides_aligned(outer_layout, 4)) {
                 if (hidden <= 64) {
                     int blocks = static_cast<int>(std::min<int64_t>((rows + 15) / 16, 65535));
-                    k_rms_norm_f32_subwarp_vec4_strided<16><<<blocks, 256, 0, fast_ops_stream()>>>(
+                    k_rms_norm_f32_subwarp_vec4<16><<<blocks, 256, 0, fast_ops_stream()>>>(
                         static_cast<const float4*>(x), static_cast<const float4*>(weight),
-                        static_cast<float4*>(y), outer_desc, rows, hidden, eps);
+                        static_cast<float4*>(y), nullptr, outer_desc, rows, hidden, eps);
                     return;
                 }
                 if (hidden <= 128) {
                     int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
-                    k_rms_norm_f32_subwarp_vec4_strided<32><<<blocks, 256, 0, fast_ops_stream()>>>(
+                    k_rms_norm_f32_subwarp_vec4<32><<<blocks, 256, 0, fast_ops_stream()>>>(
                         static_cast<const float4*>(x), static_cast<const float4*>(weight),
-                        static_cast<float4*>(y), outer_desc, rows, hidden, eps);
+                        static_cast<float4*>(y), nullptr, outer_desc, rows, hidden, eps);
                     return;
                 }
                 if (hidden >= 512 && hidden <= 4096) {
@@ -2841,6 +2955,26 @@ static void dispatch_rms_norm_strided_impl(
 // ---- Fast SiLU (f32 / f16 / bf16 with FP32 opmath) ----
 __device__ __forceinline__ float silu_f32(float v) {
     return v / (1.0f + ::expf(-v));
+}
+
+template <bool IS_BF16>
+__global__ void k_silu_16f_vec8(
+    const uint4* __restrict__ x, uint4* __restrict__ y, int64_t n_vec
+) {
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < n_vec; i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+        uint4 pack = x[i];
+        uint16_t bits[8];
+        memcpy(bits, &pack, 16);
+        #pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            float v = IS_BF16 ? bf16_bits_to_f32(bits[c]) : fp16_bits_to_f32(bits[c]);
+            float out = silu_f32(v);
+            bits[c] = IS_BF16 ? f32_to_bf16_bits(out) : f32_to_fp16_bits(out);
+        }
+        memcpy(&pack, bits, 16);
+        y[i] = pack;
+    }
 }
 
 template <bool IS_BF16>
@@ -3133,6 +3267,31 @@ __global__ void k_dot_stage2(const float* __restrict__ part, void* __restrict__ 
 }
 
 // ---- Fast Contiguous Where (1/2/4/8-byte dtypes) ----
+// Keep both operands in integer representation, including NaN payloads.
+template <typename T, typename Mask>
+__global__ void k_where_vec(
+    const Mask* __restrict__ cond, const uint4* __restrict__ a,
+    const uint4* __restrict__ b, uint4* __restrict__ out, int64_t n_vec
+) {
+    constexpr int count = 16 / sizeof(T);
+    static_assert(sizeof(Mask) == count, "one condition byte per element");
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < n_vec; i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+        Mask mask = cond[i];
+        uint4 left = a[i], right = b[i];
+        uint8_t flags[count];
+        T x[count], y[count];
+        memcpy(flags, &mask, count);
+        memcpy(x, &left, 16);
+        memcpy(y, &right, 16);
+        #pragma unroll
+        for (int j = 0; j < count; ++j)
+            x[j] = flags[j] ? x[j] : y[j];
+        memcpy(&left, x, 16);
+        out[i] = left;
+    }
+}
+
 template <typename T>
 __global__ void k_where_contig(
     const uint8_t* __restrict__ cond,
@@ -3285,7 +3444,10 @@ void cuda_fast_silu(const void* x, void* y, int64_t n, int dtype_id) {
     }
     bool aligned4 = ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(y)) & 3u) == 0;
     if (dtype_id == 1) {
-        if (aligned4 && (n & 1) == 0) {
+        if (is_aligned16(x) && is_aligned16(y) && (n & 7) == 0) {
+            k_silu_16f_vec8<false><<<grid_blocks(n / 8), 256, 0, fast_ops_stream()>>>(
+                static_cast<const uint4*>(x), static_cast<uint4*>(y), n / 8);
+        } else if (aligned4 && (n & 1) == 0) {
             int64_t n2 = n >> 1;
             k_silu_16f_vec2<false><<<grid_blocks(n2), 256, 0, fast_ops_stream()>>>(
                 static_cast<const uint32_t*>(x), static_cast<uint32_t*>(y), n2);
@@ -3294,7 +3456,10 @@ void cuda_fast_silu(const void* x, void* y, int64_t n, int dtype_id) {
                 static_cast<const uint16_t*>(x), static_cast<uint16_t*>(y), n);
         }
     } else if (dtype_id == 2) {
-        if (aligned4 && (n & 1) == 0) {
+        if (is_aligned16(x) && is_aligned16(y) && (n & 7) == 0) {
+            k_silu_16f_vec8<true><<<grid_blocks(n / 8), 256, 0, fast_ops_stream()>>>(
+                static_cast<const uint4*>(x), static_cast<uint4*>(y), n / 8);
+        } else if (aligned4 && (n & 1) == 0) {
             int64_t n2 = n >> 1;
             k_silu_16f_vec2<true><<<grid_blocks(n2), 256, 0, fast_ops_stream()>>>(
                 static_cast<const uint32_t*>(x), static_cast<uint32_t*>(y), n2);
@@ -3395,25 +3560,27 @@ void cuda_fast_where(
     int64_t n, int elem_bytes
 ) {
     if (n <= 0) return;
-    int blocks = grid_blocks(n);
+    const bool aligned = is_aligned16(a) && is_aligned16(b) && is_aligned16(out);
+    auto launch = [&](auto value, auto mask) {
+        using T = decltype(value);
+        using Mask = decltype(mask);
+        constexpr int count = 16 / sizeof(T);
+        if (aligned && n % count == 0 && (reinterpret_cast<uintptr_t>(cond) & (count - 1)) == 0) {
+            k_where_vec<T, Mask><<<grid_blocks(n / count), 256, 0, fast_ops_stream()>>>(
+                reinterpret_cast<const Mask*>(cond), static_cast<const uint4*>(a),
+                static_cast<const uint4*>(b), static_cast<uint4*>(out), n / count);
+        } else {
+            k_where_contig<T><<<grid_blocks(n), 256, 0, fast_ops_stream()>>>(
+                cond, static_cast<const T*>(a), static_cast<const T*>(b), static_cast<T*>(out), n);
+        }
+    };
     switch (elem_bytes) {
-        case 1:
-            k_where_contig<uint8_t><<<blocks, 256, 0, fast_ops_stream()>>>(
-                cond, static_cast<const uint8_t*>(a), static_cast<const uint8_t*>(b),
-                static_cast<uint8_t*>(out), n);
-            break;
-        case 2:
-            k_where_contig<uint16_t><<<blocks, 256, 0, fast_ops_stream()>>>(
-                cond, static_cast<const uint16_t*>(a), static_cast<const uint16_t*>(b),
-                static_cast<uint16_t*>(out), n);
-            break;
-        case 4:
-            k_where_contig<uint32_t><<<blocks, 256, 0, fast_ops_stream()>>>(
-                cond, static_cast<const uint32_t*>(a), static_cast<const uint32_t*>(b),
-                static_cast<uint32_t*>(out), n);
-            break;
+        case 1: launch(uint8_t{}, uint4{}); break;
+        case 2: launch(uint16_t{}, uint64_t{}); break;
+        case 4: launch(uint32_t{}, uint32_t{}); break;
         case 8:
-            k_where_contig<uint64_t><<<blocks, 256, 0, fast_ops_stream()>>>(
+            // Two selections per vector cost more than the scalar 64-bit loads.
+            k_where_contig<uint64_t><<<grid_blocks(n), 256, 0, fast_ops_stream()>>>(
                 cond, static_cast<const uint64_t*>(a), static_cast<const uint64_t*>(b),
                 static_cast<uint64_t*>(out), n);
             break;
