@@ -1045,11 +1045,14 @@ def _softmax_v1(a, log=False, zero_all_neg_inf=False, dim=-1):
                 rel_spec, rel_args = matched_rel
                 cls = _softmax_v1_cls(length, False, False)
                 return cls(rel_spec)(*rel_args)
-    if not zero_all_neg_inf and length > 0 and (length <= 65536 or _dtype_name(a.dtype) != "float32"):
+    if not zero_all_neg_inf and length > 0:
         result = _BACKEND_SOFTMAX(a, -1, bool(log))
         if result is not None:
             no_grad = jt.flags.no_grad
-            if (not log and no_grad and a.ndim in (3, 4)
+            if (log and not result.is_finished
+                    and a.placement_backend == 1 and a._storage_is_contiguous()):
+                _record_pending_log_softmax(result, a)
+            elif (not log and no_grad and a.ndim in (3, 4)
                     and ((a.ndim == 4 and 16 <= length <= 64 and a.numel() // length >= 1024)
                          or length >= 128)):
                 from .short_attention_cuda import record_softmax
@@ -1061,13 +1064,33 @@ def _softmax_v1(a, log=False, zero_all_neg_inf=False, dim=-1):
            _softmax_streaming_cls(threads, bool(log), bool(zero_all_neg_inf)))
     no_grad = jt.flags.no_grad
     result = cls.inference(a) if kind == "register" and no_grad else cls()(a)
-    if (not log and not zero_all_neg_inf and no_grad and a.ndim in (3, 4)
+    if (log and not zero_all_neg_inf and not result.is_finished
+            and a.placement_backend == 1 and a._storage_is_contiguous()):
+        _record_pending_log_softmax(result, a)
+    elif (not log and not zero_all_neg_inf and no_grad and a.ndim in (3, 4)
             and ((a.ndim == 4 and 16 <= length <= 64 and a.numel() // length >= 1024)
                  or length >= 128)):
         from .short_attention_cuda import record_softmax
 
         record_softmax(result, a)
     return result
+
+
+def _supports_log_softmax_track(a, log=False, zero_all_neg_inf=False, dim=-1):
+    if not log or zero_all_neg_inf:
+        return False
+    if not _supports_softmax(a, log=True, zero_all_neg_inf=False, dim=dim):
+        return False
+    ndim = len(a.shape)
+    norm_dim = dim + ndim if dim < 0 else dim
+    return (norm_dim == ndim - 1 and a.placement_backend == 1
+            and a._storage_is_contiguous())
+
+
+@optional_kernel("nn.softmax", "cuda", dtypes=("float16", "bfloat16", "float32"),
+                 supports=_supports_log_softmax_track, priority=10)
+def _log_softmax_vocab_cuda(a, log=False, zero_all_neg_inf=False, dim=-1):
+    return _softmax_v1.__wrapped__(a, log=True, zero_all_neg_inf=False, dim=dim)
 
 
 def softmax_v1(a, log=False, zero_all_neg_inf=False):
@@ -1079,62 +1102,671 @@ def _supports_torch_logsumexp(x):
             and x.numel() <= 2147483647 and x._storage_is_contiguous())
 
 
+_ONLINE_LSE_F32_HEADER = r"""
+#include <math.h>
+#include <stdint.h>
+
+__device__ __forceinline__ void jt_lse_add1(float& m, float& s, int& flags, float v) {
+    if (isnan(v)) { flags |= 1; return; }
+    if (v == INFINITY) { flags |= 2; return; }
+    if (v == -INFINITY) return;
+    if (s == 0.0f) {
+        m = v;
+        s = 1.0f;
+    } else if (v > m) {
+        s = s * ::expf(m - v) + 1.0f;
+        m = v;
+    } else {
+        s += ::expf(v - m);
+    }
+}
+
+__device__ __forceinline__ void jt_lse_add4(
+    float& m, float& s, int& flags, float v0, float v1, float v2, float v3
+) {
+    if (isnan(v0) || isnan(v1) || isnan(v2) || isnan(v3)) {
+        flags |= 1;
+        return;
+    }
+    float lm = fmaxf(fmaxf(v0, v1), fmaxf(v2, v3));
+    if (lm == INFINITY) {
+        flags |= 2;
+        return;
+    }
+    if (lm > -INFINITY) {
+        if (lm > m) {
+            s = (s == 0.0f) ? 0.0f : (s * ::expf(m - lm));
+            m = lm;
+        }
+        s += ::expf(v0 - m) + ::expf(v1 - m) + ::expf(v2 - m) + ::expf(v3 - m);
+    }
+}
+
+__device__ __forceinline__ void jt_lse_merge(
+    float& m, float& s, int& flags, float om, float os, int oflags
+) {
+    flags |= oflags;
+    if (flags != 0 || os == 0.0f) return;
+    if (s == 0.0f) {
+        m = om;
+        s = os;
+        return;
+    }
+    if (m >= om) {
+        s += os * ::expf(om - m);
+    } else {
+        s = os + s * ::expf(m - om);
+        m = om;
+    }
+}
+
+template <int THREADS>
+__global__ __launch_bounds__(THREADS) static void jt_online_lse_f32_k(
+    const float* __restrict__ x, float* __restrict__ y, int64_t rows, int64_t len
+) {
+    constexpr int NWARPS = THREADS >> 5;
+    __shared__ float sm_m[NWARPS];
+    __shared__ float sm_s[NWARPS];
+    __shared__ int sm_f[NWARPS];
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
+        const float* rx = x + row * len;
+        float m = -INFINITY;
+        float s = 0.0f;
+        int flags = 0;
+        if ((reinterpret_cast<uintptr_t>(rx) & 15u) == 0u) {
+            const int64_t c4 = len >> 2;
+            const float4* rx4 = reinterpret_cast<const float4*>(rx);
+            for (int64_t i = tid; i < c4; i += THREADS) {
+                float4 v = rx4[i];
+                jt_lse_add4(m, s, flags, v.x, v.y, v.z, v.w);
+            }
+            for (int64_t c = (c4 << 2) + tid; c < len; c += THREADS) {
+                jt_lse_add1(m, s, flags, rx[c]);
+            }
+        } else {
+            for (int64_t c = tid; c < len; c += THREADS) {
+                jt_lse_add1(m, s, flags, rx[c]);
+            }
+        }
+        #pragma unroll
+        for (int d = 16; d > 0; d >>= 1) {
+            float om = __shfl_down_sync(0xffffffffu, m, d);
+            float os = __shfl_down_sync(0xffffffffu, s, d);
+            int of = __shfl_down_sync(0xffffffffu, flags, d);
+            jt_lse_merge(m, s, flags, om, os, of);
+        }
+        if (lane == 0) {
+            sm_m[wid] = m;
+            sm_s[wid] = s;
+            sm_f[wid] = flags;
+        }
+        __syncthreads();
+        if (wid == 0) {
+            m = (lane < NWARPS) ? sm_m[lane] : -INFINITY;
+            s = (lane < NWARPS) ? sm_s[lane] : 0.0f;
+            flags = (lane < NWARPS) ? sm_f[lane] : 0;
+            #pragma unroll
+            for (int d = NWARPS >> 1; d > 0; d >>= 1) {
+                float om = __shfl_down_sync(0xffffffffu, m, d);
+                float os = __shfl_down_sync(0xffffffffu, s, d);
+                int of = __shfl_down_sync(0xffffffffu, flags, d);
+                jt_lse_merge(m, s, flags, om, os, of);
+            }
+            if (lane == 0) {
+                if (flags & 1) y[row] = nanf("");
+                else if (flags & 2) y[row] = INFINITY;
+                else if (s == 0.0f) y[row] = -INFINITY;
+                else y[row] = m + ::logf(s);
+            }
+        }
+        __syncthreads();
+    }
+}
+"""
+
+
 @optional_kernel("nn.torch_logsumexp_last", "cuda", dtypes=("float32",),
                  supports=_supports_torch_logsumexp)
 def _torch_logsumexp_last(x):
-    """Fixed-order row LSE with Torch's NaN and infinity behavior.
+    """Fixed-order 1-pass vectorized row LSE with Torch's NaN and infinity behavior.
 
     This opt-in kernel is selected by the Torch compatibility frontend only;
     it does not alter native Jittor reductions or the cross-entropy kernel.
     """
-    threads = 512
-    return jt.code((int(x.shape[0]),), x.dtype, [x], cuda_header=f'''
-#include <{library_resource('cub', 'home')}cub/cub.cuh>
+    return jt.code(
+        (int(x.shape[0]),), x.dtype, [x],
+        cuda_header=_ONLINE_LSE_F32_HEADER,
+        cuda_src="""
+const int64_t rows = in0->shape[0];
+const int64_t len = in0->shape[1];
+const int blocks = (int)std::min<int64_t>(rows, 65535);
+if (blocks > 0 && len > 0) {
+    jt_online_lse_f32_k<512><<<blocks, 512>>>(in0_p, out0_p, rows, len);
+    CHECK(0 == cudaGetLastError());
+}
+""")
+
+
+# ---------------------------------------------------------------------------
+# Pending last-dim log_softmax tracking & 1-pass fused online entropy
+# ---------------------------------------------------------------------------
+
+_PENDING_LOG_SOFTMAX = {}
+_PENDING_LOG_SOFTMAX_MAX = 32
+
+
+def _extract_unit_slice_base(src):
+    """If ``src`` is an identity unit-leading slice view of ``base`` (``base.shape == (1,) + src.shape``), return ``base``."""
+    if (not isinstance(src, jt.Var)
+            or not src._is_view() or not src._storage_is_contiguous()
+            or not src._storage_view_is_physical()):
+        return None
+    if (getattr(src, "_torch_retains_grad", False)
+            or getattr(src, "_grad_hooks", None)
+            or getattr(src, "_backward_hooks", None)):
+        return None
+    base = src._view_base_object()
+    if (not isinstance(base, jt.Var) or base.id == src.id
+            or base.dtype != src.dtype
+            or base.placement_backend != src.placement_backend
+            or base.device_id != src.device_id
+            or not base._storage_is_contiguous()
+            or int(base.numel()) != int(src.numel())
+            or src._storage_offset() != base._storage_offset()
+            or src.is_stop_grad() != base.is_stop_grad()
+            or bool(getattr(src, "requires_grad", False)) != bool(getattr(base, "requires_grad", False))):
+        return None
+    src_shape = tuple(int(d) for d in src.shape)
+    if (tuple(int(d) for d in base.shape) != (1,) + src_shape
+            or tuple(int(s) for s in src._storage_strides()) != tuple(int(s) for s in base._storage_strides())[1:]):
+        return None
+    if src.is_finished:
+        gfn = getattr(src, "grad_fn_name", None)
+        return base if gfn in (None, "", "getitem", "reshape") else None
+    prod = src._producer_op()
+    ins = src._inputs()
+    if prod == "getitem":
+        return base if (len(ins) == 1 and ins[0].id == base.id) else None
+    if prod == "reshape" and len(ins) == 1:
+        g = ins[0]
+        if (isinstance(g, jt.Var) and not g.is_finished
+                and g._producer_op() == "getitem"
+                and not getattr(g, "_torch_retains_grad", False)
+                and not getattr(g, "_grad_hooks", None)
+                and not getattr(g, "_backward_hooks", None)
+                and g.is_stop_grad() == base.is_stop_grad()):
+            gins = g._inputs()
+            if len(gins) == 1 and gins[0].id == base.id:
+                return base
+    return None
+
+
+def _record_pending_log_softmax(out, src):
+    if len(_PENDING_LOG_SOFTMAX) >= _PENDING_LOG_SOFTMAX_MAX:
+        _PENDING_LOG_SOFTMAX.pop(next(iter(_PENDING_LOG_SOFTMAX)))
+    try:
+        src_ref = weakref.ref(src)
+    except TypeError:
+        src_ref = None
+    unit_base = _extract_unit_slice_base(src)
+    base_ref = None
+    base_id = -1
+    base_ver = -1
+    if unit_base is not None:
+        try:
+            base_ref = weakref.ref(unit_base)
+            base_id = unit_base.id
+            base_ver = unit_base._saved_storage_version()
+        except TypeError:
+            base_ref = None
+    _PENDING_LOG_SOFTMAX[out.var_ptr] = (
+        out.id,
+        out._producer_op(),
+        out._saved_storage_version(),
+        src.id,
+        src._saved_storage_version(),
+        src_ref,
+        base_id,
+        base_ver,
+        base_ref,
+    )
+
+
+def lookup_pending_log_softmax(var):
+    """Return the unmaterialized source logits if ``var`` is a pending last-dim log_softmax."""
+    if not _PENDING_LOG_SOFTMAX or not isinstance(var, jt.Var) or var.is_finished:
+        return None
+    entry = _PENDING_LOG_SOFTMAX.get(var.var_ptr)
+    if entry is None:
+        return None
+    node_id, prod_op, ver, src_id, src_ver, src_ref, base_id, base_ver, base_ref = entry
+    if (var.id != node_id
+            or var._producer_op() != prod_op
+            or var._saved_storage_version() != ver):
+        return None
+    ins = var._inputs()
+    if len(ins) != 1 or ins[0].id != src_id:
+        return None
+    orig = src_ref() if src_ref is not None else None
+    src = orig if (isinstance(orig, jt.Var) and orig.id == src_id) else ins[0]
+    src_shape = tuple(int(d) for d in var.shape)
+    if (src._saved_storage_version() != src_ver
+            or tuple(int(d) for d in src.shape) != src_shape):
+        return None
+    # If the temporary slice wrapper (e.g. inline ``F.log_softmax(x[0], -1).gather(...)``)
+    # was collected before gather ran, unwrap via the captured live parent base tensor.
+    if (orig is None and base_ref is not None):
+        base = base_ref()
+        if (isinstance(base, jt.Var) and base.id == base_id
+                and base._saved_storage_version() == base_ver
+                and tuple(int(d) for d in base.shape) == (1,) + src_shape):
+            return base.reshape(src_shape)
+    return src
+
+
+_FUSED_ENTROPY_HEADER = r"""
+#include <cuda_fp16.h>
+#include <cuda_bf16.h>
 #include <math.h>
-''', cuda_src=f'''
-__global__ void kernel(in0_type* x, out0_type* y, int len) {{
-    typedef cub::BlockReduce<float, {threads}> FloatReduce;
-    typedef cub::BlockReduce<int, {threads}> IntReduce;
-    __shared__ typename FloatReduce::TempStorage float_storage;
-    __shared__ typename IntReduce::TempStorage int_storage;
-    __shared__ float row_max;
-    __shared__ int row_nan;
-    const int base = blockIdx.x * len;
-    float local_max = -INFINITY;
-    int local_nan = 0;
-    for (int col = threadIdx.x; col < len; col += blockDim.x) {{
-        const float v = float(x[base + col]);
-        if (isnan(v)) local_nan = 1;
-        else local_max = fmaxf(local_max, v);
-    }}
-#if CUB_VERSION >= 300000
-    const float maximum = FloatReduce(float_storage).Reduce(local_max, ::cuda::maximum<>());
-    const int has_nan = IntReduce(int_storage).Reduce(local_nan, ::cuda::maximum<>());
-#else
-    const float maximum = FloatReduce(float_storage).Reduce(local_max, cub::Max());
-    const int has_nan = IntReduce(int_storage).Reduce(local_nan, cub::Max());
-#endif
-    if (threadIdx.x == 0) {{ row_max = maximum; row_nan = has_nan; }}
-    __syncthreads();
-    if (row_nan) {{
-        if (threadIdx.x == 0) y[blockIdx.x] = nanf("");
+#include <stdint.h>
+
+template <int DTYPE>
+__device__ __forceinline__ float jt_ent_load_f32(const void* p, int64_t idx) {
+    if constexpr (DTYPE == 0) {
+        return static_cast<const float*>(p)[idx];
+    } else if constexpr (DTYPE == 1) {
+        return __half2float(static_cast<const __half*>(p)[idx]);
+    } else {
+        return __bfloat162float(static_cast<const __nv_bfloat16*>(p)[idx]);
+    }
+}
+
+template <int DTYPE>
+__device__ __forceinline__ void jt_ent_store_f32(void* p, int64_t idx, float v) {
+    if constexpr (DTYPE == 0) {
+        static_cast<float*>(p)[idx] = v;
+    } else if constexpr (DTYPE == 1) {
+        static_cast<__half*>(p)[idx] = __float2half_rn(v);
+    } else {
+        static_cast<__nv_bfloat16*>(p)[idx] = __float2bfloat16_rn(v);
+    }
+}
+
+template <bool IS_BF16>
+__device__ __forceinline__ void jt_ent_unpack2(uint32_t packed, float& a, float& b) {
+    if constexpr (IS_BF16) {
+        __nv_bfloat162 h = *reinterpret_cast<const __nv_bfloat162*>(&packed);
+        float2 f = __bfloat1622float2(h);
+        a = f.x; b = f.y;
+    } else {
+        __half2 h = *reinterpret_cast<const __half2*>(&packed);
+        float2 f = __half22float2(h);
+        a = f.x; b = f.y;
+    }
+}
+
+__device__ __forceinline__ void jt_ent_add1(float& m, float& s, float& t, float v) {
+    if (isnan(v) || isnan(m) || v == INFINITY) {
+        m = NAN; s = NAN; t = NAN;
         return;
-    }}
-    if (isinf(row_max)) {{
-        if (threadIdx.x == 0) y[blockIdx.x] = row_max;
+    }
+    if (v == -INFINITY) return;
+    if (s == 0.0f) {
+        m = v; s = 1.0f; t = 0.0f;
+    } else if (v > m) {
+        float delta = m - v;
+        float alpha = ::expf(delta);
+        if (alpha > 0.0f) {
+            t = (t + delta * s) * alpha;
+            s = s * alpha + 1.0f;
+        } else {
+            t = 0.0f;
+            s = 1.0f;
+        }
+        m = v;
+    } else {
+        float d = v - m;
+        float e = ::expf(d);
+        if (e > 0.0f) {
+            s += e;
+            t += d * e;
+        }
+    }
+}
+
+__device__ __forceinline__ void jt_ent_add4(
+    float& m, float& s, float& t, float v0, float v1, float v2, float v3
+) {
+    if (isnan(m) || isnan(v0) || isnan(v1) || isnan(v2) || isnan(v3)) {
+        m = NAN; s = NAN; t = NAN;
         return;
-    }}
-    float local_sum = 0.0f;
-    for (int col = threadIdx.x; col < len; col += blockDim.x)
-        local_sum += expf(float(x[base + col]) - row_max);
-    const float total = FloatReduce(float_storage).Sum(local_sum);
-    if (threadIdx.x == 0) y[blockIdx.x] = row_max + logf(total);
-}}
-int rows = in0->shape[0];
-int len = in0->shape[1];
-kernel<<<rows, {threads}>>>(in0_p, out0_p, len);
-CHECK(0 == cudaGetLastError());
-''')
+    }
+    float lm = fmaxf(fmaxf(v0, v1), fmaxf(v2, v3));
+    if (lm == INFINITY) {
+        m = NAN; s = NAN; t = NAN;
+        return;
+    }
+    if (lm > -INFINITY) {
+        if (lm > m) {
+            if (s == 0.0f) {
+                t = 0.0f;
+            } else {
+                float delta = m - lm;
+                float alpha = ::expf(delta);
+                if (alpha > 0.0f) {
+                    t = (t + delta * s) * alpha;
+                    s = s * alpha;
+                } else {
+                    s = 0.0f;
+                    t = 0.0f;
+                }
+            }
+            m = lm;
+        }
+        float d0 = v0 - m, e0 = ::expf(d0);
+        float d1 = v1 - m, e1 = ::expf(d1);
+        float d2 = v2 - m, e2 = ::expf(d2);
+        float d3 = v3 - m, e3 = ::expf(d3);
+        s += (e0 + e1) + (e2 + e3);
+        t += ((e0 == 0.0f ? 0.0f : d0 * e0) + (e1 == 0.0f ? 0.0f : d1 * e1))
+           + ((e2 == 0.0f ? 0.0f : d2 * e2) + (e3 == 0.0f ? 0.0f : d3 * e3));
+    }
+}
+
+__device__ __forceinline__ void jt_ent_add8(
+    float& m, float& s, float& t,
+    float v0, float v1, float v2, float v3,
+    float v4, float v5, float v6, float v7
+) {
+    if (isnan(m) || isnan(v0) || isnan(v1) || isnan(v2) || isnan(v3)
+            || isnan(v4) || isnan(v5) || isnan(v6) || isnan(v7)) {
+        m = NAN; s = NAN; t = NAN;
+        return;
+    }
+    float lm = fmaxf(fmaxf(fmaxf(v0, v1), fmaxf(v2, v3)),
+                     fmaxf(fmaxf(v4, v5), fmaxf(v6, v7)));
+    if (lm == INFINITY) {
+        m = NAN; s = NAN; t = NAN;
+        return;
+    }
+    if (lm > -INFINITY) {
+        if (lm > m) {
+            if (s == 0.0f) {
+                t = 0.0f;
+            } else {
+                float delta = m - lm;
+                float alpha = ::expf(delta);
+                if (alpha > 0.0f) {
+                    t = (t + delta * s) * alpha;
+                    s = s * alpha;
+                } else {
+                    s = 0.0f;
+                    t = 0.0f;
+                }
+            }
+            m = lm;
+        }
+        float d0 = v0 - m, e0 = ::expf(d0);
+        float d1 = v1 - m, e1 = ::expf(d1);
+        float d2 = v2 - m, e2 = ::expf(d2);
+        float d3 = v3 - m, e3 = ::expf(d3);
+        float d4 = v4 - m, e4 = ::expf(d4);
+        float d5 = v5 - m, e5 = ::expf(d5);
+        float d6 = v6 - m, e6 = ::expf(d6);
+        float d7 = v7 - m, e7 = ::expf(d7);
+        s += ((e0 + e1) + (e2 + e3)) + ((e4 + e5) + (e6 + e7));
+        t += ((e0 == 0.0f ? 0.0f : d0 * e0) + (e1 == 0.0f ? 0.0f : d1 * e1))
+           + ((e2 == 0.0f ? 0.0f : d2 * e2) + (e3 == 0.0f ? 0.0f : d3 * e3))
+           + ((e4 == 0.0f ? 0.0f : d4 * e4) + (e5 == 0.0f ? 0.0f : d5 * e5))
+           + ((e6 == 0.0f ? 0.0f : d6 * e6) + (e7 == 0.0f ? 0.0f : d7 * e7));
+    }
+}
+
+__device__ __forceinline__ void jt_ent_merge(
+    float& m, float& s, float& t, float om, float os, float ot
+) {
+    if (isnan(m) || isnan(om)) {
+        m = NAN; s = NAN; t = NAN;
+        return;
+    }
+    if (os == 0.0f) return;
+    if (s == 0.0f) {
+        m = om; s = os; t = ot;
+        return;
+    }
+    if (m >= om) {
+        float delta = om - m;
+        float alpha = ::expf(delta);
+        if (alpha > 0.0f) {
+            s += os * alpha;
+            t += (ot + delta * os) * alpha;
+        }
+    } else {
+        float delta = m - om;
+        float alpha = ::expf(delta);
+        if (alpha > 0.0f) {
+            t = ot + (t + delta * s) * alpha;
+            s = os + s * alpha;
+        } else {
+            t = ot;
+            s = os;
+        }
+        m = om;
+    }
+}
+
+template <int DTYPE, int THREADS, int SAVE_STATS>
+__global__ __launch_bounds__(THREADS) static void jt_fused_entropy_fwd_k(
+    const void* __restrict__ xp, void* __restrict__ out_p,
+    float* __restrict__ stats_p, int64_t N, int64_t C, float out_sign
+) {
+    constexpr int NWARPS = THREADS >> 5;
+    __shared__ float sm_m[NWARPS];
+    __shared__ float sm_s[NWARPS];
+    __shared__ float sm_t[NWARPS];
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    for (int64_t row = blockIdx.x; row < N; row += gridDim.x) {
+        const int64_t base = row * C;
+        float m = -INFINITY;
+        float s = 0.0f;
+        float t = 0.0f;
+        if constexpr (DTYPE == 0) {
+            const float* rx = static_cast<const float*>(xp) + base;
+            if ((reinterpret_cast<uintptr_t>(rx) & 15u) == 0u) {
+                const int64_t c4 = C >> 2;
+                const float4* rx4 = reinterpret_cast<const float4*>(rx);
+                for (int64_t i = tid; i < c4; i += THREADS) {
+                    float4 v = rx4[i];
+                    jt_ent_add4(m, s, t, v.x, v.y, v.z, v.w);
+                }
+                for (int64_t c = (c4 << 2) + tid; c < C; c += THREADS) {
+                    jt_ent_add1(m, s, t, rx[c]);
+                }
+            } else {
+                for (int64_t c = tid; c < C; c += THREADS) jt_ent_add1(m, s, t, rx[c]);
+            }
+        } else {
+            constexpr bool IS_BF16 = (DTYPE == 2);
+            const uint16_t* rx = static_cast<const uint16_t*>(xp) + base;
+            if ((reinterpret_cast<uintptr_t>(rx) & 15u) == 0u) {
+                const int64_t c8 = C >> 3;
+                const uint4* rx8 = reinterpret_cast<const uint4*>(rx);
+                for (int64_t i = tid; i < c8; i += THREADS) {
+                    uint4 v = rx8[i];
+                    float f0, f1, f2, f3, f4, f5, f6, f7;
+                    jt_ent_unpack2<IS_BF16>(v.x, f0, f1);
+                    jt_ent_unpack2<IS_BF16>(v.y, f2, f3);
+                    jt_ent_unpack2<IS_BF16>(v.z, f4, f5);
+                    jt_ent_unpack2<IS_BF16>(v.w, f6, f7);
+                    jt_ent_add8(m, s, t, f0, f1, f2, f3, f4, f5, f6, f7);
+                }
+                for (int64_t c = (c8 << 3) + tid; c < C; c += THREADS) {
+                    jt_ent_add1(m, s, t, jt_ent_load_f32<DTYPE>(xp, base + c));
+                }
+            } else {
+                for (int64_t c = tid; c < C; c += THREADS) {
+                    jt_ent_add1(m, s, t, jt_ent_load_f32<DTYPE>(xp, base + c));
+                }
+            }
+        }
+        #pragma unroll
+        for (int d = 16; d > 0; d >>= 1) {
+            float om = __shfl_down_sync(0xffffffffu, m, d);
+            float os = __shfl_down_sync(0xffffffffu, s, d);
+            float ot = __shfl_down_sync(0xffffffffu, t, d);
+            jt_ent_merge(m, s, t, om, os, ot);
+        }
+        if (lane == 0) {
+            sm_m[wid] = m;
+            sm_s[wid] = s;
+            sm_t[wid] = t;
+        }
+        __syncthreads();
+        if (wid == 0) {
+            m = (lane < NWARPS) ? sm_m[lane] : -INFINITY;
+            s = (lane < NWARPS) ? sm_s[lane] : 0.0f;
+            t = (lane < NWARPS) ? sm_t[lane] : 0.0f;
+            #pragma unroll
+            for (int d = NWARPS >> 1; d > 0; d >>= 1) {
+                float om = __shfl_down_sync(0xffffffffu, m, d);
+                float os = __shfl_down_sync(0xffffffffu, s, d);
+                float ot = __shfl_down_sync(0xffffffffu, t, d);
+                jt_ent_merge(m, s, t, om, os, ot);
+            }
+            if (lane == 0) {
+                float log_s, H;
+                if (s == 0.0f || isnan(m) || !isfinite(m)) {
+                    m = NAN; log_s = NAN; H = NAN;
+                } else {
+                    log_s = ::logf(s);
+                    H = log_s - (t / s);
+                }
+                jt_ent_store_f32<DTYPE>(out_p, row, out_sign * H);
+                if constexpr (SAVE_STATS) {
+                    stats_p[row] = m;
+                    stats_p[N + row] = log_s;
+                    stats_p[2 * N + row] = H;
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+"""
+
+
+@lru_cache(maxsize=16)
+def _fused_entropy_fwd_src(dtype_id, save_stats, threads):
+    stats_arg = "reinterpret_cast<float*>(out1_p)" if save_stats else "nullptr"
+    return f"""
+    const int64_t N = (int64_t)data.at("N");
+    const int64_t C = (int64_t)data.at("C");
+    const float out_sign = (float)data.at("sign");
+    if (N <= 0 || C <= 0) return;
+    const int blocks = (int)std::min<int64_t>(N, 65535);
+    jt_fused_entropy_fwd_k<{dtype_id}, {threads}, {save_stats}><<<blocks, {threads}>>>(
+        in0_p, out0_p, {stats_arg}, N, C, out_sign);
+    CHECK(0 == cudaGetLastError());
+    """
+
+
+
+_ENT_DTYPE_IDS = {"float32": 0, "float16": 1, "bfloat16": 2}
+
+
+def fused_entropy_from_logits(logits, keepdim=False, sign=1.0):
+    """1-pass online Shannon entropy ``sign * (-sum(p * log(p), dim=-1))`` on CUDA.
+
+    Uses a single-pass online FP32-accumulated CUDA kernel under ``no_grad`` / ``stop_grad``
+    (zero vocab-sized intermediate) and falls back to backend ``log_softmax`` under autograd.
+    """
+    if not isinstance(logits, jt.Var) or logits.ndim < 1:
+        return None
+    dname = _dtype_name(logits.dtype)
+    if dname not in _ENT_DTYPE_IDS or logits.placement_backend != 1:
+        return None
+    C = int(logits.shape[-1])
+    if C <= 0 or int(logits.numel()) <= 0:
+        return None
+    N = int(logits.numel()) // C
+    out_sign = float(sign)
+    if jt.flags.no_grad or logits.is_stop_grad():
+        xc = logits if logits._storage_is_contiguous() else logits.contiguous()
+        dtype_id = _ENT_DTYPE_IDS[dname]
+        threads = 512 if C >= 4096 else 256
+        out_shape = tuple(int(d) for d in xc.shape[:-1])
+        out = jt.code(
+            out_shape,
+            xc.dtype,
+            [xc],
+            data={"N": int(N), "C": int(C), "sign": out_sign},
+            cuda_header=_FUSED_ENTROPY_HEADER,
+            cuda_src=_fused_entropy_fwd_src(dtype_id, 0, threads),
+            backend="cuda",
+        ).stop_grad()
+    else:
+        lp = _BACKEND_SOFTMAX(logits, -1, True)
+        if lp is None:
+            return None
+        out = (jt.exp(lp) * lp).sum(-1)
+        if out_sign > 0.0:
+            out = -out
+    if keepdim:
+        out = out.reshape(tuple(int(d) for d in logits.shape[:-1]) + (1,))
+    return out
+
+
+def _peel_cast(var):
+    cur = var
+    for _ in range(2):
+        if not cur.is_finished and cur._producer_op() == "unary.cast":
+            ins = cur._inputs()
+            if len(ins) == 1:
+                cur = ins[0]
+                continue
+        break
+    return cur
+
+
+def _try_fused_entropy_sum(prod_var, norm_dim, keepdim=False):
+    """Fuse ``(exp(log_softmax(x, -1)) * log_softmax(x, -1)).sum(-1)`` into 1-pass entropy."""
+    if not _PENDING_LOG_SOFTMAX or norm_dim != prod_var.ndim - 1:
+        return None
+    ins = prod_var._inputs()
+    if len(ins) != 2:
+        return None
+    lhs, rhs = ins
+    for lp_cand, exp_cand in ((lhs, rhs), (rhs, lhs)):
+        lp = _peel_cast(lp_cand)
+        src = lookup_pending_log_softmax(lp)
+        if src is None:
+            continue
+        exp_node = _peel_cast(exp_cand)
+        if exp_node.is_finished or exp_node._producer_op() != "unary.exp":
+            continue
+        exp_ins = exp_node._inputs()
+        if len(exp_ins) != 1:
+            continue
+        exp_arg = _peel_cast(exp_ins[0])
+        if exp_arg.id != lp.id:
+            continue
+        if (src.placement_backend != 1 or not src._storage_is_contiguous()
+                or _dtype_name(src.dtype) not in _ENT_DTYPE_IDS):
+            continue
+        if _dtype_name(src.dtype) != "float32" and (jt.flags.amp_reg & jt.amp_flags.reduce16_no_fp32_acc):
+            continue
+        res = fused_entropy_from_logits(src, keepdim=keepdim, sign=-1.0)
+        if res is not None:
+            if res.dtype != prod_var.dtype:
+                res = res.cast(prod_var.dtype)
+            return res
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -1355,8 +1987,13 @@ def _strided_softmax_sum_src(k_len, mode):
 
 def try_fused_strided_softmax_sum(prod_var, norm_dim, keepdim=False):
     """Fuse ``(softmax(logits * scale, dim=d) * val).sum(dim=d)`` on CUDA inference."""
-    if (not _STRIDED_SOFTMAX_PENDING or not jt.flags.no_grad
-            or prod_var.is_finished or prod_var._producer_op() != "binary.multiply"):
+    if (not jt.flags.no_grad or prod_var.is_finished
+            or prod_var._producer_op() != "binary.multiply"):
+        return None
+    fused_ent = _try_fused_entropy_sum(prod_var, norm_dim, keepdim=keepdim)
+    if fused_ent is not None:
+        return fused_ent
+    if not _STRIDED_SOFTMAX_PENDING:
         return None
     ins = prod_var._inputs()
     if len(ins) != 2:

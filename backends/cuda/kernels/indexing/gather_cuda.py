@@ -5,7 +5,9 @@ from functools import lru_cache
 import jittor as jt
 from jittor._core.dtypes import dtype_name as _dtype_name
 from jittor._runtime.core_api import _output_requires_grad
-from jittor._runtime.dispatch import optional_kernel
+from jittor._runtime.dispatch import backend_op, optional_kernel
+
+_BACKEND_CROSS_ENTROPY = backend_op("cross_entropy")
 
 _CUDA_BACKENDS = ("cuda",)
 _GATHER_DTYPES = {"float32", "float16", "bfloat16", "int64", "int32"}
@@ -251,7 +253,285 @@ def _gather_last_dim_src(mode, is_f32):
     """
 
 
+_SELECTIVE_LOG_SOFTMAX_K_HEADER = r"""
+#include <cuda_fp16.h>
+#include <cuda_bf16.h>
+#include <math.h>
+#include <stdint.h>
+
+template <int DTYPE>
+__device__ __forceinline__ float jt_sls_load_f32(const void* p, int64_t idx) {
+    if constexpr (DTYPE == 0) return static_cast<const float*>(p)[idx];
+    else if constexpr (DTYPE == 1) return __half2float(static_cast<const __half*>(p)[idx]);
+    else return __bfloat162float(static_cast<const __nv_bfloat16*>(p)[idx]);
+}
+
+template <int DTYPE>
+__device__ __forceinline__ void jt_sls_store_f32(void* p, int64_t idx, float v) {
+    if constexpr (DTYPE == 0) static_cast<float*>(p)[idx] = v;
+    else if constexpr (DTYPE == 1) static_cast<__half*>(p)[idx] = __float2half_rn(v);
+    else static_cast<__nv_bfloat16*>(p)[idx] = __float2bfloat16_rn(v);
+}
+
+template <bool IS_BF16>
+__device__ __forceinline__ void jt_sls_unpack2(uint32_t packed, float& a, float& b) {
+    if constexpr (IS_BF16) {
+        __nv_bfloat162 h = *reinterpret_cast<const __nv_bfloat162*>(&packed);
+        float2 f = __bfloat1622float2(h);
+        a = f.x; b = f.y;
+    } else {
+        __half2 h = *reinterpret_cast<const __half2*>(&packed);
+        float2 f = __half22float2(h);
+        a = f.x; b = f.y;
+    }
+}
+
+__device__ __forceinline__ void jt_sls_add1(float& m, float& s, float v) {
+    if (isnan(v) || isnan(m) || v == INFINITY) { m = NAN; s = NAN; return; }
+    if (v == -INFINITY) return;
+    if (s == 0.0f) { m = v; s = 1.0f; }
+    else if (v > m) { s = s * ::expf(m - v) + 1.0f; m = v; }
+    else { s += ::expf(v - m); }
+}
+
+__device__ __forceinline__ void jt_sls_add4(float& m, float& s, float v0, float v1, float v2, float v3) {
+    if (isnan(m) || isnan(v0) || isnan(v1) || isnan(v2) || isnan(v3)) { m = NAN; s = NAN; return; }
+    float lm = fmaxf(fmaxf(v0, v1), fmaxf(v2, v3));
+    if (lm == INFINITY) { m = NAN; s = NAN; return; }
+    if (lm > -INFINITY) {
+        if (lm > m) { s = (s == 0.0f) ? 0.0f : (s * ::expf(m - lm)); m = lm; }
+        s += ::expf(v0 - m) + ::expf(v1 - m) + ::expf(v2 - m) + ::expf(v3 - m);
+    }
+}
+
+__device__ __forceinline__ void jt_sls_add8(
+    float& m, float& s,
+    float v0, float v1, float v2, float v3,
+    float v4, float v5, float v6, float v7
+) {
+    if (isnan(m) || isnan(v0) || isnan(v1) || isnan(v2) || isnan(v3)
+            || isnan(v4) || isnan(v5) || isnan(v6) || isnan(v7)) { m = NAN; s = NAN; return; }
+    float lm = fmaxf(fmaxf(fmaxf(v0, v1), fmaxf(v2, v3)),
+                     fmaxf(fmaxf(v4, v5), fmaxf(v6, v7)));
+    if (lm == INFINITY) { m = NAN; s = NAN; return; }
+    if (lm > -INFINITY) {
+        if (lm > m) { s = (s == 0.0f) ? 0.0f : (s * ::expf(m - lm)); m = lm; }
+        s += ::expf(v0 - m) + ::expf(v1 - m) + ::expf(v2 - m) + ::expf(v3 - m)
+           + ::expf(v4 - m) + ::expf(v5 - m) + ::expf(v6 - m) + ::expf(v7 - m);
+    }
+}
+
+__device__ __forceinline__ void jt_sls_merge(float& m, float& s, float om, float os) {
+    if (isnan(m) || isnan(om)) { m = NAN; s = NAN; return; }
+    if (os == 0.0f) return;
+    if (s == 0.0f) { m = om; s = os; return; }
+    if (m >= om) s += os * ::expf(om - m);
+    else { s = os + s * ::expf(m - om); m = om; }
+}
+
+template <int DTYPE, typename IdxT, int THREADS, int SAVE_STATS>
+__global__ __launch_bounds__(THREADS) static void jt_sls_k_fwd_k(
+    const void* __restrict__ xp, const IdxT* __restrict__ idxp,
+    void* __restrict__ outp, float* __restrict__ stats_p,
+    int64_t N, int64_t C, int64_t K
+) {
+    constexpr int NWARPS = THREADS >> 5;
+    __shared__ float sm_m[NWARPS];
+    __shared__ float sm_s[NWARPS];
+    __shared__ float s_row_m;
+    __shared__ float s_row_ls;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    for (int64_t row = blockIdx.x; row < N; row += gridDim.x) {
+        const int64_t base = row * C;
+        float m = -INFINITY, s = 0.0f;
+        if constexpr (DTYPE == 0) {
+            const float* rx = static_cast<const float*>(xp) + base;
+            if ((reinterpret_cast<uintptr_t>(rx) & 15u) == 0u) {
+                int64_t c4 = C >> 2;
+                const float4* rx4 = reinterpret_cast<const float4*>(rx);
+                for (int64_t i = tid; i < c4; i += THREADS) {
+                    float4 v = rx4[i];
+                    jt_sls_add4(m, s, v.x, v.y, v.z, v.w);
+                }
+                for (int64_t c = (c4 << 2) + tid; c < C; c += THREADS) jt_sls_add1(m, s, rx[c]);
+            } else {
+                for (int64_t c = tid; c < C; c += THREADS) jt_sls_add1(m, s, rx[c]);
+            }
+        } else {
+            constexpr bool IS_BF16 = (DTYPE == 2);
+            const uint16_t* rx = static_cast<const uint16_t*>(xp) + base;
+            if ((reinterpret_cast<uintptr_t>(rx) & 15u) == 0u) {
+                int64_t c8 = C >> 3;
+                const uint4* rx8 = reinterpret_cast<const uint4*>(rx);
+                for (int64_t i = tid; i < c8; i += THREADS) {
+                    uint4 v = rx8[i];
+                    float f0, f1, f2, f3, f4, f5, f6, f7;
+                    jt_sls_unpack2<IS_BF16>(v.x, f0, f1);
+                    jt_sls_unpack2<IS_BF16>(v.y, f2, f3);
+                    jt_sls_unpack2<IS_BF16>(v.z, f4, f5);
+                    jt_sls_unpack2<IS_BF16>(v.w, f6, f7);
+                    jt_sls_add8(m, s, f0, f1, f2, f3, f4, f5, f6, f7);
+                }
+                for (int64_t c = (c8 << 3) + tid; c < C; c += THREADS) {
+                    jt_sls_add1(m, s, jt_sls_load_f32<DTYPE>(xp, base + c));
+                }
+            } else {
+                for (int64_t c = tid; c < C; c += THREADS) {
+                    jt_sls_add1(m, s, jt_sls_load_f32<DTYPE>(xp, base + c));
+                }
+            }
+        }
+        #pragma unroll
+        for (int d = 16; d > 0; d >>= 1) {
+            float om = __shfl_down_sync(0xffffffffu, m, d);
+            float os = __shfl_down_sync(0xffffffffu, s, d);
+            jt_sls_merge(m, s, om, os);
+        }
+        if (lane == 0) { sm_m[wid] = m; sm_s[wid] = s; }
+        __syncthreads();
+        if (wid == 0) {
+            m = (lane < NWARPS) ? sm_m[lane] : -INFINITY;
+            s = (lane < NWARPS) ? sm_s[lane] : 0.0f;
+            #pragma unroll
+            for (int d = NWARPS >> 1; d > 0; d >>= 1) {
+                float om = __shfl_down_sync(0xffffffffu, m, d);
+                float os = __shfl_down_sync(0xffffffffu, s, d);
+                jt_sls_merge(m, s, om, os);
+            }
+            if (lane == 0) {
+                float log_s = (s == 0.0f || isnan(m) || !isfinite(m)) ? NAN : ::logf(s);
+                if (isnan(log_s)) m = NAN;
+                s_row_m = m;
+                s_row_ls = log_s;
+                if constexpr (SAVE_STATS) {
+                    stats_p[row] = m;
+                    stats_p[N + row] = log_s;
+                }
+            }
+        }
+        __syncthreads();
+        const float rm = s_row_m;
+        const float rls = s_row_ls;
+        for (int64_t k = tid; k < K; k += THREADS) {
+            int64_t t = static_cast<int64_t>(idxp[row * K + k]);
+            if (t < 0) t += C;
+            float xv = (t >= 0 && t < C) ? jt_sls_load_f32<DTYPE>(xp, base + t) : 0.0f;
+            jt_sls_store_f32<DTYPE>(outp, row * K + k, (xv - rm) - rls);
+        }
+        __syncthreads();
+    }
+}
+
+"""
+
+_SLS_DTYPE_IDS = {"float32": 0, "float16": 1, "bfloat16": 2}
+
+
+@lru_cache(maxsize=16)
+def _sls_k_fwd_src(dtype_id, save_stats, threads):
+    stats_arg = "reinterpret_cast<float*>(out1_p)" if save_stats else "nullptr"
+    return f"""
+    const int64_t N = (int64_t)data.at("N");
+    const int64_t C = (int64_t)data.at("C");
+    const int64_t K = (int64_t)data.at("K");
+    if (N <= 0 || C <= 0 || K <= 0) return;
+    const int blocks = (int)std::min<int64_t>(N, 65535);
+    jt_sls_k_fwd_k<{dtype_id}, in1_type, {threads}, {save_stats}><<<blocks, {threads}>>>(
+        in0_p, in1_p, out0_p, {stats_arg}, N, C, K);
+    CHECK(0 == cudaGetLastError());
+    """
+
+
+
+def _unwrap_unit_leading_slice(src):
+    """Replace an exact full-tensor ``base[0]`` / ``iter(base)`` view on ``base.shape[0] == 1`` with ``base.reshape(...)``.
+
+    Avoids allocating a full-vocab zero tensor + Copy8 + packed_slice_write in
+    ``getitem`` backward when iterating over a batch-1 logits tensor.
+    """
+    if (not isinstance(src, jt.Var)
+            or not src._is_view() or not src._storage_is_contiguous()
+            or not src._storage_view_is_physical()):
+        return src
+    if (getattr(src, "_torch_retains_grad", False)
+            or getattr(src, "_grad_hooks", None)
+            or getattr(src, "_backward_hooks", None)):
+        return src
+    base = src._view_base_object()
+    if (not isinstance(base, jt.Var) or base.id == src.id
+            or base.dtype != src.dtype
+            or base.placement_backend != src.placement_backend
+            or base.device_id != src.device_id
+            or not base._storage_is_contiguous()
+            or int(base.numel()) != int(src.numel())
+            or src._storage_offset() != base._storage_offset()
+            or src.is_stop_grad() != base.is_stop_grad()
+            or bool(getattr(src, "requires_grad", False)) != bool(getattr(base, "requires_grad", False))):
+        return src
+    src_shape = tuple(int(d) for d in src.shape)
+    if (tuple(int(d) for d in base.shape) != (1,) + src_shape
+            or tuple(int(s) for s in src._storage_strides()) != tuple(int(s) for s in base._storage_strides())[1:]):
+        return src
+    if src.is_finished:
+        gfn = getattr(src, "grad_fn_name", None)
+        if gfn in (None, "", "getitem", "reshape"):
+            return base.reshape(src_shape)
+        return src
+    prod = src._producer_op()
+    ins = src._inputs()
+    if prod == "getitem":
+        if len(ins) == 1 and ins[0].id == base.id:
+            return base.reshape(src_shape)
+    elif prod == "reshape" and len(ins) == 1:
+        g = ins[0]
+        if (isinstance(g, jt.Var) and not g.is_finished
+                and g._producer_op() == "getitem"
+                and not getattr(g, "_torch_retains_grad", False)
+                and not getattr(g, "_grad_hooks", None)
+                and not getattr(g, "_backward_hooks", None)
+                and g.is_stop_grad() == base.is_stop_grad()):
+            gins = g._inputs()
+            if len(gins) == 1 and gins[0].id == base.id:
+                return base.reshape(src_shape)
+    return src
+
+
+def _match_pending_log_softmax_gather(x, dim, index):
+    if jt.flags.amp_reg:
+        return None
+    if not (isinstance(x, jt.Var) and isinstance(index, jt.Var)):
+        return None
+    if x.ndim < 2 or index.ndim != x.ndim or dim != x.ndim - 1:
+        return None
+    if _dtype_name(x.dtype) not in _SLS_DTYPE_IDS:
+        return None
+    if _dtype_name(index.dtype) not in ("int64", "int32"):
+        return None
+    if int(index.numel()) <= 0:
+        return None
+    k = int(index.shape[-1])
+    if k <= 0 or k > 64:
+        return None
+    for d in range(x.ndim - 1):
+        if int(index.shape[d]) != int(x.shape[d]):
+            return None
+    from jittor.backends.cuda.kernels.nn.softmax_cuda import lookup_pending_log_softmax
+    src = lookup_pending_log_softmax(x)
+    if src is None:
+        return None
+    if (src.placement_backend != 1 or index.placement_backend != 1
+            or src.device_id != index.device_id or not src._storage_is_contiguous()):
+        return None
+    if k > 1 and not (jt.flags.no_grad or src.is_stop_grad()):
+        return None
+    return src
+
+
 def _supports_gather_cuda(x, dim, index):
+    if _match_pending_log_softmax_gather(x, dim, index) is not None:
+        return True
     if jt.flags.amp_reg:
         return False
     if not (isinstance(x, jt.Var) and isinstance(index, jt.Var)):
@@ -279,14 +559,45 @@ def _supports_gather_cuda(x, dim, index):
         return False
     _, _, _, rows_per_group, mode_tag = unwrapped
     # Plain contiguous last-dim gathers belong to zero-JIT precompiled fast_gather,
-    # except 3D FP32 gathers which feed downstream DeBERTa relative-bias masked-softmax fusion.
+    # except 3D FP32 gathers with out_cols >= 16 which feed downstream DeBERTa
+    # relative-bias masked-softmax fusion.
     if mode_tag == 1 and rows_per_group == 0:
-        return x.ndim == 3 and _dtype_name(x.dtype) == "float32"
+        return x.ndim == 3 and _dtype_name(x.dtype) == "float32" and int(index.shape[-1]) >= 16
     return True
 
 
 @optional_kernel("tensor.gather", _CUDA_BACKENDS, supports=_supports_gather_cuda)
 def _gather_last_dim_cuda(x, dim, index):
+    src = _match_pending_log_softmax_gather(x, dim, index)
+    if src is not None:
+        src_opt = _unwrap_unit_leading_slice(src)
+        k = int(index.shape[-1])
+        c = int(src_opt.shape[-1])
+        n = int(src_opt.numel()) // c
+        if k == 1:
+            idx_flat = (index if index._storage_is_contiguous() else index.contiguous()).reshape((n,))
+            ce = _BACKEND_CROSS_ENTROPY(
+                src_opt.reshape((n, c)),
+                idx_flat,
+                False, 0, 0, False,
+            )
+            if ce is not None:
+                return (-ce).reshape(index.shape)
+        if jt.flags.no_grad or src_opt.is_stop_grad():
+            xc = src_opt if src_opt._storage_is_contiguous() else src_opt.contiguous()
+            ic = index if index._storage_is_contiguous() else index.contiguous()
+            dtype_id = _SLS_DTYPE_IDS[_dtype_name(xc.dtype)]
+            threads = 512 if c >= 4096 else 256
+            return jt.code(
+                ic.shape,
+                xc.dtype,
+                [xc, ic],
+                data={"N": int(n), "C": int(c), "K": int(k)},
+                cuda_header=_SELECTIVE_LOG_SOFTMAX_K_HEADER,
+                cuda_src=_sls_k_fwd_src(dtype_id, 0, threads),
+                backend="cuda",
+            ).stop_grad()
+        return None
     unwrapped = _unwrap_last_dim_index(index)
     if unwrapped is None:
         return None

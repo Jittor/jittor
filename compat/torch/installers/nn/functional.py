@@ -16,6 +16,7 @@ from jittor._runtime.dispatch import backend_op, try_dispatch
 _CUDA_EAGER_UNARY = getattr(jt.core, "_cuda_eager_unary", None)
 _CUDA_EAGER_RMS_NORM = getattr(jt.core, "_cuda_eager_rms_norm", None)
 _BACKEND_UNARY_EXT = backend_op("unary_ext")
+_BACKEND_SOFTMAX = backend_op("softmax")
 _CANONICAL_RMS_NORM_IMPLS = None
 
 
@@ -692,6 +693,7 @@ from .loss_modules import CrossEntropyLoss, LOSS_CLASSES, PixelShuffle, PixelUns
 from .extra_api import _adapt_extra, _rms_norm_portable_fp32, _try_acl_rms_norm, _try_single_round_rms_norm
 
 _JT_SOFTMAX = None
+_JT_LOG_SOFTMAX = None
 
 
 def _rocm_eager_functionals(tensor_type, parameter_type, dtypes, gelu, layer_norm, softmax):
@@ -836,9 +838,92 @@ def _rocm_eager_functionals(tensor_type, parameter_type, dtypes, gelu, layer_nor
     return direct_gelu, direct_layer_norm, direct_softmax
 
 
+_CANONICAL_SOFTMAX_IMPLS = None
+_SOFTMAX_OVERRIDE_EPOCH = -1
+_SOFTMAX_OVERRIDE_CACHE = True
+_KERNEL_EPOCH_FN = getattr(jt.core, "_kernel_registry_epoch", None)
+_JT_FLAGS = jt.flags
+_FAST_SM_DTYPES_OBJ = None
+_FAST_SM_FP32_DTYPES = None
+
+
+def _get_canonical_softmax_impls():
+    global _CANONICAL_SOFTMAX_IMPLS
+    if _CANONICAL_SOFTMAX_IMPLS is None:
+        try:
+            from jittor.backends.cuda.kernels.nn import softmax_cuda as _sc
+            impls = []
+            for attr in ("_log_softmax_vocab_cuda", "_softmax_v1"):
+                fn = getattr(_sc, attr, None)
+                raw = getattr(fn, "__wrapped__", fn)
+                if raw is not None:
+                    impls.append(raw)
+            _CANONICAL_SOFTMAX_IMPLS = tuple(impls)
+        except ImportError as exc:
+            from ....diagnostics import swallowed
+            swallowed("torch/installers/nn/functional.py _get_canonical_softmax_impls", exc)
+            _CANONICAL_SOFTMAX_IMPLS = ()
+    return _CANONICAL_SOFTMAX_IMPLS
+
+
+def _refresh_softmax_override(cur_epoch):
+    global _SOFTMAX_OVERRIDE_EPOCH, _SOFTMAX_OVERRIDE_CACHE
+    from jittor._runtime import dispatch as _jt_dispatch
+    entries = _jt_dispatch._kernels.get(("nn.softmax", "cuda"))
+    if not entries:
+        overridden = False
+    else:
+        canonical = _get_canonical_softmax_impls()
+        overridden = (
+            len(entries) != len(canonical)
+            or any(getattr(e, "implementation", None) not in canonical for e in entries)
+        )
+    if cur_epoch >= 0:
+        _SOFTMAX_OVERRIDE_EPOCH = cur_epoch
+        _SOFTMAX_OVERRIDE_CACHE = overridden
+    return overridden
+
+
 def _softmax(input, dim=-1, _stacklevel=3, dtype=None):
     if dtype is not None:
         input = input.cast(_dtype_to_str(dtype))
+    global _FAST_SM_DTYPES_OBJ, _FAST_SM_FP32_DTYPES
+    if (type(dim) is int and isinstance(input, jt.Var)
+            and input.placement_backend == 1 and not _JT_FLAGS.amp_reg):
+        if _FAST_SM_DTYPES_OBJ is None:
+            _t_ns = get_install_context(jt).target_namespace
+            _t_dtypes = tuple(
+                getattr(_t_ns, k) for k in ("float32", "float16", "bfloat16") if hasattr(_t_ns, k)
+            )
+            _t_fp32 = (getattr(_t_ns, "float32"),) if hasattr(_t_ns, "float32") else ()
+            _FAST_SM_DTYPES_OBJ = frozenset(_t_dtypes + (jt.float32, jt.float16, jt.bfloat16))
+            _FAST_SM_FP32_DTYPES = frozenset(_t_fp32 + (jt.float32,))
+        epoch_fn = _KERNEL_EPOCH_FN
+        overridden = (
+            _SOFTMAX_OVERRIDE_CACHE
+            if (epoch_fn is not None and epoch_fn() == _SOFTMAX_OVERRIDE_EPOCH)
+            else _refresh_softmax_override(epoch_fn() if epoch_fn is not None else -2)
+        )
+        if not overridden:
+            shape = input.shape
+            nd = len(shape)
+            norm_dim = dim + nd if dim < 0 else dim
+            if nd > 0 and norm_dim == nd - 1:
+                sm_len = shape[-1]
+                dt = input.dtype
+                if sm_len > 0 and input.numel() > 0 and dt in _FAST_SM_DTYPES_OBJ:
+                    is_fin = input.is_finished
+                    if is_fin or (
+                        not (nd == 4 and 16 <= sm_len <= 2048 and dt in _FAST_SM_FP32_DTYPES
+                             and input._producer_op() == "ternary")
+                        and not (_JT_FLAGS.no_grad and nd in (3, 4)
+                                 and ((nd == 4 and 16 <= sm_len <= 64
+                                       and (input.numel() // sm_len) >= 1024)
+                                      or sm_len >= 128))
+                    ):
+                        res = _BACKEND_SOFTMAX(input, norm_dim, False)
+                        if res is not None:
+                            return res
     fn = _JT_SOFTMAX
     if fn is not None:
         return fn(input, dim=dim)
@@ -851,10 +936,13 @@ def _log_softmax(input, dim=None, _stacklevel=3, dtype=None):
     # torch: F.log_softmax(input, dim=None, _stacklevel=3, dtype=None); dtype
     # casts the input first (losses ask for float32 log-probabilities of half
     # logits). The native function takes no dtype, as with softmax above.
-    _context = get_install_context(jt)
-    _jt_log_softmax = _context.state["nn_functional_native"]['_jt_log_softmax']
     if dtype is not None:
         input = input.cast(_dtype_to_str(dtype))
+    fn = _JT_LOG_SOFTMAX
+    if fn is not None:
+        return fn(input, dim=dim)
+    _context = get_install_context(jt)
+    _jt_log_softmax = _context.state["nn_functional_native"]['_jt_log_softmax']
     return _jt_log_softmax(input, dim=dim)
 
 
@@ -1420,7 +1508,9 @@ def _install_functional(ctx):
         _JT_SOFTMAX = _jt_softmax
         F.softmax = _softmax
     if hasattr(nn, "log_softmax"):
+        global _JT_LOG_SOFTMAX
         _jt_log_softmax = nn.log_softmax
+        _JT_LOG_SOFTMAX = _jt_log_softmax
         F.log_softmax = _log_softmax
     if hasattr(nn, "linear"): F.linear = nn.linear
     if hasattr(nn, "interpolate"):

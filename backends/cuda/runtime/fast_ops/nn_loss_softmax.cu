@@ -220,11 +220,101 @@ __global__ __launch_bounds__(256) void k_softmax_warp(
     }
 }
 
-template <int DTYPE, int IS_LOG>
-__global__ void k_softmax_block(
+__device__ __forceinline__ void ce_online_add1(float& m, float& s, float v) {
+    if (isnan(v) || isnan(m) || v == CUDART_INF_F) {
+        m = CUDART_NAN_F;
+        s = CUDART_NAN_F;
+        return;
+    }
+    if (v == -CUDART_INF_F) return;
+    if (s == 0.0f) {
+        m = v;
+        s = 1.0f;
+    } else if (v > m) {
+        s = s * ::expf(m - v) + 1.0f;
+        m = v;
+    } else {
+        s += ::expf(v - m);
+    }
+}
+
+__device__ __forceinline__ void ce_online_add4(float& m, float& s, float v0, float v1, float v2, float v3) {
+    if (isnan(m) || isnan(v0) || isnan(v1) || isnan(v2) || isnan(v3)) {
+        m = CUDART_NAN_F;
+        s = CUDART_NAN_F;
+        return;
+    }
+    float lm = fmaxf(fmaxf(v0, v1), fmaxf(v2, v3));
+    if (lm == CUDART_INF_F) {
+        m = CUDART_NAN_F;
+        s = CUDART_NAN_F;
+        return;
+    }
+    if (lm > -CUDART_INF_F) {
+        if (lm > m) {
+            s = (s == 0.0f) ? 0.0f : (s * ::expf(m - lm));
+            m = lm;
+        }
+        s += ::expf(v0 - m) + ::expf(v1 - m) + ::expf(v2 - m) + ::expf(v3 - m);
+    }
+}
+
+__device__ __forceinline__ void ce_online_add8(
+    float& m, float& s,
+    float v0, float v1, float v2, float v3,
+    float v4, float v5, float v6, float v7
+) {
+    if (isnan(m) || isnan(v0) || isnan(v1) || isnan(v2) || isnan(v3)
+            || isnan(v4) || isnan(v5) || isnan(v6) || isnan(v7)) {
+        m = CUDART_NAN_F;
+        s = CUDART_NAN_F;
+        return;
+    }
+    float lm0 = fmaxf(fmaxf(v0, v1), fmaxf(v2, v3));
+    float lm1 = fmaxf(fmaxf(v4, v5), fmaxf(v6, v7));
+    float lm = fmaxf(lm0, lm1);
+    if (lm == CUDART_INF_F) {
+        m = CUDART_NAN_F;
+        s = CUDART_NAN_F;
+        return;
+    }
+    if (lm > -CUDART_INF_F) {
+        if (lm > m) {
+            s = (s == 0.0f) ? 0.0f : (s * ::expf(m - lm));
+            m = lm;
+        }
+        s += ::expf(v0 - m) + ::expf(v1 - m) + ::expf(v2 - m) + ::expf(v3 - m)
+           + ::expf(v4 - m) + ::expf(v5 - m) + ::expf(v6 - m) + ::expf(v7 - m);
+    }
+}
+
+__device__ __forceinline__ void ce_online_merge(float& m, float& s, float om, float os) {
+    if (isnan(m) || isnan(om)) {
+        m = CUDART_NAN_F;
+        s = CUDART_NAN_F;
+        return;
+    }
+    if (os == 0.0f) return;
+    if (s == 0.0f) {
+        m = om;
+        s = os;
+        return;
+    }
+    if (m >= om) {
+        s += os * ::expf(om - m);
+    } else {
+        s = os + s * ::expf(m - om);
+        m = om;
+    }
+}
+
+template <int DTYPE, int IS_LOG, int THREADS = 256>
+__global__ __launch_bounds__(THREADS) void k_softmax_block(
     const void* __restrict__ xp, void* __restrict__ yp, int64_t rows, int64_t width
 ) {
-    __shared__ float s[8];
+    constexpr int NWARPS = THREADS >> 5;
+    __shared__ float s_max_w[NWARPS];
+    __shared__ float s_sum_w[NWARPS];
     __shared__ float s_max;
     __shared__ float s_scale;
     const int tid = threadIdx.x;
@@ -232,39 +322,152 @@ __global__ void k_softmax_block(
     const int wid = tid >> 5;
     for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
         const int64_t base = row * width;
-        float max_v = -CUDART_INF_F;
-        for (int64_t j = tid; j < width; j += 256) {
-            float v = load_elem_f32<DTYPE>(xp, base + j);
-            max_v = (isnan(v) || isnan(max_v)) ? CUDART_NAN_F : (v > max_v ? v : max_v);
+        // Pass 1: 1-pass vectorized online (m, s) reduction
+        float m = -CUDART_INF_F;
+        float s = 0.0f;
+        if constexpr (DTYPE == 0) {
+            const float* rx = static_cast<const float*>(xp) + base;
+            if (is_aligned16(rx)) {
+                int64_t c4 = width >> 2;
+                const float4* rx4 = reinterpret_cast<const float4*>(rx);
+                for (int64_t i = tid; i < c4; i += THREADS) {
+                    float4 v = rx4[i];
+                    ce_online_add4(m, s, v.x, v.y, v.z, v.w);
+                }
+                for (int64_t j = (c4 << 2) + tid; j < width; j += THREADS) {
+                    ce_online_add1(m, s, rx[j]);
+                }
+            } else {
+                for (int64_t j = tid; j < width; j += THREADS) ce_online_add1(m, s, rx[j]);
+            }
+        } else {
+            constexpr bool IS_BF16 = (DTYPE == 2);
+            const uint16_t* rx = static_cast<const uint16_t*>(xp) + base;
+            if (is_aligned16(rx)) {
+                int64_t c8 = width >> 3;
+                const uint4* rx8 = reinterpret_cast<const uint4*>(rx);
+                for (int64_t i = tid; i < c8; i += THREADS) {
+                    uint4 v = rx8[i];
+                    float f0, f1, f2, f3, f4, f5, f6, f7;
+                    unpack_pair_16f<IS_BF16>(v.x, f0, f1);
+                    unpack_pair_16f<IS_BF16>(v.y, f2, f3);
+                    unpack_pair_16f<IS_BF16>(v.z, f4, f5);
+                    unpack_pair_16f<IS_BF16>(v.w, f6, f7);
+                    ce_online_add8(m, s, f0, f1, f2, f3, f4, f5, f6, f7);
+                }
+                for (int64_t j = (c8 << 3) + tid; j < width; j += THREADS) {
+                    ce_online_add1(m, s, load_elem_f32<DTYPE>(xp, base + j));
+                }
+            } else {
+                for (int64_t j = tid; j < width; j += THREADS) {
+                    ce_online_add1(m, s, load_elem_f32<DTYPE>(xp, base + j));
+                }
+            }
         }
-        max_v = warp_allmax_nan_f32(max_v);
-        if (lane == 0) s[wid] = max_v;
+        #pragma unroll
+        for (int d = 16; d > 0; d >>= 1) {
+            float om = __shfl_down_sync(0xffffffffu, m, d);
+            float os = __shfl_down_sync(0xffffffffu, s, d);
+            ce_online_merge(m, s, om, os);
+        }
+        if (lane == 0) {
+            s_max_w[wid] = m;
+            s_sum_w[wid] = s;
+        }
         __syncthreads();
         if (wid == 0) {
-            float v = (lane < 8) ? s[lane] : -CUDART_INF_F;
-            v = warp_allmax_nan_f32(v);
-            if (lane == 0) s_max = v;
+            m = (lane < NWARPS) ? s_max_w[lane] : -CUDART_INF_F;
+            s = (lane < NWARPS) ? s_sum_w[lane] : 0.0f;
+            #pragma unroll
+            for (int d = NWARPS >> 1; d > 0; d >>= 1) {
+                float om = __shfl_down_sync(0xffffffffu, m, d);
+                float os = __shfl_down_sync(0xffffffffu, s, d);
+                ce_online_merge(m, s, om, os);
+            }
+            if (lane == 0) {
+                if (s == 0.0f || isnan(m) || !isfinite(m)) {
+                    s_max = CUDART_NAN_F;
+                    s_scale = CUDART_NAN_F;
+                } else {
+                    s_max = m;
+                    s_scale = IS_LOG ? ::logf(s) : (1.0f / s);
+                }
+            }
         }
         __syncthreads();
-        float row_max = s_max;
-        float sum = 0.0f;
-        for (int64_t j = tid; j < width; j += 256) {
-            sum += ::expf(load_elem_f32<DTYPE>(xp, base + j) - row_max);
-        }
-        sum = warp_allsum_f32(sum);
-        if (lane == 0) s[wid] = sum;
-        __syncthreads();
-        if (wid == 0) {
-            float v = (lane < 8) ? s[lane] : 0.0f;
-            v = warp_allsum_f32(v);
-            if (lane == 0) s_scale = IS_LOG ? ::logf(v) : (1.0f / v);
-        }
-        __syncthreads();
-        float scale = s_scale;
-        for (int64_t j = tid; j < width; j += 256) {
-            float d = load_elem_f32<DTYPE>(xp, base + j) - row_max;
-            float out_v = IS_LOG ? (d - scale) : (::expf(d) * scale);
-            store_elem_f32<DTYPE>(yp, base + j, out_v);
+        const float row_max = s_max;
+        const float scale = s_scale;
+        // Pass 2: 128-bit vectorized read + write
+        if constexpr (DTYPE == 0) {
+            const float* rx = static_cast<const float*>(xp) + base;
+            float* ry = static_cast<float*>(yp) + base;
+            if (is_aligned16(rx) && is_aligned16(ry)) {
+                int64_t c4 = width >> 2;
+                const float4* rx4 = reinterpret_cast<const float4*>(rx);
+                float4* ry4 = reinterpret_cast<float4*>(ry);
+                for (int64_t i = tid; i < c4; i += THREADS) {
+                    float4 v = rx4[i];
+                    if constexpr (IS_LOG) {
+                        ry4[i] = make_float4(
+                            (v.x - row_max) - scale, (v.y - row_max) - scale,
+                            (v.z - row_max) - scale, (v.w - row_max) - scale);
+                    } else {
+                        ry4[i] = make_float4(
+                            ::expf(v.x - row_max) * scale, ::expf(v.y - row_max) * scale,
+                            ::expf(v.z - row_max) * scale, ::expf(v.w - row_max) * scale);
+                    }
+                }
+                for (int64_t j = (c4 << 2) + tid; j < width; j += THREADS) {
+                    float d = rx[j] - row_max;
+                    ry[j] = IS_LOG ? (d - scale) : (::expf(d) * scale);
+                }
+            } else {
+                for (int64_t j = tid; j < width; j += THREADS) {
+                    float d = rx[j] - row_max;
+                    ry[j] = IS_LOG ? (d - scale) : (::expf(d) * scale);
+                }
+            }
+        } else {
+            constexpr bool IS_BF16 = (DTYPE == 2);
+            const uint16_t* rx = static_cast<const uint16_t*>(xp) + base;
+            uint16_t* ry = static_cast<uint16_t*>(yp) + base;
+            if (is_aligned16(rx) && is_aligned16(ry)) {
+                int64_t c8 = width >> 3;
+                const uint4* rx8 = reinterpret_cast<const uint4*>(rx);
+                uint4* ry8 = reinterpret_cast<uint4*>(ry);
+                for (int64_t i = tid; i < c8; i += THREADS) {
+                    uint4 v = rx8[i];
+                    float f0, f1, f2, f3, f4, f5, f6, f7;
+                    unpack_pair_16f<IS_BF16>(v.x, f0, f1);
+                    unpack_pair_16f<IS_BF16>(v.y, f2, f3);
+                    unpack_pair_16f<IS_BF16>(v.z, f4, f5);
+                    unpack_pair_16f<IS_BF16>(v.w, f6, f7);
+                    if constexpr (IS_LOG) {
+                        ry8[i] = make_uint4(
+                            pack_pair_16f<IS_BF16>((f0 - row_max) - scale, (f1 - row_max) - scale),
+                            pack_pair_16f<IS_BF16>((f2 - row_max) - scale, (f3 - row_max) - scale),
+                            pack_pair_16f<IS_BF16>((f4 - row_max) - scale, (f5 - row_max) - scale),
+                            pack_pair_16f<IS_BF16>((f6 - row_max) - scale, (f7 - row_max) - scale));
+                    } else {
+                        ry8[i] = make_uint4(
+                            pack_pair_16f<IS_BF16>(::expf(f0 - row_max) * scale, ::expf(f1 - row_max) * scale),
+                            pack_pair_16f<IS_BF16>(::expf(f2 - row_max) * scale, ::expf(f3 - row_max) * scale),
+                            pack_pair_16f<IS_BF16>(::expf(f4 - row_max) * scale, ::expf(f5 - row_max) * scale),
+                            pack_pair_16f<IS_BF16>(::expf(f6 - row_max) * scale, ::expf(f7 - row_max) * scale));
+                    }
+                }
+                for (int64_t j = (c8 << 3) + tid; j < width; j += THREADS) {
+                    float d = load_elem_f32<DTYPE>(xp, base + j) - row_max;
+                    float out_v = IS_LOG ? (d - scale) : (::expf(d) * scale);
+                    store_elem_f32<DTYPE>(yp, base + j, out_v);
+                }
+            } else {
+                for (int64_t j = tid; j < width; j += THREADS) {
+                    float d = load_elem_f32<DTYPE>(xp, base + j) - row_max;
+                    float out_v = IS_LOG ? (d - scale) : (::expf(d) * scale);
+                    store_elem_f32<DTYPE>(yp, base + j, out_v);
+                }
+            }
         }
         __syncthreads();
     }
@@ -317,10 +520,14 @@ static void dispatch_softmax(const void* x, void* y, int64_t rows, int64_t width
         int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
         if (is_log) k_softmax_warp<DTYPE, 1><<<blocks, 256, 0, fast_ops_stream()>>>(x, y, rows, width);
         else        k_softmax_warp<DTYPE, 0><<<blocks, 256, 0, fast_ops_stream()>>>(x, y, rows, width);
+    } else if (width >= 4096) {
+        int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
+        if (is_log) k_softmax_block<DTYPE, 1, 512><<<blocks, 512, 0, fast_ops_stream()>>>(x, y, rows, width);
+        else        k_softmax_block<DTYPE, 0, 512><<<blocks, 512, 0, fast_ops_stream()>>>(x, y, rows, width);
     } else {
         int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
-        if (is_log) k_softmax_block<DTYPE, 1><<<blocks, 256, 0, fast_ops_stream()>>>(x, y, rows, width);
-        else        k_softmax_block<DTYPE, 0><<<blocks, 256, 0, fast_ops_stream()>>>(x, y, rows, width);
+        if (is_log) k_softmax_block<DTYPE, 1, 256><<<blocks, 256, 0, fast_ops_stream()>>>(x, y, rows, width);
+        else        k_softmax_block<DTYPE, 0, 256><<<blocks, 256, 0, fast_ops_stream()>>>(x, y, rows, width);
     }
 }
 
@@ -403,37 +610,177 @@ __global__ __launch_bounds__(256) void k_softmax_bwd_warp(
     }
 }
 
-template <int DTYPE, int IS_LOG>
-__global__ void k_softmax_bwd_block(
+template <int DTYPE, int IS_LOG, int THREADS = 256>
+__global__ __launch_bounds__(THREADS) void k_softmax_bwd_block(
     const void* __restrict__ yp, const void* __restrict__ dyp, void* __restrict__ dxp,
     int64_t rows, int64_t width
 ) {
-    __shared__ float s[8];
+    constexpr int NWARPS = THREADS >> 5;
+    __shared__ float s[NWARPS];
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int wid = tid >> 5;
     for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
         const int64_t base = row * width;
         float acc = 0.0f;
-        for (int64_t j = tid; j < width; j += 256) {
-            float d = load_elem_f32<DTYPE>(dyp, base + j);
-            acc = IS_LOG ? (acc + d) : ::fmaf(d, load_elem_f32<DTYPE>(yp, base + j), acc);
+        if constexpr (DTYPE == 0) {
+            const float* ry = static_cast<const float*>(yp) + base;
+            const float* rdy = static_cast<const float*>(dyp) + base;
+            if (is_aligned16(rdy) && (IS_LOG || is_aligned16(ry))) {
+                int64_t c4 = width >> 2;
+                const float4* rdy4 = reinterpret_cast<const float4*>(rdy);
+                const float4* ry4 = reinterpret_cast<const float4*>(ry);
+                for (int64_t i = tid; i < c4; i += THREADS) {
+                    float4 d = rdy4[i];
+                    if constexpr (IS_LOG) {
+                        acc += (d.x + d.y) + (d.z + d.w);
+                    } else {
+                        float4 y = ry4[i];
+                        acc = ::fmaf(d.x, y.x, ::fmaf(d.y, y.y, ::fmaf(d.z, y.z, ::fmaf(d.w, y.w, acc))));
+                    }
+                }
+                for (int64_t j = (c4 << 2) + tid; j < width; j += THREADS) {
+                    acc = IS_LOG ? (acc + rdy[j]) : ::fmaf(rdy[j], ry[j], acc);
+                }
+            } else {
+                for (int64_t j = tid; j < width; j += THREADS) {
+                    acc = IS_LOG ? (acc + rdy[j]) : ::fmaf(rdy[j], ry[j], acc);
+                }
+            }
+        } else {
+            constexpr bool IS_BF16 = (DTYPE == 2);
+            const uint16_t* ry = static_cast<const uint16_t*>(yp) + base;
+            const uint16_t* rdy = static_cast<const uint16_t*>(dyp) + base;
+            if (is_aligned16(rdy) && (IS_LOG || is_aligned16(ry))) {
+                int64_t c8 = width >> 3;
+                const uint4* rdy8 = reinterpret_cast<const uint4*>(rdy);
+                const uint4* ry8 = reinterpret_cast<const uint4*>(ry);
+                for (int64_t i = tid; i < c8; i += THREADS) {
+                    uint4 vd = rdy8[i];
+                    float d0, d1, d2, d3, d4, d5, d6, d7;
+                    unpack_pair_16f<IS_BF16>(vd.x, d0, d1);
+                    unpack_pair_16f<IS_BF16>(vd.y, d2, d3);
+                    unpack_pair_16f<IS_BF16>(vd.z, d4, d5);
+                    unpack_pair_16f<IS_BF16>(vd.w, d6, d7);
+                    if constexpr (IS_LOG) {
+                        acc += ((d0 + d1) + (d2 + d3)) + ((d4 + d5) + (d6 + d7));
+                    } else {
+                        uint4 vy = ry8[i];
+                        float y0, y1, y2, y3, y4, y5, y6, y7;
+                        unpack_pair_16f<IS_BF16>(vy.x, y0, y1);
+                        unpack_pair_16f<IS_BF16>(vy.y, y2, y3);
+                        unpack_pair_16f<IS_BF16>(vy.z, y4, y5);
+                        unpack_pair_16f<IS_BF16>(vy.w, y6, y7);
+                        acc = ::fmaf(d0, y0, ::fmaf(d1, y1, ::fmaf(d2, y2, ::fmaf(d3, y3, acc))));
+                        acc = ::fmaf(d4, y4, ::fmaf(d5, y5, ::fmaf(d6, y6, ::fmaf(d7, y7, acc))));
+                    }
+                }
+                for (int64_t j = (c8 << 3) + tid; j < width; j += THREADS) {
+                    float d = load_elem_f32<DTYPE>(dyp, base + j);
+                    acc = IS_LOG ? (acc + d) : ::fmaf(d, load_elem_f32<DTYPE>(yp, base + j), acc);
+                }
+            } else {
+                for (int64_t j = tid; j < width; j += THREADS) {
+                    float d = load_elem_f32<DTYPE>(dyp, base + j);
+                    acc = IS_LOG ? (acc + d) : ::fmaf(d, load_elem_f32<DTYPE>(yp, base + j), acc);
+                }
+            }
         }
         acc = warp_allsum_f32(acc);
         if (lane == 0) s[wid] = acc;
         __syncthreads();
         if (wid == 0) {
-            float v = (lane < 8) ? s[lane] : 0.0f;
+            float v = (lane < NWARPS) ? s[lane] : 0.0f;
             v = warp_allsum_f32(v);
             if (lane == 0) s[0] = v;
         }
         __syncthreads();
-        float row_acc = s[0];
-        for (int64_t j = tid; j < width; j += 256) {
-            float y = load_elem_f32<DTYPE>(yp, base + j);
-            float d = load_elem_f32<DTYPE>(dyp, base + j);
-            float out_v = IS_LOG ? (d - ::expf(y) * row_acc) : (y * (d - row_acc));
-            store_elem_f32<DTYPE>(dxp, base + j, out_v);
+        const float row_acc = s[0];
+        if constexpr (DTYPE == 0) {
+            const float* ry = static_cast<const float*>(yp) + base;
+            const float* rdy = static_cast<const float*>(dyp) + base;
+            float* rdx = static_cast<float*>(dxp) + base;
+            if (is_aligned16(ry) && is_aligned16(rdy) && is_aligned16(rdx)) {
+                int64_t c4 = width >> 2;
+                const float4* ry4 = reinterpret_cast<const float4*>(ry);
+                const float4* rdy4 = reinterpret_cast<const float4*>(rdy);
+                float4* rdx4 = reinterpret_cast<float4*>(rdx);
+                for (int64_t i = tid; i < c4; i += THREADS) {
+                    float4 y = ry4[i];
+                    float4 d = rdy4[i];
+                    if constexpr (IS_LOG) {
+                        rdx4[i] = make_float4(
+                            d.x - ::expf(y.x) * row_acc, d.y - ::expf(y.y) * row_acc,
+                            d.z - ::expf(y.z) * row_acc, d.w - ::expf(y.w) * row_acc);
+                    } else {
+                        rdx4[i] = make_float4(
+                            y.x * (d.x - row_acc), y.y * (d.y - row_acc),
+                            y.z * (d.z - row_acc), y.w * (d.w - row_acc));
+                    }
+                }
+                for (int64_t j = (c4 << 2) + tid; j < width; j += THREADS) {
+                    float y = ry[j];
+                    float d = rdy[j];
+                    rdx[j] = IS_LOG ? (d - ::expf(y) * row_acc) : (y * (d - row_acc));
+                }
+            } else {
+                for (int64_t j = tid; j < width; j += THREADS) {
+                    float y = ry[j];
+                    float d = rdy[j];
+                    rdx[j] = IS_LOG ? (d - ::expf(y) * row_acc) : (y * (d - row_acc));
+                }
+            }
+        } else {
+            constexpr bool IS_BF16 = (DTYPE == 2);
+            const uint16_t* ry = static_cast<const uint16_t*>(yp) + base;
+            const uint16_t* rdy = static_cast<const uint16_t*>(dyp) + base;
+            uint16_t* rdx = static_cast<uint16_t*>(dxp) + base;
+            if (is_aligned16(ry) && is_aligned16(rdy) && is_aligned16(rdx)) {
+                int64_t c8 = width >> 3;
+                const uint4* ry8 = reinterpret_cast<const uint4*>(ry);
+                const uint4* rdy8 = reinterpret_cast<const uint4*>(rdy);
+                uint4* rdx8 = reinterpret_cast<uint4*>(rdx);
+                for (int64_t i = tid; i < c8; i += THREADS) {
+                    uint4 vy = ry8[i];
+                    uint4 vd = rdy8[i];
+                    float y0, y1, y2, y3, y4, y5, y6, y7;
+                    float d0, d1, d2, d3, d4, d5, d6, d7;
+                    unpack_pair_16f<IS_BF16>(vy.x, y0, y1);
+                    unpack_pair_16f<IS_BF16>(vy.y, y2, y3);
+                    unpack_pair_16f<IS_BF16>(vy.z, y4, y5);
+                    unpack_pair_16f<IS_BF16>(vy.w, y6, y7);
+                    unpack_pair_16f<IS_BF16>(vd.x, d0, d1);
+                    unpack_pair_16f<IS_BF16>(vd.y, d2, d3);
+                    unpack_pair_16f<IS_BF16>(vd.z, d4, d5);
+                    unpack_pair_16f<IS_BF16>(vd.w, d6, d7);
+                    if constexpr (IS_LOG) {
+                        rdx8[i] = make_uint4(
+                            pack_pair_16f<IS_BF16>(d0 - ::expf(y0) * row_acc, d1 - ::expf(y1) * row_acc),
+                            pack_pair_16f<IS_BF16>(d2 - ::expf(y2) * row_acc, d3 - ::expf(y3) * row_acc),
+                            pack_pair_16f<IS_BF16>(d4 - ::expf(y4) * row_acc, d5 - ::expf(y5) * row_acc),
+                            pack_pair_16f<IS_BF16>(d6 - ::expf(y6) * row_acc, d7 - ::expf(y7) * row_acc));
+                    } else {
+                        rdx8[i] = make_uint4(
+                            pack_pair_16f<IS_BF16>(y0 * (d0 - row_acc), y1 * (d1 - row_acc)),
+                            pack_pair_16f<IS_BF16>(y2 * (d2 - row_acc), y3 * (d3 - row_acc)),
+                            pack_pair_16f<IS_BF16>(y4 * (d4 - row_acc), y5 * (d5 - row_acc)),
+                            pack_pair_16f<IS_BF16>(y6 * (d6 - row_acc), y7 * (d7 - row_acc)));
+                    }
+                }
+                for (int64_t j = (c8 << 3) + tid; j < width; j += THREADS) {
+                    float y = load_elem_f32<DTYPE>(yp, base + j);
+                    float d = load_elem_f32<DTYPE>(dyp, base + j);
+                    float out_v = IS_LOG ? (d - ::expf(y) * row_acc) : (y * (d - row_acc));
+                    store_elem_f32<DTYPE>(dxp, base + j, out_v);
+                }
+            } else {
+                for (int64_t j = tid; j < width; j += THREADS) {
+                    float y = load_elem_f32<DTYPE>(yp, base + j);
+                    float d = load_elem_f32<DTYPE>(dyp, base + j);
+                    float out_v = IS_LOG ? (d - ::expf(y) * row_acc) : (y * (d - row_acc));
+                    store_elem_f32<DTYPE>(dxp, base + j, out_v);
+                }
+            }
         }
         __syncthreads();
     }
@@ -447,10 +794,14 @@ static void dispatch_softmax_bwd(
         int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
         if (is_log) k_softmax_bwd_warp<DTYPE, 1><<<blocks, 256, 0, fast_ops_stream()>>>(y, dy, dx, rows, width);
         else        k_softmax_bwd_warp<DTYPE, 0><<<blocks, 256, 0, fast_ops_stream()>>>(y, dy, dx, rows, width);
+    } else if (width >= 4096) {
+        int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
+        if (is_log) k_softmax_bwd_block<DTYPE, 1, 512><<<blocks, 512, 0, fast_ops_stream()>>>(y, dy, dx, rows, width);
+        else        k_softmax_bwd_block<DTYPE, 0, 512><<<blocks, 512, 0, fast_ops_stream()>>>(y, dy, dx, rows, width);
     } else {
         int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
-        if (is_log) k_softmax_bwd_block<DTYPE, 1><<<blocks, 256, 0, fast_ops_stream()>>>(y, dy, dx, rows, width);
-        else        k_softmax_bwd_block<DTYPE, 0><<<blocks, 256, 0, fast_ops_stream()>>>(y, dy, dx, rows, width);
+        if (is_log) k_softmax_bwd_block<DTYPE, 1, 256><<<blocks, 256, 0, fast_ops_stream()>>>(y, dy, dx, rows, width);
+        else        k_softmax_bwd_block<DTYPE, 0, 256><<<blocks, 256, 0, fast_ops_stream()>>>(y, dy, dx, rows, width);
     }
 }
 
@@ -1777,93 +2128,6 @@ void cuda_fast_nll_loss_t(
 // materializing full (N, C) log_softmax and d_log_p tensors.
 namespace {
 
-__device__ __forceinline__ void ce_online_add1(float& m, float& s, float v) {
-    if (isnan(v) || isnan(m) || v == CUDART_INF_F) {
-        m = CUDART_NAN_F;
-        s = CUDART_NAN_F;
-        return;
-    }
-    if (v == -CUDART_INF_F) return;
-    if (s == 0.0f) {
-        m = v;
-        s = 1.0f;
-    } else if (v > m) {
-        s = s * ::expf(m - v) + 1.0f;
-        m = v;
-    } else {
-        s += ::expf(v - m);
-    }
-}
-
-__device__ __forceinline__ void ce_online_add4(float& m, float& s, float v0, float v1, float v2, float v3) {
-    if (isnan(m) || isnan(v0) || isnan(v1) || isnan(v2) || isnan(v3)) {
-        m = CUDART_NAN_F;
-        s = CUDART_NAN_F;
-        return;
-    }
-    float lm = fmaxf(fmaxf(v0, v1), fmaxf(v2, v3));
-    if (lm == CUDART_INF_F) {
-        m = CUDART_NAN_F;
-        s = CUDART_NAN_F;
-        return;
-    }
-    if (lm > -CUDART_INF_F) {
-        if (lm > m) {
-            s = (s == 0.0f) ? 0.0f : (s * ::expf(m - lm));
-            m = lm;
-        }
-        s += ::expf(v0 - m) + ::expf(v1 - m) + ::expf(v2 - m) + ::expf(v3 - m);
-    }
-}
-
-__device__ __forceinline__ void ce_online_add8(
-    float& m, float& s,
-    float v0, float v1, float v2, float v3,
-    float v4, float v5, float v6, float v7
-) {
-    if (isnan(m) || isnan(v0) || isnan(v1) || isnan(v2) || isnan(v3)
-            || isnan(v4) || isnan(v5) || isnan(v6) || isnan(v7)) {
-        m = CUDART_NAN_F;
-        s = CUDART_NAN_F;
-        return;
-    }
-    float lm0 = fmaxf(fmaxf(v0, v1), fmaxf(v2, v3));
-    float lm1 = fmaxf(fmaxf(v4, v5), fmaxf(v6, v7));
-    float lm = fmaxf(lm0, lm1);
-    if (lm == CUDART_INF_F) {
-        m = CUDART_NAN_F;
-        s = CUDART_NAN_F;
-        return;
-    }
-    if (lm > -CUDART_INF_F) {
-        if (lm > m) {
-            s = (s == 0.0f) ? 0.0f : (s * ::expf(m - lm));
-            m = lm;
-        }
-        s += ::expf(v0 - m) + ::expf(v1 - m) + ::expf(v2 - m) + ::expf(v3 - m)
-           + ::expf(v4 - m) + ::expf(v5 - m) + ::expf(v6 - m) + ::expf(v7 - m);
-    }
-}
-
-__device__ __forceinline__ void ce_online_merge(float& m, float& s, float om, float os) {
-    if (isnan(m) || isnan(om)) {
-        m = CUDART_NAN_F;
-        s = CUDART_NAN_F;
-        return;
-    }
-    if (os == 0.0f) return;
-    if (s == 0.0f) {
-        m = om;
-        s = os;
-        return;
-    }
-    if (m >= om) {
-        s += os * ::expf(om - m);
-    } else {
-        s = os + s * ::expf(m - om);
-        m = om;
-    }
-}
 
 __device__ __forceinline__ void ce_trap_oob(int64_t t, int64_t C, IndexFault* fault) {
     if (fault && atomicCAS(&fault->claimed, 0, 1) == 0) {
@@ -1974,15 +2238,16 @@ __global__ __launch_bounds__(256) void k_ce_fused_fwd_warp(
     }
 }
 
-template <int DTYPE, typename TType, int WRITE_F32>
-__global__ __launch_bounds__(256) void k_ce_fused_fwd_block(
+template <int DTYPE, typename TType, int WRITE_F32, int THREADS = 256>
+__global__ __launch_bounds__(THREADS) void k_ce_fused_fwd_block(
     const void* __restrict__ xp, const TType* __restrict__ tp,
     const void* __restrict__ wp, void* __restrict__ loss_out,
     float* __restrict__ saved_buf, float* __restrict__ rw_p,
     int64_t N, int64_t C, int has_ignore, int64_t ignore_idx, IndexFault* fault
 ) {
-    __shared__ float s_max[8];
-    __shared__ float s_sum[8];
+    constexpr int NWARPS = THREADS >> 5;
+    __shared__ float s_max[NWARPS];
+    __shared__ float s_sum[NWARPS];
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int wid = tid >> 5;
@@ -2013,15 +2278,15 @@ __global__ __launch_bounds__(256) void k_ce_fused_fwd_block(
             if (is_aligned16(rx)) {
                 int64_t c4 = C >> 2;
                 const float4* rx4 = reinterpret_cast<const float4*>(rx);
-                for (int64_t i = tid; i < c4; i += 256) {
+                for (int64_t i = tid; i < c4; i += THREADS) {
                     float4 v = rx4[i];
                     ce_online_add4(m, s, v.x, v.y, v.z, v.w);
                 }
-                for (int64_t c = (c4 << 2) + tid; c < C; c += 256) {
+                for (int64_t c = (c4 << 2) + tid; c < C; c += THREADS) {
                     ce_online_add1(m, s, rx[c]);
                 }
             } else {
-                for (int64_t c = tid; c < C; c += 256) ce_online_add1(m, s, rx[c]);
+                for (int64_t c = tid; c < C; c += THREADS) ce_online_add1(m, s, rx[c]);
             }
         } else {
             constexpr bool IS_BF16 = (DTYPE == 2);
@@ -2029,7 +2294,7 @@ __global__ __launch_bounds__(256) void k_ce_fused_fwd_block(
             if (is_aligned16(rx)) {
                 int64_t c8 = C >> 3;
                 const uint4* rx8 = reinterpret_cast<const uint4*>(rx);
-                for (int64_t i = tid; i < c8; i += 256) {
+                for (int64_t i = tid; i < c8; i += THREADS) {
                     uint4 v = rx8[i];
                     float f0, f1, f2, f3, f4, f5, f6, f7;
                     unpack_pair_16f<IS_BF16>(v.x, f0, f1);
@@ -2038,11 +2303,11 @@ __global__ __launch_bounds__(256) void k_ce_fused_fwd_block(
                     unpack_pair_16f<IS_BF16>(v.w, f6, f7);
                     ce_online_add8(m, s, f0, f1, f2, f3, f4, f5, f6, f7);
                 }
-                for (int64_t c = (c8 << 3) + tid; c < C; c += 256) {
+                for (int64_t c = (c8 << 3) + tid; c < C; c += THREADS) {
                     ce_online_add1(m, s, load_elem_f32<DTYPE>(xp, base + c));
                 }
             } else {
-                for (int64_t c = tid; c < C; c += 256) {
+                for (int64_t c = tid; c < C; c += THREADS) {
                     ce_online_add1(m, s, load_elem_f32<DTYPE>(xp, base + c));
                 }
             }
@@ -2059,10 +2324,10 @@ __global__ __launch_bounds__(256) void k_ce_fused_fwd_block(
         }
         __syncthreads();
         if (wid == 0) {
-            m = (lane < 8) ? s_max[lane] : -CUDART_INF_F;
-            s = (lane < 8) ? s_sum[lane] : 0.0f;
+            m = (lane < NWARPS) ? s_max[lane] : -CUDART_INF_F;
+            s = (lane < NWARPS) ? s_sum[lane] : 0.0f;
             #pragma unroll
-            for (int d = 4; d > 0; d >>= 1) {
+            for (int d = NWARPS >> 1; d > 0; d >>= 1) {
                 float om = __shfl_down_sync(0xffffffffu, m, d);
                 float os = __shfl_down_sync(0xffffffffu, s, d);
                 ce_online_merge(m, s, om, os);
@@ -2119,14 +2384,14 @@ __global__ __launch_bounds__(256) void k_ce_fused_reduce_t(
     }
 }
 
-template <int DTYPE, int DOUT_DT, typename TType, int WARP_MODE>
-__global__ __launch_bounds__(256) void k_ce_fused_bwd(
+template <int DTYPE, int DOUT_DT, typename TType, int WARP_MODE, int THREADS = 256>
+__global__ __launch_bounds__(THREADS) void k_ce_fused_bwd(
     const void* __restrict__ xp, const TType* __restrict__ tp,
     const float* __restrict__ saved_buf, const void* __restrict__ dout,
     void* __restrict__ dxp, int64_t N, int64_t C, int red_mode
 ) {
     const int lane_or_tid = WARP_MODE ? (threadIdx.x & 31) : threadIdx.x;
-    const int stride = WARP_MODE ? 32 : 256;
+    const int stride = WARP_MODE ? 32 : THREADS;
     const int64_t row_start = WARP_MODE ? (static_cast<int64_t>(blockIdx.x) * 8 + (threadIdx.x >> 5))
                                         : static_cast<int64_t>(blockIdx.x);
     const int64_t row_step = WARP_MODE ? (static_cast<int64_t>(gridDim.x) * 8)
@@ -2258,6 +2523,7 @@ static void dispatch_ce_fused_fwd(
     void* loss_dst = (red_mode == 0) ? out : static_cast<void*>(temp_losses);
     float* rw_dst = (red_mode == 0) ? nullptr : temp_weights;
     const bool use_warp = (C <= 512 && N >= 4);
+    const bool use_512 = (!use_warp && C >= 4096);
     const int blocks = use_warp
         ? static_cast<int>(std::min<int64_t>((N + 7) / 8, 65535))
         : static_cast<int>(std::min<int64_t>(N, 65535));
@@ -2267,26 +2533,35 @@ static void dispatch_ce_fused_fwd(
             if (use_warp) {
                 if (target_is_i64) k_ce_fused_fwd_warp<DTYPE, int64_t, 1><<<blocks, 256, 0, fast_ops_stream()>>>(x, static_cast<const int64_t*>(target), weight, loss_dst, saved_buf, rw_dst, N, C, has_ignore, ignore_idx, fault);
                 else               k_ce_fused_fwd_warp<DTYPE, int32_t, 1><<<blocks, 256, 0, fast_ops_stream()>>>(x, static_cast<const int32_t*>(target), weight, loss_dst, saved_buf, rw_dst, N, C, has_ignore, ignore_idx, fault);
+            } else if (use_512) {
+                if (target_is_i64) k_ce_fused_fwd_block<DTYPE, int64_t, 1, 512><<<blocks, 512, 0, fast_ops_stream()>>>(x, static_cast<const int64_t*>(target), weight, loss_dst, saved_buf, rw_dst, N, C, has_ignore, ignore_idx, fault);
+                else               k_ce_fused_fwd_block<DTYPE, int32_t, 1, 512><<<blocks, 512, 0, fast_ops_stream()>>>(x, static_cast<const int32_t*>(target), weight, loss_dst, saved_buf, rw_dst, N, C, has_ignore, ignore_idx, fault);
             } else {
-                if (target_is_i64) k_ce_fused_fwd_block<DTYPE, int64_t, 1><<<blocks, 256, 0, fast_ops_stream()>>>(x, static_cast<const int64_t*>(target), weight, loss_dst, saved_buf, rw_dst, N, C, has_ignore, ignore_idx, fault);
-                else               k_ce_fused_fwd_block<DTYPE, int32_t, 1><<<blocks, 256, 0, fast_ops_stream()>>>(x, static_cast<const int32_t*>(target), weight, loss_dst, saved_buf, rw_dst, N, C, has_ignore, ignore_idx, fault);
+                if (target_is_i64) k_ce_fused_fwd_block<DTYPE, int64_t, 1, 256><<<blocks, 256, 0, fast_ops_stream()>>>(x, static_cast<const int64_t*>(target), weight, loss_dst, saved_buf, rw_dst, N, C, has_ignore, ignore_idx, fault);
+                else               k_ce_fused_fwd_block<DTYPE, int32_t, 1, 256><<<blocks, 256, 0, fast_ops_stream()>>>(x, static_cast<const int32_t*>(target), weight, loss_dst, saved_buf, rw_dst, N, C, has_ignore, ignore_idx, fault);
             }
         } else {
             if (use_warp) {
                 if (target_is_i64) k_ce_fused_fwd_warp<DTYPE, int64_t, 0><<<blocks, 256, 0, fast_ops_stream()>>>(x, static_cast<const int64_t*>(target), weight, loss_dst, saved_buf, rw_dst, N, C, has_ignore, ignore_idx, fault);
                 else               k_ce_fused_fwd_warp<DTYPE, int32_t, 0><<<blocks, 256, 0, fast_ops_stream()>>>(x, static_cast<const int32_t*>(target), weight, loss_dst, saved_buf, rw_dst, N, C, has_ignore, ignore_idx, fault);
+            } else if (use_512) {
+                if (target_is_i64) k_ce_fused_fwd_block<DTYPE, int64_t, 0, 512><<<blocks, 512, 0, fast_ops_stream()>>>(x, static_cast<const int64_t*>(target), weight, loss_dst, saved_buf, rw_dst, N, C, has_ignore, ignore_idx, fault);
+                else               k_ce_fused_fwd_block<DTYPE, int32_t, 0, 512><<<blocks, 512, 0, fast_ops_stream()>>>(x, static_cast<const int32_t*>(target), weight, loss_dst, saved_buf, rw_dst, N, C, has_ignore, ignore_idx, fault);
             } else {
-                if (target_is_i64) k_ce_fused_fwd_block<DTYPE, int64_t, 0><<<blocks, 256, 0, fast_ops_stream()>>>(x, static_cast<const int64_t*>(target), weight, loss_dst, saved_buf, rw_dst, N, C, has_ignore, ignore_idx, fault);
-                else               k_ce_fused_fwd_block<DTYPE, int32_t, 0><<<blocks, 256, 0, fast_ops_stream()>>>(x, static_cast<const int32_t*>(target), weight, loss_dst, saved_buf, rw_dst, N, C, has_ignore, ignore_idx, fault);
+                if (target_is_i64) k_ce_fused_fwd_block<DTYPE, int64_t, 0, 256><<<blocks, 256, 0, fast_ops_stream()>>>(x, static_cast<const int64_t*>(target), weight, loss_dst, saved_buf, rw_dst, N, C, has_ignore, ignore_idx, fault);
+                else               k_ce_fused_fwd_block<DTYPE, int32_t, 0, 256><<<blocks, 256, 0, fast_ops_stream()>>>(x, static_cast<const int32_t*>(target), weight, loss_dst, saved_buf, rw_dst, N, C, has_ignore, ignore_idx, fault);
             }
         }
     } else {
         if (use_warp) {
             if (target_is_i64) k_ce_fused_fwd_warp<DTYPE, int64_t, 1><<<blocks, 256, 0, fast_ops_stream()>>>(x, static_cast<const int64_t*>(target), weight, loss_dst, saved_buf, rw_dst, N, C, has_ignore, ignore_idx, fault);
             else               k_ce_fused_fwd_warp<DTYPE, int32_t, 1><<<blocks, 256, 0, fast_ops_stream()>>>(x, static_cast<const int32_t*>(target), weight, loss_dst, saved_buf, rw_dst, N, C, has_ignore, ignore_idx, fault);
+        } else if (use_512) {
+            if (target_is_i64) k_ce_fused_fwd_block<DTYPE, int64_t, 1, 512><<<blocks, 512, 0, fast_ops_stream()>>>(x, static_cast<const int64_t*>(target), weight, loss_dst, saved_buf, rw_dst, N, C, has_ignore, ignore_idx, fault);
+            else               k_ce_fused_fwd_block<DTYPE, int32_t, 1, 512><<<blocks, 512, 0, fast_ops_stream()>>>(x, static_cast<const int32_t*>(target), weight, loss_dst, saved_buf, rw_dst, N, C, has_ignore, ignore_idx, fault);
         } else {
-            if (target_is_i64) k_ce_fused_fwd_block<DTYPE, int64_t, 1><<<blocks, 256, 0, fast_ops_stream()>>>(x, static_cast<const int64_t*>(target), weight, loss_dst, saved_buf, rw_dst, N, C, has_ignore, ignore_idx, fault);
-            else               k_ce_fused_fwd_block<DTYPE, int32_t, 1><<<blocks, 256, 0, fast_ops_stream()>>>(x, static_cast<const int32_t*>(target), weight, loss_dst, saved_buf, rw_dst, N, C, has_ignore, ignore_idx, fault);
+            if (target_is_i64) k_ce_fused_fwd_block<DTYPE, int64_t, 1, 256><<<blocks, 256, 0, fast_ops_stream()>>>(x, static_cast<const int64_t*>(target), weight, loss_dst, saved_buf, rw_dst, N, C, has_ignore, ignore_idx, fault);
+            else               k_ce_fused_fwd_block<DTYPE, int32_t, 1, 256><<<blocks, 256, 0, fast_ops_stream()>>>(x, static_cast<const int32_t*>(target), weight, loss_dst, saved_buf, rw_dst, N, C, has_ignore, ignore_idx, fault);
         }
         float* total_w_dst = saved_buf ? (saved_buf + 3 * N) : nullptr;
         const float* reduce_w_src = saved_buf ? (saved_buf + 2 * N) : temp_weights;
@@ -2311,11 +2586,14 @@ static void dispatch_ce_fused_bwd_dt(
         ? static_cast<int>(std::min<int64_t>((N + 7) / 8, 65535))
         : static_cast<int>(std::min<int64_t>(N, 65535));
     if (use_warp) {
-        if (target_is_i64) k_ce_fused_bwd<DTYPE, DOUT_DT, int64_t, 1><<<blocks, 256, 0, fast_ops_stream()>>>(x, static_cast<const int64_t*>(target), saved_buf, dout, dx, N, C, red_mode);
-        else               k_ce_fused_bwd<DTYPE, DOUT_DT, int32_t, 1><<<blocks, 256, 0, fast_ops_stream()>>>(x, static_cast<const int32_t*>(target), saved_buf, dout, dx, N, C, red_mode);
+        if (target_is_i64) k_ce_fused_bwd<DTYPE, DOUT_DT, int64_t, 1, 256><<<blocks, 256, 0, fast_ops_stream()>>>(x, static_cast<const int64_t*>(target), saved_buf, dout, dx, N, C, red_mode);
+        else               k_ce_fused_bwd<DTYPE, DOUT_DT, int32_t, 1, 256><<<blocks, 256, 0, fast_ops_stream()>>>(x, static_cast<const int32_t*>(target), saved_buf, dout, dx, N, C, red_mode);
+    } else if (C >= 4096) {
+        if (target_is_i64) k_ce_fused_bwd<DTYPE, DOUT_DT, int64_t, 0, 512><<<blocks, 512, 0, fast_ops_stream()>>>(x, static_cast<const int64_t*>(target), saved_buf, dout, dx, N, C, red_mode);
+        else               k_ce_fused_bwd<DTYPE, DOUT_DT, int32_t, 0, 512><<<blocks, 512, 0, fast_ops_stream()>>>(x, static_cast<const int32_t*>(target), saved_buf, dout, dx, N, C, red_mode);
     } else {
-        if (target_is_i64) k_ce_fused_bwd<DTYPE, DOUT_DT, int64_t, 0><<<blocks, 256, 0, fast_ops_stream()>>>(x, static_cast<const int64_t*>(target), saved_buf, dout, dx, N, C, red_mode);
-        else               k_ce_fused_bwd<DTYPE, DOUT_DT, int32_t, 0><<<blocks, 256, 0, fast_ops_stream()>>>(x, static_cast<const int32_t*>(target), saved_buf, dout, dx, N, C, red_mode);
+        if (target_is_i64) k_ce_fused_bwd<DTYPE, DOUT_DT, int64_t, 0, 256><<<blocks, 256, 0, fast_ops_stream()>>>(x, static_cast<const int64_t*>(target), saved_buf, dout, dx, N, C, red_mode);
+        else               k_ce_fused_bwd<DTYPE, DOUT_DT, int32_t, 0, 256><<<blocks, 256, 0, fast_ops_stream()>>>(x, static_cast<const int32_t*>(target), saved_buf, dout, dx, N, C, red_mode);
     }
 }
 
