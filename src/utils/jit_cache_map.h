@@ -10,6 +10,8 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <new>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -59,6 +61,19 @@ DECLARE_FLAG(int, jit_cache_size);
 // more include and that case stops building, silently.
 template<class T>
 struct jit_cache_map {
+    // Value-type contract for unlocked retirement:
+    //   1. `T` must be nothrow move-constructible and nothrow move-assignable
+    //      (enforced below) so eviction, vector growth, and overwrites never
+    //      throw mid-update or fall back to copy-and-destroy under `lock`.
+    //   2. For owning types, move operations must transfer ownership without
+    //      running resource-releasing callbacks under `lock`, and moved-from
+    //      values must be inert/safe to destroy while `lock` is held (satisfied
+    //      by `std::shared_ptr`, raw/function pointers, `std::string`, scalars,
+    //      and move-transferring RAII handles).
+    static_assert(
+        std::is_nothrow_move_constructible<T>::value
+            && std::is_nothrow_move_assignable<T>::value,
+        "jit_cache_map<T> requires nothrow-movable value types");
 
     struct Entry {
         T value{};
@@ -90,7 +105,10 @@ struct jit_cache_map {
     // A spinlock, not std::mutex: this header is compiled standalone under ASan
     // (tests/codegen/test_jit_cache_map_asan.py) and must not grow an include
     // that needs -pthread. The sections are one hash lookup, one insertion, or
-    // a short scan of a bounded table.
+    // a short scan of a bounded table. Displaced, evicted, and cleared values
+    // are detached under `lock` and destroyed after `lock` is released so
+    // value destructors (e.g. `FusedOpContext` -> `VarRelayGroup` ->
+    // `graph_mutation_mutex`) never run inside the spinlock.
     mutable std::atomic_flag lock = ATOMIC_FLAG_INIT;
 
     struct Guard {
@@ -185,16 +203,27 @@ struct jit_cache_map {
         return &entries[idx].second.value;
     }
 
-    /* Thread-safe zero-copy lookup: copies the cached value into `out` while
-       holding the table lock so concurrent rehash/eviction cannot invalidate
-       the returned value. */
+    /* Thread-safe zero-copy lookup: snapshots the cached value by direct copy
+       construction under `lock`, then replaces caller-owned `out` after
+       releasing `lock` so destroying any previous value in `out` (and any
+       temporary copy) never runs inside the spinlock. `out` must not alias
+       storage owned by this table. */
     inline bool find_copy(const char* data, size_t len, T& out) {
         const uint64 h = hash_bytes(data, len);
-        Guard guard(lock);
-        int32_t idx = find_index_unlocked(data, len, h);
-        if (idx == kEmpty) return false;
-        touch(entries[idx].second);
-        out = entries[idx].second.value;
+        typename std::aligned_storage<sizeof(T), alignof(T)>::type storage;
+        T* copied = nullptr;
+        {
+            Guard guard(lock);
+            int32_t idx = find_index_unlocked(data, len, h);
+            if (idx == kEmpty) return false;
+            touch(entries[idx].second);
+            copied = ::new (&storage) T(entries[idx].second.value);
+        }
+        struct SlotGuard {
+            T* ptr;
+            ~SlotGuard() { ptr->~T(); }
+        } slot_guard{copied};
+        out = std::move(*copied);
         return true;
     }
 
@@ -223,25 +252,31 @@ struct jit_cache_map {
 
     /* Thread-safe insert-or-assign: writes `value` while holding `lock` so
        concurrent readers/writers (e.g., background Tier-1 promotion) never
-       race on a reference invalidated by rehash or eviction. */
+       race on a reference invalidated by rehash or eviction. Evicted entries
+       and any overwritten value are destroyed after `lock` is released. */
     void set(const string& key, T value) {
         const uint64 h = hash_bytes(key.data(), key.size());
-        Guard guard(lock);
-        int32_t idx = find_index_unlocked(key.data(), key.size(), h);
-        if (idx == kEmpty) {
-            size_t limit = max_entries();
-            evict_down_to(limit ? limit - 1 : 0);
-            if (buckets.empty() || (entries.size() + 1) * 2 > buckets.size()) {
-                size_t new_cap = buckets.empty() ? 16 : buckets.size() * 2;
-                while ((entries.size() + 1) * 2 > new_cap) new_cap *= 2;
-                rehash_unlocked(new_cap);
+        std::vector<Item> retired;
+        {
+            Guard guard(lock);
+            int32_t idx = find_index_unlocked(key.data(), key.size(), h);
+            if (idx == kEmpty) {
+                size_t limit = max_entries();
+                evict_down_to_unlocked(limit ? limit - 1 : 0, retired);
+                if (buckets.empty() || (entries.size() + 1) * 2 > buckets.size()) {
+                    size_t new_cap = buckets.empty() ? 16 : buckets.size() * 2;
+                    while ((entries.size() + 1) * 2 > new_cap) new_cap *= 2;
+                    rehash_unlocked(new_cap);
+                }
+                idx = (int32_t)entries.size();
+                entries.emplace_back(key, h);
+                insert_bucket_unlocked(h, idx);
             }
-            idx = (int32_t)entries.size();
-            entries.emplace_back(key, h);
-            insert_bucket_unlocked(h, idx);
+            touch(entries[idx].second);
+            T displaced(std::move(entries[idx].second.value));
+            entries[idx].second.value = std::move(value);
+            value = std::move(displaced);
         }
-        touch(entries[idx].second);
-        entries[idx].second.value = std::move(value);
     }
 
     /* Insert-or-get, evicting the least recently used entry first if the table
@@ -251,31 +286,60 @@ struct jit_cache_map {
        which every call site used to be written as -- is not safe here: the
        inner `operator[]` can be the insertion that evicts the entry the outer
        one is about to read from. The call sites spell out the two assignments
-       instead. */
+       instead. Evicted entries are detached and destroyed outside `lock`
+       BEFORE inserting `key` so a mutating destructor (e.g. calling `clear()`)
+       cannot invalidate the returned reference. For concurrent callers, prefer
+       `set()`. */
     T& operator[](const string& key) {
         const uint64 h = hash_bytes(key.data(), key.size());
-        Guard guard(lock);
-        int32_t idx = find_index_unlocked(key.data(), key.size(), h);
-        if (idx == kEmpty) {
-            size_t limit = max_entries();
-            evict_down_to(limit ? limit - 1 : 0);
-            if (buckets.empty() || (entries.size() + 1) * 2 > buckets.size()) {
-                size_t new_cap = buckets.empty() ? 16 : buckets.size() * 2;
-                while ((entries.size() + 1) * 2 > new_cap) new_cap *= 2;
-                rehash_unlocked(new_cap);
+        string owned_key;
+        const string* lookup_key = &key;
+        for (;;) {
+            std::vector<Item> retired;
+            {
+                Guard guard(lock);
+                int32_t idx = find_index_unlocked(
+                    lookup_key->data(), lookup_key->size(), h);
+                if (idx != kEmpty) {
+                    touch(entries[idx].second);
+                    return entries[idx].second.value;
+                }
+                size_t limit = max_entries();
+                size_t keep = limit ? limit - 1 : 0;
+                if (entries.size() > keep) {
+                    if (lookup_key == &key) {
+                        // Snapshot the caller's key before unlocking and running
+                        // retired destructors, so a destructor mutating or
+                        // freeing `key` cannot desynchronize the stored key from `h`.
+                        owned_key = key;
+                        lookup_key = &owned_key;
+                    }
+                    evict_down_to_unlocked(keep, retired);
+                    // Unlock and destroy `retired` before looping to insert `*lookup_key`.
+                } else {
+                    if (buckets.empty() || (entries.size() + 1) * 2 > buckets.size()) {
+                        size_t new_cap = buckets.empty() ? 16 : buckets.size() * 2;
+                        while ((entries.size() + 1) * 2 > new_cap) new_cap *= 2;
+                        rehash_unlocked(new_cap);
+                    }
+                    idx = (int32_t)entries.size();
+                    entries.emplace_back(*lookup_key, h);
+                    insert_bucket_unlocked(h, idx);
+                    touch(entries[idx].second);
+                    return entries[idx].second.value;
+                }
             }
-            idx = (int32_t)entries.size();
-            entries.emplace_back(key, h);
-            insert_bucket_unlocked(h, idx);
         }
-        touch(entries[idx].second);
-        return entries[idx].second.value;
     }
 
     inline void clear() {
-        Guard guard(lock);
-        entries.clear();
-        buckets.clear();
+        std::vector<Item> retired;
+        std::vector<Bucket> old_buckets;
+        {
+            Guard guard(lock);
+            retired.swap(entries);
+            old_buckets.swap(buckets);
+        }
     }
 
     inline void touch(Entry& entry) {
@@ -332,13 +396,11 @@ struct jit_cache_map {
         buckets[pos].idx = new_idx;
     }
 
-    /* Drop entries, least recently used first, until at most `keep` remain.
-
-       The victim is found by a scan over the dense `entries` vector. That only
-       happens when the table is full, which is next to a compile.
-
-       Caller holds `lock` (only `operator[]` calls this). */
-    void evict_down_to(size_t keep) {
+    // Caller holds `lock`. Detaches evicted entries into `retired` so their
+    // destructors run after `lock` is released.
+    void evict_down_to_unlocked(size_t keep, std::vector<Item>& retired) {
+        if (entries.size() <= keep) return;
+        retired.reserve(retired.size() + (entries.size() - keep));
         while (entries.size() > keep) {
             int32_t oldest = 0;
             uint64 oldest_used = entries[0].second.used;
@@ -348,13 +410,28 @@ struct jit_cache_map {
                     oldest = i;
                 }
             }
-            erase_bucket_unlocked(entries[oldest].hash, oldest);
+            const uint64 victim_hash = entries[oldest].hash;
+            retired.push_back(std::move(entries[oldest]));
+            erase_bucket_unlocked(victim_hash, oldest);
             int32_t last = (int32_t)entries.size() - 1;
             if (oldest != last) {
                 entries[oldest] = std::move(entries[last]);
                 update_bucket_idx_unlocked(entries[oldest].hash, last, oldest);
             }
             entries.pop_back();
+        }
+    }
+
+    /* Drop entries, least recently used first, until at most `keep` remain.
+
+       The victim is found by a scan over the dense `entries` vector. That only
+       happens when the table is full, which is next to a compile. Evicted
+       entries are destroyed after `lock` is released. */
+    void evict_down_to(size_t keep) {
+        std::vector<Item> retired;
+        {
+            Guard guard(lock);
+            evict_down_to_unlocked(keep, retired);
         }
     }
 };

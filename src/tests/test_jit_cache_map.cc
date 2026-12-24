@@ -135,4 +135,135 @@ JIT_TEST(jit_cache_map_zero_copy_find) {
     }
 }
 
+JIT_TEST(jit_cache_map_destroys_retired_values_unlocked) {
+    struct Probe {
+        jit_cache_map<shared_ptr<Probe>>* table;
+        int* total_dtors;
+        int* locked_dtors;
+        int* reentrant_checks;
+        Probe(jit_cache_map<shared_ptr<Probe>>* t, int* tot, int* lck, int* rc)
+            : table(t), total_dtors(tot), locked_dtors(lck), reentrant_checks(rc) {}
+        ~Probe() {
+            (*total_dtors)++;
+            if (table->lock.test_and_set(std::memory_order_acquire)) {
+                (*locked_dtors)++;
+                return;
+            }
+            table->lock.clear(std::memory_order_release);
+            // Re-entrant read proves `lock` is genuinely released without deadlock.
+            (void)table->size();
+            (void)table->contains("probe_missing");
+            (*reentrant_checks)++;
+        }
+    };
+
+    jit_cache_map<shared_ptr<Probe>> table;
+    table.capacity = 2;
+    int total = 0, locked = 0, reentrant = 0;
+    auto make_probe = [&]() {
+        return std::make_shared<Probe>(&table, &total, &locked, &reentrant);
+    };
+
+    // 1. Overwrite existing key via set().
+    table.set("a", make_probe());
+    table.set("a", make_probe());
+    ASSERTop(total, ==, 1);
+    ASSERTop(locked, ==, 0);
+    ASSERTop(reentrant, ==, 1);
+
+    // 2. Evict oldest via set() at capacity.
+    table.set("b", make_probe());
+    table.set("c", make_probe());
+    ASSERTop(total, ==, 2);
+    ASSERTop(locked, ==, 0);
+    ASSERTop(reentrant, ==, 2);
+
+    // 3. Evict oldest via operator[] at capacity.
+    table["d"] = make_probe();
+    ASSERTop(total, ==, 3);
+    ASSERTop(locked, ==, 0);
+    ASSERTop(reentrant, ==, 3);
+
+    // 4. find_copy() miss preserves `out`; hit overwrites caller-held last ref unlocked.
+    {
+        shared_ptr<Probe> out = make_probe();
+        const Probe* before_ptr = out.get();
+        ASSERT(!table.find_copy("absent_key", out));
+        ASSERT(out.get() == before_ptr);
+        ASSERT(table.find_copy("d", out));
+        ASSERT(out.get() != before_ptr);
+    }
+    ASSERTop(total, ==, 4);
+    ASSERTop(locked, ==, 0);
+    ASSERTop(reentrant, ==, 4);
+
+    // 5. Direct evict_down_to() shrinking the table preserves the newest survivor ("f").
+    table.capacity = 4;
+    table.set("e", make_probe());
+    table.set("f", make_probe());
+    ASSERTop(table.size(), ==, (size_t)4);
+    table.evict_down_to(1);
+    ASSERTop(table.size(), ==, (size_t)1);
+    ASSERT(table.contains("f"));
+    ASSERT(!table.contains("e"));
+    ASSERTop(total, ==, 7);
+    ASSERTop(locked, ==, 0);
+    ASSERTop(reentrant, ==, 7);
+
+    // 6. clear() retiring remaining entries.
+    table.clear();
+    ASSERTop(table.size(), ==, (size_t)0);
+    ASSERTop(total, ==, 8);
+    ASSERTop(locked, ==, 0);
+    ASSERTop(reentrant, ==, 8);
+
+    // 7. Mutating reentrant destructor (`clear()`) during `operator[]` eviction
+    //    must NOT invalidate the reference returned by `operator[]` (P1-1).
+    struct MutatingProbe {
+        jit_cache_map<shared_ptr<MutatingProbe>>* table;
+        int id;
+        bool clear_on_dtor;
+        MutatingProbe(jit_cache_map<shared_ptr<MutatingProbe>>* t, int i, bool c)
+            : table(t), id(i), clear_on_dtor(c) {}
+        ~MutatingProbe() {
+            if (clear_on_dtor) table->clear();
+        }
+    };
+    {
+        jit_cache_map<shared_ptr<MutatingProbe>> mtable;
+        mtable.capacity = 1;
+        mtable.set("old", std::make_shared<MutatingProbe>(&mtable, 1, true));
+        mtable["fresh"] = std::make_shared<MutatingProbe>(&mtable, 2, false);
+        ASSERTop(mtable.size(), ==, (size_t)1);
+        shared_ptr<MutatingProbe> got;
+        ASSERT(mtable.find_copy("fresh", got));
+        ASSERT(got && got->id == 2);
+    }
+
+    // 8. Evicted destructor mutating caller's key string during `operator[]`
+    //    must still insert and index under the original snapshotted key ("fresh").
+    struct KeyMutatingProbe {
+        string* caller_key;
+        int id;
+        KeyMutatingProbe(string* k, int i) : caller_key(k), id(i) {}
+        ~KeyMutatingProbe() {
+            if (caller_key) *caller_key = "changed";
+        }
+    };
+    {
+        jit_cache_map<shared_ptr<KeyMutatingProbe>> ktable;
+        ktable.capacity = 1;
+        string key = "fresh";
+        ktable.set("old", std::make_shared<KeyMutatingProbe>(&key, 1));
+        ktable[key] = std::make_shared<KeyMutatingProbe>(nullptr, 2);
+        ASSERTop(key, ==, string("changed"));
+        ASSERTop(ktable.size(), ==, (size_t)1);
+        ASSERT(ktable.contains("fresh"));
+        ASSERT(!ktable.contains("changed"));
+        shared_ptr<KeyMutatingProbe> got;
+        ASSERT(ktable.find_copy("fresh", got));
+        ASSERT(got && got->id == 2);
+    }
+}
+
 } // jittor
