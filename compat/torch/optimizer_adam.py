@@ -369,8 +369,10 @@ def _adam_metadata_batch(group, grads, steps, advance=False):
         _ADAM_METADATA_PROTOCOL, advance)
 
 
-def _update_in_target_dtype(target, value):
-    _update_preserve_dtype(target, value)
+def _update_in_target_dtype(target, value): _update_preserve_dtype(target, value)
+def _cuda_adamw_fe_false(pg, grads, steps, lr, b0, b1, wd, eps):
+    from jittor.backends.cuda.kernels.optim import fused_adamw_cuda as _f
+    return _f._try_cuda_adamw_foreach_false(pg, grads, steps, lr, b0, b1, wd, eps, _eager_cuda_adamw_writers_intact, _optimizer_write_scope, _try_batch_update, _update_preserve_dtype)
 
 
 def _eager_cuda_adamw_writers_intact(active):
@@ -378,14 +380,16 @@ def _eager_cuda_adamw_writers_intact(active):
     if _optimizer_update_many is not _ORIG_OPTIMIZER_UPDATE_MANY:
         return False
     frontend = get_install_context(jt).target_namespace
-    allowed = (frontend.Tensor, frontend.nn.Parameter)
-    for cls in allowed:
-        if getattr(cls, "_optimizer_update", None) is not _ORIG_OPTIMIZER_UPDATE:
-            return False
+    allowed = (jt.Var, frontend.Tensor, frontend.nn.Parameter)
+    if (getattr(frontend.Tensor, "_optimizer_update", None) is not _ORIG_OPTIMIZER_UPDATE
+            or getattr(frontend.nn.Parameter, "_optimizer_update", None) is not _ORIG_OPTIMIZER_UPDATE
+            or getattr(jt.Var, "_optimizer_update", None) not in (None, _ORIG_OPTIMIZER_UPDATE)):
+        return False
     for p, m, v, _, _ in active:
         if type(p) not in allowed or type(m) not in allowed or type(v) not in allowed:
             return False
     return True
+
 
 
 def _try_batch_update(active, updates):
@@ -425,11 +429,7 @@ _BATCH_UPDATE_PROTOCOL = (
     )),
 )
 
-
-_CACHED_OPT_API = None
-_CACHED_STEP_CAPTURE = None
-
-
+_CACHED_OPT_API = _CACHED_STEP_CAPTURE = None
 def _get_opt_api():
     global _CACHED_OPT_API
     if _CACHED_OPT_API is None:
@@ -706,6 +706,10 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
                         p.start_grad()
             continue
         step_capture.refuse("the per-parameter Adam update bakes its step count in")
+        if (pg.get("foreach") is False and fused is None and jt.flags.use_cuda and (group_decoupled or weight_decay == 0)
+                and not pg.get("amsgrad") and not pg.get("maximize") and not step_capture.active() and not step_capture.tracing()
+                and not isinstance(lr, jt.Var) and _cuda_adamw_fe_false(pg, grads, param_steps, lr, b0, b1, weight_decay, eps)):
+            continue
         # A single unfused update uses the ordinary storage-preserving
         # tensor writers. They order pending readers of each destination
         # themselves, without draining unrelated graphs on every step.

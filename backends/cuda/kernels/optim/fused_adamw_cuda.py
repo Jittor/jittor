@@ -165,3 +165,105 @@ _cuda_fused_adamw_updates._is_builtin_cuda_fused_adamw = True
 _cuda_fused_adamw_updates._builtin_cuda_fused_adamw_identity = _cuda_fused_adamw_updates
 
 register_kernel("optim.adamw_fused", "cuda", _cuda_fused_adamw_updates, supports=_supports)
+
+
+def _advance_step_counters(param_steps, indices, prepared):
+    for idx, (_, _, _, _, cur_step) in zip(indices, prepared):
+        old = param_steps[idx]
+        if (getattr(old, "counter", 1) is None
+                and getattr(old, "_capture_epoch", None) is None
+                and type(getattr(old, "_value", None)) is int):
+            old._value += 1
+        else:
+            param_steps[idx] = cur_step + 1
+
+
+def _try_cuda_adamw_foreach_false(
+    pg, grads, param_steps, lr, b0, b1, weight_decay, eps,
+    writers_intact_fn, write_scope_fn, batch_update_fn, update_dtype_fn,
+):
+    """Run zero-extra-memory CUDA AdamW for ``foreach=False`` (default ``fused=None``).
+
+    Tries the precompiled C++ eager kernel directly when tensors are ready (syncing
+    pending multi-tensor inputs first); otherwise runs the in-place graph
+    ``FusedAdamwOp`` directly without invoking the ``optim.adamw_fused`` hook and
+    commits shared updates in one C++ call.
+    """
+    if not jt.flags.use_cuda:
+        return False
+    active = []
+    indices = []
+    for i, (p, g, v, m) in enumerate(zip(
+            pg["params"], grads, pg["values"], pg["m"])):
+        if not p.requires_grad or not isinstance(g, jt.Var) or g.shape != p.shape:
+            continue
+        indices.append(i)
+        active.append((p, m, v, g, int(param_steps[i])))
+    if not active or not writers_intact_fn(active):
+        return False
+    get_dtype = _NATIVE_DTYPE_GETTER
+    if get_dtype is None:
+        _bind_native_dtypes()
+        get_dtype = _NATIVE_DTYPE_GETTER
+    f32, f16, bf16 = _ALLOWED_NATIVE_DTYPES
+    is_contig = _STORAGE_IS_CONTIGUOUS
+    dev0 = _effective_device(active[0][0])
+    if dev0 < 0 or jt.core.dispatch_context([active[0][0]])[0] != "cuda":
+        return False
+    prepared = []
+    unfinished = []
+    for p, m, v, g, cur_step in active:
+        dt = get_dtype(p)
+        if (dt != f32 and dt != f16 and dt != bf16) or get_dtype(m) != dt or get_dtype(v) != dt or get_dtype(g) != dt:
+            return False
+        if not is_contig(p) or not is_contig(m) or not is_contig(v):
+            return False
+        if (_effective_device(p) != dev0 or _effective_device(m) != dev0
+                or _effective_device(v) != dev0 or _effective_device(g) != dev0):
+            return False
+        g_exec = g if is_contig(g) else g.contiguous()
+        if not p.is_finished:
+            unfinished.append(p)
+        if not m.is_finished:
+            unfinished.append(m)
+        if not v.is_finished:
+            unfinished.append(v)
+        if not g_exec.is_finished:
+            unfinished.append(g_exec)
+        prepared.append((p, m, v, g_exec, cur_step))
+    eager_adamw = getattr(jt.core, "_try_cuda_eager_fused_adamw", None)
+    if eager_adamw is not None:
+        if unfinished and len(prepared) > 1:
+            jt.sync(unfinished)
+            unfinished.clear()
+        if not unfinished:
+            with jt.no_grad():
+                if eager_adamw(
+                    prepared, float(lr), float(b0), float(b1),
+                    float(weight_decay), float(eps),
+                ):
+                    _advance_step_counters(param_steps, indices, prepared)
+                    return True
+    updates = _cuda_fused_adamw_updates(
+        prepared, float(lr), b0, b1, weight_decay, eps)
+    with write_scope_fn():
+        copied = batch_update_fn(prepared, updates)
+        if not copied:
+            commit_shared = getattr(jt.core, "_commit_shared_updates", None)
+            if commit_shared is not None:
+                targets = []
+                values = []
+                for (p, m, v, _, _), (new_p, new_m, new_v) in zip(prepared, updates):
+                    targets.extend((p, m, v))
+                    values.extend((new_p, new_m, new_v))
+                with jt.no_grad():
+                    copied = bool(commit_shared(targets, values))
+        for (p, m, v, _, _), (new_p, new_m, new_v) in zip(prepared, updates):
+            if not copied:
+                update_dtype_fn(p, new_p)
+                update_dtype_fn(m, new_m)
+                update_dtype_fn(v, new_v)
+            if p.is_stop_grad():
+                p.start_grad()
+    _advance_step_counters(param_steps, indices, prepared)
+    return True
