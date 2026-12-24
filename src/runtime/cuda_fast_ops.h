@@ -618,7 +618,7 @@ EXTERN_LIB int64_t cuda_fast_nonzero(
 
 EXTERN_LIB int64_t cuda_fast_masked_select_flat(
     int dev_id, const void* x, const uint8_t* mask, void* out_buf,
-    int64_t n, int elem_bytes);
+    int64_t n, int elem_bytes, int64_t row_bcast_len = 0);
 
 EXTERN_LIB void cuda_fast_searchsorted(
     const void* sorted, const void* values, void* out,
@@ -639,6 +639,12 @@ EXTERN_LIB void cuda_fast_scatter(
     const void* x, const void* idx, const void* src, void* out,
     int64_t x_bytes, int64_t outer, int64_t x_dim, int64_t idx_dim, int64_t inner,
     int idx_is_i64, int is_add, int dtype_id, int dim = 0, IndexFault* fault = nullptr);
+
+EXTERN_LIB void cuda_fast_scatter_scalar(
+    const void* x, const void* idx, void* out,
+    int64_t x_bytes, int64_t outer, int64_t x_dim, int64_t idx_dim, int64_t inner,
+    int idx_is_i64, int is_add, double scalar_val, int dtype_id,
+    int dim = 0, IndexFault* fault = nullptr);
 
 EXTERN_LIB void cuda_fast_index_add(
     const void* x, const void* idx, const void* src, void* out,
@@ -682,6 +688,15 @@ EXTERN_LIB void cuda_fast_scatter_strided(
     const int64_t* src_shape, const int64_t* out_strides,
     const int64_t* idx_strides, const int64_t* src_strides,
     int64_t x_dim, int idx_is_i64, int is_add, int dtype_id,
+    int orig_dim = 0, IndexFault* fault = nullptr);
+
+EXTERN_LIB void cuda_fast_scatter_scalar_strided(
+    const void* x, const FastStridedLayout* x_layout, int x_is_contig,
+    const void* idx, void* out,
+    int64_t x_bytes, int ndim, int dim,
+    const int64_t* idx_shape, const int64_t* out_strides,
+    const int64_t* idx_strides,
+    int64_t x_dim, int idx_is_i64, int is_add, double scalar_val, int dtype_id,
     int orig_dim = 0, IndexFault* fault = nullptr);
 
 EXTERN_LIB void cuda_fast_index_add_strided(

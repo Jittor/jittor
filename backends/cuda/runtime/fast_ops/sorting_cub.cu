@@ -9,6 +9,7 @@
 
 #include <cub/cub.cuh>
 #include <thrust/iterator/counting_iterator.h>
+#include <thrust/iterator/transform_iterator.h>
 #include <type_traits>
 #include "common.cuh"
 
@@ -121,11 +122,93 @@ __global__ __launch_bounds__(BLOCK_THREADS) void k_radix_select_lastdim(
     }
 }
 
+template <int DTYPE, int LARGEST, int ITEMS_PER_LANE>
+__global__ __launch_bounds__(128) void k_warp_topk_lastdim(
+    const void* __restrict__ xp, void* __restrict__ val_out, int64_t* __restrict__ idx_out,
+    int64_t rows, int width, int k
+) {
+    constexpr int WARPS_PER_BLOCK = 4;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp_in_block = tid >> 5;
+    const int64_t warp_stride = static_cast<int64_t>(gridDim.x) * WARPS_PER_BLOCK;
+    for (int64_t row = static_cast<int64_t>(blockIdx.x) * WARPS_PER_BLOCK + warp_in_block;
+         row < rows;
+         row += warp_stride) {
+        const int64_t base = row * static_cast<int64_t>(width);
+        const int64_t obase = row * static_cast<int64_t>(k);
+        uint32_t keys[ITEMS_PER_LANE];
+        float vals[ITEMS_PER_LANE];
+        #pragma unroll
+        for (int m = 0; m < ITEMS_PER_LANE; ++m) {
+            int col = lane + (m << 5);
+            if (col < width) {
+                float v = load_elem_f32<DTYPE>(xp, base + col);
+                vals[m] = v;
+                keys[m] = float_to_radix_key<LARGEST>(v);
+            } else {
+                vals[m] = 0.0f;
+                keys[m] = 0xffffffffu;
+            }
+        }
+        for (int step = 0; step < k; ++step) {
+            uint32_t bk = 0xffffffffu;
+            int bi = 0x7fffffff;
+            #pragma unroll
+            for (int m = 0; m < ITEMS_PER_LANE; ++m) {
+                uint32_t km = keys[m];
+                int im = lane + (m << 5);
+                if (km < bk || (km == bk && im < bi)) {
+                    bk = km;
+                    bi = im;
+                }
+            }
+            #pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                uint32_t ok = __shfl_xor_sync(0xffffffffu, bk, offset);
+                int oi = __shfl_xor_sync(0xffffffffu, bi, offset);
+                if (ok < bk || (ok == bk && oi < bi)) {
+                    bk = ok;
+                    bi = oi;
+                }
+            }
+            if ((bi & 31) == lane) {
+                int win_m = bi >> 5;
+                float win_v = 0.0f;
+                #pragma unroll
+                for (int m = 0; m < ITEMS_PER_LANE; ++m) {
+                    if (m == win_m) {
+                        win_v = vals[m];
+                        keys[m] = 0xffffffffu;
+                    }
+                }
+                store_elem_f32<DTYPE>(val_out, obase + step, win_v);
+                idx_out[obase + step] = static_cast<int64_t>(bi);
+            }
+        }
+    }
+}
+
 template <int DTYPE, int LARGEST, int MODE>
 static void launch_radix_select_sized(
     const void* x, void* val_out, int64_t* idx_out,
     int64_t rows, int w, int ki
 ) {
+    if constexpr (MODE == 0) {
+        if (ki > 0 && ki <= 8 && w <= 256) {
+            int wblocks = static_cast<int>(std::min<int64_t>((rows + 3) / 4, 65535));
+            if (w <= 32) {
+                k_warp_topk_lastdim<DTYPE, LARGEST, 1><<<wblocks, 128, 0, fast_ops_stream()>>>(x, val_out, idx_out, rows, w, ki);
+            } else if (w <= 64) {
+                k_warp_topk_lastdim<DTYPE, LARGEST, 2><<<wblocks, 128, 0, fast_ops_stream()>>>(x, val_out, idx_out, rows, w, ki);
+            } else if (w <= 128) {
+                k_warp_topk_lastdim<DTYPE, LARGEST, 4><<<wblocks, 128, 0, fast_ops_stream()>>>(x, val_out, idx_out, rows, w, ki);
+            } else {
+                k_warp_topk_lastdim<DTYPE, LARGEST, 8><<<wblocks, 128, 0, fast_ops_stream()>>>(x, val_out, idx_out, rows, w, ki);
+            }
+            return;
+        }
+    }
     int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
     if (w <= 256) {
         k_radix_select_lastdim<DTYPE, LARGEST, MODE, 64, 4><<<blocks, 64, 0, fast_ops_stream()>>>(x, val_out, idx_out, rows, w, ki);
@@ -526,11 +609,57 @@ int64_t cuda_fast_nonzero(
     return nnz;
 }
 
-int64_t cuda_fast_masked_select_flat(
-    int dev_id, const void* x, const uint8_t* mask, void* out_buf,
-    int64_t n, int elem_bytes
+template <typename T>
+struct RowBcastLoad {
+    const T* base;
+    int64_t row_len;
+    uint64_t row_mask;
+    __host__ __device__ __forceinline__ T operator()(int64_t i) const {
+        int64_t col = row_mask ? static_cast<int64_t>(static_cast<uint64_t>(i) & row_mask) : (i % row_len);
+        return base[col];
+    }
+};
+
+template <typename T>
+static int64_t cub_masked_select_row_bcast_typed(
+    int dev_id, const T* x, const uint8_t* mask, T* out_buf, int64_t n, int64_t row_len
 ) {
     if (n <= 0) return 0;
+    if (n > 2147483647LL || dev_id < 0 || dev_id >= 16 || row_len <= 0) return -1;
+    std::lock_guard<std::mutex> lk(scratch_mutex());
+    cudaStream_t stream = fast_ops_stream(dev_id);
+    ScratchStreamGuard scratch_guard(dev_id, stream);
+    auto& sc = device_scratch(dev_id);
+    if (!sc.ensure_counts()) return -1;
+    int ni = static_cast<int>(n);
+    uint64_t rmask = ((row_len & (row_len - 1)) == 0) ? static_cast<uint64_t>(row_len - 1) : 0ull;
+    auto it = thrust::make_transform_iterator(
+        thrust::counting_iterator<int64_t>(0),
+        RowBcastLoad<T>{x, row_len, rmask});
+    size_t temp_bytes = 0;
+    checkCudaErrors(cub::DeviceSelect::Flagged(
+        nullptr, temp_bytes, it, mask, out_buf, sc.d_count, ni, stream));
+    void* d_temp = sc.ensure_buf(temp_bytes > 0 ? temp_bytes : 256);
+    if (!d_temp) return -1;
+    checkCudaErrors(cub::DeviceSelect::Flagged(
+        d_temp, temp_bytes, it, mask, out_buf, sc.d_count, ni, stream));
+    checkCudaErrors(cudaMemcpyAsync(sc.h_count, sc.d_count, sizeof(int), cudaMemcpyDeviceToHost, stream));
+    checkCudaErrors(cudaStreamSynchronize(stream));
+    return static_cast<int64_t>(*sc.h_count);
+}
+
+int64_t cuda_fast_masked_select_flat(
+    int dev_id, const void* x, const uint8_t* mask, void* out_buf,
+    int64_t n, int elem_bytes, int64_t row_bcast_len
+) {
+    if (n <= 0) return 0;
+    if (row_bcast_len > 0) {
+        if (elem_bytes == 4) return cub_masked_select_row_bcast_typed<uint32_t>(dev_id, static_cast<const uint32_t*>(x), mask, static_cast<uint32_t*>(out_buf), n, row_bcast_len);
+        if (elem_bytes == 2) return cub_masked_select_row_bcast_typed<uint16_t>(dev_id, static_cast<const uint16_t*>(x), mask, static_cast<uint16_t*>(out_buf), n, row_bcast_len);
+        if (elem_bytes == 8) return cub_masked_select_row_bcast_typed<uint64_t>(dev_id, static_cast<const uint64_t*>(x), mask, static_cast<uint64_t*>(out_buf), n, row_bcast_len);
+        if (elem_bytes == 1) return cub_masked_select_row_bcast_typed<uint8_t>(dev_id, static_cast<const uint8_t*>(x), mask, static_cast<uint8_t*>(out_buf), n, row_bcast_len);
+        return -1;
+    }
     if (elem_bytes == 4) return cub_masked_select_typed<uint32_t>(dev_id, static_cast<const uint32_t*>(x), mask, static_cast<uint32_t*>(out_buf), n);
     if (elem_bytes == 2) return cub_masked_select_typed<uint16_t>(dev_id, static_cast<const uint16_t*>(x), mask, static_cast<uint16_t*>(out_buf), n);
     if (elem_bytes == 8) return cub_masked_select_typed<uint64_t>(dev_id, static_cast<const uint64_t*>(x), mask, static_cast<uint64_t*>(out_buf), n);

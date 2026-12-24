@@ -613,20 +613,36 @@ PyObject* cuda_dispatch_gather(PyObject* const* args, Py_ssize_t nargs) {
 }
 
 PyObject* cuda_dispatch_scatter(PyObject* const* args, Py_ssize_t nargs) {
-    if (nargs < 4 || nargs > 7) return nullptr;
+    if (nargs < 4 || nargs > 8) return nullptr;
     VarHolder* x = check_cuda_vh(args[0], kDtypeBasic6);
     VarHolder* idx = check_cuda_vh(args[1], kDtypeInt32_64);
-    VarHolder* src = check_cuda_vh(args[2], kDtypeBasic6);
-    if (!x || !idx || !src || x->var->dtype() != src->var->dtype()
-            || !same_cuda_device(x->var, idx->var) || !same_cuda_device(x->var, src->var))
+    if (!x || !idx || !same_cuda_device(x->var, idx->var))
         return nullptr;
     int dim = 0, mode = 0;
     double alpha = 1.0;
     bool zero_base = false;
+    bool in_place = false;
     if (!parse_int(args[3], dim)) return nullptr;
     if (nargs >= 5 && !parse_double(args[4], alpha)) return nullptr;
     if (nargs >= 6 && !parse_int(args[5], mode)) return nullptr;
     if (nargs >= 7 && !parse_bool(args[6], zero_base)) return nullptr;
+    if (nargs >= 8 && !parse_bool(args[7], in_place)) return nullptr;
+    if (args[2] == Py_None && (mode == 3 || mode == 4)) {
+        if (mode == 4 && (backend_dtype_bit(x->var->dtype()) & (kDtypeFloat3 | kDtypeInt32)) == 0)
+            return nullptr;
+        int ndim = static_cast<int>(x->var->shape.size());
+        if (ndim < 1) return nullptr;
+        int d = dim < 0 ? dim + ndim : dim;
+        if (d < 0 || d >= ndim) return nullptr;
+        if (static_cast<int>(idx->var->shape.size()) != ndim) return nullptr;
+        for (int a = 0; a < ndim; ++a)
+            if (a != d && idx->var->shape[a] != x->var->shape[a]) return nullptr;
+        static auto ctor_sc = op_constructor<VarPtr, Var*, Var*, int, double, int, bool>("fast_scatter");
+        return wrap_one(ctor_sc(x->grad_input(), idx->grad_input(), dim, alpha, mode, zero_base));
+    }
+    VarHolder* src = check_cuda_vh(args[2], kDtypeBasic6);
+    if (!src || x->var->dtype() != src->var->dtype() || !same_cuda_device(x->var, src->var))
+        return nullptr;
     if (mode != 0 && (backend_dtype_bit(x->var->dtype()) & (kDtypeFloat3 | kDtypeInt32)) == 0)
         return nullptr;
     {
@@ -648,6 +664,11 @@ PyObject* cuda_dispatch_scatter(PyObject* const* args, Py_ssize_t nargs) {
         } else {
             return nullptr;
         }
+    }
+    if (in_place) {
+        static auto ctor_ip = op_constructor<VarPtr, Var*, Var*, Var*, int, double, int, bool, bool>("fast_scatter");
+        return wrap_one(ctor_ip(x->grad_input(), idx->grad_input(), src->grad_input(),
+                                dim, alpha, mode, zero_base, true));
     }
     static auto ctor = op_constructor<VarPtr, Var*, Var*, Var*, int, double, int, bool>("fast_scatter");
     return wrap_one(ctor(x->grad_input(), idx->grad_input(), src->grad_input(),

@@ -300,14 +300,23 @@ Example::
     # Clone first: the write below goes through setitem, which mutates its
     # target. Without the clone `y = x.scatter(...)` silently rewrote x -- the
     # opposite of torch, and the reason scatter_add had to clone by hand.
-    if reduce in ("void", "add") and isinstance(x, Var) and isinstance(index, Var) and isinstance(src, Var):
-        d = _indexing_dim("scatter", x, dim)
-        _indexing_index("scatter", x, d, index, bounded=True)
-        if (x.dtype == src.dtype and tuple(index.shape) == tuple(src.shape)
-                and all(index.shape[a] == x.shape[a] for a in range(x.ndim) if a != d)):
-            res = _BACKEND_SCATTER(x, index, src, d, 1.0, 1 if reduce == "add" else 0, False)
-            if res is not None:
-                return res
+    if reduce in ("void", "add") and isinstance(x, Var) and isinstance(index, Var):
+        if isinstance(src, Var):
+            d = _indexing_dim("scatter", x, dim)
+            _indexing_index("scatter", x, d, index, bounded=True)
+            if (x.dtype == src.dtype and tuple(index.shape) == tuple(src.shape)
+                    and all(index.shape[a] == x.shape[a] for a in range(x.ndim) if a != d)):
+                res = _BACKEND_SCATTER(x, index, src, d, 1.0, 1 if reduce == "add" else 0, False)
+                if res is not None:
+                    return res
+        elif type(src) in (int, float, bool):
+            if not (type(src) is int and abs(src) > (1 << 53) and str(x.dtype) in ("int64", "torch.int64")):
+                d = _indexing_dim("scatter", x, dim)
+                _indexing_index("scatter", x, d, index, bounded=True)
+                if all(index.shape[a] == x.shape[a] for a in range(x.ndim) if a != d):
+                    res = _BACKEND_SCATTER(x, index, None, d, float(src), 4 if reduce == "add" else 3, False)
+                    if res is not None:
+                        return res
     return _scatter_into(x.clone(), dim, index, src, reduce)
 
 
@@ -328,24 +337,32 @@ def scatter_(x, dim, index, src=None, reduce='void', *, value=None):
         result = _core._rocm_eager_scatter_inplace(x, dim, index, src, reduce == 'add')
         if result is not None:
             return result
-    if reduce in ("void", "add") and isinstance(x, Var) and isinstance(index, Var) and isinstance(src, Var):
-        import jittor as jt
-        d = _indexing_dim("scatter", x, dim)
-        _indexing_index("scatter", x, d, index, bounded=True)
-        if (x.dtype == src.dtype and tuple(index.shape) == tuple(src.shape)
-                and all(index.shape[a] == x.shape[a] for a in range(x.ndim) if a != d)):
+    if reduce in ("void", "add") and isinstance(x, Var) and isinstance(index, Var):
+        if isinstance(src, Var):
             import jittor as jt
-            _xd = x.__dict__
-            if ((jt.flags.no_grad or (not x.requires_grad and not src.requires_grad))
-                    and (not _xd or (len(_xd) == 1 and "_jittor_torch_ext_mutable" in _xd))):
-                eager = getattr(_core, "_cuda_eager_scatter_inplace", None)
-                if eager is not None:
-                    res = eager(x, d, index, src, reduce == "add")
+            d = _indexing_dim("scatter", x, dim)
+            _indexing_index("scatter", x, d, index, bounded=True)
+            if (x.dtype == src.dtype and tuple(index.shape) == tuple(src.shape)
+                    and all(index.shape[a] == x.shape[a] for a in range(x.ndim) if a != d)):
+                _xd = x.__dict__
+                if ((jt.flags.no_grad or (not x.requires_grad and not src.requires_grad))
+                        and (not _xd or (len(_xd) == 1 and "_jittor_torch_ext_mutable" in _xd))):
+                    eager = getattr(_core, "_cuda_eager_scatter_inplace", None)
+                    if eager is not None:
+                        res = eager(x, d, index, src, reduce == "add")
+                        if res is not None:
+                            return res
+                res = _BACKEND_SCATTER(x, index, src, d, 1.0, 1 if reduce == "add" else 0, False, True)
+                if res is not None:
+                    return x.assign(res)
+        elif type(src) in (int, float, bool):
+            if not (type(src) is int and abs(src) > (1 << 53) and str(x.dtype) in ("int64", "torch.int64")):
+                d = _indexing_dim("scatter", x, dim)
+                _indexing_index("scatter", x, d, index, bounded=True)
+                if all(index.shape[a] == x.shape[a] for a in range(x.ndim) if a != d):
+                    res = _BACKEND_SCATTER(x, index, None, d, float(src), 4 if reduce == "add" else 3, False)
                     if res is not None:
-                        return res
-            res = _BACKEND_SCATTER(x, index, src, d, 1.0, 1 if reduce == "add" else 0, False)
-            if res is not None:
-                return x.assign(res)
+                        return x.assign(res)
     return x.assign(_scatter_into(x, dim, index, src, reduce))
 
 

@@ -53,23 +53,24 @@ static bool build_scatter_coalesced(
         full_out_st[static_cast<size_t>(i)] =
             full_out_st[static_cast<size_t>(i + 1)] * out_shape_v[i + 1];
     }
+    const Var* shape_v = (src != nullptr) ? src : idx;
     auto emit_range = [&](int beg, int end) -> bool {
         int seg_start = c_ndim;
         for (int i = beg; i < end; ++i) {
-            int64_t sz = src->shape[i];
+            int64_t sz = shape_v->shape[i];
             if (sz == 1) continue;
-            int64_t ss = src->storage_stride(i);
+            int64_t ss = (src != nullptr) ? src->storage_stride(i) : 0;
             int64_t is = (mode != 2) ? idx->storage_stride(i) : 0;
             int64_t os = full_out_st[static_cast<size_t>(i)];
             if (ss < 0 || is < 0) return false;
             if (c_ndim > seg_start) {
                 int prev = c_ndim - 1;
-                bool s_merge = (src_strides[prev] == ss * sz);
+                bool s_merge = (src == nullptr) || (src_strides[prev] == ss * sz);
                 bool i_merge = (mode == 2) || (idx_strides[prev] == is * sz);
                 if (s_merge && i_merge) {
                     src_shape[prev] *= sz;
                     out_strides[prev] = os;
-                    src_strides[prev] = ss;
+                    if (src != nullptr) src_strides[prev] = ss;
                     if (mode != 2) idx_strides[prev] = is;
                     continue;
                 }
@@ -85,11 +86,11 @@ static bool build_scatter_coalesced(
     };
     if (!emit_range(0, dim)) return false;
     if (c_ndim >= kFastOpMaxDims) return false;
-    int64_t src_ds = (src->shape[dim] <= 1) ? 0 : src->storage_stride(dim);
+    int64_t src_ds = (src != nullptr) ? ((src->shape[dim] <= 1) ? 0 : src->storage_stride(dim)) : 0;
     int64_t idx_ds = (mode != 2) ? ((idx->shape[dim] <= 1) ? 0 : idx->storage_stride(dim)) : 0;
     if (src_ds < 0 || idx_ds < 0) return false;
     c_dim = c_ndim;
-    src_shape[c_ndim] = src->shape[dim];
+    src_shape[c_ndim] = shape_v->shape[dim];
     out_strides[c_ndim] = full_out_st[static_cast<size_t>(dim)];
     idx_strides[c_ndim] = idx_ds;
     src_strides[c_ndim] = src_ds;
@@ -99,7 +100,10 @@ static bool build_scatter_coalesced(
 }
 
 FastScatterOp::FastScatterOp(Var* x, Var* idx, Var* src, int d, double alpha, int mode, bool zero_base)
-    : x(x), idx(idx), src(src), out(nullptr), out_shape(x->shape), dim(d), alpha(alpha), mode(mode), zero_base(zero_base) {
+    : FastScatterOp(x, idx, src, d, alpha, mode, zero_base, false) {}
+
+FastScatterOp::FastScatterOp(Var* x, Var* idx, Var* src, int d, double alpha, int mode, bool zero_base, bool in_place_req)
+    : x(x), idx(idx), src(src), out(nullptr), out_shape(x->shape), dim(d), alpha(alpha), mode(mode), zero_base(zero_base), in_place(false), ordered(false) {
     USER_CHECK(accelerator_backend_id() == BackendId::Cuda) << "fast_scatter requires CUDA";
     USER_CHECK(mode >= 0 && mode <= 2) << "fast_scatter invalid mode";
     USER_CHECK(x->dtype() == src->dtype()) << "fast_scatter dtype mismatch";
@@ -151,6 +155,17 @@ FastScatterOp::FastScatterOp(Var* x, Var* idx, Var* src, int d, double alpha, in
             static auto ctor = op_constructor<VarPtr, Var*, Var*, Var*, int, double, int, bool>("fast_scatter");
             forward(ctor(xc.ptr, ic.ptr, sc.ptr, dim, alpha, mode, false));
             return;
+        }
+    }
+    if (in_place_req && !zero_base && (mode == 0 || mode == 1)) {
+        bool x_grad_off = runtime_flag_no_grad()
+            || x->is_stop_grad() || x->flag(VarFlags::_requires_grad_disabled);
+        if (x_grad_off && x->is_finished() && x->is_contiguous()
+                && x->storage_offset_bytes == 0
+                && !x->shares_allocation_with(src)
+                && !x->shares_allocation_with(idx)
+                && saved_storage_readers(vector<Var*>{x}).empty()) {
+            in_place = true;
         }
     }
     set_flag(OpFlags::_cuda, 1);
@@ -219,12 +234,67 @@ FastScatterOp::FastScatterOp(Var* idx, Var* src, NanoVector shape, int d, double
     }
 }
 
+FastScatterOp::FastScatterOp(Var* x, Var* idx, int d, double alpha, int mode, bool zero_base)
+    : x(x), idx(idx), src(nullptr), out(nullptr), out_shape(x->shape), dim(d), alpha(alpha), mode(mode), zero_base(zero_base) {
+    USER_CHECK(accelerator_backend_id() == BackendId::Cuda) << "fast_scatter requires CUDA";
+    USER_CHECK(mode == 3 || mode == 4) << "fast_scatter scalar invalid mode";
+    USER_CHECK(idx->dtype() == ns_int32 || idx->dtype() == ns_int64) << "fast_scatter requires int32/int64 idx";
+    int dt = fast_scatter_dtype_id(x->dtype());
+    USER_CHECK(dt >= 0) << "fast_scatter unsupported dtype";
+    if (mode == 4) {
+        USER_CHECK(dt <= 3) << "fast_scatter_add requires f32/f16/bf16/i32";
+    }
+    int ndim = static_cast<int>(out_shape.size());
+    USER_CHECK(ndim >= 1) << "fast_scatter requires rank >= 1";
+    if (dim < 0) dim += ndim;
+    USER_CHECK(dim >= 0 && dim < ndim) << "fast_scatter dim out of range";
+    USER_CHECK(static_cast<int>(idx->shape.size()) == ndim) << "fast_scatter idx rank mismatch";
+    for (int a = 0; a < ndim; ++a) {
+        if (a != dim) {
+            USER_CHECK(idx->shape[a] == out_shape[a]) << "fast_scatter non-dim shape mismatch";
+        }
+    }
+    if ((!zero_base && !x->is_contiguous()) || !idx->is_contiguous()) {
+        FastStridedLayout xl{};
+        bool x_ok = zero_base || x->is_contiguous() || build_flat_strided_layout(x, xl);
+        int c_ndim = 0, c_dim = 0;
+        int64_t ssh[kFastOpMaxDims], ost[kFastOpMaxDims], ist[kFastOpMaxDims], sst[kFastOpMaxDims];
+        int64_t i1d = 0;
+        bool i_ok = idx->is_contiguous()
+            || build_scatter_coalesced(out_shape, idx, nullptr, dim, mode, c_ndim, c_dim, ssh, ost, ist, sst, i1d);
+        if (!x_ok || !i_ok) {
+            VarPtr xc = x_ok ? VarPtr(x) : contiguous_storage(x);
+            VarPtr ic = i_ok ? VarPtr(idx) : contiguous_storage(idx);
+            static auto ctor_sc = op_constructor<VarPtr, Var*, Var*, int, double, int, bool>("fast_scatter");
+            forward(ctor_sc(xc.ptr, ic.ptr, dim, alpha, mode, zero_base));
+            return;
+        }
+    }
+    set_flag(OpFlags::_cuda, 1);
+    set_flag(OpFlags::_cpu, 0);
+    set_flag(OpFlags::_manual_set_vnbb);
+    out = create_output(nullptr, x->dtype());
+    bool grad_off = runtime_flag_no_grad()
+        || x->is_stop_grad() || x->flag(VarFlags::_requires_grad_disabled);
+    if (!grad_off) {
+        idx->set_flag(VarFlags::_needed_by_backward);
+    }
+}
+
 void FastScatterOp::infer_shape() {
     if (idx->num > 0) {
         USER_INDEX_CHECK(out_shape[dim] > 0)
             << "index is out of bounds for dimension" << dim << "with size 0";
     }
     out->set_shape(out_shape);
+    if (in_place) {
+        out->storage_strides = x->storage_strides;
+        out->share_with(x);
+        if (!ordered) {
+            ordered = true;
+            order_after_readers(this, {x});
+        }
+    }
 }
 
 void FastScatterOp::run() {
@@ -237,10 +307,39 @@ void FastScatterOp::run() {
     int64_t x_bytes = out->size;
     int64_t idx_extent = (mode == 2) ? idx->shape[0] : idx->shape[dim];
     if (!out->num && !(outer > 0 && inner > 0 && idx_extent > 0)) return;
+    if (in_place) {
+        x->note_storage_mutation();
+        if (x->autograd_alias) ++*x->autograd_alias->version;
+    }
     int idx_is_i64 = (idx->dtype() == ns_int64) ? 1 : 0;
-    int dt = fast_scatter_dtype_id(src->dtype());
+    int dt = fast_scatter_dtype_id(out->dtype());
     const void* base_ptr = zero_base ? nullptr : x->mem_ptr;
     const bool x_c = zero_base || x->is_contiguous();
+    if (mode == 3 || mode == 4) {
+        if (x_c && idx->is_contiguous()) {
+            cuda_fast_scatter_scalar(
+                base_ptr, idx->mem_ptr, out->mem_ptr,
+                x_bytes, outer, x_dim, idx->shape[dim], inner, idx_is_i64,
+                mode == 4 ? 1 : 0, alpha, dt, dim, device_index_fault());
+            return;
+        }
+        FastStridedLayout xl{};
+        const FastStridedLayout* xl_ptr = nullptr;
+        if (!x_c) {
+            CHECK(build_flat_strided_layout(x, xl));
+            xl_ptr = &xl;
+        }
+        int c_ndim = 0, c_dim = 0;
+        int64_t ssh[kFastOpMaxDims], ost[kFastOpMaxDims], ist[kFastOpMaxDims], sst[kFastOpMaxDims];
+        int64_t i1d = 0;
+        CHECK(build_scatter_coalesced(out_shape, idx, nullptr, dim, mode, c_ndim, c_dim, ssh, ost, ist, sst, i1d));
+        cuda_fast_scatter_scalar_strided(
+            base_ptr, xl_ptr, x_c ? 1 : 0,
+            idx->mem_ptr, out->mem_ptr,
+            x_bytes, c_ndim, c_dim, ssh, ost, ist,
+            x_dim, idx_is_i64, mode == 4 ? 1 : 0, alpha, dt, dim, device_index_fault());
+        return;
+    }
     if (x_c && idx->is_contiguous() && src->is_contiguous()) {
         if (mode == 2) {
             cuda_fast_index_add(
@@ -265,6 +364,23 @@ void FastScatterOp::run() {
     int64_t ssh[kFastOpMaxDims], ost[kFastOpMaxDims], ist[kFastOpMaxDims], sst[kFastOpMaxDims];
     int64_t i1d = 0;
     CHECK(build_scatter_coalesced(out_shape, idx, src, dim, mode, c_ndim, c_dim, ssh, ost, ist, sst, i1d));
+    if (mode == 1 && x_c && src->is_contiguous() && idx->storage_offset_bytes == 0
+            && (idx->shape[dim] <= 1 || ist[c_dim] == 1)) {
+        bool idx_1d_along_dim = true;
+        for (int a = 0; a < c_ndim; ++a) {
+            if (a != c_dim && ist[a] != 0) {
+                idx_1d_along_dim = false;
+                break;
+            }
+        }
+        if (idx_1d_along_dim) {
+            cuda_fast_index_add(
+                base_ptr, idx->mem_ptr, src->mem_ptr, out->mem_ptr,
+                x_bytes, outer, x_dim, idx->shape[dim], inner, idx_is_i64, 1.0, dt,
+                dim, device_index_fault());
+            return;
+        }
+    }
     if (mode == 2) {
         cuda_fast_index_add_strided(
             base_ptr, xl_ptr, x_c ? 1 : 0,
@@ -284,28 +400,35 @@ void FastScatterOp::run() {
 }
 
 VarPtr FastScatterOp::grad(Var* out_v, Var* dout, Var* v, int v_index) {
-    (void)out_v;
     (void)v;
-    const int idx_pos = zero_base ? 0 : 1;
+    const bool is_scalar_mode = (mode == 3 || mode == 4);
+    const int idx_pos = (zero_base && !is_scalar_mode) ? 0 : 1;
     const int src_pos = zero_base ? 1 : 2;
     if (v_index == idx_pos) return nullptr;
     static auto make_unary = op_constructor<VarPtr, Var*, NanoString>("unary");
     static auto make_number = op_constructor<VarPtr, float, Var*>("number");
     static auto make_binary = op_constructor<VarPtr, Var*, Var*, NanoString>("binary");
     static auto make_gather = op_constructor<VarPtr, Var*, Var*, int, int>("fast_gather");
-    static auto make_scatter = op_constructor<VarPtr, Var*, Var*, Var*, int, double, int, bool>("fast_scatter");
+    static auto make_scatter_scalar = op_constructor<VarPtr, Var*, Var*, int, double, int, bool>("fast_scatter");
 
+    NanoString target_dt = out_v ? out_v->dtype() : (src ? src->dtype() : x->dtype());
     VarPtr df_h;
     Var* df = dout;
-    if (dout->dtype() != src->dtype()) {
-        df_h = make_unary(dout, src->dtype());
+    if (dout->dtype() != target_dt) {
+        df_h = make_unary(dout, target_dt);
         df = df_h.ptr;
+    }
+    if (is_scalar_mode) {
+        if (v_index != 0 || zero_base) return nullptr;
+        if (mode == 3) {
+            return make_scatter_scalar(df, idx, dim, 0.0, 3, false);
+        }
+        return VarPtr(df);
     }
     if (!zero_base && v_index == 0) {
         if (mode == 0) {
             // scatter assign: zero out positions overwritten by idx
-            VarPtr zeros_src = make_number(0.0f, src);
-            return make_scatter(df, idx, zeros_src.ptr, dim, 1.0, 0, false);
+            return make_scatter_scalar(df, idx, dim, 0.0, 3, false);
         }
         return VarPtr(df);
     }
