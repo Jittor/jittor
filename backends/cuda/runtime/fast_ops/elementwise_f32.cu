@@ -200,51 +200,89 @@ __global__ void k_var_std_warp_f32(
     }
 }
 
+__device__ __forceinline__ float warp_sum_f32(float v) {
+    #pragma unroll
+    for (int d = 16; d > 0; d >>= 1) v += __shfl_down_sync(0xffffffffu, v, d);
+    return v;
+}
+
+// Only thread 0 owns the result. Synchronize before reusing partials.
+__device__ __forceinline__ float block_sum_256_f32(float v, float* partials) {
+    const int lane = threadIdx.x & 31;
+    const int wid = threadIdx.x >> 5;
+    v = warp_sum_f32(v);
+    if (lane == 0) partials[wid] = v;
+    __syncthreads();
+    if (wid == 0) {
+        v = lane < 8 ? partials[lane] : 0.0f;
+        #pragma unroll
+        for (int d = 4; d > 0; d >>= 1) v += __shfl_down_sync(0xffffffffu, v, d);
+    }
+    return v;
+}
+
+__device__ __forceinline__ float sum4_f32(float4 v) {
+    return (v.x + v.y) + (v.z + v.w);
+}
+
+__device__ __forceinline__ float squared_deviations_f32(float4 v, float mean) {
+    float x = v.x - mean, y = v.y - mean, z = v.z - mean, w = v.w - mean;
+    return (x * x + y * y) + (z * z + w * w);
+}
+
+template <bool Vec4, bool Cache>
 __global__ void k_var_std_block_f32(
     const float* __restrict__ xp, float* __restrict__ out,
     int64_t rows, int64_t width, float correction, int take_sqrt
 ) {
-    __shared__ float s[8];
+    __shared__ float partials[8], mean;
     const int tid = threadIdx.x;
-    const int lane = tid & 31;
-    const int wid = tid >> 5;
+    const int64_t w4 = width >> 2;
     for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
         const float* r = xp + row * width;
+        const float4* r4 = reinterpret_cast<const float4*>(r);
+        // Fixed, unrolled indices keep up to 4096 elements in registers.
+        float4 values[4];
         float sum = 0.0f;
-        for (int64_t c = tid; c < width; c += 256) sum += r[c];
-        #pragma unroll
-        for (int d = 16; d > 0; d >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, d);
-        if (lane == 0) s[wid] = sum;
-        __syncthreads();
-        if (wid == 0) {
-            float v = (lane < 8) ? s[lane] : 0.0f;
+        if (Cache) {
             #pragma unroll
-            for (int d = 4; d > 0; d >>= 1) v += __shfl_down_sync(0xffffffffu, v, d);
-            if (lane == 0) s[0] = v / (float)width;
+            for (int i = 0; i < 4; ++i) {
+                int c = tid + i * 256;
+                if (c < w4) {
+                    values[i] = r4[c];
+                    sum += sum4_f32(values[i]);
+                }
+            }
+        } else if (Vec4) {
+            for (int64_t c = tid; c < w4; c += 256) sum += sum4_f32(r4[c]);
+        } else {
+            for (int64_t c = tid; c < width; c += 256) sum += r[c];
         }
+        sum = block_sum_256_f32(sum, partials);
+        if (tid == 0) mean = sum / (float)width;
         __syncthreads();
-        float mean = s[0];
         float sq = 0.0f;
-        for (int64_t c = tid; c < width; c += 256) {
-            float d = r[c] - mean;
-            sq += d * d;
-        }
-        #pragma unroll
-        for (int d = 16; d > 0; d >>= 1) sq += __shfl_down_sync(0xffffffffu, sq, d);
-        if (lane == 0) s[wid] = sq;
-        __syncthreads();
-        if (wid == 0) {
-            float v = (lane < 8) ? s[lane] : 0.0f;
+        if (Cache) {
             #pragma unroll
-            for (int d = 4; d > 0; d >>= 1) v += __shfl_down_sync(0xffffffffu, v, d);
-            if (lane == 0) {
-                float denom = (float)width - correction;
-                float res = denom > 0.0f ? (v / denom) : 0.0f;
-                if (res < 0.0f) res = 0.0f;
-                out[row] = take_sqrt ? ::sqrtf(res) : res;
+            for (int i = 0; i < 4; ++i) {
+                if (tid + i * 256 < w4) sq += squared_deviations_f32(values[i], mean);
+            }
+        } else if (Vec4) {
+            for (int64_t c = tid; c < w4; c += 256) sq += squared_deviations_f32(r4[c], mean);
+        } else {
+            for (int64_t c = tid; c < width; c += 256) {
+                float d = r[c] - mean;
+                sq += d * d;
             }
         }
-        __syncthreads();
+        sq = block_sum_256_f32(sq, partials);
+        if (tid == 0) {
+            float denom = (float)width - correction;
+            float res = denom > 0.0f ? (sq / denom) : 0.0f;
+            if (res < 0.0f) res = 0.0f;
+            out[row] = take_sqrt ? ::sqrtf(res) : res;
+        }
+        if (row + gridDim.x < rows) __syncthreads();
     }
 }
 
@@ -642,6 +680,64 @@ __global__ void k_sum_finalize_f32(
 // =========================================================================
 // Fast Pooling, Grid Sample, Bilinear Resize, Affine Grid, Triu/Tril, Trace
 // =========================================================================
+// A warp handles one short plane, a full block handles larger planes or
+// small batches. The scalar loop also handles odd strides and offset views.
+template <int Threads>
+__global__ void k_global_aap2d_f32(
+    const float* __restrict__ xp, float* __restrict__ yp, int64_t planes, int64_t hw
+) {
+    constexpr int groups = 256 / Threads;
+    const int tid = threadIdx.x % Threads;
+    const int64_t step = (int64_t)gridDim.x * groups;
+    const bool vec4 = (hw & 3) == 0 && is_aligned16(xp);
+    __shared__ float partials[8];
+    for (int64_t p = (int64_t)blockIdx.x * groups + threadIdx.x / Threads;
+         p < planes; p += step) {
+        const float* r = xp + p * hw;
+        float sum = 0.0f;
+        if (vec4) {
+            const float4* r4 = reinterpret_cast<const float4*>(r);
+            #pragma unroll 4
+            for (int64_t i = tid; i < (hw >> 2); i += Threads) sum += sum4_f32(r4[i]);
+        } else {
+            #pragma unroll 4
+            for (int64_t i = tid; i < hw; i += Threads) sum += r[i];
+        }
+        if (Threads == 32) {
+            sum = warp_sum_f32(sum);
+        } else {
+            sum = block_sum_256_f32(sum, partials);
+            if (p + step < planes) __syncthreads();
+        }
+        if (tid == 0) yp[p] = sum / (float)hw;
+    }
+}
+
+template <bool Packed>
+__global__ void k_avgpool2x2_f32(
+    const float* __restrict__ xp, float* __restrict__ yp,
+    int64_t total, int64_t h, int64_t w, int64_t oh, int64_t ow
+) {
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+         i < total; i += (int64_t)gridDim.x * blockDim.x) {
+        int64_t row = i / ow;
+        int64_t col = i - row * ow;
+        // Full-height windows can flatten the plane and row dimensions.
+        int64_t skipped = h == 2 * oh ? 0 : (row / oh) * (h - 2 * oh);
+        const float* top = xp + (row * 2 + skipped) * w + col * 2;
+        float2 a, b;
+        if (Packed) {
+            a = *reinterpret_cast<const float2*>(top);
+            b = *reinterpret_cast<const float2*>(top + w);
+        } else {
+            a = make_float2(top[0], top[1]);
+            b = make_float2(top[w], top[w + 1]);
+        }
+        // Preserve the generic row-major addition order, including signed zero.
+        yp[i] = (0.0f + a.x + a.y + b.x + b.y) * 0.25f;
+    }
+}
+
 __global__ void k_aap2d_f32(
     const float* __restrict__ xp, float* __restrict__ yp,
     int64_t N, int64_t C, int64_t H, int64_t W, int64_t oH, int64_t oW
@@ -1543,7 +1639,16 @@ void cuda_fast_var_std_lastdim_f32(
         k_var_std_warp_f32<<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width, correction, take_sqrt);
     } else {
         int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
-        k_var_std_block_f32<<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width, correction, take_sqrt);
+        if ((width & 3) != 0 || !is_aligned16(x)) {
+            k_var_std_block_f32<false, false><<<blocks, 256, 0, fast_ops_stream()>>>(
+                x, out, rows, width, correction, take_sqrt);
+        } else if (width <= 4096) {
+            k_var_std_block_f32<true, true><<<blocks, 256, 0, fast_ops_stream()>>>(
+                x, out, rows, width, correction, take_sqrt);
+        } else {
+            k_var_std_block_f32<true, false><<<blocks, 256, 0, fast_ops_stream()>>>(
+                x, out, rows, width, correction, take_sqrt);
+        }
     }
     checkCudaErrors(cudaGetLastError());
 }
@@ -1660,7 +1765,17 @@ void cuda_fast_adaptive_avg_pool2d_f32(
 ) {
     int64_t total = N * C * oH * oW;
     if (total <= 0) return;
-    k_aap2d_f32<<<grid_blocks(total), 256, 0, fast_ops_stream()>>>(x, y, N, C, H, W, oH, oW);
+    if (oH == 1 && oW == 1 && H * W >= 32) {
+        if (H * W < 4096 && total >= 128) {
+            k_global_aap2d_f32<32><<<grid_blocks(total, 8), 256, 0, fast_ops_stream()>>>(
+                x, y, total, H * W);
+        } else {
+            k_global_aap2d_f32<256><<<grid_blocks(total, 1), 256, 0, fast_ops_stream()>>>(
+                x, y, total, H * W);
+        }
+    } else {
+        k_aap2d_f32<<<grid_blocks(total), 256, 0, fast_ops_stream()>>>(x, y, N, C, H, W, oH, oW);
+    }
     checkCudaErrors(cudaGetLastError());
 }
 
@@ -1672,8 +1787,19 @@ void cuda_fast_avg_pool2d_f32(
 ) {
     int64_t total = N * C * oH * oW;
     if (total <= 0) return;
-    k_avgpool2d_f32<<<grid_blocks(total), 256, 0, fast_ops_stream()>>>(
-        x, y, N, C, H, W, oH, oW, kH, kW, sH, sW, pH, pW, count_pad);
+    if (kH == 2 && kW == 2 && sH == 2 && sW == 2 && pH == 0 && pW == 0 &&
+        oH <= H / 2 && oW <= W / 2) {
+        if ((W & 1) == 0 && (reinterpret_cast<uintptr_t>(x) & 7u) == 0) {
+            k_avgpool2x2_f32<true><<<grid_blocks(total), 256, 0, fast_ops_stream()>>>(
+                x, y, total, H, W, oH, oW);
+        } else {
+            k_avgpool2x2_f32<false><<<grid_blocks(total), 256, 0, fast_ops_stream()>>>(
+                x, y, total, H, W, oH, oW);
+        }
+    } else {
+        k_avgpool2d_f32<<<grid_blocks(total), 256, 0, fast_ops_stream()>>>(
+            x, y, N, C, H, W, oH, oW, kH, kW, sH, sW, pH, pW, count_pad);
+    }
     checkCudaErrors(cudaGetLastError());
 }
 
