@@ -27,10 +27,13 @@ import numpy as np
 from ..types import (
     _device_is_cpu, _device_is_cuda, _dtype_to_str,
     _make_cpu_resident, _make_cuda_resident, active_device_context,
-    device as _Device, in_meta_device_context,
+    device as _Device, dtype as _Dtype, in_meta_device_context,
 )
 from ..nested import _TorchSize, _torch_register_leaf
-from ..tensor_layout import CHANNELS_LAST_3D, empty_channels_last_3d
+from ..tensor_layout import (
+    CHANNELS_LAST_3D, _is_contiguous_for_order, channels_last_3d_strides,
+    channels_last_strides, empty_channels_last_3d,
+)
 from ..fidelity import Fidelity, register_fidelity
 from ...diagnostics import EXPECTED, swallowed
 from ...transaction import set_flag
@@ -98,6 +101,8 @@ def _native_accepts_dtype(original):
 
 _STOCK_FACTORY_SPECS = {
     "arange": (_native_random.arange, _native_accepts_dtype(_native_random.arange)),
+    "ones": (_native_creation.ones, _native_accepts_dtype(_native_creation.ones)),
+    "full": (_native_creation.full, _native_accepts_dtype(_native_creation.full)),
     "empty": (_native_creation.empty, _native_accepts_dtype(_native_creation.empty)),
     "zeros": (_native_creation.zeros, _native_accepts_dtype(_native_creation.zeros)),
     "zeros_like": (_native_creation.zeros_like, _native_accepts_dtype(_native_creation.zeros_like)),
@@ -124,9 +129,153 @@ def _is_stock_constructor_partial(name, implementation):
     )
 
 
-def _invoke_factory(name, args, kwargs):
+_SIZE_FACTORIES = frozenset(("ones", "zeros", "empty", "full"))
+_FAST_SIZE_DTYPES = frozenset(("float16", "bfloat16", "float32", "float64",
+                               "int64", "int32", "int16", "int8", "uint8", "bool"))
+
+
+def _plain_dimensions(args):
+    """Return exact integer sizes, deferring tensor and NumPy coercion to the adapter."""
+    shape = args
+    if len(args) == 1:
+        first = args[0]
+        if type(first) is tuple or type(first) is list or isinstance(first, jt.NanoVector):
+            shape = first
+    for dim in shape:
+        if type(dim) is not int:
+            return None
+        if dim < 0:
+            raise RuntimeError(f"Trying to create tensor with negative dimension {dim}")
+    return shape
+
+
+def _plain_size_result(name, native, namespace, args, kwargs, full_dtype):
+    """Construct a fresh stopped leaf inside the caller's placement scope."""
+    if not args or kwargs.get("requires_grad", False) is not False:
+        return None
+    if name == "full":
+        # full() already validated the scalar. Keep wide/complex values on
+        # the adapter's precise ArrayOp path and all optional policies there.
+        if (full_dtype is None or full_dtype == "float64" or kwargs["pin_memory"]
+                or kwargs["layout"] is not None or type(kwargs["fill_value"]) not in (int, float, bool)):
+            return None
+    elif kwargs and not kwargs.keys() <= _EMPTY_FAST_KWARGS:
+        return None
+    shape = _plain_dimensions(args)
+    if shape is None:
+        return None
+    dtype = full_dtype
+    if dtype is None:
+        requested = kwargs.get("dtype")
+        if requested is None:
+            requested = namespace.get_default_dtype()
+        if type(requested) is _Dtype:
+            dtype = requested.name
+        elif type(requested) is str:
+            dtype = requested
+        else:
+            return None
+    if dtype not in _FAST_SIZE_DTYPES:
+        return None
+    if name == "full":
+        out = native(shape, kwargs["fill_value"], dtype=dtype)
+    else:
+        out = native(*shape, dtype=dtype)
+    # No input Var can alias this holder. Stopping the fresh result in
+    # place avoids creating a second holder through detach().
+    out._jittor_torch_ext_mutable = True
+    if name == "empty":
+        out.requires_grad_(False)
+    else:
+        out.stop_grad()
+    return out
+
+
+_EMPTY_OUT_ALLOWED_KWARGS = frozenset((
+    "out", "dtype", "device", "layout", "requires_grad",
+    "pin_memory", "memory_format", "size",
+))
+
+
+def _normalize_empty_out_shape(args, kwargs, is_meta):
+    raw = args
+    if not raw:
+        if "size" not in kwargs:
+            return ()
+        sz = kwargs["size"]
+        raw = sz if isinstance(sz, (tuple, list, jt.NanoVector)) else (sz,)
+    elif len(raw) == 1 and isinstance(raw[0], (tuple, list, jt.NanoVector)):
+        raw = raw[0]
+    if is_meta:
+        dims = tuple(_meta_int_dim(d) for d in raw)
+    else:
+        coerced = tuple(_shape_arg(d) for d in raw)
+        dims = tuple(int(d) if isinstance(d, (bool, np.bool_)) else d for d in coerced)
+    for d in dims:
+        if type(d) is not int:
+            raise TypeError(f"empty(): dimension must be an integer, not {type(d).__name__}")
+        if d < 0:
+            raise RuntimeError("Trying to create tensor with negative dimension")
+    return dims
+
+
+def _validate_empty_out_memory_format(out, shape, memory_format):
+    if memory_format == "contiguous_format":
+        order = tuple(range(len(shape) - 1, -1, -1))
+    elif memory_format == "channels_last":
+        channels_last_strides(shape)
+        order = (1, 3, 2, 0)
+    elif memory_format == CHANNELS_LAST_3D:
+        channels_last_3d_strides(shape)
+        order = (1, 4, 3, 2, 0)
+    else:
+        raise NotImplementedError(f"empty(): unsupported memory_format={memory_format!r} with out=")
+    if not _is_contiguous_for_order(shape, out.stride(), order):
+        raise NotImplementedError(f"empty(): memory_format={memory_format!r} does not match out storage")
+
+
+def _size_out(name, args, kwargs, context):
+    out = kwargs["out"]
+    namespace = context.target_namespace
+    requires_grad = kwargs.get("requires_grad", False)
+    if not isinstance(requires_grad, bool):
+        raise TypeError(
+            f"{name}(): argument 'requires_grad' must be bool, not {type(requires_grad).__name__}"
+        )
+    pin_memory = kwargs.get("pin_memory", False)
+    if not isinstance(pin_memory, bool):
+        raise TypeError(
+            f"{name}(): argument 'pin_memory' must be bool, not {type(pin_memory).__name__}"
+        )
+    layout = kwargs.get("layout")
+    if layout is not None and layout != namespace.strided:
+        raise NotImplementedError(f"{name}(...) is not implemented for layout {layout}")
+    _validate_factory_out(namespace, name, out, kwargs.get("dtype"), kwargs.get("device"))
+    if name == "empty" and kwargs.keys() <= _EMPTY_OUT_ALLOWED_KWARGS:
+        is_meta = getattr(out, "is_meta", False) or getattr(out, "_is_meta", False)
+        if is_meta and pin_memory:
+            raise RuntimeError("Cannot create pinned tensor on meta device")
+        target_shape = _normalize_empty_out_shape(args, kwargs, is_meta)
+        if tuple(out.shape) != target_shape:
+            raise NotImplementedError(f"{name}(): resizing out storage is not supported")
+        memory_format = kwargs.get("memory_format")
+        if memory_format is not None:
+            _validate_empty_out_memory_format(out, target_shape, memory_format)
+        if requires_grad:
+            _validate_size_grad(out)
+        out.requires_grad_(requires_grad)
+        return out
+    options = dict(kwargs)
+    options.pop("out")
+    options.update(dtype=out.dtype, device=out.device, requires_grad=False)
+    result = _invoke_factory(name, args, options, context=context)
+    return _write_factory_out(name, out, result, requires_grad)
+
+
+def _invoke_factory(name, args, kwargs, *, context=None, full_dtype=None):
     global _TENSOR_FRONTEND
-    context = get_install_context(jt)
+    if context is None:
+        context = get_install_context(jt)
     implementation = context.state.get("factory_implementations", {}).get(name)
     if implementation is None:
         raise RuntimeError("torch.%s is not installed" % name)
@@ -159,11 +308,27 @@ def _invoke_factory(name, args, kwargs):
                 result = tf(public_api, (like_tp,), args, kwargs)
                 if result is not NotImplemented:
                     return result
-    if "layout" in kwargs:
+    out_arg = kwargs.get("out") if kwargs else None
+    if out_arg is not None:
+        out_tp = type(out_arg)
+        if out_tp is not context.target_namespace.Var and out_tp is not jt.Var:
+            from ..wrapper_subclass import dispatch_torch_function
+            public_api = getattr(context.target_namespace, name)
+            handled, dispatched = dispatch_torch_function(
+                public_api, args, kwargs, relevant_objects=(out_arg,))
+            if handled:
+                return dispatched
+    if kwargs.get("layout") is not None:
         from .tensor import _SPARSE_LAYOUTS
         if any(kwargs["layout"] is value for value in _SPARSE_LAYOUTS.values()):
             raise NotImplementedError(
                 f"torch.{name} does not allocate tensors with layout={kwargs['layout']!r}")
+    size_factory = name in _SIZE_FACTORIES
+    if size_factory and kwargs:
+        if args and "size" in kwargs:
+            raise TypeError(f"{name}() got multiple values for argument 'size'")
+        if kwargs.get("out") is not None and _is_stock_constructor_partial(name, implementation):
+            return _size_out(name, args, kwargs, context)
     if jt.compiler.has_rocm and name in _ROCM_FACTORY_FILLS:
         result = _try_rocm_factory(context.target_namespace, name, implementation, args, kwargs)
         if result is not None:
@@ -202,7 +367,9 @@ def _invoke_factory(name, args, kwargs):
         requested = (like.device if isinstance(like, jt.Var) else
                      active_device_context() or default_device())
     meta = _is_meta_device_request(requested)
-    if not meta and (name == "empty" or name == "empty_like"):
+    if (not meta and (name == "empty" or name == "empty_like")
+            and not (type(requested) is str and requested == "cpu"
+                     and _fresh_cuda_empty is _ORIG_FRESH_CUDA_EMPTY)):
         result = _fresh_cuda_empty(context.target_namespace, name, implementation, args,
                                    kwargs, requested, like)
         if result is not None:
@@ -211,6 +378,15 @@ def _invoke_factory(name, args, kwargs):
                          device=requested, like=like):
         if meta:
             return _meta_factory(name, args, kwargs, context.target_namespace)
+        if (size_factory and not jt.compiler.has_rocm
+                and (type(requested) is str or type(requested) is _Device)
+                and getattr(context.target_namespace.Var, "_frontend_backend", None) is jt
+                and (name != "empty" or _fresh_cuda_empty is _ORIG_FRESH_CUDA_EMPTY)
+                and _is_stock_constructor_partial(name, implementation)):
+            result = _plain_size_result(name, implementation.args[1], context.target_namespace,
+                                        args, kwargs, full_dtype)
+            if result is not None:
+                return result
         return implementation(*args, **kwargs)
 
 
@@ -1031,7 +1207,27 @@ def _check_full_scalar_bounds(value, dtype_name):
 
 def full(size, fill_value, *, out=None, dtype=None, layout=None, device=None,
          requires_grad=False, pin_memory=False):
-    namespace = get_install_context(jt).target_namespace
+    context = get_install_context(jt)
+    namespace = context.target_namespace
+    if out is not None:
+        out_tp = type(out)
+        if out_tp is not namespace.Var and out_tp is not jt.Var:
+            from ..wrapper_subclass import dispatch_torch_function
+            full_kwargs = {"out": out}
+            if dtype is not None:
+                full_kwargs["dtype"] = dtype
+            if layout is not None:
+                full_kwargs["layout"] = layout
+            if device is not None:
+                full_kwargs["device"] = device
+            if requires_grad is not False:
+                full_kwargs["requires_grad"] = requires_grad
+            if pin_memory is not False:
+                full_kwargs["pin_memory"] = pin_memory
+            handled, dispatched = dispatch_torch_function(
+                namespace.full, (size, fill_value), full_kwargs, relevant_objects=(out,))
+            if handled:
+                return dispatched
     if not isinstance(requires_grad, bool):
         raise TypeError(
             f"full(): argument 'requires_grad' must be bool, not {type(requires_grad).__name__}"
@@ -1041,7 +1237,7 @@ def full(size, fill_value, *, out=None, dtype=None, layout=None, device=None,
             f"full(): argument 'pin_memory' must be bool, not {type(pin_memory).__name__}"
         )
     if layout is not None and layout != namespace.strided:
-        raise RuntimeError(f"full(...) is not implemented for layout {layout}")
+        raise NotImplementedError(f"full(...) is not implemented for layout {layout}")
     if isinstance(fill_value, jt.Var):
         if fill_value.ndim != 0 or bool(fill_value.requires_grad):
             raise TypeError(
@@ -1060,14 +1256,7 @@ def full(size, fill_value, *, out=None, dtype=None, layout=None, device=None,
     if isinstance(fill_value, np.unsignedinteger) and int(fill_value) > (1 << 63) - 1:
         raise TypeError("an integer is required")
     if out is not None:
-        if not isinstance(out, jt.Var):
-            raise TypeError("full(): out must be a Tensor")
-        if dtype is not None and _dtype_to_str(dtype) != _jittor_dtype_name(out.dtype):
-            raise RuntimeError("full(): dtype must match the dtype of out")
-        if device is not None and not _full_devices_match(namespace, device, out.device):
-            raise RuntimeError("full(): device must match the device of out")
-        if out.requires_grad and not jt.flags.no_grad:
-            raise RuntimeError("full(): functions with out= arguments do not support automatic differentiation")
+        _validate_factory_out(namespace, "full", out, dtype, device)
         dtype, device = out.dtype, out.device
     elif dtype is None:
         # Match PyTorch's scalar parser, including its NumPy scalar
@@ -1107,23 +1296,42 @@ def full(size, fill_value, *, out=None, dtype=None, layout=None, device=None,
     options = dict(fill_value=fill_value, dtype=dtype, layout=layout, device=device,
                    requires_grad=requires_grad if out is None else False,
                    pin_memory=pin_memory)
-    result = _invoke_factory("full", (size,), options)
+    result = _invoke_factory("full", (size,), options, context=context, full_dtype=dtype_name)
     if out is not None:
-        # Do not silently replace the caller's output holder. Resizing storage
-        # is a separate native capability, not equivalent to assign/rebinding.
-        if tuple(out.shape) != tuple(result.shape):
-            raise NotImplementedError("full(): resizing out storage is not supported")
+        return _write_factory_out("full", out, result, requires_grad)
+    if requires_grad:
+        _validate_size_grad(result)
+    return result
+
+
+def _validate_factory_out(namespace, name, out, dtype, device):
+    if not isinstance(out, jt.Var):
+        raise TypeError(f"{name}(): out must be a Tensor")
+    if dtype is not None and _dtype_to_str(dtype) != _jittor_dtype_name(out.dtype):
+        raise RuntimeError(f"{name}(): dtype must match the dtype of out")
+    if device is not None and not _full_devices_match(namespace, device, out.device):
+        raise RuntimeError(f"{name}(): device must match the device of out")
+    if out.requires_grad and not jt.flags.no_grad:
+        raise RuntimeError(f"{name}(): functions with out= arguments do not support automatic differentiation")
+
+
+def _validate_size_grad(result):
+    if _jittor_dtype_name(result.dtype) in ("bool", "uint8", "uint16", "uint32", "uint64",
+                                            "int8", "int16", "int32", "int64"):
+        raise RuntimeError("Only Tensors of floating point and complex dtype can require gradients")
+
+
+def _write_factory_out(name, out, result, requires_grad):
+    if tuple(out.shape) != tuple(result.shape):
+        raise NotImplementedError(f"{name}(): resizing out storage is not supported")
+    if name != "empty" and not out.is_meta:
         with jt.no_grad():
             out.copy_(result)
-        result = out
-    if (requires_grad and _jittor_dtype_name(result.dtype) in (
-            "bool", "uint8", "uint16", "uint32", "uint64",
-            "int8", "int16", "int32", "int64")):
-        # Native full(out=...) writes before rejecting integral gradients.
-        raise RuntimeError("Only Tensors of floating point and complex dtype can require gradients")
-    if out is not None:
-        result.requires_grad_(requires_grad)
-    return result
+    # Native full(out=...) writes before rejecting integral gradients.
+    if requires_grad:
+        _validate_size_grad(out)
+    out.requires_grad_(requires_grad)
+    return out
 
 
 def full_like(*args, **kwargs):
@@ -1429,10 +1637,7 @@ def _fresh_cuda_empty(namespace, name, implementation, args, kwargs, device, lik
         # A replacement factory can compute on inputs or return an alias.
         if not _is_stock_constructor_partial("empty", implementation):
             return None
-        head = args[0]
-        dimensions = head if (len(args) == 1
-                              and (type(head) in (tuple, list) or isinstance(head, jt.NanoVector))) else args
-        if not all(type(dim) is int for dim in dimensions):
+        if _plain_dimensions(args) is None:
             return None
     elif (implementation is not _empty_like_implementation or len(args) != 1
           or not isinstance(like, jt.Var) or getattr(like, "_is_meta", False)):
@@ -1638,44 +1843,10 @@ def _constructor_adapter(name, orig, _accepts_dtype, *args, **kwargs):
         return out
     g = get_install_context(jt).target_namespace
     if (name == "empty" and orig is _native_creation.empty and _accepts_dtype
-            and args and (len(args) == 1 or all(type(dim) is int for dim in args))
-            and kwargs.keys() <= {"device", "dtype", "requires_grad", "pin_memory"}
-            and kwargs.get("requires_grad", False) is False
-            and kwargs.get("pin_memory", False)
-            and _EMPTY_PINNED_HOST is not None and jt.flags.use_cuda):
-        dev_arg = kwargs.get("device")
-        if dev_arg is not None:
-            is_cpu_req = (str(dev_arg).split(":")[0] == "cpu")
-        else:
-            from ..frontend import _placement_request
-            is_cpu_req = (_placement_request(jt, None)[0] == 0)
-        if is_cpu_req:
-            shape = args[0] if len(args) == 1 else args
-            if type(shape) is int:
-                shape_nv = jt.NanoVector((shape,))
-            elif isinstance(shape, jt.NanoVector):
-                shape_nv = shape
-            elif type(shape) in (tuple, list) and all(type(dim) is int for dim in shape):
-                shape_nv = jt.NanoVector(tuple(shape))
-            else:
-                shape_nv = None
-            if shape_nv is not None:
-                dtype = kwargs.get("dtype")
-                dtype = _dtype_to_str(g.get_default_dtype() if dtype is None else dtype)
-                out = _EMPTY_PINNED_HOST(shape_nv, jt.NanoString(dtype), g.Tensor)
-                if out is not None:
-                    out._jittor_torch_ext_mutable = True
-                    return out
-    if (name == "empty" and orig is _native_creation.empty and _accepts_dtype
-            and args and (len(args) == 1 or all(type(dim) is int for dim in args))
-            and kwargs.keys() <= {"device", "dtype", "requires_grad", "pin_memory"}
-            and kwargs.get("requires_grad", False) is False
-            and not kwargs.get("pin_memory", False)):
-        shape = args[0]
-        native_shape = isinstance(shape, jt.NanoVector) or type(shape) is int
-        if type(shape) in (tuple, list):
-            native_shape = all(type(dim) is int for dim in shape)
-        if native_shape:
+            and args and kwargs.keys() <= {"device", "dtype", "requires_grad", "pin_memory"}
+            and kwargs.get("requires_grad", False) is False):
+        shape = _plain_dimensions(args)
+        if shape is not None and not kwargs.get("pin_memory", False):
             # EmptyOp creates independent uninitialized storage with the exact
             # dtype. Mark its holder directly to avoid a second detached alias.
             dtype = kwargs.get("dtype")
@@ -1684,6 +1855,21 @@ def _constructor_adapter(name, orig, _accepts_dtype, *args, **kwargs):
             out._jittor_torch_ext_mutable = True
             out.requires_grad_(False)
             return out
+        if shape is not None and _EMPTY_PINNED_HOST is not None and jt.flags.use_cuda:
+            dev_arg = kwargs.get("device")
+            if dev_arg is not None:
+                is_cpu_req = str(dev_arg).split(":")[0] == "cpu"
+            else:
+                from ..frontend import _placement_request
+                is_cpu_req = _placement_request(jt, None)[0] == 0
+            if is_cpu_req:
+                shape_nv = shape if isinstance(shape, jt.NanoVector) else jt.NanoVector(tuple(shape))
+                dtype = kwargs.get("dtype")
+                dtype = _dtype_to_str(g.get_default_dtype() if dtype is None else dtype)
+                out = _EMPTY_PINNED_HOST(shape_nv, jt.NanoString(dtype), g.Tensor)
+                if out is not None:
+                    out._jittor_torch_ext_mutable = True
+                    return out
     # _invoke_factory already established native construction placement.
     if name == "empty" and kwargs.get("memory_format") == CHANNELS_LAST_3D:
         orig = empty_channels_last_3d
@@ -1711,13 +1897,6 @@ def _constructor_adapter(name, orig, _accepts_dtype, *args, **kwargs):
         args = tuple(a.item() if isinstance(a, np.generic) else a for a in args)
     elif args and _takes_shape:
         args = tuple(_shape_arg(a) for a in args)
-        if name in ("zeros", "ones", "empty", "rand", "randn"):
-            args = tuple(
-                tuple(int(x) if isinstance(x, (bool, np.bool_)) else x for x in a)
-                if isinstance(a, tuple)
-                else (int(a) if isinstance(a, (bool, np.bool_)) else a)
-                for a in args
-            )
     # Jittor factories reject Size/NanoVector tuple subclasses.
     if _takes_shape and args and (isinstance(args[0], jt.NanoVector) or
                  (isinstance(args[0], tuple) and type(args[0]) is not tuple)):
@@ -1735,6 +1914,18 @@ def _constructor_adapter(name, orig, _accepts_dtype, *args, **kwargs):
         # commonly compute a padded length as a CUDA 0-D tensor and pass it
         # through ``torch.full(size=(..., length))``.
         args = (_shape_arg(sz),)
+    if args and name in ("zeros", "ones", "empty", "rand", "randn"):
+        args = tuple(
+            tuple(int(x) if isinstance(x, (bool, np.bool_)) else x for x in a)
+            if isinstance(a, tuple)
+            else (int(a) if isinstance(a, (bool, np.bool_)) else a)
+            for a in args
+        )
+    if name == "empty" and args:
+        dims = args[0] if len(args) == 1 and isinstance(args[0], tuple) else args
+        for dim in dims:
+            if type(dim) is int and dim < 0:
+                raise RuntimeError("Trying to create tensor with negative dimension")
     # torch.full(size, fill_value=...) / full_like(input, fill_value=...):
     # jittor's full(shape, val) / full_like(x, val) take the value as the 2nd
     # positional. transformers' beam scorer passes fill_value= as a keyword, so
@@ -1833,6 +2024,8 @@ def _constructor_adapter(name, orig, _accepts_dtype, *args, **kwargs):
         # fresh factory, or for an operation whose tensor inputs are stopped.
         out = out.detach()
     out._jittor_torch_ext_mutable = True
+    if _requires_grad and name in ("empty", "ones", "zeros"):
+        _validate_size_grad(out)
     if fresh_leaf or (_requires_grad and not out.requires_grad):
         out.requires_grad_(_requires_grad)
         if _requires_grad:
