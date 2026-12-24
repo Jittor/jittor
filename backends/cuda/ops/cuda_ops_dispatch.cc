@@ -41,11 +41,13 @@ inline int var_cuda_device_index(const Var* v) {
     return current_device();
 }
 
-inline VarHolder* check_cuda_vh(PyObject* obj, uint32_t dtype_mask = kDtypeAll) {
+inline VarHolder* check_cuda_vh(PyObject* obj, uint32_t dtype_mask = kDtypeAll,
+                                bool allow_dynamic_shape = false) {
     if (!obj || !PyObject_TypeCheck(obj, &PyjtVarHolder.ht_type)) return nullptr;
     VarHolder* vh = GET_RAW_PTR(VarHolder, obj);
     if (!vh || !vh->var) return nullptr;
     if (!var_is_cuda_target(vh->var)) return nullptr;
+    if (!allow_dynamic_shape && vh->var->has_dynamic_shape()) return nullptr;
     if (dtype_mask != kDtypeAll && (backend_dtype_bit(vh->var->dtype()) & dtype_mask) == 0)
         return nullptr;
     return vh;
@@ -463,6 +465,13 @@ PyObject* cuda_dispatch_scan(PyObject* const* args, Py_ssize_t nargs) {
     bool is_prod = false;
     if (nargs >= 2 && !parse_int(args[1], dim)) return nullptr;
     if (nargs >= 3 && !parse_bool(args[2], is_prod)) return nullptr;
+    // A warp carries its rounded prefix from tile to tile. Let the
+    // device-wide CUB scan handle long single-row sums in both directions.
+    const auto& shape = x->var->shape;
+    int axis = dim < 0 ? dim + shape.size() : dim;
+    if (!is_prod && x->var->dtype() == ns_float32 && axis >= 0 && axis < shape.size()
+            && shape[axis] >= 32768 && x->var->num == shape[axis])
+        return nullptr;
     static auto ctor = op_constructor<VarPtr, Var*, int, bool>("fast_scan");
     return wrap_one(ctor(x->grad_input(), dim, is_prod));
 }
@@ -510,7 +519,7 @@ PyObject* cuda_dispatch_order(PyObject* const* args, Py_ssize_t nargs) {
 
 PyObject* cuda_dispatch_unique(PyObject* const* args, Py_ssize_t nargs) {
     if (nargs != 1) return nullptr;
-    VarHolder* x = check_cuda_vh(args[0], kDtypeFloat32 | kDtypeInt32_64);
+    VarHolder* x = check_cuda_vh(args[0], kDtypeFloat32 | kDtypeInt32_64, /*allow_dynamic_shape=*/true);
     if (!x) return nullptr;
     static auto ctor = op_constructor<VarPtr, Var*>("fast_unique");
     return wrap_one(ctor(x->grad_input()));
@@ -518,7 +527,7 @@ PyObject* cuda_dispatch_unique(PyObject* const* args, Py_ssize_t nargs) {
 
 PyObject* cuda_dispatch_nonzero(PyObject* const* args, Py_ssize_t nargs) {
     if (nargs != 1) return nullptr;
-    VarHolder* x = check_cuda_vh(args[0], kDtypeBasic6);
+    VarHolder* x = check_cuda_vh(args[0], kDtypeBasic6, /*allow_dynamic_shape=*/true);
     if (!x) return nullptr;
     static auto ctor = op_constructor<VarPtr, Var*>("fast_nonzero");
     return wrap_one(ctor(x->grad_input()));

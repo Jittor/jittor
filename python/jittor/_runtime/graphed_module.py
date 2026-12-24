@@ -31,6 +31,7 @@ backbone layers while preserving a standard Jittor autograd boundary:
 from contextlib import nullcontext as _nullcontext
 import threading
 import weakref
+from contextvars import copy_context
 
 import jittor_core as _core
 from .._core.function import Function as _Function
@@ -370,7 +371,8 @@ class GraphedModule(_Module):
 
     def __del__(self):
         try:
-            self.invalidate()
+            # Releasing graphs during GC may re-enter a frontend context update.
+            copy_context().run(self.invalidate)
         except Exception:
             pass
 

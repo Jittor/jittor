@@ -157,7 +157,8 @@ bool is_ordinary_rocm_var(PyObject* value) {
             auto* attr = PyDict_GetItem(*dict, marker);
             if (attr && attr != Py_None && attr != Py_False) return false;
         }
-        if (auto* raw_state = PyDict_GetItem(*dict, st_key); raw_state && raw_state != Py_None) {
+        auto* raw_state = PyDict_GetItem(*dict, st_key);
+        if (raw_state && raw_state != Py_None) {
             if (!is_canonical_object_state_type(raw_state)) return false;
             Py_INCREF(value);
             PyObjHolder value_ref;

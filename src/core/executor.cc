@@ -985,8 +985,19 @@ void Executor::run_sync(vector<Var*> vars, bool device_sync, bool weak_sync,
                 return v->is_finished() && !v->flag(VarFlags::_kept)
                     && !v->flag(VarFlags::_execution_failed) && v->num >= 0
                     && (v->mem_ptr || !v->size);
-            }))
+            })) {
+        // The worker finished submitting, but its kernels can still be
+        // running on its own stream. A readback on this thread must join
+        // that stream even when there is no new plan to execute.
+        #ifdef HAS_ACCELERATOR
+        if (accelerator_backend_id() != BackendId::Cpu
+                && (runtime_use_cuda()
+                    || explicit_tensor_placement_made.load(std::memory_order_relaxed))
+                && !backend_compute_stream_owned_here())
+            backend_compute_stream_acquire();
+        #endif
         return;
+    }
     RematerializationExecutionScope rematerialization;
     StepTraceBatchScope trace_batch;
     exec_called ++;

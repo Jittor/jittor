@@ -174,6 +174,9 @@ class _ModuleState:
     def __init__(self, module):
         from jittor._core.module import _walk
 
+        # Walking parameters lazily creates traversal caches on the module
+        # and its children. Finish that walk before recording attribute IDs.
+        self.parameters = _module_vars(module)
         self.members = []
         self.dict_containers = []
         self.list_containers = []
@@ -202,7 +205,6 @@ class _ModuleState:
             for value in attrs.values():
                 if type(value) in (list, dict):
                     _record_container(value, 0)
-        self.parameters = _module_vars(module)
         self.pointers = [value.var_ptr for value in self.parameters]
         self.grads = [bool(value.requires_grad) for value in self.parameters]
 

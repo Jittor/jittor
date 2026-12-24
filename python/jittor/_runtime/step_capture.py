@@ -61,6 +61,7 @@ import copy
 import functools
 import threading
 import weakref
+from contextvars import copy_context
 from contextlib import contextmanager
 
 import numpy as np
@@ -1076,7 +1077,8 @@ class StepCapture:
 
     def __del__(self):
         try:
-            self.invalidate()
+            # Releasing graphs during GC may re-enter a frontend context update.
+            copy_context().run(self.invalidate)
         except Exception:
             pass
 

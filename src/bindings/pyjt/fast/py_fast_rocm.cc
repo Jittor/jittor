@@ -770,7 +770,11 @@ PyObject* jt_gather(PyObject* self, PyObject* dim, PyObject* index, PyObject* fr
     if (xp.explicit_backend && (xp.device.backend != ip.device.backend || xp.device.index != ip.device.index))
         return not_implemented();
     if (frontend != Py_None && !xp.explicit_backend) return not_implemented();
-    if (!gather_bindings_match(backend_name(construction_target_backend(x)))) return not_implemented();
+    // CUDA registers its gather kernels lazily. Let the public dispatcher
+    // initialize them before considering the generic GetitemOp.
+    const auto backend = construction_target_backend(x);
+    if (backend == BackendId::Cuda || !gather_bindings_match(backend_name(backend)))
+        return not_implemented();
     PyObjHolder method;
     method.obj = PyObject_GetAttrString(self, "getitem");
     if (!method.obj) {

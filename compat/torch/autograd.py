@@ -287,6 +287,14 @@ def function_grad(self, *grad_outputs):
         return ret
     single = not isinstance(ret, (tuple, list))
     grads = [ret] if single else list(ret)
+    # backward may include unused slots for optional forward arguments
+    # omitted at apply(). Only trailing None values may be discarded.
+    if len(grads) > len(shapes):
+        if any(g is not None for g in grads[len(shapes):]):
+            raise RuntimeError(
+                f"{type(self).__name__} returned an incorrect number of gradients "
+                f"(expected {len(shapes)}, got {len(grads)})")
+        del grads[len(shapes):]
     # reduce each input-grad to its forward input shape (torch broadcast bwd)
     for i in range(min(len(grads), len(shapes))):
         grads[i] = _sum_grad_to(grads[i], shapes[i])

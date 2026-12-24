@@ -1032,6 +1032,18 @@ static inline bool pack_single_op_key(
     return false;
 }
 
+// Packed keys cover the initial fused definition and its built-in children.
+// A replaced definition carries an opaque identity in the full JIT key. Check
+// the owner before probing an inline slot, and before looking up or publishing
+// the same key in the shared table. pack_single_op_key checks the children.
+static inline bool can_pack_fused_kernel(const FusedOp& fop, BackendId backend) {
+    return exec_plan_cache_enable.load(std::memory_order_relaxed) && !profiler_enable
+        && !jit_search_kernel && jit_tier_mode() != 0
+        && !fop.ops.empty() && fop.ops.size() <= kMaxCachedFusedOps
+        && (backend == BackendId::Cpu || backend == BackendId::Cuda || backend == BackendId::Rocm)
+        && fop.definition().compile_identity.empty() && !V_ON(100);
+}
+
 static inline bool build_fused_kernel_key(
         const FusedOp& fop,
         BackendId seg_backend,
@@ -1039,11 +1051,7 @@ static inline bool build_fused_kernel_key(
         BackendId requested_backend,
         const vector<std::tuple<uint,uint,uint,uint>>& edges_src,
         FusedKernelKey& key) {
-    if (!exec_plan_cache_enable.load(std::memory_order_relaxed) || profiler_enable || jit_search_kernel
-            || jit_tier_mode() == 0 || fop.ops.empty()
-            || fop.ops.size() > kMaxCachedFusedOps)
-        return false;
-    if (seg_backend != BackendId::Cpu && seg_backend != BackendId::Cuda && seg_backend != BackendId::Rocm)
+    if (!can_pack_fused_kernel(fop, seg_backend))
         return false;
     const uint8_t loop_opt_tag = classify_loop_options(fop.loop_options);
     if (PREDICT_BRANCH_NOT_TAKEN(loop_opt_tag == 255))
@@ -1191,14 +1199,7 @@ bool FusedOp::load_from_wire(const ExecPlan& plan, const CachedSegmentWire& wire
 bool FusedOp::try_resolve_cached_kernel(
         BackendId seg_backend, bool uniform_backend, BackendId requested_backend,
         CachedExecPlan* cached_plan, size_t rid, const CachedSegmentWire* wire) {
-    if (!exec_plan_cache_enable.load(std::memory_order_relaxed) || profiler_enable || jit_search_kernel
-            || jit_tier_mode() == 0 || ops.empty() || ops.size() > kMaxCachedFusedOps)
-        return false;
-    // Neither structured cache includes the fused definition's generation.
-    // A replacement needs the full key, as does a request to log cache hits.
-    if (PREDICT_BRANCH_NOT_TAKEN(!definition().compile_identity.empty()) || V_ON(100))
-        return false;
-    if (seg_backend != BackendId::Cpu && seg_backend != BackendId::Cuda && seg_backend != BackendId::Rocm)
+    if (!can_pack_fused_kernel(*this, seg_backend))
         return false;
     const uint8_t loop_opt_tag = classify_loop_options(loop_options);
     if (PREDICT_BRANCH_NOT_TAKEN(loop_opt_tag == 255))

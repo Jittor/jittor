@@ -372,6 +372,7 @@ void before_fork() {
     wait_for_worker_unlocked();
 }
 void in_child() {
+    async_tls.is_worker = false;
     worker = new Worker();
     placement->pinned = -2;
     placement->affinity_valid = false;
