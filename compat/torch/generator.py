@@ -32,7 +32,7 @@ class Generator:
             self.device = selected
             native_device = "cuda:%d" % index
         self._native = jt.Generator(native_device)
-        self.manual_seed(67280421310721)
+        self._native.manual_seed(67280421310721)
 
     @classmethod
     def _from_global_cpu(cls):
@@ -41,6 +41,12 @@ class Generator:
         result.device = _device("cpu")
         result._native = None
         return result
+
+    def _flush_cpu_draws(self):
+        # RandomOp advances the shared CPU engine at execution. CurandRandomOp
+        # captures both seed and Philox range at construction, even if lazy.
+        if self.device.type == "cpu":
+            jt.sync_all(False)
 
     def manual_seed(self, seed):
         from .installers.core import _normalize_seed
@@ -51,7 +57,7 @@ class Generator:
             return self
         # The native handle stores an int64 bit pattern; CUDA consumes uint64.
         signed = seed if seed < (1 << 63) else seed - (1 << 64)
-        jt.sync_all(True)
+        self._flush_cpu_draws()
         self._native.manual_seed(signed)
         return self
 
@@ -60,8 +66,7 @@ class Generator:
         if self._native is None:
             from .installers.core import _get_rng_state
             return _get_rng_state()
-        # CPU draws advance on execution; include every lazily issued draw.
-        jt.sync_all(True)
+        self._flush_cpu_draws()
         payload = (self._native._get_cpu_rng_state() if self.device.type == "cpu"
                    else self._native.get_state()).encode("ascii")
         owner = get_install_context(jt).target_namespace
@@ -81,7 +86,7 @@ class Generator:
             payload = state.numpy().tobytes().decode("ascii")
         except UnicodeDecodeError as error:
             raise ValueError("Generator state is not a native stream snapshot") from error
-        jt.sync_all(True)
+        self._flush_cpu_draws()
         self._native.set_state(payload)
         return self
 
@@ -91,7 +96,7 @@ class Generator:
             value = secrets.randbits(64)
             self.manual_seed(value)
             return value
-        jt.sync_all(True)
+        self._flush_cpu_draws()
         return int(self._native.seed()) & ((1 << 64) - 1)
 
     def initial_seed(self):

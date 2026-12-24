@@ -13,6 +13,7 @@ import threading
 import numpy as np
 
 import jittor as jt
+from . import process_group as _process_group
 
 
 _HEADER_STRUCT = struct.Struct("!QQ")
@@ -266,6 +267,8 @@ class GlooCommunicator:
             return arr
         self._require_open()
         arr = np.ascontiguousarray(arr)
+        if _process_group._COMM_OBSERVER_DEPTH:
+            _process_group._notify_comm_observer(self)
         raw = memoryview(arr).cast("B")
         with self._lock:
             out_buf = self._broadcast_bytes_locked(
@@ -279,6 +282,9 @@ class GlooCommunicator:
             return arr
         self._require_open()
         buf = np.ascontiguousarray(arr).copy()
+        if _process_group._COMM_OBSERVER_DEPTH:
+            raw = buf.tobytes() if buf.dtype == np.float32 and buf.size == 32 else None
+            _process_group._notify_comm_observer(self, raw_bytes=raw)
         nbytes = buf.nbytes
         n = self.world_size
         with self._lock:
@@ -363,11 +369,15 @@ class GlooCommunicator:
     # -- Jittor Var helpers (raw, without autograd wrapper) ----------------
 
     def all_reduce_var(self, tensor, operation="sum"):
+        if _process_group._COMM_OBSERVER_DEPTH:
+            _process_group._notify_comm_observer(self, tensor=tensor)
         arr, _shape, dtype_str, was_cuda = _var_to_host_numpy(tensor, upcast_low_fp=True)
         reduced = self.all_reduce_array(arr, operation)
         return _host_numpy_to_var(reduced, dtype_str, was_cuda)
 
     def broadcast_var(self, tensor, root=0):
+        if _process_group._COMM_OBSERVER_DEPTH:
+            _process_group._notify_comm_observer(self, tensor=tensor)
         arr, _shape, dtype_str, was_cuda = _var_to_host_numpy(tensor, upcast_low_fp=False)
         out = self.broadcast_array(arr, root=root)
         return _host_numpy_to_var(out, dtype_str, was_cuda)
