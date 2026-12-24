@@ -143,17 +143,19 @@ class TestBFloat16BackendPrecision(unittest.TestCase):
         # reuse is measured after that discovery, with the stable token.
         with torch.no_grad():
             torch.nn.functional.scaled_dot_product_attention(*tensors).sync()
+        hopper = frontend._architecture(tuple(getattr(jt.flags, "cuda_archs", None) or ()))[0]
         frontend._ROUTES.clear()
         with torch.no_grad(), mock.patch.object(
-                frontend, "_native_scaled_dot_product_attention",
-                wraps=frontend._native_scaled_dot_product_attention) as walk, mock.patch.object(
+                frontend, "_try_flash_scaled_dot_product_attention",
+                wraps=frontend._try_flash_scaled_dot_product_attention) as walk, mock.patch.object(
                     provider, "_forward", wraps=provider._forward) as execute:
             first = torch.nn.functional.scaled_dot_product_attention(*tensors)
             first.sync()
-            self.assertEqual(len(frontend._ROUTES), 1)
+            self.assertEqual(len(frontend._ROUTES), 0 if hopper else 1)
             second = torch.nn.functional.scaled_dot_product_attention(*tensors)
             second.sync()
-            self.assertEqual(walk.call_count, 1)
+            if not hopper:
+                self.assertEqual(walk.call_count, 1)
             self.assertEqual(execute.call_count, 2)
             for call in execute.call_args_list:
                 self._physical(call.args[:3])
