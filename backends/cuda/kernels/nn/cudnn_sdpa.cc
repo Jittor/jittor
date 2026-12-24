@@ -22,12 +22,14 @@
 // heads than the query (grouped-query attention). An additive bias of shape
 // [bias_b, bias_h, seq_q, seq_kv] -- bias_b 1 or batch, bias_h 1 or heads, 0
 // for none -- carries a constant attention mask in both forward and backward.
-// Graphs are built once per shape and kept: building one costs milliseconds.
+// Cache frequently reused graphs: building one costs milliseconds.
 #include <cuda_runtime_api.h>
 #include <cudnn.h>
 #include <cudnn_frontend.h>
 
+#include <atomic>
 #include <cstdint>
+#include <deque>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -64,11 +66,85 @@ struct Backward {
     std::shared_ptr<fe::graph::Tensor_attributes> q, k, v, bias, o, dout, stats, dq, dk, dv;
 };
 
+std::atomic<uint64_t> cache_gen{1};
+std::mutex probe_mutex;
+std::map<int, cudnnHandle_t> probe_handles;
+
+// Calls are serialized by the corresponding cache or probe mutex. Keep
+// insertion order separately so dynamic shapes cannot grow either index.
+template<class T>
+struct FifoCache {
+    std::map<Key, T> values;
+    std::deque<Key> order;
+
+    void insert(const Key& key, const T& value) {
+        auto it = values.find(key);
+        if (it != values.end()) {
+            it->second = value;
+            return;
+        }
+        if (order.size() >= 256) {
+            ++cache_gen;
+            values.erase(order.front());
+            order.pop_front();
+        }
+        order.push_back(key);
+        values.emplace(key, value);
+    }
+
+    void erase_handle(cudnnHandle_t handle) {
+        for (auto it = order.begin(); it != order.end();) {
+            if (!handle || std::get<cudnnHandle_t>(*it) == handle) {
+                values.erase(*it);
+                it = order.erase(it);
+            } else ++it;
+        }
+    }
+};
+
 std::mutex cache_mutex;
-std::map<Key, std::shared_ptr<Forward>> forward_cache;
-std::map<Key, std::shared_ptr<VarlenForward>> varlen_forward_cache;
-std::map<Key, std::shared_ptr<Backward>> backward_cache;
-std::map<Key, bool> unsupported;
+FifoCache<std::shared_ptr<Forward>> forward_cache;
+FifoCache<std::shared_ptr<VarlenForward>> varlen_forward_cache;
+FifoCache<std::shared_ptr<Backward>> backward_cache;
+FifoCache<bool> unsupported;
+
+using DestroyHandle = void (*)(int, cudnnHandle_t);
+extern "C" void jt_cudnn_register_cache(void (*)(cudnnHandle_t, DestroyHandle), bool)
+    __attribute__((weak));
+
+void cleanup(cudnnHandle_t handle, DestroyHandle destroy) {
+    std::scoped_lock lock(probe_mutex, cache_mutex);
+    ++cache_gen;
+    forward_cache.erase_handle(handle);
+    varlen_forward_cache.erase_handle(handle);
+    backward_cache.erase_handle(handle);
+    unsupported.erase_handle(handle);
+    if (!handle) {
+        for (auto& probe : probe_handles) destroy(probe.first, probe.second);
+        probe_handles.clear();
+    }
+}
+
+// Loaded after the wrapper. Detach while this DSO's maps are still alive.
+struct CacheRegistration {
+    CacheRegistration() {
+        if (jt_cudnn_register_cache) jt_cudnn_register_cache(cleanup, true);
+    }
+    ~CacheRegistration() {
+        if (jt_cudnn_register_cache) jt_cudnn_register_cache(cleanup, false);
+    }
+} registration;
+
+extern "C" void jt_cudnn_sdpa_cache_stats(uint64_t* sizes) {
+    std::scoped_lock lock(probe_mutex, cache_mutex);
+    *sizes++ = cache_gen.load();
+    *sizes++ = probe_handles.size();
+    *sizes++ = forward_cache.values.size();
+    *sizes++ = varlen_forward_cache.values.size();
+    *sizes++ = backward_cache.values.size();
+    *sizes++ = unsupported.values.size();
+}
+
 thread_local std::string last_error;
 
 fe::DataType_t io_type(int dtype) {
@@ -135,17 +211,19 @@ std::shared_ptr<Forward> forward_graph(cudnnHandle_t handle, int dtype, int64_t 
     // owning cache keeps the plan stable for both workspace and execution.
     struct Recent {
         Key key{};
-        std::shared_ptr<Forward> plan;
+        std::weak_ptr<Forward> plan;
+        uint64_t generation = 0;
     };
     static thread_local Recent recent;
-    if (recent.plan && recent.key == key) return recent.plan;
+    if (recent.generation == cache_gen.load() && recent.key == key)
+        if (auto live = recent.plan.lock()) return live;
     std::lock_guard<std::mutex> lock(cache_mutex);
-    auto found = forward_cache.find(key);
-    if (found != forward_cache.end()) {
-        recent = {key, found->second};
-        return recent.plan;
+    auto found = forward_cache.values.find(key);
+    if (found != forward_cache.values.end()) {
+        recent = {key, found->second, cache_gen.load()};
+        return found->second;
     }
-    if (unsupported.count(key)) return nullptr;
+    if (unsupported.values.count(key)) return nullptr;
     auto entry = std::make_shared<Forward>();
     entry->graph = std::make_shared<fe::graph::Graph>();
     auto& graph = *entry->graph;
@@ -187,17 +265,17 @@ std::shared_ptr<Forward> forward_graph(cudnnHandle_t handle, int dtype, int64_t 
                                   fe::BuildPlanPolicy_t::ALL);
         if (status.is_bad()) {
             last_error = status.get_message();
-            unsupported[key] = true;
+            unsupported.insert(key, true);
             return nullptr;
         }
     } else if (!build(graph, handle)) {
-        unsupported[key] = true;
+        unsupported.insert(key, true);
         return nullptr;
     }
     for (const auto& tensor : {entry->q, entry->k, entry->v, entry->o, entry->stats, entry->bias})
         if (tensor) entry->bindings.emplace(tensor->get_uid(), nullptr);
-    forward_cache[key] = entry;
-    recent = {key, entry};
+    forward_cache.insert(key, entry);
+    recent = {key, entry, cache_gen.load()};
     return entry;
 }
 
@@ -206,9 +284,9 @@ std::shared_ptr<Backward> backward_graph(cudnnHandle_t handle, int dtype, int64_
         int64_t bias_b, int64_t bias_h) {
     Key key{1, dtype, b, h, hk, sq, skv, d, layout * 2 + causal, bits(scale), bias_b, bias_h, handle};
     std::lock_guard<std::mutex> lock(cache_mutex);
-    auto found = backward_cache.find(key);
-    if (found != backward_cache.end()) return found->second;
-    if (unsupported.count(key)) return nullptr;
+    auto found = backward_cache.values.find(key);
+    if (found != backward_cache.values.end()) return found->second;
+    if (unsupported.values.count(key)) return nullptr;
     auto entry = std::make_shared<Backward>();
     entry->graph = std::make_shared<fe::graph::Graph>();
     auto& graph = *entry->graph;
@@ -245,10 +323,10 @@ std::shared_ptr<Backward> backward_graph(cudnnHandle_t handle, int dtype, int64_
     entry->dv->set_output(true).set_dim(dims(b, hk, skv, d))
         .set_stride(strides(v_major, hk, skv, d));
     if (!build(graph, handle)) {
-        unsupported[key] = true;
+        unsupported.insert(key, true);
         return nullptr;
     }
-    backward_cache[key] = entry;
+    backward_cache.insert(key, entry);
     return entry;
 }
 
@@ -258,9 +336,9 @@ std::shared_ptr<VarlenForward> varlen_forward_graph(cudnnHandle_t handle, int dt
         float scale, int causal) {
     Key key{2, dtype, b, h, hk, max_sq, max_skv, d, causal, bits(scale), 0, 0, handle};
     std::lock_guard<std::mutex> lock(cache_mutex);
-    auto found = varlen_forward_cache.find(key);
-    if (found != varlen_forward_cache.end()) return found->second;
-    if (unsupported.count(key)) return nullptr;
+    auto found = varlen_forward_cache.values.find(key);
+    if (found != varlen_forward_cache.values.end()) return found->second;
+    if (unsupported.values.count(key)) return nullptr;
     auto entry = std::make_shared<VarlenForward>();
     entry->graph = std::make_shared<fe::graph::Graph>();
     auto& graph = *entry->graph;
@@ -300,10 +378,10 @@ std::shared_ptr<VarlenForward> varlen_forward_graph(cudnnHandle_t handle, int dt
     entry->o->set_output(true).set_dim(dims(b, h, max_sq, d))
         .set_stride(strides(true, h, max_sq, d)).set_ragged_offset(entry->ro_q);
     if (!build(graph, handle)) {
-        unsupported[key] = true;
+        unsupported.insert(key, true);
         return nullptr;
     }
-    varlen_forward_cache[key] = entry;
+    varlen_forward_cache.insert(key, entry);
     return entry;
 }
 
@@ -352,11 +430,6 @@ int jt_cudnn_sdpa_supported(cudnnHandle_t handle, int dtype, int64_t b, int64_t 
     }
 }
 
-static std::mutex& host_probe_mutex() {
-    static std::mutex m;
-    return m;
-}
-
 struct ScopedCudaDevice {
     int prev = -1;
     bool switched = false;
@@ -376,7 +449,6 @@ static cudnnHandle_t host_probe_handle_locked(int device_id = -1) {
     if (target < 0) {
         if (cudaGetDevice(&target) != cudaSuccess) return nullptr;
     }
-    static std::map<int, cudnnHandle_t> probe_handles;
     auto found = probe_handles.find(target);
     if (found != probe_handles.end()) return found->second;
     cudnnHandle_t handle = nullptr;
@@ -388,7 +460,7 @@ static cudnnHandle_t host_probe_handle_locked(int device_id = -1) {
 int jt_cudnn_sdpa_supported_host(int dtype, int64_t b, int64_t h, int64_t hk, int64_t sq,
         int64_t skv, int64_t d, float scale, int causal, int training, int layout,
         int64_t bias_b, int64_t bias_h) {
-    std::lock_guard<std::mutex> lock(host_probe_mutex());
+    std::lock_guard<std::mutex> lock(probe_mutex);
     int dev = -1;
     if (cudaGetDevice(&dev) != cudaSuccess) return 0;
     cudnnHandle_t probe_handle = host_probe_handle_locked(dev);
@@ -499,7 +571,7 @@ int jt_cudnn_sdpa_varlen_supported(cudnnHandle_t handle, int dtype, int64_t b, i
 
 int jt_cudnn_sdpa_varlen_supported_host(int device_id, int dtype, int64_t b, int64_t h,
         int64_t hk, int64_t max_sq, int64_t max_skv, int64_t d, float scale, int causal) {
-    std::lock_guard<std::mutex> lock(host_probe_mutex());
+    std::lock_guard<std::mutex> lock(probe_mutex);
     int target = device_id;
     if (target < 0) {
         if (cudaGetDevice(&target) != cudaSuccess) return 0;

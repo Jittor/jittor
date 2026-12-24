@@ -11,7 +11,9 @@
 #include <cuda_runtime_api.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
+#include <deque>
 #include <limits>
 #include <map>
 #include <memory>
@@ -71,10 +73,82 @@ struct ConvPlan {
     std::vector<BenchCand> bench_cands;
 };
 
+std::atomic<uint64_t> cache_gen{1};
+std::mutex probe_mutex;
+std::map<int, cudnnHandle_t> probe_handles;
+
+// Calls are serialized by the corresponding cache or probe mutex. Keep
+// insertion order separately so dynamic shapes cannot grow either index.
+template<class T>
+struct FifoCache {
+    std::map<Key, T> values;
+    std::deque<Key> order;
+
+    void insert(const Key& key, const T& value) {
+        auto it = values.find(key);
+        if (it != values.end()) {
+            it->second = value;
+            return;
+        }
+        if (order.size() >= 256) {
+            ++cache_gen;
+            values.erase(order.front());
+            order.pop_front();
+        }
+        order.push_back(key);
+        values.emplace(key, value);
+    }
+
+    void erase_handle(cudnnHandle_t handle) {
+        for (auto it = order.begin(); it != order.end();) {
+            if (!handle || std::get<cudnnHandle_t>(*it) == handle) {
+                values.erase(*it);
+                it = order.erase(it);
+            } else ++it;
+        }
+    }
+};
+
 std::mutex cache_mutex;
-std::map<Key, std::shared_ptr<ConvPlan>> plan_cache;
-std::map<Key, bool> unsupported;
-std::map<Key, bool> supported_probe_cache;
+FifoCache<std::shared_ptr<ConvPlan>> plan_cache;
+FifoCache<bool> unsupported;
+FifoCache<bool> supported_probe_cache;
+
+using DestroyHandle = void (*)(int, cudnnHandle_t);
+extern "C" void jt_cudnn_register_cache(void (*)(cudnnHandle_t, DestroyHandle), bool)
+    __attribute__((weak));
+
+void cleanup(cudnnHandle_t handle, DestroyHandle destroy) {
+    std::scoped_lock lock(probe_mutex, cache_mutex);
+    ++cache_gen;
+    plan_cache.erase_handle(handle);
+    unsupported.erase_handle(handle);
+    supported_probe_cache.erase_handle(handle);
+    if (!handle) {
+        for (auto& probe : probe_handles) destroy(probe.first, probe.second);
+        probe_handles.clear();
+    }
+}
+
+// Loaded after the wrapper. Detach while this DSO's maps are still alive.
+struct CacheRegistration {
+    CacheRegistration() {
+        if (jt_cudnn_register_cache) jt_cudnn_register_cache(cleanup, true);
+    }
+    ~CacheRegistration() {
+        if (jt_cudnn_register_cache) jt_cudnn_register_cache(cleanup, false);
+    }
+} registration;
+
+extern "C" void jt_cudnn_conv_epilogue_cache_stats(uint64_t* sizes) {
+    std::scoped_lock lock(probe_mutex, cache_mutex);
+    *sizes++ = cache_gen.load();
+    *sizes++ = probe_handles.size();
+    *sizes++ = plan_cache.values.size();
+    *sizes++ = unsupported.values.size();
+    *sizes++ = supported_probe_cache.values.size();
+}
+
 thread_local std::string last_error;
 
 fe::DataType_t io_type(int dtype) {
@@ -207,23 +281,25 @@ std::shared_ptr<ConvPlan> build_plan(
     Key key{dtype, act, graph_flags, n, cin, h, w, cout, kh, kw, sh, sw, ph, pw, dh, dw, handle};
     struct Recent {
         Key key{};
-        std::shared_ptr<ConvPlan> plan;
+        std::weak_ptr<ConvPlan> plan;
+        uint64_t generation = 0;
     };
     static thread_local Recent recent;
-    if (recent.plan && recent.key == key) return recent.plan;
+    if (recent.generation == cache_gen.load() && recent.key == key)
+        if (auto live = recent.plan.lock()) return live;
 
     std::lock_guard<std::mutex> lock(cache_mutex);
-    auto found = plan_cache.find(key);
-    if (found != plan_cache.end()) {
-        recent = {key, found->second};
-        return recent.plan;
+    auto found = plan_cache.values.find(key);
+    if (found != plan_cache.values.end()) {
+        recent = {key, found->second, cache_gen.load()};
+        return found->second;
     }
-    if (unsupported.count(key)) return nullptr;
+    if (unsupported.values.count(key)) return nullptr;
 
     auto entry = std::make_shared<ConvPlan>();
     if (!populate_graph(*entry, dtype, act, graph_flags,
                         n, cin, h, w, cout, kh, kw, sh, sw, ph, pw, dh, dw)) {
-        unsupported[key] = true;
+        unsupported.insert(key, true);
         return nullptr;
     }
     auto& graph = *entry->graph;
@@ -238,7 +314,7 @@ std::shared_ptr<ConvPlan> build_plan(
         status = graph.build(handle, {fe::HeurMode_t::A, fe::HeurMode_t::FALLBACK});
         if (status.is_bad() || graph.get_execution_plan_count() <= 0) {
             last_error = status.get_message();
-            unsupported[key] = true;
+            unsupported.insert(key, true);
             return nullptr;
         }
     }
@@ -252,8 +328,8 @@ std::shared_ptr<ConvPlan> build_plan(
     for (const auto& t : {entry->x, entry->w, entry->scale, entry->bias, entry->residual, entry->y})
         if (t) entry->bindings.emplace(t->get_uid(), nullptr);
 
-    plan_cache[key] = entry;
-    recent = {key, entry};
+    plan_cache.insert(key, entry);
+    recent = {key, entry, cache_gen.load()};
     return entry;
 }
 
@@ -309,19 +385,18 @@ int jt_cudnn_conv_epilogue_supported_host(
         int64_t cout, int64_t kh, int64_t kw,
         int64_t sh, int64_t sw, int64_t ph, int64_t pw,
         int64_t dh, int64_t dw) {
-    static std::mutex probe_mutex;
-    static cudnnHandle_t probe_handle = nullptr;
     std::lock_guard<std::mutex> lock(probe_mutex);
-    if (!probe_handle) {
-        if (cudnnCreate(&probe_handle) != CUDNN_STATUS_SUCCESS) {
-            probe_handle = nullptr;
-            return 0;
-        }
+    int device = -1;
+    if (cudaGetDevice(&device) != cudaSuccess) return 0;
+    auto& probe_handle = probe_handles[device];
+    if (!probe_handle && cudnnCreate(&probe_handle) != CUDNN_STATUS_SUCCESS) {
+        probe_handles.erase(device);
+        return 0;
     }
     const int graph_flags = flags & ~FLAG_BENCHMARK;
     Key key{dtype, act, graph_flags, n, cin, h, w, cout, kh, kw, sh, sw, ph, pw, dh, dw, probe_handle};
-    auto cached = supported_probe_cache.find(key);
-    if (cached != supported_probe_cache.end()) return cached->second ? 1 : 0;
+    auto cached = supported_probe_cache.values.find(key);
+    if (cached != supported_probe_cache.values.end()) return cached->second ? 1 : 0;
     try {
         // Lightweight support check: validate & check_support without invoking
         // build_plans (avoids NVRTC-compiling plans for intermediate graphs
@@ -329,7 +404,7 @@ int jt_cudnn_conv_epilogue_supported_host(
         ConvPlan probe;
         if (!populate_graph(probe, dtype, act, graph_flags,
                             n, cin, h, w, cout, kh, kw, sh, sw, ph, pw, dh, dw)) {
-            supported_probe_cache[key] = false;
+            supported_probe_cache.insert(key, false);
             return 0;
         }
         auto& g = *probe.graph;
@@ -337,11 +412,11 @@ int jt_cudnn_conv_epilogue_supported_host(
             && g.build_operation_graph(probe_handle).is_good()
             && g.create_execution_plans({fe::HeurMode_t::B, fe::HeurMode_t::A}).is_good()
             && g.check_support(probe_handle).is_good();
-        supported_probe_cache[key] = ok;
+        supported_probe_cache.insert(key, ok);
         return ok ? 1 : 0;
     } catch (const std::exception& e) {
         last_error = e.what();
-        supported_probe_cache[key] = false;
+        supported_probe_cache.insert(key, false);
         return 0;
     }
 }
