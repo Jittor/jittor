@@ -39,6 +39,15 @@ template<class Runner> auto acl_set_pad_nd(Runner& op, const vector<int64_t>& pa
 template<class Runner> void acl_set_pad_nd(Runner&, const vector<int64_t>&, double, long) {
     acl_data::internal_error("runner has no ConstantPadNd fields");
 }
+template<class Runner> auto acl_set_sort(Runner& op, bool stable, int64_t dim, bool descending, int)
+    -> decltype(op.stable = stable, op.dim = dim, op.descending = descending, void()) {
+    op.stable = stable;
+    op.dim = dim;
+    op.descending = descending;
+}
+template<class Runner> void acl_set_sort(Runner&, bool, int64_t, bool, long) {
+    acl_data::internal_error("runner has no Sort fields");
+}
 inline acl_data::AclAttrSchema acl_code_attribute_schema(const string& name) {
     using Type = acl_data::AclDataType;
     auto required = [](Type type) { acl_data::AclAttrField field; field.type=type; return field; };
@@ -864,6 +873,16 @@ void assign_acl_code_attributes(Runner& op, const acl_data::AclDecodedData& deco
     if (name == "Roll") {
         op.jt_name="roll";
         acl_set_roll(op, fields.at("shifts").int_values, fields.at("dims").int_values, 0);
+        return;
+    }
+    if (name == "Sort") {
+        op.jt_name="sort";
+        acl_set_sort(
+            op,
+            fields.at("stable").bool_value,
+            fields.at("dim").int_value,
+            fields.at("descending").bool_value,
+            0);
         return;
     }
     if (name == "MatMul") {

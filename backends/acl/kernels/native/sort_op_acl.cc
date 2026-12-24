@@ -6,6 +6,10 @@
 #include "sort_op_acl.h"
 
 namespace jittor {
+SortOpRunner::SortOpRunner()
+    : BaseOpRunner("Sort"), stable(false), dim(-1), descending(false) {
+    use_nchw = false;
+}
 SortOpRunner::SortOpRunner(bool stable, int64_t dim, bool descending)
     : BaseOpRunner("Sort"), stable(stable), dim(dim), descending(descending) {
     use_nchw = false;

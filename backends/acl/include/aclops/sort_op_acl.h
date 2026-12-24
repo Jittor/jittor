@@ -3,11 +3,12 @@
 
 namespace jittor {
 struct SortOpRunner : public BaseOpRunner {
+    SortOpRunner();
     SortOpRunner(bool stable, int64_t dim, bool descending);
-protected:
     bool stable;
     int64_t dim;
     bool descending;
+protected:
     void executeOp(AclOpRegistry::const_iterator &it) override;
 };
 

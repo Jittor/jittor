@@ -414,6 +414,9 @@ def scatter_reduce(x, dim, index, src, reduce, include_self=True):
     # Allocate helper buffers on `x`'s placement even when invoked through
     # Torch's functional wrapper (`torch.scatter_reduce`) under CPU frontend default.
     with device_scope_like(x, prefer_reference=True):
+        dispatched = try_dispatch("tensor.scatter_reduce", x, d, index, src, reduce, include_self)
+        if dispatched is not None:
+            return dispatched
         ones_like_index = jt.ones(index.shape, x.dtype)
         count = jt.misc._segment_reduce(x, d, index, ones_like_index, "add")
         hit = count > 0
