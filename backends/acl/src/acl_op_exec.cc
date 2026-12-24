@@ -887,7 +887,9 @@ namespace jittor
                  runner.add(_op->c, false);
                  runner.run();
              }
-             else if (_op->a->shape.size() == 2)
+             else if (_op->a->shape.size() == 2
+                      || (_op->a->shape.size() > 3
+                          && (!_op->a->is_contiguous() || !_op->b->is_contiguous())))
              {
                  AclExecutionRunner<MatMulOpRunner, false> runner;
                  runner.jt_name = _op->trans_b ? "matmul_trans_1"

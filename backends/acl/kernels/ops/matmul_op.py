@@ -38,13 +38,9 @@ def _allow_reduced_precision():
 
 
 def mapped_matmul(x1, x2, trans_a=False, trans_b=False, bias=None):
-    # BatchMatMulOpRunner collapses leading batch axes past rank 3 into a
-    # rank-3 descriptor; non-contiguous rank>3 views cannot have their batch
-    # strides folded in place, so materialize them before dispatch.
-    if x1.ndim > 3 and not x1._storage_is_contiguous():
-        x1 = x1.contiguous()
-    if x2.ndim > 3 and not x2._storage_is_contiguous():
-        x2 = x2.contiguous()
+    # MappedMatmulOp accepts strided layouts up to rank 4 directly via
+    # aclnnMatmul / aclnnBatchMatMul / aclnnAddmm, materializing only
+    # unsupported layouts inside the C++ op constructor.
     if bias is None:
         allow_hf32 = _allow_reduced_precision()
         eager_mm = getattr(jt.core, "_acl_eager_matmul", None)
@@ -87,9 +83,13 @@ def align_operands(x1, x2):
                 % (x1.dtype, list(x1.shape), x2.dtype, list(x2.shape)))
         batch.append(max(left, right))
     if list(x1.shape[:-2]) != batch:
-        x1 = x1.expand(batch + list(x1.shape[-2:])).contiguous()
+        x1 = x1.expand(batch + list(x1.shape[-2:]))
+        if rank > 4:
+            x1 = x1.contiguous()
     if list(x2.shape[:-2]) != batch:
-        x2 = x2.expand(batch + list(x2.shape[-2:])).contiguous()
+        x2 = x2.expand(batch + list(x2.shape[-2:]))
+        if rank > 4:
+            x2 = x2.contiguous()
     return x1, x2
 
 
@@ -119,18 +119,12 @@ class LinearBiasACL:
     def __call__(self, x, weight, bias):
         ndim = x.ndim
         if ndim == 2:
-            if not x._storage_is_contiguous():
-                x = x.contiguous()
             return mapped_matmul(x, weight, False, True, bias)
         if ndim == 1:
             if not x._storage_is_contiguous():
                 x = x.contiguous()
             return mapped_matmul(x.reshape((1, x.shape[0])), weight, False, True, bias).reshape((weight.shape[0],))
-        if not x._storage_is_contiguous():
-            x = x.contiguous()
         flat = x.reshape((-1, x.shape[-1]))
-        if not flat._storage_is_contiguous():
-            flat = flat.contiguous()
         out = mapped_matmul(flat, weight, False, True, bias)
         return out.reshape(list(x.shape[:-1]) + [weight.shape[0]])
 

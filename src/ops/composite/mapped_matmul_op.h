@@ -30,6 +30,7 @@ namespace jittor {
  */
 struct MappedMatmulOp : Op {
     static constexpr uint32 backend_mask = OpBackendAccelerator;
+    static constexpr bool accepts_storage_strides = true;
     Var* a, * b, * c;
     // Optional 1-D bias [out_features] folded into the 2-D GEMM epilogue
     // (aclnnAddmm on ACL). Empty for a plain matrix product.
