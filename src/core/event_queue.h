@@ -52,7 +52,21 @@ struct EventQueue {
     } worker;
 
     inline void flush() {
-        if (!PREDICT_BRANCH_NOT_TAKEN(pending_count.load(std::memory_order_acquire) != 0))
+        const bool has_tasks = PREDICT_BRANCH_NOT_TAKEN(
+            pending_count.load(std::memory_order_acquire) != 0);
+        Func hook = PREDICT_BRANCH_NOT_TAKEN(
+            drain_hook().load(std::memory_order_acquire) != nullptr)
+            ? drain_hook().exchange(nullptr, std::memory_order_acq_rel)
+            : nullptr;
+        if (!has_tasks && !hook)
+            return;
+        // Run the coalesced drain hook BEFORE `tasks` so a throwing user
+        // callback cannot strand completed delayed-free releases.
+        if (hook) {
+            RematerializationCallbackScope scope;
+            hook();
+        }
+        if (!has_tasks)
             return;
         while (true) {
             Func func = nullptr;
@@ -72,6 +86,12 @@ struct EventQueue {
             RematerializationCallbackScope scope;
             func();
         }
+    }
+
+    static std::atomic<Func>& drain_hook() noexcept;
+
+    static inline void request_drain(Func func) noexcept {
+        drain_hook().store(func, std::memory_order_release);
     }
 
     inline void push(Func func) {

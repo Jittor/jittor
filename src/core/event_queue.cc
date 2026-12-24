@@ -4,12 +4,26 @@
 // This file is subject to the terms and conditions defined in
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
+#include <type_traits>
 #include "core/event_queue.h"
 
 namespace jittor {
 
 #ifdef HAS_ACCELERATOR
 EventQueue event_queue;
+
+// Trivially-destructible, constant-initialized atomic in static storage:
+// no dynamic initialization and no teardown destructor, so late device-driver
+// host callbacks calling `EventQueue::request_drain()` cannot race with
+// `event_queue` destruction during static teardown.
+static std::atomic<EventQueue::Func> g_event_queue_drain_hook{nullptr};
+static_assert(
+    std::is_trivially_destructible<std::atomic<EventQueue::Func>>::value,
+    "EventQueue drain hook must have trivial static teardown");
+
+std::atomic<EventQueue::Func>& EventQueue::drain_hook() noexcept {
+    return g_event_queue_drain_hook;
+}
 
 void EventQueue::Worker::loop() {
     while (true) {
