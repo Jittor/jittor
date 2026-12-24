@@ -8,6 +8,7 @@
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
 #include <algorithm>
+#include <climits>
 #include "core/var.h"
 #include "ops/composite/arg_reduce_op.h"
 #include <vector>
@@ -40,50 +41,72 @@ ArgReduceOp::ArgReduceOp(Var* x, NanoString op, int dim, bool keepdims)
     if (backend != BackendId::Cpu) {
         if (has_op_capability(backend, OpCapability::SegmentedArgReduce)) {
             int dims = x->shape.size();
-            bool need_transpose = (dim != dims - 1);
-            VarPtr tranpose1;
-            if (need_transpose) {
-                vector<int64> axes;
-                axes.reserve(dims);
-                for (int i = 0; i < dims; ++i)
-                    if (i != dim)
-                        axes.push_back(i);
-                axes.push_back(dim);
-                tranpose1 = make_transpose(x, axes);
-            } else {
-                tranpose1 = x;
-            }
-
-            int m = 1;
-            for (int i = 0; i < dims - 1; ++i) {
-                m *= tranpose1->shape[i];
-            }
-            int n = tranpose1->shape[dims - 1];
-            auto one = make_array(&n, {}, ns_int32);
-            auto offsets1 = make_index({m+1}, 0, ns_int32);
-            auto offsets = make_binary(one, offsets1, ns_multiply);
-            auto segmented_reduce = find_op_capability<std::vector<VarPtr>, Var*, Var*, NanoString, bool>(
-                backend, OpCapability::SegmentedArgReduce, tranpose1, offsets, op, keepdims);
-            if (segmented_reduce) {
-                auto var = segmented_reduce(tranpose1, offsets, op, keepdims);
-                if (keepdims && need_transpose) {
-                    vector<int64> axes2;
-                    axes2.reserve(dims);
-                    for (int i = 0; i < dims; ++i) {
-                        if (i == dim) axes2.push_back(dims - 1);
-                        if (i < dims - 1) axes2.push_back(i);
-                    }
-                    auto tranpose2_0 = make_transpose(var[0], axes2);
-                    auto tranpose2_1 = make_transpose(var[1], axes2);
-                    forward(tranpose2_0);
-                    forward(tranpose2_1);
+            bool fits_int32_offsets = (dims > 0 && dim >= 0 && dim < dims);
+            int64 m = 1;
+            int64 n = 0;
+            if (fits_int32_offsets) {
+                n = x->shape[dim];
+                if (n < 0 || n > INT_MAX) {
+                    fits_int32_offsets = false;
                 } else {
-                    auto tranpose2_0 = var[0];
-                    auto tranpose2_1 = var[1];
-                    forward(tranpose2_0);
-                    forward(tranpose2_1);
+                    for (int i = 0; i < dims; ++i) {
+                        if (i == dim) continue;
+                        int64 d = x->shape[i];
+                        if (d < 0 || (d > 0 && m > (INT_MAX - 1) / d)) {
+                            fits_int32_offsets = false;
+                            break;
+                        }
+                        m *= d;
+                    }
+                    if (fits_int32_offsets && m > INT_MAX - 1)
+                        fits_int32_offsets = false;
+                    if (fits_int32_offsets && m > 0 && n > INT_MAX / m)
+                        fits_int32_offsets = false;
                 }
-                return;
+            }
+            if (fits_int32_offsets) {
+                bool need_transpose = (dim != dims - 1);
+                VarPtr tranpose1;
+                if (need_transpose) {
+                    vector<int64> axes;
+                    axes.reserve(dims);
+                    for (int i = 0; i < dims; ++i)
+                        if (i != dim)
+                            axes.push_back(i);
+                    axes.push_back(dim);
+                    tranpose1 = make_transpose(x, axes);
+                } else {
+                    tranpose1 = x;
+                }
+
+                int m32 = static_cast<int>(m);
+                int n32 = static_cast<int>(n);
+                auto one = make_array(&n32, {}, ns_int32);
+                auto offsets1 = make_index({m32 + 1}, 0, ns_int32);
+                auto offsets = make_binary(one, offsets1, ns_multiply);
+                auto segmented_reduce = find_op_capability<std::vector<VarPtr>, Var*, Var*, NanoString, bool>(
+                    backend, OpCapability::SegmentedArgReduce, tranpose1, offsets, op, keepdims);
+                if (segmented_reduce) {
+                    auto var = segmented_reduce(tranpose1, offsets, op, keepdims);
+                    if (keepdims && need_transpose) {
+                        vector<int64> axes2;
+                        axes2.reserve(dims);
+                        for (int i = 0; i < dims; ++i) {
+                            if (i == dim) axes2.push_back(dims - 1);
+                            if (i < dims - 1) axes2.push_back(i);
+                        }
+                        auto tranpose2_0 = make_transpose(var[0], axes2);
+                        auto tranpose2_1 = make_transpose(var[1], axes2);
+                        forward(tranpose2_0);
+                        forward(tranpose2_1);
+                    } else {
+                        auto tranpose2_0 = var[0];
+                        auto tranpose2_1 = var[1];
+                        forward(tranpose2_0);
+                        forward(tranpose2_1);
+                    }
+                    return;
+                }
             }
         }
     }
@@ -152,6 +175,8 @@ void ArgReduceOp::infer_shape() {
     USER_INDEX_CHECKop(dim,<,(int)x->shape.size()) << "Invalid dim for arg_reduce op '" >> op.to_cstring()
         >> "': dim out of range, expected dim in [" >> -(int)x->shape.size()
         >> ", " >> (int)x->shape.size()-1 >> "] for input with shape" << x->shape >> ".";
+    USER_CHECK(x->shape[dim] <= INT_MAX)
+        << "arg_reduce reduction dimension exceeds int32 index range: got " << x->shape[dim];
     NanoVector shape;
     for (int i = 0; i < x->shape.size(); ++i) {
         if (i == dim) {
@@ -206,21 +231,28 @@ void ArgReduceOp::jit_run() {
 
     @for(d, 0, DIM, for (index_t i@d=0; i@d < xshape@d; i@d++))
     @for(d, DIM+1, XDIM, for (index_t i@d=0; i@d < xshape@d; i@d++)) {
-        auto yid = 0@for(d, 0, DIM, + i@d * ystride@d);
+        index_t yid = 0@for(d, 0, DIM, + i@d * ystride@d);
         @if(KEEPDIMS, yid += 0 @for(d, DIM + 1, XDIM, + i@d * ystride@d), yid += 0 @for(d, DIM + 1, XDIM, + i@d * ystride@{d-1}));
 
-        auto x0id = 0@for(d, 0, DIM, + i@d * xstride@d);
+        index_t x0id = 0@for(d, 0, DIM, + i@d * xstride@d);
         x0id += 0 @for(d, DIM + 1, XDIM, + i@d * xstride@d);
 
-        y_keyp[yid] = xp[x0id];
-        yp[yid] = 0;
-
-        for (index_t i@DIM=0; i@DIM < xshape@DIM; i@DIM++){
-            auto xid = @for(d, 0, XDIM, + i@d * xstride@d);
-            if (xp[xid]@CMP@@y_keyp[yid]) {
-                y_keyp[yid] = xp[xid];
-                yp[yid] = i@DIM;
+        if (xshape@DIM > 0) {
+            Tx best_v = xp[x0id];
+            index_t best_i = 0;
+            for (index_t i@DIM=1; i@DIM < xshape@DIM; i@DIM++){
+                index_t xid = 0 @for(d, 0, XDIM, + i@d * xstride@d);
+                Tx v = xp[xid];
+                if ((v != v && best_v == best_v) || (v@CMP@@best_v)) {
+                    best_v = v;
+                    best_i = i@DIM;
+                }
             }
+            y_keyp[yid] = best_v;
+            yp[yid] = best_i;
+        } else {
+            y_keyp[yid] = Tx(0);
+            yp[yid] = 0;
         }
     }
 }
