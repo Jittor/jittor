@@ -73,3 +73,23 @@ def test_fp32_gelu_tanh_training_forward_and_backward_precision(device):
     max_bwd = float(np.max(np.abs(actual_bwd - expected_bwd)))
     assert max_fwd < 1e-6, f"FP32 training gelu(tanh) fwd max_abs={max_fwd:.6g} exceeds 1e-6"
     assert max_bwd < 2e-6, f"FP32 training gelu(tanh) bwd max_abs={max_bwd:.6g} exceeds 2e-6"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("width", [127, 128, 129])
+def test_cuda_tanh_gelu_vector_tail_with_nonuniform_gradient(width):
+    """Cover full vectors and both sides of the boundary on sequence inputs."""
+    from _device_assertions import require_residency
+
+    values = np.linspace(-4, 4, 23 * width, dtype=np.float32).reshape(1, 23, width)
+    upstream = np.linspace(-1, 1, values.size, dtype=np.float32).reshape(values.shape)
+    with forbid_backend_fallbacks():
+        x = torch.tensor(values, device="cuda", requires_grad=True)
+        y = F.gelu(x, approximate="tanh")
+        y.backward(torch.tensor(upstream, device="cuda"))
+        require_residency(y, "cuda")
+        require_residency(x.grad, "cuda")
+        np.testing.assert_allclose(y.detach().cpu().numpy(), _gelu_tanh_f64(values),
+                                   atol=1e-6, rtol=1e-5)
+        np.testing.assert_allclose(x.grad.cpu().numpy(), upstream * _gelu_tanh_grad_f64(values),
+                                   atol=2e-6, rtol=1e-5)
