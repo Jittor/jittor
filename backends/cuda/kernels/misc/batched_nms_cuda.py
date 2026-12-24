@@ -9,6 +9,23 @@ _HEADER = r"""
 namespace jittor {
 constexpr int nms_word_bits = 32;
 constexpr int nms_mask_threads = 256;
+// W = ceil(L/32). Each of the first W-1 blocks uses 32*(W-block)
+// words, and each remaining row uses one: L + 16*W*(W-1) in total.
+// For W <= 126, 16*W*(W-1) <= 63*32*(W-1) <= 63*L. Thus even
+// the shortest class in each packed bucket fits its L*64 allocation.
+constexpr int nms_max_packed_words = 126;
+
+// Index of the diagonal word. The first block rows each skip zero
+// words, the next 32 skip one each, and so on.
+__device__ static inline int64_t nms_mask_start(
+        int row, int begin, int words, int active_words) {
+    const int r = row - begin;
+    const int block = r / nms_word_bits;
+    if (active_words <= words) return int64_t(row) * words + block;
+    const int64_t offset = int64_t(block) * 32 * active_words
+        - int64_t(16) * block * (block - 1) + (r % 32) * (active_words - block);
+    return int64_t(begin) * words + offset;
+}
 
 template<class T>
 __global__ static void find_nms_groups(
@@ -33,14 +50,22 @@ __global__ static void set_nms_ranges(const int2* groups, const int* count, int2
 }
 
 template<class T, class Math>
-__device__ static inline bool nms_overlap(const T* a, const T* b, float threshold) {
-    const T width = max(T(0), min(a[2], b[2]) - max(a[0], b[0]));
-    const T height = max(T(0), min(a[3], b[3]) - max(a[1], b[1]));
-    const Math intersection = Math(width) * Math(height);
-    const Math area_a = (Math(a[2]) - Math(a[0])) * Math(a[3] - a[1]);
-    const Math area_b = (Math(b[2]) - Math(b[0])) * Math(b[3] - b[1]);
-    return intersection / (area_a + area_b - intersection) > threshold;
-}
+struct NmsBox {
+    T a0, a1, a2, a3;
+    Math area;
+
+    __device__ explicit NmsBox(const T* a)
+        : a0(a[0]), a1(a[1]), a2(a[2]), a3(a[3]),
+          area((Math(a2) - Math(a0)) * Math(a3 - a1)) {}
+
+    __device__ bool overlaps(const T* b, float threshold) const {
+        const T width = max(T(0), min(a2, b[2]) - max(a0, b[0]));
+        const T height = max(T(0), min(a3, b[3]) - max(a1, b[1]));
+        const Math intersection = Math(width) * Math(height);
+        const Math area_b = (Math(b[2]) - Math(b[0])) * Math(b[3] - b[1]);
+        return intersection / (area + area_b - intersection) > threshold;
+    }
+};
 
 template<class T, class Math>
 __global__ static void build_nms_masks(
@@ -51,16 +76,19 @@ __global__ static void build_nms_masks(
     if (row >= size) return;
     const int2 span = ranges[row];
     const int length = span.y - span.x;
-    if (length > words * nms_word_bits) return;
+    if (length > nms_max_packed_words * nms_word_bits) return;
     const int lane = threadIdx.x % nms_word_bits;
-    const int end_word = (length + nms_word_bits - 1) / nms_word_bits;
-    for (int word = (row - span.x) / nms_word_bits + blockIdx.y;
-             word < end_word; word += gridDim.y) {
+    const int first = (row - span.x) / nms_word_bits;
+    const int active_words = (length + nms_word_bits - 1) / nms_word_bits;
+    if (first + blockIdx.y >= active_words) return;
+    const NmsBox<T, Math> a(boxes + int64_t(row) * 4);
+    uint32_t* mask = masks + nms_mask_start(row, span.x, words, active_words);
+    for (int word = first + blockIdx.y; word < active_words; word += gridDim.y) {
         const int other = span.x + word * nms_word_bits + lane;
         const bool suppressed = other > row && other < span.y &&
-            nms_overlap<T, Math>(boxes + int64_t(row) * 4, boxes + int64_t(other) * 4, threshold);
+            a.overlaps(boxes + int64_t(other) * 4, threshold);
         const uint32_t bits = __ballot_sync(0xffffffffu, suppressed);
-        if (lane == 0) masks[int64_t(row) * words + word] = bits;
+        if (lane == 0) mask[word - first] = bits;
     }
 }
 
@@ -72,7 +100,7 @@ __global__ static void select_nms_boxes(
     for (int group = blockIdx.x; group < *group_count; group += gridDim.x) {
         const int2 span = groups[group];
         const int length = span.y - span.x;
-        if (length > words * nms_word_bits) {
+        if (length > nms_max_packed_words * nms_word_bits) {
             // Bounded scratch for large classes. Compare only surviving rows.
             for (int i = span.x + threadIdx.x; i < span.y; i += blockDim.x) flags[i] = 0;
             for (int i = span.x; i < span.y; ++i) {
@@ -80,7 +108,8 @@ __global__ static void select_nms_boxes(
                 if (flags[i]) continue;
                 if (threadIdx.x == 0) keep[score_ranks[i]] = true;
                 for (int j = i + 1 + threadIdx.x; j < span.y; j += blockDim.x)
-                    if (nms_overlap<T, Math>(boxes + int64_t(i) * 4, boxes + int64_t(j) * 4, threshold))
+                    if (NmsBox<T, Math>(boxes + int64_t(i) * 4).overlaps(
+                            boxes + int64_t(j) * 4, threshold))
                         flags[j] = 1;
             }
             __syncthreads();
@@ -97,10 +126,10 @@ __global__ static void select_nms_boxes(
                 const int lane = __ffs(next) - 1;
                 const int row = base + lane;
                 if (threadIdx.x == 0) keep[score_ranks[row]] = true;
-                const uint32_t* mask = masks + int64_t(row) * words;
+                const uint32_t* mask = masks + nms_mask_start(row, span.x, words, active_words);
                 __syncthreads();
                 for (int j = word + threadIdx.x; j < active_words; j += blockDim.x)
-                    removed[j] |= mask[j] | (j == word ? 1u << lane : 0u);
+                    removed[j] |= mask[j - word] | (j == word ? 1u << lane : 0u);
                 __syncthreads();
             }
         }
@@ -127,7 +156,11 @@ _LAUNCH = r"""
     const dim3 mask_blocks((size - 1) / (nms_mask_threads / nms_word_bits) + 1, min(words, 4));
     build_nms_masks<in0_type, Math><<<mask_blocks, nms_mask_threads>>>(
         in0_p, ranges, size, words, out3_p, threshold);
-    select_nms_boxes<in0_type, Math><<<group_blocks, 64, words * sizeof(uint32_t)>>>(
+    const int max_active_words = size > words * nms_word_bits ? nms_max_packed_words : words;
+    // Use more lanes for the strided comparisons when a class can exceed
+    // the packed limit. Keep the original block size for mask-only inputs.
+    const int select_threads = size > nms_max_packed_words * nms_word_bits ? 128 : 64;
+    select_nms_boxes<in0_type, Math><<<group_blocks, select_threads, max_active_words * sizeof(uint32_t)>>>(
         in0_p, in2_p, groups, count, out3_p, out5_p, out0_p, words, threshold);
     CHECK(0 == cudaGetLastError());
 """
