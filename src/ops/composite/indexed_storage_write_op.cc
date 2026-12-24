@@ -1,8 +1,10 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <mutex>
 #include "ops/composite/indexed_storage_write_op.h"
 #include "core/var.h"
+#include "runtime/async_exec.h"
 #include "runtime/device.h"
 #include "runtime/graph_capture.h"
 #include "ops/op_register.h"
@@ -121,15 +123,27 @@ void IndexedStorageWriteOp::jit_run() {
         }
     }
     if (!graph_capture_active()) {
-        x->note_storage_mutation();
-        if (x->autograd_alias) ++*x->autograd_alias->version;
+        // Deduplicate shared storage-version tokens when storage_root != x
+        // (e.g., view write where Var::share_with() shares one token) so a
+        // single write increments the logical storage version once, matching
+        // graph_capture.cc replay semantics.
+        auto x_sv = x->storage_version_token();
+        x_sv->value.fetch_add(1, std::memory_order_relaxed);
         if (storage_root && storage_root != x) {
-            storage_root->note_storage_mutation();
-            if (storage_root->autograd_alias
-                    && (!x->autograd_alias
-                        || storage_root->autograd_alias->version != x->autograd_alias->version))
-                ++*storage_root->autograd_alias->version;
+            auto root_sv = storage_root->storage_version_token();
+            if (root_sv != x_sv)
+                root_sv->value.fetch_add(1, std::memory_order_relaxed);
         }
+        // Under async_execution=1, jit_run() executes on the async worker with
+        // graph_mutation_mutex() suspended (exec_runner.cc:loop_unlocked).
+        // graph_mutation_mutex() is the synchronization contract protecting both
+        // autograd_alias shared_ptr publication and *version updates between the
+        // worker and main-thread bindings (GraphEntryScope).
+        std::unique_lock<GraphMutationMutex> graph_lock(
+            graph_mutation_mutex(), std::defer_lock);
+        if (async_exec_inflight.load(std::memory_order_acquire) != 0)
+            graph_lock.lock();
+        x->note_autograd_alias_mutation(storage_root);
     } else {
         graph_record_mutated_storage(mutation_id, x);
         if (storage_root && storage_root != x)
