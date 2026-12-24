@@ -296,9 +296,7 @@ def test_acl_adamw_scalar_tensor_lr_updates_weights():
 def test_acl_adamw_aclnn_fallback_respects_live_header_lr_and_found_inf():
     """Regression (P0): when AscendC is disabled (ACL_FUSED_ADAMW_ASCENDC=0),
     aclnnApplyAdamWV2 fallback must read live-header LR, step, and found_inf."""
-    import os
-    import subprocess
-    import sys
+    from _helpers.child_process import run_python_child
 
     code = r"""
 import numpy as np
@@ -341,9 +339,11 @@ with jt.flag_scope(use_cuda=1, backend_fallback="error"):
     np.testing.assert_array_equal(m_skip[0].numpy(), np.zeros((8, 8), dtype=np.float32))
     np.testing.assert_array_equal(v_skip[0].numpy(), np.zeros((8, 8), dtype=np.float32))
 """
-    env = os.environ.copy()
-    env["ACL_FUSED_ADAMW_ASCENDC"] = "0"
-    proc = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=120)
+    proc = run_python_child(
+        ["-c", code],
+        env={"ACL_FUSED_ADAMW_ASCENDC": "0"},
+        timeout=120,
+    )
     assert proc.returncode == 0, f"fallback test failed:\nstdout={proc.stdout}\nstderr={proc.stderr}"
 
 

@@ -17,15 +17,14 @@ Covers:
 from pathlib import Path
 import json
 import os
-import signal
 import subprocess
-import sys
 import tempfile
 import textwrap
 
 import numpy as np
 import pytest
 import jittor as jt
+from _helpers.child_process import run_python_child
 
 
 _ROOT = Path(__file__).resolve().parents[4]
@@ -70,28 +69,9 @@ def _visible_ascend_devices():
         return []
 
 
-def _run_subprocess_clean(cmd, env, timeout=120):
-    proc = subprocess.Popen(
-        cmd,
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=True,
-    )
-    try:
-        stdout, stderr = proc.communicate(timeout=timeout)
-        return proc.returncode, stdout, stderr
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        stdout, stderr = proc.communicate()
-        raise AssertionError(
-            f"Command timed out after {timeout}s: {' '.join(cmd)}\n"
-            f"stdout={stdout[-1000:]}\nstderr={stderr[-1000:]}"
-        )
+def _run_python_clean(args, env, timeout=120):
+    proc = run_python_child(args, env=env, inherit=False, timeout=timeout)
+    return proc.returncode, proc.stdout, proc.stderr
 
 
 _COMMON_HEADER = textwrap.dedent(r"""
@@ -224,8 +204,8 @@ def _get_single_rank_oracle(dtype_name, device_id):
             if k.startswith("JT_HCCL_"):
                 env.pop(k, None)
         env["ASCEND_RT_VISIBLE_DEVICES"] = str(device_id)
-        rc, stdout, stderr = _run_subprocess_clean(
-            [sys.executable, script_py, dtype_name, out_prefix],
+        rc, stdout, stderr = _run_python_clean(
+            [script_py, dtype_name, out_prefix],
             env=env,
             timeout=120,
         )
@@ -262,15 +242,15 @@ def test_hccl_ddp_bucket_overlap_matches_exact_oracle(sync_mode, dtype_name):
         env = os.environ.copy()
         env["JT_HCCL_COLLECTIVE_SYNC"] = sync_mode
         env.pop("ASCEND_RT_VISIBLE_DEVICES", None)
-        cmd = [
-            sys.executable, "-m", "jittor.distributed.launch",
+        args = [
+            "-m", "jittor.distributed.launch",
             "--backend", "hccl",
             "-n", "2",
             "--device-ids", dev_pair,
             "--log-dir", log_dir,
             worker_py, dtype_name, out_prefix,
         ]
-        rc, stdout, stderr = _run_subprocess_clean(cmd, env=env, timeout=120)
+        rc, stdout, stderr = _run_python_clean(args, env=env, timeout=120)
         if rc != 0:
             r0 = Path(log_dir) / "rank0.log"
             r1 = Path(log_dir) / "rank1.log"
@@ -299,7 +279,6 @@ def test_hccl_ddp_bucket_overlap_matches_exact_oracle(sync_mode, dtype_name):
 
 
 _EDGE_GUARD_WORKER = textwrap.dedent(r"""
-import sys
 import numpy as np
 import jittor as jt
 jt.flags.use_cuda = 1
@@ -350,15 +329,15 @@ def test_hccl_ddp_bucket_guards_live_outputs_and_cpu_pending_grad():
             f.write(_EDGE_GUARD_WORKER)
         env = os.environ.copy()
         env.pop("ASCEND_RT_VISIBLE_DEVICES", None)
-        cmd = [
-            sys.executable, "-m", "jittor.distributed.launch",
+        args = [
+            "-m", "jittor.distributed.launch",
             "--backend", "hccl",
             "-n", "2",
             "--device-ids", dev_pair,
             "--log-dir", log_dir,
             worker_py,
         ]
-        rc, stdout, stderr = _run_subprocess_clean(cmd, env=env, timeout=120)
+        rc, stdout, stderr = _run_python_clean(args, env=env, timeout=120)
         if rc != 0:
             r0 = Path(log_dir) / "rank0.log"
             r1 = Path(log_dir) / "rank1.log"
