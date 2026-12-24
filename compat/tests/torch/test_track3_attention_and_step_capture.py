@@ -242,3 +242,39 @@ def test_exact_causal_cache_hits_across_distinct_slice_views_and_invalidates():
         assert called[0] == 1
     finally:
         jt_attn._make_on_device = orig_make
+
+
+def test_collect_pending_inputs_handles_cycles_and_deduplicates():
+    """P2-2: cyclic containers must not recurse infinitely and duplicate Vars deduplicate."""
+    from jittor._runtime.step_capture import _collect_pending_inputs
+
+    v = jt.ones((4,)) + 1.0
+    cyc = [v]
+    cyc.append(cyc)
+    d = {"x": v, "list": cyc}
+    d["self"] = d
+    pending = _collect_pending_inputs((cyc, v), {"d": d})
+    assert pending is not None and len(pending) == 1
+    assert pending[0].var_ptr == v.var_ptr
+
+
+def test_torch_diff_prepend_uses_pure_ops_under_step_capture():
+    """P1-6: torch.diff(..., prepend=...) avoids setitem so guarded predicates succeed."""
+    pos = torch.arange(16, device="cuda").unsqueeze(0)
+    expected = torch.ones((1, 16), device="cuda", dtype=pos.dtype)
+
+    def fn(p):
+        first = p[:, :1] - 1
+        d = torch.diff(p, prepend=first, dim=-1)
+        return (d != 1).cumsum(-1)
+
+    cap = jt.capture_step(fn)
+    out = cap(pos)
+    assert int(out.abs().sum().item()) == 0
+    out2 = cap(pos)
+    assert int(out2.abs().sum().item()) == 0
+    # Non-trivial packed positions still compute exact diffs.
+    packed = torch.tensor([[0, 1, 2, 0, 1, 2, 3, 0]], device="cuda")
+    first_p = packed[:, :1] - 1
+    diff_p = torch.diff(packed, prepend=first_p, dim=-1)
+    assert diff_p.cpu().tolist() == [[1, 1, 1, -2, 1, 1, 1, -3]]

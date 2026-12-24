@@ -645,14 +645,23 @@ def _install_fast_autotuner_hooks(at_mod, _backend=None):
                     config = cache.get(key)
                     if config is not None and config.pre_hook is None:
                         self.best_config = config
-                        all_kw = getattr(config, "_jt_all_kwargs", None)
-                        if all_kw is None:
+                        cfg_snap = (
+                            tuple(config.kwargs.items()) if config.kwargs else (),
+                            config.num_warps,
+                            config.num_stages,
+                            config.num_ctas,
+                            getattr(config, "maxnreg", None),
+                            config.pre_hook,
+                        )
+                        if getattr(config, "_jt_cfg_snap", None) != cfg_snap:
                             all_kw = config.all_kwargs()
                             config._jt_all_kwargs = all_kw
-                        disj = getattr(config, "_jt_disjoint_keys", None)
-                        if disj is None:
-                            disj = set()
-                            config._jt_disjoint_keys = disj
+                            config._jt_disjoint_keys = set()
+                            config._jt_merged_bkeys = {}
+                            config._jt_cfg_snap = cfg_snap
+                        else:
+                            all_kw = config._jt_all_kwargs
+                        disj = config._jt_disjoint_keys
                         if kw_keys in disj or all_kw.keys().isdisjoint(kwargs):
                             if len(disj) < 32:
                                 disj.add(kw_keys)
@@ -664,10 +673,7 @@ def _install_fast_autotuner_hooks(at_mod, _backend=None):
                                 warmup = kwargs.pop("warmup", False)
                                 if grid is not None and not warmup:
                                     kwargs.update(all_kw)
-                                    bkeys = getattr(config, "_jt_merged_bkeys", None)
-                                    if bkeys is None:
-                                        bkeys = {}
-                                        config._jt_merged_bkeys = bkeys
+                                    bkeys = config._jt_merged_bkeys
                                     is_cg = callable(grid)
                                     mk = (len(args), kw_keys, is_cg)
                                     bkey = bkeys.get(mk)

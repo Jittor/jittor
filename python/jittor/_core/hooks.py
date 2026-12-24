@@ -112,6 +112,16 @@ class _ModuleBackwardHooks:
         return result
 
 
+_HOOKED_VAR_IDS = set()
+
+
+def has_registered_grad_hook(v):
+    st = getattr(v, "_jittor_gradient_hooks", None)
+    if st is not None and bool(getattr(st, "hooks", None)):
+        return True
+    return getattr(v, "id", None) in _HOOKED_VAR_IDS
+
+
 class _TensorGradientHooks:
     def __init__(self):
         self.hooks = {}
@@ -152,11 +162,16 @@ def register_hook(v, hook):
     key = state.next_id
     state.next_id += 1
     state.hooks[key] = hook
+    var_id = getattr(v, "id", None)
+    if var_id is not None:
+        _HOOKED_VAR_IDS.add(var_id)
     reference = weakref.ref(state)
     def remove():
         current = reference()
         if current is not None:
             current.hooks.pop(key, None)
+            if not current.hooks and var_id is not None:
+                _HOOKED_VAR_IDS.discard(var_id)
     return _RemovableHandle(remove, key)
 
 Var.register_hook = register_hook

@@ -1322,6 +1322,7 @@ def _record_pending_log_softmax(out, src):
             base_ver = unit_base._saved_storage_version()
         except TypeError:
             base_ref = None
+    lp_req_grad = (not jt.flags.no_grad) and (not out.is_stop_grad())
     _PENDING_LOG_SOFTMAX[out.var_ptr] = (
         out.id,
         out._producer_op(),
@@ -1332,30 +1333,32 @@ def _record_pending_log_softmax(out, src):
         base_id,
         base_ver,
         base_ref,
+        lp_req_grad,
     )
 
 
-def lookup_pending_log_softmax(var):
-    """Return the unmaterialized source logits if ``var`` is a pending last-dim log_softmax."""
+def lookup_pending_log_softmax_with_grad(var):
+    """Return ``(src, lp_requires_grad)`` if ``var`` is a pending last-dim log_softmax."""
     if not _PENDING_LOG_SOFTMAX or not isinstance(var, jt.Var) or var.is_finished:
-        return None
+        return None, False
     entry = _PENDING_LOG_SOFTMAX.get(var.var_ptr)
     if entry is None:
-        return None
-    node_id, prod_op, ver, src_id, src_ver, src_ref, base_id, base_ver, base_ref = entry
+        return None, False
+    node_id, prod_op, ver, src_id, src_ver, src_ref, base_id, base_ver, base_ref, lp_req_grad = entry
     if (var.id != node_id
             or var._producer_op() != prod_op
             or var._saved_storage_version() != ver):
-        return None
+        return None, False
     ins = var._inputs()
     if len(ins) != 1 or ins[0].id != src_id:
-        return None
+        return None, False
+    eff_req_grad = bool(lp_req_grad) and (not var.is_stop_grad())
     orig = src_ref() if src_ref is not None else None
     src = orig if (isinstance(orig, jt.Var) and orig.id == src_id) else ins[0]
     src_shape = tuple(int(d) for d in var.shape)
     if (src._saved_storage_version() != src_ver
             or tuple(int(d) for d in src.shape) != src_shape):
-        return None
+        return None, False
     # If the temporary slice wrapper (e.g. inline ``F.log_softmax(x[0], -1).gather(...)``)
     # was collected before gather ran, unwrap via the captured live parent base tensor.
     if (orig is None and base_ref is not None):
@@ -1363,7 +1366,13 @@ def lookup_pending_log_softmax(var):
         if (isinstance(base, jt.Var) and base.id == base_id
                 and base._saved_storage_version() == base_ver
                 and tuple(int(d) for d in base.shape) == (1,) + src_shape):
-            return base.reshape(src_shape)
+            return base.reshape(src_shape), eff_req_grad
+    return src, eff_req_grad
+
+
+def lookup_pending_log_softmax(var):
+    """Return the unmaterialized source logits if ``var`` is a pending last-dim log_softmax."""
+    src, _ = lookup_pending_log_softmax_with_grad(var)
     return src
 
 
@@ -1408,12 +1417,16 @@ __device__ __forceinline__ void jt_ent_unpack2(uint32_t packed, float& a, float&
     }
 }
 
+template <int IEEE_NEG_INF>
 __device__ __forceinline__ void jt_ent_add1(float& m, float& s, float& t, float v) {
     if (isnan(v) || isnan(m) || v == INFINITY) {
         m = NAN; s = NAN; t = NAN;
         return;
     }
-    if (v == -INFINITY) return;
+    if (v == -INFINITY) {
+        if constexpr (IEEE_NEG_INF) { m = NAN; s = NAN; t = NAN; }
+        return;
+    }
     if (s == 0.0f) {
         m = v; s = 1.0f; t = 0.0f;
     } else if (v > m) {
@@ -1437,12 +1450,19 @@ __device__ __forceinline__ void jt_ent_add1(float& m, float& s, float& t, float 
     }
 }
 
+template <int IEEE_NEG_INF>
 __device__ __forceinline__ void jt_ent_add4(
     float& m, float& s, float& t, float v0, float v1, float v2, float v3
 ) {
     if (isnan(m) || isnan(v0) || isnan(v1) || isnan(v2) || isnan(v3)) {
         m = NAN; s = NAN; t = NAN;
         return;
+    }
+    if constexpr (IEEE_NEG_INF) {
+        if (v0 == -INFINITY || v1 == -INFINITY || v2 == -INFINITY || v3 == -INFINITY) {
+            m = NAN; s = NAN; t = NAN;
+            return;
+        }
     }
     float lm = fmaxf(fmaxf(v0, v1), fmaxf(v2, v3));
     if (lm == INFINITY) {
@@ -1476,11 +1496,19 @@ __device__ __forceinline__ void jt_ent_add4(
     }
 }
 
+template <int IEEE_NEG_INF>
 __device__ __forceinline__ void jt_ent_add8(
     float& m, float& s, float& t,
     float v0, float v1, float v2, float v3,
     float v4, float v5, float v6, float v7
 ) {
+    if constexpr (IEEE_NEG_INF) {
+        if (v0 == -INFINITY || v1 == -INFINITY || v2 == -INFINITY || v3 == -INFINITY
+            || v4 == -INFINITY || v5 == -INFINITY || v6 == -INFINITY || v7 == -INFINITY) {
+            m = NAN; s = NAN; t = NAN;
+            return;
+        }
+    }
     if (isnan(m) || isnan(v0) || isnan(v1) || isnan(v2) || isnan(v3)
             || isnan(v4) || isnan(v5) || isnan(v6) || isnan(v7)) {
         m = NAN; s = NAN; t = NAN;
@@ -1558,7 +1586,7 @@ __device__ __forceinline__ void jt_ent_merge(
     }
 }
 
-template <int DTYPE, int THREADS, int SAVE_STATS>
+template <int DTYPE, int THREADS, int SAVE_STATS, int IEEE_NEG_INF>
 __global__ __launch_bounds__(THREADS) static void jt_fused_entropy_fwd_k(
     const void* __restrict__ xp, void* __restrict__ out_p,
     float* __restrict__ stats_p, int64_t N, int64_t C, float out_sign
@@ -1582,13 +1610,13 @@ __global__ __launch_bounds__(THREADS) static void jt_fused_entropy_fwd_k(
                 const float4* rx4 = reinterpret_cast<const float4*>(rx);
                 for (int64_t i = tid; i < c4; i += THREADS) {
                     float4 v = rx4[i];
-                    jt_ent_add4(m, s, t, v.x, v.y, v.z, v.w);
+                    jt_ent_add4<IEEE_NEG_INF>(m, s, t, v.x, v.y, v.z, v.w);
                 }
                 for (int64_t c = (c4 << 2) + tid; c < C; c += THREADS) {
-                    jt_ent_add1(m, s, t, rx[c]);
+                    jt_ent_add1<IEEE_NEG_INF>(m, s, t, rx[c]);
                 }
             } else {
-                for (int64_t c = tid; c < C; c += THREADS) jt_ent_add1(m, s, t, rx[c]);
+                for (int64_t c = tid; c < C; c += THREADS) jt_ent_add1<IEEE_NEG_INF>(m, s, t, rx[c]);
             }
         } else {
             constexpr bool IS_BF16 = (DTYPE == 2);
@@ -1603,14 +1631,14 @@ __global__ __launch_bounds__(THREADS) static void jt_fused_entropy_fwd_k(
                     jt_ent_unpack2<IS_BF16>(v.y, f2, f3);
                     jt_ent_unpack2<IS_BF16>(v.z, f4, f5);
                     jt_ent_unpack2<IS_BF16>(v.w, f6, f7);
-                    jt_ent_add8(m, s, t, f0, f1, f2, f3, f4, f5, f6, f7);
+                    jt_ent_add8<IEEE_NEG_INF>(m, s, t, f0, f1, f2, f3, f4, f5, f6, f7);
                 }
                 for (int64_t c = (c8 << 3) + tid; c < C; c += THREADS) {
-                    jt_ent_add1(m, s, t, jt_ent_load_f32<DTYPE>(xp, base + c));
+                    jt_ent_add1<IEEE_NEG_INF>(m, s, t, jt_ent_load_f32<DTYPE>(xp, base + c));
                 }
             } else {
                 for (int64_t c = tid; c < C; c += THREADS) {
-                    jt_ent_add1(m, s, t, jt_ent_load_f32<DTYPE>(xp, base + c));
+                    jt_ent_add1<IEEE_NEG_INF>(m, s, t, jt_ent_load_f32<DTYPE>(xp, base + c));
                 }
             }
         }
@@ -1661,8 +1689,8 @@ __global__ __launch_bounds__(THREADS) static void jt_fused_entropy_fwd_k(
 """
 
 
-@lru_cache(maxsize=16)
-def _fused_entropy_fwd_src(dtype_id, save_stats, threads):
+@lru_cache(maxsize=32)
+def _fused_entropy_fwd_src(dtype_id, save_stats, threads, ieee_neg_inf=0):
     stats_arg = "reinterpret_cast<float*>(out1_p)" if save_stats else "nullptr"
     return f"""
     const int64_t N = (int64_t)data.at("N");
@@ -1670,7 +1698,7 @@ def _fused_entropy_fwd_src(dtype_id, save_stats, threads):
     const float out_sign = (float)data.at("sign");
     if (N <= 0 || C <= 0) return;
     const int blocks = (int)std::min<int64_t>(N, 65535);
-    jt_fused_entropy_fwd_k<{dtype_id}, {threads}, {save_stats}><<<blocks, {threads}>>>(
+    jt_fused_entropy_fwd_k<{dtype_id}, {threads}, {save_stats}, {int(bool(ieee_neg_inf))}><<<blocks, {threads}>>>(
         in0_p, out0_p, {stats_arg}, N, C, out_sign);
     CHECK(0 == cudaGetLastError());
     """
@@ -1678,13 +1706,25 @@ def _fused_entropy_fwd_src(dtype_id, save_stats, threads):
 
 
 _ENT_DTYPE_IDS = {"float32": 0, "float16": 1, "bfloat16": 2}
+_LOSSLESS_FLOAT_CASTS = {
+    ("float16", "float16"),
+    ("bfloat16", "bfloat16"),
+    ("float32", "float32"),
+    ("float64", "float64"),
+    ("float16", "float32"),
+    ("bfloat16", "float32"),
+    ("float16", "float64"),
+    ("bfloat16", "float64"),
+    ("float32", "float64"),
+}
 
 
-def fused_entropy_from_logits(logits, keepdim=False, sign=1.0):
+def fused_entropy_from_logits(logits, keepdim=False, sign=1.0, *, ieee_neg_inf=False):
     """1-pass online Shannon entropy ``sign * (-sum(p * log(p), dim=-1))`` on CUDA.
 
-    Uses a single-pass online FP32-accumulated CUDA kernel under ``no_grad`` / ``stop_grad``
-    (zero vocab-sized intermediate) and falls back to backend ``log_softmax`` under autograd.
+    When ``ieee_neg_inf=False`` (explicit safe entropy), ``-inf`` entries contribute ``0``.
+    When ``ieee_neg_inf=True`` (used by automatic expression fusion), ``-inf`` entries
+    preserve IEEE ``exp(-inf) * (-inf) = NaN`` semantics.
     """
     if not isinstance(logits, jt.Var) or logits.ndim < 1:
         return None
@@ -1707,7 +1747,7 @@ def fused_entropy_from_logits(logits, keepdim=False, sign=1.0):
             [xc],
             data={"N": int(N), "C": int(C), "sign": out_sign},
             cuda_header=_FUSED_ENTROPY_HEADER,
-            cuda_src=_fused_entropy_fwd_src(dtype_id, 0, threads),
+            cuda_src=_fused_entropy_fwd_src(dtype_id, 0, threads, 1 if ieee_neg_inf else 0),
             backend="cuda",
         ).stop_grad()
     else:
@@ -1722,14 +1762,17 @@ def fused_entropy_from_logits(logits, keepdim=False, sign=1.0):
     return out
 
 
-def _peel_cast(var):
+def _peel_lossless_float_cast(var):
     cur = var
     for _ in range(2):
         if not cur.is_finished and cur._producer_op() == "unary.cast":
             ins = cur._inputs()
             if len(ins) == 1:
-                cur = ins[0]
-                continue
+                src_dt = _dtype_name(ins[0].dtype)
+                dst_dt = _dtype_name(cur.dtype)
+                if (src_dt, dst_dt) in _LOSSLESS_FLOAT_CASTS:
+                    cur = ins[0]
+                    continue
         break
     return cur
 
@@ -1743,17 +1786,17 @@ def _try_fused_entropy_sum(prod_var, norm_dim, keepdim=False):
         return None
     lhs, rhs = ins
     for lp_cand, exp_cand in ((lhs, rhs), (rhs, lhs)):
-        lp = _peel_cast(lp_cand)
+        lp = _peel_lossless_float_cast(lp_cand)
         src = lookup_pending_log_softmax(lp)
         if src is None:
             continue
-        exp_node = _peel_cast(exp_cand)
+        exp_node = _peel_lossless_float_cast(exp_cand)
         if exp_node.is_finished or exp_node._producer_op() != "unary.exp":
             continue
         exp_ins = exp_node._inputs()
         if len(exp_ins) != 1:
             continue
-        exp_arg = _peel_cast(exp_ins[0])
+        exp_arg = _peel_lossless_float_cast(exp_ins[0])
         if exp_arg.id != lp.id:
             continue
         if (src.placement_backend != 1 or not src._storage_is_contiguous()
@@ -1761,7 +1804,7 @@ def _try_fused_entropy_sum(prod_var, norm_dim, keepdim=False):
             continue
         if _dtype_name(src.dtype) != "float32" and (jt.flags.amp_reg & jt.amp_flags.reduce16_no_fp32_acc):
             continue
-        res = fused_entropy_from_logits(src, keepdim=keepdim, sign=-1.0)
+        res = fused_entropy_from_logits(src, keepdim=keepdim, sign=-1.0, ieee_neg_inf=True)
         if res is not None:
             if res.dtype != prod_var.dtype:
                 res = res.cast(prod_var.dtype)

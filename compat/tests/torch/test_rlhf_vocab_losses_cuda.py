@@ -232,14 +232,23 @@ def test_fused_entropy_from_logits_and_no_grad_fusion(dtype, tol_y):
         ent_ref = -np.sum(p * safe_lsm, axis=-1)
 
         with torch.no_grad():
+            # Explicit safe entropy treats 0 * -inf == 0.
             ent = fused_entropy_from_logits(x, keepdim=False, sign=1.0)
             assert ent.shape == (2, 16) and ent.dtype == dtype and ent.device.type == "cuda"
             assert np.max(np.abs(ent.float().cpu().numpy() - ent_ref)) < tol_y
 
-            # Automatic no_grad fusion of -(exp(log_softmax(x)) * log_softmax(x)).sum(-1)
+            # Automatic expression fusion preserves IEEE 0 * -inf == NaN semantics,
+            # matching an independently materialized log_softmax expression.
             lp = F.log_softmax(x, dim=-1)
             ent_ng = -(torch.exp(lp) * lp).sum(-1)
-            assert np.max(np.abs(ent_ng.float().cpu().numpy() - ent_ref)) < tol_y
+            lp_mat = F.log_softmax(x, dim=-1)
+            lp_mat.sync()
+            ent_mat = -(torch.exp(lp_mat) * lp_mat).sum(-1)
+            got_ng = ent_ng.float().cpu().numpy()
+            got_mat = ent_mat.float().cpu().numpy()
+            assert np.isnan(got_ng[0, 1]) and np.isnan(got_mat[0, 1])
+            finite_mask = ~np.isnan(got_mat)
+            assert np.max(np.abs(got_ng[finite_mask] - got_mat[finite_mask])) < tol_y
 
 
 def test_override_kernel_respected_for_softmax():
@@ -254,3 +263,105 @@ def test_override_kernel_respected_for_softmax():
         with override_kernel("nn.softmax", "cuda", custom_sm):
             y = F.softmax(x, dim=-1)
             assert called and float(y[0, 0].item()) == 42.0
+
+
+def test_selective_log_softmax_autograd_observers_and_hooks():
+    """P0-1: retain_grad, register_hook (before/after gather, multi-consumer), and autograd.grad(loss, lp)."""
+    with jt.flag_scope(use_cuda=1):
+        idx = torch.zeros((4, 1), device="cuda", dtype=torch.long)
+        expected_x0 = 2.0 * (1.0 - 1.0 / 8192.0)
+
+        # (a) retain_grad + hook registered BEFORE gather
+        x = torch.zeros((4, 8192), device="cuda", requires_grad=True)
+        lp = F.log_softmax(x, -1)
+        lp.retain_grad()
+        calls = []
+        lp.register_hook(lambda g: calls.append(g.detach().cpu().numpy().copy()) or g * 2)
+        lp.gather(-1, idx).sum().backward()
+        assert len(calls) == 1
+        assert lp.grad is not None and abs(float(lp.grad[0, 0].item()) - 1.0) < 1e-5
+        assert abs(float(x.grad[0, 0].item()) - expected_x0) < 1e-4
+
+        # (b) retain_grad + hook registered AFTER gather
+        x2 = torch.zeros((4, 8192), device="cuda", requires_grad=True)
+        lp2 = F.log_softmax(x2, -1)
+        out2 = lp2.gather(-1, idx)
+        lp2.retain_grad()
+        calls2 = []
+        lp2.register_hook(lambda g: calls2.append(g.detach().cpu().numpy().copy()) or g * 2)
+        out2.sum().backward()
+        assert len(calls2) == 1
+        assert lp2.grad is not None and abs(float(lp2.grad[0, 0].item()) - 1.0) < 1e-5
+        assert abs(float(x2.grad[0, 0].item()) - expected_x0) < 1e-4
+
+        # (c) explicit torch.autograd.grad(loss, lp, allow_unused=True)
+        x3 = torch.zeros((4, 8192), device="cuda", requires_grad=True)
+        lp3 = F.log_softmax(x3, -1)
+        out3 = lp3.gather(-1, idx)
+        glp = torch.autograd.grad(out3.sum(), lp3, allow_unused=True)[0]
+        assert glp is not None
+        assert abs(float(glp[0, 0].item()) - 1.0) < 1e-5
+        assert abs(float(glp[0, 1].item())) < 1e-6
+
+        # (d) multi-consumer hook receives combined gather + other consumer gradients
+        x4 = torch.zeros((4, 8192), device="cuda", requires_grad=True)
+        lp4 = F.log_softmax(x4, -1)
+        out4 = lp4.gather(-1, idx)
+        calls4 = []
+        lp4.register_hook(lambda g: calls4.append(g.detach().cpu().numpy().copy()) or g * 2)
+        (out4.sum() + lp4[:, :4].sum()).backward()
+        assert len(calls4) == 1
+        assert abs(float(calls4[0][0, 0]) - 2.0) < 1e-5
+        assert abs(float(calls4[0][0, 1]) - 1.0) < 1e-5
+
+
+def test_selective_log_softmax_no_grad_boundaries():
+    """P0-2: no_grad transitions in both directions preserve requires_grad contract."""
+    with jt.flag_scope(use_cuda=1):
+        x = torch.zeros((4, 8192), device="cuda", requires_grad=True)
+        idx = torch.zeros((4, 1), device="cuda", dtype=torch.long)
+        with torch.no_grad():
+            lp_ng = F.log_softmax(x, -1)
+        out_from_ng = lp_ng.gather(-1, idx)
+        assert not lp_ng.requires_grad
+        assert not out_from_ng.requires_grad
+
+        lp_g = F.log_softmax(x, -1)
+        with torch.no_grad():
+            out_in_ng = lp_g.gather(-1, idx)
+        assert lp_g.requires_grad
+        assert not out_in_ng.requires_grad
+
+
+def test_auto_entropy_fusion_rejects_lossy_cast():
+    """P0-3: lossy casts like lp.int().float() must not be fused into entropy."""
+    with jt.flag_scope(use_cuda=1):
+        with torch.no_grad():
+            x = torch.randn((2, 8192), device="cuda", dtype=torch.float32)
+            lp_f = F.log_softmax(x, -1)
+            got_f = (lp_f.exp() * lp_f.int().float()).sum(-1)
+            lp_m = F.log_softmax(x, -1)
+            lp_m.sync()
+            got_m = (lp_m.exp() * lp_m.int().float()).sum(-1)
+            assert float((got_f - got_m).abs().max().item()) < 1e-4
+
+
+@pytest.mark.parametrize("idx_dtype", ["int32", "int64"])
+@pytest.mark.parametrize("bad_val", [-1, 8192])
+def test_selective_log_softmax_multi_index_oob_raises(idx_dtype, bad_val):
+    """P1-1: multi-index selective gather rejects negative and upper-bound indices."""
+    from _helpers.child_process import run_python_child
+    code = f"""
+import sys, torch, torch.nn.functional as F, jittor as jt
+with jt.flag_scope(use_cuda=1), torch.no_grad():
+    x = torch.zeros((2, 8192), device="cuda", dtype=torch.float32)
+    idx = torch.tensor([[0, {bad_val}, 1, 2], [0, 1, 2, 3]], device="cuda", dtype=torch.{idx_dtype})
+    lp = F.log_softmax(x, -1)
+    try:
+        _ = lp.gather(-1, idx).numpy()
+    except (IndexError, jt.JittorIndexError):
+        sys.exit(0)
+    sys.exit(2)
+"""
+    proc = run_python_child(["-c", code.strip()], env={"JITTOR_TORCH_SHIM": "1"}, timeout=120)
+    assert proc.returncode == 0, f"Expected JittorIndexError rc=0, got rc={proc.returncode}\nstderr={proc.stderr[-500:]}"

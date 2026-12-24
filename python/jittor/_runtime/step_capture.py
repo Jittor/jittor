@@ -190,22 +190,41 @@ def _make_fast_module_bindings_guard(bindings):
 
 
 def _collect_pending_inputs(args, kwargs):
-    """Collect unfinished Var inputs from args/kwargs for stateful fast replay."""
+    """Collect unique unfinished Var inputs from args/kwargs with cycle protection."""
     pending = None
+    seen_vars = None
+    seen_containers = None
     var_cls = jt.Var
 
     def _visit(val):
-        nonlocal pending
+        nonlocal pending, seen_vars, seen_containers
         if isinstance(val, var_cls):
             if not val.is_finished:
-                if pending is None:
+                ptr = val.var_ptr
+                if seen_vars is None:
+                    seen_vars = {ptr}
                     pending = [val]
-                else:
+                elif ptr not in seen_vars:
+                    seen_vars.add(ptr)
                     pending.append(val)
         elif isinstance(val, (tuple, list)):
+            cid = id(val)
+            if seen_containers is None:
+                seen_containers = {cid}
+            elif cid in seen_containers:
+                return
+            else:
+                seen_containers.add(cid)
             for item in val:
                 _visit(item)
         elif isinstance(val, dict):
+            cid = id(val)
+            if seen_containers is None:
+                seen_containers = {cid}
+            elif cid in seen_containers:
+                return
+            else:
+                seen_containers.add(cid)
             for item in val.values():
                 _visit(item)
 

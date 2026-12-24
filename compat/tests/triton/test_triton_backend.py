@@ -1789,5 +1789,54 @@ class TestRocmTritonBridgeContracts(unittest.TestCase):
         self.assertTrue(resolved["was_callable_grid"])
 
 
+
+
+class TestTritonAutotunerMutableConfig(unittest.TestCase):
+    @unittest.skipUnless(_test_capability.check_accelerator("cuda", backend=jt).enabled, "CUDA required")
+    def test_mutating_cached_config_invalidates_autotuner_and_fused_plans(self):
+        import tempfile
+        import triton
+        import torch
+
+        src = """
+import triton, triton.language as tl
+@triton.autotune(
+    configs=[triton.Config({"BLOCK": 128}, num_warps=4), triton.Config({"BLOCK": 256}, num_warps=4)],
+    key=["n"],
+)
+@triton.jit
+def _mut_add_k(x_ptr, y_ptr, n, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    m = offs < n
+    tl.store(y_ptr + offs, tl.load(x_ptr + offs, mask=m) + 1.0, mask=m)
+"""
+        with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as tf:
+            tf.write(src)
+            mod_path = tf.name
+        import importlib.util, os
+        try:
+            spec = importlib.util.spec_from_file_location("_jt_mut_cfg_mod", mod_path)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            a = torch.ones((2048,), device="cuda", dtype=torch.float32)
+            b = torch.empty_like(a)
+            seen = []
+            def gfn(meta):
+                seen.append(meta["BLOCK"])
+                return (triton.cdiv(2048, meta["BLOCK"]),)
+            for _ in range(4):
+                mod._mut_add_k[gfn](a, b, 2048)
+                torch.cuda.synchronize()
+            cfg = next(iter(mod._mut_add_k.cache.values()))
+            cfg.kwargs["BLOCK"] = 1024
+            mod._mut_add_k[gfn](a, b, 2048)
+            torch.cuda.synchronize()
+            self.assertEqual(seen[-1], 1024)
+            self.assertEqual(float((b - 2.0).abs().max().item()), 0.0)
+        finally:
+            os.unlink(mod_path)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

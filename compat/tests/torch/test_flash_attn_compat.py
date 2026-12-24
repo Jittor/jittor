@@ -39,21 +39,39 @@ class TestFlashAttnCompat(unittest.TestCase):
         k_array = self.random.randn(2, 3, 2, 4).astype("float32")
         v_array = self.random.randn(2, 3, 2, 4).astype("float32")
         with _native_jittor.flag_scope(use_cuda=1):
-            q, k, v = (self._tensor(value) for value in (q_array, k_array, v_array))
+            q = torch.tensor(q_array, device="cuda", requires_grad=True)
+            k = torch.tensor(k_array, device="cuda", requires_grad=True)
+            v = torch.tensor(v_array, device="cuda", requires_grad=True)
             output = flash_attn.flash_attn_func(q, k, v)
             self.assertTrue(output.is_cuda)
             gradients = torch.grad(output.sum(), [q, k, v])
-            packed = self._tensor(np.stack((q_array, k_array, v_array), axis=2))
+            packed = torch.tensor(np.stack((q_array, k_array, v_array), axis=2), device="cuda", requires_grad=True)
             packed_output = flash_attn.flash_attn_qkvpacked_func(packed)
+            packed_grad = torch.grad(packed_output.sum(), [packed])[0]
             got_output = output.numpy()
             got_packed = packed_output.numpy()
             got_gradients = [gradient.numpy() for gradient in gradients]
+            got_packed_grad = packed_grad.numpy()
 
         expected = _sdpa_reference(q_array, k_array, v_array)
         np.testing.assert_allclose(got_output, expected, atol=2e-5, rtol=2e-5)
         np.testing.assert_allclose(got_packed, expected, atol=2e-5, rtol=2e-5)
-        for gradient in got_gradients:
-            self.assertTrue(np.isfinite(gradient).all())
+        factor = q_array.shape[-1] ** -0.5
+        scores = np.einsum("blhd,bshd->bhls", q_array, k_array) * factor
+        scores -= scores.max(axis=-1, keepdims=True)
+        probs = np.exp(scores)
+        probs /= probs.sum(axis=-1, keepdims=True)
+        d_out = np.ones_like(expected)
+        dv_ref = np.einsum("bhls,blhd->bshd", probs, d_out)
+        dp = np.einsum("blhd,bshd->bhls", d_out, v_array)
+        ds = probs * (dp - (dp * probs).sum(axis=-1, keepdims=True)) * factor
+        dq_ref = np.einsum("bhls,bshd->blhd", ds, k_array)
+        dk_ref = np.einsum("bhls,blhd->bshd", ds, q_array)
+        for got, ref in zip(got_gradients, (dq_ref, dk_ref, dv_ref)):
+            self.assertTrue(np.isfinite(got).all())
+            self.assertGreater(float(np.abs(got).max()), 1e-4)
+            np.testing.assert_allclose(got, ref, atol=2e-5, rtol=2e-5)
+        np.testing.assert_allclose(got_packed_grad, np.stack((dq_ref, dk_ref, dv_ref), axis=2), atol=2e-5, rtol=2e-5)
 
     def test_varlen_segments_do_not_leak(self):
         import flash_attn

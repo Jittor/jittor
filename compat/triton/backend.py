@@ -3846,6 +3846,11 @@ def _compile_at_fused_fn(at_obj, config, jitfn, caller_args, caller_kwargs, call
             return None
 
     at_key_expr = "(" + ", ".join(at_key_elems) + ("," if len(at_key_elems) == 1 else "") + ")"
+    ns["_exp_cfg_kw"] = dict(config.kwargs) if config.kwargs else {}
+    ns["_exp_cfg_nw"] = config.num_warps
+    ns["_exp_cfg_ns"] = config.num_stages
+    ns["_exp_cfg_nc"] = config.num_ctas
+    ns["_exp_cfg_mr"] = getattr(config, "maxnreg", None)
     lines = [
         "def _at_fused(at_obj, args, kwargs, fast, guard_def, jt_cur_dev, sync_fn, preserve_fn):",
         "    if not fast.env_ok(_env_data, guard_def): return False",
@@ -3854,6 +3859,9 @@ def _compile_at_fused_fn(at_obj, config, jitfn, caller_args, caller_kwargs, call
         "    if (_bmod._compile is not _def_compile or _bmod._Driver is not _def_drv"
         " or _bmod._guard_enabled is not _def_guard or _bmod._stats_on is not _def_stats): return False",
         "    if (at_obj.fn is not _jitfn or _exp_cfg.pre_hook is not None"
+        " or _exp_cfg.kwargs != _exp_cfg_kw"
+        " or _exp_cfg.num_warps != _exp_cfg_nw or _exp_cfg.num_stages != _exp_cfg_ns"
+        " or _exp_cfg.num_ctas != _exp_cfg_nc or _getattr(_exp_cfg, 'maxnreg', None) != _exp_cfg_mr"
         " or _jitfn.params is not _params_ref or _jitfn.signature is not _sig_ref"
         " or _COMPILE_CACHE.get(_compile_key) is not _info"
         " or _Driver_insts.get(_launch_dev) is not _drv"

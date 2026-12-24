@@ -396,6 +396,26 @@ def _build_vjp_loss(outs, gos, *, create_graph, allow_non_scalar_none=False):
     return loss
 
 
+_ACTIVE_GRAD_TARGETS_TLS = __import__("threading").local()
+
+
+def _active_grad_target_ids():
+    stack = getattr(_ACTIVE_GRAD_TARGETS_TLS, "stack", None)
+    if not stack:
+        return ()
+    return stack[-1]
+
+
+def is_active_grad_target(var_id):
+    stack = getattr(_ACTIVE_GRAD_TARGETS_TLS, "stack", None)
+    if not stack:
+        return False
+    for ids in stack:
+        if var_id in ids:
+            return True
+    return False
+
+
 def grad(outputs, inputs, grad_outputs=None, retain_graph=None,
          create_graph=False, only_inputs=True, allow_unused=None,
          is_grads_batched=False, materialize_grads=False):
@@ -494,9 +514,17 @@ def grad(outputs, inputs, grad_outputs=None, retain_graph=None,
     with jt.enable_grad():
         loss = _build_vjp_loss(outs, gos, create_graph=bool(create_graph),
                                allow_non_scalar_none=False)
-        with _create_graph_scope(create_graph):
-            with _backward_callbacks():
-                gs = list(jt.core.grad_optional(loss, ins, rg))
+        _tids = {t.id for t in ins if isinstance(t, jt.Var)}
+        _stack = getattr(_ACTIVE_GRAD_TARGETS_TLS, "stack", None)
+        if _stack is None:
+            _stack = _ACTIVE_GRAD_TARGETS_TLS.stack = []
+        _stack.append(_tids)
+        try:
+            with _create_graph_scope(create_graph):
+                with _backward_callbacks():
+                    gs = list(jt.core.grad_optional(loss, ins, rg))
+        finally:
+            _stack.pop()
     missing = [i for i, value in enumerate(gs) if value is None]
     if missing and materialize_grads:
         for i in missing:

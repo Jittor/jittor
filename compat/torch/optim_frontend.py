@@ -7,10 +7,64 @@ from .context import get_install_context
 import jittor as jt
 
 
+class _TrackedParamList(list):
+    """List subclass tracking in-place mutations for O(1) optimizer slot cache validation."""
+    __slots__ = ("_version",)
+
+    def __init__(self, iterable=()):
+        super().__init__(iterable)
+        self._version = 0
+
+    def __setitem__(self, index, value):
+        super().__setitem__(index, value)
+        self._version += 1
+
+    def __delitem__(self, index):
+        super().__delitem__(index)
+        self._version += 1
+
+    def append(self, value):
+        super().append(value)
+        self._version += 1
+
+    def extend(self, values):
+        super().extend(values)
+        self._version += 1
+
+    def insert(self, index, value):
+        super().insert(index, value)
+        self._version += 1
+
+    def pop(self, index=-1):
+        res = super().pop(index)
+        self._version += 1
+        return res
+
+    def remove(self, value):
+        super().remove(value)
+        self._version += 1
+
+    def clear(self):
+        super().clear()
+        self._version += 1
+
+    def __iadd__(self, values):
+        res = super().__iadd__(values)
+        self._version += 1
+        return res
+
+
 def _group_parameters(params):
     # A Tensor is iterable along its first dimension, but as a group's
     # "params" value it represents one parameter, including for scalars.
-    return [params] if isinstance(params, jt.Var) else list(params)
+    return _TrackedParamList((params,)) if isinstance(params, jt.Var) else _TrackedParamList(params)
+
+
+def _ensure_tracked_param_lists(groups):
+    for pg in groups:
+        pl = pg.get("params")
+        if pl is not None and type(pl) is not _TrackedParamList:
+            pg["params"] = _TrackedParamList(pl)
 
 
 def _adopt_published_gradients(self, groups):
@@ -38,6 +92,7 @@ def add_param_group(self, param_group):
     if self.param_groups[-1] is not param_group:
         param_group.update(self.param_groups[-1])
         self.param_groups[-1] = param_group
+    _ensure_tracked_param_lists((param_group,))
     _adopt_published_gradients(self, (param_group,))
 
 
@@ -51,6 +106,7 @@ def initialize_base(self, params, lr, *args, **kwargs):
               if isinstance(group, Mapping) else group for group in params]
     with tensor_frontend(tensor_type):
         state["base_init"](self, params, lr, *args, **kwargs)
+    _ensure_tracked_param_lists(self.param_groups)
     _adopt_published_gradients(self, self.param_groups)
 
 

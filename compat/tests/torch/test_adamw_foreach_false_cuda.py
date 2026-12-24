@@ -113,5 +113,26 @@ class TestAdamwForeachFalseCuda(unittest.TestCase):
             )
 
 
+
+    def test_tracked_param_slots_o1_miss_and_inplace_rebind(self):
+        from jittor.compat.torch.installers.tensor.autograd_api import _param_slots
+
+        with jt.flag_scope(use_cuda=1):
+            p1 = torch.nn.Parameter(torch.ones(4, device="cuda"))
+            p2 = torch.nn.Parameter(torch.ones(4, device="cuda"))
+            other = torch.nn.Parameter(torch.ones(4, device="cuda"))
+            opt = torch.optim.AdamW([p1, p2], lr=1e-3, foreach=False)
+            self.assertEqual(len(_param_slots(opt, p1)), 1)
+            old_index = opt.__dict__["_torch_param_slots"]
+            # Miss on non-member parameter must reuse cached index without rebuilding.
+            self.assertEqual(_param_slots(opt, other), ())
+            self.assertIs(opt.__dict__["_torch_param_slots"], old_index)
+            # In-place parameter replacement (3DGS style) must invalidate and rescan.
+            opt.param_groups[0]["params"][0] = other
+            slots = _param_slots(opt, other)
+            self.assertEqual(len(slots), 1)
+            self.assertIsNot(opt.__dict__["_torch_param_slots"], old_index)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -258,6 +258,7 @@ _SELECTIVE_LOG_SOFTMAX_K_HEADER = r"""
 #include <cuda_bf16.h>
 #include <math.h>
 #include <stdint.h>
+#include "ops/composite/index_bounds.h"
 
 template <int DTYPE>
 __device__ __forceinline__ float jt_sls_load_f32(const void* p, int64_t idx) {
@@ -333,7 +334,7 @@ template <int DTYPE, typename IdxT, int THREADS, int SAVE_STATS>
 __global__ __launch_bounds__(THREADS) static void jt_sls_k_fwd_k(
     const void* __restrict__ xp, const IdxT* __restrict__ idxp,
     void* __restrict__ outp, float* __restrict__ stats_p,
-    int64_t N, int64_t C, int64_t K
+    int64_t N, int64_t C, int64_t K, int orig_dim, jittor::IndexFault* fault
 ) {
     constexpr int NWARPS = THREADS >> 5;
     __shared__ float sm_m[NWARPS];
@@ -416,8 +417,20 @@ __global__ __launch_bounds__(THREADS) static void jt_sls_k_fwd_k(
         const float rls = s_row_ls;
         for (int64_t k = tid; k < K; k += THREADS) {
             int64_t t = static_cast<int64_t>(idxp[row * K + k]);
-            if (t < 0) t += C;
-            float xv = (t >= 0 && t < C) ? jt_sls_load_f32<DTYPE>(xp, base + t) : 0.0f;
+            if (t < 0 || t >= C) {
+                if (fault && atomicCAS(&fault->claimed, 0, 1) == 0) {
+                    fault->index = t;
+                    fault->size = C;
+                    __threadfence_system();
+                    fault->dim = orig_dim;
+                    __threadfence_system();
+                } else {
+                    printf("[jittor] index %lld is out of bounds for dimension %d "
+                           "with size %lld\n", (long long)t, orig_dim, (long long)C);
+                }
+                __trap();
+            }
+            float xv = jt_sls_load_f32<DTYPE>(xp, base + t);
             jt_sls_store_f32<DTYPE>(outp, row * K + k, (xv - rm) - rls);
         }
         __syncthreads();
@@ -436,13 +449,103 @@ def _sls_k_fwd_src(dtype_id, save_stats, threads):
     const int64_t N = (int64_t)data.at("N");
     const int64_t C = (int64_t)data.at("C");
     const int64_t K = (int64_t)data.at("K");
+    const int orig_dim = (int)data.at("dim");
     if (N <= 0 || C <= 0 || K <= 0) return;
     const int blocks = (int)std::min<int64_t>(N, 65535);
+    jittor::IndexFault* fault = jittor::device_index_fault();
     jt_sls_k_fwd_k<{dtype_id}, in1_type, {threads}, {save_stats}><<<blocks, {threads}>>>(
-        in0_p, in1_p, out0_p, {stats_arg}, N, C, K);
+        in0_p, in1_p, out0_p, {stats_arg}, N, C, K, orig_dim, fault);
     CHECK(0 == cudaGetLastError());
     """
 
+
+
+_ACTIVE_RETAINED_PTRS = None
+
+
+def _has_grad_observer(v):
+    if _ACTIVE_RETAINED_PTRS is not None and v.var_ptr in _ACTIVE_RETAINED_PTRS:
+        return True
+    if (getattr(v, "_torch_retains_grad", False)
+            or getattr(v, "_retains_grad", False)
+            or getattr(v, "retains_grad", False)):
+        return True
+    from jittor._core.hooks import has_registered_grad_hook
+    if has_registered_grad_hook(v):
+        return True
+    return bool(
+        getattr(v, "_jittor_gradient_hooks", None)
+        or getattr(v, "_grad_hooks", None)
+        or getattr(v, "_backward_hooks", None)
+    )
+
+
+def _is_lp_grad_observed(lp_ref, lp_id):
+    from jittor._core.hooks import _HOOKED_VAR_IDS
+    if lp_id in _HOOKED_VAR_IDS:
+        return True
+    import sys
+    ag_mod = sys.modules.get("jittor.compat.torch.autograd")
+    if ag_mod is not None and ag_mod.is_active_grad_target(lp_id):
+        return True
+    lp = lp_ref() if lp_ref is not None else None
+    if lp is not None and _has_grad_observer(lp):
+        return True
+    return False
+
+
+class _FusedLogSoftmaxGather(jt.Function):
+    """Fused K=1 ``log_softmax(src, -1).gather(-1, idx)`` preserving ``lp`` autograd semantics."""
+
+    def __init__(self, orig_lp, out_shape, lp_shape, lp_dtype, idx_orig, src_shape, n, c):
+        import weakref
+        self.orig_lp_ref = weakref.ref(orig_lp)
+        self.lp_id = orig_lp.id
+        self.out_shape = tuple(int(d) for d in out_shape)
+        self.lp_shape = tuple(int(d) for d in lp_shape)
+        self.lp_dtype = lp_dtype
+        self.idx_orig = idx_orig
+        self.src_shape = tuple(int(d) for d in src_shape)
+        self.n = int(n)
+        self.c = int(c)
+
+    def execute(self, lp_taped, src_taped, idx_flat):
+        self._saved_src = src_taped
+        self._idx_flat = idx_flat
+        src_leaf = src_taped.detach()
+        src_leaf.start_grad()
+        ce = _BACKEND_CROSS_ENTROPY(
+            src_leaf.reshape((self.n, self.c)),
+            idx_flat,
+            False, 0, 0, False,
+        )
+        if ce is None:
+            raise RuntimeError("fused cross_entropy kernel unavailable")
+        self._ce_out = ce
+        self._ce_src_leaf = src_leaf
+        return (-ce).reshape(self.out_shape)
+
+    def grad(self, grad_out):
+        if grad_out is None:
+            return None, None, None
+        if _is_lp_grad_observed(self.orig_lp_ref, self.lp_id):
+            g = grad_out if grad_out.dtype == self.lp_dtype else grad_out.cast(self.lp_dtype)
+            grad_lp = jt.zeros(self.lp_shape, dtype=self.lp_dtype).scatter(-1, self.idx_orig, g)
+            return grad_lp, None, None
+        g_flat = -grad_out.reshape((self.n,))
+        if not jt.flags.no_grad and grad_out.requires_grad:
+            ce = _BACKEND_CROSS_ENTROPY(
+                self._saved_src.reshape((self.n, self.c)),
+                self._idx_flat,
+                False, 0, 0, False,
+            )
+            g_src = jt.grad((ce * g_flat).sum(), self._saved_src)
+        else:
+            with jt.enable_grad():
+                g_src = jt.grad((self._ce_out * g_flat).sum(), self._ce_src_leaf)
+            g_src = g_src.detach()
+            g_src.stop_grad()
+        return None, g_src.reshape(self.src_shape), None
 
 
 def _unwrap_unit_leading_slice(src):
@@ -455,9 +558,7 @@ def _unwrap_unit_leading_slice(src):
             or not src._is_view() or not src._storage_is_contiguous()
             or not src._storage_view_is_physical()):
         return src
-    if (getattr(src, "_torch_retains_grad", False)
-            or getattr(src, "_grad_hooks", None)
-            or getattr(src, "_backward_hooks", None)):
+    if _has_grad_observer(src):
         return src
     base = src._view_base_object()
     if (not isinstance(base, jt.Var) or base.id == src.id
@@ -488,9 +589,7 @@ def _unwrap_unit_leading_slice(src):
         g = ins[0]
         if (isinstance(g, jt.Var) and not g.is_finished
                 and g._producer_op() == "getitem"
-                and not getattr(g, "_torch_retains_grad", False)
-                and not getattr(g, "_grad_hooks", None)
-                and not getattr(g, "_backward_hooks", None)
+                and not _has_grad_observer(g)
                 and g.is_stop_grad() == base.is_stop_grad()):
             gins = g._inputs()
             if len(gins) == 1 and gins[0].id == base.id:
@@ -517,16 +616,19 @@ def _match_pending_log_softmax_gather(x, dim, index):
     for d in range(x.ndim - 1):
         if int(index.shape[d]) != int(x.shape[d]):
             return None
-    from jittor.backends.cuda.kernels.nn.softmax_cuda import lookup_pending_log_softmax
-    src = lookup_pending_log_softmax(x)
+    from jittor.backends.cuda.kernels.nn.softmax_cuda import lookup_pending_log_softmax_with_grad
+    src, lp_req_grad = lookup_pending_log_softmax_with_grad(x)
     if src is None:
         return None
     if (src.placement_backend != 1 or index.placement_backend != 1
             or src.device_id != index.device_id or not src._storage_is_contiguous()):
         return None
-    if k > 1 and not (jt.flags.no_grad or src.is_stop_grad()):
+    need_grad = (not jt.flags.no_grad) and lp_req_grad and (not x.is_stop_grad()) and (not src.is_stop_grad())
+    if k > 1 and need_grad:
         return None
-    return src
+    if need_grad and _has_grad_observer(x):
+        return None
+    return (src, need_grad)
 
 
 def _supports_gather_cuda(x, dim, index):
@@ -568,22 +670,39 @@ def _supports_gather_cuda(x, dim, index):
 
 @optional_kernel("tensor.gather", _CUDA_BACKENDS, supports=_supports_gather_cuda)
 def _gather_last_dim_cuda(x, dim, index):
-    src = _match_pending_log_softmax_gather(x, dim, index)
-    if src is not None:
+    matched = _match_pending_log_softmax_gather(x, dim, index)
+    if matched is not None:
+        src, need_grad = matched
         src_opt = _unwrap_unit_leading_slice(src)
         k = int(index.shape[-1])
         c = int(src_opt.shape[-1])
         n = int(src_opt.numel()) // c
         if k == 1:
             idx_flat = (index if index._storage_is_contiguous() else index.contiguous()).reshape((n,))
-            ce = _BACKEND_CROSS_ENTROPY(
-                src_opt.reshape((n, c)),
-                idx_flat,
-                False, 0, 0, False,
-            )
-            if ce is not None:
-                return (-ce).reshape(index.shape)
-        if jt.flags.no_grad or src_opt.is_stop_grad():
+            if not need_grad:
+                with jt.no_grad():
+                    ce = _BACKEND_CROSS_ENTROPY(
+                        src_opt.reshape((n, c)),
+                        idx_flat,
+                        False, 0, 0, False,
+                    )
+                if ce is not None:
+                    res = (-ce).reshape(index.shape)
+                    res.stop_grad()
+                    return res
+            else:
+                fn = _FusedLogSoftmaxGather(
+                    orig_lp=x,
+                    out_shape=index.shape,
+                    lp_shape=x.shape,
+                    lp_dtype=x.dtype,
+                    idx_orig=index,
+                    src_shape=src_opt.shape,
+                    n=n,
+                    c=c,
+                )
+                return fn(x, src_opt, idx_flat)
+        if not need_grad:
             xc = src_opt if src_opt._storage_is_contiguous() else src_opt.contiguous()
             ic = index if index._storage_is_contiguous() else index.contiguous()
             dtype_id = _SLS_DTYPE_IDS[_dtype_name(xc.dtype)]
@@ -592,7 +711,7 @@ def _gather_last_dim_cuda(x, dim, index):
                 ic.shape,
                 xc.dtype,
                 [xc, ic],
-                data={"N": int(n), "C": int(c), "K": int(k)},
+                data={"N": int(n), "C": int(c), "K": int(k), "dim": int(dim)},
                 cuda_header=_SELECTIVE_LOG_SOFTMAX_K_HEADER,
                 cuda_src=_sls_k_fwd_src(dtype_id, 0, threads),
                 backend="cuda",
@@ -1969,21 +2088,6 @@ def _get_retained_var_ptrs():
     if not retained:
         return None
     return {t.var_ptr for t in retained.values()}
-
-
-_ACTIVE_RETAINED_PTRS = None
-
-
-def _has_grad_observer(v):
-    if _ACTIVE_RETAINED_PTRS is not None and v.var_ptr in _ACTIVE_RETAINED_PTRS:
-        return True
-    return bool(
-        getattr(v, "_jittor_gradient_hooks", None)
-        or getattr(v, "_backward_hooks", None)
-        or getattr(v, "_retains_grad", False)
-        or getattr(v, "retains_grad", False)
-        or getattr(v, "_torch_retains_grad", False)
-    )
 
 
 def _is_bypassable_intermediate(v):

@@ -580,6 +580,7 @@ def _param_slots(opt, param):
     densification does ``group["params"][0] = new``) or a group added later
     is rebuilt, never trusted.
     """
+    from ...optim_frontend import _TrackedParamList
     index = opt.__dict__.get("_torch_param_slots")
     if index is not None:
         slots = index.get(id(param))
@@ -590,11 +591,30 @@ def _param_slots(opt, param):
                     break
             else:
                 return slots
+        cached_sig = opt.__dict__.get("_torch_param_slots_sig")
+        if cached_sig is not None:
+            pgs = getattr(opt, "param_groups", ())
+            if len(pgs) == len(cached_sig):
+                for pg, (exp_pg_id, exp_pl_id, exp_ver) in zip(pgs, cached_sig):
+                    pl = pg.get("params")
+                    if (id(pg) != exp_pg_id or type(pl) is not _TrackedParamList
+                            or id(pl) != exp_pl_id or pl._version != exp_ver):
+                        break
+                else:
+                    return ()
     index = {}
+    sig = []
+    all_tracked = True
     for pg in getattr(opt, "param_groups", []):
-        for i, p in enumerate(pg.get("params", [])):
+        pl = pg.get("params", ())
+        if type(pl) is _TrackedParamList:
+            sig.append((id(pg), id(pl), pl._version))
+        else:
+            all_tracked = False
+        for i, p in enumerate(pl):
             index.setdefault(id(p), []).append((pg, i))
     object.__setattr__(opt, "_torch_param_slots", index)
+    object.__setattr__(opt, "_torch_param_slots_sig", tuple(sig) if all_tracked else None)
     return index.get(id(param), ())
 
 
