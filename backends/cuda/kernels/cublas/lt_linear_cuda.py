@@ -73,7 +73,7 @@ import functools
 import os
 
 import jittor as jt
-from jittor._core.dtypes import dtype_name as _jittor_dtype_name
+from jittor._core.dtypes import dtype_name as _jittor_dtype_name, var_dtype_name
 from jittor._runtime.core_api import _output_requires_grad
 from jittor._runtime.backend_libraries import get_library_ops
 from jittor._runtime.dispatch import register_kernel
@@ -898,24 +898,113 @@ def _supports_bias_accumulator(x, weight, bias):
             and get_library_ops("cublas") is not None)
 
 
+# The benefit scales with the eliminated FP32 output. On shorter batches
+# a tape can cost more than the add, and retained AMP operands can dominate
+# the training peak. Keep narrow and deep contractions on native matmul.
+_BF16_BIAS_MIN_INPUT = 1 << 21
+
+
+@functools.lru_cache(maxsize=128)
+def _bf16_bias_kernel(cin, cout):
+    # All row counts use the same zero-workspace policy. Runtime rows still
+    # key the bounded per-device plan cache inside the compiled handle.
+    # Use the untuned regime to omit broadcast, split-K and wide probes.
+    regime = _cublaslt_regime(0, cin, cout, "bfloat16")
+    source = _compiled_cublaslt(regime, cin, cout, "bfloat16", bf16_training=True)
+    return jt.compile_code(cuda_header=_HEADER, cuda_src=source)
+
+
+def _bf16_product_grad(other, transpose, check_version):
+    # Save the original graph edge for higher derivatives. The other operand
+    # is deliberately not an input to this Tapes node, so the native saved
+    # storage checks cannot see it (even when it is trainable).
+    if check_version:
+        other._resolve_dynamic_layout_if_needed()
+    saved = other._alias()
+    version = saved._saved_storage_version() if check_version else None
+
+    def backward(grad):
+        if grad is None:
+            return (None,)
+        if version is not None and saved._saved_storage_version() != version:
+            raise RuntimeError("one of the variables needed for gradient computation "
+                               "has been modified by an inplace operation")
+        # cuBLAS flattens leading axes implicitly for both products.
+        mm = get_library_ops("cublas").cublas_matmul
+        return (mm(grad.cast("bfloat16"), saved, transpose, False),)
+
+    return backward
+
+
+def _bf16_bias_grad(grad):
+    if grad is None:
+        return (None,)
+    # Reduce at the FP32 add boundary before rounding back to the bias dtype.
+    return (grad.float32().sum(tuple(range(grad.ndim - 1))).cast("bfloat16"),)
+
+
+def _bf16_bias_training(x, weight, bias, cin, cout):
+    # Give each derivative its own node on the same zero-copy output tape.
+    # A grouped callback cannot tell which inputs jt.grad actually requested.
+    dx, dw, db = x.requires_grad, weight.requires_grad, bias.requires_grad
+    inputs = [x.tape() if dx else x, weight.tape() if dw else weight,
+              bias.tape() if db else bias]
+    kernel = _bf16_bias_kernel(cin, cout)
+    result = kernel(x.shape[:-1] + (cout,), "bfloat16", inputs).tape()
+    # The compiled kernel selects the result frontend across all three
+    # operands. Bit 1 is preserve_requires_grad_on_assignment (Op::init).
+    policy = getattr(type(result), "_frontend_autograd_policy", None)
+    check_version = (jt.autograd.get_policy().preserve_requires_grad_on_assignment
+                     if policy is None else bool(policy & 2))
+    # The first registration releases the output tape's pending guard.
+    # Create all saved aliases before it so auto-flush cannot split the wiring.
+    grad_x = _bf16_product_grad(weight, False, check_version) if dx else None
+    grad_w = _bf16_product_grad(x, True, check_version) if dw else None
+    if dx:
+        jt.tape_together([inputs[0]], [result], grad_x)
+    if dw:
+        jt.tape_together([inputs[1]], [result], grad_w)
+    if db:
+        jt.tape_together([inputs[2]], [result], _bf16_bias_grad)
+    return result
+
+
 def _linear_bias_accumulator_body(x, weight, bias):
-    if _jittor_dtype_name(x.dtype) != "bfloat16":
-        x = x.cast("bfloat16")
-    if _jittor_dtype_name(weight.dtype) != "bfloat16":
-        weight = weight.cast("bfloat16")
-    if _jittor_dtype_name(bias.dtype) != "bfloat16":
-        bias = bias.cast("bfloat16")
+    if var_dtype_name(x) != "bfloat16":
+        x = x.bfloat16()
+    if var_dtype_name(weight) != "bfloat16":
+        weight = weight.bfloat16()
+    if var_dtype_name(bias) != "bfloat16":
+        bias = bias.bfloat16()
+    # The frontend already checked the contraction and bias dimensions.
+    # Leave views with unsupported layouts to the ordinary accumulator.
+    # Require at least twice as many outputs as elements of either operand.
+    # This keeps the saved BF16 casts small relative to the eliminated FP32
+    # product, including when casting the gradients back to FP32 under AMP.
+    size = x.numel()
+    if size >= _BF16_BIAS_MIN_INPUT and x.ndim >= 2:
+        cout, cin = weight.shape
+        rows = size // cin if cin else 0
+        if (_MIN_ROWS <= rows < (1 << 31) and cout < (1 << 31)
+                and 128 <= cin and 2 * cin <= min(rows, cout)
+                and (cin | cout) & 7 == 0
+                and _CUDA_BUILD and jt.flags.use_cuda
+                and not jt.core.backend_deterministic_algorithms_enabled()
+                and _on_the_device(x, weight, bias) and _output_requires_grad(x, weight, bias)
+                and all(v._storage_is_contiguous() and not (v._storage_offset() & 7)
+                        for v in (x, weight, bias))):
+            return _bf16_bias_training(x, weight, bias, cin, cout)
+    # Native cuBLAS preserves the leading dimensions of any rank >= 2.
+    # Only a vector needs an explicit matrix view and an output reshape.
+    matrix = x if x._storage_is_contiguous() else x.contiguous()
+    vector = x.ndim == 1
+    if vector:
+        matrix = matrix.reshape((1, x.shape[0]))
     w_contig = weight if weight._storage_is_contiguous() else weight.contiguous()
-    if x.ndim == 2:
-        matrix = x if x._storage_is_contiguous() else x.contiguous()
-        product = get_library_ops("cublas").cublas_matmul(
-            matrix, w_contig, False, True, True)
-    else:
-        shape = x.shape[:-1] + (weight.shape[0],)
-        matrix = (x if x._storage_is_contiguous() else x.contiguous()) if x.ndim >= 2 else x.reshape((1, -1))
-        product = get_library_ops("cublas").cublas_matmul(
-            matrix, w_contig, False, True, True).reshape(shape)
-    return (product + bias.float32()).cast("bfloat16")
+    product = get_library_ops("cublas").cublas_matmul(matrix, w_contig, False, True, True)
+    if vector:
+        product = product.reshape((weight.shape[0],))
+    return (product + bias.float32()).bfloat16()
 
 
 def _linear_bias_accumulator(x, weight, bias):
@@ -1169,7 +1258,7 @@ def _source_cublaslt(rows, cin, cout, dtype, capture=False, act=""):
 
 
 @functools.lru_cache(maxsize=256)
-def _compiled_cublaslt(lt_regime, cin, cout, dtype, act=""):
+def _compiled_cublaslt(lt_regime, cin, cout, dtype, act="", *, bf16_training=False):
     (tuned_half, tune_large, fp32_tune, large_fp32, fp32_nn,
      split_deep_dot, split_max_chunks, compute_bound_large, probe_wide_flag) = lt_regime
     # The one place the element type enters the kernel. The accumulate is
@@ -1182,6 +1271,9 @@ def _compiled_cublaslt(lt_regime, cin, cout, dtype, act=""):
     workspace = (32 << 20) if (tuned_half or tune_large or split_deep_dot) else _WORKSPACE
     if fp32_nn:
         workspace = max(workspace, wt_bytes + (8 << 20))
+    if bf16_training:
+        workspace = 0
+        shortlist = 24
     workspace_tiers = """
         if (wsize > (8 << 20)) add_candidates(op, la, lc, 8 << 20, false, false);
         add_candidates(op, la, lc, 1 << 20, false, false);
@@ -1212,7 +1304,7 @@ def _compiled_cublaslt(lt_regime, cin, cout, dtype, act=""):
                 pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK, &restore,
                 sizeof(restore));
         }}
-""" if (dtype == "bfloat16" or tuned_half) else ""
+""" if (dtype == "bfloat16" or tuned_half) and not bf16_training else ""
     nn_candidates = f"""
         if (tier == jittor::F32_HIGHEST && la_nn && wsize > {wt_bytes}ULL) {{
             size_t nn_ws = wsize - {wt_bytes}ULL;
@@ -1268,9 +1360,18 @@ def _compiled_cublaslt(lt_regime, cin, cout, dtype, act=""):
                 cublasLtMatmulPreferenceSetAttribute(pref, attr, &min_align, sizeof(min_align));
             }
         }
-""" if (compute_bound_large and (cin % align_elems) == 0 and (cout % align_elems) == 0) else "")
-    reduction_policy = ("""
-        const uint32_t reduction = (rows == 1)
+""" if (bf16_training or (compute_bound_large and cin % align_elems == 0
+                         and cout % align_elems == 0)) else "")
+    # Imported buffers can have an unaligned base even at storage offset
+    # zero. Recheck every launch, including hits on a previously tuned plan.
+    alignment_check = """
+    const bool aligned = ((reinterpret_cast<uintptr_t>(in0_p) | reinterpret_cast<uintptr_t>(in1_p)
+        | reinterpret_cast<uintptr_t>(in2_p) | reinterpret_cast<uintptr_t>(out0_p)) & 15u) == 0;
+""" if bf16_training else ""
+    alignment_guard = "if (!aligned) return CUBLAS_STATUS_NOT_SUPPORTED;" if bf16_training else ""
+    unsplit = "true" if bf16_training else "rows == 1"
+    reduction_policy = (f"""
+        const uint32_t reduction = ({unsplit})
             ? CUBLASLT_REDUCTION_SCHEME_NONE
             : CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE;
         CHECK(cublasLtMatmulPreferenceSetAttribute(
@@ -1515,10 +1616,10 @@ def _compiled_cublaslt(lt_regime, cin, cout, dtype, act=""):
     cublasLtMatmulDesc_t broadcast_op_nn = broadcast_ops_nn[slot];
     if (op_nn)
         cublasLtMatmulDescSetAttribute(op_nn, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &biasp, sizeof(biasp));
-    {post_act_init}
+    {post_act_init}{alignment_check}
     auto launch = [&](const cublasLtMatmulAlgo_t& algo, bool bias_as_c, bool transpose_w,
                       bool post_act, void* ws, size_t size) {{
-        {nn_launch}
+        {alignment_guard}{nn_launch}
         auto status = cublasLtMatmul(lt, {post_act_desc}, &alpha,
                                      in1_p, la, in0_p, lb, bias_as_c ? &alpha : &beta,
                                      bias_as_c ? in2_p : out0_p, bias_as_c ? bias_layout : lc,
@@ -1527,6 +1628,7 @@ def _compiled_cublaslt(lt_regime, cin, cout, dtype, act=""):
         return status;
     }};
     {wide_product}
+    {"if (!aligned) {" + fallback + " return; }" if bf16_training else ""}
 
     // A source can now serve different sequence lengths. Retain a bounded LRU
     // set of exact problem sizes so algorithms never cross shapes or devices,
