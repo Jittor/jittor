@@ -952,36 +952,39 @@ def _record_stream(self, stream):
         _STREAM_TYPE = stream_type
     if not isinstance(stream, stream_type):
         raise TypeError("record_stream expects a torch.cuda.Stream")
+    if getattr(self, "_is_meta", False):
+        return None
     d = getattr(self, "__dict__", None)
     if d and d.get("_jittor_torch_meta"):
         return None
     pb = self.placement_backend
-    if pb == 1:
-        is_cuda = True
+    if pb > 0:
         dev_idx = int(self.device_id)
-    elif pb >= 0:
+        if dev_idx < 0:
+            raise RuntimeError("record_stream requires a valid accelerator device index")
+    elif pb == 0:
         return None
     else:
         dev = _device(self)
-        if dev.type != "cuda":
+        if dev.type not in ("cuda", "npu"):
             return None
-        is_cuda = True
         dev_idx = dev.index
-    if is_cuda:
-        s_idx = stream._device_index()
-        if s_idx != dev_idx:
-            raise RuntimeError("record_stream stream and tensor devices differ")
-        # Record that `stream` (including the default/PTDS stream when handle==0)
-        # is using this tensor's storage so SFRLAllocator defers block recycling
-        # behind per-stream GPU completion events instead of reusing live memory.
-        handle = int(getattr(stream, "cuda_stream", 0) or 0)
-        if _CUDA_RECORD_VAR_STREAM is not None:
-            _CUDA_RECORD_VAR_STREAM(self, handle)
-        elif handle:
-            if _CUDA_COMPUTE_WAIT_USER_STREAM is not None:
-                _CUDA_COMPUTE_WAIT_USER_STREAM(s_idx, handle)
-            else:
-                _owner.jt.sync_all(True)
+        if dev_idx is None or dev_idx < 0:
+            raise RuntimeError("record_stream requires a valid accelerator device index")
+    s_idx = stream._device_index()
+    if s_idx != dev_idx:
+        raise RuntimeError("record_stream stream and tensor devices differ")
+    # Record that `stream` (including the default/PTDS stream when handle==0)
+    # is using this tensor's storage so SFRLAllocator defers block recycling
+    # behind per-stream GPU completion events instead of reusing live memory.
+    handle = int(getattr(stream, "cuda_stream", 0) or 0)
+    if _CUDA_RECORD_VAR_STREAM is not None:
+        _CUDA_RECORD_VAR_STREAM(self, handle)
+    elif handle:
+        if _CUDA_COMPUTE_WAIT_USER_STREAM is not None:
+            _CUDA_COMPUTE_WAIT_USER_STREAM(s_idx, handle)
+        else:
+            _owner.jt.sync_all(True)
     return None
 
 
@@ -1804,11 +1807,12 @@ def _to(self, *args, **kwargs):
             placement = self.placement_backend
             if placement == 0 or (placement > 0 and self.location() != "cpu"):
                 return self
-        # A dtype-only cast on a CUDA tensor inherits its explicit placement.
-        # Keep the ordinary cast hooks (including widening provenance) for
-        # tensors carrying compatibility state, such as detached data aliases.
+        # A dtype-only cast on an accelerator tensor inherits its explicit
+        # placement. Keep the ordinary cast hooks (including widening
+        # provenance) for tensors carrying compatibility state, such as
+        # detached data aliases.
         elif (src_name in _FAST_REAL_DTYPES and tgt_dtype.name in _FAST_REAL_DTYPES
-              and self.placement_backend == 1 and self.location() != "cpu"
+              and self.placement_backend > 0 and self.location() != "cpu"
               and not getattr(self, "_is_meta", False)):
             return _cast_if_needed(self, tgt_dtype.name)
     # Same-device no-op (e.g. ``mask.to(device)``, ``x.to(device=device)``,
@@ -1819,7 +1823,7 @@ def _to(self, *args, **kwargs):
             placement = self.placement_backend
             if tgt.type == "cpu" and placement == 0:
                 return self
-            if ((tgt.type == "cuda" and placement in (1, 2))
+            if ((tgt.type == "cuda" and placement > 0)
                     or (tgt.type in ("npu", "acl") and placement == 2)) and self.location() != "cpu":
                 tgt_idx = tgt.index
                 if tgt_idx is None:
@@ -1839,7 +1843,7 @@ def _to(self, *args, **kwargs):
                 if isinstance(tgt, _owner.device):
                     if tgt.type == "cpu" and placement == 0:
                         return self
-                    if ((tgt.type == "cuda" and placement in (1, 2))
+                    if ((tgt.type == "cuda" and placement > 0)
                             or (tgt.type in ("npu", "acl") and placement == 2)) and self.location() != "cpu":
                         tgt_idx = tgt.index
                         if tgt_idx is None:
@@ -1848,7 +1852,7 @@ def _to(self, *args, **kwargs):
                             return self
                 elif tgt == "cpu" and placement == 0:
                     return self
-                elif ((tgt == "cuda" and placement in (1, 2))
+                elif ((tgt == "cuda" and placement > 0)
                         or (tgt in ("npu", "acl") and placement == 2)) and self.location() != "cpu":
                     if int(self.device_id) == max(int(_owner.jt.core.current_device()), 0):
                         return self

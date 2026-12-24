@@ -310,9 +310,11 @@ void cuda_record_var_stream(VarHolder* holder, uint64 stream_handle) {
     if (!holder || !holder->var) return;
     Var* v = holder->var;
     if (!v->is_finished()) {
-        // Materialize pending CUDA tensors so their backing allocation exists
-        // and receives the cross-stream completion fence on free.
-        if (v->placement.explicit_backend && v->placement.device.backend != BackendId::Cuda)
+        // Materialize pending accelerator tensors so their backing allocation
+        // exists and receives the cross-stream completion fence on free.
+        if (v->placement.explicit_backend
+                && (v->placement.device.backend == BackendId::Cpu
+                    || v->placement.device.backend != accelerator_backend_id()))
             return;
         holder->sync(false, false);
         v = holder->var;
