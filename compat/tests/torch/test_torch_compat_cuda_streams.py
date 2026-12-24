@@ -143,5 +143,145 @@ class TestCudaStreams(unittest.TestCase):
             torch.cuda.stream(object())
 
 
+    def test_record_stream_accelerator_backend_id_parity(self):
+        from jittor.compat.torch.installers.tensor import method_api
+
+        class _FakeStream:
+            def __init__(self, idx, handle=12345):
+                self._idx = idx
+                self.cuda_stream = handle
+
+            def _device_index(self):
+                return self._idx
+
+        class _FakeTensor:
+            def __init__(self, pb, dev_id, is_meta=False, meta_dict=False):
+                self.placement_backend = pb
+                self.device_id = dev_id
+                self._is_meta = is_meta
+                if meta_dict:
+                    self._jittor_torch_meta = True
+
+        orig_stream_type = method_api._STREAM_TYPE
+        orig_rec = method_api._CUDA_RECORD_VAR_STREAM
+        orig_device = method_api._device
+        calls = []
+        try:
+            method_api._STREAM_TYPE = _FakeStream
+            method_api._CUDA_RECORD_VAR_STREAM = lambda tensor, h: calls.append(
+                (tensor.placement_backend, tensor.device_id, h)
+            )
+            # Explicit CPU (0) is a no-op regardless of stream device.
+            cpu_t = _FakeTensor(0, -1)
+            self.assertIsNone(method_api._record_stream(cpu_t, _FakeStream(0, 77)))
+            self.assertIsNone(method_api._record_stream(cpu_t, _FakeStream(1, 77)))
+            self.assertEqual(calls, [])
+
+            # Meta tensors are no-ops even if explicit placement is non-zero.
+            for meta_t in (_FakeTensor(1, 0, is_meta=True), _FakeTensor(2, 0, meta_dict=True)):
+                self.assertIsNone(method_api._record_stream(meta_t, _FakeStream(1, 77)))
+            self.assertEqual(calls, [])
+
+            # All accelerator BackendIds (Cuda=1, Acl=2, Rocm=3, Corex=4) must
+            # validate device index and register both default (0) and user streams.
+            for pb in (1, 2, 3, 4):
+                t = _FakeTensor(pb, 0)
+                calls.clear()
+                self.assertIsNone(method_api._record_stream(t, _FakeStream(0, 0)))
+                self.assertIsNone(method_api._record_stream(t, _FakeStream(0, 999)))
+                self.assertEqual(calls, [(pb, 0, 0), (pb, 0, 999)])
+                with self.assertRaisesRegex(RuntimeError, "devices differ"):
+                    method_api._record_stream(t, _FakeStream(1, 999))
+                with self.assertRaisesRegex(RuntimeError, "valid accelerator device index"):
+                    method_api._record_stream(_FakeTensor(pb, -1), _FakeStream(0, 999))
+
+            # Implicit placement (-1) accepts both cuda and npu device types and skips cpu/meta.
+            for dev_obj, expect_call in (
+                (torch.device("cpu"), False),
+                (torch.device("meta"), False),
+                (torch.device("cuda", 0), True),
+                (torch.device("npu", 0), True),
+            ):
+                method_api._device = lambda _self, d=dev_obj: d
+                calls.clear()
+                t = _FakeTensor(-1, 0)
+                self.assertIsNone(method_api._record_stream(t, _FakeStream(0, 42)))
+                self.assertEqual(calls, [(-1, 0, 42)] if expect_call else [])
+                if expect_call:
+                    with self.assertRaisesRegex(RuntimeError, "devices differ"):
+                        method_api._record_stream(t, _FakeStream(1, 42))
+        finally:
+            method_api._STREAM_TYPE = orig_stream_type
+            method_api._CUDA_RECORD_VAR_STREAM = orig_rec
+            method_api._device = orig_device
+
+    def test_to_same_device_and_dtype_fastpath_accelerator_parity(self):
+        from jittor.compat.torch.installers.tensor import method_api
+
+        class _FakeAccelVar:
+            def __init__(self, pb, dev_id=0, dtype="float32", loc="device"):
+                self.placement_backend = pb
+                self.device_id = dev_id
+                self.dtype = dtype
+                self._loc = loc
+                self._is_meta = False
+
+            def location(self):
+                return self._loc
+
+        orig_cast_if_needed = method_api._cast_if_needed
+        orig_make_cuda = method_api._owner._make_cuda_resident
+        cast_if_needed_calls = []
+        migrate_calls = []
+        migrated_sentinel = object()
+        try:
+            method_api._cast_if_needed = lambda tensor, dt: (
+                cast_if_needed_calls.append((tensor.placement_backend, dt)) or ("cast_if_needed", dt)
+            )
+            method_api._owner._make_cuda_resident = lambda tensor, force=False, device=None: (
+                migrate_calls.append((tensor.placement_backend, force, device)) or migrated_sentinel
+            )
+            for pb in (1, 2, 3, 4):
+                t = _FakeAccelVar(pb, dev_id=0, dtype="float32", loc="device")
+                self.assertIs(method_api._to(t, torch.device("cuda", 0)), t)
+                self.assertIs(method_api._to(t, device=torch.device("cuda", 0)), t)
+                self.assertIs(method_api._to(t, device=torch.device("cuda", 0), dtype=torch.float32), t)
+                if not torch.cuda.is_available() or torch.cuda.current_device() == 0:
+                    self.assertIs(method_api._to(t, device="cuda"), t)
+                cast_if_needed_calls.clear()
+                res = method_api._to(t, dtype=torch.float16)
+                self.assertEqual(res, ("cast_if_needed", "float16"))
+                self.assertEqual(cast_if_needed_calls, [(pb, "float16")])
+
+                # Host-parked accelerator storage must NOT take the same-device no-op fast path;
+                # it must fall through to forced device migration.
+                migrate_calls.clear()
+                parked = _FakeAccelVar(pb, dev_id=0, dtype="float32", loc="cpu")
+                res_migrated = method_api._to(parked, torch.device("cuda", 0))
+                self.assertIs(res_migrated, migrated_sentinel)
+                self.assertEqual(migrate_calls, [(pb, True, torch.device("cuda", 0))])
+        finally:
+            method_api._cast_if_needed = orig_cast_if_needed
+            method_api._owner._make_cuda_resident = orig_make_cuda
+
+        if torch.cuda.is_available():
+            import jittor as jt
+            real = torch.tensor([1.0, 2.0], device="cuda")
+            self.assertIs(real.to(real.device), real)
+            copied = real.to(real.device, copy=True)
+            self.assertIsNot(copied, real)
+            self.assertEqual(copied.cpu().tolist(), [1.0, 2.0])
+            # Pending CPU tensor passed to _cuda_record_var_stream must NOT be materialized,
+            # while a pending CUDA tensor MUST materialize cleanly.
+            with jt.flag_scope(auto_flush_ops=0, async_flush_ops=0):
+                cpu_pending = torch.tensor([1.0, 2.0], device="cpu") + 1.0
+                self.assertFalse(cpu_pending.is_finished)
+                jt.core._cuda_record_var_stream(cpu_pending, 0)
+                self.assertFalse(cpu_pending.is_finished)
+                cuda_pending = torch.tensor([1.0, 2.0], device="cuda") + 1.0
+                self.assertFalse(cuda_pending.is_finished)
+                cuda_pending.record_stream(torch.cuda.default_stream())
+                self.assertTrue(cuda_pending.is_finished)
+
 if __name__ == "__main__":
     unittest.main()
