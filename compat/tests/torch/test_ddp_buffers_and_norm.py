@@ -6,6 +6,38 @@ import jittor as jt
 from jittor.compat import collectives
 
 
+def test_non_hccl_bucket_pack_preserves_values_and_shapes():
+    # Exercise the no-grad path used by DDP during initial parameter sync.
+    buffers = []
+
+    def loopback(packed):
+        buffers.extend(packed)
+        return packed
+
+    with torch.no_grad():
+        values = [torch.tensor([[1., 2.], [3., 4.]]), torch.tensor([5., 6.])]
+        result = collectives._coalesced_broadcast(values, loopback, is_hccl=False)
+        assert len(buffers) == 1
+        assert buffers[0].tolist() == [1., 2., 3., 4., 5., 6.]
+        assert len(result) == len(values)
+        for actual, expected in zip(result, values):
+            assert tuple(actual.shape) == tuple(expected.shape)
+            assert actual.dtype == expected.dtype
+            assert actual.tolist() == expected.tolist()
+
+
+def test_mapped_concat_requires_hccl_and_no_grad():
+    from types import SimpleNamespace
+
+    ops = SimpleNamespace(mapped_concat=object())
+    mod = SimpleNamespace(core=SimpleNamespace(ops=ops), flags=SimpleNamespace(no_grad=1))
+    assert collectives._raw_collective_ops(mod)[6] is None
+    assert collectives._raw_collective_ops(mod, is_hccl=False)[6] is None
+    assert collectives._raw_collective_ops(mod, is_hccl=True)[6] is ops.mapped_concat
+    grad_mod = SimpleNamespace(core=mod.core, flags=SimpleNamespace(no_grad=0))
+    assert collectives._raw_collective_ops(grad_mod, is_hccl=True)[6] is None
+
+
 class BufferedModule(torch.nn.Module):
     def __init__(self):
         super().__init__()

@@ -317,7 +317,7 @@ def _all_reduce_mean_bucketed(variables, bucket_bytes, *, grouped=False,
     return results
 
 
-def _raw_collective_ops(jt_mod=None):
+def _raw_collective_ops(jt_mod=None, *, is_hccl=False):
     """Return raw ``jt.core.ops`` primitives for wrapper-free bucket pack/unpack."""
     mod = jt if jt_mod is None else jt_mod
     var_cls = getattr(mod, "Var", None)
@@ -325,7 +325,10 @@ def _raw_collective_ops(jt_mod=None):
     reshape_op = getattr(core_ops, "reshape", None)
     contiguous_op = getattr(core_ops, "contiguous", None)
     getitem_op = getattr(core_ops, "getitem", None)
-    mapped_concat = getattr(core_ops, "mapped_concat", None) if getattr(mod.flags, "no_grad", 0) else None
+    # mapped_concat is registered on all builds but only accepts ACL inputs.
+    mapped_concat = None
+    if is_hccl and getattr(mod.flags, "no_grad", 0):
+        mapped_concat = getattr(core_ops, "mapped_concat", None)
     broadcast_op = getattr(core_ops, "broadcast_to", None)
     binary_op = getattr(core_ops, "binary", None)
     use_raw = (
@@ -393,7 +396,7 @@ def _unpack_flat_bucket(flat, shapes_and_counts, raw_ops, raw_bucket):
 
 def _coalesced_broadcast(variables, grouped, *, is_hccl=False):
     """Pack small tensors by dtype before issuing collective broadcasts."""
-    raw_ops = _raw_collective_ops(jt)
+    raw_ops = _raw_collective_ops(jt, is_hccl=is_hccl)
     mapped_concat = raw_ops[6]
     if is_hccl and mapped_concat is not None:
         max_bucket_bytes = 128 << 20
