@@ -40,6 +40,6 @@ int64 dlpack_consumer_stream(int device_id);
 // from_dlpack() can choose the aliasing import or the copy before consuming
 // the capsule exactly once via from_dlpack_capsule().
 // @pyjt(dlpack_peek)
-PyObject* dlpack_peek(PyObject* capsule);
+PyObject* dlpack_peek(PyObject* capsule, bool include_flags=false);
 
 } // jittor
