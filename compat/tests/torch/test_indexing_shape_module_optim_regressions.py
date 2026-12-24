@@ -475,7 +475,8 @@ class TestShapeViewDiagRollSplitRegressions(unittest.TestCase):
                 # Materialized logical transpose (independent storage) must read its own bytes
                 # and preserve logical writeback to the original root.
                 mt_x = torch.tensor([[1.0, 2.0], [3.0, 4.0]], device=dev)
-                mt_t = jt.transpose(mt_x, (1, 0))
+                with jt.flag_scope(transpose_storage_view=0):
+                    mt_t = jt.transpose(mt_x, (1, 0))
                 mt_y = mt_t.as_strided(mt_t.shape, mt_t.stride())
                 self.assertEqual(mt_y.cpu().tolist(), [[1.0, 3.0], [2.0, 4.0]])
                 mt_y.copy_(torch.tensor([[5.0, 6.0], [7.0, 8.0]], device=dev))
@@ -492,7 +493,8 @@ class TestShapeViewDiagRollSplitRegressions(unittest.TestCase):
 
                 # Materialized transpose with overlapping sibling must refresh cleanly on copy_.
                 sb_x = torch.tensor([[1.0, 2.0], [3.0, 4.0]], device=dev)
-                sb_t = jt.transpose(sb_x, (1, 0))
+                with jt.flag_scope(transpose_storage_view=0):
+                    sb_t = jt.transpose(sb_x, (1, 0))
                 sb_ov = sb_t.as_strided((2, 2), (1, 1))
                 sb_dst = sb_t.as_strided(sb_t.shape, sb_t.stride())
                 sb_src = torch.ones((2, 2), device=dev, requires_grad=True)
@@ -517,7 +519,7 @@ class TestShapeViewDiagRollSplitRegressions(unittest.TestCase):
                 # when a differentiable non-leaf root is updated via as_strided copy_.
                 ng_base = torch.tensor([[1.0, 2.0], [3.0, 4.0]], device=dev, requires_grad=True)
                 ng_nl = ng_base * 2.0
-                with torch.no_grad():
+                with torch.no_grad(), jt.flag_scope(transpose_storage_view=0):
                     ng_t = jt.transpose(ng_nl, (1, 0))
                     _ = ng_t.cpu().tolist()
                 ng_dst = ng_nl.as_strided(ng_nl.shape, ng_nl.stride())
@@ -551,7 +553,8 @@ class TestShapeViewDiagRollSplitRegressions(unittest.TestCase):
                 # Sub-slices (offset 0 and nonzero) of materialized transpose and nonzero-offset
                 # dtype views must address their physical allocation origin and preserve dtype writeback.
                 ms_x = torch.tensor([[1.0, 2.0], [3.0, 4.0]], device=dev)
-                ms_t = jt.transpose(ms_x, (1, 0))
+                with jt.flag_scope(transpose_storage_view=0):
+                    ms_t = jt.transpose(ms_x, (1, 0))
                 self.assertEqual(ms_t[0].as_strided((), (), 2).item(), 2.0)
                 ms_s = ms_t[1]
                 ms_y2 = ms_s.as_strided((), (), 2)
@@ -570,7 +573,8 @@ class TestShapeViewDiagRollSplitRegressions(unittest.TestCase):
                 self.assertEqual(i16_base.cpu().tolist(), [265, 514, 771])
 
                 mt_byte_x = torch.tensor([[1.0, 2.0], [3.0, 4.0]], dtype=torch.float32, device=dev)
-                mt_byte_t = jt.transpose(mt_byte_x, (1, 0))
+                with jt.flag_scope(transpose_storage_view=0):
+                    mt_byte_t = jt.transpose(mt_byte_x, (1, 0))
                 mt_byte_v8 = mt_byte_t[1].view(torch.uint8).as_strided((), (), 8)
                 mt_byte_v8.fill_(0)
                 mt_byte_v11 = mt_byte_t[1].view(torch.uint8).as_strided((), (), 11)

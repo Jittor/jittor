@@ -72,8 +72,9 @@ class TestVoidDiscardElimination(unittest.TestCase):
         a = jt.random([32, 48])
         a.sync()
         expected = a.numpy().transpose()
-        got, source = self._fused_source(
-            lambda: jt.transpose(a, [1, 0]).data, 3)
+        with jt.flag_scope(transpose_storage_view=0):
+            got, source = self._fused_source(
+                lambda: jt.transpose(a, [1, 0]).data, 3)
         np.testing.assert_allclose(got, expected, rtol=1e-5)
         self.assertIn(
             "index_t xstride0 = x->storage_stride(axes[0]);", source)

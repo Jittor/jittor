@@ -9,7 +9,6 @@ shape-invariant ExecPlanCache reuse, and deferred dynamic-shape submission.
 
 import gc
 import os
-import subprocess
 import sys
 import unittest
 from unittest.mock import patch
@@ -20,6 +19,7 @@ import pytest
 import jittor as jt
 from jittor import nn
 from _helpers import capability as _dsym_capability
+from _helpers.child_process import run_python_child
 from _helpers.common import JittorTestCase
 from _helpers.device_types import instantiate_device_type_tests
 
@@ -1337,13 +1337,9 @@ print("SF_RESULT:" + json.dumps({
     "img_bytes": bc4[2],
 }))
 """
-    env = dict(os.environ)
-    env["JT_USE_PARALLEL_OP_COMPILER"] = "4"
-    proc = subprocess.run(
-        [sys.executable, "-c", child_code],
-        env=env,
-        capture_output=True,
-        text=True,
+    proc = run_python_child(
+        ["-c", child_code],
+        env={"JT_USE_PARALLEL_OP_COMPILER": "4"},
         timeout=120,
         check=False,
     )

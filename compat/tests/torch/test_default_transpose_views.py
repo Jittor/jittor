@@ -5,7 +5,6 @@ The same assertions run against independent Torch, without a view opt-in flag.
 
 import gc
 import os
-import subprocess
 import sys
 import weakref
 
@@ -13,6 +12,7 @@ import numpy as np
 import pytest
 import torch
 
+from _helpers.child_process import run_python_child
 from _rng_init_support import _array, preserve_random_streams, require_rng_device
 
 
@@ -473,11 +473,10 @@ def test_torch_compat_default_flag_and_env_opt_out():
         child_env.pop("transpose_storage_view", None)
         if opt_out is not None:
             child_env["JT_TRANSPOSE_STORAGE_VIEW"] = opt_out
-        out = subprocess.run(
-            [sys.executable, "-c", code],
+        out = run_python_child(
+            ["-c", code],
             env=child_env,
+            inherit=False,
             check=True,
-            capture_output=True,
-            text=True,
         )
         assert expected in out.stdout.splitlines(), (opt_out, out.stdout, out.stderr)

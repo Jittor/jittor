@@ -38,7 +38,8 @@ def test_copy_preserves_target_readers_without_publishing_unrelated_sinks(destin
     with torch.no_grad(), jt.flag_scope(auto_flush_ops=0):
         original = np.arange(24, dtype='float32').reshape(3, 8)
         root = torch.tensor(original, device=rng_device)
-        logical = jt.transpose(root, (1, 0))
+        with jt.flag_scope(transpose_storage_view=0):
+            logical = jt.transpose(root, (1, 0))
         destination = (root.T if destination_kind == 'physical' else
                        logical if destination_kind == 'logical' else root)
         for tensor in (root, logical, destination):

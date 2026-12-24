@@ -1229,7 +1229,8 @@ def test_torch_load_callable_map_location_storage_and_subset_list_index(device):
 
     # 12. Materialized logical transpose view (non-physical) keeps its own transposed values
     root_lt = torch.tensor([[1.0, 2.0], [3.0, 4.0]], device=device)
-    t_lt = jt.transpose(root_lt, (1, 0))
+    with jt.flag_scope(transpose_storage_view=0):
+        t_lt = jt.transpose(root_lt, (1, 0))
     buf_lt_one = io.BytesIO()
     torch.save(t_lt, buf_lt_one)
     for ml in (None, "cpu", lambda s, _: s.cuda() if device == "cuda" else s.cpu()):
