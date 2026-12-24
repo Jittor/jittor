@@ -33,12 +33,21 @@ CopyOp::CopyOp(Var* x) : CopyOp(x, false) {}
 
 CopyOp::CopyOp(Var* x, bool preserve) : preserve_format(preserve) {
     if ((!preserve || !non_overlapping_dense(x)) && !x->is_contiguous()) {
-        // The original one-argument copy materializes logical order. Preserve
-        // that contract and use the existing contiguous owner for holes,
-        // overlap and expanded inputs even when format preservation is asked.
-        static auto make_copy = op_constructor<VarPtr, Var*>("copy");
         auto dense = contiguous_storage(x);
-        forward(make_copy(dense.ptr));
+        // Only elide the built-in copy when the pack owns fresh storage.
+        // A replacement kernel may have observable behavior of its own.
+        if (dense.ptr == x || x->has_dynamic_shape() || x->has_unresolved_storage_layout()
+                || !definition().compile_identity.empty()) {
+            static auto make_copy = op_constructor<VarPtr, Var*>("copy");
+            forward(make_copy(dense.ptr));
+            return;
+        }
+        // Keep the materialization boundary and standalone packing kernels
+        // even when the next consumer is elementwise.
+        dense->set_flag(VarFlags::_stop_fuse);
+        if (x->name.ptr)
+            dense->name = x->name;
+        forward(dense.ptr);
         return;
     }
     set_flag(OpFlags::_cpu);
