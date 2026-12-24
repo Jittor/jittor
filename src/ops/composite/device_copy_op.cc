@@ -98,17 +98,65 @@ void DeviceCopyOp::jit_prepare(JK& jk) {
     // No generated kernel: run() issues the copy itself.
 }
 
-// `x`'s elements in order into dense host memory at `out`. A strided `x`
-// -- a channels-last activation, a weight read through permuted strides -- is
-// brought over as the span of storage it covers and put in order here, so
-// reading it costs no dense copy on the device.
+// Read wide contiguous rows directly into their final host positions. A
+// blocking copy per row is worthwhile only when it skips substantial gaps.
+static bool try_copy_cuda_blocks(void* out, const Var* x, Device source, int64 span_bytes) {
+    const int64 dense_bytes = x->size;
+    if (source.backend != BackendId::Cuda || !out || !x->mem_ptr || x->num <= 0
+            || dense_bytes <= 0 || dense_bytes > span_bytes / 2
+            || x->storage_strides.size() != x->shape.size())
+        return false;
+
+    const int64 item = x->dsize();
+    if (item <= 0 || dense_bytes / item != x->num || dense_bytes % item)
+        return false;
+    int split = -1;
+    int64 elements = 1, inner = 1;
+    for (int d = int(x->shape.size()) - 1; d >= 0; --d) {
+        const int64 extent = x->shape[d];
+        if (extent == 1) continue;
+        const int64 stride = x->storage_strides[d];
+        if (stride <= 0 || extent <= 0 || elements > x->num / extent)
+            return false;
+        elements *= extent;
+        if (split < 0) {
+            if (stride == inner) inner = elements;
+            else split = d;
+        }
+    }
+    if (elements != x->num) return false;
+    const int64 inner_bytes = inner * item;
+    const int64 blocks = elements / inner;
+    if (inner_bytes < 64 * 1024 || blocks < 2 || blocks > 512
+            || span_bytes - dense_bytes < blocks * 256 * 1024)
+        return false;
+
+    // mem_ptr already starts at the view offset. storage_span_bytes() checked
+    // the sum of (extent - 1) * stride and its byte conversion for overflow.
+    // Each coordinate is bounded by that extent, so even permuted rows end
+    // within the span. Only the destination blocks need to be disjoint.
+    for (int64 block = 0; block < blocks; ++block) {
+        int64 index = block, offset = 0;
+        for (int d = split; d >= 0; --d) {
+            const int64 extent = x->shape[d];
+            offset += (index % extent) * x->storage_strides[d];
+            index /= extent;
+        }
+        backend_copy(static_cast<char*>(out) + block * inner_bytes, {},
+                     static_cast<const char*>(x->mem_ptr) + offset * item, source, inner_bytes);
+    }
+    return true;
+}
+
 static void copy_to_host(void* out, Var* x, Device source) {
     if (x->is_contiguous()) {
         backend_copy(out, {}, x->mem_ptr, source, x->size);
         return;
     }
-    Allocation span(cpu_allocator, x->storage_span_bytes());
-    backend_copy(span.ptr, {}, x->mem_ptr, source, x->storage_span_bytes());
+    const int64 span_bytes = x->storage_span_bytes();
+    if (try_copy_cuda_blocks(out, x, source, span_bytes)) return;
+    Allocation span(cpu_allocator, span_bytes);
+    backend_copy(span.ptr, {}, x->mem_ptr, source, span_bytes);
     pack_strided_cpu(x, span.ptr, out);
 }
 
