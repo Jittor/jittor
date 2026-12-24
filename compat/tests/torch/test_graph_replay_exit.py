@@ -122,7 +122,7 @@ def test_global_compiled_module_retires_without_an_exit_execution(device,explici
     assert report.index('EXIT_WAIT')<report.index('CAPTURE_RETIRED_BEFORE_CLEANUP')<report.index('EXIT_CLEANUP'),report
 
 
-@pytest.mark.skipif(not jt.compiler.has_rocm,reason='requires actual MIOpen Conv3d replay')
+@pytest.mark.skipif(not jt.compiler.has_rocm,reason='requires ROCm for MIOpen Conv3d replay')
 def test_rocm_global_convolution_replay_exits_cleanly():
     result,report=_run_probe('cuda',conv=True)
     assert result.returncode==0,report
