@@ -511,17 +511,142 @@ bool async_exec_defer_python_release(std::function<void()>&& release) {
     return true;
 }
 
-void async_exec_run_python_releases() {
+namespace {
+
+struct PyErrSnapshot {
+    PyObject* type = nullptr;
+    PyObject* value = nullptr;
+    PyObject* tb = nullptr;
+
+    PyErrSnapshot() = default;
+    PyErrSnapshot(const PyErrSnapshot&) = delete;
+    PyErrSnapshot& operator=(const PyErrSnapshot&) = delete;
+
+    bool active() const { return type || value || tb; }
+
+    void clear() {
+        Py_XDECREF(type);
+        Py_XDECREF(value);
+        Py_XDECREF(tb);
+        type = value = tb = nullptr;
+    }
+
+    void fetch() {
+        clear();
+        PyErr_Fetch(&type, &value, &tb);
+    }
+
+    void adopt(PyErrSnapshot& other) {
+        clear();
+        type = other.type;
+        value = other.value;
+        tb = other.tb;
+        other.type = other.value = other.tb = nullptr;
+    }
+
+    void restore() {
+        PyObject* t = type;
+        PyObject* v = value;
+        PyObject* b = tb;
+        type = value = tb = nullptr;
+        if (t || v || b) PyErr_Restore(t, v, b);
+    }
+
+    ~PyErrSnapshot() { clear(); }
+};
+
+inline bool has_runnable_python_releases() {
     auto& state = python_releases_state();
-    if (async_tls.is_worker || !state.pending.load(std::memory_order_acquire)) return;
-    if (!Py_IsInitialized() || !PyGILState_Check()) return;
+    return !async_tls.is_worker
+        && state.pending.load(std::memory_order_acquire)
+        && Py_IsInitialized()
+        && PyGILState_Check();
+}
+
+// Runs one drained batch of deferred Python releases without throwing directly.
+// Preserves any active caller Python exception across all releases, captures at
+// most one first callback failure across both C++ and Python error channels
+// (unless `suppress_new_errors` is true), and clears Python's error indicator
+// between callbacks so later releases never trip CPython's SystemError check.
+bool drain_python_releases_step(
+        bool suppress_new_errors,
+        std::exception_ptr& first_cpp_error,
+        PyErrSnapshot& first_py_error,
+        bool& first_has_py_only) {
+    if (!has_runnable_python_releases()) return false;
+    auto& state = python_releases_state();
     std::vector<std::function<void()>> taken;
     {
         std::lock_guard<std::mutex> lock(state.mutex);
         taken.swap(state.queue);
         state.pending.store(false, std::memory_order_release);
     }
-    for (auto& release : taken) release();
+    if (taken.empty()) return false;
+
+    PyErrSnapshot caller_err;
+    caller_err.fetch();
+    const bool caller_had_err = caller_err.active();
+    bool has_first = (bool)first_cpp_error || first_has_py_only;
+
+    for (auto& release : taken) {
+        try {
+            release();
+        } catch (...) {
+            PyErrSnapshot thrown_py;
+            thrown_py.fetch();
+            if (!suppress_new_errors && !has_first) {
+                has_first = true;
+                first_cpp_error = std::current_exception();
+                if (!caller_had_err) {
+                    first_py_error.adopt(thrown_py);
+                }
+            }
+            continue;
+        }
+        if (PyErr_Occurred()) {
+            PyErrSnapshot returned_py;
+            returned_py.fetch();
+            if (!suppress_new_errors && !caller_had_err && !has_first) {
+                has_first = true;
+                first_has_py_only = true;
+                first_py_error.adopt(returned_py);
+            }
+        }
+    }
+
+    caller_err.restore();
+    return true;
+}
+
+[[noreturn]] void raise_captured_release_error(
+        std::exception_ptr& first_cpp_error,
+        PyErrSnapshot& first_py_error) {
+    if (Py_IsInitialized() && PyGILState_Check()) {
+        if (!PyErr_Occurred()) {
+            first_py_error.restore();
+        } else {
+            first_py_error.clear();
+        }
+    } else {
+        first_py_error.type = first_py_error.value = first_py_error.tb = nullptr;
+    }
+    if (first_cpp_error) {
+        std::rethrow_exception(first_cpp_error);
+    }
+    throw std::runtime_error("Python exception raised in deferred async release");
+}
+
+} // namespace
+
+void async_exec_run_python_releases() {
+    std::exception_ptr release_error;
+    PyErrSnapshot release_py_error;
+    bool release_has_py_only = false;
+    drain_python_releases_step(
+        false, release_error, release_py_error, release_has_py_only);
+    if (release_error || release_has_py_only) {
+        raise_captured_release_error(release_error, release_py_error);
+    }
 }
 
 bool async_exec_try_submit(std::function<void()>&& job) {
@@ -556,22 +681,67 @@ void async_exec_submit(std::function<void()>&& job) {
 
 void async_exec_wait() {
     if (async_tls.is_worker) return;
-    async_exec_run_python_releases();
-    if (unmeasured_submission.exchange(false, std::memory_order_acq_rel)) {
-        note_caller_work();
+    std::exception_ptr worker_error;
+    std::exception_ptr release_error;
+    PyErrSnapshot release_py_error;
+    bool release_has_py_only = false;
+
+    // Converge until no worker batch is in flight, no worker error remains
+    // unconsumed, and no runnable deferred Python releases remain. Waiting and
+    // extracting `worker->error` before draining releases guarantees a failing
+    // cleanup callback can never leave a worker batch in flight or a stale
+    // worker error behind, and rechecking after each drain handles callbacks
+    // that re-enter Jittor and submit another async batch.
+    for (;;) {
+        if (unmeasured_submission.exchange(false, std::memory_order_acq_rel)) {
+            note_caller_work();
+        }
+        if (async_exec_inflight.load(std::memory_order_acquire)) {
+            wait_for_worker_unlocked();
+        }
+        if (error_pending.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> lock(worker->mutex);
+            if (!worker_error) {
+                worker_error = worker->error;
+            }
+            worker->error = nullptr;
+            error_pending.store(false, std::memory_order_release);
+        }
+        // If a primary worker error has been captured, discard any superseded
+        // cleanup exception state INSIDE the convergence loop (outside
+        // worker->mutex) before checking termination: `Py_XDECREF` on a
+        // discarded Python exception can run `__del__` finalizers that submit
+        // another async batch.
+        if (worker_error && (release_py_error.active() || release_error || release_has_py_only)) {
+            if (Py_IsInitialized() && PyGILState_Check()) {
+                PyErrSnapshot caller_err;
+                caller_err.fetch();
+                release_py_error.clear();
+                PyErr_Clear();
+                caller_err.restore();
+            } else {
+                release_py_error.type = release_py_error.value = release_py_error.tb = nullptr;
+            }
+            release_error = nullptr;
+            release_has_py_only = false;
+            continue;
+        }
+        const bool suppress = (bool)worker_error;
+        (void)drain_python_releases_step(
+            suppress, release_error, release_py_error, release_has_py_only);
+        if (!async_exec_inflight.load(std::memory_order_acquire)
+                && !error_pending.load(std::memory_order_acquire)
+                && !has_runnable_python_releases()) {
+            break;
+        }
     }
-    if (async_exec_inflight.load(std::memory_order_acquire)) {
-        wait_for_worker_unlocked();
+
+    if (worker_error) {
+        std::rethrow_exception(worker_error);
     }
-    if (!error_pending.load(std::memory_order_acquire)) return;
-    std::exception_ptr error;
-    {
-        std::lock_guard<std::mutex> lock(worker->mutex);
-        error = worker->error;
-        worker->error = nullptr;
-        error_pending.store(false, std::memory_order_release);
+    if (release_error || release_has_py_only) {
+        raise_captured_release_error(release_error, release_py_error);
     }
-    if (error) std::rethrow_exception(error);
 }
 
 } // jittor
