@@ -1323,8 +1323,8 @@ _compile_lock = threading.Lock()
 #   keeps multi-MB/GB feature & output tensors on the zero-copy fast path.
 GUARD_BYTES = 256 * 1024
 GUARD_MAX_PAYLOAD = 64 * 1024 * 1024
-#: opt-out hook (set False to disable bounce buffers entirely, e.g. for A/B tests)
-GUARD_ENABLE = True
+#: opt-in over-read bounce-buffer guard (enable via JITTOR_TRITON_GUARD_ENABLE=1)
+GUARD_ENABLE = False
 
 
 #: Per-launch timing, printed under ``JITTOR_TRITON_STATS=1``. The bridge does
@@ -1832,10 +1832,17 @@ def _current_device(rt):
     return int(dev.value)
 
 
+_FASTLAUNCH_MOD = None
+
+
 def _fast_launcher():
     """The optional C launcher, or None when it is disabled or unbuildable."""
-    from .fastlaunch import load as _load
-    return _load()
+    global _FASTLAUNCH_MOD
+    mod = _FASTLAUNCH_MOD
+    if mod is None:
+        from . import fastlaunch as mod
+        _FASTLAUNCH_MOD = mod
+    return mod.load()
 
 
 def _scalar_bits(sig, v):
@@ -3148,6 +3155,11 @@ _I64_SIGS = frozenset(("i64", "u64"))
 
 
 def _rocm_fast_env_allowed():
+    if (_compile is not _DEFAULT_COMPILE
+            or _Driver is not _DEFAULT_DRIVER
+            or _guard_enabled is not _DEFAULT_GUARD_ENABLED
+            or _stats_on is not _DEFAULT_STATS_ON):
+        return False
     d = _ENV_DATA
     if d is not None:
         if (d.get(b"JT_TRITON_DEBUG")
@@ -3156,6 +3168,8 @@ def _rocm_fast_env_allowed():
                 or d.get(b"JITTOR_TRITON_LEGACY_STREAM") in _TRUTHY_BYTES
                 or d.get(b"JITTOR_TRITON_SYNC_BEFORE_LAUNCH") in _TRUTHY_BYTES
                 or d.get(b"JITTOR_TRITON_SYNC_AFTER_LAUNCH") in _TRUTHY_BYTES):
+            return False
+        if not _IS_ROCM_BACKEND and d.get(b"JITTOR_TRITON_FASTLAUNCH") == b"0":
             return False
         g = d.get(b"JITTOR_TRITON_GUARD_ENABLE")
         if g not in _FALSEY_BYTES:
@@ -3168,6 +3182,8 @@ def _rocm_fast_env_allowed():
             return False
         return True
     env = os.environ
+    if not _IS_ROCM_BACKEND and env.get("JITTOR_TRITON_FASTLAUNCH", "1") == "0":
+        return False
     return not (
         env.get("JT_TRITON_DEBUG")
         or env.get("JT_TRITON_PTRTRACE")
@@ -3205,10 +3221,16 @@ def _const_key_fast(v):
 
 
 def _get_kernel_meta(jitfn):
-    import inspect
     raw_sig = getattr(jitfn, "signature", None)
-    has_canonical_sig = isinstance(raw_sig, inspect.Signature)
     params = getattr(jitfn, "params", None)
+    fast_cached = getattr(jitfn, "_jt_fast_meta", None)
+    if (fast_cached is not None
+            and fast_cached[0] is jitfn
+            and fast_cached[1] is raw_sig
+            and fast_cached[6] is params):
+        return fast_cached
+    import inspect
+    has_canonical_sig = isinstance(raw_sig, inspect.Signature)
     has_pack_args = hasattr(jitfn, "_pack_args")
     params_key = None
     if params:
@@ -3232,6 +3254,10 @@ def _get_kernel_meta(jitfn):
                 and cached[0] is jitfn
                 and cached[1] is raw_sig
                 and cached[5] == params_key):
+            try:
+                setattr(jitfn, "_jt_fast_meta", cached)
+            except (AttributeError, TypeError) as exc:
+                swallowed("triton/backend.py _get_kernel_meta: cache _jt_fast_meta", exc)
             return cached
         py_sig = raw_sig
     else:
@@ -3277,12 +3303,16 @@ def _get_kernel_meta(jitfn):
         ns = {"_defaults": defaults}
         exec(compile(src, "<jittor-triton-tuple-binder>", "exec"), ns)
         tuple_binder = ns["_bind_t"]
-    meta = (jitfn, py_sig, tuple(param_specs), param_names_set, tuple_binder, params_key)
+    meta = (jitfn, py_sig, tuple(param_specs), param_names_set, tuple_binder, params_key, params)
     if has_canonical_sig:
         with _ROCM_FAST_CACHE_LOCK:
             if len(_KERNEL_META_CACHE) >= 4096:
                 _KERNEL_META_CACHE.clear()
             _KERNEL_META_CACHE[kid] = meta
+        try:
+            setattr(jitfn, "_jt_fast_meta", meta)
+        except (AttributeError, TypeError) as exc:
+            swallowed("triton/backend.py _get_kernel_meta: attach _jt_fast_meta", exc)
     return meta
 
 
@@ -3292,12 +3322,758 @@ _JT_GRAPH_CAPTURE_ACTIVE = None
 _JT_STATE_CAPTURE_ACTIVE = None
 
 
+def _compile_hot_direct_fn(
+    arg_plan, const_checks, var_specs, scalar_specs,
+    is_callable_grid, meta_template, dyn_meta_specs,
+    launch_dev, drv, compile_key, info, params_ref, sig_ref,
+    func_val, bx, shared, n_null_scratch,
+):
+    """Compile a straight-line direct CUDA launcher for one (jitfn, call-shape, specialization)."""
+    import struct as _struct
+    ns = {
+        "_COMPILE_CACHE": _COMPILE_CACHE,
+        "_compile_key": compile_key,
+        "_info": info,
+        "_Driver_insts": _Driver._insts,
+        "_drv": drv,
+        "_params_ref": params_ref,
+        "_sig_ref": sig_ref,
+        "_launch_dev": launch_dev,
+        "_func_val": int(func_val),
+        "_bx": int(bx),
+        "_shared": int(shared),
+        "_stream": _CUDA_STREAM_PER_THREAD,
+        "_jt_flags": _get_jt().flags,
+        "_pack_f32": _struct.Struct("<f").pack,
+        "_unpack_u32": _struct.Struct("<I").unpack,
+        "_pack_f64": _struct.Struct("<d").pack,
+        "_unpack_u64": _struct.Struct("<Q").unpack,
+        "_copysign": math.copysign,
+        "_Err": JittorTritonError,
+        "_int": int,
+        "_bool": bool,
+        "_float": float,
+        "_tuple": tuple,
+    }
+    lines = [
+        "def _hot_exec(jitfn, args, kwargs, grid, fast, jt_cur_dev, sync_fn, preserve_fn):",
+        "    if (jitfn.params is not _params_ref"
+        " or jitfn.signature is not _sig_ref"
+        " or _COMPILE_CACHE.get(_compile_key) is not _info"
+        " or _Driver_insts.get(_launch_dev) is not _drv"
+        " or jt_cur_dev() != _launch_dev):",
+        "        return False",
+    ]
+    for ci, (is_kw, key, expected) in enumerate(const_checks):
+        cname = f"_c{ci}"
+        tname = f"_ct{ci}"
+        ns[cname] = expected
+        ns[tname] = type(expected)
+        expr = f"kwargs[{key!r}]" if is_kw else f"args[{key}]"
+        if expected is None:
+            lines.append(f"    if {expr} is not None: return False")
+        elif type(expected) is float and expected == 0.0:
+            sign_name = f"_cs{ci}"
+            ns[sign_name] = math.copysign(1.0, expected)
+            lines.append(f"    _v = {expr}")
+            lines.append(f"    if type(_v) is not {tname} or _v != 0.0 or _copysign(1.0, _v) != {sign_name}: return False")
+        elif type(expected) is bool:
+            lines.append(f"    if {expr} is not {cname}: return False")
+        else:
+            lines.append(f"    _v = {expr}")
+            lines.append(f"    if _v is not {cname} and (type(_v) is not {tname} or _v != {cname}): return False")
+
+    var_names = []
+    for vi, (is_kw, key, vtype, exp_dt, exp_align) in enumerate(var_specs):
+        vn = f"_v{vi}"
+        vt = f"_vt{vi}"
+        dt = f"_dt{vi}"
+        ns[vt] = vtype
+        ns[dt] = exp_dt
+        var_names.append(vn)
+        expr = f"kwargs[{key!r}]" if is_kw else f"args[{key}]"
+        lines.append(f"    {vn} = {expr}")
+        # Fast short-circuit: materialized CUDA tensors have device_id == _launch_dev (>= 0),
+        # avoiding the Python placement_backend property on the common path, while still
+        # accepting lazy unmaterialized CUDA tensors (device_id == -1, placement_backend == 1).
+        lines.append(
+            f"    if (type({vn}) is not {vt} or {vn}.dtype is not {dt}"
+            f" or ({vn}.device_id != _launch_dev and ({vn}.device_id >= 0"
+            f" or ({vn}.placement_backend != 1 and ({vn}.placement_backend != -1 or not _jt_flags.use_cuda))))"
+            f" or {vn}.numel() <= 0): return False"
+        )
+
+    scalar_names = []
+    for si, (is_kw, key, sig, exp_type, exp_div16, int_lo, int_hi, excl_lo, excl_hi) in enumerate(scalar_specs):
+        sn = f"_s{si}"
+        scalar_names.append(sn)
+        expr = f"kwargs[{key!r}]" if is_kw else f"args[{key}]"
+        lines.append(f"    {sn} = {expr}")
+        if exp_type is int:
+            lines.append(f"    if type({sn}) is not _int: return False")
+            if int_lo is not None:
+                lines.append(f"    if {sn} < {int_lo} or {sn} >= {int_hi}: return False")
+                if excl_lo is not None:
+                    lines.append(f"    if {excl_lo} <= {sn} < {excl_hi}: return False")
+            if exp_div16 is not None:
+                if exp_div16:
+                    lines.append(f"    if ({sn} & 15) != 0: return False")
+                else:
+                    lines.append(f"    if ({sn} & 15) == 0: return False")
+        elif exp_type is float:
+            lines.append(f"    if type({sn}) is not _float: return False")
+        elif exp_type is bool:
+            lines.append(f"    if type({sn}) is not _bool: return False")
+
+    if is_callable_grid:
+        ns["_meta_tpl"] = meta_template
+        lines.append("    _md = _meta_tpl.copy()")
+        for pname, ref_var in dyn_meta_specs:
+            lines.append(f"    _md[{pname!r}] = {ref_var}")
+        lines.append("    _g = grid(_md)")
+    else:
+        lines.append("    _g = grid")
+
+    lines.append("    _tg = type(_g)")
+    lines.append("    if _tg is _tuple:")
+    lines.append("        _lg = len(_g)")
+    lines.append("        if _lg == 1:")
+    lines.append("            _gx = _g[0]; _gy = 1; _gz = 1")
+    lines.append("            if type(_gx) is not _int: return False")
+    lines.append("        elif _lg == 2:")
+    lines.append("            _gx = _g[0]; _gy = _g[1]; _gz = 1")
+    lines.append("            if type(_gx) is not _int or type(_gy) is not _int: return False")
+    lines.append("        elif _lg == 3:")
+    lines.append("            _gx = _g[0]; _gy = _g[1]; _gz = _g[2]")
+    lines.append("            if type(_gx) is not _int or type(_gy) is not _int or type(_gz) is not _int: return False")
+    lines.append("        else: return False")
+    lines.append("    elif _tg is _int:")
+    lines.append("        _gx = _g; _gy = 1; _gz = 1")
+    lines.append("    else: return False")
+    lines.append("    if _gx < 0 or _gy < 0 or _gz < 0: return False")
+    lines.append("    if _gx == 0 or _gy == 0 or _gz == 0: return True")
+
+    if var_names:
+        fin_expr = " and ".join(f"{vn}.is_finished" for vn in var_names)
+        vtuple = "(" + ", ".join(var_names) + (",)" if len(var_names) == 1 else ")")
+        lines.append(f"    if not ({fin_expr}):")
+        lines.append(f"        sync_fn([_v for _v in {vtuple} if not _v.is_finished], False, False)")
+        lines.append(f"    preserve_fn({vtuple})")
+
+    ptr_names = []
+    for vi, (_is_kw, _key, _vtype, _exp_dt, exp_align) in enumerate(var_specs):
+        pn = f"_p{vi}"
+        vn = var_names[vi]
+        ptr_names.append(pn)
+        lines.append(f"    {pn} = {vn}.device_ptr_ready")
+        if exp_align is True:
+            lines.append(f"    if {pn} == 0 or ({pn} & 15) != 0: return False")
+        elif exp_align is False:
+            lines.append(f"    if {pn} == 0 or ({pn} & 15) == 0: return False")
+        else:
+            lines.append(f"    if {pn} == 0: return False")
+
+    packed_scalars = []
+    for si, (_is_kw, _key, sig, exp_type, _exp_div16, _lo, _hi, _elo, _ehi) in enumerate(scalar_specs):
+        sn = scalar_names[si]
+        bn = f"_b{si}"
+        packed_scalars.append(bn)
+        if sig in _I32_SIGS:
+            if exp_type is bool:
+                lines.append(f"    {bn} = 1 if {sn} else 0")
+            else:
+                lines.append(f"    {bn} = {sn} & 0xFFFFFFFF")
+        elif sig in _I64_SIGS:
+            if exp_type is bool:
+                lines.append(f"    {bn} = 1 if {sn} else 0")
+            else:
+                lines.append(f"    {bn} = {sn} & 0xFFFFFFFFFFFFFFFF")
+        elif sig == "fp32":
+            fc = f"_fc{si}"
+            ns[fc] = [None, 0]
+            val_expr = f"(1.0 if {sn} else 0.0)" if exp_type is bool else (f"_float({sn})" if exp_type is int else sn)
+            lines.append(f"    _fv = {val_expr}")
+            lines.append(f"    if _fv != {fc}[0]:")
+            lines.append(f"        {fc}[0] = _fv")
+            lines.append(f"        {fc}[1] = _unpack_u32(_pack_f32(_fv))[0]")
+            lines.append(f"    {bn} = {fc}[1]")
+        elif sig == "fp64":
+            fc = f"_fc{si}"
+            ns[fc] = [None, 0]
+            val_expr = f"(1.0 if {sn} else 0.0)" if exp_type is bool else (f"_float({sn})" if exp_type is int else sn)
+            lines.append(f"    _fv = {val_expr}")
+            lines.append(f"    if _fv != {fc}[0]:")
+            lines.append(f"        {fc}[0] = _fv")
+            lines.append(f"        {fc}[1] = _unpack_u64(_pack_f64(_fv))[0]")
+            lines.append(f"    {bn} = {fc}[1]")
+        else:
+            return None
+
+    slot_exprs = []
+    for kind, idx in arg_plan:
+        if kind == "var":
+            slot_exprs.append(ptr_names[idx])
+        else:
+            slot_exprs.append(packed_scalars[idx])
+    for _ in range(n_null_scratch):
+        slot_exprs.append("0")
+    vals_tuple = "(" + ", ".join(slot_exprs) + (",)" if len(slot_exprs) == 1 else ")")
+    lines.append(
+        f"    _rc = fast.launch(_func_val, _gx, _gy, _gz, _bx, 1, 1, _shared, _stream, {vals_tuple})"
+    )
+    lines.append("    if _rc != 0: raise _Err('cuLaunchKernel -> cudaError %d' % _rc)")
+    lines.append("    return True")
+
+    code = "\n".join(lines) + "\n"
+    exec(compile(code, "<jittor-triton-hot-direct>", "exec"), ns)
+    return ns["_hot_exec"]
+
+
+def _record_hot_direct_plan(
+    jitfn, py_sig, params_ref, param_specs,
+    args, kwargs, options, bound_vals, key_parts, align_mask,
+    is_callable_grid, launch_dev, drv, compile_key, info,
+    func_val, bx, shared, n_null_scratch,
+):
+    import inspect
+    if not params_ref or not isinstance(py_sig, inspect.Signature):
+        return
+    if any(p.kind not in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+           for p in py_sig.parameters.values()):
+        return
+    param_names = list(py_sig.parameters.keys())
+    pos_map = {name: i for i, name in enumerate(param_names) if i < len(args)}
+    kw_names = set(kwargs.keys()) if kwargs else set()
+    source_by_name = {}
+    for name in param_names:
+        if name in kw_names:
+            source_by_name[name] = (True, name)
+        elif name in pos_map:
+            source_by_name[name] = (False, pos_map[name])
+        else:
+            source_by_name[name] = None
+
+    const_checks = []
+    if kwargs:
+        for k, v in kwargs.items():
+            if k not in source_by_name:
+                if k in ("num_warps", "num_stages", "maxnreg", "num_ctas",
+                         "launch_pdl", "launch_cooperative_grid", "warmup", "stream"):
+                    if type(v) not in (int, float, bool, str, type(None)):
+                        return
+                    const_checks.append((True, k, v))
+                elif k not in _LAUNCH_META_DROP:
+                    return
+
+    var_specs = []
+    scalar_specs = []
+    arg_plan = []
+    meta_template = {
+        "num_warps": options.get("num_warps", 4) if options else 4,
+        "num_stages": options.get("num_stages", 3) if options else 3,
+    }
+    dyn_meta_specs = []
+
+    for (idx, name, is_ce, ann, allow_align), val, kp in zip(param_specs, bound_vals, key_parts):
+        src_loc = source_by_name[name]
+        if is_ce or val is None:
+            meta_template[name] = val
+            if src_loc is not None:
+                raw_v = kwargs[src_loc[1]] if src_loc[0] else args[src_loc[1]]
+                if type(raw_v) not in (int, float, bool, str, type(None)):
+                    return
+                const_checks.append((src_loc[0], src_loc[1], raw_v))
+            continue
+        if src_loc is None:
+            return
+        if isinstance(kp, str) and kp.startswith("*"):
+            exp_align = bool(align_mask & (1 << idx)) if allow_align else None
+            vi = len(var_specs)
+            var_specs.append((src_loc[0], src_loc[1], type(val), val.dtype, exp_align))
+            arg_plan.append(("var", vi))
+            dyn_meta_specs.append((name, f"_v{vi}"))
+        else:
+            raw_v = kwargs[src_loc[1]] if src_loc[0] else args[src_loc[1]]
+            exp_type = type(raw_v)
+            if exp_type not in (int, float, bool):
+                return
+            exp_div16 = bool(align_mask & (1 << idx)) if (allow_align and exp_type is int) else None
+            int_lo = int_hi = excl_lo = excl_hi = None
+            if exp_type is int:
+                bounds = _HOT_INT_BOUNDS.get(kp)
+                if bounds is None:
+                    return
+                int_lo, int_hi = bounds
+                if ann is None:
+                    if kp == "i64":
+                        excl_lo, excl_hi = -(1 << 31), (1 << 31)
+                    elif kp == "u64":
+                        int_lo = 1 << 63
+            si = len(scalar_specs)
+            scalar_specs.append((
+                src_loc[0], src_loc[1], kp, exp_type, exp_div16,
+                int_lo, int_hi, excl_lo, excl_hi,
+            ))
+            arg_plan.append(("scalar", si))
+            dyn_meta_specs.append((name, f"_s{si}"))
+
+    if not var_specs:
+        return
+
+    hot_fn = _compile_hot_direct_fn(
+        arg_plan, const_checks, var_specs, scalar_specs,
+        is_callable_grid, meta_template, dyn_meta_specs,
+        launch_dev, drv, compile_key, info, params_ref, py_sig,
+        func_val, bx, shared, n_null_scratch,
+    )
+    if hot_fn is None:
+        return
+
+    plan_sig = (
+        compile_key, launch_dev, is_callable_grid,
+        tuple((ik, k, type(v), math.copysign(1.0, v) if (type(v) is float and v == 0.0) else v)
+              for ik, k, v in const_checks),
+        tuple((ik, k, vt, str(dt), al) for ik, k, vt, dt, al in var_specs),
+        tuple(scalar_specs),
+    )
+    cache = getattr(jitfn, "_jt_hot_direct_cache", None)
+    if cache is None:
+        cache = {}
+        try:
+            setattr(jitfn, "_jt_hot_direct_cache", cache)
+        except (AttributeError, TypeError):
+            return
+    kw_keys = tuple(kwargs.keys()) if kwargs else ()
+    bkey = (len(args), kw_keys, is_callable_grid)
+    bucket = cache.setdefault(bkey, [])
+    bucket[:] = [
+        item for item in bucket
+        if _COMPILE_CACHE.get(item[1]) is item[2]
+        and _Driver._insts.get(item[3]) is item[4]
+        and item[0] != plan_sig
+    ]
+    plan_desc = (
+        arg_plan, const_checks, var_specs, scalar_specs,
+        is_callable_grid, meta_template, dyn_meta_specs,
+        launch_dev, drv, compile_key, info, params_ref, py_sig,
+        func_val, bx, shared, n_null_scratch,
+    )
+    if len(bucket) < 16:
+        bucket.append((plan_sig, compile_key, info, launch_dev, drv, hot_fn, plan_desc))
+
+
+_JT_HOT_CUR_DEV = None
+_JT_HOT_SYNC = None
+_JT_HOT_PRESERVE = None
+
+
+def _try_hot_direct_run(jitfn, args, kwargs, grid):
+    global _JT_HOT_CUR_DEV, _JT_HOT_SYNC, _JT_HOT_PRESERVE
+    cache = getattr(jitfn, "_jt_hot_direct_cache", None)
+    if not cache:
+        return False
+    kw_keys = tuple(kwargs) if kwargs else ()
+    bucket = cache.get((len(args), kw_keys, callable(grid)))
+    if not bucket:
+        return False
+    fast = _fast_launcher()
+    if fast is None:
+        return False
+    jt_cur_dev = _JT_HOT_CUR_DEV
+    if jt_cur_dev is None:
+        jt = _get_jt()
+        jt_cur_dev = _JT_HOT_CUR_DEV = jt.current_device
+        _JT_HOT_SYNC = jt.sync
+        _JT_HOT_PRESERVE = jt.core._preserve_step_readers
+    sync_fn = _JT_HOT_SYNC
+    preserve_fn = _JT_HOT_PRESERVE
+    for item in bucket:
+        if item[5](jitfn, args, kwargs, grid, fast, jt_cur_dev, sync_fn, preserve_fn):
+            return True
+    return False
+
+
+def _try_ultra_fast_direct_bkey(jitfn, args, kwargs, grid, cache, bkey):
+    """Single-hop fast direct CUDA entry with precomputed bucket key."""
+    global _JT_HOT_CUR_DEV, _JT_HOT_SYNC, _JT_HOT_PRESERVE
+    if _IS_ROCM_BACKEND or _IS_ROCM_BACKEND is None:
+        return None
+    fast = _fast_launcher()
+    if fast is None:
+        return None
+    d = _ENV_DATA
+    if d is None or not fast.env_ok(d, GUARD_ENABLE):
+        return None
+    if current_batch() is not None or _force_eager_dispatch():
+        return None
+    cs = _CAPTURE_STATE
+    if cs is None or _JT_GRAPH_CAPTURE_ACTIVE is None:
+        return None
+    if getattr(cs, "stack", None) or _JT_GRAPH_CAPTURE_ACTIVE() or _JT_STATE_CAPTURE_ACTIVE():
+        return None
+    if (_compile is not _DEFAULT_COMPILE
+            or _Driver is not _DEFAULT_DRIVER
+            or _guard_enabled is not _DEFAULT_GUARD_ENABLED
+            or _stats_on is not _DEFAULT_STATS_ON):
+        return None
+    bucket = cache.get(bkey)
+    if not bucket:
+        return None
+    jt_cur_dev = _JT_HOT_CUR_DEV
+    if jt_cur_dev is None:
+        jt = _get_jt()
+        jt_cur_dev = _JT_HOT_CUR_DEV = jt.current_device
+        _JT_HOT_SYNC = jt.sync
+        _JT_HOT_PRESERVE = jt.core._preserve_step_readers
+    sync_fn = _JT_HOT_SYNC
+    preserve_fn = _JT_HOT_PRESERVE
+    for bi, item in enumerate(bucket):
+        if item[5](jitfn, args, kwargs, grid, fast, jt_cur_dev, sync_fn, preserve_fn):
+            if bi:
+                bucket[0], bucket[bi] = bucket[bi], bucket[0]
+            return item[6]
+    return None
+
+
+def _compile_at_fused_fn(at_obj, config, jitfn, caller_args, caller_kwargs, caller_kw_keys, all_kw, plan_desc):
+    """Compile a single straight-line fused Autotuner -> cuLaunchKernel function."""
+    import struct as _struct
+    import sys as _sys
+    (
+        arg_plan, const_checks, var_specs, scalar_specs,
+        is_callable_grid, meta_template, dyn_meta_specs,
+        launch_dev, drv, compile_key, info, params_ref, sig_ref,
+        func_val, bx, shared, n_null_scratch,
+    ) = plan_desc
+    if "grid" not in caller_kw_keys:
+        return None
+    if _IS_ROCM_BACKEND or _IS_ROCM_BACKEND is None:
+        return None
+    if _ENV_DATA is None or _CAPTURE_STATE is None or _JT_GRAPH_CAPTURE_ACTIVE is None:
+        return None
+
+    # Map Autotuner key positions against caller (args, kwargs)
+    arg_names = at_obj.arg_names
+    pos_limit = min(len(caller_args), len(arg_names))
+    arg_set = set(arg_names)
+    loc = {}
+    for i in range(pos_limit):
+        loc[arg_names[i]] = (False, i)
+    for k in caller_kw_keys:
+        if k in arg_set:
+            loc[k] = (True, k)
+    seen = set()
+    ordered_locs = []
+    for i in range(pos_limit):
+        nm = arg_names[i]
+        seen.add(nm)
+        ordered_locs.append(loc[nm])
+    for k in caller_kw_keys:
+        if k in arg_set and k not in seen:
+            seen.add(k)
+            ordered_locs.append((True, k))
+    key_locs = [loc[k] for k in at_obj.keys if k in loc]
+
+    # Index var_specs by (is_kw, key) so we can reuse their already-checked dtype string!
+    var_by_loc = {}
+    for vi, (is_kw, key, vtype, exp_dt, exp_align) in enumerate(var_specs):
+        var_by_loc[(is_kw, key)] = (vi, vtype, exp_dt)
+
+    _scalar_types = (int, float, bool, str, type(None))
+    at_key_elems = []
+    extra_at_checks = []
+    ns = {
+        "_bmod": _sys.modules[__name__],
+        "_env_data": _ENV_DATA,
+        "_current_batch": current_batch,
+        "_force_eager": _force_eager_dispatch,
+        "_cs": _CAPTURE_STATE,
+        "_gcap": _JT_GRAPH_CAPTURE_ACTIVE,
+        "_scap": _JT_STATE_CAPTURE_ACTIVE,
+        "_def_compile": _DEFAULT_COMPILE,
+        "_def_drv": _DEFAULT_DRIVER,
+        "_def_guard": _DEFAULT_GUARD_ENABLED,
+        "_def_stats": _DEFAULT_STATS_ON,
+        "_jitfn": jitfn,
+        "_exp_cfg": config,
+        "_COMPILE_CACHE": _COMPILE_CACHE,
+        "_compile_key": compile_key,
+        "_info": info,
+        "_Driver_insts": _Driver._insts,
+        "_drv": drv,
+        "_params_ref": params_ref,
+        "_sig_ref": sig_ref,
+        "_launch_dev": launch_dev,
+        "_func_val": int(func_val),
+        "_bx": int(bx),
+        "_shared": int(shared),
+        "_stream": _CUDA_STREAM_PER_THREAD,
+        "_jt_flags": _get_jt().flags,
+        "_pack_f32": _struct.Struct("<f").pack,
+        "_unpack_u32": _struct.Struct("<I").unpack,
+        "_pack_f64": _struct.Struct("<d").pack,
+        "_unpack_u64": _struct.Struct("<Q").unpack,
+        "_copysign": math.copysign,
+        "_Err": JittorTritonError,
+        "_int": int,
+        "_bool": bool,
+        "_float": float,
+        "_tuple": tuple,
+        "_callable": callable,
+        "_getattr": getattr,
+        "_scalar_types": _scalar_types,
+    }
+    for is_kw, k in key_locs:
+        at_key_elems.append(f"kwargs[{k!r}]" if is_kw else f"args[{k}]")
+    for oi, (is_kw, k) in enumerate(ordered_locs):
+        expr = f"kwargs[{k!r}]" if is_kw else f"args[{k}]"
+        sample = caller_kwargs[k] if is_kw else caller_args[k]
+        ts = type(sample)
+        if ts in _scalar_types:
+            extra_at_checks.append(f"    if type({expr}) not in _scalar_types: return False")
+        elif hasattr(sample, "dtype"):
+            ds = str(sample.dtype)
+            at_key_elems.append(repr(ds))
+            if (is_kw, k) not in var_by_loc:
+                # Non-kernel tensor arg that participates in autotuner key
+                vt = f"_avt{oi}"
+                adt = f"_adt{oi}"
+                ns[vt] = ts
+                ns[adt] = sample.dtype
+                extra_at_checks.append(f"    _aa{oi} = {expr}")
+                extra_at_checks.append(f"    if type(_aa{oi}) is not {vt} or _aa{oi}.dtype is not {adt}: return False")
+        else:
+            return None
+
+    at_key_expr = "(" + ", ".join(at_key_elems) + ("," if len(at_key_elems) == 1 else "") + ")"
+    lines = [
+        "def _at_fused(at_obj, args, kwargs, fast, guard_def, jt_cur_dev, sync_fn, preserve_fn):",
+        "    if not fast.env_ok(_env_data, guard_def): return False",
+        "    if (_current_batch() is not None or _force_eager()"
+        " or _getattr(_cs, 'stack', None) or _gcap() or _scap()): return False",
+        "    if (_bmod._compile is not _def_compile or _bmod._Driver is not _def_drv"
+        " or _bmod._guard_enabled is not _def_guard or _bmod._stats_on is not _def_stats): return False",
+        "    if (at_obj.fn is not _jitfn or _exp_cfg.pre_hook is not None"
+        " or _jitfn.params is not _params_ref or _jitfn.signature is not _sig_ref"
+        " or _COMPILE_CACHE.get(_compile_key) is not _info"
+        " or _Driver_insts.get(_launch_dev) is not _drv"
+        " or jt_cur_dev() != _launch_dev): return False",
+    ]
+    if "warmup" in caller_kw_keys:
+        lines.append("    if kwargs['warmup']: return False")
+    lines.append("    _grid = kwargs['grid']")
+    if is_callable_grid:
+        lines.append("    if not _callable(_grid): return False")
+    else:
+        lines.append("    if _callable(_grid): return False")
+
+    # Const checks: skip keys injected solely by config's all_kw!
+    all_kw_keys = set(all_kw.keys())
+    caller_kw_set = set(caller_kw_keys)
+    for ci, (is_kw, key, expected) in enumerate(const_checks):
+        if is_kw and key in all_kw_keys and key not in caller_kw_set:
+            continue
+        if is_kw and key not in caller_kw_set:
+            return None
+        cname = f"_c{ci}"
+        tname = f"_ct{ci}"
+        ns[cname] = expected
+        ns[tname] = type(expected)
+        expr = f"kwargs[{key!r}]" if is_kw else f"args[{key}]"
+        if expected is None:
+            lines.append(f"    if {expr} is not None: return False")
+        elif type(expected) is float and expected == 0.0:
+            sign_name = f"_cs{ci}"
+            ns[sign_name] = math.copysign(1.0, expected)
+            lines.append(f"    _v = {expr}")
+            lines.append(f"    if type(_v) is not {tname} or _v != 0.0 or _copysign(1.0, _v) != {sign_name}: return False")
+        elif type(expected) is bool:
+            lines.append(f"    if {expr} is not {cname}: return False")
+        else:
+            lines.append(f"    _v = {expr}")
+            lines.append(f"    if _v is not {cname} and (type(_v) is not {tname} or _v != {cname}): return False")
+
+    var_names = []
+    for vi, (is_kw, key, vtype, exp_dt, exp_align) in enumerate(var_specs):
+        if is_kw and key not in caller_kw_set:
+            return None
+        vn = f"_v{vi}"
+        vt = f"_vt{vi}"
+        dt = f"_dt{vi}"
+        ns[vt] = vtype
+        ns[dt] = exp_dt
+        var_names.append(vn)
+        expr = f"kwargs[{key!r}]" if is_kw else f"args[{key}]"
+        lines.append(f"    {vn} = {expr}")
+        lines.append(
+            f"    if (type({vn}) is not {vt} or {vn}.dtype is not {dt}"
+            f" or ({vn}.device_id != _launch_dev and ({vn}.device_id >= 0"
+            f" or ({vn}.placement_backend != 1 and ({vn}.placement_backend != -1 or not _jt_flags.use_cuda))))"
+            f" or {vn}.numel() <= 0): return False"
+        )
+
+    lines.extend(extra_at_checks)
+    lines.append(f"    if at_obj.cache.get({at_key_expr}) is not _exp_cfg: return False")
+    lines.append("    at_obj.best_config = _exp_cfg")
+
+    scalar_names = []
+    for si, (is_kw, key, sig, exp_type, exp_div16, int_lo, int_hi, excl_lo, excl_hi) in enumerate(scalar_specs):
+        if is_kw and key in all_kw_keys and key not in caller_kw_set:
+            # Scalar came from config.all_kwargs() -> constant!
+            sn = f"_s{si}"
+            scalar_names.append(sn)
+            ns[sn] = all_kw[key]
+            continue
+        if is_kw and key not in caller_kw_set:
+            return None
+        sn = f"_s{si}"
+        scalar_names.append(sn)
+        expr = f"kwargs[{key!r}]" if is_kw else f"args[{key}]"
+        lines.append(f"    {sn} = {expr}")
+        if exp_type is int:
+            lines.append(f"    if type({sn}) is not _int: return False")
+            if int_lo is not None:
+                lines.append(f"    if {sn} < {int_lo} or {sn} >= {int_hi}: return False")
+                if excl_lo is not None:
+                    lines.append(f"    if {excl_lo} <= {sn} < {excl_hi}: return False")
+            if exp_div16 is not None:
+                if exp_div16:
+                    lines.append(f"    if ({sn} & 15) != 0: return False")
+                else:
+                    lines.append(f"    if ({sn} & 15) == 0: return False")
+        elif exp_type is float:
+            lines.append(f"    if type({sn}) is not _float: return False")
+        elif exp_type is bool:
+            lines.append(f"    if type({sn}) is not _bool: return False")
+
+    if is_callable_grid:
+        ns["_meta_tpl"] = meta_template
+        lines.append("    _md = _meta_tpl.copy()")
+        for pname, ref_var in dyn_meta_specs:
+            lines.append(f"    _md[{pname!r}] = {ref_var}")
+        lines.append("    _g = _grid(_md)")
+    else:
+        lines.append("    _g = _grid")
+
+    lines.append("    _tg = type(_g)")
+    lines.append("    if _tg is _tuple:")
+    lines.append("        _lg = len(_g)")
+    lines.append("        if _lg == 1:")
+    lines.append("            _gx = _g[0]; _gy = 1; _gz = 1")
+    lines.append("            if type(_gx) is not _int: return False")
+    lines.append("        elif _lg == 2:")
+    lines.append("            _gx = _g[0]; _gy = _g[1]; _gz = 1")
+    lines.append("            if type(_gx) is not _int or type(_gy) is not _int: return False")
+    lines.append("        elif _lg == 3:")
+    lines.append("            _gx = _g[0]; _gy = _g[1]; _gz = _g[2]")
+    lines.append("            if type(_gx) is not _int or type(_gy) is not _int or type(_gz) is not _int: return False")
+    lines.append("        else: return False")
+    lines.append("    elif _tg is _int:")
+    lines.append("        _gx = _g; _gy = 1; _gz = 1")
+    lines.append("    else: return False")
+    lines.append("    if _gx < 0 or _gy < 0 or _gz < 0: return False")
+    lines.append("    if _gx == 0 or _gy == 0 or _gz == 0: return True")
+
+    if var_names:
+        fin_expr = " and ".join(f"{vn}.is_finished" for vn in var_names)
+        vtuple = "(" + ", ".join(var_names) + (",)" if len(var_names) == 1 else ")")
+        lines.append(f"    if not ({fin_expr}):")
+        lines.append(f"        sync_fn([_v for _v in {vtuple} if not _v.is_finished], False, False)")
+        lines.append(f"    preserve_fn({vtuple})")
+
+    ptr_names = []
+    for vi, (_is_kw, _key, _vtype, _exp_dt, exp_align) in enumerate(var_specs):
+        pn = f"_p{vi}"
+        vn = var_names[vi]
+        ptr_names.append(pn)
+        lines.append(f"    {pn} = {vn}.device_ptr_ready")
+        if exp_align is True:
+            lines.append(f"    if {pn} == 0 or ({pn} & 15) != 0: return False")
+        elif exp_align is False:
+            lines.append(f"    if {pn} == 0 or ({pn} & 15) == 0: return False")
+        else:
+            lines.append(f"    if {pn} == 0: return False")
+
+    packed_scalars = []
+    for si, (_is_kw, _key, sig, exp_type, _exp_div16, _lo, _hi, _elo, _ehi) in enumerate(scalar_specs):
+        sn = scalar_names[si]
+        bn = f"_b{si}"
+        packed_scalars.append(bn)
+        if sig in _I32_SIGS:
+            if exp_type is bool:
+                lines.append(f"    {bn} = 1 if {sn} else 0")
+            else:
+                lines.append(f"    {bn} = {sn} & 0xFFFFFFFF")
+        elif sig in _I64_SIGS:
+            if exp_type is bool:
+                lines.append(f"    {bn} = 1 if {sn} else 0")
+            else:
+                lines.append(f"    {bn} = {sn} & 0xFFFFFFFFFFFFFFFF")
+        elif sig == "fp32":
+            fc = f"_fc{si}"
+            ns[fc] = [None, 0]
+            val_expr = f"(1.0 if {sn} else 0.0)" if exp_type is bool else (f"_float({sn})" if exp_type is int else sn)
+            lines.append(f"    _fv = {val_expr}")
+            lines.append(f"    if _fv != {fc}[0]:")
+            lines.append(f"        {fc}[0] = _fv")
+            lines.append(f"        {fc}[1] = _unpack_u32(_pack_f32(_fv))[0]")
+            lines.append(f"    {bn} = {fc}[1]")
+        elif sig == "fp64":
+            fc = f"_fc{si}"
+            ns[fc] = [None, 0]
+            val_expr = f"(1.0 if {sn} else 0.0)" if exp_type is bool else (f"_float({sn})" if exp_type is int else sn)
+            lines.append(f"    _fv = {val_expr}")
+            lines.append(f"    if _fv != {fc}[0]:")
+            lines.append(f"        {fc}[0] = _fv")
+            lines.append(f"        {fc}[1] = _unpack_u64(_pack_f64(_fv))[0]")
+            lines.append(f"    {bn} = {fc}[1]")
+        else:
+            return None
+
+    slot_exprs = []
+    for kind, idx in arg_plan:
+        if kind == "var":
+            slot_exprs.append(ptr_names[idx])
+        else:
+            slot_exprs.append(packed_scalars[idx])
+    for _ in range(n_null_scratch):
+        slot_exprs.append("0")
+    vals_tuple = "(" + ", ".join(slot_exprs) + (",)" if len(slot_exprs) == 1 else ")")
+    lines.append(
+        f"    _rc = fast.launch(_func_val, _gx, _gy, _gz, _bx, 1, 1, _shared, _stream, {vals_tuple})"
+    )
+    lines.append("    if _rc != 0: raise _Err('cuLaunchKernel -> cudaError %d' % _rc)")
+    lines.append("    return True")
+
+    exec(compile("\n".join(lines) + "\n", "<jittor-triton-at-fused>", "exec"), ns)
+    return ns["_at_fused"]
+
+
+def _get_hot_hooks():
+    global _JT_HOT_CUR_DEV, _JT_HOT_SYNC, _JT_HOT_PRESERVE
+    if _JT_HOT_CUR_DEV is None:
+        jt = _get_jt()
+        _JT_HOT_CUR_DEV = jt.current_device
+        _JT_HOT_SYNC = jt.sync
+        _JT_HOT_PRESERVE = jt.core._preserve_step_readers
+    return _JT_HOT_CUR_DEV, _JT_HOT_SYNC, _JT_HOT_PRESERVE
+
+
+def _try_ultra_fast_direct(jitfn, args, kwargs, grid, cache):
+    """Single-hop fast direct CUDA entry from JITFunction._bridge_run."""
+    kw_keys = tuple(kwargs) if kwargs else ()
+    return _try_ultra_fast_direct_bkey(jitfn, args, kwargs, grid, cache, (len(args), kw_keys, callable(grid))) is not None
+
+
 def _try_rocm_fast_run(jitfn, args, kwargs, grid, *, _skip_cap_check=False, _resolved=None):
-    """Low-overhead eager launch path for ROCm when guards/debug/syncs are off."""
+    """Low-overhead direct launch path for CUDA/ROCm when guards/debug/syncs are off."""
     global _GRAPH_REPLAY_BARRIER, _CAPTURE_STATE, _FLOAT_STRUCT_PACK, _DOUBLE_STRUCT_PACK
     global _JT_GRAPH_CAPTURE_ACTIVE, _JT_STATE_CAPTURE_ACTIVE
     if not _rocm_fast_env_allowed():
         return False
+    if not _IS_ROCM_BACKEND and _skip_cap_check and _try_hot_direct_run(jitfn, args, kwargs, grid):
+        return True
+    _orig_grid = grid
 
     jt = _get_jt()
     var_type = _JT_VAR_TYPE
@@ -3318,7 +4094,7 @@ def _try_rocm_fast_run(jitfn, args, kwargs, grid, *, _skip_cap_check=False, _res
         if getattr(cs, "stack", None) or gcap() or _JT_STATE_CAPTURE_ACTIVE():
             return False
 
-    _owner, py_sig, param_specs, param_names_set, tuple_binder, _pk = _get_kernel_meta(jitfn)
+    _owner, py_sig, param_specs, param_names_set, tuple_binder, _pk, _params_ref = _get_kernel_meta(jitfn)
     if tuple_binder is None:
         return False
 
@@ -3441,7 +4217,13 @@ def _try_rocm_fast_run(jitfn, args, kwargs, grid, *, _skip_cap_check=False, _res
             continue
         tv = type(val)
         if tv is var_type or isinstance(val, var_type):
-            if not val.is_cuda or val.numel() <= 0:
+            pb = getattr(val, "placement_backend", None)
+            if pb is not None:
+                if pb not in (1, 3) and not (pb == -1 and jt.flags.use_cuda):
+                    return False
+            elif not getattr(val, "is_cuda", False):
+                return False
+            if val.numel() <= 0:
                 return False
             d = val.device_id
             if d < 0:
@@ -3554,11 +4336,24 @@ def _try_rocm_fast_run(jitfn, args, kwargs, grid, *, _skip_cap_check=False, _res
     drv = _Driver._insts.get(launch_dev)
     if drv is None:
         drv = _Driver.get(launch_dev)
-    rt = _ambient_runtime()
-    before = _current_device(rt)
+
+    is_rocm = bool(getattr(drv, "is_rocm", _IS_ROCM_BACKEND))
+    fast_mod = None
+    if not is_rocm:
+        fast_mod = _fast_launcher()
+        if fast_mod is None:
+            return False
+
+    cur_dev_fn = getattr(jt, "current_device", None)
+    same_dev = (not is_rocm) and cur_dev_fn is not None and (int(cur_dev_fn()) == launch_dev)
+    rt = None if (not is_rocm and same_dev) else _ambient_runtime()
+    before = None if rt is None else _current_device(rt)
     try:
-        if entry is not None and entry[0] is jitfn:
-            _own, func, bx, shared, n_null_scratch = entry
+        if (entry is not None
+                and entry[0] is jitfn
+                and _COMPILE_CACHE.get(entry[1]) is entry[2]
+                and entry[3] is drv):
+            _own, compile_key, info, _drv_ref, func, bx, shared, n_null_scratch = entry
         else:
             signature = {}
             constants = {}
@@ -3582,10 +4377,22 @@ def _try_rocm_fast_run(jitfn, args, kwargs, grid, *, _skip_cap_check=False, _res
                 return False
             drv.check_shared_memory(info["shared"])
             func = drv.get_function(info["cubin"], info["name"])
-            bx = info["num_warps"] * _drv_warp_size(drv, 64)
+            if not is_rocm:
+                drv.ensure_dynamic_shared(func, info["shared"])
+            bx = info["num_warps"] * _drv_warp_size(drv, 64 if is_rocm else 32)
             shared = info["shared"]
             n_null_scratch = (1 if info["has_scratch"] else 0) + (1 if info["has_profile_scratch"] else 0)
-            entry = (jitfn, func, bx, shared, n_null_scratch)
+            n_ptx = info.get("n_ptx_params", 0)
+            if n_ptx and n_ptx != (len(vals) + n_null_scratch):
+                return False
+            compile_key = info.get("_cache_key")
+            if compile_key is None:
+                for _ck, _ci in _COMPILE_CACHE.items():
+                    if _ci is info:
+                        compile_key = _ck
+                        info["_cache_key"] = _ck
+                        break
+            entry = (jitfn, compile_key, info, drv, func, bx, shared, n_null_scratch)
             with _ROCM_FAST_CACHE_LOCK:
                 if len(_FAST_COMPILE_CACHE) >= 8192:
                     _FAST_COMPILE_CACHE.clear()
@@ -3597,8 +4404,27 @@ def _try_rocm_fast_run(jitfn, args, kwargs, grid, *, _skip_cap_check=False, _res
         elif n_null_scratch == 1:
             vals.append(0)
 
-        drv.ensure_ctx()
-        drv.launch_rocm_fast(func, gx, gy, gz, bx, 1, 1, shared, _CUDA_STREAM_PER_THREAD, vals)
+        if is_rocm:
+            drv.ensure_ctx()
+            drv.launch_rocm_fast(func, gx, gy, gz, bx, 1, 1, shared, _CUDA_STREAM_PER_THREAD, vals)
+        else:
+            if not same_dev:
+                drv.ensure_ctx()
+            rc = fast_mod.launch(
+                func.value, gx, gy, gz, bx, 1, 1, shared, _CUDA_STREAM_PER_THREAD, vals
+            )
+            if rc != 0:
+                raise JittorTritonError("cuLaunchKernel -> cudaError %d" % rc)
+            if compile_key is not None and same_dev:
+                try:
+                    _record_hot_direct_plan(
+                        jitfn, py_sig, _params_ref, param_specs,
+                        args, kwargs, options, bound_vals, key_parts, align_mask,
+                        callable(_orig_grid), launch_dev, drv, compile_key, info,
+                        func.value, bx, shared, n_null_scratch,
+                    )
+                except EXPECTED as exc:
+                    swallowed("triton/backend.py _try_rocm_fast_run: _record_hot_direct_plan", exc)
     finally:
         if before is not None and rt is not None and _current_device(rt) != before:
             try:
@@ -3648,7 +4474,7 @@ def run(jitfn, args, kwargs, grid, warmup=False):
     if _IS_ROCM_BACKEND is None:
         _get_jt()
     resolved = {}
-    if _IS_ROCM_BACKEND and current_batch() is None and not _force_eager_dispatch():
+    if current_batch() is None and not _force_eager_dispatch():
         global _CAPTURE_STATE, _GRAPH_REPLAY_BARRIER, _JT_GRAPH_CAPTURE_ACTIVE, _JT_STATE_CAPTURE_ACTIVE
         cs = _CAPTURE_STATE
         if cs is None:
