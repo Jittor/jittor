@@ -101,52 +101,76 @@ static inline bool is_swappable_var(const Var* x) noexcept {
 // environment or framework state, never a caller-supplied value, so these
 // checks stay ASSERT/CHECK.
 void swap_to_disk(Var* x, Swap& swap) {
-    swap_total += x->storage_span_bytes();
     ASSERT(!x->flag(VarFlags::_is_swapped));
     // A var that shares a backing block with another var or an external pin
     // (.data / DLPack / async copy) cannot be swapped out on its own.
     ASSERT(is_swappable_var(x)) << "cannot swap out an aliased or externally pinned var" << x;
+    const int64 span_bytes = x->storage_span_bytes();
     string path = swap_file_path(x);
+    struct SwapFileGuard {
+        FILE* fp = nullptr;
+        const string* path = nullptr;
+        bool committed = false;
+
+        int close_checked() noexcept {
+            if (!fp) return 0;
+            FILE* f = fp;
+            fp = nullptr;
+            const int had_err = ferror(f);
+            const int flush_rc = fflush(f);
+            const int close_rc = fclose(f);
+            return (had_err == 0 && flush_rc == 0 && close_rc == 0) ? 0 : -1;
+        }
+
+        ~SwapFileGuard() noexcept {
+            if (fp) {
+                fclose(fp);
+                fp = nullptr;
+            }
+            if (!committed && path) {
+                remove(path->c_str());
+            }
+        }
+    };
+    FILE* raw_fd = fopen(path.c_str(), "wb");
+    CHECK(raw_fd) << "swap file open failed:" << path << x;
+    SwapFileGuard fd{raw_fd, &path, false};
     #ifdef HAS_ACCELERATOR
     if (x->allocator->is_cuda()) {
         // was a function-local `static char* buffer = new char[8MB]`: leaked,
         // and two threads swapping at once trampled each other's staging area
-        int64 buf_size = std::min(x->storage_span_bytes(), SWAP_BUF_SIZE);
+        int64 buf_size = std::min(span_bytes, SWAP_BUF_SIZE);
         std::unique_ptr<char[]> buf(new char[buf_size]);
         char* buffer = buf.get();
         auto* memptr = (char*)x->mem_ptr;
-        auto* fd = fopen(path.c_str(), "wb");
-        CHECK(fd) << "swap file open failed:" << path << x;
-        for (int64 i=0; i<x->storage_span_bytes(); i+=SWAP_BUF_SIZE) {
-            int64 cp_size = std::min(x->storage_span_bytes()-i, SWAP_BUF_SIZE);
+        for (int64 i=0; i<span_bytes; i+=SWAP_BUF_SIZE) {
+            int64 cp_size = std::min(span_bytes-i, SWAP_BUF_SIZE);
             // the return value used to be dropped: a failed D2H copy wrote the
             // staging buffer's previous contents to disk as if it were the var
             backend_copy(buffer, {}, memptr+i, allocation_device(x->allocator), cp_size);
-            auto res = fwrite(buffer, cp_size, 1, fd);
-            if (res!=1) {
-                fclose(fd);
-                LOGf << "swap file write failed" << path << x;
-            }
+            auto res = fwrite(buffer, cp_size, 1, fd.fp);
+            CHECK(res == 1) << "swap file write failed" << path << x;
         }
-        fclose(fd); 
     } else
     #endif
     {
-        auto* fd = fopen(path.c_str(), "wb");
-        CHECK(fd) << "swap file open failed:" << path << x;
-        auto res = fwrite(x->mem_ptr, x->storage_span_bytes(), 1, fd);
-        CHECK(res==1) << "failed to write swap file" << path << res << x->storage_span_bytes() << x;
-        fclose(fd); 
+        auto res = fwrite(x->mem_ptr, span_bytes, 1, fd.fp);
+        CHECK(res == 1) << "failed to write swap file" << path << res << span_bytes << x;
     }
-    ASSERT(swap.erase(x));
+    // Verify buffered stdio writes actually flushed and closed cleanly BEFORE
+    // discarding original tensor storage or marking the var as swapped.
+    CHECK(fd.close_checked() == 0) << "swap file flush/close failed:" << path << x;
     DetachedVarStorage detached;
     {
         std::lock_guard<std::mutex> guard(share_ring_mutex());
         ASSERT(is_swappable_var_locked(x))
             << "cannot swap out an aliased or externally pinned var" << x;
+        ASSERT(swap.erase(x));
         detached = detach_var_storage_locked(x);
     }
     x->set_flag(VarFlags::_is_swapped);
+    fd.committed = true;
+    swap_total += span_bytes;
 }
 
 bool alloc_with_swap(Var* x, Allocator* allocator, bool force) {

@@ -41,7 +41,9 @@ struct SharedAllocator final : Allocator {
     bool can_share() const override { return true; }
 
     void* alloc(size_t size, size_t& allocation) override {
-        std::lock_guard<std::recursive_mutex> lock(mutex);
+        // Call `underlying->alloc()` outside `mutex` so an underlying OOM retry
+        // (`gc_all()` -> `async_exec_wait()`) cannot deadlock with worker threads
+        // calling `alloc()` / `free()` on this SharedAllocator wrapper.
         size_t token = 0;
         void* pointer = underlying->alloc(size, token);
         // Null zero-sized allocations have no storage owner to release.
@@ -51,6 +53,7 @@ struct SharedAllocator final : Allocator {
             return nullptr;
         }
         try {
+            std::lock_guard<std::recursive_mutex> lock(mutex);
             CHECK(next_allocation != size_t(-1)) << "Shared allocation token exhausted";
             allocation = ++next_allocation;
             blocks.emplace(allocation, Block{pointer, size, token, 1});
@@ -84,9 +87,9 @@ struct SharedAllocator final : Allocator {
             CHECK(!pointer && !size) << "Invalid empty shared allocation";
             return;
         }
-        std::lock_guard<std::recursive_mutex> lock(mutex);
         Block released;
         {
+            std::lock_guard<std::recursive_mutex> lock(mutex);
             auto it = blocks.find(allocation);
             CHECK(it != blocks.end()) << "Unknown shared allocation release";
             const auto& block = it->second;
@@ -106,8 +109,7 @@ struct SharedAllocator final : Allocator {
     }
     // No cache here; the underlying allocator remains responsible for gc.
     void gc() override {
-        std::unique_lock<std::recursive_mutex> lock(mutex, std::try_to_lock);
-        if (lock.owns_lock()) underlying->gc();
+        underlying->gc();
     }
 };
 

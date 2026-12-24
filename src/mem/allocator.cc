@@ -360,7 +360,10 @@ static Allocator* layered_allocator(Allocator* allocator, bool temp_allocator, c
         LOGvv << "Using stat_allocator";
         allocator = setup_allocator_keyed<StatAllocator>(key_for(typeid(StatAllocator).name()), allocator);
     }
-    if (use_nfef_allocator) {
+    if (use_nfef_allocator && !allocator->is_cuda()) {
+        // NFEFAllocator lacks stream ownership tracking, record_stream fencing,
+        // and CUDA graph capture holds; enabling it on an accelerator bypasses
+        // SFRL and can recycle device memory still in flight on another stream.
         LOGvv << "Using use_nfef_allocator";
         allocator = setup_allocator_keyed<NFEFAllocator>(key_for(typeid(NFEFAllocator).name()), allocator);
         return setup_allocator_keyed<SharedAllocator>(key_for(typeid(SharedAllocator).name()), allocator);

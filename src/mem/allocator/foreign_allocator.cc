@@ -4,6 +4,7 @@
 // This file is subject to the terms and conditions defined in
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
+#include <atomic>
 #include <unordered_map>
 #include <memory>
 #include <mutex>
@@ -15,7 +16,7 @@ namespace jittor {
 
 struct ForeignAllocation {
     std::function<void()> del_func;
-    int64 cnt;
+    std::atomic<int64> cnt;
     ForeignAllocation(std::function<void()>&& del_func)
         : del_func(std::move(del_func)), cnt(1) {}
 };
@@ -41,9 +42,13 @@ void* ForeignAllocator::alloc(size_t size, size_t& allocation) {
 }
 
 void ForeignAllocator::free(void* mem_ptr, size_t size, const size_t& allocation) {
-    auto a = (ForeignAllocation*)allocation;
-    a->cnt--;
-    if (!a->cnt) {
+    // Caller must hold a live reference; atomic decrement prevents concurrent
+    // view release/share races from underflowing or double-deleting `a`.
+    auto* a = reinterpret_cast<ForeignAllocation*>(allocation);
+    ASSERT(a != nullptr);
+    int64 prev = a->cnt.fetch_sub(1, std::memory_order_acq_rel);
+    ASSERT(prev > 0) << "ForeignAllocation refcount underflow";
+    if (prev == 1) {
         auto release = std::move(a->del_func);
         delete a;
         // DLPack and NumPy owners can acquire the GIL in their deleters.
@@ -65,7 +70,10 @@ void make_foreign_allocation(Allocation& a, void* ptr, size_t size, std::functio
 }
 
 bool ForeignAllocator::share_with(size_t size, size_t allocation, size_t offset) {
-    ((ForeignAllocation*)allocation)->cnt++;
+    auto* a = reinterpret_cast<ForeignAllocation*>(allocation);
+    ASSERT(a != nullptr);
+    int64 prev = a->cnt.fetch_add(1, std::memory_order_relaxed);
+    ASSERT(prev > 0) << "ForeignAllocation shared after refcount reached zero";
     return true;
 }
 

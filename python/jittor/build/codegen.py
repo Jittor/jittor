@@ -128,6 +128,9 @@ def gen_jit_flags():
             declaration = "DECLARE_RUNTIME_FLAG" if runtime else "DECLARE_FLAG"
             getter = f"runtime_flag_{name}()" if runtime else name
             jit_declares.append(f"{declaration}({type}, {name});")
+            if name.startswith("stat_allocator_total_"):
+                jit_declares.append(f"EXTERN_LIB {type} get_{name}();")
+                getter = f"get_{name}()"
             alias = []
             if name == "use_cuda":
                 alias = ["use_device", "use_acl", "use_rocm", "use_corex"]

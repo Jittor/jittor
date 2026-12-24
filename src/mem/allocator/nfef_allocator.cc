@@ -18,20 +18,25 @@ void NFEFAllocator::setup(Allocator* underlying) {
 const char* NFEFAllocator::name() const {return "nfef";}
 
 void* NFEFAllocator::alloc(size_t size, size_t& allocation) {
-    auto iter = freed.find(size);
-    if (iter == freed.end() || iter->second.empty())
-        return underlying->alloc(size, allocation);
-    auto ptr = iter->second.front();
-    iter->second.pop_front();
-    // Recycled pointers never reach the underlying allocator, so the allocation
-    // handle has to be written here too -- otherwise the caller keeps whatever
-    // stale value it passed in, and two different buffers compare "same
-    // allocation" in the getitem/setitem aliasing check.
-    allocation = (size_t)ptr;
-    return ptr;
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        auto iter = freed.find(size);
+        if (iter != freed.end() && !iter->second.empty()) {
+            auto ptr = iter->second.front();
+            iter->second.pop_front();
+            // Recycled pointers never reach the underlying allocator, so the allocation
+            // handle has to be written here too -- otherwise the caller keeps whatever
+            // stale value it passed in, and two different buffers compare "same
+            // allocation" in the getitem/setitem aliasing check.
+            allocation = (size_t)ptr;
+            return ptr;
+        }
+    }
+    return underlying->alloc(size, allocation);
 }
 
 void NFEFAllocator::free(void* mem_ptr, size_t size, const size_t& allocation) {
+    std::lock_guard<std::mutex> lock(mutex);
     freed[size].push_front(mem_ptr);
 }
 
