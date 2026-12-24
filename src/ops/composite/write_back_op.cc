@@ -53,7 +53,9 @@ struct WriteBackLaunch {
 // sides are aligned, byte by byte where not.
 __global__ void write_back_kernel(WriteBackLaunch launch) {
     const int total = launch.first_block[launch.count];
-    int t = 0;
+    // Each nonempty entry needs at least one block, so equality makes
+    // first_block[t] == t throughout this launch.
+    int t = (total == launch.count) ? static_cast<int>(blockIdx.x) : 0;
     for (int block = blockIdx.x; block < total; block += gridDim.x) {
         while (t + 1 < launch.count && launch.first_block[t + 1] <= block) t++;
         const int64 offset = (int64)(block - launch.first_block[t]) * kPerBlock
