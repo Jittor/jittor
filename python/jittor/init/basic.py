@@ -20,6 +20,23 @@ def _shape_dims(shape):
         return shape
 
 
+_GRAD_DTYPES = frozenset((
+    "float16", "bfloat16", "float32", "float64", "complex64", "complex128",
+))
+
+
+def _leaf_init_var(jt, build):
+    """Build an initialized Var as a backward leaf while preserving trainability."""
+    if jt.flags.no_grad:
+        return build()
+    with jt.no_grad():
+        value = build()
+    from jittor._core.dtypes import dtype_name
+    if dtype_name(value.dtype) in _GRAD_DTYPES:
+        value.start_grad()
+    return value
+
+
 def eye(shape, dtype="float32"):
     ''' Generate 2-D identity matrix.
 
@@ -253,7 +270,13 @@ def uniform(shape, dtype="float32", low=0, high=1):
 
     '''
     import jittor as jt
-    return jt.random(jt.NanoVector(_shape_dims(shape)), dtype) * (low - high) + high
+    dims = jt.NanoVector(_shape_dims(shape))
+    if isinstance(low, jt.Var) or isinstance(high, jt.Var):
+        return jt.random(dims, dtype) * (low - high) + high
+    return _leaf_init_var(
+        jt,
+        lambda: jt.random(dims, dtype) * (low - high) + high,
+    )
 
 
 def uniform_(var, low=0, high=1):
@@ -303,7 +326,13 @@ def gauss(shape, dtype="float32", mean=0.0, std=1.0, generator=None):
 
     '''
     import jittor as jt
-    return jt.random(jt.NanoVector(_shape_dims(shape)), dtype, "normal", generator=generator) * std + mean
+    dims = jt.NanoVector(_shape_dims(shape))
+    if isinstance(mean, jt.Var) or isinstance(std, jt.Var):
+        return jt.random(dims, dtype, "normal", generator=generator) * std + mean
+    return _leaf_init_var(
+        jt,
+        lambda: jt.random(dims, dtype, "normal", generator=generator) * std + mean,
+    )
 
 
 def gauss_(var, mean=0.0, std=1.0):

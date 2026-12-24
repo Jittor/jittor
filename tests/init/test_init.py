@@ -94,6 +94,41 @@ class TestInitFunc(unittest.TestCase):
         linear.weight.uniform_()
         assert (linear.weight > 0).all()
 
+    def test_scalar_random_initializers_return_trainable_backward_leaves(self):
+        for value in (
+            init.uniform((3, 4), "float32", -0.5, 0.5),
+            init.gauss((3, 4), "float32", 0.1, 0.2),
+            init.invariant_uniform((3, 4), "float32"),
+            init.xavier_uniform((3, 4), "float32"),
+            init.xavier_gauss((3, 4), "float32"),
+        ):
+            self.assertTrue(value.is_backward_leaf)
+            self.assertEqual(value.grad_fn_name, "")
+            self.assertFalse(value.is_stop_grad())
+            grad = jt.grad((value * 2.0).sum(), value)
+            np.testing.assert_allclose(grad.numpy(), np.full((3, 4), 2.0, dtype=np.float32))
+
+        with jt.no_grad():
+            stopped_u = init.uniform((2, 2), "float32", -1.0, 1.0)
+            stopped_g = init.gauss((2, 2), "float32", 0.0, 1.0)
+            self.assertTrue(stopped_u.is_stop_grad())
+            self.assertTrue(stopped_u.is_backward_leaf)
+            self.assertTrue(stopped_g.is_stop_grad())
+            self.assertTrue(stopped_g.is_backward_leaf)
+
+        low = jt.array([1.0], dtype="float32").start_grad()
+        high = jt.array([3.0], dtype="float32").start_grad()
+        u_var = init.uniform((4,), "float32", low=low, high=high)
+        self.assertFalse(u_var.is_backward_leaf)
+        g_low, g_high = jt.grad(u_var.sum(), [low, high])
+        np.testing.assert_allclose(g_low.numpy() + g_high.numpy(), [4.0], atol=1e-5)
+
+        mean = jt.array([2.0], dtype="float32").start_grad()
+        g_var = init.gauss((4,), "float32", mean=mean, std=0.5)
+        self.assertFalse(g_var.is_backward_leaf)
+        g_mean = jt.grad(g_var.sum(), mean)
+        np.testing.assert_allclose(g_mean.numpy(), [4.0], atol=1e-5)
+
 
 class TestInitOneGainTableOneFanRule(unittest.TestCase):
     """init.py had two gain tables and two fan algorithms for the same concepts.

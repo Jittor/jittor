@@ -753,17 +753,17 @@ def rebuild_tensor(tensor_type, array, dtype, requires_grad, device=None):
     backend = tensor_type._frontend_backend
     with tensor_frontend(tensor_type, device=device):
         value = backend.array(array, dtype=dtype)
-        # This is a fresh tensor reconstructed from materialized data. Some
-        # factory paths (notably bfloat16, which constructs float32 then casts)
-        # record a producer under enabled gradients, but deepcopy/unpickle must
-        # always yield a leaf. Cut any construction edge before restoring the
-        # saved requires_grad flag.
+        # Freshly reconstructed tensors (e.g. bfloat16 cast from float32) may
+        # record a producer under enabled gradients; deepcopy/unpickle must
+        # yield a leaf, so cut any construction edge before restoring requires_grad.
         value = value.stop_grad()
         value.requires_grad = requires_grad
     return value
 
 
 def deepcopy_tensor(value, memo):
+    if not value.is_leaf:
+        raise RuntimeError("Only Tensors created explicitly by the user (graph leaves) support the deepcopy protocol at the moment")
     from copy import deepcopy
     from .tensor_object_state import TensorObjectState, get_tensor_object_state
     result = rebuild_tensor(type(value), value.numpy(), _jittor_dtype_name(value.dtype),
