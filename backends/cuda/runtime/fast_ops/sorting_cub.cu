@@ -263,7 +263,7 @@ template <typename T>
 static int64_t cub_unique_1d_impl(int dev_id, const T* d_in, T* d_out, int64_t n) {
     if (n <= 0) return 0;
     if (n > 2147483647LL || dev_id < 0 || dev_id >= 16) return -1;
-    std::lock_guard<std::mutex> lk(scratch_mutex());
+    std::lock_guard<std::mutex> lk(scratch_mutex(dev_id));
     cudaStream_t stream = fast_ops_stream(dev_id);
     ScratchStreamGuard scratch_guard(dev_id, stream);
     auto& sc = device_scratch(dev_id);
@@ -387,7 +387,7 @@ static int64_t cub_masked_select_typed(
 ) {
     if (n <= 0) return 0;
     if (n > 2147483647LL || dev_id < 0 || dev_id >= 16) return -1;
-    std::lock_guard<std::mutex> lk(scratch_mutex());
+    std::lock_guard<std::mutex> lk(scratch_mutex(dev_id));
     cudaStream_t stream = fast_ops_stream(dev_id);
     ScratchStreamGuard scratch_guard(dev_id, stream);
     auto& sc = device_scratch(dev_id);
@@ -476,7 +476,7 @@ int64_t cuda_fast_nonzero(
 ) {
     if (n <= 0) return 0;
     if (ndim <= 0 || ndim > 8 || n > 2147483647LL || dev_id < 0 || dev_id >= 16) return -1;
-    std::lock_guard<std::mutex> lk(scratch_mutex());
+    std::lock_guard<std::mutex> lk(scratch_mutex(dev_id));
     cudaStream_t stream = fast_ops_stream(dev_id);
     ScratchStreamGuard scratch_guard(dev_id, stream);
     auto& sc = device_scratch(dev_id);

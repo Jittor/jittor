@@ -4,8 +4,12 @@
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
 // Precompiled CUDA GEMV, tiny-dim matmul/BMM, row-product, and SDPA decode kernels.
+#include <atomic>
+#include <mutex>
+#include <new>
 #include "common.cuh"
 #include "cublas_row_product.h"
+#include "mem/allocator.h"
 #include "runtime/backend_streams.h"
 
 namespace jittor {
@@ -471,102 +475,360 @@ __device__ __forceinline__ float sdpa_expf(float x) {
     else return __expf(x);
 }
 
+// Deferred release queue for thread-local SDPA scratch torn down while a
+// CUDA graph capture is active (avoiding prohibited sync/cudaFree calls during
+// capture) or after a transient operational failure. Heap-allocated with
+// process lifetime so thread-exit destructors during shutdown never reference
+// a destroyed static container. Nodes are pre-allocated on slot creation so
+// ~SdpaSplitScratch() and GC draining defer/requeue with zero heap allocations
+// and zero risk of bad_alloc drops.
+struct DeferredSdpaScratchNode {
+    int dev = -1;
+    float* ptr = nullptr;
+    cudaEvent_t event = nullptr;
+    bool has_pending = false;
+    bool needs_device_sync = false;
+    DeferredSdpaScratchNode* next = nullptr;
+};
+
+struct DeferredSdpaScratchQueue {
+    std::mutex mu;
+    DeferredSdpaScratchNode* head = nullptr;
+    std::atomic<size_t> approx_count{0};
+};
+
+static DeferredSdpaScratchQueue& deferred_sdpa_queue() {
+    static auto* q = new DeferredSdpaScratchQueue();
+    return *q;
+}
+
+enum class SdpaReleaseOutcome { Done, RetryLater };
+
+// Release one SDPA split-K scratch slot while preserving ownership across
+// retryable operational failures (active capture, non-terminal sync/free error).
+static SdpaReleaseOutcome release_sdpa_slot_now(DeferredSdpaScratchNode& e) noexcept {
+    if (!e.ptr && !e.event) return SdpaReleaseOutcome::Done;
+    PrimaryCtxCleanupScope ctx_scope(e.dev);
+    if (!ctx_scope.active) {
+        if (is_primary_ctx_confirmed_inactive_or_terminal(e.dev)) {
+            e.ptr = nullptr;
+            e.event = nullptr;
+            e.has_pending = false;
+            e.needs_device_sync = false;
+            return SdpaReleaseOutcome::Done;
+        }
+        return SdpaReleaseOutcome::RetryLater;
+    }
+    if (e.needs_device_sync) {
+        if (capture_hold_active.load(std::memory_order_acquire))
+            return SdpaReleaseOutcome::RetryLater;
+        cudaError_t err = cudaDeviceSynchronize();
+        if (err != cudaSuccess) {
+            cudaGetLastError();
+            if (err == cudaErrorCudartUnloading) {
+                e.ptr = nullptr;
+                e.event = nullptr;
+                return SdpaReleaseOutcome::Done;
+            }
+            return SdpaReleaseOutcome::RetryLater;
+        }
+        e.needs_device_sync = false;
+        e.has_pending = false;
+    } else if (e.has_pending) {
+        cudaError_t err = cudaSuccess;
+        if (e.event) {
+            err = cudaEventQuery(e.event);
+            if (err == cudaErrorNotReady) {
+                err = cudaEventSynchronize(e.event);
+            }
+        } else {
+            if (capture_hold_active.load(std::memory_order_acquire))
+                return SdpaReleaseOutcome::RetryLater;
+            err = cudaDeviceSynchronize();
+        }
+        if (err != cudaSuccess) {
+            cudaGetLastError();
+            if (err == cudaErrorCudartUnloading) {
+                e.ptr = nullptr;
+                e.event = nullptr;
+                return SdpaReleaseOutcome::Done;
+            }
+            if (capture_hold_active.load(std::memory_order_acquire)) {
+                e.needs_device_sync = true;
+                return SdpaReleaseOutcome::RetryLater;
+            }
+            err = cudaDeviceSynchronize();
+            if (err != cudaSuccess) {
+                cudaGetLastError();
+                if (err == cudaErrorCudartUnloading) {
+                    e.ptr = nullptr;
+                    e.event = nullptr;
+                    return SdpaReleaseOutcome::Done;
+                }
+                e.needs_device_sync = true;
+                return SdpaReleaseOutcome::RetryLater;
+            }
+        }
+        e.has_pending = false;
+    }
+    if (capture_hold_active.load(std::memory_order_acquire))
+        return SdpaReleaseOutcome::RetryLater;
+    if (e.ptr) {
+        cudaError_t free_err = cudaFree(e.ptr);
+        if (free_err != cudaSuccess) {
+            cudaGetLastError();
+            if (free_err == cudaErrorCudartUnloading) {
+                e.ptr = nullptr;
+                e.event = nullptr;
+                return SdpaReleaseOutcome::Done;
+            }
+            // Operational cudaFree failure: keep ownership for a later retry.
+            return SdpaReleaseOutcome::RetryLater;
+        }
+        e.ptr = nullptr;
+    }
+    if (e.event) {
+        cudaError_t ev_err = cudaEventDestroy(e.event);
+        if (ev_err != cudaSuccess) {
+            cudaGetLastError();
+            if (ev_err != cudaErrorCudartUnloading) {
+                return SdpaReleaseOutcome::RetryLater;
+            }
+        }
+        e.event = nullptr;
+    }
+    return SdpaReleaseOutcome::Done;
+}
+
+static void drain_deferred_sdpa_scratch_impl(int target_dev) {
+    auto& q = deferred_sdpa_queue();
+    if (q.approx_count.load(std::memory_order_acquire) == 0) return;
+    if (capture_hold_active.load(std::memory_order_acquire)) return;
+    DeferredSdpaScratchNode* batch = nullptr;
+    {
+        std::unique_lock<std::mutex> lk(q.mu, std::try_to_lock);
+        if (!lk.owns_lock() || !q.head) return;
+        if (target_dev < 0) {
+            batch = q.head;
+            q.head = nullptr;
+            q.approx_count.store(0, std::memory_order_release);
+        } else {
+            // Opportunistic acquisition drain only touches `target_dev`.
+            DeferredSdpaScratchNode** cur = &q.head;
+            size_t taken = 0;
+            while (*cur) {
+                if ((*cur)->dev == target_dev) {
+                    DeferredSdpaScratchNode* hit = *cur;
+                    *cur = hit->next;
+                    hit->next = batch;
+                    batch = hit;
+                    ++taken;
+                } else {
+                    cur = &((*cur)->next);
+                }
+            }
+            if (taken > 0) {
+                q.approx_count.fetch_sub(taken, std::memory_order_release);
+            }
+        }
+    }
+    if (!batch) return;
+    DeferredSdpaScratchNode* requeue_head = nullptr;
+    DeferredSdpaScratchNode* requeue_tail = nullptr;
+    size_t requeue_count = 0;
+    while (batch) {
+        DeferredSdpaScratchNode* node = batch;
+        batch = node->next;
+        node->next = nullptr;
+        if (release_sdpa_slot_now(*node) == SdpaReleaseOutcome::RetryLater) {
+            node->next = requeue_head;
+            requeue_head = node;
+            if (!requeue_tail) requeue_tail = node;
+            ++requeue_count;
+        } else {
+            delete node;
+        }
+    }
+    if (requeue_head) {
+        std::lock_guard<std::mutex> lk(q.mu);
+        requeue_tail->next = q.head;
+        q.head = requeue_head;
+        q.approx_count.fetch_add(requeue_count, std::memory_order_release);
+    }
+}
+
+static void drain_deferred_sdpa_scratch() {
+    drain_deferred_sdpa_scratch_impl(-1);
+}
+
+static void ensure_sdpa_deferred_gc_hook() {
+    static std::once_flag once;
+    std::call_once(once, []() {
+        // Eagerly construct the queue and resolve driver symbols before any
+        // thread owns a scratch slot so ~SdpaSplitScratch() noexcept never
+        // allocates or runs lazy initialization.
+        (void)deferred_sdpa_queue();
+        ensure_cuda_driver_api_loaded();
+        register_pinned_gc_hook(&drain_deferred_sdpa_scratch);
+    });
+}
+
 // Per-thread, per-device persistent scratch for FlashDecoding split-K partial
-// reductions (130 floats per split: [m, l, o[128]]). Lazily allocated only
-// outside CUDA Graph capture so captured graphs reuse a fixed device address.
+// reductions (130 floats per split: [m, l, o[128]]). Disabled during CUDA Graph
+// capture (which uses the self-contained non-split kernel) so thread-exit RAII
+// teardown can always reclaim VRAM without dangling pointers or replay aliasing.
 struct SdpaSplitScratch {
     static constexpr int kMaxDevices = 16;
     static constexpr size_t kScratchBytes = 2u * 1024u * 1024u; // 2 MB (~4000 partials)
-    float* ptrs[kMaxDevices] = {};
-    cudaEvent_t done_events[kMaxDevices] = {};
+    DeferredSdpaScratchNode* slots[kMaxDevices] = {};
     uint64_t last_stream_tags[kMaxDevices] = {};
-    bool has_pending[kMaxDevices] = {};
-    bool needs_device_sync[kMaxDevices] = {};
+
+    SdpaSplitScratch() = default;
+    SdpaSplitScratch(const SdpaSplitScratch&) = delete;
+    SdpaSplitScratch& operator=(const SdpaSplitScratch&) = delete;
+
+    ~SdpaSplitScratch() noexcept {
+        for (int dev = 0; dev < kMaxDevices; ++dev) {
+            DeferredSdpaScratchNode* node = slots[dev];
+            if (!node) continue;
+            slots[dev] = nullptr;
+            last_stream_tags[dev] = 0;
+            if (!node->ptr && !node->event) {
+                delete node;
+                continue;
+            }
+            bool defer = capture_hold_active.load(std::memory_order_acquire);
+            if (!defer) {
+                defer = (release_sdpa_slot_now(*node) == SdpaReleaseOutcome::RetryLater);
+            }
+            if (defer && (node->ptr || node->event)) {
+                auto& q = deferred_sdpa_queue();
+                std::lock_guard<std::mutex> lk(q.mu);
+                node->next = q.head;
+                q.head = node;
+                q.approx_count.fetch_add(1, std::memory_order_release);
+            } else {
+                delete node;
+            }
+        }
+    }
 
     float* acquire(size_t needed_bytes, cudaStream_t stream, int& out_dev) {
         out_dev = -1;
-        if (needed_bytes > kScratchBytes) return nullptr;
-        int dev = 0;
-        if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kMaxDevices) return nullptr;
-        cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
-        const cudaError_t cap_err = cudaStreamIsCapturing(stream, &status);
-        if (cap_err != cudaSuccess) {
+        if (needed_bytes > kScratchBytes)
+            return nullptr;
+        // Never use thread-local scratch during CUDA Graph capture (falls back to
+        // the self-contained non-split kernel) so captured graphs cannot bake in a
+        // raw pointer that thread exit later frees or another caller aliases.
+        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(stream, &cap_status) != cudaSuccess
+                || cap_status != cudaStreamCaptureStatusNone) {
             cudaGetLastError();
             return nullptr;
         }
-        const bool is_capturing = (status != cudaStreamCaptureStatusNone);
-        if (needs_device_sync[dev]) {
-            if (is_capturing) return nullptr;
+        int dev = -1;
+        if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kMaxDevices) {
+            cudaGetLastError();
+            return nullptr;
+        }
+        ensure_sdpa_deferred_gc_hook();
+        drain_deferred_sdpa_scratch_impl(dev);
+        DeferredSdpaScratchNode* node = slots[dev];
+        if (!node) {
+            node = new (std::nothrow) DeferredSdpaScratchNode();
+            if (!node) return nullptr;
+            node->dev = dev;
+            slots[dev] = node;
+        }
+        if (!node->ptr) {
+            if (cudaMalloc(&node->ptr, kScratchBytes) != cudaSuccess) {
+                cudaGetLastError();
+                node->ptr = nullptr;
+                return nullptr;
+            }
+        }
+        if (node->needs_device_sync) {
             if (cudaDeviceSynchronize() != cudaSuccess) {
                 cudaGetLastError();
                 return nullptr;
             }
-            needs_device_sync[dev] = false;
-            has_pending[dev] = false;
+            node->needs_device_sync = false;
+            node->has_pending = false;
             last_stream_tags[dev] = 0;
         }
-        if (!ptrs[dev]) {
-            if (is_capturing) return nullptr;
-            void* p = nullptr;
-            if (cudaMalloc(&p, kScratchBytes) != cudaSuccess) return nullptr;
-            ptrs[dev] = static_cast<float*>(p);
-        }
-        if (!done_events[dev] && !is_capturing) {
-            if (cudaEventCreateWithFlags(&done_events[dev], cudaEventDisableTiming) != cudaSuccess) {
+        // Pre-create completion event before launching split-K kernels.
+        if (!node->event) {
+            if (cudaEventCreateWithFlags(&node->event, cudaEventDisableTiming) != cudaSuccess) {
                 cudaGetLastError();
-                done_events[dev] = nullptr;
+                node->event = nullptr;
             }
         }
-        if (has_pending[dev] && !is_capturing) {
+        if (node->has_pending) {
+            constexpr uint64_t kScratchStreamMulti = ~uint64_t(0);
             const uint64_t cur_tag = cuda_active_compute_stream_tag(dev);
-            const bool same_stream = (cur_tag != ~uint64_t(0) && cur_tag == last_stream_tags[dev]);
+            const bool same_stream = (cur_tag != kScratchStreamMulti && cur_tag == last_stream_tags[dev]);
             if (!same_stream) {
-                if (done_events[dev]) {
-                    checkCudaErrors(cudaStreamWaitEvent(stream, done_events[dev], 0));
+                if (node->event) {
+                    if (cudaStreamWaitEvent(stream, node->event, 0) != cudaSuccess) {
+                        cudaGetLastError();
+                        if (cudaDeviceSynchronize() != cudaSuccess) {
+                            cudaGetLastError();
+                            node->needs_device_sync = true;
+                            return nullptr;
+                        }
+                        node->has_pending = false;
+                        last_stream_tags[dev] = 0;
+                    }
                 } else {
-                    checkCudaErrors(cudaDeviceSynchronize());
-                    has_pending[dev] = false;
+                    if (cudaDeviceSynchronize() != cudaSuccess) {
+                        cudaGetLastError();
+                        node->needs_device_sync = true;
+                        return nullptr;
+                    }
+                    node->has_pending = false;
                     last_stream_tags[dev] = 0;
                 }
             }
         }
         out_dev = dev;
-        return ptrs[dev];
+        return node->ptr;
     }
 
     void record_done(int dev, cudaStream_t stream) {
         if (dev < 0 || dev >= kMaxDevices) return;
-        cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
-        const cudaError_t cap_err = cudaStreamIsCapturing(stream, &status);
-        if (cap_err == cudaSuccess && status != cudaStreamCaptureStatusNone) {
+        DeferredSdpaScratchNode* node = slots[dev];
+        if (!node) return;
+        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+        const cudaError_t cap_err = cudaStreamIsCapturing(stream, &cap_status);
+        if (cap_err == cudaSuccess && cap_status != cudaStreamCaptureStatusNone) {
             return;
         }
         if (cap_err != cudaSuccess) {
             cudaGetLastError();
-            has_pending[dev] = false;
+            node->has_pending = false;
             last_stream_tags[dev] = 0;
-            needs_device_sync[dev] = true;
+            node->needs_device_sync = true;
             return;
         }
-        if (!done_events[dev]) {
-            if (cudaEventCreateWithFlags(&done_events[dev], cudaEventDisableTiming) != cudaSuccess) {
+        if (!node->event) {
+            if (cudaEventCreateWithFlags(&node->event, cudaEventDisableTiming) != cudaSuccess) {
                 cudaGetLastError();
-                done_events[dev] = nullptr;
+                node->event = nullptr;
             }
         }
-        if (done_events[dev] && cudaEventRecord(done_events[dev], stream) == cudaSuccess) {
+        if (node->event && cudaEventRecord(node->event, stream) == cudaSuccess) {
             last_stream_tags[dev] = cuda_active_compute_stream_tag(dev);
-            has_pending[dev] = true;
+            node->has_pending = true;
             return;
         }
         // Fail closed: synchronize `stream` immediately or require device sync
         // on the next borrow rather than retaining a stale completion event.
         cudaGetLastError();
-        has_pending[dev] = false;
+        node->has_pending = false;
         last_stream_tags[dev] = 0;
         if (cudaStreamSynchronize(stream) != cudaSuccess) {
             cudaGetLastError();
-            needs_device_sync[dev] = true;
+            node->needs_device_sync = true;
         }
     }
 };
