@@ -99,10 +99,13 @@ def test_installer_and_bootstrap_bind_stable_implementations():
 
 def test_group_creation_and_rank_maps(distributed_state, monkeypatch):
     _, _, groups = distributed_state
-    monkeypatch.setattr(owner, "_JittorProcessGroup", Group)
+    native = owner._process_group
+    monkeypatch.setattr(native, "get_world_size", lambda: 4)
+    monkeypatch.setattr(native, "ProcessGroup", Group)
+    monkeypatch.setitem(native._STATE, "pg_map", {})
     group = owner._new_group([0, 2])
     assert group.ranks == (0, 2) and group.created == 1
-    assert groups[group] == ("nccl",)
+    assert groups[group] == native._STATE["pg_map"][group] == ("nccl",)
     assert owner._get_rank(group) == 1
     assert owner._get_world_size(group) == 2
     assert owner._api_dist_get_global_rank(group, 1) == 2
@@ -113,8 +116,65 @@ def test_group_creation_and_rank_maps(distributed_state, monkeypatch):
         owner._new_group([4])
 
 
+@pytest.mark.parametrize("partition", [
+    None, [], [[]], [[0, 1, 2, 2]], [[0, 1, 2, 4]], [[0], [2, 0]], [[1], [4]],
+])
+def test_bad_partition_never_opens_a_communicator(distributed_state, monkeypatch, partition):
+    def unexpected(*args, **kwargs):
+        pytest.fail("Partial registration before validating all ranks")
+    monkeypatch.setattr(owner, "_new_group", unexpected)
+    with pytest.raises(ValueError):
+        owner._new_subgroups_by_enumeration(partition)
+
+
+def test_partition_cleanup_and_nonmembership(distributed_state, monkeypatch):
+    _, world, registry = distributed_state
+    native = owner._process_group
+    monkeypatch.setattr(native, "get_world_size", lambda: 4)
+    monkeypatch.setattr(native, "ProcessGroup", Group)
+    monkeypatch.setitem(native._STATE, "pg_map", {})
+    current, groups = owner._new_subgroups_by_enumeration([[0], [1]])
+    assert current is None and [g.ranks for g in groups] == [(0,), (1,)]
+    for group in groups:
+        owner._destroy_process_group(group)
+
+    def fail_late(group):
+        if group.ranks == (2, 3):
+            raise RuntimeError("second communicator failed")
+    monkeypatch.setattr(Group, "_create_backend_communicator", fail_late)
+    with pytest.raises(RuntimeError, match="second communicator failed"):
+        owner._new_subgroups_by_enumeration([[0, 1], [2, 3]])
+    assert native._STATE["pg_map"] == {}
+    assert registry == {world: ("nccl",)}
+    world._compat_destroyed = True
+    with pytest.raises(RuntimeError, match="destroyed"):
+        owner._new_subgroups_by_enumeration([[0, 1, 2, 3]])
+
+
+def test_nonmember_token_and_unregistered_group_are_distinct(distributed_state):
+    _, _, groups = distributed_state
+    token = compatibility_owner(jt).distributed.GroupMember.NON_GROUP_MEMBER
+    tensor = Tensor([1, 2])
+    assert owner._get_rank(token) == owner._get_world_size(token) == -1
+    assert owner._all_reduce(tensor, group=token) is None
+    np.testing.assert_array_equal(tensor.values, [1, 2])
+
+    stale = Group()
+    assert stale not in groups
+    with pytest.raises(RuntimeError, match="not registered"):
+        owner._all_reduce(tensor, group=stale)
+    assert not stale.reductions
+
+    # Even a non-member rank must reject a destroyed/unregistered subgroup.
+    destroyed_nonmember = Group((0, 1), rank=3)
+    assert destroyed_nonmember not in groups
+    with pytest.raises(RuntimeError, match="not registered"):
+        owner._all_reduce(tensor, group=destroyed_nonmember)
+    assert not destroyed_nonmember.reductions
+
+
 def test_collective_group_identity_reduction_and_work(distributed_state):
-    _, group, _ = distributed_state
+    _, group, groups = distributed_state
     tensor = Tensor([1, 2])
     work = owner._all_reduce(tensor, owner._ReduceOp.MAX, group, async_op=True)
     assert group.reductions == [(tensor, "max")]
@@ -122,6 +182,7 @@ def test_collective_group_identity_reduction_and_work(distributed_state):
     assert work.wait() is tensor
     np.testing.assert_array_equal(tensor.values, [101, 102])
     absent = Group((0, 1), rank=3)
+    groups[absent] = ("nccl",)
     owner._all_reduce(tensor, group=absent)
     assert absent.reductions == []
     assert owner._autograd_all_reduce(tensor, group=absent) is tensor

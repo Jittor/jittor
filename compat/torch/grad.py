@@ -64,6 +64,10 @@ class _GradDecoratorCtx:
         self._func = func if callable(func) else None
         self._no_grad_target = _no_grad_target
         self._scope_stacks = _threading.local()
+        if self._func is not None:
+            # Outer tracing decorators inspect the callable before binding it.
+            # Keep the scope factory and function private to this descriptor.
+            _functools.update_wrapper(self, self._func, updated=())
 
     def _wrap_func(self, func):
         if _inspect.isgeneratorfunction(func):
@@ -183,6 +187,14 @@ def _reduce_norm_group(value, how, group):
     return getattr(gathered, how)()
 
 
+def _norm_to_placement(value, source, target):
+    if source == target:
+        return value
+    if target[0] == "cpu":
+        return value._copy_to_cpu()
+    return value.to_device(target[1])
+
+
 def _get_total_norm_device(grads, norm_type=2.0, error_if_nonfinite=False,
                            shard_reduce=False):
     """Compute the total norm for a list of gradient Vars on device.
@@ -247,32 +259,30 @@ def _get_total_norm_device(grads, norm_type=2.0, error_if_nonfinite=False,
     acc_dtype = "float64" if "float64" in real_dtypes else "float32"
     out_dtype = next(iter(real_dtypes)) if real_dtypes in ({"float16"}, {"bfloat16"}) else acc_dtype
 
-    by_device = {}
+    device_groups = {}
     for g in grads:
-        dkey = (int(getattr(g, "placement_backend", -1)), int(getattr(g, "device_id", -1)))
-        by_device.setdefault(dkey, []).append(g)
-    if len(by_device) > 1:
+        placement = tuple(jt.core.dispatch_context([g]))
+        device_groups.setdefault(placement, []).append(g)
+    if len(device_groups) > 1:
         anchor = grads[0]
-        anchor_dev = getattr(anchor, "device", None)
+        target = next(iter(device_groups))
         if p == 0.0 and shard_reduce:
             local_indicators = []
             for g in grads:
+                src = tuple(jt.core.dispatch_context([g]))
                 with _device_scope_like(g):
                     x = g.abs() if "complex" in _jittor_dtype_name(g.dtype) else g
                     ind = ((x != 0).sum() != 0).cast(acc_dtype)
-                if anchor_dev is not None and hasattr(ind, "to"):
-                    ind = ind.to(device=anchor_dev)
-                local_indicators.append(ind)
+                local_indicators.append(_norm_to_placement(ind, src, target))
             with _device_scope_like(anchor):
                 nonempty = [(_across(ind, "max") != 0).reshape((1,)) for ind in local_indicators]
                 total = jt.concat(nonempty).sum().cast(acc_dtype)
         else:
             per_dev_norms = []
-            for dev_grads in by_device.values():
+            for placement, dev_grads in device_groups.items():
                 n_d = _get_total_norm_device(
                     dev_grads, norm_type, error_if_nonfinite=False, shard_reduce=False)
-                if anchor_dev is not None and hasattr(n_d, "to"):
-                    n_d = n_d.to(device=anchor_dev)
+                n_d = _norm_to_placement(n_d, placement, target)
                 per_dev_norms.append(n_d.cast(acc_dtype).reshape((1,)))
             with _device_scope_like(anchor):
                 stacked = jt.concat(per_dev_norms)
@@ -386,14 +396,14 @@ def _clip_grads_with_norm_device(grads, max_norm, total_norm):
     if not grads:
         return
 
-    by_device = {}
+    device_groups = {}
     for g in grads:
-        dkey = (int(getattr(g, "placement_backend", -1)), int(getattr(g, "device_id", -1)))
-        by_device.setdefault(dkey, []).append(g)
-    if len(by_device) > 1:
-        for dev_grads in by_device.values():
-            target_dev = getattr(dev_grads[0], "device", None)
-            tn = total_norm.to(device=target_dev) if (target_dev is not None and hasattr(total_norm, "to")) else total_norm
+        placement = tuple(jt.core.dispatch_context([g]))
+        device_groups.setdefault(placement, []).append(g)
+    if len(device_groups) > 1:
+        source = tuple(jt.core.dispatch_context([total_norm]))
+        for placement, dev_grads in device_groups.items():
+            tn = _norm_to_placement(total_norm, source, placement)
             _clip_grads_with_norm_device(dev_grads, max_norm, tn)
         return
 
@@ -420,7 +430,7 @@ def _clip_grads_with_norm_device(grads, max_norm, total_norm):
         norm_val = total_norm if _jittor_dtype_name(total_norm.dtype) == acc_dtype else total_norm.cast(acc_dtype)
         scalar_type = np.float64 if acc_dtype == "float64" else np.float32
         raw_coef = scalar_type(limit) / (norm_val + scalar_type(1e-6))
-        coef = jt.minimum(cast(Any, raw_coef), jt.array(float(scalar_type(1.0))).cast(acc_dtype))
+        coef = jt.minimum(cast(Any, raw_coef), jt.ones_like(norm_val))
         # CUDA fmin-style minimum may select the finite operand for NaN. Torch
         # propagates a NaN total norm into every gradient when errors are disabled.
         coef = jt.ternary(jt.isnan(raw_coef), raw_coef, coef)
@@ -441,14 +451,15 @@ def _clip_grads_with_norm_device(grads, max_norm, total_norm):
                 provider = select_kernel('nn.clip_grad.scale', grads, scale)
                 if provider is not None and provider(grads, scale):
                     return
+        source = tuple(jt.core.dispatch_context([coef]))
+        coefficients = {source: coef}
         for g in grads:
+            target = tuple(jt.core.dispatch_context([g]))
+            if target not in coefficients:
+                coefficients[target] = _norm_to_placement(coef, source, target)
             g_dtype = _jittor_dtype_name(g.dtype)
-            if g_dtype == "complex128":
-                g.update(g * coef.cast("float64"))
-            elif g_dtype == "complex64":
-                g.update(g * coef.cast("float32"))
-            else:
-                g.update(g * coef.cast(g_dtype))
+            scale_dtype = "float64" if g_dtype == "complex128" else "float32" if g_dtype == "complex64" else g_dtype
+            g.update(g * coefficients[target].cast(scale_dtype))
 
 
 _ROCM_CLIP_OPS = ('nn.grad_norm.l2_squared', 'nn.clip_grad.scale')

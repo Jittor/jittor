@@ -706,10 +706,24 @@ class Optimizer(object):
             # in the process and would never be released.
             cache = self.__dict__.setdefault("_zero_grad_cache", {})
             zero_lists = self.__dict__.setdefault("_zero_grad_lists", {})
+            # A changed slot without a backward since the last reset can be a
+            # caller-supplied gradient. The caller may reuse both its list and
+            # its Vars across steps. Clear the optimizer's public slots without
+            # ever passing those inputs to either zeroing writer.
+            supplied = self.__zero_grad
+            if supplied:
+                self._grad_map.clear()
+                cache.clear()
+                zero_lists.clear()
             for pg in self.param_groups:
                 pg_grads = pg.get("grads")
                 if not pg_grads:
                     continue
+                if supplied:
+                    pg_grads = pg["grads"] = [
+                        jt.zeros_like(g).stop_grad() if g is not None else None
+                        for g in pg_grads
+                    ]
                 zlist = zero_lists.get(id(pg))
                 if (
                     zlist is not None
@@ -731,7 +745,12 @@ class Optimizer(object):
                             or (g.placement_backend < 0
                                 and _effective_device(zero) != _effective_device(g))):
                         zero = cache[key] = jt.zeros_like(g).stop_grad()
-                    g.update(zero)
+                    if supplied:
+                        # Keep a separate holder for the reusable zero. Writing
+                        # to a live slot must not rebind the cached holder.
+                        g.assign(zero)
+                    else:
+                        g.update(zero)
                     if type(g) is jt.Var and type(zero) is jt.Var:
                         new_zlist.append(zero)
                     else:
@@ -1131,18 +1150,27 @@ class Optimizer(object):
 
     def _build_grad_map(self):
         _grad_map = {}
+        slots = {}
         for pg in self.param_groups:
-            for p, g in zip(pg["params"], pg.get("grads") or ()):
+            for i, (p, g) in enumerate(zip(pg["params"], pg.get("grads") or ())):
                 if not _grad_matches_param(p, g):
                     continue
                 _grad_map[id(p)] = g
+                slots[id(p)] = (pg, i)
         self._grad_map = _grad_map
+        self._grad_slots = slots
 
     def find_grad(self, v:jt.Var) -> jt.Var:
+        # The public group can receive a different list or just one new
+        # gradient. Check the requested slot before reusing its cached Var.
+        if id(v) in self._grad_map:
+            group, index = self._grad_slots[id(v)]
+            grads = group.get("grads")
+            if grads is not None and index < len(grads) and grads[index] is self._grad_map[id(v)]:
+                return grads[index]
+        self._build_grad_map()
         if id(v) not in self._grad_map:
-            self._build_grad_map()
-            if id(v) not in self._grad_map:
-                raise RuntimeError("This variable is not managed by this optimizer")
+            raise RuntimeError("This variable is not managed by this optimizer")
         return self._grad_map[id(v)]
 
 def opt_grad(v:jt.Var, opt:Optimizer):

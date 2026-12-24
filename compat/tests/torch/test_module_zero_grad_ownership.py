@@ -143,6 +143,32 @@ def test_clear_keeps_live_child_replacement_during_gradient_release(device):
     assert previous.weight.grad is previous_grad
 
 
+@pytest.mark.parametrize("use_optimizer", [False, True])
+def test_last_local_gradient_can_replace_child_before_recursion(device, use_optimizer):
+    model = torch.nn.Module()
+    model.local = torch.nn.Parameter(torch.ones(2, device=device))
+    previous, replacement = _model(device), _model(device)
+    model.child = previous
+    params = [model.local, previous.weight, replacement.weight]
+    if use_optimizer:
+        optimizer = torch.optim.SGD(params, lr=.25)
+    for parameter in params:
+        parameter.grad = torch.ones_like(parameter)
+    retained = previous.weight.grad
+    owner = weakref.ref(model)
+    released = weakref.finalize(model.local.grad, lambda: setattr(owner(), "child", replacement))
+
+    model.zero_grad()
+
+    assert not released.alive and model.local.grad is None
+    assert model.child is replacement and replacement.weight.grad is None
+    assert previous.weight.grad is retained
+    if use_optimizer:
+        optimizer.step()
+        np.testing.assert_array_equal(_array(previous.weight), [[.75, 1.75]])
+        np.testing.assert_array_equal(_array(replacement.weight), [[1., 2.]])
+
+
 def test_clear_preserves_per_parameter_truthiness(device):
     model = torch.nn.Linear(2, 1, device=device)
     for parameter in model.parameters():

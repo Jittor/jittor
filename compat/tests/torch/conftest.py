@@ -14,6 +14,24 @@ Without ``JITTOR_PERMISSIVE_AUDIT_OUT`` this hook does nothing.
 """
 
 
+import pytest
+
+
+@pytest.fixture
+def single_rank_world():
+    # A previous collective test may have destroyed WORLD. Use an actual
+    # registration and leave an externally supplied launcher group alone.
+    import torch.distributed as dist
+    if dist.is_initialized():
+        yield
+        return
+    dist.init_process_group(rank=0, world_size=1)
+    try:
+        yield
+    finally:
+        dist.destroy_process_group()
+
+
 def pytest_sessionfinish(session, exitstatus):
     import json
     import os

@@ -885,8 +885,8 @@ def get_default_store():
     return _STATE["store"]
 
 
-def new_group(ranks=None, name="subgroup"):
-    world_size = get_world_size()
+def _normalize_group_ranks(ranks, world_size):
+    """Validate membership before acquiring a backend communicator."""
     normalized = tuple(range(world_size)) if ranks is None else tuple(
         int(rank) for rank in ranks)
     if not normalized:
@@ -895,6 +895,11 @@ def new_group(ranks=None, name="subgroup"):
         raise ValueError("process group ranks must be unique")
     if any(rank < 0 or rank >= world_size for rank in normalized):
         raise ValueError("process group rank is outside WORLD")
+    return normalized
+
+
+def new_group(ranks=None, name="subgroup"):
+    normalized = _normalize_group_ranks(ranks, get_world_size())
     group = ProcessGroup(normalized, name)
     group._create_backend_communicator()
     _STATE["pg_map"][group] = (group._get_backend_name(),)

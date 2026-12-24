@@ -69,7 +69,8 @@ class Embedding(jt.Module):
             weight = jt.init.gauss([self.num_embeddings, self.embedding_dim], self.weight.dtype)
             if self.padding_idx is not None:
                 weight[self.padding_idx] = 0
-            self.weight.update(weight)
+            # Resetting must preserve the existing parameter dtype.
+            self.weight.update(weight.cast(self.weight.dtype))
 
     @classmethod
     def from_pretrained(
