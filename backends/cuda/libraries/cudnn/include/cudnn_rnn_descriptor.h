@@ -266,15 +266,15 @@ struct CudnnRnnSeqLengths {
     vector<int32_t> host;
     CudnnWorkspace device;
 
-    CudnnRnnSeqLengths(int batch_size, int seq_length)
+    CudnnRnnSeqLengths(int batch_size, int seq_length, cudaStream_t stream)
         : host(batch_size, seq_length),
           device(sizeof(int32_t) * (size_t)batch_size) {
-        // Async on the null stream, which is the stream every cuDNN call
-        // below runs on, so the copy is ordered before them. The source is
-        // pageable, so the runtime has staged it by the time this returns and
+        // Async on the active compute stream bound to the cuDNN handle so the
+        // copy is strictly ordered before cuDNN RNN execution on user streams.
+        // The source is pageable, so the runtime stages it before returning and
         // `host` may die whenever.
         checkCudaErrors(cudaMemcpyAsync(device.ptr, host.data(),
-            sizeof(int32_t) * (size_t)batch_size, cudaMemcpyHostToDevice, 0));
+            sizeof(int32_t) * (size_t)batch_size, cudaMemcpyHostToDevice, stream));
     }
 
     const int* host_data() const { return host.data(); }

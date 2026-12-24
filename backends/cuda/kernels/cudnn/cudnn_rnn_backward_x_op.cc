@@ -10,6 +10,8 @@
 #include "cudnn_descriptor.h"
 #include "cudnn_rnn_backward_x_op.h"
 #include "cudnn_wrapper.h"
+#include "stream_compat.h"
+#include "runtime/device.h"
 #include "core/executor.h"
 #include "ops/op_register.h"
 
@@ -97,6 +99,7 @@ template <typename T_ELEM> __inline__  cudnnDataType_t getDataType();
 
 void CudnnRnnBackwardXOp::jit_run() {
     cudnn_bind_stream();
+    cudaStream_t stream = cuda_compute_stream(current_device());
     int num_directions = 1 + bidirectional;
     int hidden_dims[3] = {num_layers * num_directions, batch_size, hidden_size};
     int hidden_strides[3] = {hidden_dims[1] * hidden_dims[2], hidden_dims[2], 1};
@@ -104,7 +107,7 @@ void CudnnRnnBackwardXOp::jit_run() {
     // Two sequence-data descriptors where v6 took four arrays of `seq_length`
     // tensor descriptors: x and dx share one, y and dy share the other,
     // because they have the same shape and layout and always did.
-    CudnnRnnSeqLengths seq(batch_size, seq_length);
+    CudnnRnnSeqLengths seq(batch_size, seq_length, stream);
     CudnnRnnDataDescriptor xDesc, yDesc;
     xDesc.set(getDataType<Ty>(), seq_length, batch_size, input_size, seq.host_data());
     yDesc.set(getDataType<Ty>(), seq_length, batch_size,
@@ -140,9 +143,10 @@ void CudnnRnnBackwardXOp::jit_run() {
         reservation->size, reservation->ptr<Tx>()
     ));
 
-    // CUDNN_WGRAD_MODE_ADD accumulates into dw, so dw starts at zero. (v6's
-    // cudnnRNNBackwardWeights had the same contract and the same memset.)
-    checkCudaErrors(cudaMemset(dw->ptr<Tw>(), 0, dw->size));
+    // CUDNN_WGRAD_MODE_ADD accumulates into dw, so dw starts at zero. Run
+    // asynchronously on the same stream bound to `cudnn_handle` so clearing dw
+    // is ordered before BackwardWeights on non-default user streams.
+    checkCudaErrors(cudaMemsetAsync(dw->ptr<Tw>(), 0, dw->size, stream));
 
     // Must follow BackwardData: they share the reserve space, and cuDNN
     // documents this order.

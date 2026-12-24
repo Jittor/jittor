@@ -126,6 +126,133 @@ class TestCudnnRnnMatchesTheRecurrence(unittest.TestCase):
     def test_gru_multilayer_bidirectional(self):
         self._check(nn.GRU, "gru", num_layers=2, bidirectional=True)
 
+    def test_user_stream_isolated_from_delayed_default_stream(self):
+        """cuDNN RNN seq-lengths H2D and dw zero-init must run on the active user stream."""
+        from jittor._runtime.backend_libraries import get_library_ops
+
+        device = jt.current_device()
+        cudnn_ops = get_library_ops("cudnn")
+
+        def _delay_ptds(clocks):
+            jt.code(
+                (1,),
+                "int32",
+                [],
+                cuda_header="""
+__global__ static void jt_rnn_ptds_delay(int* out, unsigned long long clocks) {
+    unsigned long long start = clock64();
+    unsigned long long now = start;
+    while (now - start < clocks) { now = clock64(); }
+    out[0] = static_cast<int>(now - start);
+}
+""",
+                cuda_src="""
+    jt_rnn_ptds_delay<<<1, 1, 0, cudaStreamPerThread>>>(
+        out0_p, static_cast<unsigned long long>(data["clocks"]));
+""",
+                data={"clocks": float(int(clocks))},
+            ).sync(device_sync=False)
+
+        with jt.flag_scope(use_cuda=1):
+            _delay_ptds(1000)
+            jt.sync_all(True)
+
+        for cls, mode in ((nn.LSTM, "lstm"), (nn.GRU, "gru")):
+            with self.subTest(mode=mode):
+                rng = np.random.RandomState(42)
+                seq, batch, isize, hidden = 6, 4, 8, 12
+                layer = cls(isize, hidden, num_layers=1)
+                x_np = rng.randn(seq, batch, isize).astype("float32")
+                h_np = rng.randn(1, batch, hidden).astype("float32")
+                c_np = rng.randn(1, batch, hidden).astype("float32") if mode == "lstm" else None
+                dy_np = rng.randn(seq, batch, hidden).astype("float32")
+                dhy_np = rng.randn(1, batch, hidden).astype("float32")
+                dcy_np = rng.randn(1, batch, hidden).astype("float32") if mode == "lstm" else None
+
+                def _run_direct_cudnn_ops(x_v, h_v, c_v, w_v, dy_v, dhy_v, dcy_v):
+                    if mode == "lstm":
+                        y, hy, cy, reserve = cudnn_ops.cudnn_rnn(
+                            x_v, h_v, c_v, w_v, "lstm",
+                            isize, hidden, 1, 0, 0.0, True, False, True,
+                        )
+                        dx, dhx, dcx, dw = cudnn_ops.cudnn_rnn_backward_x(
+                            x_v, h_v, c_v, y, dy_v, dhy_v, dcy_v, w_v, reserve,
+                            "lstm", isize, hidden, 1, 0, 0.0, True, False,
+                        )
+                        outs = [y, hy, cy, dx, dhx, dcx, dw]
+                    else:
+                        y, hy, reserve = cudnn_ops.cudnn_rnn(
+                            x_v, h_v, w_v, "gru",
+                            isize, hidden, 1, 0, 0.0, True, False, True,
+                        )
+                        dx, dhx, dw = cudnn_ops.cudnn_rnn_backward_x(
+                            x_v, h_v, y, dy_v, dhy_v, w_v, reserve,
+                            "gru", isize, hidden, 1, 0, 0.0, True, False,
+                        )
+                        outs = [y, hy, dx, dhx, dw]
+                    jt.sync(outs, device_sync=False)
+                    return outs
+
+                # Pre-materialize all inputs and compute default-stream reference
+                # so the timed user-stream window executes ONLY allowlisted
+                # cudnn_rnn + cudnn_rnn_backward_x ops (no fused/reduce PTDS relay).
+                with jt.flag_scope(use_cuda=1):
+                    x_v = jt.array(x_np)
+                    h_v = jt.array(h_np)
+                    c_v = jt.array(c_np) if c_np is not None else None
+                    w_v = layer._cudnn_flatten_weights(mode).stop_grad()
+                    dy_v = jt.array(dy_np)
+                    dhy_v = jt.array(dhy_np)
+                    dcy_v = jt.array(dcy_np) if dcy_np is not None else None
+                    pre_vars = [v for v in (x_v, h_v, c_v, w_v, dy_v, dhy_v, dcy_v) if v is not None]
+                    jt.sync(pre_vars, device_sync=True)
+                    ref_vars = _run_direct_cudnn_ops(x_v, h_v, c_v, w_v, dy_v, dhy_v, dcy_v)
+                    jt.sync_all(True)
+                    want = [v.numpy() for v in ref_vars]
+
+                previous = jt.core._cuda_user_stream_get_current(device)
+                s = jt.core._cuda_user_stream_create(device)
+                try:
+                    with jt.flag_scope(use_cuda=1):
+                        # Warm up direct cuDNN RNN forward+backward on `s` first.
+                        jt.core._cuda_user_stream_set_current(device, s)
+                        _ = _run_direct_cudnn_ops(x_v, h_v, c_v, w_v, dy_v, dhy_v, dcy_v)
+                        jt.core._cuda_user_stream_synchronize(device, s)
+                        jt.core._cuda_user_stream_set_current(device, 0)
+                        jt.sync_all(True)
+
+                        # Delay default PTDS stream; verify it is genuinely pending
+                        # before launching cuDNN RNN forward+backward on `s`, and
+                        # still pending immediately after `s` completes.
+                        _delay_ptds(550000000)
+                        ptds_pending_before = not jt.core._cuda_user_stream_query(device, 0)
+                        jt.core._cuda_user_stream_set_current(device, s)
+                        wanted = _run_direct_cudnn_ops(x_v, h_v, c_v, w_v, dy_v, dhy_v, dcy_v)
+                        jt.core._cuda_user_stream_synchronize(device, s)
+                        ptds_pending_after = not jt.core._cuda_user_stream_query(device, 0)
+                        jt.core._cuda_user_stream_set_current(device, previous)
+                        jt.sync_all(True)
+                        got = [v.numpy() for v in wanted]
+                finally:
+                    jt.core._cuda_user_stream_set_current(device, previous)
+                    jt.sync_all(True)
+                    jt.core._cuda_user_stream_destroy(device, s)
+
+                self.assertTrue(
+                    ptds_pending_before,
+                    "PTDS delay finished before user-stream launch (mode=%s)" % mode)
+                self.assertTrue(
+                    ptds_pending_after,
+                    "PTDS delay drained before user stream finished (mode=%s)" % mode)
+                self.assertEqual(len(got), len(want))
+                for idx, (a, b) in enumerate(zip(got, want)):
+                    scale = max(1.0, float(np.abs(b).max()))
+                    err = float(np.abs(a - b).max()) / scale
+                    self.assertLess(
+                        err, 5e-6,
+                        "output/grad #%d diverged on user stream (err=%.3g, mode=%s)"
+                        % (idx, err, mode))
+
     def test_rnn_no_bias(self):
         """Bias off changes which offsets the flat weight uses."""
         self._check(nn.RNN, "rnn", nonlinearity="tanh", bias=False)
