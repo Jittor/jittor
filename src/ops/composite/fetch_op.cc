@@ -32,10 +32,19 @@ constexpr int fetch_copy_device = 0;
 volatile int64 n_to_fetch;
 std::mutex m;
 list<FetchResult> fetch_tasks;
+// Staging tasks whose async copy could not be confirmed complete after a
+// failure: keep their staging allocations and source pins quarantined until
+// process teardown rather than releasing memory while DMA may still be active.
+list<FetchResult> aborted_fetch_tasks;
 
 static void fetch_caller() {
-    fetch_tasks.front().call();
-    fetch_tasks.pop_front();
+    list<FetchResult> task;
+    {
+        std::lock_guard<std::mutex> guard(m);
+        if (fetch_tasks.empty()) return;
+        task.splice(task.end(), fetch_tasks, fetch_tasks.begin());
+    }
+    task.front().call();
 }
 
 static void to_fetch(void* user_data) {
@@ -49,11 +58,26 @@ Init() {
 }
 ~Init() {
     if (!get_device_count()) return;
-    // do not call deleter on exit
-    for (auto& f : fetch_tasks)
-        f.func.deleter = nullptr;
+    // Do not invoke deleters on exit, and destroy std::function targets outside `m`.
+    vector<std::function<void()>> dropped_deleters;
+    {
+        std::lock_guard<std::mutex> guard(m);
+        dropped_deleters.reserve(fetch_tasks.size() + aborted_fetch_tasks.size());
+        auto detach_deleters = [&](list<FetchResult>& tasks) {
+            for (auto& f : tasks) {
+                if (f.func.deleter) {
+                    std::function<void()> tmp;
+                    tmp.swap(f.func.deleter);
+                    dropped_deleters.emplace_back(std::move(tmp));
+                }
+            }
+        };
+        detach_deleters(fetch_tasks);
+        detach_deleters(aborted_fetch_tasks);
+    }
+    dropped_deleters.clear();
     try {
-        backend_synchronize({accelerator_backend_id(), current_device()});
+        backend_synchronize({accelerator_backend_id(), fetch_copy_device});
     } catch (const std::exception& error) {
         LOGe << "Fetch shutdown synchronization failed:" << error.what();
     }
@@ -69,6 +93,7 @@ uint64 pending_fetch_device_mask() {
     #ifdef HAS_ACCELERATOR
     // A fetch may read another device, but its staging copies and callback
     // run on this copy stream. A wait on the source device alone is not enough.
+    std::lock_guard<std::mutex> guard(fetcher_local::m);
     return fetcher_local::fetch_tasks.empty() ? 0
         : 1ull << fetcher_local::fetch_copy_device;
     #else
@@ -123,6 +148,17 @@ void submit_pending_fetches() {
 }
 
 void FetchOp::run() {
+    // A nested sync (e.g., poll_fetches() or sync_all() invoked inside an
+    // earlier fetch callback of the same outer batch) may already have
+    // executed and retired this FetchOp -- either succeeding (`is_finished()`)
+    // or raising an exception that the callback caught and handled
+    // (`fetcher_iter == fetcher.end()`). In either case this FetchOp has
+    // already committed retirement and must not be re-executed when the outer
+    // batch reaches it. (If an earlier entry flush threw before retirement
+    // committed, `~FetcherDetachGuard` restored `fetcher_iter != fetcher.end()`
+    // so this FetchOp remains retryable.)
+    if (is_finished() || fetcher_iter == fetcher.end())
+        return;
     vector<Allocation> allocations(fetch_vars.size());
     vector<ArrayArgs> arrays(fetch_vars.size());
     #ifdef HAS_ACCELERATOR
@@ -160,13 +196,33 @@ void FetchOp::run() {
         int entry_device;
         bool& has_device_copy;
         bool& committed;
+        list<FetchResult>& pending_task;
+        vector<Allocation>& allocations;
+        vector<VarStoragePtr>& pinned_storages;
         ~FetchCopyAbortFence() noexcept {
             if (has_device_copy && !committed) {
+                bool copy_synced = false;
                 try {
                     if (current_device() != copy_device)
                         set_current_device(copy_device);
                     backend_ops(stream.device.backend).stream_synchronize(stream);
-                } catch (...) {}
+                    copy_synced = true;
+                } catch (const std::exception& sync_err) {
+                    LOGe << "Fetch copy stream synchronization failed during abort unwind:"
+                         << sync_err.what();
+                } catch (...) {
+                    LOGe << "Fetch copy stream synchronization failed during abort unwind";
+                }
+                if (!copy_synced && !pending_task.empty()) {
+                    // Completion was not established: move staging allocations
+                    // and source pins into the preallocated node and quarantine
+                    // them noexcept so in-flight DMA cannot touch freed memory.
+                    auto& slot = pending_task.front();
+                    slot.allocations = std::move(allocations);
+                    slot.pinned_storages = std::move(pinned_storages);
+                    std::lock_guard<std::mutex> guard(m);
+                    aborted_fetch_tasks.splice(aborted_fetch_tasks.end(), pending_task);
+                }
             }
             if (!committed && entry_device >= 0) {
                 try {
@@ -175,9 +231,46 @@ void FetchOp::run() {
                 } catch (...) {}
             }
         }
-    } copy_abort_fence{copy_stream, copy_device, entry_device, has_device_copy, task_committed};
+    } copy_abort_fence{copy_stream, copy_device, entry_device, has_device_copy,
+                       task_committed, pending_task, allocations, pinned_storages};
+    #endif
+    // Two-phase detach from `fetcher`:
+    //  1) Detach BEFORE the entry `event_queue.flush()` so an earlier completed
+    //     callback re-entering sync_all()/poll_fetches() cannot discover and
+    //     recursively consume this FetchOp while this frame is paused in flush().
+    //     If that earlier callback throws, `retire_on_exit` is still false so
+    //     this innocent FetchOp is spliced back into `fetcher` for the next sync.
+    //  2) Once the entry flush succeeds and this FetchOp starts its own work,
+    //     `retire_on_exit` flips to true so `~FetcherDetachGuard` splices it
+    //     noexcept into `fetcher_to_free` on both normal and unwind exits,
+    //     preventing a moved-out FetchOp from staying in `fetcher` while
+    //     keeping its output Var alive across re-entrant `fetcher_to_free.clear()`.
+    list<VarPtr> detached_fetcher;
+    if (fetcher_iter != fetcher.end()) {
+        detached_fetcher.splice(detached_fetcher.end(), fetcher, fetcher_iter);
+        fetcher_iter = fetcher.end();
+    }
+    bool retire_on_exit = false;
+    struct FetcherDetachGuard {
+        FetchOp* self;
+        list<VarPtr>& detached;
+        bool& retire;
+        ~FetcherDetachGuard() noexcept {
+            if (detached.empty()) return;
+            if (retire) {
+                fetcher_to_free.splice(fetcher_to_free.begin(), detached);
+            } else {
+                auto it = detached.begin();
+                fetcher.splice(fetcher.end(), detached, it);
+                self->fetcher_iter = it;
+            }
+        }
+    } detach_guard{this, detached_fetcher, retire_on_exit};
+    #ifdef HAS_ACCELERATOR
     event_queue.flush();
     #endif
+    retire_on_exit = true;
+    CHECK(func.callback) << "FetchOp callback was already consumed";
     LOGvvvv << "fetch" << fetch_vars.size() << "vars" << fetch_vars;
     int i = 0;
     for (auto v : fetch_vars) {    
@@ -266,16 +359,41 @@ void FetchOp::run() {
         slot.allocations = std::move(allocations);
         slot.arrays = std::move(arrays);
         slot.pinned_storages = std::move(pinned_storages);
-        fetch_tasks.splice(fetch_tasks.end(), pending_task);
+        auto task_it = pending_task.begin();
+        {
+            std::lock_guard<std::mutex> guard(m);
+            fetch_tasks.splice(fetch_tasks.end(), pending_task);
+        }
         try {
             if (current_device() != copy_device) set_current_device(copy_device);
             backend_ops(copy_stream.device.backend).host_callback(copy_stream, &to_fetch, nullptr);
         } catch (...) {
+            bool copy_synced = false;
             try {
                 if (current_device() != copy_device) set_current_device(copy_device);
                 backend_ops(copy_stream.device.backend).stream_synchronize(copy_stream);
-            } catch (...) {}
-            fetch_tasks.pop_back();
+                copy_synced = true;
+            } catch (const std::exception& sync_err) {
+                LOGe << "Fetch copy stream synchronization failed during host_callback unwind:"
+                     << sync_err.what();
+            } catch (...) {
+                LOGe << "Fetch copy stream synchronization failed during host_callback unwind";
+            }
+            list<FetchResult> aborted_task;
+            {
+                std::lock_guard<std::mutex> guard(m);
+                aborted_task.splice(aborted_task.end(), fetch_tasks, task_it);
+            }
+            if (copy_synced) {
+                // Safe to destroy aborted_task (deleter, pins, staging buffers)
+                // outside `m` because copy_stream has completed all copies.
+                aborted_task.clear();
+            } else {
+                // Stream completion was not established; quarantine staging
+                // allocations and source pins rather than releasing in-flight DMA.
+                std::lock_guard<std::mutex> guard(m);
+                aborted_fetch_tasks.splice(aborted_fetch_tasks.end(), aborted_task);
+            }
             has_device_copy = false;
             throw;
         }
@@ -288,8 +406,6 @@ void FetchOp::run() {
         FetchResult fr{move(func), move(allocations), move(arrays), {}};
         fr.call();
     }
-    fetcher_to_free.emplace_front(move(*fetcher_iter));
-    fetcher.erase(fetcher_iter);
 }
 
 } // jittor

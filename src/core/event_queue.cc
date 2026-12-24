@@ -11,18 +11,32 @@ namespace jittor {
 #ifdef HAS_ACCELERATOR
 EventQueue event_queue;
 
-void EventQueue::Worker::start() {
-    Worker* self = &event_queue.worker;
-    while (1) {
-        Func todo;
+void EventQueue::Worker::loop() {
+    while (true) {
+        Func func = nullptr;
         {
-            std::unique_lock<std::mutex> l(self->mtx);
-            self->cv.wait(l);
-            todo = self->todo;
+            std::unique_lock<std::mutex> l(mtx);
+            cv.wait(l, [this] { return !todos.empty() || stop_requested; });
+            if (!todos.empty()) {
+                func = todos.front();
+                todos.pop_front();
+            } else {
+                break;
+            }
         }
-        if (!todo) break;
-        todo();
+        if (!func) break;
+        func();
     }
+}
+
+void EventQueue::Worker::start() {
+    event_queue.worker.loop();
+}
+
+void EventQueue::Worker::shutdown() {
+    run(nullptr);
+    if (thread.joinable())
+        thread.join();
 }
 
 
@@ -37,25 +51,25 @@ void EventQueue::Worker::start() {
 // the global, so running it after ~Worker is a use-after-destruction, and
 // join() on the already-joined thread throws std::system_error(EINVAL) out of
 // an atexit handler -- std::terminate, from a process that was exiting
-// cleanly. One flag makes every order safe and every call after the first a
-// no-op.
-static bool worker_stopped = false;
+// cleanly. `std::call_once` makes every order and concurrent call safe and
+// every call after the first a no-op.
+static std::once_flag worker_stop_once;
 
 void EventQueue::Worker::stop() {
-    if (worker_stopped) return;
-    worker_stopped = true;
-    if (!event_queue.worker.thread.joinable()) return;
-    event_queue.worker.run(nullptr);
-    event_queue.worker.thread.join();
+    std::call_once(worker_stop_once, [] {
+        event_queue.worker.shutdown();
+    });
 }
 
 EXTERN_LIB void register_cleanup_callback(void (*cb)());
 
-EventQueue::Worker::Worker() : thread(EventQueue::Worker::start) {
+EventQueue::Worker::Worker() : thread(&EventQueue::Worker::loop, this) {
     // Registered through the locked accessor: this runs during static
     // initialisation, where a namespace-scope callback vector may not be
-    // constructed yet.
-    register_cleanup_callback(&EventQueue::Worker::stop);
+    // constructed yet. Only the process-global worker registers process exit
+    // cleanup; local test instances shut down in their own destructor.
+    if (this == &event_queue.worker)
+        register_cleanup_callback(&EventQueue::Worker::stop);
 }
 
 EventQueue::Worker::~Worker() {
@@ -67,7 +81,10 @@ EventQueue::Worker::~Worker() {
     // thread and called std::terminate: "terminate called without an active
     // exception", SIGABRT, and (through the SIGCHLD handler in log.cc) a
     // parent process that saw nothing at all.
-    stop();
+    if (this == &event_queue.worker)
+        stop();
+    else
+        shutdown();
 }
 
 #endif
