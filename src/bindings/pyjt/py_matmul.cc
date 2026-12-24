@@ -758,18 +758,12 @@ PyObject* fast_linear_call(PyObject* state, PyObject* const* args,
                 } else {
                     // Bias linear
                     if (ng && xv->is_contiguous() && wv->is_contiguous() && bv->is_contiguous()) {
-                        if (dt == ns_float16 || dt == ns_bfloat16) {
-                            PyTensorFrontendScope frontend(reinterpret_cast<PyTypeObject*>(ttype));
-                            TensorPlacementScope place(xv->placement);
-                            if (auto out = cuda_inference_row_linear_bias(xv, wv, bv))
-                                return to_py_object<VarHolder*>(new VarHolder(move(out)));
-                        }
-                        if ((dt == ns_float32 || dt == ns_float16)
-                                && rows * cout * cin >= (int64(1) << 18)) {
-                            PyObject* lt_out = compat_fast_detail::build_lt_linear_inference_shared(
-                                x_obj, w_obj, b_obj, lt_header, lt_source);
-                            if (lt_out || PyErr_Occurred()) return lt_out;
-                        }
+                        PyObject* out = compat_fast_detail::build_lt_linear_inference_shared(
+                            x_obj, w_obj, b_obj, lt_header, lt_source);
+                        if (out || PyErr_Occurred()) return out;
+                        // A declined BF16 inference shortcut may have a custom provider.
+                        if (dt == ns_bfloat16)
+                            return PyObject_Vectorcall(fallback, args, static_cast<size_t>(n), kwnames);
                     }
                     // General bias linear (fp32/fp16/bf16, both no_grad & grad, preserving 1-rounding bf16 accumulator!)
                     if ((ng || rows < 1024 || double(rows) * cout * cin < double(int64(1) << 28))
