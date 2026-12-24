@@ -1072,7 +1072,10 @@ DEF_IS(FetchFunc, T) from_py_object(PyObject* obj) {
             PyObjHolder ret(PyObject_Call(obj, arrays.obj, nullptr));
         },
         // deleter
-        [obj]() { Py_DECREF(obj); }
+        [obj]() {
+            auto drop = [obj]() { Py_DECREF(obj); };
+            if (!async_exec_defer_python_release(drop)) drop();
+        }
     );
     return func;
 }
@@ -1098,7 +1101,10 @@ DEF_IS(SimpleFunc, T) from_py_object(PyObject* obj) {
             #endif
         },
         // deleter
-        [obj]() { Py_DECREF(obj); }
+        [obj]() {
+            auto drop = [obj]() { Py_DECREF(obj); };
+            if (!async_exec_defer_python_release(drop)) drop();
+        }
     );
     return func;
 }
@@ -1269,7 +1275,10 @@ DEF_IS(NumpyFunc, T) from_py_object(PyObject* obj) {
             PyObjHolder ret2(PyObject_Call(obj, args.obj, nullptr));
         },
         // deleter
-        [obj]() { Py_DECREF(obj); },
+        [obj]() {
+            auto drop = [obj]() { Py_DECREF(obj); };
+            if (!async_exec_defer_python_release(drop)) drop();
+        },
         // inc_ref
         [obj]() { Py_INCREF(obj); }
     );
