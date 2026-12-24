@@ -22,7 +22,11 @@ EXTERN_LIB unordered_map<int64, Node*> lived_nodes_id;
 // Atomic: Node ids are handed out from the compile workers as well, and two
 // workers that read the same value hand out the same id.
 EXTERN_LIB std::atomic<int64> total_node;
-EXTERN_LIB int free_buffer_depth;
+// Per-thread nesting depth and deferred-delete buffer: each thread drains only
+// the nodes it queued, so an async worker holding SetupFreeBuffer across
+// GraphLockSuspend never races on depth or destroys main-thread nodes off-thread.
+EXTERN_LIB int& free_buffer_depth();
+EXTERN_LIB bool free_buffer_empty();
 // A function, not an object: it must outlive the static destructors that append
 // to it. See the definition in node.cc.
 EXTERN_LIB vector<Node*>& free_buffer();
@@ -731,20 +735,23 @@ struct SetupFreeBuffer {
 
 bool outside;
 inline SetupFreeBuffer() {
-    outside = free_buffer_depth++ == 0;
+    outside = (free_buffer_depth()++ == 0);
 }
 
 inline ~SetupFreeBuffer() {
-    if (outside) {
+    if (outside && !free_buffer_empty()) {
         // Held across the delete round: another thread must not be walking a
-        // node that this round is destroying, nor appending to the buffer
-        // while it is being drained.
+        // node that this round is destroying. Because `free_buffer()` and
+        // `free_buffer_depth()` are thread-local, nested Node::free() calls
+        // triggered by destructors append to this thread's buffer while
+        // `free_buffer_depth() > 0`.
         std::lock_guard<GraphMutationMutex> guard(graph_mutation_mutex());
-        for (int i=0; i<free_buffer().size(); i++)
-            delete free_buffer()[i];
-        free_buffer().clear();
+        auto& buf = free_buffer();
+        for (size_t i = 0; i < buf.size(); ++i)
+            delete buf[i];
+        buf.clear();
     }
-    free_buffer_depth--;
+    --free_buffer_depth();
 }
 
 };

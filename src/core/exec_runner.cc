@@ -1561,10 +1561,21 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
             }
         }
         // Every input a segment took over has been released by now.
-        if (PREDICT_BRANCH_NOT_TAKEN(reuse_dying_inputs == 2)) {
-            if (on_worker && reused_inputs.size()) deferred.apply_now();
-            for (Var* v : reused_inputs)
-                ASSERT(!v->mem_ptr) << "an output took over" << v << "whose memory stayed";
+        if (PREDICT_BRANCH_NOT_TAKEN(reuse_dying_inputs == 2) && !reused_inputs.empty()) {
+            if (on_worker) {
+                // Keep graph_mutation_mutex() held across deferred.apply() and
+                // the diagnostic assertion: nodes freed by `deferred.apply()`
+                // remain alive in this worker's thread-local free buffer, while
+                // holding the lock prevents another thread from freeing and
+                // deleting a reused input before `v->mem_ptr` is inspected.
+                std::lock_guard<GraphMutationMutex> graph(graph_mutation_mutex());
+                deferred.apply();
+                for (Var* v : reused_inputs)
+                    ASSERT(!v->mem_ptr) << "an output took over" << v << "whose memory stayed";
+            } else {
+                for (Var* v : reused_inputs)
+                    ASSERT(!v->mem_ptr) << "an output took over" << v << "whose memory stayed";
+            }
         }
         reused_inputs.clear();
         // One trace record per launched operator; see step_trace.h.

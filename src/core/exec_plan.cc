@@ -1341,6 +1341,19 @@ static inline vector<T>& refill(vector<T>& v, size_t n, const T& x) {
 }
 
 void mark_failed_batch(const ExecPlan& plan) {
+    if (plan.batch_hold) {
+        // Only inspect Vars still pinned by `batch_hold`. Slots cleared by
+        // `release_after` belong to completed segments and, with thread-local
+        // `free_buffer()`, may already have been destroyed once their last
+        // external holder dropped on another thread.
+        const size_t n = std::min(plan.all_vars.size(), plan.batch_hold->size());
+        for (size_t i = 0; i < n; ++i) {
+            Var* v = (*plan.batch_hold)[i];
+            if (v && !v->is_finished())
+                v->set_flag(VarFlags::_execution_failed);
+        }
+        return;
+    }
     for (Var* v : plan.all_vars)
         if (!v->is_finished()) v->set_flag(VarFlags::_execution_failed);
 }
