@@ -43,6 +43,39 @@ def test_batched_matmul_calls_selected_library_and_filters_dtype(monkeypatch, us
         assert lookups == []
 
 
+def test_batched_matmul_probes_cblas_only_for_views_or_broadcast_batches(monkeypatch):
+    import jittor as jt
+    from jittor.nn.functional import matrix
+
+    lookups = []
+    mkl = SimpleNamespace(mkl_batched_matmul=object())
+
+    def library(name, *, load=False):
+        lookups.append((name, load))
+        return {"mkl": mkl, "blas": blas}[name]
+
+    monkeypatch.setattr(matrix, "get_library_ops", library)
+    with jt.flag_scope(use_cuda=0, amp_reg=0):
+        dense = jt.ones((2, 3, 4))
+        rhs = jt.ones((2, 4, 5))
+        # transpose() may materialize a dense result. Build the actual view
+        # whose strides the batched library selector must inspect.
+        storage = jt.array(np.arange(24, dtype=np.float32).reshape(2, 4, 3)).sync()
+        transposed = storage._strided_view((2, 3, 4), (12, 1, 3), 0).sync()
+        assert tuple(transposed._storage_strides()) == (12, 1, 3)
+        np.testing.assert_array_equal(transposed.numpy(), storage.numpy().transpose(0, 2, 1))
+        singleton = jt.ones((1, 3, 4))
+        assert not transposed._storage_is_contiguous()
+        for blas in (None, object()):
+            lookups.clear()
+            assert matrix._supports_mkl_batched(dense, rhs)
+            assert lookups == [("mkl", True)]
+            for lhs in (transposed, singleton):
+                lookups.clear()
+                assert matrix._supports_mkl_batched(lhs, rhs) is (blas is None)
+                assert lookups == [("mkl", True), ("blas", True)]
+
+
 @pytest.mark.parametrize("use_cuda", [0, 1])
 def test_conv2d_priority_and_explicit_depthwise_disable(monkeypatch, use_cuda):
     import jittor as jt
@@ -115,3 +148,57 @@ def test_rnn_internal_factories_follow_input_device(provide_hidden):
                                        rtol=1e-5, atol=1e-6)
             np.testing.assert_allclose(actual_hidden.numpy(), expected_hidden,
                                        rtol=1e-5, atol=1e-6)
+
+
+def test_bmm_transpose_normalizes_mixed_autocast_before_kernel_selection(monkeypatch):
+    import jittor as jt
+    from jittor._core.dtypes import dtype_name
+    from jittor._runtime import amp_context
+    from jittor.nn.functional import matrix
+
+    seen = []
+    sentinel = object()
+
+    def strict_relay(a, b, trans_a, trans_b):
+        # Mirrors MappedMatmulOp (mapped_matmul_op.cc:34): same dtype required.
+        assert a.dtype == b.dtype, f"mixed dtypes reached relay: {a.dtype} vs {b.dtype}"
+        seen.append((dtype_name(a.dtype), dtype_name(b.dtype), trans_a, trans_b))
+        return sentinel
+
+    def fake_select(op, a, b, trans_a, trans_b):
+        if op == "batched_matmul":
+            return strict_relay
+        return None
+
+    monkeypatch.setattr(matrix, "select_kernel", fake_select)
+    a_f32 = jt.ones((2, 3, 4), dtype="float32")
+    b_bf16 = jt.ones((2, 5, 4), dtype="bfloat16")
+
+    # Under active Torch BF16 autocast, bmm_transpose must cast mixed inputs
+    # before invoking the selected batched_matmul relay, without mutating inputs.
+    amp_context.set_torch_autocast_active(True, devices={"cpu", "cuda", "npu"})
+    try:
+        with jt.flag_scope(use_cuda=0, amp_reg=jt.amp_flags.prefer_bfloat16):
+            out = matrix.bmm_transpose(a_f32, b_bf16)
+    finally:
+        amp_context.set_torch_autocast_active(False)
+
+    assert out is sentinel
+    assert seen == [("bfloat16", "bfloat16", 0, 1)]
+    assert dtype_name(a_f32.dtype) == "float32"
+    assert dtype_name(b_bf16.dtype) == "bfloat16"
+
+    # Matched-dtype hot path must bypass autocast normalization completely.
+    called_autocast = []
+    monkeypatch.setattr(
+        amp_context,
+        "torch_autocast_active_for",
+        lambda var: called_autocast.append(var) or True,
+    )
+    seen.clear()
+    b_f32 = jt.ones((2, 5, 4), dtype="float32")
+    with jt.flag_scope(use_cuda=0, amp_reg=jt.amp_flags.prefer_bfloat16):
+        out_same = matrix.bmm_transpose(a_f32, b_f32)
+    assert out_same is sentinel
+    assert seen == [("float32", "float32", 0, 1)]
+    assert called_autocast == []
