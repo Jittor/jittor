@@ -185,18 +185,27 @@ void accelerator_peer(int from, int to) {
     if ((int)enabled.size() < count * count) enabled.resize(count * count, 0);
     auto& done = enabled[from * count + to];
     if (done) return;
-    done = 1;
     int can = 0;
-    if (cudaDeviceCanAccessPeer(&can, to, from) != cudaSuccess || !can) {
+    auto can_err = cudaDeviceCanAccessPeer(&can, to, from);
+    if (can_err != cudaSuccess) {
+        LOGw << "cudaDeviceCanAccessPeer(" >> to << "," >> from >> ") failed:"
+            << cudaGetErrorString(can_err);
         cudaGetLastError();
+        return;
+    }
+    if (!can) {
+        done = 1;
         return;
     }
     int previous = accelerator_current();
     checkCudaErrors(cudaSetDevice(to));
     auto error = cudaDeviceEnablePeerAccess(from, 0);
-    if (error != cudaSuccess && error != cudaErrorPeerAccessAlreadyEnabled)
+    if (error == cudaSuccess || error == cudaErrorPeerAccessAlreadyEnabled) {
+        done = 1;
+    } else {
         LOGw << "cudaDeviceEnablePeerAccess(" >> from << "->" >> to >> ") failed:"
             << cudaGetErrorString(error);
+    }
     cudaGetLastError();
     checkCudaErrors(cudaSetDevice(previous));
 }
@@ -705,6 +714,9 @@ void copy(void* dst, Device target, const void* src, Device source, size_t size,
             if (source.index != device) accelerator_peer(source.index, device);
             auto stream = backend_stream(target, BackendStreamKind::Copy);
             backend_side_stream_wait_default(BackendStreamKind::Copy, device, source.index);
+            // Order the copy after prior destination compute work (e.g. an
+            // earlier write to `dst` or same-stream SFRL block reuse).
+            backend_side_stream_wait_default(BackendStreamKind::Copy, device, device);
             copy_async(dst, target, src, source, size, stream);
             backend_default_stream_wait_side(BackendStreamKind::Copy, device, device);
             if (source.index != device)
@@ -796,14 +808,68 @@ void copy(void* dst, Device target, const void* src, Device source, size_t size,
             checkCudaErrors(cudaStreamSynchronize(active_stream));
         } else if (target.backend != BackendId::Cpu && source.backend != BackendId::Cpu) {
             auto active_stream = reinterpret_cast<cudaStream_t>(compute_stream(device));
-            checkCudaErrors(cudaMemcpyAsync(dst, src, size,
-                                            copy_kind(target, source),
-                                            active_stream));
-            if (!capturing() && target.index != source.index) {
+            if (target.index != source.index) {
+                auto reject_peer_capture = [&](const char* side) {
+                    // Never return normally without performing the copy:
+                    // storage-migration callers commit/detach old storage on
+                    // normal return and rely on exceptions for rollback.
+                    if (graph_capture_active()) {
+                        graph_capture_refuse(
+                            "unordered cross-device CUDA copy cannot be captured into a CUDA graph",
+                            false);
+                    }
+                    USER_CHECK(false)
+                        << "Unordered cross-device CUDA copy is unsupported while "
+                        << side << " stream is capturing a CUDA graph";
+                };
+                if (graph_capture_active()) {
+                    reject_peer_capture("framework graph");
+                }
+                cudaStreamCaptureStatus dst_cap_status = cudaStreamCaptureStatusNone;
+                checkCudaErrors(cudaStreamIsCapturing(active_stream, &dst_cap_status));
+                if (dst_cap_status != cudaStreamCaptureStatusNone || capturing()) {
+                    reject_peer_capture("destination");
+                }
+                struct ScopedPeerEvent {
+                    int dev = -1;
+                    cudaEvent_t ev = nullptr;
+                    ~ScopedPeerEvent() {
+                        if (!ev) return;
+                        PrimaryCtxCleanupScope ctx_scope(dev);
+                        if (ctx_scope.active) peekCudaErrorsAlways(cudaEventDestroy(ev));
+                    }
+                } src_done;
+                // Establish source compute -> target compute ordering before
+                // copying so unordered peer transfers (e.g. migration/swap)
+                // never read unfinished source writes. Check source stream
+                // capture state before recording so a capturing source stream
+                // cannot pull `active_stream` into capture before sync.
+                src_done.dev = source.index;
+                on_device_void(source.index, [&] {
+                    checkCudaErrors(ensure_cuda_device(source.index));
+                    auto src_stream = reinterpret_cast<cudaStream_t>(compute_stream(source.index));
+                    cudaStreamCaptureStatus src_cap_status = cudaStreamCaptureStatusNone;
+                    checkCudaErrors(cudaStreamIsCapturing(src_stream, &src_cap_status));
+                    if (src_cap_status != cudaStreamCaptureStatusNone) {
+                        reject_peer_capture("source");
+                    }
+                    checkCudaErrors(cudaEventCreateWithFlags(&src_done.ev, cudaEventDisableTiming));
+                    checkCudaErrors(cudaEventRecord(src_done.ev, src_stream));
+                });
+                checkCudaErrors(ensure_cuda_device(device));
+                accelerator_peer(source.index, device);
+                checkCudaErrors(cudaStreamWaitEvent(active_stream, src_done.ev, 0));
+                checkCudaErrors(cudaMemcpyAsync(dst, src, size,
+                                                copy_kind(target, source),
+                                                active_stream));
                 LaunchErrorScope error_scope(
                     target, true, reinterpret_cast<uintptr_t>(active_stream));
                 checkCudaErrors(cudaStreamSynchronize(active_stream));
+                return;
             }
+            checkCudaErrors(cudaMemcpyAsync(dst, src, size,
+                                            copy_kind(target, source),
+                                            active_stream));
         } else if (capturing()) {
             // A blocking copy is impossible while the stream is being
             // recorded -- `cudaMemcpy` reports cudaErrorStreamCaptureImplicit
