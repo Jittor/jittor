@@ -1,17 +1,25 @@
 """Native dtype names at Python, NumPy and code-generation boundaries."""
 import sys
+from types import BuiltinFunctionType, MemberDescriptorType
 from typing import Tuple
 
 _python_dtype_types: Tuple[type, ...] = ()
+_FAST_FRONTEND_DTYPE_TYPE = None
 
 
 def register_dtype_type(dtype_type):
     """Register the same explicit frontend type at both argument boundaries."""
-    global _python_dtype_types
+    global _python_dtype_types, _FAST_FRONTEND_DTYPE_TYPE
     import jittor_core
     jittor_core._register_python_dtype_type(dtype_type)
     if dtype_type not in _python_dtype_types:
         _python_dtype_types += (dtype_type,)
+    # A custom setter alone doesn't prove immutability. Always read the slot
+    # anew and cache only strings, even for a singleton frontend.
+    if (isinstance(vars(dtype_type).get("name"), MemberDescriptorType)
+            and dtype_type.__setattr__ is not object.__setattr__
+            and dtype_type.__getattribute__ is object.__getattribute__):
+        _FAST_FRONTEND_DTYPE_TYPE = dtype_type
 
 
 def is_dtype(value):
@@ -33,60 +41,62 @@ _CANONICAL_ALIASES = {
 }
 
 
-#: Canonical name by the spelling that was read off the value. Both steps that
-#: follow the read -- the ``torch.`` prefix and the alias table -- are a pure
-#: function of that one string, and this runs a few hundred times per training
-#: step. Bounded, because a caller can reach the ``str(value)`` arm with an
-#: arbitrary object whose text is not a dtype name at all.
-_CANONICAL_NAMES = {}
+# Keep the common spellings available even if arbitrary metadata fills the
+# bounded cache before the first tensor is constructed.
+_CANONICAL_NAMES = {name: name for name in (
+    "bool", "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32",
+    "uint64", "float16", "bfloat16", "float32", "float64", "complex64", "complex128",
+)}
+_CANONICAL_NAMES.update(_CANONICAL_ALIASES)
+_CANONICAL_NAMES.update({"torch." + k: v for k, v in _CANONICAL_NAMES.items()})
 _CANONICAL_NAMES_LIMIT = 256
 
-
-#: `jittor_core.NanoString`, learned from the first one seen here. A native
-#: dtype has neither attribute the general arm probes for, so it paid two
-#: failed lookups before its `str`; indexing asks this of every index Var.
+# jittor_core may still be loading when this module is imported.
 _NATIVE_DTYPE_TYPE = None
-_SINGLETON_DTYPE_CACHE = {}
-_SINGLETON_DTYPE_CACHE_LIMIT = 128
 
 
 def dtype_name(value):
     """Return a canonical name for metadata; this does not enable computation."""
     global _NATIVE_DTYPE_TYPE
-    cls = value.__class__
+    cls = type(value)
     if cls is str:
-        # The overwhelmingly common non-native spelling, and the one the two
-        # attribute probes below can never answer for.
-        canonical = _CANONICAL_NAMES.get(value)
-        if canonical is not None:
-            return canonical
         name = value
+    elif cls is _FAST_FRONTEND_DTYPE_TYPE:
+        try:
+            name = value.name
+        except AttributeError:
+            name = None
+        if not isinstance(name, str):
+            name = _fallback_name(value)
+    elif cls is _NATIVE_DTYPE_TYPE:
+        # NanoString.__repr__ reads the canonical C++ name table directly.
+        return repr(value)
+    elif cls is BuiltinFunctionType:
+        # Native cast functions such as jt.float32.
+        name = value.__name__
     elif value is None:
         return None
-    elif cls is _NATIVE_DTYPE_TYPE:
-        name = str(value)
     else:
-        cached = _SINGLETON_DTYPE_CACHE.get(id(value))
-        if cached is not None and cached[0] is value:
-            return cached[1]
+        if _NATIVE_DTYPE_TYPE is None:
+            _NATIVE_DTYPE_TYPE = getattr(sys.modules.get("jittor_core"), "NanoString", None)
+            if cls is _NATIVE_DTYPE_TYPE:
+                return repr(value)
         name = getattr(value, "name", None)
         if not isinstance(name, str):
-            name = getattr(value, "__name__", None)
-            if not isinstance(name, str):
-                name = str(value)
-                if cls.__name__ == "NanoString" and cls.__module__ == "jittor_core":
-                    _NATIVE_DTYPE_TYPE = cls
-    canonical = _CANONICAL_NAMES.get(name)
-    if canonical is None:
+            name = _fallback_name(value)
+    try:
+        return _CANONICAL_NAMES[name]
+    except KeyError:
         canonical = name[6:] if name.startswith("torch.") else name
         canonical = _CANONICAL_ALIASES.get(canonical, canonical)
         if len(_CANONICAL_NAMES) < _CANONICAL_NAMES_LIMIT:
             _CANONICAL_NAMES[name] = canonical
-    if (cls is not str and cls is not _NATIVE_DTYPE_TYPE
-            and (cls.__name__ == "dtype" or isinstance(value, type))
-            and len(_SINGLETON_DTYPE_CACHE) < _SINGLETON_DTYPE_CACHE_LIMIT):
-        _SINGLETON_DTYPE_CACHE[id(value)] = (value, canonical)
-    return canonical
+        return canonical
+
+
+def _fallback_name(value):
+    name = getattr(value, "__name__", None)
+    return name if isinstance(name, str) else str(value)
 
 
 #: The native `Var.dtype` getter, resolved on first use. A frontend may wrap
