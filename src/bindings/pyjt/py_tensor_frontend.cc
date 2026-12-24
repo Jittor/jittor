@@ -357,11 +357,18 @@ PyObject* current_tensor_frontend_type() {
 }
 
 PyObject* fast_wrap_plain_frontend_type(PyObject* self) {
-    PyObject* value = selected_type();
-    if (!value) {
-        value = reinterpret_cast<PyObject*>(Py_TYPE(self));
-        Py_INCREF(value);
+    if (PyObject* selected = selected_type()) return selected;
+    PyObject* value = reinterpret_cast<PyObject*>(Py_TYPE(self));
+    // Fast calls bypass PyTensorFrontendScope. Parameters and buffers inherit
+    // Tensor as their result type, including when a subtype takes this path.
+    if (canonical_tensor_type && value != canonical_tensor_type && Py_TYPE(self) != &PyjtVarHolder.ht_type) {
+        auto matches = [self](PyObject* type) {
+            return type && PyObject_TypeCheck(self, reinterpret_cast<PyTypeObject*>(type));
+        };
+        if (matches(canonical_param_type) || matches(canonical_buffer_type))
+            value = canonical_tensor_type;
     }
+    Py_INCREF(value);
     return value;
 }
 
