@@ -6,7 +6,9 @@ import weakref
 import jittor as jt
 from jittor._core.module import Module
 from jittor._core.var import amp_flags
-from jittor._runtime.graph_replay import _capture_barriers, _empty_like, _dense, _training
+from jittor._runtime.graph_replay import (
+    _capture_barriers, _dense, _element_size, _empty_like, _native_dtype, _training,
+)
 from jittor._runtime.step_capture import _GraphPool, _pool_scope, active
 from jittor.autograd._checkpoint_capture import flatten
 
@@ -136,6 +138,15 @@ class _Site:
         self.plans = {}
 
 
+class _StagingSlot:
+    """Weak cache entry shared by the plans using a non-weakrefable native Var."""
+
+    __slots__ = ("var", "__weakref__")
+
+    def __init__(self, var):
+        self.var = var
+
+
 class _Arena:
     def __init__(self):
         # Recordings share scratch only. Staging lives in the ordinary allocator
@@ -143,14 +154,18 @@ class _Arena:
         self.pool = _GraphPool()
         self.buffers = weakref.WeakValueDictionary()
 
-    def staging(self, role, i, v):
+    def staging(self, role, i, v, slots=None):
         key = (role, i, _meta(v))
-        buf = self.buffers.get(key)
-        if buf is None:
+        slot = self.buffers.get(key)
+        if slot is None:
             with jt.flag_scope(keep_graph=0):
-                buf = self.buffers[key] = _empty_like(v)
-            buf._mark_capture_dynamic()
-        return buf
+                slot = _StagingSlot(_empty_like(v))
+            slot.var._mark_capture_dynamic()
+            self.buffers[key] = slot
+        # Only plans pin cache entries. Standalone callers own the Var directly.
+        if slots is not None:
+            slots.append(slot)
+        return slot.var
 
 
 class _MaskBatch:
@@ -193,6 +208,44 @@ class _MaskBatch:
         jt.sync(masks, False, False)
 
 
+def _physical_staging_base(root, buffers):
+    # Tensor.data has an independent version but shares bytes. Staging is
+    # dense, so the first element of any nonempty alias falls in its range.
+    # Unlike raw_ptr, _mem_ptr_now neither migrates nor marks storage exposed.
+    ptr = root._mem_ptr_now
+    if not ptr:
+        return None
+    for buf in buffers:
+        start = buf._mem_ptr_now
+        if (start and 0 <= ptr - start < buf.numel() * _element_size(buf.dtype)
+                and buf.device_id == root.device_id and buf.location() == root.location()):
+            return buf
+    return None
+
+
+def _typed_staging_base(base, root):
+    """Expose the complete, aligned prefix of a private copy in the view's dtype."""
+    if base.dtype == root.dtype:
+        return base
+    # Complex storage can only be reinterpreted through real component pairs.
+    if str(_native_dtype(base)) in ("complex64", "complex128"):
+        base = jt.nn.view_as_real(base)
+        if base.dtype == root.dtype:
+            return base
+    source_size = _element_size(base.dtype)
+    target_size = _element_size(root.dtype)
+    count, remainder = divmod(base.numel() * source_size, target_size)
+    if remainder:
+        # A wider dtype view may cover only a slice of the staging allocation.
+        prefix = count * target_size // source_size
+        base = base._strided_view((prefix,), (1,), 0)
+    dtype = str(_native_dtype(root))
+    if dtype in ("complex64", "complex128"):
+        real = "float32" if dtype == "complex64" else "float64"
+        return jt.nn.view_as_complex(jt.reinterpret_view(base, (count, 2), real))
+    return jt.reinterpret_view(base, (count,), dtype)
+
+
 class _Plan:
     def __init__(self, values):
         device = jt.current_device()
@@ -200,36 +253,83 @@ class _Plan:
         self.arena = _arenas.get(device)
         if self.arena is None:
             self.arena = _arenas[device] = _Arena()
-        self.inputs = [self.arena.staging("input", i, v) for i, v in enumerate(values)]
+        self._staging_slots = []
+        self.inputs = [self._stage("input", i, v) for i, v in enumerate(values)]
         self.handle = 0
         self.replays = 0
 
+    def _stage(self, role, i, v):
+        return self.arena.staging(role, i, v, self._staging_slots)
+
     def record(self, outputs):
+        if self.handle:
+            raise RuntimeError("checkpoint plan already recorded")
         core = jt.core
         self.indices = [i for i, v in enumerate(outputs) if v is not None]
         roots = [_dense(outputs[i]) for i in self.indices]
         if core.graph_host_work(roots):
             return
-        self.out = [self.arena.staging("out", i, v) for i, v in enumerate(roots)]
+        self.out = [self._stage("out", i, v) for i, v in enumerate(roots)]
         with _pool_scope(self.arena.pool, allocate=True):
             jt.sync(roots, False, False)
             if any(v.is_finished for v in roots) or not core.graph_capture_begin():
                 return
+            completed = False
             try:
                 jt.sync(roots, False, False)
                 for buf, v in zip(self.out, roots):
                     buf._copy_into(v, False)
+                completed = True
             finally:
-                self.handle = core.graph_capture_end()
-            if not self.handle:
+                handle = core.graph_capture_end()
+                if handle and not completed:
+                    core.graph_release(handle)
+            if not handle:
                 return
-            weakref.finalize(self, core.graph_release, self.handle)
+            weakref.finalize(self, core.graph_release, handle)
+            self.handle = handle
             core.graph_bind_leaves(self.handle, roots)
         self.count = len(outputs)
         # Bound kernel arguments and temporary storage for very large modules.
         self.batch = None
         if 1 < len(self.draws) <= 32 and 0 < sum(v.numel() for v, _, _ in self.draws) <= 1 << 24:
             self.batch = _MaskBatch(self.draws)
+
+    def fallback_outputs(self, roots):
+        jt.sync([v for v in roots if v is not None], False, False)
+        # A rejected recording can still return views of shared inputs or
+        # masks. Copy each affected base once so sibling views stay aliases.
+        staging = {v._saved_storage_version()[1]: v for v in self.inputs}
+        staging.update((v._saved_storage_version()[1], v) for v, _, _ in self.draws)
+        copies = {}
+        aliases = {}
+        result = list(roots)
+        for i, root in enumerate(roots):
+            if root is None:
+                continue
+            key = root._saved_storage_version()[1]
+            base = staging.get(key)
+            if base is None:
+                base = _physical_staging_base(root, staging.values())
+                if base is None:
+                    continue
+            if base.id not in copies:
+                copies[base.id] = _empty_like(base)
+                copies[base.id]._copy_into(base, False)
+            private = copies[base.id]
+            offset = root._storage_offset()
+            if key not in staging:
+                if key not in aliases:
+                    aliases[key] = private._storage_data_alias()
+                private = aliases[key]
+                offset = (root._mem_ptr_now - base._mem_ptr_now) // _element_size(root.dtype)
+            private = _typed_staging_base(private, root)
+            view = private._strided_view(root.shape, root._storage_strides(), offset)
+            view.sync(False, False)
+            if root.requires_grad:
+                view.start_grad()
+            result[i] = view
+        return result
 
     def launch(self):
         jt.core.graph_launch(self.handle)
@@ -265,6 +365,9 @@ def run(ctx, grads=None):
         return
     if plan is not None and (sig != plan.sig or jt.core.graph_leaves_moved(plan.handle)):
         site.plans[backward] = None
+        if not backward:
+            # Backward replay requires a live forward recording.
+            site.plans[True] = None
         return
     if plan is None:
         jt.sync(values, False, False)
@@ -289,7 +392,7 @@ def run(ctx, grads=None):
         def draw(shape, prob):
             with jt.flag_scope(keep_graph=0):
                 v = ops.random(shape, "float32", "uniform", None) > prob
-                buf = plan.arena.staging("draw", len(plan.draws), v)
+                buf = plan._stage("draw", len(plan.draws), v)
                 with jt.no_grad():
                     buf._copy_into(v)
             plan.draws.append((buf, tuple(shape), prob))
@@ -324,5 +427,4 @@ def run(ctx, grads=None):
         site.plans[backward] = plan if plan.handle else None
         if plan.handle:
             return plan.launch()
-        jt.sync([v for v in roots if v is not None], False, False)
-        return roots
+        return plan.fallback_outputs(roots)
