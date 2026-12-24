@@ -125,17 +125,39 @@ VarPtr FastCosineSimOp::grad(Var* out_v, Var* dout, Var* v, int v_index) {
     VarPtr na = make_unary(wa_c.ptr, ns_sqrt);
     VarPtr nb = make_unary(wb_c.ptr, ns_sqrt);
     VarPtr denom = make_binary(na.ptr, nb.ptr, ns_multiply);
-    VarPtr denom_b = make_broadcast(denom.ptr, x1->shape, NanoVector());
 
-    // d/da (w12 / (na * nb)) = b / (na * nb) - (wa > eps^2 ? (w12 / (wa * na * nb)) * a : 0)
-    VarPtr term1 = make_binary(b, denom_b.ptr, ns_divide);
-    VarPtr wa_denom = make_binary(wa_c.ptr, denom.ptr, ns_multiply);
-    VarPtr coeff_raw = make_binary(w12.ptr, wa_denom.ptr, ns_divide);
+    // d/da (w12 / (na * nb)) = (b - (wa > eps^2 ? (w12 / wa_c) * a : 0)) / (na * nb)
+    // Split denom across pre/post factors: for denom >= 1, compute the
+    // orthogonal projection before dividing by na * nb (preventing FP32
+    // overflow in wa_c * na * nb ~ |a|^3 * |b|, premature dout / na overflow,
+    // and intermediate sim underflow); for denom < 1, pre-scale b by denom and
+    // route pre into either a (wa_c < 1, avoiding proj * a underflow) or
+    // wa_c * pre (wa_c >= 1, avoiding w12 / wa_c underflow without risking
+    // overflow since pre < 1). Exact a == b cancellation holds in all branches.
     VarPtr z = make_number(0.0f, wa.ptr);
-    VarPtr coeff = make_ternary(make_binary(wa.ptr, eps2.ptr, ns_greater).ptr, coeff_raw.ptr, z.ptr);
-    VarPtr coeff_b = make_broadcast(coeff.ptr, x1->shape, NanoVector());
-    VarPtr term2 = make_binary(coeff_b.ptr, a, ns_multiply);
-    VarPtr da = make_binary(g_b.ptr, make_binary(term1.ptr, term2.ptr, ns_subtract).ptr, ns_multiply);
+    VarPtr one = make_number(1.0f, denom.ptr);
+    VarPtr small_denom = make_binary(denom.ptr, one.ptr, ns_less);
+    VarPtr pre = make_ternary(small_denom.ptr, denom.ptr, one.ptr);
+    VarPtr post = make_ternary(small_denom.ptr, one.ptr, denom.ptr);
+    VarPtr large_wa = make_binary(wa_c.ptr, one.ptr, ns_greater_equal);
+    VarPtr a_pre = make_ternary(large_wa.ptr, one.ptr, pre.ptr);
+    VarPtr proj_pre = make_ternary(large_wa.ptr, pre.ptr, one.ptr);
+    VarPtr pre_b = make_broadcast(pre.ptr, x1->shape, NanoVector());
+    VarPtr a_pre_b = make_broadcast(a_pre.ptr, x1->shape, NanoVector());
+    VarPtr post_b = make_broadcast(post.ptr, x1->shape, NanoVector());
+    VarPtr a_scaled = make_binary(a, a_pre_b.ptr, ns_divide);
+    VarPtr b_scaled = make_binary(b, pre_b.ptr, ns_divide);
+    VarPtr proj_raw = make_binary(
+        w12.ptr, make_binary(wa_c.ptr, proj_pre.ptr, ns_multiply).ptr, ns_divide);
+    VarPtr proj = make_ternary(
+        make_binary(wa.ptr, eps2.ptr, ns_greater).ptr, proj_raw.ptr, z.ptr);
+    VarPtr proj_b = make_broadcast(proj.ptr, x1->shape, NanoVector());
+    VarPtr dir = make_binary(
+        b_scaled.ptr,
+        make_binary(proj_b.ptr, a_scaled.ptr, ns_multiply).ptr,
+        ns_subtract);
+    VarPtr da = make_binary(
+        g_b.ptr, make_binary(dir.ptr, post_b.ptr, ns_divide).ptr, ns_multiply);
     return widen ? make_unary(da.ptr, x1->dtype()) : da;
 }
 
