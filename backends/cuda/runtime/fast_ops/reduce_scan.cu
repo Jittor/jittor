@@ -6,84 +6,276 @@
 // Precompiled CUDA multi-dtype reduction, scan, cumminmax, norm,
 // normalize, cosine_similarity, and count_nonzero kernels.
 #include "common.cuh"
+#include <type_traits>
 
 namespace jittor {
 using namespace fast_ops_detail;
 namespace {
 
-// ---- 16-bit Var / Std ----
+// ---- Last-dimension normalize and 16-bit var / std ----
+// A contiguous vector per lane changes the FP32 summation order. Stage the
+// packs in shared memory so lane t still accumulates t, t+Threads, etc.
+// Normalize keeps the original packs for stores; variance caches the striped
+// FP32 values for its second (centered) reduction.
 template <int DTYPE>
-__global__ void k_var_std_warp_t(
+struct RowPack {
+    using Bits = typename std::conditional<DTYPE == 0, float4, uint4>::type;
+    static constexpr int size = DTYPE == 0 ? 4 : 8;
+
+    __device__ static __forceinline__ Bits scale(Bits v, float inv) {
+        if constexpr (DTYPE == 0) {
+            return make_float4(v.x * inv, v.y * inv, v.z * inv, v.w * inv);
+        } else {
+            return make_uint4(scale_pair(v.x, inv), scale_pair(v.y, inv),
+                              scale_pair(v.z, inv), scale_pair(v.w, inv));
+        }
+    }
+
+    __device__ static __forceinline__ uint32_t scale_pair(uint32_t pair, float inv) {
+        float x, y;
+        unpack_pair_16f<DTYPE == 2>(pair, x, y);
+        return pack_pair_16f<DTYPE == 2>(x * inv, y * inv);
+    }
+};
+
+template <int Threads>
+__device__ __forceinline__ void row_sync() {
+    if constexpr (Threads == 32) __syncwarp();
+    else __syncthreads();
+}
+
+template <int Threads>
+__device__ __forceinline__ float row_sum(float x, float* partials) {
+    x = warp_allsum_f32(x);
+    if constexpr (Threads == 256) {
+        const int lane = threadIdx.x & 31;
+        if (lane == 0) partials[threadIdx.x >> 5] = x;
+        __syncthreads();
+        // Broadcast the same reduction to every warp without another barrier.
+        x = partials[lane & 7];
+        #pragma unroll
+        for (int d = 4; d; d >>= 1) x += __shfl_xor_sync(0xffffffffu, x, d);
+    }
+    return x;
+}
+
+template <int Threads, int Items>
+__host__ __device__ constexpr int row_groups() {
+    // Limit register and shared-memory use for the longer warp rows.
+    return Threads == 32 ? (Items <= 8 ? 8 : 4) : 1;
+}
+
+// Cached kernels cover the whole row in one tile. Streaming kernels reuse
+// a bounded tile and issue a second set of loads for arbitrarily wide rows.
+template <int DTYPE, bool Var, int Threads, int Items, bool Vector, bool Cached, bool Full = false>
+__global__ void k_row_reduce(
     const void* __restrict__ xp, void* __restrict__ out,
-    int64_t rows, int64_t width, float correction, int take_sqrt
+    int64_t rows, int64_t width, float param, int take_sqrt
 ) {
-    const int wid = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const int wpb = blockDim.x >> 5;
-    const int64_t total_w = static_cast<int64_t>(gridDim.x) * wpb;
-    for (int64_t row = static_cast<int64_t>(blockIdx.x) * wpb + wid; row < rows; row += total_w) {
+    using Pack = RowPack<DTYPE>;
+    using Bits = typename Pack::Bits;
+    constexpr int tile = Threads * Items;
+    constexpr int packs = Vector ? Items / Pack::size : 1;
+    constexpr int groups = row_groups<Threads, Items>();
+    static_assert(!Vector || Items % Pack::size == 0);
+    static_assert(!Full || Vector);
+    static_assert(!Var || Cached);
+    __shared__ Bits staging[Vector ? groups * Threads * packs : 1];
+    __shared__ float partials[2][8];
+    const int t = threadIdx.x % Threads;
+    const int group = threadIdx.x / Threads;
+    Bits* stage = staging + (Vector ? group * Threads * packs : 0);
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * groups;
+    for (int64_t row = blockIdx.x * groups + group; row < rows; row += stride) {
         const int64_t base = row * width;
-        float sum = 0.0f;
-        for (int64_t c = lane; c < width; c += 32) sum += load_elem_f32<DTYPE>(xp, base + c);
-        sum = warp_allsum_f32(sum);
-        float mean = sum / static_cast<float>(width);
-        float sq = 0.0f;
-        for (int64_t c = lane; c < width; c += 32) {
-            float d = load_elem_f32<DTYPE>(xp, base + c) - mean;
-            sq += d * d;
+        Bits raw[Cached && Vector && !Var ? packs : 1];
+        float values[Items];
+        // Stream complete tiles one ahead. Fetch the first tile
+        // of the second pass while reducing the last tile of the first.
+        constexpr bool prefetch = Full && !Cached;
+        Bits ahead[packs];
+        if constexpr (prefetch) {
+            #pragma unroll
+            for (int i = 0; i < packs; ++i)
+                ahead[i] = static_cast<const Bits*>(xp)[base / Pack::size + t + i * Threads];
         }
-        sq = warp_allsum_f32(sq);
-        if (lane == 0) {
-            float denom = static_cast<float>(width) - correction;
-            float res = denom > 0.0f ? (sq / denom) : 0.0f;
-            if (res < 0.0f) res = 0.0f;
-            store_elem_f32<DTYPE>(out, row, take_sqrt ? ::sqrtf(res) : res);
+        float mean = 0.0f, inv = 0.0f;
+        #pragma unroll
+        for (int pass = 0; pass < 2; ++pass) {
+            float sum = 0.0f;
+            for (int64_t start = 0; start < width; start += tile) {
+                const int64_t left = width - start;
+                const int64_t offset = base + start;
+                if constexpr (Vector) {
+                    #pragma unroll
+                    for (int i = 0; i < packs; ++i) {
+                        const int p = t + i * Threads;
+                        Bits v{};
+                        if (pass == 0 || !Cached) {
+                            if constexpr (prefetch) {
+                                v = ahead[i];
+                                if (left > tile || pass == 0) {
+                                    const int64_t next = left > tile ? offset + tile : base;
+                                    ahead[i] = static_cast<const Bits*>(xp)[next / Pack::size + p];
+                                }
+                            } else if (Full || p * Pack::size < left) {
+                                v = static_cast<const Bits*>(xp)[offset / Pack::size + p];
+                            }
+                            if constexpr (Cached && !Var) raw[i] = v;
+                            if (pass == 0) stage[p] = v;
+                        }
+                        if (!Var && pass == 1 && (Full || p * Pack::size < left)) {
+                            if constexpr (Cached) v = raw[i];
+                            static_cast<Bits*>(out)[offset / Pack::size + p] = Pack::scale(v, inv);
+                        }
+                    }
+                    if (pass == 0) row_sync<Threads>();
+                }
+                if (pass == 0 || Var || !Vector) {
+                    #pragma unroll
+                    for (int i = 0; i < Items; ++i) {
+                        const int c = t + i * Threads;
+                        if (Full || c < left) {
+                            float v;
+                            if (Cached && pass == 1) {
+                                v = values[i];
+                            } else {
+                                if constexpr (Vector) v = load_elem_f32<DTYPE>(stage, c);
+                                else v = load_elem_f32<DTYPE>(xp, offset + c);
+                                if constexpr (Cached && (Var || !Vector)) values[i] = v;
+                            }
+                            if (pass == 0) sum += Var ? v : v * v;
+                            else if (Var) {
+                                const float d = v - mean;
+                                sum += d * d;
+                            } else {
+                                store_elem_f32<DTYPE>(out, offset + c, v * inv);
+                            }
+                        }
+                    }
+                }
+                if constexpr (Cached) break;
+                if (Vector && pass == 0) row_sync<Threads>();
+            }
+            if (pass == 0) {
+                sum = row_sum<Threads>(sum, partials[0]);
+                if constexpr (Var) {
+                    mean = sum / static_cast<float>(width);
+                } else {
+                    float denom = ::sqrtf(sum);
+                    if (denom < param) denom = param;  // Preserve NaN.
+                    inv = 1.0f / denom;
+                }
+            } else if (Var) {
+                sum = row_sum<Threads>(sum, partials[1]);
+                if (t == 0) {
+                    const float denom = static_cast<float>(width) - param;
+                    float res = denom > 0.0f ? sum / denom : 0.0f;
+                    if (res < 0.0f) res = 0.0f;
+                    store_elem_f32<DTYPE>(out, row, take_sqrt ? ::sqrtf(res) : res);
+                }
+            }
         }
+        if (row + stride < rows) row_sync<Threads>();
     }
 }
 
-template <int DTYPE>
+template <int DTYPE, bool Var, int Threads, int Items, bool Cached = true>
+static void launch_row_reduce(const void* x, void* out, int64_t rows, int64_t width,
+                              float param, int take_sqrt) {
+    constexpr int groups = row_groups<Threads, Items>();
+    const int blocks = static_cast<int>(std::min<int64_t>((rows + groups - 1) / groups, 65535));
+    if constexpr (Items % RowPack<DTYPE>::size == 0) {
+        if (width % RowPack<DTYPE>::size == 0 && is_aligned16(x) && (Var || is_aligned16(out))) {
+            if constexpr ((Threads == 32 && Items == 8) || (Threads == 256 && Items >= 24) || !Cached) {
+                if (width % (Threads * Items) == 0) {
+                    k_row_reduce<DTYPE, Var, Threads, Items, true, Cached, true>
+                        <<<blocks, Threads * groups, 0, fast_ops_stream()>>>(x, out, rows, width, param, take_sqrt);
+                    return;
+                }
+            }
+            k_row_reduce<DTYPE, Var, Threads, Items, true, Cached>
+                <<<blocks, Threads * groups, 0, fast_ops_stream()>>>(x, out, rows, width, param, take_sqrt);
+            return;
+        }
+    }
+    k_row_reduce<DTYPE, Var, Threads, Items, false, Cached>
+        <<<blocks, Threads * groups, 0, fast_ops_stream()>>>(x, out, rows, width, param, take_sqrt);
+}
+
+// Streaming variance needs the original striped order for both passes.
+// Coalesced scalar loads avoid a shared-memory transpose and tile barriers.
+// Unroll independent loads while keeping a single ordered FP32 accumulator.
+template <int DTYPE, bool Center, int N>
+__device__ __forceinline__ float var_pass(const void* xp, int64_t base, int64_t width, float mean) {
+    float sum = 0.0f;
+    for (int64_t c = threadIdx.x; c < width; c += N * 256) {
+        #pragma unroll
+        for (int i = 0; i < N; ++i) {
+            float v = load_elem_f32<DTYPE>(xp, base + c + i * 256);
+            if constexpr (Center) v -= mean;
+            sum += Center ? v * v : v;
+        }
+    }
+    return sum;
+}
+
+template <int DTYPE, int N>
 __global__ void k_var_std_block_t(
     const void* __restrict__ xp, void* __restrict__ out,
     int64_t rows, int64_t width, float correction, int take_sqrt
 ) {
-    __shared__ float s[8];
-    const int tid = threadIdx.x;
-    const int lane = tid & 31;
-    const int wid = tid >> 5;
+    __shared__ float partials[2][8];
     for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
         const int64_t base = row * width;
-        float sum = 0.0f;
-        for (int64_t c = tid; c < width; c += 256) sum += load_elem_f32<DTYPE>(xp, base + c);
-        sum = warp_allsum_f32(sum);
-        if (lane == 0) s[wid] = sum;
-        __syncthreads();
-        if (wid == 0) {
-            float v = (lane < 8) ? s[lane] : 0.0f;
-            v = warp_allsum_f32(v);
-            if (lane == 0) s[0] = v / static_cast<float>(width);
+        float sum = var_pass<DTYPE, false, N>(xp, base, width, 0.0f);
+        float mean = row_sum<256>(sum, partials[0]) / static_cast<float>(width);
+        float sq = var_pass<DTYPE, true, N>(xp, base, width, mean);
+        sq = row_sum<256>(sq, partials[1]);
+        if (threadIdx.x == 0) {
+            float denom = static_cast<float>(width) - correction;
+            float res = denom > 0.0f ? sq / denom : 0.0f;
+            if (res < 0.0f) res = 0.0f;
+            store_elem_f32<DTYPE>(out, row, take_sqrt ? ::sqrtf(res) : res);
         }
-        __syncthreads();
-        float mean = s[0];
-        float sq = 0.0f;
-        for (int64_t c = tid; c < width; c += 256) {
-            float d = load_elem_f32<DTYPE>(xp, base + c) - mean;
-            sq += d * d;
+        if (row + gridDim.x < rows) __syncthreads();
+    }
+}
+
+template <int DTYPE, bool Var>
+static void dispatch_row_reduce(const void* x, void* out, int64_t rows, int64_t width,
+                                float param, int take_sqrt = 0) {
+    if (width <= 1024 && rows >= 8) {
+        if (width <= 32) launch_row_reduce<DTYPE, Var, 32, 1>(x, out, rows, width, param, take_sqrt);
+        else if (width <= 64) launch_row_reduce<DTYPE, Var, 32, 2>(x, out, rows, width, param, take_sqrt);
+        else if (width <= 256) launch_row_reduce<DTYPE, Var, 32, 8>(x, out, rows, width, param, take_sqrt);
+        else if (width <= 512) launch_row_reduce<DTYPE, Var, 32, 16>(x, out, rows, width, param, take_sqrt);
+        else launch_row_reduce<DTYPE, Var, 32, 32>(x, out, rows, width, param, take_sqrt);
+    } else if (width <= 2048) {
+        launch_row_reduce<DTYPE, Var, 256, 8>(x, out, rows, width, param, take_sqrt);
+    } else if (width <= 4096) {
+        launch_row_reduce<DTYPE, Var, 256, 16>(x, out, rows, width, param, take_sqrt);
+    } else if (Var && width <= 17 * 256) {
+        // One partial stripe past 4096: avoid transposing a half-empty tile.
+        launch_row_reduce<DTYPE, Var, 256, 17>(x, out, rows, width, param, take_sqrt);
+    } else if (Var && width <= 24 * 256) {
+        launch_row_reduce<DTYPE, Var, 256, 24>(x, out, rows, width, param, take_sqrt);
+    } else if (width <= 8192) {
+        launch_row_reduce<DTYPE, Var, 256, 32>(x, out, rows, width, param, take_sqrt);
+    } else if constexpr (Var) {
+        const int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
+        if (width == 16384 && is_aligned16(x)) {
+            k_row_reduce<DTYPE, true, 256, 64, true, true, true>
+                <<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width, param, take_sqrt);
+        } else if (width % (16 * 256) == 0) {
+            k_var_std_block_t<DTYPE, 16><<<blocks, 256, 0, fast_ops_stream()>>>(
+                x, out, rows, width, param, take_sqrt);
+        } else {
+            k_var_std_block_t<DTYPE, 1><<<blocks, 256, 0, fast_ops_stream()>>>(
+                x, out, rows, width, param, take_sqrt);
         }
-        sq = warp_allsum_f32(sq);
-        if (lane == 0) s[wid] = sq;
-        __syncthreads();
-        if (wid == 0) {
-            float v = (lane < 8) ? s[lane] : 0.0f;
-            v = warp_allsum_f32(v);
-            if (lane == 0) {
-                float denom = static_cast<float>(width) - correction;
-                float res = denom > 0.0f ? (v / denom) : 0.0f;
-                if (res < 0.0f) res = 0.0f;
-                store_elem_f32<DTYPE>(out, row, take_sqrt ? ::sqrtf(res) : res);
-            }
-        }
-        __syncthreads();
+    } else {
+        launch_row_reduce<DTYPE, Var, 256, 16, false>(x, out, rows, width, param, take_sqrt);
     }
 }
 
@@ -228,6 +420,44 @@ __global__ void k_scan_warp_t(
             if (active) store_elem_f32<DTYPE>(yp, row_start + col, v);
             carry = __shfl_sync(0xffffffffu, v, 31);
         }
+    }
+}
+
+// Each warp scans the same 32-element chunk as k_scan_warp_t. Fold the
+// eight totals in order, starting with the preceding tile's carry: a tree
+// over these totals would reassociate FP32 operations (notably Inf * 0).
+template <int DTYPE, int IS_PROD>
+__global__ void k_scan_block_t(
+    const void* __restrict__ xp, void* __restrict__ yp, int64_t rows, int64_t width
+) {
+    __shared__ float totals[2][8];
+    const int wid = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    constexpr float identity = IS_PROD ? 1.0f : 0.0f;
+    for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
+        float carry = identity;
+        for (int64_t tile = 0; tile < width; tile += 256) {
+            const int64_t c = tile + threadIdx.x;
+            const int64_t index = row * width + c;
+            float v = c < width ? load_elem_f32<DTYPE>(xp, index) : identity;
+            #pragma unroll
+            for (int d = 1; d < 32; d <<= 1) {
+                float n = __shfl_up_sync(0xffffffffu, v, d);
+                if (lane >= d) v = IS_PROD ? v * n : v + n;
+            }
+            // Alternate slots so the next tile can start loading immediately.
+            float* slot = totals[(tile >> 8) & 1];
+            if (lane == 31) slot[wid] = v;
+            __syncthreads();
+            float prefix = carry;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                if (w == wid) prefix = carry;
+                carry = IS_PROD ? slot[w] * carry : slot[w] + carry;
+            }
+            if (c < width) store_elem_f32<DTYPE>(yp, index, IS_PROD ? v * prefix : v + prefix);
+        }
+        if (row + gridDim.x < rows) __syncthreads();
     }
 }
 
@@ -398,67 +628,6 @@ static void dispatch_norm_p2(const void* x, void* out, int64_t rows, int64_t wid
     } else {
         int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
         k_norm_p2_block<DTYPE><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width);
-    }
-}
-
-template <int DTYPE>
-__global__ void k_normalize_p2_warp(
-    const void* __restrict__ xp, void* __restrict__ out,
-    int64_t rows, int64_t width, float eps
-) {
-    const int wid = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const int wpb = blockDim.x >> 5;
-    const int64_t total_w = static_cast<int64_t>(gridDim.x) * wpb;
-    for (int64_t row = static_cast<int64_t>(blockIdx.x) * wpb + wid; row < rows; row += total_w) {
-        const int64_t base = row * width;
-        float sq = 0.0f;
-        for (int64_t c = lane; c < width; c += 32) {
-            float v = load_elem_f32<DTYPE>(xp, base + c);
-            sq += v * v;
-        }
-        sq = warp_allsum_f32(sq);
-        float denom = ::sqrtf(sq);
-        if (denom < eps) denom = eps;
-        float inv = 1.0f / denom;
-        for (int64_t c = lane; c < width; c += 32) {
-            store_elem_f32<DTYPE>(out, base + c, load_elem_f32<DTYPE>(xp, base + c) * inv);
-        }
-    }
-}
-
-template <int DTYPE>
-__global__ void k_normalize_p2_block(
-    const void* __restrict__ xp, void* __restrict__ out,
-    int64_t rows, int64_t width, float eps
-) {
-    __shared__ float s[8];
-    const int tid = threadIdx.x;
-    const int lane = tid & 31;
-    const int wid = tid >> 5;
-    for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
-        const int64_t base = row * width;
-        float sq = 0.0f;
-        for (int64_t c = tid; c < width; c += 256) {
-            float v = load_elem_f32<DTYPE>(xp, base + c);
-            sq += v * v;
-        }
-        sq = warp_allsum_f32(sq);
-        if (lane == 0) s[wid] = sq;
-        __syncthreads();
-        if (wid == 0) {
-            float v = (lane < 8) ? s[lane] : 0.0f;
-            v = warp_allsum_f32(v);
-            float denom = ::sqrtf(v);
-            if (denom < eps) denom = eps;
-            if (lane == 0) s[0] = 1.0f / denom;
-        }
-        __syncthreads();
-        float inv = s[0];
-        for (int64_t c = tid; c < width; c += 256) {
-            store_elem_f32<DTYPE>(out, base + c, load_elem_f32<DTYPE>(xp, base + c) * inv);
-        }
-        __syncthreads();
     }
 }
 
@@ -1678,15 +1847,8 @@ void cuda_fast_var_std_lastdim_16f(
     float correction, int take_sqrt, int is_bf16
 ) {
     if (rows <= 0 || width <= 0) return;
-    if (width <= 1024 && rows >= 8) {
-        int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
-        if (is_bf16) k_var_std_warp_t<2><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width, correction, take_sqrt);
-        else         k_var_std_warp_t<1><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width, correction, take_sqrt);
-    } else {
-        int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
-        if (is_bf16) k_var_std_block_t<2><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width, correction, take_sqrt);
-        else         k_var_std_block_t<1><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width, correction, take_sqrt);
-    }
+    if (is_bf16) dispatch_row_reduce<2, true>(x, out, rows, width, correction, take_sqrt);
+    else         dispatch_row_reduce<1, true>(x, out, rows, width, correction, take_sqrt);
     checkCudaErrors(cudaGetLastError());
 }
 
@@ -1749,7 +1911,18 @@ void cuda_fast_scan_16f(
     int64_t inner, int is_prod, int is_bf16
 ) {
     if (outer <= 0 || dim_size <= 0 || inner <= 0) return;
-    if (inner == 1) {
+    // With enough independent rows the warp kernel already saturates the
+    // device. Avoid the block-wide prefix overhead in that regime.
+    if (inner == 1 && dim_size >= 256 && outer <= 2048) {
+        int blocks = static_cast<int>(std::min<int64_t>(outer, 65535));
+        if (is_bf16) {
+            if (is_prod) k_scan_block_t<2, 1><<<blocks, 256, 0, fast_ops_stream()>>>(x, y, outer, dim_size);
+            else         k_scan_block_t<2, 0><<<blocks, 256, 0, fast_ops_stream()>>>(x, y, outer, dim_size);
+        } else {
+            if (is_prod) k_scan_block_t<1, 1><<<blocks, 256, 0, fast_ops_stream()>>>(x, y, outer, dim_size);
+            else         k_scan_block_t<1, 0><<<blocks, 256, 0, fast_ops_stream()>>>(x, y, outer, dim_size);
+        }
+    } else if (inner == 1) {
         int blocks = static_cast<int>(std::min<int64_t>((outer + 7) / 8, 65535));
         if (is_bf16) {
             if (is_prod) k_scan_warp_t<2, 1><<<blocks, 256, 0, fast_ops_stream()>>>(x, y, outer, dim_size);
@@ -1813,17 +1986,9 @@ void cuda_fast_normalize_p2_lastdim(
     const void* x, void* out, int64_t rows, int64_t width, float eps, int dtype_id
 ) {
     if (rows <= 0 || width <= 0) return;
-    if (width <= 1024 && rows >= 8) {
-        int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
-        if (dtype_id == 0)      k_normalize_p2_warp<0><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width, eps);
-        else if (dtype_id == 1) k_normalize_p2_warp<1><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width, eps);
-        else if (dtype_id == 2) k_normalize_p2_warp<2><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width, eps);
-    } else {
-        int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
-        if (dtype_id == 0)      k_normalize_p2_block<0><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width, eps);
-        else if (dtype_id == 1) k_normalize_p2_block<1><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width, eps);
-        else if (dtype_id == 2) k_normalize_p2_block<2><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width, eps);
-    }
+    if (dtype_id == 0)      dispatch_row_reduce<0, false>(x, out, rows, width, eps);
+    else if (dtype_id == 1) dispatch_row_reduce<1, false>(x, out, rows, width, eps);
+    else if (dtype_id == 2) dispatch_row_reduce<2, false>(x, out, rows, width, eps);
     checkCudaErrors(cudaGetLastError());
 }
 
