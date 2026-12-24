@@ -701,23 +701,42 @@ __global__ __launch_bounds__(256) void k_grid_sample_2d_bwd_t(
 }
 
 // ---- Resize 2D (forward + exact backward) ----
+static inline dim3 resize_grid(int64_t cols, int64_t rows, int64_t NC, dim3 block) {
+    return dim3(static_cast<unsigned>(std::min<int64_t>((cols - 1) / block.x + 1, 65535)),
+                static_cast<unsigned>(std::min<int64_t>((rows - 1) / block.y + 1, 65535)),
+                static_cast<unsigned>(std::min<int64_t>(NC, 65535)));
+}
+
+// One column is a vector tile in the specialized forwards, a pixel otherwise.
+template <bool STRIDE = true, typename Visit>
+__device__ __forceinline__ void resize_spatial_tiles(int64_t cols, int64_t rows, Visit visit) {
+    const int64_t x = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t y = static_cast<int64_t>(blockIdx.y) * blockDim.y + threadIdx.y;
+    if constexpr (!STRIDE) {
+        if (x < cols && y < rows) visit(x, y);
+    } else {
+        for (int64_t col = x; col < cols; col += static_cast<int64_t>(gridDim.x) * blockDim.x)
+            for (int64_t row = y; row < rows; row += static_cast<int64_t>(gridDim.y) * blockDim.y)
+                visit(col, row);
+    }
+}
+
 __global__ __launch_bounds__(256) void k_resize_nearest_2x_f32(
     const float* __restrict__ xp, float* __restrict__ yp,
     int64_t NC, int64_t H, int64_t W
 ) {
     const int64_t ow4_n = W >> 1;
-    const int64_t ow4 = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const int64_t ih = static_cast<int64_t>(blockIdx.y) * blockDim.y + threadIdx.y;
-    if (ow4 >= ow4_n || ih >= H) return;
-    const int64_t HW = H * W;
-    const int64_t oW = W << 1;
-    const int64_t oHW = (H << 1) * oW;
-    for (int64_t nc = blockIdx.z; nc < NC; nc += gridDim.z) {
-        float2 v = reinterpret_cast<const float2*>(xp + nc * HW + ih * W)[ow4];
-        float4 o = make_float4(v.x, v.x, v.y, v.y);
-        reinterpret_cast<float4*>(yp + nc * oHW + (ih << 1) * oW)[ow4] = o;
-        reinterpret_cast<float4*>(yp + nc * oHW + ((ih << 1) + 1) * oW)[ow4] = o;
-    }
+    resize_spatial_tiles(ow4_n, H, [&](int64_t ow4, int64_t ih) {
+        const int64_t HW = H * W;
+        const int64_t oW = W << 1;
+        const int64_t oHW = (H << 1) * oW;
+        for (int64_t nc = blockIdx.z; nc < NC; nc += gridDim.z) {
+            float2 v = reinterpret_cast<const float2*>(xp + nc * HW + ih * W)[ow4];
+            float4 o = make_float4(v.x, v.x, v.y, v.y);
+            reinterpret_cast<float4*>(yp + nc * oHW + (ih << 1) * oW)[ow4] = o;
+            reinterpret_cast<float4*>(yp + nc * oHW + ((ih << 1) + 1) * oW)[ow4] = o;
+        }
+    });
 }
 
 __global__ __launch_bounds__(256) void k_resize_nearest_2x_16f(
@@ -725,83 +744,80 @@ __global__ __launch_bounds__(256) void k_resize_nearest_2x_16f(
     int64_t NC, int64_t H, int64_t W
 ) {
     const int64_t ow8_n = W >> 2;
-    const int64_t ow8 = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const int64_t ih = static_cast<int64_t>(blockIdx.y) * blockDim.y + threadIdx.y;
-    if (ow8 >= ow8_n || ih >= H) return;
-    const int64_t HW = H * W;
-    const int64_t oW = W << 1;
-    const int64_t oHW = (H << 1) * oW;
-    auto dup2 = [](uint32_t pair) -> uint2 {
-        uint32_t lo = pair & 0xffffu;
-        uint32_t hi = pair >> 16;
-        return make_uint2(lo | (lo << 16), hi | (hi << 16));
-    };
-    for (int64_t nc = blockIdx.z; nc < NC; nc += gridDim.z) {
-        uint2 v = reinterpret_cast<const uint2*>(xp + nc * HW + ih * W)[ow8];
-        uint2 a = dup2(v.x), b = dup2(v.y);
-        uint4 o = make_uint4(a.x, a.y, b.x, b.y);
-        reinterpret_cast<uint4*>(yp + nc * oHW + (ih << 1) * oW)[ow8] = o;
-        reinterpret_cast<uint4*>(yp + nc * oHW + ((ih << 1) + 1) * oW)[ow8] = o;
-    }
+    resize_spatial_tiles(ow8_n, H, [&](int64_t ow8, int64_t ih) {
+        const int64_t HW = H * W;
+        const int64_t oW = W << 1;
+        const int64_t oHW = (H << 1) * oW;
+        auto dup2 = [](uint32_t pair) -> uint2 {
+            uint32_t lo = pair & 0xffffu;
+            uint32_t hi = pair >> 16;
+            return make_uint2(lo | (lo << 16), hi | (hi << 16));
+        };
+        for (int64_t nc = blockIdx.z; nc < NC; nc += gridDim.z) {
+            uint2 v = reinterpret_cast<const uint2*>(xp + nc * HW + ih * W)[ow8];
+            uint2 a = dup2(v.x), b = dup2(v.y);
+            uint4 o = make_uint4(a.x, a.y, b.x, b.y);
+            reinterpret_cast<uint4*>(yp + nc * oHW + (ih << 1) * oW)[ow8] = o;
+            reinterpret_cast<uint4*>(yp + nc * oHW + ((ih << 1) + 1) * oW)[ow8] = o;
+        }
+    });
 }
 
+// Exact 2x uses sparse interpolation in both directions. Only positive
+// weights propagate NaN or signed infinities (opposite signs produce NaN).
+// In particular, select the boundary sample directly to avoid 0 * Inf.
 __global__ __launch_bounds__(256) void k_resize_bilinear_2x_f32(
     const float* __restrict__ xp, float* __restrict__ yp,
     int64_t NC, int64_t H, int64_t W
 ) {
     const int64_t ow4_n = W >> 1;
-    const int64_t ow4 = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const int64_t ih = static_cast<int64_t>(blockIdx.y) * blockDim.y + threadIdx.y;
-    if (ow4 >= ow4_n || ih >= H) return;
-    const int64_t HW = H * W;
-    const int64_t oW = W << 1;
-    const int64_t oHW = (H << 1) * oW;
-    const int64_t ih_up = (ih > 0) ? (ih - 1) : 0;
-    const int64_t ih_dn = (ih + 1 < H) ? (ih + 1) : (H - 1);
-    const float w_self_top = (ih == 0) ? 1.0f : 0.75f;
-    const float w_up = (ih == 0) ? 0.0f : 0.25f;
-    const float w_self_bot = (ih == H - 1) ? 1.0f : 0.75f;
-    const float w_dn = (ih == H - 1) ? 0.0f : 0.25f;
-    const int64_t iw0 = ow4 << 1;
-    const bool has_left = (ow4 > 0);
-    const bool has_right = (ow4 + 1 < ow4_n);
-    for (int64_t nc = blockIdx.z; nc < NC; nc += gridDim.z) {
-        const float* base = xp + nc * HW;
-        const float* r_up = base + ih_up * W;
-        const float* r_mid = base + ih * W;
-        const float* r_dn = base + ih_dn * W;
-        float2 u2 = reinterpret_cast<const float2*>(r_up)[ow4];
-        float2 m2 = reinterpret_cast<const float2*>(r_mid)[ow4];
-        float2 d2 = reinterpret_cast<const float2*>(r_dn)[ow4];
-        float ul = has_left ? r_up[iw0 - 1] : u2.x;
-        float ml = has_left ? r_mid[iw0 - 1] : m2.x;
-        float dl = has_left ? r_dn[iw0 - 1] : d2.x;
-        float ur = has_right ? r_up[iw0 + 2] : u2.y;
-        float mr = has_right ? r_mid[iw0 + 2] : m2.y;
-        float dr = has_right ? r_dn[iw0 + 2] : d2.y;
+    resize_spatial_tiles(ow4_n, H, [&](int64_t ow4, int64_t ih) {
+        const int64_t HW = H * W;
+        const int64_t oW = W << 1;
+        const int64_t oHW = (H << 1) * oW;
+        const int64_t ih_up = (ih > 0) ? (ih - 1) : 0;
+        const int64_t ih_dn = (ih + 1 < H) ? (ih + 1) : (H - 1);
+        const int64_t iw0 = ow4 << 1;
+        const bool has_left = (ow4 > 0);
+        const bool has_right = (ow4 + 1 < ow4_n);
+        for (int64_t nc = blockIdx.z; nc < NC; nc += gridDim.z) {
+            const float* base = xp + nc * HW;
+            const float* r_up = base + ih_up * W;
+            const float* r_mid = base + ih * W;
+            const float* r_dn = base + ih_dn * W;
+            float2 u2 = reinterpret_cast<const float2*>(r_up)[ow4];
+            float2 m2 = reinterpret_cast<const float2*>(r_mid)[ow4];
+            float2 d2 = reinterpret_cast<const float2*>(r_dn)[ow4];
+            float ul = has_left ? r_up[iw0 - 1] : u2.x;
+            float ml = has_left ? r_mid[iw0 - 1] : m2.x;
+            float dl = has_left ? r_dn[iw0 - 1] : d2.x;
+            float ur = has_right ? r_up[iw0 + 2] : u2.y;
+            float mr = has_right ? r_mid[iw0 + 2] : m2.y;
+            float dr = has_right ? r_dn[iw0 + 2] : d2.y;
 
-        float t0 = w_self_top * ml + w_up * ul;
-        float t1 = w_self_top * m2.x + w_up * u2.x;
-        float t2 = w_self_top * m2.y + w_up * u2.y;
-        float t3 = w_self_top * mr + w_up * ur;
-        float4 ot = make_float4(
-            has_left ? (t0 * 0.25f + t1 * 0.75f) : t1,
-            t1 * 0.75f + t2 * 0.25f,
-            t1 * 0.25f + t2 * 0.75f,
-            has_right ? (t2 * 0.75f + t3 * 0.25f) : t2);
-        reinterpret_cast<float4*>(yp + nc * oHW + (ih << 1) * oW)[ow4] = ot;
+            float t0 = ih == 0 ? ml : 0.75f * ml + 0.25f * ul;
+            float t1 = ih == 0 ? m2.x : 0.75f * m2.x + 0.25f * u2.x;
+            float t2 = ih == 0 ? m2.y : 0.75f * m2.y + 0.25f * u2.y;
+            float t3 = ih == 0 ? mr : 0.75f * mr + 0.25f * ur;
+            float4 ot = make_float4(
+                has_left ? (t0 * 0.25f + t1 * 0.75f) : t1,
+                t1 * 0.75f + t2 * 0.25f,
+                t1 * 0.25f + t2 * 0.75f,
+                has_right ? (t2 * 0.75f + t3 * 0.25f) : t2);
+            reinterpret_cast<float4*>(yp + nc * oHW + (ih << 1) * oW)[ow4] = ot;
 
-        float b0 = w_dn * dl + w_self_bot * ml;
-        float b1 = w_dn * d2.x + w_self_bot * m2.x;
-        float b2 = w_dn * d2.y + w_self_bot * m2.y;
-        float b3 = w_dn * dr + w_self_bot * mr;
-        float4 ob = make_float4(
-            has_left ? (b0 * 0.25f + b1 * 0.75f) : b1,
-            b1 * 0.75f + b2 * 0.25f,
-            b1 * 0.25f + b2 * 0.75f,
-            has_right ? (b2 * 0.75f + b3 * 0.25f) : b2);
-        reinterpret_cast<float4*>(yp + nc * oHW + ((ih << 1) + 1) * oW)[ow4] = ob;
-    }
+            float b0 = ih == H - 1 ? ml : 0.25f * dl + 0.75f * ml;
+            float b1 = ih == H - 1 ? m2.x : 0.25f * d2.x + 0.75f * m2.x;
+            float b2 = ih == H - 1 ? m2.y : 0.25f * d2.y + 0.75f * m2.y;
+            float b3 = ih == H - 1 ? mr : 0.25f * dr + 0.75f * mr;
+            float4 ob = make_float4(
+                has_left ? (b0 * 0.25f + b1 * 0.75f) : b1,
+                b1 * 0.75f + b2 * 0.25f,
+                b1 * 0.25f + b2 * 0.75f,
+                has_right ? (b2 * 0.75f + b3 * 0.25f) : b2);
+            reinterpret_cast<float4*>(yp + nc * oHW + ((ih << 1) + 1) * oW)[ow4] = ob;
+        }
+    });
 }
 
 template <bool IS_BF16>
@@ -822,191 +838,393 @@ __global__ __launch_bounds__(256) void k_resize_bilinear_2x_16f(
     int64_t NC, int64_t H, int64_t W
 ) {
     const int64_t ow8_n = W >> 2;
-    const int64_t ow8 = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const int64_t ih = static_cast<int64_t>(blockIdx.y) * blockDim.y + threadIdx.y;
-    if (ow8 >= ow8_n || ih >= H) return;
-    const int64_t HW = H * W;
-    const int64_t oW = W << 1;
-    const int64_t oHW = (H << 1) * oW;
-    const int64_t ih_up = (ih > 0) ? (ih - 1) : 0;
-    const int64_t ih_dn = (ih + 1 < H) ? (ih + 1) : (H - 1);
-    const float w_self_top = (ih == 0) ? 1.0f : 0.75f;
-    const float w_up = (ih == 0) ? 0.0f : 0.25f;
-    const float w_self_bot = (ih == H - 1) ? 1.0f : 0.75f;
-    const float w_dn = (ih == H - 1) ? 0.0f : 0.25f;
-    const int64_t iw0 = ow8 << 2;
-    const bool has_left = (ow8 > 0);
-    const bool has_right = (ow8 + 1 < ow8_n);
-    auto load_row6 = [&](const uint16_t* r, float out[6]) {
-        uint2 v = reinterpret_cast<const uint2*>(r)[ow8];
-        uint16_t b0 = static_cast<uint16_t>(v.x & 0xffffu);
-        uint16_t b1 = static_cast<uint16_t>(v.x >> 16);
-        uint16_t b2 = static_cast<uint16_t>(v.y & 0xffffu);
-        uint16_t b3 = static_cast<uint16_t>(v.y >> 16);
-        out[0] = load16_f32<IS_BF16>(has_left ? r[iw0 - 1] : b0);
-        out[1] = load16_f32<IS_BF16>(b0);
-        out[2] = load16_f32<IS_BF16>(b1);
-        out[3] = load16_f32<IS_BF16>(b2);
-        out[4] = load16_f32<IS_BF16>(b3);
-        out[5] = load16_f32<IS_BF16>(has_right ? r[iw0 + 4] : b3);
-    };
-    auto horiz_pack = [&](const float t[6]) -> uint4 {
-        float o0 = has_left ? (t[0] * 0.25f + t[1] * 0.75f) : t[1];
-        float o1 = t[1] * 0.75f + t[2] * 0.25f;
-        float o2 = t[1] * 0.25f + t[2] * 0.75f;
-        float o3 = t[2] * 0.75f + t[3] * 0.25f;
-        float o4 = t[2] * 0.25f + t[3] * 0.75f;
-        float o5 = t[3] * 0.75f + t[4] * 0.25f;
-        float o6 = t[3] * 0.25f + t[4] * 0.75f;
-        float o7 = has_right ? (t[4] * 0.75f + t[5] * 0.25f) : t[4];
-        return make_uint4(
-            pack2_16f<IS_BF16>(o0, o1),
-            pack2_16f<IS_BF16>(o2, o3),
-            pack2_16f<IS_BF16>(o4, o5),
-            pack2_16f<IS_BF16>(o6, o7));
-    };
-    for (int64_t nc = blockIdx.z; nc < NC; nc += gridDim.z) {
-        const uint16_t* base = xp + nc * HW;
-        float up[6], mid[6], dn[6], top[6], bot[6];
-        load_row6(base + ih_up * W, up);
-        load_row6(base + ih * W, mid);
-        load_row6(base + ih_dn * W, dn);
-        #pragma unroll
-        for (int c = 0; c < 6; ++c) {
-            top[c] = w_self_top * mid[c] + w_up * up[c];
-            bot[c] = w_dn * dn[c] + w_self_bot * mid[c];
+    resize_spatial_tiles(ow8_n, H, [&](int64_t ow8, int64_t ih) {
+        const int64_t HW = H * W;
+        const int64_t oW = W << 1;
+        const int64_t oHW = (H << 1) * oW;
+        const int64_t ih_up = (ih > 0) ? (ih - 1) : 0;
+        const int64_t ih_dn = (ih + 1 < H) ? (ih + 1) : (H - 1);
+        const int64_t iw0 = ow8 << 2;
+        const bool has_left = (ow8 > 0);
+        const bool has_right = (ow8 + 1 < ow8_n);
+        auto load_row6 = [&](const uint16_t* r, float out[6]) {
+            uint2 v = reinterpret_cast<const uint2*>(r)[ow8];
+            uint16_t b0 = static_cast<uint16_t>(v.x & 0xffffu);
+            uint16_t b1 = static_cast<uint16_t>(v.x >> 16);
+            uint16_t b2 = static_cast<uint16_t>(v.y & 0xffffu);
+            uint16_t b3 = static_cast<uint16_t>(v.y >> 16);
+            out[0] = load16_f32<IS_BF16>(has_left ? r[iw0 - 1] : b0);
+            out[1] = load16_f32<IS_BF16>(b0);
+            out[2] = load16_f32<IS_BF16>(b1);
+            out[3] = load16_f32<IS_BF16>(b2);
+            out[4] = load16_f32<IS_BF16>(b3);
+            out[5] = load16_f32<IS_BF16>(has_right ? r[iw0 + 4] : b3);
+        };
+        auto horiz_pack = [&](const float t[6]) -> uint4 {
+            float o0 = has_left ? (t[0] * 0.25f + t[1] * 0.75f) : t[1];
+            float o1 = t[1] * 0.75f + t[2] * 0.25f;
+            float o2 = t[1] * 0.25f + t[2] * 0.75f;
+            float o3 = t[2] * 0.75f + t[3] * 0.25f;
+            float o4 = t[2] * 0.25f + t[3] * 0.75f;
+            float o5 = t[3] * 0.75f + t[4] * 0.25f;
+            float o6 = t[3] * 0.25f + t[4] * 0.75f;
+            float o7 = has_right ? (t[4] * 0.75f + t[5] * 0.25f) : t[4];
+            return make_uint4(
+                pack2_16f<IS_BF16>(o0, o1),
+                pack2_16f<IS_BF16>(o2, o3),
+                pack2_16f<IS_BF16>(o4, o5),
+                pack2_16f<IS_BF16>(o6, o7));
+        };
+        for (int64_t nc = blockIdx.z; nc < NC; nc += gridDim.z) {
+            const uint16_t* base = xp + nc * HW;
+            float up[6], mid[6], dn[6], top[6], bot[6];
+            load_row6(base + ih_up * W, up);
+            load_row6(base + ih * W, mid);
+            load_row6(base + ih_dn * W, dn);
+            #pragma unroll
+            for (int c = 0; c < 6; ++c) {
+                top[c] = ih == 0 ? mid[c] : 0.75f * mid[c] + 0.25f * up[c];
+                bot[c] = ih == H - 1 ? mid[c] : 0.25f * dn[c] + 0.75f * mid[c];
+            }
+            reinterpret_cast<uint4*>(yp + nc * oHW + (ih << 1) * oW)[ow8] = horiz_pack(top);
+            reinterpret_cast<uint4*>(yp + nc * oHW + ((ih << 1) + 1) * oW)[ow8] = horiz_pack(bot);
         }
-        reinterpret_cast<uint4*>(yp + nc * oHW + (ih << 1) * oW)[ow8] = horiz_pack(top);
-        reinterpret_cast<uint4*>(yp + nc * oHW + ((ih << 1) + 1) * oW)[ow8] = horiz_pack(bot);
-    }
+    });
 }
 
-template <int DTYPE, int MODE>
+// Shared by forward and generic scatter (including a single doubled axis).
+// For 2x, multiplying by size before dividing loses low bits even at 2049.
+struct ResizeAxis {
+    int64_t lo, hi;
+    float frac;
+};
+
+__device__ __forceinline__ ResizeAxis resize_axis(
+    int64_t o, int64_t size, int64_t out, int align, int tf_mode
+) {
+    if (!align && size == out / 2 && !(out & 1)) {
+        const int64_t i = o / 2;
+        if (o == 0 || o == out - 1) return {i, i, 0.0f};
+        if (tf_mode) return {i, i + (o & 1), (o & 1) ? 0.5f : 0.0f};
+        return (o & 1) ? ResizeAxis{i, i + 1, 0.25f} : ResizeAxis{i - 1, i, 0.75f};
+    }
+    float x;
+    if (align) {
+        x = (static_cast<float>(o) * static_cast<float>(size - 1)) / static_cast<float>(out > 1 ? out - 1 : 1);
+    } else {
+        x = tf_mode ? (static_cast<float>(o) * static_cast<float>(size)) / static_cast<float>(out)
+                    : ((static_cast<float>(o) + 0.5f) * static_cast<float>(size)) / static_cast<float>(out) - 0.5f;
+        if (out > size) x = fminf(fmaxf(x, 0.0f), static_cast<float>(size - 1));
+    }
+    int64_t lo = static_cast<int64_t>(::floorf(x)), hi = lo + 1;
+    const float frac = x - static_cast<float>(lo);
+    if (lo < 0) lo = 0; else if (lo >= size) lo = size - 1;
+    if (hi < 0) hi = 0; else if (hi >= size) hi = size - 1;
+    return {lo, hi, frac};
+}
+
+template <int DTYPE, int MODE, bool EXACT_2X = false, bool STRIDE = false>
 __global__ __launch_bounds__(256) void k_resize_2d_t(
     const void* __restrict__ xp, void* __restrict__ yp,
     int64_t NC, int64_t H, int64_t W, int64_t oH, int64_t oW,
     int align, int tf_mode
 ) {
-    const int64_t ow = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const int64_t oh = static_cast<int64_t>(blockIdx.y) * blockDim.y + threadIdx.y;
-    if (ow >= oW || oh >= oH) return;
-    const int64_t oHW = oH * oW, HW = H * W;
-    if constexpr (MODE == 1) {
-        int64_t ih = (oh * H) / oH;
-        int64_t iw = (ow * W) / oW;
-        if (ih >= H) ih = H - 1;
-        if (iw >= W) iw = W - 1;
-        int64_t src_off = ih * W + iw;
-        int64_t dst_off = oh * oW + ow;
-        for (int64_t nc = blockIdx.z; nc < NC; nc += gridDim.z) {
-            if constexpr (DTYPE == 0)
-                static_cast<float*>(yp)[nc * oHW + dst_off] = static_cast<const float*>(xp)[nc * HW + src_off];
-            else
-                static_cast<uint16_t*>(yp)[nc * oHW + dst_off] = static_cast<const uint16_t*>(xp)[nc * HW + src_off];
-        }
-    } else if constexpr (MODE == 2) {
-        int64_t ih = ((2LL * oh + 1LL) * H) / (2LL * oH);
-        int64_t iw = ((2LL * ow + 1LL) * W) / (2LL * oW);
-        if (ih >= H) ih = H - 1;
-        if (iw >= W) iw = W - 1;
-        int64_t src_off = ih * W + iw;
-        int64_t dst_off = oh * oW + ow;
-        for (int64_t nc = blockIdx.z; nc < NC; nc += gridDim.z) {
-            if constexpr (DTYPE == 0)
-                static_cast<float*>(yp)[nc * oHW + dst_off] = static_cast<const float*>(xp)[nc * HW + src_off];
-            else
-                static_cast<uint16_t*>(yp)[nc * oHW + dst_off] = static_cast<const uint16_t*>(xp)[nc * HW + src_off];
-        }
-    } else {
-        float x, y;
-        if (align) {
-            x = (static_cast<float>(oh) * static_cast<float>(H - 1)) / static_cast<float>(oH > 1 ? oH - 1 : 1);
-            y = (static_cast<float>(ow) * static_cast<float>(W - 1)) / static_cast<float>(oW > 1 ? oW - 1 : 1);
-        } else if (tf_mode) {
-            x = (static_cast<float>(oh) * static_cast<float>(H)) / static_cast<float>(oH);
-            y = (static_cast<float>(ow) * static_cast<float>(W)) / static_cast<float>(oW);
-            if (oH > H) { if (x < 0.0f) x = 0.0f; if (x > static_cast<float>(H - 1)) x = static_cast<float>(H - 1); }
-            if (oW > W) { if (y < 0.0f) y = 0.0f; if (y > static_cast<float>(W - 1)) y = static_cast<float>(W - 1); }
+    resize_spatial_tiles<STRIDE>(oW, oH, [&](int64_t ow, int64_t oh) {
+        const int64_t oHW = oH * oW, HW = H * W;
+        if constexpr (MODE == 1) {
+            int64_t ih = (oh * H) / oH;
+            int64_t iw = (ow * W) / oW;
+            if (ih >= H) ih = H - 1;
+            if (iw >= W) iw = W - 1;
+            int64_t src_off = ih * W + iw;
+            int64_t dst_off = oh * oW + ow;
+            for (int64_t nc = blockIdx.z; nc < NC; nc += gridDim.z) {
+                if constexpr (DTYPE == 0)
+                    static_cast<float*>(yp)[nc * oHW + dst_off] = static_cast<const float*>(xp)[nc * HW + src_off];
+                else
+                    static_cast<uint16_t*>(yp)[nc * oHW + dst_off] = static_cast<const uint16_t*>(xp)[nc * HW + src_off];
+            }
+        } else if constexpr (MODE == 2) {
+            int64_t ih = ((2LL * oh + 1LL) * H) / (2LL * oH);
+            int64_t iw = ((2LL * ow + 1LL) * W) / (2LL * oW);
+            if (ih >= H) ih = H - 1;
+            if (iw >= W) iw = W - 1;
+            int64_t src_off = ih * W + iw;
+            int64_t dst_off = oh * oW + ow;
+            for (int64_t nc = blockIdx.z; nc < NC; nc += gridDim.z) {
+                if constexpr (DTYPE == 0)
+                    static_cast<float*>(yp)[nc * oHW + dst_off] = static_cast<const float*>(xp)[nc * HW + src_off];
+                else
+                    static_cast<uint16_t*>(yp)[nc * oHW + dst_off] = static_cast<const uint16_t*>(xp)[nc * HW + src_off];
+            }
+        } else if constexpr (EXACT_2X) {
+            const ResizeAxis h = resize_axis(oh, H, oH, 0, tf_mode);
+            const ResizeAxis w = resize_axis(ow, W, oW, 0, tf_mode);
+            const int64_t dst_off = oh * oW + ow;
+            for (int64_t nc = blockIdx.z; nc < NC; nc += gridDim.z) {
+                auto column = [&](int64_t col) {
+                    const int64_t base = nc * HW + col;
+                    const float a = load_elem_f32<DTYPE>(xp, base + h.lo * W);
+                    if (h.frac == 0.0f) return a;
+                    return h.frac * load_elem_f32<DTYPE>(xp, base + h.hi * W) + (1.0f - h.frac) * a;
+                };
+                const float a = column(w.lo);
+                const float y = w.frac == 0.0f ? a : a * (1.0f - w.frac) + column(w.hi) * w.frac;
+                store_elem_f32<DTYPE>(yp, nc * oHW + dst_off, y);
+            }
         } else {
-            x = ((static_cast<float>(oh) + 0.5f) * static_cast<float>(H)) / static_cast<float>(oH) - 0.5f;
-            y = ((static_cast<float>(ow) + 0.5f) * static_cast<float>(W)) / static_cast<float>(oW) - 0.5f;
-            if (oH > H) { if (x < 0.0f) x = 0.0f; if (x > static_cast<float>(H - 1)) x = static_cast<float>(H - 1); }
-            if (oW > W) { if (y < 0.0f) y = 0.0f; if (y > static_cast<float>(W - 1)) y = static_cast<float>(W - 1); }
+            float x, y;
+            if (align) {
+                x = (static_cast<float>(oh) * static_cast<float>(H - 1)) / static_cast<float>(oH > 1 ? oH - 1 : 1);
+                y = (static_cast<float>(ow) * static_cast<float>(W - 1)) / static_cast<float>(oW > 1 ? oW - 1 : 1);
+            } else if (tf_mode) {
+                x = (static_cast<float>(oh) * static_cast<float>(H)) / static_cast<float>(oH);
+                y = (static_cast<float>(ow) * static_cast<float>(W)) / static_cast<float>(oW);
+                if (oH > H) { if (x < 0.0f) x = 0.0f; if (x > static_cast<float>(H - 1)) x = static_cast<float>(H - 1); }
+                if (oW > W) { if (y < 0.0f) y = 0.0f; if (y > static_cast<float>(W - 1)) y = static_cast<float>(W - 1); }
+            } else {
+                x = ((static_cast<float>(oh) + 0.5f) * static_cast<float>(H)) / static_cast<float>(oH) - 0.5f;
+                y = ((static_cast<float>(ow) + 0.5f) * static_cast<float>(W)) / static_cast<float>(oW) - 0.5f;
+                if (oH > H) { if (x < 0.0f) x = 0.0f; if (x > static_cast<float>(H - 1)) x = static_cast<float>(H - 1); }
+                if (oW > W) { if (y < 0.0f) y = 0.0f; if (y > static_cast<float>(W - 1)) y = static_cast<float>(W - 1); }
+            }
+            int64_t fx = static_cast<int64_t>(::floorf(x)), fy = static_cast<int64_t>(::floorf(y));
+            int64_t cx = fx + 1, cy = fy + 1;
+            float dx = x - static_cast<float>(fx), dy = y - static_cast<float>(fy);
+            float dnx = 1.0f - dx, dny = 1.0f - dy;
+            if (fx < 0) fx = 0; else if (fx >= H) fx = H - 1;
+            if (cx < 0) cx = 0; else if (cx >= H) cx = H - 1;
+            if (fy < 0) fy = 0; else if (fy >= W) fy = W - 1;
+            if (cy < 0) cy = 0; else if (cy >= W) cy = W - 1;
+            const int64_t dst_off = oh * oW + ow;
+            for (int64_t nc = blockIdx.z; nc < NC; nc += gridDim.z) {
+                int64_t pbase = nc * HW;
+                float ab = dx * load_elem_f32<DTYPE>(xp, pbase + cx * W + fy)
+                         + dnx * load_elem_f32<DTYPE>(xp, pbase + fx * W + fy);
+                float cd = dx * load_elem_f32<DTYPE>(xp, pbase + cx * W + cy)
+                         + dnx * load_elem_f32<DTYPE>(xp, pbase + fx * W + cy);
+                store_elem_f32<DTYPE>(yp, nc * oHW + dst_off, ab * dny + cd * dy);
+            }
         }
-        int64_t fx = static_cast<int64_t>(::floorf(x)), fy = static_cast<int64_t>(::floorf(y));
-        int64_t cx = fx + 1, cy = fy + 1;
-        float dx = x - static_cast<float>(fx), dy = y - static_cast<float>(fy);
-        float dnx = 1.0f - dx, dny = 1.0f - dy;
-        if (fx < 0) fx = 0; else if (fx >= H) fx = H - 1;
-        if (cx < 0) cx = 0; else if (cx >= H) cx = H - 1;
-        if (fy < 0) fy = 0; else if (fy >= W) fy = W - 1;
-        if (cy < 0) cy = 0; else if (cy >= W) cy = W - 1;
-        const int64_t dst_off = oh * oW + ow;
-        for (int64_t nc = blockIdx.z; nc < NC; nc += gridDim.z) {
-            int64_t pbase = nc * HW;
-            float ab = dx * load_elem_f32<DTYPE>(xp, pbase + cx * W + fy)
-                     + dnx * load_elem_f32<DTYPE>(xp, pbase + fx * W + fy);
-            float cd = dx * load_elem_f32<DTYPE>(xp, pbase + cx * W + cy)
-                     + dnx * load_elem_f32<DTYPE>(xp, pbase + fx * W + cy);
-            store_elem_f32<DTYPE>(yp, nc * oHW + dst_off, ab * dny + cd * dy);
+    });
+}
+
+// Only called for supported, nonzero taps. Offsets are relative to 2*i.
+template <bool TF>
+__device__ __forceinline__ double resize_2x_weight(int offset, int64_t i, int64_t size) {
+    if (offset == 0) return TF || i == 0 ? 1.0 : 0.75;
+    if (offset == 1) return i == size - 1 ? 1.0 : (TF ? 0.5 : 0.75);
+    return TF ? 0.5 : 0.25;
+}
+
+// Even a fully weighted FP32 row can overflow before another row cancels
+// it. Revisit only nonfinite pixels in double (at most 16 * FLT_MAX).
+// Bounded support avoids evaluating zero times a nonfinite gradient.
+template <int DTYPE, bool TF>
+__device__ __noinline__ float resize_2x_bwd_wide(
+    const void* dy, int64_t src, int64_t ih, int64_t iw, int64_t H, int64_t W
+) {
+    const int last_h = TF || ih == H - 1 ? 1 : 2;
+    const int last_w = TF || iw == W - 1 ? 1 : 2;
+    double sum = 0.0;
+    #pragma unroll 1
+    for (int r = ih == 0 ? 0 : -1; r <= last_h; ++r) {
+        const double wy = resize_2x_weight<TF>(r, ih, H);
+        #pragma unroll 1
+        for (int c = iw == 0 ? 0 : -1; c <= last_w; ++c) {
+            const double wx = resize_2x_weight<TF>(c, iw, W);
+            sum += (wy * wx) * load_elem_f32<DTYPE>(dy, src + r * (2 * W) + c);
+        }
+    }
+    return static_cast<float>(sum);
+}
+
+// Transpose of clamped 2x bilinear sampling. For input i the half-pixel
+// stencil starts at 2*i-1 with weights (1,3,3,1)/4. At either end the
+// missing tap folds into its adjacent center. TF uses (1,2,1)/2 instead:
+// omit the first missing tap and give the final odd output full weight.
+template <int DTYPE, bool TF, int K>
+__global__ __launch_bounds__(256) void k_resize_bilinear_2x_bwd(
+    const void* __restrict__ dy, void* __restrict__ dx,
+    int64_t NC, int64_t H, int64_t W
+) {
+    const int64_t first_w = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) * K;
+    const int64_t first_h = static_cast<int64_t>(blockIdx.y) * blockDim.y + threadIdx.y;
+    const int64_t oW = 2 * W;
+    for (int64_t iw = first_w; iw < W; iw += static_cast<int64_t>(gridDim.x) * blockDim.x * K) {
+        const bool left = iw > 0, right = iw + K < W;
+        for (int64_t ih = first_h; ih < H; ih += static_cast<int64_t>(gridDim.y) * blockDim.y) {
+            for (int64_t nc = blockIdx.z; nc < NC; nc += gridDim.z) {
+                const int64_t dst = (nc * H + ih) * W + iw;
+                const int64_t src = (nc * H + ih) * 2 * oW + 2 * iw;
+                float acc[K] = {};
+                auto add_row = [&](int64_t off, float wy) {
+                    // One aligned 16-byte center per vector thread. Only the
+                    // outer halo samples need scalar reads from adjacent tiles.
+                    float v[2 * K + 2];
+                    if constexpr (K == 1) {
+                        v[1] = load_elem_f32<DTYPE>(dy, off);
+                        v[2] = load_elem_f32<DTYPE>(dy, off + 1);
+                    } else if constexpr (DTYPE == 0) {
+                        float4 p = reinterpret_cast<const float4*>(dy)[off / 4];
+                        v[1] = p.x; v[2] = p.y; v[3] = p.z; v[4] = p.w;
+                    } else {
+                        uint4 p = reinterpret_cast<const uint4*>(dy)[off / 8];
+                        unpack_pair_16f<DTYPE == 2>(p.x, v[1], v[2]);
+                        unpack_pair_16f<DTYPE == 2>(p.y, v[3], v[4]);
+                        unpack_pair_16f<DTYPE == 2>(p.z, v[5], v[6]);
+                        unpack_pair_16f<DTYPE == 2>(p.w, v[7], v[8]);
+                    }
+                    v[0] = left ? load_elem_f32<DTYPE>(dy, off - 1) : 0.0f;
+                    if constexpr (!TF)
+                        v[2 * K + 1] = right ? load_elem_f32<DTYPE>(dy, off + 2 * K) : 0.0f;
+                    #pragma unroll
+                    for (int j = 0; j < K; ++j) {
+                        const float* p = v + 2 * j;
+                        const bool last = j == K - 1 && !right;
+                        // Apply the full 2D weight before adding. An unscaled
+                        // row can overflow even when its contribution is finite.
+                        if constexpr (TF) {
+                            const float side = 0.5f * wy;
+                            acc[j] += side * p[0] + wy * p[1] + (last ? wy : side) * p[2];
+                        } else {
+                            const float outer = 0.25f * wy, inner = 0.75f * wy;
+                            const float wa = (j == 0 && !left) ? wy : inner;
+                            const float wb = last ? wy : inner;
+                            acc[j] += outer * p[0] + wa * p[1] + wb * p[2] + outer * p[3];
+                        }
+                    }
+                };
+                if (ih > 0) add_row(src - oW, TF ? 0.5f : 0.25f);
+                add_row(src, (TF || ih == 0) ? 1.0f : 0.75f);
+                add_row(src + oW, ih == H - 1 ? 1.0f : (TF ? 0.5f : 0.75f));
+                if (!TF && ih + 1 < H) add_row(src + 2 * oW, 0.25f);
+
+                // Finite FP16 samples cannot overflow a float accumulator.
+                if constexpr (DTYPE != 1) {
+                    bool nonfinite = false;
+                    #pragma unroll
+                    for (int j = 0; j < K; ++j) nonfinite |= !::isfinite(acc[j]);
+                    if (__builtin_expect(nonfinite, 0)) {
+                        #pragma unroll
+                        for (int j = 0; j < K; ++j) {
+                            if (!::isfinite(acc[j]))
+                                acc[j] = resize_2x_bwd_wide<DTYPE, TF>(dy, src + 2 * j, ih, iw + j, H, W);
+                        }
+                    }
+                }
+
+                if constexpr (K == 1) {
+                    store_elem_f32<DTYPE>(dx, dst, acc[0]);
+                } else if constexpr (DTYPE == 0) {
+                    reinterpret_cast<float2*>(dx)[dst / 2] = make_float2(acc[0], acc[1]);
+                } else {
+                    reinterpret_cast<uint2*>(dx)[dst / 4] = make_uint2(
+                        pack_pair_16f<DTYPE == 2>(acc[0], acc[1]),
+                        pack_pair_16f<DTYPE == 2>(acc[2], acc[3]));
+                }
+            }
         }
     }
 }
 
-template <int DTYPE, int MODE>
+template <int DTYPE, int K>
+static void launch_resize_bilinear_2x_bwd(
+    const void* dy, void* dx, int64_t NC, int64_t H, int64_t W, int tf_mode
+) {
+    const int64_t tiles = W / K;
+    const unsigned bx = tiles <= 8 ? 8u : (tiles <= 16 ? 16u : 32u);
+    const unsigned by = 256u / bx;
+    dim3 block(bx, by);
+    const dim3 grid = resize_grid(tiles, H, NC, block);
+    if (tf_mode)
+        k_resize_bilinear_2x_bwd<DTYPE, true, K><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, H, W);
+    else
+        k_resize_bilinear_2x_bwd<DTYPE, false, K><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, H, W);
+}
+
+template <int DTYPE>
+static void resize_bilinear_2x_bwd(
+    const void* dy, void* dx, int64_t NC, int64_t H, int64_t W, int tf_mode
+) {
+    // W divisible by K keeps every dy row (2*W elements) 16-byte aligned
+    // and every dx row 8-byte aligned. Views may have an offset base.
+    constexpr int K = DTYPE == 0 ? 2 : 4;
+    if (W % K == 0 && is_aligned16(dy) && (reinterpret_cast<uintptr_t>(dx) & 7u) == 0)
+        launch_resize_bilinear_2x_bwd<DTYPE, K>(dy, dx, NC, H, W, tf_mode);
+    else
+        launch_resize_bilinear_2x_bwd<DTYPE, 1>(dy, dx, NC, H, W, tf_mode);
+}
+
+template <int DTYPE, int MODE, bool EXACT_2X = false, bool STRIDE = false>
 __global__ __launch_bounds__(256) void k_resize_2d_bwd_t(
     const void* __restrict__ dyp, void* __restrict__ dxp,
     int64_t NC, int64_t H, int64_t W, int64_t oH, int64_t oW,
     int align, int tf_mode
 ) {
-    const int64_t ow = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const int64_t oh = static_cast<int64_t>(blockIdx.y) * blockDim.y + threadIdx.y;
-    if (ow >= oW || oh >= oH) return;
-    const int64_t oHW = oH * oW, HW = H * W;
-    const int64_t out_off = oh * oW + ow;
-    if constexpr (MODE == 1 || MODE == 2) {
-        int64_t ih = (MODE == 1) ? ((oh * H) / oH) : (((2LL * oh + 1LL) * H) / (2LL * oH));
-        int64_t iw = (MODE == 1) ? ((ow * W) / oW) : (((2LL * ow + 1LL) * W) / (2LL * oW));
-        if (ih >= H) ih = H - 1;
-        if (iw >= W) iw = W - 1;
-        int64_t src_off = ih * W + iw;
-        for (int64_t nc = blockIdx.z; nc < NC; nc += gridDim.z) {
-            float g = load_elem_f32<DTYPE>(dyp, nc * oHW + out_off);
-            atomic_add_vp<DTYPE>(dxp, nc * HW + src_off, g);
-        }
-    } else {
-        float x, y;
-        if (align) {
-            x = (static_cast<float>(oh) * static_cast<float>(H - 1)) / static_cast<float>(oH > 1 ? oH - 1 : 1);
-            y = (static_cast<float>(ow) * static_cast<float>(W - 1)) / static_cast<float>(oW > 1 ? oW - 1 : 1);
-        } else if (tf_mode) {
-            x = (static_cast<float>(oh) * static_cast<float>(H)) / static_cast<float>(oH);
-            y = (static_cast<float>(ow) * static_cast<float>(W)) / static_cast<float>(oW);
-            if (oH > H) { if (x < 0.0f) x = 0.0f; if (x > static_cast<float>(H - 1)) x = static_cast<float>(H - 1); }
-            if (oW > W) { if (y < 0.0f) y = 0.0f; if (y > static_cast<float>(W - 1)) y = static_cast<float>(W - 1); }
+    resize_spatial_tiles<STRIDE>(oW, oH, [&](int64_t ow, int64_t oh) {
+        const int64_t oHW = oH * oW, HW = H * W;
+        const int64_t out_off = oh * oW + ow;
+        if constexpr (MODE == 1 || MODE == 2) {
+            int64_t ih = (MODE == 1) ? ((oh * H) / oH) : (((2LL * oh + 1LL) * H) / (2LL * oH));
+            int64_t iw = (MODE == 1) ? ((ow * W) / oW) : (((2LL * ow + 1LL) * W) / (2LL * oW));
+            if (ih >= H) ih = H - 1;
+            if (iw >= W) iw = W - 1;
+            int64_t src_off = ih * W + iw;
+            for (int64_t nc = blockIdx.z; nc < NC; nc += gridDim.z) {
+                float g = load_elem_f32<DTYPE>(dyp, nc * oHW + out_off);
+                atomic_add_vp<DTYPE>(dxp, nc * HW + src_off, g);
+            }
+        } else if constexpr (EXACT_2X) {
+            const ResizeAxis h = resize_axis(oh, H, oH, 0, tf_mode);
+            const ResizeAxis w = resize_axis(ow, W, oW, 0, tf_mode);
+            const float dh = 1.0f - h.frac, dw = 1.0f - w.frac;
+            for (int64_t nc = blockIdx.z; nc < NC; nc += gridDim.z) {
+                float g = load_elem_f32<DTYPE>(dyp, nc * oHW + out_off);
+                int64_t pbase = nc * HW;
+                atomic_add_vp<DTYPE>(dxp, pbase + h.lo * W + w.lo, g * dh * dw);
+                if (h.frac != 0.0f)
+                    atomic_add_vp<DTYPE>(dxp, pbase + h.hi * W + w.lo, g * h.frac * dw);
+                if (w.frac != 0.0f) {
+                    atomic_add_vp<DTYPE>(dxp, pbase + h.lo * W + w.hi, g * dh * w.frac);
+                    if (h.frac != 0.0f)
+                        atomic_add_vp<DTYPE>(dxp, pbase + h.hi * W + w.hi, g * h.frac * w.frac);
+                }
+            }
         } else {
-            x = ((static_cast<float>(oh) + 0.5f) * static_cast<float>(H)) / static_cast<float>(oH) - 0.5f;
-            y = ((static_cast<float>(ow) + 0.5f) * static_cast<float>(W)) / static_cast<float>(oW) - 0.5f;
-            if (oH > H) { if (x < 0.0f) x = 0.0f; if (x > static_cast<float>(H - 1)) x = static_cast<float>(H - 1); }
-            if (oW > W) { if (y < 0.0f) y = 0.0f; if (y > static_cast<float>(W - 1)) y = static_cast<float>(W - 1); }
+            float x, y;
+            if (align) {
+                x = (static_cast<float>(oh) * static_cast<float>(H - 1)) / static_cast<float>(oH > 1 ? oH - 1 : 1);
+                y = (static_cast<float>(ow) * static_cast<float>(W - 1)) / static_cast<float>(oW > 1 ? oW - 1 : 1);
+            } else if (tf_mode) {
+                x = (static_cast<float>(oh) * static_cast<float>(H)) / static_cast<float>(oH);
+                y = (static_cast<float>(ow) * static_cast<float>(W)) / static_cast<float>(oW);
+                if (oH > H) { if (x < 0.0f) x = 0.0f; if (x > static_cast<float>(H - 1)) x = static_cast<float>(H - 1); }
+                if (oW > W) { if (y < 0.0f) y = 0.0f; if (y > static_cast<float>(W - 1)) y = static_cast<float>(W - 1); }
+            } else {
+                x = ((static_cast<float>(oh) + 0.5f) * static_cast<float>(H)) / static_cast<float>(oH) - 0.5f;
+                y = ((static_cast<float>(ow) + 0.5f) * static_cast<float>(W)) / static_cast<float>(oW) - 0.5f;
+                if (oH > H) { if (x < 0.0f) x = 0.0f; if (x > static_cast<float>(H - 1)) x = static_cast<float>(H - 1); }
+                if (oW > W) { if (y < 0.0f) y = 0.0f; if (y > static_cast<float>(W - 1)) y = static_cast<float>(W - 1); }
+            }
+            int64_t fx = static_cast<int64_t>(::floorf(x)), fy = static_cast<int64_t>(::floorf(y));
+            int64_t cx = fx + 1, cy = fy + 1;
+            float dx_w = x - static_cast<float>(fx), dy_w = y - static_cast<float>(fy);
+            float dnx = 1.0f - dx_w, dny = 1.0f - dy_w;
+            if (fx < 0) fx = 0; else if (fx >= H) fx = H - 1;
+            if (cx < 0) cx = 0; else if (cx >= H) cx = H - 1;
+            if (fy < 0) fy = 0; else if (fy >= W) fy = W - 1;
+            if (cy < 0) cy = 0; else if (cy >= W) cy = W - 1;
+            for (int64_t nc = blockIdx.z; nc < NC; nc += gridDim.z) {
+                float g = load_elem_f32<DTYPE>(dyp, nc * oHW + out_off);
+                int64_t pbase = nc * HW;
+                atomic_add_vp<DTYPE>(dxp, pbase + fx * W + fy, g * dnx * dny);
+                atomic_add_vp<DTYPE>(dxp, pbase + cx * W + fy, g * dx_w * dny);
+                atomic_add_vp<DTYPE>(dxp, pbase + fx * W + cy, g * dnx * dy_w);
+                atomic_add_vp<DTYPE>(dxp, pbase + cx * W + cy, g * dx_w * dy_w);
+            }
         }
-        int64_t fx = static_cast<int64_t>(::floorf(x)), fy = static_cast<int64_t>(::floorf(y));
-        int64_t cx = fx + 1, cy = fy + 1;
-        float dx_w = x - static_cast<float>(fx), dy_w = y - static_cast<float>(fy);
-        float dnx = 1.0f - dx_w, dny = 1.0f - dy_w;
-        if (fx < 0) fx = 0; else if (fx >= H) fx = H - 1;
-        if (cx < 0) cx = 0; else if (cx >= H) cx = H - 1;
-        if (fy < 0) fy = 0; else if (fy >= W) fy = W - 1;
-        if (cy < 0) cy = 0; else if (cy >= W) cy = W - 1;
-        for (int64_t nc = blockIdx.z; nc < NC; nc += gridDim.z) {
-            float g = load_elem_f32<DTYPE>(dyp, nc * oHW + out_off);
-            int64_t pbase = nc * HW;
-            atomic_add_vp<DTYPE>(dxp, pbase + fx * W + fy, g * dnx * dny);
-            atomic_add_vp<DTYPE>(dxp, pbase + cx * W + fy, g * dx_w * dny);
-            atomic_add_vp<DTYPE>(dxp, pbase + fx * W + cy, g * dnx * dy_w);
-            atomic_add_vp<DTYPE>(dxp, pbase + cx * W + cy, g * dx_w * dy_w);
-        }
-    }
+    });
 }
 
 // ---- Pad 4D (forward + exact backward for constant/replicate/reflect/circular) ----
@@ -1338,23 +1556,113 @@ void cuda_fast_grid_sample_2d_bwd(
     checkCudaErrors(cudaGetLastError());
 }
 
+// Keep all flat offsets and byte counts representable before launching.
+// An empty output still needs a zeroed input gradient on the scatter path.
+static inline int64_t checked_resize_nc(
+    int64_t N, int64_t C, int64_t H, int64_t W, int64_t oH, int64_t oW,
+    int dtype_id
+) {
+    CHECK(dtype_id >= 0 && dtype_id <= 2) << "Invalid resize dtype_id" << dtype_id;
+    if (N <= 0 || C <= 0 || H <= 0 || W <= 0) return 0;
+    CHECK(N <= INT64_MAX / C) << "Resize batch/channel product overflow";
+    const int64_t NC = N * C;
+    const int64_t max_elems = std::min<uint64_t>(SIZE_MAX, INT64_MAX) / (dtype_id == 0 ? 4 : 2);
+    CHECK(NC <= max_elems / H / W) << "Resize input byte count overflow";
+    if (oH > 0 && oW > 0) {
+        CHECK(NC <= max_elems / oH / oW) << "Resize output byte count overflow";
+    }
+    return NC;
+}
+
+static inline void checked_nearest_coords(int64_t H, int64_t W, int64_t oH, int64_t oW, int mode) {
+    if (mode != 0) {
+        // Generic nearest / nearest-exact multiply o (or 2*o + 1) by the input size.
+        const int64_t limit = INT64_MAX / (mode == 1 ? 1 : 2);
+        CHECK(H <= limit / oH && W <= limit / oW) << "Resize coordinate overflow";
+    }
+}
+
+static inline bool resize_axis_is_2x(int64_t size, int64_t out) {
+    return out % 2 == 0 && out / 2 == size;
+}
+
+static inline bool resize_is_2x(int64_t H, int64_t W, int64_t oH, int64_t oW) {
+    return resize_axis_is_2x(H, oH) && resize_axis_is_2x(W, oW);
+}
+
+template <bool STRIDE>
+static void launch_resize_2d_generic(
+    const void* x, void* y, int64_t NC, int64_t H, int64_t W, int64_t oH, int64_t oW,
+    int mode, int align_corners, int tf_mode, int dtype_id, bool exact_2x_axis, dim3 grid, dim3 block
+) {
+    if (dtype_id == 0) {
+        if (mode == 0) {
+            if (exact_2x_axis) k_resize_2d_t<0, 0, true, STRIDE><<<grid, block, 0, fast_ops_stream()>>>(x, y, NC, H, W, oH, oW, 0, tf_mode);
+            else               k_resize_2d_t<0, 0, false, STRIDE><<<grid, block, 0, fast_ops_stream()>>>(x, y, NC, H, W, oH, oW, align_corners, tf_mode);
+        }
+        else if (mode == 1) k_resize_2d_t<0, 1, false, STRIDE><<<grid, block, 0, fast_ops_stream()>>>(x, y, NC, H, W, oH, oW, align_corners, tf_mode);
+        else                k_resize_2d_t<0, 2, false, STRIDE><<<grid, block, 0, fast_ops_stream()>>>(x, y, NC, H, W, oH, oW, align_corners, tf_mode);
+    } else if (dtype_id == 1) {
+        if (mode == 0) {
+            if (exact_2x_axis) k_resize_2d_t<1, 0, true, STRIDE><<<grid, block, 0, fast_ops_stream()>>>(x, y, NC, H, W, oH, oW, 0, tf_mode);
+            else               k_resize_2d_t<1, 0, false, STRIDE><<<grid, block, 0, fast_ops_stream()>>>(x, y, NC, H, W, oH, oW, align_corners, tf_mode);
+        }
+        else if (mode == 1) k_resize_2d_t<1, 1, false, STRIDE><<<grid, block, 0, fast_ops_stream()>>>(x, y, NC, H, W, oH, oW, align_corners, tf_mode);
+        else                k_resize_2d_t<1, 2, false, STRIDE><<<grid, block, 0, fast_ops_stream()>>>(x, y, NC, H, W, oH, oW, align_corners, tf_mode);
+    } else if (dtype_id == 2) {
+        if (mode == 0) {
+            if (exact_2x_axis) k_resize_2d_t<2, 0, true, STRIDE><<<grid, block, 0, fast_ops_stream()>>>(x, y, NC, H, W, oH, oW, 0, tf_mode);
+            else               k_resize_2d_t<2, 0, false, STRIDE><<<grid, block, 0, fast_ops_stream()>>>(x, y, NC, H, W, oH, oW, align_corners, tf_mode);
+        }
+        else if (mode == 1) k_resize_2d_t<2, 1, false, STRIDE><<<grid, block, 0, fast_ops_stream()>>>(x, y, NC, H, W, oH, oW, align_corners, tf_mode);
+        else                k_resize_2d_t<2, 2, false, STRIDE><<<grid, block, 0, fast_ops_stream()>>>(x, y, NC, H, W, oH, oW, align_corners, tf_mode);
+    }
+}
+
+template <bool STRIDE>
+static void launch_resize_2d_bwd_generic(
+    const void* dy, void* dx, int64_t NC, int64_t H, int64_t W, int64_t oH, int64_t oW,
+    int mode, int align_corners, int tf_mode, int dtype_id, bool exact_2x_axis, dim3 grid, dim3 block
+) {
+    if (dtype_id == 0) {
+        if (mode == 0) {
+            if (exact_2x_axis) k_resize_2d_bwd_t<0, 0, true, STRIDE><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, H, W, oH, oW, 0, tf_mode);
+            else               k_resize_2d_bwd_t<0, 0, false, STRIDE><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, H, W, oH, oW, align_corners, tf_mode);
+        }
+        else if (mode == 1) k_resize_2d_bwd_t<0, 1, false, STRIDE><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, H, W, oH, oW, align_corners, tf_mode);
+        else                k_resize_2d_bwd_t<0, 2, false, STRIDE><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, H, W, oH, oW, align_corners, tf_mode);
+    } else if (dtype_id == 1) {
+        if (mode == 0) {
+            if (exact_2x_axis) k_resize_2d_bwd_t<1, 0, true, STRIDE><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, H, W, oH, oW, 0, tf_mode);
+            else               k_resize_2d_bwd_t<1, 0, false, STRIDE><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, H, W, oH, oW, align_corners, tf_mode);
+        }
+        else if (mode == 1) k_resize_2d_bwd_t<1, 1, false, STRIDE><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, H, W, oH, oW, align_corners, tf_mode);
+        else                k_resize_2d_bwd_t<1, 2, false, STRIDE><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, H, W, oH, oW, align_corners, tf_mode);
+    } else if (dtype_id == 2) {
+        if (mode == 0) {
+            if (exact_2x_axis) k_resize_2d_bwd_t<2, 0, true, STRIDE><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, H, W, oH, oW, 0, tf_mode);
+            else               k_resize_2d_bwd_t<2, 0, false, STRIDE><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, H, W, oH, oW, align_corners, tf_mode);
+        }
+        else if (mode == 1) k_resize_2d_bwd_t<2, 1, false, STRIDE><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, H, W, oH, oW, align_corners, tf_mode);
+        else                k_resize_2d_bwd_t<2, 2, false, STRIDE><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, H, W, oH, oW, align_corners, tf_mode);
+    }
+}
+
 void cuda_fast_resize_2d_t(
     const void* x, void* y,
     int64_t N, int64_t C, int64_t H, int64_t W, int64_t oH, int64_t oW,
     int mode, int align_corners, int tf_mode, int dtype_id
 ) {
-    int64_t NC = N * C;
+    const int64_t NC = checked_resize_nc(N, C, H, W, oH, oW, dtype_id);
     if (NC <= 0 || oH <= 0 || oW <= 0) return;
-    if (mode == 0 && !align_corners && !tf_mode && oH == H * 2 && oW == W * 2
+    if (mode == 0 && !align_corners && !tf_mode && resize_is_2x(H, W, oH, oW)
             && is_aligned16(x) && is_aligned16(y)) {
         if (dtype_id == 0 && W >= 2 && (W & 1) == 0) {
             int64_t ow4_n = W >> 1;
             unsigned bx = (ow4_n <= 8) ? 8u : ((ow4_n <= 16) ? 16u : 32u);
             unsigned by = 256u / bx;
             dim3 block(bx, by);
-            dim3 grid(static_cast<unsigned>((ow4_n + bx - 1) / bx),
-                      static_cast<unsigned>((H + by - 1) / by),
-                      static_cast<unsigned>(std::min<int64_t>(NC, 65535)));
+            const dim3 grid = resize_grid(ow4_n, H, NC, block);
             k_resize_bilinear_2x_f32<<<grid, block, 0, fast_ops_stream()>>>(
                 static_cast<const float*>(x), static_cast<float*>(y), NC, H, W);
             checkCudaErrors(cudaGetLastError());
@@ -1365,9 +1673,7 @@ void cuda_fast_resize_2d_t(
             unsigned bx = (ow8_n <= 8) ? 8u : ((ow8_n <= 16) ? 16u : 32u);
             unsigned by = 256u / bx;
             dim3 block(bx, by);
-            dim3 grid(static_cast<unsigned>((ow8_n + bx - 1) / bx),
-                      static_cast<unsigned>((H + by - 1) / by),
-                      static_cast<unsigned>(std::min<int64_t>(NC, 65535)));
+            const dim3 grid = resize_grid(ow8_n, H, NC, block);
             if (dtype_id == 1) {
                 k_resize_bilinear_2x_16f<false><<<grid, block, 0, fast_ops_stream()>>>(
                     static_cast<const uint16_t*>(x), static_cast<uint16_t*>(y), NC, H, W);
@@ -1379,15 +1685,13 @@ void cuda_fast_resize_2d_t(
             return;
         }
     }
-    if ((mode == 1 || mode == 2) && oH == H * 2 && oW == W * 2 && is_aligned16(x) && is_aligned16(y)) {
+    if ((mode == 1 || mode == 2) && resize_is_2x(H, W, oH, oW) && is_aligned16(x) && is_aligned16(y)) {
         if (dtype_id == 0 && (W & 1) == 0) {
             int64_t ow4_n = W >> 1;
             unsigned bx = (ow4_n <= 8) ? 8u : ((ow4_n <= 16) ? 16u : 32u);
             unsigned by = 256u / bx;
             dim3 block(bx, by);
-            dim3 grid(static_cast<unsigned>((ow4_n + bx - 1) / bx),
-                      static_cast<unsigned>((H + by - 1) / by),
-                      static_cast<unsigned>(std::min<int64_t>(NC, 65535)));
+            const dim3 grid = resize_grid(ow4_n, H, NC, block);
             k_resize_nearest_2x_f32<<<grid, block, 0, fast_ops_stream()>>>(
                 static_cast<const float*>(x), static_cast<float*>(y), NC, H, W);
             checkCudaErrors(cudaGetLastError());
@@ -1398,32 +1702,22 @@ void cuda_fast_resize_2d_t(
             unsigned bx = (ow8_n <= 8) ? 8u : ((ow8_n <= 16) ? 16u : 32u);
             unsigned by = 256u / bx;
             dim3 block(bx, by);
-            dim3 grid(static_cast<unsigned>((ow8_n + bx - 1) / bx),
-                      static_cast<unsigned>((H + by - 1) / by),
-                      static_cast<unsigned>(std::min<int64_t>(NC, 65535)));
+            const dim3 grid = resize_grid(ow8_n, H, NC, block);
             k_resize_nearest_2x_16f<<<grid, block, 0, fast_ops_stream()>>>(
                 static_cast<const uint16_t*>(x), static_cast<uint16_t*>(y), NC, H, W);
             checkCudaErrors(cudaGetLastError());
             return;
         }
     }
+    checked_nearest_coords(H, W, oH, oW, mode);
+    const bool exact_2x_axis = (mode == 0 && !align_corners
+        && (resize_axis_is_2x(H, oH) || resize_axis_is_2x(W, oW)));
     dim3 block(32, 8);
-    dim3 grid(static_cast<unsigned>((oW + 31) / 32),
-              static_cast<unsigned>((oH + 7) / 8),
-              static_cast<unsigned>(std::min<int64_t>(NC, 65535)));
-    if (dtype_id == 0) {
-        if (mode == 0)      k_resize_2d_t<0, 0><<<grid, block, 0, fast_ops_stream()>>>(x, y, NC, H, W, oH, oW, align_corners, tf_mode);
-        else if (mode == 1) k_resize_2d_t<0, 1><<<grid, block, 0, fast_ops_stream()>>>(x, y, NC, H, W, oH, oW, align_corners, tf_mode);
-        else                k_resize_2d_t<0, 2><<<grid, block, 0, fast_ops_stream()>>>(x, y, NC, H, W, oH, oW, align_corners, tf_mode);
-    } else if (dtype_id == 1) {
-        if (mode == 0)      k_resize_2d_t<1, 0><<<grid, block, 0, fast_ops_stream()>>>(x, y, NC, H, W, oH, oW, align_corners, tf_mode);
-        else if (mode == 1) k_resize_2d_t<1, 1><<<grid, block, 0, fast_ops_stream()>>>(x, y, NC, H, W, oH, oW, align_corners, tf_mode);
-        else                k_resize_2d_t<1, 2><<<grid, block, 0, fast_ops_stream()>>>(x, y, NC, H, W, oH, oW, align_corners, tf_mode);
-    } else if (dtype_id == 2) {
-        if (mode == 0)      k_resize_2d_t<2, 0><<<grid, block, 0, fast_ops_stream()>>>(x, y, NC, H, W, oH, oW, align_corners, tf_mode);
-        else if (mode == 1) k_resize_2d_t<2, 1><<<grid, block, 0, fast_ops_stream()>>>(x, y, NC, H, W, oH, oW, align_corners, tf_mode);
-        else                k_resize_2d_t<2, 2><<<grid, block, 0, fast_ops_stream()>>>(x, y, NC, H, W, oH, oW, align_corners, tf_mode);
-    }
+    const dim3 grid = resize_grid(oW, oH, NC, block);
+    if (oW > 65535LL * 32 || oH > 65535LL * 8)
+        launch_resize_2d_generic<true>(x, y, NC, H, W, oH, oW, mode, align_corners, tf_mode, dtype_id, exact_2x_axis, grid, block);
+    else
+        launch_resize_2d_generic<false>(x, y, NC, H, W, oH, oW, mode, align_corners, tf_mode, dtype_id, exact_2x_axis, grid, block);
     checkCudaErrors(cudaGetLastError());
 }
 
@@ -1432,29 +1726,27 @@ void cuda_fast_resize_2d_bwd(
     int64_t N, int64_t C, int64_t H, int64_t W, int64_t oH, int64_t oW,
     int mode, int align_corners, int tf_mode, int dtype_id
 ) {
-    int64_t NC = N * C;
+    const int64_t NC = checked_resize_nc(N, C, H, W, oH, oW, dtype_id);
+    if (NC == 0) return;
+    if (mode == 0 && !align_corners && resize_is_2x(H, W, oH, oW)) {
+        if (dtype_id == 0)      resize_bilinear_2x_bwd<0>(dy, dx, NC, H, W, tf_mode);
+        else if (dtype_id == 1) resize_bilinear_2x_bwd<1>(dy, dx, NC, H, W, tf_mode);
+        else                    resize_bilinear_2x_bwd<2>(dy, dx, NC, H, W, tf_mode);
+        checkCudaErrors(cudaGetLastError());
+        return;
+    }
     int elem_bytes = (dtype_id == 0) ? 4 : 2;
-    if (NC * H * W > 0) {
-        checkCudaErrors(cudaMemsetAsync(dx, 0, static_cast<size_t>(NC * H * W * elem_bytes), fast_ops_stream()));
-    }
-    if (NC <= 0 || oH <= 0 || oW <= 0) return;
+    checkCudaErrors(cudaMemsetAsync(dx, 0, static_cast<size_t>(NC * H * W * elem_bytes), fast_ops_stream()));
+    if (oH <= 0 || oW <= 0) return;
+    checked_nearest_coords(H, W, oH, oW, mode);
+    const bool exact_2x_axis = (mode == 0 && !align_corners
+        && (resize_axis_is_2x(H, oH) || resize_axis_is_2x(W, oW)));
     dim3 block(32, 8);
-    dim3 grid(static_cast<unsigned>((oW + 31) / 32),
-              static_cast<unsigned>((oH + 7) / 8),
-              static_cast<unsigned>(std::min<int64_t>(NC, 65535)));
-    if (dtype_id == 0) {
-        if (mode == 0)      k_resize_2d_bwd_t<0, 0><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, H, W, oH, oW, align_corners, tf_mode);
-        else if (mode == 1) k_resize_2d_bwd_t<0, 1><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, H, W, oH, oW, align_corners, tf_mode);
-        else                k_resize_2d_bwd_t<0, 2><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, H, W, oH, oW, align_corners, tf_mode);
-    } else if (dtype_id == 1) {
-        if (mode == 0)      k_resize_2d_bwd_t<1, 0><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, H, W, oH, oW, align_corners, tf_mode);
-        else if (mode == 1) k_resize_2d_bwd_t<1, 1><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, H, W, oH, oW, align_corners, tf_mode);
-        else                k_resize_2d_bwd_t<1, 2><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, H, W, oH, oW, align_corners, tf_mode);
-    } else if (dtype_id == 2) {
-        if (mode == 0)      k_resize_2d_bwd_t<2, 0><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, H, W, oH, oW, align_corners, tf_mode);
-        else if (mode == 1) k_resize_2d_bwd_t<2, 1><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, H, W, oH, oW, align_corners, tf_mode);
-        else                k_resize_2d_bwd_t<2, 2><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, H, W, oH, oW, align_corners, tf_mode);
-    }
+    const dim3 grid = resize_grid(oW, oH, NC, block);
+    if (oW > 65535LL * 32 || oH > 65535LL * 8)
+        launch_resize_2d_bwd_generic<true>(dy, dx, NC, H, W, oH, oW, mode, align_corners, tf_mode, dtype_id, exact_2x_axis, grid, block);
+    else
+        launch_resize_2d_bwd_generic<false>(dy, dx, NC, H, W, oH, oW, mode, align_corners, tf_mode, dtype_id, exact_2x_axis, grid, block);
     checkCudaErrors(cudaGetLastError());
 }
 
