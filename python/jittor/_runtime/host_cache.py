@@ -12,6 +12,8 @@ During StepCapture tracing (``keep_graph == 2``), a cache hit still counts as a
 host readback so value-dependent control flow cannot be replayed.
 """
 
+import weakref
+
 import numpy as np
 
 import jittor as jt
@@ -28,10 +30,20 @@ _MAX_ITER_ELEMS_CUDA = 512
 _MAX_ITER_ELEMS_ACL = 1024
 _MAX_WHERE_BASE_ELEMS = 8192
 
+_INT32_MIN = -(1 << 31)
+_INT32_MAX = (1 << 31) - 1
+_INT64_MIN = -(1 << 63)
+_INT64_MAX = (1 << 63) - 1
+
 # Plain dict keyed by id(var) avoids Var.__setattr__ -> get_tensor_object_state overhead.
 # Store only nonempty versions. The empty guard for externally visible storage
 # must never match, even when the address escaped after a tag was created.
+# Each value is a single atomic (token, tag) pair paired with weakref.finalize
+# (or a __dict__ lifetime guard for non-weakrefable raw jt.Var) so GC immediately
+# evicts dead entries instead of pinning GPU parent tensors in VRAM, and reentrant
+# clears cannot desynchronize tags from their eviction tokens.
 _HOST_TAGS = {}
+_HOST_TAG_SEQ = 0
 _HOST_TAGS_MAX = 4096
 # Snapshot cache keyed by C++ var_ptr (validated by _host_cache_version()) so
 # fresh Python VarHolder wrappers returned by op._inputs() share the exact same
@@ -40,19 +52,70 @@ _HOST_SNAP_NP = {}
 _HOST_SNAP_NP_MAX = 256
 
 
+class _TagLifetime:
+    __slots__ = ("_key", "_token")
+
+    def __init__(self, key, token):
+        self._key = key
+        self._token = token
+
+    def __del__(self):
+        entry = _HOST_TAGS.get(self._key)
+        if entry is not None and entry[0] == self._token:
+            _HOST_TAGS.pop(self._key, None)
+
+
+def _evict_host_tag(key, token):
+    entry = _HOST_TAGS.get(key)
+    if entry is not None and entry[0] == token:
+        _HOST_TAGS.pop(key, None)
+
+
+def _clear_host_tags():
+    # Snapshot values before clearing so any __del__ triggered when old refs drop
+    # runs strictly after _HOST_TAGS is already empty (reentrant registrations
+    # keep their own atomic (token, tag) entry intact).
+    old = list(_HOST_TAGS.values())
+    _HOST_TAGS.clear()
+    del old
+
+
+def _pop_host_tag(key):
+    _HOST_TAGS.pop(key, None)
+
+
+def _weak_or_strong(obj):
+    if isinstance(obj, (int, bool)):
+        return obj
+    try:
+        return weakref.ref(obj)
+    except TypeError:
+        return obj
+
+
+def _deref_var(ref):
+    if isinstance(ref, weakref.ReferenceType):
+        return ref()
+    return ref
+
+
 def _get_or_snap_base_np(base):
     cur_ptr = base.var_ptr
     cur_ver = base._host_cache_version()
-    snap = _HOST_SNAP_NP.get(cur_ptr)
-    if snap is not None and snap[0] == cur_ver:
-        return cur_ptr, cur_ver, snap[1]
+    if cur_ver:
+        snap = _HOST_SNAP_NP.get(cur_ptr)
+        if snap is not None and snap[0] == cur_ver:
+            return cur_ptr, cur_ver, snap[1]
     flat_np = np.ascontiguousarray(base.numpy()).ravel()
     cur_ptr = base.var_ptr
-    cur_ver = base._saved_storage_version()
-    if len(_HOST_SNAP_NP) >= _HOST_SNAP_NP_MAX:
-        _HOST_SNAP_NP.pop(next(iter(_HOST_SNAP_NP)))
-    _HOST_SNAP_NP[cur_ptr] = (cur_ver, flat_np)
+    cur_ver = base._host_cache_version()
+    if cur_ver:
+        if len(_HOST_SNAP_NP) >= _HOST_SNAP_NP_MAX:
+            _HOST_SNAP_NP.pop(next(iter(_HOST_SNAP_NP)))
+        _HOST_SNAP_NP[cur_ptr] = (cur_ver, flat_np)
     return cur_ptr, cur_ver, flat_np
+
+
 _INT_BOOL_STR = {
     "int64": "int64",
     "torch.int64": "int64",
@@ -67,6 +130,105 @@ def _fast_dtype_name(dt):
     return _INT_BOOL_STR.get(str(dt))
 
 
+def _wrap_host_scalar(val, dtype_str):
+    if dtype_str == "bool":
+        return bool(val)
+    iv = int(val)
+    if dtype_str == "int32":
+        return ((iv + (1 << 31)) & 0xFFFFFFFF) - (1 << 31)
+    if dtype_str == "int64":
+        return ((iv + (1 << 63)) & 0xFFFFFFFFFFFFFFFF) - (1 << 63)
+    raise ValueError(f"unsupported host scalar dtype: {dtype_str}")
+
+
+def _eval_host_binary_val(op, vl, vr, out_dt):
+    if op == "eq":
+        return True, bool(vl == vr)
+    if op == "add":
+        if out_dt == "bool":
+            return True, bool(vl or vr)
+        if out_dt in ("int32", "int64"):
+            return True, _wrap_host_scalar(int(vl) + int(vr), out_dt)
+        return False, None
+    if op == "sub":
+        if out_dt in ("int32", "int64"):
+            return True, _wrap_host_scalar(int(vl) - int(vr), out_dt)
+        return False, None
+    return False, None
+
+
+def _host_binary_eligible_dtype(op, left, right):
+    """Shared eligibility and output dtype resolution for both eager and lazy host binary ops.
+
+    Returns ``(out_dt, ref_var, left_is_var, right_is_var)`` or ``None`` when the
+    operation should fall back to normal execution.
+    """
+    if op not in ("eq", "add", "sub"):
+        return None
+    left_is_var = isinstance(left, jt.Var)
+    right_is_var = isinstance(right, jt.Var)
+    if not (left_is_var or right_is_var):
+        return None
+    if left_is_var:
+        if left.ndim != 0:
+            return None
+        dl = _fast_dtype_name(left.dtype)
+        if dl is None:
+            return None
+    else:
+        if not isinstance(left, (int, bool)):
+            return None
+        dl = None
+    if right_is_var:
+        if right.ndim != 0:
+            return None
+        dr = _fast_dtype_name(right.dtype)
+        if dr is None:
+            return None
+    else:
+        if not isinstance(right, (int, bool)):
+            return None
+        dr = None
+    ref_var = left if left_is_var else right
+    if ref_var.placement_backend not in (1, 2):
+        return None
+
+    # PyTorch rejects subtraction involving any boolean operand (bool-bool or mixed int/bool).
+    if op == "sub":
+        if dl == "bool" or dr == "bool":
+            return None
+        if (not left_is_var and isinstance(left, bool)) or (not right_is_var and isinstance(right, bool)):
+            return None
+
+    # Validate Python integer scalar bounds identically for eq, add, and sub so
+    # cold (lazy) and warm (eager) paths never diverge on out-of-range integers.
+    if not (left_is_var and right_is_var):
+        ref_dt = dl if left_is_var else dr
+        py_other = right if left_is_var else left
+        if not isinstance(py_other, bool):
+            if ref_dt == "int32":
+                if not (_INT32_MIN <= py_other <= _INT32_MAX):
+                    return None
+            else:
+                if not (_INT64_MIN <= py_other <= _INT64_MAX):
+                    return None
+
+    if op == "eq":
+        return "bool", ref_var, left_is_var, right_is_var
+    if left_is_var and right_is_var:
+        if dl == "bool" and dr == "bool":
+            return "bool", ref_var, left_is_var, right_is_var
+        out_dt = "int64" if (dl == "int64" or dr == "int64") else "int32"
+        return out_dt, ref_var, left_is_var, right_is_var
+    ref_dt = dl if left_is_var else dr
+    py_other = right if left_is_var else left
+    if ref_dt == "bool":
+        out_dt = "bool" if isinstance(py_other, bool) else "int64"
+    else:
+        out_dt = ref_dt
+    return out_dt, ref_var, left_is_var, right_is_var
+
+
 _BOOL_NP = (np.asarray(False, dtype=np.bool_), np.asarray(True, dtype=np.bool_))
 _INT64_NP_CACHE = {}
 _INT32_NP_CACHE = {}
@@ -74,15 +236,41 @@ _SET_TENSOR_PLACEMENT = jt.core._set_tensor_placement
 _RESET_TENSOR_PLACEMENT = jt.core._reset_tensor_placement
 _SET_CONSTR_PLACEMENT = jt.core._set_construction_placement
 _RESTORE_CONSTR_PLACEMENT = jt.core._restore_construction_placement
+_SET_FRONTEND_TYPE = getattr(jt.core, "_set_tensor_frontend_type", None)
+_RESET_FRONTEND_TYPE = getattr(jt.core, "_reset_tensor_frontend_type", None)
 _OPS_ARRAY = jt.ops.array
 _FAST_GETITEM = jt.core._fast_getitem
 _CUDA_UPLOAD_PACKED_SLICES_I64 = getattr(jt.core, "_cuda_upload_packed_slices_i64", None)
 
 
+def _plain_frontend_type(ref_var):
+    ref_type = type(ref_var)
+    if ref_type is jt.Var:
+        return None
+    return getattr(ref_type, "_frontend_result_type", ref_type)
+
+
 def _set_host_tag(var, tag):
-    if len(_HOST_TAGS) >= _HOST_TAGS_MAX:
-        _HOST_TAGS.clear()
-    _HOST_TAGS[id(var)] = tag
+    global _HOST_TAG_SEQ
+    key = id(var)
+    if key not in _HOST_TAGS and len(_HOST_TAGS) >= _HOST_TAGS_MAX:
+        _clear_host_tags()
+    _HOST_TAG_SEQ += 1
+    token = _HOST_TAG_SEQ
+    _HOST_TAGS[key] = (token, tag)
+    try:
+        weakref.finalize(var, _evict_host_tag, key, token)
+    except TypeError:
+        var.__dict__["_jt_host_tag_guard"] = _TagLifetime(key, token)
+
+
+def _update_host_tag(var, tag):
+    key = id(var)
+    entry = _HOST_TAGS.get(key)
+    if entry is not None:
+        _HOST_TAGS[key] = (entry[0], tag)
+    else:
+        _set_host_tag(var, tag)
 
 
 def _refuse_active_capture():
@@ -121,12 +309,12 @@ def tag_iter_elements(parent, elems):
     if not parent._storage_is_contiguous():
         return elems
     if len(_HOST_TAGS) + numel >= _HOST_TAGS_MAX:
-        _HOST_TAGS.clear()
-    tags = _HOST_TAGS
+        _clear_host_tags()
+    parent_ref = _weak_or_strong(parent)
     for i, elem in enumerate(elems):
         ver = elem._host_cache_version()
         if ver:
-            tags[id(elem)] = ("elem", parent, i, elem.var_ptr, ver)
+            _set_host_tag(elem, ("elem", parent_ref, i, elem.var_ptr, ver))
     return elems
 
 
@@ -141,15 +329,19 @@ def _get_parent_snap_list(parent, allow_sync):
     if not allow_sync or not parent._storage_is_contiguous():
         return None
     arr = parent.numpy().reshape(-1).tolist()
-    parent._jt_host_snap_list = (parent.var_ptr, parent._saved_storage_version(), arr)
+    ver = parent._host_cache_version()
+    if ver:
+        parent._jt_host_snap_list = (parent.var_ptr, ver, arr)
     return arr
 
 
 def read_host_scalar(var, *, allow_sync=True):
     """Return ``(True, py_scalar)`` if ``var`` resolves via the host snapshot cache."""
-    tag = _HOST_TAGS.get(id(var))
-    if tag is None:
+    key = id(var)
+    entry = _HOST_TAGS.get(key)
+    if entry is None:
         return False, None
+    tag = entry[1]
     kind = tag[0]
     if kind == "val":
         _, ptr, ver, val = tag
@@ -157,25 +349,34 @@ def read_host_scalar(var, *, allow_sync=True):
             if jt.flags.keep_graph == 2:
                 _refuse_active_capture()
             return True, val
-        _HOST_TAGS.pop(id(var), None)
+        _pop_host_tag(key)
         return False, None
     if kind == "elem":
-        _, parent, idx, ptr, ver = tag
+        _, parent_ref, idx, ptr, ver = tag
         if var.var_ptr != ptr or var._host_cache_version() != ver:
-            _HOST_TAGS.pop(id(var), None)
+            _pop_host_tag(key)
+            return False, None
+        parent = _deref_var(parent_ref)
+        if parent is None:
+            _pop_host_tag(key)
             return False, None
         arr = _get_parent_snap_list(parent, allow_sync)
         if arr is None or idx >= len(arr):
             return False, None
         val = arr[idx]
-        _HOST_TAGS[id(var)] = ("val", ptr, ver, val)
+        _update_host_tag(var, ("val", ptr, ver, val))
         if jt.flags.keep_graph == 2:
             _refuse_active_capture()
         return True, val
     if kind == "expr":
-        _, op, left, right, ptr, ver = tag
+        _, op, out_dt, left_ref, right_ref, ptr, ver = tag
         if var.var_ptr != ptr or var._host_cache_version() != ver:
-            _HOST_TAGS.pop(id(var), None)
+            _pop_host_tag(key)
+            return False, None
+        left = _deref_var(left_ref)
+        right = _deref_var(right_ref)
+        if left is None or right is None:
+            _pop_host_tag(key)
             return False, None
         if isinstance(left, (int, bool)):
             ok_l, vl = True, left
@@ -189,15 +390,11 @@ def read_host_scalar(var, *, allow_sync=True):
             ok_r, vr = read_host_scalar(right, allow_sync=allow_sync)
         if not ok_r:
             return False, None
-        if op == "eq":
-            val = bool(vl == vr)
-        elif op == "add":
-            val = int(vl) + int(vr)
-        elif op == "sub":
-            val = int(vl) - int(vr)
-        else:
+        ok_val, val = _eval_host_binary_val(op, vl, vr, out_dt)
+        if not ok_val:
+            _pop_host_tag(key)
             return False, None
-        _HOST_TAGS[id(var)] = ("val", ptr, ver, val)
+        _update_host_tag(var, ("val", ptr, ver, val))
         if jt.flags.keep_graph == 2:
             _refuse_active_capture()
         return True, val
@@ -207,6 +404,7 @@ def read_host_scalar(var, *, allow_sync=True):
 def _get_np_scalar(val, dtype_str):
     if dtype_str == "bool":
         return _BOOL_NP[1 if val else 0]
+    val = _wrap_host_scalar(val, dtype_str)
     if dtype_str == "int64":
         if 0 <= val <= 4096:
             arr = _INT64_NP_CACHE.get(val)
@@ -227,6 +425,7 @@ def _get_np_scalar(val, dtype_str):
 
 
 def _make_host_scalar_var(val, dtype_str, ref_var):
+    val = _wrap_host_scalar(val, dtype_str)
     np_val = _get_np_scalar(val, dtype_str)
     need_i64 = dtype_str == "int64"
     dev = ref_var.device_id
@@ -234,6 +433,12 @@ def _make_host_scalar_var(val, dtype_str, ref_var):
         dev = 0
     flags = jt.flags
     pb = int(ref_var.placement_backend)
+    fe_type = _plain_frontend_type(ref_var)
+    fe_tok = (
+        _SET_FRONTEND_TYPE(fe_type)
+        if fe_type is not None and _SET_FRONTEND_TYPE is not None
+        else None
+    )
     tok = _SET_TENSOR_PLACEMENT(pb, dev)
     prev_place = _SET_CONSTR_PLACEMENT(pb, dev)
     if need_i64:
@@ -245,14 +450,20 @@ def _make_host_scalar_var(val, dtype_str, ref_var):
             flags.auto_convert_64_to_32 = prev64
             _RESTORE_CONSTR_PLACEMENT(prev_place)
             _RESET_TENSOR_PLACEMENT(tok)
+            if fe_tok is not None:
+                _RESET_FRONTEND_TYPE(fe_tok)
     else:
         try:
             out = _OPS_ARRAY(np_val).stop_grad()
         finally:
             _RESTORE_CONSTR_PLACEMENT(prev_place)
             _RESET_TENSOR_PLACEMENT(tok)
+            if fe_tok is not None:
+                _RESET_FRONTEND_TYPE(fe_tok)
     out._torch_0d = True
-    _set_host_tag(out, ("val", out.var_ptr, out._saved_storage_version(), val))
+    out_ver = out._host_cache_version()
+    if out_ver:
+        _set_host_tag(out, ("val", out.var_ptr, out_ver, val))
     return out
 
 
@@ -266,29 +477,10 @@ def try_host_scalar_binary(op, left, right, fallback_builder=None):
     """
     if not jt.flags.no_grad:
         return None
-    left_is_var = isinstance(left, jt.Var)
-    right_is_var = isinstance(right, jt.Var)
-    if left_is_var and left.ndim != 0:
+    resolved = _host_binary_eligible_dtype(op, left, right)
+    if resolved is None:
         return None
-    if right_is_var and right.ndim != 0:
-        return None
-    if not left_is_var and not isinstance(left, (int, bool)):
-        return None
-    if not right_is_var and not isinstance(right, (int, bool)):
-        return None
-    ref_var = left if left_is_var else right
-    if ref_var.placement_backend not in (1, 2):
-        return None
-    dl = None
-    if left_is_var:
-        dl = _fast_dtype_name(left.dtype)
-        if dl is None:
-            return None
-    dr = None
-    if right_is_var:
-        dr = _fast_dtype_name(right.dtype)
-        if dr is None:
-            return None
+    out_dt, ref_var, left_is_var, right_is_var = resolved
     # Fast check: try resolving both sides WITHOUT triggering a new sync.
     if _capture_allows_host_eval():
         ok_l, vl = (True, left) if not left_is_var else read_host_scalar(left, allow_sync=False)
@@ -297,27 +489,9 @@ def try_host_scalar_binary(op, left, right, fallback_builder=None):
         ok_l, vl = False, None
         ok_r, vr = False, None
     if ok_l and ok_r:
-        if op == "eq":
-            return _make_host_scalar_var(bool(vl == vr), "bool", ref_var)
-        if op == "add":
-            # Promote int32/int64/bool to match torch promotion rules.
-            if left_is_var and right_is_var:
-                if dl == "bool" and dr == "bool":
-                    return _make_host_scalar_var(bool(vl or vr), "bool", ref_var)
-                out_dt = "int64" if (dl == "int64" or dr == "int64") else ("int32" if (dl == "int32" or dr == "int32") else "int64")
-            else:
-                ref_dt = dl if left_is_var else dr
-                if ref_dt == "bool" and isinstance(vl if not left_is_var else vr, bool):
-                    return _make_host_scalar_var(bool(vl or vr), "bool", ref_var)
-                out_dt = "int64" if ref_dt == "bool" else ref_dt
-            return _make_host_scalar_var(int(vl) + int(vr), out_dt, ref_var)
-        if op == "sub":
-            if left_is_var and right_is_var:
-                out_dt = "int64" if (dl == "int64" or dr == "int64") else ("int32" if (dl == "int32" or dr == "int32") else "int64")
-            else:
-                ref_dt = dl if left_is_var else dr
-                out_dt = "int64" if ref_dt == "bool" else ref_dt
-            return _make_host_scalar_var(int(vl) - int(vr), out_dt, ref_var)
+        ok_val, val = _eval_host_binary_val(op, vl, vr, out_dt)
+        if ok_val:
+            return _make_host_scalar_var(val, out_dt, ref_var)
         return None
 
     # One side is an unsnapshotted ``elem`` (first iteration of a loop).
@@ -325,19 +499,34 @@ def try_host_scalar_binary(op, left, right, fallback_builder=None):
     # is called next, it snapshots the parent ONCE without running the GPU scalar op!
     if fallback_builder is not None:
         out = fallback_builder()
-        if isinstance(out, jt.Var) and out.ndim == 0:
-            _set_host_tag(out, ("expr", op, left, right, out.var_ptr, out._saved_storage_version()))
+        tag_lazy_host_expr(out, op, left, right)
         return out
     return None
 
 
 def tag_lazy_host_expr(out, op, left, right):
     """Attach a lazy host-evaluable ``expr`` tag to a 0-d CUDA int/bool fallback output."""
-    if (isinstance(out, jt.Var) and out.ndim == 0 and jt.flags.no_grad
-            and out.placement_backend in (1, 2)
-            and _fast_dtype_name(out.dtype) in _INT_BOOL_DTYPES):
-        _set_host_tag(out, ("expr", op, left, right, out.var_ptr, out._saved_storage_version()))
+    if not (isinstance(out, jt.Var) and out.ndim == 0 and jt.flags.no_grad
+            and out.placement_backend in (1, 2)):
+        return out
+    resolved = _host_binary_eligible_dtype(op, left, right)
+    if resolved is None:
+        return out
+    expected_dt = resolved[0]
+    out_dt = _fast_dtype_name(out.dtype)
+    if out_dt != expected_dt:
+        return out
+    out_ver = out._host_cache_version()
+    if out_ver:
+        _set_host_tag(
+            out,
+            ("expr", op, out_dt, _weak_or_strong(left), _weak_or_strong(right), out.var_ptr, out_ver),
+        )
     return out
+
+
+def _clone_where_pair(pair):
+    return (pair[0].clone(), pair[1].clone())
 
 
 def try_host_where(condition):
@@ -355,14 +544,15 @@ def try_host_where(condition):
     entry = getattr(base, "_jt_host_where_3d", None)
     if entry is not None:
         cur_ptr, cur_ver, c_shape, c_strides, off_div, n_buckets, pairs, packed_cuda, packed_ver = entry
-        if (base.var_ptr == cur_ptr and base._host_cache_version() == cur_ver
+        if (cur_ver and packed_ver
+                and base.var_ptr == cur_ptr and base._host_cache_version() == cur_ver
                 and condition.shape == c_shape and condition._storage_strides() == c_strides
                 and packed_cuda._host_cache_version() == packed_ver):
             off = condition._storage_offset()
             bk = off if off_div == 1 else (off // off_div if (off >= 0 and off % off_div == 0) else -1)
             if 0 <= bk < n_buckets:
                 _refuse_active_capture()
-                return pairs[bk]
+                return _clone_where_pair(pairs[bk])
     dt = _fast_dtype_name(condition.dtype)
     if dt not in _INT_BOOL_DTYPES:
         return None
@@ -396,12 +586,13 @@ def try_host_where(condition):
 
     _refuse_active_capture()
     cur_ptr = base.var_ptr
-    cur_ver = base._saved_storage_version()
+    cur_ver = base._host_cache_version()
 
     # Fast 1-shot batched path for 2D slices of a contiguous 3D base tensor
     # (e.g. permuted one-hot routing masks sliced along one axis per iteration).
     # Runs np.nonzero once and uploads a single packed (2, nnz) CUDA index buffer,
-    # serving every subsequent slice via O(1) zero-copy C++ _fast_getitem views.
+    # serving independent clones of each bucket slice so caller in-place mutations
+    # cannot alias cached storage.
     if base.ndim == 3 and len(shape) == 2:
         d0, d1, d2 = int(base.shape[0]), int(base.shape[1]), int(base.shape[2])
         if d0 > 1 and d1 > 1 and d2 > 1:
@@ -486,12 +677,13 @@ def try_host_where(condition):
                         to_sync.append(r0)
                         to_sync.append(r1)
                     jt.sync(to_sync, False, False)
-                packed_ver = packed_cuda._saved_storage_version()
-                base._jt_host_where_3d = (
-                    cur_ptr, cur_ver, condition.shape, condition._storage_strides(),
-                    off_div, n_buckets, pairs, packed_cuda, packed_ver,
-                )
-                return pairs[bucket_k]
+                packed_ver = packed_cuda._host_cache_version()
+                if cur_ver and packed_ver:
+                    base._jt_host_where_3d = (
+                        cur_ptr, cur_ver, condition.shape, condition._storage_strides(),
+                        off_div, n_buckets, pairs, packed_cuda, packed_ver,
+                    )
+                return _clone_where_pair(pairs[bucket_k])
 
     _, _, flat_np = _get_or_snap_base_np(base)
 
@@ -616,5 +808,7 @@ def try_host_nonzero_1d_bool(t):
         flags.auto_convert_64_to_32 = prev64
         _RESTORE_CONSTR_PLACEMENT(prev_place)
         _RESET_TENSOR_PLACEMENT(tok)
-    out._jt_host_snap_list = (out.var_ptr, out._saved_storage_version(), nz.reshape(-1).tolist())
+    out_ver = out._host_cache_version()
+    if out_ver:
+        out._jt_host_snap_list = (out.var_ptr, out_ver, nz.reshape(-1).tolist())
     return out
