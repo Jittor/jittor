@@ -10,6 +10,7 @@ from contextlib import ExitStack
 import threading
 from dataclasses import dataclass
 import glob
+import math
 import os
 import warnings
 import pickle
@@ -1017,11 +1018,25 @@ def _all_gather(tensor_list, tensor, group=None, async_op=False):
         return _collective_result(tensor_list, async_op, issued=False)
     if len(tensor_list) < size:
         raise ValueError("all_gather output list is shorter than group size")
+    # A materialized second slice at offset zero cannot follow a nonempty
+    # first slice in the same allocation. Avoid Python metadata lookups and
+    # native argument conversion for ordinary lists of independent buffers.
+    if (size > 1 and isinstance(tensor_list[1], jt.Var)
+            and (not tensor_list[1].is_finished or tensor_list[1]._storage_offset() != 0)
+            and isinstance(tensor, jt.Var)
+            and getattr(tensor, "_torch_wrapper_meta", None) is None):
+        nccl, handle = _nccl_direct_target(group)
+        direct = getattr(nccl, "nccl_direct_all_gather_packed", None)
+        if callable(direct):
+            dsts = list(tensor_list[:size])
+            if (all(isinstance(dst, jt.Var) and getattr(dst, "_torch_wrapper_meta", None) is None
+                    for dst in dsts) and direct(dsts, tensor, handle, True)):
+                return _JittorWork(tensor_list) if async_op else None
     if size == 1:
         _copy_tensor(tensor_list[0], tensor)
     else:
         gathered = _native_all_gather_flat(tensor, group=group)
-        numel = int(np.prod(tuple(int(dim) for dim in tensor.shape)))
+        numel = math.prod(int(dim) for dim in tensor.shape)
         for rank in range(size):
             part = gathered[rank * numel:(rank + 1) * numel].reshape(
                 tensor.shape)
@@ -1094,6 +1109,18 @@ def _broadcast(tensor, src=0, group=None, async_op=False, group_src=None):
         return _collective_result(tensor, async_op, issued=False)
     root = int(src if group_src is None else
                _api_dist_get_global_rank(group, group_src))
+    if (size > 1 and isinstance(tensor, jt.Var)
+            and getattr(tensor, "_torch_wrapper_meta", None) is None):
+        nccl, handle = _nccl_direct_target(group)
+        direct = getattr(nccl, "nccl_direct_broadcast", None)
+        if callable(direct):
+            ranks = getattr(group, "ranks", None)
+            try:
+                local_root = root if ranks is None else ranks.index(root)
+            except ValueError as error:
+                raise ValueError("broadcast source rank is outside the process group") from error
+            if direct(tensor, local_root, handle, True):
+                return _JittorWork(tensor) if async_op else None
     if size > 1:
         use_pg = (
             group is not None

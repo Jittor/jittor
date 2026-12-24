@@ -1692,7 +1692,16 @@ bool nccl_direct_mutable_ok(VarHolder* h, bool no_grad, int& dev_out) {
     return true;
 }
 
-void nccl_direct_note_written(VarHolder* h) {
+// Packed outputs can share both a storage token and a logical view version.
+// Record each counter once across the entire collective.
+void nccl_direct_note_written(VarHolder* h, vector<const void*>* written = nullptr) {
+    auto first_write = [&](const void* token) {
+        if (!written) return true;
+        if (std::find(written->begin(), written->end(), token) != written->end())
+            return false;
+        written->push_back(token);
+        return true;
+    };
     Var* dst = h->var;
     const uintptr_t dst_lo = reinterpret_cast<uintptr_t>(dst->mem_ptr);
     const uintptr_t dst_hi = dst_lo + static_cast<size_t>(dst->size);
@@ -1708,7 +1717,9 @@ void nccl_direct_note_written(VarHolder* h) {
                 uintptr_t m_hi = m_lo + m_span;
                 overlaps = (m_span == 0) || !(m_hi <= dst_lo || dst_hi <= m_lo);
             }
-            if (overlaps && m->peek_storage_version()) m->note_storage_mutation();
+            if (!overlaps) return;
+            auto token = m->peek_storage_version();
+            if (token && first_write(token.get())) m->note_storage_mutation();
         };
         bump_member(dst);
         if (dst->share_next) {
@@ -1717,10 +1728,10 @@ void nccl_direct_note_written(VarHolder* h) {
         }
     }
     auto ver = h->ensure_autograd_alias()->version;
-    ++*ver;
+    if (first_write(ver.get())) ++*ver;
     if (h->view && h->view->base) {
         auto bver = h->view->base->ensure_autograd_alias()->version;
-        if (bver != ver) ++*bver;
+        if (bver != ver && first_write(bver.get())) ++*bver;
     }
 }
 } // namespace
@@ -1750,6 +1761,106 @@ bool nccl_direct_all_reduce(VarHolder* dst_h, int group_id, string op, bool no_g
             dst_h->var->num, dt, red_op, comm, stream));
     }
     nccl_stream_end(dst_h->var, nullptr);
+    backend_compute_stream_release(1ull << dev_id);
+    return true;
+}
+
+bool nccl_direct_broadcast(VarHolder* dst_h, int root, int group_id, bool no_grad) {
+    if (graph_capture_active() || nccl_bucket_open
+            || async_exec_inflight.load(std::memory_order_acquire) != 0)
+        return false;
+    if (!dst_h || !dst_h->var || group_id < 0 || group_id >= (int)nccl_process_groups.size())
+        return false;
+    const int world_size = nccl_process_group_size(group_id);
+    if (world_size <= 1 || nccl_process_group_rank(group_id) < 0
+            || root < 0 || root >= world_size) return false;
+    ncclDataType_t dt;
+    const auto dtype = dst_h->var->dtype();
+    if (dtype == ns_bool) dt = nccl_broadcast_dtype(dtype);
+    else if (!nccl_direct_dtype_supported(dtype, dt)) return false;
+    if (!dst_h->var->is_finished()) dst_h->sync(false, false);
+    // The graph path copies back on the source rank too. Preserve its write
+    // semantics even when only one rank has to fall back for a pending reader.
+    int dev_id = -1;
+    if (!nccl_direct_mutable_ok(dst_h, no_grad, dev_id)) return false;
+    auto comm = nccl_process_group_comm(group_id);
+    if (!comm) return false;
+    ExecutorEntryScope entry;
+    nccl_direct_note_written(dst_h);
+    backend_compute_stream_acquire();
+    auto stream = nccl_stream_begin();
+    {
+        Var* dst = dst_h->var;
+        StepTraceDirectOpScope trace("nccl_direct_broadcast", dev_id, dst->size);
+        checkNcclErrors(ncclBroadcast(
+            dst->mem_ptr, dst->mem_ptr, dst->num, dt, root, comm, stream));
+    }
+    nccl_stream_end(dst_h->var, nullptr);
+    backend_compute_stream_release(1ull << dev_id);
+    return true;
+}
+
+bool nccl_direct_all_gather_packed(const vector<VarHolder*>& dsts, VarHolder* in_h,
+                                   int group_id, bool no_grad) {
+    if (graph_capture_active() || nccl_bucket_open
+            || async_exec_inflight.load(std::memory_order_acquire) != 0)
+        return false;
+    if (!in_h || !in_h->var || group_id < 0 || group_id >= (int)nccl_process_groups.size())
+        return false;
+    const int world_size = nccl_process_group_size(group_id);
+    const int rank = nccl_process_group_rank(group_id);
+    if (world_size <= 1 || rank < 0 || (int)dsts.size() != world_size) return false;
+    ncclDataType_t dt;
+    if (in_h->var->num <= 0 || !nccl_direct_dtype_supported(in_h->var->dtype(), dt))
+        return false;
+    for (auto* h : dsts) {
+        if (!h || !h->var || h->var->dtype() != in_h->var->dtype()
+                || h->var->num != in_h->var->num || h->var->size != in_h->var->size)
+            return false;
+    }
+    if (!in_h->var->is_finished()) in_h->sync(false, false);
+    for (auto* h : dsts)
+        if (!h->var->is_finished()) h->sync(false, false);
+
+    Var* in = in_h->var;
+    if (!in->mem_ptr || !in->is_finished() || !in->allocator || !in->allocator->is_cuda()
+            || !in->is_contiguous() || in->flag(VarFlags::_execution_failed))
+        return false;
+    const int dev_id = in->device_id < 0 ? allocation_device(in->allocator).index : in->device_id;
+    Var* base = dsts.front()->var;
+    const auto base_lo = reinterpret_cast<uintptr_t>(base->mem_ptr);
+    const size_t chunk_bytes = static_cast<size_t>(in->size);
+    if (!chunk_bytes || chunk_bytes > (UINTPTR_MAX - base_lo) / world_size) return false;
+    const size_t total_bytes = chunk_bytes * world_size;
+    for (int r = 0; r < world_size; ++r) {
+        Var* dst = dsts[r]->var;
+        if (dst->allocator != base->allocator || dst->allocation != base->allocation
+                || reinterpret_cast<uintptr_t>(dst->mem_ptr) != base_lo + r * chunk_bytes)
+            return false;
+    }
+    const auto in_lo = reinterpret_cast<uintptr_t>(in->mem_ptr);
+    if (in_lo < base_lo + total_bytes && base_lo < in_lo + chunk_bytes
+            && in_lo != base_lo + rank * chunk_bytes) return false;
+
+    // The slices partition the receive span. Together their share-ring checks
+    // also cover readers of the parent and any partially overlapping views.
+    for (auto* h : dsts) {
+        int dst_dev = -1;
+        if (!nccl_direct_mutable_ok(h, no_grad, dst_dev) || dst_dev != dev_id) return false;
+    }
+    auto comm = nccl_process_group_comm(group_id);
+    if (!comm) return false;
+    ExecutorEntryScope entry;
+    vector<const void*> written;
+    written.reserve(dsts.size() * 2 + 2);
+    for (auto* h : dsts) nccl_direct_note_written(h, &written);
+    backend_compute_stream_acquire();
+    auto stream = nccl_stream_begin();
+    {
+        StepTraceDirectOpScope trace("nccl_direct_all_gather_packed", dev_id, total_bytes);
+        checkNcclErrors(ncclAllGather(in->mem_ptr, base->mem_ptr, in->num, dt, comm, stream));
+    }
+    nccl_stream_end(in, base);
     backend_compute_stream_release(1ull << dev_id);
     return true;
 }
