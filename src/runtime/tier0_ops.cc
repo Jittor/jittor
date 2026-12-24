@@ -13,6 +13,7 @@
 #include <cstring>
 #include <deque>
 #include <limits>
+#include <list>
 #include <mutex>
 #include <thread>
 #include <unordered_map>
@@ -1382,6 +1383,7 @@ struct BgCompileJob {
     bool is_fused = false;
     bool is_nvrtc = false;
     bool is_cuda = false;
+    uint64_t stop_gen = 0;
     std::string prev_jit_key;
     std::string new_jit_key;
     std::string src;
@@ -1389,14 +1391,190 @@ struct BgCompileJob {
     NvrtcCompileSnapshot nvrtc_snap;
 };
 
+struct StringPtrHash {
+    size_t operator()(const std::string* p) const noexcept {
+        return std::hash<std::string>{}(*p);
+    }
+};
+
+struct StringPtrEqual {
+    bool operator()(const std::string* a, const std::string* b) const noexcept {
+        return *a == *b;
+    }
+};
+
+// Bounded 2-segment SLRU hit-count table:
+// - `cold` holds keys seen once (and entries demoted from `warm`).
+// - `warm` holds keys seen >= 2 times, capped at `kMaxWarmEntries` so one-shot
+//   shape floods churn only `cold` without evicting warm hot keys approaching
+//   `jit_tier1_threshold`.
+struct BoundedHitTable {
+    static constexpr size_t kMaxEntries = 4096;
+    static constexpr size_t kMaxWarmEntries = 2048;
+
+    struct Node {
+        std::string key;
+        int hits = 0;
+        bool warm = false;
+    };
+    using List = std::list<Node>;
+    using Iter = List::iterator;
+
+    List cold;
+    List warm;
+    // Declared after `cold`/`warm` so `index` destroys before the list nodes.
+    std::unordered_map<const std::string*, Iter, StringPtrHash, StringPtrEqual> index;
+
+    BoundedHitTable() = default;
+    BoundedHitTable(const BoundedHitTable&) = delete;
+    BoundedHitTable& operator=(const BoundedHitTable&) = delete;
+
+    size_t size() const { return index.size(); }
+
+    void erase(const std::string& key) {
+        auto it = index.find(&key);
+        if (it == index.end()) return;
+        Iter node_it = it->second;
+        const bool is_warm = node_it->warm;
+        index.erase(it);
+        if (is_warm) warm.erase(node_it);
+        else cold.erase(node_it);
+    }
+
+    int record_hit(const std::string& key) {
+        auto it = index.find(&key);
+        if (it != index.end()) {
+            Iter node_it = it->second;
+            if (node_it->hits < std::numeric_limits<int>::max())
+                ++node_it->hits;
+            if (!node_it->warm) {
+                if (warm.size() >= kMaxWarmEntries && !warm.empty()) {
+                    Iter demote = std::prev(warm.end());
+                    demote->warm = false;
+                    cold.splice(cold.begin(), warm, demote);
+                }
+                node_it->warm = true;
+                warm.splice(warm.begin(), cold, node_it);
+            } else {
+                warm.splice(warm.begin(), warm, node_it);
+            }
+            return node_it->hits;
+        }
+        while (index.size() >= kMaxEntries) {
+            if (!cold.empty()) {
+                Iter victim = std::prev(cold.end());
+                index.erase(&victim->key);
+                cold.erase(victim);
+            } else if (!warm.empty()) {
+                Iter victim = std::prev(warm.end());
+                index.erase(&victim->key);
+                warm.erase(victim);
+            } else {
+                break;
+            }
+        }
+        cold.push_front(Node{key, 1, false});
+        Iter inserted = cold.begin();
+        try {
+            index.emplace(&inserted->key, inserted);
+        } catch (...) {
+            cold.pop_front();
+            throw;
+        }
+        return 1;
+    }
+};
+
+// Bounded LRU table suppressing keys whose snapshot is structurally
+// unpromotable (e.g. relayed fusions) or whose background compile failed
+// transiently (retried after a fixed cooldown).
+struct BoundedSuppressedTable {
+    static constexpr size_t kMaxEntries = 512;
+    static constexpr int kTransientRetryCooldown = 64;
+
+    struct Node {
+        std::string key;
+        int skip_remaining = 0; // < 0 means suppressed until LRU-evicted
+    };
+    using List = std::list<Node>;
+    using Iter = List::iterator;
+
+    List lru;
+    std::unordered_map<const std::string*, Iter, StringPtrHash, StringPtrEqual> index;
+
+    BoundedSuppressedTable() = default;
+    BoundedSuppressedTable(const BoundedSuppressedTable&) = delete;
+    BoundedSuppressedTable& operator=(const BoundedSuppressedTable&) = delete;
+
+    size_t size() const { return index.size(); }
+
+    void erase(const std::string& key) {
+        auto it = index.find(&key);
+        if (it == index.end()) return;
+        Iter node_it = it->second;
+        index.erase(it);
+        lru.erase(node_it);
+    }
+
+    bool should_skip(const std::string& key) {
+        auto it = index.find(&key);
+        if (it == index.end()) return false;
+        Iter node_it = it->second;
+        if (node_it->skip_remaining < 0) {
+            lru.splice(lru.begin(), lru, node_it);
+            return true;
+        }
+        if (node_it->skip_remaining > 0) {
+            --node_it->skip_remaining;
+            lru.splice(lru.begin(), lru, node_it);
+            return true;
+        }
+        index.erase(it);
+        lru.erase(node_it);
+        return false;
+    }
+
+    void suppress(const std::string& key, bool permanent_until_evict) {
+        const int skips = permanent_until_evict ? -1 : kTransientRetryCooldown;
+        auto it = index.find(&key);
+        if (it != index.end()) {
+            it->second->skip_remaining = skips;
+            lru.splice(lru.begin(), lru, it->second);
+            return;
+        }
+        while (index.size() >= kMaxEntries && !lru.empty()) {
+            Iter victim = std::prev(lru.end());
+            index.erase(&victim->key);
+            lru.erase(victim);
+        }
+        lru.push_front(Node{key, skips});
+        Iter inserted = lru.begin();
+        try {
+            index.emplace(&inserted->key, inserted);
+        } catch (...) {
+            lru.pop_front();
+            throw;
+        }
+    }
+};
+
 struct Tier1BgWorker {
+    static constexpr size_t kMaxQueueSize = 256;
+
     std::mutex mu;
     std::condition_variable cv;
     std::condition_variable idle_cv;
     std::deque<BgCompileJob> queue;
-    std::unordered_map<std::string, int> hit_counts;
-    std::unordered_set<std::string> enqueued;
+    BoundedHitTable hit_counts;
+    // Maps currently reserved/queued/active jit keys to the `stop_gen` under
+    // which they were admitted; strictly bounded by `kMaxQueueSize + 1`.
+    std::unordered_map<std::string, uint64_t> in_flight;
+    BoundedSuppressedTable suppressed;
+    size_t building_count = 0;
+    size_t fork_suspend_depth = 0;
+    uint64_t stop_gen = 1;
     std::atomic<bool> stopping{false};
+    bool stop_in_progress = false;
     bool active = false;
     std::thread* thread = nullptr;
 };
@@ -1419,6 +1597,7 @@ static void bg_worker_main() {
             bg_worker->queue.pop_front();
             bg_worker->active = true;
         }
+        const int64 promoted_before = g_bg_promoted.load(std::memory_order_relaxed);
         try {
             if (job.is_nvrtc) {
                 auto kernel = nvrtc_compile_snapshot(job.nvrtc_snap);
@@ -1452,64 +1631,129 @@ static void bg_worker_main() {
         } catch (...) {
             LOGv << "Tier-1 background compilation skipped (unknown error)";
         }
+        const bool promoted = (g_bg_promoted.load(std::memory_order_relaxed) != promoted_before);
         {
             std::lock_guard<std::mutex> lock(bg_worker->mu);
             bg_worker->active = false;
+            auto it = bg_worker->in_flight.find(job.prev_jit_key);
+            if (it != bg_worker->in_flight.end() && it->second == job.stop_gen)
+                bg_worker->in_flight.erase(it);
+            if (promoted) {
+                bg_worker->hit_counts.erase(job.prev_jit_key);
+                bg_worker->suppressed.erase(job.prev_jit_key);
+            } else if (!bg_worker->stopping.load(std::memory_order_acquire)
+                    && bg_worker->stop_gen == job.stop_gen) {
+                bg_worker->hit_counts.erase(job.prev_jit_key);
+                try {
+                    bg_worker->suppressed.suppress(job.prev_jit_key, /*permanent_until_evict=*/false);
+                } catch (...) {
+                    // Best-effort suppression under memory pressure.
+                }
+            }
         }
         bg_worker->idle_cv.notify_all();
     }
 }
 
 static void bg_stop_worker() {
-    std::thread* t = nullptr;
-    {
-        std::lock_guard<std::mutex> lock(bg_worker->mu);
-        if (!bg_worker->thread) return;
-        bg_worker->stopping.store(true, std::memory_order_release);
-        bg_worker->queue.clear();
-        t = bg_worker->thread;
-        bg_worker->thread = nullptr;
-    }
-    bg_worker->cv.notify_all();
-    // Release Python GIL while joining to prevent any exit-time GIL inversion.
+    Tier1BgWorker* worker = bg_worker;
+    // Release Python GIL before acquiring `worker->mu` so waiting or joining
+    // can never invert GIL vs `worker->mu` lock order.
     PyThreadState* py_state = (Py_IsInitialized() && PyGILState_Check())
         ? PyEval_SaveThread() : nullptr;
-    if (t->joinable()) t->join();
-    if (py_state) PyEval_RestoreThread(py_state);
-    delete t;
+    struct GilRestoreGuard {
+        PyThreadState* state;
+        ~GilRestoreGuard() {
+            if (state) PyEval_RestoreThread(state);
+        }
+    } gil_guard{py_state};
+
+    std::thread* t = nullptr;
+    bool owns_stop = false;
     {
-        std::lock_guard<std::mutex> lock(bg_worker->mu);
-        bg_worker->stopping.store(false, std::memory_order_release);
-        bg_worker->active = false;
+        std::unique_lock<std::mutex> lock(worker->mu);
+        if (worker->stop_in_progress) {
+            worker->idle_cv.wait(lock, [worker]() { return !worker->stop_in_progress; });
+            return;
+        }
+        if (!worker->thread && worker->queue.empty() && !worker->active
+                && worker->building_count == 0) {
+            return;
+        }
+        worker->stop_in_progress = true;
+        owns_stop = true;
+        worker->stopping.store(true, std::memory_order_release);
+        ++worker->stop_gen;
+        for (const auto& queued : worker->queue) {
+            auto it = worker->in_flight.find(queued.prev_jit_key);
+            if (it != worker->in_flight.end() && it->second == queued.stop_gen)
+                worker->in_flight.erase(it);
+        }
+        worker->queue.clear();
+        t = worker->thread;
+        worker->thread = nullptr;
     }
+    worker->cv.notify_all();
+    worker->idle_cv.notify_all();
+    if (t) {
+        if (t->joinable()) t->join();
+        delete t;
+    }
+    if (owns_stop) {
+        std::lock_guard<std::mutex> lock(worker->mu);
+        worker->stopping.store(false, std::memory_order_release);
+        worker->active = false;
+        worker->stop_in_progress = false;
+    }
+    worker->idle_cv.notify_all();
 }
 
 #ifdef __linux__
 static void bg_before_fork() {
+    Tier1BgWorker* worker = bg_worker;
+    {
+        std::lock_guard<std::mutex> lock(worker->mu);
+        ++worker->fork_suspend_depth;
+    }
     bg_stop_worker();
+}
+static void bg_in_parent() {
+    Tier1BgWorker* worker = bg_worker;
+    {
+        std::lock_guard<std::mutex> lock(worker->mu);
+        if (worker->fork_suspend_depth > 0) --worker->fork_suspend_depth;
+    }
 }
 static void bg_in_child() {
     bg_worker = new Tier1BgWorker();
 }
 #endif
 
-static void bg_ensure_started_locked() {
-    if (bg_worker->thread) return;
-    static bool hooks_registered = false;
-    if (!hooks_registered) {
-        hooks_registered = true;
+static void bg_register_hooks_once() {
+    static std::once_flag hooks_flag;
+    std::call_once(hooks_flag, []() {
         register_cleanup_callback(&bg_stop_worker);
 #ifdef __linux__
-        pthread_atfork(&bg_before_fork, nullptr, &bg_in_child);
+        pthread_atfork(&bg_before_fork, &bg_in_parent, &bg_in_child);
 #endif
-    }
-    bg_worker->stopping.store(false, std::memory_order_release);
-    bg_worker->thread = new std::thread(bg_worker_main);
+    });
+}
+
+static void bg_ensure_started_locked(Tier1BgWorker* worker) {
+    if (worker->thread) return;
+    worker->stopping.store(false, std::memory_order_release);
+    worker->thread = new std::thread(bg_worker_main);
 }
 
 // Build a 100% self-contained BgCompileJob synchronously on the calling thread
 // (while op/fop and its Vars are guaranteed live) with ZERO Op*/Var* pointers.
-static bool build_tier1_bg_job(Op* op, bool is_fused, const std::string& jit_key, BgCompileJob& job) {
+enum class BgSnapshotStatus {
+    Ok = 0,
+    Unsupported = 1,
+    TransientError = 2,
+};
+
+static BgSnapshotStatus build_tier1_bg_job(Op* op, bool is_fused, const std::string& jit_key, BgCompileJob& job) {
     if (is_fused) {
         auto* fop = static_cast<FusedOp*>(op);
         // Fast path: NVRTC snapshot for eligible CUDA fused elementwise kernels (< 0.05 ms!)
@@ -1519,7 +1763,7 @@ static bool build_tier1_bg_job(Op* op, bool is_fused, const std::string& jit_key
             job.is_cuda = true;
             job.prev_jit_key = jit_key;
             job.new_jit_key = jit_key;
-            return true;
+            return BgSnapshotStatus::Ok;
         }
         // Standard Tier-1 C++/CUDA codegen snapshot (pure strings, no raw pointers)
         FusedOpContext* saved_ctx = fop->context;
@@ -1552,7 +1796,7 @@ static bool build_tier1_bg_job(Op* op, bool is_fused, const std::string& jit_key
             TunerManager tm(&oc);
             std::string src = tm.tune();
             // Relayed fusions keep runtime relay descriptors in FusedOpContext; skip bg snapshot.
-            if (!temp_ctx->vrm.relay_groups.empty()) return false;
+            if (!temp_ctx->vrm.relay_groups.empty()) return BgSnapshotStatus::Unsupported;
             fop->optimize_generated_source(src);
 
             std::string extra_flags = fop->codegen().extra_flags;
@@ -1577,15 +1821,15 @@ static bool build_tier1_bg_job(Op* op, bool is_fused, const std::string& jit_key
             job.new_jit_key = std::move(new_key);
             job.src = std::move(src);
             job.extra_flags = std::move(extra_flags);
-            return true;
+            return BgSnapshotStatus::Ok;
         } catch (const std::exception& e) {
             LOGv << "Tier-1 background snapshot skipped:" << e.what();
-            return false;
+            return BgSnapshotStatus::TransientError;
         }
     } else {
         try {
             auto compile_fn = op->implementation().kernel.compile;
-            if (compile_fn && compile_fn != compile_registered_source) return false;
+            if (compile_fn && compile_fn != compile_registered_source) return BgSnapshotStatus::Unsupported;
             op->do_prepare(get_jk());
             OpCompiler oc(op);
             for (auto op_type : get_op_types()) op_type->post_pass(&oc);
@@ -1607,43 +1851,150 @@ static bool build_tier1_bg_job(Op* op, bool is_fused, const std::string& jit_key
             job.new_jit_key = jit_key;
             job.src = std::move(src);
             job.extra_flags = std::move(extra_flags);
-            return true;
+            return BgSnapshotStatus::Ok;
         } catch (const std::exception& e) {
             LOGv << "Tier-1 background snapshot skipped:" << e.what();
-            return false;
+            return BgSnapshotStatus::TransientError;
         }
     }
 }
 
 static void maybe_schedule_tier1_promotion(Op* op, bool is_fused, const std::string& jit_key) {
     if (jit_tier_mode() != 2) return;
-    int threshold = std::max(1, jit_tier1_threshold);
-    bool should_build = false;
+    bg_register_hooks_once();
+    const int threshold = std::max(1, jit_tier1_threshold);
+    Tier1BgWorker* worker = bg_worker;
+    uint64_t observed_stop_gen = 0;
     {
-        std::lock_guard<std::mutex> lock(bg_worker->mu);
-        if (bg_worker->stopping.load(std::memory_order_acquire)) return;
-        int hits = ++bg_worker->hit_counts[jit_key];
-        if (hits < threshold) return;
-        if (bg_worker->queue.size() >= 256) return;
-        if (!bg_worker->enqueued.insert(jit_key).second) return;
-        should_build = true;
+        std::lock_guard<std::mutex> lock(worker->mu);
+        if (worker->stopping.load(std::memory_order_acquire)
+                || worker->stop_in_progress
+                || worker->fork_suspend_depth > 0)
+            return;
+        if (worker->in_flight.count(jit_key)) return;
+        if (worker->suppressed.should_skip(jit_key)) return;
+        if (threshold > 1) {
+            const int hits = worker->hit_counts.record_hit(jit_key);
+            if (hits < threshold) return;
+        }
+        if (worker->queue.size() + worker->building_count >= Tier1BgWorker::kMaxQueueSize)
+            return;
+        observed_stop_gen = worker->stop_gen;
+        worker->in_flight.emplace(jit_key, observed_stop_gen);
+        ++worker->building_count;
     }
-    if (!should_build) return;
 
-    BgCompileJob job;
-    if (!build_tier1_bg_job(op, is_fused, jit_key, job)) {
-        std::lock_guard<std::mutex> lock(bg_worker->mu);
-        bg_worker->enqueued.erase(jit_key);
+    struct ReservationGuard {
+        Tier1BgWorker* worker;
+        const std::string& key;
+        uint64_t gen;
+        bool armed = true;
+        ~ReservationGuard() {
+            if (!armed) return;
+            // Across fork (`bg_in_child`), `bg_worker` is replaced with a fresh
+            // instance; never touch the child's counters for an inherited build.
+            if (worker != bg_worker) return;
+            bool notify_idle = false;
+            {
+                std::lock_guard<std::mutex> lock(worker->mu);
+                if (worker->building_count > 0) --worker->building_count;
+                auto it = worker->in_flight.find(key);
+                if (it != worker->in_flight.end() && it->second == gen)
+                    worker->in_flight.erase(it);
+                notify_idle = (worker->queue.empty() && !worker->active
+                               && worker->building_count == 0);
+            }
+            if (notify_idle) worker->idle_cv.notify_all();
+        }
+    } reservation{worker, jit_key, observed_stop_gen, true};
+
+    // Another worker may have published an eligible executable while Tier-0 ran.
+    // Match `FusedOp::execute_fused_prepared` eligibility so an unusable NVRTC
+    // entry when `use_nvrtc == 0` does not block Tier-1 promotion.
+    bool already_cached = false;
+    if (is_fused) {
+        shared_ptr<FusedOpContext> existing_ctx;
+        already_cached = jit_fused_ops.find_copy(jit_key, existing_ctx)
+            && existing_ctx && (use_nvrtc || !existing_ctx->nvrtc_kernel);
+    } else {
+        already_cached = jit_ops.contains(jit_key);
+    }
+    if (already_cached) {
+        if (worker != bg_worker) {
+            reservation.armed = false;
+            return;
+        }
+        bool notify_idle = false;
+        {
+            std::lock_guard<std::mutex> lock(worker->mu);
+            reservation.armed = false;
+            if (worker->building_count > 0) --worker->building_count;
+            auto it = worker->in_flight.find(jit_key);
+            if (it != worker->in_flight.end() && it->second == observed_stop_gen)
+                worker->in_flight.erase(it);
+            if (worker->stop_gen == observed_stop_gen)
+                worker->hit_counts.erase(jit_key);
+            notify_idle = (worker->queue.empty() && !worker->active
+                           && worker->building_count == 0);
+        }
+        if (notify_idle) worker->idle_cv.notify_all();
         return;
     }
-    {
-        std::lock_guard<std::mutex> lock(bg_worker->mu);
-        if (bg_worker->stopping.load(std::memory_order_acquire)) return;
-        bg_ensure_started_locked();
-        bg_worker->queue.push_back(std::move(job));
-        g_bg_enqueued.fetch_add(1, std::memory_order_relaxed);
+
+    BgCompileJob job;
+    const BgSnapshotStatus status = build_tier1_bg_job(op, is_fused, jit_key, job);
+    if (worker != bg_worker) {
+        reservation.armed = false;
+        return;
     }
-    bg_worker->cv.notify_one();
+    bool enqueued = false;
+    bool notify_idle = false;
+    {
+        std::lock_guard<std::mutex> lock(worker->mu);
+        const bool obsolete = worker->stopping.load(std::memory_order_acquire)
+            || worker->stop_in_progress
+            || worker->fork_suspend_depth > 0
+            || worker->stop_gen != observed_stop_gen;
+        if (obsolete || status != BgSnapshotStatus::Ok) {
+            reservation.armed = false;
+            if (worker->building_count > 0) --worker->building_count;
+            auto it = worker->in_flight.find(jit_key);
+            if (it != worker->in_flight.end() && it->second == observed_stop_gen)
+                worker->in_flight.erase(it);
+            if (!obsolete) {
+                worker->hit_counts.erase(jit_key);
+                const bool permanent = (status == BgSnapshotStatus::Unsupported);
+                try {
+                    worker->suppressed.suppress(jit_key, permanent);
+                } catch (...) {
+                    // Best-effort suppression under memory pressure.
+                }
+            }
+            notify_idle = (worker->queue.empty() && !worker->active
+                           && worker->building_count == 0);
+        } else {
+            // Keep `reservation` armed across `bg_ensure_started_locked()` and
+            // `queue.push_back()` so any thread-creation or allocation throw
+            // releases `lock` first and then cleanly rolls back `in_flight` and
+            // `building_count` in `~ReservationGuard()`. Transfer the building
+            // slot right before `push_back` so `queue.size() + building_count`
+            // never exceeds `kMaxQueueSize` even transiently under `worker->mu`.
+            job.stop_gen = observed_stop_gen;
+            bg_ensure_started_locked(worker);
+            --worker->building_count;
+            try {
+                worker->queue.push_back(std::move(job));
+            } catch (...) {
+                ++worker->building_count;
+                throw;
+            }
+            reservation.armed = false;
+            g_bg_enqueued.fetch_add(1, std::memory_order_relaxed);
+            enqueued = true;
+        }
+    }
+    if (enqueued) worker->cv.notify_one();
+    if (notify_idle) worker->idle_cv.notify_all();
 }
 
 } // namespace
@@ -1833,9 +2184,15 @@ bool tier0_try_execute_fused(FusedOp* fop, JK& jk) {
 
 std::vector<int64> jit_tier_stats() {
     int64 pending = 0;
+    int64 tracked = 0;
+    int64 in_flight = 0;
+    int64 suppressed = 0;
     {
         std::lock_guard<std::mutex> lock(bg_worker->mu);
         pending = (int64)bg_worker->queue.size() + (bg_worker->active ? 1 : 0);
+        tracked = (int64)bg_worker->hit_counts.size();
+        in_flight = (int64)bg_worker->in_flight.size();
+        suppressed = (int64)bg_worker->suppressed.size();
     }
     return {
         (int64)jit_tier_mode(),
@@ -1844,17 +2201,21 @@ std::vector<int64> jit_tier_stats() {
         g_bg_enqueued.load(std::memory_order_relaxed),
         g_bg_promoted.load(std::memory_order_relaxed),
         pending,
+        tracked,
+        in_flight,
+        suppressed,
     };
 }
 
 void jit_tier_wait_bg() {
+    Tier1BgWorker* worker = bg_worker;
     PyThreadState* py_state = (Py_IsInitialized() && PyGILState_Check())
         ? PyEval_SaveThread() : nullptr;
     {
-        std::unique_lock<std::mutex> lock(bg_worker->mu);
-        bg_worker->idle_cv.wait(lock, []() {
-            return (bg_worker->queue.empty() && !bg_worker->active) ||
-                   bg_worker->stopping.load(std::memory_order_acquire);
+        std::unique_lock<std::mutex> lock(worker->mu);
+        worker->idle_cv.wait(lock, [worker]() {
+            return (worker->queue.empty() && !worker->active && worker->building_count == 0) ||
+                   worker->stopping.load(std::memory_order_acquire);
         });
     }
     if (py_state) PyEval_RestoreThread(py_state);
