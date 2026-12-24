@@ -3,6 +3,7 @@
 // This file is subject to the terms and conditions defined in
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
+#include <climits>
 #include "ops/reduce_scan/fast_scan_op.h"
 #include "core/var.h"
 #include "ops/op_register.h"
@@ -89,11 +90,31 @@ VarPtr FastScanOp::grad(Var* out_v, Var* dout, Var* v, int v_index) {
         static auto make_cp_bwd = op_constructor<VarPtr, Var*, Var*, int>("fast_cumprod_bwd");
         return make_cp_bwd(x, dy, dim);
     }
+    const int ndim = static_cast<int>(x->shape.size());
+    const int64 L = x->shape[dim];
+    // Match scan.py and restrict CUB to WarpScanKernel. It preserves
+    // fast_scan's FP32 addition order and needs no global scratch.
+    // Its int launch count rounds the number of rows up by seven.
+    if (x->dtype() == ns_float32 && dim == ndim - 1 && x->num > 0 && L > 0 && L <= 128) {
+        const int64 rows = x->num / L;
+        static auto make_cub_cumsum = op_constructor<VarPtr, Var*, bool>("cub_cumsum");
+        if (rows >= 8 && rows <= INT_MAX - 7 && make_cub_cumsum) {
+            VarPtr dy_contig;
+            if (!dy->is_contiguous()) {
+                dy_contig = contiguous_storage(dy);
+                dy = dy_contig.ptr;
+            }
+            if (ndim == 2) return make_cub_cumsum(dy, true);
+            static auto make_reshape = op_constructor<VarPtr, Var*, NanoVector>("reshape");
+            auto matrix = make_reshape(dy, {rows, L});
+            auto result = make_cub_cumsum(matrix.ptr, true);
+            return make_reshape(result.ptr, x->shape);
+        }
+    }
+
     // cumsum backward: reverse(cumsum(reverse(dy, dim), dim), dim)
     static auto make_reindex = op_constructor<VarPtr, Var*, NanoVector, vector<string>&&, float64, vector<string>&&, vector<Var*>&&>("reindex");
     static auto make_scan = op_constructor<VarPtr, Var*, int, bool>("fast_scan");
-    int ndim = static_cast<int>(x->shape.size());
-    int64 L = x->shape[dim];
     vector<string> rev_idx;
     rev_idx.reserve(ndim);
     for (int i = 0; i < ndim; ++i) {
