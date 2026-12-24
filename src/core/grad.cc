@@ -1033,44 +1033,62 @@ vector<VarPtr> grad(
             }
             if ((int)members.size() >= batch_slice_grads) {
                 Op* first = outgoing[members[0]].op;
-                TraceGradGuard trace_guard(first);
-                AmpGradGuard agg(first);
-                Float32PrecisionScope precision_scope(first->float32_precision);
-                LaunchOriginScope origin_scope(first->launch_origin);
-                BackwardStorageReadScope storage_reads(first);
-                vector<VarPtr> owned;
-                vector<Var*> values;
-                for (int k : members) {
-                    VarPtr value = grads[snapshot_outputs[outgoing[k].out_begin].second];
-                    if (value->dtype() != var->dtype()) value = make_unary(value, var->dtype());
-                    values.push_back(value.ptr);
-                    owned.push_back(move(value));
-                }
-                auto stacked = make_stack_scalars(move(values));
-                VarPtr index;
-                {
-                    // Construct scatter indices on the differentiated tensor's
-                    // own placement/device rather than the ambient device.
-                    TensorPlacement idx_placement = var->placement;
-                    TensorPlacementScope idx_scope(idx_placement);
-                    if (var->num <= std::numeric_limits<int32>::max()) {
-                        vector<int32> narrow(offsets.begin(), offsets.end());
-                        index = make_array(narrow.data(), {(int64)narrow.size()}, ns_int32);
-                    } else {
-                        index = make_array(offsets.data(), {(int64)offsets.size()}, ns_int64);
+                const auto req_backend = first->requested_backend();
+                const auto graph_place = first->graph_placement();
+                const auto f32_prec = first->float32_precision;
+                const auto amp_bits = first->flag(OpFlags::_prefer_32, OpFlags::_amp_nbits);
+                bool uniform_meta = true;
+                for (size_t j = 1; j < members.size(); ++j) {
+                    Op* oj = outgoing[members[j]].op;
+                    if (oj->requested_backend() != req_backend
+                            || oj->graph_placement() != graph_place
+                            || oj->float32_precision != f32_prec
+                            || oj->flag(OpFlags::_prefer_32, OpFlags::_amp_nbits) != amp_bits) {
+                        uniform_meta = false;
+                        break;
                     }
-                    if (!var->placement.explicit_backend && var->device_id >= 0)
-                        index->device_id = var->device_id;
                 }
-                VarPtr acc = grad ? move(grad) : make_number(0, var);
-                VarSlices vs(1);
-                vs.slices[0].set_var(index.ptr);
-                auto flat = make_setitem(make_reshape(acc, {var->num}), move(vs), stacked, ns_add);
-                grad = make_reshape(flat, var->shape);
-                check_backward_storage_read(grad.ptr);
-                if (var->loop_options) grad->loop_options = var->loop_options;
-                assign_attrs(grad.ptr, var);
-                for (int k : members) batched[k] = 1;
+                if (uniform_meta) {
+                    TraceGradGuard trace_guard(first);
+                    AmpGradGuard agg(first);
+                    ExecutionBackendScope backend_scope(req_backend);
+                    Float32PrecisionScope precision_scope(f32_prec);
+                    LaunchOriginScope origin_scope(first->launch_origin);
+                    BackwardStorageReadScope storage_reads(first);
+                    vector<VarPtr> owned;
+                    vector<Var*> values;
+                    for (int k : members) {
+                        VarPtr value = grads[snapshot_outputs[outgoing[k].out_begin].second];
+                        if (value->dtype() != var->dtype()) value = make_unary(value, var->dtype());
+                        values.push_back(value.ptr);
+                        owned.push_back(move(value));
+                    }
+                    auto stacked = make_stack_scalars(move(values));
+                    VarPtr index;
+                    {
+                        // Construct scatter indices on the differentiated tensor's
+                        // own placement/device rather than the ambient device.
+                        TensorPlacement idx_placement = var->placement;
+                        TensorPlacementScope idx_scope(idx_placement);
+                        if (var->num <= std::numeric_limits<int32>::max()) {
+                            vector<int32> narrow(offsets.begin(), offsets.end());
+                            index = make_array(narrow.data(), {(int64)narrow.size()}, ns_int32);
+                        } else {
+                            index = make_array(offsets.data(), {(int64)offsets.size()}, ns_int64);
+                        }
+                        if (!var->placement.explicit_backend && var->device_id >= 0)
+                            index->device_id = var->device_id;
+                    }
+                    VarPtr acc = grad ? move(grad) : make_number(0, var);
+                    VarSlices vs(1);
+                    vs.slices[0].set_var(index.ptr);
+                    auto flat = make_setitem(make_reshape(acc, {var->num}), move(vs), stacked, ns_add);
+                    grad = make_reshape(flat, var->shape);
+                    check_backward_storage_read(grad.ptr);
+                    if (var->loop_options) grad->loop_options = var->loop_options;
+                    assign_attrs(grad.ptr, var);
+                    for (int k : members) batched[k] = 1;
+                }
             }
         }
         // Complete, pairwise-disjoint single-axis slice partition — either direct
@@ -1126,29 +1144,36 @@ vector<VarPtr> grad(
                     const auto& info = single_slice_info[id];
                     if (r->dtype() == var->dtype() && r->num == var->num
                             && op->requested_backend() == info.slice_op->requested_backend()
-                            && op->float32_precision == info.slice_op->float32_precision) {
+                            && op->graph_placement() == info.slice_op->graph_placement()
+                            && op->float32_precision == info.slice_op->float32_precision
+                            && op->flag(OpFlags::_prefer_32, OpFlags::_amp_nbits)
+                                == info.slice_op->flag(OpFlags::_prefer_32, OpFlags::_amp_nbits)) {
                         cands.push_back({(int)k, info.sl, info.dout, info.slice_op, r->shape, true});
                     }
                 }
             }
             if (cands.size() >= 2) {
                 // Partition candidates by (via_reshape, target_shape, axis).
-                vector<char> cand_used(cands.size(), 0);
+                // Each equivalence class is visited at most once so rejected
+                // incomplete/non-uniform groups do not trigger O(K^2 log K)
+                // rescans and resorts.
+                vector<char> cand_visited(cands.size(), 0);
                 for (size_t seed = 0; seed < cands.size(); ++seed) {
-                    if (cand_used[seed]) continue;
+                    if (cand_visited[seed]) continue;
                     const NanoVector& tshape = cands[seed].target_shape;
                     const int axis = cands[seed].sl.axis;
                     const bool via_reshape = cands[seed].via_reshape;
                     const int nd = (int)tshape.size();
                     vector<size_t> group_idx;
                     for (size_t j = seed; j < cands.size(); ++j) {
-                        if (cand_used[j]) continue;
+                        if (cand_visited[j]) continue;
                         if (cands[j].via_reshape == via_reshape
                                 && cands[j].sl.axis == axis
                                 && cands[j].target_shape == tshape) {
                             group_idx.push_back(j);
                         }
                     }
+                    for (size_t gi : group_idx) cand_visited[gi] = 1;
                     if (group_idx.size() < 2) continue;
                     vector<PartitionPiece> group;
                     group.reserve(group_idx.size());
@@ -1166,12 +1191,16 @@ vector<VarPtr> grad(
                     if (!complete) continue;
                     Op* first = group[0].meta_op;
                     const auto req_backend = first->requested_backend();
+                    const auto graph_place = first->graph_placement();
                     const auto f32_prec = first->float32_precision;
+                    const auto amp_bits = first->flag(OpFlags::_prefer_32, OpFlags::_amp_nbits);
                     bool uniform_meta = true;
                     for (size_t j = 1; j < group.size(); ++j) {
                         Op* oj = group[j].meta_op;
                         if (oj->requested_backend() != req_backend
-                                || oj->float32_precision != f32_prec) {
+                                || oj->graph_placement() != graph_place
+                                || oj->float32_precision != f32_prec
+                                || oj->flag(OpFlags::_prefer_32, OpFlags::_amp_nbits) != amp_bits) {
                             uniform_meta = false;
                             break;
                         }
@@ -1231,6 +1260,9 @@ vector<VarPtr> grad(
                         VarPtr acc = var->is_meta
                             ? make_meta_empty_var(tshape.to_vector(), var->dtype())
                             : make_empty(tshape, var->dtype());
+                        if (!var->is_meta && !acc->placement.explicit_backend
+                                && !var->placement.explicit_backend && var->device_id >= 0)
+                            acc->device_id = var->device_id;
                         for (size_t idx : order) {
                             const auto& sl = group[idx].sl;
                             VarSlices vs(1);
@@ -1292,6 +1324,9 @@ vector<VarPtr> grad(
                         VarPtr acc = var->is_meta
                             ? make_meta_empty_var(tshape.to_vector(), var->dtype())
                             : make_empty(tshape, var->dtype());
+                        if (!var->is_meta && !acc->placement.explicit_backend
+                                && !var->placement.explicit_backend && var->device_id >= 0)
+                            acc->device_id = var->device_id;
                         for (size_t idx : order) {
                             const auto& sl = group[idx].sl;
                             VarSlices vs(axis + 1);
@@ -1325,7 +1360,6 @@ vector<VarPtr> grad(
                         grad = make_binary(grad, combined, ns_add);
                         assign_attrs(grad.ptr, var);
                     }
-                    for (size_t gi : group_idx) cand_used[gi] = 1;
                     for (const auto& p : group) batched[p.out_idx] = 1;
                 }
             }
@@ -1417,6 +1451,8 @@ vector<VarPtr> grad(
                         BackwardStorageReadScope storage_reads(op);
                         auto summed = static_cast<GetitemOp*>(op)->grad_into(grad, dout);
                         check_backward_storage_read(summed.ptr);
+                        if (storage_reads.read_saved_var)
+                            saved_state_ops.push_back(op);
                         if (var->loop_options) summed->loop_options = var->loop_options;
                         grad = move(summed);
                         assign_attrs(grad.ptr, var);
@@ -1520,32 +1556,35 @@ vector<VarPtr> grad(
         // outputs_need_recomputing pin all in-flight batch vars/ops against
         // Node::free() under graph_mutation_mutex(). Avoiding async_exec_wait()
         // here lets forward execution keep overlapping optimizer construction.
-        auto& gvar_held = scratch.gvar_held;
-        gvar_held.assign(gvars.size(), 0);
-        auto& grad_held_idx = scratch.grad_held_idx;
-        bool has_any_grad = false;
-        for (size_t i = 0; i < grads.size(); ++i) {
-            Var* gv = grads[i].ptr;
-            if (!gv) continue;
-            if (!has_any_grad) {
-                grad_held_idx.reset(grads.size());
-                has_any_grad = true;
-            }
-            grad_held_idx.try_emplace(gv, 0);
-        }
-        // Probe the compact open-addressed tables directly on raw pointers
-        // without dereferencing unrelated `Var*` objects in `holders()`.
-        auto mark_held = [&](Var* v) {
-            if (!v) return;
-            int gi = gvar_index.get(v);
-            if (gi >= 0) gvar_held[gi] = 1;
-            if (has_any_grad)
-                grad_held_idx.set_if_present(v, 1);
+        // `Var::holder` is a live representative of the intrusive multi-wrapper
+        // holder ring; verify `holder_link.linked()` so any holder detached via
+        // `release_from_holders()` is still treated identically to scanning
+        // `runtime_holder_state().holders()`, in O(1) per var instead of O(all).
+        auto has_published_holder = [](Var* v) -> bool {
+            VarHolder* h = v->holder;
+            if (!h) return false;
+            if (h->holder_link.linked()) return true;
+            for (VarHolder* cur = h->var_holder_next; cur && cur != h; cur = cur->var_holder_next)
+                if (cur->holder_link.linked()) return true;
+            return false;
         };
-        for (auto* vh : runtime_holder_state().holders())
-            mark_held(vh->var);
-        for (auto& r : results)
-            if (r) mark_held(r.ptr);
+        auto& gvar_held = scratch.gvar_held;
+        gvar_held.resize(gvars.size());
+        for (size_t i = 0; i < gvars.size(); ++i)
+            gvar_held[i] = has_published_holder(gvars[i]) ? 1 : 0;
+        auto& grad_held_idx = scratch.grad_held_idx;
+        bool has_result_held = false;
+        for (auto& r : results) {
+            Var* rv = r.ptr;
+            if (!rv) continue;
+            int gi = gvar_index.get(rv);
+            if (gi >= 0) gvar_held[gi] = 1;
+            if (!has_result_held) {
+                grad_held_idx.reset(results.size());
+                has_result_held = true;
+            }
+            grad_held_idx[rv] = 1;
+        }
         SetupFreeBuffer setup_free_buffer;
         // Record saved-state consumption on each differentiated non-view op
         // before teardown may release unheld nodes. This preserves pure
@@ -1580,17 +1619,19 @@ vector<VarPtr> grad(
             // view edges under a live base and silently drop sibling branches'
             // gradients (or break released-graph reachability on same-loss
             // second backward) while freeing zero device memory.
-            if (Op* prod = v->input(); prod && prod->is_storage_view())
+            Op* prod = v->input();
+            if (prod && prod->is_storage_view())
                 continue;
             v->set_flag(VarFlags::_graph_freed);
             v->set_stop_grad();
         }
-        if (has_any_grad) {
-            for (size_t i=0; i<grads.size(); i++)
-                if (grads[i] && grad_held_idx.get(grads[i].ptr) == 0) {
-                    grads[i]->set_flag(VarFlags::_graph_freed);
-                    grads[i]->set_stop_grad();
-                }
+        for (size_t i = 0; i < grads.size(); ++i) {
+            Var* gv = grads[i].ptr;
+            if (gv && !has_published_holder(gv)
+                    && (!has_result_held || !grad_held_idx.has(gv))) {
+                gv->set_flag(VarFlags::_graph_freed);
+                gv->set_stop_grad();
+            }
         }
     }
     for (auto& probe : step_backward_probes)
