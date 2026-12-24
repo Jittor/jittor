@@ -177,10 +177,28 @@ def _ensure_scan_bindings():
     global _JT_SCAN, _CUDA_EAGER_SCAN, _CUDA_EAGER_CUMMINMAX, _BACKEND_SCAN, _BACKEND_CUMMINMAX, _SCAN_BOUND
     if not _SCAN_BOUND:
         import jittor as jt
+        from .._runtime.dispatch import dispatch_context
         _JT_SCAN = jt
         _CUDA_EAGER_SCAN = getattr(jt.core, "_cuda_eager_scan", None)
         _CUDA_EAGER_CUMMINMAX = getattr(jt.core, "_cuda_eager_cumminmax", None)
-        _BACKEND_SCAN = backend_op("scan")
+        backend_scan = backend_op("scan")
+        cub_loaded = False
+
+        def scan(x, dim, is_prod):
+            nonlocal cub_loaded
+            # Register the optional reverse scan before FastScanOp::grad
+            # looks it up. Keep the shape guard in sync with fast_scan_op.cc.
+            if (not cub_loaded and not is_prod and not jt.flags.no_grad
+                    and x.requires_grad and dim == x.ndim - 1 and x.dtype == jt.float32):
+                width = x.shape[-1]
+                if (0 < width <= 128 and 8 <= x.numel() // width <= 2**31 - 8
+                        and dispatch_context(x).backend == "cuda"):
+                    from .._runtime.backend_libraries import get_library_ops
+                    get_library_ops("cub", load=True)
+                    cub_loaded = True
+            return backend_scan(x, dim, is_prod)
+
+        _BACKEND_SCAN = scan
         _BACKEND_CUMMINMAX = backend_op("cumminmax")
         _SCAN_BOUND = True
 
