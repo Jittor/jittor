@@ -451,15 +451,18 @@ def _clip_grads_with_norm_device(grads, max_norm, total_norm):
                 provider = select_kernel('nn.clip_grad.scale', grads, scale)
                 if provider is not None and provider(grads, scale):
                     return
+        target = next(iter(device_groups))
         source = tuple(jt.core.dispatch_context([coef]))
-        coefficients = {source: coef}
+        target_coef = coef if target == source else _norm_to_placement(coef, source, target)
+        cast_cache = {}
         for g in grads:
-            target = tuple(jt.core.dispatch_context([g]))
-            if target not in coefficients:
-                coefficients[target] = _norm_to_placement(coef, source, target)
             g_dtype = _jittor_dtype_name(g.dtype)
             scale_dtype = "float64" if g_dtype == "complex128" else "float32" if g_dtype == "complex64" else g_dtype
-            g.update(g * coefficients[target].cast(scale_dtype))
+            c = cast_cache.get(scale_dtype)
+            if c is None:
+                c = target_coef if _jittor_dtype_name(target_coef.dtype) == scale_dtype else target_coef.cast(scale_dtype)
+                cast_cache[scale_dtype] = c
+            g.update(g * c)
 
 
 _ROCM_CLIP_OPS = ('nn.grad_norm.l2_squared', 'nn.clip_grad.scale')

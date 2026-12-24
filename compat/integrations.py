@@ -170,7 +170,7 @@ def _transformers_grouped_mm_fallback(input, weight, offs=None, *, offsets=None)
         start = end
     context = get_install_context(jt)
     from jittor._core.var import device_scope_like
-    with device_scope_like(input, prefer_reference=True), tensor_frontend(context.state["Var"], like=input):
+    with tensor_frontend(context.state["Var"], device=input.device, like=input, default_placement=False), device_scope_like(input, prefer_reference=True):
         # Each weight's existing transpose/view is passed to matmul. One join
         # replaces repeated writes through slices of a large destination; no
         # operand data are transferred through the host.

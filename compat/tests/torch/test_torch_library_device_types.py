@@ -4,6 +4,7 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
+import numpy as np
 import torch
 from jittor.compat.torch import library as library_mod
 
@@ -204,3 +205,30 @@ class TestLibraryDeviceTypes(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+def test_custom_op_autograd_positional_omitted_default():
+    seen = []
+
+    @torch.library.custom_op("jittor_test_pos_def::scale_def", mutates_args=())
+    def scale_def(x: torch.Tensor, factor: float = 2.5) -> torch.Tensor:
+        return x * factor
+
+    def setup_context(ctx, inputs, output):
+        seen.append((len(inputs), inputs[1]))
+        ctx.factor = inputs[1]
+
+    def backward(ctx, grad_out):
+        return grad_out * ctx.factor, None
+
+    scale_def.register_autograd(backward, setup_context=setup_context)
+    x1 = torch.tensor([1.0, 2.0], requires_grad=True)
+    y1 = scale_def(x1)
+    y1.sum().backward()
+    np.testing.assert_allclose(x1.grad.cpu().numpy(), [2.5, 2.5])
+
+    x2 = torch.tensor([1.0, 2.0], requires_grad=True)
+    y2 = torch.ops.jittor_test_pos_def.scale_def(x2)
+    y2.sum().backward()
+    np.testing.assert_allclose(x2.grad.cpu().numpy(), [2.5, 2.5])
+    assert seen == [(2, 2.5), (2, 2.5)]

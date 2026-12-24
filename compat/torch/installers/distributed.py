@@ -1210,12 +1210,14 @@ def _autograd_all_reduce(input, op=None, group=None, *a, **k):
     gradient were wrong, with no error. On a single rank an all-reduce IS
     the identity, so that case stays exact.
     """
-    if group is not None and getattr(group, "rank", lambda: 0)() < 0:
+    size = _require_supported_group(
+        group, allow_subgroup=True, allow_nonmember=True)
+    if size == 0:
         return input
     reduce_name = _reduce_name(op, _ReduceOp)
     if group is not None and hasattr(group, "_all_reduce"):
         return group._all_reduce(input, reduce_name)
-    if _group_size(group) <= 1:
+    if size <= 1:
         return input
     if reduce_name in ("sum", "mean"):
         # nccl_all_reduce is a real jittor op, so this stays differentiable.

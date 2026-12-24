@@ -180,3 +180,33 @@ class TestSubgroupCollectivesMultiRank(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_autograd_all_reduce_rejects_destroyed_nonmember_group():
+    import torch.distributed as dist
+    dist_nn = dist.nn
+
+    class _FakeNonMemberGroup:
+        def rank(self):
+            return -1
+
+    fake = _FakeNonMemberGroup()
+    x = torch.tensor([1.0, 2.0], requires_grad=True)
+    with pytest.raises((ValueError, RuntimeError)):
+        dist_nn.all_reduce(x, group=fake)
+
+
+def test_autograd_all_reduce_rejects_destroyed_implicit_world():
+    from jittor.compat.torch.context import get_install_context
+
+    world = get_install_context(jt).state["distributed_api"]["world_group"]
+    prev_destroyed = getattr(world, "_compat_destroyed", False)
+    world._compat_destroyed = True
+    try:
+        x = torch.tensor([1.0, 2.0], requires_grad=True)
+        with pytest.raises(RuntimeError, match="destroyed"):
+            dist.nn.all_reduce(x)
+        with pytest.raises(RuntimeError, match="destroyed"):
+            dist.nn.all_reduce(x, group=dist.group.WORLD)
+    finally:
+        world._compat_destroyed = prev_destroyed

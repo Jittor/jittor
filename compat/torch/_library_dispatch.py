@@ -45,43 +45,57 @@ def _dispatch_order(residency):
     return (key,) + order
 
 
+_CACHED_RESIDENCY_HELPERS = None
+
+
+def _residency_helpers():
+    global _CACHED_RESIDENCY_HELPERS
+    if _CACHED_RESIDENCY_HELPERS is None:
+        from .types import _accelerator_type, _var_is_cpu_resident
+        _CACHED_RESIDENCY_HELPERS = (jt.Var, _accelerator_type, _var_is_cpu_resident)
+    return _CACHED_RESIDENCY_HELPERS
+
+
+def _var_residency(value, accelerator_type, var_is_cpu_resident):
+    if var_is_cpu_resident(value):
+        return "cpu"
+    device = getattr(value, "device", None)
+    kind = getattr(device, "type", None)
+    if kind is None and isinstance(device, str):
+        kind = device.split(":", 1)[0]
+    if kind in ("npu", "privateuseone"):
+        return "npu"
+    if kind == "cuda":
+        return "cuda"
+    return accelerator_type()
+
+
+def _walk_residency(value, var_type, accelerator_type, var_is_cpu_resident):
+    if isinstance(value, var_type):
+        return _var_residency(value, accelerator_type, var_is_cpu_resident)
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            found = _walk_residency(item, var_type, accelerator_type, var_is_cpu_resident)
+            if found is not None:
+                return found
+    return None
+
+
 def _argument_residency(args, kwargs):
     """Actual logical backend of the first tensor, without materializing it."""
-    import jittor as jt
-
-    from .types import _accelerator_type, _var_is_cpu_resident
-
-    def walk(value):
-        if isinstance(value, jt.Var):
-            if _var_is_cpu_resident(value):
-                return "cpu"
-            device = getattr(value, "device", None)
-            kind = getattr(device, "type", None)
-            if kind is None and isinstance(device, str):
-                kind = device.split(":", 1)[0]
-            if kind in ("npu", "privateuseone"):
-                return "npu"
-            if kind == "cuda":
-                return "cuda"
-            # Legacy, unplaced Vars follow the compiled accelerator. A lazy
-            # ACL Var need not have storage yet, but still is not a CUDA Var.
-            return _accelerator_type()
-        if isinstance(value, (list, tuple)):
-            for item in value:
-                found = walk(item)
-                if found is not None:
-                    return found
-        return None
-
-    # Keep the common positional operand on a fast path without mapping
-    # every non-CPU tensor to CUDA. The same walk handles lazy ACL tensors.
-    if args and isinstance(args[0], jt.Var):
-        return walk(args[0])
-    for value in list(args) + list((kwargs or {}).values()):
-        found = walk(value)
+    var_type, accelerator_type, var_is_cpu_resident = _residency_helpers()
+    if args and isinstance(args[0], var_type):
+        return _var_residency(args[0], accelerator_type, var_is_cpu_resident)
+    for value in args:
+        found = _walk_residency(value, var_type, accelerator_type, var_is_cpu_resident)
         if found is not None:
             return found
-    return _accelerator_type() if getattr(jt.flags, "use_cuda", 0) else "cpu"
+    if kwargs:
+        for value in kwargs.values():
+            found = _walk_residency(value, var_type, accelerator_type, var_is_cpu_resident)
+            if found is not None:
+                return found
+    return accelerator_type() if getattr(jt.flags, "use_cuda", 0) else "cpu"
 
 
 def _device_type_to_dispatch_key(device_type):
@@ -131,11 +145,25 @@ def _call_with_registered_autograd(op, function, args, kwargs):
     an explicit stop_grad) therefore produced gradients of exactly zero, with
     no error -- the model trained, and that operator never learned.
     """
-    import jittor as jt
-
     if getattr(jt.flags, "no_grad", 0):
         return function(*args, **kwargs)
-    if not kwargs:
+    sig_info = getattr(function, "_jittor_cached_sig_info", None)
+    if sig_info is None:
+        try:
+            sig = inspect.signature(function)
+            params = tuple(sig.parameters.values())
+            has_var = any(p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD) for p in params)
+            has_kwonly = any(p.kind == inspect.Parameter.KEYWORD_ONLY for p in params)
+            n_pos_params = sum(1 for p in params if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD))
+            sig_info = (sig, n_pos_params, has_var, has_kwonly)
+        except (TypeError, ValueError):
+            sig_info = (None, -1, True, True)
+        try:
+            function._jittor_cached_sig_info = sig_info
+        except (AttributeError, TypeError) as exc:
+            swallowed("torch/_library_dispatch.py _call_with_registered_autograd: cache signature", exc)
+    sig, n_pos_params, has_var, has_kwonly = sig_info
+    if not kwargs and not has_var and not has_kwonly and len(args) == n_pos_params:
         slots = [i for i, value in enumerate(args)
                  if isinstance(value, jt.Var) and value.requires_grad]
         if not slots:
@@ -143,12 +171,15 @@ def _call_with_registered_autograd(op, function, args, kwargs):
         return _LibraryAutograd(op, function, args, kwargs, slots)(
             *[args[slot] for slot in slots])
 
-    try:
-        bound = inspect.signature(function).bind(*args, **kwargs)
-        bound.apply_defaults()
-        bound_args, bound_kwargs = bound.args, bound.kwargs
-    except (TypeError, ValueError) as exc:
-        swallowed("torch/_library_dispatch.py _call_with_registered_autograd: bind signature", exc)
+    if sig is not None:
+        try:
+            bound = sig.bind(*args, **kwargs)
+            bound.apply_defaults()
+            bound_args, bound_kwargs = bound.args, bound.kwargs
+        except (TypeError, ValueError) as exc:
+            swallowed("torch/_library_dispatch.py _call_with_registered_autograd: bind signature", exc)
+            bound_args, bound_kwargs = args, kwargs
+    else:
         bound_args, bound_kwargs = args, kwargs
     slots = [i for i, value in enumerate(bound_args)
              if isinstance(value, jt.Var) and value.requires_grad]
