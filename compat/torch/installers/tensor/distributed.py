@@ -75,16 +75,57 @@ def _ddp_all_reduce_one(owner, grad, state):
     return owner._collectives._all_reduce_mean(grad)
 
 
-def _ddp_all_reduce_unused_state(owner, state):
+def _ddp_state_sort_key(state):
+    ordinal = getattr(state, "instance_ordinal", None)
+    return (ordinal is None, ordinal if ordinal is not None else 0)
+
+
+def _ddp_collective_dep_target(owner, reduced, contrib, label):
+    if not isinstance(reduced, owner.jt.Var) or getattr(reduced, "is_finished", False):
+        return None
+    # Two-op averages (e.g. nccl_all_reduce(..., "sum") / world_size) wrap the
+    # collective output in a trailing binary scale op; attach the control edge
+    # to the collective output itself when present, otherwise to `reduced`.
+    try:
+        op_name = reduced._producer_name() if callable(getattr(reduced, "_producer_name", None)) else ""
+        if op_name == "binary":
+            inner = reduced._input(0)
+            if (isinstance(inner, owner.jt.Var) and inner is not contrib
+                    and not getattr(inner, "is_finished", False)):
+                return inner
+    except owner.EXPECTED as exc:
+        owner.swallowed(label, exc)
+    return reduced
+
+
+def _ddp_chain_collective_dep(owner, reduced, contrib, dep, label, hint=None):
+    target = _ddp_collective_dep_target(owner, reduced, contrib, label)
+    if target is None:
+        return dep
+    live_dep = [v for v in dep if isinstance(v, owner.jt.Var) and not getattr(v, "is_finished", False)]
+    if live_dep:
+        try:
+            target._add_dependency(live_dep)
+        except owner.EXPECTED as exc:
+            owner.swallowed(label, exc, hint)
+            return live_dep
+    return [target]
+
+
+def _ddp_all_reduce_unused_state(owner, state, dep=None):
     jt = owner.jt
     from jittor import distributed as _dist
     group = getattr(state, "process_group", None)
+    dep = [
+        v for v in (dep or ())
+        if isinstance(v, jt.Var) and not getattr(v, "is_finished", False)
+    ]
     params = [
         p for p in getattr(state, "parameters", ())
         if isinstance(p, jt.Var) and getattr(p, "requires_grad", not p.is_stop_grad())
     ]
     if not params:
-        return
+        return dep
     # Reduce a usage-count vector across the group so every rank agrees on
     # which parameters were globally unused while still participating in all
     # parameter collectives in registered order.
@@ -105,21 +146,32 @@ def _ddp_all_reduce_unused_state(owner, state):
     reduced_mask = _dist.all_reduce(mask_var, op="sum", group=group)
     if reduced_mask is None:
         reduced_mask = mask_var
+    if dep:
+        _ddp_chain_collective_dep(
+            owner,
+            reduced_mask,
+            mask_var,
+            dep,
+            "torch/installers/tensor.py _ddp_all_reduce_unused_state: "
+            "reduced_mask collective ordering chain",
+        )
     global_used = reduced_mask.numpy().reshape(-1)
-    dep = []
+    # Drop any dependencies already materialized by reduced_mask.numpy(), while
+    # preserving still-pending dependencies (e.g. when reduced_mask was eager).
+    dep = [v for v in dep if not getattr(v, "is_finished", False)]
     for idx, p in enumerate(params):
         grad = getattr(p, "_torch_grad", None)
         had_local = isinstance(grad, jt.Var)
         contrib = grad if had_local else _ddp_zero_like_param(jt, p)
         reduced = _ddp_all_reduce_one(owner, contrib, state)
-        try:
-            producer = reduced._input(0)
-        except owner.EXPECTED as exc:
-            owner.swallowed("torch/installers/tensor.py _ddp_all_reduce_unused_state: "
-                            "reduced._input(0) for the collective ordering chain", exc)
-        else:
-            producer._add_dependency(dep)
-            dep = [producer]
+        dep = _ddp_chain_collective_dep(
+            owner,
+            reduced,
+            contrib,
+            dep,
+            "torch/installers/tensor.py _ddp_all_reduce_unused_state: "
+            "reduced collective ordering chain",
+        )
         if float(global_used[idx]) > 0.0:
             if had_local:
                 grad.assign(reduced)
@@ -130,6 +182,8 @@ def _ddp_all_reduce_unused_state(owner, state):
             # Globally unused: materialize collective synchronization cleanly
             # while leaving p.grad unset on every rank.
             reduced.sync()
+            dep = [v for v in dep if not getattr(v, "is_finished", False)]
+    return dep
 
 
 def _ddp_all_reduce_grads(leaves):
@@ -191,14 +245,28 @@ def _ddp_all_reduce_grads(leaves):
             leaf.placement_backend == 2
             or leaf.device.type in ('npu', 'acl')
             or (leaf.device.type == 'cuda' and use_acl))
+    if len(unused_states) > 1:
+        unused_states.sort(key=_ddp_state_sort_key)
+    dep = []
     for state in unused_states:
-        _ddp_all_reduce_unused_state(_owner, state)
+        next_dep = (
+            _ddp_all_reduce_unused_state(_owner, state, dep=dep)
+            if dep else _ddp_all_reduce_unused_state(_owner, state)
+        )
+        if next_dep is not None:
+            dep = list(next_dep)
     if not pending:
         return
-    pending.sort(key=lambda item: (getattr(item[2], 'instance_ordinal', 0), item[0]))
+    pending.sort(key=lambda item: (_ddp_state_sort_key(item[2]), item[0]))
+    live_unused_dep = [
+        v for v in dep
+        if isinstance(v, _owner.jt.Var) and not getattr(v, "is_finished", False)
+    ]
     if cuda_parameters and not has_custom_group:
         ops = getattr(_owner.jt.compile_extern, 'nccl_ops', None)
         if ops is not None and callable(getattr(ops, 'nccl_all_reduce_many', None)):
+            if live_unused_dep:
+                _owner.jt.sync(live_unused_dep, False, False)
             _ddp_all_reduce_grouped(pending)
             return
     if acl_parameters and not has_custom_group:
@@ -206,21 +274,24 @@ def _ddp_all_reduce_grads(leaves):
         world_size = int(getattr(_owner.jt.compile_extern, 'world_size', 1) or 1)
         if (hccl_ops is not None and world_size > 1
                 and callable(getattr(hccl_ops, 'hccl_all_reduce', None))):
+            if live_unused_dep:
+                _owner.jt.sync(live_unused_dep, False, False)
             _ddp_all_reduce_hccl_bucketed(_owner, pending, hccl_ops, world_size)
             return
-    dep = []
+    dep = live_unused_dep
     for _order, grad, state in pending:
-        grad.assign(_ddp_all_reduce_one(_owner, grad, state))
-        try:
-            producer = grad._input(0)
-        except _owner.EXPECTED as exc:
-            _owner.swallowed("torch/installers/tensor.py _ddp_all_reduce_grads: "
-                      "grad._input(0) for the collective ordering chain", exc,
-                      "the all-reduces may be scheduled in a different order "
-                      "on different ranks")
-        else:
-            producer._add_dependency(dep)
-            dep = [producer]
+        reduced = _ddp_all_reduce_one(_owner, grad, state)
+        dep = _ddp_chain_collective_dep(
+            _owner,
+            reduced,
+            grad,
+            dep,
+            "torch/installers/tensor.py _ddp_all_reduce_grads: "
+            "collective ordering chain",
+            "the all-reduces may be scheduled in a different order "
+            "on different ranks",
+        )
+        grad.assign(reduced)
 
 
 def _build_hccl_bucket_schedule(ordered_pending, bucket_bytes, first_limit, eff_max_tensors):
