@@ -777,6 +777,9 @@ CachingBlock* SFRLAllocator::new_block(size_t size, size_t origin_size, CachingB
         b->owner_stream = kStreamAny;
         b->use_epoch = 0;
         b->in_pending_events = false;
+        b->stream_tagged_prev = nullptr;
+        b->stream_tagged_next = nullptr;
+        b->in_stream_tagged_list = false;
         b->recorded_streams.clear();
         b->pending_events.clear();
         return b;
@@ -785,6 +788,7 @@ CachingBlock* SFRLAllocator::new_block(size_t size, size_t origin_size, CachingB
 }
 
 void SFRLAllocator::recycle_block(CachingBlock* block) {
+    unlink_stream_tagged_locked(block);
     block->recorded_streams.clear();
     block->pending_events.clear();
     block->in_pending_events = false;
@@ -803,6 +807,23 @@ list<SFRLAllocator*> SFRLAllocator::sfrl_allocators;
 std::mutex SFRLAllocator::sfrl_allocators_mu;
 static std::atomic<int> g_sfrl_allocators_with_stream_blocks{0};
 static std::atomic<uint64> g_sfrl_sync_epoch{1};
+static constexpr int kMaxTrackedSyncDevices = 64;
+static std::atomic<uint64> g_sfrl_device_synced_epoch[kMaxTrackedSyncDevices]{};
+
+static inline uint64 load_device_synced_epoch(int dev) noexcept {
+    if (dev < 0 || dev >= kMaxTrackedSyncDevices) return 0;
+    return g_sfrl_device_synced_epoch[dev].load(std::memory_order_acquire);
+}
+
+void sfrl_note_device_synced(int device, uint64 sync_epoch) {
+    if (device < 0 || device >= kMaxTrackedSyncDevices) return;
+    auto& slot = g_sfrl_device_synced_epoch[device];
+    uint64 cur = slot.load(std::memory_order_relaxed);
+    while (cur < sync_epoch
+            && !slot.compare_exchange_weak(cur, sync_epoch,
+                std::memory_order_release, std::memory_order_relaxed)) {
+    }
+}
 static std::atomic<bool> g_sfrl_test_fail_event_create{false};
 static std::atomic<void (*)()> g_sfrl_test_unlocked_sync_hook{nullptr};
 
@@ -855,6 +876,8 @@ SFRLAllocator::~SFRLAllocator() {
             delete b;
         }
         pending_event_blocks.clear();
+        stream_tagged_head = nullptr;
+        stream_tagged_count = 0;
     }
     for (auto it = occupied_blocks.begin(); it != occupied_blocks.end(); ++it) {
         delete it->second;
@@ -979,6 +1002,7 @@ size_t CachingBlockPool::free_all_cached_blocks(Allocator* underlying, long long
                 memory_history_segment(mha_segment_free, device, cur->memory_ptr, cur->size);
             note_segment_released(device, cur);
             freed_memory += cur->size;
+            ASSERT(!cur->in_stream_tagged_list);
             blocks.erase(cur);
             delete cur;
         }
@@ -1065,6 +1089,7 @@ void SFRLAllocator::try_merge_two_blocks(CachingBlock* dst, CachingBlock* src) {
         }
     }
     dst->size += src->size;
+    unlink_stream_tagged_locked(src);
     if (src->in_fast_bin) {
         remove_from_fast_bin(src);
     } else {
@@ -1204,7 +1229,8 @@ uint64 SFRLAllocator::active_cuda_stream_tag() const {
     if (!is_cuda()) return kStreamAny;
     const int dev = device();
     if (dev < 0) return kStreamAny;
-    if (graph_capture_active())
+    if (!PREDICT_BRANCH_NOT_TAKEN(backend_compute_stream_has_active_user_stream())
+            || graph_capture_active())
         return current_thread_ptds_tag();
     // Even during a scoped LegacyPerThreadStreamRelayScope, work is bracketed
     // by user_stream -> PTDS -> user_stream and its allocations logically
@@ -1218,6 +1244,69 @@ uint64 SFRLAllocator::active_cuda_stream_tag() const {
         return gen ? owned_stream_tag(gen) : kStreamMulti;
     }
     return current_thread_ptds_tag();
+}
+
+void SFRLAllocator::promote_to_multi_stream_locked() {
+    if (multi_stream_mode) return;
+    multi_stream_mode = true;
+    if (!is_cuda() || sole_ptds_tag == 0 || untagged_ptds_free_epoch == 0) {
+        untagged_ptds_free_epoch = 0;
+        return;
+    }
+    const uint64 synced = load_device_synced_epoch(device());
+    if (untagged_ptds_free_epoch <= synced) {
+        untagged_ptds_free_epoch = 0;
+        return;
+    }
+    const uint64 tag = sole_ptds_tag;
+    const uint64 ep = untagged_ptds_free_epoch;
+    untagged_ptds_free_epoch = 0;
+    for (int i = 0; i < fast_bin_n; ++i) {
+        CachingBlock* b = fast_bin[i];
+        if (b->owner_stream == kStreamAny) {
+            b->owner_stream = tag;
+            b->use_epoch = ep;
+            link_stream_tagged_locked(b);
+        }
+    }
+    for (auto* pool : {&small_blocks, &large_blocks}) {
+        for (CachingBlock* cur = pool->blocks.first(); cur;
+             cur = IntrusiveBlockTree::next_node(cur)) {
+            if (cur->owner_stream == kStreamAny) {
+                cur->owner_stream = tag;
+                cur->use_epoch = ep;
+                link_stream_tagged_locked(cur);
+            }
+        }
+    }
+}
+
+void SFRLAllocator::link_stream_tagged_locked(CachingBlock* block) noexcept {
+    if (!block || block->owner_stream == kStreamAny) return;
+    if (!block->in_stream_tagged_list) {
+        block->stream_tagged_prev = nullptr;
+        block->stream_tagged_next = stream_tagged_head;
+        if (stream_tagged_head) stream_tagged_head->stream_tagged_prev = block;
+        stream_tagged_head = block;
+        block->in_stream_tagged_list = true;
+        ++stream_tagged_count;
+    }
+    note_stream_tag_locked(block->owner_stream);
+}
+
+void SFRLAllocator::unlink_stream_tagged_locked(CachingBlock* block) noexcept {
+    if (!block || !block->in_stream_tagged_list) return;
+    if (block->stream_tagged_prev)
+        block->stream_tagged_prev->stream_tagged_next = block->stream_tagged_next;
+    else
+        stream_tagged_head = block->stream_tagged_next;
+    if (block->stream_tagged_next)
+        block->stream_tagged_next->stream_tagged_prev = block->stream_tagged_prev;
+    block->stream_tagged_prev = nullptr;
+    block->stream_tagged_next = nullptr;
+    block->in_stream_tagged_list = false;
+    ASSERT(stream_tagged_count > 0);
+    --stream_tagged_count;
 }
 
 void SFRLAllocator::note_stream_tag_locked(uint64 tag) noexcept {
@@ -1362,7 +1451,9 @@ void SFRLAllocator::process_pending_events_locked() {
         }
     }
     pending_event_blocks.resize(write_idx);
-    if (pending_event_blocks.empty() && !has_multiple_stream_tags && sole_stream_tag == kStreamAny) {
+    if (pending_event_blocks.empty() && stream_tagged_count == 0) {
+        sole_stream_tag = kStreamAny;
+        has_multiple_stream_tags = false;
         set_stream_blocks_flag_locked(false);
     }
 #endif
@@ -1370,7 +1461,12 @@ void SFRLAllocator::process_pending_events_locked() {
 
 void SFRLAllocator::clear_stream_blocks_locked(uint64 stream_tag, uint64 max_epoch) {
     process_pending_events_locked();
-    if (!has_stream_blocks_tracked && pending_event_blocks.empty()) return;
+    if (!stream_tagged_head && pending_event_blocks.empty()) {
+        sole_stream_tag = kStreamAny;
+        has_multiple_stream_tags = false;
+        set_stream_blocks_flag_locked(false);
+        return;
+    }
     auto matches_release = [&](const CachingBlock* b) -> bool {
         if (b->owner_stream == kStreamAny) return false;
         if (b->use_epoch > max_epoch) return false;
@@ -1378,7 +1474,26 @@ void SFRLAllocator::clear_stream_blocks_locked(uint64 stream_tag, uint64 max_epo
         if (stream_tag == kStreamMulti) return false;
         return b->owner_stream == stream_tag;
     };
-    vector<CachingBlock*> cleared;
+    auto is_pool_mergeable = [](const CachingBlock* n) noexcept -> bool {
+        return n && !n->occupied && !n->in_pending_events
+            && !n->in_fast_bin && n->in_pool && n->owner_stream == kStreamAny;
+    };
+    constexpr size_t kSmallCap = 16;
+    CachingBlock* small_cleared[kSmallCap];
+    size_t small_cleared_n = 0;
+    vector<CachingBlock*> spill_cleared;
+    auto push_cleared_pool = [&](CachingBlock* b) {
+        if (spill_cleared.empty() && small_cleared_n < kSmallCap) {
+            small_cleared[small_cleared_n++] = b;
+        } else {
+            if (spill_cleared.empty()) {
+                spill_cleared.reserve(32);
+                for (size_t i = 0; i < small_cleared_n; ++i)
+                    spill_cleared.push_back(small_cleared[i]);
+            }
+            spill_cleared.push_back(b);
+        }
+    };
     uint64 rem_sole = kStreamAny;
     bool rem_multi = false;
     auto track_remaining = [&](uint64 tag) {
@@ -1388,101 +1503,105 @@ void SFRLAllocator::clear_stream_blocks_locked(uint64 stream_tag, uint64 max_epo
             else rem_multi = true;
         }
     };
-    // Pass 1: retire matching blocks to `kStreamAny` without modifying links or
-    // pools yet, so Pass 2 sees the final retired state of every neighbor.
-    for (int i = 0; i < fast_bin_n; ++i) {
-        CachingBlock* b = fast_bin[i];
-        if (matches_release(b)) {
-            b->owner_stream = kStreamAny;
-            b->use_epoch = 0;
-            cleared.push_back(b);
+    // Pass 1: O(K) walk over ONLY stream-tagged free blocks (never scanning
+    // untagged blocks in small_blocks / large_blocks). Blocks in `fast_bin`
+    // retire in-place without being evicted so hot LIFO hits survive syncs.
+    for (CachingBlock* cur = stream_tagged_head; cur; ) {
+        CachingBlock* next = cur->stream_tagged_next;
+        if (matches_release(cur)) {
+            cur->owner_stream = kStreamAny;
+            cur->use_epoch = 0;
+            unlink_stream_tagged_locked(cur);
+            if (!cur->in_fast_bin && cur->in_pool) {
+                push_cleared_pool(cur);
+            }
         } else {
-            track_remaining(b->owner_stream);
+            track_remaining(cur->owner_stream);
         }
+        cur = next;
     }
-    for (auto* pool : {&small_blocks, &large_blocks}) {
-        for (CachingBlock* cur = pool->blocks.first(); cur; cur = IntrusiveBlockTree::next_node(cur)) {
-            if (matches_release(cur)) {
-                cur->owner_stream = kStreamAny;
-                cur->use_epoch = 0;
-                cleared.push_back(cur);
-            } else {
-                track_remaining(cur->owner_stream);
+    auto coalesce_head = [&](CachingBlock* head, int dev) {
+        if (!head->in_pool || head->in_fast_bin) return;
+        head->blocks->erase(head);
+        const int blk_pool = pool_of(head);
+        const int64 self_split_size = inactive_split(head) ? (int64)head->size : -1;
+        int64 merged_count = 0;
+        int64 merged_bytes = 0;
+        while (is_pool_mergeable(head->next)) {
+            CachingBlock* n = head->next;
+            if (inactive_split(n)) { ++merged_count; merged_bytes += (int64)n->size; }
+            try_merge_two_blocks(head, n);
+        }
+        const int64 merged_split_size = inactive_split(head) ? (int64)head->size : -1;
+        if (merged_count > 0 || self_split_size != merged_split_size) {
+            const int64 neg_count = (self_split_size >= 0 ? 1 : 0) + merged_count;
+            const int64 neg_bytes = (self_split_size >= 0 ? self_split_size : 0) + merged_bytes;
+            record_inactive_split_merge(dev, blk_pool, neg_count, neg_bytes, merged_split_size);
+        }
+        head->blocks = block_pool(head->size, head->origin_size);
+        head->blocks->insert(head);
+    };
+    // Pass 2 & 3: coalesce newly retired pool blocks with contiguous free
+    // `kStreamAny` pool neighbors. Zero heap allocations on the small path.
+    if (spill_cleared.empty()) {
+        if (small_cleared_n > 0) {
+            CachingBlock* heads[kSmallCap];
+            size_t heads_n = 0;
+            for (size_t i = 0; i < small_cleared_n; ++i) {
+                CachingBlock* cur = small_cleared[i];
+                if (!is_pool_mergeable(cur->prev) && !is_pool_mergeable(cur->next))
+                    continue;
+                CachingBlock* head = cur;
+                while (is_pool_mergeable(head->prev)) head = head->prev;
+                bool dup = false;
+                for (size_t j = 0; j < heads_n; ++j) {
+                    if (heads[j] == head) { dup = true; break; }
+                }
+                if (!dup) heads[heads_n++] = head;
+            }
+            if (heads_n > 0) {
+                const int dev = device();
+                for (size_t i = 0; i < heads_n; ++i) coalesce_head(heads[i], dev);
             }
         }
-    }
-    // Pass 2: for every newly retired block that has a mergeable neighbor,
-    // walk left to the unique leftmost head of its maximal contiguous free
-    // `kStreamAny` run in O(N) total time (tracking `visited` so no block in
-    // a contiguous run is scanned more than once). Because Pass 1 finished
-    // all state transitions first, distinct entries in `merge_heads` cover
-    // strictly disjoint block sets.
-    std::unordered_set<CachingBlock*> visited;
-    std::unordered_set<CachingBlock*> merge_heads;
-    visited.reserve(cleared.size());
-    for (CachingBlock* cur : cleared) {
-        if (!visited.insert(cur).second) continue;
-        const bool can_left = cur->prev && !cur->prev->occupied
-            && !cur->prev->in_pending_events && cur->prev->owner_stream == kStreamAny;
-        const bool can_right = cur->next && !cur->next->occupied
-            && !cur->next->in_pending_events && cur->next->owner_stream == kStreamAny;
-        if (!can_left && !can_right) continue;
-        CachingBlock* head = cur;
-        bool merged_into_seen = false;
-        while (head->prev && !head->prev->occupied
-                && !head->prev->in_pending_events && head->prev->owner_stream == kStreamAny) {
-            head = head->prev;
-            if (!visited.insert(head).second) {
-                merged_into_seen = true;
-                break;
-            }
-        }
-        if (!merged_into_seen) {
-            merge_heads.insert(head);
-        }
-    }
-    // Pass 3: coalesce each disjoint run rightward from its unique leftmost
-    // head, so no earlier merge can ever delete a later head in `merge_heads`.
-    if (!merge_heads.empty()) {
-        const int dev = device();
-        for (CachingBlock* head : merge_heads) {
-            if (head->in_fast_bin) {
-                remove_from_fast_bin(head);
-            } else if (head->in_pool) {
-                head->blocks->erase(head);
-            } else {
+    } else {
+        std::unordered_set<CachingBlock*> visited;
+        std::unordered_set<CachingBlock*> merge_heads;
+        visited.reserve(spill_cleared.size());
+        for (CachingBlock* cur : spill_cleared) {
+            if (!visited.insert(cur).second) continue;
+            if (!is_pool_mergeable(cur->prev) && !is_pool_mergeable(cur->next))
                 continue;
+            CachingBlock* head = cur;
+            bool merged_into_seen = false;
+            while (is_pool_mergeable(head->prev)) {
+                head = head->prev;
+                if (!visited.insert(head).second) {
+                    merged_into_seen = true;
+                    break;
+                }
             }
-            const int blk_pool = pool_of(head);
-            const int64 self_split_size = inactive_split(head) ? (int64)head->size : -1;
-            int64 merged_count = 0;
-            int64 merged_bytes = 0;
-            while (head->next && !head->next->occupied
-                    && !head->next->in_pending_events
-                    && head->next->owner_stream == kStreamAny) {
-                CachingBlock* n = head->next;
-                if (inactive_split(n)) { ++merged_count; merged_bytes += (int64)n->size; }
-                try_merge_two_blocks(head, n);
+            if (!merged_into_seen) {
+                merge_heads.insert(head);
             }
-            const int64 merged_split_size = inactive_split(head) ? (int64)head->size : -1;
-            if (merged_count > 0 || self_split_size != merged_split_size) {
-                const int64 neg_count = (self_split_size >= 0 ? 1 : 0) + merged_count;
-                const int64 neg_bytes = (self_split_size >= 0 ? self_split_size : 0) + merged_bytes;
-                record_inactive_split_merge(dev, blk_pool, neg_count, neg_bytes, merged_split_size);
-            }
-            head->blocks = block_pool(head->size, head->origin_size);
-            head->blocks->insert(head);
+        }
+        if (!merge_heads.empty()) {
+            const int dev = device();
+            for (CachingBlock* head : merge_heads) coalesce_head(head, dev);
         }
     }
     sole_stream_tag = rem_sole;
     has_multiple_stream_tags = rem_multi;
     set_stream_blocks_flag_locked(
-        rem_multi || rem_sole != kStreamAny || !pending_event_blocks.empty());
+        stream_tagged_count > 0 || !pending_event_blocks.empty());
 }
 
 void SFRLAllocator::sync_and_clear_stream_blocks(std::unique_lock<std::recursive_mutex>* lock) {
     process_pending_events_locked();
-    if (!has_stream_blocks_tracked && pending_event_blocks.empty()) return;
+    const bool has_untagged_unsynced = !multi_stream_mode && is_cuda()
+        && untagged_ptds_free_epoch > 0
+        && untagged_ptds_free_epoch > load_device_synced_epoch(device());
+    if (!has_stream_blocks_tracked && pending_event_blocks.empty() && !has_untagged_unsynced) return;
     if (graph_capture_active()) return;
     if (is_cuda()) {
 #ifdef HAS_ACCELERATOR
@@ -1506,6 +1625,10 @@ void SFRLAllocator::sync_and_clear_stream_blocks(std::unique_lock<std::recursive
                     ops.synchronize(1ull << dev);
                     if (PREDICT_BRANCH_NOT_TAKEN(hook != nullptr)) hook();
                 }
+                sfrl_note_device_synced(dev, snap);
+                if (!multi_stream_mode && untagged_ptds_free_epoch <= snap) {
+                    untagged_ptds_free_epoch = 0;
+                }
                 clear_stream_blocks_locked(kStreamAny, snap);
                 return;
             }
@@ -1524,7 +1647,11 @@ size_t SFRLAllocator::release_cached(CachingBlockPool& pool, long long free_size
     if (retain_free_segments || capture_hold_active.load(std::memory_order_acquire)
             || graph_capture_active())
         return 0;
-    if (PREDICT_BRANCH_NOT_TAKEN(has_stream_blocks_tracked || !pending_event_blocks.empty())) {
+    const bool has_untagged_unsynced = !multi_stream_mode && is_cuda()
+        && untagged_ptds_free_epoch > 0
+        && untagged_ptds_free_epoch > load_device_synced_epoch(device());
+    if (PREDICT_BRANCH_NOT_TAKEN(has_stream_blocks_tracked || !pending_event_blocks.empty()
+            || has_untagged_unsynced)) {
         sync_and_clear_stream_blocks(lock);
         // Re-check capture/retention invariants because `sync_and_clear_stream_blocks`
         // temporarily drops `mutex` around device synchronization.
@@ -1554,6 +1681,14 @@ void* SFRLAllocator::alloc(size_t size, size_t& allocation) {
     }
     std::unique_lock<std::recursive_mutex> lock(mutex);
     const uint64 cur_stream = active_cuda_stream_tag();
+    if (cuda_pool && dev >= 0 && !multi_stream_mode) {
+        if (PREDICT_BRANCH_NOT_TAKEN(sole_ptds_tag == 0)) {
+            if (is_ptds_tag(cur_stream)) sole_ptds_tag = cur_stream;
+            else promote_to_multi_stream_locked();
+        } else if (PREDICT_BRANCH_NOT_TAKEN(cur_stream != sole_ptds_tag)) {
+            promote_to_multi_stream_locked();
+        }
+    }
     if (PREDICT_BRANCH_NOT_TAKEN(!pending_event_blocks.empty())) {
         process_pending_events_locked();
     }
@@ -1594,6 +1729,7 @@ void* SFRLAllocator::alloc(size_t size, size_t& allocation) {
             for (int j = i + 1; j < fast_bin_n; ++j) fast_bin[j - 1] = fast_bin[j];
             fast_bin[--fast_bin_n] = nullptr;
             fb->in_fast_bin = false;
+            unlink_stream_tagged_locked(fb);
             unused_memory -= fb->size;
             const int64 popped_split = inactive_split(fb) ? (int64)fb->size : -1;
             fb->occupied = true;
@@ -1628,6 +1764,7 @@ void* SFRLAllocator::alloc(size_t size, size_t& allocation) {
                 if (block_matches_stream(candidate)
                         && (!cur_restrict || candidate->origin_size <= cuda_large_seg)) {
                     blocks->erase(candidate);
+                    unlink_stream_tagged_locked(candidate);
                     return candidate;
                 }
                 if (cur_restrict && candidate->size > cuda_large_seg)
@@ -1636,8 +1773,11 @@ void* SFRLAllocator::alloc(size_t size, size_t& allocation) {
             }
             return nullptr;
         }
-        if (cur_restrict)
-            return blocks->pop_block_max_origin(size, cuda_large_seg);
+        if (cur_restrict) {
+            auto* candidate = blocks->pop_block_max_origin(size, cuda_large_seg);
+            if (candidate) unlink_stream_tagged_locked(candidate);
+            return candidate;
+        }
         auto* candidate = blocks->blocks.lower_bound(size);
         if (!candidate) return nullptr;
         #ifdef HAS_ACCELERATOR
@@ -1661,6 +1801,7 @@ void* SFRLAllocator::alloc(size_t size, size_t& allocation) {
         }
         #endif
         blocks->erase(candidate);
+        unlink_stream_tagged_locked(candidate);
         return candidate;
     };
     CachingBlock* block = take_cached(false);
@@ -1733,6 +1874,7 @@ void* SFRLAllocator::alloc(size_t size, size_t& allocation) {
                 step_trace_mem(stm_reserve, cuda_pool ? dev : -1, alloc_size, this, 0);
         }
     } else {
+        unlink_stream_tagged_locked(block);
         unused_memory -= block->size;
         if (inactive_split(block)) popped_split_size = (int64)block->size;
     }
@@ -1745,7 +1887,7 @@ void* SFRLAllocator::alloc(size_t size, size_t& allocation) {
         rest->owner_stream = block->owner_stream;
         rest->use_epoch = block->use_epoch;
         if (rest->owner_stream != kStreamAny) {
-            note_stream_tag_locked(rest->owner_stream);
+            link_stream_tagged_locked(rest);
         }
         block->size = size;
         if (block->next) {
@@ -1801,9 +1943,25 @@ void SFRLAllocator::free(void* mem_ptr, size_t size, const size_t& allocation) {
         void* const orig_mem_ptr = block->memory_ptr;
         used_memory -= block->size;
         unused_memory += block->size;
-        block->use_epoch = g_sfrl_sync_epoch.load(std::memory_order_acquire);
+        const uint64 cur_epoch = g_sfrl_sync_epoch.load(std::memory_order_acquire);
+        block->use_epoch = cur_epoch;
         if (cuda_pool && dev >= 0) {
             const uint64 cur_stream = active_cuda_stream_tag();
+            if (!multi_stream_mode) {
+                if (PREDICT_BRANCH_NOT_TAKEN(sole_ptds_tag == 0) && is_ptds_tag(cur_stream)) {
+                    sole_ptds_tag = cur_stream;
+                }
+                if (cur_stream == sole_ptds_tag
+                        && (block->owner_stream == kStreamAny || block->owner_stream == sole_ptds_tag)
+                        && block->recorded_streams.empty()) {
+                    block->owner_stream = kStreamAny;
+                    block->use_epoch = 0;
+                    untagged_ptds_free_epoch = cur_epoch;
+                } else {
+                    promote_to_multi_stream_locked();
+                }
+            }
+            if (PREDICT_BRANCH_NOT_TAKEN(multi_stream_mode)) {
             const uint64 cur_ptds = current_thread_ptds_tag();
             if (block->owner_stream == kStreamAny) {
                 block->owner_stream = cur_stream;
@@ -1963,8 +2121,6 @@ void SFRLAllocator::free(void* mem_ptr, size_t size, const size_t& allocation) {
                     block->owner_stream = kStreamMulti;
                 }
             }
-            if (block->owner_stream != kStreamAny) {
-                note_stream_tag_locked(block->owner_stream);
             }
         }
         if (!PREDICT_BRANCH_NOT_TAKEN(capture_held_frees != nullptr)
@@ -1985,6 +2141,9 @@ void SFRLAllocator::free(void* mem_ptr, size_t size, const size_t& allocation) {
             block->blocks = block_pool(block->size, block->origin_size);
             block->in_fast_bin = true;
             fast_bin[fast_bin_n++] = block;
+            if (block->owner_stream != kStreamAny) {
+                link_stream_tagged_locked(block);
+            }
             return;
         }
         block->occupied = false;
@@ -2024,6 +2183,9 @@ void SFRLAllocator::free(void* mem_ptr, size_t size, const size_t& allocation) {
         block->freed_at = alloc_count;
         block->blocks = block_pool(block->size, block->origin_size);
         block->blocks->insert(block);
+        if (block->owner_stream != kStreamAny) {
+            link_stream_tagged_locked(block);
+        }
     } else {
         --block->share_times;
     }
@@ -2048,12 +2210,17 @@ void SFRLAllocator::note_capture_touch(CachingBlock* block) {
 // Detach [begin, end) of the free block `block` as a block of its own, still
 // free and out of every pool, putting what lies outside it back in the pools.
 CachingBlock* SFRLAllocator::carve_free(CachingBlock* block, char* begin, char* end) {
+    const uint64 orig_stream = block->owner_stream;
+    const uint64 orig_epoch = block->use_epoch;
+    unlink_stream_tagged_locked(block);
     block->blocks->erase(block);
     unused_memory -= block->size;
     auto split_after = [&](CachingBlock* b, size_t size) {
         auto* rest = new_block(b->size - size, b->origin_size,
             block_pool(b->size - size, b->origin_size), (char*)b->memory_ptr + size);
         rest->allocation = b->allocation;
+        rest->owner_stream = orig_stream;
+        rest->use_epoch = orig_epoch;
         b->size = size;
         if (b->next) b->next->prev = rest;
         rest->next = b->next;
@@ -2066,6 +2233,7 @@ CachingBlock* SFRLAllocator::carve_free(CachingBlock* block, char* begin, char* 
         auto* rest = split_after(block, begin - b0);
         block->blocks = block_pool(block->size, block->origin_size);
         block->blocks->insert(block);
+        if (block->owner_stream != kStreamAny) link_stream_tagged_locked(block);
         unused_memory += block->size;
         block = rest;
     }
@@ -2073,6 +2241,7 @@ CachingBlock* SFRLAllocator::carve_free(CachingBlock* block, char* begin, char* 
     if (end < b1 && size_t(b1 - end) >= ALIGN_SIZE) {
         auto* rest = split_after(block, end - (char*)block->memory_ptr);
         rest->blocks->insert(rest);
+        if (rest->owner_stream != kStreamAny) link_stream_tagged_locked(rest);
         unused_memory += rest->size;
     }
     return block;
@@ -2173,9 +2342,18 @@ bool sfrl_cached_block_owner_tag(int device, uint64 ptr, uint64& out_tag) {
         if (!allocator->is_cuda()) continue;
         if (device >= 0 && allocator->device() != device) continue;
         std::unique_lock<std::recursive_mutex> lk(allocator->mutex);
+        auto effective_tag = [&](const CachingBlock* b) noexcept -> uint64 {
+            if (b->owner_stream == SFRLAllocator::kStreamAny
+                    && !allocator->multi_stream_mode
+                    && allocator->sole_ptds_tag != 0
+                    && allocator->untagged_ptds_free_epoch > load_device_synced_epoch(allocator->device())) {
+                return allocator->sole_ptds_tag;
+            }
+            return b->owner_stream;
+        };
         for (int i = 0; i < allocator->fast_bin_n; ++i) {
             if (covers(allocator->fast_bin[i])) {
-                out_tag = allocator->fast_bin[i]->owner_stream;
+                out_tag = effective_tag(allocator->fast_bin[i]);
                 return true;
             }
         }
@@ -2188,7 +2366,7 @@ bool sfrl_cached_block_owner_tag(int device, uint64 ptr, uint64& out_tag) {
         for (auto* pool : {&allocator->small_blocks, &allocator->large_blocks}) {
             for (CachingBlock* b = pool->blocks.first(); b; b = IntrusiveBlockTree::next_node(b)) {
                 if (covers(b)) {
-                    out_tag = b->owner_stream;
+                    out_tag = effective_tag(b);
                     return true;
                 }
             }
@@ -2198,12 +2376,30 @@ bool sfrl_cached_block_owner_tag(int device, uint64 ptr, uint64& out_tag) {
 }
 
 void sfrl_release_stream_blocks(int device, uint64 stream_tag, uint64 max_epoch) {
-    if (g_sfrl_allocators_with_stream_blocks.load(std::memory_order_acquire) <= 0) return;
+    if (stream_tag == SFRLAllocator::kStreamAny) {
+        if (device >= 0) {
+            sfrl_note_device_synced(device, max_epoch);
+        } else {
+            for (int d = 0; d < kMaxTrackedSyncDevices; ++d)
+                sfrl_note_device_synced(d, max_epoch);
+        }
+        if (g_sfrl_allocators_with_stream_blocks.load(std::memory_order_acquire) <= 0)
+            return;
+    } else if (g_sfrl_allocators_with_stream_blocks.load(std::memory_order_acquire) <= 0
+            && !SFRLAllocator::is_ptds_tag(stream_tag)) {
+        return;
+    }
     std::lock_guard<std::mutex> list_lk(SFRLAllocator::sfrl_allocators_mu);
     for (auto* allocator : SFRLAllocator::sfrl_allocators) {
         if (!allocator->is_cuda()) continue;
         if (device >= 0 && allocator->device() != device) continue;
         std::unique_lock<std::recursive_mutex> lk(allocator->mutex);
+        if (!allocator->multi_stream_mode && allocator->untagged_ptds_free_epoch > 0
+                && allocator->untagged_ptds_free_epoch <= max_epoch
+                && (stream_tag == SFRLAllocator::kStreamAny
+                    || stream_tag == allocator->sole_ptds_tag)) {
+            allocator->untagged_ptds_free_epoch = 0;
+        }
         allocator->clear_stream_blocks_locked(stream_tag, max_epoch);
     }
 }
@@ -2249,6 +2445,7 @@ void sfrl_record_block_stream(Allocator* alloc, size_t allocation, uint64 stream
     if (allocation >= sfrl->id_space.occupied_id_mapper.size()) return;
     auto* block = sfrl->id_space.occupied_id_mapper[allocation];
     if (!block || !block->occupied) return;
+    sfrl->promote_to_multi_stream_locked();
     if (external_stream || block->owner_stream == SFRLAllocator::kStreamMulti) {
         block->owner_stream = SFRLAllocator::kStreamMulti;
         block->recorded_streams.clear();

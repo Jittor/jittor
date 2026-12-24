@@ -563,7 +563,7 @@ int64 Var::storage_span_bytes() const {
     return bytes;
 }
 
-bool Var::has_unresolved_storage_layout() const {
+bool Var::has_unresolved_storage_layout_slow() const {
     if (is_finished() || _inputs.empty()) return false;
     const Op* prod = static_cast<const Op*>(_inputs.front().node);
     return prod && prod->has_unresolved_storage_layout();
