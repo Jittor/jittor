@@ -257,23 +257,56 @@ _FEATURE_FLAGS = (
 )
 
 
+@functools.lru_cache(maxsize=8)
+def _fa3_disabled(raw) -> bool:
+    return os.fsdecode(raw).strip().lower() in ("0", "false", "no", "off")
+
+
+def _raw_env(key: bytes):
+    # On POSIX CPython the live bytes mapping avoids re-encoding the key
+    # and handling a KeyError on every unset probe. Also support plain dicts.
+    data = getattr(os.environ, "_data", None) if os.supports_bytes_environ else None
+    return data.get(key) if data is not None else os.environ.get(key.decode("ascii"))
+
+
 def _disabled_by_env() -> bool:
-    raw = (os.environ.get("JITTOR_FLASH_ATTN_FA3") or "").strip().lower()
-    return raw in ("0", "false", "no", "off")
+    raw = _raw_env(b"JITTOR_FLASH_ATTN_FA3")
+    return bool(raw) and _fa3_disabled(raw)
+
+
+_SM90_PROBE = None
 
 
 def _is_sm90_only() -> bool:
-    if not getattr(jt.flags, "use_cuda", 0):
+    global _SM90_PROBE
+    flags = jt.flags
+    if not getattr(flags, "use_cuda", 0):
         return False
-    archs = tuple(int(a) for a in (getattr(jt.flags, "cuda_archs", None) or ()))
-    return bool(archs) and all(a == 90 for a in archs)
+    archs = getattr(flags, "cuda_archs", None)
+    if not archs:
+        return False
+    cached = _SM90_PROBE
+    if cached is not None and cached[0] is flags and cached[1] == archs:
+        return cached[2]
+    # Keep a snapshot, since callers may update a list in place. Publish
+    # key and result together and leave the library/root state independent.
+    snapshot = list(archs) if isinstance(archs, list) else tuple(archs)
+    normalized = tuple(map(int, snapshot))
+    result = bool(normalized) and all(a == 90 for a in normalized)
+    _SM90_PROBE = (flags, snapshot, result)
+    return result
 
 
 def _find_source_root(root: Optional[pathlib.Path] = None) -> Optional[pathlib.Path]:
+    # A missing source is transient: re-read the key, but avoid path work
+    # on the common unconfigured SM90 probe.
+    source = _raw_env(b"JITTOR_FLASH_ATTN_JITTOR_SRC")
+    if root is None and not source:
+        return None
     candidates = []
     if root is not None:
         candidates.append(pathlib.Path(root))
-    env_src = (os.environ.get("JITTOR_FLASH_ATTN_JITTOR_SRC") or "").strip()
+    env_src = os.fsdecode(source).strip() if source else ""
     if env_src:
         candidates.append(pathlib.Path(env_src))
     for cand in candidates:
