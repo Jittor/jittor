@@ -7,6 +7,7 @@ using namespace compat_fast_detail;
 namespace {
 auto make_empty = op_constructor<VarPtr, NanoVector, NanoString>("empty");
 auto make_setitem = op_constructor<VarPtr, Var*, VarSlices&&, Var*, NanoString>("setitem");
+auto make_reshape = op_constructor<VarPtr, Var*, NanoVector>("reshape");
 auto make_getitem = op_constructor<VarPtr, Var*, VarSlices&&>("getitem");
 auto make_cat_cast = op_constructor<VarPtr, Var*, NanoString>("unary");
 auto make_code = op_constructor<VarPtr, NanoVector, NanoString, vector<Var*>&&, string&&,
@@ -2080,9 +2081,31 @@ PyObject* logical_reduce(PyObject* self, PyObject* dims_obj, bool keepdims, bool
 // ============================================================================
 namespace {
 
+// Like make_py_var_typed, but resolve the Python ownership policy before
+// graph entry. Keep the VarPtr alive until tp_alloc succeeds, and transfer
+// ownership to the Python object before attaching a view or scheduling it.
+struct SplitViewWrapper {
+    PyTypeObject* type;
+    bool retain;
+
+    explicit SplitViewWrapper(PyTypeObject* type)
+        : type(type), retain(cached_retain_owner(type)) {}
+
+    PyObject* operator()(VarPtr&& value) const {
+        PyObjHolder obj(type->tp_alloc(type, 0));
+        auto* holder = GET_RAW_PTR(VarHolder, obj.obj);
+        new (holder) VarHolder(move(value));
+        GET_INITED_FLAG(VarHolder, 1, obj.obj) = 1;
+        holder->bind_python_owner(obj.obj, retain);
+        return obj.release();
+    }
+};
+
+// Unbind uses unit extents and integer indices, so its views lose one axis.
+template <bool Unbind = false>
 PyObject* build_split_views_by_extents(PyObject* self, int64 dim,
                                        const int64* extents, Py_ssize_t count,
-                                       PyObject* tensor_type) {
+                                       const SplitViewWrapper& wrap) {
     if (count <= 0 || count > 4096 || kernel_op_registered("tensor.getitem"))
         return nullptr;
     auto** attrs = _PyObject_GetDictPtr(self);
@@ -2091,7 +2114,7 @@ PyObject* build_split_views_by_extents(PyObject* self, int64 dim,
     auto* holder = GET_RAW_PTR(VarHolder, self);
     Var* var = holder->var;
     const bool allow_phys_data = var->allocator && var->allocator->is_cuda();
-    if (has_blocking_torch_wrapper_state(self, allow_phys_data))
+    if (!Unbind && has_blocking_torch_wrapper_state(self, allow_phys_data))
         return nullptr;
     const int nd = static_cast<int>(var->shape.size());
     if (dim < 0 || dim >= nd || var->num <= 0) return nullptr;
@@ -2120,7 +2143,7 @@ PyObject* build_split_views_by_extents(PyObject* self, int64 dim,
         }
         bool all_pos = nonneg;
         for (Py_ssize_t i = 0; all_pos && i < count; ++i) {
-            if (extents[i] <= 0) all_pos = false;
+            if (!Unbind && extents[i] <= 0) all_pos = false;
         }
         if (all_pos) {
             AutogradPolicyOverride policy_scope({true, true});
@@ -2128,19 +2151,20 @@ PyObject* build_split_views_by_extents(PyObject* self, int64 dim,
             if (!raw_outputs) return nullptr;
             PyObjHolder outputs(raw_outputs);
             NanoVector out_strides_vec;
-            for (int a = 0; a < nd; ++a) out_strides_vec.push_back(src_strides[a]);
+            for (int a = 0; a < nd; ++a)
+                if (!Unbind || a != dim) out_strides_vec.push_back(src_strides[a]);
             const int64 dsz = var->dsize();
             const int64 axis_stride = src_strides[dim];
-            PyTypeObject* wrap_type = reinterpret_cast<PyTypeObject*>(tensor_type);
             int64 offset = 0;
             bool shared_ok = true;
             for (Py_ssize_t i = 0; i < count; ++i) {
-                int64 ext = extents[i];
+                int64 ext = Unbind ? 1 : extents[i];
                 NanoVector out_shape;
                 for (int a = 0; a < nd; ++a)
-                    out_shape.push_back(a == dim ? ext : var->shape[a]);
+                    if (!Unbind || a != dim) out_shape.push_back(a == dim ? ext : var->shape[a]);
                 int64 rel_bytes = offset * axis_stride * dsz;
                 VarPtr vp(out_shape, var->dtype());
+                if (Unbind && nd == 1) vp->set_flag(VarFlags::_is_scalar, 1);
                 vp->set_storage_strides(out_strides_vec);
                 if (vp->storage_span_bytes() <= 0
                         || !materialize_shared_storage_alias(
@@ -2158,12 +2182,13 @@ PyObject* build_split_views_by_extents(PyObject* self, int64 dim,
                 }
                 vp->finish_pending_liveness();
 
-                PyObject* raw_part = make_py_var_typed(wrap_type, std::move(vp), false);
+                PyObject* raw_part = wrap(move(vp));
                 if (!raw_part) return nullptr;
                 PyObjHolder part(raw_part);
                 VarSlices rec(static_cast<int>(dim) + 1);
                 for (int a = 0; a < dim; ++a) rec.slices[a].slice = {0, 0, 1, 7};
-                rec.slices[dim].slice = {offset, offset + ext, 1, 4};
+                if (Unbind) rec.slices[dim].set_int(offset);
+                else rec.slices[dim].slice = {offset, offset + ext, 1, 4};
                 GET_RAW_PTR(VarHolder, part.obj)->set_view_of(holder, move(rec));
                 PyTuple_SET_ITEM(outputs.obj, i, part.release());
                 offset += ext;
@@ -2173,30 +2198,36 @@ PyObject* build_split_views_by_extents(PyObject* self, int64 dim,
     }
 
     // Fast path 2: single-graph-entry VarSlices construction (handles grad & pending)
-    if (has_blocking_torch_wrapper_state(self, false)) return nullptr;
+    if (!Unbind && has_blocking_torch_wrapper_state(self, false)) return nullptr;
     for (Py_ssize_t i = 0; i < count; ++i) {
-        if (extents[i] <= 0) return nullptr;
+        if (!Unbind && extents[i] <= 0) return nullptr;
     }
-    PyTensorFrontendScope scope(reinterpret_cast<PyTypeObject*>(tensor_type));
-    TensorPlacementScope place_scope(var->placement);
-    Var* input_var = holder->grad_input();
-    PyObjHolder outputs(PyTuple_New(count));
-    if (!outputs.obj) return nullptr;
-    int64 offset = 0;
-    for (Py_ssize_t i = 0; i < count; ++i) {
-        int64 ext = extents[i];
-        VarSlices slices(static_cast<int>(dim) + 1);
-        for (int a = 0; a < dim; ++a) slices.slices[a].slice = {0, 0, 1, 7};
-        slices.slices[dim].slice = {offset, offset + ext, 1, 4};
-        VarSlices recorded(slices);
-        auto* out = new VarHolder(make_getitem(input_var, move(slices)));
-        out->set_view_of(holder, move(recorded));
-        PyObject* part = to_py_object<VarHolder*>(out);
-        if (!part) return nullptr;
-        PyTuple_SET_ITEM(outputs.obj, i, part);
-        offset += ext;
-    }
-    return outputs.release();
+    auto pending_views = [&]() -> PyObject* {
+        TensorPlacementScope place_scope(var->placement);
+        Var* input_var = holder->grad_input();
+        PyObjHolder outputs(PyTuple_New(count));
+        if (!outputs.obj) return nullptr;
+        int64 offset = 0;
+        for (Py_ssize_t i = 0; i < count; ++i) {
+            int64 ext = Unbind ? 1 : extents[i];
+            VarSlices slices(static_cast<int>(dim) + 1);
+            for (int a = 0; a < dim; ++a) slices.slices[a].slice = {0, 0, 1, 7};
+            if (Unbind) slices.slices[dim].set_int(offset);
+            else slices.slices[dim].slice = {offset, offset + ext, 1, 4};
+            VarSlices recorded(slices);
+            PyObjHolder part(wrap(make_getitem(input_var, move(slices))));
+            auto* out = GET_RAW_PTR(VarHolder, part.obj);
+            out->set_view_of(holder, move(recorded));
+            schedule_pending_from_python(out);
+            PyTuple_SET_ITEM(outputs.obj, i, part.release());
+            offset += ext;
+        }
+        return outputs.release();
+    };
+    // Unbind already selected the frontend outside the graph lock.
+    if (Unbind) return pending_views();
+    PyTensorFrontendScope scope(wrap.type);
+    return pending_views();
 }
 
 static PyObject* cs_kw_dim = nullptr;
@@ -2208,6 +2239,143 @@ inline void ensure_cs_kw_interns() {
         cs_kw_dim = PyUnicode_InternFromString("dim");
         cs_kw_chunks = PyUnicode_InternFromString("chunks");
         cs_kw_split_size = PyUnicode_InternFromString("split_size_or_sections");
+    }
+}
+
+// A provider may yield one part at a time. Squeeze before requesting the
+// next part, including when the first squeeze raises.
+PyObject* squeeze_split_parts(PyObject* parts, PyObject* axis) {
+    PyObjHolder it(PyObject_GetIter(parts));
+    PyObjHolder result(PyList_New(0));
+    while (PyObject* raw = PyIter_Next(it.obj)) {
+        PyObjHolder part(raw);
+        PyObject* value = PyObject_CallMethod(part.obj, "squeeze", "O", axis);
+        if (!value) return nullptr;
+        PyObjHolder item(value);
+        if (PyList_Append(result.obj, item.obj) < 0) return nullptr;
+    }
+    if (PyErr_Occurred()) return nullptr;
+    return PyList_AsTuple(result.obj);
+}
+
+bool plain_unbind_parts(PyObject* parts, PyTypeObject* type, int64 length) {
+    if (!PyTuple_CheckExact(parts) || PyTuple_GET_SIZE(parts) != length) return false;
+    // install_fast_tensor_views publishes this descriptor *after* unbind's
+    // factory runs. A Python override or a descriptor borrowed from another
+    // type/method must go through normal attribute lookup.
+    static PyObject* squeeze = PyUnicode_InternFromString("squeeze");
+    PyObject* method = _PyType_Lookup(type, squeeze);
+    if (!method || Py_TYPE(method) != &PyMethodDescr_Type || PyDescr_TYPE(method) != type
+            || strcmp(reinterpret_cast<PyMethodDescrObject*>(method)->d_method->ml_name, "squeeze"))
+        return false;
+    for (Py_ssize_t i = 0; i < length; ++i) {
+        PyObject* part = PyTuple_GET_ITEM(parts, i);
+        if (Py_TYPE(part) != type || has_blocking_torch_wrapper_state(part)) return false;
+        auto** attrs = _PyObject_GetDictPtr(part);
+        if (attrs && *attrs && PyDict_GetItem(*attrs, squeeze)) return false;
+    }
+    return true;
+}
+
+// Keep the public split call, including provider and autograd ownership.
+PyObject* unbind_with_grad(PyObject* split, PyObject* self, PyTypeObject* type,
+                           const NanoVector& shape, int dim) {
+    if (split == Py_None) return nullptr;
+    const int64 length = shape[dim];
+    PyObjHolder axis(PyLong_FromLong(dim));
+    PyObjHolder count(PyLong_FromLongLong(length));
+    PyObject* raw = PyObject_CallFunctionObjArgs(split, self, count.obj, axis.obj, nullptr);
+    if (!raw) return nullptr;
+    PyObjHolder parts(raw);
+    if (!plain_unbind_parts(parts.obj, type, length))
+        return squeeze_split_parts(parts.obj, axis.obj);
+
+    NanoVector expected, target;
+    for (int a = 0; a < shape.size(); ++a) {
+        expected.push_back(a == dim ? 1 : shape[a]);
+        if (a != dim) target.push_back(shape[a]);
+    }
+    {
+        PyTensorFrontendScope scope(type);
+        SplitViewWrapper wrap(type);
+        GraphEntryScope entry{true};
+        bool plain = true;
+        for (Py_ssize_t i = 0; plain && i < length; ++i) {
+            Var* v = GET_RAW_PTR(VarHolder, PyTuple_GET_ITEM(parts.obj, i))->var;
+            plain = v && !v->borrowed_storage && !v->has_dynamic_shape()
+                && !v->has_unresolved_storage_layout() && !v->is_meta
+                && nano_vector_content_eq(v->shape, expected);
+        }
+        if (plain) {
+            PyObjHolder outputs(PyTuple_New(length));
+            for (Py_ssize_t i = 0; i < length; ++i) {
+                auto* part = GET_RAW_PTR(VarHolder, PyTuple_GET_ITEM(parts.obj, i));
+                TensorPlacementScope place_scope(part->var->placement);
+                PyObjHolder item(wrap(make_reshape(part->grad_input(), target)));
+                auto* out = GET_RAW_PTR(VarHolder, item.obj);
+                out->set_storage_view_of(part, false);
+                schedule_pending_from_python(out);
+                PyTuple_SET_ITEM(outputs.obj, i, item.release());
+            }
+            return outputs.release();
+        }
+    }
+    return squeeze_split_parts(parts.obj, axis.obj);
+}
+
+PyObject* fast_unbind_impl(PyObject* state, PyObject* self, int64 dim) {
+    PyObject* tensor_type = PyTuple_GET_ITEM(state, 1);
+    // Parameter is published after the Tensor installer runs.
+    if (Py_TYPE(self) != reinterpret_cast<PyTypeObject*>(tensor_type)
+            && Py_TYPE(self) != reinterpret_cast<PyTypeObject*>(eager_param_type))
+        return nullptr;
+    if (!is_var(self) || has_blocking_torch_wrapper_state(self)
+            || (getitem_selector_state && !getitem_selector_unchanged())) return nullptr;
+    auto* type = reinterpret_cast<PyTypeObject*>(tensor_type);
+    NanoVector shape;
+    {
+        PyTensorFrontendScope scope(type);
+        SplitViewWrapper wrap(type);
+        GraphEntryScope entry{true};
+        auto* holder = GET_RAW_PTR(VarHolder, self);
+        Var* var = holder->var;
+        if (!var || var->is_meta || var->borrowed_storage || var->has_dynamic_shape()
+                || var->has_unresolved_storage_layout()) return nullptr;
+        const int nd = static_cast<int>(var->shape.size());
+        if (nd < 1 || nd > 10 || dim < -nd || dim >= nd) return nullptr;
+        if (dim < 0) dim += nd;
+        const int64 length = var->shape[dim];
+        if (!length) return PyTuple_New(0);
+        if (length < 0 || length > 4096 || var->num <= 0
+                || (var->is_finished() && !var->mem_ptr)) return nullptr;
+        if (runtime_flag_no_grad() || !holder->get_requires_grad())
+            return build_split_views_by_extents<true>(self, dim, nullptr, length, wrap);
+        if (nd == 1) return nullptr;  // squeeze also marks logical scalars
+        shape = var->shape;
+    }
+    // Neither the split provider nor a fallback squeeze may run under the graph lock.
+    return unbind_with_grad(PyTuple_GET_ITEM(state, 2), self, type, shape, dim);
+}
+
+PyObject* fast_unbind_cfunc(PyObject* state, PyObject* const* args, Py_ssize_t n, PyObject* kwnames) {
+    try {
+        const Py_ssize_t nkw = kwnames ? PyTuple_GET_SIZE(kwnames) : 0;
+        if (nkw) ensure_cs_kw_interns();
+        if ((n == 1 && (!nkw || (nkw == 1 && PyTuple_GET_ITEM(kwnames, 0) == cs_kw_dim)))
+                || (n == 2 && !nkw)) {
+            int64 dim = 0;
+            if (n + nkw == 1 || exact_int(args[1], dim)) {
+                PyObject* result = fast_unbind_impl(state, args[0], dim);
+                if (result || PyErr_Occurred()) return result;
+            }
+        }
+        return PyObject_Vectorcall(PyTuple_GET_ITEM(state, 0), args, static_cast<size_t>(n), kwnames);
+    } catch (const std::exception& error) {
+        if (!PyErr_Occurred()) PyErr_SetString(python_error_class(error), error.what());
+        return nullptr;
+    } catch (...) {
+        if (!PyErr_Occurred()) PyErr_SetString(PyExc_RuntimeError, "unknown C++ exception in unbind");
+        return nullptr;
     }
 }
 
@@ -2330,7 +2498,8 @@ PyObject* fast_chunk_impl(PyObject* self, int64 chunks, int64 dim,
             extents[count++] = std::min(step, len - start);
         }
     }
-    return build_split_views_by_extents(self, dim, extents, count, tensor_type);
+    return build_split_views_by_extents(self, dim, extents, count,
+        SplitViewWrapper(reinterpret_cast<PyTypeObject*>(tensor_type)));
 }
 
 PyObject* fast_split_impl(PyObject* self, PyObject* split_size_or_sections, int64 dim,
@@ -2392,10 +2561,29 @@ PyObject* fast_split_impl(PyObject* self, PyObject* split_size_or_sections, int6
         }
         if (remaining != 0) return nullptr;
     }
-    return build_split_views_by_extents(self, dim, extents_ptr, count, tensor_type);
+    return build_split_views_by_extents(self, dim, extents_ptr, count,
+        SplitViewWrapper(reinterpret_cast<PyTypeObject*>(tensor_type)));
 }
 
 } // namespace compat_fast_detail
+
+PyObject* make_fast_unbind(PyObject* fallback, PyObject* tensor_type, PyObject* split) {
+    if (!PyCallable_Check(fallback) || !PyType_Check(tensor_type)
+            || !PyType_IsSubtype(reinterpret_cast<PyTypeObject*>(tensor_type), &PyjtVarHolder.ht_type)
+            || (split != Py_None && !PyCallable_Check(split))) {
+        PyErr_SetString(PyExc_TypeError,
+            "expected a callable fallback, a Var type and a callable split or None");
+        return nullptr;
+    }
+    static PyMethodDef def = {"unbind", reinterpret_cast<PyCFunction>(fast_unbind_cfunc),
+        METH_FASTCALL | METH_KEYWORDS,
+        "unbind($self, /, input, dim=0)\n--\n\nReturn views with one axis removed."};
+    PyObjHolder state(PyTuple_Pack(3, fallback, tensor_type, split));
+    if (!state.obj) return nullptr;
+    PyObjHolder owner(PyObject_GetAttrString(fallback, "__module__"));
+    if (!owner.obj) return nullptr;
+    return PyCFunction_NewEx(&def, state.obj, owner.obj);
+}
 
 PyObject* make_fast_chunk(PyObject* fallback, PyObject* tensor_type, PyObject* param_type) {
     static PyMethodDef def = {"chunk", reinterpret_cast<PyCFunction>(fast_chunk_cfunc),
