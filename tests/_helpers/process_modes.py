@@ -34,6 +34,7 @@ TORCH_MODE_PATHS = (
     # cases import test_device_parity and run its CPU side.
     "tests/backends/parity/test_reference_cache.py",
     "tests/backends/acl/test_acl_torch_compat.py",
+    "tests/backends/acl/test_acl_compat_single_op_fastpath.py",
     # These suites intentionally lock Torch defaults and dtype semantics.
     "tests/core/test_regression.py",
     "tests/type/test_type_system.py",
