@@ -77,6 +77,97 @@ def _device_scalar(like, value):
     return var.stop_grad()
 
 
+_AMP_HEADER = r"""
+#pragma once
+#include "core/op.h"
+#include <Python.h>
+
+namespace jittor {
+struct AmpUnscaleOp : Op {
+    static constexpr bool mutates_storage_inputs = true;
+    vector<Var*> grads, outs;
+    Var* scale;
+    Var* found;
+    float inv;
+    bool ordered = false;
+
+    // @pybind(None)
+    // @attrs(multiple_outputs)
+    AmpUnscaleOp(vector<Var*>&& grads, vector<Var*>&& scales, float64 inv);
+    const char* name() const override { return "amp_unscale"; }
+    void infer_shape() override;
+    void run() override;
+};
+
+// @pyjt(try_amp_unscale)
+PyObject* try_amp_unscale(PyObject* tensors, PyObject* scale_obj, double inv, bool allow_half);
+}
+"""
+
+
+def _cuda_unscale_extension():
+    """Build a single count-independent extension using Jittor's op maker.
+
+    The generated header and host include live in the build cache. CUDA
+    and host compilation both consume the same packaged source.
+    """
+    from pathlib import Path
+    from jittor_utils import lock
+    jt = _jittor()
+    compiler = jt.compiler
+    root = Path(compiler.backend_root(compiler.jittor_path, "cuda"))
+    source = root / "runtime/fast_ops/amp_unscale.cu"
+    directory = Path(compiler.cache_path) / "custom_ops/amp_unscale"
+    header = directory / "amp_unscale_op.h"
+    host = directory / "amp_unscale_op.cc"
+    with lock.lock_scope():
+        directory.mkdir(parents=True, exist_ok=True)
+        for path, text in ((header, _AMP_HEADER), (host, '#include "runtime/fast_ops/amp_unscale.cu"\n')):
+            if not path.exists() or path.read_text() != text:
+                path.write_text(text)
+    return jt.compile_custom_ops(
+        [str(header), str(host), str(source)], return_module=True, backend="accelerator",
+        extra_flags=compiler.cuda_sdk_flags + compiler.cuda_link_flags).try_amp_unscale
+
+
+_cuda_unscale = None
+
+
+def _try_unscale(grads, scale, inv, allow_half):
+    global _cuda_unscale
+    jt = _jittor()
+    if not grads or not jt.compiler.is_cuda or not jt.compiler.build_is_allowed():
+        return None
+    backend = int(grads[0].placement_backend)
+    if backend != 1 and (backend >= 0 or not jt.flags.use_cuda):
+        return None
+    if _cuda_unscale is None:
+        _cuda_unscale = _cuda_unscale_extension()
+    return _cuda_unscale(grads, scale, float(inv), allow_half)
+
+
+def _device_key(g):
+    jt = _jittor()
+    backend = int(g.placement_backend)
+    if backend == 0 or (backend < 0 and not jt.flags.use_cuda):
+        return -1
+    device = int(g.device_id)
+    return device if device >= 0 else jt.current_device()
+
+
+def _device_groups(grads):
+    groups = {}
+    for g in grads:
+        groups.setdefault(_device_key(g), []).append(g)
+    return groups
+
+
+def _move_scalar(value, source, target):
+    if source == target:
+        return value
+    return value._copy_to_cpu() if target < 0 else value.to_device(target)
+
+
 class GradScaler:
     """Scale a loss for the backward pass, and unscale its gradients after.
 
@@ -234,17 +325,45 @@ class GradScaler:
         """
         if not self._enabled:
             return
-        jt = _jittor()
+        return self._unscale_grads(optimizer, self._grads(optimizer))
+
+    def _unscale_grads(self, optimizer, grads, allow_half=True):
         if self._on_device():
-            return self._unscale_on_device(optimizer)
+            return self._unscale_on_device(optimizer, grads, allow_half)
         # Torch computes the reciprocal in double, then stores float32. In
         # particular, scale=0 follows IEEE arithmetic rather than Python's
         # ZeroDivisionError. Check the incoming gradients, before unscaling:
         # a finite gradient may overflow during division and is still stepped.
         with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
             inv = np.float32(np.float64(1.0) / np.float64(self._scale))
+        flag = _try_unscale(grads, None, inv, allow_half)
+        if flag is None:
+            # Validate all groups before the first write, even if only
+            # the final group contains a forbidden half gradient.
+            self._validate_grads(grads)
+            found_inf = False
+            groups = _device_groups(grads)
+            for group in groups.values():
+                flag = _try_unscale(group, None, inv, allow_half) if len(groups) > 1 else None
+                found_inf |= (bool(flag.item()) if flag is not None
+                              else self._unscale_portable(group, inv))
+        else:
+            found_inf = bool(flag.item())
+        self._found_inf = found_inf
+        self._unscaled = True
+        self._per_optimizer_states[id(optimizer)] = {
+            "unscaled": True,
+            "found_inf": found_inf,
+            "found_inf_var": None,
+        }
+
+    def _validate_grads(self, grads):
+        pass
+
+    def _unscale_portable(self, grads, inv):
+        jt = _jittor()
         checks = []
-        for g in self._grads(optimizer):
+        for g in grads:
             if not g.numel():
                 continue
             checks.append(self._gradient_isfinite(g))
@@ -256,14 +375,7 @@ class GradScaler:
                 if _jittor_dtype_name(unscaled.dtype) != g_dtype:
                     unscaled = unscaled.cast(g_dtype)
             g.update(unscaled)
-        found_inf = not bool(jt.stack(checks).all().item()) if checks else False
-        self._found_inf = found_inf
-        self._unscaled = True
-        self._per_optimizer_states[id(optimizer)] = {
-            "unscaled": True,
-            "found_inf": found_inf,
-            "found_inf_var": None,
-        }
+        return not bool(jt.stack(checks).all().item()) if checks else False
 
     def _gradient_isfinite(self, grad):
         """AMP's check domain, before the reciprocal changes any values.
@@ -280,33 +392,25 @@ class GradScaler:
         checked = grad.float32() if cuda else grad
         return jt.isfinite(checked).all()
 
-    def _unscale_on_device(self, optimizer):
+    def _unscale_on_device(self, optimizer, grads=None, allow_half=True):
         """`unscale_` without reading anything back: found-inf stays a Var."""
-        jt = _jittor()
-        grads = [g for g in self._grads(optimizer) if g.numel()]
-        checks = []
+        if grads is None:
+            grads = self._grads(optimizer)
+        self._validate_grads(grads)
+        grads = [g for g in grads if g.numel()]
+        found_inf_var = None
         if grads:
             scale = self._device_state(grads[0])[0]
-            s_backend = int(scale.placement_backend)
-            on_acl = s_backend == 2 or (s_backend < 0 and bool(getattr(jt.compiler, "has_acl", 0)))
-            if on_acl:
-                inv = (1.0 / scale.float32()).reshape(())
-            else:
-                inv = (1.0 / scale.float64()).float32().reshape(())
-            for g in grads:
-                checks.append(self._gradient_isfinite(g))
-                g_dtype = _jittor_dtype_name(g.dtype)
-                if g_dtype in ("float16", "bfloat16"):
-                    # Keep the reciprocal in float32 opmath: casting inv to
-                    # float16 before multiplying underflows scales > 2**24 to 0
-                    # even when the true unscaled gradient fits in float16.
-                    unscaled = (g.float32() * inv).cast(g_dtype)
-                elif g_dtype == "float64":
-                    unscaled = g * inv.float64()
+            target = _device_key(scale)
+            for key, group in _device_groups(grads).items():
+                local_scale = _move_scalar(scale, target, key)
+                flag = _try_unscale(group, local_scale, 0., allow_half)
+                if flag is None:
+                    flag = self._portable_device_flag(group, local_scale)
                 else:
-                    unscaled = g * inv.cast(g_dtype)
-                g.update(unscaled)
-        found_inf_var = jt.logical_not(jt.stack(checks).all()) if checks else None
+                    flag = flag.bool().reshape(())
+                flag = _move_scalar(flag, key, target)
+                found_inf_var = flag if found_inf_var is None else found_inf_var | flag
         self._found_inf_var = found_inf_var
         self._unscaled = True
         self._per_optimizer_states[id(optimizer)] = {
@@ -314,6 +418,25 @@ class GradScaler:
             "found_inf": False,
             "found_inf_var": found_inf_var,
         }
+
+    def _portable_device_flag(self, grads, scale):
+        jt = _jittor()
+        backend = int(scale.placement_backend)
+        if backend == 2 or (backend < 0 and getattr(jt.compiler, "has_acl", 0)):
+            inv = (1.0 / scale.float32()).reshape(())
+        else:
+            inv = (1.0 / scale.float64()).float32().reshape(())
+        checks = []
+        for g in grads:
+            checks.append(self._gradient_isfinite(g))
+            dtype = _jittor_dtype_name(g.dtype)
+            if dtype in ("float16", "bfloat16"):
+                # A half reciprocal underflows for scales above 2**24.
+                unscaled = (g.float32() * inv).cast(dtype)
+            else:
+                unscaled = g * inv.cast(dtype)
+            g.update(unscaled)
+        return jt.logical_not(jt.stack(checks).all())
 
     def step(self, optimizer, *args, **kwargs):
         """Unscale if needed, then step -- unless a gradient was not finite.
