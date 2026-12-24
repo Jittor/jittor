@@ -588,7 +588,6 @@ class _FusedLogSoftmaxGather(jt.Function):
         else:
             with jt.enable_grad():
                 g_src = jt.grad((self._ce_out * g_flat).sum(), self._ce_src_leaf, retain_graph=True)
-            g_src = g_src.detach()
             g_src.stop_grad()
         return None, g_src.reshape(self.src_shape), None
 

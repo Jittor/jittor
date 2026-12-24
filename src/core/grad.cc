@@ -23,6 +23,7 @@
 #include <cstring>
 #include <limits>
 #include <algorithm>
+#include <unordered_map>
 
 namespace jittor {
 
@@ -1602,6 +1603,66 @@ vector<VarPtr> grad(
 // and out-of-tree users. The optional binding calls the four-argument overload.
 vector<VarPtr> grad(Var* loss, vector<Var*> targets, bool retain_graph) {
     return grad(loss, move(targets), retain_graph, true);
+}
+
+
+static bool has_exclusive_leaf_storage(
+    Var* v,
+    int64 before_backward,
+    const std::unordered_map<Var*, int>& root_counts
+) {
+    if (!v || v->is_meta || v->num == 0) return true;
+    Var* root = v;
+    int depth = 0;
+    while (root) {
+        if (++depth > 64) return false;
+        if (root->is_finished() || root->id <= before_backward
+                || root->holder != nullptr || root->share_next != nullptr
+                || root->borrowed_storage || root->capture_owners != 0
+                || root->has_dynamic_shape() || root->has_unresolved_storage_layout()
+                || root->liveness.backward.count() != 1)
+            return false;
+        if (root == v) {
+            if (!root->_outputs.empty()) return false;
+        } else {
+            if (root->_outputs.size() != 1) return false;
+        }
+        if (!root->share_src) break;
+        root = root->share_src;
+    }
+    auto it = root_counts.find(root);
+    return it != root_counts.end() && it->second == 1;
+}
+
+void isolate_shared_leaf_gradients(
+    vector<VarPtr>& grads,
+    int64 before_backward
+) {
+    static auto make_copy = op_constructor<VarPtr, Var*>("copy");
+    static auto make_copy_preserve = op_constructor<VarPtr, Var*, bool>("copy");
+    std::unordered_map<Var*, int> root_counts;
+    root_counts.reserve(grads.size());
+    for (auto& value : grads) {
+        if (!value || value->is_meta || value->num == 0) continue;
+        Var* root = value.ptr;
+        int depth = 0;
+        while (root->share_src && ++depth <= 64) root = root->share_src;
+        root_counts[root]++;
+    }
+    for (auto& value : grads) {
+        if (!value || value->is_meta || value->num == 0) continue;
+        if (has_exclusive_leaf_storage(value.ptr, before_backward, root_counts))
+            continue;
+        auto placement = value->placement;
+        TensorPlacementScope scope(placement.explicit_backend
+            ? placement : current_tensor_placement());
+        if (!value->has_dynamic_shape() && !value->has_unresolved_storage_layout()
+                && !value->is_contiguous()) {
+            value = make_copy_preserve(value.ptr, true);
+        } else {
+            value = make_copy(value.ptr);
+        }
+    }
 }
 
 } // jittor

@@ -140,4 +140,104 @@ class TestBackwardGradientPreparation:
         np.testing.assert_array_equal(value.grad.cpu().numpy(), [6.])
 
 
+    def test_full_slice_shared_upstream_gradients_have_isolated_storage(self, device):
+        """P0-H: independent leaves sharing an upstream gradient must not alias storage."""
+        w = torch.arange(1, 13, device=device, dtype=torch.float32).reshape(3, 4)
+
+        # 1. Full-slice sum: independent data_ptr, selective zero_(), repeated backward,
+        # disconnected second backward, and SGD update isolation.
+        for make_expr in (
+            lambda a, b: a[0] + b[0],
+            lambda a, b: a.reshape(3, 4) + b.reshape(3, 4),
+            lambda a, b: (a + b).reshape(3, 4),
+        ):
+            x = torch.nn.Parameter(torch.full((1, 3, 4), 3., device=device))
+            y = torch.nn.Parameter(torch.full((1, 3, 4), 7., device=device))
+            (make_expr(x, y) * w).sum().backward()
+            assert x.grad.data_ptr() != y.grad.data_ptr()
+            assert x.grad.data_ptr() != w.data_ptr()
+            assert y.grad.data_ptr() != w.data_ptr()
+            np.testing.assert_array_equal(x.grad.cpu().numpy().reshape(3, 4), w.cpu().numpy())
+            np.testing.assert_array_equal(y.grad.cpu().numpy().reshape(3, 4), w.cpu().numpy())
+
+            # Repeat same backward -> (2w, 2w), not (3w, 3w)
+            (make_expr(x, y) * w).sum().backward()
+            np.testing.assert_array_equal(x.grad.cpu().numpy().reshape(3, 4), 2.0 * w.cpu().numpy())
+            np.testing.assert_array_equal(y.grad.cpu().numpy().reshape(3, 4), 2.0 * w.cpu().numpy())
+
+            # Disconnected second backward through x only -> (3w, 2w)
+            (x[0] * w).sum().backward()
+            np.testing.assert_array_equal(x.grad.cpu().numpy().reshape(3, 4), 3.0 * w.cpu().numpy())
+            np.testing.assert_array_equal(y.grad.cpu().numpy().reshape(3, 4), 2.0 * w.cpu().numpy())
+
+            # Selective zero_() on x.grad must not corrupt y.grad or w
+            x.grad.zero_()
+            np.testing.assert_array_equal(x.grad.cpu().numpy(), np.zeros((1, 3, 4), dtype=np.float32))
+            np.testing.assert_array_equal(y.grad.cpu().numpy().reshape(3, 4), 2.0 * w.cpu().numpy())
+            np.testing.assert_array_equal(w.cpu().numpy(), np.arange(1, 13, dtype=np.float32).reshape(3, 4))
+
+        # 2. Optimizer-managed leaves (SGD): zeroing x.grad must not suppress y update
+        x_opt = torch.nn.Parameter(torch.full((1, 3, 4), 3., device=device))
+        y_opt = torch.nn.Parameter(torch.full((1, 3, 4), 7., device=device))
+        opt = torch.optim.SGD([x_opt, y_opt], lr=0.1)
+        ((x_opt[0] + y_opt[0]) * w).sum().backward()
+        assert x_opt.grad.data_ptr() != y_opt.grad.data_ptr()
+        x_opt.grad.zero_()
+        opt.step()
+        np.testing.assert_allclose(x_opt.detach().cpu().numpy(), np.full((1, 3, 4), 3.0, dtype=np.float32), atol=1e-6)
+        np.testing.assert_allclose(
+            y_opt.detach().cpu().numpy().reshape(3, 4),
+            7.0 - 0.1 * np.arange(1, 13, dtype=np.float32).reshape(3, 4),
+            atol=1e-5,
+        )
+
+        # 2b. AdamW optimizer-managed leaves (_try_publish_fresh_gradients path)
+        x_aw = torch.nn.Parameter(torch.full((1, 3, 4), 3., device=device))
+        y_aw = torch.nn.Parameter(torch.full((1, 3, 4), 7., device=device))
+        opt_aw = torch.optim.AdamW([x_aw, y_aw], lr=0.1, weight_decay=0.0)
+        ((x_aw[0] + y_aw[0]) * w).sum().backward()
+        assert x_aw.grad.data_ptr() != y_aw.grad.data_ptr()
+        x_aw.grad.zero_()
+        opt_aw.step()
+        np.testing.assert_allclose(x_aw.detach().cpu().numpy(), np.full((1, 3, 4), 3.0, dtype=np.float32), atol=1e-6)
+        assert float(y_aw.detach().cpu().numpy()[0, 0, 0]) < 6.95
+
+        # 3. Explicit external grad_output w must not be corrupted by x.grad.zero_()
+        x_ext = torch.nn.Parameter(torch.full((1, 3, 4), 3., device=device))
+        w_ext = torch.arange(1, 13, device=device, dtype=torch.float32).reshape(3, 4)
+        x_ext[0].backward(w_ext)
+        assert x_ext.grad.data_ptr() != w_ext.data_ptr()
+        x_ext.grad.zero_()
+        np.testing.assert_array_equal(w_ext.cpu().numpy(), np.arange(1, 13, dtype=np.float32).reshape(3, 4))
+
+        # 4. torch.autograd.grad, create_graph=True, retain_grad(), and lazy sibling isolation
+        x_ag = torch.nn.Parameter(torch.full((1, 3, 4), 3., device=device))
+        y_ag = torch.nn.Parameter(torch.full((1, 3, 4), 7., device=device))
+        gx, gy = torch.autograd.grad(((x_ag[0] + y_ag[0]) * w).sum(), (x_ag, y_ag))
+        assert gx.data_ptr() != gy.data_ptr()
+        gx.zero_()
+        np.testing.assert_array_equal(gy.cpu().numpy().reshape(3, 4), w.cpu().numpy())
+
+        x_cg = torch.nn.Parameter(torch.full((1, 3, 4), 3., device=device))
+        y_cg = torch.nn.Parameter(torch.full((1, 3, 4), 7., device=device))
+        ((x_cg[0] * x_cg[0] + y_cg[0]) * w).sum().backward(create_graph=True)
+        assert x_cg.grad.data_ptr() != y_cg.grad.data_ptr()
+        g2x, = torch.autograd.grad(x_cg.grad.sum(), x_cg)
+        np.testing.assert_allclose(g2x.cpu().numpy().reshape(3, 4), 2.0 * w.cpu().numpy(), atol=1e-5)
+
+        x_ret = torch.nn.Parameter(torch.full((1, 3, 4), 3., device=device))
+        row_ret = x_ret[0]
+        row_ret.retain_grad()
+        (row_ret * w).sum().backward()
+        assert row_ret.grad.data_ptr() != x_ret.grad.data_ptr()
+        row_ret.grad.zero_()
+        np.testing.assert_array_equal(x_ret.grad.cpu().numpy().reshape(3, 4), w.cpu().numpy())
+
+        # Mixed sibling consumer: x.grad zero_() before y.grad sync
+        x_sib = torch.nn.Parameter(torch.full((1, 3, 4), 3., device=device))
+        y_sib = torch.nn.Parameter(torch.full((1, 3, 4), 7., device=device))
+        ((x_sib[0] + y_sib[0] * 2.0) * w).sum().backward()
+        x_sib.grad.zero_()
+        np.testing.assert_allclose(y_sib.grad.cpu().numpy().reshape(3, 4), 2.0 * w.cpu().numpy(), atol=1e-5)
+
 instantiate_device_type_tests(TestBackwardGradientPreparation, globals(), only_for=('cpu', 'cuda'))

@@ -135,6 +135,48 @@ class TestGetitemGradAccumulate(unittest.TestCase):
         want_rep[0, 2] = w[2] + w[3]
         np.testing.assert_allclose(g_rep.numpy(), want_rep, rtol=1e-6)
 
+    def test_native_grad_full_slice_and_add_storage_isolation(self):
+        w_np = np.arange(1, 13, dtype="float32").reshape(3, 4)
+        for retain in (True, False):
+            for expr in (
+                lambda a, b, w: ((a[0] + b[0]) * w).sum(),
+                lambda a, b, w: ((a + b) * w.reshape(1, 3, 4)).sum(),
+            ):
+                x = jt.array(np.full((1, 3, 4), 3.0, dtype="float32")).start_grad()
+                y = jt.array(np.full((1, 3, 4), 7.0, dtype="float32")).start_grad()
+                w = jt.array(w_np).stop_grad()
+                gx, gy = jt.grad(expr(x, y, w), [x, y], retain_graph=retain)
+                jt.sync([gx, gy])
+                with jt.no_grad():
+                    gx[...] = 0
+                jt.sync_all(True)
+                np.testing.assert_allclose(gx.numpy(), np.zeros((1, 3, 4), dtype="float32"), atol=1e-6)
+                np.testing.assert_allclose(gy.numpy().reshape(3, 4), w_np, atol=1e-6)
+                np.testing.assert_allclose(w.numpy(), w_np, atol=1e-6)
+
+        # Hook-returned external tensor must not be mutated through gx[...] = 0
+        x_h = jt.array(np.full((1, 3, 4), 3.0, dtype="float32")).start_grad()
+        ext = jt.array(w_np.reshape(1, 3, 4)).stop_grad()
+        handle = x_h.register_hook(lambda g: ext)
+        try:
+            (gx_h,) = jt.grad(x_h[0].sum(), [x_h])
+            jt.sync([gx_h])
+            with jt.no_grad():
+                gx_h[...] = 0
+            jt.sync_all(True)
+            np.testing.assert_allclose(ext.numpy().reshape(3, 4), w_np, atol=1e-6)
+        finally:
+            handle.remove()
+
+        # Higher-order native jt.grad through shared full-slice upstream gradient
+        x2 = jt.array(np.full((1, 3, 4), 3.0, dtype="float32")).start_grad()
+        y2 = jt.array(np.full((1, 3, 4), 7.0, dtype="float32")).start_grad()
+        w2 = jt.array(w_np).stop_grad()
+        gx2, gy2 = jt.grad((((x2[0] * x2[0]) + y2[0]) * w2).sum(), [x2, y2])
+        (g2x,) = jt.grad(gx2.sum(), [x2])
+        np.testing.assert_allclose(g2x.numpy().reshape(3, 4), 2.0 * w_np, atol=1e-5)
+        np.testing.assert_allclose(gy2.numpy().reshape(3, 4), w_np, atol=1e-5)
+
     def test_complex_slices(self):
         rs = np.random.RandomState(2)
         a = (rs.randn(4, 3) + 1j * rs.randn(4, 3)).astype("complex64")

@@ -120,6 +120,14 @@ vector<VarPtr> grad(
     bool materialize_grads
 );
 
+// Ensure each returned leaf gradient owns an independent writable allocation
+// whenever its backing storage is shared with another gradient, another
+// consumer in the backward graph, or a pre-existing / held tensor.
+void isolate_shared_leaf_gradients(
+    vector<VarPtr>& grads,
+    int64 before_backward
+);
+
 // @pyjt(_any_active_grad_target)
 bool any_active_grad_target(const vector<VarHolder*>& vars);
 

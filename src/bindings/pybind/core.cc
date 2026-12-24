@@ -26,7 +26,9 @@ vector<VarHolder*> _grad(VarHolder* loss, const vector<VarHolder*>& targets, boo
        v->observe_alias_history();
        vs.push_back(v->var);
    }
+   const int64 before_backward = total_node.load(std::memory_order_relaxed);
    auto grads = grad(loss->var, vs, retain_graph);
+   isolate_shared_leaf_gradients(grads, before_backward);
    vector<VarHolder*> grads_hold;
    grads_hold.reserve(targets.size());
    for (auto& grad : grads)
@@ -46,7 +48,9 @@ vector<Maybe<VarHolder>> _grad_optional(
        v->observe_alias_history();
        vs.push_back(v->var);
    }
+   const int64 before_backward = total_node.load(std::memory_order_relaxed);
    auto grads = grad(loss->var, vs, retain_graph, false);
+   isolate_shared_leaf_gradients(grads, before_backward);
    vector<Maybe<VarHolder>> grads_hold;
    grads_hold.reserve(targets.size());
    for (auto& grad : grads) {

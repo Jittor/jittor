@@ -273,6 +273,7 @@ PyObject* grad_optional_prepare(VarHolder* loss,
     // Use the same differentiation and alias observation as grad_optional.
     const int64 before_backward = total_node.load(std::memory_order_relaxed);
     auto grads = grad(loss->var, inputs, retain_graph, false);
+    isolate_shared_leaf_gradients(grads, before_backward);
     bool prepared = !graph_capture_active();
     for (size_t i = 0; i < grads.size(); ++i)
         if (grads[i] && grads[i]->dtype() != inputs[i]->dtype()) prepared = false;
