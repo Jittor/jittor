@@ -424,9 +424,18 @@ class TestShapeErrorsNameTheCallersApi(unittest.TestCase):
         return text
 
     def test_pooling_rank(self):
-        self._raises(lambda: jt.nn.MaxPool2d(2)(jt.ones((8,))), "max_pool2d", "[8]")
-        self._raises(lambda: jt.nn.MaxPool3d(2)(jt.ones((1, 4, 4, 4))), "max_pool3d")
-        self._raises(lambda: jt.nn.MaxPool1d(2)(jt.ones((8,))), "pool1d", "[8]")
+        for pool, shape, invalid, name in (
+            (jt.nn.MaxPool1d, (1, 8), (8,), "pool1d"),
+            (jt.nn.MaxPool2d, (1, 4, 4), (8,), "max_pool2d"),
+            (jt.nn.MaxPool3d, (1, 4, 4, 4), (4, 4, 4), "max_pool3d"),
+        ):
+            with self.subTest(name=name):
+                layer = pool(2)
+                x = jt.array(np.arange(np.prod(shape), dtype="float32").reshape(shape))
+                expected = layer(x.unsqueeze(0)).squeeze(0)
+                np.testing.assert_array_equal(layer(x).numpy(), expected.numpy())
+                self._raises(lambda: layer(jt.ones(invalid)), name, str(list(invalid)),
+                             f"{len(shape)}-D", f"{len(shape) + 1}-D")
 
     def test_batch_norm_channels(self):
         self._raises(lambda: jt.nn.BatchNorm2d(3)(jt.ones((2, 4, 5, 5))),

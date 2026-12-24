@@ -230,7 +230,7 @@ def test_pool_auxiliary_factory_error_restores_device_context(kind, monkeypatch)
             raise RuntimeError("pool auxiliary factory failure")
 
         with monkeypatch.context() as patched:
-            patched.setattr(jt, "arange" if kind == "adaptive2d" else "array", fail_factory)
+            patched.setattr(jt, "index" if kind == "adaptive2d" else "array", fail_factory)
             with pytest.raises(RuntimeError, match="^pool auxiliary factory failure$"):
                 if kind == "adaptive2d":
                     F.adaptive_avg_pool2d(x, (3, 2))
