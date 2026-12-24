@@ -1431,12 +1431,9 @@ def _guard_max_payload():
 def _fast_sync_enabled():
     """Use the torch-shim/TRELLIS fast path for bridge-mode Triton launches.
 
-    The conservative bridge serialises with Jittor both before and after every
-    kernel and copies every guarded bounce buffer back. TRELLIS/FlexGEMM forward
-    kernels pass read-only small operands through guarded buffers and write only
-    to explicit output Vars, so the extra copy-back and second global Jittor sync
-    are avoidable. Keep this gated so other projects can retain the older
-    behaviour by setting ``JITTOR_TRITON_FAST_SYNC=0``.
+    The conservative bridge serialises with Jittor before and after every
+    kernel. The fast path relies on launch stream ordering. Guarded copy-back
+    is independent of this choice.
     """
     if _falsey_env("JITTOR_TRITON_FAST_SYNC"):
         return False
@@ -1444,23 +1441,19 @@ def _fast_sync_enabled():
 
 
 def _copy_bounced_inputs_back():
-    """Whether a bounced argument's buffer is copied back into its Var.
+    """Return the explicit copy-back override, or None to follow TTIR.
 
-    This used to be skipped whenever the fast path was on, on the grounds that
-    the kernels it was tuned for only write to explicit output Vars. Which
-    argument is an output is decided by :func:`_looks_like_output_arg`, a match
-    on the parameter's *name* -- so a kernel whose output happens to be called
-    ``o_ptr`` or ``c_ptr`` is bounced like any other operand and then, with the
-    copy-back skipped, its results are dropped on the floor. The kernel launches
-    cleanly and the output Var still holds whatever it held before.
-
-    A silent wrong answer is not worth the memcpy, so the copy-back is now
-    unconditional by default; ``JITTOR_TRITON_COPY_BOUNCED_INPUTS_BACK=0`` still
-    opts out for a caller who knows every bounced operand is read-only.
+    Output names only control bouncing. A store through e.g. ``c_ptr`` or
+    ``o_ptr`` still needs copy-back. Force all copies with ``=1``, or opt out
+    with ``=0`` only when bounced operands are read-only. Migrated host writes
+    always need their device payload back before the host transfer.
     """
-    if _falsey_env("JITTOR_TRITON_COPY_BOUNCED_INPUTS_BACK"):
+    name = "JITTOR_TRITON_COPY_BOUNCED_INPUTS_BACK"
+    if _falsey_env(name):
         return False
-    return True
+    if _truthy_env(name):
+        return True
+    return None
 
 
 def _sync_after_launch_enabled(fast_sync=None):
@@ -1934,7 +1927,7 @@ def _analyze_ttir_written_params(ttir, expected_runtime_count=None):
 
     if not ttir or not isinstance(ttir, str):
         return None
-    if "tt.int_to_ptr" in ttir or "tt.call " in ttir or "llvm.inline_asm" in ttir:
+    if "tt.int_to_ptr" in ttir or "tt.call" in ttir or "llvm.inline_asm" in ttir:
         return None
 
     m_hdr = re.search(r"tt\.func\s+public\s+@[^\s(]+\s*\(", ttir)
@@ -1958,18 +1951,16 @@ def _analyze_ttir_written_params(ttir, expected_runtime_count=None):
         return None
 
     taint = {}
-    ptr_indices = set()
     for idx, decl in enumerate(raw_params):
         m_p = re.match(r"^(%[A-Za-z0-9_$.-]+)\s*:\s*(.*)$", decl)
         if not m_p:
             return None
         pname, ptype = m_p.group(1), m_p.group(2)
+        # A dialect type or alias such as !p can hide a pointer parameter.
+        if re.search(r"!(?!tt\.(?:ptr|tensordesc)<)", ptype):
+            return None
         if "!tt.ptr<" in ptype or "!tt.tensordesc<" in ptype:
             taint[pname] = frozenset((idx,))
-            ptr_indices.add(idx)
-
-    if not ptr_indices:
-        return frozenset()
 
     header_end = ttir.find("\n", pos)
     if header_end < 0:
@@ -2001,7 +1992,17 @@ def _analyze_ttir_written_params(ttir, expected_runtime_count=None):
     if bdepth != 0:
         return None
 
-    body_lines = [ln.strip() for ln in ttir[brace_start + 1:body_end - 1].splitlines() if ln.strip()]
+    # Triton appends source locations even to closing braces and tt.return.
+    loc_re = re.compile(r"\s+loc\(#[\w$.-]+\)$")
+    body_lines = [loc_re.sub("", ln.strip())
+                  for ln in ttir[brace_start + 1:body_end - 1].splitlines() if ln.strip()]
+    # This parser consumes one operation per line. A compact or truncated
+    # body can otherwise hide a store in the operands of a preceding load.
+    if not body_lines or body_lines[-1] != "tt.return":
+        return None
+    # A second operation in the operand text is not parsed separately.
+    # Descriptor atomics can also lower to descriptor_reduce.
+    write_re = re.compile(r"\btt\.(?:\w+_)?(?:store|atomic|scatter|descriptor_reduce)(?:_\w+)?\b")
     ssa_re = re.compile(r"%[A-Za-z0-9_$.#-]+")
     lhs_item_re = re.compile(r"(%[A-Za-z0-9_$.-]+)(?::(\d+))?")
     iter_arg_re = re.compile(r"(%[A-Za-z0-9_$.#-]+)\s*=\s*(%[A-Za-z0-9_$.#-]+)")
@@ -2009,7 +2010,12 @@ def _analyze_ttir_written_params(ttir, expected_runtime_count=None):
     op_re = re.compile(r'^(?:"([A-Za-z0-9_$.-]+)"|([A-Za-z0-9_$.-]+)\b)(.*)$')
     else_re = re.compile(r"^\}\s*else\s*\{$")
     do_re = re.compile(r"^\}\s*do\s*\{$")
-    bb_args_re = re.compile(r"^\^[A-Za-z0-9_$.-]+\s*(?:\(([^)]*)\))?\s*:")
+    bb_args_re = re.compile(r"\^[A-Za-z0-9_$.-]+\s*(?:\((.*)\))?\s*:")
+    # Generic tt.reduce/tt.scan regions end in a type signature.
+    combiner_end_re = re.compile(r"\}\)\s*:\s*\([\w<>, ]+\)\s*->\s*(?:\([\w<>, ]+\)|[\w<>]+)")
+    extra_op_re = re.compile(
+        r'%[\w$.#-]+(?::\d+)?\s*=|(?<![!#%@\w.])\w+\.[a-zA-Z_]\w*|""\s*\('
+    )
 
     def _strip_mlir_strings(text):
         out = []
@@ -2038,6 +2044,31 @@ def _analyze_ttir_written_params(ttir, expected_runtime_count=None):
 
     inline_asm_pure_re = re.compile(r"\{[^{}]*\bpure\s*=\s*true\b[^{}]*\}")
 
+    def _ssa_key(tok):
+        # MLIR allows %v and %v#0 interchangeably for single values and the
+        # first result of a multi-result op.
+        return tok[:-2] if tok.endswith("#0") else tok
+
+    def _taint_of(tok):
+        return taint.get(_ssa_key(tok))
+
+    def _valid_operands(op_name, rest):
+        # Reject a second instruction before interpreting any SSA uses. Loop
+        # bindings and attributes contain assignments of their own.
+        text = _strip_mlir_strings(rest) if '"' in rest else rest
+        if text is None or write_re.search(text):
+            return False
+        if op_name in ("scf.for", "scf.while"):
+            text = iter_arg_re.sub("", text)
+        if extra_op_re.search(re.sub(r"\{[^{}]*\}", "", text)):
+            return False
+        if write_re.fullmatch(op_name):
+            # The value or mask may itself carry taint. Only the first SSA
+            # operand proves the destination of a store or atomic is known.
+            dst = ssa_re.search(text)
+            return dst is not None and bool(_taint_of(dst.group()))
+        return True
+
     def _expand_lhs(lhs_raw):
         tokens = []
         for m_l in lhs_item_re.finditer(lhs_raw):
@@ -2046,7 +2077,7 @@ def _analyze_ttir_written_params(ttir, expected_runtime_count=None):
                 n_res = int(count)
                 if n_res <= 0:
                     return None
-                tokens.extend("%s#%d" % (base, i) for i in range(n_res))
+                tokens.extend(base if i == 0 else "%s#%d" % (base, i) for i in range(n_res))
             else:
                 tokens.append(base)
         return tokens
@@ -2054,10 +2085,11 @@ def _analyze_ttir_written_params(ttir, expected_runtime_count=None):
     def _merge_taint(dst_tok, src_taint):
         if not src_taint:
             return False
-        prev = taint.get(dst_tok, frozenset())
+        key = _ssa_key(dst_tok)
+        prev = taint.get(key, frozenset())
         merged = prev | src_taint
         if merged != prev:
-            taint[dst_tok] = merged
+            taint[key] = merged
             return True
         return False
 
@@ -2065,6 +2097,7 @@ def _analyze_ttir_written_params(ttir, expected_runtime_count=None):
     for _pass in range(16):
         changed = False
         scf_stack = []
+        merge_edges = []
         for line in body_lines:
             if line.startswith("//") or line.startswith("#"):
                 continue
@@ -2081,21 +2114,30 @@ def _analyze_ttir_written_params(ttir, expected_runtime_count=None):
                     continue
                 if not scf_stack:
                     return None
-                if "{" in line:
-                    frame = scf_stack[-1]
-                    if not (frame["kind"] in ("tt.reduce", "tt.scan")
-                            and line.startswith("})") and not line.endswith("{")):
+                frame = scf_stack[-1]
+                if frame["kind"] in ("tt.reduce", "tt.scan"):
+                    if not combiner_end_re.fullmatch(line):
                         return None
+                elif line != "}":
+                    return None
+                if frame["kind"] == "scf.if" and frame["res"]:
+                    if frame["phase"] != "else" or not (frame.get("yielded_then") and frame.get("yielded_else")):
+                        return None
+                if frame["kind"] == "scf.for" and (frame["res"] or frame["iter"]) and not frame.get("saw_yield"):
+                    return None
+                if frame["kind"] == "scf.while" and (not frame.get("saw_cond") or not frame.get("saw_yield")):
+                    return None
                 scf_stack.pop()
                 continue
             if line.startswith("^"):
                 if not scf_stack:
                     return None
                 frame = scf_stack[-1]
+                m_bb = bb_args_re.fullmatch(line)
+                if not m_bb or re.search(r"\)\s*:", m_bb.group(1) or ""):
+                    return None
                 if frame["kind"] in ("tt.reduce", "tt.scan"):
                     if frame["phase"] != "body":
-                        return None
-                    if not re.match(r"^\^[A-Za-z0-9_$.-]+\s*(?:\(.*\))?\s*:$", line):
                         return None
                     if "!tt.ptr<" in line or "!tt.tensordesc<" in line:
                         return None
@@ -2103,9 +2145,6 @@ def _analyze_ttir_written_params(ttir, expected_runtime_count=None):
                     # (input taint was already verified empty when opening the region).
                     continue
                 if frame["kind"] != "scf.while" or frame["phase"] != "do":
-                    return None
-                m_bb = bb_args_re.match(line)
-                if not m_bb:
                     return None
                 do_args = []
                 if m_bb.group(1):
@@ -2115,10 +2154,14 @@ def _analyze_ttir_written_params(ttir, expected_runtime_count=None):
                             return None
                         do_args.append(m_p.group(1))
                 frame = scf_stack[-1]
+                if not frame.get("saw_cond") or len(do_args) != len(frame["cond_toks"]):
+                    return None
                 frame["do_args"] = do_args
                 for idx_a, ct in enumerate(frame["cond_taints"]):
-                    if idx_a < len(do_args) and _merge_taint(do_args[idx_a], ct):
+                    if _merge_taint(do_args[idx_a], ct):
                         changed = True
+                for idx_a, ctok in enumerate(frame["cond_toks"]):
+                    merge_edges.append((do_args[idx_a], ctok))
                 continue
 
             m_as = assign_re.match(line)
@@ -2126,6 +2169,8 @@ def _analyze_ttir_written_params(ttir, expected_runtime_count=None):
                 lhs_raw = m_as.group(1)
                 op_name = m_as.group(2) or m_as.group(3)
                 rest = m_as.group(4)
+                if not _valid_operands(op_name, rest):
+                    return None
                 lhs_tokens = _expand_lhs(lhs_raw)
                 if lhs_tokens is None:
                     return None
@@ -2135,45 +2180,52 @@ def _analyze_ttir_written_params(ttir, expected_runtime_count=None):
                     if m_ia:
                         for dst_tok, src_tok in iter_arg_re.findall(m_ia.group(1)):
                             iter_pairs.append((dst_tok, src_tok))
-                            if _merge_taint(dst_tok, taint.get(src_tok)):
+                            merge_edges.append((dst_tok, src_tok))
+                            if _merge_taint(dst_tok, _taint_of(src_tok)):
                                 changed = True
                 elif op_name == "scf.while":
                     m_ia = re.match(r"^\s*\(([^)]*)\)", rest)
                     if m_ia:
                         for dst_tok, src_tok in iter_arg_re.findall(m_ia.group(1)):
                             iter_pairs.append((dst_tok, src_tok))
-                            if _merge_taint(dst_tok, taint.get(src_tok)):
+                            merge_edges.append((dst_tok, src_tok))
+                            if _merge_taint(dst_tok, _taint_of(src_tok)):
                                 changed = True
                 if line.endswith("{"):
                     if op_name == "scf.if":
                         scf_stack.append({
                             "kind": "scf.if", "phase": "then",
-                            "res": lhs_tokens, "iter": [], "do_args": [], "cond_taints": [],
+                            "res": lhs_tokens, "iter": [], "do_args": [],
+                            "cond_taints": [], "cond_toks": [],
                         })
                     elif op_name == "scf.for":
+                        if len(lhs_tokens) != len(iter_pairs):
+                            return None
                         # Zero-trip scf.for returns the initial iter_args directly.
                         for idx_p, (_dst_tok, src_tok) in enumerate(iter_pairs):
-                            if idx_p < len(lhs_tokens) and _merge_taint(lhs_tokens[idx_p], taint.get(src_tok)):
+                            merge_edges.append((lhs_tokens[idx_p], src_tok))
+                            if _merge_taint(lhs_tokens[idx_p], _taint_of(src_tok)):
                                 changed = True
                         scf_stack.append({
                             "kind": "scf.for", "phase": "body",
                             "res": lhs_tokens, "iter": [p[0] for p in iter_pairs],
-                            "do_args": [], "cond_taints": [],
+                            "do_args": [], "cond_taints": [], "cond_toks": [],
                         })
                     elif op_name == "scf.while":
                         scf_stack.append({
                             "kind": "scf.while", "phase": "before",
                             "res": lhs_tokens, "iter": [p[0] for p in iter_pairs],
-                            "do_args": [], "cond_taints": [],
+                            "do_args": [], "cond_taints": [], "cond_toks": [],
                         })
                     elif op_name in ("tt.reduce", "tt.scan"):
                         if "!tt.ptr<" in rest or "!tt.tensordesc<" in rest:
                             return None
-                        if any(taint.get(tok) for tok in ssa_re.findall(rest)):
+                        if any(_taint_of(tok) for tok in ssa_re.findall(rest)):
                             return None
                         scf_stack.append({
                             "kind": op_name, "phase": "body",
-                            "res": lhs_tokens, "iter": [], "do_args": [], "cond_taints": [],
+                            "res": lhs_tokens, "iter": [], "do_args": [],
+                            "cond_taints": [], "cond_toks": [],
                         })
                     else:
                         return None
@@ -2189,18 +2241,31 @@ def _analyze_ttir_written_params(ttir, expected_runtime_count=None):
                             or "!llvm.ptr" in rest_no_str
                             or "memref<" in rest_no_str):
                         return None
-                    if any(taint.get(tok) for tok in ssa_re.findall(rest_no_str)):
+                    if any(_taint_of(tok) for tok in ssa_re.findall(rest_no_str)):
                         return None
                     continue
 
                 rhs_tokens = ssa_re.findall(rest)
                 in_taint = set()
                 for tok in rhs_tokens:
-                    t = taint.get(tok)
+                    t = _taint_of(tok)
                     if t:
                         in_taint.update(t)
                 if not in_taint:
+                    if "!tt.ptr<" in rest or "!tt.tensordesc<" in rest:
+                        return None
                     continue
+                if op_name == "arith.select":
+                    # Pointer-valued select must know provenance for both
+                    # alternatives; otherwise an unresolved arm could write.
+                    if "{" in rest:
+                        return None
+                    sel_ops = ssa_re.findall(rest.split(":", 1)[0])
+                    if len(sel_ops) != 3:
+                        return None
+                    for lt in lhs_tokens:
+                        merge_edges.append((lt, sel_ops[1]))
+                        merge_edges.append((lt, sel_ops[2]))
                 in_frozen = frozenset(in_taint)
                 if op_name in _TTIR_READ_OPS:
                     # `tt.load %ptr : tensor<128x!tt.ptr<f32>>` carries the
@@ -2231,11 +2296,14 @@ def _analyze_ttir_written_params(ttir, expected_runtime_count=None):
                     return None
                 op_name = m_op.group(1) or m_op.group(2)
                 rest = m_op.group(3)
+                if not _valid_operands(op_name, rest):
+                    return None
                 if line.endswith("{"):
                     if op_name == "scf.if":
                         scf_stack.append({
                             "kind": "scf.if", "phase": "then",
-                            "res": [], "iter": [], "do_args": [], "cond_taints": [],
+                            "res": [], "iter": [], "do_args": [],
+                            "cond_taints": [], "cond_toks": [],
                         })
                         continue
                     if op_name in ("scf.for", "scf.while"):
@@ -2246,67 +2314,87 @@ def _analyze_ttir_written_params(ttir, expected_runtime_count=None):
                         if m_ia:
                             for dst_tok, src_tok in iter_arg_re.findall(m_ia.group(1)):
                                 iter_dsts.append(dst_tok)
-                                if _merge_taint(dst_tok, taint.get(src_tok)):
+                                merge_edges.append((dst_tok, src_tok))
+                                if _merge_taint(dst_tok, _taint_of(src_tok)):
                                     changed = True
+                        if op_name == "scf.for" and iter_dsts:
+                            return None
                         scf_stack.append({
                             "kind": op_name,
                             "phase": "body" if op_name == "scf.for" else "before",
-                            "res": [], "iter": iter_dsts, "do_args": [], "cond_taints": [],
+                            "res": [], "iter": iter_dsts, "do_args": [],
+                            "cond_taints": [], "cond_toks": [],
                         })
                         continue
                     return None
                 if op_name == "scf.condition":
                     if not scf_stack or scf_stack[-1]["kind"] != "scf.while" or scf_stack[-1]["phase"] != "before":
                         return None
+                    if "{" in rest:
+                        return None
                     m_cond = re.match(r"^\s*\([^)]*\)(.*)$", rest)
                     if not m_cond:
                         return None
                     cond_vals = ssa_re.findall(m_cond.group(1).split(":", 1)[0])
                     frame = scf_stack[-1]
-                    if frame["res"] and len(cond_vals) > len(frame["res"]):
+                    if len(cond_vals) != len(frame["res"]):
+                        return None
+                    if frame["do_args"] and len(cond_vals) != len(frame["do_args"]):
                         return None
                     cond_taints = []
                     for y_i, ytok in enumerate(cond_vals):
-                        yt = taint.get(ytok, frozenset())
+                        yt = _taint_of(ytok) or frozenset()
                         cond_taints.append(yt)
-                        if y_i < len(frame["res"]) and _merge_taint(frame["res"][y_i], yt):
+                        merge_edges.append((frame["res"][y_i], ytok))
+                        if _merge_taint(frame["res"][y_i], yt):
                             changed = True
-                        if y_i < len(frame["do_args"]) and _merge_taint(frame["do_args"][y_i], yt):
-                            changed = True
+                        if frame["do_args"]:
+                            merge_edges.append((frame["do_args"][y_i], ytok))
+                            if _merge_taint(frame["do_args"][y_i], yt):
+                                changed = True
                     frame["cond_taints"] = cond_taints
+                    frame["cond_toks"] = cond_vals
+                    frame["saw_cond"] = True
                     continue
                 if op_name == "scf.yield":
-                    if not scf_stack:
+                    if not scf_stack or "{" in rest:
                         return None
                     yield_toks = ssa_re.findall(rest.split(":", 1)[0])
                     frame = scf_stack[-1]
                     kind = frame["kind"]
                     if kind == "scf.if":
                         res_toks = frame["res"]
-                        if len(yield_toks) > len(res_toks):
+                        if len(yield_toks) != len(res_toks):
                             return None
+                        frame["yielded_then" if frame["phase"] == "then" else "yielded_else"] = True
                         for y_i, ytok in enumerate(yield_toks):
-                            if _merge_taint(res_toks[y_i], taint.get(ytok)):
+                            merge_edges.append((res_toks[y_i], ytok))
+                            if _merge_taint(res_toks[y_i], _taint_of(ytok)):
                                 changed = True
                     elif kind == "scf.for":
                         res_toks = frame["res"]
                         iter_dsts = frame["iter"]
-                        if yield_toks and len(yield_toks) > max(len(iter_dsts), len(res_toks)):
+                        if len(yield_toks) != len(iter_dsts) or len(yield_toks) != len(res_toks):
                             return None
+                        frame["saw_yield"] = True
                         for y_i, ytok in enumerate(yield_toks):
-                            yt = taint.get(ytok)
-                            if y_i < len(iter_dsts) and _merge_taint(iter_dsts[y_i], yt):
+                            yt = _taint_of(ytok)
+                            merge_edges.append((iter_dsts[y_i], ytok))
+                            if _merge_taint(iter_dsts[y_i], yt):
                                 changed = True
-                            if y_i < len(res_toks) and _merge_taint(res_toks[y_i], yt):
+                            merge_edges.append((res_toks[y_i], ytok))
+                            if _merge_taint(res_toks[y_i], yt):
                                 changed = True
                     elif kind == "scf.while":
                         if frame["phase"] != "do":
                             return None
                         iter_dsts = frame["iter"]
-                        if len(yield_toks) > len(iter_dsts):
+                        if len(yield_toks) != len(iter_dsts):
                             return None
+                        frame["saw_yield"] = True
                         for y_i, ytok in enumerate(yield_toks):
-                            if _merge_taint(iter_dsts[y_i], taint.get(ytok)):
+                            merge_edges.append((iter_dsts[y_i], ytok))
+                            if _merge_taint(iter_dsts[y_i], _taint_of(ytok)):
                                 changed = True
                     else:
                         return None
@@ -2319,19 +2407,25 @@ def _analyze_ttir_written_params(ttir, expected_runtime_count=None):
                     expected_kind = "tt.reduce" if op_name == "tt.reduce.return" else "tt.scan"
                     if not scf_stack or scf_stack[-1]["kind"] != expected_kind:
                         return None
-                    if any(taint.get(tok) for tok in ssa_re.findall(rest)):
+                    if any(_taint_of(tok) for tok in ssa_re.findall(rest)):
                         return None
                     continue
                 if op_name in _TTIR_CF_TERMINATORS:
                     continue
-                rhs_tokens = ssa_re.findall(rest)
-                for tok in rhs_tokens:
-                    t = taint.get(tok)
-                    if t:
-                        written.update(t)
+                # An unrecognized side effect without a known destination
+                # cannot establish that any parameter is read-only.
+                in_taint = set()
+                for tok in ssa_re.findall(rest):
+                    in_taint.update(_taint_of(tok) or ())
+                if not in_taint:
+                    return None
+                written.update(in_taint)
         if scf_stack:
             return None
         if not changed:
+            for dst_tok, src_tok in merge_edges:
+                if _taint_of(dst_tok) and not _taint_of(src_tok):
+                    return None
             return frozenset(written)
     return None
 
@@ -4003,7 +4097,7 @@ def _run(jitfn, args, kwargs, grid, *, warmup=False, _bound_arguments=None):
     keepalive = []
     cvals = []
     # bounced tensors to copy back + guard buffers to recycle after the launch:
-    #   (orig_ptr, bounce_ptr, payload_bytes, bounce_cap)
+    #   (runtime_index, orig_ptr, bounce_ptr, payload_bytes, bounce_cap)
     bounced = []
     pointers = {name: _tensor_ptr(value) for name, signature, value in runtime_vals
                 if signature.startswith("*") and value is not None}
@@ -4080,16 +4174,19 @@ def _run(jitfn, args, kwargs, grid, *, warmup=False, _bound_arguments=None):
         del keepalive, out_vars
         return None
 
+    guard_enabled = _guard_enabled()
+    written_indices = None
+    if migrated_host or guard_enabled:
+        written_indices = _written_param_indices(info, len(runtime_vals))
+
     migrated_written = []
     migrated_written_ptrs = set()
     if migrated_host:
-        written_indices = _written_param_indices(info, len(runtime_vals))
         for rt_idx, orig_host_val, gpu_copy in migrated_host:
             if written_indices is None or rt_idx in written_indices:
                 migrated_written.append((orig_host_val, gpu_copy))
                 migrated_written_ptrs.add(pointers[runtime_vals[rt_idx][0]])
 
-    guard_enabled = _guard_enabled()
     launch_coop = bool(info.get("launch_cooperative_grid", False))
     is_rocm_drv = _drv_is_rocm(drv)
     # The C path packs the same slots without a ctypes array per launch.  The
@@ -4100,7 +4197,7 @@ def _run(jitfn, args, kwargs, grid, *, warmup=False, _bound_arguments=None):
         name: _tensor_byte_range(value, pointers[name], signature)
         for name, signature, value in runtime_vals if name in pointers
     }) if guard_enabled else set()
-    for (name, sig, val) in runtime_vals:
+    for rt_idx, (name, sig, val) in enumerate(runtime_vals):
         if sig.startswith("*"):
             if val is None:
                 raise JittorTritonError(
@@ -4128,7 +4225,7 @@ def _run(jitfn, args, kwargs, grid, *, warmup=False, _bound_arguments=None):
                         drv.copy_dtod_async(bbase, ptr, nbytes)
                         if _stats_on():
                             _STATS["dtod_t"] += time.perf_counter() - _t_dtod
-                        bounced.append((ptr, bbase, nbytes, bcap))
+                        bounced.append((rt_idx, ptr, bbase, nbytes, bcap))
                         cv = ctypes.c_uint64(bbase)
                     except EXPECTED as exc:
                         # never let the guard path turn a working launch into a
@@ -4224,20 +4321,14 @@ def _run(jitfn, args, kwargs, grid, *, warmup=False, _bound_arguments=None):
     _stats_t3 = time.perf_counter() if _stats_on() else 0.0
 
     # -- copy bounced tensors' results back into their Vars -------------------- #
-    # The kernel wrote into the bounce buffers' payload region (a masked store
-    # never touches the guard tail), so DtoD the payload back to where the caller
-    # will read it. Inputs copy back byte-identical (a no-op functionally).
-    #
-    # These copies are issued on the launch stream, *before* the wait below, so
-    # the order kernel -> copy-back is stream order rather than a device sync.
-    # They used to be blocking ``cudaMemcpy`` calls guarded by their own
-    # ``drv.synchronize``: four shipped operands meant four pipeline drains plus
-    # an extra full-device wait per launch, which measured 2.4 ms of a 5.0 ms
-    # launch on MiniMax-H3's video VAE.
-    _copy_back = bool(bounced) and _copy_bounced_inputs_back()
-    if bounced and (_copy_back or migrated_written_ptrs):
-        for (orig_ptr, bbase, nbytes, _bcap) in bounced:
-            if not _copy_back and orig_ptr not in migrated_written_ptrs:
+    # Copy only payloads the kernel may have written, on the launch stream
+    # before any wait. Unknown TTIR preserves every copy by default.
+    if bounced:
+        override = _copy_bounced_inputs_back()
+        for rt_idx, orig_ptr, bbase, nbytes, _bcap in bounced:
+            if override is False and orig_ptr not in migrated_written_ptrs:
+                continue
+            if override is None and written_indices is not None and rt_idx not in written_indices:
                 continue
             try:
                 _t_dtod = time.perf_counter()
@@ -4290,7 +4381,7 @@ def _run(jitfn, args, kwargs, grid, *, warmup=False, _bound_arguments=None):
         jt.sync_all(True)
 
     if bounced:
-        for (_orig_ptr, bbase, _nbytes, bcap) in bounced:
+        for _rt_idx, _orig_ptr, bbase, _nbytes, bcap in bounced:
             drv.guard_release(bbase, bcap)
 
     for _sb in scratch_bases:
