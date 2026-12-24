@@ -106,6 +106,101 @@ def linspace(start, end, steps):
     return res
 
 
+def _logspace_bound(name, value):
+    if isinstance(value, Var):
+        if value.ndim != 0:
+            raise RuntimeError(
+                f"logspace only supports 0-dimensional start and end tensors, "
+                f"but got {name} with {value.ndim} dimension(s)."
+            )
+        return value.item()
+    if isinstance(value, np.ndarray):
+        if value.ndim != 0:
+            raise RuntimeError(
+                f"logspace only supports 0-dimensional start and end tensors, "
+                f"but got {name} with {value.ndim} dimension(s)."
+            )
+        return value.item()
+    if isinstance(value, np.generic):
+        return value.item()
+    return value
+
+
+def _checked_int_logspace_value(value, dtype_name):
+    info = np.iinfo(np.dtype(dtype_name))
+    if isinstance(value, bool):
+        value = int(value)
+    if isinstance(value, (float, np.floating)):
+        if not np.isfinite(value) or value < info.min or value > info.max:
+            raise RuntimeError(
+                f"value cannot be converted to type {dtype_name} without overflow"
+            )
+        return int(value)
+    if isinstance(value, (int, np.integer)):
+        iv = int(value)
+        if iv < info.min or iv > info.max:
+            raise RuntimeError(
+                f"value cannot be converted to type {dtype_name} without overflow"
+            )
+        return iv
+    return int(value)
+
+
+def logspace(start, end, steps, base=10.0, dtype="float32"):
+    """Generate base**exponent on the active device, including both endpoints."""
+    import operator
+    import jittor as jt
+    steps = operator.index(steps)
+    if steps < 0:
+        raise RuntimeError("number of steps must be non-negative")
+    selected = _dtype_name(dtype)
+    if selected == "bool" or selected.startswith("complex"):
+        raise NotImplementedError(f"logspace is not implemented for {selected}")
+    start = _logspace_bound("start", start)
+    end = _logspace_bound("end", end)
+    if isinstance(base, Var):
+        if base.ndim != 0:
+            raise TypeError("logspace(): base must be a scalar")
+        base = base.item()
+    elif isinstance(base, np.ndarray):
+        if base.ndim != 0:
+            raise TypeError("logspace(): base must be a scalar")
+        base = base.item()
+    elif isinstance(base, np.generic):
+        base = base.item()
+    if steps == 0:
+        return jt.empty((0,), dtype=selected)
+    if selected.startswith(("int", "uint")):
+        if steps == 1:
+            try:
+                val = float(base) ** float(start)
+            except OverflowError as exc:
+                raise RuntimeError(
+                    f"value cannot be converted to type {selected} without overflow"
+                ) from exc
+            if isinstance(val, complex):
+                raise RuntimeError(
+                    f"value cannot be converted to type {selected} without overflow"
+                )
+            _checked_int_logspace_value(val, selected)
+        else:
+            start = _checked_int_logspace_value(start, selected)
+            end = _checked_int_logspace_value(end, selected)
+    compute = "float32" if selected in ("float16", "bfloat16", "float32") else "float64"
+    first = jt.array(start, dtype=compute)
+    last = jt.array(end, dtype=compute)
+    radix = jt.array(base, dtype=compute)
+    if steps == 1:
+        exponents = first.reshape((1,))
+    else:
+        index = jt.index((steps,), 0)
+        delta = (last - first) / (steps - 1)
+        exponents = jt.where(index < steps // 2,
+                             first + index.cast(compute) * delta,
+                             last - (steps - 1 - index).cast(compute) * delta)
+    return jt.pow(radix, exponents).cast(selected)
+
+
 def randperm(n, dtype="int64", generator=None):
     ''' A random permutation of ``range(n)``, int64 like ``torch.randperm``.
 

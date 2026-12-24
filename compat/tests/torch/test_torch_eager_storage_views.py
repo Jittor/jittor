@@ -237,3 +237,41 @@ def test_independent_branch_across_detach(device):
     gx, = torch.autograd.grad(loss, x, retain_graph=False)
     np.testing.assert_array_equal(array(gy), [3.0, 4.0])
     np.testing.assert_array_equal(array(gx), [1.0, 1.0])
+
+
+def test_initialized_module_parameters_stay_deepcopy_leaves(eager):
+    import copy
+    from torch import nn
+
+    for bias in (True, False):
+        mha = nn.MultiheadAttention(8, 2, bias=bias)
+        assert mha.out_proj.weight.is_leaf
+        assert mha.out_proj.weight.grad_fn is None
+        assert mha.out_proj.weight.requires_grad
+        out_copy = copy.deepcopy(mha.out_proj)
+        assert out_copy.weight.is_leaf and out_copy.weight.requires_grad
+        mha_copy = copy.deepcopy(mha)
+        assert mha_copy.out_proj.weight.is_leaf and mha_copy.out_proj.weight.requires_grad
+        np.testing.assert_array_equal(
+            array(mha_copy.out_proj.weight), array(mha.out_proj.weight))
+
+    mha64 = nn.MultiheadAttention(8, 2, dtype=torch.float64)
+    assert mha64.out_proj.weight.dtype == torch.float64
+    assert mha64.out_proj.weight.is_leaf and mha64.out_proj.weight.grad_fn is None
+    assert copy.deepcopy(mha64).out_proj.weight.dtype == torch.float64
+
+    tr = nn.Transformer(
+        d_model=8, nhead=2, num_encoder_layers=1, num_decoder_layers=1,
+        dim_feedforward=16, bias=False,
+    )
+    assert "encoder.norm.bias" not in tr.state_dict()
+    assert "decoder.norm.bias" not in tr.state_dict()
+
+    conv1d = nn.Conv1d(4, 3, 1)
+    assert copy.deepcopy(conv1d).bias.is_leaf
+
+    leaf_x = torch.tensor([1.0, 2.0], requires_grad=True)
+    non_leaf = leaf_x * 2.0
+    assert not non_leaf.is_leaf
+    with pytest.raises(RuntimeError, match="Only Tensors created explicitly by the user"):
+        copy.deepcopy(non_leaf)

@@ -27,6 +27,17 @@ def _legacy_positional_dtype(device, dtype):
     return dtype
 
 
+def _cast_init_leaf(var, dtype_name):
+    trainable = not jt.flags.no_grad and not var.is_stop_grad()
+    with jt.no_grad():
+        casted = var.cast(dtype_name)
+    if trainable and dtype_name in (
+        "float16", "bfloat16", "float32", "float64", "complex64", "complex128",
+    ):
+        casted.start_grad()
+    return casted
+
+
 class MultiheadAttention(jt.Module):
     __constants__ = ["batch_first"]
 
@@ -81,9 +92,9 @@ class MultiheadAttention(jt.Module):
         self.in_proj_bias = jt.empty((3 * embed_dim,), dtype=dtype_name) if bias else None
         self.out_proj = jt.nn.Linear(embed_dim, embed_dim, bias=bias)
         if _jittor_dtype_name(self.out_proj.weight.dtype) != dtype_name:
-            self.out_proj.weight = self.out_proj.weight.cast(dtype_name)
+            self.out_proj.weight = _cast_init_leaf(self.out_proj.weight, dtype_name)
             if self.out_proj.bias is not None:
-                self.out_proj.bias = self.out_proj.bias.cast(dtype_name)
+                self.out_proj.bias = _cast_init_leaf(self.out_proj.bias, dtype_name)
         self.bias_k = jt.empty((1, 1, embed_dim), dtype=dtype_name) if add_bias_kv else None
         self.bias_v = jt.empty((1, 1, embed_dim), dtype=dtype_name) if add_bias_kv else None
         self.add_zero_attn = add_zero_attn

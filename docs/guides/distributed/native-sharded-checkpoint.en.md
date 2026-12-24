@@ -33,7 +33,23 @@ with tempfile.TemporaryDirectory() as root:
 
 ## Restoring weights versus resuming training
 
-The example saves weights and a step count for inference or for starting a new training run with a fresh Adam optimizer. Exact continuation also requires Adam’s first and second moments, the random generator state and the data position. In 2.0.0, the native Adam optimizer in this example returns state fields that `save_training_state` cannot accept. The call raises `NotImplementedError` with the message `native Optimizer state_dict protocol` before writing a checkpoint. To save the weights and step count at that point, use `checkpoint.save` as shown above.
+The example saves weights and a step count for inference or for starting a new training run with a fresh Adam optimizer. Exact continuation also requires Adam’s first and second moments, the random generator state and the data position.
+Use `checkpoint.save_training_state` for the model, optimizer and RNG state. Track the data cursor separately.
+
+Save after a completed optimizer step or `zero_grad()`. Pending accumulation is
+unsupported. Native optimizer metadata must have `_zero_grad` set to `True` and
+an empty `_absent_grads` list. If you change a gradient after clearing it, finish
+the step or clear gradients again. The loader also accepts the `defaults`-only
+schema used by older checkpoints and native ZeRO. It rejects partial or unknown
+metadata before changing the model, optimizer or RNG state.
+
+Restore requires matching model FQNs, shapes and dtypes,
+optimizer class and ordered FQN/group bindings, the same execution backend and
+visible CUDA RNG device count, and the same global rank set.
+Model/optimizer metadata and all payload files are validated before target
+owners are mutated. Invalid generator state rolls back the current RNG state.
+Custom optimizer load hooks and concurrent mutation of target owners are not a
+transactional extension point.
 
 ## Multiple processes
 

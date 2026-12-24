@@ -168,18 +168,26 @@ def _parameter_names(model, optimizer):
     return groups
 
 
-def _check_optimizer_protocol(state):
+def _check_optimizer_protocol(state, error=NotImplementedError):
     # Older checkpoints and native ZeRO use the defaults-only protocol.
-    if not isinstance(state, dict) or set(state) not in (
+    if not isinstance(state, dict) or not isinstance(state.get("defaults"), dict) or set(state) not in (
             {"defaults"}, {"defaults", "_zero_grad", "_absent_grads"}):
-        raise NotImplementedError("training checkpoint requires the native Optimizer state_dict protocol")
+        raise error("training checkpoint requires the native Optimizer state_dict protocol")
 
 
-def _check_gradient_boundary(state):
+class _IncompleteOptimizerStep(ValueError, NotImplementedError):
+    """Invalid gradient metadata also denotes unsupported pending accumulation.
+
+    Existing savers catch NotImplementedError for pending gradients. Validators
+    catch ValueError for a state that contradicts the completed-step marker.
+    """
+
+
+def _check_gradient_boundary(state, error=ValueError):
     if "_zero_grad" in state and (state["_zero_grad"] is not True
                                   or not isinstance(state["_absent_grads"], (list, tuple))
                                   or state["_absent_grads"]):
-        raise ValueError("native training checkpoint requires a completed optimizer step or zero_grad boundary")
+        raise error("native training checkpoint requires a completed optimizer step or zero_grad boundary")
 
 
 def _optimizer_state(model, optimizer):
@@ -247,7 +255,8 @@ def save_training_state(model, optimizer, checkpoint_id, *, extra=None,
                         process_group=None, store=None, overwrite=False, timeout=60):
     """Save native owners and each rank's RNG at a completed-step boundary.
 
-    Call after an optimizer step or zero_grad(), with no pending gradients.
+    Pending accumulation is unsupported. Check both the optimizer latch and
+    the saved gradient metadata, since public gradient buffers can be rebound.
     """
     if getattr(optimizer, "_Optimizer__zero_grad", None) is not True:
         raise NotImplementedError("native training checkpoint requires a completed optimizer step or zero_grad boundary")
@@ -281,7 +290,7 @@ def save_training_state(model, optimizer, checkpoint_id, *, extra=None,
                                                 for name, value in zip(names, values))
     from .fsdp.checkpoint import _encode
     _encode(state, model)
-    _check_gradient_boundary(state["optimizer"]["state"])
+    _check_gradient_boundary(state["optimizer"]["state"], _IncompleteOptimizerStep)
     return save(state, checkpoint_id, process_group=process_group, store=store,
                 overwrite=overwrite, timeout=timeout)
 
@@ -305,7 +314,7 @@ def load_training_state(model, optimizer, checkpoint_id, *, process_group=None):
     if state.get("tensor_parallel", {}) != _tensor_parallel_layout(model):
         raise ValueError("native checkpoint tensor-parallel ownership/layout mismatch")
     saved_optimizer = state["optimizer"]
-    _check_optimizer_protocol(saved_optimizer["state"])
+    _check_optimizer_protocol(saved_optimizer["state"], ValueError)
     _check_gradient_boundary(saved_optimizer["state"])
     expected_class = type(optimizer).__module__ + "." + type(optimizer).__qualname__
     if saved_optimizer["class"] != expected_class:

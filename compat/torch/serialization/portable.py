@@ -99,8 +99,8 @@ def _to_portable(obj, snapshots, shared_storages=None, _obj_memo=None, _tensor_g
                 _VAR_TAG: True,
                 "storage": shared_storages[gkey],
                 "shape": tuple(int(d) for d in obj.shape),
-                "stride": tuple(int(s) for s in obj.stride()),
-                "storage_offset": int(obj.storage_offset()),
+                "stride": _snapshot_stride(obj),
+                "storage_offset": _snapshot_storage_offset(obj),
                 "dtype": _jittor_dtype_name(obj.dtype),
                 "requires_grad": bool(obj.requires_grad),
                 "parameter": isinstance(obj, g.nn.Parameter),
@@ -231,6 +231,10 @@ class _TensorSnapshots:
         self.seen = set()
         self.roots = {}
 
+    def capture(self, *arrays):
+        """Copy on the caller thread so encoding errors never poison a fetch."""
+        return {id(t): np.array(a, copy=True) for t, a in zip(self.tensors, arrays)}
+
     def collect(self, value):
         if id(value) in self.seen:
             return
@@ -251,8 +255,66 @@ class _TensorSnapshots:
                 self.collect(item)
 
 
+def _snapshot_storage_offset(value):
+    method = getattr(value, "storage_offset", None)
+    return int(method() if callable(method) else value._storage_offset())
+
+
+def _snapshot_stride(value):
+    method = getattr(value, "stride", None)
+    return tuple(int(s) for s in (method() if callable(method) else value._storage_strides()))
+
+
+def _snapshot_is_contiguous(value):
+    method = getattr(value, "is_contiguous", None)
+    return bool(method() if callable(method) else value._storage_is_contiguous())
+
+
+def _snapshot_storage(value):
+    """Use the same storage semantics for frontend tensors and native Vars."""
+    storage = getattr(value, "untyped_storage", None)
+    if callable(storage):
+        return storage()
+    # Checkpoint state may contain a native Var produced below the frontend.
+    # Import lazily after installation, and reuse the frontend's pointer,
+    # offset and reachable-span rules rather than copying that arithmetic.
+    from ..installers.tensor.method_api import _Storage
+    return _Storage(value)
+
+
+def _fetch_arrays(tensors):
+    """Submit a single fetch after materializing contiguous inputs, then await publication."""
+    if not tensors:
+        return ()
+    operands = [t if _snapshot_is_contiguous(t) else t.contiguous() for t in tensors]
+    jt.sync(operands, device_sync=False, weak_sync=False)
+    done = _Event()
+    captured = None
+
+    def publish(*arrays):
+        nonlocal captured
+        captured = arrays
+        done.set()
+
+    from jittor._core.var import core
+    fetch = core.ops.fetch(operands, publish)
+    core.submit_pending_fetches()
+    jt.sync([fetch], device_sync=True, weak_sync=False)
+    done.wait()
+    if captured is None or len(captured) != len(operands):
+        raise RuntimeError("checkpoint tensor fetch did not complete")
+    return captured
+
+
 def _snapshot_tensors(obj):
-    """Host values for codecs without changing source tensor residency."""
+    """Fetch one logical value per tensor for codecs that do not preserve aliases."""
+    snapshot = _TensorSnapshots()
+    snapshot.collect(obj)
+    return snapshot.capture(*_fetch_arrays(snapshot.tensors))
+
+
+def _snapshot_storages(obj):
+    """Fetch physical storage once, retaining the view metadata for reconstruction."""
     snapshot = _TensorSnapshots()
     snapshot.collect(obj)
     if not snapshot.tensors:
@@ -273,8 +335,8 @@ def _snapshot_tensors(obj):
     view_groups = set()
     for v in snapshot.tensors:
         root = _storage_root(v)
-        v_ptr = 0 if getattr(v, "is_meta", False) else int(v.untyped_storage().data_ptr())
-        r_ptr = 0 if getattr(root, "is_meta", False) else int(root.untyped_storage().data_ptr())
+        v_ptr = 0 if getattr(v, "is_meta", False) else int(_snapshot_storage(v).data_ptr())
+        r_ptr = 0 if getattr(root, "is_meta", False) else int(_snapshot_storage(root).data_ptr())
         if root is not v:
             phys = bool(getattr(v, "_storage_view_is_physical", lambda: False)())
             same_dev = str(getattr(root, "device", "cpu")) == str(getattr(v, "device", "cpu"))
@@ -286,9 +348,9 @@ def _snapshot_tensors(obj):
         tensor_groups[id(v)] = gkey
         group_members.setdefault(gkey, []).append((v, root))
         if (root is not v
-                or int(v.storage_offset()) != 0
+                or _snapshot_storage_offset(v) != 0
                 or getattr(v, "_jittor_torch_meta_layout", None) is not None
-                or not bool(v.is_contiguous())):
+                or not _snapshot_is_contiguous(v)):
             view_groups.add(gkey)
     shared_groups = {gk for gk, members in group_members.items() if len(members) > 1} | view_groups
     fetch_keys = []
@@ -305,9 +367,9 @@ def _snapshot_tensors(obj):
         best = max(
             cands,
             key=lambda t: (
-                int(t.untyped_storage().nbytes()),
-                int(t.storage_offset()) == 0,
-                bool(t.is_contiguous()),
+                int(_snapshot_storage(t).nbytes()),
+                _snapshot_storage_offset(t) == 0,
+                _snapshot_is_contiguous(t),
             ),
         )
         flat_fn = getattr(best, "_storage_flat_view", None)
@@ -324,38 +386,19 @@ def _snapshot_tensors(obj):
             fetch_vars.append(v)
     values = {}
     shared_storages = {}
-    if fetch_vars:
-        # `contiguous()` forwards a contiguous tensor unchanged and gives a
-        # non-contiguous one a copy this sync runs.
-        operands = [tensor.contiguous() for tensor in fetch_vars]
-        jt.sync(operands, device_sync=False, weak_sync=False)
-        callback_done = _Event()
-        captured_arrays = None
-
-        def capture(*arrays):
-            nonlocal captured_arrays
-            captured_arrays = arrays
-            callback_done.set()
-
-        from jittor._core.var import core as _core
-        fetch_op = _core.ops.fetch(operands, capture)
-        _core.submit_pending_fetches()
-        jt.sync([fetch_op], device_sync=True, weak_sync=False)
-        callback_done.wait()
-        if captured_arrays is None or len(captured_arrays) != len(fetch_keys):
-            raise RuntimeError("checkpoint tensor fetch did not complete")
-        for (kind, key), arr in zip(fetch_keys, captured_arrays):
-            copied = np.array(arr, copy=True)
-            if kind == "storage":
-                dt_name, dev_name = storage_meta[key]
-                shared_storages[key] = {"data": copied, "dtype": dt_name, "device": dev_name}
-            else:
-                values[key] = copied
+    arrays = _fetch_arrays(fetch_vars)
+    for (kind, key), array in zip(fetch_keys, arrays):
+        copied = np.array(array, copy=True)
+        if kind == "storage":
+            dt_name, dev_name = storage_meta[key]
+            shared_storages[key] = {"data": copied, "dtype": dt_name, "device": dev_name}
+        else:
+            values[key] = copied
     return values, shared_storages, tensor_groups
 
 
 def save(obj, f, *a, **k):
-    snapshots, shared_storages, tensor_groups = _snapshot_tensors(obj)
+    snapshots, shared_storages, tensor_groups = _snapshot_storages(obj)
     portable = _to_portable(obj, snapshots, shared_storages, _tensor_groups=tensor_groups)
     if hasattr(f, "write"):
         _pickle.dump(portable, f)
