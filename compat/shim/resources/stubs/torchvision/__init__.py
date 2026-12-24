@@ -175,6 +175,10 @@ def _pad(img, padding, fill=0, padding_mode="constant", **k):
     return _nn.pad(img, [l, r, t, b], mode="constant", value=fill)
 
 def _crop(img, top, left, height, width, **k):
+    if not isinstance(img, _jt.Var):
+        from PIL import Image
+        if isinstance(img, Image.Image):
+            return img.crop((left, top, left + width, top + height))
     return img[..., top:top + height, left:left + width]
 
 def _center_crop(img, output_size, **k):
