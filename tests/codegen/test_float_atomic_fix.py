@@ -154,5 +154,88 @@ class TestFloatAtomicFix(unittest.TestCase):
         assert "op0_" in message, message
 
 
+    def test_fix_float_uses_int64_count_and_handles_zero_count(self):
+        """fix_float / fix_float_kernel must take int64_t counts, decode >256*1024 elems, and no-op on <= 0."""
+        raw = -np.arange(1, 1 + 64 * 128, dtype=np.float32).reshape(64, 128)
+        got, src = _kernels(
+            lambda: jt.reduce(jt.array(raw, dtype="float32"), "maximum", (0,)).numpy(),
+            tag=301,
+        )
+        np.testing.assert_allclose(got, raw.max(axis=0), rtol=0.0, atol=0.0)
+        if "cuda_atomic_max(" in src:
+            self.assertIn("fix_float(", src)
+            self.assertIn("static_cast<int64_t>(", src)
+
+        def _encode_ordered_f32(vals):
+            bits = vals.view(np.int32)
+            enc = np.where(bits >= 0, bits, bits ^ np.int32(0x7FFFFFFF))
+            return enc.astype(np.int32).view(np.float32)
+
+        def _encode_ordered_f64(vals):
+            bits = vals.view(np.int64)
+            enc = np.where(bits >= 0, bits, bits ^ np.int64(0x7FFFFFFFFFFFFFFF))
+            return enc.astype(np.int64).view(np.float64)
+
+        # Length > 256 * 1024 (262,144) forces multi-iteration grid-stride decoding.
+        n = 300000
+        base = np.linspace(-1000.0, 1000.0, n, dtype=np.float64)
+        base[:6] = [-3.5, -0.0, 0.0, 2.25, -np.inf, np.inf]
+        base[-4:] = [-100.0, -1e-6, 1e-6, 100.0]
+
+        with jt.flag_scope(auto_convert_64_to_32=0):
+            f32_ref = base.astype(np.float32)
+            f32_enc = jt.array(_encode_ordered_f32(f32_ref), dtype="float32")
+            out32 = jt.code(
+                f32_enc.shape,
+                f32_enc.dtype,
+                [f32_enc],
+                cuda_header='#include "type/cuda_atomic.h"',
+                cuda_src="""
+                void (*p32)(float*, int64_t) = &fix_float<float>;
+                void (*p64)(double*, int64_t) = &fix_float<double>;
+                (void)p64;
+                cudaMemcpyAsync(out0_p, in0_p, out0->size, cudaMemcpyDeviceToDevice);
+                p32(out0_p, int64_t(0));
+                p32(out0_p, int64_t(-1));
+                p32(out0_p, static_cast<int64_t>(out0->num));
+                """,
+            )
+            np.testing.assert_array_equal(out32.numpy().view(np.uint32), f32_ref.view(np.uint32))
+
+            # Verify <= 0 count is a strict no-op (encoded bits stay untouched).
+            noop32 = jt.code(
+                f32_enc.shape,
+                f32_enc.dtype,
+                [f32_enc],
+                cuda_header='#include "type/cuda_atomic.h"',
+                cuda_src="""
+                void (*p32)(float*, int64_t) = &fix_float<float>;
+                cudaMemcpyAsync(out0_p, in0_p, out0->size, cudaMemcpyDeviceToDevice);
+                p32(out0_p, int64_t(0));
+                p32(out0_p, int64_t(-42));
+                """,
+            )
+            np.testing.assert_array_equal(
+                noop32.numpy().view(np.uint32),
+                _encode_ordered_f32(f32_ref).view(np.uint32),
+            )
+
+            f64_ref = base.astype(np.float64)
+            f64_enc = jt.array(_encode_ordered_f64(f64_ref), dtype="float64")
+            out64 = jt.code(
+                f64_enc.shape,
+                f64_enc.dtype,
+                [f64_enc],
+                cuda_header='#include "type/cuda_atomic.h"',
+                cuda_src="""
+                void (*p64)(double*, int64_t) = &fix_float<double>;
+                cudaMemcpyAsync(out0_p, in0_p, out0->size, cudaMemcpyDeviceToDevice);
+                p64(out0_p, int64_t(0));
+                p64(out0_p, int64_t(-1));
+                p64(out0_p, static_cast<int64_t>(out0->num));
+                """,
+            )
+            np.testing.assert_array_equal(out64.numpy().view(np.uint64), f64_ref.view(np.uint64))
+
 if __name__ == "__main__":
     unittest.main()

@@ -13,6 +13,7 @@
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
 #endif
+#include <cstdint>
 #include "core/common.h"
 
 // CUDA and HIP have no atomicAdd(long long*, long long) (only int / unsigned int /
@@ -265,10 +266,11 @@ __device__ inline static float orderedIntToFloat(int intVal) {
     return __int_as_float((intVal >= 0) ? intVal : intVal ^ 0x7FFFFFFF);
 }
 
-__global__ inline static void fix_float_kernel(float* x, int num) {
-    int tid = threadIdx.x + blockIdx.x * blockDim.x;
-    int tnum = gridDim.x * blockDim.x;
-    for (int i=tid; i<num; i+=tnum)
+__global__ inline static void fix_float_kernel(float* x, int64_t num) {
+    int64_t tid = static_cast<int64_t>(threadIdx.x)
+        + static_cast<int64_t>(blockIdx.x) * blockDim.x;
+    int64_t tnum = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t i = tid; i < num; i += tnum)
         x[i] = orderedIntToFloat(__float_as_int(x[i]));
 }
 
@@ -281,16 +283,20 @@ __device__ inline static double orderedIntToFloat(long long intVal) {
     return __longlong_as_double((intVal >= 0) ? intVal : intVal ^ 0x7FFFFFFFFFFFFFFF);
 }
 
-__global__ inline static void fix_float_kernel(double* x, int num) {
-    int tid = threadIdx.x + blockIdx.x * blockDim.x;
-    int tnum = gridDim.x * blockDim.x;
-    for (int i=tid; i<num; i+=tnum)
+__global__ inline static void fix_float_kernel(double* x, int64_t num) {
+    int64_t tid = static_cast<int64_t>(threadIdx.x)
+        + static_cast<int64_t>(blockIdx.x) * blockDim.x;
+    int64_t tnum = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t i = tid; i < num; i += tnum)
         x[i] = orderedIntToFloat(__double_as_longlong(x[i]));
 }
 
 template<class T>
-inline static void fix_float(T* x, int num) {
-    fix_float_kernel<<<std::min((num-1)/1024+1,256), 1024>>>(x, num);
+inline static void fix_float(T* x, int64_t num) {
+    if (num <= 0) return;
+    int64_t blocks = (num - 1) / 1024 + 1;
+    unsigned int grid = static_cast<unsigned int>(blocks < 256 ? blocks : 256);
+    fix_float_kernel<<<grid, 1024>>>(x, num);
 }
 
 // A NaN has to win these whichever sign it carries, and the ordered-int
