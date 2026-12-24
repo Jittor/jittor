@@ -25,7 +25,6 @@ static bool h3_fuse_dump_on() {
     return on;
 }
 
-int free_buffer_depth = 0;
 // See graph.cc: check_graph turns this on so that the dangling-node half of
 // do_graph_check has something to sweep in a build without NODE_MEMCHECK.
 int node_track_lived = 0;
@@ -34,17 +33,56 @@ unordered_map<int64, Node*> lived_nodes_id;
 std::atomic<int64> total_node{0};
 NodeLifecycleObserver* node_lifecycle_observer = nullptr;
 
-// Kept alive for the whole process, like graph_mutation_mutex below: it is
-// appended to from static destructors. `Node::free` runs from the liveness
-// drain, and that drain is reached at exit through the compiled-fused-op
-// cache's destructor (`~VarRelayGroup` -> `~VarPtr` -> `release_both_liveness`),
-// which runs in whatever order the linker picked relative to a namespace-scope
-// vector. ASAN caught the append into the already-destroyed buffer; glibc
-// reported the same event later as a "corrupted double-linked list". The
-// process is exiting, so there is nothing to reclaim.
+namespace {
+
+thread_local vector<Node*>* tl_free_buffer = nullptr;
+thread_local bool tl_free_buffer_destroyed = false;
+thread_local int tl_free_buffer_depth = 0;
+
+// Reclaims a thread's deferred-delete vector on thread exit. On the main
+// thread at process exit, TLS destructors run before namespace-scope static
+// destructors (`~VarRelayGroup` -> `~VarPtr` -> `release_both_liveness` ->
+// `Node::free`). After `ThreadFreeBufferCleanup` marks the trivial POD
+// `tl_free_buffer_destroyed` flag, any late static destructor on that thread
+// lazily allocates a fresh thread-private vector without re-registering TLS
+// teardown, avoiding both use-after-destroy and cross-thread buffer sharing.
+struct ThreadFreeBufferCleanup {
+    ~ThreadFreeBufferCleanup() noexcept {
+        if (tl_free_buffer) {
+            if (!tl_free_buffer->empty()) {
+                std::lock_guard<GraphMutationMutex> guard(graph_mutation_mutex());
+                ++tl_free_buffer_depth;
+                for (size_t i = 0; i < tl_free_buffer->size(); ++i)
+                    delete (*tl_free_buffer)[i];
+                tl_free_buffer->clear();
+                --tl_free_buffer_depth;
+            }
+            delete tl_free_buffer;
+            tl_free_buffer = nullptr;
+        }
+        tl_free_buffer_destroyed = true;
+    }
+};
+
+} // namespace
+
+int& free_buffer_depth() {
+    return tl_free_buffer_depth;
+}
+
+bool free_buffer_empty() {
+    return !tl_free_buffer || tl_free_buffer->empty();
+}
+
 vector<Node*>& free_buffer() {
-    static auto* buffer = new vector<Node*>();
-    return *buffer;
+    if (PREDICT_BRANCH_NOT_TAKEN(!tl_free_buffer)) {
+        if (!tl_free_buffer_destroyed) {
+            thread_local ThreadFreeBufferCleanup cleanup;
+            (void)cleanup;
+        }
+        tl_free_buffer = new vector<Node*>();
+    }
+    return *tl_free_buffer;
 }
 
 NodeLifecycleObserver* set_node_lifecycle_observer(NodeLifecycleObserver* observer) {
@@ -524,7 +562,7 @@ void Node::own_both_liveness() {
 void Node::release_both_liveness() {
     CHECK_EXIST;
     std::lock_guard<GraphMutationMutex> guard(graph_mutation_mutex());
-    if (liveness_queue.empty() && free_buffer().empty()
+    if (liveness_queue.empty() && free_buffer_empty()
             && !flags.get(NodeFlags::_queued_for_free)) {
         if (liveness.forward.count() > 1 && liveness.backward.count() > 1
                 && liveness.pending.count() > 1) {
@@ -533,7 +571,7 @@ void Node::release_both_liveness() {
             liveness.pending.release();
             return;
         }
-        if (free_buffer_depth == 0 && is_var() && is_finished()
+        if (free_buffer_depth() == 0 && is_var() && is_finished()
                 && _inputs.empty() && _outputs.empty()
                 && liveness.forward.count() == 1 && liveness.backward.count() == 1
                 && liveness.pending.count() == 1
@@ -587,24 +625,26 @@ void own_both_liveness_batch(Var* const* vars, size_t n) {
 
 void release_both_liveness_batch_locked(Var* const* vars, size_t n) {
     if (n == 0) return;
-    const bool outer_setup = (free_buffer_depth > 0);
+    int& depth = free_buffer_depth();
+    const bool outer_setup = (depth > 0);
     bool entered_buffer = false;
-    bool free_buf_ok = outer_setup || free_buffer().empty();
+    bool free_buf_ok = outer_setup || free_buffer_empty();
     struct BatchFreeCleanup {
+        int& depth;
         bool& entered;
         bool outer;
         ~BatchFreeCleanup() {
             if (entered) {
-                if (!outer && !free_buffer().empty()) {
+                if (!outer && !free_buffer_empty()) {
                     auto& buf = free_buffer();
                     for (size_t i = 0; i < buf.size(); ++i)
                         delete buf[i];
                     buf.clear();
                 }
-                --free_buffer_depth;
+                --depth;
             }
         }
-    } cleanup{entered_buffer, outer_setup};
+    } cleanup{depth, entered_buffer, outer_setup};
 
     for (size_t i = 0; i < n; ++i) {
         Var* v = vars[i];
@@ -622,7 +662,7 @@ void release_both_liveness_batch_locked(Var* const* vars, size_t n) {
             continue;
         }
         if (!entered_buffer) {
-            ++free_buffer_depth;
+            ++depth;
             entered_buffer = true;
             free_buf_ok = true;
         }
@@ -686,7 +726,7 @@ bool finish_eager_storage_view_fast(Op* op, Var* source, Var* view) {
     CHECK_NODE_EXIST(source);
     CHECK_NODE_EXIST(view);
     std::lock_guard<GraphMutationMutex> guard(graph_mutation_mutex());
-    if (!liveness_queue.empty() || !free_buffer().empty()
+    if (!liveness_queue.empty() || !free_buffer_empty()
             || op->is_finished() || view->is_finished()
             || op->flags.get(NodeFlags::_queued_for_free)
             || view->flags.get(NodeFlags::_queued_for_free)

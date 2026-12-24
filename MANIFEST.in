@@ -1994,6 +1994,7 @@ include src/tests/test_error_categories.cc
 include src/tests/test_exec_plan_properties.cc
 include src/tests/test_expr.cc
 include src/tests/test_fast_shared_ptr.cc
+include src/tests/test_free_buffer_threads.cc
 include src/tests/test_grad_snapshot.cc
 include src/tests/test_jit_cache_map.cc
 include src/tests/test_jit_key.cc
