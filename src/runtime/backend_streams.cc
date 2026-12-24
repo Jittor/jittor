@@ -893,6 +893,16 @@ bool backend_compute_stream_ptds_forced(int device) {
     if (device < 0 || device >= kMaxUserStreamDevices) return false;
     return (tl_user_streams.force_ptds_mask & (1ull << device)) != 0;
 }
+BackendStream resolve_user_or_default_stream(const BackendOps& ops, int device, uint64 handle) {
+    if (handle) {
+        return BackendStream{{ops.id, device}, reinterpret_cast<void*>(handle)};
+    }
+    void* raw = (ops.id == BackendId::Acl && ops.compute_stream)
+        ? ops.compute_stream(device)
+        : nullptr;
+    return BackendStream{{ops.id, device}, raw};
+}
+
 bool backend_legacy_ptds_enter(int device) {
     if (device < 0 || device >= kMaxUserStreamDevices || graph_capture_active())
         return false;
@@ -905,10 +915,12 @@ bool backend_legacy_ptds_enter(int device) {
     {
         std::lock_guard<std::mutex> lock(user_stream_relay_mutex);
         auto& relay = ensure_user_stream_relay(ops, device);
-        BackendStream user_s{{ops.id, device}, reinterpret_cast<void*>(handle)};
-        BackendStream ptds_s{{ops.id, device}, nullptr};
-        ops.event_record(relay.in_event, user_s);
-        ops.stream_wait_event(ptds_s, relay.in_event);
+        BackendStream user_s = resolve_user_or_default_stream(ops, device, handle);
+        BackendStream ptds_s = resolve_user_or_default_stream(ops, device, 0);
+        if (user_s.handle != ptds_s.handle) {
+            ops.event_record(relay.in_event, user_s);
+            ops.stream_wait_event(ptds_s, relay.in_event);
+        }
     }
     tl_user_streams.force_ptds_mask |= bit;
     return true;
@@ -925,10 +937,12 @@ void backend_legacy_ptds_leave(int device) {
     if (!ops.event_record || !ops.stream_wait_event) return;
     std::lock_guard<std::mutex> lock(user_stream_relay_mutex);
     auto& relay = ensure_user_stream_relay(ops, device);
-    BackendStream user_s{{ops.id, device}, reinterpret_cast<void*>(handle)};
-    BackendStream ptds_s{{ops.id, device}, nullptr};
-    ops.event_record(relay.out_event, ptds_s);
-    ops.stream_wait_event(user_s, relay.out_event);
+    BackendStream user_s = resolve_user_or_default_stream(ops, device, handle);
+    BackendStream ptds_s = resolve_user_or_default_stream(ops, device, 0);
+    if (user_s.handle != ptds_s.handle) {
+        ops.event_record(relay.out_event, ptds_s);
+        ops.stream_wait_event(user_s, relay.out_event);
+    }
 }
 void cuda_compute_stream_wait_user_stream(int device, uint64 handle) {
     if (!handle || device < 0 || device >= kMaxUserStreamDevices) return;
@@ -937,16 +951,21 @@ void cuda_compute_stream_wait_user_stream(int device, uint64 handle) {
     if (!ops.event_record || !ops.stream_wait_event) return;
     std::lock_guard<std::mutex> lock(user_stream_relay_mutex);
     auto& relay = ensure_user_stream_relay(ops, device);
-    BackendStream user_s{{ops.id, device}, reinterpret_cast<void*>(handle)};
-    // Order PTDS (handle 0) after `handle`, and if a different user stream is
-    // currently active on this thread, order it after `handle` as well.
-    BackendStream ptds_s{{ops.id, device}, nullptr};
+    BackendStream user_s = resolve_user_or_default_stream(ops, device, handle);
+    // Order PTDS / backend default compute stream (handle 0) after `handle`,
+    // and if a different user stream is currently active on this thread,
+    // order it after `handle` as well.
+    BackendStream ptds_s = resolve_user_or_default_stream(ops, device, 0);
     ops.event_record(relay.in_event, user_s);
-    ops.stream_wait_event(ptds_s, relay.in_event);
+    if (ptds_s.handle != user_s.handle) {
+        ops.stream_wait_event(ptds_s, relay.in_event);
+    }
     uint64 cur_handle = tl_user_streams.handles[device];
     if (cur_handle && cur_handle != handle) {
-        BackendStream cur_s{{ops.id, device}, reinterpret_cast<void*>(cur_handle)};
-        ops.stream_wait_event(cur_s, relay.in_event);
+        BackendStream cur_s = resolve_user_or_default_stream(ops, device, cur_handle);
+        if (cur_s.handle != user_s.handle) {
+            ops.stream_wait_event(cur_s, relay.in_event);
+        }
     }
 }
 void cuda_user_stream_synchronize(int device, uint64 handle) {
@@ -954,7 +973,7 @@ void cuda_user_stream_synchronize(int device, uint64 handle) {
     const auto& ops = backend_ops(accelerator_backend_id());
     const uint64 owned_gen = handle ? cuda_user_stream_owned_gen(device, handle) : 0;
     uint64 sync_epoch = sfrl_advance_stream_epoch();
-    ops.stream_synchronize(BackendStream{{ops.id, device}, reinterpret_cast<void*>(handle)});
+    ops.stream_synchronize(resolve_user_or_default_stream(ops, device, handle));
     // For handle == 0 (PTDS), retire ONLY the calling host thread's PTDS tag
     // so synchronizing thread B's PTDS never retires blocks still live on thread A's PTDS.
     // For an owned user stream, retire by its globally unique monotonic generation token.
@@ -970,14 +989,14 @@ bool cuda_user_stream_query(int device, uint64 handle) {
     cuda_assert_primary_stream(device, handle);
     const auto& ops = backend_ops(accelerator_backend_id());
     if (!ops.stream_query) return true;
-    return ops.stream_query(BackendStream{{ops.id, device}, reinterpret_cast<void*>(handle)});
+    return ops.stream_query(resolve_user_or_default_stream(ops, device, handle));
 }
 void cuda_user_stream_wait_event(int stream_device, uint64 stream_handle, int event_device, uint64 event_handle) {
     if (!event_handle) return;
     cuda_assert_primary_stream(stream_device, stream_handle);
     const auto& ops = backend_ops(accelerator_backend_id());
     ops.stream_wait_event(
-        BackendStream{{ops.id, stream_device}, reinterpret_cast<void*>(stream_handle)},
+        resolve_user_or_default_stream(ops, stream_device, stream_handle),
         BackendEvent{{ops.id, event_device}, reinterpret_cast<void*>(event_handle)});
 }
 bool cuda_user_stream_wait_stream(int dst_device, uint64 dst_handle, int src_device, uint64 src_handle) {
@@ -995,8 +1014,10 @@ bool cuda_user_stream_wait_stream(int dst_device, uint64 dst_handle, int src_dev
         return false;
     std::lock_guard<std::mutex> lock(user_stream_relay_mutex);
     auto& relay = ensure_user_stream_relay(ops, src_device);
-    BackendStream src_s{{ops.id, src_device}, reinterpret_cast<void*>(src_handle)};
-    BackendStream dst_s{{ops.id, dst_device}, reinterpret_cast<void*>(dst_handle)};
+    BackendStream src_s = resolve_user_or_default_stream(ops, src_device, src_handle);
+    BackendStream dst_s = resolve_user_or_default_stream(ops, dst_device, dst_handle);
+    if (dst_device == src_device && src_s.handle == dst_s.handle)
+        return true;
     ops.event_record(relay.in_event, src_s);
     ops.stream_wait_event(dst_s, relay.in_event);
     return true;
@@ -1016,7 +1037,7 @@ void cuda_user_event_record(int event_device, uint64 event_handle, int stream_de
     const auto& ops = backend_ops(accelerator_backend_id());
     ops.event_record(
         BackendEvent{{ops.id, event_device}, reinterpret_cast<void*>(event_handle)},
-        BackendStream{{ops.id, stream_device}, reinterpret_cast<void*>(stream_handle)});
+        resolve_user_or_default_stream(ops, stream_device, stream_handle));
 }
 void cuda_user_event_synchronize(int device, uint64 handle) {
     if (!handle) return;

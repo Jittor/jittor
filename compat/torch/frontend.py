@@ -211,7 +211,7 @@ def check_meta_binary_devices(left, right):
     real = right if left._is_meta else left
     # Native permits a real CPU scalar alongside a metadata-only operand,
     # but never silently relocates a real non-scalar Tensor to meta.
-    if real.device.type != "cpu" or real.ndim != 0:
+    if getattr(real.device, "type", str(real.device)).split(":")[0] != "cpu" or real.ndim != 0:
         raise RuntimeError("Tensor on device %s is not on the expected device meta!" % real.device)
 
 

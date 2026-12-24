@@ -173,7 +173,7 @@ _WQ_NZ_ASYM_SRC = """
 
 def pack_int8_weight_nz(weight):
     """Pack a 2D INT8 ``[out_features, in_features]`` weight to FRACTAL_NZ ``[ceil(K/32), ceil(N/16), 16, 32]``."""
-    if weight.ndim != 2 or str(weight.dtype) != "int8":
+    if weight.ndim != 2 or str(weight.dtype).removeprefix("torch.") != "int8":
         raise ValueError("pack_int8_weight_nz expects a 2D int8 tensor [N, K]")
     out_features, in_features = map(int, weight.shape)
     n_blocks = (out_features + 15) // 16

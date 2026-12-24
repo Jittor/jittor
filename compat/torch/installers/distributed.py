@@ -62,6 +62,8 @@ def _backend_matches_active(requested_backend, active_backend):
     active = str(active_backend).strip().lower()
     if requested == active:
         return True
+    if active == "hccl" and requested == "nccl" and getattr(getattr(jt, "compiler", None), "has_acl", 0):
+        return True
 
     device_backends = {}
     for item in requested.split(","):
@@ -80,6 +82,14 @@ def _backend_matches_active(requested_backend, active_backend):
 
 
 def _bootstrap_var_all_reduce(self, op="mean"):
+    hccl_ops = getattr(jt.compile_extern, "hccl_ops", None)
+    if hccl_ops is not None and getattr(getattr(jt, "compiler", None), "has_acl", 0):
+        world_size = jt.compile_extern.world_size
+        if op not in ("sum", "mean"):
+            raise NotImplementedError(
+                "Jittor HCCL Var.mpi_all_reduce supports sum and mean only")
+        result = hccl_ops.hccl_all_reduce(self, "sum", 0)
+        return result / world_size if op == "mean" else result
     ops = jt.compile_extern.nccl_ops
     world_size = jt.compile_extern.world_size
     if op not in ("sum", "mean"):
@@ -89,7 +99,23 @@ def _bootstrap_var_all_reduce(self, op="mean"):
     return result / world_size if op == "mean" else result
 
 
+def _bootstrap_var_all_gather(x, group_id=0):
+    return jt.compile_extern.hccl_ops.hccl_all_gather(x, group_id=group_id)
+
+
+def _bootstrap_var_reduce_scatter(x, op="sum", group_id=0):
+    op_name = str(op).lower()
+    if op_name != "sum":
+        raise NotImplementedError(
+            f"Jittor HCCL reduce_scatter only supports op='sum', got {op!r}"
+        )
+    return jt.compile_extern.hccl_ops.hccl_reduce_scatter(x, group_id=group_id)
+
+
 def _bootstrap_var_broadcast(self, root=0):
+    hccl_ops = getattr(jt.compile_extern, "hccl_ops", None)
+    if hccl_ops is not None and getattr(getattr(jt, "compiler", None), "has_acl", 0):
+        return hccl_ops.hccl_broadcast(self, int(root), 0)
     ops = jt.compile_extern.nccl_ops
     return ops.nccl_broadcast(self, int(root))
 
@@ -149,6 +175,66 @@ def _bootstrap_native_distributed(rank, world_size, backend=None, store=None, *,
     if not _is_truthy(os.environ.get("JITTOR_TORCH_DISTRIBUTED_AUTO_INIT")):
         return False
     backend_name = str(backend or "nccl").lower()
+    if getattr(getattr(jt, "compiler", None), "has_acl", 0) and (
+        "nccl" in backend_name or "hccl" in backend_name
+    ):
+        import uuid as _uuid
+        rank = int(rank)
+        world_size = int(world_size)
+        rootinfo = os.environ.get("JT_HCCL_ROOTINFO_FILE", "").strip()
+        if not rootinfo:
+            if store is not None:
+                key = "jittor/hccl/rootinfo_path"
+                if rank == 0:
+                    rendezvous_dir = os.environ.get("JITTOR_DIST_RENDEZVOUS_DIR", "").strip() or "/tmp"
+                    os.makedirs(rendezvous_dir, exist_ok=True)
+                    rootinfo = os.path.join(rendezvous_dir, f"jittor-hccl-{_uuid.uuid4().hex}.bin")
+                    store.set(key, rootinfo)
+                else:
+                    raw_path = store.get(key)
+                    rootinfo = raw_path.decode("utf-8") if isinstance(raw_path, (bytes, bytearray)) else str(raw_path)
+            else:
+                rendezvous_dir = os.environ.get("JITTOR_DIST_RENDEZVOUS_DIR", "").strip() or "/tmp"
+                os.makedirs(rendezvous_dir, exist_ok=True)
+                addr = os.environ.get("MASTER_ADDR", "localhost")
+                port = os.environ.get("MASTER_PORT", "default")
+                rootinfo = os.path.join(rendezvous_dir, f"jittor-hccl-{addr}-{port}.bin")
+        _clear_stale_rendezvous(rootinfo, rank)
+        visible_count = int(jt.get_device_count()) if callable(getattr(jt, "get_device_count", None)) else 0
+        if explicit_device_index is not None:
+            local_rank = int(explicit_device_index)
+        elif visible_count == 1:
+            local_rank = 0
+        else:
+            local_rank = int(os.environ.get("LOCAL_RANK", os.environ.get("JT_HCCL_LOCAL_RANK", rank)))
+        if visible_count > 0:
+            local_rank = local_rank % visible_count
+        set_env("JT_HCCL_WORLD_SIZE", world_size)
+        set_env("JT_HCCL_RANK", rank)
+        set_env("JT_HCCL_LOCAL_RANK", local_rank)
+        set_env("JT_HCCL_ROOTINFO_FILE", rootinfo)
+        if not os.environ.get("HCCL_OP_EXPANSION_MODE"):
+            set_env("HCCL_OP_EXPANSION_MODE", "AIV")
+        if not os.environ.get("HCCL_BUFFSIZE"):
+            set_env("HCCL_BUFFSIZE", "256")
+        set_env("use_mpi", "0")
+        set_flag(jt.flags, "use_cuda", 1)
+        jt.set_device(local_rank)
+        jt.sync_all(True)
+        jt.compile_extern._jt_hccl_no_mpi = True
+        jt.compile_extern.setup_hccl(no_mpi=True)
+        hccl_mod = jt.compile_extern.get_library("hccl")
+        with jt.compile_extern.lock.unlock_scope():
+            hccl_mod.hccl_init()
+        jt.compile_extern.rank = rank
+        jt.compile_extern.world_size = world_size
+        jt.compile_extern.in_mpi = True
+        jt.core.Var.mpi_all_reduce = _bootstrap_var_all_reduce
+        jt.core.Var.mpi_broadcast = _bootstrap_var_broadcast
+        jt.core.Var.mpi_all_gather = _bootstrap_var_all_gather
+        jt.core.Var.mpi_reduce_scatter = _bootstrap_var_reduce_scatter
+        return True
+
     if "nccl" not in backend_name:
         raise NotImplementedError(
             "Jittor dynamic torch.distributed bootstrap currently supports NCCL only"
@@ -950,7 +1036,27 @@ def _new_group(ranks=None, *args, **kwargs):
            for rank in ranks):
         raise ValueError("process group rank is outside WORLD")
     group = _JittorProcessGroup(ranks, "subgroup")
-    group._create_backend_communicator()
+    req_backend = kwargs.get("backend", args[1] if len(args) > 1 else None)
+    req_backend_str = str(req_backend).strip().lower() if req_backend is not None else ""
+    store = _context['state'].get("store")
+    if req_backend_str == "gloo" and store is not None and len(ranks) > 1:
+        from jittor.distributed.gloo import GlooCommunicator
+        seq = _context['state'].get("gloo_subgroup_seq", 0) + 1
+        _context['state']["gloo_subgroup_seq"] = seq
+        group._backend_kind = "gloo"
+        group._backend_handle = seq
+        local_rank = group.rank()
+        if local_rank >= 0:
+            timeout = float(os.environ.get("JT_RENDEZVOUS_TIMEOUT_S", "300"))
+            group._gloo_comm = GlooCommunicator(
+                store,
+                rank=local_rank,
+                world_size=len(ranks),
+                prefix="jittor/torch/gloo/subgroup/{}".format(seq),
+                timeout=timeout,
+            )
+    else:
+        group._create_backend_communicator()
     pg_map[group] = (group._get_backend_name(),)
     return group
 
@@ -1555,6 +1661,14 @@ def _api_dist_get_global_rank(group=None, group_rank=0):
     return int(group_rank) if group is None or getattr(group, 'ranks', None) is None else int(group.ranks[int(group_rank)])
 
 
+def _api_dist_get_group_rank(group, global_rank):
+    ranks = _api_dist_get_process_group_ranks(group)
+    try:
+        return int(ranks.index(int(global_rank)))
+    except ValueError as exc:
+        raise ValueError(f'Global rank {global_rank} is not part of group ranks {ranks}') from exc
+
+
 def _api_get_node_local_rank(fallback_rank=0):
     """Torch's ``get_node_local_rank``: LOCAL_RANK, then the caller's fallback.
 
@@ -1757,6 +1871,7 @@ def _install_distributed(g, registry=None):
 
     dist.new_subgroups_by_enumeration = _new_subgroups_by_enumeration
     dist.get_global_rank = _api_dist_get_global_rank
+    dist.get_group_rank = _api_dist_get_group_rank
     dist.get_process_group_ranks = _api_dist_get_process_group_ranks
     dist.get_node_local_rank = _api_get_node_local_rank
     dist.is_torchelastic_launched = _api_dist_is_torchelastic_launched
@@ -2009,7 +2124,7 @@ def _install_distributed(g, registry=None):
          "all_gather", "all_gather_into_tensor", "reduce_scatter",
          "reduce_scatter_tensor", "broadcast", "all_gather_object",
          "broadcast_object_list", "gather_object", "new_group",
-         "new_subgroups_by_enumeration", "get_global_rank", "get_process_group_ranks",
+         "new_subgroups_by_enumeration", "get_global_rank", "get_group_rank", "get_process_group_ranks",
          "get_node_local_rank",
          "Store", "HashStore", "TCPStore", "FileStore", "PrefixStore"),
         Fidelity.APPROXIMATE,

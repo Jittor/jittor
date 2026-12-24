@@ -3177,7 +3177,7 @@ def _promoting_binary(self, other, opname, reflected):
         scalar = _owner.jt.array(other, dtype=scalar_dtype)
         if bool(getattr(self, "is_cuda", False)):
             scalar = _move_to_accel_like(scalar, self)
-        elif bool(getattr(self, "is_cpu", False)):
+        elif bool(getattr(self, "is_cpu", False)) or bool(getattr(self, "_is_meta", False)):
             scalar = scalar.cpu()
         # Python numbers are constants in Torch autograd. Placement conversion
         # creates a new native Var, so stop gradients after that conversion.
@@ -3993,7 +3993,7 @@ def _api_fill(self, val):
         and not _in_replay_or_capture()
     )
     direct_bool = type(val) is bool and own_dtype == "bool" and can_direct_cuda
-    if direct_bool and not self.numel():
+    if can_direct_cuda and not self.numel() and isinstance(val, (bool, int, float)):
         # The empty view has no bytes to change. The native self-copy still
         # advances the shared write version without constructing a source.
         self._copy_into(self, False)
