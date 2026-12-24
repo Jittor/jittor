@@ -249,6 +249,15 @@ class NativeOperation:
                 if isinstance(implementation, type) and issubclass(implementation, context.native_backend.Function):
                     implementation = implementation()
                 return implementation(*args)
+        if kwargs and self._operation_key == "unsqueeze":
+            if "axis" in kwargs:
+                if "dim" in kwargs or len(args) > 1:
+                    raise TypeError("unsqueeze received dim more than once")
+                kwargs["dim"] = kwargs.pop("axis")
+            if "input" in kwargs:
+                if args or "x" in kwargs:
+                    raise TypeError("unsqueeze received input more than once")
+                args = (kwargs.pop("input"),)
         if self._operation_key in ("pow", "rsqrt", "sqrt") and kwargs:
             kwargs = dict(kwargs)
             out_target = kwargs.pop("out", None)

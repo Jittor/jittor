@@ -144,6 +144,7 @@ from .method_api import (
     _scalar_dtype_name,
     _set_data_owner,
     _squeeze,
+    _unsqueeze,
     _stride,
     _tile,
     _to,
@@ -860,6 +861,8 @@ def _install_tensor_methods(g, Var, _DTYPE_OBJS=None):
     # Wrap to match torch while delegating the actual op to jittor's squeeze.
     _native_squeeze = Var.squeeze
     Var.squeeze = _squeeze
+    if Var is not _NativeVar:
+        Var.unsqueeze = _unsqueeze
 
     # torch's Tensor.baddbmm(batch1, batch2, *, beta=1, alpha=1):
     #   out = beta * self + alpha * (batch1 @ batch2)   (batched matmul)

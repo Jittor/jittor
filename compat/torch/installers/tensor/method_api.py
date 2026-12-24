@@ -2905,6 +2905,12 @@ def _tile(self, *dims):
     return self.repeat(*dims)
 
 
+def _unsqueeze(self, *args, **kwargs):
+    if "axis" in kwargs:
+        return get_install_context(_owner.jt).target_namespace.unsqueeze(self, *args, **kwargs)
+    return _NativeVar.unsqueeze(self, *args, **kwargs)
+
+
 def _squeeze(self, dim=None):
     if dim == 0 and self.ndim > 1 and _owner.jt.flags.no_grad:
         if self.shape[0] != 1:
