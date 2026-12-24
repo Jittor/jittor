@@ -349,11 +349,20 @@ def make_cpp_extension_module():
     mod.verify_ninja_availability = verify_ninja_availability
     mod.IS_HIP_EXTENSION = False
     mod.ROCM_HOME = None
-    try:
-        mod.CUDA_HOME = _jt_cuda_home()
-    except EXPECTED as exc:
-        swallowed("shim/cpp_extension/torch_utils.py make_cpp_extension_module: mod.CUDA_HOME = _jt_cuda_home()", exc)
-        mod.CUDA_HOME = os.environ.get("CUDA_HOME") or os.environ.get("CUDA_PATH")
+    torch = sys.modules.get("torch")
+    cuda_version = getattr(getattr(torch, "version", None), "cuda", None)
+    cuda_module = getattr(torch, "cuda", None)
+    is_compiled = getattr(cuda_module, "_is_compiled", None)
+    if cuda_version is not None and callable(is_compiled) and is_compiled():
+        try:
+            mod.CUDA_HOME = _jt_cuda_home()
+        except EXPECTED as exc:
+            swallowed("shim/cpp_extension/torch_utils.py make_cpp_extension_module: mod.CUDA_HOME = _jt_cuda_home()", exc)
+            mod.CUDA_HOME = os.environ.get("CUDA_HOME") or os.environ.get("CUDA_PATH")
+    else:
+        # Native Torch sets CUDA_HOME=None for a CPU-only build, even if a CUDA
+        # toolkit happens to be installed on the host.
+        mod.CUDA_HOME = None
     mod._jittor_cpp_extension = True
     return mod
 

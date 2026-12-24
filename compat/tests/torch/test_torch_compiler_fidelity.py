@@ -5,7 +5,7 @@ import torch
 import jittor as _native_jittor
 
 
-API_NAMES = ("torch.compile", "torch.jit.script", "torch.jit.trace")
+API_NAMES = ("torch.compile", "torch.jit.script", "torch.jit.trace", "torch.jit.script_method")
 
 
 class TestTorchCompilerFidelity(unittest.TestCase):
@@ -72,6 +72,7 @@ class TestTorchCompilerFidelity(unittest.TestCase):
         self.assertIs(torch.compile, compiler.compile)
         self.assertIs(torch.jit.script, compiler.script)
         self.assertIs(torch.jit.trace, compiler.trace)
+        self.assertIs(torch.jit.script_method, compiler.script_method)
         self.assertIs(torch.jit.trace_module, compiler.trace)
 
     def test_fidelity_report_names_exactly_this_family(self):
@@ -89,7 +90,60 @@ class TestTorchCompilerFidelity(unittest.TestCase):
         self.assertIs(records[0].implementation, compiler.compile)
         self.assertIs(records[1].implementation, compiler.script)
         self.assertIs(records[2].implementation, compiler.trace)
+        self.assertIs(records[3].implementation, compiler.script_method)
         self.assertTrue(all(record.detail for record in records))
+
+    def test_script_method_preserves_eager_binding_and_tensor_operations(self):
+        class MoveAxis(torch.jit.ScriptModule):
+            @torch.jit.script_method
+            def forward(self, x):
+                return x.permute(1, 2, 0)
+
+        method = MoveAxis.forward
+        self.assertIs(torch.jit.script_method(method), method)
+        layer = MoveAxis()
+        self.assertIs(layer.forward.__self__, layer)
+        self.assertIs(layer.forward.__func__, method)
+        x = torch.arange(12, device="cpu").reshape(2, 2, 3)
+        self.assertEqual(layer(x).tolist(),
+                         [[[0, 6], [1, 7], [2, 8]], [[3, 9], [4, 10], [5, 11]]])
+        with self.assertRaises(TypeError):
+            torch.jit.script_method(None)
+
+    def test_dynamo_config_aliases_and_warn_once_dedup(self):
+        import pickle
+        import warnings
+        from jittor.compat.torch.installers.compiler import _DynamoConfig
+
+        cfg = _DynamoConfig(recompile_limit=8, accumulated_recompile_limit=256)
+        self.assertIs(type(torch._dynamo.config), _DynamoConfig)
+        cfg.cache_size_limit = 43
+        self.assertEqual(cfg.recompile_limit, 43)
+        cfg.accumulated_cache_size_limit = 99
+        self.assertEqual(cfg.accumulated_recompile_limit, 99)
+        self.assertEqual(pickle.loads(pickle.dumps(cfg)).cache_size_limit, 43)
+
+        msg = "jittor_warn_once_probe_unique_msg"
+        torch._dynamo.utils.warn_once_cache.discard(msg)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            torch._dynamo.utils.warn_once(msg)
+            torch._dynamo.utils.warn_once(msg)
+        self.assertEqual([str(w.message) for w in caught], [msg])
+
+    def test_cpp_extension_cuda_home_none_when_cpu_only(self):
+        import sys
+        import types
+        from unittest import mock
+        from jittor.compat.shim.cpp_extension import torch_utils
+
+        fake_torch = types.SimpleNamespace(
+            version=types.SimpleNamespace(cuda=None),
+            cuda=types.SimpleNamespace(_is_compiled=lambda: False),
+        )
+        with mock.patch.dict(sys.modules, {"torch": fake_torch}):
+            mod = torch_utils.make_cpp_extension_module()
+        self.assertIsNone(mod.CUDA_HOME)
 
     def test_cpu_passthrough_and_semantic_refusals_are_preserved(self):
         def add_one(value):
