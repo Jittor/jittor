@@ -258,6 +258,31 @@ def _bind_rocm_join_builder(jt, Var):
           provider._MEAN_MIN_ELEMENTS, vars(native)))
 
 
+def _install_chunk_adapter(Var, jt):
+    """Use the native split-view dispatcher without changing Var.chunk."""
+    native = jt.Var.chunk
+    if Var is jt.Var or Var.chunk is not native:
+        return
+    make_chunk = getattr(jt.core, "_make_fast_chunk", None)
+    # The dispatcher checks wrapper state, indexing hooks and capture mode.
+    # On a miss, retain method slicing (including subclass __getitem__).
+    dispatch = make_chunk(native, Var, None) if make_chunk is not None else native
+
+    def chunk(x, chunks, dim=0):
+        if type(chunks) is int and chunks <= 0:
+            raise RuntimeError(f"chunk expects `chunks` to be greater than 0, got: {chunks}")
+        if not x.ndim:
+            raise RuntimeError("chunk expects at least a 1-dimensional tensor")
+        # Other backends may attach fusion metadata in the original method.
+        if type(x) is not Var or x.placement_backend not in (0, 1):
+            return native(x, chunks, dim)
+        parts = dispatch(x, chunks, dim)
+        # The C++ function produces a tuple. Tensor.chunk historically returns a list.
+        return list(parts) if type(parts) is tuple else parts
+
+    Var.chunk = chunk
+
+
 def _install_expand_shape_adapter(Var):
     """Accept scalar tensor dimensions in ``Tensor.expand`` shape arguments.
 
@@ -364,8 +389,11 @@ def _install_tensor_methods(g, Var, _DTYPE_OBJS=None):
     _owner = _import_module(__package__)
     _bind_native_fast_paths(_owner.jt)
     _NativeVar = _owner.jt.Var
+    _install_chunk_adapter(Var, _owner.jt)
     _install_expand_shape_adapter(Var)
     _install_expand_as_grad_adapter(Var)
+    register_api_bindings(Var, 'torch.Tensor', ('chunk',), Fidelity.APPROXIMATE,
+        'Shared-storage chunk views with the historical Jittor list return type')
     Var.__iter__ = _api_iter
     _native_operators = {name: getattr(Var, name, None)
                          for name in (*_BINARY_APIS, '__ne__')}
