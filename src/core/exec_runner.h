@@ -7,6 +7,11 @@
 #include "core/common.h"
 #include "core/exec_plan.h"
 #include "core/executor.h"
+#include "runtime/backend.h"
+#include "runtime/device.h"
+#include "runtime/backend_streams.h"
+#include "runtime/graph_capture.h"
+#include "runtime/launch_diagnostics.h"
 
 namespace jittor {
 
@@ -45,6 +50,110 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
 void sync_outstanding_accelerator_devices();
 uint64 pending_outstanding_accelerator_devices();
 void clear_outstanding_accelerator_devices(uint64 synced);
+void publish_outstanding_accelerator_devices(uint64 devices) noexcept;
+
+// Shared work-completion and launch-attribution guard for direct accelerator
+// launches outside `run_exec_plan` (single-op fast paths, eager C++ kernels,
+// ROCm/CUDA direct dispatches).
+//
+// Call `begin_compute(device)` immediately before enqueueing work once the
+// caller holds executor ownership and has selected the device (and any PTDS
+// relay). Explicit arming prevents allocation-only or declined fast paths from
+// falsely publishing work, while the destructor guarantees outstanding-device
+// publication and compute-stream handoff release on both normal return and
+// exceptions.
+struct DirectLaunchScope {
+    uint64 touched_devices = 0;
+    bool need_release = false;
+
+    DirectLaunchScope() = default;
+    ~DirectLaunchScope() noexcept { finish_noexcept(); }
+
+    BackendStream begin_compute(Device device, bool acquire_stream = true) {
+#ifdef HAS_ACCELERATOR
+        if (acquire_stream && !backend_compute_stream_owned_here())
+            backend_compute_stream_acquire();
+        BackendStream stream = backend_stream(device, BackendStreamKind::Compute);
+        if (device.backend != BackendId::Cpu
+                && device.index >= 0 && device.index < 64) {
+            touched_devices |= 1ull << device.index;
+            need_release = true;
+            record_active_launch(stream);
+        }
+        return stream;
+#else
+        (void)acquire_stream;
+        return BackendStream{device, nullptr};
+#endif
+    }
+
+    // Checked completion for normal execution paths: on handoff failure,
+    // synchronizes the launched devices first so the next executor thread
+    // cannot observe unsynchronized work, then rethrows the original error.
+    void complete() {
+#ifdef HAS_ACCELERATOR
+        if (!touched_devices) return;
+        const uint64 mask = touched_devices;
+        const bool release = need_release;
+        touched_devices = 0;
+        need_release = false;
+        publish_outstanding_accelerator_devices(mask);
+        if (release && !graph_capture_active()) {
+            try {
+                backend_compute_stream_release(mask);
+            } catch (...) {
+                try {
+                    sync_devices(mask);
+                } catch (const std::exception& sync_error) {
+                    LOGe << "Direct launch fallback sync failed:" << sync_error.what();
+                } catch (...) {
+                    LOGe << "Direct launch fallback sync failed with unknown error";
+                }
+                throw;
+            }
+        }
+#endif
+    }
+
+    // Non-throwing cleanup for destructor / exception unwinding so an active
+    // exception is never replaced by std::terminate.
+    void finish_noexcept() noexcept {
+#ifdef HAS_ACCELERATOR
+        if (!touched_devices) return;
+        const uint64 mask = touched_devices;
+        const bool release = need_release;
+        touched_devices = 0;
+        need_release = false;
+        publish_outstanding_accelerator_devices(mask);
+        if (release && !graph_capture_active()) {
+            try {
+                backend_compute_stream_release(mask);
+            } catch (const std::exception& error) {
+                LOGe << "Direct launch compute handoff failed:" << error.what();
+                try {
+                    sync_devices(mask);
+                } catch (const std::exception& sync_error) {
+                    LOGe << "Direct launch fallback sync failed:" << sync_error.what();
+                } catch (...) {
+                    LOGe << "Direct launch fallback sync failed with unknown error";
+                }
+            } catch (...) {
+                LOGe << "Direct launch compute handoff failed with unknown error";
+                try {
+                    sync_devices(mask);
+                } catch (const std::exception& sync_error) {
+                    LOGe << "Direct launch fallback sync failed:" << sync_error.what();
+                } catch (...) {
+                    LOGe << "Direct launch fallback sync failed with unknown error";
+                }
+            }
+        }
+#endif
+    }
+
+    DirectLaunchScope(const DirectLaunchScope&) = delete;
+    DirectLaunchScope& operator=(const DirectLaunchScope&) = delete;
+};
 
 // Fast unified execution path for a single ready CUDA op (both training and
 // inference, preserving all autograd edges, stream handoff, error reporting,

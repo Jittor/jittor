@@ -140,7 +140,7 @@ struct LaunchScope {
     Device device{BackendId::Rocm, -1};
     Allocator* alloc = nullptr;
     BackendStream stream{};
-    bool launched = false;
+    DirectLaunchScope launch_guard;
 
     LaunchScope() {
         if (!entry.owns || async_exec_inflight.load(std::memory_order_acquire)) return;
@@ -153,20 +153,11 @@ struct LaunchScope {
     }
 
     void begin() {
-        if (!backend_compute_stream_owned_here()) backend_compute_stream_acquire();
-        stream = backend_stream(device, BackendStreamKind::Compute);
-        record_active_launch(stream);
-        launched = true;
+        stream = launch_guard.begin_compute(device, true);
     }
 
     ~LaunchScope() {
-        if (launched && device.index >= 0 && device.index < 64) {
-            try {
-                backend_compute_stream_release(1ull << device.index);
-            } catch (const std::exception& error) {
-                LOGe << "ROCm eager compute handoff failed: " << error.what();
-            } catch (...) {}
-        }
+        launch_guard.finish_noexcept();
     }
 
     VarPtr output(const NanoVector& shape, NanoString dtype, TensorPlacement placement) {

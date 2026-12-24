@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cstring>
 #include <fstream>
+#include <new>
 #include <unordered_set>
 #ifdef HAS_ACCELERATOR
 #include "core/event_queue.h"
@@ -164,6 +165,20 @@ struct EntryDeviceRestoreGuard {
     }
 };
 #endif
+struct OptionalLaunchErrorScope {
+    bool active = false;
+    alignas(LaunchErrorScope) unsigned char storage[sizeof(LaunchErrorScope)];
+    OptionalLaunchErrorScope(bool enable, Device device, bool exact_stream = false, uintptr_t stream = 0)
+        : active(enable) {
+        if (active) new (storage) LaunchErrorScope(device, exact_stream, stream);
+    }
+    ~OptionalLaunchErrorScope() {
+        if (active) reinterpret_cast<LaunchErrorScope*>(storage)->~LaunchErrorScope();
+    }
+    OptionalLaunchErrorScope(const OptionalLaunchErrorScope&) = delete;
+    OptionalLaunchErrorScope& operator=(const OptionalLaunchErrorScope&) = delete;
+};
+
 DECLARE_FLAG(int, profile_memory_enable);
 DECLARE_FLAG(int, use_threading);
 DECLARE_FLAG(int, profiler_enable);
@@ -1479,7 +1494,15 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
     auto tt = plan.stamp;
     auto allocator = exe.allocator;
     auto temp_allocator = exe.temp_allocator;
+    const bool on_worker = on_async_worker();
     #ifdef HAS_ACCELERATOR
+    // Isolate the async worker's device selection to this thread so multi-device
+    // switches (and entry-device restoration on exit/unwind) never mutate the
+    // process-global RuntimeDeviceState::{current_device, device_id} while the
+    // main thread constructs new tensors concurrently.
+    unique_ptr<ScopedThreadDeviceOverride> worker_device_scope;
+    if (on_worker)
+        worker_device_scope.reset(new ScopedThreadDeviceOverride(entry_device));
     uint64 touched_devices = 0;
     // Nothing this batch launches is ordered against work another thread left
     // on its own compute stream -- that stream is per-thread and the graph is
@@ -1532,7 +1555,6 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
     // copied only when V_ON(1), because check_op_async_error only prints the
     // generated source path when V_ON(1).
     string prepared_jit_key;
-    const bool on_worker = on_async_worker();
     // On the worker the loop runs without the graph lock; see
     // DeferredGraphWork. Declared in this order so that on the way out the
     // lock is back before the queue is applied.
@@ -2109,6 +2131,8 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
                 record_active_launch(compute_stream);
             } else
                 int_division_by_zero.store(0, std::memory_order_relaxed);
+            OptionalLaunchErrorScope launch_error_scope(
+                is_cuda, {execution_backend, execution_device});
             #if (defined(IS_CUDA) || defined(IS_ROCM)) && !defined(IS_COREX) && !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
             if (use_precompiled_in_plan) {
                 #ifdef IS_ROCM
@@ -2344,6 +2368,15 @@ void clear_outstanding_accelerator_devices(uint64 synced) {
         outstanding_accelerator_devices.fetch_and(~synced, std::memory_order_acq_rel);
     #else
     (void)synced;
+    #endif
+}
+
+void publish_outstanding_accelerator_devices(uint64 devices) noexcept {
+    #ifdef HAS_ACCELERATOR
+    if (devices)
+        outstanding_accelerator_devices.fetch_or(devices, std::memory_order_acq_rel);
+    #else
+    (void)devices;
     #endif
 }
 
@@ -3256,6 +3289,7 @@ bool try_run_single_cuda_op_fast(
             #endif
             const auto compute_stream = backend_stream({accel, execution_device}, BackendStreamKind::Compute);
             record_active_launch(compute_stream);
+            LaunchErrorScope launch_error_scope({accel, execution_device});
             if (mode == FastMode::Precompiled) {
 #if defined(IS_ROCM) && !defined(IS_COREX)
                 if (accel == BackendId::Rocm)
@@ -3362,13 +3396,11 @@ VarPtr try_eager_rocm_clone(Var* value) {
     out->device_id = value->device_id;
     out->set_stop_grad();
     CHECK(out->alloc(allocator));
-    uint64 touched = 0;
-    OutstandingDevicesPublishGuard publish{touched};
-    backend_compute_stream_acquire();
-    ComputeHandoffScope compute_handoff{touched};
-    touched = 1ull << device.index;
-    backend_copy_async(out->mem_ptr, device, value->mem_ptr, device, value->size,
-                       backend_stream(device, BackendStreamKind::Compute));
+    DirectLaunchScope launch_guard;
+    const auto stream = launch_guard.begin_compute(device, true);
+    LaunchErrorScope launch_error_scope(device, true, reinterpret_cast<uintptr_t>(stream.handle));
+    backend_copy_async(out->mem_ptr, device, value->mem_ptr, device, value->size, stream);
+    launch_guard.complete();
     out->finish_pending_liveness();
     return out;
 #else
@@ -3691,6 +3723,7 @@ bool try_eager_dispatch_cuda_other_op(Op* op) {
         #endif
         record_active_launch(
             backend_stream({execution_backend, execution_device}, BackendStreamKind::Compute));
+        LaunchErrorScope launch_error_scope({execution_backend, execution_device});
         kernel.native(op);
         finish_unfused(op, eager_outputs_bk);
     } catch (const std::exception& e) {
