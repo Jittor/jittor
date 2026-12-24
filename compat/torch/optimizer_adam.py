@@ -9,7 +9,7 @@ from contextlib import nullcontext
 import jittor as jt
 from types import GetSetDescriptorType
 from weakref import getweakrefcount
-from jittor.optim.algorithms.adam import adam_update
+from jittor.optim.algorithms.adam import adam_update, _cuda_adam_updates, _supports_cuda_adam
 from jittor.optim.base import _effective_device, _update_preserve_dtype
 from jittor._runtime import dispatch as _dispatch
 from .context import get_install_context
@@ -536,26 +536,17 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
         b0, b1 = pg.get("betas", self.betas)
         group_decoupled = bool(pg.get("decoupled_weight_decay", decoupled_weight_decay))
         param_steps = _api._torch_param_steps(pg)
-        # torch permits optimizers containing frozen or otherwise
-        # unused parameters. loss.backward() then leaves the group
-        # without gradients and step() must be a no-op, not KeyError.
+        # Frozen/unused parameters may have no grads; step() is a no-op.
         grads = pg.get("grads") or [None] * len(pg["params"])
-        # `use_acl` is an alias of `use_cuda` (see FLAG_ALIASES), so it is true
-        # on a CUDA build as well and cannot say which backend is actually in
-        # use. Asking the dispatcher does: `optim.adamw_fused` is registered
-        # for "acl" only, so it answers None everywhere else. Keying off the
-        # alias sent CUDA into the Ascend-only path, where the native
-        # `fused_adamw` operator aborts with "only available through a mapped
-        # backend" -- reachable from plain `torch.optim.AdamW(..., fused=True)`.
         fused_impl = None
-        # torch's AdamW is a multi-tensor kernel unless told otherwise: its
-        # default (fused=None, foreach=None) takes the foreach path on CUDA.
-        # So the fused list update is taken unless the caller turned both
-        # off, or asked for a variant it does not compute.
         fused = pg.get("fused", getattr(self, "fused", None))
-        want_fused = ((group_decoupled or weight_decay == 0) and fused is not False
-                      and (fused is True or pg.get("foreach") is not False)
-                      and not pg.get("amsgrad") and not pg.get("maximize"))
+        maximize = bool(pg.get("maximize"))
+        # Zero decay can use AdamW; coupled decay/maximize uses optim.adam_fused.
+        coupled = not group_decoupled and (weight_decay != 0 or maximize)
+        want_fused = (fused is not False and (fused is True or pg.get("foreach") is not False)
+                      and not pg.get("amsgrad") and (coupled or not maximize)
+                      and (not coupled or all(isinstance(x, (int, float))
+                                              for x in (lr, b0, b1, weight_decay, eps))))
         active = []
         metadata_batched = False
         unpatched_builtin_selection = False
@@ -572,8 +563,7 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
                         continue
                     active.append((p, m, v, g, int(param_steps[i])))
             if active:
-                # With zero decay Adam and AdamW have the same update. The
-                # CUDA provider also accepts Adam's live step/LR accounting.
+                # Zero-decay Adam matches AdamW; CUDA accepts live step/LR.
                 first_p = active[0][0]
                 pb0 = first_p.placement_backend
                 dev0 = first_p.device_id
@@ -587,7 +577,16 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
                             single_dev_fast = False
                             break
                 single_dev_aligned = False
-                if single_dev_fast:
+                if coupled:
+                    if single_dev_fast and _dispatch.dispatch_context(first_p).backend == "cuda":
+                        fused_impl = _dispatch.select_kernel("optim.adam_fused", active)
+                        reg = _dispatch._kernels.get(("optim.adam_fused", "cuda"))
+                        unpatched_builtin_selection = bool(
+                            fused_impl is _cuda_adam_updates and reg and len(reg) == 1
+                            and reg[0].implementation is fused_impl and reg[0].supports is _supports_cuda_adam
+                            and _dispatch.select_kernel is _dispatch._NATIVE_SELECT_OWNER
+                            and _dispatch.dispatch_context is _dispatch._NATIVE_DISPATCH_CONTEXT)
+                elif single_dev_fast:
                     single_dev_aligned = True
                     if group_decoupled or _dispatch.dispatch_context(first_p).backend in ("cuda", "rocm", "acl"):
                         fused_impl = _dispatch.select_kernel("optim.adamw_fused", active)
@@ -669,7 +668,7 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
                         stepped.append(i)
                         active.append((p, m, v, g, cur_step))
             lr_arg = lr
-            if (not step_capture.active() and not step_capture.tracing()
+            if (not coupled and not step_capture.active() and not step_capture.tracing()
                     and not isinstance(lr_arg, jt.Var)
                     and _eager_cuda_adamw_writers_intact(active)):
                 eager_adamw = None
@@ -683,7 +682,10 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
                                        float(weight_decay), float(eps)):
                             continue
             if step_capture.active():   # a replay advances these without step()
-                if not group_decoupled:
+                if coupled:
+                    step_capture.guard(lambda g=pg: bool(g.get("maximize")))
+                    step_capture.guard(lambda g=pg: bool(g.get("decoupled_weight_decay")))
+                elif not group_decoupled:
                     # A nonzero coupled Adam decay requires the ordinary
                     # update; a live scalar must not change algorithm kind.
                     step_capture.guard(lambda g=pg: g.get('weight_decay', self.weight_decay) == 0)
@@ -692,8 +694,8 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
                     lambda g=pg: (tuple(g.get("betas", self.betas)),
                                   g.get("weight_decay", self.weight_decay), g.get("eps", self.eps)),
                     self.__dict__.get("_amp_found_inf"), self)
-            updates = fused_impl(
-                active, lr_arg, b0, b1, weight_decay, eps)
+            updates = (fused_impl(active, lr_arg, b0, b1, weight_decay, eps, torch_math=True, maximize=maximize)
+                       if coupled else fused_impl(active, lr_arg, b0, b1, weight_decay, eps))
             with _optimizer_write_scope():
                 copied = _try_batch_update(active, updates)
                 for (p, m, v, _, _), (new_p, new_m, new_v) in zip(

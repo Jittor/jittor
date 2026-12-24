@@ -99,7 +99,7 @@ class TestOptimStructure(unittest.TestCase):
                 "nesterov=False, fused=None, torch_math=False, maximize=False)"
             ),
             "RMSprop": "(params, lr=0.01, eps=1e-08, alpha=0.99, weight_decay=0)",
-            "Adam": "(params, lr, eps=1e-08, betas=(0.9, 0.999), weight_decay=0)",
+            "Adam": "(params, lr, eps=1e-08, betas=(0.9, 0.999), weight_decay=0, fused=None)",
             "AdamW": "(params, lr, eps=1e-08, betas=(0.9, 0.999), weight_decay=0, fused=None)",
             "Adan": "(params, lr=0.001, betas=(0.98, 0.92, 0.99), eps=1e-08, weight_decay=0.0, max_grad_norm=0.0)",
         }
