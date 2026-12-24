@@ -24,7 +24,8 @@
 
 namespace jittor {
 
-EXTERN_LIB cudnnHandle_t cudnn_handle;
+// Legacy RNN and backend convolution helpers read this after binding.
+EXTERN_LIB thread_local cudnnHandle_t cudnn_handle;
 cudnnHandle_t cudnn_bind_stream();
 // @pyjt(cudnn_stream_bind_count)
 uint64 cudnn_stream_bind_count(int device);
