@@ -5,7 +5,10 @@
 // ***************************************************************
 // Native CUDA batched FP32 linear algebra (solve, inv, det, slogdet, cholesky, qr, svd):
 // single-launch shared-memory kernels + lazy dlopen cuSOLVER fallback (zero CuPy dependency).
+#include <atomic>
+#include <climits>
 #include <dlfcn.h>
+#include <vector>
 #include "common.cuh"
 
 namespace jittor {
@@ -937,7 +940,7 @@ struct CusolverApi {
                              float*, int, long long,
                              float*, int, int*, double*, int);
 
-    bool initialized = false;
+    std::atomic<bool> initialized{false};
     bool ok = false;
     CreateFn create = nullptr;
     SetStreamFn set_stream = nullptr;
@@ -957,9 +960,9 @@ struct CusolverApi {
     Handle handles[16] = {};
 
     bool ensure_loaded() {
-        if (initialized) return ok;
+        if (initialized.load(std::memory_order_acquire)) return ok;
         std::lock_guard<std::mutex> lk(fast_ops_detail::lib_path_mutex());
-        if (initialized) return ok;
+        if (initialized.load(std::memory_order_relaxed)) return ok;
         auto load_syms = [&](void* lib) {
             create     = reinterpret_cast<CreateFn>(dlsym(lib, "cusolverDnCreate"));
             set_stream = reinterpret_cast<SetStreamFn>(dlsym(lib, "cusolverDnSetStream"));
@@ -986,11 +989,11 @@ struct CusolverApi {
         ok = (create && set_stream && sgetrf_buf && sgetrf && sgetrs &&
               spotrf_buf && spotrf && sgeqrf_buf && sgeqrf && sorgqr_buf && sorgqr &&
               sgesvd_buf && sgesvd);
-        if (ok) initialized = true;
+        if (ok) initialized.store(true, std::memory_order_release);
         return ok;
     }
 
-    Handle get_handle(int dev_id) {
+    Handle get_handle(int dev_id, cudaStream_t stream) {
         if (dev_id < 0 || dev_id >= 16 || !ensure_loaded()) return nullptr;
         if (!handles[dev_id]) {
             std::lock_guard<std::mutex> lk(fast_ops_detail::lib_path_mutex());
@@ -1000,7 +1003,7 @@ struct CusolverApi {
                 handles[dev_id] = h;
             }
         }
-        if (set_stream(handles[dev_id], fast_ops_stream(dev_id)) != 0) return nullptr;
+        if (set_stream(handles[dev_id], stream) != 0) return nullptr;
         return handles[dev_id];
     }
 };
@@ -1024,6 +1027,50 @@ __global__ __launch_bounds__(256) void k_transpose_batched_2d_f32(
     }
 }
 
+// Sanitize LU pivot/diagonal entries on device only when `sgetrf` reported a
+// non-zero `devInfo`, so batched `sgetrs` never reads unvalidated pivots or
+// divides by zero while preserving the single host sync per batch.
+__global__ __launch_bounds__(256) void k_sanitize_lu_if_failed_f32(
+    float* __restrict__ d_lu, int* __restrict__ d_ipiv, const int* __restrict__ d_info, int N
+) {
+    if (*d_info == 0) return;
+    for (int i = threadIdx.x; i < N; i += blockDim.x) {
+        d_ipiv[i] = i + 1;
+        d_lu[static_cast<int64_t>(i) * N + i] = 1.0f;
+    }
+}
+
+static inline bool checked_mul_size(size_t a, size_t b, size_t& out) {
+    if (a != 0 && b > (SIZE_MAX / a)) return false;
+    out = a * b;
+    return true;
+}
+
+static inline bool checked_align256_size(size_t n, size_t& out) {
+    if (n > SIZE_MAX - 255u) return false;
+    out = (n + 255u) & ~size_t(255u);
+    return true;
+}
+
+static inline bool checked_add_size(size_t a, size_t b, size_t& out) {
+    if (a > SIZE_MAX - b) return false;
+    out = a + b;
+    return true;
+}
+
+static inline bool checked_buf_bytes(size_t elems, size_t elem_size, size_t& out) {
+    size_t raw = 0;
+    return checked_mul_size(elems, elem_size, raw) && checked_align256_size(raw, out);
+}
+
+static inline bool checked_sum_sizes(std::initializer_list<size_t> parts, size_t& total) {
+    total = 0;
+    for (size_t s : parts) {
+        if (!checked_add_size(total, s, total)) return false;
+    }
+    return true;
+}
+
 } // anonymous namespace
 
 int cuda_fast_solve_batched_f32(
@@ -1031,7 +1078,8 @@ int cuda_fast_solve_batched_f32(
     int64_t batch, int64_t N, int64_t K
 ) {
     if (batch <= 0 || N <= 0 || K <= 0 || dev_id < 0 || dev_id >= 16) return 0;
-    std::lock_guard<std::mutex> lk(fast_ops_detail::scratch_mutex());
+    if (batch > 2147483647LL || N > 2147483647LL || K > 2147483647LL) return 0;
+    std::lock_guard<std::mutex> lk(fast_ops_detail::scratch_mutex(dev_id));
     cudaStream_t stream = fast_ops_stream(dev_id);
     fast_ops_detail::ScratchStreamGuard sync_guard(dev_id, stream);
     auto& sc = fast_ops_detail::device_scratch(dev_id);
@@ -1040,47 +1088,80 @@ int cuda_fast_solve_batched_f32(
         size_t smem_bytes = static_cast<size_t>(N * (N + 1) + N * K) * sizeof(float);
         if (smem_bytes <= 48000) {
             *sc.h_count = 0x7fffffff;
-            checkCudaErrors(cudaMemcpyAsync(sc.d_count, sc.h_count, sizeof(int), cudaMemcpyHostToDevice, fast_ops_stream()));
-            k_solve_batched_lu_f32<<<static_cast<unsigned>(batch), 256, smem_bytes, fast_ops_stream()>>>(
+            checkCudaErrors(cudaMemcpyAsync(sc.d_count, sc.h_count, sizeof(int), cudaMemcpyHostToDevice, stream));
+            k_solve_batched_lu_f32<<<static_cast<unsigned>(batch), 256, smem_bytes, stream>>>(
                 A, B, X, static_cast<int>(N), static_cast<int>(K), sc.d_count);
             checkCudaErrors(cudaGetLastError());
-            checkCudaErrors(cudaMemcpyAsync(sc.h_count, sc.d_count, sizeof(int), cudaMemcpyDeviceToHost, fast_ops_stream()));
-            checkCudaErrors(cudaStreamSynchronize(fast_ops_stream()));
+            checkCudaErrors(cudaMemcpyAsync(sc.h_count, sc.d_count, sizeof(int), cudaMemcpyDeviceToHost, stream));
+            checkCudaErrors(cudaStreamSynchronize(stream));
             return (*sc.h_count == 0x7fffffff) ? 1 : (-1 - *sc.h_count);
         }
     }
-    if (N > 2147483647LL || K > 2147483647LL) return 0;
-    void* h = g_cusolver.get_handle(dev_id);
+    void* h = g_cusolver.get_handle(dev_id, stream);
     if (!h) return 0;
     int ni = static_cast<int>(N), ki = static_cast<int>(K);
     int lwork = 0;
     if (g_cusolver.sgetrf_buf(h, ni, ni, X, ni, &lwork) != 0) return 0;
-    size_t mat_bytes = align256(static_cast<size_t>(N) * N * sizeof(float));
-    size_t rhs_bytes = align256(static_cast<size_t>(N) * K * sizeof(float));
-    size_t work_bytes = align256(static_cast<size_t>(std::max(lwork, 1)) * sizeof(float));
-    size_t ipiv_bytes = align256(static_cast<size_t>(N) * sizeof(int));
-    uint8_t* base = static_cast<uint8_t*>(sc.ensure_buf(mat_bytes + rhs_bytes + work_bytes + ipiv_bytes));
+    size_t nn_sz = 0, nk_sz = 0, mat_bytes = 0, rhs_bytes = 0, work_bytes = 0, ipiv_bytes = 0, info_bytes = 0, total_bytes = 0;
+    if (!checked_mul_size(static_cast<size_t>(N), static_cast<size_t>(N), nn_sz)
+            || !checked_mul_size(static_cast<size_t>(N), static_cast<size_t>(K), nk_sz)
+            || !checked_buf_bytes(nn_sz, sizeof(float), mat_bytes)
+            || !checked_buf_bytes(nk_sz, sizeof(float), rhs_bytes)
+            || !checked_buf_bytes(static_cast<size_t>(std::max(lwork, 1)), sizeof(float), work_bytes)
+            || !checked_buf_bytes(static_cast<size_t>(N), sizeof(int), ipiv_bytes)
+            || !checked_buf_bytes(static_cast<size_t>(batch) * 2u, sizeof(int), info_bytes)
+            || !checked_sum_sizes({mat_bytes, rhs_bytes, work_bytes, ipiv_bytes, info_bytes}, total_bytes)) {
+        return 0;
+    }
+    uint8_t* base = static_cast<uint8_t*>(sc.ensure_buf(total_bytes));
     if (!base) return 0;
     float* d_lu = reinterpret_cast<float*>(base);
     float* d_bcm = reinterpret_cast<float*>(base + mat_bytes);
     float* d_work = reinterpret_cast<float*>(base + mat_bytes + rhs_bytes);
     int* d_ipiv = reinterpret_cast<int*>(base + mat_bytes + rhs_bytes + work_bytes);
+    int* d_info = reinterpret_cast<int*>(base + mat_bytes + rhs_bytes + work_bytes + ipiv_bytes);
     int64_t nn = N * N, nk = N * K;
+    int64_t factorized = 0;
+    int64_t solved = 0;
+    bool api_failed = false;
     for (int64_t b = 0; b < batch; ++b) {
-        checkCudaErrors(cudaMemcpyAsync(d_lu, A + b * nn, static_cast<size_t>(nn) * sizeof(float), cudaMemcpyDeviceToDevice, fast_ops_stream()));
-        if (g_cusolver.sgetrf(h, ni, ni, d_lu, ni, d_work, d_ipiv, sc.d_count) != 0) return 0;
-        checkCudaErrors(cudaMemcpyAsync(sc.h_count, sc.d_count, sizeof(int), cudaMemcpyDeviceToHost, fast_ops_stream()));
-        checkCudaErrors(cudaStreamSynchronize(fast_ops_stream()));
-        if (*sc.h_count != 0) return (*sc.h_count > 0) ? (-1 - static_cast<int>(b)) : 0;
+        checkCudaErrors(cudaMemcpyAsync(d_lu, A + b * nn, static_cast<size_t>(nn) * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+        if (g_cusolver.sgetrf(h, ni, ni, d_lu, ni, d_work, d_ipiv, d_info + 2 * b) != 0) {
+            api_failed = true;
+            break;
+        }
+        factorized = b + 1;
+        k_sanitize_lu_if_failed_f32<<<1, 256, 0, stream>>>(d_lu, d_ipiv, d_info + 2 * b, ni);
         if (K == 1) {
-            checkCudaErrors(cudaMemcpyAsync(X + b * nk, B + b * nk, static_cast<size_t>(nk) * sizeof(float), cudaMemcpyDeviceToDevice, fast_ops_stream()));
-            if (g_cusolver.sgetrs(h, 1 /*OP_T*/, ni, 1, d_lu, ni, d_ipiv, X + b * nk, ni, sc.d_count) != 0) return 0;
+            checkCudaErrors(cudaMemcpyAsync(X + b * nk, B + b * nk, static_cast<size_t>(nk) * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+            if (g_cusolver.sgetrs(h, 1 /*OP_T*/, ni, 1, d_lu, ni, d_ipiv, X + b * nk, ni, d_info + 2 * b + 1) != 0) {
+                api_failed = true;
+                break;
+            }
+            solved = b + 1;
         } else {
-            k_transpose_2d_f32<<<grid_blocks(nk), 256, 0, fast_ops_stream()>>>(B + b * nk, d_bcm, ni, ki);
-            if (g_cusolver.sgetrs(h, 1 /*OP_T*/, ni, ki, d_lu, ni, d_ipiv, d_bcm, ni, sc.d_count) != 0) return 0;
-            k_transpose_2d_f32<<<grid_blocks(nk), 256, 0, fast_ops_stream()>>>(d_bcm, X + b * nk, ki, ni);
+            k_transpose_2d_f32<<<grid_blocks(nk), 256, 0, stream>>>(B + b * nk, d_bcm, ni, ki);
+            if (g_cusolver.sgetrs(h, 1 /*OP_T*/, ni, ki, d_lu, ni, d_ipiv, d_bcm, ni, d_info + 2 * b + 1) != 0) {
+                api_failed = true;
+                break;
+            }
+            solved = b + 1;
+            k_transpose_2d_f32<<<grid_blocks(nk), 256, 0, stream>>>(d_bcm, X + b * nk, ki, ni);
         }
     }
+    if (factorized > 0) {
+        const size_t info_count = static_cast<size_t>(factorized) * 2u - (solved < factorized ? 1u : 0u);
+        std::vector<int> h_info(info_count, 0);
+        checkCudaErrors(cudaMemcpyAsync(
+            h_info.data(), d_info, info_count * sizeof(int), cudaMemcpyDeviceToHost, stream));
+        checkCudaErrors(cudaStreamSynchronize(stream));
+        for (int64_t b = 0; b < factorized; ++b) {
+            int getrf_info = h_info[static_cast<size_t>(2 * b)];
+            if (getrf_info != 0) return (getrf_info > 0) ? (-1 - static_cast<int>(b)) : 0;
+            if (b < solved && h_info[static_cast<size_t>(2 * b + 1)] != 0) return 0;
+        }
+    }
+    if (api_failed) return 0;
     checkCudaErrors(cudaGetLastError());
     return 1;
 }
@@ -1089,7 +1170,8 @@ int cuda_fast_inv_batched_f32(
     int dev_id, const float* A, float* out, int64_t batch, int64_t N
 ) {
     if (batch <= 0 || N <= 0 || dev_id < 0 || dev_id >= 16) return 0;
-    std::lock_guard<std::mutex> lk(fast_ops_detail::scratch_mutex());
+    if (batch > 2147483647LL || N > 2147483647LL) return 0;
+    std::lock_guard<std::mutex> lk(fast_ops_detail::scratch_mutex(dev_id));
     cudaStream_t stream = fast_ops_stream(dev_id);
     fast_ops_detail::ScratchStreamGuard sync_guard(dev_id, stream);
     auto& sc = fast_ops_detail::device_scratch(dev_id);
@@ -1098,40 +1180,69 @@ int cuda_fast_inv_batched_f32(
         size_t smem_bytes = static_cast<size_t>(N * (N + 1) + N * N) * sizeof(float);
         if (smem_bytes <= 48000) {
             *sc.h_count = 0x7fffffff;
-            checkCudaErrors(cudaMemcpyAsync(sc.d_count, sc.h_count, sizeof(int), cudaMemcpyHostToDevice, fast_ops_stream()));
-            k_inv_batched_lu_f32<<<static_cast<unsigned>(batch), 512, smem_bytes, fast_ops_stream()>>>(
+            checkCudaErrors(cudaMemcpyAsync(sc.d_count, sc.h_count, sizeof(int), cudaMemcpyHostToDevice, stream));
+            k_inv_batched_lu_f32<<<static_cast<unsigned>(batch), 512, smem_bytes, stream>>>(
                 A, out, static_cast<int>(N), sc.d_count);
             checkCudaErrors(cudaGetLastError());
-            checkCudaErrors(cudaMemcpyAsync(sc.h_count, sc.d_count, sizeof(int), cudaMemcpyDeviceToHost, fast_ops_stream()));
-            checkCudaErrors(cudaStreamSynchronize(fast_ops_stream()));
+            checkCudaErrors(cudaMemcpyAsync(sc.h_count, sc.d_count, sizeof(int), cudaMemcpyDeviceToHost, stream));
+            checkCudaErrors(cudaStreamSynchronize(stream));
             return (*sc.h_count == 0x7fffffff) ? 1 : (-1 - *sc.h_count);
         }
     }
-    if (N > 2147483647LL) return 0;
-    void* h = g_cusolver.get_handle(dev_id);
+    void* h = g_cusolver.get_handle(dev_id, stream);
     if (!h) return 0;
     int ni = static_cast<int>(N);
     int lwork = 0;
     if (g_cusolver.sgetrf_buf(h, ni, ni, out, ni, &lwork) != 0) return 0;
-    size_t mat_bytes = align256(static_cast<size_t>(N) * N * sizeof(float));
-    size_t work_bytes = align256(static_cast<size_t>(std::max(lwork, 1)) * sizeof(float));
-    size_t ipiv_bytes = align256(static_cast<size_t>(N) * sizeof(int));
-    uint8_t* base = static_cast<uint8_t*>(sc.ensure_buf(mat_bytes + work_bytes + ipiv_bytes));
+    size_t nn_sz = 0, mat_bytes = 0, work_bytes = 0, ipiv_bytes = 0, info_bytes = 0, total_bytes = 0;
+    if (!checked_mul_size(static_cast<size_t>(N), static_cast<size_t>(N), nn_sz)
+            || !checked_buf_bytes(nn_sz, sizeof(float), mat_bytes)
+            || !checked_buf_bytes(static_cast<size_t>(std::max(lwork, 1)), sizeof(float), work_bytes)
+            || !checked_buf_bytes(static_cast<size_t>(N), sizeof(int), ipiv_bytes)
+            || !checked_buf_bytes(static_cast<size_t>(batch) * 2u, sizeof(int), info_bytes)
+            || !checked_sum_sizes({mat_bytes, work_bytes, ipiv_bytes, info_bytes}, total_bytes)) {
+        return 0;
+    }
+    uint8_t* base = static_cast<uint8_t*>(sc.ensure_buf(total_bytes));
     if (!base) return 0;
     float* d_lu = reinterpret_cast<float*>(base);
     float* d_work = reinterpret_cast<float*>(base + mat_bytes);
     int* d_ipiv = reinterpret_cast<int*>(base + mat_bytes + work_bytes);
+    int* d_info = reinterpret_cast<int*>(base + mat_bytes + work_bytes + ipiv_bytes);
     int64_t nn = N * N;
+    int64_t factorized = 0;
+    int64_t solved = 0;
+    bool api_failed = false;
     for (int64_t b = 0; b < batch; ++b) {
-        checkCudaErrors(cudaMemcpyAsync(d_lu, A + b * nn, static_cast<size_t>(nn) * sizeof(float), cudaMemcpyDeviceToDevice, fast_ops_stream()));
-        if (g_cusolver.sgetrf(h, ni, ni, d_lu, ni, d_work, d_ipiv, sc.d_count) != 0) return 0;
-        checkCudaErrors(cudaMemcpyAsync(sc.h_count, sc.d_count, sizeof(int), cudaMemcpyDeviceToHost, fast_ops_stream()));
-        checkCudaErrors(cudaStreamSynchronize(fast_ops_stream()));
-        if (*sc.h_count != 0) return (*sc.h_count > 0) ? (-1 - static_cast<int>(b)) : 0;
+        checkCudaErrors(cudaMemcpyAsync(d_lu, A + b * nn, static_cast<size_t>(nn) * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+        if (g_cusolver.sgetrf(h, ni, ni, d_lu, ni, d_work, d_ipiv, d_info + 2 * b) != 0) {
+            api_failed = true;
+            break;
+        }
+        factorized = b + 1;
+        k_sanitize_lu_if_failed_f32<<<1, 256, 0, stream>>>(d_lu, d_ipiv, d_info + 2 * b, ni);
         float* ob = out + b * nn;
-        k_set_identity_f32<<<grid_blocks(nn), 256, 0, fast_ops_stream()>>>(ob, ni);
-        if (g_cusolver.sgetrs(h, 0 /*N*/, ni, ni, d_lu, ni, d_ipiv, ob, ni, sc.d_count) != 0) return 0;
+        k_set_identity_f32<<<grid_blocks(nn), 256, 0, stream>>>(ob, ni);
+        if (g_cusolver.sgetrs(h, 0 /*N*/, ni, ni, d_lu, ni, d_ipiv, ob, ni, d_info + 2 * b + 1) != 0) {
+            api_failed = true;
+            break;
+        }
+        solved = b + 1;
     }
+    if (factorized > 0) {
+        const size_t info_count = static_cast<size_t>(factorized) * 2u - (solved < factorized ? 1u : 0u);
+        std::vector<int> h_info(info_count, 0);
+        checkCudaErrors(cudaMemcpyAsync(
+            h_info.data(), d_info, info_count * sizeof(int), cudaMemcpyDeviceToHost, stream));
+        checkCudaErrors(cudaStreamSynchronize(stream));
+        for (int64_t b = 0; b < factorized; ++b) {
+            int getrf_info = h_info[static_cast<size_t>(2 * b)];
+            if (getrf_info != 0) return (getrf_info > 0) ? (-1 - static_cast<int>(b)) : 0;
+            if (b < solved && h_info[static_cast<size_t>(2 * b + 1)] != 0) return 0;
+        }
+    }
+    if (api_failed) return 0;
+    checkCudaErrors(cudaGetLastError());
     return 1;
 }
 
@@ -1140,39 +1251,44 @@ int cuda_fast_det_slogdet_batched_f32(
     int64_t batch, int64_t N
 ) {
     if (batch <= 0 || N <= 0 || dev_id < 0 || dev_id >= 16) return 0;
+    cudaStream_t stream = fast_ops_stream(dev_id);
     if (N <= 108 && batch <= 65535) {
         size_t smem_bytes = static_cast<size_t>(N * (N + 1)) * sizeof(float);
         if (smem_bytes <= 48000) {
-            k_det_slogdet_batched_lu_f32<<<static_cast<unsigned>(batch), 512, smem_bytes, fast_ops_stream()>>>(
+            k_det_slogdet_batched_lu_f32<<<static_cast<unsigned>(batch), 512, smem_bytes, stream>>>(
                 A, out_det, out_sign, out_logabs, static_cast<int>(N));
             checkCudaErrors(cudaGetLastError());
             return 1;
         }
     }
     if (N > 2147483647LL) return 0;
-    std::lock_guard<std::mutex> lk(fast_ops_detail::scratch_mutex());
-    cudaStream_t stream = fast_ops_stream(dev_id);
+    std::lock_guard<std::mutex> lk(fast_ops_detail::scratch_mutex(dev_id));
     fast_ops_detail::ScratchStreamGuard sync_guard(dev_id, stream);
     auto& sc = fast_ops_detail::device_scratch(dev_id);
     if (!sc.ensure_counts()) return 0;
-    void* h = g_cusolver.get_handle(dev_id);
+    void* h = g_cusolver.get_handle(dev_id, stream);
     if (!h) return 0;
     int ni = static_cast<int>(N);
     int lwork = 0;
     if (g_cusolver.sgetrf_buf(h, ni, ni, const_cast<float*>(A), ni, &lwork) != 0) return 0;
-    size_t mat_bytes = align256(static_cast<size_t>(N) * N * sizeof(float));
-    size_t work_bytes = align256(static_cast<size_t>(std::max(lwork, 1)) * sizeof(float));
-    size_t ipiv_bytes = align256(static_cast<size_t>(N) * sizeof(int));
-    uint8_t* base = static_cast<uint8_t*>(sc.ensure_buf(mat_bytes + work_bytes + ipiv_bytes));
+    size_t nn_sz = 0, mat_bytes = 0, work_bytes = 0, ipiv_bytes = 0, total_bytes = 0;
+    if (!checked_mul_size(static_cast<size_t>(N), static_cast<size_t>(N), nn_sz)
+            || !checked_buf_bytes(nn_sz, sizeof(float), mat_bytes)
+            || !checked_buf_bytes(static_cast<size_t>(std::max(lwork, 1)), sizeof(float), work_bytes)
+            || !checked_buf_bytes(static_cast<size_t>(N), sizeof(int), ipiv_bytes)
+            || !checked_sum_sizes({mat_bytes, work_bytes, ipiv_bytes}, total_bytes)) {
+        return 0;
+    }
+    uint8_t* base = static_cast<uint8_t*>(sc.ensure_buf(total_bytes));
     if (!base) return 0;
     float* d_lu = reinterpret_cast<float*>(base);
     float* d_work = reinterpret_cast<float*>(base + mat_bytes);
     int* d_ipiv = reinterpret_cast<int*>(base + mat_bytes + work_bytes);
     int64_t nn = N * N;
     for (int64_t b = 0; b < batch; ++b) {
-        checkCudaErrors(cudaMemcpyAsync(d_lu, A + b * nn, static_cast<size_t>(nn) * sizeof(float), cudaMemcpyDeviceToDevice, fast_ops_stream()));
+        checkCudaErrors(cudaMemcpyAsync(d_lu, A + b * nn, static_cast<size_t>(nn) * sizeof(float), cudaMemcpyDeviceToDevice, stream));
         if (g_cusolver.sgetrf(h, ni, ni, d_lu, ni, d_work, d_ipiv, sc.d_count) != 0) return 0;
-        k_lu_piv_to_det_slogdet_f32<<<1, 256, 0, fast_ops_stream()>>>(
+        k_lu_piv_to_det_slogdet_f32<<<1, 256, 0, stream>>>(
             d_lu, d_ipiv, sc.d_count, ni,
             out_det ? (out_det + b) : nullptr,
             out_sign ? (out_sign + b) : nullptr,
@@ -1186,7 +1302,8 @@ int cuda_fast_cholesky_batched_f32(
     int dev_id, const float* A, float* out, int64_t batch, int64_t N
 ) {
     if (batch <= 0 || N <= 0 || dev_id < 0 || dev_id >= 16) return 0;
-    std::lock_guard<std::mutex> lk(fast_ops_detail::scratch_mutex());
+    if (batch > 2147483647LL || N > 2147483647LL) return 0;
+    std::lock_guard<std::mutex> lk(fast_ops_detail::scratch_mutex(dev_id));
     cudaStream_t stream = fast_ops_stream(dev_id);
     fast_ops_detail::ScratchStreamGuard sync_guard(dev_id, stream);
     auto& sc = fast_ops_detail::device_scratch(dev_id);
@@ -1195,35 +1312,55 @@ int cuda_fast_cholesky_batched_f32(
         size_t smem_bytes = static_cast<size_t>(N * (N + 1)) * sizeof(float);
         if (smem_bytes <= 48000) {
             *sc.h_count = 0x7fffffff;
-            checkCudaErrors(cudaMemcpyAsync(sc.d_count, sc.h_count, sizeof(int), cudaMemcpyHostToDevice, fast_ops_stream()));
-            k_cholesky_batched_f32<<<static_cast<unsigned>(batch), 256, smem_bytes, fast_ops_stream()>>>(
+            checkCudaErrors(cudaMemcpyAsync(sc.d_count, sc.h_count, sizeof(int), cudaMemcpyHostToDevice, stream));
+            k_cholesky_batched_f32<<<static_cast<unsigned>(batch), 256, smem_bytes, stream>>>(
                 A, out, static_cast<int>(N), sc.d_count);
             checkCudaErrors(cudaGetLastError());
-            checkCudaErrors(cudaMemcpyAsync(sc.h_count, sc.d_count, sizeof(int), cudaMemcpyDeviceToHost, fast_ops_stream()));
-            checkCudaErrors(cudaStreamSynchronize(fast_ops_stream()));
+            checkCudaErrors(cudaMemcpyAsync(sc.h_count, sc.d_count, sizeof(int), cudaMemcpyDeviceToHost, stream));
+            checkCudaErrors(cudaStreamSynchronize(stream));
             return (*sc.h_count == 0x7fffffff) ? 1 : (-1 - *sc.h_count);
         }
     }
-    if (N > 2147483647LL) return 0;
-    void* h = g_cusolver.get_handle(dev_id);
+    void* h = g_cusolver.get_handle(dev_id, stream);
     if (!h) return 0;
     int ni = static_cast<int>(N);
     int lwork = 0;
     // Row-major lower-triangular L == col-major upper-triangular U = L^T (CUBLAS_FILL_MODE_UPPER = 1)
     if (g_cusolver.spotrf_buf(h, 1 /*UPPER*/, ni, out, ni, &lwork) != 0) return 0;
-    size_t work_bytes = align256(static_cast<size_t>(std::max(lwork, 1)) * sizeof(float));
-    float* d_work = static_cast<float*>(sc.ensure_buf(work_bytes));
-    if (!d_work) return 0;
+    size_t work_bytes = 0, info_bytes = 0, total_bytes = 0;
+    if (!checked_buf_bytes(static_cast<size_t>(std::max(lwork, 1)), sizeof(float), work_bytes)
+            || !checked_buf_bytes(static_cast<size_t>(batch), sizeof(int), info_bytes)
+            || !checked_sum_sizes({work_bytes, info_bytes}, total_bytes)) {
+        return 0;
+    }
+    uint8_t* base = static_cast<uint8_t*>(sc.ensure_buf(total_bytes));
+    if (!base) return 0;
+    float* d_work = reinterpret_cast<float*>(base);
+    int* d_info = reinterpret_cast<int*>(base + work_bytes);
     int64_t nn = N * N;
+    int64_t factorized = 0;
+    bool api_failed = false;
     for (int64_t b = 0; b < batch; ++b) {
         float* ob = out + b * nn;
-        checkCudaErrors(cudaMemcpyAsync(ob, A + b * nn, static_cast<size_t>(nn) * sizeof(float), cudaMemcpyDeviceToDevice, fast_ops_stream()));
-        if (g_cusolver.spotrf(h, 1 /*UPPER*/, ni, ob, ni, d_work, lwork, sc.d_count) != 0) return 0;
-        checkCudaErrors(cudaMemcpyAsync(sc.h_count, sc.d_count, sizeof(int), cudaMemcpyDeviceToHost, fast_ops_stream()));
-        checkCudaErrors(cudaStreamSynchronize(fast_ops_stream()));
-        if (*sc.h_count != 0) return (*sc.h_count > 0) ? (-1 - static_cast<int>(b)) : 0;
-        k_tril_zero_upper_f32<<<grid_blocks(nn), 256, 0, fast_ops_stream()>>>(ob, ni);
+        checkCudaErrors(cudaMemcpyAsync(ob, A + b * nn, static_cast<size_t>(nn) * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+        if (g_cusolver.spotrf(h, 1 /*UPPER*/, ni, ob, ni, d_work, lwork, d_info + b) != 0) {
+            api_failed = true;
+            break;
+        }
+        factorized = b + 1;
+        k_tril_zero_upper_f32<<<grid_blocks(nn), 256, 0, stream>>>(ob, ni);
     }
+    if (factorized > 0) {
+        std::vector<int> h_info(static_cast<size_t>(factorized), 0);
+        checkCudaErrors(cudaMemcpyAsync(
+            h_info.data(), d_info, h_info.size() * sizeof(int), cudaMemcpyDeviceToHost, stream));
+        checkCudaErrors(cudaStreamSynchronize(stream));
+        for (int64_t b = 0; b < factorized; ++b) {
+            int info = h_info[static_cast<size_t>(b)];
+            if (info != 0) return (info > 0) ? (-1 - static_cast<int>(b)) : 0;
+        }
+    }
+    if (api_failed) return 0;
     checkCudaErrors(cudaGetLastError());
     return 1;
 }
@@ -1233,6 +1370,7 @@ int cuda_fast_qr_batched_f32(
     int64_t batch, int64_t M, int64_t N, int mode_id
 ) {
     if (batch <= 0 || M <= 0 || N <= 0 || mode_id < 0 || mode_id > 2 || dev_id < 0 || dev_id >= 16) return 0;
+    cudaStream_t stream = fast_ops_stream(dev_id);
     int64_t K = (M < N) ? M : N;
     int64_t q_cols = (mode_id == 1) ? M : K;
     int64_t r_rows = (mode_id == 1) ? M : K;
@@ -1240,19 +1378,18 @@ int cuda_fast_qr_batched_f32(
         size_t smem_floats = static_cast<size_t>(M * (N + 1) + K + (mode_id == 2 ? 0 : M * (q_cols + 1)));
         size_t smem_bytes = smem_floats * sizeof(float);
         if (smem_bytes <= 48000) {
-            k_qr_batched_f32<<<static_cast<unsigned>(batch), 256, smem_bytes, fast_ops_stream()>>>(
+            k_qr_batched_f32<<<static_cast<unsigned>(batch), 256, smem_bytes, stream>>>(
                 A, Q, R, static_cast<int>(M), static_cast<int>(N), mode_id);
             checkCudaErrors(cudaGetLastError());
             return 1;
         }
     }
     if (M > 2147483647LL || N > 2147483647LL) return 0;
-    std::lock_guard<std::mutex> lk(fast_ops_detail::scratch_mutex());
-    cudaStream_t stream = fast_ops_stream(dev_id);
+    std::lock_guard<std::mutex> lk(fast_ops_detail::scratch_mutex(dev_id));
     fast_ops_detail::ScratchStreamGuard sync_guard(dev_id, stream);
     auto& sc = fast_ops_detail::device_scratch(dev_id);
     if (!sc.ensure_counts()) return 0;
-    void* h = g_cusolver.get_handle(dev_id);
+    void* h = g_cusolver.get_handle(dev_id, stream);
     if (!h) return 0;
     int mi = static_cast<int>(M), ni = static_cast<int>(N), ki = static_cast<int>(K), qci = static_cast<int>(q_cols);
     int lwork_geqrf = 0, lwork_orgqr = 0;
@@ -1262,23 +1399,28 @@ int cuda_fast_qr_batched_f32(
     }
     int lwork = std::max(std::max(lwork_geqrf, lwork_orgqr), 1);
     int64_t q_cols_buf = std::max<int64_t>(N, q_cols);
-    size_t acm_bytes = align256(static_cast<size_t>(M) * q_cols_buf * sizeof(float));
-    size_t tau_bytes = align256(static_cast<size_t>(K) * sizeof(float));
-    size_t work_bytes = align256(static_cast<size_t>(lwork) * sizeof(float));
-    uint8_t* base = static_cast<uint8_t*>(sc.ensure_buf(acm_bytes + tau_bytes + work_bytes));
+    size_t acm_elems = 0, acm_bytes = 0, tau_bytes = 0, work_bytes = 0, total_bytes = 0;
+    if (!checked_mul_size(static_cast<size_t>(M), static_cast<size_t>(q_cols_buf), acm_elems)
+            || !checked_buf_bytes(acm_elems, sizeof(float), acm_bytes)
+            || !checked_buf_bytes(static_cast<size_t>(K), sizeof(float), tau_bytes)
+            || !checked_buf_bytes(static_cast<size_t>(lwork), sizeof(float), work_bytes)
+            || !checked_sum_sizes({acm_bytes, tau_bytes, work_bytes}, total_bytes)) {
+        return 0;
+    }
+    uint8_t* base = static_cast<uint8_t*>(sc.ensure_buf(total_bytes));
     if (!base) return 0;
     float* d_acm = reinterpret_cast<float*>(base);
     float* d_tau = reinterpret_cast<float*>(base + acm_bytes);
     float* d_work = reinterpret_cast<float*>(base + acm_bytes + tau_bytes);
     for (int64_t b = 0; b < batch; ++b) {
-        k_transpose_2d_f32<<<grid_blocks(M * N), 256, 0, fast_ops_stream()>>>(A + b * M * N, d_acm, mi, ni);
+        k_transpose_2d_f32<<<grid_blocks(M * N), 256, 0, stream>>>(A + b * M * N, d_acm, mi, ni);
         if (g_cusolver.sgeqrf(h, mi, ni, d_acm, mi, d_tau, d_work, lwork, sc.d_count) != 0) return 0;
-        k_extract_upper_r_colmajor_f32<<<grid_blocks(r_rows * N), 256, 0, fast_ops_stream()>>>(
+        k_extract_upper_r_colmajor_f32<<<grid_blocks(r_rows * N), 256, 0, stream>>>(
             d_acm, R + b * r_rows * N, mi, ni, static_cast<int>(r_rows));
         if (mode_id != 2) {
             if (g_cusolver.sorgqr(h, mi, qci, ki, d_acm, mi, d_tau, d_work, lwork, sc.d_count) != 0) return 0;
             // d_acm is col-major [M, q_cols] == row-major [q_cols, M]; transpose to row-major [M, q_cols]
-            k_transpose_2d_f32<<<grid_blocks(M * q_cols), 256, 0, fast_ops_stream()>>>(
+            k_transpose_2d_f32<<<grid_blocks(M * q_cols), 256, 0, stream>>>(
                 d_acm, Q + b * M * q_cols, qci, mi);
         }
     }
@@ -1291,21 +1433,25 @@ int cuda_fast_svd_batched_f32(
     int64_t batch, int64_t M, int64_t N
 ) {
     if (batch <= 0 || M <= 0 || N <= 0 || dev_id < 0 || dev_id >= 16) return 0;
-    std::lock_guard<std::mutex> lk(fast_ops_detail::scratch_mutex());
+    if (batch > 2147483647LL || M > 2147483647LL || N > 2147483647LL) return 0;
+    if (M > INT64_MAX / N) return 0;
+    const int64_t mat_elems = M * N;
+    if (batch > INT64_MAX / mat_elems) return 0;
+    const int64_t total_elems = batch * mat_elems;
+
+    std::lock_guard<std::mutex> lk(fast_ops_detail::scratch_mutex(dev_id));
     cudaStream_t stream = fast_ops_stream(dev_id);
     fast_ops_detail::ScratchStreamGuard sync_guard(dev_id, stream);
     auto& sc = fast_ops_detail::device_scratch(dev_id);
     if (!sc.ensure_counts()) return 0;
     {
         *sc.h_count = 0x7fffffff;
-        checkCudaErrors(cudaMemcpyAsync(sc.d_count, sc.h_count, sizeof(int), cudaMemcpyHostToDevice, fast_ops_stream()));
-        const int64_t mat_elems = M * N;
-        const int64_t total_elems = batch * mat_elems;
-        k_check_nonfinite_batched_f32<<<grid_blocks(total_elems), 256, 0, fast_ops_stream()>>>(
+        checkCudaErrors(cudaMemcpyAsync(sc.d_count, sc.h_count, sizeof(int), cudaMemcpyHostToDevice, stream));
+        k_check_nonfinite_batched_f32<<<grid_blocks(total_elems), 256, 0, stream>>>(
             A, mat_elems, total_elems, sc.d_count);
         checkCudaErrors(cudaGetLastError());
-        checkCudaErrors(cudaMemcpyAsync(sc.h_count, sc.d_count, sizeof(int), cudaMemcpyDeviceToHost, fast_ops_stream()));
-        checkCudaErrors(cudaStreamSynchronize(fast_ops_stream()));
+        checkCudaErrors(cudaMemcpyAsync(sc.h_count, sc.d_count, sizeof(int), cudaMemcpyDeviceToHost, stream));
+        checkCudaErrors(cudaStreamSynchronize(stream));
         if (*sc.h_count != 0x7fffffff) return -1 - (*sc.h_count);
     }
     // On consumer Ada/Ampere GPUs FP64 throughput is 1/64 of FP32, so the
@@ -1317,17 +1463,16 @@ int cuda_fast_svd_batched_f32(
         size_t smem_bytes = static_cast<size_t>(N * (M + 1) + N * (N + 1) + N) * sizeof(float)
                           + static_cast<size_t>(N) * sizeof(int);
         if (smem_bytes <= 48000) {
-            checkCudaErrors(cudaMemsetAsync(sc.d_count, 0, sizeof(int), fast_ops_stream()));
-            k_svd_jacobi_batched_f32<<<static_cast<unsigned>(batch), 1024, smem_bytes, fast_ops_stream()>>>(
+            checkCudaErrors(cudaMemsetAsync(sc.d_count, 0, sizeof(int), stream));
+            k_svd_jacobi_batched_f32<<<static_cast<unsigned>(batch), 1024, smem_bytes, stream>>>(
                 A, U, S, Vh, static_cast<int>(M), static_cast<int>(N), sc.d_count);
             checkCudaErrors(cudaGetLastError());
-            checkCudaErrors(cudaMemcpyAsync(sc.h_count, sc.d_count, sizeof(int), cudaMemcpyDeviceToHost, fast_ops_stream()));
-            checkCudaErrors(cudaStreamSynchronize(fast_ops_stream()));
+            checkCudaErrors(cudaMemcpyAsync(sc.h_count, sc.d_count, sizeof(int), cudaMemcpyDeviceToHost, stream));
+            checkCudaErrors(cudaStreamSynchronize(stream));
             if (*sc.h_count == 0) return 1;
         }
     }
-    if (M > 2147483647LL || N > 2147483647LL) return 0;
-    void* h = g_cusolver.get_handle(dev_id);
+    void* h = g_cusolver.get_handle(dev_id, stream);
     if (!h) return 0;
     int64_t K = (M < N) ? M : N;
     int mi = static_cast<int>(M), ni = static_cast<int>(N), ki = static_cast<int>(K);
@@ -1388,7 +1533,7 @@ int cuda_fast_svd_batched_f32(
                         d_out_u_cs = Vh + b0 * K * N;
                         d_out_v_cs = d_tcm;
                     } else {
-                        k_transpose_batched_2d_f32<<<grid_blocks(static_cast<int64_t>(cb) * M * N), 256, 0, fast_ops_stream()>>>(
+                        k_transpose_batched_2d_f32<<<grid_blocks(static_cast<int64_t>(cb) * M * N), 256, 0, stream>>>(
                             A + b0 * M * N, d_acm, cb, mi, ni);
                         d_in_a = d_acm;
                         d_out_u_cs = d_tcm;
@@ -1408,8 +1553,8 @@ int cuda_fast_svd_batched_f32(
                     }
                     checkCudaErrors(cudaMemcpyAsync(
                         h_info, d_info, static_cast<size_t>(cb) * sizeof(int),
-                        cudaMemcpyDeviceToHost, fast_ops_stream()));
-                    checkCudaErrors(cudaStreamSynchronize(fast_ops_stream()));
+                        cudaMemcpyDeviceToHost, stream));
+                    checkCudaErrors(cudaStreamSynchronize(stream));
                     for (int i = 0; i < cb; ++i) {
                         if (h_info[i] != 0) {
                             all_ok = false;
@@ -1418,7 +1563,7 @@ int cuda_fast_svd_batched_f32(
                     }
                     if (!all_ok) break;
                     // d_tcm holds col-major [M, K] == row-major [K, M]; transpose -> row-major U[M, K].
-                    k_transpose_batched_2d_f32<<<grid_blocks(static_cast<int64_t>(cb) * M * K), 256, 0, fast_ops_stream()>>>(
+                    k_transpose_batched_2d_f32<<<grid_blocks(static_cast<int64_t>(cb) * M * K), 256, 0, stream>>>(
                         d_tcm, U + b0 * M * K, cb, ki, mi);
                 }
                 if (all_ok) {
@@ -1432,54 +1577,95 @@ int cuda_fast_svd_batched_f32(
         int lwork = 0;
         if (g_cusolver.sgesvd_buf(h, mi, ni, &lwork) != 0) return 0;
         lwork = std::max(lwork, 1);
-        size_t acm_b  = align256(static_cast<size_t>(M) * N * sizeof(float));
-        size_t ucm_b  = align256(static_cast<size_t>(M) * K * sizeof(float));
-        size_t vtcm_b = align256(static_cast<size_t>(K) * N * sizeof(float));
-        size_t work_b = align256(static_cast<size_t>(lwork) * sizeof(float));
-        size_t rwork_b = align256(static_cast<size_t>(std::max<int64_t>(K, 1)) * sizeof(float));
-        uint8_t* base = static_cast<uint8_t*>(sc.ensure_buf(acm_b + ucm_b + vtcm_b + work_b + rwork_b));
+        size_t mn_sz = 0, mk_sz = 0, kn_sz = 0;
+        size_t acm_b = 0, ucm_b = 0, vtcm_b = 0, work_b = 0, rwork_b = 0, info_b = 0, total_b = 0;
+        if (!checked_mul_size(static_cast<size_t>(M), static_cast<size_t>(N), mn_sz)
+                || !checked_mul_size(static_cast<size_t>(M), static_cast<size_t>(K), mk_sz)
+                || !checked_mul_size(static_cast<size_t>(K), static_cast<size_t>(N), kn_sz)
+                || !checked_buf_bytes(mn_sz, sizeof(float), acm_b)
+                || !checked_buf_bytes(mk_sz, sizeof(float), ucm_b)
+                || !checked_buf_bytes(kn_sz, sizeof(float), vtcm_b)
+                || !checked_buf_bytes(static_cast<size_t>(lwork), sizeof(float), work_b)
+                || !checked_buf_bytes(static_cast<size_t>(std::max<int64_t>(K, 1)), sizeof(float), rwork_b)
+                || !checked_buf_bytes(static_cast<size_t>(batch), sizeof(int), info_b)
+                || !checked_sum_sizes({acm_b, ucm_b, vtcm_b, work_b, rwork_b, info_b}, total_b)) {
+            return 0;
+        }
+        uint8_t* base = static_cast<uint8_t*>(sc.ensure_buf(total_b));
         if (!base) return 0;
         float* d_acm  = reinterpret_cast<float*>(base);
         float* d_ucm  = reinterpret_cast<float*>(base + acm_b);
         float* d_vtcm = reinterpret_cast<float*>(base + acm_b + ucm_b);
         float* d_work = reinterpret_cast<float*>(base + acm_b + ucm_b + vtcm_b);
         float* d_rwork = reinterpret_cast<float*>(base + acm_b + ucm_b + vtcm_b + work_b);
+        int* d_info = reinterpret_cast<int*>(base + acm_b + ucm_b + vtcm_b + work_b + rwork_b);
+        int64_t factorized = 0;
+        bool api_failed = false;
         for (int64_t b = 0; b < batch; ++b) {
-            k_transpose_2d_f32<<<grid_blocks(M * N), 256, 0, fast_ops_stream()>>>(A + b * M * N, d_acm, mi, ni);
-            if (g_cusolver.sgesvd(h, 'S', 'S', mi, ni, d_acm, mi, S + b * K, d_ucm, mi, d_vtcm, ki, d_work, lwork, d_rwork, sc.d_count) != 0)
-                return 0;
-            checkCudaErrors(cudaMemcpyAsync(sc.h_count, sc.d_count, sizeof(int), cudaMemcpyDeviceToHost, fast_ops_stream()));
-            checkCudaErrors(cudaStreamSynchronize(fast_ops_stream()));
-            if (*sc.h_count < 0) return 0;
-            if (*sc.h_count > 0) return static_cast<int>(-1 - b);
+            k_transpose_2d_f32<<<grid_blocks(M * N), 256, 0, stream>>>(A + b * M * N, d_acm, mi, ni);
+            if (g_cusolver.sgesvd(h, 'S', 'S', mi, ni, d_acm, mi, S + b * K, d_ucm, mi, d_vtcm, ki, d_work, lwork, d_rwork, d_info + b) != 0) {
+                api_failed = true;
+                break;
+            }
+            factorized = b + 1;
             // d_ucm is col-major [M, K] == row-major [K, M]; transpose -> row-major U[M, K]
-            k_transpose_2d_f32<<<grid_blocks(M * K), 256, 0, fast_ops_stream()>>>(d_ucm, U + b * M * K, ki, mi);
+            k_transpose_2d_f32<<<grid_blocks(M * K), 256, 0, stream>>>(d_ucm, U + b * M * K, ki, mi);
             // d_vtcm is col-major [K, N] == row-major [N, K]; transpose -> row-major Vh[K, N]
-            k_transpose_2d_f32<<<grid_blocks(K * N), 256, 0, fast_ops_stream()>>>(d_vtcm, Vh + b * K * N, ni, ki);
+            k_transpose_2d_f32<<<grid_blocks(K * N), 256, 0, stream>>>(d_vtcm, Vh + b * K * N, ni, ki);
         }
+        if (factorized > 0) {
+            std::vector<int> h_info(static_cast<size_t>(factorized), 0);
+            checkCudaErrors(cudaMemcpyAsync(
+                h_info.data(), d_info, h_info.size() * sizeof(int), cudaMemcpyDeviceToHost, stream));
+            checkCudaErrors(cudaStreamSynchronize(stream));
+            for (int64_t b = 0; b < factorized; ++b) {
+                if (h_info[static_cast<size_t>(b)] < 0) return 0;
+                if (h_info[static_cast<size_t>(b)] > 0) return static_cast<int>(-1 - b);
+            }
+        }
+        if (api_failed) return 0;
     } else {
         // M < N: row-major A[M, N] IS col-major A^T[N, M] (rows=N > cols=M)!
         // gesvd(A^T) -> U_cs[N, M] col-major (== Vh[M, N] row-major), VT_cs[M, M] col-major (== U[M, M] row-major)!
         int lwork = 0;
         if (g_cusolver.sgesvd_buf(h, ni, mi, &lwork) != 0) return 0;
         lwork = std::max(lwork, 1);
-        size_t acm_b = align256(static_cast<size_t>(M) * N * sizeof(float));
-        size_t work_b = align256(static_cast<size_t>(lwork) * sizeof(float));
-        size_t rwork_b = align256(static_cast<size_t>(std::max<int64_t>(K, 1)) * sizeof(float));
-        uint8_t* base = static_cast<uint8_t*>(sc.ensure_buf(acm_b + work_b + rwork_b));
+        size_t mn_sz = 0, acm_b = 0, work_b = 0, rwork_b = 0, info_b = 0, total_b = 0;
+        if (!checked_mul_size(static_cast<size_t>(M), static_cast<size_t>(N), mn_sz)
+                || !checked_buf_bytes(mn_sz, sizeof(float), acm_b)
+                || !checked_buf_bytes(static_cast<size_t>(lwork), sizeof(float), work_b)
+                || !checked_buf_bytes(static_cast<size_t>(std::max<int64_t>(K, 1)), sizeof(float), rwork_b)
+                || !checked_buf_bytes(static_cast<size_t>(batch), sizeof(int), info_b)
+                || !checked_sum_sizes({acm_b, work_b, rwork_b, info_b}, total_b)) {
+            return 0;
+        }
+        uint8_t* base = static_cast<uint8_t*>(sc.ensure_buf(total_b));
         if (!base) return 0;
         float* d_at = reinterpret_cast<float*>(base);
         float* d_work = reinterpret_cast<float*>(base + acm_b);
         float* d_rwork = reinterpret_cast<float*>(base + acm_b + work_b);
+        int* d_info = reinterpret_cast<int*>(base + acm_b + work_b + rwork_b);
+        int64_t factorized = 0;
+        bool api_failed = false;
         for (int64_t b = 0; b < batch; ++b) {
-            checkCudaErrors(cudaMemcpyAsync(d_at, A + b * M * N, static_cast<size_t>(M * N) * sizeof(float), cudaMemcpyDeviceToDevice, fast_ops_stream()));
-            if (g_cusolver.sgesvd(h, 'S', 'S', ni, mi, d_at, ni, S + b * K, Vh + b * K * N, ni, U + b * M * K, ki, d_work, lwork, d_rwork, sc.d_count) != 0)
-                return 0;
-            checkCudaErrors(cudaMemcpyAsync(sc.h_count, sc.d_count, sizeof(int), cudaMemcpyDeviceToHost, fast_ops_stream()));
-            checkCudaErrors(cudaStreamSynchronize(fast_ops_stream()));
-            if (*sc.h_count < 0) return 0;
-            if (*sc.h_count > 0) return static_cast<int>(-1 - b);
+            checkCudaErrors(cudaMemcpyAsync(d_at, A + b * M * N, static_cast<size_t>(M * N) * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+            if (g_cusolver.sgesvd(h, 'S', 'S', ni, mi, d_at, ni, S + b * K, Vh + b * K * N, ni, U + b * M * K, ki, d_work, lwork, d_rwork, d_info + b) != 0) {
+                api_failed = true;
+                break;
+            }
+            factorized = b + 1;
         }
+        if (factorized > 0) {
+            std::vector<int> h_info(static_cast<size_t>(factorized), 0);
+            checkCudaErrors(cudaMemcpyAsync(
+                h_info.data(), d_info, h_info.size() * sizeof(int), cudaMemcpyDeviceToHost, stream));
+            checkCudaErrors(cudaStreamSynchronize(stream));
+            for (int64_t b = 0; b < factorized; ++b) {
+                if (h_info[static_cast<size_t>(b)] < 0) return 0;
+                if (h_info[static_cast<size_t>(b)] > 0) return static_cast<int>(-1 - b);
+            }
+        }
+        if (api_failed) return 0;
     }
     checkCudaErrors(cudaGetLastError());
     return 1;
