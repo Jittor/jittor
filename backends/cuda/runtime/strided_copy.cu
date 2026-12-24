@@ -2,6 +2,7 @@
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <cstdint>
+#include <type_traits>
 #include "core/common.h"
 #include "helper_cuda.h"
 
@@ -31,6 +32,65 @@ __global__ void copy_words(Word<Bytes>* dst, const Word<Bytes>* src, Layout layo
     for (int64 i = int64(blockIdx.x) * blockDim.x + threadIdx.x;
             i < layout.count; i += int64(blockDim.x) * gridDim.x)
         dst[storage_offset(i, layout)] = src[i];
+}
+
+constexpr int kTile = 32;
+constexpr int kBlockRows = 8;
+
+template<class T>
+__global__ void copy_transpose(T* dst, const T* src, int64 rows, int64 cols,
+                               int64 pitch, int64 batches, int64 batch_stride) {
+    // One bank per lane for sub-word elements too. Padding separates the
+    // banks when reading down a column. All conversions are unsigned.
+    using Cell = typename std::conditional<(sizeof(T) < 4), uint32_t, T>::type;
+    __shared__ Cell tile[kTile][kTile + 1];
+    const int x = threadIdx.x, y = threadIdx.y;
+    const int64 row = int64(blockIdx.y) * kTile;
+    const int64 col = int64(blockIdx.x) * kTile;
+    for (int64 b = blockIdx.z; b < batches; b += gridDim.z) {
+        // Do not overwrite a tile still being read by another warp.
+        if (b != blockIdx.z) __syncthreads();
+        #pragma unroll
+        for (int j = 0; j < kTile; j += kBlockRows) {
+            if (col + x < cols && row + y + j < rows)
+                tile[y + j][x] = src[(b * rows + row + y + j) * cols + col + x];
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int j = 0; j < kTile; j += kBlockRows) {
+            if (row + x < rows && col + y + j < cols)
+                dst[b * batch_stride + (col + y + j) * pitch + row + x] = tile[x][y + j];
+        }
+    }
+}
+
+bool try_copy_transpose(void* dst, const void* src, const Layout& layout,
+                        size_t item_size, cudaStream_t stream) {
+    if ((layout.rank != 2 && layout.rank != 3) || item_size > 8) return false;
+    const int d = layout.rank - 2;
+    const int64 rows = layout.shape[d], cols = layout.shape[d + 1];
+    const int64 pitch = layout.stride[d + 1];
+    const int64 batches = d ? layout.shape[0] : 1;
+    const int64 batch_stride = d ? layout.stride[0] : 0;
+    // The caller already validated the destination span and non-overlap.
+    // Leave narrow or tiny copies on the linear kernel.
+    if (layout.stride[d] != 1 || pitch < rows || (d && batch_stride <= 0)
+            || rows < kBlockRows || cols < kBlockRows || layout.count < 512)
+        return false;
+    const int64 nx = (cols - 1) / kTile + 1, ny = (rows - 1) / kTile + 1;
+    if (nx > INT32_MAX || ny > 65535) return false;
+    const dim3 grid(nx, ny, std::min<int64>(batches, 65535));
+    const dim3 block(kTile, kBlockRows);
+#define TRANSPOSE(T) case sizeof(T): copy_transpose<T><<<grid, block, 0, stream>>>( \
+        static_cast<T*>(dst), static_cast<const T*>(src), rows, cols, pitch, batches, batch_stride); break
+    switch (item_size) {
+        TRANSPOSE(uint8_t);
+        TRANSPOSE(uint16_t);
+        TRANSPOSE(uint32_t);
+        TRANSPOSE(uint64_t);
+    }
+#undef TRANSPOSE
+    return true;
 }
 
 // External storage need not have the alignment of its reported element type.
@@ -69,7 +129,7 @@ bool cuda_copy_strided_from_dense(void* dst, const void* src,
     if ((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src)) & (item_size - 1)) {
         copy_bytes<<<blocks, 256, 0, stream>>>(
             static_cast<unsigned char*>(dst), static_cast<const unsigned char*>(src), layout, item_size);
-    } else {
+    } else if (!try_copy_transpose(dst, src, layout, item_size, stream)) {
 #define COPY_WORDS(N) case N: copy_words<N><<<blocks, 256, 0, stream>>>( \
         static_cast<Word<N>*>(dst), static_cast<const Word<N>*>(src), layout); break
         switch (item_size) {
