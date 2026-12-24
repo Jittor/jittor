@@ -1746,6 +1746,114 @@ def _zero_grad_live_params(self):
             yield param
 
 
+# The collector reads raw dictionaries. In particular, it cannot see instance
+# overrides of the role methods or a child view supplied independently of dfs.
+_ZERO_GRAD_SHADOWS = frozenset((
+    "_var_roles", "_var_attrs", "dfs", "_collect_param_vars_fast",
+    "_torch_parameter_mapping_override",
+))
+_ZERO_GRAD_METHODS = _ZERO_GRAD_SHADOWS | {"_modules", "__getattribute__", "__dict__", "__class__"}
+_ZERO_GRAD_BASE = {name: vars(jt.Module).get(name, ...) for name in _ZERO_GRAD_METHODS}
+_ZERO_GRAD_SEQ = {name: vars(nn.Sequential).get(name, ...) for name in _ZERO_GRAD_METHODS | {"layers"}}
+
+
+def _zero_grad_plain_tree(root, frontend):
+    """Check live storage without calling user descriptors or proxy lookups."""
+    from jittor._core.module import _ModuleChildren, _ModuleVars
+
+    base, seq, sequential_type = jt.Module, nn.Sequential, frontend.nn.Sequential
+    for owner, methods in ((base, _ZERO_GRAD_BASE), (seq, _ZERO_GRAD_SEQ)):
+        namespace = vars(owner)
+        if any(namespace.get(k, ...) is not v for k, v in methods.items()):
+            return False
+
+    # A value with a custom __class__ can participate in the live isinstance
+    # checks even though the native collector only sees its physical type.
+    # Compare identities before hashing a class with a possible custom metaclass.
+    ordinary = set(map(id, (int, float, str, bool, type(None), tuple, list, dict, set,
+                            _collections.OrderedDict, _ModuleChildren, _ModuleVars,
+                            frontend.Tensor, frontend.nn.Parameter)))
+    todo = [root]
+    seen = set()
+    checked = set()
+    while todo:
+        module = todo.pop()
+        if id(module) in seen:
+            continue
+        seen.add(id(module))
+        cls = type(module)
+        if type(cls) is not type:
+            return False
+        sequential = cls is sequential_type
+        if cls not in checked:
+            for owner in cls.__mro__:
+                if owner is base:
+                    break
+                if sequential and owner is seq:
+                    continue
+                if not _ZERO_GRAD_METHODS.isdisjoint(vars(owner)) or (
+                        sequential and "layers" in vars(owner)):
+                    return False
+            checked.add(cls)
+        attrs = vars(module)
+        if type(attrs) is not dict or not _ZERO_GRAD_SHADOWS.isdisjoint(attrs):
+            return False
+        if sequential:
+            layers = attrs.get("layers")
+            if type(layers) is not dict and type(layers) is not _collections.OrderedDict:
+                return False
+            attrs = layers
+        else:
+            view = attrs.get("_modules")
+            if view is not None and (type(view) is not _ModuleChildren or "values" in vars(view)):
+                return False
+        for value in attrs.values():
+            kind = type(value)
+            if id(kind) in ordinary:
+                continue
+            if type(kind) is not type or not issubclass(kind, base):
+                return False
+            todo.append(value)
+    return True
+
+
+def _zero_grad_fast_params(root):
+    from ...optimizer_adam import _grad_slot_protocol_intact
+    from ...tensor_object_state import TensorObjectState
+    from ..tensor.autograd_api import _grad_get, _rg_get
+
+    frontend = get_install_context(jt).target_namespace
+    tensor, parameter = frontend.Tensor, frontend.nn.Parameter
+    # Inspect raw descriptors before the shared protocol check can bind them.
+    # Parameter normally inherits all three properties from Tensor.
+    attrs = vars(tensor)
+    grad, slot, requires = attrs.get("grad"), attrs.get("_torch_grad"), attrs.get("requires_grad")
+    if (not {"grad", "_torch_grad", "requires_grad", "__getattribute__"}.isdisjoint(vars(parameter))
+            or "__getattribute__" in attrs
+            or type(grad) is not property or grad.fget is not _grad_get
+            or type(requires) is not property or requires.fget is not _rg_get
+            or type(slot) is not property or type(slot.fget) is not _types.FunctionType
+            or type(slot.fset) is not _types.FunctionType):
+        return None
+    if not _grad_slot_protocol_intact(frontend, check_grad_setter=True):
+        return None
+    if not _zero_grad_plain_tree(root, frontend):
+        return None
+    fast = root._collect_param_vars_fast(True, get_tensor_state(jt).leaf_params)
+    if fast is None:
+        return None
+    items, missing = (fast, ()) if type(fast) is list else fast
+    for p in items:
+        if type(p) is not tensor and type(p) is not parameter:
+            return None
+        state = vars(p).get("_torch_object_state")
+        if state is not None and type(state) is not TensorObjectState:
+            return None
+    if missing:
+        _register_leaf_params(missing)
+    return items
+
+
 def _zero_grad(self, set_to_none=True):
     """Torch's ``zero_grad``: a real reset, honoring ``set_to_none``.
 
@@ -1776,6 +1884,8 @@ def _zero_grad(self, set_to_none=True):
         # A setter or gradient finalizer may change the remaining tree.
         params = None
 
+    if stock and set_to_none is False:
+        params = _zero_grad_fast_params(self)
     if params is None:
         params = _zero_grad_live_params(self) if stock else parameters()
 
