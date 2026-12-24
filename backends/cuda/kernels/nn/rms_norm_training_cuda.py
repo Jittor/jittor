@@ -1058,112 +1058,68 @@ def _block_kernels(hidden, threads, backward, single_round=False):
     """
 
 
+# jt.code interns CUDA sources by Python object identity. Cache the launch
+# together with its kernels so every repeated call passes the same string.
 @lru_cache(maxsize=256)
-def _rms_norm_training_cuda_cls(hidden_size, single_round=False, need_gamma_grad=True):
-    threads = 32
-    max_threads = 512 if hidden_size > 2048 else 256
-    while threads < min(hidden_size, max_threads):
-        threads *= 2
-    per = -(-hidden_size // threads)
-    can_block_fuse = per <= 16
-
-    class RMSNormTrainingCUDA(jt.Function):
-        def execute(self, x, gamma, eps):
-            if not x._storage_is_contiguous():
-                x = x.contiguous()
-            if not gamma._storage_is_contiguous():
-                gamma = gamma.contiguous()
-            rows = int(x.numel()) // hidden_size
-            self.warp = hidden_size <= _WARP_ROW_LIMIT and rows >= _WARP_ROWS_MIN
-            eps_val = float(eps)
-            if self.warp:
-                wpb = _warp_warps_per_block(rows, hidden_size, False)
-                y, rstd = jt.code(
-                    [x.shape, (rows,)], [x.dtype, "float32"], [x, gamma],
-                    cuda_src=_warp_kernels(hidden_size, False, wpb, single_round=single_round) + f"""
+def _warp_fwd_src(hidden_size, wpb, single_round):
+    return _warp_kernels(hidden_size, False, wpb, single_round=single_round) + f"""
                     float eps = static_cast<float>(data["eps"]);
                     long long rows = in0->num / {hidden_size};
                     rms_norm_forward_warp<<<(unsigned)((rows + {wpb - 1}) / {wpb}), {wpb * 32}>>>(
                         in0_p, in1_p, out0_p, out1_p, rows, eps);
                     CHECK(0 == cudaGetLastError());
-                    """,
-                    data={"eps": eps_val})
-                self.saved = x, rstd, gamma
-                return y
-            y, rstd = jt.code(
-                [x.shape, (rows,)],
-                [x.dtype, "float32"],
-                [x, gamma],
-                cuda_src=_block_kernels(hidden_size, threads, False, single_round=single_round) + f"""
+                    """
+
+
+@lru_cache(maxsize=256)
+def _block_fwd_src(hidden_size, threads, single_round):
+    return _block_kernels(hidden_size, threads, False, single_round=single_round) + f"""
                 float eps = static_cast<float>(data["eps"]);
                 long long rows = in0->num / {hidden_size};
                 rms_norm_forward_block<<<(unsigned)rows, {threads}>>>(
                     in0_p, in1_p, out0_p, out1_p, rows, eps);
                 CHECK(0 == cudaGetLastError());
-                """,
-                data={"eps": eps_val},
-            )
-            self.saved = x, rstd, gamma
-            return y
+                """
 
-        def grad(self, grad_y):
-            x, rstd, gamma = self.saved
-            if grad_y.dtype != x.dtype:
-                grad_y = grad_y.cast(x.dtype)
-            if not grad_y._storage_is_contiguous():
-                grad_y = grad_y.contiguous()
-            rows = int(x.numel()) // hidden_size
-            if self.warp:
-                if not need_gamma_grad:
-                    wpb = _warp_warps_per_block(rows, hidden_size, False)
-                    grad_x = jt.code(
-                        x.shape, x.dtype, [grad_y, x, rstd, gamma],
-                        cuda_src=_warp_kernels(hidden_size, True, wpb, need_gamma_grad=False) + f"""
+
+@lru_cache(maxsize=256)
+def _warp_bwd_xonly_src(hidden_size, wpb):
+    return _warp_kernels(hidden_size, True, wpb, need_gamma_grad=False) + f"""
                         long long rows = in1->num / {hidden_size};
                         rms_norm_backward_warp_xonly<<<(unsigned)((rows + {wpb - 1}) / {wpb}), {wpb * 32}>>>(
                             in0_p, in1_p, in2_p, in3_p, out0_p, rows);
                         CHECK(0 == cudaGetLastError());
-                        """)
-                    return grad_x, None, None
-                wpb = _warp_warps_per_block(rows, hidden_size, True)
-                max_blocks = 128 if (hidden_size >= 512 and rows >= wpb * 4) else _FUSED_BLOCKS
-                blocks = min(max_blocks, -(-rows // wpb))
-                grad_x, grad_gamma, _ = jt.code(
-                    [x.shape, gamma.shape, (blocks * hidden_size,)],
-                    [x.dtype, gamma.dtype, "float32"],
-                    [grad_y, x, rstd, gamma],
-                    cuda_src=_warp_kernels(hidden_size, True, wpb) + f"""
+                        """
+
+
+@lru_cache(maxsize=256)
+def _warp_bwd_fused_src(hidden_size, wpb, blocks):
+    return _warp_kernels(hidden_size, True, wpb) + f"""
                     long long rows = in1->num / {hidden_size};
                     rms_norm_backward_fused<<<{blocks}, {wpb * 32}>>>(
                         in0_p, in1_p, in2_p, in3_p, out0_p, out2_p, rows);
                     rms_norm_backward_finish<<<{-(-hidden_size // 32)}, dim3(32, 8)>>>(
                         out2_p, out1_p, {blocks});
                     CHECK(0 == cudaGetLastError());
-                    """)
-                return grad_x, grad_gamma, None
-            if can_block_fuse:
-                blocks = min(_FUSED_BLOCKS, rows)
-                grad_x, grad_gamma, _ = jt.code(
-                    [x.shape, gamma.shape, (blocks * hidden_size,)],
-                    [x.dtype, gamma.dtype, "float32"],
-                    [grad_y, x, rstd, gamma],
-                    cuda_src=_block_kernels(hidden_size, threads, True) + f"""
+                    """
+
+
+@lru_cache(maxsize=256)
+def _block_bwd_fused_src(hidden_size, threads, blocks):
+    return _block_kernels(hidden_size, threads, True) + f"""
                     long long rows = in1->num / {hidden_size};
                     rms_norm_backward_block_fused<<<{blocks}, {threads}>>>(
                         in0_p, in1_p, in2_p, in3_p, out0_p, out2_p, rows);
                     rms_norm_backward_finish<<<{-(-hidden_size // 32)}, dim3(32, 8)>>>(
                         out2_p, out1_p, {blocks});
                     CHECK(0 == cudaGetLastError());
-                    """)
-                return grad_x, grad_gamma, None
-            segments = _gamma_segments(hidden_size, rows)
-            per_segment = -(-rows // segments)
-            warps = threads // 32
-            grad_x, grad_gamma, _ = jt.code(
-                [x.shape, gamma.shape, (segments * hidden_size,)],
-                [x.dtype, gamma.dtype, "float32"],
-                [grad_y, x, rstd, gamma],
-                cuda_src=f"""
+                    """
+
+
+@lru_cache(maxsize=256)
+def _wide_bwd_src(hidden_size, threads, rows, segments, per_segment):
+    warps = threads // 32
+    return f"""
                 __device__ __forceinline__ float jt_rms_b2_warp_sum(float v) {{
                     for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
                     return v;
@@ -1251,11 +1207,86 @@ def _rms_norm_training_cuda_cls(hidden_size, single_round=False, need_gamma_grad
                 rms_norm_backward_gamma_finish<<<{-(-hidden_size // 256)}, 256>>>(
                     out2_p, out1_p);
                 CHECK(0 == cudaGetLastError());
-                """,
+                """
+
+
+@lru_cache(maxsize=256)
+def _rms_norm_training_cuda_cls(hidden_size, single_round=False, need_gamma_grad=True):
+    threads = 32
+    max_threads = 512 if hidden_size > 2048 else 256
+    while threads < min(hidden_size, max_threads):
+        threads *= 2
+    per = -(-hidden_size // threads)
+    can_block_fuse = per <= 16
+
+    block_fwd_src = _block_fwd_src(hidden_size, threads, single_round)
+
+    class RMSNormTrainingCUDA(jt.Function):
+        def execute(self, x, gamma, eps):
+            if not x._storage_is_contiguous():
+                x = x.contiguous()
+            if not gamma._storage_is_contiguous():
+                gamma = gamma.contiguous()
+            rows = self.rows = x.numel() // hidden_size
+            self.warp = hidden_size <= _WARP_ROW_LIMIT and rows >= _WARP_ROWS_MIN
+            if self.warp:
+                wpb = _warp_warps_per_block(rows, hidden_size, False)
+                src = _warp_fwd_src(hidden_size, wpb, single_round)
+            else:
+                src = block_fwd_src
+            y, rstd = jt.code(
+                [x.shape, (rows,)], [x.dtype, "float32"], [x, gamma],
+                cuda_src=src, data={"eps": eps},
+            )
+            self.saved = x, rstd, gamma
+            return y
+
+        def grad(self, grad_y):
+            x, rstd, gamma = self.saved
+            dtype = x.dtype
+            if grad_y.dtype != dtype:
+                grad_y = grad_y.cast(dtype)
+            if not grad_y._storage_is_contiguous():
+                grad_y = grad_y.contiguous()
+            rows = self.rows
+            inputs = [grad_y, x, rstd, gamma]
+            if self.warp:
+                wpb = _warp_warps_per_block(rows, hidden_size, need_gamma_grad)
+                if not need_gamma_grad:
+                    grad_x = jt.code(
+                        x.shape, dtype, inputs,
+                        cuda_src=_warp_bwd_xonly_src(hidden_size, wpb),
+                    )
+                    return grad_x, None, None
+                max_blocks = 128 if (hidden_size >= 512 and rows >= wpb * 4) else _FUSED_BLOCKS
+                blocks = min(max_blocks, -(-rows // wpb))
+                src = _warp_bwd_fused_src(hidden_size, wpb, blocks)
+            elif can_block_fuse:
+                blocks = min(_FUSED_BLOCKS, rows)
+                src = _block_bwd_fused_src(hidden_size, threads, blocks)
+            else:
+                blocks = _gamma_segments(hidden_size, rows)
+                per_segment = -(-rows // blocks)
+                src = _wide_bwd_src(hidden_size, threads, rows, blocks, per_segment)
+            grad_x, grad_gamma, _ = jt.code(
+                [x.shape, gamma.shape, (blocks * hidden_size,)],
+                [dtype, gamma.dtype, "float32"], inputs, cuda_src=src,
             )
             return grad_x, grad_gamma, None
 
     return RMSNormTrainingCUDA
+
+
+def _valid_rms_norm_args(shape, gamma, epsilon):
+    try:
+        eps = epsilon if type(epsilon) is float else float(epsilon)
+        return (
+            len(shape) > 0 and min(shape) > 0 and shape[-1] <= 16384
+            and gamma.ndim == 1 and gamma.shape[0] == shape[-1]
+            and eps > 0.0 and math.isfinite(eps)
+        )
+    except (TypeError, ValueError, OverflowError):
+        return False
 
 
 @native_rule("rms_norm_training")
@@ -1267,25 +1298,7 @@ def _supports_rms_norm_training(x, gamma, epsilon=1e-6):
         and not _autocast_enabled()
     ):
         return False
-    if _jittor_dtype_name(x.dtype) != _jittor_dtype_name(gamma.dtype):
-        return False
-    try:
-        x_shape = tuple(int(size) for size in x.shape)
-        gamma_shape = tuple(int(size) for size in gamma.shape)
-        epsilon_value = float(epsilon)
-    except (TypeError, ValueError, OverflowError):
-        return False
-    if not x_shape or any(size <= 0 for size in x_shape):
-        return False
-    hidden_size = x_shape[-1]
-    if (
-        hidden_size > 16384
-        or gamma_shape != (hidden_size,)
-        or not math.isfinite(epsilon_value)
-        or epsilon_value <= 0.0
-    ):
-        return False
-    return True
+    return x.dtype == gamma.dtype and _valid_rms_norm_args(x.shape, gamma, epsilon)
 
 
 @optional_kernel("nn.rms_norm.training", ("cuda", "rocm_legacy", "corex_legacy"),
@@ -1293,9 +1306,8 @@ def _supports_rms_norm_training(x, gamma, epsilon=1e-6):
                  supports=_supports_rms_norm_training)
 def _rms_norm_training_cuda(x, gamma, epsilon=1e-6):
     cls = _rms_norm_training_cuda_cls(
-        int(x.shape[-1]), single_round=False,
-        need_gamma_grad=bool(_output_requires_grad(gamma)))
-    return cls.apply(x, gamma, float(epsilon))
+        x.shape[-1], False, gamma.requires_grad and not jt.flags.no_grad)
+    return cls.apply(x, gamma, epsilon if type(epsilon) is float else float(epsilon))
 
 
 @optional_kernel("nn.rms_norm.single_round.training", ("cuda", "rocm_legacy", "corex_legacy"),
@@ -1303,9 +1315,8 @@ def _rms_norm_training_cuda(x, gamma, epsilon=1e-6):
                  supports=_supports_rms_norm_training)
 def _rms_norm_single_round_training_cuda(x, gamma, epsilon=1e-6):
     cls = _rms_norm_training_cuda_cls(
-        int(x.shape[-1]), single_round=True,
-        need_gamma_grad=bool(_output_requires_grad(gamma)))
-    return cls.apply(x, gamma, float(epsilon))
+        x.shape[-1], True, gamma.requires_grad and not jt.flags.no_grad)
+    return cls.apply(x, gamma, epsilon if type(epsilon) is float else float(epsilon))
 
 
 _FUSABLE_PRODUCERS = ("binary.", "unary.", "ternary", "broadcast_to")
@@ -2635,23 +2646,18 @@ def _add_rms_norm_training_cuda_cls(hidden_size, epsilon, dtype):
                 residual = residual.contiguous()
             if not gamma._storage_is_contiguous():
                 gamma = gamma.contiguous()
-            rows = int(x.numel()) // hidden_size
+            rows = self.rows = x.numel() // hidden_size
             self.warp = hidden_size <= _WARP_ROW_LIMIT and rows >= _WARP_ROWS_MIN
             if self.warp:
                 wpb = _warp_warps_per_block(rows, hidden_size, False)
-                y, total, rstd = jt.code(
-                    [x.shape, x.shape, (rows,)],
-                    [dtype, dtype, "float32"],
-                    [x, residual, gamma],
-                    cuda_src=_add_warp_fwd_src(hidden_size, epsilon, dtype, wpb),
-                )
+                src = _add_warp_fwd_src(hidden_size, epsilon, dtype, wpb)
             else:
-                y, total, rstd = jt.code(
-                    [x.shape, x.shape, (rows,)],
-                    [dtype, dtype, "float32"],
-                    [x, residual, gamma],
-                    cuda_src=block_fwd_src,
-                )
+                src = block_fwd_src
+            shape = x.shape
+            y, total, rstd = jt.code(
+                [shape, shape, (rows,)], [dtype, dtype, "float32"],
+                [x, residual, gamma], cuda_src=src,
+            )
             self.saved = total, rstd, gamma
             return y, total
 
@@ -2659,90 +2665,44 @@ def _add_rms_norm_training_cuda_cls(hidden_size, epsilon, dtype):
             if grad_y is None and grad_total is None:
                 return None, None, None
             total, rstd, gamma = self.saved
+            input_dtype = total.dtype
             if grad_y is None:
-                if _jittor_dtype_name(grad_total.dtype) != dtype:
+                if grad_total.dtype != input_dtype:
                     grad_total = grad_total.cast(dtype)
                 return grad_total, grad_total, None
-            if _jittor_dtype_name(grad_y.dtype) != dtype:
+            if grad_y.dtype != input_dtype:
                 grad_y = grad_y.cast(dtype)
             if not grad_y._storage_is_contiguous():
                 grad_y = grad_y.contiguous()
-            rows = int(total.numel()) // hidden_size
+            rows = self.rows
 
-            # When grad_total is absent or comes from a pending fusable
-            # elementwise op (e.g. loss scaling / dropout), keep the 4-input
-            # RMSNorm backward so Jittor fuses `grad_total`'s producer directly
-            # with `+ grad_rms` instead of writing & re-reading a full tensor.
-            fuse_externally = (
-                grad_total is None
-                or _can_fuse_residual_grad_externally(grad_total)
-            )
-            if fuse_externally:
-                if self.warp:
-                    wpb = _warp_warps_per_block(rows, hidden_size, True)
-                    blocks = min(_FUSED_BLOCKS, -(-rows // wpb))
-                    grad_rms, grad_gamma, _ = jt.code(
-                        [total.shape, gamma.shape, (blocks * hidden_size,)],
-                        [dtype, dtype, "float32"],
-                        [grad_y, total, rstd, gamma],
-                        cuda_src=_add_warp_bwd_src(hidden_size, dtype, wpb, False),
-                    )
-                elif can_block_fuse:
-                    target_blocks = 128 if (rows * hidden_size * elem_bytes >= (32 << 20)) else _FUSED_BLOCKS
-                    blocks = min(target_blocks, rows)
-                    grad_rms, grad_gamma, _ = jt.code(
-                        [total.shape, gamma.shape, (blocks * hidden_size,)],
-                        [dtype, dtype, "float32"],
-                        [grad_y, total, rstd, gamma],
-                        cuda_src=block_bwd_nogt_src,
-                    )
-                else:
-                    segments = _gamma_segments(hidden_size, rows)
-                    grad_rms, grad_gamma, _ = jt.code(
-                        [total.shape, gamma.shape, (segments * hidden_size,)],
-                        [dtype, dtype, "float32"],
-                        [grad_y, total, rstd, gamma],
-                        cuda_src=block_bwd_nogt_src,
-                    )
-                if grad_total is not None:
-                    if _jittor_dtype_name(grad_total.dtype) != dtype:
-                        grad_total = grad_total.cast(dtype)
-                    grad_sum = grad_rms + grad_total
-                else:
-                    grad_sum = grad_rms
-                return grad_sum, grad_sum, grad_gamma
-
-            if _jittor_dtype_name(grad_total.dtype) != dtype:
+            # Keep pending elementwise producers fused with the external sum.
+            with_gt = grad_total is not None and not _can_fuse_residual_grad_externally(grad_total)
+            if grad_total is not None and grad_total.dtype != input_dtype:
                 grad_total = grad_total.cast(dtype)
-            if not grad_total._storage_is_contiguous():
-                grad_total = grad_total.contiguous()
+            if with_gt:
+                if not grad_total._storage_is_contiguous():
+                    grad_total = grad_total.contiguous()
+                inputs = [grad_y, grad_total, total, rstd, gamma]
+            else:
+                inputs = [grad_y, total, rstd, gamma]
             if self.warp:
                 wpb = _warp_warps_per_block(rows, hidden_size, True)
                 blocks = min(_FUSED_BLOCKS, -(-rows // wpb))
-                grad_sum, grad_gamma, _ = jt.code(
-                    [total.shape, gamma.shape, (blocks * hidden_size,)],
-                    [dtype, dtype, "float32"],
-                    [grad_y, grad_total, total, rstd, gamma],
-                    cuda_src=_add_warp_bwd_src(hidden_size, dtype, wpb, True),
-                )
-                return grad_sum, grad_sum, grad_gamma
-            if can_block_fuse:
-                target_blocks = 128 if (rows * hidden_size * elem_bytes >= (32 << 20)) else _FUSED_BLOCKS
-                blocks = min(target_blocks, rows)
-                grad_sum, grad_gamma, _ = jt.code(
-                    [total.shape, gamma.shape, (blocks * hidden_size,)],
-                    [dtype, dtype, "float32"],
-                    [grad_y, grad_total, total, rstd, gamma],
-                    cuda_src=block_bwd_gt_src,
-                )
-                return grad_sum, grad_sum, grad_gamma
-            segments = _gamma_segments(hidden_size, rows)
+                src = _add_warp_bwd_src(hidden_size, dtype, wpb, with_gt)
+            else:
+                if can_block_fuse:
+                    target_blocks = 128 if rows * hidden_size * elem_bytes >= (32 << 20) else _FUSED_BLOCKS
+                    blocks = min(target_blocks, rows)
+                else:
+                    blocks = _gamma_segments(hidden_size, rows)
+                src = block_bwd_gt_src if with_gt else block_bwd_nogt_src
             grad_sum, grad_gamma, _ = jt.code(
-                [total.shape, gamma.shape, (segments * hidden_size,)],
-                [dtype, dtype, "float32"],
-                [grad_y, grad_total, total, rstd, gamma],
-                cuda_src=block_bwd_gt_src,
+                [total.shape, gamma.shape, (blocks * hidden_size,)],
+                [dtype, dtype, "float32"], inputs, cuda_src=src,
             )
+            if not with_gt and grad_total is not None:
+                grad_sum = grad_sum + grad_total
             return grad_sum, grad_sum, grad_gamma
 
     return AddRMSNormTrainingCUDA
@@ -2757,27 +2717,12 @@ def _supports_add_rms_norm_training(x, residual, gamma, epsilon=1e-6):
         and not _autocast_enabled()
     ):
         return False
-    dtype = _jittor_dtype_name(x.dtype)
-    if dtype != _jittor_dtype_name(residual.dtype) or dtype != _jittor_dtype_name(gamma.dtype):
-        return False
-    try:
-        x_shape = tuple(int(size) for size in x.shape)
-        res_shape = tuple(int(size) for size in residual.shape)
-        gamma_shape = tuple(int(size) for size in gamma.shape)
-        epsilon_value = float(epsilon)
-    except (TypeError, ValueError, OverflowError):
-        return False
-    if not x_shape or x_shape != res_shape or any(size <= 0 for size in x_shape):
-        return False
-    hidden_size = x_shape[-1]
-    if (
-        hidden_size > 16384
-        or gamma_shape != (hidden_size,)
-        or not math.isfinite(epsilon_value)
-        or epsilon_value <= 0.0
-    ):
-        return False
-    return True
+    dtype = x.dtype
+    shape = x.shape
+    return (
+        dtype == residual.dtype and dtype == gamma.dtype
+        and shape == residual.shape and _valid_rms_norm_args(shape, gamma, epsilon)
+    )
 
 
 @optional_kernel("nn.add_rms_norm.training", ("cuda", "rocm_legacy", "corex_legacy"),
@@ -2785,6 +2730,6 @@ def _supports_add_rms_norm_training(x, residual, gamma, epsilon=1e-6):
                  supports=_supports_add_rms_norm_training)
 def _add_rms_norm_training_cuda(x, residual, gamma, epsilon=1e-6):
     cls = _add_rms_norm_training_cuda_cls(
-        int(x.shape[-1]), float(epsilon), _jittor_dtype_name(x.dtype)
+        x.shape[-1], float(epsilon), _jittor_dtype_name(x.dtype)
     )
     return cls.apply(x, residual, gamma)
