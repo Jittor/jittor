@@ -3,11 +3,13 @@
 
 def pool2d_cuda_options(forward_body, backward_body):
     return {
+        # The JIT inserts type definitions after the last include.
+        # Keep that insertion point outside the HIP-only branch.
         "cuda_header": """
-                    #include <type/cuda_limits.h>
                     #ifdef IS_ROCM
                     #include <hip/hip_runtime.h>
                     #endif
+                    #include <type/cuda_limits.h>
                 """,
         "cuda_src": f'''
                     __global__ static __launch_bounds__(256) void kernel1(@ARGS_DEF) {{

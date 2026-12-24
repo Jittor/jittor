@@ -380,6 +380,13 @@ class Module:
         self._modules
         self._parameters
         self._buffers
+        # Explicit base initialization must reach a later cooperative mixin.
+        # The frontend first initializes us without arguments; its caller may
+        # then continue past torch.nn.Module with the mixin constructor args.
+        if args or kw:
+            mro = type(self).__mro__
+            if mro[mro.index(__class__) + 1] is not object:
+                super().__init__(*args, **kw)
 
     def __getstate__(self):
         state = vars(self).copy()
@@ -703,6 +710,16 @@ class Module:
             return fast
         return [v for _, v in self._named_vars("parameters", recurse)]
 
+    def _save_to_state_dict(self, destination, prefix, keep_vars):
+        """Write this module's own state, including every name of a tied Var."""
+        for key, value, role in self._var_roles():
+            if role not in _VIEW_ROLES["state"]:
+                continue
+            if (keep_vars is False and isinstance(value, Var)
+                    and not getattr(type(value), "_torch_uninitialized", False)):
+                value = value.detach()
+            destination[prefix + str(key)] = value
+
     def state_dict(self, to=None, recurse=True, destination=None, prefix="",
                    keep_vars=None):
         ''' Returns a dictionary containing
@@ -741,15 +758,13 @@ class Module:
             torch_model.load_state_dict(jittor_model.state_dict(to="torch"))
 
         '''
-        # A tied weight is written under EVERY name it is registered as, like
-        # torch. De-duplicating by id kept only whichever name ``__dict__`` order
-        # happened to reach first, so the checkpoint silently lost the other key.
         from collections import OrderedDict as _OrderedDict
-        ps = _OrderedDict(self._named_vars("state", recurse, remove_duplicate=False))
-        if keep_vars is False:
-            for k, v in ps.items():
-                if isinstance(v, Var) and not getattr(type(v), "_torch_uninitialized", False):
-                    ps[k] = v.detach()
+        # Subclasses can replace local entries or add auxiliary state such as
+        # quantization scales. Traversal stays here, even without a super call.
+        ps = destination if destination is not None and to is None else _OrderedDict()
+        for name, module in _walk(self, recurse):
+            local_prefix = prefix + name + "." if name else prefix
+            module._save_to_state_dict(ps, local_prefix, keep_vars)
         if to == "numpy":
             for k,v in ps.items():
                 if isinstance(v, Var):
@@ -768,9 +783,7 @@ class Module:
                     # v.numpy() returns is already a fresh copy, so sharing its
                     # storage costs nothing.
                     ps[k] = torch.from_numpy(v.numpy())
-        if prefix:
-            ps = _OrderedDict((prefix + k, v) for k, v in ps.items())
-        if destination is not None:
+        if destination is not None and ps is not destination:
             destination.update(ps)
             ps = destination
         if isinstance(ps, _OrderedDict):

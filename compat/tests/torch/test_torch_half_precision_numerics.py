@@ -385,21 +385,39 @@ class TestAutocastTraining(unittest.TestCase):
                     % (losses[-1], base[-1], device))
 
     def test_layer_norm_output_stays_float32_under_autocast(self):
-        # ATen keeps layer_norm on the float32 autocast list: inputs are cast,
-        # the op runs in float32, and the result stays float32 for the next op
-        # to cast. Narrowing it here rounded twice and pushed CPU bf16 autocast
-        # training 29.3% from float32, outside the suite's 25% gate.
+        # Keep the original node ID for historical runs. CUDA widens to
+        # float32. CPU autocast preserves the input's storage dtype.
         for device in _DEVICES:
             for dtype in (torch.float16, torch.bfloat16):
                 with self.subTest(device=device, dtype=dtype):
                     x = torch.randn(4, 8, device=device).to(dtype)
                     with torch.autocast(device_type=device, dtype=dtype):
                         out = torch.nn.functional.layer_norm(x, (8,))
-                    self.assertEqual(str(out.dtype), "torch.float32")
+                    expected = x.dtype if device == "cpu" else torch.float32
+                    self.assertEqual(out.dtype, expected)
                     # Leaving the region restores the ordinary half-in,
                     # half-out contract.
                     after = torch.nn.functional.layer_norm(x, (8,))
                     self.assertEqual(str(after.dtype), "torch." + str(dtype).split(".")[-1])
+
+    def test_cpu_layer_norm_autocast_preserves_input_and_affine_gradients(self):
+        for dtype in (torch.float16, torch.bfloat16):
+            for affine_dtype in (dtype, torch.float32):
+                with self.subTest(dtype=dtype, affine=affine_dtype):
+                    results = []
+                    for enabled in (False, True):
+                        x = torch.linspace(-2., 3., 32, device="cpu").reshape(4, 8)
+                        x = x.to(dtype).requires_grad_()
+                        w = torch.linspace(0.5, 1., 8, device="cpu").to(affine_dtype).requires_grad_()
+                        b = torch.zeros(8, device="cpu", dtype=affine_dtype, requires_grad=True)
+                        with torch.autocast(device_type="cpu", dtype=dtype, enabled=enabled):
+                            out = torch.nn.functional.layer_norm(x, (8,), w, b)
+                        self.assertEqual(out.dtype, dtype)
+                        out.float().square().sum().backward()
+                        self.assertEqual([v.grad.dtype for v in (x, w, b)], [dtype, affine_dtype, affine_dtype])
+                        results.append([_np(v) for v in (out, x.grad, w.grad, b.grad)])
+                    for ordinary, autocast in zip(*results):
+                        np.testing.assert_array_equal(ordinary, autocast)
 
     def test_float16_autocast_with_grad_scaler(self):
         for device in _DEVICES:

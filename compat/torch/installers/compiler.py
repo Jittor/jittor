@@ -4,6 +4,8 @@ import collections as _collections
 import contextlib as _contextlib
 import sys as _sys
 import threading as _threading
+import types as _types2
+import warnings as _warnings
 import weakref as _weakref
 
 import jittor as jt
@@ -83,6 +85,24 @@ def compile(model=None, *args, **kwargs):
     the call, with no differentiable caller inputs. Any other mode runs as written.
     """
     from ...stub_policy import unimplemented
+    if (model is None and kwargs.get("fullgraph")
+            and kwargs.get("backend") in _COMPILE_DEFAULT_BACKENDS):
+        # Decorating a function need not execute it. Keep an unused kernel
+        # importable, but enforce the single-graph contract before it can run.
+        from functools import wraps
+        from types import FunctionType
+
+        def decorate(fn):
+            if not isinstance(fn, FunctionType):
+                return compile(fn, *args, **kwargs)
+
+            @wraps(fn)
+            def checked(*call_args, **call_kwargs):
+                return compile(fn, *args, **kwargs)(*call_args, **call_kwargs)
+
+            return checked
+
+        return decorate
     if kwargs.get("fullgraph"):
         unimplemented(
             "torch.compile(fullgraph=True)",
@@ -125,6 +145,13 @@ def compile(model=None, *args, **kwargs):
 def script(obj=None, **kwargs):
     """TorchScript scripting remains an explicit eager pass-through."""
     return obj if obj is not None else (lambda value: value)
+
+
+def script_method(fn):
+    """Keep decorated methods bound to their Python class in eager mode."""
+    if not callable(fn):
+        raise TypeError("torch.jit.script_method expects a callable")
+    return fn
 
 
 def trace(func=None, example_inputs=None, *args, **kwargs):
@@ -736,6 +763,15 @@ def _api_inductor_fresh_cache(cache_entries=None, dir=None, delete=True):
         "compiler; Jittor does not implement Inductor cache isolation")
 
 
+def _api_dynamo_warn_once(msg, stacklevel=1):
+    """Emit each warning message once on the active Dynamo utils facade."""
+    utils = _compiler_context().registry.module_map["torch._dynamo.utils"]
+    if msg in utils.warn_once_cache:
+        return
+    utils.warn_once_cache.add(msg)
+    _warnings.warn(msg, stacklevel=stacklevel + 1)
+
+
 def _api_dynamo_reset(*a, **k):
     return None
 
@@ -846,7 +882,11 @@ def _register_compiler_fidelity(ctx):
             if not callable(implementation) or getattr(implementation, "__module__", None) != __name__:
                 continue
             # Keep the existing compile/script/trace limitations more specific.
-            if implementation in (compile, script, trace):
+            if implementation in (compile, script, script_method, trace):
+                continue
+            if implementation is _api_dynamo_warn_once:
+                register_fidelity(namespace + "." + name, implementation, Fidelity.EXACT,
+                                  "Message-keyed warning deduplication only; no Dynamo compilation or reset-equivalence claim.")
                 continue
             placeholder = implementation in _COMPILER_PLACEHOLDERS
             detail = ("Annotation or unsupported export placeholder; no compiler execution is provided."
@@ -1159,6 +1199,25 @@ def _jit_state_disable(proxy):
     proxy.enabled = False
 
 
+class _DynamoConfig(_types2.SimpleNamespace):
+    # Match the mutable aliases exposed by PyTorch's _dynamo.config.
+    @property
+    def cache_size_limit(self):
+        return self.recompile_limit
+
+    @cache_size_limit.setter
+    def cache_size_limit(self, value):
+        self.recompile_limit = value
+
+    @property
+    def accumulated_cache_size_limit(self):
+        return self.accumulated_recompile_limit
+
+    @accumulated_cache_size_limit.setter
+    def accumulated_cache_size_limit(self, value):
+        self.accumulated_recompile_limit = value
+
+
 def install(ctx):
     _modules = ctx.registry.module_map
     g = ctx.jittor_module
@@ -1189,7 +1248,6 @@ def install(ctx):
     _bind_missing(g, "_disable_dynamo", _api_dynamo_disable)
     # torch.jit: jittor has no TorchScript; the script/trace decorators are pass-throughs
     # (the eager fn already runs), and is_scripting/is_tracing report False.
-    import types as _types2
     import typing as _typing
     _compiler = getattr(g, "compiler", None) or _types2.ModuleType("torch.compiler")
     _cid = _api_cid
@@ -1355,10 +1413,11 @@ def install(ctx):
     _opaque_base.OpaqueBase = OpaqueBase
     _modules["torch._opaque_base"] = _opaque_base
     g._opaque_base = _opaque_base
-    _jit = _types2.SimpleNamespace()
+    _jit = getattr(g, "jit", None) or _types2.SimpleNamespace()
 
 
     _jit.script = script
+    _jit.script_method = script_method
     _jit.trace = trace
     _jit.trace_module = trace
     # TorchScript's annotate() is an eager identity at runtime: it carries a
@@ -1372,6 +1431,9 @@ def install(ctx):
     register_fidelity(
         "torch.jit.script", script, Fidelity.APPROXIMATE,
         "Jittor does not emit a TorchScript artifact.")
+    register_fidelity(
+        "torch.jit.script_method", script_method, Fidelity.APPROXIMATE,
+        "Method binding and execution are eager. No TorchScript artifact is emitted.")
     register_fidelity(
         "torch.jit.trace", trace, Fidelity.APPROXIMATE,
         "Jittor returns the eager callable instead of a traced artifact.")
@@ -1562,7 +1624,10 @@ def install(ctx):
     _dynamo.assume_constant_result = _api_dynamo_assume_constant_result
     _dynamo.is_compiling = _api_dynamo_is_compiling
     _dynamo.is_dynamo_compiling = _api_dynamo_is_dynamo_compiling
-    _dynamo.config = _types2.SimpleNamespace()
+    _dynamo.config = _DynamoConfig(
+        recompile_limit=8,
+        accumulated_recompile_limit=256,
+    )
     _dynamo.mark_static_address = _api_dynamo_mark_static_address
     _dynamo.mark_dynamic = _api_dynamo_mark_dynamic
     _dynamo.maybe_mark_dynamic = _api_dynamo_maybe_mark_dynamic
@@ -1582,6 +1647,8 @@ def install(ctx):
     _dynamo.eval_frame = _eval_frame
     _modules["torch._dynamo.eval_frame"] = _eval_frame
     _dynamo_utils = _types2.ModuleType("torch._dynamo.utils")
+    _dynamo_utils.warn_once_cache = set()
+    _dynamo_utils.warn_once = _api_dynamo_warn_once
     _dynamo_utils.disable_cache_limit = _contextlib.nullcontext
     _dynamo_utils.counters = _collections.defaultdict(_collections.Counter)
     _dynamo_utils.is_compile_supported = _api_dynamo_is_compile_supported

@@ -7,22 +7,15 @@ bridge. Mutable dispatch state belongs to the active installation context.
 from __future__ import absolute_import
 
 import re
-from typing import Any, Optional, Tuple, cast
+from typing import Any, cast
 import jittor as jt
 from ..diagnostics import EXPECTED, swallowed
 from ..transaction import InstallTransaction, current_transaction, _MISSING
-from .autograd import snapshot_saved_storage_version
-from .library_metadata import (
-    Tag,
-    _CPU_DISPATCH_ORDER,
-    _CUDA_DISPATCH_ORDER,
-    _DEVICE_DISPATCH_KEYS,
-    _FAKE_ONLY_KEYS,
-    _argument_residency,
-    _dispatch_order,
-    _infer_schema,
-    _install_dispatch_key_surface,
+from ._library_dispatch import (
+    _AutogradContext, _FAKE_ONLY_KEYS, _LibraryAutograd, _argument_residency,
+    _call_with_registered_autograd, _device_type_to_dispatch_key, _dispatch_order,
 )
+from .library_metadata import Tag, _infer_schema, _install_dispatch_key_surface
 
 
 def _set_item(mapping, key, value):
@@ -39,96 +32,6 @@ def _set_attr(target, key, value):
         transaction.mutate_attr(target, key, value)
     else:
         setattr(target, key, value)
-
-
-class _AutogradContext:
-    """The ``ctx`` handed to a torch.library register_autograd backward."""
-
-    def __init__(self, saved_input_origins=None):
-        self._saved_tensors: Tuple[Any, ...] = ()
-        self._saved_versions: Tuple[Optional[Tuple[int, int, int]], ...] = ()
-        self._saved_input_origins = saved_input_origins or {}
-
-    def save_for_backward(self, *tensors):
-        origins = self._saved_input_origins
-        self._saved_tensors = tuple(origins.get(id(t), t) for t in tensors)
-        self._saved_versions = cast(
-            Tuple[Optional[Tuple[int, int, int]], ...],
-            tuple(snapshot_saved_storage_version(t) for t in self._saved_tensors),
-        )
-
-    @property
-    def saved_tensors(self):
-        import jittor as jt
-
-        for tensor, version in zip(self._saved_tensors, self._saved_versions):
-            if isinstance(tensor, jt.Var) and version is not None \
-                    and tuple(tensor._saved_storage_version()) != version:
-                raise RuntimeError(
-                    "one of the variables needed for gradient computation has "
-                    "been modified by an inplace operation")
-        return self._saved_tensors
-
-
-def _call_with_registered_autograd(op, function, args, kwargs):
-    """Run the forward inside a jt.Function so the registered backward runs.
-
-    ``register_autograd`` used to write ``op._backward`` and ``op._setup_context``
-    and nothing in the tree ever read them again.  A custom operator whose
-    forward leaves the tape (any op implemented with numpy, a C++ extension, or
-    an explicit stop_grad) therefore produced gradients of exactly zero, with
-    no error -- the model trained, and that operator never learned.
-    """
-    import jittor as jt
-
-    if getattr(jt.flags, "no_grad", 0):
-        return function(*args, **kwargs)
-    slots = [i for i, value in enumerate(args)
-             if isinstance(value, jt.Var) and value.requires_grad]
-    if not slots:
-        return function(*args, **kwargs)
-
-    return _LibraryAutograd(op, function, args, kwargs, slots)(
-        *[args[slot] for slot in slots])
-
-
-class _LibraryAutograd(jt.Function):
-    """One native taped call; configuration is copied into its call context."""
-
-    def __init__(self, op, function, args, kwargs, slots):
-        self.op, self.function = op, function
-        self.args, self.kwargs, self.slots = args, kwargs, slots
-
-    def execute(self, *taped):
-        full = list(self.args)
-        origins = {}
-        for slot, value in zip(self.slots, taped):
-            origins[id(value)] = self.args[slot]
-            full[slot] = value
-        self._ctx = _AutogradContext(origins)
-        output = self.function(*full, **self.kwargs)
-        # A registered backward, rather than the kernel's internal graph,
-        # owns differentiation. Under explicit-requires-grad policy a detached
-        # forward result stays stopped unless it is enabled before native tape
-        # construction. Integer/bool outputs remain non-differentiable.
-        # Enable gradients BEFORE setup_context so saving `output` via
-        # `ctx.save_for_backward(output)` snapshots the final Var identity.
-        from jittor._core.dtypes import dtype_name
-        outputs = output if isinstance(output, (tuple, list)) else (output,)
-        for value in outputs:
-            if isinstance(value, jt.Var) and dtype_name(value.dtype).startswith(
-                    ("float", "bfloat", "complex")):
-                value.start_grad()
-        if self.op._setup_context is not None:
-            self.op._setup_context(self._ctx, tuple(full), output)
-        return output
-
-    def grad(self, *grads):
-        produced = self.op._backward(self._ctx, *grads)
-        if not isinstance(produced, (tuple, list)):
-            produced = (produced,)
-        return tuple(produced[slot] if slot < len(produced) else None
-                     for slot in self.slots)
 
 
 class _RegisteredOp:
@@ -157,13 +60,13 @@ class _RegisteredOp:
 
     def has_kernel_for_dispatch_key(self, k):
         key = str(k.name if hasattr(k, "name") else k)
-        key = _DEVICE_DISPATCH_KEYS.get(key, key)
+        key = _device_type_to_dispatch_key(key)
         return key in self._implementations
 
     def register_impl(self, dispatch_key, function, allow_override=False):
         with InstallTransaction._lock:
             key = str(dispatch_key or "CompositeExplicitAutograd")
-            key = _DEVICE_DISPATCH_KEYS.get(key, key)
+            key = _device_type_to_dispatch_key(key)
             if key in self._implementations and not allow_override:
                 raise RuntimeError(
                     "operator %s::%s already has an implementation for %s"
@@ -278,7 +181,7 @@ class _AtenOpOverloadProxy:
 
     def has_kernel_for_dispatch_key(self, k):
         key = str(k.name if hasattr(k, "name") else k)
-        return key in ("CPU", "CUDA", "CompositeExplicitAutograd", "CompositeImplicitAutograd", "Autograd")
+        return _device_type_to_dispatch_key(key) in ("CPU", "CUDA", "PrivateUse1", "AutogradPrivateUse1", "CompositeExplicitAutograd", "CompositeImplicitAutograd", "Autograd")
 
     def __repr__(self):
         return "torch.ops.aten.%s.%s" % (
@@ -306,6 +209,20 @@ class _AtenOpProxy:
 
     def __call__(self, *args, **kwargs):
         return self.__getattr__("default")(*args, **kwargs)
+
+    def overloads(self):
+        """Return eager overload names without executing the operator.
+
+        The proxy cache also contains names probed by dispatch tables. Such
+        lookups do not register kernels or extend the operator schema.
+        """
+        if self._function is None:
+            return []
+        if self._name == "mm":
+            return ["default", "out"]
+        if self._name == "_assert_async":
+            return ["default", "msg"]
+        return ["default"]
 
     def __getattr__(self, overload):
         if overload.startswith("__") and overload.endswith("__"):
@@ -483,13 +400,16 @@ def define(qualname, schema, *, lib=None, tags=()):
     if not isinstance(qualname, str) or qualname.count("::") != 1:
         raise ValueError("operator name must have the form namespace::name")
     namespace, name = qualname.split("::")
-    if not namespace or not name or not re.fullmatch(r"\(.*\) -> .*", schema):
+    if (not namespace or not name or not isinstance(schema, str)
+            or not re.fullmatch(r"\(.*\) -> .*", schema)):
         raise ValueError("expected a qualified operator name and a nameless schema")
     target = lib if lib is not None else Library(namespace, "FRAGMENT")
     tags = (tags,) if isinstance(tags, Tag) else tuple(tags)
     with InstallTransaction._lock:
-        if target._op(name)._schema is not None:
-            raise RuntimeError(f"operator {target.ns}::{name} already has a schema")
+        existing = target._op(name)._schema
+        if existing is not None:
+            raise RuntimeError(f"operator {target.ns}::{name} already has a schema "
+                               f"(already defined as {existing})")
         target.define(name + schema, tags=tags)
 
 
@@ -506,7 +426,7 @@ def custom_op(name=None, fn=None, *args, **kwargs):
     recorded on the operator as ``_overridden_by_integration``.
     """
     def decorator(implementation):
-        namespace = op_name = None
+        namespace = op_name = op = None
         if isinstance(name, str) and "::" in name:
             namespace, op_name = name.split("::", 1)
             override = _integration_custom_op_overrides().get(name)
@@ -520,7 +440,7 @@ def custom_op(name=None, fn=None, *args, **kwargs):
         # torch 2.6+ returns a definition object whose methods register the
         # fake/kernel/autograd parts (`@op.register_fake`). Callers still call
         # the definition as the eager implementation.
-        return _CustomOpDef(implementation, namespace, op_name)
+        return _CustomOpDef(implementation, namespace, op_name, op)
 
     return decorator(fn) if fn is not None else decorator
 
@@ -528,12 +448,19 @@ def custom_op(name=None, fn=None, *args, **kwargs):
 class _CustomOpDef:
     """The object `torch.library.custom_op` returns from torch 2.6 on."""
 
-    def __init__(self, implementation, namespace=None, name=None):
+    def __init__(self, implementation, namespace=None, name=None, operator=None):
+        object.__setattr__(self, "_operator", operator)
         object.__setattr__(self, "_implementation", implementation)
         object.__setattr__(self, "_namespace", namespace)
         object.__setattr__(self, "_name", name)
 
     def __call__(self, *args, **kwargs):
+        op = object.__getattribute__(self, "_operator")
+        if op is not None:
+            # Route direct calls through the registered operator so device
+            # kernels, integration overrides, and autograd behave identically
+            # to calling via torch.ops.
+            return op(*args, **kwargs)
         return object.__getattribute__(self, "_implementation")(*args, **kwargs)
 
     def __getattr__(self, attribute):
@@ -567,10 +494,10 @@ class _CustomOpDef:
 
         return decorator
 
-    def register_autograd(self, fn):
+    def register_autograd(self, fn, *, setup_context=None):
         qualname = self._qualname()
         if qualname is not None:
-            register_autograd(qualname, fn)
+            register_autograd(qualname, fn, setup_context=setup_context)
         return fn
 
 
@@ -606,7 +533,9 @@ def impl(qualname, dispatch_types, func=None, *, lib=None):
             raise ValueError("operator name must have the form namespace::name")
         keys = (dispatch_types,) if isinstance(dispatch_types, str) else tuple(dispatch_types)
         for key in keys:
-            target.impl(name, function, dispatch_key=key)
+            # Public impl/register_kernel take device types as well as raw
+            # dispatch keys. Library.impl continues to take raw keys.
+            target.impl(name, function, dispatch_key=_device_type_to_dispatch_key(key))
         return function
 
     return decorator(func) if func is not None else decorator
@@ -728,7 +657,7 @@ def install_torch_library(torch_module, modules):
                           ("Library", "Tag", "define", "custom_op", "infer_schema", "register_fake",
                            "register_kernel", "impl", "register_autograd"),
                           Fidelity.APPROXIMATE,
-                          "Context-owned dispatcher uses actual tensor CPU/CUDA residency and "
+                          "Context-owned dispatcher uses actual tensor CPU/CUDA/NPU backend and "
                           "native Function/Var gradient graph; fake kernels are metadata only. "
                           "Schema inference supports the documented Python annotation subset.")
     register_api_bindings(library_module, "torch.library",

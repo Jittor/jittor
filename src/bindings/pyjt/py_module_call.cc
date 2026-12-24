@@ -389,6 +389,7 @@ std::map<std::tuple<int64, bool, bool, bool, bool, bool>, const string*> residua
 // may change between calls and must be read from the live dictionary.
 PyObject* hook_keys[5] = {};
 PyObject* fsdp_state_key = nullptr;
+PyObject* auto_replay_key = nullptr;
 PyObject* threshold_key = nullptr;
 PyObject* call_depth_key = nullptr;
 PyObject* call_depth_state_cached = nullptr;
@@ -3478,12 +3479,6 @@ PyObject* fast_module_call_fallback = nullptr;
 PyObject* py_int_zero = nullptr;
 PyObject* py_int_one = nullptr;
 
-inline bool auto_graph_replay_is_off() {
-    return !auto_graph_replay
-        || !runtime_flag_no_grad()
-        || (!runtime_flag_use_cuda() && accelerator_backend_id() != BackendId::Acl);
-}
-
 // Fast check of module shortcut prerequisites; sets `is_depth_zero` when the
 // call is outermost so the caller can manage depth=1 without Python frames.
 inline bool shortcut_vec(PyObject* module, const TypeInfo& info,
@@ -3531,7 +3526,11 @@ inline bool shortcut_vec(PyObject* module, const TypeInfo& info,
         Py_DECREF(raw_d);
         if (nz < 0) { PyErr_Clear(); return false; }
         if (nz == 0) {
-            if (!auto_graph_replay_is_off()) return false;
+            // The outer call owns replay policy on every backend. An ordinary
+            // grad-enabled call also retires any earlier inference recording.
+            if (auto_graph_replay && (runtime_flag_no_grad() ||
+                    PyDict_GetItem(dict, interned(auto_replay_key, "_auto_graph_replay"))))
+                return false;
             is_depth_zero = true;
             depth_holder_out = depth_borrowed;
         }

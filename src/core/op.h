@@ -144,7 +144,14 @@ struct Op : Node {
     void prepare_execution_on(JK& key, BackendId backend);
     void execute_prepared_on(JK& key, BackendId backend);
     void run_registered();
-    inline bool is_op(OpId id) const { return type_id() == id; }
+    // Graph inspection also visits unregistered diagnostic nodes. Zero is
+    // reserved for an unresolved definition and never matches an operator.
+    // Execution still requires type_id() or definition() to resolve strictly.
+    inline OpId type_id_if_registered() const {
+        if (!registered_definition) bind_definition(false);
+        return registered_op_id;
+    }
+    inline bool is_op(OpId id) const { return id && type_id_if_registered() == id; }
     
     Var* create_output(NanoVector shape, NanoString dtype);
     void init();

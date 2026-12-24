@@ -1,5 +1,6 @@
 """The import-time API surface torchao, transformers and peft touch."""
 import importlib
+import inspect
 import typing
 from types import SimpleNamespace
 
@@ -222,3 +223,54 @@ def test_inductor_config_holds_the_tuning_default():
     from torch._inductor.config import max_autotune_gemm_search_space
 
     assert max_autotune_gemm_search_space == "DEFAULT"
+
+
+def test_fullgraph_decorator_preserves_metadata_and_refuses_before_execution():
+    calls = []
+
+    @torch.compile(fullgraph=True, dynamic=True)
+    def kernel(value):
+        calls.append(value)
+        return value
+
+    assert kernel.__name__ == "kernel"
+    assert list(inspect.signature(kernel).parameters) == ["value"]
+    with pytest.raises(NotImplementedError, match="fullgraph"):
+        kernel(3)
+    assert calls == []
+    with pytest.raises(NotImplementedError, match="fullgraph"):
+        torch.compile(kernel.__wrapped__, fullgraph=True)
+
+
+def test_aten_overload_queries_do_not_dispatch_or_register_probed_names():
+    packet = torch.ops.aten.mm
+    assert packet.overloads() == ["default", "out"]
+    assert packet.out.overloadpacket is packet
+    packet.overloads().append("extra")
+    assert packet.overloads() == ["default", "out"]
+    assert torch.ops.aten.no_such_matrix_op.overloads() == []
+    left = torch.tensor([[2.0, 3.0]], device="cpu")
+    right = torch.tensor([[4.0], [5.0]], device="cpu")
+    out = torch.empty((1, 1), device="cpu")
+    assert packet.out(left, right, out=out) is out
+    assert packet.default(left, right).item() == out.item() == 23.0
+
+
+def test_custom_op_direct_and_dispatch_calls_share_setup_context():
+    @torch.library.custom_op("context_check::scale", mutates_args=())
+    def scale(x, factor):
+        return x.detach() * factor
+
+    def setup(ctx, inputs, output):
+        ctx.factor = inputs[1]
+
+    def backward(ctx, grad):
+        return grad * ctx.factor, None
+
+    scale.register_autograd(backward, setup_context=setup)
+    for fn in (scale, torch.ops.context_check.scale):
+        x = torch.tensor([2.0], requires_grad=True, device="cpu")
+        y = fn(x, 3.0)
+        assert y.item() == 6.0
+        grad, = torch.autograd.grad(y.sum(), (x,))
+        assert grad.item() == 3.0

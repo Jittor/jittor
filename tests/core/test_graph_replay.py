@@ -154,6 +154,78 @@ class _Strided(nn.Module):
             return h.transpose(1, 0)
 
 
+class TestCaptureFinalizers(unittest.TestCase):
+    def test_collection_inherits_but_does_not_modify_the_callers_context(self):
+        import gc
+        import weakref
+        from contextvars import ContextVar
+        from jittor._runtime.graphed_module import GraphedModule
+        from jittor._runtime.step_capture import StepCapture
+
+        marker = ContextVar("replay_cleanup")
+        for owner in (GraphReplay, StepCapture, GraphedModule):
+            with self.subTest(owner=owner.__name__):
+                observed = []
+
+                class Capture(owner):
+                    def invalidate(self):
+                        super().invalidate()
+                        observed.append(marker.get())
+                        # Model the context write made by a nested frontend
+                        # binding, without depending on a particular GC tick.
+                        marker.set("cleanup")
+
+                token = marker.set("caller")
+                try:
+                    capture = Capture(_Net())
+                    object.__setattr__(capture, "_cycle", capture)
+                    reference = weakref.ref(capture)
+                    del capture
+                    gc.collect()
+                    self.assertIsNone(reference())
+                    self.assertEqual(observed, ["caller"])
+                    self.assertEqual(marker.get(), "caller")
+                finally:
+                    marker.reset(token)
+
+    def test_invalidate_restores_use_cuda_and_device_id_when_cpu_caller_has_nonzero_device_id(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        class FakeFlags:
+            def __init__(self):
+                self.keep_graph = 0
+                self.use_cuda = 0
+                self.device_id = 1
+                self.history = []
+
+            def __setattr__(self, name, value):
+                super().__setattr__(name, value)
+                if name in ("use_cuda", "device_id", "keep_graph") and "history" in self.__dict__:
+                    self.history.append((name, value))
+
+        class FakeOutput:
+            is_finished = False
+            released = False
+
+            def _release_kept(self):
+                self.released = True
+
+        fake_flags = FakeFlags()
+        out = FakeOutput()
+        cap = SimpleNamespace(outputs=[out], use_cuda=1, device_id=0)
+        replay = GraphReplay(_Net())
+        replay._capture = cap
+        synced = []
+        with patch.object(jt, "flags", fake_flags),              patch.object(jt, "sync", side_effect=lambda pending, *a: synced.append((fake_flags.use_cuda, fake_flags.device_id))):
+            replay.invalidate()
+        self.assertTrue(out.released)
+        self.assertEqual(synced, [(1, 0)])
+        self.assertEqual(fake_flags.use_cuda, 0)
+        self.assertEqual(fake_flags.device_id, 1)
+        self.assertEqual(fake_flags.keep_graph, 0)
+
+
 @_test_preserve_policy(jt, 'keep_graph', 'auto_graph_replay')
 class TestGraphReplay(unittest.TestCase):
 

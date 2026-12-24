@@ -60,10 +60,12 @@ def _can_fast_clear_grads(opt, frontend):
     return ()
 
 
-def _clear_module_grad_slots(params):
+def _clear_module_grad_slots(params, canonical_types):
     """Clear stock gradient slots only for parameters in this module."""
     states = {}
     for p in params:
+        if type(p) not in canonical_types:
+            return False
         attrs = p.__dict__
         if "_jittor_fsdp2_entry" in attrs:
             return False
@@ -72,9 +74,10 @@ def _clear_module_grad_slots(params):
             continue
         if type(state) is not _TENSOR_OBJECT_STATE:
             return False
-        if state.grad is not None:
+        grad = state.grad
+        if grad is not None:
             # A finalizer can replace a child before its turn in the walk.
-            if getweakrefcount(state.grad):
+            if type(grad) not in canonical_types or getweakrefcount(grad):
                 return False
             states[id(p)] = state
     if not states:

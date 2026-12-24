@@ -1,4 +1,4 @@
-"""``torch.distributed.run`` facade backed by Jittor's native NCCL launcher.
+"""``torch.distributed.run`` facade backed by Jittor's native device launcher.
 
 The module exposes the part of PyTorch's ``torchrun`` surface that
 ``accelerate launch --multi_gpu`` uses: :func:`get_args_parser` (the parser
@@ -14,9 +14,9 @@ single-node worker group started by :mod:`jittor.distributed.launch`:
   ``--master-port``, ``--rdzv-endpoint`` (``host:port`` only), ``--standalone``,
   ``--module``, ``--no-python``, ``--log-dir``, the training script and its
   arguments.
-* ``CUDA_VISIBLE_DEVICES`` is left intact and each worker receives
-  ``LOCAL_RANK`` as its local rank, matching torchrun.  Device selection inside
-  the worker is Jittor's responsibility, as for ``jtrun``.
+* CUDA keeps the full visible-device list and rank-local index.
+  HCCL follows jtrun: each worker sees one physical NPU and uses local
+  device 0. The existing native launcher chooses HCCL, NCCL or CPU/Gloo.
 
 What is *not* provided, and is rejected before a worker starts rather than
 silently ignored:
@@ -345,14 +345,20 @@ def _native_launcher_argv(args):
             os.environ.get("JITTOR_HOME") or tempfile.gettempdir(),
             "torchrun", uuid.uuid4().hex)
 
+    # Preserve torchrun's CUDA rank scope while delegating the actual backend
+    # choice to Jittor: NCCL workers keep the full CUDA list and rank index,
+    # whereas HCCL workers are masked by jtrun to one physical NPU at rank 0.
+    from jittor.distributed.launch import _detect_backend
+    detected_backend = _detect_backend()
     native = [
-        "--backend", "nccl",
-        "--keep-visible-devices",
+        "--backend", "auto",
         "--nproc-per-node", str(nproc),
         "--master-addr", master_addr,
         "--master-port", str(master_port),
         "--log-dir", logdir,
     ]
+    if detected_backend == "nccl":
+        native.append("--keep-visible-devices")
     if standalone:
         native.append("--standalone")
     if getattr(args, "module", False):
