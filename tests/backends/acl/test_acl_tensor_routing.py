@@ -3,6 +3,7 @@
 import ast
 import numbers
 from contextlib import nullcontext
+from functools import wraps
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
@@ -276,54 +277,26 @@ class IndexingRouting(unittest.TestCase):
 
 class DomainRouting(unittest.TestCase):
     def test_misc_owners_call_their_explicit_tensor_keys(self):
-        calls = []
-        result = object()
+        import jittor as jt
+        from jittor.ops import advanced_indexing, numerical, scan, shape_ops
+        from _helpers.acl_routing import acl_registry
 
-        def dispatch(key, *args):
-            calls.append((key, args))
-            return result
-
-        class Var:
-            ndim = 2
-            shape = [2, 2]
-            dtype = SimpleNamespace(is_float=lambda: False, is_complex=lambda: False)
-
-            def numel(self):
-                return 4
-
-        jt = SimpleNamespace(Var=Var, misc=SimpleNamespace(_cumsum_dim=lambda dim, ndim: dim % ndim))
-        scan = mock.Mock(return_value=None)
-        owners = {
-            "numerical": {"all", "any"},
-            "shape_ops": {"flip", "split", "roll", "triu"},
-            "scan": {"cumsum", "cub_cumsum", "_cumsum_dim"},
-            "advanced_indexing": {"nonzero", "gather", "_scatter_into",
-                                  "_indexing_dim", "_indexing_index"},
-        }
-        owner = SimpleNamespace()
-        for module, names in owners.items():
-            bindings = {}
-            if module == "scan":
-                # A declined native scan should still reach the provider.
-                bindings.update(_SCAN_BOUND=True, _JT_SCAN=jt, _BACKEND_SCAN=scan)
-            elif module == "advanced_indexing":
-                bindings.update(_CUDA_INDEXING_LOADED=True, _core=SimpleNamespace())
-                names = names | {"_ensure_cuda_indexing"}
-            domain = definitions("ops/" + module + ".py", names,
-                                 jt=jt, Var=Var, try_dispatch=dispatch, **bindings)
-            for name in names:
-                setattr(owner, name, getattr(domain, name))
-        x = Var()
-        cases = [("all", (x,), "all"), ("any", (x,), "any"),
-                 ("flip", (x, -1), "flip"), ("nonzero", (x,), "nonzero"),
-                 ("split", (x, [1, 1]), "split"), ("cumsum", (x, -1), "cumsum"),
-                 ("cub_cumsum", (x, -1), "cumsum"), ("gather", (x, 0, x), "gather"),
-                 ("roll", (x, 1), "roll"), ("triu", (x, 0), "triu"),
-                 ("_scatter_into", (x, 0, x, x, "add"), "scatter")]
-        for name, args, key in cases:
-            self.assertIs(getattr(owner, name)(*args), result)
-            self.assertEqual(calls[-1][0], "tensor." + key)
-        scan.assert_called_once_with(x, 1, False)
+        x = jt.zeros((2, 2), dtype="int32")
+        cases = [
+            (numerical.all, (x,), "all"), (numerical.any, (x,), "any"),
+            (shape_ops.flip, (x, -1), "flip"), (advanced_indexing.nonzero, (x,), "nonzero"),
+            (shape_ops.split, (x, [1, 1]), "split"), (scan.cumsum, (x, -1), "cumsum"),
+            (scan.cub_cumsum, (x, -1), "cumsum"), (advanced_indexing.gather, (x, 0, x), "gather"),
+            (shape_ops.roll, (x, 1), "roll"), (shape_ops.triu, (x, 0), "triu"),
+            (advanced_indexing._scatter_into, (x, 0, x, x, "add"), "scatter"),
+        ]
+        for function, args, key in cases:
+            with self.subTest(key=key), acl_registry() as register:
+                provider = mock.Mock(return_value=object())
+                register("tensor." + key, provider)
+                self.assertIs(function(*args), provider.return_value)
+                provider.assert_called_once()
+                self.assertIs(provider.call_args.args[0], x)
 
     def test_builtin_adapters_keep_overloads_and_native_misses(self):
         calls, native = [], []
@@ -359,6 +332,101 @@ class DomainRouting(unittest.TestCase):
         self.assertEqual(native[-1], ((1, "int32"), {}))
 
     def test_concat_preserves_validation_and_dtype_promotion_before_provider(self):
+        import jittor as jt
+        from jittor.ops import concatenation
+        from _helpers.acl_routing import acl_registry
+
+        inputs = (jt.zeros((2, 2), dtype="int32"), jt.ones((2, 2), dtype="float32"))
+        kernel = mock.Mock(return_value=object())
+        with acl_registry() as register, \
+                mock.patch.object(concatenation, "select_kernel", wraps=concatenation.select_kernel,
+                                  _native_concat=None), \
+                mock.patch.object(concatenation, "_concat_bounded", wraps=concatenation._concat_bounded) as native:
+            register("tensor.concat", kernel)
+            self.assertIs(concatenation.concat(inputs, -1), kernel.return_value)
+            self.assertEqual(inputs[0].dtype, "int32")
+            with self.assertRaises(IndexError):
+                concatenation.concat(inputs, 3)
+            kernel.assert_called_once()
+            native.assert_not_called()
+
+            kernel.return_value = None
+            result = concatenation.concat(inputs, -1)
+            native.assert_called_once_with(inputs, 1, "float32")
+            self.assertEqual(kernel.call_count, 2)
+            for call in kernel.call_args_list:
+                values, axis = call.args
+                self.assertEqual([value.dtype for value in values], ["float32", "float32"])
+                self.assertEqual(axis, 1)
+            np.testing.assert_array_equal(result.numpy(), [[0, 0, 1, 1], [0, 0, 1, 1]])
+
+
+    def test_isolated_misc_owners_call_their_explicit_tensor_keys(self):
+        calls = []
+        result = object()
+
+        def dispatch(key, *args):
+            calls.append((key, args))
+            return result
+
+        class Var:
+            requires_grad = True
+            ndim = 2
+            shape = [2, 2]
+            dtype = SimpleNamespace(is_float=lambda: False, is_complex=lambda: False)
+
+            def numel(self):
+                return 4
+
+        jt = SimpleNamespace(
+            Var=Var, misc=SimpleNamespace(_cumsum_dim=lambda dim, ndim: dim % ndim),
+            flags=SimpleNamespace(no_grad=False), no_grad=mock.MagicMock(),
+        )
+        scan = mock.Mock(return_value=None)
+        owners = {
+            "numerical": {"all", "any"},
+            "shape_ops": {"flip", "split", "roll", "triu"},
+            "scan": {"cumsum", "cub_cumsum", "_cumsum_dim", "_preserve_scan_grad"},
+            "advanced_indexing": {"nonzero", "gather", "_scatter_into",
+                                  "_indexing_dim", "_indexing_index"},
+        }
+        owner = SimpleNamespace()
+        for module, names in owners.items():
+            bindings = {}
+            if module == "scan":
+                # A declined native scan should still reach the provider.
+                bindings.update(_SCAN_BOUND=True, _JT_SCAN=jt, _BACKEND_SCAN=scan, _wraps=wraps)
+            elif module == "advanced_indexing":
+                bindings.update(_CUDA_INDEXING_LOADED=True, _core=SimpleNamespace())
+                names = names | {"_ensure_cuda_indexing"}
+            domain = definitions("ops/" + module + ".py", names,
+                                 jt=jt, Var=Var, try_dispatch=dispatch, **bindings)
+            for name in names:
+                setattr(owner, name, getattr(domain, name))
+        x = Var()
+        cases = [("all", (x,), "all"), ("any", (x,), "any"),
+                 ("flip", (x, -1), "flip"), ("nonzero", (x,), "nonzero"),
+                 ("split", (x, [1, 1]), "split"), ("cumsum", (x, -1), "cumsum"),
+                 ("cub_cumsum", (x, -1), "cumsum"), ("gather", (x, 0, x), "gather"),
+                 ("roll", (x, 1), "roll"), ("triu", (x, 0), "triu"),
+                 ("_scatter_into", (x, 0, x, x, "add"), "scatter")]
+        for name, args, key in cases:
+            self.assertIs(getattr(owner, name)(*args), result)
+            self.assertEqual(calls[-1][0], "tensor." + key)
+        scan.assert_called_once_with(x, 1, False)
+        jt.no_grad.assert_not_called()
+
+        # The real scan wrapper also has to reach the provider for a stopped input.
+        stopped = Var()
+        stopped.requires_grad = False
+        self.assertIs(owner.cumsum(stopped, -1), result)
+        self.assertEqual(calls[-1], ("tensor.cumsum", (stopped, 1)))
+        self.assertEqual(scan.call_args_list, [mock.call(x, 1, False), mock.call(stopped, 1, False)])
+        jt.no_grad.assert_called_once_with()
+        jt.no_grad.return_value.__enter__.assert_called_once_with()
+        jt.no_grad.return_value.__exit__.assert_called_once_with(None, None, None)
+
+    def test_isolated_concat_preserves_validation_and_dtype_promotion_before_provider(self):
         class Var:
             shape = [2, 2]
 
@@ -386,7 +454,7 @@ class DomainRouting(unittest.TestCase):
             return result
 
         jt = SimpleNamespace(flag_scope=lambda **kwargs: nullcontext(),
-                             flags=SimpleNamespace(amp_reg=0),
+                             flags=SimpleNamespace(amp_reg=0, keep_graph=0, no_grad=False),
                              amp_flags=SimpleNamespace(keep_reduce=4),
                              binary_dtype_infer=lambda *args: "float32")
         # Keep the real validation/selection/decline continuation. Only the
