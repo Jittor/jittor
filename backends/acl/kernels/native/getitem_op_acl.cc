@@ -57,8 +57,23 @@ namespace jittor
     void IndexOpRunner::executeOp(AclOpRegistry::const_iterator &it)
     {
         auto input_num = in_.size();
-        auto indexTensorList = aclCreateTensorList(&inputTensors[1], input_num - 1);
-        ret = aclnnIndexGetWorkspaceSize(inputTensors[0], indexTensorList, outputTensors[0], &workspaceSize, &executor);
+        struct TensorListGuard {
+            aclTensorList *list = nullptr;
+            std::vector<aclTensor *> *owned = nullptr;
+            ~TensorListGuard() {
+                if (list) {
+                    if (owned && owned->size() > 1) {
+                        std::fill(owned->begin() + 1, owned->end(), nullptr);
+                    }
+                    aclDestroyTensorList(list);
+                }
+            }
+        } indexTensorListGuard{
+            aclCreateTensorList(&inputTensors[1], input_num - 1),
+            &inputTensors,
+        };
+        USER_CHECK(indexTensorListGuard.list != nullptr) << "ACL Index tensor list creation failed";
+        ret = aclnnIndexGetWorkspaceSize(inputTensors[0], indexTensorListGuard.list, outputTensors[0], &workspaceSize, &executor);
 
         launch(ret, aclnnIndex, true);
         return;

@@ -6,10 +6,10 @@ namespace jittor
 {
     struct TruthReduceOpRunner : public BaseOpRunner
     {
-        explicit TruthReduceOpRunner(bool reduce_all);
+        explicit TruthReduceOpRunner(bool reduce_all = false);
+        bool reduce_all;
 
     protected:
-        bool reduce_all;
         ReduceAttr *attr;
 
         void setupOutputDesc() override;

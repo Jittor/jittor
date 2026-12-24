@@ -449,7 +449,9 @@ def live_fused_update(impl, lr, steps, indices, read_lr, frozen, found_inf=None,
         def refresh_packed():
             betas, decay, epsilon = frozen()
             return pack(float(steps[first]), float(read_lr()), betas, decay, epsilon)
-        return live_array(refresh_packed(), refresh_packed, dtype=dtype)
+        packed = live_array(refresh_packed(), refresh_packed, dtype=dtype)
+        packed._step_capture_live_header = True
+        return packed
     if live_hyper:
         def refresh():
             betas, decay, epsilon = frozen()
@@ -461,6 +463,7 @@ def live_fused_update(impl, lr, steps, indices, read_lr, frozen, found_inf=None,
         hyper = live_array([float(steps[first]), float(read_lr())],
                            lambda: [float(steps[first]), float(read_lr())])
     if found_inf is None:
+        hyper._step_capture_live_header = True
         return hyper
     skipped = getattr(owner, "_amp_skipped_steps", None)
     if skipped is None:
@@ -473,6 +476,7 @@ def live_fused_update(impl, lr, steps, indices, read_lr, frozen, found_inf=None,
         parts.append(hyper[3:])
     hyper = jt.concat(parts)
     skipped.update(skipped + found)
+    hyper._step_capture_live_header = True
     return hyper
 
 

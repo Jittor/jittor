@@ -182,9 +182,20 @@ namespace jittor
         aclScalar *alpha = index_add_unit_scalar(get_dtype(out_[0]->dtype()));
         if (in_.size() == 3)
         {
-            // Direct index_add: inputs: self(0), index(1), source(2); output: out(0)
+            // Direct index_add: inputs: self(0), index(1), source(2); output: out(0).
+            // CANN aclnnIndexAdd mutates self in place even when out != self.
+            // Copy self -> out first and pass out as both self and out so the
+            // input buffer stays untouched (skipping copy when aliased in-place).
+            CHECK(in_[0]->is_contiguous());
+            CHECK(in_[0]->size == out_[0]->size);
+            if (out_[0]->mem_ptr != in_[0]->mem_ptr && out_[0]->size > 0)
+            {
+                auto copied = aclrtMemcpyAsync(out_[0]->mem_ptr, out_[0]->size,
+                    in_[0]->mem_ptr, in_[0]->size, ACL_MEMCPY_DEVICE_TO_DEVICE, aclstream);
+                CHECK(copied == ACL_SUCCESS) << "IndexAdd base copy failed: " << copied;
+            }
             ret = aclnnIndexAddGetWorkspaceSize(
-                inputTensors[0], attr->dim, inputTensors[1], inputTensors[2],
+                outputTensors[0], attr->dim, inputTensors[1], inputTensors[2],
                 alpha, outputTensors[0], &workspaceSize, &executor);
             launch(ret, aclnnIndexAdd, true);
             return;

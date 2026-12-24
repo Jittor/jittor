@@ -11,7 +11,10 @@ from .ops.clamp_op import ClampACL
 from .ops.triu_op import TriuACL
 from .ops.flip_op import FlipACL
 from .ops.concat_op import ConcatACL, SplitWithSizeACL
-from .ops.gather_scatter_op import GatherACL, ScatterACL
+from .ops.gather_scatter_op import (
+    GatherACL, IndexAddACL, ScatterACL,
+    ScatterReduceExtremumACL, scatter_reduce_extremum_forward,
+)
 from .ops.embedding_op import EmbeddingACL
 from .ops.truth_reduce_op import truth_reduce
 from .ops.cumsum_op import CumsumACL
@@ -30,7 +33,7 @@ def topk_supported(input, k, dim=-1, largest=True, sorted=True):
     soc = soc_name()
     is_310p = soc.startswith("Ascend310P")
     is_910b = soc.startswith("Ascend910B")
-    if not (bool(jt.flags.no_grad) and (is_310p or is_910b)):
+    if not ((bool(jt.flags.no_grad) or input.is_stop_grad()) and (is_310p or is_910b)):
         return False
     allowed_dts = ("float16", "bfloat16", "float32") if is_910b else ("float16", "float32")
     return (input.ndim == 2 and all(int(size) > 0 for size in input.shape)
@@ -72,12 +75,18 @@ def _dt_in(var, allowed):
 
 
 def triu_acl(x, diagonal=0):
+    fast = getattr(TriuACL, "_acl_fast_emit", None)
+    if fast is not None and (getattr(jt.flags, "no_grad", 0) or x.is_stop_grad()):
+        return fast(x, diagonal)
     return TriuACL()(x, diagonal)
 
 
 def tril_acl(input, diagonal=0):
     if input.ndim >= 2 and _dt_in(input, _ACL_FLOAT_AND_INT_DTYPES):
         from .ops.triu_op import TrilACL
+        fast = getattr(TrilACL, "_acl_fast_emit", None)
+        if fast is not None and (getattr(jt.flags, "no_grad", 0) or input.is_stop_grad()):
+            return fast(input, diagonal)
         return TrilACL.apply(input, diagonal)
     return None
 
@@ -85,6 +94,9 @@ def tril_acl(input, diagonal=0):
 def diag_acl(x, diagonal=0):
     if x.ndim in (1, 2) and x.numel() > 0 and _dt_in(x, _ACL_FLOAT_AND_INT_DTYPES):
         from .ops.triu_op import DiagACL
+        fast = getattr(DiagACL, "_acl_fast_emit", None)
+        if fast is not None and (getattr(jt.flags, "no_grad", 0) or x.is_stop_grad()):
+            return fast(x, diagonal)
         return DiagACL.apply(x, diagonal)
     return None
 
@@ -283,6 +295,9 @@ def embedding_acl(
             return None
         if padding_idx >= num_embeddings:
             return None
+    fast = getattr(EmbeddingACL, "_acl_fast_emit", None)
+    if fast is not None and (getattr(jt.flags, "no_grad", 0) or weight.is_stop_grad()):
+        return fast(input, weight)
     return EmbeddingACL(padding_idx, scale_grad_by_freq)(input, weight)
 
 
@@ -334,9 +349,142 @@ _ORIG_SCATTER_ACL = (
 _SCATTER_FAST_INFER = getattr(_ORIG_SCATTER_ACL, "_fast_infer", None)
 
 
+_INDEX_ADD_ACL_DTYPES = ("float32", "float16", "bfloat16", "int32", "int64")
+_SCATTER_INDEX_DTYPES = ("int32", "int64")
+
+
+def _contiguous_if_needed(var):
+    return var if var._storage_is_contiguous() else var.contiguous()
+
+
+def _acl_index_add_dtype_ok(dtype_name):
+    if dtype_name == "bfloat16":
+        return supports_bfloat16()
+    return dtype_name in _INDEX_ADD_ACL_DTYPES
+
+
+def _extract_broadcast_1d_index(index, dim):
+    """Return a 1-D index Var along ``dim`` iff ``index`` is broadcast-constant on every other axis."""
+    ndim = index.ndim
+    if ndim <= 0:
+        return None
+    dim = int(dim)
+    if dim < 0:
+        dim += ndim
+    if dim < 0 or dim >= ndim:
+        return None
+    dim_len = int(index.shape[dim])
+    if all(int(index.shape[a]) == 1 for a in range(ndim) if a != dim):
+        return index.reshape((dim_len,))
+
+    # Broadcast view (finished stride-0 view OR pending broadcast_to with
+    # expand_is_view=True whose storage strides are already populated by
+    # BroadcastToOp::infer_shape). Verify stride == 0 on every non-`dim` axis
+    # with extent > 1 so explicit-dims broadcasts such as
+    # `jt.broadcast(idx1d, (N, N), dims=[1])` are never misrouted for `dim=1`.
+    if not index._storage_is_contiguous():
+        strides = index._storage_strides()
+        if (len(strides) == ndim
+                and all(int(strides[a]) == 0 for a in range(ndim)
+                        if a != dim and int(index.shape[a]) > 1)):
+            if not index.is_finished and index._producer_name() == "broadcast_to":
+                ins = index._inputs()
+                if ins and isinstance(ins[0], jt.Var):
+                    base = ins[0]
+                    if (base.ndim == ndim
+                            and int(base.shape[dim]) == dim_len
+                            and all(int(base.shape[a]) == 1 for a in range(ndim) if a != dim)):
+                        return base.reshape((dim_len,))
+                    if base.ndim == 1 and int(base.shape[0]) == dim_len:
+                        return base
+            sel = [0] * ndim
+            sel[dim] = slice(None)
+            return index[tuple(sel)]
+
+    # Pending non-view lazy broadcast_to (e.g. 1-element source or dynamic shape
+    # without view strides). Only accept when every non-`dim` axis of the source
+    # is statically 1 (same rank) or the source is a 1-element constant; never
+    # infer axis alignment for a multi-element 1-D source without verified
+    # strides because `jt.broadcast(x, shape, dims=[...])` can map axis 0 onto
+    # an arbitrary output axis.
+    cur = index
+    for _ in range(2):
+        if cur.is_finished or cur._producer_name() != "broadcast_to":
+            break
+        ins = cur._inputs()
+        if not ins:
+            break
+        base = ins[0]
+        if not isinstance(base, jt.Var):
+            break
+        if base.ndim == 1 and int(base.shape[0]) == 1 and dim_len == 1:
+            return base
+        if (base.ndim == ndim
+                and int(base.shape[dim]) == dim_len
+                and all(int(base.shape[a]) == 1 for a in range(ndim) if a != dim)):
+            return base.reshape((dim_len,))
+        if base.ndim != ndim:
+            break
+        cur = base
+    return None
+
+
+def index_add_acl(x, dim, index, source, alpha=1):
+    if not (isinstance(x, jt.Var) and isinstance(index, jt.Var) and isinstance(source, jt.Var)):
+        return None
+    if index.ndim != 1 or source.ndim != x.ndim:
+        return None
+    x_dt = _jittor_dtype_name(x.dtype)
+    if x_dt != _jittor_dtype_name(source.dtype) or not _acl_index_add_dtype_ok(x_dt):
+        return None
+    idx_dt = _jittor_dtype_name(index.dtype)
+    if idx_dt not in _SCATTER_INDEX_DTYPES:
+        return None
+    dim = int(dim)
+    if dim < 0:
+        dim += x.ndim
+    if dim < 0 or dim >= x.ndim:
+        return None
+    if (int(source.shape[dim]) != int(index.shape[0])
+            or any(int(source.shape[a]) != int(x.shape[a]) for a in range(x.ndim) if a != dim)):
+        return None
+    if int(index.shape[0]) == 0 or int(x.numel()) == 0:
+        return x.clone()
+    if alpha == 1:
+        src = source
+    else:
+        src = source * alpha
+        if _jittor_dtype_name(src.dtype) != x_dt:
+            if x_dt in ("float16", "bfloat16"):
+                src = src.cast(x.dtype)
+            else:
+                return None
+    x_c = _contiguous_if_needed(x)
+    idx_c = _contiguous_if_needed(index)
+    src_c = _contiguous_if_needed(src)
+    if getattr(jt.flags, "no_grad", 0):
+        return IndexAddACL._emit(x_c, dim, idx_c, src_c)
+    return IndexAddACL()(x_c, dim, idx_c, src_c)
+
+
 def scatter_acl(input, dim, index, src, reduce="void"):
     if not isinstance(src, jt.Var):
         src = jt.full(index.shape, src, input.dtype)
+    norm_dim = int(dim)
+    if isinstance(input, jt.Var) and norm_dim < 0:
+        norm_dim += input.ndim
+    if (reduce == "add"
+            and isinstance(input, jt.Var) and isinstance(index, jt.Var)
+            and 0 <= norm_dim < input.ndim
+            and _jittor_dtype_name(input.dtype) == _jittor_dtype_name(src.dtype)
+            and tuple(int(s) for s in index.shape) == tuple(int(s) for s in src.shape)
+            and all(int(index.shape[a]) == int(input.shape[a])
+                    for a in range(input.ndim) if a != norm_dim)):
+        idx1d = _extract_broadcast_1d_index(index, norm_dim)
+        if idx1d is not None:
+            fast = index_add_acl(input, norm_dim, idx1d, src, 1)
+            if fast is not None:
+                return fast
     if (
         getattr(jt.flags, "no_grad", 0)
         and ScatterACL is _ORIG_SCATTER_ACL
@@ -344,6 +492,73 @@ def scatter_acl(input, dim, index, src, reduce="void"):
     ):
         return _SCATTER_FAST_INFER(input, dim, index, src, reduce)
     return ScatterACL()(input, dim, index, src, reduce)
+
+
+def scatter_reduce_acl(x, dim, index, src, reduce, include_self=True):
+    """On-device ACL scatter_reduce (sum/mean/prod/amax/amin) with zero CPU fallback."""
+    if not (isinstance(x, jt.Var) and isinstance(index, jt.Var) and isinstance(src, jt.Var)):
+        return None
+    x_dt = _jittor_dtype_name(x.dtype)
+    if x_dt != _jittor_dtype_name(src.dtype) or not _acl_index_add_dtype_ok(x_dt):
+        return None
+    if _jittor_dtype_name(index.dtype) not in _SCATTER_INDEX_DTYPES:
+        return None
+    if int(x.numel()) == 0 or int(index.numel()) == 0:
+        return x.clone()
+
+    dim = int(dim)
+    if dim < 0:
+        dim += x.ndim
+    if dim < 0 or dim >= x.ndim:
+        return None
+    is_int = x_dt in ("int32", "int64")
+    is_float = x_dt in ("float16", "bfloat16", "float32")
+
+    if reduce in ("sum", "add"):
+        if include_self:
+            return scatter_acl(x, dim, index, src, "add")
+        contrib = scatter_acl(jt.zeros(x.shape, x.dtype), dim, index, src, "add")
+        hit = scatter_acl(
+            jt.zeros(x.shape, "float32"), dim, index, jt.ones(index.shape, "float32"), "add"
+        ) > 0
+        return jt.ternary(hit, contrib, x)
+
+    if reduce == "mean":
+        cnt_dt = x.dtype if is_int else "float32"
+        count = scatter_acl(jt.zeros(x.shape, cnt_dt), dim, index, jt.ones(index.shape, cnt_dt), "add")
+        s = scatter_acl(jt.zeros(x.shape, x.dtype), dim, index, src, "add")
+        ones_x = jt.ones(x.shape, cnt_dt)
+        if include_self:
+            denom = count + ones_x
+            if is_int:
+                return jt.floor_divide(x + s, denom).cast(x.dtype)
+            return ((x.float32() + s.float32()) / denom).cast(x.dtype) if x_dt != "float32" else (x + s) / denom
+        hit = count > 0
+        safe_count = count.maximum(ones_x)
+        if is_int:
+            return jt.ternary(hit, jt.floor_divide(s, safe_count).cast(x.dtype), x)
+        avg = (s.float32() / safe_count).cast(x.dtype) if x_dt != "float32" else s / safe_count
+        return jt.ternary(hit, avg, x)
+
+    if reduce in ("prod", "multiply"):
+        if not getattr(jt.flags, "no_grad", 0):
+            return None
+        if include_self:
+            return scatter_acl(x, dim, index, src, "mul")
+        contrib = scatter_acl(jt.ones(x.shape, x.dtype), dim, index, src, "mul")
+        hit = scatter_acl(
+            jt.zeros(x.shape, "float32"), dim, index, jt.ones(index.shape, "float32"), "add"
+        ) > 0
+        return jt.ternary(hit, contrib, x)
+
+    if reduce in ("amax", "max", "maximum", "amin", "min", "minimum"):
+        is_max = reduce in ("amax", "max", "maximum")
+        if (is_float and not getattr(jt.flags, "no_grad", 0)
+                and (not x.is_stop_grad() or not src.is_stop_grad())):
+            return ScatterReduceExtremumACL()(x, src, dim, index, include_self, is_max)
+        return scatter_reduce_extremum_forward(x, dim, index, src, include_self, is_max)
+
+    return None
 
 
 def arg_reduce_acl(input, op, dim, keepdims=False):
@@ -376,6 +591,12 @@ def arg_reduce_acl(input, op, dim, keepdims=False):
 
 
 def where_acl(condition, x=None, y=None):
+    fast = getattr(WhereACL, "_acl_fast_emit", None)
+    if y is not None and fast is not None:
+        x_stop = (not isinstance(x, jt.Var)) or x.is_stop_grad()
+        y_stop = (not isinstance(y, jt.Var)) or y.is_stop_grad()
+        if getattr(jt.flags, "no_grad", 0) or (x_stop and y_stop):
+            return fast(condition, x, y)
     return WhereACL()(condition, x, y)
 
 

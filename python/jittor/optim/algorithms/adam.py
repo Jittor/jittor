@@ -99,19 +99,58 @@ def _supports_acl_fused_adamw(active):
     return True
 
 
+def _is_live_adam_header(lr):
+    """True iff ``lr`` is a multi-element live capture header, not a scalar tensor LR."""
+    return (
+        isinstance(lr, jt.Var)
+        and (
+            getattr(lr, "_step_capture_live_header", False)
+            or (lr.ndim == 1 and int(lr.numel()) in (2, 3, 7))
+        )
+    )
+
+
 def _acl_fused_adamw_updates(entries, lr, beta1, beta2, weight_decay, eps):
+    from jittor._core.var import device_scope_like
     from jittor.backends.acl.kernels.ops.adamw_op import fused_adamw_acl
 
+    hyper = lr if _is_live_adam_header(lr) else None
+    scalar_lr_var = lr if (hyper is None and isinstance(lr, jt.Var)) else None
+    if scalar_lr_var is not None and int(scalar_lr_var.numel()) != 1:
+        raise ValueError(
+            f"ACL fused AdamW expects scalar LR or live header of length 2/3/7, got shape {tuple(scalar_lr_var.shape)}"
+        )
     results = [None] * len(entries)
     buckets = {}
     for index, entry in enumerate(entries):
-        buckets.setdefault((dtype_name(entry[0].dtype), int(entry[4])), []).append(
-            (index,) + entry[:4])
-    for (_, step_value), bucket in buckets.items():
-        # CANN aclnnApplyAdamWV2 treats step as 0-based (increments step ->
-        # step + 1 internally for bias correction), matching
-        # test_native_fused_adamw_bfloat16_two_steps.
-        step = jt.array(float(step_value), dtype="float32").stop_grad()
+        dev_key = _effective_device(entry[0])
+        key = (dev_key, dtype_name(entry[0].dtype), 0 if hyper is not None else int(entry[4]))
+        buckets.setdefault(key, []).append((index,) + entry[:4])
+    for (dev_key, _, step_value), bucket in buckets.items():
+        if hyper is not None:
+            step = hyper if (dev_key < 0 or int(getattr(hyper, "device_id", -1)) == dev_key) else hyper.to_device(dev_key)
+            lr_val = 0.0
+        elif scalar_lr_var is not None:
+            # Normal 0-D / 1-element scalar tensor LR (e.g. jt.array(1e-2) or
+            # torch.tensor(1e-2)): pack into a 2-element device header
+            # [step_1based, lr] on the bucket's ACL device instead of
+            # misclassifying it as a captured step counter with lr_val=0.0.
+            with device_scope_like(bucket[0][1], prefer_reference=True):
+                step_1based = jt.array([float(step_value + 1)], dtype="float32").stop_grad()
+                lr_1d = scalar_lr_var.float32().reshape((1,)).stop_grad()
+                if dev_key >= 0 and (
+                    int(getattr(lr_1d, "placement_backend", -1)) == 0
+                    or int(getattr(lr_1d, "device_id", -1)) != dev_key
+                ):
+                    lr_1d = lr_1d.to_device(dev_key)
+                step = jt.concat([step_1based, lr_1d], dim=0).stop_grad()
+            lr_val = 0.0
+        else:
+            # CANN aclnnApplyAdamWV2 treats step as 0-based (increments step ->
+            # step + 1 internally for bias correction), matching
+            # test_native_fused_adamw_bfloat16_two_steps.
+            step = jt.array(float(step_value), dtype="float32").stop_grad()
+            lr_val = float(lr)
         # Newly initialized moments are broadcast-zero views. The in-place
         # CANN update needs independent dense state; returned states are
         # published back to the optimizer below. Gradients are read-only and
@@ -121,13 +160,16 @@ def _acl_fused_adamw_updates(entries, lr, beta1, beta2, weight_decay, eps):
             [item[2] if item[2]._storage_is_contiguous() else item[2].contiguous() for item in bucket],
             [item[3] if item[3]._storage_is_contiguous() else item[3].contiguous() for item in bucket],
             [item[4] if item[4]._storage_is_contiguous() else item[4].contiguous() for item in bucket],
-            step, lr, beta1, beta2, weight_decay, eps)
+            step, lr_val, beta1, beta2, weight_decay, eps)
         for output_index, item in enumerate(bucket):
             results[item[0]] = tuple(
                 values[output_index] for values in updated)
     return results
 
 
+_acl_fused_adamw_updates.accepts_live_step = True
+_acl_fused_adamw_updates.accepts_live_hyperparameters = True
+_acl_fused_adamw_updates.live_hyperparameter_dtype = "float32"
 _acl_fused_adamw_updates._is_builtin_acl_fused_adamw = True
 register_kernel(
     "optim.adamw_fused",
@@ -394,7 +436,10 @@ class AdamW(Optimizer):
                     candidate = select_kernel("optim.adamw_fused", active)
                     if candidate is not None and (
                         not isinstance(lr, jt.Var)
-                        or getattr(candidate, "accepts_live_hyperparameters", False)
+                        or (
+                            getattr(candidate, "accepts_live_hyperparameters", False)
+                            and _is_live_adam_header(lr)
+                        )
                     ):
                         fused = candidate
             if fused is not None:

@@ -601,6 +601,12 @@ def _optimizer_write_scope():
     one sweep before the group covers them; the stores then only materialize
     their own source.
     """
+    if _step_capture.active():
+        # Captured optimizer stores stay symbolic until StepCapture commits
+        # the whole step; flushing here would run the kept graph mid-step and
+        # double-apply earlier parameter groups on multi-group optimizers.
+        yield
+        return
     _owner.jt.sync_all()
     _OPTIMIZER_WRITES[0] += 1
     try:

@@ -87,4 +87,20 @@ namespace jittor
     public:
         NLLLossBackwardOpRunner();
     };
+
+    class CrossEntropyNLLOpRunner : public BaseOpRunner
+    {
+    protected:
+        void executeOp(AclOpRegistry::const_iterator &it) override;
+    public:
+        CrossEntropyNLLOpRunner();
+    };
+
+    class CrossEntropyNLLBackwardOpRunner : public BaseOpRunner
+    {
+    protected:
+        void executeOp(AclOpRegistry::const_iterator &it) override;
+    public:
+        CrossEntropyNLLBackwardOpRunner();
+    };
 }

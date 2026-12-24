@@ -2,12 +2,36 @@
 import jittor as jt
 from ._code import acl_emit, acl_program
 
+_SORT_PROGRAMS = {}
 _ARGSORT_PROGRAMS = {}
 _KTH_PROGRAMS = {}
 _MEDIAN_PROGRAM = [None]
 _MEDIAN_DIM_PROGRAMS = {}
 _SEARCH_PROGRAMS = {}
 _UNIQUE_PROGRAMS = {}
+
+
+def sort_acl_call(x, dim, descending=False, stable=False):
+    dt = str(x.dtype).replace("torch.", "")
+    cast_bf16 = dt == "bfloat16"
+    src = x.cast("float32") if cast_bf16 else x
+    key = (int(dim), bool(descending), bool(stable))
+    prog = _SORT_PROGRAMS.get(key)
+    if prog is None:
+        prog = acl_program(
+            "Sort", 1, 2,
+            attributes={
+                "stable": bool(stable),
+                "dim": int(dim),
+                "descending": bool(descending),
+            },
+        )
+        _SORT_PROGRAMS[key] = prog
+    src_c = src if src._storage_is_contiguous() else src.contiguous()
+    vals, indices = acl_emit(prog, [src_c], [src_c.dtype, "int64"], [src_c.shape, src_c.shape])
+    if cast_bf16:
+        vals = vals.cast("bfloat16")
+    return vals, indices
 
 
 def argsort_acl_call(x, dim, descending):

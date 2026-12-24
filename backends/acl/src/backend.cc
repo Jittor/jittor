@@ -355,6 +355,7 @@ void* compute_stream(int device) {
 // A capture that cannot start or close is not an error: the caller keeps
 // launching operator by operator, as it did before.
 std::atomic<int> live_graphs{0};
+std::atomic<int> capturing_graphs{0};
 
 // The last graph gone: what was kept for the recordings can go too.
 void graph_gone() {
@@ -362,6 +363,7 @@ void graph_gone() {
     acl_workspace_release_retired();
     acl_scalar_cache_release_retired();
     acl_foreach_coefficients_release_retired();
+    acl_adamw_descs_release_retired();
 }
 
 bool graph_capture_begin(int device) {
@@ -377,7 +379,10 @@ bool graph_capture_begin(int device) {
     });
     // Counted from the start of the recording: what the recording reads has
     // to be kept from then on.
-    if (started) live_graphs.fetch_add(1, std::memory_order_acq_rel);
+    if (started) {
+        live_graphs.fetch_add(1, std::memory_order_acq_rel);
+        capturing_graphs.fetch_add(1, std::memory_order_acq_rel);
+    }
     return started;
 }
 
@@ -392,6 +397,9 @@ void* graph_capture_end(int device) {
             model = nullptr;
         }
     });
+    int cur_cap = capturing_graphs.load(std::memory_order_acquire);
+    while (cur_cap > 0 && !capturing_graphs.compare_exchange_weak(
+            cur_cap, cur_cap - 1, std::memory_order_acq_rel, std::memory_order_acquire)) {}
     if (!model) graph_gone();
     return reinterpret_cast<void*>(model);
 }
@@ -996,6 +1004,8 @@ bool acl_backend_is_alive() noexcept {
 }
 
 int acl_live_graphs() { return live_graphs.load(std::memory_order_acquire); }
+
+bool acl_graph_capture_active() { return capturing_graphs.load(std::memory_order_acquire) > 0; }
 
 void shutdown_acl_backend() noexcept {
     try {

@@ -1665,10 +1665,11 @@ def stack(tensors, dim=0, *, axis=None, out=None):
                             and t.device_id == dev_id
                             for t in values)):
                 _acl_stack_ok = False
-                if (not is_meta_stack and pb == 2 and nd + 1 <= 8 and first.numel() > 0
+                _is_acl = pb == 2 or (pb < 0 and jt.flags.use_cuda and getattr(jt.compiler, "has_acl", False))
+                if (not is_meta_stack and _is_acl and nd + 1 <= 8 and first.numel() > 0
                         and (jt.flags.no_grad or all(t.is_stop_grad() for t in values))
                         and all(t._storage_is_contiguous() for t in values)):
-                    _dt_name = str(dt)
+                    _dt_name = _jittor_dtype_name(dt)
                     if _dt_name in ("float16", "float32", "int32", "int64", "int16", "int8", "uint8", "bool"):
                         _acl_stack_ok = True
                     elif _dt_name == "bfloat16":

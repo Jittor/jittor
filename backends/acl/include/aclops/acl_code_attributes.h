@@ -10,7 +10,7 @@ inline string acl_code_text(const acl_data::AclDataValue& value, bool layout) {
         text.push_back(static_cast<char>(byte));
     }
     if (layout ? (text != "BSH" && text != "SBH" && text != "BSND" && text != "BNSD" && text != "TND")
-        : (text != "ReLU" && text != "Rsqrt" && text != "Log2" && text != "Expm1"
+        : (text != "ReLU" && text != "Rsqrt" && text != "Log2" && text != "Exp" && text != "Expm1"
            && text != "Reciprocal" && text != "Sign" && text != "Trunc"
            && text != "IsFinite" && text != "IsInf"))
         acl_data::user_error("unsupported ACL text attribute: " + text);
@@ -34,10 +34,27 @@ template<class Runner> auto acl_set_roll(Runner& op, const vector<int64_t>& shif
 template<class Runner> void acl_set_roll(Runner&, const vector<int64_t>&, const vector<int64_t>&, long) {
     acl_data::internal_error("runner has no roll fields");
 }
+template<class Runner> auto acl_set_truth_reduce(Runner& op, bool reduce_all, int)
+    -> decltype(op.reduce_all = reduce_all, void()) {
+    op.reduce_all = reduce_all;
+    op.name = reduce_all ? "All" : "Any";
+}
+template<class Runner> void acl_set_truth_reduce(Runner&, bool, long) {
+    acl_data::internal_error("runner has no TruthReduce fields");
+}
 template<class Runner> auto acl_set_pad_nd(Runner& op, const vector<int64_t>& pads, double value, int)
     -> decltype(op.pads = pads, op.value = value, void()) { op.pads = pads; op.value = value; }
 template<class Runner> void acl_set_pad_nd(Runner&, const vector<int64_t>&, double, long) {
     acl_data::internal_error("runner has no ConstantPadNd fields");
+}
+template<class Runner> auto acl_set_sort(Runner& op, bool stable, int64_t dim, bool descending, int)
+    -> decltype(op.stable = stable, op.dim = dim, op.descending = descending, void()) {
+    op.stable = stable;
+    op.dim = dim;
+    op.descending = descending;
+}
+template<class Runner> void acl_set_sort(Runner&, bool, int64_t, bool, long) {
+    acl_data::internal_error("runner has no Sort fields");
 }
 inline acl_data::AclAttrSchema acl_code_attribute_schema(const string& name) {
     using Type = acl_data::AclDataType;
@@ -64,7 +81,8 @@ inline acl_data::AclAttrSchema acl_code_attribute_schema(const string& name) {
     if (name == "BinaryCrossEntropy" || name == "BinaryCrossEntropyBackward"
         || name == "BinaryCrossEntropyWithLogits" || name == "BinaryCrossEntropyWithLogitsBackward"
         || name == "SmoothL1Loss" || name == "SmoothL1LossBackward"
-        || name == "NLLLoss" || name == "NLLLossBackward")
+        || name == "NLLLoss" || name == "NLLLossBackward"
+        || name == "CrossEntropyNLL" || name == "CrossEntropyNLLBackward")
         return {{"reduction", required(Type::int64)}, {"beta", required(Type::float64)}, {"ignoreIndex", required(Type::int64)}, {"hasWeight", required(Type::boolean)}, {"hasPosWeight", required(Type::boolean)}};
     if (name == "LogSumExp" || name == "Std" || name == "VarCorrection")
         return {{"dims", required(Type::int64_vector)}, {"correction", required(Type::int64)}, {"keepdim", required(Type::boolean)}};
@@ -274,7 +292,8 @@ void assign_acl_code_attributes(Runner& op, const acl_data::AclDecodedData& deco
     if (name == "BinaryCrossEntropy" || name == "BinaryCrossEntropyBackward"
         || name == "BinaryCrossEntropyWithLogits" || name == "BinaryCrossEntropyWithLogitsBackward"
         || name == "SmoothL1Loss" || name == "SmoothL1LossBackward"
-        || name == "NLLLoss" || name == "NLLLossBackward") {
+        || name == "NLLLoss" || name == "NLLLossBackward"
+        || name == "CrossEntropyNLL" || name == "CrossEntropyNLLBackward") {
         auto attr = std::unique_ptr<LossReductionAttr>(new LossReductionAttr());
         attr->reduction = fields.at("reduction").int_value;
         attr->beta = fields.at("beta").float_value;
@@ -866,6 +885,16 @@ void assign_acl_code_attributes(Runner& op, const acl_data::AclDecodedData& deco
         acl_set_roll(op, fields.at("shifts").int_values, fields.at("dims").int_values, 0);
         return;
     }
+    if (name == "Sort") {
+        op.jt_name="sort";
+        acl_set_sort(
+            op,
+            fields.at("stable").bool_value,
+            fields.at("dim").int_value,
+            fields.at("descending").bool_value,
+            0);
+        return;
+    }
     if (name == "MatMul") {
         op.jt_name="matmul";
         auto mode=fields.at("mode").int_value;
@@ -893,9 +922,8 @@ void assign_acl_code_attributes(Runner& op, const acl_data::AclDecodedData& deco
         attr->keepdims = fields.at("keepdims").bool_value;
         attr->prod_dim=attr->axes.size();
         op.op_attr=std::move(attr);
-        op.jt_name="truthreduce";
         bool all=fields.at("reduce_all").bool_value;
-        if (op.name != (all ? "All" : "Any")) acl_data::internal_error("truth reducer construction disagrees with data");
+        acl_set_truth_reduce(op, all, 0);
         op.jt_name=all ? "all" : "any";
         return;
     }

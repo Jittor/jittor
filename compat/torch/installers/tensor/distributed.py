@@ -4,6 +4,7 @@ from contextvars import ContextVar
 
 
 _EAGER_BUCKETS = ContextVar("jittor_eager_ddp_buckets", default=False)
+_HCCL_OVERLAP_BUCKETS = ContextVar("jittor_hccl_overlap_ddp_buckets", default=False)
 
 
 def _has_cuda_ddp_gradients(leaves):
@@ -12,7 +13,7 @@ def _has_cuda_ddp_gradients(leaves):
         if (state is not None and state.sync_enabled
                 and getattr(state, "process_group", None) is None
                 and not getattr(state, "find_unused_parameters", False)
-                and leaf.device.type == 'cuda'):
+                and leaf.device.type in ('cuda', 'npu')):
             return True
     return False
 
@@ -25,9 +26,15 @@ def _ddp_backward_bucket_scope(leaves, create_graph):
     owner = import_module(__package__)
     jt = owner.jt
     nccl = getattr(jt.compile_extern, 'nccl', None)
+    hccl = jt.compile_extern.get_library("hccl") if hasattr(jt.compile_extern, "get_library") else None
+    has_nccl_buckets = callable(getattr(nccl, 'nccl_all_reduce_buckets', None))
+    has_hccl_buckets = (
+        not has_nccl_buckets
+        and callable(getattr(hccl, 'hccl_ddp_all_reduce_buckets', None))
+    )
     if (create_graph or not jt.flags.lazy_execution or jt.flags.keep_graph
             or step_capture.tracing()
-            or not callable(getattr(nccl, 'nccl_all_reduce_buckets', None))
+            or not (has_nccl_buckets or has_hccl_buckets)
             or owner._collectives._world_size() <= 1
             or not _has_cuda_ddp_gradients(leaves)):
         yield
@@ -35,12 +42,15 @@ def _ddp_backward_bucket_scope(leaves, create_graph):
 
     # Returning native gradient holders can trigger auto-flush. Keep their
     # producers available to the same plan as the buckets and final join.
+    # Keep NCCL's _EAGER_BUCKETS isolated from HCCL's _HCCL_OVERLAP_BUCKETS so
+    # NCCL/CUDA backward batching and bucket scheduling remain untouched.
+    bucket_var = _HCCL_OVERLAP_BUCKETS if has_hccl_buckets else _EAGER_BUCKETS
     with jt.flag_scope(auto_flush_ops=0, async_flush_ops=0):
-        token = _EAGER_BUCKETS.set(True)
+        token = bucket_var.set(True)
         try:
             yield
         finally:
-            _EAGER_BUCKETS.reset(token)
+            bucket_var.reset(token)
 
 
 def _ddp_zero_like_param(jt, param):
@@ -185,7 +195,7 @@ def _ddp_all_reduce_grads(leaves):
         _ddp_all_reduce_unused_state(_owner, state)
     if not pending:
         return
-    pending.sort(key=lambda item: item[0])
+    pending.sort(key=lambda item: (getattr(item[2], 'instance_ordinal', 0), item[0]))
     if cuda_parameters and not has_custom_group:
         ops = getattr(_owner.jt.compile_extern, 'nccl_ops', None)
         if ops is not None and callable(getattr(ops, 'nccl_all_reduce_many', None)):
@@ -213,49 +223,169 @@ def _ddp_all_reduce_grads(leaves):
             dep = [producer]
 
 
-def _ddp_all_reduce_hccl_bucketed(owner, pending, hccl_ops, world_size,
-                                  bucket_bytes=128 << 20, max_bucket_tensors=256):
-    """Pack same-dtype ACL gradients into contiguous HCCL buckets before all-reduce.
+def _build_hccl_bucket_schedule(ordered_pending, bucket_bytes, first_limit, eff_max_tensors):
+    """Partition non-empty ``ordered_pending`` entries into homogeneous-dtype HCCL buckets.
 
-    ``pending`` is already sorted by ``_jittor_ddp_order`` (identical on every
-    rank). Grouping by first-seen dtype with deterministic byte and tensor-count
-    caps guarantees rank-identical bucket schedules while turning hundreds of
-    serial ``hccl_all_reduce`` + ``cast/div`` ops into a handful of bulk
-    collectives and one scalar multiply per bucket. Uses raw ``jt.core.ops``
-    primitives inside ``no_grad`` so packing/unpacking never enters Torch
-    wrapper-subclass ``__torch_function__`` dispatch.
+    Returns ``(ordered_orders, bucket_lengths)`` where ``ordered_orders`` lists
+    each non-empty parameter's ``_jittor_ddp_order`` in exact bucket order and
+    ``bucket_lengths`` lists the tensor count of each bucket.
+    """
+    buckets = []
+    cur_orders, cur_dtype, cur_size = [], None, 0
+    limit = first_limit
+    for order, grad, _state in ordered_pending:
+        count = int(grad.numel())
+        if count == 0:
+            continue
+        order_id = int(order)
+        key = str(grad.dtype)
+        size = int(grad.nbytes)
+        if cur_orders and (
+                key != cur_dtype
+                or (cur_size + size > limit and (limit == bucket_bytes or cur_size * 2 >= limit))
+                or len(cur_orders) >= eff_max_tensors):
+            buckets.append(cur_orders)
+            cur_orders, cur_dtype, cur_size = [], None, 0
+            limit = min(bucket_bytes, 4 * limit)
+        if size >= bucket_bytes:
+            if cur_orders and cur_dtype == key and cur_size < (bucket_bytes // 2) and len(cur_orders) < eff_max_tensors:
+                cur_orders.append(order_id)
+                buckets.append(cur_orders)
+                cur_orders, cur_dtype, cur_size = [], None, 0
+            else:
+                if cur_orders:
+                    buckets.append(cur_orders)
+                    cur_orders, cur_dtype, cur_size = [], None, 0
+                buckets.append([order_id])
+            limit = bucket_bytes
+            continue
+        if cur_dtype is None:
+            cur_dtype = key
+        cur_orders.append(order_id)
+        cur_size += size
+        if cur_size >= limit or len(cur_orders) >= eff_max_tensors:
+            buckets.append(cur_orders)
+            cur_orders, cur_dtype, cur_size = [], None, 0
+            limit = min(bucket_bytes, 4 * limit)
+    if cur_orders:
+        buckets.append(cur_orders)
+    ordered_orders = tuple(o for b in buckets for o in b)
+    bucket_lengths = tuple(len(b) for b in buckets)
+    return ordered_orders, bucket_lengths
+
+
+def _encode_hccl_bucket_schedule(ordered_orders, bucket_lengths):
+    """Encode ``(ordered_orders, bucket_lengths)`` into a rank-invariant ``2*N + 1`` int64 list."""
+    n = len(ordered_orders)
+    k = len(bucket_lengths)
+    payload = [0] * (2 * n + 1)
+    payload[0] = k
+    for i, blen in enumerate(bucket_lengths):
+        payload[1 + i] = int(blen)
+    for i, order_id in enumerate(ordered_orders):
+        payload[1 + n + i] = int(order_id)
+    return payload
+
+
+def _decode_hccl_bucket_schedule(encoded, expected_orders, by_order):
+    """Decode and validate a broadcast ``2*N + 1`` HCCL bucket schedule."""
+    n = len(expected_orders)
+    if len(encoded) != 2 * n + 1:
+        return None
+    k = int(encoded[0])
+    if k <= 0 or k > n:
+        return None
+    bucket_lengths = tuple(int(encoded[1 + i]) for i in range(k))
+    if any(blen <= 0 for blen in bucket_lengths) or sum(bucket_lengths) != n:
+        return None
+    agreed_orders = tuple(int(encoded[1 + n + i]) for i in range(n))
+    if set(agreed_orders) != expected_orders:
+        return None
+    cursor = 0
+    for blen in bucket_lengths:
+        dt0 = str(by_order[agreed_orders[cursor]][1].dtype)
+        for j in range(1, blen):
+            if str(by_order[agreed_orders[cursor + j]][1].dtype) != dt0:
+                return None
+        cursor += blen
+    return agreed_orders, bucket_lengths
+
+
+def _materialize_hccl_buckets(schedule, by_order):
+    agreed_orders, bucket_lengths = schedule
+    buckets = []
+    cursor = 0
+    for blen in bucket_lengths:
+        bucket = []
+        for o in agreed_orders[cursor:cursor + blen]:
+            grad = by_order[o][1]
+            bucket.append((grad, int(grad.numel())))
+        buckets.append(bucket)
+        cursor += blen
+    return buckets
+
+
+def _ddp_all_reduce_hccl_bucketed(owner, pending, hccl_ops, world_size,
+                                  bucket_bytes=None, max_bucket_tensors=256):
+    """Pack same-dtype ACL gradients into backward-ordered HCCL buckets and overlap.
+
+    On the first non-captured step of a DDP instance, inspects the lazy backward
+    graph via ``_gradient_producer_orders`` before any sync and broadcasts rank
+    0's complete bucket schedule (parameter order + exact bucket boundaries) via
+    ``hccl_broadcast`` so every rank executes the exact same collective count and
+    sizes even if rank-local bucket cap settings differ. Subsequent steps
+    materialize and launch each bucket as its backward producers complete,
+    overlapping ``HcclAllReduce``, in-place averaging, and unpack on
+    ``comm_stream`` with the remaining backward compute on ``aclstream``.
     """
     from jittor._core.dtypes import dtype_name as _dtype_name
     from jittor._core.var import device_scope_like
+    from jittor._runtime import step_capture
     jt = owner.jt
     collectives = owner._collectives
     with jt.no_grad():
-        raw_ops = collectives._raw_collective_ops(jt, is_hccl=True)
-        var_cls = raw_ops[1]
-        mapped_concat = raw_ops[6]
-        broadcast_op = raw_ops[7]
-        binary_op = raw_ops[8]
-        eff_max_tensors = max_bucket_tensors if mapped_concat is not None else min(max_bucket_tensors, 64)
-        buckets, open_by_dtype = [], {}
-        for _order, grad, _state in pending:
-            count = int(grad.numel())
-            if count == 0:
-                continue
-            key = str(grad.dtype)
-            size = int(grad.nbytes)
-            bucket = open_by_dtype.get(key)
-            if (bucket is None
-                    or (bucket[1] > 0 and bucket[1] + size > bucket_bytes)
-                    or len(bucket[0]) >= eff_max_tensors):
-                bucket = [[], 0]
-                open_by_dtype[key] = bucket
-                buckets.append(bucket[0])
-            bucket[0].append((grad, count))
-            bucket[1] += size
-        if not buckets:
+        non_empty = [item for item in pending if int(item[1].numel()) > 0]
+        if not non_empty:
             return
-        inv_world = 1.0 / float(world_size)
-        groups = {getattr(s, "process_group", None) for _, _, s in pending}
+        state = non_empty[0][2]
+        same_state = state is not None and all(item[2] is state for item in non_empty)
+        if not same_state and all(item[2] is not None for item in non_empty):
+            # Multiple distinct DDP instances in the same backward pass each
+            # number _jittor_ddp_order from 0. Partition per DDP instance and
+            # order instances by their rank-stable construction ordinal
+            # (instance_ordinal) and parameters by parameter_order so every
+            # rank issues collectives in the exact same logical sequence even
+            # if local leaf enumeration differs across ranks.
+            by_state_id = {}
+            state_entries = []
+            for item in non_empty:
+                st = item[2]
+                sid = id(st)
+                if sid not in by_state_id:
+                    by_state_id[sid] = []
+                    ordinal = getattr(st, "instance_ordinal", None)
+                    state_entries.append((
+                        0 if ordinal is not None else 1,
+                        int(ordinal) if ordinal is not None else len(state_entries),
+                        len(state_entries),
+                        sid,
+                    ))
+                by_state_id[sid].append(item)
+            state_entries.sort()
+            for _, _, _, sid in state_entries:
+                items = sorted(by_state_id[sid], key=lambda it: int(it[0]))
+                _ddp_all_reduce_hccl_bucketed(
+                    owner, items, hccl_ops, world_size,
+                    bucket_bytes=bucket_bytes,
+                    max_bucket_tensors=max_bucket_tensors,
+                )
+            return
+
+        by_order = {int(item[0]): item for item in non_empty}
+        unique_orders = len(by_order) == len(non_empty)
+        expected_orders = set(by_order)
+
+        groups = {getattr(s, "process_group", None) for _, _, s in non_empty}
         resolved_group_id = None
         if groups == {None}:
             resolved_group_id = 0
@@ -265,6 +395,102 @@ def _ddp_all_reduce_hccl_bucketed(owner, pending, hccl_ops, world_size,
                     and isinstance(getattr(pg, "_backend_handle", None), int)
                     and pg._backend_handle >= 0):
                 resolved_group_id = int(pg._backend_handle)
+        capturing = bool(step_capture.active() or getattr(jt.flags, "keep_graph", 0))
+
+        raw_ops = collectives._raw_collective_ops(jt, is_hccl=True)
+        var_cls = raw_ops[1]
+        mapped_concat = raw_ops[6]
+        broadcast_op = raw_ops[7]
+        binary_op = raw_ops[8]
+        eff_max_tensors = max_bucket_tensors if mapped_concat is not None else min(max_bucket_tensors, 64)
+
+        def _compute_local_limits(ordered_items):
+            cap = bucket_bytes
+            if cap is None:
+                cap = int(getattr(state, "bucket_cap_bytes", 25 * 1024 * 1024)) if same_state else (25 << 20)
+            cap = max(int(cap), 1 << 20)
+            total_b = sum(int(g.nbytes) for _, g, _ in ordered_items)
+            if same_state and getattr(state, "first_bucket_bytes", None) is not None:
+                first_b = min(cap, int(state.first_bucket_bytes))
+            elif total_b >= (32 << 20):
+                first_b = min(cap, 2 << 20)
+            else:
+                first_b = cap
+            return cap, first_b
+
+        schedule = None
+        if same_state and unique_orders:
+            cached_sched = getattr(state, "hccl_bucket_schedule", None)
+            if cached_sched is not None and len(cached_sched[0]) == len(non_empty):
+                if set(cached_sched[0]) == expected_orders:
+                    # Verify per-bucket dtype homogeneity before reusing cached schedule.
+                    valid_cached = True
+                    cursor = 0
+                    for blen in cached_sched[1]:
+                        if blen <= 0 or cursor + blen > len(cached_sched[0]):
+                            valid_cached = False
+                            break
+                        dt0 = str(by_order[cached_sched[0][cursor]][1].dtype)
+                        for j in range(1, blen):
+                            if str(by_order[cached_sched[0][cursor + j]][1].dtype) != dt0:
+                                valid_cached = False
+                                break
+                        if not valid_cached:
+                            break
+                        cursor += blen
+                    if valid_cached and cursor == len(cached_sched[0]):
+                        schedule = cached_sched
+
+        # Discover and broadcast rank 0's complete bucket schedule (parameter order +
+        # exact bucket lengths) once during warmup so all ranks always run identical
+        # collective counts & sizes even when local bucket caps differ.
+        if (schedule is None and same_state and unique_orders and not capturing
+                and resolved_group_id is not None
+                and callable(getattr(hccl_ops, "hccl_broadcast", None))):
+            if len(non_empty) > 1 and callable(getattr(jt.core, "_gradient_producer_orders", None)):
+                estimates = jt.core._gradient_producer_orders([g for _, g, _ in non_empty])
+                if len(set(estimates)) > 1:
+                    ranked = sorted(range(len(non_empty)), key=lambda i: (estimates[i], i))
+                else:
+                    ranked = list(range(len(non_empty) - 1, -1, -1))
+                local_ordered = [non_empty[i] for i in ranked]
+            else:
+                local_ordered = list(non_empty)
+            cap, first_b = _compute_local_limits(local_ordered)
+            local_orders, local_lens = _build_hccl_bucket_schedule(
+                local_ordered, cap, first_b, eff_max_tensors
+            )
+            payload = _encode_hccl_bucket_schedule(local_orders, local_lens)
+            with device_scope_like(non_empty[0][1]):
+                sched_var = jt.array(payload, dtype="int64").stop_grad()
+                agreed = hccl_ops.hccl_broadcast(sched_var, 0, resolved_group_id).numpy().reshape(-1)
+            decoded = _decode_hccl_bucket_schedule(agreed, expected_orders, by_order)
+            if decoded is not None:
+                state.hccl_bucket_param_order = decoded[0]
+                state.hccl_bucket_schedule = decoded
+                schedule = decoded
+
+        if not unique_orders:
+            # Never collapse duplicate order keys through by_order; key by
+            # positional index so every gradient is preserved exactly once.
+            indexed_items = [(idx, g, s) for idx, (_, g, s) in enumerate(non_empty)]
+            by_pos = {idx: item for idx, item in enumerate(indexed_items)}
+            cap, first_b = _compute_local_limits(indexed_items)
+            schedule = _build_hccl_bucket_schedule(indexed_items, cap, first_b, eff_max_tensors)
+            buckets = _materialize_hccl_buckets(schedule, by_pos)
+        else:
+            if schedule is None:
+                ordered_items = non_empty
+                if same_state:
+                    cached_order = getattr(state, "hccl_bucket_param_order", None)
+                    if cached_order is not None and len(cached_order) == len(non_empty) and set(cached_order) == expected_orders:
+                        ordered_items = [by_order[o] for o in cached_order]
+                cap, first_b = _compute_local_limits(ordered_items)
+                schedule = _build_hccl_bucket_schedule(ordered_items, cap, first_b, eff_max_tensors)
+            buckets = _materialize_hccl_buckets(schedule, by_order)
+        if not buckets:
+            return
+        inv_world = 1.0 / float(world_size)
         if resolved_group_id is not None and not getattr(jt.flags, "keep_graph", 0):
             hccl_lib = jt.compile_extern.get_library("hccl")
             fast_ddp = getattr(hccl_lib, "hccl_ddp_all_reduce_buckets", None) if hccl_lib is not None else None

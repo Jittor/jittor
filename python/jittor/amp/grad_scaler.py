@@ -287,7 +287,12 @@ class GradScaler:
         checks = []
         if grads:
             scale = self._device_state(grads[0])[0]
-            inv = (1.0 / scale.float64()).float32().reshape(())
+            s_backend = int(scale.placement_backend)
+            on_acl = s_backend == 2 or (s_backend < 0 and bool(getattr(jt.compiler, "has_acl", 0)))
+            if on_acl:
+                inv = (1.0 / scale.float32()).reshape(())
+            else:
+                inv = (1.0 / scale.float64()).float32().reshape(())
             for g in grads:
                 checks.append(self._gradient_isfinite(g))
                 g_dtype = _jittor_dtype_name(g.dtype)

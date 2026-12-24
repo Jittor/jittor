@@ -1,6 +1,7 @@
 """Module-owned Torch neural-network implementations and layer templates."""
 import collections.abc as _collections_abc
 import contextlib as _contextlib
+import itertools as _itertools
 import math as _math
 from numbers import Real as _Real
 import jittor as jt
@@ -126,6 +127,9 @@ def _ddp_input_to(value, device, tree_map):
     return value
 
 
+_DDP_INSTANCE_ORDINAL = _itertools.count(0)
+
+
 class _DistributedDataParallel(_DataParallel):
     """DDP that really synchronises: broadcast at construction, all-reduce
     at the backward completion point.
@@ -206,6 +210,7 @@ class _DistributedDataParallel(_DataParallel):
             src_rank = 0
         params = tuple(p for p in self._jittor_ddp_named_parameters() if isinstance(p, _jt.Var))
         state = _types_nn_private.SimpleNamespace(
+            instance_ordinal=next(_DDP_INSTANCE_ORDINAL),
             sync_enabled=True, world_size=world_size,
             process_group=process_group, src_rank=src_rank,
             find_unused_parameters=find_unused_parameters,

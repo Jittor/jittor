@@ -11,7 +11,7 @@ import jittor as jt
 from jittor import nn
 from ...types import _dtype_to_str
 
-from jittor._runtime.dispatch import backend_op
+from jittor._runtime.dispatch import backend_op, try_dispatch
 
 _CUDA_EAGER_UNARY = getattr(jt.core, "_cuda_eager_unary", None)
 _CUDA_EAGER_RMS_NORM = getattr(jt.core, "_cuda_eager_rms_norm", None)
@@ -1063,13 +1063,31 @@ def _cross_entropy(input, target, weight=None, size_average=None,
             perm = [0] + list(range(2, input.ndim)) + [1]
             x_flat = input.transpose(perm).reshape((-1, C))
             t_flat = target.reshape((-1,))
-            res = _jt_ce(x_flat, t_flat, weight=weight, ignore_index=ii,
-                         reduction=reduction)
+            res = None
+            if (getattr(jt.compiler, "has_acl", False)
+                    and (input.placement_backend == 2
+                         or (input.placement_backend < 0 and jt.flags.use_cuda))):
+                res = try_dispatch(
+                    "nn.torch_cross_entropy", x_flat, t_flat,
+                    weight=weight, ignore_index=ii, reduction=reduction,
+                )
+            if res is None:
+                res = _jt_ce(x_flat, t_flat, weight=weight, ignore_index=ii,
+                             reduction=reduction)
             if reduction == "none":
                 res = res.reshape(target.shape)
         else:
-            res = _jt_ce(input, target, weight=weight, ignore_index=ii,
-                         reduction=reduction)
+            res = None
+            if (getattr(jt.compiler, "has_acl", False)
+                    and (input.placement_backend == 2
+                         or (input.placement_backend < 0 and jt.flags.use_cuda))):
+                res = try_dispatch(
+                    "nn.torch_cross_entropy", input, target,
+                    weight=weight, ignore_index=ii, reduction=reduction,
+                )
+            if res is None:
+                res = _jt_ce(input, target, weight=weight, ignore_index=ii,
+                             reduction=reduction)
         in_dt = _jittor_dtype_name(input.dtype)
         if in_dt in ("float16", "bfloat16") and _jittor_dtype_name(res.dtype) != in_dt:
             res = res.cast(in_dt)

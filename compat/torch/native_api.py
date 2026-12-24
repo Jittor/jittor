@@ -216,11 +216,16 @@ class NativeOperation:
             import jittor as jittor_mod
             _JITTOR_MOD = jittor_mod
         context = get_install_context(jittor_mod)
-        tensor_type = context.state["Var"]
-        param_type = context.state.get("Parameter")
-        plain_types = (tensor_type, param_type, jittor_mod.Var, int, float, bool, str, type(None))
-        if (any(type(a) not in plain_types for a in args)
-                or (kwargs and any(type(v) not in plain_types for v in kwargs.values()))):
+        state = context.state
+        tensor_type = state["Var"]
+        plain_types = state.get("_plain_arg_types")
+        if plain_types is None:
+            plain_types = frozenset((tensor_type, state.get("Parameter"), jittor_mod.Var, int, float, bool, str, type(None)))
+            state["_plain_arg_types"] = plain_types
+        n_args = len(args)
+        if (type(args[0]) not in plain_types if (not kwargs and n_args == 1) else
+                (type(args[0]) not in plain_types or type(args[1]) not in plain_types) if (not kwargs and n_args == 2) else
+                (any(type(a) not in plain_types for a in args) or (bool(kwargs) and any(type(v) not in plain_types for v in kwargs.values())))):
             from .wrapper_subclass import dispatch_torch_function, dispatch_torch_dispatch
             handled, res = dispatch_torch_function(self, args, kwargs)
             if handled:
@@ -230,22 +235,25 @@ class NativeOperation:
                 handled, res = dispatch_torch_dispatch(aten_op, args, kwargs)
                 if handled:
                     return res
-        implementation = context.state["native_torch_operations"][self._operation_key]
+        implementation = state["native_torch_operations"][self._operation_key]
         if self._is_plain and not kwargs and out_target is None:
-            if self._operation_key == "gather" and len(args) == 3:
+            if self._operation_key == "gather" and n_args == 3:
                 native = getattr(implementation, "_native_gather", None)
                 if native is not None and _ordinary_gather_context():
-                    result = native(*args, context.state["Var"])
+                    result = native(*args, tensor_type)
                     if result is not NotImplemented:
                         return result
-            if self._operation_key == "matmul" and len(args) == 2:
+            if self._operation_key == "matmul" and n_args == 2:
                 direct = getattr(implementation, "_frontend_batched_matmul", None)
                 if direct is not None:
-                    value = direct(*args, context.state["Var"])
+                    value = direct(*args, tensor_type)
                     if value is not None:
                         return value
-            source = next((value for value in args if isinstance(value, context.native_backend.Var)), None)
-            with tensor_frontend(context.state["Var"], like=source, default_placement=False):
+            nv = context.native_backend.Var
+            source = (args[0] if (n_args and isinstance(args[0], nv)) else
+                      args[1] if (n_args > 1 and isinstance(args[1], nv)) else
+                      next((v for v in args[2:] if isinstance(v, nv)), None))
+            with tensor_frontend(tensor_type, like=source, default_placement=False):
                 if isinstance(implementation, type) and issubclass(implementation, context.native_backend.Function):
                     implementation = implementation()
                 return implementation(*args)
