@@ -96,7 +96,9 @@ void LoopVarAnalyzePass::run() {
         if (vars[i].type == 2) {
             Var* var = vars[i].var;
             Op* op = var->input();
-            if (!pm->oc->op_exist(op))
+            // A force-fused scalar array has no input and cannot supply a
+            // loop range. Do not let it outrank the broadcast output.
+            if (!pm->oc->op_exist(op) || op->is_op(op_ids::array()))
                 continue;
             has_op = true;
             if (op->type() == OpType::reduce)
@@ -114,10 +116,7 @@ void LoopVarAnalyzePass::run() {
         if (vars[i].type == 2) {
             Var* var = vars[i].var;
             Op* op = var->input();
-            // input var as loop var
-            // TODO: consider only broadcast
-            var = op->inputs().front();
-            if (!pm->oc->op_exist(op))
+            if (!pm->oc->op_exist(op) || op->is_op(op_ids::array()))
                 continue;
             if (has_reduce && op->type() != OpType::reduce)
                 continue;
@@ -126,9 +125,6 @@ void LoopVarAnalyzePass::run() {
             if (op->type() == OpType::element 
                 && (op->outputs().front()->shape.size() != max_elm_dim || 
                     std::abs(op->outputs().front()->num) != max_elm_size))
-                continue;
-            if (op->is_op(op_ids::array()))
-                // array op should not be loop var
                 continue;
             Var* loop_var;
             if (op->type() == OpType::broadcast || op->is_op(op_ids::index())) {

@@ -135,6 +135,14 @@ class TestBroadcastToOp2(TestBroadcastToOp):
 @_test_preserve_policy(jt, 'use_cuda')
 @unittest.skipIf(not _test_capability.check_accelerator('cuda', backend=jt).enabled, "No CUDA found")
 class TestBroadcastToOpCuda(TestBroadcastToOp):
+    def test_scalar_broadcast_and_sum_backward(self):
+        for dtype in ("float16", "float32"):
+            with self.subTest(dtype=dtype):
+                y = jt.array([1.25], dtype=dtype).broadcast([4, 16])
+                np.testing.assert_array_equal(y.numpy(), np.full((4, 16), 1.25))
+                x = jt.array(np.arange(64).reshape(4, 16).astype(dtype))
+                np.testing.assert_array_equal(jt.grad(x.sum(), x).numpy(), np.ones((4, 16)))
+
     def setUp(self):
         from contextlib import ExitStack as _TestPolicyStack
         _test_policy_stack = _TestPolicyStack()
