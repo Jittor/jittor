@@ -7,7 +7,7 @@ from ..._runtime.dispatch import dispatch_context, register_kernel, select_kerne
 from ..base import (
     Optimizer, _OPTIM_BATCH_UPDATE_VARS, _effective_device, _get_step_capture,
     _grad_matches_param, _normalize_param_group, _param_requires_grad,
-    _state_buffer, _update_preserve_dtype,
+    _state_buffer, _update_many_preserve_dtype, _update_preserve_dtype,
 )
 
 _ORIG_UPDATE_PRESERVE_DTYPE = _update_preserve_dtype
@@ -182,6 +182,247 @@ register_kernel(
 from jittor.backends.cuda.kernels.optim import fused_adamw_cuda as _fused_adamw_cuda  # noqa: E402,F401
 
 
+# Pass the tensor table by value. 64 entries fit the 4 KiB launch argument
+# limit even on pre-12.1 CUDA, without allocating device pointer tables.
+_ADAM_BATCH = 64
+_ADAM_HEADER = r"""
+struct AdamScalars {
+    float b0, b1, a0, a1, wd, eps, scale, correction;
+};
+template<class T> struct AdamRow {
+    T *p, *m, *v;
+    const T *g;
+    int64_t size;
+    unsigned int first;
+};
+template<class T> struct AdamBatch {
+    AdamRow<T> rows[64];
+    int count;
+};
+
+template<class T>
+__global__ static void coupled_adam(const AdamBatch<T> batch, AdamScalars s,
+                                    const float* live, bool maximize, bool torch_math) {
+    if (live) s = *reinterpret_cast<const AdamScalars*>(live);
+    int k = 0;
+    while (k+1 < batch.count && batch.rows[k+1].first <= blockIdx.x) ++k;
+    const auto& row = batch.rows[k];
+    int64_t i = int64_t(blockIdx.x - row.first) * blockDim.x + threadIdx.x;
+    if (i >= row.size) return;
+    T p = row.p[i], g = row.g[i];
+    if (maximize) g = -g;
+    if (!torch_math || s.wd != 0) g = g + T(float(p) * s.wd);
+    T m = T(float(row.m[i]) * s.b0) + T(float(g) * s.a0);
+    T v = T(float(row.v[i]) * s.b1) + T(float(g * g) * s.a1);
+    T root = T(sqrtf(float(v)));
+    if (torch_math) root = root / T(s.correction);
+    // Native scalar addition promotes to float before rounding back.
+    T denom = torch_math ? root + T(s.eps) : T(float(root) + s.eps);
+    row.m[i] = m;
+    row.v[i] = v;
+    row.p[i] = p - T(float(m) * s.scale) / denom;
+}
+"""
+
+_ADAM_SRC = r"""
+    AdamBatch<out0_type> batch{};
+    batch.count = _outputs.size() / 3;
+    unsigned int blocks = 0;
+    for (int i = 0; i < batch.count; ++i) {
+        auto p = _outputs[3*i];
+        batch.rows[i] = {p->ptr<out0_type>(), _outputs[3*i+1]->ptr<out0_type>(),
+                         _outputs[3*i+2]->ptr<out0_type>(), _inputs[i]->ptr<out0_type>(),
+                         p->num, blocks};
+        blocks += static_cast<unsigned int>((p->num + 255) / 256);
+    }
+    AdamScalars s{};
+    const float* live = nullptr;
+    if (data["live"]) live = _inputs.back()->ptr<float>();
+    else s = {float(data["b0"]), float(data["b1"]), float(data["a0"]), float(data["a1"]),
+              float(data["wd"]), float(data["eps"]), float(data["scale"]), float(data["correction"])};
+    if (blocks) coupled_adam<<<blocks, 256>>>(batch, s, live, data["maximize"], data["torch_math"]);
+"""
+
+
+def _adam_scalars(step, lr, betas, wd, eps, torch_math=True):
+    b0, b1 = betas
+    correction = (1 - b1 ** float(step)) ** .5
+    scale = (lr if torch_math else lr * correction) / (1 - b0 ** float(step))
+    return b0, b1, 1 - b0, 1 - b1, wd, eps, scale, correction
+
+
+_PENDING_VIEW_PRODUCERS = frozenset((
+    "getitem", "strided_view", "reshape", "transpose",
+    "reinterpret_view", "indexed_storage_write",
+))
+
+
+def _has_pending_storage_view(tensor):
+    cur = tensor
+    for _ in range(8):
+        prod = cur._producer_name()
+        if not prod:
+            return False
+        if prod in _PENDING_VIEW_PRODUCERS:
+            return True
+        if prod not in ("clone", "tape"):
+            return False
+        cur = cur._input(0)
+        if cur is None:
+            return False
+    return True
+
+
+def _supports_cuda_adam(entries):
+    if not _fused_adamw_cuda._supports(entries):
+        return False
+    # Overlapping writable storage or gradient/write overlaps (allocated or
+    # pending) would turn sequential per-parameter updates into a CUDA race.
+    seen_vars = set()
+    write_ranges = []
+    grad_ranges = []
+    unalloc_writes = []
+    unalloc_grads = []
+    total_blocks = 0
+    for p, m, v, g, _ in entries:
+        n = p.numel()
+        if (not g._storage_is_contiguous() or m.numel() != n
+                or v.numel() != n or g.numel() != n):
+            return False
+        total_blocks += (n + 255) // 256
+        if total_blocks > 0x7fffffff:
+            return False
+        for t in (p, m, v):
+            if t._has_view_provenance():
+                return False
+            vp = t.var_ptr
+            if vp in seen_vars:
+                return False
+            seen_vars.add(vp)
+            ptr = t._mem_ptr_now
+            if ptr:
+                if n:
+                    write_ranges.append((ptr, ptr + t.nbytes))
+            else:
+                if _has_pending_storage_view(t):
+                    return False
+                unalloc_writes.append(t)
+    for _, _, _, g, _ in entries:
+        if g.var_ptr in seen_vars:
+            return False
+        gptr = g._mem_ptr_now
+        if gptr:
+            if g.numel():
+                grad_ranges.append((gptr, gptr + g.nbytes))
+        else:
+            if g._has_view_provenance():
+                return False
+            cur = g
+            for _ in range(8):
+                prod = cur._producer_name()
+                if not prod:
+                    break
+                if prod in ("getitem", "strided_view", "indexed_storage_write"):
+                    return False
+                if prod not in ("clone", "tape"):
+                    break
+                cur = cur._input(0)
+                if cur is None:
+                    return False
+            else:
+                return False
+            unalloc_grads.append(g)
+    if unalloc_writes or unalloc_grads:
+        unalloc_write_tokens = set()
+        for t in unalloc_writes:
+            tok = t._saved_storage_version()[1]
+            if tok in unalloc_write_tokens:
+                return False
+            unalloc_write_tokens.add(tok)
+        all_write_tokens = set(unalloc_write_tokens)
+        for p, m, v, _, _ in entries:
+            for t in (p, m, v):
+                if t._mem_ptr_now:
+                    tok = t._saved_storage_version()[1]
+                    if tok in unalloc_write_tokens:
+                        return False
+                    all_write_tokens.add(tok)
+        for g in unalloc_grads:
+            if g._saved_storage_version()[1] in all_write_tokens:
+                return False
+        if unalloc_write_tokens:
+            for _, _, _, g, _ in entries:
+                if g._mem_ptr_now and g._saved_storage_version()[1] in unalloc_write_tokens:
+                    return False
+    if len(write_ranges) > 1:
+        write_ranges.sort()
+        prev_end = write_ranges[0][1]
+        for start, end in write_ranges[1:]:
+            if start < prev_end:
+                return False
+            prev_end = end
+    if write_ranges and grad_ranges:
+        grad_ranges.sort()
+        i = 0
+        j = 0
+        nw = len(write_ranges)
+        ng = len(grad_ranges)
+        while i < nw and j < ng:
+            ws, we = write_ranges[i]
+            gs, ge = grad_ranges[j]
+            if we <= gs:
+                i += 1
+            elif ge <= ws:
+                j += 1
+            else:
+                return False
+    return True
+
+
+def _cuda_adam_updates(entries, lr, b0, b1, weight_decay, eps, *, torch_math=False, maximize=False):
+    """Couple decay before both moments. Keep the original gradient read-only."""
+    from jittor._core.var import device_scope_like
+
+    if not entries:
+        return []
+    live = isinstance(lr, jt.Var)
+    buckets = {}
+    get_dtype = _fused_adamw_cuda._NATIVE_DTYPE_GETTER or (lambda x: x.dtype)
+    for i, (p, m, v, g, step) in enumerate(entries):
+        buckets.setdefault((str(get_dtype(p)), 0 if live else step), []).append(i)
+    results = [None] * len(entries)
+    with jt.no_grad(), device_scope_like(entries[0][0]):
+        for (_, step), indices in buckets.items():
+            data = dict(_order_prepared_storage_writes=1, live=int(live),
+                        maximize=int(maximize), torch_math=int(torch_math))
+            if not live:
+                scalars = _adam_scalars(step + 1, lr, (b0, b1), weight_decay, eps, torch_math)
+                data.update(zip(("b0", "b1", "a0", "a1", "wd", "eps", "scale", "correction"), scalars))
+            for start in range(0, len(indices), _ADAM_BATCH):
+                batch = indices[start:start + _ADAM_BATCH]
+                targets = [x for i in batch for x in entries[i][:3]]
+                inputs = [entries[i][3] for i in batch]
+                # Only pending producers need explicit dependency edges in
+                # eager execution. Always retain the full inputs on replay.
+                if live or not all(x.is_finished for x in targets):
+                    inputs.extend(targets)
+                if live:
+                    inputs.append(lr)
+                # Bind through temporary holders so the regular optimizer
+                # writers still own leaf status, versioning and capture.
+                outputs = jt.code(inputs, [x._alias() for x in targets],
+                                  cuda_header=_ADAM_HEADER, cuda_src=_ADAM_SRC,
+                                  data=data, backend="cuda")
+                for j, i in enumerate(batch):
+                    results[i] = outputs[3*j:3*j+3]
+    return results
+
+
+_cuda_adam_updates.accepts_live_step = True
+_cuda_adam_updates.pack_live_adam_hyperparameters = _adam_scalars
+register_kernel("optim.adam_fused", "cuda", _cuda_adam_updates, supports=_supports_cuda_adam)
+
+
 def _dense_cpu_moments(grad, value, momentum, b0, b1):
     """Fuse the FP32 moment passes for large contiguous CPU vectors."""
     if (len(grad.shape) != 1 or grad.numel() < 262144
@@ -297,17 +538,20 @@ def _restore_param_steps(optimizer, state):
 class Adam(Optimizer):
     """ Adam Optimizer.
 
+    Dense CUDA groups use the multi-tensor update by default. Set
+    ``fused=False`` on the optimizer or a parameter group to opt out.
+
     Example::
 
         optimizer = nn.Adam(model.parameters(), lr, eps=1e-8, betas=(0.9, 0.999))
         optimizer.step(loss)
     """
-    def __init__(self, params, lr, eps=1e-8, betas=(0.9, 0.999), weight_decay=0):
+    def __init__(self, params, lr, eps=1e-8, betas=(0.9, 0.999), weight_decay=0, fused=None):
         super().__init__(params, lr)
+        self.fused = fused
         self.eps = eps
         self.betas = betas
         self.weight_decay = weight_decay
-        # assert weight_decay==0, "weight_decay is not supported yet"
 
         # initialize required arguments for each param_groups
         for pg in self.param_groups:
@@ -349,9 +593,29 @@ class Adam(Optimizer):
             grads = pg.get("grads")
             if not grads:
                 continue
-            for i, (p, g, v, m) in enumerate(zip(pg["params"], grads, pg["values"], pg["m"])):
-                if not _param_requires_grad(p) or not _grad_matches_param(p, g) or id(p) in absent:
-                    continue
+            indices = [
+                i for i, (p, g) in enumerate(zip(pg["params"], grads))
+                if _param_requires_grad(p) and _grad_matches_param(p, g) and id(p) not in absent
+            ]
+            if (indices and pg.get("fused", self.fused) is not False
+                    and all(isinstance(x, (int, float)) for x in (lr, eps, b0, b1, weight_decay))
+                    and dispatch_context(pg["params"][indices[0]]).backend == "cuda"):
+                active = [(pg["params"][i], pg["m"][i], pg["values"][i], grads[i], param_steps[i])
+                          for i in indices]
+                if _all_same_gpu_device(active) and _native_adamw_writers_intact(active):
+                    provider = select_kernel("optim.adam_fused", active)
+                    if provider is not None:
+                        updates = provider(active, lr, b0, b1, weight_decay, eps)
+                        targets = [x for row in active for x in row[:3]]
+                        values = [x for triple in updates for x in triple]
+                        _update_many_preserve_dtype(targets, values)
+                        for i in indices:
+                            param_steps[i] += 1
+                            if pg["params"][i].is_stop_grad():
+                                pg["params"][i].start_grad()
+                        continue
+            for i in indices:
+                p, g, v, m = pg["params"][i], grads[i], pg["values"][i], pg["m"][i]
                 param_steps[i] += 1
                 _update_preserve_dtype(p, adam_update(
                     p, g, v, m, lr=lr, eps=eps, weight_decay=weight_decay,
