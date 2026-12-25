@@ -59,6 +59,7 @@
 #include <vector>
 #include <cstring>
 #include <functional>
+#include <mutex>
 #include "bindings/pyjt/dlpack.h"
 #include "bindings/pyjt/dlpack_api.h"
 #include "core/var_holder.h"
@@ -66,9 +67,15 @@
 #include "mem/allocator.h"
 #include "mem/allocator/foreign_allocator.h"
 #include "runtime/backend.h"
+#include "runtime/backend_streams.h"
+#include "runtime/device.h"
+#include "runtime/executor_entry.h"
+#include "runtime/graph_capture.h"
 #include "runtime/tensor_placement.h"
 
 namespace jittor {
+
+EXTERN_LIB void register_cleanup_callback(void (*cb)());
 
 // ---------------------------------------------------------------------
 // dtype <-> DLDataType
@@ -145,15 +152,112 @@ static Device var_to_backend_device(Var* v) {
     return d;
 }
 
+struct DlpackDiscoveryStreamEvent {
+    uint64 stream_tag = 0;
+    void* stream_handle = nullptr;
+    BackendEvent event{};
+    bool created = false;
+    bool recorded = false;
+};
+
+static std::mutex dlpack_discovery_mu;
+static std::vector<DlpackDiscoveryStreamEvent> dlpack_discovery_events;
+static bool dlpack_discovery_cleanup_registered = false;
+
+static void cleanup_dlpack_discovery_events() {
+    std::lock_guard<std::mutex> lock(dlpack_discovery_mu);
+    const auto backend = accelerator_backend_id();
+    if (backend != BackendId::Cpu) {
+        const auto& ops = backend_ops(backend);
+        if (ops.event_destroy) {
+            for (auto& item : dlpack_discovery_events) {
+                if (item.created) {
+                    try { ops.event_destroy(item.event); } catch (...) {}
+                }
+            }
+        }
+    }
+    dlpack_discovery_events.clear();
+}
+
+static void record_dlpack_discovery_event(Device bdev, uint64 stream_tag) {
+    if (bdev.backend == BackendId::Cpu || bdev.index < 0 || bdev.index >= 64
+            || graph_capture_active())
+        return;
+    const auto& ops = backend_ops(bdev.backend);
+    if (!ops.event_create || !ops.event_record || !ops.stream_wait_event)
+        return;
+    BackendStream cur = backend_stream(bdev, BackendStreamKind::Compute);
+    std::lock_guard<std::mutex> lock(dlpack_discovery_mu);
+    if ((int)dlpack_discovery_events.size() <= bdev.index)
+        dlpack_discovery_events.resize(bdev.index + 1);
+    auto& item = dlpack_discovery_events[bdev.index];
+    if (!item.created) {
+        item.event = backend_event(bdev);
+        item.created = true;
+        if (!dlpack_discovery_cleanup_registered) {
+            register_cleanup_callback(&cleanup_dlpack_discovery_events);
+            dlpack_discovery_cleanup_registered = true;
+        }
+    }
+    // Chain any prior discovery event on a different stream so the single
+    // per-device event stays ordered after every prior user-stream discovery.
+    if (item.recorded && (item.stream_tag != stream_tag || item.stream_handle != cur.handle)) {
+        ops.stream_wait_event(cur, item.event);
+    }
+    ops.event_record(item.event, cur);
+    item.stream_tag = stream_tag;
+    item.stream_handle = cur.handle;
+    item.recorded = true;
+}
+
+static void wait_dlpack_discovery_event(Device bdev) {
+    if (bdev.backend == BackendId::Cpu || bdev.index < 0 || bdev.index >= 64
+            || graph_capture_active())
+        return;
+    const auto& ops = backend_ops(bdev.backend);
+    if (!ops.stream_wait_event) return;
+    BackendStream cur = backend_stream(bdev, BackendStreamKind::Compute);
+    const uint64 cur_tag = cuda_active_compute_stream_tag(bdev.index);
+    std::lock_guard<std::mutex> lock(dlpack_discovery_mu);
+    if (bdev.index >= (int)dlpack_discovery_events.size()) return;
+    auto& item = dlpack_discovery_events[bdev.index];
+    if (item.recorded && (item.stream_tag != cur_tag || item.stream_handle != cur.handle)) {
+        ops.stream_wait_event(cur, item.event);
+    }
+}
+
 static DLDevice var_to_dldevice(VarHolder* v) {
     DLDevice dev{kDLCPU, 0};
     string loc = v->location();
     if (loc == "none") {
-        // Not yet materialized: force computation (this is also where the
-        // "producer has finished writing" sync guarantee for the accelerator
-        // case comes from -- see resolve_export).
-        v->sync(true, false);
+        // Explicit placement already fixes the execution device without
+        // forcing premature materialization or a host-device sync.
+        if (v->var->placement.explicit_backend) {
+            const Device& placed = v->var->placement.device;
+            if (placed.backend == BackendId::Cpu) {
+                dev.device_type = kDLCPU;
+                dev.device_id = 0;
+                return dev;
+            }
+            int dev_id = placed.index >= 0 ? placed.index
+                : (v->device_id() >= 0 ? v->device_id() : current_device());
+            dev.device_type = kDLCUDA;
+            dev.device_id = dev_id < 0 ? 0 : dev_id;
+            return dev;
+        }
+        // Implicitly placed pending Var: materialize asynchronously without
+        // blocking the host on device_sync so __dlpack__(stream=...) can
+        // order the consumer stream (or stream=-1 can skip waiting). If a
+        // device-specific non-default user stream is active, record a
+        // non-blocking GPU event so a later export on another stream orders
+        // after it without blocking the host.
+        v->sync(false, false);
         loc = v->location();
+        if (loc == "device") {
+            Device bdev = var_to_backend_device(v->var);
+            record_dlpack_discovery_event(bdev, cuda_active_compute_stream_tag(bdev.index));
+        }
     }
     if (loc == "cpu") { dev.device_type = kDLCPU; dev.device_id = 0; return dev; }
     if (loc == "device") { dev.device_type = kDLCUDA; dev.device_id = v->device_id(); return dev; }
@@ -322,7 +426,8 @@ static void order_consumer_stream(Device dev, int64 handle) {
     ops.event_destroy(done);
 }
 
-static ResolvedExport resolve_export(VarHolder* v, bool force_copy, ExportStream stream = {}) {
+static ResolvedExport resolve_export(VarHolder* v, bool force_copy, ExportStream stream = {},
+                                     const DLDevice* expected_device = nullptr) {
     // Runs whatever is pending for this Var. Only the default (stream=None)
     // also waits for the device; the other two modes order or skip that
     // below, once the device is known.
@@ -331,6 +436,13 @@ static ResolvedExport resolve_export(VarHolder* v, bool force_copy, ExportStream
     ASSERT(var->mem_ptr || var->num == 0) << "dlpack: exporting an unmaterialized Var";
 
     DLDevice dev = var_to_dldevice(v);
+    if (expected_device
+            && (expected_device->device_type != dev.device_type
+                || expected_device->device_id != dev.device_id)) {
+        LOGf << "dlpack: __dlpack__(dl_device=...) requesting a device other than "
+             << "where this Var actually lives is not supported; "
+             << "call .migrate_to_device() explicitly first";
+    }
     DLDataType dtype = ns_to_dltype(var->dtype());
     USER_CHECK(dev.device_type != kDLCPU || stream.mode != ExportStream::Wait)
         << "dlpack: __dlpack__(stream=" << stream.handle << ") names a stream, but this "
@@ -342,8 +454,25 @@ static ResolvedExport resolve_export(VarHolder* v, bool force_copy, ExportStream
     VarPtr copy_holder;
     if (force_copy) {
         if (var->is_contiguous()) {
-            copy_holder = make_materialized_copy(var);
+            if (dev.device_type != kDLCPU) {
+                Device src_dev = var_to_backend_device(var);
+                ExecutorEntryScope entry;
+                backend_compute_stream_acquire();
+                wait_dlpack_discovery_event(src_dev);
+                copy_holder = make_materialized_copy(var);
+                Device bdev = var_to_backend_device(copy_holder.ptr);
+                if (bdev.index >= 0 && bdev.index < 64)
+                    backend_compute_stream_release(1ull << bdev.index);
+            } else {
+                copy_holder = make_materialized_copy(var);
+            }
         } else {
+            if (dev.device_type != kDLCPU) {
+                Device src_dev = var_to_backend_device(var);
+                ExecutorEntryScope entry;
+                backend_compute_stream_acquire();
+                wait_dlpack_discovery_event(src_dev);
+            }
             // A strided Var's bytes are not its elements in order, so the
             // copy is a dense materialization rather than a memcpy of them.
             VarHolder dense(contiguous_storage(var));
@@ -355,8 +484,15 @@ static ResolvedExport resolve_export(VarHolder* v, bool force_copy, ExportStream
         if (stream.mode == ExportStream::Sync && dev.device_type != kDLCPU)
             backend_synchronize(var_to_backend_device(var));
     }
-    if (stream.mode == ExportStream::Wait)
-        order_consumer_stream(var_to_backend_device(var), stream.handle);
+    if (stream.mode == ExportStream::Wait) {
+        // Acquire cross-thread producer stream handoff and any prior
+        // user-stream discovery event before recording the consumer wait event.
+        Device bdev = var_to_backend_device(var);
+        ExecutorEntryScope entry;
+        backend_compute_stream_acquire();
+        wait_dlpack_discovery_event(bdev);
+        order_consumer_stream(bdev, stream.handle);
+    }
 
     if (!force_copy)
         var->storage_version_token()->externally_visible.store(true, std::memory_order_relaxed);
@@ -385,8 +521,9 @@ static void fill_dl_tensor(DLTensor& t, const ResolvedExport& r) {
     t.byte_offset = 0;
 }
 
-static PyObject* to_dlpack_capsule(VarHolder* v, bool force_copy=false, ExportStream stream={}) {
-    auto r = resolve_export(v, force_copy, stream);
+static PyObject* to_dlpack_capsule(VarHolder* v, bool force_copy=false, ExportStream stream={},
+                                   const DLDevice* expected_device=nullptr) {
+    auto r = resolve_export(v, force_copy, stream, expected_device);
     auto* managed = new DLManagedTensor();
     managed->manager_ctx = r.ctx;
     managed->deleter = jittor_dlpack_deleter;
@@ -431,8 +568,9 @@ PyObject* kernel_buffer_capsule(Var* var) {
 // from_dlpack, and torch.from_dlpack against a raw capsule) still get the
 // classic capsule from to_dlpack_capsule() above; this path only fires when
 // the caller explicitly asked for the versioned ABI.
-static PyObject* to_dlpack_capsule_versioned(VarHolder* v, bool force_copy=false, ExportStream stream={}) {
-    auto r = resolve_export(v, force_copy, stream);
+static PyObject* to_dlpack_capsule_versioned(VarHolder* v, bool force_copy=false, ExportStream stream={},
+                                             const DLDevice* expected_device=nullptr) {
+    auto r = resolve_export(v, force_copy, stream, expected_device);
     auto* managed = new DLManagedTensorVersioned();
     managed->version.major = DLPACK_MAJOR_VERSION;
     managed->version.minor = DLPACK_MINOR_VERSION;
@@ -480,6 +618,8 @@ PyObject* VarHolder::dlpack(PyObject* stream, PyObject* max_version, PyObject* d
     // path is already zero-copy, so False (and None, DLPack's "copy if
     // needed" default) both take the normal aliasing export.
     bool force_copy = copy && copy != Py_None && PyObject_IsTrue(copy);
+    DLDevice requested_dev{kDLCPU, 0};
+    const DLDevice* expected_device = nullptr;
     if (dl_device && dl_device != Py_None) {
         int req_type = 0, req_id = 0;
         if (!PyArg_ParseTuple(dl_device, "ii", &req_type, &req_id))
@@ -489,12 +629,16 @@ PyObject* VarHolder::dlpack(PyObject* stream, PyObject* max_version, PyObject* d
             LOGf << "dlpack: __dlpack__(dl_device=...) requesting a device other than "
                  << "where this Var actually lives is not supported; "
                  << "call .migrate_to_device() explicitly first";
+        requested_dev = {static_cast<DLDeviceType>(req_type), req_id};
+        expected_device = &requested_dev;
     }
-    return want_versioned ? to_dlpack_capsule_versioned(this, force_copy, export_stream)
-                          : to_dlpack_capsule(this, force_copy, export_stream);
+    return want_versioned
+        ? to_dlpack_capsule_versioned(this, force_copy, export_stream, expected_device)
+        : to_dlpack_capsule(this, force_copy, export_stream, expected_device);
 }
 
 PyObject* VarHolder::dlpack_device() {
+    CallerDeviceGuard caller_device;
     DLDevice dev = var_to_dldevice(this);
     return Py_BuildValue("(ii)", (int)dev.device_type, (int)dev.device_id);
 }
@@ -617,7 +761,7 @@ static DLTensor* unwrap_capsule(PyObject* capsule, bool& versioned,
 // materializes a contiguous copy honoring the strides, then imports THAT via
 // the flat_len/elem_offset path below). Must never rename the capsule or
 // touch the deleter -- a capsule can still be imported normally afterwards.
-PyObject* dlpack_peek(PyObject* capsule) {
+PyObject* dlpack_peek(PyObject* capsule, bool include_flags) {
     bool versioned; DLManagedTensor* managed; DLManagedTensorVersioned* managed_v;
     DLTensor& t = *unwrap_capsule(capsule, versioned, managed, managed_v, false);
     // The same rank bound as the import: an unchecked ndim sized the tuples
@@ -638,7 +782,15 @@ PyObject* dlpack_peek(PyObject* capsule) {
             PyTuple_SET_ITEM(strides_obj, i, PyLong_FromLongLong((long long)t.strides[i]));
     }
     PyObject* aliasable = PyBool_FromLong(dl_tensor_strides_aliasable(t));
-    PyObject* result = PyTuple_Pack(3, shape_tuple, strides_obj, aliasable);
+    PyObject* result = nullptr;
+    if (include_flags) {
+        const bool is_read_only = versioned && (managed_v->flags & DLPACK_FLAG_BITMASK_READ_ONLY);
+        PyObject* read_only = PyBool_FromLong(is_read_only);
+        result = PyTuple_Pack(4, shape_tuple, strides_obj, aliasable, read_only);
+        Py_DECREF(read_only);
+    } else {
+        result = PyTuple_Pack(3, shape_tuple, strides_obj, aliasable);
+    }
     Py_DECREF(shape_tuple);
     Py_DECREF(strides_obj);
     Py_DECREF(aliasable);
@@ -710,6 +862,12 @@ VarHolder* from_dlpack_capsule(PyObject* capsule, PyObject* flat_len, int64 elem
     if (t.device.device_type != kDLCPU && t.device.device_type != kDLCUDA)
         LOGf << "dlpack: unsupported DLDevice.device_type=" << (int)t.device.device_type
              << " (only kDLCPU and kDLCUDA are supported)";
+    const bool is_read_only_pre = versioned && (managed_v->flags & DLPACK_FLAG_BITMASK_READ_ONLY);
+    if (is_read_only_pre && t.device.device_type != kDLCPU) {
+        USER_CHECK(!graph_capture_active())
+            << "dlpack: importing a read-only accelerator DLPack buffer is not supported "
+               "during active graph capture";
+    }
 
     if (use_flat) {
         if (flat_n == 0) {
@@ -809,8 +967,22 @@ VarHolder* from_dlpack_capsule(PyObject* capsule, PyObject* flat_len, int64 elem
             if (target_device_id >= 0 && !producer_ordered)
                 backend_synchronize(dev);
             Allocation copy(get_allocator(dev, false), alias_bytes);
-            if (alias_bytes > 0)
+            if (alias_bytes > 0) {
                 backend_copy(copy.ptr, dev, data, dev, alias_bytes, target_device_id >= 0);
+                if (target_device_id >= 0) {
+                    // Same-device ordered D2D copies enqueue asynchronously on the
+                    // compute stream; wait for the copy to finish reading `data`
+                    // before release_producer() allows the foreign allocator to
+                    // free or recycle the source buffer.
+                    const auto& ops = backend_ops(dev.backend);
+                    if (ops.stream_synchronize) {
+                        ops.stream_synchronize(
+                            backend_stream(dev, BackendStreamKind::Compute));
+                    } else {
+                        backend_synchronize(dev);
+                    }
+                }
+            }
             std::swap(allocation.ptr, copy.ptr);
             std::swap(allocation.allocation, copy.allocation);
             std::swap(allocation.size, copy.size);

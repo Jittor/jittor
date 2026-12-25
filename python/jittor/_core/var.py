@@ -2313,10 +2313,13 @@ def from_dlpack(obj, *, copy=None):
         capsule = obj
         copied = False
 
-    shape, strides, aliasable = core.dlpack_peek(capsule)
+    shape, strides, aliasable, read_only = core.dlpack_peek(capsule, True)
+    if copy is False and read_only:
+        raise BufferError(
+            "from_dlpack(copy=False): cannot zero-copy alias a read-only DLPack buffer")
     if aliasable:
         result = core.from_dlpack_capsule(capsule, None, 0, ordered)
-        if copy is True and not copied:
+        if copy is True and not copied and not (read_only and result._storage_is_contiguous()):
             result = result.clone()
             result.sync()
         return result
@@ -2332,19 +2335,20 @@ def from_dlpack(obj, *, copy=None):
     flat_len = max_off - min_off + 1
     flat = core.from_dlpack_capsule(capsule, flat_len, min_off, ordered)
 
-    idx = None
-    for d, st in enumerate(strides):
-        if st == 0:
-            continue
-        term = index(shape, d, dtype="int64") * st
-        idx = term if idx is None else idx + term
-    if idx is None:
-        # Every stride is 0 -- a fully broadcast/degenerate view where every
-        # logical element aliases the same single underlying element.
-        idx = zeros(shape, dtype="int64")
-    else:
-        idx = idx - min_off
-    result = flat[idx]
+    with device_scope_like(flat, prefer_reference=True):
+        idx = None
+        for d, st in enumerate(strides):
+            if st == 0:
+                continue
+            term = index(shape, d, dtype="int64") * st
+            idx = term if idx is None else idx + term
+        if idx is None:
+            # Every stride is 0 -- a fully broadcast/degenerate view where every
+            # logical element aliases the same single underlying element.
+            idx = zeros(shape, dtype="int64")
+        else:
+            idx = idx - min_off
+        result = flat[idx]
     # Lazy execution would run the gather whenever the caller first reads
     # the result, by which time the producer may have reused its memory.
     # Run it now, so the copy is a copy when from_dlpack() returns.
