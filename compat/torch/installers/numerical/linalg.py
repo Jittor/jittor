@@ -1097,17 +1097,82 @@ def eigh(input, UPLO="L", *, out=None):
 
 
 def cholesky(input, *, upper=False, out=None):
-    """``torch.linalg.cholesky(input, *, upper=False, out=None)``."""
+    """Torch-compatible eager cholesky with input-time value semantics."""
+    import numpy as np
+    import jittor as jt
+    from ...tensor_state import compatibility_owner
     import jittor.linalg as native_linalg
+    from jittor.linalg.decompositions import cholesky_ex as _native_cholesky_ex
     from jittor._core.dtypes import dtype_name
-    L = native_linalg.cholesky(input)
-    res = L.transpose(-2, -1) if upper else L
-    if upper and dtype_name(res.dtype) in ("complex64", "complex128"):
-        res = res.conj()
+
+    target = compatibility_owner(jt)
+    err_cls = getattr(getattr(target, "_C", None), "_LinAlgError", RuntimeError)
+    in_dtype = dtype_name(input.dtype)
+
+    if out is not None:
+        if not isinstance(out, jt.Var):
+            raise TypeError("cholesky(): out must be a Tensor")
+        _check_out_autograd("cholesky", out, input)
+        if dtype_name(out.dtype) != in_dtype:
+            raise RuntimeError(
+                f"cholesky(): expected out tensor to have dtype {input.dtype}, got {out.dtype}"
+            )
+        if out.device != input.device:
+            raise RuntimeError(
+                f"cholesky(): expected out tensor to be on device {input.device}, got {out.device}"
+            )
+
+    is_cuda = getattr(getattr(input, "device", None), "type", None) == "cuda"
+    try:
+        if is_cuda and in_dtype != "float32":
+            # native_linalg.cholesky dispatches cuSOLVER directly only for float32;
+            # float64/complex on CUDA route through numpy_code where C++ wraps callback
+            # LinAlgError into JittorError. Use cholesky_ex's cuSOLVER/host path so
+            # non-SPD failures consistently translate to _LinAlgError before touching out.
+            res, info = _native_cholesky_ex(
+                input, upper=bool(upper), check_errors=False
+            )
+            jt.sync([res, info], False, False)
+            if int(info.numel()) > 0:
+                max_info = int(jt.max(info).item())
+                if max_info > 0:
+                    raise err_cls(
+                        "linalg.cholesky: The factorization could not be completed because "
+                        f"the input is not positive-definite (the leading minor of order "
+                        f"{max_info} is not positive-definite)."
+                    )
+        else:
+            L = native_linalg.cholesky(input)
+            res = L.transpose(-2, -1) if upper else L
+            if upper and in_dtype in ("complex64", "complex128"):
+                res = res.conj()
+            # Torch's linalg API is eager. Materialize without detach() so the
+            # result's autograd history remains live and a later in-place write to
+            # the source cannot change what this call returns, and so a non-SPD
+            # failure raises before touching `out`.
+            res.sync(False, False)
+    except err_cls:
+        raise
+    except np.linalg.LinAlgError as exc:
+        # Translate NumPy/cuSOLVER positive-definiteness failures.
+        raise err_cls(str(exc)) from exc
+    except jt.JittorError as exc:
+        msg = str(exc)
+        if (
+            "LinAlgError" in msg
+            or "positive definite" in msg.lower()
+            or "positive-definite" in msg.lower()
+            or ("op: numpy_code" in msg and "Python error occur" in msg)
+        ):
+            raise err_cls(msg) from exc
+        raise
+
     if out is not None:
         if tuple(out.shape) != tuple(res.shape):
             out.resize_(res.shape)
-        return out.copy_(res)
+        result = out.copy_(res)
+        result.sync(False, False)
+        return result
     return res
 
 

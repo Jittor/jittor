@@ -1720,6 +1720,8 @@ def install_parity(ctx):
         _convert_weight_to_int4pack_for_cpu, _weight_int4pack_mm_for_cpu, _grouped_mm,
         _weight_int8pack_mm, lu_factor, lu_factor_ex, lu_solve,
     )
+    from ..cuda.bindings import _LinAlgError
+    linalg.LinAlgError = getattr(getattr(g, "_C", None), "_LinAlgError", _LinAlgError)
     linalg.cholesky = cholesky
     linalg.cholesky_ex = cholesky_ex
     linalg.lu_factor = lu_factor

@@ -313,14 +313,12 @@ from .indexing import addcdiv
 
 from .indexing import broadcast_to
 
-diagonal = jt.diagonal
+from .indexing import diagonal
 
-_NATIVE_DIAGONAL_FIDELITY_DETAIL = (
-    "re-exports Jittor's native diagonal owner, whose signature and values "
-    "already match Torch for supported real tensors, negative offset and "
-    "negative dim1/dim2 included, and CPU and CUDA agree bit for bit; the "
-    "result is materialized rather than the stride view Torch returns, and "
-    "out, device, layout, and dtype keyword semantics are not implemented"
+_DIAGONAL_FIDELITY_DETAIL = (
+    "returns a shared-storage diagonal view for supported non-negative "
+    "strides, including negative offsets and dimensions; out, device, layout, "
+    "and dtype keyword semantics are not implemented"
 )
 
 for _reduction_impl, _reduction_api, _reduction_detail in (
@@ -342,7 +340,8 @@ for _reduction_impl, _reduction_api, _reduction_detail in (
         (addcmul, "torch.addcmul", _ADDC_FIDELITY_DETAIL),
         (addcdiv, "torch.addcdiv", _ADDC_FIDELITY_DETAIL),
         (broadcast_to, "torch.broadcast_to", _BROADCAST_TO_FIDELITY_DETAIL),
-        (diagonal, "torch.diagonal", _NATIVE_DIAGONAL_FIDELITY_DETAIL)):
+        (diagonal, "torch.diagonal", _DIAGONAL_FIDELITY_DETAIL),
+        (diagonal, "torch.Tensor.diagonal", _DIAGONAL_FIDELITY_DETAIL)):
     register_fidelity(
         _reduction_api, _reduction_impl, Fidelity.APPROXIMATE,
         _reduction_detail)
