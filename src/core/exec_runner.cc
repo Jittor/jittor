@@ -7,6 +7,8 @@
 #include <atomic>
 #include <cstring>
 #include <fstream>
+#include <limits>
+#include <mutex>
 #include <new>
 #include <unordered_set>
 #ifdef HAS_ACCELERATOR
@@ -19,6 +21,7 @@
 #include "runtime/backend.h"
 #include "runtime/graph_capture.h"
 #include "runtime/backend_fallback.h"
+#include "runtime/jit_policy.h"
 #include "runtime/launch_diagnostics.h"
 #include "ops/op_register.h"
 #include "ops/composite/array_op.h"
@@ -1480,6 +1483,248 @@ static void cast_cse_record(BatchCastCseEntry* table, int& n, Var* src, Var* out
 }
 } // namespace
 
+namespace {
+
+// Bounded, process-lifetime compiled-entry cache for interned C++ CodeOps
+// (`prepared_cuda_source` / `prepared_cpu_source` != nullptr). Avoids per-op
+// JitKey string formatting and `jit_ops` mutex/string-hash lookups while
+// verifying every field `CodeOp::jit_prepare()` and `Op::prepare_execution_on()`
+// depend on. Holds ONLY immutable compiled entry pointers (zero Var*/Op*/VRAM).
+struct PreparedCodeKey {
+    const string* prepared_token = nullptr;
+    uint8_t exec_backend = 0;
+    uint8_t source_backend_tag = 0;
+    // bit0: use_int64, bit1: acl_const_data, bits2..4: math_tag (0..3)
+    uint8_t flags = 0;
+    uint8_t n_in = 0;
+    uint8_t n_out = 0;
+    uint8_t pad[3] = {0, 0, 0};
+    // Low 8 bits: rank, high 8 bits: dtype.index()
+    uint16_t var_sig[16] = {};
+
+    inline uint64_t hash() const noexcept {
+        uint64_t h = (uint64_t)reinterpret_cast<uintptr_t>(prepared_token) * 0x9E3779B97F4A7C15ULL;
+        uint64_t meta = (uint64_t)exec_backend
+            | ((uint64_t)source_backend_tag << 8)
+            | ((uint64_t)flags << 16)
+            | ((uint64_t)n_in << 24)
+            | ((uint64_t)n_out << 32);
+        h ^= meta * 0xBF58476D1CE4E5B9ULL;
+        h ^= h >> 30;
+        const size_t total = (size_t)n_in + (size_t)n_out;
+        for (size_t i = 0; i < total; ++i) {
+            h = (h ^ (uint64_t)var_sig[i]) * 0x94D049BB133111EBULL;
+        }
+        h ^= h >> 31;
+        return h ? h : 1ULL;
+    }
+
+    inline bool equals(const PreparedCodeKey& o) const noexcept {
+        if (prepared_token != o.prepared_token
+                || exec_backend != o.exec_backend
+                || source_backend_tag != o.source_backend_tag
+                || flags != o.flags
+                || n_in != o.n_in || n_out != o.n_out)
+            return false;
+        const size_t total = (size_t)n_in + (size_t)n_out;
+        return total == 0 || std::memcmp(var_sig, o.var_sig, total * sizeof(uint16_t)) == 0;
+    }
+};
+
+struct PreparedCodeVal {
+    jit_op_entry_t entry = nullptr;
+    const void* nvrtc_kernel = nullptr;
+};
+
+struct PreparedCodeEntryCache {
+    static constexpr size_t kSets = 1024;
+    static constexpr size_t kTlsSlots = 256;
+    struct Slot {
+        uint64_t hash = 0;
+        PreparedCodeKey key;
+        PreparedCodeVal val;
+    };
+    struct TlsSlot {
+        uint64_t gen = 0;
+        uint64_t hash = 0;
+        PreparedCodeKey key;
+        PreparedCodeVal val;
+    };
+    struct Set {
+        Slot ways[2];
+        uint8_t next_way = 0;
+    };
+    std::atomic<uint64_t> clear_gen{1};
+    std::mutex mu;
+    Set sets[kSets];
+
+    static PreparedCodeEntryCache& instance() {
+        static auto* cache = new PreparedCodeEntryCache();
+        return *cache;
+    }
+
+    static inline TlsSlot* tls_slots() noexcept {
+        thread_local TlsSlot cache[kTlsSlots];
+        return cache;
+    }
+
+    inline bool lookup(const PreparedCodeKey& key, uint64_t h, PreparedCodeVal& out) {
+        const uint64_t gen = clear_gen.load(std::memory_order_acquire);
+        TlsSlot& ts = tls_slots()[h & (kTlsSlots - 1)];
+        if (ts.gen == gen && ts.hash == h && ts.val.entry && ts.key.equals(key)) {
+            out = ts.val;
+            return true;
+        }
+        std::lock_guard<std::mutex> lk(mu);
+        const uint64_t gen_locked = clear_gen.load(std::memory_order_relaxed);
+        const Set& st = sets[(h >> 8) & (kSets - 1)];
+        for (int w = 0; w < 2; ++w) {
+            if (st.ways[w].hash == h && st.ways[w].val.entry && st.ways[w].key.equals(key)) {
+                out = st.ways[w].val;
+                ts.gen = gen_locked;
+                ts.hash = h;
+                ts.key = key;
+                ts.val = out;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    inline void store(const PreparedCodeKey& key, uint64_t h, PreparedCodeVal val) {
+        if (!val.entry) return;
+        std::lock_guard<std::mutex> lk(mu);
+        const uint64_t gen_locked = clear_gen.load(std::memory_order_relaxed);
+        Set& st = sets[(h >> 8) & (kSets - 1)];
+        bool updated = false;
+        for (int w = 0; w < 2; ++w) {
+            if (st.ways[w].hash == h && st.ways[w].key.equals(key)) {
+                st.ways[w].val = val;
+                updated = true;
+                break;
+            }
+        }
+        if (!updated) {
+            uint8_t w = st.next_way & 1u;
+            st.next_way = w ^ 1u;
+            st.ways[w].hash = h;
+            st.ways[w].key = key;
+            st.ways[w].val = val;
+        }
+        TlsSlot& ts = tls_slots()[h & (kTlsSlots - 1)];
+        ts.gen = gen_locked;
+        ts.hash = h;
+        ts.key = key;
+        ts.val = val;
+    }
+
+    void clear() noexcept {
+        std::lock_guard<std::mutex> lk(mu);
+        clear_gen.fetch_add(1, std::memory_order_release);
+        for (size_t i = 0; i < kSets; ++i) {
+            sets[i] = Set{};
+        }
+    }
+};
+
+static inline bool try_build_prepared_code_key(
+        CodeOp* cand,
+        BackendId execution_backend,
+        BackendId requested_backend,
+        PreparedCodeKey& out) {
+    // Keep PreparedCodeEntryCache strictly disjoint from CodeEntrySlot /
+    // cached_jit_entry ops so retained-graph slot coherence is never disturbed.
+    if (!cand || cand->native_cuda_code.launch
+            || cand->entry_cache_slot || cand->cached_jit_entry)
+        return false;
+    const bool accel = execution_backend != BackendId::Cpu;
+    // Preserve `runtime_use_cuda() == 2` accelerator-fallback check in prepare_codegen_key.
+    if (!accel && requested_backend != BackendId::Cpu) return false;
+    const string* prepared = accel ? cand->prepared_cuda_source : cand->prepared_cpu_source;
+    if (!prepared) return false;
+    if (cand->has_custom_loop_options()) return false;
+    if (!cand->definition().compile_identity.empty()) return false;
+    const size_t n_in = cand->_inputs.size();
+    const size_t n_out = cand->_outputs.size();
+    if (n_in + n_out > 16) return false;
+    uint8_t src_tag = 0;
+    if (!cand->backend.empty()) {
+        BackendId expected = BackendId::Cpu;
+        if (cand->backend == "cuda") { src_tag = 1; expected = BackendId::Cuda; }
+        else if (cand->backend == "acl") { src_tag = 2; expected = BackendId::Acl; }
+        else if (cand->backend == "rocm") { src_tag = 3; expected = BackendId::Rocm; }
+        else if (cand->backend == "corex") { src_tag = 4; expected = BackendId::Corex; }
+        else return false;
+        if (accel && execution_backend != expected) return false;
+    }
+    size_t idx = 0;
+    for (size_t i = 0; i < n_in; ++i) {
+        Var* v = cand->_inputs[i];
+        if (v->shape.size() > 255) return false;
+        out.var_sig[idx++] = (uint16_t(v->dtype().index()) << 8) | uint16_t(v->shape.size());
+    }
+    for (size_t i = 0; i < n_out; ++i) {
+        Var* v = cand->_outputs[i];
+        if (!v->is_contiguous() || v->shape.size() > 255) return false;
+        out.var_sig[idx++] = (uint16_t(v->dtype().index()) << 8) | uint16_t(v->shape.size());
+    }
+    uint8_t math_tag = 0;
+    if (accel) {
+        const string& m = runtime_flag_cuda_kernel_math();
+        if (m == "default") math_tag = 0;
+        else if (m == "strict") math_tag = 1;
+        else if (m == "fast") math_tag = 2;
+        else if (m == "backend") math_tag = 3;
+        else return false;
+    }
+    const bool use_int64 = cand->uses_int64_index();
+    const bool acl_const = (src_tag == 2 && cand->shared_data != nullptr && cand->data.empty());
+    out.prepared_token = prepared;
+    out.exec_backend = (uint8_t)execution_backend;
+    out.source_backend_tag = src_tag;
+    out.flags = (uint8_t)((use_int64 ? 1u : 0u) | (acl_const ? 2u : 0u) | (math_tag << 2));
+    out.n_in = (uint8_t)n_in;
+    out.n_out = (uint8_t)n_out;
+    return true;
+}
+
+struct OptionalExecScopes {
+    bool active = false;
+    TensorPlacement prev_placement;
+    Float32PrecisionPolicy prev_precision;
+    bool precision_changed = false;
+
+    OptionalExecScopes(bool enable, BackendId backend, TensorPlacement placement,
+                       Float32PrecisionPolicy precision)
+        : active(enable) {
+        if (!active) return;
+        prev_placement = current_tensor_placement();
+        set_tensor_placement(placement);
+        prev_precision = current_float32_precision_policy();
+        precision_changed = (prev_precision != precision);
+        if (PREDICT_BRANCH_NOT_TAKEN(precision_changed))
+            set_float32_precision_policy(precision);
+        // ExecutionBackendScope is entered via placement-new below only when active.
+        new (static_cast<void*>(backend_scope_buf)) ExecutionBackendScope(backend);
+    }
+    ~OptionalExecScopes() {
+        if (!active) return;
+        reinterpret_cast<ExecutionBackendScope*>(backend_scope_buf)->~ExecutionBackendScope();
+        if (PREDICT_BRANCH_NOT_TAKEN(precision_changed))
+            set_float32_precision_policy(prev_precision);
+        set_tensor_placement(prev_placement);
+    }
+    alignas(ExecutionBackendScope) unsigned char backend_scope_buf[sizeof(ExecutionBackendScope)];
+    OptionalExecScopes(const OptionalExecScopes&) = delete;
+    OptionalExecScopes& operator=(const OptionalExecScopes&) = delete;
+};
+
+} // namespace
+
+void prepared_code_entry_cache_clear() noexcept {
+    PreparedCodeEntryCache::instance().clear();
+}
+
 void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
                    vector<Var*>& vars, bool device_sync, int entry_device) {
     ExecutionBackendScope backend_scope(plan.backend);
@@ -1660,12 +1905,7 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
         const auto requested_backend = placement.explicit_backend
             ? placement.device.backend : execution_target_backend();
         const auto execution_backend = op->execution_backend_for(requested_backend);
-        const bool storage_view = op->is_storage_view();
-        ExecutionBackendScope operation_backend_scope(requested_backend);
-        TensorPlacementScope placement_scope(placement);
-        Float32PrecisionScope precision_scope(op->float32_precision);
-        LaunchOriginScope origin_scope(op->launch_origin);
-        MemoryHistoryOpScope memory_stack_scope(is_fused_op ? ops[root] : op);
+        const bool storage_view = !is_fused_op && op->is_storage_view();
         int execution_device = 0;
         #ifdef HAS_ACCELERATOR
         if (requested_backend != BackendId::Cpu) {
@@ -1677,21 +1917,24 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
             }
         }
         #endif
-        trace_op.named(op, is_fused_op,
-                       requested_backend == BackendId::Cpu ? -1 : execution_device);
         #if !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
-        // A resident alias performs no compute, transfer, or driver call.
-        // Keep the ordinary runner for views that cross an allocator boundary.
+        // Fast path for resident storage views (clone/reshape/transpose):
+        // performs no compute, transfer, or driver call, so run before paying
+        // for the 5 TLS RAII scopes when source already shares the active allocator.
         if (storage_view && !save_mem && !keep_graph && !trace_py_var
                 && !profile_memory_enable && !graph_capture_recording
+                && !capture_op_stacks.load(std::memory_order_relaxed)
                 && requested_backend == execution_backend
                 && op->_inputs.size() == 1 && op->_outputs.size() == 1) {
             Var* source = op->input(0);
             Var* view = op->output(0);
             const bool device_storage = execution_backend != BackendId::Cpu;
-            if (view->share_src == source && source->mem_ptr && source->allocator == allocator
+            if (view->share_src == source && source->mem_ptr && allocator
+                    && source->allocator == allocator
                     && allocator->is_cuda() == device_storage
                     && (!device_storage || allocator->device() == execution_device)) {
+                trace_op.named(op, false,
+                               requested_backend == BackendId::Cpu ? -1 : execution_device);
                 CHECK(view->alloc(allocator)) << "Unable to allocate memory for" << view;
                 trace_op.allocated();
                 exe.last_is_cuda = device_storage;
@@ -1705,6 +1948,13 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
             }
         }
         #endif
+        ExecutionBackendScope operation_backend_scope(requested_backend);
+        TensorPlacementScope placement_scope(placement);
+        Float32PrecisionScope precision_scope(op->float32_precision);
+        LaunchOriginScope origin_scope(op->launch_origin);
+        MemoryHistoryOpScope memory_stack_scope(is_fused_op ? ops[root] : op);
+        trace_op.named(op, is_fused_op,
+                       requested_backend == BackendId::Cpu ? -1 : execution_device);
         bool cast_cse_skip_launch = false;
         Op* cast_cse_single_op = nullptr;
         UnaryOp* cast_cse_record_uop = nullptr;
@@ -1811,7 +2061,8 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
             if (!on_worker && !storage_view && !graph_capture_recording
                     && !profile_memory_enable && !trace_py_var && !V_ON(1)
                     && execution_backend != BackendId::Cpu
-                    && requested_backend == execution_backend) {
+                    && requested_backend == execution_backend
+                    && (is_fused_op || op->type() == OpType::element)) {
                 UnaryOp* first_cast = nullptr;
                 bool all_same_cast = true;
                 size_t cast_cnt = 0;
@@ -1974,7 +2225,11 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
         bool use_cached_fused_kernel = false;
         bool should_store_fused_kernel = false;
         bool use_cached_code_op = false;
+        bool should_store_prepared_code = false;
         CodeOp* fast_code_op = nullptr;
+        jit_op_entry_t fast_code_entry = nullptr;
+        PreparedCodeKey prepared_code_key;
+        uint64_t prepared_code_hash = 0;
         const bool uniform_placement = !explicit_tensor_placement_made.load(std::memory_order_relaxed);
         const bool fast_key_allowed = !storage_view && !cast_cse_skip_launch && !cast_cse_single_op
         #if (defined(IS_CUDA) || defined(IS_ROCM)) && !defined(IS_COREX) && !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
@@ -2006,8 +2261,24 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
             CodeOp* cand = static_cast<CodeOp*>(op);
             if (cand->cached_entry_matches(execution_backend)) {
                 fast_code_op = cand;
+                fast_code_entry = cand->cached_jit_entry;
                 use_cached_code_op = true;
                 exec_plan_cache_note_code_fast_skip();
+            } else if (try_build_prepared_code_key(
+                    cand, execution_backend, requested_backend, prepared_code_key)) {
+                prepared_code_hash = prepared_code_key.hash();
+                PreparedCodeVal hit;
+                if (PreparedCodeEntryCache::instance().lookup(
+                        prepared_code_key, prepared_code_hash, hit)) {
+                    cand->nvrtc_code_kernel = hit.nvrtc_kernel;
+                    fast_code_op = cand;
+                    fast_code_entry = hit.entry;
+                    use_cached_code_op = true;
+                    exec_plan_cache_note_code_fast_skip();
+                } else {
+                    fast_code_op = cand;
+                    should_store_prepared_code = true;
+                }
             }
         }
         if (storage_view || cast_cse_skip_launch
@@ -2074,26 +2345,33 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
                         migrate_to_cpu(var, allocator);
             }
         } else {
-            for (auto& edge : op->_inputs) {
-                if (op->flag(OpFlags::_no_input_storage)) break;
-                if (edge.is_control()) continue;  // a control edge
-                Var* v = edge.node->var();
-                check_input_is_backed(v, op);
-                // device_copy deliberately accepts a host-resident input and
-                // owns its H2D transfer. Migrating it here first would mutate
-                // the source of x.cpu().cuda(), violating copy semantics.
-                if (v->allocator && !v->allocator->is_cuda()
-                        && !op->flag(OpFlags::_manual_device))
-                    migrate_to_gpu(v, var_allocator(v, allocator));
-                else if (v->allocator && v->allocator->is_cuda()
-                        && !op->flag(OpFlags::_manual_device)
-                        && execution_device >= 0 && v->allocator->device() >= 0
-                        && v->allocator->device() != execution_device)
-                    USER_ERROR << "Input tensor resides on accelerator device"
-                        << v->allocator->device() << "but op" << op->name()
-                        << "is executing on device" << execution_device;
+            const bool alloc_is_cuda = allocator && allocator->is_cuda();
+            const int alloc_dev = alloc_is_cuda ? allocator->device() : -1;
+            const bool alloc_matches_dev = alloc_is_cuda
+                && (execution_device < 0 || alloc_dev < 0
+                    || alloc_dev == execution_device);
+            if (!op->flag(OpFlags::_no_input_storage)) {
+                const bool manual_dev = op->flag(OpFlags::_manual_device);
+                for (auto& edge : op->_inputs) {
+                    if (edge.is_control()) continue;  // a control edge
+                    Var* v = edge.node->var();
+                    check_input_is_backed(v, op);
+                    if (alloc_matches_dev && v->allocator == allocator) continue;
+                    // device_copy deliberately accepts a host-resident input and
+                    // owns its H2D transfer. Migrating it here first would mutate
+                    // the source of x.cpu().cuda(), violating copy semantics.
+                    if (v->allocator && !v->allocator->is_cuda() && !manual_dev)
+                        migrate_to_gpu(v, var_allocator(v, allocator));
+                    else if (v->allocator && v->allocator->is_cuda() && !manual_dev
+                            && execution_device >= 0 && v->allocator->device() >= 0
+                            && v->allocator->device() != execution_device)
+                        USER_ERROR << "Input tensor resides on accelerator device"
+                            << v->allocator->device() << "but op" << op->name()
+                            << "is executing on device" << execution_device;
+                }
             }
             for (Var* v : op->outputs()) {
+                if (alloc_is_cuda && v->allocator == allocator) continue;
                 if (!v->allocator->is_cuda() && !v->flag(VarFlags::_host_resident))
                     migrate_to_gpu(v, var_allocator(v, allocator));
             }
@@ -2130,8 +2408,7 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
                     && PREDICT_BRANCH_NOT_TAKEN(backend_compute_stream_has_active_user_stream())) {
                 bool is_nvrtc = (use_cached_fused_kernel && fused_op.context
                                     && fused_op.context->entry == &nvrtc_fused_entry)
-                             || (use_cached_code_op && fast_code_op
-                                    && fast_code_op->cached_jit_entry == &nvrtc_code_op_entry);
+                             || (use_cached_code_op && fast_code_entry == &nvrtc_code_op_entry);
                 bool precompiled_ok = false;
                 #if (defined(IS_CUDA) || defined(IS_ROCM)) && !defined(IS_COREX) && !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
                 precompiled_ok = use_precompiled_in_plan;
@@ -2164,15 +2441,39 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
             if (use_cached_fused_kernel) {
                 fused_op.context->entry(&fused_op);
             } else if (use_cached_code_op) {
-                fast_code_op->cached_jit_entry(op);
+                fast_code_entry(op);
             } else if (cast_cse_single_op) {
                 cast_cse_single_op->execute_prepared_on(jkl, execution_backend);
             } else {
+                string prepared_code_jit_key;
+                if (should_store_prepared_code && !jkl.empty()) {
+                    prepared_code_jit_key.assign(jkl.to_cstring(), (size_t)jkl.size);
+                }
                 op->execute_prepared_on(jkl, execution_backend);
                 if (should_store_fused_kernel) {
                     fused_op.store_resolved_kernel(
                         execution_backend, uniform_placement, requested_backend,
                         plan.cached_plan.get(), rid, seg_wire);
+                } else if (should_store_prepared_code && fast_code_op && !prepared_code_jit_key.empty()) {
+                    jit_op_entry_t resolved_entry = nullptr;
+                    if (jit_ops.find_copy(
+                                prepared_code_jit_key.data(), prepared_code_jit_key.size(),
+                                resolved_entry)
+                            && resolved_entry) {
+                        const void* resolved_nvrtc = nullptr;
+#if defined(IS_CUDA) && !defined(IS_COREX)
+                        if (execution_backend == BackendId::Cuda
+                                && resolved_entry == &nvrtc_code_op_entry) {
+                            resolved_nvrtc = nvrtc_find_code_kernel(
+                                prepared_code_jit_key.data(), prepared_code_jit_key.size());
+                        }
+#endif
+                        if (resolved_entry != &nvrtc_code_op_entry || resolved_nvrtc != nullptr) {
+                            PreparedCodeEntryCache::instance().store(
+                                prepared_code_key, prepared_code_hash,
+                                PreparedCodeVal{resolved_entry, resolved_nvrtc});
+                        }
+                    }
                 }
             }
             #ifdef IS_CUDA
@@ -3076,35 +3377,41 @@ bool try_run_single_cuda_op_fast(
             || op->flag(OpFlags::_no_input_storage)
             || op->flag(OpFlags::_manual_device))
         return false;
-    for (Var* in : op->inputs()) {
-        if (in->has_dynamic_shape() || in->has_unresolved_storage_layout())
-            return false;
-    }
     if (accel == BackendId::Acl && op->is_op(op_ids::array()))
         return false;
+    // `graph_capture_active()` was already rejected above, so `graph_capture_host_leaf`
+    // is false; hoist `step_readout_depth` once out of all edge checks.
+    const bool check_step_readout = runtime_submission_pipeline().step_readout_depth != 0;
+    auto is_step_readout = [check_step_readout](Node* n) -> bool {
+        return PREDICT_BRANCH_NOT_TAKEN(check_step_readout) && step_readout_ready(n);
+    };
 
     int64 max_root_id = 0;
-    for (Var* v : vars) {
-        if (!v->is_finished())
-            max_root_id = std::max(max_root_id, v->id);
+    if (weak_sync) {
+        for (Var* v : vars) {
+            if (!v->is_finished())
+                max_root_id = std::max(max_root_id, v->id);
+        }
     }
     for (Var* out : op->outputs()) {
+        const bool out_dyn = out->has_dynamic_shape();
         if (out->is_finished() || out->flag(VarFlags::_kept)
                 || out->flag(VarFlags::_execution_failed)
                 || out->flag(VarFlags::_is_swapped)
                 || out->flag(VarFlags::_host_resident)
-                || (out->has_dynamic_shape() && op->type() != OpType::other)
+                || (out_dyn && op->type() != OpType::other)
                 || out->flags.get(NodeFlags::_fetch)
-                || graph_capture_host_leaf(out) || step_readout_ready(out))
+                || is_step_readout(out))
             return false;
-        for (auto& edge : out->_outputs) {
-            if (!edge.node->is_finished() && !graph_capture_host_leaf(edge.node)
-                    && !step_readout_ready(edge.node)
-                    && (out->has_dynamic_shape()
-                        || edge.node->flags.get(NodeFlags::_fetch)
-                        || (weak_sync && edge.node->liveness.pending.active()
-                            && edge.node->id <= max_root_id)))
-                return false;
+        if (!out->_outputs.empty()) {
+            for (auto& edge : out->_outputs) {
+                if (!edge.node->is_finished() && !is_step_readout(edge.node)
+                        && (out_dyn
+                            || edge.node->flags.get(NodeFlags::_fetch)
+                            || (weak_sync && edge.node->liveness.pending.active()
+                                && edge.node->id <= max_root_id)))
+                    return false;
+            }
         }
     }
 
@@ -3123,30 +3430,38 @@ bool try_run_single_cuda_op_fast(
     if (execution_device < 0 || execution_device >= 64)
         return false;
 
+    Allocator* allocator = get_allocator({accel, execution_device}, false);
+    const bool alloc_ok = allocator && allocator->is_cuda()
+        && allocator->device() == execution_device;
+
+    // Single fused input validation pass: finished Vars never have unresolved
+    // storage layouts, and `in->allocator == allocator` avoids 2 virtual calls.
     for (auto& edge : op->_inputs) {
-        if (edge.is_control()) {
-            if (!edge.node->is_finished() && !graph_capture_host_leaf(edge.node)
-                    && !step_readout_ready(edge.node))
+        Var* in = edge.node->var();
+        if (PREDICT_BRANCH_NOT_TAKEN(edge.is_control())) {
+            if (in->has_dynamic_shape() || in->has_unresolved_storage_layout())
+                return false;
+            if (!edge.node->is_finished() && !is_step_readout(edge.node))
                 return false;
             continue;
         }
-        Var* in = edge.node->var();
         if (!in->is_finished() || in->flag(VarFlags::_kept)
                 || in->flag(VarFlags::_is_swapped) || in->has_dynamic_shape()
                 || in->flags.get(NodeFlags::_fetch))
             return false;
         if (in->size > 0) {
-            if (!in->mem_ptr || !in->allocator || !in->allocator->is_cuda())
+            if (!in->mem_ptr || !in->allocator)
                 return false;
-            // Accelerator allocators belong to the process's selected backend.
-            if (in->allocator->device() != execution_device)
-                return false;
+            if (PREDICT_BRANCH_NOT_TAKEN(!alloc_ok || in->allocator != allocator)) {
+                if (!in->allocator->is_cuda())
+                    return false;
+                if (in->allocator->device() != execution_device)
+                    return false;
+            }
             if (in->device_id >= 0 && in->device_id != execution_device)
                 return false;
         }
     }
-
-    Allocator* allocator = get_allocator({accel, execution_device}, false);
 
     enum class FastMode : uint8_t { StorageView, Empty, Precompiled, NativeOther, CachedJitOther };
     FastMode mode = FastMode::StorageView;
@@ -3190,10 +3505,28 @@ bool try_run_single_cuda_op_fast(
         } else if (kernel.jit == execute_registered_jit && jit_tier_mode() != 0) {
             CodeOp* code_op = op->is_op(op_ids::code()) ? static_cast<CodeOp*>(op) : nullptr;
             bool use_cached_code = (code_op && code_op->cached_entry_matches(accel));
+            PreparedCodeKey single_code_key;
+            uint64_t single_code_hash = 0;
+            bool single_code_cacheable = false;
             if (use_cached_code) {
                 jit_entry = code_op->cached_jit_entry;
                 mode = FastMode::CachedJitOther;
-            } else {
+            } else if (code_op && exec_plan_cache_enable.load(std::memory_order_relaxed)
+                    && try_build_prepared_code_key(code_op, accel, accel, single_code_key)) {
+                single_code_hash = single_code_key.hash();
+                PreparedCodeVal hit;
+                if (PreparedCodeEntryCache::instance().lookup(
+                        single_code_key, single_code_hash, hit)) {
+                    code_op->nvrtc_code_kernel = hit.nvrtc_kernel;
+                    jit_entry = hit.entry;
+                    use_cached_code = true;
+                    exec_plan_cache_note_code_fast_skip();
+                    mode = FastMode::CachedJitOther;
+                } else {
+                    single_code_cacheable = true;
+                }
+            }
+            if (!use_cached_code) {
                 ExecutionBackendScope op_backend_scope(accel);
                 TensorPlacementScope placement_scope(placement);
                 Float32PrecisionScope precision_scope(op->float32_precision);
@@ -3229,6 +3562,13 @@ bool try_run_single_cuda_op_fast(
                                 code_op->uses_int64_index() ? 1 : 0,
                                 current_code_math_policy_tag());
                         }
+                        if (single_code_cacheable
+                                && (jit_entry != &nvrtc_code_op_entry
+                                    || code_op->nvrtc_code_kernel != nullptr)) {
+                            PreparedCodeEntryCache::instance().store(
+                                single_code_key, single_code_hash,
+                                PreparedCodeVal{jit_entry, code_op->nvrtc_code_kernel});
+                        }
                     }
                     mode = FastMode::CachedJitOther;
                 }
@@ -3240,13 +3580,21 @@ bool try_run_single_cuda_op_fast(
         return false;
     }
 
-    // Hold inputs and outputs across launch + finish_unfused so releasing
-    // pending liveness cannot destroy a Var while it is still referenced.
-    SmallVector<VarPtr, 8> op_hold;
-    for (auto& edge : op->_inputs)
-        if (!edge.is_control()) op_hold.push_back(edge.node->var());
-    for (Var* out : op->outputs())
-        op_hold.push_back(out);
+    // Hold inputs and outputs across launch + finish_unfused in ONE batched
+    // mutex acquisition / release instead of 2*(n_in + n_out) per-VarPtr locks.
+    VarPtrBatch op_hold;
+    {
+        SmallVector<Var*, 8> hold_raw;
+        for (auto& edge : op->_inputs)
+            if (!edge.is_control()) hold_raw.push_back(edge.node->var());
+        for (Var* out : op->outputs())
+            hold_raw.push_back(out);
+        if (!hold_raw.empty()) {
+            op_hold.vars.reserve(hold_raw.size());
+            own_both_liveness_batch(hold_raw.begin(), hold_raw.size());
+            for (Var* v : hold_raw) op_hold.vars.push_back(v);
+        }
+    }
 
     EntryDeviceRestoreGuard entry_device_guard{entry_device};
     if (execution_device != current_device())
@@ -3289,9 +3637,10 @@ bool try_run_single_cuda_op_fast(
     } else {
         backend_compute_stream_acquire();
         ComputeHandoffScope compute_handoff{touched_devices};
-        ExecutionBackendScope op_backend_scope(accel);
-        TensorPlacementScope placement_scope(placement);
-        Float32PrecisionScope precision_scope(op->float32_precision);
+        // Precompiled direct kernels read only pointer arguments and never
+        // consult TLS backend/placement/precision policies.
+        OptionalExecScopes exec_scopes(
+            mode != FastMode::Precompiled, accel, placement, op->float32_precision);
         LaunchOriginScope origin_scope(op->launch_origin);
         LaunchRecord launch(LaunchRecord::uninitialized);
         launch.origin = op->launch_origin;
