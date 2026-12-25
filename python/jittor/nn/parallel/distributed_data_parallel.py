@@ -2,23 +2,130 @@
 
 import hashlib
 import itertools
+import weakref
 
 import jittor as jt
 from jittor import Module
 
 
 _DDP_SEQUENCE = itertools.count()
+_PROBE_SEQUENCE = itertools.count(1)
 _SIGNATURE_WORDS = 16
 _SIGNATURE_VARIANCE_TOLERANCE = 5e-2
 
 
+class _GroupWrappers:
+    def __init__(self, cacheable=True):
+        # Monotonic registration ordinal owned by the communicator lifetime,
+        # never reset by rank-local wrapper garbage collection.
+        self.count = 0
+        self.first = None
+        self.cacheable = cacheable
+
+    def disable_caching(self):
+        self.cacheable = False
+        first = self.first() if self.first is not None else None
+        if first is not None:
+            first.verified_step_signature = None
+
+    def register(self, state):
+        state.group_wrappers = self
+        if not self.cacheable:
+            state.wrapper_index = 0
+            return
+        self.count += 1
+        state.wrapper_index = self.count
+        if self.count == 1:
+            self.first = weakref.ref(state)
+        elif self.count == 2:
+            # Only the first wrapper could have cached an exclusive step.
+            first = self.first()
+            if first is not None:
+                first.verified_step_signature = None
+
+
+def _release_owner_wrappers(table, key, expected):
+    entry = table.get(key)
+    if entry is not None and entry[1] is expected:
+        table.pop(key, None)
+
+
+def _wrappers_for_owner(table, key, owner):
+    entry = table.get(key)
+    if entry is not None:
+        owner_ref, wrappers = entry
+        if owner_ref() is owner:
+            return wrappers
+    wrappers = _GroupWrappers()
+    try:
+        owner_ref = weakref.ref(owner)
+        weakref.finalize(owner, _release_owner_wrappers, table, key, wrappers)
+    except TypeError:
+        return _GroupWrappers(cacheable=False)
+    table[key] = (owner_ref, wrappers)
+    return wrappers
+
+
+def _canonical_comm_descriptor(obj, pg_mod):
+    if isinstance(obj, pg_mod.ProcessGroup):
+        gloo_comm = getattr(obj, "_gloo_comm", None)
+        if gloo_comm is not None:
+            return ("gloo_comm", id(gloo_comm), gloo_comm)
+        backend = obj._collective_backend()
+        if backend == "gloo":
+            return None
+        handle = getattr(obj, "_backend_handle", None)
+        if handle is None or (handle == 0 and getattr(obj, "ranks", None) is not None):
+            return None
+        return ("handle", (backend, handle), None)
+    from jittor.distributed.gloo import GlooCommunicator
+    if isinstance(obj, GlooCommunicator):
+        return ("gloo_comm", id(obj), obj)
+    return None
+
+
+def _lookup_comm_wrappers(descriptor, comm_state):
+    kind, key, owner = descriptor
+    if kind == "gloo_comm":
+        return _wrappers_for_owner(comm_state, ("gloo_comm", key), owner)
+    wrappers = comm_state.get(key)
+    if wrappers is None:
+        wrappers = _GroupWrappers()
+        comm_state[key] = wrappers
+    return wrappers
+
+
+def _group_wrappers(process_group, observed=()):
+    from jittor.distributed import process_group as pg_mod
+
+    comm_state = pg_mod._STATE["comm_state"]
+    descriptors = {}
+    for candidate in (process_group, *observed):
+        desc = _canonical_comm_descriptor(candidate, pg_mod)
+        if desc is not None:
+            descriptors[(desc[0], desc[1])] = desc
+    if not descriptors:
+        # Foreign/unbound group touching no canonical Jittor communicator.
+        return _GroupWrappers(cacheable=False)
+    if len(descriptors) > 1:
+        # Wrapper touched multiple communicators during construction: disable
+        # exclusive caching on each observed communicator without affecting others.
+        for desc in descriptors.values():
+            _lookup_comm_wrappers(desc, comm_state).disable_caching()
+        return _GroupWrappers(cacheable=False)
+    desc = next(iter(descriptors.values()))
+    return _lookup_comm_wrappers(desc, comm_state)
+
+
 class _ReducerState:
-    def __init__(self, wrapper, group, world_size, parameters):
+    def __init__(self, wrapper, group, world_size, parameters, placement):
         self.wrapper = wrapper
         self.group = group
         self.world_size = world_size
         self.parameters = tuple(parameters)
+        self.placement = placement
         self.initial_signature = _module_signature(wrapper.module)
+        self.verified_step_signature = None
         self.sync_enabled = True
         self.has_unsynced_grads = False
         self.sequence = next(_DDP_SEQUENCE)
@@ -48,9 +155,16 @@ def _group_size(distributed, group):
     return int(size())
 
 
-def _module_signature(module):
+def _module_signature(module, state=None):
     parameters = []
-    for name, parameter in module.named_parameters():
+    for index, (name, parameter) in enumerate(module.named_parameters()):
+        # Parameter identities and device ordinals are rank-local. A replacement
+        # with identical metadata would leave the optimizer bound to a stale Var.
+        if state is not None and (
+            index >= len(state.parameters) or parameter is not state.parameters[index][1]
+            or _value_placement(parameter) != state.placement
+        ):
+            return None
         parameters.append((
             name,
             tuple(int(dim) for dim in parameter.shape),
@@ -60,6 +174,8 @@ def _module_signature(module):
         ))
     buffers = []
     for name, buffer in module.named_buffers():
+        if state is not None and _value_placement(buffer) != state.placement:
+            return None
         buffers.append((
             name,
             tuple(int(dim) for dim in buffer.shape),
@@ -70,9 +186,8 @@ def _module_signature(module):
 
 
 def _value_placement(value):
-    from jittor._runtime.dispatch import dispatch_context
-    ctx = dispatch_context(value)
-    return (ctx.backend, int(ctx.device_id))
+    # Read placement only, without computing dtype metadata a second time.
+    return jt.core.dispatch_context([value])
 
 
 def _module_placements(parameters, buffers):
@@ -88,21 +203,48 @@ def _module_placements(parameters, buffers):
     return next(iter(placements), None)
 
 
-def _signature_check(distributed, group, payload, description, reference):
+def _signature_check(distributed, group, payload, description, placement,
+                     observe_comm=None):
     """Reject mismatched rank metadata before issuing per-parameter collectives."""
     digest = hashlib.sha256(repr(payload).encode("utf-8")).digest()
     words = []
     for byte in digest[:8]:
         words.extend(((byte & 15) * 16, (byte >> 4) * 16))
-    values = jt.array(
-        words + [word * word for word in words], dtype="float32"
-    ).stop_grad()
-    backend, device_id = _value_placement(reference)
+    squares = [word * word for word in words]
+    if observe_comm is not None:
+        # Encode a unique 32-bit process-local invocation ID into the exact
+        # low 2 float32 mantissa bits (k * 2^-16) of the 16 word lanes while
+        # keeping squares unperturbed (so equal-rank variance stays <= 0.0
+        # while mismatched nibbles still yield variance >= 63.9).
+        probe_id = next(_PROBE_SEQUENCE) & 0xFFFFFFFF
+        encoded_words = [
+            word + (((probe_id >> (2 * idx)) & 3) * (2.0 ** -16))
+            for idx, word in enumerate(words)
+        ]
+        payload_words = encoded_words + squares
+    else:
+        payload_words = words + squares
+    values = jt.array(payload_words, dtype="float32").stop_grad()
+    backend, device_id = placement
     if backend == "cuda":
         values = values.cuda(device_id)
     elif backend == "npu":
         values = values.npu(device_id)
-    reduced = distributed.all_reduce(values, op="mean", group=group)
+    elif backend == "cpu":
+        values = values.cpu()
+    if observe_comm is not None:
+        import numpy as np
+        from jittor.distributed import process_group as pg_mod
+
+        try:
+            object.__setattr__(values, "_jittor_ddp_comm_sink", observe_comm)
+        except (AttributeError, TypeError):
+            pass
+        probe_bytes = np.asarray(payload_words, dtype=np.float32).tobytes()
+        with pg_mod._observe_communicators(observe_comm, probe_bytes=probe_bytes):
+            reduced = distributed.all_reduce(values, op="mean", group=group)
+    else:
+        reduced = distributed.all_reduce(values, op="mean", group=group)
     observed = reduced.numpy().reshape(-1)
     for index in range(_SIGNATURE_WORDS):
         mean = float(observed[index])
@@ -115,17 +257,6 @@ def _signature_check(distributed, group, payload, description, reference):
 
 def _collective_result(result, original):
     return original if result is None else result
-
-
-def _metadata_reference(parameters, buffers):
-    if parameters:
-        return parameters[0][1]
-    if buffers:
-        return buffers[0][1]
-    raise ValueError(
-        "multi-rank DistributedDataParallel requires a parameter or buffer "
-        "to select its collective device"
-    )
 
 
 def _chain_dependency(value, dependency):
@@ -142,6 +273,11 @@ class DistributedDataParallel(Module):
     constructed. Gradient buffers are averaged before ``optimizer.step`` reads
     them. ``no_sync`` leaves local accumulation untouched until a later synced
     backward.
+
+    Every rank must retain the original module structure and include each
+    trainable parameter exactly once. After the first synced backward, a
+    local violation is a fatal training error: let the launcher stop peers
+    that may already be entering gradient collectives.
 
     This wrapper uses one device per process. ``device_ids`` may be omitted or
     contain the single local device id; it does not move the wrapped module.
@@ -188,9 +324,11 @@ class DistributedDataParallel(Module):
         parameters = list(module.named_parameters())
         buffers = list(module.named_buffers())
         placement = _module_placements(parameters, buffers)
-        metadata_reference = (
-            _metadata_reference(parameters, buffers) if world_size > 1 else None
-        )
+        if world_size > 1 and placement is None:
+            raise ValueError(
+                "multi-rank DistributedDataParallel requires a parameter or buffer "
+                "to select its collective device"
+            )
         if device_ids is not None:
             if placement is None or placement[0] not in ("cuda", "npu"):
                 raise ValueError(
@@ -200,7 +338,7 @@ class DistributedDataParallel(Module):
                 raise ValueError(
                     "device_ids must match the wrapped module's device id"
                 )
-        state = _ReducerState(self, process_group, world_size, parameters)
+        state = _ReducerState(self, process_group, world_size, parameters, placement)
         for _, parameter in parameters:
             existing = getattr(parameter, "_jittor_ddp_state", None)
             if existing is not None:
@@ -209,25 +347,32 @@ class DistributedDataParallel(Module):
                 )
 
         if world_size > 1:
-            _signature_check(
-                distributed, process_group, state.initial_signature,
-                "module parameter/buffer metadata",
-                reference=metadata_reference,
-            )
-            ranks = getattr(process_group, "ranks", None)
-            src = int(ranks[0]) if ranks else 0
-            for _, parameter in parameters:
-                result = distributed.broadcast(parameter, src=src, group=process_group)
-                result = _collective_result(result, parameter)
-                if result is not parameter:
-                    parameter.assign(result)
-            if broadcast_buffers:
-                for _, buffer in buffers:
-                    result = distributed.broadcast(buffer, src=src, group=process_group)
-                    result = _collective_result(result, buffer)
-                    if result is not buffer:
-                        buffer.assign(result)
+            from jittor.distributed import process_group as pg_mod
+
+            observed = []
+            with pg_mod._observe_communicators(observed):
+                _signature_check(
+                    distributed, process_group, state.initial_signature,
+                    "module parameter/buffer metadata or wrapper registration order",
+                    placement=state.placement,
+                    observe_comm=observed,
+                )
+                ranks = getattr(process_group, "ranks", None)
+                src = int(ranks[0]) if ranks else 0
+                for _, parameter in parameters:
+                    result = distributed.broadcast(parameter, src=src, group=process_group)
+                    result = _collective_result(result, parameter)
+                    if result is not parameter:
+                        parameter.assign(result)
+                if broadcast_buffers:
+                    for _, buffer in buffers:
+                        result = distributed.broadcast(buffer, src=src, group=process_group)
+                        result = _collective_result(result, buffer)
+                        if result is not buffer:
+                            buffer.assign(result)
             jt.sync_all()
+            wrappers = _group_wrappers(process_group, observed)
+            wrappers.register(state)
 
         for _, parameter in parameters:
             object.__setattr__(parameter, "_jittor_ddp_state", state)
@@ -287,7 +432,7 @@ def _sync_optimizer_gradients(entries):
     for state in sorted(grouped, key=lambda item: item.sequence):
         by_parameter = grouped[state]
         if state.world_size <= 1:
-            current = _module_signature(state.wrapper.module)
+            current = _module_signature(state.wrapper.module, state)
             if current != state.initial_signature:
                 raise getattr(jt, "JittorError", RuntimeError)(
                     "DistributedDataParallel module parameters or buffers changed "
@@ -298,35 +443,47 @@ def _sync_optimizer_gradients(entries):
             state.has_unsynced_grads = True
             continue
 
-        current_signature = _module_signature(state.wrapper.module)
+        current_signature = _module_signature(state.wrapper.module, state)
         coverage = tuple(
             len(by_parameter.get(id(parameter), ()))
             if parameter.requires_grad else 0
             for _, parameter in state.parameters
         )
-        _signature_check(
-            distributed, state.group,
-            (current_signature, coverage),
-            "DDP module structure or optimizer parameter coverage",
-            reference=_metadata_reference(
-                list(state.wrapper.module.named_parameters()),
-                list(state.wrapper.module.named_buffers()),
-            ),
-        )
-        if current_signature != state.initial_signature:
-            raise getattr(jt, "JittorError", RuntimeError)(
-                "DistributedDataParallel module parameters or buffers changed "
-                "after construction"
+        step_signature = (current_signature, coverage)
+        # Equal-shaped wrappers can be synchronized in opposite orders, e.g.
+        # via no_sync(). Shared groups must agree on the group-local wrapper
+        # ordinal before every gradient reduction. Never use the process-wide
+        # sequence here, since ranks can participate in different subgroups.
+        if state.verified_step_signature is None:
+            step_payload = (
+                (state.wrapper_index, state.group_wrappers.count, step_signature)
+                if state.group_wrappers.cacheable else step_signature
             )
-        for (name, parameter), count in zip(state.parameters, coverage):
-            if parameter.requires_grad and count == 0:
+            _signature_check(
+                distributed, state.group,
+                step_payload,
+                "DDP module structure or optimizer parameter coverage or wrapper order",
+                placement=state.placement,
+            )
+        if step_signature != state.verified_step_signature:
+            if current_signature != state.initial_signature:
                 raise getattr(jt, "JittorError", RuntimeError)(
-                    "trainable DDP parameter {!r} is missing from the optimizer".format(name)
+                    "DistributedDataParallel module parameters or buffers changed "
+                    "after construction"
                 )
-            if count > 1:
-                raise getattr(jt, "JittorError", RuntimeError)(
-                    "DDP parameter {!r} appears more than once in the optimizer".format(name)
-                )
+            for (name, parameter), count in zip(state.parameters, coverage):
+                if parameter.requires_grad and count == 0:
+                    raise getattr(jt, "JittorError", RuntimeError)(
+                        "trainable DDP parameter {!r} is missing from the optimizer".format(name)
+                    )
+                if count > 1:
+                    raise getattr(jt, "JittorError", RuntimeError)(
+                        "DDP parameter {!r} appears more than once in the optimizer".format(name)
+                    )
+            # With fixed requires_grad flags there is exactly one valid
+            # coverage: one entry per trainable parameter, zero otherwise.
+            if state.group_wrappers.cacheable and state.group_wrappers.count == 1:
+                state.verified_step_signature = step_signature
 
         gradients = [
             by_parameter[id(parameter)][0]

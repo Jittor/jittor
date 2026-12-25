@@ -3,6 +3,7 @@
 import contextlib
 import os
 import re
+import threading
 
 import jittor as jt
 
@@ -46,7 +47,64 @@ _STATE = {
     "store": None,
     "default_group": None,
     "pg_map": {},
+    "comm_state": {},
 }
+_COMM_OBSERVER_LOCK = threading.Lock()
+_COMM_OBSERVER_DEPTH = 0
+_COMM_OBSERVER = threading.local()
+_COMM_OBSERVER_PROBES = {}
+
+
+@contextlib.contextmanager
+def _observe_communicators(seen, probe_bytes=None):
+    global _COMM_OBSERVER_DEPTH
+    prev = getattr(_COMM_OBSERVER, "seen", None)
+    _COMM_OBSERVER.seen = seen
+    with _COMM_OBSERVER_LOCK:
+        _COMM_OBSERVER_DEPTH += 1
+        if probe_bytes is not None:
+            _COMM_OBSERVER_PROBES.setdefault(probe_bytes, []).append(seen)
+    try:
+        yield
+    finally:
+        with _COMM_OBSERVER_LOCK:
+            if probe_bytes is not None:
+                sinks = _COMM_OBSERVER_PROBES.get(probe_bytes)
+                if sinks is not None:
+                    try:
+                        sinks.remove(seen)
+                    except ValueError:
+                        pass
+                    if not sinks:
+                        _COMM_OBSERVER_PROBES.pop(probe_bytes, None)
+            _COMM_OBSERVER_DEPTH -= 1
+        _COMM_OBSERVER.seen = prev
+
+
+def _notify_comm_observer(communicator, tensor=None, raw_bytes=None):
+    if not _COMM_OBSERVER_DEPTH:
+        return
+    if tensor is not None:
+        sink = getattr(tensor, "_jittor_ddp_comm_sink", None)
+        if sink is not None:
+            sink.append(communicator)
+            return
+    seen = getattr(_COMM_OBSERVER, "seen", None)
+    if seen is not None:
+        seen.append(communicator)
+        return
+    if raw_bytes is None and tensor is not None and _COMM_OBSERVER_PROBES:
+        shape = getattr(tensor, "shape", None)
+        if shape is not None and tuple(shape) == (32,) and not getattr(tensor, "requires_grad", False):
+            to_numpy = getattr(tensor, "numpy", None)
+            if callable(to_numpy):
+                raw_bytes = to_numpy().tobytes()
+    if raw_bytes is not None:
+        with _COMM_OBSERVER_LOCK:
+            sinks = _COMM_OBSERVER_PROBES.get(raw_bytes)
+            target = sinks[0] if sinks and len(sinks) == 1 else None
+        if target is not None:
+            target.append(communicator)
 _STORE_GROUP_SEQUENCE = 0
 _GLOO_GROUP_SEQUENCE = 0
 
@@ -409,6 +467,8 @@ class ProcessGroup:
             operation = "product"
         if self.rank() < 0 or self.size() <= 1:
             return tensor
+        if _COMM_OBSERVER_DEPTH:
+            _notify_comm_observer(self, tensor=tensor)
         backend = self._collective_backend()
         handle = self._collective_handle()
         if backend == "gloo":
@@ -485,6 +545,8 @@ class ProcessGroup:
         """Return the source rank's tensor, preserving the collective graph."""
         if self.rank() < 0 or self.size() <= 1:
             return tensor
+        if _COMM_OBSERVER_DEPTH:
+            _notify_comm_observer(self, tensor=tensor)
         source = int(src)
         ranks = (tuple(range(get_world_size())) if self.ranks is None
                  else self.ranks)
@@ -1101,8 +1163,12 @@ def destroy_process_group(group=None):
     if group is not None and group is not _WORLD:
         comm = getattr(group, "_gloo_comm", None)
         if comm is not None:
+            _STATE["comm_state"].pop(("gloo_comm", id(comm)), None)
             comm.close()
             group._gloo_comm = None
+        handle = getattr(group, "_backend_handle", None)
+        if handle is not None and handle != 0:
+            _STATE["comm_state"].pop((group._collective_backend(), handle), None)
         _STATE["pg_map"].pop(group, None)
         return None
     was_gloo = _STATE.get("backend") == "gloo"
@@ -1132,6 +1198,7 @@ def destroy_process_group(group=None):
         "local_world_size": 1,
         "store": None,
     })
+    _STATE["comm_state"].clear()
     _STATE["pg_map"].clear()
     _STATE["pg_map"][_WORLD] = ("undefined",)
     return None
