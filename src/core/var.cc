@@ -449,13 +449,20 @@ Var::Var(NanoVector shape, NanoString dtype)
       loop_options(compile_options) {
     check_tensor_rank(shape);
     flags.set(NodeFlags::_var, 1);
-    device_id = is_meta ? -1 : current_device();
-    placement = is_meta ? TensorPlacement{} : current_tensor_placement();
-    if (placement.explicit_backend)
-        device_id = placement.device.backend == BackendId::Cpu ? -1 : placement.device.index;
+    if (PREDICT_BRANCH_NOT_TAKEN(is_meta)) {
+        device_id = -1;
+        placement = TensorPlacement{};
+    } else {
+        placement = current_tensor_placement();
+        if (placement.explicit_backend)
+            device_id = placement.device.backend == BackendId::Cpu ? -1 : placement.device.index;
+        else
+            device_id = current_device();
+    }
     // complex dtypes are differentiable too (Wirtinger autograd), so they must not be
     // auto-stop_grad like integer/bool vars are. Only non-float AND non-complex stops grad.
-    flags.set(NodeFlags::_stop_grad, (!dtype.is_float() && !dtype.is_complex()) || runtime_flag_no_grad());
+    const bool no_grad_now = runtime_flag_no_grad();
+    flags.set(NodeFlags::_stop_grad, (!dtype.is_float() && !dtype.is_complex()) || no_grad_now);
     set_flag(VarFlags::_stop_fuse, no_fuse);
     ns = dtype;
     ASSERT(ns.is_dtype());
@@ -463,7 +470,7 @@ Var::Var(NanoVector shape, NanoString dtype)
     numel();
     if (PREDICT_BRANCH_NOT_TAKEN(
             step_backward_probe_active_count.load(std::memory_order_relaxed) != 0)
-            && !runtime_flag_no_grad())
+            && !no_grad_now)
         note_step_backward_probe_grad_enabled_work();
     notify_node_created(this);
 }
@@ -497,33 +504,47 @@ string Var::to_string() {
 }
 
 int64 Var::numel() {
-    bool negtive = 0;
-    int64 total = 1;
-    constexpr int64 max_i64 = std::numeric_limits<int64>::max();
-    for (auto k : shape) {
-        int64 mag;
-        if (k < 0) {
-            negtive = 1;
-            USER_CHECK(!is_meta || k > std::numeric_limits<int64>::min())
+    const int64 itemsize = static_cast<int64>(dsize());
+    if (PREDICT_BRANCH_NOT_TAKEN(is_meta)) {
+        bool negtive = false;
+        int64 total = 1;
+        constexpr int64 max_i64 = std::numeric_limits<int64>::max();
+        for (auto k : shape) {
+            int64 mag;
+            if (k < 0) {
+                negtive = true;
+                USER_CHECK(k > std::numeric_limits<int64>::min())
+                    << "Storage size calculation overflowed for shape " << shape;
+                mag = -k;
+            } else {
+                mag = k;
+            }
+            if (total > 0 && mag > 0) {
+                USER_CHECK(mag <= max_i64 / total)
+                    << "numel: integer multiplication overflow for shape " << shape;
+            }
+            total *= mag;
+        }
+        if (itemsize > 0) {
+            USER_CHECK(total <= max_i64 / itemsize)
                 << "Storage size calculation overflowed for shape " << shape;
-            mag = -k;
-        } else {
-            mag = k;
         }
-        if (is_meta && total > 0 && mag > 0) {
-            USER_CHECK(mag <= max_i64 / total)
-                << "numel: integer multiplication overflow for shape " << shape;
+        size = total * itemsize;
+        num = negtive ? -total : total;
+        return num;
+    }
+    bool negtive = false;
+    int64 total = 1;
+    for (int i = 0; i < shape.size(); ++i) {
+        int64 k = shape[i];
+        if (PREDICT_BRANCH_NOT_TAKEN(k < 0)) {
+            negtive = true;
+            k = -k;
         }
-        total *= mag;
+        total *= k;
     }
-    int64 itemsize = static_cast<int64>(dsize());
-    if (is_meta && itemsize > 0) {
-        USER_CHECK(total <= max_i64 / itemsize)
-            << "Storage size calculation overflowed for shape " << shape;
-    }
-    num = total;
-    size = num * dsize();
-    if (negtive) num = -num;
+    size = total * itemsize;
+    num = negtive ? -total : total;
     return num;
 }
 
