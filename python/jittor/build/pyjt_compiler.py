@@ -324,7 +324,18 @@ def get_def_code(df, scope_name, pyname, self_as_arg0=False):
     if pyname == "__init__":
         # XXX->xxx(...) ---> new XXX xxx(...)
         assert "->" in func_call, func_call
-        func_call = "new " + func_call.replace("->", " ")
+        ctor_call = "new " + func_call.replace("->", " ")
+        if scope_name == "DumpGraphs":
+            # Reset an already-initialized DumpGraphs by move-assignment instead
+            # of placement-newing over live std::vector allocations.
+            value_call = func_call.split("->", 1)[1]
+            func_call = (
+                f"(GET_INITED_FLAG(DumpGraphs, 0, self) "
+                f"? (void)(*GET_RAW_PTR(DumpGraphs, self) = {value_call}) "
+                f": (void)({ctor_call}))"
+            )
+        else:
+            func_call = ctor_call
     if no_need_convert:
         func_quick_check_runable = ""
         func_args_convert = ""
@@ -798,13 +809,26 @@ def compile_src(src, h, basename):
             slot_name = "tp_gets"
             name = name[len("__get__"):]
             func_head = "(PyObject* self, void*) -> PyObject*"
-            func_fill = "int64 n = 0; (void)n;"
+            inited_guard = (
+                f'if (!{inited_flag}) {{ '
+                f'PyErr_SetString(PyExc_RuntimeError, "DumpGraphs instance is not initialized"); '
+                f'return nullptr; }}\n'
+                if class_name == "DumpGraphs" and has_dealloc else ""
+            )
+            func_fill = f"{inited_guard}int64 n = 0; (void)n;"
 
         elif name.startswith("__set__"):
             slot_name = "tp_sets"
             name = name[len("__set__"):]
             func_head = "(PyObject* self, PyObject* arg, void*) -> int"
-            func_fill = """
+            inited_guard = (
+                f'if (!{inited_flag}) {{ '
+                f'PyErr_SetString(PyExc_RuntimeError, "DumpGraphs instance is not initialized"); '
+                f'return -1; }}\n'
+                if class_name == "DumpGraphs" and has_dealloc else ""
+            )
+            func_fill = f"""
+                {inited_guard}
                 int64 n=1;
                 PyObject** args = &arg;
                 (void)n, (void)args;
@@ -1242,7 +1266,14 @@ def compile_src(src, h, basename):
         tp.tp_free = PyObject_GC_Del;
         """
     src_code = ""
-    if include_name.endswith("var_slices.h"):
+    # Argument conversion owns temporary VarHolder objects, including those
+    # inside VarSlices. Their unique_ptr destructors require the complete
+    # type in this generated translation unit, even when the bound header
+    # only declares a borrowed VarHolder* parameter.
+    owns_var_holder_argument = any(
+        arg[0] in ("VarHolder*", "VarSlices")
+        for df in defs for arg in df["args"])
+    if include_name.endswith("var_slices.h") or owns_var_holder_argument:
         src_code += '#include "core/var_holder.h"\n'
     src_code += f"""
     #include "utils/seh.h"

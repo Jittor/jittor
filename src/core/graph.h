@@ -29,6 +29,14 @@ struct DumpGraphs {
     vector<vector<int>> inputs;
     // @pyjt(outputs)
     vector<vector<int>> outputs;
+    // @pyjt(__init__)
+    inline DumpGraphs() {}
+    DumpGraphs(const DumpGraphs&) = default;
+    DumpGraphs(DumpGraphs&&) noexcept = default;
+    DumpGraphs& operator=(const DumpGraphs&) = default;
+    DumpGraphs& operator=(DumpGraphs&&) noexcept = default;
+    // @pyjt(__dealloc__)
+    inline ~DumpGraphs() {}
 };
 
 /**
