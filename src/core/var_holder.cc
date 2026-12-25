@@ -1932,6 +1932,274 @@ static bool shares_physical_storage(Var* value, Var* base) {
     return shares_physical_storage_unlocked(value, base);
 }
 
+void mark_storage_view_input_holders(Var* input) {
+    if (!input) return;
+    VarHolder* head = input->holder;
+    if (!head) return;
+    // Fast path: single already-enrolled (or non-Python) holder avoids any
+    // Python C-API calls or heap allocation on repeated storage views.
+    if (head->var_holder_next == head
+            && (head->var != input || !head->python_owner || head->python_owner_weakref))
+        return;
+    bool any_unmarked = false;
+    VarHolder* cur = head;
+    do {
+        if (cur->var == input && cur->python_owner && !cur->python_owner_weakref) {
+            any_unmarked = true;
+            break;
+        }
+        cur = cur->var_holder_next;
+    } while (cur && cur != head);
+    if (!any_unmarked) return;
+    if (!Py_IsInitialized() || !PyGILState_Check()) return;
+
+    // Snapshot and strongly pin eligible Python wrappers before calling
+    // allocating Python APIs (`PyWeakref_NewRef`), so GC or reentrant
+    // finalizers cannot invalidate holders or mutate the intrusive ring.
+    struct PinnedPyOwner {
+        PyObject* obj = nullptr;
+        explicit PinnedPyOwner(PyObject* p) noexcept : obj(p) { Py_XINCREF(obj); }
+        PinnedPyOwner(PinnedPyOwner&& o) noexcept : obj(o.obj) { o.obj = nullptr; }
+        PinnedPyOwner& operator=(PinnedPyOwner&& o) noexcept {
+            if (this != &o) {
+                Py_XDECREF(obj);
+                obj = o.obj;
+                o.obj = nullptr;
+            }
+            return *this;
+        }
+        PinnedPyOwner(const PinnedPyOwner&) = delete;
+        PinnedPyOwner& operator=(const PinnedPyOwner&) = delete;
+        ~PinnedPyOwner() { Py_XDECREF(obj); }
+    };
+    struct Candidate {
+        VarHolder* holder;
+        PinnedPyOwner owner;
+    };
+    vector<Candidate> candidates;
+    cur = head;
+    do {
+        if (cur->var == input && cur->python_owner && !cur->python_owner_weakref
+                && Py_TYPE(cur->python_owner)->tp_weaklistoffset != 0
+                && Py_REFCNT(cur->python_owner) > 0) {
+            candidates.push_back(Candidate{cur, PinnedPyOwner(cur->python_owner)});
+        }
+        cur = cur->var_holder_next;
+    } while (cur && cur != head);
+
+    for (auto& c : candidates) {
+        if (c.holder->var != input || c.holder->python_owner != c.owner.obj
+                || c.holder->python_owner_weakref)
+            continue;
+        PyObject* ref = PyWeakref_NewRef(c.owner.obj, nullptr);
+        if (!ref) {
+            PyErr_Clear();
+            throw std::runtime_error("cannot create weak reference to Python VarHolder");
+        }
+        if (c.holder->var == input && c.holder->python_owner == c.owner.obj
+                && !c.holder->python_owner_weakref) {
+            c.holder->python_owner_weakref = ref;
+        } else {
+            Py_DECREF(ref);
+        }
+    }
+}
+
+struct LivePythonHolderLookup {
+    VarHolder* holder = nullptr;
+    bool ambiguous = false;
+    bool expired = false;
+};
+
+static bool py_holder_has_observable_state(PyObject* owner) {
+    if (!owner) return false;
+    if (Py_TYPE(owner) != &PyjtVarHolder.ht_type) return true;
+    PyObject** dict_ptr = _PyObject_GetDictPtr(owner);
+    return dict_ptr && *dict_ptr && PyDict_GET_SIZE(*dict_ptr) > 0;
+}
+
+static bool has_ambiguous_self_sibling(VarHolder* self) {
+    if (!self || !self->var) return false;
+    Var* value = self->var;
+    VarHolder* head = value->holder;
+    if (!head) return false;
+    bool self_obs = py_holder_has_observable_state(self->python_owner);
+    VarHolder* cur = head;
+    do {
+        if (cur != self && cur->var == value && cur->python_owner
+                && cur->python_owner != self->python_owner
+                && Py_REFCNT(cur->python_owner) > 0) {
+            if (cur->python_owner_weakref) {
+                PyObject* target = PyWeakref_GetObject(cur->python_owner_weakref);
+                if (!target || target == Py_None) {
+                    cur = cur->var_holder_next;
+                    continue;
+                }
+            }
+            if (self_obs || py_holder_has_observable_state(cur->python_owner))
+                return true;
+        }
+        cur = cur->var_holder_next;
+    } while (cur && cur != head);
+    return false;
+}
+
+// Walk `value`'s exact intrusive holder ring (`var_holder_next`) rather than
+// scanning the global holder list. For weakref-capable Python wrappers,
+// validate liveness strictly through the previously established CPython
+// weakref so cyclic-GC callbacks can never recover a dying wrapper; if a
+// weakref-capable wrapper lacks an established weakref or multiple wrappers
+// have observable Python state, mark `ambiguous` so callers decline.
+static LivePythonHolderLookup live_python_holder(Var* value) {
+    LivePythonHolderLookup result;
+    if (!value) return result;
+    VarHolder* head = value->holder;
+    if (!head) return result;
+    bool any_observable = false;
+    VarHolder* cur = head;
+    do {
+        if (cur->var == value && cur->python_owner) {
+            PyObject* owner = cur->python_owner;
+            if (Py_TYPE(owner)->tp_weaklistoffset != 0) {
+                if (!cur->python_owner_weakref) {
+                    result.ambiguous = true;
+                    return result;
+                }
+                PyObject* target = PyWeakref_GetObject(cur->python_owner_weakref);
+                if (!target || target == Py_None) {
+                    result.expired = true;
+                    cur = cur->var_holder_next;
+                    continue;
+                }
+                if (!result.holder) {
+                    result.holder = cur;
+                    any_observable = py_holder_has_observable_state(owner);
+                } else if (result.holder->python_owner != owner) {
+                    if (any_observable || py_holder_has_observable_state(owner)) {
+                        result.ambiguous = true;
+                        return result;
+                    }
+                }
+            } else {
+                // Without CPython weakref support, never recover a borrowed
+                // PyObject* (an unreachable cyclic object can keep refcnt > 0
+                // while sentinel finalizers run). Decline if this wrapper has
+                // observable Python state; plain dict-free native Vars have no
+                // Python hooks and can be traversed/rewrapped via their C++
+                // Var* without touching `owner`.
+                if (Py_REFCNT(owner) <= 0) {
+                    result.expired = true;
+                    cur = cur->var_holder_next;
+                    continue;
+                }
+                if (py_holder_has_observable_state(owner) || cur->collectable_view_base()) {
+                    result.ambiguous = true;
+                    return result;
+                }
+            }
+        }
+        cur = cur->var_holder_next;
+    } while (cur && cur != head);
+    return result;
+}
+
+// Wrap a usable Var without invoking `schedule_pending_from_python()`, so
+// root discovery never submits work or triggers blocking synchronization
+// even when lazy execution is disabled.
+static PyObject* wrap_var_without_scheduling(VarPtr&& src) {
+    PyObjHolder frontend_type(current_tensor_frontend_type());
+    auto vh_type = reinterpret_cast<PyTypeObject*>(frontend_type.obj);
+    PyObjHolder obj(vh_type->tp_alloc(vh_type, 0));
+    if (!obj.obj) return nullptr;
+    auto* ptr = GET_RAW_PTR(VarHolder, obj.obj);
+    new (ptr) VarHolder(move(src));
+    GET_INITED_FLAG(VarHolder, 1, obj.obj) = 1;
+    bind_python_tensor_owner(obj.obj);
+    if (ptr->python_owner && !ptr->python_owner_weakref
+            && Py_TYPE(ptr->python_owner)->tp_weaklistoffset != 0) {
+        PyObject* ref = PyWeakref_NewRef(ptr->python_owner, nullptr);
+        if (!ref) {
+            PyErr_Clear();
+            throw std::runtime_error("cannot create weak reference to Python VarHolder");
+        }
+        ptr->python_owner_weakref = ref;
+    }
+    return obj.release();
+}
+
+PyObject* VarHolder::reshape_view_no_schedule(NanoVector shape) {
+    static auto make_reshape = op_constructor<VarPtr, Var*, NanoVector>("reshape");
+    return wrap_var_without_scheduling(make_reshape(var, move(shape)));
+}
+
+PyObject* VarHolder::input_no_schedule(int i) {
+    USER_CHECK(!var->is_finished()) << "_input_no_schedule requires an unexecuted tensor";
+    USER_CHECK(i >= 0 && i < (int)var->input()->inputs().size())
+        << "_input_no_schedule index out of range " << i;
+    return wrap_var_without_scheduling(VarPtr(var->input()->input(i)));
+}
+
+PyObject* VarHolder::grad_storage_view_input(VarHolder* anchor) {
+    observe_alias_history();
+    if (!var || var->grad_hook || var->flag(VarFlags::_execution_failed))
+        Py_RETURN_NONE;
+    if (has_ambiguous_self_sibling(this))
+        Py_RETURN_NONE;
+    Var* probe = (anchor && anchor->var) ? anchor->var : var;
+    Var* cur = var;
+    // Traverse storage-less or unowned intermediate views entirely in C++ so
+    // we never publish a finished storage-less Var to Python or trigger
+    // `schedule_pending_from_python()` during read-only root inspection.
+    for (int hop = 0; hop < 16; ++hop) {
+        Op* op = backward_grad_fn(cur);
+        if (!op || !op->is_storage_view()
+                || op->_inputs.size() != 1 || op->_inputs[0].is_control())
+            Py_RETURN_NONE;
+        Var* src = op->_inputs[0].node->var();
+        if (!src || src == cur || src->flag(VarFlags::_execution_failed)
+                || src->dtype() != cur->dtype()
+                || src->is_stop_grad()
+                || src->flag(VarFlags::_requires_grad_disabled))
+            Py_RETURN_NONE;
+        auto lookup = live_python_holder(src);
+        if (lookup.ambiguous || lookup.expired)
+            Py_RETURN_NONE;
+        if (lookup.holder) {
+            if (src->is_finished() && !src->mem_ptr && src->size > 0)
+                Py_RETURN_NONE;
+            if (!shares_physical_storage(probe, src)
+                    && (cur == probe || !shares_physical_storage(cur, src)))
+                Py_RETURN_NONE;
+            Py_INCREF(lookup.holder->python_owner);
+            return lookup.holder->python_owner;
+        }
+        if (src->is_contiguous()) {
+            if (src->is_finished() && !src->mem_ptr && src->size > 0)
+                Py_RETURN_NONE;
+            if (!shares_physical_storage(probe, src)
+                    && (cur == probe || !shares_physical_storage(cur, src)))
+                Py_RETURN_NONE;
+            return wrap_var_without_scheduling(VarPtr(src));
+        }
+        // Unowned non-contiguous intermediate: enforce C++ grad_hook and
+        // storage continuity before advancing inside C++.
+        if (src->grad_hook)
+            Py_RETURN_NONE;
+        if (src->is_finished()) {
+            if (src->mem_ptr) {
+                if (!shares_physical_storage(probe, src))
+                    Py_RETURN_NONE;
+            } else if (!probe->is_finished() || !probe->mem_ptr) {
+                Py_RETURN_NONE;
+            }
+        } else if (!shares_physical_storage(cur, src)) {
+            Py_RETURN_NONE;
+        }
+        cur = src;
+    }
+    Py_RETURN_NONE;
+}
+
 bool VarHolder::same_step_storage(VarHolder* other) {
     Var* reference = other->var;
     if (var->shape != reference->shape || var->dtype() != reference->dtype())
@@ -2822,6 +3090,7 @@ bool VarHolder::copy_view_into_impl(VarHolder* src, bool check_autograd) {
 }
 
 VarHolder::~VarHolder() {
+    Py_CLEAR(python_owner_weakref);
     drop_view();
     orphan_views();
     if (PREDICT_BRANCH_NOT_TAKEN(!var)) return;
