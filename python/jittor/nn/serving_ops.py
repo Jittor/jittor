@@ -430,3 +430,19 @@ def _rotary_embedding_acl(
         k_out = jt.concat((k_rot, k_bsnd[..., rotary_dim:]), dim=-1).reshape(key.shape)
 
     return _stop_grad_outputs((q_out, k_out))
+
+
+def prepare_cached_gqa_896(weights):
+    """Prepare a single-token, inference-only CUDA FP16 GQA layer.
+
+    The fixed geometry is width 896, 14 query heads, 2 KV heads, and an
+    intermediate width of 4864. Weights are the input RMS scale, Q/K/V
+    weight and bias pairs, output projection, second RMS scale, and gate,
+    up and down projections. Create a new plan after changing the weights.
+
+    Call the plan with (hidden, cos, sin, keys, values). It returns the new
+    hidden state and expanded K/V tensors. A prompt must be cached first.
+    This specialization requires a contiguous full-context cache.
+    """
+    from jittor.backends.cuda.kernels.nn.cached_gqa_896 import CachedGQA896
+    return CachedGQA896(weights)

@@ -32,6 +32,7 @@ from .serving_ops import (
     dual_rms_norm,
     fused_add_rms_norm,
     has_qk_rms_norm_rotary,
+    prepare_cached_gqa_896,
     qk_rms_norm_rotary,
     rms_norm,
     rotary_emb,
