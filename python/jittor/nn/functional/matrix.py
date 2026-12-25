@@ -1,14 +1,35 @@
 """Matrix multiplication and bilinear neural-network operations."""
 
+from functools import lru_cache
 from math import prod
 
-from jittor._core.dtypes import dtype_name as _jittor_dtype_name
+from jittor._core.dtypes import dtype_name as _jittor_dtype_name, var_dtype_name
 
 import jittor as jt
 from jittor._runtime import dispatch as _matrix_dispatch
 from jittor._runtime.dispatch import native_rule, register_kernel, select_kernel
 from jittor._runtime.backend_libraries import get_library_ops
 from ._amp import prefers_half as _amp_retypes_output_to_half
+
+
+# Cache modules, not functions or pending tables: backend hooks can be
+# replaced after first use. Keep CUDA and layout imports out of bootstrap.
+@lru_cache(None)
+def _batched_cuda():
+    from jittor.backends.cuda.kernels.nn import batched_matmul_cuda
+    return batched_matmul_cuda
+
+
+@lru_cache(None)
+def _attention_cuda():
+    from jittor.backends.cuda.kernels.nn import short_attention_cuda
+    return short_attention_cuda
+
+
+@lru_cache(None)
+def _matrix_layout():
+    from . import _layout
+    return _layout
 
 
 #: The AMP register the generic ``(a * b).sum(axis)`` contraction runs under.
@@ -53,8 +74,8 @@ def _contraction_scope(fp32_output=False, half_operands=False):
 
 
 def _both_half(a, b):
-    names = (_jittor_dtype_name(a.dtype), _jittor_dtype_name(b.dtype))
-    return names[0] in ("float16", "bfloat16") and names[1] in ("float16", "bfloat16")
+    return (var_dtype_name(a) in ("float16", "bfloat16")
+            and var_dtype_name(b) in ("float16", "bfloat16"))
 
 
 def _broadcast_batch_dims(a, b):
@@ -63,14 +84,15 @@ def _broadcast_batch_dims(a, b):
     dims untouched. Uses zero-stride `expand` views so CPU CBLAS and CUDA
     batched GEMM (via pointer arrays) can reuse broadcast slices without eager
     materialization."""
-    if a.ndim != b.ndim or a.ndim < 3:
+    if a.ndim < 3 or a.ndim != b.ndim:
         return a, b
     # Snapshot metadata for this call: each shape read builds a Python value.
     # Equal batch dimensions are already broadcast and need no per-axis work.
     a_shape, b_shape = a.shape, b.shape
-    a_batch, b_batch = list(a_shape[:-2]), list(b_shape[:-2])
+    a_batch, b_batch = a_shape[:-2], b_shape[:-2]
     if a_batch == b_batch:
         return a, b
+    a_batch, b_batch = list(a_batch), list(b_batch)
     bshape = []
     for an, bn in zip(a_batch, b_batch):
         if an != bn:
@@ -167,9 +189,8 @@ def _notify_cublas_ready():
     if _CUBLAS_READY_NOTIFIED:
         return
     _CUBLAS_READY_NOTIFIED = True
-    from jittor._runtime import dispatch as _dispatch
-    with _dispatch._lock:
-        _dispatch._invalidate()
+    with _matrix_dispatch._lock:
+        _matrix_dispatch._invalidate()
 
 
 @native_rule("same_float_or_complex:cublas_matmul")
@@ -184,12 +205,17 @@ def _supports_cublas_complex(a, b, trans_a=False, trans_b=False):
 
 
 def _cublas_matmul(a, b, trans_a=False, trans_b=False):
-    if not trans_a and _jittor_dtype_name(a.dtype) == "float32" and a.placement_backend == 1:
-        from jittor.backends.cuda.kernels.nn.batched_matmul_cuda import tiny_2d_matmul
-
-        specialized = tiny_2d_matmul(a, b, trans_a, trans_b)
-        if specialized is not None:
-            return specialized
+    # Both dimensions of B must be tiny in either orientation. Reject
+    # ordinary products before querying dtype, placement or storage layout.
+    if not trans_a and b.ndim == 2:
+        k, n = b.shape
+        if (1 <= k <= 8 and 1 <= n <= 8 and a.placement_backend == 1
+                and var_dtype_name(a) == "float32" and prod(a.shape[:-1]) >= 1024):
+            specialized = _batched_cuda().tiny_2d_matmul(a, b, trans_a, trans_b)
+            if specialized is not None:
+                return specialized
+    # BackendLibraries caches the module and invalidates it on registration.
+    # Read its live ops once here so replacements and enabled policies apply.
     ops = get_library_ops("cublas")
     _notify_cublas_ready()
     return ops.cublas_matmul(a, b, trans_a, trans_b)
@@ -202,26 +228,17 @@ def _cublas_batched_matmul(a, b, trans_a=False, trans_b=False, alpha=1.0,
         ops = get_library_ops("cublas")
         _notify_cublas_ready()
         return ops.cublas_batched_matmul(a, b, trans_a, trans_b, alpha, True)
-    if _jittor_dtype_name(a.dtype) == "float32" and a.placement_backend == 1:
-        from jittor.backends.cuda.kernels.nn.batched_matmul_cuda import (
-            narrow_batched_matmul,
-            short_batched_matmul,
-            small_col_batched_matmul,
-            tiny_batched_matmul,
-        )
-
-        specialized = tiny_batched_matmul(a, b, trans_a, trans_b, alpha)
+    if a.placement_backend == 1 and var_dtype_name(a) == "float32":
+        kernels = _batched_cuda()
+        specialized = kernels.tiny_batched_matmul(a, b, trans_a, trans_b, alpha)
         if specialized is None and trans_a and not trans_b:
-            specialized = small_col_batched_matmul(a, b, trans_a, trans_b, alpha)
+            specialized = kernels.small_col_batched_matmul(a, b, trans_a, trans_b, alpha)
         if (specialized is None and jt.flags.keep_graph == 2 and jt.flags.no_grad
                 and not trans_a and alpha == 1.0):
-            from ._layout import peel_pending_contiguous_slice_view
-
-            pa = peel_pending_contiguous_slice_view(a)
-            pb = peel_pending_contiguous_slice_view(b)
-            specialized = short_batched_matmul(pa, pb, trans_b)
+            peel = _matrix_layout().peel_pending_contiguous_slice_view
+            specialized = kernels.short_batched_matmul(peel(a), peel(b), trans_b)
             if specialized is None and not trans_b:
-                specialized = narrow_batched_matmul(a, b)
+                specialized = kernels.narrow_batched_matmul(a, b)
         if specialized is not None:
             return specialized
     if type(alpha) is float:
@@ -433,12 +450,13 @@ def matmul_transpose(a, b, *, _op="matmul_transpose", _names=("a", "b")):
     caller that is not itself spelled ``matmul_transpose(a, b)`` -- ``linear``.
     """
     _check_matmul_shapes(a, b, trans_b=True, op=_op, names=_names)
-    if b.ndim > 2:
+    b_ndim = b.ndim
+    if b_ndim > 2:
         # Preserve batch axes and let the shared matmul route broadcast them.
-        axes = list(range(b.ndim))
+        axes = list(range(b_ndim))
         axes[-1], axes[-2] = axes[-2], axes[-1]
         return jt.nn.matmul(a, b.transpose(axes))
-    if len(b.shape) != 2:
+    if b_ndim != 2:
         raise jt.JittorShapeError(
             "matmul_transpose: b must be 2-D once a is, but got "
             "a:%s%s and b:%s%s" % (a.dtype, list(a.shape), b.dtype, list(b.shape))
@@ -451,7 +469,8 @@ def matmul_transpose(a, b, *, _op="matmul_transpose", _names=("a", "b")):
     # both reshapes, and measured ~12 us more host time per call than the
     # fall-through. The two are equivalent; only this one is cheap.
     restore = None
-    if len(a.shape) != 2:
+    a_ndim = a.ndim
+    if a_ndim != 2:
         # The 2-D kernel reads `a` as its flattened `(prod(leading), m)`, which
         # for a dense row-major buffer is the same pointer and the same leading
         # dimension -- so hand it the rank it already has instead of reshaping
@@ -461,15 +480,13 @@ def matmul_transpose(a, b, *, _op="matmul_transpose", _names=("a", "b")):
         # reaches here too and its flattening is `(1, m)` -- a row the reshape
         # has to add, not a rank the kernel can read off the buffer. A strided
         # `a` is not described by the flattening and keeps the reshape.
-        if len(a.shape) > 2 and a._storage_is_contiguous():
+        if a_ndim > 2 and a._storage_is_contiguous():
             fast = _matmul_2d_cublas(a, b, 0, 1)
             if fast is not None:
                 return fast
-        restore = tuple(int(d) for d in a.shape[:-1]) + (int(b.shape[0]),)
-        m_rows = 1
-        for d in a.shape[:-1]:
-            m_rows *= int(d)
-        a = a.reshape((m_rows, int(a.shape[-1])))
+        shape = a.shape
+        restore = tuple(shape[:-1]) + (b.shape[0],)
+        a = a.reshape((prod(shape[:-1]), shape[-1]))
     fast = _matmul_2d_cublas(a, b, 0, 1)
     if fast is not None:
         return fast if restore is None else fast.reshape(restore)
@@ -551,7 +568,7 @@ def bmm_transpose(a, b):
             % (a.dtype, list(a.shape), b.dtype, list(b.shape))
         )
     _check_matmul_shapes(a, b, trans_b=True, op="bmm_transpose")
-    if a.dtype != b.dtype:
+    if var_dtype_name(a) != var_dtype_name(b):
         a, b = _normalize_mixed_autocast_operands(a, b)
     # The same scope as `matmul` and `matmul_transpose`. It is what tells the
     # reduce in the generic path below to hand back the operands' dtype rather
@@ -583,7 +600,7 @@ def bmm(a, b):
         b = jt.random((batch, m, k))
         c = nn.bmm(a, b)
     """
-    if len(a.shape) <= 2 or len(b.shape) <= 2:
+    if a.ndim <= 2 or b.ndim <= 2:
         raise jt.JittorShapeError(
             "bmm: both operands must have more than 2 dims (a batch dim and a "
             "matrix), but got a:%s%s and b:%s%s" % (a.dtype, list(a.shape), b.dtype, list(b.shape))
@@ -657,8 +674,7 @@ _MIXED_AUTOCAST_DTYPES = frozenset(("float16", "bfloat16", "float32"))
 
 def _normalize_mixed_autocast_operands(a, b):
     """Resolve eligible mixed floating operands under an active Torch autocast."""
-    if (a.dtype != b.dtype
-            and _jittor_dtype_name(a.dtype) in _MIXED_AUTOCAST_DTYPES
+    if (_jittor_dtype_name(a.dtype) in _MIXED_AUTOCAST_DTYPES
             and _jittor_dtype_name(b.dtype) in _MIXED_AUTOCAST_DTYPES):
         from jittor._runtime.amp_context import torch_autocast_active_for
         if torch_autocast_active_for(a) and torch_autocast_active_for(b):
@@ -686,7 +702,7 @@ def _matmul_kernel_dispatch(op, a, b, trans_a, trans_b):
     # Torch autocast must therefore resolve eligible mixed inputs before that
     # relay is called, rather than only when no relay matched. Cast graph
     # operands, leaving the activation and Parameter storage unchanged.
-    if a.dtype != b.dtype:
+    if var_dtype_name(a) != var_dtype_name(b):
         a, b = _normalize_mixed_autocast_operands(a, b)
     kernel = select_kernel(op, a, b, trans_a, trans_b)
     if kernel is not None:
@@ -829,13 +845,9 @@ def _keep_operand_grads(a, b, aa, bb, product):
             return wrapped
     wrapped = _ProductOfOperands(a, b, aa, bb, product)(a, b)
     if wrapped.placement_backend == 1 and wrapped.ndim == 3 and _jittor_dtype_name(product.dtype) == "float32":
-        from jittor.backends.cuda.kernels.nn.batched_matmul_cuda import (
-            _PENDING_BMM_NN,
-            _PENDING_BMM_NT,
-            record_wrapped_pending_bmm,
-        )
-        if _PENDING_BMM_NT or _PENDING_BMM_NN:
-            record_wrapped_pending_bmm(wrapped, product, a, b)
+        kernels = _batched_cuda()
+        if kernels._PENDING_BMM_NT or kernels._PENDING_BMM_NN:
+            kernels.record_wrapped_pending_bmm(wrapped, product, a, b)
     return wrapped
 
 
@@ -941,8 +953,7 @@ class _SharedAStridedBatchedMatmul(jt.Function):
         self.trans_b = bool(trans_b)
 
     def execute(self, a, b):
-        from jittor.backends.cuda.kernels.nn.batched_matmul_cuda import _strided_batched_gemm_cuda
-
+        kernels = _batched_cuda()
         self.a = a
         self.b = b
         self.batch = int(b.shape[0])
@@ -951,7 +962,7 @@ class _SharedAStridedBatchedMatmul(jt.Function):
         self.n = int(b.shape[1]) if self.trans_b else int(b.shape[2])
         self.wants_da = not a.is_stop_grad()
         self.wants_db = not b.is_stop_grad()
-        return _strided_batched_gemm_cuda(
+        return kernels._strided_batched_gemm_cuda(
             a, b, self.batch, self.m, self.n, self.k,
             False, self.trans_b,
             0, self.k * self.n, self.m * self.n,
@@ -961,8 +972,7 @@ class _SharedAStridedBatchedMatmul(jt.Function):
     def grad(self, grad_out):
         if grad_out is None:
             return None, None
-        from jittor.backends.cuda.kernels.nn.batched_matmul_cuda import _strided_batched_gemm_cuda
-
+        kernels = _batched_cuda()
         a, b = self.a, self.b
         if grad_out.dtype != a.dtype:
             grad_out = grad_out.cast(a.dtype)
@@ -971,7 +981,7 @@ class _SharedAStridedBatchedMatmul(jt.Function):
         E, M, N, K = self.batch, self.m, self.n, self.k
         da = None
         if self.wants_da:
-            da_each = _strided_batched_gemm_cuda(
+            da_each = kernels._strided_batched_gemm_cuda(
                 grad_out, b, E, M, K, N,
                 False, not self.trans_b,
                 M * N, K * N, M * K,
@@ -981,14 +991,14 @@ class _SharedAStridedBatchedMatmul(jt.Function):
         db = None
         if self.wants_db:
             if self.trans_b:
-                db = _strided_batched_gemm_cuda(
+                db = kernels._strided_batched_gemm_cuda(
                     grad_out, a, E, N, K, M,
                     True, False,
                     M * N, 0, N * K,
                     (E, N, K),
                 )
             else:
-                db = _strided_batched_gemm_cuda(
+                db = kernels._strided_batched_gemm_cuda(
                     a, grad_out, E, K, N, M,
                     True, False,
                     0, M * N, K * N,
@@ -1005,8 +1015,7 @@ class _PairedStridedBatchedMatmul(jt.Function):
         self.trans_b = bool(trans_b)
 
     def execute(self, a, b):
-        from jittor.backends.cuda.kernels.nn.batched_matmul_cuda import _strided_batched_gemm_cuda
-
+        kernels = _batched_cuda()
         self.a = a
         self.b = b
         self.batch = int(a.shape[0])
@@ -1015,7 +1024,7 @@ class _PairedStridedBatchedMatmul(jt.Function):
         self.n = int(b.shape[1]) if self.trans_b else int(b.shape[2])
         self.wants_da = not a.is_stop_grad()
         self.wants_db = not b.is_stop_grad()
-        return _strided_batched_gemm_cuda(
+        return kernels._strided_batched_gemm_cuda(
             a, b, self.batch, self.m, self.n, self.k,
             False, self.trans_b,
             self.m * self.k, self.k * self.n, self.m * self.n,
@@ -1025,8 +1034,7 @@ class _PairedStridedBatchedMatmul(jt.Function):
     def grad(self, grad_out):
         if grad_out is None:
             return None, None
-        from jittor.backends.cuda.kernels.nn.batched_matmul_cuda import _strided_batched_gemm_cuda
-
+        kernels = _batched_cuda()
         a, b = self.a, self.b
         if grad_out.dtype != a.dtype:
             grad_out = grad_out.cast(a.dtype)
@@ -1035,7 +1043,7 @@ class _PairedStridedBatchedMatmul(jt.Function):
         E, M, N, K = self.batch, self.m, self.n, self.k
         da = None
         if self.wants_da:
-            da = _strided_batched_gemm_cuda(
+            da = kernels._strided_batched_gemm_cuda(
                 grad_out, b, E, M, K, N,
                 False, not self.trans_b,
                 M * N, K * N, M * K,
@@ -1044,14 +1052,14 @@ class _PairedStridedBatchedMatmul(jt.Function):
         db = None
         if self.wants_db:
             if self.trans_b:
-                db = _strided_batched_gemm_cuda(
+                db = kernels._strided_batched_gemm_cuda(
                     grad_out, a, E, N, K, M,
                     True, False,
                     M * N, M * K, N * K,
                     (E, N, K),
                 )
             else:
-                db = _strided_batched_gemm_cuda(
+                db = kernels._strided_batched_gemm_cuda(
                     a, grad_out, E, K, N, M,
                     True, False,
                     M * K, M * N, K * N,
@@ -1070,8 +1078,7 @@ class _BatchedSwiGLUFFNOutput(jt.Function):
         self.h_det = h_det
 
     def execute(self, flat, w_gate, w_up, w_down):
-        from jittor.backends.cuda.kernels.nn.batched_matmul_cuda import _strided_batched_gemm_cuda
-
+        kernels = _batched_cuda()
         self.flat = flat
         self.w_gate = w_gate
         self.w_up = w_up
@@ -1085,7 +1092,7 @@ class _BatchedSwiGLUFFNOutput(jt.Function):
         self.wants_dwg = not w_gate.is_stop_grad()
         self.wants_dwu = not w_up.is_stop_grad()
         self.wants_dwd = not w_down.is_stop_grad()
-        return _strided_batched_gemm_cuda(
+        return kernels._strided_batched_gemm_cuda(
             self.h_det, w_down, self.E, self.M, self.O_dim, self.H_dim,
             False, False,
             self.M * self.H_dim, self.H_dim * self.O_dim, self.M * self.O_dim,
@@ -1095,78 +1102,71 @@ class _BatchedSwiGLUFFNOutput(jt.Function):
     def grad(self, grad_out):
         if grad_out is None:
             return None, None, None, None
-        from jittor.backends.cuda.kernels.nn.batched_matmul_cuda import (
-            _ROW_SPARSE_PACKED,
-            _indexed_dw_bf16_cuda,
-            _packed_dh_bf16_cuda,
-            _packed_swiglu_bwd_bf16_cuda,
-            _scatter_add_active_pair_bf16_cuda,
-            _strided_batched_gemm_cuda,
-        )
+        kernels = _batched_cuda()
 
         E, M, D, H_dim, O_dim = self.E, self.M, self.D, self.H_dim, self.O_dim
-        rs = _ROW_SPARSE_PACKED.pop((grad_out.var_ptr, tuple(grad_out._saved_storage_version())), None)
+        rs = kernels._ROW_SPARSE_PACKED.pop((grad_out.var_ptr, tuple(grad_out._saved_storage_version())), None)
         if (rs is not None
                 and _jittor_dtype_name(grad_out.dtype) == "bfloat16"
                 and (D % 64) == 0 and (H_dim % 64) == 0 and (O_dim % 64) == 0):
             active_rows, active_count = rs
-            dwd = _indexed_dw_bf16_cuda(
+            dwd = kernels._indexed_dw_bf16_cuda(
                 self.h_det, grad_out, active_rows, active_count, False, E, M, H_dim, O_dim
             ) if self.wants_dwd else None
             need_up = self.wants_dwg or self.wants_dwu or self.wants_dflat
             if not need_up:
                 return None, None, None, dwd
-            dh_packed = _packed_dh_bf16_cuda(
+            dh_packed = kernels._packed_dh_bf16_cuda(
                 grad_out, self.w_down, active_count, E, M, H_dim, O_dim
             )
-            dg_packed, du_packed = _packed_swiglu_bwd_bf16_cuda(
+            dg_packed, du_packed = kernels._packed_swiglu_bwd_bf16_cuda(
                 dh_packed, self.g_det, self.u_det, active_rows, active_count, E, M, H_dim
             )
-            dwg = _indexed_dw_bf16_cuda(
+            dwg = kernels._indexed_dw_bf16_cuda(
                 self.flat, dg_packed, active_rows, active_count, True, E, M, D, H_dim
             ) if self.wants_dwg else None
-            dwu = _indexed_dw_bf16_cuda(
+            dwu = kernels._indexed_dw_bf16_cuda(
                 self.flat, du_packed, active_rows, active_count, True, E, M, D, H_dim
             ) if self.wants_dwu else None
             dflat = None
             if self.wants_dflat:
-                df_g = _packed_dh_bf16_cuda(dg_packed, self.w_gate, active_count, E, M, D, H_dim)
-                df_u = _packed_dh_bf16_cuda(du_packed, self.w_up, active_count, E, M, D, H_dim)
-                dflat = _scatter_add_active_pair_bf16_cuda(df_g, df_u, active_rows, active_count, E, M, D)
+                df_g = kernels._packed_dh_bf16_cuda(dg_packed, self.w_gate, active_count, E, M, D, H_dim)
+                df_u = kernels._packed_dh_bf16_cuda(du_packed, self.w_up, active_count, E, M, D, H_dim)
+                dflat = kernels._scatter_add_active_pair_bf16_cuda(df_g, df_u, active_rows, active_count, E, M, D)
             return dflat, dwg, dwu, dwd
 
         if grad_out.dtype != self.flat.dtype:
             grad_out = grad_out.cast(self.flat.dtype)
         if not grad_out._storage_is_contiguous():
             grad_out = grad_out.contiguous()
-        dwd = _strided_batched_gemm_cuda(
+        dwd = kernels._strided_batched_gemm_cuda(
             self.h_det, grad_out, E, H_dim, O_dim, M, True, False,
             M * H_dim, M * O_dim, H_dim * O_dim, (E, H_dim, O_dim),
         ) if self.wants_dwd else None
         need_up = self.wants_dwg or self.wants_dwu or self.wants_dflat
         if not need_up:
             return None, None, None, dwd
-        dh = _strided_batched_gemm_cuda(
+        dh = kernels._strided_batched_gemm_cuda(
             grad_out, self.w_down, E, M, H_dim, O_dim, False, True,
             M * O_dim, H_dim * O_dim, M * H_dim, (E, M, H_dim),
         )
         from jittor.backends.cuda.kernels.nn.silu_cuda import _swiglu_backward_cuda
         dg, du = _swiglu_backward_cuda(dh, self.g_det, self.u_det)
-        dwg = _strided_batched_gemm_cuda(
+        dwg = kernels._strided_batched_gemm_cuda(
             self.flat, dg, E, D, H_dim, M, True, False,
             0, M * H_dim, D * H_dim, (E, D, H_dim),
         ) if self.wants_dwg else None
-        dwu = _strided_batched_gemm_cuda(
+        dwu = kernels._strided_batched_gemm_cuda(
             self.flat, du, E, D, H_dim, M, True, False,
             0, M * H_dim, D * H_dim, (E, D, H_dim),
         ) if self.wants_dwu else None
         dflat = None
         if self.wants_dflat:
-            df_g = _strided_batched_gemm_cuda(
+            df_g = kernels._strided_batched_gemm_cuda(
                 dg, self.w_gate, E, M, D, H_dim, False, True,
                 M * H_dim, D * H_dim, M * D, (E, M, D),
             )
-            df_u = _strided_batched_gemm_cuda(
+            df_u = kernels._strided_batched_gemm_cuda(
                 du, self.w_up, E, M, D, H_dim, False, True,
                 M * H_dim, D * H_dim, M * D, (E, M, D),
             )
@@ -1189,9 +1189,7 @@ class _UnbindAxis0(jt.Function):
     def grad(self, *grads):
         if all(g is None for g in grads):
             return None
-        from jittor.backends.cuda.kernels.nn.batched_matmul_cuda import _stack_grads_axis0_cuda
-
-        return _stack_grads_axis0_cuda(
+        return _batched_cuda()._stack_grads_axis0_cuda(
             grads, self.full_shape, self.dtype, allow_row_sparse=self.allow_row_sparse
         )
 
@@ -1217,12 +1215,11 @@ def batched_swiglu_ffn_output(flat, w_gate, w_up, w_down, g_act, u_act, h_act):
 
 def shared_a_batched_slice_matmul(a, b, trans_b=False):
     if jt.flags.no_grad or (a.is_stop_grad() and b.is_stop_grad()):
-        from jittor.backends.cuda.kernels.nn.batched_matmul_cuda import _strided_batched_gemm_cuda
-
+        kernels = _batched_cuda()
         E = int(b.shape[0])
         M, K = int(a.shape[0]), int(a.shape[1])
         N = int(b.shape[1]) if trans_b else int(b.shape[2])
-        return _strided_batched_gemm_cuda(
+        return kernels._strided_batched_gemm_cuda(
             a, b, E, M, N, K, False, trans_b, 0, K * N, M * N, (E, M, N)
         ).stop_grad()
     return _SharedAStridedBatchedMatmul(trans_b=trans_b)(a, b)
@@ -1230,11 +1227,10 @@ def shared_a_batched_slice_matmul(a, b, trans_b=False):
 
 def paired_batched_slice_matmul(a, b, trans_b=False):
     if jt.flags.no_grad or (a.is_stop_grad() and b.is_stop_grad()):
-        from jittor.backends.cuda.kernels.nn.batched_matmul_cuda import _strided_batched_gemm_cuda
-
+        kernels = _batched_cuda()
         E, M, K = int(a.shape[0]), int(a.shape[1]), int(a.shape[2])
         N = int(b.shape[1]) if trans_b else int(b.shape[2])
-        return _strided_batched_gemm_cuda(
+        return kernels._strided_batched_gemm_cuda(
             a, b, E, M, N, K, False, trans_b, M * K, K * N, M * N, (E, M, N)
         ).stop_grad()
     return _PairedStridedBatchedMatmul(trans_b=trans_b)(a, b)
@@ -1343,8 +1339,6 @@ def _try_batched_slice_matmul(a, b, trans_b=False):
                     W.id, tuple(W._saved_storage_version()), start, C, trans_b, jt.flags.no_grad)
             entry = _SLICE_MM_CACHE.get(ckey)
             if entry is None:
-                from jittor.backends.cuda.kernels.nn.batched_matmul_cuda import _sm80_bf16_mma_supported
-
                 W_chunk = W if (start == 0 and C == E) else W[start:start + C]
                 sw_orig = getattr(H, "_jt_batched_swiglu_origin", None)
                 use_fused_ffn = (
@@ -1359,7 +1353,7 @@ def _try_batched_slice_matmul(a, b, trans_b=False):
                     and sw_orig[0]._saved_storage_version() == sw_orig[6]
                     and sw_orig[1]._saved_storage_version() == sw_orig[7]
                     and sw_orig[2]._saved_storage_version() == sw_orig[8]
-                    and _sm80_bf16_mma_supported()
+                    and _batched_cuda()._sm80_bf16_mma_supported()
                 )
                 if use_fused_ffn:
                     flat_src, wg_chunk, wu_chunk, G_act, U_act = sw_orig[:5]
@@ -1422,13 +1416,14 @@ def _matmul_impl(a, b):
         # a: [n, m], b: [m, k], c: [n, k]
         a_base = _transpose_base_last2(a)
         b_base = _transpose_base_last2(b)
-        if a_base is None:
-            batched = _try_batched_slice_matmul(a, b_base if b_base is not None else b,
-                                                trans_b=(b_base is not None))
-            if batched is not None:
-                return batched
         aa = a_base if a_base is not None else a
         bb = b_base if b_base is not None else b
+        # Test the actual RHS base: a transposed expert slice is eligible too.
+        if (a_base is None and (getattr(bb, "_jt_batched_slice", None) is not None
+                               or bb._producer_op() == "getitem")):
+            batched = _try_batched_slice_matmul(a, bb, trans_b=b_base is not None)
+            if batched is not None:
+                return batched
         fast = _matmul_2d_cublas(
             aa,
             bb,
@@ -1440,23 +1435,19 @@ def _matmul_impl(a, b):
     if len_a >= 3 and len_a == len_b:
         # bmm
         # a: [..., n, m], b: [..., m, k], c:[..., n, k]
-        if (len_a in (3, 4) and jt.flags.no_grad and a.placement_backend == 1
-                and _jittor_dtype_name(a.dtype) in ("float32", "float16", "bfloat16")):
-            from jittor.backends.cuda.kernels.nn.short_attention_cuda import try_fused_attention_matmul
-
-            fused_attn = try_fused_attention_matmul(a, b)
-            if fused_attn is not None:
-                return fused_attn
-        if (len_a == 3 and jt.flags.no_grad
-                and not (jt.flags.amp_reg & ~jt.amp_flags.keep_reduce)
-                and a.placement_backend == 1 and b.placement_backend == 1
-                and _jittor_dtype_name(a.dtype) == "float32"
-                and _jittor_dtype_name(b.dtype) == "float32"):
-            from jittor.backends.cuda.kernels.nn.batched_matmul_cuda import try_scaled_or_tuned_bmm_cuda
-
-            scaled_bmm = try_scaled_or_tuned_bmm_cuda(a, b)
-            if scaled_bmm is not None:
-                return scaled_bmm
+        inference = len_a in (3, 4) and jt.flags.no_grad
+        if inference and a.placement_backend == 1:
+            dtype = var_dtype_name(a)
+            if dtype in _MIXED_AUTOCAST_DTYPES:
+                fused_attn = _attention_cuda().try_fused_attention_matmul(a, b)
+                if fused_attn is not None:
+                    return fused_attn
+            if (len_a == 3 and dtype == "float32"
+                    and not (jt.flags.amp_reg & ~jt.amp_flags.keep_reduce)
+                    and b.placement_backend == 1 and var_dtype_name(b) == "float32"):
+                scaled_bmm = _batched_cuda().try_scaled_or_tuned_bmm_cuda(a, b)
+                if scaled_bmm is not None:
+                    return scaled_bmm
         a_base = _transpose_base_last2(a)
         b_base = _transpose_base_last2(b)
         aa = a_base if a_base is not None else a
@@ -1464,11 +1455,9 @@ def _matmul_impl(a, b):
         trans_a, trans_b = a_base is not None, b_base is not None
         fast = _matmul_kernel_dispatch("batched_matmul", aa, bb, trans_a, trans_b)
         if fast is not None:
-            if (len_a in (3, 4) and jt.flags.no_grad and fast.placement_backend == 1
-                    and _jittor_dtype_name(fast.dtype) in ("float32", "float16", "bfloat16")):
-                from jittor.backends.cuda.kernels.nn.short_attention_cuda import record_matmul
-
-                record_matmul(fast, a, b)
+            if (inference and fast.placement_backend == 1
+                    and var_dtype_name(fast) in _MIXED_AUTOCAST_DTYPES):
+                _attention_cuda().record_matmul(fast, a, b)
             return _keep_operand_grads(a, b, aa, bb, fast)
     shape = []
     len_c = max(len_a, len_b)
