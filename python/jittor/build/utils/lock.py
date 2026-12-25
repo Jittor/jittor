@@ -92,6 +92,10 @@ def _self_cmdline():
 
 def _write_holder(fd):
     '''Record who holds the lock, so a waiter can name the process it waits for.'''
+    # Windows waits in LockFileEx. Like the native lock, only write the
+    # POSIX wait diagnostic when positional I/O is available.
+    if not hasattr(os, "pwrite"):
+        return
     record = json.dumps({
         "pid": os.getpid(),
         "time": time.time(),
@@ -143,10 +147,9 @@ def _acquire(fd, path):
     '''Take the exclusive lock on ``fd``, reporting and timing out while waiting.
 
     ``flock`` has no timeout, so this polls with ``LOCK_NB`` instead of using a
-    blocking call. Polling costs a wakeup every half second while waiting,
-    which is nothing next to the compile it is waiting for, and buys the two
-    things a blocking wait could never give: a message naming the holder, and
-    an error instead of an unbounded hang.
+    blocking call. Before the core is loaded, a new worker can contend with
+    many short builds. Poll frequently enough to see gaps between them while
+    retaining the holder diagnostic and the configured timeout.
     '''
     if sys.platform == "win32":
         hfile = win32file._get_osfhandle(fd)
@@ -154,6 +157,9 @@ def _acquire(fd, path):
         return
     start = time.monotonic()
     reported = False
+    last_change = 0.0
+    next_stat = 0.1
+    mtime = None
     while True:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -173,7 +179,24 @@ def _acquire(fd, path):
                 f"timed out after {waited:.0f}s waiting for the build lock "
                 f"{path}, {describe_holder(fd)}. Raise JT_LOCK_TIMEOUT (0 "
                 f"waits forever) if a cold build really takes this long.")
-        time.sleep(0.05 if waited < 1 else 0.5)
+        # Every successful acquisition rewrites the holder record. After a
+        # cold build, return to short polls if the file changes frequently.
+        # This is only a scheduling hint. Only flock grants ownership, and a
+        # new holder never resets the timeout or diagnostic clock.
+        if waited >= next_stat:
+            next_stat = waited + 0.1
+            try:
+                stamp = os.fstat(fd).st_mtime_ns
+            except OSError:
+                pass
+            else:
+                if mtime is not None and stamp != mtime:
+                    last_change = waited
+                mtime = stamp
+        delay = min(0.05, 0.002 + 0.001 * (waited - last_change))
+        if lock_timeout > 0:
+            delay = min(delay, lock_timeout - waited)
+        time.sleep(delay)
 
 
 def _release(fd):

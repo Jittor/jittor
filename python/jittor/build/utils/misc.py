@@ -13,7 +13,14 @@ import urllib.request
 from tqdm import tqdm
 from jittor_utils import lock, LOG
 import gzip
+import shutil
+import sys
+import contextlib
+import errno
 import tarfile
+import tempfile
+import threading
+import time
 import zipfile
 # A directory of already-fetched third-party archives to copy from instead of
 # downloading. JITTOR_OFFLINE_PATH names one directly; the `jittor_offline`
@@ -174,20 +181,317 @@ def _is_zip(filename):
     return filename.endswith(".zip")
 
 
-def safe_tar_extractall(tar, path, members=None):
-    """``extractall`` that refuses members writing outside ``path``.
+def _assert_no_symlink_in_chain(target):
+    """Refuse extraction when target or an existing ancestor component is a symlink."""
+    # macOS maps /tmp, /var, and /etc through top-level system symlinks.
+    system_links = {"/tmp", "/var", "/etc"} if sys.platform == "darwin" else ()
+    drive, tail = os.path.splitdrive(target)
+    parts = [part for part in tail.split(os.sep) if part]
+    current = (drive + os.sep) if target.startswith(drive + os.sep) else drive
+    for part in parts:
+        current = os.path.join(current, part)
+        if current in system_links:
+            continue
+        if os.path.islink(current):
+            raise tarfile.ExtractError(f"Refusing to extract through a link: {current}")
 
-    A tar entry may name ``../../etc/whatever`` or be a symlink pointing out of
-    the tree; ``extractall`` used to follow it. ``filter="data"`` is Python's
-    own answer and became the default in 3.14, so this is also what stops the
-    behaviour from changing under us on that upgrade. Older interpreters do
-    not accept the argument and get the old behaviour, which is what they had
-    anyway.
+
+_PUBLISH_LOCK_NAME = ".unpack-publish.lock"
+
+
+def _archive_moves(staged, target):
+    """Plan the merge without traversing links left in an existing cache."""
+    with os.scandir(staged) as entries:
+        ordered = sorted(entries, key=lambda entry: entry.name)
+    for entry in ordered:
+        if entry.name == _PUBLISH_LOCK_NAME:
+            raise tarfile.ExtractError(f"Refusing to overwrite archive lock file: {entry.name}")
+        dest = os.path.join(target, entry.name)
+        if os.path.islink(dest):
+            raise tarfile.ExtractError(f"Refusing to merge through a link: {dest}")
+        if not os.path.lexists(dest):
+            yield entry.path, dest
+        elif entry.is_dir(follow_symlinks=False) and os.path.isdir(dest):
+            yield from _archive_moves(entry.path, dest)
+        elif entry.is_file(follow_symlinks=False) and os.path.isfile(dest):
+            yield entry.path, dest
+        else:
+            raise tarfile.ExtractError(f"Incompatible archive destination: {dest}")
+
+_EXTRACT_PUBLISH_LOCKS = {}
+_EXTRACT_PUBLISH_LOCKS_GUARD = threading.Lock()
+_WIN_LOCK_RETRY_ERRNOS = frozenset(
+    code for code in (
+        getattr(errno, "EACCES", None),
+        getattr(errno, "EAGAIN", None),
+        getattr(errno, "EDEADLK", None),
+    ) if code is not None
+)
+_WIN_LOCK_RETRY_WINERRORS = frozenset((33, 36))
+
+
+def _extract_publish_lock_path(target):
+    """Return the single canonical publish lock path for an existing ``target``."""
+    return os.path.join(target, _PUBLISH_LOCK_NAME)
+
+
+def _get_publish_thread_lock(lock_key):
+    with _EXTRACT_PUBLISH_LOCKS_GUARD:
+        thread_lock = _EXTRACT_PUBLISH_LOCKS.get(lock_key)
+        if thread_lock is None:
+            thread_lock = threading.Lock()
+            _EXTRACT_PUBLISH_LOCKS[lock_key] = thread_lock
+        return thread_lock
+
+
+@contextlib.contextmanager
+def _extract_publish_lock(target):
+    """Serialize inspection, planning, publication, and rollback for an existing ``target``.
+
+    Every writer targeting an existing directory uses the single canonical lock
+    ``<target>/.unpack-publish.lock`` regardless of individual parent-directory
+    permissions, ``TMPDIR``, or UID. After acquiring the OS lock, the opened
+    descriptor's inode is re-verified against the live path so a directory
+    transition can never split exclusion. Fails explicitly if shared exclusion
+    cannot be established.
     """
+    _assert_no_symlink_in_chain(target)
+    if not os.path.isdir(target):
+        raise tarfile.ExtractError(f"Archive target is not a directory: {target}")
+    lock_path = _extract_publish_lock_path(target)
+    open_flags = os.O_CREAT | os.O_RDWR
+    if hasattr(os, "O_NOFOLLOW"):
+        open_flags |= os.O_NOFOLLOW
+
+    def _acquire_os_lock(fd):
+        if sys.platform == "win32":
+            import msvcrt
+            timeout = getattr(lock, "lock_timeout", 1800.0)
+            deadline = (time.monotonic() + timeout) if timeout and timeout > 0 else None
+            while True:
+                try:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    return
+                except OSError as win_exc:
+                    retryable = (
+                        win_exc.errno in _WIN_LOCK_RETRY_ERRNOS
+                        or getattr(win_exc, "winerror", None) in _WIN_LOCK_RETRY_WINERRORS
+                    )
+                    if not retryable:
+                        raise OSError(
+                            win_exc.errno,
+                            f"Failed to lock {lock_path}: {win_exc}",
+                        ) from win_exc
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise TimeoutError(
+                            f"Timed out waiting for archive publish lock {lock_path}"
+                        ) from win_exc
+                    time.sleep(0.01)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX)
+
+    def _release_os_lock(fd):
+        if sys.platform == "win32":
+            import msvcrt
+            with contextlib.suppress(OSError):
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_UN)
+
+    # Open, lock, and verify inode identity against the live lock path so no
+    # writer can hold a lock on an unlinked/replaced directory inode.
+    fd = None
+    thread_lock = None
+    for _attempt in range(8):
+        _assert_no_symlink_in_chain(target)
+        if os.path.islink(lock_path):
+            raise tarfile.ExtractError(f"Refusing to lock through a link: {lock_path}")
+        try:
+            candidate_fd = os.open(lock_path, open_flags, 0o666)
+        except OSError as exc:
+            raise RuntimeError(
+                f"Unable to establish shared archive publish lock at {lock_path}: {exc}"
+            ) from exc
+        st_fd = os.fstat(candidate_fd)
+        thread_key = (st_fd.st_dev, st_fd.st_ino) if st_fd.st_ino else os.path.realpath(lock_path)
+        candidate_thread_lock = _get_publish_thread_lock(thread_key)
+        candidate_thread_lock.acquire()
+        try:
+            _acquire_os_lock(candidate_fd)
+        except BaseException:
+            candidate_thread_lock.release()
+            os.close(candidate_fd)
+            raise
+        try:
+            st_live = os.lstat(lock_path)
+        except OSError:
+            st_live = None
+        if st_live is not None and (
+            not st_fd.st_ino or (st_live.st_dev == st_fd.st_dev and st_live.st_ino == st_fd.st_ino)
+        ):
+            fd = candidate_fd
+            thread_lock = candidate_thread_lock
+            break
+        _release_os_lock(candidate_fd)
+        candidate_thread_lock.release()
+        os.close(candidate_fd)
+    if fd is None:
+        raise RuntimeError(
+            f"Unable to stabilize shared archive publish lock at {lock_path}"
+        )
+
     try:
-        tar.extractall(path=path, members=members, filter="data")
-    except TypeError:
-        tar.extractall(path=path, members=members)
+        yield lock_path
+    finally:
+        try:
+            _release_os_lock(fd)
+        finally:
+            thread_lock.release()
+            os.close(fd)
+
+def _preserve_unrecovered_backups(unrecovered, target):
+    """Persist unrecovered backup files outside TemporaryDirectory auto-cleanup."""
+    candidates = [target]
+    parent = os.path.dirname(target)
+    if parent:
+        candidates.append(parent)
+    candidates.append(tempfile.gettempdir())
+
+    recovery_root = None
+    last_exc = None
+    for candidate in candidates:
+        if not candidate or not os.path.isdir(candidate):
+            continue
+        try:
+            recovery_root = tempfile.mkdtemp(prefix=".unpack-recovery-", dir=candidate)
+            break
+        except OSError as exc:
+            last_exc = exc
+    if recovery_root is None:
+        raise last_exc or OSError("Unable to create rollback recovery directory")
+
+    preserved = []
+    for idx, (dest, saved) in enumerate(unrecovered):
+        if saved is None or not os.path.lexists(saved):
+            continue
+        rel = os.path.relpath(dest, target)
+        dst = os.path.join(recovery_root, f"{idx}_{os.path.basename(dest)}")
+        try:
+            os.replace(saved, dst)
+        except OSError:
+            shutil.copy2(saved, dst)
+        preserved.append((rel, dst))
+    return recovery_root, preserved
+
+
+def _publish_moves_with_rollback(moves, backup_root, target):
+    """Publish staged entries atomically per path, rolling back on any failure."""
+    applied = []
+    try:
+        for idx, (source, dest) in enumerate(moves):
+            if os.path.islink(dest):
+                raise tarfile.ExtractError(f"Refusing to merge through a link: {dest}")
+            saved = None
+            if os.path.lexists(dest):
+                saved = os.path.join(backup_root, str(idx))
+                try:
+                    os.link(dest, saved)
+                except OSError:
+                    shutil.copy2(dest, saved)
+            os.replace(source, dest)
+            applied.append((dest, saved))
+    except BaseException as publish_exc:
+        rollback_errors = []
+        unrecovered = []
+        for dest, saved in reversed(applied):
+            try:
+                if saved is not None:
+                    os.replace(saved, dest)
+                elif os.path.isdir(dest) and not os.path.islink(dest):
+                    shutil.rmtree(dest)
+                elif os.path.lexists(dest):
+                    os.unlink(dest)
+            except OSError as restore_exc:
+                rollback_errors.append((dest, restore_exc))
+                if saved is not None and os.path.lexists(saved):
+                    unrecovered.append((dest, saved))
+        if rollback_errors:
+            recovery_note = ""
+            if unrecovered:
+                try:
+                    recovery_root, preserved = _preserve_unrecovered_backups(
+                        unrecovered, target
+                    )
+                    mapping = "; ".join(f"{rel} -> {dst}" for rel, dst in preserved)
+                    recovery_note = f"; preserved backups in {recovery_root} ({mapping})"
+                except OSError as preserve_exc:
+                    recovery_note = f"; failed to preserve backups: {preserve_exc}"
+            details = "; ".join(f"{dest}: {err}" for dest, err in rollback_errors)
+            raise RuntimeError(
+                f"Archive publication failed ({publish_exc}) and rollback failed for "
+                f"{len(rollback_errors)} path(s): {details}{recovery_note}"
+            ) from publish_exc
+        raise
+
+
+def safe_tar_extractall(tar, path, members=None):
+    """Extract downloaded data privately, then publish only a complete extraction."""
+    # Security fixes are backported independently of the Python minor version.
+    # Never retry a failed filter or a TypeError with unrestricted extraction.
+    data_filter = getattr(tarfile, "data_filter", None)
+    if not callable(data_filter):
+        raise RuntimeError(
+            "Safe tar extraction requires tarfile.data_filter. "
+            "Update Python to a maintenance release with extraction filters.")
+    if tar.errorlevel == 0:
+        raise tarfile.ExtractError("Archive extraction requires fatal filter errors")
+
+    target = os.path.abspath(os.fspath(path))
+    _assert_no_symlink_in_chain(target)
+
+    parent = os.path.dirname(target)
+    if not os.path.lexists(target):
+        if parent:
+            _assert_no_symlink_in_chain(parent)
+            os.makedirs(parent, exist_ok=True)
+        stage_parent = parent or target
+    else:
+        if not os.path.isdir(target):
+            raise tarfile.ExtractError(f"Archive target is not a directory: {target}")
+        stage_parent = target
+
+    # Extract privately outside the publish lock. For a fresh target, publish
+    # via one kernel-atomic rename (which fails with ENOTEMPTY/EEXIST if any
+    # locked destination already exists). For an existing target or a lost
+    # creation race, every writer serializes on the single canonical lock
+    # `<target>/.unpack-publish.lock`.
+    with tempfile.TemporaryDirectory(prefix=".unpack-", dir=stage_parent) as wrapper:
+        stage_root = os.path.join(wrapper, "stage")
+        os.mkdir(stage_root)
+        tar.extractall(path=stage_root, members=members, filter=data_filter)
+
+        if not os.path.lexists(target):
+            _assert_no_symlink_in_chain(target)
+            try:
+                os.rename(stage_root, target)
+                return
+            except OSError:
+                _assert_no_symlink_in_chain(target)
+                if not os.path.isdir(target):
+                    raise
+
+        with _extract_publish_lock(target):
+            _assert_no_symlink_in_chain(target)
+            if not os.path.isdir(target):
+                raise tarfile.ExtractError(f"Archive target is not a directory: {target}")
+            backup_root = os.path.join(wrapper, "backup")
+            os.mkdir(backup_root)
+            moves = list(_archive_moves(stage_root, target))
+            _publish_moves_with_rollback(moves, backup_root, target)
 
 
 def extract_archive(from_path, to_path=None, remove_finished=False):
