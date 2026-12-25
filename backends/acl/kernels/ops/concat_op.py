@@ -30,6 +30,8 @@ def _get_split_with_size_program(split_sizes_tuple, dim: int):
 #: native op above this cache lookup and never builds a SplitWithSize gradient.
 _CONCAT_PROGRAMS = {}
 _CONCAT_PROGRAM_LIMIT = 4096
+# CodeOp tracks multi-grad input liveness in a 64-bit uint64 mask (`in_mask >> i`).
+_CONCAT_TRAINING_FAN_IN = 64
 
 
 def _build_concat_program(split_sizes, dim):
@@ -106,6 +108,18 @@ class ConcatACL:
                 _validate_concat_inputs(input_tensors, dim)
                 raise
         dim = _validate_concat_inputs(input_tensors, dim)
+        while len(input_tensors) > _CONCAT_TRAINING_FAN_IN:
+            next_level = []
+            for start in range(0, len(input_tensors), _CONCAT_TRAINING_FAN_IN):
+                chunk = input_tensors[start:start + _CONCAT_TRAINING_FAN_IN]
+                if len(chunk) == 1:
+                    next_level.append(chunk[0])
+                else:
+                    next_level.append(self._training_concat(chunk, dim))
+            input_tensors = next_level
+        return self._training_concat(input_tensors, dim)
+
+    def _training_concat(self, input_tensors, dim):
         self.input = input_tensors
         self.dim = dim
         split_sizes = tuple(int(tensor.shape[dim]) for tensor in input_tensors)

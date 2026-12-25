@@ -124,3 +124,55 @@ def test_training_keeps_codeop_and_split_gradients():
     np.testing.assert_array_equal(actual[0], np.concatenate((left_np, right_np), axis=-1))
     np.testing.assert_array_equal(actual[1], 2 * left_np)
     np.testing.assert_array_equal(actual[2], 2 * right_np)
+
+
+@pytest.mark.parametrize("count,dim", [
+    (64, 0),
+    (65, 0),
+    (128, -1),
+    (129, -1),
+    (65, -2),
+])
+def test_large_input_training_concat_forward_and_weighted_backward(count, dim):
+    rng = np.random.default_rng(18378 + count * 17 + dim)
+    arrays = []
+    for idx in range(count):
+        width = 1 + (idx % 3)
+        if dim in (0, -2):
+            shape = (width, 3)
+        else:
+            shape = (2, width)
+        arrays.append(rng.standard_normal(shape).astype("float32"))
+    expected = np.concatenate(arrays, axis=dim)
+    weights_np = rng.standard_normal(expected.shape).astype("float32")
+
+    recorded_fan_ins = []
+    orig_training_concat = ConcatACL._training_concat
+
+    def spy_training_concat(self, chunk, axis):
+        recorded_fan_ins.append(len(chunk))
+        return orig_training_concat(self, chunk, axis)
+
+    with jt.flag_scope(no_grad=0):
+        inputs = [jt.array(arr).start_grad() for arr in arrays]
+        weights = jt.array(weights_np)
+        ConcatACL._training_concat = spy_training_concat
+        try:
+            output = ConcatACL()(inputs, dim)
+        finally:
+            ConcatACL._training_concat = orig_training_concat
+        grads = jt.grad((output * weights).sum(), inputs)
+        fetched = jt.fetch_sync([output] + grads)
+
+    assert recorded_fan_ins
+    assert all(2 <= fan_in <= 64 for fan_in in recorded_fan_ins), recorded_fan_ins
+    np.testing.assert_allclose(fetched[0], expected, atol=1e-5, rtol=1e-5)
+
+    axis = dim if dim >= 0 else expected.ndim + dim
+    offset = 0
+    for arr, grad_np in zip(arrays, fetched[1:]):
+        size = arr.shape[axis]
+        sl = [slice(None)] * expected.ndim
+        sl[axis] = slice(offset, offset + size)
+        offset += size
+        np.testing.assert_allclose(grad_np, weights_np[tuple(sl)], atol=1e-5, rtol=1e-5)
