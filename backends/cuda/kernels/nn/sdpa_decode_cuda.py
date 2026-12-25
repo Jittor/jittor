@@ -1,10 +1,8 @@
 """Precompiled FlashDecoding GQA CUDA kernel for single-token SDPA (`q_len == 1`)."""
 
-from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 from jittor._runtime.dispatch import register_kernel
 
-_SDPA_DECODE_DTYPES = ("bfloat16", "float16", "float32")
-_SDPA_DECODE_MASK_DTYPES = ("bool", "float32", "float16", "bfloat16")
+_NATIVE_DTYPE = None
 _JT_FLAGS = None
 _SDPA_DECODE_OP = None
 _SDPA_DECODE_PROBED = False
@@ -78,14 +76,20 @@ def _sdpa_decode_cuda(query, key, value, attn_mask=None, dropout_p=0.0,
                       is_causal=False, scale=None, enable_gqa=False):
     """Run single-token (`q_len == 1`) GQA decode attention through the
     precompiled CUDA `sdpa_decode` operator, or return None to decline."""
-    global _JT_FLAGS, _SDPA_DECODE_OP, _SDPA_DECODE_PROBED
+    global _NATIVE_DTYPE, _JT_FLAGS, _SDPA_DECODE_OP, _SDPA_DECODE_PROBED
     global _ALLOWED_DTYPES_SET, _ALLOWED_MASK_DTYPES_SET
     if not _SDPA_DECODE_PROBED:
         import jittor as jt
         _JT_FLAGS = jt.flags
         _SDPA_DECODE_OP = getattr(jt.core.ops, "sdpa_decode", None)
-        _ALLOWED_DTYPES_SET = (jt.bfloat16, jt.float16, jt.float32)
-        _ALLOWED_MASK_DTYPES_SET = (jt.bool, jt.float32, jt.float16, jt.bfloat16)
+        # jt.float16 etc. are cast functions. Read the underlying NanoString
+        # for both Var and Torch Tensor, bypassing the frontend dtype property.
+        cls = jt.core.Var
+        descriptor = getattr(cls, "_frontend_native_dtype", None) or cls.__dict__["dtype"]
+        _NATIVE_DTYPE = descriptor.__get__
+        _ALLOWED_DTYPES_SET = tuple(jt.core.NanoString(name) for name in (
+            "bfloat16", "float16", "float32"))
+        _ALLOWED_MASK_DTYPES_SET = (jt.core.NanoString("bool"),) + _ALLOWED_DTYPES_SET
         _SDPA_DECODE_PROBED = True
     if not _JT_FLAGS.no_grad or dropout_p:
         return None
@@ -96,8 +100,7 @@ def _sdpa_decode_cuda(query, key, value, attn_mask=None, dropout_p=0.0,
     if len(q_shape) != 4 or q_shape[2] != 1:
         return None
     k_shape = key.shape
-    v_shape = value.shape
-    if len(k_shape) != 4 or len(v_shape) != 4:
+    if len(k_shape) != 4 or value.shape != k_shape:
         return None
     B, Hq, _, D = q_shape
     kb, Hkv, S, kd = k_shape
@@ -107,12 +110,15 @@ def _sdpa_decode_cuda(query, key, value, attn_mask=None, dropout_p=0.0,
         return None
     if kb != B or kd != D:
         return None
-    if v_shape[0] != B or v_shape[1] != Hkv or v_shape[2] != S or v_shape[3] != D:
+    dtype = _NATIVE_DTYPE
+    q_dt = dtype(query)
+    if q_dt not in _ALLOWED_DTYPES_SET or dtype(key) != q_dt or dtype(value) != q_dt:
         return None
     if Hkv != Hq:
         if not enable_gqa or (Hq % Hkv) != 0:
             return None
-    else:
+    elif not key.is_finished:
+        # Only pending reshapes can still expose the repeat_kv graph.
         rk = _unwrap_repeated_heads(key)
         if rk is not None:
             rv = _unwrap_repeated_heads(value)
@@ -121,14 +127,6 @@ def _sdpa_decode_cuda(query, key, value, attn_mask=None, dropout_p=0.0,
                 Hkv = key.shape[1]
                 if Hkv <= 0 or (Hq % Hkv) != 0:
                     return None
-    q_dt = query.dtype
-    if q_dt not in _ALLOWED_DTYPES_SET:
-        if _jittor_dtype_name(q_dt) not in _SDPA_DECODE_DTYPES:
-            return None
-        if _jittor_dtype_name(key.dtype) != _jittor_dtype_name(q_dt) or _jittor_dtype_name(value.dtype) != _jittor_dtype_name(q_dt):
-            return None
-    elif key.dtype != q_dt or value.dtype != q_dt:
-        return None
     if scale is not None:
         eff_scale = float(scale)
         if eff_scale == 0.0:
@@ -137,25 +135,17 @@ def _sdpa_decode_cuda(query, key, value, attn_mask=None, dropout_p=0.0,
         eff_scale = 0.0
     if attn_mask is None:
         return sdpa_op(query, key, value, eff_scale)
-    m_dt = attn_mask.dtype
-    if m_dt not in _ALLOWED_MASK_DTYPES_SET and _jittor_dtype_name(m_dt) not in _SDPA_DECODE_MASK_DTYPES:
+    if dtype(attn_mask) not in _ALLOWED_MASK_DTYPES_SET:
         return None
-    m_shape = attn_mask.shape
-    mnd = len(m_shape)
-    if mnd < 1 or mnd > 4:
+    # Right-align the mask with [B, Hq, 1, S] without building a padded shape.
+    shape = attn_mask.shape
+    rank = len(shape)
+    if (rank < 1 or rank > 4
+            or (shape[-1] != 1 and shape[-1] != S)
+            or (rank >= 2 and shape[-2] != 1)
+            or (rank >= 3 and shape[-3] != 1 and shape[-3] != Hq)
+            or (rank == 4 and shape[0] != 1 and shape[0] != B)):
         return None
-    if mnd == 4:
-        if ((m_shape[0] != 1 and m_shape[0] != B)
-                or (m_shape[1] != 1 and m_shape[1] != Hq)
-                or m_shape[2] != 1
-                or (m_shape[3] != 1 and m_shape[3] != S)):
-            return None
-    else:
-        ms = [1, 1, 1, 1]
-        for i in range(mnd):
-            ms[4 - mnd + i] = m_shape[i]
-        if (ms[0] not in (1, B)) or (ms[1] not in (1, Hq)) or (ms[2] != 1) or (ms[3] not in (1, S)):
-            return None
     return sdpa_op(query, key, value, attn_mask, eff_scale)
 
 
