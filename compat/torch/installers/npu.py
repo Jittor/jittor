@@ -244,6 +244,19 @@ def mem_get_info(device=None):
             set_device(previous)
 
 
+def _read_device_name(value):
+    with device(value):
+        name = jt.core.backend_device_name("acl")
+    if not name:
+        raise RuntimeError("The ACL runtime returned an empty device name")
+    return name
+
+
+def get_device_name(device=None):
+    """Query the selected device's SoC name from the native ACL runtime."""
+    return _read_device_name(device)
+
+
 def _unsupported(*args, **kw):
     raise NotImplementedError(
         "This NPU API is outside the Jittor ACL device facade")
@@ -253,7 +266,7 @@ def _unsupported(*args, **kw):
 #: answer a question they cannot answer: a zero peak or an absent stream reads
 #: as a measurement, and a caller cannot tell it from one.
 _REFUSED = (
-    "is_initialized", "get_device_name", "get_device_properties",
+    "is_initialized", "get_device_properties",
     "reset_max_memory_allocated", "memory_stats",
     "current_stream", "default_stream", "set_stream", "Stream", "Event",
     "set_compile_mode", "ipc_collect",
@@ -263,7 +276,7 @@ _MEMORY = ("memory_allocated", "memory_reserved", "max_memory_allocated",
            "max_memory_reserved", "reset_peak_memory_stats", "mem_get_info")
 
 _SUPPORTED = _MEMORY + ("is_available", "device_count", "current_device", "set_device",
-              "device", "synchronize", "empty_cache", "is_bf16_supported",
+              "device", "get_device_name", "synchronize", "empty_cache", "is_bf16_supported",
               "manual_seed", "manual_seed_all",
               'get_rng_state', 'set_rng_state', 'get_rng_state_all',
               'set_rng_state_all',
@@ -292,6 +305,9 @@ def install(ctx):
         npu, "torch.npu", ("manual_seed", "manual_seed_all"),
         Fidelity.EXACT,
         "Seeds the ACL random generator used by Jittor device operations.")
+    register_api_bindings(
+        npu, "torch.npu", ("get_device_name",), Fidelity.EXACT,
+        "Query the actual selected ACL device and restore the previous device.")
     register_api_bindings(
         npu, "torch.npu",
         (
