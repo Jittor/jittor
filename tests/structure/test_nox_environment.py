@@ -74,6 +74,39 @@ def test_structure_session_installs_xdist_for_execution_recorder(monkeypatch, tm
     module["structure"](session)
 
     assert module["PYTEST_XDIST"] in session.installs
+    # The transport regression requires pytest's built-in subtest reports.
+    tools = (module["REPO_ROOT"] / "requirements/dev-tools.txt").read_text().splitlines()
+    expected, = [pin for pin in tools if pin.startswith("pytest==")]
+    assert int(expected.partition("==")[2].split(".")[0]) >= 9
+    for packages in (session.installs, module["CPU_GATE_REQUIREMENTS"]):
+        assert [pin for pin in packages if pin.startswith("pytest==")] == [expected]
+        assert module["PYTEST_XDIST"] in packages
+
+
+def test_cuda_gate_requires_cutt_without_enabling_implicit_downloads(monkeypatch, tmp_path):
+    module = _load_noxfile(monkeypatch, tmp_path)
+    configure = module["_configure_cuda_libraries"]
+    monkeypatch.setenv("JT_BUILD_USE_CUTT", "0")
+    monkeypatch.delenv("JT_AUTO_INSTALL_CUTT", raising=False)
+    monkeypatch.setenv("CUTT_PATH", str(tmp_path / "local"))
+    monkeypatch.setenv("JT_BUILD_USE_NCCL", "1")
+    base = module["_isolated_outer_environment"]()
+    full = dict(base)
+    configure(full, full=True)
+    assert full["JT_BUILD_USE_CUTT"] == "1"
+    assert full["CUTT_PATH"] == str(tmp_path / "local")
+    assert not full.get("JT_AUTO_INSTALL_CUTT")
+    assert not full.get("JT_BUILD_USE_NCCL")
+    targeted = dict(base)
+    configure(targeted, full=False)
+    assert targeted == base
+    monkeypatch.setenv("JT_BUILD_USE_CUTT", "1")
+    monkeypatch.setenv("JT_AUTO_INSTALL_CUTT", "1")
+    monkeypatch.delenv("CUTT_PATH")
+    configure(targeted, full=False)
+    assert targeted["JT_BUILD_USE_CUTT"] == "1"
+    assert targeted["JT_AUTO_INSTALL_CUTT"] == "1"
+    assert not targeted.get("CUTT_PATH")
 
 
 def test_nccl_warms_serially_then_launches_native_and_torch_modes(monkeypatch, tmp_path):
@@ -225,6 +258,16 @@ def test_session_env_records_the_exact_cpu_affinity(monkeypatch, tmp_path):
     assert probe_env is env
 
 
+def test_parallel_gates_report_a_lost_worker_without_rescheduling(monkeypatch, tmp_path):
+    module = _load_noxfile(monkeypatch, tmp_path)
+    arguments = module["_xdist"]
+    assert arguments(0) == arguments(1) == ()
+    for distribution in ("loadfile", "loadgroup"):
+        args = arguments(5, distribution)
+        assert args == ("-n", "5", "--dist", distribution, "--max-worker-restart=0")
+    assert arguments(5) == arguments(5, "loadfile")
+
+
 def test_worker_split_updates_every_thread_pool(monkeypatch, tmp_path):
     """Every thread-pool variable gets the shared per-worker budget.
 
@@ -363,3 +406,21 @@ def test_verl_gate_cuda_cannot_silently_select_cpu(monkeypatch, tmp_path):
     assert kw["env"]["cache_name"] == "nox_ecosystem_verl_cuda"
     oracle_call = next(args for args, _kw in session.calls if args[0] == str(oracle))
     assert "assert torch.cuda.is_available()" in oracle_call[-1]
+
+
+def test_full_gate_requires_the_requested_oracle_only_in_its_own_process(monkeypatch, tmp_path):
+    monkeypatch.setenv("REAL_TORCH_SITE", str(tmp_path / "oracle"))
+    monkeypatch.setenv("JITTOR_REQUIRE_REAL_TORCH", "1")
+    module = _load_noxfile(monkeypatch, tmp_path)
+    session = _FakeSession(tmp_path, "/usr/bin/python3-config")
+    session.install = lambda *args: None
+    module["full"](session)
+    invocations = [(args, options["env"]) for args, options in session.calls if "pytest" in args]
+    assert len(invocations) == 4
+    for _, env in invocations[:3]:
+        assert env["REAL_TORCH_SITE"] == ""
+        assert not env.get("JITTOR_REQUIRE_REAL_TORCH")
+    args, oracle = invocations[-1]
+    assert set(module["CPU_TORCH_ORACLE_TESTS"]) <= set(args)
+    assert oracle["REAL_TORCH_SITE"] == str(tmp_path / "oracle")
+    assert oracle["JITTOR_REQUIRE_REAL_TORCH"] == "1"

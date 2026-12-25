@@ -90,10 +90,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          "${JITTOR_CI_PYTHON}" -m pip install -r requirements/dev-tools.txt
+          "${JITTOR_CI_PYTHON}" -m pip install -r requirements/dev-tools.txt \
+            cupy-cuda12x==13.6.0 nvidia-cudnn-frontend==1.35.1
       - name: Run CUDA pytest gates
         shell: bash
         env:
+          JT_AUTO_INSTALL_CUTT: "1"
           JT_BUILD_NVCC_FLAGS: ${{ vars.JITTOR_CI_NVCC_FLAGS || '' }}
         run: |
           set -euo pipefail

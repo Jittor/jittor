@@ -207,16 +207,30 @@ def test_local_cache_with_wrong_official_remote_is_refused(provision, tmp_path, 
 def test_runtime_uses_canonical_test_pins_without_conflicting_build_setuptools(provision):
     canonical = (ROOT / 'requirements/dev-tools.txt').read_text().splitlines()
 
-    def check_pins(pins, expected_names):
-        assert len(pins) == len(expected_names)
-        assert {pin.partition('==')[0].lower() for pin in pins} == expected_names
-        for pin in pins:
+    def check_pins(actual, expected_names):
+        # Each version comes from the checked-in pin, including after a dependency bump.
+        assert len(actual) == len(expected_names)
+        assert {pin.partition('==')[0].lower() for pin in actual} == expected_names
+        for name in expected_names:
+            pin, = [line for line in canonical if line.startswith(name + '==')]
             version = pin.partition('==')[2]
-            assert version and '*' not in version and pin in canonical
+            assert version and '*' not in version and pin in actual
 
     check_pins(provision.runtime_tools(), {'pytest', 'pytest-timeout', 'pytest-xdist', 'scipy', 'wheel'})
     check_pins(provision.controller_tools(), {'nox', 'build', 'setuptools', 'wheel'})
-    # The runtime installs its own setuptools separately from the controller.
+    assert provision.RUNTIME_SETUPTOOLS == 'setuptools==80.9.0'
+    assert provision.RUNTIME_SETUPTOOLS not in provision.runtime_tools()
+
+
+def test_nightly_tools_follow_version_changes_without_changing_runtime_setuptools(provision, tmp_path):
+    requirements = tmp_path / 'requirements'
+    requirements.mkdir()
+    names = ['pytest', 'pytest-timeout', 'pytest-xdist', 'scipy', 'wheel', 'nox', 'build', 'setuptools']
+    pins = {name: f'{name}==1.0.{i}' for i, name in enumerate(names)}
+    (requirements / 'dev-tools.txt').write_text('\n'.join([*pins.values(), 'mypy==1.8.0']))
+    provision.ROOT = tmp_path
+    assert provision.runtime_tools() == [pins[name] for name in names[:5]]
+    assert provision.controller_tools() == [pins[name] for name in ('wheel', 'nox', 'build', 'setuptools')]
     assert provision.RUNTIME_SETUPTOOLS == 'setuptools==80.9.0'
 
 
