@@ -126,6 +126,80 @@ __global__ static void jt_cdist_l2_f32(
         }
     }
 }
+
+__global__ static void jt_cdist_l2_f32_64x64(
+        const float* __restrict__ a,
+        const float* __restrict__ b,
+        float* __restrict__ out,
+        int64_t B, int64_t M, int64_t N, int64_t D) {
+    constexpr int BM = 64, BN = 64, BK = 32;
+    __shared__ float sa[BM][BK + 1];
+    __shared__ float sb[BN][BK + 1];
+    const int tx = threadIdx.x, ty = threadIdx.y;
+    const int tid = ty * 16 + tx;
+    const int row = blockIdx.y * BM, col = blockIdx.x * BN;
+    // Eight lanes cover one row. Each thread loads two rows of each input.
+    const int lane_row = tid >> 3;
+    const int lane_k = (tid & 7) << 2;
+
+    for (int64_t batch = blockIdx.z; batch < B; batch += gridDim.z) {
+        const float* ap = a + batch * M * D;
+        const float* bp = b + batch * N * D;
+        float acc[4][4] = {};
+        for (int64_t k0 = 0; k0 < D; k0 += BK) {
+            const int limit = D - k0 < BK ? int(D - k0) : BK;
+            #pragma unroll
+            for (int i = 0; i < BM; i += 32) {
+                const int r = lane_row + i;
+                const int64_t k = k0 + lane_k;
+                const float4 va = row + r < M && lane_k < limit
+                    ? *reinterpret_cast<const float4*>(ap + (row + r) * D + k)
+                    : make_float4(0, 0, 0, 0);
+                const float4 vb = col + r < N && lane_k < limit
+                    ? *reinterpret_cast<const float4*>(bp + (col + r) * D + k)
+                    : make_float4(0, 0, 0, 0);
+                // Padding removes bank conflicts when reading a column.
+                sa[r][lane_k] = va.x;
+                sa[r][lane_k + 1] = va.y;
+                sa[r][lane_k + 2] = va.z;
+                sa[r][lane_k + 3] = va.w;
+                sb[r][lane_k] = vb.x;
+                sb[r][lane_k + 1] = vb.y;
+                sb[r][lane_k + 2] = vb.z;
+                sb[r][lane_k + 3] = vb.w;
+            }
+            __syncthreads();
+            #pragma unroll 4
+            for (int k = 0; k < limit; ++k) {
+                float av[4], bv[4];
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    av[i] = sa[ty + 16 * i][k];
+                    bv[i] = sb[tx + 16 * i][k];
+                }
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const float delta = av[i] - bv[j];
+                        acc[i][j] = __fmaf_rn(delta, delta, acc[i][j]);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+        float* op = out + batch * M * N;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int r = row + ty + 16 * i;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int c = col + tx + 16 * j;
+                if (r < M && c < N) op[r * N + c] = sqrtf(acc[i][j]);
+            }
+        }
+    }
+}
 """
 
 _CDIST_SRC = r"""
@@ -134,10 +208,20 @@ const int64_t M = in0_shape1;
 const int64_t D = in0_shape2;
 const int64_t N = in1_shape1;
 const dim3 block(16, 16);
-const dim3 grid((unsigned)((N + 31) / 32), (unsigned)((M + 31) / 32),
-                (unsigned)(B < 65535 ? B : 65535));
-jt_cdist_l2_f32<<<grid, block>>>(
-    in0_p, in1_p, out0_p, B, M, N, D);
+const unsigned batches = (unsigned)(B < 65535 ? B : 65535);
+const int64_t rows = (M + 63) / 64, cols = (N + 63) / 64;
+// A single 64x64 CTA would starve small problems of parallelism.
+if (M >= 64 && N >= 64 && D >= 32 && (D & 3) == 0 &&
+    cols <= 65535 && batches * rows * cols >= 64 &&
+    ((reinterpret_cast<uintptr_t>(in0_p) | reinterpret_cast<uintptr_t>(in1_p)) & 15) == 0) {
+    const dim3 grid((unsigned)cols, (unsigned)rows, batches);
+    jt_cdist_l2_f32_64x64<<<grid, block>>>(
+        in0_p, in1_p, out0_p, B, M, N, D);
+} else {
+    const dim3 grid((unsigned)((N + 31) / 32), (unsigned)((M + 31) / 32), batches);
+    jt_cdist_l2_f32<<<grid, block>>>(
+        in0_p, in1_p, out0_p, B, M, N, D);
+}
 CHECK(0 == cudaGetLastError());
 """
 
