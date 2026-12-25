@@ -157,16 +157,31 @@ def _load_custom_parameter_state(value, param, group, field=None):
 
 class _ParamState(dict):
     def __new__(cls, *args, **kwargs):
-        # Reconstructing a mapping from its entries produces a detached copy.
-        # Only the owner, parameter, values form is a write-through view.
-        if len(args) == 1 and not kwargs and isinstance(args[0], Mapping):
-            return dict(args[0])
-        return super().__new__(cls)
+        owner = args[0] if args else kwargs.get("owner")
+        if isinstance(owner, _OptState):
+            return super().__new__(cls)
+        return dict(*args, **kwargs)
 
     def __init__(self, owner, param, values):
         dict.__init__(self, values)
         self._owner = owner
         self._param = param
+
+    def __copy__(self):
+        return dict(self)
+
+    def __deepcopy__(self, memo):
+        from copy import deepcopy
+        result = {}
+        memo[id(self)] = result
+        for key, value in self.items():
+            result[deepcopy(key, memo)] = deepcopy(value, memo)
+        return result
+
+    def __reduce__(self):
+        # Unpickling must populate a plain dictionary, never a live optimizer.
+        return dict, (), None, None, iter(self.items())
+
     def __setitem__(self, key, value):
         self._owner._set_field(self._param, key, value)
         dict.__setitem__(self, key, value)

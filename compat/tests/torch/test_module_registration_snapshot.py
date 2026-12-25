@@ -43,3 +43,19 @@ def test_mapping_update_and_module_copy_rebind_owner():
             assert getattr(clone, key)[name] is getattr(clone, name)
             assert getattr(clone, name) is not getattr(model, name)
     assert set(model.state_dict()) == {"weight", "scale", "sub.weight", "sub.bias"}
+
+
+def test_generic_registration_constructors_return_detached_snapshots():
+    from types import MappingProxyType
+
+    model = make_model()
+    for view, key in ((model._modules, "sub"), (model._parameters, "weight"),
+                      (model._buffers, "scale")):
+        value = view[key]
+        assert type(view)() == {}
+        assert type(view)(flag=True) == {"flag": True}
+        for entries in (MappingProxyType({key: value}), [(key, value)], iter([(key, value)])):
+            result = type(view)(entries)
+            assert isinstance(result, dict) and result[key] is value
+            del result[key]
+            assert view[key] is value

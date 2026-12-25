@@ -32,3 +32,35 @@ def test_rebuilding_an_entry_does_not_write_through_until_assignment(name):
     assert torch.isfinite(p).all().item()
     if name != "SGD":
         assert float(optimizer.state[p]["step"]) == 2.
+
+
+@pytest.mark.parametrize("fused", [False, True])
+@pytest.mark.parametrize("operation", ["shallow", "deep", "pickle"])
+def test_state_snapshot_is_detached_and_optimizer_can_step(fused, operation):
+    import copy
+    import pickle
+
+    p = torch.nn.Parameter(torch.tensor([1., 2.]))
+    optimizer = torch.optim.SGD([p], lr=.1, momentum=.5, fused=fused)
+    p.grad = torch.ones_like(p)
+    optimizer.step()
+    live = optimizer.state[p]
+    key = "momentum_buffer"
+    if operation == "shallow":
+        snapshot = copy.copy(live)
+        assert snapshot[key] is live[key]
+    elif operation == "deep":
+        snapshot = copy.deepcopy(live)
+    else:
+        snapshot = pickle.loads(pickle.dumps(live))
+    assert type(snapshot) is dict
+    assert snapshot[key].tolist() == [1., 1.]
+    if operation != "shallow":
+        assert snapshot[key] is not live[key]
+        snapshot[key].zero_()
+    snapshot[key] = torch.zeros_like(p)
+    assert optimizer.state[p][key].tolist() == [1., 1.]
+    p.grad = torch.ones_like(p)
+    optimizer.step()
+    torch.testing.assert_close(p.detach(), torch.tensor([.75, 1.75]))
+    assert optimizer.state[p][key].tolist() == [1.5, 1.5]
