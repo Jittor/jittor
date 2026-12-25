@@ -897,6 +897,9 @@ void Op::init() {
         }
     }
     if (first_init && !metadata_only && is_storage_view()) {
+        if (_inputs.size() == 1 && !_inputs[0].is_control()
+                && !all_inputs_stopped && !runtime_flag_no_grad())
+            mark_storage_view_input_holders(_inputs[0].node->var());
         if (try_eager_materialize_storage_view(this))
             return;
     }

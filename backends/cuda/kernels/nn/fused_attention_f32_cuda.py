@@ -3647,6 +3647,16 @@ def _has_gradient_observer(t):
             or getattr(t, "retains_grad", False))
 
 
+def _dtype_itemsize(dtype):
+    dsize = getattr(dtype, "dsize", None)
+    if callable(dsize):
+        return int(dsize())
+    itemsize = getattr(dtype, "itemsize", None)
+    if itemsize is not None:
+        return int(itemsize)
+    return int(jt.NanoString(_jittor_dtype_name(dtype)).dsize())
+
+
 def _view_root(tensor, training):
     """Walk storage views, including pending producers without a Python base."""
     root = tensor
@@ -3661,16 +3671,25 @@ def _view_root(tensor, training):
                 return None
             seen.add(ptr)
         depth += 1
-        if training and (root.is_stop_grad() or _has_gradient_observer(root)):
-            return None
-        parent = root._view_base_object()
-        if not isinstance(parent, jt.Var):
-            if root._producer_name() not in _VIEW_PRODUCERS:
+        if training:
+            if root.is_stop_grad() or _has_gradient_observer(root):
                 return None
-            inputs = root._inputs()
-            if not inputs or not isinstance(inputs[0], jt.Var):
+            # Walk one differentiable storage-view edge at a time via C++
+            # backward_grad_fn so C++ grad_hooks, ambiguous sibling wrappers,
+            # and intermediate observers are terminal and can never be bypassed
+            # by a flattened _view_base_object() or raw _inputs()[0] fallback.
+            parent = root._grad_storage_view_input(tensor)
+            if not isinstance(parent, jt.Var):
                 return None
-            parent = inputs[0]
+        else:
+            parent = root._view_base_object()
+            if not isinstance(parent, jt.Var):
+                if root._producer_name() not in _VIEW_PRODUCERS:
+                    return None
+                inputs = root._inputs()
+                if not inputs or not isinstance(inputs[0], jt.Var):
+                    return None
+                parent = inputs[0]
         root = parent
     if training and not root.requires_grad:
         return None
@@ -3954,7 +3973,7 @@ def _packed_qkv_root_for_training(query, key, value):
     if (query._is_pending_contiguous() or key._is_pending_contiguous()
             or value._is_pending_contiguous()):
         if step_capture.tracing() or step_capture.active():
-            tensors = tuple(t._input(0) if t._is_pending_contiguous()
+            tensors = tuple(t._input_no_schedule(0) if t._is_pending_contiguous()
                             and not _has_gradient_observer(t) else t for t in tensors)
     if (tensors[0]._storage_is_contiguous() and tensors[1]._storage_is_contiguous()
             and tensors[2]._storage_is_contiguous()):
@@ -3962,6 +3981,7 @@ def _packed_qkv_root_for_training(query, key, value):
     row = h * d
     expected = (3 * s * row, d, 3 * row, 1)
     root = None
+    offsets = []
     for index, t in enumerate(tensors):
         if not t.requires_grad:
             return None
@@ -3982,9 +4002,28 @@ def _packed_qkv_root_for_training(query, key, value):
             root_off = root._storage_offset()
         elif cur.var_ptr != root.var_ptr:
             return None
-        if t._storage_offset() - root_off != index * row:
+        rel_off = int(t._storage_offset()) - int(root_off)
+        if rel_off != index * row:
             return None
-    return root.reshape((b, s, 3, h, d))
+        offsets.append(rel_off)
+    if root.is_finished:
+        root_addr = int(root._mem_ptr_now)
+        if not root_addr:
+            return None
+        elem_bytes = _dtype_itemsize(root.dtype)
+        for t, off in zip(tensors, offsets):
+            if not t.is_finished:
+                continue
+            t_addr = int(t._mem_ptr_now)
+            if not t_addr or t_addr != root_addr + off * elem_bytes:
+                return None
+    elif any(t.is_finished for t in tensors):
+        return None
+    target_shape = (b, s, 3, h, d)
+    # Always return a fresh unscheduled reshape holder pinning the original
+    # Var* so rebinding the caller's packed holder (e.g. packed.swap(other))
+    # after forward can never corrupt saved backward inputs.
+    return root._reshape_view_no_schedule(target_shape)
 
 
 def _physical(t, preserve_gradient_edge=False):

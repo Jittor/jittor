@@ -182,6 +182,10 @@ struct VarHolder {
     // Borrowed, set only once the holder really occupies a Python wrapper.
     // C++ construction temporaries never pretend to have a PyObject header.
     PyObject* python_owner = nullptr;
+    // Lazily populated CPython weakref when this holder is observed as an
+    // input to a storage-view op, so cyclic-GC weakref callbacks cannot
+    // recover a dying owner through `_grad_storage_view_input()`.
+    PyObject* python_owner_weakref = nullptr;
     bool retain_view_base_owner = false;
     void bind_python_owner(PyObject* owner, bool retain_view_base);
     void retain_python_view_base();
@@ -193,6 +197,18 @@ struct VarHolder {
     // provenance grandparent after `.data` replacement.
     // @pyjt(_storage_view_base_object)
     PyObject* storage_view_base_object();
+    // Walk one step up a live differentiable storage-view producer without
+    // synchronizing or mutating device state.
+    // @pyjt(_grad_storage_view_input)
+    PyObject* grad_storage_view_input(VarHolder* anchor = nullptr);
+    // Construct a reshape storage view without invoking
+    // `schedule_pending_from_python()`, so read-only root canonicalization
+    // never triggers implicit execution or synchronization.
+    // @pyjt(_reshape_view_no_schedule)
+    PyObject* reshape_view_no_schedule(NanoVector shape);
+
+    // @pyjt(_input_no_schedule)
+    PyObject* input_no_schedule(int i);
     // Flat 1-D view starting at allocation byte offset 0 through this var's
     // storage reach (`storage_offset_bytes + storage_span_bytes()`).
     // @pyjt(_storage_flat_view)
@@ -1321,6 +1337,10 @@ void note_shape_readback();
 int64 eager_other_dispatch_count();
 // @pyjt(_eager_storage_view_count)
 int64 eager_storage_view_count();
+
+// Enroll CPython weakrefs on live Python holders of a differentiable
+// storage-view input so later root discovery can verify wrapper liveness.
+void mark_storage_view_input_holders(Var* input);
 
 /**
     Start recording which live holders get rebound to a different Var.

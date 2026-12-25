@@ -720,6 +720,333 @@ class TestFusedAttentionF32(unittest.TestCase):
         dpacked = jt.grad(out.sum(), packed)
         np.testing.assert_allclose(dpacked.numpy()[:, :, 2, :, :], np.ones((1, 3, 2, 32), dtype=np.float32), atol=1e-5)
 
+    def test_packed_qkv_training_root_both_view_modes_and_guards(self):
+        for eager_views in (0, 1):
+            with jt.flag_scope(eager_storage_views=eager_views):
+                packed = jt.array(np.zeros((1, 3, 3, 2, 32), dtype=np.float32)).start_grad()
+                packed.sync()
+                q, k, v = [packed[:, :, i, :, :]._storage_permute((0, 2, 1, 3)) for i in range(3)]
+                root = self.kernel._packed_qkv_root_for_training(q, k, v)
+                self.assertIsNotNone(root)
+                out = self.kernel._fused_attention_f32(q, k, v)
+                dq, dk, dv = jt.grad(out.sum(), [q, k, v])
+                np.testing.assert_allclose(dv.numpy(), np.ones((1, 2, 3, 32), dtype=np.float32), atol=1e-5)
+                np.testing.assert_allclose(dq.numpy(), np.zeros((1, 2, 3, 32), dtype=np.float32), atol=1e-5)
+                np.testing.assert_allclose(dk.numpy(), np.zeros((1, 2, 3, 32), dtype=np.float32), atol=1e-5)
+                dpacked = jt.grad(out.sum(), packed)
+                np.testing.assert_allclose(dpacked.numpy()[:, :, 2, :, :], np.ones((1, 3, 2, 32), dtype=np.float32), atol=1e-5)
+
+                # Orphaned intermediate traversal must never return a storage-less
+                # Var to Python: direct _grad_storage_view_input() returns a valid,
+                # readable ancestor (packed).
+                parent = q._grad_storage_view_input()
+                self.assertIsNotNone(parent)
+                self.assertEqual(parent.var_ptr, packed.var_ptr)
+                np.testing.assert_array_equal(parent.numpy(), packed.numpy())
+
+                # Detached or stopped views (using a separate copy so q stays trainable!)
+                # must never resolve to the packed root.
+                self.assertIsNone(self.kernel._packed_qkv_root_for_training(q.detach(), k, v))
+                q_stopped = packed[:, :, 0, :, :]._storage_permute((0, 2, 1, 3)).stop_grad()
+                self.assertIsNone(self.kernel._packed_qkv_root_for_training(q_stopped, k, v))
+                self.assertTrue(q.requires_grad and k.requires_grad and v.requires_grad)
+
+                # An intermediate slice with retains_grad or a hook must block bypassing it.
+                s0 = packed[:, :, 0, :, :]
+                q_ret = s0._storage_permute((0, 2, 1, 3))
+                self.assertIsNotNone(self.kernel._packed_qkv_root_for_training(q_ret, k, v))
+                s0._retains_grad = True
+                self.assertIsNone(self.kernel._packed_qkv_root_for_training(q_ret, k, v))
+
+                s1 = packed[:, :, 1, :, :]
+                k_hook = s1._storage_permute((0, 2, 1, 3))
+                self.assertIsNotNone(self.kernel._packed_qkv_root_for_training(q, k_hook, v))
+                seen = []
+                s1._set_grad_hook(lambda g: (seen.append(g), g)[1])
+                self.assertIsNone(self.kernel._packed_qkv_root_for_training(q, k_hook, v))
+                out_hook = self.kernel._fused_attention_f32(q, k_hook, v)
+                jt.grad(out_hook.sum(), packed).sync()
+                self.assertEqual(len(seen), 1)
+
+                # Even via .transpose() (where _view_base_object() may flatten to packed),
+                # an intermediate grad_hook must remain terminal and never be bypassed.
+                with jt.flag_scope(transpose_storage_view=1):
+                    s2 = packed[:, :, 2, :, :]
+                    v_hook = s2.transpose(0, 2, 1, 3)
+                    self.assertIsNotNone(self.kernel._packed_qkv_root_for_training(q, k, v_hook))
+                    seen2 = []
+                    s2._set_grad_hook(lambda g: (seen2.append(g), g)[1])
+                    self.assertIsNone(self.kernel._packed_qkv_root_for_training(q, k, v_hook))
+                    out_hook2 = self.kernel._fused_attention_f32(q, k, v_hook)
+                    jt.grad(out_hook2.sum(), packed).sync()
+                    self.assertEqual(len(seen2), 1)
+
+                    if eager_views == 0:
+                        # Ambiguous multiple wrappers on an intermediate Var (where a sibling
+                        # carries Python-side observer state) must conservatively decline.
+                        s0_ambig = packed[:, :, 0, :, :]
+                        q_ambig = s0_ambig._storage_permute((0, 2, 1, 3))
+                        self.assertIsNotNone(self.kernel._packed_qkv_root_for_training(q_ambig, k, v))
+                        dup_s0 = q_ambig._input(0)
+                        self.assertIsNotNone(dup_s0)
+                        self.assertIsNot(dup_s0, s0_ambig)
+                        self.assertEqual(dup_s0.var_ptr, s0_ambig.var_ptr)
+                        dup_s0._retains_grad = True
+                        self.assertIsNone(self.kernel._packed_qkv_root_for_training(q_ambig, k, v))
+
+        # Pending view chain (both canonical 5-D and noncanonical 3-D roots)
+        # constructed under lazy_execution=1 and inspected under lazy_execution=0
+        # must never execute or materialize the pending parent.
+        with jt.flag_scope(lazy_execution=1, eager_storage_views=0):
+            base = jt.array(np.zeros((1, 3, 3, 2, 32), dtype=np.float32)).start_grad()
+            packed_pending = base + 1.0
+            q_p, k_p, v_p = [
+                packed_pending[:, :, i, :, :]._storage_permute((0, 2, 1, 3))
+                for i in range(3)
+            ]
+            # Noncanonical contiguous 3-D root requiring a shape change to (1, 3, 3, 2, 32).
+            # Use .view() (not .reshape(), which copies noncontiguous slices) so
+            # Q/K/V preserve the packed sequence stride 192 and relative offsets 0, 64, 128.
+            base3 = jt.array(np.zeros((1, 3, 3 * 2 * 32), dtype=np.float32)).start_grad()
+            root3 = base3 + 1.0
+            q3, k3, v3 = [
+                root3[:, :, i * 64:(i + 1) * 64].view((1, 3, 2, 32))._storage_permute((0, 2, 1, 3))
+                for i in range(3)
+            ]
+        with jt.flag_scope(lazy_execution=0, eager_storage_views=0):
+            self.assertFalse(packed_pending.is_finished)
+            self.assertFalse(q_p.is_finished)
+            parent_p = q_p._grad_storage_view_input()
+            self.assertIsNotNone(parent_p)
+            self.assertEqual(parent_p.var_ptr, packed_pending.var_ptr)
+            self.assertFalse(packed_pending.is_finished)
+            self.assertFalse(q_p.is_finished)
+            root_p = self.kernel._packed_qkv_root_for_training(q_p, k_p, v_p)
+            self.assertIsNotNone(root_p)
+            self.assertFalse(packed_pending.is_finished)
+            self.assertFalse(q_p.is_finished)
+
+            self.assertFalse(root3.is_finished)
+            self.assertFalse(q3.is_finished)
+            root3_off = int(root3._storage_offset())
+            for idx, branch in enumerate((q3, k3, v3)):
+                self.assertEqual(tuple(branch._storage_strides()), (576, 32, 192, 1))
+                self.assertEqual(int(branch._storage_offset()) - root3_off, idx * 64)
+            packed3 = self.kernel._packed_qkv_root_for_training(q3, k3, v3)
+            self.assertIsNotNone(packed3)
+            self.assertEqual(tuple(packed3.shape), (1, 3, 3, 2, 32))
+            self.assertFalse(root3.is_finished)
+            self.assertFalse(packed3.is_finished)
+            self.assertFalse(q3.is_finished)
+
+        # Explicitly deleting the original packed Python wrapper while the
+        # contiguous root is still pending must allow Q/K/V root discovery to
+        # rewrap the unowned contiguous root once (with its owner weakref
+        # enrolled) and reuse it across Q, K, V in both view modes.
+        import gc
+        for eager_views in (0, 1):
+            with jt.flag_scope(eager_storage_views=eager_views, transpose_storage_view=1):
+                src_leaf = jt.array(
+                    np.random.RandomState(42 + eager_views).randn(1, 3, 3, 2, 32).astype(np.float32)
+                ).start_grad()
+                packed_ephemeral = src_leaf + 0.5
+                q_u, k_u, v_u = [
+                    packed_ephemeral[:, :, i, :, :]._storage_permute((0, 2, 1, 3))
+                    for i in range(3)
+                ]
+                del packed_ephemeral
+                gc.collect()
+                rewrapped = self.kernel._packed_qkv_root_for_training(q_u, k_u, v_u)
+                self.assertIsNotNone(rewrapped)
+                self.assertEqual(tuple(rewrapped.shape), (1, 3, 3, 2, 32))
+                out_u = self.kernel._fused_attention_f32(q_u, k_u, v_u, is_causal=False)
+                self.assertIsNotNone(out_u)
+                g_src = jt.grad(out_u.sum(), src_leaf)
+                jt.sync([out_u, g_src])
+                self.assertEqual(tuple(g_src.shape), (1, 3, 3, 2, 32))
+                self.assertTrue(np.isfinite(g_src.numpy()).all())
+
+        # Conversely, when a finished packed root has already been synced and
+        # its last Python wrapper is deleted, its forward storage pointer is
+        # released; root discovery must safely decline (never expose a finished
+        # storage-less Var) while unpacked attention forward/backward succeeds.
+        with jt.flag_scope(eager_storage_views=1, transpose_storage_view=1):
+            src_fin = jt.array(
+                np.random.RandomState(99).randn(1, 3, 3, 2, 32).astype(np.float32)
+            ).start_grad()
+            packed_fin = (src_fin + 0.5).sync()
+            q_f, k_f, v_f = [
+                packed_fin[:, :, i, :, :]._storage_permute((0, 2, 1, 3))
+                for i in range(3)
+            ]
+            del packed_fin
+            gc.collect()
+            self.assertIsNone(q_f._grad_storage_view_input())
+            self.assertIsNone(self.kernel._packed_qkv_root_for_training(q_f, k_f, v_f))
+            out_f = self.kernel._fused_attention_f32(q_f, k_f, v_f, is_causal=False)
+            self.assertIsNotNone(out_f)
+            g_fin = jt.grad(out_f.sum(), src_fin)
+            jt.sync([out_f, g_fin])
+            self.assertEqual(tuple(g_fin.shape), (1, 3, 3, 2, 32))
+            self.assertTrue(np.isfinite(g_fin.numpy()).all())
+
+        # Rebinding the canonical packed holder (packed.swap(other)) after
+        # forward must not corrupt saved backward inputs or Q/K/V gradients.
+        rng = np.random.RandomState(123)
+        arr_a = rng.randn(1, 3, 3, 2, 32).astype(np.float32)
+        arr_b = rng.randn(1, 3, 3, 2, 32).astype(np.float32)
+        packed_ref = jt.array(arr_a).start_grad()
+        packed_ref.sync()
+        q_r, k_r, v_r = [packed_ref[:, :, i, :, :]._storage_permute((0, 2, 1, 3)) for i in range(3)]
+        out_r = self.kernel._fused_attention_f32(q_r, k_r, v_r)
+        self.assertIsNotNone(out_r)
+        dq_r, dk_r, dv_r = jt.grad(out_r.sum(), [q_r, k_r, v_r])
+        jt.sync([out_r, dq_r, dk_r, dv_r])
+
+        packed_sw = jt.array(arr_a).start_grad()
+        packed_sw.sync()
+        q_s, k_s, v_s = [packed_sw[:, :, i, :, :]._storage_permute((0, 2, 1, 3)) for i in range(3)]
+        root_s = self.kernel._packed_qkv_root_for_training(q_s, k_s, v_s)
+        self.assertIsNotNone(root_s)
+        self.assertIsNot(root_s, packed_sw)
+        out_s = self.kernel._fused_attention_f32(q_s, k_s, v_s)
+        self.assertIsNotNone(out_s)
+        other = jt.array(arr_b).start_grad()
+        other.sync()
+        packed_sw.swap(other)
+        dq_s, dk_s, dv_s = jt.grad(out_s.sum(), [q_s, k_s, v_s])
+        jt.sync([out_s, dq_s, dk_s, dv_s])
+        np.testing.assert_allclose(dq_s.numpy(), dq_r.numpy(), atol=1e-5)
+        np.testing.assert_allclose(dk_s.numpy(), dk_r.numpy(), atol=1e-5)
+        np.testing.assert_allclose(dv_s.numpy(), dv_r.numpy(), atol=1e-5)
+
+        # Capture-time unwrapping of pending .contiguous() copies must not
+        # schedule or materialize tensors when lazy_execution=0.
+        from unittest.mock import patch
+        with jt.flag_scope(lazy_execution=1, eager_storage_views=0):
+            base_cap = jt.array(np.zeros((1, 3, 3, 2, 32), dtype=np.float32)).start_grad()
+            packed_cap = base_cap + 1.0
+            views_cap = [packed_cap[:, :, i, :, :]._storage_permute((0, 2, 1, 3)) for i in range(3)]
+            pending_cap = [v.contiguous() for v in views_cap]
+        with jt.flag_scope(lazy_execution=0, eager_storage_views=0):
+            self.assertTrue(all(t._is_pending_contiguous() for t in pending_cap))
+            with patch.object(self.kernel.step_capture, "tracing", return_value=True):
+                root_cap = self.kernel._packed_qkv_root_for_training(*pending_cap)
+            self.assertIsNotNone(root_cap)
+            self.assertEqual(tuple(root_cap.shape), (1, 3, 3, 2, 32))
+            self.assertFalse(packed_cap.is_finished)
+            self.assertFalse(root_cap.is_finished)
+            self.assertTrue(all(not t.is_finished for t in pending_cap))
+
+        # Unconditional sentinel-finalizer cyclic GC check (works on both
+        # weakref-enabled builds and standalone non-weakref jt.Var builds):
+        # a cyclic root paired with a weakref-capable sentinel must never be
+        # recovered or resurrected during sentinel finalization.
+        import weakref
+
+        class _Sentinel:
+            pass
+
+        for eager_views in (0, 1):
+            with jt.flag_scope(eager_storage_views=eager_views):
+                cyc = jt.array(np.zeros((1, 3, 3, 2, 32), dtype=np.float32)).start_grad()
+                cyc.sync()
+                surviving = cyc[:, :, 0, :, :]._storage_permute((0, 2, 1, 3))
+                self.assertIsNotNone(surviving._grad_storage_view_input())
+                sent = _Sentinel()
+                cyc.sentinel = sent
+                sent.root = cyc
+                sent_obs = []
+                sent_ref = weakref.ref(sent)
+                cyc_id = id(cyc)
+                fin = weakref.finalize(
+                    sent,
+                    lambda v=surviving, out=sent_obs: out.append(v._grad_storage_view_input()),
+                )
+                del cyc, sent
+                gc.collect()
+                self.assertFalse(fin.alive)
+                self.assertIsNone(sent_ref())
+                self.assertEqual(sent_obs, [None])
+                self.assertFalse(any(id(o) == cyc_id for o in gc.get_objects()))
+
+        # If weakrefs are enabled on jt.Var, a cyclic base's weakref finalizer
+        # querying _grad_storage_view_input() through a surviving view must
+        # observe None and never resurrect the dying base.
+        if getattr(jt.Var, "__weakrefoffset__", 0):
+            for eager_views in (0, 1):
+                with jt.flag_scope(eager_storage_views=eager_views):
+                    cyc = jt.array(np.zeros((1, 3, 3, 2, 32), dtype=np.float32)).start_grad()
+                    cyc.sync()
+                    cyc.self_ref = cyc
+                    surviving = cyc[:, :, 0, :, :]._storage_permute((0, 2, 1, 3))
+                    obs = []
+                    cyc_ref = weakref.ref(cyc)
+                    fin = weakref.finalize(
+                        cyc, lambda v=surviving, out=obs: out.append(v._grad_storage_view_input())
+                    )
+                    del cyc
+                    gc.collect()
+                    self.assertFalse(fin.alive)
+                    self.assertIsNone(cyc_ref())
+                    self.assertEqual(obs, [None])
+
+    def test_packed_qkv_training_root_torch_shim_materialized(self):
+        from _helpers.child_process import run_child_script
+        script = r"""
+import numpy as np
+import torch
+import jittor as jt
+from jittor.backends.cuda.kernels.nn import fused_attention_f32_cuda as fa
+
+with jt.flag_scope(use_cuda=1, backend_fallback="error", transpose_storage_view=1):
+    for eager_views in (0, 1):
+        with jt.flag_scope(eager_storage_views=eager_views):
+            packed = torch.zeros((1, 3, 3, 2, 32), dtype=torch.float32, device="cuda", requires_grad=True)
+            packed.sync()
+            q, k, v = [packed[:, :, i, :, :].permute(0, 2, 1, 3) for i in range(3)]
+            root = fa._packed_qkv_root_for_training(q, k, v)
+            assert root is not None, f"expected packed root for eager_views={eager_views}"
+            assert tuple(root.shape) == (1, 3, 3, 2, 32)
+            out = fa._fused_attention_f32(q, k, v)
+            out.sum().backward()
+            np.testing.assert_allclose(
+                packed.grad.cpu().numpy()[:, :, 2, :, :],
+                np.ones((1, 3, 2, 32), dtype=np.float32),
+                atol=1e-5,
+            )
+            # Intermediate grad_hook must also block packing under Torch shim.
+            packed2 = torch.zeros((1, 3, 3, 2, 32), dtype=torch.float32, device="cuda", requires_grad=True)
+            packed2.sync()
+            s1 = packed2[:, :, 1, :, :]
+            seen = []
+            s1._set_grad_hook(lambda g: (seen.append(g), g)[1])
+            q2 = packed2[:, :, 0, :, :].permute(0, 2, 1, 3)
+            k2 = s1.permute(0, 2, 1, 3)
+            v2 = packed2[:, :, 2, :, :].permute(0, 2, 1, 3)
+            assert fa._packed_qkv_root_for_training(q2, k2, v2) is None
+
+            # Cyclic Torch Tensor base finalizer querying _grad_storage_view_input()
+            # via a surviving view must observe None and never resurrect the base.
+            import gc
+            import weakref
+            cyc = torch.zeros((1, 3, 3, 2, 32), dtype=torch.float32, device="cuda", requires_grad=True)
+            cyc.sync()
+            cyc.self_ref = cyc
+            surviving = cyc[:, :, 0, :, :]._storage_permute((0, 2, 1, 3))
+            obs = []
+            cyc_ref = weakref.ref(cyc)
+            fin = weakref.finalize(
+                cyc, lambda v=surviving, out=obs: out.append(v._grad_storage_view_input())
+            )
+            del cyc
+            gc.collect()
+            assert not fin.alive
+            assert cyc_ref() is None
+            assert obs == [None], obs
+"""
+        run_child_script(script, env={"JITTOR_TORCH_SHIM": "1"}, check=True)
+
     def test_singleton_key_row_has_exact_zero_score_gradient(self):
         # Different FP32 cancellation orders between row_delta_fused and backward_d64
         # must never produce a nonzero score gradient when a row has one visible key.
