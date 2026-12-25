@@ -144,10 +144,10 @@ def _launch(name, args, pointers, total, vector):
             f"else {scalar}\n")
 
 
-def _vector(x, spatial):
+def _vector(dtype, spatial):
     # By the runtime's own dtype name: the torch frontend spells it
     # "torch.float32", which silently kept every call on the scalar kernels.
-    return 4 if spatial % 4 == 0 and _dtype_name(x.dtype) == "float32" else 1
+    return 4 if spatial % 4 == 0 and dtype == "float32" else 1
 
 
 def _per_channel(channels):
@@ -327,16 +327,18 @@ def _batch_norm_cuda_cls(batch, channels, spatial, eps, vector, act="", residual
                 }}
         """
 
-    def statistics(x, weight, bias):
-        """mean, var, rstd and the (scale, bias, center) the apply uses."""
-        if use_single_stats:
-            st_threads = 512 if (count // vector) >= 8192 else 256
-            st_v4 = ""
-            st_launch = (
-                f"batch_norm_statistics_single<<<{channels}, {st_threads}>>>("
-                "in0_p, in1_p, in2_p, out0_p, out1_p, out2_p, out3_p);")
-            if vector == 4:
-                st_v4 = f"""
+    # jt.code caches CUDA sources by Python object identity. Build the
+    # selected kernels once per specialization, including launch strings.
+    coef_shape = (3 * channels,)
+    stats_shapes = ((channels,),) * 3
+    if use_single_stats:
+        st_threads = 512 if (count // vector) >= 8192 else 256
+        st_v4 = ""
+        st_launch = (
+            f"batch_norm_statistics_single<<<{channels}, {st_threads}>>>("
+            "in0_p, in1_p, in2_p, out0_p, out1_p, out2_p, out3_p);")
+        if vector == 4:
+            st_v4 = f"""
                 __global__ static void __launch_bounds__({st_threads}) batch_norm_statistics_single_v4(
                         const float4* __restrict__ x, const in1_type* __restrict__ weight,
                         const in2_type* __restrict__ bias, float* __restrict__ mean,
@@ -382,17 +384,13 @@ def _batch_norm_cuda_cls(batch, channels, spatial, eps, vector, act="", residual
                     }}
                 }}
                 """
-                st_launch = (
-                    f"if (((size_t)in0_p & 15) == 0) "
-                    f"batch_norm_statistics_single_v4<<<{channels}, {st_threads}>>>("
-                    f"(const float4*)in0_p, in1_p, in2_p, out0_p, out1_p, out2_p, out3_p);\n"
-                    f"else {st_launch}")
-            mean, var, rstd, coef = jt.code(
-                [(channels,), (channels,), (channels,), (3 * channels,)],
-                ["float32", "float32", "float32", "float32"],
-                [x, weight, bias],
-                cuda_header=header,
-                cuda_src=f"""
+            st_launch = (
+                f"if (((size_t)in0_p & 15) == 0) "
+                f"batch_norm_statistics_single_v4<<<{channels}, {st_threads}>>>("
+                f"(const float4*)in0_p, in1_p, in2_p, out0_p, out1_p, out2_p, out3_p);\n"
+                f"else {st_launch}")
+        stats_shapes += (coef_shape,)
+        stats_src = f"""
                 __global__ static void __launch_bounds__({st_threads}) batch_norm_statistics_single(
                         const in0_type* __restrict__ x, const in1_type* __restrict__ weight,
                         const in2_type* __restrict__ bias, float* __restrict__ mean,
@@ -425,15 +423,10 @@ def _batch_norm_cuda_cls(batch, channels, spatial, eps, vector, act="", residual
                 {st_v4}
                 {st_launch}
                 CHECK(0 == cudaGetLastError());
-                """,
-            )
-            return mean, var, rstd, coef
-        mean, var, rstd, partial, coef = jt.code(
-            [(channels,), (channels,), (channels,), (3 * parts,), (3 * channels,)],
-            ["float32", "float32", "float32", "float32", "float32"],
-            [x, weight, bias],
-            cuda_header=header,
-            cuda_src=f"""
+                """
+    else:
+        stats_shapes += ((3 * parts,), coef_shape)
+        stats_src = f"""
             __global__ static void batch_norm_statistics(
                     const in0_type* x, float* partial) {{
                 typedef cub::BlockReduce<JtBnWelford, {_THREADS}> BlockReduce;
@@ -485,16 +478,11 @@ def _batch_norm_cuda_cls(batch, channels, spatial, eps, vector, act="", residual
             batch_norm_finish<<<{_per_channel(channels)}>>>(
                 out3_p, in1_p, in2_p, out0_p, out1_p, out2_p, out4_p);
             CHECK(0 == cudaGetLastError());
-            """,
-        )
-        return mean, var, rstd, coef
+            """
+    stats_dtypes = ("float32",) * len(stats_shapes)
 
-    def apply(x, coef, r=None):
-        if r is not None:
-            return jt.code(
-                x.shape, x.dtype, [x, coef, r],
-                cuda_header=header,
-                cuda_src=f"""
+    if residual:
+        apply_src = f"""
                 {_elementwise("batch_norm_apply_residual",
                               "const in0_type* __restrict__ x, const in1_type* __restrict__ coef, "
                               "const in2_type* __restrict__ r, out0_type* __restrict__ y",
@@ -502,12 +490,9 @@ def _batch_norm_cuda_cls(batch, channels, spatial, eps, vector, act="", residual
                 {_launch("batch_norm_apply_residual", "in0_p, in1_p, in2_p, out0_p",
                          ("in0_p", "in2_p", "out0_p"), total, vector)}
                 CHECK(0 == cudaGetLastError());
-                """,
-            )
-        return jt.code(
-            x.shape, x.dtype, [x, coef],
-            cuda_header=header,
-            cuda_src=f"""
+                """
+    else:
+        apply_src = f"""
             {_elementwise("batch_norm_apply",
                           "const in0_type* __restrict__ x, const in1_type* __restrict__ coef, "
                           "out0_type* __restrict__ y",
@@ -515,50 +500,23 @@ def _batch_norm_cuda_cls(batch, channels, spatial, eps, vector, act="", residual
             {_launch("batch_norm_apply", "in0_p, in1_p, out0_p",
                      ("in0_p", "out0_p"), total, vector)}
             CHECK(0 == cudaGetLastError());
-            """,
-        )
+            """
 
-    class BatchNormCUDA(jt.Function):
-        # The statistics and the output are separate operators so that an
-        # activation taken into the pass (`_batch_norm_cuda_statistics`) can
-        # reuse a call's statistics -- which the running buffers read -- and
-        # replace only its output.
-        def execute(self, x, weight, bias, *rest):
-            r, stats = (rest[0], rest[1:]) if residual else (None, rest)
-            if stats:
-                mean, var, rstd, coef = stats
-            else:
-                mean, var, rstd, coef = statistics(x, weight, bias)
-            y = apply(x, coef, r)
-            self.output = y if residual else None
-            self.stats_given = len(stats)
-            self.saved = x, mean, rstd, weight, coef
-            # The statistics the step computed anyway, for the running
-            # buffers; outside the tape, like the buffers themselves.
-            self.statistics = mean.stop_grad(), var.stop_grad()
-            self.all_statistics = tuple(v.stop_grad() for v in (mean, var, rstd, coef))
-            return y
-
-        def grad(self, grad_y):
-            x, mean, rstd, weight, fcoef = self.saved
-            if residual:
-                # relu's gradient, from the output; the residual's is the same.
-                grad_y = grad_y * (self.output > 0.0).cast(grad_y.dtype)
-            if use_l2_single:
-                # Single-kernel L2-resident backward: each block processes one
-                # channel's reduction immediately followed by its grad_x write
-                # while that channel's x and grad_y remain hot in L2 cache.
-                # Cap concurrent blocks so active channels fit inside ~52 MiB.
-                bytes_per_ch = max(count * 8, 1)
-                max_ch = max(16, (60 * 1024 * 1024) // bytes_per_ch)
-                grid_bwd = min(channels, max_ch)
-                bwd_threads = 512 if (count // vector) >= 8192 else 256
-                bwd_l2_v4 = ""
-                bwd_l2_launch = (
-                    f"batch_norm_backward_l2<<<{grid_bwd}, {bwd_threads}>>>("
-                    "in0_p, in1_p, in2_p, in3_p, in4_p, in5_p, out0_p, out1_p, out2_p);")
-                if vector == 4:
-                    bwd_l2_v4 = f"""
+    if use_l2_single:
+        # Single-kernel L2-resident backward: each block processes one
+        # channel's reduction immediately followed by its grad_x write
+        # while that channel's x and grad_y remain hot in L2 cache.
+        # Cap concurrent blocks so active channels fit inside ~52 MiB.
+        bytes_per_ch = max(count * 8, 1)
+        max_ch = max(16, (60 * 1024 * 1024) // bytes_per_ch)
+        grid_bwd = min(channels, max_ch)
+        bwd_threads = 512 if (count // vector) >= 8192 else 256
+        bwd_l2_v4 = ""
+        bwd_l2_launch = (
+            f"batch_norm_backward_l2<<<{grid_bwd}, {bwd_threads}>>>("
+            "in0_p, in1_p, in2_p, in3_p, in4_p, in5_p, out0_p, out1_p, out2_p);")
+        if vector == 4:
+            bwd_l2_v4 = f"""
                     __global__ static void __launch_bounds__({bwd_threads}) batch_norm_backward_l2_v4(
                             const float4* __restrict__ grad_y, const float4* __restrict__ x,
                             const in2_type* __restrict__ mean, const in3_type* __restrict__ rstd,
@@ -610,18 +568,13 @@ def _batch_norm_cuda_cls(batch, channels, spatial, eps, vector, act="", residual
                         }}
                     }}
                     """
-                    bwd_l2_launch = (
-                        f"if ((((size_t)in0_p | (size_t)in1_p | (size_t)out0_p) & 15) == 0) "
-                        f"batch_norm_backward_l2_v4<<<{grid_bwd}, {bwd_threads}>>>("
-                        f"(const float4*)in0_p, (const float4*)in1_p, in2_p, in3_p, in4_p, in5_p, "
-                        f"(float4*)out0_p, out1_p, out2_p);\n"
-                        f"else {bwd_l2_launch}")
-                grad_x, grad_weight, grad_bias = jt.code(
-                    [grad_y.shape, weight.shape, weight.shape],
-                    [grad_y.dtype, weight.dtype, weight.dtype],
-                    [grad_y, x, mean, rstd, weight, fcoef],
-                    cuda_header=header,
-                    cuda_src=f"""
+            bwd_l2_launch = (
+                f"if ((((size_t)in0_p | (size_t)in1_p | (size_t)out0_p) & 15) == 0) "
+                f"batch_norm_backward_l2_v4<<<{grid_bwd}, {bwd_threads}>>>("
+                f"(const float4*)in0_p, (const float4*)in1_p, in2_p, in3_p, in4_p, in5_p, "
+                f"(float4*)out0_p, out1_p, out2_p);\n"
+                f"else {bwd_l2_launch}")
+        grad_src = f"""
                     __global__ static void __launch_bounds__({bwd_threads}) batch_norm_backward_l2(
                             const in0_type* __restrict__ grad_y, const in1_type* __restrict__ x,
                             const in2_type* __restrict__ mean, const in3_type* __restrict__ rstd,
@@ -668,17 +621,10 @@ def _batch_norm_cuda_cls(batch, channels, spatial, eps, vector, act="", residual
                     {bwd_l2_v4}
                     {bwd_l2_launch}
                     CHECK(0 == cudaGetLastError());
-                    """,
-                )
-                grad_residual = (grad_y,) if residual else ()
-                return (grad_x, grad_weight, grad_bias) + grad_residual + (None,) * self.stats_given
-            grad_x, grad_weight, grad_bias, partial, coef = jt.code(
-                [grad_y.shape, weight.shape, weight.shape,
-                 (2 * parts,), (3 * channels,)],
-                [grad_y.dtype, weight.dtype, weight.dtype, "float32", "float32"],
-                [grad_y, x, mean, rstd, weight, fcoef],
-                cuda_header=header,
-                cuda_src=f"""
+                    """
+    else:
+        scratch_shapes = ((2 * parts,), coef_shape)
+        grad_src = f"""
                 __global__ static void batch_norm_backward_sums(
                         const in0_type* grad_y, const in1_type* x,
                         const in2_type* mean, const in5_type* fcoef, float* partial) {{
@@ -738,10 +684,59 @@ def _batch_norm_cuda_cls(batch, channels, spatial, eps, vector, act="", residual
                 {_launch("batch_norm_backward_apply", "in0_p, in1_p, in5_p, out4_p, out0_p",
                          ("in0_p", "in1_p", "out0_p"), total, vector)}
                 CHECK(0 == cudaGetLastError());
-                """,
+                """
+
+    def statistics(x, weight, bias):
+        outputs = jt.code(
+            stats_shapes, stats_dtypes, [x, weight, bias],
+            cuda_header=header, cuda_src=stats_src,
+        )
+        # Segmented reductions also produce a scratch buffer before coef.
+        return outputs[0], outputs[1], outputs[2], outputs[-1]
+
+    def apply(x, coef, r):
+        inputs = [x, coef, r] if residual else [x, coef]
+        return jt.code(x.shape, x.dtype, inputs, cuda_header=header, cuda_src=apply_src)
+
+    class BatchNormCUDA(jt.Function):
+        # The statistics and the output are separate operators so that an
+        # activation taken into the pass (`_batch_norm_cuda_statistics`) can
+        # reuse a call's statistics -- which the running buffers read -- and
+        # replace only its output.
+        def execute(self, x, weight, bias, *rest):
+            r, stats = (rest[0], rest[1:]) if residual else (None, rest)
+            if stats:
+                mean, var, rstd, coef = stats
+            else:
+                mean, var, rstd, coef = statistics(x, weight, bias)
+            y = apply(x, coef, r)
+            self.output = y if residual else None
+            self.stats_given = len(stats)
+            self.saved = x, mean, rstd, weight, coef
+            # The statistics the step computed anyway, for the running
+            # buffers; outside the tape, like the buffers themselves.
+            if not stats:
+                self.all_statistics = (mean.stop_grad(), var.stop_grad(),
+                                       rstd.stop_grad(), coef.stop_grad())
+            return y
+
+        def grad(self, grad_y):
+            x, mean, rstd, weight, fcoef = self.saved
+            if residual:
+                # relu's gradient, from the output; the residual's is the same.
+                grad_y = grad_y * (self.output > 0.0).cast(grad_y.dtype)
+            w_shape, w_dtype = weight.shape, weight.dtype
+            shapes = (grad_y.shape, w_shape, w_shape)
+            dtypes = (grad_y.dtype, w_dtype, w_dtype)
+            if not use_l2_single:
+                shapes += scratch_shapes
+                dtypes += ("float32", "float32")
+            outputs = jt.code(
+                shapes, dtypes, [grad_y, x, mean, rstd, weight, fcoef],
+                cuda_header=header, cuda_src=grad_src,
             )
             grad_residual = (grad_y,) if residual else ()
-            return (grad_x, grad_weight, grad_bias) + grad_residual + (None,) * self.stats_given
+            return (outputs[0], outputs[1], outputs[2]) + grad_residual + (None,) * self.stats_given
 
     return BatchNormCUDA
 
@@ -956,13 +951,11 @@ for (int k = 0; k < 4; k++) b[k] = shared[4 + k][ty + span][tx];""",
         """)
     launch = f"<<<{elementwise_blocks}, {_THREADS}>>>"
 
-    def statistics(x, weight, bias):
-        mean, var, rstd, partial, coef = jt.code(
-            [(channels,), (channels,), (channels,), (3 * parts,), (3 * channels,)],
-            ["float32", "float32", "float32", "float32", "float32"],
-            [x, weight, bias],
-            cuda_header=header,
-            cuda_src=f"""
+    coef_shape = (3 * channels,)
+    stats_shapes = ((channels,),) * 3 + ((3 * parts,), coef_shape)
+    stats_dtypes = ("float32",) * 5
+    partial_shape = (2 * parts,)
+    stats_src = f"""
             {statistics_kernel}
             __global__ static void batch_norm_finish(
                     const float* partial, const in1_type* weight,
@@ -1000,59 +993,22 @@ for (int k = 0; k < 4; k++) b[k] = shared[4 + k][ty + span][tx];""",
             batch_norm_finish<<<{channels}, 32>>>(
                 out3_p, in1_p, in2_p, out0_p, out1_p, out2_p, out4_p);
             {{ auto jt_bn_error = cudaGetLastError(); CHECK(jt_bn_error == cudaSuccess) << cudaGetErrorString(jt_bn_error); }}
-            """,
-        )
-        return mean, var, rstd, coef
+            """
 
-    def apply(x, coef, r=None):
-        if r is not None:
-            return jt.code(
-                x.shape, x.dtype, [x, coef, r],
-                cuda_header=header,
-                cuda_src=f"""
+    if residual:
+        apply_src = f"""
                 {residual_kernel}
                 batch_norm_apply_residual_nhwc{launch}(in0_p, in1_p, in2_p, out0_p);
                 {{ auto jt_bn_error = cudaGetLastError(); CHECK(jt_bn_error == cudaSuccess) << cudaGetErrorString(jt_bn_error); }}
-                """,
-            )
-        return jt.code(
-            x.shape, x.dtype, [x, coef],
-            cuda_header=header,
-            cuda_src=f"""
+                """
+    else:
+        apply_src = f"""
             {apply_kernel}
             batch_norm_apply_nhwc{launch}(in0_p, in1_p, out0_p);
             {{ auto jt_bn_error = cudaGetLastError(); CHECK(jt_bn_error == cudaSuccess) << cudaGetErrorString(jt_bn_error); }}
-            """,
-        )
+            """
 
-    class BatchNormNHWC(jt.Function):
-        # As `_batch_norm_cuda_cls`'s class, over [N, H, W, C] storage.
-        def execute(self, x, weight, bias, *rest):
-            r, stats = (rest[0], rest[1:]) if residual else (None, rest)
-            if stats:
-                mean, var, rstd, coef = stats
-            else:
-                mean, var, rstd, coef = statistics(x, weight, bias)
-            y = apply(x, coef, r)
-            self.output = y if residual else None
-            self.stats_given = len(stats)
-            self.saved = x, mean, rstd, weight, coef
-            self.statistics = mean.stop_grad(), var.stop_grad()
-            self.all_statistics = tuple(v.stop_grad() for v in (mean, var, rstd, coef))
-            return y
-
-        def grad(self, grad_y):
-            x, mean, rstd, weight, fcoef = self.saved
-            if residual:
-                grad_y = grad_y * (self.output > 0.0).cast(grad_y.dtype)
-            if not grad_y._storage_is_contiguous() or grad_y._storage_offset():
-                grad_y = grad_y.clone()
-            grad_x, grad_weight, grad_bias, partial, coef = jt.code(
-                [grad_y.shape, weight.shape, weight.shape, (2 * parts,), (3 * channels,)],
-                [grad_y.dtype, weight.dtype, weight.dtype, "float32", "float32"],
-                [grad_y, x, mean, rstd, weight, fcoef],
-                cuda_header=header,
-                cuda_src=f"""
+    grad_src = f"""
                 {sums_kernel}
                 __global__ static void batch_norm_backward_finish(
                         const float* partial, const in2_type* mean,
@@ -1088,39 +1044,72 @@ for (int k = 0; k < 4; k++) b[k] = shared[4 + k][ty + span][tx];""",
                     out3_p, in2_p, in3_p, in4_p, out1_p, out2_p, out4_p);
                 batch_norm_backward_apply_nhwc{launch}(in0_p, in1_p, in5_p, out4_p, out0_p);
                 {{ auto jt_bn_error = cudaGetLastError(); CHECK(jt_bn_error == cudaSuccess) << cudaGetErrorString(jt_bn_error); }}
-                """,
+                """
+
+    def statistics(x, weight, bias):
+        outputs = jt.code(
+            stats_shapes, stats_dtypes, [x, weight, bias],
+            cuda_header=header, cuda_src=stats_src,
+        )
+        # Segmented reductions also produce a scratch buffer before coef.
+        return outputs[0], outputs[1], outputs[2], outputs[-1]
+
+    def apply(x, coef, r):
+        inputs = [x, coef, r] if residual else [x, coef]
+        return jt.code(x.shape, x.dtype, inputs, cuda_header=header, cuda_src=apply_src)
+
+    class BatchNormNHWC(jt.Function):
+        # As `_batch_norm_cuda_cls`'s class, over [N, H, W, C] storage.
+        def execute(self, x, weight, bias, *rest):
+            r, stats = (rest[0], rest[1:]) if residual else (None, rest)
+            if stats:
+                mean, var, rstd, coef = stats
+            else:
+                mean, var, rstd, coef = statistics(x, weight, bias)
+            y = apply(x, coef, r)
+            self.output = y if residual else None
+            self.stats_given = len(stats)
+            self.saved = x, mean, rstd, weight, coef
+            if not stats:
+                self.all_statistics = (mean.stop_grad(), var.stop_grad(),
+                                       rstd.stop_grad(), coef.stop_grad())
+            return y
+
+        def grad(self, grad_y):
+            x, mean, rstd, weight, fcoef = self.saved
+            if residual:
+                grad_y = grad_y * (self.output > 0.0).cast(grad_y.dtype)
+            if not grad_y._storage_is_contiguous() or grad_y._storage_offset():
+                grad_y = grad_y.clone()
+            w_shape, w_dtype = weight.shape, weight.dtype
+            shapes = (grad_y.shape, w_shape, w_shape, partial_shape, coef_shape)
+            dtypes = (grad_y.dtype, w_dtype, w_dtype, "float32", "float32")
+            outputs = jt.code(
+                shapes, dtypes, [grad_y, x, mean, rstd, weight, fcoef],
+                cuda_header=header, cuda_src=grad_src,
             )
             grad_residual = (grad_y,) if residual else ()
-            return (grad_x, grad_weight, grad_bias) + grad_residual + (None,) * self.stats_given
+            return (outputs[0], outputs[1], outputs[2]) + grad_residual + (None,) * self.stats_given
 
     return BatchNormNHWC
 
 
 def _nhwc_source(x):
     """The dense NHWC storage `x` reads, when the NHWC kernels can serve it."""
-    shape = tuple(int(size) for size in x.shape)
-    if len(shape) != 4 or shape[1] % 4 or _dtype_name(x.dtype) != "float32":
+    if x.ndim != 4 or x.shape[1] % 4 or _dtype_name(x.dtype) != "float32":
         return None
     return channels_last_source(x)
 
 
 def _supports_batch_norm_training(x, weight, bias, eps):
-    if not (
-        isinstance(weight, jt.Var)
-        and isinstance(bias, jt.Var)
-    ):
+    if not isinstance(weight, jt.Var) or not isinstance(bias, jt.Var) or x.ndim != 4:
         return False
-    shape = tuple(int(size) for size in x.shape)
-    if (
-        len(shape) != 4
-        or any(size <= 0 for size in shape)
-        or int(weight.numel()) != shape[1]
-        or int(bias.numel()) != shape[1]
-        or not math.isfinite(float(eps))
-        or float(eps) <= 0.0
-    ):
+    n, c, h, w = x.shape
+    if (n <= 0 or c <= 0 or h <= 0 or w <= 0
+            or weight.numel() != c or bias.numel() != c):
         return False
-    return True
+    eps = float(eps)
+    return math.isfinite(eps) and eps > 0.0
 
 
 @optional_kernel("nn.batch_norm.training_statistics", ("cuda", "rocm_legacy", "corex_legacy"),
@@ -1133,23 +1122,25 @@ def _batch_norm_cuda_statistics(x, weight, bias, eps):
         frozen = _frozen_batch_norm_statistics(x, weight, bias, eps)
         if frozen is not None:
             return frozen
-    shape = tuple(int(size) for size in x.shape)
-    source = _nhwc_source(x)
-    if source is None and shape[1] % 4 == 0 and _dtype_name(x.dtype) == "float32":
-        # A convolution's output it offered channels-last: take it, and the
-        # layout carries through this and on into the next convolution.
-        offered = take_channels_last(x)
-        if offered is not None:
-            source = _nhwc_source(offered)
-    if source is not None:
-        return _batch_norm_nhwc_statistics(source, shape, weight, bias, eps)
-    spatial = shape[2] * shape[3]
-    key = (shape[0], shape[1], spatial, float(eps), _vector(x, spatial))
-    cls = _batch_norm_cuda_cls(*key)
-    # The call's own context, which `execute` writes the statistics onto.
-    call = cls()._new_call_context()
+    shape = tuple(x.shape)
+    n, c, h, w = shape
+    dtype = _dtype_name(x.dtype)
+    if c % 4 == 0 and dtype == "float32":
+        source = channels_last_source(x)
+        if source is None:
+            # Accept a convolution's offered layout only if its view is usable.
+            offered = take_channels_last(x)
+            if offered is not None:
+                source = _nhwc_source(offered)
+        if source is not None:
+            return _batch_norm_nhwc_statistics(source, shape, weight, bias, eps)
+    spatial = h * w
+    key = (n, c, spatial, float(eps), _vector(dtype, spatial))
+    # As in Function.apply, a fresh instance already is a one-shot context.
+    call = _batch_norm_cuda_cls(*key)()
     y = call._run_call(x, weight, bias)
-    mean, var = call.statistics
+    stats = call.all_statistics
+    mean, var = stats[:2]
 
     def fuse_activation(act):
         # `relu(y)` asks for this while y is still unexecuted: the same
@@ -1159,17 +1150,17 @@ def _batch_norm_cuda_statistics(x, weight, bias, eps):
         # nobody runs unless something else reads it.
         if act not in _ACTIVATIONS:
             return None
-        fused = _batch_norm_cuda_cls(*key, act)()._new_call_context()
-        return fused._run_call(x, weight, bias, *call.all_statistics)
+        fused = _batch_norm_cuda_cls(*key, act)()
+        return fused._run_call(x, weight, bias, *stats)
 
     def fuse_residual(act, r):
         # `relu(y + r)`, a bottleneck's output: the add in the same pass too.
         # A ResNet-50 training step spent 5.0 ms on the add and relu alone.
-        if (act != "relu" or tuple(int(size) for size in r.shape) != shape
-                or _dtype_name(r.dtype) != _dtype_name(x.dtype)):
+        if (act != "relu" or tuple(r.shape) != shape
+                or _dtype_name(r.dtype) != dtype):
             return None
-        fused = _batch_norm_cuda_cls(*key, act, True)()._new_call_context()
-        return fused._run_call(x, weight, bias, r, *call.all_statistics)
+        fused = _batch_norm_cuda_cls(*key, act, True)()
+        return fused._run_call(x, weight, bias, r, *stats)
     offer_activation(y, fuse_activation, residual=fuse_residual)
     return y, mean, var
 
@@ -1179,17 +1170,18 @@ def _batch_norm_nhwc_statistics(source, shape, weight, bias, eps):
     kernels read the storage as it lies, and the output goes out the same
     way, so a channels-last convolution chain stays channels-last."""
     key = (shape[0] * shape[2] * shape[3], shape[1], float(eps))
-    call = _batch_norm_nhwc_cls(*key)()._new_call_context()
+    call = _batch_norm_nhwc_cls(*key)()
     out = call._run_call(source, weight, bias)
     y = channels_last_view(out)
-    mean, var = call.statistics
+    stats = call.all_statistics
+    mean, var = stats[:2]
     storage_shape = (shape[0], shape[2], shape[3], shape[1])
 
     def fuse_activation(act):
         if act not in _ACTIVATIONS:
             return None
-        fused = _batch_norm_nhwc_cls(*key, act)()._new_call_context()
-        return channels_last_view(fused._run_call(source, weight, bias, *call.all_statistics))
+        fused = _batch_norm_nhwc_cls(*key, act)()
+        return channels_last_view(fused._run_call(source, weight, bias, *stats))
 
     def fuse_residual(act, r, storage=False):
         # `r` is an NCHW view of NHWC storage or, found through an add kept
@@ -1197,16 +1189,16 @@ def _batch_norm_nhwc_statistics(source, shape, weight, bias, eps):
         if act != "relu" or _dtype_name(r.dtype) != "float32":
             return None
         if storage:
-            ok = tuple(int(size) for size in r.shape) == storage_shape \
+            ok = tuple(r.shape) == storage_shape \
                 and r._storage_is_contiguous() and not r._storage_offset()
             residual = r if ok else None
         else:
-            residual = _nhwc_source(r) if tuple(int(size) for size in r.shape) == shape else None
+            residual = channels_last_source(r) if tuple(r.shape) == shape else None
         if residual is None:
             return None
-        fused = _batch_norm_nhwc_cls(*key, act, True)()._new_call_context()
+        fused = _batch_norm_nhwc_cls(*key, act, True)()
         return channels_last_view(
-            fused._run_call(source, weight, bias, residual, *call.all_statistics))
+            fused._run_call(source, weight, bias, residual, *stats))
     offer_activation(y, fuse_activation, residual=fuse_residual, storage=out)
     return y, mean, var
 
@@ -1259,13 +1251,9 @@ def _batch_norm_eval_cuda_cls(batch, channels, spatial, eps, vector):
     }}
     """
 
-    class BatchNormEvalCUDA(jt.Function):
-        def execute(self, x, weight, bias, running_mean, running_var):
-            y, coef = jt.code(
-                [x.shape, (3 * channels,)],
-                [x.dtype, "float32"],
-                [x, weight, bias, running_mean, running_var],
-                cuda_src=f"""
+    coef_shape = (3 * channels,)
+    partial_shape = (2 * parts,)
+    eval_src = f"""
                 {coefficients}
                 {_elementwise("batch_norm_eval_apply",
                               "const in0_type* x, const float* coef, out0_type* y",
@@ -1275,20 +1263,9 @@ def _batch_norm_eval_cuda_cls(batch, channels, spatial, eps, vector):
                 {_launch("batch_norm_eval_apply", "in0_p, out1_p, out0_p",
                          ("in0_p", "out0_p"), total, vector)}
                 CHECK(0 == cudaGetLastError());
-                """,
-            )
-            self.saved = x, weight, bias, running_mean, running_var
-            return y
+                """
 
-        def grad(self, grad_y):
-            x, weight, bias, running_mean, running_var = self.saved
-            grad_x, grad_weight, grad_bias, partial, coef = jt.code(
-                [grad_y.shape, weight.shape, weight.shape,
-                 (2 * parts,), (3 * channels,)],
-                [grad_y.dtype, weight.dtype, weight.dtype, "float32", "float32"],
-                [grad_y, weight, bias, running_mean, running_var, x],
-                cuda_header=header,
-                cuda_src=f"""
+    grad_src = f"""
                 {coefficients}
                 __global__ static void batch_norm_eval_backward_sums(
                         const in0_type* grad_y, const in5_type* x,
@@ -1335,7 +1312,26 @@ def _batch_norm_eval_cuda_cls(batch, channels, spatial, eps, vector):
                 {_launch("batch_norm_eval_backward_apply", "in0_p, out4_p, out0_p",
                          ("in0_p", "out0_p"), total, vector)}
                 CHECK(0 == cudaGetLastError());
-                """,
+                """
+
+    class BatchNormEvalCUDA(jt.Function):
+        def execute(self, x, weight, bias, running_mean, running_var):
+            y, coef = jt.code(
+                (x.shape, coef_shape), (x.dtype, "float32"),
+                [x, weight, bias, running_mean, running_var],
+                cuda_src=eval_src,
+            )
+            self.saved = x, weight, bias, running_mean, running_var
+            return y
+
+        def grad(self, grad_y):
+            x, weight, bias, running_mean, running_var = self.saved
+            w_shape, w_dtype = weight.shape, weight.dtype
+            grad_x, grad_weight, grad_bias, partial, coef = jt.code(
+                (grad_y.shape, w_shape, w_shape, partial_shape, coef_shape),
+                (grad_y.dtype, w_dtype, w_dtype, "float32", "float32"),
+                [grad_y, weight, bias, running_mean, running_var, x],
+                cuda_header=header, cuda_src=grad_src,
             )
             return grad_x, grad_weight, grad_bias, None, None
 
@@ -1343,22 +1339,13 @@ def _batch_norm_eval_cuda_cls(batch, channels, spatial, eps, vector):
 
 
 def _supports_batch_norm_eval(x, weight, bias, running_mean, running_var, eps):
-    values = (x, weight, bias, running_mean, running_var)
-    if not (
-        _output_requires_grad(values)
-        and all(isinstance(value, jt.Var) for value in values)
-    ):
+    if not (isinstance(x, jt.Var) and isinstance(running_mean, jt.Var)
+            and isinstance(running_var, jt.Var)
+            and _output_requires_grad(x, weight, bias, running_mean, running_var)
+            and _supports_batch_norm_training(x, weight, bias, eps)):
         return False
-    shape = tuple(int(size) for size in x.shape)
-    if (
-        len(shape) != 4
-        or any(size <= 0 for size in shape)
-        or any(int(value.numel()) != shape[1] for value in values[1:])
-        or not math.isfinite(float(eps))
-        or float(eps) <= 0.0
-    ):
-        return False
-    return True
+    channels = x.shape[1]
+    return running_mean.numel() == channels and running_var.numel() == channels
 
 
 @optional_kernel("nn.batch_norm.eval", ("cuda", "rocm_legacy", "corex_legacy"),
@@ -1370,8 +1357,8 @@ def _batch_norm_eval_cuda(x, weight, bias, running_mean, running_var, eps):
     # undo it for the next convolution too.
     if not x._storage_is_contiguous():
         return None
-    shape = tuple(int(size) for size in x.shape)
-    spatial = shape[2] * shape[3]
-    cls = _batch_norm_eval_cuda_cls(shape[0], shape[1], spatial, float(eps),
-                                    _vector(x, spatial))
+    n, c, h, w = x.shape
+    spatial = h * w
+    cls = _batch_norm_eval_cuda_cls(n, c, spatial, float(eps),
+                                    _vector(_dtype_name(x.dtype), spatial))
     return cls.apply(x, weight, bias, running_mean, running_var)
