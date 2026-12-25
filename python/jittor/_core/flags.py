@@ -243,7 +243,52 @@ def _output_requires_grad(*values):
     """
     if flags.no_grad:
         return False
-    pending = list(values)
+    end = len(values)
+    if end == 1:
+        value = values[0]
+        if isinstance(value, Var):
+            return bool(value.requires_grad)
+        if type(value) is tuple:
+            # Exact tuples are immutable and already kept alive by the caller;
+            # scan them in reverse without allocating a work list.
+            values = value
+            end = len(values)
+            pending = None
+        elif isinstance(value, (list, tuple)):
+            pending = list(value)
+            value = None
+        elif isinstance(value, dict):
+            pending = list(value.values())
+            value = None
+        else:
+            return False
+    else:
+        pending = None
+
+    if pending is None:
+        # Match the stack's reverse pop order without allocating a work list
+        # for flat operands. On the first nested container, hand the remaining
+        # unvisited prefix over to a single shared work stack.
+        while end:
+            end -= 1
+            value = values[end]
+            if isinstance(value, Var):
+                if value.requires_grad:
+                    return True
+            elif value is None:
+                continue
+            elif isinstance(value, (list, tuple)):
+                pending = list(values[:end])
+                pending.extend(value)
+                break
+            elif isinstance(value, dict):
+                pending = list(values[:end])
+                pending.extend(value.values())
+                break
+        else:
+            return False
+        value = None
+
     while pending:
         value = pending.pop()
         if isinstance(value, Var):
