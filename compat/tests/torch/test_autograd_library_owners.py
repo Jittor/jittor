@@ -132,7 +132,10 @@ def test_rebinding_keeps_registry_state_and_all_api_objects():
     from jittor.compat.torch.installers import autograd
 
     ctx = get_install_context(jt)
+    from jittor.compat.torch.fidelity import fidelity_of
+
     dispatcher, function = torch.ops, torch.autograd.Function
+    grad_modes = (torch.no_grad, torch.enable_grad)
     lib = torch.library.Library("owner_rebind", "DEF")
     lib.define("f(Tensor x) -> Tensor")
     op = torch.ops.owner_rebind.f
@@ -143,6 +146,16 @@ def test_rebinding_keeps_registry_state_and_all_api_objects():
     assert torch.ops.owner_rebind.f is op
     assert torch.autograd.Function is function
     assert torch.library.Library is library.Library
+    for name, mode in zip(("no_grad", "enable_grad"), grad_modes):
+        assert getattr(torch.autograd, name) is mode
+        assert fidelity_of("torch.autograd." + name).implementation is mode
+    initial = torch.is_grad_enabled()
+    with torch.autograd.no_grad():
+        assert not torch.is_grad_enabled()
+        with torch.autograd.enable_grad():
+            assert torch.is_grad_enabled()
+        assert not torch.is_grad_enabled()
+    assert torch.is_grad_enabled() == initial
 
 
 def test_installers_create_no_function_class_or_lambda_implementations():
