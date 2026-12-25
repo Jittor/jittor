@@ -52,6 +52,19 @@ class TestAclBatchC1PresetModelsNative(unittest.TestCase):
                 )
                 del idx, norm, val
 
+    def test_float32_activation_with_half_affine(self):
+        data = np.arange(64, dtype=np.float32).reshape(4, 16) / 17
+        centered = data - data.mean(-1, keepdims=True)
+        expected = centered / np.sqrt((centered ** 2).mean(-1, keepdims=True) + 1e-5)
+        with jt.flag_scope(use_cuda=1), jt.no_grad():
+            x = jt.array(data)
+            weight = jt.ones((16,), dtype="float16")
+            bias = jt.zeros((16,), dtype="float16")
+            result = layer_norm_acl(x, (16,), weight, bias, 1e-5)
+            self.assertEqual(str(weight.dtype), "float16")
+            self.assertEqual(str(result.dtype), "float32")
+            np.testing.assert_allclose(result.numpy(), expected, atol=1e-4, rtol=1e-4)
+
     def test_layer_norm_affine_false_partial_and_invalid_shape(self):
         """Regression for #9: elementwise_affine=False, partial affine, and norm_shape validation."""
         rng = np.random.default_rng(302)
