@@ -314,7 +314,9 @@ MIGRATED_CUB_CUMSUM_RANK_USER_BOUNDARIES = {
 
 MIGRATED_CUB_OP_USER_BOUNDARIES = {
     "backends/cuda/kernels/cub/cub_argsort_op.cc": 5,
-    "backends/cuda/kernels/cub/cub_arg_reduce_op.cc": 3,
+    # 4 since 2026-12-24: cub_arg_reduce also guards x->num <= INT_MAX because
+    # its segment offsets are int32 and larger inputs wrap to negative offsets.
+    "backends/cuda/kernels/cub/cub_arg_reduce_op.cc": 4,
 }
 
 MIGRATED_CUDNN_CONV_FORMAT_USER_BOUNDARIES = {
@@ -470,6 +472,13 @@ def test_public_dimension_boundary_migration_is_explicit_and_bounded():
             # USER_INDEX_CHECK / USER_INDEX_CHECKop are the same migration,
             # typed as IndexError (reduce_op.cc and arg_reduce_op.cc out-of-range dim).
             actual = _count_user_check_sites(source)
+        if relative == "src/ops/composite/arg_reduce_op.cc":
+            # Int32 index-range guard is an output-representation boundary, not a
+            # dim-range check. Pin it separately to keep the dimension ledger exact.
+            extent_guard = "USER_CHECK(x->shape[dim] <= INT_MAX)"
+            assert source.count(extent_guard) == 1
+            assert "reduction dimension exceeds int32 index range" in source
+            actual -= 1
         if relative == "src/ops/composite/argsort_op.cc":
             # Stable-sort backend support is not a dimension boundary. Pin
             # that guard separately instead of enlarging the dimension ledger.
