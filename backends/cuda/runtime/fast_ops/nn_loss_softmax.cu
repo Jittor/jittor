@@ -5,6 +5,7 @@
 // ***************************************************************
 // Precompiled CUDA softmax (forward + backward) and multi-dtype loss kernels
 // (smooth_l1, huber, bce, mse, l1, kl_div, bce_with_logits, cross_entropy, nll).
+#include <type_traits>
 #include "common.cuh"
 #include "ops/composite/index_bounds.h"
 
@@ -270,6 +271,170 @@ __global__ void k_softmax_block(
     }
 }
 
+// A pack is always one aligned 128-bit transaction. Keep arithmetic in FP32.
+template <int DTYPE>
+struct SoftmaxPack {
+    using Vec = typename std::conditional<DTYPE == 0, float4, uint4>::type;
+    static constexpr int size = DTYPE == 0 ? 4 : 8;
+    float v[size];
+
+    __device__ __forceinline__ void load(const void* p, int64_t i) {
+        Vec a = static_cast<const Vec*>(p)[i];
+        if constexpr (DTYPE == 0) {
+            v[0] = a.x; v[1] = a.y; v[2] = a.z; v[3] = a.w;
+        } else {
+            unpack_pair_16f<DTYPE == 2>(a.x, v[0], v[1]);
+            unpack_pair_16f<DTYPE == 2>(a.y, v[2], v[3]);
+            unpack_pair_16f<DTYPE == 2>(a.z, v[4], v[5]);
+            unpack_pair_16f<DTYPE == 2>(a.w, v[6], v[7]);
+        }
+    }
+
+    __device__ __forceinline__ void store(void* p, int64_t i) const {
+        if constexpr (DTYPE == 0) {
+            static_cast<float4*>(p)[i] = make_float4(v[0], v[1], v[2], v[3]);
+        } else {
+            static_cast<uint4*>(p)[i] = make_uint4(
+                pack_pair_16f<DTYPE == 2>(v[0], v[1]), pack_pair_16f<DTYPE == 2>(v[2], v[3]),
+                pack_pair_16f<DTYPE == 2>(v[4], v[5]), pack_pair_16f<DTYPE == 2>(v[6], v[7]));
+        }
+    }
+
+    __device__ __forceinline__ float maximum(float m) const {
+        // fmaxf can ignore NaN here: every element also goes into the sum,
+        // where a single NaN poisons the entire row.
+        #pragma unroll
+        for (int k = 0; k < size; ++k) m = ::fmaxf(m, v[k]);
+        return m;
+    }
+
+    template <bool LOG>
+    __device__ __forceinline__ float shift(float m) {
+        float s = 0.f;
+        #pragma unroll
+        for (int k = 0; k < size; ++k) {
+            float d = v[k] - m;
+            float e = ::expf(d);
+            s += e;
+            v[k] = LOG ? d : e;
+        }
+        return s;
+    }
+};
+
+// Each warp reads the same partials. Separate scratch for max and sum
+// permits one barrier per reduction. The caller fences before row reuse.
+template <bool MAX, int WARPS = 8>
+__device__ __forceinline__ float softmax_reduce(float value, float* scratch) {
+    int lane = threadIdx.x & 31;
+    if constexpr (MAX) {
+        #pragma unroll
+        for (int i = 16; i; i >>= 1)
+            value = ::fmaxf(value, __shfl_xor_sync(0xffffffffu, value, i));
+    } else {
+        value = warp_allsum_f32(value);
+    }
+    if (lane == 0) scratch[threadIdx.x >> 5] = value;
+    __syncthreads();
+    value = lane < WARPS ? scratch[lane] : (MAX ? -CUDART_INF_F : 0.f);
+    #pragma unroll
+    for (int i = WARPS / 2; i; i >>= 1) {
+        float other = __shfl_xor_sync(0xffffffffu, value, i);
+        value = MAX ? ::fmaxf(value, other) : value + other;
+    }
+    return __shfl_sync(0xffffffffu, value, 0);
+}
+
+// CACHE > 0 keeps a bounded row resident. CACHE == 0 streams longer
+// rows and computes a local online normalizer per thread.
+template <int DTYPE, bool IS_LOG, int CACHE>
+__global__ __launch_bounds__(256) void k_softmax_vec(
+    const void* __restrict__ x, void* __restrict__ y, int64_t rows, int64_t packs
+) {
+    using Pack = SoftmaxPack<DTYPE>;
+    __shared__ float maxima[8], sums[8];
+    for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
+        const int64_t base = row * packs;
+        Pack cache[CACHE > 0 ? CACHE : 1];
+        float m = -CUDART_INF_F, sum = 0.f;
+        if constexpr (CACHE > 0) {
+            #pragma unroll
+            for (int i = 0; i < CACHE; ++i) {
+                int j = threadIdx.x + 256 * i;
+                if (j < packs) {
+                    cache[i].load(x, base + j);
+                    m = cache[i].maximum(m);
+                }
+            }
+        } else {
+            for (int64_t j = threadIdx.x; j < packs; j += 256) {
+                Pack a;
+                a.load(x, base + j);
+                float next = a.maximum(m);
+                // Leading all-masked packs contribute zero. Use a finite
+                // shift there to avoid -inf - -inf while retaining NaNs.
+                float shift = next == -CUDART_INF_F ? 0.f : next;
+                sum = sum * ::expf(m - shift) + a.template shift<false>(shift);
+                m = next;
+            }
+        }
+        float row_max = softmax_reduce<true>(m, maxima);
+        if constexpr (CACHE > 0) {
+            #pragma unroll
+            for (int i = 0; i < CACHE; ++i) {
+                if (threadIdx.x + 256 * i < packs)
+                    sum += cache[i].template shift<IS_LOG>(row_max);
+            }
+        } else {
+            // An all -inf or +inf row intentionally yields NaN.
+            sum *= ::expf(m - row_max);
+        }
+        sum = softmax_reduce<false>(sum, sums);
+        float scale = IS_LOG ? ::logf(sum) : 1.f / sum;
+        if constexpr (CACHE > 0) {
+            #pragma unroll
+            for (int i = 0; i < CACHE; ++i) {
+                int j = threadIdx.x + 256 * i;
+                if (j < packs) {
+                    #pragma unroll
+                    for (int k = 0; k < Pack::size; ++k) {
+                        float a = cache[i].v[k];
+                        cache[i].v[k] = IS_LOG ? a - scale : a * scale;
+                    }
+                    cache[i].store(y, base + j);
+                }
+            }
+        } else {
+            for (int64_t j = threadIdx.x; j < packs; j += 256) {
+                Pack a;
+                a.load(x, base + j);
+                #pragma unroll
+                for (int k = 0; k < Pack::size; ++k) {
+                    float d = a.v[k] - row_max;
+                    a.v[k] = IS_LOG ? d - scale : ::expf(d) * scale;
+                }
+                a.store(y, base + j);
+            }
+        }
+        __syncthreads();
+    }
+}
+
+template <int DTYPE, bool IS_LOG>
+static void launch_softmax_vec(const void* x, void* y, int64_t rows, int64_t width) {
+    int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
+    int64_t packs = width / SoftmaxPack<DTYPE>::size;
+    auto stream = fast_ops_stream();
+    if (width > 4096)
+        k_softmax_vec<DTYPE, IS_LOG, 0><<<blocks, 256, 0, stream>>>(x, y, rows, packs);
+    else if (packs <= 256)
+        k_softmax_vec<DTYPE, IS_LOG, 1><<<blocks, 256, 0, stream>>>(x, y, rows, packs);
+    else if (packs <= 512)
+        k_softmax_vec<DTYPE, IS_LOG, 2><<<blocks, 256, 0, stream>>>(x, y, rows, packs);
+    else if constexpr (DTYPE == 0)
+        k_softmax_vec<DTYPE, IS_LOG, 4><<<blocks, 256, 0, stream>>>(x, y, rows, packs);
+}
+
 template <int DTYPE>
 static void dispatch_softmax(const void* x, void* y, int64_t rows, int64_t width, int is_log) {
     if constexpr (DTYPE == 0) {
@@ -312,6 +477,11 @@ static void dispatch_softmax(const void* x, void* y, int64_t rows, int64_t width
             }
             return;
         }
+    }
+    if (width % SoftmaxPack<DTYPE>::size == 0 && is_aligned16(x) && is_aligned16(y)) {
+        if (is_log) launch_softmax_vec<DTYPE, true>(x, y, rows, width);
+        else        launch_softmax_vec<DTYPE, false>(x, y, rows, width);
+        return;
     }
     if (width <= 512 && rows >= 8) {
         int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
@@ -439,10 +609,118 @@ __global__ void k_softmax_bwd_block(
     }
 }
 
+// CACHE == 0 uses two streaming passes. Otherwise unroll both loops so
+// each saved output and upstream gradient is loaded exactly once.
+template <int DTYPE, bool IS_LOG, int CACHE, bool WARP = false, int THREADS = 256>
+__global__ __launch_bounds__(THREADS) void k_softmax_bwd_vec(
+    const void* __restrict__ y, const void* __restrict__ dy, void* __restrict__ dx,
+    int64_t rows, int64_t packs
+) {
+    using Pack = SoftmaxPack<DTYPE>;
+    constexpr int step = WARP ? 32 : THREADS;
+    constexpr int per_block = THREADS / step;
+    const int tid = threadIdx.x % step;
+    __shared__ float sums[THREADS / 32];
+    for (int64_t row = int64_t(blockIdx.x) * per_block + threadIdx.x / step;
+         row < rows; row += gridDim.x * per_block) {
+        const int64_t base = row * packs;
+        Pack saved[CACHE ? CACHE : 1], grad[CACHE ? CACHE : 1];
+        float acc = 0.f;
+        auto accumulate = [&](int64_t j, Pack& a, Pack& g) {
+            g.load(dy, base + j);
+            if constexpr (CACHE || !IS_LOG) a.load(y, base + j);
+            #pragma unroll
+            for (int k = 0; k < Pack::size; ++k)
+                acc = IS_LOG ? acc + g.v[k] : ::fmaf(g.v[k], a.v[k], acc);
+        };
+        if constexpr (CACHE) {
+            #pragma unroll
+            for (int i = 0; i < CACHE; ++i) {
+                int j = tid + i * step;
+                if (j < packs) accumulate(j, saved[i], grad[i]);
+            }
+        } else {
+            #pragma unroll 2
+            for (int64_t j = tid; j < packs; j += step)
+                accumulate(j, saved[0], grad[0]);
+        }
+        if constexpr (WARP) acc = warp_allsum_f32(acc);
+        else acc = softmax_reduce<false, THREADS / 32>(acc, sums);
+
+        auto write = [&](int64_t j, Pack& a, Pack& g) {
+            if constexpr (!CACHE) {
+                a.load(y, base + j);
+                g.load(dy, base + j);
+            }
+            #pragma unroll
+            for (int k = 0; k < Pack::size; ++k)
+                g.v[k] = IS_LOG ? g.v[k] - ::expf(a.v[k]) * acc : a.v[k] * (g.v[k] - acc);
+            g.store(dx, base + j);
+        };
+        if constexpr (CACHE) {
+            #pragma unroll
+            for (int i = 0; i < CACHE; ++i) {
+                int j = tid + i * step;
+                if (j < packs) write(j, saved[i], grad[i]);
+            }
+        } else {
+            #pragma unroll 2
+            for (int64_t j = tid; j < packs; j += step)
+                write(j, saved[0], grad[0]);
+        }
+        if constexpr (!WARP) __syncthreads();
+    }
+}
+
+template <int DTYPE, bool IS_LOG>
+static void launch_softmax_bwd_vec(
+    const void* y, const void* dy, void* dx, int64_t rows, int64_t width
+) {
+    int64_t packs = width / SoftmaxPack<DTYPE>::size;
+    auto stream = fast_ops_stream();
+    if constexpr (DTYPE != 0) {
+        if (width <= 1024 && rows >= 8) {
+            int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
+            if (packs <= 32)
+                k_softmax_bwd_vec<DTYPE, IS_LOG, 1, true><<<blocks, 256, 0, stream>>>(y, dy, dx, rows, packs);
+            else if (packs <= 64)
+                k_softmax_bwd_vec<DTYPE, IS_LOG, 2, true><<<blocks, 256, 0, stream>>>(y, dy, dx, rows, packs);
+            else
+                k_softmax_bwd_vec<DTYPE, IS_LOG, 4, true><<<blocks, 256, 0, stream>>>(y, dy, dx, rows, packs);
+            return;
+        }
+    }
+    int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
+    if (width > 4096) {
+        // More lanes shorten the FP32 dot product and keep more of both
+        // inputs in cache between the two passes.
+        constexpr int threads = DTYPE == 0 && !IS_LOG ? 1024 : 256;
+        k_softmax_bwd_vec<DTYPE, IS_LOG, 0, false, threads>
+            <<<blocks, threads, 0, stream>>>(y, dy, dx, rows, packs);
+    } else if (packs <= 256)
+        k_softmax_bwd_vec<DTYPE, IS_LOG, 1><<<blocks, 256, 0, stream>>>(y, dy, dx, rows, packs);
+    else if (packs <= 512)
+        k_softmax_bwd_vec<DTYPE, IS_LOG, 2><<<blocks, 256, 0, stream>>>(y, dy, dx, rows, packs);
+    else if constexpr (DTYPE == 0)
+        k_softmax_bwd_vec<DTYPE, IS_LOG, 4><<<blocks, 256, 0, stream>>>(y, dy, dx, rows, packs);
+}
+
 template <int DTYPE>
 static void dispatch_softmax_bwd(
     const void* y, const void* dy, void* dx, int64_t rows, int64_t width, int is_log
 ) {
+    // On RTX 4090 the scalar dot product wins as the three FP32 buffers
+    // cross L2 capacity (72-96 MiB). Keep that path for this working set.
+    const int64_t elements = rows * width;
+    const bool prefer_scalar = DTYPE == 0 && !is_log && width > 4096
+        && elements > 6 * 1024 * 1024 && elements <= 8 * 1024 * 1024;
+    const bool vector_warp = DTYPE != 0 && width >= 256;
+    if (!prefer_scalar && (vector_warp || width > 1024 || rows < 8)
+            && width % SoftmaxPack<DTYPE>::size == 0 && is_aligned16(y) && is_aligned16(dy) && is_aligned16(dx)) {
+        if (is_log) launch_softmax_bwd_vec<DTYPE, true>(y, dy, dx, rows, width);
+        else        launch_softmax_bwd_vec<DTYPE, false>(y, dy, dx, rows, width);
+        return;
+    }
     if (width <= 1024 && rows >= 8) {
         int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
         if (is_log) k_softmax_bwd_warp<DTYPE, 1><<<blocks, 256, 0, fast_ops_stream()>>>(y, dy, dx, rows, width);
