@@ -46,6 +46,11 @@ def _rotary_embedding_contract(
         return None
     if cache_shape[0] <= 0 or cache_shape[1] != rotary_dim:
         return None
+    q_heads = q_shape[1] // head_size
+    k_heads = k_shape[1] // head_size
+    max_pairs = (head_size + 1) // 2
+    if head_size >= 0x7FFFFFFF or (q_heads + k_heads) * max_pairs > 0x7FFFFFFF - 127:
+        return None
     value_dtypes = {_jittor_dtype_name(value.dtype) for value in (q, k, cos_sin_cache)}
     if len(value_dtypes) != 1 or value_dtypes.pop() not in (
         "float16", "bfloat16", "float32"
@@ -66,93 +71,116 @@ def _rotary_embedding_cuda(
     positions, q, k, cos_sin_cache, *, head_size, rotary_dim, is_neox_style,
 ):
     """Inference-only CUDA RoPE for GQA query/key shapes."""
-    q_shape, k_shape, cache_shape, head_size, rotary_dim = _rotary_embedding_contract(
+    q_shape, k_shape, _, head_size, rotary_dim = _rotary_embedding_contract(
         positions, q, k, cos_sin_cache, head_size=head_size,
         rotary_dim=rotary_dim, is_neox_style=is_neox_style)
 
     cuda_src = cached_source(r"""
-    __global__ static void rotary_embedding(
-            const in0_type* positions, const in1_type* q, const in2_type* k,
-            const in3_type* cache, out0_type* out_q, out1_type* out_k,
-            int64_t q_total, int64_t k_total, jittor::IndexFault* device_fault) {
-        // Keep the real and imaginary products in the same FP32 arithmetic
-        // order as the standalone CUDA rotation, including its final fma.
-        auto rotate = [](float value, float other, float c, float s, bool first) {
-            if (%(float32)d)
-                return first ? fmaf(value, c, -(other * s)) : fmaf(other, s, value * c);
-            return value * c + (first ? -1.0f : 1.0f) * other * s;
+    constexpr int width = %(head_size)d;
+    constexpr int half_dim = %(rotary_dim)d / 2;
+    constexpr int q_heads = %(q_heads)d, k_heads = %(k_heads)d;
+    constexpr int threads = 128;
+    const int64_t tokens = in0->num;
+    const size_t addresses = (size_t)in1_p | (size_t)in2_p | (size_t)in3_p
+                           | (size_t)out0_p | (size_t)out1_p;
+    if (tokens && (q_heads || k_heads)) {
+        auto launch = [&](auto pack) {
+            constexpr int lanes = decltype(pack)::value;
+            constexpr int pairs = (width / lanes + 1) / 2;
+            constexpr int64_t total_work = (int64_t(q_heads) + int64_t(k_heads)) * pairs;
+            constexpr int blocks = (int)((total_work + threads - 1) / threads);
+            dim3 grid(blocks, std::min<int64_t>(tokens, 65535));
+            rotary_embedding<width, half_dim, q_heads, k_heads, lanes><<<grid, threads>>>(
+                in0_p, in1_p, in2_p, in3_p, out0_p, out1_p, tokens, in3->shape[0],
+                jittor::device_index_fault());
         };
-        int64_t index = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-        int64_t stride = (int64_t)blockDim.x * gridDim.x;
-        int64_t total = q_total > k_total ? q_total : k_total;
-        for (; index < total; index += stride) {
-            if (index < q_total) {
-                int dim = (int)(index %% %(head_size)d);
-                int token = (int)(index / %(q_token_stride)d);
-                if (dim >= %(rotary_dim)d) {
-                    out_q[index] = q[index];
-                } else {
-                    int64_t position = jittor::bounded_index(
-                        (int64_t)positions[token], (int64_t)%(cache_rows)d, 0, device_fault);
-                    int half = %(rotary_dim)d / 2;
-                    int other_dim = dim < half ? dim + half : dim - half;
-                    int64_t other_index = index - dim + other_dim;
-                    int frequency_dim = dim < half ? dim : dim - half;
-                    int64_t cache_base = position * (int64_t)%(cache_width)d;
-                    float cos_value = static_cast<float>(
-                        cache[cache_base + frequency_dim]);
-                    float sin_value = static_cast<float>(
-                        cache[cache_base + half + frequency_dim]);
-                    out_q[index] = out0_type(rotate(static_cast<float>(q[index]),
-                        static_cast<float>(q[other_index]), cos_value, sin_value, dim < half));
-                }
-            }
-            if (index < k_total) {
-                int dim = (int)(index %% %(head_size)d);
-                int token = (int)(index / %(k_token_stride)d);
-                if (dim >= %(rotary_dim)d) {
-                    out_k[index] = k[index];
-                } else {
-                    int64_t position = jittor::bounded_index(
-                        (int64_t)positions[token], (int64_t)%(cache_rows)d, 0, device_fault);
-                    int half = %(rotary_dim)d / 2;
-                    int other_dim = dim < half ? dim + half : dim - half;
-                    int64_t other_index = index - dim + other_dim;
-                    int frequency_dim = dim < half ? dim : dim - half;
-                    int64_t cache_base = position * (int64_t)%(cache_width)d;
-                    float cos_value = static_cast<float>(
-                        cache[cache_base + frequency_dim]);
-                    float sin_value = static_cast<float>(
-                        cache[cache_base + half + frequency_dim]);
-                    out_k[index] = out1_type(rotate(static_cast<float>(k[index]),
-                        static_cast<float>(k[other_index]), cos_value, sin_value, dim < half));
-                }
-            }
-        }
+        constexpr int pack_size = width %% 4 == 0 && half_dim %% 4 == 0 ? 4 : 1;
+        if (!(addresses & (pack_size * sizeof(in1_type) - 1)))
+            launch(std::integral_constant<int, pack_size>{});
+        else
+            launch(std::integral_constant<int, 1>{});
     }
-    int64_t q_total = in1->num;
-    int64_t k_total = in2->num;
-    int64_t total = q_total > k_total ? q_total : k_total;
-    int threads = 256;
-    int blocks = (int)((total + threads - 1) / threads);
-    if (blocks > 4096) blocks = 4096;
-    jittor::IndexFault* device_fault = jittor::device_index_fault();
-    if (total) rotary_embedding<<<blocks, threads>>>(
-        in0_p, in1_p, in2_p, in3_p, out0_p, out1_p, q_total, k_total, device_fault);
     CHECK(0 == cudaGetLastError());
     """, {
-        "float32": int(_jittor_dtype_name(q.dtype) == "float32"),
-        "cache_rows": cache_shape[0],
-        "cache_width": cache_shape[1],
         "head_size": head_size,
-        "k_token_stride": k_shape[1],
-        "q_token_stride": q_shape[1],
+        "q_heads": q_shape[1] // head_size,
+        "k_heads": k_shape[1] // head_size,
         "rotary_dim": rotary_dim,
     })
     return _stop_grad_outputs(jt.code(
         [q.shape, k.shape], [q.dtype, k.dtype],
         [positions, q, k, cos_sin_cache],
-        cuda_header="#include <ops/composite/index_bounds.h>\n",
+        cuda_header=r"""
+    #include <ops/composite/index_bounds.h>
+    namespace jittor {
+    template<int Width, int Half, int Q, int K, int Lanes>
+    __global__ static void rotary_embedding(
+            const in0_type* positions, const in1_type* q, const in2_type* k,
+            const in3_type* cache, out0_type* out_q, out1_type* out_k,
+            int64_t tokens, int64_t rows, IndexFault* device_fault) {
+        struct alignas(Lanes * sizeof(in1_type)) Pack { in1_type v[Lanes]; };
+        constexpr int width = Width / Lanes, span = Half / Lanes;
+        constexpr int pairs = (width + 1) / 2;
+        // A tile belongs to one token. Q and K heads share the same grid,
+        // so even GQA needs only one head lookup and one rotation per lane.
+        const int i = blockIdx.x * blockDim.x + threadIdx.x;
+        if (i >= (Q + K) * pairs) return;
+        // Group adjacent heads so whole warps rotate or copy even when
+        // the rotary span is only four packs wide.
+        constexpr int group = (Q + K) % 8 == 0 ? 8 : Q + K;
+        constexpr int tail = pairs > span ? pairs - span : 1;
+        const int local = i % (group * pairs);
+        const int copy = local - group * span;
+        const int head = i / (group * pairs) * group + (copy < 0 ? local / span : copy / tail);
+        const int dim = copy < 0 ? local % span : span + copy % tail;
+        const bool query = head < Q;
+        const Pack* src = reinterpret_cast<const Pack*>(query ? q : k);
+        Pack* dst = reinterpret_cast<Pack*>(query ? out_q : out_k);
+        const Pack* table = reinterpret_cast<const Pack*>(cache);
+        auto store = [](Pack* ptr, Pack value) {
+            // Stream FP32 vector stores to limit L2 eviction of the inputs.
+            #if defined(__CUDA_ARCH__) && !defined(IS_ROCM) && !defined(IS_COREX) && !defined(__HIP_DEVICE_COMPILE__)
+            if (sizeof(Pack) == 16) {
+                __stcs(reinterpret_cast<uint4*>(ptr), *reinterpret_cast<const uint4*>(&value));
+                return;
+            }
+            #endif
+            *ptr = value;
+        };
+        for (int64_t token = blockIdx.y; token < tokens; token += gridDim.y) {
+            const int64_t row = query ? token * Q + head : token * K + head - Q;
+            const int64_t base = row * width + dim;
+            if (copy >= 0) {
+                // Split the untouched tail across the remaining pairs. An odd
+                // head width leaves one unpaired element in the first slice.
+                store(dst + base + span, src[base + span]);
+                if (dim + pairs < width)
+                    store(dst + base + pairs, src[base + pairs]);
+                continue;
+            }
+            const int64_t pos = bounded_index((int64_t)positions[token], rows, 0, device_fault);
+            const int64_t freq = pos * (2 * span) + dim;
+            Pack x = src[base], y = src[base + span];
+            const Pack c = table[freq], s = table[freq + span];
+            #pragma unroll
+            for (int j = 0; j < Lanes; ++j) {
+                const float lo = float(x.v[j]), hi = float(y.v[j]);
+                const float cs = float(c.v[j]), sn = float(s.v[j]);
+                // FP32 fuses different products in the two halves.
+                if (sizeof(in1_type) == 4) {
+                    x.v[j] = in1_type(fmaf(lo, cs, -(hi * sn)));
+                    y.v[j] = in1_type(fmaf(lo, sn, hi * cs));
+                } else {
+                    x.v[j] = in1_type(lo * cs + (-hi) * sn);
+                    y.v[j] = in1_type(hi * cs + lo * sn);
+                }
+            }
+            store(dst + base, x);
+            store(dst + base + span, y);
+        }
+    }
+    }
+    """,
         cuda_src=cuda_src,
     ))
 
