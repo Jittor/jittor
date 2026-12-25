@@ -1242,7 +1242,14 @@ def compile_src(src, h, basename):
         tp.tp_free = PyObject_GC_Del;
         """
     src_code = ""
-    if include_name.endswith("var_slices.h"):
+    # Argument conversion owns temporary VarHolder objects, including those
+    # inside VarSlices. Their unique_ptr destructors require the complete
+    # type in this generated translation unit, even when the bound header
+    # only declares a borrowed VarHolder* parameter.
+    owns_var_holder_argument = any(
+        arg[0] in ("VarHolder*", "VarSlices")
+        for df in defs for arg in df["args"])
+    if include_name.endswith("var_slices.h") or owns_var_holder_argument:
         src_code += '#include "core/var_holder.h"\n'
     src_code += f"""
     #include "utils/seh.h"
