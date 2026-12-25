@@ -20,6 +20,7 @@
 #include "runtime/device.h"
 #include "runtime/backend.h"
 #include "runtime/backend_streams.h"
+#include "runtime/tensor_placement.h"
 #include "runtime/async_exec.h"
 #include "runtime/graph_capture.h"
 #include "core/graph.h"
@@ -4586,6 +4587,35 @@ bool has_pending_graph() {
         || !fetcher.empty() || !fetcher_to_free.empty();
 }
 
+#ifdef HAS_ACCELERATOR
+static inline void retire_sfrl_stream_blocks_for_synced_mask(
+        uint64 synced_mask, uint64 max_epoch) {
+    if (!synced_mask) return;
+    uint64 mask = synced_mask;
+    for (int d = 0; mask; ++d, mask >>= 1) {
+        if (!(mask & 1ull)) continue;
+        // `sfrl_release_stream_blocks(..., kStreamAny, max_epoch)` publishes
+        // `sfrl_note_device_synced(d, max_epoch)` unconditionally and returns
+        // after a single atomic acquire load when no tracked stream/event
+        // blocks exist on any allocator.
+        sfrl_release_stream_blocks(d, SFRLAllocator::kStreamAny, max_epoch);
+    }
+}
+
+static inline void acquire_compute_stream_if_needed() {
+    // An async worker may have finished submitting kernels on its own PTDS
+    // while they are still executing on the device. Nonblocking fast sync
+    // paths (including `VarHolder::storage_address()`) must join the worker
+    // stream before returning to the caller thread's stream.
+    if (accelerator_backend_id() != BackendId::Cpu
+            && (runtime_use_cuda()
+                || explicit_tensor_placement_made.load(std::memory_order_relaxed))
+            && !backend_compute_stream_owned_here()) {
+        backend_compute_stream_acquire();
+    }
+}
+#endif
+
 void sync_all(bool device_sync) {
     auto& holder_state = runtime_holder_state();
     // Fast path: no pending holders, no active fetchers, not keeping/capturing.
@@ -4622,17 +4652,13 @@ void sync_all(bool device_sync) {
                         throw;
                     }
                     clear_outstanding_accelerator_devices(sync_mask);
-                    if (sync_mask) {
-                        uint64 m = sync_mask;
-                        for (int d = 0; m; ++d, m >>= 1) {
-                            if (m & 1ull) sfrl_note_device_synced(d, sync_epoch);
-                        }
-                    }
+                    retire_sfrl_stream_blocks_for_synced_mask(sync_mask, sync_epoch);
                     event_queue.flush();
                 }
                 #endif
             } else {
                 #ifdef HAS_ACCELERATOR
+                acquire_compute_stream_if_needed();
                 event_queue.flush();
                 #endif
             }
@@ -4753,14 +4779,13 @@ void sync(const vector<VarHolder*>& vh, bool device_sync, bool weak_sync) {
                             throw;
                         }
                         clear_outstanding_accelerator_devices(sync_mask);
-                        if (sync_mask) {
-                            uint64 m = sync_mask;
-                            for (int d = 0; m; ++d, m >>= 1) {
-                                if (m & 1ull) sfrl_note_device_synced(d, sync_epoch);
-                            }
-                        }
+                        retire_sfrl_stream_blocks_for_synced_mask(sync_mask, sync_epoch);
                         event_queue.flush();
                     }
+                    #endif
+                } else {
+                    #ifdef HAS_ACCELERATOR
+                    acquire_compute_stream_if_needed();
                     #endif
                 }
                 return;

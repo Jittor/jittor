@@ -1923,6 +1923,7 @@ PyObject* try_fast_cuda_step_replay(PyObject* capsule, PyObject* args, PyObject*
                 backend_copy(snapshots[i]->mem_ptr, device, val->mem_ptr, device, val->size, true);
                 snapshots[i]->finish_pending_liveness();
             }
+            ptds_relay.finish();
         }
     }
 

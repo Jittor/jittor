@@ -666,13 +666,17 @@ bool graph_has_dynamic_prefix(int64 graph) {
 bool graph_launch_host_prefix(int64 graph) {
     const int dev = current_device();
     LegacyPerThreadStreamRelayScope ptds_relay(dev);
-    if (!graph_prepare_host_prefix(graph)) return false;
+    if (!graph_prepare_host_prefix(graph)) {
+        ptds_relay.finish();
+        return false;
+    }
     note_graph_launch_begin();
     backend_graph_launch(reinterpret_cast<void*>(graph));
     note_graph_launch_end();
     graph_note_mutated_storage(graph);
     if (dev >= 0 && dev < 64)
         backend_compute_stream_release(1ull << dev);
+    ptds_relay.finish();
     return true;
 }
 
@@ -686,6 +690,7 @@ void graph_launch(int64 graph) {
         if (host_prefix_by_graph.count(graph)) {
             USER_CHECK(graph_launch_host_prefix(graph))
                 << "A host prefix or graph leaf moved; the recording must be released";
+            ptds_relay.finish();
             graph_pool_leave_launch(pool_scope);
             return;
         }
@@ -698,6 +703,7 @@ void graph_launch(int64 graph) {
         graph_note_mutated_storage(graph);
         if (dev >= 0 && dev < 64)
             backend_compute_stream_release(1ull << dev);
+        ptds_relay.finish();
     } catch (...) {
         graph_pool_leave_launch(pool_scope);
         throw;

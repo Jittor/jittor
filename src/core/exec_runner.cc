@@ -2086,6 +2086,11 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
         // keep the operation's attribution, but the view itself has no kernel.
         if (!storage_view && !cast_cse_skip_launch) {
             BackendStream compute_stream{};
+            #ifdef HAS_ACCELERATOR
+            if (is_cuda && PREDICT_BRANCH_NOT_TAKEN(backend_compute_stream_needs_recovery())) {
+                backend_compute_stream_acquire();
+            }
+            #endif
             #ifdef IS_CUDA
             bool need_legacy_ptds_relay = false;
             if (is_cuda && execution_backend == BackendId::Cuda
@@ -2135,6 +2140,9 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
                         plan.cached_plan.get(), rid, seg_wire);
                 }
             }
+            #ifdef IS_CUDA
+            legacy_ptds_scope.finish();
+            #endif
             // An integer `//`, `%` or fmod by zero in a host kernel (see
             // type/floor_divide_compute.h) must surface at that operation.
             if (!is_cuda && PREDICT_BRANCH_NOT_TAKEN(
@@ -2328,6 +2336,13 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
     entry_device_guard.restore();
     LOGvv << "cudaDeviceSynchronize times:" << sync_times << "/" <<queue.size() << "device_sync:" << device_sync;
     #endif
+    // Release remaining batch holds (including last-segment dead intermediates)
+    // before `~SetupFreeBuffer()` and `~ComputeHandoffScope()` so their blocks
+    // are freed prior to `backend_compute_stream_release()` snapshotting its
+    // handoff epoch.
+    if (plan.batch_hold) {
+        plan.batch_hold->clear();
+    }
 }
 
 uint64 pending_outstanding_accelerator_devices() {
@@ -3212,6 +3227,15 @@ bool try_run_single_cuda_op_fast(
     {
     PrimaryCtxVerifiedScope primary_ctx_scope(scope_primary_ctx ? execution_device : -1);
     if (mode == FastMode::StorageView || mode == FastMode::Empty) {
+        // Nonblocking lazy storage-view materialization (e.g. `y = x.reshape(...)`
+        // followed by `y._storage_address` with `eager_storage_views=0`) exposes
+        // the input's device storage on the caller's stream. Acquire any pending
+        // cross-thread producer dependency here while keeping `FastMode::Empty`
+        // allocation-only.
+        if (mode == FastMode::StorageView && !device_sync
+                && !backend_compute_stream_owned_here()) {
+            backend_compute_stream_acquire();
+        }
         Var* out = op->output(0);
         CHECK(out->alloc(allocator)) << "Unable to allocate memory for" << out;
         if (execution_device >= 0 && execution_device < 64)
@@ -3270,6 +3294,9 @@ bool try_run_single_cuda_op_fast(
             } else {
                 jit_entry(op);
             }
+            #ifdef IS_CUDA
+            legacy_ptds_scope.finish();
+            #endif
             finish_unfused(op, fast_outputs_bk);
         } catch (const std::exception& e) {
             for (Var* v : op->outputs())
@@ -3692,6 +3719,9 @@ bool try_eager_dispatch_cuda_other_op(Op* op) {
         record_active_launch(
             backend_stream({execution_backend, execution_device}, BackendStreamKind::Compute));
         kernel.native(op);
+        #ifdef IS_CUDA
+        legacy_ptds_scope.finish();
+        #endif
         finish_unfused(op, eager_outputs_bk);
     } catch (const std::exception& e) {
         for (Var* v : op->outputs())
