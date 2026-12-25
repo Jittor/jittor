@@ -301,6 +301,9 @@ class SetItemACL(jt.Function):
             for s in slices_list
         )
         if mixable:
+            # All-tensor indices broadcast together. Giving each vector its
+            # own axis would write a Cartesian product instead of paired entries.
+            paired = len(slices_list) > 1 and all(isinstance(j, jt.Var) for j in slices_list)
             ndim_idx = len(slices_list)
             axis_indices = []
             ok = True
@@ -310,7 +313,7 @@ class SetItemACL(jt.Function):
                         ok = False
                         break
                     idx = s.int32()
-                    if idx.ndim == 1:
+                    if idx.ndim == 1 and not paired:
                         shape = [1] * ndim_idx
                         shape[dim] = idx.shape[0]
                         idx = idx.reshape(shape)

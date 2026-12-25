@@ -624,6 +624,26 @@ def _integer_axis_assignment_case(case, dtype):
     return original.astype(dtype), index, values.astype(dtype)
 
 
+@pytest.mark.parametrize("dtype", ["int32", "int64"])
+def test_acl_setitem_pairs_equal_length_index_vectors(dtype):
+    if not _test_capability.check_accelerator("acl", backend=jt).enabled:
+        pytest.skip("ACL backend is unavailable")
+    from jittor._runtime.fallback import forbid_backend_fallbacks
+
+    original = np.arange(12, dtype=np.float32).reshape(4, 3)
+    rows = np.arange(4, dtype=dtype)
+    cols = np.array([2, 0, 2, 1], dtype=dtype)
+    scores = np.array([1., 0., 3., 0.], dtype=np.float32)
+    expected = original.copy()
+    expected[rows, cols] = scores
+    with jt.flag_scope(use_cuda=1), jt.no_grad(), forbid_backend_fallbacks():
+        base = jt.array(original)
+        result = jt.setitem(base, (jt.array(rows), jt.array(cols)), jt.array(scores))
+        actual, before = jt.fetch_sync([result, base])
+    np.testing.assert_array_equal(actual, expected)
+    np.testing.assert_array_equal(before, original)
+
+
 @pytest.mark.parametrize("case", ["column", "middle", "leading", "two_integer_axes"])
 @pytest.mark.parametrize("dtype", ["bool", "int8", "int32", "float32"])
 def test_acl_integer_axis_assignment_preserves_inputs(case, dtype):
