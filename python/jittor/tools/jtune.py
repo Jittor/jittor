@@ -7,8 +7,10 @@
 # ***************************************************************
 from ctypes import cdll
 import os
+from pathlib import Path
 import shlex
 import sys
+import tempfile
 
 
 def _shell_join(arguments):
@@ -39,6 +41,49 @@ def run_cmd(command):
         raise RuntimeError("Run cmd failed: " + command)
 
 
+def _publish_lock():
+    """Return the cross-process build lock shared with normal JIT compilation."""
+    from jittor_utils.lock import lock_scope
+    return lock_scope()
+
+
+def _compile(library, command, mode):
+    """Publish a complete tuning result, preserving readers of the previous inode."""
+    product = library.with_suffix(".s") if mode == "cc_to_s" else library
+    build = command if mode == "cc_to_so" else rewrite_compile_command(command, mode)
+    args = shlex.split(build)
+    if args.count("-o") != 1:
+        raise ValueError("Expected one compiler output")
+    index = args.index("-o") + 1
+    if index == len(args) or Path(args[index]).absolute() != product.absolute():
+        raise ValueError("Unexpected compiler output for " + str(product))
+
+    # The original library can be in use by this process, another tuning
+    # worker, or the JIT loader. A linker truncates its output before writing.
+    with tempfile.TemporaryDirectory(dir=product.parent, prefix=".jtune-") as tmp:
+        staged = Path(tmp) / product.name
+        args[index] = str(staged)
+        run_cmd(_shell_join(args))
+        if not staged.is_file() or not staged.stat().st_size:
+            raise RuntimeError("Compiler produced no output for " + str(product))
+        with _publish_lock():
+            if product == library:
+                # Revalidate that the compile command in .key was not replaced by
+                # a concurrent build while compiling, then publish .key and .so
+                # together under the cross-process build lock so normal JIT
+                # compilation cannot interleave a hashed .key with this .so.
+                key_path = Path(str(library) + ".key")
+                if not key_path.is_file():
+                    raise RuntimeError("Key file disappeared before publication: " + str(key_path))
+                current_lines = key_path.read_text(encoding="utf-8").splitlines()
+                if not current_lines or current_lines[0] != command:
+                    raise RuntimeError("Concurrent build changed compile command for " + str(library))
+                key = Path(tmp) / "command.key"
+                key.write_text(command, encoding="utf-8")
+                os.replace(key, key_path)
+            os.replace(staged, product)
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     lib_path = argv[0]
@@ -59,18 +104,8 @@ def main(argv=None):
     with open(lib_path + ".key") as f:
         cpcmd = f.read().splitlines()[0]
 
-    if cmd == "cc_to_so":
-        run_cmd(cpcmd)
-        # Remove hash info and force re-compilation.
-        with open(lib_path + '.key', 'w') as f:
-            f.write(cpcmd)
-    elif cmd == "cc_to_s":
-        run_cmd(rewrite_compile_command(cpcmd, cmd))
-    elif cmd == "s_to_so":
-        run_cmd(rewrite_compile_command(cpcmd, cmd))
-        # Remove hash info and force re-compilation.
-        with open(lib_path + '.key', 'w') as f:
-            f.write(cpcmd)
+    if cmd in ("cc_to_so", "cc_to_s", "s_to_so"):
+        _compile(Path(lib_path), cpcmd, cmd)
     elif cmd == "perf_so":
         perf_cmd = "perf record " + __file__ + " " + lib_path + " run_so && perf annotate"
         run_cmd(perf_cmd)

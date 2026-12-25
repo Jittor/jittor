@@ -18,6 +18,7 @@ from pathlib import Path
 import tarfile
 import tempfile
 import unittest
+from unittest import mock
 
 from jittor_utils import manifest, misc
 
@@ -67,6 +68,162 @@ class TestArchiveExtraction(unittest.TestCase):
                     pass  # refusing outright is also a correct answer
             self.assertFalse(os.path.exists(os.path.join(d, "escaped.txt")),
                              "the archive wrote outside the target directory")
+
+
+    def test_missing_filter_refuses_before_touching_the_target(self):
+        archive = mock.Mock()
+        with tempfile.TemporaryDirectory() as d:
+            target = Path(d) / "data"
+            with mock.patch.object(tarfile, "data_filter", None, create=True):
+                with self.assertRaisesRegex(RuntimeError, "tarfile.data_filter"):
+                    misc.safe_tar_extractall(archive, target)
+            archive.extractall.assert_not_called()
+            self.assertFalse(target.exists())
+
+    def test_internal_type_error_does_not_retry_or_publish_partial_files(self):
+        def interrupted(*, path, members, filter):
+            (Path(path) / "partial").write_bytes(b"partial")
+            raise TypeError("inside extractall")
+
+        archive = mock.Mock(errorlevel=1)
+        archive.extractall.side_effect = interrupted
+        with tempfile.TemporaryDirectory() as d:
+            with mock.patch.object(tarfile, "data_filter", mock.Mock(), create=True) as policy:
+                with self.assertRaisesRegex(TypeError, "inside extractall"):
+                    misc.safe_tar_extractall(archive, d)
+            archive.extractall.assert_called_once()
+            self.assertIs(archive.extractall.call_args[1]["filter"], policy)
+            self.assertEqual(os.listdir(d), [])
+
+    def test_a_failed_member_does_not_publish_previous_members(self):
+        with tempfile.TemporaryDirectory() as d:
+            archive = Path(d) / "sample.tar"
+            with tarfile.open(archive, "w") as tar:
+                tar.addfile(tarfile.TarInfo("first"))
+                tar.addfile(tarfile.TarInfo("../outside"))
+            target = Path(d) / "install"
+            target.mkdir()
+            with tarfile.open(archive) as tar:
+                with self.assertRaises((tarfile.TarError, RuntimeError)):
+                    misc.safe_tar_extractall(tar, target)
+            self.assertEqual(list(target.iterdir()), [])
+            self.assertFalse((Path(d) / "outside").exists())
+
+    def test_normal_archive_preserves_unrelated_cache_entries_and_member_selection(self):
+        with tempfile.TemporaryDirectory() as d:
+            archive = Path(d) / "sample.tar.gz"
+            with tarfile.open(archive, "w:gz") as tar:
+                tar.addfile(tarfile.TarInfo("lib/skipped"))
+                info = tarfile.TarInfo("lib/selected")
+                info.size = 2
+                tar.addfile(info, io.BytesIO(b"ok"))
+            cache = Path(d) / "lib"
+            cache.mkdir()
+            (cache / "keep").write_bytes(b"keep")
+            with tarfile.open(archive) as tar:
+                if hasattr(tarfile, "data_filter"):
+                    misc.safe_tar_extractall(tar, d, [tar.getmember("lib/selected")])
+                    self.assertEqual((cache / "selected").read_bytes(), b"ok")
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "data_filter"):
+                        misc.safe_tar_extractall(tar, d)
+                    self.assertFalse((cache / "selected").exists())
+            self.assertEqual((cache / "keep").read_bytes(), b"keep")
+            self.assertFalse((cache / "skipped").exists())
+
+    @unittest.skipUnless(hasattr(os, "symlink"), "symlinks are unavailable")
+    def test_symlink_target_and_ancestor_are_rejected_before_extraction(self):
+        with tempfile.TemporaryDirectory() as d:
+            base = Path(d)
+            outside = base / "outside"
+            outside.mkdir()
+            link_target = base / "link_target"
+            try:
+                os.symlink(outside, link_target)
+            except OSError as exc:
+                self.skipTest(f"cannot create symlink: {exc}")
+            archive = base / "sample.tar"
+            with tarfile.open(archive, "w") as tar:
+                info = tarfile.TarInfo("payload.txt")
+                info.size = 4
+                tar.addfile(info, io.BytesIO(b"data"))
+
+            for dest in (link_target, link_target / "nested"):
+                with self.subTest(dest=dest), tarfile.open(archive) as tar:
+                    if hasattr(tarfile, "data_filter"):
+                        with self.assertRaisesRegex(tarfile.ExtractError, "symlink"):
+                            misc.safe_tar_extractall(tar, dest)
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "data_filter"):
+                            misc.safe_tar_extractall(tar, dest)
+            self.assertEqual(list(outside.iterdir()), [])
+
+    def test_exclusive_new_target_publishes_atomically_or_leaves_absent(self):
+        with tempfile.TemporaryDirectory() as d:
+            base = Path(d)
+            good = base / "good.tar"
+            with tarfile.open(good, "w") as tar:
+                info = tarfile.TarInfo("sub/file.txt")
+                info.size = 2
+                tar.addfile(info, io.BytesIO(b"ok"))
+            target = base / "fresh_dir"
+            with tarfile.open(good) as tar:
+                if hasattr(tarfile, "data_filter"):
+                    misc.safe_tar_extractall(tar, target)
+                    self.assertEqual((target / "sub" / "file.txt").read_bytes(), b"ok")
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "data_filter"):
+                        misc.safe_tar_extractall(tar, target)
+                    self.assertFalse(target.exists())
+
+            bad = base / "bad.tar"
+            with tarfile.open(bad, "w") as tar:
+                tar.addfile(tarfile.TarInfo("first"))
+                tar.addfile(tarfile.TarInfo("../escape"))
+            failed_target = base / "never_created"
+            with tarfile.open(bad) as tar:
+                with self.assertRaises((tarfile.TarError, RuntimeError)):
+                    misc.safe_tar_extractall(tar, failed_target)
+            self.assertFalse(failed_target.exists())
+            self.assertEqual([p.name for p in base.iterdir() if p.name.startswith(".unpack-")], [])
+
+    def test_shared_target_mid_publish_failure_rolls_back_all_changes(self):
+        if not hasattr(tarfile, "data_filter"):
+            self.skipTest("tarfile.data_filter required")
+        with tempfile.TemporaryDirectory() as d:
+            base = Path(d)
+            target = base / "shared"
+            target.mkdir()
+            (target / "a.txt").write_bytes(b"old-a")
+            (target / "c.txt").write_bytes(b"old-c")
+            archive = base / "update.tar"
+            with tarfile.open(archive, "w") as tar:
+                for name, body in (("a.txt", b"new-a"), ("b.txt", b"new-b"), ("c.txt", b"new-c")):
+                    info = tarfile.TarInfo(name)
+                    info.size = len(body)
+                    tar.addfile(info, io.BytesIO(body))
+
+            real_replace = os.replace
+            publish_calls = 0
+
+            def failing_replace(src, dst):
+                nonlocal publish_calls
+                if os.path.dirname(os.path.abspath(dst)) == str(target):
+                    publish_calls += 1
+                    if publish_calls == 3:
+                        raise OSError("simulated mid-publish failure")
+                return real_replace(src, dst)
+
+            with tarfile.open(archive) as tar, mock.patch.object(
+                misc.os, "replace", side_effect=failing_replace
+            ):
+                with self.assertRaisesRegex(OSError, "simulated mid-publish failure"):
+                    misc.safe_tar_extractall(tar, target)
+
+            self.assertEqual((target / "a.txt").read_bytes(), b"old-a")
+            self.assertEqual((target / "c.txt").read_bytes(), b"old-c")
+            self.assertFalse((target / "b.txt").exists())
+            self.assertEqual(sorted(p.name for p in target.iterdir()), ["a.txt", "c.txt"])
 
 
 class TestManifest(unittest.TestCase):

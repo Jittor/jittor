@@ -7,6 +7,7 @@
 import os, sys, shutil, re, subprocess
 import platform
 from .compiler import *
+from .compiler import build_is_allowed
 from jittor_utils import run_cmd, get_version, get_int_version
 from jittor_utils.misc import download_url_to_local, safe_tar_extractall
 from jittor_utils import manifest
@@ -195,7 +196,7 @@ def _mkl_obtainable():
         _mkl_obtainable_answer = (
             bool(build_env("mkl_include_path", environ=os.environ))
             or bool(build_env("mkl_lib_path", environ=os.environ))
-            or not build_is_allowed()
+            or (not build_is_allowed() and build_flag("use_mkl", False, os.environ))
             or _onednn_provider.source_build_available(
                 _mkl_root(), manifest.mkl_asset(), manifest.ONEDNN_VERSION, cc_path))
         if not _mkl_obtainable_answer:
@@ -456,7 +457,7 @@ def setup_cuda_extern():
             msg = (f"CUDA found but {lib_name} could not be loaded: {e}\n"
                    f"{lib_name} ships with the CUDA toolkit; check that "
                    "the toolkit that nvcc belongs to is complete (or install "
-                   "`pip install jittor[cuda12]` / `jittor[cuda13]`).")
+                   "`pip install jittor[cuda12]` / `jittor[cu13]`).")
             raise RuntimeError(msg) from e
 
     # cuDNN accelerates convolutions, RNNs, and fused attention when present.
@@ -1311,9 +1312,9 @@ def setup_hccl(no_mpi=False):
     assert hccl_lib_name is not None, f"libhccl.so not found under {ascend_home}"
     ctypes.CDLL(hccl_lib_name, dlopen_flags)
 
-    # acl backend cc_flags already carry the acl/aclnn includes the hccl ops
-    # need (acl_jittor.h, acl/acl.h); reuse them so the build sees those headers.
-    from jittor import compiler
+    # compile_custom_ops adds Core/ACL cc_flags to the actual compile command.
+    # Keep extra_flags HCCL-specific: its include-tree signature must not walk
+    # the compiler cache and treat generated files as inputs to their own build.
     extra = f" -I\"{hccl_include_path}\" "
     if no_mpi:
         # MPI-free build: env/file rendezvous, hccl_mpi_bootstrap.cc omitted,
@@ -1326,7 +1327,6 @@ def setup_hccl(no_mpi=False):
         extra += f" {mpi_compile_flags} "
         gen_name = "jittor_hccl_core"
         LOG.i("setup_hccl: compiling hccl ops (MPI)...")
-    extra += getattr(compiler, "cc_flags", "")
     hccl = compile_custom_ops(hccl_src_files, backend="accelerator",
         extra_flags=extra,
         return_module=True, dlopen_flags=os.RTLD_GLOBAL | os.RTLD_NOW,

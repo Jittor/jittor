@@ -17,6 +17,84 @@ from jittor_utils import lock as jit_lock
 from _helpers.child_process import PYTHON, child_env, run_python_child, shell_status
 
 
+def test_holder_diagnostics_without_positional_writes(monkeypatch):
+    # Windows locks block in LockFileEx and have no POSIX holder record.
+    with tempfile.TemporaryFile() as f:
+        f.write(b"previous metadata")
+        f.flush()
+        monkeypatch.delattr(os, "pwrite", raising=False)
+        jit_lock._write_holder(f.fileno())
+        f.seek(0)
+        assert f.read() == b"previous metadata"
+
+
+@unittest.skipIf(os.name == "nt", "flock semantics are POSIX only")
+def test_bootstrap_lock_observes_short_gaps_between_builds(monkeypatch):
+    # Model a cold import waiting behind a stream of short builds. Use a
+    # virtual clock so scheduling jitter cannot manufacture a missed gap.
+    import errno
+    from types import SimpleNamespace
+
+    now = 0.0
+    acquired = False
+    flags = jit_lock.fcntl.LOCK_EX | jit_lock.fcntl.LOCK_NB
+
+    def sleep(seconds):
+        nonlocal now
+        assert seconds > 0
+        now += seconds
+
+    def flock(fd, mode):
+        nonlocal acquired
+        assert fd == -1 and mode == flags
+        if now < 1 or not 0.11 <= now % 0.2 < 0.12:
+            raise BlockingIOError(errno.EAGAIN, "busy")
+        acquired = True
+
+    monkeypatch.setattr(jit_lock, "time", SimpleNamespace(monotonic=lambda: now, sleep=sleep))
+    monkeypatch.setattr(jit_lock, "fcntl", SimpleNamespace(
+        LOCK_EX=jit_lock.fcntl.LOCK_EX, LOCK_NB=jit_lock.fcntl.LOCK_NB, flock=flock))
+    monkeypatch.setattr(jit_lock, "lock_timeout", 2.0)
+    monkeypatch.setattr(jit_lock, "lock_report_after", 30.0)
+    jit_lock._acquire(-1, "bootstrap.lock")
+    assert acquired and 1 < now < 2
+
+
+@unittest.skipIf(os.name == "nt", "flock semantics are POSIX only")
+def test_bootstrap_lock_reacts_to_holder_turnover(monkeypatch):
+    # Wait behind a cold build and then a succession of short builds. The
+    # file timestamp changes on acquisition, even if the PID stays the same.
+    import errno
+    from types import SimpleNamespace
+
+    now = 0.0
+    deadline = 21.0
+    flags = jit_lock.fcntl.LOCK_EX | jit_lock.fcntl.LOCK_NB
+
+    def sleep(seconds):
+        nonlocal now
+        assert 0 < seconds <= deadline - now
+        now += seconds
+
+    def stat(fd):
+        assert fd == 123
+        return SimpleNamespace(st_mtime_ns=int(max(0, now - 18) * 5))
+
+    def flock(fd, mode):
+        assert fd == 123 and mode == flags
+        if now < 20 or now % 0.2 >= 0.003:
+            raise BlockingIOError(errno.EAGAIN, "busy")
+
+    monkeypatch.setattr(jit_lock, "time", SimpleNamespace(monotonic=lambda: now, sleep=sleep))
+    monkeypatch.setattr(jit_lock, "os", SimpleNamespace(fstat=stat))
+    monkeypatch.setattr(jit_lock, "fcntl", SimpleNamespace(
+        LOCK_EX=jit_lock.fcntl.LOCK_EX, LOCK_NB=jit_lock.fcntl.LOCK_NB, flock=flock))
+    monkeypatch.setattr(jit_lock, "lock_timeout", deadline)
+    monkeypatch.setattr(jit_lock, "lock_report_after", 30.0)
+    jit_lock._acquire(123, "turnover.lock")
+    assert 20 <= now < deadline
+
+
 class TestDisableLockOptIn(unittest.TestCase):
     def test_disabling_the_lock_warns_in_a_fresh_process(self):
         result = run_python_child(

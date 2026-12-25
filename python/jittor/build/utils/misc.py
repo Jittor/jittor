@@ -9,11 +9,14 @@
 # ***************************************************************
 import os
 import hashlib
+import shutil
+import sys
 import urllib.request
 from tqdm import tqdm
 from jittor_utils import lock, LOG
 import gzip
 import tarfile
+import tempfile
 import zipfile
 # A directory of already-fetched third-party archives to copy from instead of
 # downloading. JITTOR_OFFLINE_PATH names one directly; the `jittor_offline`
@@ -174,20 +177,132 @@ def _is_zip(filename):
     return filename.endswith(".zip")
 
 
-def safe_tar_extractall(tar, path, members=None):
-    """``extractall`` that refuses members writing outside ``path``.
+def _is_macos_system_symlink(path):
+    return (
+        sys.platform == "darwin"
+        and path in ("/var", "/tmp", "/etc")
+        and os.path.islink(path)
+        and os.path.realpath(path) == "/private" + path
+    )
 
-    A tar entry may name ``../../etc/whatever`` or be a symlink pointing out of
-    the tree; ``extractall`` used to follow it. ``filter="data"`` is Python's
-    own answer and became the default in 3.14, so this is also what stops the
-    behaviour from changing under us on that upgrade. Older interpreters do
-    not accept the argument and get the old behaviour, which is what they had
-    anyway.
-    """
-    try:
-        tar.extractall(path=path, members=members, filter="data")
-    except TypeError:
-        tar.extractall(path=path, members=members)
+
+def _check_no_symlink_chain(path):
+    """Reject a symlink at ``path`` or any existing ancestor component."""
+    current = os.path.abspath(path)
+    while True:
+        if os.path.islink(current) and not _is_macos_system_symlink(current):
+            raise tarfile.ExtractError(f"Refusing to extract through a symlink: {current}")
+        parent = os.path.dirname(current)
+        if parent == current:
+            break
+        current = parent
+
+
+def _verify_no_symlink_under(root, dest):
+    """Reject any symlink component introduced under ``root`` up to ``dest``."""
+    relative = os.path.relpath(dest, root)
+    if relative == os.pardir or relative.startswith(os.pardir + os.path.sep):
+        raise tarfile.ExtractError(f"Archive destination escapes target: {dest}")
+    current = root
+    for part in relative.split(os.path.sep):
+        if not part or part == os.curdir:
+            continue
+        current = os.path.join(current, part)
+        if os.path.islink(current):
+            raise tarfile.ExtractError(f"Refusing to merge through a link: {current}")
+
+
+def _archive_moves(staged, target):
+    """Plan the merge without traversing links left in an existing cache."""
+    with os.scandir(staged) as entries:
+        for entry in entries:
+            dest = os.path.join(target, entry.name)
+            if os.path.islink(dest):
+                raise tarfile.ExtractError(f"Refusing to merge through a link: {dest}")
+            if not os.path.lexists(dest):
+                yield entry.path, dest
+            elif entry.is_dir(follow_symlinks=False) and os.path.isdir(dest):
+                yield from _archive_moves(entry.path, dest)
+            elif entry.is_file(follow_symlinks=False) and os.path.isfile(dest):
+                yield entry.path, dest
+            else:
+                raise tarfile.ExtractError(f"Incompatible archive destination: {dest}")
+
+
+def _merge_staged_transactionally(staged, target):
+    """Publish staged entries into an existing directory, rolling back on any failure."""
+    moves = list(_archive_moves(staged, target))
+    with tempfile.TemporaryDirectory(prefix=".backup-", dir=target) as backup:
+        applied = []
+        try:
+            for idx, (source, dest) in enumerate(moves):
+                _verify_no_symlink_under(target, dest)
+                backup_path = None
+                if os.path.lexists(dest):
+                    if os.path.islink(dest):
+                        raise tarfile.ExtractError(f"Refusing to merge through a link: {dest}")
+                    if os.path.isdir(dest) != os.path.isdir(source):
+                        raise tarfile.ExtractError(f"Incompatible archive destination: {dest}")
+                    backup_path = os.path.join(backup, f"item_{idx}")
+                    os.replace(dest, backup_path)
+                applied.append((dest, backup_path))
+                os.replace(source, dest)
+        except Exception:
+            for dest, backup_path in reversed(applied):
+                try:
+                    if os.path.lexists(dest):
+                        if os.path.isdir(dest) and not os.path.islink(dest):
+                            shutil.rmtree(dest)
+                        else:
+                            os.unlink(dest)
+                    if backup_path is not None and os.path.lexists(backup_path):
+                        os.replace(backup_path, dest)
+                except OSError:
+                    pass
+            raise
+
+
+def safe_tar_extractall(tar, path, members=None):
+    """Extract downloaded data privately, then publish only a complete extraction."""
+    # Security fixes are backported independently of the Python minor version.
+    # Never retry a failed filter or a TypeError with unrestricted extraction.
+    data_filter = getattr(tarfile, "data_filter", None)
+    if not callable(data_filter):
+        raise RuntimeError(
+            "Safe tar extraction requires tarfile.data_filter. "
+            "Update Python to a maintenance release with extraction filters.")
+    if tar.errorlevel == 0:
+        raise tarfile.ExtractError("Archive extraction requires fatal filter errors")
+
+    target = os.path.abspath(path)
+    _check_no_symlink_chain(target)
+    if os.path.lexists(target) and not os.path.isdir(target):
+        raise tarfile.ExtractError(f"Archive target is not a directory: {target}")
+
+    if not os.path.lexists(target):
+        parent = os.path.dirname(target)
+        os.makedirs(parent, exist_ok=True)
+        _check_no_symlink_chain(parent)
+        staged = tempfile.mkdtemp(prefix=".unpack-", dir=parent)
+        try:
+            tar.extractall(path=staged, members=members, filter=data_filter)
+            _check_no_symlink_chain(target)
+            if not os.path.lexists(target):
+                os.rename(staged, target)
+                staged = None
+            elif not os.path.isdir(target):
+                raise tarfile.ExtractError(f"Archive target is not a directory: {target}")
+            else:
+                _merge_staged_transactionally(staged, target)
+        finally:
+            if staged is not None and os.path.exists(staged):
+                shutil.rmtree(staged, ignore_errors=True)
+        return
+
+    with tempfile.TemporaryDirectory(prefix=".unpack-", dir=target) as staged:
+        tar.extractall(path=staged, members=members, filter=data_filter)
+        _check_no_symlink_chain(target)
+        _merge_staged_transactionally(staged, target)
 
 
 def extract_archive(from_path, to_path=None, remove_finished=False):

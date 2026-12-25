@@ -25,6 +25,7 @@
 #include <errno.h>
 #include <string.h>
 #include <stdlib.h>
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <thread>
@@ -50,8 +51,12 @@ static HANDLE lock_handle = INVALID_HANDLE_VALUE;
 static int lock_fd = -1;
 #ifndef _WIN32
 static int lock_rebind_required = 0;
+// The outermost acquisition and release are serialized by guard_acquiring
+// and guard_mutex. Nested guards never update these times.
+using LockClock = std::chrono::steady_clock;
+static LockClock::time_point lock_acquired, lock_released;
 #endif
-int _has_lock = 0;
+std::atomic<int> _has_lock{0};
 
 // Fork children need an independent flock open-file description and must not
 // inherit a reentrant build-lock scope from the parent process.
@@ -72,7 +77,7 @@ static void lock_after_fork_parent() {
 static void lock_after_fork_child() {
     guard_depth = 0;
     guard_acquiring = false;
-    _has_lock = 0;
+    _has_lock.store(0, std::memory_order_release);
     lock_rebind_required = 1;
     guard_mutex.unlock();
 }
@@ -164,10 +169,28 @@ void set_lock_fd(int64 fd, bool has_lock) {
     register_lock_atfork_handlers();
     lock_fd = (int)fd;
     lock_rebind_required = 0;
+    lock_acquired = lock_released = LockClock::now();
 #endif
-    _has_lock = has_lock ? 1 : 0;
-    LOGv << "SHARE LOCK fd:" << fd << "has_lock:" << _has_lock
+    _has_lock.store(has_lock ? 1 : 0, std::memory_order_release);
+    LOGv << "SHARE LOCK fd:" << fd << "has_lock:" << _has_lock.load(std::memory_order_acquire)
          << "Pid:" << getpid();
+}
+
+double build_lock_retry_delay(double waited, double timeout) {
+    // Match the Python bootstrap lock. A fixed 500 ms sleep can repeatedly
+    // miss the short handoffs between builds in a shared cache.
+    double delay = (std::min)(0.05, 0.002 + 0.001 * waited);
+    if (timeout > 0)
+        delay = (std::min)(delay, (std::max)(0.0, timeout - waited));
+    return delay;
+}
+
+double build_lock_reentry_delay(double held, double idle) {
+    // Don't let one process immediately reclaim a busy cache after each
+    // build. Leave a window for polling waiters only on rapid re-entry.
+    // Short critical sections (e.g. cache hits) don't incur this delay.
+    if (held < 0.01) return 0.0;
+    return (std::max)(0.0, (std::min)(0.003, held * 0.02) - idle);
 }
 
 void lock() {
@@ -180,7 +203,13 @@ void lock() {
     ASSERT(!lock_rebind_required)
         << "POSIX build lock must be rebound in the fork child before use";
     ASSERT(lock_fd >= 0);
-    auto start = std::chrono::steady_clock::now();
+    auto start = LockClock::now();
+    double pause = build_lock_reentry_delay(
+        std::chrono::duration<double>(lock_released - lock_acquired).count(),
+        std::chrono::duration<double>(start - lock_released).count());
+    // Sleep outside both locks. Never spend the whole timeout on a handoff.
+    if (pause > 0 && (lock_timeout() <= 0 || pause < lock_timeout()))
+        std::this_thread::sleep_for(std::chrono::duration<double>(pause));
     bool reported = false;
     while (1) {
         if (flock(lock_fd, LOCK_EX | LOCK_NB) == 0) break;
@@ -199,12 +228,13 @@ void lock() {
                  << "s waiting for the build lock," << describe_holder()
                  << ". Raise JT_LOCK_TIMEOUT (0 waits forever) if a cold"
                  << "build really takes this long.";
-        std::this_thread::sleep_for(std::chrono::milliseconds(
-            waited < 1 ? 50 : 500));
+        std::this_thread::sleep_for(std::chrono::duration<double>(
+            build_lock_retry_delay(waited, lock_timeout())));
     }
+    lock_acquired = LockClock::now();
     write_holder();
 #endif
-    _has_lock = 1;
+    _has_lock.store(1, std::memory_order_release);
     LOGvv << "LOCK Pid:" << getpid();
 }
 
@@ -217,8 +247,9 @@ void unlock() {
 #else
     ASSERT(lock_fd >= 0);
     ASSERT(flock(lock_fd, LOCK_UN) == 0);
+    lock_released = LockClock::now();
 #endif
-    _has_lock = 0;
+    _has_lock.store(0, std::memory_order_release);
     LOGvv << "UNLOCK Pid:" << getpid();
 }
 
@@ -235,7 +266,7 @@ bool build_lock_enter() {
     }
     // Held by the Python side (import runs inside lock_scope). Not ours to
     // release, so do not count it and do not unlock on the way out.
-    if (_has_lock) return false;
+    if (_has_lock.load(std::memory_order_acquire)) return false;
     // Release guard_mutex while polling flock() so concurrent fork()/popen()
     // calls (whose pthread_atfork prepare handler locks guard_mutex) cannot
     // stall or deadlock behind a cross-process build lock wait.
@@ -266,7 +297,7 @@ void lock_acquire() {
     std::unique_lock<std::mutex> hold(guard_mutex);
     while (guard_acquiring)
         guard_cv.wait(hold);
-    if (_has_lock) return;
+    if (_has_lock.load(std::memory_order_acquire)) return;
     guard_acquiring = true;
     hold.unlock();
     try {
@@ -287,12 +318,12 @@ void lock_release() {
     std::unique_lock<std::mutex> hold(guard_mutex);
     while (guard_acquiring)
         guard_cv.wait(hold);
-    if (!_has_lock || guard_depth > 0) return;
+    if (!_has_lock.load(std::memory_order_acquire) || guard_depth > 0) return;
     unlock();
 }
 
 bool lock_is_held() {
-    return _has_lock != 0;
+    return _has_lock.load(std::memory_order_acquire) != 0;
 }
 
 } // jittor
