@@ -120,6 +120,14 @@ def layer_norm_acl(x, normalized_shape, weight, bias, eps, *, allow_bfloat16=Fal
                 bias = zeros
         else:
             return None
+    # AMP can promote the activation before the affine tensors. The mapped
+    # ACL operator requires a common dtype. Cast operands without changing
+    # the stored parameters or detaching their gradient paths.
+    if _jittor_dtype_name(x.dtype) == "float32":
+        if _jittor_dtype_name(weight.dtype) in ("float16", "bfloat16"):
+            weight = weight.float32()
+        if _jittor_dtype_name(bias.dtype) in ("float16", "bfloat16"):
+            bias = bias.float32()
     if LayerNormACL is _ORIG_LAYER_NORM_ACL and _LAYER_NORM_FAST is not None:
         return _LAYER_NORM_FAST(x, normalized_shape, weight, bias, eps)
     return LayerNormACL(normalized_shape, eps, True)(x, weight, bias)
