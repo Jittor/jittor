@@ -767,10 +767,7 @@ _CUDA_USER_STREAM_SET_CURRENT = getattr(jt.core, "_cuda_user_stream_set_current"
 def _flush_lazy_ops_async():
     if _HAS_PENDING_GRAPH is not None and not _HAS_PENDING_GRAPH():
         return
-    try:
-        jt.sync_all(False)
-    except EXPECTED as exc:
-        swallowed("torch/installers/cuda/api.py _flush_lazy_ops_async", exc)
+    jt.sync_all(False)
 
 
 def _sync_native_active_stream(index, stream):
@@ -990,10 +987,7 @@ class _Event:
                 self._recorded = True
                 return None
         import time as _time_event
-        try:
-            jt.sync_all(True)
-        except EXPECTED as exc:
-            swallowed("torch/installers/cuda/api.py record: jt.sync_all(True)", exc)
+        jt.sync_all(True)
         self._time = _time_event.perf_counter()
         self._device_index = dev_idx
         self._recorded = True
@@ -1007,10 +1001,7 @@ class _Event:
             if callable(sync_fn):
                 sync_fn(int(self._device_index), int(self._handle))
                 return None
-        try:
-            jt.sync_all(True)
-        except EXPECTED as exc:
-            swallowed("torch/installers/cuda/api.py synchronize: jt.sync_all(True)", exc)
+        jt.sync_all(True)
         return None
 
     def query(self):
@@ -1198,15 +1189,18 @@ class _StreamContext:
                     cur_on_prev = by_dev.get(prev_idx)
                     prev_h = int(src_prev.cuda_stream)
                     cur_h = int(cur_on_prev.cuda_stream) if cur_on_prev is not None else 0
-                    if cur_h != prev_h and self._native_target:
-                        if _HAS_PENDING_GRAPH is None or _HAS_PENDING_GRAPH():
+                    restore_native = cur_h != prev_h and self._native_target
+                    try:
+                        if restore_native:
                             _flush_lazy_ops_async()
-                        if _CUDA_USER_STREAM_SET_CURRENT is not None:
+                    finally:
+                        # A failed graph must not leave the context's stream active.
+                        if restore_native and _CUDA_USER_STREAM_SET_CURRENT is not None:
                             _CUDA_USER_STREAM_SET_CURRENT(prev_idx, prev_h)
-                    by_dev[prev_idx] = src_prev
-                    self.src_prev_stream = None
-                    self.previous_index = -1
-                    self.target_index = -1
+                        by_dev[prev_idx] = src_prev
+                        self.src_prev_stream = None
+                        self.previous_index = -1
+                        self.target_index = -1
                     return False
             cur_on_prev = _current_stream(prev_idx) if prev_idx >= 0 else None
             same_native = (
@@ -1216,21 +1210,23 @@ class _StreamContext:
                 and current_device() == prev_idx
                 and int(cur_on_prev.cuda_stream) == int(src_prev.cuda_stream)
             )
-            if not same_native and _has_native_cuda_device(tgt_idx):
-                _flush_lazy_ops_async()
-            if src_prev is not None and prev_idx >= 0:
-                _thread_stream_map()[prev_idx] = src_prev
-                if not same_native:
-                    _sync_native_active_stream(prev_idx, src_prev)
-            if dst_prev is not None and tgt_idx >= 0:
-                _thread_stream_map()[tgt_idx] = dst_prev
-                _sync_native_active_stream(tgt_idx, dst_prev)
-            if prev_idx >= 0 and prev_idx != current_device():
-                set_device(prev_idx)
-            self.src_prev_stream = None
-            self.dst_prev_stream = None
-            self.previous_index = -1
-            self.target_index = -1
+            try:
+                if not same_native and _has_native_cuda_device(tgt_idx):
+                    _flush_lazy_ops_async()
+            finally:
+                if src_prev is not None and prev_idx >= 0:
+                    _thread_stream_map()[prev_idx] = src_prev
+                    if not same_native:
+                        _sync_native_active_stream(prev_idx, src_prev)
+                if dst_prev is not None and tgt_idx >= 0:
+                    _thread_stream_map()[tgt_idx] = dst_prev
+                    _sync_native_active_stream(tgt_idx, dst_prev)
+                if prev_idx >= 0 and prev_idx != current_device():
+                    set_device(prev_idx)
+                self.src_prev_stream = None
+                self.dst_prev_stream = None
+                self.previous_index = -1
+                self.target_index = -1
         return False
 
 
