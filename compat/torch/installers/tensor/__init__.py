@@ -630,8 +630,10 @@ def _array_keep_dtype(data):
     # buffer tensors) -> coerce to a base ndarray (same data, no copy).
     if isinstance(data, _np.ndarray) and type(data) is not _np.ndarray:
         data = _np.asarray(data)
-    if isinstance(data, (_np.ndarray, _np.generic)):
-        dn = data.dtype.name
+    # Only wide types need an explicit dtype. NumPy constructs dtype.name
+    # in Python, even for the common native int64 and float32 arrays.
+    if isinstance(data, (_np.ndarray, _np.generic)) and data.dtype.itemsize >= 8:
+        dn = "int64" if data.dtype == _np.int64 else data.dtype.name
         # jt.array(numpy_int64) silently downcasts to int32, OVERFLOWING values
         # that don't fit in 32 bits (e.g. byte counts ~1e10) BEFORE any later
         # .int64() cast can recover them. Build the wide-dtype Var directly.
@@ -862,12 +864,14 @@ def _infer_meta_data_spec(data, np_mod, default_float_ds, need_dtype=True):
     return _walk(data)
 
 def tensor(data, dtype=None, device=None, requires_grad=False, pin_memory=False, **kw):
+    if kw:
+        raise TypeError(f"tensor() got an unexpected keyword argument '{next(iter(kw))}'")
     g = compatibility_owner(jt)
     Var = g.Var
     meta = _is_meta_device_request(device) or (device is None and in_meta_device_context())
     source_device = "meta" if meta else (data.device if isinstance(data, jt.Var) else device)
     with tensor_frontend(Var, device=source_device, like=data):
-        if (type(data) in (int, float, bool) and not kw
+        if (type(data) in (int, float, bool)
                 and not requires_grad and not meta and not pin_memory):
             if dtype is None:
                 if type(data) is bool:
@@ -902,7 +906,7 @@ def tensor(data, dtype=None, device=None, requires_grad=False, pin_memory=False,
                 v = v.detach()
                 v.requires_grad_(False)
                 return v
-        if type(data) in (list, tuple) and not data and not kw:
+        if type(data) in (list, tuple) and not data:
             # There are no host bytes to convert or migrate. Construct fresh
             # storage metadata directly in the requested frontend/device scope.
             # A fresh input-free native allocation is already a leaf; it has
@@ -912,11 +916,12 @@ def tensor(data, dtype=None, device=None, requires_grad=False, pin_memory=False,
                     "float16", "bfloat16", "float32", "float64", "complex64", "complex128"):
                 raise RuntimeError("Only Tensors of floating point and complex dtype can require gradients")
             v = jt.ops.empty((0,), ds)
-            v.requires_grad_(bool(requires_grad))
-            if requires_grad:
-                _torch_register_leaf(v)
+            if not requires_grad:
+                return v.stop_grad()
+            v.requires_grad_(True)
+            _torch_register_leaf(v)
             return v
-        import numpy as _np
+        _np = _numpy
         ds = _dtype_to_str(dtype)
         numpy_dtypes = {"bool", "uint8", "int8", "int16", "int32", "int64",
                         "uint16", "uint32", "uint64", "float16", "float32", "float64",
@@ -944,7 +949,7 @@ def tensor(data, dtype=None, device=None, requires_grad=False, pin_memory=False,
             if pin_memory:
                 raise RuntimeError("Can't pin tensor constructed from a variable")
             v = jt.Var.copy(data).detach()
-        elif not kw and _cuda_scalar_sequence(data, Var, device):
+        elif _cuda_scalar_sequence(data, Var, device):
             # Concatenate one-element tensors without observing their device
             # values on the host. The final constructor still detaches.
             with jt.no_grad(), tensor_frontend(Var, device=data[0].device, like=data[0]):
@@ -984,6 +989,17 @@ def tensor(data, dtype=None, device=None, requires_grad=False, pin_memory=False,
                 else:
                     ds = default_dtype
                 arr = arr.astype("float32" if ds == "bfloat16" else ds)
+            elif (arr.dtype == _np.int64 and ds in (None, "int64")
+                  and type(data) in (list, tuple) and not element_dtypes
+                  and not meta and not pin_memory and not requires_grad):
+                # Decide *after* NumPy promotion and overflow handling. A sequence
+                # gives us private storage, so ArrayOp can consume it directly
+                # without jt.array's second NumPy copy or a same-dtype cast.
+                with jt.flag_scope(auto_convert_64_to_32=0):
+                    v = jt.ops.array(arr)
+                # This input-free op is already a leaf. tensor_frontend selected
+                # its placement (including the ordinal) at allocation time.
+                return v.stop_grad()
             v = _array_keep_dtype(arr)
         if ds is not None:
             v = v.cast(ds)
@@ -1016,9 +1032,8 @@ def tensor(data, dtype=None, device=None, requires_grad=False, pin_memory=False,
                         "torch/installers/tensor/__init__.py tensor: "
                         "setattr(v, '_jittor_torch_pinned', True)", exc,
                         "is_pinned() will report False for a tensor created with pin_memory=True")
-        if meta and requires_grad:
-            from ...tensor_layout import validate_meta_requires_grad
-            validate_meta_requires_grad(_jittor_dtype_name(v.dtype), True)
+        if requires_grad and not (v.is_floating_point() or v.is_complex()):
+            raise RuntimeError("Only Tensors of floating point and complex dtype can require gradients")
         v.requires_grad_(bool(requires_grad))
         if requires_grad:
             v.requires_grad_(True)
