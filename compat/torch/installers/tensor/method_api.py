@@ -2915,6 +2915,41 @@ def _tile(self, *dims):
     return self.repeat(*dims)
 
 
+def _normalize_native_op_kwargs(op_key, args, kwargs, out_target=None):
+    """Normalize Torch keyword aliases for native delegates without bloating native_api."""
+    kwargs = dict(kwargs)
+    if op_key == "unsqueeze":
+        if "axis" in kwargs:
+            if "dim" in kwargs or len(args) > 1:
+                raise TypeError("unsqueeze received dim more than once")
+            kwargs["dim"] = kwargs.pop("axis")
+        if "input" in kwargs:
+            if args or "x" in kwargs:
+                raise TypeError("unsqueeze received input more than once")
+            args = (kwargs.pop("input"),)
+        return args, kwargs, out_target
+    if op_key in ("pow", "rsqrt", "sqrt"):
+        out_target = kwargs.pop("out", None)
+        if "input" in kwargs:
+            if args or "x" in kwargs:
+                raise TypeError("%s received input more than once" % op_key)
+            args = (kwargs.pop("input"),)
+    if op_key == "pow" and "exponent" in kwargs:
+        if len(args) > 1 or "y" in kwargs:
+            raise TypeError("pow received exponent more than once")
+        if args:
+            args += (kwargs.pop("exponent"),)
+        else:
+            kwargs["y"] = kwargs.pop("exponent")
+    return args, kwargs, out_target
+
+
+def _unsqueeze(self, *args, **kwargs):
+    if "axis" in kwargs:
+        return get_install_context(_owner.jt).target_namespace.unsqueeze(self, *args, **kwargs)
+    return _NativeVar.unsqueeze(self, *args, **kwargs)
+
+
 def _squeeze(self, dim=None):
     if dim == 0 and self.ndim > 1 and _owner.jt.flags.no_grad:
         if self.shape[0] != 1:

@@ -260,21 +260,11 @@ class NativeOperation:
                 if isinstance(implementation, type) and issubclass(implementation, context.native_backend.Function):
                     implementation = implementation()
                 return implementation(*args)
-        if self._operation_key in ("pow", "rsqrt", "sqrt") and kwargs:
-            kwargs = dict(kwargs)
-            out_target = kwargs.pop("out", None)
-            if "input" in kwargs:
-                if args or "x" in kwargs:
-                    raise TypeError("%s received input more than once" % self._operation_key)
-                args = (kwargs.pop("input"),)
-        if self._operation_key == "pow" and "exponent" in kwargs:
-            if len(args) > 1 or "y" in kwargs:
-                raise TypeError("pow received exponent more than once")
-            kwargs = dict(kwargs)
-            if args:
-                args += (kwargs.pop("exponent"),)
-            else:
-                kwargs["y"] = kwargs.pop("exponent")
+        if kwargs and self._operation_key in ("unsqueeze", "pow", "rsqrt", "sqrt"):
+            from .installers.tensor.method_api import _normalize_native_op_kwargs
+            args, kwargs, out_target = _normalize_native_op_kwargs(
+                self._operation_key, args, kwargs, out_target
+            )
         if self._operation_key in ("mul", "multiply"):
             kwargs = dict(kwargs)
             out_target = kwargs.pop("out", None)
