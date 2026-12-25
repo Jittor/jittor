@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstring>
 #include "core/var.h"
+#include "mem/allocator/foreign_allocator.h"
 #include "ops/composite/setitem_op.h"
 #include "ops/composite/getitem_op.h"
 #include "ops/reindex_op.h"
@@ -51,23 +52,151 @@ static void share_root_and_offset(Var* v, Var*& root, size_t& offset) {
     }
 }
 
-// The destination may be the only consumer of a detached Var while other
-// Vars sharing its allocation still have lazy reads. Reusing the input here
-// would overwrite their bytes before copy_into can preserve those readers.
-static bool has_pending_alias_readers(Var* input, Op* writer) {
-    std::unique_lock<std::mutex> lock(share_ring_mutex(), std::defer_lock);
-    if (async_exec_inflight.load(std::memory_order_acquire) != 0)
-        lock.lock();
-    for (Var* alias = input->share_next; alias && alias != input; alias = alias->share_next) {
-        for (Op* reader : alias->outputs()) {
-            if (reader == writer || reader->flag(OpFlags::_no_input_storage)) continue;
-            for (Var* out : reader->outputs()) {
-                if (!out->is_finished() && out->liveness.pending.active()
-                        && !out->flag(VarFlags::_kept))
-                    return true;
+// Adopt `src`'s storage (and storage-version token) onto `dst`, preserving
+// externally observed version identity (e.g. Python `ctx.saved_tensors` tuples
+// and `externally_visible` `.data` flags) and rebasing saved storage-version
+// snapshots for `dst` and any pending downstream `share_src` views.
+// Returns false without modifying `dst` if `dst` already published a distinct
+// storage-version token that cannot safely be transferred onto `src`.
+static bool adopt_storage_and_rebase_versions(
+        Op* op, Var* src, Var* dst, int64 offset = 0,
+        bool allow_transfer_dst_token = false,
+        bool preserve_src_saved_version = false) {
+    auto old_token = dst->peek_storage_version();
+    // If `dst` already experienced a logical in-place mutation before
+    // materialization (nonzero mutation counter), decline storage adoption so
+    // `dst` keeps its published token and saved-version checks preserve the
+    // pre-materialization mismatch.
+    if (old_token && old_token->value.load(std::memory_order_relaxed) != 0)
+        return false;
+    auto src_token = src->peek_storage_version();
+    if (old_token && old_token != src_token) {
+        if (!allow_transfer_dst_token || src_token || src->is_sharing())
+            return false;
+        // `src` is an exclusively owned, unshared buffer whose storage-version
+        // token has never been observed; transfer `dst`'s already-published
+        // zero-version token (preserving its `identity`, `value == 0`, and
+        // `externally_visible` flag) onto `src` so pending views and Python
+        // `ctx.saved_tensors` tuples keep the exact same version token across
+        // storage adoption.
+        src->set_storage_version(old_token);
+        rebase_saved_storage_versions(src);
+    }
+    const uint64 old_version = old_token
+        ? old_token->value.load(std::memory_order_relaxed) : 0;
+    dst->share_with(src, offset);
+    auto live_token = dst->storage_version_token();
+    if (old_token && live_token && old_token != live_token
+            && old_token->externally_visible.load(std::memory_order_relaxed)) {
+        live_token->externally_visible.store(true, std::memory_order_relaxed);
+    }
+    if (preserve_src_saved_version) {
+        if (live_token != old_token)
+            propagate_deferred_view_saved_versions(op, src, dst, old_token);
+        return true;
+    }
+    if (!live_token) return true;
+    const uint64 live_version = live_token->value.load(std::memory_order_relaxed);
+    auto update_op = [&](Op* consumer, int64 var_id) {
+        if (!consumer) return;
+        for (auto& saved : consumer->saved_storage_versions) {
+            if (saved.original_id != var_id) continue;
+            // Only fill entries that had no token yet or still match the
+            // untouched provisional token replaced by `share_with()`.
+            if (!saved.token
+                    || (old_token && saved.token == old_token && saved.version == old_version)) {
+                saved.token = live_token;
+                saved.version = live_version;
+            }
+        }
+    };
+    update_op(dst->input(), dst->id);
+    for (Op* consumer : dst->outputs())
+        update_op(consumer, dst->id);
+    bool has_pending_view = false;
+    for (Op* consumer : dst->outputs()) {
+        for (Var* co : consumer->outputs()) {
+            if (co && co->share_src == dst) {
+                has_pending_view = true;
+                break;
+            }
+        }
+        if (has_pending_view) break;
+    }
+    if (!has_pending_view)
+        return true;
+    unordered_set<Var*> visited;
+    vector<Var*> stack;
+    visited.insert(dst);
+    stack.push_back(dst);
+    while (!stack.empty()) {
+        Var* cur = stack.back();
+        stack.pop_back();
+        if (cur != dst) {
+            update_op(cur->input(), cur->id);
+            for (Op* consumer : cur->outputs())
+                update_op(consumer, cur->id);
+        }
+        for (Op* consumer : cur->outputs()) {
+            for (Var* out : consumer->outputs()) {
+                if (!out || out->share_src != cur) continue;
+                auto out_tok = out->peek_storage_version();
+                // Preserve aliases that own an independent storage-version token
+                // (e.g. deferred `.data`).
+                if (out_tok && (!old_token || out_tok != old_token))
+                    continue;
+                if (out_tok && out_tok != live_token
+                        && out_tok->externally_visible.load(std::memory_order_relaxed)) {
+                    live_token->externally_visible.store(true, std::memory_order_relaxed);
+                }
+                if (out_tok != live_token)
+                    out->set_storage_version(live_token);
+                if (visited.insert(out).second)
+                    stack.push_back(out);
             }
         }
     }
+    return true;
+}
+
+// Any live storage alias in the share ring or external VarStorage pin (such as
+// `.data`, DLPack, FetchOp, or async storage copies) means reusing `input`'s
+// allocation in place would silently mutate an aliased or exported buffer.
+static bool has_shared_or_external_storage(Var* input, Op* writer) {
+    // Externally owned zero-copy allocations (e.g. `from_dlpack(..., copy=False)`)
+    // install `ForeignAllocator` with null `storage` and `share_next` while the
+    // external producer still observes those bytes; never reuse them in place.
+    if (input->is_finished() && input->allocator
+            && dynamic_cast<ForeignAllocator*>(input->allocator))
+        return true;
+    const bool needs_lock =
+        async_exec_inflight.load(std::memory_order_acquire) != 0
+        || atomic_load_acquire_ptr(&input->share_next) != nullptr
+        || atomic_load_acquire_ptr(&input->storage) != nullptr;
+    if (!needs_lock) return false;
+    std::lock_guard<std::mutex> lock(share_ring_mutex());
+    uint32_t expected_refs = 1;
+    if (input->share_next != nullptr) {
+        // Outside step capture, any live alias in the share ring blocks reuse.
+        // For step-capture state (`capture_owners > 0`), kept-graph writeback
+        // aliases are adopted before replay and may be overwritten in place,
+        // provided no non-kept alias, pending non-kept reader, or external
+        // VarStorage pin exists.
+        if (!input->capture_owners) return true;
+        for (Var* alias = input->share_next; alias && alias != input; alias = alias->share_next) {
+            if (!alias->flag(VarFlags::_kept)) return true;
+            for (Op* reader : alias->outputs()) {
+                if (reader == writer || reader->flag(OpFlags::_no_input_storage)) continue;
+                for (Var* out : reader->outputs()) {
+                    if (!out->is_finished() && out->liveness.pending.active()
+                            && !out->flag(VarFlags::_kept))
+                        return true;
+                }
+            }
+            ++expected_refs;
+        }
+    }
+    if (input->storage && input->storage->ref_count() > expected_refs) return true;
     return false;
 }
 
@@ -134,40 +263,76 @@ static void setitem_inplace(SetitemOp* op) {
         if (owners == internal_owners)
             owners = 0;
     }
+    // Finished inputs are not held by `planning_hold`, so any remaining owner
+    // (after subtracting step-capture records) is a live external holder or
+    // VarPtr that must not be mutated by an out-of-place SetitemOp.
+    const int max_owners = input->is_finished() ? 0 : 1;
     if (!(consumers == 1 &&
-        owners<=1 &&
+        owners <= max_owners &&
         (op->op == ns_void || op->op == ns_add || op->op == ns_subtract))) {
         return;
     }
     if (input_op) {
-        // make sure input op will not use input
-        bool known_safe = input_op->type() == OpType::broadcast
-            || input_op->inputs().size() == 0
-            || input_op->is_op(op_ids::setitem())
-            || input_op->is_op(op_ids::getitem());
-        if (!known_safe) {
-            // A single-output non-view producer owning its own contiguous
-            // buffer (e.g. matmul or elementwise gradient accumulation feeding
-            // embedding grad_into / scatter-add) can safely share storage with
-            // this SetitemOp when no other consumer or backward edge reads it.
-            if (input_op->outputs().size() != 1
-                    || input_op->is_storage_view()
-                    || input_op->is_op(get_op_id("clone"))
-                    || input_op->is_op(get_op_id("tape"))
-                    || input->is_sharing()
-                    || input->storage_offset_bytes != 0
-                    || !input->is_contiguous()
-                    || input->flag(VarFlags::_needed_by_backward)
-                    || !input_op->saved_storage_versions.empty())
+        // Never overwrite through a storage view producer (e.g. GetitemOp slice
+        // view or expanded BroadcastToOp).
+        if (input_op->is_storage_view())
+            return;
+        const bool is_setitem_producer = input_op->is_op(op_ids::setitem());
+        if (is_setitem_producer) {
+            // Chained SetitemOps legitimately share storage with an exclusively
+            // owned root (e.g. make_empty -> setitem -> setitem). Validate in
+            // O(1) inductively (earlier SetitemOps in the chain were optimized
+            // above) so arbitrarily long chains (400+ grad_into links) retain
+            // single-buffer reuse without quadratic walks.
+            Var* prev = atomic_load_acquire_ptr(&input->share_src);
+            if (prev) {
+                if (input_op->inputs().size() == 0 || prev != input_op->input(0))
+                    return;
+                if (!atomic_load_acquire_ptr(&prev->share_src)) {
+                    if (prev->grad_hook)
+                        return;
+                    Op* prev_op = prev->input();
+                    if (prev_op && prev_op->is_storage_view())
+                        return;
+                    if (has_shared_or_external_storage(prev, op))
+                        return;
+                } else {
+                    Op* prev_op = prev->input();
+                    if (!prev_op || !prev_op->is_op(op_ids::setitem())
+                            || prev_op->flag(OpFlags::_has_gopt))
+                        return;
+                }
+            }
+        } else {
+            if (input->is_sharing())
                 return;
+            // make sure input op will not use input
+            bool known_safe = input_op->type() == OpType::broadcast
+                || input_op->inputs().size() == 0;
+            if (!known_safe) {
+                // A single-output non-view producer owning its own contiguous
+                // buffer (e.g. matmul or elementwise gradient accumulation feeding
+                // embedding grad_into / scatter-add) can safely share storage with
+                // this SetitemOp when no other consumer or backward edge reads it.
+                if (input_op->outputs().size() != 1
+                        || input_op->is_op(get_op_id("clone"))
+                        || input_op->is_op(get_op_id("tape"))
+                        || input->storage_offset_bytes != 0
+                        || !input->is_contiguous()
+                        || input->flag(VarFlags::_needed_by_backward)
+                        || !input_op->saved_storage_versions.empty())
+                    return;
+            }
         }
     }
     auto output = op->outputs().front();
-    // return if output is all ready shared or input is non-contiguous
-    if (output->allocator || output->is_sharing() || !input->is_contiguous()) return;
-    if (input->is_finished() && has_pending_alias_readers(input, op)) return;
-    output->share_with(input);
-    rebase_saved_storage_versions(output);
+    // return if output is already shared, input is non-contiguous, or input has
+    // a grad_hook (whose replacement gradient may alias `output` and falsely
+    // trigger a saved-storage-version error if `input` and `output` share a token).
+    if (output->allocator || output->is_sharing() || !input->is_contiguous()
+            || input->grad_hook) return;
+    if (has_shared_or_external_storage(input, op)) return;
+    if (!adopt_storage_and_rebase_versions(op, input, output, 0, true, false)) return;
     if (op->has_const_val) return;
     
     auto data = op->input(1);
@@ -191,15 +356,36 @@ static void setitem_inplace(SetitemOp* op) {
     }
 
     VarSlices vs = op->vs;
-    if (!(data->is_finished() == 0 && 
-          (data->outputs().size() == 1 || 
-           (!input_op 
-            || input_op->inputs().size() == 0))))
+    // Direct-to-destination RHS aliasing shares `data` into `dep_input`'s
+    // storage; only allow it for a genuinely disposable, unheld, single-consumer
+    // non-view temporary so later chained writes cannot clobber a caller-retained
+    // RHS or another consumer. `data_op->saved_storage_versions` may be non-empty
+    // under Torch-style autograd (including backward ops such as `cublas_matmul`
+    // feeding axis-0 disjoint slice gradients); because `data` is not
+    // `_needed_by_backward`, redirecting its output storage and rebasing `data`'s
+    // own entry via `rebase_saved_storage_versions(data)` below leaves all of
+    // `data_op`'s saved input-version checks intact.
+    if (!(data->is_finished() == 0 && data->outputs().size() == 1))
         return;
-    if (data->allocator || data->is_sharing())
+    if (data->allocator || data->is_sharing() || data->holder
+            || data->grad_hook
+            || data->peek_storage_version()
+            || data->storage_offset_bytes != 0 || !data->is_contiguous()
+            || data->flag(VarFlags::_kept)
+            || data->flag(VarFlags::_needed_by_backward)
+            || has_shared_or_external_storage(data, op))
         return;
     auto data_op = data->input();
-    if (data_op->flag(OpFlags::_custom_flag))
+    static OpId tape_id = get_op_id("tape");
+    if (!data_op || data_op->flag(OpFlags::_custom_flag)
+            || data_op->is_storage_view()
+            || data_op->is_op(tape_id)
+            || data_op->outputs().size() != 1)
+        return;
+    int data_internal = 1;
+    if (!data_op->is_stop_grad() && data_op->liveness.forward.active())
+        data_internal += 1;
+    if (data->liveness.forward.count() > data_internal)
         return;
 
     // The value is computed straight into the region it is written to, and
@@ -340,8 +526,7 @@ static void getitem_inplace(GetitemOp* op) {
         size = in_shape[0] == 0 ? 0 : ss.start * (in->size / in_shape[0]);
     }
     ASSERT(size>=0 && size<=in->size);
-    ou->share_with(in, size);
-    rebase_saved_storage_versions(ou);
+    if (!adopt_storage_and_rebase_versions(op, in, ou, size, false, true)) return;
     op->ns.set(GetitemOp::_inplace);
     // LOGir << "pass getitem_inplace";
     // LOGir << "inplace getitem" << vs << in->shape << ou->shape;
@@ -416,8 +601,7 @@ static void getitem_contiguous_inplace(GetitemOp* op) {
     }
 
     if (last_non_full < 0) {
-        ou->share_with(in, offset_elems * in->dsize());
-        rebase_saved_storage_versions(ou);
+        if (!adopt_storage_and_rebase_versions(op, in, ou, offset_elems * in->dsize(), false, true)) return;
         op->ns.set(GetitemOp::_inplace);
         return;
     }
@@ -438,15 +622,13 @@ static void getitem_contiguous_inplace(GetitemOp* op) {
 
     int64 offset = offset_elems * in->dsize();
     ASSERT(offset>=0 && offset<=in->size);
-    ou->share_with(in, offset);
-    rebase_saved_storage_versions(ou);
+    if (!adopt_storage_and_rebase_versions(op, in, ou, offset, false, true)) return;
     op->ns.set(GetitemOp::_inplace);
 }
 
 void SetitemOp::graph_optimize() {
     // LOGir << "hello graph_optimize";
     setitem_inplace(this);
-    (void*)setitem_inplace;
 }
 
 static bool all_fusable_consumers(Var* v) {
@@ -466,11 +648,29 @@ static void getitem_to_fusable_reindex(GetitemOp* op) {
     // bounds checks): CPU getitem enforces exact host-side IndexError checks.
     if (op->execution_backend() != BackendId::Cuda)
         return;
+    auto has_control_inputs = [](const Op* node) {
+        for (const auto& e : node->_inputs)
+            if (e.is_control()) return true;
+        return false;
+    };
+    // Never discard autograd boundaries (stop_grad / detach, frozen
+    // requires_grad edge snapshots, saved storage versions for in-place
+    // checks) or explicit control dependencies.
     if (op->storage_view || op->outputs().size() != 1 || op->ns.get(GetitemOp::_inplace)
-            || op->flag(OpFlags::_custom_flag) || is_kept_op(op))
+            || op->flag(OpFlags::_custom_flag) || is_kept_op(op)
+            || op->is_stop_grad()
+            || op->flag(OpFlags::_requires_grad_disabled)
+            || !op->saved_storage_versions.empty()
+            || has_control_inputs(op))
         return;
     Var* in = op->inputs().front();
     Var* out = op->outputs().front();
+    // Rebuilding `ReindexOp(in, idx)` re-snapshots input edge flags; bail out
+    // if `in` now carries a reversible freeze or unrecorded-view bit that `op`
+    // did not observe at construction time.
+    if (in->flag(VarFlags::_requires_grad_disabled)
+            || in->flag(VarFlags::_unrecorded_view))
+        return;
     int nin = (int)in->shape.size();
     if (nin <= 0 || nin > 5 || !in->is_contiguous() || in->shape[0] <= 0 || out->num <= 0)
         return;
@@ -483,6 +683,9 @@ static void getitem_to_fusable_reindex(GetitemOp* op) {
         return;
     if (idx->dtype() != ns_int32 && idx->dtype() != ns_int64)
         return;
+    if (idx->flag(VarFlags::_requires_grad_disabled)
+            || idx->flag(VarFlags::_unrecorded_view))
+        return;
     if (op->first_oid_of_var != 0 || op->var_dim != 1 || (int)out->shape.size() != nin)
         return;
     for (int i = 1; i < nin; ++i) {
@@ -490,9 +693,15 @@ static void getitem_to_fusable_reindex(GetitemOp* op) {
     }
     if (out->is_finished() || out->is_sharing() || out->allocator || out->mem_ptr
             || out->holder || out->flag(VarFlags::_kept) || out->flags.get(NodeFlags::_fetch)
-            || out->_outputs.empty())
+            || out->autograd_alias != nullptr || out->_outputs.empty())
         return;
 
+    const bool out_stopped = out->is_stop_grad();
+    const bool out_req_disabled = out->flag(VarFlags::_requires_grad_disabled) != 0;
+    const bool out_first_order = out->flag(VarFlags::_first_order_only) != 0;
+    const auto op_amp = op->flag(OpFlags::_prefer_32, OpFlags::_amp_nbits);
+    const auto op_backend = op->requested_backend();
+    const auto op_precision = op->float32_precision;
     Var* target_var = nullptr;
     int target_lead = 1;
     SmallVector<Op*, 3> folded_reshapes;
@@ -504,16 +713,37 @@ static void getitem_to_fusable_reindex(GetitemOp* op) {
         static OpId clone_id = get_op_id("clone");
         Var* cur = out;
         for (int hop = 0; hop < 3; ++hop) {
+            // Do not bypass an intermediate var that owns a tensor grad hook,
+            // recorded gradient shape, unrecorded-view bit, or stop-fuse mark.
+            if (cur->grad_hook || cur->recorded_gradient_shape
+                    || cur->flag(VarFlags::_unrecorded_view)
+                    || cur->flag(VarFlags::_stop_fuse))
+                break;
             if (cur->_outputs.size() != 1) break;
             Op* rop = cur->outputs().front();
+            // Do not fold across stopped ops (such as `detach()` which builds
+            // `CloneOp(x, detached=true)` with stop_grad on the Op), disabled
+            // edge snapshots, saved storage versions, or differing AMP/precision.
             if ((!rop->is_op(reshape_id) && !rop->is_op(clone_id)) || rop->outputs().size() != 1
                     || rop->is_finished() || is_kept_op(rop)
-                    || rop->flags.get(NodeFlags::_queued_for_free))
+                    || rop->flags.get(NodeFlags::_queued_for_free)
+                    || rop->is_stop_grad()
+                    || rop->flag(OpFlags::_requires_grad_disabled)
+                    || !rop->saved_storage_versions.empty()
+                    || rop->requested_backend() != op_backend
+                    || rop->float32_precision != op_precision
+                    || rop->flag(OpFlags::_prefer_32, OpFlags::_amp_nbits) != op_amp
+                    || has_control_inputs(rop))
                 break;
             Var* r = rop->outputs().front();
             if (r->is_finished() || r->allocator || r->mem_ptr || r->holder
                     || r->flag(VarFlags::_kept) || r->flags.get(NodeFlags::_fetch)
-                    || r->share_src != cur || r->share_offset != 0 || r->share_next)
+                    || r->share_src != cur || r->share_offset != 0 || r->share_next
+                    || r->is_stop_grad() != out_stopped
+                    || (r->flag(VarFlags::_requires_grad_disabled) != 0) != out_req_disabled
+                    || (r->flag(VarFlags::_first_order_only) != 0) != out_first_order
+                    || r->flag(VarFlags::_unrecorded_view)
+                    || r->autograd_alias != nullptr)
                 break;
             folded_reshapes.push_back(rop);
             cur = r;
@@ -552,6 +782,7 @@ static void getitem_to_fusable_reindex(GetitemOp* op) {
 
     VarPtr rv = make_reindex(in, target_var->shape, move(indexes), 0.0, {}, {idx});
     auto* rop_new = static_cast<ReindexOp*>(rv->input());
+    rop_new->set_flag(OpFlags::_prefer_32, op_amp, OpFlags::_amp_nbits);
     rop_new->wrap_neg = true;
     rop_new->check_bounds = true;
     if (target_var != out) {
@@ -577,9 +808,7 @@ void GetitemOp::graph_optimize() {
     // setitem_grad_opt(this);
     // (void)getitem_inplace;
     getitem_inplace(this);
-    (void*)getitem_inplace;
     getitem_contiguous_inplace(this);
-    (void*)getitem_contiguous_inplace;
     getitem_to_fusable_reindex(this);
 }
 
