@@ -1,4 +1,5 @@
 #include "bindings/pyjt/fast/py_fast_internal.h"
+#include "mem/allocator/foreign_allocator.h"
 #ifdef IS_ACL
 #include "acl_runtime.h"
 #endif
@@ -237,10 +238,14 @@ PyObject* autocast_tensor_binary(PyObject* self, PyObject* other, int code) {
 }
 
 bool try_eval_host_const_scalar(Var* v, double& out, int depth = 0) {
-    if (!v || depth > 6 || v->num != 1)
+    if (!v || depth > 6 || v->num != 1 || v->flag(VarFlags::_execution_failed))
+        return false;
+    if (auto ver = v->peek_storage_version();
+            ver && ver->externally_visible.load(std::memory_order_relaxed))
         return false;
     if (v->is_finished()) {
-        if (!v->mem_ptr || !v->allocator || v->allocator->is_cuda())
+        if (!v->mem_ptr || !v->allocator || v->allocator->is_cuda()
+                || dynamic_cast<const ForeignAllocator*>(v->allocator) != nullptr)
             return false;
         const NanoString dt = v->dtype();
         if (dt == ns_float32) {
@@ -268,7 +273,7 @@ bool try_eval_host_const_scalar(Var* v, double& out, int depth = 0) {
         return false;
     }
     Op* op = v->input();
-    if (!op)
+    if (!op || op_has_control_deps(op))
         return false;
     if (op->is_op(op_ids::array())) {
         auto* aop = static_cast<ArrayOp*>(op);
@@ -386,6 +391,8 @@ PyObject* fast_binary(PyObject* self, PyObject* other, int code) {
         // device-placed 0-D ArrayOp, avoiding JIT_cpu:1 execution, H2D DeviceCopyOp,
         // and enabling ACL ScalarBinaryFold.
         if (!is_mod && is_floating(own) && own == ns_float32
+                && !keep_graph && !graph_capture_active() && !state_capture_active()
+                && async_exec_inflight.load(std::memory_order_acquire) == 0
                 && sv->shape.size() > 0 && ov->shape.size() == 0 && ov->is_stop_grad()
                 && sv->placement.explicit_backend && sv->placement.device.backend != BackendId::Cpu
                 && construction_target_backend(ov) == BackendId::Cpu) {
@@ -970,27 +977,40 @@ PyObject* eager_binary_method(PyObject* self, PyObject* other) {
                         // 4-byte constant eagerly on GPU so accumulator chains run
                         // directly without compiling an N-step fused graph.
                         VarPtr const_buf;
+                        Var* eager_a = a;
+                        Var* eager_b = b;
                         if (a->num == 1 && b->num == 1 && (a->is_finished() != b->is_finished())
                                 && !save_mem && !profiler_enable
                                 && !graph_capture_active() && !state_capture_active()
-                                && async_exec_inflight.load(std::memory_order_acquire) == 0
-                                && a->device_id >= 0 && a->device_id < 64
-                                && a->device_id == current_device()) {
+                                && async_exec_inflight.load(std::memory_order_acquire) == 0) {
+                            Var* ready_v = a->is_finished() ? a : b;
                             Var* pending_v = a->is_finished() ? b : a;
-                            float cval = 0.0f;
-                            if (extract_pending_host_f32(pending_v, cval)) {
-                                FastEagerCudaScope scope(a->device_id, true);
-                                const_buf = alloc_cuda_var(pending_v->shape, ns_float32,
-                                    a->device_id, pending_v->shape.size() == 0);
-                                uint32_t raw_u32 = 0;
-                                std::memcpy(&raw_u32, &cval, sizeof(raw_u32));
-                                cuda_tier0_fill_scalar(const_buf->mem_ptr, 4,
-                                    static_cast<uint64_t>(raw_u32), 1);
-                                if (pending_v == a) a = const_buf.ptr;
-                                else b = const_buf.ptr;
+                            const auto ambient = frontend_placement_request();
+                            if (ready_v->placement.explicit_backend
+                                    && ready_v->placement.device.backend == BackendId::Cuda
+                                    && ready_v->device_id >= 0 && ready_v->device_id < 64
+                                    && ready_v->device_id == current_device()
+                                    && ready_v->placement.device.index == ready_v->device_id
+                                    && (!ambient.explicit_backend || ambient == ready_v->placement)
+                                    && !ready_v->flag(VarFlags::_kept)
+                                    && !ready_v->flag(VarFlags::_execution_failed)
+                                    && ready_v->mem_ptr && ready_v->allocator
+                                    && ready_v->allocator->is_cuda()) {
+                                float cval = 0.0f;
+                                if (extract_pending_host_f32(pending_v, cval)) {
+                                    FastEagerCudaScope scope(ready_v->device_id, true);
+                                    const_buf = alloc_cuda_var(pending_v->shape, ns_float32,
+                                        ready_v->device_id, pending_v->shape.size() == 0);
+                                    uint32_t raw_u32 = 0;
+                                    std::memcpy(&raw_u32, &cval, sizeof(raw_u32));
+                                    cuda_tier0_fill_scalar(const_buf->mem_ptr, 4,
+                                        static_cast<uint64_t>(raw_u32), 1);
+                                    if (pending_v == a) eager_a = const_buf.ptr;
+                                    else eager_b = const_buf.ptr;
+                                }
                             }
                         }
-                        Var* inputs[] = {a, b};
+                        Var* inputs[] = {eager_a, eager_b};
                         if (auto out = try_eager_cuda_code(out_shape, dtype, inputs, 2,
                                 {run_eager_binary, static_cast<int>(eager_op)}, "cuda_eager_binary")) {
                             if (no_outer_placement)
