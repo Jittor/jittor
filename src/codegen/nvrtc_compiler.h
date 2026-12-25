@@ -29,6 +29,10 @@ enum class NvrtcDType : uint8_t {
     I8 = 6,
     U8 = 7,
     BOOL = 8,
+    I16 = 9,
+    U16 = 10,
+    U32 = 11,
+    U64 = 12,
     INVALID = 255,
 };
 
