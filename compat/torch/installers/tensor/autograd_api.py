@@ -353,10 +353,7 @@ def _backward_impl(self, gradient=None, retain_graph=None, create_graph=False, i
     # Qwen3 training step's forward ran twice to capture it. Nor can a
     # capture replay an extension that writes out of band anyway.
     if not _step_capture.active() and not getattr(self, "_is_meta", False):
-        try:
-            self.sync(weak_sync=False)
-        except _owner.EXPECTED as exc:
-            _owner.swallowed("torch/installers/tensor.py _backward: self.sync()", exc)
+        _NativeVar.sync(self, weak_sync=False)
     # Collect EVERY live optimizer (torch allows several at once — 3DGS uses a
     # Gaussian Adam + an exposure Adam; routing to just _current_optimizer
     # left the other's params with .grad=None -> KeyError 'grads' in step()).
