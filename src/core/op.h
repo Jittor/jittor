@@ -214,6 +214,13 @@ void order_after_readers(Op* op, const vector<Var*>& written);
 EXTERN_LIB jit_cache_map<jit_op_entry_t> jit_ops;
 EXTERN_LIB jit_cache_map<string> jit_key_mapper;
 
+// Monotonic count of publications into `jit_key_mapper`. Unlike
+// `jit_key_mapper.size()`, which plateaus once the bounded cache reaches
+// `jit_cache_size`, this generation advances on every publication so
+// `parallel_compile_all_ops` reliably wakes up after a quiet window.
+EXTERN_LIB uint64_t jit_key_mapper_publish_generation();
+EXTERN_LIB void publish_jit_key_mapping(const string& prev_key, const string& new_key);
+
 #ifdef JIT
     #define DECLARE_jit_run void jit_run();
 #else

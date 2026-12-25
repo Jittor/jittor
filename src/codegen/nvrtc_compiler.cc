@@ -2687,7 +2687,7 @@ bool nvrtc_try_compile_and_run(FusedOp* fop, JK& jk) {
     fop->context_owner = ctx;
     fop->context = ctx.get();
     jit_fused_ops.set(jit_key, ctx);
-    jit_key_mapper.set(jit_key, jit_key);
+    publish_jit_key_mapping(jit_key, jit_key);
     Profiler::record_and_run(ctx->entry, fop, jit_key.c_str());
     return true;
 #else

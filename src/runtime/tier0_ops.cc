@@ -1607,7 +1607,7 @@ static void bg_worker_main() {
                     ctx->nvrtc_kernel = std::move(kernel);
                     ctx->entry = &nvrtc_fused_entry;
                     jit_fused_ops.set(job.prev_jit_key, ctx);
-                    jit_key_mapper.set(job.prev_jit_key, job.prev_jit_key);
+                    publish_jit_key_mapping(job.prev_jit_key, job.prev_jit_key);
                     g_bg_promoted.fetch_add(1, std::memory_order_relaxed);
                 }
             } else {
@@ -1619,10 +1619,10 @@ static void bg_worker_main() {
                         ctx->entry = entry;
                         jit_fused_ops.set(job.prev_jit_key, ctx);
                         jit_fused_ops.set(job.new_jit_key, ctx);
-                        jit_key_mapper.set(job.prev_jit_key, job.new_jit_key);
+                        publish_jit_key_mapping(job.prev_jit_key, job.new_jit_key);
                     } else {
                         jit_ops.set(job.prev_jit_key, entry);
-                        jit_key_mapper.set(job.prev_jit_key, job.new_jit_key);
+                        publish_jit_key_mapping(job.prev_jit_key, job.new_jit_key);
                     }
                     g_bg_promoted.fetch_add(1, std::memory_order_relaxed);
                 }
