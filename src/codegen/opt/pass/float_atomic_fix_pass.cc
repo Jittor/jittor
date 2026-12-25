@@ -52,7 +52,7 @@ void FloatAtomicFixPass::run() {
             LOGvvvv << "prev code" << code >> "\nreplace:" << new_code;
             code = new_code;
         });
-        ir->push_back("fix_float("+namep+", "+name+"->num);");
+        ir->push_back("fix_float("+namep+", static_cast<int64_t>("+name+"->num));");
     };
 
     ir->dfs([&](unique_ptr<KernelIR>& i) {

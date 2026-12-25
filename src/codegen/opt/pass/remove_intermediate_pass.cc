@@ -147,10 +147,16 @@ void RemoveIntermediatePass::run() {
             if (op->output(i)!=vi.var) continue;
             string name = pm->oc->get_name_by_op_output(op, i);
             names.insert(name);
-            // A half result must round even when its next consumer reads it
-            // from a register instead of a half-precision allocation.
+            // Half floats and sub-int integer/bool types must preserve their
+            // declared dtype when kept in a register instead of a materialized
+            // buffer: half results must round, and C++ integer promotion widens
+            // operations on bool/int8/uint8/int16/uint16 (e.g. `~uint8(0)` or
+            // `uint8 + uint8`) to `int`, which `auto` would leak downstream.
             auto dtype = vi.var->dtype();
-            if (dtype == ns_float16 || dtype == ns_bfloat16)
+            if (dtype == ns_float16 || dtype == ns_bfloat16 ||
+                dtype == ns_bool ||
+                dtype == ns_int8 || dtype == ns_uint8 ||
+                dtype == ns_int16 || dtype == ns_uint16)
                 stored_types.emplace(name, dtype.to_cstring());
         }
     }
