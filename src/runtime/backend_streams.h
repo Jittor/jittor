@@ -17,6 +17,7 @@ bool backend_side_stream_any_join_pending(BackendStreamKind kind);
 // on the definitions: the compute stream is per-thread and the graph is not.
 EXTERN_LIB void backend_compute_stream_acquire();
 EXTERN_LIB bool backend_compute_stream_owned_here();
+EXTERN_LIB bool backend_compute_stream_needs_recovery();
 EXTERN_LIB bool backend_compute_stream_has_active_user_stream();
 EXTERN_LIB void backend_compute_stream_release(uint64 devices);
 
@@ -156,6 +157,22 @@ EXTERN_LIB void cuda_test_unregister_owned_stream(
     int device, uint64 fake_handle, uint64 gen, bool sync_ok);
 EXTERN_LIB void cuda_test_set_external_stream(int device, uint64 fake_handle);
 
+// Internal test hooks for verifying compute-stream handoff readiness and failure recovery.
+enum class HandoffFaultPoint : int {
+    EventCreate = 0,
+    EventRecord = 1,
+    RecoverySync = 2,
+    StreamWaitEvent = 3,
+    LegacyRelayLeaveRecord = 4,
+    LegacyRelayLeaveWait = 5,
+    EventQuery = 6,
+};
+using HandoffFaultHook = void (*)(HandoffFaultPoint point, int device, uint64 mask);
+EXTERN_LIB void backend_test_set_handoff_fault_hook(HandoffFaultHook hook);
+EXTERN_LIB void backend_test_reset_handoff_state();
+EXTERN_LIB uint64 backend_test_handoff_recovery_devices();
+EXTERN_LIB void backend_test_set_handoff_multi_thread(bool enabled);
+
 struct LegacyPerThreadStreamRelayScope {
     int device = -1;
     bool active = false;
@@ -164,8 +181,19 @@ struct LegacyPerThreadStreamRelayScope {
             active = backend_legacy_ptds_enter(dev);
         }
     }
+    // Explicit throwing completion on normal (non-unwinding) paths so outgoing
+    // PTDS -> user_stream fence failures propagate to the caller/executor error
+    // handler instead of letting subsequent ops in the same batch launch on an
+    // un-synchronized user stream.
+    void finish() {
+        if (PREDICT_BRANCH_NOT_TAKEN(active)) {
+            active = false;
+            backend_legacy_ptds_leave(device);
+        }
+    }
     ~LegacyPerThreadStreamRelayScope() {
         if (PREDICT_BRANCH_NOT_TAKEN(active)) {
+            active = false;
             try {
                 backend_legacy_ptds_leave(device);
             } catch (const std::exception& error) {

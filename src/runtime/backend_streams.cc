@@ -90,13 +90,57 @@ SideStreams& get_resources(int device) {
 // The relay that orders one thread's compute work against the next thread's.
 // Only ever touched from inside the executor, which the entry lock keeps to
 // one thread at a time, so it needs no lock of its own.
-struct ComputeHandoff {
+static constexpr uint8 kHandoffAcquiredCap = 4;
+static constexpr uint8 kHandoffUserCap = 4;
+
+struct UserHandoffSlot {
     BackendEvent event{};
     bool created = false;
     bool recorded = false;
+    uint64 owner_ptds = 0;
+    uint64 stream_token = 0; // owned_stream_tag(gen) or kStreamMulti for external streams
+    // Monotonic per-binding external stream generation (non-zero only for
+    // `kStreamMulti` external streams) so repeated releases within one continuous
+    // external-stream binding reuse the same slot without identifying lifetimes
+    // by raw CUDA handle.
+    uint64 ext_bind_gen = 0;
+    // True when this slot was recorded on the thread's forced PTDS stream inside
+    // `LegacyPerThreadStreamRelayScope` (e.g. graph replay while a user stream is
+    // active). Kept distinct from non-forced user-stream slots while letting
+    // repeated forced-PTDS releases on the same thread reuse one FIFO slot.
+    bool forced_ptds = false;
+    uint64 acquired_tokens[kHandoffAcquiredCap]{};
+    uint8 acquired_n = 0;
+};
+
+struct ComputeHandoff {
+    // Latest pure-PTDS handoff event on this device. Kept separate from
+    // `user_slots` so an intervening user-stream release on another thread
+    // never clobbers an unacquired worker PTDS event or forces same-thread
+    // PTDS <-> user-stream serialization.
+    BackendEvent ptds_event{};
+    bool ptds_created = false;
+    bool ptds_recorded = false;
+    uint64 ptds_owner_tag = 0;
+    uint64 ptds_release_epoch = 0;
+    uint64 ptds_acquired_tokens[kHandoffAcquiredCap]{};
+    uint8 ptds_acquired_n = 0;
+
+    // Bounded per-stream handoff slots for independent user/external-stream
+    // producers on this device (created lazily on user-stream release). Same-thread
+    // releases on the same owned stream reuse their slot in-place; distinct
+    // concurrent user streams keep independent events so a second stream never
+    // overwrites an unresolved producer dependency. Overflow beyond
+    // `kHandoffUserCap` fails closed into `handoff_recovery_devices`.
+    UserHandoffSlot user_slots[kHandoffUserCap]{};
 };
 vector<ComputeHandoff> handoffs;
-std::thread::id handoff_owner;
+// Monotonic per-thread PTDS tag of the most recent releasing thread (never
+// relies on reusable `std::thread::id` values).
+uint64 handoff_owner_ptds = 0;
+// Bitmask of devices released on pure PTDS by `handoff_owner_ptds` while
+// `!handoff_multi_thread`.
+uint64 handoff_owner_pure_ptds_mask = 0;
 bool handoff_owner_known = false;
 bool handoff_cleanup_registered = false;
 // Every device any batch has run on, and whether a second thread has ever
@@ -104,18 +148,24 @@ bool handoff_cleanup_registered = false;
 // recording side is skipped entirely -- a single-threaded process pays nothing
 // at all for this, not even an event record per batch.
 uint64 handoff_devices = 0;
+// Devices whose release failed during event creation/recording and therefore
+// require a verified device synchronization before any stream trusts the relay.
+uint64 handoff_recovery_devices = 0;
 bool handoff_multi_thread = false;
+std::atomic<HandoffFaultHook> g_handoff_test_fault_hook{nullptr};
 
 static constexpr int kMaxUserStreamDevices = 64;
 struct ThreadUserStreams {
     uint64 handles[kMaxUserStreamDevices] = {};
     uint64 gens[kMaxUserStreamDevices] = {};
+    uint64 ext_bind_gens[kMaxUserStreamDevices] = {};
     uint64 active_mask = 0;
     uint64 force_ptds_mask = 0;
 };
 thread_local ThreadUserStreams tl_user_streams;
 
 static std::atomic<uint64> g_next_ptds_thread_id{1};
+static std::atomic<uint64> g_next_ext_bind_gen{1};
 
 struct UserStreamRelay {
     BackendEvent in_event{};
@@ -160,19 +210,66 @@ UserStreamRelay& ensure_user_stream_relay(const BackendOps& ops, int device) {
     return item;
 }
 
+inline uint64 current_compute_stream_token(int device, uint64 cur_ptds) noexcept {
+    if (cuda_user_stream_get_current(device) == 0)
+        return cur_ptds;
+    // While inside `LegacyPerThreadStreamRelayScope`, compute work executes on
+    // forced PTDS rather than directly on the logical user stream; fail closed
+    // so acquire never caches the logical user stream as already ordered before
+    // the outgoing PTDS -> user_stream fence succeeds.
+    if (backend_compute_stream_ptds_forced(device))
+        return SFRLAllocator::kStreamMulti;
+    const uint64 gen = cuda_user_stream_get_current_gen(device);
+    return gen ? SFRLAllocator::owned_stream_tag(gen) : SFRLAllocator::kStreamMulti;
+}
+
+inline bool handoff_token_acquired(
+        const uint64* tokens, uint8 n, uint64 tok) noexcept {
+    // Non-owning external streams (`kStreamMulti`) fail closed and never match
+    // a cached acquisition token.
+    if (tok == 0 || tok == SFRLAllocator::kStreamMulti) return false;
+    for (uint8 i = 0; i < n; ++i) {
+        if (tokens[i] == tok) return true;
+    }
+    return false;
+}
+
+inline void handoff_record_acquired(
+        uint64* tokens, uint8& n, uint64 tok) noexcept {
+    if (tok == 0 || tok == SFRLAllocator::kStreamMulti) return;
+    for (uint8 i = 0; i < n; ++i) {
+        if (tokens[i] == tok) return;
+    }
+    if (n < kHandoffAcquiredCap) {
+        tokens[n++] = tok;
+    }
+}
+
 void cleanup_handoffs() {
     const auto& ops = backend_ops(accelerator_backend_id());
     for (auto& item : handoffs) {
-        if (!item.created) continue;
-        try {
-            ops.event_destroy(item.event);
-        } catch (const std::exception& error) {
-            LOGe << "Compute handoff cleanup failed:" << error.what();
+        if (item.ptds_created) {
+            try {
+                ops.event_destroy(item.ptds_event);
+            } catch (const std::exception& error) {
+                LOGe << "Compute handoff PTDS event cleanup failed:" << error.what();
+            }
+        }
+        for (auto& slot : item.user_slots) {
+            if (!slot.created) continue;
+            try {
+                ops.event_destroy(slot.event);
+            } catch (const std::exception& error) {
+                LOGe << "Compute handoff user event cleanup failed:" << error.what();
+            }
         }
     }
     handoffs.clear();
+    handoff_owner_ptds = 0;
+    handoff_owner_pure_ptds_mask = 0;
     handoff_owner_known = false;
     handoff_devices = 0;
+    handoff_recovery_devices = 0;
     handoff_multi_thread = false;
 }
 
@@ -819,6 +916,8 @@ void cuda_test_set_external_stream(int device, uint64 fake_handle) {
     if (device < 0 || device >= kMaxUserStreamDevices) return;
     tl_user_streams.handles[device] = fake_handle;
     tl_user_streams.gens[device] = 0;
+    tl_user_streams.ext_bind_gens[device] = fake_handle
+        ? g_next_ext_bind_gen.fetch_add(1, std::memory_order_relaxed) : 0;
     if (fake_handle)
         tl_user_streams.active_mask |= (1ull << device);
     else
@@ -916,6 +1015,8 @@ void cuda_user_stream_set_current(int device, uint64 handle) {
     }
     tl_user_streams.handles[device] = handle;
     tl_user_streams.gens[device] = owned_gen;
+    tl_user_streams.ext_bind_gens[device] = (handle && owned_gen == 0)
+        ? g_next_ext_bind_gen.fetch_add(1, std::memory_order_relaxed) : 0;
     if (handle)
         tl_user_streams.active_mask |= (1ull << device);
     else
@@ -976,8 +1077,23 @@ void backend_legacy_ptds_leave(int device) {
     BackendStream user_s = resolve_user_or_default_stream(ops, device, handle);
     BackendStream ptds_s = resolve_user_or_default_stream(ops, device, 0);
     if (user_s.handle != ptds_s.handle) {
-        ops.event_record(relay.out_event, ptds_s);
-        ops.stream_wait_event(user_s, relay.out_event);
+        auto hook = g_handoff_test_fault_hook.load(std::memory_order_acquire);
+        try {
+            if (PREDICT_BRANCH_NOT_TAKEN(hook != nullptr)) {
+                hook(HandoffFaultPoint::LegacyRelayLeaveRecord, device, bit);
+            }
+            ops.event_record(relay.out_event, ptds_s);
+            if (PREDICT_BRANCH_NOT_TAKEN(hook != nullptr)) {
+                hook(HandoffFaultPoint::LegacyRelayLeaveWait, device, bit);
+            }
+            ops.stream_wait_event(user_s, relay.out_event);
+        } catch (...) {
+            // Outgoing PTDS -> user_stream fence failed: mark `device` for
+            // verified device-sync recovery so no subsequent caller trusts
+            // an incomplete relay transition.
+            handoff_recovery_devices |= bit;
+            throw;
+        }
     }
 }
 void cuda_compute_stream_wait_user_stream(int device, uint64 handle) {
@@ -1135,32 +1251,129 @@ void backend_default_stream_wait_side(BackendStreamKind kind, int stream_device,
 // stream holds the whole graph -- which is why this hid behind "big model
 // only" for so long.
 //
-// The entry lock already serialises the executor, so ordering the handoff is
-// a single global relay: whoever issued last records an event on its active
-// compute stream, and the next thread in makes its active compute stream wait
-// for that event before it issues anything. That is the exact dependency
-// rather than a device-wide wait, and while one thread does all the work --
-// the normal case -- the waiting side is skipped after one thread-id check.
+// The entry lock already serialises the executor, so ordering cross-thread
+// handoffs uses per-device event relays indexed by monotonic thread PTDS tags
+// (`current_thread_ptds_tag()`, never reusable `std::thread::id`):
+// - Single-threaded processes (`!handoff_multi_thread`) pay only a single
+//   monotonic tag check and zero event records; the first cross-thread transition
+//   performs one device synchronization to enter multi-thread relay mode.
+// - In multi-thread mode, each device maintains one pure-PTDS event slot and up
+//   to `kHandoffUserCap` (4) independent user/external-stream slots so an
+//   intervening user-stream submission neither clobbers an unacquired worker
+//   PTDS event nor overwrites another independent user stream's event, while
+//   preserving same-thread user-stream concurrency.
+// - Each event caches up to `kHandoffAcquiredCap` (4) destination stream tokens
+//   that have already waited on it; non-owning external streams (`kStreamMulti`)
+//   and cache overflows (>4 distinct readers) fail closed and re-wait.
+// - Event create/record failures or >4 concurrent live user-stream producers on
+//   a device mark that device in `handoff_recovery_devices`, failing closed to a
+//   verified `ops.synchronize(rec_devs)` on the next acquire (which clears all
+//   stale slots on those devices and preserves recovery bits if sync throws).
 void backend_compute_stream_acquire() {
     // The recording already joined the last executing stream before capture.
     // Waiting on an outside event here would make it part of the recording.
     if (graph_capture_active()) return;
     const auto& ops = backend_ops(accelerator_backend_id());
-    if (ops.execution.per_thread_compute_stream
-            && handoff_owner_known && handoff_owner != std::this_thread::get_id()) {
-        if (!handoff_multi_thread) {
+    if (!ops.execution.per_thread_compute_stream) return;
+    const uint64 dst_ptds = current_thread_ptds_tag();
+
+    // First resolve any devices whose previous release failed during event
+    // creation/recording. Preserve `handoff_recovery_devices` if synchronize
+    // itself throws so subsequent callers keep failing closed until sync succeeds.
+    if (PREDICT_BRANCH_NOT_TAKEN(handoff_recovery_devices != 0)) {
+        const uint64 rec_devs = handoff_recovery_devices;
+        const uint64 sync_epoch = sfrl_advance_stream_epoch();
+        auto hook = g_handoff_test_fault_hook.load(std::memory_order_acquire);
+        if (PREDICT_BRANCH_NOT_TAKEN(hook != nullptr)) {
+            hook(HandoffFaultPoint::RecoverySync, -1, rec_devs);
+        }
+        ops.synchronize(rec_devs);
+        handoff_recovery_devices &= ~rec_devs;
+        for (int device = 0; device < 64; ++device) {
+            if (!(rec_devs & (1ull << device))) continue;
+            sfrl_release_stream_blocks(device, SFRLAllocator::kStreamAny, sync_epoch);
+            uint64 prev_ptds = handoff_owner_ptds;
+            if (device < (int)handoffs.size()) {
+                auto& item = handoffs[device];
+                if (item.ptds_owner_tag != 0) prev_ptds = item.ptds_owner_tag;
+                item.ptds_recorded = false;
+                item.ptds_acquired_n = 0;
+                for (auto& slot : item.user_slots) {
+                    slot.recorded = false;
+                    slot.ext_bind_gen = 0;
+                    slot.forced_ptds = false;
+                    slot.acquired_n = 0;
+                }
+            }
+            if (prev_ptds != 0 && prev_ptds != dst_ptds
+                    && cuda_user_stream_get_current(device) == 0) {
+                sfrl_handoff_ptds_stream_blocks(device, prev_ptds, dst_ptds, sync_epoch);
+            }
+        }
+    }
+
+    if (!handoff_multi_thread) {
+        if (handoff_owner_known && handoff_owner_ptds != dst_ptds) {
             // The first time a second thread reaches the executor. Nothing was
             // recorded for it to wait on, because until this moment there was
             // nobody to record for, so this one handoff is paid with a device
             // wait -- once per process, and never again.
-            handoff_multi_thread = true;
+            const uint64 sync_epoch = sfrl_advance_stream_epoch();
             ops.synchronize(handoff_devices);
-        } else {
-            for (int device = 0; device < (int)handoffs.size(); ++device) {
-                auto& item = handoffs[device];
-                if (!item.recorded) continue;
+            handoff_multi_thread = true;
+            for (int device = 0; device < 64; ++device) {
+                if (!(handoff_devices & (1ull << device))) continue;
+                sfrl_release_stream_blocks(device, SFRLAllocator::kStreamAny, sync_epoch);
+                if (handoff_owner_ptds != 0 && handoff_owner_ptds != dst_ptds
+                        && (handoff_owner_pure_ptds_mask & (1ull << device))
+                        && cuda_user_stream_get_current(device) == 0) {
+                    sfrl_handoff_ptds_stream_blocks(device, handoff_owner_ptds, dst_ptds, sync_epoch);
+                }
+            }
+        }
+        return;
+    }
+
+    auto hook = g_handoff_test_fault_hook.load(std::memory_order_acquire);
+    for (int device = 0; device < (int)handoffs.size(); ++device) {
+        auto& item = handoffs[device];
+        bool any_user_recorded = false;
+        for (const auto& slot : item.user_slots) {
+            if (slot.recorded) { any_user_recorded = true; break; }
+        }
+        if (!item.ptds_recorded && !any_user_recorded) continue;
+        const uint64 user_h = cuda_user_stream_get_current(device);
+        const uint64 cur_tok = current_compute_stream_token(device, dst_ptds);
+
+        if (item.ptds_recorded && item.ptds_owner_tag != dst_ptds
+                && !handoff_token_acquired(item.ptds_acquired_tokens, item.ptds_acquired_n, cur_tok)) {
+            if (PREDICT_BRANCH_NOT_TAKEN(hook != nullptr)) {
+                hook(HandoffFaultPoint::StreamWaitEvent, device, 1ull << device);
+            }
+            ops.stream_wait_event(backend_stream({ops.id, device}, BackendStreamKind::Compute),
+                                  item.ptds_event);
+            handoff_record_acquired(item.ptds_acquired_tokens, item.ptds_acquired_n, cur_tok);
+            // When both sides operate on pure PTDS (no active user/external
+            // stream on `device`), `stream_wait_event` establishes strict GPU
+            // ordering `item.ptds_owner_tag(<= ptds_release_epoch) -> dst_ptds`.
+            // Transfer sole-PTDS free blocks so serialized executor threads
+            // share one pool instead of duplicating segments across threads.
+            if (user_h == 0 && item.ptds_owner_tag != 0) {
+                sfrl_handoff_ptds_stream_blocks(device, item.ptds_owner_tag, dst_ptds,
+                                                item.ptds_release_epoch);
+            }
+        }
+
+        if (any_user_recorded) {
+            for (auto& slot : item.user_slots) {
+                if (!slot.recorded || slot.owner_ptds == dst_ptds) continue;
+                if (handoff_token_acquired(slot.acquired_tokens, slot.acquired_n, cur_tok)) continue;
+                if (PREDICT_BRANCH_NOT_TAKEN(hook != nullptr)) {
+                    hook(HandoffFaultPoint::StreamWaitEvent, device, 1ull << device);
+                }
                 ops.stream_wait_event(backend_stream({ops.id, device}, BackendStreamKind::Compute),
-                                      item.event);
+                                      slot.event);
+                handoff_record_acquired(slot.acquired_tokens, slot.acquired_n, cur_tok);
             }
         }
     }
@@ -1169,7 +1382,40 @@ void backend_compute_stream_acquire() {
 bool backend_compute_stream_owned_here() {
     if (!backend_ops(accelerator_backend_id()).execution.per_thread_compute_stream)
         return true;
-    return !handoff_owner_known || handoff_owner == std::this_thread::get_id();
+    if (PREDICT_BRANCH_NOT_TAKEN(handoff_recovery_devices != 0))
+        return false;
+    if (!handoff_owner_known)
+        return true;
+    const uint64 cur_ptds = current_thread_ptds_tag();
+    if (!handoff_multi_thread) {
+        return handoff_owner_ptds == cur_ptds;
+    }
+    for (int device = 0; device < (int)handoffs.size(); ++device) {
+        const auto& item = handoffs[device];
+        bool any_user_recorded = false;
+        for (const auto& slot : item.user_slots) {
+            if (slot.recorded) { any_user_recorded = true; break; }
+        }
+        if (!item.ptds_recorded && !any_user_recorded) continue;
+        const uint64 cur_tok = current_compute_stream_token(device, cur_ptds);
+        if (item.ptds_recorded && item.ptds_owner_tag != cur_ptds
+                && !handoff_token_acquired(item.ptds_acquired_tokens, item.ptds_acquired_n, cur_tok)) {
+            return false;
+        }
+        if (any_user_recorded) {
+            for (const auto& slot : item.user_slots) {
+                if (!slot.recorded || slot.owner_ptds == cur_ptds) continue;
+                if (!handoff_token_acquired(slot.acquired_tokens, slot.acquired_n, cur_tok)) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+bool backend_compute_stream_needs_recovery() {
+    return handoff_recovery_devices != 0;
 }
 
 bool backend_compute_stream_has_active_user_stream() {
@@ -1183,29 +1429,208 @@ void backend_compute_stream_release(uint64 devices) {
     // when the graph launches, keeping the previous relay event usable.
     if (!devices || graph_capture_active()) return;
     const auto& ops = backend_ops(accelerator_backend_id());
-    if (ops.execution.per_thread_compute_stream) {
-        handoff_devices |= devices;
-        handoff_owner = std::this_thread::get_id();
-        handoff_owner_known = true;
-        if (handoff_multi_thread) {
-            for (int device = 0; device < 64; ++device) {
-                if (!(devices & (1ull << device))) continue;
-                if ((int)handoffs.size() <= device) handoffs.resize(device + 1);
-                auto& item = handoffs[device];
-                if (!item.created) {
-                    item.event = backend_event({ops.id, device});
-                    item.created = true;
-                    if (!handoff_cleanup_registered) {
-                        register_cleanup_callback(&cleanup_handoffs);
-                        handoff_cleanup_registered = true;
+    if (!ops.execution.per_thread_compute_stream) return;
+
+    const uint64 cur_ptds = current_thread_ptds_tag();
+    if (!handoff_owner_known || handoff_owner_ptds != cur_ptds) {
+        handoff_owner_pure_ptds_mask = 0;
+    }
+    handoff_devices |= devices;
+    handoff_owner_ptds = cur_ptds;
+    handoff_owner_known = true;
+    if (!handoff_multi_thread) {
+        for (int device = 0; device < 64; ++device) {
+            if (!(devices & (1ull << device))) continue;
+            if (cuda_user_stream_get_current(device) == 0)
+                handoff_owner_pure_ptds_mask |= (1ull << device);
+            else
+                handoff_owner_pure_ptds_mask &= ~(1ull << device);
+        }
+        return;
+    }
+
+    // Mark every released device as needing verified device-sync recovery up
+    // front and clear each bit only after its event is recorded. Any exception
+    // in event creation or recording therefore fails closed instead of leaving
+    // stale events or skipped devices usable.
+    const uint64 prior_recovery = handoff_recovery_devices;
+    handoff_recovery_devices |= devices;
+    // Snapshot the SFRL stream epoch BEFORE recording handoff events so only
+    // blocks freed before `event_record` can transfer on acquire.
+    const uint64 rel_epoch = sfrl_advance_stream_epoch();
+    auto hook = g_handoff_test_fault_hook.load(std::memory_order_acquire);
+    for (int device = 0; device < 64; ++device) {
+        if (!(devices & (1ull << device))) continue;
+        if ((int)handoffs.size() <= device) handoffs.resize(device + 1);
+        auto& item = handoffs[device];
+        const bool pure_ptds = (cuda_user_stream_get_current(device) == 0);
+        if (pure_ptds) {
+            item.ptds_recorded = false;
+            item.ptds_acquired_n = 0;
+            if (!item.ptds_created) {
+                if (PREDICT_BRANCH_NOT_TAKEN(hook != nullptr)) {
+                    hook(HandoffFaultPoint::EventCreate, device, 1ull << device);
+                }
+                item.ptds_event = backend_event({ops.id, device});
+                item.ptds_created = true;
+                if (!handoff_cleanup_registered) {
+                    register_cleanup_callback(&cleanup_handoffs);
+                    handoff_cleanup_registered = true;
+                }
+            }
+            if (PREDICT_BRANCH_NOT_TAKEN(hook != nullptr)) {
+                hook(HandoffFaultPoint::EventRecord, device, 1ull << device);
+            }
+            ops.event_record(item.ptds_event,
+                             backend_stream({ops.id, device}, BackendStreamKind::Compute));
+            item.ptds_owner_tag = cur_ptds;
+            item.ptds_release_epoch = rel_epoch;
+            item.ptds_recorded = true;
+        } else {
+            // Separate producer slot identity from consumer acquisition caching:
+            // inside `LegacyPerThreadStreamRelayScope`, `event_record` targets
+            // this thread's physical PTDS (`cudaStreamPerThread`), so repeated
+            // forced-PTDS releases on the same thread are strictly FIFO and reuse
+            // one dedicated `(cur_ptds, forced_ptds=true)` slot without either
+            // clobbering non-forced user-stream slots or exhausting `user_slots`.
+            // Recording `stream_token = cur_ptds` also prevents `RetiredOk`
+            // owned-stream reclamation from prematurely dropping a forced-PTDS event.
+            const bool forced_ptds = backend_compute_stream_ptds_forced(device);
+            const uint64 stream_tok = forced_ptds
+                ? cur_ptds
+                : current_compute_stream_token(device, cur_ptds);
+            const uint64 cur_ext_gen = (!forced_ptds
+                    && device >= 0 && device < kMaxUserStreamDevices
+                    && stream_tok == SFRLAllocator::kStreamMulti)
+                ? tl_user_streams.ext_bind_gens[device] : 0;
+            UserHandoffSlot* target_slot = nullptr;
+            // 1. Same-thread release on the same physical producer stream
+            //    (forced PTDS, same owned user stream, or same continuous
+            //    external-stream binding generation) supersedes its own slot
+            //    in-place without identifying external lifetimes by raw handle.
+            if (forced_ptds) {
+                for (auto& slot : item.user_slots) {
+                    if (slot.recorded && slot.owner_ptds == cur_ptds && slot.forced_ptds) {
+                        target_slot = &slot;
+                        break;
                     }
                 }
-                ops.event_record(item.event,
-                                 backend_stream({ops.id, device}, BackendStreamKind::Compute));
-                item.recorded = true;
+            } else if (stream_tok != SFRLAllocator::kStreamMulti) {
+                for (auto& slot : item.user_slots) {
+                    if (slot.recorded && !slot.forced_ptds && slot.owner_ptds == cur_ptds
+                            && slot.stream_token == stream_tok) {
+                        target_slot = &slot;
+                        break;
+                    }
+                }
+            } else if (cur_ext_gen != 0) {
+                for (auto& slot : item.user_slots) {
+                    if (slot.recorded && !slot.forced_ptds && slot.owner_ptds == cur_ptds
+                            && slot.stream_token == SFRLAllocator::kStreamMulti
+                            && slot.ext_bind_gen == cur_ext_gen) {
+                        target_slot = &slot;
+                        break;
+                    }
+                }
             }
+            // 2. Otherwise reclaim any cleanly-retired owned-stream slot or
+            //    demonstrably completed producer event (`ops.event_query`)
+            //    before falling back to fail-closed recovery on true overflow.
+            if (!target_slot) {
+                UserHandoffSlot* empty_created = nullptr;
+                UserHandoffSlot* empty_any = nullptr;
+                for (auto& slot : item.user_slots) {
+                    if (slot.recorded) {
+                        bool reclaim = false;
+                        if (!slot.forced_ptds
+                                && slot.stream_token != SFRLAllocator::kStreamMulti
+                                && !SFRLAllocator::is_ptds_tag(slot.stream_token)
+                                && slot.stream_token != SFRLAllocator::kStreamAny) {
+                            const uint64 gen = SFRLAllocator::owned_stream_gen_from_tag(slot.stream_token);
+                            if (cuda_owned_stream_status(gen) == OwnedStreamState::RetiredOk) {
+                                reclaim = true;
+                            }
+                        }
+                        if (!reclaim && slot.created && ops.event_query) {
+                            try {
+                                if (PREDICT_BRANCH_NOT_TAKEN(hook != nullptr)) {
+                                    hook(HandoffFaultPoint::EventQuery, device, 1ull << device);
+                                }
+                                if (ops.event_query(slot.event)) {
+                                    reclaim = true;
+                                }
+                            } catch (...) {
+                                // Fail closed: treat query errors as still in flight.
+                            }
+                        }
+                        if (reclaim) {
+                            slot.recorded = false;
+                            slot.ext_bind_gen = 0;
+                            slot.forced_ptds = false;
+                            slot.acquired_n = 0;
+                        }
+                    }
+                    if (!slot.recorded) {
+                        if (slot.created && !empty_created) empty_created = &slot;
+                        if (!empty_any) empty_any = &slot;
+                    }
+                }
+                target_slot = empty_created ? empty_created : empty_any;
+            }
+            if (!target_slot) {
+                // Overflow (> kHandoffUserCap independent in-flight user/external
+                // stream producers on this device): fail closed by leaving `device`
+                // in `handoff_recovery_devices` so the next acquire runs a verified
+                // device sync instead of overwriting an unresolved producer event.
+                continue;
+            }
+            target_slot->recorded = false;
+            target_slot->ext_bind_gen = 0;
+            target_slot->forced_ptds = false;
+            target_slot->acquired_n = 0;
+            if (!target_slot->created) {
+                if (PREDICT_BRANCH_NOT_TAKEN(hook != nullptr)) {
+                    hook(HandoffFaultPoint::EventCreate, device, 1ull << device);
+                }
+                target_slot->event = backend_event({ops.id, device});
+                target_slot->created = true;
+                if (!handoff_cleanup_registered) {
+                    register_cleanup_callback(&cleanup_handoffs);
+                    handoff_cleanup_registered = true;
+                }
+            }
+            if (PREDICT_BRANCH_NOT_TAKEN(hook != nullptr)) {
+                hook(HandoffFaultPoint::EventRecord, device, 1ull << device);
+            }
+            ops.event_record(target_slot->event,
+                             backend_stream({ops.id, device}, BackendStreamKind::Compute));
+            target_slot->owner_ptds = cur_ptds;
+            target_slot->stream_token = stream_tok;
+            target_slot->ext_bind_gen = cur_ext_gen;
+            target_slot->forced_ptds = forced_ptds;
+            target_slot->recorded = true;
+        }
+        if (!(prior_recovery & (1ull << device))) {
+            handoff_recovery_devices &= ~(1ull << device);
         }
     }
+}
+
+void backend_test_set_handoff_fault_hook(HandoffFaultHook hook) {
+    g_handoff_test_fault_hook.store(hook, std::memory_order_release);
+}
+
+void backend_test_reset_handoff_state() {
+    g_handoff_test_fault_hook.store(nullptr, std::memory_order_release);
+    cleanup_handoffs();
+}
+
+uint64 backend_test_handoff_recovery_devices() {
+    return handoff_recovery_devices;
+}
+
+void backend_test_set_handoff_multi_thread(bool enabled) {
+    handoff_multi_thread = enabled;
 }
 
 void backend_side_stream_defer_join(BackendStreamKind kind, int device) {

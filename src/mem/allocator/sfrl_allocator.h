@@ -382,6 +382,7 @@ struct SFRLAllocator : Allocator {
     void insert_and_coalesce_retired_block_locked(CachingBlock* block);
     void process_pending_events_locked();
     void clear_stream_blocks_locked(uint64 stream_tag, uint64 max_epoch);
+    void handoff_ptds_stream_blocks_locked(uint64 src_ptds, uint64 dst_ptds, uint64 max_epoch, uint64 handoff_epoch);
     void sync_and_clear_stream_blocks(std::unique_lock<std::recursive_mutex>* lock);
     CachingBlock* new_block(size_t size, size_t origin_size, CachingBlockPool* blocks, void* memory_ptr);
     void recycle_block(CachingBlock* block);
@@ -439,6 +440,13 @@ EXTERN_LIB void sfrl_note_device_synced(int device, uint64 sync_epoch);
 // user stream handle).
 EXTERN_LIB void sfrl_release_stream_blocks(int device, uint64 stream_tag,
                                            uint64 max_epoch = ~uint64(0));
+// Transfer sole-PTDS free cached blocks with `use_epoch <= max_epoch` from
+// `src_ptds` to `dst_ptds` after `dst_ptds` has established a verified GPU
+// stream-ordering edge (`cudaStreamWaitEvent` / device sync) on `src_ptds`.
+// Never touches owned user streams, `kStreamMulti`, `pending_event_blocks`,
+// or post-epoch blocks; both `src_ptds` and `dst_ptds` must be valid PTDS tags.
+EXTERN_LIB void sfrl_handoff_ptds_stream_blocks(int device, uint64 src_ptds,
+                                                uint64 dst_ptds, uint64 max_epoch);
 // Fast lock-free check: true iff any SFRL allocator holds stream-tagged or
 // pending-event blocks.
 EXTERN_LIB bool sfrl_has_any_user_stream_blocks();

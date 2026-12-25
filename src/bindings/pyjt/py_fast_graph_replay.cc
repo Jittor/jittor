@@ -825,6 +825,7 @@ PyObject* try_fast_graph_replay(PyObject* capsule, PyObject* args, PyObject* kwa
                 backend_copy(outputs[i]->mem_ptr, device, val->mem_ptr, device, val->size, true);
                 outputs[i]->finish_pending_liveness();
             }
+            ptds_relay.finish();
         }
     }
 

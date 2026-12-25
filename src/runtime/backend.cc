@@ -174,6 +174,7 @@ void backend_graph_launch(void* graph) {
     ops->graph_launch(graph, device);
     if (device >= 0 && device < 64)
         backend_compute_stream_release(1ull << device);
+    ptds_relay.finish();
 }
 
 void backend_graph_release(void* graph) {

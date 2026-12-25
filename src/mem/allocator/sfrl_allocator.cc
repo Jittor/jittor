@@ -1023,6 +1023,22 @@ void SFRLAllocator::remove_from_fast_bin(CachingBlock* block) {
     block->in_fast_bin = false;
 }
 
+static inline bool sfrl_can_coalesce_free_neighbor(
+        const CachingBlock* dst, const CachingBlock* nbr) noexcept {
+    if (!nbr || nbr->occupied || nbr->in_pending_events) return false;
+    if (dst->owner_stream == SFRLAllocator::kStreamMulti) return false;
+    if (nbr->owner_stream == dst->owner_stream) return true;
+    // A non-quarantined stream-tagged block may safely absorb an adjacent
+    // retired `kStreamAny` neighbor (e.g. its own split remainder left after a
+    // prior device sync), preserving `dst`'s stricter `owner_stream` and
+    // `use_epoch` so foreign streams stay isolated while `dst`'s stream
+    // recovers whole segments without fragmentation or synchronous trims.
+    // Never coalesce the reverse (`kStreamAny` absorbing a tagged block) or
+    // touch `kStreamMulti`.
+    return dst->owner_stream != SFRLAllocator::kStreamAny
+        && nbr->owner_stream == SFRLAllocator::kStreamAny;
+}
+
 void SFRLAllocator::evict_fast_block(CachingBlock* block) {
     remove_from_fast_bin(block);
     const int dev = device();
@@ -1032,9 +1048,7 @@ void SFRLAllocator::evict_fast_block(CachingBlock* block) {
     // multiple adjacent blocks can become free before eviction.
     int64 merged_count = 0;
     int64 merged_bytes = 0;
-    while (block->prev && !block->prev->occupied && !block->prev->in_pending_events
-            && block->owner_stream != kStreamMulti
-            && block->prev->owner_stream == block->owner_stream) {
+    while (sfrl_can_coalesce_free_neighbor(block, block->prev)) {
         CachingBlock* p = block->prev;
         if (inactive_split(p)) {
             ++merged_count;
@@ -1043,9 +1057,7 @@ void SFRLAllocator::evict_fast_block(CachingBlock* block) {
         if (p->use_epoch > block->use_epoch) block->use_epoch = p->use_epoch;
         try_merge_two_blocks(block, p);
     }
-    while (block->next && !block->next->occupied && !block->next->in_pending_events
-            && block->owner_stream != kStreamMulti
-            && block->next->owner_stream == block->owner_stream) {
+    while (sfrl_can_coalesce_free_neighbor(block, block->next)) {
         CachingBlock* n = block->next;
         if (inactive_split(n)) {
             ++merged_count;
@@ -1596,6 +1608,152 @@ void SFRLAllocator::clear_stream_blocks_locked(uint64 stream_tag, uint64 max_epo
         stream_tagged_count > 0 || !pending_event_blocks.empty());
 }
 
+void SFRLAllocator::handoff_ptds_stream_blocks_locked(
+        uint64 src_ptds, uint64 dst_ptds, uint64 max_epoch, uint64 handoff_epoch) {
+    if (!is_ptds_tag(src_ptds) || !is_ptds_tag(dst_ptds) || src_ptds == dst_ptds)
+        return;
+    if (!stream_tagged_head) return;
+
+    auto is_pool_mergeable = [&](const CachingBlock* n) noexcept -> bool {
+        return n && !n->occupied && !n->in_pending_events
+            && !n->in_fast_bin && n->in_pool
+            && (n->owner_stream == dst_ptds || n->owner_stream == kStreamAny);
+    };
+    constexpr size_t kSmallCap = 16;
+    CachingBlock* small_transferred[kSmallCap];
+    size_t small_transferred_n = 0;
+    vector<CachingBlock*> spill_transferred;
+    auto push_transferred_pool = [&](CachingBlock* b) {
+        if (spill_transferred.empty() && small_transferred_n < kSmallCap) {
+            small_transferred[small_transferred_n++] = b;
+        } else {
+            if (spill_transferred.empty()) {
+                spill_transferred.reserve(32);
+                for (size_t i = 0; i < small_transferred_n; ++i)
+                    spill_transferred.push_back(small_transferred[i]);
+            }
+            spill_transferred.push_back(b);
+        }
+    };
+
+    uint64 rem_sole = kStreamAny;
+    bool rem_multi = false;
+    auto track_remaining = [&](uint64 tag) {
+        if (tag == kStreamAny) return;
+        if (!rem_multi) {
+            if (rem_sole == kStreamAny || rem_sole == tag) rem_sole = tag;
+            else rem_multi = true;
+        }
+    };
+
+    // Pass 1: O(K) walk over stream-tagged free blocks, transferring only
+    // sole-`src_ptds` blocks freed at or before `max_epoch` to `dst_ptds`.
+    // Blocks in `fast_bin` transfer in-place so hot LIFO hits survive handoff.
+    bool any_transferred = false;
+    for (CachingBlock* cur = stream_tagged_head; cur; cur = cur->stream_tagged_next) {
+        if (cur->owner_stream == src_ptds && cur->use_epoch <= max_epoch) {
+            cur->owner_stream = dst_ptds;
+            // Advance `use_epoch` to `handoff_epoch` (captured after
+            // `stream_wait_event(dst_ptds, ev_src)`) so no earlier
+            // `dst_ptds`-only sync can falsely retire these blocks while
+            // `src_ptds` work is still in flight.
+            cur->use_epoch = handoff_epoch;
+            any_transferred = true;
+            if (!cur->in_fast_bin && cur->in_pool) {
+                push_transferred_pool(cur);
+            }
+        }
+        track_remaining(cur->owner_stream);
+    }
+    if (!any_transferred) return;
+
+    auto coalesce_head = [&](CachingBlock* head, int dev) {
+        if (!head->in_pool || head->in_fast_bin) return;
+        head->blocks->erase(head);
+        const int blk_pool = pool_of(head);
+        const int64 self_split_size = inactive_split(head) ? (int64)head->size : -1;
+        int64 merged_count = 0;
+        int64 merged_bytes = 0;
+        uint64 merged_epoch = head->use_epoch;
+        while (is_pool_mergeable(head->next)) {
+            CachingBlock* n = head->next;
+            if (n->use_epoch > merged_epoch) merged_epoch = n->use_epoch;
+            if (inactive_split(n)) { ++merged_count; merged_bytes += (int64)n->size; }
+            try_merge_two_blocks(head, n);
+        }
+        // `head` represents a contiguous run containing at least one newly
+        // transferred `dst_ptds` block, so it must carry `dst_ptds` and be
+        // linked in `stream_tagged_list` (even if `head` itself began as
+        // `kStreamAny`).
+        head->owner_stream = dst_ptds;
+        head->use_epoch = merged_epoch;
+        link_stream_tagged_locked(head);
+        const int64 merged_split_size = inactive_split(head) ? (int64)head->size : -1;
+        if (merged_count > 0 || self_split_size != merged_split_size) {
+            const int64 neg_count = (self_split_size >= 0 ? 1 : 0) + merged_count;
+            const int64 neg_bytes = (self_split_size >= 0 ? self_split_size : 0) + merged_bytes;
+            record_inactive_split_merge(dev, blk_pool, neg_count, neg_bytes, merged_split_size);
+        }
+        head->blocks = block_pool(head->size, head->origin_size);
+        head->blocks->insert(head);
+    };
+
+    // Pass 2: coalesce newly transferred pool blocks with adjacent `dst_ptds`
+    // and retired `kStreamAny` pool neighbors so whole segments reform cleanly.
+    if (spill_transferred.empty()) {
+        if (small_transferred_n > 0) {
+            CachingBlock* heads[kSmallCap];
+            size_t heads_n = 0;
+            for (size_t i = 0; i < small_transferred_n; ++i) {
+                CachingBlock* cur = small_transferred[i];
+                if (!is_pool_mergeable(cur->prev) && !is_pool_mergeable(cur->next))
+                    continue;
+                CachingBlock* head = cur;
+                while (is_pool_mergeable(head->prev)) head = head->prev;
+                bool dup = false;
+                for (size_t j = 0; j < heads_n; ++j) {
+                    if (heads[j] == head) { dup = true; break; }
+                }
+                if (!dup) heads[heads_n++] = head;
+            }
+            if (heads_n > 0) {
+                const int dev = device();
+                for (size_t i = 0; i < heads_n; ++i) coalesce_head(heads[i], dev);
+            }
+        }
+    } else {
+        std::unordered_set<CachingBlock*> visited;
+        std::unordered_set<CachingBlock*> merge_heads;
+        visited.reserve(spill_transferred.size());
+        for (CachingBlock* cur : spill_transferred) {
+            if (!visited.insert(cur).second) continue;
+            if (!is_pool_mergeable(cur->prev) && !is_pool_mergeable(cur->next))
+                continue;
+            CachingBlock* head = cur;
+            bool merged_into_seen = false;
+            while (is_pool_mergeable(head->prev)) {
+                head = head->prev;
+                if (!visited.insert(head).second) {
+                    merged_into_seen = true;
+                    break;
+                }
+            }
+            if (!merged_into_seen) {
+                merge_heads.insert(head);
+            }
+        }
+        if (!merge_heads.empty()) {
+            const int dev = device();
+            for (CachingBlock* head : merge_heads) coalesce_head(head, dev);
+        }
+    }
+
+    sole_stream_tag = rem_sole;
+    has_multiple_stream_tags = rem_multi;
+    set_stream_blocks_flag_locked(
+        stream_tagged_count > 0 || !pending_event_blocks.empty());
+}
+
 void SFRLAllocator::sync_and_clear_stream_blocks(std::unique_lock<std::recursive_mutex>* lock) {
     process_pending_events_locked();
     const bool has_untagged_unsynced = !multi_stream_mode && is_cuda()
@@ -1681,14 +1839,17 @@ void* SFRLAllocator::alloc(size_t size, size_t& allocation) {
     }
     std::unique_lock<std::recursive_mutex> lock(mutex);
     const uint64 cur_stream = active_cuda_stream_tag();
-    if (cuda_pool && dev >= 0 && !multi_stream_mode) {
-        if (PREDICT_BRANCH_NOT_TAKEN(sole_ptds_tag == 0)) {
-            if (is_ptds_tag(cur_stream)) sole_ptds_tag = cur_stream;
-            else promote_to_multi_stream_locked();
-        } else if (PREDICT_BRANCH_NOT_TAKEN(cur_stream != sole_ptds_tag)) {
-            promote_to_multi_stream_locked();
+    auto ensure_stream_mode_locked = [&]() {
+        if (cuda_pool && dev >= 0 && !multi_stream_mode) {
+            if (PREDICT_BRANCH_NOT_TAKEN(sole_ptds_tag == 0)) {
+                if (is_ptds_tag(cur_stream)) sole_ptds_tag = cur_stream;
+                else promote_to_multi_stream_locked();
+            } else if (PREDICT_BRANCH_NOT_TAKEN(cur_stream != sole_ptds_tag)) {
+                promote_to_multi_stream_locked();
+            }
         }
-    }
+    };
+    ensure_stream_mode_locked();
     if (PREDICT_BRANCH_NOT_TAKEN(!pending_event_blocks.empty())) {
         process_pending_events_locked();
     }
@@ -1814,7 +1975,13 @@ void* SFRLAllocator::alloc(size_t size, size_t& allocation) {
     if (block == nullptr) {
         try_free_this_allocator(&lock);
         size_t alloc_size = allocation_size(size);
-        if (blocks == &large_blocks) trim_before_growing(alloc_size, &lock);
+        if (blocks == &large_blocks) {
+            trim_before_growing(alloc_size, &lock);
+            // `trim_before_growing` can unlock during device sync, allowing a
+            // concurrent PTDS handoff to update `sole_ptds_tag`. Revalidate
+            // single-stream ownership immediately after reacquiring `lock`.
+            ensure_stream_mode_locked();
+        }
         void* ptr = nullptr;
         size_t under_allocation = 0;
         try {
@@ -1831,6 +1998,11 @@ void* SFRLAllocator::alloc(size_t size, size_t& allocation) {
             lock.unlock();
             gc_all();
             lock.lock();
+            // A concurrent PTDS handoff during unlocked `gc_all()` may have
+            // transferred `sole_ptds_tag` to another thread while remaining in
+            // single-stream mode; promote before retrying cached lookups so
+            // unsynchronized foreign PTDS frees are never handed out raw.
+            ensure_stream_mode_locked();
             if (PREDICT_BRANCH_NOT_TAKEN(!pending_event_blocks.empty())) {
                 process_pending_events_locked();
             }
@@ -1962,7 +2134,6 @@ void SFRLAllocator::free(void* mem_ptr, size_t size, const size_t& allocation) {
                 }
             }
             if (PREDICT_BRANCH_NOT_TAKEN(multi_stream_mode)) {
-            const uint64 cur_ptds = current_thread_ptds_tag();
             if (block->owner_stream == kStreamAny) {
                 block->owner_stream = cur_stream;
             } else if (block->owner_stream == kStreamMulti) {
@@ -2030,7 +2201,7 @@ void SFRLAllocator::free(void* mem_ptr, size_t size, const size_t& allocation) {
                                 // Only record on PTDS if freeing on the SAME host thread;
                                 // another host thread's `cudaStreamPerThread` is a different
                                 // CUDA stream, so fall back to `kStreamMulti` safely.
-                                if (s_tag != cur_ptds) {
+                                if (s_tag != current_thread_ptds_tag()) {
                                     recorded_ok = false;
                                     break;
                                 }
@@ -2151,9 +2322,7 @@ void SFRLAllocator::free(void* mem_ptr, size_t size, const size_t& allocation) {
         // what remains is one, unless it is now the whole segment.
         int64 merged_count = 0;
         int64 merged_bytes = 0;
-        while (block->prev && !block->prev->occupied && !block->prev->in_pending_events
-                && block->owner_stream != kStreamMulti
-                && block->prev->owner_stream == block->owner_stream) {
+        while (sfrl_can_coalesce_free_neighbor(block, block->prev)) {
             CachingBlock* p = block->prev;
             if (inactive_split(p)) {
                 ++merged_count;
@@ -2162,9 +2331,7 @@ void SFRLAllocator::free(void* mem_ptr, size_t size, const size_t& allocation) {
             if (p->use_epoch > block->use_epoch) block->use_epoch = p->use_epoch;
             try_merge_two_blocks(block, p);
         }
-        while (block->next && !block->next->occupied && !block->next->in_pending_events
-                && block->owner_stream != kStreamMulti
-                && block->next->owner_stream == block->owner_stream) {
+        while (sfrl_can_coalesce_free_neighbor(block, block->next)) {
             CachingBlock* n = block->next;
             if (inactive_split(n)) {
                 ++merged_count;
@@ -2401,6 +2568,36 @@ void sfrl_release_stream_blocks(int device, uint64 stream_tag, uint64 max_epoch)
             allocator->untagged_ptds_free_epoch = 0;
         }
         allocator->clear_stream_blocks_locked(stream_tag, max_epoch);
+    }
+}
+
+void sfrl_handoff_ptds_stream_blocks(int device, uint64 src_ptds,
+                                     uint64 dst_ptds, uint64 max_epoch) {
+    if (!SFRLAllocator::is_ptds_tag(src_ptds)
+            || !SFRLAllocator::is_ptds_tag(dst_ptds)
+            || src_ptds == dst_ptds)
+        return;
+    const uint64 handoff_epoch = sfrl_advance_stream_epoch();
+    std::lock_guard<std::mutex> list_lk(SFRLAllocator::sfrl_allocators_mu);
+    for (auto* allocator : SFRLAllocator::sfrl_allocators) {
+        if (!allocator->is_cuda()) continue;
+        if (device >= 0 && allocator->device() != device) continue;
+        std::unique_lock<std::recursive_mutex> lk(allocator->mutex);
+        if (!allocator->multi_stream_mode) {
+            if (allocator->sole_ptds_tag == src_ptds) {
+                const uint64 synced = load_device_synced_epoch(allocator->device());
+                if (allocator->untagged_ptds_free_epoch <= synced) {
+                    allocator->untagged_ptds_free_epoch = 0;
+                    allocator->sole_ptds_tag = dst_ptds;
+                } else if (allocator->untagged_ptds_free_epoch <= max_epoch) {
+                    allocator->sole_ptds_tag = dst_ptds;
+                    allocator->untagged_ptds_free_epoch = handoff_epoch;
+                }
+            }
+            continue;
+        }
+        allocator->handoff_ptds_stream_blocks_locked(
+            src_ptds, dst_ptds, max_epoch, handoff_epoch);
     }
 }
 
