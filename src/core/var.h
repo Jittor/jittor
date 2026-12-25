@@ -66,9 +66,31 @@ struct AutogradAliasState {
         }
         return false;
     }
+    inline uint64 load_version() const noexcept {
+        if (!version) return 0;
+#ifdef _MSC_VER
+        uint64 val = *reinterpret_cast<const volatile uint64*>(version.get());
+        std::atomic_thread_fence(std::memory_order_acquire);
+        return val;
+#else
+        return __atomic_load_n(version.get(), __ATOMIC_ACQUIRE);
+#endif
+    }
+    inline uint64 bump_version() noexcept {
+        if (!version) return 0;
+#ifdef _MSC_VER
+        std::atomic_thread_fence(std::memory_order_release);
+        uint64 val = static_cast<uint64>(
+            _InterlockedIncrement64(reinterpret_cast<volatile long long*>(version.get())));
+        std::atomic_thread_fence(std::memory_order_acquire);
+        return val;
+#else
+        return __atomic_add_fetch(version.get(), uint64(1), __ATOMIC_ACQ_REL);
+#endif
+    }
     bool stale_unrecorded_view() const {
         return created_without_grad && source && source->requires_grad()
-            && *version != creation_version;
+            && load_version() != creation_version;
     }
 };
 
@@ -155,6 +177,18 @@ struct Var final : Node {
     }
     inline void note_storage_mutation() {
         storage_version_token()->value.fetch_add(1, std::memory_order_relaxed);
+    }
+    // Caller must hold graph_mutation_mutex() whenever async_exec_inflight != 0:
+    // graph_mutation_mutex() is the synchronization contract protecting both
+    // autograd_alias shared_ptr publication and *version updates between the
+    // async worker and main-thread bindings (GraphEntryScope).
+    inline void note_autograd_alias_mutation(Var* other = nullptr) {
+        if (autograd_alias) autograd_alias->bump_version();
+        if (other && other != this && other->autograd_alias
+                && (!autograd_alias
+                    || other->autograd_alias->version != autograd_alias->version)) {
+            other->autograd_alias->bump_version();
+        }
     }
     int64 size, num;
     // A live representative of the exact-Var holder ring, or nullptr when
