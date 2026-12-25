@@ -21,28 +21,32 @@ skip_this_test = False
 @unittest.skipIf(skip_this_test, "No Torch found")
 class TestSetitem(unittest.TestCase):
     def test_setitem_(self):
+        # Assigning a caller-retained tensor writes its values into the
+        # destination slice without aliasing the retained RHS storage, matching
+        # PyTorch and NumPy semantics (a later write to `data0` or `arr0` must
+        # not silently mutate the other).
         arr0 = jt.random((4,2,2))
         data0 = jt.ones((2,2))
         arr0[1] = data0
         arr0.sync()
         data0.data[0,0] = 0
-        assert arr0[1,0,0] == 0
+        assert arr0[1,0,0] == 1
 
         arr00 = jt.random((4,2,2))
         data00 = jt.ones((2,2))
-        # share memory will fail if d has an edge to other nodes.
+        # Retained RHS with additional consumers must likewise remain independent.
         tmp = data00 + 1
         arr00[1] = data00
         arr00.sync()
         data00.data[0,0] = 0
-        assert arr00[1,0,0] == 0
+        assert arr00[1,0,0] == 1
 
         arr1 = jt.random((4,2,2))
         data1 = jt.zeros((2,2))
         arr1[3,:,:] = data1
         arr1.sync()
         data1.data[0,0] = 1
-        assert arr1[3,0,0] == 1
+        assert arr1[3,0,0] == 0
 
     def test_concat_with_materialized_inputs(self):
         a = jt.ones((2, 2))

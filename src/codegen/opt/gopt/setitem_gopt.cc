@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstring>
 #include "core/var.h"
+#include "mem/allocator/foreign_allocator.h"
 #include "ops/composite/setitem_op.h"
 #include "ops/composite/getitem_op.h"
 #include "ops/reindex_op.h"
@@ -51,10 +52,123 @@ static void share_root_and_offset(Var* v, Var*& root, size_t& offset) {
     }
 }
 
+// Adopt `src`'s storage (and storage-version token) onto `dst`, preserving
+// externally observed version identity (e.g. Python `ctx.saved_tensors` tuples
+// and `externally_visible` `.data` flags) and rebasing saved storage-version
+// snapshots for `dst` and any pending downstream `share_src` views.
+// Returns false without modifying `dst` if `dst` already published a distinct
+// storage-version token that cannot safely be transferred onto `src`.
+static bool adopt_storage_and_rebase_versions(
+        Op* op, Var* src, Var* dst, int64 offset = 0,
+        bool allow_transfer_dst_token = false,
+        bool preserve_src_saved_version = false) {
+    auto old_token = dst->peek_storage_version();
+    // If `dst` already experienced a logical in-place mutation before
+    // materialization (nonzero mutation counter), decline storage adoption so
+    // `dst` keeps its published token and saved-version checks preserve the
+    // pre-materialization mismatch.
+    if (old_token && old_token->value.load(std::memory_order_relaxed) != 0)
+        return false;
+    auto src_token = src->peek_storage_version();
+    if (old_token && old_token != src_token) {
+        if (!allow_transfer_dst_token || src_token || src->is_sharing())
+            return false;
+        // `src` is an exclusively owned, unshared buffer whose storage-version
+        // token has never been observed; transfer `dst`'s already-published
+        // zero-version token (preserving its `identity`, `value == 0`, and
+        // `externally_visible` flag) onto `src` so pending views and Python
+        // `ctx.saved_tensors` tuples keep the exact same version token across
+        // storage adoption.
+        src->set_storage_version(old_token);
+        rebase_saved_storage_versions(src);
+    }
+    const uint64 old_version = old_token
+        ? old_token->value.load(std::memory_order_relaxed) : 0;
+    dst->share_with(src, offset);
+    auto live_token = dst->storage_version_token();
+    if (old_token && live_token && old_token != live_token
+            && old_token->externally_visible.load(std::memory_order_relaxed)) {
+        live_token->externally_visible.store(true, std::memory_order_relaxed);
+    }
+    if (preserve_src_saved_version) {
+        if (live_token != old_token)
+            propagate_deferred_view_saved_versions(op, src, dst, old_token);
+        return true;
+    }
+    if (!live_token) return true;
+    const uint64 live_version = live_token->value.load(std::memory_order_relaxed);
+    auto update_op = [&](Op* consumer, int64 var_id) {
+        if (!consumer) return;
+        for (auto& saved : consumer->saved_storage_versions) {
+            if (saved.original_id != var_id) continue;
+            // Only fill entries that had no token yet or still match the
+            // untouched provisional token replaced by `share_with()`.
+            if (!saved.token
+                    || (old_token && saved.token == old_token && saved.version == old_version)) {
+                saved.token = live_token;
+                saved.version = live_version;
+            }
+        }
+    };
+    update_op(dst->input(), dst->id);
+    for (Op* consumer : dst->outputs())
+        update_op(consumer, dst->id);
+    bool has_pending_view = false;
+    for (Op* consumer : dst->outputs()) {
+        for (Var* co : consumer->outputs()) {
+            if (co && co->share_src == dst) {
+                has_pending_view = true;
+                break;
+            }
+        }
+        if (has_pending_view) break;
+    }
+    if (!has_pending_view)
+        return true;
+    unordered_set<Var*> visited;
+    vector<Var*> stack;
+    visited.insert(dst);
+    stack.push_back(dst);
+    while (!stack.empty()) {
+        Var* cur = stack.back();
+        stack.pop_back();
+        if (cur != dst) {
+            update_op(cur->input(), cur->id);
+            for (Op* consumer : cur->outputs())
+                update_op(consumer, cur->id);
+        }
+        for (Op* consumer : cur->outputs()) {
+            for (Var* out : consumer->outputs()) {
+                if (!out || out->share_src != cur) continue;
+                auto out_tok = out->peek_storage_version();
+                // Preserve aliases that own an independent storage-version token
+                // (e.g. deferred `.data`).
+                if (out_tok && (!old_token || out_tok != old_token))
+                    continue;
+                if (out_tok && out_tok != live_token
+                        && out_tok->externally_visible.load(std::memory_order_relaxed)) {
+                    live_token->externally_visible.store(true, std::memory_order_relaxed);
+                }
+                if (out_tok != live_token)
+                    out->set_storage_version(live_token);
+                if (visited.insert(out).second)
+                    stack.push_back(out);
+            }
+        }
+    }
+    return true;
+}
+
 // Any live storage alias in the share ring or external VarStorage pin (such as
 // `.data`, DLPack, FetchOp, or async storage copies) means reusing `input`'s
 // allocation in place would silently mutate an aliased or exported buffer.
 static bool has_shared_or_external_storage(Var* input, Op* writer) {
+    // Externally owned zero-copy allocations (e.g. `from_dlpack(..., copy=False)`)
+    // install `ForeignAllocator` with null `storage` and `share_next` while the
+    // external producer still observes those bytes; never reuse them in place.
+    if (input->is_finished() && input->allocator
+            && dynamic_cast<ForeignAllocator*>(input->allocator))
+        return true;
     const bool needs_lock =
         async_exec_inflight.load(std::memory_order_acquire) != 0
         || atomic_load_acquire_ptr(&input->share_next) != nullptr
@@ -175,6 +289,8 @@ static void setitem_inplace(SetitemOp* op) {
                 if (input_op->inputs().size() == 0 || prev != input_op->input(0))
                     return;
                 if (!atomic_load_acquire_ptr(&prev->share_src)) {
+                    if (prev->grad_hook)
+                        return;
                     Op* prev_op = prev->input();
                     if (prev_op && prev_op->is_storage_view())
                         return;
@@ -210,11 +326,13 @@ static void setitem_inplace(SetitemOp* op) {
         }
     }
     auto output = op->outputs().front();
-    // return if output is already shared or input is non-contiguous
-    if (output->allocator || output->is_sharing() || !input->is_contiguous()) return;
+    // return if output is already shared, input is non-contiguous, or input has
+    // a grad_hook (whose replacement gradient may alias `output` and falsely
+    // trigger a saved-storage-version error if `input` and `output` share a token).
+    if (output->allocator || output->is_sharing() || !input->is_contiguous()
+            || input->grad_hook) return;
     if (has_shared_or_external_storage(input, op)) return;
-    output->share_with(input);
-    rebase_saved_storage_versions(output);
+    if (!adopt_storage_and_rebase_versions(op, input, output, 0, true, false)) return;
     if (op->has_const_val) return;
     
     auto data = op->input(1);
@@ -241,19 +359,28 @@ static void setitem_inplace(SetitemOp* op) {
     // Direct-to-destination RHS aliasing shares `data` into `dep_input`'s
     // storage; only allow it for a genuinely disposable, unheld, single-consumer
     // non-view temporary so later chained writes cannot clobber a caller-retained
-    // RHS or another consumer.
+    // RHS or another consumer. `data_op->saved_storage_versions` may be non-empty
+    // under Torch-style autograd (including backward ops such as `cublas_matmul`
+    // feeding axis-0 disjoint slice gradients); because `data` is not
+    // `_needed_by_backward`, redirecting its output storage and rebasing `data`'s
+    // own entry via `rebase_saved_storage_versions(data)` below leaves all of
+    // `data_op`'s saved input-version checks intact.
     if (!(data->is_finished() == 0 && data->outputs().size() == 1))
         return;
     if (data->allocator || data->is_sharing() || data->holder
+            || data->grad_hook
+            || data->peek_storage_version()
+            || data->storage_offset_bytes != 0 || !data->is_contiguous()
             || data->flag(VarFlags::_kept)
             || data->flag(VarFlags::_needed_by_backward)
             || has_shared_or_external_storage(data, op))
         return;
     auto data_op = data->input();
+    static OpId tape_id = get_op_id("tape");
     if (!data_op || data_op->flag(OpFlags::_custom_flag)
             || data_op->is_storage_view()
-            || data_op->outputs().size() != 1
-            || !data_op->saved_storage_versions.empty())
+            || data_op->is_op(tape_id)
+            || data_op->outputs().size() != 1)
         return;
     int data_internal = 1;
     if (!data_op->is_stop_grad() && data_op->liveness.forward.active())
@@ -399,8 +526,7 @@ static void getitem_inplace(GetitemOp* op) {
         size = in_shape[0] == 0 ? 0 : ss.start * (in->size / in_shape[0]);
     }
     ASSERT(size>=0 && size<=in->size);
-    ou->share_with(in, size);
-    rebase_saved_storage_versions(ou);
+    if (!adopt_storage_and_rebase_versions(op, in, ou, size, false, true)) return;
     op->ns.set(GetitemOp::_inplace);
     // LOGir << "pass getitem_inplace";
     // LOGir << "inplace getitem" << vs << in->shape << ou->shape;
@@ -475,8 +601,7 @@ static void getitem_contiguous_inplace(GetitemOp* op) {
     }
 
     if (last_non_full < 0) {
-        ou->share_with(in, offset_elems * in->dsize());
-        rebase_saved_storage_versions(ou);
+        if (!adopt_storage_and_rebase_versions(op, in, ou, offset_elems * in->dsize(), false, true)) return;
         op->ns.set(GetitemOp::_inplace);
         return;
     }
@@ -497,8 +622,7 @@ static void getitem_contiguous_inplace(GetitemOp* op) {
 
     int64 offset = offset_elems * in->dsize();
     ASSERT(offset>=0 && offset<=in->size);
-    ou->share_with(in, offset);
-    rebase_saved_storage_versions(ou);
+    if (!adopt_storage_and_rebase_versions(op, in, ou, offset, false, true)) return;
     op->ns.set(GetitemOp::_inplace);
 }
 

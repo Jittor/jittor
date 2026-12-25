@@ -271,3 +271,48 @@ def test_lazy_setitem_then_materialized_write_still_rejects(device):
         value.add_(1.0)
     with pytest.raises(RuntimeError, match="inplace operation"):
         torch.autograd.grad(loss, source)
+
+
+def test_pending_setitem_detach_saved_in_autograd_function(device):
+    class _UseSaved(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x, saved_alias):
+            ctx.save_for_backward(saved_alias)
+            return x * saved_alias
+
+        @staticmethod
+        def backward(ctx, grad_out):
+            (saved_alias,) = ctx.saved_tensors
+            return grad_out * saved_alias, None
+
+    for chained in (False, True):
+        a = torch.ones((4, 4), dtype=torch.float32, device=device)
+        b = torch.ones((4, 4), dtype=torch.float32, device=device)
+        w = torch.ones((2, 4, 4), dtype=torch.float32, device=device, requires_grad=True)
+        y = torch.zeros((2, 4, 4), dtype=torch.float32, device=device)
+        y = y.setitem(0, a @ b)
+        if chained:
+            y = y.setitem(1, a @ b)
+        alias = y.detach()
+        # Unmutated backward through ctx.saved_tensors must succeed.
+        out_ok = _UseSaved.apply(w, alias).sum()
+        g_ok, = torch.autograd.grad(out_ok, w)
+        expected = np.zeros((2, 4, 4), dtype=np.float32)
+        expected[0] = 4.0
+        if chained:
+            expected[1] = 4.0
+        np.testing.assert_allclose(values(g_ok), expected, rtol=1e-5)
+
+        # Genuine subsequent mutation through `y` must still raise.
+        w2 = torch.ones((2, 4, 4), dtype=torch.float32, device=device, requires_grad=True)
+        y2 = torch.zeros((2, 4, 4), dtype=torch.float32, device=device)
+        y2 = y2.setitem(0, a @ b)
+        if chained:
+            y2 = y2.setitem(1, a @ b)
+        alias2 = y2.detach()
+        out_mut = _UseSaved.apply(w2, alias2).sum()
+        out_mut.item()
+        with torch.no_grad():
+            y2.add_(1.0)
+        with pytest.raises(RuntimeError, match="inplace operation"):
+            torch.autograd.grad(out_mut, w2)
