@@ -7,6 +7,7 @@
 #include "core/op.h"
 #include "core/var_holder.h"
 #include "mem/allocator.h"
+#include "mem/allocator/sfrl_allocator.h"
 #include "ops/composite/code_op.h"
 #include "ops/composite/code_source.h"
 #include "ops/composite/mapped_matmul_op.h"
@@ -27,6 +28,7 @@
 #include <cstring>
 #include <map>
 #include <stdexcept>
+#include <atomic>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -401,6 +403,14 @@ PyObject* try_rocm_clip_grad_l2(PyObject* grads, PyObject* tensor_type,
 #endif
 }
 
+namespace {
+std::atomic<int> g_test_step_snapshot_copy_fail_once{0};
+}
+
+EXTERN_LIB void test_arm_cuda_step_snapshot_copy_fail_once(int armed) {
+    g_test_step_snapshot_copy_fail_once.store(armed, std::memory_order_release);
+}
+
 PyObject* try_snapshot_cuda_step_output(PyObject* source, bool allow_grad, bool allow_direct) {
     if ((!runtime_flag_no_grad() && !allow_grad) || state_capture_active() || graph_capture_active()
             || !PyObject_TypeCheck(source, &PyjtVarHolder.ht_type))
@@ -428,10 +438,41 @@ PyObject* try_snapshot_cuda_step_output(PyObject* source, bool allow_grad, bool 
     }
     // The snapshot is owned by the caller and may outlive the graph pool.
     CHECK(snapshot->alloc(get_regular_allocator(device, false)));
-    backend_compute_stream_acquire();
-    backend_copy(snapshot->mem_ptr, device, value->mem_ptr, device, value->size, true);
-    if (device.index >= 0 && device.index < 64)
-        backend_compute_stream_release(1ull << device.index);
+    {
+        struct SnapshotStreamScope {
+            int dev_index;
+            bool armed = true;
+            explicit SnapshotStreamScope(int d) : dev_index(d) {
+                backend_compute_stream_acquire();
+            }
+            void release() {
+                if (!armed) return;
+                armed = false;
+                if (dev_index >= 0 && dev_index < 64)
+                    backend_compute_stream_release(1ull << dev_index);
+            }
+            ~SnapshotStreamScope() noexcept {
+                if (!armed) return;
+                armed = false;
+                if (dev_index >= 0 && dev_index < 64) {
+                    try {
+                        backend_compute_stream_release(1ull << dev_index);
+                    } catch (const std::exception& error) {
+                        LOGe << "Step snapshot stream release failed: " << error.what();
+                    } catch (...) {}
+                }
+            }
+            SnapshotStreamScope(const SnapshotStreamScope&) = delete;
+            SnapshotStreamScope& operator=(const SnapshotStreamScope&) = delete;
+        } stream_scope(device.index);
+        if (PREDICT_BRANCH_NOT_TAKEN(
+                g_test_step_snapshot_copy_fail_once.load(std::memory_order_relaxed) != 0)
+            && g_test_step_snapshot_copy_fail_once.exchange(0, std::memory_order_acq_rel) != 0) {
+            throw std::runtime_error("test_injected_step_snapshot_copy_failure");
+        }
+        backend_copy(snapshot->mem_ptr, device, value->mem_ptr, device, value->size, true);
+        stream_scope.release();
+    }
     snapshot->finish_pending_liveness();
     return to_py_object<VarHolder*>(new VarHolder(move(snapshot)));
 }
@@ -559,13 +600,34 @@ struct FastConstInput {
 };
 
 struct CudaStepDirectOutState {
-    std::thread::id owner_thread;
+    uint64 owner_ptds_tag = 0;
+    uint64 last_launch_ptds_tag = 0;
     bool multi_thread = false;
     uint64 creation_epoch = 0;
     uint64 last_direct_out_epoch = 0;
+    // Dedicated completion event recorded on the most recent replay's PTDS once
+    // multi-thread mode is entered, so repeated cross-thread replays do not
+    // rely on the single per-device handoff event (which intervening user-stream
+    // operations can overwrite).
+    BackendEvent last_launch_event{};
+    bool last_launch_event_recorded = false;
     // Keyed by (Var*, Var::id) so NodePool address reuse cannot alias a fresh
     // external caller Var with an earlier internal share-ring member.
     std::unordered_map<Var*, int64> internal_vars;
+
+    ~CudaStepDirectOutState() noexcept {
+        if (last_launch_event.handle) {
+            try {
+                PrimaryCtxCleanupScope ctx_scope(last_launch_event.device.index);
+                if (ctx_scope.active) {
+                    const auto& ops = backend_ops(last_launch_event.device.backend);
+                    if (ops.event_destroy) ops.event_destroy(last_launch_event);
+                }
+            } catch (...) {}
+            last_launch_event = {};
+            last_launch_event_recorded = false;
+        }
+    }
 };
 
 constexpr const char* kCudaStepDirectOutCapsuleName = "jittor.cuda_step_direct_out_state";
@@ -580,7 +642,8 @@ std::shared_ptr<CudaStepDirectOutState> make_direct_out_state(
     const vector<VarHolder*>& graph_outs, uint64 creation_epoch
 ) {
     auto st = std::make_shared<CudaStepDirectOutState>();
-    st->owner_thread = std::this_thread::get_id();
+    st->owner_ptds_tag = current_thread_ptds_tag();
+    st->last_launch_ptds_tag = st->owner_ptds_tag;
     st->creation_epoch = creation_epoch;
     st->last_direct_out_epoch = creation_epoch;
     std::lock_guard<std::mutex> guard(share_ring_mutex());
@@ -616,6 +679,66 @@ bool materialize_cuda_step_output_readers(const vector<VarHolder*>& graph_outs) 
     return true;
 }
 
+bool cuda_step_allows_direct_output(
+    const CudaStepDirectOutState* st,
+    bool force_detach
+) {
+    if (!st || force_detach) return false;
+    if (st->multi_thread || current_thread_ptds_tag() != st->owner_ptds_tag)
+        return false;
+    return g_cudagraph_step_epoch != st->creation_epoch;
+}
+
+uint64 sync_cuda_step_cross_thread_devices(
+    const CudaStepDirectOutState* st,
+    const vector<VarHolder*>& graph_outs,
+    uint64 already_synced = 0,
+    const Device* fallback_device = nullptr
+) {
+    if (!st) return already_synced;
+    const uint64 cur_tag = current_thread_ptds_tag();
+    auto sync_devices = [&]() {
+        uint64 synced = already_synced;
+        auto sync_one = [&](Device dev) {
+            if (!is_graph_accel_backend(dev.backend)) return;
+            if (dev.index >= 0 && dev.index < 64 && !(synced & (1ull << dev.index))) {
+                DeviceWaitScope wait;
+                backend_synchronize(dev);
+                synced |= (1ull << dev.index);
+            }
+        };
+        for (VarHolder* out_h : graph_outs) {
+            Var* val = out_h ? out_h->var : nullptr;
+            if (!val || !val->allocator) continue;
+            sync_one(allocation_device(val->allocator));
+        }
+        if (fallback_device) sync_one(*fallback_device);
+        return synced;
+    };
+    if (!st->multi_thread) {
+        if (cur_tag == st->owner_ptds_tag) return already_synced;
+        // Single-thread fast path records no completion event. Pay one
+        // device sync on the first cross-thread transition before any
+        // pending lazy reader/input materialization, CoW detachment, or
+        // fixed-buffer reuse (including zero-output state-updating graphs).
+        return sync_devices();
+    }
+    if (cur_tag == st->last_launch_ptds_tag) return already_synced;
+    if (st->last_launch_event_recorded && st->last_launch_event.handle) {
+        const Device ev_dev = st->last_launch_event.device;
+        const auto& ops = backend_ops(ev_dev.backend);
+        if (ops.stream_wait_event) {
+            ops.stream_wait_event(
+                backend_stream(ev_dev, BackendStreamKind::Compute),
+                st->last_launch_event);
+            return already_synced;
+        }
+    }
+    // Fallback when multi-thread mode was entered without a recorded launch
+    // event (e.g. slow-path replay or event record failure): sync once per device.
+    return sync_devices();
+}
+
 // Detach live external share-ring aliases of `graph_outs` onto fresh regular
 // CUDA buffers before overwriting `graph_outs` (or releasing the graph).
 // Caller must hold ExecutorEntryScope and have acquired the compute stream if
@@ -624,18 +747,18 @@ bool detach_and_bump_cuda_step_direct_outputs(
     CudaStepDirectOutState* st,
     const vector<VarHolder*>& graph_outs,
     bool force_detach,
-    bool stream_acquired
+    bool stream_acquired,
+    uint64 synced_cross_thread_devices = 0
 ) {
     if (!st) return false;
-    const bool became_multi_thread = !st->multi_thread
-        && std::this_thread::get_id() != st->owner_thread;
-    if (became_multi_thread)
-        st->multi_thread = true;
+    const bool is_other_thread = current_thread_ptds_tag() != st->owner_ptds_tag;
+    const bool became_multi_thread = !st->multi_thread && is_other_thread;
+    const bool effective_multi_thread = st->multi_thread || became_multi_thread;
     const uint64 cur_epoch = g_cudagraph_step_epoch;
-    const bool allow_direct = !force_detach && !st->multi_thread
+    const bool allow_direct = !force_detach && !effective_multi_thread
         && (cur_epoch != st->creation_epoch);
     const bool need_cow = force_detach || became_multi_thread
-        || (!st->multi_thread && cur_epoch != st->creation_epoch
+        || (!effective_multi_thread && cur_epoch != st->creation_epoch
             && cur_epoch == st->last_direct_out_epoch);
     auto is_internal = [&](Var* m) {
         auto it = st->internal_vars.find(m);
@@ -670,13 +793,21 @@ bool detach_and_bump_cuda_step_direct_outputs(
                     }
                 }
             }
+            if (is_other_thread && (became_multi_thread || has_ext)
+                    && dev.index >= 0 && dev.index < 64
+                    && !(synced_cross_thread_devices & (1ull << dev.index))) {
+                // The single per-device compute handoff event can be overwritten
+                // by an intervening user-stream release on the owner thread, or
+                // the owner thread may already have exited. Synchronize the
+                // device once on the cross-thread transition so the producer
+                // PTDS has finished writing `graph_outs` before CoW detachment
+                // or subsequent graph reuse.
+                DeviceWaitScope wait;
+                backend_synchronize(dev);
+                synced_cross_thread_devices |= (1ull << dev.index);
+            }
             if (!has_ext || !old_storage || total_bytes == 0) continue;
 
-            Allocator* reg_alloc = get_regular_allocator(dev, false);
-            Allocation fresh(reg_alloc, total_bytes);
-            VarStoragePtr new_storage;
-            bool copy_launched = false;
-            bool committed = false;
             if (!stream_acquired) backend_compute_stream_acquire();
             struct StreamReleaseGuard {
                 Device dev;
@@ -687,10 +818,33 @@ bool detach_and_bump_cuda_step_direct_outputs(
                     }
                 }
             } stream_guard{dev, !stream_acquired};
+            // Direct outputs were produced on PTDS; relay onto PTDS when a
+            // non-default user stream is active (reentrant no-op if caller
+            // already entered LegacyPerThreadStreamRelayScope).
+            LegacyPerThreadStreamRelayScope ptds_relay(dev.index);
 
-            // Declared AFTER `old_storage`, `fresh`, `new_storage`, and
-            // `stream_guard` so any aborted or exceptional exit synchronizes
-            // the compute stream BEFORE releasing the stream or either buffer.
+            Allocator* reg_alloc = get_regular_allocator(dev, false);
+            Allocation fresh(reg_alloc, total_bytes);
+            if (is_other_thread) {
+                // Cross-thread CoW: detached aliases belong to `st->owner_ptds_tag`'s
+                // PTDS, which this thread cannot fence with a local PTDS event on
+                // free. Quarantine `fresh` to `kStreamMulti` so no stream recycles
+                // it before a verified device sync.
+                sfrl_record_block_stream(fresh.allocator, fresh.allocation, ~uint64(0));
+            } else if (backend_compute_stream_has_active_user_stream()) {
+                // Same-thread user-stream CoW: SFRL tags `fresh` with the active
+                // user stream even inside LegacyPerThreadStreamRelayScope, whereas
+                // detached direct outputs remain consumed on this thread's PTDS.
+                // Record PTDS so freeing on PTDS fences both streams.
+                sfrl_record_block_stream(fresh.allocator, fresh.allocation, 0);
+            }
+            VarStoragePtr new_storage;
+            bool copy_launched = false;
+            bool committed = false;
+
+            // Declared AFTER `old_storage`, `stream_guard`, `ptds_relay`,
+            // `fresh`, and `new_storage` so any aborted or exceptional exit
+            // synchronizes PTDS BEFORE freeing buffers or releasing the stream.
             struct CopyAbortFence {
                 Device dev;
                 bool& copy_launched;
@@ -800,6 +954,8 @@ bool detach_and_bump_cuda_step_direct_outputs(
         }
     }
 
+    if (became_multi_thread)
+        st->multi_thread = true;
     if (!force_detach) {
         for (VarHolder* out_h : graph_outs) {
             if (out_h && out_h->var && out_h->var->peek_storage_version())
@@ -1261,8 +1417,15 @@ bool prepare_cuda_step_direct_outputs(PyObject* state_capsule, PyObject* graph_o
             ptrs.push_back(GET_RAW_PTR(VarHolder, items[i]));
     }
     ExecutorEntryScope entry;
+    uint64 synced_cross_thread_devices = sync_cuda_step_cross_thread_devices(sp->get(), ptrs);
     materialize_cuda_step_output_readers(ptrs);
-    return detach_and_bump_cuda_step_direct_outputs(sp->get(), ptrs, force_detach, false);
+    const bool allow_direct = detach_and_bump_cuda_step_direct_outputs(
+        sp->get(), ptrs, force_detach, false, synced_cross_thread_devices);
+    if ((*sp)->multi_thread) {
+        (*sp)->last_launch_ptds_tag = current_thread_ptds_tag();
+        (*sp)->last_launch_event_recorded = false;
+    }
+    return allow_direct;
 }
 
 PyObject* build_fast_cuda_step_replay(
@@ -1714,6 +1877,7 @@ PyObject* try_fast_cuda_step_replay(PyObject* capsule, PyObject* args, PyObject*
         return x <= y ? y - x < a->size : x - y < b->size;
     };
 
+    uint64 synced_cross_thread_devices = 0;
     vector<Var*> destinations;
     destinations.reserve(n_inputs);
 
@@ -1774,6 +1938,9 @@ PyObject* try_fast_cuda_step_replay(PyObject* capsule, PyObject* args, PyObject*
                 KeepZeroScope() { keep_graph = 0; }
                 ~KeepZeroScope() { keep_graph = previous; }
             } keep_zero;
+            synced_cross_thread_devices = sync_cuda_step_cross_thread_devices(
+                state->direct_out_state.get(), state->graph_outs,
+                synced_cross_thread_devices, &device);
             materialize_step_values(pending, false);
             if (!std::all_of(pending.begin(), pending.end(), ready_on_device))
                 Py_RETURN_NONE;
@@ -1796,6 +1963,9 @@ PyObject* try_fast_cuda_step_replay(PyObject* capsule, PyObject* args, PyObject*
     // outputs before running prologue hooks or launching into graph buffers.
     {
         ExecutorEntryScope entry;
+        synced_cross_thread_devices = sync_cuda_step_cross_thread_devices(
+            state->direct_out_state.get(), state->graph_outs,
+            synced_cross_thread_devices, &device);
         if (materialize_cuda_step_output_readers(state->graph_outs)) {
             if (graph_leaves_moved(state->graph_handle)) Py_RETURN_NONE;
         }
@@ -1841,12 +2011,8 @@ PyObject* try_fast_cuda_step_replay(PyObject* capsule, PyObject* args, PyObject*
         // When a non-default user stream is active, never hand out a direct
         // alias to fixed graph output buffers (a subsequent replay on another
         // stream could overwrite them while this stream is still reading).
-        allow_direct_out = !user_stream_active && detach_and_bump_cuda_step_direct_outputs(
-            state->direct_out_state.get(), state->graph_outs, false, true);
-        if (user_stream_active) {
-            detach_and_bump_cuda_step_direct_outputs(
-                state->direct_out_state.get(), state->graph_outs, true, true);
-        }
+        allow_direct_out = cuda_step_allows_direct_output(
+            state->direct_out_state.get(), user_stream_active);
         // Pre-allocate snapshot buffers on the caller's active stream before
         // entering the PTDS replay relay so returned tensors stay owned by it.
         vector<bool> direct_mask(n_outs, false);
@@ -1881,18 +2047,75 @@ PyObject* try_fast_cuda_step_replay(PyObject* capsule, PyObject* args, PyObject*
                 explicit StreamScope(int d) : dev_index(d) {
                     backend_compute_stream_acquire();
                 }
-                ~StreamScope() {
+                ~StreamScope() noexcept {
                     if (dev_index >= 0 && dev_index < 64) {
                         try {
                             backend_compute_stream_release(1ull << dev_index);
                         } catch (const std::exception& error) {
                             LOGe << "Fast step replay stream release failed: " << error.what();
-                        }
+                        } catch (...) {}
                     }
                 }
+                StreamScope(const StreamScope&) = delete;
+                StreamScope& operator=(const StreamScope&) = delete;
             } stream_scope(device.index);
 
             LegacyPerThreadStreamRelayScope ptds_relay(device.index);
+
+            const bool actual_allow_direct = detach_and_bump_cuda_step_direct_outputs(
+                state->direct_out_state.get(), state->graph_outs,
+                user_stream_active, /*stream_acquired=*/true,
+                synced_cross_thread_devices);
+            ASSERT(actual_allow_direct == allow_direct_out);
+
+            // Order this thread's PTDS after the previous thread's replay before
+            // overwriting fixed graph inputs or re-launching (handles repeated
+            // cross-thread replays even if an unrelated user-stream op overwrote
+            // the global compute handoff event, and covers callers on a user stream
+            // whose earlier wait ran on the user stream rather than PTDS).
+            synced_cross_thread_devices = sync_cuda_step_cross_thread_devices(
+                state->direct_out_state.get(), state->graph_outs,
+                synced_cross_thread_devices, &device);
+
+            // Armed before the first potentially asynchronous fixed-buffer write
+            // so even partial input staging or a throwing post-launch release
+            // publishes completion on this thread's PTDS before unwind exits.
+            struct LaunchEventRecorder {
+                CudaStepDirectOutState* st;
+                Device dev;
+                bool armed = true;
+                void record() {
+                    if (!armed || !st) return;
+                    armed = false;
+                    st->last_launch_ptds_tag = current_thread_ptds_tag();
+                    if (!st->multi_thread) return;
+                    st->last_launch_event_recorded = false;
+                    const auto& ops = backend_ops(dev.backend);
+                    if (!ops.event_create || !ops.event_record) return;
+                    if (!st->last_launch_event.handle) {
+                        st->last_launch_event = backend_event(dev);
+                    }
+                    if (st->last_launch_event.handle) {
+                        ops.event_record(
+                            st->last_launch_event,
+                            backend_stream(dev, BackendStreamKind::Compute));
+                        st->last_launch_event_recorded = true;
+                    }
+                }
+                ~LaunchEventRecorder() noexcept {
+                    if (!armed || !st) return;
+                    try {
+                        record();
+                    } catch (const std::exception& error) {
+                        LOGe << "Fast step replay launch event record failed: " << error.what();
+                        st->last_launch_event_recorded = false;
+                    } catch (...) {
+                        st->last_launch_event_recorded = false;
+                    }
+                }
+                LaunchEventRecorder(const LaunchEventRecorder&) = delete;
+                LaunchEventRecorder& operator=(const LaunchEventRecorder&) = delete;
+            } launch_event_recorder{state->direct_out_state.get(), device, true};
 
             for (size_t i = 0; i < n_inputs; ++i) {
                 state->targets[i]->record_inplace_write();
@@ -1923,6 +2146,7 @@ PyObject* try_fast_cuda_step_replay(PyObject* capsule, PyObject* args, PyObject*
                 backend_copy(snapshots[i]->mem_ptr, device, val->mem_ptr, device, val->size, true);
                 snapshots[i]->finish_pending_liveness();
             }
+            launch_event_recorder.record();
             ptds_relay.finish();
         }
     }
