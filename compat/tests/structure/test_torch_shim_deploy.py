@@ -243,6 +243,158 @@ class TestTorchShimDeploy(unittest.TestCase):
         self.assertIn("modified: flash_attn/flash_attn_interface.py", output.getvalue())
         self.assertIn("missing: torchaudio/__init__.py", output.getvalue())
 
+    def test_deploy_refuses_a_distribution_owned_path_before_any_write(self):
+        for relative in ("torch/__init__.py", "torchaudio/__init__.py"):
+            with self.subTest(path=relative), tempfile.TemporaryDirectory() as folder:
+                target = Path(folder)
+                record = target / "torch-2.0.dist-info" / "RECORD"
+                record.parent.mkdir()
+                record.write_text(relative + ",,\n", encoding="utf-8")
+                owned = target / relative
+                owned.parent.mkdir()
+                owned.write_bytes(b"original")
+                with self.assertRaisesRegex(RuntimeError, "owned by torch-2.0"):
+                    deploy_module.deploy(target)
+                self.assertEqual(owned.read_bytes(), b"original")
+                self.assertEqual({p for p in target.rglob("*") if p.is_file()}, {owned, record})
+
+    def test_deploy_refuses_unknown_torch_but_repairs_a_prior_shim(self):
+        with tempfile.TemporaryDirectory() as folder:
+            entry = Path(folder) / "torch" / "__init__.py"
+            entry.parent.mkdir()
+            entry.write_bytes(b"original")
+            with self.assertRaisesRegex(RuntimeError, "unmanaged"):
+                deploy_module.deploy(folder)
+            self.assertEqual(entry.read_bytes(), b"original")
+        target = self._deployed_target()
+        (target / "torch" / "__init__.py").write_bytes(b"damaged")
+        deploy_module.deploy(target)
+        self.assertEqual(deploy_module.check_details(target)[1], [])
+
+    def _make_custom_resource_root(self, root, *, torch_version, torch_summary, entry_body):
+        (root / "torch").mkdir(parents=True, exist_ok=True)
+        (root / "torch" / "__init__.py").write_text(entry_body, encoding="utf-8")
+        for stub_pkg, body in (
+            ("flash_attn", "STUB = 'fa'\n"),
+            ("torch_xla", "STUB = 'xla'\n"),
+        ):
+            pkg_dir = root / "stubs" / stub_pkg
+            pkg_dir.mkdir(parents=True, exist_ok=True)
+            (pkg_dir / "__init__.py").write_text(body, encoding="utf-8")
+        meta_dir = root / "torch_dist_info"
+        meta_dir.mkdir(exist_ok=True)
+        (meta_dir / "METADATA").write_text(
+            f"Metadata-Version: 2.1\nName: torch\nVersion: {torch_version}\nSummary: {torch_summary}\n",
+            encoding="utf-8",
+        )
+        (meta_dir / "top_level.txt").write_text("torch\n", encoding="utf-8")
+        for dirname, pkg_name, ver, top_pkg in (
+            ("flash_attn_dist_info", "flash-attn", "2.7.4.post1", "flash_attn"),
+            ("torchvision_dist_info", "torchvision", "0.26.0", "torchvision"),
+            ("torchcodec_dist_info", "torchcodec", "0.10.0", "torchcodec"),
+        ):
+            d = root / dirname
+            d.mkdir(exist_ok=True)
+            (d / "METADATA").write_text(
+                f"Metadata-Version: 2.1\nName: {pkg_name}\nVersion: {ver}\n"
+                f"Summary: Jittor-backed {pkg_name} compatibility surface\n",
+                encoding="utf-8",
+            )
+            (d / "top_level.txt").write_text(f"{top_pkg}\n", encoding="utf-8")
+
+    def test_deploy_supports_cross_version_and_same_version_metadata_upgrades(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            src_v1 = base / "src_v1"
+            src_v2 = base / "src_v2"
+            src_v2_meta = base / "src_v2_meta"
+            target = base / "site"
+            self._make_custom_resource_root(
+                src_v1,
+                torch_version="2.11.0",
+                torch_summary="Independent Torch frontend over the Jittor native runtime",
+                entry_body='"""jittor.compat.torch v1"""\nV = 1\n',
+            )
+            self._make_custom_resource_root(
+                src_v2,
+                torch_version="2.12.0",
+                torch_summary="Independent Torch frontend over the Jittor native runtime",
+                entry_body='"""jittor.compat.torch v2"""\nV = 2\n',
+            )
+            self._make_custom_resource_root(
+                src_v2_meta,
+                torch_version="2.12.0",
+                torch_summary="Independent Torch frontend over the Jittor native runtime (rev 2)",
+                entry_body='"""jittor.compat.torch v2"""\nV = 2\n',
+            )
+
+            deploy_module.deploy(target, resource_root=src_v1)
+            self.assertTrue((target / "torch-2.11.0.dist-info" / "METADATA").is_file())
+            self.assertTrue((target / deploy_module.MANIFEST_FILENAME).is_file())
+
+            # Cross-version upgrade (2.11.0 -> 2.12.0) must succeed and retire old dist-info.
+            deploy_module.deploy(target, resource_root=src_v2)
+            self.assertEqual(deploy_module.check_details(target, resource_root=src_v2)[1], [])
+            self.assertEqual((target / "torch" / "__init__.py").read_text(encoding="utf-8"), '"""jittor.compat.torch v2"""\nV = 2\n')
+            self.assertTrue((target / "torch-2.12.0.dist-info" / "METADATA").is_file())
+            self.assertFalse((target / "torch-2.11.0.dist-info").exists())
+
+            # Same-version METADATA content change must also succeed cleanly.
+            deploy_module.deploy(target, resource_root=src_v2_meta)
+            self.assertEqual(deploy_module.check_details(target, resource_root=src_v2_meta)[1], [])
+            self.assertIn(
+                "(rev 2)",
+                (target / "torch-2.12.0.dist-info" / "METADATA").read_text(encoding="utf-8"),
+            )
+
+    def test_deploy_refuses_unmanaged_torch_xla_even_after_prior_default_deploy(self):
+        target = self._deployed_target()
+        external_xla = target / "torch_xla" / "__init__.py"
+        external_xla.parent.mkdir()
+        external_xla.write_bytes(b"# external torch_xla")
+        with self.assertRaisesRegex(RuntimeError, "unmanaged"):
+            deploy_module.deploy(target, include_xla=True)
+        self.assertEqual(external_xla.read_bytes(), b"# external torch_xla")
+        self.assertFalse((target / "torch_xla" / "core" / "xla_model.py").exists())
+
+    def test_deploy_migrates_legacy_pre_manifest_shim_and_refuses_unmanaged_xla(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            src_old = base / "src_old"
+            src_new = base / "src_new"
+            target = base / "site"
+            self._make_custom_resource_root(
+                src_old,
+                torch_version="2.10.0",
+                torch_summary="Independent Torch frontend over the Jittor native runtime",
+                entry_body='"""jittor.compat.torch legacy"""\nV = 0\n',
+            )
+            self._make_custom_resource_root(
+                src_new,
+                torch_version="2.11.0",
+                torch_summary="Independent Torch frontend over the Jittor native runtime",
+                entry_body='"""jittor.compat.torch current"""\nV = 1\n',
+            )
+            # Simulate a pre-manifest deployment by removing the manifest file.
+            deploy_module.deploy(target, resource_root=src_old)
+            (target / deploy_module.MANIFEST_FILENAME).unlink()
+
+            # Unmanaged torch_xla must still be refused during legacy migration.
+            ext_xla = target / "torch_xla" / "__init__.py"
+            ext_xla.parent.mkdir()
+            ext_xla.write_bytes(b"# external xla")
+            with self.assertRaisesRegex(RuntimeError, "unmanaged"):
+                deploy_module.deploy(target, resource_root=src_new, include_xla=True)
+            self.assertEqual(ext_xla.read_bytes(), b"# external xla")
+
+            # Default legacy migration upgrades core shim files, retires old dist-info,
+            # writes the manifest, and leaves the foreign torch_xla untouched.
+            deploy_module.deploy(target, resource_root=src_new, include_xla=False)
+            self.assertTrue((target / deploy_module.MANIFEST_FILENAME).is_file())
+            self.assertFalse((target / "torch-2.10.0.dist-info").exists())
+            self.assertTrue((target / "torch-2.11.0.dist-info" / "METADATA").is_file())
+            self.assertEqual(ext_xla.read_bytes(), b"# external xla")
+
     def test_repeated_deploy_is_byte_identical(self):
         target = self._deployed_target()
         first = {

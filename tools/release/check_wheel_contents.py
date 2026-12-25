@@ -45,6 +45,9 @@ REQUIRED_MEMBERS = (
     "jittor/backends/acl/kernels/kv_cache.py",
 )
 
+COMPAT_ENTRY_PATH = "jittor_compat_entry.pth"
+COMPAT_ENTRY = "jittor/compat/shim/_entry/torch/__init__.py"
+COMPAT_SOURCE = "jittor/compat/shim/resources/torch/__init__.py"
 COMPAT_REQUIRED_MEMBERS = (
     "jittor/compat/__init__.py",
     "jittor/compat/shim/__init__.py",
@@ -52,7 +55,9 @@ COMPAT_REQUIRED_MEMBERS = (
     "jittor/compat/shim/cpp_extension/include/ATen/cuda/detail/UnpackRaw.cuh",
     "jittor/compat/shim/resources/stubs/flash_attn/flash_attn_interface.py",
     "jittor/compat/triton/deploy.py",
-    "torch/__init__.py",
+    COMPAT_ENTRY_PATH,
+    COMPAT_ENTRY,
+    COMPAT_SOURCE,
 )
 
 FORBIDDEN_DIRECTORY_NAMES = frozenset(
@@ -402,11 +407,25 @@ def _candidate_issues(members, extra_required, profile="core"):
     required.update(extra_required)
     for name in sorted(required - names):
         issues.append("required wheel member is missing: {}".format(name))
+    if profile == "compat":
+        path_hash = hashlib.sha256(b"jittor/compat/shim/_entry\n").hexdigest()
+        if members.get(COMPAT_ENTRY_PATH) != path_hash:
+            issues.append("invalid fallback path in " + COMPAT_ENTRY_PATH)
+        top_level = [digest for name, digest in members.items()
+                     if name.count("/") == 1 and name.endswith(".dist-info/top_level.txt")]
+        if len(top_level) != 1 or top_level[0] not in {
+            hashlib.sha256(end).hexdigest() for end in (b"jittor\n", b"jittor\r\n")
+        }:
+            issues.append("compat top_level.txt must list only jittor")
+        if members.get(COMPAT_ENTRY) != members.get(COMPAT_SOURCE):
+            issues.append("fallback torch entry differs from the deploy resource")
     for name in sorted(names):
         if profile == "core" and name.startswith(("jittor/compat/", "torch/")):
             issues.append("compatibility member in core wheel: {}".format(name))
         if profile == "compat" and not (
-            name.startswith(("jittor/compat/", "torch/"))
+            (name.startswith("jittor/compat/")
+             and (not name.startswith("jittor/compat/shim/_entry/") or name == COMPAT_ENTRY))
+            or name == COMPAT_ENTRY_PATH
             or PurePosixPath(name).parts[0].endswith(".dist-info")
         ):
             issues.append("non-compatibility member in compat wheel: {}".format(name))

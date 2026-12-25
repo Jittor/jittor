@@ -17,11 +17,14 @@ It copies:
 
 Idempotent and safe to re-run after editing the packaged resources.
 """
+import csv
 import hashlib
+import json
 import os
 import sys
 import shutil
 import sysconfig
+import tempfile
 
 try:
     from .preflight import resources_root
@@ -363,6 +366,219 @@ def _remove_stale_xla(target, resource_root):
     shutil.rmtree(package)
 
 
+MANIFEST_FILENAME = ".jittor-torch-shim-manifest.json"
+_LEGACY_SHIM_DIST_PREFIXES = ("torch-", "flash_attn-", "torchvision-", "torchcodec-")
+
+
+def _rel_posix(target, path):
+    return os.path.relpath(path, target).replace(os.sep, "/")
+
+
+def _rel_key(relative_posix):
+    return os.path.normcase(relative_posix)
+
+
+def _load_manifest(target):
+    """Load the per-file shim ownership manifest when present."""
+    manifest_path = os.path.join(target, MANIFEST_FILENAME)
+    if not os.path.lexists(manifest_path):
+        return False, {}
+    if os.path.islink(manifest_path) or not os.path.isfile(manifest_path):
+        raise RuntimeError("unsafe deployment manifest: " + manifest_path)
+    try:
+        with open(manifest_path, encoding="utf-8") as stream:
+            payload = json.load(stream)
+    except (OSError, ValueError) as exc:
+        raise RuntimeError("corrupt deployment manifest: " + manifest_path) from exc
+    if (
+        not isinstance(payload, dict)
+        or payload.get("version") != 1
+        or not isinstance(payload.get("files"), dict)
+    ):
+        raise RuntimeError("invalid deployment manifest format: " + manifest_path)
+    owned = {}
+    for rel, digest in payload["files"].items():
+        if not isinstance(rel, str) or not rel or not isinstance(digest, str):
+            raise RuntimeError("invalid entry in deployment manifest: " + manifest_path)
+        parts = rel.replace("\\", "/").split("/")
+        for part in parts:
+            _safe_component(part, "manifest")
+        norm_rel = "/".join(parts)
+        owned[_rel_key(norm_rel)] = (norm_rel, digest)
+    return True, owned
+
+
+def _write_manifest(target, plan):
+    """Atomically record every file path and SHA-256 owned by this shim deploy."""
+    files = {}
+    for _src, dst in plan:
+        rel = _rel_posix(target, dst)
+        files[rel] = _sha256(dst)
+    payload = json.dumps({"version": 1, "files": dict(sorted(files.items()))}, indent=2) + "\n"
+    manifest_path = os.path.join(target, MANIFEST_FILENAME)
+    if os.path.lexists(manifest_path) and (
+        os.path.islink(manifest_path) or not os.path.isfile(manifest_path)
+    ):
+        raise RuntimeError("unsafe deployment manifest: " + manifest_path)
+    fd, tmp_path = tempfile.mkstemp(prefix=".jittor-shim-manifest-", suffix=".tmp", dir=target)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
+            stream.write(payload)
+        os.replace(tmp_path, manifest_path)
+    except Exception:
+        if os.path.lexists(tmp_path):
+            os.unlink(tmp_path)
+        raise
+
+
+def _is_legacy_shim_dist_info(target, dirname):
+    """Identify a pre-manifest dist-info directory written by jittor-torch-shim."""
+    lower = dirname.lower()
+    if not lower.endswith(".dist-info") or not any(
+        lower.startswith(prefix) for prefix in _LEGACY_SHIM_DIST_PREFIXES
+    ):
+        return False
+    dist_dir = os.path.join(target, dirname)
+    if os.path.islink(dist_dir) or not os.path.isdir(dist_dir):
+        return False
+    entries = [name for name in os.listdir(dist_dir) if name != "__pycache__"]
+    if "RECORD" in entries or not entries:
+        return False
+    if any(name not in ("METADATA", "top_level.txt") for name in entries):
+        return False
+    meta = os.path.join(dist_dir, "METADATA")
+    if os.path.islink(meta) or not os.path.isfile(meta) or os.stat(meta).st_nlink > 1:
+        return False
+    try:
+        with open(meta, encoding="utf-8", errors="replace") as stream:
+            for line in stream:
+                if line.lower().startswith("summary:") and "jittor" in line.lower():
+                    return True
+    except OSError:
+        return False
+    return False
+
+
+def _is_legacy_shim_torch_entry(target):
+    entry = os.path.join(target, "torch", "__init__.py")
+    if not os.path.lexists(entry):
+        return True
+    if os.path.islink(entry) or not os.path.isfile(entry) or os.stat(entry).st_nlink > 1:
+        return False
+    try:
+        with open(entry, encoding="utf-8", errors="replace") as stream:
+            content = stream.read(4096)
+    except OSError:
+        return False
+    return "jittor.compat" in content
+
+
+def _check_ownership(target, plan):
+    """Reject collisions before copying even the first shim file."""
+    if not os.path.isdir(target):
+        return False, {}, []
+    destinations = {_rel_key(_rel_posix(target, dst)) for _, dst in plan}
+    for name in os.listdir(target):
+        if not name.lower().endswith(".dist-info"):
+            continue
+        record = os.path.join(target, name, "RECORD")
+        if not os.path.isfile(record):
+            continue
+        with open(record, encoding="utf-8", newline="") as stream:
+            for row in csv.reader(stream):
+                if row and _rel_key(os.path.normpath(row[0]).replace(os.sep, "/")) in destinations:
+                    raise RuntimeError(
+                        "refusing to overwrite {} owned by {}. Use a separate shim target."
+                        .format(row[0], name)
+                    )
+
+    has_manifest, owned = _load_manifest(target)
+    if has_manifest:
+        for _src, dst in plan:
+            if not os.path.exists(dst):
+                continue
+            rel_key = _rel_key(_rel_posix(target, dst))
+            if os.stat(dst).st_nlink > 1 or rel_key not in owned:
+                raise RuntimeError("refusing to replace an unmanaged file: " + dst)
+        return True, owned, []
+
+    # Pre-manifest migration: allow upgrading a prior shim deployment only when
+    # its Jittor-authored .dist-info metadata (without wheel RECORD) and torch
+    # entrypoint are verified. Never overwrite unmanaged optional stubs.
+    legacy_dirs = [
+        name for name in sorted(os.listdir(target))
+        if _is_legacy_shim_dist_info(target, name)
+    ]
+    legacy_dir_keys = {os.path.normcase(name) for name in legacy_dirs}
+    legacy_active = (
+        any(name.lower().startswith("torch-") for name in legacy_dirs)
+        and _is_legacy_shim_torch_entry(target)
+    )
+    for src, dst in plan:
+        if not os.path.exists(dst):
+            continue
+        if os.stat(dst).st_nlink > 1:
+            raise RuntimeError("refusing to replace an unmanaged file: " + dst)
+        rel = _rel_posix(target, dst)
+        top = rel.split("/", 1)[0]
+        if top.lower().endswith(".dist-info"):
+            allowed = os.path.normcase(top) in legacy_dir_keys
+        elif top in OPTIONAL_STUBS:
+            allowed = legacy_active and _sha256(src) == _sha256(dst)
+        else:
+            allowed = legacy_active
+        if not allowed:
+            raise RuntimeError("refusing to replace an unmanaged file: " + dst)
+    return False, {}, legacy_dirs
+
+
+def _retire_stale_dist_info(target, plan, has_manifest, owned, legacy_dirs):
+    """Remove superseded shim .dist-info metadata after a version upgrade."""
+    planned_keys = {_rel_key(_rel_posix(target, dst)) for _src, dst in plan}
+    stale_dirs = set()
+    if has_manifest:
+        for rel_key, (rel_posix, _digest) in owned.items():
+            if rel_key in planned_keys:
+                continue
+            top = rel_posix.split("/", 1)[0]
+            if not top.lower().endswith(".dist-info"):
+                continue
+            dist_dir = os.path.join(target, top)
+            if os.path.isfile(os.path.join(dist_dir, "RECORD")):
+                continue
+            stale_path = os.path.join(target, *rel_posix.split("/"))
+            if (
+                os.path.isfile(stale_path)
+                and not os.path.islink(stale_path)
+                and os.stat(stale_path).st_nlink == 1
+            ):
+                os.unlink(stale_path)
+                stale_dirs.add(dist_dir)
+    else:
+        planned_dirs = {
+            os.path.normcase(_rel_posix(target, dst).split("/", 1)[0])
+            for _src, dst in plan
+        }
+        for name in legacy_dirs:
+            if os.path.normcase(name) in planned_dirs:
+                continue
+            dist_dir = os.path.join(target, name)
+            if os.path.isfile(os.path.join(dist_dir, "RECORD")):
+                continue
+            for filename in ("METADATA", "top_level.txt"):
+                stale_path = os.path.join(dist_dir, filename)
+                if (
+                    os.path.isfile(stale_path)
+                    and not os.path.islink(stale_path)
+                    and os.stat(stale_path).st_nlink == 1
+                ):
+                    os.unlink(stale_path)
+            stale_dirs.add(dist_dir)
+    for dist_dir in stale_dirs:
+        if os.path.isdir(dist_dir) and not os.listdir(dist_dir):
+            os.rmdir(dist_dir)
+
+
 def deploy(target=None, resource_root=None, include_xla=False):
     requested_target = target or _default_site_packages()
     normalised_target = _normalise_target(requested_target)
@@ -375,13 +591,16 @@ def deploy(target=None, resource_root=None, include_xla=False):
     for src, dst in plan:
         _ensure_safe_parent(normalised_target, dst)
         _ensure_distinct_files(src, dst)
+    has_manifest, owned, legacy_dirs = _check_ownership(normalised_target, plan)
     os.makedirs(normalised_target, exist_ok=True)
     for src, dst in plan:
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         shutil.copyfile(src, dst)
         done.append(_reported_path(requested_target, normalised_target, dst))
+    _retire_stale_dist_info(normalised_target, plan, has_manifest, owned, legacy_dirs)
     if not include_xla:
         _remove_stale_xla(normalised_target, resource_root)
+    _write_manifest(normalised_target, plan)
     return requested_target, done
 
 
