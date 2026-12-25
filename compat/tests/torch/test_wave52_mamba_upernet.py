@@ -29,8 +29,15 @@ from torch import nn
 from torch.nn import functional as F
 
 import jittor as jt
+from _helpers import capability as _test_capability
 from jittor._runtime.fallback import forbid_backend_fallbacks
 from jittor.nn.functional._layout import channels_last_source, channels_last_view
+
+
+@pytest.fixture(autouse=True)
+def _require_cuda_kernel(request):
+    if request.node.get_closest_marker("cuda") is not None:
+        _test_capability.require_accelerator("cuda")
 
 
 def _make_nhwc(arr_nchw, dtype, device="cuda"):
@@ -773,3 +780,36 @@ def test_ssm_scan_materialized_projection_requires_one_regular_allocation():
         assert out.sync().location() == "device"
         expected = packed[:, :, 1:3].sum(-1) * np.arange(1, 5)
         np.testing.assert_array_equal(out.numpy(), np.stack([expected, expected], axis=1))
+
+
+@pytest.mark.cuda
+def test_ssm_scan_completed_parameter_needs_dense_state_and_invariant_batch_and_time():
+    from _helpers.capability import require_accelerator
+    from jittor.backends.cuda.kernels.nn.ssm_scan_cuda import _try_match_discretized
+
+    require_accelerator("cuda")
+    with jt.flag_scope(use_cuda=1, no_grad=1, amp_reg=0, auto_flush_ops=0), forbid_backend_fallbacks():
+        shape = (2, 3, 6, 4)
+        values = np.arange(12, dtype=np.float32).reshape(1, 3, 1, 4)
+        param = jt.array(values).sync()
+
+        def match(expanded):
+            dt = jt.ones((2, 3, 6)).reshape(2, 3, 6, 1).broadcast(shape)
+            x = jt.full((2, 3, 6), 0.5, dtype="float32").reshape(2, 3, 6, 1).broadcast(shape)
+            b = jt.ones((2, 6, 4)).reshape(2, 1, 6, 4).broadcast(shape)
+            return _try_match_discretized(jt.exp(expanded * dt), (b * x) * dt, *shape)
+
+        completed = param.broadcast(shape)
+        assert completed.is_finished and not completed._producer_op()
+        fused = match(completed)
+        assert fused is not None and fused["mul_order"] == 2
+        assert fused["a_param"]._same_step_storage(param)
+        np.testing.assert_array_equal(fused["a_param"].numpy(), values)
+
+        # Neither a varying axis nor an arbitrary slice can be flattened as A[d, n].
+        for sizes in ((2, 3, 1, 4), (1, 3, 6, 4), (1, 3, 1, 5)):
+            data = np.arange(np.prod(sizes), dtype=np.float32).reshape(sizes)
+            operand = jt.array(data).sync()
+            assert match(operand[:, :, :, :4].broadcast(shape)) is None
+        shifted = jt.array(np.arange(16, dtype=np.float32).reshape(1, 4, 1, 4)).sync()
+        assert match(shifted[:, 1:, :, :].broadcast(shape)) is None

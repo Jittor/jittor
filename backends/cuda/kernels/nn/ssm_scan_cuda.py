@@ -338,6 +338,19 @@ def _try_match_discretized(a_root, u_root, B, D, L, N):
     for var, _, sh4 in (p0, p1):
         if sh4 == (1, D, 1, N) and a_var is None:
             a_var = var
+        elif (sh4 == exp_shape and a_var is None and var.is_finished
+              and tuple(var.shape) == exp_shape and var._mem_ptr_now):
+            # A completed broadcast can lose its producer. Recover A[d, n]
+            # only if every batch and time step reads the same dense matrix.
+            sb, sd, st, sn = var._storage_strides()
+            if (var._storage_offset() == 0 and (B == 1 or sb == 0) and st == 0
+                    and (D == 1 or sd == N) and (N == 1 or sn == 1)):
+                # Slicing leaves zero singleton strides, which would change
+                # the layout checked by step replay. Reshape an exact alias.
+                flat = var._storage_flat_view()
+                if (flat.dtype == var.dtype and flat.numel() == D * N
+                        and flat._storage_is_contiguous() and flat._storage_offset() == 0):
+                    a_var = flat.reshape((1, D, 1, N))
         elif sh4 == (B, D, L, 1) and dt_var is None:
             dt_var = var
     if a_var is None or dt_var is None:
