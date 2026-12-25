@@ -490,6 +490,8 @@ _CUDA_FAST_ZEROS = (None if jt.compiler.has_rocm else getattr(jt.core, "_cuda_fa
 _MAKE_FAST_EMPTY = getattr(jt.core, "_make_fast_empty", None)
 _MAKE_FAST_ZEROS = getattr(jt.core, "_make_fast_zeros", None)
 _EMPTY_FAST_KWARGS = frozenset(("dtype", "device", "requires_grad"))
+_EMPTY_LIKE_FAST_KWARGS = frozenset(("dtype", "device", "requires_grad", "pin_memory", "memory_format"))
+_NANO_STRING_TYPE = type(jt.core.NanoString("float32"))
 _DEFAULT_EMPTY_IMPL = None
 _EMPTY_FAST_TARGET = None
 _EMPTY_DTYPE_CACHE = {}
@@ -870,30 +872,87 @@ def _cuda_like_delegate_matches(name, state):
     return _is_stock_constructor_partial(name, impl)
 
 
+def _try_cuda_fast_like(name, fast_fn, x, kwargs):
+    target = _EMPTY_FAST_TARGET
+    if target is None:
+        return None
+    _, tensor_type, namespace, state = target
+    if (type(x) is not tensor_type
+            or getattr(namespace, "Var", None) is not tensor_type
+            or getattr(x, "_is_meta", False)
+            or getattr(x, "_jittor_torch_meta", False)
+            or getattr(x, "_jittor_torch_meta_data", False)
+            or not _cuda_like_delegate_matches(name, state)):
+        return None
+    if not kwargs:
+        pb = int(x.placement_backend)
+        if (pb != 1 and (pb != -1 or not jt.flags.use_cuda)) or not x._storage_is_contiguous():
+            return None
+        req_dtype = x.dtype
+        dev_id = int(x.device_id)
+    else:
+        if len(kwargs) == 1 and "dtype" in kwargs:
+            pb = int(x.placement_backend)
+            if (pb != 1 and (pb != -1 or not jt.flags.use_cuda)) or not x._storage_is_contiguous():
+                return None
+            req_dtype = kwargs["dtype"]
+            if req_dtype is None:
+                req_dtype = x.dtype
+            dev_id = int(x.device_id)
+        else:
+            if (not (kwargs.keys() <= _EMPTY_LIKE_FAST_KWARGS)
+                    or kwargs.get("requires_grad", False) is not False
+                    or kwargs.get("pin_memory", False) is not False):
+                return None
+            mf = kwargs.get("memory_format")
+            if mf is None or mf == "preserve_format":
+                if not x._storage_is_contiguous():
+                    return None
+            elif mf != "contiguous_format":
+                return None
+            dev = kwargs.get("device")
+            if dev is None:
+                pb = int(x.placement_backend)
+                if pb != 1 and (pb != -1 or not jt.flags.use_cuda):
+                    return None
+                dev_id = int(x.device_id)
+            else:
+                dev_id = -1 if (type(dev) is str and dev == "cuda") else _parse_cuda_device_id(dev)
+                if dev_id < -1:
+                    return None
+            req_dtype = kwargs.get("dtype")
+            if req_dtype is None:
+                req_dtype = x.dtype
+    if type(req_dtype) is str:
+        dt_name = req_dtype
+    elif type(req_dtype) is _NANO_STRING_TYPE:
+        dt_name = str(req_dtype)
+    else:
+        try:
+            dt_name = _EMPTY_DTYPE_CACHE.get(req_dtype)
+        except TypeError:
+            dt_name = None
+        if dt_name is None:
+            try:
+                dt_name = _dtype_to_str(req_dtype)
+            except (TypeError, ValueError, KeyError, AttributeError):
+                return None
+            if type(dt_name) is str and len(_EMPTY_DTYPE_CACHE) < 128:
+                _EMPTY_DTYPE_CACHE[req_dtype] = dt_name
+    if type(dt_name) is str:
+        return fast_fn(tuple(x.shape), dt_name, tensor_type, dev_id)
+    return None
+
+
 def empty_like(*args, **kwargs):
     if _ROCM_FACTORY is not None and not kwargs and len(args) == 1:
         result = _fast_rocm_like("empty_like", args[0], -1)
         if result is not None:
             return result
-    if (not kwargs and len(args) == 1 and _CUDA_FAST_EMPTY is not None
-            and _EMPTY_FAST_TARGET is not None):
-        x = args[0]
-        _, tensor_type, namespace, state = _EMPTY_FAST_TARGET
-        if (type(x) is tensor_type
-                and getattr(namespace, "Var", None) is tensor_type
-                and not getattr(x, "_is_meta", False)
-                and not getattr(x, "_jittor_torch_meta", False)
-                and not getattr(x, "_jittor_torch_meta_data", False)
-                and int(x.placement_backend) in (1, 2) and x._storage_is_contiguous()
-                and _cuda_like_delegate_matches("empty_like", state)):
-            dt_name = _EMPTY_DTYPE_CACHE.get(x.dtype)
-            if dt_name is None:
-                dt_name = _dtype_to_str(x.dtype)
-                _EMPTY_DTYPE_CACHE[x.dtype] = dt_name
-            if dt_name is not None:
-                res = _CUDA_FAST_EMPTY(tuple(x.shape), dt_name, tensor_type, int(x.device_id))
-                if res is not None:
-                    return res
+    if len(args) == 1 and _CUDA_FAST_EMPTY is not None:
+        res = _try_cuda_fast_like("empty_like", _CUDA_FAST_EMPTY, args[0], kwargs)
+        if res is not None:
+            return res
     return _invoke_factory("empty_like", args, kwargs)
 
 
@@ -1252,25 +1311,10 @@ def zeros_like(*args, **kwargs):
         result = _fast_rocm_like("zeros_like", args[0], 0)
         if result is not None:
             return result
-    if (not kwargs and len(args) == 1 and _CUDA_FAST_ZEROS is not None
-            and _EMPTY_FAST_TARGET is not None):
-        x = args[0]
-        _, tensor_type, namespace, state = _EMPTY_FAST_TARGET
-        if (type(x) is tensor_type
-                and getattr(namespace, "Var", None) is tensor_type
-                and not getattr(x, "_is_meta", False)
-                and not getattr(x, "_jittor_torch_meta", False)
-                and not getattr(x, "_jittor_torch_meta_data", False)
-                and int(x.placement_backend) in (1, 2) and x._storage_is_contiguous()
-                and _cuda_like_delegate_matches("zeros_like", state)):
-            dt_name = _EMPTY_DTYPE_CACHE.get(x.dtype)
-            if dt_name is None:
-                dt_name = _dtype_to_str(x.dtype)
-                _EMPTY_DTYPE_CACHE[x.dtype] = dt_name
-            if dt_name is not None:
-                res = _CUDA_FAST_ZEROS(tuple(x.shape), dt_name, tensor_type, int(x.device_id))
-                if res is not None:
-                    return res
+    if len(args) == 1 and _CUDA_FAST_ZEROS is not None:
+        res = _try_cuda_fast_like("zeros_like", _CUDA_FAST_ZEROS, args[0], kwargs)
+        if res is not None:
+            return res
     return _invoke_factory("zeros_like", args, kwargs)
 
 

@@ -510,6 +510,8 @@ def _evict_at_config_state(dead_ref, cid, _state=_AUTOTUNER_CONFIG_STATE):
 
 def _install_fast_autotuner_hooks(at_mod, _backend=None):
     """Accelerate Triton Autotuner.run (cache hits) and Heuristics.run without altering semantics."""
+    _try_ufd_bkey_h = getattr(_backend, "_try_ultra_fast_direct_bkey", None) if _backend is not None else None
+    _compile_heur_fused = getattr(_backend, "_compile_heur_fused_fn", None) if _backend is not None else None
     Heur = getattr(at_mod, "Heuristics", None)
     if Heur is not None and not getattr(Heur, "_jt_fast_heuristics", False):
         orig_heur_run = Heur.run
@@ -522,7 +524,42 @@ def _install_fast_autotuner_hooks(at_mod, _backend=None):
                 # kwargs is a freshly constructed dict for this call.
                 for v, heur in values.items():
                     kwargs[v] = heur(kwargs)
-                return self.fn.run(**kwargs)
+                fused = getattr(self, "_jt_heur_fused", None)
+                if fused is not None:
+                    kw_keys = tuple(kwargs)
+                    flist = fused.get(kw_keys)
+                    if flist is not None:
+                        if len(flist) == 1:
+                            if flist[0](self, kwargs):
+                                return None
+                        else:
+                            for fi, ffn in enumerate(flist):
+                                if ffn(self, kwargs):
+                                    if fi > 1:
+                                        flist[0], flist[fi] = flist[fi], flist[0]
+                                    return None
+                fn = self.fn
+                hcache = getattr(fn, "_jt_hot_direct_cache", None)
+                if hcache is not None and _try_ufd_bkey_h is not None:
+                    full_kw_keys = tuple(kwargs)
+                    grid = kwargs.pop("grid", None)
+                    warmup = kwargs.pop("warmup", False)
+                    if grid is not None and not warmup:
+                        bkey = (0, tuple(kwargs), callable(grid))
+                        matched_desc = _try_ufd_bkey_h(fn, (), kwargs, grid, hcache, bkey)
+                        if matched_desc is not None:
+                            if _compile_heur_fused is not None:
+                                if fused is None:
+                                    fused = {}
+                                    self._jt_heur_fused = fused
+                                flist = fused.setdefault(full_kw_keys, [])
+                                if len(flist) < 16:
+                                    ffn = _compile_heur_fused(self, fn, full_kw_keys, matched_desc)
+                                    if ffn is not None:
+                                        flist.insert(0, ffn)
+                            return None
+                    return fn.run(grid=grid, warmup=warmup, **kwargs)
+                return fn.run(**kwargs)
             merged = dict(zip(self.arg_names, args))
             if kwargs:
                 merged.update(kwargs)
@@ -625,13 +662,13 @@ def _install_fast_autotuner_hooks(at_mod, _backend=None):
             if fused is not None and kw_keys:
                 flist = fused.get((len(args), kw_keys))
                 if flist is not None:
-                    fast = _get_fast_mod()
-                    if fast is not None:
-                        guard_def = _backend.GUARD_ENABLE
-                        jt_cur_dev, sync_fn, preserve_fn = _get_hot_hooks()
+                    if len(flist) == 1:
+                        if flist[0](self, args, kwargs):
+                            return None
+                    else:
                         for fi, ffn in enumerate(flist):
-                            if ffn(self, args, kwargs, fast, guard_def, jt_cur_dev, sync_fn, preserve_fn):
-                                if fi:
+                            if ffn(self, args, kwargs):
+                                if fi > 1:
                                     flist[0], flist[fi] = flist[fi], flist[0]
                                 return None
             cache = self.cache

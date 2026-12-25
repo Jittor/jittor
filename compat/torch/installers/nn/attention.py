@@ -15,12 +15,19 @@ from jittor.nn.functional.attention import (
     LAST_FUSED_KERNEL as _NATIVE_LAST_FUSED,
     LAST_GROUPED_KERNEL as _NATIVE_LAST_GROUPED,
 )
-from ....diagnostics import EXPECTED, swallowed, sdpa_flash_stats
+from ....diagnostics import EXPECTED, swallowed, sdpa_flash_stats, _sdpa_service
+from ..cuda.api import (
+    _SDP_BACKEND_FLAGS,
+    _api_cuda_backend_flash_sdp_enabled as _DEF_FLASH_SDP,
+    _api_cuda_backend_mem_efficient_sdp_enabled as _DEF_MEM_EFF_SDP,
+    _api_cuda_backend_math_sdp_enabled as _DEF_MATH_SDP,
+    _api_cuda_backend_cudnn_sdp_enabled as _DEF_CUDNN_SDP,
+)
 
 from ...context import get_install_context
 from ...fidelity import Fidelity, register_fidelity
 
-from jittor._runtime.environment import getenv as _getenv
+from jittor._runtime.environment import getenv as _getenv, _STATE as _ENV_STATE
 
 
 def _sdpa_static_backend_cache_enabled():
@@ -32,8 +39,53 @@ def _sdpa_flash_stats():
     return sdpa_flash_stats(jt)
 
 
+_SDPA_SERVICE_CACHE = [None, None]
+_DTYPE_STR_CACHE = {}
+_SDPA_ENV_CACHE = [-1, False, None]  # [env_epoch, static_cache_enabled, f32_cast_target]
+_IS_PURE_CUDA_BUILD = (not jt.compiler.has_rocm) and (not jt.compiler.has_acl)
+_NATIVE_DISPATCH_CONTEXT = _dispatch_module._NATIVE_DISPATCH_CONTEXT
+
+
+_NANO_STRING_TYPE = type(jt.core.NanoString("float32"))
+
+
+def _fast_dt_str(dt):
+    if type(dt) is _NANO_STRING_TYPE:
+        return str(dt)
+    try:
+        s = _DTYPE_STR_CACHE.get(dt)
+    except TypeError:
+        return _jittor_dtype_name(dt)
+    if s is None:
+        s = _jittor_dtype_name(dt)
+        if len(_DTYPE_STR_CACHE) < 64:
+            _DTYPE_STR_CACHE[dt] = s
+    return s
+
+
+def _sdpa_env_flags():
+    if _ENV_STATE["watching"]:
+        ep = _ENV_STATE["epoch"]
+        if _SDPA_ENV_CACHE[0] == ep:
+            return _SDPA_ENV_CACHE[1], _SDPA_ENV_CACHE[2]
+        st = _sdpa_static_backend_cache_enabled()
+        f32 = _sdpa_flash_float32_cast_target()
+        _SDPA_ENV_CACHE[0] = ep
+        _SDPA_ENV_CACHE[1] = st
+        _SDPA_ENV_CACHE[2] = f32
+        return st, f32
+    return _sdpa_static_backend_cache_enabled(), _sdpa_flash_float32_cast_target()
+
+
 def _sdpa_flash_miss(reason):
-    misses = _sdpa_flash_stats()["misses"]
+    rt = jt.runtime
+    if _SDPA_SERVICE_CACHE[0] is rt:
+        svc = _SDPA_SERVICE_CACHE[1]
+    else:
+        svc = _sdpa_service(jt)
+        _SDPA_SERVICE_CACHE[0] = rt
+        _SDPA_SERVICE_CACHE[1] = svc
+    misses = svc["stats"]["misses"]
     misses[reason] = misses.get(reason, 0) + 1
     _LAST_MISS[0] = reason
 
@@ -411,12 +463,17 @@ def _route_key(query, key, value, attn_mask, dropout_p, is_causal, scale, enable
     # "dtype" miss as much as the dtypes do.
     # Where the query lives, too: a route found for device tensors is a device
     # kernel, and the same shapes on the host took it and failed.
+    q_raw_dt = query.dtype
+    q_dt = _fast_dt_str(q_raw_dt)
+    k_dt = q_dt if (key.dtype is q_raw_dt or key.dtype == q_raw_dt) else _fast_dt_str(key.dtype)
+    v_dt = q_dt if (value.dtype is q_raw_dt or value.dtype == q_raw_dt) else _fast_dt_str(value.dtype)
+    min_scores = loader.training_min_scores() if training else 0
     return (training, tuple(query.shape), tuple(key.shape), tuple(value.shape),
-            str(query.dtype), str(key.dtype), str(value.dtype), mask, bool(is_causal),
+            q_dt, k_dt, v_dt, mask, bool(is_causal),
             None if scale is None else float(scale), jt.flags.device_id,
-            int(query.placement_backend), int(query.device_id),
+            query.placement_backend, query.device_id,
             bool(enable_gqa), _dispatch_state[0].generation, token,
-            _sdpa_flash_float32_cast_target())
+            _sdpa_flash_float32_cast_target(), min_scores)
 
 
 _flash_loader = [None]
@@ -424,7 +481,9 @@ _dispatch_state = [_dispatch_module]
 
 
 _autocast_dtype_fn = None
-_cuda_backends_cache = (None, None)
+_autocast_state_ref = None
+_cuda_backends_cache = (None, None, None)
+_VAR_TYPE_CACHE = [None]
 _FAST_SDPA_DECODE = getattr(jt.core, "_fast_sdpa_decode", None)
 if jt.compiler.has_rocm:
     from jittor.backends.rocm.decode_fast import sdpa_decode as _ROCM_SDPA_DECODE
@@ -444,11 +503,12 @@ def _get_default_sdpa_decode_impl():
 
 def _get_cuda_backends():
     global _cuda_backends_cache
-    ctx = get_install_context(jt)
-    if _cuda_backends_cache[0] is ctx:
+    rt = jt.runtime
+    if _cuda_backends_cache[2] is rt:
         return _cuda_backends_cache[1]
+    ctx = get_install_context(jt)
     cuda = ctx.target_namespace.backends.cuda
-    _cuda_backends_cache = (ctx, cuda)
+    _cuda_backends_cache = (ctx, cuda, rt)
     return cuda
 
 
@@ -555,12 +615,11 @@ def _scaled_dot_product_attention_body(query, key, value, attn_mask,
     # Torch's default fused attention rounds probability products in BF16.
     # Ask the native owner for its admitted backend-precision path; its math
     # fallback and the native public default keep FP32 intermediates.
-    rocm_backend = _dispatch_module._query_backend(
-        _dispatch_module.dispatch_context, query, key, value) == "rocm"
+    rocm_backend = (backend == "rocm")
+    q_dt_name = _fast_dt_str(query.dtype)
     precision_options = (
         {"allow_reduced_precision": True}
-        if (_jittor_dtype_name(query.dtype) == "bfloat16" or
-            (_jittor_dtype_name(query.dtype) == "float16" and rocm_backend)) else {}
+        if (q_dt_name == "bfloat16" or (q_dt_name == "float16" and rocm_backend)) else {}
     )
     selected = _requested_attention(query, key, value, attn_mask, dropout_p,
                                      is_causal, scale, enable_gqa, precision_options,
@@ -655,15 +714,110 @@ def _scaled_dot_product_attention_body(query, key, value, attn_mask,
     # has no kernel for.
     kernel = (_NATIVE_LAST_GROUPED if enable_gqa else _NATIVE_LAST_FUSED)[0]
     if route_key is not None and kernel is not None \
-            and miss in ("mask", "no_backend", "dtype", "head_dim", "no_training_backend") and len(_ROUTES) < 256:
+            and miss in ("mask", "no_backend", "dtype", "head_dim", "no_training_backend", "short_training_math") and len(_ROUTES) < 256:
         _ROUTES[route_key] = (miss, kernel)
     return out
+
+
+def _all_sdp_backends_default_enabled():
+    cuda = _get_cuda_backends()
+    if (cuda.flash_sdp_enabled is _DEF_FLASH_SDP
+            and cuda.mem_efficient_sdp_enabled is _DEF_MEM_EFF_SDP
+            and cuda.math_sdp_enabled is _DEF_MATH_SDP
+            and cuda.cudnn_sdp_enabled is _DEF_CUDNN_SDP):
+        return (_SDP_BACKEND_FLAGS["flash"]
+                and _SDP_BACKEND_FLAGS["mem_efficient"]
+                and _SDP_BACKEND_FLAGS["math"]
+                and _SDP_BACKEND_FLAGS["cudnn"])
+    return (cuda.flash_sdp_enabled() and cuda.mem_efficient_sdp_enabled()
+            and cuda.math_sdp_enabled() and cuda.cudnn_sdp_enabled())
 
 
 def scaled_dot_product_attention(query, key, value, attn_mask=None,
                                  dropout_p=0.0, is_causal=False,
                                  scale=None, enable_gqa=False, **kw):
-    global _autocast_dtype_fn
+    global _autocast_dtype_fn, _autocast_state_ref
+    if not kw and attn_mask is None and not dropout_p and _ROUTES:
+        ac_state = _autocast_state_ref
+        if ac_state is None:
+            from ...amp import autocast_dtype as _ac_dt, _autocast_state as ac_state
+            _autocast_dtype_fn = _ac_dt
+            _autocast_state_ref = ac_state
+        vtype = _VAR_TYPE_CACHE[0]
+        if vtype is None:
+            vtype = _VAR_TYPE_CACHE[0] = get_install_context(jt).state.get("Var")
+        if (not ac_state.order
+                and type(query) is vtype and type(key) is vtype and type(value) is vtype
+                and jt.flags.use_cuda and not jt.flags.amp_reg
+                and _dispatch_module.dispatch_context is _NATIVE_DISPATCH_CONTEXT
+                and (scale is None or type(scale) in (int, float))):
+            pb = query.placement_backend
+            dev = query.device_id
+            if ((pb == 1 or (pb == -1 and _IS_PURE_CUDA_BUILD))
+                    and key.placement_backend == pb and value.placement_backend == pb
+                    and key.device_id == dev and value.device_id == dev):
+                q_shape = tuple(query.shape)
+                if (len(q_shape) != 4 or q_shape[2] != 1) and _all_sdp_backends_default_enabled():
+                    static_cache, f32_cast = _sdpa_env_flags()
+                    if not static_cache:
+                        if enable_gqa or (key._producer_name() != "reshape"
+                                          and value._producer_name() != "reshape"):
+                            loader = _flash_loader[0]
+                            if loader is not None:
+                                ep_state = getattr(loader, "_BACKEND_ENV_EPOCH_STATE", None)
+                                if ep_state is not None and ep_state.get("reliable"):
+                                    token = (loader._BACKEND_MODULE_INCARNATION,
+                                             loader._BACKEND_LOAD_GENERATION,
+                                             ep_state["epoch"])
+                                else:
+                                    token = loader.backend_cache_token()
+                            else:
+                                token = None
+                            if token is not None:
+                                training = (
+                                    (not jt.flags.no_grad)
+                                    and (query.requires_grad or key.requires_grad or value.requires_grad)
+                                )
+                                q_raw_dt = query.dtype
+                                q_dt = _fast_dt_str(q_raw_dt)
+                                k_dt = q_dt if (key.dtype is q_raw_dt or key.dtype == q_raw_dt) else _fast_dt_str(key.dtype)
+                                v_dt = q_dt if (value.dtype is q_raw_dt or value.dtype == q_raw_dt) else _fast_dt_str(value.dtype)
+                                min_scores = loader.training_min_scores() if training else 0
+                                route_key = (
+                                    training, q_shape, tuple(key.shape), tuple(value.shape),
+                                    q_dt, k_dt, v_dt, None, bool(is_causal),
+                                    None if scale is None else float(scale),
+                                    jt.flags.device_id, pb, dev,
+                                    bool(enable_gqa), _dispatch_state[0].generation, token,
+                                    f32_cast, min_scores,
+                                )
+                                route = _ROUTES.get(route_key)
+                                if route is not None:
+                                    miss, kernel = route
+                                    if training or (query.is_finished and key.is_finished and value.is_finished):
+                                        pq, pk, pv, pscale = query, key, value, scale
+                                    else:
+                                        pq, pk, pv, pscale = _peel_attention_qkv_views(query, key, value, scale)
+                                    fast_kernel = getattr(kernel, "_jt_fast_verified", None)
+                                    if fast_kernel is not None and pq is query and pk is key and pv is value:
+                                        out = fast_kernel(pq, pk, pv, is_causal=is_causal,
+                                                          scale=pscale, enable_gqa=enable_gqa)
+                                    elif enable_gqa:
+                                        out = kernel(pq, pk, pv, attn_mask=None, dropout_p=0.0,
+                                                     is_causal=is_causal, scale=pscale,
+                                                     enable_gqa=True)
+                                    elif q_dt == "bfloat16":
+                                        out = kernel(pq, pk, pv, attn_mask=None, dropout_p=0.0,
+                                                     is_causal=is_causal, scale=pscale,
+                                                     enable_gqa=False, allow_reduced_precision=True)
+                                    else:
+                                        out = kernel(pq, pk, pv, attn_mask=None, dropout_p=0.0,
+                                                     is_causal=is_causal, scale=pscale,
+                                                     enable_gqa=False)
+                                    if out is not None:
+                                        _sdpa_flash_miss(miss)
+                                        return out
+                                    del _ROUTES[route_key]
     causal_alignment = kw.pop("_causal_alignment", "top_left")
     if kw:
         unexpected = ", ".join(repr(key) for key in sorted(kw))
@@ -675,8 +829,9 @@ def scaled_dot_product_attention(query, key, value, attn_mask=None,
             "Explicit attn_mask should not be set when is_causal=True")
     ac_dtype = _autocast_dtype_fn
     if ac_dtype is None:
-        from ...amp import autocast_dtype as ac_dtype
+        from ...amp import autocast_dtype as ac_dtype, _autocast_state as _ac_st
         _autocast_dtype_fn = ac_dtype
+        _autocast_state_ref = _ac_st
     backend = _dispatch_module._query_backend(
         _dispatch_module.dispatch_context, query, key, value)
     ac_backend = 'cuda' if backend in ('cuda', 'rocm') else ('cpu' if backend == 'cpu' else None)

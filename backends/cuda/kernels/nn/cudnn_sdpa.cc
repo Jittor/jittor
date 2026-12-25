@@ -40,7 +40,7 @@ namespace fe = cudnn_frontend;
 namespace {
 
 enum { DTYPE_HALF = 0, DTYPE_BF16 = 1 };
-enum { LAYOUT_Q = 1, LAYOUT_K = 2, LAYOUT_V = 4, LAYOUT_PACKED_QKV = 8, TUNE_FORWARD = 16, LAYOUT_DENSE_OUTPUT = 32, LAYOUT_PACKED_KV = 64 };
+enum { LAYOUT_Q = 1, LAYOUT_K = 2, LAYOUT_V = 4, LAYOUT_PACKED_QKV = 8, TUNE_FORWARD = 16, LAYOUT_DENSE_OUTPUT = 32, LAYOUT_PACKED_KV = 64, LAYOUT_DO_FLIP = 128 };
 
 using Key = std::tuple<int, int, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
                        int, uint32_t, int64_t, int64_t, cudnnHandle_t>;
@@ -133,6 +133,7 @@ bool build(fe::graph::Graph& graph, cudnnHandle_t handle) {
 std::shared_ptr<Forward> forward_graph(cudnnHandle_t handle, int dtype, int64_t b, int64_t h,
         int64_t hk, int64_t sq, int64_t skv, int64_t d, float scale, int causal, int training,
         int layout, int64_t bias_b, int64_t bias_h) {
+    layout &= ~LAYOUT_DO_FLIP;
     Key key{0, dtype, b, h, hk, sq, skv, d, (layout * 2 + causal) * 2 + training, bits(scale),
             bias_b, bias_h, handle};
     // A handle uses the same shape repeatedly between decode steps. The
@@ -228,13 +229,14 @@ std::shared_ptr<Backward> backward_graph(cudnnHandle_t handle, int dtype, int64_
     graph.set_io_data_type(io_type(dtype))
         .set_intermediate_data_type(fe::DataType_t::FLOAT)
         .set_compute_data_type(fe::DataType_t::FLOAT);
-    const bool q_major = layout & LAYOUT_Q, k_major = layout & LAYOUT_K,
-               v_major = layout & LAYOUT_V;
+    const bool q_major = (layout & LAYOUT_Q) != 0, k_major = (layout & LAYOUT_K) != 0,
+               v_major = (layout & LAYOUT_V) != 0;
+    const bool do_major = q_major ^ ((layout & LAYOUT_DO_FLIP) != 0);
     entry->q = input(graph, "q", b, h, sq, d, q_major);
     entry->k = input(graph, "k", b, hk, skv, d, k_major);
     entry->v = input(graph, "v", b, hk, skv, d, v_major);
     entry->o = input(graph, "o", b, h, sq, d, q_major);
-    entry->dout = input(graph, "dout", b, h, sq, d, q_major);
+    entry->dout = input(graph, "dout", b, h, sq, d, do_major);
     entry->stats = stats_input(graph, b, h, sq);
     auto options = fe::graph::SDPA_backward_attributes().set_name("sdpa_backward")
         .set_attn_scale(scale);
