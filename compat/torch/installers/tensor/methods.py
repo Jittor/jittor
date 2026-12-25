@@ -358,6 +358,22 @@ def _bind_native_binary(jt, natives, mark_cpu_like):
 def _api_iter(self):
     if not self.ndim:
         raise TypeError("iteration over a 0-d tensor")
+    if (self.ndim == 1 and self.placement_backend == 0
+            and _jittor_dtype_name(self.dtype) == "bool"):
+        from . import jt
+        from .shape_api import _torch_unbind
+        ctx = get_install_context(jt)
+        unbind_fn = getattr(self.unbind, "__func__", None)
+        default_unbind = ctx.state.get("default_tensor_unbind")
+        if (type(self) is ctx.target_namespace.Tensor
+                and getattr(self.unbind, "__self__", None) is self
+                and (unbind_fn is _torch_unbind
+                     or (default_unbind is not None and unbind_fn is default_unbind))):
+            # Preserve scalar views and short-circuiting without keeping an
+            # entire tuple of views alive. Bind to the original storage even
+            # if the caller later rebinds the source tensor.
+            view = self[:]
+            return map(view.__getitem__, range(int(view.shape[0])))
     elems = self.unbind(0)
     if self.placement_backend in (1, 2):
         from jittor._runtime.host_cache import tag_iter_elements
