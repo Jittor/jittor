@@ -1,6 +1,7 @@
 #include "runtime/backend.h"
 #include "runtime/backend_streams.h"
 #include "runtime/cuda_streams.h"
+#include "runtime/device.h"
 #include "runtime/device_state.h"
 #include "runtime/graph_capture.h"
 #include "ops/composite/index_bounds.h"
@@ -68,7 +69,84 @@ bool get_deterministic_algorithms() {
 // with one thread-local read.
 static thread_local int tls_bound_device = -1;
 
+int bind_isolated_device(int target) {
+    if (tls_bound_device != target) {
+        int cur_dev = -1;
+        if (cudaGetDevice(&cur_dev) == cudaSuccess && cur_dev == target) {
+            tls_bound_device = target;
+        } else {
+            cudaGetLastError();
+            checkCudaErrors(cudaSetDevice(target));
+            tls_bound_device = target;
+        }
+    }
+    set_thread_execution_device_override(target);
+    return target;
+}
+
+int active_device_no_hooks() {
+    if (thread_execution_device_isolated()) {
+        int target = thread_execution_device_override();
+        if (target < 0) {
+            target = runtime_device_state().current_device;
+            if (target < 0) {
+                if (accelerator_count() <= 0) return -1;
+                int device = 0;
+                if (cudaGetDevice(&device) != cudaSuccess) {
+                    cudaGetLastError();
+                    return -1;
+                }
+                target = device;
+            }
+        }
+        return bind_isolated_device(target);
+    }
+    auto& state = runtime_device_state();
+    if (state.current_device < 0) {
+        if (accelerator_count() <= 0) return -1;
+        int device = 0;
+        if (cudaGetDevice(&device) != cudaSuccess) {
+            cudaGetLastError();
+            return -1;
+        }
+        state.current_device = state.device_id = device;
+        tls_bound_device = device;
+        return device;
+    }
+    int device = state.current_device;
+    if (tls_bound_device != device) {
+        int cur_dev = -1;
+        if (cudaGetDevice(&cur_dev) == cudaSuccess && cur_dev == device) {
+            tls_bound_device = device;
+        } else {
+            cudaGetLastError();
+            if (cudaSetDevice(device) == cudaSuccess) {
+                tls_bound_device = device;
+            } else {
+                cudaGetLastError();
+            }
+        }
+    }
+    return device;
+}
+
 int accelerator_current() {
+    if (thread_execution_device_isolated()) {
+        int target = thread_execution_device_override();
+        if (target < 0) {
+            target = runtime_device_state().current_device;
+            if (target < 0) {
+                if (accelerator_count() <= 0) return -1;
+                int device = 0;
+                if (cudaGetDevice(&device) != cudaSuccess) {
+                    cudaGetLastError();
+                    return -1;
+                }
+                target = device;
+            }
+        }
+        return bind_isolated_device(target);
+    }
     auto& state = runtime_device_state();
     if (state.current_device < 0) {
         if (accelerator_count() <= 0) return -1;
@@ -141,6 +219,17 @@ void accelerator_set(int device) {
         << "Invalid CUDA device index" << device >> ", visible device count is" << count;
     int previous = accelerator_current();
     auto& state = runtime_device_state();
+    if (thread_execution_device_isolated()) {
+        if (device == previous && tls_bound_device == device) {
+            set_thread_execution_device_override(device);
+            return;
+        }
+        checkCudaErrors(cudaSetDevice(device));
+        tls_bound_device = device;
+        set_thread_execution_device_override(device);
+        for (auto hook : state.switch_hooks) hook(device);
+        return;
+    }
     state.device_id = device;
     if (device == previous) return;
     checkCudaErrors(cudaSetDevice(device));
@@ -149,32 +238,61 @@ void accelerator_set(int device) {
     for (auto hook : state.switch_hooks) hook(device);
 }
 
+template<class Func>
+auto on_device(int device, Func&& func) -> decltype(func()) {
+    LaunchErrorScope error_scope({BackendId::Cuda, device});
+    int previous = active_device_no_hooks();
+    if (device == previous && tls_bound_device == device) {
+        return func();
+    }
+    cuda_assert_primary_context(device);
+    int count = accelerator_count();
+    CHECK(device >= 0 && device < count)
+        << "Invalid CUDA device index" << device >> ", visible device count is" << count;
+    // Isolate temporary driver-level device switches to this thread so
+    // operations such as Stream(device=1), raw_allocate(1), or event queries
+    // never overwrite RuntimeDeviceState::{current_device, device_id} or run
+    // global library switch hooks observed by another thread.
+    ScopedThreadDeviceOverride isolated(device);
+    checkCudaErrors(cudaSetDevice(device));
+    tls_bound_device = device;
+    auto restore_previous = [&]() {
+        if (previous >= 0) {
+            checkCudaErrors(cudaSetDevice(previous));
+            tls_bound_device = previous;
+        }
+    };
+    try {
+        auto result = func();
+        restore_previous();
+        return result;
+    } catch (...) {
+        auto failure = std::current_exception();
+        try {
+            restore_previous();
+        } catch (...) {
+            tls_bound_device = -1;
+            LOGe << "Could not restore device after backend operation failed";
+        }
+        std::rethrow_exception(failure);
+    }
+}
+
 void accelerator_sync(uint64 devices) {
     cuda_assert_primary_context(-1);
-    LaunchErrorScope error_scope({BackendId::Cuda, accelerator_current()});
     if (!devices) {
+        LaunchErrorScope error_scope({BackendId::Cuda, accelerator_current()});
         checkCudaErrors(cudaGetLastError());
         checkCudaErrors(cudaDeviceSynchronize());
         return;
     }
-    int previous = accelerator_current();
-    try {
-        for (int device = 0; device < 64; ++device) {
-            if (!(devices & (1ull << device))) continue;
-            if (device != accelerator_current()) accelerator_set(device);
-            LaunchErrorScope device_error_scope({BackendId::Cuda, device});
+    for (int device = 0; device < 64; ++device) {
+        if (!(devices & (1ull << device))) continue;
+        on_device(device, [&] {
             checkCudaErrors(cudaDeviceSynchronize());
-        }
-    } catch (...) {
-        auto failure = std::current_exception();
-        try {
-            if (previous >= 0 && previous != accelerator_current()) accelerator_set(previous);
-        } catch (...) {
-            LOGe << "Could not restore device after backend synchronization failed";
-        }
-        std::rethrow_exception(failure);
+            return 0;
+        });
     }
-    if (previous >= 0 && previous != accelerator_current()) accelerator_set(previous);
 }
 
 void accelerator_peer(int from, int to) {
@@ -197,38 +315,19 @@ void accelerator_peer(int from, int to) {
         done = 1;
         return;
     }
-    int previous = accelerator_current();
-    checkCudaErrors(cudaSetDevice(to));
-    auto error = cudaDeviceEnablePeerAccess(from, 0);
-    if (error == cudaSuccess || error == cudaErrorPeerAccessAlreadyEnabled) {
-        done = 1;
-    } else {
-        LOGw << "cudaDeviceEnablePeerAccess(" >> from << "->" >> to >> ") failed:"
-            << cudaGetErrorString(error);
-    }
-    cudaGetLastError();
-    checkCudaErrors(cudaSetDevice(previous));
+    on_device(to, [&] {
+        auto error = cudaDeviceEnablePeerAccess(from, 0);
+        if (error == cudaSuccess || error == cudaErrorPeerAccessAlreadyEnabled) {
+            done = 1;
+        } else {
+            LOGw << "cudaDeviceEnablePeerAccess(" >> from << "->" >> to >> ") failed:"
+                << cudaGetErrorString(error);
+        }
+        cudaGetLastError();
+        return 0;
+    });
 }
 
-template<class Func>
-auto on_device(int device, Func&& func) -> decltype(func()) {
-    LaunchErrorScope error_scope({BackendId::Cuda, device});
-    int previous = accelerator_current();
-    try {
-        if (device != previous) accelerator_set(device);
-        auto result = func();
-        if (previous >= 0 && previous != accelerator_current()) accelerator_set(previous);
-        return result;
-    } catch (...) {
-        auto failure = std::current_exception();
-        try {
-            if (previous >= 0 && previous != accelerator_current()) accelerator_set(previous);
-        } catch (...) {
-            LOGe << "Could not restore device after backend operation failed";
-        }
-        std::rethrow_exception(failure);
-    }
-}
 template<class Func>
 void on_device_void(int device, Func&& func) {
     on_device(device, [&] { func(); return 0; });

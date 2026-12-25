@@ -1,6 +1,7 @@
 #pragma once
 #include "bindings/pyjt/py_compat_fast.h"
 #include "bindings/pyjt/py_converter.h"
+#include "core/exec_runner.h"
 #include "core/var_holder.h"
 #include "core/grad.h"
 #include "core/var_slices.h"
@@ -348,9 +349,13 @@ struct FastEagerCudaScope {
     PrimaryCtxVerifiedScope primary_ctx_scope;
     TryExecutorEntryScope try_entry;
     std::unique_ptr<ExecutorEntryScope> slow_entry;
-    int dev_id;
-    int restore_dev = -1;
-    bool need_stream;
+    // Member destruction order (reverse): error_scope -> launch_guard
+    // (publishes outstanding devices & releases compute handoff while `d` is
+    // still current and executor ownership is held) -> device_guard (restores
+    // previous device even if a switch hook or begin_compute() throws) -> entry lock.
+    ScopedDeviceSwitchGuard device_guard;
+    DirectLaunchScope launch_guard;
+    LaunchErrorScope error_scope;
 
     explicit FastEagerCudaScope(int d, bool stream = true)
         : primary_ctx_scope(
@@ -360,44 +365,21 @@ struct FastEagerCudaScope {
               -1
 #endif
           ),
-          dev_id(d),
-          need_stream(stream) {
+          error_scope({accelerator_backend_id(), d}) {
         if (!PREDICT_BRANCH_NOT_TAKEN(!(try_entry.owns && d == current_device()
                 && (!stream || backend_compute_stream_owned_here())))) {
+            if (stream)
+                launch_guard.begin_compute({accelerator_backend_id(), d}, false);
             return;
         }
-        if (try_entry.owns) {
-            int cur = current_device();
-            if (d != cur) {
-                restore_dev = cur;
-                set_current_device(d);
-            }
-            if (stream) backend_compute_stream_acquire();
-            return;
-        }
-        slow_entry.reset(new ExecutorEntryScope());
-        int cur = current_device();
-        if (d != cur) {
-            restore_dev = cur;
-            set_current_device(d);
-        }
-        if (stream) backend_compute_stream_acquire();
+        if (!try_entry.owns)
+            slow_entry.reset(new ExecutorEntryScope());
+        device_guard.switch_to(d, current_device());
+        if (stream)
+            launch_guard.begin_compute({accelerator_backend_id(), d}, true);
     }
 
-    ~FastEagerCudaScope() {
-        if (need_stream && dev_id >= 0 && dev_id < 64) {
-            try {
-                backend_compute_stream_release(1ull << dev_id);
-            } catch (const std::exception& error) {
-                LOGe << "Eager CUDA compute handoff failed:" << error.what();
-            }
-        }
-        if (restore_dev >= 0) {
-            try {
-                set_current_device(restore_dev);
-            } catch (...) {}
-        }
-    }
+    ~FastEagerCudaScope() = default;
     FastEagerCudaScope(const FastEagerCudaScope&) = delete;
     FastEagerCudaScope& operator=(const FastEagerCudaScope&) = delete;
 };

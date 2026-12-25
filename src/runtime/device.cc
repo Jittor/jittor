@@ -5,6 +5,7 @@
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
 #include "core/var.h"
+#include "runtime/async_exec.h"
 #include "runtime/device.h"
 #include "runtime/backend.h"
 
@@ -28,10 +29,42 @@ DEFINE_RUNTIME_FLAG(int, sync_run, 0,
 
 EXTERN_LIB void sync_all(bool device_sync);
 
+namespace {
+constexpr int kNoThreadDeviceOverride = -2;
+thread_local int tl_execution_device_override = kNoThreadDeviceOverride;
+} // namespace
+
+int thread_execution_device_override() noexcept {
+    return tl_execution_device_override;
+}
+
+bool thread_execution_device_isolated() noexcept {
+    return tl_execution_device_override != kNoThreadDeviceOverride;
+}
+
+void set_thread_execution_device_override(int device) noexcept {
+    if (tl_execution_device_override != kNoThreadDeviceOverride)
+        tl_execution_device_override = device;
+}
+
+ScopedThreadDeviceOverride::ScopedThreadDeviceOverride(int initial_device) noexcept
+    : previous(tl_execution_device_override) {
+    tl_execution_device_override = initial_device >= 0 ? initial_device : -1;
+}
+
+ScopedThreadDeviceOverride::~ScopedThreadDeviceOverride() noexcept {
+    tl_execution_device_override = previous;
+}
+
 #ifdef HAS_ACCELERATOR
 int get_device_count() { return backend_ops(accelerator_backend_id()).device_count(); }
 int current_device() { return backend_ops(accelerator_backend_id()).current_device(); }
 void set_current_device(int device) { backend_ops(accelerator_backend_id()).set_device(device); }
+void set_device_public(int device) {
+    if (!on_async_worker() && async_exec_inflight.load(std::memory_order_acquire))
+        async_exec_wait();
+    set_current_device(device);
+}
 void enable_peer_access(int from, int to) { backend_ops(accelerator_backend_id()).enable_peer(from, to); }
 void sync_devices(uint64 devices) { backend_ops(accelerator_backend_id()).synchronize(devices); }
 
