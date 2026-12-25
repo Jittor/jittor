@@ -778,6 +778,8 @@ def softplus(x, beta=1.0, threshold=20.0):
 
 
 def hardtanh(x, min_val=-1, max_val=1):
+    if min_val > max_val:
+        raise ValueError("min_val cannot be greater than max_val")
     return jt.clamp(x, min_v=min_val, max_v=max_val)
 
 
