@@ -557,6 +557,8 @@ PyObject* make_fast_where(PyObject* fallback, PyObject* tensor_type,
 // @pyjt(_make_fast_stack)
 PyObject* make_fast_stack(PyObject* fallback, PyObject* tensor_type,
                           PyObject* param_type, PyObject* autocast_order);
+// @pyjt(_make_fast_unbind)
+PyObject* make_fast_unbind(PyObject* fallback, PyObject* tensor_type, PyObject* split);
 // @pyjt(_make_fast_chunk)
 PyObject* make_fast_chunk(PyObject* fallback, PyObject* tensor_type,
                           PyObject* param_type);

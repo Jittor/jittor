@@ -21,6 +21,23 @@ def _permutation_view(input, axes):
     return result
 
 
+def _unbind_bindings(owner, tensor_type):
+    make_fast = getattr(jt.core, "_make_fast_unbind", None)
+    if make_fast is None:
+        return _torch_unbind, _torch_unbind
+
+    def split(input, length, axis):
+        return owner.split(input, [1] * length, dim=axis)
+
+    fast = make_fast(_torch_unbind, tensor_type, split)
+
+    # A PyCFunction with dispatcher state does not bind a Tensor as self.
+    def unbind(input, dim=0):
+        return fast(input, dim)
+
+    return fast, unbind
+
+
 def _torch_unbind(input, dim=0):
     """Return slices along the axis; share split backward when autograd tracks input."""
     if getattr(input, "is_nested", False) and hasattr(input, "unbind"):

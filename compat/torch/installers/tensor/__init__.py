@@ -2042,7 +2042,7 @@ from .shape_api import (
     _torch_reshape,
     _torch_permute,
     _torch_transpose,
-    _torch_unbind,
+    _unbind_bindings,
     _torch_t,
     _torch_view,
     _torch_view_base,
@@ -2076,7 +2076,7 @@ def install_methods(ctx):
     Var.transpose = g.transpose = _torch_transpose
     Var.t = g.t = _torch_t
     Var._base = property(_torch_view_base)
-    Var.unbind = g.unbind = _torch_unbind
+    g.unbind, Var.unbind = _unbind_bindings(g, Var)
     register_api_bindings(g, "torch", ("unbind",), Fidelity.APPROXIMATE,
                           "Return indexed storage views with a removed axis.")
     register_api_bindings(Var, "torch.Tensor", ("unbind",), Fidelity.APPROXIMATE,
