@@ -52,6 +52,67 @@ class TestAclBatchC1PresetModelsNative(unittest.TestCase):
                 )
                 del idx, norm, val
 
+    def test_mixed_linear_uses_amp_compute_dtype(self):
+        data = np.arange(64, dtype=np.float32).reshape(4, 16) / 16
+        w_np = np.ones((8, 16), dtype=np.float16)
+        expected = np.repeat(data.sum(1, keepdims=True), 8, axis=1)
+        policies = [
+            (0, "float32", 1e-3),
+            (jt.amp_flags.prefer16, "float16", 1e-2),
+            (jt.amp_flags.prefer32, "float32", 1e-3),
+        ]
+        if supports_bfloat16():
+            policies.append((jt.amp_flags.prefer_bfloat16, "bfloat16", 2e-2))
+
+        with jt.flag_scope(use_cuda=1):
+            for amp_reg, expected_dtype, tol in policies:
+                with jt.flag_scope(amp_reg=amp_reg):
+                    x = jt.array(data).start_grad()
+                    w = jt.array(w_np).start_grad()
+                    result = jt.nn.matmul_transpose(x, w)
+                    self.assertEqual(str(result.dtype), expected_dtype)
+                    np.testing.assert_allclose(result.float32().numpy(), expected, atol=tol, rtol=tol)
+                    grad_w_out = np.arange(32, dtype=np.float32).reshape(4, 8) / 32
+                    dx, dw = jt.grad((result * jt.array(grad_w_out).cast(expected_dtype)).sum(), [x, w])
+                    self.assertEqual(str(dx.dtype), "float32")
+                    self.assertEqual(str(dw.dtype), "float16")
+                    exp_dx = grad_w_out @ w_np.astype(np.float32)
+                    exp_dw = grad_w_out.T @ data
+                    np.testing.assert_allclose(dx.float32().numpy(), exp_dx, atol=tol, rtol=tol)
+                    np.testing.assert_allclose(dw.float32().numpy(), exp_dw, atol=tol, rtol=tol)
+
+    def test_mixed_bmm_and_3d_matmul_amp_policies_and_grad_dtypes(self):
+        rng = np.random.default_rng(18804)
+        a_np = (rng.standard_normal((2, 4, 8)) / 4).astype(np.float32)
+        b_np = (rng.standard_normal((2, 8, 6)) / 4).astype(np.float16)
+        w_out = (rng.standard_normal((2, 4, 6)) / 4).astype(np.float32)
+        expected = np.matmul(a_np, b_np.astype(np.float32))
+        exp_da = np.matmul(w_out, b_np.astype(np.float32).transpose(0, 2, 1))
+        exp_db = np.matmul(a_np.transpose(0, 2, 1), w_out)
+
+        policies = [
+            (0, "float32", 1e-3),
+            (jt.amp_flags.prefer16, "float16", 1e-2),
+            (jt.amp_flags.prefer32, "float32", 1e-3),
+        ]
+        if supports_bfloat16():
+            policies.append((jt.amp_flags.prefer_bfloat16, "bfloat16", 2e-2))
+
+        with jt.flag_scope(use_cuda=1):
+            for op in (jt.nn.bmm, jt.nn.matmul):
+                for amp_reg, expected_dtype, tol in policies:
+                    with jt.flag_scope(amp_reg=amp_reg):
+                        a = jt.array(a_np).start_grad()
+                        b = jt.array(b_np).start_grad()
+                        out = op(a, b)
+                        self.assertEqual(str(out.dtype), expected_dtype)
+                        np.testing.assert_allclose(out.float32().numpy(), expected, atol=tol, rtol=tol)
+                        da, db = jt.grad((out * jt.array(w_out).cast(expected_dtype)).sum(), [a, b])
+                        self.assertEqual(str(da.dtype), "float32")
+                        self.assertEqual(str(db.dtype), "float16")
+                        np.testing.assert_allclose(da.float32().numpy(), exp_da, atol=tol, rtol=tol)
+                        np.testing.assert_allclose(db.float32().numpy(), exp_db, atol=tol, rtol=tol)
+
     def test_float32_activation_with_half_affine(self):
         data = np.arange(64, dtype=np.float32).reshape(4, 16) / 17
         centered = data - data.mean(-1, keepdims=True)
