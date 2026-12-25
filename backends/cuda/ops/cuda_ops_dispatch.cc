@@ -746,16 +746,18 @@ PyObject* cuda_dispatch_cat2(PyObject* const* args, Py_ssize_t nargs) {
 }
 
 PyObject* cuda_dispatch_cat_n(PyObject* const* args, Py_ssize_t nargs) {
-    if (nargs < 1 || nargs > 2) return nullptr;
+    if (nargs < 1 || nargs > 3) return nullptr;
     PyObject* seq = args[0];
     Py_ssize_t len = 0;
     bool is_list = PyList_Check(seq);
     bool is_tuple = PyTuple_Check(seq);
     if (!is_list && !is_tuple) return nullptr;
     len = is_list ? PyList_GET_SIZE(seq) : PyTuple_GET_SIZE(seq);
-    if (len < 2 || len > 32) return nullptr;
+    if (len < 2) return nullptr;
     int dim = 0;
     if (nargs >= 2 && !parse_int(args[1], dim)) return nullptr;
+    bool is_stack = false;
+    if (nargs >= 3 && !parse_bool(args[2], is_stack)) return nullptr;
     vector<Var*> vars;
     vars.reserve(static_cast<size_t>(len));
     Var* first = nullptr;
@@ -767,6 +769,10 @@ PyObject* cuda_dispatch_cat_n(PyObject* const* args, Py_ssize_t nargs) {
         else if (vh->var->dtype() != first->dtype() || !same_cuda_device(first, vh->var))
             return nullptr;
         vars.push_back(vh->grad_input());
+    }
+    if (is_stack) {
+        static auto ctor_stack = op_constructor<VarPtr, vector<Var*>&&, int, bool>("fast_cat_n");
+        return wrap_one(ctor_stack(move(vars), dim, true));
     }
     static auto ctor = op_constructor<VarPtr, vector<Var*>&&, int>("fast_cat_n");
     return wrap_one(ctor(move(vars), dim));

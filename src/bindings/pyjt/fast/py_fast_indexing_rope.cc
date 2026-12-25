@@ -192,7 +192,7 @@ PyObject* fast_cat(PyObject* tensors, int64 dim) {
             VarPtr out = make_fast_cat2(vars[0], vars[1], (int)dim, false);
             return to_py_object<VarHolder*>(new VarHolder(move(out)));
         }
-        if (n >= 3 && n <= 32 && has_op("fast_cat_n")
+        if (n >= 3 && has_op("fast_cat_n")
                 && query_dispatch_context(vars).backend == "cuda") {
             auto cat_n_row_ok = [](const Var* v, int d) -> bool {
                 int nd = (int)v->shape.size();

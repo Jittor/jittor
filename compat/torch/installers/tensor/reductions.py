@@ -93,6 +93,22 @@ def _try_fast_var_std(jt, x, dim, corr_val, kept, take_sqrt):
     return backend_op("reduce_ext")(x, 1 if take_sqrt else 0, float(corr_val), bool(kept))
 
 
+def _try_fast_var_std_all(jt, x, corr_val, kept, take_sqrt):
+    if not isinstance(x, jt.Var) or getattr(x, "_is_meta", False):
+        return None
+    pb = x.placement_backend
+    if not (pb == 1 or (pb < 0 and jt.flags.use_cuda)):
+        return None
+    n = x.numel()
+    if n == 0 or n <= corr_val or n > 65536:
+        return None
+    flat = x if x.ndim == 1 else x.reshape(-1)
+    out = _try_fast_var_std(jt, flat, 0, corr_val, False, take_sqrt)
+    if out is not None and kept and x.ndim > 0:
+        out = out.reshape((1,) * x.ndim)
+    return out
+
+
 def argmax(input, dim=None, keepdim=False, keepdims=None, axis=None):
     """Return the indices of the maxima, as Torch's ``argmax`` does."""
     from importlib import import_module as _import_module
@@ -299,7 +315,11 @@ def var(input, dim=None, unbiased=None, keepdim=False, keepdims=None,
     kept = bool(keepdim) or bool(keepdims)
     is_complex = isinstance(input, _owner.jt.Var) and input.dtype.is_complex()
     if not is_complex:
-        if isinstance(dim, int):
+        if dim is None or (isinstance(dim, (tuple, list)) and len(dim) == 0):
+            fast_v = _try_fast_var_std_all(_owner.jt, input, corr_val, kept, False)
+            if fast_v is not None:
+                return fast_v
+        elif isinstance(dim, int):
             fast_v = _try_fast_var_std(_owner.jt, input, dim, corr_val, kept, False)
             if fast_v is not None:
                 return fast_v
@@ -334,7 +354,11 @@ def std(input, dim=None, unbiased=None, keepdim=False, keepdims=None,
     is_complex = isinstance(input, _owner.jt.Var) and input.dtype.is_complex()
     if not is_complex:
         kept = bool(keepdim) or bool(keepdims)
-        if isinstance(eff_dim, int):
+        if eff_dim is None or (isinstance(eff_dim, (tuple, list)) and len(eff_dim) == 0):
+            fast_s = _try_fast_var_std_all(_owner.jt, input, corr_val, kept, True)
+            if fast_s is not None:
+                return fast_s
+        elif isinstance(eff_dim, int):
             fast_s = _try_fast_var_std(_owner.jt, input, eff_dim, corr_val, kept, True)
             if fast_s is not None:
                 return fast_s

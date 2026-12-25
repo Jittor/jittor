@@ -596,10 +596,11 @@ void cuda_fast_cat2_const(
 }
 
 
-// ---- Fast N-way Cat (2..32 contiguous tensors in 1 kernel) ----
+// ---- Fast N-way Cat (inline by-value for 1..32, device-staged single kernel for N > 32) ----
 namespace {
 
 constexpr int kFastCatNMax = 32;
+constexpr int kCatNHostSlots = 8;
 
 struct CatNArgs {
     const void* ptrs[kFastCatNMax];
@@ -608,6 +609,21 @@ struct CatNArgs {
     int64_t uniform_w;
     int n;
 };
+
+struct CatNHostSlot {
+    void* ptr = nullptr;
+    size_t cap = 0;
+    cudaEvent_t copy_done = nullptr;
+    bool in_use = false;
+};
+
+struct CatNHostRing {
+    CatNHostSlot slots[kCatNHostSlots];
+    int cursor = 0;
+};
+
+// Protected by fast_ops_detail::scratch_mutex().
+CatNHostRing g_cat_n_host_rings[16];
 
 template <typename T>
 __global__ void k_cat_n_contig(
@@ -638,53 +654,320 @@ __global__ void k_cat_n_contig(
     }
 }
 
+template <typename T>
+__global__ void k_cat_n_contig_slice(
+    CatNArgs args, T* __restrict__ out, int64_t outer,
+    int64_t out_row_w, int64_t col_offset, int64_t chunk_row_w
+) {
+    int64_t total = outer * chunk_row_w;
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < total;
+         idx += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+        int64_t o = idx / chunk_row_w;
+        int64_t col = idx - o * chunk_row_w;
+        int64_t dst_idx = o * out_row_w + col_offset + col;
+        if (args.uniform_w > 0) {
+            int k = static_cast<int>(col / args.uniform_w);
+            int64_t off = col - static_cast<int64_t>(k) * args.uniform_w;
+            const T* src = static_cast<const T*>(args.ptrs[k]);
+            out[dst_idx] = __ldg(src + o * args.row_strides[k] + off);
+        } else {
+            int lo = 0, hi = args.n - 1;
+            while (lo < hi) {
+                int mid = (lo + hi) >> 1;
+                if (col < args.ends[mid]) hi = mid;
+                else lo = mid + 1;
+            }
+            int64_t prev = lo > 0 ? args.ends[lo - 1] : 0;
+            const T* src = static_cast<const T*>(args.ptrs[lo]);
+            out[dst_idx] = __ldg(src + o * args.row_strides[lo] + (col - prev));
+        }
+    }
+}
+
+template <typename T>
+__global__ void k_cat_n_contig_dev(
+    const void* const* __restrict__ ptrs,
+    const int64_t* __restrict__ ends,
+    const int64_t* __restrict__ row_strides,
+    int64_t uniform_w,
+    int64_t uniform_stride,
+    int n,
+    T* __restrict__ out,
+    int64_t outer,
+    int64_t row_w
+) {
+    int64_t total = outer * row_w;
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < total;
+         idx += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+        int64_t o = idx / row_w;
+        int64_t col = idx - o * row_w;
+        if (uniform_w == 1) {
+            int k = static_cast<int>(col);
+            int64_t rs = (uniform_stride >= 0) ? uniform_stride : __ldg(row_strides + k);
+            const T* src = static_cast<const T*>(ptrs[k]);
+            out[idx] = __ldg(src + o * rs);
+        } else if (uniform_w > 0) {
+            int k = static_cast<int>(col / uniform_w);
+            int64_t off = col - static_cast<int64_t>(k) * uniform_w;
+            int64_t rs = (uniform_stride >= 0) ? uniform_stride : __ldg(row_strides + k);
+            const T* src = static_cast<const T*>(ptrs[k]);
+            out[idx] = __ldg(src + o * rs + off);
+        } else {
+            int lo = 0, hi = n - 1;
+            while (lo < hi) {
+                int mid = (lo + hi) >> 1;
+                if (col < __ldg(ends + mid)) hi = mid;
+                else lo = mid + 1;
+            }
+            int64_t prev = lo > 0 ? __ldg(ends + lo - 1) : 0;
+            int64_t rs = (uniform_stride >= 0) ? uniform_stride : __ldg(row_strides + lo);
+            const T* src = static_cast<const T*>(ptrs[lo]);
+            out[idx] = __ldg(src + o * rs + (col - prev));
+        }
+    }
+}
+
+static void launch_cat_n_chunked(
+    const void* const* ptrs, const int64_t* dim_bytes, int n,
+    void* out, int64_t outer, const int64_t* src_row_strides,
+    int shift, int64_t out_row_w, cudaStream_t stream
+) {
+    int64_t col_offset = 0;
+    for (int start = 0; start < n; start += kFastCatNMax) {
+        int cnt = std::min(kFastCatNMax, n - start);
+        CatNArgs args;
+        args.n = cnt;
+        int64_t acc = 0;
+        int64_t first_w = dim_bytes[start] >> shift;
+        bool uniform = first_w > 0;
+        for (int i = 0; i < cnt; ++i) {
+            int idx = start + i;
+            args.ptrs[i] = ptrs[idx];
+            int64_t w = dim_bytes[idx] >> shift;
+            int64_t rs = src_row_strides ? src_row_strides[idx] : dim_bytes[idx];
+            args.row_strides[i] = rs >> shift;
+            if (w != first_w) uniform = false;
+            acc += w;
+            args.ends[i] = acc;
+        }
+        if (acc <= 0) continue;
+        args.uniform_w = uniform ? first_w : 0;
+        int blocks = grid_blocks(outer * acc);
+        if (shift == 4) {
+            k_cat_n_contig_slice<int4><<<blocks, 256, 0, stream>>>(
+                args, static_cast<int4*>(out), outer, out_row_w, col_offset, acc);
+        } else if (shift == 2) {
+            k_cat_n_contig_slice<uint32_t><<<blocks, 256, 0, stream>>>(
+                args, static_cast<uint32_t*>(out), outer, out_row_w, col_offset, acc);
+        } else if (shift == 1) {
+            k_cat_n_contig_slice<uint16_t><<<blocks, 256, 0, stream>>>(
+                args, static_cast<uint16_t*>(out), outer, out_row_w, col_offset, acc);
+        } else {
+            k_cat_n_contig_slice<uint8_t><<<blocks, 256, 0, stream>>>(
+                args, static_cast<uint8_t*>(out), outer, out_row_w, col_offset, acc);
+        }
+        col_offset += acc;
+    }
+    checkCudaErrors(cudaGetLastError());
+}
+
 } // anonymous namespace
 
 void cuda_fast_cat_n_contig(
     const void* const* ptrs, const int64_t* dim_bytes, int n,
     void* out, int64_t outer, const int64_t* src_row_strides
 ) {
-    if (n <= 0 || n > kFastCatNMax || outer <= 0) return;
+    if (n <= 0 || outer <= 0) return;
     int64_t row_bytes = 0;
     bool ok16 = is_aligned16(out);
     bool ok4 = (reinterpret_cast<uintptr_t>(out) & 3u) == 0;
     bool ok2 = (reinterpret_cast<uintptr_t>(out) & 1u) == 0;
     for (int i = 0; i < n; ++i) {
-        int64_t rs = src_row_strides ? src_row_strides[i] : dim_bytes[i];
-        row_bytes += dim_bytes[i];
-        ok16 = ok16 && ((dim_bytes[i] & 15) == 0) && ((rs & 15) == 0) && is_aligned16(ptrs[i]);
-        ok4 = ok4 && ((dim_bytes[i] & 3) == 0) && ((rs & 3) == 0) && ((reinterpret_cast<uintptr_t>(ptrs[i]) & 3u) == 0);
-        ok2 = ok2 && ((dim_bytes[i] & 1) == 0) && ((rs & 1) == 0) && ((reinterpret_cast<uintptr_t>(ptrs[i]) & 1u) == 0);
+        int64_t db = dim_bytes[i];
+        row_bytes += db;
+        if (db <= 0) continue;
+        int64_t rs = src_row_strides ? src_row_strides[i] : db;
+        ok16 = ok16 && ((db & 15) == 0) && ((rs & 15) == 0) && is_aligned16(ptrs[i]);
+        ok4 = ok4 && ((db & 3) == 0) && ((rs & 3) == 0) && ((reinterpret_cast<uintptr_t>(ptrs[i]) & 3u) == 0);
+        ok2 = ok2 && ((db & 1) == 0) && ((rs & 1) == 0) && ((reinterpret_cast<uintptr_t>(ptrs[i]) & 1u) == 0);
     }
     if (row_bytes <= 0) return;
     int shift = ok16 ? 4 : (ok4 ? 2 : (ok2 ? 1 : 0));
-    CatNArgs args;
-    args.n = n;
-    int64_t acc = 0;
+
+    // Zero-overhead inline by-value fast path for 1..32 inputs.
+    if (n <= kFastCatNMax) {
+        CatNArgs args;
+        args.n = n;
+        int64_t acc = 0;
+        int64_t first_w = dim_bytes[0] >> shift;
+        bool uniform = first_w > 0;
+        for (int i = 0; i < n; ++i) {
+            args.ptrs[i] = ptrs[i];
+            int64_t w = dim_bytes[i] >> shift;
+            int64_t rs = src_row_strides ? src_row_strides[i] : dim_bytes[i];
+            args.row_strides[i] = rs >> shift;
+            if (w != first_w) uniform = false;
+            acc += w;
+            args.ends[i] = acc;
+        }
+        args.uniform_w = uniform ? first_w : 0;
+        int64_t row_w = acc;
+        int blocks = grid_blocks(outer * row_w);
+        cudaStream_t stream = fast_ops_stream();
+        if (shift == 4) {
+            k_cat_n_contig<int4><<<blocks, 256, 0, stream>>>(args, static_cast<int4*>(out), outer, row_w);
+        } else if (shift == 2) {
+            k_cat_n_contig<uint32_t><<<blocks, 256, 0, stream>>>(args, static_cast<uint32_t*>(out), outer, row_w);
+        } else if (shift == 1) {
+            k_cat_n_contig<uint16_t><<<blocks, 256, 0, stream>>>(args, static_cast<uint16_t*>(out), outer, row_w);
+        } else {
+            k_cat_n_contig<uint8_t><<<blocks, 256, 0, stream>>>(args, static_cast<uint8_t*>(out), outer, row_w);
+        }
+        checkCudaErrors(cudaGetLastError());
+        return;
+    }
+
+    int64_t row_w = row_bytes >> shift;
+    int dev_id = -1;
+    if (cudaGetDevice(&dev_id) != cudaSuccess) {
+        cudaGetLastError();
+        dev_id = -1;
+    }
+    cudaStream_t stream = (dev_id >= 0) ? fast_ops_stream(dev_id) : fast_ops_stream();
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    const cudaError_t cap_err = cudaStreamIsCapturing(stream, &cap_status);
+    const bool is_capturing = (cap_err != cudaSuccess) || (cap_status != cudaStreamCaptureStatusNone);
+    if (cap_err != cudaSuccess) cudaGetLastError();
+
+    // During CUDA Graph capture (or if device id is out of scratch range),
+    // embed pointers by value in chunked 32-input launches so graph replay
+    // never aliases shared host/device staging memory or calls cudaMalloc.
+    if (is_capturing || dev_id < 0 || dev_id >= 16) {
+        launch_cat_n_chunked(ptrs, dim_bytes, n, out, outer, src_row_strides, shift, row_w, stream);
+        return;
+    }
+
     int64_t first_w = dim_bytes[0] >> shift;
     bool uniform = first_w > 0;
+    int64_t uniform_stride = -2;
     for (int i = 0; i < n; ++i) {
-        args.ptrs[i] = ptrs[i];
         int64_t w = dim_bytes[i] >> shift;
-        int64_t rs = src_row_strides ? src_row_strides[i] : dim_bytes[i];
-        args.row_strides[i] = rs >> shift;
         if (w != first_w) uniform = false;
-        acc += w;
-        args.ends[i] = acc;
+        if (w > 0) {
+            int64_t rs = (src_row_strides ? src_row_strides[i] : dim_bytes[i]) >> shift;
+            if (uniform_stride == -2) uniform_stride = rs;
+            else if (uniform_stride != rs) uniform_stride = -1;
+        }
     }
-    args.uniform_w = uniform ? first_w : 0;
-    int64_t row_w = acc;
-    int blocks = grid_blocks(outer * row_w);
-    if (shift == 4) {
-        k_cat_n_contig<int4><<<blocks, 256, 0, fast_ops_stream()>>>(args, static_cast<int4*>(out), outer, row_w);
-    } else if (shift == 2) {
-        k_cat_n_contig<uint32_t><<<blocks, 256, 0, fast_ops_stream()>>>(args, static_cast<uint32_t*>(out), outer, row_w);
-    } else if (shift == 1) {
-        k_cat_n_contig<uint16_t><<<blocks, 256, 0, fast_ops_stream()>>>(args, static_cast<uint16_t*>(out), outer, row_w);
-    } else {
-        k_cat_n_contig<uint8_t><<<blocks, 256, 0, fast_ops_stream()>>>(args, static_cast<uint8_t*>(out), outer, row_w);
+    if (uniform_stride == -2) uniform_stride = 0;
+    int64_t uniform_w = uniform ? first_w : 0;
+
+    const size_t ptrs_bytes = align256(static_cast<size_t>(n) * sizeof(const void*));
+    const size_t ends_bytes = uniform ? 0 : align256(static_cast<size_t>(n) * sizeof(int64_t));
+    const size_t strides_bytes = (uniform_stride >= 0) ? 0 : align256(static_cast<size_t>(n) * sizeof(int64_t));
+    const size_t total_stage_bytes = ptrs_bytes + ends_bytes + strides_bytes;
+
+    bool launched = false;
+    {
+        std::lock_guard<std::mutex> lk(fast_ops_detail::scratch_mutex());
+        fast_ops_detail::ScratchStreamGuard sync_guard(dev_id, stream);
+        auto& sc = fast_ops_detail::device_scratch(dev_id);
+        uint8_t* d_base = static_cast<uint8_t*>(sc.ensure_buf(total_stage_bytes));
+        auto& ring = g_cat_n_host_rings[dev_id];
+        auto& slot = ring.slots[ring.cursor];
+        if (slot.in_use) {
+            if (slot.copy_done) {
+                if (cudaEventSynchronize(slot.copy_done) != cudaSuccess) {
+                    cudaGetLastError();
+                    checkCudaErrors(cudaDeviceSynchronize());
+                }
+            } else {
+                checkCudaErrors(cudaDeviceSynchronize());
+            }
+            slot.in_use = false;
+        }
+        if (d_base && slot.cap < total_stage_bytes) {
+            if (slot.ptr) {
+                cudaFreeHost(slot.ptr);
+                slot.ptr = nullptr;
+                slot.cap = 0;
+            }
+            size_t alloc_sz = std::max<size_t>(total_stage_bytes, 16 * 1024);
+            if (cudaHostAlloc(&slot.ptr, alloc_sz, cudaHostAllocDefault) == cudaSuccess) {
+                slot.cap = alloc_sz;
+            } else {
+                cudaGetLastError();
+            }
+        }
+        if (d_base && slot.ptr) {
+            ring.cursor = (ring.cursor + 1) % kCatNHostSlots;
+            uint8_t* h_base = static_cast<uint8_t*>(slot.ptr);
+            const void** h_ptrs = reinterpret_cast<const void**>(h_base);
+            std::memcpy(h_ptrs, ptrs, static_cast<size_t>(n) * sizeof(const void*));
+            size_t off = ptrs_bytes;
+            const int64_t* d_ends = nullptr;
+            if (!uniform) {
+                int64_t* h_ends = reinterpret_cast<int64_t*>(h_base + off);
+                int64_t acc = 0;
+                for (int i = 0; i < n; ++i) {
+                    acc += (dim_bytes[i] >> shift);
+                    h_ends[i] = acc;
+                }
+                d_ends = reinterpret_cast<const int64_t*>(d_base + off);
+                off += ends_bytes;
+            }
+            const int64_t* d_strides = nullptr;
+            if (uniform_stride < 0) {
+                int64_t* h_strides = reinterpret_cast<int64_t*>(h_base + off);
+                for (int i = 0; i < n; ++i) {
+                    int64_t rs = src_row_strides ? src_row_strides[i] : dim_bytes[i];
+                    h_strides[i] = rs >> shift;
+                }
+                d_strides = reinterpret_cast<const int64_t*>(d_base + off);
+            }
+            checkCudaErrors(cudaMemcpyAsync(
+                d_base, h_base, total_stage_bytes, cudaMemcpyHostToDevice, stream));
+            if (!slot.copy_done) {
+                if (cudaEventCreateWithFlags(&slot.copy_done, cudaEventDisableTiming) != cudaSuccess) {
+                    cudaGetLastError();
+                    slot.copy_done = nullptr;
+                }
+            }
+            if (slot.copy_done && cudaEventRecord(slot.copy_done, stream) == cudaSuccess) {
+                slot.in_use = true;
+            } else {
+                cudaGetLastError();
+                checkCudaErrors(cudaStreamSynchronize(stream));
+                slot.in_use = false;
+            }
+            const void* const* d_ptrs = reinterpret_cast<const void* const*>(d_base);
+            int blocks = grid_blocks(outer * row_w);
+            if (shift == 4) {
+                k_cat_n_contig_dev<int4><<<blocks, 256, 0, stream>>>(
+                    d_ptrs, d_ends, d_strides, uniform_w, uniform_stride, n,
+                    static_cast<int4*>(out), outer, row_w);
+            } else if (shift == 2) {
+                k_cat_n_contig_dev<uint32_t><<<blocks, 256, 0, stream>>>(
+                    d_ptrs, d_ends, d_strides, uniform_w, uniform_stride, n,
+                    static_cast<uint32_t*>(out), outer, row_w);
+            } else if (shift == 1) {
+                k_cat_n_contig_dev<uint16_t><<<blocks, 256, 0, stream>>>(
+                    d_ptrs, d_ends, d_strides, uniform_w, uniform_stride, n,
+                    static_cast<uint16_t*>(out), outer, row_w);
+            } else {
+                k_cat_n_contig_dev<uint8_t><<<blocks, 256, 0, stream>>>(
+                    d_ptrs, d_ends, d_strides, uniform_w, uniform_stride, n,
+                    static_cast<uint8_t*>(out), outer, row_w);
+            }
+            checkCudaErrors(cudaGetLastError());
+            launched = true;
+        }
     }
-    checkCudaErrors(cudaGetLastError());
+    if (!launched) {
+        launch_cat_n_chunked(ptrs, dim_bytes, n, out, outer, src_row_strides, shift, row_w, stream);
+    }
 }
 
 namespace {
