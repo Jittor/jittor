@@ -2,7 +2,7 @@
 
 import jittor as jt
 from jittor.nn.functional.loss import _reduce_broadcast_grad
-from ._code import acl_emit, acl_program, cached_program, scalar_key
+from ._code import acl_emit, acl_program, cached_program, canonical_dtype_name, scalar_key
 
 _PROGRAMS = {}
 
@@ -84,7 +84,16 @@ class _UnaryFuncACL(jt.Function):
 
 class RsqrtACL(_UnaryFuncACL):
     _op_name, _save = "Rsqrt", "y"
-    def grad(self, grad_out): return grad_out * (-0.5 * (self.y * self.y) * self.y)
+
+    def grad(self, grad_out):
+        # For small inputs the FP16 reciprocal root can be finite while its
+        # square overflows, turning even a zero upstream gradient into NaN.
+        if canonical_dtype_name(self.y.dtype) == "float16":
+            with jt.flag_scope(amp_reg=0):
+                y = self.y.cast("float32")
+                dx = grad_out.cast("float32") * (-0.5 * (y * y) * y)
+                return dx.cast("float16")
+        return grad_out * (-0.5 * (self.y * self.y) * self.y)
 
 
 class Log2ACL(_UnaryFuncACL):
