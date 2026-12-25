@@ -640,8 +640,9 @@ def _install_cpp_fast_dispatch(context, target):
             if callable(orig):
                 fast_gm = make_gm(orig, mode_id)
                 setattr(target, attr_name, fast_gm)
-                if attr_name == "no_grad" and hasattr(target, "autograd"):
-                    target.autograd.no_grad = fast_gm
+                if attr_name in ("no_grad", "enable_grad") and hasattr(target, "autograd"):
+                    # The autograd installer publishes both aliases again on rebind.
+                    setattr(target.autograd, attr_name, fast_gm)
 
     # 7. Direct C++ METH_FASTCALL Module.__call__ descriptor on torch.nn.Module
     nn_mod = getattr(target, "nn", None)
