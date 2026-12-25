@@ -52,6 +52,17 @@ class TestAclBatchC1PresetModelsNative(unittest.TestCase):
                 )
                 del idx, norm, val
 
+    def test_mixed_linear_uses_amp_compute_dtype(self):
+        data = np.arange(64, dtype=np.float32).reshape(4, 16) / 16
+        with jt.flag_scope(use_cuda=1), jt.no_grad():
+            x = jt.array(data)
+            w = jt.ones((8, 16), dtype="float16")
+            with jt.flag_scope(amp_reg=jt.amp_flags.prefer16):
+                result = jt.nn.matmul_transpose(x, w)
+                self.assertEqual(str(result.dtype), "float16")
+                expected = np.repeat(data.sum(1, keepdims=True), 8, axis=1)
+                np.testing.assert_allclose(result.numpy(), expected, atol=1e-3, rtol=1e-3)
+
     def test_float32_activation_with_half_affine(self):
         data = np.arange(64, dtype=np.float32).reshape(4, 16) / 17
         centered = data - data.mean(-1, keepdims=True)

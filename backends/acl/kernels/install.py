@@ -113,11 +113,19 @@ KERNELS = (
 )
 
 
+def _matching_matmul_dtype(a, b, trans_a=False, trans_b=False):
+    # The shared matmul dispatcher resolves mixed floating inputs using the
+    # active AMP policy, casts both operands, then retries kernel selection.
+    return a.dtype == b.dtype
+
+
 def install():
     for operation, implementation in KERNELS:
         register_kernel(
             operation, "acl", implementation,
-            supports=(neural.softmax_supported
+            supports=(_matching_matmul_dtype
+                      if implementation in (neural.matmul_acl, neural.bmm_acl) else
+                      neural.softmax_supported
                       if implementation is neural.softmax_acl else
                       neural.conv_transpose2d_supported
                       if implementation is neural.conv_transpose2d_acl else
