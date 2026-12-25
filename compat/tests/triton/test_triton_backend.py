@@ -1923,5 +1923,105 @@ def _mut_sz_k(x_ptr, y_ptr, n, BLOCK: tl.constexpr, VAL: tl.constexpr):
         finally:
             os.unlink(mod_path)
 
+    @unittest.skipUnless(_test_capability.check_accelerator("cuda", backend=jt).enabled, "CUDA required")
+    def test_autotuner_fast_path_preserves_config_dict_and_disk_cache(self):
+        """Autotuner fast path must not mutate triton.Config.__dict__ (breaks Triton 3.x disk cache)."""
+        import gc, importlib.util, json, os, tempfile
+        import triton
+        import torch
+        import jittor.compat.triton as jt_triton
+
+        src = """
+import triton, triton.language as tl
+@triton.autotune(
+    configs=[
+        triton.Config({"BLOCK": 128}, num_warps=4),
+        triton.Config({"BLOCK": 256}, num_warps=4),
+    ],
+    key=["n"],
+    cache_results=True,
+)
+@triton.jit
+def _disk_cache_k(x_ptr, y_ptr, n, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    m = offs < n
+    tl.store(y_ptr + offs, tl.load(x_ptr + offs, mask=m) + 2.0, mask=m)
+"""
+        with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as tf:
+            tf.write(src)
+            mod_path = tf.name
+        try:
+            spec = importlib.util.spec_from_file_location("_jt_disk_cache_mod", mod_path)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            a1 = torch.ones((1024,), device="cuda", dtype=torch.float32)
+            b1 = torch.empty_like(a1)
+            gfn1 = lambda meta: (triton.cdiv(1024, meta["BLOCK"]),)
+            for _ in range(4):
+                mod._disk_cache_k[gfn1](a1, b1, 1024)
+                torch.cuda.synchronize()
+            self.assertEqual(float((b1 - 3.0).abs().max().item()), 0.0)
+            cfg1 = next(iter(mod._disk_cache_k.cache.values()))
+            # No _jt_* attributes polluted onto Config.__dict__, and JSON + Config(**...) round-trips cleanly.
+            self.assertEqual([k for k in cfg1.__dict__ if k.startswith("_jt_")], [])
+            serialized = json.dumps(cfg1.__dict__)
+            reloaded = triton.Config(**json.loads(serialized))
+            self.assertEqual(reloaded.kwargs, cfg1.kwargs)
+            self.assertEqual(reloaded.num_warps, cfg1.num_warps)
+            cfg1_id = id(cfg1)
+            self.assertIn(cfg1_id, jt_triton._AUTOTUNER_CONFIG_STATE)
+
+            # Second distinct autotune key re-benchmarks the same Config instances and writes disk cache JSON.
+            a2 = torch.full((2048,), 4.0, device="cuda", dtype=torch.float32)
+            b2 = torch.empty_like(a2)
+            gfn2 = lambda meta: (triton.cdiv(2048, meta["BLOCK"]),)
+            mod._disk_cache_k[gfn2](a2, b2, 2048)
+            torch.cuda.synchronize()
+            self.assertEqual(float((b2 - 6.0).abs().max().item()), 0.0)
+
+            # Clearing in-memory cache + fused plans forces Triton disk-cache reload via Config(**config).
+            mod._disk_cache_k.cache.clear()
+            if hasattr(mod._disk_cache_k, "_jt_fused_plans"):
+                mod._disk_cache_k._jt_fused_plans.clear()
+            b2.fill_(-1.0)
+            mod._disk_cache_k[gfn2](a2, b2, 2048)
+            torch.cuda.synchronize()
+            self.assertEqual(float((b2 - 6.0).abs().max().item()), 0.0)
+
+            # Non-weakref Config subclass works without crashing or polluting attributes.
+            class _SlotCfg:
+                __slots__ = ("kwargs", "num_warps", "num_stages", "pre_hook")
+                def __init__(self, kw):
+                    self.kwargs = dict(kw)
+                    self.num_warps = 4
+                    self.num_stages = 2
+                    self.pre_hook = None
+                def all_kwargs(self):
+                    return {"BLOCK": self.kwargs["BLOCK"], "num_warps": self.num_warps, "num_stages": self.num_stages}
+
+            k2 = next(iter(mod._disk_cache_k.cache.keys()))
+            mod._disk_cache_k.cache[k2] = _SlotCfg({"BLOCK": 128})
+            if hasattr(mod._disk_cache_k, "_jt_fused_plans"):
+                mod._disk_cache_k._jt_fused_plans.clear()
+            b2.fill_(-1.0)
+            mod._disk_cache_k[gfn2](a2, b2, 2048)
+            torch.cuda.synchronize()
+            self.assertEqual(float((b2 - 6.0).abs().max().item()), 0.0)
+
+            # Weakref eviction removes dead Config state from _AUTOTUNER_CONFIG_STATE.
+            del cfg1, reloaded
+            mod._disk_cache_k.cache.clear()
+            mod._disk_cache_k.configs = []
+            mod._disk_cache_k.configs_timings = {}
+            mod._disk_cache_k.best_config = None
+            if hasattr(mod._disk_cache_k, "_jt_fused_plans"):
+                mod._disk_cache_k._jt_fused_plans.clear()
+            del mod
+            gc.collect()
+            self.assertNotIn(cfg1_id, jt_triton._AUTOTUNER_CONFIG_STATE)
+        finally:
+            os.unlink(mod_path)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

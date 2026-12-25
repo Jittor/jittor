@@ -87,6 +87,7 @@ Three ways, increasing in transparency:
 import os
 import sys
 import types
+import weakref
 
 from . import language
 from ..diagnostics import EXPECTED, swallowed
@@ -494,6 +495,17 @@ def _install_benchmarker_without_driver_init(active, bench):
 
 _AUTOTUNER_DTYPE_ID_CACHE = {}
 _AUTOTUNER_SCALAR_TYPES = frozenset((int, float, bool, str, type(None)))
+# Side-table for per-Config autotuner fast-path state keyed by id(config).
+# Never attach _jt_* attributes onto triton.Config instances: Triton 3.x disk
+# autotune caching serializes ``config.__dict__`` via ``json.dumps`` and
+# reloads it via ``Config(**config)``.
+_AUTOTUNER_CONFIG_STATE = {}
+
+
+def _evict_at_config_state(dead_ref, cid, _state=_AUTOTUNER_CONFIG_STATE):
+    cur = _state.get(cid)
+    if cur is not None and cur[0] is dead_ref:
+        _state.pop(cid, None)
 
 
 def _install_fast_autotuner_hooks(at_mod, _backend=None):
@@ -529,6 +541,9 @@ def _install_fast_autotuner_hooks(at_mod, _backend=None):
         orig_at_run = AT.run
         _dtype_id_cache = _AUTOTUNER_DTYPE_ID_CACHE
         _scalar_types = _AUTOTUNER_SCALAR_TYPES
+        _cfg_state = _AUTOTUNER_CONFIG_STATE
+        _evict_cfg = _evict_at_config_state
+        _wref = weakref.ref
 
         def _dt_str_slow(dt):
             s = str(dt)
@@ -647,15 +662,28 @@ def _install_fast_autotuner_hooks(at_mod, _backend=None):
                     if config is not None and config.pre_hook is None:
                         self.best_config = config
                         fp_now = _cfg_fp(config) if _cfg_fp is not None else (tuple(sorted(config.all_kwargs().items())), getattr(config, "pre_hook", None))
-                        if getattr(config, "_jt_cfg_fp", None) != fp_now:
-                            all_kw = dict(config.all_kwargs())
-                            config._jt_all_kwargs = all_kw
-                            config._jt_cfg_fp = fp_now
-                            config._jt_disjoint_keys = set()
-                            config._jt_merged_bkeys = {}
+                        cid = id(config)
+                        entry = _cfg_state.get(cid)
+                        if entry is not None and entry[0]() is config:
+                            if entry[1] == fp_now:
+                                all_kw, disj, bkeys = entry[2], entry[3], entry[4]
+                            else:
+                                all_kw = dict(config.all_kwargs())
+                                disj = set()
+                                bkeys = {}
+                                _cfg_state[cid] = (entry[0], fp_now, all_kw, disj, bkeys)
                         else:
-                            all_kw = config._jt_all_kwargs
-                        disj = config._jt_disjoint_keys
+                            all_kw = dict(config.all_kwargs())
+                            disj = set()
+                            bkeys = {}
+                            try:
+                                ref = _wref(config, lambda _r, _cid=cid: _evict_cfg(_r, _cid))
+                            except TypeError:
+                                ref = None
+                            if ref is not None:
+                                if len(_cfg_state) >= 4096:
+                                    _cfg_state.clear()
+                                _cfg_state[cid] = (ref, fp_now, all_kw, disj, bkeys)
                         if kw_keys in disj or all_kw.keys().isdisjoint(kwargs):
                             if len(disj) < 32:
                                 disj.add(kw_keys)
@@ -667,7 +695,6 @@ def _install_fast_autotuner_hooks(at_mod, _backend=None):
                                 warmup = kwargs.pop("warmup", False)
                                 if grid is not None and not warmup:
                                     kwargs.update(all_kw)
-                                    bkeys = config._jt_merged_bkeys
                                     is_cg = callable(grid)
                                     mk = (len(args), kw_keys, is_cg)
                                     bkey = bkeys.get(mk)
