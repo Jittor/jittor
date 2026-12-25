@@ -308,7 +308,11 @@ def _physical(t, allow_pending=False):
         if inputs:
             return inputs[0], True
     # Finished zero-copy strided view: strides identify dense [b, s, h, d].
-    if len(t.shape) == 4 and not t._storage_is_contiguous() and not t._storage_offset():
+    shape = getattr(t, "shape", None)
+    if (shape is not None and len(shape) == 4
+            and hasattr(t, "_storage_is_contiguous")
+            and hasattr(t, "_storage_offset")
+            and not t._storage_is_contiguous() and not t._storage_offset()):
         b, h, s, d = (int(size) for size in t.shape)
         if min(b, h, s, d) > 0:
             expected = (s * h * d, d, h * d, 1)

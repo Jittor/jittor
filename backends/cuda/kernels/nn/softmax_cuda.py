@@ -1095,7 +1095,7 @@ def _supports_log_softmax_track(a, log=False, zero_all_neg_inf=False, dim=-1):
 @optional_kernel("nn.softmax", "cuda", dtypes=("float16", "bfloat16", "float32"),
                  supports=_supports_log_softmax_track, priority=10)
 def _log_softmax_vocab_cuda(a, log=False, zero_all_neg_inf=False, dim=-1):
-    return _softmax_v1.__wrapped__(a, log=True, zero_all_neg_inf=False, dim=dim)
+    return _softmax_v1.__wrapped__(a, log=log, zero_all_neg_inf=zero_all_neg_inf, dim=dim)
 
 
 def softmax_v1(a, log=False, zero_all_neg_inf=False):
