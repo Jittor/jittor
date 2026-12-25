@@ -151,13 +151,12 @@ void display_memory_info(const char* fileline, bool dump_var, bool red_color) {
     }
 
     if (use_stat_allocator) {
+        size_t alloc_call = 0, alloc_byte = 0, free_call = 0, free_byte = 0;
+        get_stat_allocator_stats(alloc_call, alloc_byte, free_call, free_byte);
         log << "stat:" << use_stat_allocator;
-        log << "total alloc:" << FloatOutput{(double)(stat_allocator_total_alloc_byte 
-                        - stat_allocator_total_free_byte), " KMG", 1024, "B"};
-        log << "total alloc call:" << FloatOutput{(double)(stat_allocator_total_alloc_call 
-                        - stat_allocator_total_free_call), " KMG", 1000, ""}
-            >> '(' >> stat_allocator_total_alloc_call >> '/' >> 
-            stat_allocator_total_free_call >> ")\n";
+        log << "total alloc:" << FloatOutput{(double)(alloc_byte - free_byte), " KMG", 1024, "B"};
+        log << "total alloc call:" << FloatOutput{(double)(alloc_call - free_call), " KMG", 1000, ""}
+            >> '(' >> alloc_call >> '/' >> free_call >> ")\n";
     }
     int64 all_total = 0, gpu_total = 0, cpu_total = 0;
     {

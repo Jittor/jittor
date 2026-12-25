@@ -26,4 +26,12 @@ DECLARE_FLAG(size_t, stat_allocator_total_alloc_byte);
 DECLARE_FLAG(size_t, stat_allocator_total_free_call);
 DECLARE_FLAG(size_t, stat_allocator_total_free_byte);
 
+EXTERN_LIB size_t get_stat_allocator_total_alloc_call();
+EXTERN_LIB size_t get_stat_allocator_total_alloc_byte();
+EXTERN_LIB size_t get_stat_allocator_total_free_call();
+EXTERN_LIB size_t get_stat_allocator_total_free_byte();
+EXTERN_LIB void get_stat_allocator_stats(
+    size_t& alloc_call, size_t& alloc_byte,
+    size_t& free_call, size_t& free_byte);
+
 } // jittor

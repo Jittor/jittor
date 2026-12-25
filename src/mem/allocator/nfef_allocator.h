@@ -5,6 +5,7 @@
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
 #pragma once
+#include <mutex>
 #include <unordered_map>
 #include <forward_list>
 #include "mem/allocator.h"
@@ -14,6 +15,7 @@ namespace jittor {
 // Never free exact fit allocator
 struct NFEFAllocator : Allocator {
     Allocator* underlying;
+    std::mutex mutex;
     std::unordered_map<size_t, std::forward_list<void*>> freed;
 
     void setup(Allocator* underlying);
