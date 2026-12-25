@@ -315,6 +315,13 @@ def _fetch_arrays(tensors, *, storage_snapshot=False):
 
 
 def _fetch_synced_arrays(operands):
+    # A fetch staged through NPU 0 cannot wait on a different rank's ACL event.
+    if jt.compiler.build_config.backend == "acl":
+        for tensor in operands:
+            device = getattr(tensor, "device", None)
+            if getattr(device, "type", None) == "npu" and device.index not in (None, 0):
+                return jt.fetch_sync(operands)
+
     done = _Event()
     captured = None
 
