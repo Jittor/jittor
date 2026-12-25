@@ -38,6 +38,10 @@ EXTERN_LIB void register_cuda_user_stream_destroy_callback(CudaUserStreamDestroy
 // stream pointers) identifying the calling host thread's per-thread default
 // stream (`cudaStreamPerThread`).
 EXTERN_LIB uint64 current_thread_ptds_tag();
+// Fast SFRL allocator stream-tag query: combines PTDS tag + active user-stream
+// lookup in one call while preserving active user-stream attribution across
+// LegacyPerThreadStreamRelayScope.
+EXTERN_LIB uint64 cuda_sfrl_active_stream_tag(int device) noexcept;
 // Unified globally unique monotonic stream token for the calling thread's
 // active CUDA compute stream on `device`:
 //   - per-thread PTDS (including during graph capture / forced PTDS relay):

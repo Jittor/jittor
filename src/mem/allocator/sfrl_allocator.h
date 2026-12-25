@@ -8,6 +8,7 @@
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
 #pragma once
+#include <deque>
 #include <tuple>
 #include <mutex>
 #include <thread>
@@ -41,6 +42,15 @@ struct CachingBlock {
     CachingBlock* rb_parent = nullptr;
     bool rb_red = false;
     bool in_pool = false;
+    // Secondary intrusive red-black tree links for per-stream free pools
+    // (lazily populated only in multi_stream_mode for O(log N) stream-filtered
+    // best-fit lookup, eliminating O(N^2) scans past foreign-stream blocks).
+    CachingBlock* sb_left = nullptr;
+    CachingBlock* sb_right = nullptr;
+    CachingBlock* sb_parent = nullptr;
+    bool sb_red = false;
+    bool in_stream_pool = false;
+    uint64 stream_pool_tag = 0;
     bool occupied;
     bool in_fast_bin = false;
     // The owning allocator's allocation count when this block last became
@@ -58,6 +68,12 @@ struct CachingBlock {
     // so concurrent stream/device syncs only retire blocks freed before sync.
     uint64 use_epoch = 0;
     bool in_pending_events = false;
+    // Index inside SFRLAllocator::pending_event_blocks for O(1) swap-remove,
+    // remaining unfinished events across per-stream FIFO event queues, and
+    // whether a failed event_query requires verified device sync to retire.
+    size_t pending_event_idx = ~size_t(0);
+    size_t pending_event_remaining = 0;
+    bool has_failed_pending_event = false;
     // Intrusive doubly-linked list of free blocks in `fast_bin` or free pools
     // whose `owner_stream != kStreamAny`, allowing O(K) stream retirement on
     // sync instead of scanning every free block in small_blocks/large_blocks.
@@ -129,7 +145,30 @@ struct BlockIdSpace {
     CachingBlock* erase_occupied(size_t allocation);
 };
 
-struct IntrusiveBlockTree {
+template <bool UseStreamLinks>
+struct BlockTreeLinks;
+
+template <>
+struct BlockTreeLinks<false> {
+    static inline CachingBlock*& left(CachingBlock* n) noexcept { return n->rb_left; }
+    static inline CachingBlock*& right(CachingBlock* n) noexcept { return n->rb_right; }
+    static inline CachingBlock*& parent(CachingBlock* n) noexcept { return n->rb_parent; }
+    static inline bool& red(CachingBlock* n) noexcept { return n->rb_red; }
+    static inline bool& present(CachingBlock* n) noexcept { return n->in_pool; }
+};
+
+template <>
+struct BlockTreeLinks<true> {
+    static inline CachingBlock*& left(CachingBlock* n) noexcept { return n->sb_left; }
+    static inline CachingBlock*& right(CachingBlock* n) noexcept { return n->sb_right; }
+    static inline CachingBlock*& parent(CachingBlock* n) noexcept { return n->sb_parent; }
+    static inline bool& red(CachingBlock* n) noexcept { return n->sb_red; }
+    static inline bool& present(CachingBlock* n) noexcept { return n->in_stream_pool; }
+};
+
+template <bool UseStreamLinks>
+struct IntrusiveBlockTreeT {
+    using L = BlockTreeLinks<UseStreamLinks>;
     CachingBlock* root = nullptr;
     size_t count = 0;
 
@@ -142,30 +181,30 @@ struct IntrusiveBlockTree {
     }
 
     static inline CachingBlock* min_in(CachingBlock* n) noexcept {
-        while (n && n->rb_left) n = n->rb_left;
+        while (n && L::left(n)) n = L::left(n);
         return n;
     }
     static inline CachingBlock* max_in(CachingBlock* n) noexcept {
-        while (n && n->rb_right) n = n->rb_right;
+        while (n && L::right(n)) n = L::right(n);
         return n;
     }
     static inline CachingBlock* next_node(CachingBlock* n) noexcept {
         if (!n) return nullptr;
-        if (n->rb_right) return min_in(n->rb_right);
-        CachingBlock* p = n->rb_parent;
-        while (p && n == p->rb_right) {
+        if (L::right(n)) return min_in(L::right(n));
+        CachingBlock* p = L::parent(n);
+        while (p && n == L::right(p)) {
             n = p;
-            p = p->rb_parent;
+            p = L::parent(p);
         }
         return p;
     }
     static inline CachingBlock* prev_node(CachingBlock* n) noexcept {
         if (!n) return nullptr;
-        if (n->rb_left) return max_in(n->rb_left);
-        CachingBlock* p = n->rb_parent;
-        while (p && n == p->rb_left) {
+        if (L::left(n)) return max_in(L::left(n));
+        CachingBlock* p = L::parent(n);
+        while (p && n == L::left(p)) {
             n = p;
-            p = p->rb_parent;
+            p = L::parent(p);
         }
         return p;
     }
@@ -181,9 +220,9 @@ struct IntrusiveBlockTree {
         while (cur) {
             if (cur->size >= req_size) {
                 best = cur;
-                cur = cur->rb_left;
+                cur = L::left(cur);
             } else {
-                cur = cur->rb_right;
+                cur = L::right(cur);
             }
         }
         return best;
@@ -240,11 +279,26 @@ struct IntrusiveBlockTree {
     ReverseIterator rend() const noexcept { return ReverseIterator(nullptr); }
 };
 
+using IntrusiveBlockTree = IntrusiveBlockTreeT<false>;
+using IntrusiveStreamTree = IntrusiveBlockTreeT<true>;
+
 struct CachingBlockPool {
+    struct StreamTreeBucket {
+        uint64 stream_tag = 0;
+        IntrusiveStreamTree tree;
+    };
     // Intrusive red-black tree ordered by (size, origin_size, memory_ptr, block):
     // lower_bound on a size finds the smallest block that fits with zero heap
     // node alloc/free and O(1) lookup on erase.
     IntrusiveBlockTree blocks;
+    // Secondary per-stream intrusive trees activated lazily in multi_stream_mode:
+    // gives O(S + log N + K) best-fit lookup across `kStreamAny` and `cur_stream`
+    // (where S is the small active stream-bucket count and K is any origin-size
+    // skips) without scanning past foreign-stream or `kStreamMulti` blocks, with
+    // zero overhead on single-stream workloads (`stream_index_active == false`).
+    bool stream_index_active = false;
+    IntrusiveStreamTree any_stream_blocks;
+    std::vector<StreamTreeBucket> tagged_stream_trees;
     // The id space of the allocator that owns this pool. Both of an
     // allocator's pools (small and large) share one space, because `free`
     // only gets an id and has to find the block in either.
@@ -257,6 +311,15 @@ struct CachingBlockPool {
     CachingBlock* pop_block(size_t size);
     // return a block whose size >= input size and origin_size <= max_origin, or nullptr.
     CachingBlock* pop_block_max_origin(size_t size, size_t max_origin);
+    // Best-fit lookup across `kStreamAny` and `cur_stream` (when != kStreamMulti)
+    // in O(S + log N + K) time (small stream count S, K origin-filtered skips).
+    // If `max_origin > 0`, enforces `origin_size <= max_origin`.
+    CachingBlock* pop_block_for_stream(size_t size, uint64 cur_stream, size_t max_origin = 0);
+    void enable_stream_index() noexcept;
+    void disable_stream_index() noexcept;
+    void insert_stream_index(CachingBlock* block) noexcept;
+    void erase_stream_index(CachingBlock* block) noexcept;
+    void reindex_stream_block(CachingBlock* block) noexcept;
     // insert a free block into the pool.
     void insert(CachingBlock* block);
     // delete a free block from the pool.
@@ -369,8 +432,24 @@ struct SFRLAllocator : Allocator {
     uint64 sole_ptds_tag = 0;
     uint64 untagged_ptds_free_epoch = 0;
     bool multi_stream_mode = false;
+    struct PendingStreamEvent {
+        void* event = nullptr;
+        CachingBlock* block = nullptr;
+    };
+    struct PendingStreamEventQueue {
+        uint64 stream_tag = 0;
+        std::deque<PendingStreamEvent> events;
+    };
     std::vector<CachingBlock*> pending_event_blocks;
+    std::vector<PendingStreamEventQueue> pending_event_queues;
+    size_t queued_pending_blocks = 0;
+    // Per-instance test hooks accessed strictly under `mutex` (zero global state
+    // or cross-allocator interference; null/false in production).
+    int (*test_event_query_override)(void* ev) = nullptr;
+    uint64 test_event_query_count = 0;
+    bool test_event_query_tracking = false;
     std::vector<void*> event_pool;
+    void remove_pending_event_block_locked(CachingBlock* block) noexcept;
     uint64 active_cuda_stream_tag() const;
     void promote_to_multi_stream_locked();
     void link_stream_tagged_locked(CachingBlock* block) noexcept;
@@ -380,7 +459,7 @@ struct SFRLAllocator : Allocator {
     void* acquire_event_locked() noexcept;
     void release_event_locked(void* ev) noexcept;
     void insert_and_coalesce_retired_block_locked(CachingBlock* block);
-    void process_pending_events_locked();
+    void process_pending_events_locked(bool device_synced = false, uint64 max_epoch = 0);
     void clear_stream_blocks_locked(uint64 stream_tag, uint64 max_epoch);
     void handoff_ptds_stream_blocks_locked(uint64 src_ptds, uint64 dst_ptds, uint64 max_epoch, uint64 handoff_epoch);
     void sync_and_clear_stream_blocks(std::unique_lock<std::recursive_mutex>* lock);

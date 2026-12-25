@@ -33,10 +33,12 @@ namespace cuda_dual_local {
 // a late device-driver host callback during abnormal/exceptional process exit
 // can therefore never touch a destroyed mutex, map, or list.
 struct DelayFreeState {
+    static constexpr size_t kFreeNodeCap = 256;
     std::mutex mutex;
     list<PendingDualRelease> pending_releases;
     list<PendingDualRelease> completed_releases;
     list<PendingDualRelease> failed_registration_releases;
+    list<PendingDualRelease> free_nodes;
     std::unordered_map<uintptr_t, list<PendingDualRelease>::iterator> pending_index;
     uintptr_t next_release_id = 0;
     std::atomic<bool> shutting_down{false};
@@ -56,15 +58,19 @@ static DelayFreeState& delay_free_state() {
 uintptr_t enqueue_pending_release(
     void* mem_ptr, size_t allocation, size_t size, Allocator* allocator) {
     auto& state = delay_free_state();
-    // Allocate the list node with an empty `Allocation` before touching the
-    // lookup map so a `std::bad_alloc` cannot prematurely free `mem_ptr` while
-    // device kernels may still read it.
+    // Obtain or allocate an empty list node BEFORE touching `pending_index`
+    // so a `std::bad_alloc` cannot prematurely free `mem_ptr` while device
+    // kernels may still read it.
     list<PendingDualRelease> node_holder;
-    node_holder.emplace_back();
-    PendingDualRelease* rec = &node_holder.front();
     uintptr_t id = 0;
     {
         std::lock_guard<std::mutex> guard(state.mutex);
+        if (!state.free_nodes.empty()) {
+            node_holder.splice(node_holder.end(), state.free_nodes, state.free_nodes.begin());
+        } else {
+            node_holder.emplace_back();
+        }
+        PendingDualRelease* rec = &node_holder.front();
         do {
             id = ++state.next_release_id;
         } while (id == 0 || state.pending_index.find(id) != state.pending_index.end());
@@ -102,7 +108,26 @@ void drain_completed_releases() {
         if (state.completed_releases.empty()) return;
         to_free.splice(to_free.end(), state.completed_releases);
     }
-    // `to_free` releases all completed `Allocation`s strictly outside `state.mutex`.
+    // Release all completed `Allocation`s strictly outside `state.mutex`,
+    // then recycle emptied list nodes up to `kFreeNodeCap`.
+    list<PendingDualRelease> recycled;
+    while (!to_free.empty()) {
+        auto it = to_free.begin();
+        Allocation owned(std::move(it->allocation));
+        it->allocation.allocator = nullptr;
+        it->allocation.allocation = 0;
+        it->allocation.size = 0;
+        it->release_id = 0;
+        it->state = PendingDualRelease::State::Pending;
+        recycled.splice(recycled.end(), to_free, it);
+        // `owned` releases here outside `state.mutex`.
+    }
+    if (!recycled.empty()) {
+        std::lock_guard<std::mutex> guard(state.mutex);
+        while (!recycled.empty() && state.free_nodes.size() < DelayFreeState::kFreeNodeCap) {
+            state.free_nodes.splice(state.free_nodes.end(), recycled, recycled.begin());
+        }
+    }
 }
 
 void schedule_delayed_release(

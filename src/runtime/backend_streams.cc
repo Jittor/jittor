@@ -161,6 +161,7 @@ struct ThreadUserStreams {
     uint64 ext_bind_gens[kMaxUserStreamDevices] = {};
     uint64 active_mask = 0;
     uint64 force_ptds_mask = 0;
+    uint64 ptds_tag = 0;
 };
 thread_local ThreadUserStreams tl_user_streams;
 
@@ -313,10 +314,32 @@ static std::unordered_set<uint64> failed_destroy_stream_gens;
 static std::atomic<bool> g_any_owned_stream_sync_failed{false};
 static uint64 g_next_owned_stream_gen = 0;
 
-uint64 current_thread_ptds_tag() {
-    static thread_local const uint64 tag =
-        (g_next_ptds_thread_id.fetch_add(1, std::memory_order_relaxed) << 1) | 1ull;
+static inline uint64 get_or_init_thread_ptds_tag() noexcept {
+    uint64 tag = tl_user_streams.ptds_tag;
+    if (PREDICT_BRANCH_NOT_TAKEN(tag == 0)) {
+        tag = (g_next_ptds_thread_id.fetch_add(1, std::memory_order_relaxed) << 1) | 1ull;
+        tl_user_streams.ptds_tag = tag;
+    }
     return tag;
+}
+
+uint64 current_thread_ptds_tag() {
+    return get_or_init_thread_ptds_tag();
+}
+
+uint64 cuda_sfrl_active_stream_tag(int device) noexcept {
+    const uint64 ptds = get_or_init_thread_ptds_tag();
+    if (!PREDICT_BRANCH_NOT_TAKEN(tl_user_streams.active_mask != 0)
+            || device < 0 || device >= kMaxUserStreamDevices
+            || graph_capture_active()) {
+        return ptds;
+    }
+    const uint64 h = tl_user_streams.handles[device];
+    if (h) {
+        const uint64 gen = tl_user_streams.gens[device];
+        return gen ? SFRLAllocator::owned_stream_tag(gen) : SFRLAllocator::kStreamMulti;
+    }
+    return ptds;
 }
 
 uint64 cuda_active_compute_stream_tag(int device) {

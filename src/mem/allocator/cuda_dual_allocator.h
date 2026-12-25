@@ -30,18 +30,14 @@ EXTERN_LIB SFRLAllocator cuda_dual_device_allocator;
 EXTERN_LIB bool no_device_error_when_free;
 
 struct CudaDualAllocator : Allocator {
-    //for recycle block_id
-    static const size_t ID_LIMIT = 1 << 20;
+    // Lazy-growing allocation id table (avoids 44 MiB static BSS arrays
+    // and 1M-entry startup loop while preserving identical id semantics).
+    static constexpr size_t ID_LIMIT = 1 << 20;
     std::mutex mutex;
-    int n_free_ids;
-    int free_ids[ID_LIMIT];
-    DualAllocation allocations[ID_LIMIT];
+    std::vector<size_t> free_ids;
+    std::vector<DualAllocation> allocations;
 
-    CudaDualAllocator() {
-        n_free_ids = ID_LIMIT;
-        for (int i=0; i<n_free_ids; i++)
-            free_ids[i] = i;
-    }
+    CudaDualAllocator() = default;
 
     uint64 flags() const override { return _cuda; }
     int device() const override { return cuda_dual_device_allocator.device(); }
@@ -72,10 +68,24 @@ struct CudaDualAllocator : Allocator {
         device_ptr = cuda_dual_device_allocator.alloc(size, device_alloc);
         {
             std::lock_guard<std::mutex> guard(mutex);
-            ASSERT(n_free_ids) << "id pool empty";
-            n_free_ids--;
-            allocation = free_ids[n_free_ids];
-            auto& da = allocations[allocation];
+            if (!free_ids.empty()) {
+                allocation = free_ids.back();
+                free_ids.pop_back();
+            } else {
+                ASSERT(allocations.size() < ID_LIMIT) << "id pool empty";
+                const size_t next_idx = allocations.size();
+                if (allocations.capacity() < next_idx + 1) {
+                    const size_t grown = next_idx ? std::min(size_t(ID_LIMIT), next_idx * 2) : size_t(64);
+                    allocations.reserve(std::max(grown, next_idx + 1));
+                }
+                if (free_ids.capacity() < allocations.capacity()) {
+                    free_ids.reserve(allocations.capacity());
+                }
+                allocations.emplace_back();
+                // 1-based public allocation IDs so valid dual allocations are never 0.
+                allocation = next_idx + 1;
+            }
+            auto& da = allocations[allocation - 1];
             da.ref_cnt = 1;
             da.host_ptr = host_ptr;
             da.device_ptr = device_ptr;
@@ -90,11 +100,13 @@ struct CudaDualAllocator : Allocator {
         bool do_free = false;
         {
             std::lock_guard<std::mutex> guard(mutex);
-            auto& da = allocations[allocation];
+            ASSERT(allocation >= 1 && allocation <= allocations.size())
+                << "invalid dual allocation id:" << allocation;
+            auto& da = allocations[allocation - 1];
             da.ref_cnt--;
             if (!da.ref_cnt) {
                 released = da;
-                free_ids[n_free_ids++] = allocation;
+                free_ids.push_back(allocation);
                 do_free = true;
             }
         }
@@ -106,7 +118,9 @@ struct CudaDualAllocator : Allocator {
 
     bool share_with(size_t size, size_t allocation, size_t offset) override {
         std::lock_guard<std::mutex> guard(mutex);
-        auto& da = allocations[allocation];
+        ASSERT(allocation >= 1 && allocation <= allocations.size())
+            << "invalid dual allocation id:" << allocation;
+        auto& da = allocations[allocation - 1];
         da.ref_cnt++;
         return true;
     };
@@ -114,7 +128,9 @@ struct CudaDualAllocator : Allocator {
 
     inline DualAllocation get_dual_allocation(const size_t& allocation) {
         std::lock_guard<std::mutex> guard(mutex);
-        return allocations[allocation];
+        ASSERT(allocation >= 1 && allocation <= allocations.size())
+            << "invalid dual allocation id:" << allocation;
+        return allocations[allocation - 1];
     }
 };
 
