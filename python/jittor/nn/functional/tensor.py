@@ -253,26 +253,16 @@ def one_hot(x: jt.Var, num_classes: int = -1) -> jt.Var:
     if num_classes == -1:
         num_classes = int(x.max().item()) + 1
 
-    N = len(x.shape)
-    if N == 0:
-        x_1d = x.reshape((1,))
-        y = jt.ones_like(x_1d).reindex(
-            [1, num_classes],
-            ["i0"],
-            extras=[x_1d],
-            overflow_conditions=["i1 != @e0(i0)"],
-            overflow_value=0,
-        )
-        return y.reshape((num_classes,))
-    indices = ["i" + str(i) for i in range(N)]
-    y = jt.ones_like(x).reindex(
-        list(x.shape) + [num_classes],
-        indices,
-        extras=[x],
-        overflow_conditions=[f"i{N} != @e0({','.join(indices)})"],
-        overflow_value=0,
-    )
-    return y
+    from jittor._core.var import device_scope_like
+
+    # Comparing each class coordinate also keeps invalid labels all-zero.
+    # Unlike a reindex with tensor-valued overflow conditions, this graph
+    # uses range/broadcast/equality kernels available on every backend.
+    # Keep coordinates int64 even for bool or narrow integer labels: casting
+    # the range to the input dtype would repeat classes after overflow.
+    with device_scope_like(x, prefer_reference=True):
+        classes = jt.arange(num_classes, dtype="int64")
+        return (x.reshape(tuple(x.shape) + (1,)) == classes).cast(x.dtype)
 
 
 __all__ = ["kron", "one_hot", "tensordot"]
