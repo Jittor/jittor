@@ -703,6 +703,9 @@ def _copy_detached_storage(self, value, *, fresh_result=False, fresh_basic_resul
 
 
 def _ip(self, value, preserve_storage=False, *, fresh_result=False, fresh_basic_result=False):
+    _sd_ip = getattr(self, "__dict__", None)
+    if _sd_ip and "_jt_widen_f64_src" in _sd_ip:
+        _sd_ip.pop("_jt_widen_f64_src", None)
     if getattr(self, "_is_meta", False):
         # The native write primitive validates metadata and increments the
         # version without allocating data. It never turns a real CPU Var into
@@ -1812,8 +1815,15 @@ def _to(self, *args, **kwargs):
                     if (tgt_name == "float64" and placement == 1
                             and src_name in ("float32", "float16", "bfloat16")
                             and (_owner.jt.flags.no_grad or not self.requires_grad)
-                            and self._storage_is_contiguous()):
-                        res.__dict__["_jt_widen_f64_src"] = (self, self._saved_storage_version())
+                            and self._storage_is_contiguous()
+                            and not res.is_finished and not res._mem_ptr_now):
+                        res.__dict__["_jt_widen_f64_src"] = (
+                            self,
+                            self._saved_storage_version(),
+                            res.var_ptr,
+                            res._saved_storage_version(),
+                            res._producer_name(),
+                        )
                     return res
             elif type(arg0) is str:
                 placement = self.placement_backend
@@ -1872,8 +1882,15 @@ def _to(self, *args, **kwargs):
             if (tgt_dtype.name == "float64"
                     and src_name in ("float32", "float16", "bfloat16")
                     and (_owner.jt.flags.no_grad or not self.requires_grad)
-                    and self._storage_is_contiguous()):
-                res.__dict__["_jt_widen_f64_src"] = (self, self._saved_storage_version())
+                    and self._storage_is_contiguous()
+                    and not res.is_finished and not res._mem_ptr_now):
+                res.__dict__["_jt_widen_f64_src"] = (
+                    self,
+                    self._saved_storage_version(),
+                    res.var_ptr,
+                    res._saved_storage_version(),
+                    res._producer_name(),
+                )
             return res
     # Same-device no-op (e.g. ``mask.to(device)``, ``x.to("cuda:0")``,
     # ``x.to(device=device)``, or ``x.to(device=device, dtype=dtype)``).
@@ -2129,8 +2146,20 @@ def _var_detach(self):
         if sd.get("_torch_0d", False):
             out._torch_0d = True
         widen = sd.get("_jt_widen_f64_src")
-        if widen is not None:
-            out.__dict__["_jt_widen_f64_src"] = widen
+        if widen is not None and len(widen) == 5:
+            orig_w, orig_ver_w, exp_ptr_w, exp_ver_w, exp_prod_w = widen
+            if (not self.is_finished and not self._mem_ptr_now
+                    and not out.is_finished and not out._mem_ptr_now
+                    and self.var_ptr == exp_ptr_w
+                    and self._saved_storage_version() == exp_ver_w
+                    and self._producer_name() == exp_prod_w):
+                out.__dict__["_jt_widen_f64_src"] = (
+                    orig_w,
+                    orig_ver_w,
+                    out.var_ptr,
+                    out._saved_storage_version(),
+                    out._producer_name(),
+                )
         if "_torch_shared_memory_handle" in sd or "_torch_shared_memory_view_owner" in sd:
             shared = _shared_memory_owner(self)
             if shared is self:

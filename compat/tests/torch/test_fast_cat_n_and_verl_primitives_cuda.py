@@ -503,5 +503,27 @@ class TestFastCatNAndVerlPrimitivesCuda(unittest.TestCase):
                     np.testing.assert_array_equal(gc_np, np.zeros(shape, dtype=np.float64))
 
 
+    def test_var_std_empty_tuple_dim_backward_finite(self):
+        # P2-3: empty-tuple dim=() follows the finite mathematical full-reduction derivative.
+        with jt.flag_scope(use_cuda=1):
+            x_np = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32)
+            for corr in (0, 1):
+                xv = torch.tensor(x_np, device="cuda", dtype=torch.float32, requires_grad=True)
+                v = torch.var(xv, dim=(), correction=corr)
+                gv = torch.autograd.grad(v, [xv])[0]
+                x64 = x_np.astype(np.float64)
+                denom = float(x64.size - corr)
+                ref_gv = 2.0 * (x64 - x64.mean()) / denom
+                self.assertTrue(np.all(np.isfinite(_to_f64(gv))))
+                np.testing.assert_allclose(_to_f64(gv), ref_gv, rtol=1e-5, atol=1e-5)
+
+                xs = torch.tensor(x_np, device="cuda", dtype=torch.float32, requires_grad=True)
+                s = torch.std(xs, dim=(), correction=corr)
+                gs = torch.autograd.grad(s, [xs])[0]
+                ref_std = np.sqrt(np.sum((x64 - x64.mean()) ** 2) / denom)
+                ref_gs = (x64 - x64.mean()) / (denom * ref_std)
+                self.assertTrue(np.all(np.isfinite(_to_f64(gs))))
+                np.testing.assert_allclose(_to_f64(gs), ref_gs, rtol=1e-5, atol=1e-5)
+
 if __name__ == "__main__":
     unittest.main()

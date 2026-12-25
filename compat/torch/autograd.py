@@ -163,17 +163,13 @@ def _call_record_inputs(self, *args, **kw):
     _Var = jt.Var
     no_grad_now, any_grad = bool(jt.flags.no_grad), False
     try:
-        if no_grad_now:
-            needs = (False,) * len(args)
-        else:
-            needs_l = []
-            for v in args:
-                rg = bool(v.requires_grad) if isinstance(v, _Var) else False
-                needs_l.append(rg)
-                if rg: any_grad = True
-            needs = tuple(needs_l)
-        ctx.needs_input_grad = needs
-        ctx._fwd_input_shapes = [(tuple(v.shape) if isinstance(v, _Var) else None) for v in args] if any_grad else None
+        needs_l = []
+        for v in args:
+            rg = bool(v.requires_grad) if isinstance(v, _Var) else False
+            needs_l.append(rg)
+            if rg: any_grad = True
+        ctx.needs_input_grad = tuple(needs_l)
+        ctx._fwd_input_shapes = [(tuple(v.shape) if isinstance(v, _Var) else None) for v in args] if (any_grad and not no_grad_now) else None
     except EXPECTED as exc:
         swallowed("torch/installers/autograd.py _call_record_inputs: input metadata", exc)
         ctx._fwd_input_shapes = None
@@ -348,6 +344,12 @@ def _vjp_term(out, weight, *, create_graph, allow_non_scalar_none=False):
     if create_graph and getattr(w, "requires_grad", False):
         return _VJPSeed()(out, w)
     if not create_graph and not out_complex:
+        out_pb, w_pb = int(out.placement_backend), int(w.placement_backend)
+        cur_dev = int(jt.flags.device_id) if jt.flags.use_cuda else -1
+        out_eff = (0, -1) if (out_pb == 0 or (out_pb < 0 and not jt.flags.use_cuda)) else (out_pb if out_pb > 0 else 1, int(out.device_id) if int(out.device_id) >= 0 else cur_dev)
+        w_eff = (0, -1) if (w_pb == 0 or (w_pb < 0 and not jt.flags.use_cuda)) else (w_pb if w_pb > 0 else 1, int(w.device_id) if int(w.device_id) >= 0 else cur_dev)
+        if out_eff != w_eff:
+            raise RuntimeError("Expected all tensors to be on the same device, but grad_outputs and outputs are on different devices")
         w_det = w.detach() if (getattr(w, "requires_grad", False) or w._has_gradient_edge()) else w
         if w_det is not w: w_det.stop_grad()
         fn = _VJPSeedDirect(); fn._seed = w_det

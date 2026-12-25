@@ -2474,7 +2474,7 @@ static bool parse_single_element_basic_index(
 // already-finished CUDA destination element, avoiding per-element graph syncs
 // and view refreshes while preserving exact storage identity for all views.
 static bool try_cuda_eager_scalar_expr_setitem(
-    PyObject* self_obj, PyObject* slices_obj, VarHolder* src_holder
+    PyObject* self_obj, PyObject* slices_obj, PyObject* value_obj, VarHolder* src_holder
 ) {
     if (keep_graph || graph_capture_active() || state_capture_active()
             || async_exec_inflight.load(std::memory_order_acquire) != 0
@@ -2488,6 +2488,14 @@ static bool try_cuda_eager_scalar_expr_setitem(
     Var* sv = src_holder->var;
     if (!dv || !sv || !dv->mem_ptr || !dv->is_finished() || sv->is_finished())
         return false;
+    // Only evaluate directly into `dst` without materializing `sv` when `sv`
+    // cannot be observed after this statement returns. A retained Python RHS
+    // (`rhs = x[0] + 1; x[0] = rhs`), another VarHolder sharing `sv`, or any
+    // downstream graph consumer would otherwise observe overwritten `dst` bytes.
+    if (Py_REFCNT(value_obj) != 1) return false;
+    if (src_holder->var_holder_prev && src_holder->var_holder_next != src_holder)
+        return false;
+    if (!sv->_outputs.empty()) return false;
     if (!dv->allocator || !dv->allocator->is_cuda() || !dv->is_contiguous()
             || dv->num <= 0 || dv->flag(VarFlags::_kept)
             || dv->flag(VarFlags::_execution_failed))
@@ -2525,8 +2533,9 @@ static bool try_cuda_eager_scalar_expr_setitem(
     static const OpId broadcast_id = has_broadcast ? get_op_id("broadcast_to") : OpId{};
     static const OpId clone_id = has_clone ? get_op_id("clone") : OpId{};
 
+    constexpr int kMaxNodes = 16;
     struct DagBuilder {
-        ExprNode nodes[16];
+        ExprNode nodes[kMaxNodes];
         int node_count = 0;
         const Op* expr_ops[32];
         int expr_op_count = 0;
@@ -2534,6 +2543,13 @@ static bool try_cuda_eager_scalar_expr_setitem(
         int internal_count = 0;
         NanoString dst_dtype;
         int dev_id;
+
+        int push_node(const ExprNode& node) {
+            if (node_count >= kMaxNodes) return -1;
+            int idx = node_count++;
+            nodes[idx] = node;
+            return idx;
+        }
 
         bool add_expr_op(const Op* op) {
             for (int i = 0; i < expr_op_count; ++i) {
@@ -2577,7 +2593,7 @@ static bool try_cuda_eager_scalar_expr_setitem(
         }
 
         int build(Var* v, int depth, bool is_root) {
-            if (depth > 6 || node_count >= 15 || !v || v->num != 1) return -1;
+            if (depth > 6 || node_count >= kMaxNodes || !v || v->num != 1) return -1;
             v = unwrap_passthrough(v, is_root);
             if (!v) return -1;
             if (v->is_finished()) {
@@ -2588,9 +2604,7 @@ static bool try_cuda_eager_scalar_expr_setitem(
                 const int d = v->device_id < 0
                     ? allocation_device(v->allocator).index : v->device_id;
                 if (d != dev_id) return -1;
-                int idx = node_count++;
-                nodes[idx] = ExprNode{ExprKind::LeafVar, v, v->holder, 0.0, -1, -1, -1};
-                return idx;
+                return push_node(ExprNode{ExprKind::LeafVar, v, v->holder, 0.0, -1, -1, -1});
             }
             Op* op = v->input();
             if (!op || op_has_control_deps(op)) return -1;
@@ -2604,9 +2618,7 @@ static bool try_cuda_eager_scalar_expr_setitem(
                     internal_vars[internal_count++] = v;
                 }
                 if (!add_expr_op(op)) return -1;
-                int idx = node_count++;
-                nodes[idx] = ExprNode{ExprKind::Const, v, nullptr, val, -1, -1, -1};
-                return idx;
+                return push_node(ExprNode{ExprKind::Const, v, nullptr, val, -1, -1, -1});
             }
             if ((is_root || v->holder == nullptr) && dynamic_cast<BinaryOp*>(op)) {
                 auto* bop = static_cast<BinaryOp*>(op);
@@ -2631,9 +2643,7 @@ static bool try_cuda_eager_scalar_expr_setitem(
                         if (nodes[ri].kind == ExprKind::Const || (code != 0 && code != 2))
                             return -1;
                     }
-                    int idx = node_count++;
-                    nodes[idx] = ExprNode{ExprKind::BinOp, v, nullptr, 0.0, code, li, ri};
-                    return idx;
+                    return push_node(ExprNode{ExprKind::BinOp, v, nullptr, 0.0, code, li, ri});
                 }
             }
             // Unfinished non-arithmetic leaf (e.g. pending group mean/std).
@@ -2641,9 +2651,7 @@ static bool try_cuda_eager_scalar_expr_setitem(
                     || (v->placement.explicit_backend
                         && v->placement.device.backend != BackendId::Cuda))
                 return -1;
-            int idx = node_count++;
-            nodes[idx] = ExprNode{ExprKind::LeafVar, v, v->holder, 0.0, -1, -1, -1};
-            return idx;
+            return push_node(ExprNode{ExprKind::LeafVar, v, v->holder, 0.0, -1, -1, -1});
         }
     };
 
@@ -3010,6 +3018,15 @@ static bool try_cuda_lazy_setitem_basic(
         updated.var->set_stop_grad();
     }
     dst_holder->assign(&updated);
+    PyObject** dict_ptr = _PyObject_GetDictPtr(self_obj);
+    PyObject* dst_dict = dict_ptr ? *dict_ptr : nullptr;
+    if (dst_dict && PyDict_CheckExact(dst_dict)) {
+        static PyObject* k_widen = PyUnicode_InternFromString("_jt_widen_f64_src");
+        if (PyDict_GetItem(dst_dict, k_widen) != nullptr) {
+            PyDict_DelItem(dst_dict, k_widen);
+            PyErr_Clear();
+        }
+    }
     return true;
 }
 #endif
@@ -3022,7 +3039,7 @@ bool cuda_fast_setitem_basic_impl(PyObject* self_obj, PyObject* slices_obj, PyOb
     if (!var_holder_is_detached_or_no_grad(src_holder)) return false;
 
     if (src_holder->var && !src_holder->var->is_finished()) {
-        if (try_cuda_eager_scalar_expr_setitem(self_obj, slices_obj, src_holder))
+        if (try_cuda_eager_scalar_expr_setitem(self_obj, slices_obj, value_obj, src_holder))
             return true;
         if (!src_holder->var->is_finished()
                 && try_cuda_lazy_setitem_basic(self_obj, slices_obj, src_holder))

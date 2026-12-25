@@ -303,19 +303,42 @@ _EAGER_CUDA_NORM = None
 _MT_NORM_DTYPES = frozenset(("float32", "float16", "bfloat16", "float64"))
 
 
+_FOREACH_NORM_SAFE_CONVERT = {
+    ("float16", "float16"), ("float16", "float32"), ("float16", "float64"),
+    ("bfloat16", "bfloat16"), ("bfloat16", "float32"), ("bfloat16", "float64"),
+    ("float32", "float32"), ("float32", "float64"),
+    ("float64", "float64"),
+}
+
+
 def _foreach_norm(self, ord=2, dtype=None):
     items = _validate_tensor_list(self, "_foreach_norm")
     if not items:
-        return ()
+        raise RuntimeError("Tensor list must have at least one tensor.")
     torch_mod = compatibility_owner(jt)
+    from jittor._core.dtypes import dtype_name as _dtype_name
+    req_dt = None
+    if dtype is not None:
+        req_dt = dtype.name if hasattr(dtype, "name") else _dtype_name(dtype)
+    for t in items:
+        if t.numel() == 0 and ord == float("inf"):
+            raise RuntimeError(
+                "_foreach_norm cannot compute the infinity norm on an empty tensor "
+                "because the operation does not have an identity"
+            )
+        if req_dt is not None:
+            src_dt = _dtype_name(t.dtype)
+            if src_dt in _MT_NORM_DTYPES and req_dt in _MT_NORM_DTYPES:
+                if (src_dt, req_dt) not in _FOREACH_NORM_SAFE_CONVERT:
+                    raise RuntimeError(
+                        f"_foreach_norm: the dtype of the input ({src_dt}) should be "
+                        f"convertible without narrowing to the specified dtype ({req_dt})"
+                    )
     if (not isinstance(ord, bool) and ord in (1, 2, float("inf"))
             and jt.flags.use_cuda
             and (jt.flags.no_grad or all(not t.requires_grad for t in items))):
-        from jittor._core.dtypes import dtype_name as _dtype_name
-        req_dt = None
-        if dtype is not None:
-            req_dt = dtype.name if hasattr(dtype, "name") else _dtype_name(dtype)
         if req_dt is None or req_dt in _MT_NORM_DTYPES:
+            from jittor.linalg.norms import resolve_widen_f64_source
             global _MT_NORM_OP, _EAGER_CUDA_NORM
             eager = _EAGER_CUDA_NORM
             if eager is None:
@@ -345,26 +368,8 @@ def _foreach_norm(self, ord=2, dtype=None):
                     out.append(res)
                     continue
                 x = t
-                # Only narrow casts must materialize before reduction; widening casts
-                # (e.g. f16/bf16 -> f32/f64 or f32 -> f64) are exact in the kernel.
-                if req_dt is not None and req_dt != src_dt:
-                    widening = (
-                        (req_dt == "float64" and src_dt in ("float32", "float16", "bfloat16"))
-                        or (req_dt == "float32" and src_dt in ("float16", "bfloat16"))
-                    )
-                    if not widening:
-                        x = t.cast(req_dt)
-                elif res_dt == "float64" and not x.is_finished:
-                    d = getattr(x, "__dict__", None)
-                    widen = d.get("_jt_widen_f64_src") if d else None
-                    if widen is not None:
-                        orig, saved_ver = widen
-                        if (isinstance(orig, jt.Var) and orig.numel() == x.numel()
-                                and orig._storage_is_contiguous()
-                                and orig.placement_backend != 0
-                                and orig._saved_storage_version() == saved_ver
-                                and _dtype_name(orig.dtype) in ("float32", "float16", "bfloat16")):
-                            x = orig
+                if req_dt is None and res_dt == "float64":
+                    x = resolve_widen_f64_source(x)
                 if not x._storage_is_contiguous():
                     x = x.contiguous()
                 res = None

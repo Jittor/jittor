@@ -470,5 +470,48 @@ class TestTritonFusedLaunchersAndAutogradFastPathsCuda(unittest.TestCase):
         np.testing.assert_allclose(g_bf.float().cpu().numpy(), np.array([4.0, 8.0], dtype=np.float32))
 
 
+    def test_autograd_needs_input_grad_under_no_grad_and_vjp_device_check_and_preserve_strides(self):
+        # P1-3: ctx.needs_input_grad reflects input requires_grad even inside torch.no_grad().
+        seen = []
+
+        class _NeedsGradProbe(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, a, b):
+                seen.append(ctx.needs_input_grad)
+                return a + 3.0 if ctx.needs_input_grad[0] else a + 7.0
+
+            @staticmethod
+            def backward(ctx, g):
+                return g, None
+
+        xa = torch.tensor([2.0], device="cuda", requires_grad=True)
+        xb = torch.tensor([1.0], device="cuda", requires_grad=False)
+        with torch.no_grad():
+            out_ng = _NeedsGradProbe.apply(xa, xb)
+        self.assertEqual(seen, [(True, False)])
+        self.assertFalse(out_ng.requires_grad)
+        np.testing.assert_allclose(out_ng.cpu().numpy(), np.array([5.0], dtype=np.float32))
+
+        # P1-4: _VJPSeedDirect must reject CPU grad_outputs for CUDA outputs (including identity & views).
+        xc = torch.tensor([2.0, 3.0], device="cuda", requires_grad=True)
+        cpu_seed = torch.ones(2, device="cpu")
+        with self.assertRaises(RuntimeError):
+            torch.autograd.grad(xc, xc, grad_outputs=cpu_seed)
+        with self.assertRaises(RuntimeError):
+            torch.autograd.grad(xc.reshape(2), xc, grad_outputs=cpu_seed)
+        with self.assertRaises(RuntimeError):
+            torch.autograd.grad(xc * xc, xc, grad_outputs=cpu_seed)
+
+        # P2-2: empty_like / zeros_like with preserve_format must keep non-canonical singleton-axis strides.
+        xt = torch.ones((2, 1, 3), device="cuda").transpose(0, 1)
+        self.assertEqual(tuple(xt.stride()), (3, 3, 1))
+        ye = torch.empty_like(xt, dtype=torch.float16, memory_format=torch.preserve_format)
+        yz = torch.zeros_like(xt, dtype=torch.float16, memory_format=torch.preserve_format)
+        self.assertEqual(tuple(ye.stride()), (3, 3, 1))
+        self.assertEqual(tuple(yz.stride()), (3, 3, 1))
+        # Explicit contiguous_format still produces canonical strides (6, 3, 1).
+        yc = torch.empty_like(xt, dtype=torch.float16, memory_format=torch.contiguous_format)
+        self.assertEqual(tuple(yc.stride()), (6, 3, 1))
+
 if __name__ == "__main__":
     unittest.main()

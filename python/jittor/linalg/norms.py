@@ -167,7 +167,86 @@ _MT_NORM_DTYPES = frozenset(("float32", "float16", "bfloat16", "float64"))
 _MT_WIDEN_SRC_DTYPES = frozenset(("float32", "float16", "bfloat16"))
 
 
-def _try_cuda_full_vector_norm(x, ord, keepdim=False):
+def resolve_widen_f64_source(x):
+    """Return the original lower-precision source for an unmutated FP64 widening cast, else ``x``.
+
+    Validates destination identity (``var_ptr``), destination storage version,
+    unmodified cast/detach producer ancestry, matching shape/placement/device,
+    and source storage version so any mutation to either destination or source
+    invalidates substitution.
+    """
+    if x.is_finished or x._mem_ptr_now:
+        return x
+    if _jittor_dtype_name(x.dtype) != "float64":
+        return x
+    d = getattr(x, "__dict__", None)
+    widen = d.get("_jt_widen_f64_src") if d else None
+    if widen is None or len(widen) != 5:
+        return x
+    orig, orig_saved_ver, exp_dst_ptr, exp_dst_ver, exp_dst_prod = widen
+    global _JT_MOD, _NATIVE_VAR_CLS
+    if _NATIVE_VAR_CLS is None:
+        import jittor as jt
+        _JT_MOD = jt
+        _NATIVE_VAR_CLS = jt.Var
+    if (x.var_ptr != exp_dst_ptr
+            or x._saved_storage_version() != exp_dst_ver
+            or x._producer_name() != exp_dst_prod):
+        return x
+    if exp_dst_prod not in ("unary", "clone"):
+        return x
+    if (not isinstance(orig, _NATIVE_VAR_CLS)
+            or tuple(orig.shape) != tuple(x.shape)
+            or orig.placement_backend != x.placement_backend
+            or orig.device_id != x.device_id
+            or orig.placement_backend == 0
+            or not orig._storage_is_contiguous()
+            or orig._saved_storage_version() != orig_saved_ver
+            or _jittor_dtype_name(orig.dtype) not in _MT_WIDEN_SRC_DTYPES):
+        return x
+    cur = x
+    for _ in range(4):
+        pname = cur._producer_name()
+        if pname == "clone":
+            cur = cur._input(0)
+            if cur is None:
+                return x
+            continue
+        if pname == "unary":
+            base = cur._input(0)
+            if base is not None and base.var_ptr == orig.var_ptr:
+                return orig
+        return x
+    return x
+
+
+def _validate_norm_dims(dims, ndim):
+    """Validate and normalize axis indices against ``[-ndim, ndim)`` with no duplicates."""
+    norm_dims = []
+    seen = set()
+    for d in dims:
+        di = int(d)
+        if di < -ndim or di >= ndim:
+            raise IndexError(
+                f"Dimension out of range (expected to be in range of [{-ndim}, {ndim - 1}], but got {di})"
+            )
+        if di < 0:
+            di += ndim
+        if di in seen:
+            raise RuntimeError(f"dim {di} appears multiple times in the list of dims")
+        seen.add(di)
+        norm_dims.append(di)
+    return norm_dims
+
+
+def _expected_reduced_shape(shape, reduced_axes, keepdim):
+    reduced = set(reduced_axes)
+    if keepdim:
+        return tuple(1 if i in reduced else int(s) for i, s in enumerate(shape))
+    return tuple(int(s) for i, s in enumerate(shape) if i not in reduced)
+
+
+def _try_cuda_full_vector_norm(x, ord, keepdim=False, out_shape=None):
     """Fast precompiled CUDA full-tensor L1/L2/Inf norm for non-differentiable tensors."""
     if isinstance(ord, bool) or ord not in (1, 2, math.inf):
         return None
@@ -189,20 +268,12 @@ def _try_cuda_full_vector_norm(x, ord, keepdim=False):
     if x.numel() <= 0 or not x._storage_is_contiguous():
         return None
 
-    src = x
-    if dt_name == "float64" and not x.is_finished:
-        d = getattr(x, "__dict__", None)
-        widen = d.get("_jt_widen_f64_src") if d else None
-        if widen is not None:
-            orig, saved_ver = widen
-            if (isinstance(orig, _NATIVE_VAR_CLS) and orig.numel() == x.numel()
-                    and orig._storage_is_contiguous()
-                    and orig.placement_backend != 0
-                    and orig._saved_storage_version() == saved_ver
-                    and _jittor_dtype_name(orig.dtype) in _MT_WIDEN_SRC_DTYPES):
-                src = orig
-
+    src = resolve_widen_f64_source(x) if dt_name == "float64" else x
     out_is_f64 = dt_name == "float64"
+    if out_shape is None:
+        target_shape = (1,) * x.ndim if (keepdim and x.ndim > 0) else ()
+    else:
+        target_shape = tuple(out_shape)
 
     global _EAGER_CUDA_NORM
     eager = _EAGER_CUDA_NORM
@@ -215,8 +286,8 @@ def _try_cuda_full_vector_norm(x, ord, keepdim=False):
             res = res_pair[0]
             if dt_name in ("float16", "bfloat16"):
                 res = res.cast(dt_name)
-            if keepdim and x.ndim > 0:
-                res = res.reshape((1,) * x.ndim)
+            if target_shape:
+                res = res.reshape(target_shape)
             return res
 
     global _MT_L2_NORM
@@ -232,8 +303,8 @@ def _try_cuda_full_vector_norm(x, ord, keepdim=False):
         return None
     if dt_name in ("float16", "bfloat16"):
         res = res.cast(dt_name)
-    if keepdim and x.ndim > 0:
-        res = res.reshape((1,) * x.ndim)
+    if target_shape:
+        res = res.reshape(target_shape)
     return res
 
 
@@ -303,28 +374,27 @@ def _vector_norm_reduce(x, ord, dims, keepdim=False):
     import math
     from jittor._runtime.dispatch import backend_op
     if isinstance(x, jt.Var) and x.ndim >= 1:
-        single_dim = None
-        if isinstance(dims, int):
-            single_dim = dims
-        elif isinstance(dims, (list, tuple)) and len(dims) == 1:
-            single_dim = int(dims[0])
-        elif isinstance(dims, (list, tuple)) and len(dims) == x.ndim:
-            if len({int(d) % x.ndim for d in dims}) == x.ndim:
-                fast = _try_cuda_full_vector_norm(x, ord, keepdim=keepdim)
+        raw_dims = [dims] if isinstance(dims, int) else (list(dims) if isinstance(dims, (list, tuple)) else None)
+        if raw_dims is not None and raw_dims:
+            norm_dims = _validate_norm_dims(raw_dims, x.ndim)
+            if len(norm_dims) == x.ndim:
+                out_shape = _expected_reduced_shape(x.shape, norm_dims, keepdim)
+                fast = _try_cuda_full_vector_norm(x, ord, keepdim=keepdim, out_shape=out_shape)
                 if fast is not None:
                     return fast
-        if single_dim is not None:
-            nd = single_dim + x.ndim if single_dim < 0 else single_dim
-            if nd == x.ndim - 1 and x.shape[nd] > 0:
-                rows = x.numel() // x.shape[nd]
-                if rows == 1 and (x.shape[nd] > 65536 or ord != 2 or _jittor_dtype_name(x.dtype) == "float64"):
-                    fast = _try_cuda_full_vector_norm(x, ord, keepdim=keepdim)
-                    if fast is not None:
-                        return fast
-                if ord == 2 and (rows >= 16 or x.shape[nd] <= 65536):
-                    res = backend_op("reduce_ext")(x, 2, 0.0, bool(keepdim))
-                    if res is not None:
-                        return res
+            elif len(norm_dims) == 1:
+                nd = norm_dims[0]
+                if nd == x.ndim - 1 and x.shape[nd] > 0:
+                    rows = x.numel() // x.shape[nd]
+                    if rows == 1 and (x.shape[nd] > 65536 or ord != 2 or _jittor_dtype_name(x.dtype) == "float64"):
+                        out_shape = _expected_reduced_shape(x.shape, norm_dims, keepdim)
+                        fast = _try_cuda_full_vector_norm(x, ord, keepdim=keepdim, out_shape=out_shape)
+                        if fast is not None:
+                            return fast
+                    if ord == 2 and (rows >= 16 or x.shape[nd] <= 65536):
+                        res = backend_op("reduce_ext")(x, 2, 0.0, bool(keepdim))
+                        if res is not None:
+                            return res
     result = _try_vector_norm(x, ord, dims, keepdim)
     if result is not None:
         return result

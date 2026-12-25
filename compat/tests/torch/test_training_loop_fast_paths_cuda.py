@@ -95,18 +95,32 @@ class TestTrainingLoopFastPathsCuda(unittest.TestCase):
         rng = np.random.default_rng(102)
         with jt.flag_scope(use_cuda=1):
             fb0 = jt.core.backend_fallback_count()
-            self.assertEqual(torch._foreach_norm([]), ())
+            with self.assertRaises(RuntimeError):
+                torch._foreach_norm([])
 
             a = torch.tensor(rng.standard_normal((16,)), device="cuda", dtype=torch.float32)
             b = torch.tensor(rng.standard_normal((64, 32)), device="cuda", dtype=torch.float16)
             c = torch.tensor(rng.standard_normal((131072,)), device="cuda", dtype=torch.bfloat16)
             d = torch.tensor(rng.standard_normal((32, 16)), device="cuda", dtype=torch.float64).t()
             empty = torch.empty((0,), device="cuda", dtype=torch.float32)
-            tensors = [a, b, c, d, empty]
             jt.sync_all(True)
 
+            # Empty tensor infinity norm and narrowing dtype requests match PyTorch 2.11 errors.
+            with self.assertRaises(RuntimeError):
+                torch._foreach_norm([empty], ord=float("inf"))
+            with self.assertRaises(RuntimeError):
+                torch._foreach_norm([a], ord=2, dtype=torch.float16)
+            with self.assertRaises(RuntimeError):
+                torch._foreach_norm([d], ord=2, dtype=torch.float32)
+
             for ord_val in (1, 2, float("inf")):
-                for req_dtype in (None, torch.float32, torch.float64):
+                base_tensors = [a, b, c, d] if ord_val == float("inf") else [a, b, c, d, empty]
+                f32_tensors = [a, b, c] if ord_val == float("inf") else [a, b, c, empty]
+                for tensors, req_dtype in (
+                    (base_tensors, None),
+                    (f32_tensors, torch.float32),
+                    (base_tensors, torch.float64),
+                ):
                     out = torch._foreach_norm(tensors, ord=ord_val, dtype=req_dtype)
                     self.assertEqual(len(out), len(tensors))
                     for src, got in zip(tensors, out):
@@ -126,14 +140,10 @@ class TestTrainingLoopFastPathsCuda(unittest.TestCase):
                             rtol=rtol, atol=rtol,
                         )
 
-            # Narrowing cast dtype=float16 from float32 must cast before reducing.
+            # Narrowing cast dtype=float16 from float32 must raise RuntimeError (matching PyTorch 2.11).
             narrow_in = [torch.tensor(rng.standard_normal((1024,)), device="cuda", dtype=torch.float32)]
-            got_n = torch._foreach_norm(narrow_in, ord=2, dtype=torch.float16)[0]
-            ref_n = torch.linalg.vector_norm(narrow_in[0].to(torch.float16), ord=2)
-            self.assertEqual(got_n.dtype, torch.float16)
-            np.testing.assert_allclose(
-                float(got_n.float().cpu().item()), float(ref_n.float().cpu().item()), rtol=1e-2, atol=1e-2,
-            )
+            with self.assertRaises(RuntimeError):
+                torch._foreach_norm(narrow_in, ord=2, dtype=torch.float16)
 
             # Autograd parity when requires_grad=True.
             xg = torch.tensor(rng.standard_normal((64,)).astype(np.float32), device="cuda", requires_grad=True)
@@ -487,6 +497,138 @@ class TestTrainingLoopFastPathsCuda(unittest.TestCase):
                 )
             self.assertEqual(jt.core.backend_fallback_count(), fb0)
 
+
+    def test_scalar_expr_setitem_capacity_and_retained_rhs_safety(self):
+        with jt.flag_scope(use_cuda=1):
+            fb0 = jt.core.backend_fallback_count()
+            # P0-1: Asymmetric and balanced scalar expression trees at and beyond the 16-node cap.
+            with torch.no_grad():
+                leaves = [torch.tensor([float(i + 1)], device="cuda", dtype=torch.float32) for i in range(12)]
+                jt.sync(leaves)
+                x = torch.zeros((4,), device="cuda", dtype=torch.float32)
+                jt.sync([x])
+
+                # Balanced 16-leaf expression (31 nodes > 16 cap, depth=4 <= 6).
+                def _bal(arr):
+                    while len(arr) > 1:
+                        nxt = []
+                        for i in range(0, len(arr), 2):
+                            nxt.append(arr[i] + arr[i + 1] if i + 1 < len(arr) else arr[i])
+                        arr = nxt
+                    return arr[0]
+
+                bal16 = [leaves[i % 12][0] for i in range(16)]
+                expected_bal = sum(float((i % 12) + 1) for i in range(16))
+                x[0] = _bal(bal16)
+
+                # Asymmetric tree crossing node_count == 15..21 (depth <= 6).
+                left8 = _bal([leaves[i % 8][0] for i in range(8)])
+                right6 = ((leaves[0][0] + leaves[1][0]) + (leaves[2][0] + leaves[3][0])) + (leaves[4][0] + leaves[5][0])
+                x[1] = left8 + right6
+                expected_asym = sum(float(i + 1) for i in range(8)) + sum(float(i + 1) for i in range(6))
+
+                # Boundary just inside capacity (8 leaves -> 15 nodes).
+                x[2] = _bal([leaves[i][0] for i in range(8)])
+                expected_in = sum(float(i + 1) for i in range(8))
+
+                jt.sync([x])
+                np.testing.assert_allclose(x[0].item(), expected_bal, rtol=1e-5, atol=1e-5)
+                np.testing.assert_allclose(x[1].item(), expected_asym, rtol=1e-5, atol=1e-5)
+                np.testing.assert_allclose(x[2].item(), expected_in, rtol=1e-5, atol=1e-5)
+
+            # P0-2: Retaining rhs or an intermediate reading overwritten dst must preserve pre-write values.
+            for dt in (torch.float32, torch.float16, torch.bfloat16):
+                for pre_sync in (True, False):
+                    with torch.no_grad():
+                        x = torch.tensor([2.0, 4.0], device="cuda", dtype=dt)
+                        v = x[0]
+                        if pre_sync:
+                            jt.sync([x, v])
+                        rhs = x[0] + 1.0
+                        x[0] = rhs
+                        jt.sync([x, rhs])
+                        np.testing.assert_allclose(float(x[0].float().item()), 3.0, rtol=1e-3, atol=1e-3)
+                        np.testing.assert_allclose(float(rhs.float().item()), 3.0, rtol=1e-3, atol=1e-3)
+
+                        x2 = torch.tensor([2.0, 4.0], device="cuda", dtype=dt)
+                        v2 = x2[0]
+                        if pre_sync:
+                            jt.sync([x2, v2])
+                        rhs2 = 2.0 * v2
+                        x2[0] = rhs2
+                        jt.sync([x2, rhs2])
+                        np.testing.assert_allclose(float(x2[0].float().item()), 4.0, rtol=1e-3, atol=1e-3)
+                        np.testing.assert_allclose(float(rhs2.float().item()), 4.0, rtol=1e-3, atol=1e-3)
+
+                        # Retained intermediate node with unretained outer RHS.
+                        x3 = torch.tensor([2.0, 4.0], device="cuda", dtype=dt)
+                        v3 = x3[0]
+                        if pre_sync:
+                            jt.sync([x3, v3])
+                        tmp = v3 + 1.0
+                        x3[0] = tmp * 2.0
+                        jt.sync([x3, tmp])
+                        np.testing.assert_allclose(float(x3[0].float().item()), 6.0, rtol=1e-3, atol=1e-3)
+                        np.testing.assert_allclose(float(tmp.float().item()), 3.0, rtol=1e-3, atol=1e-3)
+
+                        # No-view destination with retained RHS.
+                        x4 = torch.tensor([2.0, 4.0], device="cuda", dtype=dt)
+                        if pre_sync:
+                            jt.sync([x4])
+                        rhs4 = x4[0] + 1.0
+                        x4[0] = rhs4
+                        jt.sync([x4, rhs4])
+                        np.testing.assert_allclose(float(x4[0].float().item()), 3.0, rtol=1e-3, atol=1e-3)
+                        np.testing.assert_allclose(float(rhs4.float().item()), 3.0, rtol=1e-3, atol=1e-3)
+            self.assertEqual(jt.core.backend_fallback_count(), fb0)
+
+    def test_widen_f64_destination_mutation_and_vector_norm_shapes_and_dims(self):
+        with jt.flag_scope(use_cuda=1):
+            fb0 = jt.core.backend_fallback_count()
+            # P0-3: Mutating widened destination (pending lazy setitem & detached destination) must invalidate provenance.
+            x = torch.tensor([3.0, 4.0], device="cuda", dtype=torch.float32)
+            jt.sync([x])
+            y = x.to(torch.float64)
+            z = torch.tensor([5.0, 12.0], device="cuda", dtype=torch.float64)
+            y[0] = z.sum()
+            expected = math.sqrt(17.0 ** 2 + 4.0 ** 2)
+            n1 = torch.linalg.vector_norm(y)
+            n2 = torch._foreach_norm([y])[0]
+            np.testing.assert_allclose(float(n1.cpu().item()), expected, rtol=1e-12, atol=1e-12)
+            np.testing.assert_allclose(float(n2.cpu().item()), expected, rtol=1e-12, atol=1e-12)
+
+            # Detached widened copy mutated via lazy setitem must also not read stale source.
+            yd = x.to(torch.float64).detach()
+            yd[1] = z.sum()
+            expected_d = math.sqrt(3.0 ** 2 + 17.0 ** 2)
+            np.testing.assert_allclose(float(torch.linalg.vector_norm(yd).cpu().item()), expected_d, rtol=1e-12, atol=1e-12)
+            np.testing.assert_allclose(float(torch._foreach_norm([yd])[0].cpu().item()), expected_d, rtol=1e-12, atol=1e-12)
+
+            # P1-1: Single-row vector_norm preserves unreduced singleton dimensions.
+            for shape, dt, ord_val, dim, want_shape in (
+                ((1, 7), torch.float32, 1, -1, (1,)),
+                ((1, 1, 7), torch.float32, float("inf"), -1, (1, 1)),
+                ((1, 1, 70000), torch.float32, 2, 2, (1, 1)),
+                ((1, 7), torch.float64, 2, 1, (1,)),
+                ((1, 7), torch.float32, 1, -1, (1,)),
+            ):
+                t = torch.ones(shape, device="cuda", dtype=dt)
+                out = torch.linalg.vector_norm(t, ord=ord_val, dim=dim)
+                self.assertEqual(tuple(out.shape), want_shape)
+                out_kd = torch.linalg.vector_norm(t, ord=ord_val, dim=dim, keepdim=True)
+                self.assertEqual(tuple(out_kd.shape), tuple(1 if i == (dim % len(shape)) else s for i, s in enumerate(shape)))
+
+            # P1-2: Multi-axis vector_norm rejects out-of-range and duplicate axes.
+            m = torch.ones((2, 4), device="cuda", dtype=torch.float32)
+            with self.assertRaises(IndexError):
+                torch.linalg.vector_norm(m, dim=(0, 3))
+            with self.assertRaises(IndexError):
+                torch.linalg.vector_norm(m, dim=(0, -3))
+            with self.assertRaises(RuntimeError):
+                torch.linalg.vector_norm(m, dim=(0, 0))
+            with self.assertRaises(RuntimeError):
+                torch.linalg.vector_norm(m, dim=(1, -1))
+            self.assertEqual(jt.core.backend_fallback_count(), fb0)
 
 if __name__ == "__main__":
     unittest.main()

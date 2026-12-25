@@ -872,6 +872,26 @@ def _cuda_like_delegate_matches(name, state):
     return _is_stock_constructor_partial(name, impl)
 
 
+def _has_canonical_contiguous_strides(x):
+    if not x._storage_is_contiguous():
+        return False
+    sh = x.shape
+    nd = len(sh)
+    if nd <= 1:
+        return True
+    if 1 not in sh and 0 not in sh:
+        return True
+    st = x._storage_strides()
+    if len(st) != nd:
+        return False
+    exp = 1
+    for i in range(nd - 1, -1, -1):
+        if st[i] != exp:
+            return False
+        exp *= sh[i]
+    return True
+
+
 def _try_cuda_fast_like(name, fast_fn, x, kwargs):
     target = _EMPTY_FAST_TARGET
     if target is None:
@@ -886,14 +906,14 @@ def _try_cuda_fast_like(name, fast_fn, x, kwargs):
         return None
     if not kwargs:
         pb = int(x.placement_backend)
-        if (pb != 1 and (pb != -1 or not jt.flags.use_cuda)) or not x._storage_is_contiguous():
+        if (pb != 1 and (pb != -1 or not jt.flags.use_cuda)) or not _has_canonical_contiguous_strides(x):
             return None
         req_dtype = x.dtype
         dev_id = int(x.device_id)
     else:
         if len(kwargs) == 1 and "dtype" in kwargs:
             pb = int(x.placement_backend)
-            if (pb != 1 and (pb != -1 or not jt.flags.use_cuda)) or not x._storage_is_contiguous():
+            if (pb != 1 and (pb != -1 or not jt.flags.use_cuda)) or not _has_canonical_contiguous_strides(x):
                 return None
             req_dtype = kwargs["dtype"]
             if req_dtype is None:
@@ -906,7 +926,7 @@ def _try_cuda_fast_like(name, fast_fn, x, kwargs):
                 return None
             mf = kwargs.get("memory_format")
             if mf is None or mf == "preserve_format":
-                if not x._storage_is_contiguous():
+                if not _has_canonical_contiguous_strides(x):
                     return None
             elif mf != "contiguous_format":
                 return None
@@ -1416,7 +1436,7 @@ def _format_constant_like(output, reference, memory_format):
         if rank != required_rank:
             raise RuntimeError(f"required rank {required_rank} tensor to use {memory_format} format")
         order = [0, *range(2, rank), 1]
-    elif memory_format in (None, "preserve_format") and not reference._storage_is_contiguous():
+    elif memory_format in (None, "preserve_format") and not _has_canonical_contiguous_strides(reference):
         shape = tuple(output.shape)
         rank = len(shape)
         strides = reference._storage_strides()
@@ -1441,7 +1461,7 @@ def _allocate_empty_like(input, dtype=None, memory_format=None):
     dtype = input.dtype if dtype is None else dtype
     if memory_format == CHANNELS_LAST_3D:
         return empty_channels_last_3d(shape, dtype=dtype)
-    if memory_format in (None, "preserve_format") and not input._storage_is_contiguous():
+    if memory_format in (None, "preserve_format") and not _has_canonical_contiguous_strides(input):
         strides = input._storage_strides()
         # Torch densifies a strided slice in its physical axis order. The
         # dimension order matters even when the source has gaps between rows.

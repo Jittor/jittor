@@ -94,6 +94,9 @@ def _try_fast_var_std(jt, x, dim, corr_val, kept, take_sqrt):
 
 
 def _try_fast_var_std_all(jt, x, corr_val, kept, take_sqrt):
+    # Note: for empty tuple dim=(), Jittor intentionally computes the finite
+    # mathematical full-reduction derivative (matching dim=None) rather than
+    # replicating PyTorch 2.11's inf-gradient anomaly at correction=1.
     if not isinstance(x, jt.Var) or getattr(x, "_is_meta", False):
         return None
     pb = x.placement_backend
