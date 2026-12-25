@@ -2,6 +2,8 @@
 
 import itertools
 import unittest
+from contextlib import nullcontext
+from unittest.mock import Mock, patch
 
 import numpy as np
 
@@ -63,6 +65,181 @@ class TestFusedSgdCpu(unittest.TestCase):
                                 atol=1e-6 if dtype == "float32" else 1e-12,
                                 err_msg=f"step {step} dtype={dtype} opts={opts}",
                             )
+
+    def test_maximize_seeds_only_new_buffers_and_keeps_missing_grads_idle(self):
+        for dtype in ("float32", "float64"):
+            with self.subTest(dtype=dtype):
+                p, q = [jt.array([x], dtype=dtype) for x in (1., 2.)]
+                opt = nn.SGD([p, q], lr=.125, momentum=.5, dampening=.25, maximize=True)
+                group = opt.param_groups[0]
+                g = jt.array([.5], dtype=dtype).stop_grad()
+                with patch.object(jt, "fused_sgd", wraps=jt.fused_sgd) as fused:
+                    group["grads"] = [g, None]
+                    opt.step()
+                    self.assertEqual(q.item(), 2.)
+                    self.assertEqual(group["momentum_initialized"], [True, False])
+                    group["grads"] = [g, g]
+                    opt.step()
+                self.assertEqual([(c.args[8], c.args[9]) for c in fused.call_args_list],
+                                 [(True, True), (True, True), (True, False)])
+                self.assertEqual([v.item() for v in group["values"]], [-.625, -.5])
+                self.assertEqual([p.item(), q.item()], [1.140625, 2.0625])
+
+    def test_maximize_momentum_with_materialized_gradients_is_exact(self):
+        for dtype in ("float32", "float64"):
+            rng = np.random.default_rng(1054)
+            initial = rng.standard_normal(128).astype(dtype)
+            grad = jt.array(rng.standard_normal(128).astype(dtype), dtype=dtype).stop_grad()
+            grad.sync()
+            results = []
+            for fused in (False, True):
+                p = jt.array(initial.copy(), dtype=dtype)
+                opt = nn.SGD([p], lr=.01, momentum=.9, maximize=True, fused=fused)
+                group = opt.param_groups[0]
+                for _ in range(3):
+                    group["grads"] = [grad]
+                    opt.step()
+                    jt.sync_all(True)
+                results.append([p.numpy().copy(), group["values"][0].numpy().copy()])
+            np.testing.assert_array_equal(*results)
+
+    def test_maximize_dampening_subtracts_before_float32_cast(self):
+        p = jt.array([1.])
+        opt = nn.SGD([p], lr=.125, momentum=.5, dampening=.6, maximize=True)
+        group = opt.param_groups[0]
+        for grad in (0., 1.):
+            group["grads"] = [jt.array([grad])]
+            opt.step()
+        self.assertEqual(group["values"][0].item(), np.float32(-.4))
+
+    def test_maximize_rejects_duplicate_and_overlapping_writes(self):
+        def run(kind, fused):
+            base = jt.array([1., 2., 3., 4.]).sync()
+            if kind == "duplicate":
+                params = [base, base]
+            else:
+                params = [base[:3].start_grad(), base[1:].start_grad()]
+                if kind == "ready":
+                    jt.sync(params)
+            warning = self.assertWarnsRegex(UserWarning, "duplicate parameters")
+            with warning if kind == "duplicate" else nullcontext():
+                opt = nn.SGD(params, lr=.125, momentum=.5, maximize=True, fused=fused)
+            grad = jt.array([.5] * params[0].numel()).stop_grad()
+            opt.param_groups[0]["grads"] = [grad, grad]
+            with patch.object(jt, "fused_sgd", wraps=jt.fused_sgd) as launch:
+                opt.step()
+                launch.assert_not_called()
+            return [jt.device_copy(p, -1).numpy().copy() for p in params]
+
+        for kind in ("duplicate", "pending", "ready"):
+            with self.subTest(kind=kind):
+                np.testing.assert_array_equal(run(kind, True), run(kind, False))
+
+    def test_storage_guard_rechecks_aliases_without_sync(self):
+        p, v, q, w, g = [jt.array([1., 2.]).sync() for _ in range(5)]
+        tensors = [p, g, v, q, g, w]
+        supports = sgd_mod._supports_fused_sgd_cpu
+        pending = jt.array([1., 2., 3.])[:2]
+        before = pending._mem_ptr_now
+        with patch.object(jt, "sync") as sync, patch.object(jt, "sync_all") as sync_all:
+            self.assertTrue(supports(tensors))  # overlapping reads
+            self.assertTrue(supports(tensors))
+            tensors[3] = pending
+            self.assertFalse(supports(tensors))
+            self.assertEqual(pending._mem_ptr_now, before)
+            tensors[3] = g
+            self.assertFalse(supports(tensors))
+            tensors[3] = q
+            tensors[5] = p
+            self.assertFalse(supports(tensors))
+            sync.assert_not_called()
+            sync_all.assert_not_called()
+
+    def test_maximize_float64_capture_keeps_scalar_precision(self):
+        p = jt.array([1.], dtype="float64")
+        opt = nn.SGD([p], lr=.1234567890123, maximize=True)
+
+        def step(grad):
+            loss = (p * grad).sum()
+            opt.step(loss)
+            return loss.detach().stop_grad()
+
+        run = jt.capture_step(step, record=False)
+        expected = 1.
+        try:
+            for lr in (.1234567890123, .037891234567):
+                opt.param_groups[0]["lr"] = lr
+                for _ in range(4):
+                    run(jt.array([1.], dtype="float64").stop_grad()).sync()
+                    expected += lr
+                self.assertEqual(p.item(), expected)
+            self.assertIsNone(run.refused)
+            self.assertGreaterEqual(run.stats["replayed"], 2)
+        finally:
+            run.invalidate()
+
+    def test_maximize_tensor_rate_contract(self):
+        for dtype, values, fused in (("float64", [.1234567890123], False),
+                                      ("float32", [.5, .25], False),
+                                      ("float32", [.125], True)):
+            with self.subTest(dtype=dtype, values=values):
+                p = jt.array([1., 2.], dtype=dtype)
+                opt = nn.SGD([p], lr=jt.array(values, dtype=dtype), maximize=True)
+                opt.param_groups[0]["grads"] = [jt.array([1., 1.], dtype=dtype)]
+                with patch.object(jt, "fused_sgd", wraps=jt.fused_sgd) as launch:
+                    opt.step()
+                    self.assertEqual(launch.called, fused)
+                np.testing.assert_array_equal(p.numpy(), np.array([1., 2.]) + values)
+
+    def test_maximize_tensor_rate_storage_contract(self):
+        p, v, g = [jt.array([1., 2.]).sync() for _ in range(3)]
+        tensors = [p, g, v]
+        # The last element checks overlap inside the region, beyond its start.
+        for writer in (p, v):
+            self.assertFalse(sgd_mod._sgd_dispatchable(tensors, writer[1:].sync()))
+        self.assertTrue(sgd_mod._sgd_dispatchable(tensors, g[1:].sync()))
+
+        with jt.flag_scope(lazy_execution=1):
+            pending = jt.array([.125, .25])[:1]
+            self.assertFalse(sgd_mod._sgd_dispatchable(tensors, pending))
+            self.assertFalse(pending.is_finished)
+            scalar = jt.array([.125])
+            self.assertFalse(sgd_mod._sgd_dispatchable([scalar, g, v], scalar))
+
+    def test_maximize_tiny_coefficients_preserve_branch_decisions(self):
+        p = jt.array([1.])
+        opt = nn.SGD([p], lr=.125, momentum=1e-50, maximize=True)
+        group = opt.param_groups[0]
+        for momentum, expected in ((1e-50, -2.), (.5, -3.)):
+            group.update(momentum=momentum, grads=[jt.array([2.])])
+            opt.step()
+            self.assertEqual(group["values"][0].item(), expected)
+        self.assertEqual(p.item(), 1.625)
+        # The rounded coefficient is zero, but inf * 0 still contributes NaN.
+        p = jt.array([float("inf")])
+        opt = nn.SGD([p], lr=.125, weight_decay=1e-50, maximize=True)
+        opt.param_groups[0]["grads"] = [jt.array([1.])]
+        opt.step()
+        self.assertTrue(np.isnan(p.item()))
+
+    def test_legacy_kernel_only_handles_minimize(self):
+        calls = []
+
+        def legacy(entries, lr, momentum, weight_decay, dampening, nesterov, step):
+            calls.append(len(entries))
+            return sgd_mod._fused_sgd_cpu(
+                entries, lr, momentum, weight_decay, dampening, nesterov, step
+            )
+
+        p = jt.array([1.])
+        opt = nn.SGD([p], lr=.125, fused=True, maximize=True)
+        # Mock creates a truthy child for any undeclared capability.
+        with override_kernel("optim.sgd_fused", "cpu", Mock(wraps=legacy)):
+            for maximize, expected in ((True, 1.25), (False, 1.)):
+                opt.param_groups[0].update(maximize=maximize, grads=[jt.array([2.])])
+                opt.step()
+                self.assertEqual(p.item(), expected)
+        self.assertEqual(calls, [1])
 
     def test_default_cpu_sgd_uses_fused_kernel_with_zero_jit_compile(self):
         model = _model()

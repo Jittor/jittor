@@ -16,7 +16,7 @@ Update model parameters with stochastic gradient descent. Create `opt = jt.optim
 | `weight_decay` | float | `0` | L2 penalty coefficient. Adds `weight_decay * p` to the gradient before computing momentum. To exclude biases, place them in a separate group with a value of `0`. |
 | `dampening` | float | `0` | Weights the incoming gradient by `1 - dampening` starting with each parameter's second momentum update. Has no effect without momentum. |
 | `nesterov` | bool | `False` | Uses the Nesterov direction, typically with positive momentum and zero dampening. With no momentum the update is plain gradient descent. |
-| `fused` | bool or None | `None` | Automatically selects a fused kernel for a supported backend, dtype and layout. `False` disables fusion and `True` requests it. Maximization or a missing kernel selects the general implementation. |
+| `fused` | bool or None | `None` | Automatically selects a fused kernel for the backend, dtype and layout. `False` disables fusion and `True` requests it. With `maximize=True`, only kernels that explicitly support maximization qualify, including CPU FP32 and FP64 and CUDA FP32. If no kernel qualifies, SGD uses the general implementation. |
 | `torch_math` | bool | `False` | Controls rounding in the general CUDA FP16 and BF16 update. With `True`, scaled additions use FP32 before rounding back to the original precision. This leaves the Torch compatibility mode unchanged. |
 | `maximize` | bool | `False` | Minimize by default. With `True`, negate the objective gradient before adding weight decay, so decay still pulls parameters toward zero. |
 

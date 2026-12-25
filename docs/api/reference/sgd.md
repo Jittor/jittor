@@ -16,7 +16,7 @@
 | `weight_decay` | float | `0` | L2 正则化系数。在计算动量之前将 `weight_decay * p` 加到梯度上。需要排除偏置时可单独分组，设为 `0`。 |
 | `dampening` | float | `0` | 从每个参数的第二次动量更新开始，新梯度的系数为 `1 - dampening`。关闭动量时无效。 |
 | `nesterov` | bool | `False` | 使用 Nesterov 方向，常与正动量、零阻尼搭配。无动量时仍执行普通梯度下降。 |
-| `fused` | bool 或 None | `None` | 默认自动选择适合后端、数据类型和布局的融合内核。`False` 关闭融合，`True` 请求融合。没有匹配内核或启用最大化时使用通用实现。 |
+| `fused` | bool 或 None | `None` | 默认根据后端、数据类型和布局自动选择融合内核。`False` 关闭融合，`True` 请求融合。`maximize=True` 时仅使用明确支持最大化的内核，包括 CPU 的 FP32、FP64 和 CUDA 的 FP32 内核。没有匹配内核时使用通用实现。 |
 | `torch_math` | bool | `False` | 影响通用实现中 CUDA FP16 和 BF16 的舍入方式。设为 `True` 时用 FP32 做缩放加法后写回原精度。它不会打开 Torch 兼容模式。 |
 | `maximize` | bool | `False` | 默认最小化损失。设为 `True` 时先将目标的梯度取反，再加入权重衰减，因此衰减仍使参数趋向零。 |
 
