@@ -196,8 +196,8 @@ void cuda_indexing_optimize(Op* op, NanoVector o_shape, string& src) {
                         tid += string("+")+tnum+"*"+tname[j];
                         tnum += string("*")+tname2[j];
                     } else {
-                        tid = tname[j];
-                        tnum = tname2[j];
+                        tid = string("int64(")+tname[j]+")";
+                        tnum = string("int64(")+tname2[j]+")";
                     }
                 }
             }
@@ -205,6 +205,8 @@ void cuda_indexing_optimize(Op* op, NanoVector o_shape, string& src) {
                 continue;
             }
             if (loi&(1<<6)) {
+                l->attrs[kir::dtype] = "int64";
+                l->inner.at(0)->require_attr(kir::dtype) = "int64";
                 l->inner.at(0)->require_attr(kir::rvalue) = tid;
                 l->inner.at(2)->require_attr(kir::code) = "i"+S(i)+"+="+tnum+";";
             } else {

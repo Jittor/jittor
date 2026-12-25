@@ -36,6 +36,15 @@ JIT_TEST(cuda_loop_schedule) {
     check({3,3,3,13*4, 9,9}, {0, 32, 16, 8+4+64, 2, 1}, {9,9,12,5,3,3});
     check({3,3,3,100, 3,3}, {32, 16, 8, 4+64, 2, 1}, {3,3,64,3,3,3});
     check({3,3,3,400, 3,3}, {0, 32, 16, 8+4+64, 2, 1}, {3,3,64,7,3,3});
+    // Signed-int32 wraparound boundaries (where tid + tnum > INT_MAX) and
+    // 2^32 flat axis (where 32-bit blockDim.x*gridDim.x wrapped to 0u).
+    check({(int64(1) << 30) + 1}, {1 + 8 + (1 << 6)}, {1024, 1, 1, 1048577, 1, 1});
+    check({(int64(1) << 31) - 2}, {1 + 8 + (1 << 6)}, {1024, 1, 1, 2097152, 1, 1});
+    check({int64(1) << 32}, {1 + 8 + (1 << 6)}, {1024, 1, 1, 4194304, 1, 1});
+    check({(int64(1) << 32) + 1}, {1 + 8 + (1 << 6)}, {1024, 1, 1, 4194305, 1, 1});
+    // Giant axis exceeding 1024 * ((1u<<31)-1) must clamp gridDim.x to INT_MAX
+    // instead of overflowing signed int or truncating to 0.
+    check({int64(1) << 42}, {1 + 8 + (1 << 6)}, {1024, 1, 1, 2147483647, 1, 1});
 }
 
 } // jittor

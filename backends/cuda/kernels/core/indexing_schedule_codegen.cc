@@ -1,3 +1,4 @@
+#include <algorithm>
 #include "indexing_codegen.h"
 #include "runtime/backend.h"
 
@@ -15,6 +16,7 @@ void cuda_loop_schedule(NanoVector o_shape, int* masks, int* tdims) {
     const bool skinny = accelerator_backend_id() == BackendId::Rocm
         && o_shape.size() >= 2 && o_shape[o_shape.size()-1] == 1;
     int rtnum = skinny ? 64 : 1024;
+    const int64 max_grid_x = static_cast<int64>((1u << 31) - 1);
     // int max_tnum = {1024, 1024, 64, (1u<<31)-1, 65535, 65535};
     int loop_id = (int)o_shape.size()-1;
     int tid = 0;
@@ -28,9 +30,9 @@ void cuda_loop_schedule(NanoVector o_shape, int* masks, int* tdims) {
         if (si>rtnum*(skinny ? 1 : 4)) {
             // need for, use tid(1<<i) and bx(8)
             mask |= 8|(1<<6);
-            block_size = (si-1)/rtnum+1;
+            block_size = std::min<int64>((si-1)/rtnum+1, max_grid_x);
             tdims[tid] = rtnum;
-            tdims[3] = block_size;
+            tdims[3] = static_cast<int>(block_size);
             tid = 3;
             thread_size *= rtnum;
             rtnum = 0;
@@ -42,8 +44,8 @@ void cuda_loop_schedule(NanoVector o_shape, int* masks, int* tdims) {
             rtnum = 0;
         } else {
             rtnum = rtnum / std::max(si, (int64)1);
-            thread_size *= si;
-            tdims[tid] = si;
+            thread_size *= static_cast<int>(si);
+            tdims[tid] = static_cast<int>(si);
             if (si == 0) mask |= 1<<7;
         }
         masks[loop_id] = mask;
@@ -55,13 +57,13 @@ void cuda_loop_schedule(NanoVector o_shape, int* masks, int* tdims) {
         int64 si = o_shape[loop_id];
         int mask = 1<<tid;
         if (si == 0) mask |= 1<<7;
-        int64 max_thread = tid>=4 ? 65535 : (1u<<31)-1;
+        int64 max_thread = tid>=4 ? 65535 : max_grid_x;
         if (si > max_thread) {
             si = max_thread;
             mask |= 1<<6;
         }
         total_size *= si;
-        tdims[tid] = si;
+        tdims[tid] = static_cast<int>(si);
         masks[loop_id] = mask;
         loop_id --;
     }
