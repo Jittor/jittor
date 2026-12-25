@@ -193,6 +193,24 @@ struct VarHolder {
     // provenance grandparent after `.data` replacement.
     // @pyjt(_storage_view_base_object)
     PyObject* storage_view_base_object();
+    // Whether a native C++ gradient hook is attached to this Var.
+    // @pyjt(_has_grad_hook)
+    bool has_grad_hook();
+    // Whether more than one distinct live Python wrapper currently owns this Var.
+    // @pyjt(_has_ambiguous_python_owners)
+    bool has_ambiguous_python_owners();
+    // Whether this Var shares physical storage with `base` (via share_src chain
+    // while pending, or matching non-null allocator+allocation once materialized).
+    // @pyjt(_shares_physical_storage)
+    bool shares_physical_storage_with(VarHolder* base);
+    // Walk one step up a live differentiable storage-view producer without
+    // synchronizing or mutating device state. Returns:
+    //   - the unique live Python wrapper (or a fresh wrapper if unowned) of the input;
+    //   - False on conservative rejection (native grad_hook, multi-wrapper ambiguity,
+    //     failed execution, or unproven physical storage sharing);
+    //   - None when no 1-input storage-view backward edge exists.
+    // @pyjt(_grad_storage_view_input)
+    PyObject* grad_storage_view_input();
     // Flat 1-D view starting at allocation byte offset 0 through this var's
     // storage reach (`storage_offset_bytes + storage_span_bytes()`).
     // @pyjt(_storage_flat_view)

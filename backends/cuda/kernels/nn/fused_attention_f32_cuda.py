@@ -3635,8 +3635,30 @@ def _short_forward_kernel(d, lq, lk, causal, mask_kind):
 
 _VIEW_PRODUCERS = frozenset(("getitem", "reshape", "transpose", "fuse_transpose"))
 
+_DTYPE_BYTES = {
+    "bool": 1, "int8": 1, "uint8": 1,
+    "int16": 2, "uint16": 2, "float16": 2, "bfloat16": 2,
+    "int32": 4, "uint32": 4, "float32": 4,
+    "int64": 8, "uint64": 8, "float64": 8, "complex64": 8,
+    "complex128": 16,
+}
+
+
+def _dtype_itemsize(dtype):
+    dsize = getattr(dtype, "dsize", None)
+    if callable(dsize):
+        return int(dsize())
+    itemsize = getattr(dtype, "itemsize", None)
+    if isinstance(itemsize, int) and itemsize > 0:
+        return itemsize
+    return _DTYPE_BYTES.get(_jittor_dtype_name(dtype), 0)
+
 
 def _has_gradient_observer(t):
+    # Native C++ grad_hook lives on Var (not t.__dict__) and multi-wrapper
+    # ambiguity could hide Python hooks/retains_grad on a sibling wrapper.
+    if t._has_grad_hook() or t._has_ambiguous_python_owners():
+        return True
     # Native hooks live on the holder. Torch's retains_grad property reads
     # that same dict (via _torch_object_state). Subclasses can use descriptors.
     if type(t) is jt.Var and not t.__dict__:
@@ -3663,7 +3685,17 @@ def _view_root(tensor, training):
         depth += 1
         if training and (root.is_stop_grad() or _has_gradient_observer(root)):
             return None
-        parent = root._view_base_object()
+        if training:
+            # Walk the 1-step differentiable storage-view backward edge first so
+            # flattened VarView provenance cannot jump over hooked/retained
+            # intermediate views, and treat False as a terminal rejection.
+            parent = root._grad_storage_view_input()
+            if parent is False:
+                return None
+            if not isinstance(parent, jt.Var):
+                parent = root._view_base_object()
+        else:
+            parent = root._view_base_object()
         if not isinstance(parent, jt.Var):
             if root._producer_name() not in _VIEW_PRODUCERS:
                 return None
@@ -3672,8 +3704,11 @@ def _view_root(tensor, training):
                 return None
             parent = inputs[0]
         root = parent
-    if training and not root.requires_grad:
-        return None
+    if training:
+        if not root.requires_grad:
+            return None
+        if not tensor._shares_physical_storage(root):
+            return None
     a, b = root.dtype, tensor.dtype
     if a != b and _jittor_dtype_name(a) != _jittor_dtype_name(b):
         return None
@@ -3984,6 +4019,18 @@ def _packed_qkv_root_for_training(query, key, value):
             return None
         if t._storage_offset() - root_off != index * row:
             return None
+    if root.is_finished:
+        root_addr = int(root._mem_ptr_now)
+        elem_bytes = _dtype_itemsize(root.dtype)
+        if not root_addr or elem_bytes <= 0:
+            return None
+        for index, t in enumerate(tensors):
+            if t.is_finished:
+                t_addr = int(t._mem_ptr_now)
+                if not t_addr or t_addr != root_addr + index * row * elem_bytes:
+                    return None
+    elif any(t.is_finished for t in tensors):
+        return None
     return root.reshape((b, s, 3, h, d))
 
 

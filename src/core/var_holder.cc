@@ -1776,6 +1776,88 @@ static bool shares_physical_storage(Var* value, Var* base) {
     return shares_physical_storage_unlocked(value, base);
 }
 
+// Walk the intrusive per-Var holder ring (`var_holder_next`), never the
+// global runtime holder table. Returns:
+//   - 0 if no live Python wrapper owns `value`;
+//   - 1 and sets `unique_owner` if exactly one distinct Python wrapper owns `value`;
+//   - 2 (leaving `unique_owner` null) if multiple distinct Python wrappers own `value`.
+static int inspect_python_owners(Var* value, PyObject*& unique_owner) {
+    unique_owner = nullptr;
+    if (!value) return 0;
+    VarHolder* head = value->holder;
+    if (!head) return 0;
+    VarHolder* cur = head;
+    do {
+        if (cur->var == value && cur->python_owner) {
+            if (!unique_owner) {
+                unique_owner = cur->python_owner;
+            } else if (cur->python_owner != unique_owner) {
+                unique_owner = nullptr;
+                return 2;
+            }
+        }
+        cur = cur->var_holder_next;
+    } while (cur && cur != head);
+    return unique_owner ? 1 : 0;
+}
+
+bool VarHolder::has_grad_hook() {
+    return var && static_cast<bool>(var->grad_hook);
+}
+
+bool VarHolder::has_ambiguous_python_owners() {
+    PyObject* owner = nullptr;
+    return inspect_python_owners(var, owner) > 1;
+}
+
+bool VarHolder::shares_physical_storage_with(VarHolder* base) {
+    return var && base && base->var && shares_physical_storage(var, base->var);
+}
+
+PyObject* VarHolder::grad_storage_view_input() {
+    observe_alias_history();
+    if (!var) Py_RETURN_NONE;
+    if (var->grad_hook || var->flag(VarFlags::_execution_failed))
+        Py_RETURN_FALSE;
+    PyObject* self_owner = nullptr;
+    if (inspect_python_owners(var, self_owner) > 1)
+        Py_RETURN_FALSE;
+    Op* op = backward_grad_fn(var);
+    if (!op || !op->is_storage_view()
+            || op->_inputs.size() != 1 || op->_inputs[0].is_control())
+        Py_RETURN_NONE;
+    Var* src = op->_inputs[0].node->var();
+    if (!src || src == var || src->flag(VarFlags::_execution_failed)
+            || src->dtype() != var->dtype())
+        Py_RETURN_FALSE;
+    if (src->grad_hook)
+        Py_RETURN_FALSE;
+    PyObject* src_owner = nullptr;
+    const int src_owners = inspect_python_owners(src, src_owner);
+    if (src_owners > 1)
+        Py_RETURN_FALSE;
+    // Pending views must have an explicit share_src chain to `src`. Once
+    // materialized, matching non-null allocations prove sharing directly; an
+    // orphaned finished intermediate (`!mem_ptr`, no live Python owner) may
+    // have released its own buffer handle while staying on the backward graph,
+    // in which case the caller verifies end-to-end physical storage sharing
+    // between the live leaf view and the live contiguous root.
+    if (!var->is_finished()) {
+        if (!shares_physical_storage(var, src))
+            Py_RETURN_FALSE;
+    } else if (var->mem_ptr && src->mem_ptr) {
+        if (!shares_physical_storage(var, src))
+            Py_RETURN_FALSE;
+    } else if (!src->is_finished() || (src_owners > 0 && !src->mem_ptr)) {
+        Py_RETURN_FALSE;
+    }
+    if (src_owner) {
+        Py_INCREF(src_owner);
+        return src_owner;
+    }
+    return to_py_object<VarHolder*>(new VarHolder(src));
+}
+
 bool VarHolder::same_step_storage(VarHolder* other) {
     Var* reference = other->var;
     if (var->shape != reference->shape || var->dtype() != reference->dtype())

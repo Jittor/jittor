@@ -720,6 +720,64 @@ class TestFusedAttentionF32(unittest.TestCase):
         dpacked = jt.grad(out.sum(), packed)
         np.testing.assert_allclose(dpacked.numpy()[:, :, 2, :, :], np.ones((1, 3, 2, 32), dtype=np.float32), atol=1e-5)
 
+    def test_packed_qkv_training_root_both_view_modes_and_guards(self):
+        for eager_views in (0, 1):
+            with jt.flag_scope(eager_storage_views=eager_views):
+                packed = jt.array(np.zeros((1, 3, 3, 2, 32), dtype=np.float32)).start_grad()
+                packed.sync()
+                q, k, v = [packed[:, :, i, :, :]._storage_permute((0, 2, 1, 3)) for i in range(3)]
+                root = self.kernel._packed_qkv_root_for_training(q, k, v)
+                self.assertIsNotNone(root)
+                out = self.kernel._fused_attention_f32(q, k, v)
+                dq, dk, dv = jt.grad(out.sum(), [q, k, v])
+                np.testing.assert_allclose(dv.numpy(), np.ones((1, 2, 3, 32), dtype=np.float32), atol=1e-5)
+                np.testing.assert_allclose(dq.numpy(), np.zeros((1, 2, 3, 32), dtype=np.float32), atol=1e-5)
+                np.testing.assert_allclose(dk.numpy(), np.zeros((1, 2, 3, 32), dtype=np.float32), atol=1e-5)
+                dpacked = jt.grad(out.sum(), packed)
+                np.testing.assert_allclose(dpacked.numpy()[:, :, 2, :, :], np.ones((1, 3, 2, 32), dtype=np.float32), atol=1e-5)
+
+                # Detached or stopped views must never resolve to the packed root.
+                self.assertIsNone(self.kernel._packed_qkv_root_for_training(q.detach(), k, v))
+                self.assertIsNone(self.kernel._packed_qkv_root_for_training(q.stop_grad(), k, v))
+
+                # An intermediate slice with retains_grad or a hook must block bypassing it.
+                s0 = packed[:, :, 0, :, :]
+                s0._retains_grad = True
+                q_ret = s0._storage_permute((0, 2, 1, 3))
+                self.assertIsNone(self.kernel._packed_qkv_root_for_training(q_ret, k, v))
+
+                s1 = packed[:, :, 1, :, :]
+                seen = []
+                s1._set_grad_hook(lambda g: (seen.append(g), g)[1])
+                k_hook = s1._storage_permute((0, 2, 1, 3))
+                # Native grad_hook rejection must be terminal (never fall back
+                # to _producer_name/_inputs()[0] in either view mode).
+                self.assertIsNone(self.kernel._packed_qkv_root_for_training(q, k_hook, v))
+                out_hook = self.kernel._fused_attention_f32(q, k_hook, v)
+                jt.grad(out_hook.sum(), packed).sync()
+                self.assertEqual(len(seen), 1)
+
+                # Native grad_hook on the leaf view itself must also reject.
+                q_leaf_hook = packed[:, :, 0, :, :]._storage_permute((0, 2, 1, 3))
+                q_leaf_hook._set_grad_hook(lambda g: g)
+                self.assertIsNone(self.kernel._packed_qkv_root_for_training(q_leaf_hook, k, v))
+
+                # Multi-wrapper ambiguity on an intermediate or leaf view must
+                # conservatively reject so sibling wrappers carrying hooks or
+                # retains_grad cannot be bypassed.
+                s2 = packed[:, :, 2, :, :]
+                s2._retains_grad = True
+                s2_alias = s2._alias()
+                v_amb = s2_alias._storage_permute((0, 2, 1, 3))
+                self.assertIsNone(self.kernel._packed_qkv_root_for_training(q, k, v_amb))
+                del s2, s2_alias
+
+                q_orig = packed[:, :, 0, :, :]._storage_permute((0, 2, 1, 3))
+                q_orig._retains_grad = True
+                q_alias = q_orig._alias()
+                self.assertIsNone(self.kernel._packed_qkv_root_for_training(q_alias, k, v))
+                del q_orig, q_alias
+
     def test_singleton_key_row_has_exact_zero_score_gradient(self):
         # Different FP32 cancellation orders between row_delta_fused and backward_d64
         # must never produce a nonzero score gradient when a row has one visible key.

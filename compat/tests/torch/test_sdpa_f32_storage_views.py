@@ -121,3 +121,48 @@ class TestAttentionStorageViews(unittest.TestCase):
         self.assertEqual(gradient.location(), 'device')
         want = np.stack([g.transpose(0, 2, 1, 3) for g in expected[1:]], axis=2)
         np.testing.assert_allclose(gradient.cpu().numpy(), want, rtol=1e-4, atol=1e-5)
+
+    def test_training_materialized_packed_qkv_root_and_observer_guards(self):
+        rng = np.random.default_rng(711)
+        array = rng.normal(0, .2, (1, 17, 3, 2, 32)).astype('float32')
+        qa, ka, va = [array[:, :, index].transpose(0, 2, 1, 3) for index in range(3)]
+        expected = reference(qa, ka, va, None, False, np.ones_like(qa))
+        want = np.stack([g.transpose(0, 2, 1, 3) for g in expected[1:]], axis=2)
+
+        for eager_views in (0, 1):
+            with self.subTest(eager_storage_views=eager_views), jt.flag_scope(eager_storage_views=eager_views):
+                source = torch.tensor(array, device='cuda', requires_grad=True)
+                source.sync()
+                self.assertTrue(source.is_finished)
+                self.assertIsInstance(source.dtype, torch.dtype)
+                q, k, v = source.permute(2, 0, 3, 1, 4).unbind(0)
+                root = kernel._packed_qkv_root_for_training(q, k, v)
+                self.assertIsNotNone(root)
+                output = kernel._fused_attention_f32(q, k, v)
+                output.sum().backward()
+                gradient = source.grad
+                gradient.sync()
+                self.assertEqual(gradient.location(), 'device')
+                np.testing.assert_allclose(output.cpu().numpy(), expected[0], rtol=2e-5, atol=2e-6)
+                np.testing.assert_allclose(gradient.cpu().numpy(), want, rtol=1e-4, atol=1e-5)
+
+                # Intermediate permute with retain_grad() or register_hook()
+                # must block packed root bypassing and still observe gradients.
+                src_ret = torch.tensor(array, device='cuda', requires_grad=True)
+                src_ret.sync()
+                perm_ret = src_ret.permute(2, 0, 3, 1, 4)
+                perm_ret.retain_grad()
+                qr, kr, vr = perm_ret.unbind(0)
+                self.assertIsNone(kernel._packed_qkv_root_for_training(qr, kr, vr))
+                kernel._fused_attention_f32(qr, kr, vr).sum().backward()
+                self.assertIsNotNone(perm_ret.grad)
+
+                src_hook = torch.tensor(array, device='cuda', requires_grad=True)
+                src_hook.sync()
+                perm_hook = src_hook.permute(2, 0, 3, 1, 4)
+                seen = []
+                perm_hook.register_hook(lambda g: (seen.append(g), g)[1])
+                qh, kh, vh = perm_hook.unbind(0)
+                self.assertIsNone(kernel._packed_qkv_root_for_training(qh, kh, vh))
+                kernel._fused_attention_f32(qh, kh, vh).sum().backward()
+                self.assertEqual(len(seen), 1)
