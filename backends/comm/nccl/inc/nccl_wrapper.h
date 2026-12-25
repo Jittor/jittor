@@ -220,6 +220,10 @@ void nccl_p2p_sync();
 // fall back to the lazy collective op path.
 // @pyjt(nccl_direct_all_reduce)
 bool nccl_direct_all_reduce(VarHolder* dst, int group_id=0, string op="sum", bool no_grad=false);
+// @pyjt(nccl_direct_broadcast)
+bool nccl_direct_broadcast(VarHolder* dst, int root, int group_id=0, bool no_grad=false);
+// @pyjt(nccl_direct_all_gather_packed)
+bool nccl_direct_all_gather_packed(const vector<VarHolder*>& dsts, VarHolder* in, int group_id=0, bool no_grad=false);
 // @pyjt(nccl_direct_all_gather)
 bool nccl_direct_all_gather(VarHolder* out, VarHolder* in, int group_id=0, bool no_grad=false);
 // @pyjt(nccl_direct_reduce_scatter)
