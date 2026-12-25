@@ -601,10 +601,64 @@ class _DistributedSampler(_Sampler):
         self.epoch = int(epoch)
 
 
+_COLLATE_DTYPES = frozenset({
+    "float16", "float32", "float64", "int8", "int16", "int32", "int64",
+    "uint8", "uint16", "uint32", "uint64", "complex64", "complex128",
+})
+
+
+def _cpu_collate_allowed(g):
+    from ..types import active_device_context
+    return (active_device_context() is None and str(g.get_default_device()) == "cpu"
+            and not jt.flags.keep_graph and not jt.core.graph_capture_active()
+            and not jt.core._state_capture_active())
+
+
+def _collate_cpu_tensors(batch, g):
+    import numpy as np
+    first = batch[0]
+    cls = type(first)
+    if ((cls is not g.Tensor and cls is not jt.Var) or first.placement_backend != 0
+            or not first.is_finished or not hasattr(np.ndarray, "__dlpack__")):
+        return None
+    dtype = first.dtype
+    name = _jittor_dtype_name(dtype)
+    if name not in _COLLATE_DTYPES:
+        return None
+    # Parallel concat wins for large samples in smaller batches.
+    large = first.numel() * np.dtype(name).itemsize > 256 * 1024
+    if (large and len(batch) < 128) or not _cpu_collate_allowed(g):
+        return None
+    shape = first.shape
+    for value in batch:
+        if (type(value) is not cls or value.placement_backend != 0 or not value.is_finished
+                or value.requires_grad or not value._storage_is_contiguous()
+                or value.shape != shape):
+            return None
+        # Torch dtypes are singletons. Native Var dtypes compare by value.
+        if value.dtype is not dtype and value.dtype != dtype:
+            return None
+    # As in DataLoader IPC, the native data descriptor pins CPU storage
+    # without the copy made by Tensor.numpy(). Only stack reads these views.
+    native = get_install_context(jt).state["tensor_native_api"]
+    view = native["_native_data_descriptor"].__get__
+    # For large batches use the runtime's CPU allocator so subsequent
+    # device copies still benefit from its pinned host memory policy.
+    out = None
+    if large:
+        out = view(g.empty((len(batch), *shape), device="cpu", dtype=name))
+    values = np.stack([view(value) for value in batch], out=out)
+    return g.Tensor(jt.from_dlpack(values, copy=False).stop_grad())
+
+
 def _collate_tensor_fn(batch, *, collate_fn_map=None):
     from ..tensor_state import compatibility_owner
-    from ..frontend import tensor_frontend
     g = compatibility_owner(jt)
+    if len(batch) >= 2:
+        result = _collate_cpu_tensors(batch, g)
+        if result is not None:
+            return result
+    from ..frontend import tensor_frontend
     with tensor_frontend(g.Var, default_placement=False):
         result = jt.stack(list(batch), dim=0)
         if not any(value.requires_grad for value in batch):
@@ -657,14 +711,13 @@ def _default_collate(batch):
         return _collate_tensor_fn(batch)
     if isinstance(elem, (_np.ndarray, _np.generic)):
         values = _np.stack(batch)
-        from ..types import active_device_context
-        if (_get_worker_info() is not None and active_device_context() is None
-                and str(g.get_default_device()) == 'cpu'
-                and type(values) is _np.ndarray and values.dtype.kind in 'fiuc'
-                and values.dtype.isnative and values.flags.c_contiguous
-                and values.flags.writeable and hasattr(values, '__dlpack__')):
-            # stack already owns a fresh CPU batch. Import that allocation
-            # directly instead of copying it once more before IPC transport.
+        if (_cpu_collate_allowed(g) and type(values) is _np.ndarray
+                and values.dtype.name in _COLLATE_DTYPES and values.dtype.isnative
+                and values.flags.c_contiguous and values.flags.writeable
+                and values.flags.owndata and hasattr(values, "__dlpack__")
+                and all(v.flags.carray and v.dtype.isnative if type(v) is _np.ndarray
+                        else isinstance(v, _np.generic) for v in batch)):
+            # Only transfer the fresh stack allocation, never a sample's storage.
             return g.Tensor(jt.from_dlpack(values, copy=False).stop_grad())
         return g.as_tensor(values, dtype=_jittor_dtype_name(values.dtype)).requires_grad_(False)
     if isinstance(elem, bool):
