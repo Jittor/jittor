@@ -237,17 +237,19 @@ class Capture:
                         self.attr_slots.append((value, attr_name))
 
     def prepare_buffers(self):
+        self.buffers = {}
+        if not self.buffer_slots:
+            return
+
         import jittor as jt
 
         # A materialized arithmetic copy owns storage even on native clone's
         # sharing path. The replay copy must not alias a mutable live buffer.
-        self.buffers = {}
         with jt.no_grad():
             for _, _, key, value in self.buffer_slots:
                 if key not in self.buffers:
-                    copy = value + jt.zeros_like(value)
-                    copy.sync()
-                    self.buffers[key] = copy
+                    self.buffers[key] = value + jt.zeros_like(value)
+            jt.sync(list(self.buffers.values()), False, False)
 
     def _rebind(self, value, replacements, memo):
         if isinstance(value, Var):
