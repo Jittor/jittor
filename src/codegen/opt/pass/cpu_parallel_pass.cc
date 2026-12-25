@@ -224,6 +224,9 @@ void CpuParallelPass::run() {
     for (auto* body : bodies) {
         for (auto& loop : body->children) {
             if (loop->type != KernelIRType::loop) continue;
+            // An elementwise side output can pass the array disjointness
+            // check while all iterations still write the same scalar.
+            if (loop->has_attr(kir::loop_carried_acc)) continue;
             if (!loop->has_attr(kir::lvalue) || !loop->has_attr(kir::rvalue)) continue;
             string index = loop->get_attr(kir::lvalue);
             string bound = loop->get_attr(kir::rvalue);
@@ -251,6 +254,7 @@ void CpuParallelPass::run() {
             while (!split && indices.size() < 3
                     && level->children.size() == 1
                     && level->children[0]->type == KernelIRType::loop
+                    && !level->children[0]->has_attr(kir::loop_carried_acc)
                     && level->children[0]->has_attr(kir::lvalue)
                     && level->children[0]->has_attr(kir::rvalue)
                     && is_identifier(level->children[0]->get_attr(kir::rvalue))
@@ -368,6 +372,7 @@ void CpuParallelPass::run() {
             {
                 for (auto& c : loop->children) {
                     if (c->type != KernelIRType::loop) continue;
+                    if (c->has_attr(kir::loop_carried_acc)) break;
                     if (!c->has_attr(kir::lvalue) || !c->has_attr(kir::rvalue)) break;
                     string iv = c->get_attr(kir::lvalue);
                     string ib = c->get_attr(kir::rvalue);
