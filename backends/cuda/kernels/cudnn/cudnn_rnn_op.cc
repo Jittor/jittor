@@ -10,6 +10,8 @@
 #include "cudnn_descriptor.h"
 #include "cudnn_rnn_op.h"
 #include "cudnn_wrapper.h"
+#include "stream_compat.h"
+#include "runtime/device.h"
 #include "core/executor.h"
 #include "ops/op_register.h"
 
@@ -146,6 +148,7 @@ template <typename T_ELEM> __inline__  cudnnDataType_t getDataType();
 
 void CudnnRnnOp::jit_run() {
     cudnn_bind_stream();
+    cudaStream_t stream = cuda_compute_stream(current_device());
     int num_directions = bidirectional + 1;
     int hidden_dims[3] = {num_layers * num_directions, batch_size, hidden_size};
     int hidden_strides[3] = {hidden_dims[1] * hidden_dims[2], hidden_dims[2], 1};
@@ -153,7 +156,7 @@ void CudnnRnnOp::jit_run() {
     // One sequence-data descriptor each for x and y, where the v6 API took an
     // array of `seq_length` tensor descriptors per operand -- 2*seq_length
     // objects created and destroyed per call, all describing the same shape.
-    CudnnRnnSeqLengths seq(batch_size, seq_length);
+    CudnnRnnSeqLengths seq(batch_size, seq_length, stream);
     CudnnRnnDataDescriptor xDesc, yDesc;
     xDesc.set(getDataType<Tx>(), seq_length, batch_size, input_size, seq.host_data());
     yDesc.set(getDataType<Ty>(), seq_length, batch_size,
