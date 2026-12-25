@@ -2037,6 +2037,15 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
         }
         #ifdef HAS_ACCELERATOR
         if (!is_cuda) {
+            // Accelerator-only non-JIT ops (e.g. fast_layer_norm, fast_rms_norm,
+            // fast_softmax) have _cuda set and _cpu clear. Rejecting them here on
+            // the cold CPU branch avoids migrating inputs to host memory and
+            // launching device kernels on CPU pointers with zero CUDA hot-path cost.
+            if (PREDICT_BRANCH_NOT_TAKEN(op->flag(OpFlags::_cuda) && !op->flag(OpFlags::_cpu)
+                    && !op->flag(OpFlags::_manual_device) && op->type_id() != op_ids::array())) {
+                USER_ERROR << "Accelerator-only operator" << op->name()
+                           << "cannot run when accelerator execution is disabled";
+            }
             if (exe.last_is_cuda && host_op_reads_device_memory(op)) {
                 // if prev op in gpu and this op in cpu
                 //  cuda sync -- on every device that has been launched on,
