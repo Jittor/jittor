@@ -28,6 +28,10 @@ native behaviour, and one ``pytest tests`` run cannot cover both. That is a
 split, not an exclusion -- every file is still run, in the session that owns it.
 """
 
+import os
+from pathlib import Path
+import tempfile
+
 from _helpers.process_modes import TORCH_MODE_PATHS, NATIVE_MODE_PATHS
 
 
@@ -291,3 +295,16 @@ def selected_files(repo_root, arguments):
                 continue
             found.add(relative)
     return found
+
+
+def junit_arguments(args, mode):
+    """Keep one XML per pytest process when JITTOR_TEST_JUNIT_DIR is set."""
+    directory = os.environ.get("JITTOR_TEST_JUNIT_DIR")
+    if not directory or any(arg.split("=", 1)[0] in ("--junitxml", "--junit-xml") for arg in args):
+        return ()
+    root = Path(directory).expanduser().resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    # Full gates run several independent native suites. Reusing a single
+    # output name silently loses the reports for all but the last one.
+    with tempfile.NamedTemporaryFile(dir=str(root), prefix=mode + "-", suffix=".xml", delete=False) as f:
+        return ("--junitxml=" + f.name,)

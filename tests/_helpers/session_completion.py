@@ -124,6 +124,10 @@ def pytest_collection_finish(session):
 
 
 def pytest_runtest_logreport(report):
+    # pytest 9 delivers a call report for each subtest as well as the
+    # collected parent. A subtest cannot stand in for a missing parent.
+    if isinstance(report, getattr(pytest, "SubtestReport", ())):
+        return
     # A test reaches a terminal outcome at its call phase, or at setup when it
     # was skipped or errored before the body ran. Counting only ``call`` made a
     # finished session with setup-level skips look like one that lost tests;

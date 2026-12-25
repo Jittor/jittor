@@ -252,3 +252,168 @@ def test_rocm_fixture_never_skips_a_failed_or_unprobed_backend(monkeypatch, stat
     expected = pytest.skip.Exception if state == "disabled" else pytest.UsageError
     with pytest.raises(expected, match=state):
         next(policy.rocm_backend.__wrapped__(request))
+
+
+def test_cuda_torch_gate_requires_every_parameter_once(monkeypatch, tmp_path):
+    from xml.etree import ElementTree
+    from _helpers.nox_probe import _load_noxfile
+
+    module = _load_noxfile(monkeypatch, tmp_path)
+    cases = module["_cuda_torch_cases"]()
+    check = module["_check_cuda_torch_results"]
+    assert len(cases) == len(set(cases)) == 92
+    assert module["_mode_env"]({}, cases)["JITTOR_TORCH_SHIM"] == "1"
+    assert all((REPO_ROOT / case.split("::", 1)[0]).is_file() for case in cases)
+    # The pinned cases and mixed CUDA session share this invocation path.
+    # pytest 9 imports an unqualified compat root as a top-level package.
+    from _helpers.nox_probe import _FakeSession
+
+    harness = _FakeSession(tmp_path, "/usr/bin/python3-config")
+    tf32 = "compat/tests/torch/test_torch_compat_cuda_tf32.py"
+    native = "tests/ops/test_ops.py"
+    args = (*cases, tf32, native, "--junitxml=cases.xml")
+    env = module["_mode_env"]({"JITTOR_TEST_REQUIRE_CUDA": "1"}, args)
+    module["_run_pytest_once"](harness, args, env)
+    command, options = harness.calls[-1]
+    prefix = "python/jittor/" if (REPO_ROOT / "python/jittor" / tf32).is_file() else ""
+    expected = tuple(prefix + item for item in (*cases, tf32))
+    assert command[-len(args):] == (*expected, native, "--junitxml=cases.xml")
+    assert options["env"]["JITTOR_TORCH_SHIM"] == "1"
+    module["_run_pytest_once"](harness, (tf32,), module["_mode_env"]({}, (tf32,)))
+    assert harness.calls[-1][0][-1] == tf32
+
+    report = tmp_path / "report.xml"
+    suite = ElementTree.Element("testsuite")
+    for case in cases:
+        path, *owners, name = case.split("::")
+        cls = ".".join(["tests.torch", Path(path).stem, *owners])
+        ElementTree.SubElement(suite, "testcase", classname=cls, name=name)
+    ElementTree.ElementTree(suite).write(report)
+    check(cases, report)
+    ElementTree.SubElement(suite[1], "skipped")
+    ElementTree.ElementTree(suite).write(report)
+    with pytest.raises(ValueError, match="did not pass"):
+        check(cases, report)
+    suite.remove(suite[1])
+    suite.append(suite[-1])
+    ElementTree.ElementTree(suite).write(report)
+    with pytest.raises(ValueError, match="coverage changed"):
+        check(cases, report)
+
+
+def _static_backend_markers(file_path, owners, test_name):
+    import ast
+
+    tree = ast.parse(file_path.read_text(encoding="utf-8"))
+    markers = set()
+
+    def _collect_mark_names(node):
+        for child in ast.walk(node):
+            if (
+                isinstance(child, ast.Attribute)
+                and isinstance(child.value, ast.Attribute)
+                and isinstance(child.value.value, ast.Name)
+                and child.value.value.id == "pytest"
+                and child.value.attr == "mark"
+            ):
+                markers.add(child.attr)
+
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign):
+            for target in stmt.targets:
+                if isinstance(target, ast.Name) and target.id == "pytestmark":
+                    _collect_mark_names(stmt.value)
+
+    scope = tree.body
+    for owner in owners:
+        cls = next(
+            (node for node in scope if isinstance(node, ast.ClassDef) and node.name == owner),
+            None,
+        )
+        assert cls is not None, f"missing class {owner} in {file_path}"
+        for dec in cls.decorator_list:
+            _collect_mark_names(dec)
+        scope = cls.body
+
+    base_name = test_name.split("[", 1)[0]
+    fn = next(
+        (node for node in scope if isinstance(node, ast.FunctionDef) and node.name == base_name),
+        None,
+    )
+    assert fn is not None, f"missing function {base_name} in {file_path}"
+    for dec in fn.decorator_list:
+        _collect_mark_names(dec)
+    return {name: True for name in markers}
+
+
+def test_every_pinned_cuda_torch_case_is_recognized_as_accelerator_case(monkeypatch, tmp_path):
+    from _helpers import pytest_policy as policy
+    from _helpers.nox_probe import _load_noxfile
+
+    module = _load_noxfile(monkeypatch, tmp_path)
+    cases = module["_cuda_torch_cases"]()
+    unrecognized = []
+    for case in cases:
+        rel, *owners, name = case.split("::")
+        keywords = _static_backend_markers(REPO_ROOT / rel, owners, name)
+        stub = SimpleNamespace(nodeid=case, keywords=keywords)
+        if not policy._is_accelerator_case(stub):
+            unrecognized.append(case)
+    assert unrecognized == [], (
+        "every pinned CUDA Torch case must be recognized by _is_accelerator_case(): "
+        + ", ".join(unrecognized)
+    )
+
+
+def test_cuda_torch_cases_respect_junit_dir_and_fallback_tmp(monkeypatch, tmp_path):
+    from xml.etree import ElementTree
+    from _helpers.nox_probe import _FakeSession, _load_noxfile
+
+    module = _load_noxfile(monkeypatch, tmp_path)
+    cases = module["_cuda_torch_cases"]()
+
+    def _write_passing_report(report_path):
+        suite = ElementTree.Element("testsuite")
+        for case in cases:
+            path, *owners, name = case.split("::")
+            cls = ".".join(["tests.torch", Path(path).stem, *owners])
+            ElementTree.SubElement(suite, "testcase", classname=cls, name=name)
+        ElementTree.ElementTree(suite).write(report_path)
+
+    junit_dir = tmp_path / "junit"
+    monkeypatch.setenv("JITTOR_TEST_JUNIT_DIR", str(junit_dir))
+    session = _FakeSession(tmp_path / "run_with_junit", "/usr/bin/python3-config")
+    orig_run = session.run
+
+    def _recording_run(*args, **kwargs):
+        orig_run(*args, **kwargs)
+        for item in args:
+            if isinstance(item, str) and item.startswith("--junitxml="):
+                _write_passing_report(Path(item.split("=", 1)[1]))
+
+    session.run = _recording_run
+    module["_run_cuda_torch_cases"](session, "python", {"JITTOR_TEST_REQUIRE_CUDA": "1"})
+    pytest_call = next(args for args, _ in session.calls if "pytest" in args)
+    junit_flags = [a for a in pytest_call if isinstance(a, str) and a.startswith("--junitxml=")]
+    assert len(junit_flags) == 1
+    report_path = Path(junit_flags[0].split("=", 1)[1])
+    assert report_path.parent == junit_dir.resolve()
+    assert report_path.name.startswith("cuda-torch-") and report_path.suffix == ".xml"
+    assert report_path.is_file()
+
+    monkeypatch.delenv("JITTOR_TEST_JUNIT_DIR", raising=False)
+    session_tmp = _FakeSession(tmp_path / "run_no_junit", "/usr/bin/python3-config")
+    orig_run_tmp = session_tmp.run
+
+    def _recording_run_tmp(*args, **kwargs):
+        orig_run_tmp(*args, **kwargs)
+        for item in args:
+            if isinstance(item, str) and item.startswith("--junitxml="):
+                _write_passing_report(Path(item.split("=", 1)[1]))
+
+    session_tmp.run = _recording_run_tmp
+    module["_run_cuda_torch_cases"](session_tmp, "python", {"JITTOR_TEST_REQUIRE_CUDA": "1"})
+    pytest_call_tmp = next(args for args, _ in session_tmp.calls if "pytest" in args)
+    junit_flags_tmp = [a for a in pytest_call_tmp if isinstance(a, str) and a.startswith("--junitxml=")]
+    assert len(junit_flags_tmp) == 1
+    assert Path(junit_flags_tmp[0].split("=", 1)[1]) == Path(session_tmp.create_tmp()) / "cuda-torch.xml"
