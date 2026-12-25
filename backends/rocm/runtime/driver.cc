@@ -221,20 +221,45 @@ void graph_release(void* graph, int device) {
             LOGe << "ROCm graph release failed:" << hipGetErrorString(status);
     });
 }
+hipStream_t resolve_stream(BackendStream stream) {
+    return stream.handle ? static_cast<hipStream_t>(stream.handle) : hipStreamPerThread;
+}
+bool query_result(hipError_t status, const char* operation) {
+    if (status == hipErrorNotReady) {
+        // Prior to ROCm 7.0, hipStreamQuery/hipEventQuery returning
+        // hipErrorNotReady could also leave hipErrorNotReady in the thread's
+        // last-error slot; clear only that benign status without hiding an
+        // unrelated sticky runtime error.
+        if (hipPeekAtLastError() == hipErrorNotReady) (void)hipGetLastError();
+        return false;
+    }
+    hip_check(status, operation);
+    return true;
+}
 void* create_stream(int device, bool nonblocking) {
     return on_device(device, [&]() -> void* { hipStream_t stream; hip_check(hipStreamCreateWithFlags(&stream, nonblocking ? hipStreamNonBlocking : hipStreamDefault), "hipStreamCreate"); return stream; });
 }
 void destroy_stream(BackendStream stream) { on_device_void(stream.device.index, [&] { hip_check(hipStreamDestroy((hipStream_t)stream.handle), "hipStreamDestroy"); }); }
-void synchronize_stream(BackendStream stream) { on_device_void(stream.device.index, [&] { hip_check(hipStreamSynchronize((hipStream_t)stream.handle), "hipStreamSynchronize"); }); }
+void synchronize_stream(BackendStream stream) { on_device_void(stream.device.index, [&] { hip_check(hipStreamSynchronize(resolve_stream(stream)), "hipStreamSynchronize"); }); }
+bool query_stream(BackendStream stream) {
+    return on_device(stream.device.index, [&] {
+        return query_result(hipStreamQuery(resolve_stream(stream)), "hipStreamQuery");
+    });
+}
 void* create_event(int device, bool timing) {
     return on_device(device, [&]() -> void* { hipEvent_t event; hip_check(hipEventCreateWithFlags(&event, timing ? hipEventDefault : hipEventDisableTiming), "hipEventCreate"); return event; });
 }
 void destroy_event(BackendEvent event) { on_device_void(event.device.index, [&] { hip_check(hipEventDestroy((hipEvent_t)event.handle), "hipEventDestroy"); }); }
-void record_event(BackendEvent event, BackendStream stream) { CHECK(event.device.index == stream.device.index); on_device_void(stream.device.index, [&] { hip_check(hipEventRecord((hipEvent_t)event.handle, (hipStream_t)stream.handle), "hipEventRecord"); }); }
+void record_event(BackendEvent event, BackendStream stream) { CHECK(event.device.index == stream.device.index); on_device_void(stream.device.index, [&] { hip_check(hipEventRecord((hipEvent_t)event.handle, resolve_stream(stream)), "hipEventRecord"); }); }
 void synchronize_event(BackendEvent event) { on_device_void(event.device.index, [&] { hip_check(hipEventSynchronize((hipEvent_t)event.handle), "hipEventSynchronize"); }); }
+bool query_event(BackendEvent event) {
+    return on_device(event.device.index, [&] {
+        return query_result(hipEventQuery(static_cast<hipEvent_t>(event.handle)), "hipEventQuery");
+    });
+}
 float elapsed_event(BackendEvent start, BackendEvent end) { return on_device(start.device.index, [&] { float ms = 0; hip_check(hipEventElapsedTime(&ms, (hipEvent_t)start.handle, (hipEvent_t)end.handle), "hipEventElapsedTime"); return ms; }); }
-void wait_event(BackendStream stream, BackendEvent event) { on_device_void(stream.device.index, [&] { hip_check(hipStreamWaitEvent((hipStream_t)stream.handle, (hipEvent_t)event.handle, 0), "hipStreamWaitEvent"); }); }
-void host_callback(BackendStream stream, void (*callback)(void*), void* context) { on_device_void(stream.device.index, [&] { hip_check(hipLaunchHostFunc((hipStream_t)stream.handle, callback, context), "hipLaunchHostFunc"); }); }
+void wait_event(BackendStream stream, BackendEvent event) { on_device_void(stream.device.index, [&] { hip_check(hipStreamWaitEvent(resolve_stream(stream), (hipEvent_t)event.handle, 0), "hipStreamWaitEvent"); }); }
+void host_callback(BackendStream stream, void (*callback)(void*), void* context) { on_device_void(stream.device.index, [&] { hip_check(hipLaunchHostFunc(resolve_stream(stream), callback, context), "hipLaunchHostFunc"); }); }
 vector<int> architectures() {
     vector<int> result;
     for (int device = 0; device < device_count(); ++device) {
@@ -251,7 +276,7 @@ hipMemcpyKind copy_kind(Device dst, Device src) {
     if (dst.backend == BackendId::Cpu) return hipMemcpyDeviceToHost;
     return hipMemcpyDeviceToDevice;
 }
-void copy_async(void* dst, Device target, const void* src, Device source, size_t size, BackendStream stream) { if (size) on_device_void(stream.device.index, [&] { hip_check(hipMemcpyAsync(dst, src, size, copy_kind(target, source), (hipStream_t)stream.handle), "hipMemcpyAsync"); }); }
+void copy_async(void* dst, Device target, const void* src, Device source, size_t size, BackendStream stream) { if (size) on_device_void(stream.device.index, [&] { hip_check(hipMemcpyAsync(dst, src, size, copy_kind(target, source), resolve_stream(stream)), "hipMemcpyAsync"); }); }
 void copy(void* dst, Device target, const void* src, Device source, size_t size, bool ordered) {
     if (!size) return;
     if (graph_capture_active() && target.backend == BackendId::Cpu && source.backend != BackendId::Cpu) {
@@ -338,8 +363,9 @@ BackendOps make_rocm_backend() {
     ops.copy = copy; ops.copy_async = copy_async; ops.synchronize = synchronize; ops.stream = accelerator_backend_stream; ops.enable_peer = enable_peer;
     ops.memory_allocate = allocate; ops.memory_free = release; ops.memory_info = memory_info; ops.check_error = check_error; ops.compute_stream = compute_stream;
     ops.graph_capture_begin = graph_capture_begin; ops.graph_capture_end = graph_capture_end; ops.graph_launch = graph_launch; ops.graph_release = graph_release;
-    ops.stream_create = create_stream; ops.stream_destroy = destroy_stream; ops.stream_synchronize = synchronize_stream; ops.event_create = create_event;
-    ops.event_destroy = destroy_event; ops.event_record = record_event; ops.event_synchronize = synchronize_event; ops.event_elapsed = elapsed_event;
+    ops.stream_create = create_stream; ops.stream_destroy = destroy_stream; ops.stream_synchronize = synchronize_stream; ops.stream_query = query_stream;
+    ops.event_create = create_event; ops.event_destroy = destroy_event; ops.event_record = record_event; ops.event_synchronize = synchronize_event;
+    ops.event_query = query_event; ops.event_elapsed = elapsed_event;
     ops.stream_wait_event = wait_event; ops.host_callback = host_callback; return ops;
 }
 } // namespace jittor
