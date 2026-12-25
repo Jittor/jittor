@@ -544,6 +544,221 @@ class TestSecondDevice(_DeviceCase):
         self.assertEqual(y1.device_id, 1)
 
 
+    @staticmethod
+    def _launch_delay_overwrite(var_x, val_f32, clocks, stream_handle=0):
+        jt.code(
+            (1,),
+            "int32",
+            [var_x],
+            cuda_header="""
+#include "runtime/cuda_streams.h"
+__global__ static void jt_peer_copy_delay_overwrite(
+        float* ptr, int n, float val, unsigned long long clocks) {
+    if (threadIdx.x == 0) {
+        unsigned long long start = clock64();
+        while (clock64() - start < clocks) {}
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < n; i += blockDim.x) ptr[i] = val;
+}
+""",
+            cuda_src="""
+    uint64_t raw_h = (uint64_t(uint32_t(data["s_hi"])) << 32) | uint64_t(uint32_t(data["s_lo"]));
+    cudaStream_t s = raw_h
+        ? reinterpret_cast<cudaStream_t>(raw_h)
+        : reinterpret_cast<cudaStream_t>(
+              backend_stream({BackendId::Cuda, current_device()}, BackendStreamKind::Compute).handle);
+    jt_peer_copy_delay_overwrite<<<1, 256, 0, s>>>(
+        const_cast<float*>(in0_p), (int)in0->num, float(data["val"]),
+        static_cast<unsigned long long>(data["clocks"]));
+""",
+            data={
+                "s_lo": float(int(stream_handle) & 0xFFFFFFFF),
+                "s_hi": float((int(stream_handle) >> 32) & 0xFFFFFFFF),
+                "val": float(val_f32),
+                "clocks": float(int(clocks)),
+            },
+        ).sync(device_sync=False)
+
+    @staticmethod
+    def _peer_copy_gpu0_to_gpu1(src_ptr_int, dst1, ordered):
+        # Directly exercise CUDA driver `copy(..., ordered)` across devices
+        # without reading `src.device_raw_ptr` (which calls device_sync).
+        jt.code(
+            (1,),
+            "int32",
+            [dst1],
+            cuda_header="""
+#include "runtime/backend.h"
+""",
+            cuda_src="""
+    void* src_ptr = reinterpret_cast<void*>(
+        (uint64_t(uint32_t(data["src_hi"])) << 32) | uint64_t(uint32_t(data["src_lo"])));
+    backend_copy(const_cast<float*>(in0_p), {BackendId::Cuda, 1},
+                 src_ptr, {BackendId::Cuda, 0}, in0->size, bool(data["ordered"] != 0.0));
+""",
+            data={
+                "src_lo": float(int(src_ptr_int) & 0xFFFFFFFF),
+                "src_hi": float((int(src_ptr_int) >> 32) & 0xFFFFFFFF),
+                "ordered": 1.0 if ordered else 0.0,
+            },
+        ).sync(device_sync=False)
+
+    def test_ordered_peer_copy_waits_for_prior_destination_compute(self):
+        """Ordered peer copy must wait on target compute before overwriting destination."""
+        src0 = jt.full((1024,), 7.0, "float32")
+        src0.sync(device_sync=True)
+        src0_ptr = int(src0.device_raw_ptr)
+
+        # Warm peer enablement, Copy stream creation, device_copy, and helpers
+        # outside the timed window.
+        warm_peer = src0.cuda(1)
+        warm_peer.sync(device_sync=True)
+        with jt.flag_scope(device_id=1):
+            warm1 = jt.zeros((1024,), "float32")
+            warm1.sync(device_sync=True)
+            self._launch_delay_overwrite(warm1, 3.0, 1000)
+            self._peer_copy_gpu0_to_gpu1(src0_ptr, warm1, ordered=True)
+            jt.sync_all(True)
+
+        # 1. Direct preallocated-destination ordered peer copy (allocator-independent):
+        #    GPU 1 has a pending delayed write 0->3 to dst1; ordered peer copy of 7
+        #    must execute strictly after the delayed write so dst1 ends at 7, not 3.
+        with self.subTest(mode="direct_preallocated"):
+            with jt.flag_scope(device_id=1):
+                dst1 = jt.zeros((1024,), "float32")
+                dst1.sync(device_sync=True)
+                self._launch_delay_overwrite(dst1, 3.0, 450000000)
+                self.assertFalse(jt.core._cuda_user_stream_query(1, 0))
+                self._peer_copy_gpu0_to_gpu1(src0_ptr, dst1, ordered=True)
+            jt.sync_all(True)
+            np.testing.assert_array_equal(dst1.numpy(), np.full(1024, 7.0, dtype="float32"))
+
+        # 2. SFRL fast-bin storage reuse via high-level `src0.cuda(1)`.
+        with self.subTest(mode="sfrl_reuse"):
+            with jt.flag_scope(device_id=1):
+                tmp1 = jt.zeros((1024,), "float32")
+                tmp1.sync(device_sync=True)
+                tmp1_ptr = int(tmp1.device_raw_ptr)
+                self._launch_delay_overwrite(tmp1, 3.0, 450000000)
+                self.assertFalse(jt.core._cuda_user_stream_query(1, 0))
+                del tmp1
+            y1 = src0.cuda(1)
+            y1.sync(device_sync=False)
+            if not jt.flags.use_cuda_managed_allocator:
+                self.assertEqual(int(y1.device_raw_ptr), tmp1_ptr)
+            jt.sync_all(True)
+            np.testing.assert_array_equal(y1.numpy(), np.full(1024, 7.0, dtype="float32"))
+
+    def test_unordered_peer_copy_waits_for_source_compute(self):
+        """Unordered cross-device copy must wait on source compute before reading."""
+        with jt.flag_scope(device_id=0):
+            warm0 = jt.zeros((1024,), "float32")
+            warm0.sync(device_sync=True)
+            self._launch_delay_overwrite(warm0, 9.0, 1000)
+            warm_ptr = int(warm0.device_raw_ptr)
+        with jt.flag_scope(device_id=1):
+            warm_dst1 = jt.zeros((1024,), "float32")
+            warm_dst1.sync(device_sync=True)
+            self._peer_copy_gpu0_to_gpu1(warm_ptr, warm_dst1, ordered=False)
+            jt.sync_all(True)
+
+        # Test both default PTDS and an active owned user stream on source GPU 0.
+        for use_user_stream in (False, True):
+            with self.subTest(use_user_stream=use_user_stream):
+                with jt.flag_scope(device_id=0):
+                    x0 = jt.full((1024,), 7.0, "float32")
+                    x0.sync(device_sync=True)
+                    # Pre-cache pointer BEFORE delayed launch so copying never
+                    # triggers an implicit device_sync via VarHolder::device_raw_ptr.
+                    src_ptr = int(x0.device_raw_ptr)
+                with jt.flag_scope(device_id=1):
+                    dst1 = jt.zeros((1024,), "float32")
+                    dst1.sync(device_sync=True)
+
+                previous = jt.core._cuda_user_stream_get_current(0)
+                s0 = jt.core._cuda_user_stream_create(0) if use_user_stream else 0
+                try:
+                    jt.core._cuda_user_stream_set_current(0, 0)
+                    with jt.flag_scope(device_id=0):
+                        self._launch_delay_overwrite(x0, 9.0, 450000000, stream_handle=s0)
+                        self.assertFalse(jt.core._cuda_user_stream_query(0, s0))
+                    jt.core._cuda_user_stream_set_current(0, s0)
+                    with jt.flag_scope(device_id=1):
+                        self._peer_copy_gpu0_to_gpu1(src_ptr, dst1, ordered=False)
+                finally:
+                    jt.core._cuda_user_stream_set_current(0, previous)
+                    if s0:
+                        try:
+                            jt.core._cuda_user_stream_synchronize(0, s0)
+                        finally:
+                            jt.core._cuda_user_stream_destroy(0, s0)
+                jt.sync_all(True)
+                self.assertEqual(_pointer_device(dst1.device_raw_ptr), 1)
+                np.testing.assert_array_equal(
+                    dst1.numpy(), np.full(1024, 9.0, dtype="float32"))
+
+    def test_unordered_peer_copy_rejects_stream_capture(self):
+        """Unordered cross-device copy must fail closed if source or destination is capturing."""
+        rt = ctypes.CDLL(None)
+        rt.cudaSetDevice.argtypes = [ctypes.c_int]
+        rt.cudaSetDevice.restype = ctypes.c_int
+        rt.cudaStreamBeginCapture.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        rt.cudaStreamBeginCapture.restype = ctypes.c_int
+        rt.cudaStreamEndCapture.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+        rt.cudaStreamEndCapture.restype = ctypes.c_int
+        rt.cudaGraphDestroy.argtypes = [ctypes.c_void_p]
+        rt.cudaGraphDestroy.restype = ctypes.c_int
+
+        with jt.flag_scope(device_id=0):
+            x0 = jt.full((256,), 5.0, "float32")
+            x0.sync(device_sync=True)
+            src_ptr = int(x0.device_raw_ptr)
+        with jt.flag_scope(device_id=1):
+            dst1 = jt.zeros((256,), "float32")
+            dst1.sync(device_sync=True)
+            # Warm the helper kernel before starting any capture.
+            self._peer_copy_gpu0_to_gpu1(src_ptr, dst1, ordered=False)
+            jt.sync_all(True)
+
+        for capture_dev in (0, 1):
+            with self.subTest(capture_device=capture_dev):
+                side = "source" if capture_dev == 0 else "destination"
+                previous = jt.core._cuda_user_stream_get_current(capture_dev)
+                s = jt.core._cuda_user_stream_create(capture_dev)
+                graph = ctypes.c_void_p()
+                capturing = False
+                try:
+                    self.assertEqual(rt.cudaSetDevice(capture_dev), 0)
+                    # cudaStreamCaptureModeRelaxed = 2
+                    self.assertEqual(rt.cudaStreamBeginCapture(ctypes.c_void_p(s), 2), 0)
+                    capturing = True
+                    jt.core._cuda_user_stream_set_current(capture_dev, s)
+                    with jt.flag_scope(device_id=1):
+                        with self.assertRaisesRegex(
+                            Exception,
+                            rf"Unordered cross-device CUDA copy.*{side}.*capturing",
+                        ):
+                            self._peer_copy_gpu0_to_gpu1(src_ptr, dst1, ordered=False)
+                    self.assertEqual(rt.cudaSetDevice(capture_dev), 0)
+                    end_rc = rt.cudaStreamEndCapture(ctypes.c_void_p(s), ctypes.byref(graph))
+                    capturing = False
+                    # Guard must reject cleanly without poisoning the capture.
+                    self.assertEqual(end_rc, 0)
+                    self.assertTrue(bool(graph.value))
+                finally:
+                    jt.core._cuda_user_stream_set_current(capture_dev, previous)
+                    try:
+                        if capturing:
+                            rt.cudaSetDevice(capture_dev)
+                            rt.cudaStreamEndCapture(ctypes.c_void_p(s), ctypes.byref(graph))
+                        if graph.value:
+                            rt.cudaGraphDestroy(graph)
+                    finally:
+                        jt.core._cuda_user_stream_destroy(capture_dev, s)
+                        jt.set_device(0)
+
+
 class TestFetchDeviceSync(_DeviceCase):
     min_devices = 2
 
