@@ -2092,6 +2092,7 @@ def install_methods(ctx):
     Var.t = g.t = _torch_t
     Var._base = property(_torch_view_base)
     g.unbind, Var.unbind = _unbind_bindings(g, Var)
+    ctx.state["default_tensor_unbind"] = Var.unbind
     register_api_bindings(g, "torch", ("unbind",), Fidelity.APPROXIMATE,
                           "Return indexed storage views with a removed axis.")
     register_api_bindings(Var, "torch.Tensor", ("unbind",), Fidelity.APPROXIMATE,
