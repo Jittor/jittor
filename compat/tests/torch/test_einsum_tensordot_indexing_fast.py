@@ -517,3 +517,109 @@ def test_einsum_interleaved_sublist_forwarding_torch_dispatch():
     # Out-of-range subscript 52 must raise RuntimeError rather than silently aliasing a valid letter
     with pytest.raises(RuntimeError):
         torch.einsum(sub_rect, [52, 0])
+
+
+
+def test_tensordot_sequence_dims_fast_path_and_edge_cases():
+    """Verify contiguous sequence dims (e.g. OpInfo dims=([1, 2], [0, 1])) take fast path and match references."""
+    from jittor.compat.torch.installers.numerical import linalg as _linalg
+
+    rng = np.random.default_rng(2026)
+    a_np = rng.standard_normal((4, 8, 6)).astype(np.float32)
+    b_np = rng.standard_normal((8, 6, 5)).astype(np.float32)
+    ref_lead = np.tensordot(a_np, b_np, axes=([1, 2], [0, 1]))
+
+    b_trail_np = rng.standard_normal((5, 8, 6)).astype(np.float32)
+    ref_trail = np.tensordot(a_np, b_trail_np, axes=([1, 2], [1, 2]))
+
+    # Reversed axis order on asymmetric shape must NOT take the ordered contiguous fast path
+    b_rev_np = rng.standard_normal((6, 8, 5)).astype(np.float32)
+    ref_rev = np.tensordot(a_np, b_rev_np, axes=([2, 1], [0, 1]))
+
+    for dev in _DEVICES:
+        for dt, atol in ((torch.float32, 1e-4), (torch.bfloat16, 1.5e-1), (torch.float16, 5e-2)):
+            a = torch.tensor(a_np, dtype=dt, device=dev)
+            b = torch.tensor(b_np, dtype=dt, device=dev)
+            bt = torch.tensor(b_trail_np, dtype=dt, device=dev)
+            br = torch.tensor(b_rev_np, dtype=dt, device=dev)
+
+            # Instrument fallback to prove ordered leading/trailing sequence dims bypass it
+            # while reversed asymmetric axes still reach it.
+            fb_calls = []
+            orig_fb = _linalg._TENSORDOT_FALLBACK[0]
+            real_fn = orig_fb if orig_fb is not None else jt.tensordot
+
+            def _spy_fb(*args, **kwargs):
+                fb_calls.append(kwargs.get("dims"))
+                return real_fn(*args, **kwargs)
+
+            _linalg._TENSORDOT_FALLBACK[0] = _spy_fb
+            try:
+                # Trailing-a / leading-b (positive and negative axes, list and tuple)
+                out1 = torch.tensordot(a, b, dims=([1, 2], [0, 1]))
+                out2 = torch.tensordot(a, b, dims=((-2, -1), (0, 1)))
+                out3 = torch.tensordot(a, b, dims=([1, 2], [-3, -2]))
+                out_int = torch.tensordot(a, b, dims=2)
+                # Multi-axis trailing-a / trailing-b
+                out_tr1 = torch.tensordot(a, bt, dims=([1, 2], [1, 2]))
+                out_tr2 = torch.tensordot(a, bt, dims=((-2, -1), (-2, -1)))
+                assert fb_calls == [], f"Ordered sequence dims unexpectedly hit fallback on {dev}/{dt}: {fb_calls}"
+
+                # Reversed axes on asymmetric shapes must reach fallback and match numpy
+                out_rev = torch.tensordot(a, br, dims=([2, 1], [0, 1]))
+                assert len(fb_calls) == 1, f"Reversed sequence dims should hit fallback on {dev}/{dt}"
+            finally:
+                _linalg._TENSORDOT_FALLBACK[0] = orig_fb
+
+            assert out1.dtype == dt and tuple(out1.shape) == (4, 5)
+            assert np.allclose(out1.float().cpu().numpy(), ref_lead, atol=atol, rtol=1e-2)
+            assert np.allclose(out2.float().cpu().numpy(), out1.float().cpu().numpy(), atol=0.0)
+            assert np.allclose(out3.float().cpu().numpy(), out1.float().cpu().numpy(), atol=0.0)
+            assert np.allclose(out_int.float().cpu().numpy(), out1.float().cpu().numpy(), atol=0.0)
+
+            assert out_tr1.dtype == dt and tuple(out_tr1.shape) == (4, 5)
+            assert np.allclose(out_tr1.float().cpu().numpy(), ref_trail, atol=atol, rtol=1e-2)
+            assert np.allclose(out_tr2.float().cpu().numpy(), out_tr1.float().cpu().numpy(), atol=0.0)
+
+            assert out_rev.dtype == dt and tuple(out_rev.shape) == (4, 5)
+            assert np.allclose(out_rev.float().cpu().numpy(), ref_rev, atol=atol, rtol=1e-2)
+
+        # Autograd on dims=([1, 2], [0, 1])
+        a_g = torch.tensor(a_np, dtype=torch.float32, device=dev, requires_grad=True)
+        b_g = torch.tensor(b_np, dtype=torch.float32, device=dev, requires_grad=True)
+        loss = torch.tensordot(a_g, b_g, dims=([1, 2], [0, 1])).sum()
+        loss.backward()
+        expected_da = np.broadcast_to(b_np.sum(axis=2)[None, :, :], a_np.shape)
+        expected_db = np.broadcast_to(a_np.sum(axis=0)[:, :, None], b_np.shape)
+        assert np.allclose(a_g.grad.cpu().numpy(), expected_da, atol=1e-4)
+        assert np.allclose(b_g.grad.cpu().numpy(), expected_db, atol=1e-4)
+
+        # Non-contiguous transposed inputs on dims=([1, 2], [0, 1])
+        a_nc = torch.tensor(np.swapaxes(a_np, 0, 1), dtype=torch.float32, device=dev).transpose(0, 1)
+        b_nc = torch.tensor(np.swapaxes(b_np, 1, 2), dtype=torch.float32, device=dev).transpose(1, 2)
+        out_nc = torch.tensordot(a_nc, b_nc, dims=([1, 2], [0, 1]))
+        assert np.allclose(out_nc.cpu().numpy(), ref_lead, atol=1e-4)
+
+        # 1D dot via sequence dims ([0], [0]) and int dims=1
+        v1 = torch.tensor(rng.standard_normal((16,)).astype(np.float32), device=dev)
+        v2 = torch.tensor(rng.standard_normal((16,)).astype(np.float32), device=dev)
+        ref_dot = float(np.dot(v1.cpu().numpy(), v2.cpu().numpy()))
+        assert np.allclose(float(torch.tensordot(v1, v2, dims=([0], [0])).cpu().item()), ref_dot, atol=1e-4)
+        assert np.allclose(float(torch.tensordot(v1, v2, dims=1).cpu().item()), ref_dot, atol=1e-4)
+
+        # int32 dtype preservation on sequence dims
+        ai = torch.tensor(rng.integers(-5, 6, size=(3, 4, 5), dtype=np.int32), dtype=torch.int32, device=dev)
+        bi = torch.tensor(rng.integers(-5, 6, size=(4, 5, 2), dtype=np.int32), dtype=torch.int32, device=dev)
+        out_i32 = torch.tensordot(ai, bi, dims=([1, 2], [0, 1]))
+        assert out_i32.dtype == torch.int32
+        assert np.array_equal(
+            out_i32.cpu().numpy(),
+            np.tensordot(ai.cpu().numpy(), bi.cpu().numpy(), axes=([1, 2], [0, 1])).astype(np.int32),
+        )
+
+    # Dedicated CPU float16 widening parity
+    a_cpu16 = torch.tensor(a_np, dtype=torch.float16, device="cpu")
+    b_cpu16 = torch.tensor(b_np, dtype=torch.float16, device="cpu")
+    out_cpu16 = torch.tensordot(a_cpu16, b_cpu16, dims=([1, 2], [0, 1]))
+    assert out_cpu16.dtype == torch.float16 and out_cpu16.device.type == "cpu"
+    assert np.allclose(out_cpu16.float().numpy(), ref_lead, atol=5e-2, rtol=1e-2)

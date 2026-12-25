@@ -762,18 +762,57 @@ def tensordot(a, b, dims=2, out=None):
             if dt in _LINALG_FAST_DTYPES:
                 sa, sb = a.shape, b.shape
                 na, nb = len(sa), len(sb)
-                if type(dims) is int and 0 < dims <= na and dims <= nb:
+                k_leading = 0
+                k_trailing = 0
+                if type(dims) is int:
+                    if 0 < dims <= na and dims <= nb:
+                        k_leading = dims
+                elif (isinstance(dims, (tuple, list)) and len(dims) == 2
+                        and isinstance(dims[0], (tuple, list)) and isinstance(dims[1], (tuple, list))):
+                    da_seq, db_seq = dims[0], dims[1]
+                    k = len(da_seq)
+                    if 0 < k <= na and k <= nb and len(db_seq) == k:
+                        is_trailing_a = True
+                        is_leading_b = True
+                        is_trailing_b = True
+                        for i in range(k):
+                            ax_a = da_seq[i]
+                            ax_b = db_seq[i]
+                            if type(ax_a) is not int or type(ax_b) is not int:
+                                is_trailing_a = False
+                                break
+                            if ax_a < 0:
+                                ax_a += na
+                            if ax_b < 0:
+                                ax_b += nb
+                            if ax_a != na - k + i:
+                                is_trailing_a = False
+                                break
+                            if ax_b != i:
+                                is_leading_b = False
+                            if ax_b != nb - k + i:
+                                is_trailing_b = False
+                        if is_trailing_a:
+                            if is_leading_b:
+                                k_leading = k
+                            elif is_trailing_b:
+                                k_trailing = k
+                if k_leading > 0:
                     match = True
                     k_sz = 1
-                    for i in range(dims):
-                        da = sa[na - dims + i]
+                    for i in range(k_leading):
+                        da = sa[na - k_leading + i]
                         if da != sb[i]:
                             match = False
                             break
                         k_sz *= da
                     if match and k_sz > 0:
-                        fa = tuple(sa[:na - dims])
-                        fb = tuple(sb[dims:])
+                        if na == 1 and nb == 1 and k_leading == 1 and _CUDA_EAGER_DOT is not None:
+                            r = _CUDA_EAGER_DOT(a, b)
+                            if r is not None:
+                                return r.cast(a.dtype) if dt == "int32" and r.dtype != a.dtype else r
+                        fa = tuple(sa[:na - k_leading])
+                        fb = tuple(sb[k_leading:])
                         m_sz = 1
                         for d in fa:
                             m_sz *= d
@@ -781,13 +820,13 @@ def tensordot(a, b, dims=2, out=None):
                         for d in fb:
                             n_sz *= d
                         if m_sz > 0 and n_sz > 0:
-                            if na == 2 and nb == 2 and dims == 1:
+                            if na == 2 and nb == 2 and k_leading == 1:
                                 if dt == "float16" and a.placement_backend == 0 and b.placement_backend == 0:
                                     return torch_matmul(a.float(), b.float()).cast(a.dtype)
                                 res = torch_matmul(a, b)
                                 return res.cast(a.dtype) if dt == "int32" and res.dtype != a.dtype else res
-                            a2 = a if (na == 2 and dims == 1) else a.reshape((m_sz, k_sz))
-                            b2 = b if (nb == 2 and dims == 1) else b.reshape((k_sz, n_sz))
+                            a2 = a if (na == 2 and k_leading == 1) else a.reshape((m_sz, k_sz))
+                            b2 = b if (nb == 2 and k_leading == 1) else b.reshape((k_sz, n_sz))
                             if dt == "float16" and a.placement_backend == 0 and b.placement_backend == 0:
                                 res = torch_matmul(a2.float(), b2.float()).cast(a.dtype)
                             else:
@@ -798,46 +837,39 @@ def tensordot(a, b, dims=2, out=None):
                             if not out_shape:
                                 return res.reshape(())
                             return res if tuple(res.shape) == out_shape else res.reshape(out_shape)
-                elif (isinstance(dims, (tuple, list)) and len(dims) == 2
-                        and isinstance(dims[0], (tuple, list)) and isinstance(dims[1], (tuple, list))
-                        and len(dims[0]) == 1 and len(dims[1]) == 1):
-                    ax_a = dims[0][0]
-                    ax_b = dims[1][0]
-                    if type(ax_a) is int and type(ax_b) is int:
-                        if ax_a < 0:
-                            ax_a += na
-                        if ax_b < 0:
-                            ax_b += nb
-                        if ax_a == na - 1 and ax_b == nb - 1 and na > 0 and nb > 0 and sa[-1] == sb[-1]:
-                            k_sz = sa[-1]
-                            if k_sz > 0:
-                                if na == 1 and nb == 1 and _CUDA_EAGER_DOT is not None:
-                                    r = _CUDA_EAGER_DOT(a, b)
-                                    if r is not None:
-                                        return r.cast(a.dtype) if dt == "int32" and r.dtype != a.dtype else r
-                                fa = tuple(sa[:-1])
-                                fb = tuple(sb[:-1])
-                                m_sz = 1
-                                for d in fa:
-                                    m_sz *= d
-                                n_sz = 1
-                                for d in fb:
-                                    n_sz *= d
-                                if m_sz > 0 and n_sz > 0:
-                                    a2 = a if na == 2 else a.reshape((m_sz, k_sz))
-                                    b2 = b if nb == 2 else b.reshape((n_sz, k_sz))
-                                    if dt == "float16" and a.placement_backend == 0 and b.placement_backend == 0:
-                                        res = _run_in_frontend_like(a2, jt.nn.matmul_transpose, a2.float(), b2.float()).cast(a.dtype)
-                                    elif dt in _LINALG_FLOAT_DTYPES and a.placement_backend == b.placement_backend:
-                                        res = _run_in_frontend_like(a2, jt.nn.matmul_transpose, a2, b2)
-                                    else:
-                                        res = torch_matmul(a2, b2.transpose(0, 1))
-                                    if dt == "int32" and res.dtype != a.dtype:
-                                        res = res.cast(a.dtype)
-                                    out_shape = fa + fb
-                                    if not out_shape:
-                                        return res.reshape(())
-                                    return res if tuple(res.shape) == out_shape else res.reshape(out_shape)
+                elif k_trailing > 0:
+                    match = True
+                    k_sz = 1
+                    for i in range(k_trailing):
+                        da = sa[na - k_trailing + i]
+                        if da != sb[nb - k_trailing + i]:
+                            match = False
+                            break
+                        k_sz *= da
+                    if match and k_sz > 0:
+                        fa = tuple(sa[:na - k_trailing])
+                        fb = tuple(sb[:nb - k_trailing])
+                        m_sz = 1
+                        for d in fa:
+                            m_sz *= d
+                        n_sz = 1
+                        for d in fb:
+                            n_sz *= d
+                        if m_sz > 0 and n_sz > 0:
+                            a2 = a if (na == 2 and k_trailing == 1) else a.reshape((m_sz, k_sz))
+                            b2 = b if (nb == 2 and k_trailing == 1) else b.reshape((n_sz, k_sz))
+                            if dt == "float16" and a.placement_backend == 0 and b.placement_backend == 0:
+                                res = _run_in_frontend_like(a2, jt.nn.matmul_transpose, a2.float(), b2.float()).cast(a.dtype)
+                            elif dt in _LINALG_FLOAT_DTYPES and a.placement_backend == b.placement_backend:
+                                res = _run_in_frontend_like(a2, jt.nn.matmul_transpose, a2, b2)
+                            else:
+                                res = torch_matmul(a2, b2.transpose(0, 1))
+                            if dt == "int32" and res.dtype != a.dtype:
+                                res = res.cast(a.dtype)
+                            out_shape = fa + fb
+                            if not out_shape:
+                                return res.reshape(())
+                            return res if tuple(res.shape) == out_shape else res.reshape(out_shape)
     if out is not None:
         _check_out_autograd("tensordot", out, a, b)
     fb = _TENSORDOT_FALLBACK[0]
