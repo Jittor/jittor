@@ -187,12 +187,10 @@ def _activate_once(
     For pure evaluation/metrics scripts, pass ``inference=True`` to enable
     Jittor no-grad mode for the process.
 
-    Dependency rule for Jittor-backed runs: do not install upstream PyTorch
-    environment files as-is. Install Jittor plus the project's non-torch Python
-    dependencies, install torch-dependent pure-Python packages with
-    ``pip install --no-deps`` when needed, and keep local C++/CUDA extension
-    source trees in the project so this bootstrap can build them through the
-    shim. Prebuilt wheels compiled against PyTorch/libtorch ABI are not
+    Resolve the project's dependencies normally. Activate before any
+    Torch imports, including imports by third-party packages. Keep native
+    extension sources available for rebuilding through the shim.
+    Prebuilt wheels compiled against PyTorch/libtorch ABI are not
     compatible with the Jittor backend unless a matching shim implementation
     exists.
     """

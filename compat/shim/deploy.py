@@ -17,11 +17,15 @@ It copies:
 
 Idempotent and safe to re-run after editing the packaged resources.
 """
+import contextlib
+import csv
 import hashlib
+import json
 import os
 import sys
 import shutil
 import sysconfig
+import tempfile
 
 try:
     from .preflight import resources_root
@@ -332,35 +336,375 @@ def _reported_path(requested_target, normalised_target, path):
     return os.path.join(os.fspath(requested_target), relative)
 
 
-def _remove_stale_xla(target, resource_root):
-    """Retire a previous opt-in deployment, leaving foreign packages intact."""
-    package = os.path.join(target, "torch_xla")
-    if not os.path.isdir(package) or os.path.islink(package):
-        return
-    source = os.path.join(resource_root or resources_root(), "stubs", "torch_xla")
-    # Leaving even an empty directory makes find_spec see a namespace package.
-    # Only remove a tree matching our shipped stub, including after import.
-    if (not os.path.isfile(os.path.join(package, "__init__.py"))
-            or not os.path.isfile(os.path.join(source, "__init__.py"))
-            or os.path.samefile(source, package)):
-        return
-    for root, dirs, files in os.walk(package):
-        relative = os.path.relpath(root, package)
-        for name in dirs + files:
-            if os.path.islink(os.path.join(root, name)):
-                return
-        for name in dirs:
-            if name != "__pycache__" and not os.path.isdir(os.path.join(source, relative, name)):
-                return
-        for name in files:
-            if os.path.basename(root) == "__pycache__" and name.endswith(".pyc"):
+MANIFEST_NAME = ".jittor_torch_shim_manifest.json"
+PENDING_MANIFEST_NAME = ".jittor_torch_shim_pending.json"
+
+
+def _manifest_path(target):
+    return _destination(target, MANIFEST_NAME)
+
+
+def _pending_manifest_path(target):
+    return _destination(target, PENDING_MANIFEST_NAME)
+
+
+def _norm_rel(path):
+    return os.path.normcase(os.path.normpath(path))
+
+
+def _record_owned_paths(target):
+    """Return normalized relpath -> dist-info name for wheel-installed files."""
+    owners = {}
+    if not os.path.isdir(target):
+        return owners
+    for name in sorted(os.listdir(target)):
+        if not name.lower().endswith(".dist-info"):
+            continue
+        dist_dir = os.path.join(target, name)
+        if os.path.islink(dist_dir) or not os.path.isdir(dist_dir):
+            continue
+        record = os.path.join(dist_dir, "RECORD")
+        if os.path.islink(record) or not os.path.isfile(record):
+            continue
+        with open(record, encoding="utf-8", newline="") as stream:
+            for row in csv.reader(stream):
+                if row and row[0]:
+                    owners.setdefault(_norm_rel(row[0]), name)
+    return owners
+
+
+def _safe_manifest_destination(target, rel):
+    parts = [part for part in rel.replace("\\", "/").split("/") if part]
+    if not parts or rel.startswith("/") or os.path.splitdrive(rel)[0]:
+        raise RuntimeError("corrupted torch-shim ownership manifest entry: " + repr(rel))
+    return _destination(target, *parts)
+
+
+def _load_manifest_file(target, path, label):
+    """Load and validate a manifest/journal file; return None if absent."""
+    if not os.path.lexists(path):
+        return None
+    _ensure_safe_parent(target, path)
+    if os.stat(path).st_nlink > 1:
+        raise RuntimeError(f"unsafe {label}: " + path)
+    try:
+        with open(path, encoding="utf-8") as stream:
+            payload = json.load(stream)
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f"corrupted {label}: " + path) from exc
+    if not isinstance(payload, dict) or payload.get("version") != 1:
+        raise RuntimeError(f"corrupted {label}: " + path)
+    files = payload.get("files")
+    if not isinstance(files, dict) or not all(
+        isinstance(k, str) and isinstance(v, str) for k, v in files.items()
+    ):
+        raise RuntimeError(f"corrupted {label}: " + path)
+    entries = {}
+    for rel, digest in files.items():
+        _safe_manifest_destination(target, rel)
+        entries[_norm_rel(rel)] = (rel, digest)
+    return entries
+
+
+def _load_manifest(target):
+    """Return normalized relpath -> (relpath, sha256) or None if no manifest exists."""
+    return _load_manifest_file(
+        target, _manifest_path(target), "torch-shim ownership manifest"
+    )
+
+
+def _load_pending_journal(target):
+    """Return ``(files_map, retire_rels)`` from pending journal, or ``(None, [])``."""
+    path = _pending_manifest_path(target)
+    entries = _load_manifest_file(target, path, "torch-shim pending journal")
+    if entries is None:
+        return None, []
+    with open(path, encoding="utf-8") as stream:
+        payload = json.load(stream)
+    retire = payload.get("retire", [])
+    if not isinstance(retire, list) or not all(isinstance(r, str) for r in retire):
+        raise RuntimeError("corrupted torch-shim pending journal: " + path)
+    for rel in retire:
+        _safe_manifest_destination(target, rel)
+    return entries, list(retire)
+
+
+def _write_json_atomic(target, dest_path, payload_obj, prefix):
+    payload = json.dumps(payload_obj, indent=2, sort_keys=True) + "\n"
+    fd, tmp_path = tempfile.mkstemp(prefix=prefix, dir=target)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(payload)
+        os.replace(tmp_path, dest_path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_path)
+        raise
+
+
+def _write_manifest(target, plan):
+    """Atomically record the exact relative paths and SHA-256 digests deployed."""
+    files = {}
+    for _src, dst in plan:
+        rel = os.path.relpath(dst, target).replace(os.sep, "/")
+        files[rel] = _sha256(dst)
+    _write_json_atomic(
+        target,
+        _manifest_path(target),
+        {"version": 1, "files": files},
+        ".jittor-shim-manifest-",
+    )
+
+
+def _write_pending_journal(target, files_map, retire_rels=()):
+    """Durably record staged payloads and verified retirement paths before publication."""
+    payload = {"version": 1, "files": files_map}
+    if retire_rels:
+        payload["retire"] = sorted(set(retire_rels))
+    _write_json_atomic(
+        target, _pending_manifest_path(target), payload, ".jittor-shim-pending-"
+    )
+
+
+def _legacy_owned_paths(target, resource_root, record_owners):
+    """Validate a complete pre-manifest default shim installation for migration.
+
+    Every file of the shipped default (non-XLA) plan must already exist as a
+    regular single-link non-RECORD file byte-identical to our shipped sources,
+    and none of its ``.dist-info`` directories may contain a wheel ``RECORD``.
+    Partial matches or unmanaged files (including external ``torch_xla``) are
+    never adopted.
+    """
+    default_plan = _plan(target, resource_root=resource_root, include_xla=False)
+    if not default_plan:
+        return {}
+    migrated = {}
+    for src, dst in default_plan:
+        if not os.path.lexists(dst) or _unsafe_path(target, dst) is not None:
+            return {}
+        if os.stat(dst).st_nlink > 1:
+            return {}
+        rel = os.path.relpath(dst, target).replace(os.sep, "/")
+        norm = _norm_rel(rel)
+        if norm in record_owners:
+            return {}
+        parent_name = os.path.basename(os.path.dirname(dst)).lower()
+        if parent_name.endswith(".dist-info") and os.path.lexists(
+            os.path.join(os.path.dirname(dst), "RECORD")
+        ):
+            return {}
+        digest = _sha256(dst)
+        if digest != _sha256(src):
+            return {}
+        migrated[norm] = (rel, digest)
+    return migrated
+
+
+def _check_ownership(target, plan, resource_root=None):
+    """Validate copy and retirement ownership before modifying the target."""
+    if not os.path.isdir(target):
+        return {}, [], [], {}
+    manifest_path = _manifest_path(target)
+    if os.path.lexists(manifest_path):
+        _ensure_safe_parent(target, manifest_path)
+    pending_path = _pending_manifest_path(target)
+    if os.path.lexists(pending_path):
+        _ensure_safe_parent(target, pending_path)
+
+    record_owners = _record_owned_paths(target)
+    plan_norms = set()
+    for _src, dst in plan:
+        rel = os.path.relpath(dst, target)
+        norm = _norm_rel(rel)
+        plan_norms.add(norm)
+        if norm in record_owners:
+            raise RuntimeError(
+                "refusing to overwrite {} owned by {}. Use a separate shim target."
+                .format(rel.replace(os.sep, "/"), record_owners[norm])
+            )
+
+    manifest_owned = _load_manifest(target)
+    pending_owned, pending_retire = _load_pending_journal(target)
+    if manifest_owned is None:
+        any_existing = any(os.path.lexists(dst) for _src, dst in plan)
+        owned = (
+            _legacy_owned_paths(target, resource_root, record_owners)
+            if any_existing and pending_owned is None
+            else {}
+        )
+    else:
+        owned = manifest_owned
+
+    # Require manifest ownership (or complete validated legacy migration, or an
+    # exact digest-verified entry from an interrupted-deployment pending
+    # journal) for every existing destination; never silently adopt unmanaged
+    # files even if their contents happen to match shipped resources.
+    for _src, dst in plan:
+        if not os.path.lexists(dst):
+            continue
+        if os.stat(dst).st_nlink > 1:
+            raise RuntimeError("refusing to replace an unmanaged file: " + dst)
+        norm = _norm_rel(os.path.relpath(dst, target))
+        if norm in owned:
+            continue
+        if pending_owned is not None and norm in pending_owned:
+            if _sha256(dst) == pending_owned[norm][1]:
                 continue
-            original = os.path.join(source, relative, name)
-            deployed = os.path.join(root, name)
-            if (not os.path.isfile(original) or not os.path.isfile(deployed)
-                    or _sha256(original) != _sha256(deployed)):
-                return
-    shutil.rmtree(package)
+        raise RuntimeError("refusing to replace an unmanaged file: " + dst)
+
+    # Combine previously committed manifest entries and interrupted-journal
+    # entries when determining obsolete files to retire, verifying each file's
+    # current SHA-256 against the recorded digest before scheduling deletion so
+    # user-modified or externally replaced files are never silently removed.
+    retirement_candidates = {}
+    if manifest_owned is not None:
+        retirement_candidates.update(manifest_owned)
+    if pending_owned is not None:
+        for norm, entry in pending_owned.items():
+            retirement_candidates.setdefault(norm, entry)
+
+    obsolete_entries = []
+    prune_only_entries = []
+    seen_prune_norms = set()
+    for norm in sorted(set(retirement_candidates) - plan_norms):
+        rel, recorded_digest = retirement_candidates[norm]
+        obs_path = _safe_manifest_destination(target, rel)
+        if norm in record_owners:
+            raise RuntimeError(
+                "refusing to remove {} owned by {}. Use a separate shim target."
+                .format(rel, record_owners[norm])
+            )
+        if os.path.lexists(obs_path):
+            _ensure_safe_parent(target, obs_path)
+            if os.stat(obs_path).st_nlink > 1:
+                raise RuntimeError("refusing to remove an unmanaged file: " + obs_path)
+            if _sha256(obs_path) != recorded_digest:
+                raise RuntimeError(
+                    "refusing to remove modified file: " + obs_path
+                )
+            obsolete_entries.append((norm, rel, obs_path))
+        else:
+            # File was already moved away in an interrupted retirement; retain
+            # its verified path so empty obsolete directories are still pruned.
+            prune_only_entries.append((norm, rel, obs_path))
+            seen_prune_norms.add(norm)
+
+    # Also carry forward any already-retired paths recorded in an incomplete
+    # pending journal (e.g. crash after manifest commit, before dir pruning).
+    for rel in pending_retire:
+        norm = _norm_rel(rel)
+        if norm in plan_norms or norm in seen_prune_norms or norm in record_owners:
+            continue
+        obs_path = _safe_manifest_destination(target, rel)
+        if not os.path.lexists(obs_path):
+            prune_only_entries.append((norm, rel, obs_path))
+            seen_prune_norms.add(norm)
+
+    return owned, obsolete_entries, prune_only_entries, record_owners
+
+
+def _prune_retired_pycache(directory, target, record_owners):
+    """Remove safe ``__pycache__/*.pyc`` left solely by retired shim modules."""
+    if os.path.islink(directory) or not os.path.isdir(directory):
+        return
+    entries = os.listdir(directory)
+    if entries != ["__pycache__"]:
+        return
+    pycache = os.path.join(directory, "__pycache__")
+    if os.path.islink(pycache) or not os.path.isdir(pycache):
+        return
+    pyc_paths = []
+    for name in os.listdir(pycache):
+        candidate = os.path.join(pycache, name)
+        if (
+            not name.endswith(".pyc")
+            or os.path.islink(candidate)
+            or not os.path.isfile(candidate)
+            or os.stat(candidate).st_nlink > 1
+        ):
+            return
+        rel = os.path.relpath(candidate, target)
+        if _norm_rel(rel) in record_owners:
+            return
+        pyc_paths.append(candidate)
+    for candidate in pyc_paths:
+        os.unlink(candidate)
+    with contextlib.suppress(OSError):
+        os.rmdir(pycache)
+
+
+def _prune_empty_ancestors(target, paths, record_owners, prune_pycache=False):
+    """Prune empty parent directories under ``target`` (never ``target`` itself)."""
+    norm_target = os.path.normcase(os.path.normpath(target))
+    parent_dirs = set()
+    for path in paths:
+        current = os.path.dirname(path)
+        while current and os.path.normcase(os.path.normpath(current)) != norm_target:
+            parent_dirs.add(current)
+            next_parent = os.path.dirname(current)
+            if next_parent == current:
+                break
+            current = next_parent
+    for directory in sorted(parent_dirs, key=lambda p: len(p), reverse=True):
+        if not os.path.isdir(directory) or os.path.islink(directory):
+            continue
+        if prune_pycache:
+            _prune_retired_pycache(directory, target, record_owners)
+        with contextlib.suppress(OSError):
+            os.rmdir(directory)
+
+
+def _retire_obsolete_files(target, obsolete_entries, backup_dir, retired):
+    """Stage obsolete files out of ``target`` into ``backup_dir``, logging each move immediately."""
+    for idx, (_norm, _rel, obs_path) in enumerate(obsolete_entries):
+        if not os.path.lexists(obs_path):
+            continue
+        saved = os.path.join(backup_dir, f"retire_{idx}")
+        os.replace(obs_path, saved)
+        retired.append((obs_path, saved))
+
+
+def _preserve_unrecovered_backups(unrecovered, target):
+    """Move unrecovered transaction backups outside automatic temp cleanup."""
+    candidates = [target]
+    parent = os.path.dirname(target)
+    if parent:
+        candidates.append(parent)
+    candidates.append(tempfile.gettempdir())
+
+    recovery_root = None
+    last_exc = None
+    for candidate in candidates:
+        if not candidate or not os.path.isdir(candidate):
+            continue
+        try:
+            recovery_root = tempfile.mkdtemp(prefix=".jittor-shim-recovery-", dir=candidate)
+            break
+        except OSError as exc:
+            last_exc = exc
+    if recovery_root is None:
+        raise last_exc or OSError("Unable to create shim rollback recovery directory")
+
+    preserved = []
+    manifest_map = {}
+    for idx, (dest, saved) in enumerate(unrecovered):
+        if saved is None or not os.path.lexists(saved):
+            continue
+        rel = os.path.relpath(dest, target).replace(os.sep, "/")
+        backup_name = f"{idx}_{os.path.basename(dest)}"
+        backup_dst = os.path.join(recovery_root, backup_name)
+        try:
+            os.replace(saved, backup_dst)
+        except OSError:
+            shutil.copy2(saved, backup_dst)
+        preserved.append((rel, backup_dst))
+        manifest_map[backup_name] = rel
+    with open(
+        os.path.join(recovery_root, "recovery_manifest.json"), "w", encoding="utf-8"
+    ) as stream:
+        json.dump({"version": 1, "backups": manifest_map}, stream, indent=2, sort_keys=True)
+        stream.write("\n")
+    return recovery_root, preserved
 
 
 def deploy(target=None, resource_root=None, include_xla=False):
@@ -375,15 +719,143 @@ def deploy(target=None, resource_root=None, include_xla=False):
     for src, dst in plan:
         _ensure_safe_parent(normalised_target, dst)
         _ensure_distinct_files(src, dst)
+    _owned, obsolete_entries, prune_only_entries, record_owners = _check_ownership(
+        normalised_target, plan, resource_root=resource_root
+    )
     os.makedirs(normalised_target, exist_ok=True)
-    for src, dst in plan:
-        os.makedirs(os.path.dirname(dst), exist_ok=True)
-        shutil.copyfile(src, dst)
-        done.append(_reported_path(requested_target, normalised_target, dst))
-    if not include_xla:
-        _remove_stale_xla(normalised_target, resource_root)
-    return requested_target, done
 
+    pending_path = _pending_manifest_path(normalised_target)
+    with tempfile.TemporaryDirectory(
+        prefix=".jittor-shim-tx-", dir=normalised_target
+    ) as tx_dir:
+        stage_dir = os.path.join(tx_dir, "stage")
+        backup_dir = os.path.join(tx_dir, "backup")
+        os.mkdir(stage_dir)
+        os.mkdir(backup_dir)
+
+        # Preserve any incoming pending journal so a failed recovery attempt
+        # restores it intact instead of stranding the next retry.
+        prev_pending_backup = None
+        if os.path.lexists(pending_path):
+            prev_pending_backup = os.path.join(backup_dir, "pending_prev.json")
+            shutil.copy2(pending_path, prev_pending_backup)
+
+        # 1. Stage every payload privately before modifying any live destination.
+        staged_plan = []
+        pending_files = {}
+        for idx, (src, dst) in enumerate(plan):
+            staged = os.path.join(stage_dir, f"payload_{idx}")
+            shutil.copyfile(src, staged)
+            rel = os.path.relpath(dst, normalised_target).replace(os.sep, "/")
+            pending_files[rel] = _sha256(staged)
+            staged_plan.append((staged, dst))
+
+        # 2. Persist a durable pending-operation journal (including verified
+        #    retirement paths) so crashes at any boundary — before or after
+        #    manifest commit — remain cleanly recoverable on redeploy.
+        retire_rels = [rel for _n, rel, _p in obsolete_entries] + [
+            rel for _n, rel, _p in prune_only_entries
+        ]
+        _write_pending_journal(normalised_target, pending_files, retire_rels=retire_rels)
+
+        applied = []
+        retired = []
+        created_dir_anchors = []
+        try:
+            for idx, (staged, dst) in enumerate(staged_plan):
+                parent_dir = os.path.dirname(dst)
+                if not os.path.exists(parent_dir):
+                    created_dir_anchors.append(dst)
+                os.makedirs(parent_dir, exist_ok=True)
+                saved = None
+                if os.path.lexists(dst):
+                    saved = os.path.join(backup_dir, f"write_{idx}")
+                    try:
+                        os.link(dst, saved)
+                    except OSError:
+                        shutil.copy2(dst, saved)
+                os.replace(staged, dst)
+                applied.append((dst, saved))
+                done.append(_reported_path(requested_target, normalised_target, dst))
+
+            _retire_obsolete_files(
+                normalised_target, obsolete_entries, backup_dir, retired
+            )
+            _write_manifest(normalised_target, plan)
+        except BaseException as publish_exc:
+            rollback_errors = []
+            unrecovered = []
+            for obs_path, saved in reversed(retired):
+                try:
+                    os.makedirs(os.path.dirname(obs_path), exist_ok=True)
+                    os.replace(saved, obs_path)
+                except OSError as restore_exc:
+                    rollback_errors.append((obs_path, restore_exc))
+                    if os.path.lexists(saved):
+                        unrecovered.append((obs_path, saved))
+            created_paths = []
+            for dst, saved in reversed(applied):
+                try:
+                    if saved is not None:
+                        os.replace(saved, dst)
+                    elif os.path.lexists(dst):
+                        os.unlink(dst)
+                        created_paths.append(dst)
+                except OSError as restore_exc:
+                    rollback_errors.append((dst, restore_exc))
+                    if saved is not None and os.path.lexists(saved):
+                        unrecovered.append((dst, saved))
+            prune_targets = created_paths + created_dir_anchors
+            if prune_targets:
+                _prune_empty_ancestors(
+                    normalised_target, prune_targets, record_owners, prune_pycache=False
+                )
+            if not rollback_errors:
+                if prev_pending_backup is not None:
+                    try:
+                        os.replace(prev_pending_backup, pending_path)
+                    except OSError as restore_exc:
+                        rollback_errors.append((pending_path, restore_exc))
+                        if os.path.lexists(prev_pending_backup):
+                            unrecovered.append((pending_path, prev_pending_backup))
+                else:
+                    with contextlib.suppress(OSError):
+                        if os.path.lexists(pending_path):
+                            os.unlink(pending_path)
+            if rollback_errors:
+                recovery_note = ""
+                if unrecovered:
+                    try:
+                        recovery_root, preserved = _preserve_unrecovered_backups(
+                            unrecovered, normalised_target
+                        )
+                        mapping = "; ".join(f"{rel} -> {dst}" for rel, dst in preserved)
+                        recovery_note = f"; preserved backups in {recovery_root} ({mapping})"
+                    except OSError as preserve_exc:
+                        recovery_note = f"; failed to preserve backups: {preserve_exc}"
+                details = "; ".join(f"{path}: {err}" for path, err in rollback_errors)
+                raise RuntimeError(
+                    f"torch-shim deployment failed ({publish_exc}) and rollback failed for "
+                    f"{len(rollback_errors)} path(s): {details}{recovery_note}"
+                ) from publish_exc
+            raise
+
+        # 3. Manifest is committed; finalize obsolete directory cleanup BEFORE
+        #    clearing the pending journal so late interruptions still prune them.
+        cleanup_paths = [obs_path for obs_path, _saved in retired] + [
+            obs_path for _n, _rel, obs_path in prune_only_entries
+        ]
+        if cleanup_paths:
+            _prune_empty_ancestors(
+                normalised_target,
+                cleanup_paths,
+                record_owners,
+                prune_pycache=True,
+            )
+        with contextlib.suppress(OSError):
+            if os.path.lexists(pending_path):
+                os.unlink(pending_path)
+    return requested_target, done
 
 def check(target=None, resource_root=None, include_xla=None):
     """Return the historical ``(target, problem_paths)`` result shape."""
