@@ -510,7 +510,10 @@ void launch_packed_contiguous(Var* x, Var* y) {
     const index_t batches = copy.shape[0], middle = copy.shape[1], inner = copy.shape[2];
     const index_t columns = copy.shape[3];
     const index_t row_length = columns * COPY_WIDTH;
+    // With at most one warp of work per group, pack multiple groups
+    // into a block using the general contiguous kernel below.
     if (aligned && columns >= 4 && columns <= 32 && !(columns & (columns - 1))
+            && inner * columns > 32
             && batches <= 65535 && middle <= 65535
             && copy.stride[1] == row_length
             && copy.stride[2] == middle * row_length
