@@ -280,8 +280,161 @@ static void dispatch_row_reduce(const void* x, void* out, int64_t rows, int64_t 
 }
 
 // ---- Prod / ArgReduce / Scan / CumMinMax (16f & Int) ----
+
+template <int IS_MIN>
+__device__ __forceinline__ void cumminmax_combine_i32(
+    float av, int32_t ai, float bv, int32_t bi, float& ov, int32_t& oi
+) {
+    if (isnan(av)) { ov = av; oi = ai; return; }
+    bool b_wins = isnan(bv) || (IS_MIN ? (bv < av) : (bv > av));
+    if (b_wins) { ov = bv; oi = bi; } else { ov = av; oi = ai; }
+}
+
+__device__ __forceinline__ float prod_mul_risk_16f(float a, float b, uint32_t& risk) {
+    float r = a * b;
+    uint32_t e = __float_as_uint(r) & 0x7f800000u;
+    risk |= static_cast<uint32_t>((e == 0u) || (e == 0x7f800000u));
+    return r;
+}
+
+template <int DTYPE, int STRIDE>
+__device__ __forceinline__ float row_prod_16f(
+    const void* __restrict__ xp, int64_t base, int64_t width, int idx, uint32_t& risk
+) {
+    constexpr bool IS_BF16 = (DTYPE == 2);
+    const uint16_t* p = static_cast<const uint16_t*>(xp) + base;
+    float acc = 1.0f;
+    if (width >= 16 && (reinterpret_cast<uintptr_t>(p) & 1u) == 0u) {
+        int64_t mis = static_cast<int64_t>((reinterpret_cast<uintptr_t>(p) >> 1) & 7u);
+        int64_t lead = mis ? (8 - mis) : 0;
+        int64_t n8 = (width - lead) >> 3;
+        int64_t tail = lead + (n8 << 3);
+        if (idx < lead) acc = prod_mul_risk_16f(acc, load_elem_f32<DTYPE>(p, idx), risk);
+        const uint4* p8 = reinterpret_cast<const uint4*>(p + lead);
+        for (int64_t c = idx; c < n8; c += STRIDE) {
+            uint4 v = p8[c];
+            float a0, b0, a1, b1, a2, b2, a3, b3;
+            unpack_pair_16f<IS_BF16>(v.x, a0, b0);
+            unpack_pair_16f<IS_BF16>(v.y, a1, b1);
+            unpack_pair_16f<IS_BF16>(v.z, a2, b2);
+            unpack_pair_16f<IS_BF16>(v.w, a3, b3);
+            float p0 = prod_mul_risk_16f(a0, b0, risk);
+            float p1 = prod_mul_risk_16f(a1, b1, risk);
+            float p2 = prod_mul_risk_16f(a2, b2, risk);
+            float p3 = prod_mul_risk_16f(a3, b3, risk);
+            float q0 = prod_mul_risk_16f(p0, p1, risk);
+            float q1 = prod_mul_risk_16f(p2, p3, risk);
+            float q = prod_mul_risk_16f(q0, q1, risk);
+            acc = prod_mul_risk_16f(acc, q, risk);
+        }
+        if (tail + idx < width) acc = prod_mul_risk_16f(acc, load_elem_f32<DTYPE>(p, tail + idx), risk);
+    } else {
+        for (int64_t c = idx; c < width; c += STRIDE) {
+            acc = prod_mul_risk_16f(acc, load_elem_f32<DTYPE>(p, c), risk);
+        }
+    }
+    return acc;
+}
+
+struct ProdScaled16f {
+    float mant;
+    int64_t exp2;
+    uint32_t flags;  // bit0=nan, bit1=inf, bit2=zero, bit3=neg
+};
+
+__device__ __forceinline__ void prod_scaled_accum_16f(ProdScaled16f& p, float v) {
+    if (isnan(v)) {
+        p.flags |= 1u;
+    } else if (isinf(v)) {
+        p.flags |= 2u;
+        if (signbit(v)) p.flags ^= 8u;
+    } else if (v == 0.0f) {
+        p.flags |= 4u;
+        if (signbit(v)) p.flags ^= 8u;
+    } else {
+        if (signbit(v)) p.flags ^= 8u;
+        int e = 0;
+        float m = frexpf(fabsf(v), &e);
+        p.mant *= m;
+        p.exp2 += static_cast<int64_t>(e);
+        if (p.mant < 0.5f) { p.mant *= 2.0f; p.exp2 -= 1; }
+    }
+}
+
+__device__ __forceinline__ void prod_scaled_merge_16f(
+    ProdScaled16f& a, float bm, int64_t be, uint32_t bf
+) {
+    a.flags = (a.flags & 7u) | (bf & 7u) | ((a.flags ^ bf) & 8u);
+    a.mant *= bm;
+    a.exp2 += be;
+    if (a.mant < 0.5f) { a.mant *= 2.0f; a.exp2 -= 1; }
+}
+
+__device__ __forceinline__ float prod_scaled_finalize_16f(const ProdScaled16f& p) {
+    if ((p.flags & 1u) || ((p.flags & 2u) && (p.flags & 4u))) return NAN;
+    if (p.flags & 2u) return (p.flags & 8u) ? -INFINITY : INFINITY;
+    if (p.flags & 4u) return (p.flags & 8u) ? -0.0f : 0.0f;
+    if (p.exp2 > 1024) return (p.flags & 8u) ? -INFINITY : INFINITY;
+    if (p.exp2 < -1024) return (p.flags & 8u) ? -0.0f : 0.0f;
+    float r = ldexpf(p.mant, static_cast<int>(p.exp2));
+    return (p.flags & 8u) ? -r : r;
+}
+
 template <int DTYPE>
-__global__ void k_prod_warp_t(
+__device__ __noinline__ float prod_scaled_warp_16f(
+    const void* __restrict__ xp, int64_t base, int64_t width, int lane
+) {
+    ProdScaled16f p{1.0f, 0, 0u};
+    for (int64_t c = lane; c < width; c += 32) {
+        prod_scaled_accum_16f(p, load_elem_f32<DTYPE>(xp, base + c));
+    }
+    #pragma unroll
+    for (int d = 16; d > 0; d >>= 1) {
+        float bm = __shfl_down_sync(0xffffffffu, p.mant, d);
+        int64_t be = __shfl_down_sync(0xffffffffu, p.exp2, d);
+        uint32_t bf = __shfl_down_sync(0xffffffffu, p.flags, d);
+        prod_scaled_merge_16f(p, bm, be, bf);
+    }
+    return prod_scaled_finalize_16f(p);
+}
+
+template <int DTYPE>
+__device__ __noinline__ float prod_scaled_block_16f(
+    const void* __restrict__ xp, int64_t base, int64_t width, int tid, int lane, int wid
+) {
+    __shared__ float sm[8];
+    __shared__ int64_t se[8];
+    __shared__ uint32_t sf[8];
+    ProdScaled16f p{1.0f, 0, 0u};
+    for (int64_t c = tid; c < width; c += 256) {
+        prod_scaled_accum_16f(p, load_elem_f32<DTYPE>(xp, base + c));
+    }
+    #pragma unroll
+    for (int d = 16; d > 0; d >>= 1) {
+        float bm = __shfl_down_sync(0xffffffffu, p.mant, d);
+        int64_t be = __shfl_down_sync(0xffffffffu, p.exp2, d);
+        uint32_t bf = __shfl_down_sync(0xffffffffu, p.flags, d);
+        prod_scaled_merge_16f(p, bm, be, bf);
+    }
+    if (lane == 0) { sm[wid] = p.mant; se[wid] = p.exp2; sf[wid] = p.flags; }
+    __syncthreads();
+    float out_v = 1.0f;
+    if (wid == 0) {
+        p = (lane < 8) ? ProdScaled16f{sm[lane], se[lane], sf[lane]} : ProdScaled16f{1.0f, 0, 0u};
+        #pragma unroll
+        for (int d = 4; d > 0; d >>= 1) {
+            float bm = __shfl_down_sync(0xffffffffu, p.mant, d);
+            int64_t be = __shfl_down_sync(0xffffffffu, p.exp2, d);
+            uint32_t bf = __shfl_down_sync(0xffffffffu, p.flags, d);
+            prod_scaled_merge_16f(p, bm, be, bf);
+        }
+        out_v = prod_scaled_finalize_16f(p);
+    }
+    return out_v;
+}
+
+template <int DTYPE>
+__global__ __launch_bounds__(256) void k_prod_warp_t(
     const void* __restrict__ xp, void* __restrict__ out, int64_t rows, int64_t width
 ) {
     const int wid = threadIdx.x >> 5;
@@ -290,16 +443,107 @@ __global__ void k_prod_warp_t(
     const int64_t total_w = static_cast<int64_t>(gridDim.x) * wpb;
     for (int64_t row = static_cast<int64_t>(blockIdx.x) * wpb + wid; row < rows; row += total_w) {
         const int64_t base = row * width;
-        float acc = 1.0f;
-        for (int64_t c = lane; c < width; c += 32) acc *= load_elem_f32<DTYPE>(xp, base + c);
+        uint32_t risk = 0u;
+        float acc = row_prod_16f<DTYPE, 32>(xp, base, width, lane, risk);
         #pragma unroll
-        for (int d = 16; d > 0; d >>= 1) acc *= __shfl_down_sync(0xffffffffu, acc, d);
-        if (lane == 0) store_elem_f32<DTYPE>(out, row, acc);
+        for (int d = 16; d > 0; d >>= 1) {
+            acc = prod_mul_risk_16f(acc, __shfl_down_sync(0xffffffffu, acc, d), risk);
+        }
+        float res = __shfl_sync(0xffffffffu, acc, 0);
+        if (__any_sync(0xffffffffu, risk != 0u)) {
+            res = prod_scaled_warp_16f<DTYPE>(xp, base, width, lane);
+        }
+        if (lane == 0) store_elem_f32<DTYPE>(out, row, res);
     }
 }
 
+template <int DTYPE>
+__global__ __launch_bounds__(256) void k_prod_block_t(
+    const void* __restrict__ xp, void* __restrict__ out, int64_t rows, int64_t width
+) {
+    __shared__ float s[8];
+    __shared__ int sr[8];
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
+        const int64_t base = row * width;
+        uint32_t risk = 0u;
+        float acc = row_prod_16f<DTYPE, 256>(xp, base, width, tid, risk);
+        #pragma unroll
+        for (int d = 16; d > 0; d >>= 1) {
+            acc = prod_mul_risk_16f(acc, __shfl_down_sync(0xffffffffu, acc, d), risk);
+        }
+        int w_risk = __any_sync(0xffffffffu, risk != 0u) ? 1 : 0;
+        if (lane == 0) { s[wid] = acc; sr[wid] = w_risk; }
+        __syncthreads();
+        if (wid == 0) {
+            float v = (lane < 8) ? s[lane] : 1.0f;
+            uint32_t r0 = (lane < 8) ? static_cast<uint32_t>(sr[lane]) : 0u;
+            #pragma unroll
+            for (int d = 4; d > 0; d >>= 1) {
+                v = prod_mul_risk_16f(v, __shfl_down_sync(0xffffffffu, v, d), r0);
+            }
+            int any_r = __any_sync(0xffffffffu, r0 != 0u) ? 1 : 0;
+            if (lane == 0) { s[0] = v; sr[0] = any_r; }
+        }
+        __syncthreads();
+        float res = s[0];
+        if (sr[0] != 0) {
+            res = prod_scaled_block_16f<DTYPE>(xp, base, width, tid, lane, wid);
+        }
+        if (tid == 0) store_elem_f32<DTYPE>(out, row, res);
+        if (row + gridDim.x < rows) __syncthreads();
+    }
+}
+
+template <typename T, int STRIDE>
+__device__ __forceinline__ uint64_t row_prod_int(
+    const T* __restrict__ r, int64_t width, int idx
+) {
+    uint64_t acc = 1ULL;
+    if constexpr (sizeof(T) == 4) {
+        if (width >= 8 && (reinterpret_cast<uintptr_t>(r) & 3u) == 0u) {
+            int64_t mis = static_cast<int64_t>((reinterpret_cast<uintptr_t>(r) >> 2) & 3u);
+            int64_t lead = mis ? (4 - mis) : 0;
+            int64_t n4 = (width - lead) >> 2;
+            int64_t tail = lead + (n4 << 2);
+            if (idx < lead) acc *= static_cast<uint64_t>(static_cast<int64_t>(r[idx]));
+            const int4* p4 = reinterpret_cast<const int4*>(r + lead);
+            for (int64_t c = idx; c < n4; c += STRIDE) {
+                int4 v = p4[c];
+                uint64_t p0 = static_cast<uint64_t>(static_cast<int64_t>(v.x))
+                            * static_cast<uint64_t>(static_cast<int64_t>(v.y));
+                uint64_t p1 = static_cast<uint64_t>(static_cast<int64_t>(v.z))
+                            * static_cast<uint64_t>(static_cast<int64_t>(v.w));
+                acc *= p0 * p1;
+            }
+            if (tail + idx < width) acc *= static_cast<uint64_t>(static_cast<int64_t>(r[tail + idx]));
+            return acc;
+        }
+    } else {
+        if (width >= 4 && (reinterpret_cast<uintptr_t>(r) & 7u) == 0u) {
+            int64_t lead = static_cast<int64_t>((reinterpret_cast<uintptr_t>(r) >> 3) & 1u);
+            int64_t n2 = (width - lead) >> 1;
+            int64_t tail = lead + (n2 << 1);
+            if (idx < lead) acc *= static_cast<uint64_t>(r[idx]);
+            const longlong2* p2 = reinterpret_cast<const longlong2*>(r + lead);
+            for (int64_t c = idx; c < n2; c += STRIDE) {
+                longlong2 v = p2[c];
+                acc *= static_cast<uint64_t>(v.x) * static_cast<uint64_t>(v.y);
+            }
+            if (tail + idx < width) acc *= static_cast<uint64_t>(r[tail + idx]);
+            return acc;
+        }
+    }
+    for (int64_t c = idx; c < width; c += STRIDE) {
+        acc *= static_cast<uint64_t>(static_cast<int64_t>(r[c]));
+    }
+    return acc;
+}
+
 template <typename T>
-__global__ void k_prod_int_warp(
+__global__ __launch_bounds__(256) void k_prod_int_warp(
     const T* __restrict__ xp, T* __restrict__ out, int64_t rows, int64_t width
 ) {
     const int wid = threadIdx.x >> 5;
@@ -307,17 +551,208 @@ __global__ void k_prod_int_warp(
     const int wpb = blockDim.x >> 5;
     const int64_t total_w = static_cast<int64_t>(gridDim.x) * wpb;
     for (int64_t row = static_cast<int64_t>(blockIdx.x) * wpb + wid; row < rows; row += total_w) {
-        const T* r = xp + row * width;
-        long long acc = 1;
-        for (int64_t c = lane; c < width; c += 32) acc *= static_cast<long long>(r[c]);
+        unsigned long long acc = static_cast<unsigned long long>(row_prod_int<T, 32>(xp + row * width, width, lane));
         #pragma unroll
-        for (int o = 16; o > 0; o >>= 1) acc *= __shfl_xor_sync(0xffffffffu, acc, o);
-        if (lane == 0) out[row] = static_cast<T>(acc);
+        for (int o = 16; o > 0; o >>= 1) acc *= __shfl_down_sync(0xffffffffu, acc, o);
+        if (lane == 0) out[row] = static_cast<T>(static_cast<int64_t>(acc));
+    }
+}
+
+template <typename T>
+__global__ __launch_bounds__(256) void k_prod_int_block(
+    const T* __restrict__ xp, T* __restrict__ out, int64_t rows, int64_t width
+) {
+    __shared__ unsigned long long s[8];
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
+        unsigned long long acc = static_cast<unsigned long long>(row_prod_int<T, 256>(xp + row * width, width, tid));
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) acc *= __shfl_down_sync(0xffffffffu, acc, o);
+        if (lane == 0) s[wid] = acc;
+        __syncthreads();
+        if (wid == 0) {
+            unsigned long long v = (lane < 8) ? s[lane] : 1ULL;
+            #pragma unroll
+            for (int o = 4; o > 0; o >>= 1) v *= __shfl_down_sync(0xffffffffu, v, o);
+            if (lane == 0) out[row] = static_cast<T>(static_cast<int64_t>(v));
+        }
+        if (row + gridDim.x < rows) __syncthreads();
+    }
+}
+
+template <int IS_MIN, typename IdxT>
+__device__ __forceinline__ bool arg_better_16f(float cv, IdxT ci, float bv, IdxT bi) {
+    const bool cn = isnan(cv);
+    const bool bn = isnan(bv);
+    if (cn || bn) {
+        if (cn != bn) return cn;
+        return ci < bi;
+    }
+    if (IS_MIN ? (cv < bv) : (cv > bv)) return true;
+    if (cv == bv) return ci < bi;
+    return false;
+}
+
+template <int DTYPE, int IS_MIN, int STRIDE>
+__device__ __forceinline__ void row_arg_reduce_16f_i32(
+    const void* __restrict__ xp, int64_t base, int64_t width, int idx,
+    float& best_v, int32_t& best_i, bool& has_v
+) {
+    constexpr bool IS_BF16 = (DTYPE == 2);
+    const uint16_t* p = static_cast<const uint16_t*>(xp) + base;
+    has_v = false;
+    best_v = 0.0f;
+    best_i = 0;
+    auto upd = [&](float v, int32_t pos) {
+        if (!has_v || arg_better_16f<IS_MIN>(v, pos, best_v, best_i)) {
+            best_v = v; best_i = pos; has_v = true;
+        }
+    };
+    if (width >= 16 && (width & 7) == 0 && is_aligned16(p)) {
+        const uint4* p8 = reinterpret_cast<const uint4*>(p);
+        const int64_t w8 = width >> 3;
+        if (idx < w8) {
+            uint4 v0 = p8[idx];
+            float f0, f1, f2, f3, f4, f5, f6, f7;
+            unpack_pair_16f<IS_BF16>(v0.x, f0, f1);
+            unpack_pair_16f<IS_BF16>(v0.y, f2, f3);
+            unpack_pair_16f<IS_BF16>(v0.z, f4, f5);
+            unpack_pair_16f<IS_BF16>(v0.w, f6, f7);
+            int32_t b0 = static_cast<int32_t>(idx << 3);
+            best_v = f0; best_i = b0; has_v = true;
+            if (arg_better_16f<IS_MIN>(f1, b0 + 1, best_v, best_i)) { best_v = f1; best_i = b0 + 1; }
+            if (arg_better_16f<IS_MIN>(f2, b0 + 2, best_v, best_i)) { best_v = f2; best_i = b0 + 2; }
+            if (arg_better_16f<IS_MIN>(f3, b0 + 3, best_v, best_i)) { best_v = f3; best_i = b0 + 3; }
+            if (arg_better_16f<IS_MIN>(f4, b0 + 4, best_v, best_i)) { best_v = f4; best_i = b0 + 4; }
+            if (arg_better_16f<IS_MIN>(f5, b0 + 5, best_v, best_i)) { best_v = f5; best_i = b0 + 5; }
+            if (arg_better_16f<IS_MIN>(f6, b0 + 6, best_v, best_i)) { best_v = f6; best_i = b0 + 6; }
+            if (arg_better_16f<IS_MIN>(f7, b0 + 7, best_v, best_i)) { best_v = f7; best_i = b0 + 7; }
+            for (int64_t c = idx + STRIDE; c < w8; c += STRIDE) {
+                uint4 v = p8[c];
+                unpack_pair_16f<IS_BF16>(v.x, f0, f1);
+                unpack_pair_16f<IS_BF16>(v.y, f2, f3);
+                unpack_pair_16f<IS_BF16>(v.z, f4, f5);
+                unpack_pair_16f<IS_BF16>(v.w, f6, f7);
+                int32_t bc = static_cast<int32_t>(c << 3);
+                if (arg_better_16f<IS_MIN>(f0, bc, best_v, best_i)) { best_v = f0; best_i = bc; }
+                if (arg_better_16f<IS_MIN>(f1, bc + 1, best_v, best_i)) { best_v = f1; best_i = bc + 1; }
+                if (arg_better_16f<IS_MIN>(f2, bc + 2, best_v, best_i)) { best_v = f2; best_i = bc + 2; }
+                if (arg_better_16f<IS_MIN>(f3, bc + 3, best_v, best_i)) { best_v = f3; best_i = bc + 3; }
+                if (arg_better_16f<IS_MIN>(f4, bc + 4, best_v, best_i)) { best_v = f4; best_i = bc + 4; }
+                if (arg_better_16f<IS_MIN>(f5, bc + 5, best_v, best_i)) { best_v = f5; best_i = bc + 5; }
+                if (arg_better_16f<IS_MIN>(f6, bc + 6, best_v, best_i)) { best_v = f6; best_i = bc + 6; }
+                if (arg_better_16f<IS_MIN>(f7, bc + 7, best_v, best_i)) { best_v = f7; best_i = bc + 7; }
+            }
+        }
+    } else if (width >= 16 && (reinterpret_cast<uintptr_t>(p) & 1u) == 0u) {
+        int64_t mis = static_cast<int64_t>((reinterpret_cast<uintptr_t>(p) >> 1) & 7u);
+        int64_t lead = mis ? (8 - mis) : 0;
+        int64_t n8 = (width - lead) >> 3;
+        int64_t tail = lead + (n8 << 3);
+        if (idx < lead) upd(load_elem_f32<DTYPE>(p, idx), static_cast<int32_t>(idx));
+        const uint4* p8 = reinterpret_cast<const uint4*>(p + lead);
+        for (int64_t c = idx; c < n8; c += STRIDE) {
+            uint4 v = p8[c];
+            float f0, f1, f2, f3, f4, f5, f6, f7;
+            unpack_pair_16f<IS_BF16>(v.x, f0, f1);
+            unpack_pair_16f<IS_BF16>(v.y, f2, f3);
+            unpack_pair_16f<IS_BF16>(v.z, f4, f5);
+            unpack_pair_16f<IS_BF16>(v.w, f6, f7);
+            int32_t bc = static_cast<int32_t>(lead + (c << 3));
+            upd(f0, bc); upd(f1, bc + 1); upd(f2, bc + 2); upd(f3, bc + 3);
+            upd(f4, bc + 4); upd(f5, bc + 5); upd(f6, bc + 6); upd(f7, bc + 7);
+        }
+        if (tail + idx < width) upd(load_elem_f32<DTYPE>(p, tail + idx), static_cast<int32_t>(tail + idx));
+    } else {
+        for (int64_t c = idx; c < width; c += STRIDE) {
+            upd(load_elem_f32<DTYPE>(p, c), static_cast<int32_t>(c));
+        }
     }
 }
 
 template <int DTYPE, int IS_MIN>
-__global__ void k_arg_reduce_warp_t(
+__global__ __launch_bounds__(256) void k_arg_reduce_warp_16f_i32(
+    const void* __restrict__ xp, void* __restrict__ val_out,
+    int64_t* __restrict__ idx_out, int64_t rows, int64_t width
+) {
+    const int wid = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int wpb = blockDim.x >> 5;
+    const int64_t total_w = static_cast<int64_t>(gridDim.x) * wpb;
+    for (int64_t row = static_cast<int64_t>(blockIdx.x) * wpb + wid; row < rows; row += total_w) {
+        float best_v;
+        int32_t best_i;
+        bool has_v;
+        row_arg_reduce_16f_i32<DTYPE, IS_MIN, 32>(xp, row * width, width, lane, best_v, best_i, has_v);
+        #pragma unroll
+        for (int d = 16; d > 0; d >>= 1) {
+            float ov = __shfl_down_sync(0xffffffffu, best_v, d);
+            int32_t oi = __shfl_down_sync(0xffffffffu, best_i, d);
+            int oh = __shfl_down_sync(0xffffffffu, has_v ? 1 : 0, d);
+            if (oh && (!has_v || arg_better_16f<IS_MIN>(ov, oi, best_v, best_i))) {
+                best_v = ov; best_i = oi; has_v = true;
+            }
+        }
+        if (lane == 0) {
+            if (val_out) store_elem_f32<DTYPE>(val_out, row, best_v);
+            if (idx_out) idx_out[row] = static_cast<int64_t>(best_i);
+        }
+    }
+}
+
+template <int DTYPE, int IS_MIN>
+__global__ __launch_bounds__(256) void k_arg_reduce_block_16f_i32(
+    const void* __restrict__ xp, void* __restrict__ val_out,
+    int64_t* __restrict__ idx_out, int64_t rows, int64_t width
+) {
+    __shared__ float sv[8];
+    __shared__ int32_t si[8];
+    __shared__ int sh[8];
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
+        float best_v;
+        int32_t best_i;
+        bool has_v;
+        row_arg_reduce_16f_i32<DTYPE, IS_MIN, 256>(xp, row * width, width, tid, best_v, best_i, has_v);
+        #pragma unroll
+        for (int d = 16; d > 0; d >>= 1) {
+            float ov = __shfl_down_sync(0xffffffffu, best_v, d);
+            int32_t oi = __shfl_down_sync(0xffffffffu, best_i, d);
+            int oh = __shfl_down_sync(0xffffffffu, has_v ? 1 : 0, d);
+            if (oh && (!has_v || arg_better_16f<IS_MIN>(ov, oi, best_v, best_i))) {
+                best_v = ov; best_i = oi; has_v = true;
+            }
+        }
+        if (lane == 0) { sv[wid] = best_v; si[wid] = best_i; sh[wid] = has_v ? 1 : 0; }
+        __syncthreads();
+        if (wid == 0) {
+            has_v = (lane < 8) && (sh[lane] != 0);
+            best_v = has_v ? sv[lane] : 0.0f;
+            best_i = has_v ? si[lane] : 0;
+            #pragma unroll
+            for (int d = 4; d > 0; d >>= 1) {
+                float ov = __shfl_down_sync(0xffffffffu, best_v, d);
+                int32_t oi = __shfl_down_sync(0xffffffffu, best_i, d);
+                int oh = __shfl_down_sync(0xffffffffu, has_v ? 1 : 0, d);
+                if (oh && (!has_v || arg_better_16f<IS_MIN>(ov, oi, best_v, best_i))) {
+                    best_v = ov; best_i = oi; has_v = true;
+                }
+            }
+            if (lane == 0) {
+                if (val_out) store_elem_f32<DTYPE>(val_out, row, best_v);
+                if (idx_out) idx_out[row] = static_cast<int64_t>(best_i);
+            }
+        }
+        if (row + gridDim.x < rows) __syncthreads();
+    }
+}
+
+template <int DTYPE, int IS_MIN>
+__global__ __launch_bounds__(256) void k_arg_reduce_warp_t(
     const void* __restrict__ xp, void* __restrict__ val_out,
     int64_t* __restrict__ idx_out, int64_t rows, int64_t width
 ) {
@@ -332,10 +767,8 @@ __global__ void k_arg_reduce_warp_t(
         int64_t best_i = 0;
         for (int64_t c = lane; c < width; c += 32) {
             float v = load_elem_f32<DTYPE>(xp, base + c);
-            if (!has_v) { best_v = v; best_i = c; has_v = true; }
-            else {
-                bool better = IS_MIN ? (v < best_v) : (v > best_v);
-                if (better) { best_v = v; best_i = c; }
+            if (!has_v || arg_better_16f<IS_MIN>(v, c, best_v, best_i)) {
+                best_v = v; best_i = c; has_v = true;
             }
         }
         #pragma unroll
@@ -343,13 +776,8 @@ __global__ void k_arg_reduce_warp_t(
             float ov = __shfl_down_sync(0xffffffffu, best_v, d);
             int64_t oi = __shfl_down_sync(0xffffffffu, best_i, d);
             int oh = __shfl_down_sync(0xffffffffu, (int)has_v, d);
-            if (oh) {
-                if (!has_v) { best_v = ov; best_i = oi; has_v = true; }
-                else {
-                    bool better = IS_MIN ? ((ov < best_v) || (ov == best_v && oi < best_i))
-                                         : ((ov > best_v) || (ov == best_v && oi < best_i));
-                    if (better) { best_v = ov; best_i = oi; }
-                }
+            if (oh && (!has_v || arg_better_16f<IS_MIN>(ov, oi, best_v, best_i))) {
+                best_v = ov; best_i = oi; has_v = true;
             }
         }
         if (lane == 0) {
@@ -359,8 +787,58 @@ __global__ void k_arg_reduce_warp_t(
     }
 }
 
+template <typename T, int IS_MIN, int STRIDE>
+__device__ __forceinline__ void row_arg_reduce_int(
+    const T* __restrict__ r, int64_t width, int idx,
+    long long& best_v, int64_t& best_i
+) {
+    best_v = 0;
+    best_i = -1;
+    auto upd = [&](long long v, int64_t ci) {
+        if (best_i < 0 || (IS_MIN ? (v < best_v) : (v > best_v)) || (v == best_v && ci < best_i)) {
+            best_v = v; best_i = ci;
+        }
+    };
+    if constexpr (sizeof(T) == 4) {
+        if (width >= 8 && (reinterpret_cast<uintptr_t>(r) & 3u) == 0u) {
+            int64_t mis = static_cast<int64_t>((reinterpret_cast<uintptr_t>(r) >> 2) & 3u);
+            int64_t lead = mis ? (4 - mis) : 0;
+            int64_t n4 = (width - lead) >> 2;
+            int64_t tail = lead + (n4 << 2);
+            if (idx < lead) upd(static_cast<long long>(r[idx]), idx);
+            const int4* p4 = reinterpret_cast<const int4*>(r + lead);
+            for (int64_t c = idx; c < n4; c += STRIDE) {
+                int4 v = p4[c];
+                int64_t bc = lead + (c << 2);
+                upd(static_cast<long long>(v.x), bc);
+                upd(static_cast<long long>(v.y), bc + 1);
+                upd(static_cast<long long>(v.z), bc + 2);
+                upd(static_cast<long long>(v.w), bc + 3);
+            }
+            if (tail + idx < width) upd(static_cast<long long>(r[tail + idx]), tail + idx);
+            return;
+        }
+    } else {
+        if (width >= 4 && (reinterpret_cast<uintptr_t>(r) & 15u) == 0u) {
+            int64_t n2 = width >> 1;
+            const longlong2* p2 = reinterpret_cast<const longlong2*>(r);
+            for (int64_t c = idx; c < n2; c += STRIDE) {
+                longlong2 v = p2[c];
+                int64_t bc = c << 1;
+                upd(v.x, bc);
+                upd(v.y, bc + 1);
+            }
+            if ((width & 1) && idx == 0) upd(static_cast<long long>(r[width - 1]), width - 1);
+            return;
+        }
+    }
+    for (int64_t c = idx; c < width; c += STRIDE) {
+        upd(static_cast<long long>(r[c]), c);
+    }
+}
+
 template <typename T, int IS_MIN>
-__global__ void k_arg_reduce_int_warp(
+__global__ __launch_bounds__(256) void k_arg_reduce_int_warp(
     const T* __restrict__ xp, T* __restrict__ val_out, int64_t* __restrict__ idx_out,
     int64_t rows, int64_t width
 ) {
@@ -369,21 +847,13 @@ __global__ void k_arg_reduce_int_warp(
     const int wpb = blockDim.x >> 5;
     const int64_t total_w = static_cast<int64_t>(gridDim.x) * wpb;
     for (int64_t row = static_cast<int64_t>(blockIdx.x) * wpb + wid; row < rows; row += total_w) {
-        const T* r = xp + row * width;
-        long long best_v = 0;
-        int best_i = -1;
-        for (int64_t c = lane; c < width; c += 32) {
-            long long v = static_cast<long long>(r[c]);
-            int ci = static_cast<int>(c);
-            if (best_i < 0 || (IS_MIN ? (v < best_v) : (v > best_v)) || (v == best_v && ci < best_i)) {
-                best_v = v;
-                best_i = ci;
-            }
-        }
+        long long best_v;
+        int64_t best_i;
+        row_arg_reduce_int<T, IS_MIN, 32>(xp + row * width, width, lane, best_v, best_i);
         #pragma unroll
         for (int o = 16; o > 0; o >>= 1) {
-            long long ov = __shfl_xor_sync(0xffffffffu, best_v, o);
-            int oi = __shfl_xor_sync(0xffffffffu, best_i, o);
+            long long ov = __shfl_down_sync(0xffffffffu, best_v, o);
+            int64_t oi = __shfl_down_sync(0xffffffffu, best_i, o);
             if (oi >= 0 && (best_i < 0 || (IS_MIN ? (ov < best_v) : (ov > best_v)) || (ov == best_v && oi < best_i))) {
                 best_v = ov;
                 best_i = oi;
@@ -391,13 +861,59 @@ __global__ void k_arg_reduce_int_warp(
         }
         if (lane == 0) {
             if (val_out) val_out[row] = static_cast<T>(best_v);
-            if (idx_out) idx_out[row] = static_cast<int64_t>(best_i);
+            if (idx_out) idx_out[row] = best_i;
         }
     }
 }
 
+template <typename T, int IS_MIN>
+__global__ __launch_bounds__(256) void k_arg_reduce_int_block(
+    const T* __restrict__ xp, T* __restrict__ val_out, int64_t* __restrict__ idx_out,
+    int64_t rows, int64_t width
+) {
+    __shared__ long long sv[8];
+    __shared__ int64_t si[8];
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
+        long long best_v;
+        int64_t best_i;
+        row_arg_reduce_int<T, IS_MIN, 256>(xp + row * width, width, tid, best_v, best_i);
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            long long ov = __shfl_down_sync(0xffffffffu, best_v, o);
+            int64_t oi = __shfl_down_sync(0xffffffffu, best_i, o);
+            if (oi >= 0 && (best_i < 0 || (IS_MIN ? (ov < best_v) : (ov > best_v)) || (ov == best_v && oi < best_i))) {
+                best_v = ov;
+                best_i = oi;
+            }
+        }
+        if (lane == 0) { sv[wid] = best_v; si[wid] = best_i; }
+        __syncthreads();
+        if (wid == 0) {
+            best_v = (lane < 8) ? sv[lane] : 0;
+            best_i = (lane < 8) ? si[lane] : -1;
+            #pragma unroll
+            for (int o = 4; o > 0; o >>= 1) {
+                long long ov = __shfl_down_sync(0xffffffffu, best_v, o);
+                int64_t oi = __shfl_down_sync(0xffffffffu, best_i, o);
+                if (oi >= 0 && (best_i < 0 || (IS_MIN ? (ov < best_v) : (ov > best_v)) || (ov == best_v && oi < best_i))) {
+                    best_v = ov;
+                    best_i = oi;
+                }
+            }
+            if (lane == 0) {
+                if (val_out) val_out[row] = static_cast<T>(best_v);
+                if (idx_out) idx_out[row] = best_i;
+            }
+        }
+        if (row + gridDim.x < rows) __syncthreads();
+    }
+}
+
 template <int DTYPE, int IS_PROD>
-__global__ void k_scan_warp_t(
+__global__ __launch_bounds__(256) void k_scan_warp_t(
     const void* __restrict__ xp, void* __restrict__ yp, int64_t rows, int64_t width
 ) {
     const int wid = threadIdx.x >> 5;
@@ -482,8 +998,91 @@ __global__ void k_scan_strided_t(
     }
 }
 
+// Full-warp 128-bit vec8 cummax/cummin for aligned 16f rows (256 elems/tile, width <= INT32_MAX).
 template <int DTYPE, int IS_MIN>
-__global__ void k_cumminmax_warp_t(
+__global__ __launch_bounds__(256) void k_cumminmax_warp_16f_vec8(
+    const uint4* __restrict__ xp8, uint4* __restrict__ vp8,
+    longlong2* __restrict__ ip2, int64_t rows, int64_t w8
+) {
+    constexpr bool IS_BF16 = (DTYPE == 2);
+    const int wid = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int wpb = blockDim.x >> 5;
+    const int64_t total_w = static_cast<int64_t>(gridDim.x) * wpb;
+    for (int64_t row = static_cast<int64_t>(blockIdx.x) * wpb + wid; row < rows; row += total_w) {
+        const int64_t row_base = row * w8;
+        bool has_carry = false;
+        float carry_v = 0.0f;
+        int32_t carry_i = 0;
+        for (int64_t tile = 0; tile < w8; tile += 32) {
+            int64_t col = tile + lane;
+            bool active = col < w8;
+            float fv[8];
+            int32_t fi[8];
+            if (active) {
+                uint4 raw = xp8[row_base + col];
+                unpack_pair_16f<IS_BF16>(raw.x, fv[0], fv[1]);
+                unpack_pair_16f<IS_BF16>(raw.y, fv[2], fv[3]);
+                unpack_pair_16f<IS_BF16>(raw.z, fv[4], fv[5]);
+                unpack_pair_16f<IS_BF16>(raw.w, fv[6], fv[7]);
+                int32_t base_c = static_cast<int32_t>(col << 3);
+                fi[0] = base_c;
+                #pragma unroll
+                for (int k = 1; k < 8; ++k) {
+                    cumminmax_combine_i32<IS_MIN>(fv[k - 1], fi[k - 1], fv[k], base_c + k, fv[k], fi[k]);
+                }
+            } else {
+                fv[7] = IS_MIN ? CUDART_INF_F : -CUDART_INF_F;
+                fi[7] = static_cast<int32_t>(w8 << 3);
+            }
+            float tv = fv[7];
+            int32_t ti = fi[7];
+            #pragma unroll
+            for (int d = 1; d < 32; d <<= 1) {
+                float pv = __shfl_up_sync(0xffffffffu, tv, d);
+                int32_t pi = __shfl_up_sync(0xffffffffu, ti, d);
+                if (lane >= d) cumminmax_combine_i32<IS_MIN>(pv, pi, tv, ti, tv, ti);
+            }
+            float excl_v = __shfl_up_sync(0xffffffffu, tv, 1);
+            int32_t excl_i = __shfl_up_sync(0xffffffffu, ti, 1);
+            if (active) {
+                bool has_pref = has_carry || (lane > 0);
+                float pref_v = carry_v;
+                int32_t pref_i = carry_i;
+                if (lane > 0) {
+                    if (has_carry) cumminmax_combine_i32<IS_MIN>(carry_v, carry_i, excl_v, excl_i, pref_v, pref_i);
+                    else { pref_v = excl_v; pref_i = excl_i; }
+                }
+                if (has_pref) {
+                    #pragma unroll
+                    for (int k = 0; k < 8; ++k) {
+                        cumminmax_combine_i32<IS_MIN>(pref_v, pref_i, fv[k], fi[k], fv[k], fi[k]);
+                    }
+                }
+                uint4 out_v;
+                out_v.x = pack_pair_16f<IS_BF16>(fv[0], fv[1]);
+                out_v.y = pack_pair_16f<IS_BF16>(fv[2], fv[3]);
+                out_v.z = pack_pair_16f<IS_BF16>(fv[4], fv[5]);
+                out_v.w = pack_pair_16f<IS_BF16>(fv[6], fv[7]);
+                vp8[row_base + col] = out_v;
+                int64_t ibase = (row_base + col) << 2;
+                ip2[ibase + 0] = make_longlong2(fi[0], fi[1]);
+                ip2[ibase + 1] = make_longlong2(fi[2], fi[3]);
+                ip2[ibase + 2] = make_longlong2(fi[4], fi[5]);
+                ip2[ibase + 3] = make_longlong2(fi[6], fi[7]);
+            }
+            float end_v = tv;
+            int32_t end_i = ti;
+            if (has_carry) cumminmax_combine_i32<IS_MIN>(carry_v, carry_i, tv, ti, end_v, end_i);
+            carry_v = __shfl_sync(0xffffffffu, end_v, 31);
+            carry_i = __shfl_sync(0xffffffffu, end_i, 31);
+            has_carry = true;
+        }
+    }
+}
+
+template <int DTYPE, int IS_MIN>
+__global__ __launch_bounds__(256) void k_cumminmax_warp_t(
     const void* __restrict__ xp, void* __restrict__ vp,
     int64_t* __restrict__ ip, int64_t rows, int64_t width
 ) {
@@ -545,6 +1144,60 @@ __global__ void k_cumminmax_strided_t(
 }
 
 // ---- Norm P2 & Normalize P2 ----
+template <int DTYPE, int STRIDE>
+__device__ __forceinline__ float row_sq_sum_f32(
+    const void* __restrict__ xp, int64_t base, int64_t width, int idx
+) {
+    float sq0 = 0.0f, sq1 = 0.0f;
+    if constexpr (DTYPE == 0) {
+        const float* p = static_cast<const float*>(xp) + base;
+        if (width >= 8 && (reinterpret_cast<uintptr_t>(p) & 3u) == 0u) {
+            int64_t mis = static_cast<int64_t>((reinterpret_cast<uintptr_t>(p) >> 2) & 3u);
+            int64_t lead = mis ? (4 - mis) : 0;
+            int64_t n4 = (width - lead) >> 2;
+            int64_t tail = lead + (n4 << 2);
+            if (idx < lead) { float v = p[idx]; sq0 = ::fmaf(v, v, sq0); }
+            const float4* p4 = reinterpret_cast<const float4*>(p + lead);
+            for (int64_t c = idx; c < n4; c += STRIDE) {
+                float4 v = p4[c];
+                sq0 = ::fmaf(v.x, v.x, ::fmaf(v.y, v.y, sq0));
+                sq1 = ::fmaf(v.z, v.z, ::fmaf(v.w, v.w, sq1));
+            }
+            if (tail + idx < width) { float v = p[tail + idx]; sq0 = ::fmaf(v, v, sq0); }
+        } else {
+            for (int64_t c = idx; c < width; c += STRIDE) { float v = p[c]; sq0 = ::fmaf(v, v, sq0); }
+        }
+    } else {
+        constexpr bool IS_BF16 = (DTYPE == 2);
+        const uint16_t* p = static_cast<const uint16_t*>(xp) + base;
+        if (width >= 16 && (reinterpret_cast<uintptr_t>(p) & 1u) == 0u) {
+            int64_t mis = static_cast<int64_t>((reinterpret_cast<uintptr_t>(p) >> 1) & 7u);
+            int64_t lead = mis ? (8 - mis) : 0;
+            int64_t n8 = (width - lead) >> 3;
+            int64_t tail = lead + (n8 << 3);
+            if (idx < lead) { float v = load_elem_f32<DTYPE>(p, idx); sq0 = ::fmaf(v, v, sq0); }
+            const uint4* p8 = reinterpret_cast<const uint4*>(p + lead);
+            for (int64_t c = idx; c < n8; c += STRIDE) {
+                uint4 v = p8[c];
+                float a0, b0, a1, b1, a2, b2, a3, b3;
+                unpack_pair_16f<IS_BF16>(v.x, a0, b0);
+                unpack_pair_16f<IS_BF16>(v.y, a1, b1);
+                unpack_pair_16f<IS_BF16>(v.z, a2, b2);
+                unpack_pair_16f<IS_BF16>(v.w, a3, b3);
+                sq0 = ::fmaf(a0, a0, ::fmaf(b0, b0, ::fmaf(a1, a1, ::fmaf(b1, b1, sq0))));
+                sq1 = ::fmaf(a2, a2, ::fmaf(b2, b2, ::fmaf(a3, a3, ::fmaf(b3, b3, sq1))));
+            }
+            if (tail + idx < width) { float v = load_elem_f32<DTYPE>(p, tail + idx); sq0 = ::fmaf(v, v, sq0); }
+        } else {
+            for (int64_t c = idx; c < width; c += STRIDE) {
+                float v = load_elem_f32<DTYPE>(p, c);
+                sq0 = ::fmaf(v, v, sq0);
+            }
+        }
+    }
+    return sq0 + sq1;
+}
+
 template <int DTYPE>
 __global__ __launch_bounds__(256) void k_norm_p2_warp(
     const void* __restrict__ xp, void* __restrict__ out, int64_t rows, int64_t width
@@ -554,47 +1207,14 @@ __global__ __launch_bounds__(256) void k_norm_p2_warp(
     const int wpb = blockDim.x >> 5;
     const int64_t total_w = static_cast<int64_t>(gridDim.x) * wpb;
     for (int64_t row = static_cast<int64_t>(blockIdx.x) * wpb + wid; row < rows; row += total_w) {
-        const int64_t base = row * width;
-        float sq = 0.0f;
-        if constexpr (DTYPE == 0) {
-            if ((width & 3) == 0 && is_aligned16(xp)) {
-                const float4* p4 = reinterpret_cast<const float4*>(static_cast<const float*>(xp) + base);
-                int64_t w4 = width >> 2;
-                for (int64_t c = lane; c < w4; c += 32) {
-                    float4 v = p4[c];
-                    sq = ::fmaf(v.x, v.x, ::fmaf(v.y, v.y, ::fmaf(v.z, v.z, ::fmaf(v.w, v.w, sq))));
-                }
-            } else {
-                const float* p = static_cast<const float*>(xp) + base;
-                for (int64_t c = lane; c < width; c += 32) sq = ::fmaf(p[c], p[c], sq);
-            }
-        } else {
-            constexpr bool IS_BF16 = (DTYPE == 2);
-            if ((width & 7) == 0 && is_aligned16(xp)) {
-                const uint4* p8 = reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(xp) + base);
-                int64_t w8 = width >> 3;
-                for (int64_t c = lane; c < w8; c += 32) {
-                    uint4 v = p8[c];
-                    float a, b;
-                    unpack_pair_16f<IS_BF16>(v.x, a, b); sq = ::fmaf(a, a, ::fmaf(b, b, sq));
-                    unpack_pair_16f<IS_BF16>(v.y, a, b); sq = ::fmaf(a, a, ::fmaf(b, b, sq));
-                    unpack_pair_16f<IS_BF16>(v.z, a, b); sq = ::fmaf(a, a, ::fmaf(b, b, sq));
-                    unpack_pair_16f<IS_BF16>(v.w, a, b); sq = ::fmaf(a, a, ::fmaf(b, b, sq));
-                }
-            } else {
-                for (int64_t c = lane; c < width; c += 32) {
-                    float v = load_elem_f32<DTYPE>(xp, base + c);
-                    sq = ::fmaf(v, v, sq);
-                }
-            }
-        }
+        float sq = row_sq_sum_f32<DTYPE, 32>(xp, row * width, width, lane);
         sq = warp_allsum_f32(sq);
         if (lane == 0) store_elem_f32<DTYPE>(out, row, ::sqrtf(sq));
     }
 }
 
 template <int DTYPE>
-__global__ void k_norm_p2_block(
+__global__ __launch_bounds__(256) void k_norm_p2_block(
     const void* __restrict__ xp, void* __restrict__ out, int64_t rows, int64_t width
 ) {
     __shared__ float s[8];
@@ -602,12 +1222,7 @@ __global__ void k_norm_p2_block(
     const int lane = tid & 31;
     const int wid = tid >> 5;
     for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
-        const int64_t base = row * width;
-        float sq = 0.0f;
-        for (int64_t c = tid; c < width; c += 256) {
-            float v = load_elem_f32<DTYPE>(xp, base + c);
-            sq += v * v;
-        }
+        float sq = row_sq_sum_f32<DTYPE, 256>(xp, row * width, width, tid);
         sq = warp_allsum_f32(sq);
         if (lane == 0) s[wid] = sq;
         __syncthreads();
@@ -616,7 +1231,7 @@ __global__ void k_norm_p2_block(
             v = warp_allsum_f32(v);
             if (lane == 0) store_elem_f32<DTYPE>(out, row, ::sqrtf(v));
         }
-        __syncthreads();
+        if (row + gridDim.x < rows) __syncthreads();
     }
 }
 
@@ -1222,6 +1837,93 @@ __global__ __launch_bounds__(32 * TY, (TY == 16 ? 2 : 1)) void k_reduce_strided_
     }
 }
 
+// Vectorized float4 full-warp (TX = 32 -> 128 floats = 512B = 4 cache lines per warp)
+// strided reduction for 16B-aligned wide multiple-of-4 inner (FP32).
+template <int OP, int TY, bool STREAM>
+__global__ __launch_bounds__(32 * TY, (TY == 16 ? 2 : 1)) void k_reduce_strided_f32_32_vec4(
+    const float4* __restrict__ xp4, float4* __restrict__ out4,
+    int64_t outer, int64_t dim_size, int64_t inner4
+) {
+    __shared__ float s0[TY][33];
+    __shared__ float s1[TY][33];
+    __shared__ float s2[TY][33];
+    __shared__ float s3[TY][33];
+    const int tx = threadIdx.x;
+    const int ty = threadIdx.y;
+    const int64_t col_tiles = (inner4 + 31) >> 5;
+    const int64_t total_tiles = outer * col_tiles;
+    const int64_t stride_o = dim_size * inner4;
+    const int64_t step1 = static_cast<int64_t>(TY) * inner4;
+    const int64_t step2 = step1 * 2;
+    const int64_t step3 = step1 * 3;
+    const int64_t step4 = step1 * 4;
+    const int64_t k_stride4 = static_cast<int64_t>(TY) * 4;
+    const int64_t k_lim4 = dim_size - static_cast<int64_t>(TY) * 3;
+
+    for (int64_t tile = blockIdx.x; tile < total_tiles; tile += gridDim.x) {
+        const int64_t o = tile / col_tiles;
+        const int64_t col4 = ((tile - o * col_tiles) << 5) + tx;
+        float a0 = reduce_init_f32<OP>();
+        float a1 = a0, a2 = a0, a3 = a0;
+        if (col4 < inner4) {
+            int64_t k = ty;
+            const float4* ptr = xp4 + o * stride_o + col4 + k * inner4;
+            for (; k < k_lim4; k += k_stride4) {
+                float4 v0 = ld_strided<float4, STREAM>(ptr);
+                float4 v1 = ld_strided<float4, STREAM>(ptr + step1);
+                float4 v2 = ld_strided<float4, STREAM>(ptr + step2);
+                float4 v3 = ld_strided<float4, STREAM>(ptr + step3);
+                ptr += step4;
+                a0 = reduce_combine_f32<OP>(a0, reduce_combine_f32<OP>(
+                    reduce_combine_f32<OP>(v0.x, v1.x), reduce_combine_f32<OP>(v2.x, v3.x)));
+                a1 = reduce_combine_f32<OP>(a1, reduce_combine_f32<OP>(
+                    reduce_combine_f32<OP>(v0.y, v1.y), reduce_combine_f32<OP>(v2.y, v3.y)));
+                a2 = reduce_combine_f32<OP>(a2, reduce_combine_f32<OP>(
+                    reduce_combine_f32<OP>(v0.z, v1.z), reduce_combine_f32<OP>(v2.z, v3.z)));
+                a3 = reduce_combine_f32<OP>(a3, reduce_combine_f32<OP>(
+                    reduce_combine_f32<OP>(v0.w, v1.w), reduce_combine_f32<OP>(v2.w, v3.w)));
+            }
+            for (; k < dim_size; k += TY) {
+                float4 v0 = ld_strided<float4, STREAM>(ptr);
+                ptr += step1;
+                a0 = reduce_combine_f32<OP>(a0, v0.x);
+                a1 = reduce_combine_f32<OP>(a1, v0.y);
+                a2 = reduce_combine_f32<OP>(a2, v0.z);
+                a3 = reduce_combine_f32<OP>(a3, v0.w);
+            }
+        }
+        s0[ty][tx] = a0;
+        s1[ty][tx] = a1;
+        s2[ty][tx] = a2;
+        s3[ty][tx] = a3;
+        __syncthreads();
+        if (ty == 0 && col4 < inner4) {
+            float r0 = s0[0][tx], r1 = s1[0][tx], r2 = s2[0][tx], r3 = s3[0][tx];
+            #pragma unroll
+            for (int w = 1; w < TY; ++w) {
+                r0 = reduce_combine_f32<OP>(r0, s0[w][tx]);
+                r1 = reduce_combine_f32<OP>(r1, s1[w][tx]);
+                r2 = reduce_combine_f32<OP>(r2, s2[w][tx]);
+                r3 = reduce_combine_f32<OP>(r3, s3[w][tx]);
+            }
+            if constexpr (OP == 0 || OP == 1) {
+                const int64_t inner_elem = inner4 << 2;
+                const int64_t base_elem = (o * stride_o + col4) << 2;
+                if (!isfinite(r0)) r0 = recompute_strided_sum_or_mean_f64<0, OP>(xp4, base_elem, dim_size, inner_elem);
+                else if constexpr (OP == 1) r0 /= static_cast<float>(dim_size);
+                if (!isfinite(r1)) r1 = recompute_strided_sum_or_mean_f64<0, OP>(xp4, base_elem + 1, dim_size, inner_elem);
+                else if constexpr (OP == 1) r1 /= static_cast<float>(dim_size);
+                if (!isfinite(r2)) r2 = recompute_strided_sum_or_mean_f64<0, OP>(xp4, base_elem + 2, dim_size, inner_elem);
+                else if constexpr (OP == 1) r2 /= static_cast<float>(dim_size);
+                if (!isfinite(r3)) r3 = recompute_strided_sum_or_mean_f64<0, OP>(xp4, base_elem + 3, dim_size, inner_elem);
+                else if constexpr (OP == 1) r3 /= static_cast<float>(dim_size);
+            }
+            out4[o * inner4 + col4] = make_float4(r0, r1, r2, r3);
+        }
+        __syncthreads();
+    }
+}
+
 // Vectorized 16-bit pair (uint32_t = 2x fp16/bf16) full-warp (TX = 32 -> 64 elems = 128B full cache line)
 // strided reduction for aligned even inner. Accumulates in fp32 using fast hardware fadd / max.NaN.f32 / min.NaN.f32.
 template <int DTYPE, int OP, int TY, bool STREAM, bool OUT_F32 = false>
@@ -1333,9 +2035,26 @@ static void dispatch_reduce_strided_fp_op(
     // Use L2 evict-first streaming loads (__ldcs) only when the input exceeds 32 MiB,
     // preserving L2 residency for small/medium tensors reused by immediately following ops.
     constexpr int64_t elem_bytes = (DTYPE == 0) ? 4 : 2;
-    const bool use_stream = (outer * dim_size * inner * elem_bytes) > (32LL << 20);
+    const bool use_stream = (static_cast<double>(outer) * static_cast<double>(dim_size) * static_cast<double>(inner) * static_cast<double>(elem_bytes)) > static_cast<double>(32LL << 20);
 
     if constexpr (DTYPE == 0) {
+        const bool can_vec4 = (inner >= 128) && ((inner & 3) == 0)
+            && is_aligned16(x) && is_aligned16(out);
+        int64_t inner4 = inner >> 2;
+        int64_t tiles_v4 = outer * ((inner4 + 31) >> 5);
+        if (can_vec4 && tiles_v4 >= 128 && dim_size >= 128) {
+            int blocks = static_cast<int>(std::min<int64_t>(tiles_v4, 65535));
+            const float4* xp4 = static_cast<const float4*>(x);
+            float4* out4 = static_cast<float4*>(out);
+            if (use_stream) {
+                k_reduce_strided_f32_32_vec4<OP, 16, true><<<blocks, dim3(32, 16), 0, fast_ops_stream()>>>(
+                    xp4, out4, outer, dim_size, inner4);
+            } else {
+                k_reduce_strided_f32_32_vec4<OP, 16, false><<<blocks, dim3(32, 16), 0, fast_ops_stream()>>>(
+                    xp4, out4, outer, dim_size, inner4);
+            }
+            return;
+        }
         // Aligned wide even inner: TX=32 float2 (256B = 2 full cache lines per warp) beats 128B on wide rows.
         const bool can_vec2 = (inner >= 64) && ((inner & 1) == 0)
             && ((reinterpret_cast<uintptr_t>(x) & 7u) == 0u)
@@ -1550,8 +2269,183 @@ __device__ __forceinline__ int is_elem_nz(const void* xp, int64_t idx) {
     else return static_cast<const uint8_t*>(xp)[idx] != 0 ? 1 : 0;
 }
 
+__device__ __forceinline__ int swar_has_zero_byte(uint32_t w) {
+    return (((w - 0x01010101u) & ~w & 0x80808080u) != 0u) ? 1 : 0;
+}
+
+__device__ __forceinline__ int swar_popc_nz_bytes(uint32_t w) {
+    uint32_t nz = (((w & 0x7f7f7f7fu) + 0x7f7f7f7fu) | w) & 0x80808080u;
+    return __popc(nz);
+}
+
+template <int DTYPE, int OP, int STRIDE>
+__device__ __forceinline__ int64_t row_bool_or_cnz(
+    const void* __restrict__ xp, int64_t base, int64_t width, int idx
+) {
+    if constexpr (DTYPE == 5) {
+        const uint8_t* p = static_cast<const uint8_t*>(xp) + base;
+        if (width >= 32) {
+            int64_t mis = static_cast<int64_t>(reinterpret_cast<uintptr_t>(p) & 15u);
+            int64_t lead = mis ? (16 - mis) : 0;
+            int64_t n16 = (width - lead) >> 4;
+            int64_t tail = lead + (n16 << 4);
+            const uint4* p16 = reinterpret_cast<const uint4*>(p + lead);
+            if constexpr (OP == 5) {
+                if (idx < lead && p[idx] != 0u) return 1;
+                for (int64_t c = idx; c < n16; c += STRIDE) {
+                    uint4 v = p16[c];
+                    if ((v.x | v.y | v.z | v.w) != 0u) return 1;
+                }
+                if (tail + idx < width && p[tail + idx] != 0u) return 1;
+                return 0;
+            } else if constexpr (OP == 6) {
+                if (idx < lead && p[idx] == 0u) return 1;
+                for (int64_t c = idx; c < n16; c += STRIDE) {
+                    uint4 v = p16[c];
+                    if (swar_has_zero_byte(v.x) | swar_has_zero_byte(v.y)
+                        | swar_has_zero_byte(v.z) | swar_has_zero_byte(v.w)) return 1;
+                }
+                if (tail + idx < width && p[tail + idx] == 0u) return 1;
+                return 0;
+            } else {
+                int64_t cnt = (idx < lead && p[idx] != 0u) ? 1 : 0;
+                for (int64_t c = idx; c < n16; c += STRIDE) {
+                    uint4 v = p16[c];
+                    cnt += swar_popc_nz_bytes(v.x) + swar_popc_nz_bytes(v.y)
+                         + swar_popc_nz_bytes(v.z) + swar_popc_nz_bytes(v.w);
+                }
+                if (tail + idx < width && p[tail + idx] != 0u) cnt += 1;
+                return cnt;
+            }
+        }
+    } else if constexpr (DTYPE == 1 || DTYPE == 2) {
+        const uint16_t* p = static_cast<const uint16_t*>(xp) + base;
+        if (width >= 16 && (reinterpret_cast<uintptr_t>(p) & 1u) == 0u) {
+            int64_t mis = static_cast<int64_t>((reinterpret_cast<uintptr_t>(p) >> 1) & 7u);
+            int64_t lead = mis ? (8 - mis) : 0;
+            int64_t n8 = (width - lead) >> 3;
+            int64_t tail = lead + (n8 << 3);
+            const uint4* p8 = reinterpret_cast<const uint4*>(p + lead);
+            if constexpr (OP == 5) {
+                if (idx < lead && (p[idx] & 0x7fffu) != 0u) return 1;
+                for (int64_t c = idx; c < n8; c += STRIDE) {
+                    uint4 v = p8[c];
+                    if (((v.x | v.y | v.z | v.w) & 0x7fff7fffu) != 0u) return 1;
+                }
+                if (tail + idx < width && (p[tail + idx] & 0x7fffu) != 0u) return 1;
+                return 0;
+            } else if constexpr (OP == 6) {
+                if (idx < lead && (p[idx] & 0x7fffu) == 0u) return 1;
+                auto has_z2 = [](uint32_t u) -> int {
+                    return ((u & 0x00007fffu) == 0u || (u & 0x7fff0000u) == 0u) ? 1 : 0;
+                };
+                for (int64_t c = idx; c < n8; c += STRIDE) {
+                    uint4 v = p8[c];
+                    if (has_z2(v.x) | has_z2(v.y) | has_z2(v.z) | has_z2(v.w)) return 1;
+                }
+                if (tail + idx < width && (p[tail + idx] & 0x7fffu) == 0u) return 1;
+                return 0;
+            } else {
+                int64_t cnt = (idx < lead && (p[idx] & 0x7fffu) != 0u) ? 1 : 0;
+                auto nz2 = [](uint32_t u) -> int {
+                    return (((u & 0x00007fffu) != 0u) ? 1 : 0) + (((u & 0x7fff0000u) != 0u) ? 1 : 0);
+                };
+                for (int64_t c = idx; c < n8; c += STRIDE) {
+                    uint4 v = p8[c];
+                    cnt += nz2(v.x) + nz2(v.y) + nz2(v.z) + nz2(v.w);
+                }
+                if (tail + idx < width && (p[tail + idx] & 0x7fffu) != 0u) cnt += 1;
+                return cnt;
+            }
+        }
+    } else if constexpr (DTYPE == 0) {
+        const float* p = static_cast<const float*>(xp) + base;
+        if (width >= 8 && (reinterpret_cast<uintptr_t>(p) & 3u) == 0u) {
+            int64_t mis = static_cast<int64_t>((reinterpret_cast<uintptr_t>(p) >> 2) & 3u);
+            int64_t lead = mis ? (4 - mis) : 0;
+            int64_t n4 = (width - lead) >> 2;
+            int64_t tail = lead + (n4 << 2);
+            const float4* p4 = reinterpret_cast<const float4*>(p + lead);
+            if constexpr (OP == 5) {
+                if (idx < lead && p[idx] != 0.0f) return 1;
+                for (int64_t c = idx; c < n4; c += STRIDE) {
+                    float4 v = p4[c];
+                    if (v.x != 0.0f || v.y != 0.0f || v.z != 0.0f || v.w != 0.0f) return 1;
+                }
+                if (tail + idx < width && p[tail + idx] != 0.0f) return 1;
+                return 0;
+            } else if constexpr (OP == 6) {
+                if (idx < lead && p[idx] == 0.0f) return 1;
+                for (int64_t c = idx; c < n4; c += STRIDE) {
+                    float4 v = p4[c];
+                    if (v.x == 0.0f || v.y == 0.0f || v.z == 0.0f || v.w == 0.0f) return 1;
+                }
+                if (tail + idx < width && p[tail + idx] == 0.0f) return 1;
+                return 0;
+            } else {
+                int64_t cnt = (idx < lead && p[idx] != 0.0f) ? 1 : 0;
+                for (int64_t c = idx; c < n4; c += STRIDE) {
+                    float4 v = p4[c];
+                    cnt += (v.x != 0.0f) + (v.y != 0.0f) + (v.z != 0.0f) + (v.w != 0.0f);
+                }
+                if (tail + idx < width && p[tail + idx] != 0.0f) cnt += 1;
+                return cnt;
+            }
+        }
+    } else if constexpr (DTYPE == 3) {
+        const int32_t* p = static_cast<const int32_t*>(xp) + base;
+        if (width >= 8 && (reinterpret_cast<uintptr_t>(p) & 3u) == 0u) {
+            int64_t mis = static_cast<int64_t>((reinterpret_cast<uintptr_t>(p) >> 2) & 3u);
+            int64_t lead = mis ? (4 - mis) : 0;
+            int64_t n4 = (width - lead) >> 2;
+            int64_t tail = lead + (n4 << 2);
+            const int4* p4 = reinterpret_cast<const int4*>(p + lead);
+            if constexpr (OP == 5) {
+                if (idx < lead && p[idx] != 0) return 1;
+                for (int64_t c = idx; c < n4; c += STRIDE) {
+                    int4 v = p4[c];
+                    if ((v.x | v.y | v.z | v.w) != 0) return 1;
+                }
+                if (tail + idx < width && p[tail + idx] != 0) return 1;
+                return 0;
+            } else if constexpr (OP == 6) {
+                if (idx < lead && p[idx] == 0) return 1;
+                for (int64_t c = idx; c < n4; c += STRIDE) {
+                    int4 v = p4[c];
+                    if (v.x == 0 || v.y == 0 || v.z == 0 || v.w == 0) return 1;
+                }
+                if (tail + idx < width && p[tail + idx] == 0) return 1;
+                return 0;
+            } else {
+                int64_t cnt = (idx < lead && p[idx] != 0) ? 1 : 0;
+                for (int64_t c = idx; c < n4; c += STRIDE) {
+                    int4 v = p4[c];
+                    cnt += (v.x != 0) + (v.y != 0) + (v.z != 0) + (v.w != 0);
+                }
+                if (tail + idx < width && p[tail + idx] != 0) cnt += 1;
+                return cnt;
+            }
+        }
+    }
+    if constexpr (OP == 5) {
+        for (int64_t c = idx; c < width; c += STRIDE) {
+            if (is_elem_nz<DTYPE>(xp, base + c)) return 1;
+        }
+        return 0;
+    } else if constexpr (OP == 6) {
+        for (int64_t c = idx; c < width; c += STRIDE) {
+            if (!is_elem_nz<DTYPE>(xp, base + c)) return 1;
+        }
+        return 0;
+    } else {
+        int64_t cnt = 0;
+        for (int64_t c = idx; c < width; c += STRIDE) cnt += is_elem_nz<DTYPE>(xp, base + c);
+        return cnt;
+    }
+}
+
 template <int DTYPE, int OP>
-__global__ void k_reduce_bool_or_cnz_warp(
+__global__ __launch_bounds__(256) void k_reduce_bool_or_cnz_warp(
     const void* __restrict__ xp, void* __restrict__ out, int64_t rows, int64_t width
 ) {
     const int wid = threadIdx.x >> 5;
@@ -1559,31 +2453,56 @@ __global__ void k_reduce_bool_or_cnz_warp(
     const int wpb = blockDim.x >> 5;
     const int64_t total_w = static_cast<int64_t>(gridDim.x) * wpb;
     for (int64_t row = static_cast<int64_t>(blockIdx.x) * wpb + wid; row < rows; row += total_w) {
-        const int64_t base = row * width;
+        int64_t val = row_bool_or_cnz<DTYPE, OP, 32>(xp, row * width, width, lane);
         if constexpr (OP == 5) {
-            int any_nz = 0;
-            for (int64_t c = lane; c < width; c += 32) {
-                if (is_elem_nz<DTYPE>(xp, base + c)) { any_nz = 1; break; }
-            }
-            unsigned mask = __ballot_sync(0xffffffffu, any_nz != 0);
+            unsigned mask = __ballot_sync(0xffffffffu, val != 0);
             if (lane == 0) static_cast<uint8_t*>(out)[row] = (mask != 0u) ? 1u : 0u;
         } else if constexpr (OP == 6) {
-            int has_zero = 0;
-            for (int64_t c = lane; c < width; c += 32) {
-                if (!is_elem_nz<DTYPE>(xp, base + c)) { has_zero = 1; break; }
-            }
-            unsigned mask = __ballot_sync(0xffffffffu, has_zero != 0);
+            unsigned mask = __ballot_sync(0xffffffffu, val != 0);
             if (lane == 0) static_cast<uint8_t*>(out)[row] = (mask == 0u) ? 1u : 0u;
         } else {
-            int64_t cnt = 0;
-            for (int64_t c = lane; c < width; c += 32) cnt += is_elem_nz<DTYPE>(xp, base + c);
-            cnt = warp_allsum_i64(cnt);
-            if (lane == 0) static_cast<int64_t*>(out)[row] = cnt;
+            val = warp_allsum_i64(val);
+            if (lane == 0) static_cast<int64_t*>(out)[row] = val;
         }
     }
 }
 
-// ---- Count Nonzero (full tensor & per-dim) ----
+template <int DTYPE, int OP>
+__global__ __launch_bounds__(256) void k_reduce_bool_or_cnz_block(
+    const void* __restrict__ xp, void* __restrict__ out, int64_t rows, int64_t width
+) {
+    __shared__ int64_t s[8];
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
+        int64_t val = row_bool_or_cnz<DTYPE, OP, 256>(xp, row * width, width, tid);
+        if constexpr (OP == 5 || OP == 6) {
+            unsigned mask = __ballot_sync(0xffffffffu, val != 0);
+            if (lane == 0) s[wid] = (mask != 0u) ? 1 : 0;
+            __syncthreads();
+            if (wid == 0) {
+                int64_t wv = (lane < 8) ? s[lane] : 0;
+                unsigned bmask = __ballot_sync(0xffffffffu, wv != 0);
+                if (lane == 0) {
+                    if constexpr (OP == 5) static_cast<uint8_t*>(out)[row] = (bmask != 0u) ? 1u : 0u;
+                    else static_cast<uint8_t*>(out)[row] = (bmask == 0u) ? 1u : 0u;
+                }
+            }
+        } else {
+            val = warp_allsum_i64(val);
+            if (lane == 0) s[wid] = val;
+            __syncthreads();
+            if (wid == 0) {
+                int64_t wv = (lane < 8) ? s[lane] : 0;
+                wv = warp_allsum_i64(wv);
+                if (lane == 0) static_cast<int64_t*>(out)[row] = wv;
+            }
+        }
+        __syncthreads();
+    }
+}
+
 template <int DTYPE>
 __global__ __launch_bounds__(256) void k_count_nonzero_128(
     const void* __restrict__ xp, unsigned long long* __restrict__ out, int64_t n
@@ -1659,66 +2578,6 @@ __global__ __launch_bounds__(256) void k_count_nonzero_128(
         #pragma unroll
         for (int off = 4; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
         if (lane == 0 && v) atomicAdd(out, static_cast<unsigned long long>(v));
-    }
-}
-
-template <int DTYPE>
-__global__ __launch_bounds__(256) void k_count_nonzero_lastdim_warp(
-    const void* __restrict__ xp, int64_t* __restrict__ out, int64_t rows, int64_t width
-) {
-    const int wid = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    for (int64_t row = static_cast<int64_t>(blockIdx.x) * 8 + wid;
-         row < rows;
-         row += static_cast<int64_t>(gridDim.x) * 8) {
-        const int64_t base = row * width;
-        int64_t cnt = 0;
-        if constexpr (DTYPE == 3) {
-            if ((width & 3) == 0 && is_aligned16(xp)) {
-                const int4* p4 = reinterpret_cast<const int4*>(static_cast<const int32_t*>(xp) + base);
-                int64_t w4 = width >> 2;
-                for (int64_t c = lane; c < w4; c += 32) {
-                    int4 v = p4[c];
-                    cnt += (v.x != 0) + (v.y != 0) + (v.z != 0) + (v.w != 0);
-                }
-            } else {
-                const int32_t* p = static_cast<const int32_t*>(xp) + base;
-                for (int64_t c = lane; c < width; c += 32) cnt += (p[c] != 0);
-            }
-        } else if constexpr (DTYPE == 0) {
-            if ((width & 3) == 0 && is_aligned16(xp)) {
-                const float4* p4 = reinterpret_cast<const float4*>(static_cast<const float*>(xp) + base);
-                int64_t w4 = width >> 2;
-                for (int64_t c = lane; c < w4; c += 32) {
-                    float4 v = p4[c];
-                    cnt += (v.x != 0.0f) + (v.y != 0.0f) + (v.z != 0.0f) + (v.w != 0.0f);
-                }
-            } else {
-                const float* p = static_cast<const float*>(xp) + base;
-                for (int64_t c = lane; c < width; c += 32) cnt += (p[c] != 0.0f);
-            }
-        } else if constexpr (DTYPE == 5) {
-            if ((width & 15) == 0 && is_aligned16(xp)) {
-                const uint4* p16 = reinterpret_cast<const uint4*>(static_cast<const uint8_t*>(xp) + base);
-                int64_t w16 = width >> 4;
-                auto nz4 = [](uint32_t w) -> int {
-                    return ((w & 0xffu) != 0u) + (((w >> 8) & 0xffu) != 0u)
-                         + (((w >> 16) & 0xffu) != 0u) + ((w >> 24) != 0u);
-                };
-                for (int64_t c = lane; c < w16; c += 32) {
-                    uint4 v = p16[c];
-                    cnt += nz4(v.x) + nz4(v.y) + nz4(v.z) + nz4(v.w);
-                }
-            } else {
-                const uint8_t* p = static_cast<const uint8_t*>(xp) + base;
-                for (int64_t c = lane; c < width; c += 32) cnt += (p[c] != 0);
-            }
-        } else {
-            for (int64_t c = lane; c < width; c += 32) cnt += is_elem_nz<DTYPE>(xp, base + c);
-        }
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) cnt += __shfl_down_sync(0xffffffffu, cnt, off);
-        if (lane == 0) out[row] = cnt;
     }
 }
 
@@ -1856,9 +2715,15 @@ void cuda_fast_prod_lastdim_16f(
     const void* x, void* out, int64_t rows, int64_t width, int is_bf16
 ) {
     if (rows <= 0 || width <= 0) return;
-    int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
-    if (is_bf16) k_prod_warp_t<2><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width);
-    else         k_prod_warp_t<1><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width);
+    if (width <= 1024 && rows >= 8) {
+        int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
+        if (is_bf16) k_prod_warp_t<2><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width);
+        else         k_prod_warp_t<1><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width);
+    } else {
+        int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
+        if (is_bf16) k_prod_block_t<2><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width);
+        else         k_prod_block_t<1><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width);
+    }
     checkCudaErrors(cudaGetLastError());
 }
 
@@ -1866,10 +2731,16 @@ void cuda_fast_prod_lastdim_int(
     const void* x, void* out, int64_t rows, int64_t width, int is_i64
 ) {
     if (rows <= 0 || width <= 0) return;
-    int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
-    if (blocks < 1) blocks = 1;
-    if (is_i64) k_prod_int_warp<int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(x), static_cast<int64_t*>(out), rows, width);
-    else        k_prod_int_warp<int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(x), static_cast<int32_t*>(out), rows, width);
+    if (width <= 1024 && rows >= 8) {
+        int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
+        if (blocks < 1) blocks = 1;
+        if (is_i64) k_prod_int_warp<int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(x), static_cast<int64_t*>(out), rows, width);
+        else        k_prod_int_warp<int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(x), static_cast<int32_t*>(out), rows, width);
+    } else {
+        int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
+        if (is_i64) k_prod_int_block<int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(x), static_cast<int64_t*>(out), rows, width);
+        else        k_prod_int_block<int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(x), static_cast<int32_t*>(out), rows, width);
+    }
     checkCudaErrors(cudaGetLastError());
 }
 
@@ -1878,13 +2749,35 @@ void cuda_fast_arg_reduce_lastdim_16f(
     int64_t rows, int64_t width, int is_min, int is_bf16
 ) {
     if (rows <= 0 || width <= 0) return;
-    int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
-    if (is_bf16) {
-        if (is_min) k_arg_reduce_warp_t<2, 1><<<blocks, 256, 0, fast_ops_stream()>>>(x, val_out, idx_out, rows, width);
-        else        k_arg_reduce_warp_t<2, 0><<<blocks, 256, 0, fast_ops_stream()>>>(x, val_out, idx_out, rows, width);
+    if (width <= INT32_MAX) {
+        if (width <= 1024 && rows >= 8) {
+            int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
+            if (is_bf16) {
+                if (is_min) k_arg_reduce_warp_16f_i32<2, 1><<<blocks, 256, 0, fast_ops_stream()>>>(x, val_out, idx_out, rows, width);
+                else        k_arg_reduce_warp_16f_i32<2, 0><<<blocks, 256, 0, fast_ops_stream()>>>(x, val_out, idx_out, rows, width);
+            } else {
+                if (is_min) k_arg_reduce_warp_16f_i32<1, 1><<<blocks, 256, 0, fast_ops_stream()>>>(x, val_out, idx_out, rows, width);
+                else        k_arg_reduce_warp_16f_i32<1, 0><<<blocks, 256, 0, fast_ops_stream()>>>(x, val_out, idx_out, rows, width);
+            }
+        } else {
+            int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
+            if (is_bf16) {
+                if (is_min) k_arg_reduce_block_16f_i32<2, 1><<<blocks, 256, 0, fast_ops_stream()>>>(x, val_out, idx_out, rows, width);
+                else        k_arg_reduce_block_16f_i32<2, 0><<<blocks, 256, 0, fast_ops_stream()>>>(x, val_out, idx_out, rows, width);
+            } else {
+                if (is_min) k_arg_reduce_block_16f_i32<1, 1><<<blocks, 256, 0, fast_ops_stream()>>>(x, val_out, idx_out, rows, width);
+                else        k_arg_reduce_block_16f_i32<1, 0><<<blocks, 256, 0, fast_ops_stream()>>>(x, val_out, idx_out, rows, width);
+            }
+        }
     } else {
-        if (is_min) k_arg_reduce_warp_t<1, 1><<<blocks, 256, 0, fast_ops_stream()>>>(x, val_out, idx_out, rows, width);
-        else        k_arg_reduce_warp_t<1, 0><<<blocks, 256, 0, fast_ops_stream()>>>(x, val_out, idx_out, rows, width);
+        int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
+        if (is_bf16) {
+            if (is_min) k_arg_reduce_warp_t<2, 1><<<blocks, 256, 0, fast_ops_stream()>>>(x, val_out, idx_out, rows, width);
+            else        k_arg_reduce_warp_t<2, 0><<<blocks, 256, 0, fast_ops_stream()>>>(x, val_out, idx_out, rows, width);
+        } else {
+            if (is_min) k_arg_reduce_warp_t<1, 1><<<blocks, 256, 0, fast_ops_stream()>>>(x, val_out, idx_out, rows, width);
+            else        k_arg_reduce_warp_t<1, 0><<<blocks, 256, 0, fast_ops_stream()>>>(x, val_out, idx_out, rows, width);
+        }
     }
     checkCudaErrors(cudaGetLastError());
 }
@@ -1894,14 +2787,25 @@ void cuda_fast_arg_reduce_lastdim_int(
     int64_t rows, int64_t width, int is_min, int is_i64
 ) {
     if (rows <= 0 || width <= 0) return;
-    int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
-    if (blocks < 1) blocks = 1;
-    if (is_i64) {
-        if (is_min) k_arg_reduce_int_warp<int64_t, 1><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(x), static_cast<int64_t*>(val_out), idx_out, rows, width);
-        else        k_arg_reduce_int_warp<int64_t, 0><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(x), static_cast<int64_t*>(val_out), idx_out, rows, width);
+    if (width <= 1024 && rows >= 8) {
+        int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
+        if (blocks < 1) blocks = 1;
+        if (is_i64) {
+            if (is_min) k_arg_reduce_int_warp<int64_t, 1><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(x), static_cast<int64_t*>(val_out), idx_out, rows, width);
+            else        k_arg_reduce_int_warp<int64_t, 0><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(x), static_cast<int64_t*>(val_out), idx_out, rows, width);
+        } else {
+            if (is_min) k_arg_reduce_int_warp<int32_t, 1><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(x), static_cast<int32_t*>(val_out), idx_out, rows, width);
+            else        k_arg_reduce_int_warp<int32_t, 0><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(x), static_cast<int32_t*>(val_out), idx_out, rows, width);
+        }
     } else {
-        if (is_min) k_arg_reduce_int_warp<int32_t, 1><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(x), static_cast<int32_t*>(val_out), idx_out, rows, width);
-        else        k_arg_reduce_int_warp<int32_t, 0><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(x), static_cast<int32_t*>(val_out), idx_out, rows, width);
+        int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
+        if (is_i64) {
+            if (is_min) k_arg_reduce_int_block<int64_t, 1><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(x), static_cast<int64_t*>(val_out), idx_out, rows, width);
+            else        k_arg_reduce_int_block<int64_t, 0><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(x), static_cast<int64_t*>(val_out), idx_out, rows, width);
+        } else {
+            if (is_min) k_arg_reduce_int_block<int32_t, 1><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(x), static_cast<int32_t*>(val_out), idx_out, rows, width);
+            else        k_arg_reduce_int_block<int32_t, 0><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(x), static_cast<int32_t*>(val_out), idx_out, rows, width);
+        }
     }
     checkCudaErrors(cudaGetLastError());
 }
@@ -1950,6 +2854,23 @@ void cuda_fast_cumminmax_16f(
 ) {
     if (outer <= 0 || dim_size <= 0 || inner <= 0) return;
     if (inner == 1) {
+        if (dim_size > 64 && (dim_size & 7) == 0 && dim_size <= INT32_MAX
+                && is_aligned16(x) && is_aligned16(vals) && is_aligned16(idxs)) {
+            const int64_t w8 = dim_size >> 3;
+            const uint4* x8 = static_cast<const uint4*>(x);
+            uint4* v8 = static_cast<uint4*>(vals);
+            longlong2* i2 = reinterpret_cast<longlong2*>(idxs);
+            int blocks = static_cast<int>(std::min<int64_t>((outer + 7) / 8, 65535));
+            if (is_bf16) {
+                if (is_min) k_cumminmax_warp_16f_vec8<2, 1><<<blocks, 256, 0, fast_ops_stream()>>>(x8, v8, i2, outer, w8);
+                else        k_cumminmax_warp_16f_vec8<2, 0><<<blocks, 256, 0, fast_ops_stream()>>>(x8, v8, i2, outer, w8);
+            } else {
+                if (is_min) k_cumminmax_warp_16f_vec8<1, 1><<<blocks, 256, 0, fast_ops_stream()>>>(x8, v8, i2, outer, w8);
+                else        k_cumminmax_warp_16f_vec8<1, 0><<<blocks, 256, 0, fast_ops_stream()>>>(x8, v8, i2, outer, w8);
+            }
+            checkCudaErrors(cudaGetLastError());
+            return;
+        }
         int blocks = static_cast<int>(std::min<int64_t>((outer + 7) / 8, 65535));
         if (blocks < 1) blocks = 1;
         if (is_bf16) {
@@ -1990,6 +2911,34 @@ void cuda_fast_normalize_p2_lastdim(
     else if (dtype_id == 1) dispatch_row_reduce<1, false>(x, out, rows, width, eps);
     else if (dtype_id == 2) dispatch_row_reduce<2, false>(x, out, rows, width, eps);
     checkCudaErrors(cudaGetLastError());
+}
+
+template <int OP_CODE>
+static void dispatch_reduce_bool_cnz(
+    const void* x, void* out, int64_t rows, int64_t width,
+    int dtype_id, bool use_block, int blocks
+) {
+    if (use_block) {
+        switch (dtype_id) {
+            case 0: k_reduce_bool_or_cnz_block<0, OP_CODE><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width); break;
+            case 1: k_reduce_bool_or_cnz_block<1, OP_CODE><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width); break;
+            case 2: k_reduce_bool_or_cnz_block<2, OP_CODE><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width); break;
+            case 3: k_reduce_bool_or_cnz_block<3, OP_CODE><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width); break;
+            case 4: k_reduce_bool_or_cnz_block<4, OP_CODE><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width); break;
+            case 5: k_reduce_bool_or_cnz_block<5, OP_CODE><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width); break;
+            default: break;
+        }
+    } else {
+        switch (dtype_id) {
+            case 0: k_reduce_bool_or_cnz_warp<0, OP_CODE><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width); break;
+            case 1: k_reduce_bool_or_cnz_warp<1, OP_CODE><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width); break;
+            case 2: k_reduce_bool_or_cnz_warp<2, OP_CODE><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width); break;
+            case 3: k_reduce_bool_or_cnz_warp<3, OP_CODE><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width); break;
+            case 4: k_reduce_bool_or_cnz_warp<4, OP_CODE><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width); break;
+            case 5: k_reduce_bool_or_cnz_warp<5, OP_CODE><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width); break;
+            default: break;
+        }
+    }
 }
 
 void cuda_fast_reduce_lastdim(
@@ -2037,39 +2986,14 @@ void cuda_fast_reduce_lastdim(
             }
         }
     } else if (op >= 5 && op <= 7) {
-        int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
+        const bool use_block = (width > 2048 || rows < 8);
+        int blocks = use_block
+            ? static_cast<int>(std::min<int64_t>(rows, 65535))
+            : static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
         if (blocks < 1) blocks = 1;
-        if (op == 5) {
-            switch (dtype_id) {
-                case 0: k_reduce_bool_or_cnz_warp<0, 5><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width); break;
-                case 1: k_reduce_bool_or_cnz_warp<1, 5><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width); break;
-                case 2: k_reduce_bool_or_cnz_warp<2, 5><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width); break;
-                case 3: k_reduce_bool_or_cnz_warp<3, 5><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width); break;
-                case 4: k_reduce_bool_or_cnz_warp<4, 5><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width); break;
-                case 5: k_reduce_bool_or_cnz_warp<5, 5><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width); break;
-                default: break;
-            }
-        } else if (op == 6) {
-            switch (dtype_id) {
-                case 0: k_reduce_bool_or_cnz_warp<0, 6><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width); break;
-                case 1: k_reduce_bool_or_cnz_warp<1, 6><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width); break;
-                case 2: k_reduce_bool_or_cnz_warp<2, 6><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width); break;
-                case 3: k_reduce_bool_or_cnz_warp<3, 6><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width); break;
-                case 4: k_reduce_bool_or_cnz_warp<4, 6><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width); break;
-                case 5: k_reduce_bool_or_cnz_warp<5, 6><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width); break;
-                default: break;
-            }
-        } else {
-            switch (dtype_id) {
-                case 0: k_reduce_bool_or_cnz_warp<0, 7><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width); break;
-                case 1: k_reduce_bool_or_cnz_warp<1, 7><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width); break;
-                case 2: k_reduce_bool_or_cnz_warp<2, 7><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width); break;
-                case 3: k_reduce_bool_or_cnz_warp<3, 7><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width); break;
-                case 4: k_reduce_bool_or_cnz_warp<4, 7><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width); break;
-                case 5: k_reduce_bool_or_cnz_warp<5, 7><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width); break;
-                default: break;
-            }
-        }
+        if (op == 5)      dispatch_reduce_bool_cnz<5>(x, out, rows, width, dtype_id, use_block, blocks);
+        else if (op == 6) dispatch_reduce_bool_cnz<6>(x, out, rows, width, dtype_id, use_block, blocks);
+        else              dispatch_reduce_bool_cnz<7>(x, out, rows, width, dtype_id, use_block, blocks);
     } else if (dtype_id == 3 || dtype_id == 4) {
         int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
         if (blocks < 1) blocks = 1;
@@ -2137,17 +3061,13 @@ void cuda_fast_count_nonzero_dim(
 ) {
     if (outer <= 0 || inner <= 0) return;
     if (inner == 1) {
-        int blocks = static_cast<int>(std::min<int64_t>((outer + 7) / 8, 65535));
-        if (blocks < 1) blocks = 1;
-        switch (dtype_id) {
-            case 0: k_count_nonzero_lastdim_warp<0><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, outer, dim_sz); break;
-            case 1: k_count_nonzero_lastdim_warp<1><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, outer, dim_sz); break;
-            case 2: k_count_nonzero_lastdim_warp<2><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, outer, dim_sz); break;
-            case 3: k_count_nonzero_lastdim_warp<3><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, outer, dim_sz); break;
-            case 4: k_count_nonzero_lastdim_warp<4><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, outer, dim_sz); break;
-            case 5: k_count_nonzero_lastdim_warp<5><<<blocks, 256, 0, fast_ops_stream()>>>(x, out, outer, dim_sz); break;
-            default: break;
+        if (dim_sz <= 0) {
+            checkCudaErrors(cudaMemsetAsync(
+                out, 0, static_cast<size_t>(outer) * sizeof(int64_t), fast_ops_stream()));
+            return;
         }
+        cuda_fast_reduce_lastdim(x, out, outer, dim_sz, 7, dtype_id, 1);
+        return;
     } else {
         int blocks = grid_blocks(outer * inner);
         switch (dtype_id) {
