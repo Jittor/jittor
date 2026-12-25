@@ -214,6 +214,7 @@ void ReduceAccumulatorPass::run() {
             node->push_back(target + " = " + acc + ";", &node->after);
             accumulators.push_back(acc);
         }
+        node->attrs[kir::loop_carried_acc] = "1";
 
         // One accumulator makes the loop vectorisable; it does not make it
         // accurate, and for max/min it does not make it fast either -- the

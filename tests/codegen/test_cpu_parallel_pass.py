@@ -57,6 +57,33 @@ class TestCpuParallelPass(unittest.TestCase):
         assert src.count(PRAGMA) == src.count("#pragma omp")
         assert "if (!(" in src
 
+    def test_live_elementwise_output_with_logical_reduction(self):
+        # A live mask has disjoint stores, but its scalar reduction still
+        # carries state across iterations after accumulator hoisting.
+        inputs = np.ones((128, 2096), dtype=np.float32)
+        inputs[0, 0] = -1
+        data = jt.array(inputs).sync()
+        other = jt.array(np.ones_like(inputs)).sync()
+        with jt.profile_scope() as rep:
+            a = data.bfloat16().float32()
+            b = other.bfloat16().float32()
+            mask = jt.isfinite(a)
+            finite = mask & jt.isfinite(b)
+            same = jt.abs(a - b) <= (0 + 0 * jt.abs(b))
+            reduced = jt.ternary(finite, same, a == b).all()
+            result = reduced.item()
+        fused = []
+        for row in rep[1:]:
+            with open(row[1], encoding="utf-8") as f:
+                text = f.read()
+            if "jt_reduce_acc_" in text and "_OP logical_and" in text and "_OP isfinite" in text:
+                fused.append(text)
+        self.assertTrue(fused, "expected a hoisted logical reduction")
+        for text in fused:
+            self.assertNotRegex(text, r"auto jt_reduce_acc_\w+ = [^;]+;\s*#pragma omp parallel for")
+        self.assertFalse(bool(result))
+        np.testing.assert_array_equal(mask.numpy(), np.isfinite(inputs))
+
     def test_full_reduction_is_left_alone(self):
         # Every iteration accumulates into the one output element, so no loop
         # variable scales the store index and the disjointness test must reject
