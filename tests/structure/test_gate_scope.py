@@ -55,6 +55,14 @@ def test_the_cpu_gate_reaches_every_test_file_it_does_not_exclude():
     )
 
 
+def test_acl_batch2_uses_the_torch_process_for_frontend_operations():
+    path = "tests/backends/acl/test_acl_batch2_ops.py"
+    native = gate_scope.selected_files(REPO_ROOT, gate_scope.native_arguments())
+    torch = gate_scope.selected_files(REPO_ROOT, gate_scope.torch_arguments())
+    assert path in torch
+    assert path not in native
+
+
 def test_core_property_tests_are_owned_by_the_cpu_gate():
     """10.18: graph, liveness, and executor properties stay in both modes.
 
@@ -204,6 +212,7 @@ def test_actual_failure(subtests):
         tmp_path, {"test_labels.py": source}, ("-p", "xdist.plugin", "-n", "2"))
     assert result.returncode == 1, result.stdout
     assert "4 subtests passed" in result.stdout, result.stdout
+    assert "JITTOR-SESSION-COMPLETE collected=3 executed=3" in result.stdout, result.stdout
     assert "SUBFAILED[bad range]" in result.stdout, result.stdout
     assert "slice(3, 5, None)" in result.stdout, result.stdout
     assert "axis=2" in result.stdout, result.stdout
@@ -233,6 +242,42 @@ def test_module_collection_skip_keeps_its_environment_reason(tmp_path):
     assert "1 passed, 1 skipped" in result.stdout
     assert "1 skipped: environment" in result.stdout
     assert "collected 0 tests" not in result.stdout
+
+
+def test_execution_gate_names_a_collected_file_with_no_executions(tmp_path):
+    result = _run_execution_policy_fixture(tmp_path, {
+        "test_rank.py": "import pytest\n"
+                        "def test_needs_launch():\n"
+                        "    pytest.skip('requires an explicit two-rank gloo or hccl run')\n",
+    })
+    assert result.returncode == 1, result.stdout
+    assert "1 passed, 1 skipped" in result.stdout
+    assert "Execution gate failed: no tests ran in tests/test_rank.py" in result.stdout
+
+
+def test_accelerator_count_failure_reports_counts_without_assuming_cuda(tmp_path, monkeypatch):
+    monkeypatch.setenv("JITTOR_TEST_ACCELERATOR_MIN_EXECUTED", "1")
+    result = _run_execution_policy_fixture(tmp_path, {})
+    assert result.returncode == 1, result.stdout
+    assert "Execution gate failed: accelerator cases counted 0, minimum 1" in result.stdout
+
+
+def test_accelerator_minimum_counts_cases_once_with_subtests(tmp_path, monkeypatch):
+    monkeypatch.setenv("JITTOR_TEST_ACCELERATOR_MIN_EXECUTED", "2")
+    # Only the backend-specific name should count. The fixture runs on the host.
+    source = """
+import unittest
+
+class TestExample(unittest.TestCase):
+    def test_cuda_example(self):
+        for value in range(3):
+            with self.subTest(value=value):
+                self.assertGreaterEqual(value, 0)
+"""
+    result = _run_execution_policy_fixture(tmp_path, {"test_single.py": source})
+    assert result.returncode == 1, result.stdout
+    assert "Execution gate failed: accelerator cases counted 1, minimum 2" in result.stdout
+    assert "JITTOR-SESSION-COMPLETE collected=2 executed=2" in result.stdout
 
 
 def test_genuinely_empty_collection_still_fails_execution_policy(tmp_path):
@@ -474,6 +519,39 @@ def test_cpu_test_jobs_install_git_and_ca_trust_before_checkout():
         assert install_index < checkout_index, name
 
 
+def test_optional_skip_requires_absence_and_no_requirement(monkeypatch):
+    from _helpers import pytest_policy as policy
+
+    def missing(name):
+        raise policy._metadata.PackageNotFoundError(name)
+
+    for name in ("ACCELERATE", "ONNX", "ONNXRUNTIME"):
+        monkeypatch.delenv(f"JITTOR_REQUIRE_{name}", raising=False)
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: None)
+    monkeypatch.setattr(policy._metadata, "distribution", missing)
+    for reason, dependency in policy._OPTIONAL_MISSING.items():
+        report = "skipped: " + reason
+        assert policy.classify_skip_reason_bucket(report) == "environment"
+        assert policy._environment_explains({report})
+        assert not policy._environment_explains({report, "arbitrary skip"})
+        with monkeypatch.context() as override:
+            override.setenv(f"JITTOR_REQUIRE_{dependency.upper()}", "1")
+            assert policy.classify_skip_reason_bucket(report) == "other"
+            assert not policy._environment_explains({report})
+        with monkeypatch.context() as override:
+            override.setattr(importlib.util, "find_spec", lambda name: object())
+            assert policy.classify_skip_reason_bucket(report) == "other"
+        with monkeypatch.context() as override:
+            override.setattr(policy._metadata, "distribution", lambda name: object())
+            assert policy.classify_skip_reason_bucket(report) == "other"
+    monkeypatch.setenv("JITTOR_REQUIRE_ONNX", "yes")
+    assert not policy._missing_optional_dependency("could not import 'onnxruntime': No module named 'onnxruntime'")
+    for reason in ("accelerated computation failed", "accelerate is not installed properly",
+                   "could not import 'accelerate': No module named 'other'"):
+        assert policy.classify_skip_reason_bucket(reason) == "other"
+        assert not policy._environment_explains({reason})
+
+
 def test_skip_reason_buckets_are_stable_and_other_is_counted(monkeypatch):
     """10.05: accepted environment reasons are separated from unexplained ones."""
     from _helpers import pytest_policy as policy
@@ -593,3 +671,15 @@ def test_cpu_workflow_separates_smoke_and_full_and_uses_ccache():
         s for s in jobs["smoke"]["steps"] if s.get("uses") == "actions/cache/save@v4"
     ]
     assert smoke_save == [], "smoke only runs on PRs and should not race full on cache save"
+
+
+def test_junit_output_is_opt_in_and_unique_per_invocation(monkeypatch, tmp_path):
+    monkeypatch.delenv("JITTOR_TEST_JUNIT_DIR", raising=False)
+    assert gate_scope.junit_arguments((), "native") == ()
+    monkeypatch.setenv("JITTOR_TEST_JUNIT_DIR", str(tmp_path))
+    for args in (("--junitxml=custom.xml",), ("--junit-xml", "custom.xml")):
+        assert gate_scope.junit_arguments(args, "torch") == ()
+    reports = [gate_scope.junit_arguments((), mode)[0] for mode in ("native", "native", "torch")]
+    assert len(set(reports)) == 3
+    assert all(arg.startswith("--junitxml=") and Path(arg.split("=", 1)[1]).parent == tmp_path
+               for arg in reports)

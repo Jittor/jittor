@@ -12,6 +12,17 @@ python tools/run_test_suite.py --tier core
 
 The core selection covers common tensors, differentiation, layers and frontend behavior. Also run targeted tests for the change.
 
+The full `cuda` session checks cuTT registration, CuPy interoperability and
+cuDNN frontend convolutions. Install `cupy-cuda12x` and `nvidia-cudnn-frontend`
+for CUDA 12. Point `CUTT_PATH` to a verified, extracted cuTT 1.2 source tree
+or explicitly allow the manifest download with `JT_AUTO_INSTALL_CUTT=1`.
+Ordinary builds keep cuTT off by default. For targeted tests after `--`,
+also set `JT_BUILD_USE_CUTT=1` to exercise cuTT.
+
+nox sessions establish isolated state and caches. **Runs started concurrently by hand must also
+use different `JITTOR_HOME` or `cache_name` values; the first build of a new JIT operation or
+extension should run serially.**
+
 ## Before a pull request
 
 ```bash
