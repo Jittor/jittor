@@ -13,10 +13,13 @@ versus visit each active expert once -- so both are checked, and the one-token
 case is also checked against the many-token path applied to the same row.
 """
 import unittest
+from contextlib import nullcontext
+from unittest.mock import patch
 
 import numpy as np
 
 import jittor as jt
+from _helpers import capability
 
 
 def _reference(x, router_logits, w13, w2, top_k, renormalize, scoring):
@@ -43,6 +46,55 @@ def _reference(x, router_logits, w13, w2, top_k, renormalize, scoring):
             out[token] += weights[token, slot] * (
                 activated @ w2[expert].astype("float64").T)
     return out
+
+
+def _reference_vjp(x, logits, w13, w2, dy, top_k, renorm, scoring, duplicate):
+    """Independent NumPy derivative of the weighted sum, including the router."""
+    if scoring == "sigmoid":
+        scores = 1 / (1 + np.exp(-logits))
+    else:
+        scores = np.exp(logits - logits.max(1, keepdims=True))
+        scores /= scores.sum(1, keepdims=True)
+    ids = np.argsort(-scores, axis=1)[:, :top_k]
+    if duplicate:
+        ids[:] = 0
+    selected = np.take_along_axis(scores, ids, axis=1)
+    denom = selected.sum(1, keepdims=True) + 1e-20
+    weights = selected / denom if renorm else selected
+    y, dx = np.zeros_like(x), np.zeros_like(x)
+    dw13, dw2 = np.zeros_like(w13), np.zeros_like(w2)
+    dweights = np.zeros_like(weights)
+    for e in np.unique(ids):
+        t, s = np.where(ids == e)
+        gate, up = np.split(x[t] @ w13[e].T, 2, axis=1)
+        sig = 1 / (1 + np.exp(-gate))
+        act = gate * sig * up
+        expert = act @ w2[e].T
+        np.add.at(y, t, expert * weights[t, s, None])
+        dweights[t, s] = (dy[t] * expert).sum(1)
+        de = dy[t] * weights[t, s, None]
+        dw2[e] = de.T @ act
+        da = de @ w2[e]
+        dg = da * up * sig * (1 + gate * (1 - sig))
+        du = da * gate * sig
+        dh = np.concatenate((dg, du), axis=1)
+        dw13[e] = dh.T @ x[t]
+        np.add.at(dx, t, dh @ w13[e])
+    if renorm:
+        dweights = (dweights - (dweights * weights).sum(1, keepdims=True)) / denom
+    ds = np.zeros_like(scores)
+    np.add.at(ds, (np.arange(len(x))[:, None], ids), dweights)
+    if scoring == "sigmoid":
+        dr = ds * scores * (1 - scores)
+    else:
+        dr = scores * (ds - (ds * scores).sum(1, keepdims=True))
+    return y, dx, dr, dw13, dw2
+
+
+def _repeat_first(scores, k, dim):
+    """Mock top-k with repeated, differentiable selections."""
+    return (jt.concat([scores[:, :1]] * k, dim=1),
+            jt.zeros([scores.shape[0], k], dtype="int64"))
 
 
 class TestFusedMoE(unittest.TestCase):
@@ -95,6 +147,65 @@ class TestFusedMoE(unittest.TestCase):
         np.testing.assert_allclose(
             np.asarray(alone.float32().numpy())[0],
             np.asarray(batched.float32().numpy())[2], atol=2e-5, rtol=0)
+
+    def _check_grad(self, n, dtype, k, renorm, scoring, active=32,
+                    duplicate=False):
+        # Odd inner/outer sizes and non-aligned token counts exercise tile tails.
+        h, mid, e = 11, 13, 32
+        rng = np.random.RandomState(201 + n + k)
+        logits = np.full((n, e), -20, dtype="f")
+        for row in logits:
+            row[:active] = rng.permutation(active) * .125 - 1
+        arrays = [rng.randn(n, h) * .25, logits,
+                  rng.randn(e, 2 * mid, h) * .2, rng.randn(e, h, mid) * .2]
+        args = [jt.array(a.astype("f")).cast(dtype).start_grad() for a in arrays]
+        # The output cast also rounds its incoming gradient on backward.
+        dy = jt.array(rng.randn(n, h).astype("f") * .25).cast(dtype)
+        # Start the reference at the actual representable input values.
+        host = [a.float32().numpy().astype("d") for a in args]
+        expected = _reference_vjp(*host, dy.float32().numpy(), k, renorm,
+                                  scoring, duplicate)
+        selection = patch.object(jt, "topk", _repeat_first) if duplicate else nullcontext()
+        with selection, patch.object(jt.Var, "numpy", side_effect=AssertionError(
+                "host read during routing")), patch.object(
+                jt.Var, "item", side_effect=AssertionError("scalar host read")):
+            y = jt.nn.fused_moe(*args, k, renorm, scoring)
+            grads = jt.grad((y.float32() * dy.float32()).sum(), args)
+            with jt.no_grad():
+                inference = jt.nn.fused_moe(*args, k, renorm, scoring)
+        np.testing.assert_array_equal(inference.float32().numpy(), y.float32().numpy())
+        # One final low-precision rounding is allowed for the output and VJP.
+        rtol = {"float32": 3e-5, "float16": .0011, "bfloat16": .008}[dtype]
+        for name, got, ref in zip(("y", "x", "logits", "w13", "w2"),
+                                  (y, *grads), expected):
+            self.assertEqual(got.dtype, args[0].dtype, name)
+            np.testing.assert_allclose(got.float32().numpy(), ref,
+                                       atol=2e-6, rtol=rtol, err_msg=f"{name} {n=} {k=} {scoring=} {renorm=} {dtype=}")
+
+    def _grad_cases(self):
+        for dtype in ("float32", "float16", "bfloat16"):
+            for k in (1, 2, 4):
+                for scoring in ("softmax", "sigmoid"):
+                    for renorm in (False, True):
+                        with self.subTest(dtype=dtype, k=k, scoring=scoring,
+                                          renormalize=renorm):
+                            self._check_grad(19, dtype, k, renorm, scoring)
+            for n, k, active in ((0, 2, 32), (1, 2, 32), (256, 1, 1),
+                                 (256, 2, 2),
+                                 (1024, 4, 32), (131, 2, 1)):
+                with self.subTest(dtype=dtype, tokens=n, k=k, active=active):
+                    self._check_grad(n, dtype, k, False, "softmax", active,
+                                     duplicate=k > active)
+
+    def test_cpu_forward_backward(self):
+        with jt.flag_scope(use_cuda=0):
+            self._grad_cases()
+
+    @unittest.skipUnless(capability.check_accelerator("cuda", backend=jt).enabled,
+                         "CUDA required")
+    def test_cuda_forward_backward(self):
+        with jt.flag_scope(use_cuda=1):
+            self._grad_cases()
 
 
 if __name__ == "__main__":
