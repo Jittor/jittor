@@ -1342,8 +1342,11 @@ def packaging(session):
         session.run(
             "python",
             "-c",
+            # --target on PYTHONPATH does not run site.py for this directory.
+            "import os, site; site.addsitedir(os.environ['PYTHONPATH']); "
             "import torch, jittor; assert torch is not jittor; "
-            "x = torch.tensor([2.0], requires_grad=True); (x*x).sum().backward(); "
+            "x = torch.tensor([2.0], requires_grad=True); assert isinstance(x, jittor.Var); "
+            "(x*x).sum().backward(); "
             "assert x.grad.item() == 4.0",
             env=selftest_env,
         )

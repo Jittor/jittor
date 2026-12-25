@@ -243,6 +243,544 @@ class TestTorchShimDeploy(unittest.TestCase):
         self.assertIn("modified: flash_attn/flash_attn_interface.py", output.getvalue())
         self.assertIn("missing: torchaudio/__init__.py", output.getvalue())
 
+    def test_deploy_refuses_a_distribution_owned_path_before_any_write(self):
+        for relative in ("torch/__init__.py", "torchaudio/__init__.py"):
+            with self.subTest(path=relative), tempfile.TemporaryDirectory() as folder:
+                target = Path(folder)
+                record = target / "torch-2.0.dist-info" / "RECORD"
+                record.parent.mkdir()
+                record.write_text(relative + ",,\n", encoding="utf-8")
+                owned = target / relative
+                owned.parent.mkdir()
+                owned.write_bytes(b"original")
+                with self.assertRaisesRegex(RuntimeError, "owned by torch-2.0"):
+                    deploy_module.deploy(target)
+                self.assertEqual(owned.read_bytes(), b"original")
+                self.assertEqual({p for p in target.rglob("*") if p.is_file()}, {owned, record})
+
+    def test_deploy_refuses_unknown_torch_but_repairs_a_prior_shim(self):
+        with tempfile.TemporaryDirectory() as folder:
+            entry = Path(folder) / "torch" / "__init__.py"
+            entry.parent.mkdir()
+            entry.write_bytes(b"original")
+            with self.assertRaisesRegex(RuntimeError, "unmanaged"):
+                deploy_module.deploy(folder)
+            self.assertEqual(entry.read_bytes(), b"original")
+        target = self._deployed_target()
+        (target / "torch" / "__init__.py").write_bytes(b"damaged")
+        deploy_module.deploy(target)
+        self.assertEqual(deploy_module.check_details(target)[1], [])
+
+    def test_deploy_manifest_allows_version_upgrade_and_retires_old_dist_info(self):
+        import importlib.metadata as importlib_metadata
+
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source = base / "source"
+            target = base / "target"
+            (source / "torch").mkdir(parents=True)
+            (source / "torch" / "__init__.py").write_text("version = 1\n", encoding="utf-8")
+            (source / "stubs" / "torchaudio").mkdir(parents=True)
+            (source / "stubs" / "torchaudio" / "__init__.py").write_text("v = 1\n", encoding="utf-8")
+            (source / "stubs" / "torch_xla").mkdir(parents=True)
+            (source / "stubs" / "torch_xla" / "__init__.py").write_text("shim_xla = 1\n", encoding="utf-8")
+            self._write_torch_metadata(source)
+            (source / "torch_dist_info" / "METADATA").write_text(
+                "Name: torch\nVersion: 2.11.0\n", encoding="utf-8"
+            )
+            self._write_flash_attn_metadata(source)
+            self._write_torchvision_metadata(source)
+            self._write_torchcodec_metadata(source)
+
+            # 1. Initial default deploy (without XLA).
+            deploy_module.deploy(target, resource_root=source)
+            self.assertTrue((target / deploy_module.MANIFEST_NAME).is_file())
+            self.assertTrue((target / "torch-2.11.0.dist-info" / "METADATA").is_file())
+
+            # 2. Version upgrade across all versioned compat distributions retires old .dist-info dirs.
+            (source / "torch" / "__init__.py").write_text("version = 2\n", encoding="utf-8")
+            (source / "torch_dist_info" / "METADATA").write_text(
+                "Name: torch\nVersion: 2.12.0\nSummary: upgraded\n", encoding="utf-8"
+            )
+            (source / "flash_attn_dist_info" / "METADATA").write_text(
+                "Name: flash-attn\nVersion: 2.8.0\n", encoding="utf-8"
+            )
+            (source / "torchvision_dist_info" / "METADATA").write_text(
+                "Name: torchvision\nVersion: 0.27.0\n", encoding="utf-8"
+            )
+            (source / "torchcodec_dist_info" / "METADATA").write_text(
+                "Name: torchcodec\nVersion: 0.11.0\n", encoding="utf-8"
+            )
+            deploy_module.deploy(target, resource_root=source)
+            self.assertEqual((target / "torch" / "__init__.py").read_text(encoding="utf-8"), "version = 2\n")
+            self.assertFalse((target / "torch-2.11.0.dist-info").exists())
+            self.assertFalse((target / "flash_attn-2.7.4.post1.dist-info").exists())
+            self.assertFalse((target / "torchvision-0.26.0.dist-info").exists())
+            self.assertFalse((target / "torchcodec-0.10.0.dist-info").exists())
+            self.assertTrue((target / "torch-2.12.0.dist-info" / "METADATA").is_file())
+            self.assertEqual(deploy_module.check_details(target, resource_root=source)[1], [])
+
+            discovered = list(importlib_metadata.distributions(path=[str(target)]))
+            by_name = {}
+            for dist in discovered:
+                by_name.setdefault(dist.metadata["Name"], []).append(dist.version)
+            self.assertEqual(by_name.get("torch"), ["2.12.0"])
+            self.assertEqual(by_name.get("flash-attn"), ["2.8.0"])
+            self.assertEqual(by_name.get("torchvision"), ["0.27.0"])
+            self.assertEqual(by_name.get("torchcodec"), ["0.11.0"])
+
+            # 3. Corrupted manifest fails closed before writing.
+            (target / deploy_module.MANIFEST_NAME).write_text("{corrupt", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "corrupted"):
+                deploy_module.deploy(target, resource_root=source)
+
+    def test_deploy_refuses_identical_unmanaged_files_and_preserves_external_xla(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source = base / "source"
+            (source / "torch").mkdir(parents=True)
+            (source / "torch" / "__init__.py").write_text("shim_torch = 1\n", encoding="utf-8")
+            (source / "stubs" / "torchaudio").mkdir(parents=True)
+            (source / "stubs" / "torchaudio" / "__init__.py").write_text("v = 1\n", encoding="utf-8")
+            (source / "stubs" / "torch_xla").mkdir(parents=True)
+            (source / "stubs" / "torch_xla" / "__init__.py").write_text("shim_xla = 1\n", encoding="utf-8")
+            self._write_torch_metadata(source)
+            self._write_flash_attn_metadata(source)
+            self._write_torchvision_metadata(source)
+            self._write_torchcodec_metadata(source)
+
+            # 1. Identical unmanaged torch/__init__.py in a fresh target must be refused.
+            fresh = base / "fresh"
+            (fresh / "torch").mkdir(parents=True)
+            (fresh / "torch" / "__init__.py").write_text("shim_torch = 1\n", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "unmanaged"):
+                deploy_module.deploy(fresh, resource_root=source)
+            self.assertFalse((fresh / deploy_module.MANIFEST_NAME).exists())
+
+            # 2. After default deploy, an identical unmanaged torch_xla must be
+            #    refused by --with-xla AND preserved untouched by default redeploy.
+            managed = base / "managed"
+            deploy_module.deploy(managed, resource_root=source)
+            ext_xla = managed / "torch_xla" / "__init__.py"
+            ext_xla.parent.mkdir()
+            ext_xla.write_text("shim_xla = 1\n", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "unmanaged"):
+                deploy_module.deploy(managed, resource_root=source, include_xla=True)
+            deploy_module.deploy(managed, resource_root=source, include_xla=False)
+            self.assertTrue(ext_xla.is_file())
+            self.assertEqual(ext_xla.read_text(encoding="utf-8"), "shim_xla = 1\n")
+
+            # 3. A wheel RECORD-owned torch_xla replacing a previously shim-owned
+            #    XLA file must block default redeploy from deleting it.
+            xla_target = base / "xla_owned_then_wheel"
+            deploy_module.deploy(xla_target, resource_root=source, include_xla=True)
+            xla_record = xla_target / "torch_xla-2.5.0.dist-info" / "RECORD"
+            xla_record.parent.mkdir()
+            xla_record.write_text("torch_xla/__init__.py,,\n", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "owned by torch_xla-2.5.0.dist-info"):
+                deploy_module.deploy(xla_target, resource_root=source, include_xla=False)
+            self.assertTrue((xla_target / "torch_xla" / "__init__.py").is_file())
+
+            # 4. Complete pre-manifest legacy default shim migrates cleanly,
+            #    while still refusing an identical unmanaged torch_xla on --with-xla.
+            legacy = base / "legacy"
+            deploy_module.deploy(legacy, resource_root=source)
+            (legacy / deploy_module.MANIFEST_NAME).unlink()
+            (legacy / "torch_xla").mkdir()
+            (legacy / "torch_xla" / "__init__.py").write_text("shim_xla = 1\n", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "unmanaged"):
+                deploy_module.deploy(legacy, resource_root=source, include_xla=True)
+            deploy_module.deploy(legacy, resource_root=source, include_xla=False)
+            self.assertTrue((legacy / deploy_module.MANIFEST_NAME).is_file())
+            self.assertTrue((legacy / "torch_xla" / "__init__.py").is_file())
+
+    def test_retirement_refuses_modified_xla_and_modified_obsolete_metadata(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source = base / "source"
+            (source / "torch").mkdir(parents=True)
+            (source / "torch" / "__init__.py").write_text("version = 1\n", encoding="utf-8")
+            (source / "stubs" / "torchaudio").mkdir(parents=True)
+            (source / "stubs" / "torchaudio" / "__init__.py").write_text("v = 1\n", encoding="utf-8")
+            (source / "stubs" / "torch_xla").mkdir(parents=True)
+            (source / "stubs" / "torch_xla" / "__init__.py").write_text("shim_xla = 1\n", encoding="utf-8")
+            self._write_torch_metadata(source)
+            (source / "torch_dist_info" / "METADATA").write_text(
+                "Name: torch\nVersion: 2.11.0\n", encoding="utf-8"
+            )
+            self._write_flash_attn_metadata(source)
+            self._write_torchvision_metadata(source)
+            self._write_torchcodec_metadata(source)
+
+            # 1. Modified previously-owned XLA file must refuse retirement before any write.
+            xla_target = base / "xla_modified"
+            deploy_module.deploy(xla_target, resource_root=source, include_xla=True)
+            manifest_before = (xla_target / deploy_module.MANIFEST_NAME).read_bytes()
+            xla_init = xla_target / "torch_xla" / "__init__.py"
+            xla_init.write_text("# locally maintained torch_xla\n", encoding="utf-8")
+            (source / "torch" / "__init__.py").write_text("version = 2\n", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "modified"):
+                deploy_module.deploy(xla_target, resource_root=source, include_xla=False)
+            self.assertEqual(xla_init.read_text(encoding="utf-8"), "# locally maintained torch_xla\n")
+            self.assertEqual((xla_target / "torch" / "__init__.py").read_text(encoding="utf-8"), "version = 1\n")
+            self.assertEqual((xla_target / deploy_module.MANIFEST_NAME).read_bytes(), manifest_before)
+
+            # 2. Modified obsolete METADATA during version upgrade must also refuse before any write.
+            (source / "torch" / "__init__.py").write_text("version = 1\n", encoding="utf-8")
+            meta_target = base / "meta_modified"
+            deploy_module.deploy(meta_target, resource_root=source, include_xla=False)
+            manifest_before_meta = (meta_target / deploy_module.MANIFEST_NAME).read_bytes()
+            old_meta = meta_target / "torch-2.11.0.dist-info" / "METADATA"
+            old_meta.write_text("Name: torch\nVersion: 2.11.0\nSummary: local edit\n", encoding="utf-8")
+            (source / "torch" / "__init__.py").write_text("version = 2\n", encoding="utf-8")
+            (source / "torch_dist_info" / "METADATA").write_text(
+                "Name: torch\nVersion: 2.12.0\n", encoding="utf-8"
+            )
+            with self.assertRaisesRegex(RuntimeError, "modified"):
+                deploy_module.deploy(meta_target, resource_root=source, include_xla=False)
+            self.assertEqual(
+                old_meta.read_text(encoding="utf-8"),
+                "Name: torch\nVersion: 2.11.0\nSummary: local edit\n",
+            )
+            self.assertFalse((meta_target / "torch-2.12.0.dist-info").exists())
+            self.assertEqual((meta_target / "torch" / "__init__.py").read_text(encoding="utf-8"), "version = 1\n")
+            self.assertEqual((meta_target / deploy_module.MANIFEST_NAME).read_bytes(), manifest_before_meta)
+
+    def test_interrupted_upgrade_rolls_back_and_recovers_on_redeploy(self):
+        import importlib.metadata as importlib_metadata
+
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source = base / "source"
+            (source / "torch").mkdir(parents=True)
+            (source / "torch" / "__init__.py").write_text("version = 1\n", encoding="utf-8")
+            (source / "stubs" / "torchaudio").mkdir(parents=True)
+            (source / "stubs" / "torchaudio" / "__init__.py").write_text("v = 1\n", encoding="utf-8")
+            (source / "stubs" / "torch_xla").mkdir(parents=True)
+            (source / "stubs" / "torch_xla" / "__init__.py").write_text("shim_xla = 1\n", encoding="utf-8")
+            self._write_torch_metadata(source)
+            (source / "torch_dist_info" / "METADATA").write_text(
+                "Name: torch\nVersion: 2.11.0\n", encoding="utf-8"
+            )
+            self._write_flash_attn_metadata(source)
+            self._write_torchvision_metadata(source)
+            self._write_torchcodec_metadata(source)
+
+            def _prepare_v2_source():
+                (source / "torch" / "__init__.py").write_text("version = 2\n", encoding="utf-8")
+                (source / "torch_dist_info" / "METADATA").write_text(
+                    "Name: torch\nVersion: 2.12.0\n", encoding="utf-8"
+                )
+
+            def _reset_v1_source():
+                (source / "torch" / "__init__.py").write_text("version = 1\n", encoding="utf-8")
+                (source / "torch_dist_info" / "METADATA").write_text(
+                    "Name: torch\nVersion: 2.11.0\n", encoding="utf-8"
+                )
+
+            # 1. Fault during copy/publish rolls back cleanly and redeploy succeeds.
+            t_copy = base / "fault_copy"
+            _reset_v1_source()
+            deploy_module.deploy(t_copy, resource_root=source)
+            _prepare_v2_source()
+            real_replace = os.replace
+
+            def fail_on_v2_meta(src, dst):
+                if str(dst).endswith(os.path.join("torch-2.12.0.dist-info", "METADATA")):
+                    raise OSError("copy/publish interrupted")
+                return real_replace(src, dst)
+
+            with mock.patch.object(deploy_module.os, "replace", side_effect=fail_on_v2_meta):
+                with self.assertRaisesRegex(OSError, "copy/publish interrupted"):
+                    deploy_module.deploy(t_copy, resource_root=source)
+            self.assertEqual((t_copy / "torch" / "__init__.py").read_text(encoding="utf-8"), "version = 1\n")
+            self.assertTrue((t_copy / "torch-2.11.0.dist-info" / "METADATA").is_file())
+            self.assertFalse((t_copy / "torch-2.12.0.dist-info").exists())
+            self.assertFalse((t_copy / deploy_module.PENDING_MANIFEST_NAME).exists())
+            deploy_module.deploy(t_copy, resource_root=source)
+            self.assertEqual((t_copy / "torch" / "__init__.py").read_text(encoding="utf-8"), "version = 2\n")
+            self.assertFalse((t_copy / "torch-2.11.0.dist-info").exists())
+
+            # 2. Fault during retirement rolls back cleanly and redeploy succeeds.
+            t_retire = base / "fault_retire"
+            _reset_v1_source()
+            deploy_module.deploy(t_retire, resource_root=source)
+            _prepare_v2_source()
+            with mock.patch.object(
+                deploy_module, "_retire_obsolete_files", side_effect=OSError("retire interrupted")
+            ):
+                with self.assertRaisesRegex(OSError, "retire interrupted"):
+                    deploy_module.deploy(t_retire, resource_root=source)
+            self.assertEqual((t_retire / "torch" / "__init__.py").read_text(encoding="utf-8"), "version = 1\n")
+            self.assertTrue((t_retire / "torch-2.11.0.dist-info" / "METADATA").is_file())
+            self.assertFalse((t_retire / "torch-2.12.0.dist-info").exists())
+            deploy_module.deploy(t_retire, resource_root=source)
+            self.assertFalse((t_retire / "torch-2.11.0.dist-info").exists())
+            self.assertTrue((t_retire / "torch-2.12.0.dist-info" / "METADATA").is_file())
+
+            # 3. Fault during final manifest replacement rolls back cleanly and redeploy succeeds.
+            t_manifest = base / "fault_manifest"
+            _reset_v1_source()
+            deploy_module.deploy(t_manifest, resource_root=source)
+            _prepare_v2_source()
+            with mock.patch.object(
+                deploy_module, "_write_manifest", side_effect=OSError("manifest write failed")
+            ):
+                with self.assertRaisesRegex(OSError, "manifest write failed"):
+                    deploy_module.deploy(t_manifest, resource_root=source)
+            self.assertEqual((t_manifest / "torch" / "__init__.py").read_text(encoding="utf-8"), "version = 1\n")
+            self.assertTrue((t_manifest / "torch-2.11.0.dist-info" / "METADATA").is_file())
+            self.assertFalse((t_manifest / "torch-2.12.0.dist-info").exists())
+            deploy_module.deploy(t_manifest, resource_root=source)
+            dists = [
+                d.version for d in importlib_metadata.distributions(path=[str(t_manifest)])
+                if d.metadata["Name"] == "torch"
+            ]
+            self.assertEqual(dists, ["2.12.0"])
+
+            # 4. Simulated hard crash (no rollback ran, pending journal + v2 files left on disk):
+            #    subsequent deploy recovers cleanly while still refusing arbitrary unmanaged files.
+            t_crash = base / "hard_crash"
+            _reset_v1_source()
+            deploy_module.deploy(t_crash, resource_root=source)
+            _prepare_v2_source()
+            # Simulate crash right after writing v2 files + pending journal but before manifest replace.
+            v2_plan = deploy_module._plan(t_crash, resource_root=source, include_xla=False)
+            pending_map = {}
+            for src, dst in v2_plan:
+                Path(dst).parent.mkdir(parents=True, exist_ok=True)
+                Path(dst).write_bytes(Path(src).read_bytes())
+                rel = os.path.relpath(dst, t_crash).replace(os.sep, "/")
+                pending_map[rel] = deploy_module._sha256(dst)
+            deploy_module._write_pending_journal(t_crash, pending_map)
+            # Place an unrelated unmanaged torch_xla file to prove recovery does not adopt it.
+            (t_crash / "torch_xla").mkdir()
+            (t_crash / "torch_xla" / "__init__.py").write_text("shim_xla = 1\n", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "unmanaged"):
+                deploy_module.deploy(t_crash, resource_root=source, include_xla=True)
+            # Default recovery deploy succeeds, cleans up v1 metadata and pending journal, keeps external XLA.
+            deploy_module.deploy(t_crash, resource_root=source, include_xla=False)
+            self.assertFalse((t_crash / "torch-2.11.0.dist-info").exists())
+            self.assertTrue((t_crash / "torch-2.12.0.dist-info" / "METADATA").is_file())
+            self.assertFalse((t_crash / deploy_module.PENDING_MANIFEST_NAME).exists())
+            self.assertTrue((t_crash / "torch_xla" / "__init__.py").is_file())
+
+    def test_mid_retirement_failure_restores_all_previously_retired_files(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source = base / "source"
+            target = base / "target"
+            (source / "torch").mkdir(parents=True)
+            (source / "torch" / "__init__.py").write_text("version = 1\n", encoding="utf-8")
+            (source / "stubs" / "torchaudio").mkdir(parents=True)
+            (source / "stubs" / "torchaudio" / "__init__.py").write_text("v = 1\n", encoding="utf-8")
+            self._write_torch_metadata(source)
+            (source / "torch_dist_info" / "METADATA").write_text(
+                "Name: torch\nVersion: 2.11.0\n", encoding="utf-8"
+            )
+            self._write_flash_attn_metadata(source)
+            self._write_torchvision_metadata(source)
+            self._write_torchcodec_metadata(source)
+
+            deploy_module.deploy(target, resource_root=source)
+            v1_meta_bytes = (target / "torch-2.11.0.dist-info" / "METADATA").read_bytes()
+            v1_top_bytes = (target / "torch-2.11.0.dist-info" / "top_level.txt").read_bytes()
+            manifest_before = (target / deploy_module.MANIFEST_NAME).read_bytes()
+
+            (source / "torch" / "__init__.py").write_text("version = 2\n", encoding="utf-8")
+            (source / "torch_dist_info" / "METADATA").write_text(
+                "Name: torch\nVersion: 2.12.0\n", encoding="utf-8"
+            )
+
+            real_replace = os.replace
+
+            def fail_on_second_retirement(src, dst):
+                if Path(dst).name == "retire_1":
+                    raise OSError("retire_1 failed mid-retirement")
+                return real_replace(src, dst)
+
+            with mock.patch.object(deploy_module.os, "replace", side_effect=fail_on_second_retirement):
+                with self.assertRaisesRegex(OSError, "retire_1 failed mid-retirement"):
+                    deploy_module.deploy(target, resource_root=source)
+
+            # Both previously retired file (retire_0) and unretired file (retire_1) are intact.
+            self.assertEqual((target / "torch" / "__init__.py").read_text(encoding="utf-8"), "version = 1\n")
+            self.assertEqual((target / "torch-2.11.0.dist-info" / "METADATA").read_bytes(), v1_meta_bytes)
+            self.assertEqual((target / "torch-2.11.0.dist-info" / "top_level.txt").read_bytes(), v1_top_bytes)
+            self.assertFalse((target / "torch-2.12.0.dist-info").exists())
+            self.assertEqual((target / deploy_module.MANIFEST_NAME).read_bytes(), manifest_before)
+
+    def test_crash_then_failed_recovery_preserves_journal_for_retry_and_double_fault_preserves_backups(self):
+        import json
+        import re
+
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source = base / "source"
+            (source / "torch").mkdir(parents=True)
+            (source / "torch" / "__init__.py").write_text("version = 1\n", encoding="utf-8")
+            (source / "stubs" / "torchaudio").mkdir(parents=True)
+            (source / "stubs" / "torchaudio" / "__init__.py").write_text("v = 1\n", encoding="utf-8")
+            self._write_torch_metadata(source)
+            (source / "torch_dist_info" / "METADATA").write_text(
+                "Name: torch\nVersion: 2.11.0\n", encoding="utf-8"
+            )
+            self._write_flash_attn_metadata(source)
+            self._write_torchvision_metadata(source)
+            self._write_torchcodec_metadata(source)
+
+            # 1. Crash -> failed recovery (manifest failure) -> successful retry (P1-4).
+            t_retry = base / "crash_failed_recovery"
+            deploy_module.deploy(t_retry, resource_root=source)
+            (source / "torch" / "__init__.py").write_text("version = 2\n", encoding="utf-8")
+            (source / "torch_dist_info" / "METADATA").write_text(
+                "Name: torch\nVersion: 2.12.0\n", encoding="utf-8"
+            )
+            v2_plan = deploy_module._plan(t_retry, resource_root=source, include_xla=False)
+            pending_map = {}
+            for src, dst in v2_plan:
+                Path(dst).parent.mkdir(parents=True, exist_ok=True)
+                Path(dst).write_bytes(Path(src).read_bytes())
+                rel = os.path.relpath(dst, t_retry).replace(os.sep, "/")
+                pending_map[rel] = deploy_module._sha256(dst)
+            deploy_module._write_pending_journal(t_retry, pending_map)
+            original_journal = (t_retry / deploy_module.PENDING_MANIFEST_NAME).read_bytes()
+
+            with mock.patch.object(
+                deploy_module, "_write_manifest", side_effect=OSError("recovery manifest failed")
+            ):
+                with self.assertRaisesRegex(OSError, "recovery manifest failed"):
+                    deploy_module.deploy(t_retry, resource_root=source)
+            # Journal must be preserved intact after failed recovery rollback!
+            self.assertEqual(
+                (t_retry / deploy_module.PENDING_MANIFEST_NAME).read_bytes(),
+                original_journal,
+            )
+            # Subsequent retry recovers cleanly.
+            deploy_module.deploy(t_retry, resource_root=source)
+            self.assertFalse((t_retry / "torch-2.11.0.dist-info").exists())
+            self.assertTrue((t_retry / "torch-2.12.0.dist-info" / "METADATA").is_file())
+            self.assertFalse((t_retry / deploy_module.PENDING_MANIFEST_NAME).exists())
+
+            # 2. Double fault: manifest failure + restoration failure preserves unrecovered backup (P1-5).
+            (source / "torch" / "__init__.py").write_text("version = 1\n", encoding="utf-8")
+            (source / "torch_dist_info" / "METADATA").write_text(
+                "Name: torch\nVersion: 2.11.0\n", encoding="utf-8"
+            )
+            t_double = base / "double_fault"
+            deploy_module.deploy(t_double, resource_root=source)
+            (source / "torch" / "__init__.py").write_text("version = 2\n", encoding="utf-8")
+            (source / "torch_dist_info" / "METADATA").write_text(
+                "Name: torch\nVersion: 2.12.0\n", encoding="utf-8"
+            )
+
+            real_replace = os.replace
+            torch_init_dst = str((t_double / "torch" / "__init__.py").resolve())
+
+            def fail_restore_torch_init(src, dst):
+                if os.path.realpath(dst) == torch_init_dst and "backup" in str(src):
+                    raise OSError("restore torch/__init__.py denied")
+                return real_replace(src, dst)
+
+            with mock.patch.object(
+                deploy_module, "_write_manifest", side_effect=OSError("manifest commit failed")
+            ), mock.patch.object(
+                deploy_module.os, "replace", side_effect=fail_restore_torch_init
+            ):
+                with self.assertRaises(RuntimeError) as caught:
+                    deploy_module.deploy(t_double, resource_root=source)
+
+            exc = caught.exception
+            self.assertIsInstance(exc.__cause__, OSError)
+            self.assertIn("manifest commit failed", str(exc.__cause__))
+            message = str(exc)
+            self.assertIn("manifest commit failed", message)
+            self.assertIn("restore torch/__init__.py denied", message)
+            self.assertIn("preserved backups in ", message)
+            match = re.search(r"preserved backups in ([^ ]+)", message)
+            self.assertIsNotNone(match, message)
+            recovery_dir = Path(match.group(1))
+            self.assertTrue(recovery_dir.is_dir())
+            rec_manifest = json.loads((recovery_dir / "recovery_manifest.json").read_text(encoding="utf-8"))
+            self.assertIn("torch/__init__.py", rec_manifest["backups"].values())
+            for fname, rel in rec_manifest["backups"].items():
+                if rel == "torch/__init__.py":
+                    self.assertEqual((recovery_dir / fname).read_text(encoding="utf-8"), "version = 1\n")
+
+    def test_late_crash_before_or_after_manifest_commit_still_prunes_obsolete_dirs(self):
+        import importlib.metadata as importlib_metadata
+        from importlib.machinery import PathFinder
+
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source = base / "source"
+            (source / "torch").mkdir(parents=True)
+            (source / "stubs" / "torchaudio").mkdir(parents=True)
+            (source / "stubs" / "torchaudio" / "__init__.py").write_text("v = 1\n", encoding="utf-8")
+            (source / "stubs" / "torch_xla").mkdir(parents=True)
+            (source / "stubs" / "torch_xla" / "__init__.py").write_text("shim_xla = 1\n", encoding="utf-8")
+            self._write_torch_metadata(source)
+            self._write_flash_attn_metadata(source)
+            self._write_torchvision_metadata(source)
+            self._write_torchcodec_metadata(source)
+
+            for case in ("before_manifest_commit", "after_manifest_commit"):
+                with self.subTest(crash_boundary=case):
+                    target = base / ("late_crash_" + case)
+                    (source / "torch" / "__init__.py").write_text("version = 1\n", encoding="utf-8")
+                    (source / "torch_dist_info" / "METADATA").write_text(
+                        "Name: torch\nVersion: 2.11.0\n", encoding="utf-8"
+                    )
+                    deploy_module.deploy(target, resource_root=source, include_xla=True)
+                    # Also plant a cached bytecode dir inside torch_xla to mimic post-import state.
+                    xla_cache = target / "torch_xla" / "__pycache__"
+                    xla_cache.mkdir()
+                    (xla_cache / "__init__.cpython-311.pyc").write_bytes(b"pyc")
+
+                    # Prepare v2 upgrade with XLA disabled.
+                    (source / "torch" / "__init__.py").write_text("version = 2\n", encoding="utf-8")
+                    (source / "torch_dist_info" / "METADATA").write_text(
+                        "Name: torch\nVersion: 2.12.0\n", encoding="utf-8"
+                    )
+                    v2_plan = deploy_module._plan(target, resource_root=source, include_xla=False)
+                    pending_files = {}
+                    for src, dst in v2_plan:
+                        Path(dst).parent.mkdir(parents=True, exist_ok=True)
+                        Path(dst).write_bytes(Path(src).read_bytes())
+                        rel = os.path.relpath(dst, target).replace(os.sep, "/")
+                        pending_files[rel] = deploy_module._sha256(dst)
+                    retired_rels = [
+                        "torch-2.11.0.dist-info/METADATA",
+                        "torch-2.11.0.dist-info/top_level.txt",
+                        "torch_xla/__init__.py",
+                    ]
+                    deploy_module._write_pending_journal(
+                        target, pending_files, retire_rels=retired_rels
+                    )
+                    # Simulate retirement moves having completed (files gone, empty/pycache dirs left).
+                    for rel in retired_rels:
+                        (target / rel).unlink()
+                    if case == "after_manifest_commit":
+                        deploy_module._write_manifest(target, v2_plan)
+
+                    # Confirm the broken intermediate state exists before recovery.
+                    self.assertTrue((target / "torch-2.11.0.dist-info").is_dir())
+                    self.assertTrue((target / "torch_xla").is_dir())
+                    self.assertTrue((target / deploy_module.PENDING_MANIFEST_NAME).is_file())
+
+                    # Redeploy recovers completely and prunes obsolete dist-info and torch_xla dirs.
+                    deploy_module.deploy(target, resource_root=source, include_xla=False)
+                    self.assertFalse((target / "torch-2.11.0.dist-info").exists())
+                    self.assertFalse((target / "torch_xla").exists())
+                    self.assertFalse((target / deploy_module.PENDING_MANIFEST_NAME).exists())
+                    torch_dists = [
+                        d.version
+                        for d in importlib_metadata.distributions(path=[str(target)])
+                        if d.metadata["Name"] == "torch" or "torch-2." in str(d._path)
+                    ]
+                    self.assertEqual(torch_dists, ["2.12.0"])
+                    self.assertIsNone(PathFinder.find_spec("torch_xla", [str(target)]))
+
     def test_repeated_deploy_is_byte_identical(self):
         target = self._deployed_target()
         first = {
