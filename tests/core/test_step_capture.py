@@ -991,6 +991,73 @@ class TestStepCaptureCuda(TestStepCapture):
     def tearDown(self):
         jt.flags.use_cuda = self._use_cuda
 
+    def test_cuda_indexed_write_with_live_physical_windows(self):
+        with jt.no_grad():
+            x = jt.zeros((4, 8), dtype="float32").sync()
+            first = x._physical_storage_window()
+            second = x._physical_storage_window()
+            row = jt.full((1, 8), 7.0, dtype="float32").sync()
+            index = jt.array([2]).int64().sync()
+            saved = first._saved_storage_version()[2]
+            version = first._autograd_version()
+            with jt.flag_scope(keep_graph=1):
+                self.assertFalse(x._try_indexed_storage_write(row, [index], [0]))
+            # An overlapping source is never safe, even with matching versions.
+            all_rows = jt.arange(4).int64().sync()
+            self.assertFalse(x._try_indexed_storage_write(x, [all_rows], [0]))
+            self.assertEqual(first._saved_storage_version()[2], saved)
+            self.assertEqual(first._autograd_version(), version)
+            self.assertTrue(x._try_indexed_storage_write(row, [index], [0]))
+            # Both version counters must advance immediately before any host readback.
+            for window in (first, second):
+                self.assertEqual(window._saved_storage_version()[2], saved + 1)
+                self.assertEqual(window._autograd_version(), version + 1)
+
+            # Repeated async writes through live physical windows must keep working
+            # and advance both versions again before readback.
+            row2 = jt.full((1, 8), 11.0, dtype="float32").sync()
+            index2 = jt.array([1]).int64().sync()
+            self.assertTrue(x._try_indexed_storage_write(row2, [index2], [0]))
+            for window in (first, second):
+                self.assertEqual(window._saved_storage_version()[2], saved + 2)
+                self.assertEqual(window._autograd_version(), version + 2)
+
+            # A non-physical shared sibling must be rejected without bumping versions.
+            with jt.flag_scope(eager_storage_views=1):
+                sibling = x[:2]
+                self.assertFalse(x._try_indexed_storage_write(row, [index], [0]))
+                self.assertEqual(first._saved_storage_version()[2], saved + 2)
+                self.assertEqual(first._autograd_version(), version + 2)
+                del sibling
+
+            # With eager_storage_views=0, create and sync RHS *before* constructing
+            # perm so weak-sync does not materialize perm prematurely. Test both
+            # genuinely pending and materialized perm cases separately.
+            col = jt.full((1, 4), 3.0, dtype="float32").sync()
+            with jt.flag_scope(eager_storage_views=0):
+                perm = x._storage_permute((1, 0))
+                self.assertFalse(perm.is_finished)
+                self.assertFalse(perm._try_indexed_storage_write(col, [index], [0]))
+                self.assertFalse(x._try_indexed_storage_write(row, [index], [0]))
+                self.assertEqual(first._saved_storage_version()[2], saved + 2)
+                self.assertEqual(first._autograd_version(), version + 2)
+                perm.sync()
+                self.assertTrue(perm.is_finished)
+                self.assertFalse(perm._try_indexed_storage_write(col, [index], [0]))
+                self.assertFalse(x._try_indexed_storage_write(row, [index], [0]))
+                self.assertEqual(first._saved_storage_version()[2], saved + 2)
+                self.assertEqual(first._autograd_version(), version + 2)
+                del perm
+
+            del x
+            expected = np.zeros((4, 8), dtype=np.float32)
+            expected[1] = 11.0
+            expected[2] = 7.0
+            for window in (first, second):
+                np.testing.assert_array_equal(window.numpy(), expected.ravel())
+                self.assertEqual(window._saved_storage_version()[2], saved + 2)
+                self.assertEqual(window._autograd_version(), version + 2)
+
     def test_cuda_output_snapshots_survive_replay_and_invalidation(self):
         with jt.no_grad():
             captured = jt.capture_step(lambda value: value * 2 + 1)
