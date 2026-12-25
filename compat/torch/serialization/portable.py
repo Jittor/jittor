@@ -397,14 +397,15 @@ def _snapshot_storages(obj):
     return values, shared_storages, tensor_groups
 
 
-def save(obj, f, *a, **k):
+def save(obj, f, pickle_module=_pickle, pickle_protocol=None, *a, **k):
+    # The third positional argument is pickle_module, the fourth is the protocol.
     snapshots, shared_storages, tensor_groups = _snapshot_storages(obj)
     portable = _to_portable(obj, snapshots, shared_storages, _tensor_groups=tensor_groups)
     if hasattr(f, "write"):
-        _pickle.dump(portable, f)
+        _pickle.dump(portable, f, protocol=pickle_protocol)
         return
     with open(f, "wb") as fh:
-        _pickle.dump(portable, fh)
+        _pickle.dump(portable, fh, protocol=pickle_protocol)
 
 
 def _as_typed_storage_flat(backing, target_dtype, g):
