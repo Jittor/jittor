@@ -21,7 +21,8 @@ struct Searcher {
     Searcher(OpCompiler* oc);
     void reset();
     int64_t get_time_of_current_choices();
-    void search(const loop_option_candidates_t& candidates);
+    // Returns true when a measured choice was installed in the op and its key.
+    bool search(const loop_option_candidates_t& candidates);
 };
 
 }
