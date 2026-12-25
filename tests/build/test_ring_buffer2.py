@@ -6,6 +6,7 @@
 # This file is subject to the terms and conditions defined in
 # file 'LICENSE.txt', which is part of this source code package.
 # ***************************************************************
+import os
 import jittor as jt
 import unittest
 import numpy as np
@@ -88,6 +89,118 @@ def test_ring_buffer():
         exc_type=RuntimeError,
         match="Buffer size too small",
     )
+
+
+@pytest.mark.parametrize("keep_numpy", [False, True])
+def test_ring_buffer_reuses_unaligned_slots_for_packed_and_spilled_shapes(keep_numpy):
+    ring = jt.RingBuffer(1024)
+    ring.keep_numpy_array(keep_numpy)
+    values = np.arange(24, dtype=np.float32).reshape(4, 6)
+    high_rank = values.reshape((1,) * 10 + values.shape)
+    for step in range(16):
+        for item in (values, high_rank, high_rank[..., ::2], jt.array(high_rank)):
+            ring.push(item)
+            received = ring.pop()
+            assert isinstance(received, np.ndarray) == (keep_numpy and isinstance(item, np.ndarray))
+            actual = received if isinstance(received, np.ndarray) else received.numpy()
+            expected = item if isinstance(item, np.ndarray) else item.numpy()
+            assert actual.dtype == expected.dtype
+            np.testing.assert_array_equal(actual, expected)
+        ring.push(("cycle" * step, step))
+        assert tuple(ring.pop()) == ("cycle" * step, step)
+    assert ring.total_pop() == ring.total_push() > 1024 * 4
+
+
+def test_ring_buffer_preserves_logical_order_for_strided_and_broadcast_vars():
+    ring = jt.RingBuffer(1 << 16)
+    base = jt.array(np.arange(12, dtype=np.float32).reshape(3, 4)).sync()
+    transposed = base.transpose(1, 0).sync()
+    sliced = base[::2, 1::2].sync()
+    row = jt.array(np.array([10.0, 20.0, 30.0], dtype=np.float32)).sync()
+    broadcasted = row.broadcast((5, 3)).sync()
+    scalar_bcast = jt.array(np.array([7.5], dtype=np.float32)).broadcast((4, 4)).sync()
+    high_rank_t = jt.array(
+        np.arange(24, dtype=np.float32).reshape((1,) * 9 + (3, 8))
+    ).transpose(*range(9), 10, 9).sync()
+
+    cases = [
+        ("transposed", transposed, np.arange(12, dtype=np.float32).reshape(3, 4).T),
+        ("sliced", sliced, np.arange(12, dtype=np.float32).reshape(3, 4)[::2, 1::2]),
+        ("broadcasted", broadcasted, np.broadcast_to(np.array([10.0, 20.0, 30.0], dtype=np.float32), (5, 3))),
+        ("scalar_bcast", scalar_bcast, np.full((4, 4), 7.5, dtype=np.float32)),
+        ("high_rank_t", high_rank_t, np.arange(24, dtype=np.float32).reshape((1,) * 9 + (3, 8)).swapaxes(-1, -2)),
+    ]
+    for _name, var, expected in cases:
+        ring.push(var)
+        popped = ring.pop()
+        assert tuple(popped.shape) == expected.shape
+        np.testing.assert_array_equal(popped.numpy(), expected)
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="POSIX multiprocess RingBuffer IPC test")
+def test_ring_buffer_multiprocess_ipc_spilled_and_strided_vars():
+    import subprocess
+    import sys
+    import textwrap
+
+    # Run the fork-based multiprocess IPC test in a fresh CPU subprocess so
+    # an already-initialized CUDA context in the parent pytest process is never
+    # forked across os.fork().
+    script = textwrap.dedent("""
+        import multiprocessing as mp
+        import numpy as np
+        import jittor as jt
+
+        ring = jt.RingBuffer(1 << 16)
+        ctx = mp.get_context("fork")
+
+        def _producer(rb):
+            try:
+                base = jt.array(np.arange(12, dtype=np.float32).reshape(3, 4)).sync()
+                rb.push(base.transpose(1, 0).sync())
+                rb.push(jt.array(np.array([1.0, 2.0, 3.0], dtype=np.float32)).broadcast((4, 3)).sync())
+                spilled = np.arange(24, dtype=np.float32).reshape((1,) * 10 + (4, 6))
+                rb.push(jt.array(spilled).transpose(*range(10), 11, 10).sync())
+            except BaseException as exc:
+                rb.push(("__error__", repr(exc)))
+
+        proc = ctx.Process(target=_producer, args=(ring,))
+        proc.start()
+        items = []
+        try:
+            for _ in range(3):
+                item = ring.pop()
+                if isinstance(item, tuple) and len(item) == 2 and item[0] == "__error__":
+                    raise AssertionError(f"producer child failed: {item[1]}")
+                items.append(item)
+        finally:
+            proc.join(timeout=30)
+            if proc.is_alive():
+                proc.terminate()
+                proc.join(timeout=5)
+        assert proc.exitcode == 0, f"producer exited with {proc.exitcode}"
+        got_t, got_b, got_s = items
+        np.testing.assert_array_equal(got_t.numpy(), np.arange(12, dtype=np.float32).reshape(3, 4).T)
+        np.testing.assert_array_equal(
+            got_b.numpy(),
+            np.broadcast_to(np.array([1.0, 2.0, 3.0], dtype=np.float32), (4, 3)),
+        )
+        np.testing.assert_array_equal(
+            got_s.numpy(),
+            np.arange(24, dtype=np.float32).reshape((1,) * 10 + (4, 6)).swapaxes(-1, -2),
+        )
+    """)
+    env = dict(os.environ)
+    env["JT_USE_CUDA"] = "0"
+    env["use_cuda"] = "0"
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
 
 
 class TestRingBuffer(unittest.TestCase):
