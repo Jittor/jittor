@@ -8,6 +8,7 @@
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
 #pragma once
+#include <atomic>
 #include "core/common.h"
 
 namespace jittor {
@@ -17,6 +18,12 @@ namespace jittor {
 // kind of lock on the same open file description, and share one _has_lock.
 // @pyjt(set_lock_fd)
 void set_lock_fd(int64 fd, bool has_lock);
+
+// Seconds until the next POSIX flock attempt, bounded by any finite deadline.
+double build_lock_retry_delay(double waited, double timeout);
+
+// Remaining POSIX handoff window in seconds after the last outer hold.
+double build_lock_reentry_delay(double held, double idle);
 
 void lock();
 
@@ -34,7 +41,7 @@ void lock_release();
 // @pyjt(lock_is_held)
 bool lock_is_held();
 
-EXTERN_LIB int _has_lock;
+EXTERN_LIB std::atomic<int> _has_lock;
 
 // Take the build lock for a scope, from any thread.
 //

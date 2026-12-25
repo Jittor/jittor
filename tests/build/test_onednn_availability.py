@@ -72,5 +72,18 @@ class TestSourceBuildAvailable(unittest.TestCase):
                                       download=None, safe_extract=None)
 
 
+class TestUnbuiltOneDnnInNoBuildMode(unittest.TestCase):
+    def test_default_keeps_generic_kernels_and_explicit_request_reaches_loader(self):
+        from jittor.build import compile_extern
+
+        for settings, expected in (({}, False), ({"JT_BUILD_USE_MKL": "1"}, True)):
+            with self.subTest(settings=settings), \
+                 mock.patch.dict(compile_extern.os.environ, settings, clear=True), \
+                 mock.patch.object(compile_extern, "_mkl_obtainable_answer", None), \
+                 mock.patch.object(compile_extern, "build_is_allowed", return_value=False), \
+                 mock.patch.object(onednn, "source_build_available", return_value=False):
+                self.assertEqual(compile_extern._mkl_obtainable(), expected)
+
+
 if __name__ == "__main__":
     unittest.main()
