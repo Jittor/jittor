@@ -50,6 +50,36 @@ def _checkpoint_tensor(value, reference, *, preserve_dtype=False):
     return g.tensor(value, dtype=value.dtype if preserve_dtype else reference.dtype, device=target).detach()
 
 
+def _iter_full_tensors(params, device):
+    """Read contiguous runs of flat FSDP shards from the same gather."""
+    from .dtensor import DTensor
+
+    # The caller owns a fresh state dict. Never keep a gather across exports,
+    # different flat buffers, groups, or a transition to an ordinary tensor.
+    last_state = last_buffer = last_group = full = None
+    for name, param in params.items():
+        distributed = isinstance(param, DTensor)
+        value = param.to(device, non_blocking=True) if distributed else param
+        method = value.full_tensor if distributed else None
+        if (type(method) is shard._ShardTensorMethod and method.role == "shard"
+                and method.function is shard._fsdp_var_full_tensor and method.entry is not None):
+            state, entry = method.state(), method.entry()
+            if (state is not None and entry is not None and state.true_fsdp_initialized
+                    and state.true_fsdp_flat and not state.true_fsdp_unsharded
+                    and state.true_fsdp_world_size == 2 and value.device.type == "cuda"
+                    and entry.shard is value):
+                buf = state.true_fsdp_flat_shard
+                group = getattr(state, "shard_group", None)
+                if state is not last_state or buf is not last_buffer or group is not last_group:
+                    full = None
+                    full = common._all_gather_shards(buf, group)
+                    last_state, last_buffer, last_group = state, buf, group
+                yield name, common._slice_flat(full, entry.flat_offset, entry.numel).reshape(entry.shape)
+                continue
+        last_state = last_buffer = last_group = full = None
+        yield name, method() if distributed else value
+
+
 def _get_full_state_dict(module):
     result = {}
     flat_cache = {}

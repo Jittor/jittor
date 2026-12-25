@@ -213,6 +213,20 @@ def _unflatten(state, model, optimizers):
     return result
 
 
+def iter_full_tensors(params, device):
+    """Stream an ordered, read-only state mapping for distributed inference.
+
+    All ranks must consume the same keys in order without modifying the
+    parameters or returned views during iteration. Adjacent flat CUDA
+    parameters may share one gathered buffer. Plain entries pass through.
+    No gathered buffer is cached on the module or reused across iterators.
+    """
+    provider = fsdp_hooks.provider()
+    if provider is None:
+        return iter(params.items())
+    return provider._iter_full_tensors(params, device)
+
+
 def get_model_state_dict(model, *, submodules=None, options=None):
     options = _options(options)
     model = _unwrapped_model(model)

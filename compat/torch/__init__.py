@@ -88,6 +88,7 @@ from .installers import (
 )
 from . import serialization
 from . import checkpoint_io
+from .checkpoint_state import iter_full_tensors
 from ..diagnostics import swallowed
 
 
@@ -442,6 +443,7 @@ __all__ = [
     "install",
     "namespace_owner",
     "reconcile_optimizer_state",
+    "iter_full_tensors",
     "nested_tensor_type",
     "nested_tensor_rebuild",
 ]
