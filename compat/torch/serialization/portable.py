@@ -282,12 +282,39 @@ def _snapshot_storage(value):
     return _Storage(value)
 
 
-def _fetch_arrays(tensors):
+def _owned_snapshot(array):
+    # Only arrays that own their memory can outlive the fetch unchanged.
+    if type(array) is np.ndarray and array.flags.owndata:
+        return array
+    return np.array(array, copy=True)
+
+
+def _fetch_arrays(tensors, *, storage_snapshot=False):
     """Submit a single fetch after materializing contiguous inputs, then await publication."""
     if not tensors:
         return ()
     operands = [t if _snapshot_is_contiguous(t) else t.contiguous() for t in tensors]
-    jt.sync(operands, device_sync=False, weak_sync=False)
+    stage = _os_pickle.environ.get("JITTOR_TORCH_CUDA_SNAPSHOT", "0") if storage_snapshot else "0"
+    if stage not in ("0", "1"):
+        raise ValueError("JITTOR_TORCH_CUDA_SNAPSHOT must be 0 or 1")
+    jt.sync(operands, device_sync=stage == "1", weak_sync=False)
+    staged = {}
+    if stage == "1":
+        from ._cuda_snapshot import capture
+        staged = capture(get_install_context(jt).target_namespace, operands)
+    pending = [t for i, t in enumerate(operands) if i not in staged] if staged else operands
+    arrays = _fetch_synced_arrays(pending) if pending else ()
+    if len(arrays) != len(pending):
+        raise RuntimeError("checkpoint tensor fetch did not complete")
+    if not storage_snapshot:
+        return arrays
+    # Preserve input order even when only some operands use pinned storage.
+    ordinary = iter(arrays)
+    return tuple(staged[i] if i in staged else _owned_snapshot(next(ordinary))
+                 for i in range(len(operands)))
+
+
+def _fetch_synced_arrays(operands):
     done = _Event()
     captured = None
 
@@ -386,9 +413,8 @@ def _snapshot_storages(obj):
             fetch_vars.append(v)
     values = {}
     shared_storages = {}
-    arrays = _fetch_arrays(fetch_vars)
-    for (kind, key), array in zip(fetch_keys, arrays):
-        copied = np.array(array, copy=True)
+    arrays = _fetch_arrays(fetch_vars, storage_snapshot=True)
+    for (kind, key), copied in zip(fetch_keys, arrays):
         if kind == "storage":
             dt_name, dev_name = storage_meta[key]
             shared_storages[key] = {"data": copied, "dtype": dt_name, "device": dev_name}
