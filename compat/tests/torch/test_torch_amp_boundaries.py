@@ -213,6 +213,65 @@ class TestAmpBoundaries(cu.JittorTestCase):
         self.assertEqual(parameter.grad.item(), 1.)
 
     @_no_fallbacks
+    def test_unscale_walks_once_and_validates_before_any_write(self, device):
+        p, optimizer, scaler = _scaler_case(device, 4., 8.)
+        q = torch.nn.Parameter(torch.ones(2, dtype=torch.float16, device=device))
+        q.grad = torch.ones_like(q)
+        optimizer.add_param_group({"params": [q]})
+        with self.assertRaisesRegex(ValueError, "unscale FP16 gradients"):
+            scaler.unscale_(optimizer)
+        self.assertEqual(p.grad.item(), 8.)
+        q.grad = None
+        from unittest.mock import patch
+        with patch.object(scaler, "_grads", wraps=scaler._grads) as collect:
+            scaler.unscale_(optimizer)
+            collect.assert_called_once_with(optimizer)
+        self.assertEqual(p.grad.item(), 2.)
+
+    @_no_fallbacks
+    def test_cuda_unscale_on_user_stream(self, device):
+        if device != "cuda":
+            self.skipTest("requires CUDA streams")
+        from jittor.amp.grad_scaler import _try_unscale
+
+        def delay():
+            return jt.code((1,), "int32", [], cuda_header=r"""
+                __global__ void amp_delay(int* out) {
+                    const auto start = clock64();
+                    unsigned long long elapsed;
+                    do { elapsed = clock64() - start; } while (elapsed < 600000000ULL);
+                    out[0] = int(elapsed);
+                }
+            """, cuda_src="amp_delay<<<1, 1, 0, cudaStreamPerThread>>>(out0_p);")
+
+        # Warm the launch, allocation and user stream before starting the delay.
+        stream = torch.cuda.Stream()
+        ptds = torch.cuda.default_stream()
+        delay().sync(device_sync=True)
+        with torch.cuda.stream(stream):
+            grad = torch.tensor([8., -4., float("inf")], device=device).sync()
+            warm = _try_unscale([grad], None, 1., False)
+            self.assertIsNotNone(warm)
+            self.assertEqual(warm.item(), 1)
+            del warm
+        stream.synchronize()
+
+        pending = delay().sync(False, False)
+        try:
+            self.assertFalse(ptds.query(), "PTDS must still be busy before unscale")
+            with torch.cuda.stream(stream):
+                flag = _try_unscale([grad], None, .25, False)
+                self.assertIsNotNone(flag)
+                self.assertTrue(flag.is_finished)
+            stream.synchronize()
+            self.assertFalse(ptds.query(), "eager unscale drained unrelated PTDS work")
+            self.assertEqual(flag.item(), 1)
+            np.testing.assert_array_equal(grad.numpy(), [2., -1., np.inf])
+        finally:
+            ptds.synchronize()
+        self.assertGreaterEqual(pending.item(), 600000000)
+
+    @_no_fallbacks
     def test_each_optimizer_has_its_own_unscale_and_step_stage(self, device):
         p, first, scaler = _scaler_case(device, 4., 8.)
         q = torch.nn.Parameter(torch.tensor([1.], device=device))

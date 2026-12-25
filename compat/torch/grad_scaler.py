@@ -120,10 +120,7 @@ class GradScaler(_NativeGradScaler):
         if state["stage"] is OptState.STEPPED:
             raise RuntimeError("unscale_() is being called after step().")
         grads = self._grads(optimizer)
-        if not self._allow_fp16_grads and any(
-                dtype_name(grad.dtype) == "float16" for grad in grads):
-            raise ValueError("Attempting to unscale FP16 gradients.")
-        super().unscale_(optimizer)
+        self._unscale_grads(optimizer, grads, self._allow_fp16_grads)
         self._synchronize_found_inf(optimizer)
         native_state = self._per_optimizer_states.get(id(optimizer))
         if native_state is not None:
@@ -132,6 +129,11 @@ class GradScaler(_NativeGradScaler):
         state.update(stage=OptState.UNSCALED,
                      checked=bool(grads) or self._allow_empty_gradients,
                      found_inf=self._found_inf, found_inf_var=self._found_inf_var)
+
+    def _validate_grads(self, grads):
+        if not self._allow_fp16_grads and any(
+                dtype_name(grad.dtype) == "float16" for grad in grads):
+            raise ValueError("Attempting to unscale FP16 gradients.")
 
     def _synchronize_found_inf(self, optimizer):
         """Ordinary AMP has no cross-rank overflow decision."""

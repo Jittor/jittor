@@ -433,6 +433,7 @@ include backends/cuda/ops/vision/fast_resize_bwd_op.h
 include backends/cuda/ops/vision/fast_resize_op.cc
 include backends/cuda/ops/vision/fast_resize_op.h
 include backends/cuda/runtime/driver.cc
+include backends/cuda/runtime/fast_ops/amp_unscale.cu
 include backends/cuda/runtime/fast_ops/cat_norm_indexing.cu
 include backends/cuda/runtime/fast_ops/common.cuh
 include backends/cuda/runtime/fast_ops/elementwise_16f.cu
