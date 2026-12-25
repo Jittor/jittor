@@ -471,7 +471,8 @@ static inline float cpu_f16_to_f32(uint16_t h) {
     } else if (!exponent) {
         if (mantissa) {
             exponent = 0x71u;
-            while (!(mantissa & 0x400000u)) {
+            // Normalize to the implicit leading bit above the 23 fraction bits.
+            while (!(mantissa & 0x800000u)) {
                 mantissa <<= 1;
                 --exponent;
             }
