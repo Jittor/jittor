@@ -19,7 +19,6 @@ Run: python -m pytest compat/tests/torch/test_torch_compat_autograd_semantics.py
 """
 import inspect
 import unittest
-import warnings
 
 import numpy as np
 
@@ -337,7 +336,7 @@ class TestBackwardSignature(unittest.TestCase):
 class TestMismatchedBackwardGrad(unittest.TestCase):
     """A grad whose element count cannot be reduced was silently zeroed."""
 
-    def test_incompatible_grad_shape_warns_before_zeroing(self):
+    def test_incompatible_trainable_gradient_raises(self):
         class Bad(torch.autograd.Function):
             def forward(ctx, a):
                 return a * 2
@@ -347,13 +346,8 @@ class TestMismatchedBackwardGrad(unittest.TestCase):
 
         x = jt.array(np.ones(3, dtype="float32"))
         x.requires_grad = True
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            g = jt.grad(Bad.apply(x).sum(), [x])[0]
-        self.assertTrue(any("broadcast-compatible" in str(w.message)
-                            for w in caught),
-                        "a wrong backward must not be silently zeroed")
-        np.testing.assert_allclose(g.numpy(), np.zeros(3), atol=1e-6)
+        with self.assertRaisesRegex(RuntimeError, "Function Bad returned an invalid gradient at index 0"):
+            jt.grad(Bad.apply(x).sum(), [x])
 
 
 if __name__ == "__main__":
