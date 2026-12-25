@@ -7,6 +7,7 @@ autograd policy. Native-only utilities are not exposed through missing reads.
 import functools
 from typing import Any
 from .api_delegates import bind_delegates
+from .native_arguments import normalize_input
 from .context import get_install_context
 from .frontend import tensor_frontend, check_meta_binary_devices
 from . import frontend as _frontend
@@ -249,22 +250,11 @@ class NativeOperation:
                 if isinstance(implementation, type) and issubclass(implementation, context.native_backend.Function):
                     implementation = implementation()
                 return implementation(*args)
-        if kwargs and self._operation_key == "unsqueeze":
-            if "axis" in kwargs:
-                if "dim" in kwargs or len(args) > 1:
-                    raise TypeError("unsqueeze received dim more than once")
-                kwargs["dim"] = kwargs.pop("axis")
-            if "input" in kwargs:
-                if args or "x" in kwargs:
-                    raise TypeError("unsqueeze received input more than once")
-                args = (kwargs.pop("input"),)
-        if self._operation_key in ("pow", "rsqrt", "sqrt") and kwargs:
-            kwargs = dict(kwargs)
-            out_target = kwargs.pop("out", None)
-            if "input" in kwargs:
-                if args or "x" in kwargs:
-                    raise TypeError("%s received input more than once" % self._operation_key)
-                args = (kwargs.pop("input"),)
+        if kwargs and self._operation_key in ("unsqueeze", "pow", "rsqrt", "sqrt"):
+            if self._operation_key != "unsqueeze":
+                kwargs = dict(kwargs)
+                out_target = kwargs.pop("out", None)
+            args = normalize_input(self._operation_key, args, kwargs)
         if self._operation_key == "pow" and "exponent" in kwargs:
             if len(args) > 1 or "y" in kwargs:
                 raise TypeError("pow received exponent more than once")
