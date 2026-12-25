@@ -1,6 +1,7 @@
 """Sorting tensor operations."""
 
 import collections as _collections
+import operator as _operator
 from jittor_core import Var
 from .._runtime.dispatch import backend_op, select_kernel
 
@@ -379,10 +380,9 @@ def _select_topk_kernel(input, k, dim, largest, sorted):
 
 
 def _validate_int_arg(value, name):
-    import operator
     if isinstance(value, bool):
         raise TypeError(f"{name} must be an integer, not bool")
-    return operator.index(value)
+    return _operator.index(value)
 
 
 def topk(input, k, dim=None, largest=True, sorted=True):
@@ -394,12 +394,12 @@ def topk(input, k, dim=None, largest=True, sorted=True):
     caller asked for is withheld, so this one is not routed through
     ``_arg_policy`` -- see ``tests/ops/test_ignored_arguments.py``.
     '''
-    import jittor as jt
-    from jittor._core.var import device_scope_like
     k = _validate_int_arg(k, "k")
     if k < 0:
         raise RuntimeError(f"selected index k out of range (k={k})")
     if input.ndim == 0:
+        import jittor as jt
+        from jittor._core.var import device_scope_like
         if dim is not None:
             dim = _validate_int_arg(dim, "dim")
             if dim not in (0, -1):
@@ -423,7 +423,10 @@ def topk(input, k, dim=None, largest=True, sorted=True):
     legacy_empty_1d = (input.ndim == 1 and dim_size == 0 and k == 1)
     if k > dim_size and not legacy_empty_1d:
         raise RuntimeError(f"selected index k out of range (k={k}, dim size={dim_size})")
-    if input.numel() == 0 or k == 0:
+    numel = input.numel()
+    if numel == 0 or k == 0:
+        import jittor as jt
+        from jittor._core.var import device_scope_like
         out_k = 0 if legacy_empty_1d else k
         out_shape = list(input.shape)
         out_shape[dim] = out_k
@@ -433,14 +436,23 @@ def topk(input, k, dim=None, largest=True, sorted=True):
             indices = jt.empty(tuple(out_shape), dtype="int64")
         return values, indices
 
-    if 0 < k <= dim_size:
-        res = _try_backend_order(input, dim, k, largest, 0, False)
-        if res is not None:
-            return res
+    # Block order has lower launch overhead for short batches. For large
+    # router batches the per-row register/warp kernels amortize dispatch.
+    prefer_selection = (k <= 8 and dim == input.ndim - 1 and dim_size <= 2048
+                        and numel >= dim_size * (4096 if dim_size <= 512 else 1024))
+    if prefer_selection:
+        kernel = _select_topk_kernel(input, k, dim, largest, sorted)
+        if kernel is not None:
+            return kernel(input, k, dim, largest, sorted)
 
-    kernel = _select_topk_kernel(input, k, dim, largest, sorted)
-    if kernel is not None:
-        return kernel(input, k, dim, largest, sorted)
+    res = _try_backend_order(input, dim, k, largest, 0, False)
+    if res is not None:
+        return res
+    if not prefer_selection:
+        kernel = _select_topk_kernel(input, k, dim, largest, sorted)
+        if kernel is not None:
+            return kernel(input, k, dim, largest, sorted)
+    import jittor as jt
     index,values = jt.argsort(input,dim=dim,descending=largest)
     dims = (slice(None),)*dim+(slice(0,k),)
     # int64 like torch, and the same dtype on both branches: the empty case

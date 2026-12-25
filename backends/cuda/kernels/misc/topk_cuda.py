@@ -7,21 +7,40 @@ from math import prod
 # bits after promotion cannot distinguish values of the same sign.
 _FIRST_RADIX_BIT = {"float32": 0, "float16": 13, "bfloat16": 16}
 
+_JT = None
+_DTYPE_NAME = None
+_OUTPUT_REQUIRES_GRAD = None
+
+
+def _bind_jittor():
+    global _JT, _DTYPE_NAME, _OUTPUT_REQUIRES_GRAD
+    if _JT is None:
+        import jittor as jt
+        from jittor._core.dtypes import dtype_name
+        from jittor._core.flags import _output_requires_grad
+        _JT = jt
+        _DTYPE_NAME = dtype_name
+        _OUTPUT_REQUIRES_GRAD = _output_requires_grad
+    return _JT
+
 
 def supports_wide_topk(x, k, dim=-1, largest=True, sorted=True):
-    from jittor._core.dtypes import dtype_name
-
-    ndim = len(x.shape)
+    shape = x.shape
+    ndim = len(shape)
     if ndim < 1 or dim not in (-1, ndim - 1):
         return False
-    if type(k) is not int or not (1 <= k <= 64):
+    if type(k) is not int or not (1 <= k <= 512):
         return False
-    cols = int(x.shape[-1])
+    cols = int(shape[-1])
     if not (k <= cols <= 2147483647):
         return False
-    rows = prod(int(s) for s in x.shape[:-1]) if ndim > 1 else 1
+    rows = x.numel() // cols
     if not (0 < rows <= 2147483647):
         return False
+    dtype_name = _DTYPE_NAME
+    if dtype_name is None:
+        _bind_jittor()
+        dtype_name = _DTYPE_NAME
     if dtype_name(x.dtype) not in _FIRST_RADIX_BIT:
         return False
     return True
@@ -30,7 +49,7 @@ def supports_wide_topk(x, k, dim=-1, largest=True, sorted=True):
 _HEADER = """
 #include <cub/block/block_radix_sort.cuh>
 __device__ static inline unsigned order_key(float x) {
-    unsigned bits = __float_as_uint(x);
+    unsigned bits = (x == 0.0f) ? 0u : __float_as_uint(x);
     return isnan(x) ? 0xffffffffu : (bits & 0x80000000u ? ~bits : bits ^ 0x80000000u);
 }
 __device__ static inline unsigned order_key_desc(float x) {
@@ -186,7 +205,7 @@ select_tile<<<dim3((unsigned)(out0_shape1 / SMALL_K), (unsigned)(out0_shape0 < 6
 _TILE_GEN = """
 __global__ static void select_tile_gen(@ARGS_DEF) {
     @PRECALC
-    using Sort = cub::BlockRadixSort<unsigned, 128, 8, int>;
+    using Sort = cub::BlockRadixSort<unsigned, BLOCK_THREADS, 8, int>;
     __shared__ typename Sort::TempStorage storage;
     int row = blockIdx.x;
     int64_t num_tiles = out0_shape1 / SMALL_K;
@@ -195,7 +214,7 @@ __global__ static void select_tile_gen(@ARGS_DEF) {
         int ids[8];
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            int64_t col = tile * 1024 + threadIdx.x * 8 + j;
+            int64_t col = tile * BLOCK_THREADS * 8 + threadIdx.x * 8 + j;
             int id = col < COLUMNS ? FETCH_ID : -1;
             ids[j] = id;
             keys[j] = id < 0 ? PAD_KEY : ORDER_KEY((float)(@in0(row, id)));
@@ -211,7 +230,7 @@ __global__ static void select_tile_gen(@ARGS_DEF) {
 }
 {
     int64_t _ntiles = out0_shape1 / SMALL_K;
-    select_tile_gen<<<dim3((unsigned)out0_shape0, (unsigned)(_ntiles < 65535 ? _ntiles : 65535)), 128>>>(@ARGS);
+    select_tile_gen<<<dim3((unsigned)out0_shape0, (unsigned)(_ntiles < 65535 ? _ntiles : 65535)), BLOCK_THREADS>>>(@ARGS);
 }
 """
 
@@ -374,24 +393,28 @@ small_row_topk_bwd<<<_blocks, 256>>>(@ARGS);
 _SCATTER_BWD = """
 __global__ static void scatter_topk_bwd(@ARGS_DEF) {
     @PRECALC
-    long long tid = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     long long total = (long long)in0_shape0 * (long long)SMALL_K;
-    if (tid >= total) return;
-    long long row = tid / (long long)SMALL_K;
-    int r = (int)(tid - row * (long long)SMALL_K);
-    int idx = (int)@in1(row, r);
-    if (idx >= 0 && idx < out0_shape1) {
-        @out0(row, idx) = out0_type(@in0(row, r));
+    long long stride = (long long)gridDim.x * (long long)blockDim.x;
+    for (long long tid = (long long)blockIdx.x * (long long)blockDim.x + threadIdx.x;
+         tid < total;
+         tid += stride) {
+        long long row = tid / (long long)SMALL_K;
+        int r = (int)(tid - row * (long long)SMALL_K);
+        int idx = (int)@in1(row, r);
+        if (idx >= 0 && idx < out0_shape1) {
+            @out0(row, idx) = out0_type(@in0(row, r));
+        }
     }
 }
-cudaMemsetAsync(out0_p, 0, out0->size);
+// CodeOp launches on PTDS under the executor's user-stream relay.
+CHECK(cudaMemsetAsync(out0_p, 0, out0->size, cudaStreamPerThread) == cudaSuccess);
 long long _total = (long long)in0_shape0 * (long long)SMALL_K;
-unsigned _blocks = (unsigned)((_total + 255LL) / 256LL);
+long long _needed = (_total + 255LL) / 256LL;
+unsigned _blocks = (unsigned)(_needed < 2147483647LL ? _needed : 2147483647LL);
 if (_blocks > 0) scatter_topk_bwd<<<_blocks, 256>>>(@ARGS);
 """
 
 
-@lru_cache(maxsize=256)
 def _small_row_topk_src(cols, k, largest):
     order_fn = "order_key_desc" if largest else "order_key_asc"
     cmp_op = ">" if largest else "<"
@@ -404,7 +427,6 @@ def _small_row_topk_src(cols, k, largest):
     )
 
 
-@lru_cache(maxsize=256)
 def _warp_select_topk_src(cols, k, largest):
     order_fn = "order_key_desc" if largest else "order_key_asc"
     return (
@@ -417,29 +439,44 @@ def _warp_select_topk_src(cols, k, largest):
 
 
 @lru_cache(maxsize=256)
-def _tile_topk_src(cur_cols, has_ids, k, first_radix_bit):
+def _router_topk_kernel(cols, k, largest):
+    jt = _JT or _bind_jittor()
+    source = _small_row_topk_src if cols <= 64 else _warp_select_topk_src
+    return jt.compile_code(cuda_header=_HEADER, cuda_src=source(cols, k, largest))
+
+
+@lru_cache(maxsize=256)
+def _tile_topk_kernel(cur_cols, has_ids, k, first_radix_bit):
+    jt = _JT or _bind_jittor()
     fetch = "@in1(row,col)" if has_ids else "int(col)"
-    return (
+    source = (
         _TILE.replace("COLUMNS", str(cur_cols))
         .replace("FETCH_ID", fetch)
         .replace("SMALL_K", str(k))
         .replace("FIRST_RADIX_BIT", str(first_radix_bit))
     )
+    return jt.compile_code(cuda_header=_HEADER, cuda_src=source)
 
 
 @lru_cache(maxsize=64)
-def _order_topk_src(k):
-    return _ORDER.replace("K", str(k))
+def _order_topk_kernel(k):
+    jt = _JT or _bind_jittor()
+    # Low-precision winners are already stably ordered by the tile sort.
+    if k is None:
+        return jt.compile_code(cuda_src=_GATHER_STABLE)
+    return jt.compile_code(cuda_header=_HEADER, cuda_src=_ORDER.replace("K", str(k)))
 
 
 @lru_cache(maxsize=256)
-def _tile_gen_topk_src(cur_cols, has_ids, k, first_radix_bit, largest):
+def _tile_gen_topk_kernel(b_threads, cur_cols, has_ids, k, first_radix_bit, largest):
+    jt = _JT or _bind_jittor()
     fetch = "@in1(row, col)" if has_ids else "int(col)"
     sort_method = "SortDescending" if largest else "Sort"
     order_fn = "order_key_desc" if largest else "order_key_asc"
     pad_key = "0u" if largest else "0xffff0000u"
-    return (
+    source = (
         _TILE_GEN
+        .replace("BLOCK_THREADS", str(b_threads))
         .replace("COLUMNS", str(cur_cols))
         .replace("FETCH_ID", fetch)
         .replace("SMALL_K", str(k))
@@ -448,15 +485,17 @@ def _tile_gen_topk_src(cur_cols, has_ids, k, first_radix_bit, largest):
         .replace("ORDER_KEY", order_fn)
         .replace("PAD_KEY", pad_key)
     )
+    return jt.compile_code(cuda_header=_HEADER, cuda_src=source)
 
 
 @lru_cache(maxsize=256)
-def _one_pass_topk_src(b_threads, b_items, cur_cols, has_ids, k, first_radix_bit, largest):
+def _one_pass_topk_kernel(b_threads, b_items, cur_cols, has_ids, k, first_radix_bit, largest):
+    jt = _JT or _bind_jittor()
     fetch = "@in1(row, col)" if has_ids else "int(col)"
     sort_method = "SortDescending" if largest else "Sort"
     order_fn = "order_key_desc" if largest else "order_key_asc"
     pad_key = "0u" if largest else "0xffff0000u"
-    return (
+    source = (
         _ONE_PASS
         .replace("BLOCK_THREADS", str(b_threads))
         .replace("BLOCK_ITEMS", str(b_items))
@@ -468,32 +507,32 @@ def _one_pass_topk_src(b_threads, b_items, cur_cols, has_ids, k, first_radix_bit
         .replace("ORDER_KEY", order_fn)
         .replace("PAD_KEY", pad_key)
     )
+    return jt.compile_code(cuda_header=_HEADER, cuda_src=source)
 
 
 def _wide_topk_forward_cuda(x, k, largest=True, sorted=True):
     """Run CUDA top-k forward returning (values, indices) without autograd wrapping."""
-    import jittor as jt
-    from jittor._core.dtypes import dtype_name
-
-    first_radix_bit = _FIRST_RADIX_BIT[dtype_name(x.dtype)]
-    orig_shape = tuple(int(s) for s in x.shape)
+    jt = _JT or _bind_jittor()
+    dtype_name = _DTYPE_NAME
+    orig_shape = tuple(x.shape)
     ndim = len(orig_shape)
     cols = orig_shape[-1]
     rows = prod(orig_shape[:-1]) if ndim > 1 else 1
 
-    # Register-resident 1-thread-per-row path for small rows (e.g. MoE routers).
-    if cols <= 64 and k <= 16:
-        x2d = x.contiguous().reshape(rows, cols) if (ndim != 2 or not x._storage_is_contiguous()) else x
-        source = _small_row_topk_src(cols, k, bool(largest))
-        vals, out_ids = jt.code(
-            [(rows, k), (rows, k)], [x.dtype, jt.int64], [x2d],
-            cuda_header=_HEADER, cuda_src=source,
-        )
+    x2d = x.contiguous().reshape(rows, cols) if (ndim != 2 or not x._storage_is_contiguous()) else x
+
+    # Small rows use one thread per row, medium rows one warp with a bitonic selection.
+    small = cols <= 64 and k <= 16
+    if small or (64 < cols <= 4096 and k <= 32 and rows >= 32):
+        kernel = _router_topk_kernel(cols, k, bool(largest))
+        vals, out_ids = kernel([(rows, k)] * 2, [x.dtype, jt.int64], [x2d])
         if ndim != 2:
             out_shape = orig_shape[:-1] + (k,)
             vals = vals.reshape(out_shape)
             out_ids = out_ids.reshape(out_shape)
         return vals, out_ids
+
+    first_radix_bit = _FIRST_RADIX_BIT[dtype_name(x.dtype)]
 
     # Preserve exact legacy wide-2D path for wide vocab top-k.
     if ndim == 2 and largest and sorted and k <= 32 and rows <= 65535 and cols >= 20000:
@@ -501,56 +540,40 @@ def _wide_topk_forward_cuda(x, k, largest=True, sorted=True):
         cur_cols = cols
         while True:
             tiles = (cur_cols + 1023) // 1024
-            inputs = [x] if ids is None else [x, ids]
-            source = _tile_topk_src(cur_cols, ids is not None, k, first_radix_bit)
-            ids = jt.code((rows, tiles * k), jt.int32, inputs, cuda_header=_HEADER, cuda_src=source)
+            inputs = [x2d] if ids is None else [x2d, ids]
+            kernel = _tile_topk_kernel(cur_cols, ids is not None, k, first_radix_bit)
+            ids = kernel((rows, tiles * k), jt.int32, inputs)
             if tiles == 1:
                 break
             cur_cols = tiles * k
-        if first_radix_bit:
-            return tuple(jt.code([(rows, k)] * 2, [x.dtype, jt.int64], [x, ids],
-                                 cuda_src=_GATHER_STABLE))
-        return tuple(jt.code([(rows, k)] * 2, [x.dtype, jt.int64], [x, ids],
-                             cuda_header=_HEADER, cuda_src=_order_topk_src(k)))
-
-    x2d = x.contiguous().reshape(rows, cols) if (ndim != 2 or not x._storage_is_contiguous()) else x
-
-    # Coalesced warp-per-row threshold-filtered bitonic selection for medium rows.
-    # Avoids full 32-bit CUB BlockRadixSort across all elements when k <= 32.
-    if 64 < cols <= 4096 and k <= 32 and rows >= 32:
-        source = _warp_select_topk_src(cols, k, bool(largest))
-        vals, out_ids = jt.code(
-            [(rows, k), (rows, k)], [x.dtype, jt.int64], [x2d],
-            cuda_header=_HEADER, cuda_src=source,
-        )
-        if ndim != 2:
-            out_shape = orig_shape[:-1] + (k,)
-            vals = vals.reshape(out_shape)
-            out_ids = out_ids.reshape(out_shape)
-        return vals, out_ids
+        kernel = _order_topk_kernel(None if first_radix_bit else k)
+        return tuple(kernel([(rows, k)] * 2, [x.dtype, jt.int64], [x2d, ids]))
 
     ids = None
     cur_cols = cols
-    while cur_cols > 1024:
-        tiles = (cur_cols + 1023) // 1024
+    # Each tile keeps at most a quarter of its slots. Even with a padded
+    # tail, ceil(n / width) * k is strictly smaller than n for n > width.
+    tile_threads = 128 if k <= 256 else 256
+    tile_width = tile_threads * 8
+    while cur_cols > tile_width:
+        tiles = (cur_cols + tile_width - 1) // tile_width
         inputs = [x2d] if ids is None else [x2d, ids]
-        source = _tile_gen_topk_src(cur_cols, ids is not None, k, first_radix_bit, bool(largest))
-        ids = jt.code((rows, tiles * k), jt.int32, inputs, cuda_header=_HEADER, cuda_src=source)
+        kernel = _tile_gen_topk_kernel(tile_threads, cur_cols, ids is not None, k, first_radix_bit, bool(largest))
+        ids = kernel((rows, tiles * k), jt.int32, inputs)
         cur_cols = tiles * k
 
     if cur_cols <= 256:
         b_threads, b_items = 64, 4
     elif cur_cols <= 512:
         b_threads, b_items = 128, 4
-    else:
+    elif cur_cols <= 1024:
         b_threads, b_items = 128, 8
+    else:
+        b_threads, b_items = 256, 8
 
     inputs = [x2d] if ids is None else [x2d, ids]
-    source = _one_pass_topk_src(b_threads, b_items, cur_cols, ids is not None, k, first_radix_bit, bool(largest))
-    vals, out_ids = jt.code(
-        [(rows, k), (rows, k)], [x.dtype, jt.int64], inputs,
-        cuda_header=_HEADER, cuda_src=source,
-    )
+    kernel = _one_pass_topk_kernel(b_threads, b_items, cur_cols, ids is not None, k, first_radix_bit, bool(largest))
+    vals, out_ids = kernel([(rows, k)] * 2, [x.dtype, jt.int64], inputs)
     if ndim != 2:
         out_shape = orig_shape[:-1] + (k,)
         vals = vals.reshape(out_shape)
@@ -560,8 +583,7 @@ def _wide_topk_forward_cuda(x, k, largest=True, sorted=True):
 
 @lru_cache(maxsize=128)
 def _topk_training_cuda_cls(cols, k, largest, sorted_flag):
-    import jittor as jt
-
+    jt = _JT or _bind_jittor()
     if cols <= 64:
         bwd_src = (
             _SMALL_ROW_BWD
@@ -606,9 +628,11 @@ def _topk_training_cuda_cls(cols, k, largest, sorted_flag):
 
 def wide_topk_cuda(x, k, dim=-1, largest=True, sorted=True):
     """Fast CUDA top-k: register small-row, 1-pass block, or tiled wide; supports autograd."""
-    from jittor._core.flags import _output_requires_grad
-
-    if _output_requires_grad(x):
+    output_requires_grad = _OUTPUT_REQUIRES_GRAD
+    if output_requires_grad is None:
+        _bind_jittor()
+        output_requires_grad = _OUTPUT_REQUIRES_GRAD
+    if output_requires_grad(x):
         cols = int(x.shape[-1])
         ctx = _topk_training_cuda_cls(cols, int(k), bool(largest), bool(sorted))()._new_call_context()
         vals = ctx._run_call(x)
