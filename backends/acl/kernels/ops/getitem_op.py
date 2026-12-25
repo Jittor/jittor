@@ -312,66 +312,38 @@ def basic_slice_acl(x, slices):
     return acl_emit(program, inputs, [x.dtype], [output_shape])[0]
 
 
-_CONSTANT_PAD_PROGRAMS = {}
+class ConstantPadNdACL(jt.Function):
+    """Pad on ACL and crop the incoming gradient in its own precision."""
 
-
-class ConstantPadNdACL:
-    """Single-kernel aclnnConstantPadNd with SliceV2 backward."""
-
-    def __call__(self, x, amounts, value):
+    def execute(self, x, amounts, value):
         pads = [int(v) for v in amounts]
-        out_shape = list(int(s) for s in x.shape)
-        num_pairs = len(pads) // 2
-        for i in range(num_pairs):
+        self.input_shape = tuple(int(s) for s in x.shape)
+        self.input_dtype = x.dtype
+        out_shape = list(self.input_shape)
+        self.begins = [0] * len(out_shape)
+        for i in range(len(pads) // 2):
             axis = len(out_shape) - 1 - i
+            self.begins[axis] = pads[2 * i]
             out_shape[axis] += pads[2 * i] + pads[2 * i + 1]
-        no_grad = bool(getattr(jt.flags, "no_grad", 0))
-        val_f = float(value)
-        key = (tuple(int(s) for s in x.shape), tuple(pads), val_f, no_grad)
-        program = _CONSTANT_PAD_PROGRAMS.get(key)
-        if program is None:
-            if no_grad:
-                program = acl_program(
-                    "ConstantPadNd",
-                    1,
-                    1,
-                    attributes={"pads": pads, "value": val_f},
-                )
-            else:
-                begins = [0] * len(out_shape)
-                ends = list(out_shape)
-                for i in range(num_pairs):
-                    axis = len(out_shape) - 1 - i
-                    begins[axis] = pads[2 * i]
-                    ends[axis] = pads[2 * i] + int(x.shape[axis])
-                steps = [1] * len(out_shape)
-                axes = list(range(len(out_shape)))
-                grad_src = code_program(
-                    [
-                        '\n// aclop\nSliceV2OpRunner op;\nop.add(dout, true);\nop.add(out0, false);\nop.jt_name = "constant_pad_nd_grad";\n',
-                        attribute_program(
-                            "SliceV2",
-                            {"begins": begins, "ends": ends, "steps": steps, "axes": axes},
-                            variable="op",
-                        ),
-                        "\nop.run();\n",
-                    ]
-                )
-                program = acl_program(
-                    "ConstantPadNd",
-                    1,
-                    1,
-                    attributes={"pads": pads, "value": val_f},
-                    extra_data={
-                        "multi_grad_read_inputs_mask": 0,
-                        "multi_grad_read_outputs_mask": 0,
-                    },
-                    multi_grad_src=grad_src,
-                )
-            if len(_CONSTANT_PAD_PROGRAMS) >= 256:
-                _CONSTANT_PAD_PROGRAMS.clear()
-            _CONSTANT_PAD_PROGRAMS[key] = program
+        program = acl_program(
+            "ConstantPadNd", 1, 1, attributes={"pads": pads, "value": float(value)}
+        )
         return acl_emit(program, [x], [x.dtype], [out_shape])[0]
+
+    def grad(self, dout):
+        # SliceV2 requires identical input and output dtypes. Mixed precision
+        # can deliver a half gradient for a float input. Cast only the crop.
+        ndim = len(self.input_shape)
+        ends = [start + size for start, size in zip(self.begins, self.input_shape)]
+        program = acl_program(
+            "SliceV2", 1, 1,
+            attributes={"begins": self.begins, "ends": ends,
+                        "steps": [1] * ndim, "axes": list(range(ndim))},
+        )
+        cropped = acl_emit(program, [dout.contiguous()], [dout.dtype], [self.input_shape])[0]
+        if canonical_dtype_name(dout.dtype) != canonical_dtype_name(self.input_dtype):
+            return cropped.cast(self.input_dtype)
+        return cropped
 
 
 def _build_slice_program(shape, begins, ends, dtype):

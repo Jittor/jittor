@@ -41,6 +41,26 @@ class TestACLNewOpsGrad(unittest.TestCase):
             gx = jt.grad(y.sum(), x).numpy()
             self.assertTrue(np.allclose(gx, np.ones((2, 4), dtype=np.float32)))
 
+    def test_constant_pad_mixed_grad(self):
+        _require_acl()
+        from jittor.backends.acl.kernels.ops.getitem_op import ConstantPadNdACL
+
+        class HalfGrad(jt.Function):
+            def execute(self, x):
+                return x.clone()
+
+            def grad(self, dy):
+                return dy.cast("float16")
+
+        with jt.flag_scope(use_cuda=1):
+            x = jt.ones((1, 16, 779), dtype="float32")
+            y = ConstantPadNdACL()(x, (0, 53), 0.0)
+            weights = np.arange(832, dtype=np.float32) % 23 - 11
+            dy = np.broadcast_to(weights, (1, 16, 832)).copy()
+            dx = jt.grad((HalfGrad()(y) * jt.array(dy)).sum(), x).numpy()
+            self.assertEqual(dx.dtype, np.float32)
+            np.testing.assert_array_equal(dx, dy[:, :, :779])
+
     def test_nan_to_num_grad(self):
         _require_acl()
         from jittor.backends.acl.kernels.ops.nantonum_op import nan_to_num_acl
