@@ -173,7 +173,8 @@ bool tier0_try_execute_op(Op* op, JK& jk);
 bool tier0_try_execute_fused(FusedOp* fop, JK& jk);
 
 // Internal diagnostic counters for tests/benchmarks:
-// [tier_mode, tier0_op_execs, tier0_fused_execs, bg_enqueued, bg_promoted, bg_pending]
+// [tier_mode, tier0_op_execs, tier0_fused_execs, bg_enqueued, bg_promoted, bg_pending,
+//  bg_tracked_keys, bg_in_flight_keys, bg_suppressed_keys]
 // @pyjt(_jit_tier_stats)
 vector<int64> jit_tier_stats();
 
