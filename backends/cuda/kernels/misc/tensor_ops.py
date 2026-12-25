@@ -1,5 +1,6 @@
 """CUDA tensor kernels; CPU fallback sources are supplied by native callers."""
 
+from functools import lru_cache
 import weakref
 
 import jittor as jt
@@ -1131,21 +1132,23 @@ __global__ void _jt_cumprod_bwd_vec4_k(
 """
 
 
-def _cumsum_strided_cuda_code(x, outer, dim_size, inner, reverse):
-    from jittor._core.dtypes import dtype_name as _dtype_name
-    dname = _dtype_name(x.dtype)
-    acc_t = "float" if dname in ("float16", "bfloat16") else "in0_type"
+@lru_cache(maxsize=32)
+def _cumsum_strided_kernel(dname, reverse):
+    if dname in ("float16", "bfloat16"):
+        acc_t = "float"
+    elif dname == "int32":
+        acc_t = "uint32_t"
+    elif dname == "int64":
+        acc_t = "uint64_t"
+    else:
+        acc_t = "in0_type"
     rev_flag = 1 if reverse else 0
-    x3 = x.contiguous().reshape([outer, dim_size, inner])
-    y3 = jt.code(
-        x3.shape,
-        x3.dtype,
-        [x3],
+    return jt.compile_code(
         cuda_header=_SCAN_STRIDED_HEADER,
         cuda_src=f'''
-        const int64_t outer = (int64_t)in0->shape[0];
-        const int64_t dim_size = (int64_t)in0->shape[1];
-        const int64_t inner = (int64_t)in0->shape[2];
+        const int64_t outer = (int64_t)s_outer;
+        const int64_t dim_size = (int64_t)s_dim_size;
+        const int64_t inner = (int64_t)s_inner;
         const int64_t total_fibers = outer * inner;
         if (total_fibers > 0 && dim_size > 0) {{
             constexpr int threads = 256;
@@ -1156,8 +1159,15 @@ def _cumsum_strided_cuda_code(x, outer, dim_size, inner, reverse):
             CHECK(0 == cudaGetLastError());
         }}
         ''',
+        scalar_names=("s_outer", "s_dim_size", "s_inner"),
     )
-    return y3.reshape(x.shape)
+
+
+def _cumsum_strided_cuda_code(x, outer, dim_size, inner, reverse):
+    dname = _jittor_dtype_name(x.dtype)
+    xc = x if x._storage_is_contiguous() else x.contiguous()
+    kernel = _cumsum_strided_kernel(dname, bool(reverse))
+    return kernel(xc.shape, xc.dtype, [xc], scalars=(outer, dim_size, inner))
 
 
 class _CumsumStridedCuda(jt.Function):
@@ -1196,10 +1206,11 @@ def _cumsum_cuda_fast(x, dim):
         inner *= int(s)
     if inner <= 1 or dim_size > 2048 or outer * inner < 32:
         return None
-    if jt.flags.no_grad:
+    if not _output_requires_grad(x):
         from jittor._core.var import device_scope_like
         with device_scope_like(x):
-            return _cumsum_strided_cuda_code(x, outer, dim_size, inner, False)
+            y = _cumsum_strided_cuda_code(x, outer, dim_size, inner, False)
+            return _stop_grad_outputs(y)
     from jittor._core.var import device_scope_like
     with device_scope_like(x):
         return _CumsumStridedCuda(outer, dim_size, inner, False)(x)
@@ -1208,21 +1219,35 @@ def _cumsum_cuda_fast(x, dim):
 _CUMPROD_PENDING = {}
 
 
-def _record_pending_cumprod(y, x, dim, outer, dim_size, inner, dname):
-    if dim_size < 2:
+def _record_pending_cumprod(y, x, dim, outer, dim_size, inner, dname, cp_needs_grad):
+    if dim_size < 2 or getattr(x, "_jittor_torch_force_cpu", False):
         return
     yid = y.id
     x_ref = weakref.ref(x)
     weakref.finalize(y, _CUMPROD_PENDING.pop, yid, None)
-    _CUMPROD_PENDING[yid] = (x_ref, int(dim), int(outer), int(dim_size), int(inner), dname)
+    x_ver = tuple(x._saved_storage_version())
+    cp_in_ver = None
+    if not cp_needs_grad and y._producer_op() == "code":
+        y_ins = y._inputs()
+        if len(y_ins) == 1:
+            cp_in_ver = tuple(y_ins[0]._saved_storage_version())
+    _CUMPROD_PENDING[yid] = (
+        x_ref, x_ver, cp_in_ver, int(dim), int(outer), int(dim_size), int(inner),
+        dname, bool(cp_needs_grad),
+    )
 
 
-def _cumprod_fwd_cuda_code(x, outer, dim_size, inner, exclusive=False):
-    from jittor._core.dtypes import dtype_name as _dtype_name
-    dname = _dtype_name(x.dtype)
-    acc_t = "float" if dname in ("float16", "bfloat16") else "in0_type"
+@lru_cache(maxsize=32)
+def _cumprod_fwd_kernel(dname, exclusive):
+    if dname in ("float16", "bfloat16"):
+        acc_t = "float"
+    elif dname == "int32":
+        acc_t = "uint32_t"
+    elif dname == "int64":
+        acc_t = "uint64_t"
+    else:
+        acc_t = "in0_type"
     excl_flag = 1 if exclusive else 0
-    x3 = x.contiguous().reshape([outer, dim_size, inner])
     vec4_branch = ""
     if dname == "float32":
         vec4_branch = f'''else if ((inner & 3) == 0 && ((((uintptr_t)in0_p | (uintptr_t)out0_p) & 15) == 0)) {{
@@ -1236,21 +1261,19 @@ def _cumprod_fwd_cuda_code(x, outer, dim_size, inner, exclusive=False):
                     reinterpret_cast<float4*>(out0_p),
                     outer, dim_size, inner4);
             }} '''
-    y3 = jt.code(
-        x3.shape,
-        x3.dtype,
-        [x3],
+    return jt.compile_code(
         cuda_header=_SCAN_STRIDED_HEADER,
         cuda_src=f'''
-        const int64_t outer = (int64_t)in0->shape[0];
-        const int64_t dim_size = (int64_t)in0->shape[1];
-        const int64_t inner = (int64_t)in0->shape[2];
+        const int64_t outer = (int64_t)s_outer;
+        const int64_t dim_size = (int64_t)s_dim_size;
+        const int64_t inner = (int64_t)s_inner;
         const int64_t total_fibers = outer * inner;
         if (total_fibers > 0 && dim_size > 0) {{
             if (inner == 1 && dim_size <= 256) {{
                 const int64_t raw_blocks = (outer + 7) / 8;
                 const int blocks = (int)(raw_blocks > 65535 ? 65535 : raw_blocks);
-                _jt_cumprod_warp_k<in0_type, {acc_t}, {excl_flag}><<<blocks, 256>>>(in0_p, out0_p, outer, dim_size);
+                _jt_cumprod_warp_k<in0_type, {acc_t}, {excl_flag}><<<blocks, 256>>>(
+                    in0_p, out0_p, outer, dim_size);
             }} {vec4_branch}else {{
                 constexpr int threads = 256;
                 const int64_t raw_blocks = (total_fibers + threads - 1) / threads;
@@ -1261,18 +1284,21 @@ def _cumprod_fwd_cuda_code(x, outer, dim_size, inner, exclusive=False):
             CHECK(0 == cudaGetLastError());
         }}
         ''',
+        scalar_names=("s_outer", "s_dim_size", "s_inner"),
     )
-    return y3.reshape(x.shape)
 
 
-def _cumprod_bwd_cuda_code(x, y, dout, outer, dim_size, inner, exclusive=False):
-    from jittor._core.dtypes import dtype_name as _dtype_name
-    dname = _dtype_name(x.dtype)
+def _cumprod_fwd_cuda_code(x, outer, dim_size, inner, exclusive=False):
+    dname = _jittor_dtype_name(x.dtype)
+    xc = x if x._storage_is_contiguous() else x.contiguous()
+    kernel = _cumprod_fwd_kernel(dname, bool(exclusive))
+    return kernel(xc.shape, xc.dtype, [xc], scalars=(outer, dim_size, inner))
+
+
+@lru_cache(maxsize=32)
+def _cumprod_bwd_kernel(dname, exclusive):
     acc_t = "float" if dname in ("float16", "bfloat16") else "in0_type"
     excl_flag = 1 if exclusive else 0
-    x3 = x.contiguous().reshape([outer, dim_size, inner])
-    y3 = y.contiguous().reshape([outer, dim_size, inner])
-    g3 = dout.contiguous().reshape([outer, dim_size, inner])
     vec4_branch = ""
     if dname == "float32":
         vec4_branch = f'''else if ((inner & 3) == 0 && ((((uintptr_t)in0_p | (uintptr_t)in1_p | (uintptr_t)in2_p | (uintptr_t)out0_p) & 15) == 0)) {{
@@ -1288,15 +1314,12 @@ def _cumprod_bwd_cuda_code(x, y, dout, outer, dim_size, inner, exclusive=False):
                     reinterpret_cast<float4*>(out0_p),
                     outer, dim_size, inner4);
             }} '''
-    dx3 = jt.code(
-        x3.shape,
-        x3.dtype,
-        [x3, y3, g3],
+    return jt.compile_code(
         cuda_header=_SCAN_STRIDED_HEADER,
         cuda_src=f'''
-        const int64_t outer = (int64_t)in0->shape[0];
-        const int64_t dim_size = (int64_t)in0->shape[1];
-        const int64_t inner = (int64_t)in0->shape[2];
+        const int64_t outer = (int64_t)s_outer;
+        const int64_t dim_size = (int64_t)s_dim_size;
+        const int64_t inner = (int64_t)s_inner;
         const int64_t total_fibers = outer * inner;
         if (total_fibers > 0 && dim_size > 0) {{
             if (inner == 1 && dim_size <= 256) {{
@@ -1314,8 +1337,17 @@ def _cumprod_bwd_cuda_code(x, y, dout, outer, dim_size, inner, exclusive=False):
             CHECK(0 == cudaGetLastError());
         }}
         ''',
+        scalar_names=("s_outer", "s_dim_size", "s_inner"),
     )
-    return dx3.reshape(x.shape)
+
+
+def _cumprod_bwd_cuda_code(x, y, dout, outer, dim_size, inner, exclusive=False):
+    dname = _jittor_dtype_name(x.dtype)
+    xc = x if x._storage_is_contiguous() else x.contiguous()
+    yc = y if y._storage_is_contiguous() else y.contiguous()
+    gc = dout if dout._storage_is_contiguous() else dout.contiguous()
+    kernel = _cumprod_bwd_kernel(dname, bool(exclusive))
+    return kernel(xc.shape, xc.dtype, [xc, yc, gc], scalars=(outer, dim_size, inner))
 
 
 class _CumprodCuda(jt.Function):
@@ -1326,7 +1358,7 @@ class _CumprodCuda(jt.Function):
         self.exclusive = bool(exclusive)
 
     def execute(self, x):
-        xc = x.contiguous()
+        xc = x if x._storage_is_contiguous() else x.contiguous()
         y = _cumprod_fwd_cuda_code(xc, self.outer, self.dim_size, self.inner, self.exclusive)
         self.saved = (xc, y)
         return y
@@ -1343,14 +1375,15 @@ class _CumprodCuda(jt.Function):
 
 
 def _cumprod_cuda_fast(x, dim):
-    from jittor._core.dtypes import dtype_name as _dtype_name
-    dname = _dtype_name(x.dtype)
+    dname = _jittor_dtype_name(x.dtype)
     if dname not in ("float32", "float64", "float16", "bfloat16", "int32", "int64"):
         return None
     if x.numel() == 0:
         return None
     if x.ndim == 0:
         return x.clone()
+    if dim < 0:
+        dim += x.ndim
     outer = 1
     for s in x.shape[:dim]:
         outer *= int(s)
@@ -1358,16 +1391,18 @@ def _cumprod_cuda_fast(x, dim):
     inner = 1
     for s in x.shape[dim + 1:]:
         inner *= int(s)
+    cp_needs_grad = _output_requires_grad(x)
     if dim_size > 4096:
         return None
     from jittor._core.var import device_scope_like
-    if jt.flags.no_grad:
+    if not cp_needs_grad:
         with device_scope_like(x):
             y = _cumprod_fwd_cuda_code(x, outer, dim_size, inner, exclusive=False)
+            y = _stop_grad_outputs(y)
     else:
         with device_scope_like(x):
             y = _CumprodCuda(outer, dim_size, inner, exclusive=False)(x)
-    _record_pending_cumprod(y, x, dim, outer, dim_size, inner, dname)
+    _record_pending_cumprod(y, x, dim, outer, dim_size, inner, dname, cp_needs_grad)
     return y
 
 
@@ -1408,10 +1443,25 @@ def _cat_exclusive_cumprod_cuda(a, b, dim):
     entry = _CUMPROD_PENDING.get(cp.id)
     if entry is None:
         return None
-    x_ref, cp_dim, outer, dim_size, inner, dname = entry
+    x_ref, x_ver, cp_in_ver, cp_dim, outer, dim_size, inner, dname, cp_needs_grad = entry
     if cp_dim != d or int(b.shape[d]) != dim_size - 1:
         return None
-    x = x_ref()
+    x_live = x_ref()
+    if x_live is not None:
+        if tuple(x_live._saved_storage_version()) != x_ver:
+            return None
+        if cp_needs_grad and not x_live.requires_grad:
+            return None
+    if not cp_needs_grad:
+        x = None
+        if cp_in_ver is not None and cp._producer_op() == "code":
+            cp_ins = cp._inputs()
+            if len(cp_ins) == 1 and tuple(cp_ins[0]._saved_storage_version()) == cp_in_ver:
+                x = cp_ins[0]
+        if x is None:
+            x = x_live
+    else:
+        x = x_live
     if x is None or getattr(x, "_jittor_torch_force_cpu", False):
         return None
     if x.dtype != b.dtype or _jittor_dtype_name(x.dtype) != dname:
@@ -1422,19 +1472,24 @@ def _cat_exclusive_cumprod_cuda(a, b, dim):
     if any(int(a.shape[i]) != expected_shape[i] or int(b.shape[i]) != expected_shape[i]
            for i in range(a.ndim) if i != d):
         return None
-    # Verify `cur` is strictly the contiguous prefix slice `[..., :dim_size-1, ...]` along `d`
+    # Verify `b` / `cur` is strictly the contiguous prefix slice `[..., :dim_size-1, ...]` along `d`
     # (rejects suffix slices `1:`, negative-step reversals, and strided slices `::2`).
-    if (not cur._storage_view_is_physical()
+    # When `b` is a `clone` wrapper around a stopped `getitem`, physical-view metadata lives on `b`.
+    view = b if b._storage_view_is_physical() else cur
+    cp_strides = tuple(int(s) for s in cp._storage_strides())
+    if (not view._storage_view_is_physical()
+            or int(view._storage_offset()) != 0
             or int(cur._storage_offset()) != 0
-            or tuple(int(s) for s in cur._storage_strides()) != tuple(int(s) for s in cp._storage_strides())):
+            or tuple(int(s) for s in view._storage_strides()) != cp_strides
+            or tuple(int(s) for s in cur._storage_strides()) != cp_strides):
         return None
     if not _is_const_ones_var(a):
         return None
     from jittor._core.var import device_scope_like
-    if jt.flags.no_grad:
+    if not cp_needs_grad or not _output_requires_grad(x):
         with device_scope_like(x):
             out = _cumprod_fwd_cuda_code(x, outer, dim_size, inner, exclusive=True)
-            return _stop_grad_outputs(out) if x.is_stop_grad() else out
+            return _stop_grad_outputs(out)
     with device_scope_like(x):
         return _CumprodCuda(outer, dim_size, inner, exclusive=True)(x)
 
