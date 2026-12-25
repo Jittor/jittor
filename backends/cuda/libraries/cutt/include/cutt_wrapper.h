@@ -32,9 +32,12 @@ namespace jittor {
  */
 struct CuttPlanKey {
     int64 rank, dsize, device;
+    uint64 stream_tag;
     int64 shape[CUTT_PLAN_MAX_RANK];
     int64 permutation[CUTT_PLAN_MAX_RANK];
 };
+static_assert(sizeof(CuttPlanKey) == sizeof(int64) * (3 + 2 * CUTT_PLAN_MAX_RANK) + sizeof(uint64),
+              "CuttPlanKey must have no padding");
 
 struct CuttPlanKeyHash {
     size_t operator()(const CuttPlanKey& k) const {
@@ -64,7 +67,7 @@ EXTERN_LIB int cutt_max_cache_size;
     being recorded: building a plan cannot be recorded, so the recording is
     refused (retryably) and the caller launches nothing.
  */
-bool cutt_get_plan(const CuttPlanKey& key, cuttHandle& handle);
+bool cutt_execute(const CuttPlanKey& key, void* idata, void* odata);
 
 /** Destroy every cached plan. Reporting-only on failure. */
 // @pyjt(cutt_clear_plan_cache)

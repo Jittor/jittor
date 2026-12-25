@@ -31,7 +31,10 @@ namespace jittor {
  */
 struct CufftPlanKey {
     int64 n0, n1, batch, type, device;
+    uint64 stream_tag;
 };
+static_assert(sizeof(CufftPlanKey) == sizeof(int64) * 5 + sizeof(uint64),
+              "CufftPlanKey must have no padding");
 
 struct CufftPlanKeyHash {
     size_t operator()(const CufftPlanKey& k) const {
@@ -56,7 +59,9 @@ EXTERN_LIB int cufft_max_cache_size;
     plans a workload of ever-changing shapes never reuses. Past
     ``cufft_max_cache_size`` per device the least recently used plan is destroyed.
  */
-cufftHandle cufft_get_plan(const CufftPlanKey& key);
+/** Execute a 2-D complex-to-complex cuFFT transform holding a shared plan lease. */
+void cufft_execute_c2c(const CufftPlanKey& key, void* idata, void* odata,
+                       bool is_double, bool inverse);
 // @pyjt(cufft_stream_bind_count)
 uint64 cufft_stream_bind_count(int device);
 
