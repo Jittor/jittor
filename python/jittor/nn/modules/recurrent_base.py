@@ -188,17 +188,24 @@ class RNNBase(jt.Module):
 
     @staticmethod
     def _reorder_batch_hidden(hx, indices):
-        order = (
-            indices.numpy().tolist()
-            if isinstance(indices, jt.Var)
-            else list(indices)
-        )
-        order = [int(i) for i in order]
-        if isinstance(hx, tuple):
-            return tuple(jt.stack([h[:, i] for i in order], dim=1) for h in hx)
-        return jt.stack([hx[:, i] for i in order], dim=1)
+        from jittor._core.var import device_scope_like
 
-    def _call_packed_sequence(self, data, batch_sizes, hidden, suffix):
+        ref = hx[0] if isinstance(hx, tuple) else hx
+        with device_scope_like(ref, prefer_reference=True):
+            if isinstance(indices, jt.Var):
+                index = indices
+                if index.device != ref.device:
+                    index = index.to(ref.device)
+                if _jittor_dtype_name(index.dtype) not in ("int32", "int64"):
+                    index = index.int64()
+            else:
+                index = jt.array(list(indices), dtype="int64")
+
+            if isinstance(hx, tuple):
+                return tuple(jt.index_select(h, 1, index) for h in hx)
+            return jt.index_select(hx, 1, index)
+
+    def _call_packed_sequence(self, data, batch_sizes, hidden, suffix, *, defer_h=False):
         reverse = 'reverse' in suffix
         offsets = []
         off = 0
@@ -219,14 +226,18 @@ class RNNBase(jt.Module):
             for start, end in offsets:
                 bs = end - start
                 if bs < prev_bs:
-                    finished.append(self._slice_hidden(cur_h, bs, prev_bs))
+                    finished.append(self._slice_hidden(cur_h[1] if defer_h else cur_h, bs, prev_bs))
                     cur_h = self._slice_hidden(cur_h, 0, bs)
                 out_t, cur_h = self.call_rnn_cell(data[start:end], cur_h, suffix)
                 out_pieces.append(out_t)
                 prev_bs = bs
-            finished.append(cur_h)
+            finished.append(cur_h[1] if defer_h else cur_h)
             finished.reverse()
             final_h = self._concat_hidden(finished)
+            if defer_h:
+                # Only c needs a separate concatenation. The caller gathers h
+                # from the last layer's packed output after joining directions.
+                final_h = (None, final_h)
             return jt.concat(out_pieces, dim=0), final_h
 
         out_pieces = [None] * len(offsets)
@@ -271,6 +282,8 @@ class RNNBase(jt.Module):
         elif packed.sorted_indices is not None:
             hx = self._reorder_batch_hidden(hx, packed.sorted_indices)
 
+        gather_last = (self.mode == 'LSTM' and packed.unsorted_indices is not None
+                       and max_batch > 0 and str(data.device).startswith("cuda"))
         hidden_n = []
         layer_data = data
         for l in range(self.num_layers):
@@ -279,7 +292,9 @@ class RNNBase(jt.Module):
             else:
                 hidden = hx[l * num_directions]
 
-            output, _hidden = self._call_packed_sequence(layer_data, batch_sizes, hidden, f'l{l}')
+            output, _hidden = self._call_packed_sequence(
+                layer_data, batch_sizes, hidden, f'l{l}', defer_h=gather_last and l == self.num_layers - 1,
+            )
             hidden_n.append(_hidden)
 
             if self.bidirectional:
@@ -296,7 +311,28 @@ class RNNBase(jt.Module):
             else:
                 layer_data = output
 
-        if isinstance(hx, tuple):
+        if gather_last:
+            # Reuse the output instead of retaining per-step hidden slices
+            # alongside both permutations. In reverse time, newly active rows
+            # are exactly the sequences ending at this step.
+            import numpy as np
+            rows = np.arange(max_batch, dtype=np.int64)
+            offset = sum(batch_sizes)
+            previous = 0
+            for size in reversed(batch_sizes):
+                offset -= size
+                rows[previous:size] += offset
+                previous = size
+            forward = layer_data[:, :self.proj_size or self.hidden_size] if self.bidirectional else layer_data
+            with device_scope_like(forward, prefer_reference=True):
+                last_h = jt.index_select(forward, 0, jt.array(rows, dtype="int64"))
+            hidden_n[-num_directions] = (last_h, hidden_n[-num_directions][1])
+
+        if gather_last and len(hidden_n) == 1:
+            # Unsorting already copies the states, so a singleton layer only
+            # needs a view to restore the layer dimension.
+            hidden_n = tuple(h.unsqueeze(0) for h in hidden_n[0])
+        elif isinstance(hx, tuple):
             hidden_n = tuple(jt.stack(hn, dim=0) for hn in zip(*hidden_n))
         else:
             hidden_n = jt.stack(hidden_n, dim=0)
@@ -304,6 +340,10 @@ class RNNBase(jt.Module):
         if packed.unsorted_indices is not None:
             hidden_n = self._reorder_batch_hidden(hidden_n, packed.unsorted_indices)
 
+        # The output and last_h are siblings. Give the public output its own
+        # autograd node so its hooks only see gradients from output consumers.
+        if gather_last and layer_data.requires_grad:
+            layer_data = layer_data.view(*layer_data.shape)
         packed_out = type(packed)(
             layer_data,
             packed.batch_sizes,
