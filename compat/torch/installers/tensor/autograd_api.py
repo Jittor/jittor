@@ -157,6 +157,10 @@ def _run_post_accumulate_hooks(leaves, grad_by_id, create_graph=False):
 
 _CACHED_ADAM_METADATA_PROTOCOL = None
 _CACHED_AUTOGRAD_MOD = None
+_TRACKED_PARAM_LIST_CLS = None
+_CUDA_FAST_INPLACE_ADD = getattr(_owner.jt.core, "_cuda_fast_inplace_add", None)
+from jittor._core.dtypes import dtype_name as _DTYPE_NAME
+from jittor.autograd.checkpoint import _replay_accumulator as _REPLAY_ACCUMULATOR
 
 
 def _get_adam_metadata_protocol():
@@ -187,36 +191,55 @@ def _fill_opt_grads(opt, grad_by_id, filled_param_ids=None, create_graph=False):
     # A native batch validates current accessors and every slot first. Shared
     # parameters, accumulation, create_graph and custom Python protocols keep
     # the loop below.
+    param_groups = opt.param_groups
     if not create_graph:
-        frontend = get_install_context(_owner.jt).target_namespace
-        published = _owner.jt.core._try_publish_fresh_gradients(
-            opt.param_groups, grad_by_id, filled_param_ids,
-            (_NativeVar, frontend.Tensor, frontend.nn.Parameter),
-            _get_adam_metadata_protocol(), _FRESH_GRAD_PROTOCOL,
-        )
-        if published:
-            _finish_opt_gradient_publication(opt)
-            return
-    for pg in opt.param_groups:
+        try_fresh = True
+        if param_groups:
+            pg0 = param_groups[0]
+            g0 = pg0.get("grads")
+            if g0 and isinstance(g0[0], _NativeVar):
+                try_fresh = False
+        if try_fresh:
+            frontend = get_install_context(_owner.jt).target_namespace
+            published = _owner.jt.core._try_publish_fresh_gradients(
+                param_groups, grad_by_id, filled_param_ids,
+                (_NativeVar, frontend.Tensor, frontend.nn.Parameter),
+                _get_adam_metadata_protocol(), _FRESH_GRAD_PROTOCOL,
+            )
+            if published:
+                _finish_opt_gradient_publication(opt)
+                return
+    can_fast_add = (
+        not create_graph
+        and _CUDA_FAST_INPLACE_ADD is not None
+        and not _step_capture.active()
+        and not _step_capture.tracing()
+        and not getattr(_GRAPH_REPLAY_STATE, "stack", ())
+    )
+    fast_add = _CUDA_FAST_INPLACE_ADD
+    for pg in param_groups:
         grads_list = pg.get("grads")
         if grads_list is None:
             grads_list = pg["grads"] = [None] * len(pg["params"])
+        g_len = len(grads_list)
         for i, p in enumerate(pg["params"]):
             if not isinstance(p, _NativeVar) or not p.requires_grad:
                 continue
-            g = grad_by_id.get(id(p))
+            pid = id(p)
+            g = grad_by_id.get(pid)
             if g is None:
                 continue
-            if id(p) in filled_param_ids:
-                while len(grads_list) <= i:
+            if pid in filled_param_ids:
+                while g_len <= i:
                     grads_list.append(None)
+                    g_len += 1
                 grads_list[i] = getattr(p, "_torch_grad", None)
                 continue
-            if not create_graph:
+            if not create_graph and not g.is_stop_grad():
                 g = g.stop_grad()
-            existing = grads_list[i] if i < len(grads_list) else None
+            existing = grads_list[i] if i < g_len else None
             if not isinstance(existing, _NativeVar):
-                existing = getattr(p, "_torch_grad", None)
+                existing = p.__dict__.get("_torch_grad")
             if isinstance(existing, _NativeVar) and existing.shape == g.shape:
                 if create_graph:
                     stored = existing + g
@@ -224,16 +247,26 @@ def _fill_opt_grads(opt, grad_by_id, filled_param_ids=None, create_graph=False):
                     # zero_grad(set_to_none=False) already zeroes existing in
                     # place; accumulating here preserves any manual .grad edits
                     # performed after zero_grad(set_to_none=False).
-                    g = existing + g
-                    existing.update(g)
-                    stored = existing
+                    if can_fast_add and fast_add(existing, g, 1.0):
+                        stored = existing
+                    else:
+                        g = existing + g
+                        existing.update(g)
+                        stored = existing
             else:
                 stored = g
-            while len(grads_list) <= i:
-                grads_list.append(None)
-            grads_list[i] = stored
-            object.__setattr__(p, "_torch_grad", stored)
-            filled_param_ids.add(id(p))
+            if i >= g_len:
+                while g_len <= i:
+                    grads_list.append(None)
+                    g_len += 1
+                grads_list[i] = stored
+                object.__setattr__(p, "_torch_grad", stored)
+            else:
+                if grads_list[i] is not stored:
+                    grads_list[i] = stored
+                if p.__dict__.get("_torch_grad") is not stored:
+                    object.__setattr__(p, "_torch_grad", stored)
+            filled_param_ids.add(pid)
     _finish_opt_gradient_publication(opt)
 
 
@@ -286,20 +319,19 @@ _accumulate_replayed_leaves._jittor_hook_only = True
 
 
 def _backward(self, gradient=None, retain_graph=None, create_graph=False, inputs=None):
-    from jittor.autograd.checkpoint import _replay_accumulator
     accumulator = _accumulate_replayed_leaves if inputs is None and not create_graph else None
-    token = _replay_accumulator.set(accumulator)
+    token = _REPLAY_ACCUMULATOR.set(accumulator)
     try:
         with _get_autograd_mod()._backward_callbacks():
             return _backward_impl(self, gradient, retain_graph, create_graph, inputs=inputs)
     finally:
-        _replay_accumulator.reset(token)
+        _REPLAY_ACCUMULATOR.reset(token)
 
 
 def _backward_impl(self, gradient=None, retain_graph=None, create_graph=False, inputs=None):
     if not self.requires_grad or not self._has_gradient_edge():
         raise RuntimeError("element 0 of tensors does not require grad and does not have a grad_fn")
-    from jittor._core.dtypes import dtype_name as _dtype_name
+    _dtype_name = _DTYPE_NAME
     self_complex = _dtype_name(self.dtype).startswith("complex")
     retain_graph = bool(create_graph) if retain_graph is None else bool(retain_graph)
     if gradient is None:
@@ -516,11 +548,12 @@ def _backward_impl(self, gradient=None, retain_graph=None, create_graph=False, i
         # fill each optimizer's pg["grads"] so its step(loss=None) consumes them
         if _fsdp2_backward is not None and fsdp_opts:
             _fsdp2_backward.fill_fsdp_optimizer_grads_from_grad_map(fsdp_opts, grad_by_id)
+        multi_opt = len(opts) > 1
         for o in opts:
             if _fsdp2_backward is not None and id(o) in fsdp_opt_ids \
                     and not _fsdp2_backward.optimizer_has_non_fsdp_params(o):
                 continue
-            if inputs is not None and not any(
+            if (inputs is not None or multi_opt) and not any(
                 id(p) in grad_by_id
                 for pg in getattr(o, "param_groups", ())
                 for p in pg.get("params", ())
@@ -580,10 +613,12 @@ def _param_slots(opt, param):
     densification does ``group["params"][0] = new``) or a group added later
     is rebuilt, never trusted.
     """
-    from ...optim_frontend import _TrackedParamList
-    index = opt.__dict__.get("_torch_param_slots")
+    global _TRACKED_PARAM_LIST_CLS
+    od = opt.__dict__
+    index = od.get("_torch_param_slots")
+    pid = id(param)
     if index is not None:
-        slots = index.get(id(param))
+        slots = index.get(pid)
         if slots is not None:
             for pg, i in slots:
                 params = pg.get("params", ())
@@ -594,23 +629,33 @@ def _param_slots(opt, param):
         else:
             # Only trust cached_sig on a genuine miss; a stale positive slot
             # above must unconditionally force a full rebuild below.
-            cached_sig = opt.__dict__.get("_torch_param_slots_sig")
+            cached_sig = od.get("_torch_param_slots_sig")
             if cached_sig is not None:
-                pgs = getattr(opt, "param_groups", ())
+                tracked_cls = _TRACKED_PARAM_LIST_CLS
+                if tracked_cls is None:
+                    from ...optim_frontend import _TrackedParamList as tracked_cls
+                    _TRACKED_PARAM_LIST_CLS = tracked_cls
+                pgs = od.get("param_groups")
+                if pgs is None:
+                    pgs = getattr(opt, "param_groups", ())
                 if len(pgs) == len(cached_sig):
                     for pg, (exp_pg_id, exp_pl_id, exp_ver) in zip(pgs, cached_sig):
                         pl = pg.get("params")
-                        if (id(pg) != exp_pg_id or type(pl) is not _TrackedParamList
+                        if (id(pg) != exp_pg_id or type(pl) is not tracked_cls
                                 or id(pl) != exp_pl_id or pl._version != exp_ver):
                             break
                     else:
                         return ()
+    tracked_cls = _TRACKED_PARAM_LIST_CLS
+    if tracked_cls is None:
+        from ...optim_frontend import _TrackedParamList as tracked_cls
+        _TRACKED_PARAM_LIST_CLS = tracked_cls
     index = {}
     sig = []
     all_tracked = True
     for pg in getattr(opt, "param_groups", []):
         pl = pg.get("params", ())
-        if type(pl) is _TrackedParamList:
+        if type(pl) is tracked_cls:
             sig.append((id(pg), id(pl), pl._version))
         else:
             all_tracked = False
@@ -618,14 +663,15 @@ def _param_slots(opt, param):
             index.setdefault(id(p), []).append((pg, i))
     object.__setattr__(opt, "_torch_param_slots", index)
     object.__setattr__(opt, "_torch_param_slots_sig", tuple(sig) if all_tracked else None)
-    return index.get(id(param), ())
+    return index.get(pid, ())
 
 
 def _grad_set(self, value):
     object.__setattr__(self, "_torch_grad", value)
-    fsdp_entry = getattr(self, "_jittor_fsdp2_entry", None)
+    sd = self.__dict__
+    fsdp_entry = sd.get("_jittor_fsdp2_entry") if sd else None
     if fsdp_entry is not None:
-        fsdp_role = getattr(self, "_jittor_fsdp2_role", None)
+        fsdp_role = sd.get("_jittor_fsdp2_role")
         try:
             if value is None:
                 fsdp_entry.last_grad = None
@@ -643,7 +689,11 @@ def _grad_set(self, value):
             _owner.swallowed("torch/installers/tensor.py _grad_set: if value is None:", exc)
     # Write through by identity so step() sees manual grad assignment and,
     # critically, p.grad=None cannot leave an old optimizer slot behind.
-    for r in _owner.get_tensor_state(_owner.jt).active_optimizers:
+    active = _owner.get_tensor_state(_owner.jt).active_optimizers
+    if not active:
+        return
+    pid = id(self)
+    for r in active:
         o = r() if callable(r) else r
         if o is None:
             continue
@@ -676,19 +726,23 @@ def _grad_set(self, value):
                     grads.append(None)
                 grads[i] = value
             changed = True
+        od = o.__dict__
         if not changed:
             # A parameter removed in place may still be cached by find_grad.
             # It no longer has a slot to invalidate through the write above.
-            grad_map = getattr(o, "_grad_map", None)
-            if isinstance(grad_map, dict):
-                grad_map.pop(id(self), None)
+            grad_map = od.get("_grad_map")
+            if isinstance(grad_map, dict) and grad_map:
+                grad_map.pop(pid, None)
         else:
             try:
-                object.__setattr__(o, "_grad_map", {})
+                if od.get("_grad_map"):
+                    object.__setattr__(o, "_grad_map", {})
                 if value is None:
-                    object.__setattr__(o, "_torch_backward_advanced_n_step", False)
-                if value is not None:
-                    object.__setattr__(o, "_Optimizer__zero_grad", False)
+                    if od.get("_torch_backward_advanced_n_step", True):
+                        object.__setattr__(o, "_torch_backward_advanced_n_step", False)
+                else:
+                    if od.get("_Optimizer__zero_grad", True):
+                        object.__setattr__(o, "_Optimizer__zero_grad", False)
             except (AttributeError, TypeError) as exc:
                 _owner.swallowed("torch/installers/tensor.py _grad_set: object.__setattr__(o, '_grad_map', {})", exc)
 

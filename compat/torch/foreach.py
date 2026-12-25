@@ -298,9 +298,90 @@ def _foreach_addcdiv_(self, tensor1, tensor2, value=1):
     return None
 
 
+_MT_NORM_OP = None
+_EAGER_CUDA_NORM = None
+_MT_NORM_DTYPES = frozenset(("float32", "float16", "bfloat16", "float64"))
+
+
 def _foreach_norm(self, ord=2, dtype=None):
     items = _validate_tensor_list(self, "_foreach_norm")
+    if not items:
+        return ()
     torch_mod = compatibility_owner(jt)
+    if (not isinstance(ord, bool) and ord in (1, 2, float("inf"))
+            and jt.flags.use_cuda
+            and (jt.flags.no_grad or all(not t.requires_grad for t in items))):
+        from jittor._core.dtypes import dtype_name as _dtype_name
+        req_dt = None
+        if dtype is not None:
+            req_dt = dtype.name if hasattr(dtype, "name") else _dtype_name(dtype)
+        if req_dt is None or req_dt in _MT_NORM_DTYPES:
+            global _MT_NORM_OP, _EAGER_CUDA_NORM
+            eager = _EAGER_CUDA_NORM
+            if eager is None:
+                eager = getattr(jt.core, "_try_cuda_eager_clip_grad_norm", False)
+                _EAGER_CUDA_NORM = eager
+            mt = _MT_NORM_OP
+            if mt is None:
+                from jittor._runtime.dispatch import backend_op
+                mt = backend_op("multi_tensor_l2_norm")
+                _MT_NORM_OP = mt
+            out = []
+            take_sqrt = (ord == 2)
+            order = float(ord)
+            fast_ok = True
+            for t in items:
+                if (not isinstance(t, jt.Var) or t.placement_backend == 0
+                        or getattr(t, "_is_meta", False)):
+                    fast_ok = False
+                    break
+                src_dt = _dtype_name(t.dtype)
+                if src_dt not in _MT_NORM_DTYPES:
+                    fast_ok = False
+                    break
+                res_dt = req_dt if req_dt is not None else src_dt
+                if t.numel() == 0:
+                    res = torch_mod.zeros((), dtype=dtype if dtype is not None else t.dtype, device=t.device)
+                    out.append(res)
+                    continue
+                x = t
+                # Only narrow casts must materialize before reduction; widening casts
+                # (e.g. f16/bf16 -> f32/f64 or f32 -> f64) are exact in the kernel.
+                if req_dt is not None and req_dt != src_dt:
+                    widening = (
+                        (req_dt == "float64" and src_dt in ("float32", "float16", "bfloat16"))
+                        or (req_dt == "float32" and src_dt in ("float16", "bfloat16"))
+                    )
+                    if not widening:
+                        x = t.cast(req_dt)
+                elif res_dt == "float64" and not x.is_finished:
+                    d = getattr(x, "__dict__", None)
+                    widen = d.get("_jt_widen_f64_src") if d else None
+                    if widen is not None:
+                        orig, saved_ver = widen
+                        if (isinstance(orig, jt.Var) and orig.numel() == x.numel()
+                                and orig._storage_is_contiguous()
+                                and orig.placement_backend != 0
+                                and orig._saved_storage_version() == saved_ver
+                                and _dtype_name(orig.dtype) in ("float32", "float16", "bfloat16")):
+                            x = orig
+                if not x._storage_is_contiguous():
+                    x = x.contiguous()
+                res = None
+                if eager:
+                    res_pair = eager([x], 0.0, -2.0 if res_dt == "float64" else -1.0, type(t), order)
+                    if res_pair is not None:
+                        res = res_pair[0]
+                if res is None:
+                    res = mt([x], res_dt == "float64", take_sqrt, order)
+                if res is None:
+                    fast_ok = False
+                    break
+                if res_dt in ("float16", "bfloat16"):
+                    res = res.cast(res_dt)
+                out.append(res)
+            if fast_ok:
+                return tuple(out)
     out = []
     for t in items:
         x = t.to(dtype) if dtype is not None else t

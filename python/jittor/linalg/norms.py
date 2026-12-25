@@ -9,6 +9,7 @@
 # file 'LICENSE.txt', which is part of this source code package.
 # ***************************************************************
 """Matrix and vector norms, ranks and condition numbers."""
+import math
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 # Value reductions by name: under the Torch frontend ``Var.max(dim=)`` is
 # torch's (values, indices) pair, which made ``norm(A, ord=inf)`` a tuple.
@@ -158,12 +159,101 @@ def _matrix_singular_values(x, d0, d1):
     return s
 
 
+_JT_MOD = None
+_NATIVE_VAR_CLS = None
+_MT_L2_NORM = None
+_EAGER_CUDA_NORM = None
+_MT_NORM_DTYPES = frozenset(("float32", "float16", "bfloat16", "float64"))
+_MT_WIDEN_SRC_DTYPES = frozenset(("float32", "float16", "bfloat16"))
+
+
+def _try_cuda_full_vector_norm(x, ord, keepdim=False):
+    """Fast precompiled CUDA full-tensor L1/L2/Inf norm for non-differentiable tensors."""
+    if isinstance(ord, bool) or ord not in (1, 2, math.inf):
+        return None
+    global _JT_MOD, _NATIVE_VAR_CLS
+    jt = _JT_MOD
+    if jt is None:
+        import jittor as jt
+        _JT_MOD = jt
+        _NATIVE_VAR_CLS = jt.Var
+    if not isinstance(x, _NATIVE_VAR_CLS) or not jt.flags.use_cuda:
+        return None
+    if x.placement_backend == 0 or getattr(x, "_is_meta", False):
+        return None
+    if not (jt.flags.no_grad or not x.requires_grad):
+        return None
+    dt_name = _jittor_dtype_name(x.dtype)
+    if dt_name not in _MT_NORM_DTYPES:
+        return None
+    if x.numel() <= 0 or not x._storage_is_contiguous():
+        return None
+
+    src = x
+    if dt_name == "float64" and not x.is_finished:
+        d = getattr(x, "__dict__", None)
+        widen = d.get("_jt_widen_f64_src") if d else None
+        if widen is not None:
+            orig, saved_ver = widen
+            if (isinstance(orig, _NATIVE_VAR_CLS) and orig.numel() == x.numel()
+                    and orig._storage_is_contiguous()
+                    and orig.placement_backend != 0
+                    and orig._saved_storage_version() == saved_ver
+                    and _jittor_dtype_name(orig.dtype) in _MT_WIDEN_SRC_DTYPES):
+                src = orig
+
+    out_is_f64 = dt_name == "float64"
+
+    global _EAGER_CUDA_NORM
+    eager = _EAGER_CUDA_NORM
+    if eager is None:
+        eager = getattr(jt.core, "_try_cuda_eager_clip_grad_norm", False)
+        _EAGER_CUDA_NORM = eager
+    if eager:
+        res_pair = eager([src], 0.0, -2.0 if out_is_f64 else -1.0, type(x), float(ord))
+        if res_pair is not None:
+            res = res_pair[0]
+            if dt_name in ("float16", "bfloat16"):
+                res = res.cast(dt_name)
+            if keepdim and x.ndim > 0:
+                res = res.reshape((1,) * x.ndim)
+            return res
+
+    global _MT_L2_NORM
+    mt = _MT_L2_NORM
+    if mt is None:
+        from jittor._runtime.dispatch import backend_op
+        mt = backend_op("multi_tensor_l2_norm")
+        _MT_L2_NORM = mt
+
+    take_sqrt = (ord == 2)
+    res = mt([src], out_is_f64, take_sqrt, float(ord))
+    if res is None:
+        return None
+    if dt_name in ("float16", "bfloat16"):
+        res = res.cast(dt_name)
+    if keepdim and x.ndim > 0:
+        res = res.reshape((1,) * x.ndim)
+    return res
+
+
 def _try_vector_norm(x, ord, dim, keepdim):
     """Query a vector-norm implementation, leaving unsupported calls unchanged.
 
     The native and Torch norm/normalize entry points share this boundary;
     their different epsilon and argument conventions remain with each owner.
     """
+    if dim is None or (isinstance(dim, (tuple, list)) and not dim):
+        fast = _try_cuda_full_vector_norm(x, ord, keepdim=keepdim)
+        if fast is not None:
+            return fast
+    elif getattr(x, "ndim", 0) == 1 and (
+            dim in (0, -1)
+            or (isinstance(dim, (tuple, list)) and len(dim) == 1 and dim[0] in (0, -1))):
+        fast = _try_cuda_full_vector_norm(x, ord, keepdim=keepdim)
+        if fast is not None:
+            return fast
+
     from jittor._runtime.dispatch import select_kernel
     from jittor.backends.cuda.kernels.math.vector_norm_cuda import vector_norm_columns_cuda  # noqa: F401
 
@@ -196,6 +286,9 @@ def vector_norm(x, ord=2, dim=None, keepdim=False):
     if isinstance(dim, int):
         dims = [dim]
     elif dim is None or (isinstance(dim, (tuple, list)) and not dim):
+        fast = _try_cuda_full_vector_norm(x, ord, keepdim=keepdim)
+        if fast is not None:
+            return fast
         flat = x.reshape([-1])
         ax = 0
         out = _vector_norm_reduce(flat, ord, ax)
@@ -209,17 +302,26 @@ def _vector_norm_reduce(x, ord, dims, keepdim=False):
     import jittor as jt
     import math
     from jittor._runtime.dispatch import backend_op
-    if ord == 2 and isinstance(x, jt.Var) and x.ndim >= 1:
+    if isinstance(x, jt.Var) and x.ndim >= 1:
         single_dim = None
         if isinstance(dims, int):
             single_dim = dims
         elif isinstance(dims, (list, tuple)) and len(dims) == 1:
             single_dim = int(dims[0])
+        elif isinstance(dims, (list, tuple)) and len(dims) == x.ndim:
+            if len({int(d) % x.ndim for d in dims}) == x.ndim:
+                fast = _try_cuda_full_vector_norm(x, ord, keepdim=keepdim)
+                if fast is not None:
+                    return fast
         if single_dim is not None:
             nd = single_dim + x.ndim if single_dim < 0 else single_dim
             if nd == x.ndim - 1 and x.shape[nd] > 0:
                 rows = x.numel() // x.shape[nd]
-                if rows >= 16 or x.shape[nd] <= 65536:
+                if rows == 1 and (x.shape[nd] > 65536 or ord != 2 or _jittor_dtype_name(x.dtype) == "float64"):
+                    fast = _try_cuda_full_vector_norm(x, ord, keepdim=keepdim)
+                    if fast is not None:
+                        return fast
+                if ord == 2 and (rows >= 16 or x.shape[nd] <= 65536):
                     res = backend_op("reduce_ext")(x, 2, 0.0, bool(keepdim))
                     if res is not None:
                         return res

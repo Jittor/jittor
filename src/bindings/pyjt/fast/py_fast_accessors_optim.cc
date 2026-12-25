@@ -1,5 +1,6 @@
 #include "bindings/pyjt/fast/py_fast_internal.h"
 #include "mem/allocator/sfrl_allocator.h"
+#include <algorithm>
 #ifdef IS_ROCM
 #include <hip/hip_runtime.h>
 #endif
@@ -1231,6 +1232,180 @@ PyObject* region_tensor_specs(PyObject* tensors) {
     return out.release();
 }
 
+#if defined(IS_CUDA) && !defined(IS_COREX)
+namespace {
+
+inline bool holder_views_are_physical(VarHolder* h) {
+    if (h->view && !h->storage_view_is_physical()) return false;
+    VarHolder* base = (h->view && h->view->base) ? h->view->base : h;
+    for (auto* record = base->views; record; record = record->next) {
+        if (!record->owner->storage_view_is_physical()) return false;
+    }
+    return true;
+}
+
+inline bool is_pure_view_op_optim(Op* op) {
+    if (!op) return false;
+    static OpId reshape_id = has_op("reshape") ? get_op_id("reshape") : OpId{};
+    static OpId clone_id = has_op("clone") ? get_op_id("clone") : OpId{};
+    return op->is_op(op_ids::getitem())
+        || (has_op("reshape") && op->is_op(reshape_id))
+        || (has_op("clone") && op->is_op(clone_id));
+}
+
+inline bool finished_view_op_blocks_inplace_write(Op* op, int depth = 0) {
+    if (depth > 8 || !op || !op->is_finished() || !is_pure_view_op_optim(op))
+        return true;
+    for (Var* ov : op->outputs()) {
+        if (!ov) continue;
+        if (!ov->is_finished() || ov->capture_owners || ov->flag(VarFlags::_kept))
+            return true;
+        if (!ov->mem_ptr && (ov->holder || ov->flag(VarFlags::_needed_by_backward)))
+            return true;
+        for (Op* next_op : ov->_outputs) {
+            if (finished_view_op_blocks_inplace_write(next_op, depth + 1))
+                return true;
+        }
+    }
+    return false;
+}
+
+inline bool var_outputs_block_inplace_write(Var* v) {
+    for (Op* out_op : v->_outputs) {
+        if (finished_view_op_blocks_inplace_write(out_op))
+            return true;
+    }
+    return false;
+}
+
+inline bool var_input_blocks_inplace_write(Var* v) {
+    if (!v->input() || v->input()->saved_storage_versions.empty()) return false;
+    return !(v->is_finished() && v->mem_ptr
+             && v->input()->is_finished() && is_pure_view_op_optim(v->input()));
+}
+
+inline bool check_cuda_writable_share_ring(Var* v, vector<Var*>& written_vars) {
+    if (v->capture_owners || var_outputs_block_inplace_write(v)
+            || var_input_blocks_inplace_write(v))
+        return false;
+    if (!v->share_next) return true;
+    if (!v->mem_ptr || !v->allocator) return false;
+    const uintptr_t v_lo = reinterpret_cast<uintptr_t>(v->mem_ptr);
+    const uintptr_t v_hi = v_lo + static_cast<size_t>(v->size);
+    std::lock_guard<std::mutex> guard(share_ring_mutex());
+    for (Var* m = v->share_next; m != v; m = m->share_next) {
+        bool overlaps = false;
+        if (m->mem_ptr && m->allocator == v->allocator && m->allocation == v->allocation) {
+            const uintptr_t m_lo = reinterpret_cast<uintptr_t>(m->mem_ptr);
+            const size_t m_span = static_cast<size_t>(m->storage_span_bytes());
+            const uintptr_t m_hi = m_lo + m_span;
+            overlaps = (m_span == 0) || !(m_hi <= v_lo || v_hi <= m_lo);
+        }
+        if (!overlaps) continue;
+        if (m->capture_owners || var_outputs_block_inplace_write(m)
+                || var_input_blocks_inplace_write(m))
+            return false;
+        written_vars.push_back(m);
+    }
+    return true;
+}
+
+inline bool resolve_finished_cuda_norm_src(Var* src, const void*& out_ptr, int& out_dev_id) {
+    if (!src || src->is_meta || src->flag(VarFlags::_execution_failed)
+            || src->flag(VarFlags::_kept) || !src->is_contiguous())
+        return false;
+    if (src->placement.explicit_backend && src->placement.device.backend != BackendId::Cuda)
+        return false;
+    static OpId clone_id = has_op("clone") ? get_op_id("clone") : OpId{};
+    static OpId reshape_id = has_op("reshape") ? get_op_id("reshape") : OpId{};
+    Var* sv = src;
+    int hops = 0;
+    while (sv && !sv->is_finished()) {
+        if (++hops > 16) return false;
+        Op* op = sv->input();
+        if (!op || op_has_control_deps(op) || op->_inputs.empty()) break;
+        if ((has_op("clone") && op->is_op(clone_id))
+                || (has_op("reshape") && op->is_op(reshape_id))) {
+            Var* prev = op->inputs().front();
+            if (!prev || prev->num != sv->num || prev->dtype() != sv->dtype()
+                    || !prev->is_contiguous())
+                return false;
+            sv = prev;
+            continue;
+        }
+        break;
+    }
+    if (!sv || sv->flag(VarFlags::_execution_failed) || sv->flag(VarFlags::_kept)) return false;
+    if (sv->num == 0) {
+        out_ptr = nullptr;
+        out_dev_id = -1;
+        return true;
+    }
+    if (sv->mem_ptr && sv->is_finished()) {
+        if (!sv->allocator || !sv->allocator->is_cuda() || !sv->is_contiguous()) return false;
+        const int d = sv->device_id < 0 ? allocation_device(sv->allocator).index : sv->device_id;
+        if (d < 0 || d >= 64) return false;
+        out_ptr = sv->mem_ptr;
+        out_dev_id = d;
+        return true;
+    }
+    if (!sv->is_finished() && sv->is_contiguous() && sv->share_src) {
+        Op* sop = sv->input();
+        if (!sop || op_has_control_deps(sop)
+                || (!sop->is_op(op_ids::getitem())
+                    && !(has_op("reshape") && sop->is_op(reshape_id))
+                    && !(has_op("clone") && sop->is_op(clone_id))))
+            return false;
+        Var* base = sv->share_src;
+        if (base->mem_ptr && base->is_finished() && base->allocator && base->allocator->is_cuda()
+                && base->is_contiguous() && !base->flag(VarFlags::_execution_failed)
+                && !base->flag(VarFlags::_kept)) {
+            Var* cur = sv;
+            int vhops = 0;
+            while (cur && cur != base && !cur->is_finished()) {
+                if (++vhops > 16) return false;
+                Op* cur_op = cur->input();
+                if (!cur_op || op_has_control_deps(cur_op) || cur_op->_inputs.empty())
+                    return false;
+                cur = cur_op->inputs().front();
+            }
+            if (cur == base && sv->share_offset >= 0
+                    && static_cast<size_t>(sv->share_offset) + static_cast<size_t>(sv->size)
+                        <= static_cast<size_t>(base->size)) {
+                const int d = base->device_id < 0
+                    ? allocation_device(base->allocator).index : base->device_id;
+                if (d < 0 || d >= 64) return false;
+                out_ptr = static_cast<const char*>(base->mem_ptr) + sv->share_offset;
+                out_dev_id = d;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+inline void invalidate_cuda_share_ring_peers(Var* v) {
+    if (!v || !v->share_next || !v->mem_ptr || !v->allocator) return;
+    const uintptr_t v_lo = reinterpret_cast<uintptr_t>(v->mem_ptr);
+    const uintptr_t v_hi = v_lo + static_cast<size_t>(v->size);
+    std::lock_guard<std::mutex> guard(share_ring_mutex());
+    auto ver = v->peek_storage_version();
+    for (Var* m = v->share_next; m != v; m = m->share_next) {
+        if (!m->mem_ptr || m->allocator != v->allocator || m->allocation != v->allocation)
+            continue;
+        const uintptr_t m_lo = reinterpret_cast<uintptr_t>(m->mem_ptr);
+        const size_t m_span = static_cast<size_t>(m->storage_span_bytes());
+        const uintptr_t m_hi = m_lo + m_span;
+        if (m_span != 0 && (m_hi <= v_lo || v_hi <= m_lo)) continue;
+        auto peer = m->peek_storage_version();
+        if (peer && peer != ver)
+            peer->externally_visible.store(true, std::memory_order_relaxed);
+    }
+}
+
+} // namespace
+#endif
+
 bool try_cuda_eager_fused_adamw(PyObject* active_entries, double lr, double beta1,
                                 double beta2, double weight_decay, double eps) {
 #if defined(IS_CUDA) && !defined(IS_COREX)
@@ -1253,6 +1428,7 @@ bool try_cuda_eager_fused_adamw(PyObject* active_entries, double lr, double beta
         void* v;
         const void* g;
         int64_t numel;
+        size_t bytes;
         int64_t step;
         int dtype_id;
     };
@@ -1264,17 +1440,40 @@ bool try_cuda_eager_fused_adamw(PyObject* active_entries, double lr, double beta
         return false;
     }
 
+    // Batch-materialize any pending contiguous CUDA gradients in one sync
+    // instead of falling back to the graph AdamW op + sync_all.
+    vector<VarHolder*> pending_grads;
+    for (Py_ssize_t i = 0; i < n; ++i) {
+        PyObject* item = PyTuple_GET_ITEM(entries_tuple.obj, i);
+        if (!PyTuple_CheckExact(item) || PyTuple_GET_SIZE(item) != 5) return false;
+        PyObject* g_obj = PyTuple_GET_ITEM(item, 3);
+        if (!PyObject_TypeCheck(g_obj, &PyjtVarHolder.ht_type)) return false;
+        auto* gh = GET_RAW_PTR(VarHolder, g_obj);
+        Var* gv = gh->var;
+        if (!gv || gv->flag(VarFlags::_kept) || gv->flag(VarFlags::_execution_failed)
+                || !gv->is_contiguous())
+            return false;
+        if (!gv->is_finished()) {
+            if (gv->is_meta || (gv->placement.explicit_backend && gv->placement.device.backend != BackendId::Cuda))
+                return false;
+            pending_grads.push_back(gh);
+        }
+    }
+    if (!pending_grads.empty()) {
+        sync(pending_grads, false, false);
+    }
+
     vector<Entry> parsed;
     parsed.reserve(static_cast<size_t>(n));
     vector<Var*> written_vars;
     written_vars.reserve(static_cast<size_t>(n) * 3);
-    std::unordered_set<const void*> written_ptrs;
-    written_ptrs.reserve(static_cast<size_t>(n) * 4);
+    struct ByteSpan { uintptr_t lo, hi; };
+    vector<ByteSpan> written_spans;
+    written_spans.reserve(static_cast<size_t>(n) * 3);
     int dev_id = -1;
 
     for (Py_ssize_t i = 0; i < n; ++i) {
         PyObject* item = PyTuple_GET_ITEM(entries_tuple.obj, i);
-        if (!PyTuple_CheckExact(item) || PyTuple_GET_SIZE(item) != 5) return false;
         PyObject* p_obj = PyTuple_GET_ITEM(item, 0);
         PyObject* m_obj = PyTuple_GET_ITEM(item, 1);
         PyObject* v_obj = PyTuple_GET_ITEM(item, 2);
@@ -1301,7 +1500,8 @@ bool try_cuda_eager_fused_adamw(PyObject* active_entries, double lr, double beta
         Var* vv = vh->var;
         Var* gv = gh->var;
         if (!pv || !mv || !vv || !gv) return false;
-        if (ph->view || mh->view || vh->view || ph->views || mh->views || vh->views)
+        if (!holder_views_are_physical(ph) || !holder_views_are_physical(mh)
+                || !holder_views_are_physical(vh))
             return false;
         if (has_blocking_torch_wrapper_state(p_obj)
                 || has_blocking_torch_wrapper_state(m_obj)
@@ -1320,9 +1520,9 @@ bool try_cuda_eager_fused_adamw(PyObject* active_entries, double lr, double beta
         auto check_ready_writable = [&](Var* v) -> bool {
             if (!v->is_finished() || v->flag(VarFlags::_kept)
                     || v->flag(VarFlags::_execution_failed)
-                    || !v->is_contiguous() || v->storage_offset_bytes != 0
-                    || v->share_next || v->capture_owners || !v->_outputs.empty())
+                    || !v->is_contiguous())
                 return false;
+            if (!check_cuda_writable_share_ring(v, written_vars)) return false;
             if (v->num == 0) return true;
             if (!v->mem_ptr || !v->allocator || !v->allocator->is_cuda()) return false;
             const int d = v->device_id < 0 ? allocation_device(v->allocator).index : v->device_id;
@@ -1344,23 +1544,39 @@ bool try_cuda_eager_fused_adamw(PyObject* active_entries, double lr, double beta
             if (dev_id < 0) dev_id = gd;
             else if (dev_id != gd) return false;
         }
+        const size_t elem_bytes = static_cast<size_t>(pv->size);
         if (pv->num > 0) {
-            if (!written_ptrs.insert(pv->mem_ptr).second
-                    || !written_ptrs.insert(mv->mem_ptr).second
-                    || !written_ptrs.insert(vv->mem_ptr).second)
-                return false;
+            auto p_lo = reinterpret_cast<uintptr_t>(pv->mem_ptr);
+            auto m_lo = reinterpret_cast<uintptr_t>(mv->mem_ptr);
+            auto v_lo = reinterpret_cast<uintptr_t>(vv->mem_ptr);
+            written_spans.push_back({p_lo, p_lo + elem_bytes});
+            written_spans.push_back({m_lo, m_lo + elem_bytes});
+            written_spans.push_back({v_lo, v_lo + elem_bytes});
             written_vars.push_back(pv);
             written_vars.push_back(mv);
             written_vars.push_back(vv);
         }
         parsed.push_back(Entry{
             ph, mh, vh, pv->mem_ptr, mv->mem_ptr, vv->mem_ptr, gv->mem_ptr,
-            pv->num, static_cast<int64_t>(step_val), dtype_id
+            pv->num, elem_bytes, static_cast<int64_t>(step_val), dtype_id
         });
     }
 
+    if (written_spans.size() > 1) {
+        std::sort(written_spans.begin(), written_spans.end(),
+                  [](const ByteSpan& a, const ByteSpan& b) { return a.lo < b.lo; });
+        for (size_t i = 1; i < written_spans.size(); ++i) {
+            if (written_spans[i - 1].hi > written_spans[i].lo) return false;
+        }
+    }
     for (const auto& e : parsed) {
-        if (e.numel > 0 && written_ptrs.count(e.g)) return false;
+        if (e.numel <= 0) continue;
+        const uintptr_t g_lo = reinterpret_cast<uintptr_t>(e.g);
+        const uintptr_t g_hi = g_lo + e.bytes;
+        auto it = std::lower_bound(
+            written_spans.begin(), written_spans.end(), g_lo,
+            [](const ByteSpan& s, uintptr_t x) { return s.hi <= x; });
+        if (it != written_spans.end() && it->lo < g_hi) return false;
     }
     if (dev_id < 0) {
         // Every active tensor was zero-sized: nothing to launch on GPU, but
@@ -1419,6 +1635,9 @@ bool try_cuda_eager_fused_adamw(PyObject* active_entries, double lr, double beta
         e.ph->record_inplace_write();
         e.mh->record_inplace_write();
         e.vh->record_inplace_write();
+        invalidate_cuda_share_ring_peers(e.ph->var);
+        invalidate_cuda_share_ring_peers(e.mh->var);
+        invalidate_cuda_share_ring_peers(e.vh->var);
     }
     return true;
 #else
@@ -1448,6 +1667,116 @@ PyObject* try_cuda_eager_clip_grad_norm(PyObject* grads_obj, double max_norm,
     }
 
     const bool no_grad_mode = runtime_flag_no_grad();
+
+    // Read-only eager norm mode (eps < 0): used by vector_norm / _foreach_norm
+    // to run cuda_fast_multi_tensor_norm directly on already-finished CUDA
+    // tensors (including .data / .detach() / contiguous views) without building
+    // lazy graph ops or mutating inputs. eps <= -1.5 forces float64 output.
+    if (eps < 0.0) {
+        const bool force_f64 = (eps <= -1.5);
+        vector<const void*> const_ptrs;
+        vector<int64_t> numels;
+        vector<uint8_t> dtypes;
+        const_ptrs.reserve(static_cast<size_t>(n));
+        numels.reserve(static_cast<size_t>(n));
+        dtypes.reserve(static_cast<size_t>(n));
+        bool has_f32 = false, has_f16 = false, has_bf16 = false, has_f64 = false;
+        int dev_id = -1;
+        int active = 0;
+        for (Py_ssize_t i = 0; i < n; ++i) {
+            PyObject* g_obj = PyTuple_GET_ITEM(grads_tuple.obj, i);
+            if (!is_plain_frontend_var(g_obj) || has_blocking_torch_wrapper_state(g_obj, true))
+                Py_RETURN_NONE;
+            auto* gh = GET_RAW_PTR(VarHolder, g_obj);
+            Var* gv = gh->var;
+            if (!gv || gv->is_meta) Py_RETURN_NONE;
+            if (!no_grad_mode
+                    && (gh->get_requires_grad()
+                        || (!gv->is_stop_grad() && !gv->flag(VarFlags::_requires_grad_disabled))))
+                Py_RETURN_NONE;
+            const NanoString dt = gv->dtype();
+            uint8_t dt_id = 255;
+            if (dt == ns_float32) { dt_id = 0; has_f32 = true; }
+            else if (dt == ns_float16) { dt_id = 1; has_f16 = true; }
+            else if (dt == ns_bfloat16) { dt_id = 2; has_bf16 = true; }
+            else if (dt == ns_float64) { dt_id = 3; has_f64 = true; }
+            else Py_RETURN_NONE;
+
+            const void* ptr = nullptr;
+            int d = -1;
+            if (!resolve_finished_cuda_norm_src(gv, ptr, d)) Py_RETURN_NONE;
+            if (gv->num > 0) {
+                if (d < 0) Py_RETURN_NONE;
+                if (dev_id < 0) dev_id = d;
+                else if (dev_id != d) Py_RETURN_NONE;
+                ++active;
+            }
+            const_ptrs.push_back(ptr);
+            numels.push_back(gv->num);
+            dtypes.push_back(dt_id);
+        }
+        if (dev_id < 0 || active == 0) Py_RETURN_NONE;
+        const bool out_is_f64 = force_f64 || has_f64;
+        const int out_kind = (!out_is_f64 && !has_f32 && has_f16 && !has_bf16) ? 1
+            : ((!out_is_f64 && !has_f32 && !has_f16 && has_bf16) ? 2 : 0);
+        VarPtr total_norm;
+        {
+            FastEagerCudaScope scope(dev_id, true);
+            total_norm = alloc_cuda_var(NanoVector(), out_is_f64 ? ns_float64 : ns_float32, dev_id, true);
+            const int chunks = std::max(1, (active + 63) / 64);
+            const size_t elem_sz = out_is_f64 ? sizeof(double) : sizeof(float);
+            Device dev{BackendId::Cuda, dev_id};
+            Allocation scratch(get_allocator(dev, true), static_cast<size_t>(chunks) * 512 * elem_sz);
+            cuda_fast_multi_tensor_norm(
+                const_ptrs.data(), numels.data(), dtypes.data(), static_cast<int>(const_ptrs.size()),
+                total_norm->mem_ptr, scratch.ptr, out_is_f64 ? 1 : 0, order == 2 ? 1 : 0, order);
+        }
+        PyObjHolder norm_py(make_py_var_typed(
+            reinterpret_cast<PyTypeObject*>(result_type), move(total_norm), false));
+        if (!norm_py.obj) return nullptr;
+        PyObjHolder kind_py(PyLong_FromLong(out_kind));
+        if (!kind_py.obj) return nullptr;
+        return PyTuple_Pack(2, norm_py.obj, kind_py.obj);
+    }
+
+    // Phase 1: pre-validate and collect any pending contiguous CUDA grads so
+    // they can be materialized in a single batch sync before the 2-kernel clip.
+    vector<VarHolder*> pending_grads;
+    bool pre_f32 = false, pre_f16 = false, pre_bf16 = false, pre_f64 = false;
+    for (Py_ssize_t i = 0; i < n; ++i) {
+        PyObject* g_obj = PyTuple_GET_ITEM(grads_tuple.obj, i);
+        if (!is_plain_frontend_var(g_obj) || has_blocking_torch_wrapper_state(g_obj, true)) Py_RETURN_NONE;
+        auto* gh = GET_RAW_PTR(VarHolder, g_obj);
+        Var* gv = gh->var;
+        if (!gv || gv->is_meta) Py_RETURN_NONE;
+        if (!no_grad_mode
+                && (gh->get_requires_grad()
+                    || (!gv->is_stop_grad() && !gv->flag(VarFlags::_requires_grad_disabled))))
+            Py_RETURN_NONE;
+        if (gv->flag(VarFlags::_kept) || gv->flag(VarFlags::_execution_failed)
+                || !gv->is_contiguous() || gv->capture_owners
+                || var_outputs_block_inplace_write(gv))
+            Py_RETURN_NONE;
+        const NanoString dt = gv->dtype();
+        if (dt == ns_float32) pre_f32 = true;
+        else if (dt == ns_float16) pre_f16 = true;
+        else if (dt == ns_bfloat16) pre_bf16 = true;
+        else if (dt == ns_float64) pre_f64 = true;
+        else Py_RETURN_NONE;
+        if (!gv->is_finished()) {
+            if (gv->placement.explicit_backend && gv->placement.device.backend != BackendId::Cuda)
+                Py_RETURN_NONE;
+            pending_grads.push_back(gh);
+        }
+    }
+    const int pre_out_kind = (!pre_f64 && !pre_f32 && pre_f16 && !pre_bf16) ? 1
+        : ((!pre_f64 && !pre_f32 && !pre_f16 && pre_bf16) ? 2 : 0);
+    if (order == 1 && pre_out_kind != 0) Py_RETURN_NONE;
+
+    if (!pending_grads.empty()) {
+        sync(pending_grads, false, false);
+    }
+
     vector<VarHolder*> holders;
     holders.reserve(static_cast<size_t>(n));
     vector<Var*> written_vars;
@@ -1467,19 +1796,14 @@ PyObject* try_cuda_eager_clip_grad_norm(PyObject* grads_obj, double max_norm,
 
     for (Py_ssize_t i = 0; i < n; ++i) {
         PyObject* g_obj = PyTuple_GET_ITEM(grads_tuple.obj, i);
-        if (!is_plain_frontend_var(g_obj) || has_blocking_torch_wrapper_state(g_obj)) Py_RETURN_NONE;
         auto* gh = GET_RAW_PTR(VarHolder, g_obj);
         Var* gv = gh->var;
-        if (!gv || gh->view || gh->views) Py_RETURN_NONE;
-        if (!no_grad_mode
-                && (gh->get_requires_grad()
-                    || (!gv->is_stop_grad() && !gv->flag(VarFlags::_requires_grad_disabled))))
-            Py_RETURN_NONE;
+        if (!gv || !holder_views_are_physical(gh)) Py_RETURN_NONE;
         if (!gv->is_finished() || gv->flag(VarFlags::_kept)
                 || gv->flag(VarFlags::_execution_failed)
-                || !gv->is_contiguous() || gv->storage_offset_bytes != 0
-                || gv->share_next || gv->capture_owners || !gv->_outputs.empty())
+                || !gv->is_contiguous())
             Py_RETURN_NONE;
+        if (!check_cuda_writable_share_ring(gv, written_vars)) Py_RETURN_NONE;
         const NanoString dt = gv->dtype();
         uint8_t dt_id = 255;
         if (dt == ns_float32) { dt_id = 0; has_f32 = true; }
@@ -1524,7 +1848,7 @@ PyObject* try_cuda_eager_clip_grad_norm(PyObject* grads_obj, double max_norm,
         const int chunks = std::max(1, (active + 63) / 64);
         const size_t elem_sz = out_is_f64 ? sizeof(double) : sizeof(float);
         Device dev{BackendId::Cuda, dev_id};
-        Allocation scratch(get_allocator(dev, false), static_cast<size_t>(chunks) * 512 * elem_sz);
+        Allocation scratch(get_allocator(dev, true), static_cast<size_t>(chunks) * 512 * elem_sz);
         cuda_fast_multi_tensor_norm(
             const_ptrs.data(), numels.data(), dtypes.data(), static_cast<int>(const_ptrs.size()),
             total_norm->mem_ptr, scratch.ptr, out_is_f64 ? 1 : 0, 1, order);
@@ -1534,6 +1858,7 @@ PyObject* try_cuda_eager_clip_grad_norm(PyObject* grads_obj, double max_norm,
     }
     for (VarHolder* gh : holders) {
         gh->record_inplace_write();
+        invalidate_cuda_share_ring_peers(gh->var);
     }
     PyObjHolder norm_py(make_py_var_typed(
         reinterpret_cast<PyTypeObject*>(result_type), move(total_norm), false));
