@@ -186,6 +186,9 @@ __global__ void k_emb_gather_vec16(
 }
 
 // ---- Indexing: gather, scatter, scatter_add, index_add, index_select, take, masked_fill ----
+// With a mapped record, one thread publishes the fault for the host. Keep
+// variadic device printf (24 bytes of stack per thread) in the fallback only.
+template <bool Mapped = false>
 __device__ __forceinline__ int64_t fast_bounded_index(
     int64_t v, int64_t size, int dim, IndexFault* fault
 ) {
@@ -197,7 +200,7 @@ __device__ __forceinline__ int64_t fast_bounded_index(
             __threadfence_system();
             fault->dim = dim;
             __threadfence_system();
-        } else {
+        } else if (!Mapped) {
             printf("[jittor] index %lld is out of bounds for dimension %d "
                    "with size %lld\n", (long long)v, dim, (long long)size);
         }
@@ -205,6 +208,131 @@ __device__ __forceinline__ int64_t fast_bounded_index(
         return 0;
     }
     return w;
+}
+
+// make_fast_divmod supports non-powers of two through INT32_MAX, and 2^31.
+static inline bool can_divmod(int64_t n) {
+    return n > 0 && n <= (1LL << 31);
+}
+
+// Every row starts at this alignment, including after a storage offset.
+static inline int row_pack_bytes(const void* x, const void* out, int64_t inner, int eb) {
+    const uintptr_t mask = reinterpret_cast<uintptr_t>(x) |
+                           reinterpret_cast<uintptr_t>(out) | (uint64_t(inner) * eb);
+    if (!(mask & 15)) return 16;
+    if (!(mask & 7)) return 8;
+    if (!(mask & 3)) return 4;
+    return eb;
+}
+
+template <typename Pack, typename Idx>
+__global__ void k_select_rows(
+    const Pack* __restrict__ x, const Idx* __restrict__ idx, Pack* __restrict__ out,
+    uint32_t count, uint32_t size, FastDivmod width, FastDivmod length,
+    int dim, IndexFault* fault
+) {
+    for (uint64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count;
+         i += gridDim.x * blockDim.x) {
+        uint32_t col, k;
+        const uint32_t row = fast_divmod_u32(i, width, col);
+        const uint32_t outer = fast_divmod_u32(row, length, k);
+        const uint32_t src = fast_bounded_index<true>(idx[k], size, dim, fault);
+        out[i] = x[(outer * size + src) * width.d + col];
+    }
+}
+
+template <typename T, int N>
+struct alignas(sizeof(T) * N > 16 ? 16 : sizeof(T) * N) GatherPack {
+    T lane[N];
+};
+
+// Each index is independent. Only combine the index loads and output store.
+// For last-axis gathers a pack spans adjacent indices in the same outer row.
+template <typename T, typename Idx, int N>
+__global__ void k_gather_rows(
+    const T* __restrict__ x, const GatherPack<Idx, N>* __restrict__ idx,
+    GatherPack<T, N>* __restrict__ out, uint32_t count, uint32_t size,
+    FastDivmod row, FastDivmod width, int dim, IndexFault* fault
+) {
+    for (uint64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count;
+         i += gridDim.x * blockDim.x) {
+        const auto indices = idx[i];
+        uint32_t rem, col = 0;
+        const uint32_t outer = fast_divmod_u32(i, row, rem);
+        // A zero width denotes the last-axis case.
+        if (width.d) fast_divmod_u32(rem, width, col);
+        const uint32_t inner = width.d ? width.d * N : 1;
+        GatherPack<T, N> values;
+        #pragma unroll
+        for (int j = 0; j < N; ++j) {
+            const uint32_t src = fast_bounded_index<true>(indices.lane[j], size, dim, fault);
+            values.lane[j] = x[(outer * size + src) * inner + (width.d ? col * N + j : 0)];
+        }
+        out[i] = values;
+    }
+}
+
+template <typename T, typename Idx, int N>
+static bool try_gather_rows(
+    const void* x, const void* idx, void* out, uint32_t total, uint32_t size,
+    uint32_t row, uint32_t inner, int dim, IndexFault* fault
+) {
+    const uint32_t span = inner == 1 ? row : inner;
+    if (span % N || reinterpret_cast<uintptr_t>(idx) % alignof(GatherPack<Idx, N>) ||
+        reinterpret_cast<uintptr_t>(out) % alignof(GatherPack<T, N>)) return false;
+    k_gather_rows<T, Idx, N><<<grid_blocks(total / N), 256, 0, fast_ops_stream()>>>(
+        static_cast<const T*>(x), static_cast<const GatherPack<Idx, N>*>(idx),
+        static_cast<GatherPack<T, N>*>(out), total / N, size, make_fast_divmod(row / N),
+        inner == 1 ? FastDivmod{} : make_fast_divmod(inner / N), dim, fault);
+    return true;
+}
+
+template <typename Idx>
+static bool dispatch_rows(
+    const void* x, const void* idx, void* out, int64_t total, int64_t size,
+    int64_t length, int64_t inner, int eb, int dim, IndexFault* fault, bool select
+) {
+    // Both the source and destination element offsets must fit before packing.
+    if (!fault || total > UINT32_MAX || size <= 0 || size > UINT32_MAX / (total / length))
+        return false;
+    if (select) {
+        const int bytes = row_pack_bytes(x, out, inner, eb);
+        const int lanes = bytes / eb;
+        if (!can_divmod(inner / lanes) || !can_divmod(length)) return false;
+        const auto width = make_fast_divmod(inner / lanes);
+        const auto len = make_fast_divmod(length);
+        const uint32_t count = total / lanes;
+        auto launch = [&](auto pack) {
+            using Pack = decltype(pack);
+            k_select_rows<<<grid_blocks(count), 256, 0, fast_ops_stream()>>>(
+                static_cast<const Pack*>(x), static_cast<const Idx*>(idx),
+                static_cast<Pack*>(out), count, uint32_t(size), width, len, dim, fault);
+        };
+        if (bytes == 16) launch(uint4{});
+        else if (bytes == 8) launch(uint64_t{});
+        else if (bytes == 4) launch(uint32_t{});
+        else if (bytes == 2) launch(uint16_t{});
+        else launch(uint8_t{});
+    } else {
+        if (!can_divmod(length * inner)) return false;
+        auto launch = [&](auto elem) {
+            using T = decltype(elem);
+            const uint32_t row = length * inner;
+            // For wide 32-bit rows, use pairs to keep more independent
+            // source reads in flight. Last-axis packs still use four lanes.
+            constexpr int wide = sizeof(T) == 8 ? 2 : 4;
+            constexpr int narrow = sizeof(T) < 4 ? 4 : 2;
+            if (wide != narrow && inner <= wide &&
+                try_gather_rows<T, Idx, wide>(x, idx, out, total, size, row, inner, dim, fault)) return;
+            if (try_gather_rows<T, Idx, narrow>(x, idx, out, total, size, row, inner, dim, fault)) return;
+            try_gather_rows<T, Idx, 1>(x, idx, out, total, size, row, inner, dim, fault);
+        };
+        if (eb == 8) launch(uint64_t{});
+        else if (eb == 4) launch(uint32_t{});
+        else if (eb == 2) launch(uint16_t{});
+        else launch(uint8_t{});
+    }
+    return true;
 }
 
 template <typename ElemT, typename IdxT>
@@ -879,6 +1007,80 @@ __global__ void k_diagonal_last2_t(
     }
 }
 
+struct SlabLayout {
+    FastDivmod input[6], output[6];
+    uint32_t stride[6];
+    int rank;
+};
+
+template <typename Pack>
+__global__ void k_repeat_slabs(
+    const Pack* __restrict__ src, Pack* __restrict__ dst, SlabLayout p, uint32_t count
+) {
+    for (uint64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count;
+         i += gridDim.x * blockDim.x) {
+        uint32_t rem = i, off = 0;
+        #pragma unroll
+        for (int d = 5; d >= 0; --d) {
+            if (d < p.rank) {
+                uint32_t col = rem;
+                if (d) rem = fast_divmod_u32(rem, p.output[d], col);
+                if (p.input[d].d != p.output[d].d)
+                    fast_divmod_u32(col, p.input[d], col);
+                off += col * p.stride[d];
+            }
+        }
+        dst[i] = src[off];
+    }
+}
+
+static bool try_repeat_slabs(
+    const void* src, void* dst, int ndim, const int64_t* in_shape,
+    const int64_t* out_shape, int64_t total, int eb
+) {
+    if (total > UINT32_MAX) return false;
+    int64_t in[6], out[6];
+    int last = 0;
+    in[0] = out[0] = 1;
+    for (int d = 0; d < ndim; ++d) {
+        // A repeated inner axis resets the source before the next outer
+        // coordinate. Only a singleton outer input can merge across that reset.
+        if (in_shape[d] != out_shape[d] && in[last] != 1) {
+            ++last;
+            in[last] = out[last] = 1;
+        }
+        in[last] *= in_shape[d];
+        out[last] *= out_shape[d];
+    }
+    // Even when the last axis repeats, every copy starts on a tile boundary.
+    const int bytes = row_pack_bytes(src, dst, in[last], eb);
+    if (bytes < 4) return false;
+    const int lanes = bytes / eb;
+    in[last] /= lanes;
+    out[last] /= lanes;
+
+    SlabLayout p{};
+    p.rank = last + 1;
+    uint32_t stride = 1;
+    for (int d = last; d >= 0; --d) {
+        if (!can_divmod(in[d]) || !can_divmod(out[d])) return false;
+        p.input[d] = make_fast_divmod(in[d]);
+        p.output[d] = make_fast_divmod(out[d]);
+        p.stride[d] = stride;
+        stride *= in[d];
+    }
+    const uint32_t count = total / lanes;
+    auto launch = [&](auto pack) {
+        using Pack = decltype(pack);
+        k_repeat_slabs<<<grid_blocks(count), 256, 0, fast_ops_stream()>>>(
+            static_cast<const Pack*>(src), static_cast<Pack*>(dst), p, count);
+    };
+    if (bytes == 16) launch(uint4{});
+    else if (bytes == 8) launch(uint64_t{});
+    else launch(uint32_t{});
+    return true;
+}
+
 struct RepeatParams {
     int64_t in_shape[6];
     int64_t in_stride[6];
@@ -936,7 +1138,7 @@ static void dispatch_repeat_nd_t(
     const int64_t* in_shape, const int64_t* out_shape, int64_t total
 ) {
     if (total <= 0) return;
-    if (ndim == 3) {
+    if (ndim == 3 && total <= UINT32_MAX && out_shape[1] <= 65535 * 8) {
         dim3 block(32, 8);
         dim3 grid(
             static_cast<unsigned>((out_shape[2] + 31) / 32),
@@ -1153,20 +1355,24 @@ void cuda_fast_gather(
 ) {
     int64_t total = outer * idx_dim * inner;
     if (total <= 0) return;
-    int blocks = grid_blocks(total);
-    if (elem_bytes == 4) {
-        if (idx_is_i64) k_gather_t<uint32_t, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint32_t*>(x), static_cast<const int64_t*>(idx), static_cast<uint32_t*>(out), outer, x_dim, idx_dim, inner, dim, fault);
-        else            k_gather_t<uint32_t, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint32_t*>(x), static_cast<const int32_t*>(idx), static_cast<uint32_t*>(out), outer, x_dim, idx_dim, inner, dim, fault);
-    } else if (elem_bytes == 2) {
-        if (idx_is_i64) k_gather_t<uint16_t, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint16_t*>(x), static_cast<const int64_t*>(idx), static_cast<uint16_t*>(out), outer, x_dim, idx_dim, inner, dim, fault);
-        else            k_gather_t<uint16_t, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint16_t*>(x), static_cast<const int32_t*>(idx), static_cast<uint16_t*>(out), outer, x_dim, idx_dim, inner, dim, fault);
-    } else if (elem_bytes == 8) {
-        if (idx_is_i64) k_gather_t<uint64_t, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint64_t*>(x), static_cast<const int64_t*>(idx), static_cast<uint64_t*>(out), outer, x_dim, idx_dim, inner, dim, fault);
-        else            k_gather_t<uint64_t, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint64_t*>(x), static_cast<const int32_t*>(idx), static_cast<uint64_t*>(out), outer, x_dim, idx_dim, inner, dim, fault);
-    } else if (elem_bytes == 1) {
-        if (idx_is_i64) k_gather_t<uint8_t, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint8_t*>(x), static_cast<const int64_t*>(idx), static_cast<uint8_t*>(out), outer, x_dim, idx_dim, inner, dim, fault);
-        else            k_gather_t<uint8_t, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint8_t*>(x), static_cast<const int32_t*>(idx), static_cast<uint8_t*>(out), outer, x_dim, idx_dim, inner, dim, fault);
-    }
+    if (elem_bytes != 1 && elem_bytes != 2 && elem_bytes != 4 && elem_bytes != 8) return;
+    auto launch = [&](auto index) {
+        using Idx = decltype(index);
+        if (dispatch_rows<Idx>(x, idx, out, total, x_dim, idx_dim, inner, elem_bytes,
+                               dim, fault, false)) return;
+        auto fallback = [&](auto elem) {
+            using T = decltype(elem);
+            k_gather_t<<<grid_blocks(total), 256, 0, fast_ops_stream()>>>(
+                static_cast<const T*>(x), static_cast<const Idx*>(idx), static_cast<T*>(out),
+                outer, x_dim, idx_dim, inner, dim, fault);
+        };
+        if (elem_bytes == 8) fallback(uint64_t{});
+        else if (elem_bytes == 4) fallback(uint32_t{});
+        else if (elem_bytes == 2) fallback(uint16_t{});
+        else fallback(uint8_t{});
+    };
+    if (idx_is_i64) launch(int64_t{});
+    else launch(int32_t{});
     checkCudaErrors(cudaGetLastError());
 }
 
@@ -1260,20 +1466,24 @@ void cuda_fast_index_select(
 ) {
     int64_t total = outer * idx_len * inner;
     if (total <= 0) return;
-    int blocks = grid_blocks(total);
-    if (elem_bytes == 4) {
-        if (idx_is_i64) k_index_select_t<uint32_t, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint32_t*>(x), static_cast<const int64_t*>(idx), static_cast<uint32_t*>(out), outer, x_dim, idx_len, inner, dim, fault);
-        else            k_index_select_t<uint32_t, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint32_t*>(x), static_cast<const int32_t*>(idx), static_cast<uint32_t*>(out), outer, x_dim, idx_len, inner, dim, fault);
-    } else if (elem_bytes == 2) {
-        if (idx_is_i64) k_index_select_t<uint16_t, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint16_t*>(x), static_cast<const int64_t*>(idx), static_cast<uint16_t*>(out), outer, x_dim, idx_len, inner, dim, fault);
-        else            k_index_select_t<uint16_t, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint16_t*>(x), static_cast<const int32_t*>(idx), static_cast<uint16_t*>(out), outer, x_dim, idx_len, inner, dim, fault);
-    } else if (elem_bytes == 8) {
-        if (idx_is_i64) k_index_select_t<uint64_t, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint64_t*>(x), static_cast<const int64_t*>(idx), static_cast<uint64_t*>(out), outer, x_dim, idx_len, inner, dim, fault);
-        else            k_index_select_t<uint64_t, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint64_t*>(x), static_cast<const int32_t*>(idx), static_cast<uint64_t*>(out), outer, x_dim, idx_len, inner, dim, fault);
-    } else if (elem_bytes == 1) {
-        if (idx_is_i64) k_index_select_t<uint8_t, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint8_t*>(x), static_cast<const int64_t*>(idx), static_cast<uint8_t*>(out), outer, x_dim, idx_len, inner, dim, fault);
-        else            k_index_select_t<uint8_t, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint8_t*>(x), static_cast<const int32_t*>(idx), static_cast<uint8_t*>(out), outer, x_dim, idx_len, inner, dim, fault);
-    }
+    if (elem_bytes != 1 && elem_bytes != 2 && elem_bytes != 4 && elem_bytes != 8) return;
+    auto launch = [&](auto index) {
+        using Idx = decltype(index);
+        if (dispatch_rows<Idx>(x, idx, out, total, x_dim, idx_len, inner, elem_bytes,
+                               dim, fault, true)) return;
+        auto fallback = [&](auto elem) {
+            using T = decltype(elem);
+            k_index_select_t<<<grid_blocks(total), 256, 0, fast_ops_stream()>>>(
+                static_cast<const T*>(x), static_cast<const Idx*>(idx), static_cast<T*>(out),
+                outer, x_dim, idx_len, inner, dim, fault);
+        };
+        if (elem_bytes == 8) fallback(uint64_t{});
+        else if (elem_bytes == 4) fallback(uint32_t{});
+        else if (elem_bytes == 2) fallback(uint16_t{});
+        else fallback(uint8_t{});
+    };
+    if (idx_is_i64) launch(int64_t{});
+    else launch(int32_t{});
     checkCudaErrors(cudaGetLastError());
 }
 
@@ -1598,6 +1808,11 @@ void cuda_fast_repeat_nd(
     const int64_t* in_shape, const int64_t* out_shape, int64_t total, int elem_bytes
 ) {
     if (total <= 0 || ndim <= 0 || ndim > 6) return;
+    if (elem_bytes != 1 && elem_bytes != 2 && elem_bytes != 4 && elem_bytes != 8) return;
+    if (try_repeat_slabs(src, dst, ndim, in_shape, out_shape, total, elem_bytes)) {
+        checkCudaErrors(cudaGetLastError());
+        return;
+    }
     if (elem_bytes == 4)      dispatch_repeat_nd_t<uint32_t>(static_cast<const uint32_t*>(src), static_cast<uint32_t*>(dst), ndim, in_shape, out_shape, total);
     else if (elem_bytes == 2) dispatch_repeat_nd_t<uint16_t>(static_cast<const uint16_t*>(src), static_cast<uint16_t*>(dst), ndim, in_shape, out_shape, total);
     else if (elem_bytes == 8) dispatch_repeat_nd_t<uint64_t>(static_cast<const uint64_t*>(src), static_cast<uint64_t*>(dst), ndim, in_shape, out_shape, total);
