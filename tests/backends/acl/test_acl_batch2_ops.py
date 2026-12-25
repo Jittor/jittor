@@ -94,6 +94,15 @@ class TestACLBatch2Ops(unittest.TestCase):
                 [logits],
             )
 
+    def test_rsqrt_fp16_small_input_grad(self):
+        for scale in (0.0, 2.0 ** -20):
+            x = jt.array(np.full((8, 16), 1e-6, np.float32)).cast("float16")
+            y = jt.rsqrt(x)
+            dx = jt.grad((y * scale).sum(), [x])[0]
+            self.assertEqual(str(dx.dtype), "float16")
+            expected = -0.5 * scale * y.numpy().astype(np.float64) ** 3
+            np.testing.assert_array_equal(dx.numpy(), expected.astype(np.float16))
+
     def test_clamp_and_unary_grad(self):
         rng = np.random.default_rng(45)
         x = rng.standard_normal((8, 16)).astype(np.float32)
