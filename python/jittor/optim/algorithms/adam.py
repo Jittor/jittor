@@ -220,6 +220,10 @@ __global__ static void coupled_adam(const AdamBatch<T> batch, AdamScalars s,
     T denom = torch_math ? root + T(s.eps) : T(float(root) + s.eps);
     row.m[i] = m;
     row.v[i] = v;
+    if (torch_math && std::is_same<T, jittor::float16>::value) {
+        row.p[i] = T(float(p) - (float(m) * s.scale) / float(denom));
+        return;
+    }
     row.p[i] = p - T(float(m) * s.scale) / denom;
 }
 """
@@ -506,6 +510,13 @@ def adam_update(param, grad, value, momentum, *, lr, eps, weight_decay,
                            else v_for_sqrt.dtype).cast(v_for_sqrt.dtype).stop_grad()
                   if torch_math else correction)
         denom = jt.sqrt(v_for_sqrt) / scalar + eps
+        if (torch_math and dtype_name(param.dtype) == "float16"
+                and dispatch_context(param).backend == "cuda"):
+            # CUDA addcdiv computes the scaled quotient in opmath precision.
+            # Rounding the numerator to half first can erase the entire step.
+            scale = lr / (1 - b0 ** float(step))
+            delta = momentum.cast("float32") * scale / denom.cast("float32")
+            return (param.cast("float32") - delta).cast(param.dtype)
         return param - momentum * (lr / (1 - b0 ** float(step))) / denom
     step_size = lr * ((1 - b1 ** float(step)) ** 0.5) / (1 - b0 ** float(step))
     return param - momentum * step_size / (jt.sqrt(v_for_sqrt) + eps)
