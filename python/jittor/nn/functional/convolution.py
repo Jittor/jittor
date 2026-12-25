@@ -6,7 +6,8 @@ import jittor as jt
 from jittor._core.dtypes import dtype_name
 from jittor.backends.cuda.kernels.nn.pointwise_pixel_cuda import pointwise_pixel_cuda  # noqa: F401
 from jittor.misc import _pair, _triple
-from jittor._runtime.dispatch import dispatch_context, optional_kernel, select_kernel
+from jittor._runtime import dispatch
+from jittor._runtime.dispatch import _query_backend, dispatch_context, optional_kernel, select_kernel
 
 from ._amp import align_mixed_float_operands, bias_for_compute_dtype
 from . import _convolution_reference
@@ -119,20 +120,36 @@ def conv2d(x, weight, bias=None, stride=1, padding=0, dilation=1, groups=1,
                 return fast
     except NameError:
         pass
-    stride = tuple(map(index, _pair(stride)))
-    dilation = tuple(map(index, _pair(dilation)))
+    if type(stride) is int:
+        stride = (stride, stride)
+    elif not (type(stride) is tuple and len(stride) == 2
+              and type(stride[0]) is int and type(stride[1]) is int):
+        stride = tuple(map(index, _pair(stride)))
+    if type(dilation) is int:
+        dilation = (dilation, dilation)
+    elif not (type(dilation) is tuple and len(dilation) == 2
+              and type(dilation[0]) is int and type(dilation[1]) is int):
+        dilation = tuple(map(index, _pair(dilation)))
     if weight.ndim != 4:
         raise jt.JittorShapeError("Conv2d expected a 4-D weight, got shape {}".format(list(weight.shape)))
+    weight_shape = weight.shape
     if isinstance(padding, str):
-        x, padding = _resolve_string_padding(x, padding, weight.shape[-2:], stride, dilation)
-    padding = tuple(map(index, _pair(padding)))
-    if any(len(values) != 2 for values in (padding, stride, dilation)):
+        x, padding = _resolve_string_padding(x, padding, weight_shape[-2:], stride, dilation)
+    if type(padding) is int:
+        padding = (padding, padding)
+    elif not (type(padding) is tuple and len(padding) == 2
+              and type(padding[0]) is int and type(padding[1]) is int):
+        padding = tuple(map(index, _pair(padding)))
+    if len(padding) != 2 or len(stride) != 2 or len(dilation) != 2:
         raise ValueError("Conv2d stride, padding and dilation must each have two entries")
-    if (any(value <= 0 for values in (stride, dilation) for value in values)
-            or any(value < 0 for value in padding)):
+    sh, sw = stride
+    dh, dw = dilation
+    ph, pw = padding
+    if sh <= 0 or sw <= 0 or dh <= 0 or dw <= 0 or ph < 0 or pw < 0:
         raise ValueError("Conv2d stride and dilation must be positive and padding non-negative")
-    out_channels = weight.shape[0]
-    groups = index(groups)
+    out_channels, channels_per_group, Kh, Kw = weight_shape
+    if type(groups) is not int:
+        groups = index(groups)
     if groups <= 0:
         raise ValueError("groups must be a positive integer")
     if out_channels % groups:
@@ -149,25 +166,23 @@ def conv2d(x, weight, bias=None, stride=1, padding=0, dilation=1, groups=1,
         raise jt.JittorShapeError(
             f"Conv2d expected a 3-D or 4-D input, but got a {x.ndim}-D input "
             f"of shape {list(x.shape)}.")
-    in_channels = weight.shape[1] * groups
-    if x.shape[1] != in_channels:
+    in_channels = channels_per_group * groups
+    batch, channels, height, width = x.shape
+    if channels != in_channels:
         raise jt.JittorShapeError(
             f"Conv2d expected input with {in_channels} channels (in_channels), "
-            f"but got {x.shape[1]} channels; input shape {list(x.shape)}.")
-    Kh, Kw = weight.shape[-2:]
-    out_height = (x.shape[2]+padding[0]*2-Kh*dilation[0]+dilation[0]-1)//stride[0]+1
-    out_width = (x.shape[3]+padding[1]*2-Kw*dilation[1]+dilation[1]-1)//stride[1]+1
-    # Before any fast path: cuDNN and the depthwise kernel do not check this,
-    # so validating inside the reindex branches only would leave CUDA silent.
-    _check_conv2d_output_size(x, out_height, out_width, (Kh, Kw), stride,
-                              padding, dilation)
-    if (groups == 1 and Kh == 1 and Kw == 1
-            and stride == (1, 1) and padding == (0, 0)
-            and x.shape[0] == 1 and out_height * out_width > 1
-            and jt.flags.no_grad and not jt.flags.amp_reg
+            f"but got {channels} channels; input shape {list(x.shape)}.")
+    out_height = (height + ph*2 - Kh*dh + dh - 1)//sh + 1
+    out_width = (width + pw*2 - Kw*dw + dw - 1)//sw + 1
+    if out_height <= 0 or out_width <= 0:
+        _check_conv2d_output_size(x, out_height, out_width, (Kh, Kw), stride, padding, dilation)
+    pointwise_inference = (Kh == 1 and Kw == 1 and groups == 1
+                           and sh == 1 and sw == 1 and ph == 0 and pw == 0
+                           and jt.flags.no_grad and not jt.flags.amp_reg)
+    if (pointwise_inference and batch == 1 and out_height * out_width > 1
             and dtype_name(x.dtype) == "float32" and dtype_name(weight.dtype) == "float32"
             and x._storage_is_contiguous() and weight._storage_is_contiguous()
-            and dispatch_context(x, weight).backend == "cuda"):
+            and _query_backend(dispatch_context, x, weight) == "cuda"):
         # For N=1 dense FP32 1x1 convolutions, W @ X computes the exact NCHW
         # output in one cuBLAS SGEMM with zero transpose or workspace overhead,
         # avoiding slow cuDNN heuristic implicit_convolve_sgemm/FFT selections.
@@ -179,15 +194,12 @@ def conv2d(x, weight, bias=None, stride=1, padding=0, dilation=1, groups=1,
             b = bias_for_compute_dtype(y, bias).broadcast(y.shape, [0, 2, 3])
             y = y + b
         return y
-    if (groups == 1 and Kh == 1 and Kw == 1
-            and stride == (1, 1) and padding == (0, 0)
-            and jt.flags.no_grad and not jt.flags.amp_reg
-            and out_channels % 8 != 0 and in_channels % 8 == 0
+    if (pointwise_inference and out_channels % 8 != 0 and in_channels % 8 == 0
             and out_height * out_width >= 256
             and dtype_name(x.dtype) in ("float16", "bfloat16")
             and x.dtype == weight.dtype
             and weight._storage_is_contiguous()
-            and dispatch_context(x, weight).backend == "cuda"):
+            and _query_backend(dispatch_context, x, weight) == "cuda"):
         from ._layout import channels_last_source
         src = channels_last_source(x)
         if src is not None:
@@ -207,9 +219,13 @@ def conv2d(x, weight, bias=None, stride=1, padding=0, dilation=1, groups=1,
                 .contiguous()
                 .stop_grad()
             )
-    x, weight, _ = align_mixed_float_operands(x, weight)
-    kernel = select_kernel("conv2d", x, weight, bias, stride, padding, dilation, groups,
-                           _depthwise_fast_path=_depthwise_fast_path)
+    # Equal dtypes already agree, including under autocast. The operator
+    # itself interprets the AMP register in that case.
+    if x.dtype != weight.dtype:
+        x, weight, _ = align_mixed_float_operands(x, weight)
+    select = dispatch.select_kernel if select_kernel is _ORIG_SELECT_KERNEL else select_kernel
+    kernel = select("conv2d", x, weight, bias, stride, padding, dilation, groups,
+                    _depthwise_fast_path=_depthwise_fast_path)
     if kernel is not None:
         result = kernel(x, weight, bias, stride, padding, dilation, groups,
                         _depthwise_fast_path=_depthwise_fast_path)
