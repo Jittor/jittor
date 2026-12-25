@@ -100,6 +100,47 @@ class TestFSDP2Nccl(unittest.TestCase):
 
 
     @jt.flag_scope(use_cuda=1, use_parallel_op_compiler=0)
+    def test_to_empty_full_reload_keeps_adamw_on_loaded_flat_storage(self):
+        import torch
+        from torch.distributed.checkpoint.state_dict import (
+            StateDictOptions, set_model_state_dict,
+        )
+
+        model = torch.nn.Sequential(
+            torch.nn.Linear(8, 12), torch.nn.Linear(12, 4)
+        ).cuda()
+        with torch.no_grad():
+            for param in model.parameters():
+                param.fill_(1.0 if int(jt.rank) == 0 else 0.0)
+            full = {k: v.detach().clone() for k, v in model.state_dict().items()}
+        fsdp2.fully_shard(model)
+        state = model._fsdp_state
+        self.assertTrue(state.true_fsdp_flat)
+        if int(jt.rank) != 0:
+            model.to_empty(device="cuda")
+            # Make stale, uninitialized allocations deterministic.
+            with torch.no_grad():
+                for param in model.parameters():
+                    param.zero_()
+        holders = list(model.parameters())
+        set_model_state_dict(
+            model, full, options=StateDictOptions(
+                full_state_dict=True, broadcast_from_rank0=True))
+        before = state.true_fsdp_flat_shard.detach().numpy().copy()
+        local = [entry.shard.detach().numpy().copy()
+                 for entry in state.true_fsdp_params if entry.shard_numel]
+        same_holders = [id(p) for p in holders] == [id(p) for p in model.parameters()]
+        opt = torch.optim.AdamW(model.parameters(), lr=0.001, weight_decay=0)
+        (model(torch.ones((2, 8), device="cuda")).sum() * 0.0).backward()
+        opt.step()
+        after = state.true_fsdp_flat_shard.detach().numpy()
+        # Finish all collectives before rank-specific assertions.
+        self.assertTrue(same_holders)
+        for part in local:
+            np.testing.assert_array_equal(part, np.ones_like(part))
+        np.testing.assert_array_equal(after, before)
+
+    @jt.flag_scope(use_cuda=1, use_parallel_op_compiler=0)
     def test_torch_distributed_world_collectives(self):
         dist = importlib.import_module("torch.distributed")
         dist.init_process_group(

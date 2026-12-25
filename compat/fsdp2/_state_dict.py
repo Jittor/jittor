@@ -192,6 +192,10 @@ def _write_local_parameter(state, entry, full, *, from_host=False):
     target.sync()
     source.sync()
     target._copy_into(source)
+    if state.true_fsdp_flat and not entry.shard._is_view():
+        # Module.to_empty can detach this parameter from the flat buffer.
+        # Restore the loaded slice without replacing the optimizer's holder.
+        entry.shard._rebind_detached(target.detach())
 
 
 def _load_full_state_dict(module, state_dict, strict=True, *, already_replicated=False):
