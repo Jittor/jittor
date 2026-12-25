@@ -2648,22 +2648,37 @@ PyObject* pin_host_tensor(PyObject* src_obj, PyObject* tensor_type) {
     }
     const int64 span_bytes = sv->storage_span_bytes();
     if (span_bytes <= 0) Py_RETURN_NONE;
-    if (sv->allocator->is_cuda()) {
+#ifdef HAS_ACCELERATOR
+    Device accel_dev{};
+#endif
+    const bool from_accel = sv->allocator->is_cuda();
+    if (from_accel) {
 #if !defined(HAS_ACCELERATOR)
         Py_RETURN_NONE;
+#else
+        // Derive accelerator backend from allocator metadata rather than
+        // hardcoding BackendId::Cuda (non-CUDA pinned allocators are gated
+        // separately in get_pinned_host_allocator()).
+        accel_dev = allocation_device(sv->allocator);
+        if (sv->device_id >= 0) accel_dev.index = sv->device_id;
+        if (accel_dev.backend == BackendId::Cpu || accel_dev.index < 0) Py_RETURN_NONE;
 #endif
     }
     VarPtr vp = alloc_pinned_host_var_impl(
         sv->shape, sv->dtype(), alloc,
         sv->storage_strides.size() == 0 ? nullptr : &sv->storage_strides);
-    if (sv->allocator->is_cuda()) {
+    if (from_accel) {
 #ifdef HAS_ACCELERATOR
-        int dev_id = sv->device_id < 0 ? allocation_device(sv->allocator).index : sv->device_id;
-        Device dev{BackendId::Cuda, dev_id};
-#if defined(IS_CUDA) && !defined(IS_COREX)
-        compat_fast_detail::FastEagerCudaScope scope(dev_id, true);
+#if (defined(IS_CUDA) && !defined(IS_COREX)) || defined(IS_ACL)
+        if (compat_fast_detail::is_fast_eager_accel_backend(accel_dev.backend)) {
+            compat_fast_detail::FastEagerCudaScope scope(accel_dev.index, true);
+            backend_copy(vp->mem_ptr, Device{}, sv->mem_ptr, accel_dev, static_cast<size_t>(span_bytes));
+        } else {
+            backend_copy(vp->mem_ptr, Device{}, sv->mem_ptr, accel_dev, static_cast<size_t>(span_bytes));
+        }
+#else
+        backend_copy(vp->mem_ptr, Device{}, sv->mem_ptr, accel_dev, static_cast<size_t>(span_bytes));
 #endif
-        backend_copy(vp->mem_ptr, Device{}, sv->mem_ptr, dev, static_cast<size_t>(span_bytes));
 #endif
     } else {
         std::memcpy(vp->mem_ptr, sv->mem_ptr, static_cast<size_t>(span_bytes));
@@ -3486,12 +3501,11 @@ PyObject* cuda_eager_index_add_inplace(PyObject* x_obj, int dim, PyObject* idx_o
     {
         TryExecutorEntryScope entry;
         if (!entry.owns) Py_RETURN_NONE;
-        cuda_assert_primary_context(dev_id);
         if (!x_pending_zero) {
             vector<Var*> targets{x};
             if (!saved_storage_readers(targets).empty()) Py_RETURN_NONE;
         }
-        backend_compute_stream_acquire();
+        FastEagerCudaScope scope(dev_id, true);
         StepTraceDirectOpScope trace("cuda_fast_index_add", dev_id, x->size);
         float* dst_ptr = nullptr;
         if (x_pending_zero) {
@@ -3512,7 +3526,6 @@ PyObject* cuda_eager_index_add_inplace(PyObject* x_obj, int dim, PyObject* idx_o
             dst_ptr, idx_r->mem_ptr, val->ptr<float>(),
             scale ? scale->ptr<float>() : nullptr,
             E, N, C, alpha_f, has_scale, has_alpha, idx_i32, dev_id);
-        backend_compute_stream_release(1ull << dev_id);
         if (!ok) Py_RETURN_NONE;
         if (fresh_x) fresh_x->finish_pending_liveness();
     }
@@ -3537,7 +3550,6 @@ PyObject* cuda_upload_packed_slices_i64(PyObject* arr_obj, PyObject* bounds_obj,
     if (!runtime_flag_no_grad() || amp_reg || keep_graph || save_mem || profiler_enable
             || graph_capture_active() || state_capture_active()
             || async_exec_inflight.load(std::memory_order_acquire)
-            || !fast_mean_nvrtc_available()
             || !PyType_Check(tensor_type)
             || dev_id < 0 || dev_id >= 64 || dev_id != current_device())
         Py_RETURN_NONE;
@@ -3545,29 +3557,65 @@ PyObject* cuda_upload_packed_slices_i64(PyObject* arr_obj, PyObject* bounds_obj,
     if (ambient.explicit_backend
             && (ambient.device.backend != BackendId::Cuda || ambient.device.index != dev_id))
         Py_RETURN_NONE;
-    Py_buffer view;
-    if (PyObject_GetBuffer(arr_obj, &view, PyBUF_C_CONTIGUOUS | PyBUF_FORMAT) != 0) {
+    struct PyBufferGuard {
+        Py_buffer view{};
+        bool active = false;
+        ~PyBufferGuard() {
+            if (active) PyBuffer_Release(&view);
+        }
+        void release() {
+            if (active) {
+                PyBuffer_Release(&view);
+                active = false;
+            }
+        }
+    } buf_guard;
+    if (PyObject_GetBuffer(arr_obj, &buf_guard.view, PyBUF_C_CONTIGUOUS | PyBUF_FORMAT) != 0) {
         PyErr_Clear();
         Py_RETURN_NONE;
     }
-    if (view.ndim != 2 || !view.shape || view.shape[0] != 2 || view.itemsize != 8) {
-        PyBuffer_Release(&view);
+    buf_guard.active = true;
+    auto is_native_int64_format = [](const char* fmt) -> bool {
+        if (!fmt || !fmt[0]) return false;
+        const uint16_t probe = 1;
+        const bool host_le = (*reinterpret_cast<const uint8_t*>(&probe) == 1);
+        const char* p = fmt;
+        if (*p == '@' || *p == '=') {
+            ++p;
+        } else if (*p == '<') {
+            if (!host_le) return false;
+            ++p;
+        } else if (*p == '>' || *p == '!') {
+            if (host_le) return false;
+            ++p;
+        }
+        if (p[0] == 'q' && p[1] == '\0') return sizeof(long long) == 8;
+        if (p[0] == 'l' && p[1] == '\0') return sizeof(long) == 8;
+        return false;
+    };
+    if (buf_guard.view.ndim != 2 || !buf_guard.view.shape
+            || buf_guard.view.shape[0] != 2 || buf_guard.view.itemsize != 8
+            || !is_native_int64_format(buf_guard.view.format)) {
         Py_RETURN_NONE;
     }
-    const int64 nnz = static_cast<int64>(view.shape[1]);
-    if (nnz < 0) {
-        PyBuffer_Release(&view);
+    const int64 nnz = static_cast<int64>(buf_guard.view.shape[1]);
+    constexpr uint64_t kMaxNnz = std::min<uint64_t>(
+        static_cast<uint64_t>(std::numeric_limits<int64>::max()) / (2 * sizeof(int64)),
+        static_cast<uint64_t>(std::numeric_limits<size_t>::max()) / (2 * sizeof(int64)));
+    if (nnz < 0 || static_cast<uint64_t>(nnz) > kMaxNnz) {
+        Py_RETURN_NONE;
+    }
+    const size_t nbytes = static_cast<size_t>(2 * nnz) * sizeof(int64);
+    if (buf_guard.view.len < 0 || static_cast<size_t>(buf_guard.view.len) != nbytes) {
         Py_RETURN_NONE;
     }
     PyObjHolder seq(PySequence_Fast(bounds_obj, "bounds"));
     if (!seq.obj) {
         PyErr_Clear();
-        PyBuffer_Release(&view);
         Py_RETURN_NONE;
     }
     const Py_ssize_t n_bounds = PySequence_Fast_GET_SIZE(seq.obj);
     if (n_bounds < 2) {
-        PyBuffer_Release(&view);
         Py_RETURN_NONE;
     }
     const Py_ssize_t n_buckets = n_bounds - 1;
@@ -3577,17 +3625,14 @@ PyObject* cuda_upload_packed_slices_i64(PyObject* arr_obj, PyObject* bounds_obj,
         long long v = PyLong_AsLongLong(items[i]);
         if (v == -1 && PyErr_Occurred()) {
             PyErr_Clear();
-            PyBuffer_Release(&view);
             Py_RETURN_NONE;
         }
         bounds[static_cast<size_t>(i)] = static_cast<int64>(v);
         if (v < 0 || v > nnz || (i > 0 && bounds[static_cast<size_t>(i)] < bounds[static_cast<size_t>(i - 1)])) {
-            PyBuffer_Release(&view);
             Py_RETURN_NONE;
         }
     }
     if (bounds[static_cast<size_t>(n_buckets)] != nnz) {
-        PyBuffer_Release(&view);
         Py_RETURN_NONE;
     }
 
@@ -3599,29 +3644,23 @@ PyObject* cuda_upload_packed_slices_i64(PyObject* arr_obj, PyObject* bounds_obj,
     {
         TryExecutorEntryScope entry;
         if (!entry.owns) {
-            PyBuffer_Release(&view);
             Py_RETURN_NONE;
         }
-        cuda_assert_primary_context(dev_id);
-        backend_compute_stream_acquire();
+        FastEagerCudaScope scope(dev_id, true);
         NanoVector pshape;
         pshape.push_back_check_overflow(2);
         pshape.push_back_check_overflow(nnz);
         packed = alloc_cuda_var(pshape, ns_int64, dev_id, false);
-        bool copy_ok = true;
+        Device dev{BackendId::Cuda, dev_id};
         if (nnz > 0) {
-            const size_t nbytes = static_cast<size_t>(2 * nnz) * sizeof(int64);
             StepTraceDirectOpScope trace(
                 "cuda_upload_packed_slices", dev_id, static_cast<int64>(nbytes));
-            copy_ok = fast_mean_nvrtc_memcpy_htod_async(
-                packed->mem_ptr, view.buf, nbytes, dev_id);
+            // backend_copy(..., ordered=true) keeps pageable and <=64KB pinned
+            // uploads async on the compute stream while synchronizing >64KB
+            // pinned/registered host sources before returning, preventing
+            // host buffer reuse/release races against in-flight H2D DMA.
+            backend_copy(packed->mem_ptr, dev, buf_guard.view.buf, Device{}, nbytes, /*ordered=*/true);
         }
-        backend_compute_stream_release(1ull << dev_id);
-        if (!copy_ok) {
-            PyBuffer_Release(&view);
-            Py_RETURN_NONE;
-        }
-        Device dev{BackendId::Cuda, dev_id};
         auto make_slice = [&](int64 len, size_t byte_off) -> VarPtr {
             NanoVector sshape;
             sshape.push_back_check_overflow(len);
@@ -3646,7 +3685,7 @@ PyObject* cuda_upload_packed_slices_i64(PyObject* arr_obj, PyObject* bounds_obj,
             r1s.push_back(make_slice(len, static_cast<size_t>(nnz + s) * sizeof(int64)));
         }
     }
-    PyBuffer_Release(&view);
+    buf_guard.release();
 
     PyTypeObject* ttype = reinterpret_cast<PyTypeObject*>(tensor_type);
     PyObjHolder packed_py(make_py_var_typed(ttype, move(packed), false));
@@ -4622,7 +4661,8 @@ PyObject* fast_functional_call(PyObject* state, PyObject* const* args,
                         }
                     }
 #ifdef IS_ACL
-                    if (dim_ok && runtime_flag_no_grad() && !save_mem && !profiler_enable
+                    if (dt_ok && dim_ok && target_dt == dt
+                            && runtime_flag_no_grad() && !save_mem && !profiler_enable
                             && !step_trace_active() && runtime_use_cuda()
                             && accelerator_backend_id() == BackendId::Acl
                             && (dt == ns_float32 || dt == ns_float16 || dt == ns_bfloat16)
