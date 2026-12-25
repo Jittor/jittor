@@ -19,6 +19,7 @@ struct StackScalarsOp : Op {
     StackScalarsOp(vector<Var*>&& xs);
 
     const char* name() const override { return "stack_scalars"; }
+    bool needs_concrete_shapes_for_grad() const override { return pending_dynamic_inputs; }
     VarPtr grad(Var* out, Var* dout, Var* v, int v_index) override;
     void infer_shape() override;
     DECLARE_jit_run;

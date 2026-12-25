@@ -74,17 +74,26 @@ class TestDevicePtrReady(unittest.TestCase):
         self.assertEqual(x.device_ptr_ready, x.device_raw_ptr)
 
     def test_a_host_resident_operand_is_migrated_before_it_is_reported(self):
-        """A host Var must never be handed to a device kernel as its own address."""
+        """A host-staged CUDA Var migrates back; an explicitly CPU Var refuses."""
         x = jt.random((8,))
         jt.sync_all(True)
-        host = x.cpu()
+        expected = x.numpy().copy()
 
-        pointer = host.device_ptr_ready
-
+        # Host-staged (migrated-to-CPU) CUDA tensor migrates back to device.
+        x.migrate_to_cpu()
+        self.assertEqual(x.location(), "cpu")
+        pointer = x.device_ptr_ready
         self.assertNotEqual(pointer, 0)
-        self.assertEqual(host.location(), "device")
+        self.assertEqual(x.location(), "device")
         self.assertEqual(_pointer_device(pointer), 0)
-        np.testing.assert_allclose(host.numpy(), x.numpy())
+        np.testing.assert_allclose(x.numpy(), expected)
+
+        # Explicitly CPU-placed tensor must never be silently uploaded.
+        host = x.cpu()
+        host.sync()
+        self.assertEqual(host.placement_backend, 0)
+        with self.assertRaises(RuntimeError):
+            _ = host.device_ptr_ready
 
 
 if __name__ == "__main__":

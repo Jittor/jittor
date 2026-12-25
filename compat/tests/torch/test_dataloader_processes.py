@@ -177,7 +177,10 @@ class SlowSamples(ProcessSamples):
 
 
 def test_timeout_and_abandoned_iterator_stop_processes():
-    iterator = iter(torch.utils.data.DataLoader(SlowSamples(), batch_size=1, num_workers=2, timeout=.1))
+    # Batch 0 runs inside a freshly spawned worker process and shares DataLoader.timeout
+    # with worker startup; 4.0s gives subprocess boot headroom while still well below
+    # SlowSamples' 10s stall on batch 1.
+    iterator = iter(torch.utils.data.DataLoader(SlowSamples(), batch_size=1, num_workers=2, timeout=4.0))
     next(iterator)
     processes = [process for _, process in iterator._process_pool.actors]
     with pytest.raises(RuntimeError, match='timed out'):

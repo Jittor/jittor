@@ -61,7 +61,11 @@ def test_acl_launcher_tail_has_one_auditable_contract():
 def test_acl_op_idx_map_is_removed_without_touching_reduce_dispatch():
     utils = (ROOT / "backends/acl/kernels/native/utils.cc").read_text()
     header = (ROOT / "backends/acl/include/aclops/utils.h").read_text()
-    dispatch = (ROOT / "backends/acl/src/acl_op_exec.cc").read_text()
+    dispatch = (
+        (ROOT / "backends/acl/src/acl_op_exec.cc").read_text()
+        + "\n"
+        + (ROOT / "backends/acl/src/acl_sequence_planner.cc").read_text()
+    )
     assert "op_idx_map" not in utils
     assert "op_idx_map" not in header
     assert "op.op_idx = 9" in dispatch
@@ -644,8 +648,13 @@ def test_slice_v2_uses_launcher_and_keeps_four_descriptors():
 def test_strided_slice_assign_uses_launcher_and_keeps_gradient_memset():
     source = (ROOT / "backends/acl/kernels/native/getitem_op_acl.cc").read_text()
     owner = source[source.index("void StridedSliceAssignV2OpRunner::executeOp"):]
+    base_source = (ROOT / "backends/acl/kernels/native/base_op_acl.cc").read_text()
+    zero_helper = base_source[base_source.index("void BaseOpRunner::zeroOutput"):]
     assert "jt_name == \"stridedsliceassignv2_grad\"" in owner
-    assert "aclrtMemsetAsync" in owner
+    assert "zeroOutput(0);" in owner
+    assert "aclnnInplaceZero" in zero_helper
+    assert "aclrtMemsetAsync" in zero_helper
+    assert "if (mret != ACL_SUCCESS)" in zero_helper
     assert "launch(ret, aclnnStridedSliceAssignV2, true);" in owner
     assert "mallocWorkSpace(workspaceSize)" not in owner
     assert "syncRun();" not in owner
@@ -931,16 +940,19 @@ int acl_result = ACL_SUCCESS;
 aclTensor descriptor;
 std::ostringstream diagnostic;
 #define LOGf diagnostic
-int CreateAclTensor(const vector<int64_t>& shape, void* data, int64_t size,
-                    int dtype, aclTensor** tensor, bool nchw) {
+int AcquireAclTensor(vector<aclTensor*>&, const vector<int64_t>& shape, void* data, int64_t size,
+                     int dtype, aclTensor** tensor, bool nchw, const Var*) {
     assert(shape == vector<int64_t>({2, 3}));
     assert(data != nullptr && size == 24 && dtype == 7);
     layouts.push_back(nchw);
     *tensor = &descriptor;
     return acl_result;
 }
+struct AclRunnerScratch { vector<aclTensor*> descriptors; };
 struct BatchNormOpRunner {
     string name = "BatchNorm";
+    AclRunnerScratch scratch_storage;
+    AclRunnerScratch* scratch = &scratch_storage;
     vector<Var*> in_, out_;
     vector<vector<int64_t>> inputShapes, outputShapes;
     vector<aclTensor*> inputTensors, outputTensors;

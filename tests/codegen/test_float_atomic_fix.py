@@ -83,6 +83,39 @@ class TestFloatAtomicFix(unittest.TestCase):
                     "%s %s: ordered ints are never converted back" %
                     (dtype, op))
 
+    def test_negative_float_reduce_last_axis_keeps_ordered_float_atomic_fix(self):
+        """AtomicTunerPass must not wrap ordered-float cuda_atomic_min/max in
+        an `if (tnum==1)` branch that hides it from FloatAtomicFixPass.
+
+        For positive floats, floatToOrderedInt is the identity, so a missing
+        FloatAtomicFixPass only corrupts negative values (especially on
+        last-axis reductions where DirectReduceFlush applies).
+        """
+        rng = np.random.default_rng(20261201)
+        tag = 200
+        for dtype in ("float32", "float64"):
+            raw = -(rng.random((64, 256)).astype(dtype) * 5.0 + 0.25)
+            for axis in (0, -1):
+                for op, reference in (("minimum", np.min), ("maximum", np.max)):
+                    tag += 1
+                    # Keep input unsynced (lazy ArrayOp) to exercise JIT ReduceOp
+                    # rather than eager CUDA fast paths.
+                    got, src = _kernels(
+                        lambda raw=raw, op=op, axis=axis, dtype=dtype: jt.reduce(
+                            jt.array(raw, dtype=dtype), op, (axis,)
+                        ).numpy(),
+                        tag,
+                    )
+                    expected = reference(raw, axis=axis)
+                    np.testing.assert_allclose(
+                        got, expected, rtol=0.0, atol=0.0,
+                        err_msg=f"negative {dtype} {op} axis={axis}")
+                    if "cuda_atomic_min(" in src or "cuda_atomic_max(" in src:
+                        assert "floatToOrderedInt(" in src, (
+                            f"negative {dtype} {op} axis={axis}: missing floatToOrderedInt")
+                        assert "fix_float(" in src, (
+                            f"negative {dtype} {op} axis={axis}: missing fix_float")
+
 
     def test_a_scatter_max_still_uses_the_raw_ieee_atomic(self):
         """setitem's cuda_atomic_max_rmw is a different function.

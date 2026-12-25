@@ -24,7 +24,7 @@ import warnings
 
 import jittor as jt
 from jittor import nn
-from jittor.profiling import _cupti, _report
+from jittor.profiling import _cupti, _demangle, _report, _sampler
 
 from _helpers import capability as _test_capability
 
@@ -164,6 +164,159 @@ class TestHostOnly(unittest.TestCase):
                         pass
             self.assertEqual(jt.core.step_trace_active(), 0)
 
+    def test_cupti_candidate_discovery_supports_cuda12_and_cuda13_wheels(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as d:
+            cu12_lib = os.path.join(d, "nvidia", "cuda_cupti", "lib", "libcupti.so.12")
+            cu13_lib = os.path.join(d, "nvidia", "cu13", "lib", "libcupti.so.13")
+            os.makedirs(os.path.dirname(cu12_lib))
+            os.makedirs(os.path.dirname(cu13_lib))
+            open(cu12_lib, "wb").close()
+            open(cu13_lib, "wb").close()
+            env = {k: v for k, v in os.environ.items() if k != "JITTOR_CUPTI_LIB"}
+            with mock.patch.dict(os.environ, env, clear=True), \
+                    mock.patch.object(_cupti.sys, "path", [d]):
+                with mock.patch.object(_cupti, "_active_cuda_major", return_value=13):
+                    cands13 = list(_cupti._candidates())
+                self.assertIn(cu13_lib, cands13)
+                self.assertIn(cu12_lib, cands13)
+                self.assertLess(cands13.index(cu13_lib), cands13.index(cu12_lib))
+                with mock.patch.object(_cupti, "_active_cuda_major", return_value=12):
+                    cands12 = list(_cupti._candidates())
+                self.assertLess(cands12.index(cu12_lib), cands12.index(cu13_lib))
+
+    def test_cupti_abi_version_validation(self):
+        self.assertTrue(jt.core.step_trace_cupti_set_version(20))
+        self.assertTrue(jt.core.step_trace_cupti_set_version(26))
+        self.assertTrue(jt.core.step_trace_cupti_set_version(130001))
+        self.assertTrue(jt.core.step_trace_cupti_set_version(130202))
+        self.assertFalse(jt.core.step_trace_cupti_set_version(0))
+        self.assertFalse(jt.core.step_trace_cupti_set_version(140000))
+
+    def test_demangle_nvrtc_qualification_bandwidth_and_direct_ops(self):
+        mangled = "_ZN6jittor51_GLOBAL__N__12345678_18_nn_loss_softmax_cu_deadbeef16fast_softmax_fwdIfEEvPKT_PS2_ii"
+        compact = _demangle.compact_kernel_name(mangled)
+        self.assertIn("fast_softmax_fwd", compact)
+        self.assertNotIn("_GLOBAL__N__", compact)
+        self.assertNotIn("_ZN", compact)
+
+        res = _report.ProfileResult(
+            t0=0, t1=10_000_000,
+            strings=["", "fused(binary.add)", "fused(unary.relu)", "copy_into", "fwd_range"],
+            ops=[
+                {"seq": 0, "kind": 2, "batch": -1, "name": 4, "t_start": 50_000, "t_alloc": 50_000,
+                 "t_end": 150_000, "device": -1, "fused": 0, "shapes": 0, "site": -1, "out_bytes": 0,
+                 "stack": 0, "range": -1, "t_compile": 0, "compile_ns": 0, "stacks": 0},
+                {"seq": 1, "kind": 0, "batch": 0, "name": 1, "t_start": 1_000_000, "t_alloc": 1_050_000,
+                 "t_end": 2_000_000, "device": 0, "fused": 2, "shapes": 0, "site": -1, "out_bytes": 1024,
+                 "stack": 0, "range": 0, "t_compile": 0, "compile_ns": 0, "stacks": 0},
+                {"seq": 2, "kind": 0, "batch": 0, "name": 2, "t_start": 2_000_000, "t_alloc": 2_010_000,
+                 "t_end": 3_000_000, "device": 0, "fused": 1, "shapes": 0, "site": -1, "out_bytes": 1024,
+                 "stack": 0, "range": 0, "t_compile": 0, "compile_ns": 0, "stacks": 0},
+                # Direct outside-batch C++ op (batch == -1)
+                {"seq": 3, "kind": 0, "batch": -1, "name": 3, "t_start": 4_000_000, "t_alloc": 4_000_000,
+                 "t_end": 4_500_000, "device": 0, "fused": 0, "shapes": 0, "site": -1, "out_bytes": 4 << 20,
+                 "stack": 0, "range": -1, "t_compile": 0, "compile_ns": 0, "stacks": 0},
+            ],
+            batches=[
+                {"batch": 0, "parent": -1, "t_begin": 900_000, "t_planned": 950_000,
+                 "t_compiled": 1_000_000, "t_launched": 3_000_000, "t_end": 3_100_000},
+            ],
+            waits=[{"t_begin": 1_200_000, "t_end": 1_800_000, "batch": 0}],
+            kernels=[
+                {"start": 1_100_000, "end": 1_500_000, "device": 0, "stream": 7, "correlation": 1,
+                 "name": "jittor_nvrtc_kernel", "grid": (8, 1, 1), "block": (256, 1, 1),
+                 "registers": 32, "shared_memory": 1024, "graph": 0},
+                {"start": 2_100_000, "end": 2_400_000, "device": 1, "stream": 9, "correlation": 2,
+                 "name": "jittor_nvrtc_kernel", "grid": (4, 1, 1), "block": (128, 1, 1),
+                 "registers": 24, "shared_memory": 0, "graph": 0},
+                {"start": 2_500_000, "end": 2_900_000, "device": 0, "stream": 7, "correlation": 99,
+                 "name": mangled, "grid": (1, 1, 1), "block": (64, 1, 1),
+                 "registers": 16, "shared_memory": 0, "graph": 0},
+            ],
+            copies=[
+                {"start": 4_100_000, "end": 4_104_000, "device": 0, "stream": 7, "correlation": 3,
+                 "name": "memcpy DtoD", "bytes": 4_000_000},
+            ],
+            correlation={1: 1, 2: 2, 3: 3},
+            device_note=None, memory=None, python=None,
+            replay={"graph_launches": 0, "sources": []},
+            steps=[3_500_000, 9_500_000], truncated=False,
+            fallbacks=2, cupti_version=130001,
+        )
+        # Host parts still sum strictly to wall_ns with outside-batch direct ops
+        h = res.host
+        parts = (h["python_and_graph_build"] + h["executor_planning"] + h["executor_compile"]
+                 + h["operator_launch"] + h["device_wait"] + h["graph_launch"])
+        self.assertEqual(parts, res.wall_ns)
+        # Distinct NVRTC kernel attribution + copy bandwidth + demangling
+        kd = {row["name"]: row for row in res.kernel_details()}
+        self.assertIn("jittor_nvrtc_kernel [fused(binary.add)]", kd)
+        self.assertIn("jittor_nvrtc_kernel [fused(unary.relu)]", kd)
+        self.assertAlmostEqual(kd["memcpy DtoD"]["bandwidth_gb_s"], 1000.0, places=1)
+        self.assertTrue(any("fast_softmax_fwd" in name for name in kd))
+        self.assertEqual(res.device["cupti_version"], 130001)
+        self.assertEqual(res.device["copy_bytes"], 4_000_000)
+        # Range aggregation attributes lazy ops built inside fwd_range
+        ranges = res.range_stats()
+        self.assertEqual(len(ranges), 1)
+        self.assertEqual(ranges[0]["name"], "fwd_range")
+        self.assertEqual(ranges[0]["ops"], 2)
+        self.assertEqual(ranges[0]["device_ns"], 700_000)
+        # Step stats drop empty trailing sliver [9_500_000, 10_000_000]
+        steps = res.step_stats()
+        self.assertEqual(len(steps), 2)
+        self.assertEqual(steps[0]["ops"], 2)
+        self.assertEqual(steps[1]["ops"], 1)
+        # Diagnostics surface fallbacks, unattributed work (>20%), and blocking wait (>=0.5ms)
+        diags = "\n".join(res.diagnostics)
+        self.assertIn("2 CPU backend fallback", diags)
+        self.assertIn("outside any traced operator", diags)
+        self.assertIn("blocked on device wait", diags)
+        # JSON round-trip and diff() against both dict and ProfileResult
+        with tempfile.TemporaryDirectory() as d:
+            jpath = os.path.join(d, "prof.json")
+            res.save_json(jpath)
+            loaded = json.load(open(jpath, encoding="utf-8"))
+            self.assertEqual(loaded["schema_version"], 1)
+            self.assertEqual(loaded["fallbacks"], 2)
+            loaded["wall_ns"] = 20_000_000
+            loaded["device"]["busy"] = 3_000_000
+            diff_txt = res.diff(loaded)
+            self.assertIn("2.00x faster", diff_txt)
+            self.assertIn("jt.profile diff", diff_txt)
+            # Chrome trace puts ranges on tid=3, multi-GPU on separate PIDs, and includes kernel metadata
+            tpath = os.path.join(d, "trace.json")
+            res.export_chrome_trace(tpath)
+            events = json.load(open(tpath, encoding="utf-8"))["traceEvents"]
+            range_evs = [e for e in events if e.get("ph") == "X" and e["pid"] == 1 and e["tid"] == 3]
+            self.assertEqual(len(range_evs), 1)
+            dev_pids = {e["pid"] for e in events if e.get("ph") == "X" and e["pid"] >= 2}
+            self.assertEqual(dev_pids, {2, 3})
+            kern_ev = next(e for e in events if e.get("name") == "jittor_nvrtc_kernel [fused(binary.add)]")
+            self.assertEqual(kern_ev["args"]["grid"], [8, 1, 1])
+            self.assertEqual(kern_ev["args"]["registers"], 32)
+            copy_ev = next(e for e in events if e.get("name") == "memcpy DtoD")
+            self.assertAlmostEqual(copy_ev["args"]["bandwidth_gb_s"], 1000.0, places=1)
+
+    def test_python_sampler_api_stats_and_table(self):
+        sampler = _sampler.PythonSampler(interval=0.001)
+        sampler.apis["jittor.nn.linear"] = 3
+        sampler.apis_ns["jittor.nn.linear"] = 3_000_000
+        sampler.apis["jittor.Var.sync"] = 1
+        sampler.apis_ns["jittor.Var.sync"] = 1_000_000
+        res = _report.ProfileResult(
+            t0=0, t1=5_000_000, strings=[""], ops=[], batches=[], waits=[],
+            kernels=[], copies=[], correlation={}, device_note="off",
+            memory=None, python=sampler, replay={"graph_launches": 0, "sources": []},
+            steps=[], truncated=False, on_host=True,
+        )
+        apis = res.api_stats()
+        self.assertEqual(apis[0]["api"], "jittor.nn.linear")
+        self.assertAlmostEqual(apis[0]["pct"], 75.0, places=1)
+        self.assertIn("jittor.nn.linear", res.api_table())
+        self.assertIn("framework API", res.summary())
+
 
 @unittest.skipIf(not HAS_CUDA, NO_CUDA)
 class TestHostSplit(unittest.TestCase):
@@ -267,6 +420,48 @@ class TestDeviceTime(unittest.TestCase):
         self.assertEqual(len(host), prof.host["operators"])
         self.assertEqual(len(device), prof.device["kernels"] + prof.device["copies"])
         self.assertTrue(any(e["name"] == "device memory (MiB)" for e in events))
+
+    def test_direct_cuda_copy_and_fill_are_attributed_and_kernels_demangled(self):
+        with jt.flag_scope(use_cuda=1), jt.no_grad():
+            dst = jt.randn(512, 512).to("cuda")
+            src = jt.randn(512, 512).to("cuda")
+            x16 = jt.randn(32, 512).float16().to("cuda")
+            dst.sync(); src.sync(); x16.sync()
+            # Warmup
+            dst._copy_into(src)
+            self.assertTrue(dst._try_fill_zero_cuda())
+            nn.softmax(x16, dim=-1).sync()
+            jt.sync_all(True)
+
+            with jt.profile(device=True, memory=False) as prof:
+                for _ in range(3):
+                    with jt.profiling.record_function("work"):
+                        dst._copy_into(src)
+                        self.assertTrue(dst._try_fill_zero_cuda())
+                        y = nn.softmax(x16, dim=-1)
+                        y.sync()
+                    prof.step()
+        d = prof.device
+        self.assertGreater(d["cupti_version"], 0)
+        self.assertGreater(d["copy_bytes"], 0)
+        self.assertGreater(d["copy_bandwidth_gb_s"], 0.0)
+        self.assertGreaterEqual(d["attributed"], 0.99 * (d["kernel"] + d["copy"]))
+        op_names = {row.name for row in prof.op_stats()}
+        self.assertIn("copy_into", op_names)
+        self.assertIn("fill_zero", op_names)
+        # Demangled kernel names never show raw Itanium mangling prefixes
+        for kname, _, _, _ in prof.kernel_stats():
+            self.assertFalse(kname.startswith("_Z"), kname)
+        ranges = prof.range_stats()
+        self.assertEqual([r["name"] for r in ranges], ["work"])
+        self.assertGreater(ranges[0]["device_ns"], 0)
+        steps = prof.step_stats()
+        self.assertEqual(len(steps), 3)
+        self.assertTrue(all(s["device_busy_ns"] > 0 for s in steps))
+        h = prof.host
+        parts = (h["python_and_graph_build"] + h["executor_planning"] + h["executor_compile"]
+                 + h["operator_launch"] + h["device_wait"] + h["graph_launch"])
+        self.assertLess(abs(parts - prof.wall_ns), 0.02 * prof.wall_ns + 20000, h)
 
 
 @unittest.skipIf(not HAS_CUDA, NO_CUDA)

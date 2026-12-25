@@ -9,8 +9,8 @@ and went to the host.
 
 What is published here is discovery, selection and synchronization, plus the
 three ``torch_npu`` primitives a Torch model reaches for directly. It is not
-the torch_npu extension: streams, RNG state and the memory statistics have
-their own contracts and are left refusing rather than answered with a zero.
+the torch_npu extension. Memory counters use the native pools and device
+free/total bytes come from ACL. Unsupported stream APIs still refuse.
 """
 import contextlib
 import types
@@ -123,18 +123,30 @@ def manual_seed_all(seed):
 
 
 def npu_rms_norm(input, weight, epsilon=1e-6):
-    """``torch_npu.npu_rms_norm``, as an ACL tensor graph.
+    """``torch_npu.npu_rms_norm``, dispatched to fused ACL RMSNorm when eligible.
 
     Returns the pair torch_npu returns, with None for the reciprocal-norm
     output the fused kernel also produces and callers rarely read.
     """
     _require_acl()
+    if isinstance(input, jt.Var) and input.ndim >= 1:
+        from .nn.extra_api import _try_acl_rms_norm
+        fused = _try_acl_rms_norm(input, (int(input.shape[-1]),), weight, epsilon)
+        if fused is not None:
+            return fused, None
     mean_square = jt.mean(input * input, dim=-1, keepdims=True)
-    return input * jt.rsqrt(mean_square + epsilon) * weight, None
+    out = input * jt.rsqrt(mean_square + epsilon)
+    if weight is not None:
+        out = out * weight
+    return out, None
 
 
 def npu_rotary_mul(input, cos, sin):
     _require_acl()
+    from jittor._runtime.dispatch import try_dispatch
+    fused = try_dispatch("nn.neox_rope.inference", input, cos, sin)
+    if fused is not None:
+        return fused
     half = input.shape[-1] // 2
     rotated = jt.concat((-input[..., half:], input[..., :half]), dim=-1)
     return input * cos + rotated * sin
@@ -142,38 +154,94 @@ def npu_rotary_mul(input, cos, sin):
 
 def npu_swiglu(input, dim=-1):
     _require_acl()
+    if isinstance(input, jt.Var) and input.ndim > 0:
+        axis = int(dim) % int(input.ndim)
+        if axis == input.ndim - 1:
+            from jittor._runtime.dispatch import try_dispatch
+            fused = try_dispatch("nn.silu_and_mul", input)
+            if fused is not None:
+                return fused
+        elif int(input.shape[axis]) > 0 and int(input.shape[axis]) % 2 == 0:
+            from jittor._core.dtypes import dtype_name as _dtype_name
+            from jittor._runtime.dispatch import dispatch_context
+            if (_dtype_name(input.dtype) in ("float16", "bfloat16", "float32")
+                    and dispatch_context((input,)).backend == "acl"):
+                from jittor.backends.acl.kernels.ops.silu_op import SwiGluACL
+                from jittor.backends.acl.kernels._soc import kernel_available
+                if getattr(jt.flags, "no_grad", 0) or kernel_available("SwiGluBackward"):
+                    return SwiGluACL()(input, axis)
     gate, value = jt.chunk(input, 2, dim=dim)
     return (gate * jt.sigmoid(gate)) * value
 
 
+def get_rng_state(device=None):
+    """Snapshot the native ACL stream as an opaque CPU ByteTensor."""
+    from .cuda.api import _acl_rng_state_pack
+    return _acl_rng_state_pack(jt.core.rng_state("acl", _index(device)))
+
+
+def set_rng_state(state, device=None):
+    """Restore the selected native ACL stream, including its draw position."""
+    from .cuda.api import _acl_rng_state_unpack
+    selected = _index(device)
+    payload = _acl_rng_state_unpack(state)
+    jt.core.set_rng_state("acl", payload, selected)
+
+
+def get_rng_state_all():
+    """Snapshot every visible ACL stream using the shared snapshot format."""
+    from .cuda.api import _acl_rng_state_pack
+    if not device_count():
+        return []
+    return [_acl_rng_state_pack(payload) for payload in jt.core.rng_states("acl")]
+
+
+def set_rng_state_all(states):
+    """Validate every snapshot before restoring any native ACL stream."""
+    from .cuda.api import _acl_rng_state_unpack
+    _require_acl()
+    payloads = [_acl_rng_state_unpack(state) for state in states]
+    jt.core.set_rng_states("acl", payloads)
+
+
 def memory_allocated(device=None):
-    """Live bytes in Jittor's allocator on the selected ACL device."""
     return int(jt.core.device_memory_used(_index(device)))
 
 
 def memory_reserved(device=None):
-    """Live plus cached bytes in Jittor's selected ACL device pools."""
     return int(jt.core.device_memory_reserved(_index(device)))
 
 
 def max_memory_allocated(device=None):
-    """Peak live bytes in Jittor's selected ACL device pools."""
     return int(jt.core.device_memory_peak(_index(device)))
 
 
 def max_memory_reserved(device=None):
-    """Peak live plus cached bytes in Jittor's selected ACL device pools."""
     return int(jt.core.device_memory_reserved_peak(_index(device)))
 
 
 def reset_peak_memory_stats(device=None):
-    """Restart the selected device's allocator peaks at its current usage."""
     jt.core.reset_device_memory_peak(_index(device))
 
 
-def reset_max_memory_allocated(device=None):
-    """Legacy Torch alias, which resets all allocator peak statistics."""
-    return reset_peak_memory_stats(device)
+def mem_get_info(device=None):
+    from .cuda.api import _acl_mem_get_info_fn
+
+    selected = _index(device)
+    query = _acl_mem_get_info_fn()
+    if query is None:
+        raise RuntimeError("ACL memory query is unavailable")
+    previous = current_device()
+    try:
+        if selected != previous:
+            set_device(selected)
+        result = query()
+        if result is None:
+            raise RuntimeError("aclrtGetMemInfo failed")
+        return result
+    finally:
+        if selected != previous:
+            set_device(previous)
 
 
 def _unsupported(*args, **kw):
@@ -186,17 +254,19 @@ def _unsupported(*args, **kw):
 #: as a measurement, and a caller cannot tell it from one.
 _REFUSED = (
     "is_initialized", "get_device_name", "get_device_properties",
-    "memory_stats",
-    "mem_get_info",
+    "reset_max_memory_allocated", "memory_stats",
     "current_stream", "default_stream", "set_stream", "Stream", "Event",
     "set_compile_mode", "ipc_collect",
 )
 
-_SUPPORTED = ("is_available", "device_count", "current_device", "set_device",
+_MEMORY = ("memory_allocated", "memory_reserved", "max_memory_allocated",
+           "max_memory_reserved", "reset_peak_memory_stats", "mem_get_info")
+
+_SUPPORTED = _MEMORY + ("is_available", "device_count", "current_device", "set_device",
               "device", "synchronize", "empty_cache", "is_bf16_supported",
               "manual_seed", "manual_seed_all",
-              'memory_allocated', 'memory_reserved', 'max_memory_allocated',
-              'max_memory_reserved', 'reset_peak_memory_stats', 'reset_max_memory_allocated',
+              'get_rng_state', 'set_rng_state', 'get_rng_state_all',
+              'set_rng_state_all',
               "npu_rms_norm", "npu_rotary_mul", "npu_swiglu")
 
 
@@ -225,10 +295,10 @@ def install(ctx):
     register_api_bindings(
         npu, "torch.npu",
         (
-              'memory_allocated', 'memory_reserved', 'max_memory_allocated',
-              'max_memory_reserved', 'reset_peak_memory_stats', 'reset_max_memory_allocated',
+              'get_rng_state', 'set_rng_state', 'get_rng_state_all',
+              'set_rng_state_all',
         ), Fidelity.EXACT,
-        'Real per-device Jittor allocator counters and peak reset.')
+        'Opaque CPU ByteTensor snapshots of native ACL streams and counter positions.')
     register_api_bindings(
         npu, "torch.npu", ("synchronize", "empty_cache"), Fidelity.APPROXIMATE,
         "Submits Jittor's pending work and waits for every device it "
@@ -238,6 +308,9 @@ def install(ctx):
         Fidelity.APPROXIMATE,
         "Executed as ACL tensor graphs rather than the fused CANN kernels; "
         "npu_rms_norm does not produce the auxiliary reciprocal-norm output.")
+    register_api_bindings(
+        npu, "torch.npu", _MEMORY, Fidelity.EXACT,
+        "Native per-device allocator statistics and ACL driver free/total memory.")
     register_api_bindings(
         npu, "torch.npu", _REFUSED, Fidelity.UNIMPLEMENTED,
         "Refused rather than answered: no synthetic device metadata, memory "

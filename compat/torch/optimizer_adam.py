@@ -4,10 +4,13 @@ Split out of ``optimizer_api`` by size. Helpers that stay there are reached
 through a call-time import of that module: ``optimizer_api`` imports this one,
 and an import at module level here would put both on an import-time cycle.
 """
+from contextlib import nullcontext
+
 import jittor as jt
 from types import GetSetDescriptorType
+from weakref import getweakrefcount
 from jittor.optim.algorithms.adam import adam_update
-from jittor.optim.base import _update_preserve_dtype
+from jittor.optim.base import _effective_device, _update_preserve_dtype
 from jittor._runtime import dispatch as _dispatch
 from .context import get_install_context
 from . import tensor_object_state as _tensor_object_state
@@ -24,6 +27,8 @@ _ORIG_GRAD_FGET_CODE = _tensor_object_state._GRAD_PUBLICATION_PROTOCOL[2]
 _ORIG_GRAD_FGET_CLOSURE = _tensor_object_state._GRAD_PUBLICATION_PROTOCOL[3]
 _ORIG_GRAD_FSET_CODE = _tensor_object_state._GRAD_PUBLICATION_PROTOCOL[4]
 _ORIG_GET_STATE = _tensor_object_state._GRAD_PUBLICATION_PROTOCOL[6]
+_ORIG_OPTIMIZER_UPDATE = _optimizer_update
+_ORIG_OPTIMIZER_UPDATE_MANY = _optimizer_update_many
 
 
 def _grad_slot_protocol_intact(frontend, *, check_grad_setter=False):
@@ -50,13 +55,54 @@ def _grad_slot_protocol_intact(frontend, *, check_grad_setter=False):
 
 
 def _can_fast_clear_grads(opt, frontend):
-    for ref in get_tensor_state(jt).active_optimizers:
-        other = ref() if callable(ref) else ref
-        if other is not None and other is not opt:
-            return ()
     if _grad_slot_protocol_intact(frontend, check_grad_setter=True):
         return (frontend.Tensor, frontend.nn.Parameter)
     return ()
+
+
+def _clear_module_grad_slots(params, canonical_types):
+    """Clear stock gradient slots only for parameters in this module."""
+    states = {}
+    for p in params:
+        if type(p) not in canonical_types:
+            return False
+        attrs = p.__dict__
+        if "_jittor_fsdp2_entry" in attrs:
+            return False
+        state = attrs.get("_torch_object_state")
+        if state is None and "_torch_grad" not in attrs:
+            continue
+        if type(state) is not _TENSOR_OBJECT_STATE:
+            return False
+        grad = state.grad
+        if grad is not None:
+            # A finalizer can replace a child before its turn in the walk.
+            if type(grad) not in canonical_types or getweakrefcount(grad):
+                return False
+            states[id(p)] = state
+    if not states:
+        return True
+
+    # Re-read groups on every call so parameter replacements, aliases and
+    # multiple optimizers are all reflected. Invalidate each index just once.
+    for ref in get_tensor_state(jt).active_optimizers:
+        opt = ref() if callable(ref) else ref
+        if opt is None:
+            continue
+        changed = False
+        for group in opt.param_groups:
+            grads = group.get("grads")
+            for i, p in enumerate(group["params"]):
+                if id(p) in states:
+                    if grads is not None and i < len(grads):
+                        grads[i] = None
+                    changed = True
+        if changed:
+            object.__setattr__(opt, "_grad_map", {})
+            object.__setattr__(opt, "_torch_backward_advanced_n_step", False)
+    for state in states.values():
+        state.grad = None
+    return True
 
 
 def _fast_clear_param_grads(params, canonical_types):
@@ -82,6 +128,7 @@ def _fast_clear_param_grads(params, canonical_types):
 _NATIVE_SHAPE = jt.core.Var.__dict__["shape"]
 _NATIVE_GETATTRIBUTE = jt.core.Var.__getattribute__
 _NATIVE_REQUIRES_GRAD = jt.core.Var.__dict__["requires_grad"]
+_BUILTIN_CUDA_FUSED_ADAMW_MOD = None
 
 
 def _class_descriptor(cls, name):
@@ -132,13 +179,8 @@ def _adam_state_shape_changes(params, moments, variances):
 
 
 class _CaptureStepEpoch:
-    """A shared increment for private integer slots, with no tensor owners."""
-
     def __init__(self, indices, uniform):
-        self.indices = indices
-        self.count = 0
-        self.uniform = uniform
-        self.valid = True
+        self.indices, self.count, self.uniform, self.valid = indices, 0, uniform, True
 
 
 class _AdamStep:
@@ -331,6 +373,21 @@ def _update_in_target_dtype(target, value):
     _update_preserve_dtype(target, value)
 
 
+def _eager_cuda_adamw_writers_intact(active):
+    """True when canonical tensor/batch writers have not been patched."""
+    if _optimizer_update_many is not _ORIG_OPTIMIZER_UPDATE_MANY:
+        return False
+    frontend = get_install_context(jt).target_namespace
+    allowed = (frontend.Tensor, frontend.nn.Parameter)
+    for cls in allowed:
+        if getattr(cls, "_optimizer_update", None) is not _ORIG_OPTIMIZER_UPDATE:
+            return False
+    for p, m, v, _, _ in active:
+        if type(p) not in allowed or type(m) not in allowed or type(v) not in allowed:
+            return False
+    return True
+
+
 def _try_batch_update(active, updates):
     """Batch canonical writes, preserving custom writers and capture paths."""
     from jittor._runtime import step_capture
@@ -402,7 +459,8 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
         closure = loss
         loss = None
     if closure is not None:
-        loss = closure()
+        with jt.enable_grad():
+            loss = closure()
     _fsdp2_step = _api._load_fsdp2_for_optimizer(self)
     if _fsdp2_step is not None and _fsdp2_step.optimizer_has_fsdp_params(self):
         if loss is not None and closure is None:
@@ -476,6 +534,7 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
         eps = pg.get("eps", self.eps)
         weight_decay = pg.get("weight_decay", self.weight_decay)
         b0, b1 = pg.get("betas", self.betas)
+        group_decoupled = bool(pg.get("decoupled_weight_decay", decoupled_weight_decay))
         param_steps = _api._torch_param_steps(pg)
         # torch permits optimizers containing frozen or otherwise
         # unused parameters. loss.backward() then leaves the group
@@ -494,13 +553,17 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
         # So the fused list update is taken unless the caller turned both
         # off, or asked for a variant it does not compute.
         fused = pg.get("fused", getattr(self, "fused", None))
-        want_fused = ((decoupled_weight_decay or weight_decay == 0) and fused is not False
+        want_fused = ((group_decoupled or weight_decay == 0) and fused is not False
                       and (fused is True or pg.get("foreach") is not False)
                       and not pg.get("amsgrad") and not pg.get("maximize"))
         active = []
+        metadata_batched = False
+        unpatched_builtin_selection = False
         if want_fused:
             active = _adam_metadata_batch(pg, grads, param_steps)
-            if active is None:
+            if active is not None:
+                metadata_batched = True
+            else:
                 active = []
                 for i, (p, g, v, m) in enumerate(zip(
                         pg["params"], grads, pg["values"], pg["m"])):
@@ -511,24 +574,116 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
             if active:
                 # With zero decay Adam and AdamW have the same update. The
                 # CUDA provider also accepts Adam's live step/LR accounting.
-                if decoupled_weight_decay or _dispatch.dispatch_context(active[0][0]).backend == "cuda":
-                    fused_impl = _dispatch.select_kernel("optim.adamw_fused", active)
+                first_p = active[0][0]
+                pb0 = first_p.placement_backend
+                dev0 = first_p.device_id
+                single_dev_fast = (pb0 >= 0)
+                if single_dev_fast:
+                    for p_e, m_e, v_e, g_e, _ in active:
+                        if (p_e.placement_backend != pb0 or p_e.device_id != dev0
+                                or m_e.placement_backend != pb0 or m_e.device_id != dev0
+                                or v_e.placement_backend != pb0 or v_e.device_id != dev0
+                                or g_e.placement_backend != pb0 or g_e.device_id != dev0):
+                            single_dev_fast = False
+                            break
+                single_dev_aligned = False
+                if single_dev_fast:
+                    single_dev_aligned = True
+                    if group_decoupled or _dispatch.dispatch_context(first_p).backend in ("cuda", "rocm", "acl"):
+                        fused_impl = _dispatch.select_kernel("optim.adamw_fused", active)
+                        if (fused_impl is not None
+                                and _dispatch.select_kernel is _dispatch._NATIVE_SELECT_OWNER
+                                and _dispatch.dispatch_context is _dispatch._NATIVE_DISPATCH_CONTEXT):
+                            reg = _dispatch._kernels.get(("optim.adamw_fused", "cuda"))
+                            if (reg and len(reg) == 1 and reg[0].implementation is fused_impl
+                                    and getattr(fused_impl, "_is_builtin_cuda_fused_adamw", False)):
+                                global _BUILTIN_CUDA_FUSED_ADAMW_MOD
+                                if _BUILTIN_CUDA_FUSED_ADAMW_MOD is None:
+                                    from jittor.backends.cuda.kernels.optim import fused_adamw_cuda as _fac
+                                    _BUILTIN_CUDA_FUSED_ADAMW_MOD = _fac
+                                _fac = _BUILTIN_CUDA_FUSED_ADAMW_MOD
+                                if (fused_impl is _fac._cuda_fused_adamw_updates
+                                        and reg[0].supports is _fac._supports):
+                                    unpatched_builtin_selection = True
+                else:
+                    by_dev = {}
+                    aligned = True
+                    for entry in active:
+                        dev = _effective_device(entry[0])
+                        if (_effective_device(entry[1]) != dev
+                                or _effective_device(entry[2]) != dev
+                                or _effective_device(entry[3]) != dev):
+                            aligned = False
+                            break
+                        by_dev.setdefault(dev, []).append(entry)
+                    if aligned:
+                        if len(by_dev) == 1:
+                            single_dev_aligned = True
+                            if group_decoupled or _dispatch.dispatch_context(active[0][0]).backend in ("cuda", "rocm", "acl"):
+                                fused_impl = _dispatch.select_kernel("optim.adamw_fused", active)
+                        elif all(dev >= 0 and _dispatch.dispatch_context(dev_entries[0][0]).backend in ("cuda", "rocm")
+                                 for dev, dev_entries in by_dev.items()):
+                            chosen = None
+                            for dev_entries in by_dev.values():
+                                cand = _dispatch.select_kernel("optim.adamw_fused", dev_entries)
+                                if cand is None or (chosen is not None and cand is not chosen):
+                                    chosen = None
+                                    break
+                                chosen = cand
+                            fused_impl = chosen
+                if (fused_impl is None and single_dev_aligned and group_decoupled
+                        and _fsdp2_step is None and closure is None):
+                    from .optimizer_state import _select_rocm_bf16_adamw
+                    fused_impl = _select_rocm_bf16_adamw(
+                        self, pg, active, decoupled_weight_decay, lr, b0, b1,
+                        weight_decay, eps, step_capture, _optimizer_update)
         if fused_impl is not None:
-            # Provider selection is an observable callback boundary: rebuild
-            # eligibility and read counters after it, independently of active.
-            stepped = _adam_metadata_batch(pg, grads, param_steps, advance=True)
-            if stepped is None:
-                stepped = []
-                for i, (p, g, v, m) in enumerate(zip(
-                        pg["params"], grads, pg["values"], pg["m"])):
-                    if not p.requires_grad or not isinstance(g, jt.Var) \
-                            or g.shape != p.shape:
-                        continue
-                    param_steps[i] = int(param_steps[i]) + 1
-                    stepped.append(i)
+            # Provider selection is an observable callback boundary; rebuild
+            # unless the unpatched builtin CUDA provider ran outside capture.
+            if (metadata_batched and unpatched_builtin_selection
+                    and not step_capture.active() and not step_capture.tracing()
+                    and len(active) == len(pg["params"])
+                    and all(type(c) is _AdamStep for c in list.__iter__(param_steps))):
+                for counter in list.__iter__(param_steps):
+                    counter._value += 1
+                stepped = None
+            else:
+                stepped = _adam_metadata_batch(pg, grads, param_steps, advance=True)
+                if stepped is not None:
+                    params_l, moments_l, values_l = pg["params"], pg["m"], pg["values"]
+                    active = [
+                        (params_l[i], moments_l[i], values_l[i], grads[i],
+                         param_steps[i]._value - 1)
+                        for i in stepped
+                    ]
+                else:
+                    stepped = []
+                    active = []
+                    for i, (p, g, v, m) in enumerate(zip(
+                            pg["params"], grads, pg["values"], pg["m"])):
+                        if not p.requires_grad or not isinstance(g, jt.Var) \
+                                or g.shape != p.shape:
+                            continue
+                        cur_step = int(param_steps[i])
+                        param_steps[i] = cur_step + 1
+                        stepped.append(i)
+                        active.append((p, m, v, g, cur_step))
             lr_arg = lr
+            if (not step_capture.active() and not step_capture.tracing()
+                    and not isinstance(lr_arg, jt.Var)
+                    and _eager_cuda_adamw_writers_intact(active)):
+                eager_adamw = None
+                if getattr(fused_impl, "_is_builtin_cuda_fused_adamw", False):
+                    eager_adamw = getattr(jt.core, "_try_cuda_eager_fused_adamw", None)
+                elif getattr(fused_impl, "_is_builtin_acl_fused_adamw", False):
+                    eager_adamw = getattr(jt.core, "_try_acl_eager_fused_adamw", None)
+                if eager_adamw is not None:
+                    with jt.no_grad():
+                        if eager_adamw(active, float(lr_arg), float(b0), float(b1),
+                                       float(weight_decay), float(eps)):
+                            continue
             if step_capture.active():   # a replay advances these without step()
-                if not decoupled_weight_decay:
+                if not group_decoupled:
                     # A nonzero coupled Adam decay requires the ordinary
                     # update; a live scalar must not change algorithm kind.
                     step_capture.guard(lambda g=pg: g.get('weight_decay', self.weight_decay) == 0)
@@ -551,7 +706,12 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
                         p.start_grad()
             continue
         step_capture.refuse("the per-parameter Adam update bakes its step count in")
-        with _optimizer_write_scope():
+        # A single unfused update uses the ordinary storage-preserving
+        # tensor writers. They order pending readers of each destination
+        # themselves, without draining unrelated graphs on every step.
+        single = (len(pg["params"]) == 1 and not step_capture.active()
+                  and not step_capture.tracing())
+        with nullcontext() if single else _optimizer_write_scope():
             for i, (p, g, v, m) in enumerate(zip(
                     pg["params"], grads, pg["values"], pg["m"])):
                 was_trainable = bool(p.requires_grad)
@@ -562,7 +722,7 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
                     p, -g if pg.get("maximize", False) else g, v, m,
                     lr=lr, eps=eps, weight_decay=weight_decay,
                     betas=(b0, b1), step=param_steps[i],
-                    decoupled_weight_decay=decoupled_weight_decay,
+                    decoupled_weight_decay=group_decoupled,
                     torch_math=True,
                 ))
                 try:
@@ -590,9 +750,25 @@ def _validate_adam_execution_options(options):
 
 def _initialize_adam(self, params, lr, args, kwargs, name):
     from . import optimizer_api as _api
+    # Normalize Torch's positional signature (betas, eps, weight_decay) into
+    # explicit keywords so native Jittor's (eps, betas, weight_decay) order
+    # cannot swap betas and eps when passed positionally.
+    if args:
+        positional_names = ("betas", "eps", "weight_decay")
+        if len(args) > len(positional_names):
+            raise TypeError(
+                "%s() takes at most %d positional arguments (%d given)"
+                % (name, 2 + len(positional_names), 2 + len(args)))
+        for key, value in zip(positional_names, args):
+            if key in kwargs:
+                raise TypeError(
+                    "%s() got multiple values for argument %r" % (name, key))
+            kwargs[key] = value
+        args = ()
     # These are execution-policy options in Torch. Native Jittor's initializer
     # does not accept them, but downstream optimizers inspect the group values.
     foreach = kwargs.pop("foreach", None)
+    decoupled_weight_decay = bool(kwargs.pop("decoupled_weight_decay", name == "AdamW"))
     options = {
         "amsgrad": kwargs.pop("amsgrad", False),
         "maximize": kwargs.pop("maximize", False),
@@ -600,16 +776,9 @@ def _initialize_adam(self, params, lr, args, kwargs, name):
         "differentiable": kwargs.pop("differentiable", False),
     }
     _validate_adam_execution_options(options)
-    if name == "Adam":
-        fused = kwargs.pop("fused", None)
-    else:
-        fused = kwargs.get("fused", None)
+    fused = kwargs.pop("fused", None) if name == "Adam" else kwargs.get("fused", None)
     result = _api._initialize_default(self, params, lr, args, kwargs, name)
-    options.update(
-        foreach=foreach,
-        fused=fused,
-        decoupled_weight_decay=(name == "AdamW"),
-    )
+    options.update(foreach=foreach, fused=fused, decoupled_weight_decay=decoupled_weight_decay)
     for key, value in options.items():
         setattr(self, key, value)
     defaults = {

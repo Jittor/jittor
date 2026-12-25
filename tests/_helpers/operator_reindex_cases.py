@@ -285,10 +285,13 @@ class ReindexOpCases:
         y, yy = conv_transpose(x, w)
         mask = jt.random(y.shape)
         loss = (y*mask).sum()
-        dx, dw = jt.grad(loss, [x, w])
+        # Keep the rank-4 base of the backward broadcast alive until
+        # check_fused compares its buffer with the rank-7 view.
+        dx, dw, dy = jt.grad(loss, [x, w, y])
         jdx, jdw = jt.fetch_sync([dx, dw])
         check_fused(len(x.shape))
         nmask = mask.data
+        np.testing.assert_array_equal(dy.numpy(), nmask)
         _, (ndx, ndw) = ngrad(lambda args: \
             (conv_transpose_naive(args[0], args[1])*nmask).sum(),
             [np.float64(x.data), np.float64(w.data)], 1e-7)

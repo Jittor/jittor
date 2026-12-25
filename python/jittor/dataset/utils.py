@@ -34,22 +34,55 @@ def collate_batch(batch):
     if elem_type is np.ndarray:
         temp_data = np.stack([data for data in batch], 0)
         return temp_data
-    elif np.issubdtype(elem_type, np.integer):
-        return np.int32(batch)
-    elif isinstance(elem, int):
-        return np.int32(batch)
+    elif isinstance(elem, (bool, np.bool_)):
+        if all(isinstance(v, (bool, np.bool_)) for v in batch):
+            return np.asarray(batch, dtype=np.bool_)
+        return np.asarray(batch)
+    elif isinstance(elem, (int, np.integer)):
+        if all((isinstance(v, int) and not isinstance(v, bool)) or isinstance(v, np.integer) for v in batch):
+            if isinstance(elem, np.integer) and all(type(v) is elem_type for v in batch):
+                return np.asarray(batch, dtype=elem_type)
+            if all(type(v) is int for v in batch) and all(-2147483648 <= v <= 2147483647 for v in batch):
+                return np.asarray(batch, dtype=np.int32)
+            if all(isinstance(v, np.integer) for v in batch):
+                promoted = np.result_type(*(type(v) for v in batch))
+                if np.issubdtype(promoted, np.integer):
+                    return np.asarray(batch, dtype=promoted)
+            int_vals = [int(v) for v in batch]
+            lo, hi = min(int_vals), max(int_vals)
+            if -(1 << 63) <= lo and hi < (1 << 63):
+                return np.asarray(batch, dtype=np.int64)
+            if 0 <= lo and hi < (1 << 64):
+                return np.asarray(batch, dtype=np.uint64)
+            raise OverflowError("integer value in batch out of int64/uint64 range")
+        return np.asarray(batch)
+    elif isinstance(elem, np.floating):
+        return np.asarray(batch)
     elif isinstance(elem, float):
-        return np.float32(batch)
+        if all(type(v) is float for v in batch):
+            return np.asarray(batch, dtype=np.float32)
+        return np.asarray(batch)
     elif isinstance(elem, str):
         return batch
     elif isinstance(elem, Mapping):
+        keys = elem.keys()
+        for i, sample in enumerate(batch):
+            if not isinstance(sample, Mapping):
+                raise TypeError(f"collate_batch expected a mapping at sample {i}")
+            if sample.keys() != keys:
+                raise ValueError(f"collate_batch requires matching mapping keys at sample {i}")
         return {key: collate_batch([d[key] for d in batch]) for key in elem}
-    elif isinstance(elem, tuple):
-        transposed = zip(*batch)
-        return tuple(collate_batch(samples) for samples in transposed)
     elif isinstance(elem, Sequence):
-        transposed = zip(*batch)
-        return [collate_batch(samples) for samples in transposed]
+        # zip would discard every field beyond the shortest sample.
+        length = len(elem)
+        for i, sample in enumerate(batch):
+            if not isinstance(sample, Sequence) or isinstance(sample, str):
+                raise TypeError(f"collate_batch expected a sequence at sample {i}")
+            if len(sample) != length:
+                raise ValueError(f"collate_batch expected length {length} at sample {i}, "
+                                 f"got {len(sample)}")
+        container = tuple if isinstance(elem, tuple) else list
+        return container(collate_batch(samples) for samples in zip(*batch))
     elif isinstance(elem, Image.Image):
         temp_data = np.stack([np.array(data) for data in batch], 0)
         return temp_data

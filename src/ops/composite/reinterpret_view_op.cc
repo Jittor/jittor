@@ -17,8 +17,6 @@ ReinterpretViewOp::ReinterpretViewOp(Var* x, NanoVector shape, NanoString dtype)
     set_flag(OpFlags::_cuda);
     set_flag(OpFlags::_manual_set_vnbb);
     USER_CHECK(dtype.is_dtype()) << "reinterpret_view expects dtype, got" << dtype;
-    USER_CHECK(x->storage_offset_bytes % dtype.dsize() == 0)
-        << "reinterpret_view requires an aligned storage offset";
     y = create_output(nullptr, dtype);
 }
 
@@ -47,6 +45,28 @@ void ReinterpretViewOp::infer_shape() {
         }
     }
 
+    auto build_yshape = [&](int64 inferred_val) {
+        NanoVector rebuilt;
+        for (uint i=0; i<shape.size(); i++)
+            rebuilt.push_back(int(i) == infer_dim ? inferred_val : shape[i]);
+        return rebuilt;
+    };
+
+    if (x->has_dynamic_shape()) {
+        int64 x_abs_bytes = std::abs(x->num) * x->dsize();
+        int64 ydsize = dtype.dsize();
+        CHECK(ydsize > 0);
+        if (infer_dim >= 0) {
+            int64 denom = known_items * ydsize;
+            int64 bound = std::max<int64>(
+                1, denom > 0 ? (x_abs_bytes + denom - 1) / denom : x_abs_bytes);
+            yshape = build_yshape(-bound);
+        }
+        y->set_shape(yshape);
+        y->share_with(x);
+        return;
+    }
+
     CHECK(x->num >= 0) << "reinterpret_view requires known input size";
     int64 x_bytes = x->num * x->dsize();
     int64 ydsize = dtype.dsize();
@@ -54,12 +74,18 @@ void ReinterpretViewOp::infer_shape() {
     if (infer_dim >= 0) {
         USER_CHECK(known_items > 0 && x_bytes % (known_items * ydsize) == 0)
             << "reinterpret_view cannot infer shape" << shape << "for byte size" << x_bytes;
-        yshape.set_data(infer_dim, x_bytes / (known_items * ydsize));
+        yshape = build_yshape(x_bytes / (known_items * ydsize));
     }
     y->set_shape(yshape);
     USER_CHECKop(y->size,==,x_bytes)
         << "reinterpret_view byte size mismatch, input" << x->shape << x->dtype()
         << "target" << yshape << dtype;
+    if (x->has_unresolved_storage_layout()) {
+        y->share_with(x);
+        return;
+    }
+    USER_CHECK(x->current_storage_offset_bytes() % ydsize == 0)
+        << "reinterpret_view requires an aligned storage offset";
     if (x->dtype() == ns_complex64) {
         USER_CHECK(dtype == ns_float32 && yshape.size() && yshape[yshape.size()-1] == 2)
             << "complex64 -> float32 reinterpret_view requires target shape [..., 2]";
@@ -128,7 +154,10 @@ void ReinterpretViewOp::infer_shape() {
         USER_CHECK(x->is_contiguous())
             << "reinterpret_view cannot reshape non-contiguous storage; call contiguous() explicitly";
     }
+    auto old_token = y->peek_storage_version();
     y->share_with(x);
+    if (!y->_outputs.empty() && y->peek_storage_version() != old_token)
+        propagate_deferred_view_saved_versions(this, x, y, old_token);
 }
 
 } // jittor

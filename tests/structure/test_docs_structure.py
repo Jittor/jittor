@@ -5,6 +5,7 @@ from __future__ import print_function
 import ast
 from importlib.util import module_from_spec, spec_from_file_location
 import json
+import os
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
@@ -88,7 +89,18 @@ class TestDocsStructure(unittest.TestCase):
         tree = ast.parse(source, filename=str(path), feature_version=(3, 7))
         self.assertEqual(ast.literal_eval(_assignment(tree, "extensions")), EXPECTED_EXTENSIONS)
         self.assertEqual(ast.literal_eval(_assignment(tree, "source_suffix")), {".md": "markdown"})
-        self.assertEqual(ast.literal_eval(_assignment(tree, "html_theme")), "furo")
+        self.assertEqual(ast.literal_eval(_assignment(tree, "html_theme")), "sphinx_book_theme")
+        sidebars = ast.literal_eval(_assignment(tree, "html_sidebars"))
+        self.assertIn("version-switcher.html", sidebars["**"])
+        self.assertIn("language-switcher.html", sidebars["**"])
+        theme_options = _assignment(tree, "html_theme_options")
+        self.assertIsInstance(theme_options, ast.Dict)
+        option_keys = {
+            ast.literal_eval(key): value
+            for key, value in zip(theme_options.keys, theme_options.values)
+            if isinstance(key, ast.Constant)
+        }
+        self.assertEqual(ast.literal_eval(option_keys["navbar_persistent"]), [])
         self.assertIs(ast.literal_eval(_assignment(tree, "autosummary_generate")), False)
         self.assertIs(ast.literal_eval(_assignment(tree, "nitpicky")), True)
         intersphinx = ast.literal_eval(_assignment(tree, "intersphinx_mapping"))
@@ -117,7 +129,7 @@ class TestDocsStructure(unittest.TestCase):
         adapter = (self.docs_root / "_myst_autodoc.py").read_text(encoding="utf-8")
         ast.parse(adapter, filename="docs/_myst_autodoc.py", feature_version=(3, 7))
         self.assertIn("MockRSTParser", adapter)
-        self.assertIn("nodes.literal_block", adapter)
+        self.assertIn("descriptions.tsv", adapter)
         self.assertIn('"inventory.json"', adapter)
         self.assertNotIn("eval-rst", adapter)
 
@@ -187,6 +199,56 @@ class TestDocsStructure(unittest.TestCase):
         self.assertEqual(len(objects), len(set(objects)))
         index = (self.docs_root / "api" / "index.md").read_text(encoding="utf-8")
         self.assertIn(":::{autosummary}", index)
+
+    def test_native_method_aliases_use_the_bound_descriptor_signature(self):
+        path = self.docs_root / "_api_catalog.py"
+        spec = spec_from_file_location("_jittor_docs_catalog", path)
+        catalog = module_from_spec(spec)
+        spec.loader.exec_module(catalog)
+        # Built-in method descriptors exercise the same identity checks as
+        # extension types, without installing the Torch compatibility layer.
+        bindings = {
+            (True, "append"): ("(self, value: Var)", 11),
+            (True, "alias"): ("(self, x: Var, value: Var)", 22),
+        }
+        lookup = catalog._binding_for
+        self.assertEqual(lookup("jittor.Var", "alias", list.append, list, bindings),
+                         ("(self, value: Var)", 11))
+        self.assertEqual(lookup("torch.Tensor", "alias", list.append, list, bindings),
+                         ("(self, value: Tensor)", 11))
+        for replacement in (dict.get, lambda self, value: value):
+            self.assertEqual(lookup("torch.Tensor", "append", replacement, list, bindings),
+                             ("", None))
+        self.assertEqual(lookup("torch.Tensor", "append", list.append, list, {}), ("", None))
+        self.assertEqual(lookup("torch.nn", "append", list.append, list, bindings), ("", None))
+
+    def test_functional_examples_survive_html_rendering_in_both_languages(self):
+        import html
+        import runpy
+
+        helper = self.repo_root / "tools/docs/check_build.py"
+        check = runpy.run_path(str(helper))["_check_functional_examples"]
+        examples = runpy.run_path(str(self.docs_root / "_functional_examples.py"))["EXAMPLES"]
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "api").mkdir()
+            for module, page in (("jittor.nn", "nn"), ("jittor.nn.functional", "functional"),
+                                 ("torch.nn.functional", "torch-functional")):
+                blocks = []
+                for name, entry in examples.items():
+                    if name.rsplit(".", 1)[0] == module:
+                        code = html.escape(entry["code"])
+                        blocks.append(f'<details class="api-example" data-api="{name}">'
+                                      f'<pre><span>{code}</span></pre></details>')
+                self.assertTrue(blocks)
+                for ext in (".html", ".en.html"):
+                    (root / "api" / (page + ext)).write_text("".join(blocks), encoding="utf-8")
+            self.assertEqual(check(root), [])
+            target = root / "api/torch-functional.en.html"
+            original = target.read_text(encoding="utf-8")
+            for changed in ("", original * 2, original.replace("result = ", "broken = ", 1)):
+                target.write_text(changed, encoding="utf-8")
+                self.assertTrue(check(root))
 
     def test_api_build_checker_rejects_duplicate_html_ids(self):
         checker_path = self.repo_root / "tools" / "docs" / "check_build.py"
@@ -266,6 +328,10 @@ class TestDocsStructure(unittest.TestCase):
         self.assertEqual(translated.count(":no-index:"), 2)
         self.assertIn("jittor-rst-autoclass:: jittor.Sample", translated)
         self.assertNotIn("jittor.extra", translated)
+        namespace["_public_members"] = lambda module: [("Var", None, "autoclass")]
+        owner._rich_objects = lambda module: {"jittor.Var"}
+        owner.env.app = SimpleNamespace(api_signatures={"jittor": {"Var": ("(v, dtype=..., /)",)}})
+        self.assertIn(".. py:class:: Var(v, dtype=..., /)", namespace["_source"](owner))
         signatures = [dict(module="jittor", fullname="Sample", ids=[]),
                       dict(module="jittor", fullname="Sample", ids=[]),
                       dict(module="jittor", fullname="Sample.method", ids=[])]
@@ -348,6 +414,27 @@ class TestDocsStructure(unittest.TestCase):
                 checker.REPO_ROOT / relative for relative in retained
             ]), [])
 
+    def test_api_contract_catches_default_and_keyword_only_changes(self):
+        path = self.docs_root / "_myst_autodoc.py"
+        definition = next(node for node in ast.parse(path.read_text(encoding="utf-8")).body
+                          if isinstance(node, ast.FunctionDef) and node.name == "_call_contract")
+        namespace = {"ast": ast}
+        exec(compile(ast.Module(body=[definition], type_ignores=[]), str(path), "exec"), namespace)
+        contract = namespace["_call_contract"]
+        expected = contract("(self, x, *, eps: float = 1e-05) -> None")
+        self.assertEqual(expected, contract("(x, *, eps=0.00001)"))
+        self.assertNotEqual(expected, contract("(x, *, eps=1e-6)"))
+        self.assertNotEqual(expected, contract("(x, eps=1e-5)"))
+        self.assertNotEqual(expected, contract("(x, *, eps)"))
+
+    def test_governance_ignores_indexed_calls_but_checks_adjacent_links(self):
+        path = self.repo_root / "tools" / "docs" / "check_governance.py"
+        spec = spec_from_file_location("_jittor_docs_governance", str(path))
+        checker = module_from_spec(spec)
+        spec.loader.exec_module(checker)
+        line = "`schedules[i](epoch)` and ``calls[`name`](x)``; [`StepLR`](step-lr.md)"
+        self.assertEqual(list(checker.link_targets(line)), ["step-lr.md"])
+
     def test_documentation_tree_has_no_dated_report_names(self):
         checker_path = self.repo_root / "tools" / "docs" / "check_governance.py"
         spec = spec_from_file_location("_jittor_docs_governance", str(checker_path))
@@ -368,7 +455,7 @@ class TestDocsStructure(unittest.TestCase):
             {
                 "sphinx",
                 "myst-parser",
-                "furo",
+                "sphinx-book-theme",
                 "sphinx-intl",
                 "jupytext==1.17.3",
                 "nbconvert",
@@ -426,7 +513,9 @@ class TestDocsStructure(unittest.TestCase):
         """
         for pattern in ("*.rst", "*.pot", "*.mo", "*.html"):
             tracked = self._tracked(pattern)
-            self.assertEqual(tracked, [], pattern)
+            # The hand-written Sphinx sidebar component is a source template.
+            expected = ["docs/_templates/language-switcher.html"] if pattern == "*.html" else []
+            self.assertEqual(tracked, expected, pattern)
         self.assertEqual(self._tracked("_build/**"), [])
         self.assertFalse(any(path.is_dir() for path in self.docs_root.glob("_build/*")))
         for path in self.docs_root.rglob("*.po"):
@@ -543,12 +632,14 @@ class TestDocsStructure(unittest.TestCase):
                     entry = label.group(1) if label else entry
                     if not entry.endswith(".md"):
                         entry += ".md"
+                    self.assertEqual(page.name.endswith(".en.md"), entry.endswith(".en.md"),
+                                     "language switch belongs outside navigation: %s" % page)
                     referenced.add((page.parent / entry).resolve())
 
         pages = {page.resolve() for page in docs.rglob("*.md")}
         orphans = sorted(
             page.relative_to(self.repo_root).as_posix()
-            for page in pages - referenced - {(docs / "index.md").resolve()}
+            for page in pages - referenced - {(docs / root).resolve() for root in ("index.md", "index.en.md")}
         )
         self.assertEqual(
             orphans,
@@ -647,6 +738,41 @@ class TestDocsStructure(unittest.TestCase):
             self.assertIn("blob URL names a Git tree", resolve("blob", revision, "docs"))
             self.assertIn("fetch-depth: 0", resolve("blob", "0" * 40, "docs/old%20report.md"))
             self.assertIn("escapes repository", resolve("blob", revision, "../outside.md"))
+
+    @unittest.skipUnless(hasattr(os, "symlink"), "symlinks are unavailable")
+    def test_check_links_handles_symlinked_repo_root(self):
+        checker_path = self.repo_root / "tools" / "docs" / "check_links.py"
+        spec = spec_from_file_location("_jittor_docs_links_symlink", str(checker_path))
+        checker = module_from_spec(spec)
+        spec.loader.exec_module(checker)
+        with TemporaryDirectory() as directory:
+            real_root = Path(directory) / "real-repo"
+            (real_root / "docs").mkdir(parents=True)
+            (real_root / "docs" / "guide.md").write_text("# Guide\n", encoding="utf-8")
+            readme = real_root / "README.md"
+            readme.write_text(
+                "[Guide](docs/guide.md)\n"
+                "[Repo](https://github.com/Jittor/jittor/blob/master/docs/guide.md)\n",
+                encoding="utf-8",
+            )
+            link_root = Path(directory) / "linked-repo"
+            try:
+                os.symlink(str(real_root), str(link_root))
+            except OSError as error:
+                self.skipTest("cannot create symlink: %s" % error)
+
+            self.assertEqual(checker.check(link_root, [link_root / "README.md"]), [])
+            self.assertIn(
+                "missing repository URL target",
+                checker._resolve(
+                    link_root, link_root / "README.md",
+                    "https://github.com/Jittor/jittor/blob/master/docs/absent.md", "markdown",
+                ),
+            )
+            self.assertIn(
+                "escapes repository",
+                checker._resolve(link_root, link_root / "README.md", "../outside.md", "markdown"),
+            )
 
 
 if __name__ == "__main__":

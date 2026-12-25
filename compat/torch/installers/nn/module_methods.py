@@ -1,7 +1,7 @@
 from ...fidelity import register_api_bindings
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
-from jittor._core.module import _walk
-from jittor._core.state_dict_hooks import apply_load_pre
+from jittor._core.module import _WALK_CHILDREN, _walk, _walk_modules
+from jittor._core.state_dict_hooks import apply_load_post, apply_load_pre, has_load_post_hooks
 import collections as _collections
 from collections.abc import MutableMapping as _MutableMapping
 import functools as _functools
@@ -19,11 +19,12 @@ from jittor.backends.cuda.kernels.nn.rms_norm_cuda import (
     _rms_norm_source,
     _rms_norm_weightless_cuda,
 )
-from ...context import registry_for
+from ...context import get_install_context, registry_for
 from ...fidelity import Fidelity, register_fidelity
+from ...parameter_containers import ParameterDictAdapter
 from ...nested import _torch_register_leaf
-from ...tensor_state import get_tensor_state
-from ...types import _DEVICE_CTX_STACK, _device_is_cpu, _device_is_cuda, _is_index, _make_cpu_resident, _make_cuda_resident, current_accelerator_index, device, dtype, _cuda_index_of
+from ...tensor_state import get_tensor_state, compatibility_owner
+from ...types import _device_is_cpu, _device_is_cuda, _device_type_name, _is_index, _make_cpu_resident, _make_cuda_resident, _normalize_device_arg, current_accelerator_index, device, dtype, _cuda_index_of
 from ....diagnostics import EXPECTED, swallowed
 from ....stub_policy import unimplemented as _unimplemented
 from .... import fsdp_hooks as _fsdp_hooks
@@ -82,7 +83,7 @@ def _register_backward_hook(self, hook):
         native_handle.remove()
         hooks.pop(key, None)
 
-    return _RemovableHandle(remove)
+    return _RemovableHandle(remove, key)
 
 
 def _remove_backward_hook(self):
@@ -145,36 +146,83 @@ def _prefer_forward(cls):
     return result
 
 
-def _acl_bfloat16_rms_norm(value, weight, epsilon):
-    """ACL's bfloat16 RMS norm, in PyTorch's operand order, or None."""
+_ACL_WEIGHTLESS_RMS_UNITS = {}
+
+
+def _acl_weightless_rms_norm(value, epsilon):
+    import math as _math
+    from numbers import Real as _Real
     if not (
         getattr(jt.compiler, "has_acl", 0)
         and getattr(jt.flags, "use_acl", 0)
         and jt.flags.use_cuda
+        and isinstance(value, jt.Var)
+        and value.ndim >= 1
+        and isinstance(epsilon, _Real)
+        and not isinstance(epsilon, bool)
+        and _math.isfinite(float(epsilon))
+        and float(epsilon) > 0.0
+    ):
+        return None
+    dtype_name = _jittor_dtype_name(value.dtype)
+    if dtype_name not in ("float16", "bfloat16", "float32"):
+        return None
+    width = int(value.shape[-1])
+    if width <= 0:
+        return None
+    from jittor._core.var import device_scope_like
+    from jittor._runtime.dispatch import dispatch_context, try_dispatch
+    if dispatch_context((value,)).backend != "acl":
+        return None
+    dev_id = getattr(value, "device_id", -1)
+    if dev_id < 0:
+        dev_id = int(jt.core.current_device())
+    key = (dev_id, width, dtype_name)
+    unit = _ACL_WEIGHTLESS_RMS_UNITS.get(key)
+    if unit is None:
+        with device_scope_like(value, prefer_reference=True):
+            unit = jt.ones((width,), dtype=dtype_name)
+            unit.stop_grad()
+        _ACL_WEIGHTLESS_RMS_UNITS[key] = unit
+    op_name = "nn.rms_norm.inference" if jt.flags.no_grad else "nn.rms_norm.training"
+    return try_dispatch(op_name, value, unit, float(epsilon))
+
+
+def _acl_bfloat16_rms_norm(value, weight, epsilon):
+    """ACL's bfloat16 RMS norm (direct fused kernel on 910B, split fallback if needed)."""
+    if not (
+        jt.compiler.has_acl
+        and jt.flags.use_cuda
+        and jt.flags.use_acl
         and _jittor_dtype_name(value.dtype) == "bfloat16"
         and _jittor_dtype_name(weight.dtype) == "bfloat16"
     ):
         return None
-    unit_weight = getattr(weight, "_torch_acl_rms_norm_unit_weight", None)
-    if unit_weight is None or tuple(unit_weight.shape) != tuple(weight.shape):
-        unit_weight = jt.ones(weight.shape, dtype="bfloat16")
-        unit_weight.stop_grad()
-        weight._torch_acl_rms_norm_unit_weight = unit_weight
-    grouped = _backend_hooks.acl_grouped_bfloat16_rms_norm
-    if grouped is not None:
-        result = grouped(value, unit_weight, weight, epsilon)
-        if result is not None:
-            return result
-    backend = _backend_hooks.rms_norm_cuda or _rms_norm_cuda
-    normalized = backend(value, unit_weight, epsilon)
-    if normalized is None:
-        return None
-    return weight * normalized
+    backend = (
+        (_backend_hooks.rms_norm_cuda or _rms_norm_cuda)
+        if jt.flags.no_grad
+        else (_backend_hooks.rms_norm_training_cuda or _backend_hooks.rms_norm_cuda or _rms_norm_cuda)
+    )
+    return backend(value, weight, epsilon)
 
 
 def _standard_rms_norm(self, args, kwargs):
-    """A fused RMS norm for the standard single-argument shape, or None."""
-    cls_name = type(self).__name__
+    """A fused RMS norm for a recognized forward contract, or None."""
+    cls = type(self)
+    if (not kwargs and len(args) in (1, 2) and type(cls) is type
+            and cls.__getattribute__ is object.__getattribute__):
+        fields = object.__getattribute__(self, '__dict__')
+        offset = len(args) == 1 and 'eps' in fields and '_norm' in vars(cls)
+        gated = len(args) == 2 and 'variance_epsilon' in fields and ('activation' in fields or 'weight' in fields)
+        if offset or gated:
+            from .rms_contract import contract_rms_norm
+            return contract_rms_norm(self, fields, args)
+        if len(args) == 1 and 'variance_epsilon' in fields and 'weight' in fields:
+            from .rms_contract import contract_rms_norm
+            weighted = contract_rms_norm(self, fields, args, weighted=True)
+            if weighted is not None:
+                return weighted
+    cls_name = cls.__name__
     is_diffusers_rms = (
         cls_name == "RMSNorm"
         and type(self).__module__ == "diffusers.models.normalization"
@@ -214,13 +262,15 @@ def _standard_rms_norm(self, args, kwargs):
     epsilon = self.__dict__["eps"] if (is_diffusers_rms or is_gemma4_rms) else self.__dict__["variance_epsilon"]
     if is_gemma4_rms:
         if getattr(self, "with_scale", False) is False:
-            return _rms_norm_weightless_cuda(value, epsilon)
+            fast = _rms_norm_weightless_cuda(value, epsilon)
+            return fast if fast is not None else _acl_weightless_rms_norm(value, epsilon)
         weight = getattr(self, "weight", None)
         if not isinstance(weight, jt.Var):
             return None
         return _rms_norm_single_round_cuda(value, weight, epsilon)
     if is_diffusers_rms and getattr(self, "elementwise_affine", False) is False:
-        return _rms_norm_weightless_cuda(value, epsilon)
+        fast = _rms_norm_weightless_cuda(value, epsilon)
+        return fast if fast is not None else _acl_weightless_rms_norm(value, epsilon)
     weight = getattr(self, "weight", None)
     if not isinstance(weight, jt.Var):
         return None
@@ -302,6 +352,80 @@ _leaves_published = weakref.WeakSet()
 _published_ids = set()
 
 
+_VERIFIED_CHUNK_GDN_CODE = weakref.WeakKeyDictionary()
+_CHUNK_GDN_REQUIRED_NAMES = frozenset((
+    "l2norm", "pad", "triu", "cumsum", "tril", "masked_fill", "eye", "zeros_like", "zeros",
+))
+_CHUNK_GDN_PARAM_NAMES = (
+    "query", "key", "value", "g", "beta", "chunk_size",
+    "initial_state", "output_final_state", "use_qk_l2norm_in_kernel",
+)
+_CHUNK_GDN_DEFAULTS = (64, None, False, False)
+
+
+class _ChunkGdnDispatch:
+    """Top-level picklable transient dispatcher for verified chunk_gated_delta_rule."""
+
+    __slots__ = ("_fn", "__wrapped__")
+
+    def __init__(self, fn):
+        self._fn = fn
+        self.__wrapped__ = fn
+
+    def __call__(self, query, key, value, g, beta, chunk_size=64,
+                 initial_state=None, output_final_state=False,
+                 use_qk_l2norm_in_kernel=False, **kwargs):
+        from jittor._runtime.dispatch import try_dispatch as _try_dispatch
+        res = _try_dispatch(
+            "nn.gated_delta.chunk",
+            query, key, value, g, beta, chunk_size,
+            initial_state, output_final_state, use_qk_l2norm_in_kernel, **kwargs
+        )
+        if res is not None:
+            return res
+        return self._fn(
+            query, key, value, g, beta, chunk_size=chunk_size,
+            initial_state=initial_state, output_final_state=output_final_state,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel, **kwargs
+        )
+
+    def __reduce__(self):
+        return (_unwrap_chunk_gdn, (self._fn,))
+
+
+def _unwrap_chunk_gdn(fn):
+    return fn
+
+
+def _verified_chunk_gated_delta_rule(fn):
+    if type(fn) is not _types.FunctionType:
+        return False
+    # Revalidate mutable function attributes on every call so changes to
+    # __name__, __defaults__, __kwdefaults__, __code__, or global `torch`
+    # immediately bypass the proxy. Cache only the code-object structure check
+    # keyed weakly by `fn` (weakrefable on all Python versions) with code identity.
+    if (fn.__name__ != "torch_chunk_gated_delta_rule"
+            or fn.__defaults__ != _CHUNK_GDN_DEFAULTS
+            or fn.__kwdefaults__ is not None):
+        return False
+    from ...context import get_install_context
+    torch_ns = get_install_context(jt).target_namespace
+    if torch_ns is None or fn.__globals__.get("torch") is not torch_ns:
+        return False
+    code = fn.__code__
+    cached = _VERIFIED_CHUNK_GDN_CODE.get(fn)
+    if cached is not None and cached[0] is code:
+        return cached[1]
+    code_ok = (
+        code.co_argcount == 9
+        and code.co_kwonlyargcount == 0
+        and code.co_varnames[:9] == _CHUNK_GDN_PARAM_NAMES
+        and _CHUNK_GDN_REQUIRED_NAMES.issubset(code.co_names)
+    )
+    _VERIFIED_CHUNK_GDN_CODE[fn] = (code, code_ok)
+    return code_ok
+
+
 def _dispatch_module_call(self, *args, **kwargs):
     """The call itself, once ``_call`` has done its bookkeeping.
 
@@ -318,6 +442,17 @@ def _dispatch_module_call(self, *args, **kwargs):
     rms_norm = _standard_rms_norm(self, args, kwargs)
     if rms_norm is not None:
         return rms_norm
+    gdn_fn = self.__dict__.get("chunk_gated_delta_rule")
+    if gdn_fn is not None and _verified_chunk_gated_delta_rule(gdn_fn):
+        proxy = _ChunkGdnDispatch(gdn_fn)
+        self.__dict__["chunk_gated_delta_rule"] = proxy
+        try:
+            if _prefer_forward(type(self)):
+                return type(self).forward(self, *args, **kwargs)
+            return _ORIG_MODULE_DISPATCH_CALL(self, *args, **kwargs)
+        finally:
+            if self.__dict__.get("chunk_gated_delta_rule") is proxy:
+                self.__dict__["chunk_gated_delta_rule"] = gdn_fn
     if _prefer_forward(type(self)):
         return type(self).forward(self, *args, **kwargs)
     return _ORIG_MODULE_DISPATCH_CALL(self, *args, **kwargs)
@@ -355,12 +490,12 @@ def _call(self, *args, **kwargs):
     # `_fsdp_state` is set only by fsdp2, so a module carrying one is proof
     # that fsdp2 was imported and therefore registered -- see
     # jittor/compat/fsdp_hooks.py for why this file must not import it.
-    state = self.__dict__.get("_fsdp_state")
+    state = self.__dict__.get("_fsdp_state") or self.__dict__.get("_fsdp_owner_state")
     if state is not None and getattr(state, "true_fsdp_initialized", False):
         _fsdp = _fsdp_hooks.provider()
         if _fsdp is not None:
             return _maybe_pipeline(_fsdp._execute_with_true_fsdp(
-                self, _functools.partial(_dispatch_module_call, self),
+                state.true_fsdp_module, _functools.partial(_dispatch_module_call, self),
                 *args, **kwargs))
     return _maybe_pipeline(_dispatch_module_call(self, *args, **kwargs))
 
@@ -375,14 +510,16 @@ def _named_parameters(self, prefix="", recurse=True, remove_duplicate=True):
     seen = set()
     for name, v in self._iter_named_vars(
             "parameters", recurse, remove_duplicate=False):
-        if remove_duplicate and id(v) in seen:
-            continue
-        seen.add(id(v))
+        vid = id(v)
+        if remove_duplicate:
+            if vid in seen:
+                continue
+            seen.add(vid)
         # register trainable params as autograd leaves so the no-optimizer
         # loss.backward() path can populate their .grad (see parameters()).
         try:
-            if isinstance(v, jt.Var) and v.requires_grad:
-                reg[id(v)] = v
+            if vid not in reg and isinstance(v, jt.Var) and v.requires_grad:
+                reg[vid] = v
         except EXPECTED as exc:
             swallowed("torch/installers/nn.py _named_parameters: if isinstance(v, jt.Var) and v.requires_grad:", exc)
         yield (prefix + ("." if prefix else "") + name, v)
@@ -406,7 +543,12 @@ def _named_buffers(self, prefix="", recurse=True, remove_duplicate=True):
 def _named_modules(self, memo=None, prefix="", remove_duplicate=True):
     """Torch's ``named_modules``, accepting memo/prefix/remove_duplicate."""
     seen = set() if memo is None else memo
-    for item in self._iter_named_modules(memo=seen if remove_duplicate else None):
+    modules = self._iter_named_modules(memo=seen if remove_duplicate else None)
+    if (not prefix and type(self)._iter_named_modules is jt.Module._iter_named_modules
+            and "_iter_named_modules" not in vars(self)):
+        yield from modules
+        return
+    for item in modules:
         # jittor yields (name, module) pairs
         if isinstance(item, tuple) and len(item) == 2:
             name, mod = item
@@ -433,6 +575,8 @@ def _find_state_owner(root, key):
                 obj = obj.layers[part]
             elif str(part).isdigit() and int(part) in obj.layers:
                 obj = obj.layers[int(part)]
+            elif hasattr(obj, part):
+                obj = getattr(obj, part)
             else:
                 return None, None
         elif hasattr(obj, part):
@@ -451,6 +595,8 @@ def _find_state_target(root, key):
                 obj = obj.layers[part]
             elif str(part).isdigit() and int(part) in obj.layers:
                 obj = obj.layers[int(part)]
+            elif hasattr(obj, part):
+                obj = getattr(obj, part)
             else:
                 return None
         elif hasattr(obj, part):
@@ -471,7 +617,7 @@ def _state_source_to_var(value):
         return jt.array(value)
 
 
-def _preserve_target_dtypes_for_load(root, state_dict):
+def _preserve_target_dtypes_for_load(root, state_dict, *, defer_upload=False):
     """Match source dtype and placement to the live destination."""
     # torch.load_state_dict(assign=False) copies checkpoint values into
     # existing parameters/buffers, preserving both destination dtype and
@@ -504,7 +650,7 @@ def _preserve_target_dtypes_for_load(root, state_dict):
                 or (target_backend > 0 and source_index != target_index)):
             if target_backend == 0:
                 src = _make_cpu_resident(src)
-            else:
+            elif not (defer_upload and source_backend == 0):
                 src = _make_cuda_resident(
                     src, force=True, device=target.device)
         if src is value:
@@ -531,22 +677,10 @@ def _load_fsdp_assigned_dtensor_state(root, state_dict, strict):
             for value in state_dict.values()):
         return None
 
-    full_state = dict(state_dict)
-    for key, value in state_dict.items():
-        global_shape = getattr(value, "_dtensor_global_shape", None)
-        if global_shape is None:
-            continue
-        mesh = getattr(value, "_dtensor_device_mesh")
-        local = value.to_local()
-        if mesh.size() > 1:
-            from jittor.distributed import all_gather
-            local = all_gather(local, group=mesh.get_group())
-        if tuple(local.shape) != tuple(global_shape):
-            local = local.reshape(global_shape)
-        full_state[key] = local
-
+    # The shard owner consumes each DTensor as it writes that parameter.
+    # Keeping even lazy gathers in a second dictionary pins every full value.
     provider._load_full_state_dict(
-        root, full_state, strict=strict, already_replicated=True)
+        root, state_dict, strict=strict, already_replicated=True)
     return _IncompatibleKeys([], [])
 
 
@@ -630,6 +764,12 @@ def _load_state_dict(self, state_dict, strict=True, assign=False):
                    "size mismatch for %s: copying a param with shape %s "
                    "from checkpoint, the shape in current model is %s."
                    % (k, list(a), list(b)) for k, a, b in mismatched)))
+    if has_load_post_hooks(self):
+        load_state = {k: v for k, v in state_dict.items() if str(k) not in set(unexpected)} if unexpected else state_dict
+        _apply_loaded_parameters(self, load_state, assign)
+        incompatible = _IncompatibleKeys(missing, unexpected)
+        apply_load_post(self, incompatible)
+        return _load_incompatible_keys(self, strict, incompatible.missing_keys, incompatible.unexpected_keys, [])
     result = _load_incompatible_keys(self, strict, missing, unexpected, [])
     if unexpected:
         # The native loader warns about unknown keys even for strict=False.
@@ -662,33 +802,37 @@ def _apply_loaded_parameters(self, state_dict, assign, recurse=True):
             return self.named_parameters()
         return self._named_vars("parameters", recurse=False)
 
-    trainable = set()
+    param_requires_grad = {}
     try:
         for name, parameter in named_parameters():
-            if parameter.requires_grad:
-                trainable.add(name)
+            param_requires_grad[name] = bool(parameter.requires_grad)
     except EXPECTED as exc:
         swallowed("torch/installers/nn.py _load_state_dict: read trainable parameters", exc)
     # A lazy-to-lazy checkpoint carries no tensor contents to copy.
     if any(is_lazy(value) for value in state_dict.values()):
         state_dict = {key: value for key, value in state_dict.items() if not is_lazy(value)}
     from ...wrapper_subclass import is_wrapper_subclass
-    load_state = state_dict if assign else _preserve_target_dtypes_for_load(self, state_dict)
+    load_state = state_dict if assign else _preserve_target_dtypes_for_load(
+        self, state_dict, defer_upload=True)
     if assign:
         from ...context import get_install_context
         remaining = {}
         param_cls = getattr(getattr(get_install_context(jt).target_namespace, "nn", None), "Parameter", None)
         for key, value in load_state.items():
             target = _find_state_target(self, key)
-            if is_wrapper_subclass(value) or is_wrapper_subclass(target):
+            if (is_wrapper_subclass(value) or is_wrapper_subclass(target)
+                    or (isinstance(value, jt.Var) and isinstance(target, jt.Var))):
                 owner, leaf = _find_state_owner(self, key)
                 if owner is not None and leaf is not None:
                     assigned = value
                     if (param_cls is not None
                             and isinstance(target, param_cls)
-                            and isinstance(value, jt.Var)
-                            and not isinstance(value, param_cls)):
-                        assigned = param_cls(value, requires_grad=bool(value.requires_grad))
+                            and isinstance(value, jt.Var)):
+                        target_requires_grad = bool(target.requires_grad)
+                        if not isinstance(value, param_cls):
+                            assigned = param_cls(value, requires_grad=target_requires_grad)
+                        else:
+                            assigned.requires_grad_(target_requires_grad)
                     setattr(owner, leaf, assigned)
                     continue
             remaining[key] = value
@@ -710,21 +854,63 @@ def _apply_loaded_parameters(self, state_dict, assign, recurse=True):
                 with jt.no_grad():
                     if is_wrapper_subclass(target):
                         target.copy_(value)
-                    elif not target._copy_view_into(value):
-                        target._copy_into(value)
+                    else:
+                        # Stage one host tensor at a time. Holding every upload
+                        # in load_state doubles device memory for a CPU checkpoint.
+                        if target.placement_backend > 0 and value.placement_backend == 0:
+                            value = _make_cuda_resident(value, force=True, device=target.device)
+                        if not target._copy_view_into(value):
+                            target._copy_into(value)
             else:
                 remaining[key] = value
         # Passing a copied target to the native loader would call update() on
         # that same holder and rebind its storage, losing detached aliases.
         load_state = remaining
+    promoted_parameters = {}
+    if assign:
+        for name, value in load_state.items():
+            parent, _, leaf = str(name).rpartition(".")
+            owner = _find_state_target(self, parent) if parent else self
+            if not isinstance(owner, nn.Module):
+                continue
+            previous = getattr(owner, leaf, None)
+            if leaf not in owner._buffers:
+                continue
+            frontend_owner = getattr(type(owner), "_nn_frontend_owner", None)
+            parameter_type = (frontend_owner.Parameter if frontend_owner is not None
+                              else nn.Parameter)
+            if not isinstance(previous, parameter_type):
+                continue
+            # Torch's assign path preserves a Parameter-valued destination's
+            # type and grad flag, even when it was registered as a buffer.
+            # Explicit parameter registration removes its old buffer role;
+            # ordinary Tensor buffers keep the native loader's role handling.
+            requires_grad = bool(previous.requires_grad)
+            replacement = _state_source_to_var(value)
+            if not isinstance(replacement, parameter_type):
+                replacement = parameter_type(replacement, requires_grad=requires_grad)
+            replacement.requires_grad = requires_grad
+            owner.register_parameter(leaf, replacement)
+            promoted_parameters[name] = requires_grad
     # Pre-hooks have already run, before validation and storage-preserving
     # copies. The native loader must not invoke them a second time.
     with self._state_dict_hook_scope(False):
         _ORIG_MODULE_LOAD_STATE_DICT(self, load_state)
     try:
         for name, parameter in named_parameters():
-            if name in trainable and parameter.is_stop_grad():
+            if name in promoted_parameters:
+                want_grad = promoted_parameters[name]
+            elif name in param_requires_grad:
+                want_grad = param_requires_grad[name]
+            else:
+                continue
+            if is_wrapper_subclass(parameter):
+                if bool(parameter.requires_grad) != want_grad:
+                    parameter.requires_grad_(want_grad)
+            elif want_grad and parameter.is_stop_grad():
                 parameter.start_grad()
+            elif not want_grad and not parameter.is_stop_grad():
+                parameter.stop_grad()
     except EXPECTED as exc:
         swallowed("torch/installers/nn.py _load_state_dict: restore trainable parameters", exc)
 
@@ -749,6 +935,10 @@ def _load_state_dict_with_overrides(root, state_dict, strict, assign):
         # child sees its portion of the state. Each child validates its own keys.
         _checkpoint_local_loader(module)(
             stack[-1][1], prefix, local_metadata, True, missing, unexpected, errors)
+    if has_load_post_hooks(root):
+        incompatible = _IncompatibleKeys(missing, unexpected)
+        apply_load_post(root, incompatible)
+        missing, unexpected = incompatible.missing_keys, incompatible.unexpected_keys
     return _load_incompatible_keys(root, strict, missing, unexpected, errors)
 
 
@@ -803,25 +993,67 @@ class _ParamList:
     before.
     """
 
-    __slots__ = ("_source", "_items", "_cursor")
+    __slots__ = ("_source", "_owner", "_recurse", "_items", "_cursor", "_leaf_reg")
 
-    def __init__(self, source):
+    def __init__(self, source, owner=None, recurse=True):
         self._source = source
+        self._owner = owner
+        self._recurse = recurse
         self._items = []
         self._cursor = 0
+        self._leaf_reg = get_tensor_state(jt).leaf_params
+
+    def _ensure_source(self):
+        if self._source is None and self._owner is not None:
+            self._source = self._owner._iter_param_vars(self._recurse)
+            self._owner = None
+
+    def _try_fast_materialize(self):
+        owner = self._owner
+        if owner is None or self._source is not None or self._items:
+            return False
+        fast = owner._collect_param_vars_fast(
+            self._recurse, self._leaf_reg, ParameterDictAdapter._var_attrs)
+        if fast is None:
+            return False
+        if type(fast) is list:
+            self._items = fast
+        else:
+            items, missing = fast
+            if missing:
+                _register_leaf_params(missing)
+            self._items = items
+        self._owner = None
+        return True
 
     def _produce(self):
         """The next parameter from the walk, or raise StopIteration."""
+        self._ensure_source()
+        if self._source is None:
+            raise StopIteration
         try:
             value = next(self._source)
         except StopIteration:
             self._source = None
             raise
-        _register_leaf_params((value,))
+        reg = self._leaf_reg
+        vid = id(value)
+        if vid not in reg:
+            try:
+                if isinstance(value, jt.Var) and value.requires_grad:
+                    reg[vid] = value
+            except EXPECTED as exc:
+                swallowed("torch/installers/nn.py _register_leaf_params: register autograd leaves", exc,
+                          "these parameters will not receive .grad from a "
+                          "loss.backward() that runs without an optimizer")
         self._items.append(value)
         return value
 
     def _all(self):
+        if self._owner is not None:
+            self._try_fast_materialize()
+        if self._owner is not None:
+            self._ensure_source()
         while self._source is not None:
             try:
                 self._produce()
@@ -830,12 +1062,28 @@ class _ParamList:
         return self._items
 
     def __iter__(self):
+        if self._cursor > 0:
+            return self._iter_from_cursor()
+        if self._owner is not None and self._try_fast_materialize():
+            return iter(self._items)
+        if self._source is None and self._owner is None:
+            return iter(self._items)
+        return self._iter_lazy()
+
+    def _iter_from_cursor(self):
+        while True:
+            try:
+                yield next(self)
+            except StopIteration:
+                return
+
+    def _iter_lazy(self):
         index = 0
         items = self._items
         while True:
             if index < len(items):
                 yield items[index]
-            elif self._source is None:
+            elif self._source is None and self._owner is None:
                 return
             else:
                 try:
@@ -846,6 +1094,7 @@ class _ParamList:
 
     def __next__(self):
         if self._cursor >= len(self._items):
+            self._ensure_source()
             if self._source is None:
                 raise StopIteration
             self._produce()
@@ -922,7 +1171,7 @@ def _parameter_map_set(self, value):
 
 def _parameters(self, recurse=True):
     """Torch's ``parameters()``: iterable *and* indexable. See `_ParamList`."""
-    return _ParamList(var for _, var in self._iter_named_vars("parameters", recurse))
+    return _ParamList(None, self, recurse)
 
 
 # Callable metadata only: the internal zeroing loop still walks live parameters.
@@ -964,10 +1213,18 @@ def _train(self, mode=True):
     # empty filters and zero output). For ordinary modules this is
     # behaviourally identical to the old flat sweep.
     mode = bool(mode)
+    if self.__dict__.get("is_train") is mode and _training_matches(self, mode):
+        return self
+    was_training = self.__dict__.get("is_train", True)
     try:
         self._set_training_mode(mode)
     except (AttributeError, TypeError) as exc:
         swallowed("torch/installers/nn.py _train: self.is_train = mode", exc)
+    if was_training and not mode:
+        # Waiting for the next compiled call would pin the training graph's
+        # private workspace throughout an intervening validation pass.
+        from ..compiler import _release_training_steps
+        _release_training_steps(self)
     kids = None
     try:
         kids = list(self.children())
@@ -989,19 +1246,57 @@ def _train(self, mode=True):
     return self
 
 
+_TRAIN_METHODS = {
+    "train": _train, "children": jt.Module.children, "dfs": jt.Module.dfs,
+    "_set_training_mode": jt.Module._set_training_mode,
+    "__getattribute__": object.__getattribute__,
+}
+
+
+def _training_matches(module, mode):
+    from ...nn_modules import module_setattr
+    from jittor.nn.modules.container import Sequential
+    return jt.core._module_training_matches(
+        module, mode, jt.Module, _TRAIN_METHODS,
+        (module_setattr, ParameterDictAdapter.__setattr__, Sequential.__setattr__),
+        Sequential.dfs)
+
+
 def _eval(self):
     """Torch's ``eval()``: ``train(False)``, with no gradient side effects."""
     return _train(self, False)
 
 
 _MODULE_FLOAT_DTYPES = ("float16", "bfloat16", "float32", "float64")
+_MODULE_CONVERTIBLE_DTYPES = _MODULE_FLOAT_DTYPES + ("complex64", "complex128")
 
 
 def _module_cast_var_if_needed(v, ds, copy=False):
     """Cast ``v`` to ``ds``, or return it as-is when that is already its dtype."""
+    if getattr(v, "_is_meta", False):
+        if copy or _jittor_dtype_name(v.dtype) != ds:
+            return _module_meta_placeholder(v, ds=ds, copy=copy)
+        return v
     if copy or _jittor_dtype_name(v.dtype) != ds:
+        if ds in ("float16", "bfloat16") and _jittor_dtype_name(v.dtype) in ("complex64", "complex128"):
+            return v.cast("float32").cast(ds)
         return v.cast(ds)
     return v
+
+
+def _module_meta_placeholder(v, ds=None, copy=False):
+    """Build metadata-only storage through the installed Torch factory."""
+    current_dtype = _jittor_dtype_name(v.dtype)
+    if ds is not None and current_dtype not in _MODULE_CONVERTIBLE_DTYPES:
+        ds = None
+    target_dtype = ds if ds is not None else current_dtype
+    if (getattr(v, "_is_meta", False) and not copy
+            and target_dtype == current_dtype):
+        return v
+    target = get_install_context(jt).target_namespace
+    return target.empty_like(
+        v, dtype=dtype._registry[target_dtype], device="meta",
+        requires_grad=bool(getattr(v, "requires_grad", not v.is_stop_grad())))
 
 
 def _module_cast_float_dtype(self, ds):
@@ -1014,8 +1309,40 @@ def _module_cast_float_dtype(self, ds):
             if p.dtype.is_float() if hasattr(p.dtype, "is_float") else ("float" in _jittor_dtype_name(p.dtype)):
                 new_p = _module_cast_var_if_needed(p, ds)
                 if new_p is not p:
-                    p.assign(new_p)
+                    p._rebind_detached(new_p)
     return self
+
+
+def _apply_native_module(module, convert):
+    """Apply ``convert`` to a native ``jt.Module`` subtree, honoring child ``_apply``."""
+    seen = set()
+    for child in module.children():
+        if id(child) in seen:
+            continue
+        seen.add(id(child))
+        child_apply = getattr(child, "_apply", None)
+        if callable(child_apply):
+            child_apply(convert)
+        else:
+            _apply_native_module(child, convert)
+    seen_vars = set()
+    for _, value in module._named_vars("owned", recurse=False):
+        if id(value) in seen_vars:
+            continue
+        seen_vars.add(id(value))
+        moved = convert(value)
+        if moved is not value:
+            value._rebind_detached(moved)
+            value._jittor_torch_meta = bool(
+                getattr(moved, "_is_meta", False))
+        gradient = getattr(value, "_torch_grad", None)
+        if isinstance(gradient, jt.Var):
+            new_gradient = convert(gradient)
+            if new_gradient is not gradient:
+                gradient._rebind_detached(new_gradient.detach())
+                gradient._jittor_torch_meta = bool(
+                    getattr(new_gradient, "_is_meta", False))
+    return module
 
 
 def _module_apply(self, convert, recurse=True):
@@ -1029,7 +1356,11 @@ def _module_apply(self, convert, recurse=True):
         for child in self.children():
             if id(child) not in seen:
                 seen.add(id(child))
-                child._apply(convert)
+                child_apply = getattr(child, "_apply", None)
+                if callable(child_apply):
+                    child_apply(convert)
+                else:
+                    _apply_native_module(child, convert)
     return _module_replace_vars(self, convert, recurse=False)
 
 
@@ -1051,34 +1382,45 @@ def _module_replace_vars(self, convert, recurse=True):
                 if role not in ("parameter", "buffer", "non_persistent_buffer"):
                     continue
                 identity = id(value)
+                if (role == "parameter" and identity in converted
+                        and bool(value._is_meta) != bool(converted[identity]._is_meta)):
+                    # Native _apply replaces each registered Parameter slot
+                    # separately when crossing the meta/storage boundary.
+                    identity = (identity, id(module), str(name))
                 if identity not in converted:
                     replacement = convert(value)
                     if role == "parameter":
+                        parameter = value
                         if replacement is not value:
                             is_wrapper = (
                                 getattr(value, "_torch_wrapper_meta", None) is not None
                                 or getattr(replacement, "_torch_wrapper_meta", None) is not None
                             )
-                            if is_wrapper:
+                            crosses_meta = bool(value._is_meta) != bool(replacement._is_meta)
+                            if is_wrapper or crosses_meta:
                                 param_cls = type(module)._nn_frontend_owner.Parameter
                                 replacement = param_cls(
                                     replacement, requires_grad=bool(value.requires_grad)
                                 )
                             else:
-                                # Module conversion changes parameter storage, not
-                                # its identity or its position as a graph leaf.
+                                # Retain detached leaf rebinding for real storage.
                                 on_cpu = replacement.location() == "cpu"
-                                value.assign(replacement.detach())
+                                value._rebind_detached(replacement.detach())
                                 if on_cpu:
                                     _make_cpu_resident(value, inplace=True)
                                 replacement = value
+                        parameter = replacement
                         gradient = getattr(value, "_torch_grad", None)
                         if isinstance(gradient, jt.Var):
                             new_gradient = convert(gradient)
-                            if new_gradient is not gradient:
-                                gradient.assign(new_gradient)
+                            if bool(gradient._is_meta) != bool(new_gradient._is_meta):
+                                parameter._torch_grad = new_gradient
+                            elif new_gradient is not gradient:
+                                # Rebind the gradient without writing through a view
+                                # that still points at the old storage.
+                                gradient._rebind_detached(new_gradient.detach())
                     elif replacement is not value:
-                        for attribute in ("is_buffer", "persistent", "_jittor_torch_meta_data"):
+                        for attribute in ("is_buffer", "persistent"):
                             if hasattr(value, attribute):
                                 setattr(replacement, attribute, getattr(value, attribute))
                     converted[identity] = replacement
@@ -1123,7 +1465,14 @@ def _module_replace_vars(self, convert, recurse=True):
                             except (AttributeError, TypeError) as exc:
                                 swallowed("torch/installers/nn.py _module_replace_vars: new_value.is_buffer = getattr(value, 'is_buffer')", exc)
                             try:
-                                new_value._torch_grad = getattr(value, "_torch_grad")
+                                gradient = getattr(value, "_torch_grad", None)
+                                if isinstance(gradient, jt.Var):
+                                    new_gradient = convert(gradient)
+                                    if new_gradient is not gradient:
+                                        gradient.assign(new_gradient)
+                                    new_value._torch_grad = gradient
+                                elif hasattr(value, "_torch_grad"):
+                                    new_value._torch_grad = gradient
                             except (AttributeError, TypeError) as exc:
                                 swallowed("torch/installers/nn.py _module_replace_vars: new_value._torch_grad = getattr(value, '_torch_grad')", exc)
                             try:
@@ -1156,7 +1505,7 @@ def _module_to_conversion(ds, dev, copy, v):
     frontend_base = next(
         (base for base in reversed(type(v).__mro__)
          if "_frontend_backend" in vars(base)), jt.Var)
-    if type(v).to is not frontend_base.to:
+    if getattr(type(v), "to", None) is not getattr(frontend_base, "to", None):
         # Module.to applies each parameter's own Tensor.to protocol. Parameter
         # subtypes can convert their storage (for example, quantize it) there;
         # a direct native residency move would bypass that conversion.
@@ -1168,60 +1517,80 @@ def _module_to_conversion(ds, dev, copy, v):
         if copy:
             requested["copy"] = True
         return v.to(**requested)
+    target_meta = _device_type_name(dev) == "meta"
+    if getattr(v, "_is_meta", False) and dev is not None and not target_meta:
+        raise NotImplementedError("Cannot copy out of meta tensor; no data!")
     out = v
-    if ds is not None and ds in _MODULE_FLOAT_DTYPES:
-        is_float = v.dtype.is_float() if hasattr(v.dtype, "is_float") else ("float" in _jittor_dtype_name(v.dtype))
-        if is_float:
-            out = _module_cast_var_if_needed(out, ds, copy=copy)
+    target_ds = None
+    if ds is not None and ds in _MODULE_CONVERTIBLE_DTYPES:
+        if hasattr(v, "is_floating_point") and hasattr(v, "is_complex"):
+            is_convertible = v.is_floating_point() or v.is_complex()
+        else:
+            is_convertible = _jittor_dtype_name(v.dtype) in _MODULE_CONVERTIBLE_DTYPES
+        if is_convertible:
+            target_ds = ds
+    if target_meta:
+        if frontend_base is jt.Var:
+            # A native child has no Torch Tensor.to method.
+            return _module_meta_placeholder(v, ds=target_ds, copy=copy)
+        requested = {"device": dev}
+        if target_ds is not None:
+            requested["dtype"] = dtype._registry[target_ds]
+        if copy:
+            requested["copy"] = True
+        with jt.no_grad():
+            return v.to(**requested)
+    if target_ds is not None:
+        out = _module_cast_var_if_needed(out, target_ds, copy=copy)
     # A moved view must be rebound instead of assigning through its old storage.
     if _device_is_cpu(dev):
-        out = _make_cpu_resident(out, inplace=out is v and v._base is None)
-        if getattr(out, "_jittor_torch_meta", False):
-            out._jittor_torch_meta = False
+        out = _make_cpu_resident(out, inplace=out is v and getattr(v, "_base", None) is None)
     elif _device_is_cuda(dev):
-        inplace = out is v and v._base is None
-        out = _make_cuda_resident(out, force=True, inplace=inplace)
+        kind = _device_type_name(dev)
         # A bare .to("cuda")/.cuda() is the *current* device, as in torch --
         # `model_on_cuda1.cuda()` with current_device()==0 lands on cuda:0.
-        # This used to fall back to the parameter's own device, which kept the
-        # model on cuda:1 and disagreed with `Tensor.to("cuda")` in the same
-        # installation. See types.current_accelerator_index.
+        # Resolve the full target once and pass it straight to the first copy
+        # so unavailable backends fail cleanly and cross-card moves never stage
+        # through card 0.
         idx = _cuda_index_of(dev)
         if idx is None:
             idx = current_accelerator_index()
-        if idx is not None and isinstance(out, jt.Var):
-            cur = getattr(out, "device_id", -1)
-            if cur >= 0 and cur != int(idx):
-                moved = out.to_device(int(idx))
-                if out is v and inplace:
-                    # torch's Module.to is in place: the Parameter
-                    # object keeps its identity -- an optimizer or a
-                    # state_dict already holding it must keep working
-                    # -- and only its storage moves.
-                    v.assign(moved)
-                    out = v
-                else:
-                    out = moved
-        if getattr(out, "_jittor_torch_meta", False):
-            out._jittor_torch_meta = False
+        target_dev = device(kind, int(idx))
+        inplace = out is v and getattr(v, "_base", None) is None
+        out = _make_cuda_resident(out, force=True, inplace=inplace, device=target_dev)
     return out
 
 
 def _module_to(self, *args, **kwargs):
-    """Torch's ``Module.to``: cast floating tensors, migrate residency."""
-    # torch Module.to(device/dtype/...) casts floating tensors and migrates
-    # tensor residency when an explicit cpu/cuda device is requested.
+    """Torch's ``Module.to``: cast floating/complex tensors, migrate residency."""
+    # torch Module.to(device/dtype/...) casts floating/complex tensors and
+    # migrates tensor residency when an explicit cpu/cuda/npu device is given.
+    _KNOWN_MODULE_TO_KEYWORDS = ("device", "dtype", "non_blocking", "copy", "memory_format")
+    unknown = [name for name in kwargs if name not in _KNOWN_MODULE_TO_KEYWORDS]
+    if unknown:
+        raise TypeError(
+            "Module.to() got an unexpected keyword argument %r"
+            % (sorted(unknown)[0],))
     ds = None
-    dev = kwargs.get("device")
+    dev = None
+    if "device" in kwargs and kwargs["device"] is not None:
+        dev = _normalize_device_arg(kwargs["device"], "torch.nn.Module.to")
+    if "dtype" in kwargs and kwargs["dtype"] is not None:
+        raw_dt = kwargs["dtype"]
+        if isinstance(raw_dt, dtype):
+            ds = raw_dt.name
+        elif isinstance(raw_dt, str) and raw_dt.replace("torch.", "") in dtype._registry:
+            ds = raw_dt.replace("torch.", "")
+        else:
+            raise TypeError(
+                "nn.Module.to() expected dtype to be a torch.dtype, got %r"
+                % (raw_dt,))
     copy = bool(kwargs.get("copy", False))
-    scanned = list(args)
-    if kwargs.get("dtype") is not None:
-        scanned.append(kwargs["dtype"])
-    for a in scanned:
+    for a in args:
         if isinstance(a, dtype):
             ds = a.name
         elif isinstance(a, device):
-            dev = a
+            dev = _normalize_device_arg(a, "torch.nn.Module.to")
         elif isinstance(a, jt.Var):
             ds = _jittor_dtype_name(a.dtype)
             dev = a.device
@@ -1229,30 +1598,21 @@ def _module_to(self, *args, **kwargs):
             # torch's Module.to(non_blocking) flag; not a device.
             continue
         elif _is_index(a):
-            # `model.to(1)` is `model.to("cuda:1")` in torch. A bare int used
-            # to match none of these branches and be dropped, so the module
-            # stayed where it was and the caller was told nothing -- the
-            # Module-level twin of the `Tensor.to(1)` hole closed in section 31
-            # of docs/results/2026-09-14-vllm-omni-h3-enablement.md.
-            dev = device("cuda", int(a))
+            dev = _normalize_device_arg(a, "torch.nn.Module.to")
         elif isinstance(a, str):
             bare = a.replace("torch.", "")
             if bare in dtype._registry:
                 ds = bare
-            elif bare.split(":")[0] in ("cpu", "cuda", "npu"):
-                dev = bare
             else:
-                # Same policy as Tensor.to: refuse rather than silently leave
-                # every parameter where it was.
-                device(bare.split(":")[0])
-                _unimplemented(
-                    "torch.nn.Module.to(%r)" % (a,),
-                    "leave every parameter and buffer on its old device while "
-                    "reporting that the move to %r succeeded" % (a,),
-                    "This layer places tensors on cpu, cuda and npu only.",
-                    stub_result=None)
-    if _device_is_cuda(dev):
-        jt.flags.use_cuda = 1
+                dev = _normalize_device_arg(a, "torch.nn.Module.to")
+    if ds is not None and ds not in _MODULE_CONVERTIBLE_DTYPES:
+        raise TypeError(
+            "nn.Module.to only accepts floating point or complex dtypes, "
+            "but got desired dtype=%s" % (ds,))
+    dev_kind = _device_type_name(dev)
+    if dev_kind in ("cuda", "npu"):
+        from ...frontend import _placement_request
+        _placement_request(jt, dev)
     if dev is not None or ds is not None:
         # `_apply` rebinds every parameter and buffer with ``.data = ...``;
         # outside a write scope each of those resolves its destination's
@@ -1267,12 +1627,27 @@ def _module_to(self, *args, **kwargs):
     return self
 
 
-def _module_to_empty(self, *, device, recurse=True):
-    """Torch's ``to_empty``; Jittor has no meta storage, so values survive."""
-    # Jittor does not expose meta storage. Models are already materialized,
-    # so preserve their values while honoring the requested residency.
-    return _module_to(self, device=device)
+def _module_empty_conversion(dev, value):
+    # A module can have initialized parents and meta children. Preserve
+    # existing values through the same placement path as Module.to().
+    if not getattr(value, "_is_meta", False):
+        return _module_to_conversion(None, dev, False, value)
+    owner = compatibility_owner(jt)
+    return owner.empty_like(value, device=dev, requires_grad=not value.is_stop_grad())
 
+
+def _module_to_empty(self, *, device, recurse=True):
+    """Materialize meta tensors and move initialized tensors with their values."""
+    dev = _normalize_device_arg(device, "torch.nn.Module.to_empty")
+    dev_kind = _device_type_name(dev)
+    if dev_kind in ("cuda", "npu"):
+        from ...frontend import _placement_request
+        _placement_request(jt, dev)
+    from jittor.compat.torch.installers.tensor.method_api import (
+        _optimizer_write_scope)
+    with _optimizer_write_scope():
+        return self._apply(
+            _functools.partial(_module_empty_conversion, dev), recurse=recurse)
 
 def _module_accelerator_device(kind, dev):
     """The device ``Module.cuda``/``Module.npu`` was asked for.
@@ -1297,7 +1672,7 @@ def _module_accelerator_device(kind, dev):
         resolved = device(dev.type, getattr(dev, "index", None))
     else:
         resolved = device(dev)
-    if resolved.type not in ("cuda", "npu"):
+    if resolved.type != kind:
         raise ValueError("Expected a %s device, but got: %s" % (kind, dev))
     return resolved
 
@@ -1337,6 +1712,40 @@ def _module_half(self):
 # torch), so a real reset is required. The prior no-op left grads silently
 # accumulating across steps. Clear only this module's parameters; an
 # optimizer can also own parameters belonging to other modules.
+def _zero_grad_live_modules(root):
+    """Read each registered child as reached, including later siblings."""
+    pending = [iter((root,))]
+    seen = {}
+    while pending:
+        for module in pending[-1]:
+            if not isinstance(module, jt.Module) or id(module) in seen:
+                continue
+            seen[id(module)] = module
+            if type(module).dfs not in _WALK_CHILDREN:
+                # Retain custom traversal for modules that supply their own dfs.
+                yield from _walk_modules(module)
+                continue
+            yield module
+            pending.append(iter(module._modules.values()))
+            break
+        else:
+            pending.pop()
+
+
+def _zero_grad_live_params(self):
+    """Snapshot only each module's own parameters before releasing gradients."""
+    seen = {}
+    for module in _zero_grad_live_modules(self):
+        for _, param, role in module._var_roles():
+            if role != "parameter" or id(param) in seen:
+                continue
+            # Hold the parameters as the public parameter view does, so
+            # identities stay unique even if a callback removes a child.
+            seen[id(param)] = param
+            _register_leaf_params((param,))
+            yield param
+
+
 def _zero_grad(self, set_to_none=True):
     """Torch's ``zero_grad``: a real reset, honoring ``set_to_none``.
 
@@ -1346,52 +1755,48 @@ def _zero_grad(self, set_to_none=True):
     accumulation are both written as ``if p.grad is not None``, so every
     parameter gets skipped and no error is ever raised.
     """
-    try:
-        parameters = self.parameters
-        original, code, defaults = _ZERO_GRAD_PARAMETERS
-        if (set_to_none is True and type(parameters) is _types.MethodType
-                and parameters.__self__ is self and parameters.__func__ is original
-                and original.__code__ is code and original.__defaults__ is defaults):
-            # This internal one-shot consumer needs neither indexing nor a
-            # second parameter generator. Keep the same current walk, leaf
-            # publication, per-parameter setter and temporary holder lifetime
-            # as the public parameter view, including changes during clearing.
-            holders = []
-            for _, p in self._iter_named_vars("parameters", True):
-                _register_leaf_params((p,))
-                holders.append(p)
-                grad = getattr(p, "_torch_grad", None)
-                if grad is not None:
-                    p.grad = None
-            return None
-        pending = []
-        for p in parameters():
-            grad = getattr(p, "_torch_grad", None)
-            if set_to_none:
-                if grad is not None:
-                    # The setter clears this parameter's slots in every
-                    # owning optimizer, without touching unrelated gradients.
-                    p.grad = None
-            elif grad is not None:
-                # In place, so ``.grad`` stays the *same object* the way torch
-                # leaves it: torch's ``zero_grad(set_to_none=False)`` zeroes the
-                # existing tensor, and callers rely on that identity. Handing
-                # back a fresh ``zeros_like`` is numerically identical but makes
-                # ``[p.grad for p in model.parameters()]`` hold one gradient set
-                # per step instead of one in total. Zeroing in place also avoids
-                # the ``jt.zeros`` trap recorded here before: that built a native
-                # Var, whose dtype prints as "float32" where the parameter's
-                # prints as "torch.float32", and which loses every Tensor method.
-                #
-                # The whole list is zeroed after the loop: each ``zero_``
-                # resolves the storage's pending readers first, and doing that
-                # per parameter drained the device between 199 writes.
-                pending.append(grad)
-        if pending:
-            from ..tensor.method_api import _api_zero_batch
-            _api_zero_batch(pending)
-    except EXPECTED as exc:
-        swallowed("torch/installers/nn.py _zero_grad: for p in self.parameters():", exc)
+    parameters = self.parameters
+    original, code, defaults = _ZERO_GRAD_PARAMETERS
+    stock = (type(parameters) is _types.MethodType
+             and parameters.__self__ is self and parameters.__func__ is original
+             and original.__code__ is code and original.__defaults__ is defaults)
+
+    params = None
+    if stock and set_to_none is True:
+        from ...optimizer_adam import _clear_module_grad_slots, _grad_slot_protocol_intact
+        from ...context import get_install_context
+        frontend = get_install_context(jt).target_namespace
+        if _grad_slot_protocol_intact(frontend, check_grad_setter=True):
+            view = parameters()
+            if view._try_fast_materialize():
+                params = view._items
+            canonical = (frontend.Tensor, frontend.nn.Parameter)
+            if params is not None and _clear_module_grad_slots(params, canonical):
+                return None
+        # A setter or gradient finalizer may change the remaining tree.
+        params = None
+
+    if params is None:
+        params = _zero_grad_live_params(self) if stock else parameters()
+
+    pending = []
+    for p in params:
+        grad = getattr(p, "_torch_grad", None)
+        if grad is None:
+            continue
+        if set_to_none is False:
+            # Keep tensor identity and resolve pending readers in one batch.
+            pending.append(grad)
+        elif set_to_none:
+            # Let the setter release this gradient before advancing the walk.
+            del grad
+            p.grad = None
+        else:
+            # A custom truth test can inspect the preceding parameter.
+            grad.zero_()
+    if pending:
+        from ..tensor.method_api import _api_zero_batch
+        _api_zero_batch(pending)
     return None
 
 
@@ -1477,32 +1882,6 @@ def _get_buffer(self, target):
     raise AttributeError(f"`{target}` is not a buffer")
 
 
-_register_buffer_original = [None]
-
-
-def _register_buffer(self, key, value=None, persistent=True, **kwargs):
-    """Register a buffer, tagging data built under the shim's meta context.
-
-    transformers' from_pretrained builds models inside ``torch.device("meta")``
-    and later materializes non-persistent buffers with ``torch.empty_like``.
-    Jittor has no meta storage: the buffer already holds its real values, so
-    the tag lets ``empty_like`` copy them instead of exposing uninitialized
-    memory (CLIP position_ids, SpeechT5 sinusoidal weights).
-    """
-    result = _register_buffer_original[0](self, key, value, persistent=persistent, **kwargs)
-    try:
-        if _DEVICE_CTX_STACK and getattr(_DEVICE_CTX_STACK[-1], "type", None) == "meta":
-            buffer = getattr(self, key, None)
-            if isinstance(buffer, jt.Var):
-                buffer._jittor_torch_meta_data = True
-    except EXPECTED as exc:
-        swallowed("torch/installers/nn.py _register_buffer: meta-data hint", exc)
-    return result
-
-
-_register_buffer._jittor_torch_meta_hint = True
-
-
 def _register_parameter(self, name, param):
     """Torch's ``register_parameter``: an explicit "this is a parameter"."""
     # This is torch's explicit "this attribute is a parameter" call, so
@@ -1520,8 +1899,10 @@ def _register_parameter(self, name, param):
 
 
 def _module_type(self, dst_type=None):
-    """Torch's ``Module.type``, which Jittor has nothing to do for."""
-    return self
+    """Torch's ``Module.type``: cast parameters and buffers to ``dst_type``."""
+    if dst_type is None:
+        return self
+    return self._apply(lambda t: t.type(dst_type))
 
 
 # torch's nn.Module keeps `_non_persistent_buffers_set`, a set of the
@@ -1599,13 +1980,12 @@ register_fidelity(
     "In place like torch: casts only floating-point Vars (integer buffers "
     "survive to(float64)) and migrates residency for cpu/cuda/npu, keeping "
     "parameter object identity so a live optimizer or state_dict stays valid. "
-    "memory_format= and non_blocking= are accepted and ignored; there is no meta "
-    "device.")
+    "memory_format= and non_blocking= are accepted and ignored; supports cpu/cuda/npu "
+    "and metadata-only meta tensors.")
 register_fidelity(
     "torch.nn.Module.to_empty", _module_to_empty, Fidelity.APPROXIMATE,
-    "Honors the requested residency but preserves values instead of leaving "
-    "them uninitialized, because jittor exposes no meta storage. Callers that "
-    "rely on torch's uninitialized result see initialized data.")
+    "Materializes meta tensors with fresh storage and preserves existing values "
+    "for real tensors. Follows native meta Parameter replacement and recurse= policy.")
 register_fidelity(
     "torch.nn.Module.cuda", _module_cuda, Fidelity.APPROXIMATE,
     "Delegates to to(); a bare .cuda() keeps a parameter on the device it is "
@@ -1675,6 +2055,152 @@ def _linear_training_dispatch_state(nn, dispatch):
             inspect.getattr_static(nn.Module, "__getattribute__"), missing)
 
 
+def _rocm_bfloat16_rms_state(nn, dispatch, kernels):
+    """Guard the stock hooks and the round-before-weight HIP registration."""
+    import inspect
+    from jittor.backends.rocm.kernels import rms_norm
+
+    registry = dispatch._kernels
+    inference = ('nn.rms_norm.inference', 'rocm')
+    entries = registry.get(inference, ())
+    if (len(entries) != 1 or entries[0].implementation is not kernels._rms_norm
+            or entries[0].supports is not kernels._supports_rms_norm
+            or entries[0].runtime_modes is not None
+            or entries[0].dtypes != frozenset(('float16', 'bfloat16', 'float32'))):
+        return None
+    checks = [(registry, inference, entries)]
+    training = ('nn.rms_norm.training', 'rocm')
+    training_entries = registry.get(training)
+    if training_entries:
+        from jittor.backends.rocm.kernels import rms_norm_training
+        if (len(training_entries) != 1
+                or training_entries[0].implementation is not kernels._rms_norm_training
+                or training_entries[0].supports is not kernels._supports_rms_norm_training
+                or training_entries[0].runtime_modes is not None
+                or training_entries[0].dtypes != frozenset(('float16', 'bfloat16', 'float32'))):
+            return None
+        checks.extend((vars(rms_norm_training), name, getattr(rms_norm_training, name)) for name in (
+            'supports_training', '_supports', '_output_requires_grad'))
+    checks.append((registry, training, training_entries))
+    for key in (('nn.rms_norm.training', '*'), ('nn.rms_norm.inference', '*')):
+        if registry.get(key):
+            return None
+        checks.append((registry, key, registry.get(key)))
+    hooks = vars(_backend_hooks)
+    checks.extend((hooks, name, hooks.get(name)) for name in (
+        '__getattr__', '_OPERATIONS', '_CALLS', '_is_registered', 'dispatch_context',
+        'registered_kernel', 'try_dispatch'))
+    # Direct names on the hook module would take precedence over __getattr__.
+    checks.extend((hooks, name, None) for name in ('rms_norm_cuda', 'rms_norm_training_cuda'))
+    checks.extend((vars(dispatch), name, getattr(dispatch, name)) for name in (
+        '_kernels', 'try_dispatch', 'registered_kernel', 'dispatch_context', 'select_kernel', '_NATIVE_SELECT'))
+    checks.extend((vars(rms_norm), name, getattr(rms_norm, name)) for name in (
+        'supported', '_supported', 'rms_norm', '_rms_norm', '_source'))
+    checks.append((globals(), '_jittor_dtype_name', _jittor_dtype_name))
+    hook_entries = []
+    for name, operation in (('rms_norm_cuda', 'nn.rms_norm.inference'),
+                            ('rms_norm_training_cuda', 'nn.rms_norm.training')):
+        operations, calls = _backend_hooks._OPERATIONS, _backend_hooks._CALLS
+        registered_name, call = operations.get(name), calls.get(name)
+        if (type(registered_name) is not str or registered_name != operation
+                or type(call) is not _backend_hooks._HookCall or call._operation != operation):
+            return None
+        hook_entries.extend(((operations, name, registered_name), (calls, name, call)))
+    tensor = nn.Module._frontend_tensor_type
+    parameter = nn.Parameter
+    tensor_slots, parameter_slots = (tuple(inspect.getattr_static(kind, name) for name in ('dtype', 'shape'))
+                                     for kind in (tensor, parameter))
+    return (tuple(checks), kernels._rms_norm, tensor, parameter, tensor_slots, parameter_slots,
+            type(_backend_hooks), _backend_hooks._HookCall, _backend_hooks._HookCall.__call__,
+            tuple(hook_entries), rms_norm._source)
+
+
+def _rocm_linear_dispatch_bindings(dispatch):
+    """Live owners for the no-grad ROCm dense Linear shortcut."""
+    import importlib
+    from jittor.backends.rocm.libraries import install as rocm_libraries
+
+    linear = importlib.import_module("jittor.nn.functional.linear")
+    modules = importlib.import_module("jittor.nn.modules.linear")
+    checks = []
+    for op, implementation, supports in (
+        ("linear_bias_accumulator", rocm_libraries._hipblas_linear_bias,
+         rocm_libraries._supports_linear_bias),
+        ("matmul", rocm_libraries._hipblas_matmul, rocm_libraries._supports_matmul),
+    ):
+        key = (op, "rocm")
+        entries = dispatch._kernels.get(key, ())
+        if (len(entries) != 1 or entries[0].implementation is not implementation
+                or entries[0].supports is not supports):
+            return None
+        wildcard = (op, "*")
+        wildcard_entries = dispatch._kernels.get(wildcard)
+        if wildcard_entries:
+            return None
+        checks.extend(((dispatch._kernels, key, entries),
+                       (dispatch._kernels, wildcard, wildcard_entries)))
+    return linear._NATIVE_LINEAR_BINDINGS + (
+        (vars(modules), "linear", linear._NATIVE_LINEAR_FUNCTION),
+        (vars(jt.nn), "matmul_transpose", linear._NATIVE_LINEAR_MATMUL_TRANSPOSE),
+        (vars(dispatch), "_NATIVE_SELECT", jt.core._kernel_select),
+        (vars(dispatch), "_kernels", dispatch._kernels),
+    ) + tuple(checks)
+
+
+def _rocm_int8_dispatch_bindings(dispatch):
+    import importlib
+    from jittor.backends.rocm.libraries import install as rocm_libraries
+
+    linear = importlib.import_module("jittor.nn.functional.linear")
+    key, wildcard = ("int8_matmul", "rocm"), ("int8_matmul", "*")
+    entries = dispatch._kernels.get(key, ())
+    wildcard_entries = dispatch._kernels.get(wildcard)
+    if (len(entries) != 1 or entries[0].implementation is not rocm_libraries._hipblas_int8_matmul
+            or entries[0].supports is not rocm_libraries._supports_matmul or wildcard_entries):
+        return None
+    owners = tuple(entry for entry in linear._NATIVE_LINEAR_BINDINGS if entry[0] is vars(dispatch))
+    return owners + (
+        (vars(dispatch), "_NATIVE_SELECT", jt.core._kernel_select),
+        (vars(dispatch), "_kernels", dispatch._kernels),
+        (dispatch._kernels, key, entries),
+        (dispatch._kernels, wildcard, wildcard_entries),
+    )
+
+
+def _bind_rocm_silu_provider(nn):
+    """Keep the registered lazy provider; accelerate its dense no-grad body."""
+    import inspect
+    from jittor._runtime import step_capture
+    from jittor.backends.rocm.kernels import hard_activation, pointwise
+
+    # The provider can be shared by multiple frontends. Do not stack bindings.
+    fallback = hard_activation.silu
+    if (not inspect.isfunction(fallback)
+            or fallback.__module__ != hard_activation.__name__
+            or fallback.__name__ != 'silu'):
+        return
+    if jt.code is not jt._native_code:
+        return
+    checks = [(vars(module), name, getattr(module, name))
+              for module, names in (
+                  (jt, ('code', '_native_code')),
+                  (step_capture, ('tracing',)),
+                  (pointwise, ('activation', '_code', '_source', '_output_requires_grad',
+                               '_stop_grad_outputs')),
+              ) for name in names]
+    attrs = ('dtype', 'shape', 'numel', '_storage_is_contiguous', '_storage_offset',
+             'stop_grad', 'var_ptr', '_saved_storage_version', '__getattribute__',
+             '__setattr__', '__torch_function__', '_torch_wrapper_meta')
+    kinds = (jt.Var, nn.Module._frontend_tensor_type)
+    types = tuple((kind, tuple((name, inspect.getattr_static(kind, name, None))
+                              for name in attrs)) for kind in dict.fromkeys(kinds))
+    header, source = pointwise._source(('silu',), False)
+    fast = jt.core._bind_rocm_silu_provider(fallback, tuple(checks), types,
+                                           step_capture.tracing, header, source)
+    if fast is not None:
+        hard_activation.silu = fast
+
+
 def _install_module_methods(nn, registry=None):
     """Bind the torch-compatible ``nn.Module`` methods; all are module level.
 
@@ -1686,7 +2212,47 @@ def _install_module_methods(nn, registry=None):
     recurse.
     """
     registry = registry_for(jt, registry)
-    M = nn.Module
+    _nn_dict = vars(nn)
+    M = _nn_dict.get("Module")
+    _bind_canonical = getattr(jt.core, "_bind_canonical_torch_frontend", None)
+    if _bind_canonical is not None:
+        import inspect
+        from ..cuda import api as _cuda_api
+        from ...tensor_object_state import TensorObjectState
+        from ....transaction import active_transaction
+        _cuda_api_dict = vars(_cuda_api)
+        _frontend_tensor_type = (
+            inspect.getattr_static(M, "_frontend_tensor_type", None)
+            if isinstance(M, type) else None
+        )
+        _prev_canonical = _bind_canonical(
+            _frontend_tensor_type,
+            _nn_dict.get("Parameter"),
+            _nn_dict.get("Buffer"),
+            _cuda_api_dict.get("_api_c_mod__disabled_torch_function_impl"),
+            _cuda_api_dict,
+            TensorObjectState,
+        )
+        _tx = active_transaction()
+        _restore_canonical = getattr(jt.core, "_restore_canonical_torch_frontend", None)
+        if _tx is not None and _prev_canonical is not None:
+            if _restore_canonical is not None:
+                _tx.record_undo(
+                    _functools.partial(_restore_canonical, _prev_canonical)
+                )
+            else:
+                _tx.record_undo(
+                    _functools.partial(_bind_canonical, *_prev_canonical[:6])
+                )
+    if M is None:
+        M = nn.Module
+    if getattr(jt.compiler, 'has_rocm', False):
+        from ...context import get_install_context
+        from ...grad import _bind_rocm_clip_l2
+        from .rms_contract import bind_tensor_contract
+        bind_tensor_contract(get_install_context(jt))
+        _bind_rocm_clip_l2()
+        _bind_rocm_silu_provider(nn)
 
     # A fresh install re-reads the pipelining env var and forgets any threshold a
     # previous one had been asked for.
@@ -1715,6 +2281,7 @@ def _install_module_methods(nn, registry=None):
     from jittor.nn.functional import activation as _activation
     from jittor._core import arg_policy as _arg_policy
     from jittor.nn.modules.normalization import GroupNorm as _NativeGroupNorm
+    from jittor.nn.functional import convolution as _convolution
     from jittor.backends.cuda.kernels.nn import group_norm_cuda as _group_norm_cuda
     from jittor._runtime import dispatch as _kernel_dispatch
     if _kernel_dispatch._NATIVE_SELECT is None:
@@ -1757,6 +2324,8 @@ def _install_module_methods(nn, registry=None):
         "residual_offers": _activation._RESIDUAL_OFFERS,
         "arg_policy_warned": _arg_policy._warned,
         "conv_execute": _NativeConv.execute,
+        "conv_function": _convolution.conv2d,
+        "conv_forward": _NativeConv._conv_forward,
         "conv_cudnn_kernel": getattr(_cudnn_backend._try_cudnn_conv2d, "__wrapped__", None),
         "cudnn_backend": _cudnn_backend,
         "conv_filter_key": _cudnn_backend._FILTER_OHWI,
@@ -1766,12 +2335,34 @@ def _install_module_methods(nn, registry=None):
         "lt_linear_source": _lt_linear._source,
         "lt_linear_act_build": jt.core._lt_linear_act_build,
         "layer_norm_execute": _NativeLayerNorm.execute,
+        "layer_norm_function": _normalization.layer_norm,
         "layer_norm_inference": _layer_norm_cuda._layer_norm_no_grad_cuda.__wrapped__,
         "layer_norm_source": _layer_norm_cuda._affine_source,
         "layer_norm_weight_only_source": _layer_norm_cuda._weight_only_source,
         "residual_layer_norm_source": _layer_norm_cuda._residual_layer_norm_source,
         "acl_possible": bool(getattr(jt.compiler, "has_acl", 0)),
     }
+    if getattr(jt.compiler, "has_rocm", False):
+        from jittor.backends.rocm import kernels as _rocm_kernels
+        from . import convolution as _torch_convolution
+        from jittor.backends.rocm.kernels import normalization as _rocm_norm
+        from jittor.backends.rocm.libraries import install as _rocm_libraries
+        _dispatch_parts.update(
+            rocm_linear_kernel=_rocm_libraries._hipblas_linear_bias,
+            rocm_matmul_kernel=_rocm_libraries._hipblas_matmul,
+            rocm_int8_kernel=_rocm_libraries._hipblas_int8_matmul,
+            rocm_int8_bindings=_rocm_int8_dispatch_bindings(_kernel_dispatch),
+            rocm_linear_bindings=_rocm_linear_dispatch_bindings(_kernel_dispatch),
+            rocm_conv_kernel=_rocm_kernels._conv2d,
+            rocm_bfloat16_rms_state=_rocm_bfloat16_rms_state(nn, _kernel_dispatch, _rocm_kernels),
+            torch_conv2d_state=_torch_convolution._native_conv2d_state(nn),
+            rocm_group_kernel=_rocm_kernels._group_norm,
+            rocm_layer_kernel=_rocm_kernels._layer_norm,
+            rocm_norm_source=_rocm_norm._source,
+            rocm_norm_header=_rocm_norm._HEADER,
+            rocm_layer_header=_rocm_norm._LAYER_HEADER,
+            rocm_group_build=jt.core._group_norm_rocm_build,
+        )
     jt.core._module_call_bind(M, _call, _dispatch_module_call, _published_ids,
                               _pipeline_state, _active_device_context,
                               _nn_frontend.python_module_call, _dispatch_parts)
@@ -1817,9 +2408,6 @@ def _install_module_methods(nn, registry=None):
         M.get_buffer = _get_buffer
     if not hasattr(M, "register_parameter"):
         M.register_parameter = _register_parameter
-    if not getattr(M.register_buffer, "_jittor_torch_meta_hint", False):
-        _register_buffer_original[0] = M.register_buffer
-        M.register_buffer = _register_buffer
     if not hasattr(M, "type"):
         M.type = _module_type
     if not isinstance(M.__dict__.get("_non_persistent_buffers_set"), property):
@@ -1831,5 +2419,6 @@ def _install_module_methods(nn, registry=None):
     register_api_bindings(M, 'torch.nn.Module', ('extra_repr',),
         Fidelity.EXACT, 'Torch Module default extra_repr is empty; explicit subclass overrides retain normal MRO precedence')
     register_api_bindings(M, 'torch.nn.Module',
-        ('register_state_dict_post_hook', 'register_load_state_dict_pre_hook'),
-        Fidelity.APPROXIMATE, 'State export hooks and load pre-hooks over native module traversal; metadata is limited to available module versions')
+        ('register_state_dict_post_hook', 'register_load_state_dict_pre_hook',
+         'register_load_state_dict_post_hook'),
+        Fidelity.APPROXIMATE, 'State export hooks and load pre/post-hooks over native module traversal; metadata is limited to available module versions')

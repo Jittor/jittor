@@ -1,6 +1,7 @@
 """Class-aware greedy non-maximum suppression on CUDA."""
 
 import jittor as jt
+from jittor._core.var import device_scope_like
 from jittor._runtime.dispatch import register_kernel
 
 
@@ -134,6 +135,9 @@ _LAUNCH = r"""
 
 def _batched_nms_cuda(boxes, scores, classes, iou_threshold):
     size = boxes.shape[0]
+    if size == 0:
+        with device_scope_like(boxes):
+            return jt.empty((0,), dtype="int64")
     order, _ = jt.argsort(scores, descending=True, stable=True)
     group_order, sorted_classes = jt.argsort(classes[order], stable=True)
     sorted_boxes = boxes[order[group_order]].contiguous()

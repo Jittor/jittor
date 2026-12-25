@@ -60,9 +60,10 @@ class BinaryOpCases:
                 a = np.float32(a)
                 b = np.float32(b)
             ja = jt.array(a)
-            jb = jt.array(b)  # noqa: F841 - referenced by the exec expression
-            exec(f"ja {op}= jb")
-            ja = ja.fetch_sync()
+            jb = jt.array(b)
+            ns = {"ja": ja, "jb": jb}
+            exec(f"ja {op}= jb", {}, ns)
+            ja = ns["ja"].fetch_sync()
             
             if op == "@":
                 # numpy do not support @=

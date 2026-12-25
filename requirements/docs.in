@@ -1,6 +1,6 @@
 sphinx
 myst-parser
-furo
+sphinx-book-theme
 sphinx-intl
 jupytext==1.17.3
 nbconvert

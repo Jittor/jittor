@@ -9,7 +9,7 @@ Python package ownership and [repository layout](repository-layout.en.md) for pa
 invariants.
 
 - Status: Active architecture overview
-- Baseline: `2d05459ad` (`2.0-refactor`)
+- Baseline: `2d05459ad` (`master`)
 - Owner: Core runtime and architecture maintainers
 - Review trigger: Changes to the execution pipeline, JIT compilation path, backend abstraction, or cross-repository workflow
 
@@ -87,7 +87,7 @@ under `$JITTOR_LAB_ROOT`:
 
 | Repository layer | Ownership boundary | Branch & PR rule | Evidence & synchronization |
 | --- | --- | --- | --- |
-| Core repo `Jittor/jittor` | Core compute, lazy graph, JIT, backends, and shared `compat/` semantics; **no** per-library `adapters/` or process boards | Branch in personal fork off latest `2.0-refactor`, open PR to `Jittor/jittor:2.0-refactor`; maintainers merge | `core` / `smoke` / `full` tiers + layout, manifest & structure gates |
+| Core repo `Jittor/jittor` | Core compute, lazy graph, JIT, backends, and shared `compat/` semantics; **no** per-library `adapters/` or process boards | Branch in personal fork off latest `master`, open PR to `Jittor/jittor:master`; maintainers merge | `core` / `smoke` / `full` tiers + layout, manifest & structure gates |
 | Downstream repos `JittorEcosystem/jittor-*` | Library-private adapters, `upstream/` snapshots, official tests/examples, and bilingual support/validation pages | `task/<slug>` branch in repo, open PR to `main`; merge once required checks and evidence pass | `compatibility.json` pins upstream + framework SHA; `support_matrix.py --update` generates support pages |
 | Skills repo `JittorEcosystem/jittor-dev-skills` | Reusable cross-repo workflows for triage, isolation, parity/perf, and PRs; cloned to `$JITTOR_LAB_ROOT/jittor-dev-skills` | `task/<slug>` branch in repo, open PR to `main`; validated by `python3 tools/check_skills.py` | Target repo `AGENTS.md` overrides shared skills; tools live in each code repo |
 

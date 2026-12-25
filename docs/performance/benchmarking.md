@@ -1,184 +1,29 @@
-# 性能基准测试
+# 测量运行时间
 
-[本栏目目录](index.md) · [English](benchmarking.en.md)
+[返回目录](index.md) · [English](benchmarking.en.md)
 
-Jittor 用 ASV 0.6.6 保存按提交索引的耗时与内存结果。套件**刻意使用当前 Python 环境**
-（`--python=same`）：为每个历史提交新建环境的话，测到的主要是 Jittor 的编译与安装
-成本，而不是稳态运行性能。
-
-运行 ASV 前，先按[性能对比方法](comparison.md)对齐正确性、设备和精度。下文依次说明本地计时、缓存隔离、结果留存与 CI；需要定位开销来源时使用[性能分析](profiling.md)。
-
-## 可靠的本地计时
-
-本地微基准用 `jt.benchmark`，不要直接把 `perf_counter()` 套在一个惰性操作外面：
+首次运行可能包含内核编译。把首次耗时、稳定运行的中位数和模型输入形状一起报告。下面的 CPU 示例测量从提交到拿到结果的延迟。
 
 ```python
+from statistics import median
+from time import perf_counter
 import jittor as jt
 
-inputs = [jt.randn(1024, 1024) for _ in range(4)]
-result = jt.benchmark(
-    lambda value: (value * value).sum(),
-    inputs,
-    warmup=2,
-    repeat=10,
-)
-print(result.median, result.samples)  # 单位：秒
+jt.flags.use_cuda = 0
+x = jt.ones((256, 256)).sync()
+
+def measure():
+    start = perf_counter()
+    result = (x @ x).mean()
+    jt.sync_all(True)
+    elapsed = (perf_counter() - start) * 1000
+    assert result.item() == 256
+    return elapsed
+
+first = measure()
+for _ in range(3):
+    measure()
+print("first (ms)", first, "median (ms)", median(measure() for _ in range(10)))
 ```
 
-输入池在计时前被快照并实体化，然后按轮转顺序取用。**预热是强制的**且不计入返回的
-样本，因此首次使用的编译落在计时区间之外。被测可调用对象必须返回属于被测工作的
-**全部**输出；嵌套的 tuple、list、dict 都支持。每一轮都持有全部返回的 Var，并在停表
-前做一次针对性的设备同步。
-
-这些规则避开三种常见的假结果：
-
-- **公共子表达式消除（CSE）**：在上一次的惰性输出仍然活着时反复构造同一个表达式，
-  会复用那张图。`jt.benchmark` 在构造下一轮之前先实体化并释放上一轮；操作会修改
-  输入时，请用多个常驻池条目。
-- **死代码消除**：没有被引用的惰性输出可以不执行就被丢掉。该 API **拒绝**不返回任何
-  `jt.Var` 的调用，并把每个返回的 Var 一直持有到同步完成。
-- **未实体化的工作**：只对 Python 建图提交计时，既没测到 CPU 执行也没测到异步的设备
-  完成。每个样本都包含那次针对性的同步。
-
-样本包含 Python 建图加执行。**跨提交的留存结果用下面的 ASV 套件**，并且把正确性检查
-与计时分开。
-
-## 缓存隔离
-
-**ASV 与单元测试套件绝不能编译进同一个 Jittor 缓存。** 每个基准的 setup 都在导入
-Jittor 之前校验这两个变量：
-
-```bash
-export JITTOR_HOME="${JITTOR_ASV_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/jittor-asv}"
-export cache_name="asv-local"
-export ASV_PYTHONPATH="$PWD/python"
-```
-
-`cache_name` 必须以 `asv-` 开头，解析出的 `JITTOR_HOME` 必须含有 `asv` 路径成分。
-**缓存缺失或被复用是硬错误，不是 ASV skip。** 并行的 CPU、CUDA、NPU 任务要用不同的
-`JITTOR_HOME` 目录或不同的 `cache_name`。
-
-ASV 启动一个已有环境时会清掉普通的 `PYTHONPATH`，所以 `ASV_PYTHONPATH` 是显式传给
-基准进程的源码树路径；nox 会话会自动把它设为 `python/`。这些会话同时把 Jittor 编译
-缓存和生成的 ASV 状态放到 checkout 之外。`ASV_RESULTS_DIR` 与 `ASV_HTML_DIR` 可以为
-原始 JSON 和发布报告选择持久的外部位置。
-
-## 在独立基准仓库中运行
-
-所有基准套件（ASV、Torch 兼容层与 OpInfo 扫频、分布式集合通信、昇腾 ACL、构图与 Roofline 探针，以及 SQLite 历史看板）统一维护在独立仓库
-[JittorEcosystem/jittor-benchmark](https://github.com/JittorEcosystem/jittor-benchmark)。
-
-在该仓库根目录通过 `JITTOR_ROOT` 指向待测 Jittor 源码 checkout 运行：
-
-```bash
-export JITTOR_ROOT=/path/to/jittor
-export BENCH_STATE_ROOT=/path/to/jittor-lab/_state/jittor-benchmark
-
-# 1. 运行 ASV 回归套件（CPU / CUDA）
-export ASV_PYTHONPATH="$JITTOR_ROOT/python"
-export JITTOR_HOME="$BENCH_STATE_ROOT/asv/cache" cache_name=asv-standalone
-asv machine --config benchmarks/asv/asv.conf.json --yes
-asv run --config benchmarks/asv/asv.conf.json --python=same \
-  --bench '^(operators|optimizer_step|convolution)\.'
-
-# 2. 运行主线 Torch 兼容层对照与 134 项 CUDA 看板
-python benchmarks/torch_compat/run.py --list
-python runners/run_all_and_update.py --suite all --dry-run
-```
-
-详细参数、Slurm/本地批量调度及离线看板说明见 [jittor-benchmark README](https://github.com/JittorEcosystem/jittor-benchmark/blob/main/README.md) 与 [基准目录说明](https://github.com/JittorEcosystem/jittor-benchmark/blob/main/benchmarks/README.md)。
-
-## 生态对比
-
-`compat/tests/torch/test_ecosystem_parity.py` 与 `test_ecosystem_speed.py` 对比**两个
-独立进程**——Jittor 的和二进制 PyTorch 的。两个进程都必须在加载下游库之前拿到各自的
-`torch` 命名空间。
-
-只有在 CPython ABI 兼容（通常是相同的主次版本）时它们才共享一个 package site：site
-目录里带 ABI 标签的扩展模块，意味着 3.12 的参考解释器无法导入 3.11 的 site，而且会在
-第一个编译型依赖处以一个不相干的错误失败。ABI 不同时，用
-`JITTOR_ECOSYSTEM_REFERENCE_PACKAGE_SITE` 指定独立 oracle 的 site，两边各导入自己的
-一份。**共享 site 时版本与来源都必须相等；分开 site 时版本必须相等，来源本就应当不同。**
-CUDA 运行会显式对齐 matmul/cuDNN 的 TF32，可选的 cuDNN autotuning 对两个运行时都启用。
-
-正确性张量会被**立即拷贝**，以免之后的优化器/梯度写入改动某个 NumPy 视图。计时的
-训练会预分配多个常驻输入槽和一个 loss 权重张量。Jittor 持有每一个被请求的梯度并对
-这些 Var 显式同步；**两个运行时都不在计时窗口内做逐梯度的 D2H。**
-
-带掩码的 SDPA 性能必须保住"整行被掩掉"的语义。CUDA 上维护的注意力路径把显式掩码
-交给 softmax kernel 的 `zero_all_neg_inf` 模式，而不是另建一个行有效性归约加两张三元
-图。纯因果注意力不需要该模式，因为每一行都含有自己的对角元素。**性能剖析对比必须同时
-检查图的行数和墙钟时间。**
-
-结果标签必须与 checkout 一致。nox 会话拒绝脏工作树，除非调用者刻意设
-`ASV_ALLOW_DIRTY=1`——那只用于本地调查，**不是可发布的证据**。
-
-CPU 参数在没有 CUDA 时也能导入并执行。当 Jittor 或真实 PyTorch 无法在 CUDA 上执行时，
-CUDA 参数抛出显式的 ASV skip。真实 PyTorch 是**可选的 oracle**，需要为目标平台单独
-安装；缺失或解析到 shim 的 `torch` 会被报告为 skip，**绝不报告为零耗时结果**。CI 中
-至少要有一个强制的 Jittor CPU 用例真正执行——**全部参数都 skip 的运行不可接受。**
-
-## 昇腾 NPU 的手工对照
-
-ASV 套件不覆盖昇腾。ACL 后端与同机 `torch + torch_npu` 的速度和数值对照放在
-[JittorEcosystem/jittor-benchmark](https://github.com/JittorEcosystem/jittor-benchmark) 的
-[`benchmarks/acl/`](https://github.com/JittorEcosystem/jittor-benchmark/blob/main/benchmarks/acl/README.md)：`bench_jittor.py` / `bench_torch.py` 跑同一组网络
-（规格见 [`benchmarks/acl/models.md`](https://github.com/JittorEcosystem/jittor-benchmark/blob/main/benchmarks/acl/models.md)），`benchmarks/acl/xval/` 把 Jittor 的权重和
-输入灌进 torch 逐步比对 loss 与梯度，`benchmarks/acl/probes/` 是绕开 Jittor 直接调 aclnn 的
-探针。这些都需要真实设备，**手工运行**，不进 CI，并且要与 ASV 用不同的编译缓存。
-
-那份 README 记录了在这台机器上量出来的三条陷阱：逐次 `sync()` 会把发射和执行串起来、
-A/B 之间重新编译会让先跑的一方系统性占优、`jt.profiler` 的 `TotalTime` 对小算子不可
-相加。长轨迹的数值偏离要先跑 `benchmarks/acl/xval/control_th.py` 的对照再下结论。
-
-## CPU 线程绑核
-
-两侧使用相同的线程数、亲和性和 CPU 配额。OpenMP 线程迁移会在代码不变时改变耗时，例如可以设置：
-
-```bash
-export OMP_PROC_BIND=close
-export OMP_PLACES=cores
-```
-
-重复测量，报告中位数、离散度和亲和性设置。`/proc/stat` 表示实际活跃程度，不是可用配额；排查容器限制时查看 `/sys/fs/cgroup/cpu.max`。
-
-
-## 记录选定的修订与历史留存
-
-跨提交对比应使用独立的干净 Jittor worktree 与外部状态目录（`BENCH_STATE_ROOT` / `JITTOR_LAB_ROOT`），切到待对比的固定提交后在 `jittor-benchmark` 中运行对应套件或批量运行器：
-
-```bash
-commit=$(git -C "$JITTOR_ROOT" rev-parse HEAD)
-asv --config benchmarks/asv/asv.conf.json run --python=same --set-commit-hash "$commit"
-asv --config benchmarks/asv/asv.conf.json compare <base> <candidate>
-```
-
-保持相同的编译器、加速器、依赖版本、缓存预热策略和结果目录；**不要跑 `ALL` 或无界的修订区间**。CUDA 预设的跨提交结果由 `jittor-benchmark` 的 `runners/` 与 SQLite 看板（`dashboard/` + `data/benchmark.db`）统一留存。
-
-## 当前基准集
-
-| ASV 模块 | 覆盖 | 参数 |
-| --- | --- | --- |
-| `operators` | matmul、softmax、LayerNorm、GELU | Jittor / 可选 torch；CPU/CUDA |
-| `convolution` | 标准 3×3、步长 2 的 1×1、depthwise 3×3；前向与前向+反向 | Jittor / 可选 torch；CPU/CUDA；严格 FP32 |
-| `tiny_llama` | LlamaModel 前向、前向+反向 | Jittor / 可选 torch；CUDA |
-| `optimizer_step` | 就绪梯度下 SGD 与 AdamW 步的规模伸缩 | 32/128/512 个张量；CPU/CUDA |
-| `reductions` | sum/max/min，含顺序敏感的输入模式 | 1M/16M/64M 元素；CPU/CUDA |
-| `transfer` | 主机↔设备拷贝、读取后的设备操作及峰值内存 | Jittor / 可选 torch；CUDA |
-| `accelerate_training` | 直接训练与 Accelerate 包装，8 步训练 | SGD/AdamW；CPU/CUDA；独立 opt-in 入口 |
-
-卷积 setup 在计时外，以独立 NumPy float64 参考验证整个前向张量，以及训练模式的输入、
-权重和 bias 梯度；计时包含实际计算与设备同步。卷积关闭 TF32，其他套件仍按其既有精度
-协议运行。设备不存在或可选 PyTorch 未安装可以 skip；已声明可用的设备发生编译、
-注册、执行错误，以及损坏的 PyTorch 安装，均属于失败，不能被转换成 skip。
-
-Tiny Llama 沿用既定配置：2 层、hidden 256、intermediate 768、8 个注意力头 / 4 个 KV
-头、batch 2、序列 128。它的 setup 会检查输出和每一个被请求的梯度是否有限且非零。
-优化器 setup 把总元素数固定为 262,144，因此**张量数量这个轴暴露的是每张量的建图与
-发射开销**，而不是更大的计算量。CUDA 对比使用 float32 并在两个后端上都开启 TF32。
-算子基准使用推理/无梯度语义；Tiny Llama 只在它的"前向+反向"参数上开启梯度。
-
-每个内存结果都是单位为 `bytes` 的 ASV `track_*` 基准。CUDA 上，
-`track_working_set_bytes` 是一次操作/模型/步之后后端分配器**同步过的活跃工作集**；
-CPU 上则是操作系统报告的进程峰值 RSS。它们在**同一后端、同一机器内**是稳定的回归
-信号；它们不是 NVML 峰值，**不应跨设备比较**。
+首次调用可能命中已有磁盘缓存。测量新环境的启动成本时，使用单独的 `JITTOR_HOME` 并包含导入时间。测 CUDA 延迟时等待设备完成。若关注吞吐量，可以在一组连续的真实训练步前后同步，用样本总数除以总秒数。

@@ -23,7 +23,6 @@ from ..amp import (
     autocast_decrement_nesting,
     autocast_increment_nesting,
     autocast_is_enabled as _autocast_is_enabled,
-    autocast_dtype as _autocast_dtype,
     clear_autocast_cache,
     is_autocast_available,
     set_autocast_cache_enabled_state as _set_autocast_cache_enabled,
@@ -52,7 +51,10 @@ _UNARY_MATH_FIDELITY_DETAIL = (
 )
 
 
+from jittor._runtime.dispatch import backend_op
+
 _CUDA_EAGER_UNARY = getattr(jt.core, "_cuda_eager_unary", None)
+_BACKEND_UNARY_EXT = backend_op("unary_ext")
 
 
 def sign(input):
@@ -64,19 +66,25 @@ def sign(input):
     every input, so the module-level function and ``Tensor.sign`` -- which came
     from a second copy in installers/tensor.py -- disagreed on integer tensors.
     """
-    if _CUDA_EAGER_UNARY is not None:
-        eager = _CUDA_EAGER_UNARY(input, 22)
-        if eager is not None:
-            return eager
+    res = _BACKEND_UNARY_EXT(input, 22, 0.0, 0.0, 0)
+    if res is not None:
+        return res
+    from jittor._runtime.dispatch import try_dispatch
+    fast = try_dispatch("math.sign", input)
+    if fast is not None:
+        return fast
     return (input > 0).cast(input.dtype) - (input < 0).cast(input.dtype)
 
 
 def trunc(input):
     """Round toward zero elementwise."""
-    if _CUDA_EAGER_UNARY is not None:
-        eager = _CUDA_EAGER_UNARY(input, 21)
-        if eager is not None:
-            return eager
+    res = _BACKEND_UNARY_EXT(input, 21, 0.0, 0.0, 0)
+    if res is not None:
+        return res
+    from jittor._runtime.dispatch import try_dispatch
+    fast = try_dispatch("math.trunc", input)
+    if fast is not None:
+        return fast
     return jt.ternary(input >= 0, jt.floor(input), jt.ceil(input))
 
 
@@ -87,10 +95,9 @@ def frac(input):
 
 def exp2(input):
     """Return ``2 ** input`` elementwise."""
-    if _CUDA_EAGER_UNARY is not None:
-        eager = _CUDA_EAGER_UNARY(input, 4)
-        if eager is not None:
-            return eager
+    res = _BACKEND_UNARY_EXT(input, 4, 0.0, 0.0, 0)
+    if res is not None:
+        return res
     return jt.exp(input * _LN2)
 
 
@@ -491,10 +498,80 @@ def _set_rng_state(state):
 
 
 class PyTorchFileReader:
-    def __init__(self, *args, **kwargs):
-        raise NotImplementedError(
-            "torch.PyTorchFileReader is not implemented by the jittor torch shim; use torch.load instead"
-        )
+    """ZIP-backed reader matching ``torch.PyTorchFileReader``."""
+
+    def __init__(self, file_or_buffer):
+        import zipfile
+        self._zip = zipfile.ZipFile(file_or_buffer, "r")
+        names = self._zip.namelist()
+        self._all_records = list(names)
+        self._prefix = ""
+        if names:
+            first_parts = names[0].split("/", 1)
+            if len(first_parts) == 2 and all(n.startswith(first_parts[0] + "/") for n in names):
+                self._prefix = first_parts[0] + "/"
+
+    def _resolve_name(self, name):
+        name = str(name)
+        if name in self._zip.namelist():
+            return name
+        if self._prefix and (self._prefix + name) in self._zip.namelist():
+            return self._prefix + name
+        raise RuntimeError(f"PyTorchFileReader: record {name!r} not found in archive")
+
+    def has_record(self, name):
+        name = str(name)
+        names = self._zip.namelist()
+        return name in names or (bool(self._prefix) and (self._prefix + name) in names)
+
+    def get_all_records(self):
+        if self._prefix:
+            plen = len(self._prefix)
+            return [n[plen:] for n in self._all_records]
+        return list(self._all_records)
+
+    def get_record(self, name):
+        return self._zip.read(self._resolve_name(name))
+
+    def get_storage_from_record(self, name, numel, dtype):
+        import numpy as np
+        raw = self.get_record(name)
+        dt_str = _dtype_to_str(dtype) if not isinstance(dtype, str) else dtype
+        np_map = {
+            "float32": np.float32, "float64": np.float64, "float16": np.float16,
+            "bfloat16": np.uint16, "int64": np.int64, "int32": np.int32,
+            "int16": np.int16, "int8": np.int8, "uint8": np.uint8,
+            "bool": np.bool_, "complex64": np.complex64, "complex128": np.complex128,
+        }
+        np_dt = np_map.get(dt_str, np.uint8)
+        n = int(numel)
+        arr = np.frombuffer(raw, dtype=np_dt, count=n).copy()
+        if dt_str == "bfloat16":
+            u32 = arr.astype(np.uint32) << 16
+            t = jt.array(u32.view(np.float32)).cast("bfloat16")
+        else:
+            t = jt.array(arr)
+        return t.untyped_storage() if hasattr(t, "untyped_storage") else t
+
+    def version(self):
+        if self.has_record("version"):
+            return int(self.get_record("version").decode("utf-8").strip())
+        return 3
+
+    def serialization_id(self):
+        if self.has_record(".data/serialization_id"):
+            return self.get_record(".data/serialization_id").decode("utf-8").strip()
+        return ""
+
+    def close(self):
+        self._zip.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
 
 
 def norm(input, p="fro", dim=None, keepdim=False, dtype=None, out=None, **kw):
@@ -564,8 +641,8 @@ def set_autocast_cache_enabled(enabled, *a, **k):
 
 def where(condition, input=None, other=None, *, out=None):
     if input is None and other is None:
-        if isinstance(condition, jt.Var) and condition.placement_backend == 1 and condition._is_view():
-            from jittor.backends.cuda.kernels.indexing.host_cache import try_host_where
+        if isinstance(condition, jt.Var) and condition.placement_backend in (1, 2) and condition._is_view():
+            from jittor._runtime.host_cache import try_host_where
             cached = try_host_where(condition)
             if cached is not None:
                 return cached
@@ -614,19 +691,33 @@ def fill_(input, value):
 
 
 def bincount(input, weights=None, minlength=0):
+    import operator
+    from ..frontend import tensor_frontend
+    if input.ndim != 1 or _jittor_dtype_name(input.dtype) not in (
+            "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64"):
+        raise RuntimeError("bincount only supports 1-d non-negative integral inputs.")
+    ml = operator.index(minlength)
+    if ml < 0:
+        raise RuntimeError("minlength should be >= 0")
+    if weights is not None and (weights.ndim != 1 or int(weights.shape[0]) != int(input.shape[0])):
+        raise RuntimeError("weights should be 1-d and have the same length as input")
     x = input.reshape(-1).int64()
-    ml = max(int(minlength), 0)
-    if x.numel() == 0:
-        wdtype = weights.dtype if weights is not None else jt.int64
-        return jt.zeros((ml,), dtype=wdtype)
-    n = max(int(x.max().item()) + 1, ml)
-    if weights is not None:
-        out = jt.zeros((n,), dtype=weights.dtype)
-        src = weights.reshape(-1).cast(_jittor_dtype_name(weights.dtype))
-    else:
-        out = jt.zeros((n,), dtype=jt.int64)
-        src = jt.ones((x.shape[0],), dtype=jt.int64)
-    return out.scatter_add(0, x, src)
+    with tensor_frontend(type(input), device=input.device):
+        if x.numel() == 0:
+            # PyTorch returns int64 zeros for empty input even when weights are given.
+            return jt.zeros((ml,), dtype=jt.int64)
+        if int(x.min().item()) < 0:
+            raise RuntimeError("bincount only supports 1-d non-negative integral inputs.")
+        n = max(int(x.max().item()) + 1, ml)
+        if weights is not None:
+            wname = _jittor_dtype_name(weights.dtype)
+            acc_dtype = "float32" if wname == "float32" else "float64"
+            out = jt.zeros((n,), dtype=acc_dtype)
+            src = weights.reshape(-1).cast(acc_dtype)
+        else:
+            out = jt.zeros((n,), dtype=jt.int64)
+            src = jt.ones((x.shape[0],), dtype=jt.int64)
+        return out.scatter_add(0, x, src)
 
 
 def segment_reduce(data, reduce="sum", *, lengths=None, **kw):
@@ -725,6 +816,32 @@ def _category(name):
     return 2
 
 
+def _result_type_many(*operands):
+    """Torch c10 ResultTypeState across 1+ tensors/scalars; returns dtype name string."""
+    tiers = [None, None, None]
+    for op in operands:
+        name, tier = _result_type_info(op)
+        tiers[tier] = name if tiers[tier] is None else _promote_pair(tiers[tier], name)
+    res = None
+    for name in tiers:
+        if name is None:
+            continue
+        if res is None:
+            res = name
+        elif _category(name) > _category(res):
+            res = _promote_pair(res, name)
+    return res or "float32"
+
+
+def _promote_to_float_dtype(*operands):
+    """Promote operands via Torch result_type, mapping int/bool to Torch default float dtype."""
+    dn = _result_type_many(*operands)
+    if dn in ("float16", "bfloat16", "float32", "float64"):
+        return dn
+    ctx = _misc_context()
+    return _dtype_to_str(ctx.jittor_module.get_default_dtype()) or "float32"
+
+
 def result_type(a, b):
     """torch's ``result_type`` for two operands.
 
@@ -767,6 +884,38 @@ def can_cast(from_dtype, to_dtype):
     return not (source != 0 and target == 0)
 
 
+def _write_tensor_out(out, result, op_name, inputs=()):
+    """Validate and write a tensor result into an ``out=`` buffer with Torch rules."""
+    ctx = _misc_context()
+    jt = ctx.native_backend
+    if not isinstance(out, jt.Var):
+        raise TypeError(f"{op_name}(): argument 'out' must be Tensor, not {type(out).__name__}")
+    if not jt.flags.no_grad and any(
+        bool(getattr(t, "requires_grad", False)) for t in (out, result, *inputs)
+    ):
+        raise RuntimeError(
+            f"{op_name}(): functions with out=... arguments don't support "
+            "automatic differentiation, but one of the arguments requires grad."
+        )
+    check_inplace = getattr(out, "_check_inplace_autograd", None)
+    if callable(check_inplace):
+        check_inplace()
+    res_dev = getattr(result, "device", None)
+    out_dev = getattr(out, "device", None)
+    if res_dev is not None and out_dev is not None and out_dev != res_dev:
+        raise RuntimeError(
+            f"{op_name}(): expected out on device {res_dev}, got {out_dev}"
+        )
+    if not can_cast(result.dtype, out.dtype):
+        raise RuntimeError(
+            f"result type {result.dtype} can't be cast to the desired output type {out.dtype}"
+        )
+    if tuple(out.shape) != tuple(result.shape):
+        out.resize_(result.shape)
+    out.copy_(result)
+    return out
+
+
 def set_default_dtype(d):
     ctx = _misc_context()
     _state = ctx.state["core_misc"]
@@ -781,15 +930,26 @@ def set_default_dtype(d):
 
 
 def get_default_device():
-    """torch.get_default_device: CPU until `set_default_device` says otherwise.
+    """Report the public device context before the persistent factory default.
 
-    Used to report cuda whenever `jt.flags.use_cuda` was on, which conflates
-    "the accelerator is enabled" with "the accelerator is the default device".
-    torch keeps those apart: CUDA being available never moves the default off
-    the CPU. See `compat/torch/frontend.py::default_device`.
+    Enabling CUDA alone still leaves the default on CPU. A public
+    ``with torch.device(...)`` overrides it until that context exits; internal
+    input-specific allocation scopes do not constitute such an override.
     """
     ctx = _misc_context()
     g = ctx.jittor_module
+    from ..types import _DEFAULT_DEVICE_CONTEXT
+    # This thread-local stack contains only public torch.device contexts,
+    # including meta. Preserve their full metadata, not the allocation stack.
+    public_stack = getattr(_DEFAULT_DEVICE_CONTEXT, "all_stack", None)
+    active = public_stack[-1] if public_stack else None
+    if active is not None and active.type in ("cpu", "cuda", "npu", "meta"):
+        if active.index is not None or active.type in ("cpu", "meta"):
+            return g.device(active)
+        # Native resolves an unindexed accelerator through a factory. Keep
+        # the public request explicit so input-local construction placement
+        # cannot masquerade as the default device or leak into this query.
+        return g.device(g.empty((0,), device=active).device)
     from ..frontend import default_device as _recorded_default
     spelling = _recorded_default()
     if str(spelling).split(":")[0] == "cpu":
@@ -845,7 +1005,7 @@ def as_strided(input, size, stride, storage_offset=None):
     then indexed past the end of it ("index 10751 is out of bounds for
     dimension 0 with size 5376").
     """
-    return input.as_strided(size, stride, 0 if storage_offset is None else storage_offset)
+    return input.as_strided(size, stride, storage_offset)
 
 
 def empty_strided(size, stride, *, dtype=None, layout=None, device=None,
@@ -1050,12 +1210,63 @@ def is_grad_enabled():
 
 
 def is_inference_mode_enabled():
-    return bool(getattr(jt.flags, "no_grad", 0))
+    fn = getattr(jt.core, "_is_inference_mode_enabled", None)
+    if fn is not None:
+        return bool(fn())
+    return False
+
+
+def _set_no_grad_flag(disabled):
+    jt.flags.no_grad = 1 if disabled else 0
+
+
+class _SetGradEnabled:
+    """Context manager, bare toggle, and decorator matching ``torch.set_grad_enabled``."""
+
+    def __init__(self, mode):
+        self.prev = is_grad_enabled()
+        self.mode = bool(mode)
+        _set_no_grad_flag(not self.mode)
+
+    def __enter__(self):
+        _set_no_grad_flag(not self.mode)
+        return None
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        _set_no_grad_flag(not self.prev)
+        return False
+
+    def __call__(self, func):
+        _set_no_grad_flag(not self.prev)
+        import functools
+        import inspect
+        from ..grad import _ScopedGenerator
+
+        if inspect.isgeneratorfunction(func):
+            scope_factory = self.clone
+
+            @functools.wraps(func)
+            def gen_wrapped(*args, **kwargs):
+                return _ScopedGenerator(func(*args, **kwargs), scope_factory)
+
+            return gen_wrapped
+
+        @functools.wraps(func)
+        def wrapped(*args, **kwargs):
+            with self.clone():
+                return func(*args, **kwargs)
+
+        return wrapped
+
+    def clone(self):
+        return _SetGradEnabled(self.mode)
+
+    def __repr__(self):
+        return f"set_grad_enabled(mode={self.mode})"
 
 
 def set_grad_enabled(mode):
-    owner = _misc_context().jittor_module
-    return owner.enable_grad() if mode else owner.no_grad()
+    return _SetGradEnabled(mode)
 
 
 def get_autocast_gpu_dtype(*args, **kwargs):
@@ -1171,15 +1382,6 @@ _STORAGE_TYPES = (
     ByteStorage,
     BoolStorage,
 )
-def _torch_device_misc(spelling):
-    """A device object, taken from the install context, not the module registry.
-
-    `installers/` must not reach into the interpreter's module table -- that is
-    the boundary `test_torch_compat_structure` defends, and spelling the lookup
-    through an alias to slip past its substring check would be gaming it rather
-    than honouring it.
-    """
-    return _misc_context().jittor_module.device(spelling)
 
 
 def fork_rng(devices=None, enabled=True, _caller="fork_rng",
@@ -1312,7 +1514,7 @@ _MISC_BINDINGS = {
     "set_printoptions": set_printoptions,
 }
 _MISC_DETAILS = {
-    "PyTorchFileReader": "raises NotImplementedError; use torch.load instead",
+    "PyTorchFileReader": "ZIP-backed archive reader supporting get_record, has_record, get_all_records, and get_storage_from_record",
     "is_autocast_enabled": "per-device-type autocast flag; the no-argument form answers for cuda as torch's does",
     "set_autocast_enabled": "moves the same per-device autocast state torch.autocast moves; one amp register serves every device type",
     "get_autocast_dtype": "the configured per-device fast dtype, answered whether or not a region is open",
@@ -1348,7 +1550,7 @@ _MISC_DETAILS = {
 for _name, _implementation in _MISC_BINDINGS.items():
     _level = (
         Fidelity.UNIMPLEMENTED
-        if _name in ("PyTorchFileReader", "use_deterministic_algorithms")
+        if _name == "use_deterministic_algorithms"
         else Fidelity.APPROXIMATE
     )
     register_fidelity(
@@ -1394,6 +1596,18 @@ register_fidelity(
 del _name, _implementation, _level, _storage
 
 
+class _PrintOptions:
+    precision = 4
+    threshold = 1000
+    edgeitems = 3
+    linewidth = 80
+    sci_mode = None
+
+
+def _default_tensor_str(tensor, indent=0):
+    return str(tensor)
+
+
 def install_misc(ctx):
     """Bind stable misc objects and initialize their per-installation state."""
     modules = ctx.registry.module_map
@@ -1412,7 +1626,7 @@ def install_misc(ctx):
     if not isinstance(random, _RandomModule):
         random = modules["torch.random"] = _RandomModule("torch.random")
     for name in ("manual_seed", "initial_seed", "get_rng_state",
-                 "set_rng_state", "fork_rng"):
+                 "set_rng_state", "fork_rng", "default_generator"):
         setattr(random, name, _MISC_BINDINGS[name])
     random.seed = _torch_seed
     owner.random = random
@@ -1432,12 +1646,6 @@ def install_misc(ctx):
     tensor_str = modules.get("torch._tensor_str")
     if tensor_str is None:
         tensor_str = modules["torch._tensor_str"] = _types_misc.ModuleType("torch._tensor_str")
-        class _PrintOptions:
-            precision = 4
-            threshold = 1000
-            edgeitems = 3
-            linewidth = 80
-            sci_mode = None
         tensor_str.PRINT_OPTS = _PrintOptions()
-        tensor_str._tensor_str = lambda tensor, indent=0: str(tensor)
+        tensor_str._tensor_str = _default_tensor_str
     owner._tensor_str = tensor_str

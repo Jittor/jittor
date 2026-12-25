@@ -6,7 +6,6 @@ namespace jittor
 {
     class TransposeOpRunner : public BaseOpRunner
     {
-
     protected:
         void executeOp(AclOpRegistry::const_iterator &it) override;
 

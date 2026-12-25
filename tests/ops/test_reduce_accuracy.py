@@ -133,6 +133,38 @@ class _ReductionErrorDoesNotGrow:
             "pairwise summation on the same input."
             % (n, got, reference))
 
+    def test_mean_of_ones_is_exact(self):
+        # Regression for #342: multiplying each element by float32(1/N) before
+        # summing accumulated rounding error (0.99999946 instead of 1.0).
+        with jt.flag_scope(use_cuda=self.device_flag):
+            arr = jt.ones((1, 3, 20, 20), dtype="float32")
+            self.assertEqual(float(arr.mean().item()), 1.0)
+            self.assertEqual(float(arr.mean(dims=[0, 1]).mean(dims=[0, 1]).item()), 1.0)
+            # Scalar, empty, integer, and gradient edge cases
+            self.assertEqual(float(jt.array(3.5, dtype="float32").mean().item()), 3.5)
+            self.assertTrue(np.isnan(float(jt.zeros((0, 3), dtype="float32").mean(dims=[0]).numpy()[0])))
+            self.assertEqual(list(jt.zeros((0, 3), dtype="float32").mean(dims=[1]).shape), [0])
+            self.assertEqual(float(jt.array([1, 2, 3, 4], dtype="int32").mean().item()), 2.5)
+            x = jt.ones((4, 5), dtype="float32")
+            x.start_grad()
+            np.testing.assert_allclose(jt.grad(x.mean(), x).numpy(), np.full((4, 5), 1.0 / 20.0), rtol=1e-6)
+
+
+class TestMeanMatchesSumOverNumelFp64Cpu(unittest.TestCase):
+    """Regression for #18141: FP64 CPU mean must match sum / numel bit-for-bit."""
+
+    def test_fp64_mean_equals_sum_div_numel_across_seeds(self):
+        with jt.flag_scope(use_cuda=0):
+            mismatches = 0
+            for seed in range(20):
+                values = np.random.RandomState(seed).randn(10000)
+                x = jt.array(values, dtype="float64")
+                mean = x.mean().item()
+                sum_div = (x.sum() / x.numel()).item()
+                if mean != sum_div:
+                    mismatches += 1
+            self.assertEqual(mismatches, 0)
+
 
 class TestReductionErrorDoesNotGrowCpu(_ReductionErrorDoesNotGrow,
                                        unittest.TestCase):

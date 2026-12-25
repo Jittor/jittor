@@ -91,7 +91,8 @@ ArgReduceOp::ArgReduceOp(Var* x, NanoString op, int dim, bool keepdims)
     y = create_output(nullptr, ns_int32);
     y_key = create_output(nullptr, x->dtype());
     #ifdef IS_ACL
-    if (x->dtype() == ns_float32 || x->dtype() == ns_float16 || x->dtype() == ns_int64)
+    if (x->dtype() == ns_float32 || x->dtype() == ns_float16
+            || x->dtype() == ns_bfloat16 || x->dtype() == ns_int64)
         set_flag(OpFlags::_cuda);
     #endif
     set_flag(OpFlags::_manual_set_vnbb);
@@ -145,10 +146,10 @@ VarPtr ArgReduceOp::grad(Var* out, Var* dout, Var* v, int v_index) {
 }
 
 void ArgReduceOp::infer_shape() {
-    USER_CHECKop(dim,>=,0) << "Invalid dim for arg_reduce op '" >> op.to_cstring()
+    USER_INDEX_CHECKop(dim,>=,0) << "Invalid dim for arg_reduce op '" >> op.to_cstring()
         >> "': dim out of range, expected dim in [" >> -(int)x->shape.size()
         >> ", " >> (int)x->shape.size()-1 >> "] for input with shape" << x->shape >> ".";
-    USER_CHECKop(dim,<,(int)x->shape.size()) << "Invalid dim for arg_reduce op '" >> op.to_cstring()
+    USER_INDEX_CHECKop(dim,<,(int)x->shape.size()) << "Invalid dim for arg_reduce op '" >> op.to_cstring()
         >> "': dim out of range, expected dim in [" >> -(int)x->shape.size()
         >> ", " >> (int)x->shape.size()-1 >> "] for input with shape" << x->shape >> ".";
     NanoVector shape;

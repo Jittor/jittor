@@ -23,8 +23,8 @@ class TestScalarReductionDim(unittest.TestCase):
         self.assertEqual(tuple(value.sum(dim=0).shape), ())
         self.assertEqual(float(value.sum(dim=0)), 3.5)
         self.assertEqual(float(value.sum(dim=-1)), 3.5)
-        self.assertEqual(tuple(value.sum(dim=(0,), keepdim=True).shape), (1,))
-        self.assertEqual(float(value.sum(dim=(0,), keepdim=True)[0]), 3.5)
+        self.assertEqual(tuple(value.sum(dim=(0,), keepdim=True).shape), ())
+        self.assertEqual(float(value.sum(dim=(0,), keepdim=True)), 3.5)
 
     def test_scalar_sum_still_rejects_an_out_of_range_dim(self):
         with self.assertRaises(IndexError):

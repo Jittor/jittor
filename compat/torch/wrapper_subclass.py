@@ -6,6 +6,7 @@ and ``nn.Parameter`` fast paths untouched.
 """
 from copy import deepcopy as _deepcopy
 import operator as _operator
+import threading
 
 import jittor as jt
 
@@ -125,50 +126,123 @@ def _order_types_by_mro(types_list):
     return tuple(ordered)
 
 
-def dispatch_torch_function(torch_fn, args, kwargs=None):
+_TF_CHECKED_FN = threading.local()
+
+
+def dispatch_torch_function(torch_fn, args, kwargs=None, *,
+                            relevant_objects=None, _prechecked=None):
     """Run Layer-1 ``__torch_function__`` dispatch if any arg overrides it."""
     from .installers.cuda.api import _torch_function_override
 
     kwargs = {} if kwargs is None else kwargs
     handlers = {}
-    all_types = []
-    for obj in _iter_relevant_objects(args, kwargs):
+    checked = set()
+    source = (
+        _iter_relevant_objects(args, kwargs)
+        if relevant_objects is None
+        else relevant_objects
+    )
+    for obj in source:
         tp = type(obj)
-        is_var = isinstance(obj, jt.Var)
-        if is_var:
-            all_types.append(tp)
-        if tp is jt.Var:
+        if tp is jt.Var or tp in checked:
             continue
-        override = _torch_function_override(tp)
+        checked.add(tp)
+        if _prechecked is not None and tp in _prechecked:
+            override = _prechecked[tp]
+        else:
+            override = _torch_function_override(tp)
         if override is not None:
-            if not is_var:
-                all_types.append(tp)
-            if tp not in handlers:
-                handlers[tp] = override
+            handlers[tp] = override
     if not handlers:
         return False, _NOT_DISPATCHED
-    ordered_types = _order_types_by_mro(all_types)
+    # Match PyTorch 2.11: `types` contains only participating override types.
+    ordered_types = _order_types_by_mro(handlers.keys())
     for tp in ordered_types:
-        override = handlers.get(tp)
-        if override is None:
-            continue
+        override = handlers[tp]
         res = override(torch_fn, ordered_types, args, kwargs)
         if res is not NotImplemented:
             return True, res
-    return False, _NOT_DISPATCHED
+    raise TypeError(
+        "no implementation found for '{}' on types that implement __torch_function__: {}".format(
+            torch_fn, list(ordered_types)
+        )
+    )
+
+
+def _bind_linear_args(args, kwargs):
+    def linear(input, weight, bias=None):
+        return input, weight, bias
+
+    return linear(*args, **kwargs)
+
+
+def dispatch_linear_fallback(public_fn, fallback, args, kwargs):
+    """Validate F.linear signature/operands and run Layer-1 ``__torch_function__`` once."""
+    from .fx.proxy import _find_proxy
+    from .installers.cuda.api import _torch_function_override
+
+    bound_input, bound_weight, bound_bias = _bind_linear_args(args, kwargs)
+    formal_args = (bound_input, bound_weight, bound_bias)
+    proxy = _find_proxy(formal_args)
+    if proxy is not None:
+        # The Python fallback is FX-wrapped and would record its private
+        # _linear implementation. Graph consumers match the public operator.
+        return proxy.tracer.create_proxy("call_function", public_fn, args, kwargs)
+
+    # Validate operand types before invoking any __torch_function__ hook,
+    # matching PyTorch 2.11's PythonArgParser contract.
+    prechecked = {}
+    for name, val, allow_none in (
+        ("input", bound_input, False),
+        ("weight", bound_weight, False),
+        ("bias", bound_bias, True),
+    ):
+        if (allow_none and val is None) or isinstance(val, jt.Var):
+            continue
+        tp = type(val)
+        if tp not in prechecked:
+            prechecked[tp] = _torch_function_override(tp)
+        if prechecked[tp] is None:
+            raise TypeError(
+                "linear(): argument '%s' must be Tensor, not %s"
+                % (name, tp.__name__)
+            )
+
+    handled, res = dispatch_torch_function(
+        public_fn,
+        args,
+        kwargs,
+        relevant_objects=formal_args,
+        _prechecked=prechecked,
+    )
+    if handled:
+        return res
+    prev = getattr(_TF_CHECKED_FN, "fn", None)
+    _TF_CHECKED_FN.fn = public_fn
+    try:
+        return fallback(*args, **kwargs)
+    finally:
+        _TF_CHECKED_FN.fn = prev
 
 
 def dispatch_torch_dispatch(aten_op, args, kwargs=None):
     """Run Layer-2 ``__torch_dispatch__`` if any tensor arg defines it."""
+    from .installers.cuda.api import _is_torch_dispatch_disabled
+    if _is_torch_dispatch_disabled():
+        return False, _NOT_DISPATCHED
     kwargs = {} if kwargs is None else kwargs
     handlers = {}
     all_types = []
+    checked = set()
     for obj in _iter_relevant_objects(args, kwargs):
         if isinstance(obj, jt.Var):
             tp = type(obj)
+            if tp in checked:
+                continue
+            checked.add(tp)
             all_types.append(tp)
             dispatch_fn = getattr(tp, "__torch_dispatch__", None)
-            if dispatch_fn is not None and tp not in handlers:
+            if dispatch_fn is not None:
                 handlers[tp] = dispatch_fn
     if not handlers:
         return False, _NOT_DISPATCHED
@@ -190,9 +264,12 @@ def dispatch_subclass_op(torch_fn, aten_op, args, kwargs=None):
     """Run PyTorch's two-layer dispatch: ``__torch_function__`` then ``__torch_dispatch__``."""
     kwargs = {} if kwargs is None else kwargs
     if torch_fn is not None:
-        handled, result = dispatch_torch_function(torch_fn, args, kwargs)
-        if handled:
-            return True, result
+        if getattr(_TF_CHECKED_FN, "fn", None) is torch_fn:
+            _TF_CHECKED_FN.fn = None
+        else:
+            handled, result = dispatch_torch_function(torch_fn, args, kwargs)
+            if handled:
+                return True, result
     if aten_op is not None:
         handled, result = dispatch_torch_dispatch(aten_op, args, kwargs)
         if handled:
@@ -231,9 +308,15 @@ def _w_is_contiguous(self, memory_format=None):
     meta = _wrapper_meta(self)
     return meta.strides == _compute_contiguous_strides(meta.shape)
 def _w_requires_grad_get(self): return _wrapper_meta(self).requires_grad
-def _w_requires_grad_set(self, value): _wrapper_meta(self).requires_grad = bool(value)
+def _w_requires_grad_set(self, value):
+    flag = bool(value)
+    _wrapper_meta(self).requires_grad = flag
+    if flag:
+        jt.Var.start_grad(self)
+    else:
+        jt.Var.stop_grad(self)
 def _w_requires_grad_(self, requires_grad=True):
-    _wrapper_meta(self).requires_grad = bool(requires_grad)
+    _w_requires_grad_set(self, requires_grad)
     return self
 
 

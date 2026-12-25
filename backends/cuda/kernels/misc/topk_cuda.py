@@ -160,25 +160,27 @@ __global__ static void select_tile(@ARGS_DEF) {
     @PRECALC
     using Sort = cub::BlockRadixSort<unsigned, 128, 8, int>;
     __shared__ typename Sort::TempStorage storage;
-    int row = blockIdx.y;
     int tile = blockIdx.x;
-    unsigned keys[8];
-    int ids[8];
-    #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        int64_t col = int64_t(tile) * 1024 + threadIdx.x * 8 + j;
-        int id = col < COLUMNS ? FETCH_ID : -1;
-        ids[j] = id;
-        keys[j] = id < 0 ? 0 : order_key(@in0(row, id));
-    }
-    Sort(storage).SortDescending(keys, ids, FIRST_RADIX_BIT, 32);
-    #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        int rank = threadIdx.x * 8 + j;
-        if (rank < SMALL_K) @out0(row, tile*SMALL_K + rank) = ids[j];
+    for (int64_t row = blockIdx.y; row < out0_shape0; row += gridDim.y) {
+        unsigned keys[8];
+        int ids[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            int64_t col = int64_t(tile) * 1024 + threadIdx.x * 8 + j;
+            int id = col < COLUMNS ? FETCH_ID : -1;
+            ids[j] = id;
+            keys[j] = id < 0 ? 0 : order_key(@in0(row, id));
+        }
+        Sort(storage).SortDescending(keys, ids, FIRST_RADIX_BIT, 32);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            int rank = threadIdx.x * 8 + j;
+            if (rank < SMALL_K) @out0(row, tile*SMALL_K + rank) = ids[j];
+        }
+        __syncthreads();
     }
 }
-select_tile<<<dim3(out0_shape1 / SMALL_K, out0_shape0), 128>>>(@ARGS);
+select_tile<<<dim3((unsigned)(out0_shape1 / SMALL_K), (unsigned)(out0_shape0 < 65535 ? out0_shape0 : 65535)), 128>>>(@ARGS);
 """
 
 _TILE_GEN = """
@@ -187,24 +189,30 @@ __global__ static void select_tile_gen(@ARGS_DEF) {
     using Sort = cub::BlockRadixSort<unsigned, 128, 8, int>;
     __shared__ typename Sort::TempStorage storage;
     int row = blockIdx.x;
-    int tile = blockIdx.y;
-    unsigned keys[8];
-    int ids[8];
-    #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        int64_t col = int64_t(tile) * 1024 + threadIdx.x * 8 + j;
-        int id = col < COLUMNS ? FETCH_ID : -1;
-        ids[j] = id;
-        keys[j] = id < 0 ? PAD_KEY : ORDER_KEY((float)(@in0(row, id)));
-    }
-    Sort(storage).SORT_METHOD(keys, ids, FIRST_RADIX_BIT, 32);
-    #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        int rank = threadIdx.x * 8 + j;
-        if (rank < SMALL_K) @out0(row, tile * SMALL_K + rank) = ids[j];
+    int64_t num_tiles = out0_shape1 / SMALL_K;
+    for (int64_t tile = blockIdx.y; tile < num_tiles; tile += gridDim.y) {
+        unsigned keys[8];
+        int ids[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            int64_t col = tile * 1024 + threadIdx.x * 8 + j;
+            int id = col < COLUMNS ? FETCH_ID : -1;
+            ids[j] = id;
+            keys[j] = id < 0 ? PAD_KEY : ORDER_KEY((float)(@in0(row, id)));
+        }
+        Sort(storage).SORT_METHOD(keys, ids, FIRST_RADIX_BIT, 32);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            int rank = threadIdx.x * 8 + j;
+            if (rank < SMALL_K) @out0(row, tile * SMALL_K + rank) = ids[j];
+        }
+        __syncthreads();
     }
 }
-select_tile_gen<<<dim3(out0_shape0, out0_shape1 / SMALL_K), 128>>>(@ARGS);
+{
+    int64_t _ntiles = out0_shape1 / SMALL_K;
+    select_tile_gen<<<dim3((unsigned)out0_shape0, (unsigned)(_ntiles < 65535 ? _ntiles : 65535)), 128>>>(@ARGS);
+}
 """
 
 _ONE_PASS = """
@@ -383,6 +391,85 @@ if (_blocks > 0) scatter_topk_bwd<<<_blocks, 256>>>(@ARGS);
 """
 
 
+@lru_cache(maxsize=256)
+def _small_row_topk_src(cols, k, largest):
+    order_fn = "order_key_desc" if largest else "order_key_asc"
+    cmp_op = ">" if largest else "<"
+    return (
+        _SMALL_ROW_FWD
+        .replace("COLUMNS", str(cols))
+        .replace("SMALL_K", str(k))
+        .replace("ORDER_KEY", order_fn)
+        .replace("CMP_OP", cmp_op)
+    )
+
+
+@lru_cache(maxsize=256)
+def _warp_select_topk_src(cols, k, largest):
+    order_fn = "order_key_desc" if largest else "order_key_asc"
+    return (
+        _WARP_SELECT_FWD
+        .replace("IS_LARGEST", "true" if largest else "false")
+        .replace("COLUMNS", str(cols))
+        .replace("SMALL_K", str(k))
+        .replace("ORDER_KEY", order_fn)
+    )
+
+
+@lru_cache(maxsize=256)
+def _tile_topk_src(cur_cols, has_ids, k, first_radix_bit):
+    fetch = "@in1(row,col)" if has_ids else "int(col)"
+    return (
+        _TILE.replace("COLUMNS", str(cur_cols))
+        .replace("FETCH_ID", fetch)
+        .replace("SMALL_K", str(k))
+        .replace("FIRST_RADIX_BIT", str(first_radix_bit))
+    )
+
+
+@lru_cache(maxsize=64)
+def _order_topk_src(k):
+    return _ORDER.replace("K", str(k))
+
+
+@lru_cache(maxsize=256)
+def _tile_gen_topk_src(cur_cols, has_ids, k, first_radix_bit, largest):
+    fetch = "@in1(row, col)" if has_ids else "int(col)"
+    sort_method = "SortDescending" if largest else "Sort"
+    order_fn = "order_key_desc" if largest else "order_key_asc"
+    pad_key = "0u" if largest else "0xffff0000u"
+    return (
+        _TILE_GEN
+        .replace("COLUMNS", str(cur_cols))
+        .replace("FETCH_ID", fetch)
+        .replace("SMALL_K", str(k))
+        .replace("FIRST_RADIX_BIT", str(first_radix_bit))
+        .replace("SORT_METHOD", sort_method)
+        .replace("ORDER_KEY", order_fn)
+        .replace("PAD_KEY", pad_key)
+    )
+
+
+@lru_cache(maxsize=256)
+def _one_pass_topk_src(b_threads, b_items, cur_cols, has_ids, k, first_radix_bit, largest):
+    fetch = "@in1(row, col)" if has_ids else "int(col)"
+    sort_method = "SortDescending" if largest else "Sort"
+    order_fn = "order_key_desc" if largest else "order_key_asc"
+    pad_key = "0u" if largest else "0xffff0000u"
+    return (
+        _ONE_PASS
+        .replace("BLOCK_THREADS", str(b_threads))
+        .replace("BLOCK_ITEMS", str(b_items))
+        .replace("COLUMNS", str(cur_cols))
+        .replace("FETCH_ID", fetch)
+        .replace("SMALL_K", str(k))
+        .replace("FIRST_RADIX_BIT", str(first_radix_bit))
+        .replace("SORT_METHOD", sort_method)
+        .replace("ORDER_KEY", order_fn)
+        .replace("PAD_KEY", pad_key)
+    )
+
+
 def _wide_topk_forward_cuda(x, k, largest=True, sorted=True):
     """Run CUDA top-k forward returning (values, indices) without autograd wrapping."""
     import jittor as jt
@@ -397,15 +484,7 @@ def _wide_topk_forward_cuda(x, k, largest=True, sorted=True):
     # Register-resident 1-thread-per-row path for small rows (e.g. MoE routers).
     if cols <= 64 and k <= 16:
         x2d = x.contiguous().reshape(rows, cols) if (ndim != 2 or not x._storage_is_contiguous()) else x
-        order_fn = "order_key_desc" if largest else "order_key_asc"
-        cmp_op = ">" if largest else "<"
-        source = (
-            _SMALL_ROW_FWD
-            .replace("COLUMNS", str(cols))
-            .replace("SMALL_K", str(k))
-            .replace("ORDER_KEY", order_fn)
-            .replace("CMP_OP", cmp_op)
-        )
+        source = _small_row_topk_src(cols, k, bool(largest))
         vals, out_ids = jt.code(
             [(rows, k), (rows, k)], [x.dtype, jt.int64], [x2d],
             cuda_header=_HEADER, cuda_src=source,
@@ -423,10 +502,7 @@ def _wide_topk_forward_cuda(x, k, largest=True, sorted=True):
         while True:
             tiles = (cur_cols + 1023) // 1024
             inputs = [x] if ids is None else [x, ids]
-            fetch = 'int(col)' if ids is None else '@in1(row,col)'
-            source = (_TILE.replace('COLUMNS', str(cur_cols)).replace('FETCH_ID', fetch)
-                           .replace('SMALL_K', str(k))
-                           .replace('FIRST_RADIX_BIT', str(first_radix_bit)))
+            source = _tile_topk_src(cur_cols, ids is not None, k, first_radix_bit)
             ids = jt.code((rows, tiles * k), jt.int32, inputs, cuda_header=_HEADER, cuda_src=source)
             if tiles == 1:
                 break
@@ -435,23 +511,14 @@ def _wide_topk_forward_cuda(x, k, largest=True, sorted=True):
             return tuple(jt.code([(rows, k)] * 2, [x.dtype, jt.int64], [x, ids],
                                  cuda_src=_GATHER_STABLE))
         return tuple(jt.code([(rows, k)] * 2, [x.dtype, jt.int64], [x, ids],
-                             cuda_header=_HEADER, cuda_src=_ORDER.replace('K', str(k))))
+                             cuda_header=_HEADER, cuda_src=_order_topk_src(k)))
 
     x2d = x.contiguous().reshape(rows, cols) if (ndim != 2 or not x._storage_is_contiguous()) else x
-    sort_method = "SortDescending" if largest else "Sort"
-    order_fn = "order_key_desc" if largest else "order_key_asc"
-    pad_key = "0u" if largest else "0xffff0000u"
 
     # Coalesced warp-per-row threshold-filtered bitonic selection for medium rows.
     # Avoids full 32-bit CUB BlockRadixSort across all elements when k <= 32.
     if 64 < cols <= 4096 and k <= 32 and rows >= 32:
-        source = (
-            _WARP_SELECT_FWD
-            .replace("IS_LARGEST", "true" if largest else "false")
-            .replace("COLUMNS", str(cols))
-            .replace("SMALL_K", str(k))
-            .replace("ORDER_KEY", order_fn)
-        )
+        source = _warp_select_topk_src(cols, k, bool(largest))
         vals, out_ids = jt.code(
             [(rows, k), (rows, k)], [x.dtype, jt.int64], [x2d],
             cuda_header=_HEADER, cuda_src=source,
@@ -467,17 +534,7 @@ def _wide_topk_forward_cuda(x, k, largest=True, sorted=True):
     while cur_cols > 1024:
         tiles = (cur_cols + 1023) // 1024
         inputs = [x2d] if ids is None else [x2d, ids]
-        fetch = "int(col)" if ids is None else "@in1(row, col)"
-        source = (
-            _TILE_GEN
-            .replace("COLUMNS", str(cur_cols))
-            .replace("FETCH_ID", fetch)
-            .replace("SMALL_K", str(k))
-            .replace("FIRST_RADIX_BIT", str(first_radix_bit))
-            .replace("SORT_METHOD", sort_method)
-            .replace("ORDER_KEY", order_fn)
-            .replace("PAD_KEY", pad_key)
-        )
+        source = _tile_gen_topk_src(cur_cols, ids is not None, k, first_radix_bit, bool(largest))
         ids = jt.code((rows, tiles * k), jt.int32, inputs, cuda_header=_HEADER, cuda_src=source)
         cur_cols = tiles * k
 
@@ -489,19 +546,7 @@ def _wide_topk_forward_cuda(x, k, largest=True, sorted=True):
         b_threads, b_items = 128, 8
 
     inputs = [x2d] if ids is None else [x2d, ids]
-    fetch = "int(col)" if ids is None else "@in1(row, col)"
-    source = (
-        _ONE_PASS
-        .replace("BLOCK_THREADS", str(b_threads))
-        .replace("BLOCK_ITEMS", str(b_items))
-        .replace("COLUMNS", str(cur_cols))
-        .replace("FETCH_ID", fetch)
-        .replace("SMALL_K", str(k))
-        .replace("FIRST_RADIX_BIT", str(first_radix_bit))
-        .replace("SORT_METHOD", sort_method)
-        .replace("ORDER_KEY", order_fn)
-        .replace("PAD_KEY", pad_key)
-    )
+    source = _one_pass_topk_src(b_threads, b_items, cur_cols, ids is not None, k, first_radix_bit, bool(largest))
     vals, out_ids = jt.code(
         [(rows, k), (rows, k)], [x.dtype, jt.int64], inputs,
         cuda_header=_HEADER, cuda_src=source,

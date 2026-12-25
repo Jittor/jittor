@@ -48,6 +48,15 @@ struct Op : Node {
     // The Python stack that built this op, while the memory history records
     // stacks (runtime/profiler/memory_history.h); 0 otherwise.
     uint32 memory_stack = 0;
+    // Non-retained backward differentiated this op and read at least one of its
+    // forward input/output Vars (consumed saved backward state). Fits in the
+    // natural alignment padding before `rematerialization_owner`.
+    bool saved_state_released = false;
+    // Set when Op::init() ran with at least one unresolved dynamic input;
+    // stays true until resolve_dynamic_inputs re-runs infer_shape() with
+    // concrete inputs (even when the op's own output shape is concrete, e.g.
+    // scalar max/min empty-reduction validation). Fits in alignment padding.
+    bool pending_dynamic_inputs = false;
     // Functional construction provenance; temporary fused wrappers never
     // replace the ownership of their original member producers.
     uint64 rematerialization_owner = 0;
@@ -57,11 +66,26 @@ struct Op : Node {
     static constexpr bool mutates_storage_inputs = false;
     static constexpr bool accepts_cpu_scalar_operands = false;
     virtual bool is_storage_view() const { return false; }
+    // Positive opt-in for eager storage-view materialization at the tail of
+    // Op::init(). Must only return true when the op performs no kernel or copy,
+    // has already established view->share_with(source, offset) in infer_shape(),
+    // and requires no deferred gopt or execution-time side effect.
+    virtual bool supports_eager_storage_view() const { return false; }
+    virtual bool needs_shape_reinfer() const { return pending_dynamic_inputs; }
+    // True when this op may materialize or inherit non-contiguous storage
+    // strides once dynamic shape re-inference completes. Dense-output ops
+    // (BinaryOp, UnaryOp, ReduceOp, WhereOp, ContiguousOp, etc.) stay false
+    // even while shapes are dynamic so they do not spawn redundant copies.
+    virtual bool has_unresolved_storage_layout() const { return false; }
+    // True if constructing this op's backward VJP requires concrete shapes
+    // (e.g. dynamic broadcast reduction axes, setitem value-gradient reduction,
+    // reshape target shape) while dynamic inputs/inference are still pending.
+    virtual bool needs_concrete_shapes_for_grad() const { return false; }
     static constexpr uint32 backend_mask = OpBackendAny;
     // The outputs until the op maker takes them over. Inline: almost every op
     // has exactly one, and a heap vector here was an allocation per operator.
     SmallVector<VarPtr, 1> outputs_holder;
-    vector<SavedStorageVersion> saved_storage_versions;
+    SmallVector<SavedStorageVersion, 4> saved_storage_versions;
     // Atomic: the parallel compiler constructs and destroys ops on its
     // worker threads, and these are read from the main thread.
     static std::atomic<int64> number_of_lived_ops;
@@ -91,6 +115,8 @@ struct Op : Node {
         { return flags.get_bit((int)f, nbits); }
     inline uint type() const { CHECK_EXIST; return flag(OpFlags::_op_type, OpFlags::_op_type_nbits); }
     inline void set_type(OpType t) { CHECK_EXIST; set_flag(OpFlags::_op_type, t, OpFlags::_op_type_nbits); }
+    bool is_meta() const;
+    virtual bool allows_real_inputs_in_meta() const { return false; }
     OpId type_id() const;
     void bind_definition(bool required = true) const;
     const OpDef& definition() const;
@@ -109,7 +135,8 @@ struct Op : Node {
     // `prepare_fragment` with `execution_backend()` already in hand.
     void prepare_fragment_on(JK& key, BackendId backend);
     void optimize_generated_source(string& source);
-    void prepare_codegen_key(JK& key);
+    bool uses_int64_index();
+    void prepare_codegen_key(JK& key, bool fused_member=false);
     void prepare_execution(JK& key);
     void execute_prepared(JK& key);
     // The two above for a caller that has `execution_backend()` in hand: the
@@ -117,7 +144,14 @@ struct Op : Node {
     void prepare_execution_on(JK& key, BackendId backend);
     void execute_prepared_on(JK& key, BackendId backend);
     void run_registered();
-    inline bool is_op(OpId id) const { return type_id() == id; }
+    // Graph inspection also visits unregistered diagnostic nodes. Zero is
+    // reserved for an unresolved definition and never matches an operator.
+    // Execution still requires type_id() or definition() to resolve strictly.
+    inline OpId type_id_if_registered() const {
+        if (!registered_definition) bind_definition(false);
+        return registered_op_id;
+    }
+    inline bool is_op(OpId id) const { return id && type_id_if_registered() == id; }
     
     Var* create_output(NanoVector shape, NanoString dtype);
     void init();
@@ -141,6 +175,7 @@ struct Op : Node {
     virtual void jit_prepare(JK& jk);
     virtual void do_jit_prepare(JK& jk);
     virtual const char* name() const = 0;
+    virtual bool is_plain_batched_matmul() const { return false; }
     virtual void statistics(uint64_t& in, uint64_t& out, uint64_t& compute);
     virtual void do_prepare(JK& jk);
     virtual void do_run_after_prepare(JK& jk);
@@ -152,7 +187,7 @@ struct Op : Node {
 
     string name_ex() const;
     string get_jit_key(JK& jk);
-    vector<pair<string,string>> get_jit_define();
+    vector<pair<string,string>> get_jit_define(bool fused_member=false);
     string get_hash_name();
 };
 

@@ -3,7 +3,10 @@
 import jittor as jt
 from jittor._core.dtypes import dtype_name as _dtype_name
 from jittor._core.var import device_scope_like
-from jittor._runtime.dispatch import register_kernel
+from jittor._runtime.dispatch import backend_op, register_kernel
+
+_BACKEND_GRID_SAMPLE = backend_op("grid_sample")
+_BACKEND_AFFINE_GRID = backend_op("affine_grid")
 
 
 _GRID_SAMPLE_CUDA_HEADER = r"""
@@ -61,8 +64,8 @@ __device__ __forceinline__ AccT _jt_gs_unnormalize_with_grad(
 template <typename AccT>
 __device__ __forceinline__ AccT _jt_gs_clip(AccT x, int64_t size, AccT& grad_mult) {
     AccT hi = (AccT)(size - 1);
-    if (x < (AccT)0) { grad_mult = (AccT)0; return (AccT)0; }
-    if (x > hi) { grad_mult = (AccT)0; return hi; }
+    if (x <= (AccT)0) { grad_mult = (AccT)0; return (AccT)0; }
+    if (x >= hi) { grad_mult = (AccT)0; return hi; }
     grad_mult = (AccT)1;
     return x;
 }
@@ -809,6 +812,35 @@ def _grid_sample_2d_bwd_code(x, grid, dout, mode_id, pad_id, align_corners):
     dname = _dtype_name(x.dtype)
     acc_t = "double" if dname == "float64" else "float"
     acc_dtype = "float64" if dname == "float64" else "float32"
+    if acc_t == "float":
+        dispatch_src = f"""
+            if (mode_i == 0 && HW > 0 && HW <= 4096 && oHW >= HW * 2 && oHW >= 1024) {{
+                const int64_t raw_gx = (oHW + threads - 1) / threads;
+                const int64_t gx = raw_gx > 64 ? 64 : raw_gx;
+                const dim3 smem_blocks((unsigned)gx, (unsigned)(N > 65535 ? 65535 : N));
+                _jt_grid_sample_2d_bwd_smem_k<in0_type><<<smem_blocks, threads, (size_t)HW * sizeof(float)>>>(
+                    in0_p, in1_p, in2_p, out0_p, out1_p, N, C, H, W, oH, oW, pad_i, align_i
+                );
+            }} else {{
+                const int64_t raw_gx = (oHW + threads - 1) / threads;
+                const dim3 b_blocks(
+                    (unsigned)(raw_gx > 65535 ? 65535 : raw_gx),
+                    (unsigned)(N > 65535 ? 65535 : N));
+                _jt_grid_sample_2d_bwd_k<in0_type, {acc_t}><<<b_blocks, threads>>>(
+                    in0_p, in1_p, in2_p, out0_p, out1_p, N, C, H, W, oH, oW,
+                    mode_i, pad_i, align_i
+                );
+            }}"""
+    else:
+        dispatch_src = f"""
+            const int64_t raw_gx = (oHW + threads - 1) / threads;
+            const dim3 b_blocks(
+                (unsigned)(raw_gx > 65535 ? 65535 : raw_gx),
+                (unsigned)(N > 65535 ? 65535 : N));
+            _jt_grid_sample_2d_bwd_k<in0_type, {acc_t}><<<b_blocks, threads>>>(
+                in0_p, in1_p, in2_p, out0_p, out1_p, N, C, H, W, oH, oW,
+                mode_i, pad_i, align_i
+            );"""
     dx_acc, dgrid = jt.code(
         [list(x.shape), list(grid.shape)],
         [acc_dtype, grid.dtype],
@@ -829,23 +861,7 @@ def _grid_sample_2d_bwd_code(x, grid, dout, mode_id, pad_id, align_corners):
             const int mode_i = (int)data["mode"];
             const int pad_i = (int)data["pad"];
             const int align_i = (int)data["align"];
-            {"if (mode_i == 0 && HW > 0 && HW <= 4096 && oHW >= HW * 2 && oHW >= 1024) {" if acc_t == "float" else "if (false) {"}
-                const int64_t raw_gx = (oHW + threads - 1) / threads;
-                const int64_t gx = raw_gx > 64 ? 64 : raw_gx;
-                const dim3 smem_blocks((unsigned)gx, (unsigned)(N > 65535 ? 65535 : N));
-                _jt_grid_sample_2d_bwd_smem_k<in0_type><<<smem_blocks, threads, (size_t)HW * sizeof(float)>>>(
-                    in0_p, in1_p, in2_p, out0_p, out1_p, N, C, H, W, oH, oW, pad_i, align_i
-                );
-            }} else {{
-                const int64_t raw_gx = (oHW + threads - 1) / threads;
-                const dim3 b_blocks(
-                    (unsigned)(raw_gx > 65535 ? 65535 : raw_gx),
-                    (unsigned)(N > 65535 ? 65535 : N));
-                _jt_grid_sample_2d_bwd_k<in0_type, {acc_t}><<<b_blocks, threads>>>(
-                    in0_p, in1_p, in2_p, out0_p, out1_p, N, C, H, W, oH, oW,
-                    mode_i, pad_i, align_i
-                );
-            }}
+            {dispatch_src}
             CHECK(0 == cudaGetLastError());
         }}
         """,
@@ -897,10 +913,14 @@ def _supports_grid_sample_2d(input, grid, mode="bilinear", padding_mode="zeros",
 def _grid_sample_cuda(input, grid, mode="bilinear", padding_mode="zeros", align_corners=False):
     mode_id = _MODE_MAP[mode]
     pad_id = _PAD_MAP[padding_mode]
+    dname = _dtype_name(input.dtype)
     with device_scope_like(input):
-        if (jt.flags.no_grad and _dtype_name(input.dtype) == "float32"
+        if (jt.flags.no_grad and dname == "float32"
                 and _supports_capture_bilinear(input, grid, mode, padding_mode, align_corners)):
             return _grid_sample_capture_bilinear(input, grid, mode, padding_mode, align_corners)
+        res = _BACKEND_GRID_SAMPLE(input, grid, mode_id, pad_id, bool(align_corners))
+        if res is not None:
+            return res
         if jt.flags.no_grad:
             return _grid_sample_2d_fwd_code(
                 input.contiguous(), grid.contiguous(), mode_id, pad_id, bool(align_corners)
@@ -975,6 +995,10 @@ class _AffineGrid4dCuda(jt.Function):
 
 def _affine_grid_4d_cuda(theta, N, C, H, W, align_corners):
     dname = _dtype_name(theta.dtype)
+    if int(theta.shape[0]) == int(N):
+        res = _BACKEND_AFFINE_GRID(theta, int(H), int(W), bool(align_corners))
+        if res is not None:
+            return res
     if dname not in ("float32", "float64"):
         return None
     with device_scope_like(theta):
@@ -997,6 +1021,7 @@ def _supports_capture_bilinear(input, grid, mode, padding_mode, align_corners):
             and type(align_corners) is bool
             and input.ndim == grid.ndim == 4
             and input.shape[0] == grid.shape[0] and grid.shape[-1] == 2
+            and 1 <= int(grid.shape[2]) <= 8
             and all(size > 0 for size in input.shape)
             and all(size > 0 for size in grid.shape)
             and not _output_requires_grad(input, grid))
@@ -1215,10 +1240,11 @@ def _stacked_samples(value, shape):
     levels, points = stacked.shape[-2:]
     if not 2 <= levels <= 4 or not 1 <= points <= 8:
         return None
-    stack_src, _ = _stack_sources(levels, points, None)
+    stack_src, _ = _stack_sources(levels, None)
     same_code = jt.core._pending_cuda_code_is
+    same_data = jt.core._pending_cuda_code_data_eq
     stack = _dense_input(stacked, lambda t: (
-        same_code(t, stack_src, "")
+        (same_code(t, stack_src, "") and same_data(t, "suffix", int(points)))
         or (t._producer_name() == "fast_cat_n"
             and tuple(t.shape) == (batches, channels, queries, levels, points)
             and len(t._inputs()) == levels)

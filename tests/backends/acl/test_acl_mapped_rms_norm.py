@@ -202,7 +202,7 @@ def test_normalization_hook_does_not_hide_valid_input_runtime_errors(monkeypatch
 
 def test_mixed_dtype_native_rejects_but_dispatcher_preserves_legacy_route(monkeypatch):
     x, weight, _, _ = _inputs((2, 16), "float16", "float32")
-    with pytest.raises(RuntimeError, match="float16 input and weight"):
+    with pytest.raises(RuntimeError, match="matching float16/bfloat16/float32 input and weight"):
         jt.core.ops.mapped_rms_norm(x, weight, 1e-6)
     # This checks routing, not mixed-dtype CANN support: the original provider
     # may reject that combination on this SoC. No cast or new claim is made.
@@ -229,7 +229,7 @@ def test_native_entry_rejects_inputs_outside_its_inference_contract(invalid):
         with pytest.raises(RuntimeError, match="weight"):
             jt.core.ops.mapped_rms_norm(x, jt.ones((15,), dtype="float16"), 1e-6)
     elif invalid == "dtype":
-        with pytest.raises(RuntimeError, match="float16 input and weight"):
+        with pytest.raises(RuntimeError, match="matching float16/bfloat16/float32 input and weight"):
             jt.core.ops.mapped_rms_norm(x, weight.float32(), 1e-6)
     elif invalid == "training":
         with jt.enable_grad(), pytest.raises(RuntimeError, match="no_grad"):
@@ -240,19 +240,15 @@ def test_native_entry_rejects_inputs_outside_its_inference_contract(invalid):
                 jt.core.ops.mapped_rms_norm(x, weight, 1e-6)
 
 
-def test_float32_native_rejects_while_original_provider_remains_correct(monkeypatch):
-    x, weight, values, weights = _inputs((2, 3, 1024), "float32", "float32")
-    with pytest.raises(RuntimeError, match="float16 input and weight"):
-        jt.core.ops.mapped_rms_norm(x, weight, 1e-6)
-
-    def unexpected(*args):
-        raise AssertionError("FP32 must retain the original Function path")
-
-    monkeypatch.setattr(jt.core.ops, "mapped_rms_norm", unexpected)
-    output = normalization._rms_norm_cuda_acl(x, weight, 1e-6)
-    assert output is not None
-    np.testing.assert_allclose(output.numpy(), _reference(values, weights, 1e-6)[0],
-                               rtol=2e-5, atol=2e-5)
+def test_float32_and_bfloat16_native_mapped_rms_norm_match_reference():
+    for dt in ("float32", "bfloat16"):
+        x, weight, values, weights = _inputs((2, 3, 1024), dt, dt)
+        output = normalization._rms_norm_cuda_acl(x, weight, 1e-6)
+        assert output is not None
+        got = output.float32().numpy() if dt == "bfloat16" else output.numpy()
+        ref = _reference(values.astype(np.float32), weights.astype(np.float32), 1e-6)[0]
+        tol = 2e-2 if dt == "bfloat16" else 2e-5
+        np.testing.assert_allclose(got, ref, rtol=tol, atol=tol)
 
 
 def _assert_fp32_training(shape, seed, amp_forward=False):

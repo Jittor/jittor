@@ -407,3 +407,156 @@ def test_cub_where_small_masks():
             torch.nonzero(full, as_tuple=False).cpu().numpy(),
             np.argwhere(np.ones((16, 16), dtype=bool)),
         )
+
+
+def test_cuda_fast_copy_respects_control_dependencies():
+    _require_cuda()
+    with torch.no_grad(), jt.flag_scope(auto_flush_ops=0):
+        base = torch.ones((4, 4), dtype=torch.float32, device="cuda")
+        dst = torch.zeros((4, 4), dtype=torch.float32, device="cuda")
+        marker = jt.zeros((1,), dtype="float32")
+        jt.sync_all(True)
+
+        # Pending clone with a control dependency must decline fast copy.
+        dep = jt.code(
+            [marker], [marker],
+            cuda_src="float v = 42.0f; cudaMemcpyAsync(out0_p, &v, 4, cudaMemcpyHostToDevice, 0);",
+        )[0]
+        src_clone = jt.clone(base)
+        src_clone._add_dependency([dep])
+        assert jt.core._cuda_fast_copy(dst, src_clone) is False
+        dst.copy_(src_clone)
+        jt.sync_all(True)
+        assert float(marker.numpy()[0]) == 42.0
+
+        # Pending view (and chained view over it) with a control dependency must decline fast copy.
+        marker2 = jt.zeros((1,), dtype="float32")
+        dst2 = torch.zeros((2, 4), dtype=torch.float32, device="cuda")
+        jt.sync_all(True)
+        dep2 = jt.code(
+            [marker2], [marker2],
+            cuda_src="float v = 99.0f; cudaMemcpyAsync(out0_p, &v, 4, cudaMemcpyHostToDevice, 0);",
+        )[0]
+        v1 = base[:2]
+        v1._add_dependency([dep2])
+        v2 = v1.reshape(2, 4)
+        assert jt.core._cuda_fast_copy(dst2, v1) is False
+        assert jt.core._cuda_fast_copy(dst2, v2) is False
+        dst2.copy_(v2)
+        jt.sync_all(True)
+        assert float(marker2.numpy()[0]) == 99.0
+
+
+def test_cuda_index_add_does_not_misapply_column_scale_as_row_scale():
+    _require_cuda()
+    with torch.no_grad():
+        # Square (E == C) eager in-place index_add_ with column broadcast scale.
+        dst = torch.zeros((2, 2), dtype=torch.float32, device="cuda")
+        indices = torch.tensor([0, 1], dtype=torch.int64, device="cuda")
+        values = torch.ones((2, 2), dtype=torch.float32, device="cuda")
+        scale = torch.tensor([2.0, 3.0], dtype=torch.float32, device="cuda")
+        jt.sync_all(True)
+        src = values * scale.broadcast([2, 2], [0])
+        assert jt.core._cuda_eager_index_add_inplace(dst, 0, indices, src, 1.0) is None
+        dst.index_add_(0, indices, src)
+        _assert_close(dst, [[2.0, 3.0], [2.0, 3.0]], atol=0.0, rtol=0.0)
+
+        # Sibling out-of-place index_add_cuda path (E == C >= 32) with column broadcast scale.
+        dst32 = torch.zeros((32, 32), dtype=torch.float32, device="cuda")
+        idx32 = torch.arange(32, dtype=torch.int64, device="cuda")
+        val32 = torch.ones((32, 32), dtype=torch.float32, device="cuda")
+        sc32 = torch.arange(32, dtype=torch.float32, device="cuda")
+        jt.sync_all(True)
+        out32 = dst32.index_add(0, idx32, val32 * sc32.broadcast([32, 32], [0]))
+        expected = np.broadcast_to(np.arange(32, dtype=np.float32)[None, :], (32, 32))
+        _assert_close(out32, expected, atol=0.0, rtol=0.0)
+
+
+@pytest.mark.parametrize("case", [
+    "eager_gather_rows",
+    "eager_gather_pairs",
+    "eager_index_add",
+    "code_index_add",
+])
+def test_cuda_fast_gather_and_index_add_oob_raises_index_error(case):
+    _require_cuda()
+    from _helpers.child_process import run_child_script
+
+    snippets = {
+        "eager_gather_rows": """
+import torch, jittor as jt
+jt.flags.use_cuda = 1
+with torch.no_grad():
+    x = torch.tensor([[1., 2.], [3., 4.]], dtype=torch.float32, device="cuda")
+    rows = torch.tensor([0, 2], dtype=torch.int64, device="cuda")
+    jt.sync_all(True)
+    g = jt.core._cuda_eager_gather_rows_2d(x, rows, False)
+    try:
+        g.cpu().numpy()
+    except IndexError as e:
+        assert "index 2 is out of bounds for dimension 0 with size 2" in str(e), str(e)
+        print("OOB_PASS", flush=True)
+    else:
+        raise AssertionError("expected IndexError")
+""",
+        "eager_gather_pairs": """
+import torch, jittor as jt
+jt.flags.use_cuda = 1
+with torch.no_grad():
+    x = torch.tensor([[1., 2.], [3., 4.]], dtype=torch.float32, device="cuda")
+    rows = torch.tensor([0, 1], dtype=torch.int64, device="cuda")
+    cols = torch.tensor([0, 3], dtype=torch.int64, device="cuda")
+    jt.sync_all(True)
+    g = jt.core._cuda_eager_gather_pairs_2d(x, rows, cols, False)
+    try:
+        g.cpu().numpy()
+    except IndexError as e:
+        assert "index 3 is out of bounds for dimension 1 with size 2" in str(e), str(e)
+        print("OOB_PASS", flush=True)
+    else:
+        raise AssertionError("expected IndexError")
+""",
+        "eager_index_add": """
+import torch, jittor as jt
+jt.flags.use_cuda = 1
+with torch.no_grad():
+    dst = torch.zeros((2, 2), dtype=torch.float32, device="cuda")
+    indices = torch.tensor([0, 2], dtype=torch.int64, device="cuda")
+    src = torch.ones((2, 2), dtype=torch.float32, device="cuda")
+    jt.sync_all(True)
+    jt.core._cuda_eager_index_add_inplace(dst, 0, indices, src, 1.0)
+    try:
+        dst.cpu().numpy()
+    except IndexError as e:
+        assert "index 2 is out of bounds for dimension 0 with size 2" in str(e), str(e)
+        print("OOB_PASS", flush=True)
+    else:
+        raise AssertionError("expected IndexError")
+""",
+        "code_index_add": """
+import torch, jittor as jt
+jt.flags.use_cuda = 1
+with torch.no_grad():
+    dst = torch.zeros((2, 32), dtype=torch.float32, device="cuda")
+    indices = torch.tensor([0, -3], dtype=torch.int64, device="cuda")
+    src = torch.ones((2, 32), dtype=torch.float32, device="cuda")
+    jt.sync_all(True)
+    out = dst.index_add(0, indices, src)
+    try:
+        out.cpu().numpy()
+    except IndexError as e:
+        assert "index -3 is out of bounds for dimension 0 with size 2" in str(e), str(e)
+        print("OOB_PASS", flush=True)
+    else:
+        raise AssertionError("expected IndexError")
+""",
+    }
+    proc = run_child_script(
+        snippets[case],
+        env={"JITTOR_TORCH_SHIM": "1", "JT_USE_CUDA": "1"},
+        text=True,
+        timeout=120,
+        crash_isolated=True,
+        name=f"cuda_oob_{case}",
+    )
+    assert proc.returncode == 0 and "OOB_PASS" in proc.stdout, proc.stdout + proc.stderr

@@ -1,10 +1,44 @@
 """Neural-network module containers."""
 
 import collections
+import inspect
 import types
 
 import jittor as jt
+import jittor._core.module as _core_module
 from jittor._core.module import _WALK_CHILDREN
+
+
+def _slice_container_cls(cls):
+    """Return the nearest Sequential class in MRO that accepts ``(OrderedDict,)``."""
+    if cls is Sequential or cls.__init__ is Sequential.__init__:
+        return cls
+    for candidate in cls.__mro__:
+        if candidate is Sequential:
+            return Sequential
+        if not issubclass(candidate, Sequential):
+            continue
+        init = candidate.__init__
+        if init is Sequential.__init__:
+            return candidate
+        try:
+            params = list(inspect.signature(init).parameters.values())[1:]
+        except (TypeError, ValueError):
+            continue
+        if (
+            params
+            and params[0].kind is inspect.Parameter.VAR_POSITIONAL
+            and all(
+                p.kind is inspect.Parameter.VAR_KEYWORD
+                or (
+                    p.kind is inspect.Parameter.KEYWORD_ONLY
+                    and p.default is not inspect.Parameter.empty
+                )
+                for p in params[1:]
+            )
+        ):
+            return candidate
+    return Sequential
 
 
 def _layer_children(container):
@@ -47,22 +81,37 @@ class Sequential(jt.Module):
         raise TypeError("indices must be integers or str, not {}".format(type(idx).__name__))
 
     def __getitem__(self, idx):
-        if isinstance(idx, slice) or idx not in self.layers:
-            return list(self.layers.values())[idx]
-        return self.layers[idx]
+        if isinstance(idx, slice):
+            items = collections.OrderedDict(list(self.layers.items())[idx])
+            return _slice_container_cls(type(self))(items)
+        if isinstance(idx, str):
+            if idx in self.layers:
+                return self.layers[idx]
+            raise KeyError(idx)
+        if idx in self.layers:
+            return self.layers[idx]
+        return list(self.layers.values())[idx]
 
     def __setitem__(self, idx, module):
         key = self._resolve_key(idx)
         self.add_module(key, module)
 
     def __delitem__(self, idx):
+        numeric_contiguous = all(
+            k == str(i) for i, k in enumerate(self.layers.keys())
+        )
         if isinstance(idx, slice):
             keys = list(self.layers.keys())[idx]
             for key in keys:
                 del self.layers[key]
-            return
-        key = self._resolve_key(idx)
-        del self.layers[key]
+        else:
+            key = self._resolve_key(idx)
+            del self.layers[key]
+        if numeric_contiguous:
+            self.layers = collections.OrderedDict(
+                (str(i), v) for i, v in enumerate(self.layers.values())
+            )
+            self.__dict__["_modules"] = self.layers
 
     def __iter__(self):
         return self.layers.values().__iter__()
@@ -98,12 +147,16 @@ class Sequential(jt.Module):
         # torch's ModuleList stores None children (e.g. HRNet's _make_fuse_layers
         # appends None for the identity/same-resolution path and checks `is not None`
         # in forward). Accept None as a placeholder instead of asserting.
+        idx = len(self.layers)
+        while str(idx) in self.layers:
+            idx += 1
+        key = str(idx)
         if mod is None:
-            self.layers[str(len(self.layers))] = None
+            self.layers[key] = None
             return self
         assert callable(mod), f"Module <{type(mod)}> is not callable"
         assert not isinstance(mod, type), "Module is not a type"
-        self.layers[str(len(self.layers))] = mod
+        self.layers[key] = mod
         return self
 
     def extend(self, mods):
@@ -128,6 +181,9 @@ class Sequential(jt.Module):
         return self
 
     def add_module(self, name, mod):
+        if mod is None:
+            self.layers[str(name)] = None
+            return
         assert callable(mod), f"Module <{type(mod)}> is not callable"
         assert not isinstance(mod, type), "Module is not a type"
         self.layers[str(name)] = mod
@@ -167,3 +223,4 @@ __all__ = ["Sequential"]
 
 
 _WALK_CHILDREN[Sequential.dfs] = _layer_children
+_core_module._SEQ_DFS = Sequential.dfs

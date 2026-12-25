@@ -1,47 +1,65 @@
-# Quickstart: tensors and training
+# Quickstart on CPU or CUDA
 
-[Section contents](index.en.md) · [中文](quickstart.md)
+[Contents](index.en.md) · [中文](quickstart.md)
 
-After [installation](installation.en.md), save the examples below as Python scripts and run them. They use a CPU and small in-memory data, with no model downloads.
+Train on four pairs, `(0, 1)`, `(1, 3)`, `(2, 5)` and `(3, 7)`, to learn `y = 2x + 1`. The model should predict about 9 for the unseen input `x = 4`. After [installation](installation.en.md), run either complete program below.
 
-## Compute a value and its gradient
-
-```python
-import jittor as jt
-
-jt.flags.use_cuda = 0
-x = jt.array([2.0, 3.0])
-y = (x * x).sum()
-print(y.item())                 # 13.0
-print(jt.grad(y, x).numpy())    # [4. 6.]
-```
-
-`Var` is Jittor's native tensor. Reading `.item()` or `.numpy()` waits for computation to finish; building an expression and obtaining its value are separate steps.
-
-## Train a small network
+## CPU
 
 ```python
 import jittor as jt
 from jittor import nn
 
 jt.flags.use_cuda = 0
-model = nn.Sequential(nn.Linear(1, 8), nn.Relu(), nn.Linear(8, 1))
-optimizer = nn.SGD(model.parameters(), lr=0.05)
-x = jt.array([[-1.0], [0.0], [1.0], [2.0]])
-y = x * 2 + 1
+jt.set_global_seed(0)
+x = jt.array([[0.0], [1.0], [2.0], [3.0]])
+y = 2 * x + 1
+model = nn.Linear(1, 1)
+optimizer = jt.optim.SGD(model.parameters(), lr=0.05)
 
 for step in range(100):
     loss = ((model(x) - y) ** 2).mean()
     optimizer.step(loss)
-    if step % 20 == 0:
-        print(step, loss.item())
+
+prediction = model(jt.array([[4.0]])).sync()
+assert prediction.location() == "cpu"
+value = prediction.item()
+print(prediction.device, value)
+assert abs(value - 9.0) < 0.1
 ```
 
-Native Jittor uses `optimizer.step(loss)` to compute gradients and update parameters. Initialization affects the exact loss values. This example teaches the training loop; it is not an accuracy or performance acceptance test.
+## NVIDIA GPU (CUDA)
 
-## Continue learning
+Enable CUDA before creating tensors and parameters. This version checks both placement and value. The first assertion fails if no GPU is available.
 
-- [Complete introductory tutorial](https://github.com/Jittor/jittor/blob/2.0-refactor/examples/notebooks/getting_started.md): tensors, model definitions and real data.
-- [Tutorial directory](https://github.com/Jittor/jittor/blob/2.0-refactor/examples/notebooks/README.md): devices, data, training and advanced topics.
-- [API reference](../api/index.en.md): layers, optimizers and data processing.
-- [Torch compatibility guide](../compatibility/torch.en.md): existing scripts using `loss.backward()` and `optimizer.step()`.
+```python
+import jittor as jt
+from jittor import nn
+
+assert jt.compiler.is_cuda and jt.get_device_count() > 0
+jt.flags.use_cuda = 1
+jt.set_global_seed(0)
+x = jt.array([[0.0], [1.0], [2.0], [3.0]])
+y = 2 * x + 1
+model = nn.Linear(1, 1)
+optimizer = jt.optim.SGD(model.parameters(), lr=0.05)
+
+for step in range(100):
+    loss = ((model(x) - y) ** 2).mean()
+    optimizer.step(loss)
+
+prediction = model(jt.array([[4.0]])).sync()
+assert prediction.location() == "device"
+value = prediction.item()
+print(prediction.device, value)
+assert abs(value - 9.0) < 0.1
+```
+
+## What happens in one step
+
+1. `x` has shape `(4, 1)`, one row per example and one feature per row. `nn.Linear(1, 1)` predicts with one weight and one bias.
+2. Subtract the target, square the differences and average them to obtain a scalar loss. Smaller values indicate a closer fit.
+3. Native `optimizer.step(loss)` computes gradients and updates parameters. The Torch frontend separates these into `loss.backward()` and `optimizer.step()`.
+4. `sync()` runs the work required for the prediction. `item()` reads one scalar. Use `numpy()` for a batch of predictions. Reads can wait for the device, so log the loss periodically.
+
+Try `3 * x - 2` as the target and change the final expected value to 10. Continue with [autograd](../notes/index.en.md), [mixed precision](../guides/mixed-precision.en.md) or [multi-GPU training](../guides/distributed/distributed-training.en.md).

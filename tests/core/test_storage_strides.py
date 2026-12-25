@@ -16,6 +16,41 @@ def storage_device(request):
         yield
 
 
+def test_host_copy_packs_offset_slices_transposes_and_broadcasts():
+    data = np.arange(257 * 263 * 5, dtype=np.int32).reshape(257, 263, 5)
+    x = jt.array(data).sync()
+    for view, expected in (
+        (x[:, :, 1:4], data[:, :, 1:4]),
+        (x[:, :, 3], data[:, :, 3]),
+        (x._storage_permute((1, 0, 2)), data.transpose(1, 0, 2)),
+        (x[:1].expand(257, 263, 5), np.broadcast_to(data[:1], data.shape)),
+    ):
+        view.sync()
+        assert not view._storage_is_contiguous()
+        if jt.introspection.policy.runtime.use_cuda:
+            assert view.location() == "device"
+        snapshot = view.numpy()
+        assert snapshot.flags.c_contiguous
+        np.testing.assert_array_equal(snapshot, expected)
+        snapshot.fill(-1)
+        if jt.introspection.policy.runtime.use_cuda:
+            assert view.location() == "device"
+        host = view._copy_to_cpu().sync()
+        assert host.location() == "cpu"
+        assert host._storage_is_contiguous()
+        assert host._storage_address != view._storage_address
+        np.testing.assert_array_equal(host.numpy(), expected)
+
+
+def test_host_copy_walks_nonadjacent_axes_with_and_without_dense_rows():
+    values = np.arange(2 * 3 * 4 * 5 * 6, dtype=np.float32).reshape(2, 3, 4, 5, 6)
+    source = jt.array(values).sync()
+    for order in ((3, 2, 1, 0, 4), (4, 3, 2, 1, 0)):
+        view = source._storage_permute(order).sync()
+        host = view._copy_to_cpu().sync()
+        np.testing.assert_array_equal(host.numpy(), values.transpose(order))
+
+
 def test_expanded_storage_consumers_and_readback():
     a = jt.array([[1.], [2.]])
     a.sync()
@@ -64,7 +99,7 @@ def test_expanded_view_and_explicit_dense_library_boundary():
     v = b.view(2, 1, 3)
     v.sync()
     assert v.raw_ptr == a.raw_ptr
-    with pytest.raises(RuntimeError, match="incompatible with storage strides"):
+    with pytest.raises(RuntimeError, match="incompatible with input shape .*and storage strides"):
         b.view(6)
     np.testing.assert_array_equal(b.reshape(6).numpy(), [1, 1, 1, 2, 2, 2])
     # Opaque code kernels declare dense input access; the graph gets an

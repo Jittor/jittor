@@ -33,6 +33,19 @@ class TraceError(ValueError):
 _side_effectful_functions = set()
 
 
+def _get_qualified_name(func):
+    """Return a stable dotted name for ``func``, matching ``torch.fx.node._get_qualified_name``."""
+    if getattr(func, "__module__", None) in ("builtins", "__builtin__"):
+        return "builtins." + getattr(func, "__name__", str(func))
+    name = getattr(func, "__qualname__", None) or getattr(func, "__name__", None)
+    mod = getattr(func, "__module__", None)
+    if mod and name:
+        return "%s.%s" % (mod, name)
+    if name:
+        return name
+    return repr(func)
+
+
 def has_side_effect(gm, node=None):
     """Whether a ``call_function`` node must survive dead-code elimination."""
     if node is None:

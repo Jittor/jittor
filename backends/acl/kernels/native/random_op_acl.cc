@@ -44,7 +44,7 @@ namespace jittor
     void RandomOpRunner::executeOp(AclOpRegistry::const_iterator &it)
     {
         auto attr = dynamic_cast<RandomAttr *>(op_attr.get());
-        AclExecuteLauncher launcher;
+        AclExecuteLauncher launcher = nullptr;
         if (name == "RandomUniform")
         {
             ret = aclnnInplaceUniformGetWorkspaceSize(outputTensors[0], 0.0, 1.0, attr->seed, attr->offset, &workspaceSize, &executor);

@@ -13,6 +13,9 @@ import types
 
 
 class _Constraint:
+    is_discrete = False
+    event_dim = 0
+
     def __init__(self, *args, **kwargs):
         pass
 
@@ -54,6 +57,35 @@ class _LessThan(_Constraint):
     def check(self, value):
         return value < self.upper_bound
 
+class _LessThanEq(_Constraint):
+    def __init__(self, upper_bound):
+        self.upper_bound = upper_bound
+
+    def check(self, value):
+        return value <= self.upper_bound
+
+class _Simplex(_Constraint):
+    event_dim = 1
+
+class _LowerTriangular(_Constraint):
+    event_dim = 2
+
+    def check(self, value):
+        import jittor as jt
+        return (jt.triu(value, diagonal=1) == 0).all(dim=-1).all(dim=-1)
+
+class _LowerCholesky(_Constraint):
+    event_dim = 2
+
+class _CorrCholesky(_Constraint):
+    event_dim = 2
+
+class _PositiveDefinite(_Constraint):
+    event_dim = 2
+
+class _RealVector(_Constraint):
+    event_dim = 1
+
 class _DependentProperty(property):
     def __init__(self, fn=None, is_discrete=False, event_dim=None):
         self.is_discrete = is_discrete
@@ -76,17 +108,27 @@ class _ConstraintsModule(types.ModuleType):
     nonnegative_integer = _GreaterThanEq(0)
     positive_integer = _GreaterThan(0)
     unit_interval = _Interval(0, 1)
-    simplex = _Constraint()
-    lower_cholesky = _Constraint()
-    positive_definite = _Constraint()
+    simplex = _Simplex()
+    lower_triangular = _LowerTriangular()
+    lower_cholesky = _LowerCholesky()
+    corr_cholesky = _CorrCholesky()
+    positive_definite = _PositiveDefinite()
+    positive_semidefinite = _Constraint()
+    positive_semidefinite.event_dim = 2
+    square = _Constraint()
+    square.event_dim = 2
+    symmetric = _Constraint()
+    symmetric.event_dim = 2
     boolean = _Constraint()
-    real_vector = _Constraint()
+    boolean.is_discrete = True
+    real_vector = _RealVector()
     dependent = _Constraint()
     independent = _Constraint()
     dependent_property = staticmethod(_dependent_property)
     greater_than = staticmethod(lambda lower_bound: _GreaterThan(lower_bound))
     greater_than_eq = staticmethod(lambda lower_bound: _GreaterThanEq(lower_bound))
     less_than = staticmethod(lambda upper_bound: _LessThan(upper_bound))
+    less_than_eq = staticmethod(lambda upper_bound: _LessThanEq(upper_bound))
     interval = staticmethod(lambda lower_bound, upper_bound: _Interval(lower_bound, upper_bound))
     half_open_interval = staticmethod(lambda lower_bound, upper_bound: _Interval(lower_bound, upper_bound))
     integer_interval = staticmethod(lambda lower_bound, upper_bound: _Interval(lower_bound, upper_bound))

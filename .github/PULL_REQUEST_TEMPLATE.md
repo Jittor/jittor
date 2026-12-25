@@ -1,73 +1,36 @@
-## Description / 描述
+## 修改摘要 / Summary
 
-<!-- Please provide a clear and concise description of your changes. -->
-<!-- 请提供清晰简洁的修改描述。 -->
+目标分支 / Base branch `Jittor/jittor:master` · [贡献指南](https://github.com/Jittor/jittor/blob/master/CONTRIBUTING.md) · [Contributing](https://github.com/Jittor/jittor/blob/master/CONTRIBUTING.en.md)
 
+<!-- 说明问题、预期行为、实现范围和兼容性影响。如有破坏性变更，请给出迁移步骤。
+Describe the problem, expected behavior, scope, and compatibility impact. Include migration steps for breaking changes. -->
 
+关联问题 / Related issues <!-- 如适用 / If applicable, e.g. Fixes #123 -->
 
-## Related Issue / 关联 Issue
+## 修改范围 / Scope
 
-<!-- Link the related issue(s). Use "Fixes #<number>" to auto-close the issue when merged. -->
-<!-- 关联相关 Issue。使用 "Fixes #<编号>" 可以在合并时自动关闭 Issue。 -->
+- [ ] 核心引擎 / Core engine
+- [ ] 后端 / Backends (CUDA, ACL, ROCm, CPU, Corex)
+- [ ] PyTorch 兼容层 / `jittor-compat`
+- [ ] 双语文档 / Bilingual documentation
+- [ ] 测试与工具 / Tests and tooling
 
-Fixes #
+## 验证结果 / Test results
 
-## Type of Change / 修改类型
+<!-- 填写实际运行的命令、环境、设备和结果。说明跳过、失败或待验证的项目及原因。
+List commands, environment, devices, and results. Explain any skips, failures, or pending checks. -->
 
-<!-- Check the relevant option(s). -->
-<!-- 勾选相关选项。 -->
+## 提交前检查 / Pre-submission checks
 
-- [ ] Bug fix / Bug 修复
-- [ ] New feature / 新功能
-- [ ] Performance improvement / 性能优化
-- [ ] Documentation update / 文档更新
-- [ ] Test addition / 添加测试
-- [ ] Refactoring (no functional changes) / 重构（无功能性变更）
-- [ ] Other (please describe) / 其他（请描述）
+- [ ] 修改后运行核心测试或定向回归测试 / Ran `python tools/run_test_suite.py --tier core` or focused regression tests
+- [ ] 提 PR 前运行冒烟测试 / Ran `python tools/run_test_suite.py --tier smoke` before opening the PR
+- [ ] `bash tools/check_repo_layout.sh`
+- [ ] `python tools/build/generate_manifest.py --check`
+- [ ] `JITTOR_TORCH_SHIM=1 PYTHONPATH=python python -m pytest -q tests/structure python/jittor/compat/tests/structure`
 
-## Changes Summary / 修改摘要
+### 按改动范围勾选 / Check where applicable
 
-<!-- Describe the key changes made in this PR. -->
-<!-- 描述此 PR 中的关键修改。 -->
-
--
--
--
-
-## Testing / 测试
-
-<!-- Describe the tests you ran to verify your changes. -->
-<!-- 描述你运行了哪些测试来验证修改。 -->
-
-- [ ] I have run the relevant pytest/nox suite (for example, `python -m pytest` or
-      `python -m nox -s cpu`) and all selected tests pass.
-      我已运行现有测试套件且所有测试通过。
-- [ ] I have added new tests for my changes.
-      我已为修改添加了新测试。
-- [ ] I have tested with CUDA enabled (if applicable).
-      我已在启用 CUDA 的环境下测试（如适用）。
-
-## Checklist / 检查清单
-
-- [ ] My code follows the project's code style guidelines.
-      我的代码遵循项目的代码风格指南。
-- [ ] I have commented my code where necessary.
-      我已在必要处添加了代码注释。
-- [ ] I have updated the documentation accordingly.
-      我已相应地更新了文档。
-- [ ] My changes do not introduce new warnings or errors.
-      我的修改没有引入新的警告或错误。
-- [ ] I have read the [CONTRIBUTING](../CONTRIBUTING.md) guide.
-      我已阅读[贡献指南](../CONTRIBUTING.md)。
-
-## Breaking Changes / 破坏性变更
-
-<!-- Does this PR introduce any backward-incompatible changes? If yes, describe the impact and migration path. -->
-<!-- 此 PR 是否引入了向后不兼容的变更？如果是，请描述影响和迁移方法。 -->
-
-No / 无
-
-## Additional Notes / 补充说明
-
-<!-- Any additional context, screenshots, or information. -->
-<!-- 任何额外的上下文、截图或信息。 -->
+- [ ] 公共行为变更已补定向回归测试 / Added regression tests for public behavior changes
+- [ ] 已在 CPU 和受影响的加速设备上实际执行目标计算，确认无 CPU 回退 / Ran the affected operations on CPU and relevant accelerators and verified no CPU fallback
+- [ ] 文档或链接已通过 `python tools/docs/check_links.py`，中英文页面已同步并纳入目录 / Checked links and updated both `X.md` and `X.en.md` with matching `toctree` entries
+- [ ] 修改的 C++ 编译单元在 CUDA 和 CPU-only 配置下均无新增告警 / Verified no new warnings in changed C++ units in both CUDA and CPU-only builds

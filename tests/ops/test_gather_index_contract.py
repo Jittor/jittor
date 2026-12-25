@@ -128,6 +128,25 @@ class TestScatterIndexArgument(unittest.TestCase):
                                    [[2, 3, 4], [1, 1, 1], [8, 9, 10],
                                     [1, 1, 1], [5, 6, 7]])
 
+    def test_index_add__supports_non_leading_and_negative_dims(self):
+        from _helpers.common import get_all_device_types, use_cuda_for
+
+        for dev in get_all_device_types():
+            with self.subTest(device=dev), jt.flag_scope(use_cuda=use_cuda_for(dev)):
+                x = jt.zeros((2, 3))
+                x.index_add_(1, jt.array([0, 1, 2]), jt.ones((2, 3)))
+                np.testing.assert_allclose(x.numpy(), np.ones((2, 3)))
+
+                y = jt.zeros((2, 3))
+                y.index_add_(-1, jt.array([2, 0, 2]), jt.array([[1., 2., 3.], [4., 5., 6.]]))
+                np.testing.assert_allclose(y.numpy(), [[2., 0., 4.], [5., 0., 10.]])
+
+                with self.assertRaises(ValueError):
+                    jt.zeros((2, 3)).index_add_(1, jt.array([0, 1]), jt.ones((2, 3)))
+                with self.assertRaises(IndexError) as caught:
+                    jt.zeros((2, 3)).index_add_(2, jt.array([0, 1]), jt.ones((2, 2)))
+                self.assertIn("index_add_", str(caught.exception))
+
 
 class TestIndexSelectIndexArgument(unittest.TestCase):
 

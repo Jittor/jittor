@@ -217,26 +217,184 @@ def _digest_of(asset):
     return manifest.digest_of(asset)
 
 
+def _is_executable_file(path):
+    return bool(path) and os.path.isfile(path) and bool(shutil.which(path))
+
+
+def _discover_jtcuda_nvcc():
+    """Read-only probe for an already-extracted bundled jtcuda nvcc."""
+    from jittor_utils import cache_root, install_cuda, manifest
+    jtcuda_root = os.path.join(cache_root(), "jtcuda")
+    if not os.path.isdir(jtcuda_root):
+        return None
+    driver = install_cuda.get_cuda_driver()
+    if not driver:
+        return None
+    if "JTCUDA_VERSION" in os.environ:
+        driver = [int(part) for part in os.environ["JTCUDA_VERSION"].split(".")]
+    asset = manifest.jtcuda_asset(driver, windows=os.name == "nt")
+    if asset is None:
+        return None
+    nvcc_exe = "nvcc.exe" if os.name == "nt" else "nvcc"
+    candidate = os.path.join(jtcuda_root, asset.filename[:-4], "bin", nvcc_exe)
+    return candidate if _is_executable_file(candidate) else None
+
+
+def _local_nvcc_candidates():
+    candidates = [_discover_jtcuda_nvcc(), shutil.which("nvcc")]
+    if os.name == "posix":
+        candidates.extend([
+            "/usr/local/cuda/bin/nvcc",
+            "/usr/bin/nvcc",
+            "/opt/cuda/bin/nvcc",
+        ])
+    return [c for c in candidates if _is_executable_file(c)]
+
+
+def _probe_nvcc_version(path):
+    """Return nvcc's ``X.Y.Z`` version string, raising ``RuntimeError`` on failure."""
+    from jittor_utils import get_version
+    try:
+        return get_version(path)[1:-1]
+    except (RuntimeError, OSError, ValueError):
+        raise
+    except Exception as error:
+        # jittor_utils.run_cmd raises plain Exception on non-zero exit status.
+        raise RuntimeError(str(error)) from error
+
+
+def _is_usable_nvcc(path):
+    """True when an auto-discovered nvcc is executable and answers --version."""
+    if not _is_executable_file(path):
+        return False
+    try:
+        _probe_nvcc_version(path)
+        return True
+    except (RuntimeError, OSError, ValueError):
+        return False
+
+
+def _discover_nvcc_state():
+    """Read-only nvcc discovery aligned with compiler._discover_cuda_compiler.
+
+    Returns ``(resolved_path, error_message)`` so broken wheel stacks or
+    unreadable cache errors surface as structured preflight failures instead of
+    silently falling back to another compiler.
+    """
+    from jittor_utils import cuda_wheel
+
+    nvcc_exe = "nvcc.exe" if os.name == "nt" else "nvcc"
+    for env_name in ("CUDA_HOME", "CUDA_PATH"):
+        cuda_root = os.environ.get(env_name, "").strip()
+        if cuda_root:
+            candidate = os.path.join(cuda_root, "bin", nvcc_exe)
+            if _is_usable_nvcc(candidate):
+                return candidate, None
+
+    wheel_disabled = cuda_wheel._truthy(os.environ.get("JITTOR_CUDA_WHEEL_DISABLE"))
+    if not wheel_disabled:
+        try:
+            if cuda_wheel.has_full_cuda13_stack():
+                wheel_nvcc = cuda_wheel.discover_wheel_nvcc()
+                if wheel_nvcc and _is_usable_nvcc(wheel_nvcc):
+                    return wheel_nvcc, None
+
+            stack = cuda_wheel.inspect_cuda_wheel_stack().stack
+            if stack is not None and stack.cuda_major == 12:
+                jt_nvcc = cuda_wheel.discover_jittor_nvcc(stack.cuda_version)
+                if jt_nvcc and _is_usable_nvcc(jt_nvcc):
+                    return jt_nvcc, None
+                local_nvcc, _skipped = cuda_wheel.select_local_nvcc(
+                    _local_nvcc_candidates(),
+                    _probe_nvcc_version,
+                    stack.nvcc_max_major,
+                )
+                if local_nvcc:
+                    return local_nvcc, None
+                pip_nvcc = cuda_wheel.find_pip_nvcc()
+                if pip_nvcc and _is_usable_nvcc(pip_nvcc):
+                    return pip_nvcc, None
+                if "cuda_cccl" in stack.components:
+                    low_major, low_minor = cuda_wheel.STACK_NVCC_MIN
+                    return None, (
+                        "CUDA 12 pip wheels require local nvcc %d.%d through %d.x "
+                        "or %s%s"
+                        % (
+                            low_major,
+                            low_minor,
+                            stack.nvcc_max_major,
+                            cuda_wheel.CUDA_NVCC_DISTRIBUTION,
+                            cuda_wheel.CUDA_NVCC_SPECIFIER,
+                        )
+                    )
+
+            # Incomplete/conflicting pip wheel stack with a pip nvcc installed:
+            # match compiler._discover_cuda_compiler step 3 so check_cuda
+            # reports the broken wheel stack instead of silently picking PATH.
+            wheel_nvcc = cuda_wheel.discover_jittor_nvcc() or cuda_wheel.discover_wheel_nvcc()
+            if wheel_nvcc and _is_usable_nvcc(wheel_nvcc):
+                return wheel_nvcc, None
+        except (cuda_wheel.CudaWheelError, OSError, ValueError) as error:
+            return None, str(error)
+
+    try:
+        for candidate in _local_nvcc_candidates():
+            if _is_usable_nvcc(candidate):
+                return candidate, None
+    except (OSError, ValueError) as error:
+        return None, str(error)
+    return None, None
+
+
+def _requested_backend(config=None):
+    if config is not None:
+        return config.backend, None
+    from jittor_utils import backend_discovery
+    try:
+        return backend_discovery.requested_backend(), None
+    except RuntimeError as error:
+        return None, str(error)
+
+
 def required_build_assets(config=None):
     """Archives used by the selected bootstrap, not optional lazy libraries."""
-    from jittor_utils import manifest, get_version
+    from jittor_utils import manifest
     if config is not None:
         backend = config.backend
         nvcc = config.nvcc_path
     else:
-        backend = os.environ.get("JT_BACKEND")
+        backend, backend_error = _requested_backend()
+        if backend_error:
+            return ()
         nvcc = build_env("nvcc_path")
+        if nvcc == "":
+            return ()
         if backend is None:
-            nvcc = shutil.which("nvcc") if nvcc is None else nvcc
+            if nvcc is None:
+                nvcc, discovery_error = _discover_nvcc_state()
+                if discovery_error:
+                    return ()
             backend = "cuda" if nvcc else "cpu"
     if backend not in ("cuda", "corex"):
         return ()
+    # Explicit empty string disables CUDA compiler discovery.
+    if nvcc == "":
+        return ()
     # Matches compile_extern.setup_cub: newer SDKs supply CUB themselves.
-    if not nvcc:
-        nvcc = shutil.which("nvcc")
+    if nvcc is None:
+        nvcc, discovery_error = _discover_nvcc_state()
+        if discovery_error:
+            return ()
     if not nvcc:
         return (manifest.CUB,)
-    version = get_version(nvcc).strip("()").split(".", 1)[0]
+    if config is None and not shutil.which(nvcc):
+        return ()
+    try:
+        version = _probe_nvcc_version(nvcc).split(".", 1)[0]
+    except (RuntimeError, OSError, ValueError):
+        # check_cuda() will report the broken nvcc as a structured FAIL item
+        # instead of aborting run_all() before the report is assembled.
+        return ()
     return (manifest.CUB,) if int(version) < 11 else ()
 
 
@@ -289,41 +447,76 @@ def check_cuda(nvcc_path=None):
         nvcc_path = build_env("nvcc_path")
     if nvcc_path == "":
         return _ok("cuda", "nvcc_path is empty, this is a CPU-only build")
-    resolved = nvcc_path or shutil.which("nvcc")
-    if not resolved:
-        try:
-            from jittor_utils import cuda_wheel
-            resolved = cuda_wheel.discover_jittor_nvcc() or cuda_wheel.discover_wheel_nvcc()
-        except Exception:
-            resolved = None
+    if nvcc_path is not None:
+        resolved = shutil.which(nvcc_path)
+        if not resolved:
+            problem = ("is not an executable file" if os.path.isfile(nvcc_path)
+                       else "does not exist")
+            return _fail(
+                "cuda", "nvcc_path=%s %s" % (nvcc_path, problem),
+                'point JT_BUILD_NVCC_PATH (or nvcc_path) at an nvcc executable '
+                'that exists, unset it to let Jittor search, or set it to "" '
+                "for a CPU-only build")
+        display_path = nvcc_path if os.path.isfile(nvcc_path) else resolved
+    else:
+        resolved, discovery_error = _discover_nvcc_state()
+        if discovery_error:
+            return _fail(
+                "cuda", discovery_error,
+                'reinstall with `pip install "jittor[cuda12]"` or '
+                '`pip install "jittor[cu13]"`, or point JT_BUILD_NVCC_PATH at '
+                "a working nvcc")
+        display_path = resolved
     has_driver = os.path.exists("/proc/driver/nvidia/version")
     if not resolved:
         if not has_driver:
             return _ok("cuda", "no GPU driver and no nvcc, CPU-only build")
         return _warn(
-            "cuda", "this machine has an NVIDIA driver but no nvcc on PATH",
+            "cuda", "this machine has an NVIDIA driver but no nvcc was found",
             'install a CUDA wheel stack (`pip install "jittor[cuda12]"` or '
             '`pip install "jittor[cu13]"`), install a system CUDA toolkit '
-            'and put nvcc on PATH, or set nvcc_path="" to make the CPU-only '
-            "build explicit",
+            'and set CUDA_HOME / put nvcc on PATH, or set JT_BUILD_NVCC_PATH="" '
+            "to make the CPU-only build explicit",
             fixable=False)
-    results = [_ok("cuda", resolved)]
+    from jittor_utils import cuda_wheel
     try:
-        from jittor_utils import cuda_wheel
-        from jittor_utils import get_version
-        version = get_version(resolved)[1:-1]
+        version = _probe_nvcc_version(resolved)
+    except (RuntimeError, OSError, ValueError) as error:
+        return _fail(
+            "cuda", "cannot run nvcc at %s: %s" % (display_path, error),
+            'point JT_BUILD_NVCC_PATH (or nvcc_path) at a working nvcc '
+            'executable, or set it to "" for a CPU-only build')
+    results = [_ok("cuda", display_path)]
+    try:
         report = cuda_wheel.inspect_cuda_wheel_stack(version, nvcc_path=resolved)
-        if report.stack is None and report.present:
-            status = _fail if report.broken else _warn
-            results.append(status(
+        strict_wheels = cuda_wheel._truthy(os.environ.get("JITTOR_CUDA_WHEEL_STRICT"))
+        if report.stack is None and cuda_wheel.is_wheel_nvcc_path(resolved):
+            results.append(_fail(
+                "cuda pip wheels",
+                report.reason or "the CUDA wheel stack is unavailable",
+                'reinstall with `pip install "jittor[cuda12]"` or '
+                '`pip install "jittor[cu13]"`',
+                fixable=True))
+        elif report.stack is None and report.reason and (strict_wheels or report.broken):
+            results.append(_fail(
+                "cuda pip wheels", report.reason,
+                'reinstall with `pip install "jittor[cuda12]"` or '
+                '`pip install "jittor[cu13]"`, or unset JITTOR_CUDA_WHEEL_STRICT '
+                "to fall back to the system CUDA",
+                fixable=True))
+        elif report.stack is None and report.present:
+            results.append(_warn(
                 "cuda pip wheels", report.reason,
                 "the build falls back to the CUDA on this system; reinstall "
                 'with `pip install "jittor[cuda12]"` or '
                 '`pip install "jittor[cu13]"` if you want the pip CUDA stack',
                 fixable=True))
-    except Exception as error:
-        results.append(_warn("cuda pip wheels",
-                             "could not be inspected: %s" % error, ""))
+    except (cuda_wheel.CudaWheelError, OSError, ValueError) as error:
+        results.append(_fail(
+            "cuda pip wheels",
+            "could not be inspected: %s" % error,
+            'reinstall with `pip install "jittor[cuda12]"` or '
+            '`pip install "jittor[cu13]"`'))
     return results
 
 
@@ -347,6 +540,9 @@ def check_cache_isolation():
 def run_all(config=None):
     """Every check, in the order a build would hit them."""
     results = []
+    backend, backend_error = _requested_backend(config=config)
+    if backend_error:
+        results.append(_fail("backend", backend_error, "set JT_BACKEND explicitly"))
     results.append(check_compiler(config.cc_path if config is not None else None))
     results.append(check_python_headers())
     results.append(check_openmp(
@@ -356,9 +552,15 @@ def run_all(config=None):
     third_party = check_third_party(config=config)
     results.append(third_party)
     results.append(check_network(needed=third_party.status != "ok"))
-    cuda = (check_cuda(config.nvcc_path) if config is not None and config.backend == "cuda"
-            else _ok("cuda", "not required by selected backend") if config is not None
-            else check_cuda())
+    if backend_error:
+        cuda = _ok("cuda", "skipped until backend selection is resolved")
+    elif config is not None:
+        cuda = (check_cuda(config.nvcc_path) if config.backend == "cuda"
+                else _ok("cuda", "not required by selected backend"))
+    elif backend not in (None, "cuda"):
+        cuda = _ok("cuda", "not required by selected backend (%s)" % backend)
+    else:
+        cuda = check_cuda()
     results.extend(cuda if isinstance(cuda, list) else [cuda])
     results.append(check_cache_isolation())
     return results

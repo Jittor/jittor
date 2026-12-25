@@ -1,5 +1,6 @@
 """Collective writes retain output storage and its Parameter aliases."""
 import socket
+from unittest import mock
 
 import numpy as np
 import torch
@@ -8,6 +9,26 @@ from _helpers.device_types import instantiate_device_type_tests
 
 
 class TestCollectiveBufferStorage:
+    def test_copy_preserves_old_readers_without_flushing_unrelated_cuda_work(self, device):
+        from jittor.compat.torch.installers.distributed import _copy_tensor
+
+        for materialized in (False, True):
+            target = torch.arange(4, dtype=torch.float32, device=device)
+            if materialized:
+                target.sync()
+            alias = target.detach()
+            snapshot = (alias + 2).clone()
+            source = torch.full_like(target, 8.)
+            independent = torch.arange(7, dtype=torch.float32, device=device).square()
+            if device == "cuda":
+                assert not independent.is_finished
+            _copy_tensor(target, source)
+            if device == "cuda":
+                assert not independent.is_finished
+            np.testing.assert_array_equal(snapshot.cpu().numpy(), [2., 3., 4., 5.])
+            np.testing.assert_array_equal(alias.cpu().numpy(), [8.] * 4)
+            np.testing.assert_array_equal(target.cpu().numpy(), [8.] * 4)
+
     def test_gather_into_tensor_updates_shared_parameter_and_detached_alias(self, device):
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
@@ -49,26 +70,76 @@ class TestCollectiveBufferStorage:
                 torch.arange(1, 5, device=device, dtype=torch.float32))
             pointer = buffer.data_ptr()
 
-            class ReductionGroup:
-                def size(self):
-                    return 1
+            def reduction(value, operation):
+                assert operation == "sum"
+                return value + 1
 
-                def rank(self):
-                    return 0
-
-                def _all_reduce(self, value, operation):
-                    assert operation == "sum"
-                    return value + 1
-
-            # WORLD size one copies an unchanged value. A group result forces a
-            # nontrivial writeback through the same path as a multi-rank reduction.
-            assert torch.distributed.all_reduce(buffer, group=ReductionGroup()) is None
+            # Keep the real membership and lifecycle checks. Only the value
+            # returned from this single-rank communicator is synthetic.
+            group = torch.distributed.new_group([0])
+            with mock.patch.object(group, "_all_reduce", side_effect=reduction):
+                assert torch.distributed.all_reduce(buffer, group=group) is None
             assert buffer.data_ptr() == pointer
             assert buffer.requires_grad and buffer.is_leaf
             np.testing.assert_array_equal(
                 buffer.detach().cpu().numpy(), [2., 3., 4., 5.])
         finally:
             torch.distributed.destroy_process_group()
+
+
+    def test_strided_copy_preserves_pending_snapshots_and_readers(self, device):
+        from jittor.compat.torch.installers import distributed as owner
+
+        for dtype in (torch.uint8, torch.float32):
+            base = torch.tensor([0, 9, 127, 9, 254, 9, 255, 9],
+                                dtype=dtype, device=device)
+            value = base[::2]
+            original = value.cpu().numpy().copy()
+            alias, snapshot = value.detach(), value.clone()
+            reader = value.float() + 1
+            source = torch.tensor([255, 128, 0, 1], dtype=dtype, device=device)
+            pointer = value.data_ptr()
+            owner._copy_tensor(value, source)
+            assert value.data_ptr() == pointer
+            np.testing.assert_array_equal(value.cpu().numpy(), [255, 128, 0, 1])
+            np.testing.assert_array_equal(alias.cpu().numpy(), [255, 128, 0, 1])
+            np.testing.assert_array_equal(snapshot.cpu().numpy(), original)
+            np.testing.assert_array_equal(reader.cpu().numpy(), original.astype(np.float32) + 1)
+            np.testing.assert_array_equal(base.cpu().numpy()[1::2], [9, 9, 9, 9])
+            assert alias.data_ptr() == pointer
+            np.testing.assert_array_equal(base.cpu().numpy()[::2], [255, 128, 0, 1])
+            np.testing.assert_array_equal(source.cpu().numpy(), [255, 128, 0, 1])
+
+        # The transpose below has its own buffer. Writes through any of
+        # the three destinations must refresh it and the original storage.
+        import jittor as jt
+
+        original = np.arange(24, dtype=np.float32).reshape(3, 8)
+        updated = original + 31
+        for target in ("base", "physical", "logical"):
+            base = torch.tensor(original.copy(), device=device)
+            physical = base.t()
+            with jt.flag_scope(transpose_storage_view=0):
+                logical = jt.transpose(base, (1, 0))
+            assert physical._storage_view_is_physical()
+            assert not logical._storage_view_is_physical()
+            dst = {"base": base, "physical": physical, "logical": logical}[target]
+            old_base, old_logical = base.clone(), logical.clone()
+            reader = logical + 7
+            expected = updated if target == "base" else updated.T
+            src = torch.tensor(expected.copy(), device=device)
+            pointer = dst.data_ptr()
+            version = dst._autograd_version()
+            owner._copy_tensor(dst, src)
+            assert dst.data_ptr() == pointer
+            assert dst._autograd_version() == version + 1
+            np.testing.assert_array_equal(old_base.cpu().numpy(), original)
+            np.testing.assert_array_equal(old_logical.cpu().numpy(), original.T)
+            np.testing.assert_array_equal(reader.cpu().numpy(), original.T + 7)
+            np.testing.assert_array_equal(base.cpu().numpy(), updated)
+            np.testing.assert_array_equal(physical.cpu().numpy(), updated.T)
+            np.testing.assert_array_equal(logical.cpu().numpy(), updated.T)
+            np.testing.assert_array_equal(src.cpu().numpy(), expected)
 
 
 instantiate_device_type_tests(TestCollectiveBufferStorage, globals())

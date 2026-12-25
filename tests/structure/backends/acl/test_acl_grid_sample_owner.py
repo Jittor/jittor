@@ -106,14 +106,16 @@ int main() {
     runner.in_ = {&a, &b}; runner.out_ = {&out};
     AclOpRegistry registry; auto it = registry.cbegin();
     runner.executeOp(it); assert(queries == 1 && launches == 1);
+    soc = "Ascend910B3";
+    runner.executeOp(it); assert(queries == 2 && launches == 2);
     for (int failure = 0; failure < 4; failure++) {
-        if (failure == 0) soc = "Ascend910B3";
+        if (failure == 0) soc = "AscendUnknown";
         if (failure == 1) { soc = "Ascend310P3"; b.type = ns_float32; }
         if (failure == 2) { b.type = ns_float16; runner.inputShapes[1][3] = 3; }
         if (failure == 3) { runner.inputShapes[1][3] = 2; runner.outputShapes[0][1] = 31; }
         bool rejected = false;
         try { runner.executeOp(it); } catch (const std::runtime_error&) { rejected = true; }
-        assert(rejected && queries == 1 && launches == 1);
+        assert(rejected && queries == 2 && launches == 2);
     }
 }
 ''')

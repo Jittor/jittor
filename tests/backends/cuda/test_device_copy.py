@@ -116,12 +116,18 @@ class TestDeviceCopy(_DeviceCase):
 
     def test_same_device_is_the_same_var(self):
         x = jt.array(np.ones(4, "float32"))
-        # Until it is materialised a Var only *remembers* a device -- a host
-        # copy of it reports the same index and ``location() == "none"`` --
-        # so the skip needs the data to be known to sit there.
         x.sync()
         self.assertEqual(x.location(), "device")
-        self.assertIs(x.to_device(0), x)
+        # Calling to_device(0) on an implicit (FollowRuntime) tensor stamps
+        # explicit CUDA placement so subsequent ops stay on GPU under use_cuda=0.
+        pinned = x.to_device(0)
+        pinned.sync()
+        self.assertGreater(pinned.placement_backend, 0)
+        self.assertIs(pinned.to_device(0), pinned)
+        with jt.flag_scope(use_cuda=0):
+            out = pinned + 1
+            out.sync()
+            self.assertEqual(out.location(), "device")
 
     def test_invalid_device_is_rejected(self):
         x = jt.array(np.ones(4, "float32"))

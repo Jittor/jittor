@@ -87,6 +87,7 @@ def configure(context: BuildContext, corex_home=None) -> BuildConfig:
         # tuple would make Corex silently lose builtin accelerator overrides
         # and compile every op through the generic path.
         kernel_source_roots=(os.path.join(cuda_root, "kernels", "core"),),
+        backend_op_roots=(),
         convert_nvcc_flags=convert_nvcc_flags,
         environment=dict(config.environment, use_cutt="0"),
         resources=dict(

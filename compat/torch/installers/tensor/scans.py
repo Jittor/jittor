@@ -50,14 +50,53 @@ def cumsum(input, dim=-1, dtype=None, out=None, axis=None, **kwargs):
 
 def cumprod(input, dim=-1, dtype=None, out=None, axis=None, **kwargs):
     """Return a cumulative product along ``dim`` with Torch's dtype promotion."""
-    _owner = _get_owner()
-    if _owner._NATIVE_CUMPROD is None:
-        raise RuntimeError("torch.cumprod has no native Jittor owner here")
-    # Keep cumprod's existing implementation separate: its native scan is a
-    # floating approximation and requires its own exact-integer implementation.
-    if isinstance(input, _owner.jt.Var) and _jittor_dtype_name(input.dtype) in ("bool", "uint8"):
-        input = input.cast("int64")
-    result = _owner._NATIVE_CUMPROD(input, dim if axis is None else axis)
-    if dtype is not None:
-        result = result.cast(_owner._dtype_to_str(dtype))
-    return _owner._assign_out(out, result) if out is not None else result
+    from jittor._core.var import device_scope_like
+    owner = _get_owner()
+    dim = dim if axis is None else axis
+    if not -max(input.ndim, 1) <= dim < max(input.ndim, 1):
+        raise IndexError("cumprod dimension out of range")
+    target = dtype if dtype is not None else (out.dtype if out is not None else None)
+    if dtype is not None and out is not None and dtype != out.dtype:
+        raise RuntimeError("cumprod: dtype must match the out tensor dtype")
+    input_name = _jittor_dtype_name(input.dtype)
+    if target is None and (input_name == "bool" or input_name.startswith(("int", "uint"))):
+        target = "int64"
+    target_name = owner._dtype_to_str(target) if target is not None else None
+    result = input if target is None else input.cast(target_name)
+    name = _jittor_dtype_name(result.dtype)
+    with device_scope_like(input):
+        if result.ndim == 0 or result.numel() == 0:
+            result = result.clone()
+        else:
+            from jittor._runtime.dispatch import select_kernel
+            actual_dim = dim % result.ndim
+            kernel = select_kernel("tensor.cumprod", result, actual_dim)
+            if kernel is not None:
+                # An out-of-range float-to-narrow-integer C++ cast has undefined
+                # behavior. Round toward zero in a wide integer before narrowing;
+                # this also preserves the modular values of explicit uint8/int8
+                # products on GPUs whose fused conversion mishandles overflow.
+                candidate = result
+                if (target_name in ("int8", "uint8", "int16", "uint16", "int32", "uint32")
+                        and input_name in ("float16", "bfloat16", "float32", "float64")):
+                    candidate = input.cast("int64").cast(target_name)
+                dispatched = kernel(candidate, actual_dim)
+                if dispatched is not None:
+                    return owner._assign_out(out, dispatched) if out is not None else dispatched
+            if name == "float64" or name.startswith(("int", "uint")):
+                # Inclusive doubling scan keeps integer products exact, including
+                # wraparound, and keeps double products in the autograd graph.
+                width = int(result.shape[actual_dim])
+                if width == 1:
+                    # The loop would return the input itself, even under no_grad.
+                    result = result.clone()
+                stride = 1
+                while stride < width:
+                    prefix = result.narrow(actual_dim, 0, stride)
+                    tail = result.narrow(actual_dim, stride, width - stride)
+                    earlier = result.narrow(actual_dim, 0, width - stride)
+                    result = owner.jt.concat((prefix, earlier * tail), dim=actual_dim)
+                    stride *= 2
+            else:
+                result = owner._NATIVE_CUMPROD(result, dim)
+    return owner._assign_out(out, result) if out is not None else result

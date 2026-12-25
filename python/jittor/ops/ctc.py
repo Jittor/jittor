@@ -22,6 +22,10 @@ class _CTCLossFunction(Function):
             for (int i=0; i<in0_shape1; i++) {{
                 int input_len = @in2(i);
                 int target_len = @in3(i);
+                if (input_len <= 0) {{
+                    @out1(i) = (target_len == 0) ? out_type(0) : static_cast<out_type>(INFINITY);
+                    continue;
+                }}
                 @out0(0,i,0) = @in0(0,i,blank);
                 if (target_len)
                     @out0(0,i,1) = @in0(0,i,@in1(i,0));
@@ -43,17 +47,13 @@ class _CTCLossFunction(Function):
                             std::exp(l3-m)
                         ) + m + @in0(j,i,target);
                     }}
-                if (input_len==0)
-                    @out1(i) = @out0(0,i,0);
-                else {{
-                    out_type l1 = @out0(input_len-1, i, target_len*2);
-                    out_type l2 = -1e30;
-                    if (target_len)
-                        l2 = @out0(input_len-1, i, target_len*2-1);
-                    out_type m = std::max(l1, l2);
-                    out_type log_likelihood = std::log(std::exp(l1-m)+std::exp(l2-m))+m;
-                    @out1(i) = -log_likelihood;
-                }}
+                out_type l1 = @out0(input_len-1, i, target_len*2);
+                out_type l2 = -1e30;
+                if (target_len)
+                    l2 = @out0(input_len-1, i, target_len*2-1);
+                out_type m = std::max(l1, l2);
+                out_type log_likelihood = std::log(std::exp(l1-m)+std::exp(l2-m))+m;
+                @out1(i) = -log_likelihood;
             }}
         """, cuda_src=_cuda_ctc.forward_source(blank))
         self.saved_var = [log_probs, targets, input_lengths, target_lengths, log_alpha, result]
@@ -71,11 +71,9 @@ class _CTCLossFunction(Function):
             for (int i=0; i<in0_shape1; i++) {{
                 int input_len = @in2(i);
                 int target_len = @in3(i);
-                if (input_len==0)
-                    // write out1 --> read in6
-                    // out1(i) = out0(0,i,0);
-                    @out1(0,i,0) = @in6(i);
-                else {{
+                if (input_len <= 0)
+                    continue;
+                {{
                     out_type l1 = @in4(input_len-1, i, target_len*2);
                     out_type l2 = -1e30;
                     if (target_len)

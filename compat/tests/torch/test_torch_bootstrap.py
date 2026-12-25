@@ -88,6 +88,49 @@ class TestTorchBootstrap(unittest.TestCase):
         self.assertEqual(runtime_flags.cuda_kernel_math, "strict")
         self.assertEqual(runtime_flags.nvcc_flags, " -lineinfo --use_fast_math ")
 
+    def test_preflight_respects_installed_cuda13_and_cuda12_wheel_stacks(self):
+        from jittor.compat.shim import preflight
+
+        with tempfile.TemporaryDirectory(dir=_TEST_STATE_ROOT) as directory:
+            root = pathlib.Path(directory)
+            fake_home = root / "home"
+            jtcuda = fake_home / ".cache" / "jittor" / "jtcuda" / "cuda12.2_cudnn8_linux"
+            (jtcuda / "bin").mkdir(parents=True)
+            (jtcuda / "bin" / "nvcc").write_text("#!/bin/sh\n", encoding="utf-8")
+
+            # Complete CUDA 13 wheel layout must not be overridden by cached jtcuda 12.2.
+            sp13 = root / "sp13"
+            (sp13 / "nvidia" / "cu13" / "bin").mkdir(parents=True)
+            (sp13 / "nvidia" / "cu13" / "bin" / "nvcc").write_text("#!/bin/sh\n", encoding="utf-8")
+            (sp13 / "nvidia" / "cu13" / "include" / "cccl").mkdir(parents=True)
+            (sp13 / "nvidia" / "cu13" / "include" / "cuda_runtime.h").write_text("", encoding="utf-8")
+            (sp13 / "nvidia" / "cu13" / "nvvm").mkdir(parents=True)
+            env13 = {"HOME": os.fspath(fake_home)}
+            with mock.patch.object(sys, "path", [os.fspath(sp13)]):
+                self.assertIsNone(preflight._configure_cuda(env13, os.fspath(fake_home)))
+            self.assertNotIn("JT_BUILD_NVCC_PATH", env13)
+            self.assertNotIn("CUDA_HOME", env13)
+
+            # Complete CUDA 12 wheel layout must also be preserved.
+            sp12 = root / "sp12"
+            (sp12 / "nvidia" / "cuda_nvcc" / "bin").mkdir(parents=True)
+            (sp12 / "nvidia" / "cuda_nvcc" / "bin" / "nvcc").write_text("#!/bin/sh\n", encoding="utf-8")
+            (sp12 / "nvidia" / "cuda_runtime" / "include").mkdir(parents=True)
+            (sp12 / "nvidia" / "cuda_runtime" / "include" / "cuda_runtime.h").write_text("", encoding="utf-8")
+            env12 = {"HOME": os.fspath(fake_home)}
+            with mock.patch.object(sys, "path", [os.fspath(sp12)]):
+                self.assertIsNone(preflight._configure_cuda(env12, os.fspath(fake_home)))
+            self.assertNotIn("JT_BUILD_NVCC_PATH", env12)
+
+            # Without a usable CUDA wheel stack, fallback to cached jtcuda still works.
+            sp_empty = root / "sp_empty"
+            sp_empty.mkdir()
+            env_fb = {"HOME": os.fspath(fake_home)}
+            with mock.patch.object(sys, "path", [os.fspath(sp_empty)]):
+                chosen = preflight._configure_cuda(env_fb, os.fspath(fake_home))
+            self.assertEqual(chosen, jtcuda)
+            self.assertEqual(env_fb["JT_BUILD_NVCC_PATH"], os.fspath(jtcuda / "bin" / "nvcc"))
+
     def test_preflight_does_not_pass_cuda_math_flags_to_acl(self):
         from jittor.compat.shim import preflight
 

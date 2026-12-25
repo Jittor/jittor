@@ -11,7 +11,6 @@ from jittor._runtime.dispatch import dispatch_context, try_dispatch
 from ._layout import channels_last_source, channels_last_view, records_no_grad
 
 _CUDA_RESIZE_LOADED = False
-_CUDA_EAGER_RESIZE_BILINEAR = getattr(jt.core, "_cuda_eager_resize_bilinear", None)
 
 
 def _ensure_cuda_resize():
@@ -52,9 +51,15 @@ def _antialias_size(input_size, size, scale_factor, recompute_scale_factor):
     return size, (None, None) if recompute_scale_factor else factors
 
 
+def _sinc(x):
+    px = x * math.pi
+    safe = jt.ternary(px == 0, jt.ones_like(px), px)
+    return jt.ternary(px == 0, jt.ones_like(px), jt.sin(safe) / safe)
+
+
 def _antialias_weights(in_size, out_size, ratio, mode, dtype):
     width = max(ratio, 1.0)
-    support = width * (2 if mode == "bicubic" else 1)
+    support = width * (3 if mode == "lanczos" else (2 if mode == "bicubic" else 1))
     taps = min(in_size, 2 * math.ceil(support) + 1)
     output_index, tap = jt.index((out_size, taps))
     center = (output_index.cast(dtype) + 0.5) * jt.array(ratio, dtype=dtype)
@@ -63,7 +68,9 @@ def _antialias_weights(in_size, out_size, ratio, mode, dtype):
     end = (center + radius + 0.5).floor_int().minimum(in_size)
     index = start + tap
     distance = (index.cast(dtype) + 0.5 - center).abs() / jt.array(width, dtype=dtype)
-    if mode == "bicubic":
+    if mode == "lanczos":
+        weights = jt.ternary(distance < 3, _sinc(distance) * _sinc(distance / 3.0), 0)
+    elif mode == "bicubic":
         weights = jt.ternary(distance < 1, _bicubic(distance, -0.5, 1),
                              jt.ternary(distance < 2, _bicubic(distance, -0.5, 2), 0))
     else:
@@ -110,10 +117,10 @@ class _AntialiasOutput(jt.Function):
 
 def _interpolate_antialiased(image, size, scale_factor, mode, align_corners,
                             recompute_scale_factor):
-    if image.ndim != 4 or mode not in ("bilinear", "bicubic"):
-        raise ValueError("antialias=True requires a 4-D input and bilinear or bicubic mode")
+    if image.ndim != 4 or mode not in ("bilinear", "bicubic", "lanczos"):
+        raise ValueError("antialias=True requires a 4-D input and bilinear or bicubic (or lanczos) mode")
     backend = dispatch_context(image).backend
-    if backend not in ("cpu", "cuda"):
+    if backend not in ("cpu", "cuda", "rocm"):
         raise NotImplementedError(f"antialias=True is not implemented for {backend}")
     input_size = tuple(image.shape[-2:])
     size, factors = _antialias_size(input_size, size, scale_factor, recompute_scale_factor)
@@ -262,12 +269,6 @@ def resize(img, size, mode="nearest", align_corners=False, tf_mode=False):
         raise ValueError("unsupported interpolation mode: {}".format(mode))
     if mode == "nearest-exact" and (align_corners or tf_mode):
         raise ValueError("nearest-exact requires align_corners=False and tf_mode=False")
-    if mode == "bilinear" and _CUDA_EAGER_RESIZE_BILINEAR is not None and not (
-        records_no_grad(img) and channels_last_source(img) is not None
-    ):
-        eager = _CUDA_EAGER_RESIZE_BILINEAR(img, int(H), int(W), bool(align_corners), bool(tf_mode))
-        if eager is not None:
-            return eager
     _ensure_cuda_resize()
     fast = try_dispatch("nn.resize", img, (H, W), mode, align_corners, tf_mode)
     if fast is not None:
@@ -393,13 +394,15 @@ def _integer_scaled_size(x, scale_factor, mode):
     return tuple(int(size) * int(factor) for size, factor in zip(x.shape[-2:], factors))
 
 
-def _nearest_interpolate_1d(x, size, scale_factor):
+def _nearest_interpolate_1d(x, size, scale_factor, recompute_scale_factor=None):
     if (size is None) == (scale_factor is None):
         raise ValueError("Specify either size or scale_factor for interpolation")
     width = x.shape[-1]
     if width <= 0:
         raise RuntimeError("input length must be positive")
     if size is not None:
+        if recompute_scale_factor:
+            raise ValueError("recompute_scale_factor is not meaningful with an explicit size.")
         if isinstance(size, (tuple, list)):
             size, = size
         output_width = index(size)
@@ -411,7 +414,7 @@ def _nearest_interpolate_1d(x, size, scale_factor):
         if not math.isfinite(factor) or factor <= 0:
             raise ValueError("scale_factor must be finite and positive")
         output_width = math.floor(width * factor)
-        scale = 1.0 / factor
+        scale = (width / output_width) if (recompute_scale_factor and output_width > 0) else (1.0 / factor)
     if output_width <= 0:
         raise RuntimeError("output length must be positive")
     if width == output_width:

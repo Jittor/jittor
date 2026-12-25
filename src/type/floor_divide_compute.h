@@ -75,6 +75,17 @@ template <class T>
 JT_FLOOR_DIVIDE_HD inline T _floor_mod(T x, T y) {
     if (y == T(0)) { JT_INT_ZERO_DIVISOR(); return T(0); }
     if (_int_division_guard<T>::minus_one(y)) return T(0);
+#if defined(__HIP_DEVICE_COMPILE__) && __HIP_DEVICE_COMPILE__
+    // GPU integer division (particularly 64-bit) is expanded in software.
+    // For positive powers of two, even a negative dividend has the desired
+    // floored remainder in its low bits. A scalar runtime divisor makes
+    // this branch wave-uniform without specializing the JIT key to a value.
+    if constexpr (sizeof(T) >= 4) {
+        using U = typename std::make_unsigned<T>::type;
+        U mask = U(y) - 1;
+        if (y > 0 && !(U(y) & mask)) return T(U(x) & mask);
+    }
+#endif
     T remainder = x % y;
     return remainder + T(remainder != 0 && ((remainder < 0) != (y < 0))) * y;
 }

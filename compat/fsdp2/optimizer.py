@@ -1,9 +1,10 @@
 """FSDP2 optimizer updates and local sharded state helpers."""
 
 import jittor as jt
+from jittor._core.dtypes import dtype_name
 from jittor.optim.algorithms.adam import adam_update
 from jittor.optim.algorithms.sgd import momentum_initialized_flags, sgd_update
-from jittor.optim.base import _realign_state_buffers
+from jittor.optim.base import _realign_state_buffers, _update_preserve_dtype
 
 from . import common, grad_sync, shard
 from .. import optimizer_kinds
@@ -89,6 +90,7 @@ def _sgd_hparams(opt, pg):
         pg.get("weight_decay", getattr(opt, "weight_decay", 0.0)),
         pg.get("dampening", getattr(opt, "dampening", 0.0)),
         pg.get("nesterov", getattr(opt, "nesterov", False)),
+        bool(pg.get("maximize", getattr(opt, "maximize", False))),
     )
 
 
@@ -99,13 +101,13 @@ def _sgd_update_for_param(opt, pg, state, entry, param, grad, value, *, index):
     per-buffer flag, not the parameter's step count: a parameter stepped
     without momentum earlier still seeds its buffer when momentum starts.
     """
-    lr, momentum, weight_decay, dampening, nesterov = _sgd_hparams(opt, pg)
+    lr, momentum, weight_decay, dampening, nesterov, maximize = _sgd_hparams(opt, pg)
     initialized = momentum_initialized_flags(pg)
     if not isinstance(value, jt.Var) or list(value.shape) != list(param.shape):
         value = jt.zeros_like(param).stop_grad()
     updated = sgd_update(
         param, grad, value, lr=lr, momentum=momentum, weight_decay=weight_decay,
-        dampening=dampening, nesterov=nesterov,
+        dampening=dampening, nesterov=nesterov, maximize=maximize,
         momentum_initialized=initialized[index], torch_math=getattr(opt, "torch_math", False))
     if momentum != 0 or nesterov:
         initialized[index] = True
@@ -121,6 +123,41 @@ def _adam_hparams(opt, pg):
     )
 
 
+def _cpu_adamw_shard(param, grad, value, momentum, lr, eps, weight_decay, betas, step):
+    """Compute dense FP32 shard updates without materializing each summand."""
+    b0, b1 = betas
+    step = float(step)
+    inputs = [param, grad, value, momentum]
+    # Preserve the separate rounding boundaries of the Torch CPU state
+    # update. In particular, do not fuse a moment product into its sum.
+    updated, variance, mean = jt.code(
+        [param.shape] * 3, ["float32"] * 3, inputs,
+        data={"decay": 1 - lr * weight_decay, "scale": lr / (1 - b0 ** step),
+              "correction": (1 - b1 ** step) ** 0.5, "eps": eps,
+              "b0": b0, "b1": b1, "a0": 1 - b0, "a1": 1 - b1},
+        cpu_src="""
+            const float decay = data["decay"], scale = data["scale"];
+            const float correction = data["correction"], eps = data["eps"];
+            const float b0 = data["b0"], b1 = data["b1"];
+            const float a0 = data["a0"], a1 = data["a1"];
+            // Small shards still benefit from fusion, without waking a team.
+            #pragma omp parallel for schedule(static) if(in0_shape0 >= 262144)
+            for (int64_t i = 0; i < in0_shape0; ++i) {
+                const float g = in1_p[i];
+                const volatile float m0 = b0 * in3_p[i], m1 = a0 * g;
+                const volatile float v0 = b1 * in2_p[i], v1 = a1 * (g * g);
+                const float m = m0 + m1, v = v0 + v1;
+                out2_p[i] = m;
+                out1_p[i] = v;
+                const float delta = m * scale / (sqrtf(v) / correction + eps);
+                out0_p[i] = in0_p[i] * decay - delta;
+            }
+        """)
+    _update_preserve_dtype(value, variance)
+    _update_preserve_dtype(momentum, mean)
+    return updated.stop_grad(), value, momentum
+
+
 def _adam_update_for_param(opt, pg, param, grad, value, momentum, *,
                            decoupled_weight_decay, n_step):
     lr, eps, weight_decay, betas = _adam_hparams(opt, pg)
@@ -128,6 +165,15 @@ def _adam_update_for_param(opt, pg, param, grad, value, momentum, *,
         value = jt.zeros_like(param).stop_grad()
     if not isinstance(momentum, jt.Var) or list(momentum.shape) != list(param.shape):
         momentum = jt.zeros_like(param).stop_grad()
+    if (decoupled_weight_decay and param.placement_backend == 0
+            and len(param.shape) == 1 and param.numel() > 0
+            # The fused path publishes the two moments in reverse order.
+            and value.id != momentum.id
+            and all(isinstance(x, (int, float)) for x in (lr, eps, weight_decay, *betas))
+            and all(x.placement_backend == 0 and dtype_name(x.dtype) == "float32"
+                    and tuple(x.shape) == tuple(param.shape) and x._storage_is_contiguous()
+                    for x in (param, grad, value, momentum))):
+        return _cpu_adamw_shard(param, grad, value, momentum, lr, eps, weight_decay, betas, n_step)
     updated = adam_update(
         param, grad, value, momentum, lr=lr, eps=eps, weight_decay=weight_decay,
         betas=betas, step=n_step, decoupled_weight_decay=decoupled_weight_decay,
@@ -243,18 +289,21 @@ def optimizer_step(opt, loss=None, retain_graph=False, *, native_kind=None):
         if not pending_flat_writes:
             return
         to_sync = []
-        for _, _, _, new_param, new_value, new_momentum in pending_flat_writes:
+        targets = []
+        for state, local_start, local_len, new_param, new_value, new_momentum in pending_flat_writes:
             to_sync.append(new_param)
             if isinstance(new_value, jt.Var):
                 to_sync.append(new_value)
             if isinstance(new_momentum, jt.Var):
                 to_sync.append(new_momentum)
-        jt.sync(to_sync)
-        for state, local_start, local_len, new_param, _, _ in pending_flat_writes:
             with common._frontend_scope(state), jt.no_grad():
                 target = common._slice_flat(
                     state.true_fsdp_flat_shard, local_start, local_len)
-                target.sync()
+            targets.append(target)
+            to_sync.append(target)
+        jt.sync(to_sync)
+        for (state, _, _, new_param, _, _), target in zip(pending_flat_writes, targets):
+            with common._frontend_scope(state), jt.no_grad():
                 target._copy_into(common._flatten_var(new_param).stop_grad())
             flat_inplace_states.add(id(state))
         pending_flat_writes.clear()
@@ -287,7 +336,97 @@ def optimizer_step(opt, loss=None, retain_graph=False, *, native_kind=None):
         if momentums is not None:
             while len(momentums) < len(pg.get("params", [])):
                 momentums.append(None)
+
+        acl_fused_handled = set()
+        decoupled_pg = (
+            kind == "adamw"
+            or (kind == "adam" and bool(pg.get("decoupled_weight_decay",
+                                               getattr(opt, "decoupled_weight_decay", False))))
+        )
+        if (decoupled_pg and common._is_acl_active()
+                and pg.get("fused", getattr(opt, "fused", None)) is not False):
+            lr_pg, eps_pg, wd_pg, betas_pg = _adam_hparams(opt, pg)
+            if all(isinstance(x, (int, float)) for x in (lr_pg, eps_pg, wd_pg, *betas_pg)):
+                from jittor._runtime.dispatch import select_kernel as _select_kernel
+                b0_pg, b1_pg = betas_pg
+                cand_meta = []
+                cand_active = []
+                for idx_i, p_cand in enumerate(pg.get("params", [])):
+                    st_c, en_c = shard._fsdp_param_entry(p_cand)
+                    if st_c is None:
+                        continue
+                    g_c = grads[idx_i] if idx_i < len(grads) else None
+                    if not isinstance(g_c, jt.Var):
+                        g_c = getattr(p_cand, "_torch_grad", None)
+                    if not isinstance(g_c, jt.Var):
+                        continue
+                    p_s = en_c.shard
+                    if p_s.numel() <= 0 or not p_s._storage_is_contiguous():
+                        continue
+                    v_s = values[idx_i]
+                    if not isinstance(v_s, jt.Var) or list(v_s.shape) != list(p_s.shape):
+                        v_s = jt.zeros_like(p_s).stop_grad()
+                        values[idx_i] = v_s
+                    m_s = momentums[idx_i]
+                    if not isinstance(m_s, jt.Var) or list(m_s.shape) != list(p_s.shape):
+                        m_s = jt.zeros_like(p_s).stop_grad()
+                        momentums[idx_i] = m_s
+                    if p_s.dtype == m_s.dtype == v_s.dtype == g_c.dtype:
+                        cand_meta.append((idx_i, st_c, en_c, g_c))
+                        cand_active.append((p_s, m_s, v_s, g_c, int(param_steps[idx_i])))
+                if cand_active:
+                    fused_fn = _select_kernel("optim.adamw_fused", cand_active)
+                    if fused_fn is not None:
+                        _ACL_FUSED_CHUNK = 64 * 1024 * 1024
+                        ch_start = 0
+                        while ch_start < len(cand_active):
+                            ch_end = ch_start
+                            ch_num = 0
+                            while ch_end < len(cand_active):
+                                n_e = int(cand_active[ch_end][0].numel())
+                                if ch_end > ch_start and ch_num + n_e > _ACL_FUSED_CHUNK:
+                                    break
+                                ch_num += n_e
+                                ch_end += 1
+                            with jt.no_grad():
+                                sub_out = fused_fn(
+                                    cand_active[ch_start:ch_end],
+                                    lr_pg, b0_pg, b1_pg, wd_pg, eps_pg,
+                                )
+                            for (idx_i, st_c, en_c, g_c), (np_v, nm_v, nv_v) in zip(
+                                    cand_meta[ch_start:ch_end], sub_out):
+                                acl_fused_handled.add(idx_i)
+                                param_steps[idx_i] = int(param_steps[idx_i]) + 1
+                                new_param = np_v.stop_grad()
+                                new_value = nv_v.stop_grad()
+                                new_momentum = nm_v.stop_grad()
+                                values[idx_i] = new_value
+                                momentums[idx_i] = new_momentum
+                                if getattr(st_c, "true_fsdp_flat", False):
+                                    key = (id(st_c), id(en_c))
+                                    flat_public_grads[key] = g_c
+                                    local_start, local_len = shard._flat_local_overlap(st_c, en_c)
+                                    if (id(st_c) in flat_ready_states and local_len > 0
+                                            and str(new_param.dtype) == str(st_c.true_fsdp_flat_shard.dtype)
+                                            and common._param_numel(new_param) == local_len):
+                                        pending_flat_writes.append(
+                                            (st_c, local_start, local_len, new_param, new_value, new_momentum))
+                                        pending_flat_numel += local_len
+                                    else:
+                                        flat_updates[key] = new_param
+                                else:
+                                    _assign_preserve_trainability(
+                                        en_c.shard, new_param,
+                                        entry_trainable[(id(st_c), id(en_c))])
+                                    object.__setattr__(en_c.shard, "_torch_grad", g_c)
+                                    object.__setattr__(en_c.owner, en_c.attr, en_c.shard)
+                                    en_c.full_param = None
+                            _flush_pending_flat_writes()
+                            ch_start = ch_end
+
         for i, param in enumerate(pg.get("params", [])):
+            if i in acl_fused_handled:
+                continue
             state, entry = shard._fsdp_param_entry(param)
             if state is None:
                 continue
@@ -304,9 +443,14 @@ def optimizer_step(opt, loss=None, retain_graph=False, *, native_kind=None):
                 values[i] = new_value
                 new_momentum = None
             else:
+                decoupled = (
+                    kind == "adamw"
+                    or bool(pg.get("decoupled_weight_decay",
+                                   getattr(opt, "decoupled_weight_decay", False)))
+                )
                 new_param, new_value, new_momentum = _adam_update_for_param(
                     opt, pg, entry.shard, grad, values[i], momentums[i],
-                    decoupled_weight_decay=(kind == "adamw"),
+                    decoupled_weight_decay=decoupled,
                     n_step=param_steps[i])
                 values[i] = new_value
                 momentums[i] = new_momentum

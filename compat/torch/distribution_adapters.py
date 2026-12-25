@@ -76,28 +76,33 @@ class DistributionMethod:
         instance = args[0] if args else kwargs.get("self")
         native = state.native
         reference = None
+        inst_dict = getattr(instance, "__dict__", {}) if instance is not None else {}
         if isinstance(instance, native.MultivariateNormal):
-            reference = instance.loc
+            reference = inst_dict.get("_loc", inst_dict.get("loc"))
         elif isinstance(instance, (native.Gamma, native.GammaDistribution, native.Dirichlet)):
-            reference = instance.concentration
+            reference = inst_dict.get("_concentration", inst_dict.get("concentration"))
         elif isinstance(instance, native.Beta):
-            reference = instance.concentration1
+            reference = inst_dict.get("_concentration1", inst_dict.get("concentration1"))
         elif isinstance(instance, native.Wishart):
-            inst_dict = getattr(instance, "__dict__", {})
             reference = next(
                 (inst_dict.get(k) for k in ("scale_tril", "covariance_matrix", "precision_matrix")
                  if inst_dict.get(k) is not None),
                 None,
             )
         elif isinstance(instance, state.relaxed_types):
-            reference = instance.logits
+            reference = inst_dict.get(
+                "_logits", inst_dict.get("logits", inst_dict.get("_probs", inst_dict.get("probs")))
+            )
         elif isinstance(instance, (native.Categorical, native.OneHotCategorical)):
-            reference = instance.probs
-        if reference is None and instance is not None and hasattr(instance, "__dict__"):
-            inst_dict = instance.__dict__
+            reference = inst_dict.get(
+                "_probs", inst_dict.get("probs", inst_dict.get("_logits", inst_dict.get("logits")))
+            )
+        if reference is None and inst_dict:
             for attr in (
-                "loc", "mu", "probs", "logits", "rate", "scale",
-                "low", "concentration", "concentration1", "cov_diag", "df", "alpha",
+                "_loc", "loc", "mu", "_probs", "probs", "_logits", "logits", "rate",
+                "_scale", "scale", "low", "_concentration", "concentration",
+                "_concentration1", "concentration1", "_concentration0", "concentration0",
+                "cov_diag", "df", "alpha", "temperature",
             ):
                 cand = inst_dict.get(attr)
                 if isinstance(cand, state.tensor_type):

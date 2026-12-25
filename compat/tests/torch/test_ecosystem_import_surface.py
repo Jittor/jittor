@@ -1,5 +1,6 @@
 """The import-time API surface torchao, transformers and peft touch."""
 import importlib
+import inspect
 import typing
 from types import SimpleNamespace
 
@@ -41,6 +42,31 @@ def test_library_impl_accepts_the_torch_2_6_call_form():
     assert result.tolist() == [2.0, 4.0]
 
 
+def test_custom_op_definition_matches_its_importable_type():
+    def annotated(op: typing.Union[torch._ops.OpOverload,
+                                   torch._ops.OpOverloadPacket,
+                                   torch._library.custom_ops.CustomOpDef]):
+        return op
+
+    from torch._library.custom_ops import CustomOpDef
+
+    assert importlib.import_module("torch._library.custom_ops") is torch._library.custom_ops
+    assert torch._library.custom_ops.CustomOpDef is CustomOpDef
+    assert CustomOpDef in typing.get_args(typing.get_type_hints(annotated)["op"])
+
+    def increment(x: torch.Tensor) -> torch.Tensor:
+        return x + 2
+
+    op = torch.library.custom_op("definition_probe::increment", increment, mutates_args=())
+    assert type(op) is CustomOpDef
+    assert isinstance(op, CustomOpDef)
+    assert not isinstance(increment, CustomOpDef)
+    x = torch.tensor([3], device="cpu")
+    assert not isinstance(x, CustomOpDef)
+    assert op(x).tolist() == [5]
+    assert torch.ops.definition_probe.increment(x).tolist() == [5]
+
+
 def test_infer_schema_accepts_the_optional_scalar_union():
     from torch._library.infer_schema import infer_schema
 
@@ -64,6 +90,17 @@ def test_pytree_register_constant_returns_the_class():
         pass
 
     assert torch.utils._pytree.register_constant(Constant) is Constant
+
+
+def test_prims_tensor_like_type_is_the_public_tensor_class():
+    from torch._prims_common import TensorLikeType
+
+    assert TensorLikeType is torch.Tensor
+    assert typing.get_args(typing.Optional[TensorLikeType]) == (torch.Tensor, type(None))
+    assert isinstance(torch.tensor([1]), TensorLikeType)
+    assert issubclass(torch.nn.Parameter, TensorLikeType)
+    assert not isinstance([1], TensorLikeType)
+    assert not issubclass(int, TensorLikeType)
 
 
 def test_prims_common_layout_helpers():
@@ -186,3 +223,54 @@ def test_inductor_config_holds_the_tuning_default():
     from torch._inductor.config import max_autotune_gemm_search_space
 
     assert max_autotune_gemm_search_space == "DEFAULT"
+
+
+def test_fullgraph_decorator_preserves_metadata_and_refuses_before_execution():
+    calls = []
+
+    @torch.compile(fullgraph=True, dynamic=True)
+    def kernel(value):
+        calls.append(value)
+        return value
+
+    assert kernel.__name__ == "kernel"
+    assert list(inspect.signature(kernel).parameters) == ["value"]
+    with pytest.raises(NotImplementedError, match="fullgraph"):
+        kernel(3)
+    assert calls == []
+    with pytest.raises(NotImplementedError, match="fullgraph"):
+        torch.compile(kernel.__wrapped__, fullgraph=True)
+
+
+def test_aten_overload_queries_do_not_dispatch_or_register_probed_names():
+    packet = torch.ops.aten.mm
+    assert packet.overloads() == ["default", "out"]
+    assert packet.out.overloadpacket is packet
+    packet.overloads().append("extra")
+    assert packet.overloads() == ["default", "out"]
+    assert torch.ops.aten.no_such_matrix_op.overloads() == []
+    left = torch.tensor([[2.0, 3.0]], device="cpu")
+    right = torch.tensor([[4.0], [5.0]], device="cpu")
+    out = torch.empty((1, 1), device="cpu")
+    assert packet.out(left, right, out=out) is out
+    assert packet.default(left, right).item() == out.item() == 23.0
+
+
+def test_custom_op_direct_and_dispatch_calls_share_setup_context():
+    @torch.library.custom_op("context_check::scale", mutates_args=())
+    def scale(x, factor):
+        return x.detach() * factor
+
+    def setup(ctx, inputs, output):
+        ctx.factor = inputs[1]
+
+    def backward(ctx, grad):
+        return grad * ctx.factor, None
+
+    scale.register_autograd(backward, setup_context=setup)
+    for fn in (scale, torch.ops.context_check.scale):
+        x = torch.tensor([2.0], requires_grad=True, device="cpu")
+        y = fn(x, 3.0)
+        assert y.item() == 6.0
+        grad, = torch.autograd.grad(y.sum(), (x,))
+        assert grad.item() == 3.0

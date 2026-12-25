@@ -38,6 +38,7 @@ from enum import Enum as _Enum
 import json
 import os
 import socket
+import threading
 import time
 
 from jittor import profiling as _profiling
@@ -45,6 +46,13 @@ from jittor import profiling as _profiling
 from .profiler_events import (DeviceType, EventList, FunctionEvent, FunctionEventAvg,  # noqa: F401
                               Interval, _build_events)
 from .profiler_exports import _kineto_trace, _memory_timeline, _timeline_html
+
+_ACTIVE_PROFILER_STATE = threading.local()
+
+
+def _is_profiler_enabled():
+    """Return True while a ``torch.profiler`` / ``torch.autograd.profiler`` session is active."""
+    return getattr(_ACTIVE_PROFILER_STATE, "depth", 0) > 0
 
 
 class ProfilerActivity(_Enum):
@@ -142,10 +150,15 @@ class profile:
                                            shapes=bool(self.record_shapes), sync=True,
                                            stacks=bool(self.with_stack))
         self._session.__enter__()
+        _ACTIVE_PROFILER_STATE.depth = getattr(_ACTIVE_PROFILER_STATE, "depth", 0) + 1
 
     def _end(self, exc=(None, None, None)):
         session, self._session = self._session, None
-        session.__exit__(*exc)
+        try:
+            session.__exit__(*exc)
+        finally:
+            depth = getattr(_ACTIVE_PROFILER_STATE, "depth", 0)
+            _ACTIVE_PROFILER_STATE.depth = max(0, depth - 1)
         if exc[0] is None:
             self._result = session.result
             self._events = None

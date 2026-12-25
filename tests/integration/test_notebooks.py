@@ -16,63 +16,11 @@ import pytest
 from _helpers.child_process import run_python_child
 
 
-_TOPICS = (
-    "autograd_details",
-    "basics",
-    "checkpointing",
-    "conditional_gan",
-    "custom_op",
-    "data_pipeline",
-    "dcgan",
-    "device_placement",
-    "diffusion",
-    "example",
-    "getting_started",
-    "gpt2_training",
-    "jit_and_async",
-    "lora",
-    "meta_op",
-    "mixed_precision",
-    "profiler",
-    "resnet_training",
-    "rnn",
-    "torch_compat",
-    "torch_compat_migration",
-    "torch_ecosystem",
-    "transformer",
-    "vae",
-    "vit_training",
-    "wgan_gp",
-)
-
-_SMOKE_TOPICS = (
-    "getting_started",
-    "basics",
-    "device_placement",
-    "example",
-    "data_pipeline",
-    "checkpointing",
-    "autograd_details",
-    "jit_and_async",
-    "meta_op",
-    "custom_op",
-    "profiler",
-    "resnet_training",
-    "rnn",
-    "transformer",
-    "diffusion",
-    "lora",
-    "vit_training",
-    "gpt2_training",
-    "mixed_precision",
-    "conditional_gan",
-    "dcgan",
-    "wgan_gp",
-    "vae",
-    "torch_compat",
-    "torch_compat_migration",
-    "torch_ecosystem",
-)
+_TOPICS = tuple(sorted(
+    path.stem for path in (Path(__file__).resolve().parents[2] / "examples" / "notebooks").glob("*.md")
+    if path.name != "README.md" and not path.name.endswith(".en.md")
+))
+_SMOKE_TOPICS = _TOPICS
 
 _MACHINE_PATHS = (
     "/home/",
@@ -143,7 +91,11 @@ def test_notebook_sources_are_complete_clean_and_portable():
         for path in root.rglob("*.md")
         if path.name != "README.md"
     }
-    assert markdown_topics == expected
+    assert expected
+    assert markdown_topics == expected | {topic + ".en" for topic in expected}
+    for topic in expected:
+        for suffix in (".md", ".en.md"):
+            assert (_repo_root() / "docs" / "tutorials" / (topic + suffix)).is_file()
     assert not list(root.rglob("*.ipynb"))
     assert not list(root.rglob("*.src.md"))
     assert not (_repo_root() / "python" / "jittor" / "notebook").exists()
@@ -323,7 +275,7 @@ assert jt.introspection.policy.runtime.use_parallel_op_compiler == 0
 _JIT_UTILS_UPDATED_EXIT_CODE = 3
 
 
-def _warm_the_notebook_cache(attempts=3):
+def _warm_the_notebook_cache(attempts=3, env=None):
     """Build the cache in a process that is allowed to exit and be re-run.
 
     The first ``import jittor`` against a cold ``JITTOR_HOME`` rebuilds
@@ -332,14 +284,13 @@ def _warm_the_notebook_cache(attempts=3):
     the notebook's first cell is ``import jittor`` and the exit surfaces as
     ``SystemExit`` in cell 0, which reads as "the notebook is broken".
 
-    This test gives every run a fresh ``JITTOR_HOME`` under ``tmp_path`` -- on
-    purpose, since a cold start is part of what the smokes check -- so the
-    rebuild is guaranteed, not occasional. Doing it here, where the exit code
-    means what it says, keeps the kernel's first import a warm one.
+    This test gives the module a fresh ``JITTOR_HOME`` under ``tmp_path_factory``
+    and warms it once at module scope so every topic kernel starts warm without
+    paying for redundant warmup subprocesses.
     """
     probe = "import jittor as jt; jt.array([1.0, 2.0]).sync()"
     for _attempt in range(attempts):
-        completed = run_python_child(["-c", probe], merge_stderr=True, timeout=0)
+        completed = run_python_child(["-c", probe], env=env, merge_stderr=True, timeout=0)
         if completed.returncode == _JIT_UTILS_UPDATED_EXIT_CODE:
             continue
         assert completed.returncode == 0, (
@@ -383,11 +334,38 @@ def _smoke_params():
     ]
 
 
+def _notebook_runtime_env(notebook_runtime_root):
+    python_path = str(_repo_root() / "python")
+    if os.environ.get("PYTHONPATH"):
+        python_path += os.pathsep + os.environ["PYTHONPATH"]
+    env = {
+        "PYTHONPATH": python_path,
+        "CUDA_VISIBLE_DEVICES": "",
+        "nvcc_path": "",
+        "use_cuda": "0",
+        "use_nccl": "0",
+        "use_mpi": "0",
+        "use_mkl": "0",
+        "use_cutt": "0",
+        "use_cutlass": "0",
+        # KI-COMPILER-001 remains open for threaded cold operator compilation.
+        "use_parallel_op_compiler": "0",
+        "JITTOR_HOME": str(notebook_runtime_root / "jittor-cache"),
+        "XDG_CACHE_HOME": str(notebook_runtime_root / "xdg-cache"),
+        "HOME": str(notebook_runtime_root / "home"),
+    }
+    python_config = shutil.which("python3.{}-config".format(sys.version_info[1]))
+    if python_config:
+        env["python_config_path"] = python_config
+    return env
+
+
 @pytest.fixture(scope="module")
 def notebook_runtime_root(tmp_path_factory):
     root = tmp_path_factory.mktemp("notebook-runtime")
     for relative in ("home", "jittor-cache", "xdg-cache"):
         (root / relative).mkdir()
+    _warm_the_notebook_cache(env=_notebook_runtime_env(root))
     return root
 
 
@@ -397,28 +375,8 @@ def notebook_runtime_root(tmp_path_factory):
 def test_notebook_smokes_execute_offline_on_cpu(
     topic, tmp_path, monkeypatch, notebook_runtime_root
 ):
-    python_path = str(_repo_root() / "python")
-    if os.environ.get("PYTHONPATH"):
-        python_path += os.pathsep + os.environ["PYTHONPATH"]
-    monkeypatch.setenv("PYTHONPATH", python_path)
-    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
-    monkeypatch.setenv("nvcc_path", "")
-    monkeypatch.setenv("use_cuda", "0")
-    monkeypatch.setenv("use_nccl", "0")
-    monkeypatch.setenv("use_mpi", "0")
-    monkeypatch.setenv("use_mkl", "0")
-    monkeypatch.setenv("use_cutt", "0")
-    monkeypatch.setenv("use_cutlass", "0")
-    # KI-COMPILER-001 remains open for threaded cold operator compilation.
-    monkeypatch.setenv("use_parallel_op_compiler", "0")
-    python_config = shutil.which("python3.{}-config".format(sys.version_info[1]))
-    if python_config:
-        monkeypatch.setenv("python_config_path", python_config)
-    monkeypatch.setenv("JITTOR_HOME", str(notebook_runtime_root / "jittor-cache"))
-    monkeypatch.setenv("XDG_CACHE_HOME", str(notebook_runtime_root / "xdg-cache"))
-    monkeypatch.setenv("HOME", str(notebook_runtime_root / "home"))
-
-    _warm_the_notebook_cache()
+    for key, value in _notebook_runtime_env(notebook_runtime_root).items():
+        monkeypatch.setenv(key, value)
 
     try:
         import nbclient

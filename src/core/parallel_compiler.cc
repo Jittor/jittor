@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cerrno>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <future>
 #include <limits>
@@ -27,10 +28,13 @@
 #include "codegen/op_compiler.h"
 #include "codegen/nvrtc_compiler.h"
 #include "core/executor.h"
+#include "ops/op_register.h"
 #include "runtime/lock.h"
 #include "runtime/tier0_ops.h"
 #include "codegen/opt/jit_searcher.h"
 #include "core/fused_op.h"
+#include "ops/composite/code_op.h"
+#include "ops/composite/contiguous_op.h"
 #include "runtime/backend.h"
 
 
@@ -132,6 +136,7 @@ struct CompileTask {
     // exists for a cache miss, and a cache miss is about to invoke a C++
     // compiler.
     string description;
+    bool is_user_code = false;
 };
 
 struct CompileResult {
@@ -180,10 +185,14 @@ void parallel_compile_all_ops(vector<int>& queue, vector<int>& range, FusedOp& f
     vector<unique_ptr<FusedOp>> fop_needs_compile;
     auto& jkl = get_jk();
     
+    const ExecPlan* batch_plan = fused_op.batch_plan;
+    CachedExecPlan* cached_plan = (!force_compile && batch_plan) ? batch_plan->cached_plan.get() : nullptr;
+    const bool uniform_placement = !explicit_tensor_placement_made.load(std::memory_order_relaxed);
     for (uint rid=0; rid<queue.size(); rid++) {
         int root = queue[rid];
         Op* op = ops[root];
         bool is_fused_op = false;
+        const CachedSegmentWire* seg_wire = nullptr;
         // Filled below, as soon as the operator is settled and while its
         // pointers are known live. Both failure handlers in this function print
         // this string instead of walking `Op*`s of their own; see CompileTask.
@@ -198,8 +207,33 @@ void parallel_compile_all_ops(vector<int>& queue, vector<int>& range, FusedOp& f
         if (op->type() != OpType::other) {
             int ll = (rid<queue.size()-1)?range[queue.size()-rid-2]:0, rr = range[queue.size()-rid-1];
             root = fuse_ops[rr-1];
-            op = load_fused_op(fused_op, fuse_ops, ops, ll, rr, tt);
-            is_fused_op = op == &fused_op;
+            bool use_wire = false;
+            if (cached_plan && rid < cached_plan->seg_wires.size()) {
+                const auto& cand_wire = cached_plan->seg_wires[rid];
+                bool single_contig = false;
+                if (rr - ll == 1) {
+                    Op* sop = ops[fuse_ops[ll]];
+                    if (sop->is_op(op_ids::contiguous())) {
+                        const auto cb = sop->execution_backend();
+                        if (cb == BackendId::Cpu) single_contig = true;
+                        else if (cb == BackendId::Cuda) {
+                            const auto* contig = static_cast<ContiguousOp*>(sop);
+                            if (contig->cuda_copy_width > 1 || contig->cuda_transpose_axis >= 0)
+                                single_contig = true;
+                        }
+                    }
+                }
+                if (!single_contig && fused_op.load_from_wire(*batch_plan, cand_wire)) {
+                    op = &fused_op;
+                    is_fused_op = true;
+                    seg_wire = &cand_wire;
+                    use_wire = true;
+                }
+            }
+            if (!use_wire) {
+                op = load_fused_op(fused_op, fuse_ops, ops, ll, rr, tt);
+                is_fused_op = op == &fused_op;
+            }
         }
         // `op`, never `fused_op.ops`. Printing the sub-operator list walks
         // every `Op*` in it, and that is exactly what was crashing in both
@@ -237,10 +271,43 @@ void parallel_compile_all_ops(vector<int>& queue, vector<int>& range, FusedOp& f
         TensorPlacementScope placement_scope(placement);
         Float32PrecisionScope precision_scope(op->float32_precision);
         LaunchOriginScope origin_scope(op->launch_origin);
-        op->prepare_execution_on(jkl, op->execution_backend_for(requested_backend));
+        const auto exec_backend = op->execution_backend_for(requested_backend);
+        if (!force_compile && is_fused_op && exec_plan_cache_enable.load(std::memory_order_relaxed)
+                && fused_op.try_resolve_cached_kernel(
+                    exec_backend, uniform_placement, requested_backend,
+                    cached_plan, rid, seg_wire)) {
+            continue;
+        }
+        if (!force_compile && !is_fused_op && jit_tier_mode() != 0
+                && exec_plan_cache_enable.load(std::memory_order_relaxed)
+                && op->is_op(op_ids::code())
+                && static_cast<CodeOp*>(op)->cached_entry_matches(exec_backend)) {
+            exec_plan_cache_note_code_fast_skip();
+            continue;
+        }
+        if (is_fused_op && seg_wire) {
+            if (!fused_op.edges_valid) {
+                fused_op.edges = seg_wire->edges_plan;
+                fused_op.edges_valid = true;
+            }
+            if (!fused_op.indices_valid) fused_op.ensure_indices();
+        }
+        op->prepare_execution_on(jkl, exec_backend);
         if (jkl.empty()) continue;
 
-        if (jit_key_mapper.contains(jkl.to_cstring(), (size_t)jkl.size)) continue;
+        if (jit_key_mapper.contains(jkl.to_cstring(), (size_t)jkl.size)) {
+            if (!force_compile && is_fused_op && exec_plan_cache_enable.load(std::memory_order_relaxed)) {
+                shared_ptr<FusedOpContext> resolved_ctx;
+                if (jit_fused_ops.find_copy(jkl.to_cstring(), (size_t)jkl.size, resolved_ctx) && resolved_ctx) {
+                    fused_op.context_owner = std::move(resolved_ctx);
+                    fused_op.context = fused_op.context_owner.get();
+                    fused_op.store_resolved_kernel(
+                        exec_backend, uniform_placement, requested_backend,
+                        cached_plan, rid, seg_wire);
+                }
+            }
+            continue;
+        }
         if (tier0_should_skip_parallel_compile(op, is_fused_op)) continue;
 
         // Copy the key only on cache miss; JK is reusable scratch storage
@@ -255,7 +322,8 @@ void parallel_compile_all_ops(vector<int>& queue, vector<int>& range, FusedOp& f
         } else {
             task_rid = rid;
         }
-        tasks.push_back({task_rid, string(jit_key), describe()});
+        bool is_user_code = !is_fused_op && op->is_op(op_ids::code());
+        tasks.push_back({task_rid, string(jit_key), describe(), is_user_code});
 
 
         LOGvv << "Op needs compile:" << op;
@@ -288,9 +356,19 @@ void parallel_compile_all_ops(vector<int>& queue, vector<int>& range, FusedOp& f
             }
             const char* named = op_desc.size() ? op_desc.c_str()
                 : op_kind ? op_kind : "(operator not yet identified)";
-            LOGf << "Compiling" << (is_fused_op ? "fused operator" : "operator")
-                << named << "(" >> (rid+1) << "of" << queue.size() >> ") failed."
-                << "\n\nReason: " >> e.what() >> source_note;
+            string reason = e.what();
+            bool is_user_code_err = (!is_fused_op && op_kind && !std::strcmp(op_kind, "code"))
+                || reason.find("jt.code source:") != string::npos
+                || reason.find("jt.code header:") != string::npos;
+            std::stringstream ss;
+            ss << "Compiling " << (is_fused_op ? "fused operator " : "operator ")
+               << named << " (" << (rid+1) << " of " << queue.size() << ") failed.";
+            if (!is_user_code_err && !dynamic_cast<const UserError*>(&e)) {
+                ss << "\nThis is a Jittor internal generated-kernel compilation failure, "
+                      "not a syntax error in your Python code.";
+            }
+            ss << "\n\nReason: " << reason << source_note;
+            throw_same_kind(e, ss.str());
         }
     }
     if (tasks.empty()) return;
@@ -413,14 +491,22 @@ void parallel_compile_all_ops(vector<int>& queue, vector<int>& range, FusedOp& f
                 // `task.description`, not the Op pointers: see CompileTask.
                 // Dereferencing them here is what turned a reportable compile
                 // error into a segfault.
+                string reason = e.what();
+                bool is_user_code_err = task.is_user_code
+                    || reason.find("jt.code source:") != string::npos
+                    || reason.find("jt.code header:") != string::npos;
                 ss << "Compiling " << (is_fused_op ? "fused operator " : "operator ")
-                    << task.description << " (" << i+1 << " of " << n << ") failed."
-                    << "\n\nReason: " << e.what();
+                    << task.description << " (" << i+1 << " of " << n << ") failed.";
+                if (!is_user_code_err && !dynamic_cast<const UserError*>(&e)) {
+                    ss << "\nThis is a Jittor internal generated-kernel compilation failure, "
+                          "not a syntax error in your Python code.";
+                }
+                ss << "\n\nReason: " << reason;
                 if (prepared_key.size())
                     ss << "\n\ngenerated source: "
                         << Op::get_filename_from_jit_key(prepared_key, ".cc");
                 ss << '\n';
-                throw std::runtime_error(ss.str());
+                throw_same_kind(e, ss.str());
             } catch (...) {
                 cancelled.store(true, std::memory_order_release);
                 throw;

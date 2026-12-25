@@ -107,7 +107,7 @@ class LinearDiscovery:
         if not value._storage_is_contiguous():
             return
         context = dispatch_context(value, *operands)
-        if context.backend != "cuda":
+        if context.backend not in ("cuda", "rocm"):
             return
         mark = (int(value.id), shape, dtype, context.device_id)
         call = (key, operands, tuple(_version(t) for t in operands))
@@ -155,6 +155,17 @@ class LinearDiscovery:
         return groups
 
 
+def _packed_group_bytes(calls, dtype):
+    elem_bytes = 4 if dtype == "float32" else 2
+    weight_elems = sum(int(operands[0].numel()) for _, operands, _ in calls)
+    has_bias = any(len(operands) == 2 for _, operands, _ in calls)
+    bias_elems = (
+        sum(int(operands[0].shape[0]) for _, operands, _ in calls)
+        if has_bias else 0
+    )
+    return (weight_elems + bias_elems) * elem_bytes
+
+
 class PackedLinears:
     def __init__(self, groups, max_retained_bytes):
         import jittor as jt
@@ -163,13 +174,13 @@ class PackedLinears:
         self.memo = {}
         self.used = {}
         self.slices = {}
-        budget = _MAX_PACK_BYTES if max_retained_bytes is None else min(
-            _MAX_PACK_BYTES, max_retained_bytes)
+        budget = _MAX_PACK_BYTES if max_retained_bytes is None else max(
+            0, min(_MAX_PACK_BYTES, int(max_retained_bytes)))
         for (_, shape, dtype, device), calls in groups:
             live = tuple(t for _, operands, _ in calls for t in operands)
             checks = tuple(v for _, _, versions in calls for v in versions)
             has_bias = any(len(operands) == 2 for _, operands, _ in calls)
-            size = sum(t.numel() for t in live) * (4 if dtype == "float32" else 2)
+            size = _packed_group_bytes(calls, dtype)
             if (size > budget or tuple(_version(t) for t in live) != checks
                     or any(not t._step_guarded_storage_version() for t in live)):
                 continue
@@ -203,7 +214,7 @@ class PackedLinears:
                 or not value._storage_is_contiguous()):
             return None
         context = dispatch_context(value, weights)
-        if context.backend != "cuda" or context.device_id != device:
+        if context.backend not in ("cuda", "rocm") or context.device_id != device:
             return None
         if tuple(_version(t) for t in live) != checks:
             return None

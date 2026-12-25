@@ -25,7 +25,7 @@ struct MemInfo {
 
     inline MemInfo(const MemInfo&) = default;
 
-    MemInfo();
+    explicit MemInfo(bool query_device = true);
 };
 
 EXTERN_LIB MemInfo mem_info;
@@ -52,6 +52,22 @@ int64 device_memory_used(int device);
  */
 // @pyjt(device_memory_reserved)
 int64 device_memory_reserved(int device);
+
+/**
+ * Driver-reported ``(free_bytes, total_bytes)`` for one accelerator device
+ * (defaulting to the active device when ``device < 0``). Returns an empty
+ * vector when no accelerator is present or the backend query fails.
+ */
+// @pyjt(_device_driver_mem_info)
+vector<int64> device_driver_mem_info(int device = -1);
+
+/**
+ * Cached-but-unused bytes held by globally reusable SFRL allocators on one
+ * accelerator device, excluding private ``GraphPool`` allocators and pinned
+ * pools whose segments cannot be reclaimed for general allocations.
+ */
+// @pyjt(_device_global_unused_memory)
+int64 device_global_unused_memory(int device = -1);
 
 /**
  * The most bytes held by Vars on one accelerator device at any instant since
@@ -98,7 +114,9 @@ void reset_device_memory_accumulated(int device);
  * allocated and how much reserved but unallocated.
  */
 string device_out_of_memory_message(int device, int64 requested, int64 free_bytes,
-                                    int64 total_bytes, int64 process_bytes);
+                                    int64 total_bytes, int64 process_bytes,
+                                    const char* backend_name = "CUDA",
+                                    const char* device_kind = "GPU");
 
 /**
  * Every byte the pools have handed out for Vars on one device since the

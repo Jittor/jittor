@@ -5,20 +5,26 @@
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
 #include <limits>
+#include <cstring>
 
 #include "core/node.h"
 #include "core/op.h"
+#include "ops/composite/setitem_op.h"
 #include <algorithm>
 #include <unordered_set>
 #include "core/var.h"
 #include "codegen/op_compiler.h"
+#include "codegen/nvrtc_compiler.h"
+#include "ops/composite/code_op.h"
 #include "runtime/profiler/profiler.h"
 #include "mem/allocator.h"
 #include "runtime/device.h"
+#include "runtime/async_exec.h"
 #include "runtime/jit_policy.h"
 #include "runtime/tier0_ops.h"
 #include "runtime/launch_diagnostics.h"
 #include "bindings/pybind/py_var_tracer.h"
+#include "core/exec_runner.h"
 #include "core/executor.h"
 #include "core/var_holder.h"
 #include "core/fused_op.h"
@@ -34,7 +40,7 @@
 
 namespace jittor {
 
-DECLARE_FLAG(bool, no_grad);
+DECLARE_RUNTIME_FLAG(bool, no_grad);
 
 DECLARE_FLAG(string, cache_path);
 
@@ -91,12 +97,90 @@ void rebase_saved_storage_versions(Var* value) {
     for (Op* consumer : value->outputs()) rebase(consumer);
 }
 
+void propagate_deferred_view_saved_versions(
+        Op* op, Var* source, Var* view, const StorageVersionPtr& old_token) {
+    if (!op || !source || !view) return;
+    auto live_token = view->peek_storage_version();
+    if (!live_token || live_token == old_token) return;
+    auto target_token = live_token;
+    uint64 target_version = live_token->value.load(std::memory_order_relaxed);
+    for (const auto& saved : op->saved_storage_versions) {
+        if (saved.original_id == source->id) {
+            if (saved.token) {
+                target_token = saved.token;
+                target_version = saved.version;
+            } else {
+                // Source had no storage token at construction time; initial
+                // post-materialization version is 0 so later in-place writes fail.
+                target_version = 0;
+            }
+            break;
+        }
+    }
+    const uint64 old_version = old_token
+        ? old_token->value.load(std::memory_order_relaxed) : 0;
+    auto update_op = [&](Op* consumer, int64 var_id) {
+        if (!consumer) return;
+        for (auto& saved : consumer->saved_storage_versions) {
+            if (saved.original_id != var_id) continue;
+            // Only repair entries that had no token yet or held the untouched
+            // provisional token replaced by this deferred share_with(). Never
+            // rebase unrelated tokens or a provisional token that was mutated.
+            if (!saved.token
+                    || (old_token && saved.token == old_token && saved.version == old_version)) {
+                saved.token = target_token;
+                saved.version = target_version;
+            }
+        }
+    };
+    unordered_set<Var*> visited;
+    vector<Var*> stack;
+    visited.insert(view);
+    stack.push_back(view);
+    while (!stack.empty()) {
+        Var* cur = stack.back();
+        stack.pop_back();
+        update_op(cur->input(), cur->id);
+        for (Op* consumer : cur->outputs()) {
+            update_op(consumer, cur->id);
+            for (Var* out : consumer->outputs()) {
+                if (!out || out->share_src != cur) continue;
+                auto out_tok = out->peek_storage_version();
+                // Do not overwrite or traverse past an alias that owns an
+                // independent storage-version token (e.g. deferred `.data`).
+                if (out_tok && (!old_token || out_tok != old_token))
+                    continue;
+                out->set_storage_version(live_token);
+                if (visited.insert(out).second)
+                    stack.push_back(out);
+            }
+        }
+    }
+}
+
 void check_backward_storage_read_slow(Var* value) {
     auto* reads = op_tls.backward_storage_reads;
     if (!reads || !value) return;
     auto token = value->peek_storage_version();
-    if (!token) return;
-    for (auto* scope = reads; scope; scope = scope->previous)
+    for (auto* scope = reads; scope; scope = scope->previous) {
+        if (!scope->read_saved_var && scope->op) {
+            const Op* op = scope->op;
+            for (const auto& e : op->_inputs) {
+                if (!e.is_control() && e.node == value) {
+                    scope->read_saved_var = true;
+                    break;
+                }
+            }
+            if (!scope->read_saved_var) {
+                for (const auto& e : op->_outputs) {
+                    if (e.node == value) {
+                        scope->read_saved_var = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!token) continue;
         for (const auto& saved : scope->op->saved_storage_versions) {
             if (saved.token) {
                 if (saved.token == token || saved.original_id == value->id)
@@ -111,6 +195,7 @@ void check_backward_storage_read_slow(Var* value) {
                     << saved.original_id << "read by" << scope->op->name();
             }
         }
+    }
 }
 
 // Only Ops with disabled inputs have an entry. Node flag bits record whether
@@ -194,7 +279,12 @@ BackendId execution_target_backend() {
         : static_cast<BackendId>(ov);
 }
 
+extern thread_local bool meta_construction;
+
 BackendId construction_target_backend(const Var* input) {
+    // Meta construction uses shape inference only, including when the ambient
+    // runtime selects an accelerator with constructor-time capabilities.
+    if (meta_construction || (input && input->is_meta)) return BackendId::Cpu;
     if (input && input->placement.explicit_backend) return input->placement.device.backend;
     auto placement = current_tensor_placement();
     return placement.explicit_backend ? placement.device.backend : execution_target_backend();
@@ -346,24 +436,58 @@ static bool is_constant_scalar(Var* v) {
     }
 }
 
-// Move a pending scalar, and the pending subgraph that produces it, onto
-// `dev`. Refuses (returning false) if that subgraph reaches data that already
-// exists on another device -- then it is not a scalar constant being placed,
-// it is a genuine cross-device use.
-static bool retarget_pending(Var* v, int dev, TensorPlacement placement = {}) {
+static inline BackendId effective_implicit_backend(Var* v) {
+    // Unplaced native Vars follow the runtime backend even when temporarily
+    // staged on the host via migrate_to_cpu().
+    if (v->flag(VarFlags::_host_resident))
+        return BackendId::Cpu;
+    return runtime_use_cuda() ? accelerator_backend_id() : BackendId::Cpu;
+}
+
+// Validate whether a pending scalar and its producer subgraph can be moved
+// onto `dev`/`placement` without disturbing any existing consumer or crossing
+// a manual-device/published boundary. Populates `out_seen` on success without
+// mutating any Var so callers can validate all operands atomically first.
+static bool collect_retarget_pending(
+    Var* v, int dev, const Op* current_op, vector<Var*>& out_seen,
+    TensorPlacement placement = {}) {
     if (v->device_id == dev && (!placement.explicit_backend || v->placement == placement)) return true;
     if (v->is_finished()) return false;
     vector<Var*> seen;
     vector<Node*> queue{v};
     for (size_t i = 0; i < queue.size(); i++) {
         auto node = queue[i];
-        if (node->is_var()) {
+        if (!node->is_var()) {
+            // Never walk across an explicit device-copy op boundary.
+            if (node->op()->flag(OpFlags::_manual_device)) return false;
+        } else {
             Var* var = node->var();
-            if (var->flag(VarFlags::_placement_published) && placement.explicit_backend
-                    && var->placement != placement) return false;
+            if (var->flag(VarFlags::_placement_published)) {
+                if (placement.explicit_backend) {
+                    if (var->placement.explicit_backend) {
+                        if (var->placement != placement) return false;
+                    } else if (effective_implicit_backend(var) != placement.device.backend
+                            || (dev >= 0 && var->device_id >= 0 && var->device_id != dev)) {
+                        return false;
+                    }
+                } else {
+                    if (var->placement.explicit_backend && var->placement.device.backend == BackendId::Cpu)
+                        return false;
+                    if (var->device_id != dev) return false;
+                }
+                continue;
+            }
             if (var->is_finished()) {
-                if (var->device_id != dev || (placement.explicit_backend &&
-                        var->placement.explicit_backend && var->placement != placement)) return false;
+                if (placement.explicit_backend) {
+                    if (var->placement.explicit_backend) {
+                        if (var->placement != placement) return false;
+                    } else if (effective_implicit_backend(var) != placement.device.backend
+                            || (dev >= 0 && var->device_id >= 0 && var->device_id != dev)) {
+                        return false;
+                    }
+                } else if (var->device_id != dev) {
+                    return false;
+                }
                 continue;
             }
             seen.push_back(var);
@@ -378,45 +502,115 @@ static bool retarget_pending(Var* v, int dev, TensorPlacement placement = {}) {
             if (!dup) queue.push_back(e.node);
         }
     }
+    // Refuse mutating a shared pending constant that already has another
+    // consumer outside this subgraph (retarging it in place would invalidate
+    // the earlier consumer's device assignment).
     for (Var* var : seen) {
-        var->device_id = dev;
-        if (placement.explicit_backend) var->placement = placement;
+        for (auto& e : var->_outputs) {
+            Node* consumer = e.node;
+            if (consumer == static_cast<const Node*>(current_op)) continue;
+            bool in_subgraph = false;
+            for (auto* q : queue) if (q == consumer) { in_subgraph = true; break; }
+            if (!in_subgraph) return false;
+        }
     }
+    for (Var* var : seen) out_seen.push_back(var);
     return true;
+}
+
+static const char* format_backend_title(BackendId backend) {
+    switch (backend) {
+        case BackendId::Cpu: return "CPU";
+        case BackendId::Cuda: return "CUDA";
+        case BackendId::Acl: return "ACL";
+        case BackendId::Rocm: return "ROCm";
+        case BackendId::Corex: return "CoreX";
+        default: return "accelerator";
+    }
+}
+
+static string format_device_label(BackendId backend, int index) {
+    if (backend == BackendId::Cpu) return "cpu";
+    const char* name = backend_ops(backend).name;
+    string label = (name && name[0]) ? string(name) : string("accelerator");
+    if (index >= 0) label += ":" + S(index);
+    return label;
+}
+
+static void fail_mixed_placement(const Op* op, TensorPlacement expected, TensorPlacement found) {
+    string expected_label = format_device_label(expected.device.backend, expected.device.index);
+    string found_label = format_device_label(found.device.backend, found.device.index);
+    if (expected.device.backend == found.device.backend
+            && expected.device.backend != BackendId::Cpu) {
+        USER_ERROR << "Expected all inputs to be on the same" << format_backend_title(expected.device.backend)
+            << "device for op '" >> op->name() >> "', but found " >> expected_label
+            << "and " >> found_label >> "."
+            >> "\nMove one side with .to(\"" >> expected_label >> "\") / .to_device() first.";
+    }
+    USER_ERROR << "Expected all inputs to be on the same device for op '" >> op->name()
+        >> "', but found " >> expected_label << "and " >> found_label
+        << "(mixing CPU and accelerator tensors requires an explicit device copy, e.g. .to(\""
+        >> expected_label >> "\") or .cpu()).";
 }
 
 void Op::propagate_device() {
     TensorPlacement target;
-    for (Var* v : inputs()) {
+    for (auto& edge : _inputs) {
+        if (edge.is_control()) continue;
+        Var* v = edge.node->var();
         if (!v->placement.explicit_backend || is_pending_scalar(v)) continue;
-        USER_CHECK(!target.explicit_backend || target == v->placement)
-            << "Expected all tensor inputs on the same backend and device for" << name()
-            << "; use an explicit device copy before mixing CPU and accelerator tensors";
+        if (target.explicit_backend && target != v->placement)
+            fail_mixed_placement(this, target, v->placement);
         target = v->placement;
     }
     if (!target.explicit_backend)
-        for (Var* v : inputs())
+        for (auto& edge : _inputs) {
+            if (edge.is_control()) continue;
+            Var* v = edge.node->var();
             if (v->placement.explicit_backend) { target = v->placement; break; }
+        }
+    if (!target.explicit_backend) {
+        // Reconcile an active explicit construction placement scope (stamped
+        // onto outputs in Var::Var) with operand placements so output metadata,
+        // dispatch, and allocation never diverge.
+        TensorPlacement scoped = current_tensor_placement();
+        if (scoped.explicit_backend) target = scoped;
+    }
     if (target.explicit_backend) {
         const int dev = target.device.backend == BackendId::Cpu ? -1 : target.device.index;
-        for (Var* v : inputs()) {
+        vector<Var*> to_retarget;
+        // Phase 1: validate every input atomically before mutating any node.
+        for (auto& edge : _inputs) {
+            if (edge.is_control()) continue;
+            Var* v = edge.node->var();
             if (v->placement == target) continue;
             if (!v->placement.explicit_backend) {
-                // An implicitly placed input names its device only through
-                // device_id. A Python number in native mode is one, made on
-                // the current device: next to a DLPack import or a `.cuda(1)`
-                // of an explicit tensor on another card it was left there, and
-                // the kernel on the target card read its pointer and faulted
-                // with an illegal address.
+                BackendId v_backend = effective_implicit_backend(v);
+                if (v_backend != target.device.backend) {
+                    if (is_pending_scalar(v) && collect_retarget_pending(v, dev, this, to_retarget, target)) continue;
+                    string expected_label = format_device_label(target.device.backend, dev);
+                    string found_label = format_device_label(v_backend, v->device_id);
+                    USER_ERROR << "Expected all inputs to be on the same device for op '" >> name()
+                        >> "', but found " >> expected_label << "and " >> found_label
+                        << "(mixing CPU and accelerator tensors requires an explicit device copy, e.g. .to(\""
+                        >> expected_label >> "\") or .cpu()).";
+                }
                 if (dev < 0 || v->device_id < 0 || v->device_id == dev) continue;
-                if (is_pending_scalar(v) && retarget_pending(v, dev, target)) continue;
-                USER_ERROR << "Expected all inputs to be on the same CUDA device, but found"
-                    << "cuda:" >> dev << "and cuda:" >> v->device_id << "for op" << name() >> "."
-                    << "\nMove one side with Var.to_device() / .to(\"cuda:N\") first.";
+                if (is_pending_scalar(v) && collect_retarget_pending(v, dev, this, to_retarget, target)) continue;
+                string expected_label = format_device_label(target.device.backend, dev);
+                string found_label = format_device_label(target.device.backend, v->device_id);
+                USER_ERROR << "Expected all inputs to be on the same" << format_backend_title(target.device.backend)
+                    << "device for op '" >> name() >> "', but found " >> expected_label
+                    << "and " >> found_label >> "."
+                    >> "\nMove one side with .to(\"" >> expected_label >> "\") / .to_device() first.";
             }
-            USER_CHECK(is_pending_scalar(v) && retarget_pending(v, dev, target))
-                << "Expected all tensor inputs on the same backend and device for" << name()
-                << "; use an explicit device copy before mixing CPU and accelerator tensors";
+            if (!(is_pending_scalar(v) && collect_retarget_pending(v, dev, this, to_retarget, target)))
+                fail_mixed_placement(this, target, v->placement);
+        }
+        // Phase 2: commit retargeted pending scalars and stamp outputs.
+        for (Var* var : to_retarget) {
+            var->device_id = dev;
+            var->placement = target;
         }
         for (Var* v : outputs()) {
             v->placement = target;
@@ -432,10 +626,15 @@ void Op::propagate_device() {
     for (Var* v : inputs()) {
         if (v->device_id < 0 || is_pending_scalar(v)) continue;
         if (dev < 0) dev = v->device_id;
-        else if (dev != v->device_id)
-            USER_ERROR << "Expected all inputs to be on the same CUDA device, but found"
-                << "cuda:" >> dev << "and cuda:" >> v->device_id << "for op" << name() >> "."
-                << "\nMove one side with Var.to_device() / .to(\"cuda:N\") first.";
+        else if (dev != v->device_id) {
+            BackendId b = accelerator_backend_id();
+            string expected_label = format_device_label(b, dev);
+            string found_label = format_device_label(b, v->device_id);
+            USER_ERROR << "Expected all inputs to be on the same" << format_backend_title(b)
+                << "device for op '" >> name() >> "', but found " >> expected_label
+                << "and " >> found_label >> "."
+                >> "\nMove one side with .to(\"" >> expected_label >> "\") / .to_device() first.";
+        }
     }
     if (dev < 0)
         // Every input is a pending scalar (or device-less): the first one
@@ -443,14 +642,25 @@ void Op::propagate_device() {
         for (Var* v : inputs())
             if (v->device_id >= 0) { dev = v->device_id; break; }
     if (dev < 0) return;
+    vector<Var*> to_retarget;
     for (Var* v : inputs())
         if (v->device_id != dev && v->device_id >= 0
-                && !(is_pending_scalar(v) && retarget_pending(v, dev)))
+                && !(is_pending_scalar(v) && collect_retarget_pending(v, dev, this, to_retarget)))
             USER_ERROR << "Expected all inputs to be on the same CUDA device, but found"
                 << "cuda:" >> dev << "and cuda:" >> v->device_id << "for op" << name() >> "."
                 << "\nMove one side with Var.to_device() / .to(\"cuda:N\") first.";
+    for (Var* var : to_retarget)
+        var->device_id = dev;
     for (Var* v : outputs())
         v->device_id = dev;
+}
+
+bool Op::is_meta() const {
+    for (const auto& edge : _inputs)
+        if (!edge.is_control() && edge.node->is_var() && edge.node->var()->is_meta) return true;
+    for (const auto& edge : _outputs)
+        if (edge.node->is_var() && edge.node->var()->is_meta) return true;
+    return false;
 }
 
 void Op::init() {
@@ -466,10 +676,14 @@ void Op::init() {
     bool has_first_order_only_input = false;
     bool all_inputs_stopped = _inputs.size() != 0;
     if (first_init) {
+        if (PREDICT_BRANCH_NOT_TAKEN(
+                step_backward_probe_active_count.load(std::memory_order_relaxed) != 0)
+                && !runtime_flag_no_grad())
+            note_step_backward_probe_grad_enabled_work();
         set_flag(OpFlags::_requires_grad_snapshot);
         for (Var* v : inputs()) {
             v->refresh_alias_requires_grad();
-            if (!no_grad && !is_stop_grad()) v->check_alias_history();
+            if (!runtime_flag_no_grad() && !is_stop_grad()) v->check_alias_history();
             bool disabled = v->flag(VarFlags::_requires_grad_disabled);
             has_disabled_input |= disabled;
             has_unrecorded_view_input |= v->flag(VarFlags::_unrecorded_view);
@@ -493,11 +707,135 @@ void Op::init() {
                     sources.push_back({v->id, bool(v->flag(VarFlags::_unrecorded_view))});
         }
     }
+    const bool metadata_only = is_meta();
+    if (metadata_only) {
+        if (!allows_real_inputs_in_meta()) {
+            static OpId concat_id = has_op("concat") ? get_op_id("concat") : OpId{};
+            static OpId ternary_id = has_op("ternary") ? get_op_id("ternary") : OpId{};
+            const bool is_concat_op = has_op("concat") && is_op(concat_id);
+            const bool is_ternary_op = has_op("ternary") && is_op(ternary_id);
+            const bool is_read_indexing_op = is_op(op_ids::getitem())
+                || is_op(op_ids::reindex())
+                || is_op(op_ids::reindex_reduce());
+            const bool allow_cpu_scalar = !is_concat_op && (
+                is_op(op_ids::binary()) || is_ternary_op
+                || is_op(op_ids::broadcast_to()) || is_op(op_ids::unary())
+                || is_read_indexing_op || is_op(op_ids::setitem()));
+            auto is_cpu_zero_dim_scalar = [](Var* value) {
+                if (!value || value->shape.size() != 0) return false;
+                if (value->placement.explicit_backend)
+                    return value->placement.device.backend == BackendId::Cpu;
+                return value->flag(VarFlags::_host_resident) || !runtime_use_cuda();
+            };
+            bool first_input_meta = false;
+            for (const auto& edge : _inputs) {
+                if (edge.is_control() || !edge.node->is_var()) continue;
+                first_input_meta = edge.node->var()->is_meta;
+                break;
+            }
+            const bool is_setitem_op = is_op(op_ids::setitem());
+            const size_t setitem_first_index_arg = is_setitem_op
+                ? (static_cast<const SetitemOp*>(this)->has_const_val ? 1u : 2u)
+                : 0u;
+            size_t data_idx = 0;
+            for (const auto& edge : _inputs) {
+                if (edge.is_control() || !edge.node->is_var()) continue;
+                Var* v = edge.node->var();
+                size_t cur_idx = data_idx++;
+                if (v->is_meta) continue;
+                // Internal Python numeric literals (e.g. `m + 2.0`) arrive as
+                // scalar constant Vars and follow the meta operand cleanly.
+                if (!is_concat_op && (is_constant_scalar(v)
+                        || (v->flag(VarFlags::_is_scalar) && v->flag(VarFlags::_is_constant)
+                            && !v->flag(VarFlags::_placement_published)
+                            && !v->placement.explicit_backend
+                            && v->num == 1 && v->shape.size() <= 1)))
+                    continue;
+                // 0-D CPU scalars are permitted with meta operands in elementwise,
+                // ternary, and indexing ops (never in concat/stack or matmul/conv).
+                if (allow_cpu_scalar && is_cpu_zero_dim_scalar(v))
+                    continue;
+                // Reading a meta tensor with real index tensors keeps meta output.
+                if (is_read_indexing_op && cur_idx > 0 && first_input_meta)
+                    continue;
+                // SetitemOp inputs are [dst, (val if !has_const_val), index_vars...].
+                // Index operands may be real int/bool tensors when writing into a
+                // meta destination, while non-scalar real value operands (`cur_idx == 1`
+                // when `!has_const_val`) are rejected.
+                if (is_setitem_op && first_input_meta
+                        && cur_idx >= setitem_first_index_arg
+                        && (v->dtype().is_int() || v->dtype() == ns_bool))
+                    continue;
+                string dev_label = "cpu";
+                if (v->placement.explicit_backend) {
+                    if (v->placement.device.backend != BackendId::Cpu) {
+                        const char* bname = backend_ops(v->placement.device.backend).name;
+                        dev_label = (bname && bname[0]) ? string(bname) : string("cuda");
+                        if (v->placement.device.index >= 0)
+                            dev_label += ":" + S(v->placement.device.index);
+                    }
+                } else if (effective_implicit_backend(v) != BackendId::Cpu) {
+                    dev_label = "cuda:" + S(v->device_id >= 0 ? v->device_id : 0);
+                }
+                USER_ERROR << "Tensor on device" << dev_label
+                           << "is not on the expected device meta! (op" << name() >> ")";
+            }
+        }
+        for (Var* v : outputs()) {
+            USER_CHECK(!v->mem_ptr && !v->allocator)
+                << "Meta inference cannot replace allocated output storage for" << name();
+            v->is_meta = true;
+            v->device_id = -1;
+            v->placement = TensorPlacement{};
+        }
+    }
+    if (!flag(OpFlags::_no_input_storage)) {
+        for (Var* v : inputs()) {
+            if (v->has_dynamic_shape() || v->has_unresolved_storage_layout()) {
+                pending_dynamic_inputs = true;
+                break;
+            }
+        }
+    }
     infer_shape();
+    if (metadata_only) {
+        constexpr int64 max_i64 = std::numeric_limits<int64>::max();
+        constexpr int64 max_packed = int64(1) << 61;
+        for (Var* v : outputs()) {
+            const bool check_dense_strides = !v->storage_strides.size();
+            int64 numel = 1;
+            int64 dense_stride = 1;
+            for (int i = (int)v->shape.size() - 1; i >= 0; --i) {
+                int64 extent = v->shape[i];
+                USER_CHECK(extent >= 0)
+                    << "Meta tensor does not support data-dependent output shape for" << name();
+                USER_CHECK(extent < max_packed)
+                    << "Storage size calculation overflowed for" << name();
+                if (numel > 0 && extent > 0) {
+                    USER_CHECK(extent <= max_i64 / numel)
+                        << "Storage size calculation overflowed for" << name();
+                }
+                numel *= extent;
+                if (check_dense_strides) {
+                    USER_CHECK(dense_stride < max_packed)
+                        << "Stride calculation overflowed for" << name();
+                    int64 factor = extent ? extent : int64(1);
+                    USER_CHECK(factor <= max_i64 / dense_stride)
+                        << "Stride calculation overflowed for" << name();
+                    dense_stride *= factor;
+                }
+            }
+            int64 itemsize = static_cast<int64>(v->dsize());
+            if (itemsize > 0) {
+                USER_CHECK(numel <= max_i64 / itemsize)
+                    << "Storage size calculation overflowed for" << name();
+            }
+        }
+    }
     if (!flag(OpFlags::_no_input_storage) && PREDICT_BRANCH_NOT_TAKEN(
             backward_storage_read_active_count.load(std::memory_order_relaxed) != 0))
         for (Var* value : inputs()) check_backward_storage_read_slow(value);
-    if (first_init && _inputs.size() && !flag(OpFlags::_manual_device))
+    if (!metadata_only && first_init && _inputs.size() && !flag(OpFlags::_manual_device))
         propagate_device();
     if (first_init && has_first_order_only_input)
         for (Var* v : outputs())
@@ -518,20 +856,22 @@ void Op::init() {
     // the data-dependent shape. Construction only publishes that graph state;
     // the Python result/submission boundary materializes it when required.
     if (first_init && _inputs.size()) {
-        if (all_inputs_stopped && has_disabled_input) {
+        // A temporary freeze is reversible on the input leaf. The edges
+        // recorded during that freeze stay disabled even after it thaws.
+        // Propagating the leaf's reversible flag through a frozen subgraph
+        // keeps its producers forward-live and retains their activations.
+        if (all_inputs_stopped && autograd_policy.stop_outputs_when_inputs_stopped) {
+            for (Var* v : outputs())
+                v->set_stop_grad();
+        } else if (all_inputs_stopped && has_disabled_input) {
             for (Var* v : outputs())
                 v->set_flag(VarFlags::_requires_grad_disabled);
-        } else if (all_inputs_stopped
-                && autograd_policy.stop_outputs_when_inputs_stopped) {
-            for (Var* v : outputs()) {
-                v->set_stop_grad();
-            }
         }
     }
     // Record values, never owning the saved Vars. The read scope below the
     // native backward builder decides which of these the derivative uses.
     // Native assignment/rebinding remains unchanged.
-    if (first_init && !no_grad && !all_inputs_stopped &&
+    if (first_init && !runtime_flag_no_grad() && !all_inputs_stopped &&
             autograd_policy.preserve_requires_grad_on_assignment) {
         saved_storage_versions.reserve(_inputs.size() + _outputs.size());
         for (Var* value : inputs()) {
@@ -545,9 +885,20 @@ void Op::init() {
             saved_storage_versions.push_back({move(token), ver, value->id});
         }
     }
+    if (first_init && !metadata_only && is_storage_view()) {
+        if (try_eager_materialize_storage_view(this))
+            return;
+    }
+    if (first_init && type() == OpType::other && !is_storage_view()
+            && !_inputs.empty() && !_outputs.empty()) {
+        try_eager_dispatch_cuda_other_op(this);
+    }
 }
 
 vector<Var*> saved_storage_readers(const vector<Var*>& written, Op* writer) {
+    std::unique_lock<std::mutex> ring_lock(share_ring_mutex(), std::defer_lock);
+    if (async_exec_inflight.load(std::memory_order_acquire) != 0)
+        ring_lock.lock();
     vector<Var*> pending(written), saved;
     auto preserve = [&](Var* value) {
         if (std::find(saved.begin(), saved.end(), value) == saved.end())
@@ -589,6 +940,8 @@ vector<Var*> saved_storage_readers(const vector<Var*>& written, Op* writer) {
                 member = member->share_next;
             if (member != value) index_pending(true);
         }
+        if (value->share_src)
+            visit(value->share_src);
         if (value->share_next && (!marks || !marks->expanded(value))) {
             for (Var* member=value->share_next; member!=value; member=member->share_next)
                 visit(member, true);
@@ -653,6 +1006,9 @@ void order_after_readers(Op* op, const vector<Var*>& written) {
         if (after_members.insert(node).second) after.push_back(node);
     };
     {
+        std::unique_lock<std::mutex> ring_lock(share_ring_mutex(), std::defer_lock);
+        if (async_exec_inflight.load(std::memory_order_acquire) != 0)
+            ring_lock.lock();
         vector<Var*> aliases;
         TraversalQueueMarks marks("order_after_readers");
         auto alias = [&](Var* value) {
@@ -663,6 +1019,8 @@ void order_after_readers(Op* op, const vector<Var*>& written) {
         for (Var* value : written) alias(value);
         for (size_t k = 0; k < aliases.size(); ++k) {
             Var* v = aliases[k];
+            if (v->share_src)
+                alias(v->share_src);
             if (v->share_next && !marks.expanded(v)) {
                 // Every member leads to the same ring. Queue it only once,
                 // then visit each member's readers in the original order.
@@ -685,7 +1043,17 @@ void order_after_readers(Op* op, const vector<Var*>& written) {
                     // step, including its optimizer update, merely because both
                     // captures share parameters. Still follow storage aliases
                     // above: a new ordinary reader of an alias must be preserved.
-                    if (stands_for_reader || out->is_finished() || out->flag(VarFlags::_kept)) continue;
+                    //
+                    // An unfinished output whose pending liveness is already zero
+                    // was fused away into a finished consumer and is retained only
+                    // for backward graph topology (not value -- any value needed
+                    // by backward is preserved by `saved_storage_readers` below,
+                    // which also retains its inputs via `propagate_needed_flags`).
+                    // Ordering after it would resurrect the fused-away op after its
+                    // other inputs have already released their storage.
+                    if (stands_for_reader || out->is_finished()
+                            || !out->liveness.pending.active()
+                            || out->flag(VarFlags::_kept)) continue;
                     stands_for_reader = true;
                     push_after(out);
                 }
@@ -739,10 +1107,13 @@ void order_after_readers(Op* op, const vector<Var*>& written) {
     if (after.empty()) return;
     op->add_inputs(after);
     // Control edges: they order the two ops and carry no data.
-    auto edge = op->_inputs.end();
-    for (size_t i = 0; i < after.size(); i++) {
-        edge = std::prev(edge);
-        edge->reverse().index = -1;
+    {
+        std::lock_guard<GraphMutationMutex> guard(graph_mutation_mutex());
+        auto edge = op->_inputs.end();
+        for (size_t i = 0; i < after.size(); i++) {
+            edge = std::prev(edge);
+            edge->mark_control();
+        }
     }
 }
 
@@ -769,7 +1140,18 @@ string Op::get_jit_key(JK& jk) {
     return jk.to_string();
 }
 
-vector<pair<string,string>> Op::get_jit_define() {
+vector<pair<string,string>> Op::get_jit_define(bool fused_member) {
+    if (fused_member) {
+        JK& jk = get_jk();
+        jk.clear();
+        prepare_codegen_key(jk, true);
+        const auto& identity = definition().compile_identity;
+        if (!jk.empty() && !identity.empty()) {
+            add_jit_define(jk, "op_definition", identity);
+            jk.finilize();
+        }
+        return parse_jit_keys(jk.to_string());
+    }
     return parse_jit_keys(get_jit_key(get_jk()));
 }
 
@@ -784,13 +1166,30 @@ string Op::get_hash_name() {
     return hash_name;
 }
 
-void Op::prepare_codegen_key(JK& jk) {
+bool Op::uses_int64_index() {
+    for (Var* var : inputs()) {
+        if (var->num >= std::numeric_limits<int32_t>::max()
+                || (var->storage_strides.size() && var->num
+                    && var->storage_span_bytes() / var->dsize() >= std::numeric_limits<int32_t>::max()))
+            return true;
+    }
+    for (Var* var : outputs()) {
+        if (var->num >= std::numeric_limits<int32_t>::max()
+                || (var->storage_strides.size() && var->num
+                    && var->storage_span_bytes() / var->dsize() >= std::numeric_limits<int32_t>::max()))
+            return true;
+    }
+    return false;
+}
+
+void Op::prepare_codegen_key(JK& jk, bool fused_member) {
     JT_GBP_SCOPE(gbp_jit_key);
     memcheck_all_exist();
     jk << name();
     auto pre_size = jk.size;
     const auto backend = execution_backend();
-    prepare_fragment_on(jk, backend);
+    if (fused_member || !(backend == BackendId::Cpu && is_op(op_ids::contiguous())))
+        prepare_fragment_on(jk, backend);
     if (jk.size == pre_size) {
         // not a jit op
         bool has_cuda = flag(OpFlags::_cuda);
@@ -798,25 +1197,13 @@ void Op::prepare_codegen_key(JK& jk) {
         CHECK(has_cuda || has_cpu);
         jk.clear();
     } else {
-        bool use_int64_t = false;
         // TODO: fused op do not have inputs,
         //   check use_cuda_op from outputs may not be enough
         bool use_cuda_op = backend != BackendId::Cpu;
         if (backend == BackendId::Cuda && is_op(op_ids::contiguous())
                 && static_cast<ContiguousOp*>(this)->cuda_transpose_axis >= 0)
             jk << "«TILED_TRANSPOSE=1";
-        for (Var* var : inputs()) {
-            if (var->num >= std::numeric_limits<int32_t>::max()
-                    || (var->storage_strides.size() && var->num
-                        && var->storage_span_bytes() / var->dsize() >= std::numeric_limits<int32_t>::max()))
-                use_int64_t = true;
-        }
-        for (Var* var : outputs()) {
-            if (var->num >= std::numeric_limits<int32_t>::max()
-                    || (var->storage_strides.size() && var->num
-                        && var->storage_span_bytes() / var->dsize() >= std::numeric_limits<int32_t>::max()))
-                use_int64_t = true;
-        }
+        bool use_int64_t = uses_int64_index();
         jk << "«JIT:1";
         if (use_cuda_op) {
             jk << "«JIT_cuda:1";
@@ -824,7 +1211,7 @@ void Op::prepare_codegen_key(JK& jk) {
             // TODO: 64bit index in CUDA
             // use_int64_t = false;
         } else {
-            if (runtime_use_cuda()==2 && requested_backend() != BackendId::Cpu) {
+            if (!op_tls.host_execution_forced && runtime_use_cuda()==2 && requested_backend() != BackendId::Cpu) {
                 if (flag(OpFlags::_cuda))
                     LOGf << "Op" << name() >> "'s vars are not allocated in cuda";
                 else
@@ -834,7 +1221,6 @@ void Op::prepare_codegen_key(JK& jk) {
                 << "Op" << name() << "doesn't have cpu version";
             jk << "«JIT_cpu:1";
         }
-        if (try_use_32bit_index) use_int64_t = false;
         if (use_int64_t)
             jk << "«index_t:int64";
         else
@@ -848,6 +1234,7 @@ void Op::prepare_execution(JK& jk) {
 }
 
 void Op::prepare_execution_on(JK& jk, BackendId backend) {
+    USER_CHECK(!is_meta()) << "Cannot execute meta tensor operation:" << name();
     Float32PrecisionScope precision_scope(float32_precision);
     JT_GBP_SCOPE(gbp_jit_key);
     jk.clear();
@@ -867,6 +1254,7 @@ void Op::execute_prepared(JK& jk) {
 }
 
 void Op::execute_prepared_on(JK& jk, BackendId backend) {
+    USER_CHECK(!is_meta()) << "Cannot execute meta tensor operation:" << name();
     Float32PrecisionScope precision_scope(float32_precision);
     if (is_storage_view()) return;
     const auto& kernel = implementation_on(backend).kernel;
@@ -946,8 +1334,29 @@ string Op::file_name_to_class_name(const string& s) {
 void Op::jit_run(JK& jk) {
     if (PREDICT_BRANCH_NOT_TAKEN(jit_tier_mode() == 0) && tier0_try_execute_op(this, jk))
         return;
+    CodeOp* code_op = is_op(op_ids::code()) ? static_cast<CodeOp*>(this) : nullptr;
+    if (code_op && !profiler_enable && code_op->cached_entry_matches(execution_backend())) {
+        code_op->cached_jit_entry(this);
+        return;
+    }
     jit_op_entry_t entry = nullptr;
     if (jit_ops.find_copy(jk.to_cstring(), (size_t)jk.size, entry)) {
+        if (code_op) {
+            if (entry == &nvrtc_code_op_entry) {
+                code_op->nvrtc_code_kernel = nvrtc_find_code_kernel(jk.to_cstring(), (size_t)jk.size);
+            } else {
+                code_op->nvrtc_code_kernel = nullptr;
+            }
+            if (code_op->entry_cache_slot && !code_op->has_custom_loop_options()) {
+                const BackendId actual_backend = execution_backend();
+                code_op->entry_cache_slot->try_publish(
+                    entry,
+                    code_op->nvrtc_code_kernel,
+                    static_cast<int>(actual_backend),
+                    uses_int64_index() ? 1 : 0,
+                    actual_backend != BackendId::Cpu ? current_code_math_policy_tag() : 0);
+            }
+        }
         if (PREDICT_BRANCH_NOT_TAKEN(profiler_enable)) {
             // Own the key before running: subsequent preparation can reuse `jk`.
             string jit_key = jk.to_string();
@@ -977,6 +1386,15 @@ void Op::jit_run(JK& jk) {
     CHECK(get_jit_key(jk) == jit_key) << "Non-fused compilation changed its JIT key";
     jit_ops.set(jit_key, op_entry);
     jit_key_mapper.set(jit_key, jit_key);
+    if (code_op && code_op->entry_cache_slot && !code_op->has_custom_loop_options()) {
+        const BackendId actual_backend = execution_backend();
+        code_op->entry_cache_slot->try_publish(
+            op_entry,
+            code_op->nvrtc_code_kernel,
+            static_cast<int>(actual_backend),
+            uses_int64_index() ? 1 : 0,
+            actual_backend != BackendId::Cpu ? current_code_math_policy_tag() : 0);
+    }
     LOGvv << "Get jit op entry:" << (void*)op_entry;
     Profiler::record_and_run(op_entry, this, jit_key.c_str());
 }

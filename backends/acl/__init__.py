@@ -24,7 +24,9 @@ PROVIDER_RUNTIME_SOURCES = (
 )
 CORE_SOURCES = (
     "src/acl_op_exec.cc",
+    "src/acl_sequence_planner.cc",
     "src/acl_fused_ascendc.cc",
+    "kernels/native/acl_eager_ops.cc",
     "kernels/native/adamw_op_acl.cc",
     "kernels/native/arg_reduce_op_acl.cc",
     "kernels/native/base_op_acl.cc",
@@ -133,7 +135,7 @@ def configure(context: BuildContext) -> BuildConfig:
         kernel_compiler=config.cc_path, kernel_language="cxx",
         kernel_compile_flags=final_flags, kernel_source_suffix=".cc",
         kernel_device_link=False,
-        kernel_source_roots=(), kernel_flag_filter=(),
+        kernel_source_roots=(), backend_op_roots=(), kernel_flag_filter=(),
         # No fake CUDA libraries: that path compiles backends/cuda/kernels/<lib>
         # sources, which are real CUDA/cuDNN translation units. They only ever
         # built under ACL because the 1.x provider rewrote every jittor source

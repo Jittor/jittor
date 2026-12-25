@@ -1,5 +1,6 @@
 """Native tensor factories, operations and Var protocol bindings."""
 from contextlib import contextmanager
+from contextvars import ContextVar as _ContextVar
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 from jittor._core.dtypes import dtype_for_compute as _dtype_for_compute
 from jittor._core.dtypes import is_dtype as _is_dtype
@@ -16,8 +17,12 @@ from jittor_core import _fast_permute, _fast_transpose, _fast_unsqueeze, _fast_v
 from .flags import flag_scope, flags as _runtime_flags
 from .._runtime.acl_clamp import dispatch_acl_clamp
 from .._runtime.backend_libraries import get_library as _get_library
-from .._runtime.dispatch import register_kernel as _register_kernel, try_dispatch as _try_dispatch
+from .._runtime.dispatch import backend_op as _backend_op, register_kernel as _register_kernel, try_dispatch as _try_dispatch
 from .._runtime.dispatch import dispatch_context as _dispatch_context
+
+_BACKEND_UNARY_EXT = _backend_op("unary_ext")
+_BACKEND_LINALG_PAIR = _backend_op("linalg_pair")
+_BACKEND_MASKED_FILL = _backend_op("masked_fill")
 
 unary = ops.unary
 int32 = ops.int32
@@ -67,10 +72,12 @@ def _wrap_unsigned_nep50_ints(obj):
         if iv < -(1 << 63) or iv >= (1 << 64):
             raise OverflowError(f"Python integer {iv} out of bounds for uint64")
         return iv & 0xFFFFFFFFFFFFFFFF
-    if isinstance(obj, list):
+    if isinstance(obj, (list, range, core.NanoVector)):
         return [_wrap_unsigned_nep50_ints(item) for item in obj]
     if isinstance(obj, tuple):
         return tuple(_wrap_unsigned_nep50_ints(item) for item in obj)
+    if isinstance(obj, np.ndarray) and obj.dtype.kind == "i":
+        return obj.astype(np.uint64)
     return obj
 
 
@@ -231,6 +238,9 @@ def random(shape, dtype="float32", type="uniform", generator=None, *, _torch_nor
     draw = "float32" if name in ("float16", "bfloat16") else name
     # A captured step replays its own Philox stream, which knows nothing of an
     # explicit generator's state: only the global stream is captured.
+    if _checkpoint_draw.get() is not None:
+        from jittor._runtime.graph_replay import graph_replay_barrier
+        graph_replay_barrier("checkpoint contains an unstaged random draw")
     ret = _captured_draw(shape, draw, type) if generator is None else None
     if ret is None:
         ret = (ops.random(shape, draw, type, generator, True) if _torch_normal
@@ -240,6 +250,9 @@ def random(shape, dtype="float32", type="uniform", generator=None, *, _torch_nor
         # types; low-precision outputs use their regular cast kernels.
         ret = ret.cast(dtype)
     return _amp_array_preference(ret)
+
+
+_checkpoint_draw = _ContextVar("checkpoint_draw", default=None)
 
 
 def _captured_draw(shape, dtype, type):
@@ -252,6 +265,9 @@ def _captured_draw(shape, dtype, type):
 
 def _captured_keep(shape, p):
     """``random(shape) > p`` a captured step can replay (see step_capture.random_keep), or None."""
+    draw = _checkpoint_draw.get()
+    if draw is not None and _draws_on_device():
+        return draw(shape, p)
     from jittor._runtime import step_capture
     if not step_capture.active() or not _draws_on_device():
         return None
@@ -287,7 +303,7 @@ def to_device(self, device):
     # Testing `location() != "cpu"` also accepted "none", which is what an
     # unmaterialized Var reports -- so `x.cpu().cuda()` with no sync in between
     # matched the index, skipped the copy and silently stayed on the host.
-    if device == self.device_id and self.location() == "device":
+    if self.placement_backend > 0 and device == self.device_id and self.location() == "device":
         return self
     return _core_to_device(self, device)
 
@@ -313,37 +329,38 @@ def _copy_to_cpu(self):
 Var._copy_to_cpu = _copy_to_cpu
 
 
-def _device(self):
-    '''Where this Var's data is, as a torch-style ``"cpu"`` or ``"cuda:N"``.
+def _logical_device_spelling(var):
+    '''Logical placement of ``var`` as ``"cpu"``, ``"cuda:N"``, or ``"npu:N"``.
 
-    Reports the residency :meth:`location` reports, not the global
-    ``use_cuda`` flag: a Var that has been copied to the host reads ``"cpu"``
-    even while the flag is on. A Var whose data has not been produced yet has
-    no residency to report, so it answers with where it will land -- the
-    current device when the flag is on, the host when it is off -- which is
-    what ``location() == "none"`` means.
-
-    ``device_id`` is the index alone and keeps the source device across a
-    ``cpu()``; this is the pair, and it is what a torch caller reads.
+    Explicit placement (``placement_backend >= 0``) is authoritative even when
+    the executor temporarily parked the bytes in host memory (e.g., via
+    ``migrate_to_cpu()``) or before materialization. Unplaced native Vars follow
+    the ambient runtime backend rather than temporary host staging.
     '''
-    where = self.location()
-    if where == "cpu":
+    pb = ori_int(var.placement_backend)
+    if pb == 0:
         return "cpu"
-    if where in ("device", "disk"):
-        return "cuda:%d" % ori_int(self.device_id)
-    # Not materialized: no allocation exists to ask, so report the placement it
-    # will get. A test that wants the settled answer syncs first.
-    if getattr(self, "_pending_host_copy", False):
-        # ...except for a pending `.cpu()`, whose destination is already
-        # decided. See _copy_to_cpu.
+    if pb > 0:
+        backend = "npu" if pb == 2 else "cuda"
+        index = ori_int(var.device_id)
+        if index < 0:
+            cur_fn = getattr(core, "current_device", None)
+            index = ori_int(cur_fn()) if cur_fn is not None else 0
+        return "%s:%d" % (backend, index if index >= 0 else 0)
+    if getattr(var, "_pending_host_copy", False):
         return "cpu"
     import jittor as _jt
     if not _jt.flags.use_cuda:
         return "cpu"
-    index = ori_int(self.device_id)
-    return "cuda:%d" % (index if index >= 0 else ori_int(core.current_device()))
+    accel_kind = "npu" if getattr(_jt.compiler, "has_acl", False) else "cuda"
+    index = ori_int(var.device_id)
+    if index < 0:
+        cur_fn = getattr(core, "current_device", None)
+        index = ori_int(cur_fn()) if cur_fn is not None else 0
+    return "%s:%d" % (accel_kind, index if index >= 0 else 0)
 
-Var.device = property(_device)
+
+Var.device = property(_logical_device_spelling)
 
 def float_auto(x):
     import jittor as jt
@@ -416,9 +433,17 @@ def _constant_scalar(value, dtype):
     than the launch it saves -- measured, on this same benchmark. Every other
     dtype keeps the cast.
     """
-    builder = _CONSTANT_PY_TYPES.get(_jittor_dtype_name(dtype))
+    name = _jittor_dtype_name(dtype)
+    builder = _CONSTANT_PY_TYPES.get(name)
     if builder is None:
-        return unary(value, dtype)
+        scalar = unary(value, dtype)
+        # A folded literal cast is stopped, but the factory creates a new
+        # floating tensor. Leave explicit tensor inputs and no_grad alone.
+        if (name in ("float16", "bfloat16", "float64")
+                and isinstance(value, (ori_int, ori_float))
+                and not _runtime_flags.no_grad and scalar.is_stop_grad()):
+            scalar.start_grad()
+        return scalar
     try:
         native = builder(value)
     except (ValueError, OverflowError):
@@ -495,8 +520,29 @@ def ones(*shape, dtype="float32"):
     # `_is_constant` carries through the broadcast.
     return _constant_scalar(1, dtype).broadcast(shape)._as_tensor()
 
-@contextmanager
-def placement_scope_like(x, *, prefer_reference=False):
+_SCOPE_CORE_FUNCS = None
+
+
+def _get_scope_core_funcs():
+    global _SCOPE_CORE_FUNCS
+    funcs = _SCOPE_CORE_FUNCS
+    if funcs is None:
+        import jittor as jt
+        core = jt.core
+        funcs = (
+            core._current_tensor_placement,
+            core._set_tensor_placement,
+            core._reset_tensor_placement,
+            core._set_construction_placement,
+            core._restore_construction_placement,
+            jt.current_device,
+            jt.flags,
+        )
+        _SCOPE_CORE_FUNCS = funcs
+    return funcs
+
+
+class placement_scope_like:
     """Run a block under `x`'s explicit tensor placement, if it has one.
 
     Allocation helpers (`jt.empty`, `jt.ones`, ...) follow the *ambient*
@@ -515,27 +561,52 @@ def placement_scope_like(x, *, prefer_reference=False):
     Internal sampling operations with no device override may set
     `prefer_reference` so the explicit input placement takes precedence.
     """
-    import jittor as jt
-    # `int` is shadowed in this module by jittor's integer dtype constructor.
-    backend = ori_int(x.placement_backend)
-    if backend < 0 or (not prefer_reference and jt.core._current_tensor_placement() is not None):
-        yield
-        return
-    device = max(ori_int(x.device_id), 0)
-    token = jt.core._set_tensor_placement(backend, device)
-    # The request alone reaches only bindings inside a frontend scope; a
-    # native constructor (`zeros` is `array(0).broadcast`) stamps the
-    # construction placement, so set that too.
-    previous = jt.core._set_construction_placement(backend, device)
-    try:
-        yield
-    finally:
-        jt.core._restore_construction_placement(previous)
-        jt.core._reset_tensor_placement(token)
+    __slots__ = ("_x", "_prefer_reference", "_token", "_prev_construction")
+
+    def __init__(self, x, *, prefer_reference=False):
+        self._x = x
+        self._prefer_reference = prefer_reference
+        self._token = None
+        self._prev_construction = None
+
+    def __enter__(self):
+        cur_p, set_p, reset_p, set_c, _, _, _ = _SCOPE_CORE_FUNCS or _get_scope_core_funcs()
+        x = self._x
+        backend = ori_int(x.placement_backend)
+        if backend < 0 or (not self._prefer_reference and cur_p() is not None):
+            self._token = None
+            return None
+        dev = ori_int(x.device_id)
+        if dev < 0:
+            dev = 0
+        token = set_p(backend, dev)
+        try:
+            # The request alone reaches only bindings inside a frontend scope; a
+            # native constructor (`zeros` is `array(0).broadcast`) stamps the
+            # construction placement, so set that too.
+            prev_c = set_c(backend, dev)
+        except BaseException:
+            reset_p(token)
+            raise
+        self._token = token
+        self._prev_construction = prev_c
+        return None
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        token = self._token
+        if token is not None:
+            _, _, reset_p, _, restore_c, _, _ = _SCOPE_CORE_FUNCS
+            prev_c = self._prev_construction
+            self._token = None
+            self._prev_construction = None
+            try:
+                restore_c(prev_c)
+            finally:
+                reset_p(token)
+        return False
 
 
-@contextmanager
-def device_scope_like(x, *, prefer_reference=False):
+class device_scope_like:
     """Run a block so that constructors allocate on `x`'s device.
 
     `torch.ones_like` and the rest of the `*_like` family preserve the reference
@@ -559,21 +630,80 @@ def device_scope_like(x, *, prefer_reference=False):
     the runtime flag. `device_id` starts at -1 and its setter ignores negative
     values, so the flag is restored by hand.
     """
-    import jittor as jt
-    device_id = ori_int(getattr(x, "device_id", -1))
-    previous = ori_int(jt.current_device())
-    requested = jt.core._current_tensor_placement()
-    with placement_scope_like(x, prefer_reference=prefer_reference):
-        if ((not prefer_reference and requested is not None)
-                or device_id < 0 or device_id == previous):
-            yield
-            return
-        jt.flags.device_id = device_id
+    __slots__ = ("_x", "_prefer_reference", "_token", "_prev_construction", "_restore_dev")
+
+    def __init__(self, x, *, prefer_reference=False):
+        self._x = x
+        self._prefer_reference = prefer_reference
+        self._token = None
+        self._prev_construction = None
+        self._restore_dev = -1
+
+    def __enter__(self):
+        cur_p, set_p, reset_p, set_c, restore_c, cur_dev_fn, flags_obj = (
+            _SCOPE_CORE_FUNCS or _get_scope_core_funcs()
+        )
+        x = self._x
+        prefer = self._prefer_reference
+        requested = cur_p()
+        dev_id_raw = getattr(x, "device_id", -1)
+        device_id = ori_int(dev_id_raw) if dev_id_raw is not None else -1
+        backend = ori_int(x.placement_backend)
+        token = None
+        prev_c = None
+        has_construction = False
+        restore_dev = -1
         try:
-            yield
+            if backend >= 0 and (prefer or requested is None):
+                dev = device_id if device_id >= 0 else 0
+                token = set_p(backend, dev)
+                prev_c = set_c(backend, dev)
+                has_construction = True
+            if (prefer or requested is None) and device_id >= 0:
+                previous = ori_int(cur_dev_fn())
+                if device_id != previous:
+                    restore_dev = previous
+                    flags_obj.device_id = device_id
+        except BaseException:
+            if restore_dev >= 0:
+                try:
+                    flags_obj.device_id = restore_dev
+                except Exception:
+                    pass
+            if has_construction:
+                try:
+                    restore_c(prev_c)
+                finally:
+                    reset_p(token)
+            elif token is not None:
+                reset_p(token)
+            self._token = None
+            self._prev_construction = None
+            self._restore_dev = -1
+            raise
+        self._token = token
+        self._prev_construction = prev_c
+        self._restore_dev = restore_dev
+        return None
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        restore_dev = self._restore_dev
+        token = self._token
+        self._restore_dev = -1
+        self._token = None
+        try:
+            if restore_dev >= 0:
+                _SCOPE_CORE_FUNCS[6].device_id = restore_dev
         finally:
-            if previous >= 0:
-                jt.flags.device_id = previous
+            if token is not None:
+                _, _, reset_p, _, restore_c, _, _ = _SCOPE_CORE_FUNCS
+                prev_c = self._prev_construction
+                self._prev_construction = None
+                try:
+                    restore_c(prev_c)
+                finally:
+                    reset_p(token)
+        return False
 
 
 def new_ones(x, size):
@@ -689,7 +819,43 @@ def zeros_like(x, dtype=None) -> Var:
     with device_scope_like(x):
         return zeros(x.shape, dtype)
 
-def var(x, dim=None, dims=None, unbiased=False, keepdims=False, keepdim=None):
+def _abs_sq(diff):
+    """Squared magnitude ``|diff|^2`` (real for complex inputs, ``diff**2`` otherwise)."""
+    return (diff * diff.conj()).real if diff.dtype.is_complex() else diff.sqr()
+
+
+_STD_SQRT_CLS = None
+
+
+def _std_sqrt(v):
+    global _STD_SQRT_CLS
+    if _STD_SQRT_CLS is None:
+        from .function import Function as _Function
+
+        class _StdSqrt(_Function):
+            """Square root for ``std`` with zero gradient at ``v == 0`` (matching PyTorch)."""
+
+            def _run_call(self, x):
+                self.saved_v = ops.reshape(x, x.shape)
+                return super()._run_call(x)
+
+            def execute(self, x):
+                self.out = x.sqrt()
+                return self.out
+
+            def grad(self, g):
+                import jittor as jt
+                x = self.saved_v
+                out = x.sqrt() if not jt.flags.no_grad else self.out
+                pos = x > 0
+                safe_denom = jt.ternary(pos, 2.0 * out, jt.ones_like(out))
+                return jt.ternary(pos, g / safe_denom, jt.zeros_like(g))
+
+        _STD_SQRT_CLS = _StdSqrt
+    return _STD_SQRT_CLS.apply(v)
+
+
+def var(x, dim=None, dims=None, unbiased=False, keepdims=False, keepdim=None, correction=None):
     """ return the sample variance. If unbiased is True, Bessel's correction will be used.
 
     :param x: the input jittor Var.
@@ -734,11 +900,17 @@ def var(x, dim=None, dims=None, unbiased=False, keepdims=False, keepdim=None):
         n *= shape[d]
         new_shape[d] = 1
 
-    sqr = (x - mean).sqr()
+    sqr = _abs_sq(x - mean)
     sqr = jt.sum(sqr, dims=dims, keepdims=False)
-    if unbiased:
-        n -= 1
-    sqr /= n
+    if correction is not None:
+        denom = ori_float(n) - ori_float(correction)
+        if denom < 0.0:
+            denom = 0.0
+        sqr = sqr / denom
+    else:
+        if unbiased:
+            n -= 1
+        sqr /= n
 
     if keepdims:
         sqr = sqr.view(new_shape)
@@ -747,30 +919,36 @@ def var(x, dim=None, dims=None, unbiased=False, keepdims=False, keepdim=None):
 Var.var = var
 
 def std(x, dim=None, keepdim=False, keepdims=None):
+    """Sample standard deviation with Bessel's correction.
+
+    Preserve small variances in the forward pass. Only the derivative at
+    zero needs special handling, provided by ``_std_sqrt``.
+    """
     import jittor as jt
     # This one took `keepdim` and rejected `keepdims` -- the opposite of `var`
     # right above it. See jittor/ops/numerical.py:all.
     if keepdims is not None:
         keepdim = keepdims
     if dim is None:
-        matsize=1
-        for i in x.shape:
-            matsize *= i
-        out=(x-x.mean()).sqr().sum()
-        out=out/(matsize-1)
-        out=out.maximum(1e-6).sqrt()
-        return out
+        out = _abs_sq(x - x.mean()).sum()
+        result = _std_sqrt(out / (x.numel() - 1))
+        return result.reshape((1,) * x.ndim) if keepdim and x.ndim else result
     else:
         dimsize=x.size(dim)
         mean=jt.mean(x, dim, keepdim=True)
-        out=(x - mean).sqr().sum(dim=dim, keepdim=keepdim)
+        out=_abs_sq(x - mean).sum(dim=dim, keepdim=keepdim)
         out=out/(dimsize-1)
-        out=out.maximum(1e-6).sqrt()
+        out=_std_sqrt(out)
         return out
 
 Var.std = std
 
 def norm(x, p=2, dim=-1, keepdims=False, eps=1e-30, keepdim=False):
+    '''Compute the p-norm (p=1 or p=2) of ``x`` along ``dim``.
+
+    By default ``dim=-1`` reduces over the last dimension of ``x``. Pass a
+    tuple/list of dimensions to reduce over multiple axes.
+    '''
     keepdim = keepdim or keepdims
     if p not in (1, 2):
         raise ValueError("norm: only p=1 and p=2 are supported")
@@ -1112,6 +1290,16 @@ def unsqueeze(x, dim):
         out = _fast_unsqueeze(x, dim)
         if out is not None:
             return out
+    ushape = list(x.uncertain_shape)
+    if any(s < 0 for s in ushape):
+        if dim < 0: dim += len(ushape) + 1
+        if dim < 0 or dim > len(ushape):
+            raise IndexError("unsqueeze: dimension {} out of range".format(dim))
+        if sum(1 for s in ushape if s < 0) == 1 and all(s != 0 for s in ushape):
+            target = [-1 if s < 0 else s for s in ushape]
+            return x.reshape(target[:dim] + [1] + target[dim:])
+        slices = (slice(None),) * dim + (None,) + (slice(None),) * (len(ushape) - dim)
+        return x.getitem(slices)
     shape = list(x.shape)
     if dim < 0: dim += len(shape) + 1
     if dim < 0 or dim > len(shape):
@@ -1128,25 +1316,109 @@ def squeeze(x, dim=None):
         # shape leaves nothing, which is the 0-d value torch returns -- this
         # used to collapse to [1] because jittor had no 0-d Var.
         return x.reshape([s for s in shape if s != 1])
-    else:
-        if dim < 0: dim += len(shape)
-        if dim < 0 or dim >= len(shape):
-            raise IndexError("squeeze: dimension {} out of range".format(dim))
-        # torch (and numpy): squeeze(dim) is a no-op when that dim's size != 1,
-        # not an error (canine's _downsample_attention_mask relies on this).
-        if shape[dim] != 1:
-            return x
-        return x.reshape(shape[:dim] + shape[dim+1:])
+    dims = dim if isinstance(dim, (tuple, list)) else (dim,)
+    nd = len(shape)
+    if nd == 0:
+        seen_0d = False
+        for d in dims:
+            if ori_int(d) not in (0, -1):
+                raise IndexError("squeeze: dimension {} out of range".format(d))
+            if seen_0d:
+                raise RuntimeError("dim 0 appears multiple times in the list of dims")
+            seen_0d = True
+        return x
+    norm = set()
+    for d in dims:
+        d = ori_int(d)
+        if d < 0:
+            d += nd
+        if d < 0 or d >= nd:
+            raise IndexError("squeeze: dimension {} out of range".format(d))
+        if d in norm:
+            raise RuntimeError("dim {} appears multiple times in the list of dims".format(d))
+        norm.add(d)
+    new_shape = [s for i, s in enumerate(shape) if not (i in norm and s == 1)]
+    if len(new_shape) == nd:
+        return x
+    return x.reshape(new_shape)
 
 Var.squeeze = squeeze
 
 _CLAMP_INT_DTYPES = frozenset(("int8", "int16", "int32", "int64",
                                "uint8", "uint16", "uint32", "uint64"))
 
+def _zeros_with_frontend(ref, shape, dtype):
+    import jittor as jt
+    with device_scope_like(ref, prefer_reference=True):
+        token = jt.core._set_tensor_frontend_type(type(ref)) if type(ref) is not Var else None
+        try:
+            return jt.zeros(shape, dtype=dtype)
+        finally:
+            if token is not None:
+                jt.core._reset_tensor_frontend_type(token)
+
+
 def _clamp_cpu(x, min_v=None, max_v=None):
     import jittor as jt
-    if x.numel() == 0:
-        return x
+    any_empty = (
+        x.numel() == 0
+        or (isinstance(min_v, jt.Var) and min_v.numel() == 0)
+        or (isinstance(max_v, jt.Var) and max_v.numel() == 0)
+    )
+    if any_empty:
+        out_shape = [ori_int(s) for s in x.shape]
+        out_dtype = x.dtype
+        var_inputs = [x]
+        for bound in (min_v, max_v):
+            if isinstance(bound, jt.Var):
+                var_inputs.append(bound)
+                if _jittor_dtype_name(bound.dtype) != _jittor_dtype_name(out_dtype):
+                    out_dtype = jt.binary_dtype_infer("add", out_dtype, bound.dtype)
+                na, nb = len(out_shape), len(bound.shape)
+                nd = max(na, nb)
+                merged = []
+                for k in range(nd):
+                    da = out_shape[na - nd + k] if k >= nd - na else 1
+                    db = ori_int(bound.shape[nb - nd + k]) if k >= nd - nb else 1
+                    if da == db:
+                        merged.append(da)
+                    elif da == 1:
+                        merged.append(db)
+                    elif db == 1:
+                        merged.append(da)
+                    else:
+                        raise RuntimeError(f"clamp: shapes {out_shape} and {list(bound.shape)} are not broadcastable")
+                out_shape = merged
+            elif (bound is not None
+                  and "float" not in _jittor_dtype_name(out_dtype)
+                  and isinstance(bound, numbers.Real)
+                  and not isinstance(bound, numbers.Integral)):
+                out_dtype = "float32"
+        out_shape_t = tuple(out_shape)
+        needs_grad = (not jt.flags.no_grad) and any(not v.is_stop_grad() for v in var_inputs)
+        if not needs_grad:
+            if (out_shape_t == tuple(ori_int(s) for s in x.shape)
+                    and _jittor_dtype_name(out_dtype) == _jittor_dtype_name(x.dtype)):
+                return x
+            return _zeros_with_frontend(x, out_shape_t, out_dtype)
+
+        class _EmptyClamp(jt.Function):
+            def execute(self, *args):
+                self._inputs = args
+                out = _zeros_with_frontend(args[0], out_shape_t, out_dtype)
+                out.start_grad()
+                return out
+
+            def grad(self, grad_output):
+                grads = []
+                for a in self._inputs:
+                    if a.is_stop_grad():
+                        grads.append(None)
+                    else:
+                        grads.append(_zeros_with_frontend(a, tuple(ori_int(s) for s in a.shape), a.dtype))
+                return tuple(grads) if len(grads) > 1 else grads[0]
+
+        return _EmptyClamp.apply(*var_inputs)
     # An integer tensor between two Python ints in order -- index clamping,
     # the common call -- needs none of the promotion below. The bounds still
     # go through `jt.unary` at x's dtype exactly as `prepare_bound` sends
@@ -1216,6 +1488,20 @@ def _clamp_cpu(x, min_v=None, max_v=None):
 _register_kernel("clamp", "*", _clamp_cpu)
 
 def clamp(x, min_v=None, max_v=None):
+    # Unified differentiable backend clamp for scalar float/int bounds.
+    # Preserve pending binary.add chains so downstream residual_layer_norm
+    # and elementwise fusion can absorb clamp(a + b, lo, hi).
+    if (isinstance(x, Var) and (min_v is not None or max_v is not None)
+            and not (not x.is_finished and x._producer_op() == "binary.add")
+            and (min_v is None or (isinstance(min_v, (ori_int, ori_float)) and not isinstance(min_v, ori_bool)))
+            and (max_v is None or (isinstance(max_v, (ori_int, ori_float)) and not isinstance(max_v, ori_bool)))):
+        lo = 0.0 if min_v is None else ori_float(min_v)
+        hi = 0.0 if max_v is None else ori_float(max_v)
+        cflags = (1 if min_v is not None else 0) | (2 if max_v is not None else 0)
+        if (not (cflags == 3 and lo > hi)) and (lo == lo) and (hi == hi):
+            res = _BACKEND_UNARY_EXT(x, 27, lo, hi, cflags)
+            if res is not None:
+                return res
     # `_clamp_cpu`'s graph built natively, when nothing but `_clamp_cpu` could
     # be dispatched to. The native path declines (NotImplemented) for any
     # input it does not render exactly -- a Var or numpy bound, a bool, an
@@ -1274,6 +1560,10 @@ def _outer_cpu(x, y):
 _register_kernel("outer", "*", _outer_cpu)
 
 def outer(x, y):
+    if isinstance(x, Var) and isinstance(y, Var) and x.ndim == 1 and y.ndim == 1:
+        res = _BACKEND_LINALG_PAIR(x, y, 0, 0)
+        if res is not None:
+            return res
     return _try_dispatch("outer", x, y)
 
 Var.outer = outer
@@ -1421,6 +1711,16 @@ Var.type_as = type_as
 Var.astype = Var.cast
 
 def masked_fill(x, mask, value):
+    if (
+        isinstance(x, Var)
+        and isinstance(mask, Var)
+        and isinstance(value, (ori_int, ori_float, ori_bool))
+        and x.shape == mask.shape
+        and (_jittor_dtype_name(x.dtype) != "int64" or not isinstance(value, ori_int) or abs(value) <= (1 << 53))
+    ):
+        res = _BACKEND_MASKED_FILL(x, mask, ori_float(value))
+        if res is not None:
+            return res
     import jittor as jt
     return jt.ternary(mask, value, x)
 
@@ -1876,6 +2176,8 @@ def format(v, spec):
 Var.__format__ = format
 
 def get_len(var):
+    if len(var.shape) == 0:
+        raise TypeError("len() of a 0-d tensor")
     return var.shape[0]
 
 Var.__len__ = get_len

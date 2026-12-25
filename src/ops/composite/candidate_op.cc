@@ -18,7 +18,7 @@ CandidateOp::CandidateOp(Var* x, string&& fail_cond, NanoString dtype) : x(x), f
 }
 
 void CandidateOp::infer_shape() {
-    y->set_shape({-x->shape[0]});
+    y->set_shape({-std::abs(x->shape[0])});
 }
 
 void CandidateOp::jit_prepare(JK& jk) {

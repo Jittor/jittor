@@ -108,9 +108,24 @@ def _torch_t(input):
     axes = (1, 0) if input.ndim == 2 else tuple(range(input.ndim))
     return _permutation_view(input, axes)
 
+_SIZE_CLS = None
+
+
 def _torch_size(self, dim=None):
     if dim is not None:
-        return self.shape[dim]
+        nd = len(self.shape)
+        idx = int(dim)
+        if idx < 0:
+            idx += nd
+        if idx < 0 or idx >= nd:
+            raise IndexError(
+                f"Dimension out of range (expected to be in range of [{-nd}, {nd - 1}], but got {dim})"
+                if nd > 0 else f"Dimension specified as {dim} but tensor has no dimensions"
+            )
+        return self.shape[idx]
+    size_cls = _SIZE_CLS
+    if size_cls is not None:
+        return size_cls(self.shape)
     _context = get_install_context(jt)
     _native = _context.state["tensor_shape_api"]
     _Size = _native['_Size']
@@ -128,7 +143,8 @@ def _bitcast(self, dt):
     import numpy as _np
     if True:
         _np_view_of = {"bool": _np.bool_, "uint8": _np.uint8, "int8": _np.int8, "uint16": _np.uint16,
-                       "int16": _np.int16, "int32": _np.int32, "int64": _np.int64,
+                       "int16": _np.int16, "uint32": _np.uint32, "int32": _np.int32,
+                       "uint64": _np.uint64, "int64": _np.int64,
                        "float16": _np.float16, "bfloat16": _np.uint16,
                        "float32": _np.float32, "float64": _np.float64}
     ds = getattr(dt, "name", str(dt)).replace("torch.", "")
@@ -163,17 +179,88 @@ _FAST_STORAGE_PERMUTE = None
 
 
 def _torch_reshape(self, *shape, **_kw):
-    if getattr(self, "_torch_wrapper_meta", None) is not None and not _kw:
-        from ...wrapper_subclass import _w_reshape
-        return _w_reshape(self, *shape)
+    if not _kw:
+        d = getattr(self, "__dict__", None)
+        if not d or "_torch_wrapper_meta" not in d:
+            if _FAST_VIEW is not None:
+                out = _FAST_VIEW(self, shape)
+                if out is not None:
+                    return out
+        elif d["_torch_wrapper_meta"] is not None:
+            from ...wrapper_subclass import _w_reshape
+            return _w_reshape(self, *shape)
     return _reshape_or_view(self, shape, _kw, allow_copy=True)
 
 
 def _torch_view(self, *shape, **_kw):
-    if getattr(self, "_torch_wrapper_meta", None) is not None and not _kw:
-        from ...wrapper_subclass import _w_view
-        return _w_view(self, *shape)
+    if not _kw:
+        d = getattr(self, "__dict__", None)
+        if not d or "_torch_wrapper_meta" not in d:
+            if _FAST_VIEW is not None:
+                out = _FAST_VIEW(self, shape)
+                if out is not None:
+                    return out
+        elif d["_torch_wrapper_meta"] is not None:
+            from ...wrapper_subclass import _w_view
+            return _w_view(self, *shape)
     return _reshape_or_view(self, shape, _kw, allow_copy=False)
+
+
+def _can_view_strides(old_shape, old_strides, new_shape):
+    """Match src/ops/composite/reshape_op.cc stride-view check without throwing."""
+    nd = len(old_shape)
+    if nd == 0:
+        return True
+    vd = len(new_shape) - 1
+    chunk_stride = old_strides[nd - 1]
+    old_count = 1
+    new_count = 1
+    for d in range(nd - 1, -1, -1):
+        old_count *= old_shape[d]
+        if d and (old_shape[d - 1] == 1 or old_strides[d - 1] == old_count * chunk_stride):
+            continue
+        while vd >= 0 and (new_count < old_count or new_shape[vd] == 1):
+            new_count *= new_shape[vd]
+            vd -= 1
+        if new_count != old_count:
+            return False
+        if d:
+            chunk_stride = old_strides[d - 1]
+        old_count = 1
+        new_count = 1
+    return vd == -1
+
+
+def _resolve_reshape_target(self, shape):
+    target = shape[0] if len(shape) == 1 and isinstance(shape[0], (tuple, list, jt.NanoVector)) else shape
+    out = []
+    infer = -1
+    known = 1
+    for i, s in enumerate(target):
+        if isinstance(s, int):
+            v = s
+        elif isinstance(s, jt.Var):
+            v = int(s.item())
+        else:
+            return None
+        if v == -1:
+            if infer >= 0:
+                return None
+            infer = i
+            out.append(-1)
+        elif v < 0:
+            return None
+        else:
+            known *= v
+            out.append(v)
+    total = int(self.numel())
+    if infer >= 0:
+        if known == 0 or total % known != 0:
+            return None
+        out[infer] = total // known
+    elif known != total:
+        return None
+    return tuple(out)
 
 
 def _reshape_or_view(self, shape, _kw, *, allow_copy):
@@ -205,6 +292,11 @@ def _reshape_or_view(self, shape, _kw, *, allow_copy):
         return _bitcast(self, shape[0])
     if len(shape) == 1 and isinstance(shape[0], tuple) and type(shape[0]) is not tuple:
         shape = (tuple(int(s) for s in shape[0]),)
+    if shape and allow_copy and not self._storage_is_contiguous():
+        resolved = _resolve_reshape_target(self, shape)
+        if resolved is not None and int(self.numel()) > 0:
+            if not _can_view_strides(tuple(self.shape), tuple(self._storage_strides()), resolved):
+                return jt.ops.reshape(self.contiguous(), resolved)
     try:
         return _orig_reshape(self, *shape)
     except RuntimeError as error:
@@ -290,17 +382,14 @@ def _torch_var_sum(self, *a, **k):
         # reduce rejects every dim on a 0-D Var. torchmetrics reduces 0-D
         # statistics this way.
         requested = k.get("dim", k.get("dims"))
-        dims = (requested if isinstance(requested, (tuple, list))
-                else (requested,))
-        if all(int(dim) in (0, -1) for dim in dims):
-            result = self.reshape((1,)) if k.get("keepdims") else self
-            if out is not None:
-                out.assign(result)
+        _validate_scalar_reduce_dims(requested)
+        result = self.clone()
+        if out is not None:
+            if tuple(out.shape) != tuple(result.shape):
+                out.assign(result.cast(out.dtype))
                 return out
-            return result
-        raise IndexError(
-            "Dimension out of range (expected to be in range of [-1, 0], "
-            "but got %d)" % int(dims[0]))
+            return out.copy_(result)
+        return result
     if out is None and dt is None and self.ndim == 4 and jt.flags.no_grad:
         if (a == (-1,) and not k) or (not a and k == {"dim": -1}):
             from jittor.backends.cuda.kernels.nn.grid_sample_cuda import try_reduce_sampled_grids
@@ -326,22 +415,18 @@ def _torch_sum(input, *a, **k):
         return _torch_var_sum(input, *a, **k)
     if getattr(input, "is_nested", False) and hasattr(input, "sum"):
         return input.sum(*a, **k)
+    if getattr(input, "is_sparse", False) and hasattr(input, "sum"):
+        return input.sum(*a, **k)
     return _orig_module_sum(input, *a, **k)
 
 
 def _torch_mean(input, *a, **k):
-    """torch.mean with torch's dim spellings.
-
-    The Tensor method normalizes a tuple/list of dims onto jittor's ``dims``
-    overload, but the module-level spelling still referred to the native
-    function, which rejects ``torch.mean(x, dim=[1, 2, 3])`` (torchmetrics'
-    SpatialCorrelationCoefficient reduces four axes this way).
-    """
+    """torch.mean with torch's dim, dtype, out, and 0-D scalar semantics."""
     _context = get_install_context(jt)
     Var = _context.state["Var"]
     _orig_module_mean = _context.state["tensor_shape_api"]['_orig_module_mean']
     if isinstance(input, (Var, jt.Var)):
-        a, k = _norm_reduce_kw(a, k)
+        return _method_mean(input, *a, **k)
     return _orig_module_mean(input, *a, **k)
 
 
@@ -350,11 +435,84 @@ def _index_add_inplace(self, dim, index, source, *, alpha=1):
         fast = _try_index_add_inplace_cuda(self, dim, index, source, alpha=alpha)
         if fast is not None:
             return fast
+    _dt = str(self.dtype).replace("torch.", "")
+    if (jt.compiler.has_acl and jt.flags.use_cuda
+            and isinstance(index, jt.Var) and isinstance(source, jt.Var)
+            and bool(getattr(self, "is_cuda", False))
+            and bool(getattr(index, "is_cuda", False))
+            and bool(getattr(source, "is_cuda", False))
+            and not jt.flags.amp_reg
+            and index.ndim == 1 and self.ndim == source.ndim
+            and self.dtype == source.dtype
+            and _dt in ("float32", "float16", "bfloat16", "int32", "int64")):
+        d = int(dim) + self.ndim if int(dim) < 0 else int(dim)
+        if (0 <= d < self.ndim and int(source.shape[d]) == int(index.shape[0])
+                and all(int(source.shape[a]) == int(self.shape[a]) for a in range(self.ndim) if a != d)):
+            if int(index.shape[0]) == 0:
+                return self
+            src = source if alpha == 1 else (source * alpha).cast(self.dtype)
+            idx = index if _jittor_dtype_name(index.dtype) in ("int32", "int64") else index.cast("int32")
+            from jittor.backends.acl.kernels.ops.gather_scatter_op import IndexAddACL
+            if jt.flags.no_grad or (self.is_stop_grad() and src.is_stop_grad()):
+                res = IndexAddACL._emit(self.contiguous(), d, idx.contiguous(), src.contiguous())
+            else:
+                res = IndexAddACL()(self.contiguous(), d, idx.contiguous(), src.contiguous())
+            return _ip(self, res)
     # Through the Tensor in-place owner, not the native `index_add_`: that one
     # assigns without the requires-grad bookkeeping, so the written sources
     # dropped out of the graph whenever the target did not already require grad.
     return _ip(self, self.index_add(dim, index, source, alpha=alpha))
 
+
+def _scatter_inplace(self, dim, index, src=None, reduce=None, *, value=None):
+    if src is None:
+        if value is None:
+            raise TypeError("scatter_() missing required argument 'src' or 'value'")
+        src = value
+    elif value is not None:
+        raise TypeError("scatter_() received both 'src' and 'value'")
+    if (type(dim) is int and -(1 << 63) <= dim < (1 << 63)
+            and (reduce is None or (type(reduce) is str and reduce in ("void", "add")))):
+        rocm_eager = getattr(jt.core, "_rocm_eager_scatter_inplace", None)
+        if rocm_eager is not None:
+            res = rocm_eager(self, dim, index, src, reduce == "add")
+            if res is not None:
+                return res
+    _sd = self.__dict__
+    if (jt.flags.no_grad and not jt.flags.amp_reg and self.placement_backend in (1, 2)
+            and (not _sd or (len(_sd) == 1 and "_jittor_torch_ext_mutable" in _sd))
+            and not self._is_view()
+            and (reduce is None or reduce in ("void", "add"))
+            and isinstance(index, jt.Var) and isinstance(src, jt.Var)):
+        eager = getattr(jt.core, "_cuda_eager_scatter_inplace", None)
+        if eager is not None:
+            d = dim + self.ndim if dim < 0 else dim
+            if (0 <= d < self.ndim and self.dtype == src.dtype
+                    and tuple(index.shape) == tuple(src.shape)
+                    and all(index.shape[a] == self.shape[a] for a in range(self.ndim) if a != d)):
+                res = eager(self, d, index, src, reduce == "add")
+                if res is not None:
+                    return res
+    return _ip(self, self.scatter(dim, index, src, reduce=reduce))
+
+
+def _scatter_add_inplace(self, dim, index, src):
+    return _scatter_inplace(self, dim, index, src, reduce="add")
+
+
+
+def _validate_scalar_reduce_dims(requested):
+    dims = requested if isinstance(requested, (tuple, list)) else (requested,)
+    seen = False
+    for dim in dims:
+        d = int(dim)
+        if d not in (0, -1):
+            raise IndexError(
+                "Dimension out of range (expected to be in range of [-1, 0], "
+                "but got %d)" % d)
+        if seen:
+            raise RuntimeError("dim 0 appears multiple times in the list of dims")
+        seen = True
 
 
 def _plain_reduce(name, self, *a, **k):
@@ -395,10 +553,31 @@ def _reduction_dtype(name, requested):
 def _method_mean(self, *a, **k):
     # torch casts the input before reducing when dtype is supplied. The native
     # reduction has no dtype keyword, and passing it through raises TypeError.
+    out = k.pop('out', None)
     reduce_dtype = k.pop('dtype', None)
+    if reduce_dtype is None and len(a) == 1 and _looks_like_dtype(a[0]):
+        reduce_dtype = a[0]
+        a = a[1:]
+    if out is not None:
+        if reduce_dtype is not None and _reduction_dtype('mean', reduce_dtype) != _jittor_dtype_name(out.dtype):
+            raise RuntimeError("mean(): dtype must match the dtype of out")
+        if reduce_dtype is None:
+            reduce_dtype = out.dtype
     if reduce_dtype is not None:
         self = self.cast(_reduction_dtype('mean', reduce_dtype))
-    if (self.ndim == 4 and jt.flags.use_cuda and jt.flags.no_grad
+    if self.ndim == 0:
+        _, k_norm = _norm_reduce_kw(a, dict(k))
+        if 'dim' in k_norm or 'dims' in k_norm:
+            requested = k_norm.get('dim', k_norm.get('dims'))
+            _validate_scalar_reduce_dims(requested)
+        result = self.clone()
+        if out is not None:
+            if tuple(out.shape) != tuple(result.shape):
+                out.assign(result.cast(out.dtype))
+                return out
+            return out.copy_(result)
+        return result
+    if (out is None and self.ndim == 4 and jt.flags.use_cuda and jt.flags.no_grad
             and not jt.flags.amp_reg and not self._storage_is_contiguous()):
         dim = a[0] if len(a) >= 1 else k.get('dim', k.get('axis', None))
         keepdim = a[1] if len(a) >= 2 else bool(k.get('keepdim', k.get('keepdims', False)))
@@ -409,18 +588,50 @@ def _method_mean(self, *a, **k):
             fast = try_nhwc_channel_mean_cuda(self)
             if fast is not None:
                 return fast
-    return _plain_reduce('mean', self, *a, **k)
+    result = _plain_reduce('mean', self, *a, **k)
+    if out is not None:
+        if tuple(out.shape) != tuple(result.shape):
+            out.assign(result.cast(out.dtype))
+            return out
+        return out.copy_(result)
+    return result
 
 
 def _method_prod(self, *a, **k):
+    out = k.pop('out', None)
     reduce_dtype = k.pop('dtype', None)
+    if reduce_dtype is None and len(a) == 1 and _looks_like_dtype(a[0]):
+        reduce_dtype = a[0]
+        a = a[1:]
+    if out is not None:
+        if reduce_dtype is not None and _reduction_dtype('prod', reduce_dtype) != _jittor_dtype_name(out.dtype):
+            raise RuntimeError("prod(): dtype must match the dtype of out")
+        if reduce_dtype is None:
+            reduce_dtype = out.dtype
+    if reduce_dtype is None and _jittor_dtype_name(self.dtype) in (
+            "bool", "uint8", "int8", "uint16", "int16", "uint32", "int32", "uint64"):
+        reduce_dtype = "int64"
     if reduce_dtype is not None:
-        reduce_dtype = _reduction_dtype('prod', reduce_dtype)
+        reduce_dtype = reduce_dtype if isinstance(reduce_dtype, str) else _reduction_dtype('prod', reduce_dtype)
         self = self.cast(reduce_dtype)
+    if self.ndim == 0:
+        a_norm, k_norm = _norm_reduce_kw(a, dict(k))
+        requested = k_norm.get('dim', k_norm.get('dims'))
+        if requested is None and a_norm:
+            requested = a_norm[0]
+        if requested is not None:
+            _validate_scalar_reduce_dims(requested)
+        result = self.clone()
+        if out is not None:
+            if tuple(out.shape) != tuple(result.shape):
+                out.assign(result.cast(out.dtype))
+                return out
+            return out.copy_(result)
+        return result
     # Fast warp-per-row CUDA path for single last-dim prod reductions
     dim = a[0] if len(a) >= 1 else k.get('dim', k.get('axis', None))
     keepdim = a[1] if len(a) >= 2 else bool(k.get('keepdim', k.get('keepdims', False)))
-    if isinstance(dim, int) and len(a) <= 2:
+    if out is None and isinstance(dim, int) and len(a) <= 2:
         eager_fn = getattr(jt.core, "_cuda_eager_prod", None)
         if eager_fn is not None:
             eager = eager_fn(self, dim, bool(keepdim))
@@ -440,6 +651,11 @@ def _method_prod(self, *a, **k):
     # result dtype as well as the input cast.
     if reduce_dtype is not None and _jittor_dtype_name(result.dtype) != reduce_dtype:
         result = result.cast(reduce_dtype)
+    if out is not None:
+        if tuple(out.shape) != tuple(result.shape):
+            out.assign(result.cast(out.dtype))
+            return out
+        return out.copy_(result)
     return result
 
 
@@ -513,7 +729,187 @@ def _shape_relu(self):
 
 
 def _shape_relu_(self):
-    return nn.relu(self)
+    return _ip(self, nn.relu(self))
+
+
+def _shape_absolute(self):
+    return self.abs()
+
+
+def _shape_absolute_(self):
+    return _ip(self, self.abs())
+
+
+def _shape_resize_(self, *size, memory_format=None):
+    if len(size) == 1 and isinstance(size[0], (tuple, list, jt.NanoVector)):
+        target_shape = tuple(int(s) for s in size[0])
+    else:
+        target_shape = tuple(int(s) for s in size)
+    fmt = None if memory_format is None else str(memory_format).replace("torch.", "")
+    if fmt == "channels_last" and len(target_shape) != 4:
+        raise RuntimeError("required rank 4 tensor to use channels_last format")
+    if fmt == "channels_last_3d" and len(target_shape) != 5:
+        raise RuntimeError("required rank 5 tensor to use channels_last_3d format")
+    cur_shape = tuple(int(s) for s in self.shape)
+    if cur_shape == target_shape:
+        if fmt not in ("channels_last", "channels_last_3d"):
+            return self
+        if self.is_contiguous(memory_format=fmt):
+            return self
+    old_n = int(self.numel())
+    new_n = 1
+    for s in target_shape:
+        if s < 0:
+            raise RuntimeError(f"Trying to resize storage to negative size {target_shape}")
+        new_n *= s
+    from jittor._core.var import device_scope_like
+
+    def _raw_flat_storage(tensor):
+        if tensor._storage_is_contiguous():
+            return jt.Var.copy(tensor).reshape((-1,))
+        if tensor.ndim == 4 and tensor.is_contiguous(memory_format="channels_last"):
+            return jt.Var.copy(tensor._storage_permute((0, 2, 3, 1))).reshape((-1,))
+        if tensor.ndim == 5 and tensor.is_contiguous(memory_format="channels_last_3d"):
+            return jt.Var.copy(tensor._storage_permute((0, 2, 3, 4, 1))).reshape((-1,))
+        return jt.Var.copy(tensor.contiguous()).reshape((-1,))
+
+    def _apply_format(flat_buf):
+        if fmt == "channels_last":
+            nhwc = (target_shape[0], target_shape[2], target_shape[3], target_shape[1])
+            return flat_buf.reshape(nhwc)._storage_permute((0, 3, 1, 2))
+        if fmt == "channels_last_3d":
+            ndhwc = (target_shape[0], target_shape[2], target_shape[3], target_shape[4], target_shape[1])
+            return flat_buf.reshape(ndhwc)._storage_permute((0, 4, 1, 2, 3))
+        return flat_buf.reshape(target_shape)
+
+    def _bind_layout_view(target_var, sliced):
+        if fmt == "channels_last":
+            nhwc = (target_shape[0], target_shape[2], target_shape[3], target_shape[1])
+            base_nhwc = sliced.reshape(nhwc)
+            new_view = base_nhwc._storage_permute((0, 3, 1, 2))
+            target_var._rebind_detached(new_view)
+            target_var._set_transpose_view_of(base_nhwc, (0, 3, 1, 2))
+        elif fmt == "channels_last_3d":
+            ndhwc = (target_shape[0], target_shape[2], target_shape[3], target_shape[4], target_shape[1])
+            base_ndhwc = sliced.reshape(ndhwc)
+            new_view = base_ndhwc._storage_permute((0, 4, 1, 2, 3))
+            target_var._rebind_detached(new_view)
+            target_var._set_transpose_view_of(base_ndhwc, (0, 4, 1, 2, 3))
+        else:
+            new_view = (
+                sliced
+                if tuple(int(d) for d in sliced.shape) == target_shape
+                else sliced.reshape(target_shape)
+            )
+            target_var._rebind_detached(new_view)
+            target_var._set_storage_view_of(sliced, False)
+
+    base_fn = getattr(self, "_storage_view_base_object", None)
+    root = base_fn() if callable(base_fn) else None
+    base_id = int(getattr(self, "_view_base_id", lambda: -1)())
+    is_view = (root is not None and root is not self) or bool(
+        getattr(self, "_has_view_provenance", lambda: False)()
+    )
+    if root is not None and root is not self and base_id >= 0:
+        root_id = int(getattr(root, "id", -2))
+        is_phys = bool(getattr(self, "_storage_view_is_physical", lambda: False)())
+        same_dtype = _jittor_dtype_name(root.dtype) == _jittor_dtype_name(self.dtype)
+        same_dev = getattr(root, "device", None) == getattr(self, "device", None)
+        if root_id == base_id and is_phys and same_dtype and same_dev and bool(root.is_contiguous()):
+            if old_n > 0:
+                self_ptr = int(self.untyped_storage().data_ptr())
+                root_ptr = int(root.untyped_storage().data_ptr())
+                same_alloc = self_ptr != 0 and self_ptr == root_ptr
+            else:
+                same_alloc = True
+            if same_alloc:
+                rel_offset = int(self.storage_offset()) - int(root.storage_offset())
+                if rel_offset >= 0 and rel_offset + new_n <= int(root.numel()):
+                    with device_scope_like(self, prefer_reference=True):
+                        flat_root = root if root.ndim == 1 else root.reshape((-1,))
+                        sliced = (
+                            flat_root
+                            if rel_offset == 0 and new_n == int(flat_root.numel())
+                            else flat_root[rel_offset : rel_offset + new_n]
+                        )
+                        _bind_layout_view(self, sliced)
+                    if hasattr(self, "_jittor_torch_meta_layout"):
+                        del self._jittor_torch_meta_layout
+                    return self
+    if is_view:
+        flat_fn = getattr(self, "_storage_flat_view", None)
+        is_phys = bool(getattr(self, "_storage_view_is_physical", lambda: False)())
+        if callable(flat_fn) and is_phys:
+            from ...frontend import tensor_frontend
+            with device_scope_like(self, prefer_reference=True):
+                with tensor_frontend(type(self), like=self):
+                    flat_origin = flat_fn()
+                abs_offset = int(self.storage_offset())
+                flat_n = int(flat_origin.numel())
+                self_ptr = int(self.untyped_storage().data_ptr())
+                flat_ptr = int(flat_origin.untyped_storage().data_ptr())
+                if (_jittor_dtype_name(flat_origin.dtype) == _jittor_dtype_name(self.dtype)
+                        and self_ptr != 0 and self_ptr == flat_ptr
+                        and abs_offset >= 0 and abs_offset + new_n <= flat_n):
+                    sliced = (
+                        flat_origin
+                        if abs_offset == 0 and new_n == flat_n
+                        else flat_origin[abs_offset : abs_offset + new_n]
+                    )
+                    _bind_layout_view(self, sliced)
+                    if hasattr(self, "_jittor_torch_meta_layout"):
+                        del self._jittor_torch_meta_layout
+                    return self
+    if not is_view:
+        flat_fn = getattr(self, "_storage_flat_view", None)
+        reanchor_fn = getattr(self, "_reanchor_views_to_flat", None)
+        if callable(flat_fn) and callable(reanchor_fn):
+            from ...frontend import tensor_frontend
+            with device_scope_like(self, prefer_reference=True):
+                with tensor_frontend(type(self), like=self):
+                    flat = flat_fn()
+                rel_offset = int(self.storage_offset())
+                flat_n = int(flat.numel())
+                if (_jittor_dtype_name(flat.dtype) == _jittor_dtype_name(self.dtype)
+                        and rel_offset >= 0 and rel_offset + new_n <= flat_n
+                        and reanchor_fn(flat)):
+                    sliced = (
+                        flat
+                        if rel_offset == 0 and new_n == flat_n
+                        else flat[rel_offset : rel_offset + new_n]
+                    )
+                    _bind_layout_view(self, sliced)
+                    if hasattr(self, "_jittor_torch_meta_layout"):
+                        del self._jittor_torch_meta_layout
+                    return self
+        if new_n == old_n and fmt not in ("channels_last", "channels_last_3d"):
+            self.assign(self.reshape(target_shape))
+            if hasattr(self, "_jittor_torch_meta_layout"):
+                del self._jittor_torch_meta_layout
+            return self
+    with device_scope_like(self, prefer_reference=True):
+        buf = jt.empty((new_n,), dtype=self.dtype).stop_grad()
+        keep = min(old_n, new_n)
+        if keep > 0:
+            flat = _raw_flat_storage(self)
+            buf[:keep] = flat[:keep]
+        new_val = _apply_format(buf)
+    if is_view:
+        self._rebind_detached(new_val)
+    else:
+        self.assign(new_val)
+    if hasattr(self, "_jittor_torch_meta_layout"):
+        del self._jittor_torch_meta_layout
+    return self
+
+
+def _shape_dim_order(self, *, ambiguity_check=False):
+    nd = int(self.ndim)
+    if nd <= 1:
+        return tuple(range(nd))
+    shape = tuple(int(s) for s in self.shape)
+    strides = tuple(int(s) for s in self.stride())
+    return tuple(sorted(range(nd), key=lambda d: (-strides[d], -shape[d], d)))
 
 
 def _shape_eq(self, other):
@@ -562,7 +958,10 @@ def _shape_square(self):
 
 
 def _shape_square_(self):
-    return self.assign(self * self)
+    from .method_api import _inplace_saved_input, _ip
+    self._check_inplace_autograd()
+    src = _inplace_saved_input(self, self)
+    return _ip(self, src * src, preserve_storage=True)
 
 
 def _shape_clamp_min(self, v):

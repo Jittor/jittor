@@ -143,6 +143,32 @@ def test_clear_keeps_live_child_replacement_during_gradient_release(device):
     assert previous.weight.grad is previous_grad
 
 
+@pytest.mark.parametrize("use_optimizer", [False, True])
+def test_last_local_gradient_can_replace_child_before_recursion(device, use_optimizer):
+    model = torch.nn.Module()
+    model.local = torch.nn.Parameter(torch.ones(2, device=device))
+    previous, replacement = _model(device), _model(device)
+    model.child = previous
+    params = [model.local, previous.weight, replacement.weight]
+    if use_optimizer:
+        optimizer = torch.optim.SGD(params, lr=.25)
+    for parameter in params:
+        parameter.grad = torch.ones_like(parameter)
+    retained = previous.weight.grad
+    owner = weakref.ref(model)
+    released = weakref.finalize(model.local.grad, lambda: setattr(owner(), "child", replacement))
+
+    model.zero_grad()
+
+    assert not released.alive and model.local.grad is None
+    assert model.child is replacement and replacement.weight.grad is None
+    assert previous.weight.grad is retained
+    if use_optimizer:
+        optimizer.step()
+        np.testing.assert_array_equal(_array(previous.weight), [[.75, 1.75]])
+        np.testing.assert_array_equal(_array(replacement.weight), [[1., 2.]])
+
+
 def test_clear_preserves_per_parameter_truthiness(device):
     model = torch.nn.Linear(2, 1, device=device)
     for parameter in model.parameters():
@@ -156,3 +182,65 @@ def test_clear_preserves_per_parameter_truthiness(device):
     model.zero_grad(set_to_none=set_to_none)
     assert set_to_none.calls == 2
     assert all(parameter.grad is None for parameter in model.parameters())
+
+
+@pytest.mark.parametrize("populated", [False, True])
+@pytest.mark.parametrize("sibling", [False, True])
+def test_clear_releases_gradient_before_visiting_child(device, populated, sibling):
+    model = torch.nn.Module()
+    model.first = _model(device) if sibling else torch.nn.Parameter(torch.ones(2, device=device))
+    first = model.first.weight if sibling else model.first
+    previous = _model(device)
+    model.child = previous if populated else torch.nn.Identity()
+    replacement = _model(device)
+    params = [first, previous.weight, replacement.weight]
+    optimizer = torch.optim.SGD(params, lr=.1)
+    for parameter in params:
+        parameter.grad = torch.ones_like(parameter)
+    old_grad = previous.weight.grad
+    released = weakref.finalize(first.grad, setattr, model, "child", replacement)
+    model.zero_grad()
+    assert not released.alive
+    assert model.child is replacement
+    assert replacement.weight.grad is None
+    assert previous.weight.grad is old_grad
+    optimizer.step()
+    np.testing.assert_allclose(_array(previous.weight), [[.9, 1.9]])
+    np.testing.assert_array_equal(_array(replacement.weight), [[1., 2.]])
+
+
+def test_clear_chooses_per_populated_gradient(device):
+    model = torch.nn.Module()
+    model.first = torch.nn.Parameter(torch.ones(1, device=device))
+    model.unused = torch.nn.Parameter(torch.ones(1, device=device))
+    model.last = torch.nn.Parameter(torch.ones(1, device=device))
+    model.first.grad = torch.ones_like(model.first)
+    model.last.grad = torch.ones_like(model.last)
+    retained = model.last.grad
+
+    class FirstOnly:
+        calls = 0
+
+        def __bool__(self):
+            self.calls += 1
+            return self.calls == 1
+
+    decision = FirstOnly()
+    model.zero_grad(set_to_none=decision)
+    assert decision.calls == 2
+    assert model.first.grad is None and model.unused.grad is None
+    assert model.last.grad is retained
+    np.testing.assert_array_equal(_array(retained), [0.])
+
+
+def test_clear_propagates_parameter_decision_errors(device):
+    model = _model(device)
+    retained = model.weight.grad = torch.ones_like(model.weight)
+
+    class Invalid:
+        def __bool__(self):
+            raise ValueError("invalid clear decision")
+
+    with pytest.raises(ValueError, match="invalid clear decision"):
+        model.zero_grad(set_to_none=Invalid())
+    assert model.weight.grad is retained

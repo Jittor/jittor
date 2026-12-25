@@ -59,4 +59,37 @@ namespace jittor
     public:
         AvgpoolBackwardOpRunner();
     };
+
+    class Avgpool3dOpRunner : public BaseOpRunner
+    {
+    protected:
+        void executeOp(AclOpRegistry::const_iterator &it) override;
+    public:
+        Avgpool3dOpRunner();
+    };
+
+    class Avgpool3dBackwardOpRunner : public BaseOpRunner
+    {
+    protected:
+        void executeOp(AclOpRegistry::const_iterator &it) override;
+    public:
+        Avgpool3dBackwardOpRunner();
+    };
+
+    class Maxpool3dOpRunner : public BaseOpRunner
+    {
+    protected:
+        void executeOp(AclOpRegistry::const_iterator &it) override;
+    public:
+        Maxpool3dOpRunner();
+    };
+
+    class Maxpool3dBackwardOpRunner : public BaseOpRunner
+    {
+    protected:
+        void executeOp(AclOpRegistry::const_iterator &it) override;
+    public:
+        Maxpool3dBackwardOpRunner();
+    };
+
 }

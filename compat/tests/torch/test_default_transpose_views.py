@@ -4,12 +4,15 @@ The same assertions run against independent Torch, without a view opt-in flag.
 """
 
 import gc
+import os
+import sys
 import weakref
 
 import numpy as np
 import pytest
 import torch
 
+from _helpers.child_process import run_python_child
 from _rng_init_support import _array, preserve_random_streams, require_rng_device
 
 
@@ -30,13 +33,15 @@ VIEWS = ('transpose', 'permute', 't')
 
 @pytest.fixture(autouse=True)
 def no_fallback_or_native_default_change():
+    saved_flag = None
     if hasattr(torch, '_torch_compat_install_context'):
         import jittor as jt
-        assert jt.flags.transpose_storage_view == 0
+        saved_flag = jt.flags.transpose_storage_view
     with preserve_random_streams():
         yield
-    if hasattr(torch, '_torch_compat_install_context'):
-        assert jt.flags.transpose_storage_view == 0
+    if saved_flag is not None:
+        import jittor as jt
+        assert jt.flags.transpose_storage_view == saved_flag
 
 
 def source(device, *, requires_grad=True):
@@ -441,3 +446,37 @@ def test_invalid_view_observes_frozen_history_before_rejection(
     else:
         np.testing.assert_array_equal(_array(physical(gx)), _array(weights).T)
     np.testing.assert_array_equal(_array(physical(gy)), _array(weights))
+
+
+def test_torch_compat_default_flag_and_env_opt_out():
+    if not hasattr(torch, '_torch_compat_install_context'):
+        x = torch.tensor([[1., 2., 3.], [4., 5., 6.]])
+        y = x.transpose(0, 1)
+        assert y._is_view() and y._base is x and y.data_ptr() == x.data_ptr()
+        return
+
+    code = (
+        "import jittor as jt, torch; "
+        "before = int(jt.flags.transpose_storage_view); "
+        "nat = jt.array([[1., 2., 3.], [4., 5., 6.]]).transpose(1, 0); "
+        "nat_contig = int(bool(nat._storage_is_contiguous())); "
+        "x = torch.tensor([[1., 2., 3.], [4., 5., 6.]]); "
+        "y = x.transpose(0, 1); "
+        "torch_view = int(bool(y._is_view() and y._base is x and y.data_ptr() == x.data_ptr())); "
+        "after = int(jt.flags.transpose_storage_view); "
+        "print(f'TORCH_TSV:{before}:{after}:{nat_contig}:{torch_view}')"
+    )
+    for opt_out, expected in ((None, "TORCH_TSV:1:1:0:1"), ("0", "TORCH_TSV:0:0:1:1")):
+        child_env = os.environ.copy()
+        child_env["JITTOR_TORCH_SHIM"] = "1"
+        child_env.pop("JT_TRANSPOSE_STORAGE_VIEW", None)
+        child_env.pop("transpose_storage_view", None)
+        if opt_out is not None:
+            child_env["JT_TRANSPOSE_STORAGE_VIEW"] = opt_out
+        out = run_python_child(
+            ["-c", code],
+            env=child_env,
+            inherit=False,
+            check=True,
+        )
+        assert expected in out.stdout.splitlines(), (opt_out, out.stdout, out.stderr)

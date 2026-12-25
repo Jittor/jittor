@@ -43,7 +43,8 @@ void register_op_definition(OpDef definition, uint32 backend_mask = T::backend_m
     constexpr bool has_jit = !std::is_same<decltype(&T::jit_prepare), decltype(&Op::jit_prepare)>::value;
     if (native_override || !has_jit)
         kernel.native = [](Op* op) { static_cast<T*>(op)->T::run(); };
-    kernel.jit = execute_registered_jit;
+    if (has_jit)
+        kernel.jit = execute_registered_jit;
     if (backend_mask & OpBackendCpu)
         definition.implementations.emplace(BackendId::Cpu, OpImplementation{kernel, definition.codegen});
     if (backend_mask & OpBackendAccelerator) {

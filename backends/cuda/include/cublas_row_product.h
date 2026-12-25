@@ -7,6 +7,8 @@
 
 #include <cstdint>
 #include "helper_cuda.h"
+#include "runtime/device.h"
+#include "stream_compat.h"
 
 namespace jittor {
 namespace row_product {
@@ -71,7 +73,12 @@ inline bool launch(const T* input, const T* weight, const T* bias, T* output,
     const int64_t rows = columns * batches;
     constexpr int threads = 128;
     constexpr int warps = threads / 32;
-    compute<T, AddBias, Batched><<<(rows + warps - 1) / warps, threads, 0, cudaStreamPerThread>>>(
+    cudaStream_t stream = cudaStreamPerThread;
+    if (PREDICT_BRANCH_NOT_TAKEN(backend_compute_stream_has_active_user_stream())) {
+        int d = current_device();
+        stream = cuda_compute_stream(d >= 0 ? d : 0);
+    }
+    compute<T, AddBias, Batched><<<(rows + warps - 1) / warps, threads, 0, stream>>>(
         input, weight, bias, output, inner, columns, rows);
     checkCudaErrors(cudaGetLastError());
     return true;

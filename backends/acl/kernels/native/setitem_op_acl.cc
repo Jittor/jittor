@@ -68,9 +68,12 @@ namespace jittor
         CHECK(in_.size() >= 2);
         CHECK(in_[0]->is_contiguous());
         CHECK(in_[0]->size == out_[0]->size);
-        aclrtMemcpyAsync(out_[0]->mem_ptr, out_[0]->size,
-                         in_[0]->mem_ptr, in_[0]->size,
-                         ACL_MEMCPY_DEVICE_TO_DEVICE, aclstream);
+        if (out_[0]->mem_ptr != in_[0]->mem_ptr)
+        {
+            aclrtMemcpyAsync(out_[0]->mem_ptr, out_[0]->size,
+                             in_[0]->mem_ptr, in_[0]->size,
+                             ACL_MEMCPY_DEVICE_TO_DEVICE, aclstream);
+        }
         auto input_num = in_.size();
         std::vector<aclTensor *> indexTensorList = {};
         for (int i = 2; i < input_num; i++)

@@ -370,7 +370,20 @@ vector<VarHolder*> materialize_remat_outputs(const vector<VarHolder*>& outputs) 
     // waiting for a previous async submission to release that lock.
     async_exec_wait();
     ExecutorEntryScope entry;
-    auto roots = convert(outputs);
+    // Pin the exact Vars and version counters before `run_sync` releases the
+    // GIL or delivers fetch callbacks, so a concurrent holder rebind cannot
+    // cause rematerialization to alias a different tensor.
+    vector<VarPtr> pinned;
+    vector<std::shared_ptr<uint64>> versions;
+    vector<Var*> roots;
+    pinned.reserve(outputs.size());
+    versions.reserve(outputs.size());
+    roots.reserve(outputs.size());
+    for (auto* output : outputs) {
+        pinned.emplace_back(output->var);
+        versions.push_back(output->ensure_autograd_alias()->version);
+        roots.push_back(pinned.back().ptr);
+    }
     std::unique_ptr<RematerializationRetentionScope> retain;
     if (!rematerialization_has_recording_owner())
         retain = std::make_unique<RematerializationRetentionScope>(roots);
@@ -379,8 +392,9 @@ vector<VarHolder*> materialize_remat_outputs(const vector<VarHolder*>& outputs) 
     runtime_executor().run_sync(move(roots), true, false, false);
 
     vector<VarPtr> ready;
-    ready.reserve(outputs.size());
-    for (auto* output : outputs) ready.emplace_back(ready_storage_alias(output));
+    ready.reserve(pinned.size());
+    for (size_t i = 0; i < pinned.size(); ++i)
+        ready.emplace_back(ready_storage_alias_var(pinned[i].ptr, move(versions[i])));
     return make_vh_vector(move(ready));
 }
 

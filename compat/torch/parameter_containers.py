@@ -27,6 +27,23 @@ class ParameterListAdapter:
         return [(str(index), value) for index, value in enumerate(self._values)
                 if isinstance(value, cast(Any, type(self))._tensor_base)]
 
+    def _get_var_slot(self, name):
+        if isinstance(name, str) and name.isdigit() and int(name) < len(self._values):
+            return self._values[int(name)]
+        return super()._get_var_slot(name)
+
+    def _set_var_slot(self, name, value):
+        if isinstance(name, str) and name.isdigit() and int(name) < len(self._values):
+            self._values[int(name)] = value
+            return
+        super()._set_var_slot(name, value)
+
+    def _del_var_slot(self, name):
+        if isinstance(name, str) and name.isdigit() and int(name) < len(self._values):
+            del self._values[int(name)]
+            return
+        super()._del_var_slot(name)
+
     def __len__(self):
         return len(self._values)
 
@@ -87,6 +104,23 @@ class ParameterDictAdapter:
         return [(key, value) for key, value in self._values.items()
                 if isinstance(value, cast(Any, type(self))._tensor_base)]
 
+    def _get_var_slot(self, name):
+        if name in self._values:
+            return self._values[name]
+        return super()._get_var_slot(name)
+
+    def _set_var_slot(self, name, value):
+        if name in self._values or name not in self.__dict__:
+            self._values[name] = value
+            return
+        super()._set_var_slot(name, value)
+
+    def _del_var_slot(self, name):
+        if name in self._values:
+            del self._values[name]
+            return
+        super()._del_var_slot(name)
+
     def __len__(self):
         return len(self._values)
 
@@ -137,7 +171,12 @@ class ParameterDictAdapter:
         return self._values.get(key, default)
 
     def update(self, values):
-        entries = values.items() if isinstance(values, (Mapping, ParameterDictAdapter)) else values
+        if isinstance(values, Mapping) and not isinstance(values, (OrderedDict, ParameterDictAdapter)):
+            entries = sorted(values.items())
+        elif isinstance(values, (Mapping, ParameterDictAdapter)):
+            entries = values.items()
+        else:
+            entries = values
         for key, value in entries:
             self[key] = value
 

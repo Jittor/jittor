@@ -54,6 +54,7 @@ def test_backward_table_follows_the_executed_callback(device):
 
     handle = module.register_backward_hook(record)
     assert table is module._backward_hooks and len(table) == 1
+    assert table[handle.id] is record
     assert not module._backward_pre_hooks
     value = torch.ones((1, 2), device=device, requires_grad=True)
     module(value).sum().backward()

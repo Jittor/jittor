@@ -104,11 +104,12 @@ class Adagrad(Optimizer):
     def step(self, loss=None, retain_graph=False):
         self.pre_step(loss, retain_graph)
         try:
+            absent = getattr(self, "_absent_grads", ())
             # Reject every bad input before the first state/parameter write.
             for group in self.param_groups:
                 validate_adagrad_options(group)
                 for param, grad in zip(group["params"], group.get("grads", ())):
-                    if grad is None:
+                    if grad is None or id(param) in absent:
                         continue
                     _validate_tensor(param, "parameters")
                     _validate_tensor(grad, "gradients")
@@ -118,7 +119,7 @@ class Adagrad(Optimizer):
                 for param, grad, accumulator, counter in zip(
                         group["params"], group.get("grads", ()),
                         group["values"], group["_adagrad_steps"]):
-                    if grad is None:
+                    if grad is None or id(param) in absent:
                         continue
                     step = int(counter.item()) + 1
                     counter.update((counter + 1).stop_grad())

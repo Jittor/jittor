@@ -1,5 +1,6 @@
 """Pooling modules: parameter ownership and calls to stateless functions."""
 
+import jittor_core as _jittor_core
 from jittor._core.module import Module
 from ..functional.pooling.average import adaptive_avg_pool2d, avg_pool2d, avg_pool3d
 from ..functional.pooling.core_2d import _pool2d, _pool2d_parameters
@@ -13,6 +14,8 @@ from ..functional.pooling.pooling_1d import _avg_pool1d, _avg_pool1d_parameters
 from ..functional.pooling.unpool import _max_unpool2d, _max_unpool2d_parameters
 from ..functional.pooling.unpool import _max_unpool3d, _max_unpool3d_parameters
 from ..functional.pooling.entrypoints import _no_dilation
+
+
 
 
 class Pool(Module):
@@ -109,11 +112,10 @@ class AdaptiveAvgPool1d(Module):
 
 
 class MaxPool1d(Module):
-    '''1D max pooling, (N,C,L) -> (N,C,Lout). torch-compatible.
+    """Max pool the last axis of (C, L) or (N, C, L) inputs.
 
-    Implemented with reindex+reduce rather than the 2D Pool because Pool rejects a
-    size-1 spatial dim. Padding positions map out-of-bounds -> -inf so they never win
-    a max (matches torch, which pads with -inf for max pooling).'''
+    With return_indices=True, also return each maximum's position along L.
+    """
     def __init__(self, kernel_size, stride=None, padding=0, dilation=1, return_indices=None, ceil_mode=False):
         parameters = _max_pool1d_parameters(kernel_size, stride, padding, dilation, return_indices, ceil_mode)
         self.ceil_mode = parameters["ceil_mode"]
@@ -250,12 +252,13 @@ class AvgPool2d(Module):
     spellings are the same numbers.
     '''
     def __init__(self, kernel_size, stride=None, padding=0, ceil_mode=False,
-                 count_include_pad=True):
+                 count_include_pad=True, divisor_override=None):
         self.kernel_size = kernel_size
         self.stride = stride if stride is not None else kernel_size
         self.padding = padding
         self.ceil_mode = ceil_mode
         self.count_include_pad = count_include_pad
+        self.divisor_override = divisor_override
 
     def execute(self, x):
         return avg_pool2d(
@@ -265,6 +268,7 @@ class AvgPool2d(Module):
             self.padding,
             self.ceil_mode,
             self.count_include_pad,
+            divisor_override=self.divisor_override,
         )
 
 
@@ -276,12 +280,13 @@ class AvgPool3d(Module):
     2-D and 3-D members of ``jt.nn`` followed two different averaging rules.
     '''
     def __init__(self, kernel_size, stride=None, padding=0, ceil_mode=False,
-                 count_include_pad=True):
+                 count_include_pad=True, divisor_override=None):
         self.kernel_size = kernel_size
         self.stride = stride if stride is not None else kernel_size
         self.padding = padding
         self.ceil_mode = ceil_mode
         self.count_include_pad = count_include_pad
+        self.divisor_override = divisor_override
 
     def execute(self, x):
         return avg_pool3d(
@@ -291,6 +296,7 @@ class AvgPool3d(Module):
             self.padding,
             self.ceil_mode,
             self.count_include_pad,
+            divisor_override=self.divisor_override,
         )
 
 

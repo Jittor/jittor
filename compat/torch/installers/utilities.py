@@ -1,7 +1,13 @@
 """Module-level utility APIs; installation only publishes their namespace."""
+import collections.abc as _collections_abc
 import operator as _operator
+import weakref as _weakref
 from collections import OrderedDict, defaultdict
 import json
+import tempfile
+import threading
+from contextlib import contextmanager
+from pathlib import Path
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 
 import jittor as jt
@@ -141,8 +147,215 @@ class TorchDispatchMode:
     """Annotation placeholder; native dispatch does not consult this mode."""
 
 
+class UnsupportedFakeTensorException(RuntimeError):
+    """Exception raised when an op is unsupported under ``FakeTensorMode``."""
+
+
 class FakeTensorMode(_PlaceholderContext):
     """Import-compatible mode placeholder; no fake-tensor dispatch is installed."""
+
+    def is_our_fake(self, t):
+        return isinstance(t, FakeTensor) and getattr(t, "fake_mode", None) is self
+
+    def from_tensor(self, tensor, static_shapes=None, shape_env=None, **kwargs):
+        return tensor
+
+
+def _api_is_fbcode():
+    """Return False: this runtime is not Meta's internal fbcode environment."""
+    return False
+
+
+class OrderedSet(_collections_abc.MutableSet):
+    """Insertion-ordered mutable set matching ``torch.utils._ordered_set.OrderedSet``."""
+
+    __slots__ = ("_dict",)
+
+    def __init__(self, iterable=None):
+        self._dict = dict.fromkeys(iterable) if iterable is not None else {}
+
+    def __contains__(self, elem):
+        return elem in self._dict
+
+    def __iter__(self):
+        return iter(self._dict)
+
+    def __len__(self):
+        return len(self._dict)
+
+    def __reversed__(self):
+        return reversed(self._dict)
+
+    def add(self, elem):
+        self._dict[elem] = None
+
+    def discard(self, elem):
+        self._dict.pop(elem, None)
+
+    def clear(self):
+        self._dict.clear()
+
+    def copy(self):
+        return OrderedSet(self._dict)
+
+    def update(self, *others):
+        for other in others:
+            for elem in other:
+                self._dict[elem] = None
+
+    def difference_update(self, *others):
+        for other in others:
+            for elem in other:
+                self._dict.pop(elem, None)
+
+    def intersection_update(self, *others):
+        for other in others:
+            other_set = other if isinstance(other, (set, frozenset, OrderedSet)) else set(other)
+            self._dict = {k: None for k in self._dict if k in other_set}
+
+    def union(self, *others):
+        res = self.copy()
+        res.update(*others)
+        return res
+
+    def intersection(self, *others):
+        res = self.copy()
+        res.intersection_update(*others)
+        return res
+
+    def difference(self, *others):
+        res = self.copy()
+        res.difference_update(*others)
+        return res
+
+    def __repr__(self):
+        if not self._dict:
+            return "OrderedSet()"
+        return "OrderedSet(%r)" % (list(self._dict.keys()),)
+
+    def __eq__(self, other):
+        if isinstance(other, OrderedSet):
+            return len(self._dict) == len(other._dict) and self._dict.keys() == other._dict.keys()
+        if isinstance(other, (set, frozenset, _collections_abc.Set)):
+            return self._dict.keys() == other
+        return NotImplemented
+
+
+class WeakIdRef(_weakref.ref):
+    """Weak reference hashed and compared by referent identity."""
+
+    __slots__ = ("_id",)
+
+    def __new__(cls, key, callback=None):
+        self = super().__new__(cls, key, callback)
+        self._id = id(key)
+        return self
+
+    def __init__(self, key, callback=None):
+        pass
+
+    def __call__(self):
+        return super().__call__()
+
+    def __hash__(self):
+        return self._id
+
+    def __eq__(self, other):
+        a = self()
+        b = other() if isinstance(other, WeakIdRef) else None
+        if a is not None and b is not None:
+            return a is b
+        return self is other
+
+
+class WeakIdKeyDictionary(_collections_abc.MutableMapping):
+    """Weak key dictionary keyed by object identity, matching ``torch.utils.weak.WeakIdKeyDictionary``."""
+
+    def __init__(self, dict=None, ref_type=WeakIdRef):
+        self.data = {}
+        self.ref_type = ref_type
+        self._remove = self._make_remove()
+        if dict is not None:
+            self.update(dict)
+
+    def _make_remove(self):
+        self_ref = _weakref.ref(self)
+
+        def remove(k):
+            d = self_ref()
+            if d is not None:
+                d.data.pop(k, None)
+
+        return remove
+
+    def __delitem__(self, key):
+        del self.data[self.ref_type(key)]
+
+    def __getitem__(self, key):
+        return self.data[self.ref_type(key)]
+
+    def __len__(self):
+        return len(self.data)
+
+    def __iter__(self):
+        for ref in list(self.data.keys()):
+            obj = ref()
+            if obj is not None:
+                yield obj
+
+    def __contains__(self, key):
+        try:
+            wr = self.ref_type(key)
+        except TypeError:
+            return False
+        return wr in self.data
+
+    def __setitem__(self, key, value):
+        self.data[self.ref_type(key, self._remove)] = value
+
+    def copy(self):
+        new = WeakIdKeyDictionary(ref_type=self.ref_type)
+        for key, value in self.items():
+            new[key] = value
+        return new
+
+    def keyrefs(self):
+        return list(self.data.keys())
+
+
+class Thunk:
+    """Lazy one-shot computation wrapper matching ``torch.utils._thunk.Thunk``."""
+
+    __slots__ = ("f", "r")
+
+    def __init__(self, f):
+        self.f = f
+        self.r = None
+
+    def force(self):
+        if self.f is not None:
+            self.r = self.f()
+            self.f = None
+        return self.r
+
+    def has_computed(self):
+        return self.f is None
+
+
+def _device_constructors():
+    """Return the frozenset of tensor-creation factory functions on ``torch``."""
+    target = _utilities_context().target_namespace
+    names = (
+        "empty", "empty_strided", "empty_quantized", "zeros", "ones", "full",
+        "rand", "randn", "randint", "randperm", "arange", "range",
+        "linspace", "logspace", "eye", "tensor", "as_tensor", "scalar_tensor",
+        "sparse_coo_tensor", "tril_indices", "triu_indices",
+        "bartlett_window", "blackman_window", "hamming_window",
+        "hann_window", "kaiser_window", "normal",
+    )
+    return frozenset(
+        getattr(target, name) for name in names if hasattr(target, name)
+    )
 
 
 
@@ -212,32 +425,250 @@ def _get_device_module(device_type):
     return getattr(_utilities_context().target_namespace, str(device_type), None)
 
 
+_HUB_DIR_OVERRIDE = None
+
+
 def _hub_dir():
     return _os_hub.path.expanduser(_os_hub.environ.get("TORCH_HOME", "~/.cache/torch"))
 
 
 def _hub_checkpoints_dir():
-    path = _os_hub.path.join(_hub_dir(), "hub", "checkpoints")
+    path = _os_hub.path.join(_api_hub_get_dir(), "checkpoints")
     _os_hub.makedirs(path, exist_ok=True)
     return path
 
 
+def _api_hub_set_dir(d):
+    global _HUB_DIR_OVERRIDE
+    _HUB_DIR_OVERRIDE = _os_hub.path.expanduser(str(d))
+
+
+def _hub_parse_repo_info(github):
+    if ":" in github:
+        repo_info, ref = github.split(":", 1)
+    else:
+        repo_info, ref = github, None
+    parts = [p for p in repo_info.strip("/").split("/") if p]
+    if len(parts) != 2:
+        raise ValueError(f"Invalid GitHub repo specification {github!r}; expected 'owner/repo[:ref]'")
+    return parts[0], parts[1], ref
+
+
+_HUB_IMPORT_LOCK = threading.RLock()
+_HUB_OWNERS = {"facebookresearch", "facebookincubator", "pytorch", "fairinternal"}
+
+
+@contextmanager
+def _hub_lock(path):
+    import fcntl
+
+    with open(path, "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def _hub_check_trust(root, owner, repo, trust_repo):
+    import sys
+
+    if trust_repo is False:
+        raise RuntimeError("GitHub loading disabled by trust_repo=False")
+    if trust_repo is not True and trust_repo is not None and trust_repo != "check":
+        raise ValueError('trust_repo must be True, False, "check" or None')
+    name = f"{owner}_{repo}"
+    path = root / "trusted_list"
+    with _hub_lock(root / ".trusted_list.lock"):
+        if owner.lower() in _HUB_OWNERS or (path.exists() and name in path.read_text().splitlines()):
+            return
+        # Treat legacy None as check. Cached code alone is not a trust decision.
+        if trust_repo is not True:
+            if not (sys.stdin and sys.stdin.isatty() and
+                    input(f"Trust code from {owner}/{repo}? [y/N] ").lower() in ("y", "yes")):
+                raise RuntimeError(f"Untrusted repository {owner}/{repo}. Review it before using trust_repo=True")
+        with path.open("a", encoding="utf-8") as stream:
+            stream.write(name + "\n")
+
+
+def _hub_github_api(owner, repo, suffix=""):
+    req = _urlreq_hub.Request(
+        f"https://api.github.com/repos/{owner}/{repo}{suffix}",
+        headers={"User-Agent": "jittor-torch-hub"},
+    )
+    with _urlreq_hub.urlopen(req, timeout=10) as resp:
+        return json.load(resp)
+
+
+def _hub_validate_ref(owner, repo, ref):
+    # A commit lookup alone also finds commits from forks. Only accept refs
+    # published by the owner, and download the resolved SHA to avoid ref races.
+    for kind in ("branches", "tags"):
+        page = 1
+        while True:
+            entries = _hub_github_api(owner, repo, f"/{kind}?per_page=100&page={page}")
+            for entry in entries:
+                sha = entry["commit"]["sha"]
+                if entry["name"] == ref or (len(ref) >= 7 and sha.startswith(ref)):
+                    return sha
+            if len(entries) < 100:
+                break
+            page += 1
+    raise ValueError(f"Ref {ref!r} is not a branch or tag of {owner}/{repo}")
+
+
+def _hub_publish(root, cached, url, verbose, verified_sha):
+    import zipfile
+
+    with tempfile.TemporaryDirectory(dir=root) as tmp:
+        archive = Path(tmp) / "repo.zip"
+        _download_url_to_file(url, str(archive), progress=verbose)
+        unpacked = Path(tmp) / "unpacked"
+        with zipfile.ZipFile(archive) as zf:
+            zf.extractall(unpacked)
+        entries = list(unpacked.iterdir()) if unpacked.exists() else []
+        if len(entries) != 1 or not (entries[0] / "hubconf.py").is_file():
+            raise RuntimeError("Invalid GitHub archive, expected a single root with hubconf.py")
+        # An unchecked archive must never masquerade as a verified cache hit.
+        (entries[0] / ".hub-verified-sha").write_text(verified_sha or "", encoding="ascii")
+        previous = Path(tmp) / "previous"
+        if cached.exists():
+            cached.replace(previous)
+        try:
+            entries[0].replace(cached)
+        finally:
+            if not cached.exists() and previous.exists():
+                previous.replace(cached)
+
+
+@contextmanager
+def _hub_repo(repo_or_dir, source, force_reload, verbose, trust_repo, skip_validation):
+    import re
+    from urllib.parse import quote
+
+    source = str(source).lower()
+    if source == "local":
+        repo_dir = Path(repo_or_dir).expanduser().resolve()
+        if not repo_dir.is_dir():
+            raise FileNotFoundError(f"Local torch.hub repo directory does not exist: {repo_dir}")
+        with _hub_import_scope(repo_dir) as module:
+            yield module
+        return
+    if source != "github":
+        raise ValueError(f"Unknown torch.hub source {source!r}")
+    owner, repo, ref = _hub_parse_repo_info(str(repo_or_dir))
+    if (not re.fullmatch(r"[a-zA-Z0-9-]+", owner) or not re.fullmatch(r"[\w.-]+", repo)
+            or repo in (".", "..")):
+        raise ValueError("Invalid GitHub owner or repository")
+    root = Path(_api_hub_get_dir()).resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    _hub_check_trust(root, owner, repo, trust_repo)
+    if ref is None:
+        ref = next((b for b in ("main", "master")
+                    if not force_reload and (root / f"{owner}_{repo}_{b}" / "hubconf.py").is_file()), None)
+        if ref is None:
+            ref = _hub_github_api(owner, repo)["default_branch"]
+    if not ref or any(part in ("", ".", "..") for part in ref.split("/")):
+        raise ValueError("Invalid GitHub ref")
+    # Escape separators so a repo/ref pair cannot alias a different cache key.
+    cache_ref = quote(ref, safe="").replace("_", "%5F")
+    cached = root / f"{owner}_{repo}_{cache_ref}"
+    with _hub_lock(root / f".{cached.name}.lock"):
+        verified = None if skip_validation else _hub_validate_ref(owner, repo, ref)
+        marker = cached / ".hub-verified-sha"
+        stale = verified is not None and (not marker.is_file() or marker.read_text() != verified)
+        if force_reload or stale or not (cached / "hubconf.py").is_file():
+            revision = verified or quote(ref, safe="/")
+            url = f"https://github.com/{owner}/{repo}/zipball/{revision}"
+            _hub_publish(root, cached, url, verbose, verified)
+        with _hub_import_scope(cached) as module:
+            yield module
+
+
+@contextmanager
+def _hub_import_scope(repo_dir):
+    import sys as _sys_hub
+
+    # Imports inside entrypoints need the same scope as hubconf itself.
+    with _HUB_IMPORT_LOCK:
+        original_path = _sys_hub.path
+        path = original_path[:]
+        names = {p.stem if p.is_file() else p.name for p in repo_dir.iterdir()
+                 if p.suffix == ".py" or (p.is_dir() and p.name.isidentifier())}
+        saved = {k: v for k, v in _sys_hub.modules.copy().items() if k.partition(".")[0] in names}
+        cleanup = names
+        try:
+            for name in saved:
+                _sys_hub.modules.pop(name, None)
+            _sys_hub.path.insert(0, str(repo_dir))
+            yield _hub_load_hubconf(repo_dir)
+            # A returned model may import submodules lazily via its package's
+            # __path__. Keep successful imports unless they displaced a package.
+            cleanup = {key.partition(".")[0] for key in saved}
+        finally:
+            _sys_hub.path = original_path
+            _sys_hub.path[:] = path
+            for name in tuple(_sys_hub.modules):
+                if name.partition(".")[0] in cleanup:
+                    _sys_hub.modules.pop(name, None)
+            _sys_hub.modules.update(saved)
+
+
+def _hub_load_hubconf(repo_dir):
+    import importlib as _importlib_hub
+    import importlib.util as _importlib_util_hub
+    hubconf_path = _os_hub.path.join(repo_dir, "hubconf.py")
+    if not _os_hub.path.isfile(hubconf_path):
+        raise FileNotFoundError(f"hubconf.py not found in {repo_dir}")
+
+    spec = _importlib_util_hub.spec_from_file_location("hubconf", hubconf_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Could not create module spec for {hubconf_path}")
+    hub_module = _importlib_util_hub.module_from_spec(spec)
+    spec.loader.exec_module(hub_module)
+
+    deps = getattr(hub_module, "dependencies", None)
+    if deps:
+        missing = []
+        for dep in deps:
+            try:
+                _importlib_hub.import_module(dep)
+            except ImportError:
+                missing.append(dep)
+        if missing:
+            raise RuntimeError(f"Missing dependencies for torch.hub repo {repo_dir}: {', '.join(missing)}")
+    return hub_module
+
+
+def _api_hub_list(github, force_reload=False, skip_validation=False, trust_repo="check", verbose=True):
+    with _hub_repo(github, "github", force_reload, verbose, trust_repo, skip_validation) as module:
+        return sorted(name for name, obj in vars(module).items() if not name.startswith("_") and callable(obj))
+
+
+def _hub_entry(module, model, source):
+    entry = getattr(module, model, None)
+    if not callable(entry):
+        raise RuntimeError(f"Cannot find callable {model!r} in hubconf.py of {source!r}")
+    return entry
+
+
+def _api_hub_help(github, model, force_reload=False, skip_validation=False, trust_repo="check"):
+    with _hub_repo(github, "github", force_reload, False, trust_repo, skip_validation) as module:
+        return _hub_entry(module, model, github).__doc__ or ""
+
+
+def _api_hub_load(repo_or_dir, model, *args, source="github", trust_repo="check",
+                  force_reload=False, verbose=True, skip_validation=False, **kwargs):
+    with _hub_repo(repo_or_dir, source, force_reload, verbose, trust_repo, skip_validation) as module:
+        return _hub_entry(module, model, repo_or_dir)(*args, **kwargs)
+
+
 def _download_url_to_file(url, dst, hash_prefix=None, progress=True):
-    _os_hub.makedirs(_os_hub.path.dirname(_os_hub.path.abspath(dst)), exist_ok=True)
-    tmp = dst + ".partial"
-    if _os_hub.path.exists(tmp):
-        try:
-            _os_hub.remove(tmp)
-        except OSError as exc:
-            swallowed("torch/installers/utilities.py _download_url_to_file: _os_hub.remove(tmp)", exc)
-    _urlreq_hub.urlretrieve(url, tmp)
-    if (not _os_hub.path.isfile(tmp)) or _os_hub.path.getsize(tmp) == 0:
-        try:
-            _os_hub.remove(tmp)
-        except OSError as exc:
-            swallowed("torch/installers/utilities.py _download_url_to_file: _os_hub.remove(tmp)", exc)
-        raise RuntimeError(f"downloaded empty checkpoint from {url}")
-    _os_hub.replace(tmp, dst)
+    dst = Path(dst).absolute()
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=dst.parent) as tmp:
+        partial = Path(tmp) / "download.partial"
+        _urlreq_hub.urlretrieve(url, str(partial))
+        if not partial.is_file() or not partial.stat().st_size:
+            raise RuntimeError(f"downloaded empty checkpoint from {url}")
+        partial.replace(dst)
 
 
 def _load_state_dict_from_url(url, model_dir=None, map_location=None, progress=True,
@@ -255,6 +686,79 @@ def _load_state_dict_from_url(url, model_dir=None, map_location=None, progress=T
                 swallowed("torch/installers/utilities.py _load_state_dict_from_url: _os_hub.remove(cached_file)", exc)
         _download_url_to_file(url, cached_file, progress=progress)
     return _utilities_context().target_namespace.load(cached_file, map_location=map_location, weights_only=weights_only)
+
+
+class _HParamSummary:
+    """Structured fallback summary container when tensorboardX/tensorboard is absent."""
+
+    def __init__(self, tag, data):
+        self.tag = tag
+        self.data = data
+
+    def __repr__(self):
+        return f"_HParamSummary(tag={self.tag!r}, data={self.data!r})"
+
+
+def _tensorboard_summary_hparams(hparam_dict=None, metric_dict=None, hparam_domain_discrete=None, run_name=None):
+    """``torch.utils.tensorboard.summary.hparams``."""
+    try:
+        from tensorboardX.summary import hparams as _real_hparams
+        return _real_hparams(
+            hparam_dict=hparam_dict,
+            metric_dict=metric_dict,
+            hparam_domain_discrete=hparam_domain_discrete,
+            run_name=run_name,
+        )
+    except EXPECTED as exc:
+        swallowed("torch/installers/utilities.py _tensorboard_summary_hparams: from tensorboardX.summary import hparams", exc)
+    if hparam_dict is None or not isinstance(hparam_dict, dict):
+        raise TypeError("hparam_dict should be a dictionary")
+    if metric_dict is None or not isinstance(metric_dict, dict):
+        raise TypeError("metric_dict should be a dictionary")
+    exp = _HParamSummary("experiment", {"hparams": dict(hparam_dict), "metrics": dict(metric_dict), "domain_discrete": hparam_domain_discrete})
+    ssi = _HParamSummary("session_start_info", {"hparams": dict(hparam_dict), "run_name": run_name})
+    sei = _HParamSummary("session_end_info", {"status": "STATUS_SUCCESS"})
+    return exp, ssi, sei
+
+
+class DeviceContext:
+    """``torch.utils._device.DeviceContext``: scoped default device override."""
+
+    def __init__(self, device):
+        target = get_install_context(jt).target_namespace
+        self.device = target.device(device)
+        self._prev_device = None
+
+    def __enter__(self):
+        target = get_install_context(jt).target_namespace
+        self._prev_device = target.get_default_device() if hasattr(target, "get_default_device") else None
+        self._flag_scope = jt.flag_scope(use_cuda=int(getattr(jt.flags, "use_cuda", 0)))
+        self._flag_scope.__enter__()
+        if hasattr(target, "set_default_device"):
+            target.set_default_device(self.device)
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        target = get_install_context(jt).target_namespace
+        try:
+            if hasattr(target, "set_default_device"):
+                target.set_default_device(self._prev_device if self._prev_device is not None else "cpu")
+        finally:
+            if getattr(self, "_flag_scope", None) is not None:
+                self._flag_scope.__exit__(exc_type, exc_val, exc_tb)
+                self._flag_scope = None
+        return False
+
+
+def device_decorator(device, func):
+    import functools
+
+    @functools.wraps(func)
+    def _wrapped(*args, **kwargs):
+        with DeviceContext(device):
+            return func(*args, **kwargs)
+
+    return _wrapped
 
 
 def _real_summary_writer():
@@ -312,6 +816,7 @@ class SummaryWriter:
     def add_graph(self, *a, **k): return None
     def add_histogram(self, *a, **k): return None
     def add_text(self, *a, **k): return None
+    def add_embedding(self, *a, **k): return None
     def flush(self): return None
     def close(self): return None
     def __enter__(self): return self
@@ -329,6 +834,8 @@ class _UtilsNS(_types2.ModuleType):
 
 
 class LeafSpec:
+    num_leaves = 1
+
     def __eq__(self, other):
         return type(self) is type(other)
 
@@ -341,6 +848,7 @@ class TreeSpec:
         self.type = type
         self.context = context
         self.children_specs = list(children_specs)
+        self.num_leaves = sum(getattr(c, "num_leaves", 1) for c in self.children_specs)
 
     def __eq__(self, other):
         if self is other:
@@ -497,6 +1005,77 @@ def _treespec_dumps(treespec, protocol=None):
     return json.dumps([1, encode(treespec)])
 
 
+def _treespec_loads(serialized):
+    """Deserialize a ``TreeSpec`` JSON string produced by ``treespec_dumps``."""
+    import importlib
+    raw = json.loads(serialized)
+    if not isinstance(raw, list) or len(raw) != 2 or raw[0] != 1:
+        raise ValueError(f"Unsupported serialized TreeSpec format: {raw!r}")
+    nodes = _utilities_context().state["pytree_nodes"]
+    builtin_types = {
+        "builtins.list": list,
+        "builtins.tuple": tuple,
+        "builtins.dict": dict,
+        "collections.OrderedDict": OrderedDict,
+        "collections.defaultdict": defaultdict,
+    }
+    by_name = dict(builtin_types)
+    for node_cls, node_def in nodes.items():
+        sname = getattr(node_def, "serialized_type_name", None)
+        if sname:
+            by_name[sname] = node_cls
+
+    def decode(data):
+        tname = data["type"]
+        if tname is None:
+            return LeafSpec()
+        node_cls = by_name.get(tname)
+        if node_cls is None:
+            raise NotImplementedError(f"Unknown serialized TreeSpec type: {tname!r}")
+        node_def = nodes.get(node_cls)
+        from_dump = getattr(node_def, "from_dumpable_context", None)
+        raw_ctx = data["context"]
+        if from_dump is not None:
+            ctx = from_dump(raw_ctx)
+        elif node_cls is defaultdict and isinstance(raw_ctx, dict):
+            mod = importlib.import_module(raw_ctx["default_factory_module"])
+            factory = getattr(mod, raw_ctx["default_factory_name"])
+            ctx = (factory, raw_ctx["dict_context"])
+        elif isinstance(raw_ctx, str):
+            ctx = json.loads(raw_ctx)
+        else:
+            ctx = raw_ctx
+        children = [decode(c) for c in data["children_spec"]]
+        return TreeSpec(node_cls, ctx, children)
+
+    return decode(raw[1])
+
+
+def _broadcast_to_and_flatten(tree, treespec):
+    """Prefix-broadcast ``tree`` to match ``treespec`` and return flattened leaves, or ``None``."""
+    if _tree_is_leaf(tree):
+        return [tree] * getattr(treespec, "num_leaves", 1)
+    if isinstance(treespec, LeafSpec):
+        return None
+    node_type = _get_node_type(tree)
+    if node_type is not treespec.type:
+        return None
+    nodes = _utilities_context().state["pytree_nodes"]
+    node_def = nodes.get(node_type)
+    if node_def is None:
+        return None
+    children, context = node_def.flatten_fn(tree)
+    if context != treespec.context or len(children) != len(treespec.children_specs):
+        return None
+    out = []
+    for child, child_spec in zip(children, treespec.children_specs):
+        sub = _broadcast_to_and_flatten(child, child_spec)
+        if sub is None:
+            return None
+        out.extend(sub)
+    return out
+
+
 def _tree_flatten(x):
     leaves = []
     def rec(o):
@@ -600,8 +1179,44 @@ class RemovableHandle:
         return False
 
 
-def _dlpack_not_implemented(*args, **kwargs):
-    raise NotImplementedError("torch.utils.dlpack is not implemented by jittor torch_compat")
+class DLDeviceType:
+    """DLPack device type enum matching ``torch.utils.dlpack.DLDeviceType``."""
+    kDLCPU = 1
+    kDLCUDA = 2
+    kDLCUDAHost = 3
+    kDLOpenCL = 4
+    kDLVulkan = 7
+    kDLMetal = 8
+    kDLVPI = 9
+    kDLROCM = 10
+    kDLROCMHost = 11
+    kDLExtDev = 12
+    kDLCUDAManaged = 13
+    kDLOneAPI = 14
+    kDLWebGPU = 15
+    kDLHexagon = 16
+
+
+def to_dlpack(tensor):
+    """Export a tensor to a DLPack capsule via Jittor's native C++ DLPack owner."""
+    return jt.to_dlpack(tensor)
+
+
+def from_dlpack(ext_tensor, *, device=None, copy=None):
+    """Import a tensor from a DLPack capsule or ``__dlpack__`` producer."""
+    from ..frontend import tensor_frontend
+    from ..types import _make_cpu_resident
+    target = get_install_context(jt).target_namespace
+    with tensor_frontend(target.Tensor, default_placement=False):
+        result = jt.from_dlpack(ext_tensor, copy=copy)
+        if not isinstance(result, target.Tensor):
+            result = target.Tensor(result)
+            result.stop_grad()
+    if result.dlpack_device()[0] == DLDeviceType.kDLCPU:
+        result = _make_cpu_resident(result, inplace=True)
+    if device is not None:
+        result = result.to(device=device)
+    return result
 
 
 class FlopCounterMode:
@@ -622,12 +1237,268 @@ class FlopCounterMode:
         return {}
 
 
-def assert_close(actual, expected, rtol=1e-5, atol=1e-8, **kwargs):
+def _to_numpy_for_compare(value):
     import numpy as np
+    if isinstance(value, jt.Var):
+        name = str(value.dtype)
+        if "bfloat16" in name:
+            return value.float().numpy()
+        return value.numpy()
+    if hasattr(value, "numpy") and callable(value.numpy):
+        return value.numpy()
+    return np.asarray(value)
 
-    actual = actual.numpy() if hasattr(actual, "numpy") else actual
-    expected = expected.numpy() if hasattr(expected, "numpy") else expected
-    np.testing.assert_allclose(actual, expected, rtol=rtol, atol=atol)
+
+def _default_close_tolerances(dtype, legacy=False):
+    import numpy as np
+    dt = np.dtype(dtype)
+    if dt == np.float16:
+        return (1e-3, 1e-3) if legacy else (1e-3, 1e-5)
+    if dt in (np.float32, np.complex64):
+        return (1e-4, 1e-5) if legacy else (1.3e-6, 1e-5)
+    if dt in (np.float64, np.complex128):
+        return (1e-5, 1e-8) if legacy else (1e-7, 1e-7)
+    return (0.0, 0.0)
+
+
+def assert_close(actual, expected, *, rtol=None, atol=None, equal_nan=False,
+                 check_device=True, check_dtype=True, check_layout=True,
+                 check_stride=False, msg=None, **kwargs):
+    import numpy as np
+    if (rtol is None) != (atol is None):
+        raise ValueError("Both rtol and atol must be specified or both omitted")
+    if isinstance(actual, jt.Var) and isinstance(expected, jt.Var):
+        if check_dtype and actual.dtype != expected.dtype:
+            detail = f"Tensor dtype mismatch: {actual.dtype} != {expected.dtype}"
+            raise ErrorMeta(AssertionError, detail).to_error(msg)
+    a = _to_numpy_for_compare(actual)
+    b = _to_numpy_for_compare(expected)
+    if rtol is None:
+        is_bf16 = (
+            (isinstance(actual, jt.Var) and "bfloat16" in str(actual.dtype))
+            or (isinstance(expected, jt.Var) and "bfloat16" in str(expected.dtype))
+        )
+        if is_bf16:
+            rtol, atol = 1.6e-2, 1e-5
+        else:
+            rtol, atol = _default_close_tolerances(np.result_type(a.dtype, b.dtype), legacy=False)
+    try:
+        np.testing.assert_allclose(a, b, rtol=rtol, atol=atol, equal_nan=equal_nan)
+    except AssertionError as error:
+        if msg is None:
+            raise
+        raise ErrorMeta(AssertionError, str(error)).to_error(msg) from None
+
+
+def assert_allclose(actual, expected, rtol=None, atol=None, equal_nan=True, msg=""):
+    import numpy as np
+    a = _to_numpy_for_compare(actual)
+    b = _to_numpy_for_compare(expected)
+    if rtol is None and atol is None:
+        is_bf16 = (
+            (isinstance(actual, jt.Var) and "bfloat16" in str(actual.dtype))
+            or (isinstance(expected, jt.Var) and "bfloat16" in str(expected.dtype))
+        )
+        if is_bf16:
+            rtol, atol = 1.6e-2, 1e-5
+        else:
+            rtol, atol = _default_close_tolerances(np.result_type(a.dtype, b.dtype), legacy=True)
+    elif rtol is None:
+        rtol = 1e-5
+    elif atol is None:
+        atol = 1e-8
+    np.testing.assert_allclose(a, b, rtol=rtol, atol=atol, equal_nan=equal_nan, err_msg=msg or "")
+
+
+def assert_equal(actual, expected, *, msg=None, **kwargs):
+    assert_close(actual, expected, rtol=0.0, atol=0.0, equal_nan=True, msg=msg, **kwargs)
+
+
+class ErrorMeta:
+    """Lightweight comparison mismatch descriptor matching torch.testing._comparison.ErrorMeta."""
+
+    def __init__(self, type, msg, id=()):
+        self.type = type
+        self.msg = msg
+        self.id = tuple(id) if isinstance(id, (list, tuple)) else (id,)
+
+    def to_error(self, msg=None):
+        text = self.msg if msg is None else (msg(self.msg) if callable(msg) else str(msg))
+        return self.type(text)
+
+
+class Pair:
+    """Base comparison pair for torch.testing._comparison."""
+
+    def __init__(self, actual, expected, *, id=(), **other_parameters):
+        self.actual = actual
+        self.expected = expected
+        self.id = tuple(id)
+        self._other_parameters = other_parameters
+
+    def _fail(self, type, msg, *, id=None):
+        raise ErrorMeta(type, msg, id=self.id if id is None else id).to_error()
+
+    def compare(self):
+        if self.actual != self.expected:
+            self._fail(AssertionError, f"Values are not equal: {self.actual!r} != {self.expected!r}")
+
+
+class ObjectPair(Pair):
+    pass
+
+
+class NonePair(Pair):
+    def compare(self):
+        if self.actual is not None or self.expected is not None:
+            self._fail(AssertionError, f"Expected both values to be None, got {self.actual!r} and {self.expected!r}")
+
+
+class BooleanPair(Pair):
+    def compare(self):
+        if bool(self.actual) != bool(self.expected):
+            self._fail(AssertionError, f"Boolean mismatch: {self.actual!r} != {self.expected!r}")
+
+
+class NumberPair(Pair):
+    def __init__(self, actual, expected, *, rtol=None, atol=None, equal_nan=False, check_dtype=False, **kwargs):
+        super().__init__(actual, expected, **kwargs)
+        self.rtol = rtol
+        self.atol = atol
+        self.equal_nan = equal_nan
+        self.check_dtype = check_dtype
+
+    def compare(self):
+        assert_close(
+            self.actual,
+            self.expected,
+            rtol=self.rtol,
+            atol=self.atol,
+            equal_nan=self.equal_nan,
+            check_dtype=self.check_dtype,
+        )
+
+
+class TensorLikePair(Pair):
+    def __init__(
+        self,
+        actual,
+        expected,
+        *,
+        allow_subclasses=True,
+        rtol=None,
+        atol=None,
+        equal_nan=False,
+        check_device=True,
+        check_dtype=True,
+        check_layout=True,
+        check_stride=False,
+        **kwargs,
+    ):
+        super().__init__(actual, expected, **kwargs)
+        self.allow_subclasses = allow_subclasses
+        self.rtol = rtol
+        self.atol = atol
+        self.equal_nan = equal_nan
+        self.check_device = check_device
+        self.check_dtype = check_dtype
+        self.check_layout = check_layout
+        self.check_stride = check_stride
+
+    def compare(self):
+        if self.check_device and isinstance(self.actual, jt.Var) and isinstance(self.expected, jt.Var):
+            if getattr(self.actual, "device", None) != getattr(self.expected, "device", None):
+                self._fail(
+                    AssertionError,
+                    f"Tensor device mismatch: {self.actual.device} != {self.expected.device}",
+                )
+        assert_close(
+            self.actual,
+            self.expected,
+            rtol=self.rtol,
+            atol=self.atol,
+            equal_nan=self.equal_nan,
+            check_device=self.check_device,
+            check_dtype=self.check_dtype,
+            check_layout=self.check_layout,
+            check_stride=self.check_stride,
+        )
+
+
+TensorOrArrayPair = TensorLikePair
+
+
+def _make_comparison_pair(actual, expected, pair_types, **kwargs):
+    import numpy as _np
+    if actual is None and expected is None:
+        return NonePair(actual, expected, **kwargs)
+    if isinstance(actual, bool) and isinstance(expected, bool):
+        return BooleanPair(actual, expected, **kwargs)
+    if isinstance(actual, (int, float, complex)) and isinstance(expected, (int, float, complex)):
+        return NumberPair(actual, expected, **kwargs)
+    if isinstance(actual, (jt.Var, _np.ndarray)) or isinstance(expected, (jt.Var, _np.ndarray)):
+        for cls in pair_types:
+            if issubclass(cls, TensorLikePair):
+                return cls(actual, expected, **kwargs)
+        return TensorLikePair(actual, expected, **kwargs)
+    return ObjectPair(actual, expected, **kwargs)
+
+
+def not_close_error_metas(
+    actual,
+    expected,
+    *,
+    pair_types=(TensorLikePair,),
+    sequence_types=(tuple, list),
+    mapping_types=(dict,),
+    rtol=None,
+    atol=None,
+    equal_nan=False,
+    check_device=True,
+    check_dtype=True,
+    check_layout=True,
+    check_stride=False,
+    **kwargs,
+):
+    """Return a list of ErrorMeta objects describing any differences between actual and expected."""
+    metas = []
+
+    def _walk(a, e, path):
+        if isinstance(a, sequence_types) and isinstance(e, sequence_types):
+            if len(a) != len(e):
+                metas.append(ErrorMeta(AssertionError, f"Sequence length mismatch: {len(a)} != {len(e)}", id=path))
+                return
+            for idx, (ai, ei) in enumerate(zip(a, e)):
+                _walk(ai, ei, path + (idx,))
+            return
+        if isinstance(a, mapping_types) and isinstance(e, mapping_types):
+            if set(a.keys()) != set(e.keys()):
+                metas.append(ErrorMeta(AssertionError, f"Mapping keys mismatch: {set(a.keys())} != {set(e.keys())}", id=path))
+                return
+            for key in a:
+                _walk(a[key], e[key], path + (key,))
+            return
+        pair = _make_comparison_pair(
+            a,
+            e,
+            pair_types,
+            id=path,
+            rtol=rtol,
+            atol=atol,
+            equal_nan=equal_nan,
+            check_device=check_device,
+            check_dtype=check_dtype,
+            check_layout=check_layout,
+            check_stride=check_stride,
+            **kwargs,
+        )
+        try:
+            pair.compare()
+        except AssertionError as exc:
+            metas.append(ErrorMeta(AssertionError, str(exc), id=path))
+
+    _walk(actual, expected, ())
+    return metas
 
 
 load_url = _load_state_dict_from_url
@@ -649,7 +1520,31 @@ def _api_tutils__rebuild_parameter_with_state(data, requires_grad=True, backward
     return _torch_make_parameter(data, requires_grad)
 
 
+def _api_tutils__element_size(dtype):
+    """Return byte size of ``dtype``, matching ``torch._utils._element_size``."""
+    from ..wrapper_subclass import _dtype_element_size
+    return _dtype_element_size(dtype)
+
+
+def _rebuild_from_type_v2(func, new_type, args, state):
+    """Rebuild a tensor or tensor subclass via ``func(*args)`` and restore ``state``."""
+    ret = func(*args)
+    if state:
+        _set_obj_state(ret, state)
+    if new_type is not None and isinstance(new_type, type) and not isinstance(ret, new_type):
+        if hasattr(new_type, "_make_subclass"):
+            ret = new_type._make_subclass(new_type, ret, getattr(ret, "requires_grad", False))
+    return ret
+
+
+def _api_python_dispatch__disable_current_modes():
+    import contextlib as _cl
+    return _cl.nullcontext()
+
+
 def _api_hub_get_dir():
+    if _HUB_DIR_OVERRIDE is not None:
+        return _HUB_DIR_OVERRIDE
     return _os_hub.path.join(_hub_dir(), 'hub')
 
 
@@ -711,6 +1606,10 @@ def _api_fake_tensor_is_fake(tensor=None):
     return False
 
 
+def _api_fake_tensor_maybe_get_fake_mode(t):
+    return getattr(t, "fake_mode", None)
+
+
 def _api_python_dispatch__get_current_dispatch_mode(*args, **kwargs):
     return None
 
@@ -758,15 +1657,15 @@ _UTILITY_PLACEHOLDERS = frozenset((
     _api_fake_tensor_unset_fake_temporarily, _api_fake_tensor_is_fake,
     _api_python_dispatch__get_current_dispatch_mode,
     _api_g_set_num_threads, _api_g_set_num_interop_threads,
-    _dlpack_not_implemented, load_url,
+    load_url,
 ))
 
 
 def _register_utility_fidelity(ctx):
     namespaces = [("torch", ctx.target_namespace)]
     namespaces.extend((name, module) for name, module in ctx.registry.module_map.items()
-                      if name in ("torch._utils", "torch.hub", "torch.profiler", "torch.testing")
-                      or name.startswith(("torch.utils", "torch._subclasses")))
+                      if name in ("torch._utils", "torch._environment", "torch.hub", "torch.profiler")
+                      or name.startswith(("torch.utils", "torch._subclasses", "torch.testing")))
     for namespace, module in namespaces:
         for name, implementation in tuple(vars(module).items()):
             if not callable(implementation) or getattr(implementation, "__module__", None) != __name__:
@@ -871,9 +1770,17 @@ def install(ctx):
     _tutils._rebuild_parameter = _api_tutils__rebuild_parameter
     _tutils._rebuild_parameter_with_state = _api_tutils__rebuild_parameter_with_state
     _tutils._set_obj_state = _set_obj_state
+    _tutils._element_size = _api_tutils__element_size
     _modules["torch._utils"] = _tutils
     _tutils.is_compiling = _is_compiling
     g._utils = _tutils
+
+    if "torch._tensor" not in _modules:
+        _ttensor = _types2.ModuleType("torch._tensor")
+        _ttensor.Tensor = getattr(g, "Tensor", jt.Var)
+        _ttensor._rebuild_from_type_v2 = _rebuild_from_type_v2
+        _modules["torch._tensor"] = _ttensor
+    g._tensor = _modules["torch._tensor"]
 
     # PyTorch also publishes these helpers through the private C namespace.
     # DeepSpeed ZenFlow uses that spelling directly. Keep both owners pointed
@@ -892,6 +1799,10 @@ def install(ctx):
     hub.download_url_to_file = _download_url_to_file
     hub.load_state_dict_from_url = _load_state_dict_from_url
     hub.get_dir = _api_hub_get_dir
+    hub.set_dir = _api_hub_set_dir
+    hub.list = _api_hub_list
+    hub.help = _api_hub_help
+    hub.load = _api_hub_load
     import re as _re_hub
     hub.HASH_REGEX = _re_hub.compile(r"-([a-f0-9]*)\\.")
     hub.tqdm = _tqdm_hub
@@ -916,10 +1827,13 @@ def install(ctx):
 
     if "torch.utils.tensorboard" not in _modules:
         _tb = _types2.ModuleType("torch.utils.tensorboard")
-
-
+        _tb.__path__ = []
         _tb.SummaryWriter = SummaryWriter
+        _tb_summary = _types2.ModuleType("torch.utils.tensorboard.summary")
+        _tb_summary.hparams = _tensorboard_summary_hparams
+        _tb.summary = _tb_summary
         _modules["torch.utils.tensorboard"] = _tb
+        _modules["torch.utils.tensorboard.summary"] = _tb_summary
 
     _install_amp_namespace(g, _modules)
 
@@ -943,6 +1857,35 @@ def install(ctx):
     g.utils._triton = _modules["torch.utils._triton"]
     if "torch.utils.tensorboard" in _modules:
         g.utils.tensorboard = _modules["torch.utils.tensorboard"]
+    if "torch.utils._device" not in _modules:
+        _device_mod = _types2.ModuleType("torch.utils._device")
+        _device_mod.DeviceContext = DeviceContext
+        _device_mod.device_decorator = device_decorator
+        _device_mod._device_constructors = _device_constructors
+        _device_mod.CURRENT_DEVICE = None
+        _modules["torch.utils._device"] = _device_mod
+    g.utils._device = _modules["torch.utils._device"]
+    if "torch.utils._ordered_set" not in _modules:
+        _ordered_set_mod = _types2.ModuleType("torch.utils._ordered_set")
+        _ordered_set_mod.OrderedSet = OrderedSet
+        _modules["torch.utils._ordered_set"] = _ordered_set_mod
+    g.utils._ordered_set = _modules["torch.utils._ordered_set"]
+    if "torch.utils.weak" not in _modules:
+        _weak_mod = _types2.ModuleType("torch.utils.weak")
+        _weak_mod.WeakIdRef = WeakIdRef
+        _weak_mod.WeakIdKeyDictionary = WeakIdKeyDictionary
+        _modules["torch.utils.weak"] = _weak_mod
+    g.utils.weak = _modules["torch.utils.weak"]
+    if "torch.utils._thunk" not in _modules:
+        _thunk_mod = _types2.ModuleType("torch.utils._thunk")
+        _thunk_mod.Thunk = Thunk
+        _modules["torch.utils._thunk"] = _thunk_mod
+    g.utils._thunk = _modules["torch.utils._thunk"]
+    if "torch._environment" not in _modules:
+        _env_mod = _types2.ModuleType("torch._environment")
+        _env_mod.is_fbcode = _api_is_fbcode
+        _modules["torch._environment"] = _env_mod
+    g._environment = _modules["torch._environment"]
     if "torch.utils._pytree" not in _modules:
         _pytree = _types2.ModuleType("torch.utils._pytree")
         SUPPORTED_NODES = {
@@ -968,6 +1911,8 @@ def install(ctx):
         _pytree.tree_is_leaf = _tree_is_leaf
         _pytree._is_leaf = _tree_is_leaf
         _pytree.treespec_dumps = _treespec_dumps
+        _pytree.treespec_loads = _treespec_loads
+        _pytree._broadcast_to_and_flatten = _broadcast_to_and_flatten
         _pytree._list_flatten = _list_flatten
         _pytree._list_unflatten = _list_unflatten
         _pytree._list_flatten_with_keys = _list_flatten_with_keys
@@ -1003,20 +1948,24 @@ def install(ctx):
     g.utils.hooks = _modules["torch.utils.hooks"]
     if "torch.utils.dlpack" not in _modules:
         _dlpack = _types2.ModuleType("torch.utils.dlpack")
-        _dlpack.from_dlpack = _dlpack_not_implemented
-        _dlpack.to_dlpack = _dlpack_not_implemented
+        _dlpack.DLDeviceType = DLDeviceType
+        _dlpack.from_dlpack = from_dlpack
+        _dlpack.to_dlpack = to_dlpack
         _modules["torch.utils.dlpack"] = _dlpack
     g.utils.dlpack = _modules["torch.utils.dlpack"]
+    g.from_dlpack = from_dlpack
     if "torch._subclasses.fake_tensor" not in _modules:
         _subclasses = _types2.ModuleType("torch._subclasses")
         _fake_tensor = _types2.ModuleType("torch._subclasses.fake_tensor")
         _functional_tensor = _types2.ModuleType("torch._subclasses.functional_tensor")
         _fake_tensor.FakeTensor = FakeTensor
         _fake_tensor.FakeTensorMode = FakeTensorMode
+        _fake_tensor.UnsupportedFakeTensorException = UnsupportedFakeTensorException
         _fake_tensor.unset_fake_temporarily = (
             _api_fake_tensor_unset_fake_temporarily
         )
         _fake_tensor.is_fake = _api_fake_tensor_is_fake
+        _fake_tensor.maybe_get_fake_mode = _api_fake_tensor_maybe_get_fake_mode
         _functional_tensor.FunctionalTensor = FunctionalTensor
         _subclasses.fake_tensor = _fake_tensor
         _subclasses.functional_tensor = _functional_tensor
@@ -1024,6 +1973,7 @@ def install(ctx):
         # from whichever of the two spellings it was written against.
         _subclasses.FakeTensor = _fake_tensor.FakeTensor
         _subclasses.FakeTensorMode = _fake_tensor.FakeTensorMode
+        _subclasses.UnsupportedFakeTensorException = UnsupportedFakeTensorException
         _subclasses.FunctionalTensor = _functional_tensor.FunctionalTensor
         _modules["torch._subclasses"] = _subclasses
         _modules["torch._subclasses.fake_tensor"] = _fake_tensor
@@ -1097,9 +2047,27 @@ def install_parity(ctx):
     registry = ctx.registry
     module = registry.ensure
     testing = module("torch.testing")
+    testing.__path__ = []
+    testing.__package__ = "torch.testing"
     if not hasattr(testing, "assert_close"):
-
         testing.assert_close = assert_close
+    if not hasattr(testing, "assert_allclose"):
+        testing.assert_allclose = assert_allclose
+    if not hasattr(testing, "assert_equal"):
+        testing.assert_equal = assert_equal
+    comparison = module("torch.testing._comparison")
+    comparison.ErrorMeta = ErrorMeta
+    comparison.Pair = Pair
+    comparison.ObjectPair = ObjectPair
+    comparison.NonePair = NonePair
+    comparison.BooleanPair = BooleanPair
+    comparison.NumberPair = NumberPair
+    comparison.TensorLikePair = TensorLikePair
+    comparison.TensorOrArrayPair = TensorOrArrayPair
+    comparison.not_close_error_metas = not_close_error_metas
+    comparison.assert_close = assert_close
+    comparison.assert_equal = assert_equal
+    testing._comparison = comparison
     g.testing = testing
 
     model_zoo = module("torch.utils.model_zoo")
@@ -1113,6 +2081,7 @@ def install_parity(ctx):
         python_dispatch, "TorchDispatchMode", TorchDispatchMode
     )
     python_dispatch._get_current_dispatch_mode = _api_python_dispatch__get_current_dispatch_mode
+    python_dispatch._disable_current_modes = _api_python_dispatch__disable_current_modes
     python_dispatch.return_and_correct_aliasing = _return_and_correct_aliasing
     g.utils._python_dispatch = python_dispatch
     _register_utility_fidelity(ctx)

@@ -3,11 +3,15 @@
 import jittor as jt
 from jittor import Module, init
 
+from jittor._core.dtypes import dtype_name as _jittor_dtype_name
+
 from ..functional.normalization import (
     _check_batch_norm_input,
     _batch_norm_eval,
     _batch_norm_train,
+    _cast_half_output,
     _unbiased,
+    _update_running_stat,
 )
 from ... import _arg_policy
 
@@ -66,13 +70,13 @@ class BatchNorm(Module):
         self.register_buffer(
             "running_var", _constant_parameter((num_features,), "float32", 1.0).stop_grad()
         )
-        # Kept non-persistent, as it has always been here: jittor's checkpoints do
-        # not carry num_batches_tracked, and load_parameters/load_state_dict both
-        # special-case the key rather than report it missing.
+        # Keep num_batches_tracked non-persistent for exponential moving average
+        # to preserve legacy Jittor checkpoints, but persist it when momentum is
+        # None because cumulative moving average depends on the batch count.
         self.register_buffer(
             "num_batches_tracked",
             _constant_parameter((1,), "int32", 0.0).stop_grad(),
-            persistent=False,
+            persistent=(momentum is None and bool(track_running_stats)),
         )
 
     def execute(self, x):
@@ -86,27 +90,55 @@ class BatchNorm(Module):
         # Whether the job was distributed decided the numbers and the gradient.
         _check_batch_norm_input(x, self.num_features, type(self).__name__)
         dims = [0] + list(range(2, x.ndim))
-        if not self.is_train:
+        if (
+            not self.is_train
+            and self.track_running_stats
+            and self.running_mean is not None
+            and self.running_var is not None
+        ):
             return _batch_norm_eval(
                 x, dims, self.running_mean, self.running_var, self.weight, self.bias, self.eps
             )
         from jittor import distributed as dist
 
         sync = self.sync and dist.is_initialized()
-        norm_x, xmean, xvar = _batch_norm_train(
-            x, dims, self.weight, self.bias, self.eps, sync=sync
-        )
-        if self.track_running_stats:
-            self.num_batches_tracked.update(self.num_batches_tracked + 1)
-        world_size = dist.get_world_size() if sync else 1
-        self.running_mean.update(
-            self.running_mean + (xmean.reshape((-1,)) - self.running_mean) * self.momentum
-        )
-        self.running_var.update(
-            self.running_var
-            + (_unbiased(xvar, x, dims, world_size).reshape((-1,)) - self.running_var)
-            * self.momentum
-        )
+        process_group = getattr(self, "process_group", None)
+        total_count = None
+        if sync:
+            from ..functional.normalization import (
+                _affine,
+                _batch_statistics_with_count,
+                _bn_normalize,
+            )
+            x_stats = x.float32() if _jittor_dtype_name(x.dtype) in ("float16", "bfloat16") else x
+            xmean, xvar, total_count = _batch_statistics_with_count(
+                x_stats, dims, True, process_group=process_group
+            )
+            xhat = _bn_normalize(x_stats, xmean, xvar, dims, self.eps)
+            norm_x = _cast_half_output(_affine(xhat, self.weight, self.bias, x.shape[1], x.ndim), x)
+        else:
+            norm_x, xmean, xvar = _batch_norm_train(
+                x, dims, self.weight, self.bias, self.eps, sync=False
+            )
+        if self.is_train and self.track_running_stats:
+            if self.num_batches_tracked is not None:
+                self.num_batches_tracked.update(self.num_batches_tracked + 1)
+            if self.momentum is None:
+                exp_avg_factor = (
+                    1.0 / self.num_batches_tracked.float32()
+                    if self.num_batches_tracked is not None
+                    else 1.0
+                )
+            else:
+                exp_avg_factor = self.momentum
+            if self.running_mean is not None:
+                _update_running_stat(self.running_mean, xmean, exp_avg_factor)
+            if self.running_var is not None:
+                _update_running_stat(
+                    self.running_var,
+                    _unbiased(xvar, x, dims, total_count=total_count),
+                    exp_avg_factor,
+                )
         return norm_x
 
 
@@ -161,13 +193,26 @@ class InstanceNorm(Module):
         self.weight = _constant_parameter((num_features,), "float32", 1.0) if affine else 1.0
         self.bias = _constant_parameter((num_features,), "float32", 0.0) if affine else 0.0
 
+    _spatial_dims = None
+
     def execute(self, x):
+        if self._spatial_dims is not None and x.ndim == self._spatial_dims + 1:
+            return jt.nn.instance_norm(
+                x.unsqueeze(0), weight=self.weight, bias=self.bias, eps=self.eps
+            ).squeeze(0)
         return jt.nn.instance_norm(x, weight=self.weight, bias=self.bias, eps=self.eps)
 
 
-InstanceNorm1d = InstanceNorm
-InstanceNorm2d = InstanceNorm
-InstanceNorm3d = InstanceNorm
+class InstanceNorm1d(InstanceNorm):
+    _spatial_dims = 1
+
+
+class InstanceNorm2d(InstanceNorm):
+    _spatial_dims = 2
+
+
+class InstanceNorm3d(InstanceNorm):
+    _spatial_dims = 3
 
 
 class LayerNorm(Module):

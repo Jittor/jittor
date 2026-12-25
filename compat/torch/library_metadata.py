@@ -1,10 +1,38 @@
 """Schema inference and dispatch-key metadata for the Torch operator library."""
 
 import collections.abc
+import enum
 import inspect
 import typing
 
 from ..diagnostics import EXPECTED, swallowed
+from ._library_dispatch import _device_type_to_dispatch_key
+
+
+class Tag(enum.Enum):
+    """Operator metadata tags exposed by ``torch.Tag``."""
+
+    core = 0
+    cudagraph_unsafe = 1
+    data_dependent_output = 2
+    dynamic_output_shape = 3
+    flexible_layout = 4
+    generated = 5
+    inplace_view = 6
+    maybe_aliasing_or_mutating = 7
+    needs_contiguous_strides = 8
+    needs_exact_strides = 9
+    needs_fixed_stride_order = 10
+    nondeterministic_bitwise = 11
+    nondeterministic_seeded = 12
+    pointwise = 13
+    pt2_compliant_tag = 14
+    reduction = 15
+    view_copy = 16
+
+
+_DEVICE_DISPATCH_KEYS = {name: _device_type_to_dispatch_key(name)
+                         for name in ('cpu', 'cuda', 'default', 'npu', 'privateuseone')}
 
 
 _EMPTY = inspect.Parameter.empty

@@ -125,7 +125,8 @@ class WeightNorm:
         return function
 
     def remove(self, module):
-        weight = self.compute_weight(module).clone()
+        weight = self.compute_weight(module).detach().clone()
+        weight.start_grad()
         self.load_hook.remove()
         weight.persistent = True
         delattr(module, self.name)

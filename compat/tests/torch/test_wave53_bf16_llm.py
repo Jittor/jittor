@@ -424,3 +424,70 @@ def test_fused_packed_qkv_post_norm_rope_multi_and_replay(head_dim, hq, hk, with
         np.testing.assert_allclose(got_v_alt, ref_v_alt, atol=3e-2, rtol=3e-2)
         x.copy_(x_orig)
         jt.sync_all(True)
+
+
+@pytest.mark.cuda
+@pytest.mark.parametrize("head_dim", [64, 128])
+def test_bf16_mma_fa2_negative_scale_no_softmax_overflow(head_dim):
+    if not _bf16_mma_available():
+        pytest.skip("SM80+ CUDA is required")
+    from jittor.backends.cuda.kernels.nn.flash_attention_cuda import _bf16_mma_fa2_cuda
+    shape = (1, 1, 128, head_dim)
+    q_np = np.zeros(shape, dtype=np.float32)
+    k_np = np.zeros_like(q_np)
+    q_np[..., 0] = 1.0
+    k_np[:, :, 1:, 0] = 128.0
+    with jt.no_grad():
+        q, k, v = [jt.array(x).bfloat16() for x in (q_np, k_np, np.ones_like(q_np))]
+        out = _bf16_mma_fa2_cuda(q, k, v, scale=-1.0)
+        assert out is not None
+        out_np = out.float32().numpy()
+        assert np.isfinite(out_np).all()
+        np.testing.assert_allclose(out_np, np.ones_like(out_np), atol=1e-3, rtol=1e-3)
+
+
+@pytest.mark.cuda
+def test_bf16_mma_fa2_wide_grid_exceeding_65535_q_tiles():
+    if not _bf16_mma_available():
+        pytest.skip("SM80+ CUDA is required")
+    from jittor.backends.cuda.kernels.nn.flash_attention_cuda import _bf16_mma_fa2_cuda
+    with jt.no_grad():
+        q = jt.zeros((1, 1, 2_097_121, 128), dtype="bfloat16")
+        k = jt.zeros((1, 1, 128, 128), dtype="bfloat16")
+        v = jt.ones((1, 1, 128, 128), dtype="bfloat16")
+        out = _bf16_mma_fa2_cuda(q, k, v, is_causal=False)
+        assert out is not None
+        out.sync()
+        assert float(out[0, 0, 0, 0].float32().item()) == 1.0
+        assert float(out[0, 0, -1, 0].float32().item()) == 1.0
+
+
+@pytest.mark.cuda
+def test_bf16_sliding_window_rejects_non_sentinel_finite_additive_bias():
+    if not _bf16_mma_available():
+        pytest.skip("SM80+ CUDA is required")
+    from jittor.backends.cuda.kernels.nn.flash_attention_cuda import (
+        _bf16_mma_fa2_cuda,
+        _detect_sliding_window_causal,
+    )
+    shape = (1, 1, 128, 128)
+    q_np = np.zeros(shape, dtype=np.float32)
+    k_np = np.zeros_like(q_np)
+    v_np = np.zeros_like(q_np)
+    q_np[..., 0] = 2.0**51
+    k_np[0, 0, 1, 0] = 2.0**51
+    v_np[0, 0, 1, 0] = 1.0
+    mask = np.full(shape, -(2.0**102), dtype=np.float32)
+    np.fill_diagonal(mask[0, 0], 0.0)
+    with jt.no_grad():
+        q, k, v = [jt.array(x).bfloat16() for x in (q_np, k_np, v_np)]
+        m = jt.array(mask)
+        assert _detect_sliding_window_causal(m, 128, 128, 1) == 0
+        assert _bf16_mma_fa2_cuda(q, k, v, attn_mask=m, scale=1.0) is None
+        # FP16 non-finfo-min finite bias (-1e4) must also decline.
+        m16 = np.full(shape, -1e4, dtype=np.float16)
+        np.fill_diagonal(m16[0, 0], 0.0)
+        assert _detect_sliding_window_causal(jt.array(m16), 128, 128, 1) == 0
+        # Exact finfo.min sliding-window masks used by HuggingFace models must still match.
+        hf_bf16 = _make_sliding_mask(128, 64, torch.bfloat16)
+        assert _detect_sliding_window_causal(hf_bf16, 128, 128, 1) == 64

@@ -4,7 +4,9 @@ import jittor as jt
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 from jittor._runtime.dispatch import dispatch_context, select_kernel
 
-from ._amp import bias_for_compute_dtype
+from ._amp import align_mixed_float_operands, bias_for_compute_dtype
+from . import _convolution_reference
+from ._convolution_dispatch import allow_composite, check_volume_bias
 from ._layout import channels_last_source
 
 
@@ -38,26 +40,72 @@ def _peel_pending_nhwc_to_nchw(x):
         return None
     return src
 
+def _compute_output_padding(input_spatial, output_size, stride, padding, kernel_size, num_spatial_dims, dilation):
+    """Compute effective output_padding from PyTorch's ``output_size`` argument."""
+    if output_size is None:
+        return None
+    output_size = tuple(int(v) for v in output_size)
+    if len(output_size) == num_spatial_dims + 2:
+        output_size = output_size[2:]
+    elif len(output_size) == num_spatial_dims + 1:
+        output_size = output_size[1:]
+    elif len(output_size) != num_spatial_dims:
+        raise ValueError(
+            f"requested an output size with {len(output_size)} dimensions, "
+            f"but expected {num_spatial_dims}, {num_spatial_dims + 1}, or {num_spatial_dims + 2}"
+        )
+    min_sizes = []
+    max_sizes = []
+    for d in range(num_spatial_dims):
+        dim_size = (
+            (int(input_spatial[d]) - 1) * int(stride[d])
+            - 2 * int(padding[d])
+            + int(dilation[d]) * (int(kernel_size[d]) - 1)
+            + 1
+        )
+        min_sizes.append(dim_size)
+        max_sizes.append(dim_size + int(stride[d]) - 1)
+    for d in range(num_spatial_dims):
+        size = output_size[d]
+        if size < min_sizes[d] or size > max_sizes[d]:
+            raise ValueError(
+                f"requested an output size of {list(output_size)}, but valid sizes range "
+                f"from {min_sizes} to {max_sizes} (for an input of {list(input_spatial)})"
+            )
+    return tuple(output_size[d] - min_sizes[d] for d in range(num_spatial_dims))
+
+
 def conv_transpose(input, weight, bias=None, stride=1, padding=0, output_padding=0, groups=1, dilation=1):
     if bias is False:
         bias = None
+    if input.dim() == 3:
+        return conv_transpose(
+            input.unsqueeze(0), weight, bias, stride, padding, output_padding, groups, dilation
+        ).squeeze(0)
     if groups == 1:
         x = input
         if x.dim() != 4:
             raise jt.JittorShapeError(f'Expected 4D input to conv_transpose, but got input of size: {list(x.shape)}')
         N,C,H,W = x.shape
+        if weight.dim() != 4:
+            raise jt.JittorShapeError(f'Expected 4D weight to conv_transpose, but got weight of size: {list(weight.shape)}')
         i,o,h,w = weight.shape
-        assert C==i
-        stride = stride if isinstance(stride, tuple) else (stride, stride)
+        if C != i:
+            raise jt.JittorShapeError(
+                f"conv_transpose: expected input with {i} channels (matching weight shape {list(weight.shape)}), but got {C} channels (input shape {list(x.shape)})"
+            )
+        stride = tuple(stride) if isinstance(stride, (tuple, list)) else (stride, stride)
         if stride[0] <= 0 or stride[1] <= 0:
-            raise RuntimeError("non-positive stride is not supported")
-        dilation = dilation if isinstance(dilation, tuple) else (dilation, dilation)
+            raise jt.JittorValueError(f"conv_transpose: non-positive stride is not supported, got stride={stride}")
+        dilation = tuple(dilation) if isinstance(dilation, (tuple, list)) else (dilation, dilation)
         # added
-        padding = padding if isinstance(padding, tuple) else (padding, padding)
-        output_padding = output_padding if isinstance (output_padding, tuple) else (output_padding, output_padding)
-        assert output_padding[0] < max(stride[0], dilation[0]) and \
-            output_padding[1] < max(stride[1], dilation[1]), \
-            "output padding must be smaller than max(stride, dilation)"
+        padding = tuple(padding) if isinstance(padding, (tuple, list)) else (padding, padding)
+        output_padding = tuple(output_padding) if isinstance(output_padding, (tuple, list)) else (output_padding, output_padding)
+        if not (output_padding[0] < max(stride[0], dilation[0]) and output_padding[1] < max(stride[1], dilation[1])):
+            raise jt.JittorValueError(
+                f"conv_transpose: output_padding {output_padding} must be smaller than max(stride, dilation) "
+                f"(stride={stride}, dilation={dilation})"
+            )
 
         stride_h, stride_w = stride
         padding_h, padding_w = padding
@@ -89,50 +137,52 @@ def conv_transpose(input, weight, bias=None, stride=1, padding=0, output_padding
                     b = bias_for_compute_dtype(y, bias).broadcast(y.shape, [0, 2, 3])
                     y = y + b
                 else:
-                    assert not bias, "Bias should be none or jittor var"
+                    if bias:
+                        raise jt.JittorTypeError(f"conv_transpose: bias must be None or jt.Var, got {type(bias).__name__}")
                 return y
+        x, weight, _ = align_mixed_float_operands(x, weight)
         kernel = select_kernel("conv_transpose2d", x, weight, bias, stride,
                                padding, output_padding, dilation, 1)
         if kernel is not None:
-            return kernel(x, weight, bias, stride, padding, output_padding, dilation, 1)
-        shape = (N, i, o, H, W, h, w)
-        # Match the other native contractions: internal multiply/reduce
-        # obeys the contraction AMP policy, not public scalar arithmetic.
-        with jt.flag_scope(amp_reg=jt.flags.amp_reg | jt.amp_flags.keep_reduce):
-            xx = x.broadcast(shape, (2, 5, 6)) # i,h,w
-            ww = weight.broadcast(shape, (0, 3, 4)) # N,H,W
-            y = (ww*xx).reindex_reduce("add", out_shape, [
-                'i0', # N
-                'i2', # o
-                f'i3*{stride_h}-{padding_h}+i5*{dilation_h}', # Hid+Khid
-                f'i4*{stride_w}-{padding_w}+i6*{dilation_w}', # Wid+KWid
-            ])
-        if isinstance(bias, jt.Var):
-            b = bias_for_compute_dtype(y, bias).broadcast(y.shape, [0,2,3])
-            y = y + b
-        else:
-            assert not bias, "Bias should be none or jittor var"
-        return y
+            y = kernel(x, weight, bias, stride, padding, output_padding, dilation, 1)
+            if y is not None:
+                return y
+        allow_composite("conv_transpose2d", x, weight, bias, stride, padding, dilation, 1, output_padding)
+        if bias is not None and not isinstance(bias, jt.Var):
+            raise jt.JittorTypeError(f"conv_transpose: bias must be None or jt.Var, got {type(bias).__name__}")
+        return _convolution_reference.conv_transpose2d(x, weight, bias, stride, padding, dilation, 1, out_shape)
     else:
         if input.dim() != 4:
             raise jt.JittorShapeError(f'Expected 4D input to conv_transpose, but got input of size: {list(input.shape)}')
+        if weight.dim() != 4:
+            raise jt.JittorShapeError(f'Expected 4D weight to conv_transpose, but got weight of size: {list(weight.shape)}')
         N,C,H,W = input.shape
         i,o,h,w = weight.shape
         G = groups
+        if G <= 0:
+            raise jt.JittorValueError(f"conv_transpose: groups must be a positive integer, got {G}")
         oc = o * G
         CpG = C // G # channels per group
-        assert C % G == 0
-        assert C==i, (C, i)
-        stride = stride if isinstance(stride, tuple) else (stride, stride)
+        if C % G != 0:
+            raise jt.JittorValueError(
+                f"conv_transpose: input channels ({C}) must be divisible by groups ({G})"
+            )
+        if C != i:
+            raise jt.JittorShapeError(
+                f"conv_transpose: expected input with {i} channels (matching weight shape {list(weight.shape)}), but got {C} channels (input shape {list(input.shape)})"
+            )
+        stride = tuple(stride) if isinstance(stride, (tuple, list)) else (stride, stride)
         if stride[0] <= 0 or stride[1] <= 0:
-            raise RuntimeError("non-positive stride is not supported")
-        dilation = dilation if isinstance(dilation, tuple) else (dilation, dilation)
+            raise jt.JittorValueError(f"conv_transpose: non-positive stride is not supported, got stride={stride}")
+        dilation = tuple(dilation) if isinstance(dilation, (tuple, list)) else (dilation, dilation)
         # added
-        padding = padding if isinstance(padding, tuple) else (padding, padding)
-        output_padding = output_padding if isinstance (output_padding, tuple) else (output_padding, output_padding)
-        assert output_padding[0] < max(stride[0], dilation[0]) and \
-            output_padding[1] < max(stride[1], dilation[1]), \
-            "output padding must be smaller than max(stride, dilation)"
+        padding = tuple(padding) if isinstance(padding, (tuple, list)) else (padding, padding)
+        output_padding = tuple(output_padding) if isinstance(output_padding, (tuple, list)) else (output_padding, output_padding)
+        if not (output_padding[0] < max(stride[0], dilation[0]) and output_padding[1] < max(stride[1], dilation[1])):
+            raise jt.JittorValueError(
+                f"conv_transpose: output_padding {output_padding} must be smaller than max(stride, dilation) "
+                f"(stride={stride}, dilation={dilation})"
+            )
 
         stride_h, stride_w = stride
         padding_h, padding_w = padding
@@ -153,59 +203,53 @@ def conv_transpose(input, weight, bias=None, stride=1, padding=0, output_padding
         # `reindex * -> reindex_reduce` was 79.8% of the whole decode, moving
         # 344 MB/s on a card that does ~3 TB/s, and the decode was 20.1x
         # torch's. That single call is why.
+        input, weight, _ = align_mixed_float_operands(input, weight)
         kernel = select_kernel("conv_transpose2d", input, weight, bias, stride,
                                padding, output_padding, dilation, groups)
         if kernel is not None:
-            return kernel(input, weight, bias, stride, padding, output_padding,
-                          dilation, groups)
-        shape = [N,G,oc//G,CpG,oh,ow,h,w]
-        # Match the other native contractions: internal multiply/reduce
-        # obeys the contraction AMP policy, not public scalar arithmetic.
-        with jt.flag_scope(amp_reg=jt.flags.amp_reg | jt.amp_flags.keep_reduce):
-            xx = input.reindex(shape, [
-                'i0',
-                f'i1*{oc//G}+i2',
-                'i4',
-                'i5'
-            ])
-            ww = weight.reindex(shape, [
-                f'i1*{oc//G}+i2',
-                'i3',
-                'i6',
-                'i7'
-            ])
-            ww.compile_options = xx.compile_options = {"G":G,"C":C}
-            y = (ww*xx).reindex_reduce("add", out_shape, [
-                'i0', # Nid
-                f'i1*{CpG}+i3', # Gid
-                f'i4*{stride[0]}-{padding[0]}+i6*{dilation[0]}', # Hid+Khid
-                f'i5*{stride[1]}-{padding[1]}+i7*{dilation[1]}', # Wid+KWid
-            ])
-        if bias is not None:
-            b = bias_for_compute_dtype(y, bias).broadcast(y.shape, [0,2,3])
-            y = y + b
-        return y
+            y = kernel(input, weight, bias, stride, padding, output_padding,
+                       dilation, groups)
+            if y is not None:
+                return y
+        allow_composite("conv_transpose2d", input, weight, bias, stride, padding, dilation, groups, output_padding)
+        return _convolution_reference.conv_transpose2d(input, weight, bias, stride, padding, dilation, groups, out_shape)
 
 
 def conv_transpose3d(input, weight, bias=None, stride=1, padding=0, output_padding=0, groups=1, dilation=1):
+    if input.dim() == 4:
+        return conv_transpose3d(
+            input.unsqueeze(0), weight, bias, stride, padding, output_padding, groups, dilation
+        ).squeeze(0)
     x = input
     if x.dim() != 5:
         raise jt.JittorShapeError(f'Expected 5D input to conv_transpose3d, but got input of size: {list(x.shape)}')
+    if weight.dim() != 5:
+        raise jt.JittorShapeError(f'Expected 5D weight to conv_transpose3d, but got weight of size: {list(weight.shape)}')
     N,C,D,H,W = x.shape
     i,o,d,h,w = weight.shape
-    assert C==i
-    assert groups==1, "Group conv not supported yet."
-    stride = stride if isinstance(stride, tuple) else (stride, stride, stride)
+    if groups <= 0:
+        raise jt.JittorValueError(f"conv_transpose3d: groups must be a positive integer, got {groups}")
+    if C != i:
+        raise jt.JittorShapeError(
+            f"conv_transpose3d: input channels ({C}) must match weight in_channels ({i}) "
+            f"(input shape {list(x.shape)}, weight shape {list(weight.shape)})"
+        )
+    if C % groups != 0:
+        raise jt.JittorValueError(f"conv_transpose3d: in_channels ({C}) must be divisible by groups ({groups})")
+    stride = tuple(stride) if isinstance(stride, (tuple, list)) else (stride, stride, stride)
     if stride[0] <= 0 or stride[1] <= 0 or stride[2] <= 0:
-        raise RuntimeError("non-positive stride is not supported")
-    dilation = dilation if isinstance(dilation, tuple) else (dilation, dilation, dilation)
+        raise jt.JittorValueError(f"conv_transpose3d: non-positive stride is not supported, got stride={stride}")
+    dilation = tuple(dilation) if isinstance(dilation, (tuple, list)) else (dilation, dilation, dilation)
     # added
-    padding = padding if isinstance(padding, tuple) else (padding, padding, padding)
-    output_padding = output_padding if isinstance (output_padding, tuple) else (output_padding, output_padding, output_padding)
-    assert output_padding[0] < max(stride[0], dilation[0]) and \
-        output_padding[1] < max(stride[1], dilation[1]) and \
-        output_padding[2] < max(stride[2], dilation[2]), \
-        "output padding must be smaller than max(stride, dilation)"
+    padding = tuple(padding) if isinstance(padding, (tuple, list)) else (padding, padding, padding)
+    output_padding = tuple(output_padding) if isinstance(output_padding, (tuple, list)) else (output_padding, output_padding, output_padding)
+    if not (output_padding[0] < max(stride[0], dilation[0])
+            and output_padding[1] < max(stride[1], dilation[1])
+            and output_padding[2] < max(stride[2], dilation[2])):
+        raise jt.JittorValueError(
+            f"conv_transpose3d: output_padding {output_padding} must be smaller than max(stride, dilation) "
+            f"(stride={stride}, dilation={dilation})"
+        )
 
     stride_d, stride_h, stride_w = stride
     padding_d, padding_h, padding_w = padding
@@ -214,26 +258,23 @@ def conv_transpose3d(input, weight, bias=None, stride=1, padding=0, output_paddi
     d_out = (D-1) * stride_d + output_padding[0] - 2*padding_d + 1 + (d-1)*dilation_d
     h_out = (H-1) * stride_h + output_padding[1] - 2*padding_h + 1 + (h-1)*dilation_h
     w_out = (W-1) * stride_w + output_padding[2] - 2*padding_w + 1 + (w-1)*dilation_w
-    out_shape = (N, o, d_out, h_out, w_out)
+    out_channels = o * groups
+    out_shape = (N, out_channels, d_out, h_out, w_out)
+    if bias is False:
+        bias = None
+    if bias is not None and not isinstance(bias, jt.Var):
+        raise jt.JittorTypeError(f"conv_transpose3d: bias must be None or jt.Var, got {type(bias).__name__}")
+    check_volume_bias("conv_transpose3d", x, weight, bias, out_channels)
+    x, weight, _ = align_mixed_float_operands(x, weight)
     kernel = select_kernel("conv_transpose3d", x, weight, out_shape[2:], stride,
                            padding, dilation, groups)
-    if kernel is not None:
-        return kernel(x, weight, out_shape[2:], stride, padding, dilation, groups)
-    shape = (N, i, o, D, H, W, d, h, w)
-    xx = x.broadcast(shape, (2, 6, 7, 8)) # i,h,w
-    ww = weight.broadcast(shape, (0, 3, 4, 5)) # N,H,W
-    y = (ww*xx).reindex_reduce("add", out_shape, [
-        'i0', # N
-        'i2', # o
-        f'i3*{stride_d}-{padding_d}+i6*{dilation_d}', # Did+Kdid
-        f'i4*{stride_h}-{padding_h}+i7*{dilation_h}', # Hid+Khid
-        f'i5*{stride_w}-{padding_w}+i8*{dilation_w}', # Wid+KWid
-    ])
-    if isinstance(bias, jt.Var):
-        b = bias_for_compute_dtype(y, bias).broadcast(y.shape, [0,2,3,4])
+    y = kernel(x, weight, out_shape[2:], stride, padding, dilation, groups) if kernel is not None else None
+    if y is None:
+        allow_composite("conv_transpose3d", x, weight, bias, stride, padding, dilation, groups, output_padding)
+        y = _convolution_reference.conv_transpose3d(x, weight, stride, padding, dilation, out_shape, groups)
+    if bias is not None:
+        b = bias_for_compute_dtype(y, bias).broadcast(y.shape, [0, 2, 3, 4])
         y = y + b
-    else:
-        assert not bias, "Bias should be none or jittor var"
     return y
 
 
@@ -261,6 +302,10 @@ def conv_transpose1d(input, weight, bias=None, stride=1, padding=0, output_paddi
         >>> w = jt.randn(8, 16, 3)
         >>> y = nn.conv_transpose1d(x, w, stride=2)
     '''
+    if input.dim() == 2:
+        return conv_transpose1d(
+            input.unsqueeze(0), weight, bias, stride, padding, output_padding, groups, dilation
+        ).squeeze(0)
     if input.dim() != 3:
         raise jt.JittorShapeError(f'Expected 3D input to conv_transpose1d, but got input of size: {list(input.shape)}')
     if weight.dim() != 3:
@@ -269,6 +314,16 @@ def conv_transpose1d(input, weight, bias=None, stride=1, padding=0, output_paddi
     padding = padding[0] if isinstance(padding, (tuple, list)) else padding
     output_padding = output_padding[0] if isinstance(output_padding, (tuple, list)) else output_padding
     dilation = dilation[0] if isinstance(dilation, (tuple, list)) else dilation
+    if (int(groups) == int(input.shape[1]) and int(weight.shape[0]) == int(groups)
+            and int(weight.shape[1]) == 1):
+        dw_kernel = select_kernel(
+            "nn.depthwise_conv_transpose1d", input, weight, bias, stride, padding,
+            output_padding, groups, dilation)
+        if dw_kernel is not None:
+            dw_res = dw_kernel(
+                input, weight, bias, stride, padding, output_padding, groups, dilation)
+            if dw_res is not None:
+                return dw_res
     x = input.unsqueeze(-1)
     w = weight.unsqueeze(-1)
     y = jt.nn.conv_transpose(x, w, bias, (stride, 1), (padding, 0), (output_padding, 0), groups, (dilation, 1))

@@ -1,3 +1,4 @@
+#include "core/grad.h"
 // ***************************************************************
 // Copyright (c) 2023 Jittor. All Rights Reserved. 
 // Maintainers: Dun Liang <randonlang@gmail.com>. 
@@ -8,9 +9,11 @@
 #include <cmath>
 #include "core/var.h"
 #include "ops/composite/code_op.h"
+#include "runtime/rng_state.h"
 #include "ops/composite/code_source.h"
 #include "ops/op_register.h"
 #include "runtime/device.h"
+#include "runtime/jit_policy.h"
 #include <mutex>
 #include <sstream>
 #include <cstring>
@@ -22,9 +25,46 @@
 
 namespace jittor {
 
-static auto make_code = op_constructor<VarPtr, NanoVector, NanoString, vector<Var*>&&, string&&, vector<string>&&, string&&, string&&, vector<string>&&, string&&, DataMap&&, string&&>("code");
+DECLARE_RUNTIME_FLAG(bool, no_grad);
 
-static auto make_code_multi = op_constructor<vector<VarPtr>, vector<NanoVector>&&, vector<NanoString>&&, vector<Var*>&&, string&&, vector<string>&&, string&&, string&&, vector<string>&&, string&&, DataMap&&, string&&>("code");
+JT_DEFINE_NODE_POOL(CodeOp)
+
+int current_code_math_policy_tag() {
+    const string& m = runtime_flag_cuda_kernel_math();
+    if (m == "strict") return 1;
+    if (m == "fast") return 2;
+    return 0;
+}
+
+bool CodeOp::has_custom_loop_options() const {
+    for (Var* out : _outputs) {
+        if (out->loop_options) return true;
+    }
+    return false;
+}
+
+bool CodeOp::cached_entry_matches(BackendId actual_backend) {
+    if (!cached_jit_entry) return false;
+    if (cached_entry_backend != static_cast<int>(actual_backend)) return false;
+    if (cached_entry_use_int64 != (uses_int64_index() ? 1 : 0)) return false;
+    if (actual_backend != BackendId::Cpu
+            && cached_entry_math_tag != current_code_math_policy_tag())
+        return false;
+    if (has_custom_loop_options()) return false;
+    return true;
+}
+
+static auto make_code_prepared = op_constructor<
+    VarPtr, NanoVector, NanoString, vector<Var*>&&,
+    const string*, const string*, CodeScalars&&, DataMap&&, string&&,
+    std::shared_ptr<CodeEntrySlot>, vector<string>&&, string&&, vector<string>&&, string&&,
+    std::shared_ptr<CodeGradCache>, std::shared_ptr<const DataMap>>("code");
+
+static auto make_code_prepared_multi = op_constructor<
+    vector<VarPtr>, vector<NanoVector>&&, vector<NanoString>&&, vector<Var*>&&,
+    const string*, const string*, CodeScalars&&, DataMap&&, string&&,
+    std::shared_ptr<CodeEntrySlot>, vector<string>&&, string&&, vector<string>&&, string&&,
+    std::shared_ptr<CodeGradCache>, std::shared_ptr<const DataMap>>("code");
     
 static inline void check_vary_shape(NanoVector v) {
     USER_CHECK(v.size()) << "Vary shape should not be zero dimension";
@@ -60,6 +100,47 @@ CodeOp::CodeOp(NanoVector shape, NanoString dtype, vector<Var*>&& inputs,
     set_flag(OpFlags::_cuda);
 }
 
+CodeOp::CodeOp(NanoVector shape, NanoString dtype, vector<Var*>&& inputs,
+               const string* cpu_token, const string* cuda_token,
+               CodeScalars&& scalar_args_in, DataMap&& data_in, string&& backend_in,
+               std::shared_ptr<CodeEntrySlot> cache_slot,
+               vector<string>&& cpu_grad_in, string&& cpu_header_in,
+               vector<string>&& cuda_grad_in, string&& cuda_header_in,
+               std::shared_ptr<CodeGradCache> grad_cache_in,
+               std::shared_ptr<const DataMap> shared_data_in)
+    : _inputs(inputs),
+      cpu_grad_src(move(cpu_grad_in)), cpu_header(move(cpu_header_in)),
+      cuda_grad_src(move(cuda_grad_in)), cuda_header(move(cuda_header_in)),
+      data(move(data_in)), shared_data(move(shared_data_in)),
+      scalar_args(move(scalar_args_in)), backend(move(backend_in)),
+      prepared_cpu_source(cpu_token), prepared_cuda_source(cuda_token),
+      entry_cache_slot(move(cache_slot)), grad_cache(move(grad_cache_in)) {
+    if (cpu_token) {
+        CHECK(is_code_source_token(*cpu_token))
+            << "prepared cpu code requires an interned source token";
+        set_flag(OpFlags::_cpu, 1);
+    } else {
+        set_flag(OpFlags::_cpu, 0);
+    }
+    if (cuda_token) {
+        CHECK(is_code_source_token(*cuda_token))
+            << "prepared device code requires an interned source token";
+        set_flag(OpFlags::_cuda, 1);
+    } else {
+        set_flag(OpFlags::_cuda, 0);
+    }
+    if (entry_cache_slot) {
+        entry_cache_slot->try_load(
+            cached_jit_entry, nvrtc_code_kernel,
+            cached_entry_backend, cached_entry_use_int64, cached_entry_math_tag);
+    }
+    _outputs.push_back(create_output(shape, dtype));
+    if (_outputs[0]->num < 0) {
+        check_vary_shape(_outputs[0]->shape);
+    }
+    configure_grad();
+}
+
 
 CodeOp::CodeOp(NanoVector shape, NanoString dtype, vector<Var*>&& inputs,
                const string* cuda_token, DataMap&& data, string&& backend, bool strided_inputs)
@@ -78,15 +159,7 @@ CodeOp::CodeOp(
 {
     set_flag(OpFlags::_cpu, !!this->cpu_src.size());
     set_flag(OpFlags::_cuda, !!this->cuda_src.size());
-    USER_CHECKop(shapes.size(),==,dtypes.size()) << "Number of outputs' shapes and dtypes should be the same";
-    _outputs.resize(shapes.size());
-    USER_CHECKop(_outputs.size(),>,0);
-    for (int i=0; i<shapes.size(); i++) {
-        _outputs[i] = create_output(shapes[i], dtypes[i]);
-        if (_outputs[i]->num < 0) {
-            check_vary_shape(_outputs[i]->shape);
-        }
-    }
+    init_multi_outputs(shapes, dtypes);
     configure_grad();
 }
 
@@ -98,6 +171,56 @@ CodeOp::CodeOp(vector<NanoVector>&& shapes, vector<NanoString>&& dtypes,
         << "prepared device code requires an interned source token";
     prepared_cuda_source = cuda_token;
     set_flag(OpFlags::_cuda);
+}
+
+CodeOp::CodeOp(vector<NanoVector>&& shapes, vector<NanoString>&& dtypes,
+               vector<Var*>&& inputs, const string* cpu_token, const string* cuda_token,
+               CodeScalars&& scalar_args_in, DataMap&& data_in, string&& backend_in,
+               std::shared_ptr<CodeEntrySlot> cache_slot,
+               vector<string>&& cpu_grad_in, string&& cpu_header_in,
+               vector<string>&& cuda_grad_in, string&& cuda_header_in,
+               std::shared_ptr<CodeGradCache> grad_cache_in,
+               std::shared_ptr<const DataMap> shared_data_in)
+    : _inputs(inputs),
+      cpu_grad_src(move(cpu_grad_in)), cpu_header(move(cpu_header_in)),
+      cuda_grad_src(move(cuda_grad_in)), cuda_header(move(cuda_header_in)),
+      data(move(data_in)), shared_data(move(shared_data_in)),
+      scalar_args(move(scalar_args_in)), backend(move(backend_in)),
+      prepared_cpu_source(cpu_token), prepared_cuda_source(cuda_token),
+      entry_cache_slot(move(cache_slot)), grad_cache(move(grad_cache_in)) {
+    if (cpu_token) {
+        CHECK(is_code_source_token(*cpu_token))
+            << "prepared cpu code requires an interned source token";
+        set_flag(OpFlags::_cpu, 1);
+    } else {
+        set_flag(OpFlags::_cpu, 0);
+    }
+    if (cuda_token) {
+        CHECK(is_code_source_token(*cuda_token))
+            << "prepared device code requires an interned source token";
+        set_flag(OpFlags::_cuda, 1);
+    } else {
+        set_flag(OpFlags::_cuda, 0);
+    }
+    if (entry_cache_slot) {
+        entry_cache_slot->try_load(
+            cached_jit_entry, nvrtc_code_kernel,
+            cached_entry_backend, cached_entry_use_int64, cached_entry_math_tag);
+    }
+    init_multi_outputs(shapes, dtypes);
+    configure_grad();
+}
+
+void CodeOp::init_multi_outputs(const vector<NanoVector>& shapes, const vector<NanoString>& dtypes) {
+    USER_CHECKop(shapes.size(),==,dtypes.size()) << "Number of outputs' shapes and dtypes should be the same";
+    _outputs.resize(shapes.size());
+    USER_CHECKop(_outputs.size(),>,0);
+    for (int i=0; i<(int)shapes.size(); i++) {
+        _outputs[i] = create_output(shapes[i], dtypes[i]);
+        if (_outputs[i]->num < 0) {
+            check_vary_shape(_outputs[i]->shape);
+        }
+    }
 }
 
 CodeOp::CodeOp(
@@ -136,17 +259,78 @@ void CodeOp::infer_shape() {
     order_after_readers(this, written);
 }
 
+static inline uint64 full_mask_for_count(size_t count) {
+    return count >= 64 ? ~uint64(0) : ((uint64(1) << count) - 1);
+}
+
+static bool parse_multi_grad_masks(
+    const DataMap& d, size_t n_in, size_t n_out,
+    uint64& in_mask, uint64& out_mask
+) {
+    const uint64 all_in = full_mask_for_count(n_in);
+    const uint64 all_out = full_mask_for_count(n_out);
+    in_mask = all_in;
+    out_mask = all_out;
+    bool has_custom = false;
+    auto it_in = d.find("multi_grad_read_inputs_mask");
+    if (it_in != d.end()) {
+        USER_CHECK(std::isfinite(it_in->second) && std::floor(it_in->second) == it_in->second
+                   && it_in->second >= 0.0 && n_in <= 53)
+            << "multi_grad_read_inputs_mask must be a non-negative integer bitmask";
+        in_mask = static_cast<uint64>(it_in->second) & all_in;
+        has_custom = true;
+    }
+    auto it_out = d.find("multi_grad_read_outputs_mask");
+    if (it_out != d.end()) {
+        USER_CHECK(std::isfinite(it_out->second) && std::floor(it_out->second) == it_out->second
+                   && it_out->second >= 0.0 && n_out <= 53)
+            << "multi_grad_read_outputs_mask must be a non-negative integer bitmask";
+        out_mask = static_cast<uint64>(it_out->second) & all_out;
+        has_custom = true;
+    }
+    return has_custom;
+}
+
 void CodeOp::configure_grad() {
     USER_CHECK(backend.empty() || backend == "cuda" || backend == "acl"
                || backend == "rocm" || backend == "corex")
         << "code backend must be cuda, acl, rocm, or corex";
-    if (cuda_grad_src.size() == 0 && cpu_grad_src.size() == 0)
+    const bool has_grad = cuda_grad_src.size() || cpu_grad_src.size()
+        || (grad_cache && grad_cache->has_grad());
+    if (!has_grad)
         set_flag(OpFlags::_manual_set_vnbb);
-    auto iter = data.find("multi_grad");
-    if (iter != data.end() && iter->second != 0) {
-        USER_CHECK(cpu_grad_src.size() || cuda_grad_src.size())
+    const DataMap& d = effective_data();
+    if (d.count("uses_rng")
+            || (!cuda_src.empty()
+                && (cuda_src.find("DropoutOpRunner") != string::npos
+                    || cuda_src.find("MultinomialOpRunner") != string::npos
+                    || cuda_src.find("reserve_acl_random") != string::npos
+                    || cuda_src.find("curand") != string::npos))
+            || (!cpu_src.empty()
+                && cpu_src.find("host_engine") != string::npos)) {
+        note_rng_op_enqueued();
+    }
+    auto iter = d.find("multi_grad");
+    if (iter != d.end() && iter->second != 0) {
+        USER_CHECK(has_grad)
             << "multi-output code gradient requires a gradient source";
         set_flag(OpFlags::_grads);
+        uint64 in_mask = 0, out_mask = 0;
+        if (parse_multi_grad_masks(d, _inputs.size(), _outputs.size(), in_mask, out_mask)) {
+            set_flag(OpFlags::_manual_set_vnbb);
+            bool any_grad_input = false;
+            for (Var* v : _inputs) {
+                if (!v->is_stop_grad()) { any_grad_input = true; break; }
+            }
+            if (!runtime_flag_no_grad() && any_grad_input) {
+                for (size_t i = 0; i < _inputs.size(); ++i)
+                    if ((in_mask >> i) & 1ull)
+                        _inputs[i]->set_flag(VarFlags::_needed_by_backward);
+                for (size_t i = 0; i < _outputs.size(); ++i)
+                    if ((out_mask >> i) & 1ull)
+                        _outputs[i]->set_flag(VarFlags::_needed_by_backward);
+            }
+        }
     }
 }
 
@@ -166,48 +350,198 @@ static void reject_second_derivative(const DataMap& data) {
            "differentiate it twice.";
 }
 
-VarPtr CodeOp::grad(Var* out, Var* dout, Var* v, int v_index) {
-    reject_second_derivative(data);
-    // Do not have grad to extras input
-    string cpu_src = v_index < cpu_grad_src.size() ? cpu_grad_src[v_index] : "";
-    string cuda_src = v_index < cuda_grad_src.size() ? cuda_grad_src[v_index] : "";
-    if (!cuda_src.size() && !cpu_src.size()) return nullptr;
-    auto inputs = clone(_inputs);
-    // TODO: remove unused deps
-    // dout -> dout
-    std::stringstream new_alias;
-    new_alias << "\n@alias(dout,in" << JK::dec3(inputs.size()) << ")\n";
-    inputs.push_back(dout);
-    // _outputs[i] -> poutj
-    for (int i=0; i<_outputs.size(); i++) {
-        new_alias << "\n@alias(pout" << JK::dec3(i) << ",in" << JK::dec3(inputs.size()) << ")\n";
-        if (_outputs[i] == out)
-            new_alias << "\n@alias(pout,in" << JK::dec3(inputs.size()) << ")\n";
-        inputs.push_back(_outputs[i]);
+static uint64 compute_grad_slot_key(
+    bool is_multi_grad, int v_index, int out_index, int btag, int mtag, int i64tag,
+    const vector<Var*>& inputs,
+    const NanoVector* out_shapes, const NanoString* out_dtypes, size_t n_out
+) {
+    uint64 h = 14695981039346656037ull;
+    auto mix = [&](uint64 v) { h ^= v; h *= 1099511628211ull; };
+    mix(is_multi_grad ? 1ull : 0ull);
+    mix(static_cast<uint64>(v_index + 1));
+    mix(static_cast<uint64>(out_index + 1));
+    mix(static_cast<uint64>(btag));
+    mix(static_cast<uint64>(mtag));
+    mix(static_cast<uint64>(i64tag));
+    mix(static_cast<uint64>(inputs.size()));
+    mix(static_cast<uint64>(n_out));
+    for (Var* v : inputs) {
+        mix(static_cast<uint64>(v->dtype().data));
+        mix(static_cast<uint64>(v->shape.size()));
     }
-    auto alias = new_alias.str();
-    DataMap gradient_data(data);
-    gradient_data[code_backward_key] = 1;
-    return make_code(
+    for (size_t i = 0; i < n_out; ++i) {
+        mix(static_cast<uint64>(out_dtypes[i].data));
+        mix(static_cast<uint64>(out_shapes[i].size()));
+    }
+    return h;
+}
+
+static string build_grad_alias_block(
+    int n_in, int n_out, int out_index, uint64 in_mask, uint64 out_mask
+) {
+    const uint64 all_in = full_mask_for_count(n_in);
+    std::stringstream new_alias;
+    int kept_in = 0;
+    for (int i = 0; i < n_in; ++i) {
+        if (!((in_mask >> i) & 1ull)) continue;
+        if (in_mask != all_in) {
+            new_alias << "\n@alias(pin" << JK::dec3(i) << ",in" << JK::dec3(kept_in) << ")\n";
+        }
+        ++kept_in;
+    }
+    new_alias << "\n@alias(dout,in" << JK::dec3(kept_in) << ")\n";
+    int next_slot = kept_in + 1;
+    for (int i = 0; i < n_out; ++i) {
+        if (!((out_mask >> i) & 1ull)) continue;
+        new_alias << "\n@alias(pout" << JK::dec3(i) << ",in" << JK::dec3(next_slot) << ")\n";
+        if (i == out_index)
+            new_alias << "\n@alias(pout,in" << JK::dec3(next_slot) << ")\n";
+        ++next_slot;
+    }
+    return new_alias.str();
+}
+
+static bool lookup_or_build_grad_tokens(
+    CodeGradCache& cache, int v_index, int n_in, int n_out, int out_index,
+    const string*& out_cpu_tok, const string*& out_cuda_tok,
+    uint64 in_mask = ~uint64(0), uint64 out_mask = ~uint64(0)
+) {
+    in_mask &= full_mask_for_count(n_in);
+    out_mask &= full_mask_for_count(n_out);
+    {
+        std::lock_guard<std::mutex> lock(cache.mu);
+        for (const auto& e : cache.token_entries) {
+            if (e.v_index == v_index && e.n_in == n_in
+                    && e.n_out == n_out && e.out_index == out_index
+                    && e.in_mask == in_mask && e.out_mask == out_mask) {
+                out_cpu_tok = e.cpu_tok;
+                out_cuda_tok = e.cuda_tok;
+                return out_cpu_tok != nullptr || out_cuda_tok != nullptr;
+            }
+        }
+    }
+    const string& cpu_gsrc = v_index < (int)cache.cpu_grad_src.size() ? cache.cpu_grad_src[v_index] : "";
+    const string& cuda_gsrc = v_index < (int)cache.cuda_grad_src.size() ? cache.cuda_grad_src[v_index] : "";
+    if (!cpu_gsrc.size() && !cuda_gsrc.size()) {
+        out_cpu_tok = nullptr;
+        out_cuda_tok = nullptr;
+        return false;
+    }
+    auto alias = build_grad_alias_block(n_in, n_out, out_index, in_mask, out_mask);
+    const string* cpu_tok = cpu_gsrc.size() ? &code_source_token(alias + cache.cpu_header, cpu_gsrc) : nullptr;
+    const string* cuda_tok = cuda_gsrc.size() ? &code_source_token(alias + cache.cuda_header, cuda_gsrc) : nullptr;
+    {
+        std::lock_guard<std::mutex> lock(cache.mu);
+        bool exists = false;
+        for (const auto& entry : cache.token_entries) {
+            if (entry.v_index == v_index && entry.n_in == n_in
+                    && entry.n_out == n_out && entry.out_index == out_index
+                    && entry.in_mask == in_mask && entry.out_mask == out_mask) {
+                exists = true;
+                break;
+            }
+        }
+        if (!exists && cache.token_entries.size() < 16) {
+            cache.token_entries.push_back({v_index, n_in, n_out, out_index, in_mask, out_mask, cpu_tok, cuda_tok});
+        }
+    }
+    out_cpu_tok = cpu_tok;
+    out_cuda_tok = cuda_tok;
+    return true;
+}
+
+VarPtr CodeOp::grad(Var* out, Var* dout, Var* v, int v_index) {
+    const DataMap& d = effective_data();
+    reject_second_derivative(d);
+    int out_index = -1;
+    for (int i = 0; i < (int)_outputs.size(); ++i) {
+        if (_outputs[i] == out) { out_index = i; break; }
+    }
+    const string* cpu_tok = nullptr;
+    const string* cuda_tok = nullptr;
+    if (grad_cache) {
+        if (!lookup_or_build_grad_tokens(*grad_cache, v_index, (int)_inputs.size(),
+                                         (int)_outputs.size(), out_index, cpu_tok, cuda_tok))
+            return nullptr;
+    } else {
+        const string& cpu_gsrc = v_index < (int)cpu_grad_src.size() ? cpu_grad_src[v_index] : "";
+        const string& cuda_gsrc = v_index < (int)cuda_grad_src.size() ? cuda_grad_src[v_index] : "";
+        if (!cuda_gsrc.size() && !cpu_gsrc.size()) return nullptr;
+        std::stringstream new_alias;
+        new_alias << "\n@alias(dout,in" << JK::dec3(_inputs.size()) << ")\n";
+        for (int i=0; i<(int)_outputs.size(); i++) {
+            int idx = (int)_inputs.size() + 1 + i;
+            new_alias << "\n@alias(pout" << JK::dec3(i) << ",in" << JK::dec3(idx) << ")\n";
+            if (_outputs[i] == out)
+                new_alias << "\n@alias(pout,in" << JK::dec3(idx) << ")\n";
+        }
+        auto alias = new_alias.str();
+        cpu_tok = cpu_gsrc.size() ? &code_source_token(alias + cpu_header, cpu_gsrc) : nullptr;
+        cuda_tok = cuda_gsrc.size() ? &code_source_token(alias + cuda_header, cuda_gsrc) : nullptr;
+    }
+    vector<Var*> inputs;
+    inputs.reserve(_inputs.size() + 1 + _outputs.size());
+    inputs.insert(inputs.end(), _inputs.begin(), _inputs.end());
+    inputs.push_back(dout);
+    for (int i=0; i<(int)_outputs.size(); i++)
+        inputs.push_back(_outputs[i]);
+
+    DataMap gradient_data;
+    std::shared_ptr<const DataMap> grad_shared_data;
+    if (backend == "acl" && grad_cache && data.empty()
+            && shared_data == grad_cache->forward_default_data
+            && grad_cache->single_grad_data) {
+        grad_shared_data = grad_cache->single_grad_data;
+    } else {
+        gradient_data = d;
+        gradient_data[code_backward_key] = 1;
+    }
+    CodeScalars grad_scalars = scalar_args;
+    std::shared_ptr<CodeEntrySlot> slot;
+    if (grad_cache) {
+        const BackendId target_backend = execution_target_backend();
+        const int btag = (target_backend != BackendId::Cpu && cuda_tok)
+            ? static_cast<int>(target_backend) : static_cast<int>(BackendId::Cpu);
+        const int mtag = (btag != static_cast<int>(BackendId::Cpu))
+            ? current_code_math_policy_tag() : 0;
+        const int i64tag = uses_int64_index() ? 1 : 0;
+        const NanoVector& oshape = _inputs[v_index]->shape;
+        const NanoString odtype = _inputs[v_index]->dtype();
+        uint64 key = compute_grad_slot_key(
+            false, v_index, out_index, btag, mtag, i64tag, inputs, &oshape, &odtype, 1);
+        slot = grad_cache->get_or_create_slot(key);
+    }
+    VarPtr res = make_code_prepared(
         _inputs[v_index]->shape,
         _inputs[v_index]->dtype(),
         move(inputs),
-        move(cpu_src), {}, alias+cpu_header,
-        move(cuda_src), {}, alias+cuda_header,
-        move(gradient_data), string(backend)
+        cpu_tok, cuda_tok,
+        move(grad_scalars),
+        move(gradient_data),
+        string(backend),
+        move(slot), {}, "", {}, "", nullptr, move(grad_shared_data)
     );
+    if (res.ptr && res.ptr->input()) {
+        static_cast<CodeOp*>(res.ptr->input())->is_code_backward = true;
+    }
+    return res;
 }
 
 void CodeOp::grads(Var** douts, VarPtr* dins) {
-    reject_second_derivative(data);
-    string cpu_src = cpu_grad_src.size() ? cpu_grad_src[0] : "";
-    string cuda_src = cuda_grad_src.size() ? cuda_grad_src[0] : "";
-    if (!cpu_src.size() && !cuda_src.size())
-        return;
+    const DataMap& d = effective_data();
+    reject_second_derivative(d);
+    if (grad_cache) {
+        if (!grad_cache->has_grad()) return;
+    } else {
+        const string& cpu_gsrc = cpu_grad_src.size() ? cpu_grad_src[0] : "";
+        const string& cuda_gsrc = cuda_grad_src.size() ? cuda_grad_src[0] : "";
+        if (!cpu_gsrc.size() && !cuda_gsrc.size())
+            return;
+    }
 
     int output_index = 0;
-    auto iter = data.find("multi_grad_output");
-    if (iter != data.end()) {
+    auto iter = d.find("multi_grad_output");
+    if (iter != d.end()) {
         USER_CHECK(std::isfinite(iter->second) && std::floor(iter->second) == iter->second
                    && iter->second >= 0 && iter->second < _outputs.size())
             << "multi_grad_output must be a valid integer output index";
@@ -219,8 +553,8 @@ void CodeOp::grads(Var** douts, VarPtr* dins) {
         return;
 
     int input_count = _inputs.size();
-    iter = data.find("multi_grad_input_count");
-    if (iter != data.end()) {
+    iter = d.find("multi_grad_input_count");
+    if (iter != d.end()) {
         USER_CHECK(std::isfinite(iter->second) && std::floor(iter->second) == iter->second
                    && iter->second > 0 && iter->second <= _inputs.size())
             << "multi_grad_input_count must be an integer within the input list";
@@ -229,17 +563,50 @@ void CodeOp::grads(Var** douts, VarPtr* dins) {
     USER_CHECKop(input_count,>,0);
     USER_CHECKop(input_count,<=,_inputs.size());
 
-    auto inputs = clone(_inputs);
-    std::stringstream new_alias;
-    new_alias << "\n@alias(dout,in" << JK::dec3(inputs.size()) << ")\n";
-    inputs.push_back(douts[output_index]);
-    for (int i=0; i<_outputs.size(); i++) {
-        new_alias << "\n@alias(pout" << JK::dec3(i) << ",in"
-                  << JK::dec3(inputs.size()) << ")\n";
-        if (i == output_index)
-            new_alias << "\n@alias(pout,in" << JK::dec3(inputs.size()) << ")\n";
-        inputs.push_back(_outputs[i]);
+    uint64 in_mask = 0, out_mask = 0;
+    parse_multi_grad_masks(d, _inputs.size(), _outputs.size(), in_mask, out_mask);
+
+    const string* cpu_tok = nullptr;
+    const string* cuda_tok = nullptr;
+    if (grad_cache) {
+        if (!lookup_or_build_grad_tokens(*grad_cache, 0, (int)_inputs.size(),
+                                         (int)_outputs.size(), output_index, cpu_tok, cuda_tok,
+                                         in_mask, out_mask))
+            return;
+    } else {
+        const string& cpu_gsrc = cpu_grad_src.size() ? cpu_grad_src[0] : "";
+        const string& cuda_gsrc = cuda_grad_src.size() ? cuda_grad_src[0] : "";
+        auto alias = build_grad_alias_block(
+            (int)_inputs.size(), (int)_outputs.size(), output_index, in_mask, out_mask);
+        cpu_tok = cpu_gsrc.size() ? &code_source_token(alias + cpu_header, cpu_gsrc) : nullptr;
+        cuda_tok = cuda_gsrc.size() ? &code_source_token(alias + cuda_header, cuda_gsrc) : nullptr;
     }
+
+    Var* inplace_pout0 = nullptr;
+    auto it_inplace = d.find("multi_grad_inplace_out0_from_pout");
+    if (it_inplace != d.end() && input_count >= 1) {
+        int p_idx = static_cast<int>(it_inplace->second);
+        if (p_idx >= 0 && p_idx < static_cast<int>(_outputs.size())
+                && ((out_mask >> p_idx) & 1ull)) {
+            Var* p = _outputs[p_idx];
+            if (!current_grad_retain_graph() && p && !p->holder && p->_outputs.empty()
+                    && !p->capture_owners && !p->flag(VarFlags::_kept)
+                    && !p->share_src && !p->share_prev && !p->share_next
+                    && p->shape == _inputs[0]->shape
+                    && p->dtype() == _inputs[0]->dtype()
+                    && p->is_contiguous()) {
+                inplace_pout0 = p;
+            }
+        }
+    }
+
+    vector<Var*> inputs;
+    inputs.reserve(_inputs.size() + 1 + _outputs.size());
+    for (size_t i = 0; i < _inputs.size(); ++i)
+        if ((in_mask >> i) & 1ull) inputs.push_back(_inputs[i]);
+    inputs.push_back(douts[output_index]);
+    for (size_t i = 0; i < _outputs.size(); ++i)
+        if ((out_mask >> i) & 1ull) inputs.push_back(_outputs[i]);
 
     vector<NanoVector> shapes;
     vector<NanoString> dtypes;
@@ -250,20 +617,52 @@ void CodeOp::grads(Var** douts, VarPtr* dins) {
         shapes.push_back(input->shape);
         dtypes.push_back(input->dtype());
     }
-    auto alias = new_alias.str();
-    DataMap gradient_data(data);
-    gradient_data.erase("multi_grad");
-    gradient_data.erase("multi_grad_output");
-    gradient_data.erase("multi_grad_input_count");
-    gradient_data[code_backward_key] = 1;
-    auto outputs = make_code_multi(
+    DataMap gradient_data;
+    std::shared_ptr<const DataMap> grad_shared_data;
+    if (backend == "acl" && grad_cache && data.empty()
+            && shared_data == grad_cache->forward_default_data
+            && grad_cache->multi_grad_data) {
+        grad_shared_data = grad_cache->multi_grad_data;
+    } else {
+        gradient_data = d;
+        gradient_data.erase("multi_grad");
+        gradient_data.erase("multi_grad_output");
+        gradient_data.erase("multi_grad_input_count");
+        gradient_data.erase("multi_grad_read_inputs_mask");
+        gradient_data.erase("multi_grad_read_outputs_mask");
+        gradient_data.erase("multi_grad_inplace_out0_from_pout");
+        gradient_data[code_backward_key] = 1;
+    }
+    CodeScalars grad_scalars = scalar_args;
+    std::shared_ptr<CodeEntrySlot> slot;
+    if (grad_cache) {
+        const BackendId target_backend = execution_target_backend();
+        const int btag = (target_backend != BackendId::Cpu && cuda_tok)
+            ? static_cast<int>(target_backend) : static_cast<int>(BackendId::Cpu);
+        const int mtag = (btag != static_cast<int>(BackendId::Cpu))
+            ? current_code_math_policy_tag() : 0;
+        const int i64tag = uses_int64_index() ? 1 : 0;
+        uint64 key = compute_grad_slot_key(
+            true, 0, output_index, btag, mtag, i64tag, inputs,
+            shapes.data(), dtypes.data(), shapes.size());
+        slot = grad_cache->get_or_create_slot(key);
+    }
+    auto outputs = make_code_prepared_multi(
         move(shapes), move(dtypes), move(inputs),
-        move(cpu_src), {}, alias+cpu_header,
-        move(cuda_src), {}, alias+cuda_header,
-        move(gradient_data), string(backend)
+        cpu_tok, cuda_tok,
+        move(grad_scalars),
+        move(gradient_data),
+        string(backend),
+        move(slot), {}, "", {}, "", nullptr, move(grad_shared_data)
     );
     CHECKop(outputs.size(),==,input_count);
-    for (int i=0; i<outputs.size(); i++)
+    if (!outputs.empty() && outputs[0].ptr && outputs[0].ptr->input()) {
+        static_cast<CodeOp*>(outputs[0].ptr->input())->is_code_backward = true;
+    }
+    if (inplace_pout0 && !outputs.empty() && outputs[0].ptr) {
+        outputs[0].ptr->share_with(inplace_pout0);
+    }
+    for (int i=0; i<(int)outputs.size(); i++)
         dins[i] = move(outputs[i]);
 }
 
@@ -378,14 +777,14 @@ unordered_map<string, InternedSource*> by_token;
 const string& code_source_token(const string& header, const string& src) {
     // The intern table owns its entries for the life of the runtime. A
     // thread can reuse recent text matches without sampling or locking it.
-    static thread_local const InternedSource* recent[4]{};
+    static thread_local const InternedSource* recent[16]{};
     static thread_local unsigned next = 0;
     for (auto* entry : recent)
         if (entry && entry->src == src && entry->header == header)
             return entry->token;
     auto remember = [&](const InternedSource* entry) -> const string& {
         recent[next] = entry;
-        next = (next + 1) % 4;
+        next = (next + 1) % 16;
         return entry->token;
     };
     uint64 sample = sampled_key(header, src);
@@ -416,6 +815,47 @@ const string* code_source_tail(const string& token) {
     return found == by_token.end() ? nullptr : &found->second->tail;
 }
 
+bool code_source_raw(const string& token, const string*& out_header, const string*& out_src) {
+    std::lock_guard<std::mutex> guard(interned_lock);
+    auto found = by_token.find(token);
+    if (found == by_token.end()) return false;
+    out_header = &found->second->header;
+    out_src = &found->second->src;
+    return true;
+}
+
+const string& rotate_half_code_token() {
+    static const string header;
+    static const string src = R"(
+    __global__ __launch_bounds__(256) static void rotate_halves(const in0_type* input, out0_type* out,
+            long long count, int h, int s, int width, longlong3 strides) {
+        for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < count;
+                i += (long long)gridDim.x * blockDim.x) {
+            const int d = i % width;
+            const long long row = i / width;
+            const long long hs = static_cast<long long>(h) * s;
+            const long long start = row / hs * strides.x
+                + row / s % h * strides.y + row % s * strides.z;
+            const int half = width / 2;
+            out[i] = d < half ? out0_type(-float(input[start + d + half]))
+                               : input[start + d - half];
+        }
+        return;
+    }
+    const int blocks = std::min<int64_t>((out0->num + 255) / 256, 65535);
+    rotate_halves<<<blocks, 256>>>(in0_p, out0_p, out0->num, in0_shape1, in0_shape2,
+        in0_shape3, make_longlong3(in0->storage_stride(0), in0->storage_stride(1),
+                                   in0->storage_stride(2)));
+    #ifdef IS_ROCM
+    CHECK(hipGetLastError() == hipSuccess);
+    #else
+    CHECK(cudaGetLastError() == cudaSuccess);
+    #endif
+    )";
+    static const string* const code = &code_source_token(header, src);
+    return *code;
+}
+
 CodeOp::CodeOp(NanoVector shape, NanoString dtype, vector<Var*>&& inputs, NativeCudaCode native)
     : CodeOp(shape, dtype, move(inputs), "", {}, "", "", {}, "", {}, "cuda") {
     CHECK(native.launch && _outputs[0]->is_stop_grad() && accelerator_backend_id() == BackendId::Cuda)
@@ -444,6 +884,8 @@ void CodeOp::jit_prepare(JK& jk) {
                 << "but execution backend is" << backend_ops(execution_backend()).name;
         }
         add_jit_define(jk, "source_backend", backend);
+        if (backend == "acl" && shared_data != nullptr && data.empty())
+            jk << "«ACL_CONST_DATA:1";
     }
 
     // forward: in0 in1 in2 -> out0 out1
@@ -463,15 +905,41 @@ void CodeOp::jit_prepare(JK& jk) {
         jk << "«out" << JK::dec3(i) << "_type:"
             << _outputs[i]->dtype();
     }
-    if (prepared_cuda_source && executes_on_accelerator()) {
-        jk << "«HEADER:" << *prepared_cuda_source;
+    uint64 flags_hash = 14695981039346656037ull;
+    bool has_custom_flags = false;
+    for (auto* output : _outputs) {
+        if (output->loop_options) {
+            for (const auto& kv : output->loop_options.data()) {
+                if (kv.second && kv.first.compare(0, 6, "FLAGS:") == 0) {
+                    has_custom_flags = true;
+                    for (unsigned char c : kv.first) {
+                        flags_hash ^= c;
+                        flags_hash *= 1099511628211ull;
+                    }
+                    flags_hash ^= 0xffu;
+                    flags_hash *= 1099511628211ull;
+                }
+            }
+        }
+    }
+    if (has_custom_flags) {
+        static constexpr char kHex[] = "0123456789abcdef";
+        char buf[17];
+        for (int i = 15; i >= 0; --i) {
+            buf[i] = kHex[flags_hash & 0xfu];
+            flags_hash >>= 4;
+        }
+        buf[16] = '\0';
+        jk << "«__JT_CODE_FLAGS_HASH:" << buf;
+    }
+    const bool accel = executes_on_accelerator();
+    const string* prepared = accel ? prepared_cuda_source : prepared_cpu_source;
+    if (prepared) {
+        jk << "«HEADER:" << *prepared;
         return;
     }
-    const string& header = executes_on_accelerator() ?
-        cuda_header : cpu_header;
-    const string& src = executes_on_accelerator() ?
-        cuda_src : cpu_src;
-
+    const string& header = accel ? cuda_header : cpu_header;
+    const string& src = accel ? cuda_src : cpu_src;
     USER_CHECK(src.size()) << "code requires source for the selected backend";
     jk << "«HEADER:" << code_source_token(header, src);
 }
@@ -507,6 +975,14 @@ void CodeOp::jit_prepare(JK& jk) {
 namespace jittor {
 
 void CodeOp::jit_run() {
+    @if(@is_def(ACL_CONST_DATA),
+        const DataMap& data = this->effective_data();
+        (void)data;
+    ,
+        if (this->shared_data && this->data.empty()) {
+            this->data = *this->shared_data;
+        }
+    )
     // define inputs
     @for(i, 0, IN_SIZE,
         auto in@i = _inputs[@i];
@@ -522,7 +998,9 @@ void CodeOp::jit_run() {
 
     @PRECALC
 
-    @CODE
+    {
+        @CODE
+    }
 }
 
 } // jittor

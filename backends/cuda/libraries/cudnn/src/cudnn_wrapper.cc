@@ -4,28 +4,32 @@
 // This file is subject to the terms and conditions defined in
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
+#include <cmath>
 #include <map>
 #include <memory>
 #include "stream_compat.h"
 #include "cudnn_wrapper.h"
 #include "runtime/device.h"
+#include "runtime/cuda_streams.h"
 #include "cudnn_conv_plan.h"
 #include "cache_device_scope.h"
 
 namespace jittor {
 
-DECLARE_FLAG(bool, no_grad);
+DECLARE_RUNTIME_FLAG(bool, no_grad);
 DECLARE_FLAG(int, keep_graph);
 
 cudnnHandle_t cudnn_handle = nullptr;
 int max_cache_size = 100;
-float max_workspace_ratio = 0.25;
+std::atomic<float> max_workspace_ratio{0.25f};
 int cudnn_benchmark = -1;
 
 struct CudnnDeviceState {
     int device;
     cudnnHandle_t handle = nullptr;
+    int64 total_ram = 0;
     uint64 binds = 0, plan_destroys = 0;
+    bool used_user_stream = false;
     ConvAlgoCache<cudnnConvolutionFwdAlgo_t> fwd;
     ConvAlgoCache<cudnnConvolutionBwdDataAlgo_t> bwdx;
     ConvAlgoCache<cudnnConvolutionBwdFilterAlgo_t> bwdw;
@@ -60,6 +64,9 @@ static void cudnn_switch_device(int device) {
         // `cudaStreamPerThread` does not synchronise with the legacy stream,
         // so a handle left on the default would race with no error.
         checkCudaErrors(cudnnSetStream(state.handle, cudaStreamPerThread));
+        cudaDeviceProp prop{};
+        checkCudaErrors(cudaGetDeviceProperties(&prop, device));
+        state.total_ram = static_cast<int64>(prop.totalGlobalMem);
         LOGv << "cudnnCreate finished for device" << device;
     }
     cudnn_handle = state.handle;
@@ -69,7 +76,13 @@ cudnnHandle_t cudnn_bind_stream() {
     int device = current_device();
     cudnn_switch_device(device);
     auto& state = cudnn_state(device);
-    checkCudaErrors(cudnnSetStream(state.handle, cuda_compute_stream(device)));
+    auto stream = cuda_compute_stream(device);
+    if (PREDICT_BRANCH_NOT_TAKEN(stream != cudaStreamPerThread && !state.used_user_stream)) {
+        state.used_user_stream = true;
+        for (auto& entry : state.plans)
+            entry.second.stream = nullptr;
+    }
+    checkCudaErrors(cudnnSetStream(state.handle, stream));
     state.binds++;
     return state.handle;
 }
@@ -95,8 +108,9 @@ ConvPlanCache& conv_plan_cache() {
 
 void initialize_conv_plan_owner(ConvPlanEntry& entry) {
     entry.device = current_device();
-    entry.stream = cuda_compute_stream(entry.device);
-    entry.destroy_counter = &cudnn_state(entry.device).plan_destroys;
+    auto& state = cudnn_state(entry.device);
+    entry.stream = state.used_user_stream ? nullptr : cudaStreamPerThread;
+    entry.destroy_counter = &state.plan_destroys;
 }
 
 int cudnn_algorithm_cache_size(int device) {
@@ -151,10 +165,20 @@ void set_algorithm_cache_size(int size) {
     }
 }
 
-void set_max_workspace_ratio(float64 ratio) { max_workspace_ratio = ratio; }
+void set_max_workspace_ratio(float64 ratio) {
+    ExecutorEntryScope entry;
+    USER_CHECK(std::isfinite(ratio) && ratio >= 0 && ratio <= 1)
+        << "cuDNN workspace ratio must be finite and in [0, 1]";
+    max_workspace_ratio.store(static_cast<float>(ratio), std::memory_order_relaxed);
+}
 void set_benchmark(int enabled) { cudnn_benchmark = enabled < 0 ? -1 : (enabled ? 1 : 0); }
 int get_benchmark() { return cudnn_benchmark; }
-bool cudnn_capture_benchmark_enabled() { return keep_graph == 2 && no_grad; }
+bool cudnn_capture_benchmark_enabled() { return keep_graph == 2 && runtime_flag_no_grad(); }
+
+int64 cudnn_workspace_limit(float ratio) {
+    // cudnn_bind_stream has initialized the current device before selection.
+    return static_cast<int64>(cudnn_state(current_device()).total_ram * static_cast<double>(ratio));
+}
 
 void cudnn_shutdown() {
     cudnn_devices.clear();
@@ -163,9 +187,6 @@ void cudnn_shutdown() {
 }
 
 struct cudnn_initer {
-    cudnn_initer() {
-        if (get_device_count()) add_device_switch_hook(cudnn_switch_device);
-    }
     ~cudnn_initer() { cudnn_shutdown(); }
 } init;
 

@@ -13,10 +13,11 @@ background delivery thread never acquires the Python GIL (eliminating GIL vs.
 CUPTI deadlocks on large steps) and record parsing runs at native speed.
 
 CUPTI is not a jittor dependency. It is found, in order, at
-``$JITTOR_CUPTI_LIB``, in the ``nvidia-cuda-cupti-cu12`` wheel, next to the
-CUDA toolkit jittor compiles with, and on the loader path. When none is
-found :func:`load` says why, and the profile reports device time as
-unavailable instead of inventing it.
+``$JITTOR_CUPTI_LIB``, in the active CUDA wheel stack (``nvidia/cu13/lib`` for
+CUDA 13 or ``nvidia/cuda_cupti/lib`` for CUDA 12), next to the CUDA toolkit
+jittor compiles with, and on the loader path. When none is found :func:`load`
+says why, and the profile reports device time as unavailable instead of
+inventing it.
 """
 
 import ctypes
@@ -45,29 +46,84 @@ _MEMCPY_KINDS = {1: "HtoD", 2: "DtoH", 3: "HtoA", 4: "AtoH", 5: "AtoA",
                  6: "AtoD", 7: "DtoA", 8: "DtoD", 9: "HtoH", 10: "PtoP"}
 
 
+def _active_cuda_major():
+    """Return the active CUDA major version (12, 13, ...) if known, else None."""
+    try:
+        from jittor.build import compiler
+    except ImportError:
+        return None
+    stack = getattr(compiler, "cuda_wheel_stack", None)
+    if stack is not None:
+        major = getattr(stack, "cuda_major", None)
+        if major:
+            return int(major)
+    ver = getattr(compiler, "nvcc_version", None)
+    if isinstance(ver, (tuple, list)) and ver:
+        try:
+            return int(ver[0])
+        except (TypeError, ValueError):
+            pass
+    return None
+
+
 def _candidates():
     explicit = os.environ.get("JITTOR_CUPTI_LIB")
     if explicit:
         yield explicit
         return
-    for entry in sys.path:
-        for path in sorted(glob.glob(os.path.join(entry, "nvidia", "cuda_cupti", "lib", "libcupti.so*"))):
-            yield path
+    seen = set()
+
+    def _emit(path):
+        key = os.path.realpath(path) if os.path.exists(path) else path
+        if key not in seen:
+            seen.add(key)
+            return True
+        return False
+
+    cuda_major = _active_cuda_major()
     try:
         from jittor.build import compiler
-        roots = [getattr(compiler, "cuda_home", None), os.path.dirname(getattr(compiler, "cuda_lib", "") or "")]
+        stack = getattr(compiler, "cuda_wheel_stack", None)
+        roots = [getattr(compiler, "cuda_home", None),
+                 os.path.dirname(getattr(compiler, "cuda_lib", "") or "")]
     except ImportError:
+        stack = None
         roots = []
-    roots.append(os.environ.get("CUDA_HOME"))
-    seen = set()
+
+    if stack is not None:
+        for lib_dir in stack.lib_dirs():
+            for path in sorted(glob.glob(os.path.join(lib_dir, "libcupti.so*"))):
+                if _emit(path):
+                    yield path
+
+    if cuda_major is not None and cuda_major >= 13:
+        wheel_subdirs = (("nvidia", "cu13", "lib"), ("nvidia", "cuda_cupti", "lib"))
+    else:
+        wheel_subdirs = (("nvidia", "cuda_cupti", "lib"), ("nvidia", "cu12", "lib"),
+                         ("nvidia", "cu13", "lib"))
+    for parts in wheel_subdirs:
+        for entry in sys.path:
+            if not entry:
+                continue
+            for path in sorted(glob.glob(os.path.join(entry, *parts, "libcupti.so*"))):
+                if _emit(path):
+                    yield path
+
+    roots.extend((os.environ.get("CUDA_HOME"), os.environ.get("CUDA_PATH")))
     for root in filter(None, roots):
-        for pattern in ("extras/CUPTI/lib64/libcupti.so*", "targets/x86_64-linux/lib/libcupti.so*",
+        for pattern in ("extras/CUPTI/lib64/libcupti.so*",
+                        "targets/x86_64-linux/lib/libcupti.so*",
+                        "targets/aarch64-linux/lib/libcupti.so*",
                         "lib64/libcupti.so*", "lib/libcupti.so*"):
             for path in sorted(glob.glob(os.path.join(root, pattern))):
-                if path not in seen:
-                    seen.add(path)
+                if _emit(path):
                     yield path
-    yield "libcupti.so"
+
+    sonames = ("libcupti.so.13", "libcupti.so.12", "libcupti.so") if (cuda_major or 0) >= 13 else (
+        "libcupti.so.12", "libcupti.so.13", "libcupti.so")
+    for soname in sonames:
+        if _emit(soname):
+            yield soname
 
 
 class _Cupti:
@@ -86,6 +142,19 @@ class _Cupti:
         lib.cuptiActivityDisable.restype = ctypes.c_int
         lib.cuptiActivityFlushAll.argtypes = [ctypes.c_uint32]
         lib.cuptiActivityFlushAll.restype = ctypes.c_int
+
+        self.version = 0
+        get_ver = getattr(lib, "cuptiGetVersion", None)
+        if get_ver is not None:
+            get_ver.argtypes = [ctypes.POINTER(ctypes.c_uint32)]
+            get_ver.restype = ctypes.c_int
+            ver = ctypes.c_uint32()
+            self._check(get_ver(ctypes.byref(ver)), "cuptiGetVersion")
+            self.version = int(ver.value)
+            set_ver = getattr(_core, "step_trace_cupti_set_version", None)
+            if set_ver is not None and not set_ver(self.version):
+                raise RuntimeError(
+                    "unsupported CUPTI ABI version %d (library %s)" % (self.version, self.path))
 
         get_next_addr = ctypes.cast(lib.cuptiActivityGetNextRecord, ctypes.c_void_p).value
         get_dropped_fn = getattr(lib, "cuptiActivityGetNumDroppedRecords", None)
@@ -196,7 +265,8 @@ def load():
             tried.append("%s (%s)" % (path, exc))
             continue
     _failure = ("CUPTI was not found or failed to initialize; install "
-                "nvidia-cuda-cupti-cu12 matching your CUDA runtime (or "
+                "nvidia-cuda-cupti-cu12 (CUDA 12) or nvidia-cuda-cupti / "
+                "nvidia-cu13 (CUDA 13) matching your CUDA runtime (or "
                 "`pip install \"jittor[profile]\"`), or set JITTOR_CUPTI_LIB "
                 "to a compatible libcupti.so. Tried: " + "; ".join(tried[-4:]))
     return None

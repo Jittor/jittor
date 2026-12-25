@@ -65,13 +65,7 @@ torch.cat                   TorchNamespace 上的前端函数
 Python 侧把它包成一个作用域（`compat/torch/frontend.py` 的 `tensor_frontend()`），
 一次进入同时设置四件事：
 
-```python
-token = backend.core._set_tensor_frontend_type(tensor_type)   # 返回哪种类型
-precision_token = backend.core._set_float32_precision(...)     # float32 精度策略
-placement_token = backend.core._set_tensor_placement(...)      # 构造期设备
-with backend.autograd.policy_scope(backend.autograd.EXPLICIT_REQUIRES_GRAD):
-    yield
-```
+进入作用域时保存返回类型、FP32 精度策略、构造设备和显式梯度策略，退出时按逆序恢复。嵌套调用也必须恢复调用方的原值。
 
 `finally` 里逐个 `reset`。这个设计带来三点：
 
@@ -95,11 +89,7 @@ with backend.autograd.policy_scope(backend.autograd.EXPLICIT_REQUIRES_GRAD):
 支持 `__reduce__` 序列化）。调用时从安装上下文取实现并在 `tensor_frontend()`
 作用域内执行：
 
-```python
-implementation = context.state["native_torch_operations"][self._operation_key]
-with tensor_frontend(context.state["Var"], device=device):
-    return implementation(*args, **kwargs)
-```
+委托对象按操作键在 `native_torch_operations` 表中找到实现，再在目标设备的 `tensor_frontend` 范围内转发参数和返回结果。
 
 委托表由 `api_delegates.bind_delegates()` 写入 `context.state`，是**不可变**
 `MappingProxyType`，并且用 `transaction.record(...)` 记录旧值——回滚时随账本

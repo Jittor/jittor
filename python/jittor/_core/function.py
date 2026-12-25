@@ -80,7 +80,9 @@ can also be None)::
         alive exactly as long as its backward might run.
         """
         ctx = object.__new__(type(self))
-        ctx.__dict__.update(self.__dict__)
+        d = self.__dict__
+        if d:
+            ctx.__dict__.update(d)
         return ctx
 
     @staticmethod
@@ -88,7 +90,7 @@ can also be None)::
         # Only positional arguments are taped, so a Var passed by keyword would
         # silently come back with no gradient. Say so instead.
         for k, v in kw.items():
-            if isinstance(v, Var) and not v.is_stop_grad():
+            if isinstance(v, Var) and v.requires_grad:
                 raise TypeError(
                     f"{owner}: pass differentiable Var arguments positionally, "
                     f"not as the keyword {k!r}. Keyword arguments are not taped, "
@@ -97,6 +99,12 @@ can also be None)::
     def __call__(self, *args, **kw):
         # One context per call. `self` is only a factory from here on.
         return self._new_call_context()._run_call(*args, **kw)
+
+    _SKIP_REBIND_KEYS = frozenset((
+        "input_mask", "output_mask", "_fwd_input_shapes", "needs_input_grad",
+        "_torch_caller_inputs", "_fwd_outputs", "_non_differentiable_slots",
+        "_saved_versions", "_taped_input_rebinds", "_materialize_grads",
+    ))
 
     def _run_call(self, *args, **kw):
         """Run one call. ``self`` here is a one-shot context, not the instance.
@@ -121,10 +129,18 @@ can also be None)::
         # Only a keyword argument can be un-taped, so the check is entered
         # only when there are keyword arguments. Every Function in a model --
         # every fused layer_norm, softmax and attention -- runs this line.
+        if flags.no_grad and not kw:
+            return self.execute(*args)
+        return self._run_call_impl(args, kw, None)
+
+    def _run_call_impl(self, args, kw, post_execute):
         if kw:
             self._reject_var_keywords(type(self).__name__, kw)
         if flags.no_grad:
-            return self.execute(*args, **kw)
+            ori_res = self.execute(*args, **kw)
+            if post_execute is not None:
+                post_execute(self, ori_res)
+            return ori_res
         args = list(args)
         taped_inputs = []
         # The caller's Var behind each tape, for `_rebind_saved_inputs`.
@@ -133,7 +149,7 @@ can also be None)::
         input_mask = [-1] * len(args)
         for i,v in enumerate(args):
             if isinstance(v, Var):
-                if v.is_stop_grad():
+                if not v.requires_grad:
                     # -2 in input_mask represents it is stop_grad
                     input_mask[i] = -2
                     continue
@@ -143,6 +159,8 @@ can also be None)::
                 args[i] = v
                 taped_inputs.append(v)
         ori_res = self.execute(*args, **kw)
+        if post_execute is not None:
+            post_execute(self, ori_res)
         # `Sequence` is an ABC, so a bare isinstance against it reaches
         # `ABCMeta.__instancecheck__`. A Function returns one Var, a tuple or a
         # list; the exact types settle it without that, and anything else still
@@ -204,10 +222,17 @@ can also be None)::
         instead, which is the same Var the tape would have named.
         """
         if input_sources is None:
-            sources = {}
+            sources = None
+            taped = {t.id for t in taped_inputs}
         else:
             sources = {t.id: s for t, s in zip(taped_inputs, input_sources)}
-        taped = {t.id for t in taped_inputs}
+            taped = sources
+        skip = self._SKIP_REBIND_KEYS
+        pending = [v for k, v in self.__dict__.items()
+                   if k not in skip and v is not None
+                   and type(v) not in (int, float, bool, str)]
+        if not pending:
+            return
         rebinds = {}
         # Containers already walked, by id: a container saved twice, or one
         # that holds itself, is walked once. An explicit stack rather than a
@@ -215,23 +240,25 @@ can also be None)::
         # through its closure, so every Function call left a reference cycle
         # for the cyclic GC.
         seen = set()
-        pending = list(self.__dict__.values())
         while pending:
             value = pending.pop()
             kind = type(value)
+            if kind is int or kind is float or kind is bool or kind is str or value is None:
+                continue
             if kind is tuple or kind is list or kind is dict:
-                if id(value) not in seen:
+                if value and id(value) not in seen:
                     seen.add(id(value))
                     pending.extend(value.values() if kind is dict else value)
-            elif isinstance(value, Var) and value.id in taped:
+            elif isinstance(value, Var):
                 old = value.id
-                if not value.is_finished:
-                    value.swap(value._input(0))
-                elif old in sources:
-                    value.swap(sources[old]._alias())
-                else:
-                    continue
-                rebinds[old] = value.id
+                if old in taped:
+                    if not value.is_finished:
+                        value.swap(value._input(0))
+                    elif sources is not None and old in sources:
+                        value.swap(sources[old]._alias())
+                    else:
+                        continue
+                    rebinds[old] = value.id
         if rebinds:
             self._taped_input_rebinds = rebinds
 
@@ -270,9 +297,16 @@ can also be None)::
 
     @classmethod
     def apply(cls, *args, **kw):
-        # Same contract as __call__, which now also accepts **kw (it used to
-        # reject it outright, so `apply` could not actually forward keywords).
+        # `cls()` is already a fresh one-shot instance, so bypass the extra
+        # `_new_call_context()` copy that `__call__` performs for shared instances
+        # when the subclass inherits `Function.__call__` and `_new_call_context`
+        # unmodified (preserving overrides such as `torch.autograd.Function.__call__`).
         func = cls()
+        if (
+            cls.__call__ is Function.__call__
+            and cls._new_call_context is Function._new_call_context
+        ):
+            return func._run_call(*args, **kw)
         return func(*args, **kw)
 
 

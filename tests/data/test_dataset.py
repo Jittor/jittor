@@ -76,6 +76,71 @@ class TestDataset(unittest.TestCase):
         assert isinstance(batch[1], np.ndarray)
 
 
+class TestCollateBatch(unittest.TestCase):
+    def test_preserves_bool_large_ints_and_numpy_scalar_dtypes(self):
+        from jittor.dataset.utils import collate_batch
+
+        small_ints = collate_batch([1, 2, 3])
+        self.assertEqual(small_ints.dtype, np.int32)
+        np.testing.assert_array_equal(small_ints, [1, 2, 3])
+
+        large_py_ints = collate_batch([3_000_000_000, 3_000_000_001])
+        self.assertEqual(large_py_ints.dtype, np.int64)
+        np.testing.assert_array_equal(large_py_ints, [3_000_000_000, 3_000_000_001])
+
+        np_int64 = collate_batch([np.int64(3_000_000_000), np.int64(3_000_000_001)])
+        self.assertEqual(np_int64.dtype, np.int64)
+        np.testing.assert_array_equal(np_int64, [3_000_000_000, 3_000_000_001])
+
+        np_uint8 = collate_batch([np.uint8(10), np.uint8(250)])
+        self.assertEqual(np_uint8.dtype, np.uint8)
+        np.testing.assert_array_equal(np_uint8, [10, 250])
+
+        bools = collate_batch([True, False, True])
+        self.assertEqual(bools.dtype, np.bool_)
+        np.testing.assert_array_equal(bools, [True, False, True])
+
+        np_bools = collate_batch([np.bool_(True), np.bool_(False)])
+        self.assertEqual(np_bools.dtype, np.bool_)
+        np.testing.assert_array_equal(np_bools, [True, False])
+
+        np_f32 = collate_batch([np.float32(1.5), np.float32(2.5)])
+        self.assertEqual(np_f32.dtype, np.float32)
+        np.testing.assert_allclose(np_f32, [1.5, 2.5])
+
+        np_f64 = collate_batch([np.float64(1.5), np.float64(2.5)])
+        self.assertEqual(np_f64.dtype, np.float64)
+        np.testing.assert_allclose(np_f64, [1.5, 2.5])
+
+        py_floats = collate_batch([1.5, 2.5])
+        self.assertEqual(py_floats.dtype, np.float32)
+        np.testing.assert_allclose(py_floats, [1.5, 2.5])
+
+        mixed_num = collate_batch([1, 2.5])
+        np.testing.assert_allclose(mixed_num, [1.0, 2.5])
+
+        # Order-independent precision for mixed float + large int batches.
+        f_then_i = collate_batch([1.5, 16777217])
+        i_then_f = collate_batch([16777217, 1.5])
+        self.assertEqual(f_then_i.dtype, np.float64)
+        self.assertEqual(i_then_f.dtype, np.float64)
+        np.testing.assert_array_equal(f_then_i, [1.5, 16777217.0])
+        np.testing.assert_array_equal(i_then_f, [16777217.0, 1.5])
+
+        u64 = collate_batch([1, (1 << 63) + 1])
+        self.assertEqual(u64.dtype, np.uint64)
+        self.assertEqual(int(u64[1]), (1 << 63) + 1)
+
+        mixed_u64 = collate_batch([1, np.uint64((1 << 63) + 1)])
+        self.assertEqual(mixed_u64.dtype, np.uint64)
+        self.assertEqual(int(mixed_u64[1]), (1 << 63) + 1)
+
+        with self.assertRaises(OverflowError):
+            collate_batch([-1, (1 << 63) + 1])
+        with self.assertRaises(OverflowError):
+            collate_batch([np.int64(-1), (1 << 63) + 1])
+
+
 class YourDataset(Dataset):
     def __init__(self):
         super().__init__()

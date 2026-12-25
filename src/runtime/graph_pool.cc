@@ -14,6 +14,10 @@ namespace jittor {
 DECLARE_FLAG(int, use_cuda_managed_allocator);
 namespace {
 struct PoolAllocator final : SFRLAllocator {
+    // True once the pool has been retired (no live handles, graphs, or scopes).
+    // Decoupled from `retain_free_segments` so pre-capture warmup replays
+    // (`graphs == 0`) can trim idle segments without calling `gc()` on every free.
+    std::atomic<bool> retired{false};
     const char* name() const override { return "graph_pool"; }
     std::pair<int64, int64> memory_usage() {
         // A surviving Var may release storage on another thread after its
@@ -23,7 +27,11 @@ struct PoolAllocator final : SFRLAllocator {
     }
     void free(void* ptr, size_t size, const size_t& allocation) override {
         SFRLAllocator::free(ptr, size, allocation);
-        if (!retain_free_segments) SFRLAllocator::gc();
+        if (retired.load(std::memory_order_acquire)) SFRLAllocator::gc();
+    }
+    void reset_if_empty() {
+        std::lock_guard<std::recursive_mutex> lock(mutex);
+        if (used_memory == 0 && unused_memory == 0) held_high = 0;
     }
 };
 
@@ -70,6 +78,7 @@ void retire(GraphPool* pool) {
         backend_synchronize(pool->device);
     }
     pool->allocator.retain_free_segments = false;
+    pool->allocator.retired.store(true, std::memory_order_release);
     pool->allocator.gc();
     if (pool->event.handle)
         backend_ops(pool->device.backend).event_destroy(pool->event);
@@ -103,7 +112,13 @@ int64 graph_pool_create() {
     }
     pool->id = ++pools().next_id;
     pool->handles = 1;
-    pool->allocator.retain_free_segments = true;
+    pool->allocator.retired.store(false, std::memory_order_release);
+    // Keep segments trimmable until a device graph actually pins addresses in
+    // this pool (capture itself is already fenced by `capture_hold_active`).
+    // Warmup replays before recording then shed smaller stale segments in favor
+    // of larger superset segments instead of keeping both permanently.
+    pool->allocator.retain_free_segments = (pool->graphs > 0);
+    if (!pool->graphs) pool->allocator.reset_if_empty();
     pools().handles.emplace(pool->id, pool);
     return pool->id;
 }
@@ -190,6 +205,8 @@ void graph_pool_capture_complete(int64 graph, vector<Allocation>& held) {
     auto* pool = current_pool();
     if (!pool) return;
     pools().graphs.emplace(graph, pool); ++pool->graphs;
+    // Pin this pool's segments now that a recorded graph bakes their addresses.
+    pool->allocator.retain_free_segments = true;
     // Freed scratch becomes reusable by the next recording in this pool.
     // Its segments stay pinned until ALL graphs and owners have released it.
     // Frees from ordinary allocators remain owned by their original graph.
@@ -214,4 +231,8 @@ int64 graph_pool_enter_launch(int64 graph) {
     return graph_pool_scope_begin(found->second->id, false);
 }
 void graph_pool_leave_launch(int64 token) { if (token) graph_pool_scope_end(token); }
+
+bool is_graph_pool_allocator(const Allocator* allocator) {
+    return dynamic_cast<const PoolAllocator*>(allocator) != nullptr;
+}
 }

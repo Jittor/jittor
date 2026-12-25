@@ -233,3 +233,523 @@ def test_tensor_operation_preserves_input_gradient(runtime, name):
     result.sum().backward()
     expected = getattr(np, name)(np.ones((2, 2), dtype="float32"))
     np.testing.assert_array_equal(source.grad.cpu().numpy(), expected)
+
+
+_COMPLEX_WARNING = getattr(
+    getattr(np, "exceptions", None),
+    "ComplexWarning",
+    getattr(np, "ComplexWarning", UserWarning),
+)
+
+
+@pytest.mark.parametrize("fill,expected", [
+    (1025, "int64"), (-7, "int64"), (2**60 + 17, "int64"),
+    (True, "bool"), (False, "bool"), (3.75, None),
+    (np.int64(9), "int64"), (np.float32(2.5), None),
+])
+@pytest.mark.parametrize("default_name", ["float32", "float64"])
+@pytest.mark.parametrize("explicit_none", [False, True])
+def test_full_infers_scalar_dtype(runtime, fill, expected, default_name, explicit_none):
+    _, torch, device = runtime
+    torch.set_default_dtype(getattr(torch, default_name))
+    kwargs = {"dtype": None} if explicit_none else {}
+    result = torch.full((2, 3), fill, device=device, **kwargs)
+    dtype_name = expected or default_name
+    assert result.dtype is getattr(torch, dtype_name)
+    assert result.device.type == device
+    assert result.is_contiguous() and result.is_leaf and not result.requires_grad
+    np.testing.assert_array_equal(result.numpy(), np.full((2, 3), fill, dtype=dtype_name))
+
+
+@pytest.mark.parametrize("shape", [(), (0,), (2, 0, 3), (2, 3)])
+@pytest.mark.parametrize("spelling", ["positional", "fill_keyword", "keywords"])
+def test_full_inference_preserves_shape_and_keyword_forms(runtime, shape, spelling):
+    _, torch, device = runtime
+    if spelling == "positional":
+        result = torch.full(shape, 1025, device=device)
+    elif spelling == "fill_keyword":
+        result = torch.full(shape, fill_value=1025, device=device)
+    else:
+        result = torch.full(size=shape, fill_value=1025, device=device)
+    assert tuple(result.shape) == shape
+    assert result.dtype is torch.int64 and result.device.type == device
+    np.testing.assert_array_equal(result.numpy(), np.full(shape, 1025, dtype="int64"))
+
+
+@pytest.mark.parametrize("fill,dtype_name,expected", [
+    (1025, "int32", 1025), (True, "float32", 1.),
+    (3.75, "int64", 3), (7, "bool", True),
+    (np.int64(9), "float64", 9.),
+])
+def test_full_explicit_dtype_overrides_scalar_inference(runtime, fill, dtype_name, expected):
+    _, torch, device = runtime
+    result = torch.full((2, 3), fill, dtype=getattr(torch, dtype_name), device=device)
+    assert result.dtype is getattr(torch, dtype_name) and result.device.type == device
+    np.testing.assert_array_equal(result.numpy(), np.full((2, 3), expected, dtype=dtype_name))
+
+
+def test_full_inference_keeps_fresh_storage_and_view_alias(runtime):
+    _, torch, device = runtime
+    first = torch.full((2, 3), 1025, device=device)
+    second = torch.full((2, 3), 1025, device=device)
+    # Materialize both allocations before comparing their actual addresses.
+    np.testing.assert_array_equal(first.numpy(), second.numpy())
+    assert first.data_ptr() != second.data_ptr()
+    view = first.view(-1)
+    assert view.data_ptr() == first.data_ptr()
+    assert first.element_size() == 8
+    assert second.dtype is torch.int64 and first.dtype is torch.int64
+    np.testing.assert_array_equal(view.numpy(), np.full(6, 1025, dtype="int64"))
+
+
+@pytest.mark.parametrize("fill,dtype_name", [
+    (7, None), (True, None), (3.75, "int64"), (7, "bool"),
+])
+def test_full_rejects_integral_gradients(runtime, fill, dtype_name):
+    _, torch, device = runtime
+    dtype = getattr(torch, dtype_name) if dtype_name else None
+    with pytest.raises(RuntimeError, match="Only Tensors of floating point and complex dtype"):
+        torch.full((2, 3), fill, dtype=dtype, device=device, requires_grad=True)
+
+
+@pytest.mark.parametrize("args,kwargs", [
+    (((2,),), {}),
+    (((2,), 7), {"fill_value": 8}),
+    (((2,), 7), {"unknown_option": 1}),
+])
+def test_full_integral_gradient_keeps_argument_binding_errors(runtime, args, kwargs):
+    _, torch, device = runtime
+    with pytest.raises(TypeError):
+        torch.full(*args, dtype=torch.int64, device=device, requires_grad=True, **kwargs)
+
+
+@pytest.mark.parametrize("default_name", ["float32", "float64"])
+@pytest.mark.parametrize("fill,complex_result", [
+    (np.bool_(True), False), (np.complex64(1 + 2j), False),
+    (1 + 2j, True), (np.complex128(1 + 2j), True),
+])
+def test_full_numpy_and_complex_scalars_match_native_parser(runtime, default_name, fill, complex_result):
+    _, torch, device = runtime
+    torch.set_default_dtype(getattr(torch, default_name))
+    if isinstance(fill, np.complex64):
+        with pytest.warns(_COMPLEX_WARNING):
+            result = torch.full((2, 3), fill, device=device)
+        expected_value = 1.
+    else:
+        result = torch.full((2, 3), fill, device=device)
+        expected_value = complex(fill) if complex_result else float(fill)
+    expected_dtype = ("complex128" if default_name == "float64" else "complex64") if complex_result else default_name
+    assert result.dtype is getattr(torch, expected_dtype)
+    assert result.device.type == device
+    assert result.is_leaf and not result.requires_grad
+    np.testing.assert_array_equal(result.numpy(), np.full((2, 3), expected_value, dtype=expected_dtype))
+
+
+@pytest.mark.parametrize("dtype_name", ["complex64", "complex128"])
+@pytest.mark.parametrize("shape", [(), (0,), (2, 0, 3), (2, 3)])
+def test_full_explicit_complex_storage(runtime, dtype_name, shape):
+    _, torch, device = runtime
+    first = torch.full(shape, 1.25 - .5j, dtype=getattr(torch, dtype_name), device=device, requires_grad=True)
+    second = torch.full(shape, 1.25 - .5j, dtype=getattr(torch, dtype_name), device=device)
+    assert first.dtype is getattr(torch, dtype_name) and first.device.type == device
+    assert first.is_leaf and first.requires_grad
+    expected = np.full(shape, 1.25 - .5j, dtype=dtype_name)
+    np.testing.assert_array_equal(first.detach().numpy(), expected)
+    np.testing.assert_array_equal(second.numpy(), expected)
+    if first.numel():
+        assert first.data_ptr() != second.data_ptr()
+
+
+@pytest.mark.parametrize("dtype_name", ["int64", "bool", "float32", "complex64"])
+@pytest.mark.parametrize("noncontiguous", [False, True])
+def test_full_out_preserves_holder_alias_and_old_reader(runtime, dtype_name, noncontiguous):
+    _, torch, device = runtime
+    dtype = getattr(torch, dtype_name)
+    out = torch.full((3, 2) if noncontiguous else (2, 3), 0, dtype=dtype, device=device)
+    if noncontiguous:
+        out = out.t()
+    alias = out.detach()
+    before = out.numpy().copy()
+    old_reader = out + 1
+    pointer = out.data_ptr()
+    result = torch.full((2, 3), 7, out=out)
+    assert result is out and result.dtype is dtype and result.device.type == device
+    assert out.data_ptr() == pointer and alias.data_ptr() == pointer
+    np.testing.assert_array_equal(out.numpy(), np.full((2, 3), 7, dtype=dtype_name))
+    np.testing.assert_array_equal(alias.numpy(), out.numpy())
+    np.testing.assert_array_equal(old_reader.numpy(), before + 1)
+
+
+@pytest.mark.parametrize("dtype_name", ["int64", "bool"])
+def test_full_out_integral_gradient_rejection_matches_native_write_order(runtime, dtype_name):
+    _, torch, device = runtime
+    out = torch.full((2, 3), 0, dtype=getattr(torch, dtype_name), device=device)
+    alias = out.detach()
+    pointer = out.data_ptr()
+    with pytest.raises(RuntimeError, match="Only Tensors of floating point and complex dtype"):
+        torch.full((2, 3), 7, out=out, requires_grad=True)
+    assert out.data_ptr() == alias.data_ptr() == pointer
+    np.testing.assert_array_equal(out.numpy(), np.full((2, 3), 7, dtype=dtype_name))
+    np.testing.assert_array_equal(alias.numpy(), out.numpy())
+
+
+def test_full_out_rejects_dtype_conflict_without_writing(runtime):
+    _, torch, device = runtime
+    out = torch.full((2, 3), 11, dtype=torch.int64, device=device)
+    pointer = out.data_ptr()
+    with pytest.raises(RuntimeError, match="dtype"):
+        torch.full((2, 3), 7, out=out, dtype=torch.float32)
+    assert out.data_ptr() == pointer
+    np.testing.assert_array_equal(out.numpy(), np.full((2, 3), 11, dtype="int64"))
+
+
+def test_full_out_trainable_leaf_is_rejected_without_writing(runtime):
+    _, torch, device = runtime
+    out = torch.full((2, 3), 11., device=device, requires_grad=True)
+    pointer = out.data_ptr()
+    with pytest.raises(RuntimeError, match="automatic differentiation"):
+        torch.full((2, 3), 7., out=out)
+    assert out.data_ptr() == pointer and out.requires_grad
+    np.testing.assert_array_equal(out.detach().numpy(), np.full((2, 3), 11., dtype="float32"))
+
+
+def test_full_scalar_tensor_fill_preserves_value_and_infers_dtype():
+    import torch
+    device = os.environ.get("JITTOR_FACTORY_TEST_DEVICE", "cpu")
+    out_fp = torch.full((2,), torch.tensor(1.75), device=device)
+    assert out_fp.dtype is torch.float32
+    np.testing.assert_allclose(out_fp.cpu().numpy(), [1.75, 1.75])
+
+    out_kw = torch.full((2,), fill_value=torch.tensor(1.75), device=device)
+    np.testing.assert_allclose(out_kw.cpu().numpy(), [1.75, 1.75])
+
+    buf = torch.zeros((2,), dtype=torch.float32, device=device)
+    torch.full((2,), torch.tensor(1.75), out=buf)
+    np.testing.assert_allclose(buf.cpu().numpy(), [1.75, 1.75])
+
+    out_i = torch.full((2,), torch.tensor(3, dtype=torch.int32), device=device)
+    assert out_i.dtype is torch.int64
+    np.testing.assert_array_equal(out_i.cpu().numpy(), [3, 3])
+
+    out_b = torch.full((2,), torch.tensor(True), device=device)
+    assert out_b.dtype is torch.bool
+    np.testing.assert_array_equal(out_b.cpu().numpy(), [True, True])
+
+    with pytest.raises(TypeError):
+        torch.full((2,), torch.tensor([1.0]), device=device)
+    with pytest.raises(TypeError):
+        torch.full((2,), torch.tensor(1.5, requires_grad=True), device=device)
+
+
+def test_full_out_device_spellings_and_validation_before_mutation():
+    import torch
+    device = os.environ.get("JITTOR_FACTORY_TEST_DEVICE", "cpu")
+    out_cpu = torch.zeros((2,), dtype=torch.float32, device="cpu")
+    torch.full((2,), 3.0, device="cpu:0", out=out_cpu)
+    np.testing.assert_allclose(out_cpu.numpy(), [3.0, 3.0])
+
+    if device == "cuda":
+        out_cuda = torch.zeros((2,), dtype=torch.float32, device="cuda")
+        torch.full((2,), 3.5, device="cuda", out=out_cuda)
+        np.testing.assert_allclose(out_cuda.cpu().numpy(), [3.5, 3.5])
+        torch.full((2,), 4.5, device=f"cuda:{out_cuda.device.index}", out=out_cuda)
+        np.testing.assert_allclose(out_cuda.cpu().numpy(), [4.5, 4.5])
+        with pytest.raises(RuntimeError):
+            torch.full((2,), 5.5, device="cpu", out=out_cuda)
+        np.testing.assert_allclose(out_cuda.cpu().numpy(), [4.5, 4.5])
+
+    out_bool = torch.zeros((2,), dtype=torch.bool, device=device)
+    torch.full((2,), 1j, dtype=torch.bool, out=out_bool)
+    np.testing.assert_array_equal(out_bool.cpu().numpy(), [True, True])
+    torch.full((2,), 0j, dtype=torch.bool, out=out_bool)
+    np.testing.assert_array_equal(out_bool.cpu().numpy(), [False, False])
+
+    out_u8 = torch.full((2,), 7, dtype=torch.uint8, device=device)
+    with pytest.raises(RuntimeError, match="overflow"):
+        torch.full((2,), 300, out=out_u8)
+    np.testing.assert_array_equal(out_u8.cpu().numpy(), [7, 7])
+
+    out_f = torch.full((2,), 2.0, dtype=torch.float32, device=device)
+    with pytest.raises(TypeError):
+        torch.full((2,), 9.0, requires_grad=1, out=out_f)
+    np.testing.assert_allclose(out_f.cpu().numpy(), [2.0, 2.0])
+
+    with pytest.raises(RuntimeError):
+        torch.full((2,), 9.0, layout=torch.sparse_coo, out=out_f)
+    np.testing.assert_allclose(out_f.cpu().numpy(), [2.0, 2.0])
+
+    out_c = torch.full((2,), 1 + 2j, dtype=torch.complex64, device=device)
+    with pytest.raises(TypeError):
+        torch.full((2,), [1, 2], dtype=torch.complex64, out=out_c)
+    np.testing.assert_allclose(out_c.cpu().numpy(), [1 + 2j, 1 + 2j])
+
+
+def test_full_float_and_complex_overflow_rejected_without_mutating_out(runtime):
+    _, torch, device = runtime
+    ok_cases = [
+        ("float16", 65504.0, 65504.0),
+        ("float16", -65504.0, -65504.0),
+        ("float16", float("inf"), float("inf")),
+        ("float16", float("-inf"), float("-inf")),
+        ("float16", float("nan"), float("nan")),
+        ("bfloat16", float.fromhex("0x1.fe0000p+127"), float.fromhex("0x1.fe0000p+127")),
+        ("bfloat16", float("inf"), float("inf")),
+        ("bfloat16", float("nan"), float("nan")),
+        ("float32", float(np.finfo(np.float32).max), float(np.finfo(np.float32).max)),
+        ("float32", float("inf"), float("inf")),
+        ("float32", float("nan"), float("nan")),
+        ("float64", 1e308, 1e308),
+        ("float64", 1.0 + 2**-50, 1.0 + 2**-50),
+        ("float64", float("inf"), float("inf")),
+        ("complex64", 3.4e38 + 3.4e38j, complex(np.float32(3.4e38), np.float32(3.4e38))),
+        ("complex64", complex(float("inf"), 0.0), complex(float("inf"), 0.0)),
+        ("complex64", complex(0.0, float("inf")), complex(0.0, float("inf"))),
+        ("complex64", complex(float("nan"), 1.0), complex(float("nan"), 1.0)),
+        ("complex128", 1e308 + 1e308j, 1e308 + 1e308j),
+    ]
+    for dtype_name, fill_val, expected in ok_cases:
+        dt = getattr(torch, dtype_name)
+        res = torch.full((2,), fill_val, dtype=dt, device=device)
+        assert res.dtype is dt and res.device.type == device
+        got = res.cpu().tolist()
+        if isinstance(expected, complex):
+            for elem in got:
+                if np.isnan(expected.real):
+                    assert np.isnan(elem.real)
+                else:
+                    assert elem.real == expected.real
+                if np.isnan(expected.imag):
+                    assert np.isnan(elem.imag)
+                else:
+                    assert elem.imag == expected.imag
+        elif np.isnan(expected):
+            assert all(np.isnan(elem) for elem in got)
+        else:
+            assert got == [expected, expected]
+
+    overflow_cases = [
+        ("float16", 65519.0, RuntimeError),
+        ("float16", 70000.0, RuntimeError),
+        ("float16", -70000.0, RuntimeError),
+        ("float16", 70000, RuntimeError),
+        ("float16", torch.tensor(70000.0, dtype=torch.float32, device=device), RuntimeError),
+        ("bfloat16", 3.4e38, RuntimeError),
+        ("bfloat16", -1e100, RuntimeError),
+        ("float32", 3.4028235e38, RuntimeError),
+        ("float32", 1e100, RuntimeError),
+        ("float32", -1e100, RuntimeError),
+        ("float32", torch.tensor(1e100, dtype=torch.float64, device=device), RuntimeError),
+        ("float32", 10**400, OverflowError),
+        ("float64", 10**400, OverflowError),
+        ("complex64", 1e100, RuntimeError),
+        ("complex64", 1e100 + 0j, RuntimeError),
+        ("complex64", 1e100j, RuntimeError),
+        ("complex64", -1e100j, RuntimeError),
+        ("complex64", complex(float("inf"), 1e100), RuntimeError),
+        ("complex64", np.complex128(1e100j), RuntimeError),
+        ("complex64", torch.tensor(1e100j, dtype=torch.complex128, device=device), RuntimeError),
+        ("complex128", 10**400, OverflowError),
+    ]
+    for dtype_name, bad_val, exc_type in overflow_cases:
+        dt = getattr(torch, dtype_name)
+        with pytest.raises(exc_type):
+            torch.full((2,), bad_val, dtype=dt, device=device)
+
+        out = torch.full((2,), 3, dtype=dt, device=device)
+        orig = out.cpu().tolist()
+        ptr = out.data_ptr()
+        with pytest.raises(exc_type):
+            torch.full((2,), bad_val, out=out)
+        assert out.data_ptr() == ptr and out.cpu().tolist() == orig
+
+        out_diff_shape = torch.full((3,), 3, dtype=dt, device=device)
+        orig_diff = out_diff_shape.cpu().tolist()
+        with pytest.raises(exc_type):
+            torch.full((2, 2), bad_val, out=out_diff_shape)
+        assert tuple(out_diff_shape.shape) == (3,)
+        assert out_diff_shape.cpu().tolist() == orig_diff
+
+
+def test_full_unsigned_and_signed_integer_bounds(runtime):
+    _, torch, device = runtime
+    ok_cases = [
+        ("uint8", -1, 255),
+        ("uint8", -128, 128),
+        ("uint8", -129, 127),
+        ("uint8", -255, 1),
+        ("uint8", 0, 0),
+        ("uint8", 255, 255),
+        ("uint8", -0.0, 0),
+        ("uint8", 1.9, 1),
+        ("uint8", 255.0, 255),
+        ("uint8", torch.tensor(-1, dtype=torch.int64, device=device), 255),
+        ("uint8", torch.tensor(-255, dtype=torch.int64, device=device), 1),
+        ("uint16", -1, 65535),
+        ("uint16", -65535, 1),
+        ("uint16", 65535, 65535),
+        ("uint16", torch.tensor(-1, dtype=torch.int64, device=device), 65535),
+        ("uint32", -1, (1 << 32) - 1),
+        ("uint32", -((1 << 32) - 1), 1),
+        ("uint32", (1 << 32) - 1, (1 << 32) - 1),
+        ("uint64", -1, (1 << 64) - 1),
+        ("uint64", -(1 << 63), 1 << 63),
+        ("uint64", torch.tensor(-1, dtype=torch.int64, device=device), (1 << 64) - 1),
+        ("int8", -128, -128),
+        ("int8", 127, 127),
+        ("int8", -1.9, -1),
+        ("int8", 1.9, 1),
+        ("int64", -(1 << 63), -(1 << 63)),
+        ("int64", (1 << 63) - 1, (1 << 63) - 1),
+    ]
+    for dtype_name, fill_val, expected in ok_cases:
+        dt = getattr(torch, dtype_name)
+        res = torch.full((2,), fill_val, dtype=dt, device=device)
+        assert res.dtype is dt and res.device.type == device
+        assert res.cpu().tolist() == [expected, expected]
+        out = torch.full((2,), 5, dtype=dt, device=device)
+        assert torch.full((2,), fill_val, out=out) is out
+        assert out.cpu().tolist() == [expected, expected]
+
+    bad_cases = [
+        ("uint8", -256, RuntimeError),
+        ("uint8", 256, RuntimeError),
+        ("uint8", -1.0, RuntimeError),
+        ("uint8", -0.5, RuntimeError),
+        ("uint8", 255.9, RuntimeError),
+        ("uint8", float("inf"), RuntimeError),
+        ("uint8", float("nan"), RuntimeError),
+        ("uint8", torch.tensor(-256, dtype=torch.int64, device=device), RuntimeError),
+        ("uint8", torch.tensor(-1.0, dtype=torch.float32, device=device), RuntimeError),
+        ("uint16", -65536, RuntimeError),
+        ("uint16", 65536, RuntimeError),
+        ("uint16", -1.0, RuntimeError),
+        ("uint16", torch.tensor(-1.0, dtype=torch.float32, device=device), RuntimeError),
+        ("uint32", -(1 << 32), RuntimeError),
+        ("uint32", 1 << 32, RuntimeError),
+        ("uint32", -1.0, RuntimeError),
+        ("uint64", -1.0, RuntimeError),
+        ("uint64", -(1 << 63) - 1, OverflowError),
+        ("uint64", 1 << 64, OverflowError),
+        ("int8", -129, RuntimeError),
+        ("int8", 128, RuntimeError),
+        ("int8", -128.9, RuntimeError),
+        ("int8", 127.9, RuntimeError),
+        ("int64", 1 << 63, RuntimeError),
+        ("int64", -(1 << 63) - 1, OverflowError),
+    ]
+    for dtype_name, bad_val, exc_type in bad_cases:
+        dt = getattr(torch, dtype_name)
+        with pytest.raises(exc_type):
+            torch.full((2,), bad_val, dtype=dt, device=device)
+        out = torch.full((2,), 9, dtype=dt, device=device)
+        orig = out.cpu().tolist()
+        ptr = out.data_ptr()
+        with pytest.raises(exc_type):
+            torch.full((2,), bad_val, out=out)
+        assert out.data_ptr() == ptr and out.cpu().tolist() == orig
+
+
+@pytest.mark.parametrize("shape", [(), (0,), (2, 0, 3), (2, 3)])
+@pytest.mark.parametrize("fill_kind", ["2p63", "2p63_plus_17", "max", "scalar_tensor"])
+def test_full_uint64_above_int64_max(runtime, cast_calls, shape, fill_kind):
+    _, torch, device = runtime
+    values = {
+        "2p63": 1 << 63,
+        "2p63_plus_17": (1 << 63) + 17,
+        "max": (1 << 64) - 1,
+        "scalar_tensor": (1 << 63) + 17,
+    }
+    expected_int = values[fill_kind]
+    fill_val = (
+        torch.tensor(expected_int, dtype=torch.uint64, device=device)
+        if fill_kind == "scalar_tensor"
+        else expected_int
+    )
+    cast_calls.clear()
+    first = torch.full(shape, fill_val, dtype=torch.uint64, device=device)
+    second = torch.full(shape, fill_val, dtype=torch.uint64, device=device)
+    assert first.dtype is torch.uint64 and first.device.type == device
+    assert first.is_leaf and not first.requires_grad and first.is_contiguous()
+    assert not [(b, a) for b, a in cast_calls if b == a]
+    expected = np.full(shape, np.uint64(expected_int), dtype=np.uint64)
+    np.testing.assert_array_equal(first.cpu().numpy(), expected)
+    np.testing.assert_array_equal(second.cpu().numpy(), expected)
+    if first.numel():
+        assert first.data_ptr() != second.data_ptr()
+
+    out = torch.zeros(shape, dtype=torch.uint64, device=device)
+    ptr = out.data_ptr()
+    assert torch.full(shape, fill_val, out=out) is out
+    assert out.data_ptr() == ptr
+    np.testing.assert_array_equal(out.cpu().numpy(), expected)
+
+    if shape == (2, 3):
+        out_t = torch.zeros((3, 2), dtype=torch.uint64, device=device).t()
+        ptr_t = out_t.data_ptr()
+        assert torch.full((2, 3), fill_val, out=out_t) is out_t
+        assert out_t.data_ptr() == ptr_t
+        np.testing.assert_array_equal(out_t.cpu().numpy(), expected)
+
+
+def test_full_numpy_complex_to_bool_parity(runtime):
+    _, torch, device = runtime
+    warn_cases = [
+        (np.complex64(0j), False),
+        (np.complex64(1j), False),
+        (np.complex64(1 + 0j), True),
+        (np.complex64(complex(float("nan"), 0.0)), True),
+        (np.complex64(complex(0.0, float("nan"))), False),
+    ]
+    for val, expected in warn_cases:
+        with pytest.warns(_COMPLEX_WARNING):
+            res = torch.full((2,), val, dtype=torch.bool, device=device)
+        assert res.dtype is torch.bool and res.device.type == device
+        assert res.cpu().tolist() == [expected, expected]
+
+        out = torch.full((2,), not expected, dtype=torch.bool, device=device)
+        with pytest.warns(_COMPLEX_WARNING):
+            assert torch.full((2,), val, out=out) is out
+        assert out.cpu().tolist() == [expected, expected]
+
+    for val, expected in [(np.complex128(0j), False), (np.complex128(1j), True),
+                          (0j, False), (1j, True)]:
+        res = torch.full((2,), val, dtype=torch.bool, device=device)
+        assert res.dtype is torch.bool and res.cpu().tolist() == [expected, expected]
+
+
+def test_full_rejects_numpy_uint64_above_int64_max_without_mutating_out(runtime):
+    _, torch, device = runtime
+    # Boundary value INT64_MAX remains accepted.
+    ok = torch.full((2,), np.uint64((1 << 63) - 1), dtype=torch.uint64, device=device)
+    assert ok.dtype == torch.uint64
+    assert ok.tolist() == [(1 << 63) - 1, (1 << 63) - 1]
+
+    for bad_val in (np.uint64(1 << 63), np.uint64((1 << 63) + 17), np.uint64((1 << 64) - 1)):
+        for dt in (None, torch.uint64, torch.float64, torch.bool):
+            with pytest.raises(TypeError):
+                torch.full((2,), bad_val, dtype=dt, device=device)
+        for out_dt, sentinel in ((torch.uint64, 7), (torch.float64, 7.0), (torch.bool, True)):
+            out = torch.full((2,), sentinel, dtype=out_dt, device=device)
+            with pytest.raises(TypeError):
+                torch.full((2,), bad_val, out=out)
+            assert out.tolist() == [sentinel, sentinel]
+
+
+def test_full_rejects_meta_scalar_tensor_without_mutating_out(runtime):
+    _, torch, device = runtime
+    meta_scalar = torch.ones((), device="meta")
+    assert meta_scalar.is_meta
+
+    with pytest.raises(RuntimeError, match="meta"):
+        torch.full((2,), meta_scalar, dtype=torch.float32, device=device)
+
+    out = torch.full((2,), 7, dtype=torch.uint64, device=device)
+    with pytest.raises(RuntimeError, match="meta"):
+        torch.full((2,), meta_scalar, out=out)
+    assert out.tolist() == [7, 7]
+
+    # Non-scalar or requires_grad meta tensors still raise TypeError first.
+    with pytest.raises(TypeError):
+        torch.full((2,), torch.ones((), device="meta", requires_grad=True), dtype=torch.float32, device=device)
+    with pytest.raises(TypeError):
+        torch.full((2,), torch.ones((1,), device="meta"), dtype=torch.float32, device=device)

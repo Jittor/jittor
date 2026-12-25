@@ -270,5 +270,128 @@ class TestCompileExternalAutograd:
         assert len(calls) == 3
         assert run.refused is not None
 
+    def test_grad_enabled_refusal_does_not_block_subsequent_no_grad_capture(self, device):
+        model = _Model(device)
+        run = _compiled(model, 'closure')
+        x = torch.tensor([1., 4.], device=device)
+        # First call with gradients enabled must preserve external autograd.
+        model.weight.grad = None
+        run(x).backward()
+        np.testing.assert_array_equal(model.weight.grad.cpu().numpy(), [1., 4.])
+        assert run.refused is not None
+        # Subsequent no_grad inference calls must still capture and replay a graph.
+        with torch.no_grad():
+            for _ in range(6):
+                assert float(run(x)) == 14.
+            assert run.stats['captured'] == 1
+            assert run.stats['graph'] > 0
+            assert run.refused is None
+        # Re-enabling gradients must still preserve external autograd cleanly.
+        model.weight.grad = None
+        run(x).backward()
+        np.testing.assert_array_equal(model.weight.grad.cpu().numpy(), [1., 4.])
+        assert run.refused is not None
+
+    def test_no_grad_capture_accepts_inputs_with_requires_grad_flag(self, device):
+        model = _Model(device)
+        run = _compiled(model, 'closure')
+        x = torch.tensor([1., 4.], device=device, requires_grad=True)
+        with torch.no_grad():
+            for _ in range(6):
+                assert float(run(x)) == 14.
+            assert run.stats['captured'] == 1
+            assert run.stats['graph'] > 0
+            assert run.refused is None
+
+    def test_internal_no_grad_step_captures_and_replays_cuda_graph(self, device):
+        model = _Model(device)
+        model.eval()
+
+        def ctx_step(x):
+            with torch.no_grad():
+                # Exercise view/reshape bookkeeping (attach_view -> start_grad)
+                # inside no_grad, matching ResNet/BERT inference workloads.
+                return [torch.flatten(model(x).reshape(1, 1), 1).reshape()]
+
+        @torch.no_grad()
+        def dec_step(x):
+            return model(x)
+
+        def infer_step(x):
+            with torch.inference_mode():
+                return model(x)
+
+        for fn, unwrap in ((ctx_step, lambda r: r[0]),
+                           (dec_step, lambda r: r),
+                           (infer_step, lambda r: r)):
+            run = torch.compile(fn, mode='reduce-overhead')
+            for scale in (1., 2., .5, 1.5, 3., .25):
+                x = torch.tensor([scale, 4. * scale], device=device)
+                out = unwrap(run(x))
+                assert not out.requires_grad
+                np.testing.assert_allclose(float(out), 14. * scale, rtol=1e-6)
+            assert run.stats['captured'] == 1
+            assert run.stats['graph'] > 0
+            assert run.refused is None
+
+    def test_mixed_grad_and_no_grad_inside_step_still_refuses(self, device):
+        model = _Model(device)
+        model.weight.requires_grad_(False)
+
+        def mixed(x):
+            y = model(x)
+            with torch.no_grad():
+                return y.detach() + 1.
+
+        run = torch.compile(mixed, mode='reduce-overhead')
+        x = torch.tensor([1., 4.], device=device)
+        for _ in range(3):
+            assert float(run(x)) == 15.
+        assert run.refused is not None
+        assert run.stats['captured'] == 0
+
+        def nested_enable(x):
+            with torch.no_grad():
+                with torch.enable_grad():
+                    y = model(x)
+                return y.detach() + 1.
+
+        run_nested = torch.compile(nested_enable, mode='reduce-overhead')
+        for _ in range(3):
+            assert float(run_nested(x)) == 15.
+        assert run_nested.refused is not None
+        assert run_nested.stats['captured'] == 0
+
+    def test_internal_no_grad_switching_to_grad_on_second_call_preserves_backward(self, device):
+        model = _Model(device)
+        state = {'use_no_grad': True}
+
+        def switching(x):
+            if state['use_no_grad']:
+                with torch.no_grad():
+                    return model(x)
+            return model(x)
+
+        run = torch.compile(switching, mode='reduce-overhead')
+        x = torch.tensor([1., 4.], device=device)
+        assert float(run(x)) == 14.
+        # Call 2 enters _capture_now while suddenly producing differentiable output.
+        state['use_no_grad'] = False
+        model.weight.grad = None
+        out = run(x)
+        assert out.requires_grad
+        out.backward()
+        np.testing.assert_array_equal(model.weight.grad.cpu().numpy(), [1., 4.])
+        assert run.refused is not None
+        assert run.stats['replayed'] == 0
+        # Subsequent external no_grad inference calls still recover cleanly.
+        before_captures = run.stats['captured']
+        with torch.no_grad():
+            for _ in range(6):
+                assert float(run(x)) == 14.
+            assert run.stats['captured'] == before_captures + 1
+            assert run.stats['graph'] > 0
+            assert run.refused is None
+
 
 instantiate_device_type_tests(TestCompileExternalAutograd, globals(), only_for=('cuda',))

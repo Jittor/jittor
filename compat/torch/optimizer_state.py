@@ -5,6 +5,10 @@ bindings stay in optimizer_api; this module owns their state-view helpers.
 """
 from collections.abc import Mapping
 import jittor as jt
+from .tensor_state import get_tensor_state
+from ..diagnostics import swallowed
+from jittor._core.dtypes import dtype_name as _jittor_dtype_name
+from jittor._core.var import placement_scope_like as _placement_scope_like
 from .context import get_install_context
 from .optimizer_adam import _AdamStep
 from .. import optimizer_kinds as _optimizer_kinds
@@ -27,7 +31,8 @@ _TORCH_TO_NATIVE_STATE = {
     "adam": {"exp_avg": "m", "exp_avg_sq": "values"},
     "adamw": {"exp_avg": "m", "exp_avg_sq": "values"},
     "sgd": {"momentum_buffer": "values"},
-    "rmsprop": {"square_avg": "values"},
+    "rmsprop": {"square_avg": "values", "grad_avg": "grad_avgs",
+                "momentum_buffer": "momentum_buffers"},
     "adagrad": {"sum": "values"},
     "adan": {"exp_avg": "m", "exp_avg_sq": "v",
              "exp_avg_diff": "d", "pre_grad": "pre_grad"},
@@ -36,11 +41,6 @@ _NATIVE_TO_TORCH_STATE = {
     kind: {native: torch for torch, native in names.items()}
     for kind, names in _TORCH_TO_NATIVE_STATE.items()
 }
-
-
-def _torch_state_key(kind, native):
-    """The Torch spelling of a native buffer key, or None."""
-    return _NATIVE_TO_TORCH_STATE.get(kind, {}).get(native)
 
 
 def _native_state_key(kind, torch):
@@ -63,6 +63,43 @@ def _native_optimizer_buffer(value, existing=None):
             and isinstance(value, jt.Var) and type(value) is not jt.Var):
         return jt.Var(value)
     return value
+
+
+def _rmsprop_state_enabled(pg, torch_key):
+    if torch_key == "grad_avg":
+        return bool(pg.get("centered", False))
+    if torch_key == "momentum_buffer":
+        return float(pg.get("momentum", 0) or 0) > 0
+    return True
+
+
+def _restore_state_buffer(value, param, existing, kind):
+    """Align a loaded state tensor to ``param``'s dtype/device in owned storage."""
+    if not isinstance(value, jt.Var):
+        return value
+    p_dtype = _jittor_dtype_name(param.dtype)
+    cast_dtype = (param.dtype if kind != "adagrad"
+                  and p_dtype.startswith(("float", "bfloat", "complex")) else None)
+    target_dev = getattr(param, "device", None)
+    with _placement_scope_like(param):
+        if target_dev is not None and hasattr(value, "to") and type(value) is not jt.Var:
+            kw = {"device": target_dev}
+            if cast_dtype is not None:
+                kw["dtype"] = cast_dtype
+            aligned = value.to(**kw)
+        else:
+            aligned = value
+            if cast_dtype is not None and _jittor_dtype_name(aligned.dtype) != p_dtype:
+                aligned = aligned.cast(p_dtype)
+            p_backend = int(getattr(param, "placement_backend", -1))
+            if p_backend == 0:
+                aligned = aligned._copy_to_cpu()
+            elif p_backend > 0:
+                aligned = aligned.to_device(int(param.device_id))
+            elif target_dev is not None and str(target_dev).startswith("cpu"):
+                aligned = aligned._copy_to_cpu()
+        owned = aligned.clone().stop_grad()
+        return _native_optimizer_buffer(owned, existing)
 
 
 def _adagrad_step_tensor(value):
@@ -161,7 +198,7 @@ class _OptState:
             list.__setitem__(steps, i, 0)
         if _torch_optimizer_kind(self._opt) == "sgd":
             _momentum_initialized_flags(pg)[i] = False
-        for key in ("m", "values", "v", "d", "pre_grad"):
+        for key in ("m", "values", "v", "d", "pre_grad", "grad_avgs", "momentum_buffers"):
             buffers = pg.get(key)
             if not isinstance(buffers, list) or i >= len(buffers):
                 continue
@@ -231,7 +268,9 @@ class _OptState:
             return default
         if kind == "rmsprop" and "values" in pg:
             return _ParamState(self, param, {
-                **present(), "step": float(steps[i])})
+                **{k: v for k, v in present().items() if _rmsprop_state_enabled(pg, k)},
+                "step": float(steps[i]),
+            })
         if kind == "adan":
             return _ParamState(self, param, {
                 **present(), "step": float(steps[i])})
@@ -304,3 +343,89 @@ class _OptState:
         return _ParamState(self, param, {})
     def get_state_dict_key(self, param):
         return self._find(param)
+
+
+def _state_setter(self, value):
+    if not isinstance(value, Mapping):
+        raise TypeError("optimizer state must be a mapping")
+    view = self.state
+    for param in list(view.keys()):
+        del view[param]
+    _optimizer_extra_state(self).clear()
+    for param, entry in value.items():
+        view[param] = entry
+
+
+def _bf16_replay_signature(opt, group, decoupled_weight_decay=True):
+    # Replacing a list slot is different from changing its existing tensor:
+    # the retained step graph owns the old Python holder, not the mapping.
+    params = group['params']
+    return (tuple(map(id, opt.param_groups)), id(group.get('_torch_steps')),
+            tuple((id(p), p.requires_grad,
+                   bool(getattr(getattr(p, '_jittor_gradient_hooks', None), 'hooks', None)),
+                   bool(getattr(p, '_torch_post_accumulate_hooks', None)),
+                   hasattr(p, '_jittor_ddp_state'), hasattr(p, '_jittor_fsdp2_entry')) for p in params),
+            tuple(map(id, group['m'])), tuple(map(id, group['values'])), int(jt.flags.amp_reg),
+            bool(group.get('decoupled_weight_decay', decoupled_weight_decay)),
+            tuple(group.get(k) for k in ('fused', 'foreach', 'amsgrad', 'maximize',
+                                         'differentiable', 'capturable')),
+            opt.__dict__.get('_amp_found_inf') is None)
+
+
+def _select_rocm_bf16_adamw(opt, pg, active, decoupled_weight_decay, lr, b0, b1,
+                            weight_decay, eps, step_capture, optimizer_update_fn):
+    from jittor._runtime import dispatch as _dispatch
+    from .context import get_install_context
+    if (opt.__dict__.get('_amp_found_inf') is not None
+            or not all(type(x) in (float, int) for x in (lr, b0, b1, weight_decay, eps))
+            or _dispatch.dispatch_context(active[0][0]).backend != 'rocm'):
+        return None
+    frontend = get_install_context(jt).target_namespace
+    types = (jt.core.Var, frontend.Tensor, frontend.nn.Parameter)
+    if not (all(type(t) in types for row in active for t in row[:4])
+            and all(type(t) is jt.Var or getattr(type(t), '_optimizer_update', None)
+                    is optimizer_update_fn for row in active for t in row[:3])):
+        return None
+    fused_impl = _dispatch.select_kernel('optim.torch_adamw_bf16', active)
+    if fused_impl is not None and step_capture.active():
+        # An optimizer-only closure could be reading stale external
+        # .grad objects on every replay. Do not extend admission to it.
+        if not step_capture.captures_gradients_of([row[0] for row in active]):
+            step_capture.refuse('BF16 AdamW needs gradients from the captured backward')
+        step_capture.guard(
+            lambda g=pg, d=decoupled_weight_decay: _bf16_replay_signature(opt, g, d)
+        )
+    return fused_impl
+
+
+def _clear_other_optimizers_grads(opt, param_ids):
+    if not param_ids:
+        return
+    for ref in get_tensor_state(jt).active_optimizers:
+        other = ref() if callable(ref) else ref
+        if other is None or other is opt:
+            continue
+        cleared_here = set()
+        has_remaining_grad = False
+        for group in getattr(other, "param_groups", []):
+            grads = group.get("grads")
+            for i, p in enumerate(group.get("params", [])):
+                pid = id(p)
+                if pid in param_ids:
+                    if grads is not None and i < len(grads):
+                        grads[i] = None
+                    cleared_here.add(pid)
+                else:
+                    g_i = grads[i] if (grads is not None and i < len(grads)) else None
+                    if g_i is not None or (isinstance(p, jt.Var) and getattr(p, "_torch_grad", None) is not None):
+                        has_remaining_grad = True
+        if cleared_here:
+            try:
+                grad_map = getattr(other, "_grad_map", None)
+                if isinstance(grad_map, dict):
+                    for pid in cleared_here:
+                        grad_map.pop(pid, None)
+                if not has_remaining_grad:
+                    object.__setattr__(other, "_torch_backward_advanced_n_step", False)
+            except (AttributeError, TypeError) as exc:
+                swallowed("torch/optimizer_state.py _clear_other_optimizers_grads", exc)

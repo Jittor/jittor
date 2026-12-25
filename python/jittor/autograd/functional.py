@@ -48,9 +48,12 @@ def _zeros_seed_like(out):
     # A grad-output seed full of zeros matching `out`. Used by jvp where the value of
     # the seed is irrelevant (the backward is linear in it) but it must be finite and
     # the right kind/shape. Polymorphic over native complex64, ComplexNumber and Vars.
+    # The second backward differentiates with respect to this seed. In
+    # particular a constant broadcast (e.g. float64 zeros) may be stopped.
     if isinstance(out, jt.nn.ComplexNumber):
-        return jt.nn.ComplexNumber(jt.zeros_like(out.value), is_concat_value=True)
-    return jt.zeros_like(out)
+        return jt.nn.ComplexNumber(jt.zeros_like(out.value).start_grad(), is_concat_value=True)
+    seed = jt.zeros_like(out)
+    return seed.start_grad() if out.dtype.is_float() or _is_native_complex(out) else seed
 
 
 def _as_tuple_nocheck(x):
@@ -400,7 +403,7 @@ def vjp(func, inputs, v=None, create_graph=False, strict=False):
             v = _grad_preprocess(v, create_graph=create_graph, need_graph=False)
             _validate_v(v, outputs, is_outputs_tuple)
         else:
-            if len(outputs) != 1 or outputs[0].nelement() != 1:
+            if len(outputs) != 1 or outputs[0].numel() != 1:
                 raise RuntimeError(
                     "The vector v can only be None if the "
                     "user-provided function returns "
@@ -460,7 +463,7 @@ def jvp(func, inputs, v=None, create_graph=False, strict=False):
             v = _grad_preprocess(v, create_graph=create_graph, need_graph=False)
             _validate_v(v, inputs, is_inputs_tuple)
         else:
-            if len(inputs) != 1 or inputs[0].nelement() != 1:
+            if len(inputs) != 1 or inputs[0].numel() != 1:
                 raise RuntimeError(
                     "The vector v can only be None if the input to "
                     "the user-provided function is a single Tensor "
@@ -484,16 +487,13 @@ def jvp(func, inputs, v=None, create_graph=False, strict=False):
         grad_inputs = _autograd_grad(outputs, inputs, grad_outputs=grad_outputs, create_graph=True)
         _check_requires_grad(grad_inputs, "grad_inputs", strict=strict)
 
-    if create_graph:
-        with jt.enable_grad():
-            grad_res = _autograd_grad(
-                grad_inputs, grad_outputs, v, create_graph=create_graph
-            )
-            jvp = _fill_in_zeros(grad_res, outputs, strict, create_graph, "back_trick")
-    else:
-        grad_res = _autograd_grad(
-            grad_inputs, grad_outputs, v, create_graph=create_graph
-        )
+        # The second backward must also record the seeded loss when the
+        # caller is in no_grad. create_graph only controls the result graph.
+        # Integer seeds cannot be targets of jt.grad, so restore their slots
+        # after differentiating the other seeds.
+        seeds = tuple(seed for seed in grad_outputs if seed.requires_grad)
+        grads = iter(_autograd_grad(grad_inputs, seeds, v, create_graph=create_graph))
+        grad_res = tuple(next(grads) if seed.requires_grad else None for seed in grad_outputs)
         jvp = _fill_in_zeros(grad_res, outputs, strict, create_graph, "back_trick")
 
     # Cleanup objects and return them to the user
@@ -505,9 +505,14 @@ def jvp(func, inputs, v=None, create_graph=False, strict=False):
     )
 
 
-def _jacobian_layout(columns, out, inp):
-    """Stack per-element rows into torch's ``out.shape + inp.shape`` layout."""
-    return jt.stack(columns, dim=0).reshape(tuple(out.shape) + tuple(inp.shape))
+def _jacobian_layout(parts, out, inp, *, forward=False):
+    """Stack rows or columns into the ``out.shape + inp.shape`` layout."""
+    shape = tuple(out.shape) + tuple(inp.shape)
+    if not parts or parts[0].numel() == 0:
+        # An empty block has no rows or no columns. Use the input for
+        # reverse-mode placement and dtype, and the output for forward mode.
+        return (out if forward else inp).new_zeros(shape)
+    return jt.stack(parts, dim=-1 if forward else 0).reshape(shape)
 
 
 def _jacfwd(func, inputs, strict, vectorize):
@@ -529,7 +534,7 @@ def _jacfwd(func, inputs, strict, vectorize):
             for i, value in enumerate(_as_tuple_nocheck(jvp_out)):
                 columns[i][j].append(value)
     jacobian_res = tuple(
-        tuple(jt.stack(columns[i][j], dim=-1).reshape(tuple(out.shape) + tuple(inp.shape))
+        tuple(_jacobian_layout(columns[i][j], out, inp, forward=True)
               for j, inp in enumerate(inputs))
         for i, out in enumerate(outputs))
     jacobian_res = _grad_postprocess(jacobian_res, False)
@@ -652,3 +657,54 @@ def hessian(func, inputs, create_graph=False, strict=False, vectorize=False,
     res = jacobian(jac_func, inputs, create_graph=create_graph, strict=strict,
                    vectorize=vectorize, strategy=outer_jacobian_strategy)
     return _tuple_postprocess(res, (is_inputs_tuple, is_inputs_tuple))
+
+
+def hvp(func, inputs, v=None, create_graph=False, strict=False):
+    r"""Compute the dot product between a vector ``v`` and the Hessian of a scalar function."""
+    _reject_strict("jittor.autograd.functional.hvp", strict)
+    with jt.enable_grad():
+        is_inputs_tuple, inputs = _as_tuple(inputs, "inputs", "hvp")
+        inputs = _grad_preprocess(inputs, create_graph=create_graph, need_graph=True)
+
+        if v is not None:
+            _, v = _as_tuple(v, "v", "hvp")
+            v = _grad_preprocess(v, create_graph=create_graph, need_graph=False)
+            _validate_v(v, inputs, is_inputs_tuple)
+        else:
+            if len(inputs) != 1 or inputs[0].numel() != 1:
+                raise RuntimeError(
+                    "The vector v can only be None if the input to the user-provided "
+                    "function is a single Tensor with a single element."
+                )
+            v = (jt.ones_like(inputs[0]),)
+
+        outputs = func(*inputs)
+        is_outputs_tuple, outputs = _as_tuple(
+            outputs, "outputs of the user-provided function", "hvp"
+        )
+        _check_requires_grad(outputs, "outputs", strict=strict)
+        if is_outputs_tuple or len(outputs) != 1 or outputs[0].numel() != 1:
+            raise RuntimeError(
+                "The function given to hvp should return a single Tensor with a single element"
+            )
+        grad1 = _autograd_grad(outputs, inputs, create_graph=True)
+        grad1 = _fill_in_zeros(grad1, inputs, strict, True, "back")
+        dots = [
+            (g * vi).sum()
+            for g, vi in zip(grad1, v)
+            if g is not None
+        ]
+        if dots:
+            dot = dots[0]
+            for term in dots[1:]:
+                dot = dot + term
+            hvp_res = _autograd_grad((dot,), inputs, create_graph=create_graph)
+        else:
+            hvp_res = tuple(None for _ in inputs)
+        hvp_res = _fill_in_zeros(hvp_res, inputs, strict, create_graph, "back")
+
+    outputs = _grad_postprocess(outputs, create_graph)
+    hvp_res = _grad_postprocess(hvp_res, create_graph)
+    return _tuple_postprocess(outputs, is_outputs_tuple), _tuple_postprocess(
+        hvp_res, is_inputs_tuple
+    )

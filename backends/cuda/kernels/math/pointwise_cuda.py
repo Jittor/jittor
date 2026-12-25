@@ -382,9 +382,23 @@ class _PointwiseUnaryCuda(jt.Function):
         return _pw_unary_bwd_code(self.saved_x, dout, self.op_id, self.p0, self.p1)
 
 
+# Map pointwise_cuda op_id -> FastUnaryOp code (src/runtime/cuda_fast_ops.h):
+# 0=Rsqrt(7), 3=Softplus(34), 4=Mish(35), 5=Logsigmoid(36).
+_PW_TO_FAST_UNARY_OP = {0: 7, 3: 34, 4: 35, 5: 36}
+
+
 def _dispatch_pw_unary(x, op_id, p0=0.0, p1=0.0):
     dname = _dtype_name(x.dtype)
     if dname not in ("float32", "float64", "float16", "bfloat16") or x.numel() == 0:
+        return None
+    # When fast_unary_ext declined a gradient-free lazy elementwise/broadcast
+    # input to enable vertical NVRTC fusion, do not intercept with a CodeOp.
+    # Reuse the single C++ source of truth (budget + GraphEntryScope + limits).
+    _fast_op = _PW_TO_FAST_UNARY_OP.get(op_id)
+    if (_fast_op is not None
+            and not jt.flags.amp_reg
+            and jt.core.backend_op_impl_name("cuda", "unary_ext")
+            and jt.core._can_fuse_lazy_unary_ext(x, _fast_op)):
         return None
     if jt.flags.no_grad:
         return _pw_unary_fwd_code(x, op_id, p0, p1)

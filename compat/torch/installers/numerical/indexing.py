@@ -1,24 +1,130 @@
 """Torch numerical indexing operations."""
 
 def take_along_dim(input, indices, dim=None):
-    """Gather values after broadcasting indices outside the gather dimension."""
+    """Gather values after broadcasting input and indices outside ``dim``."""
     from . import (
         jt,
     )
     if dim is None:
         return jt.gather(input.reshape(-1), 0, indices.reshape(-1))
     d = dim % input.ndim
-    target = list(input.shape)
-    target[d] = indices.shape[d]
-    if list(indices.shape) != target:
-        indices = jt.broadcast(indices, target)
+    if indices.ndim != input.ndim:
+        raise RuntimeError(
+            f"take_along_dim expects input and indices to have the same number of dimensions, "
+            f"got {input.ndim} and {indices.ndim}"
+        )
+    in_target = list(input.shape)
+    idx_target = list(indices.shape)
+    for axis in range(input.ndim):
+        if axis == d:
+            continue
+        a_sz, b_sz = int(input.shape[axis]), int(indices.shape[axis])
+        if a_sz == b_sz:
+            out_sz = a_sz
+        elif a_sz == 1:
+            out_sz = b_sz
+        elif b_sz == 1:
+            out_sz = a_sz
+        else:
+            raise RuntimeError(
+                f"take_along_dim cannot broadcast axis {axis} with sizes {a_sz} and {b_sz}"
+            )
+        in_target[axis] = out_sz
+        idx_target[axis] = out_sz
+    if list(input.shape) != in_target:
+        input = jt.broadcast(input, in_target)
+    if list(indices.shape) != idx_target:
+        indices = jt.broadcast(indices, idx_target)
     return jt.gather(input, d, indices)
 
 
+def _device_key(tensor):
+    dev = getattr(tensor, "device", None)
+    if dev is None:
+        return ("cpu", 0)
+    dev_type = getattr(dev, "type", None)
+    if dev_type is not None:
+        idx = getattr(dev, "index", None)
+        return (str(dev_type), 0 if idx is None else int(idx))
+    s = str(dev)
+    if ":" in s:
+        kind, idx = s.split(":", 1)
+        return (kind, int(idx))
+    return (s, 0)
+
+
+def _canonical_dtype(dtype):
+    return str(dtype).replace("torch.", "")
+
+
+def _broadcast_pair_shape(shape_a, shape_b):
+    na, nb = len(shape_a), len(shape_b)
+    nd = max(na, nb)
+    out = []
+    for k in range(nd):
+        da = int(shape_a[na - nd + k]) if k >= nd - na else 1
+        db = int(shape_b[nb - nd + k]) if k >= nd - nb else 1
+        if da == db:
+            out.append(da)
+        elif da == 1:
+            out.append(db)
+        elif db == 1:
+            out.append(da)
+        else:
+            raise RuntimeError(
+                f"The size of tensor a ({da}) must match the size of tensor b ({db}) at non-singleton dimension {k}"
+            )
+    return tuple(out)
+
+
 def _masked_select_impl(input, mask, out=None):
-    # Keep the compatibility boundary: ``out`` is accepted for API shape
-    # compatibility but is not populated by this approximate fallback.
-    return input[mask]
+    from . import jt
+    from jittor._runtime.dispatch import backend_op
+    if not isinstance(mask, jt.Var) or _canonical_dtype(mask.dtype) != "bool":
+        raise RuntimeError(
+            f"masked_select: expected BoolTensor for mask (got {getattr(mask, 'dtype', type(mask).__name__)})"
+        )
+    if isinstance(input, jt.Var) and _device_key(input) != _device_key(mask):
+        raise RuntimeError(
+            f"Expected all tensors to be on the same device, but found at least two devices, {input.device} and {mask.device}!"
+        )
+    if out is not None:
+        if not jt.flags.no_grad and any(
+            getattr(t, "requires_grad", False) for t in (input, mask, out)
+        ):
+            raise RuntimeError(
+                "masked_select(): functions with out=... arguments don't support automatic "
+                "differentiation, but one of the arguments requires grad."
+            )
+        if isinstance(input, jt.Var) and _device_key(out) != _device_key(input):
+            raise RuntimeError(
+                f"Expected all tensors to be on the same device, but found at least two devices, {input.device} and {out.device}!"
+            )
+        if _canonical_dtype(out.dtype) != _canonical_dtype(input.dtype):
+            raise RuntimeError(
+                f"masked_select: expected out tensor to have dtype {input.dtype}, got {out.dtype}"
+            )
+    result = None
+    if tuple(input.shape) != tuple(mask.shape):
+        bshape = _broadcast_pair_shape(input.shape, mask.shape)
+        if 0 in bshape:
+            result = input.reshape((-1,))[:0]
+        else:
+            if tuple(input.shape) != bshape:
+                input = jt.broadcast(input, bshape)
+            if tuple(mask.shape) != bshape:
+                mask = jt.broadcast(mask, bshape)
+    if result is None:
+        if isinstance(input, jt.Var) and 0 <= input.numel() <= 2147483647:
+            result = backend_op("masked_select")(input, mask)
+        if result is None:
+            result = input[mask]
+    if out is not None:
+        if tuple(out.shape) != tuple(result.shape):
+            out.resize_(result.shape)
+        out.copy_(result)
+        return out
+    return result
 
 
 def masked_select(input, mask, out=None):
@@ -59,7 +165,19 @@ def equal(a, b):
 
 def tensor_split(input, indices_or_sections, dim=0):
     """Split a tensor into uneven chunks using view slices."""
-    d = dim % input.ndim
+    import operator as _operator
+    from . import jt
+    if input.ndim == 0:
+        raise IndexError(
+            f"Dimension out of range (expected to be in range of [0, -1], but got {dim})"
+        )
+    if isinstance(dim, bool) or not isinstance(dim, int):
+        dim = _operator.index(dim)
+    if dim < -input.ndim or dim >= input.ndim:
+        raise IndexError(
+            f"Dimension out of range (expected to be in range of [{-input.ndim}, {input.ndim - 1}], but got {dim})"
+        )
+    d = dim + input.ndim if dim < 0 else dim
     length = int(input.shape[d])
 
     def _slice(start, stop):
@@ -67,8 +185,33 @@ def tensor_split(input, indices_or_sections, dim=0):
         index[d] = slice(start, stop)
         return input[tuple(index)]
 
+    if isinstance(indices_or_sections, jt.Var):
+        if _device_key(indices_or_sections)[0] != "cpu":
+            raise RuntimeError(
+                f"tensor_split expected tensor_indices_or_sections to be a CPU tensor, but got {indices_or_sections.device}"
+            )
+        if _canonical_dtype(indices_or_sections.dtype) != "int64":
+            raise RuntimeError(
+                f"tensor_split expected tensor_indices_or_sections to have dtype of long, but got {indices_or_sections.dtype}"
+            )
+        if indices_or_sections.ndim == 0:
+            indices_or_sections = int(indices_or_sections.item())
+        elif indices_or_sections.ndim == 1:
+            indices_or_sections = [int(v) for v in indices_or_sections.tolist()]
+        else:
+            raise RuntimeError(
+                "tensor_split expected tensor_indices_or_sections to be a zero-dimensional or one-dimensional tensor, "
+                f"got a tensor with {indices_or_sections.ndim} dims"
+            )
+
+    if isinstance(indices_or_sections, bool):
+        raise TypeError(
+            "tensor_split(): argument 'indices_or_sections' must be int, tuple of ints, or Tensor, not bool"
+        )
     if isinstance(indices_or_sections, int):
         n = indices_or_sections
+        if n <= 0:
+            raise RuntimeError(f"number of sections must be larger than 0, got {n}")
         base, rem = divmod(length, n)
         sizes = [base + 1] * rem + [base] * (n - rem)
         result, start = [], 0
@@ -76,16 +219,42 @@ def tensor_split(input, indices_or_sections, dim=0):
             result.append(_slice(start, start + size))
             start += size
         return result
-    points, result, previous = list(indices_or_sections), [], 0
-    for point in points + [length]:
-        result.append(_slice(previous, point))
-        previous = point
+    if not isinstance(indices_or_sections, (list, tuple)):
+        raise TypeError(
+            "tensor_split(): argument 'indices_or_sections' must be int, tuple of ints, or Tensor, "
+            f"not {type(indices_or_sections).__name__}"
+        )
+    points = []
+    for p in indices_or_sections:
+        if isinstance(p, bool) or not isinstance(p, int):
+            raise TypeError(
+                "tensor_split(): indices must be integers, "
+                f"got {type(p).__name__}"
+            )
+        points.append(p)
+    result, previous = [], 0
+    for point in points:
+        clamped = point + length if point < 0 else point
+        clamped = max(0, min(length, clamped))
+        result.append(_slice(previous, max(previous, clamped)))
+        previous = clamped
+    result.append(_slice(previous, length))
     return result
 
 
 def take(input, index):
     """Select flattened elements using Torch's ``take`` semantics."""
-    return input.reshape((-1,))[index]
+    from . import jt
+    from jittor._runtime.dispatch import backend_op
+    if (isinstance(input, jt.Var) and isinstance(index, jt.Var)
+            and input.numel() > 0 and index.numel() > 0):
+        res = backend_op("gather")(input, index, 0, 2)
+        if res is not None:
+            return res
+    flat = input.reshape((-1,))
+    if isinstance(input, jt.Var) and input.is_stop_grad() and not flat.is_stop_grad():
+        flat.stop_grad()
+    return flat[index]
 
 
 def index_copy(input, dim, index, source):
@@ -110,11 +279,37 @@ def index_copy_(input, dim, index, source):
     from . import (
         jt,
     )
+    from jittor._core.dtypes import dtype_name
     if (jt.flags.no_grad
             and isinstance(input, jt.Var)
             and isinstance(source, jt.Var)
             and isinstance(index, jt.Var)
             and getattr(input, "_torch_data_owner", None) is None):
+        is_rocm = jt.core.dispatch_context([input, index, source])[0] == "rocm"
+        if is_rocm:
+            if (type(dim) is int and input.ndim and input.ndim == source.ndim
+                    and -input.ndim <= dim < input.ndim
+                    and index.ndim == 1 and index.numel() == 1
+                    and dtype_name(index.dtype) == "int64"
+                    and source.dtype == input.dtype
+                    and dtype_name(input.dtype) in ("float16", "bfloat16", "float32")
+                    and not input._has_view_provenance()
+                    and input._storage_is_contiguous()
+                    and source._storage_is_contiguous()
+                    and source.id != input.id
+                    and source._view_base_id() != input.id
+                    and input.device == index.device == source.device):
+                axis = dim % input.ndim
+                shape = tuple(input.shape)
+                if tuple(source.shape) == shape[:axis] + (1,) + shape[axis + 1:]:
+                    if input._try_indexed_storage_write(source, [index], [axis]):
+                        return input
+                    if not jt.core._state_capture_active():
+                        indices = [slice(None)] * input.ndim
+                        indices[axis] = index
+                        input[tuple(indices)] = source
+                        return input
+            return input.copy_(index_copy(input, dim, index, source))
         if input._mem_ptr_now and not jt.core._state_capture_active():
             jt.graph_replay_barrier("an in-place storage update requires step capture")
         d = int(dim) % input.ndim
@@ -140,23 +335,60 @@ def index_copy_(input, dim, index, source):
     return input.copy_(index_copy(input, dim, index, source))
 
 
+_INTEGER_INDEX_DTYPES = ("int64", "int32")
+
+
+def _wrap_axis_index(jt, ind, axis, axis_size, ref_tensor, flatten=True):
+    if isinstance(ind, jt.Var):
+        if _device_key(ind) != _device_key(ref_tensor):
+            raise RuntimeError(
+                f"Expected all tensors to be on the same device, but found at least two devices, {ref_tensor.device} and {ind.device}!"
+            )
+        coord = ind
+    else:
+        coord = jt.array(ind)
+    dname = _canonical_dtype(coord.dtype)
+    if dname not in _INTEGER_INDEX_DTYPES:
+        raise IndexError("tensors used as indices must be long, int, byte or bool tensors")
+    coord = coord.int64()
+    if flatten:
+        coord = coord.reshape((-1,))
+    size = int(axis_size)
+    if coord.numel() > 0:
+        bad = (coord < -size) | (coord >= size)
+        if bool(bad.any().item()):
+            raise IndexError(
+                f"index is out of bounds for dimension {axis} with size {size}"
+            )
+    return jt.ternary(coord < 0, coord + size, coord)
+
+
+def _index_put_empty_anchor(jt, input_var, vals_var):
+    """Preserve bitwise input values (including -0.0) while attaching a zero grad edge to vals."""
+    class _IndexPutEmptyAnchor(jt.Function):
+        def execute(self, x, v):
+            self._v_shape = tuple(int(s) for s in v.shape)
+            self._v_dtype = v.dtype
+            self._v_is_diff = not v.is_stop_grad()
+            out = x.copy()
+            out.start_grad()
+            return out
+
+        def grad(self, grad_out):
+            from jittor._core.var import device_scope_like
+            grad_v = None
+            if self._v_is_diff:
+                with device_scope_like(grad_out, prefer_reference=True):
+                    grad_v = jt.zeros(self._v_shape, dtype=self._v_dtype)
+            return grad_out, grad_v
+
+    return _IndexPutEmptyAnchor.apply(input_var, vals_var)
+
+
 def index_put(input, indices, values, accumulate=False):
     """Return a clone with indexed values assigned using Torch semantics."""
-    from . import (
-        jt,
-    )
     result = input.clone()
-    idx = tuple(indices) if isinstance(indices, (tuple, list)) else (indices,)
-    if not accumulate:
-        result[idx if len(idx) > 1 else idx[0]] = values
-        return result
-    vals = values if isinstance(values, jt.Var) else jt.array(values)
-    if len(idx) == 1:
-        index = idx[0] if isinstance(idx[0], jt.Var) else jt.array(idx[0])
-        result.assign(result.index_add(0, index.int64().reshape((-1,)), vals))
-        return result
-    raise NotImplementedError(
-        "index_put(accumulate=True) with a partial multi-dim index")
+    return index_put_(result, indices, values, accumulate=accumulate)
 
 
 def index_put_(input, indices, values, accumulate=False):
@@ -166,25 +398,103 @@ def index_put_(input, indices, values, accumulate=False):
     )
     idx = tuple(indices) if isinstance(indices, (tuple, list)) else (indices,)
     if not accumulate:
-        input[idx if len(idx) > 1 else idx[0]] = values
+        norm_idx = tuple(
+            ind.bool()
+            if isinstance(ind, jt.Var) and _canonical_dtype(ind.dtype) == "uint8"
+            else ind
+            for ind in idx
+        )
+        input[norm_idx if len(norm_idx) > 1 else norm_idx[0]] = values
         return input
-    vals = values if isinstance(values, jt.Var) else jt.array(values)
-    if len(idx) == input.ndim:
-        shape = input.shape
-        strides = [1] * input.ndim
-        for k in range(input.ndim - 2, -1, -1):
-            strides[k] = strides[k + 1] * int(shape[k + 1])
-        linear = None
+    if len(idx) == 0:
+        return input
+    from jittor._core.var import device_scope_like
+    if isinstance(values, jt.Var):
+        if _device_key(values) != _device_key(input):
+            raise RuntimeError(
+                f"Expected all tensors to be on the same device, but found at least two devices, {input.device} and {values.device}!"
+            )
+        vals = values
+    else:
+        with device_scope_like(input, prefer_reference=True):
+            vals = jt.array(values).cast(input.dtype)
+    shape = tuple(int(s) for s in input.shape)
+    # Expand bool and uint8 masks along their consumed axes before per-axis integer validation.
+    expanded_idx = []
+    axis = 0
+    with device_scope_like(input, prefer_reference=True):
+        for ind in idx:
+            if ind is None:
+                raise NotImplementedError("index_put_(accumulate=True) with None placeholders")
+            if isinstance(ind, jt.Var):
+                if _device_key(ind) != _device_key(input):
+                    raise RuntimeError(
+                        f"Expected all tensors to be on the same device, but found at least two devices, {input.device} and {ind.device}!"
+                    )
+                cur = ind
+            else:
+                cur = jt.array(ind)
+            dname = _canonical_dtype(cur.dtype)
+            if dname in ("bool", "uint8"):
+                mask_ndim = cur.ndim
+                if mask_ndim == 0:
+                    raise NotImplementedError("index_put_(accumulate=True) with 0-D mask")
+                if axis + mask_ndim > input.ndim or tuple(int(s) for s in cur.shape) != shape[axis : axis + mask_ndim]:
+                    raise IndexError(
+                        f"The shape of the mask {list(cur.shape)} at index {axis} does not match the shape of the indexed tensor {list(shape)}"
+                    )
+                coords = jt.where(cur != 0 if dname == "uint8" else cur)
+                if not isinstance(coords, (tuple, list)):
+                    coords = (coords,)
+                expanded_idx.extend(coords)
+                axis += mask_ndim
+            else:
+                if axis >= input.ndim:
+                    raise IndexError(f"too many indices for tensor of dimension {input.ndim}")
+                expanded_idx.append(cur)
+                axis += 1
+    idx = tuple(expanded_idx)
+    m = len(idx)
+    wrapped = []
+    idx_bshape = ()
+    with device_scope_like(input, prefer_reference=True):
         for k, ind in enumerate(idx):
-            term = (ind if isinstance(ind, jt.Var) else jt.array(ind)).int64().reshape((-1,)) * strides[k]
+            coord = _wrap_axis_index(jt, ind, k, shape[k], input, flatten=False)
+            wrapped.append(coord)
+            idx_bshape = _broadcast_pair_shape(idx_bshape, tuple(coord.shape))
+        lead_strides = [1] * m
+        for k in range(m - 2, -1, -1):
+            lead_strides[k] = lead_strides[k + 1] * shape[k + 1]
+        lead_size = lead_strides[0] * shape[0]
+        tail_shape = shape[m:]
+        expected_val_shape = idx_bshape + tail_shape
+        bval_shape = _broadcast_pair_shape(tuple(vals.shape), expected_val_shape)
+        if bval_shape != expected_val_shape:
+            raise RuntimeError(
+                f"shape mismatch: value tensor of shape {list(vals.shape)} cannot be broadcast to indexing result of shape {list(expected_val_shape)}"
+            )
+        needs_grad = not jt.flags.no_grad and (
+            getattr(input, "requires_grad", False)
+            or getattr(vals, "requires_grad", False)
+        )
+        if 0 in expected_val_shape:
+            if needs_grad:
+                input.copy_(_index_put_empty_anchor(jt, input, vals))
+            return input
+        linear = None
+        for k, coord in enumerate(wrapped):
+            if tuple(coord.shape) != idx_bshape:
+                coord = jt.broadcast(coord, idx_bshape)
+            term = coord * lead_strides[k]
             linear = term if linear is None else linear + term
-        flat_values = vals.reshape((-1,))
-        if int(flat_values.shape[0]) == 1 and int(linear.shape[0]) > 1:
-            flat_values = flat_values.broadcast(linear.shape)
-        input.assign(input.reshape((-1,)).index_add(0, linear, flat_values).reshape(shape))
-        return input
-    if len(idx) == 1:
-        index = idx[0] if isinstance(idx[0], jt.Var) else jt.array(idx[0])
-        input.assign(input.index_add(0, index.int64().reshape((-1,)), vals))
-        return input
-    raise NotImplementedError("index_put_(accumulate=True) with a partial multi-dim index")
+        if tuple(vals.shape) != expected_val_shape:
+            vals = jt.broadcast(vals, expected_val_shape)
+        flat_linear = linear.reshape((-1,))
+        flat_vals = vals.reshape((int(flat_linear.shape[0]),) + tail_shape)
+        flat_input = input.reshape((lead_size,) + tail_shape)
+        updated = flat_input.index_add(0, flat_linear, flat_vals).reshape(shape)
+    if needs_grad:
+        input.copy_(updated)
+    else:
+        input.assign(updated)
+    return input

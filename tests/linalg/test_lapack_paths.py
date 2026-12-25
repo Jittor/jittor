@@ -41,6 +41,14 @@ class _Paths:
         scope.__enter__()
         self.addCleanup(scope.__exit__, None, None, None)
 
+    def test_legacy_complex_inv_ex(self):
+        x = jt.nn.ComplexNumber(jt.init.eye(2) * 2)
+        inverse, info = jt.linalg.inv_ex(x, check_errors=True)
+        self.assertEqual(info.sync().location(), "device" if self.use_cuda else "cpu")
+        self.assertEqual(info.item(), 0)
+        np.testing.assert_allclose(inverse.real.numpy(), np.eye(2) / 2)
+        np.testing.assert_array_equal(inverse.imag.numpy(), np.zeros((2, 2)))
+
     def test_solve_and_inv_match_numpy(self):
         for dtype, tol in _TOL.items():
             a = _sample(self.rng, (7, 7), dtype) + 7 * np.eye(7, dtype=dtype)
@@ -54,6 +62,32 @@ class _Paths:
             with self.subTest(dtype=dtype, op="inv"):
                 np.testing.assert_allclose(jt.linalg.inv(jt.array(a, dtype=dtype)).numpy(),
                                            np.linalg.inv(a), rtol=tol, atol=tol)
+
+    def test_batched_inverse_and_derivatives(self):
+        from unittest.mock import patch
+        from contextlib import nullcontext
+
+        guard = (patch.object(jt, "numpy_code", side_effect=AssertionError("CUDA callback"))
+                 if self.use_cuda else nullcontext())
+        with guard:
+            for dtype, tol in _TOL.items():
+                a = _sample(self.rng, (2, 1, 3, 3), dtype) + 5 * np.eye(3, dtype=dtype)
+                value = jt.linalg.inv(jt.array(a, dtype=dtype).transpose(-1, -2))
+                value.sync()
+                if self.use_cuda:
+                    self.assertEqual(value.location(), "device")
+                np.testing.assert_allclose(value.numpy(), np.linalg.inv(a.swapaxes(-1, -2)),
+                                           atol=tol, rtol=tol)
+            for shape in ((0, 3, 3), (2, 0, 0)):
+                self.assertEqual(tuple(jt.linalg.inv(jt.zeros(shape)).sync().shape), shape)
+            a = jt.array(np.stack([np.eye(3) * 2, np.eye(3) * 4]), dtype="float64")
+            first = jt.grad(jt.linalg.inv(a).sum(), a, retain_graph=True)
+            second = jt.grad(first.sum(), a)
+            scales = np.array([2., 4.])[:, None, None]
+            np.testing.assert_allclose(first.numpy(), -np.ones((2, 3, 3)) / scales**2)
+            np.testing.assert_allclose(second.numpy(), 6 * np.ones((2, 3, 3)) / scales**3)
+            with self.assertRaisesRegex(np.linalg.LinAlgError, "Singular matrix"):
+                jt.linalg.inv(jt.array(np.stack([np.eye(3), np.zeros((3, 3))]))).sync()
 
     def test_batched_solve_matches_numpy(self):
         self._check_batched_solve()
@@ -85,8 +119,15 @@ class _Paths:
     def test_solve_with_mixed_operand_dtypes(self):
         a = self.rng.standard_normal((6, 6)) + 6 * np.eye(6)
         b = self.rng.standard_normal(6)
-        got = jt.linalg.solve(jt.array(a, dtype="float32"), jt.array(b, dtype="float64"))
-        np.testing.assert_allclose(got.numpy(), np.linalg.solve(a, b), rtol=1e-4, atol=1e-5)
+        from contextlib import nullcontext
+        from unittest.mock import patch
+
+        guard = (patch.object(jt, "numpy_code", side_effect=AssertionError("CUDA callback"))
+                 if self.use_cuda and _helpers._cusolver_ops() is not None else nullcontext())
+        with guard:
+            got = jt.linalg.solve(jt.array(a, dtype="float32"), jt.array(b, dtype="float64"))
+            self.assertEqual(got.numpy().dtype, np.float64)
+            np.testing.assert_allclose(got.numpy(), np.linalg.solve(a, b), rtol=1e-4, atol=1e-5)
 
     def test_reduced_svd_matches_numpy_and_differentiates(self):
         for dtype, tol in _TOL.items():
@@ -233,6 +274,36 @@ class TestLapackPathsCPU(_Paths, unittest.TestCase):
 class TestLapackPathsCUDA(_Paths, unittest.TestCase):
     use_cuda = 1
 
+    def test_inverse_without_native_libraries(self):
+        from unittest.mock import patch
+        from jittor._runtime.dispatch import select_kernel, _invalidate
+
+        self.addCleanup(_invalidate)
+        with patch.object(_helpers, "_cusolver_ops", return_value=None), \
+                patch.object(_helpers, "_cublas_ops", return_value=None):
+            _invalidate()
+            for shape in ((2, 2), (3, 2, 2), (2, 257, 257)):
+                self.assertIsNone(select_kernel("linalg_inv", jt.ones(shape)))
+
+    def test_inverse_with_partial_cuda_libraries(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        single, small, large = jt.ones((2, 2)), jt.ones((2, 2, 2)), jt.ones((2, 257, 257))
+        solver, blas = SimpleNamespace(), SimpleNamespace()
+        with patch.object(_helpers, "_cusolver_ops", return_value=solver), \
+                patch.object(_helpers, "_cublas_ops", return_value=blas):
+            solver.cusolver_inv = object()
+            self.assertIs(_helpers._cuda_inverse_op(single), solver.cusolver_inv)
+            self.assertFalse(_helpers._supports_cuda_inv(small))
+            blas.cublas_solve_batched = object()
+            self.assertIs(_helpers._cuda_inverse_op(large), _helpers._cuda_solve_batched)
+            solver.cusolver_solve = object()
+            self.assertIs(_helpers._cuda_inverse_op(small), _helpers._cuda_solve_batched)
+            self.assertIs(_helpers._cuda_inverse_op(large), _helpers._cuda_solve)
+            del blas.cublas_solve_batched
+            self.assertIs(_helpers._cuda_inverse_op(small), _helpers._cuda_solve)
+
     def test_two_dimensional_operands_take_the_native_ops(self):
         """solve/inv/qr run as cuSOLVER ops and QR's triangular solve as cuBLAS
         trsm, on Jittor's stream, with no numpy_code callback in between."""
@@ -304,6 +375,9 @@ class TestLapackPathsCUDA(_Paths, unittest.TestCase):
         n = _helpers._CUBLAS_BATCHED_SOLVE_MAX_N + 1
         a, b = jt.ones((2, n, n), "float32"), jt.ones((2, n, 1), "float32")
         self.assertIs(select_kernel("linalg_solve", a, b), _helpers._cuda_solve)
+        with mock.patch.object(jt, "numpy_code", side_effect=AssertionError("CUDA callback")):
+            matrices = jt.init.eye(n).broadcast((2, n, n)) * 2
+            np.testing.assert_allclose(jt.linalg.inv(matrices).numpy(), matrices.numpy() / 4)
         with mock.patch.object(_helpers, "_CUBLAS_BATCHED_SOLVE_MAX_N", 0):
             _invalidate()
             self.addCleanup(_invalidate)

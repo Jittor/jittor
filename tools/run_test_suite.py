@@ -358,7 +358,12 @@ def _tier_arguments(tier):
     """
     if tier != "smoke":
         return []
-    return ["-m", "not slow"]
+    sys.path.insert(0, str(REPO_ROOT / "tests"))
+    try:
+        from _helpers.gate_scope import smoke_ignore_arguments
+    finally:
+        sys.path.remove(str(REPO_ROOT / "tests"))
+    return ["-m", "not slow", *smoke_ignore_arguments()]
 
 
 def _split_threads(environment, jobs):

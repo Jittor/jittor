@@ -101,6 +101,28 @@ class TestNativeRelu(unittest.TestCase):
                 self.assertEqual(module.negative_slope, slope)
                 self.assertFalse(module.inplace)
 
+    @jt.flag_scope(use_cuda=0)
+    def test_prelu_multi_parameter_1d_and_nd_broadcast(self):
+        # Regression for PR #565: multi-parameter PReLU on 1D inputs crashed with
+        # NanoVector index out of range 1.
+        slopes = np.array([0.1, 0.2, 0.3], dtype=np.float32)
+        mod = jnn.PReLU(num_parameters=3)
+        mod.weight.assign(jt.array(slopes))
+        x1 = np.array([-2.0, 3.0, -4.0], dtype=np.float32)
+        np.testing.assert_allclose(
+            mod(jt.array(x1)).numpy(),
+            np.where(x1 >= 0, x1, x1 * slopes),
+            rtol=1e-6, atol=1e-6,
+        )
+        x4 = np.arange(-12, 12, dtype=np.float32).reshape(2, 3, 2, 2)
+        np.testing.assert_allclose(
+            mod(jt.array(x4)).numpy(),
+            np.where(x4 >= 0, x4, x4 * slopes.reshape(1, 3, 1, 1)),
+            rtol=1e-6, atol=1e-6,
+        )
+        with self.assertRaises(ValueError):
+            mod(jt.array(-1.0))
+
 
 if __name__ == "__main__":
     unittest.main()

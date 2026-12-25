@@ -19,7 +19,7 @@ from jittor.serialization.sharded import RankLocal
 __all__ = ["ZeroRedundancyOptimizer"]
 _INSTANCES = itertools.count()
 _ALGORITHMS = (Adam, AdamW, SGD)
-_STATE_FIELDS = frozenset(("grads", "m", "values", "momentum_initialized", "n_step"))
+_STATE_FIELDS = frozenset(("grads", "m", "values", "momentum_initialized", "param_steps", "n_step"))
 
 
 def _name(value):
@@ -244,7 +244,7 @@ class ZeroRedundancyOptimizer(Optimizer):
                 raise ValueError("native ZeRO checkpoint partition/algorithm mismatch")
             global_groups = state["defaults"]["param_groups"]
             if (len(global_groups) != len(self.param_groups) or any(
-                    {"m", "values", "momentum_initialized"}.intersection(group)
+                    {"m", "values", "momentum_initialized", "param_steps"}.intersection(group)
                     for group in global_groups)):
                 raise ValueError("native ZeRO checkpoint has unexpected replicated algorithm state")
             groups = zero["state"]["defaults"]["param_groups"]

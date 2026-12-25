@@ -190,6 +190,7 @@ print(matmul_transpose(a, b))
         assert np.isnan(da.data).sum()==0, da.data
 
     def test_sequential(self):
+        from collections import OrderedDict
         x = jt.nn.Sequential(lambda x:x, lambda x:x)
         n = 0
         for a in x:
@@ -198,6 +199,53 @@ print(matmul_transpose(a, b))
         assert list(x.keys()) == ["0", "1"]
         p = x.parameters()
         assert len(p)==0
+
+        # Slicing returns a callable Sequential preserving named keys, and
+        # missing string keys raise KeyError instead of TypeError.
+        l1 = jt.nn.Linear(4, 4)
+        act = jt.nn.ReLU()
+        l2 = jt.nn.Linear(4, 2)
+        named = jt.nn.Sequential(OrderedDict([("fc1", l1), ("act", act), ("fc2", l2)]))
+        sub = named[:2]
+        assert isinstance(sub, jt.nn.Sequential)
+        assert list(sub.keys()) == ["fc1", "act"]
+        inp = jt.ones((3, 4))
+        np.testing.assert_allclose(sub(inp).numpy(), act(l1(inp)).numpy(), atol=1e-5)
+        with self.assertRaises(KeyError):
+            _ = named["missing"]
+        with self.assertRaises(IndexError):
+            _ = named[10]
+
+        # Slicing a ModuleList containing None placeholders preserves None.
+        ml = jt.nn.ModuleList([l1, None, l2])
+        ml_sub = ml[:2]
+        assert isinstance(ml_sub, jt.nn.Sequential)
+        assert len(ml_sub) == 2 and ml_sub[0] is l1 and ml_sub[1] is None
+        ml_sub.add_module("extra", None)
+        assert ml_sub["extra"] is None
+
+        # Subclasses with custom __init__ (e.g. MobileNet ConvBNReLU) slice safely
+        # to Sequential, while subclasses inheriting Sequential.__init__ keep their type.
+        from jittor.models.mobilenet import ConvBNReLU
+        cbr = ConvBNReLU(3, 8)
+        cbr_sub = cbr[:2]
+        assert type(cbr_sub) is jt.nn.Sequential and len(cbr_sub) == 2
+        assert tuple(cbr_sub(jt.ones((1, 3, 8, 8))).shape) == (1, 8, 8, 8)
+
+        class PlainSubSeq(jt.nn.Sequential):
+            pass
+
+        ps = PlainSubSeq(l1, act, l2)
+        assert type(ps[:2]) is PlainSubSeq and len(ps[:2]) == 2
+
+        class FlagThenLayers(jt.nn.Sequential):
+            def __init__(self, enabled=True, *layers):
+                super().__init__(*layers)
+                self.enabled = enabled
+
+        fl = FlagThenLayers(True, l1, act)
+        fl_sub = fl[:1]
+        assert type(fl_sub) is jt.nn.Sequential and len(fl_sub) == 1 and fl_sub[0] is l1
 
     def test_self_update(self):
         from jittor.models import resnet18

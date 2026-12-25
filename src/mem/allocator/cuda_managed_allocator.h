@@ -14,7 +14,7 @@ struct CudaManagedAllocator : Allocator {
     // The device passed to the backend's raw allocator.
     // One instance per device; the global one is device 0's.
     int device_id = 0;
-    uint64 flags() const override { return _cuda; }
+    uint64 flags() const override { return _cuda | _managed; }
     int device() const override { return device_id; }
     const char* name() const override;
     void* alloc(size_t size, size_t& allocation) override;

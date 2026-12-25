@@ -10,7 +10,7 @@ from ... import _arg_policy
 from ._amp import prefers_half as _amp_prefers_half
 from ..backends import hooks as _backend_hooks
 from jittor._runtime.dispatch import dispatch_context, select_kernel as _select_kernel
-from jittor._runtime.amp_context import torch_autocast_active as _torch_autocast_active
+from jittor._runtime.amp_context import torch_autocast_active_for
 from jittor.backends.cuda.kernels.nn.batch_norm_training_cuda import (
     _batch_norm_cuda,
     _batch_norm_cuda_statistics,
@@ -19,6 +19,10 @@ from jittor.backends.cuda.kernels.nn.batch_norm_training_cuda import (
 from jittor.backends.cuda.kernels.nn.group_norm_cuda import _group_norm_cuda
 from jittor.backends.cuda.kernels.nn.layer_norm_cuda import _layer_norm_no_grad_cuda
 from jittor.backends.cuda.kernels.nn.layer_norm_training_cuda import _layer_norm_cuda
+
+_ORIG_LN_CUDA = _layer_norm_cuda
+_ORIG_LN_NO_GRAD_CUDA = _layer_norm_no_grad_cuda
+_ACL_FAST_LAYER_NORM = getattr(jt.core, "_acl_fast_layer_norm", None)
 
 
 @lru_cache(maxsize=128)
@@ -59,27 +63,55 @@ def _bn_normalize(x, mean, var, dims, eps):
     return cls.apply(x, mean, var)
 
 
-def _batch_statistics(x, dims, sync):
-    """Mean and variance over ``dims``, optionally reduced across ranks.
-
-    Two passes on purpose. ``E[x^2] - E[x]^2`` -- what the sync branch used --
-    cancels catastrophically as soon as the mean is large next to the standard
-    deviation, and it was used *only* for synchronized normalization, so the error appeared when the
-    job was distributed and nowhere else.
-
-    The variance is reduced after the mean, so the all-reduced value is the true
-    global two-pass variance and a world of one reproduces the single-process
-    numbers exactly. That is two collectives, the same count as the old
-    ``(mean, E[x^2])`` pair.
-    """
-    xmean = jt.mean(x, dims=dims)
-    if sync:
-        from jittor import distributed as dist
-        xmean = dist.all_reduce(xmean, op="mean")
+def _batch_statistics_with_count(x, dims, sync, process_group=None):
+    """Mean, variance, and total sample count over ``dims``, optionally synced."""
+    if not sync:
+        xmean = jt.mean(x, dims=dims)
+        deviation = x - xmean.broadcast(x, dims)
+        xvar = jt.mean(deviation * deviation, dims=dims)
+        count = 1
+        for dim in dims:
+            count *= int(x.shape[dim])
+        return xmean, xvar, count
+    from jittor import distributed as dist
+    local_count = 1
+    for dim in dims:
+        local_count *= int(x.shape[dim])
+    local_sum = jt.sum(x, dims=dims)
+    global_sum = dist.all_reduce(local_sum, op="sum", group=process_group)
+    if global_sum is None:
+        global_sum = local_sum
+    # Match device/dtype of local_sum for count reduction.
+    ctx = dispatch_context(local_sum)
+    cur = dispatch_context()
+    if ctx.backend == "cpu" and cur.backend != "cpu":
+        with jt.flag_scope(use_cuda=0):
+            count_val = jt.full((1,), float(local_count), dtype=local_sum.dtype).cpu()
+    else:
+        count_val = jt.full((1,), float(local_count), dtype=local_sum.dtype)
+        if ctx.backend == "cpu":
+            count_val = count_val.cpu()
+        elif ctx.device_id >= 0 and getattr(count_val, "device_id", -1) != ctx.device_id:
+            count_val = count_val.to_device(ctx.device_id)
+    count_val = count_val.stop_grad()
+    global_count = dist.all_reduce(count_val, op="sum", group=process_group)
+    if global_count is None:
+        global_count = count_val
+    denom = global_count.maximum(1.0)
+    xmean = global_sum / denom
     deviation = x - xmean.broadcast(x, dims)
-    xvar = jt.mean(deviation * deviation, dims=dims)
-    if sync:
-        xvar = dist.all_reduce(xvar, op="mean")
+    local_sq = jt.sum(deviation * deviation, dims=dims)
+    global_sq = dist.all_reduce(local_sq, op="sum", group=process_group)
+    if global_sq is None:
+        global_sq = local_sq
+    xvar = global_sq / denom
+    return xmean, xvar, global_count
+
+
+def _batch_statistics(x, dims, sync, process_group=None):
+    """Mean and variance over ``dims``, optionally reduced across ranks."""
+    xmean, xvar, _ = _batch_statistics_with_count(
+        x, dims, sync, process_group=process_group)
     return xmean, xvar
 
 
@@ -116,7 +148,21 @@ def _affine(xhat, weight, bias, num_features, ndim):
     return xhat * weight + bias
 
 
-def _batch_norm_train(x, dims, weight, bias, eps, sync=False):
+def _cast_half_output(out, x):
+    """Preserve float16/bfloat16 activation dtype after FP32 normalization."""
+    if out.dtype != x.dtype and _jittor_dtype_name(x.dtype) in ("float16", "bfloat16"):
+        return out.cast(x.dtype)
+    return out
+
+
+def _update_running_stat(buf, target, momentum):
+    updated = buf + (target.reshape((-1,)) - buf) * momentum
+    if updated.dtype != buf.dtype:
+        updated = updated.cast(buf.dtype)
+    buf.update(updated)
+
+
+def _batch_norm_train(x, dims, weight, bias, eps, sync=False, process_group=None):
     """Training-mode batch norm. Returns ``(y, mean, var)``.
 
     The single body behind ``nn.BatchNorm.execute`` and
@@ -124,6 +170,20 @@ def _batch_norm_train(x, dims, weight, bias, eps, sync=False):
     with the statistics (the module updates its running buffers, the functional
     updates the buffers it was handed).
     """
+    if not sync:
+        statistics_provider = _select_kernel("nn.batch_norm.training.statistics", x, weight, bias, eps)
+        if statistics_provider is not None:
+            fast = statistics_provider(x, weight, bias, eps)
+            if fast is not None:
+                return fast
+    input_dtype = _jittor_dtype_name(x.dtype)
+    if (_amp_prefers_half() and torch_autocast_active_for(x)
+            and input_dtype in ("float32", "float16", "bfloat16")):
+        # BatchNorm's statistics and affine use FP32 opmath. Torch preserves
+        # the activation dtype at the output, even inside autocast.
+        with jt.flag_scope(amp_reg=jt.amp_flags.disabled):
+            wide, mean, var = _batch_norm_train(x.float32(), dims, weight, bias, eps, sync)
+            return (wide if input_dtype == "float32" else wide.cast(input_dtype)), mean, var
     if not sync:
         # Fused CUDA kernel for the local case. It computes its own statistics,
         # so it cannot serve the all-reduced ones; it is a backend accelerator
@@ -144,10 +204,19 @@ def _batch_norm_train(x, dims, weight, bias, eps, sync=False):
             if fast is not None:
                 return fast
         elif selected is not None:
-            return (selected(x, weight, bias, eps),) + _batch_statistics(x, dims, sync)
-    xmean, xvar = _batch_statistics(x, dims, sync)
-    xhat = _bn_normalize(x, xmean, xvar, dims, eps)
-    return _affine(xhat, weight, bias, x.shape[1], x.ndim), xmean, xvar
+            stats_fn = getattr(selected, "_statistics_kernel", None)
+            if stats_fn is not None:
+                fast = stats_fn(x, weight, bias, eps)
+                if fast is not None:
+                    return fast
+            else:
+                y = selected(x, weight, bias, eps)
+                if y is not None:
+                    return (y,) + _batch_statistics(x, dims, sync)
+    x_stats = x.float32() if _jittor_dtype_name(x.dtype) in ("float16", "bfloat16") else x
+    xmean, xvar = _batch_statistics(x_stats, dims, sync, process_group=process_group)
+    xhat = _bn_normalize(x_stats, xmean, xvar, dims, eps)
+    return _cast_half_output(_affine(xhat, weight, bias, x.shape[1], x.ndim), x), xmean, xvar
 
 
 def _batch_norm_eval(x, dims, running_mean, running_var, weight, bias, eps):
@@ -215,7 +284,7 @@ def _batch_norm_eval(x, dims, running_mean, running_var, weight, bias, eps):
 
             offer_activation(fused_view, _conv_activate, residual=_conv_residual, storage=fused_storage)
             return fused_view
-    return x * scale.broadcast(x, dims) + shift.broadcast(x, dims)
+    return _cast_half_output(x * scale.broadcast(x, dims) + shift.broadcast(x, dims), x)
 
 
 #: Where the tracked statistics keep the per-channel scale and shift an
@@ -234,6 +303,8 @@ def _batch_norm_eval_coefficients(running_mean, running_var, weight, bias, eps):
     gradient flows through them: a kept Var must not carry one step's
     graph into the next.
     """
+    weight = 1.0 if weight is None else weight
+    bias = 0.0 if bias is None else bias
     tracked = isinstance(running_var, jt.Var) and isinstance(running_mean, jt.Var)
     inputs = (weight, bias, running_mean, running_var)
     keep = tracked and (jt.flags.no_grad or all(
@@ -250,8 +321,14 @@ def _batch_norm_eval_coefficients(running_mean, running_var, weight, bias, eps):
     return scale, shift
 
 
-def _unbiased(var, x, dims, world_size=1):
+def _unbiased(var, x, dims, world_size=1, total_count=None):
     """Bessel-corrected variance for the running buffer, as torch stores it."""
+    if total_count is not None:
+        if isinstance(total_count, jt.Var):
+            safe_denom = (total_count - 1.0).maximum(1.0)
+            factor = jt.ternary(total_count > 1.0, total_count / safe_denom, jt.ones_like(total_count))
+            return var * factor
+        return var * (total_count / (total_count - 1)) if total_count > 1 else var
     count = world_size
     for dim in dims:
         count *= x.shape[dim]
@@ -267,6 +344,8 @@ def batch_norm(x, running_mean, running_var, weight=1, bias=0, training=False,
     were separate transcriptions and this one never reached the fused CUDA
     kernel in training mode.
     """
+    weight = 1.0 if weight is None else weight
+    bias = 0.0 if bias is None else bias
     num_features = next((int(v.shape[0]) for v in (running_mean, weight)
                          if isinstance(v, jt.Var)), None)
     _check_batch_norm_input(x, num_features, "batch_norm")
@@ -275,11 +354,8 @@ def batch_norm(x, running_mean, running_var, weight=1, bias=0, training=False,
     if training:
         norm_x, xmean, xvar = _batch_norm_train(x, dims, weight, bias, eps)
         if tracking:
-            running_mean.update(
-                running_mean + (xmean.reshape((-1,)) - running_mean) * momentum)
-            running_var.update(
-                running_var
-                + (_unbiased(xvar, x, dims).reshape((-1,)) - running_var) * momentum)
+            _update_running_stat(running_mean, xmean, momentum)
+            _update_running_stat(running_var, _unbiased(xvar, x, dims), momentum)
         return norm_x
     return _batch_norm_eval(x, dims, running_mean, running_var, weight, bias, eps)
 
@@ -342,13 +418,12 @@ def _ln_function_cls(dims, eps, cpu_bf16_affine=False):
     # (overriding the composite path inside execute).
     class _LN(jt.Function):
         def _run_call(self, *inputs):
-            if cpu_bf16_affine:
-                # New holders retain the original graph for higher derivatives
-                # and survive caller assign/rebinding. Public reshape is a
-                # replayable view and a direct Python reference is mutable.
-                self.saved = tuple(jt.ops.reshape(value, value.shape)
-                                   if isinstance(value, jt.Var) else value
-                                   for value in inputs)
+            # New holders retain the original graph for higher derivatives
+            # and survive caller assign/rebinding. Public reshape is a
+            # replayable view and a direct Python reference is mutable.
+            self.saved = tuple(jt.ops.reshape(value, value.shape)
+                               if isinstance(value, jt.Var) else value
+                               for value in inputs)
             return super()._run_call(*inputs)
 
         def execute(self, x, weight=1.0, bias=0.0):
@@ -406,8 +481,17 @@ def _ln_function_cls(dims, eps, cpu_bf16_affine=False):
                 if isinstance(bias, jt.Var):
                     db = (g.sum(outer) if outer else g).cast(bias.dtype)
                 return dx, dw, db
-            # dL/dx = rstd*(g - mean(g) - xhat*mean(g*xhat)) over the normalized dims
-            xhat, rstd = self.xhat, self.rstd
+            # dL/dx = rstd*(g - mean(g) - xhat*mean(g*xhat)) over the normalized dims.
+            # When higher-order gradients can be requested (no_grad is False),
+            # recompute statistics from the differentiable saved input so second
+            # derivatives capture the dependence of xhat and rstd on x.
+            if jt.flags.no_grad:
+                xhat, rstd = self.xhat, self.rstd
+            else:
+                x_in = self.saved[0]
+                if self.narrow_dtype is not None:
+                    x_in = x_in.float32()
+                _, rstd, xhat = _ln_statistics(x_in, dims, eps)
             # Same reason as the forward: the saved `xhat`/`rstd` are float32
             # for a half input, so the seed joins them there rather than
             # dragging the whole closed form down to the input's width.
@@ -447,9 +531,19 @@ def group_norm(x,
     else:
         output_shape = (N, C)
     assert C % num_groups == 0
+    weight = 1.0 if weight is None else weight
+    bias = 0.0 if bias is None else bias
+    if _output_requires_grad(x, weight, bias):
+        training = _select_kernel('nn.group_norm.training', x, num_groups, weight, bias, eps)
+        if training is not None:
+            fast = training(x, num_groups, weight, bias, eps)
+            if fast is not None:
+                return fast
     backend = _backend_hooks.group_norm_cuda or _group_norm_cuda
-    fast = _restore_half_dtype(backend(x, num_groups, weight, bias, eps), x)
+    fast = backend(x, num_groups, weight, bias, eps)
     if fast is not None:
+        if _jittor_dtype_name(fast.dtype) != _jittor_dtype_name(x.dtype):
+            return _restore_half_dtype(fast, x)
         return fast
     xg = x.reshape((N, num_groups, C//num_groups, -1))
     xhat = _ln_normalize(xg, [2,3], eps).reshape(output_shape)  # stable custom backward
@@ -508,6 +602,19 @@ def layer_norm(
     eps: float = 1e-5,
     elementwise_affine: bool = True,
 ):
+    try:
+        if (
+            _ACL_FAST_LAYER_NORM is not None
+            and _layer_norm_cuda is _ORIG_LN_CUDA
+            and _layer_norm_no_grad_cuda is _ORIG_LN_NO_GRAD_CUDA
+            and elementwise_affine
+            and type(eps) in (float, int)
+        ):
+            fast = _ACL_FAST_LAYER_NORM(x, normalized_shape, weight, bias, float(eps))
+            if fast is not None:
+                return fast
+    except NameError:
+        pass
     normalized_shape = tuple(normalized_shape)
     rank = len(normalized_shape)
     if not rank or rank > x.ndim:
@@ -519,20 +626,16 @@ def layer_norm(
             raise ValueError("layer_norm {} must match normalized_shape".format(name))
     weight = 1.0 if weight is None else weight
     bias = 0.0 if bias is None else bias
+    input_dtype = _jittor_dtype_name(x.dtype)
     if (_amp_prefers_half()
-            and _jittor_dtype_name(x.dtype) in ("float16", "bfloat16")):
-        # Widen the whole body, not just the input: every float op built while
-        # the register is set is lowered again, so an fp32-spelled intermediate
-        # does not survive. ATen keeps layer_norm on its float32 autocast list
-        # -- the inputs are cast, the op runs in float32, and the result stays
-        # float32 for the next op to cast -- so a Torch autocast region must
-        # not narrow it back here. Narrowing added one rounding in the middle
-        # of a network: CPU bf16 autocast training ended 29.3% from its
-        # float32 loss, above the 25% gate, and keeping the float32 result
-        # brings it inside (KI-COMPAT-020). Native AMP is a different policy:
-        # it describes itself only through the register, whose inferred result
-        # dtype for a half input is half, so that path keeps the narrowing.
+            and (input_dtype in ("float16", "bfloat16")
+                 or (input_dtype == "float32" and torch_autocast_active_for(x)))):
+        # CPU autocast preserves storage dtype. Accelerator autocast keeps
+        # the widened result while native AMP restores its input dtype.
+        autocast = torch_autocast_active_for(x)
         with jt.flag_scope(amp_reg=jt.amp_flags.disabled):
+            if autocast and dispatch_context(x).backend == "cpu":
+                return layer_norm(x, normalized_shape, weight, bias, eps, elementwise_affine)
             wide = None
             if (_output_requires_grad(x, weight, bias) and len(normalized_shape) == 1
                     and isinstance(weight, jt.Var) and isinstance(bias, jt.Var)):
@@ -542,7 +645,7 @@ def layer_norm(
             if wide is None:
                 wide = layer_norm(x.float32(), normalized_shape, weight, bias,
                                   eps, elementwise_affine)
-        if _torch_autocast_active():
+        if autocast:
             return wide
         return wide.cast(_jittor_dtype_name(x.dtype))
     # The two relays are mutually exclusive by construction: the training one

@@ -8,23 +8,269 @@
 
 namespace jittor {
 
+EXTERN_LIB void register_cleanup_callback(void (*cb)());
 extern PyHeapTypeObject PyjtVarHolder;
+
+namespace {
+PyObject* canonical_tensor_type = nullptr;
+PyObject* canonical_param_type = nullptr;
+PyObject* canonical_buffer_type = nullptr;
+PyObject* canonical_disabled_tf_fn = nullptr;
+PyObject* canonical_cuda_api_dict = nullptr;
+PyObject* canonical_object_state_type = nullptr;
+PyObject* canonical_state_scalar_descr = nullptr;
+PyObject* canonical_state_owner_descr = nullptr;
+PyObject* canonical_state_cpu_descr = nullptr;
+bool canonical_cleanup_registered = false;
+
+PyObject* canonical_state_key_scalar() {
+    static PyObject* key = PyUnicode_InternFromString("scalar_marker");
+    return key;
+}
+
+PyObject* canonical_state_key_owner() {
+    static PyObject* key = PyUnicode_InternFromString("data_owner");
+    return key;
+}
+
+PyObject* canonical_state_key_cpu() {
+    static PyObject* key = PyUnicode_InternFromString("force_cpu");
+    return key;
+}
+
+void assign_canonical_ref(PyObject*& slot, PyObject* value) {
+    PyObject* next = (value && value != Py_None) ? value : nullptr;
+    Py_XINCREF(next);
+    PyObject* prev = slot;
+    slot = next;
+    Py_XDECREF(prev);
+}
+
+void cleanup_canonical_torch_frontend() {
+    if (!Py_IsInitialized()) return;
+    PyGILState_STATE gstate = PyGILState_Ensure();
+    assign_canonical_ref(canonical_tensor_type, nullptr);
+    assign_canonical_ref(canonical_param_type, nullptr);
+    assign_canonical_ref(canonical_buffer_type, nullptr);
+    assign_canonical_ref(canonical_disabled_tf_fn, nullptr);
+    assign_canonical_ref(canonical_cuda_api_dict, nullptr);
+    assign_canonical_ref(canonical_object_state_type, nullptr);
+    assign_canonical_ref(canonical_state_scalar_descr, nullptr);
+    assign_canonical_ref(canonical_state_owner_descr, nullptr);
+    assign_canonical_ref(canonical_state_cpu_descr, nullptr);
+    PyGILState_Release(gstate);
+}
+} // namespace
+
+PyObject* bind_canonical_torch_frontend(PyObject* tensor_type, PyObject* param_type,
+                                        PyObject* buffer_type, PyObject* disabled_tf_fn,
+                                        PyObject* cuda_api_dict, PyObject* object_state_type) {
+    USER_CHECK(!tensor_type || tensor_type == Py_None || PyType_Check(tensor_type))
+        << "tensor_type must be a type or None";
+    USER_CHECK(!param_type || param_type == Py_None || PyType_Check(param_type))
+        << "param_type must be a type or None";
+    USER_CHECK(!buffer_type || buffer_type == Py_None || PyType_Check(buffer_type))
+        << "buffer_type must be a type or None";
+    USER_CHECK(!cuda_api_dict || cuda_api_dict == Py_None || PyDict_CheckExact(cuda_api_dict))
+        << "cuda_api_dict must be an exact dict or None";
+    USER_CHECK(!object_state_type || object_state_type == Py_None || PyType_Check(object_state_type))
+        << "object_state_type must be a type or None";
+    PyObject* scalar_descr = nullptr;
+    PyObject* owner_descr = nullptr;
+    PyObject* cpu_descr = nullptr;
+    if (object_state_type && object_state_type != Py_None) {
+        auto* stp = reinterpret_cast<PyTypeObject*>(object_state_type);
+        PyObject* k_scalar = canonical_state_key_scalar();
+        PyObject* k_owner = canonical_state_key_owner();
+        PyObject* k_cpu = canonical_state_key_cpu();
+        if (k_scalar && k_owner && k_cpu) {
+            PyObject* d_scalar = _PyType_Lookup(stp, k_scalar);
+            PyObject* d_owner = _PyType_Lookup(stp, k_owner);
+            PyObject* d_cpu = _PyType_Lookup(stp, k_cpu);
+            if (d_scalar && Py_TYPE(d_scalar) == &PyMemberDescr_Type
+                    && d_owner && Py_TYPE(d_owner) == &PyMemberDescr_Type
+                    && d_cpu && Py_TYPE(d_cpu) == &PyMemberDescr_Type) {
+                scalar_descr = d_scalar;
+                owner_descr = d_owner;
+                cpu_descr = d_cpu;
+            }
+        }
+    }
+    PyObject* prev = PyTuple_New(9);
+    if (!prev) {
+        PyErr_Clear();
+        throw std::runtime_error("cannot allocate canonical torch frontend snapshot");
+    }
+    auto pack = [](PyObject* slot) -> PyObject* {
+        PyObject* item = slot ? slot : Py_None;
+        Py_INCREF(item);
+        return item;
+    };
+    PyTuple_SET_ITEM(prev, 0, pack(canonical_tensor_type));
+    PyTuple_SET_ITEM(prev, 1, pack(canonical_param_type));
+    PyTuple_SET_ITEM(prev, 2, pack(canonical_buffer_type));
+    PyTuple_SET_ITEM(prev, 3, pack(canonical_disabled_tf_fn));
+    PyTuple_SET_ITEM(prev, 4, pack(canonical_cuda_api_dict));
+    PyTuple_SET_ITEM(prev, 5, pack(canonical_object_state_type));
+    PyTuple_SET_ITEM(prev, 6, pack(canonical_state_scalar_descr));
+    PyTuple_SET_ITEM(prev, 7, pack(canonical_state_owner_descr));
+    PyTuple_SET_ITEM(prev, 8, pack(canonical_state_cpu_descr));
+    if (!canonical_cleanup_registered) {
+        register_cleanup_callback(cleanup_canonical_torch_frontend);
+        canonical_cleanup_registered = true;
+    }
+    assign_canonical_ref(canonical_tensor_type, tensor_type);
+    assign_canonical_ref(canonical_param_type, param_type);
+    assign_canonical_ref(canonical_buffer_type, buffer_type);
+    assign_canonical_ref(canonical_disabled_tf_fn, disabled_tf_fn);
+    assign_canonical_ref(canonical_cuda_api_dict, cuda_api_dict);
+    assign_canonical_ref(canonical_object_state_type, object_state_type);
+    assign_canonical_ref(canonical_state_scalar_descr, scalar_descr);
+    assign_canonical_ref(canonical_state_owner_descr, owner_descr);
+    assign_canonical_ref(canonical_state_cpu_descr, cpu_descr);
+    return prev;
+}
+
+void restore_canonical_torch_frontend(PyObject* snapshot) {
+    USER_CHECK(snapshot && PyTuple_CheckExact(snapshot) && PyTuple_GET_SIZE(snapshot) == 9)
+        << "canonical torch frontend snapshot must be a 9-tuple";
+    PyObject* tensor_type = PyTuple_GET_ITEM(snapshot, 0);
+    PyObject* param_type = PyTuple_GET_ITEM(snapshot, 1);
+    PyObject* buffer_type = PyTuple_GET_ITEM(snapshot, 2);
+    PyObject* disabled_tf_fn = PyTuple_GET_ITEM(snapshot, 3);
+    PyObject* cuda_api_dict = PyTuple_GET_ITEM(snapshot, 4);
+    PyObject* object_state_type = PyTuple_GET_ITEM(snapshot, 5);
+    PyObject* scalar_descr = PyTuple_GET_ITEM(snapshot, 6);
+    PyObject* owner_descr = PyTuple_GET_ITEM(snapshot, 7);
+    PyObject* cpu_descr = PyTuple_GET_ITEM(snapshot, 8);
+    USER_CHECK(tensor_type == Py_None || PyType_Check(tensor_type))
+        << "tensor_type must be a type or None";
+    USER_CHECK(param_type == Py_None || PyType_Check(param_type))
+        << "param_type must be a type or None";
+    USER_CHECK(buffer_type == Py_None || PyType_Check(buffer_type))
+        << "buffer_type must be a type or None";
+    USER_CHECK(cuda_api_dict == Py_None || PyDict_CheckExact(cuda_api_dict))
+        << "cuda_api_dict must be an exact dict or None";
+    USER_CHECK(object_state_type == Py_None || PyType_Check(object_state_type))
+        << "object_state_type must be a type or None";
+    USER_CHECK(scalar_descr == Py_None || Py_TYPE(scalar_descr) == &PyMemberDescr_Type)
+        << "scalar_descr must be a member descriptor or None";
+    USER_CHECK(owner_descr == Py_None || Py_TYPE(owner_descr) == &PyMemberDescr_Type)
+        << "owner_descr must be a member descriptor or None";
+    USER_CHECK(cpu_descr == Py_None || Py_TYPE(cpu_descr) == &PyMemberDescr_Type)
+        << "cpu_descr must be a member descriptor or None";
+    if (!canonical_cleanup_registered) {
+        register_cleanup_callback(cleanup_canonical_torch_frontend);
+        canonical_cleanup_registered = true;
+    }
+    assign_canonical_ref(canonical_tensor_type, tensor_type);
+    assign_canonical_ref(canonical_param_type, param_type);
+    assign_canonical_ref(canonical_buffer_type, buffer_type);
+    assign_canonical_ref(canonical_disabled_tf_fn, disabled_tf_fn);
+    assign_canonical_ref(canonical_cuda_api_dict, cuda_api_dict);
+    assign_canonical_ref(canonical_object_state_type, object_state_type);
+    assign_canonical_ref(canonical_state_scalar_descr, scalar_descr);
+    assign_canonical_ref(canonical_state_owner_descr, owner_descr);
+    assign_canonical_ref(canonical_state_cpu_descr, cpu_descr);
+}
+
+bool is_canonical_plain_torch_type(PyTypeObject* type, bool allow_param_and_buffer) {
+    if (!type) return false;
+    if (type == &PyjtVarHolder.ht_type) return true;
+    PyObject* tp_obj = reinterpret_cast<PyObject*>(type);
+    if (canonical_tensor_type && tp_obj == canonical_tensor_type) return true;
+    if (allow_param_and_buffer) {
+        if (canonical_param_type && tp_obj == canonical_param_type) return true;
+        if (canonical_buffer_type && tp_obj == canonical_buffer_type) return true;
+    }
+    return false;
+}
+
+bool is_canonical_disabled_torch_function(PyTypeObject* type) {
+    if (!type) return false;
+    static PyObject* k_tf = PyUnicode_InternFromString("__torch_function__");
+    static PyObject* k_attr = PyUnicode_InternFromString("_api_c_mod__disabled_torch_function_impl");
+    static PyObject* k_func = PyUnicode_InternFromString("__func__");
+    if (!k_tf || !k_attr || !k_func) return false;
+    PyObject* tf = _PyType_Lookup(type, k_tf);
+    if (!tf || tf == Py_None) return true;
+    if (!canonical_disabled_tf_fn || !canonical_cuda_api_dict
+            || !PyDict_CheckExact(canonical_cuda_api_dict))
+        return false;
+    if (PyDict_GetItem(canonical_cuda_api_dict, k_attr) != canonical_disabled_tf_fn)
+        return false;
+    if (tf == canonical_disabled_tf_fn) return true;
+    if (Py_TYPE(tf) == &PyStaticMethod_Type) {
+        PyObject* fn = PyObject_GetAttr(tf, k_func);
+        if (!fn) {
+            PyErr_Clear();
+            return false;
+        }
+        const bool match = (fn == canonical_disabled_tf_fn);
+        Py_DECREF(fn);
+        return match;
+    }
+    return false;
+}
+
+bool is_canonical_object_state_type(PyObject* raw_state) {
+    if (!raw_state || raw_state == Py_None || !canonical_object_state_type
+            || !canonical_state_scalar_descr || !canonical_state_owner_descr
+            || !canonical_state_cpu_descr)
+        return false;
+    PyTypeObject* tp = Py_TYPE(raw_state);
+    if (reinterpret_cast<PyObject*>(tp) != canonical_object_state_type
+            || tp->tp_getattro != PyObject_GenericGetAttr)
+        return false;
+    PyObject* k_scalar = canonical_state_key_scalar();
+    PyObject* k_owner = canonical_state_key_owner();
+    PyObject* k_cpu = canonical_state_key_cpu();
+    if (!k_scalar || !k_owner || !k_cpu) return false;
+    return _PyType_Lookup(tp, k_scalar) == canonical_state_scalar_descr
+        && _PyType_Lookup(tp, k_owner) == canonical_state_owner_descr
+        && _PyType_Lookup(tp, k_cpu) == canonical_state_cpu_descr;
+}
+
+namespace {
+unordered_map<PyObject*, bool> view_base_ownership_cache;
+PyObject* last_ownership_tp = nullptr;
+bool last_ownership_retain = false;
+void forget_view_base_ownership(PyObject* dead) {
+    if (last_ownership_tp == dead) last_ownership_tp = nullptr;
+    view_base_ownership_cache.erase(dead);
+}
+} // namespace
 
 void bind_python_tensor_owner(PyObject* object) {
     bool retain = false;
-    if (Py_TYPE(object) != &PyjtVarHolder.ht_type) {
-        static PyObject* ownership = PyUnicode_InternFromString("_frontend_view_base_ownership");
-        if (!ownership) throw std::runtime_error("cannot intern frontend view ownership");
-        PyObjHolder requested;
-        requested.obj = PyObject_GetAttr(reinterpret_cast<PyObject*>(Py_TYPE(object)), ownership);
-        if (!requested.obj) {
-            if (!PyErr_ExceptionMatches(PyExc_AttributeError))
-                throw std::runtime_error("cannot read frontend view ownership");
-            PyErr_Clear();
+    PyTypeObject* tp = Py_TYPE(object);
+    if (tp != &PyjtVarHolder.ht_type) {
+        PyObject* tp_obj = reinterpret_cast<PyObject*>(tp);
+        if (tp_obj == last_ownership_tp) {
+            retain = last_ownership_retain;
         } else {
-            if (!PyBool_Check(requested.obj))
-                throw std::runtime_error("frontend view ownership must be a bool");
-            retain = requested.obj == Py_True;
+            auto it = view_base_ownership_cache.find(tp_obj);
+            if (it != view_base_ownership_cache.end()) {
+                retain = it->second;
+            } else {
+                static PyObject* ownership = PyUnicode_InternFromString("_frontend_view_base_ownership");
+                if (!ownership) throw std::runtime_error("cannot intern frontend view ownership");
+                PyObjHolder requested;
+                requested.obj = PyObject_GetAttr(tp_obj, ownership);
+                if (!requested.obj) {
+                    if (!PyErr_ExceptionMatches(PyExc_AttributeError))
+                        throw std::runtime_error("cannot read frontend view ownership");
+                    PyErr_Clear();
+                } else {
+                    if (!PyBool_Check(requested.obj))
+                        throw std::runtime_error("frontend view ownership must be a bool");
+                    retain = requested.obj == Py_True;
+                }
+                on_type_collected(tp_obj, forget_view_base_ownership);
+                view_base_ownership_cache[tp_obj] = retain;
+            }
+            last_ownership_tp = tp_obj;
+            last_ownership_retain = retain;
         }
     }
     GET_RAW_PTR(VarHolder, object)->bind_python_owner(object, retain);
@@ -105,6 +351,15 @@ PyObject* current_tensor_frontend_type() {
     PyObject* value = selected_type();
     if (!value) {
         value = reinterpret_cast<PyObject*>(&PyjtVarHolder.ht_type);
+        Py_INCREF(value);
+    }
+    return value;
+}
+
+PyObject* fast_wrap_plain_frontend_type(PyObject* self) {
+    PyObject* value = selected_type();
+    if (!value) {
+        value = reinterpret_cast<PyObject*>(Py_TYPE(self));
         Py_INCREF(value);
     }
     return value;

@@ -62,7 +62,38 @@ def _unwrap_clone(var):
     return var
 
 
-def _packed_slice_source(contig):
+def _materialized_packed_base(src, dtype, bases):
+    """Recover the packed parent of a ready trailing slice without copying."""
+    # Ready views can outlive both their getitem node and its Python holder.
+    # Require the full dense row layout, a slice contained in one row, and
+    # an allocation exactly covering those rows before rebuilding the view.
+    rows, length, width = tuple(src.shape)
+    strides = tuple(src._storage_strides())
+    outer, pitch, inner = strides
+    offset = src._storage_offset()
+    if (inner != 1 or pitch <= width or outer != length * pitch
+            or offset < 0 or offset + width > pitch or not src._mem_ptr_now):
+        return None
+    capacity = src._physical_storage_numel()
+    if capacity != rows * outer:
+        return None
+
+    shape = (rows, length, pitch)
+    if bases is not None:
+        # Only share roots within this QKV call. Equal layouts on independent
+        # projections must never become aliases.
+        address = src._mem_ptr_now - offset * (src.nbytes // src.numel())
+        key = (src.placement_backend, src.device_id, dtype, shape, address,
+               src._saved_storage_version()[1])
+        if key in bases:
+            return bases[key]
+    base = src._strided_view_in_allocation(shape, strides, 0, strides, offset, capacity)
+    if bases is not None:
+        bases[key] = base
+    return base
+
+
+def _packed_slice_source(contig, bases):
     """Return ``(base, start, stop)`` for a pending contiguous of a trailing-dim slice."""
     from jittor._core.dtypes import dtype_name as _dtype_name
     from ._parallel_linear import lookup_packed_slice
@@ -80,6 +111,8 @@ def _packed_slice_source(contig):
             or src.ndim != 3 or tuple(src.shape) != tuple(contig.shape)):
         return None
     base = src._view_base_object()
+    if base is None and src.is_finished and _dtype_name(src.dtype) == contig_dtype:
+        base = _materialized_packed_base(src, contig_dtype, bases)
     if base is None and not src.is_finished and src._producer_name() in ("getitem", "slice"):
         s_inputs = src._inputs()
         if s_inputs:
@@ -113,7 +146,7 @@ def _shared_packed_4d_view(base, view_shape):
     return reshaped
 
 
-def _peel_slice_view_with_meta(tensor):
+def _peel_slice_view_with_meta(tensor, bases=None):
     """Return ``(peeled, base, total_width)`` if ``tensor`` peels a packed slice, else ``(tensor, None, 0)``."""
     if (not jt.flags.no_grad or (jt.flags.amp_reg & ~jt.amp_flags.keep_reduce)
             or not isinstance(tensor, jt.Var) or tensor.is_finished
@@ -153,11 +186,15 @@ def _peel_slice_view_with_meta(tensor):
         if (r.is_finished or r._producer_name() != "reshape"
                 or r.ndim != 5 or g.ndim != 4):
             return tensor, None, 0
-        # Only trust getitem offset when g is a strided view of r (e.g. kv[:, :, idx]).
+        # Only trust getitem offset when g is a strided view of r (e.g. kv[:, :, idx])
+        # whose head stride still equals dh (contiguous along heads and head_dim).
         if g._storage_is_contiguous() and int(r.shape[2]) > 1:
             return tensor, None, 0
         sub_off = int(g._storage_offset()) - int(r._storage_offset())
         if sub_off < 0 or sub_off % (h * dh) != 0:
+            return tensor, None, 0
+        g_strides = tuple(int(st) for st in g._storage_strides())
+        if len(g_strides) != 4 or g_strides[3] != 1 or (h > 1 and g_strides[2] != dh):
             return tensor, None, 0
         cur = r
     if cur.is_finished or cur._producer_name() != "reshape":
@@ -168,7 +205,7 @@ def _peel_slice_view_with_meta(tensor):
     contig = _unwrap_clone(r_inputs[0])
     if not contig._is_pending_contiguous() or contig.ndim != 3:
         return tensor, None, 0
-    info = _packed_slice_source(contig)
+    info = _packed_slice_source(contig, bases)
     if info is None:
         return tensor, None, 0
     base, start, stop = info
@@ -213,9 +250,12 @@ def _read_constant_scalar(var):
     if not isinstance(var, jt.Var):
         return None
     cur = var
+    cast_dtypes = []
     while not cur.is_finished and cur._producer_name() in ("broadcast_to", "reshape", "clone", "unary"):
-        if cur._producer_name() == "unary" and cur._producer_op() != "unary.cast":
-            return None
+        if cur._producer_name() == "unary":
+            if cur._producer_op() != "unary.cast":
+                return None
+            cast_dtypes.append(str(cur.dtype))
         inputs = cur._inputs()
         if not inputs:
             return None
@@ -227,8 +267,24 @@ def _read_constant_scalar(var):
         return None
     if step_capture.tracing():
         val = step_capture.guarded_scalar(cur)
-        return None if val is None else float(val)
-    return float(cur.item())
+        if val is None:
+            return None
+    else:
+        val = cur.item()
+    if cast_dtypes:
+        import numpy as np
+        arr = np.asarray(val)
+        for dt_name in reversed(cast_dtypes):
+            if dt_name == "bfloat16":
+                arr = arr.astype(np.float32)
+            elif dt_name == "bool":
+                arr = arr.astype(np.bool_)
+            elif hasattr(np, dt_name):
+                arr = arr.astype(getattr(np, dt_name))
+            else:
+                return None
+        val = arr.item()
+    return float(val)
 
 
 def peel_query_scalar_scale(query, scale):
@@ -322,9 +378,10 @@ def peel_attention_qkv_views(query, key, value, scale):
     from jittor._core.dtypes import dtype_name as _dtype_name
 
     query, scale = peel_query_scalar_scale(query, scale)
-    pq, qb, qt = _peel_slice_view_with_meta(query)
-    pk, kb, kt = _peel_slice_view_with_meta(key)
-    pv, vb, vt = _peel_slice_view_with_meta(value)
+    bases = {}
+    pq, qb, qt = _peel_slice_view_with_meta(query, bases)
+    pk, kb, kt = _peel_slice_view_with_meta(key, bases)
+    pv, vb, vt = _peel_slice_view_with_meta(value, bases)
     if _dtype_name(query.dtype) == "float32":
         return pq, pk, pv, scale
     if (len(query.shape) == 4 and len(key.shape) == 4 and len(value.shape) == 4):

@@ -32,6 +32,19 @@ REQUIRED_SOURCE_PATHS = (
     "backends/acl/kernels/kv_cache.py",
 )
 
+COMPAT_REQUIRED_SOURCE_PATHS = (
+    "MANIFEST.in",
+    "pyproject.toml",
+    "setup.py",
+    "__init__.py",
+    "shim/__init__.py",
+    "shim/deploy.py",
+    "shim/cpp_extension/include/ATen/cuda/detail/UnpackRaw.cuh",
+    "shim/resources/stubs/flash_attn/flash_attn_interface.py",
+    "shim/resources/torch/__init__.py",
+    "triton/deploy.py",
+)
+
 FORBIDDEN_DIRECTORY_NAMES = frozenset(
     (
         "__pycache__",
@@ -95,12 +108,30 @@ ALLOWED_GENERATED_SDIST_PATHS = (
     frozenset((CANONICAL_EGG_INFO_DIRECTORY,)) | CANONICAL_EGG_INFO_MEMBERS
 )
 
+COMPAT_CANONICAL_EGG_INFO_DIRECTORY = "jittor_compat.egg-info"
+COMPAT_CANONICAL_EGG_INFO_MEMBERS = frozenset(
+    (
+        "jittor_compat.egg-info/PKG-INFO",
+        "jittor_compat.egg-info/SOURCES.txt",
+        "jittor_compat.egg-info/dependency_links.txt",
+        "jittor_compat.egg-info/entry_points.txt",
+        "jittor_compat.egg-info/requires.txt",
+        "jittor_compat.egg-info/top_level.txt",
+    )
+)
+COMPAT_GENERATED_TOP_LEVEL_FILES = frozenset(("PKG-INFO", "setup.cfg"))
+COMPAT_ALLOWED_GENERATED_SDIST_PATHS = (
+    frozenset((COMPAT_CANONICAL_EGG_INFO_DIRECTORY,))
+    | COMPAT_CANONICAL_EGG_INFO_MEMBERS
+    | COMPAT_GENERATED_TOP_LEVEL_FILES
+)
+
 
 class SourceDistributionError(Exception):
     """Raised when a source archive cannot be audited."""
 
 
-def _expected_source_paths(repo_root):
+def _git_ls_files(repo_root, roots):
     command = (
         "git",
         "ls-files",
@@ -109,16 +140,7 @@ def _expected_source_paths(repo_root):
         "--others",
         "--exclude-standard",
         "--",
-        "docs",
-        "examples",
-        "tools",
-        "requirements/docs.in",
-        "requirements/docs.txt",
-        "requirements/examples.txt",
-        "python",
-        "backends",
-        "src",
-    )
+    ) + tuple(roots)
     try:
         result = subprocess.run(
             command,
@@ -132,11 +154,26 @@ def _expected_source_paths(repo_root):
     if result.returncode != 0:
         detail = result.stderr.decode("utf-8", "replace").strip()
         raise SourceDistributionError("cannot inventory source checkout: {}".format(detail))
+    return [item for item in result.stdout.decode("utf-8").split("\0") if item]
+
+
+def _expected_source_paths(repo_root):
+    roots = (
+        "docs",
+        "examples",
+        "tools",
+        "requirements/docs.in",
+        "requirements/docs.txt",
+        "requirements/examples.txt",
+        "python",
+        "backends",
+        "src",
+    )
+    items = _git_ls_files(repo_root, roots)
     paths = frozenset(
         item
-        for item in result.stdout.decode("utf-8").split("\0")
-        if item
-        and ((repo_root / item).exists() or (repo_root / item).is_symlink())
+        for item in items
+        if ((repo_root / item).exists() or (repo_root / item).is_symlink())
         and _generated_cache_reason(item) is None
         and not _is_egg_info_path(item)
         and not _left_out_on_purpose(item)
@@ -147,6 +184,31 @@ def _expected_source_paths(repo_root):
             "source checkout is missing required paths: {}".format(", ".join(missing_sentinels))
         )
     return paths
+
+
+def _expected_compat_source_paths(repo_root):
+    items = _git_ls_files(repo_root, ("compat",))
+    paths = set()
+    for item in items:
+        if not item.startswith("compat/"):
+            continue
+        if not ((repo_root / item).exists() or (repo_root / item).is_symlink()):
+            continue
+        relative = item[len("compat/") :]
+        if (
+            not relative
+            or _generated_cache_reason(relative) is not None
+            or _is_egg_info_path(relative)
+            or _compat_pollution_reason(relative) is not None
+        ):
+            continue
+        paths.add(relative)
+    missing_sentinels = sorted(set(COMPAT_REQUIRED_SOURCE_PATHS) - paths)
+    if missing_sentinels:
+        raise SourceDistributionError(
+            "compat checkout is missing required paths: {}".format(", ".join(missing_sentinels))
+        )
+    return frozenset(paths)
 
 
 #: Tracked paths the sdist leaves out by design, as [tool.jittor.sdist].exclude
@@ -221,7 +283,25 @@ def _pollution_reason(relative):
     return None
 
 
-def audit_sdist(path, expected_paths):
+def _compat_pollution_reason(relative):
+    if relative in COMPAT_ALLOWED_GENERATED_SDIST_PATHS:
+        return None
+    if _is_egg_info_path(relative):
+        return "unapproved generated .egg-info metadata"
+    parts = PurePosixPath(relative).parts
+    if parts and parts[0] == "tests":
+        return "forbidden compat test subtree"
+    if parts and parts[0] in FORBIDDEN_TOP_LEVEL_NAMES:
+        return "forbidden legacy top-level path"
+    generated_reason = _generated_cache_reason(relative)
+    if generated_reason is not None:
+        return generated_reason
+    if relative.endswith(FORBIDDEN_SOURCE_SUFFIXES):
+        return "forbidden notebook source/product suffix"
+    return None
+
+
+def audit_sdist(path, expected_paths, profile="core"):
     path = Path(path)
     if not path.is_file():
         raise SourceDistributionError("source distribution does not exist: {}".format(path))
@@ -230,6 +310,14 @@ def audit_sdist(path, expected_paths):
             members = archive.getmembers()
     except (OSError, tarfile.TarError) as error:
         raise SourceDistributionError("cannot read source distribution {}: {}".format(path, error))
+
+    pollution_checker = _compat_pollution_reason if profile == "compat" else _pollution_reason
+    egg_info_dir = (
+        COMPAT_CANONICAL_EGG_INFO_DIRECTORY if profile == "compat" else CANONICAL_EGG_INFO_DIRECTORY
+    )
+    egg_info_members = (
+        COMPAT_CANONICAL_EGG_INFO_MEMBERS if profile == "compat" else CANONICAL_EGG_INFO_MEMBERS
+    )
 
     issues = []
     names = [member.name for member in members]
@@ -258,7 +346,7 @@ def audit_sdist(path, expected_paths):
             continue
         relative_names.add(relative)
         member_by_relative[relative] = member
-        reason = _pollution_reason(relative)
+        reason = pollution_checker(relative)
         if reason:
             issues.append("polluting sdist member ({}): {}".format(reason, relative))
 
@@ -266,25 +354,32 @@ def audit_sdist(path, expected_paths):
     for relative in missing:
         issues.append("missing required source-distribution member: {}".format(relative))
 
-    governed_members = {
-        relative
-        for relative, member in member_by_relative.items()
-        if not member.isdir()
-        and (
-            relative.startswith("examples/")
-            or relative.startswith("docs/")
-            or relative.startswith("python/")
-            or relative.startswith("backends/")
-            or relative.startswith("tools/")
-            or relative
-            in (
-                "requirements/docs.in",
-                "requirements/docs.txt",
-                "requirements/examples.txt",
+    if profile == "compat":
+        governed_members = {
+            relative
+            for relative, member in member_by_relative.items()
+            if not member.isdir() and relative not in COMPAT_GENERATED_TOP_LEVEL_FILES
+        }
+    else:
+        governed_members = {
+            relative
+            for relative, member in member_by_relative.items()
+            if not member.isdir()
+            and (
+                relative.startswith("examples/")
+                or relative.startswith("docs/")
+                or relative.startswith("python/")
+                or relative.startswith("backends/")
+                or relative.startswith("tools/")
+                or relative
+                in (
+                    "requirements/docs.in",
+                    "requirements/docs.txt",
+                    "requirements/examples.txt",
+                )
             )
-        )
-    }
-    unexpected = sorted(governed_members - set(expected_paths) - CANONICAL_EGG_INFO_MEMBERS)
+        }
+    unexpected = sorted(governed_members - set(expected_paths) - egg_info_members)
     for relative in unexpected:
         issues.append("unexpected source-distribution member: {}".format(relative))
 
@@ -293,14 +388,12 @@ def audit_sdist(path, expected_paths):
         if member is not None and not member.isfile():
             issues.append("required source-distribution member is not a file: {}".format(relative))
 
-    egg_info_directory = member_by_relative.get(CANONICAL_EGG_INFO_DIRECTORY)
+    egg_info_directory = member_by_relative.get(egg_info_dir)
     if egg_info_directory is not None and not egg_info_directory.isdir():
         issues.append(
-            "canonical generated .egg-info path is not a directory: {}".format(
-                CANONICAL_EGG_INFO_DIRECTORY
-            )
+            "canonical generated .egg-info path is not a directory: {}".format(egg_info_dir)
         )
-    for relative in CANONICAL_EGG_INFO_MEMBERS:
+    for relative in egg_info_members:
         member = member_by_relative.get(relative)
         if member is not None and not member.isfile():
             issues.append("canonical generated .egg-info member is not a file: {}".format(relative))
@@ -311,11 +404,20 @@ def audit_sdist(path, expected_paths):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("sdist", type=Path)
+    parser.add_argument(
+        "--profile",
+        choices=("core", "compat"),
+        default="core",
+        help="distribution source profile (default: core)",
+    )
     args = parser.parse_args(argv)
     try:
         repo_root = Path(__file__).resolve().parents[2]
-        expected_paths = _expected_source_paths(repo_root)
-        issues, members = audit_sdist(args.sdist, expected_paths)
+        if args.profile == "compat":
+            expected_paths = _expected_compat_source_paths(repo_root)
+        else:
+            expected_paths = _expected_source_paths(repo_root)
+        issues, members = audit_sdist(args.sdist, expected_paths, profile=args.profile)
     except SourceDistributionError as error:
         print("ERROR: {}".format(error), file=sys.stderr)
         return 2

@@ -23,4 +23,9 @@ PyObject* cublas_matmul_matching_batch(PyObject* a, PyObject* b,
 PyObject* cublas_matmul_frontend(PyObject* a, PyObject* b,
                                 PyObject* tensor_type, PyObject* provider);
 
+// Keep C++ fast linear dispatch synchronized with per-thread Python
+// DisableTorchFunctionSubclass / _EnableTorchFunction nesting depth.
+// @pyjt(_set_torch_function_disabled_depth)
+void set_torch_function_disabled_depth(int depth);
+
 } // namespace jittor

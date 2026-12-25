@@ -14,14 +14,28 @@ import numpy as np
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 from jittor._core.function import Function
 from ._helpers import (
-    _cuda_eigh, _cuda_svd_reduced, _host_lapack, _is_cupy,
-    _batching_aware, _conj_T, _diag_embed, _diag_of, _eye_like, _linalg_errors_raise,
-    _cn_to_native, _is_native_complex, _matmul, _native_to_cn, _reconnect,
-    _transpose,
+    _cuda_eigh, _cuda_svd_reduced, _cusolver_ops, _dense, _host_lapack, _is_cupy,
+    _batching_aware, _conj_T, _diag_embed, _diag_of, _eye_like,
+    _linalg_errors_raise, _is_native_complex, _reconnect,
 )
 from .results import SVD
 from jittor._runtime.dispatch import select_kernel
-from .solving import _solve_triangular
+from .solving import _solve_triangular, _try_cuda_eager_f32
+
+_CUSOLVER_DISPATCH_COUNTS = {"cholesky_ex": 0, "svd": 0}
+_CUSOLVER_DTYPES = ("float32", "float64", "complex64", "complex128")
+
+
+def _is_cuda_var(jt, xt):
+    dev = getattr(xt, "device", None)
+    if dev is not None and getattr(dev, "type", None) is not None:
+        return dev.type == "cuda"
+    pb = int(getattr(xt, "placement_backend", -1))
+    if pb == 1:
+        return True
+    if pb == 0:
+        return False
+    return bool(getattr(jt.flags, "use_cuda", 0))
 
 
 def _frobenius(x):
@@ -141,57 +155,47 @@ class _SVD(Function):
 
     def execute(self, xt):
         import jittor as jt
+        eager = _try_cuda_eager_f32(jt, "_cuda_eager_svd_f32", xt, materialize=True)
+        if eager is not None:
+            self.u, self.s, self.v = eager
+            return self.u, self.s, self.v
         m, n = xt.shape[-2:]
         k = min(m, n)
         batch = list(xt.shape[:-2])
+        kernel = select_kernel('linalg.svd_reduced', xt)
+        result = kernel(xt) if kernel is not None else None
+        if result is not None:
+            self.u, self.s, self.v = result
+            return self.u, self.s, self.v
+        on_cuda = _is_cuda_var(jt, xt)
+        if on_cuda:
+            ops = _cusolver_ops()
+            svd_op = getattr(ops, "cusolver_svd", None) if ops is not None else None
+            if svd_op is not None and _jittor_dtype_name(xt.dtype) in _CUSOLVER_DTYPES:
+                self.u, self.s, self.v = svd_op(_dense(xt), False)
+                _CUSOLVER_DISPATCH_COUNTS["svd"] += 1
+                return self.u, self.s, self.v
+            if not _cholesky_ex_cupy_available():
+                target_dev = xt.device
+                with jt.flag_scope(use_cuda=0):
+                    xt_cpu = xt.cpu()
+                    u_cpu, s_cpu, v_cpu = jt.numpy_code(
+                        [batch + [m, k], batch + [k], batch + [k, n]],
+                        [xt_cpu.dtype, xt_cpu.dtype, xt_cpu.dtype],
+                        [xt_cpu],
+                        _svd_reduced_forward,
+                    )
+                self.u = u_cpu.to(target_dev)
+                self.s = s_cpu.to(target_dev)
+                self.v = v_cpu.to(target_dev)
+                return self.u, self.s, self.v
         self.u, self.s, self.v = jt.numpy_code(
             [batch + [m, k], batch + [k], batch + [k, n]],
             [xt.dtype, xt.dtype, xt.dtype], [xt], _svd_reduced_forward)
         return self.u, self.s, self.v
 
     def grad(self, gu, gs, gvh):
-        import jittor as jt
-        x = self.x
-        complex_input = _is_native_complex(x)
-        m, n = x.shape[-2:]
-        k = min(m, n)
-        u_live, s_live, vh_live = _svd_reduced(x)
-        u = _reconnect(self.u, u_live)
-        s = _reconnect(self.s, s_live)
-        vh = _reconnect(self.v, vh_live)
-        s = s.real if complex_input else s
-        v = _conj_T(vh)
-        tol = _resolution(x, u, s, vh)
-        f = _spectral_gaps(_differences(s) * (s.unsqueeze(-2) + s.unsqueeze(-1)), s, tol)
-        s_inv = _guarded_reciprocal(s, (s.detach() > tol).cast(s.dtype))
-        s_i = s.unsqueeze(-1)
-        s_j = s.unsqueeze(-2)
-        t = None
-        def add(term):
-            return term if t is None else t + term
-        if gu is not None:
-            utgu = jt.matmul(_conj_T(u), gu)
-            t = add((f * (utgu - _conj_T(utgu))) * s_j)
-            if complex_input:
-                t = t + _diag_embed(_diag_of(utgu).imag * s_inv / 2, k) * 1j
-        if gs is not None:
-            t = add(_diag_embed(gs.real if complex_input else gs, k)
-                    * ((1 + 0j) if complex_input else 1))
-        if gvh is not None:
-            vtgv = jt.matmul(_conj_T(v), _conj_T(gvh))
-            t = add(s_i * (f * (vtgv - _conj_T(vtgv))))
-            if complex_input:
-                t = t - _diag_embed(_diag_of(vtgv).imag * s_inv / 2, k) * 1j
-        if t is None:
-            return jt.zeros_like(x)
-        dA = jt.matmul(jt.matmul(u, t), vh)
-        if gu is not None and m > k:
-            projected = gu - jt.matmul(u, jt.matmul(_conj_T(u), gu))
-            dA = dA + jt.matmul(projected * s_inv.unsqueeze(-2), vh)
-        if gvh is not None and n > k:
-            projected = gvh - jt.matmul(jt.matmul(gvh, v), vh)
-            dA = dA + jt.matmul(u * s_inv.unsqueeze(-2), projected)
-        return dA
+        return _svd_reduced_backward(self.x, self.u, self.s, self.v, gu, gs, gvh)
 
 
 def _svd_reduced(x):
@@ -204,42 +208,112 @@ def _svd_reduced(x):
     live recursive call (see `inv`/`_Inv` in solving.py). Returns the raw
     ``(u, s, v)`` tuple.
     '''
+    import jittor as jt
+    eager = _try_cuda_eager_f32(jt, "_cuda_eager_svd_f32", x)
+    if eager is not None:
+        return eager
     u, s, v = _SVD(x)(x)
     return u, s, v
+
+
+def _svd_reduced_backward(x, u_saved, s_saved, vh_saved, gu, gs, gvh):
+    import jittor as jt
+    complex_input = _is_native_complex(x)
+    m, n = x.shape[-2:]
+    k = min(m, n)
+    u_live, s_live, vh_live = _svd_reduced(x)
+    u = _reconnect(u_saved, u_live)
+    s = _reconnect(s_saved, s_live)
+    vh = _reconnect(vh_saved, vh_live)
+    s = s.real if complex_input else s
+    v = _conj_T(vh)
+    tol = _resolution(x, u, s, vh)
+    f = _spectral_gaps(_differences(s) * (s.unsqueeze(-2) + s.unsqueeze(-1)), s, tol)
+    s_inv = _guarded_reciprocal(s, (s.detach() > tol).cast(s.dtype))
+    s_i = s.unsqueeze(-1)
+    s_j = s.unsqueeze(-2)
+    t = None
+    def add(term):
+        return term if t is None else t + term
+    if gu is not None:
+        utgu = jt.matmul(_conj_T(u), gu)
+        t = add((f * (utgu - _conj_T(utgu))) * s_j)
+        if complex_input:
+            t = t + _diag_embed(_diag_of(utgu).imag * s_inv / 2, k) * 1j
+    if gs is not None:
+        t = add(_diag_embed(gs.real if complex_input else gs, k)
+                * ((1 + 0j) if complex_input else 1))
+    if gvh is not None:
+        vtgv = jt.matmul(_conj_T(v), _conj_T(gvh))
+        t = add(s_i * (f * (vtgv - _conj_T(vtgv))))
+        if complex_input:
+            t = t - _diag_embed(_diag_of(vtgv).imag * s_inv / 2, k) * 1j
+    if t is None:
+        return jt.zeros_like(x)
+    dA = jt.matmul(jt.matmul(u, t), vh)
+    if gu is not None and m > k:
+        projected = gu - jt.matmul(u, jt.matmul(_conj_T(u), gu))
+        dA = dA + jt.matmul(projected * s_inv.unsqueeze(-2), vh)
+    if gvh is not None and n > k:
+        projected = gvh - jt.matmul(jt.matmul(gvh, v), vh)
+        dA = dA + jt.matmul(u * s_inv.unsqueeze(-2), projected)
+    return dA
+
+
+class _SVDFull(Function):
+    def __init__(self, x):
+        self.x = x
+
+    def execute(self, xt):
+        import jittor as jt
+        on_cuda = _is_cuda_var(jt, xt)
+        if on_cuda:
+            ops = _cusolver_ops()
+            svd_op = getattr(ops, "cusolver_svd", None) if ops is not None else None
+            if svd_op is not None and _jittor_dtype_name(xt.dtype) in _CUSOLVER_DTYPES:
+                self.u, self.s, self.v = svd_op(_dense(xt), True)
+                _CUSOLVER_DISPATCH_COUNTS["svd"] += 1
+                return self.u, self.s, self.v
+
+        @_host_lapack
+        def forward_code(np, data):
+            a = data["inputs"][0]
+            u, s, v = data["outputs"]
+            tu, ts, tv = np.linalg.svd(a, full_matrices=1)
+            np.copyto(u, tu)
+            np.copyto(s, ts)
+            np.copyto(v, tv)
+
+        m, n = xt.shape[-2:]
+        k = min(m, n)
+        su = list(xt.shape[:-2]) + [m, m]
+        sv = list(xt.shape[:-2]) + [n, n]
+        ss = list(xt.shape[:-2]) + [k]
+        self.u, self.s, self.v = jt.numpy_code(
+            [su, ss, sv],
+            [xt.dtype, xt.dtype, xt.dtype],
+            [xt],
+            forward_code,
+        )
+        return self.u, self.s, self.v
+
+    def grad(self, gu, gs, gvh):
+        m, n = self.x.shape[-2:]
+        k = min(m, n)
+        u_red = self.u[..., :, :k]
+        vh_red = self.v[..., :k, :]
+        gu_red = None if gu is None else gu[..., :, :k]
+        gvh_red = None if gvh is None else gvh[..., :k, :]
+        return _svd_reduced_backward(self.x, u_red, self.s, vh_red, gu_red, gs, gvh_red)
 
 
 def _svd_full(x):
     r'''
     Full SVD: A = U @ diag(S) @ Vh with U:(...,M,M), S:(...,K), Vh:(...,N,N),
-    K=min(M,N). This is torch's ``full_matrices=True`` form for non-square A
-    (for square A the reduced form already has these shapes, so the caller uses
-    the differentiable reduced path instead). The extra (range-complement)
-    columns of U / rows of Vh have no well-defined gradient, so this path is a
-    numpy forward only (no backward) — matching the project's torch_shim, which
-    likewise falls back to numpy for full non-square SVD. Use ``full_matrices=
-    False`` (or :func:`svdvals`) when you need gradients.
+    K=min(M,N). Supports differentiation through S and the leading K singular
+    vectors via the reduced backward rule.
     '''
-    import jittor as jt
-    @_host_lapack
-    def forward_code(np, data):
-        a = data["inputs"][0]
-        u, s, v = data["outputs"]
-        tu, ts, tv = np.linalg.svd(a, full_matrices=1)
-        np.copyto(u, tu)
-        np.copyto(s, ts)
-        np.copyto(v, tv)
-
-    m, n = x.shape[-2:]
-    k = min(m, n)
-    su = list(x.shape[:-2]) + [m, m]
-    sv = list(x.shape[:-2]) + [n, n]
-    ss = list(x.shape[:-2]) + [k]
-    u, s, v = jt.numpy_code(
-        [su, ss, sv],
-        [x.dtype, x.dtype, x.dtype],
-        [x],
-        forward_code,
-    )
+    u, s, v = _SVDFull(x)(x)
     return u, s, v
 
 
@@ -300,10 +374,11 @@ def svd(x, full_matrices=False, *, compute_uv=True, driver=None):
             "jittor.linalg.svd", "driver", driver,
             "the decomposition always goes through numpy/cupy's default driver")
     if _is_native_complex(x):
-        # Reduced form only, as before (a complex full_matrices completion is
-        # not implemented). S is real but carried as the input's complex
-        # dtype for a uniform native-complex return.
-        u, s, v = _svd_reduced(x)
+        m, n = x.shape[-2:]
+        if (not full_matrices) or m == n:
+            u, s, v = _svd_reduced(x)
+        else:
+            u, s, v = _svd_full(x)
         return SVD(u, s, v)
     if isinstance(x, ComplexNumber):
         # complex_svd is the reduced form; full_matrices for complex is not
@@ -343,20 +418,93 @@ def svdvals(x, *, driver=None):
     return _svd_reduced(x)[1]
 
 
+@_host_lapack
+def _eig_forward(np, data):
+    a = data["inputs"][0]
+    w, v = data["outputs"]
+    tw, tv = np.linalg.eig(a)
+    np.copyto(w, tw)
+    np.copyto(v, tv)
+
+
+class _Eig(Function):
+    def __init__(self, x):
+        self.x = x
+
+    def execute(self, xt):
+        import jittor as jt
+        sw = xt.shape[:-2] + xt.shape[-1:]
+        self.w, self.v = jt.numpy_code(
+            [sw, xt.shape], [xt.dtype, xt.dtype], [xt], _eig_forward)
+        return self.w, self.v
+
+    def grad(self, gw, gv):
+        import jittor as jt
+        x = self.x
+        k = x.shape[-1]
+        w_live, v_live = eig(x)
+        w = _reconnect(self.w, w_live)
+        v = _reconnect(self.v, v_live)
+        vH = _conj_T(v)
+        m_grad = None
+        if gw is not None:
+            m_grad = _diag_embed(gw, k)
+        if gv is not None:
+            gv_nonzero = bool(jt.any(jt.abs(gv.detach()) > 0).item()) if gv.numel() > 0 else False
+            if gv_nonzero:
+                g = jt.matmul(vH, gv)
+                diag_g = _diag_of(g)
+                # Complex eigenvectors are defined up to a per-column phase e^{i phi};
+                # first-order phase invariance requires Im(diag(V^H @ gV)) == 0
+                # elementwise against pure absolute tolerance (matching PyTorch).
+                dt_name = _jittor_dtype_name(x.dtype)
+                atol = 1e-6 if dt_name == "complex128" else 1e-4
+                imag_err = jt.abs(diag_g.imag.detach())
+                if bool(jt.any(imag_err > atol).item()):
+                    raise RuntimeError(
+                        "linalg.eig backward: eigenvectors are defined up to a complex phase; "
+                        "the loss depends on eigenvector phase and its gradient is ill-defined"
+                    )
+                vHv = jt.matmul(vH, v)
+                diag_g_real = diag_g.real.cast(x.dtype)
+                g_adj = g - vHv * diag_g_real.unsqueeze(-2)
+                wc = w.conj()
+                diff = wc.unsqueeze(-2) - wc.unsqueeze(-1)
+                from .._core.var import device_scope_like
+                with device_scope_like(x):
+                    eye_mask = jt.init.eye(k).bool()
+                off_diag = jt.logical_not(eye_mask)
+                if len(diff.shape) > 2:
+                    off_diag = off_diag.reshape((1,) * (len(diff.shape) - 2) + (k, k)).broadcast(diff.shape)
+                if k > 1 and bool(jt.any(jt.logical_and(off_diag, jt.abs(diff.detach()) == 0)).item()):
+                    raise RuntimeError(
+                        "linalg.eig backward: gradient with respect to eigenvectors is "
+                        "ill-defined for degenerate (repeated) eigenvalues"
+                    )
+                denom = jt.ternary(off_diag, diff, jt.ones_like(diff))
+                k_term = jt.ternary(off_diag, g_adj / denom, jt.zeros_like(g_adj))
+                m_grad = k_term if m_grad is None else m_grad + k_term
+        if m_grad is None:
+            return jt.zeros_like(x)
+        rhs = jt.matmul(m_grad, vH)
+        return jt.linalg.solve(vH, rhs)
+
+
 def eig(x):
     r"""
     calculate the eigenvalues and eigenvectors of x.
     :param x (...,M,M):
-    :return (ComplexNumber):w, v.
+    :return: w, v (native complex when x is native complex, else ComplexNumber).
     w (...,M) : the eigenvalues.
     v (...,M,M) : normalized eigenvectors.
     """
     from ..nn import ComplexNumber
     from .complex import complex_eig
     if _is_native_complex(x):
-        # native complex64 -> bridge to the ComplexNumber path, return native.
-        w, v = complex_eig(_native_to_cn(x))
-        return _cn_to_native(w), _cn_to_native(v)
+        if x.shape[-2] != x.shape[-1]:
+            raise ValueError("only square matrix is supported for eig")
+        w, v = _Eig(x)(x)
+        return w, v
     if isinstance(x, ComplexNumber):
         return complex_eig(x)
     return complex_eig(ComplexNumber(x))
@@ -500,6 +648,182 @@ def eigvalsh(x, UPLO='L'):
     return w
 
 
+def _single_cholesky_with_info(np, mat, upper):
+    m = mat.shape[0]
+    if m == 0:
+        return np.empty_like(mat), 0
+    work = np.swapaxes(mat, -1, -2).conj() if upper else mat
+    try:
+        from scipy.linalg import lapack as _scipy_lapack
+        potrf = _scipy_lapack.get_lapack_funcs("potrf", (work,))
+        fac, info = potrf(work, lower=1, overwrite_a=False, clean=True)
+        if upper:
+            fac = np.swapaxes(fac, -1, -2).conj()
+        return fac.astype(mat.dtype, copy=False), int(info)
+    except Exception:
+        pass
+    try:
+        fac = np.linalg.cholesky(work)
+        if upper:
+            fac = np.swapaxes(fac, -1, -2).conj()
+        return fac.astype(mat.dtype, copy=False), 0
+    except np.linalg.LinAlgError:
+        pass
+    L = np.zeros_like(work)
+    for j in range(m):
+        if j > 0:
+            s = work[j, j] - np.dot(L[j, :j], np.conj(L[j, :j]))
+        else:
+            s = work[j, j]
+        diag = float(np.real(s))
+        if not np.isfinite(diag) or diag <= 0.0:
+            if upper:
+                L = np.swapaxes(L, -1, -2).conj()
+            return L, j + 1
+        L[j, j] = np.sqrt(diag)
+        if j + 1 < m:
+            if j > 0:
+                rem = work[j + 1 :, j] - L[j + 1 :, :j] @ np.conj(L[j, :j])
+            else:
+                rem = work[j + 1 :, j]
+            L[j + 1 :, j] = rem / L[j, j]
+    if upper:
+        L = np.swapaxes(L, -1, -2).conj()
+    return L, 0
+
+
+def _make_cholesky_ex_forward(upper):
+    @_host_lapack
+    def _cholesky_ex_forward(np, data):
+        import numpy as host_np
+        a = data["inputs"][0]
+        L_out = data["outputs"][0]
+        info_out = data["outputs"][1]
+        m = a.shape[-1]
+        if m == 0 or a.size == 0:
+            info_out.fill(0)
+            return
+        flat_a = a.reshape((-1, m, m))
+        batch_n = flat_a.shape[0]
+        if batch_n == 0:
+            info_out.fill(0)
+            return
+        work = np.swapaxes(flat_a, -1, -2).conj() if upper else flat_a
+        try:
+            with _linalg_errors_raise(np):
+                fac = np.linalg.cholesky(work)
+            if upper:
+                fac = np.swapaxes(fac, -1, -2).conj()
+            np.copyto(L_out, fac.reshape(a.shape))
+            info_out.fill(0)
+            return
+        except Exception:
+            pass
+        host_a = np.asnumpy(flat_a) if _is_cupy(np) else flat_a
+        flat_L = host_np.empty_like(host_a)
+        flat_info = host_np.empty((batch_n,), dtype=host_np.int32)
+        for i in range(batch_n):
+            flat_L[i], flat_info[i] = _single_cholesky_with_info(host_np, host_a[i], upper)
+        np.copyto(L_out, np.asarray(flat_L.reshape(a.shape)))
+        np.copyto(info_out, np.asarray(flat_info))
+    return _cholesky_ex_forward
+
+
+def _cholesky_ex_cupy_available():
+    try:
+        import cupy  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+class _CholeskyEx(Function):
+    def __init__(self, x, upper=False):
+        self.x = x
+        self.upper = bool(upper)
+
+    def execute(self, xt):
+        import jittor as jt
+        batch_shape = tuple(int(d) for d in xt.shape[:-2])
+        batch_n = 1
+        for d in batch_shape:
+            batch_n *= d
+        m = int(xt.shape[-1])
+        if m == 0 or batch_n == 0:
+            from jittor._core.var import device_scope_like
+            with device_scope_like(xt, prefer_reference=True):
+                L = jt.zeros(xt.shape, dtype=xt.dtype)
+                info = jt.zeros(batch_shape, dtype="int32").stop_grad()
+            self.L = L
+            return L, info
+        on_cuda = _is_cuda_var(jt, xt)
+        if on_cuda:
+            ops = _cusolver_ops()
+            cholesky_ex_op = getattr(ops, "cusolver_cholesky_ex", None) if ops is not None else None
+            if cholesky_ex_op is not None and _jittor_dtype_name(xt.dtype) in _CUSOLVER_DTYPES:
+                L, info_1d = cholesky_ex_op(_dense(xt), self.upper)
+                _CUSOLVER_DISPATCH_COUNTS["cholesky_ex"] += 1
+                info = info_1d.reshape(batch_shape).stop_grad()
+                self.L = L
+                return L, info
+            if not _cholesky_ex_cupy_available():
+                target_dev = xt.device
+                with jt.flag_scope(use_cuda=0):
+                    xt_cpu = xt.cpu()
+                    L_cpu, info_1d_cpu = jt.numpy_code(
+                        [xt_cpu.shape, (batch_n,)],
+                        [xt_cpu.dtype, "int32"],
+                        [xt_cpu],
+                        _make_cholesky_ex_forward(self.upper),
+                    )
+                L = L_cpu.to(target_dev)
+                info = info_1d_cpu.reshape(batch_shape).to(target_dev).stop_grad()
+                self.L = L
+                return L, info
+        L, info_1d = jt.numpy_code(
+            [xt.shape, (batch_n,)],
+            [xt.dtype, "int32"],
+            [xt],
+            _make_cholesky_ex_forward(self.upper),
+        )
+        info = info_1d.reshape(batch_shape).stop_grad()
+        self.L = L
+        return L, info
+
+    def grad(self, gL, gInfo=None):
+        import jittor as jt
+        if gL is None:
+            return jt.zeros_like(self.x)
+        L_live, _ = cholesky_ex(self.x, upper=self.upper, check_errors=False)
+        L = _reconnect(self.L, L_live)
+        if self.upper:
+            L = _conj_T(L)
+            gL = _conj_T(gL)
+        LH = _conj_T(L)
+        eye = _eye_like(L.real if _is_native_complex(L) else L, L.shape[-1])
+        phi = jt.tril(jt.matmul(LH, gL)) * (1 - 0.5 * eye)
+        left = _solve_triangular(LH, phi, True)
+        gA = _conj_T(_solve_triangular(LH, _conj_T(left), True))
+        return (gA + _conj_T(gA)) * 0.5
+
+
+@_batching_aware("single")
+def cholesky_ex(x, upper=False, check_errors=False):
+    import jittor as jt
+    if x.ndim < 2 or int(x.shape[-2]) != int(x.shape[-1]):
+        raise RuntimeError(
+            f"linalg.cholesky_ex: Expected a square matrix or batch of square matrices, got shape {tuple(x.shape)}"
+        )
+    L, info = _CholeskyEx(x, upper=upper)(x)
+    if check_errors and int(info.numel()) > 0:
+        max_info = int(jt.max(info).item())
+        if max_info > 0:
+            raise RuntimeError(
+                f"linalg.cholesky_ex: The factorization could not be completed because the input is not positive-definite (the leading minor of order {max_info} is not positive-definite)."
+            )
+    return L, info
+
+
 @_batching_aware("single")
 def cholesky(x):
     r"""
@@ -509,6 +833,10 @@ def cholesky(x):
     :param x (...,M,M):
     :return: L (...,M,M).
     """
+    import jittor as jt
+    eager = _try_cuda_eager_f32(jt, "_cuda_eager_cholesky_f32", x)
+    if eager is not None:
+        return eager
     return _Cholesky(x)(x)
 
 
@@ -534,6 +862,10 @@ class _Cholesky(Function):
 
     def execute(self, xt):
         import jittor as jt
+        eager = _try_cuda_eager_f32(jt, "_cuda_eager_cholesky_f32", xt, materialize=True)
+        if eager is not None:
+            self.L = eager
+            return self.L
         self.L = jt.numpy_code([xt.shape], [xt.dtype], [xt], _cholesky_forward)[0]
         return self.L
 
@@ -572,6 +904,14 @@ def qr(x, mode="reduced"):
     # execute(); convert back to a tuple to preserve qr()'s established
     # (q, r) return contract (e.g. `isinstance(..., tuple)` checks and
     # code doing `q, r = qr(x)` both keep working identically).
+    import jittor as jt
+    mid = 0 if mode == "reduced" else (1 if mode == "complete" else 2)
+    eager = _try_cuda_eager_f32(jt, "_cuda_eager_qr_f32", x, mid)
+    if eager is not None:
+        q, r = eager
+        if q is None:
+            q = r.reshape((-1,))[:0]
+        return q, r
     q, r = _QR(x, mode)(x)
     return q, r
 
@@ -654,6 +994,13 @@ class _QR(Function):
 
     def execute(self, xt):
         import jittor as jt
+        mid = 0 if self.mode == "reduced" else (1 if self.mode == "complete" else 2)
+        eager = _try_cuda_eager_f32(jt, "_cuda_eager_qr_f32", xt, mid, materialize=True)
+        if eager is not None:
+            q, r = eager
+            self.r = r
+            self.q = r.reshape((-1,))[:0] if q is None else q
+            return self.q, self.r
         m, n = xt.shape[-2:]
         batch = list(xt.shape[:-2])
         k = min(m, n)

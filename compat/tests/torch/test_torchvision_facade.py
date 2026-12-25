@@ -17,6 +17,22 @@ _DEVICES = [("cpu", 0)] + (
 
 class TestTorchvisionFacade(unittest.TestCase):
 
+    def test_functional_crop_pil_and_tensor(self):
+        from PIL import Image
+        from torchvision.transforms.functional import crop
+
+        image = Image.frombytes("RGB", (6, 4), bytes(range(72)))
+        for top, left, height, width in [(1, 2, 2, 3), (-1, -2, 4, 5), (2, 4, 4, 5)]:
+            with self.subTest(top=top, left=left):
+                result = crop(image, top, left, height, width)
+                expected = image.crop((left, top, left + width, top + height))
+                self.assertEqual(result.size, (width, height))
+                self.assertEqual(result.mode, image.mode)
+                self.assertEqual(result.tobytes(), expected.tobytes())
+
+        tensor = torch.arange(24).reshape(1, 4, 6)
+        self.assertEqual(crop(tensor, 1, 2, 2, 3).tolist(), [[[8, 9, 10], [14, 15, 16]]])
+
     def test_color_crop_and_multidimensional_pad(self):
         for name, use_cuda in _DEVICES:
             with self.subTest(device=name), jt.flag_scope(use_cuda=use_cuda):

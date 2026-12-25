@@ -27,6 +27,7 @@
 #include "core/graph.h"
 #include "runtime/device.h"
 #include "runtime/backend.h"
+#include "runtime/graph_pool.h"
 #include "mem/allocator/sfrl_allocator.h"
 #include "mem/allocator/stat_allocator.h"
 #include "mem/allocator/temp_allocator.h"
@@ -159,25 +160,27 @@ void display_memory_info(const char* fileline, bool dump_var, bool red_color) {
             stat_allocator_total_free_call >> ")\n";
     }
     int64 all_total = 0, gpu_total = 0, cpu_total = 0;
-    for (auto& a : SFRLAllocator::sfrl_allocators) {
+    {
+    std::lock_guard<std::mutex> list_lk(SFRLAllocator::sfrl_allocators_mu);
+    for (auto* a : SFRLAllocator::sfrl_allocators) {
         std::unique_lock<std::recursive_mutex> lock(a->mutex);
-        auto total = a->used_memory + a->unused_memory;
-        all_total += total;
-        a->is_cuda() ? gpu_total += total : cpu_total += total;
-        double used_pct = total > 0 ? a->used_memory * 100.0 / total : 0.0;
-        double unused_pct = total > 0 ? a->unused_memory * 100.0 / total : 0.0;
-        log << "name:" << a->name() << "is_device:" << a->is_cuda()
-            << "used:" << FloatOutput{(double)a->used_memory, " KMG", 1024, "B"}
-                >> "(" >> std::setprecision(p) >> used_pct >> "%)"
-            << "unused:" << FloatOutput{(double)a->unused_memory, " KMG", 1024, "B"}
-                >> "(" >> std::setprecision(p) >> unused_pct >> "%)";
-                
-            if (a->large_blocks.blocks.size()) {
-                size_t largest_block = 0;
-                auto block = a->large_blocks.blocks.rbegin()->second;
-                largest_block = std::get<0>(a->large_blocks.blocks.rbegin()->first);
-                // unused largest block
-                log << "ULB:" << FloatOutput{(double)largest_block, " KMG", 1024, "B"};
+            auto total = a->used_memory + a->unused_memory;
+            all_total += total;
+            a->is_cuda() ? gpu_total += total : cpu_total += total;
+            double used_pct = total > 0 ? a->used_memory * 100.0 / total : 0.0;
+            double unused_pct = total > 0 ? a->unused_memory * 100.0 / total : 0.0;
+            log << "name:" << a->name() << "is_device:" << a->is_cuda()
+                << "used:" << FloatOutput{(double)a->used_memory, " KMG", 1024, "B"}
+                    >> "(" >> std::setprecision(p) >> used_pct >> "%)"
+                << "unused:" << FloatOutput{(double)a->unused_memory, " KMG", 1024, "B"}
+                    >> "(" >> std::setprecision(p) >> unused_pct >> "%)";
+
+                if (a->large_blocks.blocks.size()) {
+                    size_t largest_block = 0;
+                    auto block = a->large_blocks.blocks.rbegin()->second;
+                    largest_block = std::get<0>(a->large_blocks.blocks.rbegin()->first);
+                    // unused largest block
+                    log << "ULB:" << FloatOutput{(double)largest_block, " KMG", 1024, "B"};
                 log << "ULBO:" << FloatOutput{(double)block->origin_size, " KMG", 1024, "B"};
                 int dump_block_info = 0;
                 if (a->is_cuda() && dump_block_info) {
@@ -197,6 +200,7 @@ void display_memory_info(const char* fileline, bool dump_var, bool red_color) {
             };
 
             log << "total:" << FloatOutput{(double)total, " KMG", 1024, "B"} >> "\n";
+    }
     }
     if (use_temp_allocator && runtime_executor().temp_allocator) {
         for (auto& a : TempAllocator::temp_allocators) {
@@ -304,7 +308,7 @@ void meminfo_callback() {
     display_memory_info();
 }
 
-MemInfo::MemInfo() {
+MemInfo::MemInfo(bool query_device) {
 
 #if defined(__linux__)
     struct sysinfo info = {0};
@@ -323,7 +327,7 @@ MemInfo::MemInfo() {
     total_cuda_ram = 0;
 #ifdef HAS_ACCELERATOR
     size_t gpu_free = 0, _gpu_total = 0;
-    if (get_device_count() > 0)
+    if (query_device && get_device_count() > 0)
         backend_ops(accelerator_backend_id()).memory_info(
             current_device(), gpu_free, _gpu_total);
     total_cuda_ram = _gpu_total;
@@ -331,20 +335,27 @@ MemInfo::MemInfo() {
     // sigquit_callback.push_back(&meminfo_callback);
     
     int64 all_total = 0, gpu_total = 0, cpu_total = 0;
-    for (auto& a : SFRLAllocator::sfrl_allocators) {
-        auto total = a->used_memory + a->unused_memory;
-        a->is_cuda() ? gpu_total += total : cpu_total += total;
+    {
+        std::lock_guard<std::mutex> list_lk(SFRLAllocator::sfrl_allocators_mu);
+        for (auto* a : SFRLAllocator::sfrl_allocators) {
+            std::unique_lock<std::recursive_mutex> lock(a->mutex);
+            auto total = a->used_memory + a->unused_memory;
+            a->is_cuda() ? gpu_total += total : cpu_total += total;
+        }
     }
     total_cpu_used = cpu_total;
     total_cuda_used = gpu_total;
 }
 
-MemInfo mem_info;
+// The static snapshot only supplies host capacity. cudaMemGetInfo would
+// create a context on device zero before the caller can select a GPU.
+MemInfo mem_info(false);
 
 static void device_pool_bytes(int device, int64& used, int64& reserved) {
     used = reserved = 0;
     const bool host = device < 0;
-    for (auto& a : SFRLAllocator::sfrl_allocators) {
+    std::lock_guard<std::mutex> list_lk(SFRLAllocator::sfrl_allocators_mu);
+    for (auto* a : SFRLAllocator::sfrl_allocators) {
         if (a->is_cuda() == host) continue;
         // The host pools answer to device -1 whatever index they report.
         if (!host && a->device() != device) continue;
@@ -364,6 +375,42 @@ int64 device_memory_reserved(int device) {
     int64 used = 0, reserved = 0;
     device_pool_bytes(device, used, reserved);
     return reserved;
+}
+
+vector<int64> device_driver_mem_info(int device) {
+#ifdef HAS_ACCELERATOR
+    int count = get_device_count();
+    if (count <= 0) return {};
+    if (device < 0) device = current_device();
+    if (device < 0 || device >= count) return {};
+    size_t free_bytes = 0, total_bytes = 0;
+    try {
+        backend_ops(accelerator_backend_id()).memory_info(device, free_bytes, total_bytes);
+    } catch (const std::exception&) {
+        return {};
+    }
+    if (total_bytes == 0) return {};
+    return {(int64)free_bytes, (int64)total_bytes};
+#else
+    (void)device;
+    return {};
+#endif
+}
+
+int64 device_global_unused_memory(int device) {
+    if (device < 0) device = current_device();
+    if (device < 0) return 0;
+    int64 unused = 0;
+    std::lock_guard<std::mutex> list_lk(SFRLAllocator::sfrl_allocators_mu);
+    for (auto* a : SFRLAllocator::sfrl_allocators) {
+        if (!a->is_cuda() || a->device() != device) continue;
+        if (is_graph_pool_allocator(a)
+                || a->retain_free_segments.load(std::memory_order_acquire))
+            continue;
+        std::unique_lock<std::recursive_mutex> lock(a->mutex);
+        unused += a->unused_memory;
+    }
+    return unused;
 }
 
 int64 device_memory_peak(int device) {
@@ -391,12 +438,16 @@ static string oom_size(int64 size) {
 }
 
 string device_out_of_memory_message(int device, int64 requested, int64 free_bytes,
-                                    int64 total_bytes, int64 process_bytes) {
+                                    int64 total_bytes, int64 process_bytes,
+                                    const char* backend_name,
+                                    const char* device_kind) {
     const char* fw = "Jittor";
+    const char* bname = (backend_name && backend_name[0]) ? backend_name : "CUDA";
+    const char* dkind = (device_kind && device_kind[0]) ? device_kind : "GPU";
     std::ostringstream os;
-    os << "CUDA out of memory. Tried to allocate " << oom_size(requested) << ".";
+    os << bname << " out of memory. Tried to allocate " << oom_size(requested) << ".";
     if (total_bytes >= 0)
-        os << " GPU " << device << " has a total capacity of " << oom_size(total_bytes)
+        os << " " << dkind << " " << device << " has a total capacity of " << oom_size(total_bytes)
            << " of which " << oom_size(free_bytes) << " is free.";
     if (process_bytes >= 0)
         os << " Including non-" << fw << " memory, this process has " << oom_size(process_bytes)

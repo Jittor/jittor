@@ -3,7 +3,9 @@
 import ast
 import importlib
 import os
+import reprlib
 from collections import Counter
+from dataclasses import replace
 from pathlib import Path
 import sys
 import pytest
@@ -85,6 +87,7 @@ class _NativeShimImportGuard:
             return None
         try:
             from _helpers import torch_runtime
+
             spec = importlib.machinery.PathFinder.find_spec("torch", path)
         except (ImportError, ValueError):
             return None
@@ -477,8 +480,9 @@ def pytest_collection_modifyitems(config, items):
         if "manual" in parts or "system" in parts:
             item.add_marker(pytest.mark.manual)
         if relative[-1] == "test_notebooks.py":
-            item.add_marker(pytest.mark.slow)
-            item.add_marker(pytest.mark.manual)
+            if item.get_closest_marker("structure") is None:
+                item.add_marker(pytest.mark.slow)
+                item.add_marker(pytest.mark.manual)
         if not manual_enabled and item.get_closest_marker("manual") is not None:
             # These probes drive Jupyter kernels or spawn their own processes
             # and do not survive being run after a thousand other tests have
@@ -664,6 +668,38 @@ def _write_state_leak_report(suffix=""):
 
 def _xdist_worker_id(config):
     return getattr(config, "workerinput", {}).get("workerid")
+
+
+def _subtest_label(value):
+    """Keep simple labels intact and render other values on their worker."""
+    if type(value) in (str, float, bool, type(None)):
+        return value
+    # execnet 2.1 packs *all* negative integers as signed 32-bit words.
+    if type(value) is int and value >= -(2**31):
+        return value
+    return reprlib.repr(value)
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_report_to_serializable(config, report):
+    """Keep arbitrary subtest labels out of the xdist transport."""
+    if (
+        not isinstance(report, getattr(pytest, "SubtestReport", ()))
+        or _xdist_worker_id(config) is None
+    ):
+        yield
+        return
+
+    # pytest 9 deep-copies subtest parameters (which fails for NanoVector
+    # and generators) before execnet sees them (which fails for slices and
+    # types). Only substitute display values during that serialization.
+    context = report.context
+    labels = {key: _subtest_label(value) for key, value in context.kwargs.items()}
+    report.context = replace(context, msg=_subtest_label(context.msg), kwargs=labels)
+    try:
+        yield
+    finally:
+        report.context = context
 
 
 def _flush_worker_state_leaks(session):

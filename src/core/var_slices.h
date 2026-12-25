@@ -41,20 +41,27 @@ union VarSlice {
 struct VarSlices  {
     VarSlice* slices;
     int n;
-    inline VarSlices() : slices(nullptr) {}
-    inline VarSlices(int n) : slices(new VarSlice[n]), n(n) {}
+    inline VarSlices() : slices(nullptr), n(0) {}
+    inline VarSlices(int n) : slices(n ? new VarSlice[n] : nullptr), n(n) {}
     inline ~VarSlices() {if (slices) delete[] slices;}
     inline VarSlices(VarSlices&& other) : slices(other.slices), n(other.n) {
         other.slices = nullptr;
+        other.n = 0;
     }
-    inline VarSlices(const VarSlices& other, bool negtive_set_none=false) : slices(new VarSlice[other.n]), n(other.n) {
+    inline VarSlices(const VarSlices& other, bool negtive_set_none=false)
+        : slices(other.n ? new VarSlice[other.n] : nullptr), n(other.n) {
         for (int i=0; i<n; i++) {
             slices[i] = other.slices[i];
-            if (negtive_set_none && 
-                slices[i].is_slice() && 
-                slices[i].slice.step < 0 &&
-                slices[i].slice.stop < 0) {
-                slices[i].slice.mask |= 2;
+            if (negtive_set_none &&
+                slices[i].is_slice() &&
+                slices[i].slice.step < 0) {
+                if (slices[i].slice.start == -1 &&
+                    slices[i].slice.stop == -1 &&
+                    (slices[i].slice.mask & 3) == 0) {
+                    slices[i].slice = Slice{0, 0, 1, 0};
+                } else if (slices[i].slice.stop < 0) {
+                    slices[i].slice.mask |= 2;
+                }
             }
         }
     }
@@ -65,8 +72,9 @@ struct VarSlices  {
         other.slices = nullptr;
     }
     inline void operator=(const VarSlices& other) {
+        if (this == &other) return;
         if (slices) delete[] slices;
-        slices = new VarSlice[other.n];
+        slices = other.n ? new VarSlice[other.n] : nullptr;
         n = other.n;
         for (int i=0; i<n; i++)
             slices[i] = other.slices[i];

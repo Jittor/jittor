@@ -11,6 +11,7 @@ import jittor as jt
 import os
 import numpy as np
 import jittor.nn as jnn
+from _helpers.capability import require_accelerator
 from _helpers.torch_runtime import import_torch_modules, modules_available
 
 skip_this_test = not modules_available("torch")
@@ -174,7 +175,59 @@ class TestLoss(unittest.TestCase):
         jt_y=jt_loss(jt.array(output), jt.array(target))
         tc_y=tc_loss(torch.from_numpy(output), torch.from_numpy(target))
         assert np.allclose(jt_y.numpy(), tc_y.numpy())
-        
+
+
+class TestNllLossTargets(unittest.TestCase):
+    def test_target_must_match_input_rows(self):
+        logp = jt.array([[-0.5, -1.0], [-1.5, -2.0]])
+        for x, labels in ((logp, [0]), (logp, [0, 1, 0]), (logp, [[0], [1]]),
+                          (logp[0], [0, 1])):
+            with self.subTest(shape=tuple(x.shape), labels=labels):
+                with self.assertRaisesRegex(jt.JittorShapeError, "nll_loss"):
+                    jnn.nll_loss(x, jt.array(labels), reduction="none")
+
+    def test_weight_must_be_a_vector_over_classes(self):
+        logp = jt.array([[-0.5, -1.0], [-1.5, -2.0]])
+        for shape in ((2, 1), (1, 2), (1,)):
+            with self.subTest(shape=shape):
+                with self.assertRaisesRegex(jt.JittorShapeError, "nll_loss weight"):
+                    jnn.nll_loss(logp, jt.array([0, 1]), weight=jt.ones(shape))
+
+    def test_invalid_labels_are_not_zero_loss_or_wrapped_indices(self):
+        with jt.runtime.scope(use_cuda=0):
+            logp = jt.array([[-0.5, -1.0], [-1.5, -2.0]])
+            for label in (-1, 2):
+                for weight in (None, jt.array([2.0, 3.0])):
+                    with self.subTest(label=label, weighted=weight is not None):
+                        with self.assertRaises(IndexError):
+                            jnn.nll_loss(logp, jt.array([0, label]), weight=weight).numpy()
+
+    def test_class_count_must_not_wrap_in_narrow_target_dtype(self):
+        with jt.runtime.scope(use_cuda=0):
+            with self.assertRaises(IndexError):
+                jnn.nll_loss(jt.ones((1, 256)), jt.array([-1], dtype="int8")).numpy()
+            loss = jnn.nll_loss(-jt.ones((1, 257)), jt.array([0], dtype="uint8"),
+                                reduction="none")
+            np.testing.assert_array_equal(loss.numpy(), [1.0])
+
+    def test_weighted_spatial_ignore_index_and_gradient(self):
+        with jt.runtime.scope(use_cuda=0):
+            self._check_spatial_loss()
+
+    def test_weighted_spatial_ignore_index_and_gradient_cuda(self):
+        require_accelerator("cuda")
+        with jt.runtime.scope(use_cuda=1):
+            self._check_spatial_loss()
+
+    def _check_spatial_loss(self):
+        logp = jt.array([[[-0.5, -1.0], [-1.5, -2.0]]])
+        loss = jnn.nll_loss(logp, jt.array([[1, 255]]), weight=jt.array([2.0, 3.0]),
+                            ignore_index=255, reduction="none")
+        np.testing.assert_allclose(loss.numpy(), [[4.5, 0.0]])
+        np.testing.assert_allclose(jt.grad(loss.sum(), logp).numpy(),
+                                   [[[0.0, 0.0], [-3.0, 0.0]]])
+
+
 class TestLossReductionContract(unittest.TestCase):
     """Every loss must reject an unrecognised ``reduction`` the same way.
 
@@ -287,6 +340,24 @@ class TestLossReductionContract(unittest.TestCase):
                     reduce=reduce).numpy()
                 np.testing.assert_allclose(got, expected, rtol=1e-5, atol=1e-5)
 
+    def test_kl_div_zero_target_no_nan_forward_and_backward(self):
+        # Regression for #641: zero target probabilities must contribute 0
+        # instead of 0 * log(0) = NaN in both KLDivLoss and kl_div.
+        student = jnn.log_softmax(jt.array([3.0, 4.0, 5.0], dtype="float32")).start_grad()
+        teacher = jnn.softmax(jt.array([1.0, 1000.0, 2.0], dtype="float32"))
+        expected = float(-student.numpy()[1] / 3.0)
+        for reduction, denom in (("batchmean", 3.0), ("sum", 1.0), ("mean", 3.0)):
+            loss_mod = jnn.KLDivLoss(reduction=reduction)(student, teacher)
+            loss_fn = jnn.kl_div(student, teacher, reduction=reduction)
+            self.assertTrue(np.isfinite(float(loss_mod.item())))
+            np.testing.assert_allclose(loss_mod.numpy(), -student.numpy()[1] / denom, rtol=1e-5, atol=1e-5)
+            np.testing.assert_allclose(loss_fn.numpy(), loss_mod.numpy(), rtol=1e-5, atol=1e-5)
+        x = jt.array([[float("-inf"), -1.0, -2.0]], dtype="float32").start_grad()
+        t = jt.array([[0.0, 0.5, 0.5]], dtype="float32")
+        loss = jnn.KLDivLoss(reduction="sum")(x, t)
+        self.assertTrue(np.isfinite(float(loss.item())))
+        gx = jt.grad(loss, x).numpy()
+        np.testing.assert_allclose(gx, [[0.0, -0.5, -0.5]], rtol=1e-5, atol=1e-5)
 
 
 if __name__ == "__main__":

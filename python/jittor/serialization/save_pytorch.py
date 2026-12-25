@@ -4,6 +4,7 @@ from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 import jittor as jt
 from jittor import nn
 import io
+import os
 import pickle
 import sys
 from contextlib import contextmanager
@@ -83,16 +84,16 @@ class TensorWrapper:
         self.data = data
     def __reduce__(self):
         a = tuple(self.data.shape)
-        # calc stride
-        stride = [1]
-        for i in range(len(a)-1, 0, -1):
-            stride.append(stride[-1]*a[i])
-        stride = stride[::-1]
+        # Match torch / load_pytorch.expected_stride: () -> (), and zero-length
+        # dimensions keep non-zero neighbor strides via max(size, 1).
+        stride = [1] * len(a)
+        for i in range(len(a) - 2, -1, -1):
+            stride[i] = stride[i + 1] * max(a[i + 1], 1)
 
         return (_rebuild_tensor_v2, (
             TensorStorage(self.data),
             0,
-            tuple(self.data.shape),
+            a,
             tuple(stride),
             False,
             {}
@@ -110,6 +111,7 @@ dtype_map = {
 }
 
 def save_pytorch(path, obj):
+    path = os.fsdecode(os.fspath(path))
 
     serialized_storages = []
     # dfs and wrap jt.Var into TensorWrapper
@@ -158,7 +160,6 @@ def save_pytorch(path, obj):
     #         b = v.numpy().tobytes()
     #         zip_file.write_record(f'data/{i}', b, len(b))
 
-    import os
     path_base_name = os.path.basename(path).split(".")[0]
     contents = jt.ZipFile(path, "w")
     def write(name, data, archive):

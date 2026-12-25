@@ -189,8 +189,7 @@ print("  相同:", abs(float(loss.item()) - float(loss_b.item())) < 1e-8)
 | 训练一步 | `optim.step(loss)` | `zero_grad()` → `backward(loss)` → `step()` |
 | 梯度累加 | `optim.backward(loss)` 累加，不自动清零 | 同 |
 
-`backward` 是**累加**的，所以拆开写时必须自己调 `zero_grad()`；用一步到位的
-`step(loss)` 时不需要。
+原生 SGD 在 `step()` 和 `step(loss)` 更新后都会清零梯度。连续多次 `backward` 会累积梯度；想丢弃尚未应用的梯度时调用 `zero_grad()`。
 
 ## 6. 检查结果
 

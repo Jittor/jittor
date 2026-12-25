@@ -73,11 +73,23 @@ class TestErrorClasses(unittest.TestCase):
             target.sync()
         self.assertIsInstance(self._raised(assign), IndexError)
 
-    def test_a_shape_mismatch_is_a_plain_jittor_error(self):
+    def test_a_shape_mismatch_is_a_shape_error(self):
         error = self._raised(lambda: (jt.ones((3, 4)) + jt.ones((5, 6))).sync())
+        self.assertIsInstance(error, jt.JittorShapeError)
         self.assertIsInstance(error, jt.JittorError)
+        self.assertIsInstance(error, ValueError)
+        self.assertIsInstance(error, RuntimeError)
         self.assertNotIsInstance(error, (IndexError, TypeError))
         self.assertNotIsInstance(error, jt.JittorInternalError)
+        self.assertIn("at dim 1", str(error))
+
+    def test_a_value_error_is_a_value_error(self):
+        error = self._raised(lambda: jt.ones((3, 4)).broadcast((-2, 4)))
+        self.assertIsInstance(error, jt.JittorValueError)
+        self.assertIsInstance(error, jt.JittorError)
+        self.assertIsInstance(error, ValueError)
+        self.assertIsInstance(error, RuntimeError)
+        self.assertIn("non-negative", str(error))
 
     def test_no_matching_overload_is_a_type_error(self):
         error = self._raised(lambda: setattr(jt.flags, "use_cuda", "yes"))
@@ -92,10 +104,11 @@ class TestErrorClasses(unittest.TestCase):
 
     def test_the_hierarchy(self):
         for cls in (jt.JittorInternalError, jt.JittorIndexError, jt.JittorTypeError,
-                    jt.JittorShapeError):
+                    jt.JittorShapeError, jt.JittorValueError):
             with self.subTest(cls=cls.__name__):
                 self.assertTrue(issubclass(cls, jt.JittorError))
         self.assertTrue(issubclass(jt.JittorError, RuntimeError))
+        self.assertTrue(issubclass(jt.JittorValueError, ValueError))
 
     def test_matmul_and_conv_raise_the_same_shape_error(self):
         """matmul raised RuntimeError and conv ValueError for the same kind of

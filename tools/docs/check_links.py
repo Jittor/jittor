@@ -117,23 +117,38 @@ def _markdown_targets(path):
 _REPOSITORY_BLOB = re.compile(r"^/Jittor/jittor/(?P<kind>blob|tree)/(?P<ref>[^/]+)/(?P<path>.+)$")
 
 
+_GIT_OBJECT_TYPE_CACHE = {}
+
+
 def _historical_target(repo_root, revision, path, kind, raw_target):
     """Validate immutable links against local Git objects, never the network."""
     environment = dict(os.environ, GIT_NO_LAZY_FETCH="1")
+    cache_root = str(Path(repo_root).resolve())
 
     def object_type(name):
+        key = (cache_root, name)
+        if key in _GIT_OBJECT_TYPE_CACHE:
+            return _GIT_OBJECT_TYPE_CACHE[key]
         result = subprocess.run(
             ("git", "--no-replace-objects", "cat-file", "-t", name),
-            cwd=str(repo_root), env=environment,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            universal_newlines=True, check=False,
+            cwd=str(repo_root),
+            env=environment,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
+            check=False,
         )
-        return result.stdout.strip() if result.returncode == 0 else None
+        resolved = result.stdout.strip() if result.returncode == 0 else None
+        _GIT_OBJECT_TYPE_CACHE[key] = resolved
+        return resolved
 
     if object_type(revision) != "commit":
-        return ("historical repository commit unavailable locally: {}; "
-                "fetch the referenced history (CI checkout: fetch-depth: 0): {}"
-                .format(revision, raw_target))
+        return (
+            "historical repository commit unavailable locally: {}; "
+            "fetch the referenced history (CI checkout: fetch-depth: 0): {}".format(
+                revision, raw_target
+            )
+        )
     actual = object_type(revision + ":" + path)
     if actual is None:
         return "missing historical repository URL target: {} at {}".format(path, revision)
@@ -163,9 +178,10 @@ def _resolve_repository_url(repo_root, split, raw_target):
         return _historical_target(repo_root, revision, clean, match.group("kind"), raw_target)
     if any(character in clean for character in "*?["):
         return None
-    candidate = (repo_root / clean).resolve()
+    resolved_root = Path(repo_root).resolve()
+    candidate = (resolved_root / clean).resolve()
     try:
-        candidate.relative_to(repo_root)
+        candidate.relative_to(resolved_root)
     except ValueError:
         return "repository URL escapes repository: {}".format(raw_target)
     if not candidate.exists():
@@ -187,39 +203,42 @@ def _resolve(repo_root, source, raw_target, kind):
     clean = unquote(split.path).replace("\\", "/")
     if not clean or any(character in clean for character in "*?["):
         return None
+    resolved_root = Path(repo_root).resolve()
+    resolved_source = Path(source).resolve()
     if kind in ("doc", "toctree"):
         if clean.startswith("/"):
-            candidate = (repo_root / "docs" / clean.lstrip("/")).resolve()
+            candidate = (resolved_root / "docs" / clean.lstrip("/")).resolve()
         else:
-            candidate = (source.parent / clean).resolve()
+            candidate = (resolved_source.parent / clean).resolve()
         if not clean.endswith(".md"):
             candidate = Path(str(candidate) + ".md")
     elif clean.startswith("/"):
-        candidate = (repo_root / clean.lstrip("/")).resolve()
+        candidate = (resolved_root / clean.lstrip("/")).resolve()
     else:
-        candidate = (source.parent / clean).resolve()
+        candidate = (resolved_source.parent / clean).resolve()
 
     try:
-        candidate.relative_to(repo_root)
+        candidate.relative_to(resolved_root)
     except ValueError:
         return "target escapes repository: {}".format(raw_target)
     if candidate.is_dir():
         return None
     if not candidate.exists():
-        return "missing target: {}".format(candidate.relative_to(repo_root))
+        return "missing target: {}".format(candidate.relative_to(resolved_root))
     return None
 
 
 def check(repo_root, paths=None):
-    paths = list(paths) if paths is not None else _tracked_markdown(repo_root)
+    resolved_root = Path(repo_root).resolve()
+    paths = [Path(path).resolve() for path in paths] if paths is not None else _tracked_markdown(resolved_root)
     issues = []
     for path in paths:
         for line, target, kind in _markdown_targets(path):
-            problem = _resolve(repo_root, path, target, kind)
+            problem = _resolve(resolved_root, path, target, kind)
             if problem:
                 issues.append(
                     "{}:{}: {} ({})".format(
-                        path.relative_to(repo_root).as_posix(), line, problem, kind
+                        path.relative_to(resolved_root).as_posix(), line, problem, kind
                     )
                 )
     return issues

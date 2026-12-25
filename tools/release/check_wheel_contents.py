@@ -48,8 +48,10 @@ REQUIRED_MEMBERS = (
 COMPAT_REQUIRED_MEMBERS = (
     "jittor/compat/__init__.py",
     "jittor/compat/shim/__init__.py",
+    "jittor/compat/shim/deploy.py",
     "jittor/compat/shim/cpp_extension/include/ATen/cuda/detail/UnpackRaw.cuh",
     "jittor/compat/shim/resources/stubs/flash_attn/flash_attn_interface.py",
+    "jittor/compat/triton/deploy.py",
     "torch/__init__.py",
 )
 
@@ -82,6 +84,7 @@ FORBIDDEN_TOP_LEVEL_NAMES = frozenset(
 )
 
 FORBIDDEN_MEMBER_PREFIXES = (
+    "jittor/compat/tests/",
     "jittor/compat/vllm/",
     "jittor_vllm/",
     "jittor_adapters/",
@@ -214,6 +217,60 @@ def _validate_member_name(name, source):
     return issues
 
 
+VOLATILE_DIST_INFO_LEAVES = frozenset(("METADATA", "WHEEL", "RECORD"))
+
+
+def _normalized_dist_info_bytes(leaf, data):
+    """Drop the parts of a dist-info member that describe the build, not the package.
+
+    These three members move for reasons that have nothing to do with what the
+    wheel ships, which made the contents baseline fail on commits that changed
+    no packaged file:
+
+    * ``WHEEL`` stamps ``Generator: setuptools (<version>)``, so every
+      setuptools bump rewrote it.
+    * ``METADATA`` carries the README as its payload, so every README edit
+      rewrote it.
+    * ``RECORD`` lists the hashes of both, so it followed either one.
+
+    What still gates: ``Wheel-Version``, ``Root-Is-Purelib`` and ``Tag`` from
+    ``WHEEL``; ``Name``, ``Version``, ``Requires-Python`` and every
+    ``Requires-Dist``/``Provides-Extra`` header from ``METADATA``; and every
+    packaged file, which the baseline hashes one per line in its own right --
+    ``RECORD`` only repeated those.
+    """
+    if leaf == "WHEEL":
+        return b"\n".join(
+            line for line in data.split(b"\n") if not line.startswith(b"Generator:")
+        )
+    if leaf == "METADATA":
+        head, separator, _payload = data.partition(b"\n\n")
+        return head + separator
+    if leaf == "RECORD":
+        kept = []
+        for line in data.split(b"\n"):
+            member = line.split(b",", 1)[0]
+            if PurePosixPath(member.decode("utf-8", "replace")).name in VOLATILE_DIST_INFO_LEAVES:
+                continue
+            kept.append(line)
+        return b"\n".join(kept)
+    return data
+
+
+def _member_sha256(archive, info):
+    """Hash a wheel member, normalizing the three volatile dist-info members."""
+    parts = PurePosixPath(info.filename).parts
+    leaf = parts[-1] if parts else ""
+    if len(parts) == 2 and parts[0].endswith(".dist-info") and leaf in VOLATILE_DIST_INFO_LEAVES:
+        with archive.open(info, "r") as stream:
+            data = stream.read()
+        digest = hashlib.sha256()
+        digest.update(_normalized_dist_info_bytes(leaf, data))
+        return digest.hexdigest()
+    with archive.open(info, "r") as stream:
+        return _stream_sha256(stream)
+
+
 def _read_wheel(path):
     path = Path(path)
     if not path.is_file():
@@ -225,8 +282,7 @@ def _read_wheel(path):
             bad_member = archive.testzip()
             members = {}
             for info in infos:
-                with archive.open(info, "r") as stream:
-                    members[info.filename] = _stream_sha256(stream)
+                members[info.filename] = _member_sha256(archive, info)
     except (OSError, RuntimeError, zipfile.BadZipFile) as error:
         raise WheelContentsError("cannot read wheel {}: {}".format(path, error))
 
@@ -367,6 +423,7 @@ def _manifest_text(wheel_path, members):
         "# source-wheel-sha256: {}".format(_sha256(wheel_path)),
         "# entries: {}".format(len(members)),
         "# Regenerate only after reviewing every path and content change.",
+        "# dist-info METADATA/WHEEL/RECORD are hashed normalized; see _normalized_dist_info_bytes.",
     ]
     entries = ["{}  {}".format(members[name], name) for name in sorted(members)]
     return "\n".join(header + entries) + "\n"

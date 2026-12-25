@@ -19,6 +19,9 @@ def _unsupported_optimizer(name):
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 
 from collections.abc import Mapping
+from typing import Any, Dict
+
+StateDict = Dict[str, Any]
 
 import jittor as jt
 import numpy as np
@@ -31,6 +34,7 @@ from .. import optimizer_kinds as _optimizer_kinds
 from .tensor_state import get_tensor_state
 
 
+from .optimizer_state import _state_setter
 from .optimizer_api import (
     adam_step, adamw_step, _STEP_APIS, _INITIALIZER_APIS,
     _state_getter, _lbfgs_type,
@@ -102,7 +106,7 @@ def _adamw_skips_step_on_device(self):
     captured step skips an overflow without reading anything back. Any other
     update leaves the decision to the scaler, on the host.
     """
-    from jittor._runtime.dispatch import select_kernel
+    from jittor._runtime.dispatch import dispatch_context, select_kernel
     from .optimizer_api import _torch_param_steps
     for pg in self.param_groups:
         fused = pg.get("fused", getattr(self, "fused", None))
@@ -117,8 +121,12 @@ def _adamw_skips_step_on_device(self):
             if p.requires_grad and isinstance(g, jt.Var) and list(g.shape) == list(p.shape)]
         if not active:
             continue
+        first = dispatch_context(active[0][0])
+        if any(dispatch_context(p)[:2] != first[:2] for p, _, _, _, _ in active):
+            return False
         impl = select_kernel("optim.adamw_fused", active)
         if (impl is None or not getattr(impl, "accepts_live_step", False)
+                or getattr(impl, "pack_live_adam_hyperparameters", None) is not None
                 or len({entry[4] for entry in active}) != 1):
             return False
     return True
@@ -153,6 +161,7 @@ def _install_optimizers(g, registry=None):
             _modules["torch.optim.optimizer"] = _optim_sub
         _optim_sub.Optimizer = Base
         _optim_sub.ParamsT = object
+        _optim_sub.StateDict = StateDict
         _optim_sub.required = _OPTIMIZER_REQUIRED
         for _name in ("DeviceDict", "_default_to_fused_or_foreach",
                       "_disable_dynamo_if_unsupported",
@@ -172,7 +181,7 @@ def _install_optimizers(g, registry=None):
     # exp_avg_sq via mask/cat, del old key, set new key after replacing the param).
     if not hasattr(Base, "_torch_state_installed"):
         Base._OptState = _OptState
-        Base.state = property(_state_getter)
+        Base.state = property(_state_getter, _state_setter)
         Base._torch_state_installed = True
     if not getattr(Base, "_torch_state_dict_wrapped", False):
         _native_load_state_dict = Base.load_state_dict
@@ -247,6 +256,7 @@ def _install_optimizers(g, registry=None):
         _modules["torch.optim.optimizer"] = _optim_sub
     _optim_sub.Optimizer = Base
     _optim_sub.ParamsT = object
+    _optim_sub.StateDict = StateDict
     _optim_sub.required = _OPTIMIZER_REQUIRED
     for _name in ("DeviceDict", "_default_to_fused_or_foreach",
                   "_disable_dynamo_if_unsupported",

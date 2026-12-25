@@ -19,11 +19,25 @@ static auto make_broadcast_to = op_constructor<VarPtr, Var*, Var*, NanoVector>("
 // an x on cuda:0 under cuda:1 came back on cuda:1). A pending array is moved
 // the way Op::propagate_device moves a pending scalar.
 static void place_like(Var* constant, Var* x) {
+    if (x->is_meta) {
+        constant->is_meta = true;
+        constant->device_id = -1;
+        constant->placement = TensorPlacement{};
+        return;
+    }
     constant->device_id = x->device_id;
     if (x->placement.explicit_backend) constant->placement = x->placement;
 }
 
 VarPtr make_number(float number, Var* x) {
+    if (x->is_meta) {
+        VarPtr out(x->shape, x->dtype());
+        out->is_meta = true;
+        out->device_id = -1;
+        out->placement = TensorPlacement{};
+        out->set_stop_grad();
+        return out;
+    }
     union Number {
         float32 f32;
         float64 f64;

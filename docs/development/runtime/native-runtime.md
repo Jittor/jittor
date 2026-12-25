@@ -8,8 +8,8 @@
 
 ## 根模块归属
 
-`python/jittor/` 下直接存在的 Python 文件只有 `__init__.py` 与 `selftest.py`；算上
-`__init__.pyi`，根目录共三个源文件。参数策略在 `_core.arg_policy`，命名空间组合与安装器
+`python/jittor/` 下直接存在的 Python 文件是 `__init__.py`、`selftest.py` 与 `vmap.py`；算上
+`__init__.pyi`，根目录共四个源文件。参数策略在 `_core.arg_policy`，命名空间组合与安装器
 排序在 `_runtime.composition` 与 `_runtime.install_order`，计时 API 在 `tools.benchmarking`。
 历史导入保持为显式的同对象别名。
 
@@ -97,11 +97,15 @@ fork 初始化重置其既有设备状态，不重建继承来的 holder。`runt
 所有的领域专属原生 flag 仍留在各自的模块里——**Python 侧的生命周期划分并不声称搬走了
 所有 C++ 存储**。
 
-`runtime/jit_policy` 拥有 CUDA kernel 的数学策略（`default`、`strict`、`backend`）。普通与
+`runtime/jit_policy` 拥有 CUDA kernel 的数学策略（`strict`、`fast`、`backend`；`strict` 是默认值，
+旧名 `default` 仅作为 `fast` 的弃用别名被接受，会开启 `--use_fast_math`，见
+[数值契约](../../notes/numerics/numerics-contract.md)）。普通与
 融合的 CUDA key 在编译前捕获策略，编译器按捕获到的值转换启动 flag。切换策略会先按**旧
 策略**提交待定图。显式的逐算子 flag 仍是局部覆盖。Torch 预检选择的是这个运行时策略，
 而不是改写启动 NVCC flag 或仅仅为了改变 kernel 数学而创建另一份核心构建配置。ACL 预检
 仍会从其启动环境中移除历史的 CUDA 专属 strict flag。
+
+### 原生扩展的 ABI 边界
 
 原先导出的 `Executor exe` 数据符号已删除。树内 CUDA/ACL 消费者与内嵌 CUDA 模板改用
 `executor.h` 的 `runtime_executor()`。**树外的 C++ 扩展必须更新该访问方式并针对新的
@@ -120,7 +124,7 @@ fork 初始化重置其既有设备状态，不重建继承来的 holder。`runt
 分开，并共享数组助手与结果类型。分布把基础契约、约束、助手、离散/连续/松弛/多元族和
 KL 散度分开。初始化把基础填充、fan/gain 规则、带缩放的初始化器和截断正态分开，其门面
 保留既有的 Var 方法绑定。函数元数据指名物理归属者，而历史的公开 pickle 全局符号继续
-经由门面解析。`python/jittor` 下所有 `.py` 文件现在都在 1,500 行以内。原先庞大的兼容 NN、
+经由门面解析。原先庞大的兼容 NN、
 数值、张量和 FlashAttention 模块已变成有独立实现归属者的常规包。**这次源码分解并不等于
 独立 Torch 架构迁移已经完成。**
 
@@ -171,6 +175,16 @@ entry point 只为选中的后端加载，显式选择 CPU 会跳过 CUDA 发现
 名字 `acl`；旧拼写 `acl_legacy` 解析到**同一个**原生描述符和 Python kernel 表，不注册重复
 实现。Python 侧的选择消费原生设备上下文；**不存在独立的 Python 分配器或写死的后端能力
 原型**。
+
+### 推理图的异步提交
+
+CUDA、ROCm 和 ACL 可以把自动冲刷的图交给执行器工作线程，让调用线程继续构图。
+ROCm 与 ACL 要求 `backend_fallback="error"`；ROCm 只接纳推理图，训练仍在调用线程提交。
+工作线程必须能放在调用线程所在末级缓存域内的另一个可用 CPU 核上；第二个 Python
+线程开始使用 Jittor 后不再移交。`async_execution=0` 禁用移交，
+`core.async_exec_batches()` 记录实际执行的批次数。性能验证应记录实际 CPU 亲和性与该计数。
+HIP 的当前设备绑定属于线程；ROCm 驱动在新线程首次使用运行时设备时绑定它，并在执行器
+退出时恢复调用方的 HIP 设备，避免把其他设备的工作发到线程默认的设备上。
 
 ## 分布式归属
 

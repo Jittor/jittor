@@ -10,6 +10,7 @@
 #include <ucontext.h>
 #include <dlfcn.h>
 #include <sys/wait.h>
+#include <unistd.h>
 #endif
 #include <iomanip>
 #include <thread>
@@ -151,6 +152,14 @@ uint32_t get_tid() {
 }
 
 static bool supports_color() {
+    const char* const no_color = getenv("NO_COLOR");
+    if (no_color != NULL && no_color[0] != '\0') return false;
+    const char* const force_color = getenv("FORCE_COLOR");
+    if (force_color != NULL && force_color[0] != '\0' && strcmp(force_color, "0") != 0)
+        return true;
+    const char* const clicolor_force = getenv("CLICOLOR_FORCE");
+    if (clicolor_force != NULL && clicolor_force[0] != '\0' && strcmp(clicolor_force, "0") != 0)
+        return true;
     #ifdef _WIN32
     HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
     if (hOut == INVALID_HANDLE_VALUE) return 0;
@@ -162,23 +171,26 @@ static bool supports_color() {
     if (!SetConsoleMode(hOut, dwMode)) return 0;
     return 1;
 
-    #endif
-    bool term_supports_color = false;
+    #else
+    if (!isatty(STDERR_FILENO)) return false;
     const char* const term = getenv("TERM");
-    if (term != NULL && term[0] != '\0') {
-    term_supports_color =
-        !strcmp(term, "xterm") ||
-        !strcmp(term, "xterm-color") ||
-        !strcmp(term, "xterm-256color") ||
-        !strcmp(term, "screen-256color") ||
-        !strcmp(term, "konsole") ||
-        !strcmp(term, "konsole-16color") ||
-        !strcmp(term, "konsole-256color") ||
+    if (term == NULL || term[0] == '\0' || !strcmp(term, "dumb"))
+        return false;
+    string t(term);
+    if (t.find("color") != string::npos || t.find("256") != string::npos
+            || t.find("direct") != string::npos || t.find("ansi") != string::npos)
+        return true;
+    return !strcmp(term, "xterm") ||
         !strcmp(term, "screen") ||
+        !strcmp(term, "tmux") ||
         !strcmp(term, "linux") ||
-        !strcmp(term, "cygwin");
-    }
-    return term_supports_color;
+        !strcmp(term, "cygwin") ||
+        !strcmp(term, "alacritty") ||
+        !strcmp(term, "kitty") ||
+        !strcmp(term, "wezterm") ||
+        !strcmp(term, "foot") ||
+        !strcmp(term, "xterm-ghostty");
+    #endif
 }
 bool g_supports_color = supports_color();
 string thread_local thread_name;
@@ -596,8 +608,11 @@ int register_sigaction() {
         // installing it there can kill the kernel during otherwise successful
         // parallel compilation. Jupyter already has the same exception above
         // for SIGINT; preserve its SIGCHLD ownership as well.
-        if (getenv("JPY_PARENT_PID") == nullptr)
-            sigaction(SIGCHLD, &sa, NULL);
+        if (getenv("JPY_PARENT_PID") == nullptr) {
+            struct sigaction chld_sa = sa;
+            chld_sa.sa_flags = SA_SIGINFO | SA_RESTART;
+            sigaction(SIGCHLD, &chld_sa, NULL);
+        }
         sigaction(SIGILL, &sa, NULL);
         sigaction(SIGBUS, &sa, NULL);
     }
@@ -866,10 +881,22 @@ int system_popen(const char* cmd, const char* cwd, string* captured) {
     FILE *ptr = popen(cmd2.c_str(), "r");
     if (!ptr) return -1;
     string output;
-    while (fgets(buf, BUFSIZ, ptr) != NULL) {
-        output += buf;
-        if (log_v)
-            std::cerr << buf;
+    for (;;) {
+        errno = 0;
+        if (fgets(buf, BUFSIZ, ptr) != NULL) {
+            output += buf;
+            if (log_v)
+                std::cerr << buf;
+            continue;
+        }
+        // A signal without SA_RESTART (such as an unrelated child's SIGCHLD)
+        // interrupts the pipe read; closing early via pclose() triggers EPIPE
+        // in Clang/hipcc when it flushes diagnostics (exiting with EX_IOERR=74).
+        if (errno == EINTR && !feof(ptr)) {
+            clearerr(ptr);
+            continue;
+        }
+        break;
     }
     if (output.size()) std::cerr.flush();
     // A wait status, not an exit code: see system_with_check.
@@ -919,6 +946,8 @@ template <class Error>
 void throw_same_kind(const std::exception& like, const string& message, bool executed) {
     // Most derived first.
     if (dynamic_cast<const UserIndexError*>(&like)) throw_kind<UserIndexError>(message, executed);
+    if (dynamic_cast<const UserShapeError*>(&like)) throw_kind<UserShapeError>(message, executed);
+    if (dynamic_cast<const UserValueError*>(&like)) throw_kind<UserValueError>(message, executed);
     if (dynamic_cast<const UserLinAlgError*>(&like)) throw_kind<UserLinAlgError>(message, executed);
     if (dynamic_cast<const UserError*>(&like)) throw_kind<UserError>(message, executed);
     if (dynamic_cast<const InternalInvariantError*>(&like))
@@ -930,7 +959,7 @@ void throw_same_kind(const std::exception& like, const string& message, bool exe
 
 string user_error_message(const string& line, size_t body_start, const string& tail,
                           const char* fileline) {
-    auto body = strip_ansi_escapes(line.substr(std::min(body_start, line.size())));
+    auto body = strip_ansi_escapes(line.substr((std::min)(body_start, line.size())));
     size_t begin = body.find_first_not_of(" \n");
     if (begin == string::npos)
         return message_without_log_prefix(line + tail);

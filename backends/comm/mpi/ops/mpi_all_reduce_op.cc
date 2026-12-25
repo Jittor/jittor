@@ -41,13 +41,13 @@ MpiAllReduceOp::MpiAllReduceOp(Var* x, NanoString op, int group_id)
     if (use_device_mpi && runtime_use_cuda()) {
         USER_CHECK(group_id == 0) << "MPI subgroup CUDA collectives are unsupported";
         static auto nccl_all_reduce = has_op("nccl_all_reduce")
-            ? get_op_info("nccl_all_reduce").get_constructor<VarPtr, Var*, int>()
+            ? get_op_info("nccl_all_reduce").get_constructor<VarPtr, Var*, int, string>()
             : nullptr;
         static auto hccl_all_reduce = has_op("hccl_all_reduce")
             ? get_op_info("hccl_all_reduce").get_constructor<VarPtr, Var*, string, int>()
             : nullptr;
         if (nccl_all_reduce) {
-            auto var = nccl_all_reduce(x, 0);
+            auto var = nccl_all_reduce(x, 0, "sum");
             forward(var);
             return;
         } else if (hccl_all_reduce) {

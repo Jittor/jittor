@@ -12,6 +12,7 @@
 #include <mutex>
 #include <thread>
 #include <unordered_map>
+#include <vector>
 #include "mem/allocator.h"
 
 namespace jittor {
@@ -41,9 +42,34 @@ struct CachingBlock {
     bool rb_red = false;
     bool in_pool = false;
     bool occupied;
+    bool in_fast_bin = false;
     // The owning allocator's allocation count when this block last became
     // free: how long a free segment has sat unused (see trim_before_growing).
     uint64 freed_at = 0;
+    // Globally unique monotonic stream token for CUDA cross-stream isolation
+    // (NEVER a raw CUDA stream pointer):
+    // 0 (kStreamAny) = retired / idle (reusable by any stream),
+    // even > 0 = owned user stream generation token (`gen << 1`),
+    // odd >= 3 (< UINT64_MAX) = per-host-thread PTDS tag (`current_thread_ptds_tag()`),
+    // UINT64_MAX (kStreamMulti) = quarantined (external-stream origin, cross-stream
+    //                             fallback, or failed destroy; retires on device sync).
+    uint64 owner_stream = 0;
+    // Monotonic sync epoch observed when this block was last allocated/freed,
+    // so concurrent stream/device syncs only retire blocks freed before sync.
+    uint64 use_epoch = 0;
+    bool in_pending_events = false;
+    // Intrusive doubly-linked list of free blocks in `fast_bin` or free pools
+    // whose `owner_stream != kStreamAny`, allowing O(K) stream retirement on
+    // sync instead of scanning every free block in small_blocks/large_blocks.
+    CachingBlock* stream_tagged_prev = nullptr;
+    CachingBlock* stream_tagged_next = nullptr;
+    bool in_stream_tagged_list = false;
+    // Extra monotonic stream tags recorded via `Tensor.record_stream` while
+    // occupied (empty on the common single-stream path -> zero heap allocation).
+    std::vector<uint64> recorded_streams;
+    // Non-blocking backend completion events awaited before returning this block
+    // to the free pools (empty except for cross-stream `record_stream` frees).
+    std::vector<void*> pending_events;
     
     CachingBlock(size_t size, size_t origin_size);
     CachingBlock(size_t size, size_t origin_size, CachingBlockPool* blocks, void* memory_ptr);
@@ -229,6 +255,8 @@ struct CachingBlockPool {
     ~CachingBlockPool();
     // return a block whose size >= input size and delete it from pool, return nullptr if no block is found.
     CachingBlock* pop_block(size_t size);
+    // return a block whose size >= input size and origin_size <= max_origin, or nullptr.
+    CachingBlock* pop_block_max_origin(size_t size, size_t max_origin);
     // insert a free block into the pool.
     void insert(CachingBlock* block);
     // delete a free block from the pool.
@@ -237,14 +265,17 @@ struct CachingBlockPool {
     size_t insert_occupied(CachingBlock* block);
     // free all unsplit unoccupied blocks.
     // `device` names the device for the memory history's segment_free events.
-    size_t free_all_cached_blocks(Allocator* underlying, long long free_size = -1, int device = -1);
+    // When `skip_stream_tagged` is true, blocks with `owner_stream != 0` are
+    // left cached so concurrently freed post-sync blocks are never released early.
+    size_t free_all_cached_blocks(Allocator* underlying, long long free_size = -1,
+                                  int device = -1, bool skip_stream_tagged = false);
 };
 
 // Segregate fit range list allocator
 struct SFRLAllocator : Allocator {
     CachingBlockPool small_blocks, large_blocks;
     std::map<void*, CachingBlock*> occupied_blocks;
-    Allocator* underlying;
+    Allocator* underlying = nullptr;
     // The ids this allocator hands out. Private to the instance: two SFRL
     // allocators both start at 1, and an id from one is not a valid handle
     // for the other.
@@ -253,6 +284,20 @@ struct SFRLAllocator : Allocator {
     static const size_t ALIGN_SIZE = 512;
     static const size_t SMALL_BLOCK_SIZE = 1048576;
     static const size_t LARGE_ALIGN_SIZE = 2097152;
+    static constexpr uint64 kStreamAny = 0;
+    static constexpr uint64 kStreamMulti = ~uint64(0);
+    static inline uint64 owned_stream_tag(uint64 gen) noexcept {
+        return gen << 1;
+    }
+    static inline bool is_owned_stream_tag(uint64 tag) noexcept {
+        return tag != kStreamAny && tag != kStreamMulti && (tag & 1ull) == 0;
+    }
+    static inline uint64 owned_stream_gen_from_tag(uint64 tag) noexcept {
+        return tag >> 1;
+    }
+    static inline bool is_ptds_tag(uint64 tag) noexcept {
+        return tag != kStreamMulti && (tag & 1ull) != 0;
+    }
     // Opt-in reclaim policy: on a cache miss, if the idle share of this
     // allocator's memory exceeds free_ratio, cached blocks are returned to the
     // underlying allocator until only min_free_size stays cached.
@@ -270,8 +315,13 @@ struct SFRLAllocator : Allocator {
     // addresses remain valid while their arena is live, even when idle.
     std::atomic<bool> retain_free_segments{false};
     static list<SFRLAllocator*> sfrl_allocators;
+    // Guards `sfrl_allocators` membership and pool lifetime during iteration.
+    // Lock order: sfrl_allocators_mu -> SFRLAllocator::mutex -> leaf locks.
+    static std::mutex sfrl_allocators_mu;
     list<SFRLAllocator*>::iterator iter;
+    bool registered = false;
     CachingBlockPool* get_blocks(size_t size);
+    CachingBlockPool* block_pool(size_t size, size_t origin_size);
     size_t align_size(size_t size);
     size_t allocation_size(size_t size);
     bool should_split(CachingBlock* block, size_t size);
@@ -280,31 +330,68 @@ struct SFRLAllocator : Allocator {
     // `unused_memory` and the per-device reserved counters in step. Every
     // release of cached memory goes through here, so the reserved high-water
     // below cannot drift from what the pools actually hold.
-    size_t release_cached(CachingBlockPool& pool, long long free_size = -1);
+    size_t release_cached(CachingBlockPool& pool, long long free_size = -1,
+                          std::unique_lock<std::recursive_mutex>* lock = nullptr);
     // The most this allocator has held from the underlying one, and the trim
     // that keeps a new segment from raising it (see `sfrl_trim_before_grow`).
     int64 held_high = 0;
+    size_t device_capacity = 0;
     // Allocations served so far, the clock `CachingBlock::freed_at` reads.
     uint64 alloc_count = 0;
     // Recycled CachingBlock structs (guarded by `mutex`) so split/merge avoids
     // global heap alloc/free on the hot path.
     std::vector<CachingBlock*> block_freelist;
     static constexpr size_t BLOCK_FREELIST_CAP = 4096;
+    static constexpr int FAST_BIN_CAP = 16;
+    CachingBlock* fast_bin[FAST_BIN_CAP]{};
+    int fast_bin_n = 0;
+    void remove_from_fast_bin(CachingBlock* block);
+    void evict_fast_block(CachingBlock* block);
+    void flush_fast_bin();
     size_t cached_allocation_padding = 0;
     bool padding_cached = false;
     uint64 cached_flags = 0;
     int cached_device = -1;
     bool underlying_cached = false;
+    // Fast single-stream tracking for cached free blocks: when all tagged free
+    // blocks belong to `sole_stream_tag` (`!has_multiple_stream_tags`), alloc()
+    // on that exact stream/PTDS-thread skips tree stream filtering completely.
+    uint64 sole_stream_tag = kStreamAny;
+    bool has_multiple_stream_tags = false;
+    bool has_stream_blocks_tracked = false;
+    CachingBlock* stream_tagged_head = nullptr;
+    size_t stream_tagged_count = 0;
+    // Lazy-promotion single-stream PTDS fast mode: while only one host thread
+    // on default PTDS has touched this CUDA allocator, freed blocks stay
+    // untagged (`kStreamAny`) so syncs avoid allocator locking and list walks.
+    // Any second thread, user/external stream, or `record_stream` promotes
+    // all still-unsynced free blocks once with `sole_ptds_tag`.
+    uint64 sole_ptds_tag = 0;
+    uint64 untagged_ptds_free_epoch = 0;
+    bool multi_stream_mode = false;
+    std::vector<CachingBlock*> pending_event_blocks;
+    std::vector<void*> event_pool;
+    uint64 active_cuda_stream_tag() const;
+    void promote_to_multi_stream_locked();
+    void link_stream_tagged_locked(CachingBlock* block) noexcept;
+    void unlink_stream_tagged_locked(CachingBlock* block) noexcept;
+    void note_stream_tag_locked(uint64 tag) noexcept;
+    void set_stream_blocks_flag_locked(bool has_any) noexcept;
+    void* acquire_event_locked() noexcept;
+    void release_event_locked(void* ev) noexcept;
+    void insert_and_coalesce_retired_block_locked(CachingBlock* block);
+    void process_pending_events_locked();
+    void clear_stream_blocks_locked(uint64 stream_tag, uint64 max_epoch);
+    void sync_and_clear_stream_blocks(std::unique_lock<std::recursive_mutex>* lock);
     CachingBlock* new_block(size_t size, size_t origin_size, CachingBlockPool* blocks, void* memory_ptr);
     void recycle_block(CachingBlock* block);
-    void trim_before_growing(size_t need);
+    void trim_before_growing(size_t need, std::unique_lock<std::recursive_mutex>* lock = nullptr);
     // An allocation the driver refused even after the retry, for the memory history.
     void note_history_oom(size_t requested);
 
     inline SFRLAllocator(float free_ratio = 1, float min_free_size=0) : free_ratio(free_ratio), min_free_size(min_free_size) {
         small_blocks.ids = &id_space;
         large_blocks.ids = &id_space;
-        sfrl_allocators.push_front(this); iter = sfrl_allocators.begin();
     }
     inline SFRLAllocator(Allocator* underlying, float free_ratio = 1, float min_free_size=0) : SFRLAllocator(free_ratio, min_free_size) {
         setup(underlying);
@@ -320,7 +407,10 @@ struct SFRLAllocator : Allocator {
     void note_capture_touch(CachingBlock* block);
     CachingBlock* carve_free(CachingBlock* block, char* begin, char* end);
     void fence_capture(vector<Allocation>& held);
-    void try_free_this_allocator();
+    void try_free_this_allocator(std::unique_lock<std::recursive_mutex>* lock = nullptr);
+    void setup_unregistered(Allocator* underlying);
+    // Caller holds `sfrl_allocators_mu`; splices pre-allocated node without throwing.
+    void register_global_node_locked(list<SFRLAllocator*>& pending_node) noexcept;
     void setup(Allocator* underlying);
     uint64 flags() const override { return underlying_cached ? cached_flags : underlying->flags(); }
     int device() const override { return underlying_cached ? cached_device : underlying->device(); }
@@ -336,6 +426,32 @@ DECLARE_FLAG(int, use_sfrl_allocator);
 DECLARE_FLAG(int, sfrl_trim_before_grow);
 // Hand every range the recording ending now touched, free in a pool, to `held`.
 void sfrl_fence_capture(vector<Allocation>& held);
+// Advance and return the pre-sync epoch snapshot. Call BEFORE synchronizing a
+// stream or device, and pass the returned value to `sfrl_release_stream_blocks`
+// ONLY if synchronization succeeded.
+EXTERN_LIB uint64 sfrl_advance_stream_epoch();
+// Record that a verified device-wide sync completed for all frees with
+// `use_epoch <= sync_epoch`, enabling lock-free single-stream PTDS fast mode.
+EXTERN_LIB void sfrl_note_device_synced(int device, uint64 sync_epoch);
+// Release stream tags on free cached blocks whose `use_epoch <= max_epoch`
+// after `stream_tag` finishes (`kStreamAny` = device sync for all streams,
+// `current_thread_ptds_tag()` = calling thread's PTDS stream, or nonzero even
+// user stream handle).
+EXTERN_LIB void sfrl_release_stream_blocks(int device, uint64 stream_tag,
+                                           uint64 max_epoch = ~uint64(0));
+// Fast lock-free check: true iff any SFRL allocator holds stream-tagged or
+// pending-event blocks.
+EXTERN_LIB bool sfrl_has_any_user_stream_blocks();
+// Diagnostic/test helper: inspect the `owner_stream` tag of a free cached block
+// covering `ptr` on CUDA `device` (returns false if no free cached block covers `ptr`).
+EXTERN_LIB bool sfrl_cached_block_owner_tag(int device, uint64 ptr, uint64& out_tag);
+// Record that an occupied allocation is also being used by `stream_handle`
+// (`0` denotes the calling host thread's PTDS stream, nonzero denotes a user
+// or external CUDA stream).
+EXTERN_LIB void sfrl_record_block_stream(Allocator* alloc, size_t allocation, uint64 stream_handle);
+// Internal test hooks for fault-injection & unlocked-sync race verification.
+EXTERN_LIB void sfrl_set_test_fail_event_create(bool fail);
+EXTERN_LIB void sfrl_set_test_unlocked_sync_hook(void (*hook)());
 
 // Live bytes and their high-water mark per accelerator device, summed over
 // every SFRL pool on that device and updated on each alloc/free. A device

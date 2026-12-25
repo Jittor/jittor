@@ -206,19 +206,18 @@ def test_local_cache_with_wrong_official_remote_is_refused(provision, tmp_path, 
 
 def test_runtime_uses_canonical_test_pins_without_conflicting_build_setuptools(provision):
     canonical = (ROOT / 'requirements/dev-tools.txt').read_text().splitlines()
-    pins = provision.runtime_tools()
-    assert len(pins) == 5 and all(pin in canonical for pin in pins)
-    assert 'pytest==7.4.4' in pins and 'scipy==1.13.1' in pins
+
+    def check_pins(pins, expected_names):
+        assert len(pins) == len(expected_names)
+        assert {pin.partition('==')[0].lower() for pin in pins} == expected_names
+        for pin in pins:
+            version = pin.partition('==')[2]
+            assert version and '*' not in version and pin in canonical
+
+    check_pins(provision.runtime_tools(), {'pytest', 'pytest-timeout', 'pytest-xdist', 'scipy', 'wheel'})
+    check_pins(provision.controller_tools(), {'nox', 'build', 'setuptools', 'wheel'})
+    # The runtime installs its own setuptools separately from the controller.
     assert provision.RUNTIME_SETUPTOOLS == 'setuptools==80.9.0'
-    assert 'setuptools==83.0.0' in canonical
-    controller = provision.controller_tools()
-    assert len(controller) == 4 and 'setuptools==83.0.0' in controller
-    assert all(pin in canonical for pin in controller)
-    assert not any(pin.startswith(('mypy==', 'ruff==', 'asv==')) for pin in controller)
-
-
-
-
 
 
 def test_openmmlab_keeps_complete_base_dependencies_and_numpy_one(provision):
@@ -230,7 +229,7 @@ def test_openmmlab_keeps_complete_base_dependencies_and_numpy_one(provision):
 def test_diffusers_uses_the_executed_base_distribution_profile(provision):
     roots = provision.runtime_roots('diffusers')
     assert set(roots) == {'numpy==1.26.4', 'huggingface-hub==0.35.3',
-                          'astunparse==1.6.3', 'pillow==11.0.0', 'tqdm==4.67.1'}
+                          'astunparse==1.6.3', 'pillow==13.0.0', 'tqdm==4.67.1'}
     assert not any(value.startswith(('transformers==', 'peft==', 'accelerate==')) for value in roots)
 
 

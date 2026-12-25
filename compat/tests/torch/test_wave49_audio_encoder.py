@@ -252,7 +252,7 @@ def test_step_capture_fp32_nn_linear_and_mutation_invalidation():
         np.testing.assert_allclose(y1.detach().cpu().numpy(), ref1, rtol=1e-4, atol=2e-4)
         assert cap.stats["graph"] >= 1
 
-        # Mutate both a packed bias and a standalone pre-transposed weight in place.
+        # Mutate both a packed bias and a standalone weight in place.
         mod.fc1.weight.mul_(0.5)
         mod.q.bias.add_(0.25)
         x2 = torch.randn((1, 77, 512), device="cuda", dtype=torch.float32)

@@ -12,8 +12,8 @@
 import math
 from jittor._core.var import device_scope_like
 from .base import Distribution
-from .discrete import Bernoulli, Categorical, OneHotCategorical
-from ._utils import (_bshape, _full_shape, _norm_sample_shape, _log_temperature,
+from .discrete import Bernoulli, Categorical, OneHotCategorical, _binary_logits
+from ._utils import (_as_var, _bshape, _full_shape, _norm_sample_shape, _log_temperature,
                      _softplus, _no_closed_form)
 
 
@@ -34,11 +34,11 @@ class LogitRelaxedBernoulli(Distribution):
             raise ValueError("RelaxedBernoulli requires probs or logits")
         self.temperature = temperature
         if logits is not None:
-            self.logits = logits
-            self.probs = jt.sigmoid(logits)
+            self.logits = _as_var(logits)
+            self.probs = jt.sigmoid(self.logits)
         else:
-            self.probs = probs
-            self.logits = jt.safe_log(probs) - jt.safe_log(1 - probs)
+            self.probs = _as_var(probs)
+            self.logits = _binary_logits(self.probs)
         self.batch_shape = _bshape(logits if logits is not None else probs)
         self.event_shape = ()
 
@@ -71,7 +71,15 @@ class RelaxedBernoulli(Bernoulli):
 
     def rsample(self, sample_shape=None):
         import jittor as jt
-        return jt.sigmoid(self.base_dist.rsample(sample_shape))
+        probs = jt.sigmoid(self.base_dist.rsample(sample_shape))
+        dname = str(probs.dtype).replace("torch.", "")
+        tiny, eps = {
+            "float64": (2.2250738585072014e-308, 2.220446049250313e-16),
+            "float32": (1.1754943508222875e-38, 1.1920928955078125e-07),
+            "float16": (6.103515625e-05, 9.765625e-04),
+            "bfloat16": (1.1754943508222875e-38, 7.8125e-03),
+        }.get(dname, (1.1754943508222875e-38, 1.1920928955078125e-07))
+        return jt.clamp(probs, min_v=tiny, max_v=1.0 - eps)
 
     def _sample_impl(self, sample_shape=None):
         # Must be spelled out: this class derives from the DISCRETE Bernoulli,

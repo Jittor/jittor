@@ -3,7 +3,18 @@
 import operator
 
 from jittor._core.dtypes import dtype_name
-from jittor._runtime.dispatch import dispatch_context
+from jittor._runtime.dispatch import backend_op, dispatch_context
+
+_BACKEND_PAD4D = backend_op("pad4d")
+_PAD_ND_CUDA = None
+
+
+def _get_pad_nd_cuda():
+    global _PAD_ND_CUDA
+    if _PAD_ND_CUDA is None:
+        from jittor.backends.cuda.kernels.nn.pad_nd_cuda import _pad_nd_cuda
+        _PAD_ND_CUDA = _pad_nd_cuda
+    return _PAD_ND_CUDA
 
 from ..backends import hooks as _backend_hooks
 from ._layout import channels_last_source, channels_last_view
@@ -71,10 +82,15 @@ def pad(x, padding=None, mode="constant", value=0, pad=None):
     # ``padding``. Keep both spellings on the canonical function.
     if padding is None:
         padding = pad
-    assert mode in ("constant", "replicate", "reflect", "circular"), (
-        "only support constant,replicate,reflect,circular pad"
-    )
-    assert len(padding) % 2 == 0 and len(padding) // 2 <= x.ndim
+    if mode not in ("constant", "replicate", "reflect", "circular"):
+        raise jt.JittorValueError(
+            f"pad: unsupported mode {mode!r}; expected one of 'constant', 'replicate', 'reflect', 'circular'"
+        )
+    if len(padding) % 2 != 0 or len(padding) // 2 > x.ndim:
+        raise jt.JittorValueError(
+            f"pad: padding length ({len(padding)}) must be even and at most 2 * input.ndim ({2 * x.ndim}), "
+            f"got padding={padding} for input shape {list(x.shape)}"
+        )
 
     # Widths are shape metadata. Normalize before either backend dispatch or
     # reindex expression construction; formatting a Var is not an index, and
@@ -105,16 +121,78 @@ def pad(x, padding=None, mode="constant", value=0, pad=None):
             if result is not None:
                 return result
 
-    backend = dispatch_context(x).backend if mode in ("constant", "replicate") else None
-    if backend == "acl":
-        result = _concat_pad(x, left, right, mode, value)
+    if mode in ("reflect", "replicate", "circular"):
+        from ..._runtime.dispatch import try_dispatch
+        result = try_dispatch("nn.spatial_pad", x, padding, mode)
         if result is not None:
             return result
+
+    backend = dispatch_context(x).backend if mode in ("constant", "replicate", "circular") else None
+    if backend == "acl":
+        if mode == "circular" and all(w >= 0 for w in padding):
+            cur = x
+            ok = True
+            for axis in range(cur.ndim - 1, -1, -1):
+                pl, pr = left[axis], right[axis]
+                if pl == 0 and pr == 0:
+                    continue
+                sz = int(cur.shape[axis])
+                if sz <= 0 or pl > sz or pr > sz:
+                    ok = False
+                    break
+                parts = []
+                if pl > 0:
+                    sl = [slice(None)] * cur.ndim
+                    sl[axis] = slice(sz - pl, sz)
+                    parts.append(cur[tuple(sl)])
+                parts.append(cur)
+                if pr > 0:
+                    sr = [slice(None)] * cur.ndim
+                    sr[axis] = slice(0, pr)
+                    parts.append(cur[tuple(sr)])
+                cur = jt.concat(parts, dim=axis)
+            if ok:
+                return cur
+        else:
+            result = _concat_pad(x, left, right, mode, value)
+            if result is not None:
+                return result
 
     # Spatial padding can run in storage order, keeping the channel axis
     # contiguous for the next convolution.
     source = (channels_last_source(x)
               if backend == "cuda" and mode == "constant" and len(padding) <= 4 else None)
+    if (
+        source is None
+        and x.ndim == 4
+        and len(padding) in (2, 4)
+        and all(w >= 0 for w in padding)
+    ):
+        pl = int(padding[0])
+        pr = int(padding[1])
+        pt = int(padding[2]) if len(padding) == 4 else 0
+        pb_pad = int(padding[3]) if len(padding) == 4 else 0
+        in_h = int(x.shape[2])
+        in_w = int(x.shape[3])
+        pad_ok = (
+            mode == "constant"
+            or (mode == "replicate" and in_h > 0 and in_w > 0)
+            or (mode == "reflect" and pl < in_w and pr < in_w and pt < in_h and pb_pad < in_h)
+            or (
+                mode == "circular"
+                and in_h > 0 and in_w > 0
+                and pl <= in_w and pr <= in_w and pt <= in_h and pb_pad <= in_h
+            )
+        )
+        if pad_ok:
+            _pm = 0 if mode == "constant" else (1 if mode == "replicate" else (2 if mode == "reflect" else 3))
+            res = _BACKEND_PAD4D(x, pl, pr, pt, pb_pad, _pm, 0.0 if value is None else float(value))
+            if res is not None:
+                return res
+    if source is None and x.ndim in (3, 5) and all(w >= 0 for w in padding):
+        res = _get_pad_nd_cuda()(x, padding, mode, value)
+        if res is not None:
+            return res
     if source is not None:
         x = source
         left = [left[i] for i in (0, 2, 3, 1)]
@@ -144,17 +222,21 @@ def pad(x, padding=None, mode="constant", value=0, pad=None):
                 )
             )
         else:
-            out_dims.append(
-                "i{0}<({1}) ? ({2})+i{0} : i{0} > ({3}) ? i{0}-({4}) : i{0}-({1})".format(
-                    index,
-                    before,
-                    size - before,
-                    size + before - 1,
-                    size + before,
+            c0 = max(0, -int(before))
+            c1 = int(size) - max(0, -int(after))
+            span = c1 - c0
+            p_left = max(0, int(before))
+            if span <= 0:
+                out_dims.append("0")
+            else:
+                out_dims.append(
+                    "({0})+((((i{1}-({2}))%({3}))+({3}))%({3}))".format(
+                        c0, index, p_left, span
+                    )
                 )
-            )
 
-    result = x.reindex(out_shape, out_dims, overflow_value=float(value))
+    overflow_val = 0.0 if value is None else float(value)
+    result = x.reindex(out_shape, out_dims, overflow_value=overflow_val)
     return channels_last_view(result) if source is not None else result
 
 

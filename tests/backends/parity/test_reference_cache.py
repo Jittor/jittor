@@ -137,6 +137,34 @@ def test_key_material_carries_the_fingerprint():
     assert reference_cache.source_fingerprint() in _material()
 
 
+def test_default_source_fingerprint_covers_repo_src_and_backends(tmp_path, monkeypatch):
+    fake_repo = tmp_path / "repo"
+    for rel, content in (
+        ("python/jittor/mod.py", "x = 1\n"),
+        ("src/core.cc", "int core() { return 1; }\n"),
+        ("backends/cuda/kernel.cu", "__global__ void k() {}\n"),
+    ):
+        target = fake_repo / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+
+    monkeypatch.setattr(reference_cache, "REPO_ROOT", fake_repo)
+    monkeypatch.setattr(reference_cache, "_fingerprint", None)
+    base_fp = reference_cache.source_fingerprint()
+
+    (fake_repo / "src/core.cc").write_text("int core() { return 2; }\n", encoding="utf-8")
+    monkeypatch.setattr(reference_cache, "_fingerprint", None)
+    src_changed_fp = reference_cache.source_fingerprint()
+    assert src_changed_fp != base_fp
+
+    (fake_repo / "backends/cuda/kernel.cu").write_text(
+        "__global__ void k() { __syncthreads(); }\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(reference_cache, "_fingerprint", None)
+    backend_changed_fp = reference_cache.source_fingerprint()
+    assert backend_changed_fp != src_changed_fp
+
+
 # ------------------------------------------------------------ round trip
 
 def _cache(tmp_path, name="unit"):

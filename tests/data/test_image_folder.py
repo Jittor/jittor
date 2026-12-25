@@ -6,6 +6,10 @@
 # file 'LICENSE.txt', which is part of this source code package.
 # ***************************************************************
 
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from PIL import Image
 import jittor as jt
 import unittest
 import os
@@ -41,6 +45,32 @@ def setUpModule():
             transforms.ToTensor(),
             normalize,
         ]))
+
+
+class TestImageFolderPaths(unittest.TestCase):
+    def test_nested_images_keep_their_paths_and_top_level_labels(self):
+        samples = [
+            ("apple/same.png", 0, 10),
+            ("apple/bag/same.png", 0, 50),
+            ("apple/crate/same.png", 0, 100),
+            ("pear/box/same.png", 1, 150),
+        ]
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name, _, red in samples:
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                Image.new("RGB", (5, 3), (red, 30, 40)).save(path)
+
+            data = jt.dataset.ImageFolder(tmp)
+            self.assertEqual(data.class_to_idx, {"apple": 0, "pear": 1})
+            self.assertEqual(data.imgs, [(str(root / n), i) for n, i, _ in samples])
+            for index, (name, label, red) in enumerate(samples):
+                with self.subTest(name=name):
+                    image, target = data[index]
+                    self.assertEqual(target, label)
+                    self.assertEqual(image.getpixel((0, 0)), (red, 30, 40))
+
 
 @unittest.skipIf(pass_this_test, f"can not run imagenet dataset test: {msg}")
 class TestImageFolder(unittest.TestCase):

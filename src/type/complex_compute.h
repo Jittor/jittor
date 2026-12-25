@@ -19,6 +19,21 @@ namespace jittor {
 #define JT_CPLX_HD
 #endif
 
+inline JT_CPLX_HD bool jt_cplx_isfinite(float v) {
+#ifdef __CUDA_ARCH__
+    return isfinite(v);
+#else
+    return std::isfinite(v);
+#endif
+}
+inline JT_CPLX_HD bool jt_cplx_isfinite(double v) {
+#ifdef __CUDA_ARCH__
+    return isfinite(v);
+#else
+    return std::isfinite(v);
+#endif
+}
+
 struct complex64 {
     float real, imag;
     JT_CPLX_HD complex64() : real(0), imag(0) {}
@@ -33,14 +48,30 @@ inline JT_CPLX_HD complex64 operator*(complex64 a, complex64 b) {
     return complex64(a.real*b.real - a.imag*b.imag, a.real*b.imag + a.imag*b.real);
 }
 inline JT_CPLX_HD complex64 operator/(complex64 a, complex64 b) {
-    // Smith's algorithm: scale by the larger component of b instead of
-    // forming |b|^2, which overflows from |b| ~ 1e19 (1e154 for double) and
-    // underflows below the square root of the smallest normal number.
-    if (::fabsf(b.real) >= ::fabsf(b.imag)) {
-        if (b.real == 0) {  // b == 0: the unscaled formula's 0/0 and x/0
-            float d = b.real*b.real + b.imag*b.imag;
-            return complex64((a.real*b.real + a.imag*b.imag)/d, (a.imag*b.real - a.real*b.imag)/d);
+    // Scaled Smith's algorithm: prescale by exact powers of 2 when either
+    // operand is near FLT_MAX or subnormal so neither numerator nor Smith's
+    // denominator (b_hi + b_lo * r) can overflow or underflow for finite results.
+    float ar = ::fabsf(a.real), ai = ::fabsf(a.imag);
+    float br = ::fabsf(b.real), bi = ::fabsf(b.imag);
+    float amax = ar >= ai ? ar : ai;
+    float bmax = br >= bi ? br : bi;
+    if (bmax == 0.0f) {  // b == 0: preserve unscaled 0/0 and x/0 semantics
+        float d = b.real*b.real + b.imag*b.imag;
+        return complex64((a.real*b.real + a.imag*b.imag)/d, (a.imag*b.real - a.real*b.imag)/d);
+    }
+    if (jt_cplx_isfinite(amax) && jt_cplx_isfinite(bmax)) {
+        if (amax > 8.0e37f || bmax > 8.0e37f) {
+            a.real *= 0.25f; a.imag *= 0.25f;
+            b.real *= 0.25f; b.imag *= 0.25f;
+            br *= 0.25f; bi *= 0.25f;
+        } else if (bmax < 1.0e-30f && amax < 1.0e18f) {
+            constexpr float up = 18446744073709551616.0f;  // 2^64
+            a.real *= up; a.imag *= up;
+            b.real *= up; b.imag *= up;
+            br *= up; bi *= up;
         }
+    }
+    if (br >= bi) {
         float r = b.imag / b.real, d = b.real + b.imag*r;
         return complex64((a.real + a.imag*r)/d, (a.imag - a.real*r)/d);
     }
@@ -62,9 +93,21 @@ inline JT_CPLX_HD complex64 jt_cexp(complex64 a) {
     return complex64(e*::cosf(a.imag), e*::sinf(a.imag));        // e^(a+bi)=e^a(cos b + i sin b)
 }
 inline JT_CPLX_HD complex64 jt_clog(complex64 a) {              // log z = ln|z| + i*arg z
-    // ln|z| from hypot: halving the log of a sum of squares overflowed from
-    // |z| ~ 1e19 and underflowed below 1e-19 (1e154 / 1e-154 for double).
-    return complex64(::logf(::hypotf(a.real, a.imag)), ::atan2f(a.imag, a.real));
+    // Compute ln|z| = ln(m) + 0.5 * log1p((mn/m)^2) so finite components whose
+    // hypot exceeds FLT_MAX (e.g. 3e38 + 3e38j) still yield a finite real part.
+    float ax = ::fabsf(a.real), ay = ::fabsf(a.imag);
+    float hi = ax >= ay ? ax : ay;
+    float lo = ax >= ay ? ay : ax;
+    float log_abs;
+    if (hi == 0.0f) {
+        log_abs = ::logf(0.0f);
+    } else if (!jt_cplx_isfinite(hi)) {
+        log_abs = ::logf(::hypotf(a.real, a.imag));
+    } else {
+        float r = lo / hi;
+        log_abs = ::logf(hi) + 0.5f * ::log1pf(r * r);
+    }
+    return complex64(log_abs, ::atan2f(a.imag, a.real));
 }
 inline JT_CPLX_HD complex64 jt_csin(complex64 a) {
     return complex64(::sinf(a.real)*::coshf(a.imag), ::cosf(a.real)*::sinhf(a.imag));
@@ -73,13 +116,31 @@ inline JT_CPLX_HD complex64 jt_ccos(complex64 a) {
     return complex64(::cosf(a.real)*::coshf(a.imag), -::sinf(a.real)*::sinhf(a.imag));
 }
 inline JT_CPLX_HD complex64 jt_csqrt(complex64 a) {             // principal sqrt
-    // t = sqrt((|re| + |z|) / 2) never cancels, and the other component is
-    // |im| / 2t; |z| is a hypot, and the halves are taken before the sum, so
-    // nothing overflows for a representable result.
-    float h = ::hypotf(a.real, a.imag);
-    if (h == 0) return complex64(0, 0);
-    float t = ::sqrtf(0.5f*::fabsf(a.real) + 0.5f*h);
-    float other = 0.5f*::fabsf(a.imag)/t;
+    // Prescale by exact powers of 2 before hypot when inputs approach FLT_MAX
+    // or subnormal range so hypot never overflows to Inf for finite inputs.
+    float ax = ::fabsf(a.real), ay = ::fabsf(a.imag);
+    if (ax == 0.0f && ay == 0.0f) return complex64(0.0f, 0.0f);
+    float t;
+    if (jt_cplx_isfinite(ax) && jt_cplx_isfinite(ay)) {
+        if (ax > 8.0e37f || ay > 8.0e37f) {
+            float sx = ax * 0.25f, sy = ay * 0.25f;
+            float h = ::hypotf(sx, sy);
+            t = 2.0f * ::sqrtf(0.5f * sx + 0.5f * h);
+        } else if (ax < 1.0e-30f && ay < 1.0e-30f) {
+            constexpr float up = 18446744073709551616.0f;       // 2^64
+            constexpr float inv_sqrt_up = 2.3283064365386963e-10f; // 2^-32
+            float sx = ax * up, sy = ay * up;
+            float h = ::hypotf(sx, sy);
+            t = inv_sqrt_up * ::sqrtf(0.5f * sx + 0.5f * h);
+        } else {
+            float h = ::hypotf(ax, ay);
+            t = ::sqrtf(0.5f * ax + 0.5f * h);
+        }
+    } else {
+        float h = ::hypotf(ax, ay);
+        t = ::sqrtf(0.5f * ax + 0.5f * h);
+    }
+    float other = 0.5f * ay / t;
     float re = a.real >= 0 ? t : other;
     float im = a.real >= 0 ? other : t;
     return complex64(re, a.imag < 0 ? -im : im);
@@ -151,14 +212,30 @@ inline JT_CPLX_HD complex128 operator*(complex128 a, complex128 b) {
     return complex128(a.real*b.real - a.imag*b.imag, a.real*b.imag + a.imag*b.real);
 }
 inline JT_CPLX_HD complex128 operator/(complex128 a, complex128 b) {
-    // Smith's algorithm: scale by the larger component of b instead of
-    // forming |b|^2, which overflows from |b| ~ 1e19 (1e154 for double) and
-    // underflows below the square root of the smallest normal number.
-    if (::fabs(b.real) >= ::fabs(b.imag)) {
-        if (b.real == 0) {  // b == 0: the unscaled formula's 0/0 and x/0
-            double d = b.real*b.real + b.imag*b.imag;
-            return complex128((a.real*b.real + a.imag*b.imag)/d, (a.imag*b.real - a.real*b.imag)/d);
+    // Scaled Smith's algorithm: prescale by exact powers of 2 when either
+    // operand is near DBL_MAX or subnormal so neither numerator nor Smith's
+    // denominator (b_hi + b_lo * r) can overflow or underflow for finite results.
+    double ar = ::fabs(a.real), ai = ::fabs(a.imag);
+    double br = ::fabs(b.real), bi = ::fabs(b.imag);
+    double amax = ar >= ai ? ar : ai;
+    double bmax = br >= bi ? br : bi;
+    if (bmax == 0.0) {  // b == 0: preserve unscaled 0/0 and x/0 semantics
+        double d = b.real*b.real + b.imag*b.imag;
+        return complex128((a.real*b.real + a.imag*b.imag)/d, (a.imag*b.real - a.real*b.imag)/d);
+    }
+    if (jt_cplx_isfinite(amax) && jt_cplx_isfinite(bmax)) {
+        if (amax > 4.0e307 || bmax > 4.0e307) {
+            a.real *= 0.25; a.imag *= 0.25;
+            b.real *= 0.25; b.imag *= 0.25;
+            br *= 0.25; bi *= 0.25;
+        } else if (bmax < 1.0e-290 && amax < 1.0e150) {
+            constexpr double up = 1.3407807929942597e154;  // 2^512
+            a.real *= up; a.imag *= up;
+            b.real *= up; b.imag *= up;
+            br *= up; bi *= up;
         }
+    }
+    if (br >= bi) {
         double r = b.imag / b.real, d = b.real + b.imag*r;
         return complex128((a.real + a.imag*r)/d, (a.imag - a.real*r)/d);
     }
@@ -178,7 +255,19 @@ inline JT_CPLX_HD complex128 jt_cexp(complex128 a) {
     return complex128(e*::cos(a.imag), e*::sin(a.imag));
 }
 inline JT_CPLX_HD complex128 jt_clog(complex128 a) {
-    return complex128(::log(::hypot(a.real, a.imag)), ::atan2(a.imag, a.real));
+    double ax = ::fabs(a.real), ay = ::fabs(a.imag);
+    double hi = ax >= ay ? ax : ay;
+    double lo = ax >= ay ? ay : ax;
+    double log_abs;
+    if (hi == 0.0) {
+        log_abs = ::log(0.0);
+    } else if (!jt_cplx_isfinite(hi)) {
+        log_abs = ::log(::hypot(a.real, a.imag));
+    } else {
+        double r = lo / hi;
+        log_abs = ::log(hi) + 0.5 * ::log1p(r * r);
+    }
+    return complex128(log_abs, ::atan2(a.imag, a.real));
 }
 inline JT_CPLX_HD complex128 jt_csin(complex128 a) {
     return complex128(::sin(a.real)*::cosh(a.imag), ::cos(a.real)*::sinh(a.imag));
@@ -187,10 +276,29 @@ inline JT_CPLX_HD complex128 jt_ccos(complex128 a) {
     return complex128(::cos(a.real)*::cosh(a.imag), -::sin(a.real)*::sinh(a.imag));
 }
 inline JT_CPLX_HD complex128 jt_csqrt(complex128 a) {
-    double h = ::hypot(a.real, a.imag);
-    if (h == 0) return complex128(0, 0);
-    double t = ::sqrt(0.5*::fabs(a.real) + 0.5*h);
-    double other = 0.5*::fabs(a.imag)/t;
+    double ax = ::fabs(a.real), ay = ::fabs(a.imag);
+    if (ax == 0.0 && ay == 0.0) return complex128(0.0, 0.0);
+    double t;
+    if (jt_cplx_isfinite(ax) && jt_cplx_isfinite(ay)) {
+        if (ax > 4.0e307 || ay > 4.0e307) {
+            double sx = ax * 0.25, sy = ay * 0.25;
+            double h = ::hypot(sx, sy);
+            t = 2.0 * ::sqrt(0.5 * sx + 0.5 * h);
+        } else if (ax < 1.0e-290 && ay < 1.0e-290) {
+            constexpr double up = 1.3407807929942597e154;        // 2^512
+            constexpr double inv_sqrt_up = 8.636168555094445e-78; // 2^-256
+            double sx = ax * up, sy = ay * up;
+            double h = ::hypot(sx, sy);
+            t = inv_sqrt_up * ::sqrt(0.5 * sx + 0.5 * h);
+        } else {
+            double h = ::hypot(ax, ay);
+            t = ::sqrt(0.5 * ax + 0.5 * h);
+        }
+    } else {
+        double h = ::hypot(ax, ay);
+        t = ::sqrt(0.5 * ax + 0.5 * h);
+    }
+    double other = 0.5 * ay / t;
     double re = a.real >= 0 ? t : other;
     double im = a.real >= 0 ? other : t;
     return complex128(re, a.imag < 0 ? -im : im);

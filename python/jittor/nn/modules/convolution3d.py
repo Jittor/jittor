@@ -46,7 +46,7 @@ class Conv3d(jt.Module):
     #: Class default, so a subclass that skips ``__init__`` still convolves.
     padding_mode = 'zeros'
 
-    def __init__(self, in_channels, out_channels, kernel_size, stride=1, padding=0, dilation=1, groups=1, bias=True, padding_mode='zeros'):
+    def __init__(self, in_channels, out_channels, kernel_size, stride=1, padding=0, dilation=1, groups=1, bias=True, padding_mode='zeros', device=None, dtype=None):
         _check_padding_options(padding, padding_mode, _triple(stride))
         self.padding_mode = padding_mode
         self.in_channels = in_channels

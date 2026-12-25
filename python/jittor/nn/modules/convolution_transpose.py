@@ -3,9 +3,7 @@
 import math
 
 import jittor as jt
-from jittor._runtime.dispatch import select_kernel
-
-from ..functional._amp import bias_for_compute_dtype
+from ..functional.convolution_transpose import _compute_output_padding
 
 
 class ConvTranspose(jt.Module):
@@ -44,78 +42,23 @@ class ConvTranspose(jt.Module):
         else:
             self.bias = None
 
-    def execute(self, x):
+    def execute(self, x, output_size=None):
+        unbatched = x.dim() == 3
+        if unbatched:
+            x = x.unsqueeze(0)
         if x.dim() != 4:
-            raise jt.JittorShapeError(f'Expected 4D (batched) input to conv_transpose2d, but got input of size: {list(x.shape)}')
-        kernel = select_kernel("conv_transpose2d", x, self.weight, self.bias,
-                               self.stride, self.padding, self.output_padding,
-                               self.dilation, self.groups)
-        if kernel is not None:
-            return kernel(x, self.weight, self.bias, self.stride, self.padding,
-                          self.output_padding, self.dilation, self.groups)
-        if self.groups == 1:
-            N,C,H,W = x.shape
-            i,o,h,w = self.weight.shape
-            assert C==i
-            stride_h, stride_w = self.stride
-            padding_h, padding_w = self.padding
-            dilation_h, dilation_w = self.dilation
-
-            h_out = (H-1) * stride_h + self.output_padding[0] - 2*padding_h + 1 + (h-1)*dilation_h
-            w_out = (W-1) * stride_w + self.output_padding[1] - 2*padding_w + 1 + (w-1)*dilation_w
-            out_shape = (N, o, h_out, w_out)
-            shape = (N, i, o, H, W, h, w)
-            xx = x.broadcast(shape, (2, 5, 6)) # i,h,w
-            ww = self.weight.broadcast(shape, (0, 3, 4)) # N,H,W
-            y = (ww*xx).reindex_reduce("add", out_shape, [
-                'i0', # N
-                'i2', # o
-                f'i3*{stride_h}-{padding_h}+i5*{dilation_h}', # Hid+Khid
-                f'i4*{stride_w}-{padding_w}+i6*{dilation_w}', # Wid+KWid
-            ])
-            if self.bias is not None:
-                b = bias_for_compute_dtype(y, self.bias).broadcast(y.shape, [0,2,3])
-                y = y + b
-            return y
-        else:
-            N,C,H,W = x.shape
-            Kh, Kw = self.kernel_size
-            i,o,h,w = self.weight.shape
-            oc = self.out_channels
-            G = self.groups
-            CpG = C // G # channels per group
-            assert C==self.in_channels
-            stride_h, stride_w = self.stride
-            padding_h, padding_w = self.padding
-            dilation_h, dilation_w = self.dilation
-
-            oh = (H-1) * stride_h + self.output_padding[0] - 2*padding_h + 1 + (h-1)*dilation_h
-            ow = (W-1) * stride_w + self.output_padding[1] - 2*padding_w + 1 + (w-1)*dilation_w
-            out_shape = (N, oc, oh, ow)
-            shape = [N,G,oc//G,CpG,oh,ow,Kh,Kw]
-            xx = x.reindex(shape, [
-                'i0',
-                f'i1*{oc//G}+i2',
-                'i4',
-                'i5'
-            ])
-            ww = self.weight.reindex(shape, [
-                f'i1*{oc//G}+i2',
-                'i3',
-                'i6',
-                'i7'
-            ])
-            ww.compile_options = xx.compile_options = {"G":G,"C":C}
-            y = (ww*xx).reindex_reduce("add", out_shape, [
-                'i0', # Nid
-                f'i1*{CpG}+i3', # Gid
-                f'i4*{self.stride[0]}-{self.padding[0]}+i6*{self.dilation[0]}', # Hid+Khid
-                f'i5*{self.stride[1]}-{self.padding[1]}+i7*{self.dilation[1]}', # Wid+KWid
-            ])
-            if self.bias is not None:
-                b = bias_for_compute_dtype(y, self.bias).broadcast(y.shape, [0,2,3])
-                y = y + b
-            return y
+            raise jt.JittorShapeError(f'Expected 3D (unbatched) or 4D (batched) input to conv_transpose2d, but got input of size: {list(x.shape)}')
+        output_padding = (
+            _compute_output_padding(
+                x.shape[2:], output_size, self.stride, self.padding,
+                self.kernel_size, 2, self.dilation,
+            )
+            if output_size is not None
+            else self.output_padding
+        )
+        y = jt.nn.conv_transpose2d(x, self.weight, self.bias, self.stride, self.padding,
+                                   output_padding, self.groups, self.dilation)
+        return y.squeeze(0) if unbatched else y
 
 
 class ConvTranspose3d(jt.Module):
@@ -126,8 +69,11 @@ class ConvTranspose3d(jt.Module):
 
         # added
         self.dilation = dilation
+        self.groups = groups
         self.group = groups
-        assert groups==1, "Group conv not supported yet."
+        assert groups > 0, f"groups must be a positive integer, got {groups}"
+        assert in_channels % groups == 0, "in_channels must be divisible by groups"
+        assert out_channels % groups == 0, "out_channels must be divisible by groups"
 
         self.kernel_size = kernel_size if isinstance(kernel_size, tuple) else (kernel_size, kernel_size, kernel_size)
         self.stride = stride if isinstance(stride, tuple) else (stride, stride, stride)
@@ -144,7 +90,7 @@ class ConvTranspose3d(jt.Module):
             self.output_padding[2] < max(self.stride[2], self.dilation[2]), \
             "output padding must be smaller than max(stride, dilation)"
 
-        self.weight = jt.nn.init.invariant_uniform((in_channels, out_channels) + self.kernel_size, dtype="float")
+        self.weight = jt.nn.init.invariant_uniform((in_channels, out_channels // groups) + self.kernel_size, dtype="float")
         if bias:
             fan=1
             for i in self.weight.shape[1:]:
@@ -154,5 +100,17 @@ class ConvTranspose3d(jt.Module):
         else:
             self.bias = None
 
-    def execute(self, x):
-        return jt.nn.conv_transpose3d(x, self.weight, self.bias, self.stride, self.padding, self.output_padding, self.group, self.dilation)
+    def execute(self, x, output_size=None):
+        unbatched = x.dim() == 4
+        if unbatched:
+            x = x.unsqueeze(0)
+        output_padding = (
+            _compute_output_padding(
+                x.shape[2:], output_size, self.stride, self.padding,
+                self.kernel_size, 3, self.dilation,
+            )
+            if output_size is not None
+            else self.output_padding
+        )
+        y = jt.nn.conv_transpose3d(x, self.weight, self.bias, self.stride, self.padding, output_padding, self.group, self.dilation)
+        return y.squeeze(0) if unbatched else y

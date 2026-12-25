@@ -20,6 +20,16 @@
 
 namespace jittor {
 
+#ifdef HAS_ACCELERATOR
+DECLARE_FLAG(int, keep_graph);
+
+// A kept constant survives other recordings that reuse the pool's scratch.
+static Allocator* array_device_allocator(int device) {
+    Device target{accelerator_backend_id(), device};
+    return keep_graph ? get_regular_allocator(target, false) : get_allocator(target, false);
+}
+#endif
+
 ArrayOp::ArrayOp(const void* ptr, NanoVector shape, NanoString dtype)
     : ArrayOp(ArrayArgs{ptr, shape, dtype}) {}
 
@@ -34,15 +44,21 @@ ArrayOp::ArrayOp(ArrayArgs&& args) {
         output->set_flag(VarFlags::_is_scalar);
         output->set_flag(VarFlags::_is_constant);
     }
+    // A meta constant records only shape/dtype; even staging storage would
+    // allocate data that can never be read or executed.
+    if (output->is_meta) return;
     #ifdef HAS_ACCELERATOR
     // Fused scalar values are emitted inside generated kernels on both backends.
     const bool device_array = construction_target_backend() != BackendId::Cpu;
+    const int target_dev = output->placement.explicit_backend
+        ? output->placement.device.index : output->device_id;
     if (device_array && output->flag(VarFlags::_force_fuse))
         set_flag(OpFlags::_cuda, 1);
-    if (device_array && !save_mem && !use_pinned_host_memory()) {
+    if (device_array && !save_mem && !use_pinned_host_memory()
+            && !output->flag(VarFlags::_force_fuse)) {
         set_flag(OpFlags::_cpu, 0);
         set_flag(OpFlags::_cuda, 1);
-        if (!output->flag(VarFlags::_force_fuse)) {
+        if (target_dev == cuda_dual_device_allocator.device()) {
             // free prev allocation first
             event_queue.flush();
             // alloc new allocation
@@ -101,15 +117,37 @@ void ArrayOp::run() {
     #ifdef HAS_ACCELERATOR
     if (allocation.allocator == &cuda_dual_allocator) {
         auto host_ptr = cuda_dual_allocator.get_dual_allocation(allocation.allocation).host_ptr;
-        int device = output->device_id;
-        auto copy_stream = backend_stream(
-            {accelerator_backend_id(), device}, BackendStreamKind::Copy);
-        Device target{accelerator_backend_id(), cuda_dual_device_allocator.device()};
-        backend_copy_async(allocation.ptr, target, host_ptr, {}, allocation.size,
-                           copy_stream);
-        backend_default_stream_wait_side(BackendStreamKind::Copy, device, device);
-        // delay free this allocation
-        allocation.allocator = &delay_free;
+        int device = output->placement.explicit_backend
+            ? output->placement.device.index : output->device_id;
+        if (device < 0) device = current_device();
+        if (device == cuda_dual_device_allocator.device()) {
+            auto copy_stream = backend_stream(
+                {accelerator_backend_id(), device}, BackendStreamKind::Copy);
+            Device target{accelerator_backend_id(), cuda_dual_device_allocator.device()};
+            backend_copy_async(allocation.ptr, target, host_ptr, {}, allocation.size,
+                               copy_stream);
+            backend_default_stream_wait_side(BackendStreamKind::Copy, device, device);
+            // delay free this allocation
+            allocation.allocator = &delay_free;
+        } else {
+            Allocator* dev_alloc = array_device_allocator(device);
+            Allocation dev_buf(dev_alloc, allocation.size);
+            backend_copy(dev_buf.ptr, {accelerator_backend_id(), device},
+                         host_ptr, {}, allocation.size, true);
+            allocation.~Allocation();
+            new (&allocation) Allocation(move(dev_buf));
+        }
+    } else if (execution_backend() != BackendId::Cpu && !save_mem
+            && allocation.allocator && !allocation.allocator->is_cuda()) {
+        int device = output->placement.explicit_backend
+            ? output->placement.device.index : output->device_id;
+        if (device < 0) device = current_device();
+        Allocator* dev_alloc = array_device_allocator(device);
+        Allocation dev_buf(dev_alloc, allocation.size);
+        backend_copy(dev_buf.ptr, {accelerator_backend_id(), device},
+                     allocation.ptr, {}, allocation.size, true);
+        allocation.~Allocation();
+        new (&allocation) Allocation(move(dev_buf));
     }
     #endif
     // free prev allocation and move into it
@@ -136,10 +174,7 @@ void ArrayOp::run() {
     if (save_mem || (o->allocator && o->mem_ptr))
         free_var_mem(o);
 
-    o->mem_ptr = allocation.ptr;
-    allocation.ptr = nullptr;
-    o->allocator = allocation.allocator;
-    o->allocation = allocation.allocation;
+    adopt_var_allocation(o, allocation);
     if (save_mem) registe_swap(o);
 }
 

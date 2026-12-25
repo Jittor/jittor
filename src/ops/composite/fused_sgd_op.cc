@@ -19,6 +19,7 @@ FusedSgdOp::FusedSgdOp(
     for (auto value : rate)
         USER_CHECK(value->dtype() == ns_float32 && value->num == 1)
             << "fused_sgd takes its device learning rate as one float32 element";
+    set_flag(OpFlags::_cpu);
     set_flag(OpFlags::_cuda);
     set_flag(OpFlags::_manual_set_vnbb);
     for (uint i=0; i<parameters.size(); ++i) {
@@ -53,8 +54,86 @@ void FusedSgdOp::infer_shape() {
 }
 
 void FusedSgdOp::jit_prepare(JK& jk) {
+    if (execution_backend() == BackendId::Cpu)
+        return;
     jk << "«N=" << parameters.size();
     add_jit_define(jk, "T", parameters[0]->dtype());
+}
+
+namespace {
+
+template <typename T>
+static void run_fused_sgd_cpu_one(
+    Var* param,
+    Var* new_param,
+    Var* vel,
+    Var* new_vel,
+    Var* grad,
+    T lr,
+    T momentum,
+    T weight_decay,
+    T dampening,
+    bool nesterov,
+    bool maximize,
+    bool first_step
+) {
+    const int64 numel = new_param->num;
+    if (numel <= 0) return;
+    const T* p_in = param->ptr<T>();
+    T* p_out = new_param->ptr<T>();
+    const T* g = grad->ptr<T>();
+    const bool plain = momentum == T(0);
+    if (plain) {
+        if (weight_decay == T(0) && !maximize) {
+            #pragma omp parallel for if(numel >= 65536)
+            for (int64 j = 0; j < numel; ++j)
+                p_out[j] = p_in[j] - g[j] * lr;
+        } else {
+            #pragma omp parallel for if(numel >= 65536)
+            for (int64 j = 0; j < numel; ++j) {
+                T pj = p_in[j];
+                T gj = maximize ? -g[j] : g[j];
+                T dp = weight_decay == T(0) ? gj : (gj + pj * weight_decay);
+                p_out[j] = pj - dp * lr;
+            }
+        }
+        return;
+    }
+    const T one_minus_damp = T(1) - dampening;
+    const T* v_in = vel->ptr<T>();
+    T* v_out = new_vel->ptr<T>();
+    #pragma omp parallel for if(numel >= 65536)
+    for (int64 j = 0; j < numel; ++j) {
+        T pj = p_in[j];
+        T gj = maximize ? -g[j] : g[j];
+        T dp = weight_decay == T(0) ? gj : (gj + pj * weight_decay);
+        T vj = first_step ? dp : (v_in[j] * momentum + dp * one_minus_damp);
+        v_out[j] = vj;
+        T upd = nesterov ? (dp + vj * momentum) : vj;
+        p_out[j] = pj - upd * lr;
+    }
+}
+
+} // namespace
+
+void FusedSgdOp::run() {
+    const double eff_lr = rate.size() ? (double)rate[0]->ptr<float>()[0] : lr;
+    for (uint i = 0; i < new_parameters.size(); ++i) {
+        const NanoString dt = new_parameters[i]->dtype();
+        if (dt == ns_float32) {
+            run_fused_sgd_cpu_one<float>(
+                parameters[i], new_parameters[i], velocities[i], new_velocities[i], gradients[i],
+                (float)eff_lr, (float)momentum, (float)weight_decay, (float)dampening,
+                nesterov, maximize, first_step);
+        } else if (dt == ns_float64) {
+            run_fused_sgd_cpu_one<double>(
+                parameters[i], new_parameters[i], velocities[i], new_velocities[i], gradients[i],
+                eff_lr, momentum, weight_decay, dampening,
+                nesterov, maximize, first_step);
+        } else {
+            USER_ERROR << "fused_sgd CPU path supports float32/float64, got " << dt;
+        }
+    }
 }
 
 #else // JIT

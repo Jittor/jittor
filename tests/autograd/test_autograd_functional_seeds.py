@@ -33,6 +33,31 @@ def _scalar(value):
     return jt.array(np.array(value, dtype="float32"))
 
 
+class TestFunctionalSeeds(unittest.TestCase):
+    def test_implicit_unit_seed(self):
+        for shape in ((), (1, 1)):
+            x = jt.array(np.full(shape, 3., dtype="float32"))
+            for product in (jvp, vjp):
+                with self.subTest(shape=shape, product=product.__name__):
+                    _, grad = product(lambda a: a * a, x)
+                    self.assertEqual(tuple(grad.shape), shape)
+                    np.testing.assert_array_equal(grad.numpy(), np.full(shape, 6.))
+
+    def test_vector_requires_explicit_seed(self):
+        for product in (jvp, vjp):
+            with self.assertRaisesRegex(RuntimeError, "single element"):
+                product(lambda a: a * a, jt.array(X))
+
+    def test_jvp_inside_no_grad(self):
+        x = jt.array(X)
+        with jt.no_grad():
+            _, tangent = jvp(lambda a: a * a, x, jt.ones_like(x))
+            self.assertTrue((x * x).is_stop_grad())
+        tangent.sync()
+        self.assertEqual(tangent.location(), "device" if jt.flags.use_cuda else "cpu")
+        np.testing.assert_array_equal(tangent.numpy(), 2 * X)
+
+
 class TestAutogradGradSeedAlignment(unittest.TestCase):
     def test_vjp_skips_non_differentiable_first_output(self):
         """The seed of a dropped output must not slide onto the next one."""
@@ -94,6 +119,15 @@ class TestAutogradGradSeedAlignment(unittest.TestCase):
             results.append(grad.numpy())
         np.testing.assert_allclose(
             results[1], results[0] * 5.0, rtol=1e-5, atol=1e-5)
+
+    def test_jvp_mixed_integer_output(self):
+        import warnings
+
+        with warnings.catch_warnings():
+            warnings.filterwarnings("error", message="requires_grad has no effect.*")
+            _, (dy, di) = jvp(lambda x: (x * x, x.int32()), jt.array(X), jt.ones(X.shape))
+        np.testing.assert_array_equal(dy.numpy(), 2 * X)
+        np.testing.assert_array_equal(di.numpy(), np.zeros_like(X, dtype=np.int32))
 
     def test_jvp_multi_input_is_unchanged(self):
         def func(a, b):

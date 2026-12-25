@@ -123,6 +123,24 @@ class TestMiscShape(unittest.TestCase):
             [[10.0], [26.0], [42.0]],
         )
 
+    def test_chunk_and_cross_oob_dim_raise_index_error(self):
+        # Regression for #616: OOB dim should raise IndexError instead of NanoVector error.
+        x = jt.randn((2, 3))
+        for bad_dim in (2, -3, 5):
+            with self.assertRaises(IndexError):
+                misc.chunk(x, 2, dim=bad_dim)
+            with self.assertRaises(IndexError):
+                misc.cross(x, x, dim=bad_dim)
+
+    def test_norm_doc_and_transpose_stub_overloads(self):
+        # Regressions for #651 (jt.norm docstring) and #657 (jt.transpose .pyi overloads).
+        from pathlib import Path
+        self.assertIsNotNone(jt.norm.__doc__)
+        self.assertIn("dim=-1", jt.norm.__doc__)
+        stub = (Path(__file__).resolve().parents[2] / "python" / "jittor" / "__init__.pyi").read_text(encoding="utf-8")
+        self.assertIn("def transpose(x: Var, *dim: _builtins.int)-> Var: ...", stub)
+        self.assertIn("def transpose(self, *dim: _builtins.int)-> Var: ...", stub)
+
 
 if __name__ == "__main__":
     unittest.main()

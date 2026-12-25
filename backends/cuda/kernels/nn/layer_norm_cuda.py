@@ -6,11 +6,11 @@ import os
 
 import jittor as jt
 from jittor._runtime.core_api import _output_requires_grad, _stop_grad_outputs
-from jittor._runtime.dispatch import dispatch_context, native_rule, optional_kernel
+from jittor._runtime.dispatch import backend_op, dispatch_context, native_rule, optional_kernel
 
 
 _CUDA_EAGER_LN = getattr(jt.core, "_cuda_eager_layer_norm", None)
-_FAST_LN_OP = getattr(jt.core.ops, "fast_layer_norm", None)
+_BACKEND_LAYER_NORM = backend_op("layer_norm")
 _ORIGINAL_JT_CODE = jt.code
 
 
@@ -1401,7 +1401,7 @@ def _layer_norm_no_grad_cuda(
                 eager = _CUDA_EAGER_LN(x, w_arg, b_arg, eps_value)
                 if eager is not None:
                     return eager
-            if _FAST_LN_OP is not None and (w_arg is not None or b_arg is None):
+            if w_arg is not None or b_arg is None:
                 # When an FP32 LayerNorm consumes a pending cast from BF16/FP16
                 # in lazy inference (e.g. FP32LayerNorm returning from an
                 # nn.Module into `* (1 + scale) + shift` or `.type_as(x)`), a
@@ -1419,21 +1419,25 @@ def _layer_norm_no_grad_cuda(
                     and not x.is_finished and x._producer_unary() == "float32"
                 )
                 if w_arg is not None and b_arg is not None:
-                    y = _FAST_LN_OP(x, w_arg, b_arg, eps_value)
-                    if defer_flush:
-                        y = jt.core.ops.multiply(y, jt.float32(1.0).stop_grad())
-                    return _offer_narrow_layer_norm(y, x, normalized_shape, weight, bias, eps)
-                if w_arg is not None:
-                    y = _FAST_LN_OP(x, w_arg, eps_value)
-                    if defer_flush:
-                        y = jt.core.ops.multiply(y, jt.float32(1.0).stop_grad())
-                    return _offer_narrow_layer_norm(y, x, normalized_shape, weight, bias, eps)
-                y = _FAST_LN_OP(x, eps_value)
-                if defer_flush:
-                    y = jt.core.ops.multiply(y, jt.float32(1.0).stop_grad())
-                    y = _offer_narrow_layer_norm(y, x, normalized_shape, weight, bias, eps)
-                y._jt_plain_ln = (x, eps_value)
-                return y
+                    y = _BACKEND_LAYER_NORM(x, w_arg, b_arg, eps_value)
+                    if y is not None:
+                        if defer_flush:
+                            y = jt.core.ops.multiply(y, jt.float32(1.0).stop_grad())
+                        return _offer_narrow_layer_norm(y, x, normalized_shape, weight, bias, eps)
+                elif w_arg is not None:
+                    y = _BACKEND_LAYER_NORM(x, w_arg, eps_value)
+                    if y is not None:
+                        if defer_flush:
+                            y = jt.core.ops.multiply(y, jt.float32(1.0).stop_grad())
+                        return _offer_narrow_layer_norm(y, x, normalized_shape, weight, bias, eps)
+                else:
+                    y = _BACKEND_LAYER_NORM(x, eps_value)
+                    if y is not None:
+                        if defer_flush:
+                            y = jt.core.ops.multiply(y, jt.float32(1.0).stop_grad())
+                            y = _offer_narrow_layer_norm(y, x, normalized_shape, weight, bias, eps)
+                        y._jt_plain_ln = (x, eps_value)
+                        return y
     if scalar_affine:
         scale_value = float(weight)
         offset_value = float(bias)

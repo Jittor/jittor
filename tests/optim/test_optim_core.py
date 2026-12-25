@@ -1062,3 +1062,80 @@ class TestAdanStepSemantics(_OptimCoreBase):
                 msg=f"Adan: a param group added later takes its own first "
                     f"step [{dev}]")
         self._devices(body)
+
+
+class TestAbsentGradientSkipsUpdate(_OptimCoreBase):
+    """Unreachable parameters must not receive weight decay or advance bias correction."""
+
+    def test_adamw_skips_absent_grad_and_advances_step_per_parameter(self):
+        import warnings
+
+        def body(dev):
+            for fused in ((False, True) if dev == "cuda" else (False,)):
+                p = self._param(np.array([1.0, -2.0], dtype="float32"))
+                q = self._param(np.array([1.0, 3.0], dtype="float32"))
+                opt = jt.optim.AdamW(
+                    [p, q], lr=0.1, betas=(0.9, 0.999), weight_decay=0.1, fused=fused
+                )
+                with jt.flag_scope(missing_grad_error=0), warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    opt.step(p.sum())
+                np.testing.assert_array_equal(q.numpy(), np.array([1.0, 3.0], dtype="float32"))
+                np.testing.assert_array_equal(
+                    opt.param_groups[0]["m"][1].numpy(), np.zeros(2, dtype="float32")
+                )
+                np.testing.assert_array_equal(
+                    opt.param_groups[0]["values"][1].numpy(), np.zeros(2, dtype="float32")
+                )
+                self.assertEqual(opt.param_groups[0]["param_steps"], [1, 0])
+
+                # Step 2 touches both p and q: q must receive step-1 bias correction.
+                opt.step(p.sum() + q.sum())
+                self.assertEqual(opt.param_groups[0]["param_steps"], [2, 1])
+
+                q_ref = self._param(np.array([1.0, 3.0], dtype="float32"))
+                opt_ref = jt.optim.AdamW(
+                    [q_ref], lr=0.1, betas=(0.9, 0.999), weight_decay=0.1, fused=fused
+                )
+                opt_ref.step(q_ref.sum())
+                self.assertEqual(
+                    q, q_ref, atol=self.TOL, rtol=self.TOL,
+                    msg=f"AdamW(fused={fused}) delayed first step for q [{dev}]",
+                )
+        self._devices(body)
+
+    def test_sibling_optimizers_skip_absent_grad_without_weight_decay(self):
+        import warnings
+
+        def body(dev):
+            for name, make_opt in (
+                ("Adam", lambda ps: jt.optim.Adam(ps, lr=0.1, weight_decay=0.1)),
+                ("RMSprop", lambda ps: jt.optim.RMSprop(ps, lr=0.1, weight_decay=0.1)),
+                ("Adagrad", lambda ps: jt.optim.Adagrad(ps, lr=0.1, weight_decay=0.1)),
+                ("Adan", lambda ps: jt.optim.Adan(ps, lr=0.1, weight_decay=0.1)),
+            ):
+                p = self._param(np.array([1.0, -2.0], dtype="float32"))
+                q = self._param(np.array([1.0, 3.0], dtype="float32"))
+                opt = make_opt([p, q])
+                with jt.flag_scope(missing_grad_error=0), warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    opt.step(p.sum())
+                np.testing.assert_array_equal(
+                    q.numpy(), np.array([1.0, 3.0], dtype="float32"),
+                    err_msg=f"{name} decayed absent-gradient parameter [{dev}]",
+                )
+        self._devices(body)
+
+    def test_adamw_legacy_state_dict_without_param_steps_resumes_from_n_step(self):
+        p = self._param(np.array([1.0, -2.0], dtype="float32"))
+        opt = jt.optim.AdamW([p], lr=0.1, weight_decay=0.1, fused=False)
+        opt.step(p.sum())
+        state = opt.state_dict()
+        state["defaults"]["param_groups"][0].pop("param_steps", None)
+        p2 = self._param(p.numpy().copy())
+        opt2 = jt.optim.AdamW([p2], lr=0.1, weight_decay=0.1, fused=False)
+        opt2.load_state_dict(state)
+        self.assertEqual(opt2.param_groups[0]["param_steps"], [1])
+        opt.step(p.sum())
+        opt2.step(p2.sum())
+        self.assertEqual(p2, p, atol=self.TOL, rtol=self.TOL)

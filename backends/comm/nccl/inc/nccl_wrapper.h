@@ -25,10 +25,17 @@ namespace jittor {
 #endif
 }
 
+#include "utils/log.h"
+#ifdef IS_ROCM
+#include <hip/hip_runtime.h>
+#include <rccl.h>
+#define JT_NCCL_RUNTIME(name) hip##name
+#else
 #include <cuda_runtime.h>
 #include <nccl.h>
-#include "utils/log.h"
 #include "helper_cuda.h"
+#define JT_NCCL_RUNTIME(name) cuda##name
+#endif
 // nccl_dtype() below takes a NanoString; in the JT_NCCL_NO_MPI build we do not
 // pull in mpi_wrapper.h, so include it here rather than rely on that path.
 #include "type/nano_string.h"
@@ -45,9 +52,29 @@ namespace jittor {
 // `checkCudaErrors(ncclResult_t)` resolves against the cudaError_t overload and
 // fails to compile. Declaring it here, after nccl.h, holds either way: the call
 // in `check` is dependent, so ADL finds this at the point of instantiation.
+#ifndef IS_ROCM
 const char *_cudaGetErrorEnum(ncclResult_t error);
+#endif
 
 namespace jittor {
+
+using NcclStream = JT_NCCL_RUNTIME(Stream_t);
+using NcclEvent = JT_NCCL_RUNTIME(Event_t);
+
+#ifdef IS_ROCM
+inline const char* nccl_error_string(ncclResult_t error) {
+    return ncclGetErrorString(error);
+}
+inline const char* nccl_error_string(hipError_t error) {
+    return hipGetErrorString(error);
+}
+#define checkNcclErrors(expr) do { \
+    auto result = (expr); \
+    CHECK(int(result) == 0) << #expr << nccl_error_string(result); \
+} while (false)
+#else
+#define checkNcclErrors(expr) checkCudaErrors(expr)
+#endif
 
 // Destroys the communicator, reporting a failure instead of raising. Idempotent.
 void nccl_shutdown();
@@ -68,7 +95,7 @@ Python-level scope object is being constructed.
 */
 // Skip the wait only if the communication stream already depends on every
 // producer of the current collective on this device.
-cudaStream_t nccl_stream_begin(bool wait_for_compute = true);
+NcclStream nccl_stream_begin(bool wait_for_compute = true);
 
 /**
 Close out one collective. Takes the operator's input and output because the
@@ -135,6 +162,23 @@ bool nccl_comm_wait();
 vector<VarHolder*> nccl_all_reduce_buckets(const vector<VarHolder*>& gradients,
                                          const vector<int>& bucket_sizes,
                                          bool inplace=false);
+// Submit ordered dense gradient buckets followed by deferred sparse index/value
+// all-gathers in one eager plan with per-bucket completions.
+// @pyjt(nccl_all_reduce_buckets_sparse)
+vector<VarHolder*> nccl_all_reduce_buckets_sparse(
+    const vector<VarHolder*>& gradients,
+    const vector<int>& bucket_sizes,
+    const vector<VarHolder*>& sparse_idx,
+    const vector<VarHolder*>& sparse_val,
+    bool inplace=false);
+// Whether all ranks are local on one host and lack GPU-to-GPU P2P access
+// (host-staged SHM transport).
+// @pyjt(nccl_is_local_host_shm)
+bool nccl_is_local_host_shm();
+// Lock-free host-memory all-gather of small int64 metadata vectors across
+// local ranks (0 GPU stream sync). Returns {} if local host SHM is unavailable.
+// @pyjt(nccl_host_allgather_int64)
+vector<int64> nccl_host_allgather_int64(const vector<int64>& local_vals);
 // Attach per-bucket completion events to deferred all-reduce outputs and
 // return ordered wait nodes (one per bucket), keeping rank-stable launch order.
 // @pyjt(nccl_wait_buckets)
@@ -171,6 +215,16 @@ than only for the host-side launch.
 // @pyjt(nccl_p2p_sync)
 void nccl_p2p_sync();
 
+// Direct eager in-place / direct-destination NCCL collectives for materialized
+// contiguous CUDA tensors without pending destination readers. Return false to
+// fall back to the lazy collective op path.
+// @pyjt(nccl_direct_all_reduce)
+bool nccl_direct_all_reduce(VarHolder* dst, int group_id=0, string op="sum", bool no_grad=false);
+// @pyjt(nccl_direct_all_gather)
+bool nccl_direct_all_gather(VarHolder* out, VarHolder* in, int group_id=0, bool no_grad=false);
+// @pyjt(nccl_direct_reduce_scatter)
+bool nccl_direct_reduce_scatter(VarHolder* out, VarHolder* in, int group_id=0, string op="sum", bool no_grad=false);
+
 /**
 Map a jittor dtype to the NCCL datatype used to send it.
 
@@ -197,7 +251,11 @@ inline ncclDataType_t nccl_broadcast_dtype(NanoString dtype) {
 // @pyjt(nccl_get_unique_id)
 vector<int> nccl_get_unique_id();
 // @pyjt(nccl_init_with_unique_id)
-void nccl_init_with_unique_id(vector<int> unique_id);
+void nccl_init_with_unique_id(vector<int> unique_id, bool defer_device=false);
+// @pyjt(nccl_cancel_pending_init)
+bool nccl_cancel_pending_init();
+// @pyjt(nccl_comm_device)
+int nccl_comm_device();
 
 /**
 Create and query NCCL process groups.

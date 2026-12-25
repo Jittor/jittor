@@ -604,6 +604,8 @@ class TestOptionalPointerPacking(unittest.TestCase):
 
         class Driver:
             arch = 89
+            is_rocm = False
+            warp_size = 32
 
             def ensure_ctx(self):
                 pass
@@ -1218,8 +1220,13 @@ class TestTheLaunchBarrierNamesItsOperands(unittest.TestCase):
 
     def test_pending_output_view_preserves_its_base_snapshot(self):
         self._prepare()
+        self._check_output_view_snapshot(eager_views=0)
+        self._check_output_view_snapshot(eager_views=1)
+
+    def _check_output_view_snapshot(self, eager_views):
         n, block = 32, 32
-        with jt.flag_scope(lazy_execution=1, auto_flush_ops=0), mock.patch.dict(
+        with jt.flag_scope(lazy_execution=1, auto_flush_ops=0,
+                           eager_storage_views=eager_views), mock.patch.dict(
                 os.environ, {"JITTOR_TRITON_FAST_SYNC": "1",
                              "JITTOR_TRITON_SYNC_BEFORE_LAUNCH": "0",
                              "JITTOR_TRITON_SYNC_AFTER_LAUNCH": "0"}):
@@ -1228,7 +1235,12 @@ class TestTheLaunchBarrierNamesItsOperands(unittest.TestCase):
             base.sync(True, False)
             old = base.clone()
             view = base[1:]
-            self.assertEqual(jt.core._first_finished([old, view]), -1)
+            # A slice of a synced base can now be ready at construction.
+            # The pre-launch clone must stay pending in both cases.
+            if eager_views:
+                self.assertEqual(jt.core._first_finished([old, view]), 1)
+            else:
+                self.assertEqual(jt.core._first_finished([old, view]), -1)
             increment = jt.ones((n,), dtype="float32")
             add_kernel[(1,)](view, increment, view, n, BLOCK=block)
             jt.sync([base], True, False)
@@ -1236,6 +1248,545 @@ class TestTheLaunchBarrierNamesItsOperands(unittest.TestCase):
             updated = expected.copy()
             updated[1:] += 1
             np.testing.assert_array_equal(base.numpy(), updated)
+
+    def test_constexpr_cache_distinguishes_int_and_float(self):
+        self._prepare()
+
+        @triton.jit
+        def add_const(src, dst, C: tl.constexpr):
+            tl.store(dst, tl.load(src) + C)
+
+        src = jt.array([1 << 24], dtype="int32").cuda()
+        dst = jt.zeros((1,), dtype="int32").cuda()
+        add_const[(1,)](src, dst, 1)
+        self.assertEqual(int(dst.item()), 16_777_217)
+        add_const[(1,)](src, dst, 1.0)
+        self.assertEqual(int(dst.item()), 16_777_216)
+
+    def test_host_resident_tensor_writes_are_copied_back(self):
+        self._prepare()
+
+        @triton.jit
+        def write_val(dst):
+            tl.store(dst, 7)
+
+        @triton.jit
+        def inc_inplace(src, dst):
+            tl.store(dst, tl.load(src) + 5)
+
+        dst_cpu = jt.zeros((1,), dtype="int32").cpu()
+        write_val[(1,)](dst_cpu)
+        self.assertEqual(int(dst_cpu.item()), 7)
+
+        # Aliased host tensor passed as both input and output must share GPU buffer and write back.
+        alias_cpu = jt.array([10], dtype="int32").cpu()
+        inc_inplace[(1,)](alias_cpu, alias_cpu)
+        self.assertEqual(int(alias_cpu.item()), 15)
+
+        # View of a host tensor writes back into its base tensor.
+        base_cpu = jt.zeros((3,), dtype="int32").cpu()
+        view_cpu = base_cpu[1:2]
+        write_val[(1,)](view_cpu)
+        np.testing.assert_array_equal(base_cpu.numpy(), np.array([0, 7, 0], dtype=np.int32))
+
+    def test_warmup_compiles_without_executing_kernel(self):
+        self._prepare()
+
+        @triton.jit
+        def fill_const(dst):
+            tl.store(dst, 7)
+
+        dst = jt.zeros((1,), dtype="int32").cuda()
+        compiled = fill_const.run(dst, grid=(1,), warmup=True)
+        self.assertIsNotNone(compiled)
+        self.assertEqual(int(dst.item()), 0)
+
+        compiled2 = fill_const.warmup(dst, grid=(1,))
+        self.assertIsNotNone(compiled2)
+        self.assertEqual(int(dst.item()), 0)
+
+    def test_unsigned_64bit_runtime_scalar_across_launchers(self):
+        self._prepare()
+
+        @triton.jit
+        def is_positive_u64(dst, n):
+            tl.store(dst, (n > 0).to(tl.int32))
+
+        val = (1 << 63) + 1
+        for env in (
+            {"JITTOR_TRITON_GRAPH_NODE": "0", "JITTOR_TRITON_FASTLAUNCH": "0"},
+            {"JITTOR_TRITON_GRAPH_NODE": "0", "JITTOR_TRITON_FASTLAUNCH": "1"},
+            {"JITTOR_TRITON_GRAPH_NODE": "1"},
+        ):
+            with mock.patch.dict(os.environ, env), jt.no_grad():
+                dst = jt.zeros((1,), dtype="int32").cuda()
+                is_positive_u64[(1,)](dst, val)
+                self.assertEqual(int(dst.item()), 1, f"failed under env={env}")
+
+    def test_declared_num_warps_and_num_stages_params_eager_and_graph(self):
+        self._prepare()
+
+        @triton.jit
+        def write_meta_params(dst, num_warps: tl.constexpr = 4, num_stages: tl.constexpr = 2):
+            tl.store(dst, num_warps * 100 + num_stages)
+
+        for graph_mode in ("0", "1"):
+            with mock.patch.dict(os.environ, {"JITTOR_TRITON_GRAPH_NODE": graph_mode}), jt.no_grad():
+                dst = jt.zeros((1,), dtype="int32").cuda()
+                write_meta_params[(1,)](dst, num_warps=8, num_stages=5)
+                self.assertEqual(int(dst.item()), 805, f"failed under graph_node={graph_mode}")
+
+    def test_graph_fallback_evaluates_callable_grid_once(self):
+        self._prepare()
+
+        @triton.jit
+        def write_pid_one(dst):
+            tl.store(dst + tl.program_id(0), 1)
+
+        calls = []
+
+        def grid(meta):
+            calls.append(None)
+            return (len(calls),)
+
+        base = jt.zeros((3,), dtype="int32").cuda()
+        view = base[1:]
+        self.assertTrue(view._has_view_provenance())
+        with mock.patch.dict(os.environ, {"JITTOR_TRITON_GRAPH_NODE": "1"}), jt.no_grad():
+            write_pid_one[grid](view)
+        self.assertEqual(len(calls), 1)
+        np.testing.assert_array_equal(base.numpy(), np.array([0, 1, 0], dtype=np.int32))
+
+    def test_zero_sized_grid_is_noop_across_launchers(self):
+        self._prepare()
+
+        @triton.jit
+        def fill_seven(dst):
+            tl.store(dst, 7)
+
+        for env in (
+            {"JITTOR_TRITON_GRAPH_NODE": "0", "JITTOR_TRITON_FASTLAUNCH": "0"},
+            {"JITTOR_TRITON_GRAPH_NODE": "0", "JITTOR_TRITON_FASTLAUNCH": "1"},
+            {"JITTOR_TRITON_GRAPH_NODE": "1"},
+        ):
+            with mock.patch.dict(os.environ, env), jt.no_grad():
+                dst = jt.zeros((1,), dtype="int32").cuda()
+                for empty_grid in ((0,), (2, 0), (1, 1, 0)):
+                    fill_seven[empty_grid](dst)
+                    self.assertEqual(int(dst.item()), 0, f"failed for grid={empty_grid} env={env}")
+
+
+    def test_reentrant_post_compile_hook_batch_ordering(self):
+        self._prepare()
+        from jittor.compat.triton import backend as _tb
+        from jittor.compat.triton import batch as _tbatch
+        from jittor.compat.triton.batch import batch_launches
+
+        runtime = getattr(getattr(triton, "knobs", None), "runtime", None)
+        if runtime is None or not hasattr(runtime, "jit_post_compile_hook"):
+            self.skipTest("triton.knobs.runtime.jit_post_compile_hook unavailable")
+
+        @triton.jit
+        def fill_seven(x):
+            tl.store(x, 7.0)
+
+        @triton.jit
+        def copy_flat(x, out, K: tl.constexpr):
+            tl.store(out, tl.load(x) + K)
+
+        @triton.jit
+        def copy_tuple(pair, K: tl.constexpr):
+            tl.store(pair[1][0], tl.load(pair[0]) + K)
+
+        # Warm fill_seven first so both cold and hot-graph-plan paths are covered.
+        for warm_fill in (False, True):
+            for graph_mode in (None, "0", "1"):
+                for use_tuple in (False, True):
+                    _tb._COMPILE_CACHE.clear()
+                    _tbatch._launch_fields.cache_clear()
+                    if hasattr(fill_seven, "_jt_hot_graph_cache"):
+                        fill_seven._jt_hot_graph_cache.clear()
+
+                    env_updates = {
+                        "JITTOR_TRITON_GUARD": "0",
+                        "JITTOR_TRITON_FASTSYNC": "1",
+                    }
+                    if graph_mode is not None:
+                        env_updates["JITTOR_TRITON_GRAPH_NODE"] = graph_mode
+
+                    prev_lazy = jt.flags.lazy_execution
+                    prev_async = jt.flags.async_execution
+                    prev_replay = jt.flags.auto_graph_replay
+                    prev_hook = runtime.jit_post_compile_hook
+                    try:
+                        jt.flags.lazy_execution = 1
+                        jt.flags.async_execution = 0
+                        jt.flags.auto_graph_replay = 0
+
+                        with mock.patch.dict(os.environ, env_updates, clear=False), jt.no_grad():
+                            if graph_mode is None:
+                                os.environ.pop("JITTOR_TRITON_GRAPH_NODE", None)
+
+                            if warm_fill:
+                                warm_buf = jt.zeros((1,), dtype="float32").cuda()
+                                fill_seven[(1,)](warm_buf)
+                                self.assertAlmostEqual(float(warm_buf.item()), 7.0)
+
+                            x = jt.zeros((1,), dtype="float32").cuda()
+                            out = jt.zeros((1,), dtype="float32").cuda()
+                            hook_calls = []
+
+                            def hook(**kwargs):
+                                if hook_calls:
+                                    return
+                                hook_calls.append(kwargs.get("name"))
+                                fill_seven[(1,)](x)
+
+                            runtime.jit_post_compile_hook = hook
+                            target_kernel = copy_tuple if use_tuple else copy_flat
+                            with batch_launches([target_kernel]):
+                                if use_tuple:
+                                    copy_tuple[(1,)]((x, (out, None)), 0)
+                                else:
+                                    copy_flat[(1,)](x, out, 0)
+
+                            self.assertGreaterEqual(len(hook_calls), 1)
+                            self.assertAlmostEqual(
+                                float(x.item()), 7.0,
+                                msg=f"x wrong for warm_fill={warm_fill} graph={graph_mode} tuple={use_tuple}",
+                            )
+                            self.assertAlmostEqual(
+                                float(out.item()), 7.0,
+                                msg=f"out wrong for warm_fill={warm_fill} graph={graph_mode} tuple={use_tuple}",
+                            )
+                    finally:
+                        runtime.jit_post_compile_hook = prev_hook
+                        jt.flags.lazy_execution = prev_lazy
+                        jt.flags.async_execution = prev_async
+                        jt.flags.auto_graph_replay = prev_replay
+
+
+class TestPointerSignatures(unittest.TestCase):
+    def test_pointer_types_do_not_require_hashable_dtypes(self):
+        from jittor.compat.triton import backend as bridge
+
+        class DType(str):
+            __hash__ = None
+
+        for name, target in (("float32", "*fp32"), ("int32", "*i32")):
+            data = jt.empty((1,), dtype=name)
+            self.assertEqual(bridge._ptr_sig(data), target)
+            for spelling in (name, "torch." + name):
+                arg = types.SimpleNamespace(dtype=DType(spelling))
+                self.assertEqual(bridge._ptr_sig(arg), target)
+        unknown = types.SimpleNamespace(dtype=DType("unsupported_type"))
+        with self.assertRaisesRegex(bridge.JittorTritonError, "unsupported_type"):
+            bridge._ptr_sig(unknown)
+
+
+class TestRocmTritonBridgeContracts(unittest.TestCase):
+    """Host-runnable regressions for ROCm fast launch, device restore, and wave sizing."""
+
+    def test_kernel_meta_observes_signature_replacement_and_uncached_defaults(self):
+        import inspect, types
+        from jittor.compat.triton import backend as bridge
+
+        def fn(ptr, BLOCK: "tl.constexpr" = 64):
+            pass
+
+        k = types.SimpleNamespace(fn=fn, signature=inspect.signature(fn))
+        meta1 = bridge._get_kernel_meta(k)
+        self.assertEqual(meta1[4](123), (123, 64))
+
+        fn.__defaults__ = (128,)
+        k.signature = inspect.signature(fn)
+        meta2 = bridge._get_kernel_meta(k)
+        self.assertEqual(meta2[4](123), (123, 128))
+
+        k_uncached = types.SimpleNamespace(fn=fn, signature=None)
+        self.assertEqual(bridge._get_kernel_meta(k_uncached)[4](123), (123, 128))
+        fn.__defaults__ = (256,)
+        self.assertEqual(bridge._get_kernel_meta(k_uncached)[4](123), (123, 256))
+
+    def test_rocm_fast_run_restores_ambient_device_on_cold_compile_and_fallback(self):
+        import ctypes, inspect, types
+        from contextlib import ExitStack
+        from unittest import mock
+        from jittor.compat.triton import backend as bridge
+
+        class FakeVar:
+            is_cuda = True
+            is_finished = True
+            device_id = 1
+            dtype = "float32"
+            device_ptr_ready = 0x1000
+
+            def numel(self):
+                return 4
+
+        class FakeRt:
+            def __init__(self):
+                self.cur = 0
+
+            def cudaGetDevice(self, ptr):
+                ptr._obj.value = self.cur
+                return 0
+
+            def cudaSetDevice(self, dev):
+                self.cur = int(dev.value)
+                return 0
+
+        rt = FakeRt()
+
+        class FakeDriver:
+            is_rocm = True
+            warp_size = 64
+
+            def __init__(self, dev):
+                self.ordinal = dev
+
+            def ensure_ctx(self):
+                rt.cur = self.ordinal
+
+            def check_shared_memory(self, shared):
+                pass
+
+            def get_function(self, cubin, name):
+                return ctypes.c_void_p(0x9999)
+
+            def launch_rocm_fast(self, *args):
+                pass
+
+        def fn(x):
+            pass
+
+        kernel = types.SimpleNamespace(fn=fn, signature=inspect.signature(fn))
+        fake_jt = types.SimpleNamespace(
+            Var=FakeVar,
+            current_device=lambda: 0,
+            sync=lambda *a, **k: None,
+            core=types.SimpleNamespace(_preserve_step_readers=lambda *a, **k: None),
+        )
+        for compile_info, expected_ok in (
+            ({"cubin": b"x", "name": "k", "num_warps": 4, "shared": 0,
+              "scratch": 0, "profile_scratch": 0, "has_scratch": False, "has_profile_scratch": False}, True),
+            ({"cubin": b"x", "name": "k", "num_warps": 4, "shared": 0,
+              "scratch": 16, "profile_scratch": 0, "has_scratch": True, "has_profile_scratch": False}, False),
+        ):
+            rt.cur = 0
+            with ExitStack() as stack:
+                stack.enter_context(mock.patch.object(bridge, "_rocm_fast_env_allowed", return_value=True))
+                stack.enter_context(mock.patch.object(bridge, "_get_jt", return_value=fake_jt))
+                stack.enter_context(mock.patch.object(bridge, "_JT_VAR_TYPE", FakeVar))
+                stack.enter_context(mock.patch.object(bridge, "_FAST_COMPILE_CACHE", {}))
+                stack.enter_context(mock.patch.object(bridge, "_KERNEL_META_CACHE", {}))
+                stack.enter_context(mock.patch.object(bridge, "_ambient_runtime", return_value=rt))
+                stack.enter_context(mock.patch.object(bridge._Driver, "_insts", {1: FakeDriver(1)}))
+                stack.enter_context(mock.patch.object(bridge, "_compile", return_value=compile_info))
+                ok = bridge._try_rocm_fast_run(kernel, (FakeVar(),), {}, (1,), _skip_cap_check=True)
+                self.assertEqual(ok, expected_ok)
+                self.assertEqual(rt.cur, 0)
+
+    def test_rocm_fast_run_preserves_callable_grid_operand_replacement_on_fallback(self):
+        import inspect, types
+        from contextlib import ExitStack
+        from unittest import mock
+        from jittor.compat.triton import backend as bridge
+
+        def fn(src, dst):
+            pass
+
+        kernel = types.SimpleNamespace(fn=fn, signature=inspect.signature(fn))
+        orig_src, new_src, dst = object(), object(), object()
+
+        def grid(meta):
+            meta["src"] = new_src
+            return [1]
+
+        resolved = {}
+        with ExitStack() as stack:
+            stack.enter_context(mock.patch.object(bridge, "_rocm_fast_env_allowed", return_value=True))
+            stack.enter_context(mock.patch.object(bridge, "_get_jt", return_value=types.SimpleNamespace(Var=type("V", (), {}))))
+            stack.enter_context(mock.patch.object(bridge, "_JT_VAR_TYPE", type("V", (), {})))
+            stack.enter_context(mock.patch.object(bridge, "_KERNEL_META_CACHE", {}))
+            ok = bridge._try_rocm_fast_run(kernel, (orig_src, dst), {}, grid, _skip_cap_check=True, _resolved=resolved)
+        self.assertFalse(ok)
+        self.assertEqual(resolved["grid"], [1])
+        self.assertIs(resolved["bound_arguments"]["src"], new_src)
+        self.assertIs(resolved["bound_arguments"]["dst"], dst)
+
+    def test_graph_node_launch_uses_driver_warp_size_for_wave32_and_wave64(self):
+        import ctypes, inspect, types
+        from contextlib import ExitStack
+        from unittest import mock
+        from jittor.compat.triton import backend as bridge
+
+        class FakeVar:
+            is_cuda = True
+            is_finished = True
+            placement_backend = 3
+            device_id = 0
+            dtype = "float32"
+            _mem_ptr_now = 0x1000
+            nbytes = 16
+
+            def numel(self):
+                return 4
+
+            def _has_view_provenance(self):
+                return False
+
+            def _saved_storage_version(self):
+                return (0, id(self))
+
+        def fn(dst):
+            pass
+
+        param = types.SimpleNamespace(name="dst", is_constexpr=False, annotation_type=None,
+                                      do_not_specialize=False, do_not_specialize_on_alignment=False)
+        kernel = types.SimpleNamespace(fn=fn, signature=inspect.signature(fn), params=[param])
+
+        for expected_ws in (32, 64):
+            captured_cfg = []
+
+            class FakeHipDriver:
+                is_rocm = True
+                warp_size = expected_ws
+                lib = types.SimpleNamespace(hipModuleLaunchKernel=ctypes.c_void_p(0x1234))
+
+                def ensure_ctx(self):
+                    pass
+
+                def check_shared_memory(self, shared):
+                    pass
+
+                def get_function(self, cubin, name):
+                    return ctypes.c_void_p(0x5678)
+
+                def ensure_dynamic_shared(self, func, shared):
+                    pass
+
+            info = {
+                "cubin": b"x", "name": "k", "num_warps": 4, "shared": 0,
+                "scratch": 0, "scratch_align": 1, "profile_scratch": 0, "profile_scratch_align": 1,
+                "has_scratch": False, "has_profile_scratch": False, "n_ptx_params": 1,
+            }
+            with ExitStack() as stack:
+                stack.enter_context(mock.patch.dict(os.environ, {"JITTOR_TRITON_GRAPH_NODE": "1"}))
+                stack.enter_context(mock.patch.object(bridge, "_IS_ROCM_BACKEND", True))
+                stack.enter_context(mock.patch.object(bridge, "_is_var", side_effect=lambda v: isinstance(v, FakeVar)))
+                stack.enter_context(mock.patch.object(bridge, "_ambient_runtime", return_value=None))
+                stack.enter_context(mock.patch.object(bridge._Driver, "get", return_value=FakeHipDriver()))
+                stack.enter_context(mock.patch.object(bridge, "_compile", return_value=info))
+                stack.enter_context(mock.patch.object(bridge, "_written_param_indices", return_value={0}))
+                stack.enter_context(mock.patch.object(jt.ops, "cuda_launch",
+                                                      side_effect=lambda rb, wb, cfg, *a: captured_cfg.append(cfg)))
+                with jt.no_grad():
+                    ok = bridge._try_graph_node_launch(kernel, (FakeVar(),), {}, (1,))
+            self.assertTrue(ok)
+            self.assertEqual(len(captured_cfg), 1)
+            self.assertEqual(captured_cfg[0][6], 4 * expected_ws)
+
+    def test_rocm_fast_run_preserves_constexpr_and_none_across_callable_grid(self):
+        import inspect, types
+        from contextlib import ExitStack
+        from unittest import mock
+        from jittor.compat.triton import backend as bridge
+
+        class FakeVar:
+            is_cuda = True
+            is_finished = True
+            placement_backend = 3
+            device_id = 0
+            dtype = "float32"
+            _mem_ptr_now = 0x1000
+            device_ptr_ready = 0x1000
+            _storage_offset = staticmethod(lambda: 0)
+
+            def numel(self):
+                return 4
+
+            def _has_view_provenance(self):
+                return False
+
+            def _is_view(self):
+                return False
+
+        def fn(dst, opt, x_val, C):
+            pass
+
+        params = [
+            types.SimpleNamespace(name="dst", is_constexpr=False, annotation_type=None,
+                                  do_not_specialize=False, do_not_specialize_on_alignment=False),
+            types.SimpleNamespace(name="opt", is_constexpr=False, annotation_type=None,
+                                  do_not_specialize=False, do_not_specialize_on_alignment=False),
+            types.SimpleNamespace(name="x_val", is_constexpr=False, annotation_type=None,
+                                  do_not_specialize=False, do_not_specialize_on_alignment=False),
+            types.SimpleNamespace(name="C", is_constexpr=True, annotation_type=None,
+                                  do_not_specialize=False, do_not_specialize_on_alignment=False),
+        ]
+        kernel = types.SimpleNamespace(fn=fn, signature=inspect.signature(fn), params=params)
+
+        def mutating_grid(meta):
+            meta["C"] = 9
+            meta["opt"] = 7
+            meta["x_val"] = 100
+            return (1,)
+
+        compiled_calls = []
+
+        class FakeHipDriver:
+            is_rocm = True
+            warp_size = 64
+
+            def ensure_ctx(self):
+                pass
+
+            def check_shared_memory(self, shared):
+                pass
+
+            def get_function(self, cubin, name):
+                return 0x5678
+
+            def launch_rocm_fast(self, *args):
+                pass
+
+        def fake_compile(jitfn, signature, constants, options, **kw):
+            compiled_calls.append((dict(signature), dict(constants)))
+            return {
+                "cubin": b"x", "name": "k", "num_warps": 4, "shared": 0,
+                "scratch": 0, "profile_scratch": 0,
+                "has_scratch": False, "has_profile_scratch": False,
+            }
+
+        resolved = {}
+        fake_jt = types.SimpleNamespace(
+            Var=FakeVar,
+            core=types.SimpleNamespace(_preserve_step_readers=lambda xs: None),
+        )
+        with ExitStack() as stack:
+            stack.enter_context(mock.patch.object(bridge, "_rocm_fast_env_allowed", return_value=True))
+            stack.enter_context(mock.patch.object(bridge, "_get_jt", return_value=fake_jt))
+            stack.enter_context(mock.patch.object(bridge, "_JT_VAR_TYPE", FakeVar))
+            stack.enter_context(mock.patch.object(bridge, "_ambient_runtime", return_value=None))
+            stack.enter_context(mock.patch.object(bridge._Driver, "_insts", {0: FakeHipDriver()}))
+            stack.enter_context(mock.patch.object(bridge, "_compile", side_effect=fake_compile))
+            stack.enter_context(mock.patch.object(bridge, "_FAST_COMPILE_CACHE", {}))
+            ok = bridge._try_rocm_fast_run(
+                kernel, (FakeVar(), None, 3, 1), {}, mutating_grid,
+                _skip_cap_check=True, _resolved=resolved,
+            )
+        self.assertTrue(ok)
+        self.assertEqual(len(compiled_calls), 1)
+        sig, consts = compiled_calls[0]
+        self.assertEqual(sig["C"], "constexpr")
+        self.assertEqual(consts["C"], 1)
+        self.assertEqual(sig["opt"], "constexpr")
+        self.assertIsNone(consts["opt"])
+        self.assertEqual(resolved["bound_arguments"]["C"], 1)
+        self.assertIsNone(resolved["bound_arguments"]["opt"])
+        self.assertEqual(resolved["bound_arguments"]["x_val"], 100)
+        self.assertTrue(resolved["was_callable_grid"])
 
 
 if __name__ == "__main__":

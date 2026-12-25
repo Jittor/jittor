@@ -4,8 +4,10 @@
 // This file is subject to the terms and conditions defined in
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
+#include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <thread>
 #include "type/cpu_math.h"
 #include "type/fp16_compute.h"
 #include "core/var.h"
@@ -16,6 +18,8 @@
 #include "runtime/dispatch_context.h"
 
 namespace jittor {
+
+DECLARE_RUNTIME_FLAG(bool, no_grad);
 
 // Kernel template: unary_op.jit.cc
 static auto make_binary = op_constructor<VarPtr, Var*, Var*, NanoString>("binary");
@@ -967,13 +971,17 @@ VarPtr fold_number_cast(Var* x, NanoString dtype) {
         }
         VarPtr out = make_array(converted, x->shape, dtype);
         out->set_flag(VarFlags::_python_number);
+        out->set_stop_grad();
         return out;
     }
     long double value;
     if (!read_integral(x->dtype(), array->ptr<char>(), value)) return VarPtr();
     alignas(8) char converted[8];
     if (!write_exact(dtype, value, converted)) return VarPtr();
-    return make_array(converted, x->shape, dtype);
+    VarPtr out = make_array(converted, x->shape, dtype);
+    out->set_flag(VarFlags::_python_number);
+    out->set_stop_grad();
+    return out;
 }
 } // namespace
 
@@ -1050,17 +1058,28 @@ UnaryOp::UnaryOp(Var* x, NanoString op) : x(x) {
         }
     }
     y = create_output(nullptr, dtype);
+    if (!layout_value && ns == ns_cast && x->dtype() == ns_bfloat16 && dtype == ns_float32
+            && x->shape.size() > 0 && x->num >= 262144 && x->is_contiguous()
+            && query_dispatch_context({x}).backend == "cpu") {
+        fast_cpu_bf16_to_fp32 = true;
+        set_type(OpType::other);
+        set_flag(OpFlags::_cuda, 0);
+    }
     y->set_flag(VarFlags::_is_scalar, x->flag(VarFlags::_is_scalar));
     y->set_flag(VarFlags::_is_constant, x->flag(VarFlags::_is_constant));
+    if (x->flag(VarFlags::_placement_published))
+        y->set_flag(VarFlags::_placement_published);
     bool bin = ns.get(NanoString::_no_need_back_in);
     bool bout = ns.get(NanoString::_no_need_back_out);
     if (bin || bout) {
         set_flag(OpFlags::_manual_set_vnbb);
-        if (!bin) {
-            x->set_flag(VarFlags::_needed_by_backward);
-        }
-        if (!bout) {
-            y->set_flag(VarFlags::_needed_by_backward);
+        if (!runtime_flag_no_grad() && !y->is_stop_grad() && !x->is_stop_grad()) {
+            if (!bin) {
+                x->set_flag(VarFlags::_needed_by_backward);
+            }
+            if (!bout) {
+                y->set_flag(VarFlags::_needed_by_backward);
+            }
         }
     }
 }
@@ -1209,9 +1228,21 @@ VarPtr UnaryOp::grad(Var* out, Var* dout, Var* v, int v_index) {
         return promote ? make_unary(result, x->dtype()) : result;
     }
 
-    // dasinh(x) = 1/sqrt(x^2+1)
+    // dasinh(x) = 1/sqrt(x^2+1); scale by max(|x|, 1) to avoid x^2 overflow.
     if (ns == ns_asinh) {
         auto one = make_number(1, x);
+        if (!x->dtype().is_complex()) {
+            auto ax = make_unary(x, ns_abs);
+            auto m = make_binary(ax, one, ns_maximum);
+            auto rx = make_binary(ax, m, ns_divide);
+            auto r1 = make_binary(one, m, ns_divide);
+            auto s = make_binary(
+                make_binary(rx, rx, ns_multiply),
+                make_binary(r1, r1, ns_multiply),
+                ns_add);
+            auto denom = make_binary(m, make_unary(s, ns_sqrt), ns_multiply);
+            return make_binary(dout, denom, ns_divide);
+        }
         auto x2 = make_binary(x, x, ns_multiply);
         x2 = make_binary(x2, one, ns_add);
         x2 = make_unary(x2, ns_sqrt);
@@ -1291,11 +1322,46 @@ void UnaryOp::infer_shape() {
 }
 
 void UnaryOp::run() {
+    if (fast_cpu_bf16_to_fp32) {
+        ASSERT(x->is_contiguous() && y->is_contiguous());
+        const int64 n = x->num;
+        if (n <= 0) return;
+        const uint16_t* src = reinterpret_cast<const uint16_t*>(x->mem_ptr);
+        uint32_t* dst = reinterpret_cast<uint32_t*>(y->mem_ptr);
+        const int nthreads = n >= 262144 ? std::min<int>(16, std::max<int>(1, int(n / 131072))) : 1;
+        if (nthreads <= 1) {
+            for (int64 i = 0; i < n; ++i) dst[i] = uint32_t(src[i]) << 16;
+        } else {
+            struct ThreadJoinGuard {
+                vector<std::thread>& threads;
+                ~ThreadJoinGuard() {
+                    for (auto& w : threads)
+                        if (w.joinable()) w.join();
+                }
+            };
+            vector<std::thread> workers;
+            workers.reserve(nthreads - 1);
+            ThreadJoinGuard guard{workers};
+            const int64 chunk = (n + nthreads - 1) / nthreads;
+            for (int t = 1; t < nthreads; ++t) {
+                const int64 start = t * chunk;
+                const int64 end = std::min(n, start + chunk);
+                if (start < end) {
+                    workers.emplace_back([src, dst, start, end]() {
+                        for (int64 i = start; i < end; ++i) dst[i] = uint32_t(src[i]) << 16;
+                    });
+                }
+            }
+            const int64 end0 = std::min(n, chunk);
+            for (int64 i = 0; i < end0; ++i) dst[i] = uint32_t(src[i]) << 16;
+        }
+        return;
+    }
     ASSERT(layout_value && y->mem_ptr == layout_value->mem_ptr);
 }
 
 void UnaryOp::jit_prepare(JK& jk) {
-    if (layout_value) return;
+    if (layout_value || fast_cpu_bf16_to_fp32) return;
     bool strided = !x->is_contiguous();
     jk << "«Tx:" << x->dtype()
         << "«Ty:" << y->dtype()

@@ -7,7 +7,7 @@ Prerequisite: a source checkout and the [test system](test-system.en.md) process
 ## Test categories and markers
 
 Markers are registered in
-[`pyproject.toml`](https://github.com/Jittor/jittor/blob/2.0-refactor/pyproject.toml):
+[`pyproject.toml`](https://github.com/Jittor/jittor/blob/master/pyproject.toml):
 
 | Marker | Contract |
 | --- | --- |
@@ -40,7 +40,7 @@ Native GPT forward/gradient probes live in `tools/probes/acl/` and require expli
 
 ## Maintainer probes
 
-[`tools/probes/`](https://github.com/Jittor/jittor/blob/2.0-refactor/tools/README.md) contains **scans**,
+[`tools/probes/`](https://github.com/Jittor/jittor/blob/master/tools/README.md) contains **scans**,
 not tests: they do not assert a property and turn red, but put two things that should be equal
 side by side and print every discrepancy for a human to judge. Their output is the evidence cited
 by issue-ledger entries, so they **do not enter the gates** and are run by maintainers on demand.
@@ -118,9 +118,12 @@ For an installation-resolution test that deliberately excludes repository paths,
 requested device inside the child. Do not infer residency from a flag or available GPU:
 
 ```python
-where = x.location()
-expected = "device" if device == "cuda" else "cpu"
-assert where == expected, "child asked for %s, tensor is on %s" % (device, where)
+import jittor as jt
+
+with jt.flag_scope(use_cuda=1):
+    x = (jt.ones((2,)) + 1).sync()
+    assert str(x.device).startswith("cuda"), x.device
+    assert x.tolist() == [2.0, 2.0]
 ```
 
 This example checks CPU/CUDA placement; other backends need their corresponding actual-device

@@ -32,10 +32,13 @@ struct CacheDeviceScope {
 inline void wait_for_cached_plan(cudaStream_t stream) {
     // Called with ExecutorEntryScope during explicit cache operations. At
     // shutdown it keeps the GIL unchanged because there is no executor entry.
+    // A non-null stream synchronizes only that stream; a null stream means the
+    // cached plan may have executed on arbitrary user streams (or across both
+    // PTDS and user streams), so synchronize the whole device before eviction.
     cudaError_t status;
     {
         DeviceWaitScope wait;
-        status = cudaStreamSynchronize(stream);
+        status = stream ? cudaStreamSynchronize(stream) : cudaDeviceSynchronize();
     }
     peekCudaErrorsAlways(status);
 }

@@ -1,78 +1,23 @@
-# Comparing Performance with Other Frameworks
+# Compare two implementations
 
-[Section contents](index.en.md) · [中文](comparison.md)
+[Contents](index.en.md) · [中文](comparison.md)
 
-Jittor executes asynchronously and compiles operators on first use. A meaningful benchmark
-must therefore **separate compilation from steady-state execution** and synchronize the
-device before and after the measurement interval.
-
-Choose the tool for the comparison: use [benchmarking](benchmarking.en.md) for local operations and cross-commit ASV results, or the [Torch comparison suite](https://github.com/JittorEcosystem/jittor-benchmark/blob/main/benchmarks/torch_compat/README.md) in [JittorEcosystem/jittor-benchmark](https://github.com/JittorEcosystem/jittor-benchmark) for the same `import torch` workload in two interpreters. Library-specific workloads belong to the corresponding ecosystem repository.
-
-## Prepare a fair comparison
-
-First match weights, inputs, dtype, precision settings, training/evaluation mode and device. Compare outputs and, for training, the requested gradients outside the timing window. A successful timed run alone does not establish numerical parity.
-
-## Time a local inference workload
-
-The following example measures synchronized inference iterations after warmup. It includes the synchronization cost of every iteration; use that same policy on the reference side. Set the execution backend deliberately and record it.
-
-
+Check that both implementations agree on outputs and gradients before applying the [same timing method](benchmarking.en.md). Compare the linear function with explicit matrix multiplication.
 
 ```python
-import time
-
+import numpy as np
 import jittor as jt
-from jittor.models import resnet50
 
-jt.flags.use_cuda = int(jt.has_cuda)
-warmup = 10
-repetitions = 100
-batch_size = 8
-
-data = jt.random((batch_size, 3, 224, 224))
-model = resnet50()
-model.eval()
-
-jt.sync_all(True)
-for _ in range(warmup):
-    model(data).sync()
-jt.sync_all(True)
-
-start = time.perf_counter()
-for _ in range(repetitions):
-    model(data).sync()
-jt.sync_all(True)
-elapsed = time.perf_counter() - start
-
-print("Jittor images/s:", repetitions * batch_size / elapsed)
+x = jt.array([[1.0, 2.0], [2.0, 1.0]])
+w = jt.array([[3.0, 4.0], [1.0, 2.0]])
+b = jt.array([0.5, 1.0])
+a = jt.nn.linear(x, w, b)
+c = x @ w.transpose(0, 1) + b
+np.testing.assert_allclose(a.numpy(), c.numpy(), rtol=1e-5, atol=1e-6)
+ga = jt.grad(a.sum(), w)
+gc = jt.grad(c.sum(), w)
+np.testing.assert_allclose(ga.numpy(), gc.numpy(), rtol=1e-5, atol=1e-6)
+print(a[0, 0].item())
 ```
 
-Use **the same** warmup count, input shapes, dtype, eval mode, accelerator, library versions,
-and synchronization policy for every framework. **Do not compare Jittor's first compilation
-against another framework's warm cache.**
-
-## Verify numerical agreement first
-
-Being faster while computing a different model is meaningless. Before timing:
-
-1. pass identical parameters and input values;
-2. compare outputs **outside** the timing interval;
-3. choose tolerances appropriate for the dtype and backend;
-4. confirm both processes use the intended accelerator;
-5. watch memory, so swapping or allocation pressure does not slow only one side.
-
-Call `torch.cuda.synchronize()` before and after the measurement loop on the PyTorch side,
-and `jt.sync_all(True)` at the same points on the Jittor side. When reporting results, give
-the hardware, software versions, exact command, sample count, and dispersion rather than an
-unexplained throughput number.
-
-CPU comparisons **must pin threads** (`OMP_PROC_BIND=close`, `OMP_PLACES=cores`): the same
-unpinned step can measure two clusters that differ by 25%, enough to invert the conclusion.
-For measured numbers see ["CPU thread pinning" in
-Benchmarking](benchmarking.en.md).
-
-## Why the GPU sits idle
-
-If kernels are faster but the whole step is slower, the usual cause is that CPU graph
-construction and device computation do not overlap. See
-[pipelined lazy execution](../notes/runtime/pipelined-execution.en.md), which explains `auto_flush_ops` and its memory tradeoff.
+The top left value is `11.5`. Repeat with representative data on the target device, matching weights, batch size, precision, threads and warmup. For lower precision choose task-specific tolerances and inspect loss across steps. Include forward, backward and updates when comparing training speed. Read results outside the timed region.

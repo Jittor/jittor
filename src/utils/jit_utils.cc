@@ -44,6 +44,7 @@ static PyObject* jittor_internal_error = nullptr;
 static PyObject* jittor_index_error = nullptr;
 static PyObject* jittor_type_error = nullptr;
 static PyObject* jittor_shape_error = nullptr;
+static PyObject* jittor_value_error = nullptr;
 static PyObject* jittor_linalg_error = nullptr;
 static PyObject* jittor_oom_error = nullptr;
 
@@ -79,6 +80,10 @@ static void def_error_classes(PyObject* m) {
         "Operand shapes that the operator cannot combine: a contracted "
         "dimension that differs, a channel count that does not match the "
         "weight, too few dimensions.");
+    PyObjHolder value_bases(PyTuple_Pack(2, jittor_error, PyExc_ValueError));
+    jittor_value_error = add_error_class(m, "JittorValueError", value_bases.obj,
+        "An invalid argument value passed to a Jittor operator (both "
+        "JittorError/RuntimeError and ValueError).");
     PyObjHolder oom_bases(PyTuple_Pack(1, jittor_error));
     jittor_oom_error = add_error_class(m, "JittorOutOfMemoryError", oom_bases.obj,
         "The device could not supply the memory an allocation needed, after "
@@ -105,6 +110,8 @@ PyObject* python_error_class(const std::exception& e) {
     // Only before jit_utils_core has finished importing.
     if (!jittor_error) return PyExc_RuntimeError;
     if (dynamic_cast<const UserIndexError*>(&e)) return jittor_index_error;
+    if (dynamic_cast<const UserShapeError*>(&e)) return jittor_shape_error;
+    if (dynamic_cast<const UserValueError*>(&e)) return jittor_value_error;
     if (dynamic_cast<const UserLinAlgError*>(&e)) return linalg_error_class();
     if (dynamic_cast<const InternalInvariantError*>(&e)) return jittor_internal_error;
     if (dynamic_cast<const DeviceOutOfMemoryError*>(&e)) return jittor_oom_error;

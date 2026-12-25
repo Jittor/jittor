@@ -16,6 +16,7 @@ struct UnaryOp final : Op {
     static constexpr bool accepts_storage_strides = true;
     Var* x, * y;
     VarPtr layout_value;
+    bool fast_cpu_bf16_to_fp32 = false;
     // @pybind(unary,cast)
     UnaryOp(Var* x, NanoString op);
     // A cast to the dtype `x` already has is `x` itself: the constructor

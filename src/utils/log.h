@@ -248,6 +248,19 @@ struct UserIndexError : UserError {
     using UserError::UserError;
 };
 
+// Incompatible operand shapes or view dimensions supplied by the caller.
+// Python sees JittorShapeError (both RuntimeError and ValueError).
+struct UserShapeError : UserError {
+    using UserError::UserError;
+};
+
+// An invalid parameter value supplied by the caller (neither an index out of
+// bounds nor a shape mismatch). Python sees JittorValueError (both
+// RuntimeError and ValueError).
+struct UserValueError : UserError {
+    using UserError::UserError;
+};
+
 // A matrix a factorization or solve cannot handle -- singular, not positive
 // definite -- found while the op ran. Python sees an error that is also
 // `numpy.linalg.LinAlgError`, what numpy raises and the numpy_code linalg
@@ -356,6 +369,27 @@ struct LogRethrowVoidify {
 #define USER_INDEX_CHECK(cond) \
     _TYPED_ERROR_TAIL(jittor::UserIndexError, PREDICT_BRANCH_NOT_TAKEN(!(cond)), \
         check_tail(#cond))
+#define USER_INDEX_CHECKop(a, op, b) \
+    _TYPED_ERROR_TAIL(jittor::UserIndexError, !((a) op (b)), \
+        check_tail_op(#a, (a), #op, #b, (b)))
+#define USER_SHAPE_ERROR \
+    jittor::LogErrorVoidify<jittor::UserShapeError>() && \
+        jittor::Log(__FILELINE__, 'f', 0)
+#define USER_SHAPE_CHECK(cond) \
+    _TYPED_ERROR_TAIL(jittor::UserShapeError, PREDICT_BRANCH_NOT_TAKEN(!(cond)), \
+        check_tail(#cond))
+#define USER_SHAPE_CHECKop(a, op, b) \
+    _TYPED_ERROR_TAIL(jittor::UserShapeError, !((a) op (b)), \
+        check_tail_op(#a, (a), #op, #b, (b)))
+#define USER_VALUE_ERROR \
+    jittor::LogErrorVoidify<jittor::UserValueError>() && \
+        jittor::Log(__FILELINE__, 'f', 0)
+#define USER_VALUE_CHECK(cond) \
+    _TYPED_ERROR_TAIL(jittor::UserValueError, PREDICT_BRANCH_NOT_TAKEN(!(cond)), \
+        check_tail(#cond))
+#define USER_VALUE_CHECKop(a, op, b) \
+    _TYPED_ERROR_TAIL(jittor::UserValueError, !((a) op (b)), \
+        check_tail_op(#a, (a), #op, #b, (b)))
 
 // The framework reached a state its own implementation says is impossible.
 // This remains a distinct exception while the legacy call sites are migrated,

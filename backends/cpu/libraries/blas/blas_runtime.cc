@@ -57,6 +57,12 @@ constexpr int64 kMinPanel = 32;
 constexpr int64 kDirectInner = 16;
 constexpr int64 kDirectWork = 16 * 16 * 16;
 
+inline int64 saturating_mul_i64(int64 a, int64 b) noexcept {
+    if (a <= 0 || b <= 0) return 0;
+    if (a > INT64_MAX / b) return INT64_MAX;
+    return a * b;
+}
+
 // c[r0:r1, c0:c1] = op(a) @ op(b) as plain loops over interleaved (re, im)
 // pairs; the innermost loop runs along a row of C, contiguous unless B is
 // transposed.
@@ -193,10 +199,12 @@ struct Gemm {
 // of C -- whichever dimension is longer -- each a single-threaded GEMM on its
 // own block. Every thread packs its own slice of the shared operand; for the
 // sizes that split, that is O(n m) against O(n m k / threads) of arithmetic.
-void run_team(const Gemm& g, int64 batch, const char* a, const char* b, char* c) {
-    const int64 stride_a = g.n * g.m, stride_b = g.m * g.k, stride_c = g.n * g.k;
+void run_team(const Gemm& g, int64 batch, int64 stride_a, int64 stride_b,
+              const char* a, const char* b, char* c) {
+    const int64 stride_c = g.n * g.k;
     int threads = omp_get_max_threads();
-    int64 work = batch * g.n * g.m * g.k;
+    int64 work = saturating_mul_i64(
+        saturating_mul_i64(batch, g.n), saturating_mul_i64(g.m, g.k));
     if (threads <= 1 || work <= kSerialWork) {
         for (int64 i = 0; i < batch; i++)
             g.run(a + size_t(i * stride_a) * g.elem, b + size_t(i * stride_b) * g.elem,
@@ -228,20 +236,38 @@ void run_team(const Gemm& g, int64 batch, const char* a, const char* b, char* c)
 }
 } // namespace
 
-void blas_gemm_execute(NanoString dtype, int64 batch, int64 n, int64 m, int64 k,
-                       bool ta, bool tb, const void* a, const void* b, void* c) {
+int64 blas_max_int() {
+    return sizeof(JT_BLAS_INT) < sizeof(int64)
+        ? static_cast<int64>(INT_MAX) : INT64_MAX;
+}
+
+void blas_gemm_execute_strided(NanoString dtype, int64 batch, int64 n, int64 m, int64 k,
+                               bool ta, bool tb,
+                               const void* a, int64 lda_in, int64 stride_a_in,
+                               const void* b, int64 ldb_in, int64 stride_b_in,
+                               void* c) {
     ASSERT(blas_gemm_dtype(dtype)) << "blas gemm got" << dtype;
     if (!batch || !n || !k) return;
     if (!m) {
-        std::memset(c, 0, size_t(batch * n * k) * dtype.dsize());
+        const int64 mat = saturating_mul_i64(n, k);
+        const int64 elems = saturating_mul_i64(batch, mat);
+        CHECK(elems < INT64_MAX && elems <= INT64_MAX / static_cast<int64>(dtype.dsize()))
+            << "blas gemm output size overflows int64";
+        std::memset(c, 0, static_cast<size_t>(elems) * dtype.dsize());
         return;
     }
-    // An LP64 CBLAS takes 32-bit dimensions; a product past them must not be
-    // truncated into a wrong one.
+    const int64 lda = lda_in < 0 ? (ta ? n : m) : lda_in;
+    const int64 ldb = ldb_in < 0 ? (tb ? m : k) : ldb_in;
+    const int64 stride_a = stride_a_in < 0 ? (n * m) : stride_a_in;
+    const int64 stride_b = stride_b_in < 0 ? (m * k) : stride_b_in;
+    // An LP64 CBLAS takes 32-bit dimensions and leading dimensions; a product
+    // past them must not be truncated into a wrong one.
+    const int64 max_dim = blas_max_int();
     if (sizeof(JT_BLAS_INT) < sizeof(int64))
-        USER_CHECK(n <= INT_MAX && m <= INT_MAX && k <= INT_MAX)
+        USER_CHECK(n <= max_dim && m <= max_dim && k <= max_dim
+                   && lda <= max_dim && ldb <= max_dim)
             << "the linked CBLAS takes 32-bit dimensions, but this product is"
-            << n << "x" << m << "x" << k;
+            << n << "x" << m << "x" << k << "with lda=" << lda << "ldb=" << ldb;
     Gemm g;
     g.is_double = dtype == ns_complex128 || dtype == ns_float64;
     g.is_complex = dtype.is_complex();
@@ -252,31 +278,39 @@ void blas_gemm_execute(NanoString dtype, int64 batch, int64 n, int64 m, int64 k,
     g.k = k;
     g.elem = dtype.dsize();
     // Row-major: the leading dimension is the stored row length.
-    g.lda = ta ? n : m;
-    g.ldb = tb ? m : k;
-    g.ldc = k;
-    g.use_direct = m <= kDirectInner || n * m * k <= kDirectWork;
+    g.lda = static_cast<JT_BLAS_INT>(lda);
+    g.ldb = static_cast<JT_BLAS_INT>(ldb);
+    g.ldc = static_cast<JT_BLAS_INT>(k);
+    g.use_direct = m <= kDirectInner
+        || saturating_mul_i64(saturating_mul_i64(n, m), k) <= kDirectWork;
     if (g.use_direct) {
         // The library is not called, so its thread count is left alone: the
         // first `openblas_set_num_threads` in a process starts OpenBLAS's
         // lazily created pool, whose new threads busy-wait for ~0.1-0.15 s
         // and slow every CPU kernel in that window. Tiny contractions -- most
         // of a 1-D circuit -- never pay that.
-        run_team(g, batch, (const char*)a, (const char*)b, (char*)c);
+        run_team(g, batch, stride_a, stride_b, (const char*)a, (const char*)b, (char*)c);
         return;
     }
 #ifdef JT_BLAS_SET_THREADS
     int library_threads = JT_BLAS_GET_THREADS();
     JT_BLAS_SET_THREADS(1);
-    run_team(g, batch, (const char*)a, (const char*)b, (char*)c);
+    run_team(g, batch, stride_a, stride_b, (const char*)a, (const char*)b, (char*)c);
     JT_BLAS_SET_THREADS(library_threads);
 #else
     // A library without OpenBLAS's thread controls (MKL, a system CBLAS)
     // threads each call itself.
+    const int64 stride_c = n * k;
     for (int64 i = 0; i < batch; i++)
-        g.run((const char*)a + size_t(i * n * m) * g.elem, (const char*)b + size_t(i * m * k) * g.elem,
-              (char*)c + size_t(i * n * k) * g.elem, 0, n, 0, k);
+        g.run((const char*)a + size_t(i * stride_a) * g.elem,
+              (const char*)b + size_t(i * stride_b) * g.elem,
+              (char*)c + size_t(i * stride_c) * g.elem, 0, n, 0, k);
 #endif
+}
+
+void blas_gemm_execute(NanoString dtype, int64 batch, int64 n, int64 m, int64 k,
+                       bool ta, bool tb, const void* a, const void* b, void* c) {
+    blas_gemm_execute_strided(dtype, batch, n, m, k, ta, tb, a, -1, -1, b, -1, -1, c);
 }
 
 } // jittor

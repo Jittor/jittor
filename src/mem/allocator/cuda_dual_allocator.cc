@@ -21,10 +21,17 @@ DelayFree delay_free;
 
 namespace cuda_dual_local {
 
+std::mutex allocations_mutex;
 list<Allocation> allocations;
 
 static void free_caller() {
-    allocations.pop_front();
+    list<Allocation> to_free;
+    {
+        std::lock_guard<std::mutex> guard(allocations_mutex);
+        if (allocations.empty()) return;
+        to_free.splice(to_free.end(), allocations, allocations.begin());
+    }
+    // `to_free` releases outside `allocations_mutex`.
 }
 
 }

@@ -30,9 +30,10 @@ import unittest
 import numpy as np
 import jittor as jt
 from jittor import nn
+from jittor._runtime.fallback import forbid_backend_fallbacks
 
 from _helpers.common import (
-    JittorTestCase, get_all_device_types, use_cuda_for, to_numpy,
+    JittorTestCase, device_flags_for, get_all_device_types, use_cuda_for, to_numpy,
 )
 
 
@@ -157,6 +158,55 @@ class TestRNNBackward(JittorTestCase):
             g.reshape(-1)[k] = (ref_fn(xp.reshape(x0.shape)).sum()
                                 - ref_fn(xm.reshape(x0.shape)).sum()) / (2 * eps)
         return g
+
+    def test_unbatched_cells(self):
+        for device in get_all_device_types():
+            with jt.flag_scope(**device_flags_for(device)), forbid_backend_fallbacks():
+                for ctor in (nn.RNNCell, nn.GRUCell, nn.LSTMCell):
+                    for explicit in (False, True):
+                        with self.subTest(device=device, cell=ctor.__name__, explicit=explicit):
+                            self._check_unbatched_cell(ctor, explicit, device)
+
+    def _check_unbatched_cell(self, ctor, explicit, device):
+        cell = ctor(3, 2)
+        weights = [to_numpy(p).astype("float64") for p in
+                   (cell.weight_ih, cell.weight_hh, cell.bias_ih, cell.bias_hh)]
+        x = np.array([0.2, -0.1, 0.4], dtype="float32")
+        h = np.array([0.3, -0.5], dtype="float32")
+        states = [h, -h] if ctor is nn.LSTMCell else [h]
+        inputs = [x] + (states if explicit else [])
+
+        def reference(values):
+            # A single time step and batch entry in the independent recurrence.
+            data = values[:3].reshape(1, 1, 3)
+            h0 = values[3:5].reshape(1, 2) if explicit else np.zeros((1, 2))
+            if ctor is nn.LSTMCell:
+                c0 = values[5:].reshape(1, 2) if explicit else np.zeros((1, 2))
+                _, hn, cn = _lstm_layer(data, *weights, h0, c0)
+                return np.vstack((hn, cn))
+            if ctor is nn.GRUCell:
+                return _gru_layer(data, *weights, h0)[1]
+            return _rnn_layer(data, *weights, h0, "tanh")[1]
+
+        args = [jt.array(a).start_grad() for a in inputs]
+        hx = None
+        if explicit:
+            hx = tuple(args[1:]) if ctor is nn.LSTMCell else args[1]
+        result = cell(args[0], hx)
+        outputs = result if isinstance(result, tuple) else (result,)
+        values = np.concatenate(inputs).astype("float64")
+        self.assertEqual(len(outputs), len(states))
+        for out, expected in zip(outputs, reference(values)):
+            self.assertEqual(tuple(out.shape), (2,))
+            np.testing.assert_allclose(to_numpy(out), expected, atol=1e-4, rtol=1e-4)
+
+        with jt.flag_scope(missing_grad_error=1):
+            grads = jt.grad(sum(out.sum() for out in outputs), args)
+        expected = self._fd_input_grad(reference, values)
+        actual = np.concatenate([to_numpy(g) for g in grads])
+        np.testing.assert_allclose(actual, expected, atol=1e-4, rtol=1e-4)
+        for value in (*outputs, *grads):
+            self.assertEqual(value.location(), "cpu" if device == "cpu" else "device")
 
     def _check(self, ctor, kind, **kw):
         x0 = np.random.RandomState(1).randn(3, 2, 4).astype("float32")  # small for FD

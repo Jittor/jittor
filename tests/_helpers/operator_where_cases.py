@@ -13,10 +13,16 @@ class WhereOpCases:
 
     def test(self):
         assert (self.where([0,1,0,1])[0].data == [1,3]).all()
-        a, = self.where([0,1,0,1])
-        assert a.uncertain_shape==[2]
-        a.data
-        assert a.uncertain_shape==[2]
+        with jt.flag_scope(lazy_execution=1):
+            a, = self.where([0,1,0,1])
+            assert a.uncertain_shape==[-4]
+            a.data
+            assert a.uncertain_shape==[2]
+        with jt.flag_scope(lazy_execution=0):
+            a_eager, = self.where([0,1,0,1])
+            assert a_eager.uncertain_shape==[2]
+            a_eager.data
+            assert a_eager.uncertain_shape==[2]
         a,b = self.where([[0,0,1],[1,0,0]])
         assert (a.data==[0,1]).all() and (b.data==[2,0]).all()
 

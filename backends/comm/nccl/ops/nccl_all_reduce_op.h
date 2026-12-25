@@ -14,8 +14,9 @@ namespace jittor {
 struct NcclAllReduceOp : Op {
     Var* x, * y;
     int group_id;
+    string op;
 
-    NcclAllReduceOp(Var* x, int group_id=0);
+    NcclAllReduceOp(Var* x, int group_id=0, string op="sum");
     void infer_shape() override;
     
     const char* name() const override { return "nccl_all_reduce"; }

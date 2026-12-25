@@ -362,9 +362,6 @@ bool is_single_range_name(const string& name);
 // match aaa::bbb
 bool isvar(char x);
 
-// match x[y]
-bool isvarp(char x);
-
 // remove arg_i-th arguments of func_call
 // src: func_call source
 // arg_i: arguments id

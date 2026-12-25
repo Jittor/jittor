@@ -175,6 +175,10 @@ def _pad(img, padding, fill=0, padding_mode="constant", **k):
     return _nn.pad(img, [l, r, t, b], mode="constant", value=fill)
 
 def _crop(img, top, left, height, width, **k):
+    if not isinstance(img, _jt.Var):
+        from PIL import Image
+        if isinstance(img, Image.Image):
+            return img.crop((left, top, left + width, top + height))
     return img[..., top:top + height, left:left + width]
 
 def _center_crop(img, output_size, **k):
@@ -884,6 +888,12 @@ sys.meta_path.insert(0, _Finder())
 _models = _ModelsModule("torchvision.models")
 _utils = _UtilsModule("torchvision.utils")
 _ops = _OpsModule("torchvision.ops")
+# Pre-register the child so importlib cannot replace the callable on its parent.
+from jittor.compat.torch.vision import deform_conv2d, DeformConv2d
+_deform = types.ModuleType("torchvision.ops.deform_conv2d")
+_ops.deform_conv2d = _deform.deform_conv2d = deform_conv2d
+_ops.DeformConv2d = _deform.DeformConv2d = DeformConv2d
+sys.modules.setdefault("torchvision.ops.deform_conv2d", _deform)
 models = _models
 utils = _utils
 transforms = _module_for_name("torchvision.transforms")

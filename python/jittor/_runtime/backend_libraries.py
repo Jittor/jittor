@@ -111,6 +111,13 @@ class BackendLibraries:
             # of a live module, and the registry's contract is that ops follow
             # the module (tests/structure/build/test_backend_libraries.py).
             return getattr(memo, "ops", None) if memo is not None else None
+        enabled = self._enabled.get(name)
+        if enabled is not None:
+            if not enabled():
+                return None
+            module = self._modules.get(name)
+            if module is not None:
+                return getattr(module, "ops", None)
         return self._get_library_uncached(name, load, True)
 
     def library_resource(self, name, key):

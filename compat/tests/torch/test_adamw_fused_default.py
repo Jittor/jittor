@@ -178,5 +178,157 @@ class TestAdamwFusedByDefault(unittest.TestCase):
         np.testing.assert_allclose(p.detach().cpu().numpy(), [.9, 1.9], rtol=1e-6, atol=1e-7)
 
 
+@unittest.skipIf(not _test_capability.check_accelerator("cuda", backend=jt).enabled,
+                 "no usable CUDA in this build")
+class TestCudaEagerFusedAdamw(unittest.TestCase):
+    """Exercises the real un-overridden C++ multi-tensor CUDA eager AdamW path."""
+
+    def test_eager_adamw_matches_per_param_across_dtypes_and_mixed_steps(self):
+        rng = np.random.RandomState(123)
+        from jittor._runtime.dispatch import override_kernel
+        from jittor.backends.cuda.kernels.optim import fused_adamw_cuda
+        with jt.flag_scope(use_cuda=1):
+            for dtype, eps, rtol, atol in (
+                (torch.float32, 1e-8, 1e-5, 1e-7),
+                (torch.float16, 1e-4, 2e-3, 2e-3),
+                (torch.bfloat16, 1e-4, 2e-2, 2e-2),
+            ):
+                shapes = [(17,), (64, 33), (128, 128)]
+                inits = [rng.randn(*s).astype(np.float32) for s in shapes]
+                grads_seq = [
+                    [rng.randn(*s).astype(np.float32) * 0.1 for s in shapes]
+                    for _ in range(5)
+                ]
+
+                def run(fused, eps_val):
+                    params = [torch.nn.Parameter(torch.tensor(a, device="cuda", dtype=dtype))
+                              for a in inits]
+                    opt = torch.optim.AdamW(params, lr=1e-2, eps=eps_val, weight_decay=0.05, fused=fused)
+                    for step_idx, gs in enumerate(grads_seq):
+                        live_grads = []
+                        for j, (p, g) in enumerate(zip(params, gs)):
+                            # Skip param 1 on step 1 to exercise mixed step counts.
+                            if step_idx == 1 and j == 1:
+                                p.grad = None
+                            else:
+                                p.grad = torch.tensor(g, device="cuda", dtype=dtype)
+                                live_grads.append(p.grad)
+                        if live_grads:
+                            jt.sync(live_grads)
+                        opt.step()
+                    return [p.detach().float().cpu().numpy() for p in params]
+
+                ref = run(fused=False, eps_val=eps)
+                got = run(fused=None, eps_val=eps)
+                for want, actual in zip(ref, got):
+                    np.testing.assert_allclose(actual, want, rtol=rtol, atol=atol)
+
+                # Also verify parity vs FusedAdamwOp at default eps=1e-8 (bit-exact
+                # for fp32; 1-2 ULP rounding tolerance for fp16/bf16).
+                orig_fn = fused_adamw_cuda._cuda_fused_adamw_updates
+
+                def wrapped(*args):
+                    return orig_fn(*args)
+
+                with override_kernel("optim.adamw_fused", "cuda", wrapped,
+                                     supports=fused_adamw_cuda._supports):
+                    ref_fused_op = run(fused=None, eps_val=1e-8)
+                got_eager_op = run(fused=None, eps_val=1e-8)
+                fused_rtol = 1e-6 if dtype == torch.float32 else rtol
+                fused_atol = 1e-7 if dtype == torch.float32 else atol
+                for want, actual in zip(ref_fused_op, got_eager_op):
+                    np.testing.assert_allclose(actual, want, rtol=fused_rtol, atol=fused_atol)
+
+    def test_eager_adamw_respects_writer_patches_and_saved_readers(self):
+        from jittor._runtime.dispatch import override_kernel
+        from jittor.backends.cuda.kernels.optim import fused_adamw_cuda
+        from jittor.compat.torch import optimizer_adam
+        with jt.flag_scope(use_cuda=1):
+            # 0) Verify steady-state steps actually hit the C++ eager path
+            #    (only step 0 falls back while m/v are pending zeros).
+            p = torch.nn.Parameter(torch.tensor([1., 2., 3., 4.], device="cuda"))
+            opt = torch.optim.AdamW([p], lr=0.01)
+            fallback_hits = []
+            orig_fused = fused_adamw_cuda._cuda_fused_adamw_updates
+
+            def spy_fused(*args):
+                fallback_hits.append(1)
+                return orig_fused(*args)
+
+            spy_fused._is_builtin_cuda_fused_adamw = True
+            with override_kernel("optim.adamw_fused", "cuda", spy_fused,
+                                 supports=fused_adamw_cuda._supports):
+                for _ in range(3):
+                    p.grad = torch.tensor([1., 1., 1., 1.], device="cuda")
+                    jt.sync([p.grad])
+                    opt.step()
+            self.assertEqual(fallback_hits, [1])
+
+            # 1) Patching _optimizer_update_many disables the C++ eager bypass.
+            hits = []
+            orig_many = optimizer_adam._optimizer_update_many
+
+            def tracked_many(targets, values):
+                hits.append(len(targets))
+                return orig_many(targets, values)
+
+            with patch.object(optimizer_adam, "_optimizer_update_many", tracked_many):
+                p.grad = torch.full_like(p, 2.0)
+                opt.step()
+            self.assertEqual(hits, [3])
+
+            # 2) Patching type(p)._optimizer_update disables the C++ eager bypass.
+            calls = []
+            orig_one = type(p)._optimizer_update
+
+            def tracked_one(target, value):
+                calls.append(target)
+                return orig_one(target, value)
+
+            with patch.object(type(p), "_optimizer_update", tracked_one):
+                p.grad = torch.full_like(p, 3.0)
+                opt.step()
+            self.assertTrue(any(t is p for t in calls))
+
+            # 3) Pending snapshot + storage alias must stay intact after step 0.
+            alias = p.detach()
+            before = p.detach().cpu().numpy().copy()
+            snap = p.detach().clone()
+            ptr = p.data_ptr()
+            ver = p._autograd_version()
+            p.grad = torch.ones_like(p)
+            opt.step()
+            self.assertEqual(p.data_ptr(), ptr)
+            self.assertEqual(alias.data_ptr(), ptr)
+            self.assertGreater(p._autograd_version(), ver)
+            np.testing.assert_array_equal(snap.cpu().numpy(), before)
+            np.testing.assert_array_equal(alias.cpu().numpy(), p.detach().cpu().numpy())
+
+    def test_fast_module_parameters_traversal_parity(self):
+        class Block(torch.nn.Module):
+            def __init__(self, tied):
+                super().__init__()
+                self.lin = torch.nn.Linear(8, 8)
+                self.tied = tied
+                self.register_buffer("buf", torch.zeros(8))
+                self.plain_tensor = torch.ones(4)
+
+        class Net(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.shared = torch.nn.Parameter(torch.randn(8))
+                self.blocks = torch.nn.ModuleList([Block(self.shared) for _ in range(3)])
+
+        net = Net()
+        params_dedup = list(net.parameters())
+        params_named = [p for _, p in net.named_parameters()]
+        self.assertEqual([id(p) for p in params_dedup], [id(p) for p in params_named])
+        self.assertEqual(len(params_dedup), 1 + 3 * 2)  # shared + 3*(weight,bias), no buffers/plain tensors
+
+        # Non-recursive only returns direct parameters on net.
+        direct = list(net.parameters(recurse=False))
+        self.assertEqual([id(p) for p in direct], [id(net.shared)])
+
+
 if __name__ == "__main__":
     unittest.main()

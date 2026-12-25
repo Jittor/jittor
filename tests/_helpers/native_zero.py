@@ -80,6 +80,7 @@ def numpy_trajectory(algorithm, steps=5, *, world=1, frozen=False, single=False,
     moment = [np.zeros_like(p) for p in parameters]
     variance = [np.zeros_like(p) for p in parameters]
     initialized = [False] * len(parameters)
+    param_steps = [0] * len(parameters)
     traces = []
     for index in range(1, steps + 1):
         grads = [np.zeros_like(p) for p in parameters]
@@ -104,15 +105,17 @@ def numpy_trajectory(algorithm, steps=5, *, world=1, frozen=False, single=False,
                 initialized[i] = True
                 parameter -= lr * moment[i]
             else:
+                param_steps[i] += 1
+                step_i = param_steps[i]
                 g = gradient if algorithm == "AdamW" else gradient + 0.02 * parameter
                 moment[i] = 0.85 * moment[i] + 0.15 * g
                 variance[i] = 0.95 * variance[i] + 0.05 * g * g
                 if algorithm == "AdamW":
                     parameter *= 1 - lr * 0.02
-                    denom = np.sqrt(variance[i]) / np.sqrt(1 - 0.95 ** index) + 1e-8
-                    parameter -= moment[i] * (lr / (1 - 0.85 ** index)) / denom
+                    denom = np.sqrt(variance[i]) / np.sqrt(1 - 0.95 ** step_i) + 1e-8
+                    parameter -= moment[i] * (lr / (1 - 0.85 ** step_i)) / denom
                 else:
-                    scalar = lr * np.sqrt(1 - 0.95 ** index) / (1 - 0.85 ** index)
+                    scalar = lr * np.sqrt(1 - 0.95 ** step_i) / (1 - 0.85 ** step_i)
                     parameter -= moment[i] * scalar / (np.sqrt(variance[i]) + 1e-8)
         traces.append({"model": dict(zip(("weight", "bias"), [p.copy() for p in parameters])),
                        "gradients": [g.copy() for g in grads], "losses": losses,

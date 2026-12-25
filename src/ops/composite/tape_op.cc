@@ -15,7 +15,7 @@
 
 namespace jittor {
 
-DECLARE_FLAG(bool, no_grad);
+DECLARE_RUNTIME_FLAG(bool, no_grad);
 
 TapeOp::TapeOp(Var* x) {
     set_flag(OpFlags::_cpu);
@@ -42,23 +42,34 @@ void TapeOp::run() {
     Var* y = outputs().front();
     if (!y->size || y->mem_ptr == x->mem_ptr) return;
     ASSERT(x->mem_ptr && y->mem_ptr) << "tape run without storage" << x << y;
-    ASSERT(x->is_contiguous() && y->is_contiguous())
-        << "a tape that could not alias its input must copy it, and only a "
-           "contiguous one can be copied" << x << y;
+    size_t copy_bytes = y->size;
+    if (!x->is_contiguous() || !y->is_contiguous()) {
+        ASSERT(x->storage_strides == y->storage_strides
+                && x->storage_span_bytes() == y->storage_span_bytes())
+            << "a tape that could not alias its input must match its strided "
+               "storage span" << x << y;
+        copy_bytes = y->storage_span_bytes();
+    }
     auto device_of = [](Var* v) {
         Device d{};
         if (v->allocator && v->allocator->is_cuda())
             d = Device{accelerator_backend_id(), v->device_id < 0 ? 0 : v->device_id};
         return d;
     };
-    backend_copy(y->mem_ptr, device_of(y), x->mem_ptr, device_of(x), y->size, true);
+    backend_copy(y->mem_ptr, device_of(y), x->mem_ptr, device_of(x), copy_bytes, true);
 }
 
 void TapeOp::infer_shape() {
     auto x = inputs().front();
     auto y = outputs().front();
     y->set_shape(x->shape);
+    input_layout_unresolved = x->has_unresolved_storage_layout();
+    if (!input_layout_unresolved)
+        y->storage_strides = x->storage_strides;
+    auto old_token = y->peek_storage_version();
     y->share_with(x);
+    if (!y->_outputs.empty() && y->peek_storage_version() != old_token)
+        propagate_deferred_view_saved_versions(this, x, y, old_token);
 }
 
 void Tapes::grads(Var** douts, VarPtr* dins) {
@@ -92,7 +103,7 @@ Tapes::Tapes(
         tin[i]->refresh_alias_requires_grad();
         // Check before connecting any external graph edges: a rejected view
         // must not leave neighbours pointing at a partially constructed Tapes.
-        if (!no_grad) tin[i]->check_alias_history();
+        if (!runtime_flag_no_grad()) tin[i]->check_alias_history();
     }
     
 
@@ -120,6 +131,12 @@ Tapes::Tapes(
     // as ordinary Ops. In particular a publicly trainable, unrecorded view
     // must not acquire an input edge just because another taped input has one.
     init();
+    // Clear _must_stay_pending on output tapes only after Tapes is fully wired
+    // and initialized so an exception above leaves them protected from early flush.
+    for (int i=0; i<taped_outputs.size(); i++) {
+        if (auto* op = taped_outputs[i]->var->input())
+            op->set_flag(OpFlags::_must_stay_pending, 0);
+    }
     // stop grad for input and output
     for (int i=0; i<taped_inputs.size(); i++) {
         taped_inputs[i]->var->set_stop_grad();
@@ -144,7 +161,7 @@ Tapes::Tapes(
 
     for (Var* in : raw_inputs) {
         in->refresh_alias_requires_grad();
-        if (!no_grad) in->check_alias_history();
+        if (!runtime_flag_no_grad()) in->check_alias_history();
     }
     VarPtr out(0, taped_output->var->dtype());
     out->add_inputs({this});
@@ -156,6 +173,7 @@ Tapes::Tapes(
 
     add_inputs(raw_inputs);
     init();
+    op->set_flag(OpFlags::_must_stay_pending, 0);
     taped_output->var->input()->inputs().front()->set_stop_grad();
 }
 

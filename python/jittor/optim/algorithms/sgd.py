@@ -11,6 +11,7 @@ from ..base import (
     _normalize_param_group,
     _param_requires_grad,
     _state_buffer,
+    _update_many_preserve_dtype,
     _update_preserve_dtype,
 )
 
@@ -65,6 +66,7 @@ def sgd_update(
     weight_decay=0,
     dampening=0,
     nesterov=False,
+    maximize=False,
     momentum_initialized=False,
     torch_math=False,
 ):
@@ -82,6 +84,8 @@ def sgd_update(
     ``torch_math`` selects single-rounding CUDA float16/bfloat16 updates. It
     does not change native defaults, CPU arithmetic or float32 fused kernels.
     """
+    if maximize:
+        grad = -grad
     backend = dispatch_context(param).backend
     cpu_bfloat16 = dtype_name(param.dtype) == "bfloat16" and backend == "cpu"
     low_precision = cpu_bfloat16 or (
@@ -139,6 +143,17 @@ def _momentum_buffer(param):
     return _state_buffer(param).contiguous().stop_grad()
 
 
+_FUSED_SGD_ACL_FN = None
+
+
+def _get_fused_sgd_acl():
+    global _FUSED_SGD_ACL_FN
+    if _FUSED_SGD_ACL_FN is None:
+        from jittor.backends.acl.kernels.ops.fused_sgd_op import fused_sgd_acl
+        _FUSED_SGD_ACL_FN = fused_sgd_acl
+    return _FUSED_SGD_ACL_FN
+
+
 def _acl_fused_sgd_updates(entries, lr, momentum, weight_decay, dampening, nesterov, step=1):
     """One op for the whole parameter list.
 
@@ -146,7 +161,7 @@ def _acl_fused_sgd_updates(entries, lr, momentum, weight_decay, dampening, neste
     every pass is its own graph node and its own launch, so the optimizer --
     not the model -- was the bulk of a training step.
     """
-    from jittor.backends.acl.kernels.ops.fused_sgd_op import fused_sgd_acl
+    fused_sgd_acl = _get_fused_sgd_acl()
 
     parameters = [entry[0] for entry in entries]
     gradients = [entry[1] for entry in entries]
@@ -164,6 +179,55 @@ def _acl_fused_sgd_updates(entries, lr, momentum, weight_decay, dampening, neste
 # update instead of failing, and bfloat16 stays out until its parity with the
 # portable update is measured rather than assumed.
 register_kernel("optim.sgd_fused", "acl", _acl_fused_sgd_updates, dtypes=("float32",))
+
+
+def _supports_fused_sgd_cpu(tensors, *args, **kwargs):
+    if not tensors or len(tensors) % 3 != 0:
+        return False
+    for i in range(0, len(tensors), 3):
+        p, g, v = tensors[i], tensors[i + 1], tensors[i + 2]
+        if not (isinstance(p, jt.Var) and isinstance(g, jt.Var) and isinstance(v, jt.Var)):
+            return False
+        dt = dtype_name(p.dtype)
+        if dt not in ("float32", "float64"):
+            return False
+        if dtype_name(g.dtype) != dt or dtype_name(v.dtype) != dt:
+            return False
+        if not (p._storage_is_contiguous() and g._storage_is_contiguous() and v._storage_is_contiguous()):
+            return False
+    return True
+
+
+def _fused_sgd_cpu(entries, lr, momentum, weight_decay, dampening, nesterov, step=1):
+    live = [lr] if isinstance(lr, jt.Var) else []
+    params = [e[0] for e in entries]
+    grads = [e[1] for e in entries]
+    vels = [e[2] for e in entries]
+    outs = jt.fused_sgd(
+        params,
+        vels,
+        grads,
+        0.0 if live else float(lr),
+        float(momentum),
+        float(weight_decay),
+        float(dampening),
+        bool(nesterov),
+        False,
+        bool(step <= 1),
+        live,
+    )
+    plain = momentum == 0
+    return list(zip(outs[: len(entries)], vels if plain else outs[len(entries) :]))
+
+
+_fused_sgd_cpu.accepts_live_lr = True
+register_kernel(
+    "optim.sgd_fused",
+    "cpu",
+    _fused_sgd_cpu,
+    dtypes=("float32", "float64"),
+    supports=_supports_fused_sgd_cpu,
+)
 
 # Registers the CUDA entry for the same operator. Imported for its side effect
 # and last, so that a build without the CUDA kernels still gets the ACL one.
@@ -189,6 +253,7 @@ class SGD(Optimizer):
         nesterov=False,
         fused=None,
         torch_math=False,
+        maximize=False,
     ):
         super().__init__(params, lr)
         # None means "wherever a backend publishes a fused update"; only ACL
@@ -199,12 +264,14 @@ class SGD(Optimizer):
         self.weight_decay = weight_decay
         self.dampening = dampening
         self.nesterov = nesterov
+        self.maximize = bool(maximize)
         # Explicit frontend precision policy; native SGD keeps its historical
         # expression and fused-kernel selection unless requested by a caller.
         self.torch_math = torch_math
 
         # initialize required arguments
         for pg in self.param_groups:
+            pg.setdefault("maximize", self.maximize)
             values = pg["values"] = []
             for p in pg["params"]:
                 values.append(_momentum_buffer(p))
@@ -212,6 +279,8 @@ class SGD(Optimizer):
 
     def add_param_group(self, group):
         _normalize_param_group(group)
+        self._apply_group_defaults(group)
+        group.setdefault("maximize", self.maximize)
         values = group["values"] = []
         for p in group["params"]:
             values.append(_momentum_buffer(p))
@@ -259,6 +328,7 @@ class SGD(Optimizer):
             weight_decay = pg.get("weight_decay", self.weight_decay)
             dampening = pg.get("dampening", self.dampening)
             nesterov = pg.get("nesterov", self.nesterov)
+            maximize = bool(pg.get("maximize", getattr(self, "maximize", False)))
 
             # optimize main body
             # Without momentum the velocity buffer holds nothing the step needs:
@@ -273,9 +343,12 @@ class SGD(Optimizer):
             # torch.optim.SGD skips a None .grad: no weight decay, and no
             # momentum buffer seeded from a zero that was never a gradient.
             absent = getattr(self, "_absent_grads", ())
+            grads = pg.get("grads")
+            if not grads:
+                continue
             active_index = [
                 i
-                for i, (p, g) in enumerate(zip(pg["params"], pg["grads"]))
+                for i, (p, g) in enumerate(zip(pg["params"], grads))
                 if _param_requires_grad(p) and _grad_matches_param(p, g) and id(p) not in absent
             ]
             if not active_index:
@@ -291,7 +364,7 @@ class SGD(Optimizer):
             requested_foreach = pg.get("foreach", getattr(self, "foreach", None))
             if requested_fused and requested_foreach:
                 raise RuntimeError("`fused` and `foreach` cannot be `True` together.")
-            if requested_fused is not False and (
+            if not maximize and requested_fused is not False and (
                 requested_fused is True or requested_foreach is not False
             ):
                 # Momentum-free is considered too. That shortcut is a single
@@ -315,10 +388,9 @@ class SGD(Optimizer):
                 # at `src/ops/composite/code_op.cc`, so native mixed-precision
                 # training on CUDA did not run at all. On CPU there is no fused
                 # kernel to select and the same script trained.
-                fused = select_kernel(
-                    "optim.sgd_fused",
-                    [var for item in active for var in item if isinstance(var, jt.Var)],
-                )
+                fused_vars = [var for item in active for var in item]
+                if all(isinstance(var, jt.Var) for var in fused_vars):
+                    fused = select_kernel("optim.sgd_fused", fused_vars)
             if fused is not None:
                 rate = lr
                 if step_capture.active():
@@ -330,6 +402,7 @@ class SGD(Optimizer):
                             pg.get("weight_decay", self.weight_decay),
                             pg.get("dampening", self.dampening),
                             pg.get("nesterov", self.nesterov),
+                            bool(pg.get("maximize", getattr(self, "maximize", False))),
                         ),
                     )
                 # The fused kernels take one first-step switch per launch, so
@@ -345,10 +418,27 @@ class SGD(Optimizer):
                 for step, batch in zip((1, 2), batches):
                     if not batch:
                         continue
+                    if (
+                        fused is _acl_fused_sgd_updates
+                        and len(batch) == len(pg["params"])
+                        and type(rate) in (float, int)
+                    ):
+                        params_b = pg["params"]
+                        grads_b = pg["grads"]
+                        vels_b = pg["values"]
+                        new_params, new_vels = _get_fused_sgd_acl()(
+                            params_b, vels_b, grads_b, rate, momentum, weight_decay, dampening, nesterov, step
+                        )
+                        if momentum != 0:
+                            _update_many_preserve_dtype(vels_b, new_vels)
+                        _update_many_preserve_dtype(params_b, new_params)
+                        continue
                     entries = [(pg["params"][i], pg["grads"][i], pg["values"][i]) for i in batch]
                     updates = fused(
                         entries, rate, momentum, weight_decay, dampening, nesterov, step
                     )
+                    targets = []
+                    values = []
                     for (p, _, v), (new_p, new_v) in zip(entries, updates):
                         # Without momentum the velocity buffer holds nothing
                         # the step needs, and a kernel that keeps it updates it
@@ -356,8 +446,11 @@ class SGD(Optimizer):
                         # rebinding it would be a holder write per parameter
                         # for no reason.
                         if new_v is not v:
-                            _update_preserve_dtype(v, new_v)
-                        _update_preserve_dtype(p, new_p)
+                            targets.append(v)
+                            values.append(new_v)
+                        targets.append(p)
+                        values.append(new_p)
+                    _update_many_preserve_dtype(targets, values)
             else:
                 # Baked into the graph as numbers; a captured step re-captures
                 # when they change.
@@ -368,6 +461,7 @@ class SGD(Optimizer):
                         pg.get("weight_decay", self.weight_decay),
                         pg.get("dampening", self.dampening),
                         pg.get("nesterov", self.nesterov),
+                        bool(pg.get("maximize", getattr(self, "maximize", False))),
                         self.torch_math,
                     )
                 )
@@ -384,6 +478,7 @@ class SGD(Optimizer):
                             weight_decay=weight_decay,
                             dampening=dampening,
                             nesterov=nesterov,
+                            maximize=maximize,
                             momentum_initialized=initialized[i],
                             torch_math=self.torch_math,
                         ),

@@ -46,8 +46,28 @@ void module_call_bind(PyObject* module_cls, PyObject* dispatch_call,
 // @pyjt(_set_parallel_linear_scope)
 bool set_parallel_linear_scope(bool enabled);
 
+// ROCm Linear through the same registry and guards as native module calls.
+// @pyjt(_rocm_linear_inference)
+PyObject* rocm_linear_inference_forward(PyObject* x, PyObject* weight, PyObject* bias);
+
+// Dense signed INT8 GEMM with the registered ROCm provider.
+// @pyjt(_rocm_int_mm)
+PyObject* rocm_int8_matmul_forward(PyObject* x, PyObject* weight);
+
 // @pyjt(_module_call)
 PyObject* module_call_native(PyObject* module, PyObject* args, PyObject* kwargs);
+
+// Direct METH_FASTCALL | METH_KEYWORDS descriptor for `Module.__call__`
+// avoiding Python `*args, **kwargs` tuple/dict allocation on every call.
+// @pyjt(_make_fast_module_call)
+PyObject* make_fast_module_call(PyObject* module_cls, PyObject* fallback);
+
+// Toggle fast-call bypass when global hooks or module replay regions are active.
+// @pyjt(_set_module_call_bypass)
+void set_module_call_bypass(bool bypass);
+
+// Shared internal helpers for fast functional linear dispatch.
+bool is_parallel_linear_scope_active();
 
 // The inference group norm of a dense [N, H, W, C] `source` with activation
 // `act` ("" for none) applied in its last pass, as the NCHW view of its
@@ -66,5 +86,37 @@ PyObject* group_norm_nhwc_build(PyObject* source, PyObject* weight, PyObject* bi
 PyObject* lt_linear_act_build(PyObject* x, PyObject* weight, PyObject* bias,
                               int64 rows, int64 cin, int64 cout,
                               bool half, bool capture, const string& act);
+
+// The ROCm provider's inference source, with its optional SiLU, using the
+// same source builder and dense-input adaptation as its Python CodeOp.
+// @pyjt(_group_norm_rocm_build)
+PyObject* group_norm_rocm_build(PyObject* source, PyObject* weight, PyObject* bias, int64 groups, double eps, const string& act);
+
+// Native C++ ACL fast paths shared between torch-frontend `Module.__call__`
+// and native `jittor.nn` functionals. Each returns `None` on decline (never
+// raises) and enforces live registry-epoch, monkeypatch, placement, dtype,
+// Ascend310*, AMP, and autograd/hook invariants.
+// @pyjt(_acl_fast_linear)
+PyObject* acl_fast_linear(PyObject* x, PyObject* weight, PyObject* bias);
+
+// @pyjt(_acl_fast_conv2d)
+PyObject* acl_fast_conv2d(PyObject* x, PyObject* weight, PyObject* bias,
+                          PyObject* stride, PyObject* padding,
+                          PyObject* dilation, int64 groups);
+
+// @pyjt(_acl_fast_layer_norm)
+PyObject* acl_fast_layer_norm(PyObject* x, PyObject* normalized_shape,
+                              PyObject* weight, PyObject* bias, double eps);
+
+// Internal hooks invoked by py_module_call.cc on ACL backend.
+PyObject* acl_linear_module_fast(PyObject* dict, PyObject* x);
+PyObject* acl_conv2d_module_fast(PyObject* dict, PyObject* x);
+PyObject* acl_layer_norm_module_fast(PyObject* dict, PyObject* x);
+bool module_call_in_parallel_linear_scope();
+
+// Configures built-in Conv1d/Conv2d C++ dispatch metadata from compat install.
+// @pyjt(_configure_compat_conv_fast)
+void configure_compat_conv_fast(PyObject* conv1d_exec, PyObject* conv2d_allowed,
+                                PyObject* conv1d_width_impl);
 
 } // namespace jittor

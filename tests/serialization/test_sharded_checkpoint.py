@@ -86,6 +86,73 @@ def test_pending_accumulation_refuses_before_writing_checkpoint(tmp_path):
     assert not (tmp_path / "manifest.json").exists()
 
 
+def test_training_checkpoint_preserves_step_boundary_and_loads_legacy_state(tmp_path):
+    model, optimizer = model_optimizer()
+    training_step(model, optimizer)
+    checkpoint.save_training_state(model, optimizer, tmp_path / "current")
+    state = checkpoint.load(tmp_path / "current")
+    saved = state["optimizer"]["state"]
+    assert saved.pop("_zero_grad") is True
+    assert saved.pop("_absent_grads") == []
+    assert set(saved) == {"defaults"}
+    assert all("params" not in group for group in saved["defaults"]["param_groups"])
+    checkpoint.save(state, tmp_path / "legacy")
+
+    expected = training_step(model, optimizer)
+    for version in ("current", "legacy"):
+        fresh, resumed = model_optimizer()
+        checkpoint.load_training_state(fresh, resumed, tmp_path / version)
+        assert_trace(training_step(fresh, resumed), expected, exact=True)
+
+
+def test_replaced_gradient_requires_a_new_zero_grad_boundary(tmp_path):
+    model, optimizer = model_optimizer()
+    training_step(model, optimizer)
+    gradient = optimizer.param_groups[0]["grads"][0]
+    gradient.update(jt.ones_like(gradient))
+    assert optimizer.state_dict()["_zero_grad"] is False
+    with pytest.raises(NotImplementedError, match="completed optimizer step"):
+        checkpoint.save_training_state(model, optimizer, tmp_path)
+    assert not (tmp_path / "manifest.json").exists()
+    optimizer.zero_grad()
+    checkpoint.save_training_state(model, optimizer, tmp_path)
+
+
+def test_unknown_optimizer_protocol_is_never_silently_dropped(tmp_path, monkeypatch):
+    model, optimizer = model_optimizer()
+    state = optimizer.state_dict()
+    state["unknown"] = []
+    monkeypatch.setattr(optimizer, "state_dict", lambda: state)
+    with pytest.raises(NotImplementedError, match="Optimizer state_dict protocol"):
+        checkpoint.save_training_state(model, optimizer, tmp_path)
+    assert not (tmp_path / "manifest.json").exists()
+
+
+def test_training_checkpoint_refuses_replaced_zero_gradient(tmp_path):
+    model, optimizer = model_optimizer()
+    training_step(model, optimizer)
+    grads = optimizer.param_groups[0]["grads"]
+    grads[0] = jt.ones_like(grads[0])
+    with pytest.raises(ValueError, match="completed optimizer step"):
+        checkpoint.save_training_state(model, optimizer, tmp_path)
+    assert not (tmp_path / "manifest.json").exists()
+
+
+def test_training_checkpoint_preserves_optimizer_gradient_metadata_and_loads_legacy(tmp_path):
+    model, optimizer = model_optimizer()
+    training_step(model, optimizer)
+    checkpoint.save_training_state(model, optimizer, tmp_path / "current")
+
+    state = checkpoint.load(tmp_path / "current")
+    saved = state["optimizer"]["state"]
+    assert saved.pop("_zero_grad") is True
+    assert saved.pop("_absent_grads") == []
+    checkpoint.save(state, tmp_path / "legacy")
+    fresh, resumed = model_optimizer()
+    checkpoint.load_training_state(fresh, resumed, tmp_path / "legacy")
+    assert_trace(training_step(fresh, resumed), training_step(model, optimizer), exact=True)
+
+
 def test_bfloat16_storage_preserves_original_dtype_and_every_bit(tmp_path):
     bits = np.array([0, 0x8000, 0x3f80, 0xbf80, 0x7f80, 0xff80,
                      0x7fc1, 1, 0x7f7f, 0x8080], dtype=np.uint16)
@@ -129,7 +196,11 @@ def test_optimizer_fqn_order_is_checked_before_model_mutation(tmp_path):
     np.testing.assert_array_equal(fresh.weight.numpy(), before)
 
 
-@pytest.mark.parametrize("invalid", ["fqn", "flags", "shape", "dtype", "moment", "rng", "rng_backend"])
+@pytest.mark.parametrize("invalid", [
+    "fqn", "flags", "shape", "dtype", "moment", "rng", "rng_backend",
+    "pending", "absent", "partial", "unknown", "invalid_zero", "invalid_absent",
+    "zero_grad", "absent_grads",
+])
 def test_training_preflight_refuses_invalid_state_without_mutating_target(tmp_path, invalid):
     model, optimizer = model_optimizer()
     training_step(model, optimizer)
@@ -145,6 +216,22 @@ def test_training_preflight_refuses_invalid_state_without_mutating_target(tmp_pa
         state["model"]["weight"] = state["model"]["weight"].float64()
     elif invalid == "moment":
         state["optimizer"]["state"]["defaults"]["param_groups"][0]["m"][0] = jt.zeros((1, 3))
+    elif invalid == "pending":
+        state["optimizer"]["state"]["_zero_grad"] = False
+    elif invalid == "absent":
+        state["optimizer"]["state"]["_absent_grads"] = [(0, 0)]
+    elif invalid == "partial":
+        del state["optimizer"]["state"]["_absent_grads"]
+    elif invalid == "unknown":
+        state["optimizer"]["state"]["unknown"] = []
+    elif invalid == "invalid_zero":
+        state["optimizer"]["state"]["_zero_grad"] = 1
+    elif invalid == "invalid_absent":
+        state["optimizer"]["state"]["_absent_grads"] = {}
+    elif invalid == "zero_grad":
+        state["optimizer"]["state"]["_zero_grad"] = False
+    elif invalid == "absent_grads":
+        state["optimizer"]["state"]["_absent_grads"] = [(0, 0)]
     elif invalid == "rng":
         state["rng"]["numpy"] = ("invalid generator",) + state["rng"]["numpy"][1:]
     else:

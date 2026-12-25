@@ -129,6 +129,27 @@ def prefixed_name(name, namespace):
 #: Only lookups against the real process environment are recorded -- a caller
 #: that passes its own ``environ`` is asking a question, not being configured.
 _resolved: Dict[str, Tuple[str, str, str]] = {}
+_ORIG_ENVIRON = os.environ
+_ENV_DATA = getattr(_ORIG_ENVIRON, "_data", None) if os.name == "posix" else None
+_LOOKUP_KEY_CACHE = {}
+
+
+def _lookup_keys(name, namespace):
+    key = (name, namespace)
+    entry = _LOOKUP_KEY_CACHE.get(key)
+    if entry is None:
+        canonical = prefixed_name(name, namespace)
+        canonical_b = os.fsencode(canonical) if _ENV_DATA is not None else None
+        if _is_bare_word(name):
+            legacy = None
+            legacy_b = None
+        else:
+            legacy = name
+            legacy_b = os.fsencode(name) if _ENV_DATA is not None else None
+        entry = (canonical, canonical_b, legacy, legacy_b)
+        if len(_LOOKUP_KEY_CACHE) < 256:
+            _LOOKUP_KEY_CACHE[key] = entry
+    return entry
 
 
 def resolved():
@@ -153,6 +174,21 @@ def lookup(name, namespace, default=None, environ=None):
     to force a CPU-only build).
     """
     environ = os.environ if environ is None else environ
+    if environ is _ORIG_ENVIRON and _ENV_DATA is not None:
+        canonical, canonical_b, legacy, legacy_b = _lookup_keys(name, namespace)
+        raw = _ENV_DATA.get(canonical_b)
+        if raw is not None:
+            value = os.fsdecode(raw)
+            _resolved[name] = (canonical, value, "prefixed")
+            return value
+        if legacy_b is None:
+            return default
+        raw = _ENV_DATA.get(legacy_b)
+        if raw is None:
+            return default
+        value = os.fsdecode(raw)
+        _resolved[name] = (legacy, value, "legacy")
+        return value
     canonical = prefixed_name(name, namespace)
     value = environ.get(canonical)
     if value is not None:

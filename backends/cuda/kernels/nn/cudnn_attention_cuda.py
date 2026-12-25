@@ -153,6 +153,12 @@ int64_t jt_cudnn_sdpa_backward_workspace(cudnnHandle_t, int, int64_t, int64_t, i
 int jt_cudnn_sdpa_backward(cudnnHandle_t, int, int64_t, int64_t, int64_t, int64_t, int64_t,
     int64_t, float, int, int, int64_t, int64_t, void*, void*, void*, void*, void*, void*,
     void*, void*, void*, void*, void*);
+int jt_cudnn_sdpa_varlen_supported(cudnnHandle_t, int, int64_t, int64_t, int64_t, int64_t,
+    int64_t, int64_t, float, int, int64_t*);
+int64_t jt_cudnn_sdpa_varlen_forward_workspace(cudnnHandle_t, int, int64_t, int64_t, int64_t,
+    int64_t, int64_t, int64_t, float, int);
+int jt_cudnn_sdpa_varlen_forward(cudnnHandle_t, int, int64_t, int64_t, int64_t, int64_t,
+    int64_t, int64_t, float, int, void*, void*, void*, void*, void*, void*, void*, void*, void*);
 }}
 """
 
@@ -301,6 +307,16 @@ def _physical(t, allow_pending=False):
         inputs = t._inputs()
         if inputs:
             return inputs[0], True
+    # Finished zero-copy strided view: strides identify dense [b, s, h, d].
+    if len(t.shape) == 4 and not t._storage_is_contiguous() and not t._storage_offset():
+        b, h, s, d = (int(size) for size in t.shape)
+        if min(b, h, s, d) > 0:
+            expected = (s * h * d, d, h * d, 1)
+            if not any(size > 1 and stride != exp
+                       for size, stride, exp in zip(t.shape, t._storage_strides(), expected)):
+                restored = t._storage_permute((0, 2, 1, 3))
+                if restored._storage_is_contiguous():
+                    return restored, True
     return t, False
 
 
@@ -402,11 +418,31 @@ def _supported(query, key, scale, causal, training, bias=None, layout=0):
     return answer
 
 
+def _byte_offset(tensor):
+    dtype = _jittor_dtype_name(tensor.dtype)
+    itemsize = 2 if dtype in ("float16", "bfloat16") else (4 if dtype in ("float32", "int32") else 8)
+    return int(tensor._storage_offset()) * itemsize
+
+
+def _align16_contiguous(tensor):
+    """Return a 16-byte aligned contiguous view or a fresh zero-offset copy."""
+    if not tensor._storage_is_contiguous():
+        return tensor.contiguous()
+    if (_byte_offset(tensor) & 15) != 0:
+        return jt.core.ops.copy(tensor)
+    return tensor
+
+
 def _forward(query, key, value, scale, causal, training, bias=None, layout=0):
     dtype = _DTYPES[_jittor_dtype_name(query.dtype)]
     bias_b, bias_h = _bias_dims(bias)
     packed_qkv = bool(layout & _PACKED_QKV)
     packed_kv = bool(layout & _PACKED_KV)
+    query = _align16_contiguous(query)
+    if not packed_qkv:
+        key = _align16_contiguous(key)
+        if not packed_kv:
+            value = _align16_contiguous(value)
     b, h, sq, d = _logical(query, layout & _Q)
     out_shape = (b, h, sq, d) if layout & _DENSE_OUTPUT else (
         (b, sq, h, d) if packed_qkv else query.shape)
@@ -491,6 +527,12 @@ def _forward_source(dtype, layout, scale, causal, training, has_bias, bias_b, bi
 
 
 def _backward(query, key, value, out, grad_out, stats, scale, causal, layout=0, bias=None):
+    query = _align16_contiguous(query)
+    key = _align16_contiguous(key)
+    value = _align16_contiguous(value)
+    out = _align16_contiguous(out)
+    grad_out = _align16_contiguous(grad_out)
+    stats = _align16_contiguous(stats)
     dtype = _DTYPES[_jittor_dtype_name(query.dtype)]
     dims = _dims(layout)
     bias_b, bias_h = _bias_dims(bias)
@@ -938,7 +980,7 @@ __global__ __launch_bounds__(128, 3) static void jt_fa2_bwd_dq_kernel(
         dq_acc[d][0] = dq_acc[d][1] = dq_acc[d][2] = dq_acc[d][3] = 0.0f;
     }
 
-    int causal_shift = Skv - Sq;
+    int causal_shift = 0;
     int max_n = CAUSAL ? min(Skv, m_start + BM + causal_shift) : Skv;
     int num_n_tiles = (max_n + BN - 1) / BN;
 
@@ -1124,7 +1166,7 @@ __global__ __launch_bounds__(128, 3) static void jt_fa2_bwd_dkv_kernel(
 
     int gn0 = n_start + warp_row + g;
     int gn1 = gn0 + 8;
-    int causal_shift = Skv - Sq;
+    int causal_shift = 0;
     int start_m_row = CAUSAL ? max(0, n_start - causal_shift) : 0;
     int start_m_tile = start_m_row / BM;
     int num_m_tiles = (Sq + BM - 1) / BM;
@@ -1327,7 +1369,10 @@ def _fa2_packed_bwd_supported(qkv, bias):
 
 
 @functools.lru_cache(maxsize=64)
-def _fa2_packed_bwd_source(scale, causal, head_dim):
+def _fa2_packed_bwd_source(scale, causal, head_dim, do_seq=True):
+    do_strides = ("int64_t do_ss = (int64_t)H * D_VAL, do_sh = D_VAL, do_sb = (int64_t)S * do_ss;"
+                  if do_seq else
+                  "int64_t do_ss = D_VAL, do_sh = (int64_t)S * D_VAL, do_sb = (int64_t)H * do_sh;")
     return f"""
 int B = (int)in0->shape[0];
 int S = (int)in0->shape[1];
@@ -1341,6 +1386,7 @@ int64_t qkv_sh = (int64_t)D_VAL;
 int64_t o_ss = (int64_t)H * D_VAL;
 int64_t o_sb = (int64_t)S * o_ss;
 int64_t o_sh = (int64_t)D_VAL;
+{do_strides}
 const in0_type* Q = in0_p;
 const in0_type* K = in0_p + (int64_t)H * D_VAL;
 const in0_type* V = in0_p + (int64_t)2 * H * D_VAL;
@@ -1352,7 +1398,7 @@ int pre_blocks = (total_rows + 31) / 32;
 if (pre_blocks > 0) {{
     jt_fa2_bwd_preprocess<in0_type><<<pre_blocks, 256>>>(
         in1_p, in2_p, out1_p, B, H, S, D_VAL,
-        o_sb, o_sh, o_ss, o_sb, o_sh, o_ss);
+        o_sb, o_sh, o_ss, do_sb, do_sh, do_ss);
     int tiles = (S + 63) / 64;
     dim3 grid(B * H, tiles);
     size_t smem_dq = (size_t)(4 * 64 * D_VAL * sizeof(in0_type));
@@ -1363,7 +1409,7 @@ if (pre_blocks > 0) {{
         qkv_sb, qkv_sh, qkv_ss,
         qkv_sb, qkv_sh, qkv_ss,
         qkv_sb, qkv_sh, qkv_ss,
-        o_sb, o_sh, o_ss,
+        do_sb, do_sh, do_ss,
         qkv_sb, qkv_sh, qkv_ss,
         qkv_sb, qkv_sh, qkv_ss,
         scale_val);
@@ -1373,7 +1419,7 @@ if (pre_blocks > 0) {{
         qkv_sb, qkv_sh, qkv_ss,
         qkv_sb, qkv_sh, qkv_ss,
         qkv_sb, qkv_sh, qkv_ss,
-        o_sb, o_sh, o_ss,
+        do_sb, do_sh, do_ss,
         qkv_sb, qkv_sh, qkv_ss,
         scale_val);
 }}
@@ -1381,16 +1427,29 @@ CHECK(0 == cudaGetLastError());
 """
 
 
+def _unwrap_fa2_grad_out(grad_out, default_seq):
+    do_seq = bool(default_seq)
+    if not grad_out._storage_is_contiguous():
+        unwrapped, is_perm = _physical(grad_out, allow_pending=False)
+        if (is_perm and unwrapped._storage_is_contiguous()
+                and (_byte_offset(unwrapped) & 15) == 0):
+            return unwrapped, not do_seq
+        return _align16_contiguous(grad_out), do_seq
+    return _align16_contiguous(grad_out), do_seq
+
+
 def _fa2_packed_backward(qkv, out, grad_out, stats, scale, causal):
     b, s, _, h, d = (int(x) for x in qkv.shape)
-    if not grad_out._storage_is_contiguous():
-        grad_out = grad_out.contiguous()
+    qkv = _align16_contiguous(qkv)
+    out = _align16_contiguous(out)
+    stats = _align16_contiguous(stats)
+    grad_out, do_seq = _unwrap_fa2_grad_out(grad_out, True)
     dqkv, _ = jt.code(
         [qkv.shape, (b, h, s)],
         [qkv.dtype, "float32"],
         [qkv, out, grad_out, stats],
         cuda_header=_FA2_BWD_HEADER,
-        cuda_src=_fa2_packed_bwd_source(scale, bool(causal), d),
+        cuda_src=_fa2_packed_bwd_source(scale, bool(causal), d, do_seq=do_seq),
     )
     return dqkv
 
@@ -1417,10 +1476,11 @@ def _fa2_unpacked_bwd_supported(query, key, value, bias, layout):
 
 
 @functools.lru_cache(maxsize=64)
-def _fa2_unpacked_bwd_source(scale, causal, layout, head_dim):
+def _fa2_unpacked_bwd_source(scale, causal, layout, head_dim, do_seq=None):
     q_seq = bool(layout & _Q)
     k_seq = bool(layout & _K)
     v_seq = bool(layout & _V)
+    eff_do_seq = q_seq if do_seq is None else bool(do_seq)
     q_s = "in0->shape[1]" if q_seq else "in0->shape[2]"
     q_h = "in0->shape[2]" if q_seq else "in0->shape[1]"
     k_s = "in1->shape[1]" if k_seq else "in1->shape[2]"
@@ -1434,6 +1494,9 @@ def _fa2_unpacked_bwd_source(scale, causal, layout, head_dim):
     v_strides = ("int64_t v_ss = (int64_t)Hkv * D_VAL, v_sh = D_VAL, v_sb = (int64_t)Skv * v_ss;"
                  if v_seq else
                  "int64_t v_ss = D_VAL, v_sh = (int64_t)Skv * D_VAL, v_sb = (int64_t)Hkv * v_sh;")
+    do_strides = ("int64_t do_ss = (int64_t)Hq * D_VAL, do_sh = D_VAL, do_sb = (int64_t)Sq * do_ss;"
+                  if eff_do_seq else
+                  "int64_t do_ss = D_VAL, do_sh = (int64_t)Sq * D_VAL, do_sb = (int64_t)Hq * do_sh;")
     return f"""
 int B = (int)in0->shape[0];
 int Sq = (int){q_s};
@@ -1446,12 +1509,13 @@ float scale_val = {float(scale)!r}f;
 {q_strides}
 {k_strides}
 {v_strides}
+{do_strides}
 int total_rows = B * Hq * Sq;
 int pre_blocks = (total_rows + 31) / 32;
 if (pre_blocks > 0) {{
     jt_fa2_bwd_preprocess<in0_type><<<pre_blocks, 256>>>(
         in3_p, in4_p, out3_p, B, Hq, Sq, D_VAL,
-        q_sb, q_sh, q_ss, q_sb, q_sh, q_ss);
+        q_sb, q_sh, q_ss, do_sb, do_sh, do_ss);
     int m_tiles = (Sq + 63) / 64;
     int n_tiles = (Skv + 63) / 64;
     size_t smem_dq = (size_t)(4 * 64 * D_VAL * sizeof(in0_type));
@@ -1462,7 +1526,7 @@ if (pre_blocks > 0) {{
         q_sb, q_sh, q_ss,
         k_sb, k_sh, k_ss,
         v_sb, v_sh, v_ss,
-        q_sb, q_sh, q_ss,
+        do_sb, do_sh, do_ss,
         k_sb, k_sh, k_ss,
         v_sb, v_sh, v_ss,
         scale_val);
@@ -1472,7 +1536,7 @@ if (pre_blocks > 0) {{
         q_sb, q_sh, q_ss,
         k_sb, k_sh, k_ss,
         v_sb, v_sh, v_ss,
-        q_sb, q_sh, q_ss,
+        do_sb, do_sh, do_ss,
         q_sb, q_sh, q_ss,
         scale_val);
 }}
@@ -1482,14 +1546,18 @@ CHECK(0 == cudaGetLastError());
 
 def _fa2_unpacked_backward(query, key, value, out, grad_out, stats, scale, causal, layout):
     b, hq, sq, d = _logical(query, layout & _Q)
-    if not grad_out._storage_is_contiguous():
-        grad_out = grad_out.contiguous()
+    query = _align16_contiguous(query)
+    key = _align16_contiguous(key)
+    value = _align16_contiguous(value)
+    out = _align16_contiguous(out)
+    stats = _align16_contiguous(stats)
+    grad_out, do_seq = _unwrap_fa2_grad_out(grad_out, bool(layout & _Q))
     dq, dk, dv, _ = jt.code(
         [query.shape, key.shape, value.shape, (b, hq, sq)],
         [query.dtype, key.dtype, value.dtype, "float32"],
         [query, key, value, out, grad_out, stats],
         cuda_header=_FA2_BWD_HEADER,
-        cuda_src=_fa2_unpacked_bwd_source(scale, bool(causal), int(layout), d),
+        cuda_src=_fa2_unpacked_bwd_source(scale, bool(causal), int(layout), d, do_seq=do_seq),
     )
     return dq, dk, dv
 
@@ -1506,6 +1574,7 @@ class _CudnnAttention(jt.Function):
     def execute(self, query, key, value, bias, scale, causal, layout):
         self.scale, self.causal, self.layout = scale, causal, layout
         if layout & _PACKED_QKV:
+            query = _align16_contiguous(query)
             if (_fa2_packed_bwd_supported(query, bias)
                     and _supported(query, query, scale, causal, True, bias, _PACKED_QKV)):
                 out, stats = _forward(query, query, query, scale, causal, True, bias, _PACKED_QKV)
@@ -1522,6 +1591,9 @@ class _CudnnAttention(jt.Function):
             out, stats = _forward(q, k, v, scale, causal, True, bias, inner_layout)
             self.saved = (q, k, v, out, stats, bias, query.shape, query.dtype, False)
             return out
+        query = _align16_contiguous(query)
+        key = _align16_contiguous(key)
+        value = _align16_contiguous(value)
         out, stats = _forward(query, key, value, scale, causal, True, bias, layout)
         self.saved = (query, key, value, out, stats, bias, None, None, False)
         return out
@@ -1891,13 +1963,19 @@ def _mask_terms(attn_mask, query_dims, key_dims, dtype, causal=False, *,
             effective = jt.ternary(hidden, negative, bias)
         top = effective.max([-1], keepdims=True)
         live = jt.logical_not(jt.isinf(top) & (top < 0))
+        def _mask_flag(expr):
+            if cap is not None:
+                return step_capture.guarded_predicate(expr)
+            return bool(expr.item())
+
         if check_absorbed and key_dims[2] > 1:
             # The fused backward reconstructs exp(score - logsumexp). If a
             # finite row offset absorbs log(Lk) in float32, that subtraction
             # loses its normalizer. Keep the explicit-softmax path for these
             # rows; -inf rows are handled separately below.
             absorbed = jt.isfinite(top) & (top + math.log(key_dims[2]) == top)
-            if bool(absorbed.any().item()):
+            has_absorbed = _mask_flag(absorbed.any())
+            if has_absorbed is None or has_absorbed:
                 if cap is not None:
                     cap.mask_terms[key] = (attn_mask if base < 0 else None, None, None)
                 elif not tracing:
@@ -1907,6 +1985,16 @@ def _mask_terms(attn_mask, query_dims, key_dims, dtype, causal=False, *,
         # accepts -inf and can preserve it exactly, including in float16.
         if replace_infinity:
             neg_inf = jt.isinf(bias) & (bias < 0)
+            has_neg_inf_row = neg_inf.any(dim=-1, keepdims=True)
+            # If a live row has a finite bias <= -1e8 alongside -inf, replacing
+            # -inf with -1e9 could let the masked key beat valid entries.
+            has_conflict = _mask_flag((live & has_neg_inf_row & (top <= -1e8)).any())
+            if has_conflict is None or has_conflict:
+                if cap is not None:
+                    cap.mask_terms[key] = (attn_mask if base < 0 else None, None, None)
+                elif not tracing:
+                    _MASK_TERMS.append((key, attn_mask if base < 0 else None, None, None))
+                return None, None
             bias = jt.ternary(neg_inf, jt.array(-1e9).float32().broadcast(bias.shape), bias)
         bias = jt.ternary(live, bias, jt.zeros_like(bias))
     if cap is not None:
@@ -1943,3 +2031,312 @@ def _cudnn_fused_attention_gqa(query, key, value, **kwargs):
 # kernels per layer of every decoded token.
 register_kernel("nn.fused_attention_gqa", "cuda", _cudnn_fused_attention_gqa,
                 supports=_supports)
+
+
+_supported_varlen_shapes = {}
+
+
+def _validate_varlen_inputs(query, key, value, batch, max_sq, max_skv, scale,
+                            seq_lens_q=None, seq_lens_kv=None,
+                            ragged_q=None, ragged_kv=None, *, raise_on_error=True):
+    """Validate packed [total_t, H, D] inputs and INT32 ragged metadata."""
+    def _fail(msg):
+        if raise_on_error:
+            raise ValueError(msg)
+        return None
+
+    if not isinstance(query, jt.Var) or not isinstance(key, jt.Var):
+        return _fail("cuDNN varlen SDPA requires Jittor Var inputs for query and key")
+    if value is not None and not isinstance(value, jt.Var):
+        return _fail("cuDNN varlen SDPA requires Jittor Var input for value")
+    dtype_name = _jittor_dtype_name(query.dtype)
+    if dtype_name not in _DTYPES:
+        return _fail(f"cuDNN varlen SDPA only supports float16/bfloat16, got {dtype_name}")
+    if _jittor_dtype_name(key.dtype) != dtype_name:
+        return _fail(f"cuDNN varlen SDPA requires query and key dtypes to match, got {dtype_name} vs {_jittor_dtype_name(key.dtype)}")
+    if value is not None and _jittor_dtype_name(value.dtype) != dtype_name:
+        return _fail(f"cuDNN varlen SDPA requires query and value dtypes to match, got {dtype_name} vs {_jittor_dtype_name(value.dtype)}")
+    if query.ndim != 3 or key.ndim != 3 or (value is not None and value.ndim != 3):
+        return _fail("cuDNN varlen SDPA requires 3D [total_tokens, heads, head_dim] tensors")
+    q_tok, h, d = (int(x) for x in query.shape)
+    k_tok, hk, dk = (int(x) for x in key.shape)
+    if dk != d or h <= 0 or hk <= 0 or d <= 0 or h % hk != 0:
+        return _fail(f"incompatible Q/K head shapes: query={tuple(query.shape)}, key={tuple(key.shape)}")
+    if value is not None and tuple(int(x) for x in value.shape) != (k_tok, hk, d):
+        return _fail(f"cuDNN varlen SDPA requires key and value shapes to match, got {tuple(key.shape)} vs {tuple(value.shape)}")
+    batch = int(batch)
+    max_sq = int(max_sq)
+    max_skv = int(max_skv)
+    scale_f = float(scale)
+    if batch <= 0 or max_sq <= 0 or max_skv <= 0 or not math.isfinite(scale_f):
+        return _fail(f"invalid varlen SDPA parameters: batch={batch}, max_sq={max_sq}, max_skv={max_skv}, scale={scale_f}")
+    if q_tok * h * d >= (1 << 31) - 1 or k_tok * hk * d >= (1 << 31) - 1:
+        return _fail("packed token element count exceeds cuDNN INT32 ragged offset range")
+    if seq_lens_q is not None:
+        meta = (
+            ("seq_lens_q", seq_lens_q, (batch,)),
+            ("seq_lens_kv", seq_lens_kv, (batch,)),
+            ("ragged_q", ragged_q, (batch + 1,)),
+            ("ragged_kv", ragged_kv, (batch + 1,)),
+        )
+        for name, tensor, expected_shape in meta:
+            if not isinstance(tensor, jt.Var):
+                return _fail(f"cuDNN varlen SDPA requires Jittor Var for {name}")
+            if _jittor_dtype_name(tensor.dtype) != "int32":
+                return _fail(f"cuDNN varlen SDPA requires int32 {name}, got {_jittor_dtype_name(tensor.dtype)}")
+            if tuple(int(x) for x in tensor.shape) != expected_shape:
+                return _fail(f"cuDNN varlen SDPA requires {name}.shape == {expected_shape}, got {tuple(tensor.shape)}")
+    return (dtype_name, batch, h, hk, max_sq, max_skv, d, scale_f)
+
+
+def varlen_supported(query, key, batch, max_sq, max_skv, scale, causal=True, value=None):
+    """Whether cuDNN 9 supports packed ragged [total_t, H, D] forward SDPA."""
+    validated = _validate_varlen_inputs(
+        query, key, value, batch, max_sq, max_skv, scale, raise_on_error=False)
+    if validated is None:
+        return False
+    lib = _library()
+    if lib is None:
+        return False
+    dtype_name, batch, h, hk, max_sq, max_skv, d, scale_f = validated
+    shape = (dtype_name, batch, h, hk, max_sq, max_skv, d,
+             scale_f, bool(causal), jt.flags.device_id)
+    answer = _supported_varlen_shapes.get(shape)
+    if answer is None:
+        dtype = _DTYPES[dtype_name]
+        fn = getattr(lib, "jt_cudnn_sdpa_varlen_supported_host", None)
+        if fn is not None:
+            fn.argtypes = [
+                ctypes.c_int, ctypes.c_int, ctypes.c_int64, ctypes.c_int64,
+                ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
+                ctypes.c_float, ctypes.c_int,
+            ]
+            fn.restype = ctypes.c_int
+            dev = int(jt.core.current_device()) if hasattr(jt.core, "current_device") else int(jt.flags.device_id)
+            answer = bool(fn(dev, dtype, batch, h, hk, max_sq, max_skv, d,
+                             scale_f, int(bool(causal))))
+        else:
+            from jittor._runtime import step_capture
+            if step_capture.tracing():
+                return False
+            if _HEADER_TEXT[0] is None:
+                _HEADER_TEXT[0] = _header()
+            probe = jt.code(
+                (1,), "int32", [query, key],
+                cuda_header=_HEADER_TEXT[0],
+                cuda_src=f"""
+                cudnnHandle_t handle = jittor::cudnn_bind_stream();
+                int64_t workspace = 0;
+                int ok = jt_cudnn_sdpa_varlen_supported(
+                    handle, {dtype}, {batch}LL, in0->shape[1], in1->shape[1],
+                    {max_sq}LL, {max_skv}LL, in0->shape[2],
+                    {scale_f!r}f, {int(bool(causal))}, &workspace);
+                cudaMemcpy(out0_p, &ok, sizeof(int), cudaMemcpyHostToDevice);
+                """)
+            answer = bool(probe.item())
+        _supported_varlen_shapes[shape] = answer
+    return answer
+
+
+@functools.lru_cache(maxsize=256)
+def _varlen_forward_source(dtype, batch, max_sq, max_skv, scale, causal):
+    return f"""
+        cudnnHandle_t handle = jittor::cudnn_bind_stream();
+        int64_t workspace_size = jt_cudnn_sdpa_varlen_forward_workspace(
+            handle, {dtype}, {int(batch)}LL, in0->shape[1], in1->shape[1],
+            {int(max_sq)}LL, {int(max_skv)}LL, in0->shape[2],
+            {float(scale)!r}f, {int(bool(causal))});
+        CHECK(workspace_size >= 0) << "cuDNN varlen attention graph failed: "
+                                   << jt_cudnn_sdpa_last_error();
+        jittor::CudnnWorkspace workspace(workspace_size);
+        checkCudaErrors(cudaMemsetAsync(out0_p, 0, out0->size, cudaStreamPerThread));
+        int err = jt_cudnn_sdpa_varlen_forward(
+            handle, {dtype}, {int(batch)}LL, in0->shape[1], in1->shape[1],
+            {int(max_sq)}LL, {int(max_skv)}LL, in0->shape[2],
+            {float(scale)!r}f, {int(bool(causal))},
+            in0_p, in1_p, in2_p, in3_p, in4_p, in5_p, in6_p, out0_p, workspace.ptr);
+        CHECK(err == 0) << "cuDNN varlen attention forward failed: "
+                        << jt_cudnn_sdpa_last_error();
+    """
+
+
+_VALIDATED_VARLEN_META = {}
+
+
+def _varlen_ver_key(t):
+    guarded = t._step_guarded_storage_version() if hasattr(t, "_step_guarded_storage_version") else ()
+    if not guarded:
+        return None
+    return (
+        tuple(guarded),
+        int(t._storage_offset()),
+        tuple(int(s) for s in t._storage_strides()),
+    )
+
+
+def _check_varlen_metadata_values_now(seq_lens_q, seq_lens_kv, ragged_q, ragged_kv,
+                                      batch, max_sq, max_skv, q_tok, k_tok, h, hk, d,
+                                      use_cache=True):
+    q_row = h * d
+    kv_row = hk * d
+    q_elems = q_tok * q_row
+    kv_elems = k_tok * kv_row
+    meta_key = None
+    if use_cache:
+        k_sq = _varlen_ver_key(seq_lens_q)
+        k_skv = _varlen_ver_key(seq_lens_kv)
+        k_rq = _varlen_ver_key(ragged_q)
+        k_rkv = _varlen_ver_key(ragged_kv)
+        if None not in (k_sq, k_skv, k_rq, k_rkv):
+            meta_key = (k_sq, k_skv, k_rq, k_rkv, batch, max_sq, max_skv, q_elems, kv_elems, q_row, kv_row)
+            if meta_key in _VALIDATED_VARLEN_META:
+                return
+    sq_vals, skv_vals, rq_vals, rkv_vals = jt.fetch_sync(
+        [seq_lens_q, seq_lens_kv, ragged_q, ragged_kv]
+    )
+    sq_list = sq_vals.reshape(-1).tolist()
+    skv_list = skv_vals.reshape(-1).tolist()
+    rq_list = rq_vals.reshape(-1).tolist()
+    rkv_list = rkv_vals.reshape(-1).tolist()
+
+    def _check_axis(name, lens, offsets, max_len, row_elems, total_elems):
+        if offsets[0] < 0:
+            raise ValueError(f"cuDNN varlen SDPA requires non-negative {name} offsets, got {offsets[0]}")
+        for i in range(batch):
+            length = int(lens[i])
+            start = int(offsets[i])
+            end = int(offsets[i + 1])
+            if length < 0 or length > max_len:
+                raise ValueError(
+                    f"cuDNN varlen SDPA {name} seq_len[{i}]={length} exceeds [0, {max_len}]"
+                )
+            if start < 0 or end < start or end > total_elems:
+                raise ValueError(
+                    f"cuDNN varlen SDPA {name} ragged_offset[{i}:{i + 2}]=({start}, {end}) "
+                    f"out of bounds for {total_elems} elements"
+                )
+            if (start % row_elems) != 0 or (end % row_elems) != 0:
+                raise ValueError(
+                    f"cuDNN varlen SDPA {name} ragged_offset[{i}:{i + 2}]=({start}, {end}) "
+                    f"must align to token stride {row_elems}"
+                )
+            if start + length * row_elems > end:
+                raise ValueError(
+                    f"cuDNN varlen SDPA {name} seq_len[{i}]={length} overflows segment "
+                    f"({start}, {end}) with token stride {row_elems}"
+                )
+
+    _check_axis("query", sq_list, rq_list, max_sq, q_row, q_elems)
+    _check_axis("kv", skv_list, rkv_list, max_skv, kv_row, kv_elems)
+    if meta_key is not None:
+        if len(_VALIDATED_VARLEN_META) >= 64:
+            _VALIDATED_VARLEN_META.clear()
+        _VALIDATED_VARLEN_META[meta_key] = True
+
+
+def _validate_varlen_metadata_values(seq_lens_q, seq_lens_kv, ragged_q, ragged_kv,
+                                     batch, max_sq, max_skv, q_tok, k_tok, h, hk, d,
+                                     use_cache=True):
+    """Verify sequence lengths, maxima, and ragged offsets before cuDNN op construction."""
+    from jittor._runtime import step_capture
+    if step_capture.tracing():
+        derived_key = (
+            "cudnn_varlen_meta",
+            id(seq_lens_q), seq_lens_q.var_ptr,
+            id(seq_lens_kv), seq_lens_kv.var_ptr,
+            id(ragged_q), ragged_q.var_ptr,
+            id(ragged_kv), ragged_kv.var_ptr,
+            batch, max_sq, max_skv, q_tok, k_tok, h, hk, d,
+        )
+        if step_capture.is_replay_validated(derived_key):
+            return
+        meta_vars = (seq_lens_q, seq_lens_kv, ragged_q, ragged_kv)
+        check_now = lambda: _check_varlen_metadata_values_now(
+            seq_lens_q, seq_lens_kv, ragged_q, ragged_kv,
+            batch, max_sq, max_skv, q_tok, k_tok, h, hk, d,
+            use_cache=False,
+        )
+        if all(t.is_finished for t in meta_vars):
+            leaf_key = (
+                "cudnn_varlen_leaf",
+                tuple((id(t), t.var_ptr, _varlen_ver_key(t)) for t in meta_vars),
+                batch, max_sq, max_skv, q_tok, k_tok, h, hk, d,
+            )
+            step_capture.validate_capture_leaves(leaf_key, check_now, watched_vars=meta_vars)
+            return
+        step_capture.validate_refused_now(
+            "dynamic varlen attention metadata requires eager validation",
+            check_now,
+        )
+        return
+    _check_varlen_metadata_values_now(
+        seq_lens_q, seq_lens_kv, ragged_q, ragged_kv,
+        batch, max_sq, max_skv, q_tok, k_tok, h, hk, d,
+        use_cache=use_cache,
+    )
+
+
+def varlen_forward(query, key, value, seq_lens_q, seq_lens_kv, ragged_q, ragged_kv,
+                   max_sq, max_skv, scale, causal=True):
+    """Packed ragged [total_t, H, D] forward SDPA via cuDNN 9 FlashAttention."""
+    if not isinstance(seq_lens_q, jt.Var) or seq_lens_q.ndim != 1:
+        raise ValueError("cuDNN varlen SDPA requires 1D int32 seq_lens_q")
+    batch = int(seq_lens_q.shape[0])
+    dtype_name, batch, h, hk, max_sq, max_skv, d, scale_f = _validate_varlen_inputs(
+        query, key, value, batch, max_sq, max_skv, scale,
+        seq_lens_q=seq_lens_q, seq_lens_kv=seq_lens_kv,
+        ragged_q=ragged_q, ragged_kv=ragged_kv, raise_on_error=True)
+    if _library() is None:
+        raise RuntimeError("cuDNN varlen SDPA library is unavailable")
+    if not varlen_supported(query, key, batch, max_sq, max_skv, scale_f, causal, value=value):
+        raise RuntimeError(
+            f"cuDNN varlen SDPA unsupported for shape query={tuple(query.shape)}, "
+            f"key={tuple(key.shape)}, batch={batch}, max_sq={max_sq}, max_skv={max_skv}, "
+            f"causal={bool(causal)}")
+    _validate_varlen_metadata_values(
+        seq_lens_q, seq_lens_kv, ragged_q, ragged_kv,
+        batch, max_sq, max_skv, int(query.shape[0]), int(key.shape[0]), h, hk, d)
+    query = _align16_contiguous(query)
+    key = _align16_contiguous(key)
+    value = _align16_contiguous(value)
+    if not seq_lens_q._storage_is_contiguous():
+        seq_lens_q = seq_lens_q.contiguous()
+    if not seq_lens_kv._storage_is_contiguous():
+        seq_lens_kv = seq_lens_kv.contiguous()
+    if not ragged_q._storage_is_contiguous():
+        ragged_q = ragged_q.contiguous()
+    if not ragged_kv._storage_is_contiguous():
+        ragged_kv = ragged_kv.contiguous()
+    dtype = _DTYPES[dtype_name]
+    if _HEADER_TEXT[0] is None:
+        _HEADER_TEXT[0] = _header()
+    return jt.code(
+        query.shape, query.dtype,
+        [query, key, value, seq_lens_q, seq_lens_kv, ragged_q, ragged_kv],
+        cuda_header=_HEADER_TEXT[0],
+        cuda_src=_varlen_forward_source(
+            dtype, batch, max_sq, max_skv, scale_f, bool(causal)))
+
+
+def _cudnn_varlen_attention(query, key, value, *, seq_lens_q, seq_lens_kv,
+                            ragged_q, ragged_kv, max_seqlen_q, max_seqlen_kv,
+                            scale, is_causal=False):
+    if not jt.flags.no_grad:
+        return None
+    if not isinstance(seq_lens_q, jt.Var) or seq_lens_q.ndim != 1:
+        return None
+    batch = int(seq_lens_q.shape[0])
+    if _validate_varlen_inputs(
+            query, key, value, batch, max_seqlen_q, max_seqlen_kv, scale,
+            seq_lens_q=seq_lens_q, seq_lens_kv=seq_lens_kv,
+            ragged_q=ragged_q, ragged_kv=ragged_kv, raise_on_error=False) is None:
+        return None
+    if not varlen_supported(query, key, batch, max_seqlen_q, max_seqlen_kv,
+                            scale, is_causal, value=value):
+        return None
+    return varlen_forward(query, key, value, seq_lens_q, seq_lens_kv,
+                          ragged_q, ragged_kv, max_seqlen_q, max_seqlen_kv,
+                          scale, is_causal)
+
+
+register_kernel("nn.varlen_scaled_dot_product_attention", "cuda", _cudnn_varlen_attention)

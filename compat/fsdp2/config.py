@@ -160,7 +160,7 @@ class OffloadPolicy:
 
 class CPUOffloadPolicy(OffloadPolicy):
     def __init__(self, pin_memory=True, **kwargs):
-        super().__init__(pin_memory=pin_memory, **kwargs)
+        super().__init__(pin_memory=pin_memory, offload_params=bool(kwargs.pop("offload_params", True)), **kwargs)
 
 
 class NoOffloadPolicy(OffloadPolicy):

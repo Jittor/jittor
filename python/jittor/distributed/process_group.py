@@ -1,19 +1,37 @@
 """Native process-group state and collective backend ownership."""
 
+import contextlib
 import os
 import re
 
 import jittor as jt
 
 
+@contextlib.contextmanager
+def _nccl_comm_device_scope(device_index=None):
+    target_dev = device_index
+    if target_dev is None:
+        nccl = getattr(getattr(jt, "compile_extern", None), "nccl", None)
+        comm_dev_fn = getattr(nccl, "nccl_comm_device", None)
+        if callable(comm_dev_fn):
+            dev = int(comm_dev_fn())
+            if dev >= 0:
+                target_dev = dev
+    prev_dev = int(jt.current_device()) if callable(getattr(jt, "current_device", None)) else -1
+    if target_dev is not None and target_dev >= 0 and prev_dev >= 0 and target_dev != prev_dev:
+        jt.set_device(target_dev)
+        try:
+            yield
+        finally:
+            jt.set_device(prev_dev)
+    else:
+        yield
+
+
 def _jittor_error():
     # process_group loads during jittor's own import, before jittor.JittorError
     # is bound; resolve the typed error at call time, fall back to RuntimeError.
     return getattr(jt, "JittorError", RuntimeError)
-
-
-def _jittor_type_error():
-    return getattr(jt, "JittorTypeError", TypeError)
 
 
 _STATE = {
@@ -401,8 +419,20 @@ class ProcessGroup:
             if ops is None:
                 raise _jittor_error()("NCCL process-group backend is unavailable")
             if operation in ("sum", "mean"):
-                result = ops.nccl_all_reduce(tensor, handle or 0)
+                result = ops.nccl_all_reduce(tensor, handle or 0, "sum")
                 return result / self.size() if operation == "mean" else result
+            if tensor.requires_grad:
+                raise NotImplementedError(
+                    "NCCL non-sum process-group reductions do not support autograd")
+            reduce_op = "prod" if operation == "product" else operation
+            from jittor._core.dtypes import dtype_name as _dtype_name
+            dtype_str = _dtype_name(tensor.dtype)
+            if dtype_str == "bool":
+                return ops.nccl_all_reduce(
+                    tensor.cast("uint8"), handle or 0, reduce_op).cast("bool")
+            if dtype_str in ("float16", "bfloat16", "float32", "float64",
+                             "int32", "int64", "uint8"):
+                return ops.nccl_all_reduce(tensor, handle or 0, reduce_op)
             return self._all_reduce_from_gather(tensor, operation)
         if backend == "hccl":
             ops = getattr(jt.compile_extern, "hccl_ops", None)
@@ -808,6 +838,11 @@ class ProcessGroup:
         if self._collective_backend() == "gloo" and self._gloo_comm is not None:
             self._gloo_comm.barrier()
             return None
+        if self._collective_backend() == "nccl":
+            with _nccl_comm_device_scope():
+                marker = jt.array([self.rank()], dtype="int32")
+                self.all_reduce(marker, "sum").sync(device_sync=True)
+            return None
         marker = jt.array([self.rank()], dtype="int32")
         self.all_reduce(marker, "sum").sync(device_sync=True)
         return None
@@ -850,8 +885,8 @@ def get_default_store():
     return _STATE["store"]
 
 
-def new_group(ranks=None, name="subgroup"):
-    world_size = get_world_size()
+def _normalize_group_ranks(ranks, world_size):
+    """Validate membership before acquiring a backend communicator."""
     normalized = tuple(range(world_size)) if ranks is None else tuple(
         int(rank) for rank in ranks)
     if not normalized:
@@ -860,6 +895,11 @@ def new_group(ranks=None, name="subgroup"):
         raise ValueError("process group ranks must be unique")
     if any(rank < 0 or rank >= world_size for rank in normalized):
         raise ValueError("process group rank is outside WORLD")
+    return normalized
+
+
+def new_group(ranks=None, name="subgroup"):
+    normalized = _normalize_group_ranks(ranks, get_world_size())
     group = ProcessGroup(normalized, name)
     group._create_backend_communicator()
     _STATE["pg_map"][group] = (group._get_backend_name(),)
@@ -900,7 +940,20 @@ def _is_gloo_request(backend_name):
     if backend_name is None:
         return False
     tokens = [item.strip() for item in str(backend_name).lower().split(",")]
-    return "gloo" in tokens or "cpu:gloo" in tokens
+    # A CPU mapping alongside an accelerator must not preempt native bootstrap.
+    return all(token in ("gloo", "cpu:gloo") for token in tokens)
+
+
+def _local_world_size(local_rank, local_size, world_size):
+    # Ray may advertise the actor's single visible GPU as LOCAL_WORLD_SIZE
+    # even when LOCAL_RANK indexes workers on the host. Prefer its host size.
+    ray_size = os.environ.get("RAY_LOCAL_WORLD_SIZE")
+    if (local_size == 1 and world_size > 1
+            and (ray_size or os.environ.get("RAY_JOB_ID"))):
+        local_size = int(ray_size or world_size)
+    if local_size < 1 or not 0 <= local_rank < local_size:
+        raise ValueError("invalid local rank/world-size configuration")
+    return local_size
 
 
 def init_process_group(backend=None, init_method=None, timeout=None,
@@ -936,6 +989,9 @@ def init_process_group(backend=None, init_method=None, timeout=None,
 
     # Native MPI-free TCP CPU backend ("gloo"): works with zero MPI/NCCL/HCCL.
     if gloo_requested:
+        local_rank = int(os.environ.get("LOCAL_RANK", requested_rank))
+        local_world_size = _local_world_size(
+            local_rank, int(os.environ.get("LOCAL_WORLD_SIZE", requested_world)), requested_world)
         if requested_world > 1 and store is None:
             from .store import rendezvous
             store, requested_rank, requested_world = next(rendezvous(
@@ -959,10 +1015,6 @@ def init_process_group(backend=None, init_method=None, timeout=None,
         _WORLD._backend_kind = "gloo"
         _WORLD._backend_handle = 0
         _WORLD._gloo_comm = gloo_comm
-        local_rank = int(os.environ.get("LOCAL_RANK", requested_rank))
-        local_world_size = int(os.environ.get("LOCAL_WORLD_SIZE", requested_world))
-        if local_world_size < 1 or not 0 <= local_rank < local_world_size:
-            raise ValueError("invalid local rank/world-size configuration")
         _STATE.update({
             "initialized": True,
             "destroyed": False,
@@ -1021,8 +1073,7 @@ def init_process_group(backend=None, init_method=None, timeout=None,
             "RAY_LOCAL_WORLD_SIZE", os.environ.get(
                 "JT_NCCL_LOCAL_WORLD_SIZE", os.environ.get(
                     "JT_HCCL_LOCAL_WORLD_SIZE", requested_world)))))
-    if local_world_size < 1 or not 0 <= local_rank < local_world_size:
-        raise ValueError("invalid local rank/world-size configuration")
+    local_world_size = _local_world_size(local_rank, local_world_size, requested_world)
 
     _STATE.update({
         "initialized": True,

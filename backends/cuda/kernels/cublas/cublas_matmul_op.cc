@@ -9,6 +9,7 @@
 // ***************************************************************
 
 #include "core/var.h"
+#include "core/matmul_layout.h"
 #include "cublas_matmul_op.h"
 #include "cublas_wrapper.h"
 #include "cublas_compute_type.h"
@@ -21,8 +22,22 @@
 #if defined(JIT_cuda) && !defined(IS_ROCM) && CUDART_VERSION >= 11000
 #include <cublasLt.h>
 #include "core/executor.h"
+#include "runtime/backend_streams.h"
 #include "runtime/device.h"
 #include <map>
+#include <cstddef>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <vector>
+#ifndef _WIN32
+#include <cerrno>
+#include <unistd.h>
+#else
+#include <atomic>
+#include <process.h>
+#include <windows.h>
+#endif
 #include <tuple>
 #endif
 
@@ -33,7 +48,7 @@ namespace jittor {
 #if defined(IS_CUDA) && !defined(IS_ROCM) && !defined(IS_COREX) && CUDART_VERSION >= 11000
 static bool tune_bfloat16_product(int64 rows, int64 inner, int64 columns) {
     if (inner < 512 || columns < 512 || inner % 8 || columns % 8) return false;
-    return rows >= 128 && rows <= 1024 && columns >= 1536;
+    return rows >= 8 && rows <= 16384 && columns >= 1024;
 }
 
 static bool tune_wide_float32_projection(int64 rows, int64 inner, int64 columns) {
@@ -46,7 +61,24 @@ static bool tune_wide_float32_projection(int64 rows, int64 inner, int64 columns)
 
 static auto make_cublas_matmul = op_constructor<VarPtr, Var*, Var*, bool, bool, bool>("cublas_matmul");
 static auto make_unary = op_constructor<VarPtr, Var*, NanoString>("unary");
+static auto make_reshape = op_constructor<VarPtr, Var*, NanoVector>("reshape");
 static auto sum_axes = op_constructor<VarPtr, Var*, NanoString, NanoVector, bool>("reduce");
+
+static bool cublas_matmul_layout_supported(const Var* v, bool trans) noexcept {
+    if (!v || v->shape.size() < 2) return false;
+#if defined(IS_CUDA) && !defined(IS_ROCM) && !defined(IS_COREX)
+    const auto layout = classify_matmul_2d_or_flat(v, trans);
+    if (layout.dynamic_shape) return v->is_contiguous();
+    if (!layout.valid || layout.ld > INT_MAX) return false;
+    if (!v->is_contiguous()
+            && (v->dtype() == ns_float16 || v->dtype() == ns_bfloat16)
+            && (v->storage_offset_bytes & 15) != 0)
+        return false;
+    return true;
+#else
+    return v->is_contiguous();
+#endif
+}
 
 CublasMatmulOp::CublasMatmulOp(Var* a, Var* b, bool trans_a, bool trans_b, bool fp32_output)
     : CublasMatmulOp(a, b, trans_a, trans_b, fp32_output, nullptr) {}
@@ -84,12 +116,27 @@ CublasMatmulOp::CublasMatmulOp(Var* a, Var* b, bool trans_a, bool trans_b,
         << "FP32 accumulator output requires BF16 compute operands, got" << dtype;
     auto at = cast_operand_to_compute_dtype(a, dtype);
     auto bt = cast_operand_to_compute_dtype(b, dtype);
-    if (at || bt) {
+    // Only materialize when the operand is actually non-contiguous AND its
+    // strided layout cannot be consumed directly by cuBLAS. Guarding with
+    // `!is_contiguous()` prevents infinite constructor forwarding when a dense
+    // operand has an invalid rank or exceeds backend ABI bounds (handled by
+    // infer_shape).
+    if (!at && !a->is_contiguous() && a->shape.size() >= 2
+            && !cublas_matmul_layout_supported(a, trans_a))
+        at = contiguous_storage(a);
+    if (!bt && !b->is_contiguous() && b->shape.size() >= 2
+            && !cublas_matmul_layout_supported(b, trans_b))
+        bt = contiguous_storage(b);
+    VarPtr biast;
+    if (bias && !bias->is_contiguous())
+        biast = contiguous_storage(bias);
+    if (at || bt || biast) {
         VarPtr cp;
         if (bias) {
             static auto make_biased = op_constructor<VarPtr, Var*, Var*, bool, bool, bool, Var*>(
                 "cublas_matmul");
-            cp = make_biased(at ? at.ptr : a, bt ? bt.ptr : b, trans_a, trans_b, fp32_output, bias);
+            cp = make_biased(at ? at.ptr : a, bt ? bt.ptr : b, trans_a, trans_b, fp32_output,
+                             biast ? biast.ptr : bias);
         } else {
             cp = make_cublas_matmul(at ? at.ptr : a, bt ? bt.ptr : b, trans_a, trans_b, fp32_output);
         }
@@ -126,50 +173,48 @@ VarPtr CublasMatmulOp::grad(Var* out, Var* dout, Var* v, int v_index) {
         other_conj = make_unary(other, ns_conj);
         other = other_conj.ptr;
     }
+    VarPtr res;
     if (v_index == 0) {
         if (trans_a)
-            return make_cublas_matmul(other, dout, trans_b, 1, false);
-        return make_cublas_matmul(dout, other, 0, trans_b^1, false);
+            res = make_cublas_matmul(other, dout, trans_b, 1, false);
+        else
+            res = make_cublas_matmul(dout, other, 0, trans_b^1, false);
+    } else if (trans_b) {
+        res = make_cublas_matmul(dout, other, 1, trans_a, false);
+    } else {
+        res = make_cublas_matmul(other, dout, trans_a^1, 0, false);
     }
-    if (trans_b)
-        return make_cublas_matmul(dout, other, 1, trans_a, false);
-    return make_cublas_matmul(other, dout, trans_a^1, 0, false);
+    if (res && res->shape != v->shape)
+        res = make_reshape(res, v->shape);
+    return res;
 }
 
 // An operand of rank > 2 is the same buffer as its rank-2 flattening: a dense
-// row-major `(d0, .., dn-1, m)` is `(d0*..*dn-1, m)`, same pointer, same leading
-// dimension. cuBLAS only ever sees the flattened extents, so accepting the
-// higher rank here costs nothing at the kernel and saves the caller two pure
-// view nodes per call -- `matmul` used to reshape into rank 2 and back out,
-// which was 64 of the 408 graph nodes in a transformer decode step.
-static void flatten_2d(const NanoVector& shape, int64& rows, int64& cols) {
-    rows = 1;
-    for (uint i = 0; i + 1 < shape.size(); ++i) rows *= shape[i];
-    cols = shape[shape.size() - 1];
-}
-
+// (or affine-pitched) row-major `(d0, .., dn-1, m)` is `(d0*..*dn-1, m)`, same
+// pointer, same leading dimension. cuBLAS only ever sees the flattened extents,
+// so accepting the higher rank here costs nothing at the kernel and saves the
+// caller two pure view nodes per call -- `matmul` used to reshape into rank 2
+// and back out, which was 64 of the 408 graph nodes in a transformer decode step.
 void CublasMatmulOp::infer_shape() {
     USER_CHECKop(a->shape.size(),>=,2)
         << "cublas matmul requires rank-2 or higher input a, got rank " << a->shape.size();
     USER_CHECKop(b->shape.size(),>=,2)
         << "cublas matmul requires rank-2 or higher input b, got rank " << b->shape.size();
-    // The flattening below is only a description of the buffer when the buffer
-    // is dense: a strided rank>2 operand would be read at addresses that are
-    // not its own. The callers that build a rank>2 operand check this, but the
-    // gradients build one too (`matmul(dout, b, ..)` and `matmul(a, dout, ..)`),
-    // and a cotangent can arrive as a view -- so the contract is enforced here,
-    // where every route passes, rather than at each route.
-    USER_CHECK(a->shape.size() == 2 || a->is_contiguous())
-        << "cublas matmul needs a dense rank>2 input a; got strides"
+    // Every route (forward, backward, or direct op call) must present a layout
+    // cuBLAS can read directly: dense/pitched row-major, dense/pitched
+    // column-major (2D), or affine-flattenable rank>2 row-major.
+    USER_CHECK(cublas_matmul_layout_supported(a, trans_a))
+        << "cublas matmul needs a dense or BLAS-strided input a; got strides"
         << a->storage_strides << "for shape" << a->shape
-        << "(call contiguous() first, or pass rank 2)";
-    USER_CHECK(b->shape.size() == 2 || b->is_contiguous())
-        << "cublas matmul needs a dense rank>2 input b; got strides"
+        << "(call contiguous() first, or pass a BLAS-compatible view)";
+    USER_CHECK(cublas_matmul_layout_supported(b, trans_b))
+        << "cublas matmul needs a dense or BLAS-strided input b; got strides"
         << b->storage_strides << "for shape" << b->shape
-        << "(call contiguous() first, or pass rank 2)";
-    int64 an, am, bn, bm;
-    flatten_2d(a->shape, an, am);
-    flatten_2d(b->shape, bn, bm);
+        << "(call contiguous() first, or pass a BLAS-compatible view)";
+    int64 an = 0, am = 0, bn = 0, bm = 0;
+    CHECK(matmul_layout_detail::checked_flatten_2d_allow_dynamic(a->shape, an, am)
+          && matmul_layout_detail::checked_flatten_2d_allow_dynamic(b->shape, bn, bm))
+        << "cublas matmul flattened dimensions overflow int64";
     // after op(): n x m times m_ x k
     int64 n = an, m = am, m_ = bn, k = bm;
     if (trans_a) swap(n, m);
@@ -182,21 +227,21 @@ void CublasMatmulOp::infer_shape() {
     // their individual extents; with one they are a's last axis and the result
     // is rank 2. Either way the row count is `n`, which is what the kernel and
     // the allocation see.
+    NanoVector cshape;
     if (!trans_a && a->shape.size() > 2) {
         // `push_back_check_overflow`, not `push_back`: NanoVector packs every
         // dimension into one 64-bit word and the bare push_back does not check
-        // that budget. `set_shape({n, k})` below reaches the checked one through
-        // the initializer-list constructor, so using the unchecked one here
-        // would be the one place a shape past the budget is written silently --
-        // and a wrong shape is a wrong allocation and an out-of-bounds write.
-        NanoVector cshape;
+        // that budget.
         for (uint i = 0; i + 1 < a->shape.size(); ++i)
             cshape.push_back_check_overflow(a->shape[i]);
         cshape.push_back_check_overflow(k);
-        c->set_shape(cshape);
     } else {
-        c->set_shape({n, k});
+        cshape.push_back_check_overflow(n);
+        cshape.push_back_check_overflow(k);
     }
+    CHECK(matmul_layout_detail::checked_output_size_ok(cshape, c->dsize()))
+        << "cublas matmul output size overflows int64 for shape " << cshape;
+    c->set_shape(cshape);
 }
 
 void CublasMatmulOp::run() {
@@ -209,16 +254,23 @@ void CublasMatmulOp::run() {
         return;
     }
 
-    int64 a_rows, a_cols, b_rows, b_cols;
-    flatten_2d(a->shape, a_rows, a_cols);
-    flatten_2d(b->shape, b_rows, b_cols);
-    const int64 n = trans_a ? a_cols : a_rows;
-    const int64 m = trans_a ? a_rows : a_cols;
-    const int64 k = trans_b ? b_rows : b_cols;
+    const GemmProblem prob = make_gemm_problem_2d_or_flat(a, b, trans_a, trans_b);
+    const MatmulOperandLayout la = classify_matmul_2d_or_flat(a, trans_a);
+    const MatmulOperandLayout lb = classify_matmul_2d_or_flat(b, trans_b);
+    CHECK(prob.valid && la.valid && lb.valid && la.ld <= INT_MAX && lb.ld <= INT_MAX
+          && prob.rows <= INT_MAX && prob.inner <= INT_MAX && prob.columns <= INT_MAX)
+        << "cublas_matmul operand layout or dimensions exceed cuBLAS ABI limits";
+    const int64 n = prob.rows;
+    const int64 m = prob.inner;
+    const int64 k = prob.columns;
+    const bool eff_ta = la.effective_transpose;
+    const bool eff_tb = lb.effective_transpose;
+    const int lda = static_cast<int>(la.ld);
+    const int ldb = static_cast<int>(lb.ld);
     const auto dtype = a->dtype();
 #if defined(IS_CUDA) && !defined(IS_ROCM) && !defined(IS_COREX)
-    if (!bias && !trans_a && trans_b && c->is_stop_grad()
-            && a->is_contiguous() && b->is_contiguous() && c->is_contiguous()) {
+    if (!bias && !eff_ta && eff_tb && c->is_stop_grad()
+            && la.matrix_tight && lb.matrix_tight && c->is_contiguous()) {
         if (dtype == ns_float32 && c->dtype() == ns_float32
                 && float32_matmul_tier() == F32_HIGHEST) {
             if (n == 1 && cuda_fast_row_product_f32(
@@ -252,19 +304,44 @@ void CublasMatmulOp::run() {
 #endif
     auto handle = cublas_bind_stream();
     const auto mode = cublas_gemm_mode(dtype == ns_float16, dtype == ns_bfloat16, false);
+    auto compute_type = mode.compute;
+    auto algo = mode.algo;
+#if defined(IS_CUDA) && !defined(IS_ROCM) && CUDART_VERSION >= 11000
+    if (dtype == ns_float32 && mode.tier != F32_HIGHEST) {
+        const uint64_t elem = sizeof(float);
+        const uintptr_t ptr_bits = reinterpret_cast<uintptr_t>(a->mem_ptr)
+            | reinterpret_cast<uintptr_t>(b->mem_ptr)
+            | reinterpret_cast<uintptr_t>(c->mem_ptr);
+        const uint64_t ld_bytes = (static_cast<uint64_t>(lda) * elem)
+            | (static_cast<uint64_t>(ldb) * elem)
+            | (static_cast<uint64_t>(k) * elem);
+        if ((ptr_bits & 15u) != 0 || (ld_bytes & 15u) != 0) {
+            compute_type = CUBLAS_COMPUTE_32F;
+            algo = CUBLAS_GEMM_DEFAULT;
+        }
+    }
+#endif
     const float alpha = 1.0f, beta = 0.0f;
     LOGvvv << "cublas_matmul algo select:"
         << "precision=" >> float32_precision_tier_name(mode.tier)
-        << "computeType=" >> cublas_compute_type_name(mode.compute)
-        << "algo=" >> cublas_gemm_algo_name(mode.algo);
+        << "computeType=" >> cublas_compute_type_name(compute_type)
+        << "algo=" >> cublas_gemm_algo_name(algo);
     checkCudaErrors(cublasGemmEx(handle,
-        trans_b ? CUBLAS_OP_T : CUBLAS_OP_N, trans_a ? CUBLAS_OP_T : CUBLAS_OP_N,
-        k, n, m, &alpha, b->mem_ptr, get_dtype(b->dtype()), b_cols,
-        a->mem_ptr, get_dtype(dtype), a_cols, &beta,
-        c->mem_ptr, get_dtype(c->dtype()), k, mode.compute, mode.algo));
+        eff_tb ? CUBLAS_OP_T : CUBLAS_OP_N, eff_ta ? CUBLAS_OP_T : CUBLAS_OP_N,
+        static_cast<int>(k), static_cast<int>(n), static_cast<int>(m),
+        &alpha, b->mem_ptr, get_dtype(b->dtype()), ldb,
+        a->mem_ptr, get_dtype(dtype), lda, &beta,
+        c->mem_ptr, get_dtype(c->dtype()), static_cast<int>(k),
+        compute_type, algo));
 }
 
 void CublasMatmulOp::jit_prepare(JK& jk) {
+    const GemmProblem prob = make_gemm_problem_2d_or_flat(a, b, trans_a, trans_b);
+    const MatmulOperandLayout la = classify_matmul_2d_or_flat(a, trans_a);
+    const MatmulOperandLayout lb = classify_matmul_2d_or_flat(b, trans_b);
+    const bool eff_ta = la.valid ? la.effective_transpose : trans_a;
+    const bool eff_tb = lb.valid ? lb.effective_transpose : trans_b;
+    const bool packed = prob.valid && la.valid && lb.valid && la.matrix_tight && lb.matrix_tight;
 #if defined(IS_CUDA) && !defined(IS_ROCM) && !defined(IS_COREX)
     // The cuBLAS ABI accepts opaque data pointers and runtime dtypes. Ordinary
     // unbiased products (and precompiled small-batch BF16/FP16/FP32 GEMVs) can
@@ -272,28 +349,27 @@ void CublasMatmulOp::jit_prepare(JK& jk) {
     const auto dtype = a->dtype();
     if (!bias && (c->dtype() == dtype || (dtype == ns_bfloat16 && c->dtype() == ns_float32))) {
         if (dtype == ns_float16 || dtype == ns_bfloat16) {
-            const auto inner = a->shape[a->shape.size() - 1];
-            const auto columns = b->shape[0];
             bool tune = false;
 #if CUDART_VERSION >= 11000
             // The warmup selects a cuBLASLt algorithm before capture.
-            tune = dtype == ns_bfloat16 && c->dtype() == dtype
-                && !trans_a && trans_b && c->is_stop_grad()
-                && inner > 0 && tune_bfloat16_product(a->num / inner, inner, columns);
+            // Both dense (trans_b=true) and tight column-major b views present
+            // identical physical (eff_ta=N, eff_tb=T) descriptors to cuBLASLt.
+            tune = packed && dtype == ns_bfloat16 && c->dtype() == dtype
+                && !eff_ta && eff_tb && c->is_stop_grad()
+                && prob.inner > 0
+                && tune_bfloat16_product(prob.rows, prob.inner, prob.columns);
 #endif
             if (!tune) return;
         }
         if (dtype == ns_float32) {
             if (float32_matmul_tier() != F32_HIGHEST) return;
-            int64 a_rows, a_cols, b_rows, b_cols;
-            flatten_2d(a->shape, a_rows, a_cols);
-            flatten_2d(b->shape, b_rows, b_cols);
-            const bool short_batch = !trans_a && !trans_b
-                && a_rows >= 64 && a_rows <= 512 && b_cols >= 512 && a_cols >= 2048;
+            const bool short_batch = packed && !eff_ta && !eff_tb
+                && prob.rows >= 64 && prob.rows <= 512
+                && prob.columns >= 512 && prob.inner >= 2048;
             bool tune = short_batch;
 #if CUDART_VERSION >= 11000
-            tune = tune || (!trans_a && trans_b && c->is_stop_grad()
-                && tune_wide_float32_projection(a_rows, a_cols, b_rows));
+            tune = tune || (packed && !eff_ta && eff_tb && c->is_stop_grad()
+                && tune_wide_float32_projection(prob.rows, prob.inner, prob.columns));
 #endif
             if (!tune) return;
         }
@@ -301,8 +377,8 @@ void CublasMatmulOp::jit_prepare(JK& jk) {
 #endif
     jk << "«T:" << a->dtype();
     if (c->dtype() != a->dtype()) jk << "«Tc:" << c->dtype();
-    jk << "«Trans_a:" << (trans_a ? 'T' : 'N');
-    jk << "«Trans_b:" << (trans_b ? 'T' : 'N');
+    jk << "«PhysTransA:" << (eff_ta ? 'T' : 'N');
+    jk << "«PhysTransB:" << (eff_tb ? 'T' : 'N');
     jk << "«op:" << (a->dtype().dsize() == 2? 'H' : (a->dtype().dsize() == 4 ? 'S' : 'D'));
 }
 
@@ -310,21 +386,123 @@ void CublasMatmulOp::jit_prepare(JK& jk) {
 #pragma clang diagnostic ignored "-Wtautological-compare"
 
 #ifdef JIT_cuda
-__global__ static void add_gemm_bias(float* output, const float* bias, int64 size, int columns) {
+__global__ static void add_gemm_bias(float* output, const float* bias, int64 size, int64 columns) {
     for (int64 i = (int64)blockIdx.x * blockDim.x + threadIdx.x;
             i < size; i += (int64)gridDim.x * blockDim.x)
         output[i] += bias[i % columns];
 }
 
-static void launch_gemm_bias(float* output, const float* bias, int64 size, int columns) {
+static void launch_gemm_bias(float* output, const float* bias, int64 size, int64 columns) {
+    if (size <= 0 || columns <= 0) return;
     const auto blocks = std::min<int64>(65535, (size + 255) / 256);
-    add_gemm_bias<<<blocks, 256, 0, cudaStreamPerThread>>>(output, bias, size, columns);
+    add_gemm_bias<<<blocks, 256, 0, cuda_compute_stream(current_device())>>>(output, bias, size, columns);
     checkCudaErrors(cudaGetLastError());
 }
 #endif
 
 #if defined(JIT_cuda) && !defined(IS_ROCM) && CUDART_VERSION >= 11000
+DECLARE_FLAG(string, cache_path);
 namespace {
+
+constexpr uint32_t kShortGemmDiskMagic = 0x53474D50u;
+constexpr uint32_t kShortGemmDiskVersion = 2u;
+constexpr uint32_t kShortGemmPolicyVersion = 1u; // 32 candidates, 5 timed repeats, 0.990f BF16 / 1.0f FP32
+
+struct ShortGemmDiskRecord {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t policy_version;
+    uint32_t reserved;
+    size_t cublas_ver;
+    size_t workspace_budget;
+    int major;
+    int minor;
+    int sm_count;
+    int m;
+    int n;
+    int k;
+    int dtype;
+    int trans_a;
+    int has_bias;
+    int selected;
+    size_t bytes;
+    cublasLtMatmulAlgo_t algo;
+    uint64_t checksum;
+};
+
+static uint64_t short_gemm_record_checksum(const ShortGemmDiskRecord& rec) {
+    const uint8_t* ptr = reinterpret_cast<const uint8_t*>(&rec);
+    const size_t len = offsetof(ShortGemmDiskRecord, checksum);
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < len; ++i) {
+        h ^= static_cast<uint64_t>(ptr[i]);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static std::string short_gemm_cache_file(
+        size_t cublas_ver, size_t workspace_budget, int major, int minor, int sm_count,
+        int m, int n, int k, int dtype, bool transpose_a, bool has_bias) {
+    if (cache_path.empty()) return "";
+    std::string dir = cache_path;
+    while (!dir.empty() && (dir.back() == '"' || dir.back() == '\'' || dir.back() == '/'))
+        dir.pop_back();
+    while (!dir.empty() && (dir.front() == '"' || dir.front() == '\''))
+        dir.erase(dir.begin());
+    if (dir.empty()) return "";
+    char buf[256];
+    std::snprintf(buf, sizeof(buf),
+        "/short_gemm_v%u_p%u_%zu_ws%zu_sm%d%d_%d_%d_%d_%d_%d_%d%d.bin",
+        kShortGemmDiskVersion, kShortGemmPolicyVersion, cublas_ver, workspace_budget,
+        major, minor, sm_count, m, n, k, dtype,
+        transpose_a ? 1 : 0, has_bias ? 1 : 0);
+    return dir + buf;
+}
+
+static bool short_gemm_write_record_atomic(const std::string& cfile,
+                                           const ShortGemmDiskRecord& rec) {
+#ifndef _WIN32
+    std::string tmpl = cfile + ".tmp.XXXXXX";
+    std::vector<char> path_buf(tmpl.begin(), tmpl.end());
+    path_buf.push_back('\0');
+    int fd = ::mkstemp(path_buf.data());
+    if (fd < 0) return false;
+    const char* data = reinterpret_cast<const char*>(&rec);
+    size_t remaining = sizeof(rec);
+    bool ok = true;
+    while (remaining > 0) {
+        ssize_t n = ::write(fd, data, remaining);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            ok = false;
+            break;
+        }
+        data += n;
+        remaining -= static_cast<size_t>(n);
+    }
+    if (::close(fd) != 0) ok = false;
+    if (!ok || std::rename(path_buf.data(), cfile.c_str()) != 0) {
+        ::unlink(path_buf.data());
+        return false;
+    }
+    return true;
+#else
+    static std::atomic<uint64_t> win_seq{0};
+    std::string tmp = cfile + ".tmp." + std::to_string(_getpid()) + "."
+        + std::to_string(++win_seq);
+    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+    if (!out.good()) return false;
+    out.write(reinterpret_cast<const char*>(&rec), sizeof(rec));
+    out.close();
+    if (!out.good() || !MoveFileExA(tmp.c_str(), cfile.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        std::remove(tmp.c_str());
+        return false;
+    }
+    return true;
+#endif
+}
+
 struct ShortGemmPlan {
     cublasLtMatmulDesc_t operation = nullptr;
     cublasLtMatrixLayout_t a = nullptr, b = nullptr, c = nullptr;
@@ -345,14 +523,17 @@ bool short_gemm(cublasHandle_t blas, int m, int n, int k,
         bool transpose_a, const float* bias) {
     static std::map<std::tuple<int, int, int, int, int, bool, bool>, ShortGemmPlan> plans;
     static cublasLtHandle_t lt = nullptr;
-    constexpr size_t workspace = 8 << 20;
+    constexpr size_t workspace = 32 << 20;
     const float alpha = 1.f, beta = 0.f;
-    const auto key = std::make_tuple(current_device(), m, n, k, dtype, transpose_a, bias != nullptr);
+    const int cur_dev = current_device();
+    cuda_assert_primary_context(cur_dev);
+    const cudaStream_t stream = cuda_compute_stream(cur_dev);
+    const auto key = std::make_tuple(cur_dev, m, n, k, dtype, transpose_a, bias != nullptr);
     auto found = plans.find(key);
     if (found == plans.end()) {
         cudaStreamCaptureStatus capture;
-        checkCudaErrors(cudaStreamIsCapturing(cudaStreamPerThread, &capture));
-        if (capture != cudaStreamCaptureStatusNone || plans.size() >= 128) return false;
+        checkCudaErrors(cudaStreamIsCapturing(stream, &capture));
+        if (capture != cudaStreamCaptureStatusNone || plans.size() >= 256) return false;
         auto& plan = plans[key];
         if ((!lt && cublasLtCreate(&lt) != CUBLAS_STATUS_SUCCESS)
                 || cublasLtMatmulDescCreate(&plan.operation, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS
@@ -371,6 +552,59 @@ bool short_gemm(cublasHandle_t blas, int m, int n, int k,
             checkCudaErrors(cublasLtMatmulDescSetAttribute(plan.operation,
                 CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof(bias)));
         }
+        cudaDeviceProp prop{};
+        const int dev = current_device();
+        checkCudaErrors(cudaGetDeviceProperties(&prop, dev));
+        const size_t cublas_ver = cublasLtGetVersion();
+        const std::string cfile = short_gemm_cache_file(
+            cublas_ver, workspace, prop.major, prop.minor, prop.multiProcessorCount,
+            m, n, k, static_cast<int>(dtype), transpose_a, bias != nullptr);
+        bool loaded_from_disk = false;
+        if (!cfile.empty()) {
+            ShortGemmDiskRecord rec;
+            std::memset(&rec, 0, sizeof(rec));
+            std::ifstream in(cfile, std::ios::binary);
+            char extra = 0;
+            if (in.good()
+                    && in.read(reinterpret_cast<char*>(&rec), sizeof(rec)).good()
+                    && in.gcount() == static_cast<std::streamsize>(sizeof(rec))
+                    && !in.read(&extra, 1)
+                    && rec.magic == kShortGemmDiskMagic
+                    && rec.version == kShortGemmDiskVersion
+                    && rec.policy_version == kShortGemmPolicyVersion
+                    && rec.reserved == 0u
+                    && rec.checksum == short_gemm_record_checksum(rec)
+                    && rec.cublas_ver == cublas_ver
+                    && rec.workspace_budget == workspace
+                    && rec.major == prop.major && rec.minor == prop.minor
+                    && rec.sm_count == prop.multiProcessorCount
+                    && rec.m == m && rec.n == n && rec.k == k
+                    && rec.dtype == static_cast<int>(dtype)
+                    && rec.trans_a == (transpose_a ? 1 : 0)
+                    && rec.has_bias == (bias != nullptr ? 1 : 0)
+                    && (rec.selected == 0 || rec.selected == 1)
+                    && rec.bytes <= workspace) {
+                if (rec.selected == 0) {
+                    if (rec.bytes == 0) {
+                        plan.selected = false;
+                        plan.bytes = 0;
+                        loaded_from_disk = true;
+                    }
+                } else {
+                    cublasLtMatmulHeuristicResult_t chk{};
+                    if (cublasLtMatmulAlgoCheck(lt, plan.operation, plan.a, plan.b,
+                                                plan.c, plan.c, &rec.algo, &chk) == CUBLAS_STATUS_SUCCESS
+                            && chk.state == CUBLAS_STATUS_SUCCESS
+                            && chk.workspaceSize <= workspace) {
+                        plan.algorithm = rec.algo;
+                        plan.bytes = chk.workspaceSize;
+                        plan.selected = true;
+                        loaded_from_disk = true;
+                    }
+                }
+            }
+        }
+        if (!loaded_from_disk) {
         auto scratch = runtime_executor().alloc_temp(workspace);
         cublasLtMatmulPreference_t preference = nullptr;
         checkCudaErrors(cublasLtMatmulPreferenceCreate(&preference));
@@ -389,10 +623,10 @@ bool short_gemm(cublasHandle_t blas, int m, int n, int k,
             checkCudaErrors(cublasLtMatmulPreferenceSetAttribute(preference,
                 CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK, &schemes, sizeof(schemes)));
         }
-        cublasLtMatmulHeuristicResult_t candidates[8];
+        cublasLtMatmulHeuristicResult_t candidates[32];
         int count = 0;
         auto status = cublasLtMatmulAlgoGetHeuristic(lt, plan.operation, plan.a, plan.b,
-            plan.c, plan.c, preference, 8, candidates, &count);
+            plan.c, plan.c, preference, 32, candidates, &count);
         cublasLtMatmulPreferenceDestroy(preference);
         if (status != CUBLAS_STATUS_SUCCESS || !count) return false;
 
@@ -401,10 +635,10 @@ bool short_gemm(cublasHandle_t blas, int m, int n, int k,
         checkCudaErrors(cudaEventCreate(&end));
         auto measure = [&](auto launch) {
             if (launch() != CUBLAS_STATUS_SUCCESS) return 1.e30f;
-            checkCudaErrors(cudaEventRecord(start, cudaStreamPerThread));
-            for (int repeat = 0; repeat < 3; ++repeat)
+            checkCudaErrors(cudaEventRecord(start, stream));
+            for (int repeat = 0; repeat < 5; ++repeat)
                 if (launch() != CUBLAS_STATUS_SUCCESS) return 1.e30f;
-            checkCudaErrors(cudaEventRecord(end, cudaStreamPerThread));
+            checkCudaErrors(cudaEventRecord(end, stream));
             checkCudaErrors(cudaEventSynchronize(end));
             float elapsed;
             checkCudaErrors(cudaEventElapsedTime(&elapsed, start, end));
@@ -425,9 +659,9 @@ bool short_gemm(cublasHandle_t blas, int m, int n, int k,
             float elapsed = measure([&] {
                 return cublasLtMatmul(lt, plan.operation, &alpha, a, plan.a, b, plan.b, &beta,
                     c, plan.c, c, plan.c, &candidate.algo, scratch.ptr,
-                    candidate.workspaceSize, cudaStreamPerThread);
+                    candidate.workspaceSize, stream);
             });
-            if (elapsed < best * (dtype == CUDA_R_16BF ? 0.985f : 1.0f)) {
+            if (elapsed < best * (dtype == CUDA_R_16BF ? 0.990f : 1.0f)) {
                 best = elapsed;
                 plan.algorithm = candidate.algo;
                 plan.bytes = candidate.workspaceSize;
@@ -436,6 +670,29 @@ bool short_gemm(cublasHandle_t blas, int m, int n, int k,
         }
         checkCudaErrors(cudaEventDestroy(start));
         checkCudaErrors(cudaEventDestroy(end));
+        if (!cfile.empty()) {
+            ShortGemmDiskRecord rec;
+            std::memset(&rec, 0, sizeof(rec));
+            rec.magic = kShortGemmDiskMagic;
+            rec.version = kShortGemmDiskVersion;
+            rec.policy_version = kShortGemmPolicyVersion;
+            rec.reserved = 0u;
+            rec.cublas_ver = cublas_ver;
+            rec.workspace_budget = workspace;
+            rec.major = prop.major;
+            rec.minor = prop.minor;
+            rec.sm_count = prop.multiProcessorCount;
+            rec.m = m; rec.n = n; rec.k = k;
+            rec.dtype = static_cast<int>(dtype);
+            rec.trans_a = transpose_a ? 1 : 0;
+            rec.has_bias = bias != nullptr ? 1 : 0;
+            rec.selected = plan.selected ? 1 : 0;
+            rec.bytes = plan.selected ? plan.bytes : 0;
+            if (plan.selected) rec.algo = plan.algorithm;
+            rec.checksum = short_gemm_record_checksum(rec);
+            short_gemm_write_record_atomic(cfile, rec);
+        }
+        } // !loaded_from_disk
         found = plans.find(key);
     }
     const auto& plan = found->second;
@@ -446,7 +703,7 @@ bool short_gemm(cublasHandle_t blas, int m, int n, int k,
     auto scratch = runtime_executor().alloc_temp(plan.bytes);
     return cublasLtMatmul(lt, plan.operation, &alpha, a, plan.a, b, plan.b, &beta,
         c, plan.c, c, plan.c, &plan.algorithm, scratch.ptr, plan.bytes,
-        cudaStreamPerThread) == CUBLAS_STATUS_SUCCESS;
+        stream) == CUBLAS_STATUS_SUCCESS;
 }
 } // namespace
 #endif
@@ -473,29 +730,25 @@ void CublasMatmulOp::jit_run() {
     void* alpha_p = (void*)&alpha_f;
     void* beta_p = (void*)&beta_f;
 
-    // The flattened extents, not shape[0]/shape[1]: an operand of rank > 2 is
-    // the same dense buffer as its rank-2 flattening (see infer_shape).
-    const auto& as = a->shape;
-    const auto& bs = b->shape;
-    int64 an = 1, bn = 1;
-    for (uint i = 0; i + 1 < as.size(); ++i) an *= as[i];
-    for (uint i = 0; i + 1 < bs.size(); ++i) bn *= bs[i];
-    auto am = as[as.size()-1];
-    auto bm = bs[bs.size()-1];
-    auto n = an;
-    auto m = am;
-    auto k = bm;
-    if ('@Trans_a'=='T') {
-        n = am;
-        m = an;
-    }
-    if ('@Trans_b'=='T') {
-        k = bn;
-    }
+    // Logical dimensions come strictly from logical shapes and original
+    // trans_a/trans_b; physical BLAS ops and leading dimensions come from
+    // `classify_matmul_2d_or_flat`.
+    const GemmProblem prob = make_gemm_problem_2d_or_flat(a, b, trans_a, trans_b);
+    const MatmulOperandLayout la = classify_matmul_2d_or_flat(a, trans_a);
+    const MatmulOperandLayout lb = classify_matmul_2d_or_flat(b, trans_b);
+    CHECK(prob.valid && la.valid && lb.valid && la.ld <= INT_MAX && lb.ld <= INT_MAX
+          && prob.rows <= INT_MAX && prob.inner <= INT_MAX && prob.columns <= INT_MAX)
+        << "cublas_matmul operand layout or dimensions exceed cuBLAS ABI limits";
+    const int64 n = prob.rows;
+    const int64 m = prob.inner;
+    const int64 k = prob.columns;
+    const int lda = static_cast<int>(la.ld);
+    const int ldb = static_cast<int>(lb.ld);
+    const bool packed = la.matrix_tight && lb.matrix_tight && c->is_contiguous();
 #if defined(JIT_cuda) && !defined(IS_ROCM) && !defined(IS_COREX)
-    if ('@Trans_a' == 'N' && '@Trans_b' == 'T' && n == 1 && c->is_stop_grad()
+    if (!bias && '@PhysTransA' == 'N' && '@PhysTransB' == 'T' && n == 1 && c->is_stop_grad()
             && a->dtype() == b->dtype() && a->dtype() == c->dtype()
-            && a->is_contiguous() && b->is_contiguous() && c->is_contiguous()) {
+            && packed) {
         if (a->dtype() == ns_bfloat16
                 && row_product::launch<bfloat16>(a->ptr<bfloat16>(), b->ptr<bfloat16>(),
                     nullptr, c->ptr<bfloat16>(), m, k))
@@ -505,10 +758,10 @@ void CublasMatmulOp::jit_run() {
                     nullptr, c->ptr<float16>(), m, k))
             return;
     }
-    if ('@Trans_a' == 'N' && '@Trans_b' == 'T' && n == 1 && c->is_stop_grad()
+    if (!bias && '@PhysTransA' == 'N' && '@PhysTransB' == 'T' && n == 1 && c->is_stop_grad()
             && a->dtype() == ns_float32 && b->dtype() == ns_float32 && c->dtype() == ns_float32
             && float32_matmul_tier() == F32_HIGHEST
-            && a->is_contiguous() && b->is_contiguous() && c->is_contiguous()
+            && packed
             && row_product::launch<float>(a->ptr<float>(), b->ptr<float>(),
                 nullptr, c->ptr<float>(), m, k))
         return;
@@ -522,12 +775,12 @@ void CublasMatmulOp::jit_run() {
         || b->dtype() == ns_float64 || c->dtype() == ns_float64
         || c->dtype() == ns_complex128;
     // Precompiled int4-vectorized warp-reduction GEMV for small-batch
-    // BF16/FP16 linear projections (M = 1..4, Trans_a = N, Trans_b = T).
+    // BF16/FP16 linear projections (M = 1..4, PhysTransA = N, PhysTransB = T).
     // cuBLAS dispatches tensor-core GEMM tiles here at ~418 GB/s; direct GEMV
     // saturates memory bandwidth (~850-900 GB/s) with exact FP32 accumulation
     // and native CUDA graph capture compatibility.
 #if defined(IS_CUDA) && !defined(IS_COREX)
-    if (!bias && '@Trans_a' == 'N' && '@Trans_b' == 'T'
+    if (!bias && '@PhysTransA' == 'N' && '@PhysTransB' == 'T' && packed
         && n >= 1 && n <= 4 && k >= 64 && m >= 64
         && a->dtype() == b->dtype()
         && ((reinterpret_cast<uintptr_t>(a->mem_ptr) & 15u) == 0)
@@ -557,11 +810,41 @@ void CublasMatmulOp::jit_run() {
             return;
         }
     }
+    if (!bias && a->dtype() == ns_float32 && b->dtype() == ns_float32 && c->dtype() == ns_float32
+        && packed
+        && n >= 256 && m >= 1 && m <= 8 && k >= 1 && k <= 8) {
+        cudaStream_t stream;
+        checkCudaErrors(cublasGetStream(handle_, &stream));
+        cuda_fast_tiny_matmul_f32(
+            static_cast<const float*>(a->mem_ptr),
+            static_cast<const float*>(b->mem_ptr),
+            static_cast<float*>(c->mem_ptr),
+            n, m, k, '@PhysTransA' == 'T' ? 1 : 0, '@PhysTransB' == 'T' ? 1 : 0,
+            static_cast<void*>(stream));
+        return;
+    }
 #endif
     // a: [n,m], b: [m,k], c: [n,k]
     CublasGemmMode mode = cublas_gemm_mode(has_fp16, has_bf16, has_fp64, c->dtype().is_complex());
     auto computeType = mode.compute;
     auto algo = mode.algo;
+#if defined(JIT_cuda) && !defined(IS_ROCM) && CUDART_VERSION >= 11000
+    if ((a->dtype() == ns_float32 || a->dtype() == ns_complex64)
+            && a->dtype() == b->dtype() && c->dtype() == a->dtype()
+            && mode.tier != F32_HIGHEST) {
+        const uint64_t elem = static_cast<uint64_t>(a->dtype().dsize());
+        const uintptr_t ptr_bits = reinterpret_cast<uintptr_t>(a->mem_ptr)
+            | reinterpret_cast<uintptr_t>(b->mem_ptr)
+            | reinterpret_cast<uintptr_t>(c->mem_ptr);
+        const uint64_t ld_bytes = (static_cast<uint64_t>(lda) * elem)
+            | (static_cast<uint64_t>(ldb) * elem)
+            | (static_cast<uint64_t>(k) * elem);
+        if ((ptr_bits & 15u) != 0 || (ld_bytes & 15u) != 0) {
+            computeType = CUBLAS_COMPUTE_32F;
+            algo = CUBLAS_GEMM_DEFAULT;
+        }
+    }
+#endif
     if (mode.typed_alpha) {
         alpha_p = (void*)&alpha;
         beta_p = (void*)&beta;
@@ -573,24 +856,24 @@ void CublasMatmulOp::jit_run() {
 #if defined(JIT_cuda) && !defined(IS_ROCM) && CUDART_VERSION >= 11000
     // A wide matrix times a short batch can leave cuBLAS' default tile
     // underutilized. Compare cuBLASLt's candidates while warming the shape.
-    bool tune_fp32 = ('@Trans_b' == 'N' || bias) && n >= 64 && n <= 512
+    bool tune_fp32 = packed && ('@PhysTransB' == 'N' || bias) && n >= 64 && n <= 512
         && k >= 512 && m >= (bias ? 512 : 2048);
 #if !defined(IS_COREX)
-    tune_fp32 = tune_fp32 || ('@Trans_b' == 'T' && !bias && c->is_stop_grad()
+    tune_fp32 = tune_fp32 || (packed && '@PhysTransB' == 'T' && !bias && c->is_stop_grad()
         && tune_wide_float32_projection(n, m, k));
 #endif
     if (tune_fp32 && !backend_deterministic_algorithms_enabled()
-            && '@Trans_a' == 'N' && mode.tier == F32_HIGHEST
+            && '@PhysTransA' == 'N' && mode.tier == F32_HIGHEST
             && a->dtype() == ns_float32 && b->dtype() == ns_float32 && c->dtype() == ns_float32
             && ((reinterpret_cast<uintptr_t>(a->mem_ptr) | reinterpret_cast<uintptr_t>(b->mem_ptr)
                  | reinterpret_cast<uintptr_t>(c->mem_ptr)
                  | (bias ? reinterpret_cast<uintptr_t>(bias->mem_ptr) : 0)) & 15) == 0
             && short_gemm(handle_, k, n, m, b->ptr<float>(), a->ptr<float>(), c->ptr<float>(),
-                          CUDA_R_32F, '@Trans_b' == 'T', bias ? bias->ptr<float>() : nullptr))
+                          CUDA_R_32F, '@PhysTransB' == 'T', bias ? bias->ptr<float>() : nullptr))
         return;
 #if !defined(IS_COREX)
     if (!backend_deterministic_algorithms_enabled()
-            && '@Trans_a' == 'N' && '@Trans_b' == 'T' && !bias && c->is_stop_grad()
+            && packed && '@PhysTransA' == 'N' && '@PhysTransB' == 'T' && !bias && c->is_stop_grad()
             && a->dtype() == ns_bfloat16 && b->dtype() == ns_bfloat16 && c->dtype() == ns_bfloat16
             && tune_bfloat16_product(n, m, k)
             && ((reinterpret_cast<uintptr_t>(a->mem_ptr) | reinterpret_cast<uintptr_t>(b->mem_ptr)
@@ -600,13 +883,13 @@ void CublasMatmulOp::jit_run() {
         return;
 #endif
 #endif
-    checkCudaErrors(cublasGemmEx(handle_, 
-    CUBLAS_OP_@Trans_b, CUBLAS_OP_@Trans_a, 
-    k, n, m, alpha_p, 
-    b->ptr<T>(),get_dtype(b->dtype()), '@Trans_b' == 'N' ? k : m, 
-    a->ptr<T>(),get_dtype(a->dtype()), '@Trans_a' == 'N' ? m : n, beta_p, 
-    c->ptr<T>(),get_dtype(c->dtype()), k,
-    computeType, algo));
+    checkCudaErrors(cublasGemmEx(handle_,
+        CUBLAS_OP_@PhysTransB, CUBLAS_OP_@PhysTransA,
+        static_cast<int>(k), static_cast<int>(n), static_cast<int>(m), alpha_p,
+        b->ptr<T>(), get_dtype(b->dtype()), ldb,
+        a->ptr<T>(), get_dtype(a->dtype()), lda, beta_p,
+        c->ptr<T>(), get_dtype(c->dtype()), static_cast<int>(k),
+        computeType, algo));
 #ifdef JIT_cuda
     if (bias) launch_gemm_bias(c->ptr<float>(), bias->ptr<float>(), c->num, k);
 #endif

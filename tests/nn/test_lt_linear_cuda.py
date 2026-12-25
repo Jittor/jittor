@@ -80,6 +80,73 @@ class TestLtLinearCuda(unittest.TestCase):
                 self.assertEqual(tuple(got.shape), want.shape)
                 np.testing.assert_allclose(got.numpy(), want, rtol=2e-5, atol=2e-5)
 
+    def test_dynamic_rows_share_source_with_independent_matmul_plans(self):
+        cin, cout = 128, 192
+        for dtype in ("float32", "bfloat16"):
+            rows = (1024, 1171, 1024)
+            sources = [_lt._source(n, cin, cout, dtype) for n in rows]
+            self.assertEqual(sources[0], sources[1])
+            with jt.no_grad(), jt.runtime.scope(float32_matmul_precision="highest"):
+                for n in rows:
+                    arrays = self._arrays((n, cin), cin, cout)
+                    args = [jt.array(a).cast(dtype) for a in arrays]
+                    result = lt_linear_cuda(*args)
+                    self.assertIsNotNone(result)
+                    expected = _reference(*(a.float32().numpy() for a in args))
+                    tol = 1e-2 if dtype == "bfloat16" else 1e-5
+                    np.testing.assert_allclose(result.float32().numpy(), expected,
+                                               rtol=tol, atol=tol)
+
+    def test_specialized_linear_launches_keep_rows_dynamic(self):
+        # Tiny K, narrow outputs and small dense products use distinct launches.
+        for cin, cout in ((4, 64), (3, 33), (64, 7), (64, 64)):
+            with self.subTest(cin=cin, cout=cout), jt.no_grad():
+                rows = (4096, 4167)
+                self.assertEqual(*(_lt._source(n, cin, cout, "float32") for n in rows))
+                for n in rows:
+                    arrays = self._arrays((n, cin), cin, cout)
+                    result = lt_linear_cuda(*(jt.array(a) for a in arrays))
+                    self.assertIsNotNone(result)
+                    np.testing.assert_allclose(result.numpy(), _reference(*arrays),
+                                               rtol=1e-5, atol=1e-5)
+
+    def test_decode_and_many_dynamic_rows_share_cached_source_and_guard_single_row(self):
+        for dtype in ("float32", "float16", "bfloat16"):
+            self.assertEqual(_lt._source(1, 128, 1024, dtype),
+                             _lt._source(4, 128, 1024, dtype))
+        _lt._compiled_source.cache_clear()
+        for n in range(1024, 1024 + 300):
+            _lt._source(n, 128, 192, "bfloat16")
+        info = _lt._compiled_source.cache_info()
+        self.assertEqual(info.misses, 1)
+        self.assertEqual(info.hits, 299)
+
+        # Exercise the runtime `rows == 1` guard on row_product when a kernel
+        # compiled at rows=1 runs on a multi-row input, then sweep >32 distinct
+        # row counts across both tuned plans and the bounded heuristic fallback.
+        with jt.no_grad(), jt.runtime.scope(float32_matmul_precision="highest"):
+            src_1 = _lt._source_cublaslt(1, 128, 512, "float32")
+            for n in (1, 3):
+                xn, wn, bn = self._arrays((n, 128), 128, 512)
+                got = jt.code((n, 512), "float32",
+                              [jt.array(xn), jt.array(wn), jt.array(bn)],
+                              cuda_header=_lt._HEADER, cuda_src=src_1)
+                np.testing.assert_allclose(got.numpy(), _reference(xn, wn, bn),
+                                           rtol=1e-5, atol=1e-5)
+
+            cin, cout = 128, 256
+            _, wn, bn = self._arrays((1, cin), cin, cout)
+            w = jt.array(wn).cast("bfloat16")
+            b = jt.array(bn).cast("bfloat16")
+            row_counts = list(range(64, 64 + 40)) + [64, 71, 99]
+            for n in row_counts:
+                xn = (self.rs.randn(n, cin) * 0.1).astype("float32")
+                x = jt.array(xn).cast("bfloat16")
+                got = lt_linear_cuda(x, w, b)
+                self.assertIsNotNone(got)
+                want = _reference(x.float32().numpy(), w.float32().numpy(), b.float32().numpy())
+                np.testing.assert_allclose(got.float32().numpy(), want, rtol=1e-2, atol=1e-2)
+
     def test_float32_follows_the_tf32_policy(self):
         # The float32 route used to compute in full float32 whatever the
         # float32 matmul policy said, so `allow_tf32` left every linear layer
@@ -451,6 +518,38 @@ class TestLtLinearTraining(unittest.TestCase):
                 jt.array(self.rs.randn(768).astype("float32"))))
         with jt.flag_scope(use_cuda=0):
             self.assertIsNone(_lt.lt_linear_train_cuda(x, w, b))
+
+    def test_capture_dispatch_boundaries_for_bf16_shared_short_gemm(self):
+        from unittest.mock import patch
+        with jt.flag_scope(use_cuda=1), jt.no_grad():
+            # rows=8, cout=1024, cin=4096 (product=2^25): delegates to _get_cublas_matmul and offers ReLU fusion.
+            w_big = jt.array(self.rs.randn(1024, 4096).astype("float32") * 0.05).cast("bfloat16")
+            x8 = jt.array(self.rs.randn(8, 4096).astype("float32") * 0.05).cast("bfloat16")
+            x15 = jt.array(self.rs.randn(15, 4096).astype("float32") * 0.05).cast("bfloat16")
+            x16 = jt.array(self.rs.randn(16, 4096).astype("float32") * 0.05).cast("bfloat16")
+            # rows=8, cout=512, cin=8192 (product=2^25): cout < 1024 stays on rows>=16 policy -> None at rows=8.
+            w_small = jt.array(self.rs.randn(512, 8192).astype("float32") * 0.05).cast("bfloat16")
+            x8_s = jt.array(self.rs.randn(8, 8192).astype("float32") * 0.05).cast("bfloat16")
+            x16_s = jt.array(self.rs.randn(16, 8192).astype("float32") * 0.05).cast("bfloat16")
+
+            for x_in in (x8, x15, x16):
+                with jt.flag_scope(keep_graph=2), patch.object(_lt, "_gemm_source", wraps=_lt._gemm_source) as gs:
+                    out = _lt.lt_linear_capture_cuda(x_in, w_big)
+                    self.assertIsNotNone(out)
+                    self.assertEqual(gs.call_count, 0)
+                    # Activation fusion offer still produces fused ReLU when consumed.
+                    act_out = jt.nn.relu(out)
+                    self.assertGreaterEqual(gs.call_count, 1)
+                ref = jt.nn.relu(jt.nn.matmul_transpose(x_in, w_big)).float32().numpy()
+                np.testing.assert_allclose(act_out.float32().numpy(), ref, rtol=4e-2, atol=4e-2)
+
+            with jt.flag_scope(keep_graph=2):
+                self.assertIsNone(_lt.lt_linear_capture_cuda(x8_s, w_small))
+            with jt.flag_scope(keep_graph=2), patch.object(_lt, "_gemm_source", wraps=_lt._gemm_source) as gs:
+                out16 = _lt.lt_linear_capture_cuda(x16_s, w_small)
+                self.assertIsNotNone(out16)
+                self.assertEqual(gs.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

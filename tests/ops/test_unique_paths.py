@@ -31,6 +31,7 @@ from _helpers.child_process import run_child_script
 import json
 import textwrap
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -61,15 +62,25 @@ class _Unique:
     use_cuda = 0
 
     def _check(self, raw, dtype, dim=None):
-        with jt.flag_scope(use_cuda=self.use_cuda):
+        want = np.unique(raw, return_inverse=True, return_counts=True, axis=dim)
+        with jt.flag_scope(use_cuda=self.use_cuda, backend_fallback="error"):
             # jt.array() narrows float64/int64 numpy arrays unless told not to,
             # and narrowing would hide the very inputs under test
             x = jt.array(raw, dtype=dtype)
             self.assertEqual(str(x.dtype), dtype)
-            values, inverse, counts = jt.unique(
-                x, True, True, True, dim)
+            # Var.__bool__ reads item(). The backend may resolve the dynamic
+            # length, but Python dispatch must not inspect the input values.
+            with patch.object(jt.Var, "item", side_effect=AssertionError(
+                    "unique read a tensor scalar")):
+                plain = jt.unique(x, dim=dim)
+                values, inverse, counts = jt.unique(x, True, True, True, dim)
+            self.assertEqual(tuple(plain.shape), want[0].shape)
+            self.assertEqual(tuple(values.shape), want[0].shape)
+            for output in (plain, values, inverse, counts):
+                output.sync()
+                self.assertEqual(output.location(), "device" if self.use_cuda else "cpu")
+            np.testing.assert_array_equal(plain.numpy(), want[0])
             got = (values.numpy(), inverse.numpy(), counts.numpy())
-        want = np.unique(raw, return_inverse=True, return_counts=True, axis=dim)
         np.testing.assert_array_equal(got[0], want[0])
         np.testing.assert_array_equal(got[1].reshape(want[1].shape), want[1])
         np.testing.assert_array_equal(got[2], want[2])
@@ -158,30 +169,28 @@ class TestUniqueCUDA(_Unique, unittest.TestCase):
 class TestUniqueHasOneImplementation(unittest.TestCase):
 
     def test_no_host_synchronisation_and_no_cpu_detour(self):
-        """The dispatcher above the kernel is gone, and so is what it cost.
+        """Python dispatch must not read tensor values or switch devices.
 
-        It had four arms -- native int32 CUDA, "cast to int32 and recurse" for
-        integers that fit, ``flag_scope(use_cuda=0)`` for everything else, and
-        the CPU path -- and it chose between them with
-        ``bool(((x <= 2147483647) & (x >= -2147483648)).all())``, a host
-        synchronisation in the middle of a lazy graph, once per call.
+        The old Python dispatcher used
+        ``bool(((x <= 2147483647) & (x >= -2147483648)).all())`` to decide
+        whether to narrow integers or switch to the CPU. That range check
+        synchronized the host before the backend computed the output length.
 
-        If this assertion ever has to be relaxed, say in the message which of
-        the two it is: a value read back to the host, or a second
-        implementation on another device.
-
-        Parsed rather than grepped: a comment explaining the removed code would
-        otherwise trip it.
+        Only the three boolean call options may be normalized with bool().
         """
         import ast
         import inspect
         import textwrap
 
         tree = ast.parse(textwrap.dedent(inspect.getsource(jt.misc.unique)))
-        called = {node.func.id for node in ast.walk(tree)
-                  if isinstance(node, ast.Call)
-                  and isinstance(node.func, ast.Name)}
-        self.assertNotIn("bool", called, "a host synchronisation is back")
+        options = {"sorted", "return_inverse", "return_counts"}
+        for call in ast.walk(tree):
+            if (isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+                    and call.func.id == "bool"):
+                self.assertTrue(
+                    len(call.args) == 1 and not call.keywords
+                    and isinstance(call.args[0], ast.Name) and call.args[0].id in options,
+                    f"unexpected truth test in unique at line {call.lineno}")
         keywords = {kw.arg for node in ast.walk(tree)
                     if isinstance(node, ast.Call) for kw in node.keywords}
         self.assertNotIn("use_cuda", keywords,

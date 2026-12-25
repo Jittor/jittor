@@ -44,6 +44,7 @@ def test_independent_tensor_installation_preserves_native_type():
 import os
 import copy
 import pickle
+import sys
 import numpy as np
 import jittor as jt
 if os.environ.get("use_cuda") == "1":
@@ -67,8 +68,14 @@ from jittor.compat.shim.runtime import activate
 from jittor.compat import torch as compatibility
 required = compatibility._REQUIRED_STEPS
 failed_types = []
+failed_prims = []
+failed_custom_ops = []
 def fail_after_install(context):
     failed_types.append(context.state["Var"])
+    failed_prims.append(context.registry.module_map["torch._prims_common"])
+    assert failed_prims[-1].TensorLikeType is failed_types[-1]
+    failed_custom_ops.append(context.registry.module_map["torch._library.custom_ops"])
+    assert context.jittor_module._library.custom_ops is failed_custom_ops[-1]
     assert failed_types[-1]._frontend_native_requires_grad is vars(jt.Var)["requires_grad"]
     raise RuntimeError("injected frontend install failure")
 compatibility._REQUIRED_STEPS = required + (("frontend.failure", fail_after_install),)
@@ -86,6 +93,8 @@ try:
 finally:
     compatibility._REQUIRED_STEPS = required
 assert len(failed_types) == 1
+assert "torch._prims_common" not in sys.modules
+assert "torch._library.custom_ops" not in sys.modules
 assert "_frontend_native_requires_grad" not in vars(failed_types[0])
 torch = activate(
     independent_namespace=True, auto_scan_extensions=False,
@@ -94,6 +103,15 @@ torch = activate(
 )["torch"]
 assert torch.Tensor is not jt.Var
 assert issubclass(torch.Tensor, jt.Var)
+from torch._prims_common import TensorLikeType
+assert torch._prims_common is not failed_prims[0]
+assert TensorLikeType is torch.Tensor
+from torch._library.custom_ops import CustomOpDef
+assert torch._library.custom_ops is not failed_custom_ops[0]
+assert compatibility.install(torch) is torch
+assert torch._prims_common.TensorLikeType is TensorLikeType
+assert torch._library.custom_ops is sys.modules["torch._library.custom_ops"]
+assert torch._library.custom_ops.CustomOpDef is CustomOpDef
 descriptor = torch.Tensor._frontend_native_requires_grad
 assert descriptor is vars(jt.Var)["requires_grad"]
 probe = torch.ones(2, requires_grad=True)
@@ -202,6 +220,14 @@ mapping = torch.nn.ParameterDict({"weight": source, "alias": parameter})
 assert type(mapping["weight"]) is torch.nn.Parameter
 assert mapping.get_parameter("weight") is mapping["weight"]
 assert mapping["alias"] is parameter
+replacement_p = torch.nn.Parameter(torch.tensor([9., 10.]))
+parameters._parameters["0"] = replacement_p
+assert parameters[0] is replacement_p and parameters._parameters["0"] is replacement_p
+mapping._parameters["weight"] = replacement_p
+assert mapping["weight"] is replacement_p and mapping._parameters["weight"] is replacement_p
+del mapping._parameters["weight"]
+assert "weight" not in mapping and "weight" not in mapping._parameters
+mapping["weight"] = source
 assert not isinstance(source, torch.nn.Parameter)
 assert torch.nn.modules.parameter.ParameterList is torch.nn.ParameterList
 assert torch.nn.ParameterDict is not torch.nn.ParameterList

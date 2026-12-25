@@ -25,6 +25,30 @@ def test_native_save_load_roundtrip(tmp_path):
     np.testing.assert_array_equal(restored["weight"].numpy(), source["weight"].numpy())
 
 
+def test_native_save_load_accepts_pathlib_and_formats_checksum_error(tmp_path):
+    pkl_path = tmp_path / "pathlib_ckpt.pkl"
+    source = {"weight": jt.array([1.5, -2.5]), "step": 7}
+    jt.save(source, pkl_path)
+    restored = jt.load(pkl_path)
+    assert restored["step"] == 7
+    np.testing.assert_array_equal(restored["weight"].numpy(), source["weight"].numpy())
+
+    pth_path = tmp_path / "pathlib_ckpt.pth"
+    jt.save({"weight": source["weight"]}, pth_path)
+    restored_pth = jt.load(pth_path)
+    np.testing.assert_array_equal(restored_pth["weight"].numpy(), source["weight"].numpy())
+
+    # Corrupted checksum raises a single-string ValueError message (not a 2-tuple).
+    data = bytearray(pkl_path.read_bytes())
+    data[0] ^= 0xFF
+    pkl_path.write_bytes(bytes(data))
+    with pytest.raises(ValueError) as exc_info:
+        jt.load(pkl_path)
+    assert len(exc_info.value.args) == 1
+    assert "Pickle checksum does not match!" in exc_info.value.args[0]
+    assert "corrupted" in exc_info.value.args[0]
+
+
 def test_torch_archive_save_load_roundtrip(tmp_path):
     pytest.importorskip("torch")
     path = str(tmp_path / "weights.pth")
@@ -46,6 +70,19 @@ def test_torch_archive_does_not_require_preloaded_torch_utils(tmp_path, monkeypa
     assert "torch._utils" not in sys.modules
     restored = jt.load(path)
     np.testing.assert_array_equal(restored["weight"].numpy(), source["weight"].numpy())
+
+
+def test_torch_archive_scalar_and_zero_dim_roundtrip(tmp_path):
+    path = str(tmp_path / "scalar.pth")
+    source = {
+        "scalar": jt.array([3.0], dtype="float32").reshape(()),
+        "empty": jt.empty((2, 0, 3), dtype="float32"),
+    }
+    jt.save(source, path)
+    restored = jt.load(path)
+    assert tuple(restored["scalar"].shape) == ()
+    np.testing.assert_array_equal(restored["scalar"].numpy(), np.array(3.0, dtype=np.float32))
+    assert tuple(restored["empty"].shape) == (2, 0, 3)
 
 
 def test_torch_archive_pickle_globals_are_restored_on_error(monkeypatch):

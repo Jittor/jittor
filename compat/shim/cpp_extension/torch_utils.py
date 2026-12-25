@@ -12,6 +12,7 @@ import importlib.util
 import os
 import subprocess
 import sys
+import sysconfig
 import types
 import hashlib
 from ...diagnostics import EXPECTED, swallowed
@@ -92,6 +93,15 @@ def CppExtension(name, sources, include_dirs=None, define_macros=None,
                             extra_link_args=extra_link_args, **kw)
 
 
+def _with_host_release_cflags(extra_cflags, *, debug=False):
+    # We invoke the host compiler directly, bypassing setuptools' Python
+    # build flags. Preserve its release assertion mode before caller flags
+    # so that an explicit -UNDEBUG still wins.
+    if not debug and "-DNDEBUG" in (sysconfig.get_config_var("CFLAGS") or "").split():
+        return ["-DNDEBUG", *(extra_cflags or [])]
+    return None if extra_cflags is None else list(extra_cflags)
+
+
 def _make_build_extension():
     from setuptools.command.build_ext import build_ext as _setuptools_build_ext
 
@@ -111,6 +121,8 @@ def _make_build_extension():
             else:
                 extra_cflags = list(eca)
                 extra_cuda_cflags = list(eca)
+
+            extra_cflags = _with_host_release_cflags(extra_cflags, debug=bool(self.debug))
 
             define_macros = []
             for m in (ext.define_macros or []):
@@ -207,7 +219,7 @@ def load(name, sources, extra_include_paths=None, extra_cflags=None,
         output_path=out_path,
         include_dirs=list(extra_include_paths or []),
         define_macros=list(define_macros or []),
-        extra_cflags=list(extra_cflags or []),
+        extra_cflags=list(_with_host_release_cflags(extra_cflags) or []),
         extra_cuda_cflags=list(extra_cuda_cflags or []),
         extra_ldflags=list(extra_ldflags or []),
         verbose=verbose,
@@ -325,6 +337,7 @@ def verify_ninja_availability():
 
 def make_cpp_extension_module():
     mod = types.ModuleType("torch.utils.cpp_extension")
+    mod.LIB_EXT = ".pyd" if sys.platform == "win32" else ".so"
     mod.BuildExtension = BuildExtension
     mod.CUDAExtension = CUDAExtension
     mod.CppExtension = CppExtension
@@ -336,11 +349,20 @@ def make_cpp_extension_module():
     mod.verify_ninja_availability = verify_ninja_availability
     mod.IS_HIP_EXTENSION = False
     mod.ROCM_HOME = None
-    try:
-        mod.CUDA_HOME = _jt_cuda_home()
-    except EXPECTED as exc:
-        swallowed("shim/cpp_extension/torch_utils.py make_cpp_extension_module: mod.CUDA_HOME = _jt_cuda_home()", exc)
-        mod.CUDA_HOME = os.environ.get("CUDA_HOME") or os.environ.get("CUDA_PATH")
+    torch = sys.modules.get("torch")
+    cuda_version = getattr(getattr(torch, "version", None), "cuda", None)
+    cuda_module = getattr(torch, "cuda", None)
+    is_compiled = getattr(cuda_module, "_is_compiled", None)
+    if cuda_version is not None and callable(is_compiled) and is_compiled():
+        try:
+            mod.CUDA_HOME = _jt_cuda_home()
+        except EXPECTED as exc:
+            swallowed("shim/cpp_extension/torch_utils.py make_cpp_extension_module: mod.CUDA_HOME = _jt_cuda_home()", exc)
+            mod.CUDA_HOME = os.environ.get("CUDA_HOME") or os.environ.get("CUDA_PATH")
+    else:
+        # Native Torch sets CUDA_HOME=None for a CPU-only build, even if a CUDA
+        # toolkit happens to be installed on the host.
+        mod.CUDA_HOME = None
     mod._jittor_cpp_extension = True
     return mod
 

@@ -32,6 +32,9 @@ include shim/resources/stubs/flash_attn/layers/rotary.py
 include shim/resources/stubs/flash_attn/ops/__init__.py
 include shim/resources/stubs/flash_attn/ops/triton/__init__.py
 include shim/resources/stubs/flash_attn/ops/triton/rotary.py
+include shim/resources/stubs/natten/__init__.py
+include shim/resources/stubs/natten/functional.py
+include shim/resources/stubs/natten/modules.py
 include shim/resources/stubs/torch_xla/__init__.py
 include shim/resources/stubs/torch_xla/_emulation.py
 include shim/resources/stubs/torch_xla/core/__init__.py

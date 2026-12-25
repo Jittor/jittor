@@ -1,9 +1,28 @@
 """Advanced indexing tensor operations."""
 
 import numbers as _numbers
+import jittor_core as _core
 from jittor_core import Var
 from .._core.dtypes import dtype_name as _jittor_dtype_name
-from .._runtime.dispatch import try_dispatch
+from .._runtime.dispatch import backend_op, try_dispatch
+from .._runtime import dispatch as _dispatch
+from . import indexing as _indexing
+
+_try_dispatch = try_dispatch
+
+# Installed alongside the native gather bindings. Keep mutable Python owners
+# observable without importing modules or resolving bound methods per scatter.
+_rocm_scatter_bindings = tuple(
+    (vars(module), name, getattr(module, name))
+    for module, names in (
+        (_dispatch, ('try_dispatch', 'select_kernel', 'dispatch_context', '_candidates')),
+        (_indexing, ('var_setitem',)),
+    ) for name in names
+) + ((vars(_dispatch.dispatch_context), '_backend_of', _dispatch.dispatch_context._backend_of),)
+
+_BACKEND_NONZERO = backend_op("nonzero")
+_BACKEND_SCATTER = backend_op("scatter")
+_BACKEND_GATHER = backend_op("gather")
 
 _CUDA_INDEXING_LOADED = False
 
@@ -31,12 +50,19 @@ def index_add_(x, dim, index, tensor):
         [  1.,   1.,   1.],
         [  5.,   6.,   7.]])
     """
+    d = _indexing_dim("index_add_", x, dim)
     if len(index.shape) != 1:
         raise ValueError("index_add_: index must be one-dimensional")
-    if tensor.shape[0] != index.shape[0]:
+    if tensor.ndim != x.ndim:
         raise ValueError(
-            "index_add_: tensor and index lengths differ ({} vs {})".format(
-                tensor.shape[0], index.shape[0]
+            "index_add_: tensor and self must have the same number of dimensions ({} vs {})".format(
+                tensor.ndim, x.ndim
+            )
+        )
+    if tensor.shape[d] != index.shape[0]:
+        raise ValueError(
+            "index_add_: tensor and index lengths along dim {} differ ({} vs {})".format(
+                d, tensor.shape[d], index.shape[0]
             )
         )
     # torch parity: index_add_ ACCUMULATES all contributions at DUPLICATE indices
@@ -44,7 +70,7 @@ def index_add_(x, dim, index, tensor):
     # which compiles to a read-add-write and is LAST-WRITE-WINS for dups (drops the
     # earlier contribution). Route through the dup-correct out-of-place index_add
     # (scatter_add path) and assign back in place. See test_torch_compat_scatter.py.
-    x.assign(x.index_add(dim, index, tensor))
+    x.assign(x.index_add(d, index, tensor))
 
 
 def nonzero(x):
@@ -55,12 +81,28 @@ def nonzero(x):
     result = try_dispatch("tensor.nonzero", x)
     if result is not None:
         return result
-    x = jt.where(x)
-    x = [xx.unsqueeze(1) for xx in x]
-    if len(x)<2:
-        return x[0]
-    x = jt.concat(x,dim=1)
-    return x
+    if isinstance(x, Var) and 1 <= x.ndim <= 8:
+        upper_n = 1
+        for s in x.uncertain_shape:
+            upper_n *= abs(int(s))
+        if 0 <= upper_n <= 2147483647:
+            res = _BACKEND_NONZERO(x)
+            if res is not None:
+                return res
+    coords = jt.where(x)
+    cols = [xx.unsqueeze(1) for xx in coords]
+    if len(cols) < 2:
+        return cols[0]
+    if any(s < 0 for s in cols[0].uncertain_shape):
+        from .._core.var import device_scope_like
+        ndim = len(cols)
+        with device_scope_like(cols[0]):
+            col_idx = jt.arange(ndim, dtype="int32").reshape((1, ndim))
+            res = cols[-1]
+            for d in range(ndim - 2, -1, -1):
+                res = jt.ternary(col_idx == d, cols[d], res)
+            return res
+    return jt.concat(cols, dim=1)
 
 
 def index_fill_(x,dim,indexs,val):
@@ -87,22 +129,31 @@ def index_fill(x, dim, index, val):
     ''' Out-of-place torch.index_fill: fill x along `dim` at the given `index`
     positions with scalar `val`. '''
     import jittor as jt
-    d = dim % x.ndim
-    size = x.shape[d]
-    idx = index.reshape((-1,)) if isinstance(index, Var) else jt.array(index).reshape((-1,))
-    ar = jt.arange(size).cast(idx.dtype)
-    mask1d = (ar.reshape((-1, 1)) == idx.reshape((1, -1))).any(1)      # (size,) bool
-    shp = [1] * x.ndim; shp[d] = size
-    mask = mask1d.reshape(shp).broadcast(x.shape)
-    # Selection must not convert untouched integers through floating point or
-    # multiply overwritten NaN/Inf values by zero. The fill shares x's dtype
-    # and placement, so both branches preserve their exact stored values.
     from .._core.var import device_scope_like
+    d = _indexing_dim("index_fill", x, dim)
+    size = int(x.shape[d])
     with device_scope_like(x):
+        idx = index.reshape((-1,)) if isinstance(index, Var) else jt.array(index).reshape((-1,))
+        if int(idx.numel()) == 0:
+            return x.clone()
+        idx = jt.ternary(idx < 0, idx + size, idx)
+        lo = int(idx.min().item())
+        hi = int(idx.max().item())
+        if lo < 0 or hi >= size:
+            raise IndexError(
+                f"index_fill: index out of range for dimension {d} with size {size}"
+            )
+        ar = jt.arange(size).cast(idx.dtype)
+        mask1d = (ar.reshape((-1, 1)) == idx.reshape((1, -1))).any(1)      # (size,) bool
+        shp = [1] * x.ndim; shp[d] = size
+        mask = mask1d.reshape(shp).broadcast(x.shape)
+        # Selection must not convert untouched integers through floating point or
+        # multiply overwritten NaN/Inf values by zero. The fill shares x's dtype
+        # and placement, so both branches preserve their exact stored values.
         # Supply dtype at construction: full_like's scalar fast path can
         # first narrow a Python int to int32 before casting it to int64.
         fill = jt.array(val, dtype=x.dtype).broadcast(x.shape)
-    return jt.ternary(mask, fill, x)
+        return jt.ternary(mask, fill, x)
 
 
 def _indexing_dim(op, x, dim):
@@ -154,7 +205,7 @@ def _indexing_index(op, x, dim, index, bounded):
             "%s: index must have the same number of dims as the input, but "
             "index is %d-D with shape %s and the input is %d-D with shape %s"
             % (op, index.ndim, list(index.shape), x.ndim, list(x.shape)))
-    if not bounded:
+    if not bounded or index.numel() == 0:
         return
     for axis in range(x.ndim):
         if axis != dim and index.shape[axis] > x.shape[axis]:
@@ -167,6 +218,13 @@ def _indexing_index(op, x, dim, index, bounded):
 
 def _scatter_into(x, dim, index, src, reduce='void'):
     '''The in-place core shared by ``scatter`` and ``scatter_``: writes into ``x``.'''
+    # A reducing native builder returns the same SetitemOp. Keep assignment
+    # with scatter_ so live alias/version and method ownership remain intact.
+    native = getattr(try_dispatch, "_native_scatter_add", None)
+    if native is not None and type(reduce) is str and reduce == 'add':
+        result = native(x, dim, index, src)
+        if result is not NotImplemented:
+            return result
     import jittor as jt
     dim = _indexing_dim("scatter", x, dim)
     _indexing_index("scatter", x, dim, index, bounded=False)
@@ -185,7 +243,7 @@ def _scatter_into(x, dim, index, src, reduce='void'):
     return x.setitem(tuple(indexes), src, reduce)
 
 
-def scatter(x:Var, dim:int, index:Var, src:Var, reduce='void'):
+def scatter(x:Var, dim:int, index:Var, src=None, reduce='void', *, value=None):
     ''' Out-of-place scatter, matching ``torch.Tensor.scatter``: ``x`` is left
     unchanged and a new array is returned. Use :func:`scatter_` for the in-place
     form.
@@ -231,15 +289,63 @@ Example::
         [2.0000, 2.0000, 2.0000, 3.2300]])
 
     '''
+    if src is None:
+        if value is None:
+            raise TypeError("scatter() missing required argument 'src' or 'value'")
+        src = value
+    elif value is not None:
+        raise TypeError("scatter() received both 'src' and 'value'")
+    if reduce is None:
+        reduce = 'void'
     # Clone first: the write below goes through setitem, which mutates its
     # target. Without the clone `y = x.scatter(...)` silently rewrote x -- the
     # opposite of torch, and the reason scatter_add had to clone by hand.
+    if reduce in ("void", "add") and isinstance(x, Var) and isinstance(index, Var) and isinstance(src, Var):
+        d = _indexing_dim("scatter", x, dim)
+        _indexing_index("scatter", x, d, index, bounded=True)
+        if (x.dtype == src.dtype and tuple(index.shape) == tuple(src.shape)
+                and all(index.shape[a] == x.shape[a] for a in range(x.ndim) if a != d)):
+            res = _BACKEND_SCATTER(x, index, src, d, 1.0, 1 if reduce == "add" else 0, False)
+            if res is not None:
+                return res
     return _scatter_into(x.clone(), dim, index, src, reduce)
 
 
-def scatter_(x, dim, index, src, reduce='void'):
+def scatter_(x, dim, index, src=None, reduce='void', *, value=None):
     ''' In-place scatter, matching ``torch.Tensor.scatter_``: writes into ``x``
     and returns it. '''
+    if src is None:
+        if value is None:
+            raise TypeError("scatter_() missing required argument 'src' or 'value'")
+        src = value
+    elif value is not None:
+        raise TypeError("scatter_() received both 'src' and 'value'")
+    if reduce is None:
+        reduce = 'void'
+    if (type(dim) is int and -(1 << 63) <= dim < (1 << 63)
+            and type(reduce) is str and reduce in ('void', 'add')
+            and try_dispatch is _try_dispatch):
+        result = _core._rocm_eager_scatter_inplace(x, dim, index, src, reduce == 'add')
+        if result is not None:
+            return result
+    if reduce in ("void", "add") and isinstance(x, Var) and isinstance(index, Var) and isinstance(src, Var):
+        import jittor as jt
+        d = _indexing_dim("scatter", x, dim)
+        _indexing_index("scatter", x, d, index, bounded=True)
+        if (x.dtype == src.dtype and tuple(index.shape) == tuple(src.shape)
+                and all(index.shape[a] == x.shape[a] for a in range(x.ndim) if a != d)):
+            import jittor as jt
+            _xd = x.__dict__
+            if ((jt.flags.no_grad or (not x.requires_grad and not src.requires_grad))
+                    and (not _xd or (len(_xd) == 1 and "_jittor_torch_ext_mutable" in _xd))):
+                eager = getattr(_core, "_cuda_eager_scatter_inplace", None)
+                if eager is not None:
+                    res = eager(x, d, index, src, reduce == "add")
+                    if res is not None:
+                        return res
+            res = _BACKEND_SCATTER(x, index, src, d, 1.0, 1 if reduce == "add" else 0, False)
+            if res is not None:
+                return x.assign(res)
     return x.assign(_scatter_into(x, dim, index, src, reduce))
 
 
@@ -264,9 +370,10 @@ def _segment_reduce(x, dim, index, src, jt_op):
     reindex_reduce (PULL-based, race-free) rather than scatter's setitem-reduce,
     because jittor's CUDA min/max setitem-reduce is buggy for multi-column index
     patterns (deterministically drops contributions; tracked core bug). '''
-    from .shape_ops import t
     d = dim if dim >= 0 else dim + x.ndim
-    nd = src.ndim
+    nd = index.ndim
+    if tuple(src.shape) != tuple(index.shape):
+        src = src[tuple(slice(0, int(s)) for s in index.shape)]
     coords = ",".join(f"i{t}" for t in range(nd))
     exprs = [("@e0(" + coords + ")") if k == d else f"i{k}" for k in range(nd)]
     return src.reindex_reduce(jt_op, list(x.shape), exprs, extras=[index])
@@ -280,28 +387,81 @@ def scatter_reduce(x, dim, index, src, reduce, include_self=True):
     import jittor as jt
     if reduce != 'mean' and reduce not in jt.misc._SCATTER_REDUCE_JT:
         raise NotImplementedError(f"scatter_reduce reduce='{reduce}' not supported (tracked)")
-    # count of src elements landing in each output cell (race-free reindex_reduce)
-    ones_like_src = jt.ones(src.shape, x.dtype)
-    count = jt.misc._segment_reduce(x, dim, index, ones_like_src, "add")
-    hit = count > 0
-    if reduce == 'mean':
-        s = jt.misc._segment_reduce(
-            x, dim, index, src, "add",
-        )                                                            # sum of src per cell
+    d = _indexing_dim("scatter_reduce", x, dim)
+    if index.ndim != x.ndim or src.ndim != x.ndim:
+        raise RuntimeError(
+            f"scatter_reduce expects self, index, and src to have the same number of dimensions, "
+            f"got {x.ndim}, {index.ndim}, and {src.ndim}"
+        )
+    for k in range(x.ndim):
+        if int(index.shape[k]) > int(src.shape[k]):
+            raise RuntimeError(
+                f"scatter_reduce expects index.size({k}) ({int(index.shape[k])}) <= "
+                f"src.size({k}) ({int(src.shape[k])})"
+            )
+        if k != d and int(index.shape[k]) > int(x.shape[k]):
+            raise RuntimeError(
+                f"scatter_reduce expects index.size({k}) ({int(index.shape[k])}) <= "
+                f"self.size({k}) ({int(x.shape[k])})"
+            )
+    if tuple(src.shape) != tuple(index.shape):
+        src = src[tuple(slice(0, int(s)) for s in index.shape)]
+    from .._core.dtypes import dtype_name as _dt_name
+    from .._core.var import device_scope_like
+    x_dname = _dt_name(x.dtype)
+    is_int = x_dname in ("int8", "int16", "int32", "int64", "uint8")
+    is_float = x_dname in ("float16", "bfloat16", "float32", "float64")
+    # Allocate helper buffers on `x`'s placement even when invoked through
+    # Torch's functional wrapper (`torch.scatter_reduce`) under CPU frontend default.
+    with device_scope_like(x, prefer_reference=True):
+        dispatched = try_dispatch("tensor.scatter_reduce", x, d, index, src, reduce, include_self)
+        if dispatched is not None:
+            return dispatched
+        ones_like_index = jt.ones(index.shape, x.dtype)
+        count = jt.misc._segment_reduce(x, d, index, ones_like_index, "add")
+        hit = count > 0
+        if reduce == 'mean':
+            s = jt.misc._segment_reduce(
+                x, d, index, src, "add",
+            )                                                            # sum of src per cell
+            ones_x = jt.ones(x.shape, x.dtype)
+            if include_self:
+                denom = count + ones_x
+                if is_int:
+                    return jt.floor_divide(x + s, denom).cast(x.dtype)
+                return (x + s) / denom
+            safe_count = count.maximum(ones_x)
+            if is_int:
+                return jt.ternary(hit, jt.floor_divide(s, safe_count).cast(x.dtype), x)
+            return jt.ternary(hit, s / safe_count, x)
+        jr = jt.misc._SCATTER_REDUCE_JT[reduce]
+        contrib = jt.misc._segment_reduce(
+            x, d, index, src, jr,
+        )                                                               # identity where unreceived
         if include_self:
-            return (x + s) / (count + jt.ones(x.shape, x.dtype))
-        return jt.ternary(hit, s / count.maximum(jt.ones(x.shape, x.dtype)), x)
-    jr = jt.misc._SCATTER_REDUCE_JT[reduce]
-    contrib = jt.misc._segment_reduce(
-        x, dim, index, src, jr,
-    )                                                               # identity where unreceived
-    if include_self:
-        if jr == 'add':       return x + contrib
-        if jr == 'multiply':  return x * contrib
-        if jr == 'maximum':   return jt.maximum(x, contrib)
-        return jt.minimum(x, contrib)                              # minimum
-    # include_self=False: receiving cells use contrib, non-receiving keep self
-    return jt.ternary(hit, contrib, x)
+            if jr == 'add':       return x + contrib
+            if jr == 'multiply':  return x * contrib
+            out = jt.maximum(x, contrib) if jr == 'maximum' else jt.minimum(x, contrib)
+        else:
+            # include_self=False: receiving cells use contrib, non-receiving keep self
+            out = jt.ternary(hit, contrib, x)
+        if (jr in ('maximum', 'minimum') and is_float and not jt.flags.no_grad
+                and (not x.is_stop_grad() or not src.is_stop_grad())):
+            # PyTorch splits extremum gradients equally across all tied participants
+            # (including `self` when `include_self=True`).
+            out_det = out.detach()
+            out_at_idx = out_det.gather(d, index)
+            src_eq = (src.detach() == out_at_idx).cast(x.dtype).stop_grad()
+            tied_src_cnt = jt.misc._segment_reduce(x, d, index, src_eq, "add").stop_grad()
+            if include_self:
+                self_eq = (x.detach() == out_det).cast(x.dtype).stop_grad()
+            else:
+                self_eq = jt.logical_not(hit).cast(x.dtype).stop_grad()
+            total_tied = (self_eq + tied_src_cnt).maximum(1.0).stop_grad()
+            src_tied_sum = jt.misc._segment_reduce(x, d, index, src * src_eq, "add")
+            tied_avg = (x * self_eq + src_tied_sum) / total_tied
+            out = out_det + (tied_avg - tied_avg.detach())
+        return out
 
 
 def index_add(x, dim, index, source, alpha=1):
@@ -309,15 +469,26 @@ def index_add(x, dim, index, source, alpha=1):
     ACCUMULATING duplicate indices. jittor's native index_add_ uses `+=` on an advanced
     index, which is last-write-wins (does NOT accumulate dups), so route through
     scatter_add (the proper reduce='add' path) with the 1-D index broadcast to source. '''
-    d = dim if dim >= 0 else dim + x.ndim
+    d = _indexing_dim("index_add", x, dim)
     _ensure_cuda_indexing()
     result = try_dispatch("tensor.index_add", x, d, index, source, alpha)
     if result is not None:
         return result
+    if isinstance(x, Var) and isinstance(index, Var) and isinstance(source, Var):
+        if (index.ndim == 1 and source.ndim == x.ndim and x.dtype == source.dtype
+                and source.shape[d] == index.shape[0]
+                and all(source.shape[a] == x.shape[a] for a in range(x.ndim) if a != d)):
+            res = _BACKEND_SCATTER(x, index, source, d, float(alpha), 2, False)
+            if res is not None:
+                return res
     src = source if alpha == 1 else source * alpha
     shp = [1] * source.ndim
     shp[d] = index.shape[0]
-    full_idx = index.int32().reshape(shp).broadcast(source.shape)
+    # Keep int64 offsets intact until bounds checking: an invalid offset
+    # could otherwise truncate to a valid row. Preserve the old conversion
+    # for the other index dtypes accepted by the composite path.
+    idx = index if _jittor_dtype_name(index.dtype) == 'int64' else index.int32()
+    full_idx = idx.reshape(shp).broadcast(source.shape)
     return x.scatter_add(d, full_idx, src)
 
 
@@ -344,12 +515,39 @@ Example::
     assert (data.data == [[ 1,  2], [ 3,  2]]).all()
 
     '''
+    # The native builder validates the ordinary integer-index contract and
+    # builds the same GetitemOp. Custom selectors, tensor methods, invalid
+    # arguments and all other index dtypes continue through this Python owner.
+    native = getattr(try_dispatch, "_native_gather", None)
+    if native is not None:
+        result = native(x, dim, index, None)
+        if result is not NotImplemented:
+            return result
     dim = _indexing_dim("gather", x, dim)
+    if not isinstance(index, Var):
+        raise TypeError("gather: index must be a jt.Var, got %s"
+                        % type(index).__name__)
+    if index.numel() == 0:
+        return x.reshape((-1,))[:0].reshape(index.shape)
     _indexing_index("gather", x, dim, index, bounded=True)
     _ensure_cuda_indexing()
+    same_non_dim = (
+        isinstance(x, Var) and isinstance(index, Var)
+        and all(index.shape[a] == x.shape[a] for a in range(x.ndim) if a != dim)
+    )
+    if same_non_dim:
+        eager = getattr(_core, "_cuda_eager_gather", None)
+        if eager is not None:
+            res = eager(x, dim, index)
+            if res is not None:
+                return res
     result = try_dispatch("tensor.gather", x, dim, index)
     if result is not None:
         return result
+    if same_non_dim:
+        res = _BACKEND_GATHER(x, index, dim, 0)
+        if res is not None:
+            return res
     shape = index.shape
     indexes = [ f'i{i}' for i in range(len(shape)) ]
     indexes[dim] = index
@@ -359,9 +557,16 @@ Example::
 def isin(elements, test_elements, assume_unique=False, invert=False):
 
     import jittor as jt
-    elements = elements.unsqueeze(-1)
-    test_elements = test_elements.unsqueeze(0)
-    comparison = elements == test_elements
+    if not isinstance(elements, Var):
+        elements = jt.array(elements)
+    if not isinstance(test_elements, Var):
+        test_elements = jt.array(test_elements)
+    flat_test = test_elements.reshape((-1,))
+    if flat_test.numel() == 0:
+        from .._core.var import _zeros_with_frontend
+        res = _zeros_with_frontend(elements, elements.shape, "bool")
+        return jt.logical_not(res) if invert else res
+    comparison = elements.unsqueeze(-1) == flat_test
     result = comparison.any(dim=-1)
 
     if invert:

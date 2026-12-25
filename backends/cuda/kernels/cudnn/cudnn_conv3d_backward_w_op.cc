@@ -14,9 +14,9 @@
 #include "cudnn_wrapper.h"
 #include "cudnn_user_checks.h"
 #include "cudnn_conv_algo_key.h"
+#include "cudnn_conv_plan.h"
 #include "core/executor.h"
 #include "ops/op_register.h"
-#include "mem/mem_info.h"
 
 using namespace std;
 
@@ -113,6 +113,7 @@ VarPtr CudnnConv3dBackwardWOp::grad(Var* out, Var* dout, Var* v, int v_index) {
 
 #pragma clang diagnostic ignored "-Wtautological-compare"
 
+DECLARE_FLAG(int, keep_graph);
 EXTERN_LIB int cudnn_benchmark;
 
 template <typename T_ELEM> __inline__  cudnnDataType_t getDataType();
@@ -123,15 +124,8 @@ void CudnnConv3dBackwardWOp::jit_run() {
     auto w = dw;
     auto y = dy;        
     cudnnHandle_t handle_ = cudnn_bind_stream();
+    const float workspace_ratio = max_workspace_ratio.load(std::memory_order_relaxed);
     auto& bwdw_algo_cache = cudnn_bwdw_algo_cache();
-
-    // Owned, so a throw anywhere below releases them. There is no backend
-    // fast path for 3-D yet (6.B14 left these on the legacy API), so unlike
-    // the 2-D ops they are built unconditionally.
-    CudnnTensorDescriptor cudnnIdesc;
-    CudnnFilterDescriptor cudnnFdesc;
-    CudnnTensorDescriptor cudnnOdesc;
-    CudnnConvolutionDescriptor cudnnConvDesc;
 
     int xn, xc, xd, xh, xw, wd, wh, ww, wci, wco, yn, yc, yd, yh, yw;
     int sx[] = {0,0,0,0,1};
@@ -143,51 +137,26 @@ void CudnnConv3dBackwardWOp::jit_run() {
         memcpy(strideX, tmp, sizeof(tmp));
     } else {
         x->shape.unpack(xn, xd, xh, xw, xc);
-        int tmp[5] = {sx[0],sx[2],sx[3],sx[4],sx[1]};
+        int tmp[5] = {sx[0],sx[4],sx[1],sx[2],sx[3]};
         memcpy(strideX, tmp, sizeof(tmp));
     }
     int dimX[] = {xn, xc, xd, xh, xw};
-    // dimX: ncdhw
-    checkCudaErrors(cudnnSetTensorNdDescriptor(
-        cudnnIdesc, getDataType<Tx>(),
-        5, dimX, strideX
-    ));
 
     auto ws = w->shape;
     int dimW[] = {(int)ws[0],(int)ws[1],(int)ws[2],(int)ws[3],(int)ws[4]};
-    // cudnn only support this two format
-    // https://docs.nvidia.com/deeplearning/sdk/cudnn-api/index.html#cudnnSetFilterNdDescriptor
     #define filterFormat_oihw CUDNN_TENSOR_NCHW
     #define filterFormat_ohwi CUDNN_TENSOR_NHWC
-
-    // dimW: KCRS(oihw)
-    checkCudaErrors(cudnnSetFilterNdDescriptor(
-        cudnnFdesc, getDataType<Tw>(),
-        // filterFormat_@WFORMAT, 5, dimW
-        filterFormat_oihw, 5, dimW
-    ));
 
     int padA[] = {paddingd, paddingh, paddingw};
     int convstrideA[] = {strided, strideh, stridew};
     int dilationA[] = {dilationd, dilationh, dilationw};
-    // difference between
-    // CUDNN_CONVOLUTION and CUDNN_CROSS_CORRELATION
-    // is the kernel rc order
-    // currently, No perf difference is observed between
-    // this two mode
+
     bool has_fp16_or_bf16 = x->dtype() == ns_float16
         || y->dtype() == ns_float16 || w->dtype() == ns_float16
         || x->dtype() == ns_bfloat16
         || y->dtype() == ns_bfloat16 || w->dtype() == ns_bfloat16;
     cudnnDataType_t conv_compute_type =
         cudnn_conv_compute_type(has_fp16_or_bf16, getDataType<Ty>());
-    checkCudaErrors(cudnnSetConvolutionNdDescriptor(
-        cudnnConvDesc, 3,
-        padA, convstrideA, dilationA,
-        CUDNN_CROSS_CORRELATION, conv_compute_type
-    ));
-    // MIOpen requires groups to be set after descriptor initialization
-    checkCudaErrors(cudnnSetConvolutionGroupCount( cudnnConvDesc, groups ));
 
     int conv_math_key = 0;
 #ifndef IS_ROCM
@@ -195,14 +164,12 @@ void CudnnConv3dBackwardWOp::jit_run() {
         && y->dtype() == ns_float32 && w->dtype() == ns_float32;
     cudnnMathType_t conv_math_type =
         cudnn_conv_math_type(has_fp16_or_bf16, fp32_conv);
-    checkCudaErrors(cudnnSetConvolutionMathType(cudnnConvDesc, conv_math_type));
     conv_math_key = static_cast<int>(conv_math_type);
 #endif
     LOGvvv << "cudnn_conv3d_backward_w precision select:"
         << "precision=" >> float32_precision_tier_name(float32_cudnn_tier())
         << "computeType=" >> cudnn_data_type_name(conv_compute_type)
         << "mathType=" >> cudnn_math_type_name(conv_math_key);
-
 
     int sy[] = {0,0,0,0,1};
     for (int i=3; i>=0; i--) sy[i] = sy[i+1] * y->shape[i+1];
@@ -213,15 +180,58 @@ void CudnnConv3dBackwardWOp::jit_run() {
         memcpy(strideY, tmp, sizeof(tmp));
     } else {
         y->shape.unpack(yn, yd, yh, yw, yc);
-        int tmp[5] = {sy[0],sy[2],sy[3],sy[4],sy[1]};
+        int tmp[5] = {sy[0],sy[4],sy[1],sy[2],sy[3]};
         memcpy(strideY, tmp, sizeof(tmp));
     }
     int dimY[] = {yn, yc, yd, yh, yw};
 
+#ifndef IS_ROCM
+    {
+        // Backend-API plan cache; falls through to the legacy path below when
+        // no plan can be built for this configuration.
+        const ConvPlanRequest req = [&]() {
+            const int saved_benchmark = cudnn_benchmark;
+            if (keep_graph == 2 && cudnn_benchmark == 0) cudnn_benchmark = 1;
+            ConvPlanRequest built = conv_plan_request_3d(
+                CONV_PLAN_BWD_FILTER,
+                getDataType<Tx>(), getDataType<Tw>(), getDataType<Ty>(),
+                dimX, strideX, dimW, false,
+                dimY, strideY, padA, convstrideA, dilationA, conv_math_type, workspace_ratio);
+            cudnn_benchmark = saved_benchmark;
+            return built;
+        }();
+        LOGvvv << "cudnn_conv3d bwdw algo cache key:"
+            << "conv3d.bwdw;x=" >> x->dtype().to_cstring()
+            >> ";w=" >> w->dtype().to_cstring()
+            >> ";y=" >> y->dtype().to_cstring()
+            >> ";workspace_ratio=" >> workspace_ratio
+            >> ";hash=" >> ConvPlanRequestHash()(req);
+        if (cudnn_conv_backend_run(req, x->ptr<Tx>(), w->ptr<Tw>(), y->ptr<Ty>())) {
+            return;
+        }
+    }
+#endif
+
+    // ---- legacy cuDNN API fallback: from here on descriptors are needed ----
+    CudnnTensorDescriptor cudnnIdesc;
+    CudnnFilterDescriptor cudnnFdesc;
+    CudnnTensorDescriptor cudnnOdesc;
+    CudnnConvolutionDescriptor cudnnConvDesc;
+
     checkCudaErrors(cudnnSetTensorNdDescriptor(
-        cudnnOdesc, getDataType<Ty>(),
-        5, dimY, strideY
-    ));
+        cudnnIdesc, getDataType<Tx>(), 5, dimX, strideX));
+    checkCudaErrors(cudnnSetFilterNdDescriptor(
+        cudnnFdesc, getDataType<Tw>(), filterFormat_oihw, 5, dimW));
+    checkCudaErrors(cudnnSetTensorNdDescriptor(
+        cudnnOdesc, getDataType<Ty>(), 5, dimY, strideY));
+    checkCudaErrors(cudnnSetConvolutionNdDescriptor(
+        cudnnConvDesc, 3, padA, convstrideA, dilationA,
+        CUDNN_CROSS_CORRELATION, conv_compute_type));
+    // MIOpen requires groups to be set after descriptor initialization
+    checkCudaErrors(cudnnSetConvolutionGroupCount(cudnnConvDesc, groups));
+#ifndef IS_ROCM
+    checkCudaErrors(cudnnSetConvolutionMathType(cudnnConvDesc, conv_math_type));
+#endif
 
     cudnnConvolutionBwdFilterAlgo_t algos[] = {
         CUDNN_CONVOLUTION_BWD_FILTER_ALGO_0,
@@ -260,7 +270,7 @@ void CudnnConv3dBackwardWOp::jit_run() {
         CONV_ALGO_BWD_FILTER, 3,
         getDataType<Tx>(), getDataType<Tw>(), getDataType<Ty>(),
         conv_compute_type, conv_math_key,
-        filterFormat_oihw, groups, max_workspace_ratio,
+        filterFormat_oihw, groups, workspace_ratio,
         dimX, strideX, dimW, dimY, strideY,
         padA, convstrideA, dilationA, deterministic ? 1 : 0);
     // A description of that key, for debugging. LOGvvv does not evaluate its
@@ -274,7 +284,7 @@ void CudnnConv3dBackwardWOp::jit_run() {
         << "conv3d.bwdw;x=" >> x->dtype().to_cstring()
         >> ";w=" >> w->dtype().to_cstring()
         >> ";y=" >> y->dtype().to_cstring()
-        >> ";workspace_ratio=" >> max_workspace_ratio
+        >> ";workspace_ratio=" >> workspace_ratio
         >> ";hash=" >> ConvAlgoKeyHash()(algo_key);
     auto iter = bwdw_algo_cache.find(algo_key);
     
@@ -282,15 +292,16 @@ void CudnnConv3dBackwardWOp::jit_run() {
     else {
         bool cache_algo = bwdw_algo_cache.size() < max_cache_size;
         if (!cache_algo) benchmark = false;
-        if (benchmark) {
+        const size_t limit = cudnn_workspace_limit(workspace_ratio);
+        if (benchmark && cudnn_can_time(cuda_compute_stream(current_device()))) {
+            const size_t budget = cudnn_search_budget(3, x->size + w->size + y->size);
             size_t max_ws_size = 0;
-            for (int i = 0; i < num_algos; i++) {
-                size_t sz;
+            for (size_t i = 0; i < sizeof(algos) / sizeof(algos[0]); ++i) {
+                size_t sz = 0;
                 cudnnStatus_t ret = cudnnGetConvolutionBackwardFilterWorkspaceSize(handle_, cudnnIdesc, cudnnOdesc, cudnnConvDesc, cudnnFdesc, algos[i], &sz);
-                // continue if use too much workspace
-                if (sz > mem_info.total_cuda_ram * max_workspace_ratio) continue;
-                if (CUDNN_STATUS_SUCCESS == ret && sz > max_ws_size) max_ws_size = sz;
-            } 
+                if (ret == CUDNN_STATUS_SUCCESS && sz <= limit && sz <= budget)
+                    max_ws_size = std::max(max_ws_size, sz);
+            }
             CudnnWorkspace search_ws(max_ws_size);
             checkCudaErrors(cudnnFindConvolutionBackwardFilterAlgorithmEx(
                 handle_,
@@ -314,16 +325,50 @@ void CudnnConv3dBackwardWOp::jit_run() {
                 &perf_count,
                 perf_results));
         }
-        int best_algo_idx=-1;
-        for (int i = 0; i < perf_count; i++) 
-            if (perf_results[i].status == CUDNN_STATUS_SUCCESS
+        int best_algo_idx = cudnn_select_algo(perf_results, perf_count, deterministic, limit);
 #ifndef IS_ROCM
-                && (!deterministic || perf_results[i].determinism == CUDNN_DETERMINISTIC)
-#endif
-            ){
-                best_algo_idx=i;
-                break;
+        if (best_algo_idx == -1 && xformat != "ncdhw") {
+            int ncdhwStrideX[5] = {xc*xd*xh*xw, xd*xh*xw, xh*xw, xw, 1};
+            int ncdhwStrideY[5] = {yc*yd*yh*yw, yd*yh*yw, yh*yw, yw, 1};
+            CudnnTensorDescriptor cudnnIdescNc, cudnnOdescNc;
+            checkCudaErrors(cudnnSetTensorNdDescriptor(
+                cudnnIdescNc, getDataType<Tx>(), 5, dimX, ncdhwStrideX));
+            checkCudaErrors(cudnnSetTensorNdDescriptor(
+                cudnnOdescNc, getDataType<Ty>(), 5, dimY, ncdhwStrideY));
+            checkCudaErrors(cudnnGetConvolutionBackwardFilterAlgorithm_v7(
+                handle_, cudnnIdescNc, cudnnOdescNc, cudnnConvDesc, cudnnFdesc,
+                num_algos, &perf_count, perf_results));
+            best_algo_idx = cudnn_select_algo(perf_results, perf_count, deterministic, limit);
+            if (best_algo_idx != -1) {
+                cudnnConvolutionBwdFilterAlgo_t nc_algo = perf_results[best_algo_idx].algo;
+                size_t nc_ws_size = 0;
+                checkCudaErrors(cudnnGetConvolutionBackwardFilterWorkspaceSize(
+                    handle_, cudnnIdescNc, cudnnOdescNc, cudnnConvDesc, cudnnFdesc,
+                    nc_algo, &nc_ws_size));
+                CudnnWorkspace x_nc((size_t)x->num * sizeof(Tx));
+                CudnnWorkspace y_nc((size_t)y->num * sizeof(Ty));
+                LOGvvv << "cuDNN legacy workspace=" >> nc_ws_size << "limit=" >> limit;
+                CudnnWorkspace workSpaceNc(nc_ws_size);
+                CudnnScalingType<Tx> alpha_x = 1, beta_x = 0;
+                CudnnScalingType<Ty> alpha_y = 1, beta_y = 0;
+                checkCudaErrors(cudnnTransformTensor(
+                    handle_, (void*)(&alpha_x), cudnnIdesc, x->ptr<Tx>(),
+                    (void*)(&beta_x), cudnnIdescNc, x_nc.ptr));
+                checkCudaErrors(cudnnTransformTensor(
+                    handle_, (void*)(&alpha_y), cudnnOdesc, y->ptr<Ty>(),
+                    (void*)(&beta_y), cudnnOdescNc, y_nc.ptr));
+                checkCudaErrors(cudnnConvolutionBackwardFilter(
+                    handle_, (void*)(&alpha_y),
+                    cudnnIdescNc, x_nc.ptr,
+                    cudnnOdescNc, y_nc.ptr,
+                    cudnnConvDesc, nc_algo,
+                    workSpaceNc.ptr, workSpaceNc.size,
+                    (void*)(&beta_y),
+                    cudnnFdesc, w->ptr<Tw>()));
+                return;
+            }
         }
+#endif
         ASSERT(best_algo_idx!=-1);
         algo=perf_results[best_algo_idx].algo;
         if (cache_algo) {
@@ -338,6 +383,7 @@ void CudnnConv3dBackwardWOp::jit_run() {
     checkCudaErrors (cudnnGetConvolutionBackwardFilterWorkspaceSize(
         handle_, cudnnIdesc, cudnnOdesc, cudnnConvDesc, 
         cudnnFdesc, algo, &workSpaceSize));
+    LOGvvv << "cuDNN legacy workspace=" >> workSpaceSize << "limit=" >> cudnn_workspace_limit(workspace_ratio);
     CudnnWorkspace workSpace(workSpaceSize);
     CudnnScalingType<Ty> alpha=1, beta=0;
     checkCudaErrors(cudnnConvolutionBackwardFilter(

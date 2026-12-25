@@ -1,7 +1,12 @@
 """Stateless pooling 1d pooling implementation."""
 
-import math
 import jittor as jt
+from jittor._core.var import device_scope_like
+from jittor._runtime.dispatch import backend_op, try_dispatch
+from .average import _pool_output_size, _window_counts
+
+_BACKEND_AVG_POOL = backend_op("avg_pool")
+_BACKEND_MAX_POOL = backend_op("max_pool")
 
 
 def _with_batch_dim(x, operation):
@@ -9,7 +14,10 @@ def _with_batch_dim(x, operation):
     if x.ndim == 3:
         return operation(x)
     if x.ndim == 2:
-        return operation(x.unsqueeze(0)).squeeze(0)
+        result = operation(x.unsqueeze(0))
+        if isinstance(result, tuple):
+            return tuple(t.squeeze(0) for t in result)
+        return result.squeeze(0)
     raise jt.JittorShapeError(
         "pool1d expected a 2-D (C, L) or 3-D (N, C, L) input, but got a %d-D "
         "input of shape %s." % (x.ndim, list(x.shape)))
@@ -26,18 +34,29 @@ def _adaptive_avg_pool1d_batched(x, *, output_size):
     ol = output_size[0] if isinstance(output_size, (tuple, list)) else output_size
     if ol is None:
         ol = x.shape[2]
+    N, C, L = x.shape
+    if ol > 0 and L > 0:
+        res = _BACKEND_AVG_POOL(x.reshape((N, C, 1, L)), [], [], [], [1, int(ol)], True, 2)
+        if res is not None:
+            return res.reshape((N, C, int(ol)))
     if ol == 1:
         return x.reduce("mean", [2], keepdims=True)
-    N, C, L = x.shape
-    s = math.floor(L / ol)
-    ks = L - (ol - 1) * s
-    l = (L - ks) // s + 1
-    xx = x.reindex([N, C, l, ks], [
-        "i0",          # Nid
-        "i1",          # Cid
-        f"i2*{s}+i3",  # Lid
-    ])
-    return xx.reduce("mean", [3])
+    if ol == L:
+        return x.clone()
+    if L % ol == 0:
+        s = L // ol
+        xx = x.reindex([N, C, ol, s], [
+            "i0",          # Nid
+            "i1",          # Cid
+            f"i2*{s}+i3",  # Lid
+        ])
+        return xx.reduce("mean", [3])
+    chunks = []
+    for idx in range(ol):
+        start = (idx * L) // ol
+        end = ((idx + 1) * L + ol - 1) // ol
+        chunks.append(x[:, :, start:end].reduce("mean", [2], keepdims=True))
+    return jt.concat(chunks, dim=2)
 
 
 def _max_pool1d_parameters(kernel_size, stride=None, padding=0, dilation=1, return_indices=None, ceil_mode=False):
@@ -66,13 +85,46 @@ def _max_pool1d(x, *, ceil_mode, kernel_size, padding, return_indices, stride):
 def _max_pool1d_batched(x, *, ceil_mode, kernel_size, padding, return_indices, stride):
     N, C, L = x.shape
     k, s, p = kernel_size, stride, padding
-    if ceil_mode:
-        lo = (L + 2 * p - k + s - 1) // s + 1
-    else:
-        lo = (L + 2 * p - k) // s + 1
-    xx = x.reindex([N, C, lo, k], ["i0", "i1", f"i2*{s}+i3-{p}"],
+    lo = _pool_output_size(L, k, s, p, ceil_mode)
+    if lo > 0 and (lo - 1) * s < L + p:
+        cast_bf16 = (
+            not getattr(jt.flags, "no_grad", 0)
+            and str(x.dtype).replace("torch.", "") == "bfloat16"
+        )
+        x_in = x.cast("float32") if cast_bf16 else x
+        fast = try_dispatch(
+            "nn.pool2d", x_in.reshape((N, C, 1, L)), (1, int(k)), (1, int(s)),
+            (0, int(p)), None, bool(return_indices), bool(ceil_mode), False, "maximum",
+        )
+        if fast is not None:
+            if return_indices and isinstance(fast, tuple):
+                v = fast[0].reshape((N, C, int(lo)))
+                return (v.cast("bfloat16") if cast_bf16 else v), fast[1].reshape((N, C, int(lo))).int64()
+            if not return_indices:
+                v = fast.reshape((N, C, int(lo)))
+                return v.cast("bfloat16") if cast_bf16 else v
+        res = _BACKEND_MAX_POOL(
+            x.reshape((N, C, 1, L)), [1, int(k)], [1, int(s)], [0, int(p)],
+            [1, int(lo)], bool(return_indices), False,
+        )
+        if res is not None:
+            values = res[0].reshape((N, C, int(lo)))
+            if return_indices:
+                return values, res[1].reshape((N, C, int(lo)))
+            return values
+    # Start padded windows at the first real element so even an all -inf
+    # window selects a valid input. Arg-reduction routes ties to one winner.
+    pos = f"i2*{s}+i3-{p}"
+    xx = x.reindex([N, C, lo, k], ["i0", "i1", f"{pos}<0 ? 0 : {pos}"],
                    overflow_value=float("-inf"))
-    return xx.reduce("maximum", [3])
+    if not return_indices and (jt.flags.no_grad or x.is_stop_grad()):
+        return xx.reduce("maximum", [3])
+    offsets, values = jt.arg_reduce(xx, "max", 3)
+    if not return_indices:
+        return values
+    with device_scope_like(x, prefer_reference=True):
+        starts = jt.index((lo,), 0, dtype="int64") * s - p
+    return values, (starts + offsets).maximum(0)
 
 
 def _avg_pool1d_parameters(kernel_size, stride=None, padding=0, ceil_mode=False, count_include_pad=True):
@@ -98,26 +150,37 @@ def _avg_pool1d(x, *, ceil_mode, count_include_pad, kernel_size, padding, stride
             padding=padding, stride=stride))
 
 
-_CUDA_EAGER_AP1D = getattr(jt.core, "_cuda_eager_avg_pool1d", None)
-
-
 def _avg_pool1d_batched(x, *, ceil_mode, count_include_pad, kernel_size, padding, stride):
-    if _CUDA_EAGER_AP1D is not None:
-        eager = _CUDA_EAGER_AP1D(
-            x, int(kernel_size), int(stride), int(padding),
-            bool(ceil_mode), bool(count_include_pad))
-        if eager is not None:
-            return eager
     N, C, L = x.shape
     k, s, p = kernel_size, stride, padding
     if ceil_mode:
         lo = (L + 2 * p - k + s - 1) // s + 1
+        if (lo - 1) * s >= L + p:
+            lo -= 1
     else:
         lo = (L + 2 * p - k) // s + 1
+    if lo > 0:
+        fast = try_dispatch(
+            "nn.pool2d", x.reshape((N, C, 1, L)), (1, int(k)), (1, int(s)),
+            (0, int(p)), None, False, bool(ceil_mode), bool(count_include_pad), "mean",
+        )
+        if fast is not None:
+            return fast.reshape((N, C, int(lo)))
+        res = _BACKEND_AVG_POOL(
+            x.reshape((N, C, 1, L)), [1, int(k)], [1, int(s)], [0, int(p)],
+            [1, int(lo)], bool(count_include_pad), 0,
+        )
+        if res is not None:
+            return res.reshape((N, C, int(lo)))
     idx = ["i0", "i1", f"i2*{s}+i3-{p}"]
     summed = x.reindex([N, C, lo, k], idx, overflow_value=0.0).reduce("add", [3])
     if count_include_pad:
-        return summed / k
+        counts = _window_counts(L, k, s, p, lo, True)
+        if all(c == k for c in counts):
+            return summed / k
+        with device_scope_like(x, prefer_reference=True):
+            divisor = jt.array(counts).reshape([1, 1, lo]).cast(summed.dtype)
+        return summed / divisor
     # denominator = count of real (non-pad) elements per window
     ones = jt.ones([N, C, L]).reindex([N, C, lo, k], idx, overflow_value=0.0)
     return summed / ones.reduce("add", [3]).maximum(1.0)

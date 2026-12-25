@@ -113,6 +113,53 @@ class TestConvTranspose(unittest.TestCase):
         b = jt.nn.Conv1d(10,20,5, padding=2)(a)
         assert b.shape == [3,20,15]
         assert sorted(list(conv1d.state_dict().keys())) == ['bias', 'weight'], conv1d.state_dict().keys()
-        
+
+
+class TestConvTranspose3dGroups(unittest.TestCase):
+    """Regression for #592: ConvTranspose3d and conv_transpose3d support groups > 1."""
+
+    @jt.flag_scope(use_cuda=0)
+    def test_conv_transpose3d_grouped_forward_and_backward(self):
+        rng = np.random.default_rng(42)
+        x_np = rng.standard_normal((2, 4, 3, 4, 4)).astype(np.float32)
+        w_np = rng.standard_normal((4, 3, 2, 3, 2)).astype(np.float32)
+        b_np = rng.standard_normal((6,)).astype(np.float32)
+
+        mod = jt.nn.ConvTranspose3d(
+            in_channels=4, out_channels=6, kernel_size=(2, 3, 2),
+            stride=(1, 2, 1), padding=(0, 1, 0), groups=2, bias=True,
+        )
+        self.assertEqual(tuple(mod.weight.shape), (4, 3, 2, 3, 2))
+        mod.weight.assign(jt.array(w_np))
+        mod.bias.assign(jt.array(b_np))
+
+        x = jt.array(x_np).start_grad()
+        y = mod(x)
+        self.assertEqual(tuple(y.shape), (2, 6, 4, 7, 5))
+        gx, gw, gb = jt.grad(y.sum(), [x, mod.weight, mod.bias])
+
+        # Reference: split along channel groups and run groups=1 per group.
+        x_ref = jt.array(x_np).start_grad()
+        w_ref = jt.array(w_np).start_grad()
+        b_ref = jt.array(b_np).start_grad()
+        parts = []
+        for g in range(2):
+            parts.append(
+                jt.nn.conv_transpose3d(
+                    x_ref[:, g * 2:(g + 1) * 2],
+                    w_ref[g * 2:(g + 1) * 2],
+                    b_ref[g * 3:(g + 1) * 3],
+                    stride=(1, 2, 1), padding=(0, 1, 0), groups=1,
+                )
+            )
+        y_ref = jt.concat(parts, dim=1)
+        gx_ref, gw_ref, gb_ref = jt.grad(y_ref.sum(), [x_ref, w_ref, b_ref])
+
+        np.testing.assert_allclose(y.numpy(), y_ref.numpy(), rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(gx.numpy(), gx_ref.numpy(), rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(gw.numpy(), gw_ref.numpy(), rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(gb.numpy(), gb_ref.numpy(), rtol=1e-5, atol=1e-5)
+
+
 if __name__ == "__main__":
     unittest.main()

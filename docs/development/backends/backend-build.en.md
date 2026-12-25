@@ -50,7 +50,7 @@ The Python build protocol **does not replace** the versioned `BackendOps` table 
 `src/runtime/backend.h`. That table owns device, memory, stream and event callbacks and execution
 capabilities; the native registry validates the ABI and the required callbacks and copies the
 table, code and allocator pools must outlive its Runtime, and stream/event handles belong to the
-device they declare. The current version is **ABI 3**: the version and struct size are checked
+device they declare. The current version is **ABI 5**: the version and struct size are checked
 before copying a descriptor or reading its policy tail, and extensions built against an older
 version must rebuild. ACL's requirements for pinned host memory, compiler concurrency and
 reduction are written in this descriptor (see [ACL kernel registration](../runtime/operator-dispatch.en.md#acl-kernel-registration)) and are selected

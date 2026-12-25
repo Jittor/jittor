@@ -407,8 +407,9 @@ import jittor.transform as transform
 
 train_loader = MNIST(train=True, transform=transform.Compose([
     transform.Resize(32),
+    transform.Gray(),
     transform.ImageNormalize(mean=[0.5], std=[0.5]),   # -> [-1, 1]
-])).set_attrs(batch_size=64, shuffle=True)
+])).set_attrs(batch_size=8, shuffle=True)
 
 
 class BigGenerator(nn.Module):
@@ -435,8 +436,10 @@ class BigGenerator(nn.Module):
 
 
 big_generator = BigGenerator()
-big_discriminator = Discriminator()
-print("生成器输出:", big_generator(jt.randn((2, 100))).shape)
+images, labels = next(iter(train_loader))
+generated = big_generator(jt.randn((2, 100)))
+assert list(images.shape[1:]) == list(generated.shape[1:]) == [1, 32, 32]
+print(images.shape, generated.shape)
 ```
 
 判别器也要同步加深一层（32 → 16 → 8 → 4 → 1）。真实训练通常要几万步，这里只是把形状

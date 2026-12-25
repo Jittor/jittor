@@ -14,7 +14,7 @@ from typing import Union
 from collections.abc import Sequence, Iterable
 
 
-from ._code import acl_emit, acl_program
+from ._code import acl_emit, acl_program, canonical_dtype_name
 from .._soc import kernel_available
 
 #: `jittor.nn.functional.pooling.average` imports jittor.nn, so this cannot be
@@ -36,6 +36,119 @@ def _output_size_fn():
 #: key from a freshly built attribute mapping on every call; a pooling geometry
 #: is fixed by the module that owns it, so a keyed lookup answers instead.
 _POOL_PROGRAMS = {}
+_POOL_GRAD_PROGRAMS = {}
+_ORIG_ACL_EMIT = acl_emit
+_ORIG_FUNCTION = getattr(jt, "Function", None)
+_MAPPED_MAX_POOL2D = getattr(getattr(getattr(jt, "core", None), "ops", None), "mapped_max_pool2d", None)
+_MAPPED_MAX_POOL2D_DTYPES = ("float32", "float16", "bfloat16")
+
+_MAXPOOL_GRAD_PREFIX = """
+// aclop
+MaxpoolBackwardOpRunner op;
+op.add(dout, true);
+op.add(in0, true);
+op.add(pout1, true);
+op.add(out0, false);
+"""
+
+_AVGPOOL_GRAD_PREFIX = """
+// aclop
+AvgpoolBackwardOpRunner op;
+op.add(dout, true);
+op.add(in0, true);
+op.add(out0, false);
+"""
+
+
+def _pool_grad_program(name, kernel, stride, padding, dilation, ceil_mode,
+                       count_include_pad):
+    key = (name, kernel, stride, padding, dilation, ceil_mode, count_include_pad)
+    program = _POOL_GRAD_PROGRAMS.get(key)
+    if program is None:
+        attributes = {
+            "kernel_size": [kernel[0], kernel[1]],
+            "poolStrides": [stride[0], stride[1]],
+            "poolPads": [padding[0], padding[1]],
+            "poolDilations": [dilation[0], dilation[1]],
+            "poolCeil": ceil_mode,
+            "countIncludePad": count_include_pad,
+        }
+        if name == "Maxpool":
+            backward = code_program([
+                _MAXPOOL_GRAD_PREFIX,
+                attribute_program("MaxpoolBackward", attributes),
+                "\nop.run();\n",
+            ])
+            program = acl_program(
+                "Maxpool", 1, 2, attributes=attributes, cuda_grad_src=[backward],
+            )
+        else:
+            backward = code_program([
+                _AVGPOOL_GRAD_PREFIX,
+                attribute_program("AvgpoolBackward", attributes),
+                "\nop.run();\n",
+            ])
+            program = acl_program(
+                "Avgpool", 1, 1, attributes=attributes, cuda_grad_src=[backward],
+            )
+        _POOL_GRAD_PROGRAMS[key] = program
+    return program
+
+
+def _try_mapped_max_pool2d(pool, input):
+    if (
+        _MAPPED_MAX_POOL2D is None
+        or acl_emit is not _ORIG_ACL_EMIT
+        or getattr(jt, "Function", None) is not _ORIG_FUNCTION
+        or pool.op != "maximum"
+        or not kernel_available("Maxpool")
+    ):
+        return None
+    if len(input.shape) != 4:
+        return None
+    if canonical_dtype_name(input.dtype) not in _MAPPED_MAX_POOL2D_DTYPES:
+        return None
+    if (
+        pool.padding[0] * 2 > pool.kernel_size[0]
+        or pool.padding[1] * 2 > pool.kernel_size[1]
+    ):
+        return None
+    res = _MAPPED_MAX_POOL2D(
+        input,
+        list(pool.kernel_size),
+        list(pool.stride),
+        list(pool.padding),
+        list(pool.dilation),
+        bool(pool.ceil_mode),
+        bool(pool.return_indices),
+    )
+    if pool.return_indices:
+        return res[0], res[1]
+    return res[0]
+
+
+def _pool_fast_call(pool, input):
+    if acl_emit is not _ORIG_ACL_EMIT or getattr(jt, "Function", None) is not _ORIG_FUNCTION:
+        return None
+    if pool.op == "maximum":
+        mapped = _try_mapped_max_pool2d(pool, input)
+        if mapped is not None:
+            return mapped
+    runner = "Maxpool" if pool.op == "maximum" else "Avgpool"
+    if not kernel_available(runner):
+        return None
+    output_size = _output_size_fn()
+    in_shape = input.shape
+    oh = output_size(in_shape[-2], pool.kernel_size[0], pool.stride[0],
+                     pool.padding[0], pool.ceil_mode)
+    ow = output_size(in_shape[-1], pool.kernel_size[1], pool.stride[1],
+                     pool.padding[1], pool.ceil_mode)
+    output_shape = (in_shape[0], in_shape[1], oh, ow)
+    prog = _pool_grad_program(runner, *pool._geometry())
+    if runner == "Maxpool":
+        return acl_emit(prog, [input], [input.dtype, "int32"],
+                        [output_shape, output_shape])[0]
+    return acl_emit(prog, [input], [input.dtype], [output_shape])[0]
 
 
 def _pool_program(name, input_count, output_count, kernel, stride, padding,
@@ -100,6 +213,26 @@ class PoolACL(jt.Function):
     def _geometry(self):
         return (self.kernel_size, self.stride, self.padding, self.dilation,
                 bool(self.ceil_mode), bool(self.count_include_pad))
+
+    def __call__(self, input):
+        if self.op == "maximum":
+            if self.return_indices:
+                mapped = _try_mapped_max_pool2d(self, input)
+                if mapped is not None:
+                    return mapped
+            else:
+                fast = globals().get("_pool_fast_call")
+                if fast is not None:
+                    out = fast(self, input)
+                    if out is not None:
+                        return out
+        elif self.op == "mean" and not self.return_indices:
+            fast = globals().get("_pool_fast_call")
+            if fast is not None:
+                out = fast(self, input)
+                if out is not None:
+                    return out
+        return super().__call__(input)
 
     def execute(self, input):
         output_size = _output_size_fn()
@@ -324,3 +457,85 @@ class AdaptiveAvgPool2dACL(jt.Function):
             acl_program("AdaptiveAvgPool2dBackward", 2, 1, attributes={}),
             [dout, x], output_dtypes=[x.dtype], output_shapes=[x.shape],
         )[0], None
+
+
+_POOL3D_PROGRAMS = {}
+
+
+def _pool3d_program(op_name, num_in, num_out, kernel_size, stride, padding,
+                    dilation, ceil_mode, count_include_pad):
+    key = (op_name, num_in, num_out, tuple(kernel_size), tuple(stride),
+           tuple(padding), tuple(dilation), bool(ceil_mode), bool(count_include_pad))
+    prog = _POOL3D_PROGRAMS.get(key)
+    if prog is None:
+        prog = acl_program(
+            op_name, num_in, num_out,
+            attributes={
+                "kernel_size": list(kernel_size),
+                "poolStrides": list(stride),
+                "poolPads": list(padding),
+                "poolDilations": list(dilation),
+                "poolCeil": bool(ceil_mode),
+                "countIncludePad": bool(count_include_pad),
+            },
+        )
+        _POOL3D_PROGRAMS[key] = prog
+    return prog
+
+
+def _pool3d_out_shape(in_shape, kernel, stride, padding, dilation, ceil_mode):
+    n, c = int(in_shape[0]), int(in_shape[1])
+    out = [n, c]
+    for sz, k, s, p, d in zip(in_shape[2:], kernel, stride, padding, dilation):
+        eff_k = d * (k - 1) + 1
+        if ceil_mode:
+            o = (int(sz) + 2 * p - eff_k + s - 1) // s + 1
+            if (o - 1) * s >= int(sz) + p:
+                o -= 1
+        else:
+            o = (int(sz) + 2 * p - eff_k) // s + 1
+        out.append(int(o))
+    return tuple(out)
+
+
+class Avgpool3dACL(jt.Function):
+    def execute(self, x, kernel_size, stride, padding, ceil_mode, count_include_pad):
+        self._x = x
+        self._cfg = (tuple(kernel_size), tuple(stride), tuple(padding),
+                     (1, 1, 1), bool(ceil_mode), bool(count_include_pad))
+        out_shape = _pool3d_out_shape(x.shape, *self._cfg[:5])
+        prog = _pool3d_program("Avgpool3d", 1, 1, *self._cfg)
+        return acl_emit(prog, [x.contiguous()], [x.dtype], [out_shape])[0]
+
+    def grad(self, grad_out):
+        x = self._x
+        prog = _pool3d_program("Avgpool3dBackward", 2, 1, *self._cfg)
+        return acl_emit(prog, [grad_out.contiguous(), x.contiguous()], [x.dtype], [x.shape])[0]
+
+
+class Maxpool3dACL(jt.Function):
+    def execute(self, x, kernel_size, stride, padding, dilation, ceil_mode, return_indices=False):
+        self._x = x
+        self._cfg = (tuple(kernel_size), tuple(stride), tuple(padding),
+                     tuple(dilation), bool(ceil_mode), False)
+        self._return_indices = bool(return_indices)
+        out_shape = _pool3d_out_shape(x.shape, *self._cfg[:5])
+        prog = _pool3d_program("Maxpool3d", 1, 2, *self._cfg)
+        out_val, out_idx = acl_emit(
+            prog, [x.contiguous()], [x.dtype, "int32"], [out_shape, out_shape]
+        )
+        self._indices = out_idx
+        if return_indices:
+            return out_val, out_idx.cast("int64")
+        return out_val
+
+    def grad(self, *grad_outs):
+        grad_out = grad_outs[0]
+        x = self._x
+        prog = _pool3d_program("Maxpool3dBackward", 3, 1, *self._cfg)
+        return acl_emit(
+            prog,
+            [grad_out.contiguous(), x.contiguous(), self._indices],
+            [x.dtype],
+            [x.shape],
+        )[0]

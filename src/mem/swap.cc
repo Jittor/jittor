@@ -52,9 +52,49 @@ DEFINE_FLAG(int64, device_mem_limit, -1, "device_mem_limit");
 
 struct Swap {
     map<pair<int64,int64>, Var*> lived;
+    unordered_map<int64, int64> key_by_id;
+
+    void insert(Var* x) {
+        int64 bytes = x->storage_capacity_bytes > 0
+            ? x->storage_capacity_bytes : x->storage_span_bytes();
+        auto it = key_by_id.find(x->id);
+        if (it != key_by_id.end()) {
+            if (it->second == bytes) {
+                lived[{bytes, x->id}] = x;
+                return;
+            }
+            lived.erase({it->second, x->id});
+            it->second = bytes;
+        } else {
+            key_by_id.emplace(x->id, bytes);
+        }
+        lived[{bytes, x->id}] = x;
+    }
+
+    bool erase(Var* x) {
+        auto it = key_by_id.find(x->id);
+        if (it == key_by_id.end()) return false;
+        lived.erase({it->second, x->id});
+        key_by_id.erase(it);
+        return true;
+    }
 };
 
 unordered_map<Allocator*, Swap> swaps;
+
+static inline bool is_swappable_var_locked(const Var* x) noexcept {
+    if (!x || !x->mem_ptr || !x->allocator || x->borrowed_storage) return false;
+    if (x->share_next != nullptr) return false;
+    if (x->storage != nullptr && x->storage->ref_count() > 1) return false;
+    if (x->storage_offset_bytes != 0) return false;
+    if (x->storage_span_bytes() <= 0) return false;
+    return true;
+}
+
+static inline bool is_swappable_var(const Var* x) noexcept {
+    std::lock_guard<std::mutex> guard(share_ring_mutex());
+    return is_swappable_var_locked(x);
+}
 
 // Swap-out is allocator bookkeeping: the flags, alias links and sizes come
 // from the Var/Allocator, and the swap file path is built here. A failure is
@@ -63,11 +103,9 @@ unordered_map<Allocator*, Swap> swaps;
 void swap_to_disk(Var* x, Swap& swap) {
     swap_total += x->storage_span_bytes();
     ASSERT(!x->flag(VarFlags::_is_swapped));
-    // "search share_with" on swap.h's TODO list: a var that is a sub-range of
-    // another var's block cannot be swapped out on its own -- the block stays
-    // occupied and the other alias would read a hole. Refuse loudly rather
-    // than corrupt it silently.
-    ASSERT(!x->share_next) << "cannot swap out an aliased var" << x;
+    // A var that shares a backing block with another var or an external pin
+    // (.data / DLPack / async copy) cannot be swapped out on its own.
+    ASSERT(is_swappable_var(x)) << "cannot swap out an aliased or externally pinned var" << x;
     string path = swap_file_path(x);
     #ifdef HAS_ACCELERATOR
     if (x->allocator->is_cuda()) {
@@ -100,13 +138,14 @@ void swap_to_disk(Var* x, Swap& swap) {
         CHECK(res==1) << "failed to write swap file" << path << res << x->storage_span_bytes() << x;
         fclose(fd); 
     }
-    auto iter = swap.lived.find({x->storage_span_bytes(), x->id});
-    ASSERT(iter != swap.lived.end());
-    swap.lived.erase(iter);
-    x->allocator->free(x->mem_ptr, x->storage_span_bytes(), x->allocation);
-    x->mem_ptr = nullptr;
-    x->allocator = nullptr;
-    x->allocation = 0;
+    ASSERT(swap.erase(x));
+    DetachedVarStorage detached;
+    {
+        std::lock_guard<std::mutex> guard(share_ring_mutex());
+        ASSERT(is_swappable_var_locked(x))
+            << "cannot swap out an aliased or externally pinned var" << x;
+        detached = detach_var_storage_locked(x);
+    }
     x->set_flag(VarFlags::_is_swapped);
 }
 
@@ -119,7 +158,7 @@ bool alloc_with_swap(Var* x, Allocator* allocator, bool force) {
     if (x->mem_ptr || x->is_sharing()) {
         // shared memory, no need alloc
         if (x->alloc(allocator)) {
-            swap.lived[{x->storage_span_bytes(), x->id}] = x;
+            swap.insert(x);
             return true;
         }
     }
@@ -134,7 +173,7 @@ bool alloc_with_swap(Var* x, Allocator* allocator, bool force) {
         while (iter != swap.lived.end()) {
             auto* var = iter->second;
             iter++;
-            if (var->tflag == swap_timestamp)
+            if (var->tflag == swap_timestamp || !is_swappable_var(var))
                 continue;
             ASSERT(var->mem_ptr) << var->exist() << (void*)var << iter->first << (display_memory_info(), 1);
             if (!is_cpu) {
@@ -152,7 +191,7 @@ bool alloc_with_swap(Var* x, Allocator* allocator, bool force) {
             while (iter != swap.lived.end()) {
                 auto var = iter->second;
                 iter = iter==swap.lived.begin() ? swap.lived.end() : std::prev(iter);
-                if (var->tflag == swap_timestamp)
+                if (var->tflag == swap_timestamp || !is_swappable_var(var))
                     continue;
                 ASSERT(var->mem_ptr) << x << var;
                 if (!is_cpu) {
@@ -171,7 +210,7 @@ bool alloc_with_swap(Var* x, Allocator* allocator, bool force) {
         }
     }
     if (x->alloc(allocator)) {
-        swap.lived[{x->storage_span_bytes(), x->id}] = x;
+        swap.insert(x);
         return true;
     }
     return false;
@@ -182,38 +221,92 @@ void free_with_swap(Var* x) {
         string path = swap_file_path(x);
         if (remove(path.c_str()) != 0)
             LOGe << "failed to remove swap file" << path << x->shape << x->dtype();
+        if (x->share_next || x->storage) {
+            DetachedVarStorage detached;
+            std::lock_guard<std::mutex> guard(share_ring_mutex());
+            detached = detach_var_storage_locked(x);
+        }
     } else {
-        if (!x->mem_ptr) return;
-        auto& swap = swaps[x->allocator];
-        auto iter = swap.lived.find({x->storage_span_bytes(), x->id});
-        if (iter != swap.lived.end())
-            swap.lived.erase(iter);
-        x->allocator->free(x->mem_ptr, x->storage_span_bytes(), x->allocation);
-        x->mem_ptr = nullptr;
-        x->allocator = nullptr;
-        x->allocation = 0;
+        if (x->allocator) {
+            swaps[x->allocator].erase(x);
+        }
+        DetachedVarStorage detached;
+        {
+            std::lock_guard<std::mutex> guard(share_ring_mutex());
+            detached = detach_var_storage_locked(x);
+        }
     }
 }
 
 bool move_with_swap(Var* x, Allocator* allocator, bool force) {
     if (allocator == x->allocator) return true;
-    // same reason as swap_to_disk: moving one member of a share group breaks
-    // the alias for the rest (see migrate_group in mem/allocator.cc)
-    ASSERT(!x->share_next) << "cannot move an aliased var with swap" << x;
-    swap_total += x->storage_span_bytes();
-    Allocation allocation(x->mem_ptr, x->allocation, x->storage_span_bytes(), x->allocator);
-    x->mem_ptr = nullptr;
-    x->allocator = nullptr;
-    x->allocation = 0;
+    const bool was_swapped = x->flag(VarFlags::_is_swapped);
+    const int64 span_bytes = x->storage_span_bytes();
+    DetachedVarStorage old_storage;
+    void* old_ptr = nullptr;
+    Allocator* old_allocator = nullptr;
+    if (!was_swapped) {
+        std::lock_guard<std::mutex> guard(share_ring_mutex());
+        if (!is_swappable_var_locked(x)) {
+            if (!force) return false;
+            ASSERT(false) << "cannot move an aliased or externally pinned var with swap" << x;
+        }
+        old_ptr = x->mem_ptr;
+        old_allocator = x->allocator;
+        old_storage = detach_var_storage_locked(x);
+    }
+    bool committed = false;
+    // Declared AFTER `old_storage` so rollback executes before `old_storage`
+    // can be released on both `return false` and exception paths.
+    struct MoveRollback {
+        Var* x;
+        bool was_swapped;
+        DetachedVarStorage& old_storage;
+        bool& committed;
+        ~MoveRollback() noexcept {
+            if (committed) return;
+            DetachedVarStorage failed_target;
+            if (x->allocator) {
+                swaps[x->allocator].erase(x);
+            }
+            {
+                std::lock_guard<std::mutex> guard(share_ring_mutex());
+                if (x->mem_ptr || x->storage || x->allocator)
+                    failed_target = detach_var_storage_locked(x);
+                if (!was_swapped && !old_storage.empty()) {
+                    if (old_storage.storage) {
+                        VarStorage* s = old_storage.storage.release_raw();
+                        atomic_store_release_ptr(&x->storage, s);
+                        x->mem_ptr = s->base_ptr;
+                        x->allocator = s->allocator;
+                        x->allocation = s->allocation;
+                        x->storage_offset_bytes = 0;
+                        x->storage_capacity_bytes = s->capacity_bytes;
+                    } else if (old_storage.allocator) {
+                        x->mem_ptr = old_storage.base_ptr;
+                        x->allocator = old_storage.allocator;
+                        x->allocation = old_storage.allocation;
+                        x->storage_offset_bytes = 0;
+                        x->storage_capacity_bytes = static_cast<int64>(old_storage.alloc_span_bytes);
+                        old_storage.allocator = nullptr;
+                        old_storage.base_ptr = nullptr;
+                        old_storage.allocation = 0;
+                        old_storage.alloc_span_bytes = 0;
+                    }
+                }
+            }
+            // `failed_target` releases here, outside `share_ring_mutex()`.
+        }
+    } rollback{x, was_swapped, old_storage, committed};
+
+    swap_total += span_bytes;
     if (!alloc_with_swap(x, allocator, force)) {
-        x->mem_ptr = allocation.ptr;
-        x->allocator = allocation.allocator;
-        x->allocation = allocation.allocation;
-        allocation.ptr = nullptr;
-        allocation.allocation = 0;
         return false;
     }
-    if (x->flag(VarFlags::_is_swapped)) {
+    if (was_swapped) {
+        struct FileCloser {
+            void operator()(FILE* f) const noexcept { if (f) fclose(f); }
+        };
         string path = swap_file_path(x);
         #ifdef HAS_ACCELERATOR
         if (x->allocator->is_cuda()) {
@@ -221,47 +314,43 @@ bool move_with_swap(Var* x, Allocator* allocator, bool force) {
             std::unique_ptr<char[]> buf(new char[buf_size]);
             char* buffer = buf.get();
             auto* memptr = (char*)x->mem_ptr;
-            auto* fd = fopen(path.c_str(), "rb");
+            std::unique_ptr<FILE, FileCloser> fd(fopen(path.c_str(), "rb"));
             CHECK(fd) << "swap file open failed:" << path << x;
             for (int64 i=0; i<x->storage_span_bytes(); i+=SWAP_BUF_SIZE) {
                 int64 cp_size = std::min(x->storage_span_bytes()-i, SWAP_BUF_SIZE);
-                auto res = fread(buffer, cp_size, 1, fd);
+                auto res = fread(buffer, cp_size, 1, fd.get());
                 if (res != 1) {
-                    fclose(fd);
                     LOGf << "swap file read failed" << path << x;
                 }
                 backend_copy(memptr+i, allocation_device(x->allocator), buffer, {}, cp_size);
             }
-            fclose(fd); 
+            fd.reset();
         } else
         #endif
         {
-            auto* fd = fopen(path.c_str(), "rb");
+            std::unique_ptr<FILE, FileCloser> fd(fopen(path.c_str(), "rb"));
             CHECK(fd) << "swap file open failed:" << path << x;
-            auto res = fread(x->mem_ptr, x->storage_span_bytes(), 1, fd);
+            auto res = fread(x->mem_ptr, x->storage_span_bytes(), 1, fd.get());
             CHECK(res==1);
-            fclose(fd); 
+            fd.reset();
         }
-            
+
         if (remove(path.c_str()) != 0)
             LOGe << "failed to remove swap file" << path << x->shape << x->dtype();
         x->set_flag(VarFlags::_is_swapped, 0);
     } else {
-        backend_copy(x->mem_ptr, allocation_device(x->allocator), allocation.ptr,
-                     allocation_device(allocation.allocator), x->storage_span_bytes());
+        backend_copy(x->mem_ptr, allocation_device(x->allocator), old_ptr,
+                     allocation_device(old_allocator), span_bytes);
     }
-    if (allocation.ptr) {
-        auto& swap = swaps[allocation.allocator];
-        auto iter = swap.lived.find({x->storage_span_bytes(), x->id});
-        if (iter != swap.lived.end())
-            swap.lived.erase(iter);
+    committed = true;
+    if (old_ptr && old_allocator) {
+        swaps[old_allocator].erase(x);
     }
     return true;
 }
 
 void registe_swap(Var* x) {
-    auto& swap = swaps[x->allocator];
-    swap.lived[{x->storage_span_bytes(), x->id}] = x;
+    swaps[x->allocator].insert(x);
 }
 
 }

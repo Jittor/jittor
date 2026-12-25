@@ -174,13 +174,142 @@ def constant_(tensor, val=0.0, *, value=None):
     return _assign(tensor, _jt2.ones(tensor.shape, tensor.dtype) * val)
 
 
+def _cody_erf_or_erfc(x, complementary=False):
+    import numpy as _np
+    # Vectorized Cody (1969) rational Chebyshev approximation in float64
+    # (max abs error <= 5e-16 across R), used when scipy is unavailable.
+    x = _np.asarray(x, dtype=_np.float64)
+    ax = _np.abs(x)
+    out = _np.zeros_like(ax) if complementary else _np.ones_like(ax)
+
+    m1 = ax <= 0.46875
+    if _np.any(m1):
+        z = ax[m1]
+        y = z * z
+        a = (3.16112374387056560e00, 1.13864154151050156e02,
+             3.77485237685302021e02, 3.20937758913846947e03,
+             1.85777706184603153e-01)
+        b = (2.36012909523441209e01, 2.44024637934444173e02,
+             1.28261652607737228e03, 2.84423683343917062e03)
+        xnum = a[4] * y
+        xden = y
+        for i in range(3):
+            xnum = (xnum + a[i]) * y
+            xden = (xden + b[i]) * y
+        val = z * (xnum + a[3]) / (xden + b[3])
+        out[m1] = (1.0 - val) if complementary else val
+
+    m2 = (~m1) & (ax <= 4.0)
+    if _np.any(m2):
+        z = ax[m2]
+        c = (5.64188496988670089e-01, 8.88314979438837594e00,
+             6.61191906371416295e01, 2.98635138197400131e02,
+             8.81952221241769090e02, 1.71204761263407058e03,
+             2.05107837782607147e03, 1.23033935479799725e03,
+             2.15311535474403846e-08)
+        d = (1.57449261107098347e01, 1.17693950891312499e02,
+             5.37181101862009858e02, 1.62138957456669019e03,
+             3.29079923573345963e03, 4.36261909014324716e03,
+             3.43936767414372164e03, 1.23033935480374942e03)
+        xnum = c[8] * z
+        xden = z
+        for i in range(7):
+            xnum = (xnum + c[i]) * z
+            xden = (xden + d[i]) * z
+        res = (xnum + c[7]) / (xden + d[7])
+        zsq = _np.trunc(z * 16.0) / 16.0
+        delta = (z - zsq) * (z + zsq)
+        erfc_val = _np.exp(-zsq * zsq) * _np.exp(-delta) * res
+        out[m2] = erfc_val if complementary else (1.0 - erfc_val)
+
+    m3 = (ax > 4.0) & (ax < 26.5)
+    if _np.any(m3):
+        z = ax[m3]
+        p = (3.05326634961232344e-01, 3.60344899949804439e-01,
+             1.25781726111229246e-01, 1.60837851487422766e-02,
+             6.58749161529837803e-04, 1.63153871373020978e-02)
+        q = (2.56852019228982242e00, 1.87295284992346047e00,
+             5.27905102951428412e-01, 6.05183413124413191e-02,
+             2.33520497626869185e-03)
+        y = 1.0 / (z * z)
+        xnum = p[5] * y
+        xden = y
+        for i in range(4):
+            xnum = (xnum + p[i]) * y
+            xden = (xden + q[i]) * y
+        res = y * (xnum + p[4]) / (xden + q[4])
+        res = (0.56418958354775628695 - res) / z
+        zsq = _np.trunc(z * 16.0) / 16.0
+        delta = (z - zsq) * (z + zsq)
+        erfc_val = _np.exp(-zsq * zsq) * _np.exp(-delta) * res
+        out[m3] = erfc_val if complementary else (1.0 - erfc_val)
+
+    if complementary:
+        return _np.where(x < 0.0, 2.0 - out, out)
+    return _np.copysign(out, x)
+
+
+def _erf_np(x):
+    return _cody_erf_or_erfc(x, complementary=False)
+
+
+def _erfc_np(x):
+    return _cody_erf_or_erfc(x, complementary=True)
+
+
+def _erfinv_np(x):
+    import math as _math
+    import numpy as _np
+    x = _np.asarray(x, dtype=_np.float64)
+    x_clamped = _np.clip(x, -1.0 + 1e-15, 1.0 - 1e-15)
+    try:
+        from scipy.special import erfinv as _scipy_erfinv
+    except ImportError:
+        _scipy_erfinv = None
+    if _scipy_erfinv is not None:
+        return _scipy_erfinv(x_clamped)
+    # Pure-NumPy vectorized Winitzki initial approximation + 3 guarded Halley
+    # refinements using cancellation-free erfc residuals for |x| > 0.5.
+    ax = _np.abs(x_clamped)
+    a = 0.147
+    one_minus_ax = 1.0 - ax
+    ln = _np.log(one_minus_ax * (1.0 + ax))
+    t = 2.0 / (_np.pi * a) + ln * 0.5
+    ay = _np.sqrt(_np.maximum(_np.sqrt(t * t - ln / a) - t, 0.0))
+    inv_sqrt_pi = 2.0 / _math.sqrt(_math.pi)
+    tail = ax > 0.5
+    for _ in range(3):
+        err = _np.where(tail, one_minus_ax - _erfc_np(ay), _erf_np(ay) - ax)
+        dy = inv_sqrt_pi * _np.exp(-ay * ay)
+        delta = err / _np.maximum(dy, 1e-300)
+        denom = 1.0 + ay * delta
+        step = _np.where(denom > 0.5, delta / _np.where(denom > 0.5, denom, 1.0), delta)
+        ay = _np.maximum(ay - step, 0.0)
+    return _np.copysign(ay, x_clamped)
+
+
 def trunc_normal_(tensor, mean=0.0, std=1.0, a=-2.0, b=2.0, generator=None):
     if _not_var(tensor): return tensor
+    if a > b:
+        raise ValueError("trunc_normal_: lower bound a must be <= upper bound b")
+    import math as _math
     import numpy as _np
-    # simple clamp of a normal sample (no scipy dependency)
-    x = _np.random.normal(mean, std, tensor.shape).astype("float32")
-    x = _np.clip(x, mean + a * std, mean + b * std)
-    return _assign(tensor, _jt2.array(x).cast(_jittor_dtype_name(tensor.dtype)))
+    # Exact inverse-CDF sampling on absolute interval [a, b], matching PyTorch.
+    sqrt2 = _math.sqrt(2.0)
+    low_u = _math.erf((float(a) - float(mean)) / (float(std) * sqrt2))
+    high_u = _math.erf((float(b) - float(mean)) / (float(std) * sqrt2))
+    if generator is not None and hasattr(generator, "_rng"):
+        u = generator._rng.uniform(low_u, high_u, size=tuple(int(d) for d in tensor.shape))
+    elif generator is not None and hasattr(generator, "initial_seed"):
+        rng = _np.random.RandomState(int(generator.initial_seed()) & 0xFFFFFFFF)
+        u = rng.uniform(low_u, high_u, size=tuple(int(d) for d in tensor.shape))
+    else:
+        u = _np.random.uniform(low_u, high_u, size=tuple(int(d) for d in tensor.shape))
+    z = _erfinv_np(u) * sqrt2
+    x = _np.clip(z * float(std) + float(mean), float(a), float(b))
+    with device_scope_like(tensor):
+        src = _jt2.array(x, dtype="float64").cast(_jittor_dtype_name(tensor.dtype))
+    return _assign(tensor, src)
 
 
 def _fan(t):
@@ -233,14 +362,25 @@ def _dirac(tensor, groups=1):
 
 def _orth(t, gain=1.0):
     import numpy as _np
+    from jittor._core.var import device_scope_like
+    if int(t.numel()) == 0:
+        return t
     sh = t.shape
-    flat = (sh[0], int(t.numel() // sh[0])) if len(sh) > 1 else (sh[0], 1)
-    a = _np.random.randn(*flat)
-    q, r = _np.linalg.qr(a)
-    q = q * _np.sign(_np.diag(r))
-    if flat[0] < flat[1]:
+    rows = int(sh[0])
+    cols = int(t.numel() // rows) if len(sh) > 1 else 1
+    dt = _jittor_dtype_name(t.dtype)
+    flattened = _np.random.randn(rows, cols)
+    if rows < cols:
+        flattened = flattened.T
+    q, r = _np.linalg.qr(flattened)
+    ph = _np.sign(_np.diag(r))
+    ph = _np.where(ph == 0, 1.0, ph)
+    q = q * ph
+    if rows < cols:
         q = q.T
-    t.assign(jt.array((gain * q).reshape(sh).astype("float32")))
+    with device_scope_like(t):
+        arr = jt.array((float(gain) * q).reshape(sh), dtype=dt)
+        t.assign(arr if _jittor_dtype_name(arr.dtype) == dt else arr.cast(dt))
     return t
 
 

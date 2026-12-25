@@ -20,14 +20,14 @@ class _StorageMarker:
     def __init__(self, dtype_str): self.dtype_str = dtype_str
 
 
-def _np_from_storage(raw, dtype_str, numel):
-    if _jittor_dtype_name(dtype_str) == "bfloat16":
-        u16 = _np_pt.frombuffer(raw, dtype=_np_pt.uint16, count=numel).astype(_np_pt.uint32)
-        return (u16 << 16).view(_np_pt.float32)   # widen bf16 -> f32 (ACL has no bf16 numpy)
-    npd = {"float64": _np_pt.float64, "float32": _np_pt.float32, "float16": _np_pt.float16,
-           "int64": _np_pt.int64, "int32": _np_pt.int32, "int16": _np_pt.int16,
-           "int8": _np_pt.int8, "uint8": _np_pt.uint8, "bool": _np_pt.bool_}[dtype_str]
-    return _np_pt.frombuffer(raw, dtype=npd, count=numel)
+def _np_from_storage(raw, dtype_str, numel, byteorder):
+    # Normalize the storage exactly once, before widening bf16 or creating views.
+    is_bf16 = _jittor_dtype_name(dtype_str) == "bfloat16"
+    dtype = _np_pt.dtype("uint16" if is_bf16 else dtype_str)
+    data = _np_pt.frombuffer(raw, dtype=dtype.newbyteorder(byteorder), count=numel)
+    if is_bf16:
+        return (data.astype(_np_pt.uint32) << 16).view(_np_pt.float32)
+    return data.astype(dtype, copy=False)
 
 
 def _contiguous_stride(size):
@@ -72,22 +72,6 @@ def _checked_layout(offset, size, stride, storage_size, key):
     return numel, stride
 
 
-def _restore_strided(arr, offset, size, stride, key):
-    """Read a tensor using the checkpoint's storage offset and strides."""
-    numel, stride = _checked_layout(offset, size, stride, arr.size, key)
-    if numel == 0:
-        return _np_pt.empty(size, dtype=arr.dtype)
-    if not size:
-        return arr[offset:offset + 1].reshape(())
-    if tuple(stride) == _contiguous_stride(size):
-        return _np_pt.ascontiguousarray(
-            arr[offset:offset + numel]).reshape(size)
-    view = _np_pt.lib.stride_tricks.as_strided(
-        arr[offset:], shape=size,
-        strides=tuple(int(s) * arr.itemsize for s in stride))
-    return _np_pt.ascontiguousarray(view)
-
-
 def _cpu_device(*args, **kwargs):
     return "cpu"
 
@@ -103,20 +87,23 @@ def _load_parameter(data, requires_grad):
     g = get_install_context(jt).target_namespace
     value = g.nn.Parameter(data, requires_grad=requires_grad)
     if data.is_meta:
-        value._jittor_torch_meta = True
         value._jittor_torch_meta_layout = (data.stride(), data.storage_offset())
     return value
 
 
 class _ArchiveUnpickler(_pickle.Unpickler):
-    def __init__(self, stream, archive, data_dir, weights_only, source_devices, map_location=None):
+    def __init__(self, stream, archive, data_dir, weights_only, source_devices,
+                 map_location=None, view_specs=None, byteorder="<"):
         super().__init__(stream)
         self.archive = archive
         self.data_dir = data_dir
+        self.byteorder = byteorder
         self.weights_only = bool(weights_only)
         self.source_devices = source_devices
         self.map_location = map_location
+        self.view_specs = view_specs
         self.storage_cache = {}
+        self.base_tensors = {}
 
     def persistent_load(self, pid):
         assert pid[0] == "storage", pid
@@ -147,9 +134,19 @@ class _ArchiveUnpickler(_pickle.Unpickler):
             _, stride = _checked_layout(offset, size, stride, numel, key)
             value = _meta_tensor(size, dtype_str, stride, offset, bool(requires_grad))
         else:
-            arr = _np_from_storage(raw, dtype_str, numel)
-            sub = _restore_strided(arr, offset, size, stride, key)
-            value = g.tensor(sub, dtype=dtype_str, device="cpu", requires_grad=bool(requires_grad))
+            _, stride = _checked_layout(offset, size, stride, numel, key)
+            base = self.base_tensors.get(key)
+            if base is None:
+                arr = _np_from_storage(raw, dtype_str, numel, self.byteorder)
+                base = g.tensor(arr, dtype=dtype_str, device="cpu", requires_grad=False).reshape((-1,))
+                self.base_tensors[key] = base
+                if self.source_devices is not None:
+                    self.source_devices[id(base)] = source_device
+            value = base.as_strided(size, stride, offset)
+            if requires_grad:
+                value.start_grad()
+            if self.view_specs is not None:
+                self.view_specs[id(value)] = (key, base, size, stride, offset, bool(requires_grad), False)
         if self.source_devices is not None:
             self.source_devices[id(value)] = source_device
         return value
@@ -158,6 +155,11 @@ class _ArchiveUnpickler(_pickle.Unpickler):
         parameter = _load_parameter(data, requires_grad)
         if self.source_devices is not None:
             self.source_devices[id(parameter)] = self.source_devices.get(id(data), "cpu")
+        if self.view_specs is not None and id(data) in self.view_specs:
+            spec = self.view_specs[id(data)]
+            self.view_specs[id(parameter)] = (
+                spec[0], spec[1], spec[2], spec[3], spec[4], bool(requires_grad), True
+            )
         if a:
             if not isinstance(a[0], dict):
                 raise _pickle.UnpicklingError("parameter state must be a dictionary")
@@ -183,10 +185,17 @@ class _ArchiveUnpickler(_pickle.Unpickler):
         return _resolve_global(module, name, self.weights_only)
 
 
-def _load_torch_pt(path_or_file, weights_only=True, source_devices=None, map_location=None):
+def _load_torch_pt(path_or_file, weights_only=True, source_devices=None,
+                   map_location=None, view_specs=None):
     with _zipfile.ZipFile(path_or_file, "r") as archive:
         pkl_name = next(name for name in archive.namelist() if name.endswith("data.pkl"))
-        data_dir = pkl_name[:-len("data.pkl")] + "data/"
+        prefix = pkl_name[:-len("data.pkl")]
+        # PyTorch defaults older archives without a byteorder record to little endian.
+        record = prefix + "byteorder"
+        mark = archive.read(record) if record in archive.namelist() else b"little"
+        if mark not in (b"little", b"big"):
+            raise ValueError("Unknown endianness type: " + mark.decode(errors="replace"))
         stream = _io.BytesIO(archive.read(pkl_name))
-        return _ArchiveUnpickler(stream, archive, data_dir, weights_only, source_devices,
-                                 map_location).load()
+        return _ArchiveUnpickler(stream, archive, prefix + "data/", weights_only,
+                                 source_devices, map_location, view_specs=view_specs,
+                                 byteorder="<" if mark == b"little" else ">").load()

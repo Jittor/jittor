@@ -254,12 +254,13 @@ def _refresh_amp_register():
         if _autocast_state.baseline_reg is not None:
             jt.flags.amp_reg = _autocast_state.baseline_reg
             _autocast_state.baseline_reg = None
-        _amp_context.set_torch_autocast_active(False)
+        _amp_context.set_torch_autocast_active(False, ())
         return
     if _autocast_state.baseline_reg is None:
         _autocast_state.baseline_reg = int(getattr(jt.flags, "amp_reg", 0))
     jt.flags.amp_reg = _amp_register_for(autocast_configured_dtype(base))
-    _amp_context.set_torch_autocast_active(True)
+    active_devs = tuple(k for k, v in _autocast_state.enabled.items() if v)
+    _amp_context.set_torch_autocast_active(True, active_devs)
 
 
 def set_autocast_enabled_state(device_type, enabled):
@@ -502,8 +503,7 @@ def _amp_cast(value, device_type, dtype):
     name = _autocast_dtype_name(dtype)
     if isinstance(value, jt.Var):
         current = _jittor_dtype_name(value.dtype)
-        eligible = (current.startswith("float")
-                    and current != "float64"
+        eligible = (current in ("float32", "float16", "bfloat16")
                     and _var_device_type(value) == device_type)
         return value.cast(name) if eligible and current != name else value
     if isinstance(value, (str, bytes, np.ndarray)):

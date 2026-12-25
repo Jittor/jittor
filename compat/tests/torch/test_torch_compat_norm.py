@@ -162,6 +162,45 @@ class TestBatchNorm(Base):
                     atol=1e-4, msg=f"F.batch_norm eval {dev}")
         both_devices(body)
 
+    @unittest.skipIf(not _test_capability.check_accelerator("cuda", backend=jt).enabled, "No CUDA found")
+    def test_bn2d_half_preserves_input_dtype_and_autocast_conv_uses_cudnn(self):
+        for dt in (torch.float16, torch.bfloat16):
+            bn = nn.BatchNorm2d(16).cuda()
+            x = torch.randn(2, 16, 8, 8, device="cuda", dtype=dt, requires_grad=True)
+            bn.train()
+            y_train = bn(x)
+            self.assertEqual(y_train.dtype, dt)
+            self.assertEqual(bn.running_mean.dtype, torch.float32)
+            self.assertEqual(bn.running_var.dtype, torch.float32)
+            y_train.sum().backward()
+            self.assertIsNotNone(x.grad)
+            self.assertEqual(x.grad.dtype, dt)
+            bn.eval()
+            with torch.no_grad():
+                y_eval = bn(x)
+            self.assertEqual(y_eval.dtype, dt)
+
+        # Multi-layer Conv2d + BatchNorm2d + ReLU under FP16 autocast must stay
+        # FP16 throughout and dispatch every Conv2d to cuDNN (not reindex).
+        net = nn.Sequential(
+            nn.Conv2d(16, 16, 3, padding=1, bias=False),
+            nn.BatchNorm2d(16),
+            nn.ReLU(),
+            nn.Conv2d(16, 16, 3, padding=1, bias=False),
+            nn.BatchNorm2d(16),
+            nn.ReLU(),
+        ).cuda().eval()
+        x32 = torch.randn(2, 16, 16, 16, device="cuda")
+        with jt.flag_scope(auto_graph_replay=0), torch.no_grad(), torch.autocast("cuda", dtype=torch.float16):
+            net(x32).sync()
+            with jt.profile(device=False, memory=False) as prof:
+                out = net(x32)
+                out.sync()
+        self.assertEqual(out.dtype, torch.float16)
+        ops = {row.name: row.calls for row in prof.op_stats()}
+        self.assertEqual(ops.get("cudnn_conv"), 2, ops)
+        self.assertFalse(any("reindex" in name for name in ops), ops)
+
 
 # --------------------------------------------------------------------------- LayerNorm
 

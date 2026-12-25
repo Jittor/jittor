@@ -1,10 +1,12 @@
 """Stateless core 2d pooling implementation."""
 
-import math
 import jittor as jt
 from jittor._core.dtypes import dtype_name
-from jittor._runtime.dispatch import dispatch_context, try_dispatch
+from jittor._runtime.dispatch import backend_op, dispatch_context, try_dispatch
+
+_BACKEND_MAX_POOL = backend_op("max_pool")
 from jittor.backends.cuda.kernels.pooling.pool2d import pool2d_cuda_options
+from ._checks import expect_rank
 from .average import avg_pool2d
 from . import _state
 from .._layout import channels_last_source, channels_last_view
@@ -160,9 +162,13 @@ def _pool2d_parameters(kernel_size, stride=None, padding=0, dilation=None, retur
     for item in p_stride:
         if item <= 0:
             raise RuntimeError(f"stride must be greater than zero, but got {item}")
-    for item in p_padding:
+    for item, k in zip(p_padding, p_kernel_size):
         if item < 0:
             raise RuntimeError(f"padding must be non-negative, but got {item}")
+        if item * 2 > k:
+            raise RuntimeError(
+                f"padding should be at most half of kernel size, but got padding={padding} and kernel_size={kernel_size}"
+            )
     return {
         "ceil_mode": p_ceil_mode,
         "count_include_pad": p_count_include_pad,
@@ -182,12 +188,21 @@ def _pool2d(x, *, ceil_mode, count_include_pad, kernel_size, op, padding, return
         return avg_pool2d(
             x, kernel_size, stride, padding,
             ceil_mode, count_include_pad)
-    # Spelled out rather than `_checks.expect_rank`: the ACL routing test runs
-    # this function's source alone, without the module's imports.
-    if len(x.shape) != 4:
-        raise jt.JittorShapeError(
-            "%s expected a 4-D input (N, C, H, W), but got a %d-D input of shape %s."
-            % ("max_pool2d" if op == "maximum" else "min_pool2d", len(x.shape), list(x.shape)))
+    expect_rank(x, 4, "max_pool2d" if op == "maximum" else "min_pool2d", unbatched=True)
+    if len(x.shape) == 3:
+        res = _pool2d(
+            x.unsqueeze(0),
+            ceil_mode=ceil_mode,
+            count_include_pad=count_include_pad,
+            kernel_size=kernel_size,
+            op=op,
+            padding=padding,
+            return_indices=return_indices,
+            stride=stride,
+        )
+        if return_indices and isinstance(res, tuple):
+            return res[0].squeeze(0), res[1].squeeze(0)
+        return res.squeeze(0)
     N,C,H,W = x.shape
     # torch only requires the *padded* input to be at least the kernel size
     # (so the output has size >= 1). The original guard ignored padding, which
@@ -205,6 +220,13 @@ def _pool2d(x, *, ceil_mode, count_include_pad, kernel_size, op, padding, return
     else:
         h = (H+padding[0]*2-kernel_size[0] + stride[0] - 1)//stride[0]+1
         w = (W+padding[1]*2-kernel_size[1] + stride[1] - 1)//stride[1]+1
+        # Match PyTorch pooling_output_shape_pad_lr: drop trailing windows
+        # starting completely inside the right/bottom padding so max pooling
+        # never emits uninitialized -FLT_MAX entries.
+        if (h - 1) * stride[0] >= H + padding[0]:
+            h -= 1
+        if (w - 1) * stride[1] >= W + padding[1]:
+            w -= 1
         use_code_op = op in ['maximum', 'minimum']
 
     fast = try_dispatch(
@@ -212,6 +234,22 @@ def _pool2d(x, *, ceil_mode, count_include_pad, kernel_size, op, padding, return
         None, return_indices, ceil_mode, count_include_pad, op)
     if fast is not None:
         return fast
+    from jittor._core.dtypes import dtype_name
+    dtype = dtype_name(x.dtype)
+    if dtype in ("float16", "bfloat16"):
+        from jittor._runtime.dispatch import dispatch_context
+        if dispatch_context(x).backend == "rocm":
+            # Max/min selects one of the original half values exactly in
+            # FP32. The FP32 pooling backward also avoids unsupported
+            # narrow atomics in HIP CodeOp kernels.
+            with jt.flag_scope(amp_reg=jt.amp_flags.disabled):
+                result = _pool2d(x.float32(), ceil_mode=ceil_mode,
+                    count_include_pad=count_include_pad, kernel_size=kernel_size,
+                    op=op, padding=padding, return_indices=return_indices, stride=stride)
+                if return_indices:
+                    values, indices = result
+                    return values.cast(dtype), indices
+                return result.cast(dtype)
     if use_code_op and _state.pool_use_code_op and not return_indices:
         source = channels_last_source(x)
         if source is not None:
@@ -224,6 +262,19 @@ def _pool2d(x, *, ceil_mode, count_include_pad, kernel_size, op, padding, return
                     return _max_pool2d_affine_relu_nhwc(inputs, kernel_size, stride, padding, h, w)
             return _max_pool2d_nhwc(source, op, kernel_size, stride, padding, h, w)
     if use_code_op and _state.pool_use_code_op:
+        if (
+            op == "maximum"
+            and h > 0 and w > 0
+            and (h - 1) * stride[0] < H + padding[0]
+            and (w - 1) * stride[1] < W + padding[1]
+        ):
+            res = _BACKEND_MAX_POOL(
+                x, list(kernel_size), list(stride), list(padding),
+                [int(h), int(w)], bool(return_indices), False,
+            )
+            if res is not None:
+                out_val, out_idx = res
+                return (out_val, out_idx) if return_indices else out_val
         forward_body = f'''
                 int k3 = i3*{stride[1]}-{padding[1]};
                 int k2 = i2*{stride[0]}-{padding[0]};

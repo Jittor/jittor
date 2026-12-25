@@ -24,6 +24,7 @@ import subprocess
 import sys
 import time
 
+from jittor_utils.backend_discovery import requested_backend
 from jittor_utils.env_config import child_env
 
 
@@ -43,7 +44,9 @@ def _parse_device_ids(value, option_name="device ids"):
 def _device_env_name(backend):
     if backend == "gloo":
         return None
-    return "CUDA_VISIBLE_DEVICES" if backend == "nccl" else "ASCEND_RT_VISIBLE_DEVICES"
+    if backend != "nccl":
+        return "ASCEND_RT_VISIBLE_DEVICES"
+    return "HIP_VISIBLE_DEVICES" if requested_backend() == "rocm" else "CUDA_VISIBLE_DEVICES"
 
 
 def _visible_device_ids(backend, explicit_ids):
@@ -56,6 +59,9 @@ def _visible_device_ids(backend, explicit_ids):
         return devices
 
     visible = os.environ.get(env_name)
+    if visible is None and env_name == "HIP_VISIBLE_DEVICES":
+        # HIP also accepts the CUDA spelling. A per-rank HIP mask takes precedence.
+        visible = os.environ.get("CUDA_VISIBLE_DEVICES")
     if visible is not None and visible.strip():
         return _parse_device_ids(visible, env_name)
 
@@ -75,11 +81,11 @@ def _detect_backend():
     requested = os.environ.get("JT_BACKEND", "").strip().lower()
     if requested in ("npu", "acl"):
         return "hccl"
-    if requested == "cuda":
+    if requested in ("cuda", "rocm", "hip"):
         return "nccl"
     if requested == "cpu":
         return "gloo"
-    if requested in ("rocm", "hip", "corex"):
+    if requested == "corex":
         raise ValueError(
             "backend {!r} is not supported by jtrun; choose nccl, hccl, or gloo".format(
                 requested)
@@ -278,7 +284,7 @@ def _rank_environment(args, rank, backend, devices, rootinfo, master_addr, maste
     elif backend == "nccl":
         device = _visible_devices_for_rank(rank, devices)
         if device is not None and not getattr(args, "keep_visible_devices", False):
-            env["CUDA_VISIBLE_DEVICES"] = device
+            env[_device_env_name(backend)] = device
             # Each NCCL child sees exactly one logical device after masking.
             backend_local_rank = 0
     elif devices:
@@ -362,7 +368,7 @@ def main(argv=None):
     if os.path.exists(rootinfo):
         os.remove(rootinfo)
 
-    if backend == "nccl":
+    if backend == "nccl" and _device_env_name(backend) == "CUDA_VISIBLE_DEVICES":
         # Decide NCCL peer-to-peer once in the launcher so every rank inherits
         # one transport: enable it where the GPUs support peer access and
         # disable it only where they do not, instead of a blanket

@@ -16,17 +16,32 @@ from jittor._runtime.dispatch import dispatch_context
 import jittor as jt
 import numpy as np
 import warnings
-from copy import deepcopy
+
+
+_NATIVE_DISPATCH_CONTEXT = dispatch_context
+_EFFECTIVE_DEVICE_FAST = getattr(jt.core, "_effective_device_fast", None)
+_OPTIM_PARAMS_PLAIN = getattr(jt.core, "_optim_params_plain", None)
+_OPTIM_STATE_BUFFERS_ALIGNED = getattr(jt.core, "_optim_state_buffers_aligned", None)
+_OPTIM_BATCH_UPDATE_VARS = getattr(jt.core, "_optim_batch_update_vars", None)
+_OPTIM_BATCH_STORE_GRADS = getattr(jt.core, "_optim_batch_store_grads", None)
+_OPTIM_BATCH_ZERO_GRAD = getattr(jt.core, "_optim_batch_zero_grad", None)
 
 
 def _grad_matches_param(p, g):
-    return isinstance(g, jt.Var) and g.shape == p.shape
+    if not isinstance(g, jt.Var) or g.shape != p.shape:
+        return False
+    pb = p.placement_backend
+    if pb >= 0 and g.placement_backend == pb and g.device_id == p.device_id:
+        return True
+    if _EFFECTIVE_DEVICE_FAST is not None and dispatch_context is _NATIVE_DISPATCH_CONTEXT:
+        return _EFFECTIVE_DEVICE_FAST(g) == _EFFECTIVE_DEVICE_FAST(p)
+    return _effective_device(g) == _effective_device(p)
 
 def _param_requires_grad(p):
     return bool(p.requires_grad)
 
 #: Group-dict keys that are not per-parameter state buffers.
-_NON_STATE_KEYS = frozenset(("params", "grads", "_adagrad_steps"))
+_NON_STATE_KEYS = frozenset(("params", "param_steps", "_adagrad_steps"))
 _EMPTY_FROZENSET = frozenset()
 
 # Lazily cached submodules to avoid per-step import overhead while preserving
@@ -102,29 +117,41 @@ def _realign_state_buffers(param_groups):
         for key, buffers in group.items():
             if key in _NON_STATE_KEYS or type(buffers) is not list or len(buffers) != n_params:
                 continue
+            if key == "grads" and all(g is None for g in buffers):
+                continue
             if state_lists is None:
                 state_lists = [buffers]
             else:
                 state_lists.append(buffers)
         if not state_lists:
             continue
+        if (
+            _OPTIM_STATE_BUFFERS_ALIGNED is not None
+            and _OPTIM_STATE_BUFFERS_ALIGNED(params, state_lists, var_type)
+        ):
+            continue
         for i, param in enumerate(params):
             if not isinstance(param, var_type):
                 continue
-            # The same raw placement is the same device, whatever the
-            # ambient flag says -- and it is what every step of an
-            # unmoved model sees, so the resolution below (a dispatch
-            # lookup for an unplaced Var) is kept for the pairs that differ.
+            # Frozen leaves have no update to run. Leave dormant state where
+            # it was until the leaf is unfrozen or receives an explicit grad.
+            if not _param_requires_grad(param) and getattr(param, "_torch_grad", None) is None:
+                grads = group.get("grads")
+                if not grads or i >= len(grads) or grads[i] is None:
+                    continue
             p_backend = param.placement_backend
             p_device = param.device_id
+            target = None
             for buffers in state_lists:
                 buffer = buffers[i]
                 if not isinstance(buffer, var_type):
                     continue
                 if buffer.placement_backend == p_backend and buffer.device_id == p_device:
                     continue
-                target = _effective_device(param)
-                if _effective_device(buffer) == target:
+                if target is None:
+                    target = _effective_device(param)
+                if (_effective_device(buffer) == target
+                        and not (p_backend >= 0 and buffer.placement_backend != p_backend)):
                     continue
                 # `update` keeps the buffer's object identity, which a caller
                 # reading `optimizer.state[p][...]` and the algorithms' own
@@ -134,27 +161,21 @@ def _realign_state_buffers(param_groups):
 
 
 def _effective_device(var):
-    """Where ``var`` actually is: ``-1`` for the host, else the device index.
+    """Where ``var`` logically belongs: ``-1`` for the host, else the device index.
 
-    The raw fields cannot be compared directly. An explicitly placed Var says
-    so in ``placement_backend`` (0 is the host, and its ``device_id`` is -1);
-    an unplaced one follows the ambient ``use_cuda`` flag and its ``device_id``
-    only means something while that flag is on. Comparing the raw pair instead
-    read a host-resident `jt.array` (unplaced, ``device_id`` 0, under
-    ``use_cuda=0``) as being on a different device from its own zero buffer
-    (explicitly host-placed, ``device_id`` -1) and "moved" the buffer to
-    cuda:0 -- inside a CPU-only scope.
+    Explicit placement (``placement_backend >= 0``) is authoritative. Unplaced
+    Vars follow the dispatch table rather than temporary host staging
+    (``migrate_to_cpu()``), matching graph construction and execution.
     """
+    if _EFFECTIVE_DEVICE_FAST is not None and dispatch_context is _NATIVE_DISPATCH_CONTEXT:
+        return _EFFECTIVE_DEVICE_FAST(var)
     backend = var.placement_backend
     if backend == 0:
         return -1
     if backend > 0:
         return int(var.device_id)
-    # Unplaced: ask the dispatch table where this Var's ops would run, not the
-    # `use_cuda` flag. The two answer the same question, but a backend-flag
-    # read inside an operator domain is what
-    # `tests/structure/runtime/test_backend_op_registry_contract` forbids:
-    # device selection goes through the registered table, not around it.
+    if getattr(var, "_pending_host_copy", False):
+        return -1
     if dispatch_context(var).backend == "cpu":
         return -1
     index = int(var.device_id)
@@ -174,6 +195,30 @@ def _update_preserve_dtype(target, value):
         target.update(value)
     else:
         writer(target, value)
+
+
+def _update_many_preserve_dtype(targets, values):
+    if not targets:
+        return
+    first_t = type(targets[0])
+    if first_t is jt.Var:
+        if (
+            _OPTIM_BATCH_UPDATE_VARS is not None
+            and _OPTIM_BATCH_UPDATE_VARS(targets, values, jt.Var)
+        ):
+            return
+    else:
+        writer = getattr(first_t, "_optimizer_update", None)
+        batch_commit = getattr(writer, "_batch_commit", None)
+        if batch_commit is not None and all(
+            getattr(type(t), "_optimizer_update", None) is writer
+            and (v.dtype == t.dtype or _jittor_dtype_name(v.dtype) == _jittor_dtype_name(t.dtype))
+            for t, v in zip(targets, values)
+        ):
+            if batch_commit(targets, values):
+                return
+    for target, value in zip(targets, values):
+        _update_preserve_dtype(target, value)
 
 def _normalize_param_group(group):
     """Keep parameters reusable before state initialization consumes an iterable."""
@@ -198,10 +243,30 @@ class Optimizer(object):
             raise ValueError("Length of parameters should not be zero")
         if not isinstance(params[0], dict):
             params = [{'params': params}]
+        seen_params = set()
         for pg in params:
             if not isinstance(pg, dict):
                 raise TypeError("optimizer parameter groups must be dictionaries")
             _normalize_param_group(pg)
+            group_params = pg.get("params", ())
+            group_ids = set()
+            has_within_dup = False
+            for p in group_params:
+                pid = id(p)
+                if pid in group_ids:
+                    has_within_dup = True
+                else:
+                    group_ids.add(pid)
+            if has_within_dup:
+                import warnings as _warnings
+                _warnings.warn(
+                    "optimizer contains a parameter group with duplicate parameters",
+                    UserWarning,
+                    stacklevel=2,
+                )
+            if seen_params.intersection(group_ids):
+                raise ValueError("some parameters appear in more than one parameter group")
+            seen_params.update(group_ids)
             self.param_groups.append(pg)
         self.n_step = 0
         # __zero_grad is a value for fast determ the grad is zero or not
@@ -213,8 +278,37 @@ class Optimizer(object):
         self._absent_grads = set()
         self.__input_params = []
 
+    def _apply_group_defaults(self, group):
+        existing = {id(p) for pg in self.param_groups for p in pg.get("params", ())}
+        group_params = group.get("params", ())
+        group_ids = set()
+        has_within_dup = False
+        for p in group_params:
+            pid = id(p)
+            if pid in group_ids:
+                has_within_dup = True
+            else:
+                group_ids.add(pid)
+        if has_within_dup:
+            import warnings as _warnings
+            _warnings.warn(
+                "optimizer contains a parameter group with duplicate parameters",
+                UserWarning,
+                stacklevel=3,
+            )
+        if existing.intersection(group_ids):
+            raise ValueError("some parameters appear in more than one parameter group")
+        if hasattr(self, "lr"):
+            group.setdefault("lr", self.lr)
+        defaults = getattr(self, "defaults", None)
+        if isinstance(defaults, dict):
+            for key, value in defaults.items():
+                if key not in ("param_groups", "params"):
+                    group.setdefault(key, value)
+
     def add_param_group(self, group):
         _normalize_param_group(group)
+        self._apply_group_defaults(group)
         self.param_groups.append(group)
 
     def _advance_step_count(self, pg):
@@ -251,6 +345,35 @@ class Optimizer(object):
         else:
             raise NotImplementedError
 
+    def _grads_are_untouched_zeros(self):
+        if not self.__zero_grad:
+            return False
+        cache = self.__dict__.get("_zero_grad_cache")
+        zero_lists = self.__dict__.get("_zero_grad_lists")
+        for pg in self.param_groups:
+            pg_grads = pg.get("grads")
+            if not pg_grads:
+                continue
+            zlist = zero_lists.get(id(pg)) if zero_lists is not None else None
+            if (
+                zlist is not None
+                and len(zlist) == len(pg_grads)
+                and all(
+                    g is not None
+                    and getattr(g, "id", None) == getattr(z, "id", -1)
+                    for g, z in zip(pg_grads, zlist)
+                )
+            ):
+                continue
+            if cache is None:
+                return False
+            for g in pg_grads:
+                if g is None:
+                    continue
+                if id(g) not in cache or getattr(g, "id", None) != getattr(cache[id(g)], "id", -1):
+                    return False
+        return True
+
     def clip_grad_norm(self, max_norm:float, norm_type:int=2):
         r"""Clips gradient norm of this optimizer.
         The norm is computed over all gradients together.
@@ -275,19 +398,40 @@ class Optimizer(object):
             opt.step()
 
         """
-        if self.__zero_grad: return
+        _realign_state_buffers(self.param_groups)
         grads = []
         for pg in self.param_groups:
-            for p, g in zip(pg["params"], pg["grads"]):
+            for p, g in zip(pg["params"], pg.get("grads") or ()):
                 if not _param_requires_grad(p) or not _grad_matches_param(p, g): continue
-                grads.append(g.flatten())
+                grads.append(g)
         if len(grads) == 0: return
-        total_norm = jt.norm(jt.concat(grads), norm_type)
+        if self._grads_are_untouched_zeros():
+            return
+        self.__zero_grad = False
+        any_f64 = any(str(g.dtype) == "float64" for g in grads)
+        if float(norm_type) == 2.0:
+            from jittor._runtime.dispatch import backend_op as _backend_op
+            _mt_l2 = _backend_op("multi_tensor_l2_norm")
+            _mt_scale = _backend_op("multi_tensor_clip_scale")
+            total_norm = _mt_l2(grads, any_f64, True)
+            if total_norm is not None:
+                scaled = _mt_scale(grads, total_norm, float(max_norm), 1e-6)
+                if scaled is not None:
+                    for g, ng in zip(grads, scaled):
+                        _update_preserve_dtype(g, ng)
+                    return
+        # Compute norm in float64 if any gradient is float64 (avoiding FP32
+        # overflow on >3.4e38 values), else float32 across mixed-dtype grads.
+        acc_dtype = "float64" if any_f64 else "float32"
+        flat_grads = [g.flatten().cast(acc_dtype) for g in grads]
+        total_norm = jt.norm(jt.concat(flat_grads), norm_type)
         clip_coef = jt.minimum(max_norm / (total_norm + 1e-6), 1.0)
-        for pg in self.param_groups:
-            for p, g in zip(pg["params"], pg["grads"]):
-                if not _param_requires_grad(p) or not _grad_matches_param(p, g): continue
-                g.update(g*clip_coef)
+        for g in grads:
+            dname = str(g.dtype)
+            if dname in ("float16", "bfloat16"):
+                _update_preserve_dtype(g, (g.float32() * clip_coef).cast(g.dtype))
+            else:
+                _update_preserve_dtype(g, g * clip_coef.cast(g.dtype))
 
     @property
     def defaults(self):
@@ -296,10 +440,163 @@ class Optimizer(object):
             if k[0] != '_' and k not in exclude and not callable(v) }
 
     def state_dict(self):
-        state = {"defaults": self.defaults}
-        return state
+        from jittor._core.var import device_scope_like
+
+        memo = {}
+
+        def _snapshot(x):
+            obj_id = id(x)
+            if obj_id in memo:
+                return memo[obj_id]
+            if isinstance(x, list):
+                res = []
+                memo[obj_id] = res
+                res.extend(_snapshot(value) for value in x)
+                return res
+            if isinstance(x, tuple):
+                res = tuple(_snapshot(value) for value in x)
+                memo[obj_id] = res
+                return res
+            if isinstance(x, dict):
+                res = {}
+                memo[obj_id] = res
+                for key, value in x.items():
+                    res[key] = _snapshot(value)
+                return res
+            if isinstance(x, np.ndarray):
+                return x.copy()
+            if isinstance(x, jt.Var):
+                with device_scope_like(x, prefer_reference=True):
+                    return jt.copy(x.contiguous()).stop_grad()
+            return x
+
+        defaults = {}
+        for k, v in self.defaults.items():
+            if k == "param_groups" and isinstance(v, (list, tuple)):
+                groups = []
+                for pg in v:
+                    if isinstance(pg, dict):
+                        groups.append({
+                            gk: (
+                                list(gv)
+                                if gk == "params" and isinstance(gv, (list, tuple))
+                                else _snapshot(gv)
+                            )
+                            for gk, gv in pg.items()
+                            if gk != "param_groups"
+                        })
+                    else:
+                        groups.append(_snapshot(pg))
+                defaults[k] = groups
+            else:
+                defaults[k] = _snapshot(v)
+        absent = getattr(self, "_absent_grads", None)
+        absent_coords = []
+        if absent:
+            for gi, pg in enumerate(self.param_groups):
+                for pi, p in enumerate(pg["params"]):
+                    if id(p) in absent:
+                        absent_coords.append((gi, pi))
+        return {
+            "defaults": defaults,
+            "_zero_grad": self._grads_are_untouched_zeros(),
+            "_absent_grads": absent_coords,
+        }
 
     def load_state_dict(self, state):
+        if not isinstance(state, dict) or not isinstance(state.get("defaults"), dict):
+            raise ValueError(
+                "optimizer state_dict must be a dictionary containing a 'defaults' mapping"
+            )
+
+        defaults = state["defaults"]
+        param_groups = defaults.get("param_groups", None)
+        _PER_PARAM_BUFFER_KEYS = (
+            "values",
+            "m",
+            "v",
+            "d",
+            "pre_grad",
+            "grad_avgs",
+            "momentum_buffers",
+            "_adagrad_steps",
+            "param_steps",
+            "momentum_initialized",
+        )
+        if param_groups is not None:
+            if not isinstance(param_groups, (list, tuple)):
+                raise ValueError("loaded state dict 'param_groups' must be a list or tuple")
+            if len(param_groups) != len(self.param_groups):
+                raise ValueError(
+                    "loaded state dict has a different number of parameter groups "
+                    "(%d vs %d)" % (len(param_groups), len(self.param_groups))
+                )
+            for i, (target_pg, saved_pg) in enumerate(zip(self.param_groups, param_groups)):
+                if not isinstance(saved_pg, dict):
+                    raise ValueError(
+                        "loaded state dict param_groups[%d] must be a dictionary" % i
+                    )
+                expected_n = len(target_pg["params"])
+                if "params" in saved_pg:
+                    saved_params = saved_pg["params"]
+                    if not isinstance(saved_params, (list, tuple)):
+                        raise ValueError(
+                            "loaded state dict parameter group %d 'params' must be a list or tuple" % i
+                        )
+                    if len(saved_params) != expected_n:
+                        raise ValueError(
+                            "loaded state dict parameter group %d has %d parameters, expected %d"
+                            % (i, len(saved_params), expected_n)
+                        )
+                for key in _PER_PARAM_BUFFER_KEYS:
+                    if key in saved_pg:
+                        buf = saved_pg[key]
+                        if not isinstance(buf, (list, tuple)) or len(buf) != expected_n:
+                            actual = (
+                                "%d entries" % len(buf)
+                                if isinstance(buf, (list, tuple))
+                                else type(buf).__name__
+                            )
+                            raise ValueError(
+                                "loaded state dict parameter group %d '%s' has %s, expected %d"
+                                % (i, key, actual, expected_n)
+                            )
+                if "grads" in saved_pg:
+                    saved_grads = saved_pg["grads"]
+                    if saved_grads is not None:
+                        if (
+                            not isinstance(saved_grads, (list, tuple))
+                            or len(saved_grads) not in (0, expected_n)
+                        ):
+                            actual = (
+                                "%d entries" % len(saved_grads)
+                                if isinstance(saved_grads, (list, tuple))
+                                else type(saved_grads).__name__
+                            )
+                            raise ValueError(
+                                "loaded state dict parameter group %d 'grads' has %s, expected %d"
+                                % (i, actual, expected_n)
+                            )
+
+        saved_absent = state.get("_absent_grads", None)
+        if saved_absent is not None:
+            if not isinstance(saved_absent, (list, tuple)):
+                raise ValueError("loaded state dict '_absent_grads' must be a list or tuple")
+            for coord in saved_absent:
+                if (
+                    not isinstance(coord, (list, tuple))
+                    or len(coord) != 2
+                    or isinstance(coord[0], bool)
+                    or isinstance(coord[1], bool)
+                    or not isinstance(coord[0], int)
+                    or not isinstance(coord[1], int)
+                    or not (0 <= coord[0] < len(self.param_groups))
+                    or not (0 <= coord[1] < len(self.param_groups[coord[0]]["params"]))
+                ):
+                    raise ValueError(
+                        "loaded state dict '_absent_grads' contains invalid coordinate %r"
+                        % (coord,)
+                    )
 
         def dfs(x):
             if isinstance(x, list):
@@ -317,19 +614,67 @@ class Optimizer(object):
                 # restored from A's state_dict then wrote A's momentum buffer
                 # on every step, and A wrote B's. torch deep-copies here too.
                 # (`Var.clone()` itself copies since then; see tensor_protocol.)
-                return jt.copy(x.contiguous()).stop_grad()
+                from jittor._core.var import device_scope_like
+                with device_scope_like(x, prefer_reference=True):
+                    return jt.copy(x.contiguous()).stop_grad()
             return x
 
         exclude = set(("param_groups", "params"))
-        for k, v in state["defaults"].items():
+        for k, v in defaults.items():
             if k not in exclude:
                 setattr(self, k, dfs(v))
-        param_groups = state["defaults"].get('param_groups', None)
         if param_groups is not None:
             for i in range(len(param_groups)):
+                expected_n = len(self.param_groups[i]["params"])
                 for k, v in param_groups[i].items():
-                    if k != "params":
+                    if k in ("params", "param_groups"):
+                        continue
+                    if k == "grads" and isinstance(v, (list, tuple)) and len(v) == 0 and expected_n > 0:
+                        # Normalize legacy empty grads list to None so the next
+                        # backward() lazily initializes buffers instead of indexing [].
+                        self.param_groups[i]["grads"] = None
+                    elif (k in _PER_PARAM_BUFFER_KEYS or k == "grads") and isinstance(v, tuple):
+                        self.param_groups[i][k] = list(dfs(v))
+                    else:
                         self.param_groups[i][k] = dfs(v)
+            self.__dict__.pop("_zero_grad_cache", None)
+            self.__dict__.pop("_zero_grad_lists", None)
+            self._grad_map = {}
+            if "_zero_grad" in state:
+                restored_is_zero = bool(state["_zero_grad"])
+            else:
+                # Legacy checkpoint without explicit '_zero_grad': inspect
+                # restored grad buffers without migrating them off-device to
+                # distinguish post-step all-zero buffers from pending grads.
+                from jittor._core.var import device_scope_like
+                has_nonzero = False
+                with jt.no_grad():
+                    for pg in self.param_groups:
+                        for g in (pg.get("grads") or ()):
+                            if g is None or g.numel() == 0:
+                                continue
+                            with device_scope_like(g, prefer_reference=True):
+                                if bool((g != 0).any().item()):
+                                    has_nonzero = True
+                                    break
+                        if has_nonzero:
+                            break
+                restored_is_zero = not has_nonzero
+            if restored_is_zero:
+                # Re-bind restored zero buffers through zero_grad() so
+                # _zero_grad_cache holds independent zero VarHolders (never
+                # aliased to the live grad slots in pg["grads"]).
+                self.__zero_grad = False
+                self.zero_grad()
+            else:
+                self.__zero_grad = False
+                if saved_absent is not None:
+                    self._absent_grads = {
+                        id(self.param_groups[gi]["params"][pi])
+                        for gi, pi in saved_absent
+                    }
+                else:
+                    self._absent_grads = set()
 
 
 
@@ -355,23 +700,74 @@ class Optimizer(object):
         gradient (`update`, `assign`, `+=`) rebinds the holder to a new Var and
         leaves the one cached here alone.
         '''
-        if not self.__zero_grad:
+        if not self._grads_are_untouched_zeros():
             # id(grad holder) -> a zeros Var of its shape. Per instance, not
             # per class: a class attribute would be shared by every optimizer
             # in the process and would never be released.
             cache = self.__dict__.setdefault("_zero_grad_cache", {})
+            zero_lists = self.__dict__.setdefault("_zero_grad_lists", {})
+            # A changed slot without a backward since the last reset can be a
+            # caller-supplied gradient. The caller may reuse both its list and
+            # its Vars across steps. Clear the optimizer's public slots without
+            # ever passing those inputs to either zeroing writer.
+            supplied = self.__zero_grad
+            if supplied:
+                self._grad_map.clear()
+                cache.clear()
+                zero_lists.clear()
             for pg in self.param_groups:
-                for g in pg.get("grads", ()):
+                pg_grads = pg.get("grads")
+                if not pg_grads:
+                    continue
+                if supplied:
+                    pg_grads = pg["grads"] = [
+                        jt.zeros_like(g).stop_grad() if g is not None else None
+                        for g in pg_grads
+                    ]
+                zlist = zero_lists.get(id(pg))
+                if (
+                    zlist is not None
+                    and _OPTIM_BATCH_ZERO_GRAD is not None
+                    and _OPTIM_BATCH_ZERO_GRAD(pg_grads, zlist, jt.Var)
+                ):
+                    continue
+                new_zlist = []
+                all_plain = True
+                for g in pg_grads:
                     if g is None:
+                        all_plain = False
                         continue
                     key = id(g)
                     zero = cache.get(key)
-                    if zero is None or zero.shape != g.shape or zero.dtype != g.dtype:
+                    if (zero is None or zero.shape != g.shape or zero.dtype != g.dtype
+                            or zero.placement_backend != g.placement_backend
+                            or zero.device_id != g.device_id
+                            or (g.placement_backend < 0
+                                and _effective_device(zero) != _effective_device(g))):
                         zero = cache[key] = jt.zeros_like(g).stop_grad()
-                    g.update(zero)
+                    if supplied:
+                        # Keep a separate holder for the reusable zero. Writing
+                        # to a live slot must not rebind the cached holder.
+                        g.assign(zero)
+                    else:
+                        g.update(zero)
+                    if type(g) is jt.Var and type(zero) is jt.Var:
+                        new_zlist.append(zero)
+                    else:
+                        all_plain = False
+                if all_plain and len(new_zlist) == len(pg_grads):
+                    zero_lists[id(pg)] = new_zlist
+                else:
+                    zero_lists.pop(id(pg), None)
         seen_ddp_states = None
         for pg in self.param_groups:
-            for p in pg["params"]:
+            pg_params = pg["params"]
+            if (
+                _OPTIM_PARAMS_PLAIN is not None
+                and _OPTIM_PARAMS_PLAIN(pg_params, jt.Var, False)
+            ):
+                continue
+            for p in pg_params:
                 state = getattr(p, "_jittor_ddp_state", None)
                 if state is not None:
                     if seen_ddp_states is None:
@@ -417,10 +813,52 @@ class Optimizer(object):
 
 
         '''
+        precomputed_grads = None
+        # Fast path for plain single-group non-distributed trainable params with
+        # already-allocated grad slots and fresh zero_grad state.
+        if (
+            _OPTIM_PARAMS_PLAIN is not None
+            and _OPTIM_BATCH_STORE_GRADS is not None
+            and self.__zero_grad
+            and not self.__input_params
+            and not jt.in_mpi
+            and len(self.param_groups) == 1
+            and type(loss) is jt.Var
+        ):
+            pg0 = self.param_groups[0]
+            pg0_params = pg0["params"]
+            pg0_grads = pg0.get("grads")
+            if (
+                pg0_grads is not None
+                and len(pg0_grads) == len(pg0_params)
+                and _OPTIM_PARAMS_PLAIN(pg0_params, jt.Var, True)
+            ):
+                sync_before_bwd = getattr(jt.core, "_sync_before_backward", None)
+                if sync_before_bwd is not None:
+                    sync_before_bwd(pg0_params, loss)
+                else:
+                    jt.sync(pg0_params)
+                grads = jt.core.grad_optional(loss, pg0_params, retain_graph)
+                if _OPTIM_BATCH_STORE_GRADS(pg0_grads, grads, jt.Var):
+                    if self._absent_grads:
+                        self._absent_grads = set()
+                    self.__zero_grad = False
+                    self.n_step += 1
+                    if (
+                        not getattr(self, "_in_pre_step", False)
+                        and not jt.flags.keep_graph
+                        and not jt.core.graph_capture_active()
+                        and not jt.core._state_capture_active()
+                        and pg0_grads
+                    ):
+                        jt.sync(pg0_grads)
+                    return
+                precomputed_grads = grads
         # clean prev grads
         params = []
         params_has_grad = []
         tp_parameters = None
+        has_ddp_params = False
         for pg in self.param_groups:
             for p in pg['params']:
                 params.append(p)
@@ -431,6 +869,8 @@ class Optimizer(object):
                         tp_parameters = [p]
                     else:
                         tp_parameters.append(p)
+                if not has_ddp_params and getattr(p, "_jittor_ddp_state", None) is not None:
+                    has_ddp_params = True
         n_param_grads = len(params_has_grad)
         if self.__input_params:
             for p in self.__input_params:
@@ -458,7 +898,19 @@ class Optimizer(object):
 
         # Gathered parameters own this forward's graph; native optimizers still
         # consume only the resulting rank-local gradient and master shards.
-        jt.sync(grad_targets)
+        if precomputed_grads is None:
+            sync_before_bwd = getattr(jt.core, "_sync_before_backward", None)
+            if (
+                sync_before_bwd is not None
+                and not fsdp_parameter_ids
+                and not tp_parameters
+                and not has_ddp_params
+                and not jt.in_mpi
+                and isinstance(loss, jt.Var)
+            ):
+                sync_before_bwd(grad_targets, loss)
+            else:
+                jt.sync(grad_targets)
         # get gradient. `grad_optional` says which parameters the loss does not
         # reach at all (None) instead of handing back a zero indistinguishable
         # from a real one: torch.optim skips such a parameter for the step
@@ -466,7 +918,9 @@ class Optimizer(object):
         # do the same -- SGD seeded a momentum buffer from the stand-in zero.
         # Native FSDP's shard reduction consumes a gradient for every
         # gathered parameter, so it keeps the dense `jt.grad` result.
-        if fsdp_parameter_ids:
+        if precomputed_grads is not None:
+            grads = precomputed_grads
+        elif fsdp_parameter_ids:
             grads = jt.grad(loss, grad_targets, retain_graph)
         else:
             grads = jt.core.grad_optional(loss, grad_targets, retain_graph)
@@ -521,6 +975,10 @@ class Optimizer(object):
                         pg_grads[i] = g
                     else:
                         if not self.__zero_grad:
+                            target = _effective_device(g)
+                            if _effective_device(slot) != target:
+                                slot.update(slot._copy_to_cpu() if target < 0
+                                            else slot.to_device(target))
                             g = g + slot
                         slot.update(g)
                     entries.append((p, pg_grads[i]))
@@ -572,6 +1030,24 @@ class Optimizer(object):
                         parameter.assign(synchronized)
                         add_dep(parameter)
 
+        # Standalone `optimizer.backward(loss)` is used for gradient
+        # accumulation across micro-batches. Materialize the accumulated
+        # gradients so previous micro-batch forward activations are released
+        # immediately instead of growing memory linearly with acc_step.
+        # Keep `optimizer.step(loss)` (`pre_step`) and graph/step capture lazy.
+        if (
+            not getattr(self, "_in_pre_step", False)
+            and not jt.flags.keep_graph
+            and not jt.core.graph_capture_active()
+            and not jt.core._state_capture_active()
+        ):
+            sync_vars = [gradient for _, gradient in entries if gradient is not None]
+            for gradient in grads[pid:]:
+                if gradient is not None:
+                    sync_vars.append(gradient)
+            if sync_vars:
+                jt.sync(sync_vars)
+
     def pre_step(self, loss, retain_graph=False):
         """ something should be done before step, such as calc gradients, mpi sync, and so on.
 
@@ -584,10 +1060,20 @@ class Optimizer(object):
                     self.post_step()
         """
         if loss is not None:
-            self.backward(loss, retain_graph)
+            prev = getattr(self, "_in_pre_step", False)
+            self._in_pre_step = True
+            try:
+                self.backward(loss, retain_graph)
+            finally:
+                self._in_pre_step = prev
         _realign_state_buffers(self.param_groups)
-        _get_ddp_mod()._assert_ddp_step_ready(self)
-        _get_fsdp_opt_mod()._assert_step_ready(self)
+        all_plain = (
+            _OPTIM_PARAMS_PLAIN is not None
+            and all(_OPTIM_PARAMS_PLAIN(pg["params"], jt.Var, False) for pg in self.param_groups)
+        )
+        if not all_plain:
+            _get_ddp_mod()._assert_ddp_step_ready(self)
+            _get_fsdp_opt_mod()._assert_step_ready(self)
         jt.flags.node_order = 1
 
     def post_step(self):
@@ -603,31 +1089,88 @@ class Optimizer(object):
         """
         jt.flags.node_order = 0
         self.zero_grad()
+        flush_after = getattr(jt.core, "_flush_after_step", None)
+        if (
+            flush_after is not None
+            and jt.flags.async_execution
+            and not jt.in_mpi
+            and not jt.flags.keep_graph
+            and not jt.core.graph_capture_active()
+        ):
+            step_vars = []
+            has_distributed = False
+            for pg in self.param_groups:
+                pg_params = pg["params"]
+                if (
+                    _OPTIM_PARAMS_PLAIN is not None
+                    and _OPTIM_PARAMS_PLAIN(pg_params, jt.Var, False)
+                ):
+                    step_vars.extend(pg_params)
+                    for key in ("values", "m", "v"):
+                        bufs = pg.get(key)
+                        if bufs:
+                            if _OPTIM_PARAMS_PLAIN(bufs, jt.Var, False):
+                                step_vars.extend(bufs)
+                            else:
+                                for b in bufs:
+                                    if isinstance(b, jt.Var):
+                                        step_vars.append(b)
+                    continue
+                for p in pg_params:
+                    if (
+                        getattr(p, "_jittor_ddp_state", None) is not None
+                        or getattr(p, "_jittor_tp_spec", None) is not None
+                        or getattr(p, "_jittor_fsdp_state", None) is not None
+                        or getattr(p, "_jittor_fsdp2_entry", None) is not None
+                    ):
+                        has_distributed = True
+                        break
+                    if isinstance(p, jt.Var):
+                        step_vars.append(p)
+                if has_distributed:
+                    break
+                for key in ("values", "m", "v"):
+                    bufs = pg.get(key)
+                    if bufs:
+                        for b in bufs:
+                            if isinstance(b, jt.Var):
+                                step_vars.append(b)
+            if not has_distributed and step_vars:
+                flush_after(step_vars)
 
 
     def step(self, loss=None, retain_graph=False):
         self.pre_step(loss, retain_graph)
         for pg in self.param_groups:
             lr = pg.get("lr", self.lr)
-            for p, g in zip(pg["params"], pg["grads"]):
+            for p, g in zip(pg["params"], pg.get("grads") or ()):
                 if not _param_requires_grad(p) or not _grad_matches_param(p, g): continue
                 _update_preserve_dtype(p, p - g * lr)
         self.post_step()
 
     def _build_grad_map(self):
         _grad_map = {}
+        slots = {}
         for pg in self.param_groups:
-            for p, g in zip(pg["params"], pg["grads"]):
+            for i, (p, g) in enumerate(zip(pg["params"], pg.get("grads") or ())):
                 if not _grad_matches_param(p, g):
                     continue
                 _grad_map[id(p)] = g
+                slots[id(p)] = (pg, i)
         self._grad_map = _grad_map
+        self._grad_slots = slots
 
     def find_grad(self, v:jt.Var) -> jt.Var:
+        # The public group can receive a different list or just one new
+        # gradient. Check the requested slot before reusing its cached Var.
+        if id(v) in self._grad_map:
+            group, index = self._grad_slots[id(v)]
+            grads = group.get("grads")
+            if grads is not None and index < len(grads) and grads[index] is self._grad_map[id(v)]:
+                return grads[index]
+        self._build_grad_map()
         if id(v) not in self._grad_map:
-            self._build_grad_map()
-            if id(v) not in self._grad_map:
-                raise RuntimeError("This variable is not managed by this optimizer")
+            raise RuntimeError("This variable is not managed by this optimizer")
         return self._grad_map[id(v)]
 
 def opt_grad(v:jt.Var, opt:Optimizer):

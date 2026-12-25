@@ -8,7 +8,19 @@ from numbers import Integral
 
 import jittor as jt
 
-__all__ = ["TensorSpec", "BoundOutput", "call", "triton_call", "tilelang_call", "batch_triton_launches"]
+__all__ = [
+    "TensorSpec", "BoundOutput", "call", "triton_call", "prepare_triton_call",
+    "storage_window", "InitializedOutput", "cublas_linear", "prepare_bf16_linear",
+    "prepared_bf16_linear_bytes", "tilelang_call", "batch_triton_launches",
+    "copy_prefix_async",
+    "has_acl_fused_infer_attention", "acl_fused_infer_attention",
+    "acl_paged_incre_flash_attention", "acl_incre_flash_attention",
+    "acl_rotary_position_embedding",
+    "acl_pack_linear_weight", "acl_packed_linear",
+    "acl_pack_int8_weight_nz", "acl_weight_quant_matmul_nz",
+    "acl_gemma_rms_norm",
+    "fused_linear_cross_entropy",
+]
 
 
 @dataclass(frozen=True)
@@ -30,6 +42,25 @@ class BoundOutput:
     """Existing contiguous CUDA storage written by an inference kernel."""
 
     buffer: jt.Var
+
+
+@dataclass(frozen=True)
+class InitializedOutput:
+    """A fresh Triton output copied from a contiguous, read-only CUDA tensor."""
+
+    initial: jt.Var
+
+    def _source(self):
+        if not isinstance(self.initial, jt.Var):
+            raise TypeError("InitializedOutput requires a Jittor Var")
+        if not self.initial._storage_is_contiguous():
+            raise ValueError("InitializedOutput requires contiguous storage")
+        return self.initial
+
+
+def _has_nvidia_cuda():
+    # Other accelerator providers also set has_cuda for compatibility.
+    return jt.has_cuda and jt.compiler.is_cuda
 
 
 class _Buffer:
@@ -146,6 +177,8 @@ def triton_call(kernel, *args, grid, **kwargs):
     ``TensorSpec`` allocates a fresh output (works for both training inside
     ``jt.Function`` and inference). ``BoundOutput`` updates existing contiguous
     CUDA storage in inference mode with reader-ordered writes.
+    ``InitializedOutput`` copies a contiguous CUDA input into a fresh output
+    before launch. Make strided inputs contiguous explicitly.
     """
     global _triton_dispatcher
     fn = _triton_dispatcher
@@ -153,6 +186,90 @@ def triton_call(kernel, *args, grid, **kwargs):
         from .triton import _native_triton_call as fn
         _triton_dispatcher = fn
     return fn(kernel, args, grid, kwargs)
+
+
+def prepare_triton_call(kernel, *args, grid, align_16=False, **options):
+    """Prepare one fixed-shape CUDA inference launch before graph recording.
+
+    Supply contiguous CUDA tensors, scalars and outputs declared with
+    ``TensorSpec`` or ``BoundOutput``. Reusable launches do not support
+    ``InitializedOutput``. Use ``triton_call`` for that case. The returned
+    callable accepts tensors only, in the order listed by its ``input_names``.
+    It retains the grid, scalar arguments, output contracts and device, while
+    each call binds the current input and BoundOutput buffers. Use a separate
+    plan when shapes or scalar values change. Opt in to ``align_16`` only when
+    the pointers always satisfy 16-byte alignment. The executor checks them.
+    """
+    from .triton import _prepare_triton_launch
+
+    return _prepare_triton_launch(kernel, *args, grid=grid, align_16=align_16, **options)
+
+
+def storage_window(tensor):
+    """Alias the physical span of a materialized, positive-stride CUDA view.
+
+    Intended for inference kernels that explicitly apply the original element
+    strides. The flat span includes gaps. Read and write only the elements
+    owned by the original tensor. Bind writable spans using ``BoundOutput``
+    and keep their owners alive through replay. Requires no_grad.
+    """
+    if not isinstance(tensor, jt.Var):
+        raise TypeError("storage_window requires a Jittor Var")
+    return tensor._physical_storage_window()
+
+
+def cublas_linear(x, weight):
+    """Run a dense BF16 inference projection with cuBLAS and FP32 accumulation.
+
+    This explicit CUDA route uses GemmEx at every batch size, including small
+    batches where linear normally selects a specialized matrix-vector kernel.
+    Keeping the projection algorithm fixed avoids switching reduction order
+    between inference runtimes. Inputs are contiguous matrices of shape
+    (rows, inner) and (columns, inner), with no bias or gradient tracking.
+    """
+    from jittor.backends.cuda.kernels.cublas.direct_linear import project
+
+    return project(x, weight)
+
+
+def prepared_bf16_linear_bytes(out_features, in_features):
+    """Additional CUDA layout bytes for a weight, without allocating storage."""
+    if any(not isinstance(x, Integral) or isinstance(x, bool) or x <= 0
+           for x in (out_features, in_features)):
+        raise ValueError("Expected positive integer dimensions")
+    n, k = int(out_features), int(in_features)
+    if n % 8 or k % 128 or n*k > 2**31 - 1:
+        raise ValueError("Expected out divisible by 8, inner divisible by 128 and int32 addressing")
+    # Use the original matrix on shapes prone to split reductions.
+    if n < 2048 or min(n, k) > 4096:
+        return 0
+    # 384 payload words and one correction header per 8 x 128 tile.
+    return (n*k//1024) * 385 * 4
+
+
+def prepare_bf16_linear(weight, *, vector_lanes=None):
+    """Prepare a read-only (out, inner) BF16 CUDA weight for repeated inference.
+
+    Both dimensions must be positive, with out divisible by 8 and inner by
+    128. Prepare outside CUDA Graph and step capture under no_grad. Packing
+    synchronizes the device once. Both matrices must be contiguous with
+    4-byte aligned addresses. All CUDA compilation targets in cuda_archs
+    must be SM80 or newer because the JIT emits BF16 MMA for each target.
+    The callable computes x @ weight.T. For 2..8 rows, at least 2048
+    outputs and min(out, inner) <= 4096, it uses a packed layout with a
+    single FP32 tensor-core reduction. For one row, setting vector_lanes
+    to 16 or 32 selects that many interleaved FP32 sums followed by a
+    halving tree. The default (None) and other shapes use cuBLAS. All
+    weight bits are preserved. Vendor kernels may use other reduction
+    orders. Select a lane count only after verifying the target workload.
+    The extra_bytes property reports the additional storage, which is zero
+    for ineligible weights. The original matrix supplies outliers. Rebuild
+    the callable after weight changes, including external storage writes
+    that bypass Jittor's version counter.
+    """
+    from jittor.backends.cuda.kernels.cublas.prepared_linear import PreparedBF16Linear
+
+    return PreparedBF16Linear(weight, vector_lanes=vector_lanes)
 
 
 def tilelang_call(kernel, *args):
@@ -181,3 +298,92 @@ def batch_triton_launches(kernels, *, allow_strided=False):
     from jittor.compat.triton import batch_launches
 
     return batch_launches(kernels, allow_strided=allow_strided)
+
+
+
+
+def copy_prefix_async(dst, src):
+    """Copy contiguous prefix elements from ``src`` into ``dst`` asynchronously on the compute stream."""
+    fn = getattr(jt.core, "_copy_prefix_async", None)
+    if fn is None:
+        return False
+    fn(dst, src)
+    return True
+
+
+def has_acl_fused_infer_attention():
+    """Return whether the current Ascend 910B device supports FusedInferAttention."""
+    if not getattr(jt.compiler, "has_acl", False):
+        return False
+    from jittor.backends.acl.kernels._soc import kernel_available, soc_name
+    return soc_name().startswith("Ascend910B") and kernel_available("FusedInferAttention")
+
+
+def acl_fused_infer_attention(*args, **kwargs):
+    """Construct an ACL FusedInferAttention operator instance."""
+    from jittor.backends.acl.kernels.ops.flashattention_op import FusedInferAttentionACL
+    return FusedInferAttentionACL(*args, **kwargs)
+
+
+def acl_paged_incre_flash_attention(*args, **kwargs):
+    """Construct an ACL paged IncreFlashAttention operator instance."""
+    from jittor.backends.acl.kernels.ops.flashattention_op import PagedIncreFlashAttentionACL
+    return PagedIncreFlashAttentionACL(*args, **kwargs)
+
+
+def acl_incre_flash_attention(*args, **kwargs):
+    """Construct an ACL IncreFlashAttention operator instance."""
+    from jittor.backends.acl.kernels.ops.flashattention_op import IncreFlashAttentionACL
+    return IncreFlashAttentionACL(*args, **kwargs)
+
+
+def acl_rotary_position_embedding(*args, **kwargs):
+    """Construct an ACL RotaryPositionEmbedding operator instance."""
+    from jittor.backends.acl.kernels.ops.rope_op import RotaryPositionEmbeddingACL
+    return RotaryPositionEmbeddingACL(*args, **kwargs)
+
+
+def acl_pack_linear_weight(weight):
+    """Pack a 2D BF16/FP16 weight into ACL FRACTAL_NZ layout."""
+    from jittor.backends.acl.inference import pack_linear_weight
+    return pack_linear_weight(weight)
+
+
+def acl_packed_linear(x, packed_weight, in_features, out_features, bias=None):
+    """Run ACL linear GEMM against a FRACTAL_NZ packed weight."""
+    from jittor.backends.acl.inference import packed_linear
+    return packed_linear(x, packed_weight, in_features, out_features, bias=bias)
+
+
+def acl_pack_int8_weight_nz(weight):
+    """Pack a 2D INT8 [out_features, in_features] weight into FRACTAL_NZ."""
+    from jittor.backends.acl.kernels.ops.matmul_op import pack_int8_weight_nz
+    return pack_int8_weight_nz(weight)
+
+
+def acl_weight_quant_matmul_nz(x, packed_weight, antiquant_scale, antiquant_offset=None, out_features=None):
+    """Run ACL W8A16 per-channel GEMM with FRACTAL_NZ INT8 weight."""
+    from jittor.backends.acl.kernels.ops.matmul_op import weight_quant_matmul_nz
+    return weight_quant_matmul_nz(
+        x, packed_weight, antiquant_scale,
+        antiquant_offset=antiquant_offset, out_features=out_features,
+    )
+
+
+def acl_gemma_rms_norm(x, weight, eps=1e-6, residual=None):
+    """Run native ACL GemmaRmsNorm (optionally fused with residual add)."""
+    from jittor.backends.acl.kernels.ops.norms_op import gemma_rms_norm_acl
+    return gemma_rms_norm_acl(x, weight, eps=eps, residual=residual)
+
+
+def fused_linear_cross_entropy(hidden, weight, target, *, bias=None,
+                               ignore_index=-100, reduction="mean",
+                               chunk_size=1024):
+    """Explicit opt-in chunked Linear + Cross-Entropy without full logits materialization."""
+    from jittor.backends.acl.kernels.ops.fused_linear_ce import (
+        fused_linear_cross_entropy as _fused_linear_cross_entropy,
+    )
+    return _fused_linear_cross_entropy(
+        hidden, weight, target, bias=bias, ignore_index=ignore_index,
+        reduction=reduction, chunk_size=chunk_size,
+    )

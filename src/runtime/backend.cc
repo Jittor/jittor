@@ -168,6 +168,9 @@ void backend_graph_launch(void* graph) {
     const auto* ops = graph_backend();
     if (!ops || !graph) return;
     const int device = ops->current_device();
+    // Ensure standalone graph launches on PTDS are ordered against any active
+    // user stream (no-op when caller already opened an outer PTDS relay scope).
+    LegacyPerThreadStreamRelayScope ptds_relay(device);
     ops->graph_launch(graph, device);
     if (device >= 0 && device < 64)
         backend_compute_stream_release(1ull << device);

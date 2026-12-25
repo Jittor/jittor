@@ -102,9 +102,10 @@ speedup is worse than none.
 
 from collections import OrderedDict as _OrderedDict
 from contextlib import contextmanager, nullcontext as _nullcontext
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 import copy as _copy
 import dataclasses as _dataclasses
+import struct as _struct
 import sys
 import threading
 import time
@@ -113,6 +114,7 @@ import weakref
 
 import jittor as jt
 import jittor_core as _core
+from . import amp_context as _amp_context
 
 from .. import flags
 
@@ -123,18 +125,49 @@ _TRACING = [0]
 #: Recordings dropped because a leaf moved before recording is given up.
 _RERECORD_LIMIT = 8
 
-#: Cached C++ fast-replay argument matcher, avoiding per-call getattr.
+#: Cached C++ fast-replay helpers, avoiding per-call getattr.
 _MATCH_FAST_CUDA_STEP_REPLAY_ARGS = getattr(_core, "_match_fast_cuda_step_replay_args", None)
+_BUILD_FAST_GRAPH_REPLAY = getattr(_core, "_build_fast_graph_replay", None)
+_CHECK_FAST_GRAPH_REPLAY_AUTO = getattr(_core, "_check_fast_graph_replay_auto", None)
+_TRY_FAST_GRAPH_REPLAY = getattr(_core, "_try_fast_graph_replay", None)
+#: Cached non-blocking flush for pending post-replay ops.
+_FLUSH_PENDING_NON_KEPT = getattr(_core, "_flush_pending_non_kept", None)
+#: Monotonic node-id counter for identifying capture-local intermediates.
+_TOTAL_NODE_ID = getattr(_core, "_total_node_id", None)
+#: Event-fenced PTDS relay for executing CUDA graph replay transactions atomically.
+_CUDA_USER_STREAM_GET_CURRENT = getattr(_core, "_cuda_user_stream_get_current", None)
+_CUDA_LEGACY_PTDS_ENTER = getattr(_core, "_cuda_legacy_ptds_enter", None)
+_CUDA_LEGACY_PTDS_LEAVE = getattr(_core, "_cuda_legacy_ptds_leave", None)
 
 
 #: Ops whose output depends on more than their inputs. A captured graph
 #: replays the values it recorded, so a graph containing one of these is not
 #: re-runnable at all and capture refuses rather than repeating a draw.
-_NONDETERMINISTIC_OPS = ("random", "curand_random")
+_NONDETERMINISTIC_OPS = ("random", "curand_random", "hiprand_random")
 
 
 _capture_state = threading.local()
 _module_regions = ContextVar("module regions", default=None)
+_live_replays = weakref.WeakSet()
+_runtime_exiting = False
+
+
+def _prepare_runtime_exit(release_resources):
+    """Retire global inference captures before native runtime cleanup.
+
+    On successful exit the caller has already waited for submitted device
+    work. Releasing the marks and graph handles must not execute the kept
+    graph again, or evaluate any unrelated lazy output. On an error exit the
+    device context may already be lost; only disable subsequent native work
+    in the destructor and let process teardown reclaim the remaining state.
+    """
+    global _runtime_exiting
+    if _runtime_exiting:
+        return
+    _runtime_exiting = True
+    if release_resources:
+        for replay in list(_live_replays):
+            replay._discard_capture_without_execution()
 
 
 def graph_replay_barrier(reason):
@@ -144,15 +177,25 @@ def graph_replay_barrier(reason):
             reasons.append(str(reason))
 
 
+def capture_barrier_entry_id():
+    """Return the node-id floor for the active barrier scope, or None."""
+    ids = getattr(_capture_state, "entry_ids", ())
+    return ids[-1] if ids else None
+
+
 @contextmanager
 def _capture_barriers():
     previous = getattr(_capture_state, "stack", ())
+    prev_ids = getattr(_capture_state, "entry_ids", ())
     reasons = []
+    entry_id = _TOTAL_NODE_ID() if _TOTAL_NODE_ID is not None else None
     _capture_state.stack = previous + (reasons,)
+    _capture_state.entry_ids = prev_ids + (entry_id,)
     try:
         yield reasons
     finally:
         _capture_state.stack = previous
+        _capture_state.entry_ids = prev_ids
 
 
 class _no_auto:
@@ -183,60 +226,134 @@ class _no_auto:
 
 
 class _Capture:
-    __slots__ = ("inputs", "host_inputs", "outputs", "template", "params", "training",
-                 "signature")
+    __slots__ = ("inputs", "host_inputs", "outputs", "template", "params", "bindings",
+                 "training", "amp_state", "use_cuda", "device_id",
+                 "signature", "other_refs", "graph_bytes", "output_bytes")
 
 
 class _Unreplayable(Exception):
     """A module result the capture cannot hand back; the message says why."""
 
 
-def _spec(value):
+import dataclasses as _dataclasses
+
+_MISSING_FIELD = object()
+_FROZEN_DC_MAX_DEPTH = 16
+
+
+def _is_frozen_scalar_or_value(value, depth):
+    if value is None or type(value) in (int, float, bool, str):
+        return True
+    if depth >= _FROZEN_DC_MAX_DEPTH:
+        return False
+    if type(value) is tuple:
+        return all(_is_frozen_scalar_or_value(x, depth + 1) for x in value)
+    return _is_frozen_value_dataclass(value, depth + 1)
+
+
+def _is_frozen_value_dataclass(value, _depth=0):
+    if _depth >= _FROZEN_DC_MAX_DEPTH or isinstance(value, jt.Var):
+        return False
+    cls = type(value)
+    params = getattr(cls, "__dataclass_params__", None)
+    if params is None or not getattr(params, "frozen", False):
+        return False
+    if cls.__getattribute__ is not object.__getattribute__ or getattr(cls, "__getattr__", None) is not None:
+        return False
+    if not all(base is object or _dataclasses.is_dataclass(base) for base in cls.__mro__):
+        return False
+    fields = _dataclasses.fields(cls)
+    field_names = {f.name for f in fields}
+    inst_dict = getattr(value, "__dict__", None)
+    if inst_dict is not None and not (set(inst_dict.keys()) <= field_names):
+        return False
+    for base in cls.__mro__:
+        if base is object:
+            continue
+        slots = base.__dict__.get("__slots__", ())
+        if isinstance(slots, str):
+            slots = (slots,)
+        for slot in slots:
+            if slot not in ("__dict__", "__weakref__") and slot not in field_names:
+                return False
+    for f in fields:
+        fv = getattr(value, f.name, _MISSING_FIELD)
+        if fv is _MISSING_FIELD:
+            return False
+        if not _is_frozen_scalar_or_value(fv, _depth + 1):
+            return False
+    return True
+
+def _spec(value, seen_vars=None, other_out=None):
     """What has to match for a captured graph to still answer for `value`."""
     if isinstance(value, jt.Var):
+        if seen_vars is not None:
+            key = id(value)
+            alias = seen_vars.get(key)
+            if alias is not None:
+                return ("var_alias", alias)
+            seen_vars[key] = len(seen_vars)
         return ("var", type(value), tuple(value.shape), str(value.dtype))
     if value is None or isinstance(value, (int, float, bool, str)):
+        if isinstance(value, float):
+            return ("scalar", type(value).__name__, _struct.pack(">d", float(value)))
         return ("scalar", type(value).__name__, value)
     if type(value) in (tuple, list):
-        return (type(value).__name__,) + tuple(_spec(v) for v in value)
+        return (type(value).__name__,) + tuple(_spec(v, seen_vars, other_out) for v in value)
     if type(value) is dict:
-        return ("dict",) + tuple((k, _spec(v)) for k, v in value.items())
+        return ("dict",) + tuple((k, _spec(v, seen_vars, other_out)) for k, v in value.items())
+    if _is_frozen_value_dataclass(value):
+        return ("frozen_dc", type(value), tuple((f.name, _spec(getattr(value, f.name), seen_vars, other_out)) for f in _dataclasses.fields(type(value))))
+    if other_out is not None:
+        other_out.append(value)
     return ("other", type(value).__name__, id(value))
 
 
-def _signature(args, kwargs=None):
+def _signature(args, kwargs=None, other_out=None):
+    seen_vars = {}
     if not kwargs:
-        return tuple(_spec(a) for a in args)
-    return (tuple(_spec(a) for a in args),
-            tuple((k, _spec(v)) for k, v in kwargs.items()))
+        return tuple(_spec(a, seen_vars, other_out) for a in args)
+    return (tuple(_spec(a, seen_vars, other_out) for a in args),
+            tuple((k, _spec(v, seen_vars, other_out)) for k, v in kwargs.items()))
 
 
-def _input_vars(value, out):
-    """Every Var in `value`, in the order `_map_inputs` visits them."""
+def _input_vars(value, out, _seen=None):
+    """Every unique Var in `value`, in the order `_map_inputs` first visits them."""
+    if _seen is None:
+        _seen = set()
     if isinstance(value, jt.Var):
-        out.append(value)
+        key = id(value)
+        if key not in _seen:
+            _seen.add(key)
+            out.append(value)
     elif type(value) in (tuple, list):
         for v in value:
-            _input_vars(v, out)
+            _input_vars(v, out, _seen)
     elif type(value) is dict:
         for v in value.values():
-            _input_vars(v, out)
+            _input_vars(v, out, _seen)
     return out
 
 
-def _map_inputs(value, fn):
-    """`value` with each Var replaced by `fn(var)`.
+def _map_inputs(value, fn, _memo=None):
+    """`value` with each unique Var replaced by `fn(var)` (preserving aliases).
 
     Only the plain containers are walked, the same ones `_spec` describes:
     anything else is matched by identity, so a Var hidden inside it is a
     constant of the capture, exactly as a closure variable would be.
     """
+    if _memo is None:
+        _memo = {}
     if isinstance(value, jt.Var):
-        return fn(value)
+        key = id(value)
+        mapped = _memo.get(key)
+        if mapped is None:
+            mapped = _memo[key] = fn(value)
+        return mapped
     if type(value) in (tuple, list):
-        return type(value)(_map_inputs(v, fn) for v in value)
+        return type(value)(_map_inputs(v, fn, _memo) for v in value)
     if type(value) is dict:
-        return {k: _map_inputs(v, fn) for k, v in value.items()}
+        return {k: _map_inputs(v, fn, _memo) for k, v in value.items()}
     return value
 
 
@@ -313,7 +430,10 @@ def _output_container(value, leaves, index, passthrough, active):
         children, context = node.flatten_fn(value)
         return ("pytree", node.unflatten_fn, context, [visit(child) for child in children])
     torch = sys.modules.get("torch")
-    if isinstance(value, type) or type(value) is getattr(torch, "dtype", None):
+    # Device descriptors have read-only type/index fields. Their context
+    # manager state lives on the calling thread, outside the descriptor.
+    if (isinstance(value, type) or type(value) is getattr(torch, "dtype", None)
+            or type(value) is getattr(torch, "device", None)):
         return ("const", value)
     state = _plain_output_state(value)
     if state is not None:
@@ -535,6 +655,218 @@ def _module_vars(module):
     return result
 
 
+def _iter_module_role_vars(module, role):
+    """Yield ``(qualified_name, var)`` for every registered parameter or buffer, preserving aliases."""
+    method_name = "named_parameters" if role == "param" else "named_buffers"
+    kind = "parameters" if role == "param" else "buffers"
+    fn = getattr(module, method_name, None)
+    if callable(fn):
+        try:
+            return fn(recurse=True, remove_duplicate=False)
+        except TypeError:
+            pass
+    iter_named = getattr(module, "_iter_named_vars", None)
+    if callable(iter_named):
+        return iter_named(kind, recurse=True, remove_duplicate=False)
+    if callable(fn):
+        return fn(recurse=True)
+    if role == "param":
+        params = getattr(module, "parameters", None)
+        if callable(params):
+            return ((str(i), v) for i, v in enumerate(params()))
+    return ()
+
+
+def _module_var_bindings(module):
+    """Named parameter and buffer binding snapshot, preserving shared aliases."""
+    bindings = []
+    holders = []
+    for role in ("param", "buffer"):
+        for name, v in _iter_module_role_vars(module, role):
+            if v is None:
+                bindings.append((role, name, None, None, None, None))
+            else:
+                holders.append(v)
+                bindings.append((role, name, id(v), v.id, v.var_ptr, v._saved_storage_version()))
+    return bindings, holders
+
+
+class _ModuleBindings:
+    """Guard current module attribute/container bindings and training modes.
+
+    Guarding only the captured Var holders misses attribute rebinding such as
+    ``m.bias = jt.array(...)`` or ``m.weights[0] = fresh_var``, which leaves
+    the old holder intact while routing future eager calls to the new Var.
+    Uses weak references to modules so automatic weak replays never retain a
+    module tree.
+    """
+
+    __slots__ = ("entries", "containers", "custom")
+
+    def __init__(self, module):
+        from jittor._core.module import _walk
+        entries = []
+        containers = []
+        custom = []
+        default_is_training = jt.Module.is_training
+        default_var_attrs = jt.Module._var_attrs
+        if isinstance(module, jt.Module):
+            walk_iter = _walk(module)
+        else:
+            walk_iter = (("", module),)
+        for _, child in walk_iter:
+            child_ref = weakref.ref(child)
+            attrs = getattr(child, "__dict__", None)
+            if attrs is None:
+                entries.append((child_ref, False, _training(child), None, (), (), (), ()))
+                continue
+            fast_mode = getattr(type(child), "is_training", None) is default_is_training
+            mode = bool(attrs.get("is_train", True)) if fast_mode else _training(child)
+            var_slots = []
+            mod_slots = []
+            none_slots = []
+            other_keys = []
+            for key, value in attrs.items():
+                if isinstance(value, jt.Var):
+                    var_slots.append((key, value))
+                elif isinstance(value, jt.Module):
+                    mod_slots.append((key, weakref.ref(value)))
+                elif value is None:
+                    none_slots.append(key)
+                else:
+                    other_keys.append(key)
+            entries.append((
+                child_ref,
+                fast_mode,
+                mode,
+                frozenset(attrs.keys()),
+                tuple(var_slots),
+                tuple(mod_slots),
+                tuple(none_slots),
+                tuple(other_keys),
+            ))
+            layers = attrs.get("layers")
+            if isinstance(layers, dict):
+                containers.append((
+                    child_ref,
+                    "layers",
+                    tuple(layers.keys()),
+                    tuple(weakref.ref(v) if isinstance(v, jt.Module) else v
+                          for v in layers.values()),
+                ))
+            params = attrs.get("params")
+            if isinstance(params, dict):
+                containers.append((
+                    child_ref,
+                    "params",
+                    tuple(params.keys()),
+                    tuple(params.values()),
+                ))
+            values = attrs.get("_values")
+            if isinstance(values, dict):
+                containers.append((
+                    child_ref,
+                    "_values_dict",
+                    tuple(values.keys()),
+                    tuple(values.values()),
+                ))
+            elif isinstance(values, list):
+                containers.append((
+                    child_ref,
+                    "_values_list",
+                    None,
+                    tuple(values),
+                ))
+            var_attrs_fn = getattr(type(child), "_var_attrs", None)
+            if (var_attrs_fn is not None
+                    and var_attrs_fn is not default_var_attrs
+                    and not (isinstance(params, dict) and type(child).__name__ == "ParameterList")
+                    and not (isinstance(values, (list, dict)) and "_values" in attrs)):
+                custom.append((child_ref, tuple(child._var_attrs())))
+        self.entries = tuple(entries)
+        self.containers = tuple(containers)
+        self.custom = tuple(custom)
+
+    def valid(self):
+        for (child_ref, fast_mode, mode, expected_keys,
+             var_slots, mod_slots, none_slots, other_keys) in self.entries:
+            child = child_ref()
+            if child is None:
+                return False
+            if expected_keys is None:
+                if _training(child) != mode:
+                    return False
+                continue
+            attrs = child.__dict__
+            cur_mode = bool(attrs.get("is_train", True)) if fast_mode else _training(child)
+            if cur_mode != mode:
+                return False
+            for key, expected in var_slots:
+                if attrs.get(key) is not expected:
+                    return False
+            for key, mod_ref in mod_slots:
+                mod = mod_ref()
+                if mod is None or attrs.get(key) is not mod:
+                    return False
+            for key in none_slots:
+                if attrs.get(key, _MISSING) is not None:
+                    return False
+            for key in other_keys:
+                if isinstance(attrs.get(key), (jt.Var, jt.Module)):
+                    return False
+            if attrs.keys() != expected_keys:
+                for key, value in attrs.items():
+                    if key not in expected_keys and isinstance(value, (jt.Var, jt.Module)):
+                        return False
+        for child_ref, kind, keys, expected_vals in self.containers:
+            child = child_ref()
+            if child is None:
+                return False
+            attrs = child.__dict__
+            if kind == "layers":
+                cur = attrs.get("layers")
+                if not isinstance(cur, dict) or len(cur) != len(keys) or tuple(cur.keys()) != keys:
+                    return False
+                for val, exp in zip(cur.values(), expected_vals):
+                    if isinstance(exp, weakref.ReferenceType):
+                        if val is not exp():
+                            return False
+                    elif val is not exp:
+                        return False
+            elif kind == "params":
+                cur = attrs.get("params")
+                if not isinstance(cur, dict) or len(cur) != len(keys) or tuple(cur.keys()) != keys:
+                    return False
+                for val, exp in zip(cur.values(), expected_vals):
+                    if val is not exp:
+                        return False
+            elif kind == "_values_dict":
+                cur = attrs.get("_values")
+                if not isinstance(cur, dict) or len(cur) != len(keys) or tuple(cur.keys()) != keys:
+                    return False
+                for val, exp in zip(cur.values(), expected_vals):
+                    if val is not exp:
+                        return False
+            else:
+                cur = attrs.get("_values")
+                if not isinstance(cur, list) or len(cur) != len(expected_vals):
+                    return False
+                for val, exp in zip(cur, expected_vals):
+                    if val is not exp:
+                        return False
+        for child_ref, expected_attrs in self.custom:
+            child = child_ref()
+            if child is None:
+                return False
+            cur_attrs = child._var_attrs()
+            if len(cur_attrs) != len(expected_attrs):
+                return False
+            for (k1, v1), (k2, v2) in zip(cur_attrs, expected_attrs):
+                if k1 != k2 or v1 is not v2:
+                    return False
+        return True
+
+
 def _sync_result(output):
     """Finish whatever a module returned, whatever its structure.
 
@@ -628,6 +960,7 @@ class GraphReplay:
         # engages on its own, and a recording holds every intermediate.
         self._max_retained_bytes = max_retained_bytes
         self._graph_bytes = 0
+        self._pending_out_bytes = 0
         # The device-side recording of a replay, once there is one. Replaying
         # through the executor still costs about 4 us of host time per
         # operator -- the plan walk, the per-operator scopes, the allocation
@@ -639,6 +972,9 @@ class GraphReplay:
         self._graph_host_prefix_bytes = 0
         self._graph_out = None
         self._graph_refused = None
+        self._fast_replay = None
+        self._fast_rebuilder = None
+        self._fast_input_bytes = 0
         # When to record next (a replay count), and how often a recording has
         # been dropped because a leaf it read moved.
         self._record_at = 3
@@ -647,6 +983,7 @@ class GraphReplay:
         # `jt.profile` reports these counters and any refusal for the region.
         from jittor.profiling import register_replay_source
         register_replay_source(self)
+        _live_replays.add(self)
         if example_inputs:
             self(*example_inputs)
 
@@ -661,7 +998,10 @@ class GraphReplay:
         # Without this a capture outlives everything: its nodes are marked so
         # the executor never finishes them, and nobody else knows to ask.
         try:
-            self.invalidate()
+            # Late interpreter shutdown must not recreate destroyed device plans.
+            # During normal GC, sync can reenter a frontend ContextVar update.
+            if not _runtime_exiting and not sys.is_finalizing():
+                copy_context().run(self.invalidate)
         except Exception:
             pass
 
@@ -695,9 +1035,12 @@ class GraphReplay:
         # inputs to be on the same device, but found 0 and 1".
         def private_copy(value):
             copy = _empty_like(value)
+            copy._mark_capture_dynamic()
             copy._copy_into(value)
             return copy
         private_args, private_kwargs = _map_inputs((args, kwargs), private_copy)
+        private_inputs = _input_vars((private_args, private_kwargs), [])
+        private_ptrs = [v.var_ptr for v in private_inputs]
 
         before = jt.flags.keep_graph
         # 2, not 1: the graph stays re-runnable, but an intermediate's memory
@@ -711,7 +1054,9 @@ class GraphReplay:
         # times by the view ops of channels-last activations, captured 0.5 GB
         # above its eager peak.
         flush_before = jt.flags.auto_flush_ops
+        async_flush_before = jt.flags.async_flush_ops
         jt.flags.auto_flush_ops = 0
+        jt.flags.async_flush_ops = 0
         rank_before = jt.flags.auto_compile_shapes_rank
         if rank_before > 4:
             jt.flags.auto_compile_shapes_rank = 4
@@ -720,6 +1065,11 @@ class GraphReplay:
         try:
             with _capture_barriers() as barriers, _no_auto(), jt.no_grad():
                 output = self._module(*private_args, **private_kwargs)
+                if [v.var_ptr for v in private_inputs] != private_ptrs:
+                    self._refused = (
+                        "the traced call performed an in-place storage update on a tensor "
+                        "argument, which graph replay cannot reproduce")
+                    return None
                 if barriers:
                     self._refused = "the traced call contains an opaque operation: " + barriers[0]
                     return None
@@ -747,6 +1097,12 @@ class GraphReplay:
                 private_inputs = _input_vars((private_args, private_kwargs), [])
                 guarded_leaves = [p for p in params if isinstance(p, jt.Var)]
                 _core._fold_graph_constants(outputs, private_inputs, guarded_leaves)
+                # Measure the captured call's own working set (after all inputs
+                # and parameters are materialized, with weak_sync=False and
+                # keep_graph=2 matching recording block reuse). Measuring on the
+                # earlier warm-up call included lazy parameter initializations
+                # and unrelated pending work swept by weak sync.
+                working = _WorkingSet()
                 # These vars' own graph and nothing else. A plain `sync()` is a
                 # weak sync: it also sweeps in whatever other holder vars happen
                 # to be pending, and with `keep_graph` on those become part of
@@ -754,6 +1110,7 @@ class GraphReplay:
                 # replay. Measured through nsys, a capture taken with unrelated
                 # work pending executed 219 kernels a call instead of 132.
                 jt.sync(outputs, False, False)
+                graph_bytes = max(0, working.bytes())
             if any(o.is_finished for o in outputs):
                 # Nothing outside this method has touched the graph yet, so
                 # what can have finished it is the traced call reading a value
@@ -766,6 +1123,7 @@ class GraphReplay:
         finally:
             _TRACING[0] -= 1
             jt.flags.auto_compile_shapes_rank = rank_before
+            jt.flags.async_flush_ops = async_flush_before
             jt.flags.auto_flush_ops = flush_before
             jt.flags.keep_graph = before
 
@@ -780,8 +1138,22 @@ class GraphReplay:
         # mutation changes the holder's Var or storage version, which must
         # invalidate both the captured graph and any folded constant leaves.
         cap.params = [(p, p.var_ptr, p._saved_storage_version()) for p in params]
+        cap.bindings = _ModuleBindings(self._module)
         cap.training = _training(self._module)
-        cap.signature = _signature(args, kwargs)
+        cap.amp_state = (int(jt.flags.amp_reg), _amp_context.torch_autocast_active())
+        cap.use_cuda = int(jt.flags.use_cuda)
+        cap.device_id = int(jt.flags.device_id)
+        other_objs = []
+        cap.signature = _signature(args, kwargs, other_objs)
+        other_refs = []
+        for obj in other_objs:
+            try:
+                other_refs.append((weakref.ref(obj), True))
+            except TypeError:
+                other_refs.append((obj, False))
+        cap.other_refs = tuple(other_refs)
+        cap.graph_bytes = graph_bytes
+        cap.output_bytes = sum(o.numel() * _element_size(o.dtype) for o in outputs)
         return cap
 
     # -- guards --------------------------------------------------------
@@ -795,10 +1167,25 @@ class GraphReplay:
         for output in cap.outputs:
             if output.is_finished:
                 return "the captured graph was finished, most likely by a read"
-        if _signature(args, kwargs) != cap.signature:
+        cur_others = []
+        if _signature(args, kwargs, cur_others) != cap.signature:
             return "the inputs changed shape or dtype"
+        if len(cur_others) != len(cap.other_refs):
+            return "an identity-keyed argument changed since the graph was captured"
+        for cur_obj, (ref, is_weak) in zip(cur_others, cap.other_refs):
+            saved = ref() if is_weak else ref
+            if saved is not cur_obj:
+                return "an identity-keyed argument changed since the graph was captured"
+        if (int(jt.flags.amp_reg), _amp_context.torch_autocast_active()) != cap.amp_state:
+            return "the AMP or autocast state changed since the graph was captured"
+        if int(jt.flags.use_cuda) != cap.use_cuda:
+            return "use_cuda changed since the graph was captured"
+        if cap.use_cuda and int(jt.flags.device_id) != cap.device_id:
+            return "device_id changed since the graph was captured"
         if _training(self._module) != cap.training:
             return "the module changed training mode"
+        if not cap.bindings.valid():
+            return "a parameter, buffer, or submodule binding changed since the graph was captured"
         for holder, ptr, ver in cap.params:
             if holder.var_ptr != ptr or holder._saved_storage_version() != ver:
                 return "a parameter or buffer was replaced since the graph was captured"
@@ -936,7 +1323,6 @@ class GraphReplay:
                 "over the %.1f MiB allowed" %
                 ((self._graph_bytes + prefix_bytes) / 2**20, limit / 2**20))
             return False
-        outs = [_empty_like(o) for o in cap.outputs]
         before = jt.flags.keep_graph
         rank_before = jt.flags.auto_compile_shapes_rank
         # 2, as for a replay: an intermediate's memory goes back after its
@@ -948,11 +1334,38 @@ class GraphReplay:
         jt.flags.keep_graph = 2
         if rank_before > 4:
             jt.flags.auto_compile_shapes_rank = 4
-        handle = 0
         try:
             # Drain first: the recording must contain the step, not the
-            # backlog in front of it.
+            # backlog in front of it, and ensure kept output buffers are live
+            # before inspecting direct-output eligibility.
             jt.sync(cap.outputs, True, False)
+        except Exception as exc:
+            self._graph_refused = f"recording raised {type(exc).__name__}: {exc}"
+            return False
+        finally:
+            jt.flags.auto_compile_shapes_rank = rank_before
+            jt.flags.keep_graph = before
+
+        out_ids = {id(o) for o in cap.outputs}
+        protected_base = (
+            list(cap.inputs)
+            + [p for p, _, _ in cap.params]
+            + [v for v in _core._step_leaf_holders(cap.outputs) if id(v) not in out_ids]
+        )
+        direct_ptrs = []
+        outs = []
+        for idx, o in enumerate(cap.outputs):
+            prot = protected_base + [other for j, other in enumerate(cap.outputs) if j != idx]
+            ptr = _core._cuda_graph_direct_output_ptr(o, prot)
+            direct_ptrs.append(ptr)
+            outs.append(None if ptr else _empty_like(o))
+
+        jt.flags.keep_graph = 2
+        if rank_before > 4:
+            jt.flags.auto_compile_shapes_rank = 4
+        handle = 0
+        direct_moved = False
+        try:
             began = (_core.graph_capture_begin_host_prefix(cap.outputs) if host
                      else _core.graph_capture_begin())
             if not began:
@@ -960,9 +1373,16 @@ class GraphReplay:
                 return False
             try:
                 jt.sync(cap.outputs, False, False)
-                # Inside the recording, so a launch leaves the answer here.
-                for out, src in zip(outs, cap.outputs):
-                    out._copy_into(src, False)
+                # Inside the recording: direct outputs stay in their kept
+                # buffers with zero in-graph copy; non-direct outputs copy
+                # into wrapper-owned staging buffers.
+                for out, src, ptr in zip(outs, cap.outputs, direct_ptrs):
+                    if ptr:
+                        if _core._cuda_graph_direct_output_ptr(src, None) != ptr:
+                            direct_moved = True
+                            break
+                    else:
+                        out._copy_into(src, False)
             finally:
                 handle = _core.graph_capture_end()
         except Exception as exc:            # a capture poisons its stream
@@ -985,6 +1405,18 @@ class GraphReplay:
                 refusal = refusal[len("retryable: "):]
             self._graph_refused = refusal or "the recording contained no device work"
             return False
+        if direct_moved:
+            _core.graph_release(handle)
+            self._graph_refused = "direct graph output moved during recording"
+            return False
+        for idx, (src, ptr) in enumerate(zip(cap.outputs, direct_ptrs)):
+            if ptr:
+                ready = _core._make_ready_cuda_graph_output(src)
+                if ready is None:
+                    _core.graph_release(handle)
+                    self._graph_refused = "direct graph output could not be aliased"
+                    return False
+                outs[idx] = ready
         self._cuda_graph = handle
         self._graph_has_host_prefix = bool(host)
         self._graph_host_prefix_bytes = prefix_bytes if host else 0
@@ -1005,7 +1437,42 @@ class GraphReplay:
         self._drop_recording()
         return False
 
+    def _build_fast_replay(self, cap, args, kwargs):
+        self._fast_replay = None
+        self._fast_rebuilder = None
+        self._fast_input_bytes = 0
+        if (not self._cuda_graph or self._graph_out is None
+                or self._graph_has_host_prefix or cap.host_inputs
+                or cap.bindings.custom or _BUILD_FAST_GRAPH_REPLAY is None):
+            return
+        template = cap.template
+        n_outs = len(self._graph_out)
+        if template == ("var", 0) and n_outs == 1:
+            output_kind = 0
+        elif (isinstance(template, tuple) and len(template) == 3
+              and template[0] == "seq" and template[1] in (tuple, list)
+              and len(template[2]) == n_outs
+              and all(child == ("var", i) for i, child in enumerate(template[2]))):
+            output_kind = 1 if template[1] is tuple else 2
+        else:
+            output_kind = 3
+        cap_obj = _BUILD_FAST_GRAPH_REPLAY(
+            self._cuda_graph, args, kwargs if kwargs else None,
+            cap.inputs, cap.outputs, self._graph_out,
+            cap.params, cap.bindings.entries, cap.bindings.containers,
+            jt.Module, _amp_context._state,
+            int(cap.amp_state[0]), bool(cap.amp_state[1]),
+            int(cap.output_bytes), output_kind)
+        if cap_obj is not None:
+            self._fast_replay = cap_obj
+            self._fast_rebuilder = _compile_rebuilder(template) if output_kind == 3 else None
+            self._fast_input_bytes = sum(
+                v.numel() * _element_size(v.dtype) for v in cap.inputs)
+
     def _drop_recording(self):
+        self._fast_replay = None
+        self._fast_rebuilder = None
+        self._fast_input_bytes = 0
         _core.graph_release(self._cuda_graph)
         self._cuda_graph = 0
         self._graph_has_host_prefix = False
@@ -1024,10 +1491,21 @@ class GraphReplay:
         # rewritten; the host is otherwise free to run ahead of the device.
         if self._cuda_graph and cap.host_inputs:
             _core.graph_wait()
-        # Always, not "unless it is the same Var": the copy is what the graph
-        # re-executes for, and the capture reads buffers no caller holds.
-        for captured, given in zip(cap.inputs, _input_vars((args, kwargs or {}), [])):
-            captured._copy_into(given)
+        given_list = _input_vars((args, kwargs or {}), [])
+        # When replaying a CUDA graph while a non-default user stream is active,
+        # materialize pending inputs and allocate fresh output buffers on the
+        # active user stream first, then wrap the entire replay transaction
+        # (input copies + graph launch + output copies) inside one PTDS relay.
+        ptds_dev = -1
+        ptds_entered = False
+        if (self._cuda_graph and _CUDA_USER_STREAM_GET_CURRENT is not None
+                and _CUDA_LEGACY_PTDS_ENTER is not None):
+            cur_dev = int(jt.current_device())
+            if cur_dev >= 0 and _CUDA_USER_STREAM_GET_CURRENT(cur_dev):
+                pending_in = [g for g in given_list if not g.is_finished]
+                if pending_in:
+                    jt.sync(pending_in, False, False)
+                ptds_dev = cur_dev
 
         # Fresh Vars, so the answer is the caller's to keep. Allocating them
         # per call is free as long as they are not waited on: `_empty_like`
@@ -1044,46 +1522,71 @@ class GraphReplay:
         # `model(x).sync(False)`, which is how an inference loop is written,
         # then destroyed the capture on every single call: 13 captures for 14
         # replays, and the whole thing 3.5x slower than eager.
+        # Replay bypasses lazy op construction, so post-replay pending ops
+        # (such as `.sum()` or `.argmax()` chained onto large outputs) do not
+        # trip `auto_flush_ops` on their own and would otherwise pin every
+        # previous replay's output buffer until an explicit sync. Flush
+        # pending non-kept roots non-blockingly before staging fresh output
+        # buffers once cumulative replay output bytes cross `auto_flush_bytes`.
+        if self._pending_out_bytes >= (1 << 20):
+            flush_bytes = flags.auto_flush_bytes
+            if (flush_bytes > 0 and flags.auto_flush_ops > 0
+                    and self._pending_out_bytes >= flush_bytes):
+                self._pending_out_bytes = 0
+                if _FLUSH_PENDING_NON_KEPT is not None:
+                    _FLUSH_PENDING_NON_KEPT()
         outs = [_empty_like(o) for o in cap.outputs]
+        self._pending_out_bytes += cap.output_bytes
 
-        # A recorded device graph re-issues the whole step with one call. The
-        # input copies above are on the same stream, so they are ordered ahead
-        # of it without a wait.
-        recorded = False
-        if self._cuda_graph and self._recording_still_valid():
-            if self._graph_has_host_prefix:
-                recorded = _core.graph_launch_host_prefix(self._cuda_graph)
-                if not recorded:
-                    # The CPU prefix has already run, but its device destination
-                    # moved. Destroy the stale photograph before ordinary replay.
-                    self._drop_recording()
-            else:
-                _core.graph_launch(self._cuda_graph)
-                recorded = True
-        if recorded:
-            # `sync_src=False`: the launch already produced the bytes, and
-            # syncing the captured outputs would run the whole graph again
-            # through the executor -- which is exactly what the recording is
-            # there to avoid.
-            for out, src in zip(outs, self._graph_out):
-                out._copy_into(src, False)
-            self.stats["graph"] += 1
-            return _rebuild(cap.template, outs)
-        before = jt.flags.keep_graph
-        rank_before = jt.flags.auto_compile_shapes_rank
-        jt.flags.keep_graph = 2
-        if rank_before > 4:
-            jt.flags.auto_compile_shapes_rank = 4
+        if ptds_dev >= 0:
+            ptds_entered = bool(_CUDA_LEGACY_PTDS_ENTER(ptds_dev))
         try:
-            # Syncing the captured outputs is what re-runs the graph, once
-            # for all of them; the copies build no op, so it does not grow.
-            jt.sync(cap.outputs, False, False)
-            for out, src in zip(outs, cap.outputs):
-                out._copy_into(src, False)
+            # Always, not "unless it is the same Var": the copy is what the graph
+            # re-executes for, and the capture reads buffers no caller holds.
+            for captured, given in zip(cap.inputs, given_list):
+                captured._copy_into(given)
+
+            # A recorded device graph re-issues the whole step with one call. The
+            # input copies above are on the same stream (PTDS), so they are
+            # ordered ahead of it without a host wait.
+            recorded = False
+            if self._cuda_graph and self._recording_still_valid():
+                if self._graph_has_host_prefix:
+                    recorded = _core.graph_launch_host_prefix(self._cuda_graph)
+                    if not recorded:
+                        # The CPU prefix has already run, but its device destination
+                        # moved. Destroy the stale photograph before ordinary replay.
+                        self._drop_recording()
+                else:
+                    _core.graph_launch(self._cuda_graph)
+                    recorded = True
+            if recorded:
+                # `sync_src=False`: the launch already produced the bytes, and
+                # syncing the captured outputs would run the whole graph again
+                # through the executor -- which is exactly what the recording is
+                # there to avoid.
+                for out, src in zip(outs, self._graph_out):
+                    out._copy_into(src, False)
+                self.stats["graph"] += 1
+                return _rebuild(cap.template, outs)
+            before = jt.flags.keep_graph
+            rank_before = jt.flags.auto_compile_shapes_rank
+            jt.flags.keep_graph = 2
+            if rank_before > 4:
+                jt.flags.auto_compile_shapes_rank = 4
+            try:
+                # Syncing the captured outputs is what re-runs the graph, once
+                # for all of them; the copies build no op, so it does not grow.
+                jt.sync(cap.outputs, False, False)
+                for out, src in zip(outs, cap.outputs):
+                    out._copy_into(src, False)
+            finally:
+                jt.flags.auto_compile_shapes_rank = rank_before
+                jt.flags.keep_graph = before
+            return _rebuild(cap.template, outs)
         finally:
-            jt.flags.auto_compile_shapes_rank = rank_before
-            jt.flags.keep_graph = before
-        return _rebuild(cap.template, outs)
+            if ptds_entered:
+                _CUDA_LEGACY_PTDS_LEAVE(ptds_dev)
 
     def _eager(self, args, kwargs):
         self.stats["rebuilt"] += 1
@@ -1091,6 +1594,14 @@ class GraphReplay:
             return self._module(*args, **kwargs)
 
     def __call__(self, *args, **kwargs):
+        fast = self._fast_replay
+        if fast is not None and _TRY_FAST_GRAPH_REPLAY is not None:
+            out = _TRY_FAST_GRAPH_REPLAY(fast, args, kwargs if kwargs else None)
+            if out is not None:
+                self.stats["replayed"] += 1
+                self.stats["graph"] += 1
+                rebuilder = self._fast_rebuilder
+                return rebuilder(out) if rebuilder is not None else out
         # The outer device capture owns ordinary lazy operators for this call.
         if _core.graph_capture_active():
             return self._eager(args, kwargs)
@@ -1109,7 +1620,9 @@ class GraphReplay:
             # buffer the module builds lazily, so the capture that follows has
             # nothing pending underneath it.
             argument_state = (_signature(args, kwargs), _host_state((args, kwargs)))
-            working = _WorkingSet()
+            given_inputs = _input_vars((args, kwargs), [])
+            input_versions = [(v.var_ptr, v._saved_storage_version()) for v in given_inputs]
+            mod_bindings, _mod_holders_before = _module_var_bindings(self._module)
             with _capture_barriers() as barriers, _no_auto(), jt.no_grad():
                 result = self._module(*args, **kwargs)
                 _sync_result(result)
@@ -1124,14 +1637,27 @@ class GraphReplay:
                 self._refused = "the warm-up modified Python argument state, which graph replay cannot reproduce"
                 self.stats["rebuilt"] += 1
                 return result
-            # What a device recording of this graph would hold.
-            self._graph_bytes = working.bytes()
+            if [(v.var_ptr, v._saved_storage_version()) for v in given_inputs] != input_versions:
+                self._refused = (
+                    "the warm-up performed an in-place storage update on a tensor "
+                    "argument, which graph replay cannot reproduce")
+                self.stats["rebuilt"] += 1
+                return result
+            after_mod_bindings, _mod_holders_after = _module_var_bindings(self._module)
+            if after_mod_bindings != mod_bindings:
+                self._refused = (
+                    "the warm-up updated a module parameter or buffer, "
+                    "which graph replay cannot reproduce")
+                self.stats["rebuilt"] += 1
+                return result
             cap = self._capture = self._capture_now(args, kwargs)
             self.stats["captured"] += 1
             if cap is None:
                 # The warm-up already computed this call's answer.
                 self.stats["rebuilt"] += 1
                 return result
+            # What a device recording of this graph would hold.
+            self._graph_bytes = cap.graph_bytes
             if self._worth_it is None:
                 self._measure(args, kwargs)
                 if self._refused is not None:
@@ -1141,6 +1667,7 @@ class GraphReplay:
                 self.stats["captured"] += 1
                 if cap is None:
                     return self._eager(args, kwargs)
+                self._graph_bytes = cap.graph_bytes
 
         # The results are copies, not the captured Vars: reading a captured
         # output directly would finish the graph -- `clone()` here finished it
@@ -1161,8 +1688,32 @@ class GraphReplay:
                     "a recording would keep %.1f MiB alive, over the %.1f MiB "
                     "allowed" % (self._graph_bytes / 2**20, limit / 2**20))
             else:
-                self._record_cuda_graph(cap)
+                if self._record_cuda_graph(cap):
+                    self._build_fast_replay(cap, args, kwargs)
         return out
+
+    def _detach_capture(self):
+        # The recording points into this graph's buffers, so it dies with it.
+        self._fast_replay = None
+        self._fast_rebuilder = None
+        self._fast_input_bytes = 0
+        if self._cuda_graph:
+            _core.graph_release(self._cuda_graph)
+            self._cuda_graph = 0
+        self._graph_has_host_prefix = False
+        self._graph_host_prefix_bytes = 0
+        self._graph_out = None
+        self._graph_refused = None
+        self._pending_out_bytes = 0
+        cap, self._capture = self._capture, None
+        return cap
+
+    def _discard_capture_without_execution(self):
+        cap = self._detach_capture()
+        if cap is not None:
+            for output in cap.outputs:
+                if not output.is_finished:
+                    output._release_kept()
 
     def invalidate(self):
         """Release the captured graph; the next call captures again.
@@ -1177,23 +1728,28 @@ class GraphReplay:
         extra execution per invalidation, which is the price of not leaving a
         zombie behind.
         """
-        # The recording points into this graph's buffers, so it dies with it.
-        if self._cuda_graph:
-            _core.graph_release(self._cuda_graph)
-            self._cuda_graph = 0
-        self._graph_has_host_prefix = False
-        self._graph_host_prefix_bytes = 0
-        self._graph_out = None
-        self._graph_refused = None
-        cap, self._capture = self._capture, None
+        if _runtime_exiting:
+            return
+        cap = self._detach_capture()
         if cap is None:
             return
         pending = [o for o in cap.outputs if not o.is_finished]
         if not pending:
             return
         before = jt.flags.keep_graph
+        before_cuda = int(jt.flags.use_cuda)
+        before_device = int(jt.flags.device_id)
+        cap_cuda = getattr(cap, "use_cuda", before_cuda)
+        cap_device = getattr(cap, "device_id", before_device)
         jt.flags.keep_graph = 0
         try:
+            # Retire the kept graph on the backend/device it was captured for;
+            # invalidating a CUDA capture after leaving `flag_scope(use_cuda=1)`
+            # would otherwise execute CUDA-only ops against migrated CPU storage.
+            if cap_cuda != before_cuda:
+                jt.flags.use_cuda = cap_cuda
+            if cap_cuda and cap_device >= 0 and int(jt.flags.device_id) != cap_device:
+                jt.flags.device_id = cap_device
             # Take the mark off first: a marked node is never finished, by
             # design, so the sync below would otherwise run the graph and
             # leave it exactly as it was.
@@ -1206,7 +1762,15 @@ class GraphReplay:
             # whatever call happened to notice the capture was stale.
             pass
         finally:
-            jt.flags.keep_graph = before
+            try:
+                if int(jt.flags.use_cuda) != before_cuda:
+                    jt.flags.use_cuda = before_cuda
+            finally:
+                try:
+                    if int(jt.flags.device_id) != before_device:
+                        jt.flags.device_id = before_device
+                finally:
+                    jt.flags.keep_graph = before
 
     @property
     def refused(self):
@@ -1279,7 +1843,7 @@ def _stateful_call(module, state, args, kw, objects, nbytes=0):
         entry.last = None
     entries[signature] = entry
     state.previous = signature
-    if entry.step is not None and entry.step.refused is not None:
+    if entry.refused or (entry.step is not None and entry.step.refused is not None):
         # Refused for good; running it as written needs no wrapper.
         return None
     entry.nbytes = nbytes
@@ -1297,7 +1861,7 @@ class _StatefulCall:
     that is never captured must not outlive its `generate`.
     """
 
-    __slots__ = ("module_ref", "auto", "signature", "refs", "objects", "last", "step", "nbytes")
+    __slots__ = ("module_ref", "auto", "signature", "refs", "objects", "last", "step", "nbytes", "refused")
 
     def __init__(self, module, auto, signature, objects, nbytes=0):
         self.module_ref = weakref.ref(module)
@@ -1308,6 +1872,7 @@ class _StatefulCall:
         self.objects = None
         self.last = None
         self.step = None
+        self.refused = None
         self.nbytes = nbytes
 
     def holds(self, objects):
@@ -1329,6 +1894,14 @@ class _StatefulCall:
             return result
         self.auto.unstable = 0
         if before == self.last:
+            # We already have an eager result for this stable signature.
+            # Check it before recording a whole step (and compiling capture
+            # kernels) only to discover that replay cannot rebuild the result.
+            try:
+                _output_template(result, [], {}, _object_ids((args, kw)))
+            except _Unreplayable as exc:
+                self.refused = str(exc)
+                return result
             from .step_capture import _PolicyStep
             self.step = _PolicyStep(module, self.signature,
                                     jt.flags.auto_graph_replay_retain_bytes)
@@ -1418,7 +1991,7 @@ _HOST_STATE_LIMIT = 4096
 
 class _AutoState:
     __slots__ = ("signature", "seen", "replay", "recaptures", "give_up",
-                 "entries", "unstable", "previous", "retain_bytes")
+                 "entries", "unstable", "previous", "retain_bytes", "arg_misses")
 
     def __init__(self):
         self.signature = None
@@ -1432,6 +2005,7 @@ class _AutoState:
         # The signature of the last call that passed objects.
         self.previous = None
         self.retain_bytes = None
+        self.arg_misses = 0
 
 
 def _element_size(dtype):
@@ -1482,6 +2056,8 @@ def _auto_inputs(value, found, objects):
         return sum(_auto_inputs(v, found, objects) for v in value)
     if kind is dict:
         return sum(_auto_inputs(v, found, objects) for v in value.values())
+    if _is_frozen_value_dataclass(value):
+        return 0
     objects.append(value)
     return 0
 
@@ -1561,8 +2137,14 @@ def _walk_host_state(value, out, seen, vars_out):
         out.append(key)
         return
     attrs = getattr(value, "__dict__", None)
-    slots = [name for cls in kind.__mro__ for name in getattr(cls, "__slots__", ())
-             if name not in ("__dict__", "__weakref__")]
+    slots = []
+    for cls in kind.__mro__:
+        raw_slots = getattr(cls, "__slots__", ())
+        if isinstance(raw_slots, str):
+            raw_slots = (raw_slots,)
+        for name in raw_slots:
+            if name not in ("__dict__", "__weakref__"):
+                slots.append(name)
     if attrs is None and not slots:
         # Opaque: a number type, a dtype, a device. Identity is all there is.
         out.append(key)
@@ -1579,6 +2161,38 @@ def _walk_host_state(value, out, seen, vars_out):
 
 #: An unset slot, for `_walk_host_state`.
 _MISSING = object()
+_NO_AUTO_FAST = object()
+
+
+def try_fast_auto_replay(module, args, kw):
+    """Single-call C++ fast path for auto_graph_replay hits (avoids double guard check)."""
+    flags = jt.flags
+    if not flags.no_grad or _core.graph_capture_active():
+        return _NO_AUTO_FAST
+    attributes = module.__dict__
+    # Route instance forward overrides through auto_replay_for so it can
+    # retire a previously captured graph before running Python side effects.
+    if "forward" in attributes:
+        return _NO_AUTO_FAST
+    if "base_model" in attributes and "_peft_config" in attributes:
+        return _NO_AUTO_FAST
+    state = attributes.get("_auto_graph_replay")
+    if (state is None or state.give_up
+            or state.retain_bytes != flags.auto_graph_replay_retain_bytes):
+        return _NO_AUTO_FAST
+    replay = state.replay
+    if (replay is None or replay._fast_replay is None
+            or replay._fast_input_bytes > flags.auto_graph_replay_bytes
+            or _TRY_FAST_GRAPH_REPLAY is None):
+        return _NO_AUTO_FAST
+    out = _TRY_FAST_GRAPH_REPLAY(replay._fast_replay, args, kw if kw else None)
+    if out is None:
+        return _NO_AUTO_FAST
+    state.seen += 1
+    replay.stats["replayed"] += 1
+    replay.stats["graph"] += 1
+    rebuilder = replay._fast_rebuilder
+    return rebuilder(out) if rebuilder is not None else out
 
 
 def auto_replay_for(module, args, kw):
@@ -1597,20 +2211,36 @@ def auto_replay_for(module, args, kw):
     # Automatic replay cannot observe this host-side control state.  Keep
     # explicit graph_replay/torch.compile opt-in available to the caller.
     attributes = module.__dict__
+    # A per-instance forward may contain ordinary Python observation/control
+    # state. Capturing it repeats those effects; replaying an earlier graph
+    # skips it altogether. Retire that graph and keep the eager public call.
+    if "forward" in attributes:
+        reset_auto_replay(module)
+        return None
     if "base_model" in attributes and "_peft_config" in attributes:
         return None
     state = attributes.get("_auto_graph_replay")
+    if state is not None and state.give_up:
+        return None
     retain_bytes = flags.auto_graph_replay_retain_bytes
-    if (state is not None and not state.give_up and state.retain_bytes == retain_bytes
-            and state.previous is not None):
-        prev_entry = state.entries.get(state.previous)
-        if (prev_entry is not None and prev_entry.step is not None
-                and prev_entry.step._fast_replay is not None
-                and prev_entry.nbytes <= flags.auto_graph_replay_bytes):
-            if (_MATCH_FAST_CUDA_STEP_REPLAY_ARGS is not None
-                    and _MATCH_FAST_CUDA_STEP_REPLAY_ARGS(
-                        prev_entry.step._fast_replay, args, kw if kw else None)):
-                return prev_entry.step
+    if (state is not None and not state.give_up and state.retain_bytes == retain_bytes):
+        replay = state.replay
+        if (replay is not None and replay._fast_replay is not None
+                and replay._fast_input_bytes <= flags.auto_graph_replay_bytes
+                and _CHECK_FAST_GRAPH_REPLAY_AUTO is not None
+                and _CHECK_FAST_GRAPH_REPLAY_AUTO(
+                    replay._fast_replay, args, kw if kw else None)):
+            state.seen += 1
+            return replay
+        if state.previous is not None:
+            prev_entry = state.entries.get(state.previous)
+            if (prev_entry is not None and prev_entry.step is not None
+                    and prev_entry.step._fast_replay is not None
+                    and prev_entry.nbytes <= flags.auto_graph_replay_bytes):
+                if (_MATCH_FAST_CUDA_STEP_REPLAY_ARGS is not None
+                        and _MATCH_FAST_CUDA_STEP_REPLAY_ARGS(
+                            prev_entry.step._fast_replay, args, kw if kw else None)):
+                    return prev_entry.step
     found = _auto_arguments(args, kw)
     if found is None:
         return None
@@ -1644,10 +2274,24 @@ def auto_replay_for(module, args, kw):
     # parameter/buffer holders too. A live capture already owns this list, so
     # steady calls need no second traversal of the module tree.
     capture = state.replay._capture if state.replay is not None else None
-    holders = (p for p, _, _ in capture.params) if capture is not None else _module_vars(module)
-    signature = (_signature(args, kw),
+    arg_sig = _signature(args, kw)
+    prev_sig = state.signature
+    # When argument signatures change on consecutive calls (e.g. advancing KV
+    # cache position or varying sequence lengths), skip walking the full module
+    # parameter tree until the input signature stabilizes again.
+    if capture is None and prev_sig is not None and arg_sig != prev_sig[0]:
+        state.arg_misses += 1
+        if state.arg_misses >= 2:
+            state.signature = (arg_sig, None)
+            state.seen = 1
+            return None
+    elif prev_sig is not None and arg_sig == prev_sig[0]:
+        state.arg_misses = 0
+    bindings_valid = capture is not None and capture.bindings.valid()
+    holders = (p for p, _, _ in capture.params) if bindings_valid else _module_vars(module)
+    signature = (arg_sig,
                  tuple((id(p), p.var_ptr, p._saved_storage_version()) for p in holders))
-    if signature != state.signature:
+    if (capture is not None and not bindings_valid) or signature != prev_sig:
         state.signature = signature
         state.seen = 1
         if state.replay is not None:

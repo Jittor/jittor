@@ -10,9 +10,6 @@
 #include "nccl_broadcast_op.h"
 #include "utils/str_utils.h"
 
-#include <nccl.h>
-#include <cuda_runtime.h>
-#include "helper_cuda.h"
 #include "nccl_wrapper.h"
 #include "ops/op_register.h"
 namespace jittor {
@@ -47,7 +44,7 @@ void NcclBroadcastOp::jit_run() {
     auto* __restrict__ xp = x->ptr<Tx>();
     auto* __restrict__ yp = y->ptr<Tx>();
     auto stream = nccl_stream_begin();
-    checkCudaErrors(ncclBroadcast(
+    checkNcclErrors(ncclBroadcast(
         xp, yp, y->num, nccl_broadcast_dtype(x->dtype()), root,
         nccl_process_group_comm(group_id), stream));
     nccl_stream_end(x, y);

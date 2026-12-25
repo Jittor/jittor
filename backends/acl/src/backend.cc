@@ -2,10 +2,12 @@
 #include "acl_runtime.h"
 #include "acl_jittor.h"
 #include "acl_workspace.h"
+#include "core/var.h"
 #include "runtime/backend.h"
 #include "runtime/backend_streams.h"
 #include "runtime/device_state.h"
 #include "mem/allocator.h"
+#include "mem/mem_info.h"
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -23,6 +25,8 @@
 namespace jittor {
 
 EXTERN_LIB void init_acl_ops();
+void acl_eager_adamw_clear() noexcept;
+void acl_binary_scalar_pool_clear() noexcept;
 
 namespace {
 
@@ -50,9 +54,12 @@ struct StreamRecord { int device; bool subscribed = false; };
 struct EventRecord { int device; bool timing; aclrtStream recorded_on = nullptr; };
 struct MemoryRecord { int device; BackendMemoryKind kind; };
 
+constexpr aclError kAclErrorRepeatInitialize = static_cast<aclError>(100002);
+
 struct AclState {
     std::recursive_mutex mutex;
     bool initialized = false;
+    bool owns_acl_runtime = false;
     bool shutdown = false;
     bool drained = false;
     bool resources_closed = false;
@@ -91,6 +98,7 @@ constexpr int kFastDeviceSlots = 64;
 std::atomic<bool> backend_ready{false};
 std::atomic<int> ready_device_count{0};
 std::atomic<void*> fast_compute_stream[kFastDeviceSlots];
+std::atomic<uint64_t> touched_device_mask{0};
 
 // With exactly one visible ACL device the current device cannot move.
 // aclrtSetDevice rejects any index at or above the visible count, so every
@@ -141,7 +149,16 @@ void initialize_locked() {
     std::lock_guard<std::recursive_mutex> guard(owner.mutex);
     USER_CHECK(!owner.shutdown) << "ACL backend has been shut down";
     if (owner.initialized) { publish_fast_state(true, owner.count); return; }
-    check_acl(aclInit(nullptr), "aclInit");
+    bool owned_init = false;
+    {
+        auto _st = aclInit(nullptr);
+        if (_st == ACL_SUCCESS) {
+            owned_init = true;
+        } else if (_st != kAclErrorRepeatInitialize) {
+            check_acl(_st, "aclInit");
+        }
+    }
+    owner.owns_acl_runtime = owned_init;
     try {
         uint32_t count = 0;
         check_acl(aclrtGetDeviceCount(&count), "aclrtGetDeviceCount");
@@ -151,12 +168,21 @@ void initialize_locked() {
             int device = initial_device(count);
             check_acl(aclrtSetDevice(device), "aclrtSetDevice");
             owner.touched.insert(device);
+            if (unsigned(device) < 64u)
+                touched_device_mask.fetch_or(1ull << device, std::memory_order_release);
             runtime_device_state().current_device = runtime_device_state().device_id = device;
+            if (count == 1) {
+                device_cache.device = device;
+                device_cache.epoch = device_epoch.load(std::memory_order_acquire);
+            }
         }
         owner.initialized = true;
         publish_fast_state(true, owner.count);
     } catch (...) {
-        report_acl(aclFinalize(), "aclFinalize after failed initialization");
+        if (owned_init) {
+            report_acl(aclFinalize(), "aclFinalize after failed initialization");
+        }
+        owner.owns_acl_runtime = false;
         throw;
     }
 }
@@ -170,13 +196,37 @@ void validate_device(int device) {
 
 template<class Function>
 void on_device(int device, Function&& function) {
+    // Lock-free single-device fast path: when only one visible device exists,
+    // this thread has confirmed its context for the current epoch, and the
+    // device is already recorded in `touched`, neither the context nor
+    // `touched` can change until shutdown bumps device_epoch.
+    const uint32_t epoch = device_epoch.load(std::memory_order_acquire);
+    if (device == 0
+            && backend_ready.load(std::memory_order_acquire)
+            && device_cache.epoch == epoch && device_cache.device == 0
+            && ready_device_count.load(std::memory_order_relaxed) == 1
+            && (touched_device_mask.load(std::memory_order_acquire) & 1ull)) {
+        function();
+        return;
+    }
+    const uint32_t sampled_epoch = device_epoch.load(std::memory_order_acquire);
     validate_device(device);
     int32_t previous = -1;
     check_acl(aclrtGetDevice(&previous), "aclrtGetDevice");
     if (previous != device) check_acl(aclrtSetDevice(device), "aclrtSetDevice");
-    {
+    if (unsigned(device) >= 64u
+            || !(touched_device_mask.load(std::memory_order_acquire) & (1ull << device))) {
         std::lock_guard<std::recursive_mutex> guard(state().mutex);
         state().touched.insert(device);
+        if (unsigned(device) < 64u)
+            touched_device_mask.fetch_or(1ull << device, std::memory_order_release);
+    }
+    if (device == 0
+            && backend_ready.load(std::memory_order_acquire)
+            && ready_device_count.load(std::memory_order_relaxed) == 1
+            && device_epoch.load(std::memory_order_acquire) == sampled_epoch) {
+        device_cache.device = 0;
+        device_cache.epoch = sampled_epoch;
     }
     try {
         function();
@@ -215,6 +265,7 @@ void check_callback_failure() {
 int device_count() { initialize(); return ready_device_count.load(std::memory_order_relaxed); }
 
 void set_device(int device) {
+    const uint32_t sampled_epoch = device_epoch.load(std::memory_order_acquire);
     validate_device(device);
     int32_t previous = -1;
     // A thread that has never bound a device has no context, and asking which
@@ -227,9 +278,18 @@ void set_device(int device) {
     if (previous != device) check_acl(aclrtSetDevice(device), "aclrtSetDevice");
     auto& runtime = runtime_device_state();
     runtime.current_device = runtime.device_id = device;
-    {
+    if (unsigned(device) >= 64u
+            || !(touched_device_mask.load(std::memory_order_acquire) & (1ull << device))) {
         std::lock_guard<std::recursive_mutex> guard(state().mutex);
         state().touched.insert(device);
+        if (unsigned(device) < 64u)
+            touched_device_mask.fetch_or(1ull << device, std::memory_order_release);
+    }
+    if (backend_ready.load(std::memory_order_acquire)
+            && ready_device_count.load(std::memory_order_relaxed) == 1
+            && device_epoch.load(std::memory_order_acquire) == sampled_epoch) {
+        device_cache.device = device;
+        device_cache.epoch = sampled_epoch;
     }
     if (previous == device) return;
     try {
@@ -250,6 +310,10 @@ void validate_stream(BackendStream stream) {
     initialize();
     USER_CHECK(stream.device.backend == BackendId::Acl && stream.handle)
         << "Expected an ACL stream";
+    const int dev = stream.device.index;
+    if (unsigned(dev) < unsigned(kFastDeviceSlots)
+            && fast_compute_stream[dev].load(std::memory_order_acquire) == stream.handle)
+        return;
     std::lock_guard<std::recursive_mutex> guard(state().mutex);
     auto found = state().streams.find(static_cast<aclrtStream>(stream.handle));
     USER_CHECK(found != state().streams.end() && found->second.device == stream.device.index)
@@ -306,12 +370,15 @@ void* compute_stream(int device) {
 // A capture that cannot start or close is not an error: the caller keeps
 // launching operator by operator, as it did before.
 std::atomic<int> live_graphs{0};
+std::atomic<int> capturing_graphs{0};
 
 // The last graph gone: what was kept for the recordings can go too.
 void graph_gone() {
-    if (live_graphs.fetch_sub(1) != 1) return;
+    if (live_graphs.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
     acl_workspace_release_retired();
     acl_scalar_cache_release_retired();
+    acl_foreach_coefficients_release_retired();
+    acl_adamw_descs_release_retired();
 }
 
 bool graph_capture_begin(int device) {
@@ -327,7 +394,10 @@ bool graph_capture_begin(int device) {
     });
     // Counted from the start of the recording: what the recording reads has
     // to be kept from then on.
-    if (started) live_graphs.fetch_add(1);
+    if (started) {
+        live_graphs.fetch_add(1, std::memory_order_acq_rel);
+        capturing_graphs.fetch_add(1, std::memory_order_acq_rel);
+    }
     return started;
 }
 
@@ -342,6 +412,9 @@ void* graph_capture_end(int device) {
             model = nullptr;
         }
     });
+    int cur_cap = capturing_graphs.load(std::memory_order_acquire);
+    while (cur_cap > 0 && !capturing_graphs.compare_exchange_weak(
+            cur_cap, cur_cap - 1, std::memory_order_acq_rel, std::memory_order_acquire)) {}
     if (!model) graph_gone();
     return reinterpret_cast<void*>(model);
 }
@@ -371,20 +444,47 @@ void synchronize_stream(BackendStream stream) {
 
 void destroy_stream(BackendStream stream) {
     validate_stream(stream);
-    synchronize_stream(stream);
-    on_device(stream.device.index, [&] {
+    bool subscribed = false;
+    uint64_t reporter_id = 0;
+    {
         std::lock_guard<std::recursive_mutex> guard(state().mutex);
         auto found = state().streams.find(static_cast<aclrtStream>(stream.handle));
-        if (found->second.subscribed) {
-            auto& reporter = *state().reporters.at(stream.device.index);
-            check_acl(aclrtUnSubscribeReport(reporter.id, static_cast<aclrtStream>(stream.handle)), "aclrtUnSubscribeReport");
-        }
-        check_acl(aclrtDestroyStream(static_cast<aclrtStream>(stream.handle)), "aclrtDestroyStream");
-        state().streams.erase(found);
+        USER_CHECK(found != state().streams.end() && found->second.device == stream.device.index)
+            << "ACL stream handle is not active on device" << stream.device.index;
+        subscribed = found->second.subscribed;
+        if (subscribed) reporter_id = state().reporters.at(stream.device.index)->id;
+        // Unpublish before draining or destroying so no concurrent lock-free
+        // validate_stream/compute_stream caller can observe the dying handle.
         auto compute = state().compute.find(stream.device.index);
-        if (compute != state().compute.end() && compute->second == stream.handle)
+        if (compute != state().compute.end() && compute->second == stream.handle) {
+            if (unsigned(stream.device.index) < unsigned(kFastDeviceSlots))
+                fast_compute_stream[stream.device.index].store(nullptr, std::memory_order_release);
             state().compute.erase(compute);
+        }
+        state().streams.erase(found);
+    }
+    on_device(stream.device.index, [&] {
+        aclrtStream raw = static_cast<aclrtStream>(stream.handle);
+        std::exception_ptr first_err;
+        try {
+            check_acl(aclrtSynchronizeStream(raw), "aclrtSynchronizeStream");
+        } catch (...) {
+            first_err = std::current_exception();
+        }
+        if (subscribed) {
+            if (first_err)
+                report_acl(aclrtUnSubscribeReport(reporter_id, raw), "aclrtUnSubscribeReport");
+            else
+                try { check_acl(aclrtUnSubscribeReport(reporter_id, raw), "aclrtUnSubscribeReport"); }
+                catch (...) { first_err = std::current_exception(); }
+        }
+        if (first_err) {
+            report_acl(aclrtDestroyStream(raw), "aclrtDestroyStream");
+            std::rethrow_exception(first_err);
+        }
+        check_acl(aclrtDestroyStream(raw), "aclrtDestroyStream");
     });
+    check_callback_failure();
 }
 
 void* create_event(int device, bool timing) {
@@ -561,9 +661,11 @@ void finalize_if_unused() noexcept {
     std::lock_guard<std::recursive_mutex> guard(owner.mutex);
     if (!owner.drained || !owner.resources_closed || owner.finalized || !owner.memory.empty()) return;
     owner.finalized = true;
-    for (int device : owner.touched)
-        report_acl(aclrtResetDevice(device), "aclrtResetDevice");
-    report_acl(aclFinalize(), "aclFinalize");
+    if (owner.owns_acl_runtime) {
+        for (int device : owner.touched)
+            report_acl(aclrtResetDevice(device), "aclrtResetDevice");
+        report_acl(aclFinalize(), "aclFinalize");
+    }
 }
 
 namespace {
@@ -632,6 +734,24 @@ void* allocate_memory(int device, BackendMemoryKind kind, size_t size) {
                 && status == kAclErrorRtMemoryAllocation) {
             p2p_refuse(device);
             status = aclrtMalloc(&pointer, size, ACL_MEM_MALLOC_HUGE_FIRST);
+        }
+        if (status == kAclErrorRtMemoryAllocation && kind != BackendMemoryKind::Pinned) {
+            size_t device_free = 0, device_total = 0;
+            aclError info = aclrtGetMemInfo(ACL_DDR_MEM, &device_free, &device_total);
+            string advice = info == ACL_SUCCESS && size > device_total
+                ? "This one allocation is larger than the whole device, "
+                  "so freeing memory will not help; check the shape of "
+                  "the operator that requested it."
+                : "Another process may be holding the device; reduce the "
+                  "batch size, or set auto_flush_ops=0 to let the whole "
+                  "graph be scheduled at once, which frees intermediates "
+                  "earlier.";
+            throw DeviceOutOfMemoryError(
+                device_out_of_memory_message(
+                    device, size, info == ACL_SUCCESS ? (int64)device_free : -1,
+                    info == ACL_SUCCESS ? (int64)device_total : -1, -1,
+                    "ACL", "NPU") +
+                " " + advice);
         }
         check_acl(status, "allocate ACL memory");
         try {
@@ -863,9 +983,11 @@ int acl_runtime_current_device() {
     // lock-free initialize() plus the authoritative aclrtGetDevice. Around a
     // dozen callers ask this per ACL operator (the allocator, the executor,
     // mallocWorkSpace, acl_workspace_address and acl_current_stream).
-    const uint32_t epoch = device_epoch.load(std::memory_order_relaxed);
+    const uint32_t epoch = device_epoch.load(std::memory_order_acquire);
     auto& cache = device_cache;
-    if (cache.epoch == epoch) return cache.device;
+    if (cache.epoch == epoch && backend_ready.load(std::memory_order_acquire))
+        return cache.device;
+    const uint32_t sampled_epoch = device_epoch.load(std::memory_order_acquire);
     initialize();
     const int count = ready_device_count.load(std::memory_order_relaxed);
     if (!count) return -1;
@@ -881,9 +1003,11 @@ int acl_runtime_current_device() {
         if (device < 0) device = 0;
         check_acl(aclrtSetDevice(device), "aclrtSetDevice");
     }
-    if (count == 1) {
+    if (count == 1
+            && backend_ready.load(std::memory_order_acquire)
+            && device_epoch.load(std::memory_order_acquire) == sampled_epoch) {
         cache.device = device;
-        cache.epoch = epoch;
+        cache.epoch = sampled_epoch;
     }
     return device;
 }
@@ -892,7 +1016,13 @@ aclrtStream acl_current_stream() {
     return static_cast<aclrtStream>(compute_stream(acl_runtime_current_device()));
 }
 
+bool acl_backend_is_alive() noexcept {
+    return backend_ready.load(std::memory_order_acquire);
+}
+
 int acl_live_graphs() { return live_graphs.load(std::memory_order_acquire); }
+
+bool acl_graph_capture_active() { return capturing_graphs.load(std::memory_order_acquire) > 0; }
 
 void shutdown_acl_backend() noexcept {
     try {
@@ -906,9 +1036,10 @@ void shutdown_acl_backend() noexcept {
         // takes the locked path again and raises on the shut-down check.
         publish_fast_state(false, 0);
         forget_fast_compute_streams();
+        touched_device_mask.store(0, std::memory_order_release);
         // Retires every thread's cached device, so a post-shutdown query goes
         // back through initialize() and raises there.
-        device_epoch.fetch_add(1, std::memory_order_relaxed);
+        device_epoch.fetch_add(1, std::memory_order_acq_rel);
     }
     bool drained = true;
     for (const auto& stream : owner->streams) {
@@ -927,6 +1058,8 @@ void shutdown_acl_backend() noexcept {
     owner->drained = true;
     release_all_acl_workspaces();
     release_all_acl_foreach_coefficients();
+    acl_eager_adamw_clear();
+    acl_binary_scalar_pool_clear();
     for (const auto& stream : owner->streams) {
         report_acl(aclrtSetDevice(stream.second.device), "select ACL unsubscribe device");
         if (stream.second.subscribed)
@@ -981,6 +1114,7 @@ BackendOps make_acl_backend() {
     ops.graph_capture_end = graph_capture_end;
     ops.graph_launch = graph_launch;
     ops.graph_release = graph_release;
+    ops.op_may_fallback = acl_op_may_fallback;
     ops.stream_create = create_stream;
     ops.stream_destroy = destroy_stream;
     ops.stream_synchronize = synchronize_stream;
@@ -999,8 +1133,12 @@ BackendOps make_acl_backend() {
     // was slower than none, an extra batch costing the Python thread more
     // than the device time it hides.
     ops.execution.async_auto_flush_only = true;
-    // AclCpuFallbackScope flips `runtime_device_state().use_cuda`.
-    ops.execution.async_requires_strict_fallback = true;
+    // AclCpuFallbackScope uses thread-local ExecutionBackendScope and
+    // HostExecutionScope without mutating process-wide `use_cuda`, and
+    // `may_run_async` rejects any plan with an op where `op_may_fallback`
+    // is true, so native ACL plans safely run on the async worker under the
+    // default `backend_fallback="warn"` policy too.
+    ops.execution.async_requires_strict_fallback = false;
     // Measured: the worker is worth a third of a Qwen3 decode step and a
     // fifth of a ResNet50 batch-32 inference, and costs 2-5% on the steps
     // short enough that the caller waits right after handing over.
@@ -1010,6 +1148,8 @@ BackendOps make_acl_backend() {
     // was relying on: measured over the four training workloads, the peak
     // moved between -4.6% and +3.7% while the step got 8-18% faster.
     ops.execution.async_admits_grad = true;
+    ops.execution.raw_free_is_synchronous = true;
+    ops.execution.per_thread_compute_stream = false;
     ops.execution.preserve_reduction_dtype = true;
     ops.execution.native_low_precision_reduction = true;
     ops.execution.supports_generated_device_kernels = false;

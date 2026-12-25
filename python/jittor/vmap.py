@@ -123,6 +123,11 @@ class BatchedVar:
     def __len__(self):
         return int(self.shape[0])
 
+    def __bool__(self):
+        raise RuntimeError(
+            "vmap: cannot branch on a BatchedVar (data-dependent control flow "
+            "is not supported inside vmap)")
+
     def __getattr__(self, name):
         if name in _UNARY_NAMES:
             return lambda: _apply_unary(name, self)
@@ -500,11 +505,27 @@ def _apply_matmul(a, b):
         a = _apply_unsqueeze(a, 0)
     if b_vec:
         b = _apply_unsqueeze(b, -1)
-    av = a.value if _lvl(a) == lvl else a
-    bv = b.value if _lvl(b) == lvl else b
-    # matmul already broadcasts arbitrary leading dims (nn.py), so once both
-    # operands are resolved to real Vars (or a lower-level BatchedVar,
-    # handled by recursion) at this level, no further reshape is needed.
+    a_is_batched = _lvl(a) == lvl
+    b_is_batched = _lvl(b) == lvl
+    a_logical_ndim = a.ndim
+    b_logical_ndim = b.ndim
+    target_logical_ndim = max(a_logical_ndim, b_logical_ndim)
+    av = a.value if a_is_batched else a
+    bv = b.value if b_is_batched else b
+    # Align logical batch ranks so the leading vmap axis (`lvl`) never collides
+    # with an operand's own logical batch axes during physical matmul broadcast.
+    if a_logical_ndim < target_logical_ndim:
+        pad = target_logical_ndim - a_logical_ndim
+        for _ in range(pad):
+            av = _apply_unsqueeze(av, 1 if a_is_batched else 0)
+    if b_logical_ndim < target_logical_ndim:
+        pad = target_logical_ndim - b_logical_ndim
+        for _ in range(pad):
+            bv = _apply_unsqueeze(bv, 1 if b_is_batched else 0)
+    if not a_is_batched and target_logical_ndim > 2:
+        av = _apply_unsqueeze(av, 0)
+    if not b_is_batched and target_logical_ndim > 2:
+        bv = _apply_unsqueeze(bv, 0)
     result = BatchedVar(_apply_matmul(av, bv), lvl)
     if b_vec:
         result = _squeeze_logical(result, -1)
@@ -609,7 +630,10 @@ def _apply_grad(loss, targets, retain_graph=True):
             per_example.append(_ORIG_GRAD(scalar, real_t, True))
         # (missing axes..., target's own batch axes..., logical) -> the
         # loss's physical level order.
-        stacked = jt.stack(per_example).reshape(sizes + list(per_example[0].shape))
+        if per_example:
+            stacked = jt.stack(per_example).reshape(sizes + list(per_example[0].shape))
+        else:
+            stacked = jt.zeros(sizes + list(real_t.shape), dtype=real_t.dtype)
         order = [loss_levels[i] for i in missing] + t_levels
         target_order = loss_levels + [lvl for lvl in t_levels if lvl not in loss_levels]
         perm = [order.index(lvl) for lvl in target_order]
@@ -842,10 +866,11 @@ def _apply_setitem(a, index, value):
     real = a._physical()
     new_index = (slice(None),) * depth + index
     if isinstance(value, BatchedVar):
-        if value._nesting_depth() != depth:
+        if value._nesting_depth() != depth or _levels(value) != _levels(a):
             raise NotImplementedError(
                 "vmap: setitem with a value batched at a different nesting depth "
-                "than the target is not supported in the core batching-rule set.")
+                "or batch level order than the target is not supported in the core "
+                "batching-rule set.")
         v = value._physical()
     else:
         v = value
@@ -898,8 +923,54 @@ def _tree_unflatten(leaves, spec):
 # vmap() entry point
 # ---------------------------------------------------------------------------
 
-def _broadcast_spec(dims, leaves):
+def _count_leaves(spec):
+    if isinstance(spec, _LeafSpec):
+        return 1
+    return sum(_count_leaves(c) for c in spec.children)
+
+
+def _broadcast_spec_tree(dims, spec):
+    if isinstance(spec, _LeafSpec):
+        if isinstance(dims, (list, tuple, dict)):
+            raise ValueError(
+                "vmap: expected scalar or None in_dims/out_dims for leaf value")
+        return [dims]
+    if not isinstance(dims, (list, tuple, dict)):
+        return [dims] * _count_leaves(spec)
+    if spec.kind is dict:
+        if not isinstance(dims, dict):
+            raise ValueError(
+                "vmap: expected dict in_dims/out_dims matching dict structure")
+        if set(dims.keys()) != set(spec.context):
+            raise ValueError(
+                f"vmap: dict in_dims/out_dims keys {sorted(dims.keys())!r} "
+                f"do not match {sorted(spec.context)!r}")
+        out = []
+        for k, child in zip(spec.context, spec.children):
+            out.extend(_broadcast_spec_tree(dims[k], child))
+        return out
+    if not isinstance(dims, (list, tuple)):
+        if len(spec.children) == 1 and isinstance(spec.children[0], _TreeSpec) and spec.children[0].kind is dict:
+            return _broadcast_spec_tree(dims, spec.children[0])
+        raise ValueError(
+            "vmap: expected sequence in_dims/out_dims matching sequence structure")
+    if len(dims) != len(spec.children):
+        raise ValueError(
+            f"vmap: in_dims/out_dims has {len(dims)} entries but there are "
+            f"{len(spec.children)} elements")
+    out = []
+    for d, child in zip(dims, spec.children):
+        out.extend(_broadcast_spec_tree(d, child))
+    return out
+
+
+def _broadcast_spec(dims, leaves, spec=None):
     n = len(leaves)
+    if spec is not None and isinstance(dims, (list, tuple, dict)):
+        flat = _broadcast_spec_tree(dims, spec)
+        if len(flat) != n:
+            raise ValueError(f"vmap: in_dims/out_dims has {len(flat)} entries but there are {n} leaves")
+        return flat
     if isinstance(dims, (list, tuple)):
         flat, _ = _tree_flatten(tuple(dims))
         if len(flat) != n:
@@ -967,7 +1038,7 @@ def vmap(func, in_dims=0, out_dims=0, randomness="different"):
     def wrapped(*args, **kwargs):
         level = _new_level()
         flat_args, spec = _tree_flatten(args)
-        flat_in_dims = _broadcast_spec(in_dims, flat_args)
+        flat_in_dims = _broadcast_spec(in_dims, flat_args, spec)
         batch_size = _infer_batch_size(flat_args, flat_in_dims)
         batched_flat = [
             (BatchedVar(_moveaxis(a, d, 0), level) if d is not None else a)
@@ -981,7 +1052,7 @@ def vmap(func, in_dims=0, out_dims=0, randomness="different"):
             _active_batch_context.pop()
         out_is_container = isinstance(out, (list, tuple, dict))
         flat_out, out_spec = _tree_flatten(out if out_is_container else (out,))
-        flat_out_dims = _broadcast_spec(out_dims, flat_out)
+        flat_out_dims = _broadcast_spec(out_dims, flat_out, out_spec)
         result = []
         for o, d in zip(flat_out, flat_out_dims):
             if isinstance(o, BatchedVar) and o.level == level:

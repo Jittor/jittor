@@ -3,7 +3,9 @@
 import jittor as jt
 from jittor._core.dtypes import dtype_name as _dtype_name
 from jittor._core.var import device_scope_like
-from jittor._runtime.dispatch import register_kernel
+from jittor._runtime.dispatch import backend_op, register_kernel
+
+_BACKEND_AVG_POOL = backend_op("avg_pool")
 
 
 _POOL_CUDA_HEADER = r"""
@@ -413,6 +415,22 @@ def _adaptive_avg_pool2d_bwd_code(dout, in_shape):
     )
 
 
+class _AdaptiveAvgPool2dBwdCuda(jt.Function):
+    def __init__(self, in_shape, out_h, out_w):
+        self.in_shape = in_shape
+        self.out_h = out_h
+        self.out_w = out_w
+
+    def execute(self, dout):
+        return _adaptive_avg_pool2d_bwd_code(dout.contiguous(), self.in_shape)
+
+    def grad(self, ddx):
+        if ddx is None:
+            return None
+        with device_scope_like(ddx):
+            return _AdaptiveAvgPool2dCuda(self.out_h, self.out_w)(ddx)
+
+
 class _AdaptiveAvgPool2dCuda(jt.Function):
     def __init__(self, out_h, out_w):
         self.out_h = out_h
@@ -426,7 +444,9 @@ class _AdaptiveAvgPool2dCuda(jt.Function):
         if dout is None:
             return None
         with device_scope_like(dout):
-            return _adaptive_avg_pool2d_bwd_code(dout.contiguous(), self.in_shape)
+            if jt.flags.no_grad:
+                return _adaptive_avg_pool2d_bwd_code(dout.contiguous(), self.in_shape)
+            return _AdaptiveAvgPool2dBwdCuda(self.in_shape, self.out_h, self.out_w)(dout)
 
 
 def _adaptive_avg_pool2d_nhwc_fwd_code(source, out_h, out_w):
@@ -485,18 +505,22 @@ def _adaptive_avg_pool2d_cuda(input, output_size):
     if dname not in ("float32", "float64", "float16", "bfloat16"):
         return None
     out_h, out_w = int(output_size[0]), int(output_size[1])
-    if out_h == 1 and out_w == 1:
-        return None
     from jittor.nn.functional._layout import (
         channels_last_source, channels_last_view, records_no_grad,
     )
-    with device_scope_like(input):
-        if records_no_grad(input):
-            source = channels_last_source(input)
-            if source is not None:
+    if (out_h != 1 or out_w != 1) and records_no_grad(input):
+        source = channels_last_source(input)
+        if source is not None:
+            with device_scope_like(input):
                 return channels_last_view(
                     _adaptive_avg_pool2d_nhwc_fwd_code(source, out_h, out_w)
                 ).stop_grad()
+    res = _BACKEND_AVG_POOL(input, [], [], [], [out_h, out_w], True, 2)
+    if res is not None:
+        return res
+    if out_h == 1 and out_w == 1:
+        return None
+    with device_scope_like(input):
         if jt.flags.no_grad:
             return _adaptive_avg_pool2d_fwd_code(input.contiguous(), out_h, out_w)
         return _AdaptiveAvgPool2dCuda(out_h, out_w)(input)
@@ -579,6 +603,22 @@ def _avg_pool2d_bwd_code(dout, in_shape, kh, kw, sh, sw, ph, pw, count_include_p
     )
 
 
+class _AvgPool2dBwdCuda(jt.Function):
+    def __init__(self, in_shape, params):
+        self.in_shape = in_shape
+        self.params = params
+
+    def execute(self, dout):
+        _, _, kh, kw, sh, sw, ph, pw, count_pad = self.params
+        return _avg_pool2d_bwd_code(dout.contiguous(), self.in_shape, kh, kw, sh, sw, ph, pw, count_pad)
+
+    def grad(self, ddx):
+        if ddx is None:
+            return None
+        with device_scope_like(ddx):
+            return _AvgPool2dCuda(*self.params)(ddx)
+
+
 class _AvgPool2dCuda(jt.Function):
     def __init__(self, out_h, out_w, kh, kw, sh, sw, ph, pw, count_include_pad):
         self.params = (out_h, out_w, kh, kw, sh, sw, ph, pw, count_include_pad)
@@ -592,7 +632,9 @@ class _AvgPool2dCuda(jt.Function):
             return None
         _, _, kh, kw, sh, sw, ph, pw, count_pad = self.params
         with device_scope_like(dout):
-            return _avg_pool2d_bwd_code(dout.contiguous(), self.in_shape, kh, kw, sh, sw, ph, pw, count_pad)
+            if jt.flags.no_grad:
+                return _avg_pool2d_bwd_code(dout.contiguous(), self.in_shape, kh, kw, sh, sw, ph, pw, count_pad)
+            return _AvgPool2dBwdCuda(self.in_shape, self.params)(dout)
 
 
 def _avg_pool2d_cuda(x, kernel, strides, pads, dilation, return_indices, ceil_mode, count_include_pad, op):
@@ -604,6 +646,12 @@ def _avg_pool2d_cuda(x, kernel, strides, pads, dilation, return_indices, ceil_mo
     from jittor.nn.functional.pooling.average import _pool_output_size
     out_h = _pool_output_size(int(x.shape[2]), kernel[0], strides[0], pads[0], ceil_mode)
     out_w = _pool_output_size(int(x.shape[3]), kernel[1], strides[1], pads[1], ceil_mode)
+    res = _BACKEND_AVG_POOL(
+        x, list(kernel), list(strides), list(pads),
+        [out_h, out_w], bool(count_include_pad), 0,
+    )
+    if res is not None:
+        return res
     with device_scope_like(x):
         if jt.flags.no_grad:
             return _avg_pool2d_fwd_code(
@@ -696,6 +744,24 @@ def _avg_pool3d_bwd_code(dout, in_shape, kd, kh, kw, sd, sh, sw, pd, ph, pw, cou
     )
 
 
+class _AvgPool3dBwdCuda(jt.Function):
+    def __init__(self, in_shape, params):
+        self.in_shape = in_shape
+        self.params = params
+
+    def execute(self, dout):
+        _, _, _, kd, kh, kw, sd, sh, sw, pd, ph, pw, count_pad = self.params
+        return _avg_pool3d_bwd_code(
+            dout.contiguous(), self.in_shape, kd, kh, kw, sd, sh, sw, pd, ph, pw, count_pad
+        )
+
+    def grad(self, ddx):
+        if ddx is None:
+            return None
+        with device_scope_like(ddx):
+            return _AvgPool3dCuda(*self.params)(ddx)
+
+
 class _AvgPool3dCuda(jt.Function):
     def __init__(self, out_d, out_h, out_w, kd, kh, kw, sd, sh, sw, pd, ph, pw, count_include_pad):
         self.params = (out_d, out_h, out_w, kd, kh, kw, sd, sh, sw, pd, ph, pw, count_include_pad)
@@ -709,9 +775,11 @@ class _AvgPool3dCuda(jt.Function):
             return None
         _, _, _, kd, kh, kw, sd, sh, sw, pd, ph, pw, count_pad = self.params
         with device_scope_like(dout):
-            return _avg_pool3d_bwd_code(
-                dout.contiguous(), self.in_shape, kd, kh, kw, sd, sh, sw, pd, ph, pw, count_pad
-            )
+            if jt.flags.no_grad:
+                return _avg_pool3d_bwd_code(
+                    dout.contiguous(), self.in_shape, kd, kh, kw, sd, sh, sw, pd, ph, pw, count_pad
+                )
+            return _AvgPool3dBwdCuda(self.in_shape, self.params)(dout)
 
 
 def _avg_pool3d_cuda(x, kernel, strides, pads, ceil_mode, count_include_pad):
@@ -722,6 +790,12 @@ def _avg_pool3d_cuda(x, kernel, strides, pads, ceil_mode, count_include_pad):
     out_d = _pool_output_size(int(x.shape[2]), kernel[0], strides[0], pads[0], ceil_mode)
     out_h = _pool_output_size(int(x.shape[3]), kernel[1], strides[1], pads[1], ceil_mode)
     out_w = _pool_output_size(int(x.shape[4]), kernel[2], strides[2], pads[2], ceil_mode)
+    res = _BACKEND_AVG_POOL(
+        x, list(kernel), list(strides), list(pads),
+        [out_d, out_h, out_w], bool(count_include_pad), 1,
+    )
+    if res is not None:
+        return res
     with device_scope_like(x):
         if jt.flags.no_grad:
             return _avg_pool3d_fwd_code(

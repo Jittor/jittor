@@ -1,6 +1,8 @@
 #include "runtime/backend.h"
 #include "runtime/backend_streams.h"
+#include "runtime/cuda_streams.h"
 #include "runtime/device_state.h"
+#include "runtime/graph_capture.h"
 #include "ops/composite/index_bounds.h"
 #include <cuda_runtime.h>
 #include "helper_cuda.h"
@@ -18,7 +20,7 @@ DECLARE_FLAG(int, cuda_device_allocator_managed_fallback);
 EXTERN_LIB bool no_device_error_when_free;
 void cuda_backend_check_nan(Var*, Op*);
 #if defined(IS_CUDA) && !defined(IS_COREX)
-bool cuda_copy_strided_from_dense(void*, const void*, const int64*, const int64*, int, size_t);
+bool cuda_copy_strided_from_dense(void*, const void*, const int64*, const int64*, int, size_t, cudaStream_t);
 #endif
 namespace {
 int accelerator_count() {
@@ -81,6 +83,15 @@ int accelerator_current() {
     }
     if (tls_bound_device != state.current_device) {
         int device = state.current_device;
+        int cur_dev = -1;
+        if (cudaGetDevice(&cur_dev) == cudaSuccess && cur_dev == device) {
+            // Preserve an active secondary CUcontext on `device` rather than
+            // calling `cudaSetDevice(device)` which resets back to the primary context.
+            tls_bound_device = device;
+            for (auto hook : state.switch_hooks) hook(device);
+            return device;
+        }
+        cudaGetLastError();
         if (cudaSetDevice(device) != cudaSuccess) {
             // Leave the cache unset rather than claim a binding that is not
             // there; the next call retries, and the caller still gets the
@@ -97,6 +108,7 @@ int accelerator_current() {
 }
 
 int accelerator_caller_device() {
+    if (accelerator_count() <= 1) return -1;
     int device = -1;
     if (cudaGetDevice(&device) != cudaSuccess) {
         cudaGetLastError();
@@ -105,8 +117,17 @@ int accelerator_caller_device() {
     return device;
 }
 
+static cudaError_t ensure_cuda_device(int device) {
+    int cur = -1;
+    cudaError_t err = cudaGetDevice(&cur);
+    if (err == cudaSuccess && cur == device) return cudaSuccess;
+    if (err == cudaErrorCudartUnloading) return err;
+    if (err != cudaSuccess) cudaGetLastError();
+    return cudaSetDevice(device);
+}
+
 void accelerator_restore_caller_device(int device) {
-    if (cudaSetDevice(device) != cudaSuccess) {
+    if (ensure_cuda_device(device) != cudaSuccess) {
         cudaGetLastError();
         return;
     }
@@ -114,6 +135,7 @@ void accelerator_restore_caller_device(int device) {
 }
 
 void accelerator_set(int device) {
+    cuda_assert_primary_context(device);
     int count = accelerator_count();
     CHECK(device >= 0 && device < count)
         << "Invalid CUDA device index" << device >> ", visible device count is" << count;
@@ -128,6 +150,7 @@ void accelerator_set(int device) {
 }
 
 void accelerator_sync(uint64 devices) {
+    cuda_assert_primary_context(-1);
     LaunchErrorScope error_scope({BackendId::Cuda, accelerator_current()});
     if (!devices) {
         checkCudaErrors(cudaGetLastError());
@@ -248,6 +271,7 @@ static int64 process_device_memory(int device) {
 
 void* raw_allocate(int device, BackendMemoryKind kind, size_t size) {
     if (!size) return nullptr;
+    cuda_assert_primary_context(device);
     return on_device(device, [&]() -> void* {
         void* ptr = nullptr;
         if (kind == BackendMemoryKind::Pinned || kind == BackendMemoryKind::Managed) {
@@ -313,46 +337,41 @@ void* raw_allocate(int device, BackendMemoryKind kind, size_t size) {
 
 void raw_free(int device, BackendMemoryKind kind, void* ptr) {
     if (!ptr || no_device_error_when_free) return;
-    on_device_void(device, [&] {
-        if (kind == BackendMemoryKind::Pinned) checkCudaErrors(cudaFreeHost(ptr));
-        else checkCudaErrors(cudaFree(ptr));
-    });
+    PrimaryCtxCleanupScope ctx_scope(device);
+    if (!ctx_scope.active) return;
+    cudaError_t err = (kind == BackendMemoryKind::Pinned)
+        ? cudaFreeHost(ptr)
+        : cudaFree(ptr);
+    if (err == cudaErrorCudartUnloading) return;
+    checkCudaErrors(err);
 }
 void memory_info(int device, size_t& free, size_t& total) {
     on_device_void(device, [&] { checkCudaErrors(cudaMemGetInfo(&free, &total)); });
 }
 void check_error() { checkCudaErrors(cudaGetLastError()); }
 
-// The one stream every jittor CUDA launch, copy and library call goes on.
+// The active compute stream for `device`:
+// - Default / capture / PTDS-relay mode: `cudaStreamPerThread` (never the
+//   legacy default stream 0, because the legacy stream cannot be captured into
+//   a CUDA graph).
+// - Active user stream mode (`with torch.cuda.stream(s):`, outside graph
+//   capture and outside `LegacyPerThreadStreamRelayScope`): the thread's
+//   current user `cudaStream_t`.
 //
-// It is `cudaStreamPerThread`, not the legacy default stream (0), for exactly
-// one reason: **the legacy stream cannot be captured into a CUDA graph.**
-// Capturing a repeated step is what turns its ~190 individual kernel launches
-// (7.9 us of host time each, against 2.6 us for the launch itself) into a
-// single `cudaGraphLaunch`; measured on this machine, 200 launches go from
-// 346 us to 2.1 us.
-//
-// Everything has to agree on this stream, because `cudaStreamPerThread` and
-// the legacy stream do NOT synchronise with each other -- a straggler left on
-// the legacy stream is an unordered race that raises no error and produces no
-// message. The three things that make them agree:
-//   - jittor's own kernels: `--default-stream per-thread` in the nvcc flags,
-//     which maps a bare `<<<>>>` (all 104 of them, generated and hand-written)
-//     onto this stream;
-//   - jittor's own copies and events: this function, plus the few sites that
-//     spell a stream out;
-//   - every library handle: `cublasSetStream`/`cudnnSetStream`/... at creation.
-// Grep for `cudaStreamPerThread` to audit the set.
-//
-// The same argument applies to two *threads*, which this stream makes into two
-// streams while the graph, the Vars and their buffers stay process-global and
-// carry no stream affinity. That one is not fixed here: it is ordered at the
-// two ends of `run_exec_plan` by `backend_compute_stream_acquire`/`_release`
-// (src/runtime/backend_streams.cc), which is what keeps a graph built on one
-// Python thread and finished on another from reading buffers the first thread
-// is still writing.
+// Everything launching directly on a user stream (audited `fast_ops`, cuBLAS,
+// cuDNN, NVRTC, Tier-0, async D2D/H2D copies) queries this function. Legacy
+// nvcc bare-`<<<>>>` kernels (compiled with `--default-stream per-thread`) and
+// CUDA graph replay transactions enter an event-fenced
+// `LegacyPerThreadStreamRelayScope`, which forces this function to return
+// `cudaStreamPerThread` and joins user stream -> PTDS -> user stream.
+// Cross-thread ordering is handled at executor boundaries by
+// `backend_compute_stream_acquire`/`_release` (src/runtime/backend_streams.cc).
 void* compute_stream(int device) {
     CHECK(device >= 0 && device < accelerator_count()) << "Invalid compute stream device";
+    if (!graph_capture_active() && !backend_compute_stream_ptds_forced(device)) {
+        if (uint64 user_h = cuda_user_stream_get_current(device))
+            return reinterpret_cast<void*>(user_h);
+    }
     return reinterpret_cast<void*>(cudaStreamPerThread);
 }
 // -- graph capture ---------------------------------------------------------
@@ -374,14 +393,12 @@ void* compute_stream(int device) {
 // synchronous answer from the driver has to take a different path while it is.
 static inline bool capturing() {
     cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
-    if (cudaStreamIsCapturing(cudaStreamPerThread, &status) != cudaSuccess) {
-        cudaGetLastError();
-        return false;
-    }
+    checkCudaErrors(cudaStreamIsCapturing(cudaStreamPerThread, &status));
     return status != cudaStreamCaptureStatusNone;
 }
 
 bool graph_capture_begin(int device) {
+    cuda_assert_primary_context(device);
     return on_device(device, [&]() -> bool {
         cudaGetLastError();
         // Relaxed: a pool that has to grow mid-recording calls cudaMalloc,
@@ -404,6 +421,16 @@ void* graph_capture_end(int device) {
         auto status = cudaStreamEndCapture(cudaStreamPerThread, &graph);
         if (status != cudaSuccess || !graph) {
             cudaGetLastError();
+            string reason = string("CUDA graph capture failed: ") + cudaGetErrorString(status);
+            if (status == cudaErrorStreamCaptureUnsupported
+                    || status == cudaErrorStreamCaptureInvalidated
+                    || status == cudaErrorStreamCaptureImplicit
+                    || status == cudaErrorStreamCaptureIsolation
+                    || status == cudaErrorStreamCaptureUnjoined) {
+                reason += " (likely caused by a host sync such as .item()/.numpy()/.sync(), "
+                          "a synchronous allocation, or work on an untracked stream during capture)";
+            }
+            graph_capture_refuse(reason, false);
             LOGvv << "graph capture did not close:" << cudaGetErrorString(status);
             return nullptr;
         }
@@ -429,7 +456,12 @@ void* graph_capture_end(int device) {
     });
 }
 
+// Graph recordings capture work on `cudaStreamPerThread`; callers running
+// inside a user stream enter `LegacyPerThreadStreamRelayScope` around the full
+// replay transaction (input copies, graph launch, output copies) so PTDS and
+// the active user stream remain strictly ordered.
 void graph_launch(void* graph, int device) {
+    cuda_assert_primary_context(device);
     on_device_void(device, [&] {
         LaunchErrorScope error_scope(
             {accelerator_backend_id(), device}, true,
@@ -440,16 +472,18 @@ void graph_launch(void* graph, int device) {
 }
 
 void graph_release(void* graph, int device) {
-    on_device_void(device, [&] {
-        const auto status = cudaGraphExecDestroy(
-            reinterpret_cast<cudaGraphExec_t>(graph));
-        if (status != cudaSuccess)
-            LOGe << "graph release failed:" << cudaGetErrorString(status);
-    });
+    PrimaryCtxCleanupScope ctx_scope(device);
+    if (!ctx_scope.active) return;
+    const auto status = cudaGraphExecDestroy(
+        reinterpret_cast<cudaGraphExec_t>(graph));
+    if (status != cudaSuccess && status != cudaErrorCudartUnloading)
+        LOGe << "graph release failed:" << cudaGetErrorString(status);
 }
 
 void* create_stream(int device, bool nonblocking) {
+    cuda_assert_primary_context(device);
     return on_device(device, [&]() -> void* {
+        checkCudaErrors(ensure_cuda_device(device));
         cudaStream_t stream;
         checkCudaErrors(cudaStreamCreateWithFlags(&stream,
             nonblocking ? cudaStreamNonBlocking : cudaStreamDefault));
@@ -457,72 +491,113 @@ void* create_stream(int device, bool nonblocking) {
     });
 }
 void destroy_stream(BackendStream stream) {
-    on_device_void(stream.device.index, [&] {
-        checkCudaErrors(cudaStreamDestroy(reinterpret_cast<cudaStream_t>(stream.handle)));
-    });
+    PrimaryCtxCleanupScope ctx_scope(stream.device.index);
+    if (!ctx_scope.active) return;
+    cudaError_t err = cudaStreamDestroy(reinterpret_cast<cudaStream_t>(stream.handle));
+    if (err == cudaErrorCudartUnloading) return;
+    checkCudaErrors(err);
 }
 void synchronize_stream(BackendStream stream) {
-    on_device_void(stream.device.index, [&] {
-        LaunchErrorScope error_scope(stream.device, true, reinterpret_cast<uintptr_t>(stream.handle));
-        checkCudaErrors(cudaStreamSynchronize(reinterpret_cast<cudaStream_t>(stream.handle)));
+    cuda_assert_primary_context(stream.device.index);
+    BackendStream target = stream;
+    if (!target.handle)
+        target.handle = reinterpret_cast<void*>(cudaStreamPerThread);
+    on_device_void(target.device.index, [&] {
+        checkCudaErrors(ensure_cuda_device(target.device.index));
+        LaunchErrorScope error_scope(target.device, true, reinterpret_cast<uintptr_t>(target.handle));
+        checkCudaErrors(cudaStreamSynchronize(reinterpret_cast<cudaStream_t>(target.handle)));
+    });
+}
+bool query_stream(BackendStream stream) {
+    cuda_assert_primary_context(stream.device.index);
+    BackendStream target = stream;
+    if (!target.handle)
+        target.handle = reinterpret_cast<void*>(cudaStreamPerThread);
+    return on_device(target.device.index, [&] {
+        checkCudaErrors(ensure_cuda_device(target.device.index));
+        cudaError_t err = cudaStreamQuery(reinterpret_cast<cudaStream_t>(target.handle));
+        if (err == cudaSuccess) return true;
+        if (err == cudaErrorNotReady) return false;
+        checkCudaErrors(err);
+        return false;
     });
 }
 void* create_event(int device, bool timing) {
+    cuda_assert_primary_context(device);
     return on_device(device, [&]() -> void* {
+        checkCudaErrors(ensure_cuda_device(device));
         cudaEvent_t event;
         checkCudaErrors(cudaEventCreateWithFlags(&event, timing ? cudaEventDefault : cudaEventDisableTiming));
         return reinterpret_cast<void*>(event);
     });
 }
 void destroy_event(BackendEvent event) {
-    on_device_void(event.device.index, [&] {
-        checkCudaErrors(cudaEventDestroy(reinterpret_cast<cudaEvent_t>(event.handle)));
-    });
+    PrimaryCtxCleanupScope ctx_scope(event.device.index);
+    if (!ctx_scope.active) return;
+    cudaError_t err = cudaEventDestroy(reinterpret_cast<cudaEvent_t>(event.handle));
+    if (err == cudaErrorCudartUnloading) return;
+    checkCudaErrors(err);
 }
 void record_event(BackendEvent event, BackendStream stream) {
+    cuda_assert_primary_context(stream.device.index);
     CHECK(event.device.index == stream.device.index) << "Event and recording stream must share a device";
-    // Two things this used to get wrong on a device that is not the process
-    // default, both observed as cudaErrorInvalidResourceHandle(400) from
-    // cudaEventRecord inside a fused operator (rank 1 of a TP=2 run, and never
-    // rank 0):
-    //
-    //  - a caller that leaves the stream unset passes a null handle, which
-    //    reaches CUDA as the *legacy default stream*. This file avoids that
-    //    stream on purpose (see compute_stream: it is what breaks graph
-    //    capture), so resolve it to this device's compute stream.
-    //  - `on_device_void` only drives jittor's own device switch (ops.set_device
-    //    = accelerator_set). A thread whose CUDA context is still the process
-    //    default then records a device-1 event on a device-0 context, which CUDA
-    //    rejects while the device *indices* jittor compares still agree.
-    //    nccl_init calls both; do the same here.
     BackendStream target = stream;
     if (!target.handle)
-        target.handle = accelerator_backend_stream(
-            target.device.index, BackendStreamKind::Compute);
+        target.handle = reinterpret_cast<void*>(cudaStreamPerThread);
     on_device_void(target.device.index, [&] {
-        checkCudaErrors(cudaSetDevice(target.device.index));
+        checkCudaErrors(ensure_cuda_device(target.device.index));
         LaunchErrorScope error_scope(target.device, true, reinterpret_cast<uintptr_t>(target.handle));
         checkCudaErrors(cudaEventRecord(reinterpret_cast<cudaEvent_t>(event.handle),
                                       reinterpret_cast<cudaStream_t>(target.handle)));
     });
 }
 void synchronize_event(BackendEvent event) {
+    cuda_assert_primary_context(event.device.index);
     on_device_void(event.device.index, [&] {
+        checkCudaErrors(ensure_cuda_device(event.device.index));
         checkCudaErrors(cudaEventSynchronize(reinterpret_cast<cudaEvent_t>(event.handle)));
     });
 }
+bool query_event(BackendEvent event) {
+    cuda_assert_primary_context(event.device.index);
+    return on_device(event.device.index, [&] {
+        checkCudaErrors(ensure_cuda_device(event.device.index));
+        cudaError_t err = cudaEventQuery(reinterpret_cast<cudaEvent_t>(event.handle));
+        if (err == cudaSuccess) return true;
+        if (err == cudaErrorNotReady) return false;
+        checkCudaErrors(err);
+        return false;
+    });
+}
 float elapsed_event(BackendEvent start, BackendEvent end) {
+    cuda_assert_primary_context(start.device.index);
     return on_device(start.device.index, [&] {
+        checkCudaErrors(ensure_cuda_device(start.device.index));
         float milliseconds = 0;
-        checkCudaErrors(cudaEventElapsedTime(&milliseconds, reinterpret_cast<cudaEvent_t>(start.handle),
-                                            reinterpret_cast<cudaEvent_t>(end.handle)));
+        cudaError_t err = cudaEventElapsedTime(
+            &milliseconds,
+            reinterpret_cast<cudaEvent_t>(start.handle),
+            reinterpret_cast<cudaEvent_t>(end.handle));
+        if (err == cudaErrorNotReady) {
+            checkCudaErrors(cudaEventSynchronize(reinterpret_cast<cudaEvent_t>(end.handle)));
+            err = cudaEventElapsedTime(
+                &milliseconds,
+                reinterpret_cast<cudaEvent_t>(start.handle),
+                reinterpret_cast<cudaEvent_t>(end.handle));
+        }
+        checkCudaErrors(err);
         return milliseconds;
     });
 }
 void wait_event(BackendStream stream, BackendEvent event) {
-    on_device_void(stream.device.index, [&] {
-        LaunchErrorScope error_scope(stream.device, true, reinterpret_cast<uintptr_t>(stream.handle));
-        checkCudaErrors(cudaStreamWaitEvent(reinterpret_cast<cudaStream_t>(stream.handle),
+    cuda_assert_primary_context(stream.device.index);
+    BackendStream target = stream;
+    if (!target.handle)
+        target.handle = reinterpret_cast<void*>(cudaStreamPerThread);
+    on_device_void(target.device.index, [&] {
+        checkCudaErrors(ensure_cuda_device(target.device.index));
+        LaunchErrorScope error_scope(target.device, true, reinterpret_cast<uintptr_t>(target.handle));
+        checkCudaErrors(cudaStreamWaitEvent(reinterpret_cast<cudaStream_t>(target.handle),
                                           reinterpret_cast<cudaEvent_t>(event.handle), 0));
     });
 }
@@ -550,6 +625,7 @@ auto copy_kind(Device dst, Device src) {
 }
 void copy_async(void* dst, Device target, const void* src, Device source, size_t size, BackendStream stream) {
     if (!size) return;
+    cuda_assert_primary_context(stream.device.index);
     on_device_void(stream.device.index, [&] {
         LaunchErrorScope error_scope(stream.device, true, reinterpret_cast<uintptr_t>(stream.handle));
         record_active_launch(stream);
@@ -601,10 +677,12 @@ private:
 bool copy_strided_from_dense(void* dst, const void* src, Device device,
                              const int64* shape, const int64* strides,
                              int rank, size_t item_size) {
+    cuda_assert_primary_context(device.index);
     return on_device(device.index, [&] {
+        auto stream = reinterpret_cast<cudaStream_t>(compute_stream(device.index));
         LaunchErrorScope error_scope(device, false,
-                                    reinterpret_cast<uintptr_t>(cudaStreamPerThread));
-        return cuda_copy_strided_from_dense(dst, src, shape, strides, rank, item_size);
+                                    reinterpret_cast<uintptr_t>(stream));
+        return cuda_copy_strided_from_dense(dst, src, shape, strides, rank, item_size, stream);
     });
 }
 #endif
@@ -612,6 +690,7 @@ bool copy_strided_from_dense(void* dst, const void* src, Device device,
 void copy(void* dst, Device target, const void* src, Device source, size_t size, bool ordered) {
     if (!size) return;
     int device = target.backend == BackendId::Cpu ? source.index : target.index;
+    cuda_assert_primary_context(device);
     on_device_void(device, [&] {
         if (ordered && source.backend != BackendId::Cpu && target.backend != BackendId::Cpu) {
             // Same-device ordered D2D copies already need compute-stream order:
@@ -668,20 +747,22 @@ void copy(void* dst, Device target, const void* src, Device source, size_t size,
                 from = bounce.data();
                 pageable = true;
             }
+            auto active_stream = reinterpret_cast<cudaStream_t>(compute_stream(device));
             checkCudaErrors(cudaMemcpyAsync(dst, from, size, cudaMemcpyHostToDevice,
-                                            cudaStreamPerThread));
+                                            active_stream));
             // Except while recording a graph, where a wait is illegal and the
             // copy becomes a node that reads `src` each time the graph runs;
             // the recording's owner keeps `src` alive and waits for the
             // previous launch before rewriting it (see `graph_wait`).
             if (!pageable && !capturing()) {
                 LaunchErrorScope error_scope(
-                    target, true, reinterpret_cast<uintptr_t>(cudaStreamPerThread));
-                checkCudaErrors(cudaStreamSynchronize(cudaStreamPerThread));
+                    target, true, reinterpret_cast<uintptr_t>(active_stream));
+                checkCudaErrors(cudaStreamSynchronize(active_stream));
             }
         } else if (target.backend == BackendId::Cpu && source.backend != BackendId::Cpu) {
+            auto active_stream = reinterpret_cast<cudaStream_t>(compute_stream(device));
             LaunchErrorScope error_scope(
-                source, true, reinterpret_cast<uintptr_t>(cudaStreamPerThread));
+                source, true, reinterpret_cast<uintptr_t>(active_stream));
             // Readback waits for its producer stream, not the device. This
             // also serves data-dependent shape counts and scalar item(), some
             // seven thousand times per shape in a sort/unique-heavy loop.
@@ -705,14 +786,24 @@ void copy(void* dst, Device target, const void* src, Device source, size_t size,
             // a mask-driven loop.
             if (ReadbackSlot slot{size}) {
                 checkCudaErrors(cudaMemcpyAsync(slot.data, src, size, cudaMemcpyDeviceToHost,
-                                                cudaStreamPerThread));
-                checkCudaErrors(cudaStreamSynchronize(cudaStreamPerThread));
+                                                active_stream));
+                checkCudaErrors(cudaStreamSynchronize(active_stream));
                 std::memcpy(dst, slot.data, size);
                 return;
             }
             checkCudaErrors(cudaMemcpyAsync(dst, src, size, cudaMemcpyDeviceToHost,
-                                            cudaStreamPerThread));
-            checkCudaErrors(cudaStreamSynchronize(cudaStreamPerThread));
+                                            active_stream));
+            checkCudaErrors(cudaStreamSynchronize(active_stream));
+        } else if (target.backend != BackendId::Cpu && source.backend != BackendId::Cpu) {
+            auto active_stream = reinterpret_cast<cudaStream_t>(compute_stream(device));
+            checkCudaErrors(cudaMemcpyAsync(dst, src, size,
+                                            copy_kind(target, source),
+                                            active_stream));
+            if (!capturing() && target.index != source.index) {
+                LaunchErrorScope error_scope(
+                    target, true, reinterpret_cast<uintptr_t>(active_stream));
+                checkCudaErrors(cudaStreamSynchronize(active_stream));
+            }
         } else if (capturing()) {
             // A blocking copy is impossible while the stream is being
             // recorded -- `cudaMemcpy` reports cudaErrorStreamCaptureImplicit
@@ -760,8 +851,19 @@ bool allocate_index_fault(IndexFault** host, IndexFault** device) {
 
 #if defined(IS_CUDA) && !defined(IS_COREX)
 void cuda_fill_bytes(void* dst, Device device, int value, size_t size) {
-    auto stream = reinterpret_cast<cudaStream_t>(backend_stream(device, BackendStreamKind::Compute).handle);
-    checkCudaErrors(cudaMemsetAsync(dst, value, size, stream));
+    if (!size) return;
+    cuda_assert_primary_context(device.index);
+    // Callers like cuda_fast_zeros and VarHolder::try_fill_{zero,bool}_cuda
+    // run on the Python thread without a full executor batch, while async
+    // execution may have last used (or will next use) the worker thread's
+    // per-thread compute stream. Order the memset across the handoff relay.
+    const bool handoff = device.index >= 0 && device.index < 64;
+    if (handoff) backend_compute_stream_acquire();
+    on_device_void(device.index, [&] {
+        auto stream = reinterpret_cast<cudaStream_t>(backend_stream(device, BackendStreamKind::Compute).handle);
+        checkCudaErrors(cudaMemsetAsync(dst, value, size, stream));
+    });
+    if (handoff) backend_compute_stream_release(1ull << device.index);
 }
 #endif
 
@@ -799,10 +901,12 @@ BackendOps make_cuda_backend() {
     ops.stream_create = create_stream;
     ops.stream_destroy = destroy_stream;
     ops.stream_synchronize = synchronize_stream;
+    ops.stream_query = query_stream;
     ops.event_create = create_event;
     ops.event_destroy = destroy_event;
     ops.event_record = record_event;
     ops.event_synchronize = synchronize_event;
+    ops.event_query = query_event;
     ops.event_elapsed = elapsed_event;
     ops.stream_wait_event = wait_event;
     ops.host_callback = host_callback;

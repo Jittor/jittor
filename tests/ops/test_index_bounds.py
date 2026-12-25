@@ -95,6 +95,14 @@ class TestVarIndexBoundsCpu(unittest.TestCase):
     def test_row_index_rejects_out_of_range(self):
         self._raises(lambda: self._e()[jt.array([9]), :].sync(), "2-D row index")
 
+    def test_fusable_row_index_rejects_out_of_range(self):
+        # Regression: getitem_to_fusable_reindex must not silently replace an
+        # out-of-range index with 0.0 when consumers are fusable elementwise/reduce ops.
+        self._raises(lambda: (self._x()[jt.array([99])] + 1.0).sync(),
+                     "fusable 1-D getitem")
+        self._raises(lambda: (self._e()[jt.array([9]), :] + 1.0).sum().sync(),
+                     "fusable 2-D row index")
+
     def test_setitem_rejects_out_of_range(self):
         """The write side. This one was memory corruption, not a wrong read."""
         def write():
@@ -194,6 +202,32 @@ class TestVarIndexBoundsCuda(unittest.TestCase):
             result.returncode, 3,
             "CUDA returned a value for an out-of-range index: %s" % stdout.strip())
         self.assertNotIn("RETURNED", stdout)
+
+    def test_fusable_out_of_range_does_not_produce_a_value_on_device(self):
+        with jt.flag_scope(use_cuda=1):
+            x = jt.array(np.arange(20, dtype="float32").reshape(5, 4))
+            ok = (x[jt.array([0, -1])] + 1.0).sum().item()
+            self.assertAlmostEqual(float(ok), float((np.arange(20, dtype="float32").reshape(5, 4)[[0, -1]] + 1.0).sum()), places=5)
+        script = textwrap.dedent("""
+            import numpy as np, jittor as jt
+            jt.flags.use_cuda = 1
+            x = jt.array(np.arange(20, dtype="float32").reshape(5, 4))
+            try:
+                value = (x[jt.array([0, 99])] + 1.0).sum().numpy()
+            except Exception as e:
+                print("CAUGHT", type(e).__name__, str(e))
+                raise SystemExit(0)
+            print("RETURNED", value)
+            raise SystemExit(3)
+        """)
+        result = run_child_script(script, text=True, timeout=2400,
+                                  crash_isolated=True, name="fusable_index_bounds")
+        stdout = (result.stdout or "") + (result.stderr or "")
+        self.assertNotEqual(
+            result.returncode, 3,
+            "CUDA fusable gather returned a value for an out-of-range index: %s" % stdout.strip())
+        self.assertNotIn("RETURNED", stdout)
+        self.assertNotIn("Compiling fused operator", stdout)
 
 
 if __name__ == "__main__":

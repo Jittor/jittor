@@ -10,8 +10,13 @@ import concurrent.futures as _futures_data
 import copy as _copy_data
 import itertools as _itertools_data
 import numbers as _numbers_data
+import random as _random_data
+import re as _re_data
 import threading as _threading_data
 import typing as _typing_data
+
+_NP_STR_OBJ_ARRAY_PATTERN = _re_data.compile(r"[SaUO]")
+_COLLATE_FN_T = _typing_data.Callable[[_typing_data.List[_typing_data.Any]], _typing_data.Any]
 
 import jittor as jt
 
@@ -55,22 +60,70 @@ def _install_torchdata_stateful_dataloader(g, registry=None):
     setattr(torchdata, "stateful_dataloader", stateful)
 
 
-class _TorchDataset:
-    @classmethod
-    def __class_getitem__(cls, item):
-        # torch's Dataset takes a type parameter (`class VisionDataset(Dataset[T_co])`);
-        # the parameter is static typing only, so the answer is the class.
-        return cls
+_T_co_data = _typing_data.TypeVar("_T_co", covariant=True)
 
+
+class _TorchDataset(_typing_data.Generic[_T_co_data]):
     def __getitem__(self, i):
         raise NotImplementedError
     def __add__(self, other):
         return _ConcatDataset([self, other])
 
 
-class _IterableDataset(_TorchDataset):
+class _IterableDataset(_TorchDataset[_T_co_data], _typing_data.Iterable[_T_co_data]):
     def __iter__(self):
         raise NotImplementedError
+
+
+class IterDataPipe(_IterableDataset):
+    """Base iterable DataPipe (``torch.utils.data.IterDataPipe``)."""
+
+
+class MapDataPipe(_TorchDataset):
+    """Base map-style DataPipe (``torch.utils.data.MapDataPipe``)."""
+
+
+class ShufflerIterDataPipe(IterDataPipe):
+    """Buffered reservoir shuffler (``torch.utils.data.datapipes.iter.combinatorics.ShufflerIterDataPipe``)."""
+
+    def __init__(self, datapipe, *, buffer_size=10000, unbatch_level=0):
+        super().__init__()
+        if buffer_size <= 0:
+            raise ValueError("'buffer_size' is required to be a positive integer.")
+        self.datapipe = datapipe
+        self.buffer_size = int(buffer_size)
+        self.unbatch_level = int(unbatch_level)
+        self._enabled = True
+        self._seed = None
+        self._rng = _random_data.Random()
+
+    def set_shuffle(self, shuffle=True):
+        self._enabled = bool(shuffle)
+        return self
+
+    def set_seed(self, seed):
+        self._seed = seed
+        return self
+
+    def __iter__(self):
+        if not self._enabled:
+            yield from self.datapipe
+            return
+        rng = _random_data.Random(self._seed) if self._seed is not None else self._rng
+        buf = []
+        for item in self.datapipe:
+            if len(buf) == self.buffer_size:
+                idx = rng.randrange(len(buf))
+                yield buf[idx]
+                buf[idx] = item
+            else:
+                buf.append(item)
+        rng.shuffle(buf)
+        while buf:
+            yield buf.pop()
+
+    def __len__(self):
+        return len(self.datapipe)
 
 
 class _TensorDataset(_TorchDataset):
@@ -125,7 +178,7 @@ def _tensor_dataset_batch(loader, batch_indices):
     return result
 
 
-class _ConcatDataset(_TorchDataset):
+class _ConcatDataset(_TorchDataset[_T_co_data]):
     def __init__(self, datasets):
         self.datasets = list(datasets)
         self.cumulative_sizes = []
@@ -137,19 +190,132 @@ class _ConcatDataset(_TorchDataset):
         return self.cumulative_sizes[-1] if self.cumulative_sizes else 0
     def __getitem__(self, idx):
         import bisect as _bisect
+        if idx < 0:
+            if -idx > len(self):
+                raise ValueError("absolute value of index should not exceed dataset length")
+            idx = len(self) + idx
         dataset_idx = _bisect.bisect_right(self.cumulative_sizes, idx)
         prev = self.cumulative_sizes[dataset_idx - 1] if dataset_idx else 0
         return self.datasets[dataset_idx][idx - prev]
 
 
-class _Subset(_TorchDataset):
+class _Subset(_TorchDataset[_T_co_data]):
     def __init__(self, dataset, indices):
         self.dataset = dataset
         self.indices = list(indices)
     def __len__(self):
         return len(self.indices)
     def __getitem__(self, idx):
+        if isinstance(idx, list):
+            return self.dataset[[self.indices[i] for i in idx]]
         return self.dataset[self.indices[idx]]
+    def __getitems__(self, indices):
+        if callable(getattr(self.dataset, "__getitems__", None)):
+            return self.dataset.__getitems__([self.indices[idx] for idx in indices])
+        return [self.dataset[self.indices[idx]] for idx in indices]
+
+
+def _random_split(dataset, lengths, generator=None):
+    """Randomly split a dataset into non-overlapping new datasets of given lengths.
+
+    Follows ``torch.utils.data.random_split`` for integer lengths, fractional
+    lengths summing to 1 (floor + round-robin remainder with zero-split
+    warnings), and generator reproducibility, with an explicit safety guard
+    rejecting negative integer lengths instead of slicing from the end.
+    """
+    import itertools as _itertools
+    import math as _math
+    import operator as _operator
+    import warnings as _warnings
+    import numpy as _np
+
+    lengths = list(lengths)
+    for idx, val in enumerate(lengths):
+        if not isinstance(val, (_numbers_data.Real, _np.number)):
+            raise TypeError(
+                f"length at index {idx} must be an int or float, got {type(val).__name__}"
+            )
+
+    total_dataset = len(dataset)
+    total_raw = sum(lengths)
+    if lengths and _math.isclose(total_raw, 1) and total_raw <= 1:
+        subset_lengths = []
+        for i, frac in enumerate(lengths):
+            if frac < 0 or frac > 1:
+                raise ValueError(f"Fraction at index {i} is not between 0 and 1")
+            n_items_in_split = _math.floor(total_dataset * frac)
+            subset_lengths.append(n_items_in_split)
+        remainder = total_dataset - sum(subset_lengths)
+        for i in range(remainder):
+            idx_to_add_at = i % len(subset_lengths)
+            subset_lengths[idx_to_add_at] += 1
+        lengths = subset_lengths
+        for i, length in enumerate(lengths):
+            if length == 0:
+                _warnings.warn(
+                    f"Length of split at index {i} is 0. "
+                    f"This might result in an empty dataset.",
+                    stacklevel=2,
+                )
+    else:
+        if total_raw != total_dataset:
+            raise ValueError(
+                "Sum of input lengths does not equal the length of the input dataset!"
+            )
+        int_lengths = []
+        for i, length in enumerate(lengths):
+            if not isinstance(length, (_numbers_data.Integral, _np.integer)):
+                raise TypeError(
+                    f"slice indices must be integers, got {type(length).__name__} at index {i}"
+                )
+            ival = _operator.index(length)
+            if ival < 0:
+                raise ValueError(f"Length at index {i} must be non-negative, got {ival}")
+            int_lengths.append(ival)
+        lengths = int_lengths
+
+    total = sum(lengths)
+    if total != total_dataset:
+        raise ValueError(
+            "Sum of input lengths does not equal the length of the input dataset!"
+        )
+
+    ns = _torch_ns()
+    if generator is not None:
+        indices = [int(i) for i in ns.randperm(total, generator=generator).tolist()]
+    else:
+        indices = [int(i) for i in ns.randperm(total).tolist()]
+    return [
+        _Subset(dataset, indices[offset - length : offset])
+        for offset, length in zip(_itertools.accumulate(lengths), lengths)
+    ]
+
+
+class _StackDataset(_TorchDataset):
+    """Stack multiple datasets of equal length into tuple or dict samples."""
+
+    def __init__(self, *args, **kwargs):
+        if args and kwargs:
+            raise ValueError("StackDataset accepts either positional or keyword datasets, not both")
+        if args:
+            self.datasets = tuple(args)
+            lengths = [len(d) for d in self.datasets]
+        elif kwargs:
+            self.datasets = dict(kwargs)
+            lengths = [len(d) for d in self.datasets.values()]
+        else:
+            raise ValueError("StackDataset requires at least one dataset")
+        if len(set(lengths)) != 1:
+            raise ValueError("Size mismatch between datasets in StackDataset")
+        self._length = lengths[0]
+
+    def __len__(self):
+        return self._length
+
+    def __getitem__(self, idx):
+        if isinstance(self.datasets, dict):
+            return {k: d[idx] for k, d in self.datasets.items()}
+        return tuple(d[idx] for d in self.datasets)
 
 
 _SamplerT = _typing_data.TypeVar("_SamplerT", covariant=True)
@@ -167,6 +333,17 @@ class _SequentialSampler(_Sampler):
         return iter(range(len(self.data_source)))
     def __len__(self):
         return len(self.data_source)
+
+
+class _InfiniteConstantSampler(_Sampler):
+    """Yields ``None`` indefinitely, matching ``torch.utils.data.dataloader._InfiniteConstantSampler``."""
+
+    def __init__(self):
+        super().__init__(None)
+
+    def __iter__(self):
+        while True:
+            yield None
 
 
 class _RandomSampler(_Sampler):
@@ -195,18 +372,41 @@ class _RandomSampler(_Sampler):
         """
         import random as _random
         n = len(self.data_source)
+        if n == 0:
+            return
         if self.generator is None:
             if self.replacement:
-                return iter(_random.randrange(n) for _ in range(self.num_samples))
-            indices = list(range(n))
-            _random.shuffle(indices)
-            return iter(indices[:self.num_samples])
+                for _ in range(self.num_samples):
+                    yield _random.randrange(n)
+                return
+            for _ in range(self.num_samples // n):
+                indices = list(range(n))
+                _random.shuffle(indices)
+                yield from indices
+            rem = self.num_samples % n
+            if rem:
+                indices = list(range(n))
+                _random.shuffle(indices)
+                yield from indices[:rem]
+            return
+        ns = _torch_ns()
         if self.replacement:
-            draws = _torch_ns().randint(0, n, (int(self.num_samples),),
-                                        generator=self.generator)
-            return iter(int(i) for i in draws.tolist())
-        order = _torch_ns().randperm(n, generator=self.generator).tolist()
-        return iter(int(i) for i in order[:self.num_samples])
+            for _ in range(self.num_samples // 32):
+                yield from (
+                    int(i)
+                    for i in ns.randint(0, n, (32,), dtype=ns.int64, generator=self.generator).tolist()
+                )
+            rem = self.num_samples % 32
+            if rem:
+                yield from (
+                    int(i)
+                    for i in ns.randint(0, n, (rem,), dtype=ns.int64, generator=self.generator).tolist()
+                )
+            return
+        for _ in range(self.num_samples // n):
+            yield from (int(i) for i in ns.randperm(n, generator=self.generator).tolist())
+        rem = self.num_samples % n
+        yield from (int(i) for i in ns.randperm(n, generator=self.generator).tolist()[:rem])
     def __len__(self):
         return self.num_samples
 
@@ -246,30 +446,64 @@ class _SubsetRandomSampler(_Sampler):
 class _WeightedRandomSampler(_Sampler):
     def __init__(self, weights, num_samples, replacement=True, generator=None):
         import numpy as _np
+        if not isinstance(num_samples, int) or isinstance(num_samples, bool) or num_samples <= 0:
+            raise ValueError(
+                f"num_samples should be a positive integer value, but got num_samples={num_samples}"
+            )
+        if not isinstance(replacement, bool):
+            raise ValueError(
+                f"replacement should be a boolean value, but got replacement={replacement}"
+            )
         if hasattr(weights, "numpy"):
-            w = _np.asarray(weights.numpy(), dtype=_np.float64)
+            w = _np.asarray(weights.detach().cpu().numpy() if hasattr(weights, "detach") else weights.numpy(), dtype=_np.float64)
         else:
             w = _np.asarray(list(weights), dtype=_np.float64)
+        if w.ndim != 1:
+            raise ValueError("weights should be a 1d sequence")
+        if w.size == 0 or not _np.all(_np.isfinite(w)) or _np.any(w < 0) or float(w.sum()) <= 0.0:
+            raise RuntimeError(
+                "invalid multinomial distribution (weights must be non-negative, finite, and have positive sum)"
+            )
+        if not replacement and num_samples > int(_np.count_nonzero(w > 0)):
+            raise RuntimeError(
+                "cannot sample more elements without replacement than positive weights"
+            )
         self.weights = w
         self.num_samples = int(num_samples)
         self.replacement = bool(replacement)
         self.generator = generator
+
     def __iter__(self):
-        import numpy as _np
-        total = float(self.weights.sum())
-        probs = self.weights / total if total > 0 else _np.full_like(self.weights, 1.0 / max(len(self.weights), 1))
-        rng = _np.random.default_rng()
-        idx = rng.choice(len(self.weights), size=self.num_samples, replace=self.replacement, p=probs)
+        torch_ns = _torch_ns()
+        w_tensor = torch_ns.tensor(self.weights, dtype=torch_ns.float64, device="cpu")
+        idx = torch_ns.multinomial(
+            w_tensor, self.num_samples,
+            replacement=self.replacement,
+            generator=self.generator,
+        )
         return iter(int(i) for i in idx.tolist())
+
     def __len__(self):
         return self.num_samples
 
 
+def _validate_batch_options(batch_size, drop_last):
+    if not isinstance(batch_size, int) or isinstance(batch_size, bool) or batch_size <= 0:
+        raise ValueError(
+            f"batch_size should be a positive integer value, but got batch_size={batch_size}"
+        )
+    if not isinstance(drop_last, bool):
+        raise ValueError(
+            f"drop_last should be a boolean value, but got drop_last={drop_last}"
+        )
+
+
 class _BatchSampler(_Sampler):
     def __init__(self, sampler, batch_size, drop_last):
+        _validate_batch_options(batch_size, drop_last)
         self.sampler = sampler
-        self.batch_size = int(batch_size)
-        self.drop_last = bool(drop_last)
+        self.batch_size = batch_size
+        self.drop_last = drop_last
     def __iter__(self):
         batch = []
         for idx in self.sampler:
@@ -299,9 +533,11 @@ class _UnbatchedSampler(_Sampler):
 class _IterableBatchSampler(_Sampler):
     """Batch values from an IterableDataset for the shared loader iterator."""
     def __init__(self, dataset, batch_size=1, drop_last=False):
+        if batch_size is not None:
+            _validate_batch_options(batch_size, drop_last)
         self.dataset = dataset
-        self.batch_size = 1 if batch_size is None else int(batch_size)
-        self.drop_last = bool(drop_last)
+        self.batch_size = 1 if batch_size is None else batch_size
+        self.drop_last = drop_last
 
     def __iter__(self):
         batch = []
@@ -313,14 +549,30 @@ class _IterableBatchSampler(_Sampler):
         if batch and not self.drop_last:
             yield batch
 
+    def __len__(self):
+        n = len(self.dataset)
+        return n // self.batch_size if self.drop_last else (n + self.batch_size - 1) // self.batch_size
+
 
 class _DistributedSampler(_Sampler):
     def __init__(self, dataset, num_replicas=None, rank=None, shuffle=True,
                  seed=0, drop_last=False):
         import math as _math
+        from jittor import distributed as _dist
         self.dataset = dataset
-        self.num_replicas = 1 if num_replicas is None else int(num_replicas)
-        self.rank = 0 if rank is None else int(rank)
+        if num_replicas is None:
+            num_replicas = _dist.get_world_size() if _dist.is_initialized() else 1
+        if rank is None:
+            rank = _dist.get_rank() if _dist.is_initialized() else 0
+        self.num_replicas = int(num_replicas)
+        self.rank = int(rank)
+        if self.num_replicas <= 0:
+            raise ValueError(f"Invalid num_replicas {self.num_replicas}")
+        if self.rank < 0 or self.rank >= self.num_replicas:
+            raise ValueError(
+                f"Invalid rank {self.rank}, rank should be in the interval "
+                f"[0, {self.num_replicas - 1}]"
+            )
         self.shuffle = bool(shuffle)
         self.seed = int(seed)
         self.drop_last = bool(drop_last)
@@ -349,26 +601,64 @@ class _DistributedSampler(_Sampler):
         self.epoch = int(epoch)
 
 
+def _collate_tensor_fn(batch, *, collate_fn_map=None):
+    from ..tensor_state import compatibility_owner
+    from ..frontend import tensor_frontend
+    g = compatibility_owner(jt)
+    with tensor_frontend(g.Var, default_placement=False):
+        result = jt.stack(list(batch), dim=0)
+        if not any(value.requires_grad for value in batch):
+            result.requires_grad_(False)
+        return result
+
+
+_DEFAULT_COLLATE_FN_MAP = {jt.Var: _collate_tensor_fn}
+
+
+_SIGNAL_WORKER_PIDS_LOCK = _threading_data.Lock()
+_SIGNAL_WORKER_PIDS = {}
+_SIGCHLD_HANDLER_SET = False
+
+
+def _signal_set_worker_pids(key, child_pids):
+    with _SIGNAL_WORKER_PIDS_LOCK:
+        _SIGNAL_WORKER_PIDS[key] = tuple(int(pid) for pid in child_pids)
+
+
+def _signal_remove_worker_pids(loader_id):
+    with _SIGNAL_WORKER_PIDS_LOCK:
+        _SIGNAL_WORKER_PIDS.pop(loader_id, None)
+
+
+def _signal_set_SIGCHLD_handler():
+    global _SIGCHLD_HANDLER_SET
+    _SIGCHLD_HANDLER_SET = True
+
+
 def _default_collate(batch):
     from ..tensor_state import compatibility_owner
     g = compatibility_owner(jt)
     import numpy as _np
     elem = batch[0]
+    collate_mod = getattr(
+        getattr(getattr(getattr(g, "utils", None), "data", None), "_utils", None),
+        "collate",
+        None,
+    )
+    collate_map = getattr(collate_mod, "default_collate_fn_map", None)
+    if collate_map:
+        elem_type = type(elem)
+        if elem_type in collate_map:
+            return collate_map[elem_type](batch, collate_fn_map=collate_map)
+        for cls in collate_map:
+            if isinstance(elem, cls):
+                return collate_map[cls](batch, collate_fn_map=collate_map)
     if isinstance(elem, jt.Var):
-        from ..frontend import tensor_frontend
-        # Collation executes an op, not a tensor factory: the result must
-        # follow the batch elements' placement.  An ambient default-device
-        # placement here put concat's destination on the host while the
-        # inputs were on the GPU and the first setitem failed.
-        with tensor_frontend(g.Var, default_placement=False):
-            result = jt.stack(list(batch), dim=0)
-            if not any(value.requires_grad for value in batch):
-                result.requires_grad_(False)
-            return result
+        return _collate_tensor_fn(batch)
     if isinstance(elem, (_np.ndarray, _np.generic)):
         values = _np.stack(batch)
-        from ..types import _DEVICE_CTX_STACK
-        if (_get_worker_info() is not None and not _DEVICE_CTX_STACK
+        from ..types import active_device_context
+        if (_get_worker_info() is not None and active_device_context() is None
                 and str(g.get_default_device()) == 'cpu'
                 and type(values) is _np.ndarray and values.dtype.kind in 'fiuc'
                 and values.dtype.isnative and values.flags.c_contiguous
@@ -384,7 +674,14 @@ def _default_collate(batch):
     if isinstance(elem, type(0.0)):
         return g.as_tensor(batch, dtype=g.float64).requires_grad_(False)
     if isinstance(elem, (tuple, list)):
-        return [_default_collate(list(items)) for items in zip(*batch)]
+        it = iter(batch)
+        elem_size = len(next(it))
+        if not all(len(item) == elem_size for item in it):
+            raise RuntimeError("each element in list of batch should be of equal size")
+        transposed = list(zip(*batch))
+        if isinstance(elem, tuple) and hasattr(elem, "_fields"):
+            return type(elem)(*(_default_collate(list(items)) for items in transposed))
+        return [_default_collate(list(items)) for items in transposed]
     if isinstance(elem, dict):
         return {key: _default_collate([d[key] for d in batch]) for key in elem}
     return batch
@@ -440,27 +737,31 @@ def _contains_jittor_var(value):
 
 def _fetch_batch(loader, batch_indices):
     """Fetch one batch, using a formatted dataset's column batch when present."""
-    if not loader._iterable_dataset and loader.batch_size is not None:
-        fetch = getattr(loader.dataset, "__getitems__", None)
+    worker_info = _get_worker_info()
+    dataset = worker_info.dataset if worker_info is not None else loader.dataset
+    auto_collation = getattr(loader, "_auto_collation", loader.batch_size is not None)
+    if not loader._iterable_dataset and auto_collation:
+        fetch = getattr(dataset, "__getitems__", None)
         if fetch:
             # Map-style datasets may fetch a list of samples in one call.
             # Preserve their indexing, exceptions and custom collation rather
             # than rebuilding an expensive formatter once per sample.
             return loader.collate_fn(fetch(batch_indices))
-    batch = _tensor_dataset_batch(loader, batch_indices)
-    if batch is not None:
-        return batch
+    if dataset is loader.dataset:
+        batch = _tensor_dataset_batch(loader, batch_indices)
+        if batch is not None:
+            return batch
     if (not loader._iterable_dataset
-            and loader.batch_size is not None
+            and auto_collation
             and loader.collate_fn is _default_collate
-            and getattr(loader.dataset, "_format_type", None) == "torch"
+            and getattr(dataset, "_format_type", None) == "torch"
             and isinstance(batch_indices, (list, tuple)) and batch_indices):
         # A formatted ``datasets`` Dataset indexes a list of rows as one
         # column batch; asking it per row rebuilds the formatter for every
         # sample.  The result already has the collated layout, so it must not
         # be fed through default_collate again.
         try:
-            columns = loader.dataset[batch_indices]
+            columns = dataset[batch_indices]
         except EXPECTED as exc:
             swallowed("torch/installers/data.py _fetch_batch: formatted batch index", exc)
         else:
@@ -468,8 +769,8 @@ def _fetch_batch(loader, batch_indices):
             if batch is not None:
                 return batch
     values = (batch_indices if loader._iterable_dataset else
-              [loader.dataset[i] for i in batch_indices])
-    return loader.collate_fn(values[0] if loader.batch_size is None else values)
+              [dataset[i] for i in batch_indices])
+    return loader.collate_fn(values if auto_collation else values[0])
 
 
 def _column_batch(value, size):
@@ -488,33 +789,127 @@ def _column_batch(value, size):
     return value
 
 
+def _copy_worker_dataset(dataset):
+    import copy as _copy
+    try:
+        return _copy.copy(dataset)
+    except (TypeError, AttributeError, RuntimeError) as exc:
+        swallowed("torch/installers/data.py _copy_worker_dataset", exc)
+        return dataset
+
+
+def _dataset_has_non_process_var(value, _depth=0):
+    if _depth > 3:
+        return False
+    if isinstance(value, jt.Var):
+        from ..context import get_install_context
+        tensor_type = get_install_context(jt).target_namespace.Tensor
+        return (type(value) is not tensor_type or value.device.type != 'cpu'
+                or bool(value.requires_grad) or not value._storage_is_contiguous())
+    if isinstance(value, (list, tuple)):
+        return any(_dataset_has_non_process_var(v, _depth + 1) for v in value[:8])
+    if isinstance(value, dict):
+        return any(_dataset_has_non_process_var(v, _depth + 1) for v in list(value.values())[:8])
+    d = getattr(value, "__dict__", None)
+    if isinstance(d, dict):
+        return any(_dataset_has_non_process_var(v, _depth + 1) for v in list(d.values())[:16])
+    return False
+
+
+def _should_use_process_workers(loader):
+    import os as _os
+    import pickle as _pickle
+    import socket as _socket
+    import sys as _sys
+    if (_sys.version_info < (3, 8) or not hasattr(_os, 'memfd_create')
+            or not hasattr(_socket, 'SOCK_SEQPACKET')):
+        return False
+    if jt.compiler.has_accelerator and not jt.compiler.is_cuda:
+        return False
+    context = loader.multiprocessing_context
+    method = context.get_start_method() if hasattr(context, 'get_start_method') else context
+    if method not in (None, 'spawn'):
+        return False
+    if _dataset_has_non_process_var(loader.dataset):
+        return False
+    if not (loader.collate_fn is _default_collate or loader.collate_fn is _default_convert):
+        if '<locals>' in getattr(type(loader.dataset), '__qualname__', ''):
+            return False
+    from .._dataloader_ipc import HAS_CLOUDPICKLE, references_main_module
+    if not HAS_CLOUDPICKLE:
+        try:
+            if references_main_module((loader.dataset, loader.collate_fn, loader.worker_init_fn)):
+                return False
+        except (TypeError, _pickle.PicklingError, AttributeError):
+            return False
+    return True
+
+
+class _SerialIterableWorkerPool:
+    """Per-worker isolated iterators for serial multi-worker IterableDataset fallback."""
+
+    def __init__(self, loader, num_workers, base_seed):
+        self._loader = loader
+        self._workers = []
+        self._rr = 0
+        for wid in range(num_workers):
+            ds = _copy_worker_dataset(loader.dataset)
+            info = _WorkerInfo(wid, num_workers, base_seed + wid, ds)
+            self._workers.append([info, None, False])  # [info, dataset_iter, inited]
+
+    def next_batch(self):
+        while self._workers:
+            idx = self._rr % len(self._workers)
+            entry = self._workers[idx]
+            info = entry[0]
+            prev = getattr(_worker_state, "info", None)
+            _worker_state.info = info
+            try:
+                if not entry[2]:
+                    entry[2] = True
+                    if self._loader.worker_init_fn is not None:
+                        self._loader.worker_init_fn(info.id)
+                    entry[1] = iter(info.dataset)
+                ds_iter = entry[1]
+                if self._loader.batch_size is None:
+                    try:
+                        sample = next(ds_iter)
+                    except StopIteration:
+                        self._workers.pop(idx)
+                        continue
+                    batch = self._loader.collate_fn(sample)
+                else:
+                    bs = int(self._loader.batch_size)
+                    values = []
+                    for _ in range(bs):
+                        try:
+                            values.append(next(ds_iter))
+                        except StopIteration:
+                            break
+                    if not values or (self._loader.drop_last and len(values) < bs):
+                        self._workers.pop(idx)
+                        continue
+                    batch = self._loader.collate_fn(values)
+                self._rr = (idx + 1) % max(1, len(self._workers))
+                return batch
+            finally:
+                _worker_state.info = prev
+        raise StopIteration
+
+
 class _MultiProcessingDataLoaderIter(_BaseDataLoaderIter):
     """Background fetching for DataLoader(num_workers>0), when it is safe.
 
-    This class used to be ``pass``: DataLoader recorded num_workers,
-    prefetch_factor, worker_init_fn and persistent_workers and then
-    built a single-process iterator regardless, so every input pipeline
-    silently ran serially in the training thread -- which reads as "the
-    framework is slow" rather than "the flag did nothing".
-
-    When the pipeline produces no jittor Vars, batches are prepared by
-    ``num_workers`` background workers with a bounded look-ahead of
-    ``prefetch_factor`` batches each, delivered strictly in order.  The
-    workers are threads, not processes (see the one-time warning): datasets
-    here hold jittor Vars, which do not survive a fork, and the win being
-    bought -- overlapping file IO and decode with compute -- is available to
-    threads.
-
     Contiguous detached CPU Tensor batches use isolated CPU processes with
-    shared-memory transport. Only the training thread restores backend
-    tensors. Other Var batches stay serial: constructing Vars on background
-    threads races the executor. The first batch is made on the calling thread
-    to select the mode before any worker exists.
+    shared-memory transport so ``worker_init_fn`` and the first batch both run
+    inside the worker. Non-Var pipelines with local closures use worker
+    threads, and non-transportable Var pipelines fall back to serial execution
+    while preserving per-worker state and independent IterableDataset iterators.
     """
 
     def __init__(self, loader):
         self._loader = loader
-        self._batch_iter = iter(loader.batch_sampler)
+        self._batch_iter = iter(loader.batch_sampler) if not loader._iterable_dataset else None
         self._num_workers = max(1, int(loader.num_workers or 0))
         prefetch = loader.prefetch_factor
         self._prefetch = max(1, int(prefetch if prefetch else 2))
@@ -522,54 +917,169 @@ class _MultiProcessingDataLoaderIter(_BaseDataLoaderIter):
         self._pending = _collections_data.deque()
         self._pool = None
         self._process_pool = None
-        # None until the first batch decides between background and serial.
+        self._iterable_workers = None
+        # None until the first batch decides between process, thread, and serial.
         self._serial = None
         self._base_seed = 0
+        self._worker0_info = None
+        self._worker0_inited = False
         try:
             self._base_seed = int(jt.get_seed())
         except EXPECTED as exc:
             swallowed("torch/installers/data.py __init__: base_seed = int(jt.get_seed())", exc)
             self._base_seed = 0
 
-    def _start_pool(self):
+    def _with_worker0(self, fn, *args, run_init=False):
+        prev_worker = getattr(_worker_state, "info", None)
+        if self._worker0_info is None:
+            ds = _copy_worker_dataset(self._loader.dataset)
+            self._worker0_info = _WorkerInfo(
+                0, self._num_workers, self._base_seed, ds)
+        _worker_state.info = self._worker0_info
+        try:
+            if run_init and not self._worker0_inited:
+                self._worker0_inited = True
+                if self._loader.worker_init_fn is not None:
+                    self._loader.worker_init_fn(0)
+            return fn(*args)
+        finally:
+            _worker_state.info = prev_worker
+
+    def _start_pool(self, fill=True):
+        worker_id_counter = _itertools_data.count()
         self._pool = _futures_data.ThreadPoolExecutor(
             max_workers=self._num_workers,
             thread_name_prefix="jt-dataloader",
             initializer=_init_worker,
-            initargs=(self._loader, self._base_seed))
+            initargs=(self._loader, self._base_seed, worker_id_counter))
         _stub_policy_data.degraded(
             "torch.utils.data.DataLoader(num_workers>0)",
             "batches are prefetched by %d worker THREADS rather than "
             "worker processes" % self._num_workers,
             "Datasets holding jittor Vars cannot be forked; "
             "pass num_workers=0 for strictly serial fetching.")
-        self._fill()
+        if fill:
+            self._fill()
 
     def _fetch(self, batch_indices):
         return _fetch_batch(self._loader, batch_indices)
 
-    def _decide(self):
-        """Make the first batch on this thread and pick the fetch mode.
+    def _fetch_with_worker_info(self, batch_indices):
+        return _fetch_batch(self._loader, batch_indices), _get_worker_info()
 
-        The fetch itself must not move to a worker: what decides the mode is
-        whether making it built Vars, and the first place that can be observed
-        is the batch it returns.
-        """
-        try:
-            batch_indices = next(self._batch_iter)
-        except StopIteration:
+    def _decide(self):
+        """Select process, thread, or serial mode and produce the first batch."""
+        import pickle as _pickle
+        first_indices = None
+        if _should_use_process_workers(self._loader):
+            from ..dataloader_workers import ProcessPrefetch, UnsupportedProcessBatchError
+            if not self._loader._iterable_dataset:
+                try:
+                    first_indices = next(self._batch_iter)
+                except StopIteration:
+                    self._serial = True
+                    raise
+            try:
+                self._process_pool = ProcessPrefetch(
+                    self._loader, self._batch_iter, self._base_seed,
+                    first_indices=first_indices)
+            except (TypeError, _pickle.PicklingError, AttributeError):
+                if self._process_pool is not None:
+                    self._process_pool.close()
+                    self._process_pool = None
+            else:
+                try:
+                    batch = next(self._process_pool)
+                    self._serial = False
+                    return batch
+                except StopIteration:
+                    self._serial = True
+                    if self._process_pool is not None and not self._process_pool.persistent:
+                        self._shutdown()
+                    raise
+                except UnsupportedProcessBatchError:
+                    if self._process_pool is not None:
+                        self._process_pool.close()
+                        self._process_pool = None
+
+        if self._loader._iterable_dataset:
+            self._iterable_workers = _SerialIterableWorkerPool(
+                self._loader, self._num_workers, self._base_seed)
+            batch = self._iterable_workers.next_batch()
             self._serial = True
-            raise
-        batch = self._fetch(batch_indices)
-        if _contains_jittor_var(batch):
-            from ..dataloader_workers import ProcessPrefetch, supports_process_batch
-            context = self._loader.multiprocessing_context
-            method = context.get_start_method() if hasattr(context, 'get_start_method') else context
-            if (not self._loader._iterable_dataset and method in (None, 'spawn')
-                    and supports_process_batch(batch)):
-                self._process_pool = ProcessPrefetch(self._loader, self._batch_iter, self._base_seed)
-                self._serial = False
+            if _contains_jittor_var(batch):
+                _stub_policy_data.degraded(
+                    "torch.utils.data.DataLoader(num_workers>0)",
+                    "background fetching is disabled because the pipeline builds "
+                    "jittor Vars, and jittor's graph is single-threaded",
+                    "fetch and collate on the training thread; jittor does not "
+                    "support building its graph on more than one Python thread.")
+            return batch
+
+        if first_indices is None:
+            try:
+                first_indices = next(self._batch_iter)
+            except StopIteration:
+                self._serial = True
+                raise
+
+        # When process workers were not selected and default_collate is active,
+        # default_collate materializes jittor Vars for numbers/arrays/tensors.
+        # Route directly to serial mode BEFORE calling worker_init_fn so the
+        # user initializer runs once on the same worker state used for every batch.
+        if self._loader.collate_fn is _default_collate:
+            batch = self._with_worker0(self._fetch, first_indices, run_init=True)
+            if _contains_jittor_var(batch):
+                self._serial = True
+                _stub_policy_data.degraded(
+                    "torch.utils.data.DataLoader(num_workers>0)",
+                    "background fetching is disabled because the pipeline builds "
+                    "jittor Vars, and jittor's graph is single-threaded",
+                    "fetch and collate on the training thread; jittor does not "
+                    "support building its graph on more than one Python thread.")
                 return batch
+            # Pure non-Var batch (e.g. strings) with default_collate: stay serial
+            # if worker_init_fn already ran so worker 0 is not re-initialized.
+            if self._loader.worker_init_fn is not None:
+                self._serial = True
+                return batch
+            self._serial = False
+            self._start_pool()
+            return batch
+
+        if self._loader.worker_init_fn is not None:
+            self._start_pool(fill=False)
+            future = self._pool.submit(self._fetch_with_worker_info, first_indices)
+            try:
+                batch, worker_info = future.result(timeout=self._timeout)
+            except _futures_data.TimeoutError:
+                self._shutdown()
+                raise RuntimeError(
+                    "DataLoader timed out after %s seconds waiting for a "
+                    "worker batch" % self._timeout)
+            if _contains_jittor_var(batch):
+                pool = self._pool
+                self._pool = None
+                pool.shutdown(wait=True)
+                # Preserve the initialized worker state so subsequent serial
+                # batches reuse it without re-running worker_init_fn.
+                if worker_info is not None:
+                    self._worker0_info = worker_info
+                    self._worker0_inited = True
+                self._serial = True
+                _stub_policy_data.degraded(
+                    "torch.utils.data.DataLoader(num_workers>0)",
+                    "background fetching is disabled because the pipeline builds "
+                    "jittor Vars, and jittor's graph is single-threaded",
+                    "fetch and collate on the training thread; jittor does not "
+                    "support building its graph on more than one Python thread.")
+                return batch
+            self._serial = False
+            self._fill()
+            return batch
+
+        batch = self._with_worker0(self._fetch, first_indices)
+        if _contains_jittor_var(batch):
             self._serial = True
             _stub_policy_data.degraded(
                 "torch.utils.data.DataLoader(num_workers>0)",
@@ -605,7 +1115,10 @@ class _MultiProcessingDataLoaderIter(_BaseDataLoaderIter):
                 self._shutdown()
                 raise
         if self._serial:
-            return self._fetch(next(self._batch_iter))
+            if self._iterable_workers is not None:
+                return self._iterable_workers.next_batch()
+            batch_indices = next(self._batch_iter)
+            return self._with_worker0(self._fetch, batch_indices, run_init=True)
         if not self._pending:
             self._shutdown()
             raise StopIteration
@@ -661,24 +1174,89 @@ class _MultiProcessingDataLoaderIter(_BaseDataLoaderIter):
 _worker_ids = _itertools_data.count()
 
 
-def _init_worker(loader, base_seed):
-    worker_id = next(_worker_ids) % max(1, int(loader.num_workers or 1))
+def _init_worker(loader, base_seed, worker_id_counter=None):
+    worker_id = (
+        next(worker_id_counter)
+        if worker_id_counter is not None
+        else next(_worker_ids)
+    ) % max(1, int(loader.num_workers or 1))
+    worker_dataset = _copy_worker_dataset(loader.dataset)
     _worker_state.info = _WorkerInfo(
         worker_id, int(loader.num_workers or 0),
-        base_seed + worker_id, loader.dataset)
+        base_seed + worker_id, worker_dataset)
     if loader.worker_init_fn is not None:
         loader.worker_init_fn(worker_id)
 
 
 class _DataLoader:
+    @classmethod
+    def __class_getitem__(cls, item):
+        return cls
+
+    @property
+    def multiprocessing_context(self):
+        return self._multiprocessing_context
+
+    @multiprocessing_context.setter
+    def multiprocessing_context(self, multiprocessing_context):
+        import multiprocessing as _mp
+        from multiprocessing.context import BaseContext
+        if multiprocessing_context is None:
+            self._multiprocessing_context = None
+        elif isinstance(multiprocessing_context, str):
+            self._multiprocessing_context = _mp.get_context(multiprocessing_context)
+        elif isinstance(multiprocessing_context, BaseContext):
+            self._multiprocessing_context = multiprocessing_context
+        else:
+            raise TypeError(
+                "multiprocessing_context option should be a string, a multiprocessing "
+                f"context, or None, got {type(multiprocessing_context).__name__}"
+            )
+
     def __init__(self, dataset, batch_size=1, shuffle=False, sampler=None,
                  batch_sampler=None, num_workers=0, collate_fn=None,
                  pin_memory=False, drop_last=False, timeout=0,
                  worker_init_fn=None, generator=None, prefetch_factor=None,
                  persistent_workers=False, **kwargs):
         self.dataset = dataset
-        self._iterable_dataset = (isinstance(dataset, _IterableDataset)
-                                  or not hasattr(dataset, "__len__"))
+        self._iterable_dataset = (
+            isinstance(dataset, _IterableDataset)
+            or (not hasattr(dataset, "__len__") and not hasattr(dataset, "__getitem__"))
+        )
+        if self._iterable_dataset:
+            if shuffle and not isinstance(dataset, IterDataPipe):
+                raise ValueError(
+                    "DataLoader with IterableDataset: expected unspecified "
+                    f"shuffle option, but got shuffle={shuffle}"
+                )
+            if sampler is not None:
+                raise ValueError(
+                    "DataLoader with IterableDataset: expected unspecified "
+                    f"sampler option, but got sampler={sampler}"
+                )
+            if batch_sampler is not None:
+                raise ValueError(
+                    "DataLoader with IterableDataset: expected unspecified "
+                    f"batch_sampler option, but got batch_sampler={batch_sampler}"
+                )
+        if batch_sampler is not None:
+            if batch_size != 1 or shuffle or sampler is not None or drop_last:
+                raise ValueError(
+                    "batch_sampler option is mutually exclusive with "
+                    "batch_size, shuffle, sampler, and drop_last"
+                )
+            batch_size = None
+            drop_last = False
+        elif batch_size is None:
+            if drop_last:
+                raise ValueError(
+                    "batch_size=None option disables auto-batching and is "
+                    "mutually exclusive with drop_last"
+                )
+        if sampler is not None and shuffle:
+            raise ValueError("sampler option is mutually exclusive with shuffle")
+
+        self._auto_collation = (batch_sampler is not None) or (batch_size is not None)
         self.batch_size = batch_size
         self.drop_last = drop_last
         self.num_workers = num_workers
@@ -686,10 +1264,11 @@ class _DataLoader:
         self.timeout = timeout
         self.prefetch_factor = prefetch_factor
         self.persistent_workers = persistent_workers
+        self._multiprocessing_context = None
         self.multiprocessing_context = kwargs.get("multiprocessing_context", None)
         self.shuffle = shuffle
         self.collate_fn = (collate_fn if collate_fn is not None else
-                           (_default_convert if batch_size is None else _default_collate))
+                           (_default_collate if self._auto_collation else _default_convert))
         self.worker_init_fn = worker_init_fn
         self.generator = generator
         if batch_sampler is not None:
@@ -715,11 +1294,269 @@ class _DataLoader:
     def __len__(self):
         return len(self.batch_sampler)
 
+    def check_worker_number_rationality(self):
+        return None
+
+
+class _BaseDatasetFetcher:
+    """Base dataset fetcher matching ``torch.utils.data._utils.fetch._BaseDatasetFetcher``."""
+
+    def __init__(self, dataset, auto_collation, collate_fn, drop_last):
+        self.dataset = dataset
+        self.auto_collation = auto_collation
+        self.collate_fn = collate_fn
+        self.drop_last = drop_last
+
+    def fetch(self, possibly_batched_index):
+        raise NotImplementedError()
+
+
+class _IterableDatasetFetcher(_BaseDatasetFetcher):
+    def __init__(self, dataset, auto_collation, collate_fn, drop_last):
+        super().__init__(dataset, auto_collation, collate_fn, drop_last)
+        self.dataset_iter = iter(dataset)
+        self.ended = False
+
+    def fetch(self, possibly_batched_index):
+        if self.ended:
+            raise StopIteration
+        if self.auto_collation:
+            data = []
+            for _ in possibly_batched_index:
+                try:
+                    data.append(next(self.dataset_iter))
+                except StopIteration:
+                    self.ended = True
+                    break
+            if len(data) == 0 or (self.drop_last and len(data) < len(possibly_batched_index)):
+                raise StopIteration
+        else:
+            data = next(self.dataset_iter)
+        return self.collate_fn(data)
+
+
+class _MapDatasetFetcher(_BaseDatasetFetcher):
+    def fetch(self, possibly_batched_index):
+        if self.auto_collation:
+            if hasattr(self.dataset, "__getitems__") and self.dataset.__getitems__:
+                data = self.dataset.__getitems__(possibly_batched_index)
+            else:
+                data = [self.dataset[idx] for idx in possibly_batched_index]
+        else:
+            data = self.dataset[possibly_batched_index]
+        return self.collate_fn(data)
+
+
+def _get_device_states(*args):
+    """Collect unique CUDA device indices and their RNG states from ``args``."""
+    from ..context import get_install_context
+    g = get_install_context(jt).target_namespace
+    cuda = getattr(g, "cuda", None)
+    seen = set()
+    devices = []
+
+    def _collect(item):
+        if isinstance(item, jt.Var):
+            dev = getattr(item, "device", None)
+            if getattr(dev, "type", None) == "cuda":
+                idx = dev.index if getattr(dev, "index", None) is not None else cuda.current_device()
+                if idx not in seen:
+                    seen.add(idx)
+                    devices.append(int(idx))
+        elif isinstance(item, (tuple, list)):
+            for sub in item:
+                _collect(sub)
+        elif isinstance(item, dict):
+            for sub in item.values():
+                _collect(sub)
+
+    for arg in args:
+        _collect(arg)
+    states = [cuda.get_rng_state(dev) for dev in devices] if (devices and cuda is not None) else []
+    return devices, states
+
+
+def _set_device_states(devices, states, *, device_type=None):
+    """Restore per-device RNG states captured by ``get_device_states``."""
+    from ..context import get_install_context
+    g = get_install_context(jt).target_namespace
+    cuda = getattr(g, "cuda", None)
+    if cuda is None:
+        return
+    for dev, state in zip(devices, states):
+        cuda.set_rng_state(state, dev)
+
 
 def _generate_state(base_seed, worker_id):
     import random as _random_worker
     rng = _random_worker.Random(int(base_seed) + int(worker_id))
     return [rng.randrange(0, 2**32) for _ in range(4)]
+
+
+def _worker_loop(dataset_kind, dataset, index_queue, data_queue, done_event,
+                 auto_collation, collate_fn, drop_last, base_seed, init_fn,
+                 worker_id, num_workers, persistent_workers, shared_seed):
+    """DataLoader worker loop matching ``torch.utils.data._utils.worker._worker_loop``."""
+    import queue as _queue
+    if init_fn is not None:
+        init_fn(worker_id)
+    fetcher_cls = _MapDatasetFetcher if dataset_kind == 1 else _IterableDatasetFetcher
+    fetcher = fetcher_cls(dataset, auto_collation, collate_fn, drop_last)
+    while True:
+        try:
+            r = index_queue.get(timeout=5.0)
+        except _queue.Empty:
+            if done_event is not None and done_event.is_set():
+                break
+            continue
+        if r is None:
+            break
+        idx, index = r
+        data = fetcher.fetch(index)
+        data_queue.put((idx, data))
+
+
+def noop_context_fn():
+    """Return a pair of no-op context managers matching ``torch.utils.checkpoint.noop_context_fn``."""
+    import contextlib as _cl
+    return _cl.nullcontext(), _cl.nullcontext()
+
+
+def check_backward_validity(inputs):
+    """Warn if none of ``inputs`` require gradients, matching ``torch.utils.checkpoint``."""
+    import warnings
+    if not any(isinstance(inp, jt.Var) and getattr(inp, "requires_grad", False) for inp in inputs):
+        warnings.warn(
+            "None of the inputs have requires_grad=True. Gradients will be None",
+            UserWarning,
+            stacklevel=2,
+        )
+
+
+def detach_variable(inputs):
+    """Detach tensors in ``inputs`` while keeping leaf ``requires_grad`` flags."""
+    if not isinstance(inputs, tuple):
+        raise RuntimeError(f"Only tuple of tensors is supported. Got Unsupported input type: {type(inputs).__name__}")
+    out = []
+    for inp in inputs:
+        if not isinstance(inp, jt.Var):
+            out.append(inp)
+            continue
+        x = inp.detach()
+        x.requires_grad = bool(getattr(inp, "requires_grad", False))
+        out.append(x)
+    return tuple(out)
+
+
+class DefaultDeviceType:
+    """Default accelerator device type used by ``torch.utils.checkpoint``."""
+    _default_device_type = "cuda"
+
+    @staticmethod
+    def set_device_type(device="cuda"):
+        DefaultDeviceType._default_device_type = str(device)
+
+    @staticmethod
+    def get_device_type():
+        return DefaultDeviceType._default_device_type
+
+
+def _infer_device_type(*args):
+    """Infer non-CPU accelerator device type from ``args`` tensors."""
+    device_types = []
+    for arg in args:
+        if isinstance(arg, jt.Var):
+            dev = getattr(arg, "device", None)
+            dev_type = getattr(dev, "type", str(dev).split(":")[0] if dev is not None else "cpu")
+            if dev_type not in ("cpu", "meta") and dev_type not in device_types:
+                device_types.append(dev_type)
+    if len(device_types) == 1:
+        return device_types[0]
+    if len(device_types) > 1:
+        import warnings
+        warnings.warn(
+            f"Tensor arguments, providing different devices: {device_types}. "
+            f"Using {DefaultDeviceType.get_device_type()} as default.",
+            UserWarning,
+            stacklevel=2,
+        )
+    return DefaultDeviceType.get_device_type()
+
+
+def _get_device_module(device="cuda"):
+    """Return the device module for ``device`` (delegating to ``torch.get_device_module``)."""
+    from ..context import get_install_context
+    return get_install_context(jt).target_namespace.get_device_module(device)
+
+
+def _get_autocast_kwargs(device="cuda"):
+    """Return ``(device_autocast_kwargs, cpu_autocast_kwargs)`` matching ``torch.utils.checkpoint``."""
+    from ..amp import autocast_is_enabled, autocast_configured_dtype, autocast_cache_enabled
+    cache_enabled = autocast_cache_enabled()
+    dev_type = str(device).split(":")[0]
+    gpu_autocast_kwargs = {
+        "enabled": autocast_is_enabled(dev_type),
+        "dtype": autocast_configured_dtype(dev_type),
+        "cache_enabled": cache_enabled,
+    }
+    cpu_autocast_kwargs = {
+        "enabled": autocast_is_enabled("cpu"),
+        "dtype": autocast_configured_dtype("cpu"),
+        "cache_enabled": cache_enabled,
+    }
+    return gpu_autocast_kwargs, cpu_autocast_kwargs
+
+
+_DEFAULT_DETERMINISM_MODE = "default"
+
+
+def _checkpoint_without_reentrant_generator(
+    function,
+    preserve_rng_state=True,
+    context_fn=noop_context_fn,
+    determinism_check=_DEFAULT_DETERMINISM_MODE,
+    debug=False,
+    early_stop=True,
+    *args,
+    **kwargs,
+):
+    """Scope the caller's forward graph for native activation rematerialization."""
+    if determinism_check not in ("default", "none"):
+        raise ValueError(f"unknown determinism_check: {determinism_check}")
+    if debug and context_fn is not noop_context_fn:
+        raise ValueError("debug=True is incompatible with a non-default context_fn")
+    forward_context, _ = context_fn()
+    lease = jt.core._RematerializationLease(preserve_rng_state)
+    try:
+        with forward_context:
+            yield
+    finally:
+        lease.close()
+        lease.release()
+
+
+class CheckpointFunction:
+    """Reentrant activation checkpoint ``Function`` surface matching ``torch.utils.checkpoint.CheckpointFunction``."""
+
+    @classmethod
+    def apply(cls, run_function, preserve_rng_state, *args):
+        return _checkpoint(run_function, *args, use_reentrant=True,
+                           preserve_rng_state=bool(preserve_rng_state))
+
+    @staticmethod
+    def forward(ctx, run_function, preserve_rng_state, *args):
+        check_backward_validity(args)
+        ctx.run_function = run_function
+        ctx.preserve_rng_state = bool(preserve_rng_state)
+        ctx.save_for_backward(*[a for a in args if isinstance(a, jt.Var)])
+        with jt.no_grad():
+            return run_function(*args)
+
+    @staticmethod
+    def backward(ctx, *args):
+        raise RuntimeError(
+            "CheckpointFunction.backward should be invoked through CheckpointFunction.apply"
+        )
 
 
 def _checkpoint(fn, *args, use_reentrant=None, preserve_rng_state=True,
@@ -1040,7 +1877,8 @@ def _stateful_loader_type(base_loader, context):
 _DATA_APIS = {
     "Dataset": _TorchDataset, "IterableDataset": _IterableDataset,
     "TensorDataset": _TensorDataset, "ConcatDataset": _ConcatDataset,
-    "Subset": _Subset, "Sampler": _Sampler,
+    "Subset": _Subset, "StackDataset": _StackDataset, "random_split": _random_split,
+    "Sampler": _Sampler,
     "SequentialSampler": _SequentialSampler, "RandomSampler": _RandomSampler,
     "SubsetRandomSampler": _SubsetRandomSampler, "WeightedRandomSampler": _WeightedRandomSampler,
     "BatchSampler": _BatchSampler,
@@ -1071,34 +1909,68 @@ register_fidelity(
 )
 
 
+def _mark_python_exit(mod):
+    mod.python_exit_status = True
+
+
 def install(ctx):
     _modules = ctx.registry.module_map
     g = ctx.jittor_module
     import types as _types2
     if "torch.utils.data" not in _modules:
         _data = _types2.ModuleType("torch.utils.data")
+        _data.__path__ = []
 
         for _name, _value in _DATA_APIS.items():
             setattr(_data, _name, _value)
+        _data.IterDataPipe = IterDataPipe
+        _data.MapDataPipe = MapDataPipe
         _modules["torch.utils.data"] = _data
         g.utils.data = _data
         _du = _types2.ModuleType("torch.utils.data._utils")
+        _du.__path__ = []
         _duc = _types2.ModuleType("torch.utils.data._utils.collate")
         _duw = _types2.ModuleType("torch.utils.data._utils.worker")
+        _duf = _types2.ModuleType("torch.utils.data._utils.fetch")
         _duc.default_collate = _default_collate
+        _duc.collate_tensor_fn = _collate_tensor_fn
+        _collate_map = dict(_DEFAULT_COLLATE_FN_MAP)
+        if hasattr(g, "Tensor"):
+            _collate_map[g.Tensor] = _collate_tensor_fn
+        _duc.default_collate_fn_map = _collate_map
+        _duc.np_str_obj_array_pattern = _NP_STR_OBJ_ARRAY_PATTERN
         _du.collate = _duc
         _duw._generate_state = _generate_state
+        _duw._worker_loop = _worker_loop
         _du.worker = _duw
+        _duf._BaseDatasetFetcher = _BaseDatasetFetcher
+        _duf._IterableDatasetFetcher = _IterableDatasetFetcher
+        _duf._MapDatasetFetcher = _MapDatasetFetcher
+        _du.fetch = _duf
+        _du_exit = _types2.ModuleType("torch.utils.data._utils.python_exit_status")
+        _du_exit.python_exit_status = False
+        import atexit as _atexit
+        import functools as _functools
+        _atexit.register(_functools.partial(_mark_python_exit, _du_exit))
+        _du.python_exit_status = _du_exit
+        _du_sig = _types2.ModuleType("torch.utils.data._utils.signal_handling")
+        _du_sig._set_worker_pids = _signal_set_worker_pids
+        _du_sig._remove_worker_pids = _signal_remove_worker_pids
+        _du_sig._set_SIGCHLD_handler = _signal_set_SIGCHLD_handler
+        _du.signal_handling = _du_sig
         _modules["torch.utils.data._utils"] = _du
         _modules["torch.utils.data._utils.collate"] = _duc
         _modules["torch.utils.data._utils.worker"] = _duw
+        _modules["torch.utils.data._utils.fetch"] = _duf
+        _modules["torch.utils.data._utils.python_exit_status"] = _du_exit
+        _modules["torch.utils.data._utils.signal_handling"] = _du_sig
         _data._utils = _du
         _dist_data = _types2.ModuleType("torch.utils.data.distributed")
         _dist_data.DistributedSampler = _DistributedSampler
         _modules["torch.utils.data.distributed"] = _dist_data
         _data.distributed = _dist_data
         _dataset_mod = _types2.ModuleType("torch.utils.data.dataset")
-        for _name in ("Dataset", "IterableDataset", "TensorDataset", "ConcatDataset", "Subset"):
+        for _name in ("Dataset", "IterableDataset", "TensorDataset", "ConcatDataset", "Subset", "StackDataset", "random_split"):
             setattr(_dataset_mod, _name, getattr(_data, _name))
         _modules["torch.utils.data.dataset"] = _dataset_mod
         _data.dataset = _dataset_mod
@@ -1110,12 +1982,31 @@ def install(ctx):
         _dataloader_mod = _types2.ModuleType("torch.utils.data.dataloader")
         _dataloader_mod.DataLoader = _DataLoader
         _dataloader_mod.default_collate = _default_collate
+        _dataloader_mod._collate_fn_t = _COLLATE_FN_T
         _dataloader_mod._DatasetKind = type("_DatasetKind", (), {"Iterable": 0, "Map": 1})
+        _dataloader_mod._InfiniteConstantSampler = _InfiniteConstantSampler
         _dataloader_mod._BaseDataLoaderIter = _BaseDataLoaderIter
         _dataloader_mod._SingleProcessDataLoaderIter = _SingleProcessDataLoaderIter
         _dataloader_mod._MultiProcessingDataLoaderIter = _MultiProcessingDataLoaderIter
         _modules["torch.utils.data.dataloader"] = _dataloader_mod
         _data.dataloader = _dataloader_mod
+        _dp = _types2.ModuleType("torch.utils.data.datapipes")
+        _dp.__path__ = []
+        _dp.IterDataPipe = IterDataPipe
+        _dp.MapDataPipe = MapDataPipe
+        _dp_iter = _types2.ModuleType("torch.utils.data.datapipes.iter")
+        _dp_iter.__path__ = []
+        _dp_comb = _types2.ModuleType("torch.utils.data.datapipes.iter.combinatorics")
+        _dp_comb.ShufflerIterDataPipe = ShufflerIterDataPipe
+        _dp_comb.Shuffler = ShufflerIterDataPipe
+        _dp_iter.combinatorics = _dp_comb
+        _dp_iter.Shuffler = ShufflerIterDataPipe
+        _dp_iter.ShufflerIterDataPipe = ShufflerIterDataPipe
+        _dp.iter = _dp_iter
+        _modules["torch.utils.data.datapipes"] = _dp
+        _modules["torch.utils.data.datapipes.iter"] = _dp_iter
+        _modules["torch.utils.data.datapipes.iter.combinatorics"] = _dp_comb
+        _data.datapipes = _dp
     else:
         g.utils.data = _modules["torch.utils.data"]
     if "torch.utils.checkpoint" not in _modules:
@@ -1123,6 +2014,22 @@ def install(ctx):
         _modules["torch.utils.checkpoint"] = _ckpt
     else:
         _ckpt = _modules["torch.utils.checkpoint"]
+    import contextlib as _ckpt_contextlib
+    from typing import ContextManager as _CkptContextManager
+    _ckpt.contextlib = _ckpt_contextlib
+    _ckpt.ContextManager = _CkptContextManager
     _ckpt.checkpoint = _checkpoint
+    _ckpt.get_device_states = _get_device_states
+    _ckpt.set_device_states = _set_device_states
+    _ckpt.noop_context_fn = noop_context_fn
+    _ckpt.check_backward_validity = check_backward_validity
+    _ckpt.detach_variable = detach_variable
+    _ckpt.CheckpointFunction = CheckpointFunction
+    _ckpt._checkpoint_without_reentrant_generator = _checkpoint_without_reentrant_generator
+    _ckpt._get_device_module = _get_device_module
+    _ckpt._get_autocast_kwargs = _get_autocast_kwargs
+    _ckpt._DEFAULT_DETERMINISM_MODE = _DEFAULT_DETERMINISM_MODE
+    _ckpt.DefaultDeviceType = DefaultDeviceType
+    _ckpt._infer_device_type = _infer_device_type
     g.utils.checkpoint = _ckpt
     _install_torchdata_stateful_dataloader(g, ctx.registry)

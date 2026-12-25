@@ -105,6 +105,37 @@ class TestModuleChildStorage:
         root.alias = None
         assert storage["alias"] is None and not list(root.children())
 
+    def test_deepcopy_and_pickle_embedding_restore_leaf_across_dtypes(self, device):
+        # PEFT's ModulesToSaveWrapper deep-copies frozen BF16/FP32 modules and
+        # re-enables gradients on the copy. Rebuilt tensors must always be
+        # detached leaves with no construction grad_fn.
+        for dtype in (torch.float32, torch.bfloat16):
+            for initial_requires_grad in (False, True):
+                module = torch.nn.Embedding(8, 4).to(device=device, dtype=dtype)
+                module.weight.requires_grad_(initial_requires_grad)
+                with torch.enable_grad():
+                    restored_variants = (
+                        copy.deepcopy(module),
+                        pickle.loads(pickle.dumps(module)),
+                    )
+                for restored in restored_variants:
+                    weight = restored.weight
+                    assert weight is not module.weight
+                    assert weight.device.type == device
+                    assert weight.dtype == dtype
+                    assert weight.is_leaf
+                    assert weight.grad_fn is None
+                    assert weight.requires_grad is initial_requires_grad
+                    if not initial_requires_grad:
+                        weight.requires_grad_(True)
+                    assert weight.is_leaf and weight.requires_grad
+                    for expected in (3.0, 6.0):
+                        (weight * 3.0).sum().backward()
+                        np.testing.assert_allclose(
+                            weight.grad.float().cpu().numpy(), expected, rtol=1e-2, atol=1e-2
+                        )
+                    assert module.weight.grad is None
+
     def test_pickle_and_copy_rebind_child_storage(self, device):
         root = torch.nn.Module()
         root.child = torch.nn.Linear(2, 1).to(device)

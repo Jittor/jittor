@@ -221,5 +221,96 @@ class TestSourceDistributionContents(unittest.TestCase):
         self.assertIn("tools/.venv/bin/python", stderr)
 
 
+class TestCompatSourceDistributionContents(unittest.TestCase):
+    def setUp(self):
+        temporary_directory = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary_directory.cleanup)
+        self.root = Path(temporary_directory.name)
+        self.members = {path: b"content\n" for path in checker.COMPAT_REQUIRED_SOURCE_PATHS}
+
+    def _sdist(self, name, members):
+        source = self.root / "source"
+        shutil.rmtree(str(source), ignore_errors=True)
+        for relative, content in members.items():
+            path = source / "jittor_compat-2.0.2" / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+        archive_path = self.root / name
+        with tarfile.open(str(archive_path), "w:gz") as archive:
+            archive.add(str(source / "jittor_compat-2.0.2"), arcname="jittor_compat-2.0.2")
+        return archive_path
+
+    def _run(self, path):
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with mock.patch.object(
+            checker, "_expected_compat_source_paths", return_value=self.members
+        ), contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            status = checker.main(["--profile", "compat", str(path)])
+        return status, stdout.getvalue(), stderr.getvalue()
+
+    def test_complete_compat_sdist_with_canonical_metadata_passes(self):
+        members = dict(self.members)
+        members["PKG-INFO"] = b"Metadata-Version: 2.1\n"
+        members["setup.cfg"] = b"[egg_info]\n"
+        members.update(
+            {path: b"generated metadata\n" for path in checker.COMPAT_CANONICAL_EGG_INFO_MEMBERS}
+        )
+        status, stdout, stderr = self._run(self._sdist("compat-complete.tar.gz", members))
+        self.assertEqual(status, 0, stderr)
+        self.assertIn("source distribution OK", stdout)
+
+    def test_compat_checkout_inventory_excludes_tests_and_caches(self):
+        tracked = {"compat/" + path for path in checker.COMPAT_REQUIRED_SOURCE_PATHS}
+        tracked.update(
+            (
+                "compat/tests/test_smoke.py",
+                "compat/__pycache__/runtime.cpython-311.pyc",
+                "compat/jittor_compat.egg-info/PKG-INFO",
+                "compat/runtime.py",
+            )
+        )
+        for relative in tracked:
+            path = self.root / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"tracked\n")
+        result = mock.Mock(
+            returncode=0,
+            stdout=("\0".join(sorted(tracked)) + "\0").encode("utf-8"),
+            stderr=b"",
+        )
+        with mock.patch.object(checker.subprocess, "run", return_value=result):
+            paths = checker._expected_compat_source_paths(self.root)
+
+        self.assertIn("runtime.py", paths)
+        self.assertIn("shim/deploy.py", paths)
+        self.assertNotIn("tests/test_smoke.py", paths)
+        self.assertNotIn("__pycache__/runtime.cpython-311.pyc", paths)
+        self.assertNotIn("jittor_compat.egg-info/PKG-INFO", paths)
+
+    def test_compat_sdist_rejects_leaked_tests_and_caches(self):
+        cases = (
+            ("tests.tar.gz", "tests/test_leak.py", "forbidden compat test subtree"),
+            ("cache.tar.gz", "shim/__pycache__/deploy.cpython-311.pyc", "polluting sdist member"),
+            ("egg.tar.gz", "other.egg-info/PKG-INFO", "unapproved generated .egg-info metadata"),
+            ("extra.tar.gz", "untracked_junk.py", "unexpected source-distribution member"),
+        )
+        for archive_name, relative, expected_error in cases:
+            with self.subTest(path=relative):
+                members = dict(self.members)
+                members[relative] = b"bad\n"
+                status, _stdout, stderr = self._run(self._sdist(archive_name, members))
+                self.assertEqual(status, 1)
+                self.assertIn(expected_error, stderr)
+
+    def test_compat_sdist_rejects_missing_required_file(self):
+        members = dict(self.members)
+        del members["shim/deploy.py"]
+        status, _stdout, stderr = self._run(self._sdist("compat-missing.tar.gz", members))
+        self.assertEqual(status, 1)
+        self.assertIn("missing required source-distribution member", stderr)
+        self.assertIn("shim/deploy.py", stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

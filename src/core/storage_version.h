@@ -186,6 +186,7 @@ struct SavedStorageVersion {
 struct BackwardStorageReadScope {
     const Op* op;
     const BackwardStorageReadScope* previous;
+    mutable bool read_saved_var = false;
     explicit BackwardStorageReadScope(const Op* op);
     ~BackwardStorageReadScope();
 };
@@ -202,4 +203,11 @@ inline void check_backward_storage_read(Var* value) {
 // adoption is part of producing the value, not a user in-place write; a
 // write after this point still bumps the adopted token and is caught.
 void rebase_saved_storage_versions(Var* value);
+// Propagate a deferred storage-view's source version token to ops that
+// snapshotted `view` (or a downstream view sharing `old_token`) before
+// dynamic re-inference linked it to `source`. Uses `op`'s construction-time
+// snapshot of `source` when present so intervening in-place writes to `source`
+// (or to `old_token` itself) are still caught by autograd.
+void propagate_deferred_view_saved_versions(
+    Op* op, Var* source, Var* view, const StorageVersionPtr& old_token);
 } // namespace jittor

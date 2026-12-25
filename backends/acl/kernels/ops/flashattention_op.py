@@ -1,35 +1,71 @@
-from ._code import acl_emit, acl_program, code_with_attributes, scalar_key
-from ._attributes import attribute_program, code_program, runner_for_alias
+from ._code import acl_emit, acl_program, scalar_key
+from ._attributes import attribute_program, code_program
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
-import os
-from jittor_utils import env_or_try_find
-import jittor_utils
-import ctypes
-import glob
 import jittor.compiler as compiler
 import jittor as jt
 import math
 import numpy as np
 
-from typing import Union
 from collections import OrderedDict
-from collections.abc import Sequence, Iterable
 
 
 _causal_mask_cache = OrderedDict()
 _causal_mask_cache_limit = 16
 _prompt_causal_mask_cache = OrderedDict()
 _prompt_full_mask_cache = OrderedDict()
+_flash_attention_programs = {}
 _prompt_attention_programs = {}
+_incre_attention_programs = {}
+_fused_infer_attention_programs = {}
+_dummy_var_cache = {}
 _prompt_padding_cache = OrderedDict()
 _prompt_padding_cache_limit = 128
 _prompt_padding_cache_max_entry_bytes = 8 << 20
 _prompt_padding_cache_max_bytes = 64 << 20
 _prompt_padding_cache_bytes = 0
 
+_FLASH_BACKWARD_SRC = code_program(
+    [
+        "\n            // aclop\n            FlashAttentionBackwardOpRunner op;\n            op.add(in0, true);\n            op.add(in1, true);\n            op.add(in2, true);\n            op.add(dout, true);\n            op.add(in3, true);\n            op.add(in4, true);\n            op.add(in5, true);\n            op.add(in6, true);\n            op.add(pout0, true);\n            op.add(pout1, true);\n            op.add(pout2, true);\n            op.add(out0, false);\n            op.add(out1, false);\n            op.add(out2, false);\n            ",
+        "\n            op.run();\n",
+    ]
+)
+
+_FLASH_BACKWARD_GEN_DROPOUT_SRC = code_program(
+    [
+        "\n            // aclop\n            FlashAttentionBackwardOpRunner op;\n            op.add(in0, true);\n            op.add(in1, true);\n            op.add(in2, true);\n            op.add(dout, true);\n            op.add(in3, true);\n            op.add(pout3, true);\n            op.add(in5, true);\n            op.add(in6, true);\n            op.add(pout0, true);\n            op.add(pout1, true);\n            op.add(pout2, true);\n            op.add(out0, false);\n            op.add(out1, false);\n            op.add(out2, false);\n            ",
+        "\n            op.run();\n",
+    ]
+)
+
 
 from ._code import acl_code as flashattention_cmd
 from .._soc import kernel_available, soc_name
+
+
+def _dummy_var(tensor):
+    """Return a cached 1-element device placeholder for unused optional slots."""
+    var_cls = getattr(jt, "Var", None)
+    if not (var_cls is not None and isinstance(tensor, var_cls) and compiler.has_acl):
+        return jt.empty((1,), tensor.dtype)
+    dtype = _jittor_dtype_name(tensor.dtype)
+    device = int(getattr(tensor, "device_id", -1))
+    if device < 0:
+        backend, device = jt.core.dispatch_context([tensor])[:2]
+        if backend not in ("acl", "acl_legacy"):
+            return jt.empty((1,), tensor.dtype)
+        device = int(device)
+    key = (device, dtype)
+    cached = _dummy_var_cache.get(key)
+    if cached is not None and cached.location() == "device" and int(cached.device_id) == device:
+        return cached
+    with jt.runtime.scope(device_id=device, keep_graph=0):
+        var = jt.zeros((1,), dtype=dtype).stop_grad()
+        var.sync(False, False)
+    if len(_dummy_var_cache) >= 64:
+        _dummy_var_cache.clear()
+    _dummy_var_cache[key] = var
+    return var
 
 
 class FlashAttentionACL:
@@ -73,82 +109,134 @@ class FlashAttentionACL:
     ):
         if self.layout == "BSH":
             B, SQ, H = q.shape
+            SK = k.shape[1]
             N = self.headnum
             D = H // N
         elif self.layout == "SBH":
             SQ, B, H = q.shape
+            SK = k.shape[0]
             N = self.headnum
             D = H // N
         elif self.layout == "BSND":
             B, SQ, N, D = q.shape
+            SK = k.shape[1]
         elif self.layout == "BNSD":
             B, N, SQ, D = q.shape
+            SK = k.shape[2]
         else:
             raise ValueError(f"got invalid input layout {self.layout}")
 
         output_shape = (B, N, SQ, 8)
 
-        prefix = self.prefix if self.prefix is not None else [0 for _ in range(B)]
-        qstart = self.qstart if self.qstart is not None else [0 for _ in range(B)]
-        kvstart = self.kvstart if self.kvstart is not None else [0 for _ in range(B)]
+        prefix = tuple(self.prefix) if self.prefix is not None else (0,) * int(B)
+        qstart = tuple(self.qstart) if self.qstart is not None else (0,) * int(B)
+        kvstart = tuple(self.kvstart) if self.kvstart is not None else (0,) * int(B)
         has_realshift = realshift is not None
         has_dropmask = dropMask is not None
         has_paddingmask = paddingMask is not None
         has_attenmask = attenMask is not None
+        gen_dropmask = (not has_dropmask) and (0.0 < float(self.prob) < 1.0)
 
-        dummy = jt.empty((1,), q.dtype)
-        realshift = realshift if realshift is not None else dummy
-        dropMask = dropMask if dropMask is not None else dummy
-        paddingMask = paddingMask if paddingMask is not None else dummy
-        attenMask = attenMask if attenMask is not None else dummy
+        if not (has_realshift and has_dropmask and has_paddingmask and has_attenmask):
+            dummy = _dummy_var(q)
+            if not has_realshift:
+                realshift = dummy
+            if not has_dropmask:
+                dropMask = dummy
+            if not has_paddingmask:
+                paddingMask = dummy
+            if not has_attenmask:
+                attenMask = dummy
 
-        attributes = {
-            "scale": self.scale,
-            "keepProb": self.prob,
-            "preToken": self.pretokens,
-            "nextToken": self.nexttokens,
-            "headNum": self.headnum,
-            "inputLayout": self.layout,
-            "innerPrecise": self.innerprecise,
-            "sparseMode": self.sparsemode,
-            "psetype": self.psetype,
-            "prefix": list(prefix),
-            "qStartIdx": list(qstart),
-            "kvStartIdx": list(kvstart),
-            "hasRealshift": bool(has_realshift),
-            "hasDropmask": bool(has_dropmask),
-            "hasPaddingmask": bool(has_paddingmask),
-            "hasAttentmask": bool(has_attenmask),
-        }
+        cache_key = (
+            int(self.headnum),
+            self.layout,
+            scalar_key(self.scale),
+            scalar_key(self.prob),
+            int(self.pretokens),
+            int(self.nexttokens),
+            int(self.innerprecise),
+            int(self.sparsemode),
+            int(self.psetype),
+            prefix,
+            qstart,
+            kvstart,
+            has_realshift,
+            has_dropmask,
+            has_paddingmask,
+            has_attenmask,
+            gen_dropmask,
+        )
+        program = _flash_attention_programs.get(cache_key)
+        if program is None:
+            attributes = {
+                "scale": self.scale,
+                "keepProb": self.prob,
+                "preToken": self.pretokens,
+                "nextToken": self.nexttokens,
+                "headNum": self.headnum,
+                "inputLayout": self.layout,
+                "innerPrecise": self.innerprecise,
+                "sparseMode": self.sparsemode,
+                "psetype": self.psetype,
+                "prefix": list(prefix),
+                "qStartIdx": list(qstart),
+                "kvStartIdx": list(kvstart),
+                "hasRealshift": bool(has_realshift),
+                "hasDropmask": bool(has_dropmask),
+                "hasPaddingmask": bool(has_paddingmask),
+                "hasAttentmask": bool(has_attenmask),
+            }
+            program = acl_program(
+                "FlashAttention",
+                7,
+                4 if gen_dropmask else 3,
+                attributes=attributes,
+                extra_data={"uses_rng": 1} if gen_dropmask else None,
+                multi_grad_output=2,
+                multi_grad_input_count=3,
+                multi_grad_src=_FLASH_BACKWARD_GEN_DROPOUT_SRC if gen_dropmask else _FLASH_BACKWARD_SRC,
+                multi_grad_attributes=attributes,
+            )
+            if len(_flash_attention_programs) >= 256:
+                _flash_attention_programs.clear()
+            _flash_attention_programs[cache_key] = program
 
         inputs = [q, k, v, realshift, dropMask, paddingMask, attenMask]
-
-        result = flashattention_cmd(
-            "FlashAttention",
+        if gen_dropmask:
+            drop_mask_bytes = ((int(B) * int(N) * int(SQ) * int(SK) + 127) // 128) * 16
+            return acl_emit(
+                program,
+                inputs,
+                ["float", "float", q.dtype, "uint8"],
+                [output_shape, output_shape, q.shape, (drop_mask_bytes,)],
+            )[2]
+        return acl_emit(
+            program,
             inputs,
-            output_dtypes=["float", "float", q.dtype],
-            output_shapes=[output_shape, output_shape, q.shape],
-            attributes=attributes,
-            multi_grad_output=2,
-            multi_grad_input_count=3,
-            multi_grad_src=code_program(
-                [
-                    "\n            // aclop\n            FlashAttentionBackwardOpRunner op;\n            op.add(in0, true);\n            op.add(in1, true);\n            op.add(in2, true);\n            op.add(dout, true);\n            op.add(in3, true);\n            op.add(in4, true);\n            op.add(in5, true);\n            op.add(in6, true);\n            op.add(pout0, true);\n            op.add(pout1, true);\n            op.add(pout2, true);\n            op.add(out0, false);\n            op.add(out1, false);\n            op.add(out2, false);\n            ",
-                    "\n            op.run();\n",
-                ]
-            ),
-            multi_grad_attributes=attributes,
-        )
-        return result[2]
+            ["float", "float", q.dtype],
+            [output_shape, output_shape, q.shape],
+        )[2]
 
 
 class PromptFlashAttentionACL:
-    """CANN V3 FP16 BNSD inference, with optional boolean drop-mask."""
+    """CANN V3 BNSD inference, with optional boolean drop-mask."""
 
-    def __init__(self, headnum, scale, is_causal=True):
+    def __init__(
+        self,
+        headnum,
+        scale,
+        is_causal=True,
+        key_value_headnum=0,
+        sparse_mode=0,
+        inner_precise=0,
+    ):
         self.headnum = int(headnum)
         self.scale = float(scale)
         self.is_causal = bool(is_causal)
+        self.key_value_headnum = int(key_value_headnum)
+        self.sparse_mode = int(sparse_mode)
+        self.inner_precise = int(inner_precise)
 
     def __call__(self, query, key, value, drop_mask=None):
         if not getattr(jt.flags, "no_grad", 0):
@@ -156,26 +244,127 @@ class PromptFlashAttentionACL:
         if self.is_causal and drop_mask is None:
             raise ValueError("Causal PromptFlashAttentionACL requires its boolean drop-mask")
         inputs = [query, key, value] if drop_mask is None else [query, key, value, drop_mask]
-        cache_key = (self.headnum, scalar_key(self.scale), self.is_causal, len(inputs))
+        cache_key = (
+            self.headnum,
+            scalar_key(self.scale),
+            self.is_causal,
+            self.key_value_headnum,
+            self.sparse_mode,
+            self.inner_precise,
+            len(inputs),
+        )
         program = _prompt_attention_programs.get(cache_key)
         if program is None:
-            program = acl_program("PromptFlashAttention", len(inputs), 1, attributes={
-                "headNum": self.headnum, "scale": self.scale, "causal": self.is_causal,
-            }, attr_header="\n// PFA mode attributes v2: causal controls nextTokens.\n")
+            attrs = {
+                "headNum": self.headnum,
+                "scale": self.scale,
+                "causal": self.is_causal,
+            }
+            if self.key_value_headnum:
+                attrs["keyValueHeadNum"] = self.key_value_headnum
+            if self.sparse_mode:
+                attrs["sparseMode"] = self.sparse_mode
+            if self.inner_precise:
+                attrs["innerPrecise"] = self.inner_precise
+            program = acl_program(
+                "PromptFlashAttention",
+                len(inputs),
+                1,
+                attributes=attrs,
+                attr_header="\n// PFA mode attributes v2: causal controls nextTokens.\n",
+            )
             if len(_prompt_attention_programs) >= 128:
                 _prompt_attention_programs.clear()
             _prompt_attention_programs[cache_key] = program
-        return acl_emit(program, inputs,
-                        [query.dtype], [query.shape])[0]
+        return acl_emit(program, inputs, [query.dtype], [query.shape])[0]
 
 
-class IncreFlashAttentionACL(jt.Function):
+class FusedInferAttentionACL:
+    """CANN FusedInferAttentionScoreV2 BNSD inference (BF16/FP16, GQA, causal/masked)."""
+
+    def __init__(
+        self,
+        headnum,
+        key_value_headnum,
+        scale,
+        layout="BNSD",
+        sparse_mode=0,
+        inner_precise=0,
+        pre_tokens=2147483647,
+        next_tokens=2147483647,
+        actual_seq_lengths=None,
+        actual_seq_lengths_kv=None,
+    ):
+        self.headnum = int(headnum)
+        self.key_value_headnum = int(key_value_headnum)
+        self.scale = float(scale)
+        self.layout = str(layout)
+        self.sparse_mode = int(sparse_mode)
+        self.inner_precise = int(inner_precise)
+        self.pre_tokens = int(pre_tokens)
+        self.next_tokens = int(next_tokens)
+        self.actual_seq_lengths = tuple(int(v) for v in actual_seq_lengths) if actual_seq_lengths else ()
+        self.actual_seq_lengths_kv = tuple(int(v) for v in actual_seq_lengths_kv) if actual_seq_lengths_kv else ()
+
+    def __call__(self, query, key, value, pse=None, atten_mask=None):
+        inputs = [query, key, value]
+        has_pse = pse is not None
+        has_atten_mask = atten_mask is not None
+        if has_pse:
+            inputs.append(pse)
+        if has_atten_mask:
+            inputs.append(atten_mask)
+        cache_key = (
+            self.headnum,
+            self.key_value_headnum,
+            scalar_key(self.scale),
+            self.layout,
+            self.sparse_mode,
+            self.inner_precise,
+            self.pre_tokens,
+            self.next_tokens,
+            has_pse,
+            has_atten_mask,
+            self.actual_seq_lengths,
+            self.actual_seq_lengths_kv,
+        )
+        program = _fused_infer_attention_programs.get(cache_key)
+        if program is None:
+            attrs = {
+                "headNum": self.headnum,
+                "keyValueHeadNum": self.key_value_headnum,
+                "scale": self.scale,
+                "sparseMode": self.sparse_mode,
+                "innerPrecise": self.inner_precise,
+                "preToken": self.pre_tokens,
+                "nextToken": self.next_tokens,
+                "inputLayout": self.layout,
+                "hasPse": has_pse,
+                "hasAttenMask": has_atten_mask,
+            }
+            if self.actual_seq_lengths:
+                attrs["actualSeqLengths"] = list(self.actual_seq_lengths)
+            if self.actual_seq_lengths_kv:
+                attrs["actualSeqLengthsKv"] = list(self.actual_seq_lengths_kv)
+            program = acl_program(
+                "FusedInferAttention",
+                len(inputs),
+                1,
+                attributes=attrs,
+            )
+            if len(_fused_infer_attention_programs) >= 256:
+                _fused_infer_attention_programs.clear()
+            _fused_infer_attention_programs[cache_key] = program
+        return acl_emit(program, inputs, [query.dtype], [query.shape])[0]
+
+
+class IncreFlashAttentionACL:
     def __init__(self, headnum, key_value_headnum, scale, layout="BNSD", innerprecise=0):
-        self.headnum = headnum
-        self.key_value_headnum = key_value_headnum
-        self.scale = scale
-        self.layout = layout
-        self.innerprecise = innerprecise
+        self.headnum = int(headnum)
+        self.key_value_headnum = int(key_value_headnum)
+        self.scale = float(scale)
+        self.layout = str(layout)
+        self.innerprecise = int(innerprecise)
 
     def execute(self, q, k, v, atten_mask=None):
         """Incremental attention; a boolean atten_mask is True for dropped keys."""
@@ -184,46 +373,52 @@ class IncreFlashAttentionACL(jt.Function):
         if atten_mask is not None:
             if not isinstance(atten_mask, jt.Var) or _jittor_dtype_name(atten_mask.dtype) != "bool":
                 raise TypeError("IncreFlashAttention atten_mask must be a boolean tensor")
-            # CANN's 310P IFA can produce NaNs or fail when a row drops every
-            # key. Let those rows attend temporarily, then zero their outputs.
-            # This stays on the device and leaves errors in valid rows visible.
-            batch = int(q.shape[0])
-            drop_mask = atten_mask.reshape(batch, -1)
-            row_valid = jt.any(jt.logical_not(drop_mask), dim=-1, keepdims=True)
-            safe_drop_mask = jt.logical_and(drop_mask, row_valid)
-            inputs.append(safe_drop_mask.reshape(atten_mask.shape))
-        attr_code = code_program(
-            [
-                '\n        op.jt_name = "increflashattention";\n        ',
-                attribute_program(
-                    "IncreFlashAttention",
-                    {
-                        "scale": self.scale,
-                        "headNum": self.headnum,
-                        "keyValueHeadNum": self.key_value_headnum,
-                        "inputLayout": self.layout,
-                        "innerPrecise": self.innerprecise,
-                    },
-                    variable="op",
-                ),
-                "\n        ",
-            ]
+            if soc_name().startswith("Ascend910B"):
+                # 910B CANN IFA handles all-masked rows without NaNs, so skip the
+                # 310P row_valid 6-op device workaround.
+                inputs.append(atten_mask)
+            else:
+                # CANN's 310P IFA can produce NaNs or fail when a row drops every
+                # key. Let those rows attend temporarily, then zero their outputs.
+                # This stays on the device and leaves errors in valid rows visible.
+                batch = int(q.shape[0])
+                drop_mask = atten_mask.reshape(batch, -1)
+                row_valid = jt.any(jt.logical_not(drop_mask), dim=-1, keepdims=True)
+                safe_drop_mask = jt.logical_and(drop_mask, row_valid)
+                inputs.append(safe_drop_mask.reshape(atten_mask.shape))
+        cache_key = (
+            self.headnum,
+            self.key_value_headnum,
+            scalar_key(self.scale),
+            self.layout,
+            self.innerprecise,
+            len(inputs),
         )
-        result = flashattention_cmd(
-            "IncreFlashAttention",
-            # acl_program keys by input_count, so masked and unmasked calls
-            # cannot reuse a program with a different set of input edges.
-            inputs,
-            output_dtypes=[q.dtype],
-            output_shapes=[q.shape],
-            attr_code=attr_code,
-        )
+        program = _incre_attention_programs.get(cache_key)
+        if program is None:
+            program = acl_program(
+                "IncreFlashAttention",
+                len(inputs),
+                1,
+                attributes={
+                    "scale": self.scale,
+                    "headNum": self.headnum,
+                    "keyValueHeadNum": self.key_value_headnum,
+                    "inputLayout": self.layout,
+                    "innerPrecise": self.innerprecise,
+                },
+            )
+            if len(_incre_attention_programs) >= 256:
+                _incre_attention_programs.clear()
+            _incre_attention_programs[cache_key] = program
+        result = acl_emit(program, inputs, [q.dtype], [q.shape])
         if row_valid is not None:
             return result[0] * row_valid.cast(q.dtype).reshape(
                 [int(q.shape[0])] + [1] * (q.ndim - 1)
             )
         return result[0]
 
+    __call__ = execute
 
 class PagedIncreFlashAttentionACL(jt.Function):
     def __init__(
@@ -244,28 +439,41 @@ class PagedIncreFlashAttentionACL(jt.Function):
         self.layout = str(layout)
         self.innerprecise = int(innerprecise)
 
-    def execute(self, q, kv_cache, block_table):
-        attr_code = attribute_program(
-            "IncreFlashAttention",
-            {
-                "scale": self.scale,
-                "headNum": self.headnum,
-                "keyValueHeadNum": self.key_value_headnum,
-                "inputLayout": self.layout,
-                "innerPrecise": self.innerprecise,
-                "blockSize": self.block_size,
-                "hasBlockTable": True,
-                "actualSeqLengths": self.actual_seq_lengths,
-            },
+    def execute(self, q, kv_cache, block_table, atten_mask=None):
+        inputs = [q, kv_cache, block_table]
+        if atten_mask is not None:
+            inputs.append(atten_mask)
+        cache_key = (
+            self.headnum,
+            self.key_value_headnum,
+            self.block_size,
+            scalar_key(self.scale),
+            tuple(self.actual_seq_lengths),
+            self.layout,
+            self.innerprecise,
+            len(inputs),
         )
-        result = flashattention_cmd(
-            "IncreFlashAttention",
-            [q, kv_cache, block_table],
-            output_dtypes=[q.dtype],
-            output_shapes=[q.shape],
-            attr_code=attr_code,
-        )
-        return result[0]
+        program = _incre_attention_programs.get(cache_key)
+        if program is None:
+            program = acl_program(
+                "IncreFlashAttention",
+                len(inputs),
+                1,
+                attributes={
+                    "scale": self.scale,
+                    "headNum": self.headnum,
+                    "keyValueHeadNum": self.key_value_headnum,
+                    "inputLayout": self.layout,
+                    "innerPrecise": self.innerprecise,
+                    "blockSize": self.block_size,
+                    "hasBlockTable": True,
+                    "actualSeqLengths": self.actual_seq_lengths,
+                },
+            )
+            if len(_incre_attention_programs) >= 256:
+                _incre_attention_programs.clear()
+            _incre_attention_programs[cache_key] = program
+        return acl_emit(program, inputs, [q.dtype], [q.shape])[0]
 
 
 class KVCacheMemcpyACL(jt.Function):
@@ -377,10 +585,6 @@ def _supports_prompt_full_910b(q_shape, k_shape, dtype_name, training, is_causal
         and soc_name().startswith("Ascend910B")
         and kernel_available("PromptFlashAttention")
     )
-
-
-def _prompt_causal_mask(query, query_length, padded_length):
-    return _prompt_mask(query, query_length, padded_length, True)
 
 
 def _prompt_mask(query, query_length, padded_length, is_causal):
@@ -521,14 +725,78 @@ def _sdpa_composite(query, key, value, attn_bias, is_causal, scale_factor):
     return jt.matmul(probs.cast(value.dtype), value)
 
 
+def _invert_bool_mask_cached(attn_mask, reshaped, mask_shape, target_shape):
+    """Invert a keep-True boolean mask into a drop-True CANN mask with safe per-Var caching."""
+    need_broadcast = tuple(mask_shape[-2:]) != target_shape[-2:]
+    can_cache = isinstance(attn_mask, jt.Var) and hasattr(attn_mask, "__dict__")
+    cache_key = None
+    if can_cache:
+        # _autograd_version() is an O(1) C++ storage-backed version counter
+        # shared across storage aliases (no graph scan, no sync).
+        av_fn = getattr(attn_mask, "_autograd_version", None) or getattr(attn_mask, "_saved_storage_version", None)
+        if callable(av_fn):
+            av = av_fn()
+            if isinstance(av, list):
+                av = tuple(av)
+        else:
+            can_cache = False
+            av = None
+        if can_cache:
+            cache_key = (
+                getattr(attn_mask, "id", None),
+                av,
+                mask_shape,
+                target_shape if need_broadcast else None,
+            )
+            cached = attn_mask.__dict__.get("_acl_sdpa_inv_mask")
+            if cached is not None and cached[0] == cache_key:
+                return cached[1]
+    inv = jt.logical_not(reshaped)
+    if need_broadcast:
+        inv = inv.broadcast(target_shape)
+    if can_cache:
+        attn_mask.__dict__["_acl_sdpa_inv_mask"] = (cache_key, inv)
+    return inv
+
+
+def _peel_repeated_kv(query_shape, key, value, dtype_name):
+    """Peel lazy repeat_kv expansions back to compact GQA heads when safe."""
+    from jittor.nn.functional.attention import _repeated_heads
+
+    repeated_k = _repeated_heads(key)
+    if repeated_k is None or repeated_k[1] <= 1:
+        return key, value, False
+    repeated_v = _repeated_heads(value)
+    if repeated_v is None or repeated_v[1] != repeated_k[1]:
+        return key, value, False
+    src_k, group = repeated_k
+    src_v = repeated_v[0]
+    if not (isinstance(src_k, jt.Var) and isinstance(src_v, jt.Var)):
+        return key, value, False
+    sk_shape = tuple(src_k.shape)
+    if (
+        len(sk_shape) != 4
+        or sk_shape != tuple(src_v.shape)
+        or int(sk_shape[0]) != int(query_shape[0])
+        or int(sk_shape[2]) != int(key.shape[2])
+        or int(sk_shape[3]) != int(query_shape[3])
+        or int(sk_shape[1]) * group != int(query_shape[1])
+        or _jittor_dtype_name(src_k.dtype) != dtype_name
+        or _jittor_dtype_name(src_v.dtype) != dtype_name
+    ):
+        return key, value, False
+    return src_k, src_v, True
+
+
 def scaled_dot_product_attention_acl(
     query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None, enable_gqa=False
 ):
-    """Return fused ACL SDPA for a verified inference/training subset."""
+    """Return fused ACL SDPA for verified inference and training regimes."""
     if not (compiler.has_acl and jt.flags.use_cuda and jt.flags.use_acl):
         return None
     training = not getattr(jt.flags, "no_grad", 0)
-    if float(dropout_p or 0.0) != 0.0:
+    drop_p = float(dropout_p or 0.0)
+    if not (0.0 <= drop_p < 1.0):
         return None
     if not all(isinstance(tensor, jt.Var) for tensor in (query, key, value)):
         return None
@@ -544,38 +812,17 @@ def scaled_dot_product_attention_acl(
         return None
     if q_shape[-1] != k_shape[-1] or q_shape[-1] != v_shape[-1]:
         return None
-    if _jittor_dtype_name(query.dtype) != _jittor_dtype_name(key.dtype) or _jittor_dtype_name(
-        query.dtype
-    ) != _jittor_dtype_name(value.dtype):
-        return None
     dtype_name = _jittor_dtype_name(query.dtype)
-    flash_available = kernel_available("FlashAttention")
-    # aclnnFlashAttentionScoreV2 forwards q's own dtype for its output
-    # (FlashAttentionACL.__call__ passes output_dtypes=[..., q.dtype]) and
-    # does not reject float16 itself -- verified directly against a numpy
-    # reference for both self-attention and cross-attention (mismatched
-    # query/key-value length) shapes, max_abs_diff ~2e-5, far inside fp16
-    # noise. SD1.5's UNet runs its attention in float16 and was rejected
-    # here, falling through to a decomposed BatchMatMul+Softmax+BatchMatMul
-    # that was 19%+22% of sd15_sample's device time in an aclprof capture.
-    if _jittor_dtype_name(query.dtype) not in ("float32", "bfloat16", "float16"):
+    if dtype_name != _jittor_dtype_name(key.dtype) or dtype_name != _jittor_dtype_name(value.dtype):
+        return None
+    if dtype_name not in ("float32", "bfloat16", "float16"):
         return None
 
+    flash_available = kernel_available("FlashAttention")
     query_heads = int(q_shape[-3])
     key_heads = int(k_shape[-3])
     value_heads = int(v_shape[-3])
     if key_heads <= 0 or key_heads != value_heads:
-        return None
-    if query_heads != key_heads:
-        if not enable_gqa or query_heads % key_heads != 0:
-            return None
-    # The fused runner's training coverage is float32 with equal head counts;
-    # the composite path is built from differentiable primitives and has no
-    # such restriction.
-    if flash_available and training and (dtype_name != "float32" or query_heads != key_heads):
-        return None
-    head_dim = int(q_shape[-1])
-    if head_dim <= 0 or head_dim > 256 or head_dim % 8 != 0:
         return None
 
     query_length = int(q_shape[-2])
@@ -583,25 +830,39 @@ def scaled_dot_product_attention_acl(
     if query_length <= 0 or source_length <= 0:
         return None
 
-    if _supports_prompt_prefill(q_shape, k_shape, dtype_name, training, is_causal, attn_mask):
+    # Peel lazy repeat_kv (x[:, :, None].expand(...).reshape(...)) into native GQA
+    # heads when running on a GQA-capable CANN kernel (all 910B kernels + decode IFA).
+    peeled_gqa = False
+    if query_heads == key_heads and (flash_available or (not training and query_length == 1)):
+        key, value, peeled_gqa = _peel_repeated_kv(q_shape, key, value, dtype_name)
+        if peeled_gqa:
+            k_shape = tuple(key.shape)
+            v_shape = tuple(value.shape)
+            key_heads = int(k_shape[-3])
+            value_heads = int(v_shape[-3])
+
+    if query_heads != key_heads:
+        if not (enable_gqa or peeled_gqa) or query_heads % key_heads != 0:
+            return None
+
+    head_dim = int(q_shape[-1])
+    if head_dim <= 0 or head_dim > 512 or head_dim % 8 != 0:
+        return None
+
+    if drop_p == 0.0 and _supports_prompt_prefill(q_shape, k_shape, dtype_name, training, is_causal, attn_mask):
         scale_factor = 1.0 / math.sqrt(head_dim) if scale is None else float(scale)
         scaled_dot_product_attention_acl.backend_name = "acl_prompt_flash_attention_v3"
         if not is_causal:
-            # CANN accepts original, unequal or unaligned sequence lengths
-            # when attenMask is null. All real keys participate, so no source
-            # padding/mask or actual-sequence-length attributes are required.
             query, key, value = (tensor.contiguous() for tensor in (query, key, value))
             return PromptFlashAttentionACL(query_heads, scale_factor, is_causal=False)(query, key, value)
         return _prompt_prefill_padded(query, key, value, scale_factor, is_causal=is_causal)
 
-    if _supports_prompt_full_910b(q_shape, k_shape, dtype_name, training, is_causal, attn_mask):
+    if drop_p == 0.0 and _supports_prompt_full_910b(q_shape, k_shape, dtype_name, training, is_causal, attn_mask):
         scale_factor = 1.0 / math.sqrt(head_dim) if scale is None else float(scale)
         scaled_dot_product_attention_acl.backend_name = "acl_prompt_flash_attention_v3"
         return _prompt_prefill_padded(query, key, value, scale_factor, is_causal=False)
 
     # 310P has incremental attention even though FlashAttentionScore is absent.
-    # Static KV caches carry a head-shared boolean mask on each decode step.
-    # CANN accepts one mask per batch; head-specific masks keep the math path.
     if (not flash_available and not training and dtype_name == "float16"
             and query_length == 1 and not is_causal
             and isinstance(attn_mask, jt.Var)
@@ -620,34 +881,20 @@ def scaled_dot_product_attention_acl(
             return IncreFlashAttentionACL(query_heads, key_heads, scale_factor)(
                 query, key, value, jt.logical_not(keep))
 
+    batch = int(q_shape[0])
     real_shift = None
     bool_atten_mask = None
     if attn_mask is not None:
         if is_causal or not isinstance(attn_mask, jt.Var):
             return None
-        # Explicit requires_grad_(False) preserves graph edges without setting
-        # stop_grad; the fused kernel only needs to reject a trainable mask,
-        # while the composite keeps the mask differentiable like any input.
         if flash_available and training and attn_mask.requires_grad:
             return None
         mask_dtype = _jittor_dtype_name(attn_mask.dtype)
-        # The 310P math branch does not yet implement boolean masks.
-        # Decline so the portable SDPA path preserves mask semantics.
         if mask_dtype == "bool" and not flash_available:
             return None
-        if mask_dtype not in ("float32", "bool"):
+        if mask_dtype not in ("float32", "bfloat16", "float16", "bool"):
             return None
-        # A float (non-bool) mask is the additive "pse" slot, and aclnn
-        # requires its dtype to exactly equal the attention output's (the
-        # query's) dtype -- confirmed on a 910B3 with bfloat16 q/k/v and a
-        # float32 mask: AclNN_Parameter_Error(EZ1001), "The data type
-        # DT_FLOAT of pse is not equal to the data type DT_BFLOAT16 of
-        # attentionOut." This was already reachable before float16 was
-        # accepted below (any non-float32 query already hit it), just never
-        # exercised by a test; reject the mismatch instead of crashing.
-        if mask_dtype == "float32" and _jittor_dtype_name(query.dtype) != "float32":
-            return None
-        mask_shape = tuple(attn_mask.shape)
+        mask_shape = tuple(int(d) for d in attn_mask.shape)
         if len(mask_shape) == 2:
             mask_shape = (1, 1) + mask_shape
             reshaped = attn_mask.reshape(mask_shape)
@@ -655,36 +902,139 @@ def scaled_dot_product_attention_acl(
             reshaped = attn_mask
         else:
             return None
-        target_shape = (int(q_shape[0]), query_heads, query_length, source_length)
+        target_shape = (batch, query_heads, query_length, source_length)
         if any(actual not in (1, expected) for actual, expected in zip(mask_shape, target_shape)):
             return None
         if mask_dtype == "bool":
-            # Torch's SDPA boolean mask is True where attention is kept
-            # ("the element should take part in attention"). CANN's
-            # attenMask marks positions to drop instead -- _causal_mask
-            # below is True on the strictly-upper triangle, the future
-            # positions causal attention must drop. Invert once so a
-            # caller-supplied bool mask lands in the same convention as
-            # the causal mask this kernel already builds and passes
-            # through the identical attenMask slot.
-            #
-            # The call does not need the mask at score size.
-            # aclnnFlashAttentionScoreV2 reads a [1, 1, s, s] boolean
-            # attenMask for every head and batch itself (checked on a 910B3
-            # against the composite reference), while broadcasting it to
-            # [b, n, s, s] first wrote 64 MiB at 2048 tokens and, on the ACL
-            # backend, cost two score-sized casts on top of the broadcast:
-            # 11.4 + 5.8 + 2.3 ms a step of qwen3-0.6B prefill, whose whole
-            # device step is 55 ms. A mask that still has to grow along the
-            # query or key axis is expanded here as before, and so is the
-            # float "pse" slot below -- aclnn promises neither there.
-            bool_atten_mask = jt.logical_not(reshaped)
-            if tuple(mask_shape[-2:]) != target_shape[-2:]:
-                bool_atten_mask = bool_atten_mask.broadcast(target_shape)
+            bool_atten_mask = _invert_bool_mask_cached(attn_mask, reshaped, mask_shape, target_shape)
         else:
+            if mask_dtype != dtype_name:
+                if mask_dtype == "float32" and dtype_name in ("bfloat16", "float16"):
+                    reshaped = reshaped.cast(dtype_name)
+                else:
+                    return None
             if mask_shape != target_shape:
                 reshaped = reshaped.broadcast(target_shape)
             real_shift = reshaped
+
+    scale_factor = 1.0 / math.sqrt(head_dim) if scale is None else float(scale)
+    decode_single = query_length == 1 and attn_mask is None and not is_causal
+
+    if not flash_available:
+        if drop_p != 0.0:
+            return None
+        if head_dim > 256:
+            return None
+        if decode_single and dtype_name in ("bfloat16", "float16"):
+            scaled_dot_product_attention_acl.backend_name = "acl_incre_flash_attention_v4"
+            return IncreFlashAttentionACL(query_heads, key_heads, scale_factor)(query, key, value)
+        scaled_dot_product_attention_acl.backend_name = "acl_composite_sdpa"
+        return _sdpa_composite(query, key, value, real_shift, is_causal, scale_factor)
+
+    # 910B inference routing: prefer IFA_V4 for single-token decode (unmasked or
+    # head-shared bool mask) and FIA_V2 for prefill / non-causal / masked inference.
+    if drop_p == 0.0 and not training and dtype_name in ("bfloat16", "float16") and 16 <= head_dim <= 512 and head_dim % 16 == 0:
+        ifa_available = kernel_available("IncreFlashAttention")
+        fia_available = kernel_available("FusedInferAttention")
+        if query_length == 1 and not is_causal:
+            if attn_mask is None and ifa_available:
+                scaled_dot_product_attention_acl.backend_name = "acl_incre_flash_attention_v4"
+                return IncreFlashAttentionACL(query_heads, key_heads, scale_factor)(query, key, value)
+            if bool_atten_mask is not None and len(bool_atten_mask.shape) == 4:
+                bm = tuple(int(d) for d in bool_atten_mask.shape)
+                if bm[1] == 1 and bm[2] == 1 and bm[3] == source_length:
+                    if bm[0] == batch and ifa_available:
+                        scaled_dot_product_attention_acl.backend_name = "acl_incre_flash_attention_v4"
+                        return IncreFlashAttentionACL(query_heads, key_heads, scale_factor)(
+                            query, key, value, bool_atten_mask
+                        )
+                    if bm[0] in (1, batch) and fia_available:
+                        scaled_dot_product_attention_acl.backend_name = "acl_fused_infer_attention_v2"
+                        return FusedInferAttentionACL(
+                            query_heads, key_heads, scale_factor, sparse_mode=0, inner_precise=0
+                        )(query, key, value, None, bool_atten_mask)
+            if real_shift is not None and fia_available:
+                scaled_dot_product_attention_acl.backend_name = "acl_fused_infer_attention_v2"
+                return FusedInferAttentionACL(
+                    query_heads, key_heads, scale_factor, sparse_mode=0, inner_precise=0
+                )(query, key, value, real_shift, None)
+
+        if fia_available:
+            def _fia_peel_bsnd(t):
+                axes = t._transpose_view_axes()
+                is_t12 = (len(axes) == 4 and axes[0] == 0 and axes[1] == 2 and axes[2] == 1 and axes[3] == 3)
+                if not t._storage_is_contiguous() or is_t12:
+                    cand = t.transpose(1, 2)
+                    if cand._storage_is_contiguous():
+                        return cand, True
+                    if is_t12:
+                        return cand, False
+                return None, False
+
+            fia_q, fia_k, fia_v, fia_layout = query, key, value, "BNSD"
+            q_b, q_ok = _fia_peel_bsnd(query) if head_dim in (64, 128, 192) else (None, False)
+            if q_b is not None:
+                k_b, k_ok = _fia_peel_bsnd(key)
+                v_b, v_ok = _fia_peel_bsnd(value)
+                if k_b is not None and v_b is not None and (int(q_ok) + int(k_ok) + int(v_ok)) >= 2:
+                    fia_q = q_b if q_ok else q_b.contiguous()
+                    fia_k = k_b if k_ok else k_b.contiguous()
+                    fia_v = v_b if v_ok else v_b.contiguous()
+                    fia_layout = "BSND"
+
+            def _fia_finish(res):
+                return res.transpose(1, 2) if fia_layout == "BSND" else res
+
+            if attn_mask is None:
+                if is_causal and query_length != source_length:
+                    return None
+                # Lazy / graph-capture equal-length prefill (1 < S <= 2048, D <= 256):
+                # prefer FA_V1 (aclnnFlashAttentionScore via psetype=0) over FIA_V2.
+                if 1 < query_length == source_length <= 2048 and head_dim <= 256 and head_dim % 16 == 0:
+                    scaled_dot_product_attention_acl.backend_name = "acl_flash_attention_score_v1"
+                    return _fia_finish(FlashAttentionACL(
+                        query_heads,
+                        fia_layout,
+                        scale=scale_factor,
+                        prob=1.0,
+                        nexttokens=0 if is_causal else 2147483647,
+                        sparsemode=2 if is_causal else 0,
+                        psetype=0,
+                    )(fia_q, fia_k, fia_v, None, None, None, _compressed_causal_mask() if is_causal else None))
+
+            if is_causal:
+                if query_length != source_length:
+                    return None
+                if query_length > 1:
+                    scaled_dot_product_attention_acl.backend_name = "acl_fused_infer_attention_v2"
+                    return _fia_finish(FusedInferAttentionACL(
+                        query_heads, key_heads, scale_factor, layout=fia_layout,
+                        sparse_mode=2, inner_precise=0, next_tokens=0,
+                    )(fia_q, fia_k, fia_v, None, _compressed_causal_mask()))
+                scaled_dot_product_attention_acl.backend_name = "acl_fused_infer_attention_v2"
+                return _fia_finish(FusedInferAttentionACL(
+                    query_heads, key_heads, scale_factor, layout=fia_layout, sparse_mode=0, inner_precise=0
+                )(fia_q, fia_k, fia_v))
+            if attn_mask is None:
+                scaled_dot_product_attention_acl.backend_name = "acl_fused_infer_attention_v2"
+                return _fia_finish(FusedInferAttentionACL(
+                    query_heads, key_heads, scale_factor, layout=fia_layout, sparse_mode=0, inner_precise=0
+                )(fia_q, fia_k, fia_v))
+            if bool_atten_mask is not None and len(bool_atten_mask.shape) == 4:
+                bm = tuple(int(d) for d in bool_atten_mask.shape)
+                if bm[0] in (1, batch) and bm[1] == 1 and bm[2] == query_length and bm[3] == source_length:
+                    scaled_dot_product_attention_acl.backend_name = "acl_fused_infer_attention_v2"
+                    return _fia_finish(FusedInferAttentionACL(
+                        query_heads, key_heads, scale_factor, layout=fia_layout, sparse_mode=0, inner_precise=0
+                    )(fia_q, fia_k, fia_v, None, bool_atten_mask))
+            if real_shift is not None:
+                scaled_dot_product_attention_acl.backend_name = "acl_fused_infer_attention_v2"
+                return _fia_finish(FusedInferAttentionACL(
+                    query_heads, key_heads, scale_factor, layout=fia_layout, sparse_mode=0, inner_precise=0
+                )(fia_q, fia_k, fia_v, real_shift, None))
+
+    if head_dim > 256:
+        return None
 
     causal_mask = bool_atten_mask
     sparse_mode = 0
@@ -694,28 +1044,72 @@ def scaled_dot_product_attention_acl(
         if query_length > 1:
             causal_mask = _compressed_causal_mask()
             sparse_mode = 2
-    scale_factor = 1.0 / math.sqrt(head_dim) if scale is None else float(scale)
-    decode_single = query_length == 1 and attn_mask is None and not is_causal
-    if dtype_name == "bfloat16" and decode_single:
+    if drop_p == 0.0 and decode_single and dtype_name == "bfloat16" and not training and kernel_available("IncreFlashAttention"):
         scaled_dot_product_attention_acl.backend_name = "acl_incre_flash_attention_v4"
         return IncreFlashAttentionACL(query_heads, key_heads, scale_factor)(query, key, value)
-    if not flash_available:
-        if decode_single and dtype_name == "float16":
-            # Decode decode-step attention through the kernel the inference
-            # SoC does ship.
-            scaled_dot_product_attention_acl.backend_name = "acl_incre_flash_attention_v4"
-            return IncreFlashAttentionACL(query_heads, key_heads, scale_factor)(query, key, value)
-        scaled_dot_product_attention_acl.backend_name = "acl_composite_sdpa"
-        return _sdpa_composite(query, key, value, real_shift, is_causal, scale_factor)
+
+    # Zero-copy BSND fast path: when Q/K/V are all transpose(1, 2) views of
+    # contiguous BSND tensors (standard transformer multi-head attention), run
+    # CANN FlashAttentionScore natively in BSND and return out.transpose(1, 2),
+    # eliminating 4x contiguous copies in forward and 4x in backward.
+    def _peel_bsnd(t):
+        axes = t._transpose_view_axes()
+        is_t12 = (len(axes) == 4 and axes[0] == 0 and axes[1] == 2 and axes[2] == 1 and axes[3] == 3)
+        if not t._storage_is_contiguous() or is_t12:
+            cand = t.transpose(1, 2)
+            if cand._storage_is_contiguous():
+                return cand, True
+            if is_t12:
+                return cand, False
+        return None, False
+    q_bsnd, q_ok = _peel_bsnd(query)
+    if q_bsnd is not None:
+        k_bsnd, k_ok = _peel_bsnd(key)
+        v_bsnd, v_ok = _peel_bsnd(value)
+        if k_bsnd is not None and v_bsnd is not None and (int(q_ok) + int(k_ok) + int(v_ok)) >= 2:
+            if not q_ok:
+                q_bsnd = q_bsnd.contiguous()
+            if not k_ok:
+                k_bsnd = k_bsnd.contiguous()
+            if not v_ok:
+                v_bsnd = v_bsnd.contiguous()
+            scaled_dot_product_attention_acl.backend_name = "acl_flash_attention_score_v2"
+            keep_prob = 1.0 - drop_p
+            out_bsnd = FlashAttentionACL(
+                query_heads,
+                "BSND",
+                scale=scale_factor,
+                prob=keep_prob,
+                sparsemode=sparse_mode,
+                psetype=0 if real_shift is not None else 1,
+            )(q_bsnd, k_bsnd, v_bsnd, real_shift, None, None, causal_mask)
+            return out_bsnd.transpose(1, 2)
 
     scaled_dot_product_attention_acl.backend_name = "acl_flash_attention_score_v2"
     return FlashAttentionACL(
         query_heads,
         "BNSD",
         scale=scale_factor,
+        prob=1.0 - drop_p,
         sparsemode=sparse_mode,
         psetype=0 if real_shift is not None else 1,
     )(query, key, value, real_shift, None, None, causal_mask)
 
 
 scaled_dot_product_attention_acl.backend_name = "acl_flash_attention_score_v2"
+
+
+def fused_attention_gqa_acl(
+    query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None, **_kwargs
+):
+    """Native GQA dispatch adapter for jt.nn.scaled_dot_product_attention."""
+    return scaled_dot_product_attention_acl(
+        query,
+        key,
+        value,
+        attn_mask=attn_mask,
+        dropout_p=dropout_p,
+        is_causal=is_causal,
+        scale=scale,
+        enable_gqa=True,
+    )

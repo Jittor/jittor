@@ -47,4 +47,14 @@ inline const char* cusolver_ctype(NanoString dtype) {
     return "cuDoubleComplex";
 }
 
+inline const char* cusolver_real_ctype(NanoString dtype) {
+    if (dtype == ns_float32 || dtype == ns_complex64) return "float";
+    return "double";
+}
+
+inline NanoString cusolver_real_dtype(NanoString dtype) {
+    if (dtype == ns_float32 || dtype == ns_complex64) return ns_float32;
+    return ns_float64;
+}
+
 } // jittor

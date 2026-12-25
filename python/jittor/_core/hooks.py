@@ -10,7 +10,8 @@ class _RemovableHandle:
     Calling ``.remove()`` (idempotent) detaches the hook. Also usable as a
     context manager, mirroring ``torch.utils.hooks.RemovableHandle``.
     '''
-    def __init__(self, remove_fn):
+    def __init__(self, remove_fn, hook_id=None):
+        self.id = hook_id
         self._remove_fn = remove_fn
     def remove(self):
         if self._remove_fn is not None:
@@ -156,6 +157,6 @@ def register_hook(v, hook):
         current = reference()
         if current is not None:
             current.hooks.pop(key, None)
-    return _RemovableHandle(remove)
+    return _RemovableHandle(remove, key)
 
 Var.register_hook = register_hook

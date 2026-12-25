@@ -29,15 +29,12 @@ def _prod(shape):
 
 def _bshape(*params):
     ''' Broadcast the parameter shapes to obtain batch_shape (torch semantics).
-    A single-element parameter (python number, or a length-1 Var that jittor uses
-    to stand in for a 0-d scalar) contributes () -- see the module note: jittor has
-    no 0-d Var so a scalar and a 1-element batch are indistinguishable, and we pick
-    the scalar reading so Normal(jt.array(0.5), ...).sample((n,)) is (n,), not (n,1).'''
+    0-D scalar Vars and Python numbers contribute (); 1-element dimensioned
+    batches like shape (1,) preserve their batch axis. '''
     shapes = []
     for p in params:
         if hasattr(p, "shape"):
-            s = tuple(p.shape)
-            shapes.append(() if _prod(s) == 1 else s)   # length-1 Var == scalar
+            shapes.append(tuple(int(d) for d in p.shape))
         else:
             shapes.append(())                            # python number == scalar
     out = ()
@@ -97,14 +94,14 @@ kernel(in0->num/in0->shape[in0->shape.size()-1], 0, in0_p, out0_p, in0->shape[in
         cpu_src=src, cuda_src=src)
 
 def _logsigmoid(z):
-    # stable log(sigmoid(z)) = min(z,0) - log(1+exp(-|z|))
+    # Delegate to stable log_sigmoid so grad at z == 0 is 0.5 (not 0 from min/abs).
     import jittor as jt
-    return jt.minimum(z, 0.0) - jt.safe_log(1.0 + jt.exp(-jt.abs(z)))
+    z_var = z if isinstance(z, jt.Var) else jt.array(z, dtype="float32")
+    return jt.nn.log_sigmoid(z_var)
 
 def _softplus(z):
-    # stable log(1+exp(z)) = max(z,0) + log(1+exp(-|z|))
-    import jittor as jt
-    return jt.maximum(z, 0.0) + jt.safe_log(1.0 + jt.exp(-jt.abs(z)))
+    # stable log(1+exp(z)) = -log(sigmoid(-z)), preserving grad == 0.5 at z == 0.
+    return -_logsigmoid(-z)
 
 def _log_temperature(temperature):
     import jittor as jt

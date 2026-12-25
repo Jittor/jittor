@@ -8,6 +8,9 @@
 #include <mutex>
 #include <atomic>
 #include <thread>
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
 #include "core/common.h"
 #include "type/nano_string.h"
 #include "type/nano_vector.h"
@@ -143,6 +146,15 @@ struct VarFlags {
         // keeps its grad_fn -- unlike a user source, a parameter or a
         // detach()/no_grad output.
         _had_backward_producer,
+        // Held by a live VarHolder and fused without materializing in a prior
+        // normal batch. A second batch reading the same still-pending Var
+        // materializes it so precomputed cross-step tensors neither recompute
+        // every step nor trigger mid-run JIT invalidation on a later sync_all.
+        _fused_before,
+        // Dynamic input leaf allocated by GraphReplay / StepCapture /
+        // GraphedModule whose bytes are overwritten on every replay. Backend
+        // static-weight layout caches must never cache or freeze this storage.
+        _capture_dynamic_input,
         _end,
     };
 };
@@ -248,11 +260,52 @@ private:
 
     inline void set_bit(int f, int a, int nbits) {
         nf_t mask = (((1u<<nbits)-1)<<f);
-        flags = (flags & ~mask) | ((a<<f)&mask);
+        nf_t val = (static_cast<nf_t>(a)<<f) & mask;
+#ifdef _MSC_VER
+        static_assert(sizeof(nf_t) == sizeof(long),
+            "NodeFlags::nf_t must match long for MSVC interlocked ops");
+        volatile long* target = reinterpret_cast<volatile long*>(&flags);
+        if (nbits == 1) {
+            nf_t cur = static_cast<nf_t>(*target);
+            if ((cur & mask) == val) return;
+            if (val) _InterlockedOr(target, static_cast<long>(mask));
+            else _InterlockedAnd(target, static_cast<long>(~mask));
+            return;
+        }
+        long cur = *target;
+        for (;;) {
+            long next = static_cast<long>((static_cast<nf_t>(cur) & ~mask) | val);
+            if (next == cur) return;
+            long prev = _InterlockedCompareExchange(target, next, cur);
+            if (prev == cur) return;
+            cur = prev;
+        }
+#else
+        if (nbits == 1) {
+            nf_t cur = __atomic_load_n(&flags, __ATOMIC_RELAXED);
+            if ((cur & mask) == val) return;
+            if (val) __atomic_fetch_or(&flags, mask, __ATOMIC_RELAXED);
+            else __atomic_fetch_and(&flags, ~mask, __ATOMIC_RELAXED);
+            return;
+        }
+        nf_t cur = __atomic_load_n(&flags, __ATOMIC_RELAXED);
+        for (;;) {
+            nf_t next = (cur & ~mask) | val;
+            if (next == cur) return;
+            if (__atomic_compare_exchange_n(&flags, &cur, next, true,
+                    __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+                return;
+        }
+#endif
     }
 
     inline nf_t get_bit(int f, int nbits) const {
-        return (flags>>f) & ((1u<<nbits)-1);
+#ifdef _MSC_VER
+        nf_t cur = static_cast<nf_t>(*reinterpret_cast<const volatile long*>(&flags));
+        return (cur >> f) & ((1u<<nbits)-1);
+#else
+        return (__atomic_load_n(&flags, __ATOMIC_RELAXED)>>f) & ((1u<<nbits)-1);
+#endif
     }
 };
 
@@ -301,6 +354,16 @@ inline void notify_node_destroyed(Node* node) {
 
 enum class LivenessKind { forward, backward, pending };
 
+// Keep liveness transitions inline and failure reporting out of line on both
+// supported compiler families. These macros are local to this counter.
+#ifdef _MSC_VER
+#define JT_LIVENESS_FORCEINLINE __forceinline
+#define JT_LIVENESS_COLD_NOINLINE __declspec(noinline)
+#else
+#define JT_LIVENESS_FORCEINLINE __attribute__((always_inline))
+#define JT_LIVENESS_COLD_NOINLINE __attribute__((noinline, cold))
+#endif
+
 template <LivenessKind Kind>
 class LivenessCounter {
     int value_ = 0;
@@ -322,24 +385,24 @@ public:
     // report written in place the steps were calls. The report -- the same
     // assertion, condition and message -- runs out of line, only when the
     // condition has already failed.
-    __attribute__((always_inline)) bool own() {
+    JT_LIVENESS_FORCEINLINE bool own() {
         if (PREDICT_BRANCH_NOT_TAKEN(!(value_ >= 0 && value_ < std::numeric_limits<int>::max())))
             report_own();
         return ++value_ == 1;
     }
 
-    __attribute__((always_inline)) bool release() {
+    JT_LIVENESS_FORCEINLINE bool release() {
         if (PREDICT_BRANCH_NOT_TAKEN(!(value_ > 0))) report_release();
         return --value_ == 0;
     }
 
 private:
-    __attribute__((noinline, cold)) void report_own() const {
+    JT_LIVENESS_COLD_NOINLINE void report_own() const {
         ASSERT(value_ >= 0 && value_ < std::numeric_limits<int>::max())
             << kind_name() << "liveness own overflow";
     }
 
-    __attribute__((noinline, cold)) void report_release() const {
+    JT_LIVENESS_COLD_NOINLINE void report_release() const {
         ASSERT(value_ > 0) << kind_name()
             << "liveness release without a matching owner";
     }
@@ -351,6 +414,9 @@ public:
             << "liveness mismatch for node" << owner;
     }
 };
+
+#undef JT_LIVENESS_FORCEINLINE
+#undef JT_LIVENESS_COLD_NOINLINE
 
 struct NodeLiveness {
     LivenessCounter<LivenessKind::forward> forward;
@@ -379,9 +445,12 @@ struct Node {
     struct input_t {
         Node* node;
         uint32 back_index;
-        input_t(Node* n=nullptr, uint32 back_index=0)
-            : node(n), back_index(back_index) {}
+        bool control;
+        input_t(Node* n=nullptr, uint32 back_index=0, bool control=false)
+            : node(n), back_index(back_index), control(control) {}
         output_t& reverse();
+        bool is_control() const { return control; }
+        void mark_control() { control = true; reverse().index = -1; }
         operator Node*() { return node; }
         operator Op*() { return (Op*)node; }
         operator Var*() { return (Var*)node; }
@@ -653,6 +722,10 @@ public:
     void deepen(int depth) { depth_ += depth - 1; }
 };
 EXTERN_LIB GraphMutationMutex& graph_mutation_mutex();
+// Fast single-lock liveness finish for an eager-materialized single-input /
+// single-output differentiable storage view whose producer stays alive for
+// autograd. Returns false when the caller must fall back to finish_unfused().
+bool finish_eager_storage_view_fast(Op* op, Var* source, Var* view);
 
 struct SetupFreeBuffer {
 

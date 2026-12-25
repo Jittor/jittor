@@ -18,6 +18,8 @@ download data, initialize a device, open a port, or create a Jittor cache.
   一路到训练、性能与生成模型。
 * **PyTorch 兼容**：从 [`notebooks/torch_compat.md`](notebooks/torch_compat.md) 起步，
   学习如何用 Jittor 兼容前端运行 `torch` 代码，并核对 API 与设备的支持范围。
+  [迁移训练循环](notebooks/torch_compat_migration.md)介绍前向计算、反向传播和参数更新。
+  如需运行整步训练或比较即时执行与图回放的推理耗时，请查看 [jittor-benchmark 的独立示例](https://github.com/JittorEcosystem/jittor-benchmark/tree/177ace6fb8556fc9427b82ce69a9ff777a63596f/benchmarks/torch_compat/examples)。
 
 ## 下游生态示例
 
@@ -55,7 +57,7 @@ python -m jupytext --to ipynb \
 
 # 生成全部
 cp -R examples/notebooks/. "$STATE/"
-find "$STATE" -type f -name '*.md' ! -name README.md -print0 \
+find "$STATE" -type f -name '*.md' ! -name README.md ! -name '*.en.md' -print0 \
   | xargs -0 -n1 python -m jupytext --to ipynb
 ```
 

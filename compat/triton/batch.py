@@ -52,17 +52,54 @@ def _argument_words(call, pointers, backend):
             words.append(backend._scalar_bits(kind, value))
             divisible = type(value) is int and value % 16 == 0
         if divisible:
-            index = positions.get(name)
+            index = positions.get(name[0] if isinstance(name, tuple) else name)
+            if index is not None and isinstance(name, tuple):
+                index = (index,) + name[1:]
             if index is not None:
                 aligned.append(index)
     return words, tuple(aligned)
 
 
+def _batch_const_key(v):
+    if v is None:
+        return None
+    if isinstance(v, bool):
+        return (bool, v)
+    if isinstance(v, int):
+        return (type(v), v)
+    if isinstance(v, float):
+        import struct as _struct
+        return (type(v), _struct.pack("!d", v))
+    if isinstance(v, tuple):
+        return (type(v), tuple(_batch_const_key(x) for x in v))
+    if hasattr(v, "tobytes") and hasattr(v, "dtype"):
+        return (type(v), str(v.dtype), v.tobytes())
+    return (type(v), v)
+
+
+def _decode_batch_const(key_item):
+    if isinstance(key_item, tuple):
+        if len(key_item) == 2:
+            t, val = key_item
+            if t is float and isinstance(val, bytes):
+                import struct as _struct
+                return _struct.unpack("!d", val)[0]
+            if t is tuple and isinstance(val, tuple):
+                return tuple(_decode_batch_const(x) for x in val)
+            return val
+        if len(key_item) == 3 and isinstance(key_item[2], bytes):
+            import numpy as _np
+            return _np.frombuffer(key_item[2], dtype=key_item[1])[0]
+    return key_item
+
+
 @lru_cache(maxsize=128)
-def _launch_fields(driver, kernel, signature, constants, options, aligned):
+def _launch_fields(driver, kernel, signature, constants_key, options_key, aligned):
     from . import backend
 
-    info = backend._compile(kernel, dict(signature), dict(constants), dict(options),
+    constants = {k: _decode_batch_const(v) for k, v in constants_key}
+    options = {k: _decode_batch_const(v) for k, v in options_key}
+    info = backend._compile(kernel, dict(signature), constants, options,
                             device=driver.ordinal, aligned=aligned)
     if info["scratch"] or info["profile_scratch"]:
         return None
@@ -75,6 +112,30 @@ def _launch_fields(driver, kernel, signature, constants, options, aligned):
 
 def current_batch():
     return getattr(_scope, "current", None)
+
+
+def _force_eager_dispatch():
+    return getattr(_scope, "force_eager_depth", 0) > 0
+
+
+@contextmanager
+def _without_active_batch():
+    """Temporarily detach any active TLS batch and force eager dispatch.
+
+    Used around post-compile hook callbacks so launches triggered inside a
+    hook execute immediately on the current stream instead of queueing onto a
+    flushing batch or deferring as lazy graph nodes after an outer launch whose
+    device pointers were already collected.
+    """
+    previous = current_batch()
+    prev_depth = getattr(_scope, "force_eager_depth", 0)
+    _scope.current = None
+    _scope.force_eager_depth = prev_depth + 1
+    try:
+        yield
+    finally:
+        _scope.force_eager_depth = prev_depth
+        _scope.current = previous
 
 
 class _LaunchBatch:
@@ -102,32 +163,43 @@ class _LaunchBatch:
         for name, value in kwargs.items():
             if name in parameters:
                 argument_options[name] = value
-            elif name not in _COMPILER_OPTIONS and (name != "num_ctas" or value != 1):
-                return False
-            if name in _COMPILER_OPTIONS:
+            elif name in _COMPILER_OPTIONS:
                 compiler_options[name] = value
+            elif name == "num_ctas" and value == 1:
+                continue
+            else:
+                return False
 
         bound = bind_arguments(kernel, shape, args, argument_options)
         signature, constants, runtime = {}, {}, []
         saw_tensor = False
-        for name, is_constexpr in _parameter_descriptors(kernel):
+        for index, (name, is_constexpr) in enumerate(_parameter_descriptors(kernel)):
             value = bound[name]
             if value is None or is_constexpr:
+                constant = getattr(value, "value", value)
+                backend._reject_tensor_in_constexpr(constant)
                 signature[name] = "constexpr"
-                constants[name] = getattr(value, "value", value)
+                constants[name] = constant
+                continue
+            if isinstance(value, tuple):
+                signature[name] = backend._tuple_signature(name, value, index, constants, runtime)
                 continue
             if isinstance(value, jt.Var):
-                if ((value.placement_backend != 1 and not backend._tensor_is_cuda(value))
-                        or value.device_id not in (-1, self._device)
-                        or (not self._allow_strided and not backend._tensor_is_contiguous(value))):
-                    return False
                 kind = backend._ptr_sig(value)
-                saw_tensor = True
             else:
                 value = getattr(value, "value", value)
                 kind = backend._scalar_sig(value)
             signature[name] = kind
             runtime.append((name, kind, value))
+        for _, kind, value in runtime:
+            if not kind.startswith("*"):
+                continue
+            if (not isinstance(value, jt.Var)
+                    or (value.placement_backend != 1 and not backend._tensor_is_cuda(value))
+                    or value.device_id not in (-1, self._device)
+                    or (not self._allow_strided and not backend._tensor_is_contiguous(value))):
+                return False
+            saw_tensor = True
         if not saw_tensor:
             return False
         dimensions = grid(bound) if callable(grid) else grid
@@ -150,7 +222,7 @@ class _LaunchBatch:
         if jt.current_device() != self._device:
             with self.suspend():
                 for call in commands:
-                    backend.run(call.kernel, call.args, call.kwargs, call.grid)
+                    backend.run(call.kernel, call.args, call.kwargs, call.launch_grid)
             return
 
         buffers = {id(value): value for call in commands for _, kind, value in call.runtime
@@ -168,12 +240,13 @@ class _LaunchBatch:
             # The specialization includes live pointer alignment, but no
             # tensor address or scalar value is kept in the launch cache.
             fields = _launch_fields(
-                driver, call.kernel, tuple(call.signature.items()), tuple(call.constants.items()),
-                tuple(sorted(call.options.items())), aligned,
+                driver, call.kernel, tuple(call.signature.items()),
+                tuple((k, _batch_const_key(v)) for k, v in call.constants.items()),
+                tuple(sorted((k, _batch_const_key(v)) for k, v in call.options.items())), aligned,
             )
             if fields is None:
                 with self.suspend():
-                    backend.run(call.kernel, call.args, call.kwargs, call.grid)
+                    backend.run(call.kernel, call.args, call.kwargs, call.launch_grid)
                 continue
             function, threads, shared, parameter_count, extra_slots = fields
             words.extend((0,) * extra_slots)

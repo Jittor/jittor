@@ -6,6 +6,7 @@
 // ***************************************************************
 #include "core/var.h"
 #include "ops/ternary_op.h"
+#include "ops/broadcast_to_op.h"
 #include "ops/layout_propagation.h"
 #include "ops/op_register.h"
 
@@ -14,23 +15,76 @@ namespace jittor {
 // Kernel template: ternary_op.jit.cc
 static auto make_ternary = op_constructor<VarPtr, Var*, Var*, Var*>("ternary");
 static auto make_broadcast = op_constructor<VarPtr, Var*, Var*, NanoVector>("broadcast_to");
+static auto make_broadcast_shape = op_constructor<VarPtr, Var*, NanoVector, NanoVector>("broadcast_to");
 static auto make_unary = op_constructor<VarPtr, Var*, NanoString>("unary");
 static auto make_number = op_constructor<VarPtr, float, Var*>("number");
 
+namespace {
+thread_local bool in_ternary_dynamic_broadcast = false;
+struct TernaryDynamicBroadcastScope {
+    bool prev;
+    TernaryDynamicBroadcastScope() : prev(in_ternary_dynamic_broadcast) {
+        in_ternary_dynamic_broadcast = true;
+    }
+    ~TernaryDynamicBroadcastScope() {
+        in_ternary_dynamic_broadcast = prev;
+    }
+};
+} // namespace
+
+static bool has_known_shape(const Var* v) {
+    if (v->num < 0) return false;
+    for (size_t i = 0; i < v->shape.size(); ++i) {
+        if (v->shape[i] < 0) return false;
+    }
+    return true;
+}
+
 TernaryOp::TernaryOp(Var* cond, Var* x, Var* y) : cond(cond), x(x), y(y) {
-    bool bx = cond->shape.size() > x->shape.size() || cond->num > x->num;
-    bool by = cond->shape.size() > y->shape.size() || cond->num > y->num;
-    bool bx2 = cond->shape.size() < x->shape.size() || cond->num < x->num;
-    bool by2 = cond->shape.size() < y->shape.size() || cond->num < y->num;
-    if (bx || by || bx2 || by2) {
-        VarPtr xx, yy, cc;
-        if (bx2) cc = make_broadcast(cond, x, NanoVector()), cond=cc;
-        if (by2) cc = make_broadcast(cond, y, NanoVector()), cond=cc;
-        bx = cond->shape.size() > x->shape.size() || cond->num > x->num;
-        by = cond->shape.size() > y->shape.size() || cond->num > y->num;
-        if (bx) xx = make_broadcast(x, cond, NanoVector()), x = xx;
-        if (by) yy = make_broadcast(y, cond, NanoVector()), y = yy;
-        forward(make_ternary(cond, x, y));
+    if (has_known_shape(cond) && has_known_shape(x) && has_known_shape(y)) {
+        if (!nano_vector_content_eq(cond->shape, x->shape) || !nano_vector_content_eq(cond->shape, y->shape)) {
+            auto cdim = cond->shape.size();
+            auto xdim = x->shape.size();
+            auto ydim = y->shape.size();
+            size_t zdim = std::max(cdim, std::max(xdim, ydim));
+            NanoVector bshape;
+            for (size_t i = 0; i < zdim; ++i) {
+                size_t ri = zdim - 1 - i;
+                int64 cs = ri < cdim ? cond->shape[cdim - 1 - ri] : 1;
+                int64 xs = ri < xdim ? x->shape[xdim - 1 - ri] : 1;
+                int64 ys = ri < ydim ? y->shape[ydim - 1 - ri] : 1;
+                int64 out = 1;
+                if (cs != 1) out = cs;
+                if (xs != 1) {
+                    USER_SHAPE_CHECK(out == 1 || out == xs)
+                        << "Shape not match" << x->shape << y->shape << cond->shape;
+                    out = xs;
+                }
+                if (ys != 1) {
+                    USER_SHAPE_CHECK(out == 1 || out == ys)
+                        << "Shape not match" << x->shape << y->shape << cond->shape;
+                    out = ys;
+                }
+                bshape.push_back(out);
+            }
+            VarPtr cc, xx, yy;
+            if (!nano_vector_content_eq(cond->shape, bshape)) cc = make_broadcast_shape(cond, bshape, NanoVector()), cond = cc;
+            if (!nano_vector_content_eq(x->shape, bshape)) xx = make_broadcast_shape(x, bshape, NanoVector()), x = xx;
+            if (!nano_vector_content_eq(y->shape, bshape)) yy = make_broadcast_shape(y, bshape, NanoVector()), y = yy;
+            forward(make_ternary(cond, x, y));
+            return;
+        }
+    } else if (!in_ternary_dynamic_broadcast) {
+        // Keep dynamic dependencies even when unresolved placeholder shapes
+        // look identical (e.g., two (-3,) vars resolving to (1,) and (3,)).
+        // BroadcastToOp defers strict mismatch checks until resolution and
+        // re-infers its broadcast masks from explicit axes.
+        VarPtr cc1 = make_broadcast(cond, x, NanoVector());
+        VarPtr cc = make_broadcast(cc1, y, NanoVector());
+        VarPtr xx = make_broadcast(x, cc, NanoVector());
+        VarPtr yy = make_broadcast(y, cc, NanoVector());
+        TernaryDynamicBroadcastScope scope;
+        forward(make_ternary(cc, xx, yy));
         return;
     }
     {

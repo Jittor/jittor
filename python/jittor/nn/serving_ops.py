@@ -7,9 +7,9 @@ packed query/key. Each already exists here as an inference CUDA kernel; this
 module is where they are named, so a serving stack can reach them without
 reaching into private modules.
 
-Every entry point takes an accelerator fused path when its preconditions hold --
-inference mode, a supported backend and dtype -- and otherwise computes the same
-result from ordinary ops, so the same call works on CPU and under autograd.
+Entry points with a portable implementation use ordinary ops when no fused
+kernel is eligible. The ``try_`` entry point delegates unsupported inputs to
+its caller by returning ``None``.
 """
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 
@@ -27,10 +27,40 @@ from jittor.backends.cuda.kernels.nn.rope_cuda import _rotary_embedding_cuda
 from jittor.backends.cuda.kernels.nn.swiglu_cuda import _silu_and_mul_cuda
 
 __all__ = [
-    "silu_and_mul", "rms_norm", "dual_rms_norm",
+    "silu_and_mul", "rms_norm", "rms_norm_gated", "dual_rms_norm",
     "fused_add_rms_norm", "rotary_embedding", "rotary_emb",
-    "has_qk_rms_norm_rotary", "qk_rms_norm_rotary",
+    "has_qk_rms_norm_rotary", "qk_rms_norm_rotary", "try_causal_conv1d_decode",
+    "try_gated_delta_decode",
 ]
+
+
+def try_causal_conv1d_decode(x, state, weight, bias=None, activation=None):
+    """Return a convolved token and shifted history on a supported backend.
+
+    Inputs are a single token shaped ``[batch, channels, 1]``, the history
+    ``[batch, channels, taps]``, and weights ``[channels, taps]``. The history
+    is returned as a new tensor. Return ``None`` for an unsupported call.
+    """
+    return try_dispatch("nn.causal_conv1d.decode", x, state, weight, bias, activation)
+
+
+def try_gated_delta_decode(query, key, value, g, beta, initial_state=None, *,
+                           output_final_state=True, use_qk_l2norm_in_kernel=False):
+    """Try fused single-token gated delta recurrence on the input device.
+
+    Query, key and value have shape ``[B, 1, H, K or V]``, and ``g``
+    (log-decay) and ``beta`` (update scale) have shape ``[B, 1, H]``.
+    The optional state is FP32 ``[B, H, K, V]``. Returns output in query
+    dtype and a fresh FP32 state, or ``(output, None)`` when state output
+    is disabled. The kernel uses fixed-order FP32 reductions and accepts
+    FP32, FP16 and BF16 inputs, with ``K`` and ``V`` up to 256 on HIP.
+
+    Higher-level callers retain ownership of unsupported inputs. A call
+    without an eligible kernel (including autograd) returns ``None``.
+    """
+    return try_dispatch("nn.gated_delta.decode.inference", query, key, value, g,
+                        beta, initial_state, output_final_state=output_final_state,
+                        use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel)
 
 
 def rotary_emb(xq, xk, freqs_cis=None, freq_sin=None, freq_cos=None):
@@ -72,13 +102,17 @@ def silu_and_mul(x):
     return jt.nn.silu(x[..., :d]) * x[..., d:]
 
 
-def rms_norm(x, weight, eps=1e-6, *, round_before_weight=True):
+def rms_norm(x, weight, eps=1e-6, *, round_before_weight=True, weight_offset=0.0):
     """Normalize the last axis and scale.
 
     By default the normalized input is rounded before applying the weight.
     With ``round_before_weight=False`` both operations use the accumulation
-    dtype and the completed result is cast to the input dtype.
+    dtype and the completed result is cast to the input dtype. In this mode
+    ``weight_offset`` is added to the weight in the accumulation dtype.
     """
+    offset = float(weight_offset)
+    if offset and round_before_weight:
+        raise ValueError("weight_offset requires round_before_weight=False")
     backend_weight = weight
     if (
         round_before_weight and _query_backend(dispatch_context, x, weight) == "acl"
@@ -99,7 +133,11 @@ def rms_norm(x, weight, eps=1e-6, *, round_before_weight=True):
             return fused
     operation = ("nn.rms_norm.inference" if round_before_weight
                  else "nn.rms_norm.single_round.inference")
-    fused = try_dispatch(operation, x, backend_weight, eps)
+    fused = None
+    if not offset:
+        fused = try_dispatch(operation, x, backend_weight, eps)
+    elif _query_backend(dispatch_context, x, weight) == "rocm":
+        fused = try_dispatch(operation, x, backend_weight, eps, offset)
     if fused is not None:
         return fused
     dtype = x.dtype
@@ -117,7 +155,33 @@ def rms_norm(x, weight, eps=1e-6, *, round_before_weight=True):
     normalized = value * scale
     if round_before_weight:
         return normalized.cast(dtype) * weight
-    return (normalized * weight.cast(value.dtype)).cast(dtype)
+    scale_weight = weight.cast(value.dtype)
+    if offset:
+        scale_weight = offset + scale_weight
+    return (normalized * scale_weight).cast(dtype)
+
+
+def rms_norm_gated(x, weight, gate, eps=1e-6, *, round_before_weight=True):
+    """Apply RMSNorm and multiply by the FP32 SiLU of ``gate``.
+
+    Normalize in FP32, optionally cast to the input dtype before applying the
+    affine weight (when ``round_before_weight=True``), and multiply by the
+    gate. The gated result uses the input dtype.
+    """
+    fused = None
+    if round_before_weight:
+        fused = try_dispatch("nn.rms_norm.gated.inference", x, weight, gate, eps)
+    elif _query_backend(dispatch_context, x, weight, gate) == "rocm":
+        fused = try_dispatch("nn.rms_norm.gated.inference", x, weight, gate, eps, single_round=True)
+    if fused is not None:
+        return fused
+    value = x.float32()
+    inv = jt.rsqrt((value * value).mean(-1, keepdims=True) + eps)
+    if round_before_weight:
+        scaled = weight * (value * inv).cast(x.dtype)
+    else:
+        scaled = (value * inv) * weight.float32()
+    return (scaled * jt.nn.silu(gate.float32())).cast(x.dtype)
 
 
 def dual_rms_norm(first, second, first_weight, second_weight, eps=1e-6):
@@ -160,6 +224,12 @@ def fused_add_rms_norm(x, residual, weight, eps=1e-6, *, round_before_weight=Tru
         if offset:
             weight = weight + offset
         return (total * scale * weight).cast(dtype), total.cast(dtype)
+    if not _output_requires_grad(x, residual, weight) and _query_backend(dispatch_context, x, residual, weight) == "rocm":
+        operation = ("nn.add_rms_norm.inference" if round_before_weight
+                     else "nn.add_rms_norm.single_round.inference")
+        fused = try_dispatch(operation, x, residual, weight, eps, offset)
+        if fused is not None:
+            return fused
     if offset:
         weight = weight + offset
     if round_before_weight and _output_requires_grad(x, residual, weight):
@@ -297,6 +367,9 @@ def _supports_rotary_embedding_acl(
     return True
 
 
+_ACL_ROPE_CS_CACHE = [None]
+
+
 @optional_kernel("nn.rotary_embedding.packed_acl", "acl",
                  supports=_supports_rotary_embedding_acl)
 def _rotary_embedding_acl(
@@ -304,53 +377,56 @@ def _rotary_embedding_acl(
         head_size, is_neox, rotary_dim):
 
     token_count = int(positions.numel())
-    flat_positions = positions.reshape((token_count,))
-    cache_width = int(cos_sin_cache.shape[-1])
-    cache = None
-    acl_embedding = _backend_hooks.acl_embedding
-    if acl_embedding is not None:
-        cache = acl_embedding(flat_positions, cos_sin_cache)
-    if cache is None:
-        cache_index = flat_positions.reshape((token_count, 1)).broadcast(
-            (token_count, cache_width))
-        cache = jt.gather(cos_sin_cache, 0, cache_index)
-    half = rotary_dim // 2
-    expanded = None
-    expand_backend = _backend_hooks.acl_expand_rotary_cache
-    if expand_backend is not None:
-        expanded = expand_backend(cache, rotary_dim)
-    if expanded is None:
-        split_sizes = [half, rotary_dim - half]
-        if cache_width > rotary_dim:
-            split_sizes.append(cache_width - rotary_dim)
-        cos_half, sin_half = cache.split(split_sizes, dim=-1)[:2]
-        cos = jt.concat((cos_half, cos_half), dim=-1)
-        sin = jt.concat((sin_half, sin_half), dim=-1)
+    pos_ver = positions._autograd_version() if hasattr(positions, "_autograd_version") else -1
+    csc_ver = cos_sin_cache._autograd_version() if hasattr(cos_sin_cache, "_autograd_version") else -1
+    hit = _ACL_ROPE_CS_CACHE[0]
+    if (hit is not None and hit[0] is positions and hit[1] is cos_sin_cache
+            and hit[2] == pos_ver and hit[3] == csc_ver
+            and hit[4] == (token_count, rotary_dim)):
+        cos_bsnd, sin_bsnd = hit[5], hit[6]
     else:
-        cos, sin = expanded
-    cos = cos.reshape((1, 1, token_count, rotary_dim))
-    sin = sin.reshape((1, 1, token_count, rotary_dim))
+        flat_positions = positions.reshape((token_count,))
+        cache_width = int(cos_sin_cache.shape[-1])
+        cache = None
+        acl_embedding = _backend_hooks.acl_embedding
+        if acl_embedding is not None:
+            cache = acl_embedding(flat_positions, cos_sin_cache)
+        if cache is None:
+            cache_index = flat_positions.reshape((token_count, 1)).broadcast(
+                (token_count, cache_width))
+            cache = jt.gather(cos_sin_cache, 0, cache_index)
+        half = rotary_dim // 2
+        expanded = None
+        expand_backend = _backend_hooks.acl_expand_rotary_cache
+        if expand_backend is not None:
+            expanded = expand_backend(cache, rotary_dim)
+        if expanded is None:
+            split_sizes = [half, rotary_dim - half]
+            if cache_width > rotary_dim:
+                split_sizes.append(cache_width - rotary_dim)
+            cos_half, sin_half = cache.split(split_sizes, dim=-1)[:2]
+            cos = jt.concat((cos_half, cos_half), dim=-1)
+            sin = jt.concat((sin_half, sin_half), dim=-1)
+        else:
+            cos, sin = expanded
+        cos_bsnd = cos.reshape((1, token_count, 1, rotary_dim))
+        sin_bsnd = sin.reshape((1, token_count, 1, rotary_dim))
+        _ACL_ROPE_CS_CACHE[0] = (positions, cos_sin_cache, pos_ver, csc_ver,
+                                 (token_count, rotary_dim), cos_bsnd, sin_bsnd)
 
-    def to_bnsd(packed):
-        heads = int(packed.shape[-1]) // head_size
-        if token_count == 1:
-            return packed.reshape((1, heads, 1, head_size))
-        value = packed.reshape((token_count, heads, head_size))
-        return value.transpose(0, 1).reshape((1, heads, token_count, head_size))
+    from jittor.backends.acl.kernels.ops.rope_op import RotaryPositionEmbeddingACL
+    q_heads = int(query.shape[-1]) // head_size
+    k_heads = int(key.shape[-1]) // head_size
+    q_bsnd = query.reshape((1, token_count, q_heads, head_size))
+    k_bsnd = key.reshape((1, token_count, k_heads, head_size))
+    rope = RotaryPositionEmbeddingACL(mode=0)
+    if rotary_dim == head_size:
+        q_out = rope(q_bsnd, cos_bsnd, sin_bsnd).reshape(query.shape)
+        k_out = rope(k_bsnd, cos_bsnd, sin_bsnd).reshape(key.shape)
+    else:
+        q_rot = rope(q_bsnd[..., :rotary_dim].contiguous(), cos_bsnd, sin_bsnd)
+        k_rot = rope(k_bsnd[..., :rotary_dim].contiguous(), cos_bsnd, sin_bsnd)
+        q_out = jt.concat((q_rot, q_bsnd[..., rotary_dim:]), dim=-1).reshape(query.shape)
+        k_out = jt.concat((k_rot, k_bsnd[..., rotary_dim:]), dim=-1).reshape(key.shape)
 
-    query_bnsd = to_bnsd(query)
-    key_bnsd = to_bnsd(key)
-    query_bnsd, key_bnsd = jt.nn.rotary_emb(
-        query_bnsd, key_bnsd, freq_cos=cos, freq_sin=sin)
-
-    def from_bnsd(value, shape):
-        heads = int(value.shape[1])
-        if token_count == 1:
-            return value.reshape(shape)
-        return value.reshape((heads, token_count, head_size)).transpose(
-            0, 1).reshape(shape)
-
-    return _stop_grad_outputs((
-        from_bnsd(query_bnsd, query.shape),
-        from_bnsd(key_bnsd, key.shape),
-    ))
+    return _stop_grad_outputs((q_out, k_out))

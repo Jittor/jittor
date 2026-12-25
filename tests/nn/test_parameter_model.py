@@ -240,6 +240,34 @@ class TestViewsAgree(unittest.TestCase):
         self.assertEqual([v for _, v in m._named_vars("parameters")],
                          m.parameters())
 
+    def test_explicitly_registered_underscore_buffers_and_parameters(self):
+        m = jt.Module()
+        mask = jt.ones((2,))
+        temp = jt.zeros((2,))
+        plain = jt.ones((2,)) * 5.0
+        m.register_buffer("_mask", mask)
+        m.register_buffer("_temp", temp, persistent=False)
+        m._plain = plain
+        buffers = dict(m.named_buffers())
+        self.assertIn("_mask", buffers)
+        self.assertIs(buffers["_mask"], mask)
+        self.assertIn("_temp", buffers)
+        self.assertIs(buffers["_temp"], temp)
+        self.assertNotIn("_plain", buffers)
+        self.assertIn("_mask", m._buffers)
+        self.assertIn("_temp", m._buffers)
+        sd = m.state_dict()
+        self.assertIn("_mask", sd)
+        self.assertNotIn("_temp", sd)
+        self.assertNotIn("_plain", sd)
+        self.assertNotIn("_plain", dict(m.named_parameters()))
+        m.load_state_dict({"_mask": np.array([7.0, 8.0], dtype="float32")})
+        np.testing.assert_allclose(m._mask.numpy(), [7.0, 8.0])
+        explicit_param = jt.array([9.0])
+        m._parameters["_explicit_w"] = explicit_param
+        self.assertIs(dict(m.named_parameters())["_explicit_w"], explicit_param)
+        self.assertIs(m.state_dict()["_explicit_w"], explicit_param)
+
 
 class _Scale(jt.Function):
     """A Function holds no parameters; its ``dfs`` does not visit it at all."""

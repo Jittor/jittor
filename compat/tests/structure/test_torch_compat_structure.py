@@ -212,6 +212,12 @@ class TestTorchCompatStructure(unittest.TestCase):
                 "shim/resources/stubs/torchvision/__init__.py",
                 "<module>",
                 "setdefault",
+                (repr("torchvision.ops.deform_conv2d"), "_deform"),
+            ),
+            (
+                "shim/resources/stubs/torchvision/__init__.py",
+                "<module>",
+                "setdefault",
                 (repr("torchvision.transforms"), "transforms"),
             ),
             (

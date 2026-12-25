@@ -177,13 +177,19 @@ class AclProgram:
     ``vector<string>`` and ``unordered_map<string,double>`` it owns.
     """
 
-    __slots__ = ("cuda_header", "cuda_src", "cuda_grad_src", "data")
+    __slots__ = ("cuda_header", "cuda_src", "cuda_grad_src", "data", "_handle")
 
     def __init__(self, cuda_header, cuda_src, cuda_grad_src, data):
         self.cuda_header = cuda_header
         self.cuda_src = cuda_src
         self.cuda_grad_src = cuda_grad_src
         self.data = data
+        self._handle = None
+
+
+_CORE = getattr(jt, "core", None)
+_MAKE_COMPILED_CODE = getattr(_CORE, "_make_compiled_code", None) if _CORE is not None else None
+_ORIG_JT_CODE = getattr(jt, "code", None)
 
 
 #: Assembled programs keyed by everything they are derived from. Bounded so a
@@ -426,6 +432,16 @@ def acl_emit(program, inputs, output_dtypes=None, output_shapes=None, outputs=No
             cuda_grad_src=program.cuda_grad_src,
             data=program.data,
         )
+    if _MAKE_COMPILED_CODE is not None and jt.code is _ORIG_JT_CODE:
+        handle = program._handle
+        if handle is None:
+            handle = program._handle = _MAKE_COMPILED_CODE(
+                "", "", [],
+                program.cuda_src, program.cuda_header, list(program.cuda_grad_src),
+                [], "acl", bool(program.data.get("multi_grad", 0)),
+                program.data,
+            )
+        return handle(output_shapes, output_dtypes, inputs)
     return jt.code(
         output_shapes,
         output_dtypes,
@@ -479,3 +495,13 @@ def acl_code(
         attribute_sets=attribute_sets,
     )
     return acl_emit(program, inputs, output_dtypes, output_shapes, outputs)
+
+
+def cached_program(cache, key, builder, limit=256):
+    prog = cache.get(key)
+    if prog is None:
+        if len(cache) >= limit:
+            cache.clear()
+        prog = builder()
+        cache[key] = prog
+    return prog

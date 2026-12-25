@@ -24,6 +24,9 @@ def module_setattr(module, name, value):
         # Sequential's registry, traversal and forward all read this mapping.
         layers[name] = value
         return
+    if getattr(type(value), "_torch_is_buffer", False) and not name.startswith("_"):
+        module.register_buffer(name, value, persistent=getattr(value, "persistent", True))
+        return
     if isinstance(value, owner.backend.Var) and not name.startswith("_"):
         parameters = attributes.setdefault("_parameter_names", set())
         non_parameters = attributes.setdefault("_non_parameter_names", set())
@@ -54,14 +57,28 @@ def module_setattr(module, name, value):
 #: The native module call (`src/bindings/pyjt/py_module_call.h`), once the
 #: nn installer has bound it: the same scope and dispatch, without the frames.
 _NATIVE_CALL = None
+_SET_MODULE_CALL_BYPASS = None
+_GLOBAL_HOOKS_ACTIVE = False
 _region_scope_lock = Lock()
 _region_scope_count = 0
 _region_dispatch = None
 
 
+def _sync_module_call_bypass():
+    setter = _SET_MODULE_CALL_BYPASS
+    if setter is not None:
+        setter(bool(_GLOBAL_HOOKS_ACTIVE or _region_scope_count > 0))
+
+
+def set_global_hooks_active(active):
+    global _GLOBAL_HOOKS_ACTIVE
+    _GLOBAL_HOOKS_ACTIVE = bool(active)
+    _sync_module_call_bypass()
+
+
 def module_call(module, *args, **kwargs):
     native = _NATIVE_CALL
-    if native is not None:
+    if native is not None and not _GLOBAL_HOOKS_ACTIVE:
         return native(module, args, kwargs)
     return python_module_call(module, *args, **kwargs)
 
@@ -89,6 +106,7 @@ def module_replay_scope(replay):
             _region_dispatch = original, dispatch
             _NATIVE_CALL = dispatch
         _region_scope_count += 1
+        _sync_module_call_bypass()
     token = _module_regions.set(replay)
     try:
         yield
@@ -101,6 +119,7 @@ def module_replay_scope(replay):
                 if _NATIVE_CALL is dispatch:
                     _NATIVE_CALL = original
                 _region_dispatch = None
+            _sync_module_call_bypass()
 
 
 def module_init(module, *args, **kwargs):
@@ -182,11 +201,100 @@ def _init_group_norm(native_init, module, num_groups, num_channels, eps=1e-5,
 
 
 def _init_instance_norm(native_init, module, num_features, eps=1e-5, momentum=0.1,
-                        affine=False, is_train=True, sync=True):
-    native_init(module, num_features, eps, momentum, affine, is_train, sync)
+                        affine=False, track_running_stats=False, device=None,
+                        dtype=None, *, is_train=True, sync=True):
+    native_init(module, num_features, eps, 0.1, affine, is_train, sync)
+    module.momentum = momentum
+    module.track_running_stats = bool(track_running_stats)
     if not affine:
         module.weight = None
         module.bias = None
+    if module.track_running_stats:
+        backend = module._nn_frontend_owner.backend
+        module.register_buffer(
+            "running_mean", backend.zeros((num_features,), dtype="float32").stop_grad()
+        )
+        module.register_buffer(
+            "running_var", backend.ones((num_features,), dtype="float32").stop_grad()
+        )
+        module.register_buffer(
+            "num_batches_tracked", backend.array(0, dtype="int64").stop_grad()
+        )
+    else:
+        module.register_buffer("running_mean", None)
+        module.register_buffer("running_var", None)
+        module.register_buffer("num_batches_tracked", None)
+
+
+def _instance_norm_execute(self, x):
+    backend = self._nn_frontend_owner.backend
+    if not self.track_running_stats:
+        return self._torch_native_layer.execute(self, x)
+    ndim = x.ndim
+    spatial_rank = self._spatial_dims
+    if spatial_rank is not None and ndim not in (spatial_rank + 1, spatial_rank + 2):
+        raise ValueError(f"expected {spatial_rank + 1}D or {spatial_rank + 2}D input (got {ndim}D input)")
+    batched = spatial_rank is None or ndim == spatial_rank + 2
+    channel_axis = 1 if batched else 0
+    c = int(self.num_features)
+    if x.shape[channel_axis] != c:
+        raise ValueError(f"expected {c} channels, got {x.shape[channel_axis]}")
+    spatial_dims = tuple(range(channel_axis + 1, ndim))
+    bcast_shape = (1,) * channel_axis + (c,) + (1,) * len(spatial_dims)
+    if self.is_training() or self.running_mean is None or self.running_var is None:
+        mean = x.mean(dims=spatial_dims, keepdims=True)
+        diff = x - mean
+        var = (diff * diff).mean(dims=spatial_dims, keepdims=True)
+        out = diff / backend.sqrt(var + self.eps)
+        if self.is_training() and self.running_mean is not None and self.running_var is not None:
+            n_spatial = 1
+            for d in spatial_dims:
+                n_spatial *= int(x.shape[d])
+            with backend.no_grad():
+                factor = 0.0 if self.momentum is None else float(self.momentum)
+                var_unbiased = var * (float(n_spatial) / float(n_spatial - 1)) if n_spatial > 1 else var
+                if batched:
+                    stat_mean = mean.mean(dims=(0,)).reshape((c,))
+                    stat_var = var_unbiased.mean(dims=(0,)).reshape((c,))
+                else:
+                    stat_mean = mean.reshape((c,))
+                    stat_var = var_unbiased.reshape((c,))
+                self.running_mean.assign(
+                    (1.0 - factor) * self.running_mean + factor * stat_mean.cast(self.running_mean.dtype)
+                )
+                self.running_var.assign(
+                    (1.0 - factor) * self.running_var + factor * stat_var.cast(self.running_var.dtype)
+                )
+    else:
+        r_mean = self.running_mean.reshape(bcast_shape).cast(x.dtype)
+        r_var = self.running_var.reshape(bcast_shape).cast(x.dtype)
+        out = (x - r_mean) / backend.sqrt(r_var + self.eps)
+    if self.weight is not None:
+        out = out * self.weight.reshape(bcast_shape)
+    if self.bias is not None:
+        out = out + self.bias.reshape(bcast_shape)
+    return out
+
+
+def _reset_multihead_parameters(module, dtype_name=None):
+    # The Torch frontend owns the public init namespace. Resolve it afresh
+    # so normal initialization scopes and user overrides are observed, and
+    # keep existing Parameter objects rather than reassigning casts.
+    owner = type(module)._nn_frontend_owner
+    init = owner.modules[id(owner.backend.nn)].init
+    if module._qkv_same_embed_dim:
+        init.xavier_uniform_(module.in_proj_weight)
+    else:
+        init.xavier_uniform_(module.q_proj_weight)
+        init.xavier_uniform_(module.k_proj_weight)
+        init.xavier_uniform_(module.v_proj_weight)
+    if module.in_proj_bias is not None:
+        init.constant_(module.in_proj_bias, 0.0)
+        init.constant_(module.out_proj.bias, 0.0)
+    if module.bias_k is not None:
+        init.xavier_normal_(module.bias_k)
+    if module.bias_v is not None:
+        init.xavier_normal_(module.bias_v)
 
 
 class LayerInitializer:
@@ -195,9 +303,12 @@ class LayerInitializer:
         self.owner = owner
         self.native = native
         self._group_norm = native is getattr(owner.backend.nn, "GroupNorm", None)
+        self._conv1d = native is getattr(owner.backend.nn, "Conv1d", None)
         if self._group_norm:
             self.original = partial(_init_group_norm, native.__init__)
-        elif native is getattr(owner.backend.nn, "InstanceNorm", None):
+        elif (isinstance(native, type)
+              and isinstance(getattr(owner.backend.nn, "InstanceNorm", None), type)
+              and issubclass(native, owner.backend.nn.InstanceNorm)):
             self.original = partial(_init_instance_norm, native.__init__)
         else:
             self.original = native.__init__
@@ -213,7 +324,7 @@ class LayerInitializer:
         padding_mode = self._take_torch_only_kwargs(kwargs)
         arguments = self.signature.bind_partial(module, *args, **kwargs)
         requested_dtype = arguments.arguments.get("dtype")
-        requested_device = arguments.arguments.get("device") if self._group_norm else None
+        requested_device = arguments.arguments.get("device")
         external = owner.external_objects(args, kwargs)
         frozen = False
         if self.native.__name__ == "Embedding":
@@ -224,6 +335,14 @@ class LayerInitializer:
             object.__setattr__(module, "_native_parameter_construction", True)
             try:
                 self.original(module, *args, **kwargs)
+                if self._conv1d:
+                    # The native Conv1d owns a singleton-width Conv2d. Torch
+                    # exposes only the logical (length,) dimension on its
+                    # frontend module; e.g. downstream codecs unpack it.
+                    for name in ("kernel_size", "stride", "padding", "dilation"):
+                        value = getattr(module, name)
+                        if not isinstance(value, str):
+                            object.__setattr__(module, name, tuple(value[:1]))
                 if padding_mode is not None:
                     # torch layers expose what they were built with.
                     object.__setattr__(module, "padding_mode", padding_mode)
@@ -352,6 +471,12 @@ class NNFrontendOwner:
             "__init__": LayerInitializer(self, native),
             "_torch_native_layer": native,
         }
+        if (isinstance(native, type)
+                and isinstance(getattr(self.backend.nn, "InstanceNorm", None), type)
+                and issubclass(native, self.backend.nn.InstanceNorm)):
+            namespace["execute"] = _instance_norm_execute
+        if native is getattr(self.backend.nn, "MultiheadAttention", None):
+            namespace["_reset_parameters"] = _reset_multihead_parameters
         # `super(nn.Linear, self).__init__()` must reach `nn.Module.__init__`,
         # as it does in torch, where Linear's next base is Module. PEFT's VERA
         # and BoFT adapters write exactly that. The super lookup reads only
@@ -414,6 +539,7 @@ def prepare_nn_namespace(context):
     # Parameter's public module may not exist in the native tree yet.
     parameter_module = types.ModuleType("torch.nn.parameter")
     setattr(parameter_module, "Parameter", Parameter)
+    setattr(parameter_module, "_ParameterMeta", type(Parameter))
     setattr(parameter_module, "ParameterList", ParameterList)
     setattr(parameter_module, "ParameterDict", ParameterDict)
     source_parameter_module = getattr(backend.nn, "parameter", None)

@@ -18,8 +18,6 @@ from jittor._core.dtypes import dtype_name as _dtype_name
 from jittor._core.var import device_scope_like
 
 
-_WINO4_CACHE_KEY = "_jt_wino4_filter_u"
-
 _ACTS = {"": 0, "relu": 1, "silu": 2, "gelu_tanh": 3, "sigmoid": 4}
 
 _WINO4_CUDA_HEADER = r"""
@@ -305,17 +303,15 @@ __global__ void _jt_wino4_out_nhwc_vec2_k(
 
 
 def _transform_filter_u(filter_):
-    """Transform OHWI [cout, 3, 3, cin] filter to [36, cout, cin], cached on static finished weights."""
-    cout, _, _, cin = (int(v) for v in filter_.shape)
-    state = getattr(filter_, "__dict__", None)
-    if state is not None:
-        cached = state.get(_WINO4_CACHE_KEY)
-        if (cached is not None and cached[0] == filter_.var_ptr
-                and cached[1] == filter_._saved_storage_version()):
-            return cached[2]
+    """Build a temporary [36, Cout, Cin] transform for this convolution.
 
+    The transform takes four times the filter storage. Keeping it on each
+    parameter also pins the entire eager warmup set during graph replay.
+    Leave it lazy so the executor can recycle it after the batched GEMM.
+    """
+    cout, _, _, cin = (int(v) for v in filter_.shape)
     with device_scope_like(filter_):
-        u = jt.code(
+        return jt.code(
             [36, cout, cin],
             filter_.dtype,
             [filter_],
@@ -335,15 +331,6 @@ def _transform_filter_u(filter_):
             }
             """,
         ).stop_grad()
-
-    from jittor.autograd.checkpoint import _rematerializing
-    from jittor._runtime import step_capture
-    if (state is not None and filter_.is_finished
-            and not step_capture.tracing() and not jt.flags.keep_graph
-            and not _rematerializing.get()):
-        jt.sync([u], False, False)
-        state[_WINO4_CACHE_KEY] = (filter_.var_ptr, filter_._saved_storage_version(), u)
-    return u
 
 
 @functools.lru_cache(maxsize=64)
@@ -486,7 +473,6 @@ def try_winograd_f43_conv2d(
         out_inputs.append(residual)
 
     with device_scope_like(x):
-        u_filt = _transform_filter_u(filter_)
         v_in = jt.code(
             [36, p_tiles, cin],
             x.dtype,
@@ -516,6 +502,11 @@ def try_winograd_f43_conv2d(
             data={"ph": float(ph), "pw": float(pw), "th": float(tiles_h), "tw": float(tiles_w)},
         ).stop_grad()
 
+        # Keep independent filter transforms from all becoming ready at
+        # graph entry and occupying separate blocks until their layer runs.
+        u_filt = _transform_filter_u(filter_)
+        if not u_filt.is_finished:
+            u_filt._add_dependency([v_in])
         # Batched Tensor Core GEMM (FP32 accumulate): [36, P, cin] @ [36, cin, cout] -> [36, P, cout]
         m_out = jt.nn.bmm(v_in, u_filt.transpose(0, 2, 1)).stop_grad()
 

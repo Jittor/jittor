@@ -12,6 +12,7 @@ import functools
 import inspect
 import math
 import operator
+import threading
 from collections import OrderedDict
 
 import jittor as jt
@@ -19,6 +20,22 @@ import jittor as jt
 from ...diagnostics import EXPECTED, swallowed
 from .graph import Graph
 from .node import Node, TraceError
+
+_FX_TRACING_STATE = threading.local()
+_HAS_FX_PROXY = False
+
+_COPY_META_FIELDS = [
+    "stack_trace",
+    "nn_module_stack",
+    "source_fn_stack",
+    "original_aten",
+    "from_node",
+]
+
+
+def is_fx_tracing():
+    """Return True if an FX ``Tracer.trace()`` is active on the current thread."""
+    return getattr(_FX_TRACING_STATE, "depth", 0) > 0
 
 
 # ---------------------------------------------------------------------------
@@ -33,6 +50,11 @@ class Proxy(object):
     Attribute access is lazy: ``x.shape`` only becomes a ``getattr`` node when
     the result is used, and ``x.relu()`` becomes one ``call_method`` node.
     """
+
+    def __new__(cls, *args, **kwargs):
+        global _HAS_FX_PROXY
+        _HAS_FX_PROXY = True
+        return super(Proxy, cls).__new__(cls)
 
     def __init__(self, node, tracer=None):
         if node is None:
@@ -111,6 +133,46 @@ class Attribute(Proxy):
     def __call__(self, *args, **kwargs):
         return self.tracer.create_proxy(
             "call_method", self.attr, (self.root,) + args, kwargs)
+
+
+class ParameterProxy(Proxy):
+    """A special ``Proxy`` representing a module parameter during FX tracing."""
+
+    def __init__(self, tracer, node, name, param):
+        super().__init__(node, tracer)
+        self.name = name
+        self.param = param
+
+    def __repr__(self):
+        return f"ParameterProxy({self.node.name})"
+
+    @property
+    def shape(self):
+        return self.param.shape
+
+    def size(self, dim=None):
+        return self.param.size() if dim is None else self.param.size(dim)
+
+    def dim(self):
+        return self.param.dim()
+
+    @property
+    def ndim(self):
+        return self.param.ndim
+
+    def numel(self):
+        return self.param.numel()
+
+    def nelement(self):
+        return self.param.nelement()
+
+    @property
+    def dtype(self):
+        return self.param.dtype
+
+    @property
+    def device(self):
+        return self.param.device
 
 
 def _proxy_magic(method):
@@ -193,6 +255,8 @@ def wrap(f):
 
     @functools.wraps(f)
     def wrapped(*args, **kwargs):
+        if not _HAS_FX_PROXY:
+            return f(*args, **kwargs)
         proxy = _find_proxy((args, kwargs))
         if proxy is not None:
             return proxy.tracer.create_proxy(
@@ -378,6 +442,8 @@ class Tracer(object):
                     if proxy is None:
                         proxy = tracer.create_proxy(
                             "get_attr", qualname, (), {})
+                        if getattr(tracer, "param_shapes_constant", False):
+                            proxy = ParameterProxy(tracer, proxy.node, qualname, value)
                         tracer._parameter_proxies[qualname] = proxy
                     return proxy
             return value
@@ -467,9 +533,11 @@ class Tracer(object):
             self._remove_hooks()
             raise
         self._tracing = True
+        _FX_TRACING_STATE.depth = getattr(_FX_TRACING_STATE, "depth", 0) + 1
         try:
             output = fn(*call_args)
         finally:
+            _FX_TRACING_STATE.depth = max(getattr(_FX_TRACING_STATE, "depth", 1) - 1, 0)
             self._tracing = False
             self._remove_hooks()
         self.create_node("output", "output", (output,), {})

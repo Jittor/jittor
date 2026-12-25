@@ -347,7 +347,8 @@ class TestTensorInplaceStorage:
         import jittor as jt
 
         root = torch.tensor([[1., 2.], [3., 4.]], device=device)
-        target = jt.transpose(root, (1, 0))
+        with jt.flag_scope(transpose_storage_view=0):
+            target = jt.transpose(root, (1, 0))
         if hasattr(torch, "_torch_compat_install_context"):
             assert target._has_view_provenance()
             assert not target._storage_view_is_physical()
@@ -368,7 +369,8 @@ def test_physical_provenance_distinguishes_pending_and_materialized_transpose():
 
     root = torch.tensor([[1., 2.], [3., 4.]])
     physical = root.transpose(0, 1)
-    logical = jt.transpose(root, (1, 0))
+    with jt.flag_scope(transpose_storage_view=0):
+        logical = jt.transpose(root, (1, 0))
     assert physical._storage_view_is_physical()
     assert physical._is_view() and physical._base is root
     assert logical._has_view_provenance()

@@ -1,5 +1,8 @@
 #include <algorithm>
+#include <cstdint>
+#include <cstring>
 #include <type_traits>
+#include <vector>
 #include "ops/composite/contiguous_op.h"
 #include "core/var.h"
 
@@ -62,11 +65,10 @@ static int tiled_cuda_transpose_axis(const Var* input) {
     return unit_axis;
 }
 
-ContiguousOp::ContiguousOp(Var* input) : x(input) {
-    set_flag(OpFlags::_cpu);
-    set_flag(OpFlags::_cuda);
-    set_flag(OpFlags::_manual_set_vnbb);
-    if (x->is_contiguous()) { forward(x); return; }
+void ContiguousOp::update_cuda_specialization() {
+    cuda_copy_width = 1;
+    cuda_transpose_axis = -1;
+    if (x->has_dynamic_shape() || x->has_unresolved_storage_layout()) return;
     const auto backend = x->placement.explicit_backend
         ? x->placement.device.backend : execution_target_backend();
     if (backend == BackendId::Cuda && x->num > 0 && x->shape.size() >= 2) {
@@ -74,11 +76,309 @@ ContiguousOp::ContiguousOp(Var* input) : x(input) {
         if (cuda_copy_width == 1)
             cuda_transpose_axis = tiled_cuda_transpose_axis(x);
     }
+}
+
+ContiguousOp::ContiguousOp(Var* input) : x(input) {
+    set_flag(OpFlags::_cpu);
+    set_flag(OpFlags::_cuda);
+    set_flag(OpFlags::_manual_set_vnbb);
+    if (x->is_contiguous()) { forward(x); return; }
     set_type(OpType::element);
     y = create_output(nullptr, x->dtype());
 }
-void ContiguousOp::infer_shape() { y->set_shape(x->shape); }
+void ContiguousOp::infer_shape() {
+    y->set_shape(x->shape);
+    update_cuda_specialization();
+}
 VarPtr ContiguousOp::grad(Var*, Var* dout, Var*, int) { return dout; }
+
+namespace {
+
+template <typename ElemT>
+static void copy_strided_elements_cpu(
+    const char* __restrict__ src_base,
+    char* __restrict__ dst_base,
+    const int64* dims,
+    const int64* byte_strides,
+    int ndims,
+    int64 total_num
+) {
+    const int64 last_dim = dims[ndims - 1];
+    const int64 last_stride = byte_strides[ndims - 1];
+    ElemT* __restrict__ dst = reinterpret_cast<ElemT*>(dst_base);
+    if (ndims == 1) {
+        if (last_stride == 0) {
+            const ElemT val = *reinterpret_cast<const ElemT*>(src_base);
+            #pragma omp parallel for if(total_num >= 65536)
+            for (int64 i = 0; i < last_dim; ++i)
+                dst[i] = val;
+        } else {
+            #pragma omp parallel for if(total_num >= 65536)
+            for (int64 i = 0; i < last_dim; ++i)
+                dst[i] = *reinterpret_cast<const ElemT*>(src_base + i * last_stride);
+        }
+        return;
+    }
+    if (ndims == 2) {
+        const int64 d0 = dims[0], s0 = byte_strides[0];
+        if (last_stride == 0) {
+            #pragma omp parallel for if(total_num >= 65536)
+            for (int64 i0 = 0; i0 < d0; ++i0) {
+                const ElemT val = *reinterpret_cast<const ElemT*>(src_base + i0 * s0);
+                ElemT* __restrict__ out = dst + i0 * last_dim;
+                for (int64 i1 = 0; i1 < last_dim; ++i1)
+                    out[i1] = val;
+            }
+            return;
+        }
+        if (s0 == (int64)sizeof(ElemT) && d0 >= 16 && last_dim >= 16) {
+            constexpr int64 kTile = 16;
+            const int64 t0_cnt = (d0 + kTile - 1) / kTile;
+            const int64 t1_cnt = (last_dim + kTile - 1) / kTile;
+            #pragma omp parallel for collapse(2) if(total_num >= 65536)
+            for (int64 t0 = 0; t0 < t0_cnt; ++t0) {
+                for (int64 t1 = 0; t1 < t1_cnt; ++t1) {
+                    const int64 r0 = t0 * kTile;
+                    const int64 r_end = std::min(r0 + kTile, d0);
+                    const int64 c0 = t1 * kTile;
+                    const int64 c_end = std::min(c0 + kTile, last_dim);
+                    for (int64 r = r0; r < r_end; ++r) {
+                        ElemT* __restrict__ out = dst + r * last_dim;
+                        const char* sp = src_base + r * s0 + c0 * last_stride;
+                        for (int64 c = c0; c < c_end; ++c) {
+                            out[c] = *reinterpret_cast<const ElemT*>(sp);
+                            sp += last_stride;
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        #pragma omp parallel for if(total_num >= 65536)
+        for (int64 i0 = 0; i0 < d0; ++i0) {
+            const char* sp = src_base + i0 * s0;
+            ElemT* __restrict__ out = dst + i0 * last_dim;
+            for (int64 i1 = 0; i1 < last_dim; ++i1) {
+                out[i1] = *reinterpret_cast<const ElemT*>(sp);
+                sp += last_stride;
+            }
+        }
+        return;
+    }
+    if (ndims == 3) {
+        const int64 d0 = dims[0], d1 = dims[1];
+        const int64 s0 = byte_strides[0], s1 = byte_strides[1];
+        #pragma omp parallel for collapse(2) if(total_num >= 65536)
+        for (int64 i0 = 0; i0 < d0; ++i0) {
+            for (int64 i1 = 0; i1 < d1; ++i1) {
+                const char* sp = src_base + i0 * s0 + i1 * s1;
+                ElemT* __restrict__ out = dst + (i0 * d1 + i1) * last_dim;
+                if (last_stride == 0) {
+                    const ElemT val = *reinterpret_cast<const ElemT*>(sp);
+                    for (int64 i2 = 0; i2 < last_dim; ++i2)
+                        out[i2] = val;
+                } else {
+                    for (int64 i2 = 0; i2 < last_dim; ++i2) {
+                        out[i2] = *reinterpret_cast<const ElemT*>(sp);
+                        sp += last_stride;
+                    }
+                }
+            }
+        }
+        return;
+    }
+    const int outer_ndims = ndims - 1;
+    int64 outer_count = total_num / last_dim;
+    int64 coords_stack[32] = {};
+    std::vector<int64> coords_heap;
+    int64* coords = coords_stack;
+    if (outer_ndims > 32) {
+        coords_heap.assign(outer_ndims, 0);
+        coords = coords_heap.data();
+    }
+    const char* row_src = src_base;
+    ElemT* out = dst;
+    for (int64 row = 0; row < outer_count; ++row) {
+        if (last_stride == 0) {
+            const ElemT val = *reinterpret_cast<const ElemT*>(row_src);
+            for (int64 j = 0; j < last_dim; ++j)
+                out[j] = val;
+        } else {
+            const char* sp = row_src;
+            for (int64 j = 0; j < last_dim; ++j) {
+                out[j] = *reinterpret_cast<const ElemT*>(sp);
+                sp += last_stride;
+            }
+        }
+        out += last_dim;
+        for (int k = outer_ndims - 1; k >= 0; --k) {
+            if (++coords[k] < dims[k]) {
+                row_src += byte_strides[k];
+                break;
+            }
+            coords[k] = 0;
+            row_src -= (dims[k] - 1) * byte_strides[k];
+        }
+    }
+}
+
+static void copy_strided_bytes_cpu(
+    const char* __restrict__ src_base,
+    char* __restrict__ dst_base,
+    const int64* dims,
+    const int64* byte_strides,
+    int ndims,
+    size_t chunk_bytes,
+    int64 total_num
+) {
+    if (ndims == 1) {
+        const int64 d0 = dims[0], s0 = byte_strides[0];
+        #pragma omp parallel for if(total_num >= 65536)
+        for (int64 i0 = 0; i0 < d0; ++i0)
+            std::memcpy(dst_base + (size_t)i0 * chunk_bytes, src_base + i0 * s0, chunk_bytes);
+        return;
+    }
+    if (ndims == 2) {
+        const int64 d0 = dims[0], d1 = dims[1];
+        const int64 s0 = byte_strides[0], s1 = byte_strides[1];
+        #pragma omp parallel for collapse(2) if(total_num >= 65536)
+        for (int64 i0 = 0; i0 < d0; ++i0) {
+            for (int64 i1 = 0; i1 < d1; ++i1) {
+                std::memcpy(
+                    dst_base + (size_t)(i0 * d1 + i1) * chunk_bytes,
+                    src_base + i0 * s0 + i1 * s1,
+                    chunk_bytes);
+            }
+        }
+        return;
+    }
+    if (ndims == 3) {
+        const int64 d0 = dims[0], d1 = dims[1], d2 = dims[2];
+        const int64 s0 = byte_strides[0], s1 = byte_strides[1], s2 = byte_strides[2];
+        #pragma omp parallel for collapse(2) if(total_num >= 65536)
+        for (int64 i0 = 0; i0 < d0; ++i0) {
+            for (int64 i1 = 0; i1 < d1; ++i1) {
+                const char* p1 = src_base + i0 * s0 + i1 * s1;
+                char* q1 = dst_base + (size_t)((i0 * d1 + i1) * d2) * chunk_bytes;
+                for (int64 i2 = 0; i2 < d2; ++i2)
+                    std::memcpy(q1 + (size_t)i2 * chunk_bytes, p1 + i2 * s2, chunk_bytes);
+            }
+        }
+        return;
+    }
+    const int64 last_dim = dims[ndims - 1];
+    const int64 last_stride = byte_strides[ndims - 1];
+    const int outer_ndims = ndims - 1;
+    int64 outer_count = 1;
+    for (int k = 0; k < outer_ndims; ++k) outer_count *= dims[k];
+    int64 coords_stack[32] = {};
+    std::vector<int64> coords_heap;
+    int64* coords = coords_stack;
+    if (outer_ndims > 32) {
+        coords_heap.assign(outer_ndims, 0);
+        coords = coords_heap.data();
+    }
+    const char* row_src = src_base;
+    char* out = dst_base;
+    for (int64 row = 0; row < outer_count; ++row) {
+        const char* sp = row_src;
+        for (int64 j = 0; j < last_dim; ++j) {
+            std::memcpy(out, sp, chunk_bytes);
+            out += chunk_bytes;
+            sp += last_stride;
+        }
+        for (int k = outer_ndims - 1; k >= 0; --k) {
+            if (++coords[k] < dims[k]) {
+                row_src += byte_strides[k];
+                break;
+            }
+            coords[k] = 0;
+            row_src -= (dims[k] - 1) * byte_strides[k];
+        }
+    }
+}
+
+} // namespace
+
+void ContiguousOp::run() {
+    if (x->num <= 0) return;
+    pack_strided_cpu(x, x->ptr<void>(), y->ptr<void>());
+}
+
+void pack_strided_cpu(const Var* x, const void* src, void* dst) {
+    if (x->num <= 0) return;
+    const size_t elem_bytes = (size_t)x->dsize();
+    const char* __restrict__ src_base = static_cast<const char*>(src);
+    char* __restrict__ dst_base = static_cast<char*>(dst);
+    const int rank = (int)x->shape.size();
+    if (rank == 0) {
+        std::memcpy(dst_base, src_base, elem_bytes);
+        return;
+    }
+    int64 inner_elems = 1;
+    int split = rank - 1;
+    for (; split >= 0; --split) {
+        const int64 ext = x->shape[split];
+        if (ext == 1) continue;
+        if (x->storage_stride(split) == inner_elems) {
+            inner_elems *= ext;
+        } else {
+            break;
+        }
+    }
+    if (inner_elems == x->num) {
+        std::memcpy(dst_base, src_base, (size_t)x->num * elem_bytes);
+        return;
+    }
+    int64 dims_stack[32];
+    int64 strides_stack[32];
+    std::vector<int64> dims_heap, strides_heap;
+    int64* dims = dims_stack;
+    int64* byte_strides = strides_stack;
+    if (split + 1 > 32) {
+        dims_heap.resize(split + 1);
+        strides_heap.resize(split + 1);
+        dims = dims_heap.data();
+        byte_strides = strides_heap.data();
+    }
+    int ndims = 0;
+    for (int d = 0; d <= split; ++d) {
+        const int64 ext = x->shape[d];
+        if (ext == 1) continue;
+        const int64 bstride = x->storage_stride(d) * (int64)elem_bytes;
+        if (ndims > 0 && byte_strides[ndims - 1] == bstride * ext) {
+            dims[ndims - 1] *= ext;
+            byte_strides[ndims - 1] = bstride;
+        } else {
+            dims[ndims] = ext;
+            byte_strides[ndims] = bstride;
+            ++ndims;
+        }
+    }
+    if (inner_elems > 1) {
+        copy_strided_bytes_cpu(
+            src_base, dst_base, dims, byte_strides, ndims,
+            (size_t)inner_elems * elem_bytes, x->num);
+        return;
+    }
+    switch (elem_bytes) {
+        case 1:
+            copy_strided_elements_cpu<uint8_t>(src_base, dst_base, dims, byte_strides, ndims, x->num);
+            return;
+        case 2:
+            copy_strided_elements_cpu<uint16_t>(src_base, dst_base, dims, byte_strides, ndims, x->num);
+            return;
+        case 4:
+            copy_strided_elements_cpu<uint32_t>(src_base, dst_base, dims, byte_strides, ndims, x->num);
+            return;
+        case 8:
+            copy_strided_elements_cpu<uint64_t>(src_base, dst_base, dims, byte_strides, ndims, x->num);
+            return;
+        default:
+            copy_strided_bytes_cpu(src_base, dst_base, dims, byte_strides, ndims, elem_bytes, x->num);
+            return;
+    }
+}
 void ContiguousOp::jit_prepare(JK& jk) {
     jk << "«Tx:" << x->dtype() << "«DIM=" << JK::hex(x->shape.size());
     // Which axes move the physical index at all. A view's zero-stride axes
@@ -88,7 +388,35 @@ void ContiguousOp::jit_prepare(JK& jk) {
     // deliberately no `offset = i` shortcut here, unlike the elementwise ops:
     // this kernel may be handed a view whose every stride is zero, where `i`
     // would index past the four bytes the source actually owns.
-    jk << "«XSMASK=" << JK::hex(x->stride_pattern());
+    // Standalone CUDA packed/tiled contiguous kernels iterate all axes at runtime
+    // without consulting XSMASK; keeping XSMASK=0 avoids recompiling separate .so
+    // files when a single extent transitions between 1 and >1 (e.g. KV-cache len 1->2).
+    const bool standalone_cuda_fast =
+        execution_backend() == BackendId::Cuda
+        && (cuda_copy_width > 1 || cuda_transpose_axis >= 0)
+        && jk.size >= 10 && std::memcmp(jk.buffer, "contiguous", 10) == 0;
+    uint mask = standalone_cuda_fast ? 0u : x->stride_pattern();
+    uint last_log2 = 0;
+#ifdef IS_ROCM
+    // Attention and other blocked layouts often permute outer axes while
+    // keeping a dense, power-of-two inner axis. Specializing just that axis
+    // lets adjacent vector lanes share their row offset; otherwise every
+    // element repeats the runtime division/modulo chain.
+    const int rank = x->shape.size();
+    if (rank > 1 && x->storage_stride(rank-1) == 1) {
+        const int64 width = x->shape[rank-1];
+        if (width >= 16 && width <= 1024 && !(width & (width-1))) {
+            for (int64 w=width; w>1; w>>=1) ++last_log2;
+            for (int d=0; d<rank-1; ++d)
+                if (x->shape[d] == 1) mask &= ~(1u << d);
+        }
+    }
+    if (rank > 1 && (x->dsize() == 2 || x->dsize() == 4)) {
+        if (!last_log2 || rank <= 6)
+            jk << "«XTRANSPOSE_ABI=2";
+    }
+#endif
+    jk << "«XSMASK=" << JK::hex(mask) << "«XBLOCK_LOG2=" << JK::hex(last_log2);
     jk << "«COPY_WIDTH=" << JK::hex(cuda_copy_width);
 }
 #else
@@ -317,14 +645,27 @@ void ContiguousOp::jit_run() {
         @for(d, 0, DIM, index_t xshape@d = x->shape[@d];)
         @for(d, 0, DIM, index_t xstride@d = x->storage_stride(@d);)
         // The product of the higher axes' shapes gives one division per axis.
-        index_t xabove@{DIM-1} = 1;
-        @for(d, DIM-2, -1, -1, index_t xabove@d = xabove@{d+1} * xshape@{d+1};)
+        // Avoid naming this `xabove@d`: FusedOp's `KernelIR::replace()` matches
+        // `opN_x` as a prefix and strips `!inside_loop` defines when fusing an
+        // upstream producer into ContiguousOp.
+        index_t above@{DIM-1} = 1;
+        @for(d, DIM-2, -1, -1, index_t above@d = above@{d+1} * xshape@{d+1};)
         index_t num = y->num;
         for (index_t i=0; i<num; ++i) {
-            index_t offset = 0;
-            @for(d, 0, DIM,
-                @if(XSMASK>>d&1,
-                    offset += @if(d, (i / xabove@d % xshape@d), (i / xabove@d)) * xstride@d;
+            @if(XBLOCK_LOG2,
+                index_t row = i >> @{XBLOCK_LOG2};
+                index_t offset = i & ((1 << @{XBLOCK_LOG2})-1);
+                @for(d, 0, DIM-1,
+                    @if(XSMASK>>d&1,
+                        offset += @if(d, (row / (above@d >> @{XBLOCK_LOG2}) % xshape@d), (row / (above@d >> @{XBLOCK_LOG2}))) * xstride@d;
+                    )
+                )
+            ,
+                index_t offset = 0;
+                @for(d, 0, DIM,
+                    @if(XSMASK>>d&1,
+                        offset += @if(d, (i / above@d % xshape@d), (i / above@d)) * xstride@d;
+                    )
                 )
             )
             yp[i] = xp[offset];

@@ -119,12 +119,18 @@ exit. **Direct assignment to the historical hook/library attributes is rejected.
 transformer remains a separate migration; Python kernel publication no longer replaces the native
 public API.
 
+### Coverage of accelerated paths
+
+When a kernel's `supports` predicate changes, verify dispatch through the public API. In addition to the shape that motivated the optimization, exercise unseen shapes: odd lengths and partial tiles, different batch and channel counts, noncontiguous views, every advertised dtype, and calls that require gradients. Document the resource limit, SDK capability, or measured performance crossover behind a shape threshold. For dtype changes check accumulation, output rounding, nonfinite values, and gradients. Measure compilation and warmed execution separately on the same physical device.
+
+On native ROCm, dense 1D, 2D, and 3D ordinary and transposed convolutions use device convolution paths. Plan selection may depend on the descriptor, workspace, precision policy, and forward or adjoint direction. The public entry reports a missing implementation with tensor shapes, dtypes, and geometry. Exercise successful dispatch, an absent provider, and a selected provider declining the call. Check the actual convolution or GEMM operation: the cross-device fallback counter cannot distinguish two computations on the same device.
+
 ## ACL kernel registration
 
 The ACL build entry point is `jittor.backends.acl`. The SDK support translation units are in
 `backends/acl/src`, the SDK-facing headers in `include/{aclops,aclnn}`, and the native operator
-translation units in `kernels/native`. The provider uses an explicit 45-file build list (42 core
-+ 3 registration), preserving the original order, **so a wildcard cannot accidentally pull the
+translation units in `kernels/native`. The provider uses an explicit 59-file build list (53 core,
+3 registration and 3 provider runtime), preserving the original order, **so a wildcard cannot accidentally pull the
 standalone backend and workspace runtime sources in**. Source constructors include
 `aclops/aclops.h` through the backend include root; references to the real SDK `acl/acl.h` stay
 unchanged.
@@ -177,7 +183,7 @@ indexing or cross-backend view variant has hardware coverage.**
 ACL post-processing publishes only its native implementations. Its requirements for pinned host
 memory, compiler concurrency and reduction are **backend descriptor** properties, consumed by
 the allocator, compiler and reduction owners; **public flags are not overridden**. BackendOps ABI
-3 rejects older descriptors, and extensions must rebuild. The historical whole-tree SDK
+5 rejects older descriptors, and extensions must rebuild. The historical whole-tree SDK
 transformation (`process_acl`, `process_jittor_source`) is gone; **real CANN/NPU validation is
 still required**.
 

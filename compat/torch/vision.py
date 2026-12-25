@@ -7,6 +7,109 @@ from jittor._core.dtypes import dtype_name
 from jittor._runtime.dispatch import try_dispatch
 
 from .frontend import tensor_frontend
+from .tensor_state import compatibility_owner
+
+
+def _pair(value):
+    if isinstance(value, (list, tuple)):
+        h, w = value
+        return index(h), index(w)
+    return index(value), index(value)
+
+
+def deform_conv2d(input, offset, weight, bias=None, stride=(1, 1), padding=(0, 0),
+                  dilation=(1, 1), mask=None):
+    """Deformable convolution with interleaved (dy, dx) and optional modulation."""
+    if input.ndim != 4 or weight.ndim != 4 or offset.ndim != 4:
+        raise ValueError("deform_conv2d expects rank-four input, weight and offset")
+    n, channels, height, width = input.shape
+    out_channels, per_group, kh, kw = weight.shape
+    sh, sw = _pair(stride)
+    ph, pw = _pair(padding)
+    dh, dw = _pair(dilation)
+    if min(channels, out_channels, per_group, kh, kw, sh, sw, dh, dw) <= 0 or min(ph, pw) < 0:
+        raise ValueError("invalid deform_conv2d channels or convolution geometry")
+    oh = (height + 2 * ph - dh * (kh - 1) - 1) // sh + 1
+    ow = (width + 2 * pw - dw * (kw - 1) - 1) // sw + 1
+    k = kh * kw
+    groups, rem = divmod(channels, per_group)
+    if rem or out_channels % groups:
+        raise ValueError("incompatible deform_conv2d weight groups")
+    og, rem = divmod(offset.shape[1], 2 * k)
+    if not og or rem or channels % og:
+        raise ValueError("incompatible deform_conv2d offset groups")
+    if min(oh, ow) <= 0 or tuple(offset.shape) != (n, 2 * og * k, oh, ow):
+        raise ValueError("offset shape does not match deform_conv2d output")
+    if mask is not None and tuple(mask.shape) != (n, og * k, oh, ow):
+        raise ValueError("mask shape does not match offset groups and output")
+    if bias is not None and tuple(bias.shape) != (out_channels,):
+        raise ValueError("bias must have one entry per output channel")
+    dtype = dtype_name(input.dtype)
+    if dtype not in ("float16", "bfloat16", "float32", "float64") or any(
+            v is not None and dtype_name(v.dtype) != dtype for v in (weight, offset, mask, bias)):
+        raise TypeError("deform_conv2d expects a common floating-point dtype")
+    acc = "float64" if dtype == "float64" else "float32"
+    with tensor_frontend(type(input), like=input):
+        # Coordinates are shared within offset groups. Gather the four neighbours
+        # with zero extension, leaving interpolation and modulation on the AD graph.
+        coords = offset.cast(acc).reshape((n, og, k, 2, oh, ow))
+        grid = (1, 1, k, oh, ow)
+        tap = jt.index(grid, 2)
+        y = coords[:, :, :, 0] + (jt.index(grid, 3) * sh - ph + (tap // kw) * dh).cast(acc)
+        x = coords[:, :, :, 1] + (jt.index(grid, 4) * sw - pw + (tap % kw) * dw).cast(acc)
+        iy, ix = y.floor().int32(), x.floor().int32()
+        shared = (n, og, 1, k, oh, ow)
+        dy = (y - iy.cast(acc)).reshape(shared)
+        dx = (x - ix.cast(acc)).reshape(shared)
+        features = input.cast(acc).reshape((n, og, channels // og, height, width))
+        shape = (n, og, channels // og, k, oh, ow)
+
+        def sample(row, col):
+            return features.reindex(shape, ("i0", "i1", "i2", "@e0(i0,i1,i3,i4,i5)",
+                                            "@e1(i0,i1,i3,i4,i5)"), extras=[row, col])
+
+        columns = ((1 - dy) * ((1 - dx) * sample(iy, ix) + dx * sample(iy, ix + 1))
+                   + dy * ((1 - dx) * sample(iy + 1, ix) + dx * sample(iy + 1, ix + 1)))
+        if mask is not None:
+            columns = columns * mask.cast(acc).reshape(shared)
+        # Convolution groups partition channels independently of offset groups.
+        columns = columns.reshape((n, groups, per_group * k, oh * ow))
+        # Equal ranks let matmul dispatch to batched GEMM. Only the kernels
+        # broadcast across images, never the product over the reduction axis.
+        kernels = weight.cast(acc).reshape((1, groups, out_channels // groups, per_group * k))
+        kernels = kernels.expand((n, groups, out_channels // groups, per_group * k))
+        result = jt.matmul(kernels, columns).reshape((n, out_channels, oh, ow))
+        if bias is not None:
+            result = result + bias.cast(acc).reshape((1, out_channels, 1, 1))
+        return result.cast(dtype)
+
+
+class DeformConv2d(compatibility_owner(jt).nn.Module):
+    """Learnable weights and bias for :func:`deform_conv2d`."""
+
+    def __init__(self, in_channels, out_channels, kernel_size, stride=1, padding=0,
+                 dilation=1, groups=1, bias=True):
+        super().__init__()
+        if groups <= 0 or in_channels % groups or out_channels % groups:
+            raise ValueError("groups must be positive and divide both channel counts")
+        self.in_channels, self.out_channels, self.groups = in_channels, out_channels, groups
+        self.kernel_size, self.stride = _pair(kernel_size), _pair(stride)
+        self.padding, self.dilation = _pair(padding), _pair(dilation)
+        torch = compatibility_owner(jt)
+        self.weight = torch.nn.Parameter(torch.empty(out_channels, in_channels // groups, *self.kernel_size))
+        self.bias = torch.nn.Parameter(torch.empty(out_channels)) if bias else None
+        self.reset_parameters()
+
+    def reset_parameters(self):
+        torch = compatibility_owner(jt)
+        bound = (self.weight.shape[1] * self.kernel_size[0] * self.kernel_size[1]) ** -0.5
+        torch.nn.init.uniform_(self.weight, -bound, bound)
+        if self.bias is not None:
+            torch.nn.init.uniform_(self.bias, -bound, bound)
+
+    def forward(self, input, offset, mask=None):
+        return deform_conv2d(input, offset, self.weight, self.bias, self.stride,
+                             self.padding, self.dilation, mask)
 
 
 def _pack_rois(features, boxes):

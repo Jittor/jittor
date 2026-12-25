@@ -4,9 +4,13 @@ from collections import OrderedDict
 from collections.abc import MutableMapping
 import weakref
 import itertools
+import warnings
 import numpy as np
 from builtins import int as ori_int
+import jittor_core as _jittor_core
 from jittor_core import Var, ops
+_TRY_COLLECT_MODULE_PARAMS = getattr(_jittor_core, "_try_collect_module_params", None)
+_FLUSH_AT_MODULE_BOUNDARY = getattr(_jittor_core, "_flush_at_module_boundary", None)
 from .hooks import _ModuleBackwardHooks, _RemovableHandle, grad_hooker
 
 #: jittor's flags object and the automatic-replay policy, bound on first use.
@@ -14,6 +18,8 @@ from .hooks import _ModuleBackwardHooks, _RemovableHandle, grad_hooker
 #: can be imported at the top.
 _FLAGS = None
 _auto_replay_for = None
+_try_fast_auto_replay = None
+_NO_AUTO_FAST = None
 
 
 class _ModuleCallState:
@@ -43,36 +49,6 @@ def _uniq(x):
             a.add(j)
             b.append(i)
     return b
-
-
-class _WriteThroughDict(dict):
-    ''' A dict view of a Module's Var attributes whose item-assignment writes back
-    to the owning module. jittor's ``_parameters``/``_buffers`` are properties that
-    build a fresh dict each access, so torch/accelerate's idiom
-    ``module._parameters[name] = value`` (used by accelerate's
-    set_module_tensor_to_device on the from_pretrained meta/low_cpu_mem_usage fast
-    path) would write into a throwaway dict and be LOST -> the model keeps its
-    construction-time weights instead of the checkpoint's. Writing through to
-    ``setattr(owner, name, value)`` makes the assignment actually take effect. '''
-    def __init__(self, owner, items):
-        super().__init__(items)
-        object.__setattr__(self, "_owner", owner)
-    def __setitem__(self, k, v):
-        super().__setitem__(k, v)
-        # Preserve the buffer/persistent classification of the attribute being
-        # replaced, so a registered buffer stays a buffer (not reclassified as a
-        # trainable parameter) when accelerate reassigns it from the checkpoint.
-        old = getattr(self._owner, k, None)
-        if old is not None and isinstance(v, Var):
-            for _flag in ("is_buffer", "persistent"):
-                if hasattr(old, _flag):
-                    try: setattr(v, _flag, getattr(old, _flag))
-                    except Exception: pass
-        object.__setattr__(self._owner, k, v)
-    def __delitem__(self, k):
-        super().__delitem__(k)
-        if hasattr(self._owner, k):
-            object.__delattr__(self._owner, k)
 
 
 _ROLE_PARAMETER = "parameter"
@@ -105,6 +81,8 @@ _VIEW_ROLES = {
 #: override it; only the implementations listed here are followed lazily, and
 #: any other override is left to walk its own subtree (see `_walk`).
 _WALK_CHILDREN = {}
+_attr_pairs = _jittor_core._module_attr_pairs
+_SEQ_DFS = None
 
 
 def _walk(module, recurse=True, memo=None):
@@ -123,7 +101,8 @@ def _walk(module, recurse=True, memo=None):
         if descend is None:
             ancestors.remove(id(current))
             continue
-        if id(current) in ancestors:
+        cid = id(current)
+        if cid in ancestors:
             continue
         if memo is not None:
             if current in memo:
@@ -140,11 +119,40 @@ def _walk(module, recurse=True, memo=None):
                 del child_pairs
                 continue
             dot = prefix + "." if prefix else ""
-            ancestors.add(id(current))
+            ancestors.add(cid)
             todo.append(("", current, None))
             for key, child in reversed(child_pairs):
                 todo.append((dot + str(key), child, True))
             del child_pairs
+
+
+def _walk_modules(module, recurse=True):
+    """Yield every reachable module in ``dfs`` pre-order without building prefix strings."""
+    todo = [(module, recurse)]
+    ancestors = set()
+    walk_children = _WALK_CHILDREN
+    while todo:
+        current, descend = todo.pop()
+        if descend is None:
+            ancestors.remove(id(current))
+            continue
+        cid = id(current)
+        if cid in ancestors:
+            continue
+        children = walk_children.get(type(current).dfs)
+        if children is None:
+            for _, mod in _walk_by_dfs(current, "", descend):
+                yield mod
+            continue
+        yield current
+        if descend:
+            child_pairs = children(current)
+            if type(child_pairs) is list and not child_pairs:
+                continue
+            ancestors.add(cid)
+            todo.append((current, None))
+            for _, child in reversed(child_pairs):
+                todo.append((child, True))
 
 
 def _walk_by_dfs(module, prefix, recurse):
@@ -227,6 +235,57 @@ class _ModuleChildren(MutableMapping):
 
 
 _EMPTY_HOOK_INFO = {}
+_GLOBAL_FORWARD_PRE_HOOKS = OrderedDict()
+_GLOBAL_FORWARD_HOOKS = OrderedDict()
+_GLOBAL_HOOK_META = {}
+_GLOBAL_HOOK_LISTENERS = []
+
+
+def _notify_global_hook_listeners():
+    active = True if (_GLOBAL_FORWARD_PRE_HOOKS or _GLOBAL_FORWARD_HOOKS) else False
+    for listener in tuple(_GLOBAL_HOOK_LISTENERS):
+        listener(active)
+
+
+def register_module_forward_pre_hook(hook, *, prepend=False, with_kwargs=False):
+    if not callable(hook):
+        raise TypeError("forward pre-hook must be callable")
+    key = next(Module._hook_serial)
+    _GLOBAL_FORWARD_PRE_HOOKS[key] = hook
+    if with_kwargs:
+        _GLOBAL_HOOK_META[key] = {"with_kwargs": True}
+    if prepend:
+        _GLOBAL_FORWARD_PRE_HOOKS.move_to_end(key, last=False)
+    _notify_global_hook_listeners()
+
+    def _remove():
+        _GLOBAL_FORWARD_PRE_HOOKS.pop(key, None)
+        _GLOBAL_HOOK_META.pop(key, None)
+        _notify_global_hook_listeners()
+
+    return _RemovableHandle(_remove, key)
+
+
+def register_module_forward_hook(hook, *, prepend=False, with_kwargs=False, always_call=False):
+    if not callable(hook):
+        raise TypeError("forward hook must be callable")
+    key = next(Module._hook_serial)
+    _GLOBAL_FORWARD_HOOKS[key] = hook
+    if with_kwargs or always_call:
+        _GLOBAL_HOOK_META[key] = {
+            "with_kwargs": True if with_kwargs else False,
+            "always_call": True if always_call else False,
+        }
+    if prepend:
+        _GLOBAL_FORWARD_HOOKS.move_to_end(key, last=False)
+    _notify_global_hook_listeners()
+
+    def _remove():
+        _GLOBAL_FORWARD_HOOKS.pop(key, None)
+        _GLOBAL_HOOK_META.pop(key, None)
+        _notify_global_hook_listeners()
+
+    return _RemovableHandle(_remove, key)
 
 
 class _ModuleVars(MutableMapping):
@@ -277,16 +336,20 @@ class _ModuleVars(MutableMapping):
                             setattr(value, flag, getattr(old, flag))
                         except Exception:
                             pass
-        object.__setattr__(owner, name, value)
+        if self._kind == "parameters":
+            owner._set_var_slot(name, value)
+        else:
+            object.__setattr__(owner, name, value)
 
     def __delitem__(self, name):
         self[name]
         owner = self._module()
         attrs = vars(owner)
-        attrs.pop(name, None)
         if self._kind == "parameters":
+            owner._del_var_slot(name)
             attrs.get("_parameter_names", set()).discard(name)
         else:
+            attrs.pop(name, None)
             attrs.get("_buffer_names", set()).discard(name)
             attrs.get("_non_persistent_buffer_names", set()).discard(name)
 
@@ -317,6 +380,13 @@ class Module:
         self._modules
         self._parameters
         self._buffers
+        # Explicit base initialization must reach a later cooperative mixin.
+        # The frontend first initializes us without arguments; its caller may
+        # then continue past torch.nn.Module with the mixin constructor args.
+        if args or kw:
+            mro = type(self).__mro__
+            if mro[mro.index(__class__) + 1] is not object:
+                super().__init__(*args, **kw)
 
     def __getstate__(self):
         state = vars(self).copy()
@@ -357,27 +427,49 @@ class Module:
         # submodule -- 56 of the 57 module calls in an 8-layer transformer
         # forward -- and it has to stay one attribute read and a jump.
         if _CALL_STATE.depth:
-            return self._dispatch_call(*args, **kw)
+            res = self._dispatch_call(*args, **kw)
+            flush = _FLUSH_AT_MODULE_BOUNDARY
+            flags = _FLAGS
+            if (
+                flush is not None
+                and flags is not None
+                and flags.async_execution
+                and flags.use_cuda
+            ):
+                flush()
+            return res
         flags = _FLAGS
         if flags is None:
             # Bound on first use, not imported at the top: this module is
             # imported while jittor itself is still being built up.
             import jittor
             flags = globals()["_FLAGS"] = jittor.flags
-            globals()["_auto_replay_for"] = \
-                __import__("jittor._runtime.graph_replay", fromlist=["x"]).auto_replay_for
+            gr_mod = __import__("jittor._runtime.graph_replay", fromlist=["x"])
+            globals()["_auto_replay_for"] = gr_mod.auto_replay_for
+            globals()["_try_fast_auto_replay"] = gr_mod.try_fast_auto_replay
+            globals()["_NO_AUTO_FAST"] = gr_mod._NO_AUTO_FAST
         # The depth is kept with the policy off too: submodules at depth 1
         # are what the native module call takes without the Python dispatch
         # (see `shortcut` in py_module_call.cc), and with the depth left at 0
         # every one of BERT-base's 218 module calls went through it: its
         # inference graph took 4.1 ms of host time to build, 3.6 with the
         # depth kept.
-        replay = _auto_replay_for(self, args, kw) if flags.auto_graph_replay else None
+        if flags.auto_graph_replay:
+            fast_res = _try_fast_auto_replay(self, args, kw)
+            if fast_res is not _NO_AUTO_FAST:
+                return fast_res
+            replay = _auto_replay_for(self, args, kw)
+        else:
+            replay = None
         _CALL_STATE.depth = 1
         try:
             if replay is not None:
                 return replay(*args, **kw)
-            return self._dispatch_call(*args, **kw)
+            res = self._dispatch_call(*args, **kw)
+            flush = _FLUSH_AT_MODULE_BOUNDARY
+            if flush is not None and flags.async_execution and flags.use_cuda:
+                flush()
+            return res
         finally:
             _CALL_STATE.depth = 0
 
@@ -440,8 +532,30 @@ class Module:
         keeps them in ``self.params`` and overrides this; every traversal used to
         carry its own ``if isinstance(v, ParameterList): dc = v.params``.
         '''
-        return [(k, v) for k, v in self.__dict__.items()
-                if isinstance(v, Var) and not (type(k) is str and k[:1] == "_")]
+        d = self.__dict__
+        pairs = _attr_pairs(d, Var)
+        if pairs is None:
+            pairs = [(k, v) for k, v in d.items() if isinstance(v, Var)]
+        if not pairs:
+            return pairs
+        buffer_names = d.get("_buffer_names", ())
+        parameter_names = d.get("_parameter_names", ())
+        return [(k, v) for k, v in pairs
+                if (not (type(k) is str and k[:1] == "_")
+                     or k in buffer_names
+                     or k in parameter_names)]
+
+    def _get_var_slot(self, name):
+        attrs = self.__dict__
+        if name in attrs:
+            return attrs[name]
+        raise KeyError(name)
+
+    def _set_var_slot(self, name, value):
+        object.__setattr__(self, name, value)
+
+    def _del_var_slot(self, name):
+        self.__dict__.pop(name, None)
 
     def _var_roles(self):
         ''' Classify every Var this module owns: ``[(key, var, role)]``.
@@ -456,6 +570,12 @@ class Module:
         modules that set them directly.
         '''
         d = self.__dict__
+        param_override = d.get("_torch_parameter_mapping_override")
+        # Most nodes in large trees own no direct Vars. In the default
+        # mapping, avoid preparing buffer aliases and role sets for them.
+        pairs = self._var_attrs() if param_override is None else None
+        if type(pairs) is list and not pairs:
+            return pairs
         buffer_names = d.get("_buffer_names", ())
         non_persistent = d.get("_non_persistent_buffer_names", ())
         non_parameters = d.get("_non_parameter_names", ())
@@ -465,7 +585,11 @@ class Module:
         registered = ({id(d[n]) for n in buffer_names if isinstance(d.get(n), Var)}
                       if buffer_names else ())
         out = []
-        for key, var in self._var_attrs():
+        if param_override is not None:
+            for key, var in param_override.items():
+                if isinstance(var, Var):
+                    out.append((key, var, _ROLE_PARAMETER))
+        for key, var in (self._var_attrs() if pairs is None else pairs):
             attrs = var.__dict__
             if key in buffer_names:
                 role = (_ROLE_NON_PERSISTENT_BUFFER if key in non_persistent
@@ -481,6 +605,8 @@ class Module:
                     role = _ROLE_BUFFER
             elif attrs.get("persistent") is False:
                 role = _ROLE_NON_PERSISTENT_BUFFER
+            elif param_override is not None:
+                continue
             else:
                 role = _ROLE_PARAMETER
             out.append((key, var, role))
@@ -520,6 +646,47 @@ class Module:
                 leaf = key if type(key) is str else str(key)
                 yield (prefix + "." + leaf if prefix else leaf, var)
 
+    def _iter_param_vars(self, recurse=True):
+        ''' Fast generator yielding deduplicated parameter Vars without building name strings. '''
+        seen = set()
+        default_roles = Module._var_roles
+        default_attrs = Module._var_attrs
+        param_role = _ROLE_PARAMETER
+        for module in _walk_modules(self, recurse):
+            mtype = type(module)
+            if mtype._var_roles is default_roles and mtype._var_attrs is default_attrs:
+                d = module.__dict__
+                if (not d.get("_buffer_names") and not d.get("_non_parameter_names")
+                        and d.get("_torch_parameter_mapping_override") is None):
+                    parameter_names = d.get("_parameter_names", ())
+                    for k, v in d.items():
+                        if isinstance(v, Var):
+                            if type(k) is str and k[:1] == "_" and k not in parameter_names:
+                                continue
+                            vd = v.__dict__
+                            if vd.get("is_buffer") is True or vd.get("persistent") is False:
+                                continue
+                            vid = id(v)
+                            if vid not in seen:
+                                seen.add(vid)
+                                yield v
+                    continue
+            for _, var, role in module._var_roles():
+                if role != param_role:
+                    continue
+                vid = id(var)
+                if vid not in seen:
+                    seen.add(vid)
+                    yield var
+
+    def _collect_param_vars_fast(self, recurse=True, leaf_reg=None, dict_attrs=None):
+        """Fast C++ parameter collection; returns list, (list, unregistered), or None."""
+        fn = _TRY_COLLECT_MODULE_PARAMS
+        if fn is None:
+            return None
+        return fn(self, True if recurse else False, Module, Module.dfs, _SEQ_DFS,
+                  Module._var_roles, Module._var_attrs, leaf_reg, dict_attrs)
+
     def parameters(self, recurse=True) -> List:
         ''' Returns a list of module parameters.
 
@@ -538,7 +705,20 @@ class Module:
             2.weight
             2.bias
         '''
+        fast = self._collect_param_vars_fast(recurse, None)
+        if fast is not None:
+            return fast
         return [v for _, v in self._named_vars("parameters", recurse)]
+
+    def _save_to_state_dict(self, destination, prefix, keep_vars):
+        """Write this module's own state, including every name of a tied Var."""
+        for key, value, role in self._var_roles():
+            if role not in _VIEW_ROLES["state"]:
+                continue
+            if (keep_vars is False and isinstance(value, Var)
+                    and not getattr(type(value), "_torch_uninitialized", False)):
+                value = value.detach()
+            destination[prefix + str(key)] = value
 
     def state_dict(self, to=None, recurse=True, destination=None, prefix="",
                    keep_vars=None):
@@ -578,14 +758,13 @@ class Module:
             torch_model.load_state_dict(jittor_model.state_dict(to="torch"))
 
         '''
-        # A tied weight is written under EVERY name it is registered as, like
-        # torch. De-duplicating by id kept only whichever name ``__dict__`` order
-        # happened to reach first, so the checkpoint silently lost the other key.
-        ps = dict(self._named_vars("state", recurse, remove_duplicate=False))
-        if keep_vars is False:
-            for k, v in ps.items():
-                if isinstance(v, Var) and not getattr(type(v), "_torch_uninitialized", False):
-                    ps[k] = v.detach()
+        from collections import OrderedDict as _OrderedDict
+        # Subclasses can replace local entries or add auxiliary state such as
+        # quantization scales. Traversal stays here, even without a super call.
+        ps = destination if destination is not None and to is None else _OrderedDict()
+        for name, module in _walk(self, recurse):
+            local_prefix = prefix + name + "." if name else prefix
+            module._save_to_state_dict(ps, local_prefix, keep_vars)
         if to == "numpy":
             for k,v in ps.items():
                 if isinstance(v, Var):
@@ -604,11 +783,17 @@ class Module:
                     # v.numpy() returns is already a fresh copy, so sharing its
                     # storage costs nothing.
                     ps[k] = torch.from_numpy(v.numpy())
-        if prefix:
-            ps = {prefix + k: v for k, v in ps.items()}
-        if destination is not None:
+        if destination is not None and ps is not destination:
             destination.update(ps)
             ps = destination
+        if isinstance(ps, _OrderedDict):
+            meta = getattr(ps, "_metadata", None)
+            if not isinstance(meta, _OrderedDict):
+                meta = _OrderedDict()
+                ps._metadata = meta
+            for mod_name, mod in _walk(self, recurse):
+                meta_key = (prefix + mod_name) if mod_name else prefix[:-1]
+                meta[meta_key] = {"version": getattr(mod, "_version", 1)}
         from .state_dict_hooks import apply_post
         return apply_post(self, ps, prefix, recurse)
 
@@ -631,6 +816,11 @@ class Module:
     def register_load_state_dict_pre_hook(self, hook):
         """Register a hook that edits copied checkpoint state before loading."""
         return self._register_load_state_dict_pre_hook(hook, with_module=True)
+
+    def register_load_state_dict_post_hook(self, hook):
+        """Register a hook called after load_state_dict with (module, incompatible_keys)."""
+        from .state_dict_hooks import register
+        return register(self, "_load_state_dict_post_hooks", hook)
 
     @staticmethod
     def _state_dict_hook_scope(enabled):
@@ -693,22 +883,82 @@ class Module:
         '''Move every parameter and buffer to an NPU device, in place.'''
         return self._move_to_accelerator("npu", device)
 
-    def _move_to_accelerator(self, method, device):
-        import jittor as jt
-        if method == "npu" and not getattr(jt.compiler, "has_acl", False):
-            raise RuntimeError("NPU backend is unavailable")
+    def cpu(self):
+        '''Move every parameter and buffer to CPU memory, in place.'''
+        return self._apply_owned_vars(lambda value: value.cpu())
+
+    def to(self, *args, **kwargs):
+        '''Move and/or cast every parameter and buffer in place.'''
+        from jittor.ops.tensor_protocol import _accelerator_index, _device_spec, _parse_to
+        device, dtype, copy = _parse_to(args, kwargs)
+        if dtype is not None and dtype not in (
+            "float16", "bfloat16", "float32", "float64", "complex64", "complex128"
+        ):
+            raise TypeError(
+                "Module.to() only accepts floating point or complex dtypes, got %r"
+                % (dtype,))
+        if device is None and dtype is None and not copy:
+            return self
+        if device is not None:
+            kind, _ = _device_spec(device)
+            if kind in ("cuda", "npu"):
+                self._validate_accelerator_target(kind, device)
+
+        def _convert(value):
+            target_dtype = dtype
+            if target_dtype is not None and not (value.is_floating_point() or value.is_complex()):
+                target_dtype = None
+            if device is None and target_dtype is None and not copy:
+                return value
+            if target_dtype in ("float16", "bfloat16") and value.is_complex():
+                casted = value.cast("float32").cast(target_dtype)
+                return casted if device is None else casted.to(device=device)
+            return value.to(device=device, dtype=target_dtype, copy=copy)
+
+        return self._apply_owned_vars(_convert)
+
+    def _apply_owned_vars(self, fn):
         values = self._named_vars("owned")
         seen = set()
         for _, value in values:
             if id(value) in seen:
                 continue
             seen.add(id(value))
-            moved = getattr(value, method)(device)
+            was_stopped = value.is_stop_grad()
+            moved = fn(value)
             if moved is not value:
-                # Module moves are in place: optimizers and state dictionaries
-                # keep referring to the same Var object while its value moves.
-                value.assign(moved)
+                if was_stopped and not moved.is_stop_grad():
+                    moved = moved.stop_grad()
+                elif (not was_stopped) and moved.is_stop_grad():
+                    moved = moved.start_grad()
+                # Module moves and casts rebind each owned Var in place without
+                # writing through a registered view into its former base.
+                value._rebind_detached(moved)
         return self
+
+    @staticmethod
+    def _validate_accelerator_target(method, device):
+        import jittor as jt
+        from jittor.ops.tensor_protocol import _accelerator_index
+        idx = _accelerator_index(None, device, expected_kind=method) if device is not None else None
+        if method == "npu":
+            if not getattr(jt.compiler, "has_acl", False):
+                raise RuntimeError("NPU backend is unavailable")
+        elif method == "cuda":
+            if getattr(jt.compiler, "has_acl", False) or not getattr(jt, "has_cuda", False):
+                raise RuntimeError("CUDA backend is unavailable")
+        count_fn = getattr(jt.core, "get_device_count", None)
+        count = ori_int(count_fn()) if count_fn is not None else 0
+        if count <= 0:
+            raise RuntimeError("%s backend is unavailable" % method.upper())
+        if idx is not None and not (0 <= idx < count):
+            raise RuntimeError(
+                "Invalid %s device index %d; visible device count is %d"
+                % (method.upper(), idx, count))
+
+    def _move_to_accelerator(self, method, device):
+        self._validate_accelerator_target(method, device)
+        return self._apply_owned_vars(lambda value: getattr(value, method)(device))
 
     def modules(self) -> List:
         ''' Returns a list of sub-modules in the module recursively.
@@ -861,6 +1111,8 @@ class Module:
         # `__call__` asks this for every module of every forward, and almost no
         # module has ever had a hook. The flag answers that case with one attribute
         # read that falls through to the class.
+        if _GLOBAL_FORWARD_PRE_HOOKS or _GLOBAL_FORWARD_HOOKS:
+            return True
         if not self._hook_table_created:
             return False
         # NB: no bool() -- ``from jittor import *`` at the top of this module
@@ -927,112 +1179,167 @@ class Module:
             hooks.pop(key, None)
             meta.pop(key, None)
 
-        return _RemovableHandle(_remove)
+        return _RemovableHandle(_remove, key)
 
     def _unpack_hook(self, key, entry, meta):
         if isinstance(entry, tuple) and len(entry) == 2 and isinstance(entry[1], dict):
             return entry[0], entry[1]
         return entry, meta.get(key, _EMPTY_HOOK_INFO)
 
-    def _run_forward_hooks(self, hooks, args, kw, ret):
+    def _run_always_call_forward_hooks(self, hooks, args, kw, exc, ret=None):
         for func, info in hooks:
-            if info.get("with_kwargs"):
-                res = func(self, args, kw, ret)
-            else:
-                res = func(self, args, ret)
-            if res is not None:
-                ret = res
-        return ret
+            try:
+                if info.get("with_kwargs"):
+                    res = func(self, args, kw, ret)
+                else:
+                    res = func(self, args, ret)
+                if res is not None:
+                    ret = res
+            except Exception as hook_exc:
+                message = (
+                    f"always_call forward hook {func!r} failed during exception "
+                    f"handling: {type(hook_exc).__name__}: {hook_exc}"
+                )
+                warnings.warn(message, RuntimeWarning, stacklevel=2)
+                add_note = getattr(exc, "add_note", None)
+                if callable(add_note):
+                    add_note(message)
+
+    def _current_forward_hooks(self):
+        meta = self.__dict__.get("_hook_meta") or _EMPTY_HOOK_INFO
+        hooks = []
+        if _GLOBAL_FORWARD_HOOKS:
+            for k, e in list(_GLOBAL_FORWARD_HOOKS.items()):
+                func, info = self._unpack_hook(k, e, _GLOBAL_HOOK_META)
+                hooks.append((("global", k), func, info))
+        fhooks_table = self._hooks("_forward_hooks")
+        if fhooks_table:
+            for k, e in list(fhooks_table.items()):
+                func, info = self._unpack_hook(k, e, meta)
+                hooks.append((("local", k), func, info))
+        return hooks
 
     def __hooked_call__(self, *args, **kw):
         from jittor.compiler import LOG
-        meta = self.__dict__.get("_hook_meta") or _EMPTY_HOOK_INFO
-        pre = self._hooks("_forward_pre_hooks")
-        for key, entry in list(pre.items()) if pre else ():
-            func, info = self._unpack_hook(key, entry, meta)
-            # torch's forward_pre_hook convention:
-            #   default:          hook(module, args) -> None | new_args
-            #   with_kwargs=True: hook(module, args, kwargs) -> None | (new_args, new_kwargs)
-            # Torch's default pre-hook gets only (module, args), even when
-            # the forward has kwargs. The native register_pre_forward_hook
-            # keeps its older convention of receiving present kwargs.
-            if info.get("with_kwargs") or (info.get("native_kwargs") and len(kw)):
-                args_kw_result = func(self, args, kw)
-            else:
-                args_kw_result = func(self, args)
-            if args_kw_result is None:
-                continue
-            if info.get("with_kwargs"):
-                # with_kwargs: torch requires a (new_args, new_kwargs) pair.
-                if isinstance(args_kw_result, tuple) and len(args_kw_result) == 2:
-                    args, kw = args_kw_result
-                else:
-                    raise RuntimeError(
-                        "forward pre-hook with kwargs must return None or a tuple "
-                        f"of (new_args, new_kwargs), but got {args_kw_result}."
-                    )
-            else:
-                # no kwargs: torch replaces args with the return value, wrapping a
-                # single non-tuple return in a 1-tuple.
-                if not isinstance(args_kw_result, tuple):
-                    args_kw_result = (args_kw_result,)
-                args = args_kw_result
-        bihooks = self._hooks("_input_backward_hooks")
-        if bihooks:
-            if len(kw):
-                LOG.w("backward hook not support kw")
-            for key, entry in list(bihooks.items()):
-                func, _info = self._unpack_hook(key, entry, meta)
-                args = grad_hooker(args, func)
+        called_always_call_hooks = set()
         full = None
-        full_hooks = self._hooks("_full_backward_hooks")
-        if full_hooks:
-            from .flags import flags
-            if not flags.no_grad:
-                full = _ModuleBackwardHooks(
-                    self,
-                    tuple(self._unpack_hook(k, e, meta)[0] for k, e in full_hooks.items()),
-                )
-                args = full.wrap_inputs(args)
-        # NB: do NOT wrap the forward in no_grad when `_requires_grad` is False.
-        # torch's requires_grad_(False) freezes parameters, it does not stop the
-        # forward from building the autograd graph; gating here severs grad for
-        # re-enabled sub-params (LoRA adapters) and upstream trainables. Freezing is
-        # enforced at the parameter level (see Module.requires_grad_).
-        fhooks_table = self._hooks("_forward_hooks")
-        fhooks = (
-            [self._unpack_hook(k, e, meta) for k, e in fhooks_table.items()]
-            if fhooks_table else []
-        )
+        ret = None
         try:
-            ret = self._dispatch_call(*args, **kw)
-        except BaseException:
-            # torch's always_call=True: the hook runs even when the forward
-            # raised. It gets None for the output there -- there is none.
-            # accelerate's offload hooks use this to move weights back off the
-            # GPU, so skipping it leaks device memory on every failed step.
-            always = [(f, i) for f, i in fhooks if i.get("always_call")]
-            if always:
-                self._run_forward_hooks(always, args, kw, None)
-            raise
-        bohooks = self._hooks("_output_backward_hooks")
-        if bohooks:
-            if len(kw):
-                LOG.w("backward hook not support kw")
-            for key, entry in list(bohooks.items()):
-                func, _info = self._unpack_hook(key, entry, meta)
-                if isinstance(ret, Var):
-                    ret = grad_hooker((ret,), func)[0]
+            if _GLOBAL_FORWARD_PRE_HOOKS:
+                for key, entry in list(_GLOBAL_FORWARD_PRE_HOOKS.items()):
+                    func, info = self._unpack_hook(key, entry, _GLOBAL_HOOK_META)
+                    if info.get("with_kwargs") or (info.get("native_kwargs") and len(kw)):
+                        args_kw_result = func(self, args, kw)
+                    else:
+                        args_kw_result = func(self, args)
+                    if args_kw_result is None:
+                        continue
+                    if info.get("with_kwargs"):
+                        if isinstance(args_kw_result, tuple) and len(args_kw_result) == 2:
+                            args, kw = args_kw_result
+                        else:
+                            raise RuntimeError(
+                                "forward pre-hook with kwargs must return None or a tuple "
+                                f"of (new_args, new_kwargs), but got {args_kw_result}."
+                            )
+                    else:
+                        if not isinstance(args_kw_result, tuple):
+                            args_kw_result = (args_kw_result,)
+                        args = args_kw_result
+            meta = self.__dict__.get("_hook_meta") or _EMPTY_HOOK_INFO
+            pre = self._hooks("_forward_pre_hooks")
+            for key, entry in list(pre.items()) if pre else ():
+                func, info = self._unpack_hook(key, entry, meta)
+                # torch's forward_pre_hook convention:
+                #   default:          hook(module, args) -> None | new_args
+                #   with_kwargs=True: hook(module, args, kwargs) -> None | (new_args, new_kwargs)
+                # Torch's default pre-hook gets only (module, args), even when
+                # the forward has kwargs. The native register_pre_forward_hook
+                # keeps its older convention of receiving present kwargs.
+                if info.get("with_kwargs") or (info.get("native_kwargs") and len(kw)):
+                    args_kw_result = func(self, args, kw)
                 else:
-                    ret = grad_hooker(ret, func)
-        # Match torch's forward-hook calling convention:
-        #   default:            hook(module, args, output)
-        #   with_kwargs=True:   hook(module, args, kwargs, output)
-        # (torch passes kwargs *before* output). Older jittor code called
-        # the hook with 4 positional args whenever kwargs were present,
-        # which breaks every plain 3-arg torch hook -- e.g. transformers'
-        # output_hidden_states / output_attentions paths.
-        ret = self._run_forward_hooks(fhooks, args, kw, ret)
+                    args_kw_result = func(self, args)
+                if args_kw_result is None:
+                    continue
+                if info.get("with_kwargs"):
+                    # with_kwargs: torch requires a (new_args, new_kwargs) pair.
+                    if isinstance(args_kw_result, tuple) and len(args_kw_result) == 2:
+                        args, kw = args_kw_result
+                    else:
+                        raise RuntimeError(
+                            "forward pre-hook with kwargs must return None or a tuple "
+                            f"of (new_args, new_kwargs), but got {args_kw_result}."
+                        )
+                else:
+                    # no kwargs: torch replaces args with the return value, wrapping a
+                    # single non-tuple return in a 1-tuple.
+                    if not isinstance(args_kw_result, tuple):
+                        args_kw_result = (args_kw_result,)
+                    args = args_kw_result
+            meta = self.__dict__.get("_hook_meta") or _EMPTY_HOOK_INFO
+            bihooks = self._hooks("_input_backward_hooks")
+            if bihooks:
+                if len(kw):
+                    LOG.w("backward hook not support kw")
+                for key, entry in list(bihooks.items()):
+                    func, _info = self._unpack_hook(key, entry, meta)
+                    args = grad_hooker(args, func)
+            full_hooks = self._hooks("_full_backward_hooks")
+            if full_hooks:
+                from .flags import flags
+                if not flags.no_grad:
+                    full = _ModuleBackwardHooks(
+                        self,
+                        tuple(self._unpack_hook(k, e, meta)[0] for k, e in full_hooks.items()),
+                    )
+                    args = full.wrap_inputs(args)
+            # NB: do NOT wrap the forward in no_grad when `_requires_grad` is False.
+            # torch's requires_grad_(False) freezes parameters, it does not stop the
+            # forward from building the autograd graph; gating here severs grad for
+            # re-enabled sub-params (LoRA adapters) and upstream trainables. Freezing is
+            # enforced at the parameter level (see Module.requires_grad_).
+            ret = self._dispatch_call(*args, **kw)
+            meta = self.__dict__.get("_hook_meta") or _EMPTY_HOOK_INFO
+            bohooks = self._hooks("_output_backward_hooks")
+            if bohooks:
+                if len(kw):
+                    LOG.w("backward hook not support kw")
+                for key, entry in list(bohooks.items()):
+                    func, _info = self._unpack_hook(key, entry, meta)
+                    if isinstance(ret, Var):
+                        ret = grad_hooker((ret,), func)[0]
+                    else:
+                        ret = grad_hooker(ret, func)
+            # Match torch's forward-hook calling convention:
+            #   default:            hook(module, args, output)
+            #   with_kwargs=True:   hook(module, args, kwargs, output)
+            # (torch passes kwargs *before* output). Older jittor code called
+            # the hook with 4 positional args whenever kwargs were present,
+            # which breaks every plain 3-arg torch hook -- e.g. transformers'
+            # output_hidden_states / output_attentions paths.
+            for hook_id, func, info in self._current_forward_hooks():
+                if info.get("always_call"):
+                    called_always_call_hooks.add(hook_id)
+                if info.get("with_kwargs"):
+                    res = func(self, args, kw, ret)
+                else:
+                    res = func(self, args, ret)
+                if res is not None:
+                    ret = res
+        except BaseException as exc:
+            # torch's always_call=True: the hook runs even when a pre-hook,
+            # forward, or another forward hook raised. It gets None for the
+            # output there -- there is none. Track executed hook IDs so an
+            # always_call hook never runs twice on the same invocation.
+            always = [
+                (func, info)
+                for hook_id, func, info in self._current_forward_hooks()
+                if info.get("always_call") and hook_id not in called_always_call_hooks
+            ]
+            if always:
+                self._run_always_call_forward_hooks(always, args, kw, exc, ret)
+            raise
         return full.wrap_outputs(ret) if full is not None else ret
 
     def register_forward_hook(self, func, *, prepend=False, with_kwargs=False, always_call=False):
@@ -1137,7 +1444,7 @@ Returns a handle that removes both halves.
         def _remove_both():
             bi.remove()
             bo.remove()
-        return _RemovableHandle(_remove_both)
+        return _RemovableHandle(_remove_both, bi.id)
 
     def remove_backward_hook(self):
         ''' Removes the backward input and output hooks.
@@ -1156,6 +1463,16 @@ Returns a handle that removes both halves.
 
     def children(self) -> List:
         ''' Returns an List of the children modules. '''
+        # Standard dfs computes each child's own children before invoking
+        # the callback, even though it immediately prunes that subtree.
+        children = _WALK_CHILDREN.get(type(self).dfs)
+        if children is not None and "dfs" not in self.__dict__:
+            pairs = children(self)
+            if not pairs:
+                return []
+            if all(type(child).dfs in _WALK_CHILDREN and "dfs" not in child.__dict__
+                   for _, child in pairs):
+                return _uniq(child for _, child in pairs)
         cd = []
         seen = set()
         def callback(parents, k, v, n):
@@ -1193,9 +1510,15 @@ Returns a handle that removes both halves.
         return ", ".join(ss)
 
     def apply(self, func):
-        ''' Applies a function to all sub-modules recursively. '''
-        for m in self.modules():
+        ''' Applies a function to all sub-modules recursively (children first) and returns self. '''
+        ms = []
+        def callback_leave(parents, k, v, n):
+            if isinstance(v, Module):
+                ms.append(v)
+        self.dfs([], None, lambda parents, k, v, n: None, callback_leave)
+        for m in _uniq(ms):
             func(m)
+        return self
 
     def load_parameters(self, params):
         ''' loads parameters to the Module.
@@ -1211,12 +1534,27 @@ Returns a handle that removes both halves.
             v = self
             key_ = key.split('.')
             end = 0
-            for k in key_:
+            for index, k in enumerate(key_):
+                if isinstance(v, jt.nn.ParameterList):
+                    # ParameterList and its ParameterDict alias store Vars in
+                    # slots. A dictionary key can contain dots or shadow a method.
+                    try:
+                        v = v._get_var_slot(".".join(key_[index:]))
+                    except KeyError:
+                        pass  # The path may instead descend into a child module.
+                    else:
+                        break
                 if isinstance(v, jt.nn.Sequential):
                     if (k in v.layers):
                         v = v[k]
                     elif k.isdigit() and (ori_int(k) in v.layers):
                         v = v[ori_int(k)]
+                    elif hasattr(v, k):
+                        v = getattr(v, k)
+                        if v is None:
+                            continue
+                        assert isinstance(v, (Module, Var)), \
+                            f"expect a jittor Module or Var, but got <{v.__class__.__name__}>, key: {key}"
                     else:
                         end=1
                         break
@@ -1439,6 +1777,13 @@ Returns a handle that removes both halves.
                     non_parameters.discard(key)
         object.__setattr__(self, key, value)
 
+    def __delattr__(self, key):
+        object.__delattr__(self, key)
+        # Deletion ends the buffer registration, even for a None placeholder.
+        attributes = self.__dict__
+        attributes.get("_buffer_names", set()).discard(key)
+        attributes.get("_non_persistent_buffer_names", set()).discard(key)
+
     def __getattr__(self, key):
         return object.__getattribute__(self, key)
 
@@ -1546,8 +1891,11 @@ Returns a handle that removes both halves.
 
 def _module_children(module):
     """The ``(key, submodule)`` pairs `Module.dfs` descends into."""
-    return [(key, value) for key, value in module.__dict__.items()
-            if isinstance(value, Module)]
+    attrs = module.__dict__
+    pairs = _attr_pairs(attrs, Module)
+    if pairs is not None:
+        return pairs
+    return [(key, value) for key, value in attrs.items() if isinstance(value, Module)]
 
 
 _WALK_CHILDREN[Module.dfs] = _module_children

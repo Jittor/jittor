@@ -6,6 +6,21 @@
 
 namespace jittor {
 
+// @pyjt(_make_plain_data_metadata)
+PyObject* make_plain_data_metadata(PyObject* types);
+// @pyjt(_plain_data_metadata)
+PyObject* plain_data_metadata(PyObject* value);
+// @pyjt(_cuda_record_var_stream)
+void cuda_record_var_stream(VarHolder* holder, uint64 stream_handle);
+// @pyjt(_cuda_fast_slice_write_vec16_count)
+uint64 cuda_fast_slice_write_vec16_count();
+// @pyjt(_cuda_fast_ops_test_scratch_wait_event_count)
+int cuda_fast_ops_test_scratch_wait_event_count_py();
+// @pyjt(_fast_cublas_eager_cached_handle_count)
+uint64 fast_cublas_eager_cached_handle_count();
+// @pyjt(_sfrl_cached_block_owner_tag)
+PyObject* sfrl_cached_block_owner_tag_py(int device, uint64 ptr);
+
 // Native fast paths for the torch frontend's per-tensor accessors: each
 // replaces a Python function on a path every operator of a model takes.
 
@@ -66,7 +81,8 @@ bool try_publish_fresh_gradients(PyObject* groups, PyObject* gradients,
 // may opt in for a cast when the update is its own temporary, which can be
 // assigned without copying an externally owned RHS. False keeps the store.
 // @pyjt(_try_defer_unaliased_inplace)
-bool try_defer_unaliased_inplace(PyObject* self, PyObject* value, bool fresh_result = false);
+bool try_defer_unaliased_inplace(PyObject* self, PyObject* value, bool fresh_result = false,
+                                 bool fresh_basic_result = false);
 
 // An already allocated, unaliased CUDA destination can be updated by a fresh
 // write_back op. Its reader dependencies preserve snapshots without draining
@@ -81,6 +97,21 @@ bool try_ordered_unaliased_inplace(PyObject* self, PyObject* value);
 // @pyjt(_compat_fast_bind)
 void compat_fast_bind(PyObject* tracing, PyObject* concat_fallback=nullptr,
                       PyObject* selector_state=nullptr, PyObject* getitem_selector_state=nullptr);
+
+// @pyjt(_rocm_join_bind)
+void rocm_join_bind(PyObject* state);
+// @pyjt(_scatter_add_bind)
+void scatter_add_bind(PyObject* bindings, PyObject* types, PyObject* setitem_owner);
+// @pyjt(_jt_scatter_add_update)
+PyObject* jt_scatter_add_update(PyObject* self, PyObject* dim, PyObject* index, PyObject* src);
+void gather_fast_bind(PyObject* bindings, PyObject* getitem_owner);
+PyObject* jt_gather(PyObject* self, PyObject* dim, PyObject* index, PyObject* frontend);
+// @pyjt(_gather_fast_bind)
+void gather_dispatch_bind(PyObject* bindings, PyObject* getitem_owner);
+// @pyjt(_jt_gather)
+PyObject* gather_dispatch(PyObject* self, PyObject* dim, PyObject* index, PyObject* frontend);
+// @pyjt(_clamp_tensor_bind)
+void clamp_tensor_bind(PyObject* bindings, PyObject* types);
 
 // `torch.cat(tensors, dim)` for the common case -- two to 64 non-empty Vars
 // of one dtype, same rank, on the current device -- calls the selected backend
@@ -181,6 +212,12 @@ PyObject* compat_eager_arithmetic(PyObject* tensor_type, PyObject* operators,
 // @pyjt(_fast_binary)
 PyObject* fast_binary(PyObject* self, PyObject* other, int code);
 
+// @pyjt(_cuda_half_scalar_product)
+PyObject* cuda_half_scalar_product(PyObject* self, PyObject* scalar);
+
+// @pyjt(_autocast_tensor_binary)
+PyObject* autocast_tensor_binary(PyObject* self, PyObject* other, int code);
+
 // `nn.gelu(x)` (exact) as its Python body builds it, operator for operator:
 // `0.5 * x * (1.0 + erf(x * 0.7071067811865476))`, x widened to float32 for a
 // half type and the result cast back, each product and sum taken as
@@ -197,6 +234,14 @@ PyObject* fast_silu(PyObject* x);
 // Match a specified pending CodeOp before forwarding its inputs to a fusion.
 // @pyjt(_pending_cuda_code_is)
 bool pending_cuda_code_is(VarHolder* value, const string& source, const string& header);
+
+// @pyjt(_pending_cuda_code_data_eq)
+bool pending_cuda_code_data_eq(VarHolder* value, const string& key, int64 expected);
+
+// Native HIP device properties query using named hipDeviceProp_t fields and
+// hipDeviceAttribute_t enums (returns None on non-ROCm builds).
+// @pyjt(_rocm_device_properties)
+PyObject* rocm_device_properties(int device);
 
 // Read the host-known numeric value of a pending 1-element ArrayOp (optionally
 // wrapped by clone/broadcast_to/cast) without syncing or recording a host read.
@@ -309,25 +354,6 @@ PyObject* cuda_eager_nll_loss(PyObject* x, PyObject* target, PyObject* weight,
     int64 ignore_idx, int red_mode);
 // @pyjt(_cuda_eager_bce_with_logits)
 PyObject* cuda_eager_bce_with_logits(PyObject* x, PyObject* target, int red_mode);
-// @pyjt(_cuda_eager_adaptive_avg_pool2d)
-PyObject* cuda_eager_adaptive_avg_pool2d(PyObject* x, int64 oh, int64 ow);
-// @pyjt(_cuda_eager_avg_pool2d)
-PyObject* cuda_eager_avg_pool2d(PyObject* x, int64 kh, int64 kw, int64 sh, int64 sw,
-    int64 ph, int64 pw, bool ceil_mode, bool count_include_pad);
-// @pyjt(_cuda_eager_avg_pool3d)
-PyObject* cuda_eager_avg_pool3d(PyObject* x, int64 kd, int64 kh, int64 kw,
-    int64 sd, int64 sh, int64 sw, int64 pd, int64 ph, int64 pw,
-    bool ceil_mode, bool count_include_pad);
-// @pyjt(_cuda_eager_grid_sample_2d)
-PyObject* cuda_eager_grid_sample_2d(PyObject* x, PyObject* grid, int mode_id, int pad_id, bool align_corners);
-// @pyjt(_cuda_eager_resize_bilinear)
-PyObject* cuda_eager_resize_bilinear(PyObject* x, int64 oh, int64 ow, bool align_corners, bool tf_mode);
-// @pyjt(_cuda_eager_affine_grid_4d)
-PyObject* cuda_eager_affine_grid_4d(PyObject* theta, int64 n, int64 h, int64 w, bool align_corners);
-// @pyjt(_cuda_eager_triu_tril)
-PyObject* cuda_eager_triu_tril(PyObject* x, int64 diagonal, bool is_lower);
-// @pyjt(_cuda_eager_trace)
-PyObject* cuda_eager_trace(PyObject* x);
 // @pyjt(_cuda_eager_layer_norm)
 PyObject* cuda_eager_layer_norm(PyObject* x, PyObject* weight, PyObject* bias, double eps);
 // @pyjt(_cuda_eager_silu)
@@ -336,17 +362,12 @@ PyObject* cuda_eager_silu(PyObject* x);
 PyObject* cuda_eager_cumminmax(PyObject* x, int dim, bool is_min);
 // @pyjt(_cuda_eager_histc)
 PyObject* cuda_eager_histc(PyObject* x, int64 bins, double min_val, double max_val);
-// @pyjt(_cuda_eager_cross)
-PyObject* cuda_eager_cross(PyObject* a, PyObject* b, int dim);
 // @pyjt(_cuda_eager_dot)
 PyObject* cuda_eager_dot(PyObject* a, PyObject* b);
 // @pyjt(_cuda_eager_where)
 PyObject* cuda_eager_where(PyObject* cond, PyObject* a, PyObject* b);
 // @pyjt(_cuda_eager_stack)
 PyObject* cuda_eager_stack(PyObject* tensors, int dim);
-// @pyjt(_cuda_eager_avg_pool1d)
-PyObject* cuda_eager_avg_pool1d(PyObject* x, int64 k, int64 s, int64 p,
-    bool ceil_mode, bool count_include_pad);
 // @pyjt(_cuda_eager_rms_norm)
 PyObject* cuda_eager_rms_norm(PyObject* x, PyObject* weight, double eps, bool round_before_weight);
 // @pyjt(_cuda_eager_arange_i64)
@@ -355,12 +376,40 @@ PyObject* cuda_eager_arange_i64(int64 start, int64 length, int64 step,
 // @pyjt(_cuda_fast_empty)
 PyObject* cuda_fast_empty(PyObject* shape_obj, const char* dtype_name,
     PyObject* tensor_type, int dev_id);
+// @pyjt(_cuda_fast_zeros)
+PyObject* cuda_fast_zeros(PyObject* shape_obj, const char* dtype_name,
+    PyObject* tensor_type, int dev_id);
 // @pyjt(_make_fast_empty)
 PyObject* make_fast_empty(PyObject* fallback, PyObject* tensor_type,
     PyObject* factories_dict, PyObject* orig_fresh_empty,
-    PyObject* dtype_cache, PyObject* default_impl, PyObject* ctx_state);
+    PyObject* dtype_cache, PyObject* default_impl, PyObject* ctx_state,
+    PyObject* get_default_dtype = nullptr);
+// @pyjt(_make_fast_zeros)
+PyObject* make_fast_zeros(PyObject* fallback, PyObject* tensor_type,
+    PyObject* dtype_cache, PyObject* default_impl, PyObject* ctx_state,
+    PyObject* get_default_dtype = nullptr);
 // @pyjt(_cuda_fast_copy)
-bool cuda_fast_copy(PyObject* dst_obj, PyObject* src_obj);
+bool cuda_fast_copy(PyObject* dst_obj, PyObject* src_obj, bool non_blocking = false);
+// @pyjt(_total_node_id)
+int64 total_node_id();
+// @pyjt(_empty_pinned_host)
+PyObject* empty_pinned_host(NanoVector shape, NanoString dtype, PyObject* tensor_type);
+// @pyjt(_pin_host_tensor)
+PyObject* pin_host_tensor(PyObject* src_obj, PyObject* tensor_type);
+// @pyjt(_is_pinned_host_var)
+bool is_pinned_host_var(PyObject* var_obj);
+// @pyjt(_cuda_fast_inplace_add)
+bool cuda_fast_inplace_add(PyObject* dst_obj, PyObject* src_obj, double alpha = 1.0);
+// @pyjt(_cuda_fast_inplace_mul_scalar)
+bool cuda_fast_inplace_mul_scalar(PyObject* dst_obj, PyObject* scale_obj);
+// @pyjt(_cuda_fast_inplace_div_scalar)
+bool cuda_fast_inplace_div_scalar(PyObject* dst_obj, PyObject* divisor_obj);
+// @pyjt(_cuda_fast_narrow)
+PyObject* cuda_fast_narrow(PyObject* self_obj, int64 dim, int64 start, int64 length);
+// @pyjt(_nvtx_range_push_fast)
+int64 nvtx_range_push_fast(PyObject* msg_obj);
+// @pyjt(_nvtx_range_pop_fast)
+int64 nvtx_range_pop_fast();
 // @pyjt(_fast_sdpa_decode)
 PyObject* fast_sdpa_decode(PyObject* q, PyObject* k, PyObject* v, PyObject* attn_mask,
     double dropout_p, bool is_causal, PyObject* scale_obj, bool enable_gqa,
@@ -395,8 +444,157 @@ PyObject* cuda_eager_gather_pairs_2d(PyObject* x_obj, PyObject* idx0_obj, PyObje
 // @pyjt(_cuda_eager_index_add_inplace)
 PyObject* cuda_eager_index_add_inplace(PyObject* x_obj, int dim, PyObject* idx_obj,
     PyObject* src_obj, double alpha);
+// Direct eager precompiled CUDA gather & in-place scatter/scatter_add fast paths.
+// @pyjt(_cuda_eager_gather)
+PyObject* cuda_eager_gather(PyObject* x_obj, int dim, PyObject* idx_obj);
+// @pyjt(_cuda_eager_scatter_inplace)
+PyObject* cuda_eager_scatter_inplace(PyObject* x_obj, int dim, PyObject* idx_obj,
+    PyObject* src_obj, bool is_add);
+// Backend-owned HIP launch table; the core never links HIP device code.
+// @pyjt(_bind_rocm_eager_launchers)
+void bind_rocm_eager_launchers(PyObject* capsule);
+// @pyjt(_rocm_eager_gelu)
+PyObject* rocm_eager_gelu(PyObject* input, bool tanh);
+// @pyjt(_rocm_eager_softmax)
+PyObject* rocm_eager_softmax(PyObject* input, int64 dim, bool zero_neg_inf);
+// @pyjt(_rocm_eager_layer_norm)
+PyObject* rocm_eager_layer_norm(PyObject* input, NanoVector normalized, PyObject* weight,
+                                PyObject* bias, double eps);
+// @pyjt(_rocm_eager_gather)
+PyObject* rocm_eager_gather(PyObject* x, int64 dim, PyObject* index);
+// @pyjt(_rocm_eager_scatter_inplace)
+PyObject* rocm_eager_scatter_inplace(PyObject* x, int64 dim, PyObject* index, PyObject* src, bool add);
+
+// Direct eager ACL operator fast paths (no_grad / stop-grad contiguous vars).
+// @pyjt(_acl_eager_matmul)
+PyObject* acl_eager_matmul_py(PyObject* a_obj, PyObject* b_obj,
+    bool trans_a, bool trans_b, bool allow_hf32);
+// Internal C++ entry point called from py_matmul.cc fast_matmul_dispatch on ACL.
+PyObject* acl_eager_matmul_fast(PyObject* a_obj, PyObject* b_obj,
+    bool is_bmm, PyObject* tensor_type);
+// Direct eager precompiled CUDA multi-tensor in-place AdamW step.
+// Returns true if the entire active batch was executed in-place on CUDA.
+// @pyjt(_try_cuda_eager_fused_adamw)
+bool try_cuda_eager_fused_adamw(PyObject* active_entries, double lr, double beta1,
+    double beta2, double weight_decay, double eps);
+// Direct eager in-place ACL multi-tensor AdamW step via aclnnApplyAdamWV2.
+// @pyjt(_try_acl_eager_fused_adamw)
+bool try_acl_eager_fused_adamw(PyObject* active_entries, double lr, double beta1,
+    double beta2, double weight_decay, double eps);
+// Read-only count of retained ACL AdamW graph-capture descriptor allocations.
+// @pyjt(_acl_adamw_graph_desc_count)
+int64 acl_adamw_graph_desc_count_py();
+// Direct eager precompiled CUDA multi-tensor clip_grad_norm_.
+// Returns (total_norm_scalar, out_dtype_kind) on success, or None to fall back.
+// @pyjt(_try_cuda_eager_clip_grad_norm)
+PyObject* try_cuda_eager_clip_grad_norm(PyObject* grads_obj, double max_norm,
+    double eps, PyObject* result_type, double order=2.0);
+// Direct eager ACL multi-tensor L2 clip_grad_norm_ via aclnnForeachNorm + aclnnForeachMulScalar.
+// Returns (total_norm_scalar, out_dtype_kind) on success, or None to fall back.
+// @pyjt(_try_acl_eager_clip_grad_norm)
+PyObject* try_acl_eager_clip_grad_norm(PyObject* grads_obj, double max_norm,
+    double eps, PyObject* result_type);
+// Inspect a lazy 2-D logits Var for an unmaterialized Linear -> [Cast] -> Reshape
+// producer chain so ACL large-vocab cross-entropy can fuse & chunk without
+// ever allocating the full [N, V] logits/logProb/dlogits tensors.
+// @pyjt(_try_extract_acl_linear_ce_inputs)
+PyObject* try_extract_acl_linear_ce_inputs(PyObject* logits_obj);
+// Direct eager CUDA contiguous tensor clone via stream-ordered D2D memcpy.
+// @pyjt(_cuda_eager_clone)
+PyObject* cuda_eager_clone(PyObject* x_obj, PyObject* result_type);
+// @pyjt(_module_attr_pairs)
+PyObject* module_attr_pairs(PyObject* attrs, PyObject* cls);
+
+// @pyjt(_module_training_matches)
+bool module_training_matches(PyObject* root, PyObject* mode, PyObject* module_cls,
+    PyObject* methods, PyObject* setters, PyObject* seq_dfs);
+
+// Fast C++ DFS collection of deduplicated Module parameter Vars matching
+// Module._iter_param_vars() semantics. Returns a list of parameter Vars (or
+// (params, unregistered) when leaf_reg is provided and has missing entries),
+// or None when any visited module uses custom dfs/_var_roles/_var_attrs.
+// @pyjt(_try_collect_module_params)
+PyObject* try_collect_module_params(PyObject* root, bool recurse,
+    PyObject* module_cls, PyObject* module_dfs, PyObject* seq_dfs,
+    PyObject* default_roles, PyObject* default_attrs, PyObject* leaf_reg, PyObject* dict_attrs);
 // @pyjt(_cuda_upload_packed_slices_i64)
 PyObject* cuda_upload_packed_slices_i64(PyObject* arr_obj, PyObject* bounds_obj,
     PyObject* tensor_type, int dev_id);
+
+// Validate a ModuleRegions `_ModuleState` snapshot (module tree attributes,
+// list/dict containers, and parameter var pointers / requires_grad flags)
+// without per-submodule Python tuple allocations.
+// @pyjt(_module_state_valid)
+bool module_state_valid(PyObject* members, PyObject* list_containers,
+    PyObject* dict_containers, PyObject* parameters, PyObject* pointers,
+    PyObject* grads);
+
+// Build the contiguous tensor signature tuple for ModuleRegions `_Arguments`
+// in one C++ pass; returns None if any tensor is non-contiguous.
+// @pyjt(_region_tensor_specs)
+PyObject* region_tensor_specs(PyObject* tensors);
+
+// Install METH_FASTCALL C++ descriptors directly on `tensor_type` for hot
+// shape/view methods (view, reshape, transpose, permute, unsqueeze, squeeze,
+// contiguous), keeping original Python methods as fallbacks for subclasses,
+// wrapper metadata, kwargs, or exotic inputs.
+// @pyjt(_install_fast_tensor_views)
+void install_fast_tensor_views(PyObject* tensor_type, PyObject* param_type,
+                               PyObject* jt_dict, PyObject* native_contiguous);
+
+// C++ METH_FASTCALL dispatchers for hot top-level Torch compat operations.
+// Each validates exact frontend types, thread-local autocast, and AMP state,
+// delegating any non-standard call to `fallback`.
+// @pyjt(_make_fast_add)
+PyObject* make_fast_add(PyObject* fallback, PyObject* tensor_type,
+                        PyObject* param_type, PyObject* autocast_order);
+// @pyjt(_make_fast_clamp)
+PyObject* make_fast_clamp(PyObject* fallback, PyObject* tensor_type,
+                          PyObject* param_type, PyObject* autocast_order);
+// @pyjt(_make_fast_where)
+PyObject* make_fast_where(PyObject* fallback, PyObject* tensor_type,
+                          PyObject* param_type, PyObject* autocast_order);
+// @pyjt(_make_fast_stack)
+PyObject* make_fast_stack(PyObject* fallback, PyObject* tensor_type,
+                          PyObject* param_type, PyObject* autocast_order);
+// @pyjt(_make_fast_chunk)
+PyObject* make_fast_chunk(PyObject* fallback, PyObject* tensor_type,
+                          PyObject* param_type);
+// @pyjt(_make_fast_split)
+PyObject* make_fast_split(PyObject* fallback, PyObject* tensor_type,
+                          PyObject* param_type);
+// @pyjt(_make_fast_grad_mode)
+PyObject* make_fast_grad_mode(PyObject* fallback, int mode);
+// @pyjt(_is_inference_mode_enabled)
+bool is_inference_mode_enabled();
+// @pyjt(_set_inference_mode_enabled)
+bool set_inference_mode_enabled(bool enabled);
+
+// Install METH_FASTCALL `__call__` on `NativeOperation` for hot native-backed
+// torch.* ops (matmul, bmm, mul, sub, chunk, split, shape views, unary/binary).
+// @pyjt(_install_fast_native_ops)
+void install_fast_native_ops(PyObject* native_op_cls, PyObject* tensor_type,
+                             PyObject* param_type, PyObject* autocast_order,
+                             PyObject* cublas_matmul_provider,
+                             PyObject* cublas_bmm_provider);
+
+// Direct METH_FASTCALL wrappers for Tensor.__matmul__, F.linear, and hot
+// torch.nn.functional operators.
+// @pyjt(_make_fast_tensor_matmul)
+PyObject* make_fast_tensor_matmul(PyObject* fallback, PyObject* tensor_type,
+                                  PyObject* param_type, PyObject* autocast_order,
+                                  PyObject* cublas_matmul_provider,
+                                  PyObject* cublas_bmm_provider);
+// @pyjt(_make_fast_linear)
+PyObject* make_fast_linear(PyObject* fallback, PyObject* tensor_type,
+                           PyObject* param_type, PyObject* autocast_order,
+                           PyObject* cublas_matmul_provider,
+                           PyObject* lt_linear_header,
+                           PyObject* lt_linear_source);
+// @pyjt(_make_fast_functional_dispatch)
+PyObject* make_fast_functional_dispatch(PyObject* name, PyObject* fallback,
+                                        PyObject* tensor_type, PyObject* param_type,
+                                        PyObject* autocast_order,
+                                        PyObject* extra=nullptr);
 
 } // namespace jittor

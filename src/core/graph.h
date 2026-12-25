@@ -8,6 +8,7 @@
 #include <unordered_map>
 #include "core/node.h"
 #include "runtime/traversal_epoch.h"
+#include "runtime/node_index.h"
 // For Op::flag: the edge test below has to read an *Op* flag, and only an Op*
 // can name one now (NodeFlags in node.h). A forward declaration is no longer
 // enough, which is the type system doing its job.
@@ -42,6 +43,10 @@ struct DumpGraphs {
 // @pyjt(graph_check)
 int64 do_graph_check();
 inline void graph_check() { if (check_graph) do_graph_check(); };
+// Native C++ callback states that hold VarPtr roots outside Python holders
+// register/unregister their pins here so do_graph_check() sees exact claims.
+void register_native_var_root(Var* v);
+void unregister_native_var_root(Var* v);
 // @pyjt(dump_all_graphs)
 DumpGraphs dump_all_graphs();
 /**
@@ -144,14 +149,13 @@ void bfs_both(vector<Node*>& queue, Func&& func) {
 typedef std::unordered_map<Node*, int> NodeDeps;
 
 template <typename Func>
-void toplogical_sort_forward(vector<Node*>& nodes, vector<Node*>& sorted, Func&& func) {
+void toplogical_sort_forward(vector<Node*>& nodes, vector<Node*>& sorted, NodeIndex& deps, Func&& func) {
     TraversalEpoch epoch("toplogical_sort_forward");
     sorted.reserve(nodes.size());
-    NodeDeps deps;
-    deps.reserve(nodes.size()*2);
+    deps.reset(nodes.size());
     for (auto node : nodes) epoch.mark(node);
     for (auto node : nodes) {
-        int& d = deps[node];
+        int32& d = deps[node];
         d = 0;
         for (auto i : node->_inputs)
             if (epoch.marked(i.node))
@@ -171,16 +175,21 @@ void toplogical_sort_forward(vector<Node*>& nodes, vector<Node*>& sorted, Func&&
     ASSERTop(nodes.size(),==,sorted.size());
 }
 
+template <typename Func>
+void toplogical_sort_forward(vector<Node*>& nodes, vector<Node*>& sorted, Func&& func) {
+    NodeIndex deps;
+    toplogical_sort_forward(nodes, sorted, deps, std::forward<Func>(func));
+}
+
 
 template <typename Func>
-void toplogical_sort_backward(vector<Node*>& nodes, vector<Node*>& sorted, Func&& func) {
+void toplogical_sort_backward(vector<Node*>& nodes, vector<Node*>& sorted, NodeIndex& deps, Func&& func) {
     TraversalEpoch epoch("toplogical_sort_backward");
     sorted.reserve(nodes.size());
-    NodeDeps deps;
-    deps.reserve(nodes.size()*2);
+    deps.reset(nodes.size());
     for (auto node : nodes) epoch.mark(node);
     for (auto node : nodes) {
-        int& d = deps[node];
+        int32& d = deps[node];
         d = 0;
         for (auto o : node->_outputs)
             if (!is_requires_grad_disabled_edge(node, o.node)
@@ -202,6 +211,10 @@ void toplogical_sort_backward(vector<Node*>& nodes, vector<Node*>& sorted, Func&
     ASSERTop(nodes.size(),==,sorted.size());
 }
 
-void check_circle(Node* s);
+template <typename Func>
+void toplogical_sort_backward(vector<Node*>& nodes, vector<Node*>& sorted, Func&& func) {
+    NodeIndex deps;
+    toplogical_sort_backward(nodes, sorted, deps, std::forward<Func>(func));
+}
 
 } // jittor

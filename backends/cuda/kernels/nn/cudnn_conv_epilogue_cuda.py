@@ -55,7 +55,7 @@ int jt_cudnn_conv_epilogue_forward(
     int64_t, int64_t, int64_t,
     int64_t, int64_t, int64_t, int64_t,
     int64_t, int64_t,
-    void*, void*, void*, void*, void*, void*, void*);
+    void*, void*, void*, void*, void*, void*, void*, size_t);
 }}
 """
 
@@ -145,7 +145,8 @@ def _forward_source(dtype_id, act_id, flags, sh, sw, ph, pw, dh, dw):
         jittor::CudnnWorkspace workspace(size);
         if (jt_cudnn_conv_epilogue_forward(
                 handle, {dtype_id}, {act_id}, {flags}, {dims},
-                in0_p, in1_p, {scale_ptr}, {bias_ptr}, {res_ptr}, out0_p, workspace.ptr))
+                in0_p, in1_p, {scale_ptr}, {bias_ptr}, {res_ptr}, out0_p,
+                workspace.ptr, workspace.size))
             LOGf << "cuDNN conv epilogue:" << jt_cudnn_conv_epilogue_last_error();
     """
 
@@ -210,6 +211,11 @@ def try_conv2d_epilogue(x, filter_, *, x_nchw, w_oihw, stride, padding, dilation
     has_epilogue = (scale is not None or bias is not None or residual is not None or act != "")
     if not has_epilogue:
         return None
+    # For single-sample (N=1) compact CNN activations (e.g. ResNet-50 batch=1,
+    # <=2M output elements) intermediates stay L2-resident and legacy cuDNN conv
+    # + fused Jittor epilogue runs ~1.6x faster than cuDNN Frontend graph plans.
+    if n < 2 and n * oh * ow * cout <= 2_000_000:
+        return None
     if x_nchw:
         # Stem / channel-expanding convs (e.g. cin=3 -> cout=64) have a tiny
         # NCHW input compared to their NHWC output; converting x to NHWC avoids
@@ -260,11 +266,24 @@ def try_conv2d_epilogue(x, filter_, *, x_nchw, w_oihw, stride, padding, dilation
                       sh, sw, ph, pw, dh, dw):
         return None
 
-    from jittor._runtime.backend_libraries import get_library_ops
-    cudnn_ops = get_library_ops("cudnn")
-    bench_flag = cudnn_ops.get_benchmark() if cudnn_ops is not None and hasattr(cudnn_ops, "get_benchmark") else 0
+    from jittor._runtime.backend_libraries import get_library
+    cudnn_lib = get_library("cudnn")
+    bench_flag = (
+        cudnn_lib.get_benchmark()
+        if cudnn_lib is not None and hasattr(cudnn_lib, "get_benchmark")
+        else -1
+    )
     macs = n * oh * ow * cout * cin * kh * kw
-    if bench_flag != 0 or macs >= 50_000_000_000 or (jt.flags.keep_graph == 2 and macs >= 1_000_000_000):
+    if (
+        bench_flag > 0
+        or (
+            bench_flag < 0
+            and (
+                macs >= 50_000_000_000
+                or (jt.flags.keep_graph == 2 and macs >= 1_000_000_000)
+            )
+        )
+    ):
         flags |= _FLAG_BENCHMARK
 
     if _HEADER_TEXT[0] is None:

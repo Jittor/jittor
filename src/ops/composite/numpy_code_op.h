@@ -105,6 +105,7 @@ struct NumpyCodeOp : Op {
     NumpyCodeOp(NanoVector shape, NanoString dtype, vector<Var*>&& inputs, NumpyFunc forward, NumpyResult&& results);
 
     const char* name() const override { return "numpy_code"; }
+    bool needs_concrete_shapes_for_grad() const override { return pending_dynamic_inputs; }
     VarPtr grad(Var* out, Var* dout, Var* v, int v_index) override;
     
     void run() override;

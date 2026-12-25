@@ -167,10 +167,18 @@ static DLDevice var_to_dldevice(VarHolder* v) {
 // ---------------------------------------------------------------------
 
 struct JittorDLManagerCtx {
-    VarPtr vp;                    // keeps the underlying storage alive
+    VarPtr vp;                    // keeps the underlying Var alive
+    VarStoragePtr pinned_storage; // pins the exact exported physical backing
     std::vector<int64_t> shape;   // DLTensor.shape points into this
     std::vector<int64_t> strides; // DLTensor.strides, empty for row-major
-    JittorDLManagerCtx(Var* v) : vp(v) {}
+    JittorDLManagerCtx(Var* v) : vp(v) {
+        // Pin the exported backing VarStorage itself so migrating the original
+        // Var later cannot free/reuse bytes while a DLPack consumer points at them.
+        if (v && v->mem_ptr && v->allocator) {
+            pinned_storage = pin_var_storage(v);
+        }
+    }
+    ~JittorDLManagerCtx() = default;
 };
 
 static void jittor_dlpack_deleter(DLManagedTensor* self) {
@@ -228,10 +236,11 @@ static VarPtr make_materialized_copy(Var* var) {
     Allocation a(alloc, var->size);
     if (var->size)
         backend_copy(a.ptr, dev, var->mem_ptr, dev, var->size, true);
-    vp->mem_ptr = a.ptr;
-    vp->allocator = a.allocator;
-    vp->allocation = a.allocation;
-    a.ptr = nullptr;
+    adopt_var_allocation(vp.ptr, a);
+    vp->placement = dev.backend == BackendId::Cpu
+        ? TensorPlacement({BackendId::Cpu, 0})
+        : TensorPlacement({dev.backend, dev.index});
+    vp->device_id = dev.backend == BackendId::Cpu ? -1 : dev.index;
     return vp;
 }
 
@@ -771,6 +780,7 @@ VarHolder* from_dlpack_capsule(PyObject* capsule, PyObject* flat_len, int64 elem
         }
 
         Allocation allocation;
+        const bool is_read_only = versioned && (managed_v->flags & DLPACK_FLAG_BITMASK_READ_ONLY);
         if (t.data == nullptr) {
             // Producers legitimately hand back a null pointer for an empty
             // tensor (CuPy does for a (0,3) array). There are no bytes to
@@ -790,6 +800,23 @@ VarHolder* from_dlpack_capsule(PyObject* capsule, PyObject* flat_len, int64 elem
             std::swap(allocation.allocator, empty.allocator);
             producer_owned = true;
             release_producer();
+        } else if (is_read_only) {
+            // Jittor Vars are mutable; copy read-only DLPack buffers into owned
+            // writable storage so in-place ops cannot fault on or mutate immutable
+            // producer memory (e.g. mmap weights).
+            Device dev = target_device_id < 0 ? Device{}
+                : Device{accelerator_backend_id(), target_device_id};
+            if (target_device_id >= 0 && !producer_ordered)
+                backend_synchronize(dev);
+            Allocation copy(get_allocator(dev, false), alias_bytes);
+            if (alias_bytes > 0)
+                backend_copy(copy.ptr, dev, data, dev, alias_bytes, target_device_id >= 0);
+            std::swap(allocation.ptr, copy.ptr);
+            std::swap(allocation.allocation, copy.allocation);
+            std::swap(allocation.size, copy.size);
+            std::swap(allocation.allocator, copy.allocator);
+            producer_owned = true;
+            release_producer();
         } else if (target_device_id < 0) {
             make_foreign_allocation(allocation, data, alias_bytes, std::move(fire_deleter));
             producer_owned = true;
@@ -803,12 +830,7 @@ VarHolder* from_dlpack_capsule(PyObject* capsule, PyObject* flat_len, int64 elem
             if (!producer_ordered)
                 backend_synchronize(Device{accelerator_backend_id(), target_device_id});
         }
-        vp->mem_ptr = allocation.ptr;
-        vp->allocator = allocation.allocator;
-        vp->allocation = allocation.allocation;
-        allocation.ptr = nullptr;
-        allocation.allocator = nullptr;
-        allocation.allocation = 0;
+        adopt_var_allocation(vp.ptr, allocation);
 
         if (target_device_id >= 0) {
             // Explicit placement (mirrors device_copy_op.cc's explicit-backend
@@ -819,6 +841,13 @@ VarHolder* from_dlpack_capsule(PyObject* capsule, PyObject* flat_len, int64 elem
             // neighbor targeting a different device.
             vp->placement = TensorPlacement({accelerator_backend_id(), target_device_id});
             vp->device_id = target_device_id;
+            vp->set_flag(VarFlags::_stop_fuse);
+        } else {
+            // kDLCPU imports back host RAM via ForeignAllocator: mark explicit
+            // CPU placement so wrapping in torch.Tensor(...) under use_cuda=1
+            // does not see an implicit-CUDA input inside a CPU frontend scope.
+            vp->placement = TensorPlacement({BackendId::Cpu, 0});
+            vp->device_id = -1;
             vp->set_flag(VarFlags::_stop_fuse);
         }
         return new VarHolder(std::move(vp));

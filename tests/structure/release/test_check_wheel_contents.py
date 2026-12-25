@@ -80,6 +80,21 @@ class TestWheelContents(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertIn("torch/__init__.py", errors)
 
+    def test_compat_profile_rejects_leaked_tests_and_missing_deploy_module(self):
+        members = dict.fromkeys(checker.COMPAT_REQUIRED_MEMBERS, b"resource\n")
+        members["jittor/compat/tests/test_leak.py"] = b"assert True\n"
+        leaked = self._wheel("compat-leaked-tests.whl", members)
+        status, _stdout, errors = self._run(["audit", leaked, "--profile", "compat"])
+        self.assertEqual(status, 1)
+        self.assertIn("jittor/compat/tests/test_leak.py", errors)
+
+        missing = dict.fromkeys(checker.COMPAT_REQUIRED_MEMBERS, b"resource\n")
+        del missing["jittor/compat/shim/deploy.py"]
+        incomplete = self._wheel("compat-missing-deploy.whl", missing)
+        status, _stdout, errors = self._run(["audit", incomplete, "--profile", "compat"])
+        self.assertEqual(status, 1)
+        self.assertIn("jittor/compat/shim/deploy.py", errors)
+
     def test_repository_default_policy_is_the_clean_final_baseline(self):
         self.assertEqual(checker.DEFAULT_BASELINE.name, "wheel-contents-final.txt")
         self.assertEqual(
@@ -153,6 +168,88 @@ class TestWheelContents(unittest.TestCase):
         self.assertEqual(status, 0, stderr)
 
         self.assertIn("content changed: 0", stdout)
+
+    def _dist_info_wheel(
+        self,
+        name,
+        generator="setuptools (83.0.0)",
+        purelib="true",
+        requires_python=">=3.7",
+        readme="# Jittor\n",
+    ):
+        members = dict(self.base_members)
+        members["jittor-2.0.0.dist-info/WHEEL"] = (
+            "Wheel-Version: 1.0\nGenerator: %s\nRoot-Is-Purelib: %s\nTag: py3-none-any\n"
+            % (generator, purelib)
+        ).encode("ascii")
+        members["jittor-2.0.0.dist-info/METADATA"] = (
+            "Metadata-Version: 2.4\nName: jittor\nVersion: 2.0.0\n"
+            "Requires-Python: %s\nRequires-Dist: numpy\n\n%s" % (requires_python, readme)
+        ).encode("ascii")
+        members["jittor-2.0.0.dist-info/RECORD"] = b"".join(
+            ("%s,sha256=placeholder,1\n" % member).encode("ascii")
+            for member in sorted(members)
+        )
+        return self._wheel(name, members)
+
+    def test_build_stamps_do_not_invalidate_the_baseline(self):
+        """A setuptools bump and a README edit are not wheel content changes.
+
+        Both used to fail this gate while changing no packaged file. `WHEEL`
+        stamps `Generator: setuptools (<version>)`, so every bump rewrote it --
+        measured on the real wheel, 83.0.0 to 84.1.0 moved exactly `WHEEL` and
+        `RECORD` and left all 1452 paths byte-identical. `METADATA` carries the
+        README as its payload, so every README edit rewrote it, and `RECORD`
+        lists the hashes of both. A gate that fails on the build environment
+        rather than the build teaches people to regenerate the baseline without
+        reading it, which is how a real change gets waved through.
+        """
+        baseline = self.root / "baseline.txt"
+        status, _stdout, stderr = self._run(
+            ["manifest", self._dist_info_wheel("old.whl"), "--output", baseline]
+        )
+        self.assertEqual(status, 0, stderr)
+
+        for label, wheel in (
+            (
+                "setuptools bump",
+                self._dist_info_wheel("newer.whl", generator="setuptools (84.1.0)"),
+            ),
+            (
+                "README edit",
+                self._dist_info_wheel("readme.whl", readme="# Jittor\n\nNew paragraph.\n"),
+            ),
+        ):
+            status, stdout, stderr = self._run(["compare", wheel, "--baseline", baseline])
+            self.assertEqual(status, 0, "{} was rejected: {}".format(label, stderr))
+            self.assertIn("content changed: 0", stdout)
+
+    def test_dist_info_normalization_still_gates_what_metadata_declares(self):
+        """Only the build stamp is ignored, never what the metadata promises.
+
+        The headers are the point of keeping `METADATA` in the baseline at all:
+        nothing else in the release gates checks the core wheel's declared
+        dependencies, and `Root-Is-Purelib` decides where the wheel installs.
+        """
+        baseline = self.root / "baseline.txt"
+        status, _stdout, stderr = self._run(
+            ["manifest", self._dist_info_wheel("old.whl"), "--output", baseline]
+        )
+        self.assertEqual(status, 0, stderr)
+
+        for label, wheel in (
+            (
+                "Requires-Python",
+                self._dist_info_wheel("floor.whl", requires_python=">=3.11"),
+            ),
+            (
+                "Root-Is-Purelib",
+                self._dist_info_wheel("platlib.whl", purelib="false"),
+            ),
+        ):
+            status, stdout, stderr = self._run(["compare", wheel, "--baseline", baseline])
+            self.assertEqual(status, 1, "{} was not caught: {}".format(label, stdout))
+            self.assertIn("content changed without approval", stderr)
 
     def test_default_stage_allowlists_pin_candidate_hashes(self):
         old_wheel = self._wheel("old.whl", self.base_members)

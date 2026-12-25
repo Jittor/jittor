@@ -1,7 +1,9 @@
 """Stateless core 3d pooling implementation."""
 
-import math
 import jittor as jt
+from jittor._runtime.dispatch import backend_op
+
+_BACKEND_MAX_POOL = backend_op("max_pool")
 from ._checks import expect_rank
 from jittor.backends.cuda.kernels.pooling.pool3d import pool3d_cuda_options
 from .average import avg_pool3d, _pool_output_size
@@ -38,6 +40,11 @@ def _pool3d_parameters(kernel_size, stride=None, padding=0, dilation=None, retur
         raise RuntimeError(f"stride must be greater than zero, but got {stride}")
     if p_padding[0] < 0 or p_padding[1] < 0 or p_padding[2] < 0:
         raise RuntimeError(f"padding must be non-negative, but got {padding}")
+    for pad_i, ker_i in zip(p_padding, p_kernel_size):
+        if pad_i * 2 > ker_i:
+            raise RuntimeError(
+                f"padding should be at most half of kernel size, but got padding={padding} and kernel_size={kernel_size}"
+            )
     return {
         "ceil_mode": p_ceil_mode,
         "count_include_pad": p_count_include_pad,
@@ -55,19 +62,52 @@ def _pool3d(x, *, ceil_mode, count_include_pad, kernel_size, op, padding, return
         return avg_pool3d(
             x, kernel_size, stride, padding,
             ceil_mode, count_include_pad)
-    expect_rank(x, 5, "max_pool3d" if op == "maximum" else "min_pool3d")
+    expect_rank(x, 5, "max_pool3d" if op == "maximum" else "min_pool3d", unbatched=True)
+    if len(x.shape) == 4:
+        res = _pool3d(
+            x.unsqueeze(0),
+            ceil_mode=ceil_mode,
+            count_include_pad=count_include_pad,
+            kernel_size=kernel_size,
+            op=op,
+            padding=padding,
+            return_indices=return_indices,
+            stride=stride,
+        )
+        if return_indices and isinstance(res, tuple):
+            return res[0].squeeze(0), res[1].squeeze(0)
+        return res.squeeze(0)
     N,C,D,H,W = x.shape
-    if D <= kernel_size[0] or H <= kernel_size[1] or W <= kernel_size[2]:
-        raise RuntimeError(f"size of var should be larger than kernel_size")
     d, h, w = (
         _pool_output_size(size, kernel, stride, padding, ceil_mode)
         for size, kernel, stride, padding in zip(
             (D, H, W), kernel_size, stride, padding
         )
     )
+    if d <= 0 or h <= 0 or w <= 0:
+        raise RuntimeError(
+            f"max_pool3d: output size is non-positive ({(d, h, w)}): input {tuple(x.shape)} "
+            f"is too small for kernel {kernel_size}, stride {stride}, padding {padding}."
+        )
     use_code_op = op in ['maximum', 'minimum']
 
+    if op == "maximum" and d > 0 and h > 0 and w > 0:
+        from ...._runtime.dispatch import try_dispatch
+        fast = try_dispatch(
+            "nn.max_pool3d", x, tuple(kernel_size), tuple(stride),
+            tuple(padding), (1, 1, 1), bool(return_indices), bool(ceil_mode),
+        )
+        if fast is not None:
+            return fast
     if use_code_op and _state.pool_use_code_op:
+        if op == "maximum" and d > 0 and h > 0 and w > 0:
+            res = _BACKEND_MAX_POOL(
+                x, list(kernel_size), list(stride), list(padding),
+                [int(d), int(h), int(w)], bool(return_indices), True,
+            )
+            if res is not None:
+                out_val, out_idx = res
+                return (out_val, out_idx) if return_indices else out_val
         forward_body = f'''
                 int k4 = i4*{stride[2]}-{padding[2]};
                 int k3 = i3*{stride[1]}-{padding[1]};

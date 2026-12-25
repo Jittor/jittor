@@ -1,5 +1,6 @@
 """Expand the real backend indexing prefix on the host, without launching a kernel."""
 
+import re
 from pathlib import Path
 
 import pytest
@@ -25,9 +26,10 @@ def test_cuda_scatter_update_expands_the_selected_atomic_implementation(operatio
     # Macro declarations contain every atomic spelling even in the broken
     # implementation. Inspect the expanded function, not the prefix or defines.
     body = expanded.split("void indexing_probe()", 1)[1]
-    assert expected in body, body
-    if operation != "void":
-        assert "op[iid] =" not in body, body
+    # The macro expander may add spaces after the cast. Match the entire
+    # statement so an extra plain assignment cannot mask a broken atomic.
+    tokens = re.compile(r"\w+|[^\s\w]")
+    assert tokens.findall(body) == tokens.findall("{ " + expected + "; }"), body
 
 
 def test_cuda_scatter_update_retains_the_general_operator_expansion():

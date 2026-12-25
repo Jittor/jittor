@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstring>
 #include "core/var.h"
+#include "core/var_holder.h"
 #include "ops/composite/setitem_op.h"
 #include "ops/composite/index_bounds.h"
 #include "ops/composite/getitem_op.h"
@@ -54,6 +55,19 @@ static bool extract_pending_scalar_const(Var* y, int64& bits_out, NanoString& dt
     bits_out = static_cast<int64>(raw);
     dtype_out = dt;
     return true;
+}
+
+bool SetitemOp::needs_concrete_shapes_for_grad() const {
+    if (has_const_val || _inputs.size() < 2) return false;
+    const Var* val = _inputs[1].node->var();
+    if (!val || val->is_stop_grad()) return false;
+    if (pending_dynamic_infer || pending_dynamic_inputs || val->has_dynamic_shape())
+        return true;
+    if (!_outputs.empty()) {
+        const Var* out = _outputs.front().node->var();
+        if (out && out->has_dynamic_shape()) return true;
+    }
+    return false;
 }
 
 static VarPtr sum_setitem_value_gradient(Var* gradient, Var* value) {
@@ -129,7 +143,7 @@ static Var* skip_disjoint_setitems(Var* x, const VarSlices& vs) {
 }
 
 SetitemOp::SetitemOp(Var* x, VarSlices&& slices, int64 const_bits, NanoString const_dtype, NanoString op)
-    : vs(move(slices)), op(op), has_const_val(true), const_dtype(const_dtype), const_bits(const_bits) {
+    : vs(move(slices)), raw_vs(vs), op(op), has_const_val(true), const_dtype(const_dtype), const_bits(const_bits) {
     set_flag(OpFlags::_cpu);
     set_flag(OpFlags::_cuda);
     set_flag(OpFlags::_has_gopt);
@@ -155,6 +169,7 @@ SetitemOp::SetitemOp(Var* x, VarSlices&& slices, Var* y, NanoString op)
             return;
         }
     }
+    raw_vs = vs;
     set_flag(OpFlags::_cpu);
     set_flag(OpFlags::_cuda);
     set_flag(OpFlags::_has_gopt);
@@ -171,6 +186,10 @@ SetitemOp::SetitemOp(Var* x, VarSlices&& slices, Var* y, NanoString op)
 }
 
 void SetitemOp::infer_shape() {
+    if (raw_vs.n == vs.n) {
+        for (int i = 0; i < vs.n; ++i)
+            if (!vs.slices[i].is_var()) vs.slices[i] = raw_vs.slices[i];
+    }
     auto in = inputs().front();
     auto out = outputs().front();
     auto in_shape = in->shape;
@@ -182,17 +201,22 @@ void SetitemOp::infer_shape() {
     StackVector<> out_shape;
     infer_index_slices(in, vs, first_oid_of_var, var_dim, i_to_vs, i_to_o, out_shape);
     // get broadcast mask of set value
+    bool has_dyn = var_has_dynamic_shape(in);
+    for (int i = 0; i < vs.n && !has_dyn; ++i)
+        if (vs.slices[i].is_var() && var_has_dynamic_shape(vs.slices[i].var))
+            has_dyn = true;
     int bmask = 0;
     int bmask2 = 0;
     if (!has_const_val) {
         auto data = input(1);
+        if (var_has_dynamic_shape(data)) has_dyn = true;
         auto data_shape = data->shape;
         auto data_dim = data_shape.size();
 
         USER_CHECKop(data_dim,<=,out_shape.size()) << "Data dimension not match";
         for (int i=0; i<data_dim; i++) {
             int j = i - data_dim + out_shape.size();
-            if (!(data_shape[i]==1 && out_shape[j]!=-1)) {
+            if (!(data_shape[i]==1 && out_shape[j]>=0)) {
                 USER_CHECK(data_shape[i]<0 || out_shape[j]<0 || data_shape[i]==out_shape[j])
                     << "cannot assign a value of shape" << data_shape
                     << "to a slice of shape" << out_shape;
@@ -200,10 +224,18 @@ void SetitemOp::infer_shape() {
             }
         }
     }
+    pending_dynamic_infer = has_dyn;
 
     // optimized shape (each dim is a loop var)
     StackVector<> o_shape;
     int fov = -1;
+    if (first_oid_of_var == 0 && var_dim > 0) {
+        fov = 0;
+        for (int j = 0; j < var_dim; j++) {
+            o_shape.push_back(out_shape[j]);
+            bmask2 |= ((bmask >> j) & 1) << (o_shape.size() - 1);
+        }
+    }
     for (int i=0; i<nin; i++) {
         auto& vid = i_to_vs[i];
         auto& oid = i_to_o[i];
@@ -266,9 +298,15 @@ VarPtr SetitemOp::grad(Var* out, Var* dout, Var* v, int v_index) {
         return nullptr;
     if (op == ns_void) {
         if (v_index == 0) {
-            float32 number = 0;
-            VarPtr zero = make_array(&number, {}, ns_float32);
-            if (zero->dtype() != dout->dtype()) zero = make_unary(zero, dout->dtype());
+            VarPtr zero;
+            if (dout->is_meta) {
+                zero = make_meta_empty_var({}, dout->dtype());
+                zero->set_stop_grad();
+            } else {
+                float32 number = 0;
+                zero = make_array(&number, {}, ns_float32);
+                if (zero->dtype() != dout->dtype()) zero = make_unary(zero, dout->dtype());
+            }
             return make_setitem(dout, VarSlices(vs, true), zero, ns_void);
         } else {
             return sum_setitem_value_gradient(
@@ -347,8 +385,9 @@ void SetitemOp::jit_prepare(JK& jk) {
         auto io = i_to_o[i];
         jk << "«IV" << JK::dec(i) << ':' << JK::sdec(iv);
         jk << "«IO" << JK::dec(i) << ':' << JK::sdec(io);
+        if (iv < 0) continue;
         auto& v = vs.slices[iv];
-        if (iv>=0 && io==-1) {
+        if (io==-1) {
             if (v.is_int()) {
                 jk << "«VS" << JK::dec(i) << ":-1";
             } else
@@ -370,7 +409,7 @@ void SetitemOp::jit_prepare(JK& jk) {
                 jk << "«VST" << JK::dec(i) << ':' << var->dtype();
             }
         } else
-        if (iv>=0 && io>=0) {
+        if (io>=0) {
             ASSERT(v.is_slice());
             jk << "«VS" << JK::dec(i) << ':';
             if (std::abs(v.slice.step) <= 1)
@@ -427,10 +466,8 @@ void SetitemOp::jit_run() {
                 VST@i* vp@i = vs.slices[IV@i].var->ptr<VST@i>();
                 // Scalar index tensors use vp[0] and have no strides.
                 @if(VD>0,
-                    index_t vs@i@@s@{VD-1} = 1;
-                    @for(j,VD-2,-1,-1,index_t vs@i@@s@j = vs@i@@s@{j+1} *
-                        @if((VS@i>>(j+1))&1,oshape@{j+1+FOV},1);
-                    )
+                    index_t vs@i@@dim = vs.slices[IV@i].var->shape.size();
+                    @for(j,0,VD,index_t vs@i@@s@j = @if((VS@i>>j)&1, vs.slices[IV@i].var->storage_stride(@j - (VD - vs@i@@dim)), 0);)
                 )
             );
         )

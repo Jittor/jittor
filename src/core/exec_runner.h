@@ -39,4 +39,33 @@ namespace jittor {
 void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
                    vector<Var*>& vars, bool device_sync, int entry_device);
 
+// Wait for any accelerator devices with asynchronously submitted work that
+// has not yet been synchronized (e.g. explicit CUDA runs submitted while
+// use_cuda=0 before a global sync_all(true) barrier).
+void sync_outstanding_accelerator_devices();
+uint64 pending_outstanding_accelerator_devices();
+void clear_outstanding_accelerator_devices(uint64 synced);
+
+// Fast unified execution path for a single ready CUDA op (both training and
+// inference, preserving all autograd edges, stream handoff, error reporting,
+// and device sync). Returns true if handled, false to fall back to full plan.
+bool try_run_single_cuda_op_fast(
+    Executor& exe, Op* op, const vector<Var*>& vars,
+    bool device_sync, bool weak_sync, int entry_device);
+
+// Opt-in Ready-Input Direct Dispatch: execute a ready native CUDA OpType::other
+// op inline at the tail of Op::init() without queuing into BFS/ExecPlan.
+// Default is 0 (preserves batch coalescing); mode 1 enables training-safe eager
+// overlap while keeping Op attached to out->input() so autograd and
+// saved_storage_versions remain 100% intact.
+bool try_eager_dispatch_cuda_other_op(Op* op);
+int64 eager_other_dispatch_count();
+
+// Materialize an eligible storage-view Op inline at the tail of Op::init() when
+// its single source input already has resident storage on the matching backend
+// and device. Finishes the op and output immediately while keeping the op in
+// output->_inputs for autograd whenever the output requires gradients.
+bool try_eager_materialize_storage_view(Op* op);
+int64 eager_storage_view_count();
+
 } // jittor

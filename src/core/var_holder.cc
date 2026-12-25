@@ -9,11 +9,13 @@
 #include <list>
 #include <algorithm>
 #include <sstream>
+#include <limits>
 #include "core/var_holder.h"
 #include "core/step_readouts.h"
 #include "ops/layout_propagation.h"
 #include "core/var.h"
 #include "core/executor.h"
+#include "core/exec_runner.h"
 #include "core/event_queue.h"
 #include "runtime/device.h"
 #include "runtime/backend.h"
@@ -24,18 +26,24 @@
 #include "core/grad.h"
 #include "mem/allocator/cuda_dual_allocator.h"
 #include "mem/allocator/foreign_allocator.h"
+#include "mem/allocator/sfrl_allocator.h"
 #include "ops/op_register.h"
 #include "ops/composite/transpose_op.h"
 #include "ops/composite/fuse_transpose_op.h"
 #include "ops/composite/reshape_op.h"
 #include "ops/composite/clone_op.h"
+#include "ops/composite/strided_view_op.h"
+#include "ops/composite/getitem_op.h"
 #include "type/fp16_compute.h"
 #include "mem/swap.h"
 #include "runtime/executor_entry.h"
+#include "runtime/profiler/step_trace.h"
 #include "runtime/holder_state.h"
 #include "runtime/jit_policy.h"
 #include "runtime/submission_pipeline.h"
 #include "bindings/pyjt/py_converter.h"
+#include "ops/composite/fetch_op.h"
+#include "mem/mem_info.h"
 
 namespace jittor {
 
@@ -45,7 +53,7 @@ namespace {
 struct VarDataOwner {
     PyObject* holder;
     Var* var;
-    Allocation allocation;
+    VarStoragePtr storage;
 };
 }
 
@@ -59,19 +67,14 @@ static void free_var_data_owner(PyObject* capsule) {
 
 PyObject* new_var_data_owner(VarHolder* vh) {
     auto owner = std::unique_ptr<VarDataOwner>(
-        new VarDataOwner{GET_OBJ_FROM_RAW_PTR(vh), vh->var});
+        new VarDataOwner{GET_OBJ_FROM_RAW_PTR(vh), vh->var, {}});
     auto* var = owner->var;
     // Keeping the Var alive is not enough: a later CUDA consumer can migrate
     // it back to the device and release the host block exported by .data.
-    // Hold that exact allocation independently of the Var's current storage.
+    // Pin that exact VarStorage independently of the Var's current storage.
     if (var->mem_ptr) {
-        CHECK(var->allocator->share_with(var->storage_span_bytes(),
-            var->allocation, var->storage_offset_bytes))
-            << "Cannot retain storage exported by Var.data";
-        owner->allocation.ptr = var->mem_ptr;
-        owner->allocation.allocation = var->allocation;
-        owner->allocation.size = var->storage_span_bytes();
-        owner->allocation.allocator = var->allocator;
+        owner->storage = pin_var_storage(var);
+        CHECK(owner->storage) << "Cannot retain storage exported by Var.data";
     }
     owner->var->own_both_liveness();
     Py_INCREF(owner->holder);
@@ -87,8 +90,280 @@ PyObject* new_var_data_owner(VarHolder* vh) {
     return capsule;
 }
 
-static VarPtr ready_storage_alias_impl(VarHolder* source, bool physical_window) {
-    Var* original = source->var;
+extern thread_local bool meta_construction;
+
+bool set_meta_construction(bool enabled) {
+    bool previous = meta_construction;
+    meta_construction = enabled;
+    return previous;
+}
+
+DECLARE_RUNTIME_FLAG(bool, no_grad);
+
+namespace {
+// Validate before constructing a Var: Var::numel and storage_span_bytes use
+// signed arithmetic and assume their shape/stride metadata already fits.
+int64 checked_meta_product(int64 a, int64 b, const char* context = "meta metadata overflow") {
+    USER_CHECK(a >= 0 && b >= 0
+        && (!a || b <= std::numeric_limits<int64>::max() / a))
+        << context;
+    return a * b;
+}
+
+int64 checked_meta_sum(int64 a, int64 b, const char* context = "meta metadata overflow") {
+    USER_CHECK(a >= 0 && b >= 0 && b <= std::numeric_limits<int64>::max() - a)
+        << context;
+    return a + b;
+}
+
+void checked_meta_dense_shape(const vector<int64>& shape, int64 itemsize) {
+    USER_CHECK(shape.size() <= NanoVector::max_tensor_rank)
+        << "meta tensor rank exceeds the native limit";
+    int64 elements = 1;
+    for (auto extent : shape) {
+        USER_CHECK(extent >= 0) << "meta tensor requires non-negative dimensions";
+        elements = checked_meta_product(elements, extent,
+            "Storage size calculation overflowed: integer multiplication overflow");
+    }
+    checked_meta_product(elements, itemsize,
+        "Storage size calculation overflowed: byte size exceeds int64");
+    int64 dense_stride = 1;
+    for (int i = (int)shape.size() - 1; i >= 0; --i)
+        dense_stride = checked_meta_product(dense_stride, shape[i] ? shape[i] : int64(1),
+            "Storage size calculation overflowed: stride product exceeds int64");
+}
+
+int64 checked_meta_span(const vector<int64>& shape, const vector<int64>& strides, int64 itemsize) {
+    USER_CHECK(shape.size() == strides.size())
+        << "meta_strided_view shape and stride rank must match";
+    int64 elements = 1;
+    for (uint i = 0; i < shape.size(); ++i) {
+        USER_CHECK(shape[i] >= 0 && strides[i] >= 0)
+            << "meta_strided_view requires non-negative dimensions and strides";
+        elements = checked_meta_product(elements, shape[i], "meta_strided_view metadata overflow");
+    }
+    checked_meta_product(elements, itemsize, "meta_strided_view metadata overflow");
+    // Dense-stride normalization traverses dimensions from the right, even
+    // for an empty tensor. Keep its intermediate products representable too.
+    int64 dense_stride = 1;
+    for (int i = (int)shape.size() - 1; i >= 0; --i)
+        dense_stride = checked_meta_product(dense_stride, shape[i], "meta_strided_view metadata overflow");
+    if (!elements) return 0;
+    int64 span = 1;
+    for (uint i = 0; i < shape.size(); ++i)
+        span = checked_meta_sum(span,
+            checked_meta_product(shape[i] - 1, strides[i], "meta_strided_view metadata overflow"),
+            "meta_strided_view metadata overflow");
+    checked_meta_product(span, itemsize, "meta_strided_view metadata overflow");
+    return span;
+}
+
+// Public getters repack these values into NanoVector. Reject values whose
+// packed width cannot round-trip, even when a singleton dimension uses no span.
+NanoVector meta_layout_vector(const vector<int64>& values) {
+    NanoVector result;
+    for (auto value : values) {
+        USER_CHECK(value >= 0 && value < (int64(1) << 61))
+            << "Storage size calculation overflowed: unsupported packed width";
+        result.push_back(value);
+    }
+    return result;
+}
+
+struct MetaToOp final : Op {
+    Var* source;
+    Var* output;
+    NanoVector out_shape;
+    NanoVector out_strides;
+    bool has_strides;
+    MetaToOp(Var* source, NanoString dtype, NanoVector shape,
+             NanoVector strides, bool has_strides)
+        : source(source), out_shape(shape), out_strides(strides), has_strides(has_strides) {
+        set_flag(OpFlags::_manual_set_vnbb);
+        output = create_output(shape, dtype);
+        output->is_meta = true;
+        output->device_id = -1;
+        output->placement = TensorPlacement{};
+        if (has_strides)
+            output->set_storage_strides(out_strides);
+    }
+    const char* name() const override { return "meta_to"; }
+    bool allows_real_inputs_in_meta() const override { return true; }
+    void infer_shape() override {
+        output->set_shape(out_shape);
+        if (has_strides)
+            output->set_storage_strides(out_strides);
+    }
+    void run() override {
+        USER_ERROR << "Cannot execute meta_to: no data storage";
+    }
+    VarPtr grad(Var* out, Var* dout, Var* v, int v_index) override {
+        (void)out;
+        (void)v;
+        if (v_index != 0) return nullptr;
+        if (source->is_meta) {
+            if (dout->dtype() == source->dtype()) return dout;
+            static auto make_unary = op_constructor<VarPtr, Var*, NanoString>("unary");
+            return make_unary(dout, source->dtype());
+        }
+        USER_ERROR << "Cannot differentiate through real-to-meta conversion";
+        return nullptr;
+    }
+};
+
+// Deliberately graph-only: its edges own the source even after the caller
+// drops the base holder. Its definition has no implementation or kernel.
+struct MetaStridedViewOp final : Op {
+    Var* base;
+    Var* output;
+    NanoVector view_shape, view_strides;
+    size_t byte_offset;
+    MetaStridedViewOp(Var* base, NanoVector shape, NanoVector strides, size_t offset)
+        : base(base), view_shape(shape), view_strides(strides), byte_offset(offset) {
+        set_stop_grad();
+        set_flag(OpFlags::_manual_set_vnbb);
+        output = create_output(shape, base->dtype());
+        output->is_meta = true;
+    }
+    const char* name() const override { return "meta_strided_view"; }
+    bool is_storage_view() const override { return true; }
+    void infer_shape() override {
+        output->set_shape(view_shape);
+        output->storage_strides = view_strides;
+        output->share_with(base, byte_offset);
+    }
+    void run() override {
+        USER_ERROR << "Cannot execute meta_strided_view: no data storage";
+    }
+};
+}
+
+VarPtr make_meta_empty_var(vector<int64> shape, NanoString dtype, vector<int64> strides) {
+    const bool has_strides = !strides.empty();
+    if (has_strides) {
+        USER_CHECK(shape.size() <= NanoVector::max_tensor_rank)
+            << "meta tensor rank exceeds the native limit";
+        checked_meta_span(shape, strides, dtype.dsize());
+    } else {
+        checked_meta_dense_shape(shape, dtype.dsize());
+    }
+    NanoVector checked_shape = meta_layout_vector(shape);
+    NanoVector checked_strides = has_strides ? meta_layout_vector(strides) : NanoVector();
+    VarPtr value(checked_shape, dtype);
+    value->is_meta = true;
+    value->device_id = -1;
+    value->placement = TensorPlacement{};
+    if (has_strides)
+        value->set_storage_strides(checked_strides);
+    return value;
+}
+
+VarHolder* meta_empty(vector<int64> shape, NanoString dtype, vector<int64> strides) {
+    return new VarHolder(make_meta_empty_var(std::move(shape), dtype, std::move(strides)));
+}
+
+VarHolder* meta_to(VarHolder* src, NanoString dtype, vector<int64> strides) {
+    USER_CHECK(src && src->var) << "meta_to requires a valid source tensor";
+    Var* source = src->var;
+    NanoString target_dtype = (dtype == ns_void) ? source->dtype() : dtype;
+    vector<int64> shape = source->shape.to_vector();
+    USER_CHECK(shape.size() <= NanoVector::max_tensor_rank)
+        << "meta_to tensor rank exceeds the native limit";
+    const bool has_strides = !strides.empty();
+    if (has_strides) {
+        checked_meta_span(shape, strides, target_dtype.dsize());
+    } else {
+        checked_meta_dense_shape(shape, target_dtype.dsize());
+    }
+    NanoVector layout_shape = meta_layout_vector(shape);
+    NanoVector layout_strides = has_strides ? meta_layout_vector(strides) : NanoVector();
+    const bool target_diff = target_dtype.is_float() || target_dtype.is_complex();
+    const bool record_grad = !runtime_flag_no_grad()
+        && target_diff
+        && src->get_requires_grad();
+    if (!record_grad) {
+        VarPtr value(layout_shape, target_dtype);
+        value->is_meta = true;
+        value->device_id = -1;
+        value->placement = TensorPlacement{};
+        value->set_stop_grad();
+        if (has_strides)
+            value->set_storage_strides(layout_strides);
+        return new VarHolder(std::move(value));
+    }
+    static const bool registered = [] {
+        op_registry().register_op({"meta_to", __FILE__, ""});
+        return true;
+    }();
+    (void)registered;
+    auto* op = new MetaToOp(source, target_dtype, layout_shape, layout_strides, has_strides);
+    op->outputs_holder[0]->set_inputs({op});
+    VarPtr output(move(op->outputs_holder[0]));
+    op->set_inputs({source});
+    op->init();
+    return new VarHolder(move(output));
+}
+
+VarHolder* meta_strided_view(VarHolder* base, vector<int64> shape,
+        vector<int64> strides, int64 offset) {
+    Var* source = base->var;
+    USER_CHECK(source->is_meta && !source->mem_ptr && !source->allocator)
+        << "meta_strided_view requires a metadata-only base tensor";
+    USER_CHECK(offset >= 0) << "meta_strided_view requires a non-negative offset";
+    vector<int64> source_strides;
+    // Validate the dense product first, before storage_stride multiplies it.
+    int64 source_elements = 1;
+    for (auto extent : source->shape) {
+        USER_CHECK(extent >= 0) << "meta_strided_view requires a static base shape";
+        source_elements = checked_meta_product(source_elements, extent);
+    }
+    checked_meta_product(source_elements, source->dsize());
+    int64 dense_stride = 1;
+    for (int i = (int)source->shape.size() - 1; i >= 0; --i)
+        dense_stride = checked_meta_product(dense_stride, source->shape[i]);
+    for (uint i = 0; i < source->shape.size(); ++i)
+        source_strides.push_back(source->storage_stride(i));
+    auto capacity = checked_meta_span(source->shape.to_vector(), source_strides, source->dsize());
+    auto span = checked_meta_span(shape, strides, source->dsize());
+    USER_CHECK(offset <= capacity && span <= capacity - offset)
+        << "meta_strided_view exceeds the base metadata storage span";
+    auto byte_offset = checked_meta_product(offset, source->dsize());
+    USER_CHECK(source->storage_offset_bytes <= (size_t)std::numeric_limits<int64>::max())
+        << "meta_strided_view metadata overflow";
+    checked_meta_sum(checked_meta_sum((int64)source->storage_offset_bytes, byte_offset),
+        checked_meta_product(span, source->dsize()));
+    USER_CHECK(shape.size() <= NanoVector::max_tensor_rank)
+        << "meta_strided_view tensor rank exceeds the native limit";
+    static const bool registered = [] {
+        // Graph consumers query operator identity even without execution.
+        // Register only that identity, with no CPU or accelerator kernel.
+        op_registry().register_op({"meta_strided_view", __FILE__, ""});
+        return true;
+    }();
+    (void)registered;
+    auto* op = new MetaStridedViewOp(source, meta_layout_vector(shape),
+        meta_layout_vector(strides), (size_t)byte_offset);
+    op->outputs_holder[0]->set_inputs({op});
+    VarPtr output(move(op->outputs_holder[0]));
+    op->set_inputs({source});
+    op->init();
+    if (!source->autograd_alias) {
+        source->autograd_alias = std::make_shared<AutogradAliasState>();
+        source->autograd_alias->own_requires_grad = !source->is_stop_grad()
+            && !source->flag(VarFlags::_requires_grad_disabled);
+    }
+    output->autograd_alias = std::make_shared<AutogradAliasState>();
+    output->autograd_alias->version = source->autograd_alias->version;
+    output->autograd_alias->own_requires_grad = !output->is_stop_grad()
+        && !output->flag(VarFlags::_requires_grad_disabled);
+    return new VarHolder(move(output));
+}
+
+static std::atomic<uint64> scalar_read_storage_epoch{0};
+
+static VarPtr ready_storage_alias_var_impl(Var* original, std::shared_ptr<uint64> alias_version,
+                                           bool physical_window) {
+    original->require_storage("materialized storage alias");
     USER_CHECK(original->num >= 0 && !original->flag(VarFlags::_execution_failed)
             && original->allocator && (original->mem_ptr || !original->size))
         << "rematerialization needs successfully materialized output storage";
@@ -112,23 +387,34 @@ static VarPtr ready_storage_alias_impl(VarHolder* source, bool physical_window) 
 
     // Share mutation detection, not trainability or the source graph's owner.
     ready->autograd_alias = std::make_shared<AutogradAliasState>();
-    ready->autograd_alias->version = source->ensure_autograd_alias()->version;
+    ready->autograd_alias->version = move(alias_version);
     ready->autograd_alias->creation_version = *ready->autograd_alias->version;
     // Complete only this new inputless leaf. Original nodes remain untouched.
     ready->finish_pending_liveness();
     return ready;
 }
 
+static VarPtr ready_storage_alias_impl(VarHolder* source, bool physical_window) {
+    return ready_storage_alias_var_impl(source->var, source->ensure_autograd_alias()->version,
+                                        physical_window);
+}
+
 VarPtr ready_storage_alias(VarHolder* source) {
     return ready_storage_alias_impl(source, false);
 }
 
-extern bool no_grad;
+VarPtr ready_storage_alias_var(Var* original, std::shared_ptr<uint64> alias_version) {
+    return ready_storage_alias_var_impl(original, move(alias_version), false);
+}
+
+DECLARE_RUNTIME_FLAG(bool, no_grad);
 
 VarHolder* VarHolder::physical_storage_window() {
-    USER_CHECK(no_grad && var->is_finished() && var->num > 0
-            && var->allocator && allocation_device(var->allocator).backend == BackendId::Cuda)
-        << "physical storage window requires a materialized CUDA tensor in no_grad mode";
+    var->require_storage("physical storage window");
+    const auto backend = allocation_device(var->allocator).backend;
+    USER_CHECK(runtime_flag_no_grad() && var->is_finished() && var->num > 0
+            && (backend == BackendId::Cuda || backend == BackendId::Rocm))
+        << "physical storage window requires a materialized CUDA or ROCm tensor in no_grad mode";
     for (int axis = 0; axis < var->shape.size(); ++axis)
         USER_CHECK(var->storage_stride(axis) > 0)
             << "physical storage window requires positive strides";
@@ -339,11 +625,39 @@ static inline bool readback_waits_for_devices() {
 
 // Whether the value can be read from host memory without running anything.
 static inline bool host_value_ready(Var* var) {
-    return var->mem_ptr && !var->allocator->is_cuda()
+    return var->is_finished() && var->mem_ptr && !var->allocator->is_cuda()
         && !var->flag(VarFlags::_execution_failed);
 }
 
+static bool array_args_is_contiguous(const ArrayArgs& array) {
+    if (!array.storage_strides.size()) return true;
+    int64 expected = 1;
+    for (int i = int(array.shape.size()) - 1; i >= 0; --i) {
+        if (array.shape[i] != 1 && array.storage_strides[i] != expected) return false;
+        expected *= std::abs(array.shape[i]);
+    }
+    return true;
+}
+
+static unique_ptr<char[]> pack_contiguous_array_args(const ArrayArgs& array, int64 numel) {
+    const int64 dsize = array.dtype.dsize();
+    unique_ptr<char[]> packed(new char[numel * dsize]);
+    const int nd = int(array.shape.size());
+    for (int64 i = 0; i < numel; ++i) {
+        int64 rem = i, src_off = 0;
+        for (int d = nd - 1; d >= 0; --d) {
+            const int64 dim = array.shape[d];
+            src_off += (rem % dim) * array.storage_strides[d];
+            rem /= dim;
+        }
+        std::memcpy(packed.get() + i * dsize,
+                    (const char*)array.ptr + src_off * dsize, dsize);
+    }
+    return packed;
+}
+
 DataView VarHolder::data() {
+    var->require_storage("data access");
     check_backward_storage_read(var);
     note_readback();
     // A host-resident value is read in place: no sync, no GIL release, so the
@@ -371,11 +685,25 @@ DataView VarHolder::data() {
                 sync_owned_vars({snapshot.var}, readback_waits_for_devices(), false);
                 snapshot.var->set_flag(VarFlags::_execution_failed, 0);
 #ifdef HAS_ACCELERATOR
-                migrate_to_cpu(snapshot.var, runtime_executor().allocator);
+                bool cuda_empty_readback = snapshot.var->storage_span_bytes() == 0
+                    && snapshot.var->allocator && snapshot.var->allocator->is_cuda()
+                    && !snapshot.var->allocator->is_managed();
+                if (!cuda_empty_readback)
+                    migrate_to_cpu(snapshot.var, runtime_executor().allocator);
+#else
+                constexpr bool cuda_empty_readback = false;
 #endif
                 if (snapshot.var == var) {
-                    view = {this, snapshot.var->mem_ptr, snapshot.var->shape,
-                            snapshot.var->dtype(), snapshot.var->storage_strides};
+                    if (cuda_empty_readback) {
+                        // Return a NumPy-owned empty host array rather than exposing
+                        // a device pointer through __array_interface__ or detaching
+                        // the tensor's CUDA backing allocation.
+                        view = {nullptr, nullptr, snapshot.var->shape,
+                                snapshot.var->dtype(), {}};
+                    } else {
+                        view = {this, snapshot.var->mem_ptr, snapshot.var->shape,
+                                snapshot.var->dtype(), snapshot.var->storage_strides};
+                    }
                     stable = true;
                 }
             }
@@ -386,6 +714,7 @@ DataView VarHolder::data() {
 }
 
 uint64 VarHolder::raw_ptr() {
+    var->require_storage("raw data pointer");
     note_readback();
     ExecutorEntryScope entry;
     graph_check();
@@ -437,7 +766,18 @@ void VarHolder::write_inplace(ArrayArgs&& array) {
     // read them, which is stream order, not a host-side wait. See the H2D
     // branch in the CUDA backend's copy() for why the difference is 1000x.
     var->note_storage_mutation();
-    backend_copy(var->mem_ptr, dst, array.ptr, {}, size, true);
+    unique_ptr<char[]> packed;
+    const void* src_ptr = array.ptr;
+    if (var->num > 0 && !array_args_is_contiguous(array)) {
+        packed = pack_contiguous_array_args(array, var->num);
+        src_ptr = packed.get();
+    }
+    // sync(false, false) waits for worker submission only. Order the H2D
+    // write between the previous and next users of this storage on their PTDS.
+    const bool handoff = dst.backend != BackendId::Cpu && dst.index >= 0 && dst.index < 64;
+    if (handoff) backend_compute_stream_acquire();
+    backend_copy(var->mem_ptr, dst, src_ptr, {}, size, true);
+    if (handoff) backend_compute_stream_release(1ull << dst.index);
 }
 
 enum class StorageCopy { Direct, Snapshot, NoOp };
@@ -461,16 +801,15 @@ static StorageCopy validate_storage_copy(Var* var, Var* source) {
         std::sort(dimensions.begin(), dimensions.end());
         return dimensions;
     };
-    int64 span = 1;
     bool target_dense = true;
-    if (!var->is_contiguous())
-        for (auto dimension : ordered_dimensions(var)) {
-            USER_CHECK(dimension.first >= span)
-                << "_copy_into needs non-overlapping storage; got strides"
-                << var->storage_strides << "for shape" << var->shape;
-            target_dense = target_dense && dimension.first == span;
-            span += (dimension.second-1) * dimension.first;
-        }
+    if (!var->is_contiguous()) {
+        vector<int64> var_strides(var->shape.size());
+        for (size_t d = 0; d < var->shape.size(); ++d)
+            var_strides[d] = var->storage_stride(d);
+        USER_CHECK(strides_are_non_overlapping(var->shape, var_strides, var->num, target_dense))
+            << "_copy_into needs non-overlapping storage; got strides"
+            << var->storage_strides << "for shape" << var->shape;
+    }
     bool overlap = false;
     if (source->allocator == var->allocator
             && source->allocation == var->allocation) {
@@ -548,6 +887,8 @@ int preserve_step_readers(const vector<VarHolder*>& storages) {
 }
 
 void VarHolder::validate_copy_from(VarHolder* src) {
+    var->require_storage("physical copy validation");
+    src->var->require_storage("physical copy validation");
     // Reject the unsupported transaction before the custom Function can store
     // bytes. Materialize the real root before constructing its temporary alias.
     USER_CHECK(!state_capture || !view || !view->base)
@@ -558,6 +899,25 @@ void VarHolder::validate_copy_from(VarHolder* src) {
     src->sync(false, false);
     validate_logical_copy_alias(this, src);
     (void)validate_storage_copy(var, src->var);
+    if (view && view->base) {
+        for (const auto& step : view->steps) {
+            if (step.kind != VarViewStep::Strided) continue;
+            USER_CHECK(step.axes.size() == step.strides.size() && step.storage_offset >= 0)
+                << "Invalid strided view step";
+            int64 numel = 1;
+            vector<int64> st_vec(step.strides.size());
+            for (size_t d = 0; d < step.axes.size(); ++d) {
+                numel *= step.axes[d];
+                st_vec[d] = step.strides[d];
+            }
+            if (numel > 0) {
+                bool dense_unused = true;
+                USER_CHECK(strides_are_non_overlapping(step.axes, st_vec, numel, dense_unused))
+                    << "Cannot copy into an overlapping strided view; got strides"
+                    << step.strides << "for shape" << step.axes;
+            }
+        }
+    }
 }
 
 void materialize_step_values(const vector<Var*>& roots, bool device_sync) {
@@ -604,14 +964,20 @@ void finish_step_readouts(const vector<VarHolder*>& roots) {
 
 bool try_stage_cuda_step_inputs(const vector<VarHolder*>& targets,
                                 const vector<VarHolder*>& sources, bool resolve_pending) {
-    if (!no_grad || targets.size() != sources.size()
-            || state_capture_active() || graph_capture_active())
+    if (!runtime_flag_no_grad() || targets.size() != sources.size()
+            || state_capture_active() || graph_capture_active()
+            || !runtime_use_cuda() || !backend_graph_supported())
         return false;
     if (targets.empty()) return true;
+    for (size_t i = 0; i < targets.size(); ++i)
+        if (targets[i]->var->is_meta || sources[i]->var->is_meta) return false;
+
+    const BackendId backend = accelerator_backend_id();
+    if (backend == BackendId::Cpu) return false;
 
     async_exec_wait();
     ExecutorEntryScope entry;
-    const Device device{BackendId::Cuda, current_device()};
+    const Device device{backend, current_device()};
     auto ready_on_device = [device](Var* value) {
         if (!value->is_finished() || !value->is_contiguous() || !value->size
                 || !value->mem_ptr || !value->allocator
@@ -715,16 +1081,64 @@ bool commit_shared_updates(const vector<VarHolder*>& targets,
     return true;
 }
 
+// A write into metadata has no bytes to change. Validate its logical contract
+// without submitting the source graph; real destinations cannot read meta data.
+static bool metadata_write(VarHolder* target, VarHolder* source, bool check_autograd = true) {
+    if (!target->var->is_meta) {
+        source->var->require_storage("copy from meta into real tensor");
+        return false;
+    }
+    USER_CHECK(target->var->shape == source->var->shape)
+        << "Meta assignment requires matching shapes";
+    USER_CHECK(target->var->dtype() == source->var->dtype())
+        << "Meta assignment requires matching dtypes";
+    if (check_autograd) target->check_inplace_autograd();
+    target->record_inplace_write();
+    return true;
+}
+
 void VarHolder::copy_into(VarHolder* src, bool sync_src) {
+    if (metadata_write(this, src)) return;
     copy_into_impl(src, sync_src, nullptr);
 }
 
+#if (defined(IS_CUDA) || defined(IS_ROCM)) && !defined(IS_COREX)
+#ifdef IS_ROCM
+EXTERN_LIB void rocm_fill_bytes(void* dst, Device device, int value, size_t size);
+#endif
+
+namespace {
+constexpr BackendId byte_fill_backend =
+#ifdef IS_ROCM
+    BackendId::Rocm;
+#else
+    BackendId::Cuda;
+#endif
+
+void fill_device_bytes(Var* var, int value, const char* trace_name) {
+    const Device device = allocation_device(var->allocator);
+    USER_CHECK(device.backend == byte_fill_backend) << "fill destination left its accelerator";
+    StepTraceDirectOpScope trace(trace_name, device.index, var->size);
+    backend_compute_stream_acquire();
+#ifdef IS_ROCM
+    rocm_fill_bytes(var->mem_ptr, device, value, var->size);
+#else
+    cuda_fill_bytes(var->mem_ptr, device, value, var->size);
+#endif
+    if (device.index >= 0 && device.index < 64)
+        backend_compute_stream_release(1ull << device.index);
+}
+} // namespace
+#endif
+
 bool VarHolder::try_fill_bool_cuda(bool value) {
-#if defined(IS_CUDA) && !defined(IS_COREX)
-    if (!no_grad || state_capture_active() || graph_capture_active()
+    if (var->is_meta) return false;
+#if (defined(IS_CUDA) || defined(IS_ROCM)) && !defined(IS_COREX)
+    if ((!runtime_flag_no_grad() && !var->is_stop_grad())
+            || state_capture_active() || graph_capture_active()
             || var->dtype() != ns_bool || var->num <= 0 || !var->is_contiguous()
             || var->capture_owners || var->flag(VarFlags::_kept)
-            || !var->placement.explicit_backend || var->placement.device.backend != BackendId::Cuda)
+            || !var->placement.explicit_backend || var->placement.device.backend != byte_fill_backend)
         return false;
     ExecutorEntryScope entry;
     if (var->device_id != current_device() || (view && !storage_view_is_physical())
@@ -736,10 +1150,13 @@ bool VarHolder::try_fill_bool_cuda(bool value) {
 
     // A self-copy preserves prior readers, materializes the destination and
     // records one mutation. It never copies bytes or rebinds the storage.
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    if (byte_fill_backend == BackendId::Cuda) {
+        cuda_assert_primary_context(var->device_id);
+    }
+#endif
     copy_into(this, false);
-    const Device device = allocation_device(var->allocator);
-    USER_CHECK(device.backend == BackendId::Cuda) << "bool fill destination left CUDA";
-    cuda_fill_bytes(var->mem_ptr, device, int(value), var->size);
+    fill_device_bytes(var, int(value), "fill_bool");
     return true;
 #else
     (void)value;
@@ -747,9 +1164,48 @@ bool VarHolder::try_fill_bool_cuda(bool value) {
 #endif
 }
 
+bool VarHolder::try_fill_zero_cuda() {
+#if (defined(IS_CUDA) || defined(IS_ROCM)) && !defined(IS_COREX)
+    if ((!runtime_flag_no_grad() && !var->is_stop_grad())
+            || state_capture_active() || graph_capture_active()
+            || var->num <= 0 || !var->is_contiguous()
+            || var->capture_owners || var->flag(VarFlags::_kept)
+            || !var->placement.explicit_backend || var->placement.device.backend != byte_fill_backend)
+        return false;
+    NanoString dt = var->dtype();
+    if (dt != ns_float32 && dt != ns_float16 && dt != ns_bfloat16 && dt != ns_float64
+            && dt != ns_int8 && dt != ns_int16 && dt != ns_int32 && dt != ns_int64
+            && dt != ns_uint8 && dt != ns_bool && dt != ns_complex64 && dt != ns_complex128)
+        return false;
+    ExecutorEntryScope entry;
+    if (var->device_id != current_device() || (view && !storage_view_is_physical())
+            || (var->allocator && !var->allocator->is_cuda()))
+        return false;
+    auto* base = view && view->base ? view->base : this;
+    for (auto* record = base->views; record; record = record->next)
+        if (!record->owner->storage_view_is_physical()) return false;
+
+    // A self-copy preserves prior readers, materializes the destination and
+    // records one mutation; the zero memset is stream-ordered with no sync_all.
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    if (byte_fill_backend == BackendId::Cuda) {
+        cuda_assert_primary_context(var->device_id);
+    }
+#endif
+    copy_into(this, false);
+    fill_device_bytes(var, 0, "fill_zero");
+    return true;
+#else
+    return false;
+#endif
+}
+
 void VarHolder::copy_into_impl(VarHolder* src, bool sync_src,
-        std::unordered_set<std::shared_ptr<uint64>>* logical_versions) {
-    check_inplace_autograd();
+        std::unordered_set<std::shared_ptr<uint64>>* logical_versions,
+        bool check_autograd) {
+    var->require_storage("physical storage copy");
+    src->var->require_storage("physical storage copy");
+    if (check_autograd) check_inplace_autograd();
     ExecutorEntryScope entry;
     // Preserve saved values before a physical write can invalidate their
     // recomputation inputs. Holder sinks may have fused those values away.
@@ -768,6 +1224,15 @@ void VarHolder::copy_into_impl(VarHolder* src, bool sync_src,
            "bytes; this one has never been executed";
     validate_logical_copy_alias(this, src);
     auto plan = validate_storage_copy(var, src->var);
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    if (accelerator_backend_id() == BackendId::Cuda) {
+        if (var->allocator && var->allocator->is_cuda()) {
+            cuda_assert_primary_context(var->device_id < 0 ? 0 : var->device_id);
+        } else if (src->var->allocator && src->var->allocator->is_cuda()) {
+            cuda_assert_primary_context(src->var->device_id < 0 ? 0 : src->var->device_id);
+        }
+    }
+#endif
     record_inplace_write_impl(logical_versions);
     if (plan == StorageCopy::NoOp) return;
     // A strided source -- a channels-last activation read as NCHW, a
@@ -806,6 +1271,28 @@ void VarHolder::copy_into_impl(VarHolder* src, bool sync_src,
     };
     auto destination_device = device_of(var);
     auto source_device = device_of(src->var);
+    uint64 copy_devices = 0;
+    if (destination_device.backend != BackendId::Cpu
+            && destination_device.index >= 0 && destination_device.index < 64)
+        copy_devices |= (1ull << destination_device.index);
+    if (source_device.backend != BackendId::Cpu
+            && source_device.index >= 0 && source_device.index < 64)
+        copy_devices |= (1ull << source_device.index);
+    struct CopyStreamGuard {
+        uint64 devices;
+        explicit CopyStreamGuard(uint64 devs) : devices(devs) {
+            if (devices) backend_compute_stream_acquire();
+        }
+        ~CopyStreamGuard() {
+            if (devices) {
+                try { backend_compute_stream_release(devices); } catch (...) {}
+            }
+        }
+    } copy_stream_guard(copy_devices);
+    const int trace_dev = destination_device.backend != BackendId::Cpu
+        ? destination_device.index
+        : (source_device.backend != BackendId::Cpu ? source_device.index : -1);
+    StepTraceDirectOpScope copy_trace("copy_into", trace_dev, var->size);
     if (var->is_contiguous()) {
         backend_copy(var->mem_ptr, destination_device,
                      src->var->mem_ptr, source_device, var->size, true);
@@ -881,8 +1368,14 @@ void VarHolder::set_data(ArrayArgs&& array) {
     migrate_to_cpu(var, runtime_executor().allocator);
 #endif
     var->note_storage_mutation();
+    unique_ptr<char[]> packed;
+    const void* src_ptr = array.ptr;
+    if (var->num > 0 && !array_args_is_contiguous(array)) {
+        packed = pack_contiguous_array_args(array, var->num);
+        src_ptr = packed.get();
+    }
     if (var->is_contiguous()) {
-        std::memcpy(var->mem_ptr, array.ptr, size);
+        std::memcpy(var->mem_ptr, src_ptr, size);
     } else {
         for (int64 i=0; i<var->num; ++i) {
             int64 remainder=i, offset=0;
@@ -891,7 +1384,7 @@ void VarHolder::set_data(ArrayArgs&& array) {
                 remainder /= var->shape[d];
             }
             std::memcpy((char*)var->mem_ptr+offset*var->dsize(),
-                        (const char*)array.ptr+i*var->dsize(), var->dsize());
+                        (const char*)src_ptr+i*var->dsize(), var->dsize());
         }
     }
 }
@@ -911,7 +1404,13 @@ VarHolder::VarHolder(VarPtr&& v) {
 }
 
 VarHolder::VarHolder(VarHolder* v) : var(v->var) {
-    own_holder();
+    // The source is freed without a destructor below. Unlink it while its
+    // address is valid, then publish this replacement without changing Var
+    // liveness. An explicitly released source must remain unpublished.
+    if (v->var_holder_prev) {
+        v->release_holder();
+        own_holder();
+    }
     runtime_holder_state().replace(v->holder_link, holder_link,
                                    v->pending_link, pending_link, this);
     capture_record = v->capture_record;
@@ -937,10 +1436,9 @@ static inline void unlink_from_hold_vars(VarHolder* self) {
 
 void VarHolder::release_from_holders() {
     if (PREDICT_BRANCH_NOT_TAKEN(!var)) return;
-    if (runtime_holder_state().contains(holder_link)) {
+    if (runtime_holder_state().contains(holder_link))
         unlink_from_hold_vars(this);
-        release_holder();
-    }
+    release_holder();
 }
 
 static auto make_array_from_pyobj = op_constructor<VarPtr, PyObject*>("array");
@@ -952,8 +1450,40 @@ static auto make_transpose_view = op_constructor<VarPtr, Var*, NanoVector>("tran
 static auto make_storage_reshape = op_constructor<VarPtr, Var*, NanoVector>("reshape");
 static auto make_storage_broadcast = op_constructor<VarPtr, Var*, NanoVector, NanoVector>("broadcast_to");
 static auto make_dtype_view = op_constructor<VarPtr, Var*, NanoVector, NanoString>("reinterpret_view");
+static auto make_strided_view = op_constructor<VarPtr, Var*, NanoVector, NanoVector, int64, int64>("strided_view");
+static auto make_strided_view_grad = op_constructor<VarPtr, Var*, Var*, NanoVector, NanoVector, int64, NanoVector, int64, int64>("strided_view");
+static VarPtr flat_typed_view(Var* value, NanoString target_dtype) {
+    auto dense = contiguous_storage(value);
+    if (target_dtype == ns_void || target_dtype == dense->dtype())
+        return make_storage_reshape(dense.ptr, NanoVector({dense->num}));
+    int64 total_bytes = dense->num * static_cast<int64>(dense->dsize());
+    int64 elem_bytes = static_cast<int64>(target_dtype.dsize());
+    USER_CHECK(elem_bytes > 0) << "Invalid reinterpret target dtype";
+    int64 typed_elems = total_bytes / elem_bytes;
+    int64 used_bytes = typed_elems * elem_bytes;
+    if (used_bytes == total_bytes)
+        return make_dtype_view(dense.ptr, NanoVector({typed_elems}), target_dtype);
+    auto u8 = make_dtype_view(dense.ptr, NanoVector({total_bytes}), ns_uint8);
+    VarSlices vs(1);
+    vs.slices[0].slice = Slice{0, used_bytes, 1, 0};
+    auto prefix = make_getitem(u8.ptr, move(vs));
+    return make_dtype_view(prefix.ptr, NanoVector({typed_elems}), target_dtype);
+}
+
 static VarPtr apply_view_step(Var* value, const VarViewStep& step,
                              bool physical = false) {
+    if (step.kind == VarViewStep::Strided) {
+        if (step.dtype != ns_void && step.dtype != value->dtype()) {
+            auto reinterp = flat_typed_view(value, step.dtype);
+            auto result = make_strided_view(
+                reinterp.ptr, NanoVector(step.axes), NanoVector(step.strides),
+                step.storage_offset, -1);
+            result.set_stop_grad(true);
+            return result;
+        }
+        return make_strided_view(value, NanoVector(step.axes), NanoVector(step.strides),
+                                 step.storage_offset, -1);
+    }
     if (step.kind == VarViewStep::Expand)
         return make_storage_broadcast(value, NanoVector(step.axes), NanoVector());
     if (step.kind == VarViewStep::Reshape)
@@ -1027,6 +1557,186 @@ PyObject* VarHolder::view_base_object() {
     return owner;
 }
 
+PyObject* VarHolder::storage_view_base_object() {
+    PyObject* owner = (view && view->base && view->base->python_owner)
+        ? view->base->python_owner : Py_None;
+    Py_INCREF(owner);
+    return owner;
+}
+
+VarHolder* VarHolder::storage_flat_view() {
+    if (!var->is_finished() || (!var->mem_ptr && var->size)) {
+        ExecutorEntryScope entry;
+        runtime_executor().run_sync({var}, false, false);
+    }
+    if (!var->mem_ptr || !var->allocator) {
+        NanoVector flat_shape;
+        flat_shape.push_back(var->num);
+        return new VarHolder(make_storage_reshape(var, flat_shape));
+    }
+    size_t dsize = var->dsize();
+    size_t span = (size_t)var->storage_span_bytes();
+    size_t total_bytes = span > 0 ? (var->storage_offset_bytes + span) : 0;
+    {
+        std::lock_guard<std::mutex> guard(share_ring_mutex());
+        if (var->storage && var->storage->capacity_bytes >= 0) {
+            total_bytes = std::max(total_bytes, static_cast<size_t>(var->storage->capacity_bytes));
+        } else if (var->storage_capacity_bytes >= 0) {
+            total_bytes = std::max(total_bytes, static_cast<size_t>(var->storage_capacity_bytes));
+        }
+        for (Var* peer = var->share_next; peer && peer != var; peer = peer->share_next) {
+            if (peer->storage && peer->storage->capacity_bytes >= 0)
+                total_bytes = std::max(total_bytes, static_cast<size_t>(peer->storage->capacity_bytes));
+            else if (peer->storage_capacity_bytes >= 0)
+                total_bytes = std::max(total_bytes, static_cast<size_t>(peer->storage_capacity_bytes));
+            size_t peer_span = (size_t)peer->storage_span_bytes();
+            if (peer_span > 0)
+                total_bytes = std::max(total_bytes, peer->storage_offset_bytes + peer_span);
+        }
+    }
+    if (total_bytes == 0) {
+        NanoVector flat_shape;
+        flat_shape.push_back(0);
+        return new VarHolder(make_storage_reshape(var, flat_shape));
+    }
+    if (var->storage_offset_bytes == 0 && var->is_contiguous() && var->shape.size() == 1
+            && total_bytes == span) {
+        return new VarHolder(ready_storage_alias(this));
+    }
+    NanoVector flat_shape;
+    NanoString dt = var->dtype();
+    if (dsize > 0 && total_bytes % dsize == 0) {
+        flat_shape.push_back((int64)(total_bytes / dsize));
+    } else {
+        dt = ns_uint8;
+        flat_shape.push_back((int64)total_bytes);
+    }
+    {
+        VarPtr flat(flat_shape, dt);
+        const int64 rel_to_base = -static_cast<int64>(var->storage_offset_bytes);
+        if (materialize_shared_storage_alias(
+                flat.ptr, var, rel_to_base,
+                /*share_version=*/true, /*inherit_placement=*/true)) {
+            flat->set_stop_grad();
+            flat->autograd_alias = std::make_shared<AutogradAliasState>();
+            flat->autograd_alias->version = ensure_autograd_alias()->version;
+            flat->autograd_alias->creation_version = *flat->autograd_alias->version;
+            flat->finish_pending_liveness();
+            return new VarHolder(move(flat));
+        }
+    }
+    return new VarHolder(ready_storage_alias(this));
+}
+
+static bool shares_physical_storage(Var* value, Var* base);
+
+static bool matches_channels_last_strides(const Var* var) {
+    int rank = var->shape.size();
+    if ((rank != 4 && rank != 5) || (int)var->storage_strides.size() != rank)
+        return false;
+    int64 c = var->shape[1];
+    if (rank == 4) {
+        int64 h = var->shape[2], w = var->shape[3];
+        int64 exp[4] = {h * w * c, 1, w * c, c};
+        for (int i = 0; i < 4; ++i)
+            if (var->shape[i] > 1 && var->storage_strides[i] != exp[i]) return false;
+        return true;
+    }
+    int64 d = var->shape[2], h = var->shape[3], w = var->shape[4];
+    int64 exp[5] = {d * h * w * c, 1, h * w * c, w * c, c};
+    for (int i = 0; i < 5; ++i)
+        if (var->shape[i] > 1 && var->storage_strides[i] != exp[i]) return false;
+    return true;
+}
+
+bool VarHolder::reanchor_views_to_flat(VarHolder* flat) {
+    if (!flat || flat == this || view) return false;
+    if (!var->is_finished() || !flat->var->is_finished()) {
+        ExecutorEntryScope entry;
+        vector<Var*> to_sync;
+        if (!var->is_finished()) to_sync.push_back(var);
+        if (!flat->var->is_finished()) to_sync.push_back(flat->var);
+        for (auto* w = views; w; w = w->next)
+            if (w->owner && w->owner->var && !w->owner->var->is_finished())
+                to_sync.push_back(w->owner->var);
+        if (!to_sync.empty())
+            runtime_executor().run_sync(to_sync, false, false);
+    } else if (views) {
+        vector<Var*> to_sync;
+        for (auto* w = views; w; w = w->next)
+            if (w->owner && w->owner->var && !w->owner->var->is_finished())
+                to_sync.push_back(w->owner->var);
+        if (!to_sync.empty()) {
+            ExecutorEntryScope entry;
+            runtime_executor().run_sync(to_sync, false, false);
+        }
+    }
+    if (!shares_physical_storage(var, flat->var)) return false;
+    if (!flat->var->is_contiguous() || flat->var->shape.size() != 1) return false;
+    if (flat->var->dtype() != var->dtype()) return false;
+    vector<VarViewStep> prefix;
+    size_t dsize = var->dsize();
+    if (dsize == 0 || var->storage_offset_bytes % dsize != 0) return false;
+    int64 off = (int64)(var->storage_offset_bytes / dsize);
+    if (off > 0 || var->num != flat->var->num) {
+        VarSlices slices(1);
+        slices.slices[0].slice = Slice{off, off + var->num, 1, 0};
+        prefix.emplace_back(move(slices));
+    }
+    if (var->is_contiguous()) {
+        if (var->shape.size() != 1)
+            prefix.emplace_back(VarViewStep::Reshape, NanoVector(var->shape));
+    } else if (matches_channels_last_strides(var)) {
+        if (var->shape.size() == 4) {
+            NanoVector nhwc;
+            nhwc.push_back(var->shape[0]);
+            nhwc.push_back(var->shape[2]);
+            nhwc.push_back(var->shape[3]);
+            nhwc.push_back(var->shape[1]);
+            NanoVector perm;
+            perm.push_back(0); perm.push_back(3); perm.push_back(1); perm.push_back(2);
+            prefix.emplace_back(VarViewStep::Reshape, move(nhwc));
+            prefix.emplace_back(move(perm));
+        } else {
+            NanoVector ndhwc;
+            ndhwc.push_back(var->shape[0]);
+            ndhwc.push_back(var->shape[2]);
+            ndhwc.push_back(var->shape[3]);
+            ndhwc.push_back(var->shape[4]);
+            ndhwc.push_back(var->shape[1]);
+            NanoVector perm;
+            perm.push_back(0); perm.push_back(4); perm.push_back(1); perm.push_back(2); perm.push_back(3);
+            prefix.emplace_back(VarViewStep::Reshape, move(ndhwc));
+            prefix.emplace_back(move(perm));
+        }
+    } else if (views) {
+        return false;
+    }
+    for (auto* w = views; w; ) {
+        auto* next = w->next;
+        if (!prefix.empty()) {
+            vector<VarViewStep> combined;
+            combined.reserve(prefix.size() + w->steps.size());
+            for (const auto& s : prefix) combined.push_back(s);
+            for (auto& s : w->steps) combined.push_back(move(s));
+            w->steps = move(combined);
+        }
+        w->base = flat;
+        w->prev = nullptr;
+        w->next = flat->views;
+        if (flat->views) flat->views->prev = w;
+        flat->views = w;
+        w->physical_storage = w->physical_storage
+            && w->owner && shares_physical_storage(w->owner->var, flat->var);
+        Py_XDECREF(w->base_owner);
+        w->base_owner = nullptr;
+        if (w->owner) w->owner->retain_python_view_base();
+        w = next;
+    }
+    views = nullptr;
+    return true;
+}
+
 void VarHolder::drop_view() {
     if (!view) return;
     auto* previous = view;
@@ -1037,9 +1747,8 @@ void VarHolder::drop_view() {
     delete previous;
 }
 
-static bool shares_physical_storage(Var* value, Var* base) {
-    // A pending share_with link is positive evidence before allocation. Two
-    // null pointers are not; after execution allocation identity is decisive.
+static bool shares_physical_storage_unlocked(Var* value, Var* base) {
+    if (!value || !base) return false;
     Var* slow = value;
     Var* fast = value;
     while (value) {
@@ -1057,14 +1766,27 @@ static bool shares_physical_storage(Var* value, Var* base) {
     return false;
 }
 
+static bool shares_physical_storage(Var* value, Var* base) {
+    // A pending share_with link is positive evidence before allocation. Two
+    // null pointers are not; after execution allocation identity is decisive.
+    std::unique_lock<std::mutex> ring_lock(share_ring_mutex(), std::defer_lock);
+    if (async_exec_inflight.load(std::memory_order_acquire) != 0)
+        ring_lock.lock();
+    return shares_physical_storage_unlocked(value, base);
+}
+
 bool VarHolder::same_step_storage(VarHolder* other) {
     Var* reference = other->var;
-    if (!reference->mem_ptr || !reference->allocator
-            || var->shape != reference->shape || var->dtype() != reference->dtype())
+    if (var->shape != reference->shape || var->dtype() != reference->dtype())
         return false;
     for (int axis = 0; axis < var->shape.size(); ++axis)
         if (var->storage_stride(axis) != reference->storage_stride(axis)) return false;
 
+    std::unique_lock<std::mutex> ring_lock(share_ring_mutex(), std::defer_lock);
+    if (async_exec_inflight.load(std::memory_order_acquire) != 0)
+        ring_lock.lock();
+    if (!reference->mem_ptr || !reference->allocator)
+        return false;
     Var* current = var;
     Var* fast = current;
     while (current) {
@@ -1086,11 +1808,31 @@ bool VarHolder::storage_view_is_physical() {
     return !view->base || shares_physical_storage(var, view->base->var);
 }
 
+static bool autograd_alias_reaches(VarHolder* holder, VarHolder* base) {
+    if (!holder || !base) return false;
+    auto base_state = base->var->autograd_alias;
+    auto slow = holder->var->autograd_alias;
+    if (!slow || !base_state) return true;
+    auto fast = slow;
+    while (slow) {
+        if (slow == base_state) return true;
+        slow = slow->source;
+        if (fast) fast = fast->source;
+        if (fast) {
+            if (fast == base_state) return true;
+            fast = fast->source;
+        }
+        if (slow && slow == fast) return false;
+    }
+    return false;
+}
+
 bool VarHolder::view_base_is_trainable_leaf() {
     if (!view) return false;
     auto* owner = this;
     while (owner->view && owner->view->base)
         owner = owner->view->base;
+    if (owner != this && !autograd_alias_reaches(this, owner)) return false;
     Var* base = owner->var;
     if (owner->view) {
         // A Python owner may expire while the differentiable view still owns
@@ -1109,6 +1851,7 @@ bool VarHolder::view_base_is_trainable_leaf() {
                         || producer->is_op(op_ids::transpose())
                         || dynamic_cast<FuseTransposeOp*>(producer)
                         || producer->is_op(op_ids::broadcast_to())
+                        || producer->is_storage_view()
                         || constructor_view)
                     || producer->_inputs.empty())
                 break;
@@ -1136,7 +1879,6 @@ void VarHolder::orphan_views() {
     views = nullptr;
 }
 
-extern bool no_grad;
 VarHolder* VarHolder::set_view_of(VarHolder* base, VarSlices&& slices,
                                 bool inherit_requires_grad) {
     drop_view();
@@ -1150,7 +1892,7 @@ VarHolder* VarHolder::set_view_of(VarHolder* base, VarSlices&& slices,
         // A view whose creation recorded no edge can inherit a later source
         // activation. Its public flag must not create an accumulator or turn
         // an already constructed consumer into a recorded edge.
-        bool unrecorded = no_grad || !enabled;
+        bool unrecorded = runtime_flag_no_grad() || !enabled;
         if (unrecorded && var->is_stop_grad()
                 && (var->dtype().is_float() || var->dtype().is_complex()))
             start_grad();
@@ -1162,7 +1904,8 @@ VarHolder* VarHolder::set_view_of(VarHolder* base, VarSlices&& slices,
     return this;
 }
 
-void VarHolder::attach_view(VarHolder* base, VarViewStep final_step) {
+void VarHolder::attach_view(VarHolder* base, VarViewStep final_step,
+                            VarHolder* grad_source) {
     // Flatten: a view of a view is recorded against the root, so that the
     // intermediates of `y[1][2]` are free to die with the expression.
     bool physical = shares_physical_storage(var, base->var)
@@ -1176,17 +1919,18 @@ void VarHolder::attach_view(VarHolder* base, VarViewStep final_step) {
     }
     if (root == this) return;
     if (autograd_policy.stop_outputs_when_inputs_stopped) {
-        auto source = base->ensure_autograd_alias();
+        VarHolder* alias_src = grad_source ? grad_source : base;
+        auto source = alias_src->ensure_autograd_alias();
         auto state = std::make_shared<AutogradAliasState>();
         state->source = source;
-        state->version = source->version;
+        state->version = base->ensure_autograd_alias()->version;
         state->custom_backward_view = source->custom_backward_view;
         state->creation_version = source->custom_backward_view
             ? source->creation_version : *state->version;
-        state->created_without_grad = no_grad;
-        state->recorded_view_history = !no_grad && backward_grad_fn(var);
-        state->source_edge_enabled = base->get_requires_grad();
-        state->inherit_requires_grad = no_grad || !base->get_requires_grad();
+        state->created_without_grad = runtime_flag_no_grad();
+        state->recorded_view_history = !runtime_flag_no_grad() && backward_grad_fn(var);
+        state->source_edge_enabled = alias_src->get_requires_grad();
+        state->inherit_requires_grad = runtime_flag_no_grad() || !alias_src->get_requires_grad();
         state->own_requires_grad = !state->inherit_requires_grad && get_requires_grad();
         var->autograd_alias = move(state);
         if (var->autograd_alias->inherit_requires_grad) {
@@ -1203,7 +1947,19 @@ void VarHolder::attach_view(VarHolder* base, VarViewStep final_step) {
         }
     }
     steps.push_back(move(final_step));
-    view = new VarView{root, this, move(steps), nullptr, root->views, physical};
+    size_t phys_step_off = 0;
+    int64 phys_root_bytes = -1;
+    if (!physical) {
+        if (base->view && shares_physical_storage(var, base->var)) {
+            phys_step_off = base->view->physical_step_offset;
+            phys_root_bytes = base->view->physical_root_bytes;
+        } else {
+            phys_step_off = steps.size();
+            phys_root_bytes = var->num * static_cast<int64>(var->dsize());
+        }
+    }
+    view = new VarView{root, this, move(steps), nullptr, root->views, physical,
+                       phys_step_off, phys_root_bytes};
     if (root->views) root->views->prev = view;
     root->views = view;
     retain_python_view_base();
@@ -1242,29 +1998,36 @@ bool VarHolder::is_last2_transpose_view() {
 VarHolder* VarHolder::set_storage_view_of(VarHolder* base, bool expand) {
     USER_CHECK(base) << "Storage view requires a source";
     drop_view();
+    NanoVector target_shape(var->shape);
+    if (!expand && var->has_dynamic_shape()) {
+        if (auto* prod = dynamic_cast<ReshapeOp*>(var->input()))
+            target_shape = prod->shape;
+    }
     attach_view(base, VarViewStep(expand ? VarViewStep::Expand : VarViewStep::Reshape,
-                                  NanoVector(var->shape)));
+                                  move(target_shape)));
     return this;
 }
 
-VarHolder* VarHolder::set_dtype_view_of(VarHolder* base) {
+VarHolder* VarHolder::set_dtype_view_of(VarHolder* base, bool preserve_grad) {
     USER_CHECK(base && shares_physical_storage(var, base->var))
         << "dtype view requires shared physical storage";
     drop_view();
     attach_view(base, VarViewStep(NanoVector(var->shape), var->dtype()));
-    // Tensor.view(dtype) shares the mutation version but has no autograd
-    // relationship, even for a same-dtype view of a trainable source.
-    if (var->autograd_alias) {
-        auto state = var->autograd_alias;
-        state->source.reset();
-        state->inherit_requires_grad = false;
-        state->own_requires_grad = false;
-        state->created_without_grad = false;
-        state->recorded_view_history = false;
-        state->source_edge_enabled = false;
+    if (!preserve_grad) {
+        // Tensor.view(dtype) shares the mutation version but has no autograd
+        // relationship, even for a same-dtype view of a trainable source.
+        if (var->autograd_alias) {
+            auto state = var->autograd_alias;
+            state->source.reset();
+            state->inherit_requires_grad = false;
+            state->own_requires_grad = false;
+            state->created_without_grad = false;
+            state->recorded_view_history = false;
+            state->source_edge_enabled = false;
+        }
+        var->set_flag(VarFlags::_unrecorded_view, 0);
+        stop_grad();
     }
-    var->set_flag(VarFlags::_unrecorded_view, 0);
-    stop_grad();
     return this;
 }
 
@@ -1272,8 +2035,76 @@ VarHolder* VarHolder::storage_permute(NanoVector axes) {
     return new VarHolder(storage_view_transpose(grad_input(), axes));
 }
 
+static bool axes_swap_last2(const NanoVector& axes) {
+    const int rank = static_cast<int>(axes.size());
+    if (rank < 2) return false;
+    for (int i = 0; i < rank - 2; ++i)
+        if (axes[i] != i) return false;
+    return axes[rank - 2] == rank - 1 && axes[rank - 1] == rank - 2;
+}
+
+static Var* unwrap_pending_last2_transpose(Var* v) {
+    if (!v || v->is_finished() || !v->input() || v->num <= 0
+            || !v->is_contiguous() || v->shape.size() < 2)
+        return nullptr;
+    const size_t ndim = v->shape.size();
+    Var* base = nullptr;
+    Op* prod = v->input();
+    if (auto* tp = dynamic_cast<TransposeOp*>(prod)) {
+        if (!tp->storage_view && axes_swap_last2(tp->axes))
+            base = tp->x;
+    } else if (auto* r_out = dynamic_cast<ReshapeOp*>(prod)) {
+        Var* mid = r_out->x;
+        if (mid && !mid->is_finished() && mid->input() && mid->is_contiguous()
+                && (v->is_stop_grad() || !mid->is_stop_grad())) {
+            if (auto* tp = dynamic_cast<TransposeOp*>(mid->input())) {
+                if (!tp->storage_view && axes_swap_last2(tp->axes)
+                        && tp->x && !tp->x->is_finished() && tp->x->input()
+                        && tp->x->is_contiguous()
+                        && (v->is_stop_grad() || !tp->x->is_stop_grad())) {
+                    if (auto* r_in = dynamic_cast<ReshapeOp*>(tp->x->input())) {
+                        Var* cand = r_in->x;
+                        const size_t tr = tp->axes.size();
+                        if (cand && cand->shape.size() == ndim
+                                && tp->x->shape[tr - 2] == cand->shape[ndim - 2]
+                                && tp->x->shape[tr - 1] == cand->shape[ndim - 1]) {
+                            base = cand;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (!base || base->shape.size() != ndim || base->dtype() != v->dtype()
+            || !base->is_contiguous() || base->num != v->num
+            || base->placement != v->placement
+            || (!v->is_stop_grad() && base->is_stop_grad()))
+        return nullptr;
+    for (size_t i = 0; i + 2 < ndim; ++i)
+        if (base->shape[i] != v->shape[i]) return nullptr;
+    if (base->shape[ndim - 2] != v->shape[ndim - 1]
+            || base->shape[ndim - 1] != v->shape[ndim - 2])
+        return nullptr;
+    if (auto ver = base->peek_storage_version()) {
+        if (ver->externally_visible.load(std::memory_order_relaxed))
+            return nullptr;
+    }
+    return base;
+}
+
 VarHolder* VarHolder::transpose_view_base() {
     USER_CHECK(is_last2_transpose_view()) << "tensor is not a live last-two-axis transpose view";
+    // When this view's current pending graph node is already a contiguous
+    // last-2-axis transpose of `base` (already refreshed by refresh_views on
+    // any base reassignment), return a zero-copy reshape alias of `base`
+    // directly instead of replaying every earlier view step (which would
+    // duplicate an upstream permute/slice chain).
+    if (Var* base = unwrap_pending_last2_transpose(var)) {
+        if (var->is_stop_grad() && !base->is_stop_grad())
+            return new VarHolder(jittor::detach(base));
+        static auto make_reshape = op_constructor<VarPtr, Var*, NanoVector>("reshape");
+        return new VarHolder(make_reshape(base, base->shape));
+    }
     VarPtr value(view->base->var);
     // Give the Python result its own Var/holder identity. The full basic view
     // aliases storage without stealing the source Var's holder back-pointer.
@@ -1281,7 +2112,22 @@ VarHolder* VarHolder::transpose_view_base() {
         value = make_getitem(value.ptr, VarSlices(0));
     for (size_t i=0; i+1<view->steps.size(); ++i)
         value = apply_view_step(value.ptr, view->steps[i]);
+    if (var->is_stop_grad() && !value->is_stop_grad())
+        value = jittor::detach(value.ptr);
     return new VarHolder(move(value));
+}
+
+bool VarHolder::is_pending_last2_transpose() {
+    return !is_view() && unwrap_pending_last2_transpose(var) != nullptr;
+}
+
+VarHolder* VarHolder::pending_last2_transpose_base() {
+    Var* base = is_view() ? nullptr : unwrap_pending_last2_transpose(var);
+    USER_CHECK(base) << "tensor is not a pending last-two-axis transpose";
+    if (var->is_stop_grad() && !base->is_stop_grad())
+        return new VarHolder(jittor::detach(base));
+    static auto make_reshape = op_constructor<VarPtr, Var*, NanoVector>("reshape");
+    return new VarHolder(make_reshape(base, base->shape));
 }
 
 NanoVector VarHolder::transpose_view_axes() {
@@ -1333,6 +2179,25 @@ VarHolder* VarHolder::transpose_view_source() {
 // size [x_items(0) == y_items(1152)]"). Slices are left alone: they were
 // already only ever recorded against a compatible shape.
 static bool view_step_fits(Var* value, const VarViewStep& step) {
+    if (step.kind == VarViewStep::Strided) {
+        if (step.axes.size() != step.strides.size() || step.storage_offset < 0)
+            return false;
+        bool empty = false;
+        int64 hi = step.storage_offset;
+        for (int i = 0; i < (int)step.axes.size(); ++i) {
+            if (step.axes[i] == 0) empty = true;
+            if (step.axes[i] > 1) hi += (step.axes[i] - 1) * step.strides[i];
+        }
+        if (empty) return true;
+        NanoString step_dtype = (step.dtype != ns_void) ? step.dtype : value->dtype();
+        int64 elem_bytes = static_cast<int64>(step_dtype.dsize());
+        if (elem_bytes <= 0) return false;
+        int64 total_bytes = (step_dtype != value->dtype())
+            ? value->num * static_cast<int64>(value->dsize())
+            : value->storage_span_bytes();
+        int64 max_elems = total_bytes / elem_bytes;
+        return hi < max_elems;
+    }
     if (step.kind == VarViewStep::Reinterpret) {
         int64 target = 1;
         for (int i=0; i<(int)step.axes.size(); ++i) target *= step.axes[i];
@@ -1357,7 +2222,19 @@ static bool view_step_fits(Var* value, const VarViewStep& step) {
     // from ever reaching the base again -- no error, no warning.
     if (step.kind == VarViewStep::Reshape) {
         int64 target = 1;
-        for (int i = 0; i < (int)step.axes.size(); i++) target *= step.axes[i];
+        int neg_dims = 0;
+        for (int i = 0; i < (int)step.axes.size(); i++) {
+            if (step.axes[i] < 0) {
+                ++neg_dims;
+            } else {
+                target *= step.axes[i];
+            }
+        }
+        if (neg_dims > 1) return false;
+        if (neg_dims == 1) {
+            if (value->num == 0) return true;
+            return target > 0 && (value->num % target) == 0;
+        }
         return target == value->num;
     }
     // Expand: the target is still usable when, aligned from the right, every
@@ -1366,7 +2243,9 @@ static bool view_step_fits(Var* value, const VarViewStep& step) {
     int extra = (int)step.axes.size() - (int)value->shape.size();
     if (extra < 0) return false;
     for (int i = 0; i < (int)value->shape.size(); i++)
-        if (value->shape[i] != step.axes[i + extra] && value->shape[i] != 1)
+        if (step.axes[i + extra] >= 0
+                && value->shape[i] != step.axes[i + extra]
+                && value->shape[i] != 1)
             return false;
     return true;
 }
@@ -1400,6 +2279,7 @@ void VarHolder::refresh_transpose_views(bool preserve_grad_policy, VarView* only
         bool rebase = state && !state->created_without_grad && state->source
             && (state->recorded_view_history || state->source->requires_grad())
             && state->creation_version != *state->version;
+        bool freeze_edge = rebase && state->recorded_view_history && !get_requires_grad();
         // Rebuilding a view after an unrecorded store is graph bookkeeping,
         // not a new user operation under that store's no-grad scope. Views
         // originally created with recording enabled keep a recorded producer.
@@ -1408,17 +2288,16 @@ void VarHolder::refresh_transpose_views(bool preserve_grad_policy, VarView* only
             Var* source;
             bool disabled;
             RecordingScope(bool record, Var* source, bool freeze_edge)
-                : previous(no_grad), source(source),
+                : previous(runtime_flag_no_grad()), source(source),
                   disabled(source->flag(VarFlags::_requires_grad_disabled)) {
-                if (record) no_grad = false;
+                if (record) runtime_flag_no_grad() = false;
                 if (freeze_edge) source->set_flag(VarFlags::_requires_grad_disabled);
             }
             ~RecordingScope() {
                 source->set_flag(VarFlags::_requires_grad_disabled, disabled);
-                no_grad = previous;
+                runtime_flag_no_grad() = previous;
             }
-        } recording(rebase, var, rebase && state->recorded_view_history
-                    && !get_requires_grad());
+        } recording(rebase, var, freeze_edge);
         VarPtr value(var);
         bool fits = true;
         bool physical = !view || view->physical_storage;
@@ -1427,8 +2306,17 @@ void VarHolder::refresh_transpose_views(bool preserve_grad_policy, VarView* only
                 fits = false;
                 break;
             }
-            VarPtr next_value = apply_view_step(value.ptr, step,
-                                                record->physical_storage);
+            VarPtr next_value;
+            if (freeze_edge && !var->is_stop_grad()) {
+                // Snapshot the disabled source edge without permanently stopping
+                // the recorded view. Otherwise rebind_view_result must clone a
+                // stopped value and the alias becomes a new backward leaf.
+                AutogradPolicyOverride keep_producer(
+                    {false, autograd_policy.preserve_requires_grad_on_assignment});
+                next_value = apply_view_step(value.ptr, step, record->physical_storage);
+            } else {
+                next_value = apply_view_step(value.ptr, step, record->physical_storage);
+            }
             physical = physical && shares_physical_storage(next_value.ptr, value.ptr);
             value = move(next_value);
         }
@@ -1477,6 +2365,82 @@ static VarPtr view_assignment_value(Var* base, const vector<VarViewStep>& steps,
             for (int j=0; j<axes.size(); ++j) inverse_values[axes[j]] = j;
             NanoVector inverse = NanoVector::make(inverse_values.data(), inverse_values.size());
             updated = make_transpose_view(value, move(inverse));
+        } else if (steps[i].kind == VarViewStep::Strided) {
+            const auto& step = steps[i];
+            USER_CHECK(step.axes.size() == step.strides.size() && step.storage_offset >= 0)
+                << "Invalid strided view writeback step";
+            if (value->num == 0) {
+                updated = target;
+            } else {
+                vector<int64> st_vec(step.strides.size());
+                for (size_t d = 0; d < step.strides.size(); ++d) st_vec[d] = step.strides[d];
+                bool dense_unused = true;
+                USER_CHECK(strides_are_non_overlapping(step.axes, st_vec, value->num, dense_unused))
+                    << "Cannot write to a strided view with overlapping storage; got strides"
+                    << step.strides << "for shape" << step.axes;
+                int64 hi = step.storage_offset;
+                for (size_t d = 0; d < step.axes.size(); ++d)
+                    if (step.axes[d] > 1) hi += (step.axes[d] - 1) * step.strides[d];
+                NanoString step_dtype = (step.dtype != ns_void) ? step.dtype : target->dtype();
+                if (step_dtype == target->dtype()) {
+                    USER_CHECK(hi < target->num)
+                        << "Strided view writeback offset" << hi << "exceeds target size" << target->num;
+                    auto out_pos = strided_flat_offsets(
+                        step.axes, step.strides, step.storage_offset, target);
+                    auto flat_target = make_storage_reshape(
+                        contiguous_storage(target).ptr, NanoVector({target->num}));
+                    auto flat_value = make_storage_reshape(
+                        contiguous_storage(value).ptr, NanoVector({value->num}));
+                    VarSlices vs(1);
+                    vs.slices[0].set_var(out_pos.ptr);
+                    auto flat_updated = make_setitem(flat_target.ptr, move(vs), flat_value.ptr, ns_void);
+                    updated = make_storage_reshape(flat_updated.ptr, NanoVector(target->shape));
+                } else {
+                    auto dense_target = contiguous_storage(target);
+                    int64 target_bytes = dense_target->num * static_cast<int64>(dense_target->dsize());
+                    int64 elem_bytes = static_cast<int64>(step_dtype.dsize());
+                    USER_CHECK(elem_bytes > 0) << "Invalid strided writeback dtype";
+                    int64 target_elems = target_bytes / elem_bytes;
+                    int64 used_bytes = target_elems * elem_bytes;
+                    USER_CHECK(hi < target_elems)
+                        << "Strided view writeback offset" << hi
+                        << "exceeds target size" << target_elems;
+                    VarPtr target_u8;
+                    VarPtr flat_target;
+                    if (used_bytes == target_bytes) {
+                        flat_target = make_dtype_view(
+                            dense_target.ptr, NanoVector({target_elems}), step_dtype);
+                    } else {
+                        target_u8 = make_dtype_view(
+                            dense_target.ptr, NanoVector({target_bytes}), ns_uint8);
+                        VarSlices pvs(1);
+                        pvs.slices[0].slice = Slice{0, used_bytes, 1, 0};
+                        auto prefix_u8 = make_getitem(target_u8.ptr, move(pvs));
+                        flat_target = make_dtype_view(
+                            prefix_u8.ptr, NanoVector({target_elems}), step_dtype);
+                    }
+                    auto out_pos = strided_flat_offsets(
+                        step.axes, step.strides, step.storage_offset, flat_target.ptr);
+                    auto flat_value = make_storage_reshape(
+                        contiguous_storage(value).ptr, NanoVector({value->num}));
+                    VarSlices vs(1);
+                    vs.slices[0].set_var(out_pos.ptr);
+                    auto flat_updated = make_setitem(flat_target.ptr, move(vs), flat_value.ptr, ns_void);
+                    if (used_bytes == target_bytes) {
+                        updated = make_dtype_view(
+                            flat_updated.ptr, NanoVector(target->shape), target->dtype());
+                    } else {
+                        auto updated_prefix_u8 = make_dtype_view(
+                            flat_updated.ptr, NanoVector({used_bytes}), ns_uint8);
+                        VarSlices put_vs(1);
+                        put_vs.slices[0].slice = Slice{0, used_bytes, 1, 0};
+                        auto updated_u8 = make_setitem(
+                            target_u8.ptr, move(put_vs), updated_prefix_u8.ptr, ns_void);
+                        updated = make_dtype_view(
+                            updated_u8.ptr, NanoVector(target->shape), target->dtype());
+                    }
+                }
+            }
         } else if (steps[i].kind == VarViewStep::Reinterpret) {
             // Invert the byte interpretation, never a numeric cast. This
             // lets a later slice assignment write through the dtype view and
@@ -1500,12 +2464,27 @@ static VarPtr view_assignment_value(Var* base, const vector<VarViewStep>& steps,
 bool VarHolder::write_through_view(Var* value, bool preserve_grad_policy) {
     if (!view || !view->base) return false;
     auto updated = view_assignment_value(view->base->var, view->steps, value);
-    view->base->rebind_view_result(move(updated), preserve_grad_policy);
+    record_inplace_write();
+    VarHolder* base = view->base;
+    base->rebind_view_result(move(updated), preserve_grad_policy);
+    if (value && autograd_policy.preserve_requires_grad_on_assignment
+            && !runtime_flag_no_grad() && !value->is_stop_grad()) {
+        auto token = base->var->storage_version_token();
+        if (view && view->base == base && var && var->peek_storage_version() != token)
+            var->set_storage_version(token);
+        value->set_storage_version(token);
+        rebase_saved_storage_versions(value);
+    }
     return true;
 }
 
 bool VarHolder::copy_view_into(VarHolder* src) {
-    check_inplace_autograd();
+    return copy_view_into_impl(src, true);
+}
+
+bool VarHolder::copy_view_into_impl(VarHolder* src, bool check_autograd) {
+    if (metadata_write(this, src, check_autograd)) return true;
+    if (check_autograd) check_inplace_autograd();
     ExecutorEntryScope entry;
     auto* base = view && view->base ? view->base : this;
     bool materialized = false;
@@ -1548,21 +2527,85 @@ bool VarHolder::copy_view_into(VarHolder* src) {
         staged = make_copy(src->var);
     }
     unique_ptr<VarHolder> updated(new VarHolder(move(staged)));
+    base->sync(false, false);
     updated->sync(false, false);
     validate_storage_copy(base->var, updated->var);
     vector<VarHolder*> destinations;
     vector<unique_ptr<VarHolder>> unique_destinations;
     vector<unique_ptr<VarHolder>> values;
+    // Prioritize contiguous / shorter-step-chain owners of materialized buffers
+    // so sibling views sharing the same physical allocation are covered once.
+    std::stable_sort(records.begin(), records.end(),
+        [](const auto& a, const auto& b) {
+            bool a_contig = a.first->var->is_contiguous();
+            bool b_contig = b.first->var->is_contiguous();
+            if (a_contig != b_contig) return a_contig;
+            return a.second.size() < b.second.size();
+        });
     for (auto& record : records) {
+        auto* destination = record.first;
+        // Skip siblings whose physical byte span is already completely covered
+        // by an earlier contiguous destination sharing the same allocation.
+        if (destination->var->mem_ptr && destination->var->allocator) {
+            auto dst_lo = reinterpret_cast<uintptr_t>(destination->var->mem_ptr);
+            auto dst_hi = dst_lo + static_cast<uintptr_t>(destination->var->storage_span_bytes());
+            bool already_covered = false;
+            for (VarHolder* prev : destinations) {
+                if (prev->var->allocator == destination->var->allocator
+                        && prev->var->allocation == destination->var->allocation
+                        && prev->var->is_contiguous() && prev->var->mem_ptr) {
+                    auto prev_lo = reinterpret_cast<uintptr_t>(prev->var->mem_ptr);
+                    auto prev_hi = prev_lo + static_cast<uintptr_t>(prev->var->size);
+                    if (prev_lo <= dst_lo && dst_hi <= prev_hi) {
+                        already_covered = true;
+                        break;
+                    }
+                }
+            }
+            if (already_covered) continue;
+        }
         VarPtr value(updated->var);
-        for (const auto& step : record.second) {
+        VarPtr prefix_value;
+        for (size_t s_idx = 0; s_idx < record.second.size(); ++s_idx) {
+            const auto& step = record.second[s_idx];
+            if (s_idx + 1 == record.second.size() && step.kind == VarViewStep::Strided)
+                prefix_value = VarPtr(value.ptr);
             USER_CHECK(view_step_fits(value.ptr, step))
                 << "_copy_view_into cannot refresh an incompatible retained view";
             value = apply_view_step(value.ptr, step);
         }
         unique_ptr<VarHolder> prepared(new VarHolder(move(value)));
         prepared->sync(false, false);
-        auto* destination = record.first;
+        // If this sibling is a read-only overlapping strided view whose owner
+        // allocation was not already covered above (e.g. parent transpose expired),
+        // refresh its contiguous physical backing span directly from `prefix_value`.
+        bool dense_unused = true;
+        vector<int64> dst_strides(destination->var->shape.size());
+        for (size_t d = 0; d < destination->var->shape.size(); ++d)
+            dst_strides[d] = destination->var->storage_stride(d);
+        if (!destination->var->is_contiguous()
+                && !strides_are_non_overlapping(
+                    destination->var->shape, dst_strides, destination->var->num, dense_unused)
+                && prefix_value.ptr && !record.second.empty()
+                && record.second.back().kind == VarViewStep::Strided) {
+            int64 span_elems = static_cast<int64>(
+                destination->var->storage_span_bytes() / destination->var->dsize());
+            const auto& last_step = record.second.back();
+            int64 off_elems = last_step.storage_offset;
+            unique_ptr<VarHolder> backing(new VarHolder(
+                make_strided_view(destination->var, NanoVector({span_elems}), NanoVector({1}), 0, -1)));
+            backing->sync(false, false);
+            auto flat_prefix = flat_typed_view(prefix_value.ptr, last_step.dtype);
+            prepared.reset(new VarHolder(
+                make_strided_view(flat_prefix.ptr, NanoVector({span_elems}), NanoVector({1}), off_elems, -1)));
+            prepared->sync(false, false);
+            destination = backing.get();
+            unique_destinations.push_back(move(backing));
+            validate_storage_copy(destination->var, prepared->var);
+            destinations.push_back(destination);
+            values.push_back(move(prepared));
+            continue;
+        }
         // A read-only expanded sibling repeats the same backing elements;
         // refreshing that backing storage is valid even though writing an
         // arbitrary expanded destination above is refused. Select each
@@ -1589,6 +2632,7 @@ bool VarHolder::copy_view_into(VarHolder* src) {
             unique_destinations.push_back(move(backing));
         }
         // Validate all destinations before changing the first original byte.
+        destination->sync(false, false);
         validate_storage_copy(destination->var, prepared->var);
         destinations.push_back(destination);
         values.push_back(move(prepared));
@@ -1596,10 +2640,12 @@ bool VarHolder::copy_view_into(VarHolder* src) {
     // One public copy may refresh several real buffers of the same logical
     // view owner. Hold each version owner and advance it once per transaction;
     // physical mutation/readers/copies still run for every allocation.
+    // The user-facing autograd check already ran on `this` at entry; internal
+    // root and sibling buffer refreshes must not throw mid-commit.
     std::unordered_set<std::shared_ptr<uint64>> logical_versions;
-    base->copy_into_impl(updated.get(), true, &logical_versions);
+    base->copy_into_impl(updated.get(), true, &logical_versions, false);
     for (size_t i=0; i<destinations.size(); ++i)
-        destinations[i]->copy_into_impl(values[i].get(), true, &logical_versions);
+        destinations[i]->copy_into_impl(values[i].get(), true, &logical_versions, false);
     return true;
 }
 
@@ -1672,16 +2718,17 @@ void VarHolder::rebind_view_result(VarPtr&& v, bool preserve_grad_policy,
     note_rebind(this);
     drop_capture_record(this);
     assign_var(v.ptr, var, preserve_grad_policy);
+    const bool owned = var_holder_prev != nullptr;
     release_holder();
     var->release_both_liveness();
     var = v.ptr;
-    own_holder();
+    if (owned) own_holder();
     track_pending();
     v.ptr = nullptr;
     refresh_transpose_views(preserve_grad_policy, nullptr, preserve_copy_storage);
 }
 
-extern bool no_grad;
+DECLARE_RUNTIME_FLAG(bool, no_grad);
 void VarHolder::set_requires_grad(bool flag) {
     if (autograd_policy.stop_outputs_when_inputs_stopped
             && !flag && get_requires_grad()) {
@@ -1745,7 +2792,7 @@ void VarHolder::mark_custom_backward_view(VarHolder* base) {
 }
 
 VarHolder* VarHolder::check_inplace_autograd() {
-    if (no_grad || !autograd_policy.stop_outputs_when_inputs_stopped) return this;
+    if (runtime_flag_no_grad() || !autograd_policy.stop_outputs_when_inputs_stopped) return this;
     if (get_requires_grad() && var->autograd_alias
             && var->autograd_alias->created_without_grad
             && var->autograd_alias->source
@@ -1815,18 +2862,278 @@ void VarHolder::observe_alias_history() {
 }
 
 Var* VarHolder::grad_input() {
-    if (!no_grad) observe_alias_history();
+    if (!runtime_flag_no_grad()) observe_alias_history();
     return var;
 }
 
+// Pin ready storage independently of the holder, including for self-assignment.
+// A pending source still needs its ordinary detached producer.
+static VarPtr materialized_storage_alias(Var* var) {
+    const size_t span = static_cast<size_t>(var->storage_span_bytes());
+    if (var->mem_ptr && var->is_finished() && var->allocator
+            && var->num > 0 && span > 0
+            && !var->flag(VarFlags::_kept)
+            && !var->flag(VarFlags::_execution_failed)
+            && !keep_graph && !graph_capture_active() && !state_capture_active()
+            && async_exec_inflight.load(std::memory_order_acquire) == 0) {
+        VarPtr vp(var->shape, var->dtype());
+        if (var->flag(VarFlags::_is_scalar)) vp->set_flag(VarFlags::_is_scalar, 1);
+        vp->storage_strides = var->storage_strides;
+        if (materialize_shared_storage_alias(
+                vp.ptr, var, 0,
+                /*share_version=*/false, /*inherit_placement=*/true)) {
+            if (var->name.ptr) vp->name = var->name;
+            vp->set_flag(VarFlags::_stop_fuse, 1);
+            vp->set_stop_grad();
+            vp->finish_pending_liveness();
+            return vp;
+        }
+    }
+    return {};
+}
+
 VarHolder* VarHolder::storage_data_alias() {
-    auto* alias = new VarHolder(jittor::detach(var));
-    alias->stop_grad();
+    auto storage = materialized_storage_alias(var);
+    VarHolder* alias;
+    if (storage) {
+        alias = new VarHolder(std::move(storage));
+    } else {
+        alias = new VarHolder(jittor::detach(var));
+        alias->stop_grad();
+        if (auto* cop = dynamic_cast<CloneOp*>(alias->var->input()))
+            cop->preserve_storage_version = true;
+    }
     // Tensor.data shares bytes but has an independent version counter and
     // trainability. Detach above shares the counter for its distinct contract.
+    // Neither counter tracks writes through the other, including _copy_into.
+    // Both sides and their ordinary views must bypass scalar read caches.
+    var->storage_version_token()->externally_visible.store(true, std::memory_order_relaxed);
     alias->var->autograd_alias = std::make_shared<AutogradAliasState>();
-    alias->var->set_storage_version(StorageVersionPtr::make(alias->var->id));
+    auto token = StorageVersionPtr::make(alias->var->id);
+    token->externally_visible.store(true, std::memory_order_relaxed);
+    alias->var->set_storage_version(move(token));
     return alias;
+}
+
+VarHolder* VarHolder::strided_view(
+        NanoVector shape, NanoVector strides, int64 storage_offset) {
+    auto* out = new VarHolder(make_strided_view(
+        grad_input(), NanoVector(shape), NanoVector(strides), storage_offset, -1));
+    out->attach_view(this, VarViewStep(move(shape), move(strides), storage_offset, var->dtype()));
+    return out;
+}
+
+struct ScopedNoGrad {
+    bool prev;
+    explicit ScopedNoGrad(bool val) : prev(runtime_flag_no_grad()) { runtime_flag_no_grad() = val; }
+    ~ScopedNoGrad() { runtime_flag_no_grad() = prev; }
+};
+
+VarHolder* VarHolder::strided_view_from(
+        VarHolder* grad_src, NanoVector shape, NanoVector strides, int64 storage_offset,
+        NanoVector self_strides, int64 self_offset) {
+    USER_CHECK(grad_src) << "strided_view_from requires a source tensor";
+    bool grad_enabled = !runtime_flag_no_grad() && grad_src->get_requires_grad();
+    VarPtr out_var;
+    if (grad_enabled) {
+        out_var = make_strided_view_grad(
+            grad_input(), grad_src->grad_input(),
+            NanoVector(shape), NanoVector(strides), storage_offset,
+            move(self_strides), self_offset, -1);
+    } else {
+        // Non-differentiable grad_src (e.g. dtype view `x.view(torch.float32)`
+        // or no_grad): share storage and version with `this`, never reconnect
+        // gradient tracking to `this`.
+        ScopedNoGrad guard(true);
+        out_var = make_strided_view(
+            var, NanoVector(shape), NanoVector(strides), storage_offset, -1);
+    }
+    auto* out = new VarHolder(move(out_var));
+    out->attach_view(
+        this,
+        VarViewStep(move(shape), move(strides), storage_offset, grad_src->var->dtype()),
+        grad_src);
+    return out;
+}
+
+void VarHolder::resolve_dynamic_shape() {
+    if (PREDICT_BRANCH_NOT_TAKEN(!var->is_meta && var_has_dynamic_shape(var))) {
+        sync(false, false);
+        CHECK(!var_has_dynamic_shape(var)) << var << "has an unresolved dynamic shape";
+    }
+}
+
+void VarHolder::resolve_dynamic_layout() {
+    if (PREDICT_BRANCH_NOT_TAKEN(!var->is_meta
+            && (var->has_dynamic_shape() || var->has_unresolved_storage_layout()))) {
+        sync(false, false);
+        CHECK(!var->has_dynamic_shape() && !var->has_unresolved_storage_layout())
+            << var << "has an unresolved dynamic shape or storage layout";
+    }
+}
+
+int64 VarHolder::physical_storage_nbytes() {
+    if (PREDICT_BRANCH_NOT_TAKEN(var->has_dynamic_shape() || var->has_unresolved_storage_layout()))
+        resolve_dynamic_layout();
+    size_t elem_bytes = var->dsize();
+    std::unique_lock<std::mutex> ring_lock(share_ring_mutex(), std::defer_lock);
+    if (async_exec_inflight.load(std::memory_order_acquire) != 0)
+        ring_lock.lock();
+    int64 cap_bytes = var->storage_capacity_bytes;
+    if (view && !view->physical_storage && view->physical_root_bytes >= 0) {
+        // Only fall back to materialized-view provenance when this Var has no
+        // verified allocation capacity yet (so swapping onto a smaller tensor
+        // does not report the stale provenance size).
+        if (cap_bytes < 0)
+            cap_bytes = view->physical_root_bytes;
+    }
+    if (view && view->physical_storage && view->base
+            && shares_physical_storage_unlocked(var, view->base->var)) {
+        Var* base_var = view->base->var;
+        cap_bytes = std::max(cap_bytes, base_var->storage_capacity_bytes);
+        int64 base_span = base_var->storage_span_bytes();
+        if (base_span > 0) {
+            int64 base_reach = static_cast<int64>(
+                base_var->storage_offset_bytes + static_cast<size_t>(base_span));
+            cap_bytes = std::max(cap_bytes, base_reach);
+        }
+        if (view->physical_root_bytes >= 0)
+            cap_bytes = std::max(cap_bytes, view->physical_root_bytes);
+    }
+    for (Var* peer = var->share_next; peer && peer != var; peer = peer->share_next) {
+        cap_bytes = std::max(cap_bytes, peer->storage_capacity_bytes);
+        int64 peer_span = peer->storage_span_bytes();
+        if (peer_span > 0) {
+            int64 peer_reach = static_cast<int64>(
+                peer->storage_offset_bytes + static_cast<size_t>(peer_span));
+            cap_bytes = std::max(cap_bytes, peer_reach);
+        }
+    }
+    int64 self_span = var->storage_span_bytes();
+    if (self_span > 0) {
+        int64 reach_bytes = static_cast<int64>(
+            var->storage_offset_bytes + static_cast<size_t>(self_span));
+        if (reach_bytes > cap_bytes) cap_bytes = reach_bytes;
+    }
+    return cap_bytes >= 0
+        ? cap_bytes
+        : (var->is_contiguous() ? var->num * static_cast<int64>(elem_bytes) : 0);
+}
+
+int64 VarHolder::physical_storage_numel() {
+    size_t elem_bytes = var->dsize();
+    if (elem_bytes == 0) return var->num;
+    return physical_storage_nbytes() / static_cast<int64>(elem_bytes);
+}
+
+VarHolder* VarHolder::strided_view_in_allocation(
+        NanoVector shape, NanoVector strides, int64 storage_offset,
+        NanoVector self_strides, int64 self_offset, int64 allocation_numel) {
+    bool grad_enabled = !runtime_flag_no_grad() && get_requires_grad();
+    VarPtr out_var;
+    if (grad_enabled) {
+        Var* src = grad_input();
+        out_var = make_strided_view_grad(
+            src, src, NanoVector(shape), NanoVector(strides), storage_offset,
+            move(self_strides), self_offset, allocation_numel);
+    } else {
+        ScopedNoGrad guard(true);
+        out_var = make_strided_view(
+            var, NanoVector(shape), NanoVector(strides), storage_offset, allocation_numel);
+    }
+    auto* out = new VarHolder(move(out_var));
+    int64 alloc_bytes = -1;
+    {
+        size_t elem_bytes = var->dsize();
+        if (allocation_numel >= 0 && elem_bytes > 0
+                && allocation_numel <= std::numeric_limits<int64>::max() / static_cast<int64>(elem_bytes)) {
+            alloc_bytes = allocation_numel * static_cast<int64>(elem_bytes);
+        }
+    }
+    // Never enlarge a materialized tensor's verified physical allocation capacity.
+    // Only metadata-only (meta) or unmaterialized lazy views record the nominal
+    // allocation hint until physical storage binding verifies exact capacity.
+    if (!out->var->mem_ptr && !out->var->storage) {
+        if (alloc_bytes > out->var->storage_capacity_bytes)
+            out->var->storage_capacity_bytes = alloc_bytes;
+    } else if (out->var->storage_capacity_bytes >= 0) {
+        alloc_bytes = std::min(alloc_bytes >= 0 ? alloc_bytes : out->var->storage_capacity_bytes,
+                               out->var->storage_capacity_bytes);
+    }
+    auto link_detached_alias = [&](VarHolder* version_owner) {
+        if (!autograd_policy.stop_outputs_when_inputs_stopped) return;
+        auto source = ensure_autograd_alias();
+        auto state = std::make_shared<AutogradAliasState>();
+        state->source = source;
+        state->version = version_owner->ensure_autograd_alias()->version;
+        state->custom_backward_view = source->custom_backward_view;
+        state->creation_version = source->custom_backward_view
+            ? source->creation_version : *state->version;
+        state->created_without_grad = runtime_flag_no_grad();
+        state->recorded_view_history = !runtime_flag_no_grad() && backward_grad_fn(out->var);
+        state->source_edge_enabled = get_requires_grad();
+        state->inherit_requires_grad = runtime_flag_no_grad() || !get_requires_grad();
+        state->own_requires_grad = !state->inherit_requires_grad && out->get_requires_grad();
+        out->var->autograd_alias = move(state);
+        if (out->var->autograd_alias->inherit_requires_grad) {
+            if (out->var->is_stop_grad()
+                    && (out->var->dtype().is_float() || out->var->dtype().is_complex())) {
+                auto st = out->var->autograd_alias;
+                bool own_rg = st->own_requires_grad;
+                out->start_grad();
+                st->own_requires_grad = own_rg;
+                out->var->autograd_alias = move(st);
+            }
+            out->var->set_flag(VarFlags::_unrecorded_view);
+            out->var->refresh_alias_requires_grad();
+        }
+    };
+    int64 hi = storage_offset;
+    bool empty = false;
+    for (size_t d = 0; d < shape.size(); ++d) {
+        if (shape[d] == 0) empty = true;
+        if (shape[d] > 1) hi += (shape[d] - 1) * strides[d];
+    }
+    if (view && view->base) {
+        VarHolder* root = view->base;
+        bool fits_root = true;
+        if (view->physical_storage && !empty) {
+            int64 root_bytes = root->var->num * static_cast<int64>(root->var->dsize());
+            int64 root_elems = var->dsize() > 0 ? root_bytes / static_cast<int64>(var->dsize()) : 0;
+            fits_root = hi < root_elems;
+        }
+        link_detached_alias(root);
+        if (fits_root) {
+            // Attach onto the logical writeback root using only the prefix steps
+            // up to the materialized allocation, followed by the new Strided step.
+            vector<VarViewStep> steps;
+            size_t prefix_len = std::min(view->physical_step_offset, view->steps.size());
+            steps.reserve(prefix_len + 1);
+            for (size_t i = 0; i < prefix_len; ++i)
+                steps.push_back(view->steps[i]);
+            steps.emplace_back(move(shape), move(strides), storage_offset, var->dtype());
+            bool out_physical = view->physical_storage && shares_physical_storage(out->var, root->var);
+            out->view = new VarView{root, out, move(steps), nullptr, root->views, out_physical,
+                                    prefix_len, alloc_bytes};
+            if (root->views) root->views->prev = out->view;
+            root->views = out->view;
+            out->retain_python_view_base();
+        }
+    } else {
+        const size_t var_off = var->current_storage_offset_bytes();
+        if (var_off == 0 && (empty || hi < var->num)) {
+            out->attach_view(
+                this, VarViewStep(move(shape), move(strides), storage_offset, var->dtype()));
+        } else if (var_off > 0
+                && (empty || (storage_offset >= self_offset && hi < self_offset + var->num))) {
+            int64 rel = empty ? 0 : (storage_offset - self_offset);
+            out->attach_view(
+                this, VarViewStep(move(shape), move(strides), rel, var->dtype()));
+        } else {
+            link_detached_alias(this);
+        }
+    }
+    return out;
 }
 
 bool VarHolder::has_leaf_accumulator() {
@@ -1865,6 +3172,12 @@ string VarHolder::producer_op() {
     return op ? op->name_ex() : "";
 }
 
+bool VarHolder::producer_is_plain_bmm() {
+    if (var->is_finished()) return false;
+    Op* op = var->input();
+    return op && op->is_plain_batched_matmul();
+}
+
 bool VarHolder::is_pending_contiguous() {
     if (var->is_finished()) return false;
     Op* op = var->input();
@@ -1873,6 +3186,7 @@ bool VarHolder::is_pending_contiguous() {
 
 void mark_python_number(VarHolder* holder) {
     holder->var->set_flag(VarFlags::_python_number);
+    holder->var->set_stop_grad();
 }
 
 VarHolder* VarHolder::start_grad() {
@@ -1882,21 +3196,22 @@ VarHolder* VarHolder::start_grad() {
             << " Var: only floating-point and complex values have gradients.";
         user_warning(message.str());
     }
-    bool no_grad_bk = no_grad;
+    bool no_grad_bk = runtime_flag_no_grad();
     AutogradPolicyOverride policy_guard({});
-    no_grad = 0;
+    runtime_flag_no_grad() = 0;
     auto alias_state = var->autograd_alias;
     auto dvar = jittor::detach(var);
     dvar->grad_hook = var->grad_hook;
+    const bool owned = var_holder_prev != nullptr;
     release_holder();
     std::swap(dvar.ptr, var);
-    own_holder();
+    if (owned) own_holder();
     track_pending();
     var->autograd_alias = move(alias_state);
     if (var->autograd_alias) {
         var->autograd_alias->own_requires_grad = true;
     }
-    no_grad = no_grad_bk;
+    runtime_flag_no_grad() = no_grad_bk;
     var->set_flag(VarFlags::_explicit_requires_grad);
     var->set_flag(VarFlags::_requires_grad_disabled, 0);
     return this;
@@ -1962,15 +3277,37 @@ string VarHolder::to_string() {
 }
 
 VarHolder* VarHolder::assign(VarHolder* v) {
-    return assign_impl(v, true);
+    return assign_impl(v, true, false);
 }
 
-VarHolder* VarHolder::assign_impl(VarHolder* v, bool preserve_grad_policy) {
-    if (preserve_grad_policy && autograd_policy.preserve_requires_grad_on_assignment) {
+VarHolder* VarHolder::rebind_detached(VarHolder* v) {
+    drop_view();
+    orphan_views();
+    return assign_impl(v, true, true);
+}
+
+VarHolder* VarHolder::assign_impl(VarHolder* v, bool preserve_grad_policy, bool detached) {
+    // Detached rebinding replaces the holder without reading either storage.
+    if (!detached && var->is_meta != v->var->is_meta && metadata_write(this, v)) return this;
+    if (!detached && preserve_grad_policy && autograd_policy.preserve_requires_grad_on_assignment) {
         v->set_requires_grad_impl(get_requires_grad());
     }
     VarPtr replacement(v->var);
-    if (preserve_grad_policy && autograd_policy.preserve_requires_grad_on_assignment
+    if (detached) {
+        if (preserve_grad_policy) {
+            bool can_require_grad = replacement->dtype().is_float()
+                || replacement->dtype().is_complex();
+            bool target_stop_grad = !can_require_grad || var->is_stop_grad();
+            if (target_stop_grad != replacement->is_stop_grad())
+                replacement.set_stop_grad(target_stop_grad);
+            if (can_require_grad && var->flag(VarFlags::_explicit_requires_grad))
+                replacement->set_flag(VarFlags::_explicit_requires_grad);
+            replacement->set_flag(VarFlags::_requires_grad_disabled,
+                can_require_grad && var->flag(VarFlags::_requires_grad_disabled));
+        }
+        if (var->flag(VarFlags::_stop_fuse))
+            replacement->set_flag(VarFlags::_stop_fuse);
+    } else if (preserve_grad_policy && autograd_policy.preserve_requires_grad_on_assignment
             && !var->is_stop_grad() && replacement->is_stop_grad()) {
         // A reversibly frozen destination must not become permanently stopped
         // because its replacement was computed under no-grad. Use the same
@@ -1978,22 +3315,32 @@ VarHolder* VarHolder::assign_impl(VarHolder* v, bool preserve_grad_policy) {
         // disabled flag below still snapshots the frozen input edge.
         replacement.set_stop_grad(false);
     }
-    record_inplace_write();
-    // `assign` is the in-place primitive every `x.foo_()` funnels through, so
-    // this is the one place that has to know that an in-place write to a view
-    // is a write to the thing it is a view of.
-    // Rebinding the base already refreshes this holder from the updated base.
-    // Keep that graph: replacing it again by the bare RHS would drop the old
-    // base's zero-gradient edge for a slice copy (Torch's CopySlices rule).
-    if (write_through_view(replacement.ptr, preserve_grad_policy)) return this;
+    if (!detached) {
+        // `assign` is the in-place primitive every `x.foo_()` funnels through, so
+        // this is the one place that has to know that an in-place write to a view
+        // is a write to the thing it is a view of.
+        // Validate and build the view writeback BEFORE advancing the version
+        // counter so a rejected overlapping write does not poison saved tensors.
+        if (write_through_view(replacement.ptr, preserve_grad_policy)) return this;
+        record_inplace_write();
+    }
     note_rebind(this);
     drop_capture_record(this);
-    assign_var(replacement.ptr, var, preserve_grad_policy);
+    if (detached) {
+        // Detached rebinding (Module.to/cpu/cuda) replaces storage with an
+        // independent tensor: preserve hooks/name without bumping or aliasing
+        // the former view's shared storage_version_token.
+        if (var->grad_hook) replacement->grad_hook = var->grad_hook;
+        if (var->name.ptr && !replacement->name.ptr) replacement->name = var->name;
+    } else {
+        assign_var(replacement.ptr, var, preserve_grad_policy);
+    }
+    const bool owned = var_holder_prev != nullptr;
     release_holder();
     replacement->own_both_liveness();
     var->release_both_liveness();
     var = replacement.ptr;
-    own_holder();
+    if (owned) own_holder();
     track_pending();
     refresh_transpose_views(preserve_grad_policy);
     return this;
@@ -2013,12 +3360,12 @@ bool VarHolder::has_storage_aliases() {
 }
 
 namespace {
-// Hold allocations, not Vars: rebinding or destroying a holder must not recycle
-// storage while DMA still references it. A wait through any destination alias
-// releases all copies into that allocation. No graph node or implicit join is
+// Hold VarStorage pins, not Vars: rebinding or destroying a holder must not
+// recycle storage while DMA still references it. A wait through any destination
+// alias releases all copies into that storage. No graph node or implicit join is
 // installed: the caller explicitly waits before reading or reusing the bytes.
 struct PendingStorageCopy {
-    Allocation destination, source;
+    VarStoragePtr destination, source;
     BackendStream stream;
     BackendEvent done;
     bool recorded = false;
@@ -2038,18 +3385,16 @@ void cleanup_storage_copies() {
     pending_storage_copies.clear();
 }
 
-void retain_copy_storage(Allocation& held, Var* var) {
-    USER_CHECK(var->allocator->share_with(var->storage_span_bytes(),
-        var->allocation, var->storage_offset_bytes))
-        << "copy_into_async requires shareable storage";
-    held.ptr = var->mem_ptr;
-    held.allocation = var->allocation;
-    held.size = var->storage_span_bytes();
-    held.allocator = var->allocator;
+void retain_copy_storage(VarStoragePtr& held, Var* var) {
+    held = pin_var_storage(var);
+    USER_CHECK(held) << "copy_into_async requires backed storage";
 }
 }
 
 void copy_into_async(VarHolder* dst, VarHolder* src) {
+    CHECK(dst && src && dst->var && src->var);
+    dst->var->require_storage("asynchronous storage copy");
+    src->var->require_storage("asynchronous storage copy");
     async_exec_wait();
     ExecutorEntryScope entry;
     CHECK(dst && src && dst->var && src->var);
@@ -2112,19 +3457,109 @@ void copy_into_async(VarHolder* dst, VarHolder* src) {
     pending->recorded = true;
 }
 
+void copy_prefix_async(VarHolder* dst, VarHolder* src) {
+    async_exec_wait();
+    ExecutorEntryScope entry;
+    CHECK(dst && src && dst->var && src->var);
+    USER_CHECK(!graph_capture_active() && !state_capture)
+        << "copy_prefix_async cannot be recorded in a graph or state capture";
+    auto* d = dst->var;
+    auto* s = src->var;
+    if (!d->is_finished() || !s->is_finished()) {
+        vector<VarHolder*> vs;
+        if (!d->is_finished()) vs.push_back(dst);
+        if (!s->is_finished()) vs.push_back(src);
+        sync(vs, false, false);
+        d = dst->var;
+        s = src->var;
+    }
+    USER_CHECK(d->is_finished() && s->is_finished() &&
+        !d->flag(VarFlags::_execution_failed) && !s->flag(VarFlags::_execution_failed))
+        << "copy_prefix_async needs two materialized storages";
+    USER_CHECK(d->dtype() == s->dtype())
+        << "copy_prefix_async dtype mismatch: " << s->dtype() << " into " << d->dtype();
+    USER_CHECK(d->is_contiguous() && s->is_contiguous())
+        << "copy_prefix_async requires contiguous storage";
+    USER_CHECK(s->size <= d->size)
+        << "copy_prefix_async requires source bytes <= destination bytes, got "
+        << s->size << " > " << d->size;
+    if (!s->size) return;
+    USER_CHECK(d->mem_ptr && s->mem_ptr && d->allocator && s->allocator)
+        << "copy_prefix_async needs two allocated storages";
+    auto target = allocation_device(d->allocator);
+    auto source = allocation_device(s->allocator);
+    USER_CHECK(target.backend == BackendId::Cpu || source.backend == BackendId::Cpu ||
+        (target.backend == source.backend && target.index == source.index))
+        << "copy_prefix_async between different accelerator devices is unsupported";
+    if (target.backend == source.backend && target.index == source.index) {
+        auto dp = reinterpret_cast<uintptr_t>(d->mem_ptr);
+        auto sp = reinterpret_cast<uintptr_t>(s->mem_ptr);
+        if (dp == sp) return;
+        USER_CHECK(dp < sp ? sp - dp >= s->size : dp - sp >= s->size)
+            << "copy_prefix_async requires non-overlapping storage";
+    }
+    dst->check_inplace_autograd();
+    if (target.backend == BackendId::Cpu && source.backend == BackendId::Cpu) {
+        dst->record_inplace_write();
+        std::memcpy(d->mem_ptr, s->mem_ptr, s->size);
+        return;
+    }
+    // Bound retained async host/device staging entries without stalling active transfers.
+    while (pending_storage_copies.size() >= 32) {
+        wait_storage_copy(*pending_storage_copies.front());
+        pending_storage_copies.erase(pending_storage_copies.begin());
+    }
+    Device device = target.backend == BackendId::Cpu ? source : target;
+    auto stream = backend_stream(device, BackendStreamKind::Compute);
+    const auto& ops = backend_ops(device.backend);
+    auto copy = std::make_unique<PendingStorageCopy>();
+    copy->stream = stream;
+    copy->done = backend_event(device);
+    retain_copy_storage(copy->destination, d);
+    retain_copy_storage(copy->source, s);
+    static const bool registered = [] {
+        register_cleanup_callback(cleanup_storage_copies);
+        return true;
+    }();
+    (void)registered;
+    auto* pending = copy.get();
+    pending_storage_copies.push_back(move(copy));
+    dst->record_inplace_write();
+    backend_copy_async(d->mem_ptr, target, s->mem_ptr, source, s->size, stream);
+    ops.event_record(pending->done, stream);
+    pending->recorded = true;
+}
+
 void copy_wait(VarHolder* dst) {
+    CHECK(dst && dst->var);
+    dst->var->require_storage("asynchronous storage copy wait");
     async_exec_wait();
     ExecutorEntryScope entry;
     CHECK(dst && dst->var);
     USER_CHECK(!graph_capture_active() && !state_capture)
         << "copy_wait cannot be recorded in a graph or state capture";
     // The wait releases the GIL: another thread may rebind dst meanwhile.
-    // Snapshot allocation identity before waiting, never reread the old Var.
-    auto* allocator = dst->var->allocator;
-    auto allocation = dst->var->allocation;
+    // Snapshot VarStorage identity (with fallback allocator/allocation) before
+    // waiting, never reread the old Var.
+    VarStorage* target_storage = nullptr;
+    Allocator* allocator = nullptr;
+    size_t allocation = 0;
+    {
+        std::lock_guard<std::mutex> guard(share_ring_mutex());
+        target_storage = dst->var->storage;
+        allocator = dst->var->allocator;
+        allocation = dst->var->allocation;
+    }
     for (auto it = pending_storage_copies.begin(); it != pending_storage_copies.end();) {
         const auto& held = (*it)->destination;
-        if (held.allocator != allocator || held.allocation != allocation) {
+        bool match = false;
+        if (held) {
+            if (target_storage)
+                match = (held.get() == target_storage);
+            else
+                match = (held->allocator == allocator && held->allocation == allocation);
+        }
+        if (!match) {
             ++it;
             continue;
         }
@@ -2136,7 +3571,7 @@ void copy_wait(VarHolder* dst) {
 VarHolder* VarHolder::update_copy_result(VarHolder* value) {
     if (!view || !view->base) return _update(value);
     check_inplace_autograd();
-    USER_CHECK(!no_grad) << "recorded view copy commit requires grad mode";
+    USER_CHECK(!runtime_flag_no_grad()) << "recorded view copy commit requires grad mode";
     USER_CHECK(!state_capture) << "differentiable view copy commit during step capture is unsupported";
     ExecutorEntryScope entry;
     auto* base = view->base;
@@ -2148,23 +3583,48 @@ VarHolder* VarHolder::update_copy_result(VarHolder* value) {
         CHECKop(PyList_Append(owners.obj, GET_OBJ_FROM_RAW_PTR(record->owner)), ==, 0);
     const bool preserve_policy = !(autograd_policy.preserve_requires_grad_on_assignment
         && !get_requires_grad() && value->get_requires_grad());
-    unique_ptr<VarHolder> updated(new VarHolder(
-        view_assignment_value(base->var, view->steps, value->var)));
-    updated->sync(false, false);
-    // This is the existing physical store owner. Its current native ledger
-    // deduplicates one logical write across root/materialized sibling buffers.
-    // Use the full root result, avoiding a same-layout target alias no-op that
-    // would skip the retained materialized siblings.
-    if (!base->copy_view_into(updated.get())) base->copy_into(updated.get());
-    VarPtr result(updated->var);
-    base->rebind_view_result(move(result), preserve_policy, true);
+    const bool linked_to_base = autograd_alias_reaches(this, base);
+    unique_ptr<VarHolder> updated;
+    if (linked_to_base) {
+        updated.reset(new VarHolder(
+            view_assignment_value(base->var, view->steps, value->var)));
+        updated->sync(false, false);
+    } else {
+        // Target is autograd-detached from `base` (e.g., via a dtype view).
+        // Compute updated bytes without creating a grad edge on `base`.
+        ScopedNoGrad guard(true);
+        updated.reset(new VarHolder(
+            view_assignment_value(base->var, view->steps, value->var)));
+        updated->sync(false, false);
+    }
+    // User-facing autograd validation already ran on `this` above. Commit
+    // storage bytes through the internal path so a detached dtype view over
+    // a trainable leaf updates storage without triggering a leaf check on `base`.
+    if (!base->copy_view_into_impl(updated.get(), false))
+        base->copy_into_impl(updated.get(), true, nullptr, false);
+    if (linked_to_base) {
+        VarPtr result(updated->var);
+        base->rebind_view_result(move(result), preserve_policy, true);
+    } else {
+        VarPtr result(value->var);
+        rebind_view_result(move(result), preserve_policy, true);
+    }
     return this;
 }
 
 bool VarHolder::try_indexed_storage_write(VarHolder* values,
         vector<VarHolder*>&& indices, NanoVector axes) {
-    if (!no_grad || graph_capture_active()) return false;
+    if (var->is_meta || values->var->is_meta) return false;
+    for (auto* index : indices)
+        if (index->var->is_meta) return false;
+    if (!runtime_flag_no_grad() || graph_capture_active()) return false;
     const bool capturing_step = state_capture_active();
+    if (!capturing_step && construction_target_backend(var) == BackendId::Rocm) {
+        if (keep_graph) return false;
+        async_exec_wait();
+        if (!runtime_flag_no_grad() || graph_capture_active() || state_capture_active() || keep_graph
+                || async_exec_inflight.load(std::memory_order_acquire)) return false;
+    }
     auto* root = is_view() ? view->base : this;
     if (!root || (view && !view->physical_storage)) return false;
     for (auto* sibling = root->views; sibling; sibling = sibling->next)
@@ -2174,59 +3634,124 @@ bool VarHolder::try_indexed_storage_write(VarHolder* values,
     const int rank = target->shape.size();
     const int count = indices.size();
     const auto dtype = target->dtype();
+    const auto target_backend = construction_target_backend(target);
+    const bool hip_slice = target_backend == BackendId::Rocm;
     const bool single_axis = (count == 1 && axes.size() == 1 && axes[0] > 0);
+    if (hip_slice && !capturing_step && keep_graph) return false;
     if (rank <= 0 || rank > 16 || count <= 0 || count > rank || count != axes.size()
-            || (!single_axis && axes[0] != 0)
+            || (hip_slice ? count != 1 : (!single_axis && axes[0] != 0))
             || (dtype != ns_float32 && dtype != ns_bfloat16 && dtype != ns_float16)
             || source->dtype() != dtype
             || !source->is_contiguous() || source->shape.size() != rank - count + 1
-            || construction_target_backend(target) != BackendId::Cuda
-            || construction_target_backend(source) != BackendId::Cuda) return false;
+            || (target_backend != BackendId::Cuda && target_backend != BackendId::Rocm
+                && target_backend != BackendId::Acl)
+            || construction_target_backend(source) != target_backend
+            || (hip_slice && source->device_id != target->device_id)) return false;
+    if (hip_slice && (target->num <= 0
+            || axes[0] < 0 || axes[0] >= rank
+            || (!capturing_step && (!target->is_finished() || !target->mem_ptr || target->flag(VarFlags::_kept))))) return false;
+    if (target_backend == BackendId::Acl
+            && (count != 1 || root != this || !target->is_contiguous()
+                || target->storage_offset_bytes != 0))
+        return false;
 
-    auto canonical = [](Var* value) {
+    auto canonical_locked = [](Var* value) {
         while (value->share_src) value = value->share_src;
         return value;
     };
-    auto* allocation = canonical(root->var);
-    if (!allocation->mem_ptr) {
-        // Outside step capture, allow writing directly into a freshly created,
-        // unaliased, unread tensor (e.g. StaticCache prefill into torch.zeros)
-        // by stopping fusion on the fresh producer so its buffer materializes
-        // before IndexedStorageWriteOp writes in place.
-        if (capturing_step || root != this || root->view || root->views
-                || allocation != root->var || allocation->share_src || allocation->share_next
-                || allocation->liveness.forward.count() != 1
-                || !allocation->_outputs.empty()
-                || allocation->flag(VarFlags::_kept))
-            return false;
-        Op* prod = allocation->input();
-        if (!prod || !prod->saved_storage_versions.empty()) return false;
-        const bool fresh_prod = prod->is_op(op_ids::broadcast_to())
-            || prod->is_op(op_ids::empty())
-            || prod->is_op(op_ids::array());
-        if (!fresh_prod) return false;
-    } else if (!capturing_step) {
-        if (allocation->flag(VarFlags::_kept)) return false;
-        if (allocation->input() && !allocation->input()->saved_storage_versions.empty())
-            return false;
-        for (Op* reader : allocation->outputs())
-            if (!reader->saved_storage_versions.empty()) return false;
+    Var* allocation = nullptr;
+    {
+        std::unique_lock<std::mutex> ring_lock(share_ring_mutex(), std::defer_lock);
+        if (async_exec_inflight.load(std::memory_order_acquire) != 0)
+            ring_lock.lock();
+        allocation = canonical_locked(root->var);
+        if (hip_slice) {
+            if (!allocation->mem_ptr) return false;
+            if (!allocation->allocator || !allocation->allocator->can_share()
+                    || allocation_device(allocation->allocator).backend != BackendId::Rocm
+                    || allocation_device(allocation->allocator).index != target->device_id)
+                return false;
+            if (!capturing_step) {
+                if (allocation->flag(VarFlags::_kept)) return false;
+                if (allocation != target && allocation->input()
+                        && !allocation->input()->saved_storage_versions.empty())
+                    return false;
+                const auto target_ver = target->peek_storage_version();
+                const auto root_alias_ver = root->var->autograd_alias
+                    ? root->var->autograd_alias->version : nullptr;
+                if (!ring_lock.owns_lock())
+                    ring_lock.lock();
+                for (Var* peer = allocation->share_next;
+                     peer && peer != allocation;
+                     peer = peer->share_next) {
+                    if (peer->flag(VarFlags::_kept)
+                            || peer->peek_storage_version() != target_ver
+                            || (peer->autograd_alias
+                                && peer->autograd_alias->version != root_alias_ver))
+                        return false;
+                }
+            }
+        } else if (!allocation->mem_ptr) {
+            // Outside step capture, allow writing directly into a freshly created,
+            // unaliased, unread tensor (e.g. StaticCache prefill into torch.zeros)
+            // by stopping fusion on the fresh producer so its buffer materializes
+            // before IndexedStorageWriteOp writes in place.
+            if (capturing_step || root != this || root->view || root->views
+                    || allocation != root->var || allocation->share_src || allocation->share_next
+                    || allocation->liveness.forward.count() != 1
+                    || !allocation->_outputs.empty()
+                    || allocation->flag(VarFlags::_kept))
+                return false;
+            Op* prod = allocation->input();
+            if (!prod || !prod->saved_storage_versions.empty()) return false;
+            const bool fresh_prod = prod->is_op(op_ids::broadcast_to())
+                || prod->is_op(op_ids::empty())
+                || prod->is_op(op_ids::array());
+            if (!fresh_prod) return false;
+        } else if (!capturing_step) {
+            if (allocation->share_next || allocation->flag(VarFlags::_kept)) return false;
+            if (allocation->input() && !allocation->input()->saved_storage_versions.empty())
+                return false;
+            for (Op* reader : allocation->outputs())
+                if (!reader->saved_storage_versions.empty()) return false;
+        }
     }
     auto may_alias = [&](Var* value) {
         Var* cur = value;
         for (int hop = 0; hop < 8 && cur; ++hop) {
-            if (canonical(cur) == allocation || cur->shares_allocation_with(allocation)) return true;
-            if (cur->mem_ptr && allocation->mem_ptr) {
-                const uintptr_t begin = reinterpret_cast<uintptr_t>(allocation->mem_ptr);
-                const uintptr_t end = begin + allocation->storage_span_bytes();
-                const uintptr_t candidate = reinterpret_cast<uintptr_t>(cur->mem_ptr);
-                return candidate < end && candidate + cur->storage_span_bytes() > begin;
+            Var* root_value = nullptr;
+            {
+                std::unique_lock<std::mutex> ring_lock(share_ring_mutex(), std::defer_lock);
+                if (async_exec_inflight.load(std::memory_order_acquire) != 0)
+                    ring_lock.lock();
+                root_value = canonical_locked(cur);
+                if (root_value == allocation) return true;
+                if (cur->share_next) {
+                    for (Var* p = cur->share_next; p && p != cur; p = p->share_next)
+                        if (p == allocation) return true;
+                }
+                if (hip_slice && root_value->share_next) {
+                    for (Var* p = root_value->share_next; p && p != root_value; p = p->share_next)
+                        if (p == allocation) return true;
+                }
+                if (hip_slice && !cur->mem_ptr && root_value->mem_ptr && allocation->mem_ptr) {
+                    const uintptr_t start = reinterpret_cast<uintptr_t>(allocation->mem_ptr);
+                    const uintptr_t other = reinterpret_cast<uintptr_t>(root_value->mem_ptr);
+                    if (other < start + allocation->storage_span_bytes()
+                            && other + root_value->storage_span_bytes() > start) return true;
+                }
+                if (cur->mem_ptr && allocation->mem_ptr) {
+                    const uintptr_t begin = reinterpret_cast<uintptr_t>(allocation->mem_ptr);
+                    const uintptr_t end = begin + allocation->storage_span_bytes();
+                    const uintptr_t candidate = reinterpret_cast<uintptr_t>(cur->mem_ptr);
+                    return candidate < end && candidate + cur->storage_span_bytes() > begin;
+                }
             }
-            auto* producer = cur->input();
+            auto* producer = (hip_slice ? root_value : cur)->input();
             if (!producer) return false;
             if (producer->is_op(op_ids::getitem()) || producer->is_op(op_ids::setitem())) return true;
             if (producer->is_storage_view()) {
-                if (producer->_inputs.empty()) return true;
+                if (hip_slice || producer->_inputs.empty()) return true;
                 cur = producer->input(0);
                 continue;
             }
@@ -2236,7 +3761,7 @@ bool VarHolder::try_indexed_storage_write(VarHolder* values,
     };
     if (may_alias(source)) return false;
     const int64 rows = indices[0]->var->num;
-    const int64 src_rows = single_axis ? source->shape[axes[0]] : source->shape[0];
+    const int64 src_rows = (hip_slice || single_axis) ? source->shape[axes[0]] : source->shape[0];
     if (!rows || src_rows != rows || !source->num) return false;
     vector<bool> indexed(rank, false);
     vector<Var*> native_indices;
@@ -2246,7 +3771,9 @@ bool VarHolder::try_indexed_storage_write(VarHolder* values,
         if (axis < 0 || axis >= rank || (i && axes[i-1] >= axis)
                 || index->shape.size() != 1 || index->num != rows || !index->is_contiguous()
                 || (index->dtype() != ns_int32 && index->dtype() != ns_int64)
-                || construction_target_backend(index) != BackendId::Cuda || may_alias(index)) return false;
+                || construction_target_backend(index) != target_backend
+                || (hip_slice && index->device_id != target->device_id)
+                || may_alias(index)) return false;
         indexed[axis] = true;
         native_indices.push_back(index);
     }
@@ -2254,7 +3781,7 @@ bool VarHolder::try_indexed_storage_write(VarHolder* values,
     int dimension = 1;
     for (int i = 0; i < rank; ++i) {
         const int64 stride = target->storage_stride(i);
-        const int src_dim = single_axis ? i : dimension;
+        const int src_dim = (hip_slice || single_axis) ? i : dimension;
         if (stride < 0 || (!indexed[i] && source->shape[src_dim] != target->shape[i])) return false;
         if (!indexed[i]) ++dimension;
         if (target->shape[i] > 1) layout.emplace_back(stride, target->shape[i]);
@@ -2266,25 +3793,178 @@ bool VarHolder::try_indexed_storage_write(VarHolder* values,
         extent = item.first * item.second;
     }
     check_inplace_autograd();
+    if (hip_slice && !capturing_step) {
+        auto readers = saved_storage_readers({allocation});
+        if (!readers.empty()) {
+            materialize_step_values(readers, false);
+            if (!allocation->mem_ptr) return false;
+        }
+    }
     if (!allocation->mem_ptr)
         allocation->set_flag(VarFlags::_stop_fuse, 1);
     static auto make_store = op_constructor<VarPtr, Var*, Var*, Var*, vector<Var*>&&, NanoVector>(
         "indexed_storage_write");
+    if (hip_slice) {
+        root->ensure_autograd_alias();
+        if (root != this) ensure_autograd_alias();
+    }
     auto updated = make_store(root->var, target, source, move(native_indices), axes);
-    *root = move(updated);
+    if (hip_slice && !capturing_step) {
+        // Submit the store while the caller still owns the result. In eager
+        // mode callers may discard the target holder immediately and retain
+        // only a view that shares its allocation.
+        VarHolder store(move(updated));
+        store.sync(false, false);
+    } else {
+        *root = move(updated);
+    }
     return true;
 }
 
+bool VarHolder::try_slice_fill_write(NanoVector starts, NanoVector lens,
+        NanoVector steps, float64 fill_val) {
+    Var* target = var;
+    bool grad_free = runtime_flag_no_grad()
+        || target->is_stop_grad()
+        || target->flag(VarFlags::_requires_grad_disabled);
+    if (!grad_free || graph_capture_active() || is_view() || views || target->share_next)
+        return false;
+    if (!has_op("fast_slice_fill")) return false;
+    const bool capturing_step = state_capture_active();
+    const int rank = (int)target->shape.size();
+    const auto dtype = target->dtype();
+    if (rank < 1 || rank > 8 || (int)starts.size() != rank
+            || (int)lens.size() != rank || (int)steps.size() != rank
+            || !target->is_contiguous()
+            || construction_target_backend(target) != BackendId::Cuda)
+        return false;
+    if (dtype != ns_float32 && dtype != ns_float16 && dtype != ns_bfloat16
+            && dtype != ns_int32 && dtype != ns_int64 && dtype != ns_bool)
+        return false;
+    for (int d = 0; d < rank; ++d) {
+        if (steps[d] < 1 || lens[d] < 0) return false;
+        if (lens[d] > 0) {
+            int64 last = starts[d] + (lens[d] - 1) * steps[d];
+            if (starts[d] < 0 || last >= target->shape[d]) return false;
+        }
+    }
+    auto canonical = [](Var* value) {
+        while (value->share_src) value = value->share_src;
+        return value;
+    };
+    Var* allocation = canonical(target);
+    if (!allocation->mem_ptr) {
+        // Allow writing directly into a freshly created, unaliased tensor
+        // (including inside StepCapture, e.g. Swin img_mask = torch.zeros(...))
+        // and chaining subsequent fast_slice_fill writes on the same buffer.
+        if (target->share_next || target->liveness.forward.count() != 1
+                || target->flag(VarFlags::_kept) || !target->_outputs.empty())
+            return false;
+        static OpId fsf_id = get_op_id("fast_slice_fill");
+        static OpId clone_id = has_op("clone") ? get_op_id("clone") : OpId{};
+        Var* cur = target;
+        while (cur != allocation) {
+            Op* op = cur->input();
+            const bool is_chain_op = op && (op->is_op(fsf_id)
+                || (has_op("clone") && op->is_op(clone_id)));
+            if (!is_chain_op || op->_inputs.empty())
+                return false;
+            Var* prev = op->inputs().front();
+            if (cur->share_src != prev || prev->share_next
+                    || prev->flag(VarFlags::_kept)
+                    || prev->liveness.forward.count() != 0
+                    || prev->_outputs.size() != 1)
+                return false;
+            cur = prev;
+        }
+        Op* prod = allocation->input();
+        if (!prod || !prod->saved_storage_versions.empty()) return false;
+        const bool fresh_prod = prod->is_op(op_ids::broadcast_to())
+            || prod->is_op(op_ids::empty())
+            || prod->is_op(op_ids::array())
+            || (has_op("clone") && prod->is_op(clone_id));
+        if (!fresh_prod) return false;
+    } else if (!capturing_step) {
+        if (allocation->share_next || allocation->flag(VarFlags::_kept)) return false;
+        if (allocation->input() && !allocation->input()->saved_storage_versions.empty())
+            return false;
+        for (Op* reader : allocation->outputs())
+            if (!reader->saved_storage_versions.empty()) return false;
+    }
+    check_inplace_autograd();
+    record_inplace_write();
+    if (!allocation->mem_ptr)
+        allocation->set_flag(VarFlags::_stop_fuse, 1);
+    static auto make_fill = op_constructor<VarPtr, Var*, NanoVector, NanoVector, NanoVector, float64, bool>(
+        "fast_slice_fill");
+    auto updated = make_fill(target, starts, lens, steps, fill_val, true);
+    *this = move(updated);
+    return true;
+}
+
+EXTERN_LIB list<VarPtr> fetcher;
+EXTERN_LIB list<VarPtr> fetcher_to_free;
+
 VarHolder* VarHolder::_update(VarHolder* v, bool logical_write) {
+    if (var->is_meta != v->var->is_meta && metadata_write(this, v)) return this;
+    if (!logical_write && var->is_meta) {
+        USER_CHECK(var->shape == v->var->shape && var->dtype() == v->var->dtype())
+            << "Meta data replacement requires matching metadata";
+        return this;
+    }
     if (!logical_write) {
         ExecutorEntryScope entry;
         // Finish readers of the old storage before replacing it. The Var and
         // its producer remain the same: recorded consumers and saved backward
         // inputs still refer to this tensor, including on a nonleaf tensor.
         // A detached storage owner also pins the RHS for self/overlap cases.
-        auto replacement = jittor::detach(v->var);
-        sync_all(false);
-        runtime_executor().run_sync({var, replacement.ptr}, false, false);
+        auto replacement = materialized_storage_alias(v->var);
+        const bool is_unbacked_empty_rhs = !replacement
+            && v->var->num == 0 && v->var->storage_span_bytes() == 0
+            && v->var->is_finished() && v->var->allocator
+            && v->var->storage_offset_bytes == 0
+            && v->var->storage_capacity_bytes <= 0
+            && !v->var->share_src && !v->var->share_next && !v->view
+            && !v->var->flag(VarFlags::_kept) && !v->var->flag(VarFlags::_execution_failed)
+            && !keep_graph && !graph_capture_active() && !state_capture_active()
+            && async_exec_inflight.load(std::memory_order_acquire) == 0;
+        if (is_unbacked_empty_rhs) {
+            VarPtr empty_rep(v->var->shape, v->var->dtype());
+            empty_rep->storage_strides = v->var->storage_strides;
+            empty_rep->storage_offset_bytes = 0;
+            empty_rep->storage_capacity_bytes = 0;
+            empty_rep->mem_ptr = nullptr;
+            empty_rep->allocation = 0;
+            empty_rep->allocator = v->var->allocator;
+            empty_rep->placement = v->var->placement;
+            empty_rep->device_id = v->var->device_id;
+            empty_rep->set_flag(VarFlags::_stop_fuse, 1);
+            empty_rep->set_stop_grad();
+            empty_rep->finish_pending_liveness();
+            replacement = std::move(empty_rep);
+        }
+        const bool replacement_ready = static_cast<bool>(replacement);
+        if (!replacement) replacement = jittor::detach(v->var);
+        bool skip_sync = false;
+        if (replacement_ready && !check_graph && !keep_graph
+                && !graph_capture_active() && !state_capture_active()
+                && async_exec_inflight.load(std::memory_order_acquire) == 0
+                && fetcher.empty() && fetcher_to_free.empty()
+                && var->is_finished() && !var->share_src && !var->capture_owners
+                && !var->flag(VarFlags::_kept) && !var->flag(VarFlags::_execution_failed)) {
+            bool has_pending_reader = false;
+            for (Op* consumer : var->_outputs) {
+                if (!consumer->is_finished()) {
+                    has_pending_reader = true;
+                    break;
+                }
+            }
+            skip_sync = !has_pending_reader;
+        }
+        if (!skip_sync) {
+            sync_all(false);
+            runtime_executor().run_sync({var, replacement.ptr}, false, false);
+        }
         // Existing views retain their old allocation. Retain this tensor's
         // view provenance for autograd guards, but detach its writeback owner.
         if (view) unlink_view_owner(view);
@@ -2304,9 +3984,17 @@ VarHolder* VarHolder::_update(VarHolder* v, bool logical_write) {
         var->device_id = replacement->device_id;
         var->placement = replacement->placement;
         auto version = var->storage_version_token();
-        var->share_with(replacement.ptr);
-        var->set_storage_version(move(version));
-        CHECK(var->alloc(replacement->allocator));
+        if (is_unbacked_empty_rhs) {
+            var->storage_offset_bytes = 0;
+            var->storage_capacity_bytes = 0;
+            var->set_storage_version(move(version));
+            CHECK(var->alloc(replacement->allocator));
+        } else {
+            var->share_with(replacement.ptr);
+            var->set_storage_version(move(version));
+            CHECK(var->alloc(replacement->allocator));
+        }
+        scalar_read_storage_epoch.fetch_add(1, std::memory_order_relaxed);
         return this;
     }
     // Python in-place wrappers call `_update` directly. A view must write the
@@ -2329,11 +4017,12 @@ VarHolder* VarHolder::_update(VarHolder* v, bool logical_write) {
         v->var->set_flag(VarFlags::_placement_published);
     note_rebind(this);
     drop_capture_record(this);
+    const bool owned = var_holder_prev != nullptr;
     release_holder();
     v->var->own_both_liveness();
     var->release_both_liveness();
     var = v->var;
-    own_holder();
+    if (owned) own_holder();
     track_pending();
     var->set_flag(VarFlags::_out_hint);
     refresh_transpose_views();
@@ -2380,6 +4069,7 @@ static bool host_copy_without_migration(Var* var, ArrayArgs& result) {
 #endif
 
 ArrayArgs VarHolder::fetch_sync() {
+    var->require_storage("numpy/fetch");
     check_backward_storage_read(var);
     note_readback();
     // Ordinary host reads also flush the pending backlog.
@@ -2405,18 +4095,28 @@ ArrayArgs VarHolder::read_array(bool weak_sync) {
     {
         ReadSnapshot snapshot(var);
         Var* target = snapshot.var;
+        sync_owned_vars({target}, readback_waits_for_devices(), weak_sync);
+        target->set_flag(VarFlags::_execution_failed, 0);
         result.shape = target->shape;
         result.dtype = target->dtype();
         result.storage_strides = target->storage_strides;
-        sync_owned_vars({target}, readback_waits_for_devices(), weak_sync);
-        target->set_flag(VarFlags::_execution_failed, 0);
         #ifdef HAS_ACCELERATOR
         if (!host_copy_without_migration(target, result))
         #endif
         {
             if (save_mem || _HAS_ACCELERATOR)
                 migrate_to_cpu(target, runtime_executor().allocator);
-            result.ptr = target->mem_ptr;
+            // If another thread rebound this holder while waiting, `snapshot`
+            // may be the last owner of `target->mem_ptr`; copy into the
+            // returned ArrayArgs buffer before `snapshot` releases it.
+            if (target != var && target->mem_ptr && target->size > 0) {
+                auto bytes = target->storage_span_bytes();
+                result.buffer.reset(new char[bytes]);
+                std::memcpy(result.buffer.get(), target->mem_ptr, bytes);
+                result.ptr = result.buffer.get();
+            } else {
+                result.ptr = target->mem_ptr;
+            }
         }
     }
     graph_check();
@@ -2453,11 +4153,13 @@ inline static void cast_item_data(ItemData& data) {
 }
 
 ItemData VarHolder::item() {
+    var->require_storage("item");
     note_readback();
     return read_item(true);
 }
 
 ItemData VarHolder::item_without_migration() {
+    var->require_storage("item");
     note_readback();
     return read_item(false);
 }
@@ -2465,9 +4167,7 @@ ItemData VarHolder::item_without_migration() {
 vector<uint64> VarHolder::step_guarded_storage_version() {
     if (!var->is_finished() || !var->mem_ptr || !var->allocator
             || dynamic_cast<ForeignAllocator*>(var->allocator)) return {};
-    auto token = var->storage_version_token();
-    if (token->externally_visible.load(std::memory_order_relaxed)) return {};
-    return {uint64(var->id), token->identity, token->value.load(std::memory_order_relaxed)};
+    return host_cache_version();
 }
 
 // Keep the executor entry lock held across validation and the read.
@@ -2481,7 +4181,12 @@ static PyObject* collect_step_readback_guards(Var* var, int64 epoch,
     static const std::unordered_set<string> pure_ops{
         "array", "unary", "binary", "ternary", "broadcast_to", "reduce",
         "reindex", "reshape", "transpose", "getitem", "index", "clone",
-        "copy", "where", "contiguous", "cub_cumsum", "cub_where",
+        "copy", "where", "contiguous", "concat", "mapped_concat",
+        "cub_cumsum", "cub_where", "rocprim_cumsum", "fuse_transpose",
+        "fast_cat2", "fast_cat_n", "fast_scan", "fast_shape",
+        "fast_unary_ext", "fast_binary_ext", "fast_masked_fill",
+        "fast_repeat", "fast_gather", "fast_reduce_ext", "fast_arg_reduce",
+        "fast_count_nonzero", "fast_cumminmax",
     };
     while (!stack.empty()) {
         auto* value = stack.back();
@@ -2511,9 +4216,10 @@ static PyObject* collect_step_readback_guards(Var* var, int64 epoch,
                 // checked by value before every replay.
                 if (exposed_bytes <= 0 || value->size > exposed_bytes || !value->is_contiguous()
                         || !(value->dtype().is_int() || value->dtype().is_bool())
-                        || !value->allocator || dynamic_cast<ForeignAllocator*>(value->allocator)
-                        || allocation_device(value->allocator).backend != BackendId::Cuda)
+                        || !value->allocator || dynamic_cast<ForeignAllocator*>(value->allocator))
                     Py_RETURN_NONE;
+                const auto backend = allocation_device(value->allocator).backend;
+                if (backend != BackendId::Cuda && backend != BackendId::Rocm) Py_RETURN_NONE;
                 version = owner->saved_storage_version();
                 const int64 size = value->size;
                 auto array = owner->read_array(false);
@@ -2549,7 +4255,7 @@ static PyObject* collect_step_readback_guards(Var* var, int64 epoch,
 }
 
 static bool can_guard_step_readback() {
-    return no_grad && state_capture && !capture_saw_readback && keep_graph == 2;
+    return runtime_flag_no_grad() && state_capture && !capture_saw_readback && keep_graph == 2;
 }
 
 PyObject* VarHolder::step_guarded_scalar(int64 epoch) {
@@ -2586,7 +4292,9 @@ PyObject* VarHolder::step_guarded_predicate(int64 epoch) {
     if (!allowed || var->num != 1 || !var->dtype().is_bool())
         Py_RETURN_NONE;
     ExecutorEntryScope entry;
-    PyObjHolder guards(collect_step_readback_guards(var, epoch, 256, 4ll * 1024ll * 1024ll));
+    // Attention predicates reduce a boolean score-sized expression to one
+    // value; permit up to 32 Mi elements while keeping traversal bounded.
+    PyObjHolder guards(collect_step_readback_guards(var, epoch, 256, 32ll * 1024ll * 1024ll));
     if (!guards.obj) return nullptr;
     if (guards.obj == Py_None) Py_RETURN_NONE;
     if (pure_const && PyList_GET_SIZE(guards.obj) != 0) Py_RETURN_NONE;
@@ -2671,12 +4379,15 @@ ScalarRead* scalar_read_slot(const ScalarReadKey& key) {
 }
 
 bool use_scalar_read_cache(const Var* value, bool migrate) {
-    return !migrate && no_grad && !keep_graph && !save_mem
-        && value->placement.explicit_backend && value->placement.device.backend == BackendId::Cuda
+    return !migrate && runtime_flag_no_grad() && !keep_graph && !save_mem
+        && value->placement.explicit_backend
+        && (value->placement.device.backend == BackendId::Cuda
+            || value->placement.device.backend == BackendId::Rocm)
         && !graph_capture_active() && runtime_jit_policy().cuda_kernel_math == "strict";
 }
 
 ScalarRead* prepare_scalar_read_key(Var* value, ScalarReadKey& key) {
+    key.push(scalar_read_storage_epoch.load(std::memory_order_relaxed));
     key.push(value->placement.device.index);
     return key.append(value) ? scalar_read_slot(key) : nullptr;
 }
@@ -2688,6 +4399,7 @@ bool scalar_read_key_matches(const ScalarReadKey& key, const ScalarRead& entry) 
 } // namespace
 
 ItemData VarHolder::read_item(bool migrate) {
+    if (PREDICT_BRANCH_NOT_TAKEN(var_has_dynamic_shape(var))) resolve_dynamic_shape();
     if (!check_graph && async_exec_inflight.load(std::memory_order_acquire)
             && use_scalar_read_cache(var, migrate)) {
         // An inference shape read can hit the scalar cache while unrelated
@@ -2724,29 +4436,106 @@ ItemData VarHolder::read_item(bool migrate) {
             prior = prepare_scalar_read_key(var, key);
             if (prior && scalar_read_key_matches(key, *prior)) return prior->item;
         }
-        if (!host_value_ready(var)) {
-            // A blocking backend host copy waits for its producer stream.
-            sync_owned_vars({var}, false, false);
-            var->set_flag(VarFlags::_execution_failed, 0);
-            // An element that shares its storage is read where it lies, below.
-            // Moving it to the host moves its whole storage group -- for a view
-            // `x[0:1]`, all of `x` -- and the next kernel to read `x` moved it
-            // back, with a blocking copy either way: 18.9 us an `x[0:1].item()`
-            // against 7.7 on 1.3, whose managed memory made the move a no-op.
-            // A var of its own still moves: that is the element alone, and every
-            // later read of it is then a host copy rather than a readback.
-            bool in_place = var->share_next && var->mem_ptr && var->allocator->is_cuda();
-            if (migrate && (save_mem || (_HAS_ACCELERATOR && !in_place)))
-                migrate_to_cpu(var, runtime_executor().allocator);
-        }
-        #ifdef HAS_ACCELERATOR
-        if (var->allocator->is_cuda()) {
-            backend_copy(&data.data, {BackendId::Cpu, 0}, var->mem_ptr,
-                         allocation_device(var->allocator), dsize);
-        } else
-        #endif
-        {
-            std::memcpy(&data.data, var->mem_ptr, dsize);
+        auto try_read_pending_host_scalar = [&](Var* v) -> bool {
+            if (!v || v->is_finished() || v->num != 1 || v->has_dynamic_shape()
+                    || v->flag(VarFlags::_execution_failed))
+                return false;
+            static OpId clone_id = has_op("clone") ? get_op_id("clone") : OpId{};
+            static OpId reshape_id = has_op("reshape") ? get_op_id("reshape") : OpId{};
+            const NanoString dt = v->dtype();
+            Var* cur = v;
+            int64 elem_off = 0;
+            bool has_getitem_off = false;
+            for (int hops = 0; hops < 4 && cur && !cur->is_finished(); ++hops) {
+                Op* op = cur->input();
+                if (cur->has_dynamic_shape() || (op && op->needs_shape_reinfer()))
+                    return false;
+                // Sharing an allocation does not imply sharing its current value.
+                // A pending writer (e.g. fused SGD) must run before we read it.
+                if (cur->share_src && op && op->is_storage_view()
+                        && host_value_ready(cur->share_src)
+                        && cur->share_src->is_contiguous()
+                        && cur->share_src->dtype() == dt
+                        && cur->share_offset >= 0
+                        && cur->share_src->size >= 0
+                        && !has_getitem_off
+                        && static_cast<size_t>(cur->share_offset) + static_cast<size_t>(dsize)
+                            <= static_cast<size_t>(cur->share_src->size)) {
+                    std::memcpy(
+                        &data.data,
+                        static_cast<const char*>(cur->share_src->mem_ptr) + cur->share_offset,
+                        dsize);
+                    return true;
+                }
+                if (!op || op->_inputs.size() != 1)
+                    return false;
+                if ((has_op("clone") && op->is_op(clone_id))
+                        || (has_op("reshape") && op->is_op(reshape_id))) {
+                    Var* prev = op->inputs().front();
+                    if (!prev || prev->dtype() != dt || prev->num != cur->num
+                            || prev->has_dynamic_shape())
+                        return false;
+                    cur = prev;
+                    continue;
+                }
+                if (!has_getitem_off && op->is_op(op_ids::getitem())) {
+                    auto* gop = static_cast<GetitemOp*>(op);
+                    Var* prev = op->inputs().front();
+                    if (!prev || prev->dtype() != dt || prev->has_dynamic_shape()
+                            || !prev->is_contiguous()
+                            || gop->vs.n != static_cast<int>(prev->shape.size()))
+                        return false;
+                    int64 flat = 0;
+                    for (int a = 0; a < gop->vs.n; ++a) {
+                        const auto& s = gop->vs.slices[a];
+                        if (!s.is_int()) return false;
+                        int64 dim_sz = prev->shape[a];
+                        int64 idx_v = s.i < 0 ? (s.i + dim_sz) : s.i;
+                        if (idx_v < 0 || idx_v >= dim_sz) return false;
+                        flat = flat * dim_sz + idx_v;
+                    }
+                    elem_off = flat;
+                    has_getitem_off = true;
+                    cur = prev;
+                    continue;
+                }
+                return false;
+            }
+            if (cur && host_value_ready(cur) && cur->is_contiguous() && cur->dtype() == dt
+                    && elem_off >= 0 && cur->size >= 0) {
+                const size_t byte_off = static_cast<size_t>(elem_off) * static_cast<size_t>(dsize);
+                if (byte_off + static_cast<size_t>(dsize) <= static_cast<size_t>(cur->size)) {
+                    std::memcpy(&data.data, static_cast<const char*>(cur->mem_ptr) + byte_off, dsize);
+                    return true;
+                }
+            }
+            return false;
+        };
+        if (!try_read_pending_host_scalar(var)) {
+            if (!host_value_ready(var)) {
+                // A blocking backend host copy waits for its producer stream.
+                sync_owned_vars({var}, false, false);
+                var->set_flag(VarFlags::_execution_failed, 0);
+                // An element that shares its storage is read where it lies, below.
+                // Moving it to the host moves its whole storage group -- for a view
+                // `x[0:1]`, all of `x` -- and the next kernel to read `x` moved it
+                // back, with a blocking copy either way: 18.9 us an `x[0:1].item()`
+                // against 7.7 on 1.3, whose managed memory made the move a no-op.
+                // A var of its own still moves: that is the element alone, and every
+                // later read of it is then a host copy rather than a readback.
+                bool in_place = var->share_next && var->mem_ptr && var->allocator->is_cuda();
+                if (migrate && (save_mem || (_HAS_ACCELERATOR && !in_place)))
+                    migrate_to_cpu(var, runtime_executor().allocator);
+            }
+            #ifdef HAS_ACCELERATOR
+            if (var->allocator->is_cuda()) {
+                backend_copy(&data.data, {BackendId::Cpu, 0}, var->mem_ptr,
+                             allocation_device(var->allocator), dsize);
+            } else
+            #endif
+            {
+                std::memcpy(&data.data, var->mem_ptr, dsize);
+            }
         }
         if (data.dtype == ns_float16 || data.dtype == ns_bfloat16)
             cast_item_data(data);
@@ -2761,6 +4550,8 @@ ItemData VarHolder::read_item(bool migrate) {
 
 // from fetch_op.cc
 EXTERN_LIB list<VarPtr> fetcher;
+EXTERN_LIB list<VarPtr> fetcher_to_free;
+DECLARE_FLAG(int, keep_graph);
 
 void poll_fetches() {
     {
@@ -2787,13 +4578,72 @@ void poll_fetches() {
 #endif
 }
 
-void sync_all(bool device_sync) {
-    vector<Var*> vars;
+bool has_pending_graph() {
     auto& holder_state = runtime_holder_state();
+    return check_graph || keep_graph || graph_capture_active()
+        || async_exec_inflight.load(std::memory_order_acquire) != 0
+        || holder_state.pending_size() != 0
+        || !fetcher.empty() || !fetcher_to_free.empty();
+}
+
+void sync_all(bool device_sync) {
+    auto& holder_state = runtime_holder_state();
+    // Fast path: no pending holders, no active fetchers, not keeping/capturing.
+    if (!check_graph && !keep_graph && !graph_capture_active()
+            && holder_state.pending_size() == 0
+            && fetcher.empty() && fetcher_to_free.empty()) {
+        async_exec_wait();
+        ExecutorEntryScope entry;
+        if (!keep_graph && !graph_capture_active()
+                && holder_state.pending_size() == 0
+                && fetcher.empty() && fetcher_to_free.empty()) {
+            if (device_sync) {
+                if (!runtime_use_cuda())
+                    backend_ops(BackendId::Cpu).synchronize(0);
+                #ifdef HAS_ACCELERATOR
+                uint64 wait_devices = pending_fetch_device_mask()
+                    | pending_outstanding_accelerator_devices();
+                if (runtime_use_cuda() || wait_devices) {
+                    int entry_device = runtime_use_cuda() ? current_device() : -1;
+                    uint64 sync_mask = wait_devices;
+                    if (runtime_use_cuda() && entry_device >= 0 && entry_device < 64)
+                        sync_mask |= 1ull << entry_device;
+                    runtime_executor().last_is_cuda = false;
+                    const uint64 sync_epoch = sfrl_advance_stream_epoch();
+                    try {
+                        if (runtime_use_cuda()) {
+                            auto check_err = backend_ops(accelerator_backend_id()).check_error;
+                            if (check_err) check_err();
+                        }
+                        DeviceWaitScope wait;
+                        sync_devices(sync_mask);
+                    } catch (const std::exception&) {
+                        if (V_ON(1)) display_memory_info(__FILELINE__, false, false);
+                        throw;
+                    }
+                    clear_outstanding_accelerator_devices(sync_mask);
+                    if (sync_mask) {
+                        uint64 m = sync_mask;
+                        for (int d = 0; m; ++d, m >>= 1) {
+                            if (m & 1ull) sfrl_note_device_synced(d, sync_epoch);
+                        }
+                    }
+                    event_queue.flush();
+                }
+                #endif
+            } else {
+                #ifdef HAS_ACCELERATOR
+                event_queue.flush();
+                #endif
+            }
+            return;
+        }
+    }
+    vector<Var*> vars;
     vars.reserve(holder_state.pending_size() + fetcher.size());
     holder_state.for_each_pending([&](VarHolder* v) -> bool {
         Var* var = v->var;
-        if (var->is_finished()) return false;
+        if (var->is_meta || var->is_finished()) return false;
         // Same reason `top_weak_sync` skips these: a kept graph is run on
         // purpose by whoever kept it. `sync_all` cannot finish one anyway --
         // `keep_graph` is what leaves it pending -- so sweeping it up here
@@ -2819,7 +4669,11 @@ void sync_all(bool device_sync) {
     graph_check();
     runtime_executor().run_sync(vars, device_sync); //need sync at last
     #ifdef HAS_ACCELERATOR
-    if (!device_sync) {
+    if (device_sync) {
+        // Also wait for any asynchronously submitted explicit accelerator work
+        // whose roots were already materialized or whose holders were released.
+        sync_outstanding_accelerator_devices();
+    } else {
         // A ready fetch callback must progress even when no pending graph
         // remains. run_sync drains callbacks after a device wait; an async
         // caller deliberately avoids that wait and may otherwise poll forever.
@@ -2832,12 +4686,140 @@ void sync_all(bool device_sync) {
 }
 
 void sync(const vector<VarHolder*>& vh, bool device_sync, bool weak_sync) {
+    auto& holder_state = runtime_holder_state();
+    if (!check_graph && !keep_graph && !graph_capture_active()
+            && fetcher.empty() && fetcher_to_free.empty()
+            && (!weak_sync || holder_state.pending_size() == 0)) {
+        auto all_ready = [&](uint64& extra_devices) -> bool {
+            extra_devices = 0;
+            for (auto* h : vh) {
+                Var* v = h->var;
+                if (!v->is_finished() || v->flag(VarFlags::_kept)
+                        || v->flag(VarFlags::_execution_failed) || v->num < 0
+                        || (!v->mem_ptr && v->size))
+                    return false;
+                #ifdef HAS_ACCELERATOR
+                if (v->allocator && v->allocator->is_cuda()) {
+                    int d = v->allocator->device();
+                    if (d >= 0 && d < 64) extra_devices |= 1ull << d;
+                } else if (v->placement.explicit_backend
+                        && v->placement.device.backend != BackendId::Cpu) {
+                    int d = v->placement.device.index;
+                    if (d >= 0 && d < 64) extra_devices |= 1ull << d;
+                }
+                #endif
+            }
+            return true;
+        };
+        bool pre_all_finished = true;
+        if (!weak_sync) {
+            for (auto* h : vh) {
+                if (!h->var->is_finished()) {
+                    pre_all_finished = false;
+                    break;
+                }
+            }
+        }
+        if (pre_all_finished) {
+        uint64 extra_devices = 0;
+        async_exec_wait();
+        ExecutorEntryScope entry;
+        if (!keep_graph && !graph_capture_active()
+                && fetcher.empty() && fetcher_to_free.empty()
+                && (!weak_sync || holder_state.pending_size() == 0)
+                && all_ready(extra_devices)) {
+                if (device_sync) {
+                    if (!runtime_use_cuda())
+                        backend_ops(BackendId::Cpu).synchronize(0);
+                    #ifdef HAS_ACCELERATOR
+                    uint64 fetch_devices = pending_fetch_device_mask();
+                    uint64 wait_devices = fetch_devices | extra_devices;
+                    if (runtime_use_cuda() || wait_devices) {
+                        int entry_device = runtime_use_cuda() ? current_device() : -1;
+                        uint64 sync_mask = wait_devices;
+                        if (runtime_use_cuda() && entry_device >= 0 && entry_device < 64)
+                            sync_mask |= 1ull << entry_device;
+                        runtime_executor().last_is_cuda = false;
+                        const uint64 sync_epoch = sfrl_advance_stream_epoch();
+                        try {
+                            if (runtime_use_cuda()) {
+                                auto check_err = backend_ops(accelerator_backend_id()).check_error;
+                                if (check_err) check_err();
+                            }
+                            DeviceWaitScope wait;
+                            sync_devices(sync_mask);
+                        } catch (const std::exception&) {
+                            if (V_ON(1)) display_memory_info(__FILELINE__, false, false);
+                            throw;
+                        }
+                        clear_outstanding_accelerator_devices(sync_mask);
+                        if (sync_mask) {
+                            uint64 m = sync_mask;
+                            for (int d = 0; m; ++d, m >>= 1) {
+                                if (m & 1ull) sfrl_note_device_synced(d, sync_epoch);
+                            }
+                        }
+                        event_queue.flush();
+                    }
+                    #endif
+                }
+                return;
+        }
+        }
+    }
     vector<Var*> vars;
     vars.reserve(vh.size());
     for (auto v : vh) vars.push_back(v->var);
     graph_check();
     runtime_executor().run_sync(vars, device_sync, weak_sync); //need sync at last
     graph_check();
+}
+
+void sync_async(const vector<VarHolder*>& vh) {
+    if (vh.empty()) return;
+    if (!check_graph && !keep_graph && !graph_capture_active()
+            && fetcher.empty() && fetcher_to_free.empty()) {
+        bool all_fin = true;
+        for (auto* h : vh) {
+            if (!h || !h->var || !h->var->is_finished()
+                    || h->var->flag(VarFlags::_kept)
+                    || h->var->flag(VarFlags::_execution_failed)
+                    || h->var->num < 0
+                    || (!h->var->mem_ptr && h->var->size)) {
+                all_fin = false;
+                break;
+            }
+        }
+        if (all_fin) return;
+    }
+    vector<Var*> vars;
+    vars.reserve(vh.size());
+    for (auto* v : vh)
+        if (v && v->var) vars.push_back(v->var);
+    if (vars.empty()) return;
+    graph_check();
+    runtime_executor().run_sync(vars, /*device_sync=*/false, /*weak_sync=*/false,
+                                /*may_defer=*/true, /*defer_only=*/false);
+    graph_check();
+}
+
+void sync_before_backward(const vector<VarHolder*>& vh, VarHolder* loss) {
+    vector<Var*> vars;
+    vars.reserve(vh.size());
+    for (auto* v : vh)
+        if (v && v->var) vars.push_back(v->var);
+    Var* loss_var = (loss && loss->var) ? loss->var : nullptr;
+    graph_check();
+    runtime_executor().sync_before_backward(move(vars), loss_var);
+    graph_check();
+}
+
+void flush_after_step(const vector<VarHolder*>& vh) {
+    vector<Var*> vars;
+    vars.reserve(vh.size());
+    for (auto* v : vh)
+        if (v && v->var) vars.push_back(v->var);
+    runtime_executor().flush_after_step(move(vars));
 }
 
 vector<ArrayArgs> fetch_sync(const vector<VarHolder*>& vh) {
@@ -2868,7 +4850,14 @@ vector<ArrayArgs> fetch_sync(const vector<VarHolder*>& vh) {
             #endif
             if (save_mem || _HAS_ACCELERATOR)
                 migrate_to_cpu(var, runtime_executor().allocator);
-            ret[i].ptr = var->mem_ptr;
+            if (var != vh[i]->var && var->mem_ptr && var->size > 0) {
+                auto bytes = var->storage_span_bytes();
+                ret[i].buffer.reset(new char[bytes]);
+                std::memcpy(ret[i].buffer.get(), var->mem_ptr, bytes);
+                ret[i].ptr = ret[i].buffer.get();
+            } else {
+                ret[i].ptr = var->mem_ptr;
+            }
         }
     }
     graph_check();
@@ -2903,10 +4892,10 @@ your code as below::
 
 static auto make_ternary = op_constructor<VarPtr, Var*, Var*, Var*>("ternary");
 
-extern bool no_grad;
+DECLARE_RUNTIME_FLAG(bool, no_grad);
 
 VarHolder* ternary_out_hint(VarHolder* cond, VarHolder* x, VarHolder* y) {
-    if (!no_grad)
+    if (!runtime_flag_no_grad())
         cond->var->set_flag(VarFlags::_out_hint);
     return new VarHolder(make_ternary(cond->var, x->var, y->var));
 }

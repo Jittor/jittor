@@ -1,5 +1,5 @@
 """Stable optimizer state and update adapters, sharing native mathematics."""
-from jittor._core.dtypes import dtype_name as _jittor_dtype_name, var_dtype_name
+from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 from collections.abc import Mapping
 import weakref as _weakref
 import jittor as jt
@@ -14,8 +14,9 @@ from typing import Any, Dict, List
 from .. import fsdp_hooks as _fsdp_hooks
 from .optimizer_state import (
     _OptState, _ParamState, _TORCH_TO_NATIVE_STATE, _NATIVE_TO_TORCH_STATE,
-    _adagrad_step_tensor, _native_optimizer_buffer, _torch_optimizer_kind,
-    _load_custom_parameter_state, _optimizer_extra_state, _uses_native_state,
+    _adagrad_step_tensor, _torch_optimizer_kind, _load_custom_parameter_state,
+    _optimizer_extra_state, _uses_native_state, _restore_state_buffer,
+    _rmsprop_state_enabled, _clear_other_optimizers_grads,
 )
 from jittor.optim.algorithms.sgd import (
     MOMENTUM_INITIALIZED as _MOMENTUM_INITIALIZED,
@@ -96,7 +97,6 @@ def _init(self, *a, **k):
         object.__setattr__(self, '_Optimizer__input_params', [])
         for group in groups:
             group = dict(group)
-            group['params'] = list(group['params'])
             for key, value in values.items():
                 group.setdefault(key, value)
             self.add_param_group(group)
@@ -119,17 +119,6 @@ def _init(self, *a, **k):
             pg.setdefault("lr", self.lr)
     except EXPECTED as exc:
         swallowed("torch/optimizers.py _init: for pg in self.param_groups:", exc)
-    # A gradient belongs to its Tensor, including when it was produced before
-    # this optimizer existed. Keep the published objects themselves: clipping,
-    # clearing and another optimizer must observe the same gradient storage.
-    published = [(pg, [getattr(parameter, "_torch_grad", None)
-                       for parameter in pg["params"]])
-                 for pg in self.param_groups]
-    if any(isinstance(gradient, jt.Var)
-           for _, gradients in published for gradient in gradients):
-        for pg, gradients in published:
-            pg["grads"] = gradients
-        object.__setattr__(self, "_Optimizer__zero_grad", False)
 
 
 def _torch_param_steps(pg):
@@ -222,9 +211,9 @@ def _state_dict_torch(self):
                 param_ids[id(p)] = pid
             params.append(pid)
         for k, v in pg.items():
-            if k in ("params", "grads", "m", "values", "v", "d",
-                     "pre_grad", "_torch_steps", "_adagrad_steps",
-                     "_torch_adam_params", _MOMENTUM_INITIALIZED):
+            if k in ("params", "grads", "m", "values", "v", "d", "pre_grad",
+                     "grad_avgs", "momentum_buffers", "_torch_steps",
+                     "_adagrad_steps", "_torch_adam_params", _MOMENTUM_INITIALIZED):
                 continue
             group[k] = v
         group.setdefault("lr", pg.get("lr", getattr(self, "lr", 0.0)))
@@ -282,6 +271,8 @@ def _state_dict_torch(self):
                     entry["momentum_buffer"] = pg["values"][i]
             else:
                 for native, torch_key in _NATIVE_TO_TORCH_STATE.get(kind, {}).items():
+                    if kind == "rmsprop" and not _rmsprop_state_enabled(pg, torch_key):
+                        continue
                     if native in pg and i < len(pg[native]):
                         entry[torch_key] = pg[native][i]
                 # A parameter with no native buffer keeps no state entry,
@@ -295,21 +286,6 @@ def _state_dict_torch(self):
     for key, value in _optimizer_extra_state(self).items():
         state[param_ids[id(key)] if isinstance(key, jt.Var) else key] = value
     return {"state": state, "param_groups": param_groups}
-
-
-def _owned_state(value):
-    """A loaded state tensor as a buffer of the optimizer's own, as torch's
-    ``load_state_dict`` deep-copies the dict it is given.
-
-    Adopting the Var itself shared it with whoever else holds it -- typically
-    the optimizer whose ``state_dict()`` it came from -- and the fused CUDA
-    kernels update their state buffers in place, so each optimizer's step
-    rewrote the other's momentum. ``clone()`` copies into storage of its own
-    and keeps the frontend Tensor type an SGD momentum buffer must have.
-    """
-    if isinstance(value, jt.Var):
-        return value.clone().stop_grad()
-    return value
 
 
 def _load_state_dict_torch(self, state_dict):
@@ -413,7 +389,7 @@ def _load_state_dict_torch(self, state_dict):
             flags = _momentum_initialized_flags(pg)
             for i in range(len(flags)):
                 flags[i] = False
-        for key in ("m", "values", "v", "d", "pre_grad"):
+        for key in ("m", "values", "v", "d", "pre_grad", "grad_avgs", "momentum_buffers"):
             buffers = pg.get(key)
             if not isinstance(buffers, list):
                 continue
@@ -439,14 +415,10 @@ def _load_state_dict_torch(self, state_dict):
                     continue
                 if i >= len(pg.get(native, ())):
                     continue
-                existing = pg[native][i]
-                value = _native_optimizer_buffer(st[torch_key], existing)
-                if kind == "adagrad":
-                    pg[native][i] = value.clone().stop_grad()
-                else:
-                    pg[native][i] = _owned_state(value)
-                    if kind == "sgd" and torch_key == "momentum_buffer":
-                        _momentum_initialized_flags(pg)[i] = True
+                pg[native][i] = _restore_state_buffer(
+                    st[torch_key], pg["params"][i], pg[native][i], kind)
+                if kind == "sgd" and torch_key == "momentum_buffer":
+                    _momentum_initialized_flags(pg)[i] = True
             if kind == "adagrad":
                 steps[i].update(_adagrad_step_tensor(step))
             elif kind in ("adam", "adamw") and isinstance(st.get("step"), jt.Var):
@@ -469,6 +441,14 @@ def _zero_grad_compat(self, set_to_none=True):
     _context = get_install_context(jt)
     _orig_zero = _context.state["optimizer_native_api"]['_orig_zero']
     _canonical_types = _can_fast_clear_grads(self, _context.target_namespace) if set_to_none else ()
+    _has_other_opts = False
+    if _canonical_types:
+        for _ref in get_tensor_state(jt).active_optimizers:
+            _other = _ref() if callable(_ref) else _ref
+            if _other is not None and _other is not self:
+                _has_other_opts = True
+                break
+    _cleared_ids = set() if _has_other_opts else None
     for _pg in getattr(self, "param_groups", []):
         _params = list(_pg.get("params", []))
         _new_grads: List[Any] = []
@@ -492,6 +472,10 @@ def _zero_grad_compat(self, set_to_none=True):
             else:
                 _pg.pop("grads", None)
         if _canonical_types:
+            if _cleared_ids is not None:
+                for _p in _params:
+                    if isinstance(_p, jt.Var):
+                        _cleared_ids.add(id(_p))
             _fast_clear_param_grads(_params, _canonical_types)
             continue
         for _i, _p in enumerate(_params):
@@ -505,6 +489,8 @@ def _zero_grad_compat(self, set_to_none=True):
             except (AttributeError, TypeError) as exc:
                 swallowed("torch/optimizers.py _zero_grad_compat: _p.grad = _value", exc)
                 object.__setattr__(_p, "_torch_grad", _value)
+    if _cleared_ids:
+        _clear_other_optimizers_grads(self, _cleared_ids)
     try:
         object.__setattr__(self, "_grad_map", {})
     except (AttributeError, TypeError) as exc:
@@ -610,7 +596,8 @@ def _step_with_closure(self, loss, retain_graph, closure, kwargs, native_kind):
         closure = loss
         loss = None
     if closure is not None:
-        loss = closure()
+        with jt.enable_grad():
+            loss = closure()
         called_closure = True
     _fsdp2_step = _load_fsdp2_for_optimizer(self)
     if _fsdp2_step is not None and _fsdp2_step.optimizer_has_fsdp_params(self):
@@ -743,17 +730,22 @@ def adam_init(self, params, lr=1e-3, *args, **kwargs):
     return _initialize_adam(self, params, lr, args, kwargs, 'Adam')
 
 
-
-
-
-
 def adamw_init(self, params, lr=1e-3, *args, **kwargs):
     if len(args) < 3: kwargs.setdefault('weight_decay', 0.01)  # torch's; native (eps, betas, wd): 0
     return _initialize_adam(self, params, lr, args, kwargs, 'AdamW')
 
 
-def rmsprop_init(self, params, lr=1e-3, *args, **kwargs):
-    return _initialize_default(self, params, lr, args, kwargs, 'RMSprop')
+def rmsprop_init(self, params, lr=1e-2, alpha=0.99, eps=1e-8,
+                 weight_decay=0, momentum=0, centered=False, **kwargs):
+    # Torch RMSprop defaults to lr=1e-2 and orders positional args (alpha, eps).
+    if momentum < 0.0:
+        raise ValueError("Invalid momentum value: {}".format(momentum))
+    res = _initialize_default(self, params, lr, (), dict(kwargs, alpha=alpha, eps=eps, weight_decay=weight_decay), 'RMSprop')
+    self.momentum = momentum; self.centered = bool(centered)
+    for pg in getattr(self, "param_groups", ()):
+        for k, v in (("alpha", alpha), ("eps", eps), ("weight_decay", weight_decay), ("momentum", momentum), ("centered", bool(centered))):
+            pg.setdefault(k, v)
+    return res
 
 
 def adan_init(self, params, lr=1e-3, *args, **kwargs):

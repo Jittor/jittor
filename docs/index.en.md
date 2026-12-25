@@ -2,65 +2,38 @@
 
 [中文](index.md)
 
-Jittor is a deep-learning framework built on just-in-time compilation. Use the
-native Jittor API, or run supported PyTorch code through `jittor-compat`.
+Build a model in Python, compute gradients and train on CPUs or accelerators. Jittor groups tensor operations into a graph, fuses compatible operations and caches the kernels it compiles on demand.
 
-## Get started
+## Start here
 
-If you are new to Jittor, follow these steps:
-
-1. [Installation and environment](getting-started/installation.en.md): choose an installation method and check your interpreter and compiler.
-2. [Your first training example](getting-started/quickstart.en.md): run a forward pass, gradients and parameter updates on CPU.
-3. [Continue learning](getting-started/index.en.md): choose native Jittor or Torch compatibility tutorials.
-
-For an existing PyTorch project, start with [Torch compatibility](compatibility/index.en.md).
-For libraries such as vLLM and Transformers, also check the versions and devices
-supported by the corresponding [JittorEcosystem project](https://github.com/JittorEcosystem).
+1. [Install Jittor](getting-started/installation.en.md) for CPU or NVIDIA GPU and check the device and result of your first computation.
+2. [Train a linear model](getting-started/quickstart.en.md) on four samples and test its prediction on a new input.
+3. [Choose a tutorial](tutorials/index.en.md) to load data, save a model or reuse PyTorch code.
 
 ## Find a task
 
-| What you want to do | Start here |
+| Goal | Where to start |
 | --- | --- |
-| Configure hardware, run distributed training or diagnose a problem | [User guides](guides/index.en.md) |
-| Look up functions, classes and parameters | [API reference](api/index.en.md) |
-| Understand devices, precision and lazy execution | [Core concepts](notes/index.en.md) |
-| Profile time and memory or compare performance | [Performance](performance/index.en.md) |
-| Change the framework, add features or run tests | [Developer guide](development/index.en.md) |
-| Read migration notes, find community projects or explore research | [Project information](project/index.en.md) |
-
-## Check before you run
-
-[Platform support](guides/hardware/platform-support.en.md) distinguishes continuous tests
-from historical validation. [Known limitations](guides/known-limitations.en.md) explains
-current usage boundaries. Historical measurements apply only to their recorded commit
-and environment; they do not establish acceptance of the current revision.
+| Select hardware, precision and parallelism | [User guides](guides/index.en.md) · [Support matrix](guides/hardware/platform-support.en.md) |
+| Port a model or C++ extension | [Torch](compatibility/index.en.md) |
+| Investigate errors, latency or memory pressure | [Debugging](guides/debugging.en.md) · [Performance](performance/index.en.md) |
+| Look up functions, arguments and settings | [API](api/index.en.md) · [Environment variables](guides/environment.en.md) |
+| Understand graphs, automatic differentiation and JIT | [Core concepts](notes/index.en.md) |
+| Contribute or review changes | [Development](development/index.en.md) · [Project](project/index.en.md) |
 
 <!-- sphinx-only
 ```{toctree}
 :hidden:
 :maxdepth: 2
-:caption: Use Jittor
 
 getting-started/index.en
+tutorials/index.en
 guides/index.en
 compatibility/index.en
 performance/index.en
-```
--->
-
-<!-- sphinx-only
-```{toctree}
-:hidden:
-:maxdepth: 2
-:caption: Reference and development
-
 api/index.en
 notes/index.en
 development/index.en
 project/index.en
 ```
 -->
-
-[Source](https://github.com/Jittor/jittor/tree/2.0-refactor) ·
-[Report an issue](https://github.com/Jittor/jittor/issues) ·
-[Forum](https://discuss.jittor.org/)

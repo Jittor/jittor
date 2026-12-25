@@ -28,18 +28,212 @@ def foreach_zero_(tensors):
 
 
 def nan_to_num(input, nan=0.0, posinf=None, neginf=None):
-    """Replace NaN with ``nan`` and clamp to the +-inf replacement bounds."""
+    """Replace NaN, +inf, and -inf without altering finite values."""
     from importlib import import_module as _import_module
     _owner = _import_module(__package__)
-    upper = _owner._FLOAT32_MAX if posinf is None else posinf
-    lower = -_owner._FLOAT32_MAX if neginf is None else neginf
-    replaced = _owner.jt.ternary(_owner.jt.isnan(input), _owner.jt.full_like(input, nan), input)
-    return replaced.minimum(upper).maximum(lower)
+    jt = _owner.jt
+    dname = str(input.dtype).replace("torch.", "")
+    if dname in ("complex64", "complex128"):
+        as_real = jt.nn.view_as_real(input)
+        cleaned = nan_to_num(as_real, nan=nan, posinf=posinf, neginf=neginf)
+        return jt.nn.view_as_complex(cleaned)
+    if dname not in ("float16", "bfloat16", "float32", "float64"):
+        return input.clone()
+    if nan is None:
+        nan = 0.0
+    if posinf is None or neginf is None:
+        if dname == "float64":
+            fmax = 1.7976931348623157e+308
+        elif dname == "float16":
+            fmax = 65504.0
+        elif dname == "bfloat16":
+            fmax = 3.3895313892515355e+38
+        else:
+            fmax = _owner._FLOAT32_MAX
+        upper = fmax if posinf is None else posinf
+        lower = -fmax if neginf is None else neginf
+    else:
+        upper = posinf
+        lower = neginf
+    nan_val = 0.0 if nan is None else float(nan)
+    upper_f = float(upper)
+    lower_f = float(lower)
+    if (dname in ("float16", "bfloat16", "float32")
+            and getattr(input, "placement_backend", 0) == 2
+            and int(input.numel()) > 0):
+        import math
+        if math.isfinite(nan_val) and math.isfinite(upper_f) and math.isfinite(lower_f):
+            from jittor.backends.acl.kernels.ops.nantonum_op import nan_to_num_acl
+            acl_out = nan_to_num_acl(input, nan_val, upper_f, lower_f)
+            if acl_out is not None:
+                return acl_out
+    from jittor._core.var import device_scope_like
+    from jittor._runtime.dispatch import dispatch_context
+    if (dname in ("float16", "bfloat16", "float32", "float64")
+            and (jt.flags.no_grad or not getattr(input, "requires_grad", False))
+            and dispatch_context(input).backend == "cuda"
+            and input.numel() > 0):
+        # Single-pass CUDA kernel avoids allocating 3 full_like buffers + 6 ops.
+        src = input if input._storage_is_contiguous() else input.contiguous()
+        if dname == "float64":
+            cuda_src = """
+__global__ static void jt_nan_to_num_f64(const double* __restrict__ inp, double* __restrict__ out,
+                                         int64_t n, double nan_v, double pos_v, double neg_v) {
+    int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    double v = inp[i];
+    if (isnan(v)) v = nan_v;
+    else if (isinf(v)) v = (v > 0.0) ? pos_v : neg_v;
+    out[i] = v;
+}
+int64_t n = in0->num;
+if (n > 0) {
+    int threads = 256;
+    int blocks = (int)((n + threads - 1) / threads);
+    jt_nan_to_num_f64<<<blocks, threads>>>((const double*)in0_p, (double*)out0_p, n,
+                                           data["nan"], data["upper"], data["lower"]);
+}
+"""
+        elif dname == "float32":
+            cuda_src = """
+__global__ static void jt_nan_to_num_f32(const float* __restrict__ inp, float* __restrict__ out,
+                                         int64_t n, float nan_v, float pos_v, float neg_v) {
+    int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float v = inp[i];
+    if (isnan(v)) v = nan_v;
+    else if (isinf(v)) v = (v > 0.0f) ? pos_v : neg_v;
+    out[i] = v;
+}
+int64_t n = in0->num;
+if (n > 0) {
+    int threads = 256;
+    int blocks = (int)((n + threads - 1) / threads);
+    jt_nan_to_num_f32<<<blocks, threads>>>((const float*)in0_p, (float*)out0_p, n,
+                                           (float)data["nan"], (float)data["upper"], (float)data["lower"]);
+}
+"""
+        else:
+            # float16 / bfloat16: vectorized 4 elements per thread via in0_type
+            cuda_src = """
+__global__ static void jt_nan_to_num_16(const in0_type* __restrict__ inp, out0_type* __restrict__ out,
+                                        int64_t n, float nan_v, float pos_v, float neg_v) {
+    int64_t idx = ((int64_t)blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (idx + 3 < n) {
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            float v = (float)inp[idx + k];
+            if (isnan(v)) v = nan_v;
+            else if (isinf(v)) v = (v > 0.0f) ? pos_v : neg_v;
+            out[idx + k] = (out0_type)v;
+        }
+    } else {
+        for (int64_t i = idx; i < n && i < idx + 4; ++i) {
+            float v = (float)inp[i];
+            if (isnan(v)) v = nan_v;
+            else if (isinf(v)) v = (v > 0.0f) ? pos_v : neg_v;
+            out[i] = (out0_type)v;
+        }
+    }
+}
+int64_t n = in0->num;
+if (n > 0) {
+    int threads = 256;
+    int blocks = (int)((n + threads * 4 - 1) / (threads * 4));
+    jt_nan_to_num_16<<<blocks, threads>>>(in0_p, out0_p, n,
+                                          (float)data["nan"], (float)data["upper"], (float)data["lower"]);
+}
+"""
+        nan_val = 0.0 if nan is None else float(nan)
+        return jt.code(
+            src.shape, dname, [src],
+            cuda_src=cuda_src,
+            data={"nan": nan_val, "upper": float(upper), "lower": float(lower)},
+        ).stop_grad()
+    with device_scope_like(input, prefer_reference=True):
+        def _const_like(val):
+            if dname == "float64":
+                import numpy as _np
+                return jt.array(_np.array(val, dtype=_np.float64), dtype="float64").broadcast(input.shape).stop_grad()
+            return jt.full_like(input, val).stop_grad()
+        is_nan = jt.isnan(input)
+        is_posinf = input == float("inf")
+        is_neginf = input == float("-inf")
+        out = jt.ternary(is_nan, _const_like(nan_val), input)
+        out = jt.ternary(is_posinf, _const_like(upper_f), out)
+        out = jt.ternary(is_neginf, _const_like(lower_f), out)
+    return out
+
+
+_CE_BINARY_LOGADDEXP = None
+_CE_BINARY_LOGADDEXP_PROBED = False
 
 
 def logaddexp(input, other):
     """Return ``log(exp(input) + exp(other))`` without overflowing exp()."""
+    global _CE_BINARY_LOGADDEXP, _CE_BINARY_LOGADDEXP_PROBED
+    if not _CE_BINARY_LOGADDEXP_PROBED:
+        import jittor as _jt_ce
+        _CE_BINARY_LOGADDEXP = getattr(_jt_ce.core, "_cuda_eager_binary", None)
+        _CE_BINARY_LOGADDEXP_PROBED = True
+    if _CE_BINARY_LOGADDEXP is not None:
+        out = _CE_BINARY_LOGADDEXP(input, other, 9)
+        if out is not None:
+            return out
     from importlib import import_module as _import_module
+    from jittor._runtime.dispatch import backend_op
+    from ..core import _promote_to_float_dtype
     _owner = _import_module(__package__)
-    shift = _owner.jt.maximum(input, other)
-    return shift + _owner.jt.log(_owner.jt.exp(input - shift) + _owner.jt.exp(other - shift))
+    jt = _owner.jt
+    common_name = _promote_to_float_dtype(input, other)
+    if not isinstance(input, jt.Var):
+        input = jt.array(input, dtype=common_name)
+    if not isinstance(other, jt.Var):
+        from jittor._core.var import device_scope_like
+        with device_scope_like(input, prefer_reference=True):
+            other = jt.array(other, dtype=common_name)
+    if str(input.dtype).replace("torch.", "") != common_name:
+        input = input.cast(common_name)
+    if str(other.dtype).replace("torch.", "") != common_name:
+        other = other.cast(common_name)
+    res = backend_op("binary_ext")(input, other, 9)
+    if res is not None:
+        return res
+    from jittor._runtime.dispatch import try_dispatch
+    fast = try_dispatch("math.logaddexp", input, other)
+    if fast is not None:
+        return fast
+
+    compute_name = "float32" if common_name in ("float16", "bfloat16") else common_name
+
+    class _LogAddExp(jt.Function):
+        def execute(self, a, b):
+            from jittor._core.var import device_scope_like
+            self.a = a
+            self.b = b
+            with device_scope_like(a, prefer_reference=True):
+                ac = a.cast(compute_name) if str(a.dtype).replace("torch.", "") != compute_name else a
+                bc = b.cast(compute_name) if str(b.dtype).replace("torch.", "") != compute_name else b
+                shift = jt.maximum(ac, bc)
+                same_inf = (ac == bc) & jt.isinf(ac)
+                safe_diff = jt.ternary(same_inf, jt.zeros_like(shift).stop_grad(), jt.abs(ac - bc))
+                out = jt.ternary(same_inf, shift, shift + jt.log1p(jt.exp(-safe_diff)))
+                if str(out.dtype).replace("torch.", "") != common_name:
+                    out = out.cast(common_name)
+                return out
+
+        def grad(self, grad_output):
+            from jittor.ops.numerical import _reduce_broadcast_num
+            a, b = self.a, self.b
+            ac = a.cast(compute_name) if str(a.dtype).replace("torch.", "") != compute_name else a
+            bc = b.cast(compute_name) if str(b.dtype).replace("torch.", "") != compute_name else b
+            gc = grad_output.cast(compute_name) if str(grad_output.dtype).replace("torch.", "") != compute_name else grad_output
+            da = _reduce_broadcast_num(gc * jt.sigmoid(ac - bc), a.shape)
+            db = _reduce_broadcast_num(gc * jt.sigmoid(bc - ac), b.shape)
+            if str(da.dtype).replace("torch.", "") != str(a.dtype).replace("torch.", ""):
+                da = da.cast(a.dtype)
+            if str(db.dtype).replace("torch.", "") != str(b.dtype).replace("torch.", ""):
+                db = db.cast(b.dtype)
+            return da, db
+
+    return _LogAddExp.apply(input, other)

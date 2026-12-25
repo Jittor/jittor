@@ -10,16 +10,16 @@ kernel), which is how ``jt.nn.AvgPool2d`` and ``jt.pool.AvgPool2d`` came to
 return different numbers for the same arguments.
 """
 
+from math import gcd
 import operator
 
 import jittor as jt
+from jittor._core.dtypes import dtype_name as _jittor_dtype_name
+from jittor._core.var import device_scope_like
 from jittor.misc import _pair, _triple
 from jittor._runtime.dispatch import try_dispatch
 
 _CUDA_AVG_POOL_LOADED = False
-_CUDA_EAGER_AAP2D = getattr(jt.core, "_cuda_eager_adaptive_avg_pool2d", None)
-_CUDA_EAGER_AP2D = getattr(jt.core, "_cuda_eager_avg_pool2d", None)
-_CUDA_EAGER_AP3D = getattr(jt.core, "_cuda_eager_avg_pool3d", None)
 
 
 def _ensure_cuda_avg_pool():
@@ -67,17 +67,30 @@ def _window_counts(size, kernel, stride, padding, out_size, count_include_pad):
 
 
 def _avg_pool_nd(x, rank, kernel_size, stride, padding, ceil_mode,
-                 count_include_pad, api):
+                 count_include_pad, api, divisor_override=None):
     """Average pooling over the trailing ``rank`` dimensions.
 
     2-D and 3-D differ only in the rank, so they share this body; keeping two
     copies is what let the two of them drift apart in the first place.
     """
+    if x.ndim == rank + 1:
+        return _avg_pool_nd(
+            x.unsqueeze(0), rank, kernel_size, stride, padding,
+            ceil_mode, count_include_pad, api,
+            divisor_override=divisor_override,
+        ).squeeze(0)
     if x.ndim != rank + 2:
         raise ValueError(
-            "{}: expected a {}-D input (N, C and {} spatial dims), but got a "
+            "{}: expected a {}-D or {}-D input, but got a "
             "{}-D input of shape {}.".format(
-                api, rank + 2, rank, x.ndim, tuple(x.shape)))
+                api, rank + 1, rank + 2, x.ndim, tuple(x.shape)))
+    div_override = None
+    if divisor_override is not None:
+        if isinstance(divisor_override, bool):
+            raise TypeError(f"{api}: divisor_override must be an int, not bool")
+        div_override = operator.index(divisor_override)
+        if div_override == 0:
+            raise RuntimeError("divisor must be not zero")
     as_tuple = _pair if rank == 2 else _triple
     kernel = as_tuple(kernel_size)
     strides = kernel if stride is None else as_tuple(stride)
@@ -110,58 +123,49 @@ def _avg_pool_nd(x, rank, kernel_size, stride, padding, ceil_mode,
             "{}: output size is non-positive ({}): input {} is too small for "
             "kernel {}, stride {}, padding {}.".format(
                 api, tuple(out_sizes), tuple(x.shape), kernel, strides, pads))
-    if rank == 2:
-        if _CUDA_EAGER_AP2D is not None:
-            eager = _CUDA_EAGER_AP2D(
-                x, kernel[0], kernel[1], strides[0], strides[1],
-                pads[0], pads[1], bool(ceil_mode), bool(count_include_pad),
-            )
-            if eager is not None:
-                return eager
-        _ensure_cuda_avg_pool()
-        fast = try_dispatch("nn.pool2d", x, kernel, strides, pads, None, False,
-                            ceil_mode, count_include_pad, "mean")
-        if fast is not None:
-            return fast
-    elif rank == 3:
-        if _CUDA_EAGER_AP3D is not None:
-            eager = _CUDA_EAGER_AP3D(
-                x, kernel[0], kernel[1], kernel[2],
-                strides[0], strides[1], strides[2],
-                pads[0], pads[1], pads[2], bool(ceil_mode), bool(count_include_pad),
-            )
-            if eager is not None:
-                return eager
-        _ensure_cuda_avg_pool()
-        fast = try_dispatch("nn.avg_pool3d", x, kernel, strides, pads,
-                            ceil_mode, count_include_pad)
-        if fast is not None:
-            return fast
+    if div_override is None:
+        if rank == 2:
+            _ensure_cuda_avg_pool()
+            fast = try_dispatch("nn.pool2d", x, kernel, strides, pads, None, False,
+                                ceil_mode, count_include_pad, "mean")
+            if fast is not None:
+                return fast
+        elif rank == 3:
+            _ensure_cuda_avg_pool()
+            fast = try_dispatch("nn.avg_pool3d", x, kernel, strides, pads,
+                                ceil_mode, count_include_pad)
+            if fast is not None:
+                return fast
     window = ["i{}*{}-{}+i{}".format(2 + a, strides[a], pads[a], 2 + rank + a)
               for a in range(rank)]
-    summed = x.reindex(
-        [x.shape[0], x.shape[1]] + out_sizes + list(kernel),
-        ["i0", "i1"] + window,
-        overflow_value=0.0,
-    ).reduce("add", list(range(2 + rank, 2 + 2 * rank)))
-    if count_include_pad and not any(pads) and not ceil_mode:
-        # Every window is full, so the divisor is a scalar and the whole
-        # per-position table below collapses.
-        volume = 1
-        for extent in kernel:
-            volume *= extent
-        return summed / volume
-    divisor = None
-    for axis in range(rank):
-        counts = _window_counts(sizes[axis], kernel[axis], strides[axis],
-                                pads[axis], out_sizes[axis], count_include_pad)
-        view = [1, 1] + [1] * rank
-        view[2 + axis] = out_sizes[axis]
-        part = jt.array(counts).reshape(view)
-        divisor = part if divisor is None else divisor * part
-    # The counts are integers; casting them to the input dtype (rather than
-    # letting an int32/float16 division promote) keeps float16 in, float16 out.
-    return summed / divisor.cast(summed.dtype)
+    with device_scope_like(x, prefer_reference=True):
+        summed = x.reindex(
+            [x.shape[0], x.shape[1]] + out_sizes + list(kernel),
+            ["i0", "i1"] + window,
+            overflow_value=0.0,
+        ).reduce("add", list(range(2 + rank, 2 + 2 * rank)))
+        if div_override is not None:
+            if _jittor_dtype_name(summed.dtype) in ("float16", "bfloat16"):
+                return (summed.float32() / float(div_override)).cast(summed.dtype)
+            return summed / jt.array(div_override, dtype=summed.dtype)
+        if count_include_pad and not any(pads) and not ceil_mode:
+            # Every window is full, so the divisor is a scalar and the whole
+            # per-position table below collapses.
+            volume = 1
+            for extent in kernel:
+                volume *= extent
+            return summed / volume
+        divisor = None
+        for axis in range(rank):
+            counts = _window_counts(sizes[axis], kernel[axis], strides[axis],
+                                    pads[axis], out_sizes[axis], count_include_pad)
+            view = [1, 1] + [1] * rank
+            view[2 + axis] = out_sizes[axis]
+            part = jt.array(counts).reshape(view)
+            divisor = part if divisor is None else divisor * part
+        # The counts are integers; casting them to the input dtype (rather than
+        # letting an int32/float16 division promote) keeps float16 in, float16 out.
+        return summed / divisor.cast(summed.dtype)
 
 
 def avg_pool2d(
@@ -171,10 +175,12 @@ def avg_pool2d(
     padding=0,
     ceil_mode=False,
     count_include_pad=True,
+    divisor_override=None,
 ):
     """Apply two-dimensional average pooling with Torch divisor semantics."""
     return _avg_pool_nd(x, 2, kernel_size, stride, padding, ceil_mode,
-                        count_include_pad, "avg_pool2d")
+                        count_include_pad, "avg_pool2d",
+                        divisor_override=divisor_override)
 
 
 def avg_pool3d(
@@ -184,10 +190,23 @@ def avg_pool3d(
     padding=0,
     ceil_mode=False,
     count_include_pad=True,
+    divisor_override=None,
 ):
     """Apply three-dimensional average pooling with Torch divisor semantics."""
     return _avg_pool_nd(x, 3, kernel_size, stride, padding, ceil_mode,
-                        count_include_pad, "avg_pool3d")
+                        count_include_pad, "avg_pool3d",
+                        divisor_override=divisor_override)
+
+
+def _adaptive_axis(size, output_size):
+    # The largest remainder of i * size modulo output_size is
+    # output_size - gcd(size, output_size). It determines the longest bin.
+    max_window = (size + 2 * output_size - gcd(size, output_size) - 1) // output_size
+    dtype = "int32" if size * output_size + output_size <= 2**31 else "int64"
+    pos = jt.index((output_size,), 0, dtype=dtype)
+    start = (pos * size) // output_size
+    end = ((pos + 1) * size + (output_size - 1)) // output_size
+    return start, end, max_window
 
 
 def adaptive_avg_pool2d(input, output_size):
@@ -222,10 +241,6 @@ def adaptive_avg_pool2d(input, output_size):
     if input.ndim == 3:
         return adaptive_avg_pool2d(input.unsqueeze(0), output_size).squeeze(0)
     out_height, out_width = output_size
-    if _CUDA_EAGER_AAP2D is not None:
-        eager = _CUDA_EAGER_AAP2D(input, out_height, out_width)
-        if eager is not None:
-            return eager
     _ensure_cuda_avg_pool()
     dispatched = try_dispatch("nn.adaptive_avg_pool2d", input, output_size)
     if dispatched is not None:
@@ -234,31 +249,22 @@ def adaptive_avg_pool2d(input, output_size):
     if out_height == 1 and out_width == 1:
         return jt.mean(input, [2, 3], keepdims=True)
 
-    yy, xx = jt.meshgrid(jt.arange(0, out_height, 1), jt.arange(0, out_width, 1))
-    start_height = jt.floor(yy * height / out_height).int32()
-    end_height = jt.ceil((yy + 1) * height / out_height).int32()
-    start_width = jt.floor(xx * width / out_width).int32()
-    end_width = jt.ceil((xx + 1) * width / out_width).int32()
-    max_height = max(
-        ((i + 1) * height + out_height - 1) // out_height - (i * height) // out_height
-        for i in range(out_height)
-    )
-    max_width = max(
-        ((i + 1) * width + out_width - 1) // out_width - (i * width) // out_width
-        for i in range(out_width)
-    )
-    pixel_count = (end_height - start_height) * (end_width - start_width)
-    output = input.reindex(
-        [n, channels, out_height, out_width, max_height, max_width],
-        ["i0", "i1", "@e0(i2, i3) + i4", "@e2(i2, i3) + i5"],
-        extras=[start_height, end_height, start_width, end_width],
-        overflow_conditions=[
-            "i4 >= @e1(i2, i3) - @e0(i2, i3)",
-            "i5 >= @e3(i2, i3) - @e2(i2, i3)",
-        ],
-        overflow_value=0,
-    )
-    return output.reduce("sum", [4, 5]) / pixel_count[None, None, ...]
+    with device_scope_like(input, prefer_reference=True):
+        start_height, end_height, max_height = _adaptive_axis(height, out_height)
+        start_width, end_width, max_width = _adaptive_axis(width, out_width)
+        pixel_count = (end_height - start_height).reshape(out_height, 1) * (
+            end_width - start_width).reshape(1, out_width)
+        output = input.reindex(
+            [n, channels, out_height, out_width, max_height, max_width],
+            ["i0", "i1", "@e0(i2) + i4", "@e2(i3) + i5"],
+            extras=[start_height, end_height, start_width, end_width],
+            overflow_conditions=[
+                "i4 >= @e1(i2) - @e0(i2)",
+                "i5 >= @e3(i3) - @e2(i3)",
+            ],
+            overflow_value=0,
+        )
+        return output.reduce("sum", [4, 5]) / pixel_count[None, None, ...]
 
 
 __all__ = ["adaptive_avg_pool2d", "avg_pool2d", "avg_pool3d"]

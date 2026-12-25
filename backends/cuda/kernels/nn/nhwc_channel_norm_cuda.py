@@ -261,22 +261,25 @@ __global__ void _jt_nhwc_norm_2pass_k(
 """
 
 _NHWC_VAR_REGISTRY = {}
+_NHWC_MEAN_REGISTRY = {}
 
 
 class _VarLease:
-    __slots__ = ("keys",)
+    __slots__ = ("keys", "registry")
 
-    def __init__(self, keys):
+    def __init__(self, keys, registry=_NHWC_VAR_REGISTRY):
         self.keys = keys
+        self.registry = registry
 
     def __del__(self):
         for k in self.keys:
-            _NHWC_VAR_REGISTRY.pop(k, None)
+            self.registry.pop(k, None)
 
 
 def _nhwc_producer_node(x, n, h, w, c):
     """Return the underlying dense ``[N, H, W, C]`` producer Var of a channels-last view ``x``."""
-    if not x.is_finished and x._producer_op() == "transpose":
+    if (not x.is_finished and x._producer_op() == "transpose"
+            and tuple(int(a) for a in x._producer_transpose_axes()) == (0, 3, 1, 2)):
         inps = x._inputs()
         if (len(inps) == 1
                 and tuple(int(s) for s in inps[0].shape) == (n, h, w, c)
@@ -651,7 +654,12 @@ def try_nhwc_channel_mean_cuda(x):
             cuda_header=_NHWC_CHANNEL_NORM_HEADER,
             cuda_src=_mean_launch(elem_bytes),
         ).stop_grad()
-        return channels_last_view(out)
+        view = channels_last_view(out)
+    mean_entry = (x_src.id, x_src._saved_storage_version())
+    _NHWC_MEAN_REGISTRY[out.id] = mean_entry
+    _NHWC_MEAN_REGISTRY[view.id] = mean_entry
+    view.__dict__["_jt_mean_lease"] = _VarLease([out.id, view.id], _NHWC_MEAN_REGISTRY)
+    return view
 
 
 def _peel_scalar_eps_float(node):
@@ -755,6 +763,8 @@ def try_nhwc_channel_norm_div_cuda(num, denom):
         num_x = _peel_nhwc_or_cast(raw_x)
     num_u = _peel_pixel_mean_source(raw_u, n, h, w)
     if num_x is None or num_u is None or num_x.id != x_src.id or num_u.id != u_src.id:
+        return None
+    if _NHWC_MEAN_REGISTRY.get(u_src.id) != (x_src.id, x_ver):
         return None
 
     return _emit_fused_norm(x_src, out_dname, eps_val)

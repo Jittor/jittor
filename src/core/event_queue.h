@@ -5,6 +5,7 @@
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
 #pragma once
+#include <atomic>
 #include <thread>
 #include <mutex>
 #include <condition_variable>
@@ -19,6 +20,7 @@ struct EventQueue {
 
     list<Func> tasks;
     std::mutex mtx;
+    std::atomic<size_t> pending_count{0};
 
     struct Worker {
         Func todo;
@@ -42,10 +44,13 @@ struct EventQueue {
     } worker;
 
     inline void flush() {
+        if (!PREDICT_BRANCH_NOT_TAKEN(pending_count.load(std::memory_order_acquire) != 0))
+            return;
         list<Func> ts;
         {
             std::lock_guard<std::mutex> g(mtx);
             ts = move(tasks);
+            pending_count.store(0, std::memory_order_relaxed);
         }
         for (auto func : ts) {
             RematerializationCallbackScope scope;
@@ -57,6 +62,7 @@ struct EventQueue {
         {
             std::lock_guard<std::mutex> g(mtx);
             tasks.push_back(func);
+            pending_count.fetch_add(1, std::memory_order_release);
         }
     }
 };

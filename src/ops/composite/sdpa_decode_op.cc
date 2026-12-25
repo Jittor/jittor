@@ -8,11 +8,12 @@
 #include "ops/op_register.h"
 #include "runtime/cuda_fast_ops.h"
 #include "runtime/device.h"
+#include <climits>
 #include <cmath>
 
 namespace jittor {
 
-DECLARE_FLAG(bool, no_grad);
+DECLARE_RUNTIME_FLAG(bool, no_grad);
 
 static int sdpa_dtype_id(NanoString dtype) {
     if (dtype == ns_float32) return 0;
@@ -41,10 +42,26 @@ static void get_strides_nd(const Var* x, int64_t* out_strides, int ndim) {
     }
 }
 
-static bool last_dim_dense(const Var* x) {
+static bool sdpa_input_supported(const Var* x) {
     if (x->is_contiguous()) return true;
     int nd = (int)x->shape.size();
-    return nd > 0 && (int)x->storage_strides.size() == nd && x->storage_strides[nd - 1] == 1;
+    if (nd <= 0 || (int)x->storage_strides.size() != nd) return false;
+    for (int i = 0; i < nd; ++i) {
+        if (x->shape[i] < 0) return false;
+        if (x->shape[i] > 1 && x->storage_strides[i] < 0) return false;
+    }
+    return x->shape[nd - 1] <= 1 || x->storage_strides[nd - 1] == 1;
+}
+
+static bool sdpa_mask_supported(const Var* m) {
+    if (!m || m->is_contiguous()) return true;
+    int nd = (int)m->shape.size();
+    if (nd <= 0 || (int)m->storage_strides.size() != nd) return false;
+    for (int i = 0; i < nd; ++i) {
+        if (m->shape[i] < 0) return false;
+        if (m->shape[i] > 1 && m->storage_strides[i] < 0) return false;
+    }
+    return true;
 }
 
 static VarPtr make_sdpa_decode_3(Var* q, Var* k, Var* v, float64 scale) {
@@ -58,17 +75,20 @@ static VarPtr make_sdpa_decode_4(Var* q, Var* k, Var* v, Var* mask, float64 scal
 }
 
 static void init_sdpa_decode(SdpaDecodeOp* self, Var* q, Var* k, Var* v, Var* mask, float64 scale) {
-    USER_CHECK(no_grad) << "sdpa_decode requires no_grad";
+    USER_CHECK(runtime_flag_no_grad()) << "sdpa_decode requires no_grad";
     USER_CHECK(accelerator_backend_id() == BackendId::Cuda) << "sdpa_decode requires CUDA";
-    if (!last_dim_dense(q) || !last_dim_dense(k) || !last_dim_dense(v)) {
-        VarPtr qc = last_dim_dense(q) ? VarPtr() : contiguous_storage(q);
-        VarPtr kc = last_dim_dense(k) ? VarPtr() : contiguous_storage(k);
-        VarPtr vc = last_dim_dense(v) ? VarPtr() : contiguous_storage(v);
+    if (!sdpa_input_supported(q) || !sdpa_input_supported(k)
+            || !sdpa_input_supported(v) || !sdpa_mask_supported(mask)) {
+        VarPtr qc = sdpa_input_supported(q) ? VarPtr() : contiguous_storage(q);
+        VarPtr kc = sdpa_input_supported(k) ? VarPtr() : contiguous_storage(k);
+        VarPtr vc = sdpa_input_supported(v) ? VarPtr() : contiguous_storage(v);
+        VarPtr mc = sdpa_mask_supported(mask) ? VarPtr() : contiguous_storage(mask);
         Var* qp = qc ? qc.ptr : q;
         Var* kp = kc ? kc.ptr : k;
         Var* vp = vc ? vc.ptr : v;
-        if (mask) self->forward(make_sdpa_decode_4(qp, kp, vp, mask, scale));
-        else      self->forward(make_sdpa_decode_3(qp, kp, vp, scale));
+        Var* mp = mc ? mc.ptr : mask;
+        if (mp) self->forward(make_sdpa_decode_4(qp, kp, vp, mp, scale));
+        else    self->forward(make_sdpa_decode_3(qp, kp, vp, scale));
         return;
     }
     int dt = sdpa_dtype_id(q->dtype());
@@ -105,7 +125,8 @@ void SdpaDecodeOp::infer_shape() {
     int64 B = q->shape[0], Hq = q->shape[1], Sq = q->shape[2], D = q->shape[3];
     int64 Hkv = k->shape[1], S = k->shape[2];
     USER_CHECK(Sq == 1) << "sdpa_decode requires q_len == 1, got " << Sq;
-    USER_CHECK(B > 0 && Hq > 0 && Hkv > 0 && (Hq % Hkv) == 0 && S > 0 && D > 0 && D <= 256)
+    USER_CHECK(B > 0 && Hq > 0 && Hkv > 0 && (Hq % Hkv) == 0 && S > 0 && D > 0 && D <= 256
+               && B <= INT64_MAX / Hq)
         << "sdpa_decode invalid shape: Q=" << q->shape << " K=" << k->shape;
     USER_CHECK(k->shape[0] == B && k->shape[3] == D
                && v->shape[0] == B && v->shape[1] == Hkv && v->shape[2] == S && v->shape[3] == D)
@@ -134,6 +155,10 @@ void SdpaDecodeOp::run() {
     get_strides_nd(q, qs, 4);
     get_strides_nd(k, ks, 4);
     get_strides_nd(v, vs, 4);
+    if (B == 1) { qs[0] = 0; ks[0] = 0; vs[0] = 0; }
+    if (Hq == 1) qs[1] = 0;
+    if (Hkv == 1) { ks[1] = 0; vs[1] = 0; }
+    if (S == 1) { ks[2] = 0; vs[2] = 0; }
 
     const void* q_ptr = q->mem_ptr;
     const void* k_ptr = k->mem_ptr;

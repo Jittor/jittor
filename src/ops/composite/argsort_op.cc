@@ -35,13 +35,13 @@ static auto make_transpose = op_constructor<VarPtr, Var*, NanoVector>("transpose
 
 ArgsortOp::ArgsortOp(Var* x, int dim, bool descending, NanoString dtype, bool stable)
     : x(x), dim(dim), descending(descending), stable(stable) {
-    if  (this->dim == -1)
-        this->dim = x->shape.size() - 1;
+    if (this->dim < 0)
+        this->dim += x->shape.size();
     dim = this->dim;
     #ifdef HAS_ACCELERATOR
     const auto backend = construction_target_backend(x);
-    USER_CHECK(!stable || backend == BackendId::Cpu || backend == BackendId::Cuda)
-        << "stable argsort is only supported on CPU and CUDA";
+    USER_CHECK(!stable || backend == BackendId::Cpu || backend == BackendId::Cuda || backend == BackendId::Rocm)
+        << "stable argsort is only supported on CPU, CUDA and ROCm";
     if (backend != BackendId::Cpu) {
 #ifdef IS_ACL
         // CANN Sort returns int64 indices. Preserve the requested Jittor
@@ -100,7 +100,7 @@ ArgsortOp::ArgsortOp(Var* x, int dim, bool descending, NanoString dtype, bool st
 #ifdef IS_ACL
     const auto input_dtype = x->dtype();
     if (dtype == ns_int64 &&
-        (input_dtype == ns_float16 || input_dtype == ns_float32 ||
+        (input_dtype == ns_float16 || input_dtype == ns_bfloat16 || input_dtype == ns_float32 ||
          input_dtype == ns_int8 || input_dtype == ns_int16 ||
          input_dtype == ns_int32 || input_dtype == ns_int64 ||
          input_dtype == ns_uint8))

@@ -99,7 +99,7 @@ def compile_backend_sources(config, common_flags):
             # here only because a user-supplied `cc_flags`/`nvcc_flags` can
             # still carry it in.
             flags = remove_flags(flags, ["--use_fast_math", "-Ofast"]) + " -O2 "
-        elif "tier0_cuda" in path or "fast_ops_cuda" in path:
+        elif "tier0_cuda" in path or "fast_ops" in path:
             # Precompiled Tier-0 and eager fast CUDA kernels keep strict IEEE
             # div/sqrt accuracy without --use_fast_math.
             flags = remove_flags(flags, ["--use_fast_math", "-Ofast"]) + " --prec-div=true --prec-sqrt=true "
@@ -212,6 +212,11 @@ def find_cuda_library(name, component=None):
         path = cuda_wheel_stack.find_library(name, component)
         if path:
             return path
+    matches = _cuda_library_candidates(name)
+    return matches[0] if matches else None
+
+
+def _cuda_library_candidates(name):
     dirs = cuda_lib_dirs or [globals().get("cuda_lib", ""), globals().get("cuda_bin", "")]
     if os.name == "nt":
         patterns = (name + "64*.dll", name + "*.dll")
@@ -226,10 +231,22 @@ def find_cuda_library(name, component=None):
         for pattern in patterns:
             matches.extend(glob.glob(os.path.join(directory, pattern)))
     matches = [os.path.abspath(path) for path in matches if os.path.isfile(path)]
-    if not matches:
+    return sorted(matches, key=_cuda_library_sort_key)
+
+
+def _find_external_nvrtc(cuda_major):
+    """Only NVRTC has a Toolkit fallback with a known Linux ABI mapping."""
+    if platform.system() != "Linux" or install_cuda.cuda_wheel._truthy(
+            os.environ.get("JITTOR_CUDA_WHEEL_STRICT")):
         return None
-    matches.sort(key=_cuda_library_sort_key)
-    return matches[0]
+    # Match the runtime wheel, even when a different nvcc compiled the code.
+    # Load the checked target so an unversioned alias cannot bypass the check.
+    pattern = re.compile(r"libnvrtc\.so\.%d(?:\.[0-9]+)*" % cuda_major)
+    for path in _cuda_library_candidates("nvrtc"):
+        target = os.path.realpath(path)
+        if pattern.fullmatch(os.path.basename(target)):
+            return target
+    return None
 
 
 def cuda_library_link_flags(name, path=None):
@@ -247,6 +264,9 @@ def preload_cuda_library(name, required=False):
 
     if cuda_wheel_stack:
         paths = cuda_wheel_stack.preload_paths(name)
+        if not paths and name == "nvrtc":
+            path = _find_external_nvrtc(cuda_wheel_stack.cuda_major)
+            paths = [path] if path else []
     else:
         path = find_cuda_library(name)
         paths = [path] if path else []
@@ -1106,11 +1126,13 @@ if os.name == 'nt':
         cc_flags = cc_flags.replace("-lstdc++", "")
         cc_flags = cc_flags.replace("-ldl", "")
         cc_flags += f" -L\"{py3_link_path}\" -lpython3{sys.version_info.minor} "
-        cc_flags += " -EHa -MD -utf-8 "
+        # System Visual Studio and the bundled toolchain both include
+        # Windows headers; neither may redefine C++ min/max APIs as macros.
+        cc_flags += " -EHa -MD -utf-8 -DNOMINMAX "
         import jittor_utils
         if jittor_utils.msvc_path:
             mp = jittor_utils.msvc_path
-            cc_flags += f' -nologo -I"{mp}\\VC\\include" -I"{mp}\\win10_kits\\include\\ucrt" -I"{mp}\\win10_kits\\include\\shared" -I"{mp}\\win10_kits\\include\\um" -DNOMINMAX '
+            cc_flags += f' -nologo -I"{mp}\\VC\\include" -I"{mp}\\win10_kits\\include\\ucrt" -I"{mp}\\win10_kits\\include\\shared" -I"{mp}\\win10_kits\\include\\um" '
             cc_flags += f' -L"{mp}\\VC\\lib" -L"{mp}\\win10_kits\\lib\\um\\x64" -L"{mp}\\win10_kits\\lib\\ucrt\\x64" '
         win_libpaths = {}
         def fix_cl_flags(cmd):
@@ -1305,7 +1327,27 @@ build_config = BuildConfig(
                     language="cuda", flags=cuda_sdk_flags),
         BuildSource(os.path.join(backend_root(jittor_path, "cuda"), "runtime/tier0_cuda.cu"),
                     language="cuda", flags=cuda_sdk_flags),
-        BuildSource(os.path.join(backend_root(jittor_path, "cuda"), "runtime/fast_ops_cuda.cu"),
+        BuildSource(os.path.join(backend_root(jittor_path, "cuda"), "runtime/fast_ops/runtime_state.cu"),
+                    language="cuda", flags=cuda_sdk_flags),
+        BuildSource(os.path.join(backend_root(jittor_path, "cuda"), "runtime/fast_ops/elementwise_f32.cu"),
+                    language="cuda", flags=cuda_sdk_flags),
+        BuildSource(os.path.join(backend_root(jittor_path, "cuda"), "runtime/fast_ops/elementwise_16f.cu"),
+                    language="cuda", flags=cuda_sdk_flags),
+        BuildSource(os.path.join(backend_root(jittor_path, "cuda"), "runtime/fast_ops/reduce_scan.cu"),
+                    language="cuda", flags=cuda_sdk_flags),
+        BuildSource(os.path.join(backend_root(jittor_path, "cuda"), "runtime/fast_ops/nn_loss_softmax.cu"),
+                    language="cuda", flags=cuda_sdk_flags),
+        BuildSource(os.path.join(backend_root(jittor_path, "cuda"), "runtime/fast_ops/sorting_cub.cu"),
+                    language="cuda", flags=cuda_sdk_flags),
+        BuildSource(os.path.join(backend_root(jittor_path, "cuda"), "runtime/fast_ops/indexing_shape.cu"),
+                    language="cuda", flags=cuda_sdk_flags),
+        BuildSource(os.path.join(backend_root(jittor_path, "cuda"), "runtime/fast_ops/vision_pool.cu"),
+                    language="cuda", flags=cuda_sdk_flags),
+        BuildSource(os.path.join(backend_root(jittor_path, "cuda"), "runtime/fast_ops/gemm_sdpa.cu"),
+                    language="cuda", flags=cuda_sdk_flags),
+        BuildSource(os.path.join(backend_root(jittor_path, "cuda"), "runtime/fast_ops/cat_norm_indexing.cu"),
+                    language="cuda", flags=cuda_sdk_flags),
+        BuildSource(os.path.join(backend_root(jittor_path, "cuda"), "runtime/fast_ops/linalg.cu"),
                     language="cuda", flags=cuda_sdk_flags),
     ) if has_cuda else (),
     backend_link_flags=cuda_link_flags,
@@ -1315,6 +1357,7 @@ build_config = BuildConfig(
     kernel_compile_flags=cuda_sdk_flags,
     kernel_device_link=bool(has_cuda),
     kernel_source_roots=(os.path.join(backend_root(jittor_path, "cuda"), "kernels/core"),) if has_cuda else (),
+    backend_op_roots=(os.path.join(backend_root(jittor_path, "cuda"), "ops"),) if is_cuda else (),
 )
 _backend_provider = _backend_discovery.load_backend_provider(_requested_backend)
 backend_modules = () if _backend_provider is None else (_backend_provider,)
@@ -1402,11 +1445,12 @@ def core_source_signature(root=None):
     deliberately absent. ``cache_path`` is already partitioned by compiler
     version, Python version and cuda key, so a toolchain change lands in a
     different cache directory and gets a cold build rather than a stale one.
-    Costs about 3 ms for ~600 files, which is what makes it affordable on
-    every import.
+    ACL metadata views also use this check during requests. Independent
+    roots are scanned concurrently on ACL, bounded to four host threads per
+    call; every invocation still walks and stats every file. No filesystem
+    observation or successful validation is retained between calls.
     """
     tree = jittor_path if root is None else root
-    signature = {}
     roots = [("src", core_root(tree) if root is None else os.path.join(tree, "src"))]
     for backend in ("cpu", "cuda", "acl", "rocm", "corex", "comm"):
         try:
@@ -1414,16 +1458,40 @@ def core_source_signature(root=None):
         except FileNotFoundError:
             continue
         roots.append(("backends/" + backend, backend_directory))
-    for top, root_dir in roots:
+
+    def scan_root(item):
+        top, root_dir = item
+        signature = {}
         for directory, _, names in os.walk(root_dir):
+            # Only the directory prefix needs normalizing. Repeating relpath
+            # for every file re-splits the same absolute roots in hot source
+            # checks; each file still gets a fresh stat on every invocation.
+            relative = os.path.relpath(directory, root_dir)
+            prefix = top if relative == "." else os.path.join(top, relative)
             for name in names:
                 path = os.path.join(directory, name)
                 try:
                     info = os.stat(path)
                 except OSError:
                     continue
-                signature[os.path.join(top, os.path.relpath(path, root_dir))] = \
+                signature[os.path.join(prefix, name)] = \
                     [info.st_mtime_ns, info.st_size]
+        return signature
+
+    # Source validation precedes each publication of a writable host alias.
+    # Reusing a positive verdict across those accesses would miss external
+    # writers. Overlap independent filesystem I/O instead, without adding a
+    # persistent pool (or inheritable validation state) to the runtime.
+    if len(roots) > 1 and globals().get("build_config") is not None and build_config.backend == "acl":
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=min(4, len(roots))) as pool:
+            parts = list(pool.map(scan_root, roots))
+    else:
+        parts = map(scan_root, roots)
+    signature = {}
+    # Preserve root order and propagate worker errors before a result escapes.
+    for part in parts:
+        signature.update(part)
     return signature
 
 
@@ -1498,6 +1566,7 @@ def core_build_ingredients():
         "is_cuda": int(bool(is_cuda)),
         "extra_core_files": list(extra_core_files),
         "backend_sources": [vars(source) for source in build_config.backend_sources],
+        "backend_op_roots": list(build_config.backend_op_roots),
         "backend_link_flags": build_config.backend_link_flags,
         "kernel_compiler": build_config.kernel_compiler,
         "kernel_language": build_config.kernel_language,
@@ -1655,7 +1724,9 @@ def build_core(force=False):
 
     gen_jit_flags()
     gen_jit_tests()
-    op_headers = glob.glob(core_root(jittor_path)+"/ops/**/*op.h", recursive=True)
+    op_headers = sorted(glob.glob(core_root(jittor_path)+"/ops/**/*op.h", recursive=True))
+    for op_root in build_config.backend_op_roots:
+        op_headers += sorted(glob.glob(os.path.join(op_root, "**/*op.h"), recursive=True))
     jit_src = gen_jit_op_maker(op_headers)
     LOG.vvvv(jit_src)
     with open(os.path.join(cache_path, "gen", "jit_op_maker.h"), 'w', encoding='utf8') as f:
@@ -1687,6 +1758,9 @@ def build_core(force=False):
         files4 += [path for path in sorted(glob.glob(os.path.join(
             backend_root(jittor_path, "cuda"), "kernels", "core", "*_codegen.cc")))
             if path != indexing_schedule_source]
+    for op_root in build_config.backend_op_roots:
+        files4 += [path for path in sorted(glob.glob(os.path.join(op_root, "**/*.cc"), recursive=True))
+                   if not path.endswith(".jit.cc")]
     at_beginning = [
         "src/ops/op_utils.cc",
         "src/ops/op_register.cc",
@@ -1804,6 +1878,9 @@ if cuda_wheel_stack:
 # LAPACK workspace queries then return garbage ("Too large work array
 # required"). Load numpy first, with the process's own dlopen flags.
 import numpy as _numpy  # noqa: F401
+
+if _backend_provider is not None and hasattr(_backend_provider, "pre_load_core"):
+    _backend_provider.pre_load_core(make_backend_context(build_config))
 
 with jit_utils.import_scope(import_flags):
     import jittor_core as core
@@ -2041,10 +2118,17 @@ build_config = build_config.evolve(
 # fails with "Accelerator compiler is not configured", which is what an
 # unconfigured accelerator looks like from the inside.
 if build_config.has_accelerator and build_config.kernel_compiler:
+    accelerator_compile_flags = build_config.kernel_compile_flags
+    if build_config.kernel_language == "cuda":
+        accelerator_compile_flags += nvcc_flags
+    elif build_config.kernel_language == "hip":
+        # HIP kernels are complete shared libraries too: the SDK flags alone
+        # omit the core/generated headers, symbols and shared-library options.
+        accelerator_compile_flags += cc_flags + opt_flags + kernel_opt_flags
+        accelerator_compile_flags += build_config.backend_link_flags
     core.configure_accelerator_compiler(
         build_config.kernel_compiler,
-        build_config.kernel_compile_flags + nvcc_flags
-        if build_config.kernel_language == "cuda" else build_config.kernel_compile_flags,
+        accelerator_compile_flags,
         build_config.kernel_language,
         build_config.kernel_source_suffix,
         list(build_config.kernel_flag_filter),

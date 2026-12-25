@@ -144,7 +144,11 @@ def block_diag(*tensors):
     if not norm:
         return jt.zeros((0, 0), "float32")
     if total_rows == 0 or total_cols == 0:
-        return norm[0].new_zeros((total_rows, total_cols))
+        from .._core.var import _zeros_with_frontend
+        out_dtype = norm[0].dtype
+        for t in norm[1:]:
+            out_dtype = jt.binary_dtype_infer("add", out_dtype, t.dtype)
+        return _zeros_with_frontend(norm[0], (total_rows, total_cols), out_dtype)
 
     rows = []
     col_offset = 0

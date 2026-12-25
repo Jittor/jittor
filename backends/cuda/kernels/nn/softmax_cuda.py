@@ -7,7 +7,9 @@ from jittor import nn
 from functools import lru_cache
 from jittor._core.dtypes import dtype_name as _dtype_name
 from jittor._runtime.backend_libraries import library_resource
-from jittor._runtime.dispatch import optional_kernel, select_kernel
+from jittor._runtime.dispatch import backend_op, optional_kernel, select_kernel
+
+_BACKEND_SOFTMAX = backend_op("softmax")
 
 
 _MASKED_ROW_SOFTMAX_HEADER = r"""
@@ -177,15 +179,15 @@ def _softmax_streaming_grad(x, grad_x, threads, log=False):
 #include <type/fp16_compute.h>
 ''',
         cuda_src=f'''
-__global__ void kernel(in0_type* x, in1_type* g, out0_type* dx, int len) {{
+__global__ void kernel(in0_type* x, in1_type* g, out0_type* dx, int64_t len) {{
     typedef cub::BlockReduce<float, {threads}> BlockReduce;
     constexpr int need_log = {int(log)};
     __shared__ typename BlockReduce::TempStorage storage;
     __shared__ float row_sum;
-    int base = blockIdx.x * len;
+    int64_t base = (int64_t)blockIdx.x * len;
 
     float local = 0.0f;
-    for (int col = threadIdx.x; col < len; col += blockDim.x)
+    for (int64_t col = threadIdx.x; col < len; col += blockDim.x)
         local += need_log
             ? float(g[base + col])
             : float(x[base + col]) * float(g[base + col]);
@@ -193,7 +195,7 @@ __global__ void kernel(in0_type* x, in1_type* g, out0_type* dx, int len) {{
     if (threadIdx.x == 0) row_sum = reduced;
     __syncthreads();
 
-    for (int col = threadIdx.x; col < len; col += blockDim.x) {{
+    for (int64_t col = threadIdx.x; col < len; col += blockDim.x) {{
         float xv = float(x[base + col]);
         float gv = float(g[base + col]);
         dx[base + col] = need_log
@@ -201,9 +203,9 @@ __global__ void kernel(in0_type* x, in1_type* g, out0_type* dx, int len) {{
             : out0_type(xv * (gv - row_sum));
     }}
 }}
-int len = in0->shape[in0->shape.size()-1];
-int rows = in0->numel() / len;
-kernel<<<rows, {threads}>>>(in0_p, in1_p, out0_p, len);
+int64_t len = in0->shape[in0->shape.size()-1];
+int64_t rows = in0->numel() / len;
+kernel<<<(unsigned)rows, {threads}>>>(in0_p, in1_p, out0_p, len);
 CHECK(0 == cudaGetLastError());
 ''')
 
@@ -217,41 +219,66 @@ def _softmax_header(cub_home):
 '''
 
 
-@lru_cache(maxsize=256)
 def _softmax_v1_cls(length, log=False, zero_all_neg_inf=False):
-    # The generated Function class and CUDA source depend only on the reduced
-    # length and log mode. Building both inside every softmax call added tens of
-    # microseconds of Python graph-construction overhead even after the kernel
-    # was compiled, which is material for transformer attention. Cache the
-    # immutable class and its formatted sources while still creating a fresh
-    # Function instance per call. Include paths remain resolved at execution.
-    _, tnum = _softmax_schedule(length)
-    per_thread = (length-1) // tnum + 1
-    ILP = 1
-    for ilp in [8,4,2]:
-        if length % tnum == 0 and per_thread % ilp == 0:
-            ILP = ilp
-            per_thread //= ILP
-            break
+    # Compile all attention schedules together. Crossing a warp, vector or
+    # block boundary must not cost another nvcc invocation during decoding.
+    if length <= 1024:
+        return _register_softmax_cls(0, 0, 0, log, zero_all_neg_inf)
+    # Keep wide register kernels separate to bound compiler time and spills.
+    _, threads = _softmax_schedule(length)
+    ilp = next((n for n in (8, 4, 2) if length % (threads * n) == 0), 1)
+    groups = (length - 1) // (threads * ilp) + 1
+    capacity = 1 << (groups - 1).bit_length()
+    return _register_softmax_cls(threads, capacity, ilp, log, zero_all_neg_inf)
+
+
+def _block_launch(threads, capacity, ilp, args, extra=""):
+    def launch(t, n, v):
+        return f"kernel<{t}, {n}, {v}{extra}><<<bnum, {t}>>>({args});"
+
+    if threads:
+        return launch(threads, capacity, ilp)
+    # Preserve the previous CUB reduction tree and vector order, including
+    # the 125-thread schedule for decimal widths. Vector loads cover whole
+    # rows only. The scalar kernels guard the final partial block.
+    def short(t):
+        # Dispatch inside the compiled module. Only the last scalar group
+        # can be partial, so nvcc can drop all other bounds checks.
+        cases = []
+        for groups in range(1, 9):
+            vector = groups & -groups
+            if vector > 1:
+                cases.append(f"if (len == {groups * t}) {launch(t, groups // vector, vector)}")
+            if t == 128 or vector == 1:
+                cases.append(f"if (len <= {groups * t}) {launch(t, groups, 1)}")
+        return " else ".join(cases)
+
+    return f"if (len % 125 == 0) {{ {short(125)} }} else {{ {short(128)} }}"
+
+
+@lru_cache(maxsize=256)
+def _register_softmax_cls(threads, capacity, ilp, log, zero_all_neg_inf):
+    bound = "(i * tnum + threadIdx.x) * ILP < len"
+    if not threads:
+        bound = "ILP > 1 || tnum == 125 || i + 1 < per_thread || " + bound
     for_loop = f"""
     #pragma unroll
-    for (int i=0; i<{per_thread}; i++)
+    for (int i = 0; i < per_thread; ++i)
+        if ({bound})
     """
-    if length % tnum != 0:
-        for_loop += f"if ((i*{tnum}+threadIdx.x)*{ILP} < len)\n"
 
     # Short rows need no communication between warps. Pack eight independent
     # warp reductions into one block when there are enough rows to fill
     # the GPU. Wider rows keep the block kernel: its extra
     # memory parallelism is faster once a warp holds too many columns.
     warp_source = f"""
+template<int per>
 __global__ void softmax_warp_rows(in0_type* x, out0_type* y, int len, int rows) {{
     long long row = static_cast<long long>(blockIdx.x) * 8 + (threadIdx.x >> 5);
     int lane = threadIdx.x & 31;
     if (row >= rows) return;
     constexpr int need_log = {int(log)};
     constexpr int zero_neg_inf = {int(zero_all_neg_inf)};
-    constexpr int per = {(length + 31) // 32};
     float values[per];
     float maximum = -INFINITY;
     #pragma unroll
@@ -289,36 +316,39 @@ __global__ void softmax_warp_rows(in0_type* x, out0_type* y, int len, int rows) 
         }}
     }}
 }}
-""" if length <= 256 else ""
-    launch = f"kernel<<<bnum, {tnum}>>>(in0_p, out0_p, len, @Factor@);"
+""" if not threads else ""
+    launch = _block_launch(threads, capacity, ilp, "in0_p, out0_p, len, @Factor@", ", @Scale@")
     if warp_source:
         launch = f"""
-constexpr bool narrow_half_rows = sizeof(in0_type) == 2 && {length} <= 128;
-if (bnum >= (narrow_half_rows ? 1024 : 4096)
+const bool narrow_half_rows = sizeof(in0_type) == 2 && len <= 128;
+if (len <= 256 && bnum >= (narrow_half_rows ? 1024 : 4096)
         && (narrow_half_rows || std::is_same<in0_type, float>::value)) {{
-    softmax_warp_rows<<<(static_cast<unsigned>(bnum) + 7) / 8, 256>>>(in0_p, out0_p, len, bnum);
+    const unsigned blocks = (static_cast<unsigned>(bnum) + 7) / 8;
+    if (len <= 32) softmax_warp_rows<1><<<blocks, 256>>>(in0_p, out0_p, len, bnum);
+    else if (len <= 64) softmax_warp_rows<2><<<blocks, 256>>>(in0_p, out0_p, len, bnum);
+    else if (len <= 128) softmax_warp_rows<4><<<blocks, 256>>>(in0_p, out0_p, len, bnum);
+    else softmax_warp_rows<8><<<blocks, 256>>>(in0_p, out0_p, len, bnum);
 }} else {{
     {launch}
 }}
 """
 
-    execute_source = warp_source + f'''
+    execute_header = warp_source + f"""
+template<int tnum, int per_thread, int ILP, bool scale_input>
 __global__ void kernel(in0_type* x, out0_type* y, int len, float scale) {{
-    constexpr bool scale_input = @Scale@;
-    typedef cub::BlockReduce<float, {tnum}> BlockReduce;
+    typedef cub::BlockReduce<float, tnum> BlockReduce;
     constexpr int need_log = {int(log)};
     constexpr int zero_neg_inf = {int(zero_all_neg_inf)};
     __shared__ typename BlockReduce::TempStorage temp_storage;
 
-    int id = blockIdx.x * len;
-    in0_type v[{per_thread}][{ILP}];
+    int64_t id = int64_t(blockIdx.x) * len;
+    in0_type v[per_thread][ILP];
     {for_loop}
-        vload<sizeof(in0_type)*{ILP}>(v[i], &x[id+(i*{tnum}+threadIdx.x)*{ILP}]);
-    // v[i] = x[id+i*{tnum}+threadIdx.x];
+        vload<sizeof(in0_type)*ILP>(v[i], &x[id+(i*tnum+threadIdx.x)*ILP]);
     float v1 = -INFINITY;
     {for_loop}
         #pragma unroll
-        for (int j=0; j<{ILP}; j++) {{
+        for (int j=0; j<ILP; j++) {{
             if (scale_input) v[i][j] = float(v[i][j]) * scale;
             v1 = ::max(v1, float(v[i][j]));
         }}
@@ -335,7 +365,7 @@ __global__ void kernel(in0_type* x, out0_type* y, int len, float scale) {{
     v1 = 0;
     {for_loop}
         #pragma unroll
-        for (int j=0; j<{ILP}; j++) {{
+        for (int j=0; j<ILP; j++) {{
             if (zero_neg_inf && !need_log && vmax == -INFINITY) {{
                 v[i][j] = 0.0f;
             }} else if (need_log) {{
@@ -355,7 +385,7 @@ __global__ void kernel(in0_type* x, out0_type* y, int len, float scale) {{
 
     {for_loop}
         #pragma unroll
-        for (int j=0; j<{ILP}; j++) {{
+        for (int j=0; j<ILP; j++) {{
             if (zero_neg_inf && !need_log && vmax == -INFINITY)
                 v[i][j] = 0.0f;
             else if (need_log)
@@ -364,30 +394,33 @@ __global__ void kernel(in0_type* x, out0_type* y, int len, float scale) {{
                 v[i][j] = float(v[i][j])/vsum;
         }}
     {for_loop}
-        vload<sizeof(in0_type)*{ILP}>(&y[id+(i*{tnum}+threadIdx.x)*{ILP}], v[i]);
+        vload<sizeof(in0_type)*ILP>(&y[id+(i*tnum+threadIdx.x)*ILP], v[i]);
 }}
+"""
+    execute_source = f"""
 int len = in0->shape[in0->shape.size()-1];
 int bnum = in0->numel() / len;
 cudaGetLastError();
 {launch}
 CHECK(0 == cudaGetLastError());
-'''
-    grad_source = f"""
+"""
+    grad_header = f"""
+template<int tnum, int per_thread, int ILP>
 __global__ void kernel(in0_type* x, in1_type* y, out0_type* z, int len) {{
-    int id = blockIdx.x * len;
-    in0_type vx[{per_thread}][{ILP}];
-    in0_type vy[{per_thread}][{ILP}];
+    int64_t id = int64_t(blockIdx.x) * len;
+    in0_type vx[per_thread][ILP];
+    in0_type vy[per_thread][ILP];
     {for_loop} {{
-        vload<sizeof(in0_type)*{ILP}>(vx[i], &x[id+(i*{tnum}+threadIdx.x)*{ILP}]);
-        vload<sizeof(in0_type)*{ILP}>(vy[i], &y[id+(i*{tnum}+threadIdx.x)*{ILP}]);
+        vload<sizeof(in0_type)*ILP>(vx[i], &x[id+(i*tnum+threadIdx.x)*ILP]);
+        vload<sizeof(in0_type)*ILP>(vy[i], &y[id+(i*tnum+threadIdx.x)*ILP]);
     }}
     float v1 = 0;
     {for_loop} 
         #pragma unroll
-        for (int j=0; j<{ILP}; j++)
-            v1 += {"float(vy[i][j]);" if log else "float(vx[i][j]*vy[i][j]);"}
+        for (int j=0; j<ILP; j++)
+            v1 += {"float(vy[i][j]);" if log else "float(vx[i][j]) * float(vy[i][j]);"}
 
-    typedef cub::BlockReduce<float, {tnum}> BlockReduce;
+    typedef cub::BlockReduce<float, tnum> BlockReduce;
     __shared__ typename BlockReduce::TempStorage temp_storage;
     auto tmp = BlockReduce(temp_storage).Sum(v1);
     __shared__ float reduce_var;
@@ -397,20 +430,23 @@ __global__ void kernel(in0_type* x, in1_type* y, out0_type* z, int len) {{
 
     {for_loop}
         #pragma unroll
-        for (int j=0; j<{ILP}; j++)
+        for (int j=0; j<ILP; j++)
             vx[i][j] = {
-                "vy[i][j] - in0_type(expf(vx[i][j]) * reduce_var);" if log 
-                else "vx[i][j] * (vy[i][j] - in0_type(reduce_var));"
+                "in0_type(float(vy[i][j]) - expf(float(vx[i][j])) * reduce_var);" if log 
+                else "in0_type(float(vx[i][j]) * (float(vy[i][j]) - reduce_var));"
             }
 
     {for_loop}
-        vload<sizeof(in0_type)*{ILP}>(&z[id+(i*{tnum}+threadIdx.x)*{ILP}],
+        vload<sizeof(in0_type)*ILP>(&z[id+(i*tnum+threadIdx.x)*ILP],
             vx[i]);
 }}
+"""
+    grad_launch = _block_launch(threads, capacity, ilp, "in0_p, in1_p, out0_p, len")
+    grad_source = f"""
 int len = in0->shape[in0->shape.size()-1];
 int bnum = in0->numel() / len;
 cudaGetLastError();
-kernel<<<bnum, {tnum}>>>(in0_p, in1_p, out0_p, len);
+{grad_launch}
 CHECK(0 == cudaGetLastError());
 """
 
@@ -418,25 +454,54 @@ CHECK(0 == cudaGetLastError());
     # Long rows amortize the load/normalize kernel. Read a pending scaled
     # product in place so the full scaled logits matrix needs no allocation.
     scaled_source = (execute_source.replace("@Scale@", "true").replace("@Factor@", 'data.at("scale")')
-                     if length > 256 and not log and not zero_all_neg_inf else None)
+                     if not log and not zero_all_neg_inf else None)
+
+    @lru_cache(maxsize=2)
+    def kernel_header(cub_home, backward):
+        code = grad_header if backward else execute_header
+        return _softmax_header(cub_home) + "namespace jittor {\n" + code + "}\n"
 
     def forward(x, inference):
-        header = _softmax_header(library_resource("cub", "home"))
+        header = kernel_header(library_resource("cub", "home"), False)
         if inference:
             return jt.core._cuda_inference_unary_code(
-                x, ordinary_source, header, not log and not zero_all_neg_inf, scaled_source)
+                x, ordinary_source, header, not log and not zero_all_neg_inf,
+                scaled_source if x.shape[-1] > 256 else None)
         return jt.code(x.shape, x.dtype, [x], cuda_header=header, cuda_src=ordinary_source)
 
     class CodeSoftmax(jt.Function):
+        def __init__(self, fused_rel_spec=None):
+            super().__init__()
+            self._fused_rel_spec = fused_rel_spec
+
         @staticmethod
         def inference(x):
             return forward(x, True)
 
-        def execute(self, x):
+        def execute(self, *args):
+            if self._fused_rel_spec is not None:
+                from jittor.backends.cuda.kernels.indexing.gather_cuda import (
+                    run_fused_2bmm_gather_masked_softmax_fwd,
+                )
+                out = run_fused_2bmm_gather_masked_softmax_fwd(self._fused_rel_spec, args)
+                # Do NOT save args[0] (logical masked_logits) so it stays unmaterialized
+                # on the fused forward path; Tapes preserves its backward edge.
+                self.save_vars = (out,) + args[1:]
+                return out
+            x = args[0]
             self.save_vars = forward(x, False)
             return self.save_vars
 
         def grad(self, grad_x):
+            if self._fused_rel_spec is not None:
+                from jittor.backends.cuda.kernels.indexing.gather_cuda import (
+                    run_fused_2bmm_gather_masked_softmax_bwd,
+                )
+                out = self.save_vars[0]
+                saved_args = self.save_vars[1:]
+                return run_fused_2bmm_gather_masked_softmax_bwd(
+                    self._fused_rel_spec, out, grad_x, saved_args
+                )
             x = self.save_vars
             # Non-vectorized register kernels above roughly 48K columns spill
             # heavily in backward (for example, 255 registers at 65535). Keep
@@ -445,12 +510,11 @@ CHECK(0 == cudaGetLastError());
             # 65536 remain faster with the register kernel.
             # The streaming kernel loads the saved output and cotangent
             # using their own types. The vectorized loads assume one type.
-            if grad_x.dtype != x.dtype or (length > 49152 and ILP == 1):
+            if grad_x.dtype != x.dtype or (x.shape[-1] > 49152 and ilp == 1):
                 return _softmax_streaming_grad(x, grad_x, 512, log)
-            return jt.code(x.shape, x.dtype, [x, grad_x], cuda_header=f'''
-#include <{library_resource('cub', 'home')}cub/cub.cuh>
-#include <type/fp16_compute.h>
-''', cuda_src=grad_source)
+            return jt.code(x.shape, x.dtype, [x, grad_x],
+                           cuda_header=kernel_header(library_resource("cub", "home"), True),
+                           cuda_src=grad_source)
     return CodeSoftmax
 
 
@@ -631,17 +695,17 @@ def _softmax_streaming_cls(threads, log=False, zero_all_neg_inf=False):
     # max, exp-sum and output instead; this remains one launch and bounds
     # register use independently of vocabulary size.
     execute_source = f'''
-__global__ void kernel(in0_type* x, out0_type* y, int len) {{
+__global__ void kernel(in0_type* x, out0_type* y, int64_t len) {{
     typedef cub::BlockReduce<float, {threads}> BlockReduce;
     constexpr int need_log = {int(log)};
     constexpr int zero_neg_inf = {int(zero_all_neg_inf)};
     __shared__ typename BlockReduce::TempStorage storage;
     __shared__ float row_max;
     __shared__ float row_sum;
-    int base = blockIdx.x * len;
+    int64_t base = (int64_t)blockIdx.x * len;
 
     float local = -INFINITY;
-    for (int col = threadIdx.x; col < len; col += blockDim.x)
+    for (int64_t col = threadIdx.x; col < len; col += blockDim.x)
         local = ::max(local, float(x[base + col]));
 #if CUB_VERSION >= 300000
     float reduced = BlockReduce(storage).Reduce(local, ::cuda::maximum<>());
@@ -652,14 +716,14 @@ __global__ void kernel(in0_type* x, out0_type* y, int len) {{
     __syncthreads();
 
     local = 0.0f;
-    for (int col = threadIdx.x; col < len; col += blockDim.x)
+    for (int64_t col = threadIdx.x; col < len; col += blockDim.x)
         local += (zero_neg_inf && !need_log && row_max == -INFINITY)
             ? 0.0f : expf(float(x[base + col]) - row_max);
     reduced = BlockReduce(storage).Sum(local);
     if (threadIdx.x == 0) row_sum = reduced;
     __syncthreads();
 
-    for (int col = threadIdx.x; col < len; col += blockDim.x) {{
+    for (int64_t col = threadIdx.x; col < len; col += blockDim.x) {{
         float shifted = float(x[base + col]) - row_max;
         y[base + col] = (zero_neg_inf && !need_log && row_max == -INFINITY)
             ? out0_type(0.0f) : need_log
@@ -667,9 +731,9 @@ __global__ void kernel(in0_type* x, out0_type* y, int len) {{
             : out0_type(expf(shifted) / row_sum);
     }}
 }}
-int len = in0->shape[in0->shape.size()-1];
-int rows = in0->numel() / len;
-kernel<<<rows, {threads}>>>(in0_p, out0_p, len);
+int64_t len = in0->shape[in0->shape.size()-1];
+int64_t rows = in0->numel() / len;
+kernel<<<(unsigned)rows, {threads}>>>(in0_p, out0_p, len);
 CHECK(0 == cudaGetLastError());
 '''
 
@@ -778,17 +842,20 @@ __global__ void softmax_strided_reg(
     long long base = o * (long long)K * inner + c;
     float vals[K];
     float vmax = -INFINITY;
+    bool has_nan = false;
     #pragma unroll
     for (int k = 0; k < K; ++k) {{
         float v = float(x[base + (long long)k * inner]) * mul_scale;
         vals[k] = v;
+        if (isnan(v)) has_nan = true;
         vmax = fmaxf(vmax, v);
     }}
-    if (zero_neg_inf && !need_log && vmax == -INFINITY) {{
+    if (zero_neg_inf && !need_log && !has_nan && vmax == -INFINITY) {{
         #pragma unroll
         for (int k = 0; k < K; ++k) y[base + (long long)k * inner] = out0_type(0.0f);
         return;
     }}
+    if (has_nan) vmax = NAN;
     float vsum = 0.0f;
     #pragma unroll
     for (int k = 0; k < K; ++k) {{
@@ -835,13 +902,17 @@ __global__ void softmax_strided_stream(
     long long c = idx - o * inner;
     long long base = o * (long long)K * inner + c;
     float vmax = -INFINITY;
+    bool has_nan = false;
     for (int k = 0; k < K; ++k) {{
-        vmax = fmaxf(vmax, float(x[base + (long long)k * inner]) * mul_scale);
+        float v = float(x[base + (long long)k * inner]) * mul_scale;
+        if (isnan(v)) has_nan = true;
+        vmax = fmaxf(vmax, v);
     }}
-    if (zero_neg_inf && !need_log && vmax == -INFINITY) {{
+    if (zero_neg_inf && !need_log && !has_nan && vmax == -INFINITY) {{
         for (int k = 0; k < K; ++k) y[base + (long long)k * inner] = out0_type(0.0f);
         return;
     }}
+    if (has_nan) vmax = NAN;
     float vsum = 0.0f;
     for (int k = 0; k < K; ++k) {{
         vsum += expf(float(x[base + (long long)k * inner]) * mul_scale - vmax);
@@ -935,6 +1006,8 @@ def _softmax_v1(a, log=False, zero_all_neg_inf=False, dim=-1):
         inner = 1
         for s in a.shape[norm_dim + 1:]:
             inner *= int(s)
+        if inner == 0:
+            return a + 0
         if inner > 1:
             axis_len = int(a.shape[norm_dim])
             cls = _softmax_strided_cls(
@@ -954,14 +1027,34 @@ def _softmax_v1(a, log=False, zero_all_neg_inf=False, dim=-1):
         flat = a.reshape(a.shape[:norm_dim + 1])
         return _softmax_v1(flat, log=log, zero_all_neg_inf=zero_all_neg_inf, dim=-1).reshape(a.shape)
     length = int(a.shape[-1])
-    if (not log and not zero_all_neg_inf and jt.flags.no_grad and not jt.flags.amp_reg
+    if (not log and not zero_all_neg_inf and not jt.flags.amp_reg
             and a.ndim == 4 and 16 <= length <= 2048
             and a.placement_backend == 1 and _dtype_name(a.dtype) == "float32"
             and not a.is_finished and a._producer_op() == "ternary"):
-        from jittor.backends.cuda.kernels.indexing.gather_cuda import try_fused_masked_gather_softmax
-        fused_masked = try_fused_masked_gather_softmax(a)
-        if fused_masked is not None:
-            return fused_masked
+        if jt.flags.no_grad:
+            from jittor.backends.cuda.kernels.indexing.gather_cuda import try_fused_masked_gather_softmax
+            fused_masked = try_fused_masked_gather_softmax(a)
+            if fused_masked is not None:
+                return fused_masked
+        elif length <= 512:
+            from jittor.backends.cuda.kernels.indexing.gather_cuda import (
+                match_fused_2bmm_gather_masked_softmax_train,
+            )
+            matched_rel = match_fused_2bmm_gather_masked_softmax_train(a)
+            if matched_rel is not None:
+                rel_spec, rel_args = matched_rel
+                cls = _softmax_v1_cls(length, False, False)
+                return cls(rel_spec)(*rel_args)
+    if not zero_all_neg_inf and length > 0 and (length <= 65536 or _dtype_name(a.dtype) != "float32"):
+        result = _BACKEND_SOFTMAX(a, -1, bool(log))
+        if result is not None:
+            no_grad = jt.flags.no_grad
+            if (not log and no_grad and a.ndim in (3, 4)
+                    and ((a.ndim == 4 and 16 <= length <= 64 and a.numel() // length >= 1024)
+                         or length >= 128)):
+                from .short_attention_cuda import record_softmax
+                record_softmax(result, a)
+            return result
     kind, threads = _softmax_schedule(length)
     cls = (_softmax_v1_cls(length, bool(log), bool(zero_all_neg_inf))
            if kind == "register" else
@@ -1482,19 +1575,36 @@ def _unwrap_bcast_axis_m2(v, out_shape, expected_dtype, device_id):
     """Unwrap ``broadcast_to`` / ``reshape`` / ``clone`` of ``(outer..., 1, C)``."""
     cur = v
     outer_shape = out_shape[:-2]
+    k_len = out_shape[-2]
     inner = out_shape[-1]
+    target_src = outer_shape + (1, inner)
+    full_shape = outer_shape + (k_len, inner)
     for _ in range(5):
         s = tuple(int(d) for d in cur.shape)
         if (cur.dtype == expected_dtype and cur.placement_backend == 1
                 and cur.device_id == device_id and cur._storage_is_contiguous()):
-            if s == outer_shape + (1, inner) or s == outer_shape + (inner,):
+            if s == target_src:
                 return cur
-        if not cur.is_finished and cur._producer_op() in ("broadcast_to", "reshape", "clone"):
-            ins = cur._inputs()
-            if len(ins) == 1:
-                cur = ins[0]
-                continue
-        break
+        if cur.is_finished:
+            break
+        op = cur._producer_op()
+        if op not in ("broadcast_to", "reshape", "clone"):
+            break
+        ins = cur._inputs()
+        if len(ins) != 1:
+            break
+        nxt = ins[0]
+        ns = tuple(int(d) for d in nxt.shape)
+        if op == "broadcast_to":
+            # Only unwrap a broadcast that expands axis -2 from 1 -> k_len
+            # while preserving the exact outer_shape and inner dims.
+            if s != full_shape or ns != target_src:
+                break
+        elif op == "reshape":
+            # Never cross a reshape that reinterprets outer vs k_len axes.
+            if s != target_src or ns != target_src:
+                break
+        cur = nxt
     return None
 
 

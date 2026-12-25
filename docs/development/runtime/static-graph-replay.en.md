@@ -19,8 +19,8 @@ captured updates state:
 
 | Entry point | What it captures | Implementation |
 | --- | --- | --- |
-| `jt.graph_replay(module, *example_inputs)` | one **inference** call: the module is a function of inputs and parameters, and the call leaves nothing behind | [`python/jittor/_runtime/graph_replay.py`](https://github.com/Jittor/jittor/blob/2.0-refactor/python/jittor/_runtime/graph_replay.py) |
-| `jt.capture_step(fn)` | one whole **training** step: forward, backward and the optimizer update, together with the parameters, momentum and normalization statistics it rewrites | [`python/jittor/_runtime/step_capture.py`](https://github.com/Jittor/jittor/blob/2.0-refactor/python/jittor/_runtime/step_capture.py) |
+| `jt.graph_replay(module, *example_inputs)` | one **inference** call: the module is a function of inputs and parameters, and the call leaves nothing behind | [`python/jittor/_runtime/graph_replay.py`](https://github.com/Jittor/jittor/blob/master/python/jittor/_runtime/graph_replay.py) |
+| `jt.capture_step(fn)` | one whole **training** step: forward, backward and the optimizer update, together with the parameters, momentum and normalization statistics it rewrites | [`python/jittor/_runtime/step_capture.py`](https://github.com/Jittor/jittor/blob/master/python/jittor/_runtime/step_capture.py) |
 
 The Torch frontend wires `torch.compile(..., mode="reduce-overhead")` to these two: a wrapped
 module goes through inference replay, a wrapped function through step capture.

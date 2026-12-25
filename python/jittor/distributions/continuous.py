@@ -12,7 +12,7 @@
 import math
 import numpy as np
 from .base import Distribution
-from ._utils import (_bshape, _full_shape, _as_var, _lgamma, _digamma, _LOG2PI)
+from ._utils import (_bshape, _full_shape, _broadcast_var, _as_var, _lgamma, _digamma, _LOG2PI)
 
 
 class Normal(Distribution):
@@ -56,17 +56,40 @@ class Normal(Distribution):
         import jittor as jt
         return self.mu + self.sigma * math.sqrt(2.0) * jt.erfinv(2.0 * value - 1.0)
 
+    def _broadcast_param(self, value):
+        if not self.batch_shape:
+            return value
+        return _broadcast_var(value, self.batch_shape)
+
     def entropy(self):
         import jittor as jt
-        return 0.5+0.5*np.log(2*np.pi)+jt.safe_log(self.sigma)
+        ent = 0.5 + 0.5 * np.log(2 * np.pi) + jt.safe_log(self._broadcast_param(self.sigma))
+        if isinstance(ent, jt.Var) and tuple(ent.shape) != tuple(self.batch_shape):
+            ent = _broadcast_var(ent, self.batch_shape)
+        return ent
 
     @property
     def mode(self):
-        return self.mu
+        return self._broadcast_param(self.mu)
 
     @property
     def mean(self):
-        return self.mu
+        return self._broadcast_param(self.mu)
+
+    @property
+    def variance(self):
+        return self._broadcast_param(self.sigma) ** 2
+
+    @property
+    def stddev(self):
+        return self._broadcast_param(self.sigma)
+
+    def expand(self, batch_shape, _instance=None):
+        import jittor as jt
+        batch_shape = tuple(batch_shape)
+        mu = self.mu if isinstance(self.mu, jt.Var) else jt.array(self.mu)
+        sigma = self.sigma if isinstance(self.sigma, jt.Var) else jt.array(self.sigma)
+        return type(self)(mu.expand(batch_shape), sigma.expand(batch_shape))
 
 class Uniform(Distribution):
     def __init__(self,low,high):
@@ -125,7 +148,10 @@ class Uniform(Distribution):
 
     @property
     def stddev(self):
-        return self.variance.sqrt()
+        var = self.variance
+        if hasattr(var, "sqrt"):
+            return var.sqrt()
+        return math.sqrt(var)
 
     def cdf(self, x):
         import jittor as jt
@@ -134,36 +160,47 @@ class Uniform(Distribution):
     def icdf(self, value):
         return self.low + value * (self.high - self.low)
 
-class GammaDistribution(Distribution):
-    '''
-    For now only support gamma distribution.
-    '''
-    def __init__(self, concentration, rate):
+    def expand(self, batch_shape, _instance=None):
         import jittor as jt
-        from jittor import lgamma, igamma
+        batch_shape = tuple(batch_shape)
+        low = self.low if isinstance(self.low, jt.Var) else jt.array(self.low)
+        high = self.high if isinstance(self.high, jt.Var) else jt.array(self.high)
+        lo_e = low.expand(batch_shape) if hasattr(low, "expand") else low.broadcast(batch_shape)
+        hi_e = high.expand(batch_shape) if hasattr(high, "expand") else high.broadcast(batch_shape)
+        return type(self)(lo_e, hi_e)
+
+class GammaDistribution(Distribution):
+    """Legacy shape/rate Gamma with callable statistics."""
+    def __init__(self, concentration, rate):
+        self.batch_shape = _bshape(concentration, rate)
         self.concentration = concentration
         self.rate = rate
-        self.lgamma_alpha = lgamma.apply(jt.array([concentration,]))
+        self.lgamma_alpha = _lgamma(concentration)
 
-    def _sample_impl(self, shape):
+    def _sample_impl(self, sample_shape=None):
         from jittor.math_util.gamma import sample_gamma
-        return sample_gamma(self.concentration, shape)
+        return sample_gamma(self.concentration, self._extended_shape(sample_shape)) / self.rate
 
     def cdf(self, value):
-        from jittor import lgamma, igamma
-        return igamma(self.concentration, value)
+        from jittor import igamma
+        return igamma(self.concentration, self.rate * value)
 
     def log_prob(self, value):
         import jittor as jt
+        from jittor.ops.numerical import _xlogy_safe
         return (self.concentration * jt.log(self.rate) +
-                (self.concentration - 1) * jt.log(value) -
+                _xlogy_safe(self.concentration - 1, value) -
                 self.rate * value - self.lgamma_alpha)
 
     def mean(self):
         return self.concentration / self.rate
 
     def mode(self):
-        return np.minimum((self.concentration - 1) / self.rate, 1)
+        import jittor as jt
+        val = (self.concentration - 1) / self.rate
+        if isinstance(val, jt.Var):
+            return jt.maximum(val, 0.0)
+        return np.maximum(val, 0.0)
 
     def variance(self):
         return self.concentration / (self.rate * self.rate)
@@ -191,13 +228,51 @@ class Exponential(Distribution):
         import jittor as jt
         return 1 - jt.safe_log(self.rate)
 
+    @property
+    def mean(self):
+        return 1.0 / self.rate
+
+    @property
+    def mode(self):
+        import jittor as jt
+        if isinstance(self.rate, jt.Var):
+            return jt.zeros_like(self.rate)
+        return jt.zeros(self.batch_shape, dtype="float32")
+
+    @property
+    def variance(self):
+        return 1.0 / (self.rate * self.rate)
+
+    def expand(self, batch_shape, _instance=None):
+        import jittor as jt
+        batch_shape = tuple(batch_shape)
+        r = self.rate if isinstance(self.rate, jt.Var) else jt.array(self.rate)
+        expanded = r.expand(batch_shape) if hasattr(r, "expand") else r.broadcast(batch_shape)
+        return type(self)(expanded)
+
 class Beta(Distribution):
     ''' torch.distributions.Beta(concentration1, concentration0). '''
     def __init__(self, concentration1, concentration0):
-        self.concentration1 = _as_var(concentration1)  # alpha
-        self.concentration0 = _as_var(concentration0)  # beta
+        self._concentration1 = _as_var(concentration1)  # alpha
+        self._concentration0 = _as_var(concentration0)  # beta
         # torch parity: batch_shape from the RAW args (python scalar -> ())
         self.batch_shape = _bshape(concentration1, concentration0)
+
+    @property
+    def concentration1(self):
+        return self._concentration1
+
+    @concentration1.setter
+    def concentration1(self, value):
+        self._concentration1 = _as_var(value)
+
+    @property
+    def concentration0(self):
+        return self._concentration0
+
+    @concentration0.setter
+    def concentration0(self, value):
+        self._concentration0 = _as_var(value)
 
     @property
     def _lbeta(self):
@@ -216,10 +291,10 @@ class Beta(Distribution):
         return x / (x + y)
 
     def log_prob(self, value):
-        import jittor as jt
+        from jittor.ops.numerical import _xlogy_safe
         value = _as_var(value)
         a, b = self.concentration1, self.concentration0
-        return (a - 1) * jt.log(value) + (b - 1) * jt.log(1 - value) - self._lbeta
+        return _xlogy_safe(a - 1, value) + _xlogy_safe(b - 1, 1 - value) - self._lbeta
 
     def entropy(self):
         a, b = self.concentration1, self.concentration0
@@ -232,10 +307,31 @@ class Beta(Distribution):
         return a / (a + b)
 
     @property
+    def mode(self):
+        import jittor as jt
+        a, b = self.concentration1, self.concentration0
+        denom = a + b - 2.0
+        safe_denom = jt.ternary(denom > 0, denom, jt.ones_like(denom))
+        interior = (a - 1.0) / safe_denom
+        res = jt.full_like(interior, float("nan"))
+        # A single singular endpoint is also a unique mode when the
+        # opposite concentration is exactly one.
+        res = jt.ternary((a > b) & (a >= 1.0), jt.ones_like(interior), res)
+        res = jt.ternary((b > a) & (b >= 1.0), jt.zeros_like(interior), res)
+        return jt.ternary((a > 1.0) & (b > 1.0), interior, res)
+
+    @property
     def variance(self):
         a, b = self.concentration1, self.concentration0
         s = a + b
         return a * b / (s * s * (s + 1))
+
+    def expand(self, batch_shape, _instance=None):
+        batch_shape = tuple(batch_shape)
+        c1, c0 = self._concentration1, self._concentration0
+        e1 = c1.expand(batch_shape) if hasattr(c1, "expand") else c1.broadcast(batch_shape)
+        e0 = c0.expand(batch_shape) if hasattr(c0, "expand") else c0.broadcast(batch_shape)
+        return type(self)(e1, e0)
 
 class Gamma(Distribution):
     ''' torch.distributions.Gamma(concentration, rate) -- shape/rate parameterization.
@@ -256,9 +352,10 @@ class Gamma(Distribution):
 
     def log_prob(self, value):
         import jittor as jt
+        from jittor.ops.numerical import _xlogy_safe
         value = _as_var(value)
         c, r = self.concentration, self.rate
-        return c * jt.log(r) + (c - 1) * jt.log(value) - r * value - _lgamma(c)
+        return c * jt.log(r) + _xlogy_safe(c - 1, value) - r * value - _lgamma(c)
 
     def entropy(self):
         import jittor as jt
@@ -270,16 +367,44 @@ class Gamma(Distribution):
         return self.concentration / self.rate
 
     @property
+    def mode(self):
+        import jittor as jt
+        return jt.clamp(self.concentration - 1.0, min_v=0.0) / self.rate
+
+    @property
     def variance(self):
         return self.concentration / (self.rate * self.rate)
+
+    def expand(self, batch_shape, _instance=None):
+        batch_shape = tuple(batch_shape)
+        c, r = self.concentration, self.rate
+        ec = c.expand(batch_shape) if hasattr(c, "expand") else c.broadcast(batch_shape)
+        er = r.expand(batch_shape) if hasattr(r, "expand") else r.broadcast(batch_shape)
+        return type(self)(ec, er)
 
 class LogNormal(Distribution):
     ''' torch.distributions.LogNormal(loc, scale) -- exp of a Normal(loc, scale). '''
     def __init__(self, loc, scale):
-        self.loc = _as_var(loc)
-        self.scale = _as_var(scale)
+        self._loc = _as_var(loc)
+        self._scale = _as_var(scale)
         # torch parity: batch_shape from the RAW args (python scalar -> ())
         self.batch_shape = _bshape(loc, scale)
+
+    @property
+    def loc(self):
+        return self._loc
+
+    @loc.setter
+    def loc(self, value):
+        self._loc = _as_var(value)
+
+    @property
+    def scale(self):
+        return self._scale
+
+    @scale.setter
+    def scale(self, value):
+        self._scale = _as_var(value)
 
     def rsample(self, sample_shape=None):
         # torch parity: sample_shape + batch_shape. eps of the FULL shape, then
@@ -307,7 +432,19 @@ class LogNormal(Distribution):
         return jt.exp(self.loc + self.scale * self.scale / 2)
 
     @property
+    def mode(self):
+        import jittor as jt
+        return jt.exp(self.loc - self.scale * self.scale)
+
+    @property
     def variance(self):
         import jittor as jt
         s2 = self.scale * self.scale
         return (jt.exp(s2) - 1) * jt.exp(2 * self.loc + s2)
+
+    def expand(self, batch_shape, _instance=None):
+        batch_shape = tuple(batch_shape)
+        loc, scale = self._loc, self._scale
+        el = loc.expand(batch_shape) if hasattr(loc, "expand") else loc.broadcast(batch_shape)
+        es = scale.expand(batch_shape) if hasattr(scale, "expand") else scale.broadcast(batch_shape)
+        return type(self)(el, es)

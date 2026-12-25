@@ -4,7 +4,8 @@ import jittor as jt
 
 
 def _check_probability(p):
-    assert 0 <= p <= 1, "dropout probability has to be between 0 and 1, but got {}".format(p)
+    if not (0 <= p <= 1):
+        raise jt.JittorValueError(f"dropout probability has to be between 0 and 1, but got {p}")
 
 
 def _keep_scale(shape, p, dtype):
@@ -36,13 +37,20 @@ def dropout(x, p=0.5, is_train=False, training=None):
     output = x
     if p > 0 and is_train:
         if p == 1:
-            output = output * jt.zeros(x.shape)
-        elif not x.is_stop_grad() and not jt.flags.no_grad:
-            output = x * _keep_scale(x.shape, p, x.dtype)
+            output = (x * 0).cast(x.dtype)
         else:
-            noise = jt.random(x.shape) > p
-            output = output * noise / (1.0 - p)
-    return output.to(x.dtype)
+            from jittor._core.var import device_scope_like
+            from jittor._runtime.dispatch import try_dispatch
+            with device_scope_like(x, prefer_reference=True):
+                fused = try_dispatch("nn.dropout", x, float(p), True)
+                if fused is not None:
+                    return fused
+                if not x.is_stop_grad() and not jt.flags.no_grad:
+                    output = x * _keep_scale(x.shape, p, x.dtype)
+                else:
+                    noise = jt.random(x.shape) > p
+                    output = output * noise / (1.0 - p)
+    return output if output.dtype == x.dtype else output.to(x.dtype)
 
 
 def dropout2d(x, p=0.5, is_train=False):
@@ -55,10 +63,12 @@ def dropout2d(x, p=0.5, is_train=False):
     output = x
     if p > 0 and is_train:
         if p == 1:
-            output = jt.zeros(x.shape)
+            output = (x * 0).cast(x.dtype)
         else:
-            noise = (jt.random(x.shape[:-2]) > p).int()
-            output = output * noise.broadcast(x.shape, dims=[-2, -1]) / (1.0 - p)
+            from jittor._core.var import device_scope_like
+            with device_scope_like(x, prefer_reference=True):
+                noise = (jt.random(x.shape[:-2]) > p).cast(x.dtype).stop_grad()
+            output = (output * noise.broadcast(x.shape, dims=[-2, -1]) * (1.0 / (1.0 - p))).cast(x.dtype)
     return output
 
 

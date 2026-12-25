@@ -64,17 +64,37 @@ void ReshapeOp::infer_shape() {
         } else
             y_items *= shape[i];
     }
-    USER_CHECK(uncertain_dim <= 1) << "max number of -1 is 1, but get" << uncertain_dim << ".";
+    USER_SHAPE_CHECK(uncertain_dim <= 1) << "reshape: at most one -1 dimension is allowed, but got "
+        >> uncertain_dim << "in target shape" << shape >> ".";
+    input_layout_unresolved = x->has_unresolved_storage_layout();
+    if (x->has_dynamic_shape() || input_layout_unresolved) {
+        pending_dynamic_infer = true;
+        NanoVector yshape;
+        int64_t x_abs = std::abs(x->num);
+        int64_t dyn_bound = std::max<int64_t>(1, y_items > 0 ? (x_abs + y_items - 1) / y_items : x_abs);
+        for (auto a : shape) {
+            if (a < 0) {
+                yshape.push_back((!x->has_dynamic_shape() && y_items > 0 && x_abs % y_items == 0)
+                    ? (x_abs / y_items) : -dyn_bound);
+            } else {
+                yshape.push_back(a);
+            }
+        }
+        y->set_shape(yshape);
+        y->share_with(x);
+        return;
+    }
+    pending_dynamic_infer = false;
     int64_t x_items = x->num;
     auto yshape = shape;
     if (uncertain_dim == 0) {
-        USER_CHECKop(x_items,==,y_items) << "shape" << shape << "is invalid for input of shape"
-            << x->shape >> ", size" << x_items;
+        USER_SHAPE_CHECKop(x_items,==,y_items) << "shape" << shape << "is invalid for input of shape"
+            << x->shape >> ", size" << x_items << "(target size" << y_items >> ")";
     } else {
         if (x_items == 0) {
             uncertain_dim = 0;
         } else {
-            USER_CHECK(y_items != 0 && x_items % y_items == 0) << "shape" << shape
+            USER_SHAPE_CHECK(y_items != 0 && x_items % y_items == 0) << "shape" << shape
                 << "is invalid for input of shape" << x->shape >> ", size" << x_items;
             uncertain_dim = x_items / y_items;
         }        
@@ -96,15 +116,21 @@ void ReshapeOp::infer_shape() {
                 strides[vd] = new_count*chunk_stride;
                 new_count *= yshape[vd--];
             }
-            USER_CHECK(new_count == old_count)
-                << "view shape is incompatible with storage strides; call contiguous() first";
+            USER_SHAPE_CHECK(new_count == old_count)
+                << "view shape" << yshape << "is incompatible with input shape" << x->shape
+                << "and storage strides; call contiguous() first";
             if (d) chunk_stride = x->storage_stride(d-1);
             old_count = new_count = 1;
         }
-        USER_CHECK(vd == -1) << "view shape is incompatible with storage strides";
+        USER_SHAPE_CHECK(vd == -1) << "view shape" << yshape
+            << "is incompatible with input shape" << x->shape
+            << "and storage strides; call contiguous() first";
         y->set_storage_strides(strides);
     }
+    auto old_token = y->peek_storage_version();
     y->share_with(x);
+    if (!y->_outputs.empty() && y->peek_storage_version() != old_token)
+        propagate_deferred_view_saved_versions(this, x, y, old_token);
 }
 
 JT_DEFINE_NODE_POOL(ReshapeOp)

@@ -41,8 +41,9 @@ def get_tensor_object_state(tensor, create=False):
         state = TensorObjectState()
         # Old pickles carry the individual attributes in the holder dict.
         # Adopt them once, then remove the duplicate references.
-        for legacy, field, default in _FIELDS:
-            setattr(state, field, attributes.pop(legacy, default))
+        if attributes:
+            for legacy, field, default in _FIELDS:
+                setattr(state, field, attributes.pop(legacy, default))
         attributes[_STATE_KEY] = state
     return state
 
@@ -87,7 +88,52 @@ _GRAD_PUBLICATION_PROTOCOL = (
 del _grad_property
 
 
+def _fast_state_property(legacy, field, default):
+    # A subclass may publish shared-memory metadata while reading scalar_marker
+    # or override a slot with a descriptor. Only the base state can bypass it.
+    generic = _state_property(legacy, field, default)
+    slot_getter = getattr(TensorObjectState, field).__get__
+    slot_setter = getattr(TensorObjectState, field).__set__
+
+    def get(tensor):
+        d = tensor.__dict__
+        state = d.get(_STATE_KEY)
+        if state is None:
+            return d.get(legacy, default)
+        if type(state) is not TensorObjectState:
+            return generic.fget(tensor)
+        try:
+            return slot_getter(state)
+        except AttributeError:
+            return default
+
+    def set(tensor, value):
+        d = tensor.__dict__
+        state = d.get(_STATE_KEY)
+        if state is None:
+            state = get_tensor_object_state(tensor, create=True)
+        elif type(state) is not TensorObjectState:
+            return generic.fset(tensor, value)
+        slot_setter(state, value)
+
+    def delete(tensor):
+        d = tensor.__dict__
+        state = d.get(_STATE_KEY)
+        if state is None:
+            d.pop(legacy, None)
+        elif type(state) is TensorObjectState:
+            slot_setter(state, default)
+        else:
+            generic.fdel(tensor)
+
+    return property(get, set, delete)
+
+
 def tensor_object_properties():
     """Descriptors installed only on the independent Tensor type."""
-    return {legacy: _state_property(legacy, field, default)
-            for legacy, field, default in _FIELDS}
+    return {
+        legacy: (_state_property(legacy, field, default)
+                 if legacy == "_torch_grad"
+                 else _fast_state_property(legacy, field, default))
+        for legacy, field, default in _FIELDS
+    }

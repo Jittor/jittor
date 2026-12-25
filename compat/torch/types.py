@@ -9,6 +9,8 @@ from typing import cast
 
 import jittor as jt
 from ..diagnostics import EXPECTED, swallowed
+from ..stub_policy import unimplemented as _unimplemented
+from .dtype_metadata import _PYTHON_SCALAR_DTYPES, _dtype_is_signed
 
 class _CallableBool(int):
     """A bool that also answers a call, for the two APIs that read it.
@@ -68,6 +70,10 @@ class dtype:
     @property
     def is_complex(self):
         return _CallableBool(self.name.startswith("complex"))
+
+    @property
+    def is_signed(self):
+        return _dtype_is_signed(self)
 
     @property
     def itemsize(self):
@@ -174,12 +180,6 @@ def _make_dtypes(ns):
     return objs
 
 
-#: What torch reads a Python scalar type as where it takes a dtype
-#: (``torch.zeros(3, dtype=int)``, ``x.to(float)``): the 64-bit types, not
-#: jittor's default ``int``/``float``, which are 32-bit.
-_PYTHON_SCALAR_DTYPES = {bool: "bool", int: "int64", float: "float64"}
-
-
 def _dtype_to_str(d, *, require_compute=True):
     """The dtype's canonical Jittor name.
 
@@ -270,45 +270,46 @@ def _accelerator_type():
 class device:
     type: str
     index: typing.Optional[int]
-    _prev_index: typing.Optional[int]
 
     def __init__(self, type="cpu", index=None):
-        # Tensor.device reports an already separated name and index. Keep
-        # each device object fresh and retain the parser for other spellings.
+        # Tensor.device reports an already separated name and index.
         if (_builtin_type(type) is str and type in _DEVICE_TYPES
                 and (index is None or (_builtin_type(index) is int and index >= 0))):
-            self.type, self.index = type, index
-            return
-        if isinstance(type, device):
+            t, i = type, index
+        elif isinstance(type, device):
             if index is not None:
-                raise RuntimeError(
-                    "torch.device(): a torch.device argument already carries "
-                    "its index; do not pass a second one")
-            self.type, self.index = type.type, type.index
-            return
-        # A bare integer indexes the current accelerator type.
-        if isinstance(type, bool):
+                raise RuntimeError("torch.device(): a torch.device argument already carries "
+                                   "its index; do not pass a second one")
+            t, i = type.type, type.index
+        elif isinstance(type, bool):
             raise TypeError("torch.device(): a bool is not a device")
-        if _is_index(type):
-            self.type, self.index = _accelerator_type(), _check_index(type)
-            return
-        if isinstance(type, str):
+        elif _is_index(type):
+            t, i = _accelerator_type(), _check_index(type)
+        elif isinstance(type, str):
             name = type
             if ":" in type:
                 if index is not None:
-                    raise RuntimeError(
-                        "torch.device(): type (string) must not include an "
-                        "index because index was passed explicitly: " + type)
+                    raise RuntimeError("torch.device(): type (string) must not include an "
+                                       "index because index was passed explicitly: " + type)
                 name, _, raw = type.partition(":")
                 try:
                     index = int(raw)
                 except ValueError:
                     raise RuntimeError("Invalid device string: '%s'" % (type,))
-            self.type, self.index = _check_type(name), _check_index(index)
-            return
-        raise TypeError(
-            "torch.device(): expected a string, an int or a torch.device, "
-            "not %s" % (kind_of(type),))
+            t, i = _check_type(name), _check_index(index)
+        else:
+            raise TypeError("torch.device(): expected a string, an int or a torch.device, "
+                            "not %s" % (kind_of(type),))
+        object.__setattr__(self, "type", t)
+        object.__setattr__(self, "index", i)
+
+    def __setattr__(self, name, value):
+        raise AttributeError(
+            f"'torch.device' object attribute '{name}' is read-only"
+            if name in ("type", "index") else f"'torch.device' object has no attribute '{name}'")
+
+    def __delattr__(self, name):
+        raise AttributeError(f"'torch.device' object attribute '{name}' cannot be deleted")
 
     def __str__(self):
         return self.type if self.index is None else f"{self.type}:{self.index}"
@@ -329,49 +330,34 @@ class device:
     # torch allows `with torch.device(...):` as a device context manager: new
     # tensors built inside the block default to that device. The factory
     # frontend reads `active_device_context()` to honor it.
-    #
-    # transformers' from_pretrained builds the model under `with
-    # torch.device("meta")` and uses that context to SKIP weight inits (and the
-    # `_is_hf_initialized` marking) -- see modeling_utils.get_torch_context_
-    # manager_or_global_device(), which probes `torch.tensor([]).device`. If the
-    # inits run anyway, modules end up flagged initialized, and the later
-    # `_initialize_missing_keys()` step never recomputes non-persistent buffers
-    # (e.g. RoPE inv_freq), leaving them as the `torch.empty_like` garbage that
-    # `_move_missing_keys_from_meta_to_device` wrote. We can't allocate real
-    # meta tensors in jittor, but we can make the *meta* context observable: push
-    # it on a thread-local stack so Var.device reports "meta" inside it. Tensors
-    # are still really allocated (harmless -- real weights get loaded over them),
-    # but transformers correctly skips the eager init. A meta block therefore
-    # does not join the default-device stack.
-    # An *indexed* CUDA device context is not a no-op any more: torch's
-    # `with torch.device("cuda:1"):` makes device 1 the default new tensors
-    # are built on, and jittor now has a current device that means exactly
-    # that. A bare "cuda" still names the current device, so it stays a no-op.
+    # Meta joins the same per-thread default-device stack as real devices.
+    # Factories create a genuine native metadata-only Var; existing tensors
+    # retain their own device independently of this context.
     def __enter__(self):
         _device_stack("all_stack").append(self)
-        if self.type == "meta":
-            _DEVICE_CTX_STACK.append(self)
-            return self
         _device_stack().append(self)
+        prev = None
         if self.type in ("cuda", "npu") and self.index is not None:
             try:
-                self._prev_index = int(jt.current_device())
-                if self._prev_index != int(self.index):
+                prev = int(jt.current_device())
+                if prev != int(self.index):
                     jt.set_device(int(self.index))
             except EXPECTED as exc:
                 swallowed("types.py device.__enter__: switch to %s" % (self,), exc,
                           "the block runs on the current device instead")
-                self._prev_index = None
+                prev = None
+        _device_stack("prev_index_stack").append(prev)
         return self
 
     def __exit__(self, *exc):
         all_stack = _device_stack("all_stack")
         if all_stack and all_stack[-1] is self:
             all_stack.pop()
-        target = _DEVICE_CTX_STACK if self.type == "meta" else _device_stack()
+        target = _device_stack()
         if target and target[-1] is self:
             target.pop()
-        prev = getattr(self, "_prev_index", None)
+        prev_stack = _device_stack("prev_index_stack")
+        prev = prev_stack.pop() if prev_stack else None
         if prev is not None and prev >= 0:
             try:
                 if int(jt.current_device()) != prev:
@@ -379,12 +365,8 @@ class device:
             except EXPECTED as exc:
                 swallowed("types.py device.__exit__: restore device %r" % (prev,),
                           exc, "the block's device stays current after the block")
-            self._prev_index = None
         return False
 
-
-# Meta contexts mark tensors during from_pretrained without changing placement.
-_DEVICE_CTX_STACK: typing.List[device] = []
 
 # Per-thread stack of `with torch.device(...):` blocks that change where new
 # tensors are allocated. torch keeps this in a thread-local DeviceContext
@@ -469,6 +451,47 @@ def _device_is_cpu(dev):
 def _device_is_cuda(dev):
     """True if a device argument explicitly designates CUDA or Ascend."""
     return _device_type_name(dev) in ("cuda", "npu")
+
+
+def _normalize_device_arg(raw_dev, api_name):
+    """Validate and normalize a Torch ``device=`` argument (str, int, or device)."""
+    if isinstance(raw_dev, device):
+        if raw_dev.type in ("cpu", "cuda", "npu", "meta"):
+            return raw_dev
+    elif _is_index(raw_dev):
+        idx = int(raw_dev)
+        if idx < 0:
+            raise RuntimeError("Device index must be non-negative: %r" % (raw_dev,))
+        return device("cuda", idx)
+    elif isinstance(raw_dev, str):
+        bare = raw_dev.replace("torch.", "")
+        head, sep, tail = bare.partition(":")
+        if head in ("cpu", "cuda", "npu", "meta"):
+            if sep and head == "cpu" and tail not in ("", "0"):
+                raise RuntimeError("CPU device does not accept index " + tail)
+            if sep and head != "cpu":
+                try:
+                    idx = int(tail)
+                except ValueError:
+                    raise RuntimeError("Invalid device string: %r" % (raw_dev,)) from None
+                if idx < 0:
+                    raise RuntimeError("Device index must be non-negative: %r" % (raw_dev,))
+            return bare
+        device(head)
+    else:
+        dev_type = getattr(raw_dev, "type", None)
+        if not isinstance(dev_type, str):
+            raise TypeError("%s() expected device to be a device, str, or int, got %r"
+                            % (api_name, raw_dev))
+        if dev_type in ("cpu", "cuda", "npu", "meta"):
+            return raw_dev
+        device(dev_type)
+    _unimplemented(
+        "%s(device=%r)" % (api_name, raw_dev),
+        "leave tensors on their old device while reporting that the move to %r succeeded" % (raw_dev,),
+        "This layer places real tensors on cpu, cuda and npu, and supports metadata-only meta tensors.",
+        stub_result=None)
+    return None
 
 
 def _cuda_index_of(dev):
@@ -627,51 +650,24 @@ def _make_cpu_resident(v, inplace=False):
     """
     if not isinstance(v, jt.Var):
         return v
-    if v.placement_backend >= 0:
-        if v.placement_backend == 0:
-            return v
-        moved = v._copy_to_cpu()
-        if inplace:
-            trainable = bool(v.requires_grad)
-            v.assign(moved.detach())
-            v.requires_grad = trainable
-            return v
-        return moved
-    if _var_is_cpu_resident(v):
+    if v.placement_backend == 0 and v.location() != "device":
         return v
-    if v.numel() == 0:
-        out = v if inplace else v.clone()
-        out._jittor_torch_force_cpu = True
-        out._jittor_torch_force_cuda = False
-        return out
-    if hasattr(v, "migrate_to_cpu"):
+    from .frontend import tensor_frontend
+    if getattr(type(v), "_frontend_backend", None) is not None:
+        with tensor_frontend(type(v), device="cpu"):
+            moved = v._copy_to_cpu()
+    else:
+        token = jt.core._set_construction_placement(0, 0)
         try:
-            out = v if inplace else v.clone()
-            out.migrate_to_cpu()
-            try:
-                out._jittor_torch_force_cpu = True
-            except (AttributeError, TypeError) as exc:
-                swallowed("torch/types.py _make_cpu_resident: out._jittor_torch_force_cpu = True", exc,
-                          "the Var will report residency from the global use_cuda flag "
-                          "instead of from where it actually lives")
-            return out
-        except EXPECTED as exc:
-            swallowed("torch/types.py _make_cpu_resident: out = v if inplace else v.clone()", exc)
-    try:
-        arr = v.clone().numpy()
-    except EXPECTED as exc:
-        swallowed("torch/types.py _make_cpu_resident: arr = v.clone().numpy()", exc)
-        arr = v.numpy()
-    with jt.flag_scope(use_cuda=0):
-        out = jt.array(arr)
-        out.sync()
-    try:
-        out._jittor_torch_force_cpu = True
-    except (AttributeError, TypeError) as exc:
-        swallowed("torch/types.py _make_cpu_resident: out._jittor_torch_force_cpu = True", exc,
-                  "the Var will report residency from the global use_cuda flag "
-                  "instead of from where it actually lives")
-    return out
+            moved = v._copy_to_cpu()
+        finally:
+            jt.core._restore_construction_placement(token)
+    if inplace:
+        trainable = bool(v.requires_grad)
+        v._rebind_detached(moved.detach())
+        v.requires_grad = trainable
+        return v
+    return moved
 
 
 def _make_cuda_resident(v, force=False, inplace=False, device=None):
@@ -682,7 +678,7 @@ def _make_cuda_resident(v, force=False, inplace=False, device=None):
     """
     if not isinstance(v, jt.Var):
         return v
-    if v.placement_backend >= 0:
+    if v.placement_backend >= 0 or device is not None:
         from .frontend import _placement_request
         request = device
         if request is None:
@@ -697,7 +693,7 @@ def _make_cuda_resident(v, force=False, inplace=False, device=None):
         moved = v.to_device(index)
         if inplace:
             trainable = bool(v.requires_grad)
-            v.assign(moved.detach())
+            v._rebind_detached(moved.detach())
             v.requires_grad = trainable
             return v
         return moved

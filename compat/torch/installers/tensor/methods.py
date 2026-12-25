@@ -16,9 +16,12 @@ from .method_api import (
     _api_lerp_,
     _api_addcmul_,
     _api_addcdiv_,
+    _api_cumsum_,
     _api_div,
     _api_clamp_min,
     _api_clamp_max,
+    _api_clamp_min_,
+    _api_clamp_max_,
     _api_clamp,
     _api_clamp_alias,
     _torch_eq,
@@ -27,6 +30,11 @@ from .method_api import (
     _api_nonzero,
     _api_exponential,
     _api_bernoulli,
+    _api_bernoulli_out,
+    _api_to_dense,
+    _api_is_inference,
+    _api_array_wrap,
+    _api_reversed,
     _api_normal,
     _api_random,
     _api_uniform,
@@ -73,6 +81,7 @@ from .method_api import (
     _TYPENAME_TO_DTYPE,
     _TorchGradFn,
     _add,
+    _sub,
     _addmm_method,
     _as_strided,
     _is_pinned,
@@ -103,7 +112,16 @@ from .method_api import (
     _is_basic_data_index,
     _is_basic_index,
     _is_cuda,
+    _mH,
     _mT,
+    _api_gt_,
+    _api_lt_,
+    _api_ge_,
+    _api_le_,
+    _api_eq_,
+    _api_ne_,
+    _api_true_divide_,
+    _api_log1p_,
     _narrow,
     _new,
     _new_empty,
@@ -186,6 +204,60 @@ def _bind_native_fast_paths(jt):
                              selector_state, getitem_selector_state)
 
 
+def _bind_rocm_join_builder(jt, Var):
+    """Freeze the ordinary ROCm concat owners only at frontend installation."""
+    if not getattr(jt.compiler, 'has_rocm', False):
+        return
+    from jittor._runtime import dispatch, step_capture
+    from jittor.ops import concatenation as native
+    from jittor.backends.rocm import kernels
+    from jittor.backends.rocm.kernels import concatenation as provider
+    import inspect
+
+    bind = jt.core._rocm_join_bind
+    key = ('tensor.concat', 'rocm')
+    wildcard = ('tensor.concat', '*')
+    entries = dispatch._kernels.get(key, ())
+    # User code may have re-registered the very same functions before this
+    # frontend was installed. Their dtype/mode restrictions are still part of
+    # selection, not implied by the callable identities alone.
+    expected_dtypes = frozenset(('bool', 'int8', 'uint8', 'int16', 'uint16', 'int32', 'uint32',
+                                 'int64', 'uint64', 'float16', 'bfloat16', 'float32', 'float64'))
+    if (len(entries) != 1 or entries[0].implementation is not kernels._concat
+            or entries[0].supports is not kernels._supports_concat
+            or entries[0].dtypes != expected_dtypes or entries[0].runtime_modes is not None
+            or provider.DTYPES != expected_dtypes or provider._MAX_INPUTS != 32
+            or provider._MAX_NUMEL != (1 << 31) - 1
+            or provider._CL_MIN_ELEMENTS != (1 << 18) or dispatch._kernels.get(wildcard)):
+        bind(None)
+        return
+    checks = [(dispatch._kernels, key, entries),
+              (dispatch._kernels, wildcard, None)]
+    owners = (
+        (dispatch, ('_kernels', '_candidates', 'select_kernel', 'dispatch_context', '_NATIVE_SELECT')),
+        (step_capture, ('tracing',)),
+        (kernels, ('_concat', '_supports_concat')),
+        (provider, ('concat', 'supported', '_geometry', '_copy', '_source', '_JOIN_HEADER',
+                    '_output_requires_grad', '_stop_grad_outputs', 'dtype_name', 'DTYPES',
+                    '_MAX_INPUTS', '_MAX_NUMEL', '_MEAN_MIN_ELEMENTS',
+                    '_CL_MIN_ELEMENTS', '_dense_channels_last')),
+        (native, ('_concat_after_kernel', '_concat_bounded', '_concat_direct', '_empty_where_the_inputs_are',
+                  '_allocate_where_the_inputs_are')),
+        (jt, ('code', 'empty', 'current_device')),
+        (jt.core, ('dispatch_context', '_current_tensor_placement')),
+    )
+    checks.extend((vars(module), name, getattr(module, name))
+                  for module, names in owners for name in names)
+    attrs = ('dtype', 'shape', 'ndim', 'numel', '_storage_is_contiguous', 'placement_backend',
+             'device_id', '_jittor_torch_force_cpu', '_has_view_provenance', '_autograd_version',
+             '_storage_offset', '_storage_strides',
+             'setitem', 'stop_grad', '__getattribute__', '__torch_function__')
+    types = tuple((kind, tuple((name, inspect.getattr_static(kind, name, None)) for name in attrs))
+                  for kind in dict.fromkeys((jt.Var, Var)))
+    bind((tuple(checks), types, provider._source, provider._JOIN_HEADER,
+          provider._MEAN_MIN_ELEMENTS, vars(native)))
+
+
 def _install_expand_shape_adapter(Var):
     """Accept scalar tensor dimensions in ``Tensor.expand`` shape arguments.
 
@@ -261,10 +333,27 @@ def _api_iter(self):
     if not self.ndim:
         raise TypeError("iteration over a 0-d tensor")
     elems = self.unbind(0)
-    if self.placement_backend == 1:
-        from jittor.backends.cuda.kernels.indexing.host_cache import tag_iter_elements
+    if self.placement_backend in (1, 2):
+        from jittor._runtime.host_cache import tag_iter_elements
         elems = tag_iter_elements(self, elems)
     return iter(elems)
+
+
+def _install_data_getter_fastpath(target, tensor_type):
+    backend = get_install_context(target).native_backend
+    factory = getattr(backend.core, "_make_plain_data_metadata", None)
+    if tensor_type is backend.Var or factory is None:
+        return
+    descriptor = vars(tensor_type).get("data")
+    if not isinstance(descriptor, property) or descriptor.fget is not _data_get:
+        return
+    types = (tensor_type,)
+    parameter = getattr(getattr(target, "nn", None), "Parameter", None)
+    if isinstance(parameter, type) and issubclass(parameter, tensor_type):
+        types += (parameter,)
+    # The native lookup reads this exact builtin without invoking a metaclass
+    # or a user descriptor. Its tuple context remains visible to cyclic GC.
+    tensor_type._torch_plain_data_metadata = factory(types)
 
 
 def _install_tensor_methods(g, Var, _DTYPE_OBJS=None):
@@ -340,6 +429,8 @@ def _install_tensor_methods(g, Var, _DTYPE_OBJS=None):
     Var.zero_ = _api_zero
     Var.add = _add
     Var.add_ = _api_add
+    Var.sub = _sub
+    Var.subtract = _sub
     Var.sub_ = _api_sub
     Var.mul_ = _api_mul
     Var.multiply_ = _api_mul
@@ -357,7 +448,7 @@ def _install_tensor_methods(g, Var, _DTYPE_OBJS=None):
     Var.__itruediv__ = _api_div
     # in-place unary math ops (recurrent_gemma uses x.log_(); common torch idioms)
     for name, implementation in _UNARY_INPLACE_APIS.items():
-        if name in ("abs_", "erf_") or not hasattr(Var, name):
+        if name in ("abs_", "erf_", "reciprocal_", "rsqrt_", "hardsigmoid_", "hardswish_", "log2_") or not hasattr(Var, name):
             setattr(Var, name, implementation)
     # torch.clamp(input, min=None, max=None) and Tensor.clamp(min=, max=)
     # accept min/max as keyword args, either of which may be None. jittor's
@@ -374,7 +465,18 @@ def _install_tensor_methods(g, Var, _DTYPE_OBJS=None):
     Var.clamp = _api_clamp
     Var.clip = Var.clamp
     Var.clamp_ = _api_clamp_alias
+    g.clamp_ = _api_clamp_alias
     Var.clip_ = Var.clamp_
+    Var.clamp_min_ = _api_clamp_min_
+    Var.clamp_max_ = _api_clamp_max_
+    Var.gt_ = _api_gt_
+    Var.lt_ = _api_lt_
+    Var.ge_ = _api_ge_
+    Var.le_ = _api_le_
+    Var.eq_ = _api_eq_
+    Var.ne_ = _api_ne_
+    Var.true_divide_ = _api_true_divide_
+    Var.log1p_ = _api_log1p_
 
 
     g.eq = _torch_eq
@@ -399,6 +501,11 @@ def _install_tensor_methods(g, Var, _DTYPE_OBJS=None):
         Var.argwhere = _api_argwhere_alias
     Var.exponential_ = _api_exponential
     Var.bernoulli_ = _api_bernoulli
+    Var.bernoulli = _api_bernoulli_out
+    Var.to_dense = _api_to_dense
+    Var.is_inference = _api_is_inference
+    Var.__array_wrap__ = _api_array_wrap
+    Var.__reversed__ = _api_reversed
     Var.normal_ = _api_normal
     Var.random_ = _api_random
     Var.uniform_ = _api_uniform
@@ -455,9 +562,12 @@ def _install_tensor_methods(g, Var, _DTYPE_OBJS=None):
 
     _native_add = g.add
     g.add = _add
+    g.sub = _sub
+    g.subtract = _sub
 
     g.cumsum = _owner.cumsum
     Var.cumsum = _owner.cumsum
+    Var.cumsum_ = _api_cumsum_
     # cumprod has the same ACL fragility; keep the presence guard.
     if _owner._NATIVE_CUMPROD is not None:
         g.cumprod = _owner.cumprod
@@ -485,6 +595,7 @@ def _install_tensor_methods(g, Var, _DTYPE_OBJS=None):
     if not getattr(Var, "_data_wrapped", False):
         Var.data = property(_data_get, _data_set)
         Var._data_wrapped = True
+    _install_data_getter_fastpath(g, Var)
 
     # jittor's native Var.__reduce__ is `(Var, (self.data,))`, which assumes
     # .data is a numpy ndarray. The shim above redefines .data to return a Var,
@@ -713,14 +824,15 @@ def _install_tensor_methods(g, Var, _DTYPE_OBJS=None):
     # bare `return False` -- so state the one restriction that is left.
     register_fidelity(
         "torch.Tensor.pin_memory", _pin_memory, Fidelity.APPROXIMATE,
-        "Returns an independent host-resident copy that is_pinned() reports as "
-        "pinned; jittor has no page-locked allocator, so a non_blocking "
-        "host-to-device transfer out of it is still synchronous, and a tensor "
-        "already on an accelerator is copied rather than refused.")
+        "Allocates page-locked host storage on CUDA for asynchronous "
+        "non_blocking H2D transfers (with host-resident copy fallback on "
+        "CPU-only builds); a tensor already on an accelerator is copied to "
+        "pinned host storage rather than refused.")
     register_fidelity(
         "torch.Tensor.is_pinned", _is_pinned, Fidelity.APPROXIMATE,
-        "True exactly for a tensor pin_memory() produced; the buffer is host "
-        "memory but not page-locked.")
+        "On CUDA builds, checks physical page-locked host storage residency "
+        "(preserved across zero-copy views); on CPU-only builds, tracks "
+        "tensors produced by pin_memory().")
 
     # torch's Tensor.where(condition, other): elements of *self* where condition is
     # True, else from `other`. jittor's native Var.where treats *self* as the condition
@@ -768,6 +880,8 @@ def _install_tensor_methods(g, Var, _DTYPE_OBJS=None):
     # requires ndim >= 2. Used by modern attention code (q.mT @ k etc.).
     if not isinstance(getattr(Var, "mT", None), property):
         Var.mT = property(_mT)
+    if not isinstance(getattr(Var, "mH", None), property):
+        Var.mH = property(_mH)
 
     # torch's Tensor.norm(p='fro', dim=None, keepdim=False, dtype=None):
     # default (dim=None) reduces over ALL dims to a 0-dim scalar -- but jittor's
@@ -803,6 +917,7 @@ def _install_tensor_methods(g, Var, _DTYPE_OBJS=None):
         '_norm_via': locals().get('_norm_via'),
         '_orig_getitem': locals().get('_orig_getitem'),
         '_orig_setitem': locals().get('_orig_setitem'),
+        '_native_functional_setitem': _type_attribute(Var, 'setitem'),
     })
 
     for name, implementation in _BINARY_APIS.items():
@@ -812,15 +927,21 @@ def _install_tensor_methods(g, Var, _DTYPE_OBJS=None):
     # These native white-listed ops widen half results by design. Keep that
     # native policy separate from Torch's public Tensor/function boundaries.
     from ..numerical.elementwise import exp, pow
+    from ...native_api import tensor_unique as _torch_unique
     g.exp = Var.exp = exp
     g.pow = Var.pow = pow
-    register_api_bindings(g, 'torch', ('exp', 'pow'), Fidelity.APPROXIMATE,
+    Var.unique = _torch_unique
+    register_api_bindings(g, 'torch', ('exp', 'pow', 'sub', 'subtract'), Fidelity.APPROXIMATE,
         'Native math with Torch low-precision result dtypes outside explicit autocast; existing device and numerical limitations remain')
-    register_api_bindings(Var, 'torch.Tensor', ('exp', 'pow'), Fidelity.APPROXIMATE,
+    register_api_bindings(Var, 'torch.Tensor', ('exp', 'pow', 'unique'), Fidelity.APPROXIMATE,
         'Shares the public function implementation and preserves native explicit autocast policy')
 
     register_api_bindings(Var, 'torch.Tensor',
-        ('T', '__array__', '__bool__', '__iadd__', '__isub__', '__imul__', '__itruediv__', '__deepcopy__', '__getitem__', '__hash__', '__invert__', '__ne__', '__reduce__', '__reduce_ex__', '__setitem__', 'add_', 'addcdiv_', 'addcmul_', 'addmm', 'argwhere', 'as_strided', 'backward', 'baddbmm', 'clamp', 'clamp_', 'clip', 'clip_', 'contiguous', 'copy_', 'cpu', 'cuda', 'cumprod', 'cumsum', 'data', 'data_ptr', 'detach', 'device', 'div_', 'dtype', 'element_size', 'exponential_', 'fill_', 'fill_diagonal_', 'get_device', 'grad', 'grad_fn', 'is_complex', 'is_contiguous', 'is_cpu', 'is_cuda', 'is_floating_point', 'is_leaf', 'is_meta', 'is_mps', 'is_nested', 'is_pinned', 'is_shared', 'is_signed', 'is_xpu', 'item', 'lerp', 'lerp_', 'mT', 'mul_', 'multiply_', 'narrow', 'ndimension', 'ne', 'nelement', 'new', 'new_empty', 'new_full', 'new_ones', 'new_tensor', 'new_zeros', 'nonzero', 'norm', 'normal_', 'numpy', 'pin_memory', 'random_', 'requires_grad', 'requires_grad_', 'retain_grad', 'retains_grad', 'set_', 'share_memory_', 'squeeze', 'storage', 'storage_offset', 'stride', 'sub_', 'tile', 'to', 'tolist', 'type', 'type_as', 'uniform_', 'untyped_storage', 'where', 'zero_') + tuple(_BINARY_APIS.keys() | _CAST_APIS.keys() | _UNARY_INPLACE_APIS.keys()),
+        ('T', '__array__', '__bool__', '__iadd__', '__isub__', '__imul__', '__itruediv__', '__deepcopy__', '__getitem__', '__hash__', '__invert__', '__ne__', '__reduce__', '__reduce_ex__', '__setitem__', 'add_', 'addcdiv_', 'addcmul_', 'addmm', 'argwhere', 'as_strided', 'backward', 'baddbmm', 'clamp', 'clamp_', 'clip', 'clip_', 'contiguous', 'copy_', 'cpu', 'cuda', 'cumprod', 'cumsum', 'data', 'data_ptr', 'detach', 'device', 'div_', 'dtype', 'element_size', 'exponential_', 'fill_', 'fill_diagonal_', 'get_device', 'grad', 'grad_fn', 'is_complex', 'is_contiguous', 'is_cpu', 'is_cuda', 'is_floating_point', 'is_leaf', 'is_meta', 'is_mps', 'is_nested', 'is_pinned', 'is_shared', 'is_signed', 'is_xpu', 'item', 'lerp', 'lerp_', 'mT', 'mul_', 'multiply_', 'narrow', 'ndimension', 'ne', 'nelement', 'new', 'new_empty', 'new_full', 'new_ones', 'new_tensor', 'new_zeros', 'nonzero', 'norm', 'normal_', 'numpy', 'pin_memory', 'random_', 'requires_grad', 'requires_grad_', 'retain_grad', 'retains_grad', 'set_', 'share_memory_', 'squeeze', 'storage', 'storage_offset', 'stride', 'sub', 'sub_', 'subtract', 'tile', 'to', 'tolist', 'type', 'type_as', 'uniform_', 'untyped_storage', 'where', 'zero_') + tuple(_BINARY_APIS.keys() | _CAST_APIS.keys() | _UNARY_INPLACE_APIS.keys()),
         Fidelity.APPROXIMATE, 'Tensor operations share the native Var/Op graph and explicit frontend state; unsupported layouts, device capabilities, and retained compatibility approximations remain restricted')
     register_api_bindings(Var, 'torch.Tensor', ('bernoulli_',), Fidelity.APPROXIMATE,
         'Device RNG sampling with scalar or broadcast floating probabilities, generator ownership, dtype and shared in-place write semantics; native streams do not match PyTorch sample sequences')
+    _bind_rocm_join_builder(_owner.jt, Var)
+    from jittor._runtime.dispatch import _bind_native_clamp, _bind_native_scatter
+    _bind_native_scatter(Var)
+    _bind_native_clamp(Var)

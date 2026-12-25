@@ -53,6 +53,7 @@ class PythonSampler:
         self.sites = Counter()
         self.sites_ns = Counter()
         self.apis = Counter()
+        self.apis_ns = Counter()
         self.samples = 0
         self._stop = threading.Event()
         self.armed = False
@@ -74,6 +75,7 @@ class PythonSampler:
                 self.sites_ns[site] += dt_ns
                 if api:
                     self.apis[api] += 1
+                    self.apis_ns[api] += dt_ns
                 self.samples += 1
             del frame
             self._stop.wait(self.interval)

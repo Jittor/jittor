@@ -19,15 +19,13 @@ struct TransposeOp : Op {
 
     // A permutation moves no data: it is the same allocation read with the
     // axes' strides swapped, which is what torch returns and what makes a
-    // write through the result reach its base. Off by default because every
-    // consumer then sees a non-dense input -- correct (elementwise, reduce,
-    // broadcast and reindex all read `storage_strides`, and a slice already
-    // reaches `.numpy()`, `.cpu()` and the fused kernels this way today), but
-    // not necessarily as fast as materialising once for a cuBLAS or cuTT path
-    // that wants dense memory. Flip it with `transpose_storage_view=1` and
-    // benchmark before making it the default.
+    // write through the result reach its base. Enabled by default
+    // (`transpose_storage_view=1`); set `transpose_storage_view=0` to revert to
+    // materialising dense transpose copies.
     bool storage_view = false;
     bool is_storage_view() const override { return storage_view; }
+    bool supports_eager_storage_view() const override { return storage_view && !pending_dynamic_inputs; }
+    bool has_unresolved_storage_layout() const override { return storage_view && needs_shape_reinfer(); }
 
     const char* name() const override { return "transpose"; }
     VarPtr grad(Var* out, Var* dout, Var* v, int v_index) override;

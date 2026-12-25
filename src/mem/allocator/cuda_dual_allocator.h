@@ -31,6 +31,7 @@ EXTERN_LIB bool no_device_error_when_free;
 struct CudaDualAllocator : Allocator {
     //for recycle block_id
     static const size_t ID_LIMIT = 1 << 20;
+    std::mutex mutex;
     int n_free_ids;
     int free_ids[ID_LIMIT];
     DualAllocation allocations[ID_LIMIT];
@@ -45,26 +46,65 @@ struct CudaDualAllocator : Allocator {
     int device() const override { return cuda_dual_device_allocator.device(); }
     const char* name() const override { return "dual"; };
     void* alloc(size_t size, size_t& allocation) override {
-        ASSERT(n_free_ids) << "id pool empty";
-        n_free_ids--;
-        allocation = free_ids[n_free_ids];
-        auto& da = allocations[allocation];
-        da.ref_cnt = 1;
-        da.host_ptr = cuda_dual_host_allocator.alloc(size, da.host_allocation);
-        da.device_ptr = cuda_dual_device_allocator.alloc(size, da.device_allocation);
-        return da.device_ptr;
+        size_t host_alloc = 0;
+        size_t device_alloc = 0;
+        void* host_ptr = cuda_dual_host_allocator.alloc(size, host_alloc);
+        void* device_ptr = nullptr;
+        bool committed = false;
+        struct AllocGuard {
+            size_t size;
+            void*& host_ptr;
+            size_t& host_alloc;
+            void*& device_ptr;
+            size_t& device_alloc;
+            bool& committed;
+            ~AllocGuard() noexcept {
+                if (committed) return;
+                if (device_ptr) {
+                    try { cuda_dual_device_allocator.free(device_ptr, size, device_alloc); } catch (...) {}
+                }
+                if (host_ptr) {
+                    try { cuda_dual_host_allocator.free(host_ptr, size, host_alloc); } catch (...) {}
+                }
+            }
+        } alloc_guard{size, host_ptr, host_alloc, device_ptr, device_alloc, committed};
+        device_ptr = cuda_dual_device_allocator.alloc(size, device_alloc);
+        {
+            std::lock_guard<std::mutex> guard(mutex);
+            ASSERT(n_free_ids) << "id pool empty";
+            n_free_ids--;
+            allocation = free_ids[n_free_ids];
+            auto& da = allocations[allocation];
+            da.ref_cnt = 1;
+            da.host_ptr = host_ptr;
+            da.device_ptr = device_ptr;
+            da.host_allocation = host_alloc;
+            da.device_allocation = device_alloc;
+            committed = true;
+        }
+        return device_ptr;
     }
     void free(void* mem_ptr, size_t size, const size_t& allocation) override {
-        auto& da = allocations[allocation];
-        da.ref_cnt--;
-        if (!da.ref_cnt) {
-            cuda_dual_host_allocator.free(da.host_ptr, size, da.host_allocation);
-            cuda_dual_device_allocator.free(da.device_ptr, size, da.device_allocation);
-            free_ids[n_free_ids++] = allocation;
+        DualAllocation released{};
+        bool do_free = false;
+        {
+            std::lock_guard<std::mutex> guard(mutex);
+            auto& da = allocations[allocation];
+            da.ref_cnt--;
+            if (!da.ref_cnt) {
+                released = da;
+                free_ids[n_free_ids++] = allocation;
+                do_free = true;
+            }
+        }
+        if (do_free) {
+            cuda_dual_host_allocator.free(released.host_ptr, size, released.host_allocation);
+            cuda_dual_device_allocator.free(released.device_ptr, size, released.device_allocation);
         }
     }
 
     bool share_with(size_t size, size_t allocation, size_t offset) override {
+        std::lock_guard<std::mutex> guard(mutex);
         auto& da = allocations[allocation];
         da.ref_cnt++;
         return true;
@@ -72,6 +112,7 @@ struct CudaDualAllocator : Allocator {
     bool can_share() const override { return true; }
 
     inline DualAllocation get_dual_allocation(const size_t& allocation) {
+        std::lock_guard<std::mutex> guard(mutex);
         return allocations[allocation];
     }
 };
@@ -79,7 +120,8 @@ struct CudaDualAllocator : Allocator {
 EXTERN_LIB CudaDualAllocator cuda_dual_allocator;
 
 namespace cuda_dual_local {
-    
+
+EXTERN_LIB std::mutex allocations_mutex;
 EXTERN_LIB list<Allocation> allocations;
 
 }
@@ -101,7 +143,10 @@ struct DelayFree final : Allocator {
     void free(void* mem_ptr, size_t size, const size_t& allocation) override {
         using namespace cuda_dual_local;
         if (no_device_error_when_free) return;
-        allocations.emplace_back(mem_ptr, allocation, size, &cuda_dual_allocator);
+        {
+            std::lock_guard<std::mutex> guard(allocations_mutex);
+            allocations.emplace_back(mem_ptr, allocation, size, &cuda_dual_allocator);
+        }
         auto target = Device{accelerator_backend_id(), device()};
         try {
             backend_ops(target.backend).host_callback(
@@ -117,13 +162,14 @@ struct DelayFree final : Allocator {
         auto pre_allocation = allocation;
         auto offset = (int64)mem_ptr - (int64)da.device_ptr;
 
-        mem_ptr = allocator->alloc(size, allocation);
-
-        backend_copy(mem_ptr, allocation_device(allocator),
+        Allocation tmp(allocator, size);
+        backend_copy(tmp.ptr, allocation_device(allocator),
             (void*)((int64)da.device_ptr+offset),
             {accelerator_backend_id(), device()}, size);
-        // std::memcpy(mem_ptr, (void*)((int64)da.host_ptr+offset), size);
         free(da.device_ptr, size, pre_allocation);
+        mem_ptr = tmp.ptr;
+        allocation = tmp.allocation;
+        tmp.ptr = nullptr;
     }
 };
 

@@ -3,6 +3,19 @@
 import jittor as jt
 
 
+def _effective_gradient_divisor(state, divide_by_world_size):
+    factor = getattr(state, "reduce_scatter_divide_factor", None)
+    if factor is None:
+        factor = getattr(state, "gradient_divide_factor", None)
+    if factor is not None:
+        divisor = float(factor)
+        return divisor if divisor != 1.0 else None
+    if divide_by_world_size:
+        ws = max(int(state.true_fsdp_world_size), 1)
+        return ws if ws != 1 else None
+    return None
+
+
 def _sync_sharded_grads_from_full_grads(state, full_grads, *, divide_by_world_size=True, api):
     common = api.common
     shard = api
@@ -18,6 +31,7 @@ def _sync_sharded_grads_from_full_grads(state, full_grads, *, divide_by_world_si
             "needs partial-gradient accumulation; reducing only shard "
             "gradients would silently produce incorrect optimizer updates"
         )
+    offload = getattr(state, "offload_params", False)
     policy = getattr(state, "mp_policy", None)
     reduce_dtype = getattr(policy, "reduce_dtype", None)
     if reduce_dtype is None:
@@ -43,6 +57,22 @@ def _sync_sharded_grads_from_full_grads(state, full_grads, *, divide_by_world_si
             accumulated.append(value)
         state.true_fsdp_pending_full_grads = accumulated
         return [None] * len(full_grads)
+    # Checkpoint replay stages contributions on the host independently of
+    # shard placement. Restore this unit only, before its NCCL collectives.
+    _shard_grp = getattr(state, "shard_group", None)
+    _mesh_dev = getattr(getattr(state, "mesh", None), "device_type", None)
+    _needs_accel = (
+        _mesh_dev in ("cuda", "npu", "acl")
+        or (_shard_grp is not None and _shard_grp._get_backend_name() in ("nccl", "hccl"))
+        or (replicate is not None and replicate._get_backend_name() in ("nccl", "hccl"))
+    )
+    if _needs_accel:
+        full_grads = [grad.cuda(jt.current_device())
+                      if grad is not None and (offload or grad.placement_backend == 0) else grad
+                      for grad in full_grads]
+        if pending is not None:
+            pending = [g.cuda(jt.current_device()) if g is not None and g.placement_backend == 0 else g
+                       for g in pending]
     if pending is not None:
         full_grads = [
             old + grad if old is not None and grad is not None else (old if grad is None else grad)
@@ -76,8 +106,14 @@ def _sync_sharded_grads_from_full_grads(state, full_grads, *, divide_by_world_si
         flat_shard_grad = common._reduce_scatter_padded(
             flat_grad, getattr(state, "shard_group", None)
         )
-        if divide_by_world_size:
-            flat_shard_grad = flat_shard_grad / max(int(state.true_fsdp_world_size), 1)
+        divisor = _effective_gradient_divisor(state, divide_by_world_size)
+        if divisor is not None:
+            flat_shard_grad = flat_shard_grad / divisor
+        if offload:
+            # Transfer the reduced dtype before widening to the optimizer
+            # dtype so both allocations never coexist on the accelerator.
+            flat_shard_grad = flat_shard_grad.cpu()
+            flat_shard_grad.sync()
         if flat_shard_grad.dtype != state.true_fsdp_flat_shard.dtype:
             flat_shard_grad = flat_shard_grad.cast(state.true_fsdp_flat_shard.dtype)
         flat_shard_grad = flat_shard_grad.stop_grad()
@@ -99,8 +135,14 @@ def _sync_sharded_grads_from_full_grads(state, full_grads, *, divide_by_world_si
             continue
         flat = common._pad_flat(common._flatten_var(grad), entry.padded_numel)
         shard_grad = common._reduce_scatter_padded(flat, getattr(state, "shard_group", None))
-        if divide_by_world_size:
-            shard_grad = shard_grad / max(int(state.true_fsdp_world_size), 1)
+        divisor = _effective_gradient_divisor(state, divide_by_world_size)
+        if divisor is not None:
+            shard_grad = shard_grad / divisor
+        if offload:
+            # Transfer the reduced dtype before widening to the optimizer
+            # dtype so both allocations never coexist on the accelerator.
+            shard_grad = shard_grad.cpu()
+            shard_grad.sync()
         if shard_grad.dtype != entry.shard.dtype:
             shard_grad = shard_grad.cast(entry.shard.dtype)
         shard_grad = shard._mark_fsdp_param_var(shard_grad.stop_grad(), state, entry, "grad_shard")

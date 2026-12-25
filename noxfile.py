@@ -3,8 +3,6 @@
 from __future__ import print_function
 
 import hashlib
-import json
-import math
 import os
 from pathlib import Path
 import shutil
@@ -28,6 +26,7 @@ sys.path.insert(0, str(REPO_ROOT / "tests"))
 try:
     from _helpers.gate_scope import (  # noqa: E402
         native_arguments as gate_native_arguments,
+        smoke_ignore_arguments as gate_smoke_ignores,
         torch_arguments as gate_torch_arguments,
     )
     from _helpers.tiers import (  # noqa: E402
@@ -85,12 +84,13 @@ NOX_JITTOR_ASSETS = NOX_STATE_ROOT / "cache" / "jittor-assets"
 RUFF = "ruff==0.15.22"
 MYPY = "mypy==1.8.0"
 BUILD = "build==1.3.0"
-PYTEST = "pytest==7.4.4"
+PYTEST = "pytest==9.0.3"
 PYTEST_TIMEOUT = "pytest-timeout==2.3.1"
 PYTEST_XDIST = "pytest-xdist==3.6.1"
 SCIPY = "scipy==1.13.1"
-SETUPTOOLS = "setuptools==83.0.0"
-WHEEL = "wheel==0.45.1"
+PILLOW = "pillow==13.0.0"
+SETUPTOOLS = "setuptools==84.1.0"
+WHEEL = "wheel==0.46.2"
 JUPYTEXT = "jupytext==1.17.3"
 NBCLIENT = "nbclient==0.10.2"
 NBFORMAT = "nbformat==5.10.4"
@@ -219,8 +219,7 @@ CPU_TORCH_ORACLE_TESTS = (
     # real PyTorch; in the native gate they skip for the oracle's absence.
     "tests/nn/test_state_dict_dtypes.py::TestStateDictDtypes::"
     "test_torch_conversion_keeps_every_dtype",
-    "tests/nn/test_state_dict_dtypes.py::TestStateDictDtypes::"
-    "test_values_survive_the_conversion",
+    "tests/nn/test_state_dict_dtypes.py::TestStateDictDtypes::test_values_survive_the_conversion",
     "tests/nn/test_state_dict_dtypes.py::TestStateDictDtypes::"
     "test_a_value_that_float32_cannot_hold",
     "tests/serialization/test_native_serialization_ownership.py::"
@@ -348,7 +347,21 @@ NPU_TESTS = (
     "tests/debug/test_kernel_traps.py::TestKernelTraps::test_nan_handling_isfinite_isnan_isinf",
     "tests/ops/test_fusion_correctness.py::TestFusionCorrectness::test_float_comparisons_with_nan",
 )
-ROCM_TESTS = ("tests/backends/rocm/test_rocm.py",)
+ROCM_TESTS = (
+    "tests/backends/rocm/test_rocm.py",
+    "tests/backends/rocm/test_rocm_runtime.py",
+    "tests/backends/rocm/test_rocm_linear_matmul.py",
+    "tests/backends/rocm/test_rocm_convolution.py",
+    "tests/backends/rocm/test_rocm_normalization.py",
+    "tests/backends/rocm/test_rocm_attention.py",
+    "tests/backends/rocm/test_rocm_activations_loss.py",
+    "tests/backends/rocm/test_rocm_reductions_scan.py",
+    "tests/backends/rocm/test_rocm_pooling.py",
+    "tests/backends/rocm/test_rocm_grid_sample.py",
+    "tests/backends/rocm/test_rocm_indexing_storage.py",
+    "tests/backends/rocm/test_rocm_linalg_optim.py",
+    "compat/tests/torch/test_torch_rocm_vision_conv.py",
+)
 MPI_TESTS = (
     "tests/backends/comm/mpi/test_mpi.py",
     "tests/backends/comm/mpi/test_mpi_batchnorm.py",
@@ -403,6 +416,9 @@ _SESSION_ENV_PASSTHROUGH = (
     "CUDA_HOME",
     "CUDA_PATH",
     "CUDA_VISIBLE_DEVICES",
+    "JT_BUILD_NVCC_FLAGS",
+    "JT_CCACHE",
+    "CCACHE_DIR",
     "HIP_PATH",
     "ROCM_HOME",
     "ROCM_PATH",
@@ -630,7 +646,7 @@ CPU_GATE_REQUIREMENTS = (
     NBCLIENT,
     NBFORMAT,
     "numpy==1.26.4",
-    "pillow==11.0.0",
+    PILLOW,
     PYTEST,
     PYTEST_TIMEOUT,
     PYTEST_XDIST,
@@ -793,14 +809,26 @@ def _install_ecosystem_adapter(session, env, python, library):
     variable = "JITTOR_" + library.upper() + "_SOURCE"
     selected = os.environ.get(variable)
     if not selected:
-        session.error("Set %s to a checkout of https://github.com/JittorEcosystem/jittor-%s"
-                      % (variable, library))
+        session.error(
+            "Set %s to a checkout of https://github.com/JittorEcosystem/jittor-%s"
+            % (variable, library)
+        )
     source = Path(selected).expanduser().resolve()
     if not (source / "pyproject.toml").is_file():
         session.error("%s is not an adapter project: %s" % (variable, source))
     env[variable] = str(source)
-    session.run(python, "-m", "pip", "install", "--no-deps", "--no-build-isolation",
-                "-e", str(source), external=True, env=env)
+    session.run(
+        python,
+        "-m",
+        "pip",
+        "install",
+        "--no-deps",
+        "--no-build-isolation",
+        "-e",
+        str(source),
+        external=True,
+        env=env,
+    )
 
 
 #: The completion detector, shared with ``tools/run_test_suite.py``. A native
@@ -895,7 +923,7 @@ def _install_docs_wheel(session, root, env):
         WHEEL,
         "astunparse==1.6.3",
         "numpy==1.26.4",
-        "pillow==11.0.0",
+        PILLOW,
         "tqdm==4.67.1",
     )
     source = root / "source"
@@ -1072,6 +1100,14 @@ def format(session):
     session.run("ruff", "format", "--check", "--no-cache", *FORMAT_FILES)
 
 
+@nox.session(python="3.11")
+def ruff(session):
+    """Run both Ruff lint and format ratchets in one shared environment."""
+    session.install(RUFF)
+    session.run("ruff", "check", "--no-cache", *RATCHET_FILES)
+    session.run("ruff", "format", "--check", "--no-cache", *FORMAT_FILES)
+
+
 @nox.session(python="3.11", venv_backend="none")
 def imports(session):
     """Check import direction and the import-cycle ratchet.
@@ -1123,7 +1159,7 @@ def structure(session):
         JUPYTEXT,
         NBFORMAT,
         "numpy==1.26.4",
-        "pillow==11.0.0",
+        PILLOW,
         "tqdm==4.67.1",
     )
     session.run("bash", "tools/check_repo_layout.sh", external=True, env=env)
@@ -1186,7 +1222,7 @@ def packaging(session):
         WHEEL,
         "astunparse==1.6.3",
         "numpy==1.26.4",
-        "pillow==11.0.0",
+        PILLOW,
         "tqdm==4.67.1",
     )
 
@@ -1247,12 +1283,10 @@ def packaging(session):
             # never pass this audit.
             with zipfile.ZipFile(str(wheel)) as archive:
                 records = [
-                    name for name in archive.namelist()
-                    if name.endswith(".dist-info/RECORD")
+                    name for name in archive.namelist() if name.endswith(".dist-info/RECORD")
                 ]
                 if len(records) != 1:
-                    session.error(
-                        "expected exactly one wheel RECORD, found %d" % len(records))
+                    session.error("expected exactly one wheel RECORD, found %d" % len(records))
                 record_args = (
                     "--allow-content-change",
                     hashlib.sha256(archive.read(records[0])).hexdigest(),
@@ -1343,22 +1377,28 @@ def docs_links(session):
 
 @nox.session(python="3.11", venv_backend="venv")
 def tutorials(session):
-    """Materialize MyST sources and execute five offline CPU tutorial smokes."""
+    """Materialize MyST sources and execute offline CPU tutorial smokes."""
     _root, env = _session_env(session, "tutorials")
     env["nvcc_path"] = ""
     env["JITTOR_TEST_DEVICES"] = "cpu"
+    env["JITTOR_TEST_MANUAL"] = "1"
+    env["JITTOR_TEST_REQUIRE_EXECUTION"] = "1"
     session.install(
         "-r",
         str(DOCS_REQUIREMENTS),
         "astunparse==1.6.3",
         "numpy==1.26.4",
-        "pillow==11.0.0",
+        PILLOW,
         PYTEST,
         PYTEST_TIMEOUT,
+        MATPLOTLIB,
         SETUPTOOLS,
         "tqdm==4.67.1",
     )
-    _run_pytest(session, ("tests/integration/test_notebooks.py",), env)
+    _run_pytest(session, (
+        "tests/integration/test_notebooks.py",
+        "tests/integration/test_reference_examples.py",
+    ), env)
 
 
 @nox.session(python="3.7", venv_backend="venv")
@@ -1421,7 +1461,7 @@ def _upper_python_compatibility(session, version, session_name, numpy_requiremen
         WHEEL,
         "astunparse==1.6.3",
         numpy_requirement,
-        "pillow==11.0.0",
+        PILLOW,
         "tqdm==4.67.1",
     )
     compile_script = r"""
@@ -1571,15 +1611,18 @@ def _cpu_gate_env(session):
     gate_config = home / "cpu-gate.gitconfig"
     with tempfile.TemporaryDirectory(dir=str(home)) as temporary:
         fresh = Path(temporary) / "config"
-        subprocess.run(["git", "config", "--file", str(fresh),
-                        "safe.directory", str(REPO_ROOT)], check=True)
+        subprocess.run(
+            ["git", "config", "--file", str(fresh), "safe.directory", str(REPO_ROOT)], check=True
+        )
         fresh.replace(gate_config)
-    env.update({
-        "GIT_CONFIG_GLOBAL": str(gate_config),
-        "GIT_CONFIG_NOSYSTEM": "1",
-        "GIT_CONFIG_COUNT": "0",
-        "GIT_CONFIG_PARAMETERS": None,
-    })
+    env.update(
+        {
+            "GIT_CONFIG_GLOBAL": str(gate_config),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_COUNT": "0",
+            "GIT_CONFIG_PARAMETERS": None,
+        }
+    )
     # Nox overlays this mapping on the parent environment, so removing the key
     # would still leak a caller-provided real Torch into ordinary Jittor tests.
     env["REAL_TORCH_SITE"] = ""
@@ -1626,6 +1669,9 @@ def smoke(session):
     interpreter or a Jupyter kernel, and neither is what a pull request is
     waiting to hear.
     """
+    workers = _runtime_gate_workers()
+    if not session.posargs:
+        _enforce_smoke_budget(session, workers)
     env = _require_execution(_cpu_gate_env(session))
     session.install(*CPU_GATE_REQUIREMENTS)
     session.run("python", "-c", _CPU_PROBE, env=env)
@@ -1637,9 +1683,7 @@ def smoke(session):
     # ``loadgroup``: the four tests that intentionally share module state are
     # marked as one xdist group, while independent tests in the same file can
     # run on other workers.  Full keeps loadfile's surveyed ordering.
-    workers = _runtime_gate_workers()
-    _enforce_smoke_budget(session, workers)
-    fast = ("-m", "not slow") + _xdist(workers, distribution="loadgroup")
+    fast = ("-m", "not slow") + gate_smoke_ignores() + _xdist(workers, distribution="loadgroup")
     env = _split_threads(env, workers)
     _run_pytest_once(session, gate_native_arguments() + fast, env)
     torch_env = env.copy()
@@ -1750,7 +1794,7 @@ def ecosystem(session):
         session.error("REAL_TORCH_PYTHON is not an interpreter: %s" % oracle)
     session.install(
         "numpy==1.26.4",
-        "pillow==11.0.0",
+        PILLOW,
         PYTEST,
         PYTEST_TIMEOUT,
         SCIPY,
@@ -2922,12 +2966,6 @@ def ecosystem_peft(session):
     )
 
 
-
-
-
-
-
-
 @nox.session(python=False)
 def ecosystem_diffusers_source(session):
     """Run the original full UNet forward, gradients and three-step training."""
@@ -2995,8 +3033,6 @@ def ecosystem_diffusers_source(session):
         external=True,
         env=env,
     )
-
-
 
 
 @nox.session(python=False)

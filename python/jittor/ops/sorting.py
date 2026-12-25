@@ -2,8 +2,17 @@
 
 import collections as _collections
 from jittor_core import Var
-from .. import _arg_policy
-from .._runtime.dispatch import select_kernel
+from .._runtime.dispatch import backend_op, select_kernel
+
+_BACKEND_ORDER = backend_op("order")
+_BACKEND_UNIQUE = backend_op("unique")
+
+
+def _try_backend_order(x, dim, k, largest, mode, keepdim):
+    if not isinstance(x, Var) or x.ndim == 0 or dim != x.ndim - 1 or x.numel() <= 0:
+        return None
+    return _BACKEND_ORDER(x, int(k), bool(largest), int(mode), bool(keepdim))
+
 
 def sort(input, dim=-1, descending=False, stable=False):
     ''' Sort along ``dim``, returning ``(values, indices)`` like ``torch.sort``.
@@ -12,14 +21,41 @@ def sort(input, dim=-1, descending=False, stable=False):
     The default keeps the existing, potentially unstable ordering.
     '''
     import jittor as jt
+    if not stable and isinstance(input, Var) and input.ndim > 0:
+        d = dim if dim >= 0 else dim + input.ndim
+        res = _try_backend_order(input, d, 0, descending, 3, False)
+        if res is not None:
+            return res
     index, value = jt.argsort(input, dim, descending, stable=stable)
     return value, index
+
+
+def _apply_tied_median_grad(orig_x, m, keepdim):
+    import jittor as jt
+    if (not jt.flags.no_grad and isinstance(orig_x, Var)
+            and not orig_x.is_stop_grad() and orig_x.numel() > 0):
+        # PyTorch full-reduction median splits gradient equally among all elements
+        # equal to the median value.
+        m_det = m.detach().reshape(())
+        mask = (orig_x == m_det).cast(orig_x.dtype).stop_grad()
+        raw_cnt = mask.sum().stop_grad()
+        tied_mean = (orig_x * mask).sum() / raw_cnt.maximum(1.0)
+        m_tied = m_det + (tied_mean - tied_mean.detach())
+        m = jt.ternary(raw_cnt > 0, m_tied, m.reshape(()))
+    return m.reshape(()) if not keepdim else m.reshape((1,) * orig_x.ndim)
 
 
 def median(x, dim=None, keepdim=False, keepdims=False):
     import jittor as jt
     keepdim = keepdim or keepdims
-    if dim is None:
+    full_reduction = dim is None
+    orig_x = x
+    from .._runtime.dispatch import try_dispatch
+    if full_reduction:
+        if isinstance(x, Var) and 0 < x.numel() <= 2048:
+            res = _try_backend_order(x.reshape(-1), 0, 0, False, 2, False)
+            if res is not None:
+                return _apply_tied_median_grad(orig_x, res[0], keepdim)
         x = x.reshape(-1)
         dim = 0
         requested_dim = dim
@@ -32,6 +68,22 @@ def median(x, dim=None, keepdim=False, keepdims=False):
             f"median(): dimension out of range (expected to be in range of "
             f"[-{x.ndim}, {x.ndim - 1}], but got {requested_dim})"
         )
+    fast_m = try_dispatch("tensor.median", orig_x if full_reduction else x, None if full_reduction else dim, False if full_reduction else keepdim)
+    if fast_m is not None:
+        if full_reduction:
+            return _apply_tied_median_grad(orig_x, fast_m, keepdim)
+        v = fast_m[0]
+        if x.ndim == 1 and not keepdim:
+            return v.reshape(())
+        return v
+    res = _try_backend_order(x, dim, 0, False, 2, keepdim)
+    if res is not None:
+        v = res[0]
+        if full_reduction:
+            return _apply_tied_median_grad(orig_x, v, keepdim)
+        if x.ndim == 1 and not keepdim:
+            return v.reshape(())
+        return v
 
     sorted_result = jt.argsort(x, dim)
     if isinstance(sorted_result, (tuple, list)):
@@ -45,7 +97,10 @@ def median(x, dim=None, keepdim=False, keepdims=False):
         slices[dim] = slice(k, k + 1)
     else:
         slices[dim] = k
-    return values[tuple(slices)]
+    out = values[tuple(slices)]
+    if full_reduction:
+        return _apply_tied_median_grad(orig_x, out, keepdim)
+    return out
 
 
 def _unique_code_generic(*args, **kwargs):
@@ -92,6 +147,17 @@ def unique(
     from jittor.backends.cuda.kernels.misc import tensor_ops as _cuda_tensor_ops
     import jittor as jt
 
+    if dim is None and isinstance(input, Var) and 0 < input.numel() <= 2147483647:
+        from .._runtime.dispatch import try_dispatch
+        fast_u = try_dispatch("tensor.unique", input, bool(sorted), bool(return_inverse), bool(return_counts), dim)
+        if fast_u is not None:
+            return fast_u
+    if (dim is None and not return_inverse and not return_counts
+            and isinstance(input, Var) and 0 <= input.numel() <= 2147483647):
+        res = _BACKEND_UNIQUE(input)
+        if res is not None:
+            return res
+
     # One implementation, every dtype, both devices. There used to be four
     # arms here: the native int32 CUDA kernel; "cast to int32 and recurse" for
     # integers that fit; `flag_scope(use_cuda=0)` -- compute the whole thing on
@@ -116,7 +182,7 @@ def unique(
 
     input_flatten = input_flatten.transpose(dim, 0)
     orig_shape = input_flatten.shape
-    input_flatten = input_flatten.reshape(orig_shape[0], -1)
+    input_flatten = input_flatten.contiguous().reshape(orig_shape[0], -1)
 
     code = select_kernel("misc.unique_code", input_flatten)
     indice = code((input_flatten.shape[0], ), 'int32', [input_flatten],
@@ -259,7 +325,8 @@ def unique_consecutive(input, return_inverse=False, return_counts=False, dim=Non
                 group = keep.int32().cumsum(0) - 1
         ret = [out]
         if return_inverse:
-            ret.append(group.int64() if n else group)
+            inv = group.int64() if n else group
+            ret.append(inv.reshape(input.shape))
         if return_counts:
             if n == 0:
                 counts = jt.zeros([0], dtype='int64')
@@ -311,6 +378,13 @@ def _select_topk_kernel(input, k, dim, largest, sorted):
     return select_kernel("tensor.topk", input, k, dim, largest, sorted)
 
 
+def _validate_int_arg(value, name):
+    import operator
+    if isinstance(value, bool):
+        raise TypeError(f"{name} must be an integer, not bool")
+    return operator.index(value)
+
+
 def topk(input, k, dim=None, largest=True, sorted=True):
     ''' Top-``k`` values and indices along ``dim``, like ``torch.topk``.
 
@@ -321,12 +395,48 @@ def topk(input, k, dim=None, largest=True, sorted=True):
     ``_arg_policy`` -- see ``tests/ops/test_ignored_arguments.py``.
     '''
     import jittor as jt
-    if input.numel()==0:
-        return jt.array([],dtype=input.dtype),jt.array([],dtype='int64')
-    if dim is None:
-        dim = -1
-    if dim<0:
-        dim+=input.ndim
+    from jittor._core.var import device_scope_like
+    k = _validate_int_arg(k, "k")
+    if k < 0:
+        raise RuntimeError(f"selected index k out of range (k={k})")
+    if input.ndim == 0:
+        if dim is not None:
+            dim = _validate_int_arg(dim, "dim")
+            if dim not in (0, -1):
+                raise IndexError(
+                    f"Dimension out of range (expected to be in range of [-1, 0], but got {dim})"
+                )
+        if k > 1:
+            raise RuntimeError(f"selected index k out of range (k={k} for scalar input)")
+        with device_scope_like(input, prefer_reference=True):
+            return input.clone(), jt.zeros((), dtype="int64")
+    orig_dim = -1 if dim is None else _validate_int_arg(dim, "dim")
+    dim = orig_dim + input.ndim if orig_dim < 0 else orig_dim
+    if dim < 0 or dim >= input.ndim:
+        raise IndexError(
+            f"Dimension out of range (expected to be in range of [{-input.ndim}, {input.ndim - 1}], but got {orig_dim})"
+        )
+    dim_size = int(input.shape[dim])
+    # Preserve the historical native 1-D empty `jt.topk(jt.float32([]), 1)`
+    # contract (tests/ops/test_index_dtype.py), while rejecting out-of-range k
+    # on every other shape (including multi-dim zero-length axes).
+    legacy_empty_1d = (input.ndim == 1 and dim_size == 0 and k == 1)
+    if k > dim_size and not legacy_empty_1d:
+        raise RuntimeError(f"selected index k out of range (k={k}, dim size={dim_size})")
+    if input.numel() == 0 or k == 0:
+        out_k = 0 if legacy_empty_1d else k
+        out_shape = list(input.shape)
+        out_shape[dim] = out_k
+        window = (slice(None),) * dim + (slice(0, out_k),)
+        values = input[window]
+        with device_scope_like(input, prefer_reference=True):
+            indices = jt.empty(tuple(out_shape), dtype="int64")
+        return values, indices
+
+    if 0 < k <= dim_size:
+        res = _try_backend_order(input, dim, k, largest, 0, False)
+        if res is not None:
+            return res
 
     kernel = _select_topk_kernel(input, k, dim, largest, sorted)
     if kernel is not None:
@@ -360,6 +470,20 @@ def kthvalue(input, k, dim=None, keepdim=False, keepdims=False):
         dim = -1
     if dim<0:
         dim+=input.ndim
+    if 1 <= k <= int(input.shape[dim]):
+        from .._runtime.dispatch import try_dispatch
+        fast_k = try_dispatch("tensor.kthvalue", input, int(k), int(dim), bool(keepdim))
+        if fast_k is not None:
+            v, idx = fast_k
+            if input.ndim == 1 and not keepdim:
+                return _KthValueResult(v.reshape(()), idx.reshape(()))
+            return _KthValueResult(v, idx)
+        res = _try_backend_order(input, dim, k, False, 1, keepdim)
+        if res is not None:
+            v, idx = res
+            if input.ndim == 1 and not keepdim:
+                return _KthValueResult(v.reshape(()), idx.reshape(()))
+            return _KthValueResult(v, idx)
     # native jt.argsort returns (index, values); the torch_compat layer overrides
     # the module-level argsort to torch's indices-only. Handle both.
     sorter = select_kernel("misc.kthvalue_argsort", input)
@@ -370,9 +494,13 @@ def kthvalue(input, k, dim=None, keepdim=False, keepdims=False):
         index = _srt
         values = jt.gather(input, dim, index)
     dims = (slice(None),)*dim+(slice(k-1,k),)
-    indices = index[dims]
+    indices = index[dims].int64()
     values = values[dims]
-    if not keepdim and indices.ndim>1:
-        indices = indices.squeeze(dim)
-        values = values.squeeze(dim)
+    if not keepdim:
+        if indices.ndim == 1:
+            indices = indices.reshape(())
+            values = values.reshape(())
+        else:
+            indices = indices.squeeze(dim)
+            values = values.squeeze(dim)
     return _KthValueResult(values, indices)

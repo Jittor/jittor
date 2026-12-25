@@ -13,9 +13,10 @@ struct FusedAdamwOp : Op {
     float64 lr, beta1, beta2, weight_decay, eps;
     // Whether `order_after_readers` has run: once, at construction.
     bool ordered = false;
+    bool torch_bf16_rounds;
 
     // @attrs(multiple_outputs)
-    FusedAdamwOp(vector<Var*>&& parameters, vector<Var*>&& moments, vector<Var*>&& variances, vector<Var*>&& gradients, Var* step, float64 lr, float64 beta1, float64 beta2, float64 weight_decay, float64 eps);
+    FusedAdamwOp(vector<Var*>&& parameters, vector<Var*>&& moments, vector<Var*>&& variances, vector<Var*>&& gradients, Var* step, float64 lr, float64 beta1, float64 beta2, float64 weight_decay, float64 eps, bool torch_bf16_rounds=false);
 
     const char* name() const override { return "fused_adamw"; }
     VarPtr grad(Var* out, Var* dout, Var* v, int v_index) override;

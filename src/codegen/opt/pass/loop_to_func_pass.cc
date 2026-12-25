@@ -20,6 +20,7 @@ void LoopToFuncPass::run() {
     if (cc_type=="clang") choice=1;
     if (!choice) return;
     int func_num=0;
+    vector<KernelIR*> device_stores;
     string hash_name = op->get_hash_name();
     
     ir->push_back("using namespace jittor;", &ir->before);
@@ -75,6 +76,21 @@ void LoopToFuncPass::run() {
                 }
             }
             func->push_back(d->clone());
+            // A scalar ArrayOp with a live external reader also materializes
+            // its value. The cloned assignment belongs in the kernel only.
+            // Leaving the original in jit_run dereferences a device pointer
+            // on the host. Keep it until every loop has cloned the prologue.
+            if (is_cuda && func_num == 1 && d->type == KernelIRType::none &&
+                d->has_attr(kir::code)) {
+                const auto& code = d->attrs[kir::code];
+                const auto suffix = code.find_first_not_of("0123456789", 2);
+                if (startswith(code, "op") && suffix != string::npos && suffix > 2 &&
+                    code.compare(suffix, 11, "_outputp[0]") == 0) {
+                    const auto assign = code.find_first_not_of(" \t", suffix + 11);
+                    if (assign != string::npos && code[assign] == '=' && code[assign+1] != '=')
+                        device_stores.push_back(d.get());
+                }
+            }
         }
         func->push_back(c->clone());
         string func_call = func->attrs[kir::lvalue]+"(";
@@ -104,6 +120,7 @@ void LoopToFuncPass::run() {
         auto& fc = ir->children[i];
         fc->attrs[kir::loop_func] = func->attrs[kir::lvalue];
     }
+    for (auto* store : device_stores) store->erase();
     #ifdef __APPLE__
     ir->remove_all_unused();
     #endif

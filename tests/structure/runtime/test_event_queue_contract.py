@@ -20,4 +20,5 @@ def test_nccl_device_selection_does_not_depend_on_event_queue_sync_shim():
     source = (ROOT / "backends/comm/nccl/src/nccl_wrapper.cc").read_text()
     assert '"event_queue.h"' not in source
     assert "event_queue.run_sync" not in source
-    assert "checkCudaErrors(cudaSetDevice(nccl_device_id));" in source
+    assert "set_current_device(nccl_device_id);" in source
+    assert "checkNcclErrors(JT_NCCL_RUNTIME(SetDevice)(nccl_device_id));" in source

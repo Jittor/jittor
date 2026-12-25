@@ -8,8 +8,8 @@ These are implementation contracts, not a new hardware acceptance report. The so
 
 ## Root module ownership
 
-The only Python files that exist directly under `python/jittor/` are `__init__.py` and
-`selftest.py`; counting `__init__.pyi`, the root has three source files in total. Argument
+The Python files that exist directly under `python/jittor/` are `__init__.py`, `selftest.py`
+and `vmap.py`; counting `__init__.pyi`, the root has four source files in total. Argument
 policy is in `_core.arg_policy`, namespace composition and installer ordering in
 `_runtime.composition` and `_runtime.install_order`, and the timing API in `tools.benchmarking`.
 Historical imports remain explicit same-object aliases.
@@ -120,7 +120,9 @@ the header rather than relying on the old binary translator recognizing an old f
 Domain-specific native flags not listed above as runtime-owned remain in their own modules --
 **the Python-side lifetime split does not claim to have moved all C++ storage**.
 
-`runtime/jit_policy` owns the math policy for CUDA kernels (`default`, `strict`, `backend`).
+`runtime/jit_policy` owns the math policy for CUDA kernels (`strict`, `fast`, `backend`; `strict`
+is the default, and the old name `default` is accepted only as a deprecated alias for `fast`, which
+turns on `--use_fast_math` -- see the [numerics contract](../../notes/numerics/numerics-contract.en.md)).
 Ordinary and fused CUDA keys capture the policy before compilation, and the compiler translates
 the captured value into launch flags. Switching policy first submits pending graphs under the
 **old policy**. The explicit per-operator flag remains a local override. Torch preflight selects
@@ -153,8 +155,8 @@ shares array helpers and result types. Distributions separate base contracts, co
 helpers, discrete/continuous/relaxed/multivariate families and KL divergence. Initialization
 separates base filling, fan/gain rules, scaled initializers and truncated normal, and its facade
 keeps the existing Var method bindings. Function metadata names the physical owner, while
-historical public pickle globals continue to resolve through the facade. Every `.py` file under
-`python/jittor` is now under 1,500 lines. The formerly huge compatibility NN, numerical, tensor
+historical public pickle globals continue to resolve through the facade. The formerly huge
+compatibility NN, numerical, tensor
 and FlashAttention modules have become ordinary packages with independent implementation
 owners. **This source decomposition does not mean the standalone Torch architecture migration is
 finished.**
@@ -221,6 +223,18 @@ setter behaviour. ACL publishes the canonical name `acl`; the old spelling `acl_
 to **the same** native descriptor and Python kernel table, without registering a duplicate
 implementation. Python-side selection consumes the native device context; **there is no separate
 Python allocator and no hard-coded backend capability prototype**.
+
+### Asynchronous inference submission
+
+CUDA, ROCm and ACL can hand an auto-flushed graph to an executor worker while the caller keeps
+building. ROCm and ACL require `backend_fallback="error"`; ROCm admits inference graphs only,
+leaving training submission on the caller. The worker needs another available CPU core in the
+caller's last-level cache domain; handovers stop once a second Python thread uses Jittor.
+`async_execution=0` disables handovers, and `core.async_exec_batches()` counts batches actually
+executed there. Performance validation should record the real CPU affinity and this counter.
+HIP current-device bindings belong to threads. The ROCm driver binds the runtime device on a
+thread's first use and restores the caller's HIP device when leaving the executor, so work for
+another device cannot go to the thread's default device.
 
 ## Distributed ownership
 

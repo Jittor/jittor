@@ -291,12 +291,21 @@ def jittor_exit():
     # waiting on a broken device then would only bury that under a second
     # report. `jt.sync_all(True)` is not the wait wanted either -- it would run
     # every lazy Var the program built and never read.
-    if hooks.exception is None and hooks.exit_code in (None, 0):
+    clean_exit = hooks.exception is None and hooks.exit_code in (None, 0)
+    if clean_exit:
         try:
             core._wait_for_devices()
         except Exception as error:
             _exit_on_unreported_device_error(error)
-    core.cleanup()
+    # Do not import new runtime modules at exit. A globally held GraphReplay
+    # can outlive this native cleanup; retire existing captures without a
+    # final execution while their native library resources are still valid.
+    replay = sys.modules.get("jittor._runtime.graph_replay")
+    try:
+        if replay is not None:
+            replay._prepare_runtime_exit(clean_exit)
+    finally:
+        core.cleanup()
 
 
 def _exit_on_unreported_device_error(error):

@@ -7,6 +7,9 @@ import torch
 from _helpers.device_types import instantiate_device_type_tests
 
 
+pytestmark = pytest.mark.usefixtures("single_rank_world")
+
+
 class TestReduceScatter:
     def test_single_rank_sum_writes_output(self, device):
         assert torch.distributed.get_world_size() == 1

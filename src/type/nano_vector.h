@@ -14,6 +14,8 @@ namespace jittor {
 struct Slice {
     int64 start, stop, step, mask;
     inline void fill(int64 size) {
+        if (mask&4) step = 1;
+        ASSERT(step != 0) << "slice step cannot be zero";
         if (step>0) {
             if (mask&1) start = 0;
             else if (start<0) start = std::max((int64)0, start+size);
@@ -30,6 +32,10 @@ struct Slice {
             else if (stop<0)
                 stop = std::max((int64)-1, stop+size);
             else stop = std::min(stop, size-1);
+            // A negative-step slice whose start clamped before index 0 is
+            // always empty; normalize stop to -1 so backward re-fills do not
+            // wrap start=-1 to size-1.
+            if (start == -1) stop = -1;
         }
         mask = 0;
         ASSERT(step>0 ? (start>=0 && start<=size && stop>=0 && stop<=size)

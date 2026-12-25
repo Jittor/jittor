@@ -15,6 +15,7 @@
 namespace jittor {
 
 struct CublasMatmulOp : Op {
+    static constexpr bool accepts_storage_strides = true;
     Var* a, * b, * c;
     Var* bias;
     bool trans_a, trans_b;

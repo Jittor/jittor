@@ -36,6 +36,157 @@ def check_double(forward):
     np.testing.assert_array_equal(x.grad.cpu().numpy(), np.full(32, 2))
 
 
+def test_native_kernel_public_exports():
+    import jittor.kernels as kernels
+
+    expected = {
+        "prepare_triton_call", "storage_window", "InitializedOutput", "cublas_linear",
+        "prepare_bf16_linear", "prepared_bf16_linear_bytes", "copy_prefix_async",
+        "has_acl_fused_infer_attention", "acl_fused_infer_attention",
+        "acl_paged_incre_flash_attention", "acl_incre_flash_attention",
+        "acl_rotary_position_embedding",
+    }
+    assert expected <= set(kernels.__all__)
+    assert all(callable(getattr(kernels, name)) for name in kernels.__all__)
+
+
+@pytest.mark.cuda
+def test_triton_initialized_output_storage():
+    require_cuda()
+    from jittor.kernels import InitializedOutput, prepare_triton_call
+    triton = pytest.importorskip("triton")
+    import triton.language as tl
+
+    @triton.jit
+    def replace_first(out):
+        tl.store(out, -1.)
+
+    with torch.inference_mode(), jt.flag_scope(use_cuda=1, auto_graph_replay=0):
+        matrix = torch.arange(24, dtype=torch.float32, device="cuda").reshape(4, 6)
+        expanded = jt.from_dlpack(matrix[:1].expand(16, 6), copy=False)
+        assert tuple(expanded._storage_strides()) == (0, 1)
+        with pytest.raises(TypeError, match="Jittor Var"):
+            triton_call(replace_first, InitializedOutput(object()), grid=(1,))
+        for view in (matrix.T, matrix[:, :4], expanded):
+            assert not view._storage_is_contiguous()
+            with pytest.raises(ValueError, match="contiguous"):
+                triton_call(replace_first, InitializedOutput(view), grid=(1,))
+        with pytest.raises(ValueError, match="initialized outputs"):
+            prepare_triton_call(replace_first, InitializedOutput(matrix), grid=(1,))
+
+        # A contiguous view ending exactly at the allocation boundary is valid.
+        result = triton_call(replace_first, InitializedOutput(matrix[1:]), grid=(1,))
+        expected = np.arange(6, 24).reshape(3, 6)
+        expected[0, 0] = -1
+        np.testing.assert_array_equal(result.cpu().numpy(), expected)
+        np.testing.assert_array_equal(matrix.cpu().numpy(), np.arange(24).reshape(4, 6))
+
+
+@pytest.mark.cuda
+def test_cuda_launch_rejects_invalid_copy_metadata():
+    require_cuda()
+    with torch.inference_mode(), jt.flag_scope(use_cuda=1):
+        matrix = torch.ones((4, 6), device="cuda")
+        # Zero grid means copy only. Bypass the Python output descriptor.
+        config = (1, 0, 0, 0, 1, 1, 32, 1, 1, 0, 0, 0, 0, 0, jt.current_device())
+        for src, shape, dtype, message in (
+            (matrix.T, (6, 4), "float32", "contiguous"),
+            (matrix, (6, 4), "float32", "shape and dtype"),
+            (matrix, (4, 6), "int32", "shape and dtype"),
+        ):
+            with pytest.raises(RuntimeError, match=message):
+                jt.ops.cuda_launch([shape], [dtype], [src], config, [], [], [0, 1, 0, 0])
+
+
+@pytest.mark.cuda
+def test_explicit_kernels_reject_cuda_compatibility_provider(monkeypatch):
+    require_cuda()
+    from jittor.kernels import cublas_linear, prepare_bf16_linear, prepare_triton_call
+    triton = pytest.importorskip("triton")
+
+    @triton.jit
+    def noop(x):
+        pass
+
+    with torch.inference_mode(), jt.flag_scope(use_cuda=1):
+        w = torch.ones((8, 128), dtype=torch.bfloat16, device="cuda")
+        assert jt.has_cuda
+        monkeypatch.setattr(jt.compiler, "is_cuda", False)
+        with pytest.raises(ValueError, match="NVIDIA CUDA"):
+            prepare_bf16_linear(w)
+        with pytest.raises(ValueError, match="NVIDIA CUDA"):
+            cublas_linear(w, w)
+        for call in (triton_call, prepare_triton_call):
+            with pytest.raises(RuntimeError, match="NVIDIA CUDA"):
+                call(noop, w, grid=(1,))
+
+
+@pytest.mark.cuda
+def test_prepared_bf16_alignment_and_capture():
+    require_cuda()
+    from jittor.kernels import prepare_bf16_linear
+
+    if not jt.flags.cuda_archs or min(jt.flags.cuda_archs) < 80:
+        pytest.skip("BF16 tensor cores require SM80 or newer")
+    with torch.inference_mode(), jt.flag_scope(use_cuda=1, auto_graph_replay=0, backend_fallback="error"):
+        w = torch.ones((2048, 128), device="cuda", dtype=torch.bfloat16)
+        prepared = prepare_bf16_linear(w)
+        for rows, call in ((2048, prepare_bf16_linear), (2, prepared)):
+            base = torch.ones(rows * 128 + 1, device="cuda", dtype=w.dtype)
+            view = base[1:].reshape(rows, 128)
+            view.sync(True, False)
+            alias = jt.from_dlpack(view, copy=False)
+            assert view._storage_offset() == 1 and alias._storage_offset() == 0
+            assert alias._mem_ptr_now == view._mem_ptr_now
+            assert alias._mem_ptr_now % 4 == 2
+            for value in (view, alias):
+                with pytest.raises(ValueError, match="pair-aligned"):
+                    call(value)
+
+        assert jt.core.graph_capture_begin()
+        try:
+            with pytest.raises(RuntimeError, match="outside CUDA Graph"):
+                prepare_bf16_linear(w)
+        finally:
+            graph = jt.core.graph_capture_end()
+            if graph:
+                jt.core.graph_release(graph)
+
+
+@pytest.mark.cuda
+def test_prepared_bf16_special_tiles_and_external_write():
+    require_cuda()
+    from jittor.kernels import prepare_bf16_linear
+
+    if not jt.flags.cuda_archs or min(jt.flags.cuda_archs) < 80:
+        pytest.skip("BF16 tensor cores require SM80 or newer")
+    # Each exceptional value alone forces a raw tile, independently of
+    # tensor-core NaN payload, signed zero and subnormal arithmetic.
+    bits = np.array([0x7fc1, 0x7f80, 0xff80, 0, 0x8000, 1, 0x807f], dtype=np.uint32)
+    weights = np.full((2048, 128), 1 / 32, dtype=np.float32)
+    weights[:8*len(bits):8, 0] = (bits << 16).view(np.float32)
+    with torch.inference_mode(), jt.flag_scope(use_cuda=1, auto_graph_replay=0, backend_fallback="error"):
+        owner = torch.tensor(weights, device="cuda", dtype=torch.bfloat16)
+        w = jt.from_dlpack(owner, copy=False)
+        prepared = prepare_bf16_linear(w)
+        headers = prepared._layout.numpy()[-256:]
+        np.testing.assert_array_equal(headers[:len(bits)], -1)
+        np.testing.assert_array_equal(headers[len(bits):], 0)
+        # Writes through an independent DLPack producer bypass the consumer
+        # version counter. Rebuilding must observe the changed storage.
+        before = w._saved_storage_version()
+        owner._copy_into(torch.full_like(owner, 1 / 64))
+        jt.sync_all(True)
+        assert owner._mem_ptr_now == w._mem_ptr_now
+        assert w._saved_storage_version() == before
+        x = torch.ones((2, 128), device="cuda", dtype=owner.dtype)
+        fresh = prepare_bf16_linear(w)
+        np.testing.assert_array_equal(fresh(x).float().cpu().numpy(), 2.)
+        w._copy_into(torch.zeros_like(owner))
+        with pytest.raises(RuntimeError, match="weight changed"):
+            fresh(x)
+
+
 def test_triton_native_kernel_with_torch_frontend():
     require_cuda()
     from jittor.compat.triton import backend
@@ -472,3 +623,223 @@ def test_tilelang_torch_frontend_dtypes_and_graph_replay(dtype_name, torch_dtype
         out.sync(True, False)
         assert dst._mem_ptr_now == ptr
         np.testing.assert_allclose(dst.float().cpu().numpy(), np.full(256, 6.0), atol=0.05, rtol=0.02)
+
+
+@pytest.mark.cuda
+def test_prepared_launch_accepts_same_dtype_across_frontends():
+    require_cuda()
+    from jittor.kernels import prepare_triton_call, storage_window
+    triton = pytest.importorskip("triton")
+    import triton.language as tl
+
+    @triton.jit
+    def increment(source, output):
+        i = tl.arange(0, 16)
+        tl.store(output + i, tl.load(source + i) + 1)
+
+    with torch.inference_mode(), jt.flag_scope(use_cuda=1, auto_graph_replay=0):
+        original = torch.arange(16, dtype=torch.float32, device="cuda")
+        original.sync()
+        native = jt.from_dlpack(original, copy=False)
+        plan = prepare_triton_call(increment, native, TensorSpec((16,)), grid=(1,))
+        assert plan.input_names == ("source",)
+        result = plan(original)
+        assert isinstance(result, torch.Tensor)
+        np.testing.assert_array_equal(result.cpu().numpy(), np.arange(16) + 1)
+        with pytest.raises(ValueError, match="shape and dtype"):
+            plan(original.half())
+
+        matrix = torch.arange(24, dtype=torch.float32, device="cuda").reshape(4, 6)
+        view = matrix[:, :4]
+        jt.sync([view], True, False)
+        window = storage_window(view)
+        assert window._mem_ptr_now == view._mem_ptr_now
+        assert tuple(window.shape) == (22,)
+
+
+@pytest.mark.cuda
+def test_cublas_linear_explicit_projection():
+    require_cuda()
+    from jittor.kernels import cublas_linear
+
+    with torch.inference_mode(), jt.flag_scope(use_cuda=1, auto_graph_replay=0, backend_fallback="error"):
+        weight = torch.arange(96, device="cuda", dtype=torch.bfloat16).reshape(6, 16)
+        for rows in (1, 4, 128):
+            x = torch.ones((rows, 16), device="cuda", dtype=torch.bfloat16)
+            y = cublas_linear(x, weight)
+            assert y.is_cuda and y.dtype == torch.bfloat16
+            expected = np.arange(96).reshape(6, 16).sum(axis=1)
+            np.testing.assert_array_equal(y.float().cpu().numpy(), np.tile(expected, (rows, 1)))
+        with pytest.raises(TypeError, match="bfloat16"):
+            cublas_linear(x.float(), weight)
+        with pytest.raises(ValueError, match="compatible"):
+            cublas_linear(x, weight.T)
+        with pytest.raises(ValueError, match="contiguous"):
+            cublas_linear(x, torch.ones((16, 6), device="cuda", dtype=x.dtype).T)
+
+
+@pytest.mark.cuda
+@pytest.mark.parametrize("width", [128, 2560, 3968, 4096, 9216, 12416])
+def test_prepared_bf16_projection_retains_all_weight_bits(width):
+    require_cuda()
+    from jittor.kernels import prepare_bf16_linear
+
+    if not jt.flags.cuda_archs or min(jt.flags.cuda_archs) < 80:
+        pytest.skip("BF16 tensor cores require SM80 or newer")
+    # Exercise ordinary tiles, one to three exceptional positions and
+    # two independent dense cases (a fourth exception or an outlier).
+    rng = np.random.default_rng(188)
+    bits = rng.integers(0, 2048, size=(48, width), dtype=np.uint32) + (108 << 7)
+    bits[8, 0::128] = 96 << 7
+    bits[16, 1::128] = 107 << 7
+    bits[23, 127::128] = (127 << 7) | 127
+    bits[24, 0::128] = 124 << 7
+    bits[24, 1::128] = 104 << 7
+    bits[31, 127::128] = (127 << 7) | 127
+    bits[32:36, 55::128] = 100 << 7
+    bits[40, -1] = 0
+    bits[43, 1] = 82 << 7
+    bits[45, 55] = 134 << 7
+    bits |= rng.integers(0, 2, size=bits.shape, dtype=np.uint32) << 15
+    # Repeat the mixed groups to a width eligible for the packed kernel.
+    weights = np.resize((bits << 16).view(np.float32), (2048, width))
+    with torch.inference_mode(), jt.flag_scope(use_cuda=1, auto_graph_replay=0, backend_fallback="error"):
+        w = torch.tensor(weights, dtype=torch.bfloat16, device="cuda")
+        prepared = prepare_bf16_linear(w)
+        assert prepared.extra_bytes == w.numel() // 1024 * 385 * 4
+        # Select individual columns, including both ends of tiles, signs,
+        # the 128-element tail and every packing lane in the first tile.
+        groups = [list(range(start, start + 8)) for start in range(0, 128, 8)]
+        groups += [[0, 1, width - 1], [width - 1], [0, 55], [55, 127, width - 1, 3]]
+        for columns in groups:
+            x = np.zeros((len(columns), width), dtype=np.float32)
+            x[np.arange(len(columns)), columns] = 1
+            y = prepared(torch.tensor(x, dtype=torch.bfloat16, device="cuda"))
+            assert y.is_cuda and y.dtype == torch.bfloat16
+            np.testing.assert_array_equal(y.float().cpu().numpy(), weights[:, columns].T)
+        np.testing.assert_array_equal(w.float().cpu().numpy(), weights)
+
+
+def test_prepared_projection_storage_size_without_device():
+    from jittor.kernels import prepared_bf16_linear_bytes as size
+    assert size(2048, 128) == 256 * 385 * 4
+    assert size(256, 2560) == size(8192, 8192) == 0
+    for args in [(8, 0), (2048, True), (2048, 128.), (7, 256), (2048, 129), (2**24, 128)]:
+        with pytest.raises(ValueError):
+            size(*args)
+
+
+@pytest.mark.cuda
+def test_prepared_bf16_projection_small_exact_reduction():
+    require_cuda()
+    from jittor.kernels import cublas_linear, prepare_bf16_linear
+
+    if not jt.flags.cuda_archs or min(jt.flags.cuda_archs) < 80:
+        pytest.skip("BF16 tensor cores require SM80 or newer")
+    # For small output widths cuBLAS can split the reduction and round
+    # partial results in BF16. Bound all partial sums by 32*3 units so that
+    # every reduction order has the same, independently known exact result.
+    rng = np.random.default_rng(104)
+    w = rng.choice([-1, 1], size=(256, 2560)).astype(np.float32) / 64
+    x = np.zeros((4, 2560), dtype=np.float32)
+    for row in x:
+        row[rng.choice(2560, 32, replace=False)] = rng.integers(-3, 4, 32)
+    expected = x @ w.T
+    with torch.inference_mode(), jt.flag_scope(use_cuda=1, auto_graph_replay=0, backend_fallback="error"):
+        weight = torch.tensor(w, device="cuda", dtype=torch.bfloat16)
+        values = torch.tensor(x, device="cuda", dtype=torch.bfloat16)
+        for output in (prepare_bf16_linear(weight)(values), cublas_linear(values, weight)):
+            np.testing.assert_array_equal(output.float().cpu().numpy(), expected)
+
+
+@pytest.mark.cuda
+@pytest.mark.parametrize("outputs", [256, 2560])
+def test_prepared_bf16_projection_input_contract_and_replay(outputs):
+    require_cuda()
+    from jittor.kernels import prepare_bf16_linear
+
+    if not jt.flags.cuda_archs or min(jt.flags.cuda_archs) < 80:
+        pytest.skip("BF16 tensor cores require SM80 or newer")
+    with torch.inference_mode(), jt.flag_scope(use_cuda=1, auto_graph_replay=0, backend_fallback="error"):
+        # Exactly representable BF16 operands and a fixed independent reference.
+        rng = np.random.default_rng(18559)
+        weights = rng.integers(-127, 128, (outputs, 2560)).astype(np.float32) / 2048
+        values = rng.integers(-127, 128, (17, 2560)).astype(np.float32) / 64
+        w = torch.tensor(weights, device="cuda", dtype=torch.bfloat16)
+        x = torch.tensor(values[:4], device="cuda", dtype=torch.bfloat16)
+        with pytest.raises(TypeError, match="BF16"):
+            prepare_bf16_linear(w.float())
+        with pytest.raises(ValueError, match="divisible"):
+            prepare_bf16_linear(w[:7])
+        with pytest.raises(ValueError, match="contiguous"):
+            prepare_bf16_linear(w.T)
+        prepared = prepare_bf16_linear(w)
+        with pytest.raises(ValueError, match="Incompatible"):
+            prepared(torch.ones((4, 128), device="cuda", dtype=x.dtype))
+        assert (prepared.extra_bytes > 0) == (outputs == 2560)
+        for rows in (1, 2, 3, 4, 8, 9, 17):
+            data = torch.tensor(values[:rows], device="cuda", dtype=x.dtype)
+            expected = values[:rows] @ weights.T
+            # BF16 roundoff is at most 1/256 relative. Allow cancellation
+            # from rounded cuBLAS split-K partials only on fallback shapes.
+            atol = 1e-5 if prepared.extra_bytes and 2 <= rows <= 8 else 0.02
+            np.testing.assert_allclose(prepared(data).float().cpu().numpy(), expected,
+                                       rtol=1/256, atol=atol)
+        replay = jt.capture_step(lambda inp: prepared(inp))
+        for i in range(6):
+            value = x + i
+            expected = prepared(value).float().cpu().numpy()
+            np.testing.assert_array_equal(replay(value).float().cpu().numpy(), expected)
+        assert replay.stats["graph"] > 0
+        w.copy_(torch.zeros_like(w))
+        with pytest.raises(RuntimeError, match="weight changed"):
+            prepared(x)
+        with pytest.raises(RuntimeError, match="weight changed"):
+            replay(x)
+        replay.invalidate()
+
+
+@pytest.mark.cuda
+@pytest.mark.parametrize("lanes,width", [(16, 2560), (32, 9216)])
+def test_prepared_bf16_single_row_fp32_tree(lanes, width):
+    require_cuda()
+    from jittor.kernels import prepare_bf16_linear
+
+    if not jt.flags.cuda_archs or min(jt.flags.cuda_archs) < 80:
+        pytest.skip("BF16 tensor cores require SM80 or newer")
+    rng = np.random.default_rng(1417)
+    # A BF16 product is exact in FP32 over these exponent ranges. Add
+    # sequentially within each lane, then reduce by descending stride.
+    def bf16_values(size):
+        bits = rng.integers(108 << 7, 124 << 7, size=size, dtype=np.uint16)
+        bits |= rng.integers(0, 2, size=size, dtype=np.uint16) << 15
+        return (bits.astype(np.uint32) << 16).view(np.float32)
+
+    matrix = bf16_values((2048, width))
+    matrix[8::24, 90] = 1.0
+    matrix[16::24, 34] = 0.0
+    with torch.inference_mode(), jt.flag_scope(use_cuda=1, auto_graph_replay=0, backend_fallback="error"):
+        weight = torch.tensor(matrix, dtype=torch.bfloat16, device="cuda")
+        for bad in (True, 8, 32.0, 64):
+            with pytest.raises(ValueError, match="vector_lanes"):
+                prepare_bf16_linear(weight, vector_lanes=bad)
+        op = prepare_bf16_linear(weight, vector_lanes=lanes)
+        assert op.extra_bytes > 0
+        replay = jt.capture_step(lambda inp: op(inp))
+        for _ in range(6):
+            row = bf16_values((1, width))
+            sums = np.zeros((matrix.shape[0], lanes), dtype=np.float32)
+            for i in range(0, width, lanes):
+                sums += matrix[:, i:i+lanes] * row[:, i:i+lanes]
+            while sums.shape[1] > 1:
+                left, right = np.split(sums, 2, axis=1)
+                sums = left + right
+            # Round FP32 to nearest BF16, ties to even, independently.
+            bits = sums.T.copy().view(np.uint32)
+            expected = ((bits + 0x7fff + ((bits >> 16) & 1)) & 0xffff0000).view(np.float32)
+            values = torch.tensor(row, dtype=weight.dtype, device="cuda")
+            output = replay(values)
+            assert output.is_cuda and output.dtype == weight.dtype
+            np.testing.assert_array_equal(output.float().cpu().numpy(), expected)
+        assert replay.stats["graph"] > 0
+        replay.invalidate()

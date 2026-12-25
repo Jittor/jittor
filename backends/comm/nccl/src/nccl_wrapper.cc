@@ -20,7 +20,14 @@
 #include "ops/unary_op.h"
 #include "runtime/executor_entry.h"
 #include "runtime/graph_capture.h"
+#include "runtime/async_exec.h"
+#include "runtime/backend.h"
+#include "runtime/backend_streams.h"
+#include "runtime/profiler/step_trace.h"
+#include <mutex>
+#ifndef IS_ROCM
 #include "stream_compat.h"
+#endif
 #include "core/var.h"
 #include "core/var_holder.h"
 #include "mem/allocator.h"
@@ -37,12 +44,16 @@
 #include <thread>
 #include <unordered_set>
 #include <unistd.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <fcntl.h>
+#include <sched.h>
 
+#ifndef IS_ROCM
 const char *_cudaGetErrorEnum(ncclResult_t error) {
     return ncclGetErrorString(error);
 }
+#endif
 
 namespace jittor {
 
@@ -50,7 +61,8 @@ namespace jittor {
 // runtime/collective_dtype.h. NCCL has no 16-bit integer type, so int16 is
 // declared as a hole rather than quietly missing from the table.
 static ncclDataType_t nccl_dtype_unsupported(NanoString dtype) {
-    LOGf << "NCCL collectives do not support dtype" << dtype;
+    USER_VALUE_ERROR << "NCCL collectives do not support dtype " >> dtype
+        >> " (supported dtypes: float16, bfloat16, float32, float64, int32, int64, uint8).";
     return ncclFloat;
 }
 
@@ -73,6 +85,9 @@ ncclDataType_t nccl_dtype(NanoString dtype) {
 ncclUniqueId id;
 int nccl_device_id = 0;
 static vector<int> nccl_pending_unique_id;
+static bool nccl_world_pending = false;
+static void nccl_init_on_device(int device, bool defer_device);
+static void nccl_ensure_world_ready(int device);
 
 static void unpack_nccl_unique_id(const vector<int>& bytes, ncclUniqueId& target) {
     if (bytes.size() != sizeof(target))
@@ -103,8 +118,8 @@ static bool nccl_bucket_joins_in_graph = false;
 static int nccl_bucket_device = -1;
 
 struct NcclBucketCompletion {
-    cudaEvent_t event = nullptr;
-    cudaStream_t stream = nullptr;
+    NcclEvent event = nullptr;
+    NcclStream stream = nullptr;
     bool recorded = false;
     bool recorded_in_capture = false;
     vector<Allocation> held;
@@ -116,13 +131,14 @@ struct NcclBucketCompletion {
         if (!held.empty()) {
             if (!recorded_in_capture) {
                 DeviceWaitScope wait;
-                auto status = recorded ? cudaEventSynchronize(event) : cudaStreamSynchronize(stream);
-                if (status != cudaSuccess)
-                    LOGe << "NCCL bucket completion failed:" << cudaGetErrorString(status);
+                auto status = recorded ? JT_NCCL_RUNTIME(EventSynchronize)(event)
+                                       : JT_NCCL_RUNTIME(StreamSynchronize)(stream);
+                if (status != JT_NCCL_RUNTIME(Success))
+                    LOGe << "NCCL bucket completion failed:" << JT_NCCL_RUNTIME(GetErrorString)(status);
             }
             held.clear();
         }
-        cudaEventDestroy(event);
+        JT_NCCL_RUNTIME(EventDestroy)(event);
     }
 };
 
@@ -134,9 +150,11 @@ void nccl_wait_bucket(NcclBucketCompletion& completion) {
         // This event was recorded by an earlier eager backward. Finish that
         // live dependency before the captured graph uses the storage.
         DeviceWaitScope wait;
-        checkCudaErrors(cudaEventSynchronize(completion.event));
+        checkNcclErrors(JT_NCCL_RUNTIME(EventSynchronize)(completion.event));
     } else {
-        checkCudaErrors(cudaStreamWaitEvent(cudaStreamPerThread, completion.event, 0));
+        auto compute = reinterpret_cast<NcclStream>(backend_stream(
+            {accelerator_backend_id(), current_device()}, BackendStreamKind::Compute).handle);
+        checkNcclErrors(JT_NCCL_RUNTIME(StreamWaitEvent)(compute, completion.event, 0));
     }
     completion.recorded = false;
     completion.recorded_in_capture = false;
@@ -154,7 +172,7 @@ void nccl_deferred_all_reduce(Var* x, Var* y, int group_id, bool mean,
         && x->allocator->can_share() && y->allocator->can_share();
     if (completion) {
         if (!completion->event)
-            checkCudaErrors(cudaEventCreateWithFlags(&completion->event, cudaEventDisableTiming));
+            checkNcclErrors(JT_NCCL_RUNTIME(EventCreateWithFlags)(&completion->event, JT_NCCL_RUNTIME(EventDisableTiming)));
         if (share) {
             bool held_ok = x->allocator->share_with(x->size, x->allocation, x->storage_offset_bytes);
             if (held_ok) {
@@ -170,10 +188,10 @@ void nccl_deferred_all_reduce(Var* x, Var* y, int group_id, bool mean,
         }
         auto stream = nccl_stream_begin();
         completion->stream = stream;
-        checkCudaErrors(ncclAllReduce(x->mem_ptr, y->mem_ptr, x->num, dtype,
+        checkNcclErrors(ncclAllReduce(x->mem_ptr, y->mem_ptr, x->num, dtype,
             mean ? ncclAvg : ncclSum, nccl_process_group_comm(group_id), stream));
         if (share) {
-            checkCudaErrors(cudaEventRecord(completion->event, stream));
+            checkNcclErrors(JT_NCCL_RUNTIME(EventRecord)(completion->event, stream));
             completion->recorded = true;
             completion->recorded_in_capture = graph_capture_active();
         } else {
@@ -195,7 +213,7 @@ void nccl_deferred_all_reduce(Var* x, Var* y, int group_id, bool mean,
         share = held_ok;
     }
     auto stream = nccl_stream_begin();
-    checkCudaErrors(ncclAllReduce(x->mem_ptr, y->mem_ptr, x->num, dtype,
+    checkNcclErrors(ncclAllReduce(x->mem_ptr, y->mem_ptr, x->num, dtype,
         mean ? ncclAvg : ncclSum, nccl_process_group_comm(group_id), stream));
     if (share) {
         // No host group is left open. Subsequent buckets use the same ordered
@@ -223,21 +241,24 @@ static bool nccl_hold(int device, Var* v) {
         v->mem_ptr, v->allocation, v->size, v->allocator);
 }
 
-cudaStream_t nccl_stream_begin(bool wait_for_compute) {
+NcclStream nccl_stream_begin(bool wait_for_compute) {
     // A bucket that already ordered the compute stream can reuse its device
     // for the subsequent inputs, including an empty group restarted below.
     int device = !wait_for_compute && nccl_bucket_open && nccl_bucket_device >= 0
         ? nccl_bucket_device : current_device();
+    // Establish the communicator before opening an NCCL launch group.
+    nccl_ensure_world_ready(device);
     if (wait_for_compute)
         cuda_side_stream_wait_default(CUDA_COMMUNICATION_STREAM, device, device);
     if (nccl_bucket_open) {
         nccl_bucket_device = device;
         if (!nccl_group_opened) {
-            checkCudaErrors(ncclGroupStart());
+            checkNcclErrors(ncclGroupStart());
             nccl_group_opened = true;
         }
     }
-    auto stream = cuda_side_stream(CUDA_COMMUNICATION_STREAM, device);
+    auto stream = reinterpret_cast<NcclStream>(backend_stream(
+        {accelerator_backend_id(), device}, BackendStreamKind::Communication).handle);
     if (nccl_bucket_completion) nccl_bucket_completion->stream = stream;
     return stream;
 }
@@ -277,7 +298,7 @@ void nccl_stream_end(Var* x, Var* y) {
     LOGw << "nccl bucket cannot reserve its buffers; submitting this"
          << "collective without grouping or overlap";
     if (nccl_group_opened) {
-        checkCudaErrors(ncclGroupEnd());
+        checkNcclErrors(ncclGroupEnd());
         nccl_group_opened = false;
     }
     nccl_bucket_defer = false;
@@ -313,7 +334,7 @@ void nccl_bucket_begin(bool defer_join) {
 
 void nccl_bucket_begin_deferred(NcclBucketCompletion* completion) {
     if (completion && !completion->event)
-        checkCudaErrors(cudaEventCreateWithFlags(&completion->event, cudaEventDisableTiming));
+        checkNcclErrors(JT_NCCL_RUNTIME(EventCreateWithFlags)(&completion->event, JT_NCCL_RUNTIME(EventDisableTiming)));
     begin_bucket(true, true, completion);
 }
 
@@ -336,7 +357,7 @@ void nccl_bucket_end() {
     if (nccl_bucket_device < 0) return;   // the bucket held no collectives
     if (completion) {
         if (defer) {
-            checkCudaErrors(cudaEventRecord(completion->event, completion->stream));
+            checkNcclErrors(JT_NCCL_RUNTIME(EventRecord)(completion->event, completion->stream));
             completion->recorded = true;
             completion->recorded_in_capture = graph_capture_active();
         } else {
@@ -344,7 +365,7 @@ void nccl_bucket_end() {
                 CUDA_COMMUNICATION_STREAM, nccl_bucket_device, nccl_bucket_device);
             completion->held.clear();
         }
-        checkCudaErrors(status);
+        checkNcclErrors(status);
         return;
     }
     if (defer) {
@@ -359,18 +380,174 @@ void nccl_bucket_end() {
     // default stream is behind the collectives when the scope closes. Also
     // releases the blocks the grouping had to reserve.
     cuda_side_stream_resolve_join(CUDA_COMMUNICATION_STREAM);
-    checkCudaErrors(status);
+    checkNcclErrors(status);
 }
 
 bool nccl_comm_wait() {
     return cuda_side_stream_resolve_join(CUDA_COMMUNICATION_STREAM) > 0;
 }
 
-vector<VarHolder*> nccl_all_reduce_buckets(const vector<VarHolder*>& gradients,
-        const vector<int>& bucket_sizes, bool inplace) {
+static int nccl_local_host_shm_cached = -1;
+
+static bool compute_local_host_shm() {
+    if (mpi_world_size <= 1 || mpi_local_size != mpi_world_size) return false;
+    const char* p2p_disabled = std::getenv("NCCL_P2P_DISABLE");
+    if (p2p_disabled && std::strcmp(p2p_disabled, "1") == 0) return true;
+    int count = get_device_count();
+    if (count < 2) return false;
+    int dev = nccl_device_id;
+    int peer = (dev == 0) ? 1 : 0;
+    int can_access = 0;
+    if (JT_NCCL_RUNTIME(DeviceCanAccessPeer)(&can_access, dev, peer) == JT_NCCL_RUNTIME(Success) && can_access == 0)
+        return true;
+    return false;
+}
+
+bool nccl_is_local_host_shm() {
+    if (nccl_local_host_shm_cached < 0)
+        nccl_local_host_shm_cached = compute_local_host_shm() ? 1 : 0;
+    return nccl_local_host_shm_cached == 1;
+}
+
+static constexpr int HOST_SYNC_MAX_RANKS = 64;
+static constexpr int HOST_SYNC_MAX_VALS = 64;
+
+struct alignas(64) NcclHostSyncShm {
+    std::atomic<uint32_t> arrived;
+    std::atomic<uint32_t> sense;
+    uint32_t pad[14];
+    int64_t slots[2][HOST_SYNC_MAX_RANKS][HOST_SYNC_MAX_VALS];
+};
+
+static NcclHostSyncShm* nccl_host_sync_shm = nullptr;
+static int nccl_host_sync_fd = -1;
+static uint32_t nccl_host_sync_sense = 0;
+static string nccl_host_sync_path;
+
+static void nccl_host_sync_cleanup() {
+    if (nccl_host_sync_shm) {
+        munmap(nccl_host_sync_shm, sizeof(NcclHostSyncShm));
+        nccl_host_sync_shm = nullptr;
+    }
+    if (nccl_host_sync_fd >= 0) {
+        close(nccl_host_sync_fd);
+        nccl_host_sync_fd = -1;
+    }
+    nccl_host_sync_sense = 0;
+    if (!nccl_host_sync_path.empty()) {
+        if (mpi_world_rank == 0) unlink(nccl_host_sync_path.c_str());
+        nccl_host_sync_path.clear();
+    }
+}
+
+static void nccl_host_sync_prepare_rank0(const char* rootinfo, int world_size) {
+    if (world_size <= 1 || world_size > HOST_SYNC_MAX_RANKS
+            || mpi_local_size != world_size || !rootinfo || !rootinfo[0])
+        return;
+    string path = string(rootinfo) + ".host_sync";
+    string tmp = path + ".tmp";
+    int fd = open(tmp.c_str(), O_CREAT | O_RDWR | O_TRUNC, 0600);
+    if (fd < 0) return;
+    if (ftruncate(fd, (off_t)sizeof(NcclHostSyncShm)) != 0) {
+        close(fd);
+        unlink(tmp.c_str());
+        return;
+    }
+    void* mem = mmap(nullptr, sizeof(NcclHostSyncShm), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (mem == MAP_FAILED) {
+        close(fd);
+        unlink(tmp.c_str());
+        return;
+    }
+    std::memset(mem, 0, sizeof(NcclHostSyncShm));
+    std::atomic_thread_fence(std::memory_order_release);
+    if (rename(tmp.c_str(), path.c_str()) != 0) {
+        munmap(mem, sizeof(NcclHostSyncShm));
+        close(fd);
+        unlink(tmp.c_str());
+        return;
+    }
+    nccl_host_sync_shm = static_cast<NcclHostSyncShm*>(mem);
+    nccl_host_sync_fd = fd;
+    nccl_host_sync_sense = 0;
+    nccl_host_sync_path = path;
+}
+
+static void nccl_host_sync_attach_peer(const char* rootinfo, int world_size) {
+    if (nccl_host_sync_shm || world_size <= 1 || world_size > HOST_SYNC_MAX_RANKS
+            || mpi_local_size != world_size || !rootinfo || !rootinfo[0])
+        return;
+    string path = string(rootinfo) + ".host_sync";
+    int fd = -1;
+    for (int tries = 0; tries < 200; ++tries) {
+        fd = open(path.c_str(), O_RDWR);
+        if (fd >= 0) break;
+        struct timespec ts{0, 5000000L}; // 5ms
+        nanosleep(&ts, nullptr);
+    }
+    if (fd < 0) return;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || (size_t)st.st_size < sizeof(NcclHostSyncShm)) {
+        close(fd);
+        return;
+    }
+    void* mem = mmap(nullptr, sizeof(NcclHostSyncShm), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (mem == MAP_FAILED) {
+        close(fd);
+        return;
+    }
+    nccl_host_sync_shm = static_cast<NcclHostSyncShm*>(mem);
+    nccl_host_sync_fd = fd;
+    nccl_host_sync_sense = 0;
+    nccl_host_sync_path = path;
+}
+
+vector<int64> nccl_host_allgather_int64(const vector<int64>& local_vals) {
+    if (!nccl_host_sync_shm || local_vals.empty()
+            || (int)local_vals.size() > HOST_SYNC_MAX_VALS
+            || mpi_world_size <= 1 || mpi_world_size > HOST_SYNC_MAX_RANKS
+            || mpi_world_rank < 0 || mpi_world_rank >= mpi_world_size)
+        return {};
+    const uint32_t cur = nccl_host_sync_sense;
+    const int buf = (int)(cur & 1u);
+    const int k = (int)local_vals.size();
+    for (int i = 0; i < k; ++i)
+        nccl_host_sync_shm->slots[buf][mpi_world_rank][i] = local_vals[i];
+    std::atomic_thread_fence(std::memory_order_release);
+    const uint32_t prev = nccl_host_sync_shm->arrived.fetch_add(1u, std::memory_order_acq_rel);
+    if (prev + 1u == (uint32_t)mpi_world_size) {
+        nccl_host_sync_shm->arrived.store(0u, std::memory_order_relaxed);
+        nccl_host_sync_shm->sense.store(cur + 1u, std::memory_order_release);
+    } else {
+        int spins = 0;
+        while (nccl_host_sync_shm->sense.load(std::memory_order_acquire) < cur + 1u) {
+            if (++spins > 4096) {
+                sched_yield();
+                spins = 0;
+            }
+        }
+    }
+    vector<int64> out((size_t)mpi_world_size * (size_t)k);
+    for (int r = 0; r < mpi_world_size; ++r) {
+        for (int i = 0; i < k; ++i)
+            out[(size_t)r * (size_t)k + (size_t)i] = nccl_host_sync_shm->slots[buf][r][i];
+    }
+    nccl_host_sync_sense = cur + 1u;
+    return out;
+}
+
+vector<VarHolder*> nccl_all_reduce_buckets_sparse(
+        const vector<VarHolder*>& gradients,
+        const vector<int>& bucket_sizes,
+        const vector<VarHolder*>& sparse_idx,
+        const vector<VarHolder*>& sparse_val,
+        bool inplace) {
     static auto reduce = op_constructor<vector<VarPtr>, vector<Var*>&&, int, bool, bool, bool>(
         "nccl_all_reduce_many");
+    static auto gather = op_constructor<VarPtr, Var*, int, bool>("nccl_all_gather");
     static auto join = op_constructor<vector<VarPtr>, vector<Var*>&&, bool>("nccl_wait_many");
+    USER_CHECK(sparse_idx.size() == sparse_val.size())
+        << "sparse_idx and sparse_val must have matching lengths";
     struct OrderScope {
         uint8& order = construction_node_order();
         uint8 previous = order;
@@ -379,14 +556,21 @@ vector<VarHolder*> nccl_all_reduce_buckets(const vector<VarHolder*>& gradients,
     scope.order = 1;
     // Local host-staged transfers leave a long enough window for consumers
     // to use early gradients. A single join keeps short plans inexpensive.
+    size_t total_dense_bytes = 0;
+    for (auto* g : gradients)
+        if (g && g->var && g->var->size > 0) total_dense_bytes += (size_t)g->var->size;
     const char* p2p_disabled = std::getenv("NCCL_P2P_DISABLE");
-    const bool local_host_transport = mpi_local_size == mpi_world_size
-        && p2p_disabled && std::strcmp(p2p_disabled, "1") == 0;
-    const bool per_bucket = local_host_transport && bucket_sizes.size() >= 4
+    const bool explicit_p2p_disabled = p2p_disabled && std::strcmp(p2p_disabled, "1") == 0;
+    const bool local_host_transport = explicit_p2p_disabled
+        || (nccl_is_local_host_shm() && total_dense_bytes >= (16ull << 20));
+    const bool per_bucket = local_host_transport
+        && bucket_sizes.size() >= 4u
         && !graph_capture_active();
+    const size_t total_out = gradients.size() + 2 * sparse_idx.size();
     vector<VarPtr> futures, joined;
-    futures.reserve(gradients.size());
-    if (per_bucket) joined.reserve(gradients.size());
+    futures.reserve(total_out);
+    if (per_bucket) joined.reserve(total_out);
+    Var* prev_wait = nullptr;
     for (int size : bucket_sizes) {
         USER_CHECK(size > 0 && size_t(size) <= gradients.size() - futures.size())
             << "invalid gradient bucket length" << size;
@@ -406,9 +590,15 @@ vector<VarHolder*> nccl_all_reduce_buckets(const vector<VarHolder*>& gradients,
             vector<Var*> pending;
             pending.reserve(values.size());
             for (const auto& value : values) pending.push_back(value.ptr);
-            scope.order = 0;
+            scope.order = 2;
             auto outputs = join(move(pending), false);
-            static_cast<NcclWaitManyOp*>(outputs.front()->input())->completion = move(completion);
+            auto* wait_op = static_cast<NcclWaitManyOp*>(outputs.front()->input());
+            wait_op->completion = move(completion);
+            if (prev_wait) {
+                wait_op->add_inputs(vector<Node*>{prev_wait});
+                wait_op->_inputs.back().reverse().index = -1;
+            }
+            prev_wait = outputs.front().ptr;
             for (auto& value : outputs) joined.emplace_back(move(value));
             scope.order = 1;
         }
@@ -416,6 +606,34 @@ vector<VarHolder*> nccl_all_reduce_buckets(const vector<VarHolder*>& gradients,
     }
     USER_CHECK(futures.size() == gradients.size())
         << "gradient buckets must include every input";
+    for (size_t s = 0; s < sparse_idx.size(); ++s) {
+        VarHolder* pair[2] = {sparse_idx[s], sparse_val[s]};
+        for (int p = 0; p < 2; ++p) {
+            auto value = gather(pair[p]->grad_input(), 0, true);
+            if (!futures.empty()) {
+                Op* producer = value->input();
+                producer->add_inputs(vector<Node*>{futures.back().ptr});
+                producer->_inputs.back().reverse().index = -1;
+            }
+            if (per_bucket) {
+                auto completion = std::make_shared<NcclBucketCompletion>();
+                static_cast<NcclAllGatherOp*>(value->input())->completion = completion;
+                vector<Var*> pending{value.ptr};
+                scope.order = 2;
+                auto outputs = join(move(pending), false);
+                auto* wait_op = static_cast<NcclWaitManyOp*>(outputs.front()->input());
+                wait_op->completion = move(completion);
+                if (prev_wait) {
+                    wait_op->add_inputs(vector<Node*>{prev_wait});
+                    wait_op->_inputs.back().reverse().index = -1;
+                }
+                prev_wait = outputs.front().ptr;
+                joined.emplace_back(move(outputs.front()));
+                scope.order = 1;
+            }
+            futures.emplace_back(move(value));
+        }
+    }
     if (futures.empty()) return {};
     if (per_bucket) {
         // Issue the full sequence even when one rank only reads a subset
@@ -438,6 +656,11 @@ vector<VarHolder*> nccl_all_reduce_buckets(const vector<VarHolder*>& gradients,
     result.reserve(joined.size());
     for (auto& value : joined) result.push_back(new VarHolder(move(value)));
     return result;
+}
+
+vector<VarHolder*> nccl_all_reduce_buckets(const vector<VarHolder*>& gradients,
+        const vector<int>& bucket_sizes, bool inplace) {
+    return nccl_all_reduce_buckets_sparse(gradients, bucket_sizes, {}, {}, inplace);
 }
 
 vector<VarHolder*> nccl_wait_buckets(const vector<VarHolder*>& futures) {
@@ -506,16 +729,92 @@ vector<VarHolder*> nccl_wait_buckets(const vector<VarHolder*>& futures) {
     return result;
 }
 
+static bool is_pending_zero_broadcast(Var* v);
+
+static bool is_ready_non_collective_base(Var* v) {
+    if (!v) return false;
+    if (v->is_finished()) return true;
+    if (is_pending_zero_broadcast(v)) return true;
+    Var* cur = v;
+    for (int depth = 0; depth < 6 && cur; ++depth) {
+        if (cur->is_finished()) return true;
+        Op* prod = cur->input();
+        if (!prod) return false;
+        if (prod->is_storage_view() || dynamic_cast<TapeOp*>(prod)) {
+            if (prod->inputs().size() != 1) return false;
+            cur = prod->input(0);
+            continue;
+        }
+        if (prod->is_op(op_ids::broadcast_to())) {
+            if (prod->inputs().size() == 0) return false;
+            cur = prod->input(0);
+            continue;
+        }
+        if (prod->is_op(op_ids::unary())) {
+            auto* u = static_cast<UnaryOp*>(prod);
+            if (!u->ns.is_dtype() || u->inputs().size() != 1) return false;
+            cur = u->input(0);
+            continue;
+        }
+        if (prod->is_op(op_ids::array())) return true;
+        return false;
+    }
+    return false;
+}
+
 vector<int64> nccl_gradient_ready_order(const vector<VarHolder*>& gradients,
                                         const vector<VarHolder*>& written) {
     ExecutorEntryScope entry;
+    auto unwrap_views = [](Var* v) -> Var* {
+        Var* cur = v;
+        for (int depth = 0; depth < 6 && cur && !cur->is_finished(); ++depth) {
+            Op* prod = cur->input();
+            if (!prod) break;
+            if (dynamic_cast<NcclWaitManyOp*>(prod)) return cur;
+            if ((prod->is_storage_view() || dynamic_cast<TapeOp*>(prod))
+                    && prod->inputs().size() == 1) {
+                cur = prod->input(0);
+                continue;
+            }
+            break;
+        }
+        return cur;
+    };
+    auto wait_id_of = [&](Var* v) -> int64 {
+        Var* cur = unwrap_views(v);
+        if (!cur || cur->is_finished()) return -1;
+        auto* wait = dynamic_cast<NcclWaitManyOp*>(cur->input());
+        if (!wait || !wait->completion) return -1;
+        return wait->id;
+    };
     vector<int64> order;
     order.reserve(gradients.size());
     for (auto* gradient : gradients) {
-        auto* value = gradient->var;
-        auto* wait = dynamic_cast<NcclWaitManyOp*>(value->input());
-        if (!wait || !wait->completion || value->is_finished()) return {};
-        order.push_back(wait->id);
+        auto* value = unwrap_views(gradient->var);
+        int64 wid = wait_id_of(value);
+        if (wid >= 0) {
+            order.push_back(wid);
+            continue;
+        }
+        if (!value || value->is_finished()) return {};
+        auto* si = dynamic_cast<SetitemOp*>(value->input());
+        if (!si || si->op != ns_add || si->vs.n != 1 || !si->vs.slices[0].is_var()
+                || si->inputs().size() < 3)
+            return {};
+        Var* base = si->input(0);
+        Var* val = si->input(1);
+        Var* idx = si->vs.slices[0].var;
+        int64 w_val = wait_id_of(val);
+        int64 w_idx = wait_id_of(idx);
+        if (w_val < 0 || w_idx < 0) return {};
+        int64 max_w = std::max(w_val, w_idx);
+        int64 w_base = wait_id_of(base);
+        if (w_base >= 0) {
+            max_w = std::max(max_w, w_base);
+        } else if (!is_ready_non_collective_base(base)) {
+            return {};
+        }
+        order.push_back(max_w + 1);
     }
     // Rebatching is safe for updates to distinct physical ranges. Decline
     // pending state initialization and externally supplied overlapping views.
@@ -585,15 +884,17 @@ static int count_data_readers(Var* v) {
 
 static Var* unwrap_passthrough(Var* v) {
     static OpId clone_id = get_op_id("clone");
+    static OpId reshape_id = get_op_id("reshape");
     Var* cur = v;
     for (int depth = 0; depth < 4 && cur && !cur->is_finished(); ++depth) {
         Op* prod = cur->input();
         if (!prod) break;
-        if ((dynamic_cast<TapeOp*>(prod) || prod->is_storage_view() || prod->is_op(clone_id))
+        if ((dynamic_cast<TapeOp*>(prod) || prod->is_op(reshape_id) || prod->is_op(clone_id))
                 && prod->inputs().size() == 1) {
             Var* src = prod->input(0);
             if (src && !src->is_finished() && src->shape == cur->shape
-                    && src->dtype() == cur->dtype() && count_data_readers(src) == 1) {
+                    && src->dtype() == cur->dtype() && count_data_readers(src) == 1
+                    && cur->is_contiguous() && src->is_contiguous()) {
                 cur = src;
                 continue;
             }
@@ -689,6 +990,12 @@ VarHolder* nccl_scatter_add_inplace(VarHolder* base, VarHolder* idx, VarHolder* 
     static auto make_setitem = op_constructor<VarPtr, Var*, VarSlices&&, Var*, NanoString>("setitem");
     USER_CHECK(base && base->var && idx && idx->var && val && val->var)
         << "nccl_scatter_add_inplace requires non-null tensors";
+    struct OrderScope {
+        uint8& order = construction_node_order();
+        uint8 previous = order;
+        ~OrderScope() { order = previous; }
+    } scope;
+    scope.order = 2;
     VarSlices vs(1);
     vs.slices[0].set_var(idx->var);
     VarPtr out = make_setitem(base->var, move(vs), val->var, ns_add);
@@ -709,7 +1016,8 @@ void nccl_p2p_sync() {
     // two are the same thread here.
     int device = current_device();
     cuda_default_stream_wait_side(CUDA_COMMUNICATION_STREAM, device, device);
-    checkCudaErrors(cudaStreamSynchronize(cudaStreamPerThread));
+    auto compute = backend_stream({accelerator_backend_id(), device}, BackendStreamKind::Compute);
+    backend_ops(accelerator_backend_id()).stream_synchronize(compute);
 }
 #ifdef JT_NCCL_NO_MPI
 // Normally defined by mpi_wrapper.cc; provide them for the MPI-free build (the
@@ -741,6 +1049,7 @@ static NcclProcessGroupState& nccl_process_group(int group_id) {
 }
 
 ncclComm_t nccl_process_group_comm(int group_id) {
+    if (nccl_world_pending) nccl_ensure_world_ready(current_device());
     auto& group = nccl_process_group(group_id);
     if (group.local_rank < 0 || !group.communicator)
         LOGf << "global rank" << mpi_world_rank << "is not a member of NCCL"
@@ -1024,14 +1333,24 @@ static void nccl_watchdog_join() {
 // See cublas_shutdown: report, never raise, and idempotent. A rank that is
 // already failing is exactly the one whose communicator will refuse to be
 // destroyed, and it must still be able to print why it failed.
+static void destroy_nccl_communicator(ncclComm_t communicator) {
+    const auto status = ncclCommDestroy(communicator);
+    if (status != ncclSuccess)
+        std::fprintf(stderr, "NCCL communicator destroy failed: %s\n", ncclGetErrorString(status));
+}
+
 void nccl_shutdown() {
+    nccl_world_pending = false;
+    nccl_pending_unique_id.clear();
     // The watchdog polls the WORLD communicator; it has to be gone before any
     // process-group communicator is destroyed.
     nccl_watchdog_join();
+    nccl_host_sync_cleanup();
+    nccl_local_host_shm_cached = -1;
     for (int i=(int)nccl_process_groups.size()-1; i>=1; --i) {
         auto& group = nccl_process_groups[i];
         if (group.owns_communicator && group.communicator) {
-            peekCudaErrorsAlways(ncclCommDestroy(group.communicator));
+            destroy_nccl_communicator(group.communicator);
             group.communicator = nullptr;
         }
     }
@@ -1042,9 +1361,24 @@ void nccl_shutdown() {
     nccl_comm_created = false;
     auto& world = nccl_process_group(0);
     if (world.communicator)
-        peekCudaErrorsAlways(ncclCommDestroy(world.communicator));
+        destroy_nccl_communicator(world.communicator);
     world.communicator = nullptr;
     nccl_process_groups.clear();
+}
+
+bool nccl_cancel_pending_init() {
+    if (!nccl_world_pending) return false;
+    nccl_shutdown();
+    inside_mpi = false;
+    use_device_mpi = false;
+    mpi_world_rank = mpi_local_rank = 0;
+    mpi_world_size = mpi_local_size = 1;
+    return true;
+}
+
+int nccl_comm_device() {
+    if (!nccl_comm_created || nccl_world_pending) return -1;
+    return nccl_device_id;
 }
 
 static void register_nccl_world_group(ncclComm_t communicator,
@@ -1056,10 +1390,11 @@ static void register_nccl_world_group(ncclComm_t communicator,
     for (int rank=0; rank<world_size; ++rank) group.ranks.push_back(rank);
     nccl_process_groups.clear();
     nccl_process_groups.push_back(group);
-    nccl_comm_created = true;
+    nccl_comm_created = communicator != nullptr;
 }
 
 static int create_nccl_process_group(vector<int> ranks, const vector<int>* supplied_id) {
+    if (nccl_world_pending) nccl_ensure_world_ready(current_device());
     if (!nccl_comm_created || nccl_process_groups.empty())
         LOGf << "NCCL WORLD communicator must be initialized before creating"
                 " a process group";
@@ -1091,7 +1426,7 @@ static int create_nccl_process_group(vector<int> ranks, const vector<int>* suppl
     string group_path = string(rootinfo) + ".pg" + S(group_id);
     rendezvous_require_unlocked((int)ranks.size(), "NCCL ProcessGroup(env)");
     if (mpi_world_rank == root) {
-        checkCudaErrors(ncclGetUniqueId(&group_unique_id));
+        checkNcclErrors(ncclGetUniqueId(&group_unique_id));
         if (ranks.size() > 1)
             rendezvous_write(group_path, &group_unique_id,
                              sizeof(group_unique_id));
@@ -1105,7 +1440,7 @@ static int create_nccl_process_group(vector<int> ranks, const vector<int>* suppl
     // only members then enter ncclCommInitRank.
     rendezvous_require_unlocked(mpi_world_size, "NCCL ProcessGroup(MPI)");
     if (mpi_world_rank == root)
-        checkCudaErrors(ncclGetUniqueId(&group_unique_id));
+        checkNcclErrors(ncclGetUniqueId(&group_unique_id));
     nccl_mpi_bcast((void*)&group_unique_id, sizeof(group_unique_id), root);
 #endif
     }
@@ -1124,7 +1459,7 @@ static int create_nccl_process_group(vector<int> ranks, const vector<int>* suppl
         // error, invalid resource handle, depending on what the broken launch
         // hit). Match the world path.
         set_current_device(nccl_device_id);
-        checkCudaErrors(cudaSetDevice(nccl_device_id));
+        checkNcclErrors(JT_NCCL_RUNTIME(SetDevice)(nccl_device_id));
         group.communicator = init_nccl_comm(
             (int)ranks.size(), local_rank, group_unique_id);
         group.owns_communicator = true;
@@ -1145,7 +1480,7 @@ int nccl_create_process_group_with_unique_id(vector<int> ranks, vector<int> uniq
 // the static constructor it used to be. nccl_comm_created (set by
 // init_nccl_comm, cleared by nccl_shutdown) is the "already done" flag, so
 // there is one piece of state rather than two that can disagree.
-void nccl_init() {
+static void nccl_init_on_device(int device, bool defer_device) {
     if (nccl_comm_created) return;
     int device_count = get_device_count();
     if (!device_count) return;
@@ -1169,47 +1504,56 @@ void nccl_init() {
             LOGf << "NCCL(env): invalid LOCAL_WORLD_SIZE" << mpi_local_size;
         mpi_local_rank = local_rank;
         inside_mpi = true;
-        nccl_device_id = device_count ? (local_rank % device_count) : 0;
+        // Validate rank and world size before accepting defer_device or mutating device state.
+        if (world_size < 1 || world_rank < 0 || world_rank >= world_size)
+            LOGf << "NCCL(env): JT_NCCL_RANK=" >> world_rank
+                 << "is not a rank of a JT_NCCL_WORLD_SIZE=" >> world_size << "job.";
+        if (defer_device) {
+            // Rank and size remain available before the first CUDA collective without
+            // clobbering any preselected CUDA device on multi-GPU ranks.
+            int cur_dev = current_device();
+            nccl_device_id = device >= 0 ? device : (cur_dev >= 0 ? cur_dev : (local_rank % device_count));
+            use_device_mpi = true;
+            register_nccl_world_group(nullptr, world_size, world_rank);
+            nccl_world_pending = true;
+            return;
+        }
+        USER_CHECK(!graph_capture_active())
+            << "Cannot initialize pending NCCL communicator inside CUDA graph capture.";
+        rendezvous_require_unlocked(world_size, "NCCL(env)");
+        nccl_device_id = device >= 0 ? device : (local_rank % device_count);
         // Through the placement runtime rather than straight to the driver, so
         // the memory pools and the library handles agree with it about which
         // device this rank is on.
         set_current_device(nccl_device_id);
-        checkCudaErrors(cudaSetDevice(nccl_device_id));
-        // Rendezvous through the shared helper (runtime/file_rendezvous.h), which
-        // fails loudly on timeout. What this replaces did not: non-zero ranks
-        // polled for a hardcoded 121 s and then fell through WITHOUT CHECKING
-        // WHETHER THEY HAD READ ANYTHING, handing the still-zero id to
-        // ncclCommInitRank. And when JT_NCCL_ROOTINFO_FILE was unset there was
-        // no wait at all: the uninitialized id went straight in. Whether that
-        // ends in a permanent hang or in NCCL's "internal error - please report
-        // this issue to the NCCL developers" depends on the NCCL build; neither
-        // names the rank that never showed up, which is the one thing the
-        // operator needs. 8.09.
-        if (world_size < 1 || world_rank < 0 || world_rank >= world_size)
-            LOGf << "NCCL(env): JT_NCCL_RANK=" >> world_rank
-                 << "is not a rank of a JT_NCCL_WORLD_SIZE=" >> world_size << "job.";
-        rendezvous_require_unlocked(world_size, "NCCL(env)");
+        checkNcclErrors(JT_NCCL_RUNTIME(SetDevice)(nccl_device_id));
         bool supplied_unique_id = !nccl_pending_unique_id.empty();
         if (supplied_unique_id) {
             unpack_nccl_unique_id(nccl_pending_unique_id, id);
-            nccl_pending_unique_id.clear();
         }
         if (!supplied_unique_id && world_size > 1 && (!rf || !rf[0]))
             LOGf << "NCCL(env): JT_NCCL_WORLD_SIZE=" >> world_size
                  << "but JT_NCCL_ROOTINFO_FILE is not set. Every rank needs the"
                     " same path, on a filesystem all of them share, to exchange"
                     " the NCCL unique id.";
+        if (world_rank == 0)
+            nccl_host_sync_prepare_rank0(rf, world_size);
         if (!supplied_unique_id && world_rank == 0) {
-            checkCudaErrors(ncclGetUniqueId(&id));
+            checkNcclErrors(ncclGetUniqueId(&id));
             if (rf && rf[0])
                 rendezvous_write(rf, &id, sizeof(id));
         } else if (!supplied_unique_id) {
             rendezvous_read(rf, &id, sizeof(id), world_rank, "the NCCL unique id");
         }
+        if (world_rank != 0)
+            nccl_host_sync_attach_peer(rf, world_size);
+        nccl_local_host_shm_cached = -1;
         use_device_mpi = true;
         register_nccl_world_group(
             init_nccl_comm(world_size, world_rank, id),
             world_size, world_rank);
+        nccl_pending_unique_id.clear();
+        nccl_world_pending = false;
         nccl_watchdog_start(world_size, world_rank, rf);
         LOGi << "NCCL(env) init success dev" << nccl_device_id
              << "rank" << world_rank << "/" << world_size;
@@ -1226,16 +1570,20 @@ void nccl_init() {
     }
     LOGv << "NCCL init in device" << nccl_device_id << "local_rank" << mpi_local_rank;
     set_current_device(nccl_device_id);
-    checkCudaErrors(cudaSetDevice(nccl_device_id));
+    checkNcclErrors(JT_NCCL_RUNTIME(SetDevice)(nccl_device_id));
     if (mpi_local_size > device_count) {
         // NCCL not support multiple process on one GPU,
         // failback use MPI
         return;
     }
+    nccl_local_host_shm_cached = -1;
+    if (nccl_is_local_host_shm() && !std::getenv("NCCL_SHM_USE_CUDA_MEMCPY")) {
+        setenv("NCCL_SHM_USE_CUDA_MEMCPY", "1", 0);
+    }
     use_device_mpi = true;
     rendezvous_require_unlocked(mpi_world_size, "NCCL(MPI)");
     if (mpi_world_rank == 0)
-        checkCudaErrors(ncclGetUniqueId(&id));
+        checkNcclErrors(ncclGetUniqueId(&id));
     nccl_mpi_bcast((void *)&id, sizeof(id), 0);
     register_nccl_world_group(
         init_nccl_comm(mpi_world_size, mpi_world_rank, id),
@@ -1244,19 +1592,264 @@ void nccl_init() {
 #endif
 }
 
+void nccl_init() {
+    nccl_init_on_device(-1, false);
+}
+
+static void nccl_ensure_world_ready(int device) {
+    if (nccl_world_pending) nccl_init_on_device(device, false);
+}
+
 vector<int> nccl_get_unique_id() {
     ncclUniqueId generated;
-    checkCudaErrors(ncclGetUniqueId(&generated));
+    checkNcclErrors(ncclGetUniqueId(&generated));
     vector<int> result(sizeof(generated));
     for (int i=0; i<(int)result.size(); ++i)
         result[i] = ((unsigned char*)&generated)[i];
     return result;
 }
 
-void nccl_init_with_unique_id(vector<int> unique_id) {
+void nccl_init_with_unique_id(vector<int> unique_id, bool defer_device) {
     nccl_pending_unique_id = move(unique_id);
-    nccl_init();
-    nccl_pending_unique_id.clear();
+    nccl_init_on_device(-1, defer_device);
+    if (!nccl_world_pending) nccl_pending_unique_id.clear();
+}
+
+namespace {
+bool nccl_direct_dtype_supported(NanoString dtype, ncclDataType_t& out) {
+    if (dtype == ns_float32) { out = ncclFloat; return true; }
+    if (dtype == ns_float16) { out = ncclHalf; return true; }
+    if (dtype == ns_bfloat16) { out = ncclBfloat16; return true; }
+    if (dtype == ns_float64) { out = ncclFloat64; return true; }
+    if (dtype == ns_int32) { out = ncclInt; return true; }
+    if (dtype == ns_int64) { out = ncclInt64; return true; }
+    if (dtype == ns_uint8) { out = ncclUint8; return true; }
+    return false;
+}
+
+bool nccl_direct_reduce_op(const string& op, NanoString /*dtype*/, ncclRedOp_t& out) {
+    if (op == "sum") { out = ncclSum; return true; }
+    if (op == "prod" || op == "product") { out = ncclProd; return true; }
+    if (op == "max") { out = ncclMax; return true; }
+    if (op == "min") { out = ncclMin; return true; }
+    return false;
+}
+
+bool nccl_direct_mutable_ok(VarHolder* h, bool no_grad, int& dev_out) {
+    if (graph_capture_active() || nccl_bucket_open
+            || async_exec_inflight.load(std::memory_order_acquire) != 0)
+        return false;
+    if (!h || !h->var) return false;
+    Var* dst = h->var;
+    if (dst->num <= 0 || !dst->mem_ptr || !dst->is_finished()
+            || !dst->allocator || !dst->allocator->is_cuda()
+            || !dst->is_contiguous()
+            || dst->flag(VarFlags::_kept) || dst->flag(VarFlags::_execution_failed))
+        return false;
+    if (dst->placement.explicit_backend && dst->placement.device.backend != accelerator_backend_id())
+        return false;
+    if (!no_grad) {
+        if (!dst->is_stop_grad()) return false;
+        if (h->view && h->view->base && h->view->base->var && !h->view->base->var->is_stop_grad())
+            return false;
+    }
+    if (h->view && !h->storage_view_is_physical()) return false;
+    VarHolder* view_base = (h->view && h->view->base) ? h->view->base : h;
+    for (auto* record = view_base->views; record; record = record->next) {
+        if (!record->owner->storage_view_is_physical()) return false;
+    }
+    const int dev_id = dst->device_id < 0 ? allocation_device(dst->allocator).index : dst->device_id;
+    if (dev_id < 0 || dev_id != current_device()) return false;
+    if (!nccl_world_pending && nccl_comm_created && dev_id != nccl_device_id) return false;
+
+    const uintptr_t dst_lo = reinterpret_cast<uintptr_t>(dst->mem_ptr);
+    const uintptr_t dst_hi = dst_lo + static_cast<size_t>(dst->size);
+    {
+        std::lock_guard<std::mutex> guard(share_ring_mutex());
+        auto check_member = [&](Var* m) -> bool {
+            if (!m) return true;
+            bool overlaps = (m == dst);
+            if (!overlaps && m->mem_ptr && m->allocator == dst->allocator
+                    && m->allocation == dst->allocation) {
+                uintptr_t m_lo = reinterpret_cast<uintptr_t>(m->mem_ptr);
+                size_t m_span = static_cast<size_t>(m->storage_span_bytes());
+                uintptr_t m_hi = m_lo + m_span;
+                overlaps = (m_span == 0) || !(m_hi <= dst_lo || dst_hi <= m_lo);
+            }
+            if (!overlaps) return true;
+            if (m->capture_owners) return false;
+            if (m->input() && !m->input()->saved_storage_versions.empty()) return false;
+            if (!m->_outputs.empty()) return false;
+            return true;
+        };
+        if (!check_member(dst)) return false;
+        if (dst->share_next) {
+            for (Var* m = dst->share_next; m != dst; m = m->share_next)
+                if (!check_member(m)) return false;
+        }
+    }
+    dev_out = dev_id;
+    return true;
+}
+
+void nccl_direct_note_written(VarHolder* h) {
+    Var* dst = h->var;
+    const uintptr_t dst_lo = reinterpret_cast<uintptr_t>(dst->mem_ptr);
+    const uintptr_t dst_hi = dst_lo + static_cast<size_t>(dst->size);
+    {
+        std::lock_guard<std::mutex> guard(share_ring_mutex());
+        auto bump_member = [&](Var* m) {
+            if (!m) return;
+            bool overlaps = (m == dst);
+            if (!overlaps && m->mem_ptr && m->allocator == dst->allocator
+                    && m->allocation == dst->allocation) {
+                uintptr_t m_lo = reinterpret_cast<uintptr_t>(m->mem_ptr);
+                size_t m_span = static_cast<size_t>(m->storage_span_bytes());
+                uintptr_t m_hi = m_lo + m_span;
+                overlaps = (m_span == 0) || !(m_hi <= dst_lo || dst_hi <= m_lo);
+            }
+            if (overlaps && m->peek_storage_version()) m->note_storage_mutation();
+        };
+        bump_member(dst);
+        if (dst->share_next) {
+            for (Var* m = dst->share_next; m != dst; m = m->share_next)
+                bump_member(m);
+        }
+    }
+    auto ver = h->ensure_autograd_alias()->version;
+    ++*ver;
+    if (h->view && h->view->base) {
+        auto bver = h->view->base->ensure_autograd_alias()->version;
+        if (bver != ver) ++*bver;
+    }
+}
+} // namespace
+
+bool nccl_direct_all_reduce(VarHolder* dst_h, int group_id, string op, bool no_grad) {
+    if (graph_capture_active() || nccl_bucket_open
+            || async_exec_inflight.load(std::memory_order_acquire) != 0)
+        return false;
+    if (!dst_h || !dst_h->var) return false;
+    ncclDataType_t dt;
+    ncclRedOp_t red_op;
+    if (!nccl_direct_dtype_supported(dst_h->var->dtype(), dt)) return false;
+    if (!nccl_direct_reduce_op(op, dst_h->var->dtype(), red_op)) return false;
+    if (!dst_h->var->is_finished()) dst_h->sync(false, false);
+    int dev_id = -1;
+    if (!nccl_direct_mutable_ok(dst_h, no_grad, dev_id)) return false;
+    auto comm = nccl_process_group_comm(group_id);
+    if (!comm) return false;
+    ExecutorEntryScope entry;
+    nccl_direct_note_written(dst_h);
+    backend_compute_stream_acquire();
+    auto stream = nccl_stream_begin();
+    {
+        StepTraceDirectOpScope trace("nccl_direct_all_reduce", dev_id, dst_h->var->size);
+        checkNcclErrors(ncclAllReduce(
+            dst_h->var->mem_ptr, dst_h->var->mem_ptr,
+            dst_h->var->num, dt, red_op, comm, stream));
+    }
+    nccl_stream_end(dst_h->var, nullptr);
+    backend_compute_stream_release(1ull << dev_id);
+    return true;
+}
+
+bool nccl_direct_all_gather(VarHolder* out_h, VarHolder* in_h, int group_id, bool no_grad) {
+    if (graph_capture_active() || nccl_bucket_open
+            || async_exec_inflight.load(std::memory_order_acquire) != 0)
+        return false;
+    if (!out_h || !out_h->var || !in_h || !in_h->var) return false;
+    if (out_h->var->dtype() != in_h->var->dtype()) return false;
+    ncclDataType_t dt;
+    if (!nccl_direct_dtype_supported(in_h->var->dtype(), dt)) return false;
+    const int world_size = nccl_process_group_size(group_id);
+    const int rank = nccl_process_group_rank(group_id);
+    if (world_size <= 1 || rank < 0) return false;
+    if (in_h->var->num <= 0 || out_h->var->num != in_h->var->num * world_size) return false;
+    if (!in_h->var->is_finished()) in_h->sync(false, false);
+    if (!out_h->var->is_finished()) out_h->sync(false, false);
+    int dev_id = -1;
+    if (!nccl_direct_mutable_ok(out_h, no_grad, dev_id)) return false;
+    Var* in = in_h->var;
+    Var* out = out_h->var;
+    if (!in->mem_ptr || !in->is_finished() || !in->allocator || !in->allocator->is_cuda()
+            || !in->is_contiguous() || in->flag(VarFlags::_execution_failed))
+        return false;
+    const int in_dev = in->device_id < 0 ? allocation_device(in->allocator).index : in->device_id;
+    if (in_dev != dev_id) return false;
+    if (in->allocator == out->allocator && in->allocation == out->allocation) {
+        auto in_lo = reinterpret_cast<uintptr_t>(in->mem_ptr);
+        auto in_hi = in_lo + static_cast<size_t>(in->size);
+        auto out_lo = reinterpret_cast<uintptr_t>(out->mem_ptr);
+        auto out_hi = out_lo + static_cast<size_t>(out->size);
+        bool overlaps = !(in_hi <= out_lo || out_hi <= in_lo);
+        bool inplace_slot = (in_lo == out_lo + static_cast<size_t>(rank) * static_cast<size_t>(in->size));
+        if (overlaps && !inplace_slot) return false;
+    }
+    auto comm = nccl_process_group_comm(group_id);
+    if (!comm) return false;
+    ExecutorEntryScope entry;
+    nccl_direct_note_written(out_h);
+    backend_compute_stream_acquire();
+    auto stream = nccl_stream_begin();
+    {
+        StepTraceDirectOpScope trace("nccl_direct_all_gather", dev_id, out->size);
+        checkNcclErrors(ncclAllGather(
+            in->mem_ptr, out->mem_ptr, in->num, dt, comm, stream));
+    }
+    nccl_stream_end(in, out);
+    backend_compute_stream_release(1ull << dev_id);
+    return true;
+}
+
+bool nccl_direct_reduce_scatter(VarHolder* out_h, VarHolder* in_h, int group_id, string op, bool no_grad) {
+    if (graph_capture_active() || nccl_bucket_open
+            || async_exec_inflight.load(std::memory_order_acquire) != 0)
+        return false;
+    if (!out_h || !out_h->var || !in_h || !in_h->var) return false;
+    if (out_h->var->dtype() != in_h->var->dtype()) return false;
+    ncclDataType_t dt;
+    ncclRedOp_t red_op;
+    if (!nccl_direct_dtype_supported(in_h->var->dtype(), dt)) return false;
+    if (!nccl_direct_reduce_op(op, in_h->var->dtype(), red_op)) return false;
+    const int world_size = nccl_process_group_size(group_id);
+    const int rank = nccl_process_group_rank(group_id);
+    if (world_size <= 1 || rank < 0) return false;
+    if (out_h->var->num <= 0 || in_h->var->num != out_h->var->num * world_size) return false;
+    if (!in_h->var->is_finished()) in_h->sync(false, false);
+    if (!out_h->var->is_finished()) out_h->sync(false, false);
+    int dev_id = -1;
+    if (!nccl_direct_mutable_ok(out_h, no_grad, dev_id)) return false;
+    Var* in = in_h->var;
+    Var* out = out_h->var;
+    if (!in->mem_ptr || !in->is_finished() || !in->allocator || !in->allocator->is_cuda()
+            || !in->is_contiguous() || in->flag(VarFlags::_execution_failed))
+        return false;
+    const int in_dev = in->device_id < 0 ? allocation_device(in->allocator).index : in->device_id;
+    if (in_dev != dev_id) return false;
+    if (in->allocator == out->allocator && in->allocation == out->allocation) {
+        auto in_lo = reinterpret_cast<uintptr_t>(in->mem_ptr);
+        auto in_hi = in_lo + static_cast<size_t>(in->size);
+        auto out_lo = reinterpret_cast<uintptr_t>(out->mem_ptr);
+        auto out_hi = out_lo + static_cast<size_t>(out->size);
+        bool overlaps = !(in_hi <= out_lo || out_hi <= in_lo);
+        bool inplace_slot = (out_lo == in_lo + static_cast<size_t>(rank) * static_cast<size_t>(out->size));
+        if (overlaps && !inplace_slot) return false;
+    }
+    auto comm = nccl_process_group_comm(group_id);
+    if (!comm) return false;
+    ExecutorEntryScope entry;
+    nccl_direct_note_written(out_h);
+    backend_compute_stream_acquire();
+    auto stream = nccl_stream_begin();
+    {
+        StepTraceDirectOpScope trace("nccl_direct_reduce_scatter", dev_id, out->size);
+        checkNcclErrors(ncclReduceScatter(
+            in->mem_ptr, out->mem_ptr, out->num, dt, red_op, comm, stream));
+    }
+    nccl_stream_end(in, out);
+    backend_compute_stream_release(1ull << dev_id);
+    return true;
 }
 
 // The communicator is built by nccl_init() now, but something still has to

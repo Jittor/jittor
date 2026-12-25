@@ -139,6 +139,15 @@ def test_initial_identity_is_stable_but_replacements_and_reregistration_are_dist
 
 
 def test_fused_cache_identity_includes_its_definition_and_child_definitions():
+    from _helpers.child_process import run_python_child
+
+    # Restoring the original callbacks registers another generation. Do not
+    # disable structured kernel caching for later tests in this worker.
+    result = run_python_child([__file__], merge_stderr=True)
+    assert result.returncode == 0, result.stdout
+
+
+def _check_fused_cache_identity():
     import jittor as jt
 
     probe = _probe(jt)
@@ -148,12 +157,17 @@ def test_fused_cache_identity_includes_its_definition_and_child_definitions():
                        use_parallel_op_compiler=0):
         jt.sync_all(True)
         source = jt.array(data).sync()
-        np.testing.assert_array_equal(((source + 2) * 3).numpy(), expected)
+        # Warm both the structural table and the execution plan's inline slot.
+        for _ in range(5):
+            np.testing.assert_array_equal(((source + 2) * 3).numpy(), expected)
         probe.compile_identity_replace("fused")
         try:
             np.testing.assert_array_equal(((source + 2) * 3).numpy(), expected)
             first_compiles = probe.compile_identity_fused_compiles()
             assert first_compiles > 0
+            # Repeating the same generation still reuses its compiled kernel.
+            np.testing.assert_array_equal(((source + 2) * 3).numpy(), expected)
+            assert probe.compile_identity_fused_compiles() == first_compiles
             probe.compile_identity_replace("binary")
             np.testing.assert_array_equal(((source + 2) * 3).numpy(), expected)
             assert probe.compile_identity_fused_compiles() > first_compiles
@@ -162,3 +176,7 @@ def test_fused_cache_identity_includes_its_definition_and_child_definitions():
                 jt.sync_all(True)
             finally:
                 probe.compile_identity_restore()
+
+
+if __name__ == "__main__":
+    _check_fused_cache_identity()

@@ -122,22 +122,61 @@ def cross(input, other, dim=-1):
         [-0.40861478  0.01496297  0.38638002]
         [ 0.18393655 -0.04907863 -0.17928357]]
     '''
-    global _JT_GEOM, _CUDA_EAGER_CROSS, _GEOM_BOUND
+    global _JT_GEOM, _GEOM_BOUND
     if not _GEOM_BOUND:
         import jittor as jt
         _JT_GEOM = jt
-        _CUDA_EAGER_CROSS = getattr(jt.core, "_cuda_eager_cross", None)
         _GEOM_BOUND = True
     jt = _JT_GEOM
-    if input.shape != other.shape:
-        raise ValueError("geometry: input shape and other shape must be same")
-    if dim < 0: dim += len(input.shape)
-    if input.shape[dim] != 3:
-        raise ValueError("geometry: input dimension must have size 3")
-    if _CUDA_EAGER_CROSS is not None:
-        eager = _CUDA_EAGER_CROSS(input, other, int(dim))
-        if eager is not None:
-            return eager
+    if len(input.shape) != len(other.shape):
+        raise RuntimeError("geometry: input and other must have the same number of dimensions")
+    ndim = len(input.shape)
+    orig_dim = dim
+    if dim < 0:
+        dim += ndim
+    if dim < 0 or dim >= ndim:
+        raise IndexError(
+            f"Dimension out of range (expected to be in range of [{-ndim}, {ndim - 1}], but got {orig_dim})"
+        )
+    if int(input.shape[dim]) != 3 or int(other.shape[dim]) != 3:
+        raise ValueError(
+            f"geometry: input dimension {orig_dim} must have size 3, "
+            f"got {int(input.shape[dim])} and {int(other.shape[dim])}"
+        )
+    orig_input, orig_other = input, other
+    bshape = tuple(int(s) for s in input.shape)
+    if tuple(input.shape) != tuple(other.shape):
+        bshape_list = []
+        for k in range(ndim):
+            da = int(input.shape[k])
+            db = int(other.shape[k])
+            if da == db:
+                bshape_list.append(da)
+            elif da == 1:
+                bshape_list.append(db)
+            elif db == 1:
+                bshape_list.append(da)
+            else:
+                raise ValueError(
+                    f"geometry: input shape {list(input.shape)} and other shape {list(other.shape)} are not broadcastable"
+                )
+        bshape = tuple(bshape_list)
+    if 0 in bshape:
+        from jittor._core.var import device_scope_like
+        out_dtype = (orig_input.reshape((-1,))[:0] + orig_other.reshape((-1,))[:0]).dtype
+        with device_scope_like(orig_input, prefer_reference=True):
+            zero_a = orig_input.reshape((-1,))[:0].sum().cast(out_dtype)
+            zero_b = orig_other.reshape((-1,))[:0].sum().cast(out_dtype)
+            return (zero_a + zero_b).broadcast(bshape)
+    if tuple(input.shape) != bshape:
+        input = jt.broadcast(input, bshape)
+    if tuple(other.shape) != bshape:
+        other = jt.broadcast(other, bshape)
+    if input.dtype == other.dtype:
+        from jittor._runtime.dispatch import backend_op
+        res = backend_op("linalg_pair")(input, other, int(dim), 3)
+        if res is not None:
+            return res
     a1 = input[(slice(None,),)*dim+(1,)]*other[(slice(None,),)*dim+(2,)]-input[(slice(None,),)*dim+(2,)]*other[(slice(None,),)*dim+(1,)]
     a2 = input[(slice(None,),)*dim+(2,)]*other[(slice(None,),)*dim+(0,)]-input[(slice(None,),)*dim+(0,)]*other[(slice(None,),)*dim+(2,)]
     a3 = input[(slice(None,),)*dim+(0,)]*other[(slice(None,),)*dim+(1,)]-input[(slice(None,),)*dim+(1,)]*other[(slice(None,),)*dim+(0,)]

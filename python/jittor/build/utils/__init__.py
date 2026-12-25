@@ -260,11 +260,16 @@ class Logwrapper:
             text += str(m)
         f = inspect.currentframe()
         caller = f.f_back.f_back if f is not None and f.f_back is not None else None
-        if caller is not None:
-            info = inspect.getframeinfo(caller)
-            fileline = f"{os.path.basename(info.filename)}:{info.lineno}"
-        else:
-            fileline = "?"
+        # A frame referencing itself also keeps the caller's tensor locals alive.
+        del f
+        try:
+            if caller is not None:
+                info = inspect.getframeinfo(caller)
+                fileline = f"{os.path.basename(info.filename)}:{info.lineno}"
+            else:
+                fileline = "?"
+        finally:
+            del caller
         if cc and hasattr(cc, "log"):
             cc.log(fileline, level, verbose, text)
         else:
@@ -897,9 +902,9 @@ CACHE_GROUPS = (
 
 #: Names owned by a group other than ``core``. ``core`` is "every build tree",
 #: which is ``jt*`` minus these -- spelling that out is what keeps ``jtcuda``
-#: from being deleted as though it were a build tree.
+#: and ``jtnvcc`` from being deleted as though they were build trees.
 _CACHE_GROUP_NAMES = {
-    "cuda": ("jtcuda", "cutt", "cub", "nccl", "cutlass"),
+    "cuda": ("jtcuda", "jtnvcc", "cutt", "cub", "nccl", "cutlass"),
     "deps": ("mkl", "msvc", "torch-shim", "auto_diff"),
     "dataset": ("dataset",),
     "probe": ("probe.json",),

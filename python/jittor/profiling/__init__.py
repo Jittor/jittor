@@ -139,6 +139,7 @@ class Profile:
                 self._device_note = _cupti.why_unavailable()
         self._sources = [(obj, dict(getattr(obj, "stats", {}) or {})) for obj in list(_replay_sources)]
         self._graph_launches = _core.graph_launch_count()
+        self._fallbacks = int(_core.backend_fallback_count()) if hasattr(_core, "backend_fallback_count") else 0
         self._nvml = None
         self._sampler = None
         cupti_started = False
@@ -293,6 +294,10 @@ class Profile:
                 sources.append(("%s@%x" % (type(obj).__name__, id(obj)), delta, _refusal(obj)))
         replay = {"graph_launches": _core.graph_launch_count() - self._graph_launches,
                   "sources": sources}
+        fallbacks = (
+            int(_core.backend_fallback_count()) - self._fallbacks
+            if hasattr(_core, "backend_fallback_count") else 0
+        )
         return ProfileResult(
             t0=t0, t1=t1, strings=strings, ops=ops, batches=batches, waits=waits,
             kernels=kernel_records, copies=copy_records, correlation=correlation,
@@ -300,7 +305,10 @@ class Profile:
             replay=replay, steps=list(self._steps), truncated=truncated,
             on_host=self._device_index < 0,
             stacks=_stack_table() if self.want_stacks else None,
-            dropped_device_records=dropped)
+            dropped_device_records=dropped,
+            fallbacks=max(fallbacks, 0),
+            cupti_version=self._cupti.version if self._cupti is not None else None,
+            cupti_library=self._cupti.path if self._cupti is not None else None)
 
     def _require(self):
         if self.result is None:

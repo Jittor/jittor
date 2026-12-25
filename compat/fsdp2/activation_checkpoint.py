@@ -28,17 +28,21 @@ def _get_wrapper_type():
     from jittor._core.module import Module
 
     class CheckpointWrapper(Module):
-        def __init__(self, module, checkpoint_impl, checkpoint_fn, options):
+        def __init__(self, module, checkpoint_impl=None, checkpoint_fn=None, options=None, **kwargs):
             super().__init__()
+            from .public_helpers import CheckpointImpl
+            if checkpoint_impl is None:
+                checkpoint_impl = CheckpointImpl.NO_REENTRANT
+            opts = dict(options) if options else {}
+            opts.update(kwargs)
             self._checkpoint_wrapped_module = module
             self.checkpoint_impl = checkpoint_impl
             if checkpoint_fn is None:
                 from torch.utils.checkpoint import checkpoint
-                from .public_helpers import CheckpointImpl
                 checkpoint_fn = partial(
                     checkpoint,
                     use_reentrant=checkpoint_impl == CheckpointImpl.REENTRANT)
-            self.checkpoint_fn = partial(checkpoint_fn, **options)
+            self.checkpoint_fn = partial(checkpoint_fn, **opts)
             self._register_state_dict_hook(_export_state)
             self.register_load_state_dict_pre_hook(_import_state)
 

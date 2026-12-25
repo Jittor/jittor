@@ -13,6 +13,43 @@ def device(request):
     return request.param
 
 
+def test_nested_custom_save_exports_packed_state(device):
+    class Packed(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.ones(2, device=device))
+            self.register_buffer("scale", torch.ones(1, device=device), persistent=False)
+            self.calls = []
+
+        def _save_to_state_dict(self, destination, prefix, keep_vars):
+            self.calls.append((prefix, keep_vars))
+            super()._save_to_state_dict(destination, prefix, keep_vars)
+            destination[prefix + "weight.aux"] = self.scale
+
+    child = Packed()
+    model = torch.nn.Sequential(child)
+    for keep in (False, True):
+        dest = OrderedDict([("old", None)])
+        result = model.state_dict(destination=dest, prefix="model.", keep_vars=keep)
+        assert result is dest
+        assert list(result) == ["old", "model.0.weight", "model.0.weight.aux"]
+        assert result["model.0.weight.aux"] is child.scale
+        assert (result["model.0.weight"] is child.weight) == keep
+    assert child.calls == [("model.0.", False), ("model.0.", True)]
+
+
+def test_custom_save_can_replace_local_keys_without_skipping_children(device):
+    class Packed(torch.nn.Module):
+        def _save_to_state_dict(self, destination, prefix, keep_vars):
+            destination[prefix + "packed"] = self.weight.detach()
+
+    parent = Packed()
+    parent.weight = torch.nn.Parameter(torch.ones(1, device=device))
+    parent.child = torch.nn.Linear(2, 1, device=device)
+    result = parent.state_dict()
+    assert list(result) == ["packed", "child.weight", "child.bias"]
+
+
 class Versioned(torch.nn.Module):
     _version = 2
 

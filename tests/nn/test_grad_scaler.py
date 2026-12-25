@@ -154,6 +154,31 @@ class TestGradScalerBoundaryArithmetic(unittest.TestCase):
 class TestGradScalerStep(unittest.TestCase):
     """What ``step`` does to the optimizer, on whichever device is selected."""
 
+    def test_captured_scale_tracks_external_state_changes(self):
+        from jittor._runtime import forbid_backend_fallbacks
+
+        for name, use_cuda in _DEVICES:
+            for restore in (False, True):
+                with self.subTest(device=name, restore=restore), \
+                        jt.flag_scope(use_cuda=use_cuda), forbid_backend_fallbacks():
+                    scaler = jt.amp.GradScaler(init_scale=8.)
+                    run = jt.capture_step(lambda x: scaler.scale(x))
+                    x = jt.ones(1)
+                    for _ in range(4):
+                        self.assertEqual(run(x).item(), 8.)
+                    replays = run.stats["replayed"]
+                    self.assertGreater(replays, 0)
+
+                    if restore:
+                        scaler.load_state_dict({**scaler.state_dict(), "scale": 32.})
+                    else:
+                        scaler.update(32.)
+                    for _ in range(4):
+                        result = run(x).sync()
+                        self.assertEqual(result.location(), "device" if use_cuda else "cpu")
+                        self.assertEqual(result.item(), 32.)
+                    self.assertGreater(run.stats["replayed"], replays)
+
     def test_step_unscales_the_gradients_it_hands_the_optimizer(self):
         for name, use_cuda in _DEVICES:
             with self.subTest(device=name), jt.flag_scope(use_cuda=use_cuda):
@@ -276,6 +301,56 @@ class TestGradScalerStep(unittest.TestCase):
                             for p, was in zip(model.parameters(), before))
                 self.assertTrue(moved,
                                 "a clean step left every parameter alone")
+
+    def test_unscale_fp16_and_bf16_large_scale_preserves_precision(self):
+        for name, use_cuda in _DEVICES:
+            for device_state in (False, True):
+                for dtype in ("float16", "bfloat16"):
+                    with self.subTest(device=name, device_state=device_state, dtype=dtype), \
+                            jt.flag_scope(use_cuda=use_cuda):
+                        grad = jt.array(np.array([16384.0], np.float32)).cast(dtype)
+                        grad.sync()
+                        opt = _BoundaryOptimizer(grad)
+                        scaler = jt.amp.GradScaler(init_scale=float(2 ** 26))
+                        if device_state:
+                            scaler._device_state(grad)
+                        scaler.unscale_(opt)
+                        grad.sync()
+                        self.assertEqual(str(grad.dtype), dtype)
+                        np.testing.assert_allclose(
+                            grad.float32().numpy(), [2.0 ** -12], rtol=1e-3, atol=0.0
+                        )
+
+    def test_multi_optimizer_overflow_not_overwritten_by_later_finite_optimizer(self):
+        for name, use_cuda in _DEVICES:
+            for device_state in (False, True):
+                for explicit_unscale in (False, True):
+                    with self.subTest(
+                        device=name,
+                        device_state=device_state,
+                        explicit_unscale=explicit_unscale,
+                    ), jt.flag_scope(use_cuda=use_cuda):
+                        g_inf = jt.array(np.array([np.inf], np.float32))
+                        g_fin = jt.array(np.array([8.0], np.float32))
+                        opt_a = _BoundaryOptimizer(g_inf)
+                        opt_b = _BoundaryOptimizer(g_fin)
+                        scaler = jt.amp.GradScaler(
+                            init_scale=8.0, growth_factor=2.0,
+                            backoff_factor=0.5, growth_interval=1,
+                        )
+                        if device_state:
+                            scaler._device_state(g_inf)
+                        if explicit_unscale:
+                            scaler.unscale_(opt_a)
+                            scaler.unscale_(opt_b)
+                        self.assertIsNone(scaler.step(opt_a))
+                        scaler.step(opt_b)
+                        scaler.update()
+                        self.assertEqual(opt_a.steps, 0)
+                        self.assertEqual(opt_b.steps, 1)
+                        # Verify opt_b was unscaled once (8.0 / 8.0 == 1.0), not twice.
+                        np.testing.assert_allclose(g_fin.numpy(), [1.0], rtol=1e-6)
+                        self.assertEqual(scaler.get_scale(), 4.0)
 
 
 class TestGradScalerTraining(unittest.TestCase):

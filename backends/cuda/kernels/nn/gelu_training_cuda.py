@@ -83,7 +83,8 @@ __device__ __forceinline__ float jt_gelu_fwd(float v) {
 _GELU_EXACT_DERIVATIVE = r"""
 __device__ __forceinline__ float jt_gelu_exact_bwd(float dy, float v) {
     float cdf = 0.5f * (1.0f + erff(v * 0.7071067811865476f));
-    float pdf = 0.3989422804014327f * __expf(-0.5f * v * v);
+    float pdf = 0.3989422804014327f
+        * ((sizeof(in0_type) == 2) ? __expf(-0.5f * v * v) : expf(-0.5f * v * v));
     return dy * fmaf(v, pdf, cdf);
 }
 """
@@ -95,23 +96,37 @@ __global__ static void __launch_bounds__(256) gelu_backward_vec16(
     constexpr int VEC = 16 / sizeof(in0_type);
     long long nvec = n / VEC;
     long long stride = (long long)blockDim.x * gridDim.x;
-    const uint4* __restrict__ gyv = reinterpret_cast<const uint4*>(grad_y);
-    const uint4* __restrict__ xv = reinterpret_cast<const uint4*>(x);
-    uint4* __restrict__ gxv = reinterpret_cast<uint4*>(grad_x);
-    for (long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-         idx < nvec; idx += stride) {
-        uint4 gy_raw = gyv[idx];
-        uint4 x_raw = xv[idx];
-        uint4 gx_raw;
-        const in0_type* gye = reinterpret_cast<const in0_type*>(&gy_raw);
-        const in1_type* xe = reinterpret_cast<const in1_type*>(&x_raw);
-        out0_type* gxe = reinterpret_cast<out0_type*>(&gx_raw);
-        #pragma unroll
-        for (int k = 0; k < VEC; ++k) {
-            gxe[k] = out0_type(jt_gelu_exact_bwd(
-                static_cast<float>(gye[k]), static_cast<float>(xe[k])));
+    if constexpr (sizeof(in0_type) == 4 && sizeof(in1_type) == 4 && sizeof(out0_type) == 4) {
+        const float4* __restrict__ gyv = reinterpret_cast<const float4*>(grad_y);
+        const float4* __restrict__ xv = reinterpret_cast<const float4*>(x);
+        float4* __restrict__ gxv = reinterpret_cast<float4*>(grad_x);
+        for (long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+             idx < nvec; idx += stride) {
+            float4 gy = gyv[idx];
+            float4 xv4 = xv[idx];
+            gxv[idx] = make_float4(
+                jt_gelu_exact_bwd(gy.x, xv4.x), jt_gelu_exact_bwd(gy.y, xv4.y),
+                jt_gelu_exact_bwd(gy.z, xv4.z), jt_gelu_exact_bwd(gy.w, xv4.w));
         }
-        gxv[idx] = gx_raw;
+    } else {
+        const uint4* __restrict__ gyv = reinterpret_cast<const uint4*>(grad_y);
+        const uint4* __restrict__ xv = reinterpret_cast<const uint4*>(x);
+        uint4* __restrict__ gxv = reinterpret_cast<uint4*>(grad_x);
+        for (long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+             idx < nvec; idx += stride) {
+            uint4 gy_raw = gyv[idx];
+            uint4 x_raw = xv[idx];
+            uint4 gx_raw;
+            const in0_type* gye = reinterpret_cast<const in0_type*>(&gy_raw);
+            const in1_type* xe = reinterpret_cast<const in1_type*>(&x_raw);
+            out0_type* gxe = reinterpret_cast<out0_type*>(&gx_raw);
+            #pragma unroll
+            for (int k = 0; k < VEC; ++k) {
+                gxe[k] = out0_type(jt_gelu_exact_bwd(
+                    static_cast<float>(gye[k]), static_cast<float>(xe[k])));
+            }
+            gxv[idx] = gx_raw;
+        }
     }
     long long tail = nvec * VEC;
     for (long long i = tail + (long long)blockIdx.x * blockDim.x + threadIdx.x;
@@ -224,12 +239,13 @@ _GELU_BIAS_BACKWARD = (_GELU_EXACT_DERIVATIVE
 _GELU_TANH_DERIVATIVE = r"""
 __device__ __forceinline__ float jt_fast_tanhf(float x) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750) && !defined(IS_ROCM)
-    float y;
-    asm("tanh.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
-    return y;
-#else
-    return tanhf(x);
+    if constexpr (sizeof(in0_type) == 2) {
+        float y;
+        asm("tanh.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
+        return y;
+    }
 #endif
+    return tanhf(x);
 }
 __device__ __forceinline__ float jt_gelu_tanh_bwd(float dy, float v) {
     float v2 = v * v;
@@ -274,12 +290,13 @@ def _gelu_backward_bias_cuda(grad):
 _GELU_TANH_FWD = r"""
 __device__ __forceinline__ float jt_fast_tanhf(float x) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750) && !defined(IS_ROCM)
-    float y;
-    asm("tanh.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
-    return y;
-#else
-    return tanhf(x);
+    if constexpr (sizeof(in0_type) == 2) {
+        float y;
+        asm("tanh.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
+        return y;
+    }
 #endif
+    return tanhf(x);
 }
 __device__ __forceinline__ float jt_gelu_fwd(float v) {
     float inner = 0.7978845608028654f * fmaf(0.044715f * v * v, v, v);

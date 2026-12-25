@@ -1,9 +1,7 @@
 """Native FFT operations shared by Jittor and the Torch compatibility layer.
 
-The implementation uses differentiable real/imag DFT matrix operations so it
-works on every backend supported by the surrounding native complex bridge.  A
-Torch-mode process publishes this same module object as ``torch.fft``; it does
-not install a second FFT implementation.
+CPU transforms use NumPy pocketfft with differentiable adjoints. Accelerator
+dispatch remains device-specific, including the cuFFT and ACL fast paths.
 """
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 
@@ -14,12 +12,86 @@ import jittor as jt
 from jittor import _arg_policy
 from jittor._core.var import device_scope_like
 from jittor._runtime.backend_libraries import get_library, get_library_ops
-from jittor._runtime.dispatch import dispatch_context
+from jittor._runtime.dispatch import dispatch_context, try_dispatch
 
 
 _ComplexNumber = jt.nn.ComplexNumber
 _dft_mat_cache = OrderedDict()
 _dft_mat_cache_limit = 16
+_interleaved_dft_cache = OrderedDict()
+_interleaved_dft_cache_limit = 16
+_interleaved_dft_cache_max_bytes = 256 << 20
+_interleaved_dft_cache_bytes = 0
+
+
+def _cached_interleaved_dft(kind, length, scale, real_dtype, like):
+    """Build and cache a single interleaved real GEMM matrix for 1-D FFT/RFFT/IRFFT.
+
+    Using a single interleaved matrix lets rfft/irfft/fft/ifft execute in ONE
+    aclnnMatmul plus zero-copy view_as_real/view_as_complex (no separate cos/sin
+    matmuls, no .real/.imag extraction, no stack/_make_complex copy).
+    """
+    global _interleaved_dft_cache_bytes
+    context = dispatch_context(like)
+    key = (kind, int(length), float(scale), real_dtype, context.backend, context.device_id)
+    cached = _interleaved_dft_cache.get(key)
+    if cached is not None:
+        _interleaved_dft_cache.move_to_end(key)
+        return cached[0]
+    L = int(length)
+    keep = L // 2 + 1
+    if kind == "rfft":
+        # [L, 2 * keep] mapping real x[..., L] -> interleaved (re, im)[..., 2 * keep]
+        m = np.arange(L, dtype=np.float64)[:, None]
+        k = np.arange(keep, dtype=np.float64)[None, :]
+        angle = (-2.0 * np.pi / L) * (m * k)
+        mat = np.empty((L, 2 * keep), dtype=real_dtype)
+        mat[:, 0::2] = (np.cos(angle) * scale).astype(real_dtype)
+        mat[:, 1::2] = (np.sin(angle) * scale).astype(real_dtype)
+    elif kind == "irfft":
+        # [2 * keep, L] mapping interleaved half-spectrum -> real x[..., L]
+        k = np.arange(keep, dtype=np.float64)[:, None]
+        m = np.arange(L, dtype=np.float64)[None, :]
+        angle = (2.0 * np.pi / L) * (k * m)
+        w = np.full((keep, 1), 2.0, dtype=np.float64)
+        w[0, 0] = 1.0
+        if L % 2 == 0:
+            w[-1, 0] = 1.0
+        w *= float(scale)
+        mat = np.empty((2 * keep, L), dtype=real_dtype)
+        mat[0::2, :] = (w * np.cos(angle)).astype(real_dtype)
+        mat[1::2, :] = (-w * np.sin(angle)).astype(real_dtype)
+        if L % 2 == 0:
+            # Exact Nyquist sine row (sin(pi * m) == 0); zero out fp64 rounding dust.
+            mat[-1, :] = 0.0
+    else:
+        # c2c ("fft" or "ifft"): [2 * L, 2 * L]
+        inv = (kind == "ifft")
+        m = np.arange(L, dtype=np.float64)[:, None]
+        k = np.arange(L, dtype=np.float64)[None, :]
+        angle = ((2.0 if inv else -2.0) * np.pi / L) * (m * k)
+        c = (np.cos(angle) * scale).astype(real_dtype)
+        s = (np.sin(angle) * scale).astype(real_dtype)
+        mat = np.empty((2 * L, 2 * L), dtype=real_dtype)
+        mat[0::2, 0::2] = c
+        mat[0::2, 1::2] = s
+        mat[1::2, 0::2] = -s
+        mat[1::2, 1::2] = c
+    nbytes = int(mat.nbytes)
+    with device_scope_like(like), jt.no_grad():
+        var = jt.array(mat, dtype=real_dtype).stop_grad()
+        if context.device_id >= 0:
+            var = var.to_device(context.device_id).stop_grad()
+    if nbytes <= _interleaved_dft_cache_max_bytes:
+        while _interleaved_dft_cache and (
+            len(_interleaved_dft_cache) >= _interleaved_dft_cache_limit
+            or _interleaved_dft_cache_bytes + nbytes > _interleaved_dft_cache_max_bytes
+        ):
+            _, (_evicted, ev_bytes) = _interleaved_dft_cache.popitem(last=False)
+            _interleaved_dft_cache_bytes = max(0, _interleaved_dft_cache_bytes - ev_bytes)
+        _interleaved_dft_cache[key] = (var, nbytes)
+        _interleaved_dft_cache_bytes += nbytes
+    return var
 _cufft_ops_cache = None
 _cufft_ops_checked = False
 _cufft_eager_rfft = None
@@ -168,6 +240,16 @@ class _RealToPairCuda(jt.Function):
     def grad(self, dout):
         if dout is None:
             return None
+        return _PairToRealCuda.apply(dout)
+
+
+class _PairToRealCuda(jt.Function):
+    """Transpose of zero-filling the imaginary channel, including double backward."""
+
+    def grad(self, dout):
+        return _RealToPairCuda.apply(dout) if dout is not None else None
+
+    def execute(self, dout):
         dc = dout.contiguous()
         out_shape = list(dc.shape[:-1])
         with device_scope_like(dc):
@@ -342,7 +424,8 @@ def _cufft_2d(value, sizes, dims, inverse, norm=None):
 
 def _dft_mats(size, inverse, like):
     context = dispatch_context(like)
-    key = (int(size), bool(inverse), context.backend, context.device_id)
+    real_dtype = "float64" if _jittor_dtype_name(like.dtype) in ("float64", "complex128") else "float32"
+    key = (int(size), bool(inverse), real_dtype, context.backend, context.device_id)
     cached = _dft_mat_cache.get(key)
     if cached is not None:
         _dft_mat_cache.move_to_end(key)
@@ -351,12 +434,13 @@ def _dft_mats(size, inverse, like):
     angle = (2.0 * np.pi / size) * np.outer(indices, indices)
     if not inverse:
         angle = -angle
-    matrices = (
-        jt.array(np.cos(angle).astype("float32")),
-        jt.array(np.sin(angle).astype("float32")),
-    )
-    if context.device_id >= 0:
-        matrices = tuple(matrix.to_device(context.device_id) for matrix in matrices)
+    with device_scope_like(like):
+        matrices = (
+            jt.array(np.cos(angle).astype(real_dtype), dtype=real_dtype),
+            jt.array(np.sin(angle).astype(real_dtype), dtype=real_dtype),
+        )
+        if context.device_id >= 0:
+            matrices = tuple(matrix.to_device(context.device_id) for matrix in matrices)
     _dft_mat_cache[key] = matrices
     if len(_dft_mat_cache) > _dft_mat_cache_limit:
         _dft_mat_cache.popitem(last=False)
@@ -375,9 +459,21 @@ def _to_last(value, dim):
     return value.permute(*permutation), inverse
 
 
+def _validate_1d_fft_n(n):
+    if n is not None:
+        n_val = int(n)
+        if n_val <= 0:
+            raise RuntimeError(f"Invalid number of data points ({n_val}) specified")
+        return n_val
+    return None
+
+
 def _resize_last(value, size):
     if size is None:
         return value
+    size = int(size)
+    if size <= 0:
+        raise RuntimeError(f"Invalid number of data points ({size}) specified")
     length = value.shape[-1]
     if length == size:
         return value
@@ -399,13 +495,99 @@ def _real_imag(value):
     return value, None
 
 
+class _CPUFFT(jt.Function):
+    """A real-linear transform whose adjoint is itself differentiable."""
+
+    def execute(self, x, shape, dtype, forward, adjoint):
+        self.reverse = (list(x.shape), x.dtype, adjoint, forward)
+        return jt.numpy_code(shape, dtype, [x], forward)
+
+    def grad(self, dout):
+        return _CPUFFT.apply(dout, *self.reverse)
+
+
+def _cpu_fft(value, kind, length, dim, norm):
+    """Apply pocketfft along one axis, including the adjoint of padding/truncation."""
+    if length <= 0:
+        raise RuntimeError(f"Invalid number of data points ({length}) specified")
+    if isinstance(value, _ComplexNumber):
+        value = jt.nn.view_as_complex(value.value)
+    dtype = _jittor_dtype_name(value.dtype)
+    if dtype not in ("float32", "float64", "complex64", "complex128"):
+        value = value.float32()
+    double = dtype in ("float64", "complex128")
+    if kind == "irfft":
+        out_dtype = "float64" if double else "float32"
+    else:
+        out_dtype = "complex128" if double else "complex64"
+    shape = list(value.shape)
+    shape[dim] = length // 2 + 1 if kind == "rfft" else length
+
+    def forward(np, data):
+        x = np.moveaxis(data["inputs"][0], dim, -1)
+        out = np.moveaxis(data["outputs"][0], dim, -1)
+        if kind == "rfft" and np.iscomplexobj(x):
+            # The native API also accepts a complex signal and keeps the first bins.
+            out[...] = np.fft.fft(x, n=length, norm=norm)[..., :out.shape[-1]]
+        else:
+            out[...] = getattr(np.fft, kind)(x, n=length, norm=norm)
+
+    def adjoint(np, data):
+        dy = np.moveaxis(data["inputs"][0], dim, -1)
+        dx = np.moveaxis(data["outputs"][0], dim, -1)
+        # Reverse the direction while keeping the original normalization factor.
+        reverse_norm = "ortho" if norm == "ortho" else (
+            "backward" if norm == "forward" else "forward")
+        if kind == "irfft":
+            grad = np.fft.rfft(dy, n=length, norm=reverse_norm)
+            # Only interior bins have a distinct conjugate partner.
+            grad[..., 1:(length + 1) // 2] *= 2
+        elif kind == "ifft":
+            grad = np.fft.fft(dy, n=length, norm=reverse_norm)
+        else:
+            # For rfft the omitted negative frequencies have zero gradient.
+            grad = np.fft.ifft(dy, n=length, norm=reverse_norm)
+        if not np.iscomplexobj(dx):
+            grad = grad.real
+        count = min(dx.shape[-1], grad.shape[-1])
+        dx[..., :count] = grad[..., :count]
+        dx[..., count:] = 0
+
+    return _CPUFFT.apply(value, shape, out_dtype, forward, adjoint)
+
+
 def _fft_core(value, size, dim, inverse, norm=None):
     probe = value.real if isinstance(value, _ComplexNumber) else value
-    if dispatch_context(probe).backend == "cuda":
+    backend = dispatch_context(probe).backend
+    if backend == "cpu":
+        length = probe.shape[dim] if size is None else size
+        return _cpu_fft(value, "ifft" if inverse else "fft", length, dim, norm)
+    if backend == "cuda":
         fast = _cufft_1d(value, size, dim, inverse, norm=norm)
         if fast is not None:
             return fast
     value, restore = _to_last(value, dim)
+    if (
+        isinstance(value, jt.Var)
+        and _jittor_dtype_name(value.dtype) == "complex64"
+        and dispatch_context(value).backend == "acl"
+    ):
+        in_len = int(value.shape[-1])
+        length = in_len if size is None else int(size)
+        if length > 0 and length <= 2048:
+            with device_scope_like(value):
+                pair = jt.nn.view_as_real(value if value._storage_is_contiguous() else value.contiguous())
+                if in_len != length:
+                    pair = _resize_at(pair, pair.ndim - 2, length)
+                pair_flat = pair.reshape(list(pair.shape[:-2]) + [2 * length])
+                scale = _fft_norm_scale(length, inverse, norm)
+                w_mat = _cached_interleaved_dft("ifft" if inverse else "fft", length, scale, "float32", pair_flat)
+                out_ri = jt.matmul(pair_flat, w_mat)
+                out_pair = out_ri.reshape(list(pair.shape[:-2]) + [length, 2])
+                output = jt.nn.view_as_complex(out_pair)
+                if restore is not None:
+                    output = output.permute(*restore)
+                return output
     real0, imag0 = _real_imag(value)
     real = _resize_last(real0, size)
     imag = _resize_last(imag0, size) if imag0 is not None else None
@@ -430,6 +612,7 @@ def _fft_core(value, size, dim, inverse, norm=None):
 
 
 def fft(input, n=None, dim=-1, norm=None):
+    n = _validate_1d_fft_n(n)
     if (n is None or (isinstance(input, jt.Var) and input.ndim > 0 and n == input.shape[-1])) and (
         dim == -1 or (isinstance(input, jt.Var) and dim == input.ndim - 1)
     ) and isinstance(input, jt.Var) and input.ndim > 0:
@@ -450,6 +633,7 @@ def fft(input, n=None, dim=-1, norm=None):
 
 
 def ifft(input, n=None, dim=-1, norm=None):
+    n = _validate_1d_fft_n(n)
     if (n is None or (isinstance(input, jt.Var) and input.ndim > 0 and n == input.shape[-1])) and (
         dim == -1 or (isinstance(input, jt.Var) and dim == input.ndim - 1)
     ) and isinstance(input, jt.Var) and input.ndim > 0:
@@ -470,9 +654,26 @@ def ifft(input, n=None, dim=-1, norm=None):
 
 
 def _fftn(input, sizes=None, dims=(-2, -1), norm=None, inverse=False):
-    dimensions = list(dims)
-    lengths = list(sizes) if sizes is not None else [None] * len(dimensions)
     probe = input.real if isinstance(input, _ComplexNumber) else input
+    if dims is None:
+        if sizes is not None:
+            dimensions = list(range(-len(sizes), 0))
+        else:
+            dimensions = list(range(probe.ndim))
+    else:
+        dimensions = list(dims)
+    if sizes is not None:
+        lengths = []
+        for sz in sizes:
+            if sz is None or int(sz) == -1:
+                lengths.append(None)
+            else:
+                sz_val = int(sz)
+                if sz_val <= 0:
+                    raise RuntimeError(f"Invalid number of data points ({sz_val}) specified")
+                lengths.append(sz_val)
+    else:
+        lengths = [None] * len(dimensions)
     if len(dimensions) == 2 and dispatch_context(probe).backend == "cuda":
         fast = _cufft_2d(input, lengths, dimensions, inverse, norm=norm)
         if fast is not None:
@@ -491,15 +692,19 @@ def ifft2(input, s=None, dim=(-2, -1), norm=None):
     return _fftn(input, s, dim, norm, True)
 
 
-def fftn(input, s=None, dim=(-2, -1), norm=None):
+def fftn(input, s=None, dim=None, norm=None):
     return _fftn(input, s, dim, norm, False)
 
 
-def ifftn(input, s=None, dim=(-2, -1), norm=None):
+def ifftn(input, s=None, dim=None, norm=None):
     return _fftn(input, s, dim, norm, True)
 
 
 def rfft(input, n=None, dim=-1, norm=None):
+    n = _validate_1d_fft_n(n)
+    transformed = try_dispatch("fft.rfft", input, n, dim, norm)
+    if transformed is not None:
+        return transformed
     if (n is None or (isinstance(input, jt.Var) and input.ndim > 0 and n == input.shape[-1])) and (
         dim == -1 or (isinstance(input, jt.Var) and dim == input.ndim - 1)
     ) and isinstance(input, jt.Var) and input.ndim > 0:
@@ -513,20 +718,67 @@ def rfft(input, n=None, dim=-1, norm=None):
     length = input.shape[dim] if n is None else n
     keep = length // 2 + 1
     probe = input.real if isinstance(input, _ComplexNumber) else input
-    if dispatch_context(probe).backend == "cuda":
+    backend = dispatch_context(probe).backend
+    if backend == "cpu":
+        return _cpu_fft(input, "rfft", length, dim, norm)
+    if backend == "cuda":
         fast = _cufft_1d(input, n, dim, False, norm=norm, keep=keep)
         if fast is not None:
             return fast
-    full = _fft_core(input, n, dim, False, norm)
-    real, imag = full.real, full.imag
-    slices = [slice(None)] * real.ndim
-    slices[dim if dim >= 0 else dim + real.ndim] = slice(0, keep)
-    selection = tuple(slices)
-    return _make_complex(real[selection], imag[selection])
+    value, restore = _to_last(input, dim)
+    if (
+        isinstance(value, jt.Var)
+        and not value.dtype.is_complex()
+        and dispatch_context(value).backend == "acl"
+    ):
+        real = _resize_last(value, n)
+        length = int(real.shape[-1])
+        keep = length // 2 + 1
+        real_dtype = "float64" if _jittor_dtype_name(real.dtype) == "float64" else "float32"
+        if real_dtype == "float32" and length > 0 and length <= 4096:
+            scale = _fft_norm_scale(length, False, norm)
+            w_mat = _cached_interleaved_dft("rfft", length, scale, real_dtype, real)
+            x_in = real if _jittor_dtype_name(real.dtype) == real_dtype else real.cast(real_dtype)
+            out_ri = jt.matmul(x_in, w_mat)
+            out_pair = out_ri.reshape(list(x_in.shape[:-1]) + [keep, 2])
+            output = jt.nn.view_as_complex(out_pair)
+            if restore is not None:
+                output = output.permute(*restore)
+            return output
+    real0, imag0 = _real_imag(value)
+    real = _resize_last(real0, n)
+    length = real.shape[-1]
+    keep = length // 2 + 1
+    cosine, sine = _dft_mats(length, False, real)
+    if real.dtype != cosine.dtype:
+        real = real.cast(cosine.dtype)
+    cos_t = cosine[:keep].transpose(1, 0)
+    sin_t = sine[:keep].transpose(1, 0)
+    out_real = jt.matmul(real, cos_t)
+    out_imag = jt.matmul(real, sin_t)
+    if imag0 is not None:
+        imag = _resize_last(imag0, n)
+        if imag.dtype != cosine.dtype:
+            imag = imag.cast(cosine.dtype)
+        out_real = out_real - jt.matmul(imag, sin_t)
+        out_imag = out_imag + jt.matmul(imag, cos_t)
+    scale = _fft_norm_scale(length, False, norm)
+    if scale != 1.0:
+        out_real = out_real * scale
+        out_imag = out_imag * scale
+    output = _make_complex(out_real, out_imag)
+    if restore is not None:
+        output = output.permute(*restore)
+    return output
 
 
 def _resize_at(value, dim, size):
     """Truncate or zero-pad ``value`` along ``dim`` to exactly ``size``."""
+    if size is None:
+        return value
+    size = int(size)
+    if size <= 0:
+        raise RuntimeError(f"Invalid number of data points ({size}) specified")
     length = value.shape[dim]
     if length == size:
         return value
@@ -605,6 +857,9 @@ def _cufft_irfft_1d(value, length, dim, norm=None):
 
 
 def irfft(input, n=None, dim=-1, norm=None):
+    transformed = try_dispatch("fft.irfft", input, n, dim, norm)
+    if transformed is not None:
+        return transformed
     # Check eager cuFFT BEFORE `_real_imag(input)`, which allocates two lazy
     # views (`.real` and `.imag`) on every call for native complex Vars.
     if isinstance(input, jt.Var) and input.ndim > 0 and (dim == -1 or dim == input.ndim - 1):
@@ -617,20 +872,45 @@ def irfft(input, n=None, dim=-1, norm=None):
                 res = _cufft_eager_irfft(input, length, float(scale))
                 if res is not None:
                     return res
-    # ``_real_imag`` is the accessor that tells a real input apart from a
-    # complex one; ``input.real``/``input.imag`` cannot, because a real Var
-    # answers both (returning itself and a zero Var).
-    real, imag = _real_imag(input)
-    dimension = dim if dim >= 0 else dim + real.ndim
-    half = real.shape[dimension]
+    if (
+        isinstance(input, jt.Var)
+        and _jittor_dtype_name(input.dtype) == "complex64"
+        and dispatch_context(input).backend == "acl"
+    ):
+        moved, restore = _to_last(input, dim)
+        half = int(moved.shape[-1])
+        length = (2 * (half - 1)) if n is None else int(n)
+        if length < 1:
+            raise RuntimeError(
+                f"irfft: invalid number of data points ({length}) specified")
+        keep = length // 2 + 1
+        if length <= 4096:
+            with device_scope_like(moved):
+                pair = jt.nn.view_as_real(moved if moved._storage_is_contiguous() else moved.contiguous())
+                if half != keep:
+                    pair = _resize_at(pair, pair.ndim - 2, keep)
+                pair_flat = pair.reshape(list(pair.shape[:-2]) + [2 * keep])
+                scale = _fft_norm_scale(length, True, norm)
+                w_mat = _cached_interleaved_dft("irfft", length, scale, "float32", pair_flat)
+                out_real = jt.matmul(pair_flat, w_mat)
+                if restore is not None:
+                    out_real = out_real.permute(*restore)
+                return out_real
+    probe = input.real if isinstance(input, _ComplexNumber) else input
+    dimension = dim if dim >= 0 else dim + probe.ndim
+    half = probe.shape[dimension]
     length = (2 * (half - 1)) if n is None else int(n)
     if length < 1:
         raise RuntimeError(
             f"irfft: invalid number of data points ({length}) specified")
-    if dispatch_context(real).backend == "cuda":
+    backend = dispatch_context(probe).backend
+    if backend == "cpu":
+        return _cpu_fft(input, "irfft", length, dim, norm)
+    if backend == "cuda":
         fast = _cufft_irfft_1d(input, length, dim, norm=norm)
         if fast is not None:
             return fast
+    real, imag = _real_imag(input)
     # The half spectrum that describes a signal of `length` samples has exactly
     # length//2 + 1 entries, so resize the input to that before mirroring it.
     # Resizing the *mirrored* spectrum instead (which is what passing `length`
@@ -649,7 +929,84 @@ def irfft(input, n=None, dim=-1, norm=None):
             mirrored = tuple(slices)
             real = jt.concat([real, jt.flip(real[mirrored], dim=dimension)], dim=dimension)
             imag = jt.concat([imag, -jt.flip(imag[mirrored], dim=dimension)], dim=dimension)
-        return _fft_core(_make_complex(real, imag), None, dim, True, norm).real
+        if backend == "cuda" and _get_cufft_ops() is not None:
+            # The fused mirror kernel is inference-only. Keep this mirror in the
+            # graph for training, then use the differentiable cuFFT inverse.
+            if _jittor_dtype_name(real.dtype) not in ("float32", "float64"):
+                real, imag = real.float32(), imag.float32()
+            spectrum = _make_complex(real, imag)
+            transformed = _cufft_1d(spectrum, None, dimension, True, norm=norm)
+            if transformed is not None:
+                return transformed.real
+        real_l, restore = _to_last(real, dimension)
+        imag_l, _ = _to_last(imag, dimension)
+        cosine, sine = _dft_mats(length, True, real_l)
+        if real_l.dtype != cosine.dtype:
+            real_l = real_l.cast(cosine.dtype)
+        if imag_l.dtype != cosine.dtype:
+            imag_l = imag_l.cast(cosine.dtype)
+        out_real = jt.matmul(real_l, cosine.transpose(1, 0)) - jt.matmul(imag_l, sine.transpose(1, 0))
+        scale = _fft_norm_scale(length, True, norm)
+        if scale != 1.0:
+            out_real = out_real * scale
+        if restore is not None:
+            out_real = out_real.permute(*restore)
+        return out_real
+
+
+def _resolve_nd_dims(ndim, s, dim):
+    if dim is None:
+        if s is None:
+            dims = list(range(ndim))
+        else:
+            dims = list(range(ndim - len(s), ndim))
+    elif isinstance(dim, int):
+        dims = [dim]
+    else:
+        dims = list(dim)
+    if s is not None:
+        sizes = []
+        for sz in s:
+            if sz is None or int(sz) == -1:
+                sizes.append(None)
+            else:
+                sz_val = int(sz)
+                if sz_val <= 0:
+                    raise RuntimeError(f"Invalid number of data points ({sz_val}) specified")
+                sizes.append(sz_val)
+        if len(sizes) != len(dims):
+            raise RuntimeError("When given, dim and s arguments must have the same length")
+    else:
+        sizes = [None] * len(dims)
+    return dims, sizes
+
+
+def rfftn(input, s=None, dim=None, norm=None):
+    dims, sizes = _resolve_nd_dims(input.ndim, s, dim)
+    if not dims:
+        return _fft_core(input, None, -1, False, norm) if input.ndim > 0 else input
+    out = rfft(input, n=sizes[-1], dim=dims[-1], norm=norm)
+    for d, sz in zip(dims[:-1], sizes[:-1]):
+        out = fft(out, n=sz, dim=d, norm=norm)
+    return out
+
+
+def irfftn(input, s=None, dim=None, norm=None):
+    dims, sizes = _resolve_nd_dims(input.ndim, s, dim)
+    if not dims:
+        return input.real if hasattr(input, "real") else input
+    out = input
+    for d, sz in zip(dims[:-1], sizes[:-1]):
+        out = ifft(out, n=sz, dim=d, norm=norm)
+    return irfft(out, n=sizes[-1], dim=dims[-1], norm=norm)
+
+
+def rfft2(input, s=None, dim=(-2, -1), norm=None):
+    return rfftn(input, s=s, dim=dim, norm=norm)
+
+
+def irfft2(input, s=None, dim=(-2, -1), norm=None):
+    return irfftn(input, s=s, dim=dim, norm=norm)
 
 
 def _shift_dims(value, dim, inverse):
@@ -759,6 +1116,10 @@ __all__ = [
     "ifftn",
     "rfft",
     "irfft",
+    "rfft2",
+    "irfft2",
+    "rfftn",
+    "irfftn",
     "fftshift",
     "ifftshift",
     "fftfreq",

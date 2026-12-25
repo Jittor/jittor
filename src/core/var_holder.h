@@ -20,13 +20,38 @@
 
 namespace jittor {
 
+inline bool var_has_dynamic_shape(const Var* v) noexcept {
+    return v && v->has_dynamic_shape();
+}
+
 struct VarHolder;
 struct GradCallback;
 // A caller with a successful device-synchronous receipt may publish the
 // existing bytes through an inputless, finished storage owner. No sync here.
 VarPtr ready_storage_alias(VarHolder* source);
+VarPtr ready_storage_alias_var(Var* original, std::shared_ptr<uint64> alias_version);
 // @pyjt(submit_pending_fetches)
 void submit_pending_fetches();
+VarPtr make_meta_empty_var(vector<int64> shape, NanoString dtype=ns_float32,
+    vector<int64> strides=vector<int64>());
+// @pyjt(meta_empty)
+VarHolder* meta_empty(vector<int64> shape, NanoString dtype=ns_float32,
+    vector<int64> strides=vector<int64>());
+// Metadata-only detached view. Offset is in elements from base's logical
+// origin; the requested physical window must fit inside base's own span.
+// @pyjt(meta_strided_view)
+VarHolder* meta_strided_view(VarHolder* base, vector<int64> shape,
+    vector<int64> strides, int64 offset=0);
+// Metadata-only conversion to meta device. Records a graph-only autograd edge
+// when grad is enabled and `src` requires gradients; otherwise returns a
+// detached leaf so real storage is never pinned.
+// @pyjt(meta_to)
+VarHolder* meta_to(VarHolder* src, NanoString dtype=ns_void,
+    vector<int64> strides=vector<int64>());
+
+// Return the previous setting so nested frontend scopes restore it exactly.
+// @pyjt(_set_meta_construction)
+bool set_meta_construction(bool enabled);
 VarPtr detach(Var* x);
 VarPtr device_copy(Var* x, int device);
 
@@ -65,9 +90,11 @@ VarPtr device_copy(Var* x, int device);
  * this record would outlive.
  */
 struct VarViewStep {
-    enum Kind { Slice, Transpose, Expand, Reshape, Reinterpret } kind;
+    enum Kind { Slice, Transpose, Expand, Reshape, Reinterpret, Strided } kind;
     VarSlices slices;
     NanoVector axes;
+    NanoVector strides;
+    int64 storage_offset = 0;
     NanoString dtype = ns_void;
     explicit VarViewStep(VarSlices&& value)
         : kind(Slice), slices(move(value)) {}
@@ -77,6 +104,10 @@ struct VarViewStep {
         : kind(kind), slices(0), axes(move(value)) {}
     VarViewStep(NanoVector shape, NanoString dtype)
         : kind(Reinterpret), slices(0), axes(move(shape)), dtype(dtype) {}
+    VarViewStep(NanoVector shape, NanoVector strides, int64 storage_offset,
+                NanoString dtype = ns_void)
+        : kind(Strided), slices(0), axes(move(shape)), strides(move(strides)),
+          storage_offset(storage_offset), dtype(dtype) {}
 };
 
 struct VarView {
@@ -90,6 +121,10 @@ struct VarView {
     // Logical transpose/writeback provenance need not share an allocation.
     // Keep the actual physical relationship after a temporary base expires.
     bool physical_storage = false;
+    // When `!physical_storage`, the number of leading logical steps up to the
+    // nearest materialized physical allocation and that allocation's size in bytes.
+    size_t physical_step_offset = 0;
+    int64 physical_root_bytes = -1;
     // Optional frontend ownership of the actual Python root. The native
     // writeback pointer above remains weak and may be severed by .data.
     PyObject* base_owner = nullptr;
@@ -154,8 +189,25 @@ struct VarHolder {
     void clear_collectable_view_base();
     // @pyjt(_view_base_object)
     PyObject* view_base_object();
+    // Live native writeback/storage carrier (`view->base`), never a stale
+    // provenance grandparent after `.data` replacement.
+    // @pyjt(_storage_view_base_object)
+    PyObject* storage_view_base_object();
+    // Flat 1-D view starting at allocation byte offset 0 through this var's
+    // storage reach (`storage_offset_bytes + storage_span_bytes()`).
+    // @pyjt(_storage_flat_view)
+    VarHolder* storage_flat_view();
+    // Re-anchor existing views of this root tensor onto a shared 1-D flat view
+    // before changing this tensor's own shape/layout metadata in place.
+    // @pyjt(_reanchor_views_to_flat)
+    bool reanchor_views_to_flat(VarHolder* flat);
     HolderLink holder_link;
     HolderLink pending_link;
+    // Non-owning ring of holders of this exact Var. Independent of the
+    // runtime's all/pending lists: one Var can have several Python wrappers.
+    // Null links mean this holder has explicitly released that membership.
+    VarHolder* var_holder_prev = nullptr;
+    VarHolder* var_holder_next = nullptr;
     // Set when this holder is a view of another one; see VarView.
     VarView* view = nullptr;
     // Head of the list of views onto this holder, so that destruction can tell
@@ -170,12 +222,18 @@ struct VarHolder {
     VarHolder(VarHolder* v);
     // @pyjt(__init__)
     VarHolder(PyObject* v, NanoString dtype=ns_void);
+    VarHolder(const VarHolder&) = delete;
+    VarHolder& operator=(const VarHolder&) = delete;
+    VarHolder(VarHolder&&) = delete;
+    VarHolder& operator=(VarHolder&&) = delete;
     // @pyjt(__dealloc__)
     ~VarHolder();
     string to_string();
     // @pyjt(sync)
     // @attrs(return_self)
     VarHolder* sync(bool device_sync = false, bool weak_sync = true);
+    void resolve_dynamic_shape();
+    void resolve_dynamic_layout();
 
     /**
      * Returns a numpy array copy of the Var.
@@ -184,8 +242,31 @@ struct VarHolder {
     ArrayArgs fetch_sync();
     ArrayArgs read_array(bool weak_sync);
 
-    inline void release_holder() {var->holder = nullptr;}
-    inline void own_holder() {var->holder = this;}
+    inline void release_holder() {
+        if (!var_holder_prev) return;
+        if (var_holder_next == this) {
+            var->holder = nullptr;
+        } else {
+            var_holder_prev->var_holder_next = var_holder_next;
+            var_holder_next->var_holder_prev = var_holder_prev;
+            if (var->holder == this) var->holder = var_holder_next;
+        }
+        var_holder_prev = var_holder_next = nullptr;
+    }
+    inline void own_holder() {
+        if (!var_holder_prev) {
+            auto* head = var->holder;
+            if (head) {
+                var_holder_prev = head->var_holder_prev;
+                var_holder_next = head;
+                var_holder_prev->var_holder_next = this;
+                head->var_holder_prev = this;
+            } else {
+                var_holder_prev = var_holder_next = this;
+            }
+        }
+        var->holder = this;
+    }
     inline void track_pending() {
         if (var && !var->is_finished() && holder_link.linked() && !pending_link.linked())
             runtime_holder_state().mark_pending(holder_link, pending_link, this);
@@ -197,7 +278,12 @@ struct VarHolder {
     // @pyjt(assign)
     // @attrs(return_self)
     VarHolder* assign(VarHolder* v);
-    VarHolder* assign_impl(VarHolder* v, bool preserve_grad_policy);
+    VarHolder* assign_impl(VarHolder* v, bool preserve_grad_policy, bool detached = false);
+    // Detach any view relationship and rebind this holder in place without
+    // writing through to a former view's base (used by Module.to/cpu/cuda).
+    // @pyjt(_rebind_detached)
+    // @attrs(return_self)
+    VarHolder* rebind_detached(VarHolder* v);
 
     /**
      * update parameter and global variable,
@@ -222,12 +308,21 @@ struct VarHolder {
     // @pyjt(swap)
     // @attrs(return_self)
     inline VarHolder* swap(VarHolder* v) {
+        if (v == this) return this;
         if (var->flag(VarFlags::_placement_published) || v->var->flag(VarFlags::_placement_published)) {
             var->set_flag(VarFlags::_placement_published);
             v->var->set_flag(VarFlags::_placement_published);
         }
+        const bool this_owned = var_holder_prev != nullptr;
+        const bool v_owned = v->var_holder_prev != nullptr;
+        release_holder(); v->release_holder();
+        if (var != v->var) {
+            if (view) view->physical_root_bytes = -1;
+            if (v->view) v->view->physical_root_bytes = -1;
+        }
         std::swap(var, v->var);
-        own_holder(); v->own_holder();
+        if (this_owned) own_holder();
+        if (v_owned) v->own_holder();
         track_pending(); v->track_pending();
         return this; 
     };
@@ -252,6 +347,10 @@ struct VarHolder {
      * (see ``location``): a Var migrated to host memory keeps the device it
      * belongs to and goes back to it.
      */
+    // Native read-only state, independent of Python attributes.
+    // @pyjt(__get___is_meta)
+    inline bool is_meta() { return var->is_meta; }
+
     // @pyjt(__get__device_id)
     inline int device_id() { return var->device_id; }
 
@@ -274,6 +373,7 @@ struct VarHolder {
 
     // @pyjt(location)
     inline string location() {
+        if (var->is_meta) return "meta";
         if (var->flag(VarFlags::_is_swapped))
             return "disk";
         if (var->mem_ptr == nullptr)
@@ -315,7 +415,7 @@ struct VarHolder {
     inline VarHolder* migrate_to_gpu_() {
         sync(true, false);
         #ifdef HAS_ACCELERATOR
-        migrate_to_gpu(var, get_allocator());
+        migrate_to_gpu(var, device_migration_allocator());
         #endif
         return this;
     }
@@ -347,6 +447,7 @@ struct VarHolder {
      */
     // @pyjt(numel)
     inline int64 numel() {
+        if (PREDICT_BRANCH_NOT_TAKEN(var_has_dynamic_shape(var))) resolve_dynamic_shape();
         return var->num;
     }
 
@@ -355,6 +456,7 @@ struct VarHolder {
      */
     // @pyjt(__get__nbytes)
     inline int64 nbytes() {
+        if (PREDICT_BRANCH_NOT_TAKEN(var_has_dynamic_shape(var))) resolve_dynamic_shape();
         return var->num * var->dsize();
     }
 
@@ -481,6 +583,7 @@ struct VarHolder {
      */
     // @pyjt(__get__shape)
     inline NanoVector shape() {
+        if (PREDICT_BRANCH_NOT_TAKEN(var_has_dynamic_shape(var))) resolve_dynamic_shape();
         return var->shape;
     }
 
@@ -542,18 +645,38 @@ struct VarHolder {
     // @pyjt(_try_indexed_storage_write)
     bool try_indexed_storage_write(VarHolder* values, vector<VarHolder*>&& indices,
                                    NanoVector axes);
+    // @pyjt(_try_slice_fill_write)
+    bool try_slice_fill_write(NanoVector starts, NanoVector lens, NanoVector steps,
+                              float64 fill_val);
 private:
     // One logical user copy may update several retained physical view buffers.
     // The ledger is local to that transaction, never shared by reentrant calls.
     void record_inplace_write_impl(
         std::unordered_set<std::shared_ptr<uint64>>* logical_versions);
     void copy_into_impl(VarHolder* src, bool sync_src,
-        std::unordered_set<std::shared_ptr<uint64>>* logical_versions);
+        std::unordered_set<std::shared_ptr<uint64>>* logical_versions,
+        bool check_autograd = true);
+    bool copy_view_into_impl(VarHolder* src, bool check_autograd = true);
 public:
     void observe_alias_history();
     Var* grad_input();
     // @pyjt(_storage_data_alias)
     VarHolder* storage_data_alias();
+    // @pyjt(_strided_view)
+    VarHolder* strided_view(NanoVector shape, NanoVector strides, int64 storage_offset);
+    // @pyjt(_strided_view_from)
+    VarHolder* strided_view_from(
+        VarHolder* grad_src, NanoVector shape, NanoVector strides, int64 storage_offset,
+        NanoVector self_strides, int64 self_offset);
+    // @pyjt(_strided_view_in_allocation)
+    VarHolder* strided_view_in_allocation(
+        NanoVector shape, NanoVector strides, int64 storage_offset,
+        NanoVector self_strides, int64 self_offset, int64 allocation_numel);
+    // Exact logical backing extent in bytes, before dtype element rounding.
+    // @pyjt(_physical_storage_nbytes)
+    int64 physical_storage_nbytes();
+    // @pyjt(_physical_storage_numel)
+    int64 physical_storage_numel();
 
     /** 
      * enable the gradient calculation for the Var.
@@ -650,6 +773,23 @@ public:
         return {uint64(var->id), token->identity, token->value.load(std::memory_order_relaxed)};
     }
 
+    // Resolve provisional dynamic shape or deferred storage layout before
+    // capturing an external Python saved-version snapshot (no-op for static tensors).
+    // @pyjt(_resolve_dynamic_layout_if_needed)
+    inline void resolve_dynamic_layout_if_needed() {
+        if (PREDICT_BRANCH_NOT_TAKEN(var->has_dynamic_shape() || var->has_unresolved_storage_layout()))
+            resolve_dynamic_layout();
+    }
+
+    // Pending views and expressions can be tagged before materialization.
+    // An empty guard never matches a saved_storage_version().
+    // @pyjt(_host_cache_version)
+    inline vector<uint64> host_cache_version() {
+        auto token = var->storage_version_token();
+        if (token->externally_visible.load(std::memory_order_relaxed)) return {};
+        return {uint64(var->id), token->identity, token->value.load(std::memory_order_relaxed)};
+    }
+
     // @pyjt(_step_guarded_storage_version)
     vector<uint64> step_guarded_storage_version();
 
@@ -658,11 +798,15 @@ public:
 
     // @pyjt(__get___storage_address)
     inline uint64 storage_address() {
+        if (var->is_meta) return 0;
         // Materialize the tensor in its current placement without migrating
         // it merely to observe the first element's address.
         sync(true, false);
         var->storage_version_token()->externally_visible.store(true, std::memory_order_relaxed);
-        return (uint64)var->mem_ptr;
+        return var->mem_ptr
+            ? reinterpret_cast<uint64>(var->mem_ptr)
+                + (var->storage_span_bytes() == 0 ? var->storage_offset_bytes : 0)
+            : 0;
     }
 
     /**
@@ -680,16 +824,52 @@ public:
      * ambient one.
      */
     inline int migration_device() {
+        if (var->placement.explicit_backend) {
+            if (var->placement.device.backend == BackendId::Cpu) return -1;
+            return var->placement.device.index;
+        }
         int device = (int)var->device_id;
         return device < 0 ? current_device() : device;
+    }
+
+    inline Allocator* device_migration_allocator() {
+        #ifdef HAS_ACCELERATOR
+        if (var->placement.explicit_backend) {
+            USER_CHECK(var->placement.device.backend != BackendId::Cpu)
+                << "Cannot acquire accelerator device pointer for an explicitly CPU tensor";
+            return get_allocator(var->placement.device, false);
+        }
+        int dev = migration_device();
+        USER_CHECK(dev >= 0) << "No active accelerator device for device pointer";
+        return get_allocator({accelerator_backend_id(), dev}, false);
+        #else
+        USER_ERROR << "Accelerator backend is unavailable";
+        return nullptr;
+        #endif
+    }
+
+    inline bool resident_on_target_accelerator() {
+        #ifdef HAS_ACCELERATOR
+        if (!var->allocator || !var->allocator->is_cuda()) return false;
+        if (var->placement.explicit_backend && var->placement.device.backend == BackendId::Cpu)
+            return false;
+        int expected = migration_device();
+        return expected < 0 || var->allocator->device() < 0
+            || var->allocator->device() == expected;
+        #else
+        return false;
+        #endif
     }
 
     // @pyjt(__get__device_raw_ptr)
     inline uint64 device_raw_ptr() {
         sync(true, false);
         #ifdef HAS_ACCELERATOR
-        if (!var->allocator->is_cuda())
-            migrate_to_gpu(var, get_allocator(migration_device(), false));
+        if (var->size > 0 && !resident_on_target_accelerator())
+            migrate_to_gpu(var, device_migration_allocator());
+        if (var->size > 0)
+            USER_CHECK(resident_on_target_accelerator())
+                << "Tensor storage is not resident on the target accelerator device";
         #endif
         var->storage_version_token()->externally_visible.store(true, std::memory_order_relaxed);
         return (uint64)var->mem_ptr;
@@ -723,8 +903,11 @@ public:
     inline uint64 device_ptr_ready() {
         if (!var->mem_ptr) sync(true, false);
         #ifdef HAS_ACCELERATOR
-        if (!var->allocator->is_cuda())
-            migrate_to_gpu(var, get_allocator(migration_device(), false));
+        if (var->size > 0 && !resident_on_target_accelerator())
+            migrate_to_gpu(var, device_migration_allocator());
+        if (var->size > 0)
+            USER_CHECK(resident_on_target_accelerator())
+                << "Tensor storage is not resident on the target accelerator device";
         #endif
         var->storage_version_token()->externally_visible.store(true, std::memory_order_relaxed);
         return (uint64)var->mem_ptr;
@@ -814,6 +997,11 @@ public:
     // Keep contiguous CUDA bool storage and its physical aliases in place.
     // @pyjt(_try_fill_bool_cuda)
     bool try_fill_bool_cuda(bool value);
+
+    // Zero contiguous CUDA numeric/bool storage and its physical aliases in place
+    // via a stream-ordered memset without constructing a temporary source Var.
+    // @pyjt(_try_fill_zero_cuda)
+    bool try_fill_zero_cuda();
 
     /**
         No-grad frontend writeback when retained views include materialized
@@ -920,11 +1108,14 @@ public:
         USER_CHECK(!var->is_finished()) << "_add_dependency requires an unexecuted tensor";
         auto a = var->input();
         var->input()->add_inputs(b);
-        auto edge = a->_inputs.end();
-        for (int i=0; i<b.size(); i++) {
-            edge = std::prev(edge);
-            // set -1 mean this is a control dependency edge
-            edge->reverse().index = -1;
+        {
+            std::lock_guard<GraphMutationMutex> guard(graph_mutation_mutex());
+            auto edge = a->_inputs.end();
+            for (int i=0; i<b.size(); i++) {
+                edge = std::prev(edge);
+                // set -1 mean this is a control dependency edge
+                edge->mark_control();
+            }
         }
         return this;
     }
@@ -952,21 +1143,31 @@ public:
     VarHolder* set_storage_view_of(VarHolder* base, bool expand);
     // @pyjt(_set_dtype_view_of)
     // @attrs(return_self)
-    VarHolder* set_dtype_view_of(VarHolder* base);
+    VarHolder* set_dtype_view_of(VarHolder* base, bool preserve_grad=false);
     // @pyjt(_storage_is_contiguous)
     bool storage_is_contiguous() { return var->is_contiguous(); }
     // Whether a step capture holds this Var as the state it replays; an
     // in-place update then writes into it rather than beside it.
     // @pyjt(_capture_owned)
     bool capture_owned() { return var->capture_owners != 0; }
+    // Mark a GraphReplay / StepCapture / GraphedModule dynamic input leaf so
+    // backend static-weight layout caches never freeze its storage.
+    // @pyjt(_mark_capture_dynamic)
+    void mark_capture_dynamic() { var->set_flag(VarFlags::_capture_dynamic_input, 1); }
     // Read-only operand for a native kernel that honors the original strides.
     // @pyjt(_physical_storage_window)
     VarHolder* physical_storage_window();
 
     // @pyjt(_storage_offset)
-    int64 storage_offset() { return var->storage_offset_bytes / var->dsize(); }
+    int64 storage_offset() {
+        if (PREDICT_BRANCH_NOT_TAKEN(var->has_dynamic_shape() || var->has_unresolved_storage_layout()))
+            resolve_dynamic_layout();
+        return var->storage_offset_bytes / var->dsize();
+    }
     // @pyjt(_storage_strides)
     NanoVector get_storage_strides() {
+        if (PREDICT_BRANCH_NOT_TAKEN(var->has_dynamic_shape() || var->has_unresolved_storage_layout()))
+            resolve_dynamic_layout();
         NanoVector strides;
         for (uint i=0; i<var->shape.size(); ++i) strides.push_back(var->storage_stride(i));
         return strides;
@@ -977,6 +1178,12 @@ public:
 
     // @pyjt(_transpose_view_base)
     VarHolder* transpose_view_base();
+
+    // @pyjt(_is_pending_last2_transpose)
+    bool is_pending_last2_transpose();
+
+    // @pyjt(_pending_last2_transpose_base)
+    VarHolder* pending_last2_transpose_base();
 
     /**
      * The axes of this view's last step when it is a transpose, else empty.
@@ -1054,6 +1261,11 @@ public:
     // @pyjt(_producer_op)
     string producer_op();
 
+    // Whether this unfinished tensor is produced by an untransposed, unit-alpha
+    // batched matmul (`A @ B`).
+    // @pyjt(_producer_is_plain_bmm)
+    bool producer_is_plain_bmm();
+
     inline bool is_view() { return view && view->base; }
 
     // A view stays a view after its weak writeback owner has died.
@@ -1086,7 +1298,7 @@ public:
     // the first one alone when a holder is re-pointed.
     void drop_view();
     void orphan_views();
-    void attach_view(VarHolder* base, VarViewStep step);
+    void attach_view(VarHolder* base, VarViewStep step, VarHolder* grad_source = nullptr);
     void refresh_transpose_views(bool preserve_grad_policy = true, VarView* only = nullptr, bool preserve_copy_storage=false);
 };
 
@@ -1104,6 +1316,10 @@ int64 step_scalar_epoch();
 // @pyjt(_state_capture_active)
 bool state_capture_active();
 void note_shape_readback();
+// @pyjt(_eager_other_dispatch_count)
+int64 eager_other_dispatch_count();
+// @pyjt(_eager_storage_view_count)
+int64 eager_storage_view_count();
 
 /**
     Start recording which live holders get rebound to a different Var.
@@ -1130,6 +1346,12 @@ PyObject* state_capture_end();
 
 // @pyjt(sync)
 void sync(const vector<VarHolder*>& vh=vector<VarHolder*>(), bool device_sync=false, bool weak_sync=true);
+// @pyjt(_sync_async)
+void sync_async(const vector<VarHolder*>& vh);
+// @pyjt(_sync_before_backward)
+void sync_before_backward(const vector<VarHolder*>& vh, VarHolder* loss);
+// @pyjt(_flush_after_step)
+void flush_after_step(const vector<VarHolder*>& vh);
 // @pyjt(fetch_sync)
 vector<ArrayArgs> fetch_sync(const vector<VarHolder*>& vh);
 
@@ -1169,6 +1391,9 @@ int first_finished(const vector<VarHolder*>& vars);
  */
 // @pyjt(_copy_into_async)
 void copy_into_async(VarHolder* dst, VarHolder* src);
+
+// @pyjt(_copy_prefix_async)
+void copy_prefix_async(VarHolder* dst, VarHolder* src);
 
 /** Host-wait for copies into dst's allocation, including aliases, then release
  * retained storage. Does not synchronize unrelated compute or a whole device.
@@ -1235,6 +1460,10 @@ void schedule_pending_from_python(VarHolder* holder);
 // @pyjt(submit_pending)
 void submit_pending(VarHolder* holder);
 
+// Fast check whether any pending graph work, async execution, or fetch is active.
+// @pyjt(_has_pending_graph)
+bool has_pending_graph();
+
 inline vector<Var*> convert(const vector<VarHolder*>& vhs) {
     vector<Var*> v;
     v.reserve(vhs.size());
@@ -1273,5 +1502,16 @@ inline VarHolder* wrap_var_addr(int64 addr) {
 
 // @pyjt(reuse_np_array)
 VarHolder* reuse_np_array(PyObject* obj);
+
+// Diagnostic counters for pooled VarStorage lifecycle:
+// [promotions, live_count, final_releases].
+// @pyjt(_var_storage_stats)
+inline vector<int64> _var_storage_stats() {
+    return {
+        var_storage_promotions(),
+        var_storage_live_count(),
+        var_storage_final_releases(),
+    };
+}
 
 } // jittor

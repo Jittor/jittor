@@ -74,6 +74,19 @@ class NLLLoss(_FunctionalLoss):
     argument_order = ("weight", "size_average", "ignore_index")
 
 
+class PoissonNLLLoss(_FunctionalLoss):
+    functional_name = "poisson_nll_loss"
+    defaults = (
+        ("log_input", True),
+        ("full", False),
+        ("size_average", None),
+        ("eps", 1e-8),
+        ("reduce", None),
+        ("reduction", "mean"),
+    )
+    argument_order = ("log_input", "full", "size_average", "eps", "reduce", "reduction")
+
+
 class PixelShuffle(Module):
     def __init__(self, factor):
         super().__init__()
@@ -89,4 +102,4 @@ class PixelUnshuffle(PixelShuffle):
 
 
 LOSS_CLASSES = (HuberLoss, SmoothL1Loss, MarginRankingLoss, CosineEmbeddingLoss,
-                GaussianNLLLoss, NLLLoss)
+                GaussianNLLLoss, NLLLoss, PoissonNLLLoss)

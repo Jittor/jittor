@@ -8,6 +8,9 @@
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
 #pragma once
+#include <algorithm>
+#include <thread>
+#include <vector>
 #include "bindings/pyjt/py_obj_holder.h"
 #include "bindings/pyjt/py_dtype.h"
 #include "bindings/pyjt/kernel_func.h"
@@ -26,6 +29,8 @@
 #endif
 
 namespace jittor {
+
+DECLARE_FLAG(int, auto_convert_64_to_32);
 
 template<class T>
 struct vector_to_tuple {
@@ -512,15 +517,86 @@ DEF_IS(ArrayArgs, PyObject*) to_py_object(const T& a) {
     };
     if (a.dtype == ns_bfloat16) {
         // simple cast bfloat16 to float32
-        auto ptr = (uint16*)a.ptr;
+        auto ptr = (const uint16*)a.ptr;
         auto ptr2 = (uint32*)arr->data;
         int64 num = size/4;
-        for (int64 i=0; i<num; i++) {
-            ptr2[i] = ptr[offset(i)]<<16;
+        if (!a.storage_strides.size()) {
+            constexpr int64 kMinParallelElems = 65536;
+            if (num >= kMinParallelElems) {
+                unsigned hw = std::thread::hardware_concurrency();
+                int nthreads = (int)std::min<int64>(
+                    std::max<unsigned>(1, std::min<unsigned>(hw ? hw : 4, 16)),
+                    num / kMinParallelElems);
+                if (nthreads > 1) {
+                    struct ThreadJoinGuard {
+                        std::vector<std::thread>& threads;
+                        ~ThreadJoinGuard() {
+                            for (auto& th : threads)
+                                if (th.joinable()) th.join();
+                        }
+                    };
+                    std::vector<std::thread> threads;
+                    threads.reserve(nthreads - 1);
+                    ThreadJoinGuard guard{threads};
+                    int64 chunk = (num + nthreads - 1) / nthreads;
+                    auto worker = [ptr, ptr2](int64 begin, int64 end) {
+                        for (int64 i = begin; i < end; ++i)
+                            ptr2[i] = uint32(ptr[i]) << 16;
+                    };
+                    for (int t = 1; t < nthreads; ++t) {
+                        int64 b = t * chunk;
+                        int64 e = std::min(b + chunk, num);
+                        if (b < e) threads.emplace_back(worker, b, e);
+                    }
+                    worker(0, std::min(chunk, num));
+                } else {
+                    for (int64 i = 0; i < num; ++i) ptr2[i] = uint32(ptr[i]) << 16;
+                }
+            } else {
+                for (int64 i = 0; i < num; ++i) ptr2[i] = uint32(ptr[i]) << 16;
+            }
+        } else {
+            for (int64 i=0; i<num; i++) {
+                ptr2[i] = uint32(ptr[offset(i)])<<16;
+            }
         }
     } else {
         if (!a.storage_strides.size()) {
-            memcpy((void*)arr->data, (void*)a.ptr, size);
+            constexpr int64 kMinParallelBytes = 1 << 20;
+            if (size >= kMinParallelBytes) {
+                unsigned hw = std::thread::hardware_concurrency();
+                int nthreads = (int)std::min<int64>(
+                    std::max<unsigned>(1, std::min<unsigned>(hw ? hw : 4, 16)),
+                    size / kMinParallelBytes);
+                if (nthreads > 1) {
+                    const char* src = (const char*)a.ptr;
+                    char* dst = (char*)arr->data;
+                    struct ThreadJoinGuard {
+                        std::vector<std::thread>& threads;
+                        ~ThreadJoinGuard() {
+                            for (auto& th : threads)
+                                if (th.joinable()) th.join();
+                        }
+                    };
+                    std::vector<std::thread> threads;
+                    threads.reserve(nthreads - 1);
+                    ThreadJoinGuard guard{threads};
+                    int64 chunk = ((size + nthreads - 1) / nthreads + 63) & ~int64(63);
+                    auto worker = [src, dst](int64 begin, int64 end) {
+                        memcpy(dst + begin, src + begin, (size_t)(end - begin));
+                    };
+                    for (int t = 1; t < nthreads; ++t) {
+                        int64 b = t * chunk;
+                        int64 e = std::min(b + chunk, size);
+                        if (b < e) threads.emplace_back(worker, b, e);
+                    }
+                    worker(0, std::min(chunk, size));
+                } else {
+                    memcpy((void*)arr->data, (void*)a.ptr, size);
+                }
+            } else {
+                memcpy((void*)arr->data, (void*)a.ptr, size);
+            }
         } else {
             const auto bytes = a.dtype.dsize();
             for (int64 i=0; i<size/bytes; ++i)
@@ -528,6 +604,44 @@ DEF_IS(ArrayArgs, PyObject*) to_py_object(const T& a) {
         }
     }
     return obj.release();
+}
+
+DEF_IS(ArrayArgs, PyObject*) to_py_object(T&& a) {
+    if (a.buffer && a.ptr == a.buffer.get()
+            && !a.storage_strides.size() && a.dtype != ns_bfloat16) {
+        int nd = a.shape.size();
+#if defined(__linux__) || defined(_WIN32)
+        STACK_ALLOC(int64_t, dims, nd ? nd : 1);
+#elif defined(__APPLE__)
+        long dims[nd ? nd : 1];
+#endif
+        int64 num = 1;
+        for (int i = 0; i < nd; i++) {
+            dims[i] = a.shape[i];
+            num *= a.shape[i];
+        }
+        if (num > 0) {
+            char* owned = a.buffer.release();
+            a.ptr = nullptr;
+            PyObjHolder cap(PyCapsule_New(owned, nullptr, [](PyObject* c) {
+                delete[] static_cast<char*>(PyCapsule_GetPointer(c, nullptr));
+            }));
+            if (!cap.obj) {
+                delete[] owned;
+                return nullptr;
+            }
+            PyObjHolder obj(PyArray_New(
+                PyArray_Type, nd, dims, get_typenum(a.dtype),
+                NULL, owned, 0, NPY_ARRAY_C_CONTIGUOUS | NPY_ARRAY_WRITEABLE, NULL));
+            if (!obj.obj) return nullptr;
+            // PyArray_SetBaseObject steals a reference to its second argument
+            // unconditionally, including when returning -1 on error.
+            PyObject* cap_raw = cap.release();
+            if (PyArray_SetBaseObject(obj.obj, cap_raw) != 0) return nullptr;
+            return obj.release();
+        }
+    }
+    return to_py_object(static_cast<const ArrayArgs&>(a));
 }
 
 // A scalar converted here may be held by the caller across arbitrary work --
@@ -572,12 +686,12 @@ DEF_IS(ArrayArgs, T) from_py_object(PyObject* obj) {
         _fill_scalar_array_args(args, (int8)is_true, ns_bool);
         return args;
     }
-    // A complex scalar. jittor's complex support is complex64 throughout --
-    // binary_dtype_infer returns ns_complex64 for every complex combination --
-    // so narrow here the same way a python float becomes float32 above.
-    // This has to precede the numpy scalar path: numpy's complex128 is a
-    // subclass of python complex, and NPY_CDOUBLE has no NanoString.
-    if (PyComplex_Check(obj)) {
+    // A Python complex scalar narrows to complex64 here just as Python float
+    // narrows to float32. NumPy complex128 scalars are subclasses of Python
+    // complex and go through the NumPy array branch below so they keep
+    // ns_complex128, matching np.float64.
+    if (PyComplex_CheckExact(obj)
+            || (PyComplex_Check(obj) && !PyObject_TypeCheck(obj, PyNumberArrType_Type))) {
         T args;
         args.buffer.reset(new char[sizeof(float32) * 2]);
         auto* p = (float32*)args.buffer.get();
@@ -594,6 +708,7 @@ DEF_IS(ArrayArgs, T) from_py_object(PyObject* obj) {
     }
     // PyArray_Type (including ndarray subclasses), list, or numpy number scalar
     const bool is_ndarray = PyObject_TypeCheck(obj, PyArray_Type);
+    const bool is_numpy_scalar = !is_ndarray && PyObject_TypeCheck(obj, PyNumberArrType_Type);
     PyObjHolder holder;
     PyObject* src_obj = obj;
     if (!is_ndarray) {
@@ -634,7 +749,8 @@ DEF_IS(ArrayArgs, T) from_py_object(PyObject* obj) {
             ));
             ASSERT(0 == PyArray_CopyInto(dst.obj, src_obj));
         }
-        if (!is_ndarray && args.dtype.dsize()==8 && !args.dtype.is_complex()) {
+        if (!is_ndarray && !(is_numpy_scalar && !auto_convert_64_to_32)
+                && args.dtype.dsize()==8 && !args.dtype.is_complex()) {
             // convert to 32bit
             auto num = size/8;
             if (args.dtype.is_int()) {

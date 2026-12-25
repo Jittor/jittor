@@ -38,9 +38,11 @@ unordered_map<string,string> common_op_type_cuda_map = {
     // so a float64 input was narrowed to float before rounding and every
     // bit past the 24th was lost (round(12345678901234.5) came back as
     // 12345679020032). Anything wider than float32 goes through ::rint.
-    {"round", "@if(@strcmp($1,float32)==0,(($1) ::rintf(($1)($2))),(($1) ::rint((double)($2))))"},
-    {"floor", "@if(@strcmp($1,float32)==0,(($1) ::floorf(($2))),(($1) ::floor(($2))))"},
-    {"ceil", "@if(@strcmp($1,float32)==0,(($1) ::ceilf(($2))),(($1) ::ceil(($2))))"},
+    // Integral types are already exact integers: keep identity so int64/uint64
+    // values beyond 2^53 never lose low bits via a double round-trip.
+    {"round", "@if(@strcmp($1,float32)==0,(($1) ::rintf(($1)($2))),@if(@strcmp($1,float64)==0,(($1) ::rint((double)($2))),($1)($2)))"},
+    {"floor", "@if(@strcmp($1,float32)==0,(($1) ::floorf(($2))),@if(@strcmp($1,float64)==0,(($1) ::floor((double)($2))),($1)($2)))"},
+    {"ceil", "@if(@strcmp($1,float32)==0,(($1) ::ceilf(($2))),@if(@strcmp($1,float64)==0,(($1) ::ceil((double)($2))),($1)($2)))"},
     {"round_int", "(($1) ::roundf(($2)))"},
     {"floor_int", "(($1) ::floorf(($2)))"},
     {"ceil_int", "(($1) ::ceilf(($2)))"},
@@ -112,13 +114,11 @@ struct CommonOpType : OpByType {
             {"log1p", "(($1)std::log1p(($1)($2)))"},
             {"exp", "std::exp(($1)($2))"},
             {"sqrt", "std::sqrt(($1)($2))"},
-            // half-to-even, matching numpy/torch -- see the CUDA table.
-            // std::nearbyint keeps std::round's integral overload, so an
-            // integer input still widens to double instead of going
-            // ambiguous between the float and double spellings.
-            {"round", "(($1)std::nearbyint(($2)))"},
-            {"floor", "(($1)std::floor(($2)))"},
-            {"ceil", "(($1)std::ceil(($2)))"},
+            // half-to-even for floats; identity for integers so int64/uint64
+            // values above 2^53 never round through double.
+            {"round", "@if(@strcmp($1,float32)==0,(($1)std::nearbyint((float)($2))),@if(@strcmp($1,float64)==0,(($1)std::nearbyint((double)($2))),($1)($2)))"},
+            {"floor", "@if(@strcmp($1,float32)==0,(($1)std::floor((float)($2))),@if(@strcmp($1,float64)==0,(($1)std::floor((double)($2))),($1)($2)))"},
+            {"ceil", "@if(@strcmp($1,float32)==0,(($1)std::ceil((float)($2))),@if(@strcmp($1,float64)==0,(($1)std::ceil((double)($2))),($1)($2)))"},
             {"round_int", "(($1)std::round(($2)))"},
             {"floor_int", "(($1)std::floor(($2)))"},
             {"ceil_int", "(($1)std::ceil(($2)))"},

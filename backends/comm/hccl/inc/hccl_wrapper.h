@@ -104,8 +104,9 @@ nothing (which used to be a confusing compile error inside generated code).
 /**
 Whether a collective still brackets itself with a full device+stream sync.
 
-`JT_HCCL_COLLECTIVE_SYNC=full` (the default) keeps the historical behaviour;
-`stream-order` drops the syncs and relies on stream ordering instead. Read once
+`JT_HCCL_COLLECTIVE_SYNC=stream-order` (the default) relies on ACL stream
+ordering instead of bracketing every collective with four host syncs;
+`JT_HCCL_COLLECTIVE_SYNC=full` restores the historical behaviour. Read once
 and cached.
 
 **Why this is a switch and not a deletion.** Every HCCL collective used to
@@ -144,5 +145,13 @@ inline void hccl_collective_end() {
         ACLCHECK(aclrtSynchronizeStream(aclstream));
     }
 }
+
+    // Fast in-place DDP multi-bucket all-reduce (pack -> HcclAllReduce(SUM) ->
+    // in-place scale -> unpack) with double-buffered comm-stream overlap when
+    // stream-order sync is active. Returns true if handled in C++, or false
+    // (before launching any collective) so all ranks fall back to Python.
+    struct VarHolder;
+    // @pyjt(hccl_ddp_all_reduce_buckets)
+    bool hccl_ddp_all_reduce_buckets(vector<VarHolder*> flat_grads, vector<int> bucket_sizes, double inv_world, int group_id=0);
 
 } // jittor

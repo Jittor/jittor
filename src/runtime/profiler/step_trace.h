@@ -81,6 +81,11 @@ void step_trace_set_correlation(int64 push_fn, int64 pop_fn);
 /// returns `{buffer_requested_cb, buffer_completed_cb}`.
 // @pyjt(step_trace_cupti_init)
 vector<int64> step_trace_cupti_init(int64 get_next_record_fn, int64 get_dropped_fn);
+/// Validate and record the loaded CUPTI library's `cuptiGetVersion()` ABI
+/// number against the struct field offsets parsed in `cupti_buffer_completed`.
+/// Returns true if verified compatible.
+// @pyjt(step_trace_cupti_set_version)
+bool step_trace_cupti_set_version(int64 version);
 /// Clear collected CUPTI activity records and pre-warm spare buffers.
 // @pyjt(step_trace_cupti_reset)
 void step_trace_cupti_reset();
@@ -138,6 +143,15 @@ struct StepTraceOpScope {
     ~StepTraceOpScope();
     void named(Op* op, bool is_fused, int device);
     void allocated();
+};
+
+// Around direct C++ device launches outside the executor (copy_into, fill_zero,
+// eager NVRTC/cuBLAS fast paths): one predictable relaxed load when inactive,
+// and an `ok_op` record with CUPTI correlation + Python call site when active.
+struct StepTraceDirectOpScope {
+    int64 seq = -1;
+    StepTraceDirectOpScope(const char* name, int device, int64 out_bytes = 0);
+    ~StepTraceDirectOpScope();
 };
 
 // Around JIT compilation: charges the time to the operator being launched on

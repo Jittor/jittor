@@ -4,10 +4,14 @@ from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 import numpy as np
 
 import jittor as jt
-from jittor._runtime.dispatch import dispatch_context, try_dispatch
+from jittor._runtime.dispatch import _is_registered, backend_op, dispatch_context, try_dispatch
 from jittor.nn.functional._layout import channels_last_source
 
 from ... import _arg_policy
+
+
+_BACKEND_UNARY_EXT = backend_op("unary_ext")
+_BACKEND_PRELU = backend_op("prelu")
 
 
 _INPLACE_CONSEQUENCE = (
@@ -64,12 +68,20 @@ def offer_activation(y, build, residual=None, storage=None):
         y.__dict__["_residual_offer"] = _OfferLease(keys)
 
 
-def _fused_activation(x, act):
+def _fused_activation(x, act, *, inplace=False):
     """``act(x)`` from the pass that makes ``x``, if that pass offered it."""
     entry = getattr(x, "__dict__", {}).get("_fuse_activation")
     if entry is not None and entry[0] == x.id and not x.is_finished:
         _RESIDUAL_OFFERS.pop(entry[0], None)
         return entry[1](act)
+    # ROCm's native Linear shortcut returns an ordinary lazy tensor without
+    # Python attributes. Its provider defers the single-consumer check until
+    # execution planning, when subsequent residual uses are visible.
+    if (not inplace and _is_registered("linear_activation")
+            and jt.flags.no_grad and not jt.flags.amp_reg and isinstance(x, jt.Var) and not x.is_finished):
+        fused = try_dispatch("linear_activation", x, act)
+        if fused is not None:
+            return fused
     if not _RESIDUAL_OFFERS or x.is_finished:
         return None
     add, storage = x, False
@@ -104,6 +116,7 @@ def _fused_activation(x, act):
 
 _CUDA_EAGER_UNARY = getattr(jt.core, "_cuda_eager_unary", None)
 _CUDA_EAGER_SILU = getattr(jt.core, "_cuda_eager_silu", None)
+_ORIG_TRY_DISPATCH = try_dispatch
 
 
 def relu(x, inplace=False):
@@ -126,12 +139,14 @@ def relu(x, inplace=False):
         >>> nn.relu(a)
         jt.Var([0.        1.1338731 6.128115 ], dtype=float32)
     '''
-    if inplace:
+    is_inplace = bool(inplace)
+    if is_inplace:
         _arg_policy.ignored("jittor.nn.relu", "inplace", inplace,
                             _INPLACE_CONSEQUENCE)
+    inplace = is_inplace
     # A producer (linear, batch norm, etc.) that can fuse ReLU into its own pass
     # advertises an activation offer on its unexecuted output.
-    fused = _fused_activation(x, "relu")
+    fused = _fused_activation(x, "relu", inplace=inplace)
     if fused is not None:
         return fused
     if _CUDA_EAGER_UNARY is not None:
@@ -147,7 +162,7 @@ def relu(x, inplace=False):
     return jt.unary(x, "relu")
 
 
-def leaky_relu(x, scale=0.01, negative_slope=None, inplace=False):
+def leaky_relu(x, scale=0.01, inplace=False, *, negative_slope=None):
     # torch spells the slope `negative_slope` (+ an `inplace` flag); accept both.
     if negative_slope is not None:
         scale = negative_slope
@@ -176,13 +191,12 @@ def leaky_relu(x, scale=0.01, negative_slope=None, inplace=False):
     if inplace:
         _arg_policy.ignored("jittor.nn.leaky_relu", "inplace", inplace,
                             _INPLACE_CONSEQUENCE)
-    if _CUDA_EAGER_UNARY is not None:
-        eager = _CUDA_EAGER_UNARY(x, 39, float(scale))
-        if eager is not None:
-            return eager
     fast = try_dispatch("nn.leaky_relu", x, scale=scale, inplace=inplace)
     if fast is not None:
         return fast
+    res = _BACKEND_UNARY_EXT(x, 39, float(scale), 0.0, 0)
+    if res is not None:
+        return res
     return jt.ternary(x>0, x, x*scale)
 
 
@@ -227,27 +241,16 @@ def elu(x: jt.Var, alpha: float = 1.0) -> jt.Var:
         >>> nn.elu(a)
         jt.Var([-0.31873488 -0.6782155   2.128115  ], dtype=float32)
     '''
-    if _CUDA_EAGER_UNARY is not None:
-        eager = _CUDA_EAGER_UNARY(x, 31, float(alpha))
-        if eager is not None:
-            return eager
+    res = _BACKEND_UNARY_EXT(x, 31, float(alpha), 0.0, 0)
+    if res is not None:
+        return res
     from jittor.backends.cuda.kernels.math import pointwise_cuda as _pw_cuda  # noqa: F401
     fast = try_dispatch("nn.elu", x, alpha=alpha)
     if fast is not None:
         return fast
-    negative_x = jt.ternary(x > 0, 0.0, x)
-    return jt.ternary(x > 0, x, alpha * jt.expm1(negative_x))
-
-
-def _stable_expm1(x):
-    # Keep the leading sinh unhalved to retain even the smallest subnormal.
-    # The tail avoids cancellation between large negative sinh terms.
-    tail_x = jt.ternary(x < -1.0, x, -2.0)
-    near_x = jt.ternary(x < -1.0, -1.0, x)
-    half_sinh = jt.sinh(near_x * 0.5)
-    near = jt.sinh(near_x) + 2.0 * half_sinh * half_sinh
-    tail = jt.exp(tail_x) - 1.0
-    return jt.ternary(x < -1.0, tail, near)
+    le_zero = x <= 0
+    negative_x = jt.ternary(le_zero, x, 0.0)
+    return jt.ternary(le_zero, alpha * jt.expm1(negative_x), x)
 
 
 def sign(x: jt.Var) -> jt.Var:
@@ -261,6 +264,12 @@ def sign(x: jt.Var) -> jt.Var:
         >>> nn.sign(a)
         jt.Var([ 1.  0. -1.], dtype=float32)
     '''
+    res = _BACKEND_UNARY_EXT(x, 22, 0.0, 0.0, 0)
+    if res is not None:
+        return res
+    fast = try_dispatch("math.sign", x)
+    if fast is not None:
+        return fast
     one = jt.ones(x.shape)
     x = jt.ternary(x>0, one, x)
     return jt.ternary(x<0, -one, x)
@@ -319,6 +328,14 @@ def gelu(x, approximate='none'):
     fast = try_dispatch("nn.gelu.inference", x, approximate=approximate)
     if fast is not None:
         return _remember_gelu_operand(x, fast, approximate, materialized=True)
+    if approximate == 'none':
+        res = _BACKEND_UNARY_EXT(x, 37, 0.0, 0.0, 0)
+        if res is not None:
+            return res
+    if approximate == 'tanh':
+        res = _BACKEND_UNARY_EXT(x, 40, 0.0, 0.0, 0)
+        if res is not None:
+            return _remember_gelu_operand(x, res, approximate, materialized=False)
     if approximate == 'none' and _FAST_GELU is not None:
         # The body below, built natively when the frontend's binary operators
         # are bound and no "nn.gelu" kernel is registered; None otherwise.
@@ -475,7 +492,8 @@ def lt_swiglu_gate_up_train_cuda(x, w_gate, w_up):
 
 
 def _remember_silu_operand(x, output):
-    if int(x.placement_backend) == 1:
+    pb = int(x.placement_backend)
+    if pb == 1:
         if jt.flags.no_grad:
             if not x._storage_is_contiguous():
                 from jittor._runtime.step_capture import tracing
@@ -487,6 +505,15 @@ def _remember_silu_operand(x, output):
         elif (not jt.flags.amp_reg
               and _jittor_dtype_name(x.dtype) in ("float16", "bfloat16", "float32")
               and int(x.numel()) >= 65536):
+            output._jt_silu_operand = (
+                x, x.var_ptr, x._saved_storage_version(),
+                output.var_ptr, output._saved_storage_version(),
+            )
+    elif pb == 2:
+        if (not jt.flags.amp_reg
+                and _jittor_dtype_name(x.dtype) in ("float16", "bfloat16", "float32")
+                and (getattr(x, "_jt_chunk2_pair", None) is not None
+                     or not x._storage_is_contiguous())):
             output._jt_silu_operand = (
                 x, x.var_ptr, x._saved_storage_version(),
                 output.var_ptr, output._saved_storage_version(),
@@ -513,12 +540,14 @@ def silu(x, inplace=False):     # inplace: accepted for torch/mmcv compat, ignor
         >>> nn.silu(a)
         jt.Var([-0.15552104 -0.27603802  1.9016962 ], dtype=float32)
     '''
-    if inplace:
+    is_inplace = bool(inplace)
+    if is_inplace:
         _arg_policy.ignored("jittor.nn.silu", "inplace", inplace,
                             _INPLACE_CONSEQUENCE)
+    inplace = is_inplace
     # A normalization that can apply the activation in its own last pass
     # (group norm, see `group_norm_cuda.py`) says so on its unexecuted output.
-    fused = _fused_activation(x, "silu")
+    fused = _fused_activation(x, "silu", inplace=inplace)
     if fused is not None:
         return fused
     dtype_name = _jittor_dtype_name(x.dtype)
@@ -537,7 +566,16 @@ def silu(x, inplace=False):     # inplace: accepted for torch/mmcv compat, ignor
                         return cached
                 if len(cse_cap.pure_unary) >= 64:
                     cse_key = None
-    if (not jt.flags.amp_reg and (jt.flags.no_grad or x.is_stop_grad())
+    # Register lazily, then retain the shared dispatch entry for every backend.
+    from jittor.backends.cuda.kernels.nn.silu_cuda import _silu_no_grad_cuda
+    from jittor._runtime import dispatch as _jt_dispatch
+    _canonical_silu = getattr(_silu_no_grad_cuda, "__wrapped__", _silu_no_grad_cuda)
+    _silu_entries = _jt_dispatch._kernels.get(("nn.silu", "cuda"))
+    _silu_overridden = bool(_silu_entries and not (
+        len(_silu_entries) == 1
+        and getattr(_silu_entries[0], "implementation", None) is _canonical_silu
+    ))
+    if (not _silu_overridden and not jt.flags.amp_reg and (jt.flags.no_grad or x.is_stop_grad())
             and _CUDA_EAGER_SILU is not None
             and dtype_name in ("float32", "float16", "bfloat16")):
         eager = _CUDA_EAGER_SILU(x)
@@ -545,9 +583,11 @@ def silu(x, inplace=False):     # inplace: accepted for torch/mmcv compat, ignor
             if cse_key is not None:
                 cse_cap.pure_unary[cse_key] = (x, eager, tuple(eager._saved_storage_version()))
             return eager
-    # Register lazily, then retain the shared dispatch entry for every backend.
-    from jittor.backends.cuda.kernels.nn.silu_cuda import _silu_no_grad_cuda  # noqa: F401
     fast = try_dispatch("nn.silu", x, inplace=inplace)
+    if fast is None:
+        # The inference-opmath provider is the default after any user-supplied
+        # SiLU implementation and the normalization-fusion contract above.
+        fast = try_dispatch("nn.silu.inference", x)
     if fast is not None:
         result = fast if inplace else _remember_silu_operand(x, fast)
         if cse_key is not None:
@@ -562,6 +602,12 @@ def silu(x, inplace=False):     # inplace: accepted for torch/mmcv compat, ignor
             with jt.flag_scope(amp_reg=jt.amp_flags.disabled):
                 wide = x.float32()
                 result = (wide * wide.sigmoid()).cast(dtype)
+        elif jt.flags.no_grad or x.is_stop_grad():
+            # Match fast_silu's exact `xf / (1.0f + expf(-xf))` formula so
+            # vertically fused half-precision inference is bit-exact across
+            # all 65,536 FP16/BF16 bit patterns.
+            wide = x.float32()
+            result = (wide / ((-wide).exp() + 1.0)).cast(dtype)
         else:
             wide = x.float32()
             result = (wide * wide.sigmoid()).cast(dtype)
@@ -594,14 +640,30 @@ def prelu(x, weight):
         value per input channel (broadcast over dim 1).
     :type weight: jt.Var or float
     '''
+    if (isinstance(weight, jt.Var) and weight.ndim <= 1
+            and (weight.numel() == 1 or (x.ndim >= 2 and weight.numel() == x.size(1)))):
+        res = _BACKEND_PRELU(x, weight)
+        if res is not None:
+            return res
+        fast = try_dispatch("nn.prelu", x, weight)
+        if fast is not None:
+            return fast
     if isinstance(weight, jt.Var) and weight.numel() != 1:
-        assert weight.numel() == x.size(1), \
-            "weight (number of parameters) does not match input channels in prelu"
-        dims = [i for i in range(x.ndim) if i != 1]
-        w = weight.broadcast(x, dims)
+        if x.ndim == 0:
+            raise ValueError(
+                f"prelu: weight with {weight.numel()} parameters cannot be applied to a 0-D input"
+            )
+        ch_dim = 0 if x.ndim == 1 else 1
+        if weight.numel() != x.size(ch_dim):
+            raise jt.JittorShapeError(
+                f"prelu: weight has {weight.numel()} parameters, but expected 1 or {x.size(ch_dim)} "
+                f"to match input shape {list(x.shape)}"
+            )
+        dims = [i for i in range(x.ndim) if i != ch_dim]
+        w = weight.broadcast(x, dims) if dims else weight
     else:
         w = weight
-    return jt.maximum(0, x) + w * jt.minimum(0, x)
+    return jt.ternary(x > 0, x, w * x)
 
 
 def _hard_activation_low_precision(x, swish):
@@ -624,6 +686,12 @@ def hardswish(x):
         x \\cdot (x + 3) / 6, & \\text{otherwise}
         \\end{cases}
     '''
+    res = _BACKEND_UNARY_EXT(x, 28, 0.0, 0.0, 0)
+    if res is not None:
+        return res
+    fast = try_dispatch("nn.hardswish", x)
+    if fast is not None:
+        return fast
     if _jittor_dtype_name(x.dtype) in ("float16", "bfloat16"):
         return _hard_activation_low_precision(x, swish=True)
     if _CUDA_EAGER_UNARY is not None:
@@ -643,13 +711,21 @@ def hardsigmoid(x):
         x / 6 + 1/2, & \\text{otherwise}
         \\end{cases}
     '''
+    res = _BACKEND_UNARY_EXT(x, 29, 0.0, 0.0, 0)
+    if res is not None:
+        return res
+    fast = try_dispatch("nn.hardsigmoid", x)
+    if fast is not None:
+        return fast
     if _jittor_dtype_name(x.dtype) in ("float16", "bfloat16"):
         return _hard_activation_low_precision(x, swish=False)
     if _CUDA_EAGER_UNARY is not None:
         eager = _CUDA_EAGER_UNARY(x, 29)
         if eager is not None:
             return eager
-    return jt.clamp(x / 6 + 0.5, min_v=0.0, max_v=1.0)
+    # Match fast_unary_ext's `(x + 3.0f) * (1.0f / 6.0f)` order to avoid
+    # catastrophic cancellation near x = -3 (e.g. nextafter(-3, 0)).
+    return jt.clamp(x + 3.0, min_v=0.0, max_v=6.0) * (1.0 / 6.0)
 
 
 def rrelu(x, lower=1./8, upper=1./3, training=False):
@@ -678,13 +754,12 @@ def get_init_var_rand(shape, dtype):
 
 
 def softplus(x, beta=1.0, threshold=20.0):
-    if _CUDA_EAGER_UNARY is not None:
-        eager = _CUDA_EAGER_UNARY(x, 34, float(beta), float(threshold))
-        if eager is not None:
-            return eager
     dtype = _jittor_dtype_name(x.dtype)
     if dtype not in ("float16", "bfloat16", "float32", "float64"):
         raise TypeError("softplus requires a real floating input")
+    res = _BACKEND_UNARY_EXT(x, 34, float(beta), float(threshold), 0)
+    if res is not None:
+        return res
     from jittor.backends.cuda.kernels.math import pointwise_cuda as _pw_cuda  # noqa: F401
     fast = try_dispatch("nn.softplus", x, beta=beta, threshold=threshold)
     if fast is not None:
@@ -710,10 +785,9 @@ def mish(x, inplace=False):
     if inplace:
         _arg_policy.ignored("jittor.nn.mish", "inplace", inplace,
                             _INPLACE_CONSEQUENCE)
-    if _CUDA_EAGER_UNARY is not None:
-        eager = _CUDA_EAGER_UNARY(x, 35)
-        if eager is not None:
-            return eager
+    res = _BACKEND_UNARY_EXT(x, 35, 0.0, 0.0, 0)
+    if res is not None:
+        return res
     from jittor.backends.cuda.kernels.math import pointwise_cuda as _pw_cuda  # noqa: F401
     fast = try_dispatch("nn.mish", x)
     if fast is not None:

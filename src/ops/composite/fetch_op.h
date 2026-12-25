@@ -64,6 +64,7 @@ struct FetchResult {
     FetchFunc func;
     vector<Allocation> allocations;
     vector<ArrayArgs> arrays;
+    vector<VarStoragePtr> pinned_storages;
 
     inline void call() { func.callback(this); }
 };

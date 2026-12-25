@@ -24,7 +24,7 @@ def supports_cdist_l2(x1, x2, p=2.0):
         return False
     m, n, d = int(x1.shape[-2]), int(x2.shape[-2]), int(x1.shape[-1])
     b = prod(int(s) for s in x1.shape[:-2]) if x1.ndim > 2 else 1
-    return b > 0 and m > 0 and n > 0 and d > 0
+    return b > 0 and m > 0 and n > 0 and d > 0 and ((m + 31) // 32) <= 65535
 
 
 _CDIST_HEADER = r"""

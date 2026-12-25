@@ -138,7 +138,9 @@ def _placement_request(backend, device, like=None, default_placement=True):
             device = default_device()
     dev_type = type(device)
     if dev_type is str:
-        if device == "cpu" or device == "meta":
+        if device == "meta":
+            return None
+        if device == "cpu":
             return 0, 0
         if ":" in device:
             name, idx_str = device.split(":", 1)
@@ -169,10 +171,10 @@ def _placement_request(backend, device, like=None, default_placement=True):
                 else:
                     name = s
                     index = None
-    # Jittor has no meta storage backend. Transformers uses ``device='meta'``
-    # while inspecting checkpoint shapes; materialize those temporary tensors
-    # on host so the subsequent real-weight load can proceed.
-    if name == "meta" or name == "cpu":
+    # Metadata-only Vars have no allocator or physical backend.
+    if name == "meta":
+        return None
+    if name == "cpu":
         return 0, 0
     if name not in ("cuda", "npu"):
         raise NotImplementedError("native Tensor placement does not support device %r" % str(device))
@@ -193,6 +195,26 @@ def _placement_request(backend, device, like=None, default_placement=True):
     return _BACKEND_IDS[selected], index
 
 
+_JT_VAR_TYPE = None
+
+
+def check_meta_binary_devices(left, right):
+    global _JT_VAR_TYPE
+    var_type = _JT_VAR_TYPE
+    if var_type is None:
+        import jittor as jt
+        var_type = jt.Var
+        _JT_VAR_TYPE = var_type
+    if (not isinstance(left, var_type) or not isinstance(right, var_type)
+            or bool(left._is_meta) == bool(right._is_meta)):
+        return
+    real = right if left._is_meta else left
+    # Native permits a real CPU scalar alongside a metadata-only operand,
+    # but never silently relocates a real non-scalar Tensor to meta.
+    if getattr(real.device, "type", str(real.device)).split(":")[0] != "cpu" or real.ndim != 0:
+        raise RuntimeError("Tensor on device %s is not on the expected device meta!" % real.device)
+
+
 class tensor_frontend:
     """Build/run under the frontend's tensor type, precision and placement.
 
@@ -204,7 +226,7 @@ class tensor_frontend:
     autograd `policy_scope` cost more than the native calls they wrap.
     """
 
-    __slots__ = ("_type", "_device", "_like", "_default_placement", "_backend", "_token")
+    __slots__ = ("_type", "_device", "_like", "_default_placement", "_backend", "_token", "_meta_token")
 
     def __init__(self, tensor_type, *, device=None, like=None, default_placement=True):
         self._type = tensor_type
@@ -218,17 +240,46 @@ class tensor_frontend:
         self._backend = backend
         if backend is None:
             return None
+        # Preserve native precision/placement/autograd scope while selecting
+        # genuine metadata construction separately from physical placement.
+        requested = self._device
+        meta = None
+        if requested is not None:
+            meta = (getattr(requested, "type", None) or str(requested).split(":", 1)[0]) == "meta"
+        elif isinstance(self._like, backend.Var):
+            meta = bool(self._like._is_meta)
+        elif self._default_placement:
+            global _active_device_context
+            active_device_context = _active_device_context
+            if active_device_context is None:
+                from .types import active_device_context
+                _active_device_context = active_device_context
+            requested = active_device_context()
+            if requested is None and default_device() == "meta":
+                requested = "meta"
+            if requested is not None:
+                meta = (getattr(requested, "type", None) or str(requested).split(":", 1)[0]) == "meta"
+        self._meta_token = backend.core._set_meta_construction(meta) if meta is not None else None
         policy = backend.autograd.EXPLICIT_REQUIRES_GRAD
-        self._token = backend.core._enter_tensor_frontend_scope(
-            self._type, _placement_request,
-            (backend, self._device, self._like, self._default_placement),
-            policy.stop_outputs_when_inputs_stopped,
-            policy.preserve_requires_grad_on_assignment)
+        try:
+            self._token = backend.core._enter_tensor_frontend_scope(
+                self._type, _placement_request,
+                (backend, self._device, self._like, self._default_placement),
+                policy.stop_outputs_when_inputs_stopped,
+                policy.preserve_requires_grad_on_assignment)
+        except BaseException:
+            if self._meta_token is not None:
+                backend.core._set_meta_construction(self._meta_token)
+            raise
         return None
 
     def __exit__(self, *exc):
         if self._backend is not None:
-            self._backend.core._leave_tensor_frontend_scope(self._token)
+            try:
+                self._backend.core._leave_tensor_frontend_scope(self._token)
+            finally:
+                if self._meta_token is not None:
+                    self._backend.core._set_meta_construction(self._meta_token)
         return False
 
 
@@ -283,7 +334,11 @@ class _TensorMeta(type):
             )
         from .nested import _TorchSize
         dtype = requested_dtype if requested_dtype is not None else _default_tensor_dtype(backend)
-        with tensor_frontend(cls, like=args[0] if len(args) == 1 else None, device=device):
+        source = args[0] if len(args) == 1 else None
+        # A native Var with no explicit backend follows the runtime, even
+        # while staged on the host. Create the alias there before any move.
+        alias_device = source.device if isinstance(source, backend.Var) else device
+        with tensor_frontend(cls, like=source, device=alias_device):
             if not args:
                 result = backend.empty((0,), dtype=dtype)
             elif all(_is_size_argument(arg) for arg in args):
@@ -301,6 +356,10 @@ class _TensorMeta(type):
                 # creation-mode-dependent gradient edge. An inherited flag
                 # under no_grad does not explicitly activate an accumulator.
                 result._set_view_of(args[0], Ellipsis, requested_requires_grad is None)
+                if device is not None:
+                    result = result.to(device=device)
+                if requested_dtype is not None:
+                    result = result.to(dtype=requested_dtype)
                 if requested_requires_grad is not None:
                     result.requires_grad = requires_grad
                 return result
@@ -312,31 +371,75 @@ class _TensorMeta(type):
 
 def make_tensor_type(backend):
     """Create the installation's real type without writing to native Var."""
+    from .installers.cuda.api import _api_c_mod__disabled_torch_function_impl
     from .tensor_object_state import tensor_object_properties
     from .wrapper_subclass import tensor_make_wrapper_subclass
-    return _TensorMeta("Tensor", (backend.Var,), {
+    tensor_type = _TensorMeta("Tensor", (backend.Var,), {
         "__module__": "torch",
         "__slots__": ("__weakref__",),
+        "__torch_function__": staticmethod(_api_c_mod__disabled_torch_function_impl),
         "_frontend_backend": backend,
         "_frontend_autograd_policy": 3,
         "_frontend_view_base_ownership": True,
         "_frontend_precision_policy": classmethod(_frontend_precision_policy),
         "_make_subclass": staticmethod(tensor_make_subclass),
         "_make_wrapper_subclass": staticmethod(tensor_make_wrapper_subclass),
+        "as_subclass": tensor_as_subclass,
         "clone": clone,
         **tensor_object_properties(),
     })
+    if backend.compiler.has_rocm:
+        native_clone = backend.core._bind_rocm_clone(tensor_type, clone)
+        if native_clone is not None:
+            tensor_type.clone = native_clone
+    return tensor_type
+
+
+_CLONE_DEPS = None
+
+
+def _get_clone_deps():
+    global _CLONE_DEPS
+    if _CLONE_DEPS is None:
+        import jittor as backend
+        from .tensor_layout import CHANNELS_LAST_3D, copy_channels_last_3d
+        from .tensor_state import compatibility_owner
+        from .types import _var_is_cpu_resident
+        eager = getattr(backend.core, "_cuda_eager_clone", None)
+        _CLONE_DEPS = (
+            backend, CHANNELS_LAST_3D, copy_channels_last_3d,
+            compatibility_owner, _var_is_cpu_resident, eager,
+        )
+    return _CLONE_DEPS
 
 
 def clone(input, *, memory_format=None):
     """Copy Tensor storage through the native copy op, preserving gradients."""
+    backend, CHANNELS_LAST_3D, copy_channels_last_3d, compatibility_owner, _var_is_cpu_resident, eager_clone = _get_clone_deps()
+    if (eager_clone is not None
+            and (memory_format is None
+                 or memory_format in ("preserve_format", "contiguous_format"))):
+        target = compatibility_owner(backend)
+        in_type = type(input)
+        if in_type is target.Var or in_type is target.nn.Parameter:
+            in_dict = input.__dict__
+            if (not in_dict
+                    or (len(in_dict) == 1 and "_jittor_torch_ext_mutable" in in_dict)):
+                fast = eager_clone(input, target.Var)
+                if fast is not None:
+                    return fast
     if getattr(input, "_torch_wrapper_meta", None) is not None:
         from .wrapper_subclass import _w_clone
         return _w_clone(input, memory_format=memory_format)
-    import jittor as backend
-    from .tensor_layout import CHANNELS_LAST_3D, copy_channels_last_3d
-    from .tensor_state import compatibility_owner
-    from .types import _var_is_cpu_resident
+    target = compatibility_owner(backend)
+    core = backend.core
+    if type(input) is target.Var and memory_format is None and not getattr(input, "_is_meta", False):
+        if backend.compiler.has_rocm:
+            result = core._try_eager_rocm_clone(input)
+            if result is not None:
+                return result
+        if input.placement_backend >= 0 and core._current_tensor_placement() is None:
+            return _copy_placed_tensor(backend, target.Var, input)
     if not isinstance(input, backend.Var):
         raise TypeError("clone expects a tensor")
     if memory_format not in (None, "preserve_format", "contiguous_format", CHANNELS_LAST_3D):
@@ -347,7 +450,6 @@ def clone(input, *, memory_format=None):
             return copy_channels_last_3d(input)
         return backend.Var.copy(input, memory_format != "contiguous_format")
 
-    target = compatibility_owner(backend)
     with tensor_frontend(target.Var, like=input):
         if input.placement_backend < 0 and backend.flags.use_cuda and _var_is_cpu_resident(input):
             with backend.flag_scope(use_cuda=0):
@@ -356,6 +458,16 @@ def clone(input, *, memory_format=None):
                 setattr(result, "_jittor_torch_force_cpu", True)
             return result
         return copy_storage()
+
+
+def _copy_placed_tensor(backend, tensor_type, input):
+    # The native copy binding already enters the Tensor autograd policy and
+    # inherits the operand's device. Pin the public result type as before.
+    token = backend.core._set_tensor_frontend_type(tensor_type)
+    try:
+        return backend.Var.copy(input, True)
+    finally:
+        backend.core._reset_tensor_frontend_type(token)
 
 
 def tensor_make_subclass(cls, data, requires_grad=False):
@@ -368,6 +480,20 @@ def tensor_make_subclass(cls, data, requires_grad=False):
     with tensor_frontend(cls, like=data):
         value = backend.Var.detach(data)
     value.requires_grad = bool(requires_grad)
+    return value
+
+
+def tensor_as_subclass(self, cls):
+    """Return a view of ``self`` as an instance of ``cls``, preserving autograd."""
+    backend = getattr(cls, "_frontend_backend", None)
+    if backend is None or not isinstance(cls, type) or not issubclass(cls, backend.Var):
+        raise TypeError("as_subclass() argument 'cls' must be a Torch Tensor subclass")
+    with tensor_frontend(cls, like=self):
+        if self.requires_grad and not backend.flags.no_grad:
+            value = self.view(self.shape)
+        else:
+            value = backend.Var.detach(self)
+            value.requires_grad = bool(self.requires_grad)
     return value
 
 
@@ -418,13 +544,42 @@ def parameter_init(self, *args, **kwargs):
     return None
 
 
+def buffer_new(cls, data=None, *, persistent=True):
+    backend = cls._parameter_backend
+    with tensor_frontend(cls, like=data):
+        if data is None:
+            value = backend.empty((0,), dtype=_default_tensor_dtype(backend))
+            value.requires_grad = False
+        else:
+            source = data if isinstance(data, backend.Var) else backend.array(data)
+            req_grad = bool(getattr(source, "requires_grad", False))
+            value = backend.Var.detach(source)
+            value.requires_grad = req_grad
+    object.__setattr__(value, "persistent", bool(persistent))
+    return value
+
+
 def make_parameter_type(backend, tensor_type):
     """Bind the native backend and Tensor subtype to stable parameter methods."""
+    from .installers.cuda.api import _api_c_mod__disabled_torch_function_impl
     return _ParameterMeta("Parameter", (tensor_type,), {
         "__module__": "torch.nn.parameter", "__slots__": (),
         "_parameter_backend": backend, "_frontend_result_type": tensor_type,
         "_torch_compat_type": True, "_torch_is_base_parameter": True,
+        "__torch_function__": staticmethod(_api_c_mod__disabled_torch_function_impl),
         "__new__": parameter_new, "__init__": parameter_init,
+    })
+
+
+def make_buffer_type(backend, tensor_type):
+    """Bind the native backend and Tensor subtype to stable buffer methods."""
+    from .installers.cuda.api import _api_c_mod__disabled_torch_function_impl
+    return type("Buffer", (tensor_type,), {
+        "__module__": "torch.nn.parameter", "__slots__": (),
+        "_parameter_backend": backend, "_frontend_result_type": tensor_type,
+        "_torch_compat_type": True, "_torch_is_buffer": True,
+        "__torch_function__": staticmethod(_api_c_mod__disabled_torch_function_impl),
+        "__new__": buffer_new, "__init__": parameter_init,
     })
 
 
@@ -598,11 +753,17 @@ def rebuild_tensor(tensor_type, array, dtype, requires_grad, device=None):
     backend = tensor_type._frontend_backend
     with tensor_frontend(tensor_type, device=device):
         value = backend.array(array, dtype=dtype)
+        # Freshly reconstructed tensors (e.g. bfloat16 cast from float32) may
+        # record a producer under enabled gradients; deepcopy/unpickle must
+        # yield a leaf, so cut any construction edge before restoring requires_grad.
+        value = value.stop_grad()
         value.requires_grad = requires_grad
     return value
 
 
 def deepcopy_tensor(value, memo):
+    if not value.is_leaf:
+        raise RuntimeError("Only Tensors created explicitly by the user (graph leaves) support the deepcopy protocol at the moment")
     from copy import deepcopy
     from .tensor_object_state import TensorObjectState, get_tensor_object_state
     result = rebuild_tensor(type(value), value.numpy(), _jittor_dtype_name(value.dtype),

@@ -8,6 +8,7 @@
 #include "core/var.h"
 #include "ops/reindex_op.h"
 #include "ops/op_register.h"
+#include "ops/composite/index_bounds.h"
 #ifndef JIT
 #include "ops/reindex_reduce_op.h"
 #endif
@@ -70,7 +71,9 @@ ReindexOp::ReindexOp(Var* x, vector<Var*>&& indexes, float64 overflow_value, vec
 
 VarPtr ReindexOp::duplicate() {
     VarPtr out = make_reindex(x, shape, clone(indexes), overflow_value, clone(overflow_conditions), clone(extras));
-    if (wrap_neg) static_cast<ReindexOp*>(out->input())->wrap_neg = true;
+    auto* rop = static_cast<ReindexOp*>(out->input());
+    if (wrap_neg) rop->wrap_neg = true;
+    if (check_bounds) rop->check_bounds = true;
     return out;
 }
 
@@ -78,7 +81,9 @@ VarPtr ReindexOp::grad(Var* out, Var* dout, Var* v, int v_index) {
     // Do not have grad to extras input
     if (v_index) return nullptr;
     VarPtr g = make_reindex_reduce(dout, ns_add, x->shape, clone(indexes), clone(overflow_conditions), move(extras));
-    if (wrap_neg) static_cast<ReindexReduceOp*>(g->input())->wrap_neg = true;
+    auto* rrop = static_cast<ReindexReduceOp*>(g->input());
+    if (wrap_neg) rrop->wrap_neg = true;
+    if (check_bounds) rrop->check_bounds = true;
     return g;
 }
 
@@ -109,11 +114,30 @@ void ReindexOp::jit_prepare(JK& jk) {
         jk << "«Te" << JK::dec(i) << ':' << extras[i]->dtype();
     }
     if (wrap_neg) jk << "«WRAP_NEG=1";
+    if (check_bounds) {
+        uint64_t in_bounds = 0;
+        if (execution_backend() == BackendId::Rocm) {
+            // A bare output coordinate already lies in [0, output extent).
+            // Encode the proof in the JIT key: other calls with the same
+            // index expression can have a larger output extent.
+            for (uint d = 0; d < indexes.size(); ++d) {
+                for (uint a = 0; a < y->shape.size(); ++a) {
+                    if (indexes[d] == "i" + S(a) && y->shape[a] >= 0
+                            && y->shape[a] <= x->shape[d]) {
+                        in_bounds |= uint64_t(1) << d;
+                        break;
+                    }
+                }
+            }
+        }
+        jk << "«CHECK_BOUNDS=1«IN_BOUNDS=" << JK::hex(in_bounds);
+    }
 }
 
 #else // JIT
 void ReindexOp::jit_run() {
     auto* __restrict__ xp = x->ptr<Tx>();
+    @if(@is_def(CHECK_BOUNDS) && @is_def(JIT_cuda), jittor::IndexFault* device_fault = jittor::device_index_fault();)
     // define extra
     @for(i, 0, ESIZE,
         auto* __restrict__ extras@i@@p = extras[@i]->ptr<Te@i>();
@@ -132,12 +156,27 @@ void ReindexOp::jit_run() {
     @for(i, 0, XDIM, index_t xstride@i = x->storage_stride(@i);)
     // generate d-for loop
     @for(d, 0, YDIM, for (index_t i@d=0; i@d < yshape@d; i@d++)) {
-        auto yid = @for(d, 0, YDIM, + i@d * ystride@d);
-        @for(d, 0, XDIM, index_t xid@d = @expand_macro(INDEX@d);)
-        @if(@is_def(WRAP_NEG), @for(d, 0, XDIM, if (xid@d < 0) xid@d += xshape@d;))
-        auto xid = @for(d, 0, XDIM, + xid@d * xstride@d);
-        bool check_overflow = 0 @for(d, 0, XDIM, || xid@d<0 || xid@d>=xshape@d) @for(d, 0, OSIZE, || (@expand_macro(OFD@d)));
-        yp[yid] = check_overflow ? Tx(@OVERFLOW) : xp[xid];
+        auto yid = index_t(0) @for(d, 0, YDIM, + i@d * ystride@d);
+        @for(d, 0, XDIM, int64 xid_raw@d = int64(@expand_macro(INDEX@d));)
+        @if(@is_def(CHECK_BOUNDS) && @is_def(JIT_cuda),
+            @for(d, 0, XDIM,
+                @if(IN_BOUNDS>>d&1,
+                    index_t xid@d = index_t(xid_raw@d);
+                ,
+                    index_t xid@d = index_t(jittor::bounded_index(xid_raw@d, int64(xshape@d), @d, device_fault));
+                )
+            )
+        ,
+            @if(@is_def(WRAP_NEG), @for(d, 0, XDIM, if (xid_raw@d < 0) xid_raw@d += int64(xshape@d);))
+            @for(d, 0, XDIM, index_t xid@d = index_t(xid_raw@d);)
+        )
+        auto xid = index_t(0) @for(d, 0, XDIM, + xid@d * xstride@d);
+        @if(@is_def(CHECK_BOUNDS) && @is_def(JIT_cuda) && OSIZE==0,
+            yp[yid] = xp[xid];
+        ,
+            bool check_overflow = 0 @for(d, 0, XDIM, || xid_raw@d<0 || xid_raw@d>=int64(xshape@d)) @for(d, 0, OSIZE, || (@expand_macro(OFD@d)));
+            yp[yid] = check_overflow ? Tx(@OVERFLOW) : xp[xid];
+        )
     }
 }
 #endif // JIT

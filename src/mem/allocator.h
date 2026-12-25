@@ -5,6 +5,7 @@
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
 #pragma once
+#include <atomic>
 #include <functional>
 #include "core/common.h"
 #include "runtime/backend.h"
@@ -24,7 +25,8 @@ namespace jittor {
 struct Allocator {
     enum Flag {
         _cuda=1,
-        _aligned=2
+        _aligned=2,
+        _managed=4
     };
     int64 used_memory=0, unused_memory=0;
     inline virtual uint64 flags() const { return 0; };
@@ -35,6 +37,7 @@ struct Allocator {
     inline virtual int device() const { return -1; }
     inline bool is_cuda() const { return flags() & _cuda; }
     inline bool is_aligned() const { return flags() & _aligned; }
+    inline bool is_managed() const { return flags() & _managed; }
     virtual const char* name() const = 0;
     // On success write `allocation`, even when this allocator uses the pointer
     // as its token. Nonzero requests must return usable storage or throw;
@@ -97,6 +100,10 @@ EXTERN_LIB Allocator* cpu_allocator;
 // recording's owner takes the list and destroys it, which frees each block,
 // when the graph goes (see runtime/graph_capture.cc). Null otherwise.
 EXTERN_LIB vector<Allocation>* capture_held_frees;
+// Stays true from begin_capture_hold() until end_capture_hold() finishes
+// fencing every SFRL pool, so concurrent GC/trim cannot reclaim a captured
+// segment during teardown.
+EXTERN_LIB std::atomic<bool> capture_hold_active;
 // Hold one free for the recording in progress; false if none is.
 bool hold_free_for_capture(Allocator* allocator, void* mem_ptr, size_t size,
                            size_t allocation);
@@ -115,6 +122,9 @@ void begin_capture_hold();
 vector<Allocation> end_capture_hold();
 EXTERN_LIB bool use_pinned_host_memory();
 EXTERN_LIB Allocator* get_array_host_allocator();
+EXTERN_LIB Allocator* get_pinned_host_allocator();
+EXTERN_LIB bool is_explicit_pinned_host_allocator(const Allocator* allocator);
+EXTERN_LIB void register_pinned_gc_hook(void (*cb)());
 Allocator* get_allocator(bool temp_allocator=false);
 // The allocator stack for one CUDA device. `device` < 0 selects the host
 // stack, which is what a CPU-only process gets.
@@ -125,6 +135,11 @@ Allocator* get_allocator(Device device, bool temp_allocator);
 Allocator* get_regular_allocator(Device device, bool temp_allocator);
 // @pyjt(gc)
 void gc_all();
+// @pyjt(_empty_device_cache)
+void empty_device_cache();
+// Release idle device blocks owned by one visible accelerator.
+// @pyjt(gc_device_cache)
+void gc_device_cache(int device);
 
 void migrate_to_cpu(Var* var, Allocator* allocator);
 void migrate_to_gpu(Var* var, Allocator* allocator);

@@ -23,9 +23,32 @@ namespace jittor
         // backing storage for the (possibly shifted) reduce axes; must outlive
         // the aclIntArray *dim created from it.
         std::vector<int64_t> shifted_axes_;
-
         void setupInputDesc() override;
         void setupOutputDesc() override;
         void executeOp(AclOpRegistry::const_iterator &it) override;
+    };
+
+    class LogSumExpOpRunner : public BaseOpRunner
+    {
+    protected:
+        void executeOp(AclOpRegistry::const_iterator &it) override;
+    public:
+        LogSumExpOpRunner();
+    };
+
+    class StdOpRunner : public BaseOpRunner
+    {
+    protected:
+        void executeOp(AclOpRegistry::const_iterator &it) override;
+    public:
+        StdOpRunner();
+    };
+
+    class VarCorrectionOpRunner : public BaseOpRunner
+    {
+    protected:
+        void executeOp(AclOpRegistry::const_iterator &it) override;
+    public:
+        VarCorrectionOpRunner();
     };
 }

@@ -1,47 +1,65 @@
-# 快速开始：张量与训练
+# 快速开始：用 CPU 或 CUDA 训练线性模型
 
-[本栏目目录](index.md) · [English](quickstart.en.md)
+[返回目录](index.md) · [English](quickstart.en.md)
 
-完成[安装](installation.md)后，把下面的代码保存为脚本运行。示例只用 CPU 和内存中的小数据，不需要下载模型。
+给模型四对样本 `(0, 1)`、`(1, 3)`、`(2, 5)`、`(3, 7)`，让它学习 `y = 2x + 1`。用训练时没见过的 `x = 4` 测试，预测值应接近 9。完成[安装](installation.md)后，选下面一段完整程序运行即可。
 
-## 做一次计算并求导
-
-```python
-import jittor as jt
-
-jt.flags.use_cuda = 0
-x = jt.array([2.0, 3.0])
-y = (x * x).sum()
-print(y.item())                 # 13.0
-print(jt.grad(y, x).numpy())    # [4. 6.]
-```
-
-`Var` 是原生 Jittor 的张量。读取 `.item()` 或 `.numpy()` 会等待计算完成；构建表达式与取得数值是两个时机。
-
-## 训练一个小网络
+## CPU
 
 ```python
 import jittor as jt
 from jittor import nn
 
 jt.flags.use_cuda = 0
-model = nn.Sequential(nn.Linear(1, 8), nn.Relu(), nn.Linear(8, 1))
-optimizer = nn.SGD(model.parameters(), lr=0.05)
-x = jt.array([[-1.0], [0.0], [1.0], [2.0]])
-y = x * 2 + 1
+jt.set_global_seed(0)
+x = jt.array([[0.0], [1.0], [2.0], [3.0]])
+y = 2 * x + 1
+model = nn.Linear(1, 1)
+optimizer = jt.optim.SGD(model.parameters(), lr=0.05)
 
 for step in range(100):
     loss = ((model(x) - y) ** 2).mean()
     optimizer.step(loss)
-    if step % 20 == 0:
-        print(step, loss.item())
+
+prediction = model(jt.array([[4.0]])).sync()
+assert prediction.location() == "cpu"
+value = prediction.item()
+print(prediction.device, value)
+assert abs(value - 9.0) < 0.1
 ```
 
-原生训练通过 `optimizer.step(loss)` 求导并更新参数。初始化会影响具体 loss 数字，这个例子用于理解训练循环，不是精度或性能验收。
+## NVIDIA GPU (CUDA)
 
-## 继续学习
+在创建张量和模型前启用 CUDA。程序会检查输出的设备和数值，缺少可用 GPU 时会停在第一条断言。
 
-- [完整入门教程](https://github.com/Jittor/jittor/blob/2.0-refactor/examples/notebooks/getting_started.md)：从张量到模型定义，再到真实数据。
-- [教程目录](https://github.com/Jittor/jittor/blob/2.0-refactor/examples/notebooks/README.md)：设备、数据、训练与进阶主题。
-- [API 参考](../api/index.md)：查找层、优化器和数据处理接口。
-- [Torch 兼容使用指南](../compatibility/torch.md)：使用 `loss.backward()` 和 `optimizer.step()` 风格的已有脚本。
+```python
+import jittor as jt
+from jittor import nn
+
+assert jt.compiler.is_cuda and jt.get_device_count() > 0
+jt.flags.use_cuda = 1
+jt.set_global_seed(0)
+x = jt.array([[0.0], [1.0], [2.0], [3.0]])
+y = 2 * x + 1
+model = nn.Linear(1, 1)
+optimizer = jt.optim.SGD(model.parameters(), lr=0.05)
+
+for step in range(100):
+    loss = ((model(x) - y) ** 2).mean()
+    optimizer.step(loss)
+
+prediction = model(jt.array([[4.0]])).sync()
+assert prediction.location() == "device"
+value = prediction.item()
+print(prediction.device, value)
+assert abs(value - 9.0) < 0.1
+```
+
+## 一次训练更新做了什么
+
+1. `x` 的形状为 `(4, 1)`，每行一个样本，每个样本一个特征。`nn.Linear(1, 1)` 用一个权重和一个偏置计算预测值。
+2. 预测值与目标相减，平方后取平均值，得到标量损失。误差越小，模型越接近目标。
+3. 原生 `optimizer.step(loss)` 计算梯度并更新参数。Torch 兼容接口把这两步拆成 `loss.backward()` 和 `optimizer.step()`。
+4. `sync()` 执行得到预测所需的计算，`item()` 读取一个标量。批量预测时用 `numpy()` 读取整个数组。每次读取都可能等待设备，训练时可以隔几步再打印损失。
+
+尝试把目标换成 `3 * x - 2`，并把最后一条断言中的期望值改成 10。继续学习[自动微分](../notes/index.md)、[混合精度](../guides/mixed-precision.md)或[多卡训练](../guides/distributed/distributed-training.md)。

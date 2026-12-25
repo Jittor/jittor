@@ -3,11 +3,16 @@
 #include <Python.h>
 #include <pystate.h>
 #include <algorithm>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <queue>
 #include <set>
 #include "core/common.h"
 #include "core/op.h"
 #include "acl_jittor.h"
+#include "acl_runtime.h"
+#include "acl_workspace.h"
 #include "ops/composite/random_op.h"
 #include "ops/reduce_op.h"
 #include "ops/binary_op.h"
@@ -45,28 +50,34 @@ namespace jittor
     void ReduceOpRunner::setupInputDesc()
     {
         auto input_num = in_.size();
-        for (int input_idx = 0; input_idx < input_num; input_idx++)
+        inputShapes.resize(input_num);
+        for (size_t input_idx = 0; input_idx < input_num; input_idx++)
         {
-            std::vector<int64_t> shape;
-            for (int j = 0; j < in_[input_idx]->shape.size(); j++)
-            {
-                shape.push_back(in_[input_idx]->shape[j]);
-            }
+            auto &shape = inputShapes[input_idx];
+            const auto &var_shape = in_[input_idx]->shape;
             // ACL reduce kernels (aclnnAmax/Amin/...) reject 1-D inputs with
             // ERROR 161002. Pad a 1-D input to 2-D (1, N); axes are shifted by
             // +1 in setupOutputDesc so the reduction result is unchanged.
-            if (input_idx == 0 && shape.size() == 1)
+            if (input_idx == 0 && var_shape.size() == 1)
             {
-                shape.insert(shape.begin(), 1);
+                shape.resize(2);
+                shape[0] = 1;
+                shape[1] = var_shape[0];
                 input_padded_1d = true;
             }
-            inputShapes.push_back(shape);
+            else
+            {
+                shape.resize(var_shape.size());
+                for (int j = 0; j < var_shape.size(); j++)
+                    shape[j] = var_shape[j];
+            }
         }
 
-        for (int idx = 0; idx < input_num; idx++)
+        inputTensors.resize(input_num, nullptr);
+        for (size_t idx = 0; idx < input_num; idx++)
         {
-            inputTensors.push_back(nullptr);
-            auto ret = CreateAclTensor(inputShapes[idx], in_[idx]->mem_ptr, in_[idx]->size, get_dtype(in_[idx]->dtype()), &inputTensors[idx], use_nchw, in_[idx]);
+            inputTensors[idx] = nullptr;
+            auto ret = AcquireAclTensor(scratch->descriptors, inputShapes[idx], in_[idx]->mem_ptr, in_[idx]->size, get_dtype(in_[idx]->dtype()), &inputTensors[idx], use_nchw, in_[idx]);
             if (ret != ACL_SUCCESS) LOGf << name << ": input tensor creation failed. ERROR:" << ret;
         }
     }
@@ -74,15 +85,14 @@ namespace jittor
     void ReduceOpRunner::setupOutputDesc()
     {
         auto output_num = out_.size();
-
-        for (int output_idx = 0; output_idx < output_num; output_idx++)
+        outputShapes.resize(output_num);
+        for (size_t output_idx = 1; output_idx < output_num; output_idx++)
         {
-            std::vector<int64_t> shape;
-            for (int j = 0; j < out_[output_idx]->shape.size(); j++)
-            {
-                shape.push_back(out_[output_idx]->shape[j]);
-            }
-            outputShapes.push_back(shape);
+            auto &shape = outputShapes[output_idx];
+            const auto &var_shape = out_[output_idx]->shape;
+            shape.resize(var_shape.size());
+            for (int j = 0; j < var_shape.size(); j++)
+                shape[j] = var_shape[j];
         }
 
         attr = dynamic_cast<ReduceAttr *>(op_attr.get());
@@ -123,13 +133,14 @@ namespace jittor
             if (input_padded_1d ||
                 (attr->axes.size() == in_[0]->shape.size() &&
                  (!keepdims || op_idx == 13)))
-                outputShapes[0] = {};
+                outputShapes[0].clear();
         }
 
-        for (int idx = 0; idx < output_num; idx++)
+        outputTensors.resize(output_num, nullptr);
+        for (size_t idx = 0; idx < output_num; idx++)
         {
-            outputTensors.push_back(nullptr);
-            auto ret = CreateAclTensor(outputShapes[idx], out_[idx]->mem_ptr, out_[idx]->size, get_dtype(out_[idx]->dtype()), &outputTensors[idx], use_nchw, out_[idx]);
+            outputTensors[idx] = nullptr;
+            auto ret = AcquireAclTensor(scratch->descriptors, outputShapes[idx], out_[idx]->mem_ptr, out_[idx]->size, get_dtype(out_[idx]->dtype()), &outputTensors[idx], use_nchw, out_[idx]);
             if (ret != ACL_SUCCESS) LOGf << name << ": output tensor creation failed. ERROR:" << ret;
         }
     }
@@ -252,5 +263,59 @@ namespace jittor
         }
         }
         return;
+    }
+
+    namespace
+    {
+        struct ScopedIntArray
+        {
+            aclIntArray *ptr = nullptr;
+            explicit ScopedIntArray(const vector<int64_t> &v)
+            {
+                ptr = aclCreateIntArray(v.empty() ? nullptr : v.data(), v.size());
+            }
+            ~ScopedIntArray() { if (ptr) aclDestroyIntArray(ptr); }
+            ScopedIntArray(const ScopedIntArray &) = delete;
+            ScopedIntArray &operator=(const ScopedIntArray &) = delete;
+        };
+    }
+
+    LogSumExpOpRunner::LogSumExpOpRunner() : BaseOpRunner("LogSumExp") {}
+    void LogSumExpOpRunner::executeOp(AclOpRegistry::const_iterator &it)
+    {
+        (void)it;
+        auto attr = dynamic_cast<StatReduceAttr *>(op_attr.get());
+        CHECK(attr != nullptr) << "LogSumExpOpRunner missing StatReduceAttr";
+        ScopedIntArray dims_arr(attr->dims);
+        ret = aclnnLogSumExpGetWorkspaceSize(
+            inputTensors[0], dims_arr.ptr, attr->keepdim,
+            outputTensors[0], &workspaceSize, &executor);
+        launch(ret, aclnnLogSumExp, true);
+    }
+
+    StdOpRunner::StdOpRunner() : BaseOpRunner("Std") {}
+    void StdOpRunner::executeOp(AclOpRegistry::const_iterator &it)
+    {
+        (void)it;
+        auto attr = dynamic_cast<StatReduceAttr *>(op_attr.get());
+        CHECK(attr != nullptr) << "StdOpRunner missing StatReduceAttr";
+        ScopedIntArray dims_arr(attr->dims);
+        ret = aclnnStdGetWorkspaceSize(
+            inputTensors[0], dims_arr.ptr, attr->correction, attr->keepdim,
+            outputTensors[0], &workspaceSize, &executor);
+        launch(ret, aclnnStd, true);
+    }
+
+    VarCorrectionOpRunner::VarCorrectionOpRunner() : BaseOpRunner("VarCorrection") {}
+    void VarCorrectionOpRunner::executeOp(AclOpRegistry::const_iterator &it)
+    {
+        (void)it;
+        auto attr = dynamic_cast<StatReduceAttr *>(op_attr.get());
+        CHECK(attr != nullptr) << "VarCorrectionOpRunner missing StatReduceAttr";
+        ScopedIntArray dims_arr(attr->dims);
+        ret = aclnnVarCorrectionGetWorkspaceSize(
+            inputTensors[0], dims_arr.ptr, attr->correction, attr->keepdim,
+            outputTensors[0], &workspaceSize, &executor);
+        launch(ret, aclnnVarCorrection, true);
     }
 }

@@ -300,14 +300,22 @@ static bool backend_tier0_allowed(BackendId backend) {
 // Shape metadata builders
 // =========================================================================
 
+static inline uint32_t t0_recip(int32_t v) {
+    return v > 0 ? (0xffffffffu / static_cast<uint32_t>(v)) : 0u;
+}
+
 static T0ShapeMeta build_shape_meta(Var* ref_out, Var* x, Var* y = nullptr, Var* cond = nullptr) {
     T0ShapeMeta m{};
     m.rank = (int32_t)ref_out->shape.size();
     m.num = (int32_t)ref_out->num;
-    for (int d = 0; d < m.rank; ++d) m.shape[d] = (int32_t)ref_out->shape[d];
+    for (int d = 0; d < m.rank; ++d) {
+        m.shape[d] = (int32_t)ref_out->shape[d];
+        m.shape_recip[d] = t0_recip(m.shape[d]);
+    }
     int32_t acc = 1;
     for (int d = m.rank - 1; d >= 0; --d) {
         m.above[d] = acc;
+        m.above_recip[d] = t0_recip(acc);
         acc *= m.shape[d];
     }
     if (x) {
@@ -335,10 +343,14 @@ static T0ShapeMeta build_broadcast_meta(BroadcastToOp* btop) {
     T0ShapeMeta m{};
     m.rank = (int32_t)btop->z->shape.size();
     m.num = (int32_t)btop->z->num;
-    for (int d = 0; d < m.rank; ++d) m.shape[d] = (int32_t)btop->z->shape[d];
+    for (int d = 0; d < m.rank; ++d) {
+        m.shape[d] = (int32_t)btop->z->shape[d];
+        m.shape_recip[d] = t0_recip(m.shape[d]);
+    }
     int32_t acc = 1;
     for (int d = m.rank - 1; d >= 0; --d) {
         m.above[d] = acc;
+        m.above_recip[d] = t0_recip(acc);
         acc *= m.shape[d];
     }
     if (btop->x->num == 1) {
@@ -379,12 +391,16 @@ static T0ReduceMeta build_reduce_meta(ReduceOp* rop) {
     }
     int32_t acc = 1;
     for (int d = m.out_rank - 1; d >= 0; --d) {
+        m.out_shape_recip[d] = t0_recip(m.out_shape[d]);
         m.out_above[d] = acc;
+        m.out_above_recip[d] = t0_recip(acc);
         acc *= m.out_shape[d];
     }
     acc = 1;
     for (int d = m.red_rank - 1; d >= 0; --d) {
+        m.red_shape_recip[d] = t0_recip(m.red_shape[d]);
         m.red_above[d] = acc;
+        m.red_above_recip[d] = t0_recip(acc);
         acc *= m.red_shape[d];
     }
     return m;
@@ -1076,7 +1092,114 @@ static void cpu_tier0_reduce(T0ReduceOp op, T0DType tx, T0DType ty,
 // Unified Single Sub-Op Tier-0 Dispatch (CPU or CUDA)
 // =========================================================================
 
-static void execute_tier0_subop(Op* op, BackendId backend) {
+struct ElidedBcastInfo {
+    Var* src = nullptr;
+    int32_t rank = 0;
+    int32_t strides[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+};
+
+// Identify internal BroadcastToOp intermediates inside a FusedOp that can be
+// folded directly into downstream UnaryOp/BinaryOp/TernaryOp T0ShapeMeta strides
+// instead of allocating and writing a full-size temporary broadcast buffer.
+static void collect_elided_bcasts(
+        FusedOp* fop, std::unordered_map<Var*, ElidedBcastInfo>& out) {
+    static const OpId id_unary = get_op_id("unary");
+    static const OpId id_binary = get_op_id("binary");
+    static const OpId id_ternary = get_op_id("ternary");
+    static const OpId id_broadcast = get_op_id("broadcast_to");
+
+    if (fop->ops.size() < 2) return;
+    std::unordered_set<Var*> internal_vars;
+    for (const auto& vi : fop->vars) {
+        if (vi.type == 1) internal_vars.insert(vi.var);
+    }
+    if (internal_vars.empty()) return;
+
+    // Track writer counts and earliest/latest writer index per Var.
+    std::unordered_map<Var*, int> writer_count;
+    std::unordered_map<Var*, size_t> last_writer_idx;
+    for (size_t idx = 0; idx < fop->ops.size(); ++idx) {
+        for (Var* o : fop->ops[idx]->outputs()) {
+            writer_count[o]++;
+            last_writer_idx[o] = idx;
+        }
+    }
+
+    for (size_t idx = 0; idx < fop->ops.size(); ++idx) {
+        Op* sub = fop->ops[idx];
+        if (sub->type_id() != id_broadcast) continue;
+        auto* btop = static_cast<BroadcastToOp*>(sub);
+        Var* z = btop->z;
+        Var* x = btop->x;
+        if (!z || !x || !internal_vars.count(z)) continue;
+        if (writer_count[z] != 1) continue;
+        if (z->num <= 0 || x->num <= 0 || z->shape.size() > 8) continue;
+        if (x->dtype() != z->dtype()) continue;
+        if (out.count(x)) continue;
+        auto it_xw = last_writer_idx.find(x);
+        if (it_xw != last_writer_idx.end() && it_xw->second >= idx) continue;
+
+        bool ok = true;
+        int consumers = 0;
+        for (size_t cidx = 0; cidx < fop->ops.size(); ++cidx) {
+            Op* cop = fop->ops[cidx];
+            bool uses_z = false;
+            for (Var* iv : cop->inputs()) {
+                if (iv == z) { uses_z = true; break; }
+            }
+            if (!uses_z) continue;
+            if (cidx <= idx) { ok = false; break; }
+            OpId coid = cop->type_id();
+            if (coid != id_unary && coid != id_binary && coid != id_ternary) {
+                ok = false;
+                break;
+            }
+            Var* cout = cop->output(0);
+            if (!cout || cout->shape != z->shape) {
+                ok = false;
+                break;
+            }
+            ++consumers;
+        }
+        if (!ok || consumers == 0) continue;
+
+        ElidedBcastInfo info;
+        info.src = x;
+        info.rank = (int32_t)z->shape.size();
+        if (x->num > 1) {
+            int xi = (int)x->shape.size() - 1;
+            for (int d = info.rank - 1; d >= 0; --d) {
+                if ((btop->bcast_mask >> d) & 1u) {
+                    info.strides[d] = 0;
+                    if ((btop->keepdims_mask >> d) & 1u) --xi;
+                } else {
+                    info.strides[d] = (xi >= 0) ? (int32_t)x->storage_stride((uint)xi) : 0;
+                    --xi;
+                }
+            }
+        }
+        out.emplace(z, info);
+    }
+}
+
+static inline const void* resolve_tier0_operand(
+        Var* v, int32_t rank, uint8_t& strided_flag, int32_t strides_out[8],
+        const std::unordered_map<Var*, ElidedBcastInfo>* elided_bcast) {
+    if (elided_bcast && !elided_bcast->empty()) {
+        auto it = elided_bcast->find(v);
+        if (it != elided_bcast->end()) {
+            const auto& info = it->second;
+            strided_flag = 1;
+            for (int d = 0; d < rank; ++d) strides_out[d] = info.strides[d];
+            return info.src->ptr<void>();
+        }
+    }
+    return v->ptr<void>();
+}
+
+static void execute_tier0_subop(
+        Op* op, BackendId backend,
+        const std::unordered_map<Var*, ElidedBcastInfo>* elided_bcast = nullptr) {
     static const OpId id_array = op_ids::array();
     static const OpId id_unary = get_op_id("unary");
     static const OpId id_binary = get_op_id("binary");
@@ -1108,7 +1231,7 @@ static void execute_tier0_subop(Op* op, BackendId backend) {
         auto* uop = static_cast<UnaryOp*>(op);
         T0ShapeMeta meta = build_shape_meta(uop->y, uop->x);
         if (meta.num == 0) return;
-        const void* xp = uop->x->ptr<void>();
+        const void* xp = resolve_tier0_operand(uop->x, meta.rank, meta.xstrided, meta.xstride, elided_bcast);
         void* yp = uop->y->mem_ptr;
         T0UnaryOp uo = to_t0_unary(uop->ns);
         T0DType tx = to_t0_dtype(uop->x->dtype());
@@ -1124,8 +1247,8 @@ static void execute_tier0_subop(Op* op, BackendId backend) {
         auto* bop = static_cast<BinaryOp*>(op);
         T0ShapeMeta meta = build_shape_meta(bop->z, bop->x, bop->y);
         if (meta.num == 0) return;
-        const void* xp = bop->x->ptr<void>();
-        const void* yp = bop->y->ptr<void>();
+        const void* xp = resolve_tier0_operand(bop->x, meta.rank, meta.xstrided, meta.xstride, elided_bcast);
+        const void* yp = resolve_tier0_operand(bop->y, meta.rank, meta.ystrided, meta.ystride, elided_bcast);
         void* zp = bop->z->mem_ptr;
         T0BinaryOp bo = to_t0_binary(bop->ns);
         T0DType tx = to_t0_dtype(bop->x->dtype());
@@ -1142,9 +1265,9 @@ static void execute_tier0_subop(Op* op, BackendId backend) {
         auto* top = static_cast<TernaryOp*>(op);
         T0ShapeMeta meta = build_shape_meta(top->z, top->x, top->y, top->cond);
         if (meta.num == 0) return;
-        const void* cp = top->cond->ptr<void>();
-        const void* xp = top->x->ptr<void>();
-        const void* yp = top->y->ptr<void>();
+        const void* cp = resolve_tier0_operand(top->cond, meta.rank, meta.cstrided, meta.cstride, elided_bcast);
+        const void* xp = resolve_tier0_operand(top->x, meta.rank, meta.xstrided, meta.xstride, elided_bcast);
+        const void* yp = resolve_tier0_operand(top->y, meta.rank, meta.ystrided, meta.ystride, elided_bcast);
         void* zp = top->z->mem_ptr;
         T0DType tc = to_t0_dtype(top->cond->dtype());
         T0DType tx = to_t0_dtype(top->x->dtype());
@@ -1198,13 +1321,25 @@ struct TempVarGuard {
     void* saved_mem_ptr = nullptr;
     Allocator* saved_allocator = nullptr;
     size_t saved_allocation = 0;
+    VarStorage* saved_storage = nullptr;
+    size_t saved_storage_offset_bytes = 0;
+    int64 saved_storage_capacity_bytes = -1;
+    bool saved_borrowed_storage = false;
 
     TempVarGuard(Var* v, size_t bytes)
         : var(v),
           alloc(bytes ? runtime_executor().alloc_temp(bytes) : Allocation()),
           saved_mem_ptr(v->mem_ptr),
           saved_allocator(v->allocator),
-          saved_allocation(v->allocation) {
+          saved_allocation(v->allocation),
+          saved_storage(v->storage),
+          saved_storage_offset_bytes(v->storage_offset_bytes),
+          saved_storage_capacity_bytes(v->storage_capacity_bytes),
+          saved_borrowed_storage(v->borrowed_storage) {
+        var->borrowed_storage = true;
+        var->storage = nullptr;
+        var->storage_offset_bytes = 0;
+        var->storage_capacity_bytes = static_cast<int64>(alloc.size);
         var->mem_ptr = alloc.ptr;
         var->allocator = alloc.allocator;
         var->allocation = alloc.allocation;
@@ -1215,7 +1350,11 @@ struct TempVarGuard {
           alloc(std::move(other.alloc)),
           saved_mem_ptr(other.saved_mem_ptr),
           saved_allocator(other.saved_allocator),
-          saved_allocation(other.saved_allocation) {
+          saved_allocation(other.saved_allocation),
+          saved_storage(other.saved_storage),
+          saved_storage_offset_bytes(other.saved_storage_offset_bytes),
+          saved_storage_capacity_bytes(other.saved_storage_capacity_bytes),
+          saved_borrowed_storage(other.saved_borrowed_storage) {
         other.var = nullptr;
     }
 
@@ -1227,6 +1366,10 @@ struct TempVarGuard {
             var->mem_ptr = saved_mem_ptr;
             var->allocator = saved_allocator;
             var->allocation = saved_allocation;
+            var->storage = saved_storage;
+            var->storage_offset_bytes = saved_storage_offset_bytes;
+            var->storage_capacity_bytes = saved_storage_capacity_bytes;
+            var->borrowed_storage = saved_borrowed_storage;
         }
     }
 };
@@ -1523,10 +1666,12 @@ bool tier0_can_execute(Op* op, bool is_fused) {
     }
     // Cap total intermediate scratch memory so very large fused graphs fall back
     // to fused Tier-1 / NVRTC kernels instead of materializing huge temporaries.
+    std::unordered_map<Var*, ElidedBcastInfo> elided_bcast;
+    collect_elided_bcasts(fop, elided_bcast);
     constexpr size_t kMaxTier0TempBytes = 256ULL << 20;
     size_t temp_bytes = 0;
     for (const auto& vi : fop->vars) {
-        if (vi.type == 1) {
+        if (vi.type == 1 && !elided_bcast.count(vi.var)) {
             temp_bytes += (size_t)vi.var->storage_span_bytes();
             if (temp_bytes > kMaxTier0TempBytes) return false;
         }
@@ -1604,6 +1749,10 @@ bool tier0_try_execute_fused(FusedOp* fop, JK& jk) {
         void* src;
         size_t bytes;
     };
+    static const OpId id_broadcast = get_op_id("broadcast_to");
+    std::unordered_map<Var*, ElidedBcastInfo> elided_bcast;
+    collect_elided_bcasts(fop, elided_bcast);
+
     std::vector<TempVarGuard> guards;
     std::vector<DeferredCopy> deferred_copies;
     guards.reserve(fop->vars.size());
@@ -1611,6 +1760,7 @@ bool tier0_try_execute_fused(FusedOp* fop, JK& jk) {
     for (const auto& vi : fop->vars) {
         Var* v = vi.var;
         if (vi.type == 1) {
+            if (elided_bcast.count(v)) continue;
             // Fused intermediate: allocate temporary buffer, automatically freed on return.
             size_t bytes = (size_t)v->storage_span_bytes();
             guards.emplace_back(v, bytes);
@@ -1623,8 +1773,40 @@ bool tier0_try_execute_fused(FusedOp* fop, JK& jk) {
         }
     }
 
+    static const OpId id_array = op_ids::array();
+    std::unordered_map<Var*, std::pair<int, uint64_t>> host_scalars;
     for (Op* sub : fop->ops) {
-        execute_tier0_subop(sub, backend);
+        OpId sid = sub->type_id();
+        if (sid == id_broadcast && elided_bcast.count(static_cast<BroadcastToOp*>(sub)->z))
+            continue;
+#if defined(IS_CUDA) && !defined(IS_COREX)
+        if (is_cuda && sid == id_broadcast) {
+            auto* btop = static_cast<BroadcastToOp*>(sub);
+            auto hs = host_scalars.find(btop->x);
+            if (hs != host_scalars.end() && btop->z->is_contiguous()
+                    && btop->x->num == 1 && btop->x->dtype() == btop->z->dtype()
+                    && btop->z->num > 0 && btop->z->num <= INT32_MAX) {
+                cuda_tier0_fill_scalar(
+                    btop->z->mem_ptr, hs->second.first, hs->second.second, (int32_t)btop->z->num);
+                host_scalars.erase(btop->z);
+                continue;
+            }
+        }
+#endif
+        execute_tier0_subop(sub, backend, &elided_bcast);
+        if (is_cuda) {
+            if (sid == id_array) {
+                auto* aop = static_cast<ArrayOp*>(sub);
+                int dsize = aop->output->dsize();
+                if (aop->output->num == 1 && (dsize == 1 || dsize == 2 || dsize == 4 || dsize == 8)) {
+                    uint64_t raw = 0;
+                    std::memcpy(&raw, aop->ptr<char>(), (size_t)dsize);
+                    host_scalars[aop->output] = {dsize, raw};
+                }
+            } else {
+                for (Var* o : sub->outputs()) host_scalars.erase(o);
+            }
+        }
     }
 
     if (!deferred_copies.empty()) {

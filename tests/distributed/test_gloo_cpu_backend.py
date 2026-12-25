@@ -119,6 +119,27 @@ t = torch.tensor([float(rank + 1), float(rank + 3)], dtype=torch.float32)
 dist.all_reduce(t, op=dist.ReduceOp.SUM)
 np.testing.assert_allclose(t.numpy(), [3.0, 7.0], rtol=1e-5)
 
+# Explicit WORLD must use the same connection as the omitted group.
+from jittor.distributed import process_group as native
+assert dist.group.WORLD is dist.GroupMember.WORLD is native.get_default_group()
+for group in (dist.group.WORLD, dist.new_group([0, 1])):
+    other = torch.tensor([float(rank + 1), float(rank + 3)])
+    address = other.data_ptr()
+    dist.all_reduce(other, group=group)
+    np.testing.assert_array_equal(other.numpy(), [3., 7.])
+    assert other.data_ptr() == address
+
+dist.destroy_process_group(group)
+try:
+    dist.all_reduce(other, group=group)
+except RuntimeError as error:
+    assert "destroyed" in str(error)
+else:
+    raise AssertionError("a destroyed subgroup still accepted a reduction")
+assert group._gloo_comm is None
+unclosed = dist.new_group([0, 1])
+assert unclosed._gloo_comm is not None
+
 objs = [None, None]
 dist.all_gather_object(objs, {"rank": rank, "msg": "gloo"})
 assert objs == [{"rank": 0, "msg": "gloo"}, {"rank": 1, "msg": "gloo"}], objs
@@ -144,6 +165,14 @@ np.testing.assert_allclose(model[0].weight.detach().numpy(), w_sum.numpy(), rtol
 
 dist.barrier()
 dist.destroy_process_group()
+assert unclosed._gloo_comm is None
+assert not dist.is_initialized() and not native.is_initialized()
+try:
+    dist.all_reduce(t)
+except RuntimeError as error:
+    assert "destroyed" in str(error)
+else:
+    raise AssertionError("a destroyed WORLD still accepted a reduction")
 print(f"TORCH_GLOO_RANK_{rank}_OK", flush=True)
 """
 

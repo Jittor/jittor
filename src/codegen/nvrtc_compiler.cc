@@ -7,7 +7,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
+#include <chrono>
 #include <cstdint>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -15,6 +18,7 @@
 #include <limits>
 #include <mutex>
 #include <sstream>
+#include <thread>
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
@@ -25,13 +29,24 @@
 #include <unistd.h>
 #endif
 
+#ifdef IS_ROCM
+#include <hip/hip_runtime.h>
+#include <hip/hiprtc.h>
+#include <sys/stat.h>
+#endif
+
 #include "bindings/pyjt/gil.h"
+#include "codegen/op_compiler.h"
 #include "core/fused_op.h"
 #include "core/op.h"
 #include "core/var.h"
 #include "ops/binary_op.h"
 #include "ops/broadcast_to_op.h"
 #include "ops/composite/array_op.h"
+#include "ops/composite/code_op.h"
+#include "ops/composite/code_source.h"
+#include "ops/composite/fuse_transpose_op.h"
+#include "ops/composite/index_op.h"
 #include "ops/op_register.h"
 #include "ops/ternary_op.h"
 #include "ops/unary_op.h"
@@ -40,16 +55,18 @@
 #include "runtime/device.h"
 #include "runtime/graph_capture.h"
 #include "runtime/jit_policy.h"
+#include "runtime/launch_diagnostics.h"
 #include "runtime/profiler/profiler.h"
 #include "runtime/profiler/step_trace.h"
 #include "utils/cache_compile.h"
 #include "utils/flags.h"
+#include "utils/hash.h"
 
 namespace jittor {
 
 DEFINE_FLAG(int, use_nvrtc, 1,
-    "Compile eligible CUDA fused elementwise kernels in-process with NVRTC "
-    "instead of invoking nvcc (1=enabled, 0=disabled).");
+    "Compile eligible accelerator fused elementwise kernels in-process with NVRTC/HIPRTC "
+    "instead of invoking the external compiler (1=enabled, 0=disabled).");
 
 DECLARE_FLAG(string, nvcc_path);
 DECLARE_FLAG(string, cache_path);
@@ -63,11 +80,58 @@ std::atomic<int64> g_nvrtc_compile_count{0};
 std::atomic<int64> g_nvrtc_disk_hit_count{0};
 std::atomic<int64> g_nvrtc_launch_count{0};
 std::atomic<int64> g_nvrtc_fallback_count{0};
+std::atomic<int64> g_nvrtc_code_compile_count{0};
+std::atomic<int64> g_nvrtc_code_disk_hit_count{0};
+std::atomic<int64> g_nvrtc_code_launch_count{0};
+std::atomic<int64> g_nvrtc_code_fallback_count{0};
 
 constexpr uint32_t kNvrtcCacheMagic = 0x4A544E56u;  // "JTNV"
 constexpr uint32_t kNvrtcCacheVersion = 1u;
 
+// Parse comma-separated `key:val,` loop choices, matching the fop->loop_options
+// check (allow empty, zero-valued entries, CPU-only "FLAGS: -O3 ", and optional
+// ROCm HIPRTC `compile_shapes:1`). Rejects empty tokens (e.g. ",", ",,"),
+// missing keys (":0"), empty values ("FLAGS: -O3 :,"), and non-integer values.
+bool parse_rtc_choices_allowed(const string& choices, bool allow_compile_shapes,
+                               bool allow_high_rank_parallel_depth = false) {
+    if (choices.empty()) return true;
+    size_t end = choices.size();
+    if (choices.back() == ',') {
+        --end;
+        if (end == 0) return false;
+    }
+    size_t pos = 0;
+    while (pos <= end) {
+        size_t comma = choices.find(',', pos);
+        if (comma == std::string::npos || comma > end) comma = end;
+        if (comma == pos) return false;
+        size_t colon = choices.rfind(':', comma - 1);
+        if (colon == std::string::npos || colon <= pos || colon + 1 >= comma) return false;
+        const std::string key = choices.substr(pos, colon - pos);
+        const std::string val = choices.substr(colon + 1, comma - colon - 1);
+        size_t vi = (val[0] == '-' || val[0] == '+') ? 1 : 0;
+        if (vi >= val.size()) return false;
+        for (; vi < val.size(); ++vi) {
+            if (val[vi] < '0' || val[vi] > '9') return false;
+        }
+        bool high_rank_pd = false;
+        if (allow_high_rank_parallel_depth && key == "max_parallel_depth" && val.size() == 1
+                && val[0] >= '5' && val[0] <= '8') {
+            high_rank_pd = true;
+        }
+        if (val != "0" && key != "FLAGS: -O3 " && !high_rank_pd
+                && !(allow_compile_shapes && key == "compile_shapes" && val == "1")) {
+            return false;
+        }
+        if (comma == end) break;
+        pos = comma + 1;
+    }
+    return true;
+}
+
 #if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
+
+thread_local bool g_nvrtc_skip_code_compile = false;
 
 // Minimal NVRTC & CUDA Driver C ABI declarations (zero build-time header/link dep).
 using nvrtcResult = int;
@@ -87,6 +151,8 @@ constexpr int CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR = 76;
 struct NvrtcApi {
     bool initialized = false;
     bool available = false;
+    bool version_ok = false;
+    std::string version;
     void* builtins_handle = nullptr;
     void* nvrtc_handle = nullptr;
     void* cuda_handle = nullptr;
@@ -104,13 +170,18 @@ struct NvrtcApi {
     nvrtcResult (*nvrtcGetCUBIN)(nvrtcProgram, char*) = nullptr;
 
     CUresult (*cuModuleLoadDataEx)(CUmodule*, const void*, unsigned int, void*, void**) = nullptr;
+    CUresult (*cuModuleUnload)(CUmodule) = nullptr;
     CUresult (*cuModuleGetFunction)(CUfunction*, CUmodule, const char*) = nullptr;
     CUresult (*cuLaunchKernel)(CUfunction,
                                unsigned int, unsigned int, unsigned int,
                                unsigned int, unsigned int, unsigned int,
                                unsigned int, CUstream, void**, void**) = nullptr;
     CUresult (*cuCtxGetCurrent)(CUcontext*) = nullptr;
+    CUresult (*cuCtxPushCurrent)(CUcontext) = nullptr;
+    CUresult (*cuCtxPopCurrent)(CUcontext*) = nullptr;
     CUresult (*cuCtxGetDevice)(CUdevice*) = nullptr;
+    CUresult (*cuDeviceGet)(CUdevice*, int) = nullptr;
+    CUresult (*cuDevicePrimaryCtxRetain)(CUcontext*, CUdevice) = nullptr;
     CUresult (*cuDeviceGetAttribute)(int*, int, CUdevice) = nullptr;
     CUresult (*cuGetErrorString)(CUresult, const char**) = nullptr;
 };
@@ -142,6 +213,13 @@ static NvrtcApi& nvrtc_api() {
             LOGv << "NVRTC disabled: missing required CUDA driver symbols";
             return;
         }
+        load_cu(api->cuModuleUnload, "cuModuleUnload");
+        if (!load_cu(api->cuCtxPushCurrent, "cuCtxPushCurrent_v2"))
+            load_cu(api->cuCtxPushCurrent, "cuCtxPushCurrent");
+        if (!load_cu(api->cuCtxPopCurrent, "cuCtxPopCurrent_v2"))
+            load_cu(api->cuCtxPopCurrent, "cuCtxPopCurrent");
+        load_cu(api->cuDeviceGet, "cuDeviceGet");
+        load_cu(api->cuDevicePrimaryCtxRetain, "cuDevicePrimaryCtxRetain");
         load_cu(api->cuGetErrorString, "cuGetErrorString");
 
         // 2. Collect candidate directories for libnvrtc.so and libnvrtc-builtins.so
@@ -272,13 +350,82 @@ static NvrtcApi& nvrtc_api() {
 
         int maj = 0, min = 0;
         if (api->nvrtcVersion(&maj, &min) == NVRTC_SUCCESS) {
+            api->version = std::to_string(maj) + "." + std::to_string(min);
+            api->version_ok = true;
             LOGv << "NVRTC initialized: version" << maj >> "." >> min;
+        } else {
+            LOGv << "NVRTC nvrtcVersion failed; persistent NVRTC disk cache disabled";
         }
         api->available = true;
     });
     return *api;
 }
 
+#elif defined(IS_ROCM)
+struct HiprtcApi {
+    void* handle = nullptr;
+    bool available = false;
+    std::string version;
+    decltype(&hiprtcVersion) version_fn = nullptr;
+    decltype(&hiprtcCreateProgram) create = nullptr;
+    decltype(&hiprtcDestroyProgram) destroy = nullptr;
+    decltype(&hiprtcCompileProgram) compile = nullptr;
+    decltype(&hiprtcGetProgramLogSize) log_size = nullptr;
+    decltype(&hiprtcGetProgramLog) log = nullptr;
+    decltype(&hiprtcGetCodeSize) code_size = nullptr;
+    decltype(&hiprtcGetCode) code = nullptr;
+    std::mutex compile_mu;
+};
+
+static HiprtcApi& hiprtc_api() {
+    static HiprtcApi api;
+    static std::once_flag once;
+    std::call_once(once, [] {
+        api.handle = dlopen("libhiprtc.so", RTLD_LAZY | RTLD_LOCAL);
+        if (!api.handle) api.handle = dlopen("libgalaxyhip.so", RTLD_LAZY | RTLD_LOCAL);
+        auto load = [&](auto& fn, const char* name) {
+            fn = reinterpret_cast<typename std::remove_reference<decltype(fn)>::type>(
+                dlsym(api.handle ? api.handle : RTLD_DEFAULT, name));
+            return fn != nullptr;
+        };
+        if (!load(api.version_fn, "hiprtcVersion") || !load(api.create, "hiprtcCreateProgram") ||
+            !load(api.destroy, "hiprtcDestroyProgram") || !load(api.compile, "hiprtcCompileProgram") ||
+            !load(api.log_size, "hiprtcGetProgramLogSize") || !load(api.log, "hiprtcGetProgramLog") ||
+            !load(api.code_size, "hiprtcGetCodeSize") || !load(api.code, "hiprtcGetCode")) return;
+        int major = 0, minor = 0, runtime = 0;
+        if (api.version_fn(&major, &minor) != HIPRTC_SUCCESS || hipRuntimeGetVersion(&runtime) != hipSuccess)
+            return;
+        Dl_info info{};
+        struct stat st{};
+        if (!dladdr(reinterpret_cast<void*>(api.compile), &info) || !info.dli_fname || stat(info.dli_fname, &st))
+            return;
+        api.version = std::to_string(major) + "." + std::to_string(minor) + ":" +
+            std::to_string(runtime) + ":" + std::to_string(st.st_size) + ":" + std::to_string(st.st_mtime);
+        api.available = true;
+    });
+    return api;
+}
+
+// Compilation workers may have a different thread-local default device.
+// Require homogeneous visible devices so snapshots always target the same ISA.
+static const std::string& detect_hip_arch() {
+    static const std::string arch = []() -> std::string {
+        int count = 0;
+        if (hipGetDeviceCount(&count) != hipSuccess || count <= 0) return {};
+        std::string result;
+        for (int d = 0; d < count; ++d) {
+            hipDeviceProp_t prop{};
+            if (hipGetDeviceProperties(&prop, d) != hipSuccess || prop.warpSize != 64) return {};
+            if (d == 0) result = prop.gcnArchName;
+            else if (result != prop.gcnArchName) return {};
+        }
+        return result;
+    }();
+    return arch;
+}
+#endif
+
+#if (defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)) || defined(IS_ROCM)
 static NvrtcDType to_nvrtc_dtype(NanoString ns) {
     if (ns == ns_float32) return NvrtcDType::F32;
     if (ns == ns_float64) return NvrtcDType::F64;
@@ -348,6 +495,20 @@ static const char* vec4_ctype(NvrtcDType dt) {
     }
 }
 
+static const char* nvrtc_raw_pack_ctype(NvrtcDType dt, int vec_width) {
+    const int bytes = nvrtc_dtype_size(dt) * vec_width;
+    if (bytes == 16) return "uint4";
+    if (bytes == 8) return "uint2";
+    if (bytes == 4) return "unsigned int";
+    if (bytes == 2) return "unsigned short";
+    return nullptr;
+}
+
+static const char* nvrtc_pack_ctype(NvrtcDType dt, int vec_width) {
+    if (vec_width == 4) return vec4_ctype(dt);
+    return nvrtc_raw_pack_ctype(dt, vec_width);
+}
+
 static bool unary_op_supported(NanoString op, NvrtcDType tx, NvrtcDType ty) {
     if (tx == NvrtcDType::INVALID || ty == NvrtcDType::INVALID) return false;
     if (op == ns_cast || op == ns_conj || op == ns_logical_not) return true;
@@ -394,6 +555,82 @@ static bool binary_op_supported(NanoString op, NvrtcDType tx, NvrtcDType ty, Nvr
     }
     return false;
 }
+
+#ifdef IS_ROCM
+static bool hiprtc_narrow_int(NvrtcDType dtype) {
+    return dtype == NvrtcDType::I8 || dtype == NvrtcDType::U8;
+}
+
+static bool hiprtc_unary_supported(NanoString op, NvrtcDType tx, NvrtcDType ty) {
+    if (op == ns_cast) {
+        // Keep direct half/integer conversions with hipcc. The HIP half
+        // constructors/conversion operators need not go through float.
+        return (!is_half_dtype(tx) && !is_half_dtype(ty)) || tx == ty ||
+            tx == NvrtcDType::F32 || ty == NvrtcDType::F32 ||
+            (is_half_dtype(tx) && is_half_dtype(ty));
+    }
+    if (op == ns_logical_not) return ty == NvrtcDType::BOOL;
+    if (op == ns_isnan || op == ns_isinf || op == ns_isfinite)
+        // fp_class_compute.h widens both HIP half types to float for its
+        // integer bit tests. Widening preserves the original FP class.
+        return (tx == NvrtcDType::F32 || is_half_dtype(tx)) && ty == NvrtcDType::BOOL;
+    // These hipcc expressions can leave an int temporary in a fused loop.
+    if (hiprtc_narrow_int(ty) && (op == ns_abs || op == ns_negative || op == ns_bitwise_not))
+        return false;
+    if (tx == ty && (op == ns_abs || op == ns_relu || op == ns_conj ||
+                     (op == ns_negative && tx != NvrtcDType::BOOL) ||
+                     (op == ns_bitwise_not && !is_float_dtype(tx)))) return true;
+    if (tx != NvrtcDType::F32 && !is_half_dtype(tx)) return false;
+    if (op == ns_round_int || op == ns_floor_int || op == ns_ceil_int)
+        return tx == NvrtcDType::F32 && (ty == NvrtcDType::I32 || ty == NvrtcDType::I64);
+    // FP16OpType computes the same-type transcendental operations in
+    // float, except for FP16 log/exp/sqrt which use native half intrinsics.
+    // Keep narrow sigmoid (whose clamp uses half min) on the external
+    // compiler until its NaN semantics are matched. For a widened FP32
+    // result, FP16OpType selects the common FP32 table and casts the input
+    // to float before evaluation.
+    if (tx == ty && is_half_dtype(tx))
+        return op != ns_sigmoid && unary_op_supported(op, tx, ty);
+    return ty == NvrtcDType::F32 && unary_op_supported(op, tx, ty);
+}
+
+static bool hiprtc_binary_supported(NanoString op, NvrtcDType tx, NvrtcDType ty, NvrtcDType tz) {
+    if (op == ns_logical_and || op == ns_logical_or || op == ns_logical_xor) return true;
+    if (op == ns_less || op == ns_less_equal || op == ns_greater ||
+        op == ns_greater_equal || op == ns_equal || op == ns_not_equal) {
+        // The hipcc narrow comparison table can round a mixed operand to
+        // half before comparing. Do not use the ordinary C++ promotion there.
+        return tx == ty || (!is_half_dtype(tx) && !is_half_dtype(ty));
+    }
+    // hipcc's fused intermediates use auto. If C++ integral promotion is
+    // wider than the declared result, the next op can observe the promoted
+    // value (e.g. uint8(255) + 3 followed by an int32 cast gives 258).
+    const bool narrows_promoted_int = hiprtc_narrow_int(tz) ||
+        (tz == NvrtcDType::I32 && (tx == NvrtcDType::I64 || ty == NvrtcDType::I64));
+    if (op == ns_add || op == ns_subtract || op == ns_multiply) {
+        if (narrows_promoted_int) return false;
+        if (tz == NvrtcDType::BOOL) return tx == ty && op != ns_subtract;
+        if (is_half_dtype(tz))
+            return hiprtc_unary_supported(ns_cast, tx, tz) &&
+                   hiprtc_unary_supported(ns_cast, ty, tz);
+        return tz == NvrtcDType::F32 || (!is_float_dtype(tx) && !is_float_dtype(ty));
+    }
+    if (op == ns_divide) return tz == NvrtcDType::F32;
+    if (op == ns_pow) return tx == NvrtcDType::F32 && ty == tx && tz == tx;
+    if (op == ns_maximum || op == ns_minimum)
+        return !is_half_dtype(tz) || (tx == tz && ty == tz);
+    if (op == ns_bitwise_and || op == ns_bitwise_or || op == ns_bitwise_xor)
+        return !narrows_promoted_int && (tz != NvrtcDType::BOOL || (tx == tz && ty == tz));
+    // Unlike most arithmetic, C++ shifts take their result width from
+    // the left operand, not the common promoted type. Only admit shifts
+    // for which the shared emitter cannot change either operand's type.
+    if (op == ns_left_shift || op == ns_right_shift)
+        return tx == ty && ty == tz && (tz == NvrtcDType::I32 || tz == NvrtcDType::I64);
+    if (op == ns_mod || op == ns_fmod || op == ns_floor_divide)
+        return tz != NvrtcDType::BOOL && !is_half_dtype(tz);
+    return false;
+}
+#endif
 
 // Convert expression of dtype `src` to `dst` in storage C type.
 static std::string emit_cast(const std::string& expr, NvrtcDType src, NvrtcDType dst) {
@@ -442,6 +679,14 @@ static std::string emit_unary_expr(NanoString op, const std::string& x, NvrtcDTy
     if (op == ns_cast) return emit_cast(x, tx, ty);
     if (op == ns_conj) return emit_cast(x, tx, ty);
     if (op == ns_logical_not) return "(unsigned char)(!" + emit_as_bool(x, tx) + ")";
+#ifdef IS_ROCM
+    // Same bit tests as the hipcc fp_class_compute.h helpers, including NaNs
+    // with either sign and subnormal finite values.
+    if (op == ns_isnan || op == ns_isinf || op == ns_isfinite) {
+        const char* cmp = op == ns_isnan ? " > " : op == ns_isinf ? " == " : " < ";
+        return "((__float_as_uint(" + emit_as_float(x, tx) + ") & 0x7fffffffu)" + cmp + "0x7f800000u)";
+    }
+#endif
     if (op == ns_bitwise_not) {
         if (ty == NvrtcDType::BOOL) return "(unsigned char)(!" + emit_as_bool(x, tx) + ")";
         return "((" + std::string(storage_ctype(ty)) + ")(~(" + emit_cast(x, tx, ty) + ")))";
@@ -495,6 +740,14 @@ static std::string emit_unary_expr(NanoString op, const std::string& x, NvrtcDTy
         return emit_from_float(res, ty);
     };
 
+#ifdef IS_ROCM
+    if (tx == NvrtcDType::F16 && ty == tx) {
+        // Do not substitute float opmath for the HIP half intrinsics: it
+        // can change rounding and lower to a different device routine.
+        const char* fn = op == ns_exp ? "hexp" : op == ns_log ? "hlog" : op == ns_sqrt ? "hsqrt" : nullptr;
+        if (fn) return std::string("__half_as_ushort(") + fn + "(__ushort_as_half(" + x + ")))";
+    }
+#endif
     if (op == ns_exp) return math_fn("expf", "exp");
     if (op == ns_log) return math_fn("logf", "log");
     if (op == ns_log1p) return math_fn("log1pf", "log1p");
@@ -568,12 +821,27 @@ static std::string emit_binary_expr(
     }
     auto emit_arith = [&](const char* sym) -> std::string {
         if (is_half_dtype(tz)) {
+#ifdef IS_ROCM
+            // FP16OpType casts mixed operands to the result's half type
+            // before the arithmetic, not just the result afterwards.
+            std::string a = emit_as_float(emit_cast(x, tx, tz), tz);
+            std::string b = emit_as_float(emit_cast(y, ty, tz), tz);
+#else
             std::string a = emit_as_float(x, tx);
             std::string b = emit_as_float(y, ty);
+#endif
             return emit_from_float("((" + a + ") " + sym + " (" + b + "))", tz);
         }
         std::string a = emit_cast(x, tx, tz);
         std::string b = emit_cast(y, ty, tz);
+#ifdef IS_ROCM
+        if (op != ns_divide && !is_half_dtype(tx) && !is_half_dtype(ty)) {
+            // The non-half add/sub/mul table uses C++ operand promotions
+            // before conversion to the destination, unlike divide.
+            a = x;
+            b = y;
+        }
+#endif
         return "((" + std::string(storage_ctype(tz)) + ")((" + a + ") " + sym + " (" + b + ")))";
     };
     if (op == ns_add) return emit_arith("+");
@@ -605,12 +873,14 @@ static std::string emit_binary_expr(
         if (tz == NvrtcDType::F32) {
             const std::string f32_exp = emit_as_float(y, ty);
             const std::string f32_base = emit_as_float(x, tx);
+#ifndef IS_ROCM
             if (tx == NvrtcDType::F32) {
                 const std::string base = emit_as_double(x, tx);
                 return "((" + f32_exp + " == 2.0f) ? __fmul_rn(" + f32_base + ", " + f32_base
                     + ") : ((" + f32_exp + " == 3.0f) ? (float)(" + base + " * " + base
                     + " * " + base + ") : _jt_signed_pow_f32(" + f32_base + ", " + f32_exp + ")))";
             }
+#endif
             return "_jt_signed_pow_f32(" + f32_base + ", " + f32_exp + ")";
         }
         // Match common_op_type_cuda_map: float64 and integer pow compute in double then cast to tz
@@ -682,6 +952,28 @@ static std::string emit_binary_expr(
     return emit_cast(x, tx, tz);
 }
 
+#ifndef IS_ROCM
+static int detect_device_sm_arch(int device_id) {
+    auto& api = nvrtc_api();
+    if (api.available && api.cuDeviceGet && device_id >= 0) {
+        CUdevice dev = 0;
+        if (api.cuDeviceGet(&dev, device_id) == CUDA_SUCCESS) {
+            int maj = 0, min = 0;
+            if (api.cuDeviceGetAttribute(&maj, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, dev) == CUDA_SUCCESS &&
+                api.cuDeviceGetAttribute(&min, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, dev) == CUDA_SUCCESS &&
+                maj > 0) {
+                return maj * 10 + min;
+            }
+        }
+    }
+    if (!cuda_archs.empty()) {
+        if (device_id >= 0 && (size_t)device_id < cuda_archs.size() && cuda_archs[device_id] > 0)
+            return cuda_archs[device_id];
+        if (cuda_archs[0] > 0) return cuda_archs[0];
+    }
+    return 0;
+}
+
 static int detect_sm_arch() {
     auto& api = nvrtc_api();
     if (api.available) {
@@ -706,6 +998,8 @@ static int detect_sm_arch() {
     return 0;
 }
 
+#endif
+
 static std::string extract_math_policy(const std::string& jit_key) {
     for (const auto& kv : parse_jit_keys(jit_key)) {
         if (kv.first == "JIT_cuda_math") return kv.second;
@@ -713,7 +1007,27 @@ static std::string extract_math_policy(const std::string& jit_key) {
     return runtime_flag_cuda_kernel_math();
 }
 
-static const char* kNvrtcPrelude = R"CUDA(
+#ifdef IS_ROCM
+static const char* kRtcConversions = R"HIP(
+#include <hip/hip_fp16.h>
+#include <hip/hip_bfloat16.h>
+__device__ __forceinline__ float _jt_f16_to_f32(unsigned short h) {
+    return __half2float(__ushort_as_half(h));
+}
+__device__ __forceinline__ unsigned short _jt_f32_to_f16(float f) {
+    return __half_as_ushort(__float2half_rn(f));
+}
+__device__ __forceinline__ float _jt_bf16_to_f32(unsigned short b) {
+    hip_bfloat16 h;
+    h.data = b;
+    return float(h);
+}
+__device__ __forceinline__ unsigned short _jt_f32_to_bf16(float f) {
+    return hip_bfloat16(f).data;
+}
+)HIP";
+#else
+static const char* kRtcConversions = R"CUDA(
 __device__ __forceinline__ float _jt_f16_to_f32(unsigned short h) {
     float f;
     asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(h));
@@ -740,7 +1054,9 @@ __device__ __forceinline__ unsigned short _jt_f32_to_bf16(float f) {
     return (unsigned short)((bits + 0x7fffu + lsb) >> 16);
 #endif
 }
-__device__ __forceinline__ float _jt_max_f32(float a, float b) {
+)CUDA";
+#endif
+static const char* kNvrtcPrelude = R"CUDA(__device__ __forceinline__ float _jt_max_f32(float a, float b) {
     return ((a > b) | (a != a)) ? a : b;
 }
 __device__ __forceinline__ float _jt_min_f32(float a, float b) {
@@ -816,11 +1132,19 @@ __device__ __forceinline__ long long _jt_floor_div_i64(long long x, long long y)
 }
 __device__ __forceinline__ int _jt_floor_mod_i32(int x, int y) {
     if (y == 0 || y == -1) return 0;
+#if defined(__HIP_DEVICE_COMPILE__) && __HIP_DEVICE_COMPILE__
+    unsigned int mask = (unsigned int)y - 1;
+    if (y > 0 && !(y & mask)) return (int)((unsigned int)x & mask);
+#endif
     int r = x % y;
     return r + (int)(r != 0 && ((r < 0) != (y < 0))) * y;
 }
 __device__ __forceinline__ long long _jt_floor_mod_i64(long long x, long long y) {
     if (y == 0 || y == -1) return 0;
+#if defined(__HIP_DEVICE_COMPILE__) && __HIP_DEVICE_COMPILE__
+    unsigned long long mask = (unsigned long long)y - 1;
+    if (y > 0 && !(y & mask)) return (long long)((unsigned long long)x & mask);
+#endif
     long long r = x % y;
     return r + (long long)(r != 0 && ((r < 0) != (y < 0))) * y;
 }
@@ -838,20 +1162,64 @@ __device__ __forceinline__ long long _jt_fmod_i64(long long x, long long y) {
 static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCompileSnapshot* out) {
     if (!use_nvrtc || profiler_enable || jit_search_kernel) return false;
     if (!fop || fop->ops.empty() || fop->ops.size() > 128 || fop->vars.size() > 128) return false;
+#ifdef IS_ROCM
+    if (fop->execution_backend() != BackendId::Rocm || !hiprtc_api().available ||
+        detect_hip_arch().empty()) return false;
+    if ((jit_key ? extract_math_policy(*jit_key) : runtime_flag_cuda_kernel_math()) != "strict") return false;
+#else
     if (fop->execution_backend() != BackendId::Cuda) return false;
     if (!nvrtc_api().available) return false;
+#endif
 
-    // Loop options: allow empty or only CPU-specific "FLAGS: -O3 "
+    static const OpId id_fuse_transpose = get_op_id("fuse_transpose");
+    bool has_high_rank_fuse_transpose = false;
+#ifndef IS_ROCM
+    for (Op* op : fop->ops) {
+        if (op->type_id() == id_fuse_transpose && op->type() == OpType::broadcast) {
+            auto* ftop = static_cast<FuseTransposeOp*>(op);
+            if (ftop->axes.size() > 4 && ftop->axes.size() <= 8) {
+                has_high_rank_fuse_transpose = true;
+                break;
+            }
+        }
+    }
+#endif
+
+    bool use_fixed_shapes = false;
+    // Loop options: allow empty, zero-valued options, or CPU-specific "FLAGS: -O3 "
+    // (plus `compile_shapes:1` on ROCm HIPRTC, and FuseTransposeOp's automatic
+    // `max_parallel_depth` for rank 5..8 pure permutes on CUDA NVRTC).
+    // Check both serialized jit_key choices (when provided) and fop->loop_options.
     if (jit_key && !jit_key->empty()) {
         for (const auto& kv : parse_jit_keys(*jit_key)) {
-            if (kv.first == "shapes") return false;
-            if (kv.first == "choices" && !kv.second.empty() && kv.second != "FLAGS: -O3 :1,")
+            if (kv.first == "shapes") {
+#ifdef IS_ROCM
+                use_fixed_shapes = true;
+#else
                 return false;
+#endif
+            }
+#ifdef IS_ROCM
+            constexpr bool allow_compile_shapes = true;
+#else
+            constexpr bool allow_compile_shapes = false;
+#endif
+            if (kv.first == "choices" && !kv.second.empty()
+                    && !parse_rtc_choices_allowed(
+                        kv.second, allow_compile_shapes, has_high_rank_fuse_transpose)) {
+                return false;
+            }
         }
-    } else if (fop->loop_options && !fop->loop_options->empty()) {
+    }
+    if (fop->loop_options && !fop->loop_options->empty()) {
         for (const auto& kv : *fop->loop_options) {
             if (kv.second == 0) continue;
             if (kv.first == "FLAGS: -O3 ") continue;
+            if (has_high_rank_fuse_transpose && kv.first == "max_parallel_depth"
+                    && kv.second >= 5 && kv.second <= 8) continue;
+#ifdef IS_ROCM
+            if (kv.first == "compile_shapes" && kv.second == 1) continue;
+#endif
             return false;
         }
     }
@@ -863,12 +1231,14 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
     NanoVector main_shape;
     bool has_main_shape = false;
     int main_rank = 0;
-    int64 main_num = 0;
-
     for (int vi = 0; vi < nvars; ++vi) {
         Var* v = fop->vars[vi].var;
         int vtype = fop->vars[vi].type;
         if (!v || v->dsize() <= 0 || to_nvrtc_dtype(v->dtype()) == NvrtcDType::INVALID) return false;
+#ifdef IS_ROCM
+        // Strict FP64 device math is not available on all ROCm targets.
+        if (v->dtype() == ns_float64) return false;
+#endif
         if (v->shape.size() > 8) return false;
         if (v->num < 0) return false;
         for (size_t d = 0; d < v->shape.size(); ++d) {
@@ -886,14 +1256,12 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
             if (!has_main_shape) {
                 main_shape = v->shape;
                 main_rank = (int)v->shape.size();
-                main_num = v->num;
                 has_main_shape = true;
             } else if (v->shape != main_shape) {
                 return false;
             }
         }
     }
-    (void)main_num;
     if (!has_main_shape) return false;
 
     static const OpId id_array = op_ids::array();
@@ -901,12 +1269,21 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
     static const OpId id_binary = get_op_id("binary");
     static const OpId id_ternary = get_op_id("ternary");
     static const OpId id_broadcast = get_op_id("broadcast_to");
+    static const OpId id_contiguous = op_ids::contiguous();
+    static const OpId id_index = get_op_id("index");
+    uint32_t index_axes = 0;
+#ifdef IS_ROCM
+    // A standalone scalar ArrayOp already has a precompiled HIP kernel.
+    if (nops == 1 && fop->ops[0]->type_id() == id_array) return false;
+#endif
 
     // Determine structural var roles purely from the DAG (invariant under jit_key!):
-    //   0 = unreached, 1 = scalar broadcast source (always 1 element), 2 = main grid.
+    //   0 = unreached, 1 = scalar broadcast source (always 1 element),
+    //   2 = main grid, 3 = permuted external input of a single BC=1 FuseTransposeOp.
     // This guarantees that a kernel cached from a 1-element main_shape run never
     // misclassifies a scalar BroadcastToOp input as non-scalar on a later larger run.
     std::vector<uint8_t> var_role(nvars, 0);
+    std::vector<int> transpose_input_op(nvars, -1);
     for (int vi = 0; vi < nvars; ++vi) {
         if (fop->vars[vi].type == 2) var_role[vi] = 2;
     }
@@ -948,13 +1325,64 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
             if (cvi < 0 || xvi < 0 || yvi < 0 || zvi < 0 || var_role[zvi] == 0) return false;
             if (!assign_role(cvi, var_role[zvi]) || !assign_role(xvi, var_role[zvi]) ||
                 !assign_role(yvi, var_role[zvi])) return false;
+        } else if (oid == id_contiguous) {
+            // A fused contiguous read uses the same logical coordinates as
+            // its consumers. The input binding already applies its strides.
+            // Leave standalone copies on their specialized transpose path.
+            if (nops == 1) return false;
+            int xvi = fop->var_index.get(op->input(0));
+            int yvi = fop->var_index.get(op->output(0));
+            if (yvi < 0 || !var_role[yvi] || !assign_role(xvi, var_role[yvi])) return false;
         } else if (oid == id_broadcast) {
             auto* btop = static_cast<BroadcastToOp*>(op);
             if (btop->expand_is_view || btop->x->num != 1) return false;
             int xvi = fop->var_index.get(btop->x);
             int zvi = fop->var_index.get(btop->z);
-            if (xvi < 0 || zvi < 0 || var_role[zvi] != 2) return false;
+            if (xvi < 0 || zvi < 0) return false;
+#ifdef IS_ROCM
+            if (btop->needs_shape_reinfer() || var_role[zvi] == 0) return false;
+#else
+            if (var_role[zvi] != 2) return false;
+#endif
             if (!assign_role(xvi, 1)) return false;
+        } else if (oid == id_index) {
+            // Shape-dependent IndexOps can carry additional graph inputs.
+            // Only accept the form with no inputs and main-grid outputs.
+            if (op->inputs().size()) return false;
+            auto* idx = static_cast<IndexOp*>(op);
+            if (idx->dim < 0 || idx->dim > main_rank) return false;
+            const bool all_axes = idx->dim == main_rank;
+            if (op->outputs().size() != (all_axes ? main_rank : 1)) return false;
+            for (int k = 0; k < (int)op->outputs().size(); ++k) {
+                const int vi = fop->var_index.get(idx->x[k]);
+                if (vi < 0 || var_role[vi] != 2 ||
+                    is_half_dtype(to_nvrtc_dtype(idx->x[k]->dtype()))) return false;
+                index_axes |= 1u << (all_axes ? k : (int)idx->dim);
+            }
+#ifndef IS_ROCM
+        } else if (oid == id_fuse_transpose) {
+            // BC=1 FuseTransposeOp is a pure strided gather over output coordinates:
+            // pxstride[d] = x->storage_stride(axes[d]). Because FuseTransposeOp::jit_prepare
+            // omits `axes` from jit_key, NVRTC passes all `main_rank` permuted strides at
+            // launch time so one kernel handles every permutation of a given rank/dtype.
+            if (op->type() != OpType::broadcast) return false;
+            auto* ftop = static_cast<FuseTransposeOp*>(op);
+            if (main_rank < 2 || main_rank > 8 || (int)ftop->axes.size() != main_rank) return false;
+            if ((int)ftop->x->shape.size() != main_rank || ftop->x->dtype() != ftop->y->dtype())
+                return false;
+            int xvi = fop->var_index.get(ftop->x);
+            int yvi = fop->var_index.get(ftop->y);
+            if (xvi < 0 || yvi < 0 || fop->vars[xvi].type != 0 || var_role[yvi] != 2)
+                return false;
+            if (transpose_input_op[xvi] != -1) return false;
+            for (int d = 0; d < main_rank; ++d) {
+                int ax = (int)ftop->axes[d];
+                if (ax < 0 || ax >= main_rank || ftop->x->shape[ax] != main_shape[d])
+                    return false;
+            }
+            if (!assign_role(xvi, 3)) return false;
+            transpose_input_op[xvi] = oi;
+#endif
         } else {
             return false;
         }
@@ -966,14 +1394,12 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
         if (var_role[vi] == 0) return false;
         if (var_role[vi] == 1) {
             if (v->num != 1) return false;
+        } else if (var_role[vi] == 3) {
+            if ((int)v->shape.size() != main_rank) return false;
         } else {
             if (v->shape != main_shape) return false;
         }
     }
-
-    std::vector<int> var_in_slot(nvars, -1);
-    std::vector<int> var_out_slot(nvars, -1);
-    std::vector<int> op_scalar_slot(nops, -1);
 
     NvrtcKernelPlan plan;
     plan.rank = main_rank;
@@ -984,16 +1410,20 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
         int vtype = fop->vars[vi].type;
         if (vtype == 0) {
             bool scalar_in = (var_role[vi] == 1);
-            bool strided = (!scalar_in) && !v->is_contiguous();
-            uint32_t smask = strided ? v->stride_pattern() : 0u;
-            var_in_slot[vi] = (int)plan.inputs.size();
-            plan.inputs.push_back({vi, to_nvrtc_dtype(v->dtype()), strided, scalar_in, smask});
+            int ftop_idx = (var_role[vi] == 3) ? transpose_input_op[vi] : -1;
+            bool strided = (ftop_idx >= 0) || ((!scalar_in) && !v->is_contiguous());
+            uint32_t smask = 0u;
+            if (ftop_idx >= 0) {
+                smask = (1u << main_rank) - 1u;
+            } else if (strided) {
+                smask = v->stride_pattern();
+            }
+            plan.inputs.push_back({vi, to_nvrtc_dtype(v->dtype()), strided, scalar_in, smask, ftop_idx});
             if (strided) {
                 plan.any_strided = true;
-                plan.union_stride_mask |= smask;
+                plan.coordinate_mask |= smask;
             }
         } else if (vtype == 2) {
-            var_out_slot[vi] = (int)plan.outputs.size();
             plan.outputs.push_back({vi, to_nvrtc_dtype(v->dtype()), false});
         }
     }
@@ -1005,13 +1435,14 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
 
     // Validate every member op in topological order and collect descriptors
     struct OpDesc {
-        int kind = 0; // 1=array, 2=unary, 3=binary, 4=ternary, 5=broadcast
-        NanoString op_ns;
+        int kind = 0; // 1=array, 2=unary, 3=binary, 4=ternary, 5=copy or broadcast, 6=index
+        NanoString op_ns = ns_void;
         int in_vi[3] = {-1, -1, -1};
         int out_vi = -1;
         NvrtcDType in_dt[3] = {};
         NvrtcDType out_dt = NvrtcDType::INVALID;
         int scalar_slot = -1;
+        int index_axis = -1;
     };
     std::vector<OpDesc> descs;
     if (out) descs.reserve(nops);
@@ -1026,7 +1457,6 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
             int sslot = (int)plan.scalar_arrays.size();
             NvrtcDType dt = to_nvrtc_dtype(aop->output->dtype());
             plan.scalar_arrays.push_back({oi, dt});
-            op_scalar_slot[oi] = sslot;
             if (out) {
                 OpDesc d;
                 d.kind = 1;
@@ -1041,11 +1471,13 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
             int yvi = fop->var_index.get(uop->y);
             NvrtcDType tx = to_nvrtc_dtype(uop->x->dtype());
             NvrtcDType ty = to_nvrtc_dtype(uop->y->dtype());
+#ifdef IS_ROCM
+            if (!hiprtc_unary_supported(uop->ns, tx, ty)) return false;
+#else
             if (!unary_op_supported(uop->ns, tx, ty)) return false;
+#endif
             if (out) {
-                OpDesc d;
-                d.kind = 2;
-                d.op_ns = uop->ns;
+                OpDesc d{2, uop->ns};
                 d.in_vi[0] = xvi;
                 d.in_dt[0] = tx;
                 d.out_vi = yvi;
@@ -1061,10 +1493,11 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
             NvrtcDType ty = to_nvrtc_dtype(bop->y->dtype());
             NvrtcDType tz = to_nvrtc_dtype(bop->z->dtype());
             if (!binary_op_supported(bop->ns, tx, ty, tz)) return false;
+#ifdef IS_ROCM
+            if (!hiprtc_binary_supported(bop->ns, tx, ty, tz)) return false;
+#endif
             if (out) {
-                OpDesc d;
-                d.kind = 3;
-                d.op_ns = bop->ns;
+                OpDesc d{3, bop->ns};
                 d.in_vi[0] = xvi; d.in_vi[1] = yvi;
                 d.in_dt[0] = tx;  d.in_dt[1] = ty;
                 d.out_vi = zvi;   d.out_dt = tz;
@@ -1082,6 +1515,10 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
             NvrtcDType tz = to_nvrtc_dtype(top->z->dtype());
             if (tc == NvrtcDType::INVALID || tx == NvrtcDType::INVALID ||
                 ty == NvrtcDType::INVALID || tz == NvrtcDType::INVALID) return false;
+#ifdef IS_ROCM
+            if ((tx != tz || ty != tz) &&
+                (is_half_dtype(tx) || is_half_dtype(ty) || is_half_dtype(tz))) return false;
+#endif
             if (out) {
                 OpDesc d;
                 d.kind = 4;
@@ -1090,18 +1527,33 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
                 d.out_vi = zvi;   d.out_dt = tz;
                 descs.push_back(d);
             }
-        } else if (oid == id_broadcast) {
-            auto* btop = static_cast<BroadcastToOp*>(op);
-            int xvi = fop->var_index.get(btop->x);
-            int zvi = fop->var_index.get(btop->z);
+        } else if (oid == id_broadcast || oid == id_contiguous
+#ifndef IS_ROCM
+                   || oid == id_fuse_transpose
+#endif
+        ) {
             if (out) {
+                auto* x = op->input(0);
+                auto* z = op->output(0);
                 OpDesc d;
                 d.kind = 5;
-                d.in_vi[0] = xvi;
-                d.in_dt[0] = to_nvrtc_dtype(btop->x->dtype());
-                d.out_vi = zvi;
-                d.out_dt = to_nvrtc_dtype(btop->z->dtype());
+                d.in_vi[0] = fop->var_index.get(x);
+                d.in_dt[0] = to_nvrtc_dtype(x->dtype());
+                d.out_vi = fop->var_index.get(z);
+                d.out_dt = to_nvrtc_dtype(z->dtype());
                 descs.push_back(d);
+            }
+        } else if (oid == id_index) {
+            auto* idx = static_cast<IndexOp*>(op);
+            if (out) {
+                for (int k = 0; k < (int)op->outputs().size(); ++k) {
+                    OpDesc d;
+                    d.kind = 6;
+                    d.out_vi = fop->var_index.get(idx->x[k]);
+                    d.out_dt = to_nvrtc_dtype(idx->x[k]->dtype());
+                    d.index_axis = idx->dim == main_rank ? k : (int)idx->dim;
+                    descs.push_back(d);
+                }
             }
         } else {
             return false;
@@ -1109,6 +1561,11 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
     }
 
     if (plan.scalar_arrays.size() > 32) return false;
+    plan.coordinate_mask |= index_axes;
+    // Empty launches return before indexing, and must not emit literal / 0.
+    plan.fixed_coordinates = use_fixed_shapes &&
+        fop->vars[plan.outputs.front().fop_var_idx].var->num > 0;
+    const bool needs_coordinates = plan.coordinate_mask != 0 && !plan.fixed_coordinates;
 
     // Broadcast inputs can reuse one load for each pack, or load a
     // contiguous pack within a row. The launch checks the runtime strides
@@ -1117,26 +1574,37 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
     const auto lane_broadcast = [&](const auto& input) {
         return input.is_scalar || (input.is_strided && !(input.stride_mask & inner_axis));
     };
-    bool all_vec4 = true;
-    bool all_2byte = true;
+    int max_dsize = 0;
+    bool all_valid_dsize = true;
+    auto track_dsize = [&](NvrtcDType dt) {
+        const int ds = nvrtc_dtype_size(dt);
+        if (ds != 1 && ds != 2 && ds != 4 && ds != 8) {
+            all_valid_dsize = false;
+            return;
+        }
+        if (ds > max_dsize) max_dsize = ds;
+    };
     for (const auto& input : plan.inputs) {
         if (lane_broadcast(input)) continue;
-        all_vec4 &= vec4_ctype(input.dtype) != nullptr;
-        all_2byte &= nvrtc_dtype_size(input.dtype) == 2;
+        track_dsize(input.dtype);
     }
     for (const auto& output : plan.outputs) {
-        all_vec4 &= vec4_ctype(output.dtype) != nullptr;
-        all_2byte &= nvrtc_dtype_size(output.dtype) == 2;
+        track_dsize(output.dtype);
     }
-    const int vec_width = all_2byte ? 8 : (all_vec4 ? 4 : 1);
+    int vec_width = 1;
+    if (all_valid_dsize && max_dsize > 0) {
+        if (max_dsize <= 2) vec_width = 8;
+        else if (max_dsize == 4) vec_width = 4;
+        else if (max_dsize == 8) vec_width = 2;
+    }
     plan.vec_width = vec_width;
 
     if (!out) return true;
 
     // Generate pure CUDA C kernel source (ZERO #includes!)
     std::ostringstream ss;
-    ss << kNvrtcPrelude << "\n";
-    if (plan.any_strided) {
+    ss << kRtcConversions << kNvrtcPrelude << "\n";
+    if (needs_coordinates) {
         ss << R"CUDA(
 struct JtIndexDivisor {
     unsigned int value, reciprocal;
@@ -1148,7 +1616,9 @@ struct JtIndexDivisor {
     }
 
     __device__ __forceinline__ unsigned int mod(unsigned int n) const {
-        return n - div(n) * value;
+        unsigned int quotient = __umulhi(n, reciprocal);
+        unsigned int rem = n - quotient * value;
+        return rem >= value ? rem - value : rem;
     }
 };
 )CUDA";
@@ -1159,6 +1629,12 @@ struct JtIndexDivisor {
     ss << "__device__ __forceinline__ void _jt_eval_elem(\n";
     bool first_arg = true;
     auto sep = [&]() { if (!first_arg) ss << ",\n"; first_arg = false; };
+    for (int d = 0; d < plan.rank; ++d) {
+        if (index_axes & (1u << d)) {
+            sep();
+            ss << "    int coord" << d;
+        }
+    }
     for (size_t k = 0; k < plan.inputs.size(); ++k) {
         sep();
         ss << "    " << storage_ctype(plan.inputs[k].dtype) << " in_v" << k;
@@ -1196,6 +1672,8 @@ struct JtIndexDivisor {
             ss << "(" << c << " ? (" << a << ") : (" << b << "))";
         } else if (d.kind == 5) {
             ss << emit_cast("v" + std::to_string(d.in_vi[0]), d.in_dt[0], d.out_dt);
+        } else if (d.kind == 6) {
+            ss << emit_cast("coord" + std::to_string(d.index_axis), NvrtcDType::I32, d.out_dt);
         }
         ss << ";\n";
     }
@@ -1203,10 +1681,13 @@ struct JtIndexDivisor {
         int vi = plan.outputs[k].fop_var_idx;
         ss << "    out_v" << k << " = v" << vi << ";\n";
     }
+#ifdef IS_ROCM
+    ss << "    return;\n";
+#endif
     ss << "}\n\n";
 
     // Kernel signature: flat typed parameters matching launch trampoline exact order
-    ss << "extern \"C\" __global__ void jittor_nvrtc_kernel(\n";
+    ss << "extern \"C\" __global__ __launch_bounds__(256) void jittor_nvrtc_kernel(\n";
     ss << "    int num";
     if (plan.vec_width > 1) ss << ",\n    int vec_num";
     for (size_t k = 0; k < plan.inputs.size(); ++k) {
@@ -1218,12 +1699,14 @@ struct JtIndexDivisor {
     for (size_t k = 0; k < plan.scalar_arrays.size(); ++k) {
         ss << ",\n    " << storage_ctype(plan.scalar_arrays[k].dtype) << " sc" << k;
     }
-    if (plan.any_strided) {
+    if (needs_coordinates) {
         for (int d = 0; d < plan.rank; ++d) {
-            if (!(plan.union_stride_mask & (1u << d))) continue;
+            if (!(plan.coordinate_mask & (1u << d))) continue;
             if (d > 0) ss << ",\n    JtIndexDivisor shape" << d;
             if (d < plan.rank - 1) ss << ",\n    JtIndexDivisor above" << d;
         }
+    }
+    if (plan.any_strided) {
         for (size_t k = 0; k < plan.inputs.size(); ++k) {
             if (!plan.inputs[k].is_strided) continue;
             for (int d = 0; d < plan.rank; ++d) {
@@ -1234,18 +1717,23 @@ struct JtIndexDivisor {
         }
     }
     ss << "\n) {\n";
-    ss << "    int tid = (int)(blockIdx.x * blockDim.x + threadIdx.x);\n";
-    ss << "    int gstride = (int)(gridDim.x * blockDim.x);\n";
+    ss << "    long long tid = (long long)blockIdx.x * blockDim.x + threadIdx.x;\n";
+    ss << "    long long gstride = (long long)gridDim.x * blockDim.x;\n";
 
     // Use the same indexing for the first lane of a pack and each
     // scalar lane. Stride metadata remains a launch argument.
     const auto emit_offsets = [&]() {
-        if (!plan.any_strided) return;
+        if (!plan.any_strided && !index_axes) return;
         for (int d = 0; d < plan.rank; ++d) {
-            if (!(plan.union_stride_mask & (1u << d))) continue;
+            if (!(plan.coordinate_mask & (1u << d))) continue;
             ss << "        int c" << d << " = ";
             if (plan.rank == 1) ss << "i";
-            else if (d == 0) ss << "above0.div(i)";
+            else if (plan.fixed_coordinates) {
+                int64 above = 1;
+                for (int j = d + 1; j < plan.rank; ++j) above *= main_shape[j];
+                ss << "(unsigned int)i / " << above << "u";
+                if (d > 0) ss << " % " << main_shape[d] << "u";
+            } else if (d == 0) ss << "above0.div(i)";
             else if (d == plan.rank - 1) ss << "shape" << d << ".mod(i)";
             else ss << "shape" << d << ".mod(above" << d << ".div(i))";
             ss << ";\n";
@@ -1266,15 +1754,20 @@ struct JtIndexDivisor {
         if (input.is_scalar) return "0";
         return input.is_strided ? "off" + std::to_string(k) : "i";
     };
-    const bool wide = vec_width == 8;
-    const auto emit_eval = [&](int lane) {
+    const auto emit_eval = [&](int lane, bool use_raw) {
         constexpr const char* fields[] = {".x", ".y", ".z", ".w"};
         std::string suffix;
         if (lane >= 0)
-            suffix = wide ? "[" + std::to_string(lane) + "]" : fields[lane];
+            suffix = use_raw ? "[" + std::to_string(lane) + "]" : fields[lane];
         ss << "        _jt_eval_elem(";
         bool first = true;
         const auto sep = [&]() { if (!first) ss << ", "; first = false; };
+        for (int d = 0; d < plan.rank; ++d) {
+            if (!(index_axes & (1u << d))) continue;
+            sep();
+            ss << "c" << d;
+            if (d == plan.rank - 1 && lane > 0) ss << " + " << lane;
+        }
         for (size_t k = 0; k < plan.inputs.size(); ++k) {
             sep();
             ss << "iv" << k;
@@ -1291,11 +1784,11 @@ struct JtIndexDivisor {
         ss << ");\n";
     };
 
-    if (vec_width > 1) {
+    const auto emit_vec_loop = [&](int w, bool use_raw, const char* count_expr) {
         // Load every input before storing outputs so a dying input buffer
         // can also serve as an output.
-        ss << "    for (int vi = tid; vi < vec_num; vi += gstride) {\n";
-        ss << "        int i = vi * " << vec_width << ";\n";
+        ss << "    for (long long vi = tid; vi < (long long)" << count_expr << "; vi += gstride) {\n";
+        ss << "        int i = (int)(vi * " << w << ");\n";
         emit_offsets();
         for (size_t k = 0; k < plan.inputs.size(); ++k) {
             auto dtype = plan.inputs[k].dtype;
@@ -1304,10 +1797,10 @@ struct JtIndexDivisor {
                 ss << "        " << storage_ctype(dtype) << " iv" << k
                    << " = in" << k << "[" << offset << "];\n";
             } else {
-                const char* pack = wide ? "uint4" : vec4_ctype(dtype);
-                ss << "        " << pack << " iv" << k << (wide ? "_raw" : "")
+                const char* pack = use_raw ? nvrtc_raw_pack_ctype(dtype, w) : nvrtc_pack_ctype(dtype, w);
+                ss << "        " << pack << " iv" << k << (use_raw ? "_raw" : "")
                    << " = *reinterpret_cast<const " << pack << "*>(in" << k << " + " << offset << ");\n";
-                if (wide) {
+                if (use_raw) {
                     ss << "        const auto* iv" << k << " = reinterpret_cast<const "
                        << storage_ctype(dtype) << "*>(&iv" << k << "_raw);\n";
                 }
@@ -1315,24 +1808,47 @@ struct JtIndexDivisor {
         }
         for (size_t k = 0; k < plan.outputs.size(); ++k) {
             auto dtype = plan.outputs[k].dtype;
-            ss << "        " << (wide ? "uint4" : vec4_ctype(dtype))
-               << " ov" << k << (wide ? "_raw" : "") << ";\n";
-            if (wide) {
+            const char* pack = use_raw ? nvrtc_raw_pack_ctype(dtype, w) : nvrtc_pack_ctype(dtype, w);
+            ss << "        " << pack << " ov" << k << (use_raw ? "_raw" : "") << ";\n";
+            if (use_raw) {
                 ss << "        auto* ov" << k << " = reinterpret_cast<"
                    << storage_ctype(dtype) << "*>(&ov" << k << "_raw);\n";
             }
         }
-        for (int lane = 0; lane < vec_width; ++lane) emit_eval(lane);
+        for (int lane = 0; lane < w; ++lane) emit_eval(lane, use_raw);
         for (size_t k = 0; k < plan.outputs.size(); ++k) {
-            ss << "        reinterpret_cast<" << (wide ? "uint4" : vec4_ctype(plan.outputs[k].dtype))
-               << "*>(out" << k << ")[vi] = ov" << k << (wide ? "_raw" : "") << ";\n";
+            const char* pack = use_raw ? nvrtc_raw_pack_ctype(plan.outputs[k].dtype, w)
+                                       : nvrtc_pack_ctype(plan.outputs[k].dtype, w);
+            ss << "        reinterpret_cast<" << pack
+               << "*>(out" << k << ")[vi] = ov" << k << (use_raw ? "_raw" : "") << ";\n";
         }
         ss << "    }\n";
+    };
+
+    const bool has_v4_fallback = (vec_width == 8 && plan.any_strided);
+    if (has_v4_fallback) {
+        ss << "    if (vec_num > 0) {\n";
+        emit_vec_loop(8, true, "vec_num");
+        ss << "    } else if (vec_num < 0) {\n";
+        ss << "        int v4_num = -vec_num;\n";
+        emit_vec_loop(4, true, "v4_num");
+        ss << "    }\n";
+        ss << "    long long tail_start = (vec_num > 0) ? ((long long)vec_num * 8LL) : ((vec_num < 0) ? ((long long)(-vec_num) * 4LL) : 0LL);\n";
+        ss << "    long long remaining = (long long)num - tail_start;\n";
+        ss << "    for (long long t = tid; t < remaining; t += gstride) {\n";
+        ss << "        int i = (int)(tail_start + t);\n";
+    } else {
+        if (vec_width > 1) {
+            emit_vec_loop(vec_width, vec_width != 4, "vec_num");
+        }
+        // Scalar tail and the fallback for layouts that cannot load a pack.
+        ss << "    long long tail_start = ";
+        if (vec_width > 1) ss << "(long long)vec_num * " << vec_width << "LL;\n";
+        else ss << "0LL;\n";
+        ss << "    long long remaining = (long long)num - tail_start;\n";
+        ss << "    for (long long t = tid; t < remaining; t += gstride) {\n";
+        ss << "        int i = (int)(tail_start + t);\n";
     }
-    // Scalar tail and the fallback for layouts that cannot load a pack.
-    ss << "    for (int i = ";
-    if (vec_width > 1) ss << "vec_num * " << vec_width << " + ";
-    ss << "tid; i < num; i += gstride) {\n";
     emit_offsets();
     for (size_t k = 0; k < plan.inputs.size(); ++k) {
         ss << "        " << storage_ctype(plan.inputs[k].dtype) << " iv" << k
@@ -1340,18 +1856,26 @@ struct JtIndexDivisor {
     }
     for (size_t k = 0; k < plan.outputs.size(); ++k)
         ss << "        " << storage_ctype(plan.outputs[k].dtype) << " ov" << k << ";\n";
-    emit_eval(-1);
+    emit_eval(-1, false);
     for (size_t k = 0; k < plan.outputs.size(); ++k)
         ss << "        out" << k << "[i] = ov" << k << ";\n";
     ss << "    }\n";
+#ifdef IS_ROCM
+    ss << "    return;\n";
+#endif
     ss << "}\n";
 
     out->jit_key = *jit_key;
     out->cuda_source = ss.str();
     out->math_policy = extract_math_policy(*jit_key);
-    out->sm_arch = detect_sm_arch();
     out->plan = std::move(plan);
+#ifdef IS_ROCM
+    out->hip_arch = detect_hip_arch();
+    return !out->hip_arch.empty();
+#else
+    out->sm_arch = detect_sm_arch();
     return out->sm_arch > 0;
+#endif
 }
 
 static uint64_t fnv1a_64(const void* data, size_t len) {
@@ -1425,15 +1949,14 @@ static void save_cached_image(const std::string& path, int sm_arch, uint64_t src
 
 #endif // IS_CUDA && !IS_COREX && !_WIN32
 
-} // namespace
-
-struct NvrtcFusedKernel {
-    NvrtcKernelPlan plan;
+#if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
+// Shared compiled CUBIN/PTX binary + per-CUcontext loaded module cache,
+// deduplicated across distinct jit_keys that emit identical CUDA kernel source.
+struct NvrtcCompiledBinary {
     std::vector<char> image;
     bool is_cubin = true;
     int sm_arch = 0;
 
-#if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
     struct DeviceFunc {
         CUmodule mod = nullptr;
         CUfunction func = nullptr;
@@ -1482,20 +2005,30 @@ struct NvrtcFusedKernel {
         if (rc != CUDA_SUCCESS || !mod) {
             const char* err = "unknown";
             if (api.cuGetErrorString) api.cuGetErrorString(rc, &err);
-            LOGf << "cuModuleLoadDataEx failed for NVRTC kernel (code=" >> rc << "):" << err;
+            LOGf << "cuModuleLoadDataEx failed for NVRTC kernel (code=" >> rc << "):" << err >> take_device_index_fault();
         }
         if (rc_fn != CUDA_SUCCESS || !fn) {
             const char* err = "unknown";
             if (api.cuGetErrorString) api.cuGetErrorString(rc_fn, &err);
-            LOGf << "cuModuleGetFunction failed for NVRTC kernel (code=" >> rc_fn << "):" << err;
+            LOGf << "cuModuleGetFunction failed for NVRTC kernel (code=" >> rc_fn << "):" << err >> take_device_index_fault();
         }
-        std::lock_guard<std::mutex> lock(mu);
-        auto& slot = loaded[ctx];
-        if (!slot.func) {
-            slot.mod = mod;
-            slot.func = fn;
+        CUfunction out_fn = nullptr;
+        bool unload_dup = false;
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            auto& slot = loaded[ctx];
+            if (!slot.func) {
+                slot.mod = mod;
+                slot.func = fn;
+            } else {
+                unload_dup = true;
+            }
+            out_fn = slot.func;
         }
-        return slot.func;
+        if (unload_dup && mod && api.cuModuleUnload) {
+            api.cuModuleUnload(mod);
+        }
+        return out_fn;
     }
 
     void preload_if_context_active() {
@@ -1506,19 +2039,99 @@ struct NvrtcFusedKernel {
         if (api.cuCtxGetCurrent(&ctx) != CUDA_SUCCESS || !ctx) return;
         get_or_load_for_current_context(true);
     }
+};
+
+struct NvrtcInflightCompile {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;
+    std::shared_ptr<NvrtcCompiledBinary> result;
+};
+
+struct NvrtcBinaryCache {
+    std::mutex mu;
+    std::unordered_map<std::string, std::shared_ptr<NvrtcCompiledBinary>> by_source;
+    std::unordered_map<std::string, std::shared_ptr<NvrtcInflightCompile>> inflight;
+    std::atomic<int64_t> unique_binaries{0};
+    std::atomic<int64_t> source_bytes{0};
+    std::atomic<int64_t> image_bytes{0};
+    std::atomic<int64_t> singleflight_owners{0};
+    std::atomic<int64_t> singleflight_waiters{0};
+};
+
+static NvrtcBinaryCache& nvrtc_binary_cache() {
+    static auto* cache = new NvrtcBinaryCache();
+    return *cache;
+}
+#endif
+
+} // namespace
+
+struct NvrtcFusedKernel {
+    NvrtcKernelPlan plan;
+#if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
+    std::shared_ptr<NvrtcCompiledBinary> binary;
+
+    CUfunction get_or_load_for_current_context(bool allow_load = true) {
+        return binary->get_or_load_for_current_context(allow_load);
+    }
+
+    void preload_if_context_active() {
+        binary->preload_if_context_active();
+    }
+#elif defined(IS_ROCM)
+    std::vector<char> image;
+    bool is_cubin = true;
+    int sm_arch = 0;
+    std::mutex mu;
+    // Modules remain resident for graph replay and asynchronous launches.
+    std::unordered_map<int, hipFunction_t> loaded;
+    std::atomic<hipFunction_t> fast_fn[16]{};
+
+    hipFunction_t get_or_load_for_current_context(int dev) {
+        if (static_cast<unsigned>(dev) < 16) {
+            auto fn = fast_fn[dev].load(std::memory_order_acquire);
+            if (fn) return fn;
+        }
+        std::lock_guard<std::mutex> lock(mu);
+        auto it = loaded.find(dev);
+        if (it != loaded.end()) return it->second;
+        if (graph_capture_recording) {
+            graph_capture_refuse("HIPRTC module load during graph capture", true);
+            return nullptr;
+        }
+        hipModule_t module = nullptr;
+        hipFunction_t fn = nullptr;
+        auto rc = hipModuleLoadData(&module, image.data());
+        if (rc == hipSuccess) rc = hipModuleGetFunction(&fn, module, "jittor_nvrtc_kernel");
+        if (rc != hipSuccess || !fn) {
+            if (module) (void)hipModuleUnload(module);
+            LOGf << "HIPRTC module load failed:" << hipGetErrorString(rc);
+        }
+        loaded.emplace(dev, fn);
+        if (static_cast<unsigned>(dev) < 16)
+            fast_fn[dev].store(fn, std::memory_order_release);
+        return fn;
+    }
+
+    void preload_if_context_active() {
+        if (!graph_capture_recording) get_or_load_for_current_context(current_device());
+    }
 #endif
 };
 
 bool nvrtc_is_available() {
 #if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
     return nvrtc_api().available;
+#elif defined(IS_ROCM)
+    return hiprtc_api().available && !detect_hip_arch().empty();
 #else
     return false;
 #endif
 }
 
 bool nvrtc_can_compile(FusedOp* fop) {
-#if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
+#if (defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)) || defined(IS_ROCM)
     return analyze_and_build(fop, nullptr, nullptr);
 #else
     (void)fop;
@@ -1527,7 +2140,7 @@ bool nvrtc_can_compile(FusedOp* fop) {
 }
 
 bool nvrtc_build_snapshot(FusedOp* fop, const std::string& jit_key, NvrtcCompileSnapshot& out) {
-#if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
+#if (defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)) || defined(IS_ROCM)
     return analyze_and_build(fop, &jit_key, &out);
 #else
     (void)fop; (void)jit_key; (void)out;
@@ -1540,20 +2153,124 @@ std::shared_ptr<NvrtcFusedKernel> nvrtc_compile_snapshot(const NvrtcCompileSnaps
     auto& api = nvrtc_api();
     if (!api.available || snap.sm_arch <= 0 || snap.cuda_source.empty()) return nullptr;
 
-    std::string cache_tag = snap.math_policy + "|arch=" + std::to_string(snap.sm_arch) + "\n" + snap.cuda_source;
-    uint64_t src_hash = fnv1a_64(cache_tag.data(), cache_tag.size());
-    std::string disk_path;
-    if (!cache_path.empty() && !snap.jit_key.empty()) {
-        disk_path = Op::get_filename_from_jit_key(snap.jit_key, ".nvrtc.cubin");
+    // Build the exact normalized compile option list and target mode BEFORE
+    // computing the cache fingerprint so in-memory and disk keys always cover
+    // the real NVRTC invocation (including sm_XX CUBIN vs compute_XX PTX).
+    const bool emit_cubin = (api.nvrtcGetCUBINSize != nullptr && api.nvrtcGetCUBIN != nullptr);
+    std::string arch_opt = std::string("--gpu-architecture=") +
+        (emit_cubin ? "sm_" : "compute_") + std::to_string(snap.sm_arch);
+    std::vector<const char*> opts;
+    opts.push_back(arch_opt.c_str());
+    if (snap.math_policy == "strict") {
+        opts.push_back("--fmad=false");
+        opts.push_back("--prec-div=true");
+        opts.push_back("--prec-sqrt=true");
+    } else if (snap.math_policy == "fast" || snap.math_policy == "default") {
+        opts.push_back("--use_fast_math");
     }
+
+    std::string cache_tag = (api.version_ok ? api.version : std::string("unknown"))
+        + "|" + snap.math_policy
+        + "|target=" + (emit_cubin ? "cubin" : "ptx");
+    for (const char* opt : opts) {
+        cache_tag.push_back('|');
+        cache_tag += opt;
+    }
+    cache_tag.push_back('\n');
+    cache_tag += snap.cuda_source;
 
     auto kernel = std::make_shared<NvrtcFusedKernel>();
     kernel->plan = snap.plan;
-    kernel->sm_arch = snap.sm_arch;
+
+    // 1. In-memory source-content deduplication + per-key singleflight
+    //    coordination: concurrent threads with distinct jit_keys emitting the
+    //    same CUDA program wait on the first compiler instead of compiling
+    //    redundantly. Failure erases the inflight entry so future calls retry.
+    auto& bin_cache = nvrtc_binary_cache();
+    std::shared_ptr<NvrtcInflightCompile> my_inflight;
+    {
+        std::shared_ptr<NvrtcInflightCompile> wait_inflight;
+        {
+            std::lock_guard<std::mutex> lock(bin_cache.mu);
+            auto it = bin_cache.by_source.find(cache_tag);
+            if (it != bin_cache.by_source.end()) {
+                kernel->binary = it->second;
+                return kernel;
+            }
+            auto inf = bin_cache.inflight.find(cache_tag);
+            if (inf != bin_cache.inflight.end()) {
+                wait_inflight = inf->second;
+                bin_cache.singleflight_waiters.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                my_inflight = std::make_shared<NvrtcInflightCompile>();
+                bin_cache.inflight.emplace(cache_tag, my_inflight);
+                bin_cache.singleflight_owners.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        if (wait_inflight) {
+            {
+                GILReleaseScope gil_release;
+                std::unique_lock<std::mutex> wlock(wait_inflight->mu);
+                wait_inflight->cv.wait(wlock, [&]() { return wait_inflight->done; });
+            }
+            if (wait_inflight->result) {
+                kernel->binary = wait_inflight->result;
+                return kernel;
+            }
+            return nullptr;
+        }
+    }
+
+    struct InflightGuard {
+        NvrtcBinaryCache& cache;
+        const std::string& key;
+        std::shared_ptr<NvrtcInflightCompile> slot;
+        std::shared_ptr<NvrtcCompiledBinary> published;
+        void publish(std::shared_ptr<NvrtcCompiledBinary>& bin) {
+            std::lock_guard<std::mutex> lock(cache.mu);
+            auto res = cache.by_source.emplace(key, bin);
+            if (res.second) {
+                cache.unique_binaries.fetch_add(1, std::memory_order_relaxed);
+                cache.source_bytes.fetch_add((int64_t)key.size(), std::memory_order_relaxed);
+                cache.image_bytes.fetch_add((int64_t)bin->image.size(), std::memory_order_relaxed);
+            } else {
+                bin = res.first->second;
+            }
+            published = bin;
+        }
+        ~InflightGuard() noexcept {
+            {
+                std::lock_guard<std::mutex> lock(cache.mu);
+                auto it = cache.inflight.find(key);
+                if (it != cache.inflight.end() && it->second == slot) {
+                    cache.inflight.erase(it);
+                }
+            }
+            {
+                std::lock_guard<std::mutex> wlock(slot->mu);
+                slot->result = published;
+                slot->done = true;
+            }
+            slot->cv.notify_all();
+        }
+    } inflight_guard{bin_cache, cache_tag, my_inflight, nullptr};
+
+    uint64_t src_hash = fnv1a_64(cache_tag.data(), cache_tag.size());
+    std::string disk_path;
+    // Skip persistent disk cache when nvrtcVersion() could not be queried.
+    if (api.version_ok && !cache_path.empty() && !snap.jit_key.empty()) {
+        disk_path = cache_path + "/jit/nvrtc_" + content_hash(cache_tag)
+            + (emit_cubin ? ".nvrtc.cubin" : ".nvrtc.ptx");
+    }
+
+    auto bin = std::make_shared<NvrtcCompiledBinary>();
+    bin->sm_arch = snap.sm_arch;
 
     if (!disk_path.empty() &&
-        load_cached_image(disk_path, snap.sm_arch, src_hash, kernel->image, kernel->is_cubin)) {
+        load_cached_image(disk_path, snap.sm_arch, src_hash, bin->image, bin->is_cubin)) {
         g_nvrtc_disk_hit_count.fetch_add(1, std::memory_order_relaxed);
+        inflight_guard.publish(bin);
+        kernel->binary = bin;
         LOGvv << "NVRTC disk cache hit:" << disk_path;
         return kernel;
     }
@@ -1567,22 +2284,12 @@ std::shared_ptr<NvrtcFusedKernel> nvrtc_compile_snapshot(const NvrtcCompileSnaps
         return nullptr;
     }
 
-    const bool emit_cubin = (api.nvrtcGetCUBINSize != nullptr && api.nvrtcGetCUBIN != nullptr);
-    std::string arch_opt = std::string("--gpu-architecture=") +
-        (emit_cubin ? "sm_" : "compute_") + std::to_string(snap.sm_arch);
-
-    std::vector<const char*> opts;
-    opts.push_back(arch_opt.c_str());
-    if (snap.math_policy == "strict") {
-        opts.push_back("--fmad=false");
-        opts.push_back("--prec-div=true");
-        opts.push_back("--prec-sqrt=true");
-    } else if (snap.math_policy == "fast" || snap.math_policy == "default") {
-        opts.push_back("--use_fast_math");
-    }
-
     {
         GILReleaseScope gil_release;
+        if (PREDICT_BRANCH_NOT_TAKEN(snap.test_compile_delay_ms > 0)) {
+            int ms = std::min(snap.test_compile_delay_ms, 5000);
+            std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+        }
         rc = api.nvrtcCompileProgram(prog, (int)opts.size(), opts.data());
     }
     if (rc != NVRTC_SUCCESS) {
@@ -1602,21 +2309,21 @@ std::shared_ptr<NvrtcFusedKernel> nvrtc_compile_snapshot(const NvrtcCompileSnaps
     if (emit_cubin) {
         rc = api.nvrtcGetCUBINSize(prog, &img_sz);
         if (rc == NVRTC_SUCCESS && img_sz > 0) {
-            kernel->image.resize(img_sz);
-            rc = api.nvrtcGetCUBIN(prog, kernel->image.data());
-            kernel->is_cubin = true;
+            bin->image.resize(img_sz);
+            rc = api.nvrtcGetCUBIN(prog, bin->image.data());
+            bin->is_cubin = true;
         }
     } else {
         rc = api.nvrtcGetPTXSize(prog, &img_sz);
         if (rc == NVRTC_SUCCESS && img_sz > 0) {
-            kernel->image.resize(img_sz);
-            rc = api.nvrtcGetPTX(prog, kernel->image.data());
-            kernel->is_cubin = false;
+            bin->image.resize(img_sz);
+            rc = api.nvrtcGetPTX(prog, bin->image.data());
+            bin->is_cubin = false;
         }
     }
     api.nvrtcDestroyProgram(&prog);
 
-    if (rc != NVRTC_SUCCESS || kernel->image.empty()) {
+    if (rc != NVRTC_SUCCESS || bin->image.empty()) {
         g_nvrtc_fallback_count.fetch_add(1, std::memory_order_relaxed);
         LOGv << "nvrtcGetCUBIN/PTX failed (code=" >> rc << "), falling back to nvcc";
         return nullptr;
@@ -1624,9 +2331,76 @@ std::shared_ptr<NvrtcFusedKernel> nvrtc_compile_snapshot(const NvrtcCompileSnaps
 
     g_nvrtc_compile_count.fetch_add(1, std::memory_order_relaxed);
     if (!disk_path.empty()) {
-        save_cached_image(disk_path, snap.sm_arch, src_hash, kernel->image, kernel->is_cubin);
+        save_cached_image(disk_path, snap.sm_arch, src_hash, bin->image, bin->is_cubin);
     }
-    LOGvv << "NVRTC compiled CUBIN (" >> kernel->image.size() << "bytes) for" << snap.jit_key;
+    inflight_guard.publish(bin);
+    kernel->binary = bin;
+    LOGvv << "NVRTC compiled" << (bin->is_cubin ? "CUBIN" : "PTX")
+          << "(" >> kernel->binary->image.size() << "bytes) for" << snap.jit_key;
+    return kernel;
+#elif defined(IS_ROCM)
+    auto& api = hiprtc_api();
+    if (!api.available || snap.hip_arch.empty() || snap.cuda_source.empty() || snap.math_policy != "strict")
+        return nullptr;
+    const std::string arch_opt = "--offload-arch=" + snap.hip_arch;
+    const char* opts[] = {arch_opt.c_str(), "-O3", "-fno-fast-math", "-ffp-contract=off"};
+    // The emitted program (including the argument ABI), compiler version,
+    // ISA and options determine the image, not the graph's JIT key. In
+    // particular, compile_shapes can distinguish graphs whose coordinates
+    // never appear in the emitted source. Each caller still owns its plan.
+    std::string tag = api.version + "|" + snap.math_policy;
+    for (auto opt : opts) tag += std::string("|") + opt;
+    tag += "\n" + snap.cuda_source;
+    uint64_t hash = fnv1a_64(tag.data(), tag.size());
+    std::string path;
+    if (!cache_path.empty() && !snap.jit_key.empty())
+        path = cache_path + "/jit/hiprtc_" + content_hash(tag) + ".hiprtc.hsaco";
+    auto kernel = std::make_shared<NvrtcFusedKernel>();
+    kernel->plan = snap.plan;
+    auto disk_hit = [&] {
+        if (path.empty() || !load_cached_image(path, 0, hash, kernel->image, kernel->is_cubin))
+            return false;
+        g_nvrtc_disk_hit_count.fetch_add(1, std::memory_order_relaxed);
+        LOGvv << "HIPRTC disk cache hit:" << path << "for" << snap.jit_key;
+        return true;
+    };
+    if (disk_hit()) return kernel;
+
+    // DTK's LLVM compilation must remain serialized. Recheck under the
+    // same mutex so multiple compile workers with identical source don't
+    // all compile it after observing the initial disk miss. Publish before
+    // releasing the mutex. Never wait for it while holding the Python GIL.
+    GILReleaseScope gil_release;
+    std::lock_guard<std::mutex> lock(api.compile_mu);
+    if (disk_hit()) return kernel;
+    hiprtcProgram prog = nullptr;
+    auto rc = api.create(&prog, snap.cuda_source.c_str(), "jittor_hiprtc.hip", 0, nullptr, nullptr);
+    if (rc == HIPRTC_SUCCESS && prog) {
+        rc = api.compile(prog, sizeof(opts) / sizeof(opts[0]), opts);
+        if (rc == HIPRTC_SUCCESS) {
+            size_t size = 0;
+            rc = api.code_size(prog, &size);
+            if (rc == HIPRTC_SUCCESS && size > 0 && size <= (64u << 20)) {
+                kernel->image.resize(size);
+                rc = api.code(prog, kernel->image.data());
+            }
+        } else {
+            size_t size = 0;
+            if (api.log_size(prog, &size) == HIPRTC_SUCCESS && size > 1) {
+                std::string log(size, '\0');
+                api.log(prog, &log[0]);
+                LOGv << "HIPRTC compile failed, falling back to hipcc:" << log;
+            }
+        }
+        api.destroy(&prog);
+    }
+    if (rc != HIPRTC_SUCCESS || kernel->image.empty()) {
+        g_nvrtc_fallback_count.fetch_add(1, std::memory_order_relaxed);
+        return nullptr;
+    }
+    g_nvrtc_compile_count.fetch_add(1, std::memory_order_relaxed);
+    if (!path.empty()) save_cached_image(path, 0, hash, kernel->image, true);
+    LOGvv << "HIPRTC compiled:" << path << "for" << snap.jit_key;
     return kernel;
 #else
     (void)snap;
@@ -1635,7 +2409,7 @@ std::shared_ptr<NvrtcFusedKernel> nvrtc_compile_snapshot(const NvrtcCompileSnaps
 }
 
 void nvrtc_fused_entry(Op* op) {
-#if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
+#if (defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)) || defined(IS_ROCM)
     auto* fop = static_cast<FusedOp*>(op);
     ASSERT(fop->context && fop->context->nvrtc_kernel);
     auto& kernel = *fop->context->nvrtc_kernel;
@@ -1651,40 +2425,85 @@ void nvrtc_fused_entry(Op* op) {
     void* out_ptrs[16];
     const int inner_dim = plan.rank - 1;
     const int width = plan.vec_width;
-    bool aligned_vec = width > 1 && num >= width;
-    if (aligned_vec && plan.any_strided)
-        aligned_vec = ref_out->shape[inner_dim] % width == 0;
-
     for (size_t k = 0; k < plan.inputs.size(); ++k) {
-        const auto& input = plan.inputs[k];
-        Var* v = fop->vars[input.fop_var_idx].var;
-        void* p = v->ptr<void>();
-        in_ptrs[k] = p;
-        if (!aligned_vec || input.is_scalar) continue;
-        if (input.is_strided) {
-            // A broadcast over the innermost axis needs just one scalar
-            // load. Other inputs need a contiguous, aligned pack on every row.
-            if (!(input.stride_mask & (1u << inner_dim))) continue;
-            aligned_vec = v->storage_stride(inner_dim) == 1;
-            for (int d = 0; d < inner_dim && aligned_vec; ++d) {
-                if (input.stride_mask & (1u << d))
-                    aligned_vec = v->storage_stride(d) % width == 0;
-            }
-        }
-        size_t align_req = (size_t)nvrtc_dtype_size(input.dtype) * width;
-        aligned_vec = aligned_vec && (reinterpret_cast<uintptr_t>(p) & (align_req - 1u)) == 0;
+        Var* v = fop->vars[plan.inputs[k].fop_var_idx].var;
+        in_ptrs[k] = v->ptr<void>();
     }
     for (size_t k = 0; k < plan.outputs.size(); ++k) {
         Var* v = fop->vars[plan.outputs[k].fop_var_idx].var;
-        void* p = v->ptr<void>();
-        out_ptrs[k] = p;
-        if (aligned_vec) {
-            size_t align_req = (size_t)nvrtc_dtype_size(plan.outputs[k].dtype) * (size_t)plan.vec_width;
-            if ((reinterpret_cast<uintptr_t>(p) & (align_req - 1u)) != 0) aligned_vec = false;
-        }
+        out_ptrs[k] = v->ptr<void>();
     }
 
-    int vec_num = aligned_vec ? (num / plan.vec_width) : 0;
+    auto input_stride = [&](const NvrtcInputBinding& ib, int d) -> int64 {
+        if (ib.transpose_op_idx >= 0) {
+            auto* ftop = static_cast<FuseTransposeOp*>(fop->ops[ib.transpose_op_idx]);
+            return ftop->x->storage_stride((uint)ftop->axes[d]);
+        }
+        return fop->vars[ib.fop_var_idx].var->storage_stride((uint)d);
+    };
+
+    auto check_vec_align = [&](int w) -> bool {
+        if (w <= 1 || num < w) return false;
+        if (plan.coordinate_mask) {
+            if (plan.rank <= 0) return false;
+            int64_t pack_row = (int64_t)ref_out->shape[inner_dim];
+            if (!(plan.coordinate_mask & (1u << inner_dim))) {
+                for (int d = inner_dim - 1; d >= 0 && !(plan.coordinate_mask & (1u << d)); --d)
+                    pack_row *= (int64_t)ref_out->shape[d];
+            }
+            if (pack_row % w != 0) return false;
+        }
+        if (plan.any_strided && plan.rank <= 0) return false;
+        for (size_t k = 0; k < plan.inputs.size(); ++k) {
+            const auto& input = plan.inputs[k];
+            if (input.is_scalar) continue;
+            if (input.is_strided) {
+                if (!(input.stride_mask & (1u << inner_dim))) {
+                    int d_last = -1;
+                    for (int d = inner_dim - 1; d >= 0; --d) {
+                        if (input.stride_mask & (1u << d)) { d_last = d; break; }
+                    }
+                    if (d_last >= 0) {
+                        int64_t trailing_span = 1;
+                        for (int d = d_last + 1; d <= inner_dim; ++d)
+                            trailing_span *= (int64_t)ref_out->shape[d];
+                        if (trailing_span % w != 0) return false;
+                    }
+                    continue;
+                }
+                if (input_stride(input, inner_dim) != 1) return false;
+                int d_contig = inner_dim;
+                int64_t contig_span = (int64_t)ref_out->shape[inner_dim];
+                while (d_contig > 0 && (input.stride_mask & (1u << (d_contig - 1)))
+                       && input_stride(input, d_contig - 1) == contig_span) {
+                    --d_contig;
+                    contig_span *= (int64_t)ref_out->shape[d_contig];
+                }
+                if (contig_span % w != 0) return false;
+                for (int d = 0; d < d_contig; ++d) {
+                    if (input.stride_mask & (1u << d)) {
+                        if ((input_stride(input, d) % w) != 0) return false;
+                    }
+                }
+            }
+            size_t align_req = (size_t)nvrtc_dtype_size(input.dtype) * (size_t)w;
+            if ((reinterpret_cast<uintptr_t>(in_ptrs[k]) & (align_req - 1u)) != 0) return false;
+        }
+        for (size_t k = 0; k < plan.outputs.size(); ++k) {
+            size_t align_req = (size_t)nvrtc_dtype_size(plan.outputs[k].dtype) * (size_t)w;
+            if ((reinterpret_cast<uintptr_t>(out_ptrs[k]) & (align_req - 1u)) != 0) return false;
+        }
+        return true;
+    };
+
+    int vec_num = 0;
+    if (width > 1) {
+        if (check_vec_align(width)) {
+            vec_num = num / width;
+        } else if (width == 8 && plan.any_strided && check_vec_align(4)) {
+            vec_num = -(num / 4);
+        }
+    }
 
     // Read scalar ArrayOp payloads (up to 8 bytes each)
     alignas(8) char scalar_buf[32][8];
@@ -1705,27 +2524,65 @@ void nvrtc_fused_entry(Op* op) {
     int stride_vals[12 * 8];
     int stride_val_count = 0;
 
-    if (plan.any_strided) {
+    const bool needs_coordinates = plan.coordinate_mask != 0 && !plan.fixed_coordinates;
+    if (needs_coordinates) {
         uint32_t stride = 1;
         for (int d = plan.rank - 1; d >= 0; --d) {
             uint32_t size = ref_out->shape[d];
-            if (plan.union_stride_mask & (1u << d)) {
+            if (plan.coordinate_mask & (1u << d)) {
                 if (d > 0) shapes[d] = index_divisor(size);
                 if (d < plan.rank - 1) aboves[d] = index_divisor(stride);
             }
             stride *= size;
         }
+    }
+    if (plan.any_strided) {
         for (size_t k = 0; k < plan.inputs.size(); ++k) {
             if (!plan.inputs[k].is_strided) continue;
-            Var* v = fop->vars[plan.inputs[k].fop_var_idx].var;
             for (int d = 0; d < plan.rank; ++d) {
                 if (plan.inputs[k].stride_mask & (1u << d)) {
-                    stride_vals[stride_val_count++] = (int)v->storage_stride((uint)d);
+                    stride_vals[stride_val_count++] = (int)input_stride(plan.inputs[k], d);
                 }
             }
         }
     }
 
+#ifdef IS_ROCM
+    // Match the emitted AMDGPU kernarg ABI: natural alignment for primitive
+    // arguments, and four-byte alignment for the two-uint IndexDivisor.
+    // HIP copies this buffer at submission (including graph capture).
+    alignas(8) char arg_buffer[2048];
+    size_t arg_size = 0;
+    const auto append = [&](const void* data, size_t size, size_t alignment) {
+        size_t offset = (arg_size + alignment - 1) & ~(alignment - 1);
+        // Initialize any ABI padding without clearing the entire stack buffer.
+        if (offset != arg_size) std::memset(arg_buffer + arg_size, 0, offset - arg_size);
+        std::memcpy(arg_buffer + offset, data, size);
+        arg_size = offset + size;
+    };
+    append(&num, sizeof(num), alignof(int));
+    if (plan.vec_width > 1) append(&vec_num, sizeof(vec_num), alignof(int));
+    for (size_t k = 0; k < plan.inputs.size(); ++k) append(&in_ptrs[k], sizeof(void*), alignof(void*));
+    for (size_t k = 0; k < plan.outputs.size(); ++k) append(&out_ptrs[k], sizeof(void*), alignof(void*));
+    for (size_t k = 0; k < plan.scalar_arrays.size(); ++k) {
+        size_t size = nvrtc_dtype_size(plan.scalar_arrays[k].dtype);
+        append(scalar_buf[k], size, size);
+    }
+    if (needs_coordinates) {
+        for (int d = 0; d < plan.rank; ++d) {
+            if (!(plan.coordinate_mask & (1u << d))) continue;
+            if (d > 0) append(&shapes[d], sizeof(IndexDivisor), alignof(IndexDivisor));
+            if (d < plan.rank - 1) append(&aboves[d], sizeof(IndexDivisor), alignof(IndexDivisor));
+        }
+    }
+    for (int si = 0; si < stride_val_count; ++si)
+        append(&stride_vals[si], sizeof(int), alignof(int));
+    ASSERT(arg_size <= sizeof(arg_buffer));
+    void* extra[] = {HIP_LAUNCH_PARAM_BUFFER_POINTER, arg_buffer,
+                     HIP_LAUNCH_PARAM_BUFFER_SIZE, &arg_size, HIP_LAUNCH_PARAM_END};
+    int dev = current_device();
+    auto func = kernel.get_or_load_for_current_context(dev);
+#else
     // Assemble kernel parameter pointer array matching exact kernel parameter order
     void* params[256];
     int pi = 0;
@@ -1734,37 +2591,54 @@ void nvrtc_fused_entry(Op* op) {
     for (size_t k = 0; k < plan.inputs.size(); ++k) params[pi++] = &in_ptrs[k];
     for (size_t k = 0; k < plan.outputs.size(); ++k) params[pi++] = &out_ptrs[k];
     for (size_t k = 0; k < plan.scalar_arrays.size(); ++k) params[pi++] = scalar_buf[k];
-    if (plan.any_strided) {
+    if (needs_coordinates) {
         for (int d = 0; d < plan.rank; ++d) {
-            if (!(plan.union_stride_mask & (1u << d))) continue;
+            if (!(plan.coordinate_mask & (1u << d))) continue;
             if (d > 0) params[pi++] = &shapes[d];
             if (d < plan.rank - 1) params[pi++] = &aboves[d];
         }
-        for (int si = 0; si < stride_val_count; ++si) {
-            params[pi++] = &stride_vals[si];
-        }
     }
+    for (int si = 0; si < stride_val_count; ++si) params[pi++] = &stride_vals[si];
     ASSERT(pi <= 256);
 
-    CUfunction func = kernel.get_or_load_for_current_context();
-    if (!func) return; // Capture refused as retryable; caller will re-run outside capture.
+    auto func = kernel.get_or_load_for_current_context();
     int dev = current_device();
+#endif
+    if (!func) return; // Capture refused as retryable; caller will re-run outside capture.
+#ifdef IS_ROCM
+    auto stream = reinterpret_cast<hipStream_t>(
+        backend_stream({BackendId::Rocm, dev >= 0 ? dev : 0}, BackendStreamKind::Compute).handle);
+#else
     CUstream stream = reinterpret_cast<CUstream>(
         backend_stream({BackendId::Cuda, dev >= 0 ? dev : 0}, BackendStreamKind::Compute).handle);
+#endif
 
+    int64_t work_items = (plan.vec_width > 1 && vec_num != 0)
+        ? static_cast<int64_t>(vec_num > 0 ? vec_num : -vec_num)
+        : static_cast<int64_t>(num);
+#ifdef IS_ROCM
+    // Avoid launching four wavefronts for a tiny scalar/vector tail.
+    const unsigned int block = work_items <= 64 ? 64u : (work_items <= 128 ? 128u : 256u);
+#else
     const unsigned int block = 256u;
-    int work_items = (plan.vec_width > 1 && vec_num > 0) ? vec_num : num;
-    unsigned int grid = (unsigned int)((work_items + (int)block - 1) / (int)block);
-    if (grid == 0) grid = 1;
-    if (grid > 65535u) grid = 65535u;
+#endif
+    int64_t grid64 = (work_items + static_cast<int64_t>(block) - 1) / static_cast<int64_t>(block);
+    if (grid64 < 1) grid64 = 1;
+    if (grid64 > 65535) grid64 = 65535;
+    unsigned int grid = static_cast<unsigned int>(grid64);
 
+#ifdef IS_ROCM
+    auto rc = hipModuleLaunchKernel(func, grid, 1, 1, block, 1, 1, 0, stream, nullptr, extra);
+    if (rc != hipSuccess) LOGf << "HIPRTC kernel launch failed:" << hipGetErrorString(rc);
+#else
     auto& api = nvrtc_api();
     CUresult rc = api.cuLaunchKernel(func, grid, 1, 1, block, 1, 1, 0, stream, params, nullptr);
     if (rc != CUDA_SUCCESS) {
         const char* err = "unknown";
         if (api.cuGetErrorString) api.cuGetErrorString(rc, &err);
-        LOGf << "cuLaunchKernel failed for NVRTC fused kernel (code=" >> rc << "):" << err;
+        LOGf << "cuLaunchKernel failed for NVRTC fused kernel (code=" >> rc << "):" << err >> take_device_index_fault();
     }
+#endif
     g_nvrtc_launch_count.fetch_add(1, std::memory_order_relaxed);
 #else
     (void)op;
@@ -1773,7 +2647,7 @@ void nvrtc_fused_entry(Op* op) {
 }
 
 bool nvrtc_try_compile(FusedOp* fop, FusedOpContext& ctx, const std::string& jit_key) {
-#if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
+#if (defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)) || defined(IS_ROCM)
     NvrtcCompileSnapshot snap;
     if (!nvrtc_build_snapshot(fop, jit_key, snap)) return false;
     auto kernel = nvrtc_compile_snapshot(snap);
@@ -1788,7 +2662,7 @@ bool nvrtc_try_compile(FusedOp* fop, FusedOpContext& ctx, const std::string& jit
 }
 
 void nvrtc_preload_kernel(NvrtcFusedKernel& kernel) {
-#if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
+#if (defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)) || defined(IS_ROCM)
     kernel.preload_if_context_active();
 #else
     (void)kernel;
@@ -1796,7 +2670,7 @@ void nvrtc_preload_kernel(NvrtcFusedKernel& kernel) {
 }
 
 bool nvrtc_try_compile_and_run(FusedOp* fop, JK& jk) {
-#if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
+#if (defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)) || defined(IS_ROCM)
     if (!use_nvrtc || profiler_enable || jit_search_kernel || graph_capture_recording) return false;
     if (!nvrtc_can_compile(fop)) return false;
 
@@ -1822,6 +2696,10 @@ bool nvrtc_try_compile_and_run(FusedOp* fop, JK& jk) {
 #endif
 }
 
+bool nvrtc_choices_allowed(const string& choices) {
+    return parse_rtc_choices_allowed(choices, /*allow_compile_shapes=*/false);
+}
+
 std::vector<int64> nvrtc_stats() {
     return {
         nvrtc_is_available() ? 1 : 0,
@@ -1830,6 +2708,1520 @@ std::vector<int64> nvrtc_stats() {
         g_nvrtc_launch_count.load(std::memory_order_relaxed),
         g_nvrtc_fallback_count.load(std::memory_order_relaxed),
     };
+}
+
+std::vector<int64> nvrtc_binary_cache_stats() {
+#if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
+    auto& bin_cache = nvrtc_binary_cache();
+    return {
+        bin_cache.unique_binaries.load(std::memory_order_relaxed),
+        bin_cache.source_bytes.load(std::memory_order_relaxed),
+        bin_cache.image_bytes.load(std::memory_order_relaxed),
+        bin_cache.singleflight_owners.load(std::memory_order_relaxed),
+        bin_cache.singleflight_waiters.load(std::memory_order_relaxed),
+    };
+#else
+    return {0, 0, 0, 0, 0};
+#endif
+}
+
+bool py_nvrtc_compile_snapshot_for_test(
+        const string& cuda_source, const string& math_policy,
+        const string& jit_key, int test_hold_ms) {
+#if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
+    NvrtcCompileSnapshot snap;
+    snap.jit_key = jit_key;
+    snap.cuda_source = cuda_source;
+    snap.math_policy = math_policy;
+    snap.sm_arch = detect_sm_arch();
+    snap.test_compile_delay_ms = test_hold_ms > 0 ? test_hold_ms : 0;
+    return nvrtc_compile_snapshot(snap) != nullptr;
+#else
+    (void)cuda_source; (void)math_policy; (void)jit_key; (void)test_hold_ms;
+    return false;
+#endif
+}
+
+std::vector<int64> nvrtc_code_stats() {
+    return {
+        g_nvrtc_code_compile_count.load(std::memory_order_relaxed),
+        g_nvrtc_code_disk_hit_count.load(std::memory_order_relaxed),
+        g_nvrtc_code_launch_count.load(std::memory_order_relaxed),
+        g_nvrtc_code_fallback_count.load(std::memory_order_relaxed),
+    };
+}
+
+// ===========================================================================
+// Generalized Raw-Source NVRTC Compiler & Transparent CodeOp Auto-NVRTC
+// ===========================================================================
+
+struct NvrtcRawKernel {
+    std::string kernel_name;
+    std::string raw_source;
+    std::vector<std::string> raw_options;
+    bool raw_include_prelude = true;
+    std::vector<char> image;
+    bool is_cubin = true;
+    int sm_arch = 0;
+
+#if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
+    struct DeviceFunc {
+        CUmodule mod = nullptr;
+        CUfunction func = nullptr;
+    };
+    std::mutex mu;
+    std::unordered_map<CUcontext, DeviceFunc> loaded;
+
+    CUfunction get_or_load_for_current_context(CUcontext* out_ctx = nullptr, bool allow_load = true) {
+        auto& api = nvrtc_api();
+        CUcontext ctx = nullptr;
+        if (api.cuCtxGetCurrent(&ctx) != CUDA_SUCCESS || !ctx) {
+            if (!allow_load) return nullptr;
+            int dev = current_device();
+            if (dev < 0) dev = 0;
+            (void)backend_stream({BackendId::Cuda, dev}, BackendStreamKind::Compute);
+            if (api.cuCtxGetCurrent(&ctx) != CUDA_SUCCESS || !ctx) {
+                LOGf << "NVRTC raw kernel launch failed: no active CUDA context";
+            }
+        }
+        if (out_ctx) *out_ctx = ctx;
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            auto it = loaded.find(ctx);
+            if (it != loaded.end()) return it->second.func;
+        }
+        if (!allow_load) return nullptr;
+        if (PREDICT_BRANCH_NOT_TAKEN(graph_capture_recording)) {
+            graph_capture_refuse("NVRTC raw kernel module load during graph capture", true);
+            return nullptr;
+        }
+        CUmodule mod = nullptr;
+        CUfunction fn = nullptr;
+        CUresult rc = CUDA_SUCCESS;
+        CUresult rc_fn = CUDA_SUCCESS;
+        {
+            GILReleaseScope gil_release;
+            rc = api.cuModuleLoadDataEx(&mod, image.data(), 0, nullptr, nullptr);
+            if (rc == CUDA_SUCCESS && mod) {
+                rc_fn = api.cuModuleGetFunction(&fn, mod, kernel_name.c_str());
+            }
+        }
+        if (rc != CUDA_SUCCESS || !mod) {
+            const char* err = "unknown";
+            if (api.cuGetErrorString) api.cuGetErrorString(rc, &err);
+            LOGf << "cuModuleLoadDataEx failed for NVRTC kernel" << kernel_name
+                 << "(code=" >> rc << "):" << err >> take_device_index_fault();
+        }
+        if (rc_fn != CUDA_SUCCESS || !fn) {
+            const char* err = "unknown";
+            if (api.cuGetErrorString) api.cuGetErrorString(rc_fn, &err);
+            LOGf << "cuModuleGetFunction failed for NVRTC kernel" << kernel_name
+                 << "(code=" >> rc_fn << "):" << err >> take_device_index_fault();
+        }
+        CUfunction out_fn = nullptr;
+        bool unload_dup = false;
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            auto& slot = loaded[ctx];
+            if (!slot.func) {
+                slot.mod = mod;
+                slot.func = fn;
+            } else {
+                unload_dup = true;
+            }
+            out_fn = slot.func;
+        }
+        if (unload_dup && mod && api.cuModuleUnload) {
+            api.cuModuleUnload(mod);
+        }
+        return out_fn;
+    }
+
+    void preload_if_context_active() {
+        if (graph_capture_recording) return;
+        auto& api = nvrtc_api();
+        if (!api.available) return;
+        CUcontext ctx = nullptr;
+        if (api.cuCtxGetCurrent(&ctx) != CUDA_SUCCESS || !ctx) return;
+        get_or_load_for_current_context(nullptr, true);
+    }
+#endif
+};
+
+namespace {
+
+#if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
+
+static const char* kNvrtcRawPrelude = R"CUDA(
+typedef signed char int8_t;
+typedef unsigned char uint8_t;
+typedef short int16_t;
+typedef unsigned short uint16_t;
+typedef int int32_t;
+typedef unsigned int uint32_t;
+typedef long long int64_t;
+typedef unsigned long long uint64_t;
+typedef size_t uintptr_t;
+
+typedef float float32;
+typedef double float64;
+typedef int8_t int8;
+typedef uint8_t uint8;
+typedef int16_t int16;
+typedef uint16_t uint16;
+typedef int32_t int32;
+typedef uint32_t uint32;
+typedef int64_t int64;
+typedef uint64_t uint64;
+#ifdef JT_NVRTC_INDEX_I32
+typedef int index_t;
+#else
+typedef long long index_t;
+#endif
+typedef bool bool_;
+
+__device__ __forceinline__ float _jt_f16_to_f32(unsigned short h) {
+    float f;
+    asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(h));
+    return f;
+}
+__device__ __forceinline__ unsigned short _jt_f32_to_f16(float f) {
+    unsigned short h;
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h) : "f"(f));
+    return h;
+}
+__device__ __forceinline__ float _jt_bf16_to_f32(unsigned short b) {
+    unsigned int u = ((unsigned int)b) << 16;
+    return __uint_as_float(u);
+}
+__device__ __forceinline__ unsigned short _jt_f32_to_bf16(float f) {
+#if __CUDA_ARCH__ >= 800
+    unsigned short b;
+    asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(b) : "f"(f));
+    return b;
+#else
+    unsigned int bits = __float_as_uint(f);
+    if ((bits & 0x7fffffffu) > 0x7f800000u) return 0x7fc0u;
+    unsigned int lsb = (bits >> 16) & 1u;
+    return (unsigned short)((bits + 0x7fffu + lsb) >> 16);
+#endif
+}
+
+struct float16 {
+    unsigned short x;
+    float16() = default;
+    __device__ __forceinline__ float16(float v) : x(_jt_f32_to_f16(v)) {}
+    __device__ __forceinline__ float16(double v) : x(_jt_f32_to_f16((float)v)) {}
+    __device__ __forceinline__ float16(int v) : x(_jt_f32_to_f16((float)v)) {}
+    __device__ __forceinline__ float16(long long v) : x(_jt_f32_to_f16((float)v)) {}
+    __device__ __forceinline__ operator float() const { return _jt_f16_to_f32(x); }
+};
+__device__ __forceinline__ float16 operator+(float16 a, float16 b) { return float16((float)a + (float)b); }
+__device__ __forceinline__ float16 operator-(float16 a, float16 b) { return float16((float)a - (float)b); }
+__device__ __forceinline__ float16 operator*(float16 a, float16 b) { return float16((float)a * (float)b); }
+__device__ __forceinline__ float16 operator/(float16 a, float16 b) { return float16((float)a / (float)b); }
+__device__ __forceinline__ float16 operator-(float16 a) { return float16(-(float)a); }
+
+struct bfloat16 {
+    unsigned short x;
+    bfloat16() = default;
+    __device__ __forceinline__ bfloat16(float v) : x(_jt_f32_to_bf16(v)) {}
+    __device__ __forceinline__ bfloat16(double v) : x(_jt_f32_to_bf16((float)v)) {}
+    __device__ __forceinline__ bfloat16(int v) : x(_jt_f32_to_bf16((float)v)) {}
+    __device__ __forceinline__ bfloat16(long long v) : x(_jt_f32_to_bf16((float)v)) {}
+    __device__ __forceinline__ operator float() const { return _jt_bf16_to_f32(x); }
+};
+__device__ __forceinline__ bfloat16 operator+(bfloat16 a, bfloat16 b) { return bfloat16((float)a + (float)b); }
+__device__ __forceinline__ bfloat16 operator-(bfloat16 a, bfloat16 b) { return bfloat16((float)a - (float)b); }
+__device__ __forceinline__ bfloat16 operator*(bfloat16 a, bfloat16 b) { return bfloat16((float)a * (float)b); }
+__device__ __forceinline__ bfloat16 operator/(bfloat16 a, bfloat16 b) { return bfloat16((float)a / (float)b); }
+__device__ __forceinline__ bfloat16 operator-(bfloat16 a) { return bfloat16(-(float)a); }
+)CUDA";
+
+std::mutex g_raw_kernel_mu;
+std::unordered_map<std::string, std::shared_ptr<NvrtcRawKernel>> g_raw_kernel_mem_cache;
+std::unordered_map<int64, std::shared_ptr<NvrtcRawKernel>> g_py_raw_kernels;
+std::unordered_map<const NvrtcRawKernel*, int64> g_py_raw_kernel_ids;
+std::unordered_map<int, CUcontext> g_retained_primary_ctxs;
+int64 g_next_raw_kernel_id = 1;
+
+static CUcontext get_or_retain_primary_ctx(int device_id) {
+    auto& api = nvrtc_api();
+    if (!api.available || !api.cuDeviceGet || !api.cuDevicePrimaryCtxRetain || device_id < 0)
+        return nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_raw_kernel_mu);
+        auto it = g_retained_primary_ctxs.find(device_id);
+        if (it != g_retained_primary_ctxs.end()) return it->second;
+    }
+    CUdevice cu_dev = 0;
+    if (api.cuDeviceGet(&cu_dev, device_id) != CUDA_SUCCESS) return nullptr;
+    CUcontext ctx = nullptr;
+    if (api.cuDevicePrimaryCtxRetain(&ctx, cu_dev) != CUDA_SUCCESS || !ctx) return nullptr;
+    std::lock_guard<std::mutex> lock(g_raw_kernel_mu);
+    auto& slot = g_retained_primary_ctxs[device_id];
+    if (!slot) slot = ctx;
+    return slot;
+}
+
+// Safe arithmetic expression AST for CodeOp launch grid/block/shared_mem config.
+struct LaunchExpr {
+    enum Kind {
+        kConst, kInShape, kOutShape, kInNum, kOutNum, kDataKey, kScalarArg,
+        kNeg, kAdd, kSub, kMul, kDiv, kMod, kMin, kMax, kBitAnd, kShl, kShr,
+    };
+    Kind kind = kConst;
+    int64_t val = 0;
+    int idx0 = 0;
+    int idx1 = 0;
+    std::string key;
+    int lhs = -1;
+    int rhs = -1;
+};
+
+struct LaunchExprPool {
+    std::vector<LaunchExpr> nodes;
+
+    int add(LaunchExpr e) {
+        nodes.push_back(std::move(e));
+        return static_cast<int>(nodes.size()) - 1;
+    }
+
+    int64_t eval(int node_idx, const CodeOp* cop) const {
+        const auto& n = nodes[node_idx];
+        switch (n.kind) {
+            case LaunchExpr::kConst: return n.val;
+            case LaunchExpr::kInShape: return static_cast<int64_t>(cop->_inputs[n.idx0]->shape[n.idx1]);
+            case LaunchExpr::kOutShape: return static_cast<int64_t>(cop->_outputs[n.idx0]->shape[n.idx1]);
+            case LaunchExpr::kInNum: return static_cast<int64_t>(cop->_inputs[n.idx0]->num);
+            case LaunchExpr::kOutNum: return static_cast<int64_t>(cop->_outputs[n.idx0]->num);
+            case LaunchExpr::kDataKey: {
+                const auto& d = cop->effective_data();
+                auto it = d.find(n.key);
+                return it == d.end() ? 0 : static_cast<int64_t>(it->second);
+            }
+            case LaunchExpr::kScalarArg:
+                return n.idx0 < static_cast<int>(cop->scalar_args.size())
+                    ? static_cast<int64_t>(cop->scalar_args[n.idx0]) : 0;
+            case LaunchExpr::kNeg: return -eval(n.lhs, cop);
+            case LaunchExpr::kAdd: return eval(n.lhs, cop) + eval(n.rhs, cop);
+            case LaunchExpr::kSub: return eval(n.lhs, cop) - eval(n.rhs, cop);
+            case LaunchExpr::kMul: return eval(n.lhs, cop) * eval(n.rhs, cop);
+            case LaunchExpr::kDiv: {
+                int64_t d = eval(n.rhs, cop);
+                return d == 0 ? 0 : eval(n.lhs, cop) / d;
+            }
+            case LaunchExpr::kMod: {
+                int64_t d = eval(n.rhs, cop);
+                return d == 0 ? 0 : eval(n.lhs, cop) % d;
+            }
+            case LaunchExpr::kMin: return std::min(eval(n.lhs, cop), eval(n.rhs, cop));
+            case LaunchExpr::kMax: return std::max(eval(n.lhs, cop), eval(n.rhs, cop));
+            case LaunchExpr::kBitAnd: return eval(n.lhs, cop) & eval(n.rhs, cop);
+            case LaunchExpr::kShl: return eval(n.lhs, cop) << eval(n.rhs, cop);
+            case LaunchExpr::kShr: return eval(n.lhs, cop) >> eval(n.rhs, cop);
+        }
+        return 0;
+    }
+};
+
+struct LaunchDim3Plan {
+    int x = -1;
+    int y = -1;
+    int z = -1;
+};
+
+struct LaunchExprParser {
+    const std::string& s;
+    size_t pos = 0;
+    LaunchExprPool& pool;
+    int n_in = 0;
+    int n_out = 0;
+    std::vector<int> in_dims;
+    std::vector<int> out_dims;
+
+    void skip_ws() {
+        while (pos < s.size() && std::isspace(static_cast<unsigned char>(s[pos]))) ++pos;
+    }
+    bool consume(const char* lit) {
+        skip_ws();
+        size_t len = std::strlen(lit);
+        if (pos + len <= s.size() && s.compare(pos, len, lit) == 0) {
+            pos += len;
+            return true;
+        }
+        return false;
+    }
+    bool consume_char(char c) {
+        skip_ws();
+        if (pos < s.size() && s[pos] == c) { ++pos; return true; }
+        return false;
+    }
+    bool peek_ident(std::string& out) {
+        skip_ws();
+        if (pos >= s.size() || !(std::isalpha(static_cast<unsigned char>(s[pos])) || s[pos] == '_'))
+            return false;
+        size_t start = pos;
+        while (pos < s.size() && (std::isalnum(static_cast<unsigned char>(s[pos])) || s[pos] == '_'))
+            ++pos;
+        out = s.substr(start, pos - start);
+        return true;
+    }
+
+    int parse_expr() { return parse_bitand(); }
+
+    int parse_bitand() {
+        int left = parse_shift();
+        if (left < 0) return -1;
+        while (true) {
+            skip_ws();
+            if (pos < s.size() && s[pos] == '&' && (pos + 1 >= s.size() || s[pos + 1] != '&')) {
+                ++pos;
+                int right = parse_shift();
+                if (right < 0) return -1;
+                LaunchExpr e; e.kind = LaunchExpr::kBitAnd; e.lhs = left; e.rhs = right;
+                left = pool.add(std::move(e));
+            } else break;
+        }
+        return left;
+    }
+
+    int parse_shift() {
+        int left = parse_add();
+        if (left < 0) return -1;
+        while (true) {
+            if (consume("<<")) {
+                int right = parse_add();
+                if (right < 0) return -1;
+                LaunchExpr e; e.kind = LaunchExpr::kShl; e.lhs = left; e.rhs = right;
+                left = pool.add(std::move(e));
+            } else if (consume(">>")) {
+                int right = parse_add();
+                if (right < 0) return -1;
+                LaunchExpr e; e.kind = LaunchExpr::kShr; e.lhs = left; e.rhs = right;
+                left = pool.add(std::move(e));
+            } else break;
+        }
+        return left;
+    }
+
+    int parse_add() {
+        int left = parse_mul();
+        if (left < 0) return -1;
+        while (true) {
+            if (consume_char('+')) {
+                int right = parse_mul();
+                if (right < 0) return -1;
+                LaunchExpr e; e.kind = LaunchExpr::kAdd; e.lhs = left; e.rhs = right;
+                left = pool.add(std::move(e));
+            } else if (consume_char('-')) {
+                int right = parse_mul();
+                if (right < 0) return -1;
+                LaunchExpr e; e.kind = LaunchExpr::kSub; e.lhs = left; e.rhs = right;
+                left = pool.add(std::move(e));
+            } else break;
+        }
+        return left;
+    }
+
+    int parse_mul() {
+        int left = parse_unary();
+        if (left < 0) return -1;
+        while (true) {
+            if (consume_char('*')) {
+                int right = parse_unary();
+                if (right < 0) return -1;
+                LaunchExpr e; e.kind = LaunchExpr::kMul; e.lhs = left; e.rhs = right;
+                left = pool.add(std::move(e));
+            } else if (consume_char('/')) {
+                int right = parse_unary();
+                if (right < 0) return -1;
+                LaunchExpr e; e.kind = LaunchExpr::kDiv; e.lhs = left; e.rhs = right;
+                left = pool.add(std::move(e));
+            } else if (consume_char('%')) {
+                int right = parse_unary();
+                if (right < 0) return -1;
+                LaunchExpr e; e.kind = LaunchExpr::kMod; e.lhs = left; e.rhs = right;
+                left = pool.add(std::move(e));
+            } else break;
+        }
+        return left;
+    }
+
+    bool try_skip_c_cast() {
+        skip_ws();
+        size_t save = pos;
+        if (!consume_char('(')) return false;
+        std::string tok;
+        if (!peek_ident(tok)) { pos = save; return false; }
+        // Accept common integer cast prefixes: (int), (unsigned), (unsigned int), (int64_t), (long long), (size_t), (index_t)
+        if (tok != "int" && tok != "unsigned" && tok != "long" && tok != "int64_t"
+                && tok != "uint32_t" && tok != "uint64_t" && tok != "size_t"
+                && tok != "index_t" && tok != "int64" && tok != "uint") {
+            pos = save;
+            return false;
+        }
+        while (true) {
+            size_t before = pos;
+            std::string tok2;
+            if (peek_ident(tok2) && (tok2 == "int" || tok2 == "long")) continue;
+            pos = before;
+            break;
+        }
+        if (!consume_char(')')) { pos = save; return false; }
+        return true;
+    }
+
+    int parse_unary() {
+        skip_ws();
+        if (consume_char('-')) {
+            int sub = parse_unary();
+            if (sub < 0) return -1;
+            LaunchExpr e; e.kind = LaunchExpr::kNeg; e.lhs = sub;
+            return pool.add(std::move(e));
+        }
+        if (consume_char('+')) return parse_unary();
+        if (try_skip_c_cast()) return parse_unary();
+        return parse_primary();
+    }
+
+    int parse_primary() {
+        skip_ws();
+        if (consume_char('(')) {
+            int inner = parse_expr();
+            if (inner < 0 || !consume_char(')')) return -1;
+            return inner;
+        }
+        if (pos < s.size() && std::isdigit(static_cast<unsigned char>(s[pos]))) {
+            int64_t val = 0;
+            while (pos < s.size() && std::isdigit(static_cast<unsigned char>(s[pos]))) {
+                val = val * 10 + (s[pos++] - '0');
+            }
+            while (pos < s.size() && (s[pos] == 'u' || s[pos] == 'U' || s[pos] == 'l' || s[pos] == 'L'))
+                ++pos;
+            LaunchExpr e; e.kind = LaunchExpr::kConst; e.val = val;
+            return pool.add(std::move(e));
+        }
+        std::string id;
+        if (!peek_ident(id)) return -1;
+        // Handle std::min<T>(a,b) / std::max<T>(a,b) / min(a,b) / max(a,b)
+        if (id == "std") {
+            if (!consume("::")) return -1;
+            if (!peek_ident(id)) return -1;
+        }
+        if (id == "min" || id == "max") {
+            if (consume_char('<')) {
+                int depth = 1;
+                while (pos < s.size() && depth > 0) {
+                    if (s[pos] == '<') ++depth;
+                    else if (s[pos] == '>') --depth;
+                    ++pos;
+                }
+                if (depth != 0) return -1;
+            }
+            if (!consume_char('(')) return -1;
+            int a = parse_expr();
+            if (a < 0 || !consume_char(',')) return -1;
+            int b = parse_expr();
+            if (b < 0 || !consume_char(')')) return -1;
+            LaunchExpr e;
+            e.kind = (id == "min") ? LaunchExpr::kMin : LaunchExpr::kMax;
+            e.lhs = a; e.rhs = b;
+            return pool.add(std::move(e));
+        }
+        // Handle functional casts: int(x), int64_t(x), unsigned(x)
+        if (id == "int" || id == "unsigned" || id == "int64_t" || id == "uint32_t"
+                || id == "size_t" || id == "index_t" || id == "int64" || id == "uint") {
+            if (!consume_char('(')) return -1;
+            int inner = parse_expr();
+            if (inner < 0 || !consume_char(')')) return -1;
+            return inner;
+        }
+        // Handle data["key"] or data.at("key")
+        if (id == "data") {
+            bool is_at = consume(".at(");
+            if (!is_at && !consume_char('[')) return -1;
+            skip_ws();
+            if (pos >= s.size() || s[pos] != '"') return -1;
+            ++pos;
+            std::string key;
+            while (pos < s.size() && s[pos] != '"') key += s[pos++];
+            if (pos >= s.size()) return -1;
+            ++pos;
+            if (is_at) { if (!consume_char(')')) return -1; }
+            else { if (!consume_char(']')) return -1; }
+            LaunchExpr e; e.kind = LaunchExpr::kDataKey; e.key = std::move(key);
+            return pool.add(std::move(e));
+        }
+        // Handle scalar_args[k]
+        if (id == "scalar_args") {
+            if (!consume_char('[')) return -1;
+            skip_ws();
+            if (pos >= s.size() || !std::isdigit(static_cast<unsigned char>(s[pos]))) return -1;
+            int slot = 0;
+            while (pos < s.size() && std::isdigit(static_cast<unsigned char>(s[pos])))
+                slot = slot * 10 + (s[pos++] - '0');
+            if (!consume_char(']')) return -1;
+            LaunchExpr e; e.kind = LaunchExpr::kScalarArg; e.idx0 = slot;
+            return pool.add(std::move(e));
+        }
+        // Handle in{i}_shape{j}, out{i}_shape{j}, out_shape{j}
+        auto parse_idx_pair = [&](const char* prefix, bool is_out) -> int {
+            size_t plen = std::strlen(prefix);
+            if (id.compare(0, plen, prefix) != 0) return -1;
+            size_t shp = id.find("_shape", plen);
+            if (shp == std::string::npos) return -1;
+            int v_idx = 0;
+            if (shp > plen) {
+                for (size_t k = plen; k < shp; ++k) {
+                    if (!std::isdigit(static_cast<unsigned char>(id[k]))) return -1;
+                    v_idx = v_idx * 10 + (id[k] - '0');
+                }
+            } else if (!is_out) {
+                return -1;
+            }
+            size_t d_start = shp + 6;
+            if (d_start >= id.size()) return -1;
+            int d_idx = 0;
+            for (size_t k = d_start; k < id.size(); ++k) {
+                if (!std::isdigit(static_cast<unsigned char>(id[k]))) return -1;
+                d_idx = d_idx * 10 + (id[k] - '0');
+            }
+            if (is_out) {
+                if (v_idx < 0 || v_idx >= n_out || d_idx < 0 || d_idx >= out_dims[v_idx]) return -1;
+                LaunchExpr e; e.kind = LaunchExpr::kOutShape; e.idx0 = v_idx; e.idx1 = d_idx;
+                return pool.add(std::move(e));
+            } else {
+                if (v_idx < 0 || v_idx >= n_in || d_idx < 0 || d_idx >= in_dims[v_idx]) return -1;
+                LaunchExpr e; e.kind = LaunchExpr::kInShape; e.idx0 = v_idx; e.idx1 = d_idx;
+                return pool.add(std::move(e));
+            }
+        };
+        if (id.compare(0, 2, "in") == 0 && id.find("_shape") != std::string::npos)
+            return parse_idx_pair("in", false);
+        if (id.compare(0, 3, "out") == 0 && id.find("_shape") != std::string::npos)
+            return parse_idx_pair("out", true);
+
+        // Handle in{i}->num / in{i}->numel() / in{i}->shape[j] and out{i}->...
+        auto parse_var_member = [&](bool is_out, int v_idx) -> int {
+            if (!consume("->")) return -1;
+            std::string mem;
+            if (!peek_ident(mem)) return -1;
+            if (mem == "num" || mem == "numel") {
+                if (mem == "numel") {
+                    if (!consume_char('(') || !consume_char(')')) return -1;
+                }
+                LaunchExpr e;
+                e.kind = is_out ? LaunchExpr::kOutNum : LaunchExpr::kInNum;
+                e.idx0 = v_idx;
+                return pool.add(std::move(e));
+            }
+            if (mem == "shape") {
+                if (!consume_char('[')) return -1;
+                skip_ws();
+                if (pos >= s.size() || !std::isdigit(static_cast<unsigned char>(s[pos]))) return -1;
+                int d_idx = 0;
+                while (pos < s.size() && std::isdigit(static_cast<unsigned char>(s[pos])))
+                    d_idx = d_idx * 10 + (s[pos++] - '0');
+                if (!consume_char(']')) return -1;
+                if (is_out) {
+                    if (d_idx < 0 || d_idx >= out_dims[v_idx]) return -1;
+                    LaunchExpr e; e.kind = LaunchExpr::kOutShape; e.idx0 = v_idx; e.idx1 = d_idx;
+                    return pool.add(std::move(e));
+                } else {
+                    if (d_idx < 0 || d_idx >= in_dims[v_idx]) return -1;
+                    LaunchExpr e; e.kind = LaunchExpr::kInShape; e.idx0 = v_idx; e.idx1 = d_idx;
+                    return pool.add(std::move(e));
+                }
+            }
+            return -1;
+        };
+        if (id.size() > 2 && id.compare(0, 2, "in") == 0 && std::isdigit(static_cast<unsigned char>(id[2]))) {
+            int v_idx = 0;
+            for (size_t k = 2; k < id.size(); ++k) {
+                if (!std::isdigit(static_cast<unsigned char>(id[k]))) return -1;
+                v_idx = v_idx * 10 + (id[k] - '0');
+            }
+            if (v_idx < 0 || v_idx >= n_in) return -1;
+            return parse_var_member(false, v_idx);
+        }
+        if (id == "out" || (id.size() > 3 && id.compare(0, 3, "out") == 0 && std::isdigit(static_cast<unsigned char>(id[3])))) {
+            int v_idx = 0;
+            for (size_t k = 3; k < id.size(); ++k) {
+                if (!std::isdigit(static_cast<unsigned char>(id[k]))) return -1;
+                v_idx = v_idx * 10 + (id[k] - '0');
+            }
+            if (v_idx < 0 || v_idx >= n_out) return -1;
+            return parse_var_member(true, v_idx);
+        }
+        return -1;
+    }
+
+    bool parse_dim3(LaunchDim3Plan& out) {
+        skip_ws();
+        size_t save = pos;
+        std::string id;
+        if (peek_ident(id) && id == "dim3" && consume_char('(')) {
+            out.x = parse_expr();
+            if (out.x < 0) return false;
+            if (consume_char(',')) {
+                out.y = parse_expr();
+                if (out.y < 0) return false;
+                if (consume_char(',')) {
+                    out.z = parse_expr();
+                    if (out.z < 0) return false;
+                }
+            }
+            if (!consume_char(')')) return false;
+            skip_ws();
+            return pos == s.size();
+        }
+        pos = save;
+        out.x = parse_expr();
+        if (out.x < 0) return false;
+        skip_ws();
+        return pos == s.size();
+    }
+};
+
+struct NvrtcCodeKernel {
+    std::shared_ptr<NvrtcRawKernel> raw;
+    std::string final_src;
+    std::vector<std::string> compile_opts;
+    std::string cache_key_hint;
+    mutable std::mutex arch_mu;
+    mutable std::unordered_map<int, std::shared_ptr<NvrtcRawKernel>> arch_kernels;
+    mutable std::unordered_set<int> failed_sms;
+    mutable jit_op_entry_t nvcc_fallback = nullptr;
+    LaunchExprPool pool;
+    LaunchDim3Plan grid_plan;
+    LaunchDim3Plan block_plan;
+    int smem_expr = -1;
+    int n_in = 0;
+    int n_out = 0;
+    bool use_int64 = false;
+    std::vector<int> in_dims;
+    std::vector<int> out_dims;
+};
+
+jit_cache_map<const NvrtcCodeKernel*> g_nvrtc_code_kernels;
+
+static std::string strip_cpp_comments(const std::string& text) {
+    std::string out;
+    out.reserve(text.size());
+    for (size_t i = 0; i < text.size(); ) {
+        if (i + 1 < text.size() && text[i] == '/' && text[i + 1] == '/') {
+            i += 2;
+            while (i < text.size() && text[i] != '\n') ++i;
+            continue;
+        }
+        if (i + 1 < text.size() && text[i] == '/' && text[i + 1] == '*') {
+            i += 2;
+            while (i + 1 < text.size() && !(text[i] == '*' && text[i + 1] == '/')) ++i;
+            if (i + 1 < text.size()) i += 2;
+            continue;
+        }
+        if (text[i] == '#') {
+            // Strip #line directives injected by code_op
+            if (text.compare(i, 5, "#line") == 0) {
+                while (i < text.size() && text[i] != '\n') ++i;
+                continue;
+            }
+        }
+        out += text[i++];
+    }
+    return out;
+}
+
+static std::string normalize_ws(const std::string& text) {
+    std::string out;
+    out.reserve(text.size());
+    for (char c : text) {
+        if (!std::isspace(static_cast<unsigned char>(c))) out += c;
+    }
+    return out;
+}
+
+static const char* nvrtc_code_dtype_name(NanoString ns) {
+    if (ns == ns_float32) return "float32";
+    if (ns == ns_float64) return "float64";
+    if (ns == ns_float16) return "float16";
+    if (ns == ns_bfloat16) return "bfloat16";
+    if (ns == ns_int32) return "int32";
+    if (ns == ns_int64) return "int64";
+    if (ns == ns_int16) return "int16";
+    if (ns == ns_uint16) return "uint16";
+    if (ns == ns_int8) return "int8";
+    if (ns == ns_uint8) return "uint8";
+    if (ns == ns_bool) return "bool_";
+    return nullptr;
+}
+
+// Split comma-separated top-level arguments inside <<< ... >>>
+static bool split_top_level_commas(const std::string& s, std::vector<std::string>& parts) {
+    int paren = 0, angle = 0, bracket = 0;
+    size_t start = 0;
+    for (size_t i = 0; i < s.size(); ++i) {
+        char c = s[i];
+        if (c == '(') ++paren;
+        else if (c == ')') { if (--paren < 0) return false; }
+        else if (c == '[') ++bracket;
+        else if (c == ']') { if (--bracket < 0) return false; }
+        else if (c == '<') ++angle;
+        else if (c == '>') { if (angle > 0) --angle; }
+        else if (c == ',' && paren == 0 && bracket == 0 && angle == 0) {
+            parts.push_back(s.substr(start, i - start));
+            start = i + 1;
+        }
+    }
+    if (paren != 0 || bracket != 0) return false;
+    parts.push_back(s.substr(start));
+    return true;
+}
+
+static bool has_disallowed_code_op_construct(const std::string& text) {
+    static const char* kForbidden[] = {
+        "#include", "cub::", "cublas", "cudnn", "curand", "cusparse",
+        "cudaMemcpy", "cudaMemset", "cudaMalloc", "cudaFree", "cudaStream",
+        "set_shape", "jittor::", "printf(", "std::vector", "std::string",
+        "extern ", "CHECK_CUDA", "device_index_fault", "IndexFault",
+        "__trap(", "template", "alloc_temp",
+    };
+    for (const char* pat : kForbidden) {
+        if (text.find(pat) != std::string::npos) return true;
+    }
+    return false;
+}
+
+#endif // IS_CUDA && !IS_COREX && !_WIN32
+
+} // namespace
+
+std::shared_ptr<NvrtcRawKernel> nvrtc_compile_raw_kernel(
+    const std::string& cuda_source,
+    const std::string& kernel_name,
+    const std::vector<std::string>& extra_options,
+    const std::string& cache_key_hint,
+    bool include_prelude,
+    std::string* error_log,
+    int target_sm_arch
+) {
+#if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
+    auto& api = nvrtc_api();
+    if (!api.available || cuda_source.empty() || kernel_name.empty()) {
+        if (error_log) *error_log = "NVRTC is not available on this runtime";
+        return nullptr;
+    }
+    int sm_arch = (target_sm_arch > 0) ? target_sm_arch : detect_sm_arch();
+    if (sm_arch <= 0) {
+        if (error_log) *error_log = "Failed to detect target CUDA SM architecture";
+        return nullptr;
+    }
+
+    std::string full_src;
+    if (include_prelude) {
+        full_src.reserve(std::strlen(kNvrtcRawPrelude) + cuda_source.size() + 4);
+        full_src += kNvrtcRawPrelude;
+        full_src += "\n";
+        full_src += cuda_source;
+    } else {
+        full_src = cuda_source;
+    }
+
+    std::string cache_tag = "raw|v1|arch=" + std::to_string(sm_arch) + "|k=" + kernel_name;
+    for (const auto& opt : extra_options) {
+        cache_tag += "|";
+        cache_tag += opt;
+    }
+    cache_tag += "\n";
+    cache_tag += full_src;
+
+    {
+        std::lock_guard<std::mutex> lock(g_raw_kernel_mu);
+        auto it = g_raw_kernel_mem_cache.find(cache_tag);
+        if (it != g_raw_kernel_mem_cache.end()) return it->second;
+    }
+
+    uint64_t src_hash = fnv1a_64(cache_tag.data(), cache_tag.size());
+    std::string disk_path;
+    if (!cache_path.empty()) {
+        std::stringstream ss;
+        ss << cache_path << "/jit/nvrtc_raw_" << std::hex << src_hash << "_" << std::dec << sm_arch << ".nvrtc.cubin";
+        disk_path = ss.str();
+    }
+
+    auto kernel = std::make_shared<NvrtcRawKernel>();
+    kernel->kernel_name = kernel_name;
+    kernel->raw_source = cuda_source;
+    kernel->raw_options = extra_options;
+    kernel->raw_include_prelude = include_prelude;
+    kernel->sm_arch = sm_arch;
+
+    if (!disk_path.empty() &&
+        load_cached_image(disk_path, sm_arch, src_hash, kernel->image, kernel->is_cubin)) {
+        if (!cache_key_hint.empty() && cache_key_hint.compare(0, 5, "code_") == 0)
+            g_nvrtc_code_disk_hit_count.fetch_add(1, std::memory_order_relaxed);
+        else
+            g_nvrtc_disk_hit_count.fetch_add(1, std::memory_order_relaxed);
+        std::lock_guard<std::mutex> lock(g_raw_kernel_mu);
+        auto& slot = g_raw_kernel_mem_cache[cache_tag];
+        if (!slot) slot = kernel;
+        return slot;
+    }
+
+    nvrtcProgram prog = nullptr;
+    nvrtcResult rc = api.nvrtcCreateProgram(
+        &prog, full_src.c_str(), "jittor_nvrtc_raw.cu", 0, nullptr, nullptr);
+    if (rc != NVRTC_SUCCESS || !prog) {
+        if (error_log) *error_log = "nvrtcCreateProgram failed (code=" + std::to_string(rc) + ")";
+        return nullptr;
+    }
+
+    const bool emit_cubin = (api.nvrtcGetCUBINSize != nullptr && api.nvrtcGetCUBIN != nullptr);
+    std::string arch_opt = std::string("--gpu-architecture=") +
+        (emit_cubin ? "sm_" : "compute_") + std::to_string(sm_arch);
+    std::vector<const char*> opts;
+    opts.reserve(extra_options.size() + 2);
+    opts.push_back(arch_opt.c_str());
+    for (const auto& o : extra_options) opts.push_back(o.c_str());
+
+    {
+        GILReleaseScope gil_release;
+        rc = api.nvrtcCompileProgram(prog, static_cast<int>(opts.size()), opts.data());
+    }
+    if (rc != NVRTC_SUCCESS) {
+        size_t log_sz = 0;
+        std::string log_msg;
+        if (api.nvrtcGetProgramLogSize(prog, &log_sz) == NVRTC_SUCCESS && log_sz > 1) {
+            log_msg.resize(log_sz);
+            api.nvrtcGetProgramLog(prog, &log_msg[0]);
+        }
+        api.nvrtcDestroyProgram(&prog);
+        if (error_log) *error_log = log_msg.empty() ? ("nvrtcCompileProgram error " + std::to_string(rc)) : log_msg;
+        return nullptr;
+    }
+
+    size_t img_sz = 0;
+    if (emit_cubin) {
+        rc = api.nvrtcGetCUBINSize(prog, &img_sz);
+        if (rc == NVRTC_SUCCESS && img_sz > 0) {
+            kernel->image.resize(img_sz);
+            rc = api.nvrtcGetCUBIN(prog, kernel->image.data());
+            kernel->is_cubin = true;
+        }
+    } else {
+        rc = api.nvrtcGetPTXSize(prog, &img_sz);
+        if (rc == NVRTC_SUCCESS && img_sz > 0) {
+            kernel->image.resize(img_sz);
+            rc = api.nvrtcGetPTX(prog, kernel->image.data());
+            kernel->is_cubin = false;
+        }
+    }
+    api.nvrtcDestroyProgram(&prog);
+
+    if (rc != NVRTC_SUCCESS || kernel->image.empty()) {
+        if (error_log) *error_log = "nvrtcGetCUBIN/PTX failed (code=" + std::to_string(rc) + ")";
+        return nullptr;
+    }
+
+    if (!disk_path.empty()) {
+        save_cached_image(disk_path, sm_arch, src_hash, kernel->image, kernel->is_cubin);
+    }
+    std::lock_guard<std::mutex> lock(g_raw_kernel_mu);
+    auto& slot = g_raw_kernel_mem_cache[cache_tag];
+    if (!slot) slot = kernel;
+    return slot;
+#else
+    (void)cuda_source; (void)kernel_name; (void)extra_options; (void)cache_key_hint; (void)include_prelude; (void)target_sm_arch;
+    if (error_log) *error_log = "NVRTC is only supported on Linux CUDA builds";
+    return nullptr;
+#endif
+}
+
+vector<int64> py_nvrtc_compile_raw_kernel(
+    const string& source,
+    const string& kernel_name,
+    vector<string>&& options,
+    bool include_prelude
+) {
+#if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
+    USER_CHECK(nvrtc_is_available()) << "NVRTC is not available on this device/build";
+    std::string err_log;
+    auto kernel = nvrtc_compile_raw_kernel(
+        source, kernel_name, options, "", include_prelude, &err_log);
+    USER_CHECK(kernel != nullptr)
+        << "NVRTC compilation failed for kernel '" << kernel_name << "':\n" << err_log;
+    kernel->preload_if_context_active();
+    int64 id = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_raw_kernel_mu);
+        auto it_id = g_py_raw_kernel_ids.find(kernel.get());
+        if (it_id != g_py_raw_kernel_ids.end()) {
+            id = it_id->second;
+        } else {
+            id = g_next_raw_kernel_id++;
+            g_py_raw_kernels.emplace(id, kernel);
+            g_py_raw_kernel_ids.emplace(kernel.get(), id);
+        }
+    }
+    return {id, static_cast<int64>(kernel->sm_arch), kernel->is_cubin ? 1 : 0};
+#else
+    (void)source; (void)kernel_name; (void)options; (void)include_prelude;
+    USER_ERROR << "NVRTC raw kernel compilation requires Linux CUDA build";
+    return {};
+#endif
+}
+
+vector<uint64> py_nvrtc_raw_kernel_func(int64 handle_id, int device_id) {
+#if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
+    std::shared_ptr<NvrtcRawKernel> kernel;
+    {
+        std::lock_guard<std::mutex> lock(g_raw_kernel_mu);
+        auto it = g_py_raw_kernels.find(handle_id);
+        USER_CHECK(it != g_py_raw_kernels.end()) << "Invalid NVRTC raw kernel handle: " << handle_id;
+        kernel = it->second;
+    }
+    auto& api = nvrtc_api();
+    int target_dev = device_id;
+    if (target_dev < 0) {
+        int d = current_device();
+        if (d >= 0) {
+            target_dev = d;
+        } else {
+            CUcontext cur_ctx = nullptr;
+            CUdevice cur_dev = 0;
+            if (api.cuCtxGetCurrent(&cur_ctx) == CUDA_SUCCESS && cur_ctx
+                    && api.cuCtxGetDevice(&cur_dev) == CUDA_SUCCESS) {
+                target_dev = static_cast<int>(cur_dev);
+            } else {
+                target_dev = 0;
+            }
+        }
+    }
+    const int target_sm = detect_device_sm_arch(target_dev);
+    if (target_sm > 0 && target_sm != kernel->sm_arch && !kernel->raw_source.empty()) {
+        std::string err_log;
+        auto arch_kernel = nvrtc_compile_raw_kernel(
+            kernel->raw_source, kernel->kernel_name, kernel->raw_options,
+            "", kernel->raw_include_prelude, &err_log, target_sm);
+        USER_CHECK(arch_kernel != nullptr)
+            << "NVRTC compilation failed for target device " << target_dev
+            << " (sm_" << target_sm << "):\n" << err_log;
+        kernel = std::move(arch_kernel);
+    }
+    // Use thread-local CUDA driver context stack (cuCtxPushCurrent/PopCurrent)
+    // so cross-device resolution never mutates Jittor's process-wide current_device().
+    CUcontext target_ctx = get_or_retain_primary_ctx(target_dev);
+    USER_CHECK(target_ctx != nullptr && api.cuCtxPushCurrent && api.cuCtxPopCurrent)
+        << "Failed to obtain CUDA primary context for target device " << target_dev;
+    USER_CHECK(api.cuCtxPushCurrent(target_ctx) == CUDA_SUCCESS)
+        << "cuCtxPushCurrent failed for target device " << target_dev;
+    struct CtxPopGuard {
+        decltype(api.cuCtxPopCurrent) pop_fn;
+        ~CtxPopGuard() {
+            CUcontext popped = nullptr;
+            if (pop_fn) pop_fn(&popped);
+        }
+    } ctx_pop_guard{api.cuCtxPopCurrent};
+
+    CUcontext loaded_ctx = nullptr;
+    CUfunction func = kernel->get_or_load_for_current_context(&loaded_ctx, true);
+    USER_CHECK(func != nullptr) << "Failed to resolve NVRTC CUfunction for handle " << handle_id;
+    CUdevice verify_dev = -1;
+    USER_CHECK(loaded_ctx == target_ctx
+               && api.cuCtxGetDevice(&verify_dev) == CUDA_SUCCESS
+               && static_cast<int>(verify_dev) == target_dev)
+        << "Resolved CUDA context does not match target device " << target_dev;
+    return {
+        reinterpret_cast<uint64>(func),
+        reinterpret_cast<uint64>(loaded_ctx),
+        static_cast<uint64>(target_dev),
+    };
+#else
+    (void)handle_id; (void)device_id;
+    USER_ERROR << "NVRTC raw kernel launch requires Linux CUDA build";
+    return {};
+#endif
+}
+
+const void* nvrtc_find_code_kernel(const char* jit_key, size_t len) {
+#if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
+    const NvrtcCodeKernel* found = nullptr;
+    if (g_nvrtc_code_kernels.find_copy(jit_key, len, found)) return found;
+#else
+    (void)jit_key; (void)len;
+#endif
+    return nullptr;
+}
+
+void nvrtc_code_op_entry(Op* op) {
+#if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
+    auto* cop = static_cast<CodeOp*>(op);
+    const auto* ck = static_cast<const NvrtcCodeKernel*>(cop->nvrtc_code_kernel);
+    if (!ck) {
+        JK& jk = get_jk();
+        cop->do_jit_prepare(jk);
+        ck = static_cast<const NvrtcCodeKernel*>(nvrtc_find_code_kernel(jk.to_cstring(), (size_t)jk.size));
+        ASSERT(ck != nullptr) << "NVRTC CodeOp kernel missing for key";
+        cop->nvrtc_code_kernel = ck;
+    }
+
+    auto eval_dim = [&](int expr_idx) -> unsigned int {
+        if (expr_idx < 0) return 1u;
+        int64_t v = ck->pool.eval(expr_idx, cop);
+        return v <= 0 ? 0u : static_cast<unsigned int>(v);
+    };
+    unsigned int gx = eval_dim(ck->grid_plan.x);
+    unsigned int gy = eval_dim(ck->grid_plan.y);
+    unsigned int gz = eval_dim(ck->grid_plan.z);
+    if (gx == 0 || gy == 0 || gz == 0) return;
+
+    unsigned int bx = eval_dim(ck->block_plan.x);
+    unsigned int by = eval_dim(ck->block_plan.y);
+    unsigned int bz = eval_dim(ck->block_plan.z);
+    USER_CHECK(bx > 0 && by > 0 && bz > 0) << "NVRTC CodeOp invalid block dims";
+    unsigned int smem = ck->smem_expr >= 0 ? static_cast<unsigned int>(std::max<int64_t>(0, ck->pool.eval(ck->smem_expr, cop))) : 0u;
+
+    // Pack exact @ARGS signature: (in{i}_p, in{i}_shape{j}..., out{i}_p, out{i}_shape{j}..., int __tmp)
+    void* ptr_buf[64];
+    int32_t shape_buf32[128];
+    int64_t shape_buf64[128];
+    void* params[200];
+    int ptr_i = 0, shp_i = 0, pi = 0;
+
+    for (int i = 0; i < ck->n_in; ++i) {
+        Var* v = cop->_inputs[i];
+        ptr_buf[ptr_i] = v->mem_ptr;
+        params[pi++] = &ptr_buf[ptr_i++];
+        for (int j = 0; j < ck->in_dims[i]; ++j) {
+            if (ck->use_int64) {
+                shape_buf64[shp_i] = static_cast<int64_t>(v->shape[j]);
+                params[pi++] = &shape_buf64[shp_i++];
+            } else {
+                shape_buf32[shp_i] = static_cast<int32_t>(v->shape[j]);
+                params[pi++] = &shape_buf32[shp_i++];
+            }
+        }
+    }
+    for (int i = 0; i < ck->n_out; ++i) {
+        Var* v = cop->_outputs[i];
+        ptr_buf[ptr_i] = v->mem_ptr;
+        params[pi++] = &ptr_buf[ptr_i++];
+        for (int j = 0; j < ck->out_dims[i]; ++j) {
+            if (ck->use_int64) {
+                shape_buf64[shp_i] = static_cast<int64_t>(v->shape[j]);
+                params[pi++] = &shape_buf64[shp_i++];
+            } else {
+                shape_buf32[shp_i] = static_cast<int32_t>(v->shape[j]);
+                params[pi++] = &shape_buf32[shp_i++];
+            }
+        }
+    }
+    int tmp_arg = 0;
+    params[pi++] = &tmp_arg;
+
+    int dev = current_device();
+    int cur_sm = detect_sm_arch();
+    std::shared_ptr<NvrtcRawKernel> raw_k = ck->raw;
+    if (cur_sm > 0 && cur_sm != raw_k->sm_arch) {
+        std::shared_ptr<NvrtcRawKernel> cached_sm;
+        bool sm_failed = false;
+        jit_op_entry_t nvcc_entry = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(ck->arch_mu);
+            auto it = ck->arch_kernels.find(cur_sm);
+            if (it != ck->arch_kernels.end()) {
+                cached_sm = it->second;
+            } else if (ck->failed_sms.count(cur_sm)) {
+                sm_failed = true;
+                nvcc_entry = ck->nvcc_fallback;
+            }
+        }
+        auto run_nvcc_fallback = [&](bool mark_sm_failed) {
+            if (!nvcc_entry) {
+                struct SkipNvrtcGuard {
+                    bool prev;
+                    SkipNvrtcGuard() : prev(g_nvrtc_skip_code_compile) { g_nvrtc_skip_code_compile = true; }
+                    ~SkipNvrtcGuard() { g_nvrtc_skip_code_compile = prev; }
+                } skip_guard;
+                jit_op_entry_t compiled = OpCompiler::do_compile(op);
+                std::lock_guard<std::mutex> lock(ck->arch_mu);
+                if (!ck->nvcc_fallback) ck->nvcc_fallback = compiled;
+                nvcc_entry = ck->nvcc_fallback;
+            }
+            nvcc_entry(op);
+            if (mark_sm_failed) {
+                std::lock_guard<std::mutex> lock(ck->arch_mu);
+                ck->failed_sms.insert(cur_sm);
+            }
+        };
+        if (sm_failed) {
+            run_nvcc_fallback(false);
+            return;
+        }
+        if (!cached_sm) {
+            std::string err_log;
+            cached_sm = nvrtc_compile_raw_kernel(
+                ck->final_src, "jittor_code_nvrtc_k", ck->compile_opts,
+                ck->cache_key_hint, true, &err_log, cur_sm);
+            if (!cached_sm) {
+                g_nvrtc_code_fallback_count.fetch_add(1, std::memory_order_relaxed);
+                LOGv << "CodeOp NVRTC compile failed for sm_" << cur_sm
+                     << ", falling back to nvcc. Log:\n" << err_log;
+                {
+                    std::lock_guard<std::mutex> lock(ck->arch_mu);
+                    nvcc_entry = ck->nvcc_fallback;
+                }
+                run_nvcc_fallback(true);
+                return;
+            }
+            std::lock_guard<std::mutex> lock(ck->arch_mu);
+            auto& slot = ck->arch_kernels[cur_sm];
+            if (!slot) slot = cached_sm;
+            else cached_sm = slot;
+        }
+        raw_k = std::move(cached_sm);
+    }
+    CUfunction func = raw_k->get_or_load_for_current_context();
+    if (!func) return; // Capture refused as retryable
+    CUstream stream = reinterpret_cast<CUstream>(
+        backend_stream({BackendId::Cuda, dev >= 0 ? dev : 0}, BackendStreamKind::Compute).handle);
+    auto& api = nvrtc_api();
+    CUresult rc = api.cuLaunchKernel(func, gx, gy, gz, bx, by, bz, smem, stream, params, nullptr);
+    if (rc != CUDA_SUCCESS) {
+        const char* err = "unknown";
+        if (api.cuGetErrorString) api.cuGetErrorString(rc, &err);
+        LOGf << "cuLaunchKernel failed for NVRTC CodeOp (code=" >> rc << "):" << err >> take_device_index_fault();
+    }
+    g_nvrtc_code_launch_count.fetch_add(1, std::memory_order_relaxed);
+#else
+    (void)op;
+    LOGf << "nvrtc_code_op_entry called without CUDA NVRTC support";
+#endif
+}
+
+jit_op_entry_t nvrtc_try_compile_code_op(Op* op, const std::string& jit_key) {
+#if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
+    if (g_nvrtc_skip_code_compile || !use_nvrtc || !nvrtc_is_available() || profiler_enable || jit_search_kernel || graph_capture_recording)
+        return nullptr;
+    if (!op || !op->is_op(op_ids::code()) || op->execution_backend() != BackendId::Cuda)
+        return nullptr;
+    auto* cop = static_cast<CodeOp*>(op);
+    if (cop->native_cuda_code.launch) return nullptr;
+
+    // Respect explicit custom FLAGS:/compile_options via nvcc.
+    for (Var* out : cop->_outputs) {
+        if (out->loop_options) {
+            for (const auto& kv : out->loop_options.data()) {
+                if (kv.second && kv.first.compare(0, 6, "FLAGS:") == 0) return nullptr;
+            }
+        }
+    }
+    if (cop->_inputs.size() > 24 || cop->_outputs.size() > 16 || cop->_outputs.empty())
+        return nullptr;
+
+    std::vector<int> in_dims, out_dims;
+    std::vector<const char*> in_types, out_types;
+    int total_dims = 0;
+    for (Var* v : cop->_inputs) {
+        if (v->num < 0 || v->shape.size() > 8) return nullptr;
+        const char* dt = nvrtc_code_dtype_name(v->dtype());
+        if (!dt) return nullptr;
+        in_dims.push_back(static_cast<int>(v->shape.size()));
+        in_types.push_back(dt);
+        total_dims += static_cast<int>(v->shape.size());
+    }
+    for (Var* v : cop->_outputs) {
+        if (v->num < 0 || v->shape.size() > 8) return nullptr;
+        const char* dt = nvrtc_code_dtype_name(v->dtype());
+        if (!dt) return nullptr;
+        out_dims.push_back(static_cast<int>(v->shape.size()));
+        out_types.push_back(dt);
+        total_dims += static_cast<int>(v->shape.size());
+    }
+    if (total_dims > 120) return nullptr;
+
+    // Retrieve raw header & src
+    const std::string* hdr_ptr = &cop->cuda_header;
+    const std::string* src_ptr = &cop->cuda_src;
+    if (cop->prepared_cuda_source) {
+        if (!code_source_raw(*cop->prepared_cuda_source, hdr_ptr, src_ptr))
+            return nullptr;
+    }
+    if (!src_ptr || src_ptr->empty()) return nullptr;
+    if (has_disallowed_code_op_construct(*hdr_ptr) || has_disallowed_code_op_construct(*src_ptr))
+        return nullptr;
+    // Fast eligibility check: requires canonical @ARGS_DEF + @ARGS launch pattern
+    if (src_ptr->find("@ARGS_DEF") == std::string::npos && hdr_ptr->find("@ARGS_DEF") == std::string::npos)
+        return nullptr;
+    if (src_ptr->find("@ARGS") == std::string::npos)
+        return nullptr;
+
+    // Split src into lifted device definitions and host launch snippet (matching code_op_build_tail).
+    const std::string& src = *src_ptr;
+    size_t split = 0;
+    for (; split < src.size(); ++split) {
+        if (src[split] == ' ' || src[split] == '\t' || src[split] == '\n' || src[split] == '\r') {
+            continue;
+        }
+        if (src[split] == '_') {
+            int presum = 0;
+            while (split < src.size()) {
+                if (src[split] == '{') ++presum;
+                else if (src[split] == '}') {
+                    --presum;
+                    if (presum == 0) break;
+                }
+                ++split;
+            }
+        } else {
+            break;
+        }
+    }
+    std::string lifted_device = *hdr_ptr + "\n" + src.substr(0, split);
+    std::string launch_raw = src.substr(split);
+
+    // Build macro defs matching code_op.cc and run Jittor's own OpCompiler::precompile.
+    unordered_map<string, string> defs;
+    defs["IN_SIZE"] = S(cop->_inputs.size());
+    defs["OUT_SIZE"] = S(cop->_outputs.size());
+    for (size_t i = 0; i < cop->_inputs.size(); ++i) {
+        defs["in" + S(i) + "_dim"] = S(in_dims[i]);
+        defs["in" + S(i) + "_type"] = in_types[i];
+    }
+    for (size_t i = 0; i < cop->_outputs.size(); ++i) {
+        defs["out" + S(i) + "_dim"] = S(out_dims[i]);
+        defs["out" + S(i) + "_type"] = out_types[i];
+    }
+
+    static const char* kSplitMark = "\n__JT_NVRTC_CODE_SPLIT_9F2A__\n";
+    static const char* kArgsMark = "\n__JT_NVRTC_ARGS_REF_9F2A__\n";
+    static const char* kArgsDefMark = "\n__JT_NVRTC_ARGS_DEF_9F2A__\n";
+    std::string macro_tpl = R"JTMACRO(
+@for(i, 0, IN_SIZE,
+    @define(in@i@@_stride@{in@i@@_dim-1},1)
+)
+@for(i, 0, OUT_SIZE,
+    @define(out@i@@_stride@{out@i@@_dim-1},1)
+)
+@define(ARGS_DEF, @for(i, 0, IN_SIZE, @( in@i@@_type* __restrict__ in@i@@_p, @for(j, 0, in@i@@_dim, @(index_t in@i@@_shape@j,)))) @for(i, 0, OUT_SIZE, @( out@i@@_type* __restrict__ out@i@@_p, @for(j, 0, out@i@@_dim, @(index_t out@i@@_shape@j,)))) int __tmp)
+@define(ARGS, @for(i, 0, IN_SIZE, @( in@i@@_p, @for(j, 0, in@i@@_dim, @(in@i@@_shape@j,)))) @for(i, 0, OUT_SIZE, @( out@i@@_p, @for(j, 0, out@i@@_dim, @(out@i@@_shape@j,)))) 0)
+@define(PRECALC, @for(i, 0, IN_SIZE, @for(j, in@i@@_dim-2, -1, -1, auto in@i@@_stride@j = in@i@@_stride@{j+1} * in@i@@_shape@{j+1};)) @for(i, 0, OUT_SIZE, @for(j, out@i@@_dim-2, -1, -1, auto out@i@@_stride@j = out@i@@_stride@{j+1} * out@i@@_shape@{j+1};)))
+@alias(out, out0)
+)JTMACRO";
+    macro_tpl += lifted_device + kSplitMark + launch_raw + kArgsMark + "@ARGS" + kArgsDefMark + "@ARGS_DEF";
+
+    std::string expanded;
+    try {
+        expanded = OpCompiler::precompile(defs, macro_tpl);
+    } catch (...) {
+        return nullptr;
+    }
+    size_t p_split = expanded.find(kSplitMark);
+    size_t p_args = expanded.find(kArgsMark);
+    size_t p_args_def = expanded.find(kArgsDefMark);
+    if (p_split == std::string::npos || p_args == std::string::npos || p_args_def == std::string::npos)
+        return nullptr;
+
+    std::string exp_device = expanded.substr(0, p_split);
+    std::string exp_launch = strip_cpp_comments(expanded.substr(p_split + std::strlen(kSplitMark),
+                                                                p_args - (p_split + std::strlen(kSplitMark))));
+    std::string exp_args_norm = normalize_ws(expanded.substr(p_args + std::strlen(kArgsMark),
+                                                             p_args_def - (p_args + std::strlen(kArgsMark))));
+
+    // Parse single launch statement: <kname><<<grid, block[, smem]>>>(<args>);
+    size_t l_pos = 0;
+    auto skip_launch_ws = [&]() {
+        while (l_pos < exp_launch.size() && std::isspace(static_cast<unsigned char>(exp_launch[l_pos])))
+            ++l_pos;
+    };
+    skip_launch_ws();
+    size_t k_start = l_pos;
+    while (l_pos < exp_launch.size() && (std::isalnum(static_cast<unsigned char>(exp_launch[l_pos])) || exp_launch[l_pos] == '_'))
+        ++l_pos;
+    std::string kname = exp_launch.substr(k_start, l_pos - k_start);
+    if (kname.empty()) return nullptr;
+    skip_launch_ws();
+    if (exp_launch.compare(l_pos, 3, "<<<") != 0) return nullptr;
+    l_pos += 3;
+    size_t cfg_end = exp_launch.find(">>>", l_pos);
+    if (cfg_end == std::string::npos) return nullptr;
+    std::string cfg_str = exp_launch.substr(l_pos, cfg_end - l_pos);
+    l_pos = cfg_end + 3;
+    skip_launch_ws();
+    if (l_pos >= exp_launch.size() || exp_launch[l_pos] != '(') return nullptr;
+    ++l_pos;
+    int depth = 1;
+    size_t a_start = l_pos;
+    while (l_pos < exp_launch.size() && depth > 0) {
+        if (exp_launch[l_pos] == '(') ++depth;
+        else if (exp_launch[l_pos] == ')') --depth;
+        if (depth > 0) ++l_pos;
+    }
+    if (depth != 0) return nullptr;
+    std::string call_args_norm = normalize_ws(exp_launch.substr(a_start, l_pos - a_start));
+    ++l_pos; // skip ')'
+    if (call_args_norm != exp_args_norm) return nullptr;
+
+    // Trailing text after launch may only contain ';', whitespace, and optional CHECK(0 == cudaGetLastError());
+    std::string tail_norm = normalize_ws(exp_launch.substr(l_pos));
+    auto strip_tail_stmt = [&](const char* stmt) {
+        size_t sl = std::strlen(stmt);
+        while (tail_norm.compare(0, sl, stmt) == 0) tail_norm.erase(0, sl);
+    };
+    while (!tail_norm.empty()) {
+        size_t before = tail_norm.size();
+        strip_tail_stmt(";");
+        strip_tail_stmt("CHECK(0==cudaGetLastError());");
+        strip_tail_stmt("CHECK(cudaGetLastError()==0);");
+        strip_tail_stmt("CHECK(cudaGetLastError()==cudaSuccess);");
+        strip_tail_stmt("cudaGetLastError();");
+        if (tail_norm.size() == before) return nullptr;
+    }
+
+    // Parse <<<grid, block[, smem]>>>
+    std::vector<std::string> cfg_parts;
+    if (!split_top_level_commas(cfg_str, cfg_parts) || cfg_parts.size() < 2 || cfg_parts.size() > 3)
+        return nullptr;
+
+    auto ck = std::make_unique<NvrtcCodeKernel>();
+    ck->n_in = static_cast<int>(cop->_inputs.size());
+    ck->n_out = static_cast<int>(cop->_outputs.size());
+    ck->in_dims = in_dims;
+    ck->out_dims = out_dims;
+
+    {
+        LaunchExprParser gp{cfg_parts[0], 0, ck->pool, ck->n_in, ck->n_out, in_dims, out_dims};
+        if (!gp.parse_dim3(ck->grid_plan)) return nullptr;
+    }
+    {
+        LaunchExprParser bp{cfg_parts[1], 0, ck->pool, ck->n_in, ck->n_out, in_dims, out_dims};
+        if (!bp.parse_dim3(ck->block_plan)) return nullptr;
+    }
+    if (cfg_parts.size() == 3) {
+        LaunchExprParser sp{cfg_parts[2], 0, ck->pool, ck->n_in, ck->n_out, in_dims, out_dims};
+        ck->smem_expr = sp.parse_expr();
+        sp.skip_ws();
+        if (ck->smem_expr < 0 || sp.pos != cfg_parts[2].size()) return nullptr;
+    }
+
+    // Rewrite `__global__ [static] void <kname>(` -> `extern "C" __global__ void jittor_code_nvrtc_k(`
+    size_t g_pos = exp_device.find("__global__");
+    bool rewritten = false;
+    while (g_pos != std::string::npos) {
+        // Check if preceded by `static`
+        size_t prefix_start = g_pos;
+        size_t back = g_pos;
+        while (back > 0 && std::isspace(static_cast<unsigned char>(exp_device[back - 1]))) --back;
+        if (back >= 6 && exp_device.compare(back - 6, 6, "static") == 0
+                && (back == 6 || !(std::isalnum(static_cast<unsigned char>(exp_device[back - 7])) || exp_device[back - 7] == '_'))) {
+            prefix_start = back - 6;
+        }
+        size_t scan = g_pos + 10;
+        std::string middle_keep;
+        bool saw_void = false;
+        size_t name_start = std::string::npos, name_end = std::string::npos;
+        while (scan < exp_device.size()) {
+            while (scan < exp_device.size() && std::isspace(static_cast<unsigned char>(exp_device[scan]))) ++scan;
+            if (exp_device.compare(scan, 6, "static") == 0
+                    && (scan + 6 >= exp_device.size()
+                        || !(std::isalnum(static_cast<unsigned char>(exp_device[scan + 6])) || exp_device[scan + 6] == '_'))) {
+                scan += 6;
+                continue;
+            }
+            if (exp_device.compare(scan, 17, "__launch_bounds__") == 0) {
+                size_t lb_start = scan;
+                scan += 17;
+                while (scan < exp_device.size() && exp_device[scan] != '(') ++scan;
+                int d = 0;
+                while (scan < exp_device.size()) {
+                    if (exp_device[scan] == '(') ++d;
+                    else if (exp_device[scan] == ')') { if (--d == 0) { ++scan; break; } }
+                    ++scan;
+                }
+                middle_keep += " " + exp_device.substr(lb_start, scan - lb_start);
+                continue;
+            }
+            if (!saw_void && exp_device.compare(scan, 4, "void") == 0
+                    && (scan + 4 >= exp_device.size()
+                        || !(std::isalnum(static_cast<unsigned char>(exp_device[scan + 4])) || exp_device[scan + 4] == '_'))) {
+                saw_void = true;
+                scan += 4;
+                continue;
+            }
+            if (saw_void) {
+                name_start = scan;
+                while (scan < exp_device.size() && (std::isalnum(static_cast<unsigned char>(exp_device[scan])) || exp_device[scan] == '_'))
+                    ++scan;
+                name_end = scan;
+                break;
+            }
+            break;
+        }
+        if (saw_void && name_start != std::string::npos && exp_device.substr(name_start, name_end - name_start) == kname) {
+            std::string replacement = "extern \"C\" __global__" + middle_keep + " void jittor_code_nvrtc_k";
+            exp_device.replace(prefix_start, name_end - prefix_start, replacement);
+            rewritten = true;
+            break;
+        }
+        g_pos = exp_device.find("__global__", g_pos + 10);
+    }
+    if (!rewritten) return nullptr;
+
+    // Assemble final NVRTC device source with input/output type typedefs.
+    std::stringstream final_src;
+    for (size_t i = 0; i < in_types.size(); ++i)
+        final_src << "typedef " << in_types[i] << " in" << i << "_type;\n";
+    for (size_t i = 0; i < out_types.size(); ++i)
+        final_src << "typedef " << out_types[i] << " out" << i << "_type;\n";
+    final_src << exp_device << "\n";
+
+    bool use_int64 = false;
+    for (const auto& kv : parse_jit_keys(jit_key)) {
+        if (kv.first == "index_t") {
+            use_int64 = (kv.second == "int64");
+            break;
+        }
+    }
+    ck->use_int64 = use_int64;
+
+    std::vector<std::string> opts;
+    if (!use_int64) {
+        opts.push_back("-DJT_NVRTC_INDEX_I32");
+    }
+    std::string math_policy = extract_math_policy(jit_key);
+    if (math_policy == "strict") {
+        opts.push_back("--fmad=false");
+        opts.push_back("--prec-div=true");
+        opts.push_back("--prec-sqrt=true");
+    } else if (math_policy == "fast" || math_policy == "default") {
+        opts.push_back("--use_fast_math");
+    }
+
+    std::string final_src_str = final_src.str();
+    std::string cache_hint = "code_" + jit_key;
+    std::string err_log;
+    auto raw = nvrtc_compile_raw_kernel(
+        final_src_str, "jittor_code_nvrtc_k", opts, cache_hint, true, &err_log);
+    if (!raw) {
+        g_nvrtc_code_fallback_count.fetch_add(1, std::memory_order_relaxed);
+        LOGv << "CodeOp NVRTC compile failed, falling back to nvcc. Log:\n" << err_log;
+        return nullptr;
+    }
+    raw->preload_if_context_active();
+    ck->final_src = std::move(final_src_str);
+    ck->compile_opts = std::move(opts);
+    ck->cache_key_hint = std::move(cache_hint);
+    ck->raw = std::move(raw);
+    const NvrtcCodeKernel* raw_ptr = ck.release(); // process-lifetime, matching jit_ops
+    g_nvrtc_code_kernels.set(jit_key, raw_ptr);
+    cop->nvrtc_code_kernel = raw_ptr;
+    g_nvrtc_code_compile_count.fetch_add(1, std::memory_order_relaxed);
+    return &nvrtc_code_op_entry;
+#else
+    (void)op; (void)jit_key;
+    return nullptr;
+#endif
 }
 
 } // namespace jittor

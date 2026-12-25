@@ -203,6 +203,11 @@ def discover_write_entry_points():
     found = {}
     for path in _sources():
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        aliases = {item.asname for node in ast.walk(tree) if isinstance(node, ast.Import)
+                   for item in node.names if item.name == "sys" and item.asname}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name) and node.id in aliases:
+                node.id = "sys"
         owner_of = _enclosing_function_names(tree)
         relative = path.relative_to(ROOT).as_posix()
         for node in ast.walk(tree):
@@ -249,6 +254,8 @@ def test_local_memo_detection_does_not_exempt_module_table_aliases():
 C = "compat/"
 
 CLASSIFIED = {
+    (C + "torch/installers/utilities.py", "_hub_import_scope", "sys.path"): "runtime",
+    (C + "torch/installers/utilities.py", "_hub_import_scope", "sys.modules"): "runtime",
     # ---- the ledger itself -------------------------------------------------
     (C + "transaction.py", "mutate_flag", "flags"): "ledger",
     (C + "transaction.py", "set_flag", "flags"): "ledger",
@@ -279,15 +286,14 @@ CLASSIFIED = {
 
     # ---- runtime requests, not installation steps --------------------------
     # torch.backends.cuda.matmul.allow_tf32 = True and friends.
-    # Module.to(device="cuda") turns CUDA on because the caller asked, after the
-    # install has finished.
-    (C + "torch/installers/nn/module_methods.py", "_module_to", "flags"): "runtime",
     # Scoped: the autocast region records jt.flags.amp_reg on the way in
     # (`baseline_reg`) and puts it back when the last region closes, so this is
     # the caller's own request with a scope, not install state. grad.py used to
     # be here for the same reason and is not any more: its __enter__/__exit__
     # delegate to a jt.flag_scope instead of writing the flag themselves.
     (C + "torch/amp.py", "_refresh_amp_register", "flags"): "runtime",
+    # torch.set_grad_enabled / torch.autograd.set_grad_enabled runtime grad toggle.
+    (C + "torch/installers/core.py", "_set_no_grad_flag", "flags"): "runtime",
     # node_order is set and restored inside one optimizer step.
     (C + "torch/optimizer_adam.py", "_adam_step", "flags"): "runtime",
     (C + "torch/optimizer_api.py", "_step_with_closure", "flags"): "runtime",

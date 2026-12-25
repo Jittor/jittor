@@ -695,6 +695,61 @@ class TestFusedAttentionF32(unittest.TestCase):
         peak = jt.core.device_memory_peak(0) - base
         self.assertLess(peak, scores / 8, "peaked at %.0f MiB" % (peak / 2**20))
 
+    def test_packed_qkv_backward_checks_smem_and_has_low_smem_fallback(self):
+        call = self.kernel._Call(
+            0.125, False, self.kernel._mask_layout(None, (1, 2, 3, 3)),
+            (True, True, True), 0.0, 1, packed_qkv=True,
+        )
+        src = self.kernel._backward_launch(32, call)
+        self.assertIn(
+            "cudaFuncSetAttribute(fn64, cudaFuncAttributeMaxDynamicSharedMemorySize, mea_bwd::BWD64_SMEM) == cudaSuccess",
+            src,
+        )
+        self.assertIn("mea_bwd::backward<32,", src)
+
+    def test_packed_qkv_training_preserves_individual_view_gradients(self):
+        packed = jt.array(np.zeros((1, 3, 3, 2, 32), dtype=np.float32)).start_grad()
+        packed.sync()
+        q, k, v = [packed[:, :, i, :, :]._storage_permute((0, 2, 1, 3)) for i in range(3)]
+        self.assertIsNotNone(self.kernel._packed_qkv_root_for_training(q, k, v))
+        out = self.kernel._fused_attention_f32(q, k, v)
+        dq, dk, dv = jt.grad(out.sum(), [q, k, v])
+        np.testing.assert_allclose(dv.numpy(), np.ones((1, 2, 3, 32), dtype=np.float32), atol=1e-5)
+        np.testing.assert_allclose(dq.numpy(), np.zeros((1, 2, 3, 32), dtype=np.float32), atol=1e-5)
+        np.testing.assert_allclose(dk.numpy(), np.zeros((1, 2, 3, 32), dtype=np.float32), atol=1e-5)
+        dpacked = jt.grad(out.sum(), packed)
+        np.testing.assert_allclose(dpacked.numpy()[:, :, 2, :, :], np.ones((1, 3, 2, 32), dtype=np.float32), atol=1e-5)
+
+    def test_singleton_key_row_has_exact_zero_score_gradient(self):
+        # Different FP32 cancellation orders between row_delta_fused and backward_d64
+        # must never produce a nonzero score gradient when a row has one visible key.
+        e = np.zeros((1, 1, 1, 64), dtype=np.float32)
+        e[..., 0] = 1.0
+        values = np.zeros_like(e)
+        values[..., [0, 4, 8]] = [2**25, -(2**25), 1.0]
+        for keep_graph in (0, 1):
+            with jt.flag_scope(keep_graph=keep_graph):
+                q, k, v = [jt.array(x).start_grad() for x in (e, e, values)]
+                out = self.kernel._fused_attention_f32(q, k, v, scale=1.0)
+                dq, dk, dv = jt.grad(out.sum(), [q, k, v])
+                np.testing.assert_array_equal(dq.numpy(), np.zeros_like(e))
+                np.testing.assert_array_equal(dk.numpy(), np.zeros_like(e))
+                np.testing.assert_array_equal(dv.numpy(), np.ones_like(e))
+
+        # Sibling: multi-key masked row where only one key is visible at row > 0.
+        e2 = np.zeros((1, 1, 8, 64), dtype=np.float32)
+        e2[..., 0] = 1.0
+        v2 = np.zeros_like(e2)
+        v2[..., [0, 4, 8]] = [2**25, -(2**25), 1.0]
+        mask = np.zeros((1, 1, 8, 8), dtype=bool)
+        mask[0, 0, :, 0] = True
+        with jt.flag_scope(keep_graph=1):
+            q, k, v = [jt.array(x).start_grad() for x in (e2, e2, v2)]
+            out = self.kernel._fused_attention_f32(q, k, v, attn_mask=jt.array(mask), scale=1.0)
+            dq, dk = jt.grad(out.sum(), [q, k])
+            np.testing.assert_array_equal(dq.numpy(), np.zeros_like(e2))
+            np.testing.assert_array_equal(dk.numpy(), np.zeros_like(e2))
+
 
 if __name__ == "__main__":
     unittest.main()

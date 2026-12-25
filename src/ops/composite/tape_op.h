@@ -40,6 +40,11 @@ struct GradCallback {
 };
 
 struct TapeOp final : Op {
+    static constexpr bool accepts_storage_strides = true;
+    bool input_layout_unresolved = false;
+    bool has_unresolved_storage_layout() const override {
+        return needs_shape_reinfer() && input_layout_unresolved;
+    }
     TapeOp(Var* x);
     
     const char* name() const override { return "tape"; }

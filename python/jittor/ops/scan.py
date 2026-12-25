@@ -2,8 +2,9 @@
 
 import numpy as np
 import collections as _collections
+from functools import wraps as _wraps
 from .._core.function import Function
-from .._runtime.dispatch import select_kernel, try_dispatch
+from .._runtime.dispatch import backend_op, select_kernel, try_dispatch
 
 def _prod(x,dim=0):
     import jittor as jt
@@ -28,9 +29,7 @@ def numpy_cumsum(x, dim=None):
         out = data['outputs'][0]
         np.cumsum(np.flip(dout, dim), axis=dim, out=out)
         np.copyto(out, np.flip(out, dim))
-    if (dim == None):
-        dim = -1
-    assert(dim >= -1 and dim < len(x.shape))
+    dim = _cumsum_dim(dim, len(x.shape))
     return jt.numpy_code(x.shape, x.dtype, [x], cumsum_forward, [cumsum_backward])
 
 
@@ -39,30 +38,26 @@ def cub_cumsum(x, dim=None):
 
         This function should not be called directly. Instead, jittor.misc.cumsum is recommended.
     '''
-    from jittor.backends.cuda.kernels.misc.tensor_ops import (
-        _repeat_interleave_dim0_cuda, _stack_no_grad_cuda_fast,
-        _unbind_no_grad_cuda_fast, _unique_code_cuda, _scan_2d_cuda,
-    )
-    result = try_dispatch("tensor.cumsum", x, -1 if dim is None else dim)
+    from jittor.backends.cuda.kernels.misc.tensor_ops import _scan_2d_cuda
+
+    # Strided kernels split the shape on either side of a canonical axis.
+    dim = _cumsum_dim(dim, x.ndim)
+    if x.ndim == 0 or x.numel() == 0:
+        return x.clone()
+    result = try_dispatch("tensor.cumsum", x, dim)
     if result is not None:
         return result
-    if (dim == None):
-        dim = -1
-    assert(dim >= -1 and dim < len(x.shape))
-    shape = list(x.shape)
-    if (dim != -1 and dim != len(shape) - 1):
-        order = list(range(len(shape)))
-        order[dim], order[-1] = order[-1], order[dim]
-        shape[dim], shape[-1] = shape[-1], shape[dim]
-        x = x.permute(order)
-    if (len(shape) > 2):
+
+    last = x.ndim - 1
+    if dim != last:
+        x = x.transpose(dim, last)
+    shape = x.shape
+    if len(shape) > 2:
         x = x.reshape([-1, shape[-1]])
     x = _scan_2d_cuda(x, False)
-    if (len(shape) > 2):
+    if len(shape) > 2:
         x = x.reshape(shape)
-    if (dim != -1 and dim != len(shape) - 1):
-        x = x.permute(order)
-    return x
+    return x.transpose(dim, last) if dim != last else x
 
 
 def _cumsum_dim(dim, ndim):
@@ -173,19 +168,39 @@ class _Cumsum(Function):
 _JT_SCAN = None
 _CUDA_EAGER_SCAN = None
 _CUDA_EAGER_CUMMINMAX = None
+_BACKEND_SCAN = None
+_BACKEND_CUMMINMAX = None
 _SCAN_BOUND = False
 
 
 def _ensure_scan_bindings():
-    global _JT_SCAN, _CUDA_EAGER_SCAN, _CUDA_EAGER_CUMMINMAX, _SCAN_BOUND
+    global _JT_SCAN, _CUDA_EAGER_SCAN, _CUDA_EAGER_CUMMINMAX, _BACKEND_SCAN, _BACKEND_CUMMINMAX, _SCAN_BOUND
     if not _SCAN_BOUND:
         import jittor as jt
         _JT_SCAN = jt
         _CUDA_EAGER_SCAN = getattr(jt.core, "_cuda_eager_scan", None)
         _CUDA_EAGER_CUMMINMAX = getattr(jt.core, "_cuda_eager_cumminmax", None)
+        _BACKEND_SCAN = backend_op("scan")
+        _BACKEND_CUMMINMAX = backend_op("cumminmax")
         _SCAN_BOUND = True
 
 
+def _preserve_scan_grad(scan):
+    # A scan depends only on x. Native temporaries (concat destinations,
+    # extrema sentinels and custom Function tapes) can otherwise introduce
+    # gradients even when the input is stopped.
+    @_wraps(scan)
+    def wrapped(x, dim=None):
+        if not _SCAN_BOUND:
+            _ensure_scan_bindings()
+        if not _JT_SCAN.flags.no_grad and not x.requires_grad:
+            with _JT_SCAN.no_grad():
+                return scan(x, dim)
+        return scan(x, dim)
+    return wrapped
+
+
+@_preserve_scan_grad
 def cumsum(x, dim=None):
     '''
     Parameters:
@@ -201,18 +216,22 @@ def cumsum(x, dim=None):
     ``jt.flags.use_cuda``: CUB on CUDA and a numpy host callback on CPU, with a
     gradient rule each and a ``dim`` guard each.
     '''
-    if not _SCAN_BOUND:
-        _ensure_scan_bindings()
     jt = _JT_SCAN
     dim = _cumsum_dim(dim, x.ndim)
-    if _CUDA_EAGER_SCAN is not None:
-        eager = _CUDA_EAGER_SCAN(x, dim, False)
-        if eager is not None:
-            return eager
+    if isinstance(x, jt.Var) and x.ndim > 0 and x.numel() > 0:
+        if _CUDA_EAGER_SCAN is not None and (jt.flags.no_grad or x.is_stop_grad()):
+            res = _CUDA_EAGER_SCAN(x, int(dim), False)
+            if res is not None:
+                return res
+        res = _BACKEND_SCAN(x, int(dim), False)
+        if res is not None:
+            return res
     result = try_dispatch("tensor.cumsum", x, dim)
     if result is not None:
         return result
     shape = list(x.shape)
+    if len(shape) == 0:
+        return x.clone()
     last = max(len(shape) - 1, 0)
     order = None
     if dim != last:
@@ -238,48 +257,52 @@ def cumsum(x, dim=None):
     return y
 
 
-def cumprod(x,dim=None):
-    # Sign-aware cumulative product. The old exp(cumsum(log(x))) returns NaN for any
-    # NEGATIVE element (log of a negative) -- torch handles signs. Split into magnitude
-    # and a running sign parity: cumprod = (-1)^(#negatives so far) * exp(cumsum(log|x|)).
-    # Zeros are masked out (mag clamped to 1 for the log so we never hit log(0)=-inf,
-    # which can trip jittor's inf/nan JIT codegen; positions at/after the first zero are
-    # forced to 0). Reduces to the old behaviour for all-positive input.
-    if not _SCAN_BOUND:
-        _ensure_scan_bindings()
+@_preserve_scan_grad
+def cumprod(x, dim=None):
+    """Inclusive cumulative product along dim."""
     jt = _JT_SCAN
     dim = _cumsum_dim(dim, x.ndim)
-    if x.numel() == 0:
+    if x.ndim == 0 or x.numel() == 0:
         return x.clone()
-    if _CUDA_EAGER_SCAN is not None:
-        eager = _CUDA_EAGER_SCAN(x, dim, True)
-        if eager is not None:
-            return eager
+    can_scan = isinstance(x, jt.Var) and x.ndim > 0 and x.numel() > 0
+    if can_scan and (x.is_finished or str(x.dtype) not in ("float32", "torch.float32")):
+        res = _BACKEND_SCAN(x, int(dim), True)
+        if res is not None:
+            return res
     result = try_dispatch("tensor.cumprod", x, dim)
     if result is not None:
         return result
-    mag = jt.abs(x)
-    is_zero = (mag == 0)
-    mag_safe = jt.ternary(is_zero, jt.ones_like(mag), mag)
-    mag_cp = jt.exp(jt.misc.cumsum(jt.log(mag_safe), dim=dim))
-    zero_seen = jt.misc.cumsum(is_zero.int32(), dim=dim) > 0
-    mag_cp = jt.ternary(zero_seen, jt.zeros_like(mag_cp), mag_cp)
-    sign = (
-        1 - 2 * (jt.misc.cumsum((x < 0).int32(), dim=dim) % 2)
-    ).float32()
-    out = sign * mag_cp
-    # Back to the input's dtype for the two half types. `jt.exp` is on the
-    # white list (`src/type/nano_string.cc`) so it answers in float32 whatever
-    # it was given, and `sign` is float32 outright, so a float16 input came out
-    # of here as a float32 -- a silent widening in the middle of a half model,
-    # where torch 2.13 returns float16 for a float16 input on both devices.
-    # The narrowing also restores torch's overflow: the magnitudes are carried
-    # through exp/log in float32, so a product that leaves float16's range came
-    # back finite here where torch gives `inf`.
+    if can_scan:
+        res = _BACKEND_SCAN(x, int(dim), True)
+        if res is not None:
+            return res
+    # Exact O(log L) Hillis-Steele parallel prefix product: preserves exact
+    # forward values and arbitrary-order derivatives at zeros, negatives,
+    # integers, and complex inputs without log/exp rounding or zero-masking
+    # gradient loss.
     from jittor._core.dtypes import dtype_name as _dtype_name
-    if _dtype_name(x.dtype) in ("float16", "bfloat16"):
-        return out.cast(x.dtype)
-    return out
+    from jittor._core.var import device_scope_like
+    L = int(x.shape[dim])
+    if L <= 1:
+        return x.clone()
+    dname = _dtype_name(x.dtype)
+    is_complex = dname in ("complex64", "complex128")
+    one_dtype = ("float32" if dname == "complex64" else "float64") if is_complex else x.dtype
+    y = x
+    step = 1
+    with device_scope_like(x, prefer_reference=True):
+        while step < L:
+            pad_shape = list(y.shape)
+            pad_shape[dim] = step
+            ones = jt.ones(pad_shape, dtype=one_dtype).stop_grad()
+            if is_complex:
+                ones = ones.cast(y.dtype).stop_grad()
+            sl = [slice(None)] * y.ndim
+            sl[dim] = slice(0, L - step)
+            shifted = jt.concat([ones, y[tuple(sl)]], dim=dim)
+            y = y * shifted
+            step *= 2
+    return y
 
 
 _CumMax = _collections.namedtuple("cummax", ["values", "indices"])
@@ -290,23 +313,36 @@ def _cummax_min(x, dim, is_max):
     ''' prefix max/min + argmax/argmin along dim. Uses O(L) precompiled CUDA
     warp/fiber scan on materialized CUDA float32 inputs, falling back to O(L^2)
     masked reduction for training/CPU/other dtypes. '''
-    if not _SCAN_BOUND:
-        _ensure_scan_bindings()
     jt = _JT_SCAN
     if dim is None:
         dim = x.ndim - 1
     d = dim if dim >= 0 else dim + x.ndim
-    if _CUDA_EAGER_CUMMINMAX is not None:
-        eager = _CUDA_EAGER_CUMMINMAX(x, int(d), not is_max)
-        if eager is not None:
-            return eager
+    if isinstance(x, jt.Var) and x.ndim > 0 and x.numel() > 0:
+        if not is_max:
+            from .._runtime.dispatch import try_dispatch
+            fast = try_dispatch("tensor.cummin", x, int(d))
+            if fast is not None:
+                return fast[0], fast[1]
+        res = _BACKEND_CUMMINMAX(x, int(d), not is_max)
+        if res is not None:
+            return res[0], res[1]
     from jittor._core.var import device_scope_like
+    from jittor._core.dtypes import dtype_name as _dtype_name
+    import math as _math
+    import numpy as _np
+    dt_name = _dtype_name(x.dtype)
     perm = [k for k in range(x.ndim) if k != d] + [d]      # move dim d to last
     xt = x.permute(perm)
     L = xt.shape[-1]
     tgt = list(xt.shape[:-1]) + [L, L]
     xe = xt.unsqueeze(-2).broadcast(tgt)                   # [...,i,j] = xt[...,j]
-    sentinel = -3.4e38 if is_max else 3.4e38
+    if dt_name in ("float16", "bfloat16", "float32", "float64"):
+        sentinel = -_math.inf if is_max else _math.inf
+    elif dt_name == "bool":
+        sentinel = False if is_max else True
+    else:
+        info = _np.iinfo(getattr(_np, dt_name))
+        sentinel = int(info.min if is_max else info.max)
     backend = getattr(xt, "placement_backend", -1)
     placement_token = None
     if backend >= 0:
@@ -317,7 +353,7 @@ def _cummax_min(x, dim, is_max):
             ii = jt.index((L, L), dim=0)
             jj = jt.index((L, L), dim=1)
             mask = (jj <= ii).broadcast(tgt)                   # valid where j<=i
-            sval = jt.array(sentinel).cast(xt.dtype).broadcast(tgt)
+            sval = jt.array(sentinel, dtype=dt_name).broadcast(tgt)
             masked = jt.ternary(mask, xe, sval)
             # NB: native jt.argmax returns (indices, values); the torch_compat layer overrides
             # it to indices-only, and overrides Var.max/min to return a (values, indices)
@@ -331,6 +367,16 @@ def _cummax_min(x, dim, is_max):
                 vals = _vals(masked.max(dim=-1)); idxs = _argidx(jt.argmax(masked, -1))
             else:
                 vals = _vals(masked.min(dim=-1)); idxs = _argidx(jt.argmin(masked, -1))
+            # For floating-point inputs, propagate NaNs (matching PyTorch cummax/cummin).
+            if dt_name in ("float16", "bfloat16", "float32", "float64"):
+                nan_mask = jt.isnan(xe) & mask
+                has_nan = nan_mask.any(dim=-1)
+                nan_val = jt.full_like(vals, float("nan"))
+                vals = jt.ternary(has_nan, nan_val, vals)
+                # First NaN index along j <= i
+                nan_pos = jt.ternary(nan_mask, jj.broadcast(tgt), jt.full(tgt, L, dtype="int32"))
+                first_nan = _vals(nan_pos.min(dim=-1))
+                idxs = jt.ternary(has_nan, first_nan.cast(idxs.dtype), idxs)
             inv = [0] * x.ndim
             for newpos, oldpos in enumerate(perm):
                 inv[oldpos] = newpos
@@ -340,12 +386,14 @@ def _cummax_min(x, dim, is_max):
             jt.core._reset_tensor_placement(placement_token)
 
 
+@_preserve_scan_grad
 def cummax(x, dim=None):
     ''' torch's cummax(input, dim) -> namedtuple(values, indices). '''
     v, i = _cummax_min(x, dim, True)
     return _CumMax(v, i)
 
 
+@_preserve_scan_grad
 def cummin(x, dim=None):
     ''' torch's cummin(input, dim) -> namedtuple(values, indices). '''
     v, i = _cummax_min(x, dim, False)

@@ -154,6 +154,78 @@ class _Strided(nn.Module):
             return h.transpose(1, 0)
 
 
+class TestCaptureFinalizers(unittest.TestCase):
+    def test_collection_inherits_but_does_not_modify_the_callers_context(self):
+        import gc
+        import weakref
+        from contextvars import ContextVar
+        from jittor._runtime.graphed_module import GraphedModule
+        from jittor._runtime.step_capture import StepCapture
+
+        marker = ContextVar("replay_cleanup")
+        for owner in (GraphReplay, StepCapture, GraphedModule):
+            with self.subTest(owner=owner.__name__):
+                observed = []
+
+                class Capture(owner):
+                    def invalidate(self):
+                        super().invalidate()
+                        observed.append(marker.get())
+                        # Model the context write made by a nested frontend
+                        # binding, without depending on a particular GC tick.
+                        marker.set("cleanup")
+
+                token = marker.set("caller")
+                try:
+                    capture = Capture(_Net())
+                    object.__setattr__(capture, "_cycle", capture)
+                    reference = weakref.ref(capture)
+                    del capture
+                    gc.collect()
+                    self.assertIsNone(reference())
+                    self.assertEqual(observed, ["caller"])
+                    self.assertEqual(marker.get(), "caller")
+                finally:
+                    marker.reset(token)
+
+    def test_invalidate_restores_use_cuda_and_device_id_when_cpu_caller_has_nonzero_device_id(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        class FakeFlags:
+            def __init__(self):
+                self.keep_graph = 0
+                self.use_cuda = 0
+                self.device_id = 1
+                self.history = []
+
+            def __setattr__(self, name, value):
+                super().__setattr__(name, value)
+                if name in ("use_cuda", "device_id", "keep_graph") and "history" in self.__dict__:
+                    self.history.append((name, value))
+
+        class FakeOutput:
+            is_finished = False
+            released = False
+
+            def _release_kept(self):
+                self.released = True
+
+        fake_flags = FakeFlags()
+        out = FakeOutput()
+        cap = SimpleNamespace(outputs=[out], use_cuda=1, device_id=0)
+        replay = GraphReplay(_Net())
+        replay._capture = cap
+        synced = []
+        with patch.object(jt, "flags", fake_flags),              patch.object(jt, "sync", side_effect=lambda pending, *a: synced.append((fake_flags.use_cuda, fake_flags.device_id))):
+            replay.invalidate()
+        self.assertTrue(out.released)
+        self.assertEqual(synced, [(1, 0)])
+        self.assertEqual(fake_flags.use_cuda, 0)
+        self.assertEqual(fake_flags.device_id, 1)
+        self.assertEqual(fake_flags.keep_graph, 0)
+
+
 @_test_preserve_policy(jt, 'keep_graph', 'auto_graph_replay')
 class TestGraphReplay(unittest.TestCase):
 
@@ -630,6 +702,27 @@ class TestGraphReplay(unittest.TestCase):
         self.assertGreaterEqual(steps[0].stats["replayed"], 8)
         steps[0].invalidate()
 
+    def test_stateful_warmup_rejects_unsupported_results_before_capture(self):
+        from fractions import Fraction
+
+        class MixedOutput(nn.Module):
+            def execute(self, x, cache):
+                return x + cache.keys, {"scale": Fraction(1, 3)}
+
+        class Cache:
+            pass
+
+        model, cache = MixedOutput(), Cache()
+        cache.keys = jt.ones((2, 8)).sync()
+        with jt.flag_scope(auto_graph_replay=1), jt.no_grad():
+            for x in self.feed:
+                value, metadata = model(x, cache)
+                np.testing.assert_allclose(value.numpy(), x.numpy() + 1)
+                self.assertEqual(metadata["scale"], Fraction(1, 3))
+        self.assertEqual(self._stateful_steps(model), [])
+        entry, = model.__dict__["_auto_graph_replay"].entries.values()
+        self.assertIn("Fraction", entry.refused)
+
     def test_the_automatic_policy_replays_a_call_that_updates_its_cache_in_place(self):
         # Transformers' static-cache decode: the same cache object every step,
         # whose tensors the step writes in place. Captured as a step, the
@@ -805,6 +898,186 @@ class TestGraphReplay(unittest.TestCase):
         replay = graph_replay(self.model, self.feed[0])
         replay(self.feed[1])
         self.assertEqual(jt.flags.keep_graph, 0)
+
+    def test_reassigned_buffer_parameter_and_container_bindings_are_noticed(self):
+        # Replacing an attribute or container slot with a fresh Var/Module leaves
+        # the old captured holder intact; replay must guard current bindings too.
+        class _Rebindable(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("bias", jt.array([2.0]).stop_grad())
+                self.weights = nn.ParameterList([jt.array([1.0])])
+                self.layers = nn.Sequential(nn.Linear(1, 1))
+                self.layers[0].weight.assign(jt.ones((1, 1)))
+                self.layers[0].bias.assign(jt.zeros((1,)))
+                self.drop = nn.Dropout(p=1.0).eval()
+                self.extra = None
+                self.tag = 1
+
+            def execute(self, x):
+                y = self.layers(self.drop(x)) * self.weights[0] + self.bias
+                if self.extra is not None:
+                    y = y + self.extra
+                if hasattr(self, "added"):
+                    y = y + self.added
+                return y
+
+        x = jt.array([[1.0]])
+        x.sync(True, False)
+        model = _Rebindable()
+        replay = graph_replay(model, x)
+        try:
+            np.testing.assert_allclose(replay(x).numpy(), [[3.0]], rtol=1e-5)
+
+            # 1. Reassign registered buffer attribute with a fresh Var.
+            before = replay.stats["captured"]
+            model.bias = jt.array([5.0]).stop_grad()
+            np.testing.assert_allclose(replay(x).numpy(), [[6.0]], rtol=1e-5)
+            self.assertGreater(replay.stats["captured"], before)
+
+            # 2. Reassign ParameterList slot with a fresh Var.
+            before = replay.stats["captured"]
+            model.weights[0] = jt.array([3.0])
+            np.testing.assert_allclose(replay(x).numpy(), [[8.0]], rtol=1e-5)
+            self.assertGreater(replay.stats["captured"], before)
+
+            # 3. Reassign Sequential layer with a fresh submodule.
+            before = replay.stats["captured"]
+            new_linear = nn.Linear(1, 1)
+            new_linear.weight.assign(jt.full((1, 1), 2.0))
+            new_linear.bias.assign(jt.zeros((1,)))
+            model.layers[0] = new_linear
+            np.testing.assert_allclose(replay(x).numpy(), [[11.0]], rtol=1e-5)
+            self.assertGreater(replay.stats["captured"], before)
+
+            # 4. Replace None attribute with a Var.
+            before = replay.stats["captured"]
+            model.extra = jt.array([10.0]).stop_grad()
+            np.testing.assert_allclose(replay(x).numpy(), [[21.0]], rtol=1e-5)
+            self.assertGreater(replay.stats["captured"], before)
+
+            # 5. Delete an unrelated attribute while adding a brand-new Var attribute
+            #    so len(model.__dict__) stays unchanged.
+            before = replay.stats["captured"]
+            del model.tag
+            model.added = jt.array([4.0]).stop_grad()
+            np.testing.assert_allclose(replay(x).numpy(), [[25.0]], rtol=1e-5)
+            self.assertGreater(replay.stats["captured"], before)
+
+            # 6. Toggle a child submodule's training mode directly.
+            before = replay.stats["captured"]
+            model.drop.train()
+            np.testing.assert_allclose(replay(x).numpy(), [[19.0]], rtol=1e-5)
+            self.assertGreater(replay.stats["captured"], before)
+        finally:
+            replay.invalidate()
+
+        # Automatic replay (stateless GraphReplay and stateful _PolicyStep) must
+        # also notice reassigned buffer attributes.
+        auto_model = _Buffered()
+        with jt.flag_scope(auto_graph_replay=1), jt.no_grad():
+            for _ in range(4):
+                np.testing.assert_allclose(auto_model(self.feed[0]).numpy(),
+                                           self.feed[0].numpy(), rtol=1e-5)
+            self.assertIsNotNone(auto_model.__dict__["_auto_graph_replay"].replay)
+            auto_model.scale = jt.full((8,), 4.0).stop_grad()
+            np.testing.assert_allclose(auto_model(self.feed[0]).numpy(),
+                                       self.feed[0].numpy() * 4.0, rtol=1e-5)
+            if auto_model.__dict__["_auto_graph_replay"].replay is not None:
+                auto_model.__dict__["_auto_graph_replay"].replay.invalidate()
+
+        policy_model, cache = _Buffered(), _KVCache()
+        with jt.flag_scope(auto_graph_replay=1), jt.no_grad():
+            for i in range(6):
+                np.testing.assert_allclose(policy_model(self.feed[i % len(self.feed)], cache=cache).numpy(),
+                                           self.feed[i % len(self.feed)].numpy(), rtol=1e-5)
+            steps = self._stateful_steps(policy_model)
+            self.assertEqual(len(steps), 1)
+            before = steps[0].stats["captured"]
+            policy_model.scale = jt.full((8,), 5.0).stop_grad()
+            np.testing.assert_allclose(policy_model(self.feed[1], cache=cache).numpy(),
+                                       self.feed[1].numpy() * 5.0, rtol=1e-5)
+            self.assertGreater(steps[0].stats["captured"], before)
+            steps[0].invalidate()
+
+    def test_aliased_arguments_preserve_identity_and_guard_signature(self):
+        class _AliasBranch(nn.Module):
+            def execute(self, a, b):
+                return a + 1.0 if a is b else a - 1.0
+
+        class _NestedAlias(nn.Module):
+            def execute(self, pair, mapping):
+                same_pair = pair[0] is pair[1]
+                same_map = mapping["left"] is mapping["right"]
+                return pair[0] + (10.0 if same_pair else 1.0) + (20.0 if same_map else 2.0)
+
+        x = jt.array([3.0]).stop_grad()
+        y = jt.array([3.0]).stop_grad()
+        jt.sync([x, y], True, False)
+
+        rep = graph_replay(_AliasBranch())
+        try:
+            np.testing.assert_allclose(rep(x, x).numpy(), [4.0])
+            np.testing.assert_allclose(rep(x, x).numpy(), [4.0])
+            self.assertEqual(rep.stats["captured"], 1)
+            np.testing.assert_allclose(rep(x, y).numpy(), [2.0])
+            np.testing.assert_allclose(rep(x, y).numpy(), [2.0])
+            self.assertEqual(rep.stats["captured"], 2)
+            np.testing.assert_allclose(rep(x, x).numpy(), [4.0])
+            self.assertEqual(rep.stats["captured"], 3)
+        finally:
+            rep.invalidate()
+
+        nested = graph_replay(_NestedAlias())
+        try:
+            np.testing.assert_allclose(nested([x, x], {"left": x, "right": x}).numpy(), [33.0])
+            np.testing.assert_allclose(nested([x, x], {"left": x, "right": x}).numpy(), [33.0])
+            np.testing.assert_allclose(nested([x, y], {"left": x, "right": y}).numpy(), [6.0])
+            np.testing.assert_allclose(nested([x, x], {"left": x, "right": y}).numpy(), [15.0])
+        finally:
+            nested.invalidate()
+
+    def test_inplace_argument_mutation_refuses_graph_replay(self):
+        class _MutateArg(nn.Module):
+            def execute(self, x):
+                x.assign(x + 1.0)
+                return x * 2.0
+
+        rep = graph_replay(_MutateArg())
+        try:
+            for val in (0.0, 2.0, 4.0):
+                arg = jt.array([val]).stop_grad()
+                out = rep(arg)
+                np.testing.assert_allclose(arg.numpy(), [val + 1.0])
+                np.testing.assert_allclose(out.numpy(), [(val + 1.0) * 2.0])
+            self.assertIsNotNone(rep.refused)
+            self.assertEqual(rep.stats["replayed"], 0)
+        finally:
+            rep.invalidate()
+
+    def test_layernorm_linear_follows_each_input_under_keep_graph(self):
+        class _NormLinear(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.norm = nn.LayerNorm(8)
+                self.lin = nn.Linear(8, 8)
+
+            def execute(self, x):
+                return self.lin(self.norm(x))
+
+        model = _NormLinear().eval()
+        with jt.no_grad(), jt.flag_scope(auto_graph_replay=0):
+            want = [model(f).numpy().copy() for f in self.feed]
+        replay = graph_replay(model)
+        try:
+            got = [replay(f).numpy().copy() for f in self.feed]
+            for actual, expected in zip(got, want):
+                np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-5)
+            self.assertEqual(len({g.tobytes() for g in got}), len(self.feed))
+            self.assertIsNone(replay.refused)
+            self.assertGreaterEqual(replay.stats["replayed"], len(self.feed))
+        finally:
+            replay.invalidate()
 
 
 # `check_accelerator(...).enabled`, not `machine_has_accelerator`: the

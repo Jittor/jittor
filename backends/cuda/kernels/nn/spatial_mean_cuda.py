@@ -10,54 +10,56 @@ from jittor.nn.functional._layout import channels_last_source
 
 
 def _supports_spatial_mean(x, keepdim=False):
-    if len(x.shape) != 4 or _output_requires_grad(x):
+    if x.ndim != 4 or _output_requires_grad(x):
+        return False
+    raw = tuple(int(s) for s in x.uncertain_shape)
+    if any(s < 0 for s in raw):
         return False
     if dtype_name(x.dtype) != "float32" and jt.flags.amp_reg & jt.amp_flags.reduce16_no_fp32_acc:
         return False
-    n, c, h, w = map(int, x.shape)
-    return n > 0 and c > 0 and 32 <= h * w <= 16384 and int(x.numel()) < 2**31
+    n, c, h, w = raw
+    return n > 0 and c > 0 and 32 <= h * w <= 16384 and n * c * h * w < 2**31
 
 
-@lru_cache(maxsize=256)
-def _spatial_source(rows, spatial, low_precision):
+@lru_cache(maxsize=32)
+def _spatial_source_template(vector, split, rows_per_block, low_precision):
     # Four independent accumulators retain a reproducible FP32 reduction tree.
     # A warp handles each short row; long rows use all sixteen warps, folding
     # each warp before the shared-memory fold. No atomic summation is needed.
-    vector = spatial >= 128
-    split = spatial >= 8192
+    # Shape extents (rows, spatial) are passed at runtime so varying batch sizes
+    # and resolutions reuse a single compiled kernel.
     stride = 512 if split else 32
-    rows_per_block = 1 if split else (4 if low_precision and rows < 512 else 16)
     warps = 16 if split else rows_per_block
-    scale = f"1.f / {spatial}" if low_precision else "1.f"
-    finish_scale = "1.f" if low_precision else f"float({rows}) / float({rows * spatial})"
+    scale_expr = "1.f / float(spatial)" if low_precision else "1.f"
+    finish_scale_expr = "1.f" if low_precision else "float(rows) / float((long long)rows * spatial)"
     return f'''
-    __global__ static void jt_spatial_mean(const in0_type* x, out0_type* y) {{
+    __global__ static void jt_spatial_mean(const in0_type* x, out0_type* y, int rows, int spatial) {{
         __shared__ float shared[512];
         int lane = threadIdx.x, warp = threadIdx.y;
         int row = blockIdx.x * {rows_per_block} + ({0 if split else 'warp'});
         float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
         int idx = lane + {32 if split else 0} * warp;
-        if (row < {rows}) {{
-            const in0_type* input = x + (long long)row * {spatial};
-            constexpr float scale = {scale};
+        if (row < rows) {{
+            const in0_type* input = x + (long long)row * spatial;
+            const float scale = {scale_expr};
             if ({int(vector)}) {{
-                for (; idx * 4 + 3 < {spatial}; idx += {stride}) {{
+                for (; idx * 4 + 3 < spatial; idx += {stride}) {{
                     a0 += float(input[idx * 4]) * scale;
                     a1 += float(input[idx * 4 + 1]) * scale;
                     a2 += float(input[idx * 4 + 2]) * scale;
                     a3 += float(input[idx * 4 + 3]) * scale;
                 }}
             }} else {{
-                for (; idx + 3 * {stride} < {spatial}; idx += 4 * {stride}) {{
+                for (; idx + 3 * {stride} < spatial; idx += 4 * {stride}) {{
                     a0 += float(input[idx]) * scale;
                     a1 += float(input[idx + {stride}]) * scale;
                     a2 += float(input[idx + 2 * {stride}]) * scale;
                     a3 += float(input[idx + 3 * {stride}]) * scale;
                 }}
-                if (idx < {spatial}) a0 += float(input[idx]) * scale;
-                if (idx + {stride} < {spatial}) a1 += float(input[idx + {stride}]) * scale;
-                if (idx + 2 * {stride} < {spatial}) a2 += float(input[idx + 2 * {stride}]) * scale;
-                if (idx + 3 * {stride} < {spatial}) a3 += float(input[idx + 3 * {stride}]) * scale;
+                if (idx < spatial) a0 += float(input[idx]) * scale;
+                if (idx + {stride} < spatial) a1 += float(input[idx + {stride}]) * scale;
+                if (idx + 2 * {stride} < spatial) a2 += float(input[idx + 2 * {stride}]) * scale;
+                if (idx + 3 * {stride} < spatial) a3 += float(input[idx + 3 * {stride}]) * scale;
             }}
         }}
         float total = ((a0 + a1) + a2) + a3;
@@ -74,12 +76,23 @@ def _spatial_source(rows, spatial, low_precision):
                 }}
             }}
         }}
-        if (lane == 0 && ({int(not split)} || warp == 0) && row < {rows})
-            y[row] = static_cast<out0_type>(total * ({finish_scale}));
+        if (lane == 0 && ({int(not split)} || warp == 0) && row < rows) {{
+            const float finish_scale = {finish_scale_expr};
+            y[row] = static_cast<out0_type>(total * finish_scale);
+        }}
     }}
-    jt_spatial_mean<<<({rows} + {rows_per_block} - 1) / {rows_per_block}, dim3(32, {warps})>>>(
-        in0_p, out0_p);
+    int rows = in0_shape0 * in0_shape1;
+    int spatial = in0_shape2 * in0_shape3;
+    jt_spatial_mean<<<(rows + {rows_per_block} - 1) / {rows_per_block}, dim3(32, {warps})>>>(
+        in0_p, out0_p, rows, spatial);
     '''
+
+
+def _spatial_source(rows, spatial, low_precision):
+    vector = spatial >= 128
+    split = spatial >= 8192
+    rows_per_block = 1 if split else (4 if low_precision and rows < 512 else 16)
+    return _spatial_source_template(vector, split, rows_per_block, bool(low_precision))
 
 
 _NHWC_SPATIAL_TILE = 256

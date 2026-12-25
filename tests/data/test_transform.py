@@ -77,6 +77,29 @@ class Tester(unittest.TestCase):
         self.assertGreaterEqual(sum2, sum1,
                            f"height: {height} width: {width} oheight: {oheight} owdith: {owidth}")
 
+    def test_center_crop_odd_offsets_and_padding(self):
+        pixels = np.arange(6 * 12, dtype=np.uint8).reshape(6, 12)
+        img = Image.fromarray(pixels)
+        cases = (
+            ((3, 5), pixels[2:5, 4:9]),
+            ((9, 5), np.pad(pixels[:, 4:9], ((1, 2), (0, 0)))),
+            ((3, 15), np.pad(pixels[2:5], ((0, 0), (1, 2)))),
+        )
+        for size, expected in cases:
+            with self.subTest(size=size):
+                np.testing.assert_array_equal(transform.CenterCrop(size)(img), expected)
+                np.testing.assert_array_equal(transform.center_crop(img, size), expected)
+
+    def test_random_resized_crop_output_size(self):
+        img = Image.fromarray(np.arange(6 * 12, dtype=np.uint8).reshape(6, 12))
+        for cls in (transform.RandomCropAndResize, transform.RandomResizedCrop):
+            for size, pil_size in ((4, (4, 4)), ((4,), (4, 4)), ([4], (4, 4)),
+                                   ((4, 7), (7, 4)), ([4, 7], (7, 4))):
+                with self.subTest(transform=cls.__name__, size=size):
+                    # Force the crop to cover the whole non-square image.
+                    op = cls(size, scale=(1, 1), ratio=(2, 2), interpolation=Image.NEAREST)
+                    np.testing.assert_array_equal(op(img), img.resize(pil_size, Image.NEAREST))
+
     def test_resize(self):
         height = random.randint(24, 32) * 2
         width = random.randint(24, 32) * 2
@@ -600,6 +623,26 @@ class Tester(unittest.TestCase):
             self.assertTrue(samples_from_standard_normal(normalized))
         random.setstate(random_state)
 
+    def test_normalize_pil_rgb_channels(self):
+        mean = [0.1, 0.4, 0.8]
+        std = [0.25, 0.4, 0.55]
+        for width in (3, 5):
+            # Width 3 also admits incorrect broadcasting along columns.
+            pixels = np.arange(2 * width * 3, dtype=np.uint8).reshape(2, width, 3) * 8
+            img = Image.fromarray(pixels)
+            expected = ((pixels / 255.0 - mean) / std).transpose(2, 0, 1)
+            for m, s in ((mean, std), (np.float32(mean), np.float32(std))):
+                with self.subTest(width=width, stats=type(m)):
+                    actual = transform.image_normalize(img, m, s)
+                    np.testing.assert_allclose(actual, expected, atol=1e-6)
+                    np.testing.assert_array_equal(
+                        actual, transform.image_normalize(transform.to_tensor(img), m, s)
+                    )
+
+    def test_normalize_pil_zero_std(self):
+        with self.assertRaisesRegex(ValueError, "std cannot be zero"):
+            transform.image_normalize(Image.new("RGB", (5, 2)), [0.5], [0.0])
+
     def test_normalize_different_dtype(self):
         for dtype1 in ['float32', 'float64']:
             img = jt.random((3, 10, 10), dtype=dtype1)
@@ -925,6 +968,14 @@ class Tester(unittest.TestCase):
         self.assertEqual(gray_pil_3.mode, 'L', 'mode should be L')
         self.assertEqual(gray_np_3.shape, tuple(x_shape[0:2]), 'should be 1 channel')
         np.testing.assert_equal(gray_np, gray_np_3)
+
+    def test_random_gray_single_band_modes(self):
+        img = Image.fromarray(np.arange(24, dtype=np.uint8).reshape(4, 6) * 10)
+        for mode in ('1', 'L', 'I', 'F', 'I;16'):
+            with self.subTest(mode=mode):
+                source = img.convert(mode)
+                result = transform.RandomGray(p=1)(source)
+                np.testing.assert_array_equal(result, source.convert('L'))
 
     def test_RandomPerspective(self):
         img = jt.random((30,40,3))

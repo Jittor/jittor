@@ -92,6 +92,10 @@ def linspace(start, end, steps):
     import jittor as jt
     if isinstance(steps, Var):
         steps = int(steps.item())
+    if steps <= 0:
+        if steps < 0:
+            raise RuntimeError(f"number of steps must be non-negative, got {steps}")
+        return jt.zeros((0,), dtype="float32")
     if steps > 1:
         indices = jt.index((steps,), 0)
         res = indices * float((end - start) / (steps - 1)) + start
@@ -100,6 +104,101 @@ def linspace(start, end, steps):
     else:
         res = jt.array([start])
     return res
+
+
+def _logspace_bound(name, value):
+    if isinstance(value, Var):
+        if value.ndim != 0:
+            raise RuntimeError(
+                f"logspace only supports 0-dimensional start and end tensors, "
+                f"but got {name} with {value.ndim} dimension(s)."
+            )
+        return value.item()
+    if isinstance(value, np.ndarray):
+        if value.ndim != 0:
+            raise RuntimeError(
+                f"logspace only supports 0-dimensional start and end tensors, "
+                f"but got {name} with {value.ndim} dimension(s)."
+            )
+        return value.item()
+    if isinstance(value, np.generic):
+        return value.item()
+    return value
+
+
+def _checked_int_logspace_value(value, dtype_name):
+    info = np.iinfo(np.dtype(dtype_name))
+    if isinstance(value, bool):
+        value = int(value)
+    if isinstance(value, (float, np.floating)):
+        if not np.isfinite(value) or value < info.min or value > info.max:
+            raise RuntimeError(
+                f"value cannot be converted to type {dtype_name} without overflow"
+            )
+        return int(value)
+    if isinstance(value, (int, np.integer)):
+        iv = int(value)
+        if iv < info.min or iv > info.max:
+            raise RuntimeError(
+                f"value cannot be converted to type {dtype_name} without overflow"
+            )
+        return iv
+    return int(value)
+
+
+def logspace(start, end, steps, base=10.0, dtype="float32"):
+    """Generate base**exponent on the active device, including both endpoints."""
+    import operator
+    import jittor as jt
+    steps = operator.index(steps)
+    if steps < 0:
+        raise RuntimeError("number of steps must be non-negative")
+    selected = _dtype_name(dtype)
+    if selected == "bool" or selected.startswith("complex"):
+        raise NotImplementedError(f"logspace is not implemented for {selected}")
+    start = _logspace_bound("start", start)
+    end = _logspace_bound("end", end)
+    if isinstance(base, Var):
+        if base.ndim != 0:
+            raise TypeError("logspace(): base must be a scalar")
+        base = base.item()
+    elif isinstance(base, np.ndarray):
+        if base.ndim != 0:
+            raise TypeError("logspace(): base must be a scalar")
+        base = base.item()
+    elif isinstance(base, np.generic):
+        base = base.item()
+    if steps == 0:
+        return jt.empty((0,), dtype=selected)
+    if selected.startswith(("int", "uint")):
+        if steps == 1:
+            try:
+                val = float(base) ** float(start)
+            except OverflowError as exc:
+                raise RuntimeError(
+                    f"value cannot be converted to type {selected} without overflow"
+                ) from exc
+            if isinstance(val, complex):
+                raise RuntimeError(
+                    f"value cannot be converted to type {selected} without overflow"
+                )
+            _checked_int_logspace_value(val, selected)
+        else:
+            start = _checked_int_logspace_value(start, selected)
+            end = _checked_int_logspace_value(end, selected)
+    compute = "float32" if selected in ("float16", "bfloat16", "float32") else "float64"
+    first = jt.array(start, dtype=compute)
+    last = jt.array(end, dtype=compute)
+    radix = jt.array(base, dtype=compute)
+    if steps == 1:
+        exponents = first.reshape((1,))
+    else:
+        index = jt.index((steps,), 0)
+        delta = (last - first) / (steps - 1)
+        exponents = jt.where(index < steps // 2,
+                             first + index.cast(compute) * delta,
+                             last - (steps - 1 - index).cast(compute) * delta)
+    return jt.pow(radix, exponents).cast(selected)
 
 
 def randperm(n, dtype="int64", generator=None):
@@ -200,39 +299,49 @@ def multinomial(weights: Var, num_samples: int, replacement: bool=False, generat
 
     '''
     import jittor as jt
-    if replacement:
-        cum_probs = jt.cumsum(weights)[..., None, :]
-        cum_probs_l = cum_probs[..., :-1]
-        cum_probs_r = cum_probs[..., 1:]
-        shape = weights.shape[:-1] + (num_samples, 1)
-        rand = jt.random(shape, generator=generator) * cum_probs[..., :1, -1:]
-        one_hot = jt.logical_and(cum_probs_l < rand, rand <= cum_probs_r)
-        index = one_hot.index(one_hot.ndim - 1) + 1
-        return (one_hot * index).sum(-1)
-    else:
-        # A backend's own sampler for a single draw -- CANN's on ACL, which
-        # keeps the device generator's stream as torch_npu does; None leaves
-        # it to the A-Res sampler below.
-        if num_samples == 1 and generator is None:
-            from .._runtime.dispatch import try_dispatch
-            drawn = try_dispatch("random.multinomial", weights, num_samples, replacement)
-            if drawn is not None:
-                return drawn
-        # A-Res algorithm
-        # Pavlos S. Efraimidis and Paul G. Spirakis, 2006, Weighted random sampling with a reservoir
-        if num_samples > weights.shape[-1]:
-            raise ValueError("multinomial: num_samples larger than the input")
-        # Use a strictly positive denominator and mask zero-probability entries
-        # after the exponentiation.  The old ``1 / weights`` expression made
-        # zero weights produce ``0 ** inf``/NaN keys, allowing an impossible
-        # category to win ``topk``.  Positive keys are in (0, 1), so -1 is a
-        # stable sentinel for masked entries.
-        safe_weights = weights.maximum(1e-20)
-        a = jt.random(weights.shape, generator=generator).minimum(0.999999).maximum(1e-7)
-        rand = a ** (1 / safe_weights)
-        rand = jt.ternary(weights > 0, rand, jt.full_like(rand, -1.0))
-        _, indices = jt.topk(rand, num_samples)
-        return indices
+    from .._core.var import device_scope_like
+    with device_scope_like(weights):
+        if replacement:
+            cum_probs = jt.cumsum(weights)[..., None, :]
+            cum_probs_l = cum_probs[..., :-1]
+            cum_probs_r = cum_probs[..., 1:]
+            shape = weights.shape[:-1] + (num_samples, 1)
+            rand = jt.random(shape, generator=generator) * cum_probs[..., :1, -1:]
+            one_hot = jt.logical_and(cum_probs_l < rand, rand <= cum_probs_r)
+            index = one_hot.index(one_hot.ndim - 1) + 1
+            return (one_hot * index).sum(-1)
+        else:
+            # A backend's own sampler for a single draw -- CANN's on ACL, which
+            # keeps the device generator's stream as torch_npu does; None leaves
+            # it to the A-Res sampler below.
+            if num_samples == 1 and generator is None:
+                from .._runtime.dispatch import try_dispatch
+                drawn = try_dispatch("random.multinomial", weights, num_samples, replacement)
+                if drawn is not None:
+                    return drawn
+            # A-Res algorithm
+            # Pavlos S. Efraimidis and Paul G. Spirakis, 2006, Weighted random sampling with a reservoir
+            if num_samples > weights.shape[-1]:
+                raise ValueError("multinomial: num_samples larger than the input")
+            # Gumbel-top-k (log-space A-Res): ranking log(w) - log(-log(U)) is
+            # mathematically equivalent to U ** (1 / w) without underflowing small
+            # positive weights (e.g. 1e-40 vs 1e-300 in float64) to ties.
+            from .._core.dtypes import dtype_name as _dtype_name
+            use_f64 = _dtype_name(weights.dtype) == "float64"
+            u_dtype = "float64" if use_f64 else "float32"
+            eps = 1e-12 if use_f64 else 1e-7
+            u = jt.random(weights.shape, generator=generator, dtype=u_dtype).clamp(eps, 1.0 - eps)
+            exp1 = -jt.log(u)
+            pos = weights > 0
+            w_cast = weights.cast(u_dtype)
+            safe_w = jt.ternary(pos, w_cast, jt.ones_like(w_cast))
+            log_w = jt.log(safe_w)
+            rand = log_w - jt.log(exp1)
+            finite_flag = (rand == rand).cast(rand.dtype)
+            neg_inf = (finite_flag - finite_flag) - float("inf")
+            rand = jt.ternary(pos, rand, neg_inf)
+            _, indices = jt.topk(rand, num_samples)
+            return indices
 
 
 _CUDA_EAGER_HISTC = None
@@ -263,24 +372,30 @@ def histc(input, bins, min=0., max=0.):
     jt = _JT_MOD
     if bins <= 0:
         raise RuntimeError(f"bins must be > 0, but got {bins}")
-    if _CUDA_EAGER_HISTC is not None and not (min == 0 and max == 0):
-        min_f = float(min)
-        max_f = float(max)
-        if min_f >= max_f:
-            raise ValueError("histc: min must be less than max")
+    min_f = float(min)
+    max_f = float(max)
+    if min_f == max_f:
+        if input.numel() > 0:
+            min_f = float(input.min().item())
+            max_f = float(input.max().item())
+        if min_f == max_f:
+            min_f = min_f - 1.0
+            max_f = max_f + 1.0
+    if min_f >= max_f:
+        raise ValueError("histc: min must be less than max")
+    if _CUDA_EAGER_HISTC is not None:
         eager = _CUDA_EAGER_HISTC(input, int(bins), min_f, max_f)
         if eager is not None:
             return eager
-    if min == 0 and max == 0:
-        min, max = input.min(), input.max()
-    if min >= max:
-        raise ValueError("histc: min must be less than max")
-    bin_length = (max - min) / bins
-    histc = jt.floor((input[jt.logical_and(input >= min, input < max)] - min) / bin_length).int().reshape(-1)
-    # Build the unit weights from ``histc`` itself so they always share
-    # ``input``'s backend and device (avoiding a CPU/CUDA mismatch under
-    # Torch frontend placement scopes).
-    ones = histc.float32() * 0.0 + 1.0
-    hist = ones.reindex_reduce("add", [bins,], ["@e0(i0)"], extras=[histc])
-    hist[-1] += input[input == max].shape[0]
-    return hist
+    from .._runtime.dispatch import try_dispatch
+    fast_histc = try_dispatch("tensor.histc", input, int(bins), min_f, max_f)
+    if fast_histc is not None:
+        return fast_histc
+    from .._core.var import device_scope_like
+    with device_scope_like(input):
+        bin_length = (max_f - min_f) / bins
+        histc = jt.floor((input[jt.logical_and(input >= min_f, input < max_f)] - min_f) / bin_length).int().reshape(-1)
+        ones = histc.cast(input.dtype) * 0.0 + 1.0
+        hist = ones.reindex_reduce("add", [bins,], ["@e0(i0)"], extras=[histc])
+        hist[-1] += input[input == max_f].shape[0]
+        return hist

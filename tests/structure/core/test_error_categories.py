@@ -17,7 +17,9 @@ def _count_user_check_sites(source):
     """
     code = "\n".join(_LINE_COMMENT.sub("", line) for line in source.splitlines())
     return (code.count("USER_CHECK(") + code.count("USER_CHECKop(")
-            + code.count("USER_INDEX_CHECK("))
+            + code.count("USER_INDEX_CHECK(") + code.count("USER_INDEX_CHECKop(")
+            + code.count("USER_SHAPE_CHECK(") + code.count("USER_SHAPE_CHECKop(")
+            + code.count("USER_VALUE_CHECK(") + code.count("USER_VALUE_CHECKop("))
 # 2026-09-11, two changes landing together. `0f5eab25e` had reclassified
 # `ASSERT(ns.is_binary())` to `USER_CHECK` in both `ReduceOp` constructors;
 # that is right for the public `ReduceOp(x, op, dims, keepdims)`, where `op` is
@@ -141,7 +143,7 @@ MIGRATED_SETITEM_SHAPE_BOUNDARIES = {
 }
 
 MIGRATED_GETITEM_SHAPE_BOUNDARIES = {
-    "src/ops/composite/getitem_op.cc": 5,
+    "src/ops/composite/getitem_op.cc": 6,
 }
 
 MIGRATED_PY_CONVERTER_USER_BOUNDARIES = {
@@ -389,8 +391,10 @@ MIGRATED_CUDNN_CONV3D_BWD_W_X_RANK_USER_BOUNDARIES = {
 # those four lists straight from the caller, so a mismatch between them is
 # caller input. (The same commit also turned the unmapped-backend `LOGf` in
 # `jit_run` into `USER_ERROR`, which this count does not see.)
+# The staged-BF16 ROCm mode also validates the 8-element float32 header and
+# bfloat16 parameter dtype before any raw device reads.
 MIGRATED_FUSED_ADAMW_CARDINALITY_BOUNDARIES = {
-    "src/ops/composite/fused_adamw_op.cc": 11,
+    "src/ops/composite/fused_adamw_op.cc": 14,
 }
 
 MIGRATED_TERNARY_SHAPE_BOUNDARIES = {
@@ -412,8 +416,9 @@ MIGRATED_GRAD_DTYPE_USER_BOUNDARIES = {
     # .data can replace storage shape while preserving a recorded producer:
     # validate returned gradient rank and broadcast-compatible extents against
     # that recorded contract. Both are caller-controlled shape boundaries.
-    # Replay probes reject thread/LIFO misuse and absent gradient snapshots.
-    "src/core/grad.cc": 10,
+    # Replay probes reject thread/LIFO misuse (end & internal-no_grad query)
+    # and absent gradient snapshots.
+    "src/core/grad.cc": 11,
 }
 
 
@@ -460,21 +465,20 @@ def test_public_dimension_boundary_migration_is_explicit_and_bounded():
         # ``MIGRATED_BROADCAST_SHAPE_BOUNDARIES``.  Count its two dimension
         # checks by their diagnostic so the independent ledgers do not overlap.
         if relative == "src/ops/broadcast_to_op.cc":
-            actual = source.count('USER_CHECK(dim>=0 && dim<ydim)')
+            actual = source.count('USER_INDEX_CHECK(dim>=0 && dim<ydim)')
         else:
-            # USER_INDEX_CHECK is the same migration, typed as IndexError
-            # (reduce_op.cc's out-of-range dim).
-            actual = (source.count("USER_CHECK(") + source.count("USER_CHECKop(")
-                      + source.count("USER_INDEX_CHECK("))
+            # USER_INDEX_CHECK / USER_INDEX_CHECKop are the same migration,
+            # typed as IndexError (reduce_op.cc and arg_reduce_op.cc out-of-range dim).
+            actual = _count_user_check_sites(source)
         if relative == "src/ops/composite/argsort_op.cc":
             # Stable-sort backend support is not a dimension boundary. Pin
             # that guard separately instead of enlarging the dimension ledger.
             backend_guard = (
                 "USER_CHECK(!stable || backend == BackendId::Cpu || "
-                "backend == BackendId::Cuda)"
+                "backend == BackendId::Cuda || backend == BackendId::Rocm)"
             )
             assert source.count(backend_guard) == 1
-            assert "stable argsort is only supported on CPU and CUDA" in source
+            assert "stable argsort is only supported on CPU, CUDA and ROCm" in source
             actual -= 1
         counts[relative] = actual
     # Report every disagreement, not just the first. Three entries went stale
@@ -510,7 +514,9 @@ def test_public_shape_cardinality_migration_is_explicit_and_bounded():
         other_guards = {
             "src/ops/composite/code_op.cc": (
                 "USER_CHECK(backend.empty()", "USER_CHECK(execution_backend() == expected)",
-                "USER_CHECK(!data.count(code_backward_key))"),
+                "USER_CHECK(!data.count(code_backward_key))",
+                "USER_CHECK(std::isfinite(it_in->second)",
+                "USER_CHECK(std::isfinite(it_out->second)"),
             "src/ops/composite/numpy_code_op.cc": (
                 "USER_CHECK(!_results.ints.count(dout_input_index_key))",),
         }
@@ -549,7 +555,7 @@ def test_public_view_shape_migration_is_explicit_and_bounded():
 
 def test_broadcast_shape_migration_is_explicit_and_bounded():
     source = (ROOT / "src/ops/broadcast_to_op.cc").read_text()
-    actual = source.count("USER_CHECK(") + source.count("USER_CHECKop(")
+    actual = _count_user_check_sites(source)
     assert actual == MIGRATED_BROADCAST_SHAPE_BOUNDARIES[
         "src/ops/broadcast_to_op.cc"]
 
@@ -565,11 +571,11 @@ def test_reinterpret_view_migration_is_explicit_and_bounded():
 
 def test_binary_shape_migration_is_explicit_and_bounded():
     source = (ROOT / "src/ops/binary_op.cc").read_text()
-    actual = source.count("USER_CHECK(") + source.count("USER_CHECKop(")
+    actual = _count_user_check_sites(source)
     assert actual == MIGRATED_BINARY_SHAPE_BOUNDARIES[
         "src/ops/binary_op.cc"]
     # Named, so the count above cannot drift into meaning something else.
-    assert source.count("USER_CHECKop(xshape,==,yshape)") == 1
+    assert source.count("USER_SHAPE_CHECKop(xshape,==,yshape)") == 1
     assert source.count("USER_CHECK(ns.is_binary())") == 1
     assert "ASSERT(ns.is_binary())" not in source
     assert source.count("USER_CHECK(x_ok && y_ok)") == 1
@@ -1066,6 +1072,7 @@ def test_fused_adamw_cardinality_migration_is_explicit_and_bounded():
     # Keep the list, header and per-index contracts visible independently.
     assert source.count("USER_CHECKop(parameters.size(),") == 4
     assert source.count("USER_CHECK(step->num >= 1 &&") == 1
+    assert source.count("USER_CHECK(step->num == 8 && step->dtype() == ns_float32 && parameters[0]->dtype() == ns_bfloat16)") == 1
     for other in ("moments", "variances", "gradients"):
         assert source.count("USER_CHECK(parameters[i]->shape == %s[i]->shape)" % other) == 1
         assert source.count("USER_CHECK(parameters[i]->dtype() == %s[i]->dtype())" % other) == 1

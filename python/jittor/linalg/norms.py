@@ -111,7 +111,11 @@ def matrix_norm(x, ord='fro', dim=(-2, -1), keepdim=False):
         return out
 
     if ord == 'fro':
-        res = jt.sqrt((x * x).sum(dims=[d0, d1]))
+        if _jittor_dtype_name(x.dtype).startswith("complex"):
+            absx = jt.abs(x)
+            res = jt.sqrt((absx * absx).sum(dims=[d0, d1]))
+        else:
+            res = jt.sqrt((x * x).sum(dims=[d0, d1]))
         return _restore(res, [d0, d1])
     if ord == 'nuc':
         # move matrix dims to the end, take sum of singular values
@@ -185,18 +189,17 @@ def vector_norm(x, ord=2, dim=None, keepdim=False):
     :param x: input tensor.
     :param ord: vector order, see above. Default ``2``.
     :param dim (int | tuple[int] | None): axis/axes to reduce; ``None`` flattens.
-    :param keepdim (bool): keep reduced dims as size-1 (ignored when ``dim`` is
-        ``None`` and the whole tensor is flattened).
+    :param keepdim (bool): keep each reduced axis as size 1, including all
+        input axes when ``dim`` is ``None``.
     :return: the requested vector norm.
     """
-    import math
-    if dim is None:
+    if isinstance(dim, int):
+        dims = [dim]
+    elif dim is None or (isinstance(dim, (tuple, list)) and not dim):
         flat = x.reshape([-1])
         ax = 0
         out = _vector_norm_reduce(flat, ord, ax)
-        return out
-    if isinstance(dim, int):
-        dims = [dim]
+        return out.reshape((1,) * x.ndim) if (keepdim and x.ndim > 0) else out
     else:
         dims = list(dim)
     return _vector_norm_reduce(x, ord, dims, keepdim=keepdim)
@@ -205,6 +208,21 @@ def vector_norm(x, ord=2, dim=None, keepdim=False):
 def _vector_norm_reduce(x, ord, dims, keepdim=False):
     import jittor as jt
     import math
+    from jittor._runtime.dispatch import backend_op
+    if ord == 2 and isinstance(x, jt.Var) and x.ndim >= 1:
+        single_dim = None
+        if isinstance(dims, int):
+            single_dim = dims
+        elif isinstance(dims, (list, tuple)) and len(dims) == 1:
+            single_dim = int(dims[0])
+        if single_dim is not None:
+            nd = single_dim + x.ndim if single_dim < 0 else single_dim
+            if nd == x.ndim - 1 and x.shape[nd] > 0:
+                rows = x.numel() // x.shape[nd]
+                if rows >= 16 or x.shape[nd] <= 65536:
+                    res = backend_op("reduce_ext")(x, 2, 0.0, bool(keepdim))
+                    if res is not None:
+                        return res
     result = _try_vector_norm(x, ord, dims, keepdim)
     if result is not None:
         return result
@@ -216,12 +234,13 @@ def _vector_norm_reduce(x, ord, dims, keepdim=False):
     elif ord == 1:
         res = absx.sum(dims=ax) if isinstance(ax, list) else absx.sum(dim=ax)
     elif ord == 0:
-        nz = (x != 0).float32()
+        # Count in the real norm dtype, retaining float32 for integer inputs.
+        nz = (x != 0).cast(absx.dtype if absx.dtype.is_float() else "float32")
         res = nz.sum(dims=ax) if isinstance(ax, list) else nz.sum(dim=ax)
-    elif ord in (math.inf, float('inf')):
-        res = _reduce_axes(absx, ax, reduce='max')
-    elif ord in (-math.inf, float('-inf')):
-        res = _reduce_axes(absx, ax, reduce='min')
+    elif ord == math.inf:
+        return _native_ops.reduce_maximum(absx, ax, keepdims=keepdim)
+    elif ord == -math.inf:
+        return _native_ops.reduce_minimum(absx, ax, keepdims=keepdim)
     else:
         p = float(ord)
         powed = absx ** p
@@ -231,18 +250,6 @@ def _vector_norm_reduce(x, ord, dims, keepdim=False):
         for a in sorted(a % len(x.shape) for a in ax):
             res = res.unsqueeze(a)
     return res
-
-
-def _reduce_axes(x, ax, reduce='max'):
-    # max/min over possibly several axes (jittor reduces one axis at a time
-    # for the index-returning variants, but the value reductions accept lists).
-    if isinstance(ax, int):
-        ax = [ax]
-    # reduce from the highest axis down so earlier indices stay valid
-    out = x
-    for a in sorted((a % len(x.shape) for a in ax), reverse=True):
-        out = _native_ops.reduce_maximum(out, a) if reduce == 'max' else _native_ops.reduce_minimum(out, a)
-    return out
 
 
 def norm(x, ord=None, dim=None, keepdim=False):
@@ -269,13 +276,13 @@ def norm(x, ord=None, dim=None, keepdim=False):
     if dim is None:
         if ord is None:
             # flatten and take the 2-norm (== Frobenius for matrices)
-            return vector_norm(x, ord=2, dim=None)
+            return vector_norm(x, ord=2, dim=None, keepdim=keepdim)
         if len(x.shape) == 2:
             # ord given, 2-D input, dim=None -> matrix norm (torch/numpy rule)
             return matrix_norm(x, ord=ord, dim=(-2, -1), keepdim=keepdim)
         # 1-D, or higher-rank with ord set but no dim -> vector norm over the
         # flattened input (matches numpy.linalg.norm).
-        return vector_norm(x, ord=ord, dim=None)
+        return vector_norm(x, ord=ord, dim=None, keepdim=keepdim)
     if isinstance(dim, (tuple, list)) and len(dim) == 2:
         m_ord = 'fro' if ord is None else ord
         return matrix_norm(x, ord=m_ord, dim=tuple(dim), keepdim=keepdim)

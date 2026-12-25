@@ -6,11 +6,13 @@
 // ***************************************************************
 #pragma once
 #include <atomic>
+#include <limits>
 #include "runtime/tensor_placement.h"
 #include "core/common.h"
 #include "core/node.h"
 #include "core/node_pool.h"
 #include "core/storage_version.h"
+#include "core/var_storage.h"
 #include "utils/cstr.h"
 #include "utils/fast_shared_ptr.h"
 
@@ -19,6 +21,27 @@ namespace jittor {
 constexpr size_t alignment = 32;
 struct VarHolder;
 struct GradCallback;
+
+template <class T>
+inline T* atomic_load_acquire_ptr(T* const* addr) noexcept {
+#ifdef _MSC_VER
+    T* val = *reinterpret_cast<T* const volatile*>(addr);
+    std::atomic_thread_fence(std::memory_order_acquire);
+    return val;
+#else
+    return __atomic_load_n(addr, __ATOMIC_ACQUIRE);
+#endif
+}
+
+template <class T>
+inline void atomic_store_release_ptr(T** addr, T* val) noexcept {
+#ifdef _MSC_VER
+    std::atomic_thread_fence(std::memory_order_release);
+    *reinterpret_cast<T* volatile*>(addr) = val;
+#else
+    __atomic_store_n(addr, val, __ATOMIC_RELEASE);
+#endif
+}
 
 // Autograd view provenance is independent of both graph-node liveness and the
 // weak storage writeback owner. Keeping only small policy objects here lets an
@@ -51,11 +74,23 @@ struct AutogradAliasState {
 
 struct Var final : Node {
     JT_DECLARE_NODE_POOL()
+    // Metadata-only tensors never own or materialize a storage allocation.
+    bool is_meta = false;
+    // Set while Tier-0 scratch (`TempVarGuard`) temporarily lends an external
+    // `Allocation` to this Var's cached pointers; blocks promotion, export,
+    // aliasing, and migration until restored. Fits in padding after `is_meta`.
+    bool borrowed_storage = false;
+    void require_storage(const char* action) const {
+        USER_CHECK(!is_meta) << action << "is unavailable for a meta tensor: no data storage";
+    }
     NanoVector shape;
     // Element strides; empty means the canonical dense layout. Offset remains
     // represented by mem_ptr relative to the shared allocation's base.
     NanoVector storage_strides;
     size_t storage_offset_bytes = 0;
+    // Verified physical allocation size in bytes propagated across shared views,
+    // independent of whether a logical writeback VarView is attached.
+    int64 storage_capacity_bytes = -1;
     int64 storage_stride(uint axis) const;
     int64 storage_span_bytes() const;
     bool is_contiguous() const;
@@ -107,7 +142,7 @@ struct Var final : Node {
     // Var, and no caller could ask "is this var sharing?" without knowing that
     // unwritten rule.
     Var* share_src = nullptr;
-    size_t share_offset = 0;
+    int64 share_offset = 0;
     AtomicStorageVersionPtr storage_mutation_version;
     inline StorageVersionPtr peek_storage_version() const {
         return storage_mutation_version.load();
@@ -122,6 +157,8 @@ struct Var final : Node {
         storage_version_token()->value.fetch_add(1, std::memory_order_relaxed);
     }
     int64 size, num;
+    // A live representative of the exact-Var holder ring, or nullptr when
+    // no holder is published. VarHolder owns its non-owning ring links.
     VarHolder* holder = nullptr;
     // The CUDA device this Var lives on, or will be computed on; -1 when no
     // CUDA device exists. Fixed when the Var is created: an op's outputs take
@@ -147,6 +184,9 @@ struct Var final : Node {
     // Both null means "not shared"; a var is never alone in a ring.
     Var* share_prev = nullptr;
     Var* share_next = nullptr;
+    // Promoted physical storage owner shared across aliases, export pins,
+    // async copies, or executor takeover; null for an unpromoted singleton.
+    VarStorage* storage = nullptr;
     // The Var-private half of the flag word. Reaching these needs a Var*, so
     // a bare Node* cannot read a bit whose meaning depends on being a Var --
     // which is the invariant the flag layout has always assumed and never
@@ -160,8 +200,28 @@ struct Var final : Node {
     inline int dsize() const { CHECK_EXIST; return ns.dsize(); }
     inline NanoString dtype() const { CHECK_EXIST; return ns; }
     inline NanoString& dtype() { CHECK_EXIST; return ns; }
+    // True when this Var still carries an unresolved negative dynamic extent
+    // (including shapes like [-N, 0] where `num == 0`). By `Var::numel()`, any
+    // negative extent forces `num <= 0`, so `num > 0` guarantees concrete shape.
+    inline bool has_dynamic_shape() const noexcept {
+        if (PREDICT_BRANCH_NOT_TAKEN(num <= 0)) {
+            if (num < 0) return true;
+            for (size_t i = 0; i < shape.size(); ++i)
+                if (shape[i] < 0) return true;
+        }
+        return false;
+    }
+    // True when this Var's physical storage layout (strides / offset / aliasing)
+    // is still provisional because its producer has unresolved dynamic inputs or
+    // layout-dependent shape inference pending (even when logical shape is concrete).
+    bool has_unresolved_storage_layout_slow() const;
+    inline bool has_unresolved_storage_layout() const {
+        if (PREDICT_BRANCH_NOT_TAKEN(!is_finished() && !_inputs.empty()))
+            return has_unresolved_storage_layout_slow();
+        return false;
+    }
     template <typename T>
-    inline T* ptr() { CHECK_EXIST; check_backward_storage_read(this); return (T*)mem_ptr; }
+    inline T* ptr() { CHECK_EXIST; require_storage("data access"); check_backward_storage_read(this); return (T*)mem_ptr; }
     inline Op* input() { CHECK_EXIST; return _inputs.size() ? (Op*)_inputs.front() : (Op*)nullptr; }
     // Whether anything will read this var's value: a downstream op on a path to
     // a requested result, or a holder (a Python reference, a sync target). This
@@ -180,42 +240,74 @@ struct Var final : Node {
     inline Op* output(uint i) { return Node::output(i)->op(); }
 
     Var(NanoVector shape, NanoString dtype);
+    // Lightweight eager accelerator Var constructor: skips ambient
+    // PyContextVar placement lookup, current_device(), and compile_options copy.
+    Var(NanoVector shape, NanoString dtype, Device dev, bool is_scalar);
 
     string to_string();
     int64 numel();
     void set_shape(NanoVector shape);
     bool alloc(Allocator* allocator);
-    inline void share_with(Var* x, size_t offset = 0) {
-        CHECK_EXIST;
-        set_storage_version(x->storage_version_token());
-        share_src = x;
-        share_offset = offset;
-        storage_offset_bytes = x->storage_offset_bytes + offset;
-    }
+    void share_with(Var* x, int64 offset = 0);
     // Whether alloc() still owes this var an aliased buffer.
-    inline bool is_sharing() const { CHECK_EXIST; return share_src != nullptr; }
-    // Whether two distinct vars are members of the same established share ring.
-    inline bool shares_allocation_with(const Var* other) const {
+    inline bool is_sharing() const {
         CHECK_EXIST;
-        if (!other || other == this || !share_next) return false;
-        auto* member = share_next;
-        while (member != this) {
-            if (member == other) return true;
-            member = member->share_next;
-        }
-        return false;
+        return atomic_load_acquire_ptr(&share_src) != nullptr;
     }
+    // Synchronized read of storage_offset_bytes when an async batch may be in flight.
+    size_t current_storage_offset_bytes() const;
+    // Whether two distinct vars are members of the same established share ring.
+    bool shares_allocation_with(const Var* other) const;
+    // Whether two distinct vars point into the same promoted physical backing
+    // (including temporary executor takeover outside the persistent share ring).
+    bool same_backing_storage(const Var* other) const;
 };
 
 // Maintain the share ring described above. Linking happens once, in
-// Var::alloc, when the underlying allocator accepts the share; unlinking
-// happens wherever a var stops pointing at that allocation.
+// Var::alloc / materialize_shared_storage_alias, when the underlying allocator
+// accepts the share; unlinking happens wherever a var stops pointing at that
+// allocation.
 void share_group_link(Var* parent, Var* child);
 void share_group_unlink(Var* v);
 // Held by every change to and walk of a share ring (see var.cc).
-std::mutex& share_ring_mutex();
-// share_group_unlink for a caller that holds share_ring_mutex().
+EXTERN_LIB std::mutex& share_ring_mutex();
+// share_group_link / share_group_unlink for a caller that holds share_ring_mutex().
+void share_group_link_locked(Var* parent, Var* child);
 void share_group_unlink_locked(Var* v);
+// Transfer a fresh `Allocation` into an unpromoted singleton `Var`, recording
+// its exact requested release size (`storage_capacity_bytes`) and zero offset.
+// Clears `alloc` on transfer.
+EXTERN_LIB void adopt_var_allocation(Var* v, Allocation& alloc);
+// Caller holds `share_ring_mutex()`. Promotes an eligible materialized
+// singleton `Var` to a pooled immutable `VarStorage` (refcount=1), or returns
+// its existing `VarStorage*`. Returns nullptr if unbacked or borrowed scratch.
+EXTERN_LIB VarStorage* ensure_var_storage_locked(Var* v);
+// Atomically promotes (if needed) and acquires a retained `VarStoragePtr` pin
+// on `v`'s current physical backing under `share_ring_mutex()`.
+EXTERN_LIB VarStoragePtr pin_var_storage(Var* v);
+// Caller holds `share_ring_mutex()`. Unlinks `v` from its share ring, clears
+// its storage/cached pointer fields, and returns a `DetachedVarStorage` whose
+// destructor MUST run after `share_ring_mutex()` is released.
+EXTERN_LIB DetachedVarStorage detach_var_storage_locked(Var* v);
+// Atomically detaches `v`'s existing storage (released outside the ring lock)
+// and installs a fresh singleton `Allocation`.
+EXTERN_LIB void replace_var_allocation(Var* v, Allocation& fresh);
+// Caller holds `share_ring_mutex()`. Binds `out` to `dying_source`'s physical
+// backing for temporary executor takeover WITHOUT linking `out` into the
+// persistent share ring. Rejects externally pinned storage (`refs != expected_owners`).
+EXTERN_LIB bool bind_reused_storage_locked(
+    Var* out, Var* dying_source, uint32_t expected_owners = 1);
+// Bind `view` directly to `source`'s already-materialized storage allocation at
+// byte offset `rel_offset_bytes` relative to `source`'s logical origin. Atomically
+// promotes `source` to a `VarStorage` if needed, validates checked bounds,
+// retains `VarStorage`, propagates cached fields/placement, and links the share
+// ring under one `share_ring_mutex()` hold. Leaves `view` unmodified on failure.
+EXTERN_LIB bool materialize_shared_storage_alias(
+    Var* view,
+    Var* source,
+    int64 rel_offset_bytes = 0,
+    bool share_version = true,
+    bool inherit_placement = false);
 
 struct VarPtr {
     Var* ptr;

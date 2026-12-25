@@ -9,6 +9,12 @@ def forward_source(blank):
             for (int i=blockIdx.x; i<in0_shape1; i+=gridDim.x) {{
                 int input_len = @in2(i);
                 int target_len = @in3(i);
+                if (input_len <= 0) {{
+                    if (threadIdx.x == 0)
+                        @out1(i) = (target_len == 0) ? out_type(0) : static_cast<out_type>(INFINITY);
+                    __syncthreads();
+                    continue;
+                }}
                 @out0(0,i,0) = @in0(0,i,blank);
                 if (target_len)
                     @out0(0,i,1) = @in0(0,i,@in1(i,0));
@@ -34,17 +40,13 @@ def forward_source(blank):
                         ) + m + @in0(j,i,target);
                     }}
                  __syncthreads();
-                if (input_len==0)
-                    @out1(i) = @out0(0,i,0);
-                else {{
-                    out_type l1 = @out0(input_len-1, i, target_len*2);
-                    out_type l2 = -1e30;
-                    if (target_len)
-                        l2 = @out0(input_len-1, i, target_len*2-1);
-                    out_type m = ::max(l1, l2);
-                    out_type log_likelihood = ::log(::exp(l1-m)+::exp(l2-m))+m;
-                    @out1(i) = -log_likelihood;
-                }}
+                out_type l1 = @out0(input_len-1, i, target_len*2);
+                out_type l2 = -1e30;
+                if (target_len)
+                    l2 = @out0(input_len-1, i, target_len*2-1);
+                out_type m = ::max(l1, l2);
+                out_type log_likelihood = ::log(::exp(l1-m)+::exp(l2-m))+m;
+                @out1(i) = -log_likelihood;
             }}
         }}
         kernel<<<std::min(in0_shape1, 1024), std::min(in1_shape1*2+1, 1024)>>>(@ARGS);
@@ -60,11 +62,11 @@ def backward_source(blank):
             for (int i=blockIdx.x; i<in0_shape1; i+=gridDim.x) {{
                 int input_len = @in2(i);
                 int target_len = @in3(i);
-                if (input_len==0)
-                    // write out1 --> read in6
-                    // out1(i) = out0(0,i,0);
-                    @out1(0,i,0) = @in6(i);
-                else {{
+                if (input_len <= 0) {{
+                    __syncthreads();
+                    continue;
+                }}
+                {{
                     out_type l1 = @in4(input_len-1, i, target_len*2);
                     out_type l2 = -1e30;
                     if (target_len)

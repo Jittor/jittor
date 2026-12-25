@@ -1,6 +1,8 @@
 """Scheduler metadata only: no tensor, CPU model, or device computation."""
 import copy
 import functools
+from collections import Counter
+
 import pytest
 import torch
 
@@ -65,6 +67,38 @@ def test_partial_and_group_validation(name):
         cls(MetadataOptimizer(), [fn, fn])
     with pytest.raises(KeyError, match="initial_lr"):
         cls(MetadataOptimizer(), fn, last_epoch=2)
+
+
+def test_load_state_dict_recovers_missing_last_lr_and_preserves_optimizer():
+    opt = MetadataOptimizer([{"lr": 0.1}, {"lr": 0.2}])
+    sched = torch.optim.lr_scheduler.StepLR(opt, step_size=1, gamma=0.5)
+    opt.step()
+    sched.step()
+    sd = sched.state_dict()
+    sd.pop("_last_lr", None)
+    sd["optimizer"] = "should-be-ignored"
+
+    opt2 = MetadataOptimizer([{"lr": 0.05}, {"lr": 0.1}])
+    sched2 = torch.optim.lr_scheduler.StepLR(opt2, step_size=1, gamma=0.5)
+    # Restore optimizer LRs first, then load legacy scheduler checkpoint without _last_lr.
+    opt2.param_groups[0]["lr"] = 0.025
+    opt2.param_groups[1]["lr"] = 0.05
+    del sched2._last_lr
+    sched2.load_state_dict(sd)
+    assert sched2.optimizer is opt2
+    assert sched2.get_last_lr() == [0.025, 0.05]
+
+    # LambdaLR path with missing _last_lr as well.
+    lopt = MetadataOptimizer([{"lr": 0.04}])
+    lsched = torch.optim.lr_scheduler.LambdaLR(lopt, lambda e: 0.5 ** e)
+    lsd = lsched.state_dict()
+    lsd.pop("_last_lr", None)
+    lsd["optimizer"] = "should-be-ignored"
+    lopt.param_groups[0]["lr"] = 0.01
+    del lsched._last_lr
+    lsched.load_state_dict(lsd)
+    assert lsched.optimizer is lopt
+    assert lsched.get_last_lr() == [0.01]
 
 
 def test_initial_lr_resume_and_live_context_flags():
@@ -161,3 +195,38 @@ def test_sequential_checkpoint_retains_current_children_and_optimizer(tmp_path, 
         target.step()
         assert target.get_last_lr() == source.get_last_lr()
         assert target.state_dict() == source.state_dict()
+
+
+@pytest.mark.parametrize("milestones", [
+    Counter({1: 1, 2: 2, 4: 1}),  # Torch state
+    {1: 1, 2: 2, 4: 1},           # portable checkpoint mapping
+    [1, 2, 2, 4],                 # legacy Jittor state
+])
+def test_multistep_resume_counts_repeated_milestones(milestones):
+    source_opt = MetadataOptimizer([{"lr": 0.25}, {"lr": 0.5}])
+    source = torch.optim.lr_scheduler.MultiStepLR(source_opt, [1, 2, 2, 4], gamma=0.5)
+    source_opt.step()
+    source.step()
+    state = source.state_dict()
+    state["milestones"] = milestones
+
+    opt = MetadataOptimizer(copy.deepcopy(source_opt.param_groups))
+    scheduler = torch.optim.lr_scheduler.MultiStepLR(opt, milestones=[])
+    before = copy.deepcopy(state)
+    scheduler.load_state_dict(state)
+    assert state == before
+    for epoch, expected in [
+        (None, [0.03125, 0.0625]),
+        (None, [0.03125, 0.0625]),
+        (4, [0.015625, 0.03125]),
+        (1, [0.125, 0.25]),
+        (2, [0.03125, 0.0625]),
+    ]:
+        opt.step()
+        scheduler.step(epoch)
+        assert scheduler.get_last_lr() == expected
+        assert [group["lr"] for group in opt.param_groups] == expected
+    for sched in (source, scheduler):
+        counts = sched.state_dict()["milestones"]
+        assert isinstance(counts, Counter)
+        assert counts == Counter({1: 1, 2: 2, 4: 1})

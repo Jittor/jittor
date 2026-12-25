@@ -34,6 +34,7 @@ def test_npu_namespace_refuses_rather_than_inventing_a_device():
     for operation in (torch.npu.current_device,
                       lambda: torch.npu.set_device(0),
                       torch.npu.synchronize,
+                      torch.npu.memory_allocated, torch.npu.mem_get_info,
                       torch.npu.empty_cache):
         with pytest.raises(RuntimeError, match="ACL"):
             operation()
@@ -153,7 +154,22 @@ def test_scalar_flatten_stays_on_acl():
 @pytest.mark.skipif(os.environ.get("JITTOR_TEST_DEVICES") != "npu",
                     reason="requires a selected ACL device")
 def test_unsupported_npu_apis_refuse_instead_of_reporting_zero():
-    for name in ("memory_allocated", "max_memory_allocated", "memory_stats",
-                 "get_device_properties", "current_stream", "mem_get_info"):
+    for name in ("memory_stats", "get_device_properties", "current_stream"):
         with pytest.raises(NotImplementedError):
             getattr(torch.npu, name)()
+
+@pytest.mark.skipif(os.environ.get("JITTOR_TEST_DEVICES") != "npu",
+                    reason="requires a selected ACL device")
+def test_npu_memory_uses_real_allocator_and_driver():
+    idx = torch.npu.current_device()
+    torch.npu.reset_peak_memory_stats(idx)
+    x = torch.ones((1024, 1024), device="npu", dtype=torch.float32)
+    torch.npu.synchronize()
+    assert x.device.type == "npu"
+    assert torch.npu.memory_allocated(idx) == jt.core.device_memory_used(idx) > 0
+    assert torch.npu.memory_reserved(idx) == jt.core.device_memory_reserved(idx)
+    assert torch.npu.max_memory_allocated(idx) >= torch.npu.memory_allocated(idx)
+    assert torch.npu.max_memory_reserved(idx) >= torch.npu.memory_reserved(idx)
+    free, total = torch.npu.mem_get_info(idx)
+    assert 0 <= free <= total and total > 0
+    assert torch.npu.current_device() == idx

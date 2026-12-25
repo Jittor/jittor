@@ -1,24 +1,30 @@
-# Use Torch compatibility
+# Torch compatibility
 
-[Documentation](../index.en.md) · [中文](index.md)
+[Contents](../index.en.md) · [中文](index.md)
 
-For existing PyTorch code, `jittor-compat` provides Torch-style tensors, models and optimizers backed by Jittor. Check the APIs you need, then select downstream integrations by their pinned versions and device support records.
+`jittor-compat` routes Torch-style calls into the Jittor graph and device backends. Select the interface your program uses, then compare outputs, gradients and updates on a fixed input.
 
-- First attempt: [install the compatibility package](../getting-started/installation.en.md), then run the [CPU training example](torch.en.md).
-- Make an application start with `import torch`: [installation and deployment](torch-shim.en.md).
-- Use vLLM, Transformers or another library: consult its [JittorEcosystem](https://github.com/JittorEcosystem) repository for versions, tutorials and support scope.
+| Your code uses | Support | Start here |
+| --- | --- | --- |
+| `torch.Tensor`, `nn.Linear`, `optim.SGD` | Full for the CPU workflow shown | [Python training](torch.en.md) |
+| `import torch` | In-process activation and dedicated environment deployment | [Installation and imports](torch-shim.en.md) |
+| `torch.nn.functional`, `torch.linalg`, `torch.fft`, `torch.autograd` | Partial, varies by operation, dtype and device | [Functions and methods](../api/torch.en.md) |
+| `torch.autocast`, `torch.amp.GradScaler` | Partial | [CUDA mixed precision](../guides/mixed-precision.en.md) |
+| `torch.compile`, `torch.profiler` | Partial | [Graph replay and profiling](torch.en.md) |
+| `torch.distributed`, DDP, FSDP | Partial, backend and sharding dependent | [Distributed APIs](../api/torch-distributed.en.md) |
+| `torch.utils.cpp_extension`, ATen, c10 | Partial source compatibility | [C++ and CUDA extensions](cpp-extensions.en.md) |
+| `libtorch.so` binary interface | No binary replacement | [Porting extensions](cpp-extensions.en.md) |
+| Triton, TileLang | Partial, native CUDA path | [Custom kernels](../notes/runtime/external-kernels.en.md) |
 
-These interfaces are not an unconditional replacement for every PyTorch version, model and device. Importing a library does not establish that its training, distributed or accelerator paths have been validated.
+For Transformers, vLLM and other libraries, use the version combinations in the relevant [JittorEcosystem](https://github.com/JittorEcosystem) repository. These projects may use private APIs or dedicated kernels.
 
 <!-- sphinx-only
 ```{toctree}
 :hidden:
+:maxdepth: 2
 
-torch.en
 torch-shim.en
+torch.en
+cpp-extensions.en
 ```
 -->
-
-## Change the compatibility implementation
-
-Maintainers should read the [compatibility principles](../development/compatibility/principles.en.md), then the [architecture](../development/compatibility/torch-architecture.en.md) and [call lowering](../development/compatibility/torch-lowering.en.md). These explain ownership and acceptance requirements; they are not prerequisites for running an application.

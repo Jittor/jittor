@@ -5,10 +5,13 @@
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
 #include <cmath>
+#include <climits>
 #include "core/var.h"
 #include "core/executor.h"
+#include "core/var_holder.h"
 #include "ops/composite/getitem_op.h"
 #include "ops/composite/index_bounds.h"
+#include "ops/reindex_op.h"
 #include "ops/op_register.h"
 #include "runtime/cuda_fast_ops.h"
 #ifndef JIT
@@ -22,11 +25,73 @@ namespace jittor {
 
 static auto make_number = op_constructor<VarPtr, float, Var*>("number");
 static auto make_unary = op_constructor<VarPtr, Var*, NanoString>("unary");
-static auto make_empty = op_constructor<VarPtr, NanoVector, NanoString>("empty");
 static auto make_setitem = op_constructor<VarPtr, Var*, VarSlices&&, Var*, NanoString>("setitem");
+static auto make_reindex = op_constructor<VarPtr, Var*, NanoVector, vector<string>&&, float64, vector<string>&&, vector<Var*>&&>("reindex");
+
+DECLARE_RUNTIME_FLAG(bool, no_grad);
+
+bool GetitemOp::can_read_broadcast_indices(const Var* x, const VarSlices& slices) {
+    if (!runtime_flag_no_grad() || construction_target_backend(x) != BackendId::Rocm) return false;
+    const Var* index = nullptr;
+    for (int i = 0; i < slices.n; ++i) {
+        if (!slices.slices[i].is_var()) continue;
+        if (index) return false;
+        index = slices.slices[i].var;
+    }
+    if (!index || index->num <= 0 || !index->storage_strides.size()
+            || (index->dtype() != ns_int32 && index->dtype() != ns_int64)) return false;
+    int64 compact_stride = 1;
+    bool broadcast = false;
+    for (int d = int(index->shape.size()) - 1; d >= 0; --d) {
+        const int64 extent = index->shape[d];
+        if (extent == 1) continue;
+        const int64 stride = index->storage_stride(d);
+        if (stride == 0) {
+            broadcast = true;
+            continue;
+        }
+        if (stride != compact_stride) return false;
+        compact_stride *= extent;
+    }
+    return broadcast;
+}
+
+// During retained step capture a small dense row read on ROCm can fuse with
+// elementwise consumers via checked ReindexOp instead of materializing a copy.
+static VarPtr try_checked_rows(Var* x, const VarSlices& slices) {
+    if (!runtime_flag_no_grad() || !state_capture_active() || construction_target_backend(x) != BackendId::Rocm
+            || slices.n != 1 || !slices.slices[0].is_var()
+            || x->shape.size() < 2 || x->shape[0] <= 0 || x->num <= 0 || x->num > INT_MAX || !x->is_contiguous()
+            || x->storage_offset_bytes || !x->mem_ptr || !x->is_finished()) return nullptr;
+    Var* ids = slices.slices[0].var;
+    if (ids->shape.size() != 1 || ids->num < 1024 || ids->num > INT_MAX
+            || (ids->dtype() != ns_int32 && ids->dtype() != ns_int64)
+            || !ids->is_contiguous() || construction_target_backend(ids) != BackendId::Rocm
+            || ids->device_id != x->device_id) return nullptr;
+    const int64 bytes = x->num / x->shape[0] * x->dsize();
+    if (bytes <= 0 || bytes > 32 || bytes % x->dsize() || ids->num * bytes > INT_MAX) return nullptr;
+    NanoVector out_shape;
+    out_shape.push_back(ids->num);
+    vector<string> indexes;
+    indexes.emplace_back("@e0(i0)");
+    for (size_t d = 1; d < x->shape.size(); ++d) {
+        out_shape.push_back(x->shape[d]);
+        indexes.emplace_back("i" + S(d));
+    }
+    VarPtr out = make_reindex(x, out_shape, move(indexes), 0, {}, {ids});
+    auto* rop = static_cast<ReindexOp*>(out->input());
+    rop->check_bounds = true;
+    rop->wrap_neg = true;
+    out->set_stop_grad();
+    return out;
+}
 
 GetitemOp::GetitemOp(Var* x, VarSlices&& slices)
-    : vs(move(slices)) {
+    : vs(move(slices)), raw_vs(vs) {
+    if (auto result = try_checked_rows(x, vs); result.ptr) {
+        forward(move(result));
+        return;
+    }
     set_flag(OpFlags::_cpu);
     set_flag(OpFlags::_cuda);
     set_flag(OpFlags::_has_gopt);
@@ -38,7 +103,7 @@ GetitemOp::GetitemOp(Var* x, VarSlices&& slices)
 }
 
 GetitemOp::GetitemOp(Var* x, VarSlices&& slices, int _) 
-    : vs(move(slices)) {
+    : vs(move(slices)), raw_vs(vs) {
     set_flag(OpFlags::_cpu);
     set_flag(OpFlags::_cuda);
     set_flag(OpFlags::_has_gopt);
@@ -67,8 +132,32 @@ void infer_index_slices(Var* in, VarSlices& vs, int& first_oid_of_var, int& var_
     int vid = 0;
     first_oid_of_var = -1;
     var_dim = 0;
+    // NumPy/PyTorch advanced indexing rule: when two tensor indices are
+    // separated by any basic index (slice, int, ellipsis, or None), the
+    // broadcast advanced dimensions are placed at the front (axis 0).
+    int first_var_slice = -1, last_var_slice = -1;
+    bool separated_var_slices = false;
+    for (int k = 0; k < vs.n; k++) {
+        if (vs.slices[k].is_var()) {
+            var_dim = std::max(var_dim, vs.slices[k].var->shape.size());
+            if (first_var_slice == -1) first_var_slice = k;
+            last_var_slice = k;
+        }
+    }
+    if (first_var_slice >= 0 && last_var_slice > first_var_slice) {
+        for (int k = first_var_slice + 1; k < last_var_slice; k++) {
+            if (!vs.slices[k].is_var()) {
+                separated_var_slices = true;
+                break;
+            }
+        }
+    }
+    if (separated_var_slices) {
+        first_oid_of_var = 0;
+        for (int j = 0; j < var_dim; j++)
+            out_shape.push_back(1);
+    }
     for (int i=0; i<nin; i++) {
-        auto& s = vs.slices[vid];
         if (vid >= vs.n) {
             // i i i 
             // | | |
@@ -77,7 +166,9 @@ void infer_index_slices(Var* in, VarSlices& vs, int& first_oid_of_var, int& var_
             i_to_vs[i] = -1;
             i_to_o[i] = out_shape.size();
             out_shape.push_back(in_shape[i]);
-        } else
+            continue;
+        }
+        auto& s = vs.slices[vid];
         if (s.is_var()) {
             // i --> s ---> o
             //       + ---> o
@@ -99,11 +190,20 @@ void infer_index_slices(Var* in, VarSlices& vs, int& first_oid_of_var, int& var_
             for (int j=0; j<niv; j++) {
                 auto iv_shape_j = iv_shape[niv-j-1];
                 auto& out_shape_j = out_shape[first_oid_of_var+var_dim-j-1];
-                USER_CHECK(out_shape_j == iv_shape_j || out_shape_j == 1 || iv_shape_j == 1) << "Shape not match " >> out_shape_j >> "!="
-                    >> iv_shape_j << "data shape:" << in_shape <<
-                    "slice shape:" << iv_shape;
-                if (out_shape_j == 1)
+                if (out_shape_j >= 0 && iv_shape_j >= 0) {
+                    USER_CHECK(out_shape_j == iv_shape_j || out_shape_j == 1 || iv_shape_j == 1) << "Shape not match " >> out_shape_j >> "!="
+                        >> iv_shape_j << "data shape:" << in_shape <<
+                        "slice shape:" << iv_shape;
+                    if (out_shape_j == 1)
+                        out_shape_j = iv_shape_j;
+                } else if (out_shape_j == 1) {
                     out_shape_j = iv_shape_j;
+                } else if (iv_shape_j != 1) {
+                    if (out_shape_j == 0 || iv_shape_j == 0)
+                        out_shape_j = 0;
+                    else
+                        out_shape_j = -std::max(std::abs(out_shape_j), std::abs(iv_shape_j));
+                }
             }
         } else
         if (s.is_ellipsis()) {
@@ -132,11 +232,13 @@ void infer_index_slices(Var* in, VarSlices& vs, int& first_oid_of_var, int& var_
             i_to_vs[i] = vid++;
             i_to_o[i] = -1;
             auto in_shape_i = in_shape[i];
-            auto& v = s.slice.start;
-            auto index = v;
-            if (v<0) v += in_shape_i;
-            USER_INDEX_CHECK(v>=0 && v<in_shape_i) << "index" << index
-                << "is out of bounds for dimension" << i << "with size" << in_shape_i;
+            if (in_shape_i >= 0) {
+                auto& v = s.slice.start;
+                auto index = v;
+                if (v<0) v += in_shape_i;
+                USER_INDEX_CHECK(v>=0 && v<in_shape_i) << "index" << index
+                    << "is out of bounds for dimension" << i << "with size" << in_shape_i;
+            }
         } else 
         if (s.is_str()) {
             i_to_vs[i] = vid++;
@@ -156,18 +258,33 @@ void infer_index_slices(Var* in, VarSlices& vs, int& first_oid_of_var, int& var_
             } else {
                 i_to_vs[i] = vid++;
                 i_to_o[i] = out_shape.size();
-                if (in_shape_i > 0) {
+                if (in_shape_i >= 0) {
                     slice.fill(in_shape_i);
-                    if (std::abs(slice.step) <= 1)
-                        out_shape_j = (slice.stop - slice.start) * slice.step;
-                    else if (slice.step>0)
-                        out_shape_j = (slice.stop - slice.start - 1) / slice.step + 1;
-                    else
-                        out_shape_j = (slice.start - slice.stop - 1) / -slice.step + 1;
-                    out_shape_j = std::max((int64)0, out_shape_j);
+                    if (slice.step > 0) {
+                        if (slice.stop <= slice.start)
+                            out_shape_j = 0;
+                        else
+                            out_shape_j = (slice.stop - slice.start - 1) / slice.step + 1;
+                    } else {
+                        if (slice.start <= slice.stop)
+                            out_shape_j = 0;
+                        else
+                            out_shape_j = (slice.start - slice.stop - 1) / (-slice.step) + 1;
+                    }
                 }
                 out_shape.push_back(out_shape_j);
             }
+        }
+    }
+    if (first_oid_of_var >= 0) {
+        bool nonempty_var_selection = true;
+        for (int j = 0; j < var_dim; ++j)
+            if (out_shape[first_oid_of_var + j] <= 0) nonempty_var_selection = false;
+        if (nonempty_var_selection) {
+            for (int i = 0; i < nin; ++i)
+                if (i_to_vs[i] >= 0 && vs.slices[i_to_vs[i]].is_var())
+                    USER_INDEX_CHECK(in_shape[i] != 0)
+                        << "index is out of bounds for dimension" << i << "with size 0";
         }
     }
     while (vid < vs.n) {
@@ -188,6 +305,10 @@ void GetitemOp::infer_slices(StackVector<>& i_to_vs, StackVector<>& i_to_o,
 }
 
 void GetitemOp::infer_shape() {
+    if (raw_vs.n == vs.n) {
+        for (int i = 0; i < vs.n; ++i)
+            if (!vs.slices[i].is_var()) vs.slices[i] = raw_vs.slices[i];
+    }
     auto in = inputs().front();
     auto out = outputs().front();
     auto in_shape = in->shape;
@@ -198,7 +319,15 @@ void GetitemOp::infer_shape() {
     // shape return to use
     StackVector<> out_shape;
     infer_slices(i_to_vs, i_to_o, out_shape);
-    storage_view = outputs().size() == 1 && in->num >= 0;
+    bool known_shape = !in->has_dynamic_shape();
+    bool known_layout = known_shape && !in->has_unresolved_storage_layout();
+    bool has_dyn_var_slice = false;
+    for (int i=0; i<vs.n && !has_dyn_var_slice; ++i) {
+        if (vs.slices[i].is_var() && vs.slices[i].var->has_dynamic_shape())
+            has_dyn_var_slice = true;
+    }
+    pending_dynamic_infer = !known_layout || has_dyn_var_slice;
+    storage_view = outputs().size() == 1 && known_layout && !has_dyn_var_slice;
     vector<int64> storage_steps(out_shape.size(), 0);
     int64 storage_offset = 0;
     for (int i=0; i<nin && storage_view; ++i) {
@@ -215,6 +344,37 @@ void GetitemOp::infer_shape() {
         }
     }
     
+    if (storage_view) {
+        // Assign PyTorch-compatible unsqueeze strides to inserted None axes:
+        // stride = in->storage_stride(cur_dim) * in_shape[cur_dim] if cur_dim < nin else 1.
+        int cur_dim = 0, out_idx = 0;
+        for (int vid = 0; vid < vs.n; ++vid) {
+            const auto& s = vs.slices[vid];
+            if (s.is_none()) {
+                if (out_idx < (int)storage_steps.size()) {
+                    storage_steps[out_idx] = (cur_dim < nin)
+                        ? (in->storage_stride(cur_dim) * in_shape[cur_dim])
+                        : 1;
+                }
+                out_idx++;
+            } else if (s.is_ellipsis()) {
+                int remain_slice = vs.n - vid - 1;
+                for (int k = vid + 1; k < vs.n; ++k)
+                    if (vs.slices[k].is_none()) remain_slice--;
+                int ell_sz = (nin - cur_dim) - remain_slice;
+                if (ell_sz > 0) {
+                    cur_dim += ell_sz;
+                    out_idx += ell_sz;
+                }
+            } else if (s.is_int()) {
+                cur_dim++;
+            } else if (s.is_slice()) {
+                cur_dim++;
+                out_idx++;
+            }
+        }
+    }
+
     // A strided view has to carry its strides, and the packed NanoVector holds
     // 64 bits: slicing dim 2 of a `[1, 3, 28, 288, 1024]` video tensor (what the
     // H3 VAE decodes into) needs 80, and the overflow check rejects that rather
@@ -229,11 +389,16 @@ void GetitemOp::infer_shape() {
     // optimized shape (each dim is a loop var)
     StackVector<> o_shape;
     int fov = -1;
+    if (first_oid_of_var == 0 && var_dim > 0) {
+        fov = 0;
+        for (int j = 0; j < var_dim; j++)
+            o_shape.push_back(out_shape[j]);
+    }
     for (int i=0; i<nin; i++) {
         auto& vid = i_to_vs[i];
         auto& oid = i_to_o[i];
-        auto os = out_shape[oid];
         if (oid>=0) {
+            auto os = out_shape[oid];
             // Consecutive implicit dims collapse into a single loop, which then
             // walks the *flattened* extent while the index expansion still uses
             // the group's first stride (`iid@d = i_loop`, `+ iid@d*istride@d`).
@@ -262,7 +427,10 @@ void GetitemOp::infer_shape() {
     out->set_shape(out_shape.to_nano_vector());
     if (storage_view) {
         out->set_storage_strides(storage_steps);
+        auto old_token = out->peek_storage_version();
         out->share_with(in, storage_offset * in->dsize());
+        if (!out->_outputs.empty() && out->peek_storage_version() != old_token)
+            propagate_deferred_view_saved_versions(this, in, out, old_token);
     }
     if (!out_shape.size()) out->set_flag(VarFlags::_is_scalar);
 
@@ -272,7 +440,13 @@ void GetitemOp::infer_shape() {
     if (outputs().size() > 1) {
         auto out2 = output(1);
         out2->set_shape(in->shape);
-        out2->storage_strides = in->storage_strides;
+        if (known_layout) {
+            out2->storage_strides = in->storage_strides;
+            auto old_tok2 = out2->peek_storage_version();
+            out2->share_with(in);
+            if (!out2->_outputs.empty() && out2->peek_storage_version() != old_tok2)
+                propagate_deferred_view_saved_versions(this, in, out2, old_tok2);
+        }
     }
 
     LOGV(999) << "\ni_to_vs:" << i_to_vs
@@ -310,17 +484,16 @@ void GetitemOp::grads(Var** dout, VarPtr* dins) {
     VarPtr y = dout[0];
     if (!x) {
         auto in = inputs().front();
-        // ns.data represents this is the last split var
-        if (ns.data)
-            x = make_empty(in->shape, in->dtype());
-        else
-            x = make_number(0, in);
+        // Zero-initialize whenever allocating a fresh accumulator: earlier
+        // split stages accumulate via ns_add when dout[1] is present, so
+        // leaving uninitialized memory via make_empty would corrupt them.
+        x = make_number(0, in);
     }
     if (!y) {
         y = make_number(0, outputs().front());
     }
     if (y->dtype() != x->dtype()) y = make_unary(y, x->dtype());
-    dins[0] = make_setitem(x, VarSlices(vs, true), y, ns_void);
+    dins[0] = make_setitem(x, VarSlices(vs, true), y, dout[1] ? ns_add : ns_void);
 }
 
 bool GetitemOp::can_fast_cuda_gather() {
@@ -388,8 +561,9 @@ void GetitemOp::jit_prepare(JK& jk) {
         auto io = i_to_o[i];
         jk << "«IV" << JK::dec(i) << ':' << JK::sdec(iv);
         jk << "«IO" << JK::dec(i) << ':' << JK::sdec(io);
+        if (iv < 0) continue;
         auto& v = vs.slices[iv];
-        if (iv>=0 && io==-1) {
+        if (io==-1) {
             if (v.is_int()) {
                 jk << "«VS" << JK::dec(i) << ":-1";
             } else
@@ -411,7 +585,7 @@ void GetitemOp::jit_prepare(JK& jk) {
                 jk << "«VST" << JK::dec(i) << ':' << var->dtype();
             }
         } else
-        if (iv>=0 && io>=0) {
+        if (io>=0) {
             ASSERT(v.is_slice());
             jk << "«VS" << JK::dec(i) << ':';
             if (std::abs(v.slice.step) <= 1)
@@ -468,10 +642,8 @@ void GetitemOp::jit_run() {
                 VST@i* vp@i = vs.slices[IV@i].var->ptr<VST@i>();
                 // Scalar index tensors have no strides and use vp[0] below.
                 @if(VD>0,
-                    index_t vs@i@@s@{VD-1} = 1;
-                    @for(j,VD-2,-1,-1,index_t vs@i@@s@j = vs@i@@s@{j+1} *
-                        @if((VS@i>>(j+1))&1,oshape@{j+1+FOV},1);
-                    )
+                    index_t vs@i@@dim = vs.slices[IV@i].var->shape.size();
+                    @for(j,0,VD,index_t vs@i@@s@j = @if((VS@i>>j)&1, vs.slices[IV@i].var->storage_stride(@j - (VD - vs@i@@dim)), 0);)
                 )
             );
         )

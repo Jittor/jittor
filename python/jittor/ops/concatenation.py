@@ -110,6 +110,8 @@ def _empty_where_the_inputs_are(x, shape, dtype):
     were a tenth of a decode step's `torch.cat`.
     """
     jt = _jt()
+    if getattr(x, "_is_meta", False):
+        return jt.core.meta_empty(list(shape), dtype)
     core = jt.core
     device_id = int(x.device_id)
     backend = int(x.placement_backend)
@@ -134,7 +136,8 @@ def _concat_direct(arr, dim, dtype):
     slices = [slice(None)] * len(output_shape)
     offset = 0
     for value in arr:
-        if value.shape[dim] == 0:
+        # An empty slice still carries a gradient edge to its source.
+        if value.shape[dim] == 0 and (_jt().flags.no_grad or value.is_stop_grad()):
             continue
         slices[dim] = slice(offset, offset + value.shape[dim])
         output = output.setitem(tuple(slices), value)
@@ -145,9 +148,10 @@ def _concat_direct(arr, dim, dtype):
 #: Inputs `_concat_fused` takes on: one nested select per input boundary.
 _MAX_FUSED_INPUTS = 4
 _MAX_HOST_FUSED_ELEMENTS = 4096
+_MAX_METADATA_FUSED_ELEMENTS = 8192
 
 
-def _concat_fused(arr, dim, dtype):
+def _concat_fused(arr, dim, dtype, *, allow_pending=False):
     """The concatenation as an elementwise select, or None.
 
     Used while a graph is captured for replay (see `concat`).
@@ -165,6 +169,8 @@ def _concat_fused(arr, dim, dtype):
     # Capture uses auxiliary bounds and index tensors. Like the eager
     # destination, these must follow the inputs even under a conflicting
     # module/frontend placement scope (e.g. host position IDs in a CUDA VLM).
+    if getattr(arr[0], "_is_meta", False):
+        return None
     with _allocate_where_the_inputs_are(arr[0]):
         jt = _jt()
         if not 2 <= len(arr) <= _MAX_FUSED_INPUTS:
@@ -186,7 +192,7 @@ def _concat_fused(arr, dim, dtype):
             # Host-prefix replay accepts value-producing operations and views.
             # The direct concat instead starts with scratch storage and writes
             # each slice. Bound extra work when the inputs themselves compute.
-            if not small_host_prefix and not base._producer_is_view():
+            if not (small_host_prefix or allow_pending) and not base._producer_is_view():
                 return None
             sources.append((base, ops[::-1], int(value.shape[dim])))
         out_shape = list(arr[0].shape)
@@ -271,6 +277,7 @@ def concat(arr, dim=0):
             and jt.flags.no_grad and not jt.flags.amp_reg):
         first = arr[0]
         if (isinstance(first, jt.Var) and first.ndim == 4
+                and not getattr(first, "_is_meta", False)
                 and any(isinstance(v, jt.Var) and not v._storage_is_contiguous() for v in arr)):
             from jittor.backends.cuda.kernels.misc.concat_cuda import (
                 try_concat_nhwc_channels_cuda,
@@ -291,7 +298,7 @@ def concat(arr, dim=0):
         # like an explicitly CPU-placed input already does.
         conflicting = (placement >= 0 and ambient is not None and ambient[0] >= 0
                        and ambient != (placement, max(int(first.device_id), 0)))
-        native_placement = (placement < 0 or placement == 1) and not conflicting
+        native_placement = (placement < 0 or placement == 1 or placement == 2) and not conflicting
         if isinstance(first, jt.Var) and native_placement \
                 and not select_kernel._is_registered("tensor.setitem"):
             out = native(arr, dim)
@@ -356,6 +363,16 @@ def _concat(jt, arr, dim):
         dtypes.append(_jittor_dtype_name(value.dtype))
 
     dtype = _merge_dtypes(dtypes)
+    # Keep small integral metadata joins transparent to guarded scalar and
+    # predicate evaluation during step tracing. An opaque CodeOp prevents
+    # proving that a generated attention mask is input-independent.
+    if (jt.flags.keep_graph == 2 and jt.flags.no_grad
+            and _jittor_dtype_name(dtype).startswith(('int', 'uint', 'bool'))
+            and sum(value.numel() for value in arr) <= _MAX_METADATA_FUSED_ELEMENTS
+            and jt.core.dispatch_context(arr)[0] == 'rocm'):
+        fused = _concat_fused(arr, dim, dtype, allow_pending=True)
+        if fused is not None:
+            return fused
     kernel = select_kernel("tensor.concat", arr, dim)
     if kernel is not None:
         inputs = tuple(value if _jittor_dtype_name(value.dtype) == _jittor_dtype_name(dtype) else value.cast(dtype)

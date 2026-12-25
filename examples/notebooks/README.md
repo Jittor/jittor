@@ -1,6 +1,8 @@
 # Jittor 教程
 
-这里是可执行教程的唯一权威来源。每篇都是 **MyST Markdown**，由 Jupytext 生成
+[在线阅读与下载](https://cg.cs.tsinghua.edu.cn/jittor/assets/docs/latest/tutorials/index.html) · [English](https://cg.cs.tsinghua.edu.cn/jittor/assets/docs/latest/tutorials/index.en.html)
+
+这里维护教程正文和示例代码。每篇都是 **MyST Markdown**，由 Jupytext 生成
 notebook；**生成物（`.ipynb`）不进仓库**，一律写到仓库之外。
 
 下面是一条有顺序的学习路径。每篇都注明它教什么、需要什么前置、是否需要显卡。
@@ -9,14 +11,13 @@ notebook；**生成物（`.ipynb`）不进仓库**，一律写到仓库之外。
 
 ## 从哪开始
 
-**只有一个入口**：[从零开始：装好、跑通、训练第一个模型](getting_started.md)。
+**只有一个入口**：[第一次训练：从坐标预测类别](getting_started.md)。
 它从安装讲到训练，全程 CPU 可跑完，不需要任何深度学习背景。
 
 跑完这一篇之后，按你的背景选一条主线：
 
 * **继续用原生 Jittor**（默认）→ 走下面的「第一线：原生 Jittor」。
-* **手上已有 PyTorch 代码** → 走「第二线：PyTorch 兼容」，让你的 `torch` 代码不改一行
-  跑在 Jittor 上。
+* **手上已有 PyTorch 代码** → 从「第二线：PyTorch 兼容」开始，先核对数据、模型输出和梯度，再迁移完整训练脚本。
 
 两条线可以都走，但**先走完一条**再换，混着读容易把两套设备模型和优化器语义记串。
 
@@ -29,10 +30,18 @@ notebook；**生成物（`.ipynb`）不进仓库**，一律写到仓库之外。
 | 教程 | 教什么 | 需要显卡 |
 | --- | --- | --- |
 | [算子与 Var](basics.md) | 两个核心概念；异步计算与 `sync` | 否 |
+| [用 QR 分解拟合直线](least_squares.md) | 验证最小二乘解，检查残差和数值秩 | 否 |
+| [向量检索与分块搜索](vector_search.md) | 归一化向量，用 topk 和 gather 保留相似度与数据库编号 | 否 |
+| [频谱分析与滤波](spectral_filtering.md) | 找出干扰频率，用原始长度还原信号 | 否 |
 | [设备与驻留](device_placement.md) | 数据到底在哪；全局 `use_cuda` 与 per-tensor 的差异；**读一个设备张量会把它搬走** | 部分小节需要 |
 | [模型定义与训练](example.md) | `Module`、参数、优化器、完整训练循环 | 否 |
-| [数据加载与预处理](data_pipeline.md) | 自定义 `Dataset`；`len(loader)`/`shuffle`/`num_workers` 的真实语义；`jt.transform` 与 torchvision 的差别 | 否 |
+| [分类、标签与回归任务怎么选损失函数](choosing_a_loss.md) | 检查标签形状、权重和损失梯度 | 否 |
+| [数据加载与预处理](data_pipeline.md) | 定义样本，检查批次数、读取顺序和预处理结果 | 否 |
+| [用自己的图片训练分类器](image_classification.md) | 读取分类目录，检查像素值、训练并预测单张图片 | 否 |
+| [变长序列合批](variable_length_batches.md) | 自定义补齐和掩码，核对梯度和整轮误差 | 否 |
 | [检查点与断点续训](checkpointing.md) | 训练状态包含哪些部分；为什么只存权重会静默毁掉续训；`load_state_dict` 为什么不报错 | 否 |
+| [保存和核对推理快照](inference_snapshot.md) | 区分参数、持久缓冲区和临时计数器，在新模型上还原预测 | 否 |
+| [学习率调度与恢复](schedule_resume.md) | 两组参数的实际学习率、调度时机和恢复后的第二轮 | 否 |
 
 **建议按上面的顺序读。**「设备与驻留」放在训练之前是有意的：Jittor 的设备模型与
 PyTorch 不同，不先弄清楚，后面的性能问题会归因到错误的地方。
@@ -47,6 +56,8 @@ PyTorch 不同，不先弄清楚，后面的性能问题会归因到错误的地
 | --- | --- | --- |
 | [JIT、算子融合与异步执行](jit_and_async.md) | 惰性图是怎么执行的；一串小算子如何被融合成一个核；打断融合的代价；编译缓存命中什么 | 否 |
 | [自动求导](autograd_details.md) | `jt.grad` 把梯度当返回值；什么时候会静默拿到全 0；梯度存在优化器里；累加与 `zero_grad` | 否 |
+| [累积梯度与裁剪](gradient_accumulation.md) | 不等长小批次的权重、裁剪时机与最后一个窗口 | 否 |
+| [冻结特征层，再分组微调](fine_tuning.md) | 区分 eval、no_grad 与冻结，并核对两组参数的更新量 | 否 |
 
 ### 三、扩展 Jittor
 
@@ -56,6 +67,7 @@ PyTorch 不同，不先弄清楚，后面的性能问题会归因到错误的地
 | --- | --- | --- |
 | [元算子](meta_op.md) | 用三个元算子拼出卷积——Jittor 的算子表达方式；**与 `nn.Conv2d` 对拍并看融合后的内核** | 否 |
 | [自定义 C++ 与 CUDA 算子](custom_op.md) | 三条路怎么选；`jt.code` 的内核源码；**为什么反向必须自己写**；双后端写法 | 部分小节需要 |
+| [用 Triton 实现带偏置的 ReLU](triton_bias_relu.md) | 检查分块和掩码，用 NumPy 对照输入与偏置的梯度 | CPU 可做对照，完整内核需要 NVIDIA CUDA 和 Triton 3.9.0 |
 
 ### 四、训练实战
 
@@ -65,7 +77,9 @@ PyTorch 不同，不先弄清楚，后面的性能问题会归因到错误的地
 | --- | --- | --- |
 | [残差网络训练](resnet_training.md) | 完整的分类训练流程（划分、逐 epoch 评估、`eval()` 模式）；**残差 vs 普通卷积的对照实验**；一个与教科书预期相反的读数 | 否（约 2.5 分钟） |
 | [循环网络](rnn.md) | 隐藏状态与 BPTT；**普通 RNN 与 LSTM 在长依赖上的实测差距**；截断 BPTT 剪断了什么 | 否（小规模） |
+| [分段处理序列](recurrent_states.md) | 传递 GRU 和 LSTM 状态，在样本调序后核对输出 | 否 |
 | [从零实现 Transformer](transformer.md) | 注意力的实现细节；**缩放系数与因果掩码的实测**；在一个已知满分的复制任务上训练到 1.000 | 否（小规模） |
+| [因果注意力与逐步解码](causal_attention.md) | 用前向和梯度检查未来信息泄漏，核对缓存对应的实际位置 | CPU 可完成，另有 CUDA 对照 |
 | [视觉 Transformer 训练](vit_training.md) | patch embedding、class token 与位置编码；**可学习位置 vs 正弦的对照**；注意力图为什么不能过度解读 | 否（小规模） |
 | [训练 GPT 风格语言模型](gpt2_training.md) | 因果掩码与权重共享；**KV 缓存的正确性检验与两种长度上的开销量** | 否（小规模） |
 | [从零实现去噪扩散模型](diffusion.md) | DDPM 的前向与反向；**两次消融给出两种失败方式，且各骗过一个指标** | 否（小规模） |
@@ -83,6 +97,7 @@ PyTorch 不同，不先弄清楚，后面的性能问题会归因到错误的地
 | --- | --- | --- |
 | [性能分析器](profiler.md) | 找出时间花在哪个算子上 | 否 |
 | [混合精度](mixed_precision.md) | 用**一个整数**控制整张图的精度策略；十个算子的实测 dtype 表；为什么 `exp` 被单独留住；与 `autocast` 的关系 | 部分小节需要 |
+| [混合精度训练与恢复](amp_training.md) | 用完整批次核对累积、取消缩放和裁剪，观察非有限梯度跳步与恢复 | 最后一步需要 CUDA |
 
 ### 六、生成模型
 
@@ -112,13 +127,16 @@ PyTorch 不同，不先弄清楚，后面的性能问题会归因到错误的地
 | 教程 | 教什么 | 需要显卡 |
 | --- | --- | --- |
 | [用 PyTorch API 写 Jittor](torch_compat.md) | 怎么激活；激活后张量/模型/自动求导怎么用；设备与混合精度 | 部分小节需要 |
+| [拆分和合并注意力头](torch_tensor_layout.md) | 检查元素顺序、步长、视图与副本 | 否 |
+| [注意力与变长批次](attention_padding.md) | 核对键掩码、查询掩码和有效长度，比较批量与逐条推理 | 否 |
+| [划分与复用数据集](torch_data_split.md) | 保存划分、检查样本对应关系、复用训练集统计量 | 否 |
+| [混淆矩阵和 F1](classification_metrics.md) | 从分类分数计算逐类指标，避免尾批引入偏差 | 否 |
+| [多分支模型的梯度和快照](gradient_branches.md) | 观察中间梯度，控制反向传播并保存独立副本 | 否 |
+| [用共享特征训练两个预测头](shared_heads.md) | 用 ModuleDict 保存多个预测头，手算 GLU 和两项损失的共享梯度 | 否 |
 | [把已有 PyTorch 脚本迁到 Jittor](torch_compat_migration.md) | 同一计算两种写法的数值对照；哪些**不用改**；跨前端存档的静默陷阱；兼容层的实测开销 | 否 |
-| [把真实的生态库跑在 Jittor 上](torch_ecosystem.md) | 别人写的库（transformers/diffusers/PEFT/MMCV）怎么带起来；**哪些库根本带不动**；怎么验证算得对；**15 个生态库各自的仓库与版本 pin** | 否 |
+| [把真实的生态库跑在 Jittor 上](torch_ecosystem.md) | 以第三方库为例，核对依赖版本和运行结果 | 否 |
 
-三篇的顺序是「从自己的代码，到别人的代码」：`torch_compat.md` 教你把自己的代码
-改成 `import torch`；`torch_compat_migration.md` 讲迁移时真正要动的那几处（以及哪些
-**不用**动）；`torch_ecosystem.md` 处理最省事也最容易踩空的一类——从 pip 装进来的
-第三方库，它的源码你改不了，也不该改。
+建议先激活兼容层，用同一组样本编号检查数据加载，再对照迁移前后的预测和训练过程。依赖第三方库时，先检查对应库的版本与支持范围。
 
 原生写法与兼容写法的对照速记：
 
@@ -129,11 +147,7 @@ PyTorch 不同，不先弄清楚，后面的性能问题会归因到错误的地
 | 设备 | 全局 `jt.flags.use_cuda` | 全局，或按 PyTorch 语义 `.cuda()` |
 | 入口 | `import jittor as jt` | 先 `activate()` 再 `import torch` |
 
-生态库（transformers / diffusers / PEFT 等）的接入方式与「哪些库根本带不动」见
-[把真实的生态库跑在 Jittor 上](torch_ecosystem.md)；那一篇的第 6 节列出
-[15 个生态库各自的仓库与钉住的版本](torch_ecosystem.md#6-生态库是并列的一个库一个仓库)——
-flash-attention、MiniMax-H3 与 transformers、vllm 是并列关系，布局、pin 规则与验证边界都相同。
-完整的已验证模型清单与门禁状态见维护者文档 `docs/compatibility/torch.md`。
+支持范围和已知限制见 [Torch 兼容指南](../../docs/compatibility/torch.md)。
 
 ---
 
@@ -159,7 +173,7 @@ python -m jupytext --to ipynb \
 
 # 或者一次生成全部（保留目录结构）
 cp -R examples/notebooks/. "$STATE/"
-find "$STATE" -type f -name '*.md' ! -name README.md -print0 \
+find "$STATE" -type f -name '*.md' ! -name README.md ! -name '*.en.md' -print0 \
   | xargs -0 -n1 python -m jupytext --to ipynb
 ```
 
@@ -183,6 +197,9 @@ python -m nox -s tutorials
 ---
 
 ## 写教程的约定
+
+每课的中文 MyST 文件包含所有可执行代码。对应的 `.en.md` 文件维护英文讲解，使用独立一行的 `<!-- cell:1 -->` 等标记按顺序引用同一批单元。在 `docs/tutorials/` 配对登记课程入口，并加入两种语言的课程目录。网站构建会校验引用，生成中英文网页、Notebook 和 Python 脚本。用 Jupytext 直接导出时只选中文 MyST 源文件，英文版从网站下载。
+
 
 notebook 单元格用这些执行标签：
 

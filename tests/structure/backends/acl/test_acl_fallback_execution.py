@@ -7,6 +7,7 @@ import subprocess
 
 ROOT = Path(__file__).resolve().parents[4]
 SOURCE = ROOT / "backends/acl/src/acl_op_exec.cc"
+PLANNER = ROOT / "backends/acl/src/acl_sequence_planner.cc"
 
 
 def _declaration(source, marker, suffix=""):
@@ -125,12 +126,23 @@ struct FusedOp : Op {
     loop_options_t* loop_options;
     FusedOp() : Op("fused") {}
 };
+struct Device { BackendId backend; int index; };
+struct Allocator { const char* name; };
+Allocator acl_alloc{"acl"}, acl_temp{"acl_temp"}, cpu_alloc{"cpu"}, cpu_temp{"cpu_temp"};
+Allocator* get_allocator(Device dev, bool temp) {
+    assert(dev.backend == BackendId::Cpu && dev.index == 0);
+    return temp ? &cpu_temp : &cpu_alloc;
+}
+struct Executor { Allocator* allocator = &acl_alloc; Allocator* temp_allocator = &acl_temp; } exec_inst;
+Executor& runtime_executor() { return exec_inst; }
 struct DeviceState { int use_cuda = 0; } state;
 DeviceState& runtime_device_state() { return state; }
 SCOPE
 int main() {
     for (int mode : {0, 1}) {
         state.use_cuda = mode;
+        exec_inst.allocator = &acl_alloc;
+        exec_inst.temp_allocator = &acl_temp;
         Op child("unary"); child.cpu = 1;
         FusedOp fused;
         FusedOpContext original, temporary;
@@ -141,8 +153,12 @@ int main() {
         fused.loop_options = &original_options;
         try {
             AclCpuFallbackScope restore(&fused);
-            assert(state.use_cuda == 0);
+            // Thread-safe fallback: must NOT mutate process-wide use_cuda.
+            assert(state.use_cuda == mode);
             assert(requested_backend == BackendId::Cpu);
+            // Executor allocators must be switched to CPU for the fallback.
+            assert(exec_inst.allocator == &cpu_alloc);
+            assert(exec_inst.temp_allocator == &cpu_temp);
             // An op placed on the device resolves to its CPU implementation
             // too, rather than to ACL and back into the fallback.
             assert(host_execution_forced);
@@ -155,6 +171,8 @@ int main() {
         assert(state.use_cuda == mode);
         assert(requested_backend == BackendId::Acl);
         assert(!host_execution_forced);
+        assert(exec_inst.allocator == &acl_alloc);
+        assert(exec_inst.temp_allocator == &acl_temp);
         assert(fused.cpu == 0 && fused.cuda == 1 && child.cpu == 1 && child.cuda == 1);
         assert(fused.context == &original && fused.loop_options == &original_options);
         assert(fused.loop_options_tuned == loop_options_t({{"before", 3}}));
@@ -233,7 +251,7 @@ def test_preflight_and_execution_share_launcher_keys_before_any_fallback_migrati
     assert "try_exec_and_fallback_cpu" not in source
     assert 'LOGir << "fallback cpu"' not in source
     assert "dispatch_acl_checked(fused_acl_unsupported(ops)" in source
-    assert source.count("op.name = fused_acl_name(current_op);") == 6
+    assert PLANNER.read_text(encoding="utf-8").count("op.name = fused_acl_name(current_op);") == 6
     assert "AclExecutionRunner<ArgReduceOpRunner, false>" in source
     assert "AclExecutionRunner<AdamWListOpRunner, false>" in source
     for variant in ("ReduceSum", "ReduceMean", "ReduceMax", "ReduceMin", "ReduceProd", "Select", "Expand"):
