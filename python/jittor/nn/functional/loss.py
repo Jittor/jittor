@@ -1,5 +1,7 @@
 """Functional loss implementations exposed through :mod:`jittor.nn`."""
 
+import sys
+
 import jittor as jt
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 from jittor._runtime.dispatch import backend_op, dispatch_context, try_dispatch
@@ -11,6 +13,7 @@ _CUDA_EAGER_CE = getattr(jt.core, "_cuda_eager_cross_entropy", None)
 _CUDA_EAGER_NLL = getattr(jt.core, "_cuda_eager_nll_loss", None)
 _CUDA_EAGER_BCE_LOGITS = getattr(jt.core, "_cuda_eager_bce_with_logits", None)
 _BACKEND_LOSS = backend_op("loss")
+_BACKEND_CROSS_ENTROPY = backend_op("cross_entropy")
 _BACKEND_NLL_LOSS = backend_op("nll_loss")
 _RED_MODE = {"none": 0, "sum": 1, "mean": 2}
 _KL_RED_MODE = {"none": 0, "sum": 1, "mean": 2, "batchmean": 3}
@@ -186,6 +189,43 @@ def _checked_class_target(target, classes, ignore_index):
     return checked if keep is None else jt.ternary(keep, target, checked)
 
 
+def _ce_cast_candidate(x, target, weight, tensor_type=jt.Var):
+    if not isinstance(x, jt.Var) or not isinstance(target, jt.Var):
+        return False
+    if type(x) is not tensor_type:
+        return False
+    # A frame observer can retain the entire operand tuple without adding
+    # a reference to its element, invalidating the native ownership proof.
+    if sys.gettrace() is not None or sys.getprofile() is not None:
+        return False
+    if (weight is not None or x.ndim not in (2, 4) or x.is_finished
+            or _jittor_dtype_name(x.dtype) != "float32"
+            or _jittor_dtype_name(target.dtype) not in ("int32", "int64")
+            or jt.flags.amp_reg or jt.flags.keep_graph or x._autograd_version()
+            or (x._producer_unary() != "float32" and x._producer_name() != "reshape"
+                and not (jt.flags.no_grad and x._producer_name() == "clone"))
+            or jt.core.graph_capture_active() or jt.core._state_capture_active()
+            or dispatch_context(x).backend != "cuda"):
+        return False
+    from jittor._runtime import step_capture
+    if step_capture.tracing():
+        return False
+    # A caller-installed kernel must still see the requested FP32 operand.
+    _ensure_cuda_loss_kernels()
+    from jittor._runtime.dispatch import registered_kernel
+    from jittor.backends.cuda.kernels.nn.loss_cuda import _cross_entropy_cuda
+    return registered_kernel("nn.cross_entropy_loss", "cuda") is _cross_entropy_cuda
+
+
+def _ce_cast_input(operand):
+    # The frontend packs its local into a singleton tuple before calling.
+    # Native code can then require exactly one reference to its element,
+    # independent of how many frames forward the tuple. Keep the original
+    # Python object, its view provenance and all its state on every miss.
+    narrow = _BACKEND_CROSS_ENTROPY(operand)
+    return operand[0] if narrow is None else narrow
+
+
 def cross_entropy_loss(output, target, weight=None, ignore_index=None,reduction='mean'):
     if output.ndim == 1 and target.ndim == 0:
         # Treat a single class vector as one row for every backend.
@@ -201,6 +241,9 @@ def cross_entropy_loss(output, target, weight=None, ignore_index=None,reduction=
         )
         if eager is not None:
             return eager
+    if _ce_cast_candidate(output, target, weight):
+        output = (output,)
+        output = _ce_cast_input(output)
     _ensure_cuda_loss_kernels()
     fast = try_dispatch("nn.cross_entropy_loss", output, target, weight=weight,
                         ignore_index=ignore_index, reduction=reduction)

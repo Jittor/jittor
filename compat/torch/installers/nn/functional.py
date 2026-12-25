@@ -3,7 +3,10 @@ import operator
 import warnings
 
 from jittor.nn.functional.interpolation import _interpolate_antialiased
-from jittor.nn.functional.loss import _checked_class_target, _legacy_reduction, smooth_l1_loss as _native_smooth_l1
+from jittor.nn.functional.loss import (
+    _ce_cast_candidate, _ce_cast_input, _checked_class_target, _legacy_reduction,
+    smooth_l1_loss as _native_smooth_l1,
+)
 from ...fidelity import Fidelity, register_api_bindings
 from ...frontend import tensor_frontend
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
@@ -1054,6 +1057,12 @@ def _cross_entropy(input, target, weight=None, size_average=None,
     C = int(input.shape[1]) if input.ndim >= 2 else int(input.shape[-1])
     if not label_smoothing:
         ii = -100 if ignore_index is None else ignore_index
+        # Check ownership before flattening or forwarding the original
+        # operand. Keep the public dtype, including autocast's FP32.
+        in_dt = _jittor_dtype_name(input.dtype)
+        if _ce_cast_candidate(input, target, weight, _context.target_namespace.Var):
+            input = (input,)
+            input = _ce_cast_input(input)
         if input.ndim == 1:
             target = _checked_class_target(target, C, ignore_index)
             out = _jt_ce(input.reshape((1, C)), target.reshape((1,)),
@@ -1088,7 +1097,6 @@ def _cross_entropy(input, target, weight=None, size_average=None,
             if res is None:
                 res = _jt_ce(input, target, weight=weight, ignore_index=ii,
                              reduction=reduction)
-        in_dt = _jittor_dtype_name(input.dtype)
         if in_dt in ("float16", "bfloat16") and _jittor_dtype_name(res.dtype) != in_dt:
             res = res.cast(in_dt)
         return res
