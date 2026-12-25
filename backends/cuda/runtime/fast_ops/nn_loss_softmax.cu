@@ -100,9 +100,7 @@ __global__ __launch_bounds__(256) void k_softmax_warp_16f_vec8(
         uint4* yrow = reinterpret_cast<uint4*>(yp + row * width);
         float c0[PER8], c1[PER8], c2[PER8], c3[PER8], c4[PER8], c5[PER8], c6[PER8], c7[PER8];
         float max_v = -CUDART_INF_F;
-        auto upd = [&](float a) {
-            max_v = (isnan(a) || isnan(max_v)) ? CUDART_NAN_F : (a > max_v ? a : max_v);
-        };
+        bool has_nan = false;
         #pragma unroll
         for (int i = 0; i < PER8; ++i) {
             int j = lane + (i << 5);
@@ -112,10 +110,14 @@ __global__ __launch_bounds__(256) void k_softmax_warp_16f_vec8(
                 unpack_pair_16f<IS_BF16>(v.y, c2[i], c3[i]);
                 unpack_pair_16f<IS_BF16>(v.z, c4[i], c5[i]);
                 unpack_pair_16f<IS_BF16>(v.w, c6[i], c7[i]);
-                upd(c0[i]); upd(c1[i]); upd(c2[i]); upd(c3[i]);
-                upd(c4[i]); upd(c5[i]); upd(c6[i]); upd(c7[i]);
+                has_nan |= isnan(c0[i]) | isnan(c1[i]) | isnan(c2[i]) | isnan(c3[i])
+                         | isnan(c4[i]) | isnan(c5[i]) | isnan(c6[i]) | isnan(c7[i]);
+                float m0 = fmaxf(fmaxf(c0[i], c1[i]), fmaxf(c2[i], c3[i]));
+                float m1 = fmaxf(fmaxf(c4[i], c5[i]), fmaxf(c6[i], c7[i]));
+                max_v = fmaxf(max_v, fmaxf(m0, m1));
             }
         }
+        if (has_nan) max_v = CUDART_NAN_F;
         max_v = warp_allmax_nan_f32(max_v);
         float sum = 0.0f;
         #pragma unroll
@@ -1872,6 +1874,60 @@ __global__ void k_loss_reduce_t(
     }
 }
 
+__device__ __noinline__ void nll_trap_oob(int64_t t, int64_t C, IndexFault* fault) {
+    if (fault && atomicCAS(&fault->claimed, 0, 1) == 0) {
+        fault->index = t;
+        fault->size = C;
+        __threadfence_system();
+        fault->dim = 1;
+        __threadfence_system();
+    } else {
+        printf("[jittor] index %lld is out of bounds for dimension 1 with size %lld\n",
+               (long long)t, (long long)C);
+    }
+    __trap();
+}
+
+template <int DTYPE, typename TType>
+__global__ __launch_bounds__(256) void k_nll_fwd_reduce_1blk(
+    const void* __restrict__ xp, const TType* __restrict__ tp,
+    const void* __restrict__ wp, void* __restrict__ out_scalar,
+    int64_t N, int64_t C, int64_t ignore_idx, int is_mean, IndexFault* fault
+) {
+    __shared__ float sl[8];
+    __shared__ float sw[8];
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    float ls = 0.0f;
+    float ws = 0.0f;
+    for (int64_t row = tid; row < N; row += 256) {
+        int64_t t = static_cast<int64_t>(tp[row]);
+        if (t == ignore_idx) continue;
+        if (t < 0 || t >= C) {
+            nll_trap_oob(t, C, fault);
+            return;
+        }
+        float w = wp ? load_elem_f32<DTYPE>(wp, t) : 1.0f;
+        if (w != 0.0f) {
+            const float loss = __fmul_rn(-load_elem_f32<DTYPE>(xp, row * C + t), w);
+            ls = __fadd_rn(ls, loss);
+        }
+        ws += w;
+    }
+    ls = warp_allsum_f32(ls);
+    ws = warp_allsum_f32(ws);
+    if (lane == 0) { sl[wid] = ls; sw[wid] = ws; }
+    __syncthreads();
+    if (wid == 0) {
+        ls = (lane < 8) ? sl[lane] : 0.0f;
+        ws = (lane < 8) ? sw[lane] : 0.0f;
+        ls = warp_allsum_f32(ls);
+        ws = warp_allsum_f32(ws);
+        if (lane == 0) store_elem_f32<DTYPE>(out_scalar, 0, is_mean ? (ls / ws) : ls);
+    }
+}
+
 template <int DTYPE, typename TType, int WRITE_F32>
 __global__ void k_nll_fwd_t(
     const void* __restrict__ xp, const TType* __restrict__ tp,
@@ -1979,36 +2035,10 @@ void cuda_fast_cross_entropy_t(
     int red_mode, int dtype_id, IndexFault* fault
 ) {
     if (N <= 0 || C <= 0) return;
-    if (dtype_id == 0) {
-        cuda_fast_cross_entropy_f32(
-            static_cast<const float*>(x), target, target_is_i64,
-            static_cast<const float*>(weight), static_cast<float*>(out),
-            temp_losses, temp_weights, N, C, has_ignore, ignore_idx, red_mode, fault);
-        return;
-    }
-    int blocks = static_cast<int>(std::min<int64_t>(N, 65535));
-    void* loss_dst = (red_mode == 0) ? out : static_cast<void*>(temp_losses);
-    float* rw_dst = (red_mode == 0) ? nullptr : temp_weights;
-    if (dtype_id == 1) {
-        if (red_mode == 0) {
-            if (target_is_i64) k_ce_fwd_t<1, int64_t, 0><<<blocks, 256, 0, fast_ops_stream()>>>(x, static_cast<const int64_t*>(target), weight, loss_dst, rw_dst, N, C, has_ignore, ignore_idx, fault);
-            else               k_ce_fwd_t<1, int32_t, 0><<<blocks, 256, 0, fast_ops_stream()>>>(x, static_cast<const int32_t*>(target), weight, loss_dst, rw_dst, N, C, has_ignore, ignore_idx, fault);
-        } else {
-            if (target_is_i64) k_ce_fwd_t<1, int64_t, 1><<<blocks, 256, 0, fast_ops_stream()>>>(x, static_cast<const int64_t*>(target), weight, loss_dst, rw_dst, N, C, has_ignore, ignore_idx, fault);
-            else               k_ce_fwd_t<1, int32_t, 1><<<blocks, 256, 0, fast_ops_stream()>>>(x, static_cast<const int32_t*>(target), weight, loss_dst, rw_dst, N, C, has_ignore, ignore_idx, fault);
-            k_loss_reduce_t<1><<<1, 256, 0, fast_ops_stream()>>>(temp_losses, temp_weights, out, N, red_mode == 2 ? 1 : 0);
-        }
-    } else if (dtype_id == 2) {
-        if (red_mode == 0) {
-            if (target_is_i64) k_ce_fwd_t<2, int64_t, 0><<<blocks, 256, 0, fast_ops_stream()>>>(x, static_cast<const int64_t*>(target), weight, loss_dst, rw_dst, N, C, has_ignore, ignore_idx, fault);
-            else               k_ce_fwd_t<2, int32_t, 0><<<blocks, 256, 0, fast_ops_stream()>>>(x, static_cast<const int32_t*>(target), weight, loss_dst, rw_dst, N, C, has_ignore, ignore_idx, fault);
-        } else {
-            if (target_is_i64) k_ce_fwd_t<2, int64_t, 1><<<blocks, 256, 0, fast_ops_stream()>>>(x, static_cast<const int64_t*>(target), weight, loss_dst, rw_dst, N, C, has_ignore, ignore_idx, fault);
-            else               k_ce_fwd_t<2, int32_t, 1><<<blocks, 256, 0, fast_ops_stream()>>>(x, static_cast<const int32_t*>(target), weight, loss_dst, rw_dst, N, C, has_ignore, ignore_idx, fault);
-            k_loss_reduce_t<2><<<1, 256, 0, fast_ops_stream()>>>(temp_losses, temp_weights, out, N, red_mode == 2 ? 1 : 0);
-        }
-    }
-    checkCudaErrors(cudaGetLastError());
+    cuda_fast_cross_entropy_fused_fwd(
+        x, target, target_is_i64, weight, out,
+        nullptr, temp_losses, temp_weights,
+        N, C, has_ignore, ignore_idx, red_mode, dtype_id, /*out_f32=*/0, fault);
 }
 
 void cuda_fast_nll_loss_t(
@@ -2028,23 +2058,30 @@ void cuda_fast_nll_loss_t(
     int blocks = grid_blocks(N);
     void* loss_dst = (red_mode == 0) ? out : static_cast<void*>(temp_losses);
     float* rw_dst = (red_mode == 0) ? nullptr : temp_weights;
+    const int is_mean = (red_mode == 2) ? 1 : 0;
     if (dtype_id == 1) {
         if (red_mode == 0) {
             if (target_is_i64) k_nll_fwd_t<1, int64_t, 0><<<blocks, 256, 0, fast_ops_stream()>>>(x, static_cast<const int64_t*>(target), weight, loss_dst, rw_dst, N, C, ignore_idx, fault);
             else               k_nll_fwd_t<1, int32_t, 0><<<blocks, 256, 0, fast_ops_stream()>>>(x, static_cast<const int32_t*>(target), weight, loss_dst, rw_dst, N, C, ignore_idx, fault);
+        } else if (N <= 1024 || !temp_losses || !temp_weights) {
+            if (target_is_i64) k_nll_fwd_reduce_1blk<1, int64_t><<<1, 256, 0, fast_ops_stream()>>>(x, static_cast<const int64_t*>(target), weight, out, N, C, ignore_idx, is_mean, fault);
+            else               k_nll_fwd_reduce_1blk<1, int32_t><<<1, 256, 0, fast_ops_stream()>>>(x, static_cast<const int32_t*>(target), weight, out, N, C, ignore_idx, is_mean, fault);
         } else {
             if (target_is_i64) k_nll_fwd_t<1, int64_t, 1><<<blocks, 256, 0, fast_ops_stream()>>>(x, static_cast<const int64_t*>(target), weight, loss_dst, rw_dst, N, C, ignore_idx, fault);
             else               k_nll_fwd_t<1, int32_t, 1><<<blocks, 256, 0, fast_ops_stream()>>>(x, static_cast<const int32_t*>(target), weight, loss_dst, rw_dst, N, C, ignore_idx, fault);
-            k_loss_reduce_t<1><<<1, 256, 0, fast_ops_stream()>>>(temp_losses, temp_weights, out, N, red_mode == 2 ? 1 : 0);
+            k_loss_reduce_t<1><<<1, 256, 0, fast_ops_stream()>>>(temp_losses, temp_weights, out, N, is_mean);
         }
     } else if (dtype_id == 2) {
         if (red_mode == 0) {
             if (target_is_i64) k_nll_fwd_t<2, int64_t, 0><<<blocks, 256, 0, fast_ops_stream()>>>(x, static_cast<const int64_t*>(target), weight, loss_dst, rw_dst, N, C, ignore_idx, fault);
             else               k_nll_fwd_t<2, int32_t, 0><<<blocks, 256, 0, fast_ops_stream()>>>(x, static_cast<const int32_t*>(target), weight, loss_dst, rw_dst, N, C, ignore_idx, fault);
+        } else if (N <= 1024 || !temp_losses || !temp_weights) {
+            if (target_is_i64) k_nll_fwd_reduce_1blk<2, int64_t><<<1, 256, 0, fast_ops_stream()>>>(x, static_cast<const int64_t*>(target), weight, out, N, C, ignore_idx, is_mean, fault);
+            else               k_nll_fwd_reduce_1blk<2, int32_t><<<1, 256, 0, fast_ops_stream()>>>(x, static_cast<const int32_t*>(target), weight, out, N, C, ignore_idx, is_mean, fault);
         } else {
             if (target_is_i64) k_nll_fwd_t<2, int64_t, 1><<<blocks, 256, 0, fast_ops_stream()>>>(x, static_cast<const int64_t*>(target), weight, loss_dst, rw_dst, N, C, ignore_idx, fault);
             else               k_nll_fwd_t<2, int32_t, 1><<<blocks, 256, 0, fast_ops_stream()>>>(x, static_cast<const int32_t*>(target), weight, loss_dst, rw_dst, N, C, ignore_idx, fault);
-            k_loss_reduce_t<2><<<1, 256, 0, fast_ops_stream()>>>(temp_losses, temp_weights, out, N, red_mode == 2 ? 1 : 0);
+            k_loss_reduce_t<2><<<1, 256, 0, fast_ops_stream()>>>(temp_losses, temp_weights, out, N, is_mean);
         }
     }
     checkCudaErrors(cudaGetLastError());
@@ -2074,13 +2111,9 @@ __device__ __forceinline__ void ce_online_add1(float& m, float& s, float v) {
 }
 
 __device__ __forceinline__ void ce_online_add4(float& m, float& s, float v0, float v1, float v2, float v3) {
-    if (isnan(m) || isnan(v0) || isnan(v1) || isnan(v2) || isnan(v3)) {
-        m = CUDART_NAN_F;
-        s = CUDART_NAN_F;
-        return;
-    }
+    const bool any_nan = isnan(m) | isnan(v0) | isnan(v1) | isnan(v2) | isnan(v3);
     float lm = fmaxf(fmaxf(v0, v1), fmaxf(v2, v3));
-    if (lm == CUDART_INF_F) {
+    if (any_nan || lm == CUDART_INF_F) {
         m = CUDART_NAN_F;
         s = CUDART_NAN_F;
         return;
@@ -2099,16 +2132,12 @@ __device__ __forceinline__ void ce_online_add8(
     float v0, float v1, float v2, float v3,
     float v4, float v5, float v6, float v7
 ) {
-    if (isnan(m) || isnan(v0) || isnan(v1) || isnan(v2) || isnan(v3)
-            || isnan(v4) || isnan(v5) || isnan(v6) || isnan(v7)) {
-        m = CUDART_NAN_F;
-        s = CUDART_NAN_F;
-        return;
-    }
+    const bool any_nan = isnan(m) | isnan(v0) | isnan(v1) | isnan(v2) | isnan(v3)
+                       | isnan(v4) | isnan(v5) | isnan(v6) | isnan(v7);
     float lm0 = fmaxf(fmaxf(v0, v1), fmaxf(v2, v3));
     float lm1 = fmaxf(fmaxf(v4, v5), fmaxf(v6, v7));
     float lm = fmaxf(lm0, lm1);
-    if (lm == CUDART_INF_F) {
+    if (any_nan || lm == CUDART_INF_F) {
         m = CUDART_NAN_F;
         s = CUDART_NAN_F;
         return;
@@ -2143,7 +2172,7 @@ __device__ __forceinline__ void ce_online_merge(float& m, float& s, float om, fl
     }
 }
 
-__device__ __forceinline__ void ce_trap_oob(int64_t t, int64_t C, IndexFault* fault) {
+__device__ __noinline__ void ce_trap_oob(int64_t t, int64_t C, IndexFault* fault) {
     if (fault && atomicCAS(&fault->claimed, 0, 1) == 0) {
         fault->index = t;
         fault->size = C;
@@ -2365,6 +2394,359 @@ __global__ __launch_bounds__(256) void k_ce_fused_fwd_block(
     }
 }
 
+// Register-cached 1-HBM-read 2-pass CE kernels: zero expf rescaling, zero online-merge expf.
+template <int DTYPE, typename TType, int WRITE_F32, int VECS>
+__global__ __launch_bounds__(256) void k_ce_fused_fwd_warp_reg(
+    const void* __restrict__ xp, const TType* __restrict__ tp,
+    const void* __restrict__ wp, void* __restrict__ loss_out,
+    float* __restrict__ saved_buf, float* __restrict__ rw_p,
+    int64_t N, int64_t C, int has_ignore, int64_t ignore_idx, IndexFault* fault
+) {
+    const int wid = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int64_t total_w = static_cast<int64_t>(gridDim.x) * 8;
+    constexpr int VSHIFT = (DTYPE == 0) ? 2 : 3;
+    const int64_t c_vec = C >> VSHIFT;
+    const int64_t tail_base = c_vec << VSHIFT;
+    const bool has_tail = (tail_base + lane) < C;
+
+    for (int64_t row = static_cast<int64_t>(blockIdx.x) * 8 + wid; row < N; row += total_w) {
+        const int64_t t = static_cast<int64_t>(tp[row]);
+        if (has_ignore && t == ignore_idx) {
+            if (lane == 0) {
+                if constexpr (WRITE_F32) static_cast<float*>(loss_out)[row] = 0.0f;
+                else store_elem_f32<DTYPE>(loss_out, row, 0.0f);
+                if (rw_p) rw_p[row] = 0.0f;
+                if (saved_buf) {
+                    saved_buf[row] = 0.0f;
+                    saved_buf[N + row] = 0.0f;
+                    saved_buf[2 * N + row] = 0.0f;
+                }
+            }
+            continue;
+        }
+        if (t < 0 || t >= C) {
+            if (lane == 0) ce_trap_oob(t, C, fault);
+            return;
+        }
+        const int64_t base = row * C;
+        float m = -CUDART_INF_F;
+        bool has_nan = false;
+        float tail_v = -CUDART_INF_F;
+        if (has_tail) {
+            tail_v = load_elem_f32<DTYPE>(xp, base + tail_base + lane);
+            has_nan |= isnan(tail_v);
+            m = fmaxf(m, tail_v);
+        }
+        if constexpr (DTYPE == 0) {
+            const float4* rx4 = reinterpret_cast<const float4*>(static_cast<const float*>(xp) + base);
+            float4 cache[VECS];
+            #pragma unroll
+            for (int k = 0; k < VECS; ++k) {
+                int64_t i = lane + (k << 5);
+                if (i < c_vec) {
+                    float4 v = rx4[i];
+                    cache[k] = v;
+                    has_nan |= isnan(v.x) | isnan(v.y) | isnan(v.z) | isnan(v.w);
+                    m = fmaxf(m, fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w)));
+                }
+            }
+            if (has_nan) m = CUDART_NAN_F;
+            m = warp_allmax_nan_f32(m);
+            float s = 0.0f;
+            if (!isnan(m) && isfinite(m)) {
+                #pragma unroll
+                for (int k = 0; k < VECS; ++k) {
+                    int64_t i = lane + (k << 5);
+                    if (i < c_vec) {
+                        float4 v = cache[k];
+                        s += ::expf(v.x - m) + ::expf(v.y - m) + ::expf(v.z - m) + ::expf(v.w - m);
+                    }
+                }
+                if (has_tail) s += ::expf(tail_v - m);
+                s = warp_allsum_f32(s);
+            }
+            if (lane == 0) {
+                float log_s = (s == 0.0f || isnan(m) || !isfinite(m)) ? CUDART_NAN_F : ::logf(s);
+                if (isnan(log_s)) m = CUDART_NAN_F;
+                float w = wp ? load_elem_f32<DTYPE>(wp, t) : 1.0f;
+                float xt = load_elem_f32<DTYPE>(xp, base + t);
+                float lv = (w == 0.0f) ? 0.0f : (log_s - (xt - m)) * w;
+                if constexpr (WRITE_F32) static_cast<float*>(loss_out)[row] = lv;
+                else store_elem_f32<DTYPE>(loss_out, row, lv);
+                if (rw_p) rw_p[row] = w;
+                if (saved_buf) {
+                    saved_buf[row] = m;
+                    saved_buf[N + row] = log_s;
+                    saved_buf[2 * N + row] = w;
+                }
+            }
+        } else {
+            constexpr bool IS_BF16 = (DTYPE == 2);
+            const uint4* rx8 = reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(xp) + base);
+            uint4 cache[VECS];
+            #pragma unroll
+            for (int k = 0; k < VECS; ++k) {
+                int64_t i = lane + (k << 5);
+                if (i < c_vec) {
+                    uint4 v = rx8[i];
+                    cache[k] = v;
+                    float f0, f1, f2, f3, f4, f5, f6, f7;
+                    unpack_pair_16f<IS_BF16>(v.x, f0, f1);
+                    unpack_pair_16f<IS_BF16>(v.y, f2, f3);
+                    unpack_pair_16f<IS_BF16>(v.z, f4, f5);
+                    unpack_pair_16f<IS_BF16>(v.w, f6, f7);
+                    has_nan |= isnan(f0) | isnan(f1) | isnan(f2) | isnan(f3)
+                             | isnan(f4) | isnan(f5) | isnan(f6) | isnan(f7);
+                    float m0 = fmaxf(fmaxf(f0, f1), fmaxf(f2, f3));
+                    float m1 = fmaxf(fmaxf(f4, f5), fmaxf(f6, f7));
+                    m = fmaxf(m, fmaxf(m0, m1));
+                }
+            }
+            if (has_nan) m = CUDART_NAN_F;
+            m = warp_allmax_nan_f32(m);
+            float s = 0.0f;
+            if (!isnan(m) && isfinite(m)) {
+                #pragma unroll
+                for (int k = 0; k < VECS; ++k) {
+                    int64_t i = lane + (k << 5);
+                    if (i < c_vec) {
+                        uint4 v = cache[k];
+                        float f0, f1, f2, f3, f4, f5, f6, f7;
+                        unpack_pair_16f<IS_BF16>(v.x, f0, f1);
+                        unpack_pair_16f<IS_BF16>(v.y, f2, f3);
+                        unpack_pair_16f<IS_BF16>(v.z, f4, f5);
+                        unpack_pair_16f<IS_BF16>(v.w, f6, f7);
+                        s += (::expf(f0 - m) + ::expf(f1 - m)) + (::expf(f2 - m) + ::expf(f3 - m))
+                           + (::expf(f4 - m) + ::expf(f5 - m)) + (::expf(f6 - m) + ::expf(f7 - m));
+                    }
+                }
+                if (has_tail) s += ::expf(tail_v - m);
+                s = warp_allsum_f32(s);
+            }
+            if (lane == 0) {
+                float log_s = (s == 0.0f || isnan(m) || !isfinite(m)) ? CUDART_NAN_F : ::logf(s);
+                if (isnan(log_s)) m = CUDART_NAN_F;
+                float w = wp ? load_elem_f32<DTYPE>(wp, t) : 1.0f;
+                float xt = load_elem_f32<DTYPE>(xp, base + t);
+                float lv = (w == 0.0f) ? 0.0f : (log_s - (xt - m)) * w;
+                if constexpr (WRITE_F32) static_cast<float*>(loss_out)[row] = lv;
+                else store_elem_f32<DTYPE>(loss_out, row, lv);
+                if (rw_p) rw_p[row] = w;
+                if (saved_buf) {
+                    saved_buf[row] = m;
+                    saved_buf[N + row] = log_s;
+                    saved_buf[2 * N + row] = w;
+                }
+            }
+        }
+    }
+}
+
+template <int DTYPE, typename TType, int WRITE_F32, int VECS>
+__global__ __launch_bounds__(256) void k_ce_fused_fwd_block_reg(
+    const void* __restrict__ xp, const TType* __restrict__ tp,
+    const void* __restrict__ wp, void* __restrict__ loss_out,
+    float* __restrict__ saved_buf, float* __restrict__ rw_p,
+    int64_t N, int64_t C, int has_ignore, int64_t ignore_idx, IndexFault* fault
+) {
+    __shared__ float s_buf[8];
+    __shared__ float s_row_max;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    constexpr int VSHIFT = (DTYPE == 0) ? 2 : 3;
+    const int64_t c_vec = C >> VSHIFT;
+    const int64_t tail_base = c_vec << VSHIFT;
+    const bool has_tail = (tail_base + tid) < C;
+
+    for (int64_t row = blockIdx.x; row < N; row += gridDim.x) {
+        const int64_t t = static_cast<int64_t>(tp[row]);
+        if (has_ignore && t == ignore_idx) {
+            if (tid == 0) {
+                if constexpr (WRITE_F32) static_cast<float*>(loss_out)[row] = 0.0f;
+                else store_elem_f32<DTYPE>(loss_out, row, 0.0f);
+                if (rw_p) rw_p[row] = 0.0f;
+                if (saved_buf) {
+                    saved_buf[row] = 0.0f;
+                    saved_buf[N + row] = 0.0f;
+                    saved_buf[2 * N + row] = 0.0f;
+                }
+            }
+            if (row + gridDim.x < N) __syncthreads();
+            continue;
+        }
+        if (t < 0 || t >= C) {
+            if (tid == 0) ce_trap_oob(t, C, fault);
+            return;
+        }
+        const int64_t base = row * C;
+        float m = -CUDART_INF_F;
+        bool has_nan = false;
+        float tail_v = -CUDART_INF_F;
+        if (has_tail) {
+            tail_v = load_elem_f32<DTYPE>(xp, base + tail_base + tid);
+            has_nan |= isnan(tail_v);
+            m = fmaxf(m, tail_v);
+        }
+        if constexpr (DTYPE == 0) {
+            const float4* rx4 = reinterpret_cast<const float4*>(static_cast<const float*>(xp) + base);
+            float4 cache[VECS];
+            #pragma unroll
+            for (int k = 0; k < VECS; ++k) {
+                int64_t i = tid + (k << 8);
+                if (i < c_vec) {
+                    float4 v = rx4[i];
+                    cache[k] = v;
+                    has_nan |= isnan(v.x) | isnan(v.y) | isnan(v.z) | isnan(v.w);
+                    m = fmaxf(m, fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w)));
+                }
+            }
+            if (has_nan) m = CUDART_NAN_F;
+            m = warp_allmax_nan_f32(m);
+            if (lane == 0) s_buf[wid] = m;
+            __syncthreads();
+            if (wid == 0) {
+                float bm = (lane < 8) ? s_buf[lane] : -CUDART_INF_F;
+                bm = warp_allmax_nan_f32(bm);
+                if (lane == 0) s_row_max = bm;
+            }
+            __syncthreads();
+            float rm = s_row_max;
+            float s = 0.0f;
+            if (!isnan(rm) && isfinite(rm)) {
+                #pragma unroll
+                for (int k = 0; k < VECS; ++k) {
+                    int64_t i = tid + (k << 8);
+                    if (i < c_vec) {
+                        float4 v = cache[k];
+                        s += ::expf(v.x - rm) + ::expf(v.y - rm) + ::expf(v.z - rm) + ::expf(v.w - rm);
+                    }
+                }
+                if (has_tail) s += ::expf(tail_v - rm);
+                s = warp_allsum_f32(s);
+                if (lane == 0) s_buf[wid] = s;
+                __syncthreads();
+                if (wid == 0) {
+                    float bs = (lane < 8) ? s_buf[lane] : 0.0f;
+                    bs = warp_allsum_f32(bs);
+                    if (lane == 0) {
+                        float log_s = (bs == 0.0f) ? CUDART_NAN_F : ::logf(bs);
+                        float out_m = isnan(log_s) ? CUDART_NAN_F : rm;
+                        float w = wp ? load_elem_f32<DTYPE>(wp, t) : 1.0f;
+                        float xt = load_elem_f32<DTYPE>(xp, base + t);
+                        float lv = (w == 0.0f) ? 0.0f : (log_s - (xt - out_m)) * w;
+                        if constexpr (WRITE_F32) static_cast<float*>(loss_out)[row] = lv;
+                        else store_elem_f32<DTYPE>(loss_out, row, lv);
+                        if (rw_p) rw_p[row] = w;
+                        if (saved_buf) {
+                            saved_buf[row] = out_m;
+                            saved_buf[N + row] = log_s;
+                            saved_buf[2 * N + row] = w;
+                        }
+                    }
+                }
+            } else if (tid == 0) {
+                float w = wp ? load_elem_f32<DTYPE>(wp, t) : 1.0f;
+                float lv = (w == 0.0f) ? 0.0f : CUDART_NAN_F;
+                if constexpr (WRITE_F32) static_cast<float*>(loss_out)[row] = lv;
+                else store_elem_f32<DTYPE>(loss_out, row, lv);
+                if (rw_p) rw_p[row] = w;
+                if (saved_buf) {
+                    saved_buf[row] = CUDART_NAN_F;
+                    saved_buf[N + row] = CUDART_NAN_F;
+                    saved_buf[2 * N + row] = w;
+                }
+            }
+        } else {
+            constexpr bool IS_BF16 = (DTYPE == 2);
+            const uint4* rx8 = reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(xp) + base);
+            uint4 cache[VECS];
+            #pragma unroll
+            for (int k = 0; k < VECS; ++k) {
+                int64_t i = tid + (k << 8);
+                if (i < c_vec) {
+                    uint4 v = rx8[i];
+                    cache[k] = v;
+                    float f0, f1, f2, f3, f4, f5, f6, f7;
+                    unpack_pair_16f<IS_BF16>(v.x, f0, f1);
+                    unpack_pair_16f<IS_BF16>(v.y, f2, f3);
+                    unpack_pair_16f<IS_BF16>(v.z, f4, f5);
+                    unpack_pair_16f<IS_BF16>(v.w, f6, f7);
+                    has_nan |= isnan(f0) | isnan(f1) | isnan(f2) | isnan(f3)
+                             | isnan(f4) | isnan(f5) | isnan(f6) | isnan(f7);
+                    float m0 = fmaxf(fmaxf(f0, f1), fmaxf(f2, f3));
+                    float m1 = fmaxf(fmaxf(f4, f5), fmaxf(f6, f7));
+                    m = fmaxf(m, fmaxf(m0, m1));
+                }
+            }
+            if (has_nan) m = CUDART_NAN_F;
+            m = warp_allmax_nan_f32(m);
+            if (lane == 0) s_buf[wid] = m;
+            __syncthreads();
+            if (wid == 0) {
+                float bm = (lane < 8) ? s_buf[lane] : -CUDART_INF_F;
+                bm = warp_allmax_nan_f32(bm);
+                if (lane == 0) s_row_max = bm;
+            }
+            __syncthreads();
+            float rm = s_row_max;
+            float s = 0.0f;
+            if (!isnan(rm) && isfinite(rm)) {
+                #pragma unroll
+                for (int k = 0; k < VECS; ++k) {
+                    int64_t i = tid + (k << 8);
+                    if (i < c_vec) {
+                        uint4 v = cache[k];
+                        float f0, f1, f2, f3, f4, f5, f6, f7;
+                        unpack_pair_16f<IS_BF16>(v.x, f0, f1);
+                        unpack_pair_16f<IS_BF16>(v.y, f2, f3);
+                        unpack_pair_16f<IS_BF16>(v.z, f4, f5);
+                        unpack_pair_16f<IS_BF16>(v.w, f6, f7);
+                        s += (::expf(f0 - rm) + ::expf(f1 - rm)) + (::expf(f2 - rm) + ::expf(f3 - rm))
+                           + (::expf(f4 - rm) + ::expf(f5 - rm)) + (::expf(f6 - rm) + ::expf(f7 - rm));
+                    }
+                }
+                if (has_tail) s += ::expf(tail_v - rm);
+                s = warp_allsum_f32(s);
+                if (lane == 0) s_buf[wid] = s;
+                __syncthreads();
+                if (wid == 0) {
+                    float bs = (lane < 8) ? s_buf[lane] : 0.0f;
+                    bs = warp_allsum_f32(bs);
+                    if (lane == 0) {
+                        float log_s = (bs == 0.0f) ? CUDART_NAN_F : ::logf(bs);
+                        float out_m = isnan(log_s) ? CUDART_NAN_F : rm;
+                        float w = wp ? load_elem_f32<DTYPE>(wp, t) : 1.0f;
+                        float xt = load_elem_f32<DTYPE>(xp, base + t);
+                        float lv = (w == 0.0f) ? 0.0f : (log_s - (xt - out_m)) * w;
+                        if constexpr (WRITE_F32) static_cast<float*>(loss_out)[row] = lv;
+                        else store_elem_f32<DTYPE>(loss_out, row, lv);
+                        if (rw_p) rw_p[row] = w;
+                        if (saved_buf) {
+                            saved_buf[row] = out_m;
+                            saved_buf[N + row] = log_s;
+                            saved_buf[2 * N + row] = w;
+                        }
+                    }
+                }
+            } else if (tid == 0) {
+                float w = wp ? load_elem_f32<DTYPE>(wp, t) : 1.0f;
+                float lv = (w == 0.0f) ? 0.0f : CUDART_NAN_F;
+                if constexpr (WRITE_F32) static_cast<float*>(loss_out)[row] = lv;
+                else store_elem_f32<DTYPE>(loss_out, row, lv);
+                if (rw_p) rw_p[row] = w;
+                if (saved_buf) {
+                    saved_buf[row] = CUDART_NAN_F;
+                    saved_buf[N + row] = CUDART_NAN_F;
+                    saved_buf[2 * N + row] = w;
+                }
+            }
+        }
+        if (row + gridDim.x < N) __syncthreads();
+    }
+}
+
 template <int DTYPE>
 __global__ __launch_bounds__(256) void k_ce_fused_reduce_t(
     const float* __restrict__ losses, const float* __restrict__ weights,
@@ -2493,20 +2875,32 @@ __global__ __launch_bounds__(256) void k_ce_fused_bwd(
                 uint4* rdx8 = reinterpret_cast<uint4*>(rdx);
                 for (int64_t i = lane_or_tid; i < c8; i += stride) {
                     uint4 v = rx8[i];
-                    float f[8];
-                    unpack_pair_16f<IS_BF16>(v.x, f[0], f[1]);
-                    unpack_pair_16f<IS_BF16>(v.y, f[2], f[3]);
-                    unpack_pair_16f<IS_BF16>(v.z, f[4], f[5]);
-                    unpack_pair_16f<IS_BF16>(v.w, f[6], f[7]);
-                    #pragma unroll
-                    for (int k = 0; k < 8; ++k) f[k] = ::expf((f[k] - m) - log_s);
+                    float f0, f1, f2, f3, f4, f5, f6, f7;
+                    unpack_pair_16f<IS_BF16>(v.x, f0, f1);
+                    unpack_pair_16f<IS_BF16>(v.y, f2, f3);
+                    unpack_pair_16f<IS_BF16>(v.z, f4, f5);
+                    unpack_pair_16f<IS_BF16>(v.w, f6, f7);
+                    f0 = ::expf((f0 - m) - log_s); f1 = ::expf((f1 - m) - log_s);
+                    f2 = ::expf((f2 - m) - log_s); f3 = ::expf((f3 - m) - log_s);
+                    f4 = ::expf((f4 - m) - log_s); f5 = ::expf((f5 - m) - log_s);
+                    f6 = ::expf((f6 - m) - log_s); f7 = ::expf((f7 - m) - log_s);
                     int64_t c0 = i << 3;
-                    if (t >= c0 && t < c0 + 8) f[t - c0] -= 1.0f;
+                    if (t >= c0 && t < c0 + 8) {
+                        int k = static_cast<int>(t - c0);
+                        if (k == 0) f0 -= 1.0f;
+                        else if (k == 1) f1 -= 1.0f;
+                        else if (k == 2) f2 -= 1.0f;
+                        else if (k == 3) f3 -= 1.0f;
+                        else if (k == 4) f4 -= 1.0f;
+                        else if (k == 5) f5 -= 1.0f;
+                        else if (k == 6) f6 -= 1.0f;
+                        else f7 -= 1.0f;
+                    }
                     uint4 o;
-                    o.x = pack_pair_16f<IS_BF16>(f[0] * scale, f[1] * scale);
-                    o.y = pack_pair_16f<IS_BF16>(f[2] * scale, f[3] * scale);
-                    o.z = pack_pair_16f<IS_BF16>(f[4] * scale, f[5] * scale);
-                    o.w = pack_pair_16f<IS_BF16>(f[6] * scale, f[7] * scale);
+                    o.x = pack_pair_16f<IS_BF16>(f0 * scale, f1 * scale);
+                    o.y = pack_pair_16f<IS_BF16>(f2 * scale, f3 * scale);
+                    o.z = pack_pair_16f<IS_BF16>(f4 * scale, f5 * scale);
+                    o.w = pack_pair_16f<IS_BF16>(f6 * scale, f7 * scale);
                     rdx8[i] = o;
                 }
                 for (int64_t c = (c8 << 3) + lane_or_tid; c < C; c += stride) {
@@ -2525,6 +2919,60 @@ __global__ __launch_bounds__(256) void k_ce_fused_bwd(
     }
 }
 
+template <int DTYPE, typename TType, int WRITE_F32>
+static void launch_ce_fused_fwd_one(
+    const void* x, const TType* target, const void* weight, void* loss_dst,
+    float* saved_buf, float* rw_dst, int64_t N, int64_t C,
+    int has_ignore, int64_t ignore_idx, IndexFault* fault
+) {
+    constexpr int VSIZE = (DTYPE == 0) ? 4 : 8;
+    const bool row_aligned16 = is_aligned16(x) && (((C * (DTYPE == 0 ? 4 : 2)) & 15) == 0);
+    const int64_t c_vec = C / VSIZE;
+    const int64_t warp_lim = (DTYPE == 0) ? 512 : 1024;
+    const int64_t blk_reg_lim = (DTYPE == 0) ? 4096 : 8192;
+    cudaStream_t stream = fast_ops_stream();
+
+    if (row_aligned16 && C <= warp_lim && N >= 4) {
+        const int blocks = static_cast<int>(std::min<int64_t>((N + 7) / 8, 65535));
+        if (c_vec <= 32) {
+            k_ce_fused_fwd_warp_reg<DTYPE, TType, WRITE_F32, 1><<<blocks, 256, 0, stream>>>(
+                x, target, weight, loss_dst, saved_buf, rw_dst, N, C, has_ignore, ignore_idx, fault);
+        } else if (c_vec <= 64) {
+            k_ce_fused_fwd_warp_reg<DTYPE, TType, WRITE_F32, 2><<<blocks, 256, 0, stream>>>(
+                x, target, weight, loss_dst, saved_buf, rw_dst, N, C, has_ignore, ignore_idx, fault);
+        } else {
+            k_ce_fused_fwd_warp_reg<DTYPE, TType, WRITE_F32, 4><<<blocks, 256, 0, stream>>>(
+                x, target, weight, loss_dst, saved_buf, rw_dst, N, C, has_ignore, ignore_idx, fault);
+        }
+        return;
+    }
+    if (row_aligned16 && C <= blk_reg_lim) {
+        const int blocks = static_cast<int>(std::min<int64_t>(N, 65535));
+        if (c_vec <= 256) {
+            k_ce_fused_fwd_block_reg<DTYPE, TType, WRITE_F32, 1><<<blocks, 256, 0, stream>>>(
+                x, target, weight, loss_dst, saved_buf, rw_dst, N, C, has_ignore, ignore_idx, fault);
+        } else if (c_vec <= 512) {
+            k_ce_fused_fwd_block_reg<DTYPE, TType, WRITE_F32, 2><<<blocks, 256, 0, stream>>>(
+                x, target, weight, loss_dst, saved_buf, rw_dst, N, C, has_ignore, ignore_idx, fault);
+        } else {
+            k_ce_fused_fwd_block_reg<DTYPE, TType, WRITE_F32, 4><<<blocks, 256, 0, stream>>>(
+                x, target, weight, loss_dst, saved_buf, rw_dst, N, C, has_ignore, ignore_idx, fault);
+        }
+        return;
+    }
+    const bool use_warp = (C <= 512 && N >= 4);
+    const int blocks = use_warp
+        ? static_cast<int>(std::min<int64_t>((N + 7) / 8, 65535))
+        : static_cast<int>(std::min<int64_t>(N, 65535));
+    if (use_warp) {
+        k_ce_fused_fwd_warp<DTYPE, TType, WRITE_F32><<<blocks, 256, 0, stream>>>(
+            x, target, weight, loss_dst, saved_buf, rw_dst, N, C, has_ignore, ignore_idx, fault);
+    } else {
+        k_ce_fused_fwd_block<DTYPE, TType, WRITE_F32><<<blocks, 256, 0, stream>>>(
+            x, target, weight, loss_dst, saved_buf, rw_dst, N, C, has_ignore, ignore_idx, fault);
+    }
+}
+
 template <int DTYPE>
 static void dispatch_ce_fused_fwd(
     const void* x, const void* target, int target_is_i64,
@@ -2535,37 +2983,14 @@ static void dispatch_ce_fused_fwd(
 ) {
     void* loss_dst = (red_mode == 0) ? out : static_cast<void*>(temp_losses);
     float* rw_dst = (red_mode == 0) ? nullptr : temp_weights;
-    const bool use_warp = (C <= 512 && N >= 4);
-    const int blocks = use_warp
-        ? static_cast<int>(std::min<int64_t>((N + 7) / 8, 65535))
-        : static_cast<int>(std::min<int64_t>(N, 65535));
-
-    if (red_mode == 0) {
-        if (out_f32) {
-            if (use_warp) {
-                if (target_is_i64) k_ce_fused_fwd_warp<DTYPE, int64_t, 1><<<blocks, 256, 0, fast_ops_stream()>>>(x, static_cast<const int64_t*>(target), weight, loss_dst, saved_buf, rw_dst, N, C, has_ignore, ignore_idx, fault);
-                else               k_ce_fused_fwd_warp<DTYPE, int32_t, 1><<<blocks, 256, 0, fast_ops_stream()>>>(x, static_cast<const int32_t*>(target), weight, loss_dst, saved_buf, rw_dst, N, C, has_ignore, ignore_idx, fault);
-            } else {
-                if (target_is_i64) k_ce_fused_fwd_block<DTYPE, int64_t, 1><<<blocks, 256, 0, fast_ops_stream()>>>(x, static_cast<const int64_t*>(target), weight, loss_dst, saved_buf, rw_dst, N, C, has_ignore, ignore_idx, fault);
-                else               k_ce_fused_fwd_block<DTYPE, int32_t, 1><<<blocks, 256, 0, fast_ops_stream()>>>(x, static_cast<const int32_t*>(target), weight, loss_dst, saved_buf, rw_dst, N, C, has_ignore, ignore_idx, fault);
-            }
-        } else {
-            if (use_warp) {
-                if (target_is_i64) k_ce_fused_fwd_warp<DTYPE, int64_t, 0><<<blocks, 256, 0, fast_ops_stream()>>>(x, static_cast<const int64_t*>(target), weight, loss_dst, saved_buf, rw_dst, N, C, has_ignore, ignore_idx, fault);
-                else               k_ce_fused_fwd_warp<DTYPE, int32_t, 0><<<blocks, 256, 0, fast_ops_stream()>>>(x, static_cast<const int32_t*>(target), weight, loss_dst, saved_buf, rw_dst, N, C, has_ignore, ignore_idx, fault);
-            } else {
-                if (target_is_i64) k_ce_fused_fwd_block<DTYPE, int64_t, 0><<<blocks, 256, 0, fast_ops_stream()>>>(x, static_cast<const int64_t*>(target), weight, loss_dst, saved_buf, rw_dst, N, C, has_ignore, ignore_idx, fault);
-                else               k_ce_fused_fwd_block<DTYPE, int32_t, 0><<<blocks, 256, 0, fast_ops_stream()>>>(x, static_cast<const int32_t*>(target), weight, loss_dst, saved_buf, rw_dst, N, C, has_ignore, ignore_idx, fault);
-            }
-        }
+    if (red_mode == 0 && !out_f32) {
+        if (target_is_i64) launch_ce_fused_fwd_one<DTYPE, int64_t, 0>(x, static_cast<const int64_t*>(target), weight, loss_dst, saved_buf, rw_dst, N, C, has_ignore, ignore_idx, fault);
+        else               launch_ce_fused_fwd_one<DTYPE, int32_t, 0>(x, static_cast<const int32_t*>(target), weight, loss_dst, saved_buf, rw_dst, N, C, has_ignore, ignore_idx, fault);
     } else {
-        if (use_warp) {
-            if (target_is_i64) k_ce_fused_fwd_warp<DTYPE, int64_t, 1><<<blocks, 256, 0, fast_ops_stream()>>>(x, static_cast<const int64_t*>(target), weight, loss_dst, saved_buf, rw_dst, N, C, has_ignore, ignore_idx, fault);
-            else               k_ce_fused_fwd_warp<DTYPE, int32_t, 1><<<blocks, 256, 0, fast_ops_stream()>>>(x, static_cast<const int32_t*>(target), weight, loss_dst, saved_buf, rw_dst, N, C, has_ignore, ignore_idx, fault);
-        } else {
-            if (target_is_i64) k_ce_fused_fwd_block<DTYPE, int64_t, 1><<<blocks, 256, 0, fast_ops_stream()>>>(x, static_cast<const int64_t*>(target), weight, loss_dst, saved_buf, rw_dst, N, C, has_ignore, ignore_idx, fault);
-            else               k_ce_fused_fwd_block<DTYPE, int32_t, 1><<<blocks, 256, 0, fast_ops_stream()>>>(x, static_cast<const int32_t*>(target), weight, loss_dst, saved_buf, rw_dst, N, C, has_ignore, ignore_idx, fault);
-        }
+        if (target_is_i64) launch_ce_fused_fwd_one<DTYPE, int64_t, 1>(x, static_cast<const int64_t*>(target), weight, loss_dst, saved_buf, rw_dst, N, C, has_ignore, ignore_idx, fault);
+        else               launch_ce_fused_fwd_one<DTYPE, int32_t, 1>(x, static_cast<const int32_t*>(target), weight, loss_dst, saved_buf, rw_dst, N, C, has_ignore, ignore_idx, fault);
+    }
+    if (red_mode != 0) {
         float* total_w_dst = saved_buf ? (saved_buf + 3 * N) : nullptr;
         const float* reduce_w_src = saved_buf ? (saved_buf + 2 * N) : temp_weights;
         if (out_f32) {
