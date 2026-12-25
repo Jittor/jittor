@@ -284,6 +284,10 @@ def cumprod(x, dim=None):
         return x.clone()
     can_scan = isinstance(x, jt.Var) and x.ndim > 0 and x.numel() > 0
     if can_scan and (x.is_finished or str(x.dtype) not in ("float32", "torch.float32")):
+        if _CUDA_EAGER_SCAN is not None and (jt.flags.no_grad or x.is_stop_grad()):
+            res = _CUDA_EAGER_SCAN(x, int(dim), True)
+            if res is not None:
+                return res
         res = _BACKEND_SCAN(x, int(dim), True)
         if res is not None:
             return res

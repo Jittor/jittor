@@ -216,9 +216,13 @@ PyObject* cuda_eager_minmax_dim(PyObject* x, int dim, bool keepdim, bool is_min)
 
 PyObject* cuda_eager_scan(PyObject* x, int dim, bool is_prod) {
 #if defined(IS_CUDA) && !defined(IS_COREX)
+    if (save_mem || profiler_enable || step_trace_active()) return none();
     Var* xv = nullptr;
     int dev_id = -1;
-    if (!can_eager_cuda_var(x, xv, dev_id) || xv->dtype() != ns_float32) return none();
+    if (!can_eager_cuda_var(x, xv, dev_id)) return none();
+    const NanoString dt = xv->dtype();
+    if (dt != ns_float32 && dt != ns_float16 && dt != ns_bfloat16) return none();
+    if (dt != ns_float32 && amp_reg) return none();
     int nd = (int)xv->shape.size();
     if (nd == 0) return none();
     if (dim < 0) dim += nd;
@@ -229,11 +233,17 @@ PyObject* cuda_eager_scan(PyObject* x, int dim, bool is_prod) {
     for (int i = dim + 1; i < nd; ++i) inner *= xv->shape[i];
     if (dim_size > 2048 || (inner == 1 && outer < 8 && dim_size > 256)) return none();
     EagerCudaLaunchScope launch(dev_id);
-    VarPtr out = alloc_cuda_var(xv->shape, ns_float32, dev_id);
-    cuda_fast_scan_f32(
-        static_cast<const float*>(xv->mem_ptr),
-        static_cast<float*>(out->mem_ptr),
-        outer, dim_size, inner, is_prod ? 1 : 0);
+    VarPtr out = alloc_cuda_var(xv->shape, dt, dev_id);
+    if (dt == ns_float32) {
+        cuda_fast_scan_f32(
+            static_cast<const float*>(xv->mem_ptr),
+            static_cast<float*>(out->mem_ptr),
+            outer, dim_size, inner, is_prod ? 1 : 0);
+    } else {
+        cuda_fast_scan_16f(
+            xv->mem_ptr, out->mem_ptr,
+            outer, dim_size, inner, is_prod ? 1 : 0, dt == ns_bfloat16 ? 1 : 0);
+    }
     return wrap_like(x, new VarHolder(std::move(out)));
 #elif defined(IS_ACL)
     if (is_prod || amp_reg || save_mem || profiler_enable || step_trace_active()
