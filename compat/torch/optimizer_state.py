@@ -156,6 +156,13 @@ def _load_custom_parameter_state(value, param, group, field=None):
 
 
 class _ParamState(dict):
+    def __new__(cls, *args, **kwargs):
+        # Reconstructing a mapping from entries produces a detached copy.
+        # Only the (owner, param, values) form is a write-through view.
+        if len(args) <= 1:
+            return dict(*args, **kwargs)
+        return super().__new__(cls)
+
     def __init__(self, owner, param, values):
         dict.__init__(self, values)
         self._owner = owner
@@ -167,6 +174,17 @@ class _ParamState(dict):
         values = dict(*args, **kwargs)
         for key, value in values.items():
             self[key] = value
+    def __reduce__(self):
+        return dict, (dict(self),)
+    def __copy__(self):
+        return dict(self)
+    def __deepcopy__(self, memo):
+        from copy import deepcopy
+        result = {}
+        memo[id(self)] = result
+        for key, value in self.items():
+            result[key] = deepcopy(value, memo)
+        return result
 
 
 class _OptState:

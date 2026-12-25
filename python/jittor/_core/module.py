@@ -1,7 +1,7 @@
 """Native Module ownership, parameter roles and module traversal."""
 from typing import List, Tuple
 from collections import OrderedDict
-from collections.abc import MutableMapping
+from collections.abc import Iterable, Mapping, MutableMapping
 import weakref
 import itertools
 import warnings
@@ -169,6 +169,19 @@ def _walk_by_dfs(module, prefix, recurse):
 
 class _ModuleChildren(MutableMapping):
     """Live child registration view; attributes remain the sole value owner."""
+    def __new__(cls, *args, **kwargs):
+        # Generic mapping transforms reconstruct type(view)(...) from mappings,
+        # empty args, or (key, value) iterables. Only a Module owns a live view.
+        if len(args) == 1 and not kwargs and isinstance(args[0], Module):
+            return super().__new__(cls)
+        if not args:
+            return dict(**kwargs)
+        if (len(args) == 1
+                and not isinstance(args[0], (Module, str, bytes, bytearray))
+                and isinstance(args[0], (Mapping, Iterable))):
+            return dict(args[0], **kwargs)
+        return super().__new__(cls)
+
     def __init__(self, owner):
         self._owner = weakref.ref(owner)
 
@@ -290,6 +303,18 @@ def register_module_forward_hook(hook, *, prepend=False, with_kwargs=False, alwa
 
 class _ModuleVars(MutableMapping):
     """Live parameter/buffer view stored in ``__dict__``; attributes own values."""
+
+    def __new__(cls, *args, **kwargs):
+        # Owner-bound construction always specifies (owner, kind) with a Module owner.
+        if len(args) == 2 and not kwargs and isinstance(args[0], Module):
+            return super().__new__(cls)
+        if not args:
+            return dict(**kwargs)
+        if (len(args) == 1
+                and not isinstance(args[0], (Module, str, bytes, bytearray))
+                and isinstance(args[0], (Mapping, Iterable))):
+            return dict(args[0], **kwargs)
+        return super().__new__(cls)
 
     def __init__(self, owner, kind):
         self._owner = weakref.ref(owner)
