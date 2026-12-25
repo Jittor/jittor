@@ -193,9 +193,13 @@ void PassManager::run_passes() {
     run_pass<ParallelPass>(generated_parallel);
     run_pass<AtomicTunerPass>(generated_parallel);
     run_pass<SharedReducePass>(generated_parallel);
-    // After the atomic tuner has decided where the atomics go.
-    run_pass<WarpReducePass>(generated_parallel);
+    // Run FloatAtomicFixPass before WarpReducePass so ordered-int float
+    // cuda_atomic_max/min statements remain bare for buffer matching and
+    // init/fix_float injection, while WarpReducePass can still fold warp-local
+    // partials before the single per-warp ordered-int atomic.
     run_pass<FloatAtomicFixPass>(generated_parallel && (!accelerator || policy.ordered_float_atomics));
+    // After the atomic tuner and float-atomic fix have decided where the atomics go.
+    run_pass<WarpReducePass>(generated_parallel);
     // After every pass that restructures loops, so it only sees the final nest.
     run_pass<ReduceAccumulatorPass>();
     // Needs the accumulators above to already be in place: they are what makes
