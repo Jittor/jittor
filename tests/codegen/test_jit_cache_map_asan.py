@@ -139,9 +139,253 @@ int main() {
 """
 
 
-def _compile_and_run(source, extra_includes=()):
+RETIRED_UNLOCKED = r"""
+#include <cstdio>
+#include <memory>
+#include <string>
+#include "utils/jit_cache_map.h"
+
+namespace jittor { int jit_cache_size = 4; }
+
+struct Token {
+    jittor::jit_cache_map<std::shared_ptr<Token>>* table;
+    int* total_dtors;
+    int* locked_dtors;
+    int* reentrant_ok;
+    Token(jittor::jit_cache_map<std::shared_ptr<Token>>* t, int* tot, int* lck, int* re)
+        : table(t), total_dtors(tot), locked_dtors(lck), reentrant_ok(re) {}
+    ~Token() {
+        (*total_dtors)++;
+        if (table->lock.test_and_set(std::memory_order_acquire)) {
+            (*locked_dtors)++;
+            return;
+        }
+        table->lock.clear(std::memory_order_release);
+        (void)table->size();
+        (void)table->contains("absent");
+        (*reentrant_ok)++;
+    }
+};
+
+struct DirectHandle {
+    jittor::jit_cache_map<DirectHandle>* table = nullptr;
+    int* total_dtors = nullptr;
+    int* locked_dtors = nullptr;
+    bool active = false;
+
+    DirectHandle() = default;
+    DirectHandle(jittor::jit_cache_map<DirectHandle>* t, int* tot, int* lck)
+        : table(t), total_dtors(tot), locked_dtors(lck), active(true) {}
+    DirectHandle(const DirectHandle&) = delete;
+    DirectHandle& operator=(const DirectHandle&) = delete;
+    DirectHandle(DirectHandle&& o) noexcept
+        : table(o.table), total_dtors(o.total_dtors), locked_dtors(o.locked_dtors), active(o.active) {
+        o.active = false;
+    }
+    DirectHandle& operator=(DirectHandle&& o) noexcept {
+        if (this != &o) {
+            reset();
+            table = o.table;
+            total_dtors = o.total_dtors;
+            locked_dtors = o.locked_dtors;
+            active = o.active;
+            o.active = false;
+        }
+        return *this;
+    }
+    void reset() {
+        if (!active) return;
+        active = false;
+        (*total_dtors)++;
+        if (table->lock.test_and_set(std::memory_order_acquire)) {
+            (*locked_dtors)++;
+        } else {
+            table->lock.clear(std::memory_order_release);
+            (void)table->size();
+        }
+    }
+    ~DirectHandle() { reset(); }
+};
+
+struct OwningDefault {
+    static std::atomic_flag* active_lock;
+    static int locked_dtors;
+    static int unlocked_dtors;
+    int val = 7;
+    bool owns = true;
+
+    OwningDefault() = default;
+    explicit OwningDefault(int v) : val(v), owns(true) {}
+    OwningDefault(const OwningDefault& o) : val(o.val), owns(true) {}
+    OwningDefault& operator=(const OwningDefault& o) {
+        release();
+        val = o.val;
+        owns = true;
+        return *this;
+    }
+    OwningDefault(OwningDefault&& o) noexcept : val(o.val), owns(o.owns) { o.owns = false; }
+    OwningDefault& operator=(OwningDefault&& o) noexcept {
+        if (this != &o) {
+            release();
+            val = o.val;
+            owns = o.owns;
+            o.owns = false;
+        }
+        return *this;
+    }
+    void release() {
+        if (!owns) return;
+        owns = false;
+        if (!active_lock) return;
+        if (active_lock->test_and_set(std::memory_order_acquire)) {
+            locked_dtors++;
+        } else {
+            active_lock->clear(std::memory_order_release);
+            unlocked_dtors++;
+        }
+    }
+    ~OwningDefault() { release(); }
+};
+std::atomic_flag* OwningDefault::active_lock = nullptr;
+int OwningDefault::locked_dtors = 0;
+int OwningDefault::unlocked_dtors = 0;
+
+struct ClearOnDrop {
+    jittor::jit_cache_map<std::shared_ptr<ClearOnDrop>>* table;
+    int id;
+    bool do_clear;
+    ClearOnDrop(jittor::jit_cache_map<std::shared_ptr<ClearOnDrop>>* t, int i, bool c)
+        : table(t), id(i), do_clear(c) {}
+    ~ClearOnDrop() {
+        if (do_clear) table->clear();
+    }
+};
+
+struct MutateKeyOnDrop {
+    std::string* caller_key;
+    int id;
+    MutateKeyOnDrop(std::string* k, int i) : caller_key(k), id(i) {}
+    ~MutateKeyOnDrop() {
+        if (caller_key) *caller_key = "changed";
+    }
+};
+
+int main() {
+    int total = 0, locked = 0, reentrant = 0;
+    {
+        jittor::jit_cache_map<std::shared_ptr<Token>> table;
+        table.capacity = 2;
+        auto mk = [&]() { return std::make_shared<Token>(&table, &total, &locked, &reentrant); };
+
+        // set() overwrite
+        table.set("a", mk());
+        table.set("a", mk());
+        // set() eviction at capacity
+        table.set("b", mk());
+        table.set("c", mk());
+        // operator[] eviction at capacity
+        table["d"] = mk();
+        // find_copy() miss keeps `out`; hit overwrites caller-held last reference unlocked
+        {
+            auto out = mk();
+            const Token* orig = out.get();
+            if (table.find_copy("missing", out) || out.get() != orig) return 2;
+            if (!table.find_copy("d", out) || out.get() == orig) return 2;
+        }
+        // direct multi-entry evict_down_to() retains newest survivor "g"
+        table.capacity = 5;
+        table.set("e", mk());
+        table.set("f", mk());
+        table.set("g", mk());
+        table.evict_down_to(1);
+        if (table.size() != 1 || !table.contains("g") || table.contains("f")) return 3;
+        // clear()
+        table.clear();
+        if (table.size() != 0) return 4;
+    }
+
+    int d_total = 0, d_locked = 0;
+    {
+        jittor::jit_cache_map<DirectHandle> dtable;
+        dtable.capacity = 2;
+        dtable.set("x", DirectHandle(&dtable, &d_total, &d_locked));
+        dtable.set("x", DirectHandle(&dtable, &d_total, &d_locked));
+        dtable.set("y", DirectHandle(&dtable, &d_total, &d_locked));
+        dtable.set("z", DirectHandle(&dtable, &d_total, &d_locked));
+        dtable["w"] = DirectHandle(&dtable, &d_total, &d_locked);
+        dtable.evict_down_to(1);
+        dtable.clear();
+    }
+
+    // Mutating reentrant destructor calling table.clear() during operator[] eviction
+    {
+        jittor::jit_cache_map<std::shared_ptr<ClearOnDrop>> mtable;
+        mtable.capacity = 1;
+        mtable.set("old", std::make_shared<ClearOnDrop>(&mtable, 1, true));
+        mtable["fresh"] = std::make_shared<ClearOnDrop>(&mtable, 2, false);
+        std::shared_ptr<ClearOnDrop> got;
+        if (mtable.size() != 1 || !mtable.find_copy("fresh", got) || !got || got->id != 2)
+            return 5;
+    }
+
+    // Evicted destructor mutating caller's key string during operator[] eviction
+    {
+        jittor::jit_cache_map<std::shared_ptr<MutateKeyOnDrop>> ktable;
+        ktable.capacity = 1;
+        std::string key = "fresh";
+        ktable.set("old", std::make_shared<MutateKeyOnDrop>(&key, 1));
+        ktable[key] = std::make_shared<MutateKeyOnDrop>(nullptr, 2);
+        std::shared_ptr<MutateKeyOnDrop> got;
+        if (key != "changed" || ktable.size() != 1
+                || !ktable.contains("fresh") || ktable.contains("changed")
+                || !ktable.find_copy("fresh", got) || !got || got->id != 2)
+            return 9;
+    }
+
+    // Owning default-constructed copyable type in find_copy(): zero locked destructors
+    {
+        jittor::jit_cache_map<OwningDefault> otable;
+        otable.capacity = 4;
+        OwningDefault::active_lock = &otable.lock;
+        OwningDefault::locked_dtors = 0;
+        OwningDefault::unlocked_dtors = 0;
+        otable.set("k", OwningDefault(42));
+        OwningDefault out(99);
+        if (otable.find_copy("nope", out) || out.val != 99) return 6;
+        if (!otable.find_copy("k", out) || out.val != 42) return 7;
+        otable.clear();
+        OwningDefault::active_lock = nullptr;
+        if (OwningDefault::locked_dtors != 0 || OwningDefault::unlocked_dtors == 0)
+            return 8;
+    }
+
+    printf("shared_total=%d shared_locked=%d reentrant=%d direct_total=%d direct_locked=%d owning_locked=%d\n",
+           total, locked, reentrant, d_total, d_locked, OwningDefault::locked_dtors);
+    if (total != 9 || locked != 0 || reentrant != 9 || d_total != 5 || d_locked != 0)
+        return 1;
+    return 0;
+}
+"""
+
+def _asan_toolchain_available(compiler):
+    """Probe whether `compiler -fsanitize=address` can build a trivial binary."""
+    with tempfile.TemporaryDirectory() as scratch:
+        scratch = Path(scratch)
+        probe_cc = scratch / "probe.cc"
+        probe_cc.write_text("int main() { return 0; }\n", encoding="utf-8")
+        probe = subprocess.run(
+            [compiler, "-std=c++14", "-fsanitize=address", str(probe_cc), "-o", str(scratch / "probe")],
+            capture_output=True, text=True, timeout=60,
+        )
+        return probe.returncode == 0, probe.stdout + probe.stderr
+
+
+def _compile_and_run(source, extra_includes=(), allow_build_skip=False):
     """Build `source` with ASan and run it; None if ASan is unavailable."""
     compiler = os.environ.get("CXX", "g++")
+    ok, probe_out = _asan_toolchain_available(compiler)
+    if not ok:
+        return None, probe_out
     with tempfile.TemporaryDirectory() as scratch:
         scratch = Path(scratch)
         source_path = scratch / "case.cc"
@@ -154,9 +398,9 @@ def _compile_and_run(source, extra_includes=()):
         build = subprocess.run(command, capture_output=True, text=True,
                                timeout=300)
         if build.returncode != 0:
-            # No libasan, or no <experimental/string_view>: report that rather
-            # than failing, but never quietly pass the first case.
-            return None, build.stdout + build.stderr
+            if allow_build_skip:
+                return None, build.stdout + build.stderr
+            raise AssertionError("ASan build failed:\n" + build.stdout + build.stderr)
         # Leaks are not what this looks for, and the predecessor case leaks by
         # construction. The link-order check is about LD_PRELOAD hygiene and
         # trips on a machine whose /etc/ld.so.preload injects a system library
@@ -178,9 +422,19 @@ class TestJitCacheMapUnderAsan(unittest.TestCase):
         self.assertIn("bounded=8 bounded_bad=0", output)
         self.assertEqual(run.returncode, 0, output)
 
+    def test_retired_values_are_destroyed_after_lock_release_under_asan(self):
+        run, output = _compile_and_run(
+            RETIRED_UNLOCKED, (SRC, sysconfig.get_path("include")))
+        if run is None:
+            self.skipTest("could not build with -fsanitize=address:\n" + output)
+        self.assertNotIn("AddressSanitizer", output)
+        self.assertIn("shared_total=9 shared_locked=0 reentrant=9", output)
+        self.assertIn("direct_total=5 direct_locked=0 owning_locked=0", output)
+        self.assertEqual(run.returncode, 0, output)
+
     def test_the_predecessor_pattern_is_what_asan_catches(self):
         """The check above would pass on a broken table if ASan were inert."""
-        run, output = _compile_and_run(PREDECESSOR)
+        run, output = _compile_and_run(PREDECESSOR, allow_build_skip=True)
         if run is None:
             self.skipTest("could not build with -fsanitize=address:\n" + output)
         self.assertIn("AddressSanitizer", output)
