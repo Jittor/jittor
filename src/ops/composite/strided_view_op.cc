@@ -256,10 +256,110 @@ void StridedViewOp::infer_shape() {
     }
 }
 
+static VarPtr strided_view_physical_grad(
+        Var* target, const NanoVector& target_strides, int64 target_offset,
+        const NanoVector& out_shape, const NanoVector& out_strides, int64 out_offset,
+        Var* out, Var* dout) {
+    int64 lo = std::min(target_offset, out_offset);
+    int64 hi = std::max(target_offset, out_offset);
+    auto extend_bounds = [&](const NanoVector& shp, const NanoVector& str, int64 off) {
+        int64 cur_lo = off, cur_hi = off;
+        for (size_t d = 0; d < shp.size(); ++d) {
+            if (shp[d] <= 0) continue;
+            int64 span = (shp[d] - 1) * str[d];
+            if (span >= 0) cur_hi += span;
+            else cur_lo += span;
+        }
+        if (cur_lo < lo) lo = cur_lo;
+        if (cur_hi > hi) hi = cur_hi;
+    };
+    extend_bounds(target->shape, target_strides, target_offset);
+    extend_bounds(out_shape, out_strides, out_offset);
+    int64 buf_len = hi - lo + 1;
+
+    TensorPlacementScope placement_scope(dout->placement);
+    ExecutionBackendScope backend_scope(construction_target_backend(dout));
+    auto out_idx = strided_flat_offsets(out_shape, out_strides, out_offset - lo, dout);
+    auto self_idx = strided_flat_offsets(target->shape, target_strides, target_offset - lo, dout);
+    // Accumulate and divide multiplicity in FP32 for FP16/BF16 inputs so large
+    // expand multiplicities (e.g. 65536) do not overflow to inf.
+    NanoString accum_dtype = (target->dtype() == ns_float16 || target->dtype() == ns_bfloat16)
+        ? ns_float32 : target->dtype();
+    VarPtr dout_cast = dout->dtype() == accum_dtype
+        ? VarPtr(dout) : make_unary(dout, accum_dtype);
+    auto flat_dout = make_reshape(contiguous_storage(dout_cast.ptr).ptr, NanoVector({out->num}));
+
+    uint8_t zero_bytes[16] = {0};
+    auto zero_scalar = make_array(zero_bytes, NanoVector(), accum_dtype);
+    auto buf_zeros = make_broadcast_shape(zero_scalar.ptr, NanoVector({buf_len}), NanoVector());
+    VarSlices vs_out(1);
+    vs_out.slices[0].set_var(out_idx.ptr);
+    auto buf = make_setitem(buf_zeros.ptr, move(vs_out), flat_dout.ptr, ns_add);
+
+    // Deduplicate overlapping input positions (e.g., expanded views where the
+    // same physical offset appears multiple times in `target`) so downstream
+    // reductions recover each physical gradient exactly once. Promote counts to
+    // FP64 whenever `target->num > 2^24` so repeated +1 additions do not saturate
+    // at FP32's 24-bit integer mantissa ceiling.
+    NanoString count_dtype = (accum_dtype == ns_float64
+                              || accum_dtype == ns_complex128
+                              || target->num > (int64(1) << 24))
+        ? ns_float64 : ns_float32;
+    VarPtr cnt_zero_scalar, cnt_one_scalar;
+    if (count_dtype == ns_float64) {
+        float64 z64 = 0.0, o64 = 1.0;
+        cnt_zero_scalar = make_array(&z64, NanoVector(), ns_float64);
+        cnt_one_scalar = make_array(&o64, NanoVector(), ns_float64);
+    } else {
+        float32 z32 = 0.0f, o32 = 1.0f;
+        cnt_zero_scalar = make_array(&z32, NanoVector(), ns_float32);
+        cnt_one_scalar = make_array(&o32, NanoVector(), ns_float32);
+    }
+    auto counts_zeros = make_broadcast_shape(cnt_zero_scalar.ptr, NanoVector({buf_len}), NanoVector());
+    auto ones = make_broadcast_shape(cnt_one_scalar.ptr, NanoVector({target->num}), NanoVector());
+    VarSlices vs_cnt(1);
+    vs_cnt.slices[0].set_var(self_idx.ptr);
+    auto counts = make_setitem(counts_zeros.ptr, move(vs_cnt), ones.ptr, ns_add);
+
+    VarSlices vs_g1(1);
+    vs_g1.slices[0].set_var(self_idx.ptr);
+    auto gathered_buf = make_getitem(buf.ptr, move(vs_g1));
+    VarSlices vs_g2(1);
+    vs_g2.slices[0].set_var(self_idx.ptr);
+    auto gathered_cnt = make_getitem(counts.ptr, move(vs_g2));
+    if (!accum_dtype.is_complex() && gathered_cnt->dtype() != accum_dtype)
+        gathered_cnt = make_unary(gathered_cnt.ptr, accum_dtype);
+    auto dedup = make_binary(gathered_buf.ptr, gathered_cnt.ptr, ns_divide);
+    if (dedup->dtype() != target->dtype())
+        dedup = make_unary(dedup.ptr, target->dtype());
+    return make_reshape(dedup.ptr, target->shape);
+}
+
 VarPtr StridedViewOp::grad(Var* out, Var* dout, Var* v, int v_index) {
     if (grad_src == nullptr) {
         if (v_index != 0) return nullptr;
         if (x->num == 0 || out->num == 0) return make_number(0, x);
+        if (!x->is_contiguous() || allocation_numel >= 0) {
+            NanoVector x_strides;
+            if (x->storage_strides.size() == x->shape.size()) {
+                x_strides = x->storage_strides;
+            } else {
+                vector<int64> dense(x->shape.size());
+                for (uint d = 0; d < x->shape.size(); ++d)
+                    dense[d] = x->storage_stride(d);
+                x_strides = NanoVector::make(dense.data(), dense.size());
+            }
+            int64 x_offset = 0;
+            if (allocation_numel >= 0) {
+                int64 elem_bytes = static_cast<int64>(x->dsize());
+                int64 x_offset_bytes = static_cast<int64>(x->current_storage_offset_bytes());
+                USER_CHECK(elem_bytes > 0 && x_offset_bytes % elem_bytes == 0)
+                    << "strided_view gradient requires element-aligned storage offset";
+                x_offset = x_offset_bytes / elem_bytes;
+            }
+            return strided_view_physical_grad(
+                x, x_strides, x_offset, shape, strides, storage_offset, out, dout);
+        }
         TensorPlacementScope placement_scope(dout->placement);
         ExecutionBackendScope backend_scope(construction_target_backend(dout));
         NanoString accum_dtype = (x->dtype() == ns_float16 || x->dtype() == ns_bfloat16)
@@ -282,76 +382,8 @@ VarPtr StridedViewOp::grad(Var* out, Var* dout, Var* v, int v_index) {
     // so `autograd.grad(y, self)` differentiates wrt `self` without double-counting root.
     if (v_index != 1) return nullptr;
     if (grad_src->num == 0 || out->num == 0) return make_number(0, grad_src);
-
-    int64 lo = std::min(self_offset, storage_offset);
-    int64 hi = std::max(self_offset, storage_offset);
-    auto extend_bounds = [&](const NanoVector& shp, const NanoVector& str, int64 off) {
-        int64 cur_lo = off, cur_hi = off;
-        for (size_t d = 0; d < shp.size(); ++d) {
-            if (shp[d] <= 0) continue;
-            int64 span = (shp[d] - 1) * str[d];
-            if (span >= 0) cur_hi += span;
-            else cur_lo += span;
-        }
-        if (cur_lo < lo) lo = cur_lo;
-        if (cur_hi > hi) hi = cur_hi;
-    };
-    extend_bounds(grad_src->shape, self_strides, self_offset);
-    extend_bounds(shape, strides, storage_offset);
-    int64 buf_len = hi - lo + 1;
-
-    TensorPlacementScope placement_scope(dout->placement);
-    ExecutionBackendScope backend_scope(construction_target_backend(dout));
-    auto out_idx = strided_flat_offsets(shape, strides, storage_offset - lo, dout);
-    auto self_idx = strided_flat_offsets(grad_src->shape, self_strides, self_offset - lo, dout);
-    // Accumulate and divide multiplicity in FP32 for FP16/BF16 inputs so large
-    // expand multiplicities (e.g. 65536) do not overflow to inf.
-    NanoString accum_dtype = (grad_src->dtype() == ns_float16 || grad_src->dtype() == ns_bfloat16)
-        ? ns_float32 : grad_src->dtype();
-    VarPtr dout_cast = dout->dtype() == accum_dtype
-        ? VarPtr(dout) : make_unary(dout, accum_dtype);
-    auto flat_dout = make_reshape(contiguous_storage(dout_cast.ptr).ptr, NanoVector({out->num}));
-
-    uint8_t zero_bytes[16] = {0};
-    auto zero_scalar = make_array(zero_bytes, NanoVector(), accum_dtype);
-    auto buf_zeros = make_broadcast_shape(zero_scalar.ptr, NanoVector({buf_len}), NanoVector());
-    VarSlices vs_out(1);
-    vs_out.slices[0].set_var(out_idx.ptr);
-    auto buf = make_setitem(buf_zeros.ptr, move(vs_out), flat_dout.ptr, ns_add);
-
-    // Deduplicate overlapping input positions (e.g., expanded views where the
-    // same physical offset appears multiple times in `grad_src`) so downstream
-    // reductions recover each physical gradient exactly once.
-    NanoString count_dtype = (accum_dtype == ns_float64 || accum_dtype == ns_complex128)
-        ? ns_float64 : ns_float32;
-    VarPtr cnt_zero_scalar, cnt_one_scalar;
-    if (count_dtype == ns_float64) {
-        float64 z64 = 0.0, o64 = 1.0;
-        cnt_zero_scalar = make_array(&z64, NanoVector(), ns_float64);
-        cnt_one_scalar = make_array(&o64, NanoVector(), ns_float64);
-    } else {
-        float32 z32 = 0.0f, o32 = 1.0f;
-        cnt_zero_scalar = make_array(&z32, NanoVector(), ns_float32);
-        cnt_one_scalar = make_array(&o32, NanoVector(), ns_float32);
-    }
-    auto counts_zeros = make_broadcast_shape(cnt_zero_scalar.ptr, NanoVector({buf_len}), NanoVector());
-    auto ones = make_broadcast_shape(cnt_one_scalar.ptr, NanoVector({grad_src->num}), NanoVector());
-    VarSlices vs_cnt(1);
-    vs_cnt.slices[0].set_var(self_idx.ptr);
-    auto counts = make_setitem(counts_zeros.ptr, move(vs_cnt), ones.ptr, ns_add);
-
-    VarSlices vs_g1(1);
-    vs_g1.slices[0].set_var(self_idx.ptr);
-    auto gathered_buf = make_getitem(buf.ptr, move(vs_g1));
-    VarSlices vs_g2(1);
-    vs_g2.slices[0].set_var(self_idx.ptr);
-    auto gathered_cnt = make_getitem(counts.ptr, move(vs_g2));
-    if (!accum_dtype.is_complex() && gathered_cnt->dtype() != accum_dtype)
-        gathered_cnt = make_unary(gathered_cnt.ptr, accum_dtype);
-    auto dedup = make_binary(gathered_buf.ptr, gathered_cnt.ptr, ns_divide);
-    if (dedup->dtype() != grad_src->dtype())
-        dedup = make_unary(dedup.ptr, grad_src->dtype());
-    return make_reshape(dedup.ptr, grad_src->shape);
+    return strided_view_physical_grad(
+        grad_src, self_strides, self_offset, shape, strides, storage_offset, out, dout);
 }
 
 } // namespace jittor
