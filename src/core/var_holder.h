@@ -187,6 +187,7 @@ struct VarHolder {
     void retain_python_view_base();
     PyObject* collectable_view_base();
     void clear_collectable_view_base();
+    void prepare_for_weakref_clear();
     // @pyjt(_view_base_object)
     PyObject* view_base_object();
     // Live native writeback/storage carrier (`view->base`), never a stale

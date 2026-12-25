@@ -99,5 +99,9 @@ reference/logsumexp
 ```
 -->
 
+原生 `jt.Var` 支持 `weakref.ref` 和 `weakref.finalize`。弱引用跟踪 Python 包装对象的生命周期。
+同一底层存储的其他视图可以继续存活。定义带 `__slots__` 的子类时，继承基类的弱引用槽即可。
+如果子类此前显式声明了 `"__weakref__"`，升级后请从 `__slots__` 中移除这一项。
+
 :::{autopublicmodule} jittor
 :::

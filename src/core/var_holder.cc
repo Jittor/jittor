@@ -1550,6 +1550,13 @@ void VarHolder::clear_collectable_view_base() {
     if (view) Py_CLEAR(view->base_owner);
 }
 
+void VarHolder::prepare_for_weakref_clear() {
+    // Disallow re-entrant weakref callbacks from observing or resurrecting
+    // this dying PyObject via python_owner or non-owning VarView::base links.
+    python_owner = nullptr;
+    orphan_views();
+}
+
 PyObject* VarHolder::view_base_object() {
     PyObject* owner = collectable_view_base();
     if (!owner && view && view->base) owner = view->base->python_owner;

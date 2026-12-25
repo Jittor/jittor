@@ -39,9 +39,9 @@ _INT64_MAX = (1 << 63) - 1
 # Store only nonempty versions. The empty guard for externally visible storage
 # must never match, even when the address escaped after a tag was created.
 # Each value is a single atomic (token, tag) pair paired with weakref.finalize
-# (or a __dict__ lifetime guard for non-weakrefable raw jt.Var) so GC immediately
-# evicts dead entries instead of pinning GPU parent tensors in VRAM, and reentrant
-# clears cannot desynchronize tags from their eviction tokens.
+# (with a __dict__ lifetime guard fallback for any non-weakrefable custom object)
+# so GC immediately evicts dead entries instead of pinning GPU parent tensors
+# in VRAM, and reentrant clears cannot desynchronize tags from their eviction tokens.
 _HOST_TAGS = {}
 _HOST_TAG_SEQ = 0
 _HOST_TAGS_MAX = 4096

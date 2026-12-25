@@ -198,9 +198,59 @@ class TestInstanceDictParticipatesInGC(unittest.TestCase):
         del v.foo
         self.assertFalse(hasattr(v, "foo"))
 
+    def test_native_var_weakrefs_expire_once_with_and_without_cycles(self):
+        for cyclic in (False, True):
+            released = []
+            value = jt.array([1.0])
+            self.assertIs(type(value), jt.Var)
+            if cyclic:
+                value.peer = value
+            reference = weakref.ref(value)
+            finalizer = weakref.finalize(value, released.append, "done")
+            self.assertIs(reference(), value)
+            del value
+            if cyclic:
+                gc.collect()
+            self.assertIsNone(reference())
+            self.assertFalse(finalizer.alive)
+            gc.collect()
+            self.assertEqual(released, ["done"])
+
+    def test_native_var_weakref_finalizer_cannot_resurrect_via_live_view(self):
+        # A finalizer holding a live native view must observe None from both
+        # _view_base_object() and _storage_view_base_object(), never resurrecting
+        # the refcount-0 base wrapper before tp_free().
+        for _ in range(64):
+            observed = []
+            base = jt.arange(8).float32().sync()
+            slice_view = base[1:5]
+            perm_view = base.reshape((2, 4))._storage_permute((1, 0))
+            self.assertIs(slice_view._view_base_object(), base)
+            self.assertIs(slice_view._storage_view_base_object(), base)
+
+            def _on_finalize(sv=slice_view, pv=perm_view):
+                observed.append((
+                    sv._view_base_object(),
+                    sv._storage_view_base_object(),
+                    pv._view_base_object(),
+                    pv._storage_view_base_object(),
+                ))
+
+            weakref.finalize(base, _on_finalize)
+            del base
+            gc.collect()
+            self.assertEqual(observed, [(None, None, None, None)])
+            self.assertIsNone(slice_view._view_base_object())
+            self.assertIsNone(slice_view._storage_view_base_object())
+            self.assertEqual(slice_view.numpy().tolist(), [1.0, 2.0, 3.0, 4.0])
+            self.assertEqual(perm_view.numpy().shape, (4, 2))
+
     def test_var_subtype_converts_and_releases_its_type_and_slots(self):
         class Tensor(jt.Var):
-            __slots__ = ("peer", "__weakref__")
+            __slots__ = ("peer",)
+
+        self.assertGreater(jt.Var.__weakrefoffset__, 0)
+        self.assertEqual(Tensor.__weakrefoffset__, jt.Var.__weakrefoffset__)
 
         type_ref = weakref.ref(Tensor)
         value = Tensor([1.0, 2.0])
