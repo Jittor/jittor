@@ -282,12 +282,60 @@ def _snapshot_storage(value):
     return _Storage(value)
 
 
+def _is_nonzero_acl_device(tensor):
+    """Return True when ``tensor`` resides on an ACL/NPU device other than rank 0."""
+    device = getattr(tensor, "device", None)
+    if isinstance(device, str):
+        if device == "cpu" or device.startswith("cpu:"):
+            return False
+        if device.startswith("npu:"):
+            suffix = device.split(":", 1)[1]
+            if suffix.isdigit():
+                return int(suffix) != 0
+            return False
+        elif device != "npu":
+            return False
+    elif device is not None:
+        dev_type = getattr(device, "type", None)
+        if dev_type == "cpu":
+            return False
+        if dev_type == "npu":
+            index = getattr(device, "index", None)
+            if index is not None:
+                return int(index) != 0
+        elif dev_type is not None:
+            return False
+
+    pb = getattr(tensor, "placement_backend", None)
+    if pb == 0:
+        return False
+    if pb == 2:
+        dev_id = getattr(tensor, "device_id", -1)
+        if isinstance(dev_id, int) and dev_id >= 0:
+            return dev_id != 0
+        cur_fn = getattr(jt.core, "current_device", None)
+        return int(cur_fn()) != 0 if callable(cur_fn) else False
+    return False
+
+
 def _fetch_arrays(tensors):
     """Submit a single fetch after materializing contiguous inputs, then await publication."""
     if not tensors:
         return ()
-    operands = [t if _snapshot_is_contiguous(t) else t.contiguous() for t in tensors]
+    from jittor._core.var import device_scope_like
+    operands = []
+    for t in tensors:
+        if _snapshot_is_contiguous(t):
+            operands.append(t)
+        else:
+            with device_scope_like(t, prefer_reference=True):
+                operands.append(t.contiguous())
     jt.sync(operands, device_sync=False, weak_sync=False)
+    # FetchOp stages through an ACL copy stream pinned to rank 0, which cannot
+    # wait on events recorded on a different NPU rank.
+    if (getattr(getattr(jt.compiler, "build_config", None), "backend", None) == "acl"
+            and any(_is_nonzero_acl_device(t) for t in operands)):
+        return tuple(jt.fetch_sync(operands))
     done = _Event()
     captured = None
 
