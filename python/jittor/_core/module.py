@@ -169,6 +169,13 @@ def _walk_by_dfs(module, prefix, recurse):
 
 class _ModuleChildren(MutableMapping):
     """Live child registration view; attributes remain the sole value owner."""
+    def __new__(cls, owner):
+        # Generic mapping transforms reconstruct type(view)(mapping). As with
+        # copy and pickle, that result has no owning module and is a snapshot.
+        if not isinstance(owner, Module) and isinstance(owner, MutableMapping):
+            return dict(owner)
+        return super().__new__(cls)
+
     def __init__(self, owner):
         self._owner = weakref.ref(owner)
 
@@ -290,6 +297,12 @@ def register_module_forward_hook(hook, *, prepend=False, with_kwargs=False, alwa
 
 class _ModuleVars(MutableMapping):
     """Live parameter/buffer view stored in ``__dict__``; attributes own values."""
+
+    def __new__(cls, owner, kind=None):
+        # Owner-bound construction always specifies parameters or buffers.
+        if kind is None and isinstance(owner, MutableMapping) and not isinstance(owner, Module):
+            return dict(owner)
+        return super().__new__(cls)
 
     def __init__(self, owner, kind):
         self._owner = weakref.ref(owner)

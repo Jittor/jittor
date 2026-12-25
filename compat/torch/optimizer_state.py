@@ -156,6 +156,13 @@ def _load_custom_parameter_state(value, param, group, field=None):
 
 
 class _ParamState(dict):
+    def __new__(cls, *args, **kwargs):
+        # Reconstructing a mapping from its entries produces a detached copy.
+        # Only the owner, parameter, values form is a write-through view.
+        if len(args) == 1 and not kwargs and isinstance(args[0], Mapping):
+            return dict(args[0])
+        return super().__new__(cls)
+
     def __init__(self, owner, param, values):
         dict.__init__(self, values)
         self._owner = owner
