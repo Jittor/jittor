@@ -991,6 +991,77 @@ class TestStepCaptureCuda(TestStepCapture):
     def tearDown(self):
         jt.flags.use_cuda = self._use_cuda
 
+    def test_cuda_indexed_write_with_live_physical_windows(self):
+        with jt.no_grad():
+            x = jt.zeros((4, 8), dtype="float32").sync()
+            first = x._physical_storage_window()
+            second = x._physical_storage_window()
+            row = jt.full((1, 8), 7.0, dtype="float32").sync()
+            row2 = jt.full((1, 8), 11.0, dtype="float32").sync()
+            index = jt.array([2]).int64().sync()
+            index2 = jt.array([0]).int64().sync()
+            saved = first._saved_storage_version()[2]
+            version = first._autograd_version()
+
+            # Refused under keep_graph=1.
+            with jt.flag_scope(keep_graph=1):
+                self.assertFalse(x._try_indexed_storage_write(row, [index], [0]))
+
+            # An overlapping source is never safe, even with matching versions.
+            all_rows = jt.arange(4).int64().sync()
+            self.assertFalse(x._try_indexed_storage_write(x, [all_rows], [0]))
+
+            # A physical storage window itself must never be accepted as a write target.
+            flat_val = jt.full((1,), 5.0, dtype="float32").sync()
+            self.assertFalse(first._try_indexed_storage_write(flat_val, [index], [0]))
+
+            # Under eager_storage_views=0, a pending _storage_permute after
+            # infer_shape() shares x's allocation without a Python VarView
+            # (`root == this`, `root->var != allocation`); writing through it
+            # must be rejected so base/window autograd_version cannot be skipped.
+            with jt.flag_scope(eager_storage_views=0):
+                perm = x._storage_permute((1, 0))
+                self.assertEqual(tuple(perm.shape), (8, 4))
+                col = jt.full((1, 4), 3.0, dtype="float32").sync()
+                self.assertFalse(perm._try_indexed_storage_write(col, [index], [0]))
+                # While a non-window pending alias shares x's ring, writing to x
+                # itself must also be rejected.
+                self.assertFalse(x._try_indexed_storage_write(row, [index], [0]))
+                del perm
+
+            # A non-window sibling alias on the share ring must also block writes.
+            non_window = jt.core._ready_step_gradient(x)
+            self.assertFalse(x._try_indexed_storage_write(row, [index], [0]))
+            del non_window
+
+            self.assertEqual(first._saved_storage_version()[2], saved)
+            self.assertEqual(first._autograd_version(), version)
+            self.assertEqual(x._saved_storage_version()[2], saved)
+            self.assertEqual(x._autograd_version(), version)
+
+            # First write: both version counters must increment immediately before numpy().
+            self.assertTrue(x._try_indexed_storage_write(row, [index], [0]))
+            for holder in (x, first, second):
+                self.assertEqual(holder._saved_storage_version()[2], saved + 1)
+                self.assertEqual(holder._autograd_version(), version + 1)
+
+            # Consecutive second write: both version counters advance again before numpy().
+            self.assertTrue(x._try_indexed_storage_write(row2, [index2], [0]))
+            for holder in (x, first, second):
+                self.assertEqual(holder._saved_storage_version()[2], saved + 2)
+                self.assertEqual(holder._autograd_version(), version + 2)
+
+            del x
+            # Even after the base dies, a physical window still cannot be written.
+            self.assertFalse(first._try_indexed_storage_write(flat_val, [index], [0]))
+            expected = np.zeros((4, 8), dtype=np.float32)
+            expected[2] = 7.0
+            expected[0] = 11.0
+            for window in (first, second):
+                np.testing.assert_array_equal(window.numpy(), expected.ravel())
+                self.assertEqual(window._saved_storage_version()[2], saved + 2)
+                self.assertEqual(window._autograd_version(), version + 2)
+
     def test_cuda_output_snapshots_survive_replay_and_invalidation(self):
         with jt.no_grad():
             captured = jt.capture_step(lambda value: value * 2 + 1)
