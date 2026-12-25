@@ -1096,18 +1096,66 @@ def eigh(input, UPLO="L", *, out=None):
     return w, v
 
 
+def _is_cholesky_linalg_error(exc):
+    import numpy as np
+    if isinstance(exc, np.linalg.LinAlgError):
+        return True
+    if isinstance(exc, RuntimeError):
+        message = str(exc)
+        return (
+            "LinAlgError" in message
+            or "positive definite" in message
+            or "positive-definite" in message
+        )
+    return False
+
+
 def cholesky(input, *, upper=False, out=None):
-    """``torch.linalg.cholesky(input, *, upper=False, out=None)``."""
+    """Torch-compatible eager cholesky with input-time value semantics."""
+    import jittor as jt
+    from ...tensor_state import compatibility_owner
     import jittor.linalg as native_linalg
     from jittor._core.dtypes import dtype_name
-    L = native_linalg.cholesky(input)
-    res = L.transpose(-2, -1) if upper else L
-    if upper and dtype_name(res.dtype) in ("complex64", "complex128"):
-        res = res.conj()
+
+    if out is not None:
+        if not isinstance(out, jt.Var):
+            raise TypeError("cholesky(): argument 'out' must be Tensor")
+        _check_out_autograd("linalg.cholesky", out, input)
+        check_inplace = getattr(out, "_check_inplace_autograd", None)
+        if callable(check_inplace):
+            check_inplace()
+        if not _same_device(out, input):
+            raise RuntimeError(
+                f"Expected all tensors to be on the same device, but found at least two devices, {input.device} and {out.device}!"
+            )
+        if _canonical_dtype_name(out.dtype) != _canonical_dtype_name(input.dtype):
+            raise RuntimeError(
+                f"linalg.cholesky: Expected out tensor to have dtype {input.dtype}, but got {out.dtype}"
+            )
+
+    linalg_err = compatibility_owner(jt)._C._LinAlgError
+    try:
+        L = native_linalg.cholesky(input)
+        res = L.transpose(-2, -1) if upper else L
+        if upper and dtype_name(res.dtype) in ("complex64", "complex128"):
+            res = res.conj()
+        # Torch's linalg API is eager. Materialize BEFORE touching `out` so a
+        # factorization error never mutates `out`, and without detach() so the
+        # result's autograd history remains live across later in-place writes.
+        res.sync(False, False)
+    except linalg_err:
+        raise
+    except Exception as exc:
+        if _is_cholesky_linalg_error(exc):
+            raise linalg_err(str(exc)) from exc
+        raise
+
     if out is not None:
         if tuple(out.shape) != tuple(res.shape):
             out.resize_(res.shape)
-        return out.copy_(res)
+        out.copy_(res)
+        out.sync(False, False)
+        return out
     return res
 
 

@@ -154,6 +154,12 @@ from .api import (
 from ...context import InstallContext, registry_for
 
 
+class _LinAlgError(RuntimeError):
+    """Shim-side counterpart of torch._C._LinAlgError."""
+
+    __module__ = "torch._C"
+
+
 def _install_cuda(g, registry=None):
     context = get_install_context(g, required=False)
     if context is None:
@@ -455,6 +461,8 @@ def _install_cuda(g, registry=None):
         _modules["torch._C._cpu"] = cpu_c
         _modules["torch._C._functorch"] = functorch_c
     g._C = _modules["torch._C"]
+    if not hasattr(g._C, "_LinAlgError"):
+        g._C._LinAlgError = _LinAlgError
     if not hasattr(g, "TensorType"):
         g.TensorType = TensorType
     if not hasattr(g, "DeviceObjType") and hasattr(g, "device"):
