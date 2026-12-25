@@ -1551,10 +1551,11 @@ class TestSdpaRoutes(unittest.TestCase):
         k = torch.randn(1, 4, 16, 32, device="cuda")
         v = torch.randn(1, 4, 16, 32, device="cuda")
         mask = torch.randn(1, 1, 16, 16, device="cuda")
+        hopper = attention._architecture(tuple(getattr(jt.flags, "cuda_archs", None) or ()))[0]
         attention._ROUTES.clear()
         with torch.no_grad():
             first = sdpa(q, k, v, attn_mask=mask).numpy()
-            self.assertEqual(len(attention._ROUTES), 1)
+            self.assertEqual(len(attention._ROUTES), 0 if hopper else 1)
             second = sdpa(q, k, v, attn_mask=mask).numpy()
         np.testing.assert_array_equal(first, second)
         # A registry change is a new walk: the override answers.
@@ -1568,12 +1569,16 @@ class TestSdpaRoutes(unittest.TestCase):
             third = sdpa(q, k, v, attn_mask=mask).numpy()
         self.assertEqual(len(calls), 1)
         np.testing.assert_allclose(third, first, rtol=1e-4, atol=1e-5)
-        # Training is never remembered.
+        # Masked training caches only the flash-miss decision and keeps live autograd.
         attention._ROUTES.clear()
         qg = q.clone().requires_grad_(True)
         sdpa(qg, k, v, attn_mask=mask).sum().backward()
-        self.assertEqual(len(attention._ROUTES), 0)
+        self.assertEqual(len(attention._ROUTES), 1)
+        self.assertIsNone(next(iter(attention._ROUTES.values()))[2])
         self.assertEqual(tuple(qg.grad.shape), (1, 4, 16, 32))
+        qg2 = q.clone().requires_grad_(True)
+        sdpa(qg2, k, v, attn_mask=mask).sum().backward()
+        np.testing.assert_allclose(qg2.grad.cpu().numpy(), qg.grad.cpu().numpy(), rtol=1e-4, atol=1e-5)
         native.LAST_FUSED_KERNEL[0] = None
 
     @unittest.skipUnless(_CUDA_KERNELS, "the routes remembered are CUDA kernels")
@@ -1611,9 +1616,10 @@ class TestSdpaRoutes(unittest.TestCase):
         try:
             with torch.no_grad():
                 first = sdpa(q, k, v).numpy()
+                hopper = attention._architecture(tuple(getattr(jt.flags, "cuda_archs", None) or ()))[0]
                 if attention._LAST_MISS[0] != "dtype":
                     self.skipTest("flash declined float32 for %s" % attention._LAST_MISS[0])
-                self.assertEqual(len(attention._ROUTES), 1)
+                self.assertEqual(len(attention._ROUTES), 0 if hopper else 1)
                 np.testing.assert_array_equal(sdpa(q, k, v).numpy(), first)
                 os.environ["JITTOR_FLASH_ATTN_CAST_FLOAT32"] = "1"
                 cast = sdpa(q, k, v).numpy()
