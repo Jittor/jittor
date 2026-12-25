@@ -15,6 +15,7 @@ Python exception, which is why each case is spelled out separately.
 
 import gc
 import signal
+import sys
 import textwrap
 import unittest
 import weakref
@@ -198,9 +199,262 @@ class TestInstanceDictParticipatesInGC(unittest.TestCase):
         del v.foo
         self.assertFalse(hasattr(v, "foo"))
 
+    def test_native_var_weakrefs_expire_once_with_and_without_cycles(self):
+        for cyclic in (False, True):
+            released = []
+            value = jt.array([1.0])
+            self.assertIs(type(value), jt.Var)
+            if cyclic:
+                value.peer = value
+            reference = weakref.ref(value)
+            finalizer = weakref.finalize(value, released.append, "done")
+            self.assertIs(reference(), value)
+            del value
+            if cyclic:
+                gc.collect()
+            self.assertIsNone(reference())
+            self.assertFalse(finalizer.alive)
+            gc.collect()
+            self.assertEqual(released, ["done"])
+
+    def test_var_weakref_finalizer_cannot_resurrect_dying_view_base(self):
+        # Native non-owning views and cyclic references must see None from both
+        # _view_base_object() and _storage_view_base_object() inside weakref
+        # finalizers instead of resurrecting a VarHolder mid-tp_dealloc.
+        for cyclic in (False, True):
+            observed = []
+            base = jt.array([1.0, 2.0, 3.0, 4.0]).sync()
+            view = base[1:3]
+            self.assertIs(view._view_base_object(), base)
+            self.assertIs(view._storage_view_base_object(), base)
+            if cyclic:
+                base.self_ref = base
+
+            def inspect_view(target=view, out=observed):
+                out.append((
+                    target._view_base_object(),
+                    target._storage_view_base_object(),
+                ))
+
+            base_ref = weakref.ref(base)
+            fin = weakref.finalize(base, inspect_view)
+            del base
+            if cyclic:
+                gc.collect()
+            self.assertFalse(fin.alive)
+            self.assertIsNone(base_ref())
+            self.assertEqual(observed, [(None, None)])
+            self.assertIsNone(view._view_base_object())
+            self.assertIsNone(view._storage_view_base_object())
+            np.testing.assert_allclose(view.numpy(), [2.0, 3.0])
+
+        # Also verify views constructed via _transpose_view_source and _strided_view
+        # cannot resurrect a cyclic base inside a weakref finalizer.
+        t_base = jt.array(np.arange(6, dtype=np.float32).reshape(2, 3)).sync()
+        t_base.self_ref = t_base
+        t_view = t_base.transpose(1, 0)
+        t_src = t_view._transpose_view_source()
+        s_view = t_view._strided_view((2, 3), (3, 1), 0)
+        self.assertIs(t_src._view_base_object(), t_base)
+        self.assertIs(s_view._view_base_object(), t_base)
+        t_obs = []
+        t_ref = weakref.ref(t_base)
+
+        def inspect_extra(v1=t_src, v2=s_view, out=t_obs):
+            out.append((
+                v1._view_base_object(), v1._storage_view_base_object(),
+                v2._view_base_object(), v2._storage_view_base_object(),
+            ))
+
+        t_fin = weakref.finalize(t_base, inspect_extra)
+        del t_view, t_base
+        gc.collect()
+        self.assertFalse(t_fin.alive)
+        self.assertIsNone(t_ref())
+        self.assertEqual(t_obs, [(None, None, None, None)])
+
+        # Torch-style owning view subclass broken by cyclic GC must likewise
+        # observe None without resurrecting the dying base.
+        class OwningTensor(jt.Var):
+            __slots__ = ()
+            _frontend_view_base_ownership = True
+
+        observed_owning = []
+        token = jittor_core._set_tensor_frontend_type(OwningTensor)
+        try:
+            base = jt.array([10.0, 20.0, 30.0]).sync()
+            view = base[1:]
+            self.assertIs(type(base), OwningTensor)
+            self.assertIs(type(view), OwningTensor)
+            self.assertIs(view._view_base_object(), base)
+            self.assertIs(view._storage_view_base_object(), base)
+            base.cycle_view = view
+            view_ref = weakref.ref(view)
+            base_ref = weakref.ref(base)
+
+            callback_calls = []
+
+            def inspect_owning(vref=view_ref, out=observed_owning, calls=callback_calls):
+                v = vref()
+                calls.append(v is not None)
+                if v is not None:
+                    out.append((v._view_base_object(), v._storage_view_base_object()))
+
+            fin = weakref.finalize(base, inspect_owning)
+            del base, view
+            gc.collect()
+            self.assertFalse(fin.alive)
+            self.assertEqual(len(callback_calls), 1)
+            self.assertIsNone(base_ref())
+            self.assertIsNone(view_ref())
+            for pair in observed_owning:
+                self.assertEqual(pair, (None, None))
+
+            # Real view reanchoring (_reanchor_views_to_flat) over a shared flat
+            # alias updates both base_weakref and retained base_owner_weakref to
+            # the new flat root; a subsequent detached rebind (_rebind_detached)
+            # orphans writeback while keeping retained base_owner alive until
+            # the cycle is collected.
+            orig = jt.array([1.0, 2.0, 3.0]).sync()
+            owning_view = orig[1:]
+            self.assertIs(owning_view._view_base_object(), orig)
+            self.assertIs(owning_view._storage_view_base_object(), orig)
+            flat = orig._storage_flat_view()
+            self.assertTrue(orig._reanchor_views_to_flat(flat))
+            self.assertIs(owning_view._view_base_object(), flat)
+            self.assertIs(owning_view._storage_view_base_object(), flat)
+            # Orphan writeback via detached rebind on flat; base_owner still
+            # retains flat cleanly, and collecting a flat<->owning_view cycle
+            # clears both weakrefs before finalizers run.
+            flat._rebind_detached(jt.array([9.0, 8.0, 7.0, 6.0]).sync())
+            self.assertIs(owning_view._view_base_object(), flat)
+            self.assertIsNone(owning_view._storage_view_base_object())
+            flat.cycle_view = owning_view
+            flat_ref = weakref.ref(flat)
+            owning_view_ref = weakref.ref(owning_view)
+            reanchor_obs = []
+            reanchor_fin = weakref.finalize(
+                flat,
+                lambda vref=owning_view_ref, out=reanchor_obs: (
+                    out.append((vref()._view_base_object(), vref()._storage_view_base_object()))
+                    if vref() is not None else out.append(("expired", "expired"))
+                ),
+            )
+            del orig, flat, owning_view
+            gc.collect()
+            self.assertFalse(reanchor_fin.alive)
+            self.assertIsNone(flat_ref())
+            self.assertIsNone(owning_view_ref())
+            self.assertIn(reanchor_obs, ([(None, None)], [("expired", "expired")]))
+
+            # Non-owning plain jt.Var view over a cyclic OwningTensor base must
+            # observe (None, None) deterministically when the base is collected.
+            orig2 = jt.array([4.0, 5.0, 6.0]).sync()
+            orig2.self_ref = orig2
+            plain_token = jittor_core._set_tensor_frontend_type(jt.Var)
+            try:
+                plain_view = orig2[1:]
+            finally:
+                jittor_core._reset_tensor_frontend_type(plain_token)
+            orig2_obs = []
+            orig2_ref = weakref.ref(orig2)
+            fin2 = weakref.finalize(
+                orig2,
+                lambda v=plain_view, out=orig2_obs: out.append(
+                    (v._view_base_object(), v._storage_view_base_object())
+                ),
+            )
+            del orig2
+            gc.collect()
+            self.assertFalse(fin2.alive)
+            self.assertIsNone(orig2_ref())
+            self.assertEqual(orig2_obs, [(None, None)])
+            del plain_view
+        finally:
+            jittor_core._reset_tensor_frontend_type(token)
+
+        # Dying view must unlink from parent->views before weakref finalizers run,
+        # so a callback mutating the parent never walks into the dying view.
+        parent = jt.array([1.0, 2.0, 3.0]).sync()
+        child = parent[1:]
+        mutated = []
+
+        def mutate_parent(p=parent, flag=mutated):
+            p.assign(jt.array([9.0, 8.0, 7.0]).sync())
+            flag.append(True)
+
+        child_fin = weakref.finalize(child, mutate_parent)
+        del child
+        self.assertFalse(child_fin.alive)
+        self.assertEqual(mutated, [True])
+        np.testing.assert_allclose(parent.numpy(), [9.0, 8.0, 7.0])
+
+        # Weakref callback invoking _state_capture_end() while a rebound tensor
+        # is dying (both direct refcount-0 and cyclic GC) must not recover it.
+        for cyclic in (False, True):
+            captured = []
+            state_var = jt.array([1.0, 2.0]).sync()
+            if cyclic:
+                state_var.self_ref = state_var
+            jittor_core._state_capture_begin()
+            try:
+                state_var.assign(jt.array([3.0, 4.0]).sync())
+                state_ref = weakref.ref(state_var)
+                state_fin = weakref.finalize(
+                    state_var, lambda out=captured: out.append(jittor_core._state_capture_end())
+                )
+                del state_var
+                if cyclic:
+                    gc.collect()
+                self.assertFalse(state_fin.alive)
+                self.assertIsNone(state_ref())
+                self.assertEqual(captured, [[]])
+            finally:
+                if not captured:
+                    jittor_core._state_capture_end()
+
+        # Multi-holder state capture where one captured holder is cyclic-GC'd
+        # during _state_capture_end() (while another remains live) must skip
+        # the expired entry safely and return only the live holder.
+        live_var = jt.array([1.0, 2.0]).sync()
+        dead_var = jt.array([5.0, 6.0]).sync()
+        dead_var.self_ref = dead_var
+        dead_ref = weakref.ref(dead_var)
+        multi_captured = []
+        jittor_core._state_capture_begin()
+        try:
+            live_var.assign(jt.array([3.0, 4.0]).sync())
+            dead_var.assign(jt.array([7.0, 8.0]).sync())
+            multi_fin = weakref.finalize(
+                dead_var, lambda out=multi_captured: out.append(jittor_core._state_capture_end())
+            )
+            del dead_var
+            gc.collect()
+            self.assertFalse(multi_fin.alive)
+            self.assertIsNone(dead_ref())
+            self.assertEqual(len(multi_captured), 1)
+            self.assertEqual(len(multi_captured[0]), 1)
+            self.assertIs(multi_captured[0][0][0], live_var)
+        finally:
+            if not multi_captured:
+                jittor_core._state_capture_end()
+
+        # Failed tp_init must still clear weakrefs safely without running ~VarHolder.
+        uninit = jt.Var.__new__(jt.Var)
+        uninit_ref = weakref.ref(uninit)
+        uninit_done = []
+        weakref.finalize(uninit, uninit_done.append, "cleared")
+        del uninit
+        gc.collect()
+        self.assertIsNone(uninit_ref())
+        self.assertEqual(uninit_done, ["cleared"])
+
     def test_var_subtype_converts_and_releases_its_type_and_slots(self):
         class Tensor(jt.Var):
-            __slots__ = ("peer", "__weakref__")
+            __slots__ = ("peer",)
+
+        self.assertGreater(jt.Var.__weakrefoffset__, 0)
+        self.assertEqual(Tensor.__weakrefoffset__, jt.Var.__weakrefoffset__)
 
         type_ref = weakref.ref(Tensor)
         value = Tensor([1.0, 2.0])
@@ -265,6 +519,21 @@ class TestInstanceDictParticipatesInGC(unittest.TestCase):
         np.testing.assert_allclose(gradient.numpy(), [2.0, 2.0])
         self.assertEqual(observed, [Tensor])
         self.assertIs(type(jt.array([0.0])), jt.Var)
+
+    def test_state_capture_end_preserves_owner_refcount(self):
+        x = jt.array([1.0, 2.0, 3.0]).sync()
+        gc.collect()
+        before_rc = sys.getrefcount(x)
+        for step in range(5):
+            jittor_core._state_capture_begin()
+            x.assign(jt.array([float(step + 2), float(step + 3), float(step + 4)]).sync())
+            records = jittor_core._state_capture_end()
+            self.assertEqual(len(records), 1)
+            self.assertIs(records[0][0], x)
+            del records
+            gc.collect()
+            self.assertEqual(sys.getrefcount(x), before_rc)
+        np.testing.assert_allclose(x.numpy(), np.array([6.0, 7.0, 8.0], dtype=np.float32))
 
 class TestScalarConversionBuffer(unittest.TestCase):
     """A converted Python scalar must survive until its consumer copies it.
