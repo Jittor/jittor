@@ -40,6 +40,7 @@ static constexpr size_t kMaxPlanCacheShapeClasses = 256;
 static constexpr size_t kMaxPlanCacheBytes = 32ull * 1024 * 1024;
 
 std::atomic<int64> g_plan_hits{0};
+std::atomic<int64> g_plan_direct_hits{0};
 std::atomic<int64> g_plan_misses{0};
 std::atomic<int64> g_plan_bypasses{0};
 std::atomic<int64> g_seg_wire_hits{0};
@@ -120,6 +121,9 @@ struct ExecPlanCache {
     std::mutex mu;
     vector<Entry> entries;
     vector<Bucket> buckets;
+    // Secondary open-addressing index keyed by `quick_hash`, enabling zero-key-build
+    // direct candidate verification on steady-state cache hits.
+    vector<Bucket> quick_buckets;
     int32_t head = -1; // MRU
     int32_t tail = -1; // LRU
     size_t total_bytes = 0;
@@ -163,7 +167,8 @@ struct ExecPlanCache {
     inline size_t effective_bytes_unlocked() const noexcept {
         return total_bytes
             + (entries.capacity() ? entries.capacity() * sizeof(Entry) + 32u : 0u)
-            + (buckets.capacity() ? buckets.capacity() * sizeof(Bucket) + 32u : 0u);
+            + (buckets.capacity() ? buckets.capacity() * sizeof(Bucket) + 32u : 0u)
+            + (quick_buckets.capacity() ? quick_buckets.capacity() * sizeof(Bucket) + 32u : 0u);
     }
 
     inline void bloom_add_unlocked(uint64_t qh) noexcept {
@@ -275,56 +280,64 @@ struct ExecPlanCache {
         push_front_unlocked(idx);
     }
 
-    inline void insert_bucket_unlocked(uint64_t h, int32_t idx) noexcept {
-        const size_t mask = buckets.size() - 1;
+    static inline void insert_table_unlocked(
+            vector<Bucket>& table, uint64_t h, int32_t idx) noexcept {
+        const size_t mask = table.size() - 1;
         size_t pos = (size_t)h & mask;
-        while (buckets[pos].idx != kEmpty) pos = (pos + 1) & mask;
-        buckets[pos].hash = h;
-        buckets[pos].idx = idx;
+        while (table[pos].idx != kEmpty) pos = (pos + 1) & mask;
+        table[pos].hash = h;
+        table[pos].idx = idx;
     }
 
-    void rehash_unlocked(size_t new_cap) {
-        vector<Bucket> new_buckets(new_cap, Bucket{0, kEmpty});
-        const size_t mask = new_cap - 1;
-        for (int32_t i = 0; i < (int32_t)entries.size(); ++i) {
-            size_t pos = (size_t)entries[i].hash & mask;
-            while (new_buckets[pos].idx != kEmpty) pos = (pos + 1) & mask;
-            new_buckets[pos].hash = entries[i].hash;
-            new_buckets[pos].idx = i;
-        }
-        buckets.swap(new_buckets);
-    }
-
-    void erase_bucket_unlocked(uint64_t h, int32_t idx) noexcept {
-        const size_t mask = buckets.size() - 1;
+    static inline void erase_table_unlocked(
+            vector<Bucket>& table, uint64_t h, int32_t idx) noexcept {
+        const size_t mask = table.size() - 1;
         size_t pos = (size_t)h & mask;
-        while (buckets[pos].idx != idx) pos = (pos + 1) & mask;
+        while (table[pos].idx != idx) pos = (pos + 1) & mask;
         size_t hole = pos;
         size_t cur = (hole + 1) & mask;
-        while (buckets[cur].idx != kEmpty) {
-            size_t ideal = (size_t)buckets[cur].hash & mask;
+        while (table[cur].idx != kEmpty) {
+            size_t ideal = (size_t)table[cur].hash & mask;
             if (((hole - ideal) & mask) < ((cur - ideal) & mask)) {
-                buckets[hole] = buckets[cur];
+                table[hole] = table[cur];
                 hole = cur;
             }
             cur = (cur + 1) & mask;
         }
-        buckets[hole].idx = kEmpty;
-        buckets[hole].hash = 0;
+        table[hole].idx = kEmpty;
+        table[hole].hash = 0;
     }
 
-    void update_bucket_idx_unlocked(uint64_t h, int32_t old_idx, int32_t new_idx) noexcept {
-        const size_t mask = buckets.size() - 1;
+    static inline void update_table_idx_unlocked(
+            vector<Bucket>& table, uint64_t h, int32_t old_idx, int32_t new_idx) noexcept {
+        const size_t mask = table.size() - 1;
         size_t pos = (size_t)h & mask;
-        while (buckets[pos].idx != old_idx) pos = (pos + 1) & mask;
-        buckets[pos].idx = new_idx;
+        while (table[pos].idx != old_idx) pos = (pos + 1) & mask;
+        table[pos].idx = new_idx;
+    }
+
+    inline void insert_bucket_unlocked(uint64_t h, uint64_t qh, int32_t idx) noexcept {
+        insert_table_unlocked(buckets, h, idx);
+        insert_table_unlocked(quick_buckets, qh, idx);
+    }
+
+    void rehash_unlocked(size_t new_cap) {
+        vector<Bucket> new_buckets(new_cap, Bucket{0, kEmpty});
+        vector<Bucket> new_quick(new_cap, Bucket{0, kEmpty});
+        for (int32_t i = 0; i < (int32_t)entries.size(); ++i) {
+            insert_table_unlocked(new_buckets, entries[i].hash, i);
+            insert_table_unlocked(new_quick, entries[i].plan->quick_hash, i);
+        }
+        buckets.swap(new_buckets);
+        quick_buckets.swap(new_quick);
     }
 
     void evict_lru_one_unlocked() {
         if (tail < 0) return;
         int32_t victim = tail;
         unlink_unlocked(victim);
-        erase_bucket_unlocked(entries[victim].hash, victim);
+        erase_table_unlocked(buckets, entries[victim].hash, victim);
+        erase_table_unlocked(quick_buckets, entries[victim].plan->quick_hash, victim);
         total_bytes -= entries[victim].bytes;
         int32_t last = (int32_t)entries.size() - 1;
         if (victim != last) {
@@ -333,7 +346,8 @@ struct ExecPlanCache {
             else head = victim;
             if (entries[victim].next >= 0) entries[entries[victim].next].prev = victim;
             else tail = victim;
-            update_bucket_idx_unlocked(entries[victim].hash, last, victim);
+            update_table_idx_unlocked(buckets, entries[victim].hash, last, victim);
+            update_table_idx_unlocked(quick_buckets, entries[victim].plan->quick_hash, last, victim);
         }
         entries.pop_back();
         ++evictions_since_bloom_rebuild;
@@ -343,6 +357,7 @@ struct ExecPlanCache {
         if (entries.empty()) {
             vector<Entry>().swap(entries);
             vector<Bucket>().swap(buckets);
+            vector<Bucket>().swap(quick_buckets);
             head = tail = -1;
             bloom_rebuild_unlocked();
             return;
@@ -373,6 +388,67 @@ struct ExecPlanCache {
             bloom_rebuild_unlocked();
         } else {
             maybe_rebuild_bloom_unlocked();
+        }
+    }
+
+    // Collect up to `kMaxCand` resident entries matching `qh` and structural
+    // header prefix so the caller can verify directly without allocating or
+    // hashing a fresh ExecPlanKey.
+    static constexpr size_t kMaxQuickCand = 4;
+    size_t lookup_quick_candidates(
+            uint64_t qh,
+            const PlanHeader& hdr_prefix,
+            shared_ptr<CachedExecPlan> out[kMaxQuickCand]) {
+        std::lock_guard<std::mutex> lock(mu);
+        const size_t cap = quick_buckets.size();
+        if (!cap) return 0;
+        const size_t mask = cap - 1;
+        size_t pos = (size_t)qh & mask;
+        size_t found = 0;
+        for (;;) {
+            const Bucket& b = quick_buckets[pos];
+            if (b.idx == kEmpty) break;
+            if (b.hash == qh) {
+                const auto& p = entries[b.idx].plan;
+                const auto& ph = p->key.hdr;
+                if (ph.op_num == hdr_prefix.op_num
+                        && ph.var_num == hdr_prefix.var_num
+                        && ph.start_var_num == hdr_prefix.start_var_num
+                        && ph.op_inputs_size == hdr_prefix.op_inputs_size
+                        && ph.op_outputs_size == hdr_prefix.op_outputs_size
+                        && ph.fuse_op_limit == hdr_prefix.fuse_op_limit
+                        && ph.fuse_scalar_chains == hdr_prefix.fuse_scalar_chains
+                        && ph.fuse_tiny_op_limit == hdr_prefix.fuse_tiny_op_limit
+                        && ph.fuse_op_hard_limit == hdr_prefix.fuse_op_hard_limit
+                        && ph.fuse_into_reduce == hdr_prefix.fuse_into_reduce
+                        && ph.backend == hdr_prefix.backend
+                        && ph.uniform_backend == hdr_prefix.uniform_backend) {
+                    out[found++] = p;
+                    if (found == kMaxQuickCand) break;
+                }
+            }
+            pos = (pos + 1) & mask;
+        }
+        return found;
+    }
+
+    // Exact LRU promotion after a candidate has been fully verified.
+    void promote_if_resident(const CachedExecPlan* plan_ptr) {
+        if (!plan_ptr) return;
+        std::lock_guard<std::mutex> lock(mu);
+        const size_t cap = buckets.size();
+        if (!cap) return;
+        const uint64_t h = plan_ptr->hash;
+        const size_t mask = cap - 1;
+        size_t pos = (size_t)h & mask;
+        for (;;) {
+            const Bucket& b = buckets[pos];
+            if (b.idx == kEmpty) return;
+            if (b.hash == h && entries[b.idx].plan.get() == plan_ptr) {
+                touch_unlocked(b.idx);
+                return;
+            }
+            pos = (pos + 1) & mask;
         }
     }
 
@@ -409,10 +485,15 @@ struct ExecPlanCache {
         const size_t limit = max_entries();
         int32_t idx = find_index_unlocked(plan->key, h);
         if (idx != kEmpty) {
+            const uint64_t old_qh = entries[idx].plan->quick_hash;
             total_bytes -= entries[idx].bytes;
             entries[idx].plan = std::move(plan);
             entries[idx].bytes = bytes;
             total_bytes += bytes;
+            if (old_qh != qh) {
+                erase_table_unlocked(quick_buckets, old_qh, idx);
+                insert_table_unlocked(quick_buckets, qh, idx);
+            }
             touch_unlocked(idx);
             bloom_add_unlocked(qh);
             enforce_limits_unlocked();
@@ -439,7 +520,7 @@ struct ExecPlanCache {
         idx = (int32_t)entries.size();
         entries.push_back(Entry{std::move(plan), h, bytes, -1, -1});
         total_bytes += bytes;
-        insert_bucket_unlocked(h, idx);
+        insert_bucket_unlocked(h, qh, idx);
         push_front_unlocked(idx);
         bloom_add_unlocked(qh);
         // Enforce strict byte cap AFTER entries.push_back() capacity growth too.
@@ -487,9 +568,10 @@ struct ExecPlanCache {
         std::lock_guard<std::mutex> lock(mu);
         vector<Entry>().swap(entries);
         vector<Bucket>().swap(buckets);
+        vector<Bucket>().swap(quick_buckets);
         head = tail = -1;
         total_bytes = 0;
-        std::memset(seen, 0, sizeof(seen));
+        for (auto& st : seen) st = SeenSet{};
         for (size_t i = 0; i < kBloomWords; ++i)
             resident_bloom[i].store(0, std::memory_order_relaxed);
         evictions_since_bloom_rebuild = 0;
@@ -566,7 +648,9 @@ static inline uint64_t compute_quick_plan_hash(const ExecPlan& plan, int64 tt) n
         uint64_t vf = (uint64_t)(v->flag(VarFlags::_stop_fuse) ? 1u : 0u)
             | (uint64_t)(v->flag(VarFlags::_out_hint) ? 2u : 0u)
             | (uint64_t)(v->holder ? 4u : 0u)
-            | ((uint64_t)(v->shape.size() & 0x1fu) << 3);
+            | (uint64_t)((v->dtype() == ns_float16 || v->dtype() == ns_bfloat16) ? 8u : 0u)
+            | (uint64_t)(v->dtype() == ns_bool ? 16u : 0u)
+            | ((uint64_t)(v->shape.size() & 0x7u) << 5);
         acc = (acc << 8) ^ vf ^ (acc >> 56);
         if ((i & 7) == 7) { mix(acc); acc = 0; }
     }
@@ -603,6 +687,17 @@ static inline uint64_t compute_quick_plan_hash(const ExecPlan& plan, int64 tt) n
     h ^= h >> 47;
     return h ? h : 1ULL;
 }
+
+struct PlanScratchCleanup {
+    PlanScratch::FastExtVarMap& ext_map;
+    vector<pair<uint32_t, Var*>>& tiny;
+    vector<NanoVector>& shapes;
+    ~PlanScratchCleanup() noexcept {
+        ext_map.finish(8192);
+        tiny.clear();
+        shapes.clear();
+    }
+};
 
 static bool extract_exec_plan_key(
         ExecPlan& plan,
@@ -664,8 +759,9 @@ static bool extract_exec_plan_key(
     auto& tiny_sib_edges = scratch.tiny_sib_edges;
     tiny_sib_edges.clear();
 
-    NodeIndex& ext_var_index = scratch.ext_var_index;
-    ext_var_index.reset(plan.op_inputs.size() + 16);
+    auto& ext_var_map = scratch.ext_var_map;
+    ext_var_map.begin();
+    PlanScratchCleanup cleanup{ext_var_map, tiny_sib_edges, scratch.shape_classes};
     int32_t next_ext_id = 0;
 
     bool ok = true;
@@ -777,7 +873,7 @@ static bool extract_exec_plan_key(
                 key.op_in_edges[k] = (vi << 1) | is_ctrl;
             } else {
                 in_var[k] = -1;
-                auto emp = ext_var_index.try_emplace(v, next_ext_id);
+                auto emp = ext_var_map.try_emplace(v, next_ext_id);
                 if (emp.second) next_ext_id++;
                 int ext_id = emp.first;
                 key.op_in_edges[k] = -((ext_id << 1) | is_ctrl) - 1;
@@ -812,12 +908,7 @@ static bool extract_exec_plan_key(
         if (!ok) break;
     }
 
-    ext_var_index.clear_and_cap(8192);
-    if (!ok) {
-        tiny_sib_edges.clear();
-        shape_classes.clear();
-        return false;
-    }
+    if (!ok) return false;
 
     // Resolve exact 1-bit tiny_sibling_edge predicate (matching fuser.cc:248-264)
     // instead of encoding exact 2..16 element counts on every op and var.
@@ -1062,6 +1153,415 @@ static bool extract_exec_plan_key(
     return true;
 }
 
+// Streaming exact verifier avoiding full-key construction, hashing, and whole-vector comparisons against
+// a resident CachedExecPlan candidate. Checks every field of ExecPlanKey plus
+// `verify_op_id_order` in place with early exit on first mismatch.
+static bool verify_cached_plan_direct(
+        ExecPlan& plan,
+        int64 tt,
+        bool uniform_backend,
+        const CachedExecPlan& cand) {
+    const auto& ops = plan.ops;
+    const auto& all_vars = plan.all_vars;
+    const int op_num = plan.op_num;
+    const int var_num = (int)all_vars.size();
+    const auto& ckey = cand.key;
+    if ((int)ckey.ops.size() != op_num || (int)ckey.vars.size() != var_num)
+        return false;
+    if (!verify_op_id_order(cand, ops))
+        return false;
+
+    const auto& in_begin = plan.op_inputs_begin;
+    const auto& out_begin = plan.op_outputs_begin;
+    auto& scratch = plan.scratch;
+    auto& op_tiny_numel = scratch.op_tiny_numel;
+    const bool check_tiny = fuse_scalar_chains && fuse_tiny_op_limit > 0;
+    if (check_tiny) op_tiny_numel.resize(op_num);
+    auto& tiny_sib_edges = scratch.tiny_sib_edges;
+    tiny_sib_edges.clear();
+    auto& ext_var_map = scratch.ext_var_map;
+    ext_var_map.begin();
+    PlanScratchCleanup cleanup{ext_var_map, tiny_sib_edges, scratch.shape_classes};
+
+    int32_t next_ext_id = 0;
+    size_t sib_cur = 0;
+    const size_t sib_total = ckey.sibling_edges.size();
+
+    // Pass 1: Ops + op_in_edges + sibling_edges.
+    for (int i = 0; i < op_num; ++i) {
+        if (i + 8 < op_num) __builtin_prefetch(ops[i + 8]);
+        Op* o = ops[i];
+        const int in_b = in_begin[i];
+        const int in_e = in_begin[i + 1];
+        const int out_b = out_begin[i];
+        const int out_e = out_begin[i + 1];
+        const int in_cnt = in_e - in_b;
+        const int out_cnt = out_e - out_b;
+        if (out_cnt == 0 || in_cnt > 65535 || out_cnt > 65535)
+            return false;
+        const auto otype = o->type();
+        PlanOpDesc desc;
+        desc.op_type = (uint8_t)otype;
+        if (o->float32_precision.matmul < -1 || o->float32_precision.matmul > 14
+                || o->float32_precision.cudnn < -1 || o->float32_precision.cudnn > 14)
+            return false;
+        desc.float32_precision = (uint8_t)(((o->float32_precision.matmul + 1) & 0xf)
+            | (((o->float32_precision.cudnn + 1) & 0xf) << 4));
+        desc.op_backend = uniform_backend ? 0 : (uint8_t)o->requested_backend();
+        desc.in_count = (uint16_t)in_cnt;
+        desc.out_count = (uint16_t)out_cnt;
+        if (otype == OpType::reduce)
+            desc.reduce_mask = plan_reduce_mask(o);
+
+        char scalar = 1;
+        int8_t scalar_rank = -1;
+        int8_t tiny_numel = 0;
+        if (otype == OpType::element) {
+            int64 numel = -1;
+            int rank = -1;
+            bool all_same_num = true;
+            bool all_same_rank = true;
+            for (int k = out_b; k < out_e; ++k) {
+                Var* out = plan.op_outputs[k];
+                if (out->num != 1) scalar = 0;
+                if (numel < 0) {
+                    numel = out->num;
+                    rank = (int)out->shape.size();
+                    if (numel < 1 || numel > kTinyVarNumel) all_same_num = false;
+                } else {
+                    if (out->num != numel) all_same_num = false;
+                    if ((int)out->shape.size() != rank) all_same_rank = false;
+                }
+                if (!scalar && !all_same_num) break;
+            }
+            if (all_same_num) {
+                for (int k = in_b; k < in_e; ++k) {
+                    Var* in = plan.op_inputs[k].first;
+                    if (numel < 0) {
+                        numel = in->num;
+                        rank = (int)in->shape.size();
+                        if (numel < 1 || numel > kTinyVarNumel) { all_same_num = false; break; }
+                    } else {
+                        if (in->num != numel) { all_same_num = false; break; }
+                        if (numel == 1 && (int)in->shape.size() != rank) all_same_rank = false;
+                    }
+                }
+                if (all_same_num && numel >= 1 && numel <= kTinyVarNumel) {
+                    tiny_numel = (int8_t)numel;
+                    if (numel == 1 && all_same_rank && rank >= 0 && rank <= 127)
+                        scalar_rank = (int8_t)rank;
+                }
+            }
+        } else {
+            for (int k = out_b; k < out_e; ++k)
+                if (plan.op_outputs[k]->num != 1) { scalar = 0; break; }
+        }
+        desc.op_scalar_rank = scalar_rank;
+        desc.pad0 = 0;
+        if (check_tiny) op_tiny_numel[i] = tiny_numel;
+
+        uint8_t oflags = 0;
+        if (o->flags.get(NodeFlags::_node_order_low)) oflags |= 1u << 0;
+        if (o->flags.get(NodeFlags::_node_order_high)) oflags |= 1u << 1;
+        if (o->flag(OpFlags::_manual_set_vnbb) && out_cnt >= 3) oflags |= 1u << 2;
+        if (scalar) oflags |= 1u << 3;
+        if (in_cnt == 0) oflags |= 1u << 4;
+        if (in_cnt > 2) oflags |= 1u << 5;
+        if (in_cnt == 2) {
+            Op* a = plan.op_inputs[in_b].first->input();
+            Op* b = plan.op_inputs[in_b + 1].first->input();
+            if ((a && a->type() == OpType::broadcast) || (b && b->type() == OpType::broadcast))
+                oflags |= 1u << 6;
+        }
+        if (out_cnt == 1) oflags |= 1u << 7;
+        desc.flags = oflags;
+        if (std::memcmp(&desc, &ckey.ops[i], sizeof(PlanOpDesc)) != 0)
+            return false;
+
+        int k = in_b;
+        for (const auto& e : o->_inputs) {
+            Var* v = e.node->var();
+            const int is_ctrl = (plan.op_inputs[k].second < 0) ? 1 : 0;
+            const int32_t exp = ckey.op_in_edges[k];
+            if (v->tflag == tt) {
+                const int32_t actual = (v->batch_index_at(tt) << 1) | is_ctrl;
+                if (exp != actual) return false;
+            } else {
+                auto emp = ext_var_map.try_emplace(v, next_ext_id);
+                if (emp.second) next_ext_id++;
+                const int32_t actual = -((emp.first << 1) | is_ctrl) - 1;
+                if (exp != actual) return false;
+            }
+            const uint si = e.back_index;
+            if (si < v->_outputs.size() && si + 1 < v->_outputs.size()) {
+                const auto& self = v->_outputs[si];
+                const auto& sib = v->_outputs[si + 1];
+                Op* other = sib.node->op();
+                if (other && other->tflag == tt) {
+                    const int other_id = other->batch_index_at(tt);
+                    if (other_id != i) {
+                        if (sib_cur >= sib_total) return false;
+                        uint32_t vprops = 0;
+                        if (self.index < 0 || sib.index < 0) vprops |= 1u << 0;
+                        if (v->flag(VarFlags::_stop_fuse)) vprops |= 1u << 1;
+                        if (v->dtype() == ns_float16 || v->dtype() == ns_bfloat16) vprops |= 1u << 2;
+                        if (v->outputs().size() >= 16) vprops |= 1u << 3;
+                        if (v->tflag == tt) vprops |= 1u << 4;
+                        const auto& cse = ckey.sibling_edges[sib_cur];
+                        if (cse.op_i != (uint32_t)i || cse.other_id != (uint32_t)other_id
+                                || (cse.var_props & 0x1fu) != vprops)
+                            return false;
+                        if (check_tiny && v->num >= 1 && v->num <= kTinyVarNumel) {
+                            tiny_sib_edges.emplace_back((uint32_t)sib_cur, v);
+                        } else if (cse.var_props & (1u << 5)) {
+                            return false;
+                        }
+                        ++sib_cur;
+                    }
+                }
+            }
+            ++k;
+        }
+    }
+    if (sib_cur != sib_total) return false;
+
+    for (const auto& te : tiny_sib_edges) {
+        const auto& cse = ckey.sibling_edges[te.first];
+        Var* v = te.second;
+        bool is_tiny_sib = false;
+        if (v->num == 1) {
+            const int rank = (int)v->shape.size();
+            is_tiny_sib = (int)ckey.ops[cse.op_i].op_scalar_rank == rank
+                && (int)ckey.ops[cse.other_id].op_scalar_rank == rank;
+        } else if (v->outputs().size() < 16) {
+            const int8_t numel = (int8_t)v->num;
+            is_tiny_sib = op_tiny_numel[cse.op_i] == numel
+                && op_tiny_numel[cse.other_id] == numel;
+        }
+        if (((cse.var_props >> 5) & 1u) != (is_tiny_sib ? 1u : 0u))
+            return false;
+    }
+
+    // Pass 2: Vars + consumers_edges.
+    size_t cons_cur = 0;
+    const size_t cons_total = ckey.consumers_edges.size();
+    bool any_force_fuse = false;
+    bool any_shape_class = false;
+    for (int i = 0; i < var_num; ++i) {
+        if (i + 8 < var_num) __builtin_prefetch(all_vars[i + 8]);
+        Var* v = all_vars[i];
+        Op* p = plan.var_producer[i].first;
+        const int prod_idx = (p && p->tflag == tt) ? p->batch_index_at(tt) : -1;
+        const int prod_slot = plan.var_producer[i].second;
+        if (prod_slot < 0 || prod_slot > 65535 || v->shape.size() >= 255)
+            return false;
+
+        const size_t cbegin = cons_cur;
+        bool has_ext_data_cons = false;
+        bool has_int_ctrl_cons = false;
+        bool has_terminal_other_cons = false;
+        for (auto o : v->_outputs) {
+            Op* c = o.node->op();
+            const bool is_ctrl = o.index < 0;
+            if (c->tflag == tt) {
+                int cid = c->batch_index_at(tt);
+                if (cons_cur >= cons_total) return false;
+                if (ckey.consumers_edges[cons_cur++] != (((uint32_t)cid << 1) | (uint32_t)is_ctrl))
+                    return false;
+                if (is_ctrl) has_int_ctrl_cons = true;
+                if (c->type() == OpType::other && !(ckey.ops[cid].flags & (1u << 2)))
+                    has_terminal_other_cons = true;
+            } else if (!is_ctrl) {
+                has_ext_data_cons = true;
+            }
+        }
+        const size_t ccount = cons_cur - cbegin;
+        if (ccount > 65535) return false;
+
+        const PlanVarDesc& cv = ckey.vars[i];
+        PlanVarDesc vdesc;
+        vdesc.producer_op_idx = prod_idx;
+        uint16_t vflags = 0;
+        if (v->dtype() == ns_float16 || v->dtype() == ns_bfloat16) vflags |= 1u << 0;
+        if (v->dtype() == ns_bool) vflags |= 1u << 1;
+        if (v->flag(VarFlags::_stop_fuse)) vflags |= 1u << 2;
+        if (v->flag(VarFlags::_out_hint)) vflags |= 1u << 3;
+        if (v->flag(VarFlags::_force_fuse)) vflags |= 1u << 4;
+        if (v->flag(VarFlags::_kept)) vflags |= 1u << 5;
+        if (v->holder) vflags |= 1u << 6;
+        if (v->flag(VarFlags::_fused_before)) vflags |= 1u << 7;
+        if (v->flag(VarFlags::_needed_by_backward) && v->liveness.backward.active()) vflags |= 1u << 8;
+        if (v->outputs().size() >= 16) vflags |= 1u << 9;
+        if (has_ext_data_cons) vflags |= 1u << 10;
+        if (has_int_ctrl_cons) vflags |= 1u << 11;
+        if (v->num == 1 && is_number_constant_var(v)) vflags |= 1u << 12;
+        if (has_terminal_other_cons && v->size >= 16384) vflags |= 1u << 13;
+        if (v->num == 0) vflags |= 1u << 14;
+        if (v->num <= 1) vflags |= 1u << 15;
+        vdesc.flags = vflags;
+        vdesc.pad0 = 0;
+        vdesc.rank = (uint8_t)v->shape.size();
+        // `shape_class` and `flags2` are verified in Passes 4 & 5 below once
+        // op_out_edges are verified; compare every other field right now.
+        vdesc.shape_class = cv.shape_class;
+        vdesc.consumers_count = (uint16_t)ccount;
+        vdesc.producer_out_slot = (uint16_t)prod_slot;
+        vdesc.flags2 = cv.flags2;
+        if (std::memcmp(&vdesc, &cv, sizeof(PlanVarDesc)) != 0)
+            return false;
+        if ((vflags & (1u << 4)) && !(vflags & (1u << 9)))
+            any_force_fuse = true;
+        if (cv.shape_class != 0)
+            any_shape_class = true;
+    }
+    if (cons_cur != cons_total) return false;
+
+    // Pass 3: op_out_edges.
+    const size_t n_out = plan.op_outputs.size();
+    for (size_t k = 0; k < n_out; ++k) {
+        Var* v = plan.op_outputs[k];
+        int vi = (v->tflag == tt) ? v->batch_index_at(tt) : -1;
+        if (ckey.op_out_edges[k] != vi) return false;
+    }
+
+    // Pass 4: Exact 1-bit per-_force_fuse-var shape agreement (only when present).
+    if (PREDICT_BRANCH_NOT_TAKEN(any_force_fuse)) {
+        for (int i = 0; i < op_num; ++i) {
+            const int out_b = out_begin[i];
+            const int out_e = out_begin[i + 1];
+            bool op_has_ff = false;
+            for (int k = out_b; k < out_e; ++k) {
+                int vi = ckey.op_out_edges[k];
+                if (vi >= 0 && (ckey.vars[vi].flags & (1u << 4)) && !(ckey.vars[vi].flags & (1u << 9))) {
+                    op_has_ff = true;
+                    break;
+                }
+            }
+            if (!op_has_ff) continue;
+            NanoVector forced_shape;
+            for (int k = out_b; k < out_e; ++k) {
+                int vi = ckey.op_out_edges[k];
+                if (vi < 0) continue;
+                Var* v = all_vars[vi];
+                if (!v->flag(VarFlags::_force_fuse) || v->outputs().size() >= 16) continue;
+                bool cleared = false;
+                for (auto& e : v->_outputs) {
+                    if (e.index < 0) continue;
+                    Op* other = e.node->op();
+                    if (!other || other->tflag != tt) continue;
+                    if (other->outputs().size() == 0) continue;
+                    auto shape = other->outputs().front()->shape;
+                    if (!forced_shape.size()) {
+                        forced_shape = shape;
+                    } else if (forced_shape != shape) {
+                        cleared = true;
+                        break;
+                    }
+                }
+                if ((ckey.vars[vi].flags2 & 1u) != (cleared ? 1u : 0u))
+                    return false;
+            }
+        }
+    }
+
+    // Pass 5: Localized shape_class for Stage 3c (`fuse_into_reduce`).
+    // Because hdr, ops, op_in_edges, op_out_edges, vars.flags (including num==1)
+    // and sibling_edges are already verified identical to `ckey`, the exact set
+    // of vars receiving a non-zero `shape_class` is identical; when none exist
+    // (`!any_shape_class`), no work is needed.
+    if (PREDICT_BRANCH_NOT_TAKEN(any_shape_class)) {
+        auto& shape_classes = scratch.shape_classes;
+        auto get_shape_class = [&](const NanoVector& s, uint16_t& out) -> bool {
+            const size_t n = shape_classes.size();
+            if (n && shape_classes[n - 1] == s) {
+                out = (uint16_t)(n - 1);
+                return true;
+            }
+            for (size_t idx = 0; idx < n; ++idx) {
+                if (shape_classes[idx] == s) {
+                    out = (uint16_t)idx;
+                    return true;
+                }
+            }
+            if (n >= kMaxPlanCacheShapeClasses) return false;
+            out = (uint16_t)n;
+            shape_classes.push_back(s);
+            return true;
+        };
+        vector<int>& uf = scratch.father;
+        uf.resize(op_num);
+        for (int i = 0; i < op_num; ++i) uf[i] = i;
+        auto find_root = [&](int x) -> int {
+            int r = x;
+            while (uf[r] != r) r = uf[r];
+            while (x != r) { int p = uf[x]; uf[x] = r; x = p; }
+            return r;
+        };
+        auto is_eb = [&](int idx) -> bool {
+            auto t = ckey.ops[idx].op_type;
+            return t == OpType::element || t == OpType::broadcast;
+        };
+        auto unite = [&](int a, int b) {
+            if (!is_eb(a) || !is_eb(b)) return;
+            int ra = find_root(a), rb = find_root(b);
+            if (ra != rb) uf[ra] = rb;
+        };
+        for (int i = 0; i < op_num; ++i) {
+            if (!is_eb(i)) continue;
+            for (int k = in_begin[i]; k < in_begin[i + 1]; ++k) {
+                const int32_t enc = ckey.op_in_edges[k];
+                if (enc < 0 || (enc & 1)) continue;
+                const int vi = enc >> 1;
+                const int p = ckey.vars[vi].producer_op_idx;
+                if (p >= 0) unite(p, i);
+            }
+        }
+        for (const auto& se : ckey.sibling_edges) {
+            if (!(se.var_props & 1u)) unite((int)se.op_i, (int)se.other_id);
+        }
+        vector<int>& comp_tag = scratch.fuser_seen;
+        comp_tag.assign(op_num, 0);
+        for (int i = 0; i < op_num; ++i) {
+            if (ckey.ops[i].op_type != OpType::reduce) continue;
+            for (int k = in_begin[i]; k < in_begin[i + 1]; ++k) {
+                const int32_t enc = ckey.op_in_edges[k];
+                if (enc < 0 || (enc & 1)) continue;
+                const int vi = enc >> 1;
+                if (vi < plan.start_var_num) continue;
+                const int p = ckey.vars[vi].producer_op_idx;
+                if (p >= 0 && is_eb(p))
+                    comp_tag[find_root(p)] = 1;
+            }
+        }
+        vector<int>& head = scratch.gm_head;
+        vector<int>& nxt = scratch.gm_next;
+        head.assign(op_num, -1);
+        nxt.assign(op_num, -1);
+        for (int i = op_num - 1; i >= 0; --i) {
+            if (!is_eb(i)) continue;
+            int r = find_root(i);
+            if (!comp_tag[r]) continue;
+            nxt[i] = head[r];
+            head[r] = i;
+        }
+        for (int r = 0; r < op_num; ++r) {
+            if (!comp_tag[r] || head[r] < 0) continue;
+            shape_classes.clear();
+            for (int u = head[r]; u >= 0; u = nxt[u]) {
+                if (out_begin[u + 1] - out_begin[u] != 1) continue;
+                int ovi = ckey.op_out_edges[out_begin[u]];
+                if (ovi < 0 || all_vars[ovi]->num == 1) continue;
+                uint16_t sc = 0;
+                if (!get_shape_class(all_vars[ovi]->shape, sc))
+                    return false;
+                if (ckey.vars[ovi].shape_class != (uint16_t)(sc + 1))
+                    return false;
+            }
+        }
+    }
+    return true;
+}
+
 static void populate_cached_release_and_wires(
         const ExecPlan& plan,
         int64 tt,
@@ -1212,8 +1712,10 @@ static void populate_cached_release_and_wires(
     auto vbytes = [](size_t cap, size_t esz) noexcept -> size_t {
         return cap ? (cap * esz + 32u) : 0u;
     };
+    // `sizeof(CachedExecPlan)` already includes the embedded `ExecPlanKey` struct,
+    // so add only `entry.key`'s heap-allocated vector capacities.
     size_t bytes = sizeof(CachedExecPlan) + 64u
-        + entry.key.approx_bytes()
+        + (entry.key.approx_bytes() - sizeof(ExecPlanKey))
         + vbytes(entry.var_fused.capacity(), sizeof(int))
         + vbytes(entry.queue.capacity(), sizeof(int))
         + vbytes(entry.fuse_ops.capacity(), sizeof(int))
@@ -1259,6 +1761,10 @@ void exec_plan_cache_note_code_fast_skip() noexcept {
     g_code_fast_skips.fetch_add(1, std::memory_order_relaxed);
 }
 
+int64 exec_plan_cache_direct_hits() noexcept {
+    return g_plan_direct_hits.load(std::memory_order_relaxed);
+}
+
 vector<int64> exec_plan_cache_stats() {
     auto pstats = ExecPlanCache::instance().stats();
     return {
@@ -1280,6 +1786,7 @@ void exec_plan_cache_clear() {
     ExecPlanCache::instance().clear();
     fused_kernel_cache_clear();
     g_plan_hits.store(0, std::memory_order_relaxed);
+    g_plan_direct_hits.store(0, std::memory_order_relaxed);
     g_plan_misses.store(0, std::memory_order_relaxed);
     g_plan_bypasses.store(0, std::memory_order_relaxed);
     g_seg_wire_hits.store(0, std::memory_order_relaxed);
@@ -1406,11 +1913,17 @@ void build_exec_plan(vector<Var*>& vars, bool weak_sync, ExecPlan& plan,
         bfs_q.clear();
         new_held.clear();
         int need_opt = 0;
-        batch_epoch.reset(new TraversalEpoch("Executor::run_sync"));
+        batch_epoch.emplace("Executor::run_sync");
+        const bool check_capture_leaf = graph_capture_recording != 0;
+        const bool check_step_readout = runtime_submission_pipeline().step_readout_depth != 0;
+        auto is_boundary = [check_capture_leaf, check_step_readout](Node* n) -> bool {
+            return (PREDICT_BRANCH_NOT_TAKEN(check_capture_leaf) && graph_capture_host_leaf(n))
+                || (PREDICT_BRANCH_NOT_TAKEN(check_step_readout) && step_readout_ready(n));
+        };
         int64 max_id = 0;
         for (Var* v : vars)
-            if (!v->is_meta && !v->is_finished() && !graph_capture_host_leaf(v)
-                    && !step_readout_ready(v) && !batch_epoch->marked(v)) {
+            if (!v->is_meta && !v->is_finished() && !is_boundary(v)
+                    && !batch_epoch->marked(v)) {
                 batch_epoch->mark(v);
                 if (use_held_set || !roots_preheld) hold_for_planning(v);
                 start_var_num++;
@@ -1420,33 +1933,51 @@ void build_exec_plan(vector<Var*>& vars, bool weak_sync, ExecPlan& plan,
         for (int i=0; i<bfs_q.size(); i++) {
             if (i + 8 < (int)bfs_q.size()) __builtin_prefetch(bfs_q[i + 8]);
             auto node = bfs_q[i];
-            op_num += !node->is_var();
-            if (node->is_var() || !node->op()->flag(OpFlags::_no_input_storage))
-                for (auto i : node->_inputs)
-                    if (!batch_epoch->marked(i.node) && !i.node->is_finished()
-                            && !graph_capture_host_leaf(i.node) && !step_readout_ready(i.node)) {
-                        USER_CHECK(i.node->is_var() ? !i.node->var()->is_meta : !i.node->op()->is_meta())
+            if (node->is_var()) {
+                for (auto e : node->_inputs) {
+                    Node* src = e.node;
+                    if (!batch_epoch->marked(src) && !src->is_finished() && !is_boundary(src)) {
+                        USER_CHECK(src->is_var() ? !src->var()->is_meta : !src->op()->is_meta())
                             << "Real execution cannot depend on a meta tensor";
-                        batch_epoch->mark(i.node);
-                        need_opt += has_gopt(i.node);
-                        if (i.node->is_var())
-                            hold_for_planning(i.node->var());
-                        bfs_q.push_back(i.node);
+                        batch_epoch->mark(src);
+                        need_opt += has_gopt(src);
+                        if (PREDICT_BRANCH_NOT_TAKEN(src->is_var()))
+                            hold_for_planning(src->var());
+                        bfs_q.push_back(src);
                     }
+                }
+            } else {
+                op_num++;
+                if (!node->op()->flag(OpFlags::_no_input_storage)) {
+                    for (auto e : node->_inputs) {
+                        Node* src = e.node;
+                        if (!batch_epoch->marked(src) && !src->is_finished() && !is_boundary(src)) {
+                            USER_CHECK(src->is_var() ? !src->var()->is_meta : !src->op()->is_meta())
+                                << "Real execution cannot depend on a meta tensor";
+                            batch_epoch->mark(src);
+                            if (PREDICT_BRANCH_NOT_TAKEN(!src->is_var()))
+                                need_opt += has_gopt(src);
+                            else
+                                hold_for_planning(src->var());
+                            bfs_q.push_back(src);
+                        }
+                    }
+                }
+            }
             if (weak_sync || node->flags.get(NodeFlags::_fetch)) {
                 for (auto& n : node->_outputs) {
-                    if (n.node->is_var() ? n.node->var()->is_meta : n.node->op()->is_meta()) continue;
-                    if (!batch_epoch->marked(n.node) &&
-                        n.node->liveness.pending.active() &&
-                        !n.node->is_finished() && !graph_capture_host_leaf(n.node)
-                        && !step_readout_ready(n.node) &&
-                        (n.node->id <= max_id ||
-                            n.node->flags.get(NodeFlags::_fetch))) {
-                        batch_epoch->mark(n.node);
-                        need_opt += has_gopt(n.node);
-                        if (n.node->is_var())
-                            hold_for_planning(n.node->var());
-                        bfs_q.push_back(n.node);
+                    Node* dst = n.node;
+                    if (dst->is_var() ? dst->var()->is_meta : dst->op()->is_meta()) continue;
+                    if (!batch_epoch->marked(dst) &&
+                        dst->liveness.pending.active() &&
+                        !dst->is_finished() && !is_boundary(dst) &&
+                        (dst->id <= max_id ||
+                            dst->flags.get(NodeFlags::_fetch))) {
+                        batch_epoch->mark(dst);
+                        need_opt += has_gopt(dst);
+                        if (dst->is_var())
+                            hold_for_planning(dst->var());
+                        bfs_q.push_back(dst);
                     }
                 }
             }
@@ -1537,29 +2068,76 @@ void build_exec_plan(vector<Var*>& vars, bool weak_sync, ExecPlan& plan,
     uint64_t plan_quick_hash = 0;
     uint64_t plan_key_hash = 0;
     if (plan_cache_eligible) {
+        auto& cache = ExecPlanCache::instance();
         plan_quick_hash = compute_quick_plan_hash(plan, tt);
-        if (!ExecPlanCache::instance().quick_should_probe(plan_quick_hash)) {
+        const bool uniform_backend = !explicit_tensor_placement_made.load(std::memory_order_relaxed);
+        auto finish_plan_hit = [&](shared_ptr<CachedExecPlan> hit) {
+            // Reserve every output vector BEFORE mutating any live Var flags
+            // or incrementing `g_plan_hits`: if any allocation throws, live
+            // graph state and `plan` vectors remain untouched for clean fallback.
+            plan.var_fused.reserve(hit->var_fused.size());
+            plan.queue.reserve(hit->queue.size());
+            plan.fuse_ops.reserve(hit->fuse_ops.size());
+            plan.range.reserve(hit->range.size());
+            // Everything below operates on trivially copyable ints within
+            // reserved capacity and cannot throw.
+            plan.var_fused.assign(hit->var_fused.begin(), hit->var_fused.end());
+            plan.queue.assign(hit->queue.begin(), hit->queue.end());
+            plan.fuse_ops.assign(hit->fuse_ops.begin(), hit->fuse_ops.end());
+            plan.range.assign(hit->range.begin(), hit->range.end());
+            for (int vi : hit->clear_force_fuse_vars)
+                all_vars[vi]->set_flag(VarFlags::_force_fuse, 0);
+            for (int vi : hit->set_fused_before_vars)
+                all_vars[vi]->set_flag(VarFlags::_fused_before, 1);
+            plan.cached_plan = std::move(hit);
+            g_plan_hits.fetch_add(1, std::memory_order_relaxed);
+        };
+
+        // Fast direct verification path: when `resident_bloom` indicates a
+        // resident quick_hash, verify the candidate(s) directly in place with
+        // zero full-key vector construction, zero full-key hashing, and zero whole-vector comparisons.
+        if (cache.bloom_may_contain(plan_quick_hash)) {
+            PlanHeader hdr_prefix;
+            hdr_prefix.op_num = (uint32_t)op_num;
+            hdr_prefix.var_num = (uint32_t)var_num;
+            hdr_prefix.start_var_num = (uint32_t)plan.start_var_num;
+            hdr_prefix.op_inputs_size = (uint32_t)plan.op_inputs.size();
+            hdr_prefix.op_outputs_size = (uint32_t)plan.op_outputs.size();
+            hdr_prefix.fuse_op_limit = fuse_op_limit;
+            hdr_prefix.fuse_scalar_chains = fuse_scalar_chains;
+            hdr_prefix.fuse_tiny_op_limit = fuse_tiny_op_limit;
+            hdr_prefix.fuse_op_hard_limit = fuse_op_hard_limit;
+            hdr_prefix.fuse_into_reduce = fuse_into_reduce;
+            hdr_prefix.backend = (uint8_t)plan.backend;
+            hdr_prefix.uniform_backend = uniform_backend ? 1 : 0;
+            shared_ptr<CachedExecPlan> cands[ExecPlanCache::kMaxQuickCand];
+            const size_t n_cand = cache.lookup_quick_candidates(
+                plan_quick_hash, hdr_prefix, cands);
+            for (size_t ci = 0; ci < n_cand; ++ci) {
+                try {
+                    if (verify_cached_plan_direct(plan, tt, uniform_backend, *cands[ci])) {
+                        cache.promote_if_resident(cands[ci].get());
+                        finish_plan_hit(std::move(cands[ci]));
+                        g_plan_direct_hits.fetch_add(1, std::memory_order_relaxed);
+                        return;
+                    }
+                } catch (const std::bad_alloc&) {
+                    break;
+                }
+            }
+        }
+
+        if (!cache.quick_should_probe(plan_quick_hash)) {
             g_plan_misses.fetch_add(1, std::memory_order_relaxed);
         } else {
             try {
-                const bool uniform_backend = !explicit_tensor_placement_made.load(std::memory_order_relaxed);
                 if (extract_exec_plan_key(plan, tt, uniform_backend, scratch.key_scratch)) {
                     edges_prebuilt = true;
                     plan_key_hash = hash_exec_plan_key(scratch.key_scratch);
-                    auto hit = ExecPlanCache::instance().lookup(
+                    auto hit = cache.lookup(
                         scratch.key_scratch, plan_key_hash, plan_cache_admit);
                     if (hit && verify_op_id_order(*hit, ops)) {
-                        g_plan_hits.fetch_add(1, std::memory_order_relaxed);
-                        // Replay exact count_fuse flag side-effects.
-                        for (int vi : hit->clear_force_fuse_vars)
-                            all_vars[vi]->set_flag(VarFlags::_force_fuse, 0);
-                        for (int vi : hit->set_fused_before_vars)
-                            all_vars[vi]->set_flag(VarFlags::_fused_before, 1);
-                        plan.var_fused = hit->var_fused;
-                        plan.queue = hit->queue;
-                        plan.fuse_ops = hit->fuse_ops;
-                        plan.range = hit->range;
-                        plan.cached_plan = std::move(hit);
+                        finish_plan_hit(std::move(hit));
                         return;
                     }
                     // If an existing key failed Op::id order verification, refresh it immediately.

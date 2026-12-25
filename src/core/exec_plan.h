@@ -6,6 +6,7 @@
 #pragma once
 #include <atomic>
 #include <cstring>
+#include <new>
 #include <tuple>
 #include "core/common.h"
 #include "runtime/traversal_epoch.h"
@@ -245,9 +246,116 @@ struct PlanScratch {
     vector<pair<int, Var*>> fuser_children;
     // schedule_hold_release
     vector<int> last_use;
+    // Compact external-var canonical ID mapper: inline stack-sized scan for
+    // <= 16 external inputs (zero hash, zero memset), open-addressing table
+    // with touched-slot-only clearing for > 16 inputs (zero full-table memset,
+    // zero retained Node* pointers past planning).
+    struct FastExtVarMap {
+        static constexpr size_t kSmallCap = 16;
+        struct Slot {
+            Node* key = nullptr;
+            int32_t value = 0;
+        };
+        Node* small_keys[kSmallCap] = {};
+        uint32_t small_count = 0;
+        bool spilled = false;
+        vector<Slot> slots;
+        vector<uint32_t> touched;
+        size_t mask = 0;
+        size_t limit = 0;
+
+        inline void begin() noexcept {
+            small_count = 0;
+            spilled = false;
+        }
+        inline void grow_spilled() {
+            const size_t new_cap = slots.size() ? slots.size() * 2 : 64;
+            const size_t new_limit = (new_cap / 4) * 3;
+            vector<Slot> next_slots(new_cap, Slot{nullptr, 0});
+            const size_t new_mask = new_cap - 1;
+            vector<uint32_t> next_touched;
+            next_touched.reserve(new_limit);
+            // All allocations succeeded above; relocation below is noexcept.
+            for (uint32_t pos : touched) {
+                Slot s = slots[pos];
+                slots[pos] = Slot{nullptr, 0};
+                size_t p = ((((size_t)s.key) >> 4) * (size_t)0x9E3779B97F4A7C15ull) & new_mask;
+                while (next_slots[p].key != nullptr) p = (p + 1) & new_mask;
+                next_slots[p] = s;
+                next_touched.push_back((uint32_t)p);
+            }
+            slots.swap(next_slots);
+            touched.swap(next_touched);
+            mask = new_mask;
+            limit = new_limit;
+        }
+        inline void spill() {
+            if (slots.size() < 64) slots.assign(64, Slot{nullptr, 0});
+            mask = slots.size() - 1;
+            limit = (slots.size() / 4) * 3;
+            // Reserve the table's full load limit once BEFORE publishing any
+            // slot so migration and subsequent inserts up to `limit` do not
+            // reallocate or leave untracked keys on bad_alloc.
+            touched.clear();
+            if (touched.capacity() < limit) touched.reserve(limit);
+            for (uint32_t i = 0; i < small_count; ++i) {
+                Node* node = small_keys[i];
+                size_t p = ((((size_t)node) >> 4) * (size_t)0x9E3779B97F4A7C15ull) & mask;
+                while (slots[p].key != nullptr) p = (p + 1) & mask;
+                touched.push_back((uint32_t)p);
+                slots[p].key = node;
+                slots[p].value = (int32_t)i;
+                small_keys[i] = nullptr;
+            }
+            small_count = 0;
+            spilled = true;
+        }
+        inline pair<int32_t, bool> try_emplace(Node* node, int32_t new_val) {
+            if (!spilled) {
+                for (uint32_t i = 0; i < small_count; ++i) {
+                    if (small_keys[i] == node) return {(int32_t)i, false};
+                }
+                if (small_count < kSmallCap) {
+                    small_keys[small_count++] = node;
+                    return {new_val, true};
+                }
+                spill();
+            }
+            if (PREDICT_BRANCH_NOT_TAKEN(touched.size() >= limit)) grow_spilled();
+            size_t p = ((((size_t)node) >> 4) * (size_t)0x9E3779B97F4A7C15ull) & mask;
+            while (slots[p].key != nullptr) {
+                if (slots[p].key == node) return {slots[p].value, false};
+                p = (p + 1) & mask;
+            }
+            // Record the touched slot BEFORE publishing `node` so a bad_alloc
+            // can never leave an untracked pointer in `slots`, while preserving
+            // std::vector's amortized O(1) geometric growth.
+            touched.push_back((uint32_t)p);
+            slots[p].key = node;
+            slots[p].value = new_val;
+            return {new_val, true};
+        }
+        inline void finish(size_t max_slots = 8192) noexcept {
+            // Always wipe any populated inline keys regardless of `spilled`.
+            for (uint32_t i = 0; i < small_count; ++i) small_keys[i] = nullptr;
+            small_count = 0;
+            if (!spilled && touched.empty()) return;
+            if (slots.size() > max_slots) {
+                vector<Slot>().swap(slots);
+                vector<uint32_t>().swap(touched);
+                mask = 0;
+                limit = 0;
+            } else {
+                for (uint32_t pos : touched) slots[pos] = Slot{nullptr, 0};
+                touched.clear();
+            }
+            spilled = false;
+        }
+    };
+
     // ExecPlanCache scratch (reused across batches, never retains Node* past planning)
     ExecPlanKey key_scratch;
-    NodeIndex ext_var_index;
+    FastExtVarMap ext_var_map;
     vector<NanoVector> shape_classes;
     vector<pair<uint32_t, Var*>> tiny_sib_edges;
     vector<uint8_t> pre_force_fuse;
@@ -274,7 +382,36 @@ struct ExecPlan {
     // epoch is alive. Compilation is its last reader, so the Runner releases
     // it before executing -- executing can destroy nodes of this batch, and a
     // node must not be destroyed while an epoch still has it marked.
-    unique_ptr<TraversalEpoch> epoch;
+    // Inline C++14 optional storage for TraversalEpoch: eliminates per-batch
+    // heap allocation while preserving `epoch->...` and `epoch.reset()`.
+    struct InlineTraversalEpoch {
+        alignas(TraversalEpoch) unsigned char storage[sizeof(TraversalEpoch)];
+        bool active = false;
+
+        InlineTraversalEpoch() noexcept = default;
+        ~InlineTraversalEpoch() noexcept { reset(); }
+        InlineTraversalEpoch(const InlineTraversalEpoch&) = delete;
+        InlineTraversalEpoch& operator=(const InlineTraversalEpoch&) = delete;
+
+        inline void emplace(const char* name) {
+            reset();
+            new (static_cast<void*>(storage)) TraversalEpoch(name);
+            active = true;
+        }
+        inline void reset() noexcept {
+            if (active) {
+                active = false;
+                reinterpret_cast<TraversalEpoch*>(storage)->~TraversalEpoch();
+            }
+        }
+        inline TraversalEpoch* operator->() noexcept {
+            return reinterpret_cast<TraversalEpoch*>(storage);
+        }
+        inline const TraversalEpoch* operator->() const noexcept {
+            return reinterpret_cast<const TraversalEpoch*>(storage);
+        }
+        inline explicit operator bool() const noexcept { return active; }
+    } epoch;
     int64 stamp = 0;
 
     // The batch, split by kind and numbered: `ops[i]->batch_index_at(stamp)`
@@ -351,6 +488,7 @@ void exec_plan_cache_note_seg_kernel_inline_hit() noexcept;
 void exec_plan_cache_note_seg_kernel_table_hit() noexcept;
 void exec_plan_cache_note_seg_kernel_miss() noexcept;
 void exec_plan_cache_note_code_fast_skip() noexcept;
+int64 exec_plan_cache_direct_hits() noexcept;
 void exec_plan_cache_account_inline_kernel_bytes(
     const CachedExecPlan* plan, size_t old_bytes, size_t new_bytes);
 size_t fused_kernel_cache_entry_count() noexcept;
