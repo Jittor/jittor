@@ -157,6 +157,147 @@ class _GradSafetyContract:
             expected2[:, 3:6] += 7.0
             np.testing.assert_allclose(gq, expected2, rtol=1e-5)
 
+    def test_traversal_queue_marks_duplicate_targets_and_active_target_ptrs(self):
+        """Duplicate targets, hooks, observed_target_grads, _any_active_grad_target_ptrs, teardown scope, and step_leaf_holders stay exact."""
+        import gc
+
+        with jt.flag_scope(use_cuda=self.use_cuda):
+            x = jt.ones((8,), dtype="float32").start_grad()
+            y = jt.ones((8,), dtype="float32").start_grad()
+            mid = jt.nn.relu(x * 2.0 + y * 3.0)
+            x_ptr = int(x.var_ptr)
+            mid_ptr = int(mid.var_ptr)
+            hook_seen = []
+
+            def mid_hook(g):
+                # Positive (target + hook-only) and negative pointer-only active target lookups.
+                self.assertTrue(jt.core._any_active_grad_target_ptrs([x_ptr]))
+                self.assertTrue(jt.core._any_active_grad_target_ptrs([mid_ptr]))
+                self.assertFalse(jt.core._any_active_grad_target_ptrs([0, 0x12340]))
+                self.assertTrue(jt.core._any_active_grad_target([x]))
+                hook_seen.append(float(g.sum().item()))
+                return g * 2.0
+
+            mid.register_hook(mid_hook)
+            loss = (mid * mid).sum()
+
+            # 1. Retained backward with `[x, y]` ONLY (not `mid`): exercises the
+            #    hook-only branch of `_any_active_grad_target_ptrs([mid_ptr])`.
+            gx0, gy0 = jt.grad(loss, [x, y], retain_graph=True)
+            np.testing.assert_allclose(gx0.numpy(), np.full((8,), 40.0, dtype="float32"))
+            np.testing.assert_allclose(gy0.numpy(), np.full((8,), 60.0, dtype="float32"))
+
+            # 2. Retained backward with duplicate targets + non-leaf hooked target
+            #    `[mid, x, x, y]` exercising lazy `observed_target_grads` (pre-hook 10
+            #    for `mid`, post-hook 40/60 upstream).
+            g_mid, gx1, gx2, gy = jt.grad(loss, [mid, x, x, y], retain_graph=True)
+            jt.sync([g_mid, gx1, gx2, gy])
+            self.assertEqual(gx1.location(), "device" if self.use_cuda else "cpu")
+            np.testing.assert_allclose(g_mid.numpy(), np.full((8,), 10.0, dtype="float32"))
+            np.testing.assert_allclose(gx1.numpy(), gx2.numpy())
+            np.testing.assert_allclose(gx1.numpy(), np.full((8,), 40.0, dtype="float32"))
+            np.testing.assert_allclose(gy.numpy(), np.full((8,), 60.0, dtype="float32"))
+            self.assertEqual(len(hook_seen), 2)
+            del mid, loss, gx0, gy0, g_mid, gx1, gx2, gy
+
+            # 3a. Unheld materialized hooked intermediate destroyed synchronously
+            #     DURING non-retained `jt.grad()` teardown: verifies
+            #     `ActiveGradTargetScope` is already inactive when teardown
+            #     finalizers run, AND second backward raises "second time"
+            #     before materializing the returned gradients.
+            teardown_probe = []
+
+            class _TeardownObserver:
+                def __init__(self, ptr):
+                    self.ptr = ptr
+                def __del__(self):
+                    teardown_probe.append(jt.core._any_active_grad_target_ptrs([self.ptr]))
+
+            x2 = jt.ones((8,), dtype="float32").start_grad()
+            y2 = jt.ones((8,), dtype="float32").start_grad()
+            ephemeral = x2 * 2.0 + y2 * 3.0
+            eph_ptr = int(ephemeral.var_ptr)
+
+            def make_ephemeral_hook():
+                obs = _TeardownObserver(eph_ptr)
+                def _hook(g):
+                    self.assertTrue(jt.core._any_active_grad_target_ptrs([eph_ptr]))
+                    return g * 2.0 if obs is not None else g
+                return _hook
+
+            ephemeral.register_hook(make_ephemeral_hook())
+            ephemeral2 = ephemeral * 5.0
+            loss2 = ephemeral2.sum()
+            # Materialize forward nodes so `ephemeral2->set_stop_grad()` cascades
+            # backward liveness release into `ephemeral` during teardown, while
+            # the linear `* 5.0` backward does not retain `ephemeral` in `gx_u`.
+            jt.sync([ephemeral, ephemeral2, loss2])
+            del ephemeral, ephemeral2
+            gx_u, gx_u2, gy_u = jt.grad(loss2, [x2, x2, y2], retain_graph=False)
+            # Observer must have run inside teardown and observed inactive TLS scope.
+            self.assertEqual(teardown_probe, [False])
+            np.testing.assert_allclose(gx_u.numpy(), gx_u2.numpy())
+            np.testing.assert_allclose(gx_u.numpy(), np.full((8,), 20.0, dtype="float32"))
+            np.testing.assert_allclose(gy_u.numpy(), np.full((8,), 30.0, dtype="float32"))
+            del x2, y2, loss2, gx_u, gx_u2, gy_u
+
+            # 3b. Unsynced nonlinear non-retained backward also marks saved state
+            #     released so a second backward raises "second time" before sync.
+            x3 = jt.ones((8,), dtype="float32").start_grad()
+            y3 = jt.ones((8,), dtype="float32").start_grad()
+            h3 = jt.nn.relu(x3 * 2.0 + y3 * 3.0)
+            loss3 = (h3 * h3).sum()
+            del h3
+            gx3, = jt.grad(loss3, [x3], retain_graph=False)
+            with self.assertRaisesRegex(RuntimeError, "second time"):
+                jt.grad(loss3, [x3], retain_graph=False)
+            np.testing.assert_allclose(gx3.numpy(), np.full((8,), 20.0, dtype="float32"))
+            del x3, y3, loss3, gx3
+
+            # 4. O(leaves) `_step_leaf_holders`: multiple wrappers, released holder,
+            #    duplicate roots, and deterministic GC-triggered holder rebinding
+            #    of a participating graph holder during `PyList_New`.
+            bg = [jt.zeros((4,), dtype="float32") for _ in range(500)]
+            a = jt.ones((4,), dtype="float32")
+            b = jt.ones((4,), dtype="float32")
+            a.sync()
+            b.sync()
+            a_alias = jt.core._snapshot_step_gradient(a)
+            b_released = jt.core._snapshot_step_gradient(b)
+            b_released.release_from_holders()
+            out = (a + b) * 2.0
+            rebind_holder = jt.core._snapshot_step_gradient(a)
+            rebound = []
+
+            class _GcRebinder:
+                def __init__(self, target):
+                    self.target = target
+                def __del__(self):
+                    self.target.assign(jt.zeros((4,), dtype="float32"))
+                    rebound.append(True)
+
+            # Create a self-cycle whose finalizer rebinds `rebind_holder`, and set
+            # a low GC threshold so `PyList_New()` inside `_step_leaf_holders`
+            # triggers collection deterministically.
+            cyc = [_GcRebinder(rebind_holder)]
+            cyc.append(cyc)
+            del cyc
+            old_thresh = gc.get_threshold()
+            try:
+                gc.set_threshold(1, 1, 1)
+                leaves = jt.core._step_leaf_holders([out, out])
+            finally:
+                gc.set_threshold(*old_thresh)
+            if not rebound:
+                gc.collect()
+            self.assertEqual(rebound, [True])
+            leaf_ids = {id(obj) for obj in leaves}
+            self.assertIn(id(a), leaf_ids)
+            self.assertIn(id(a_alias), leaf_ids)
+            self.assertIn(id(b), leaf_ids)
+            self.assertNotIn(id(b_released), leaf_ids)
+            del bg, a, b, a_alias, b_released, out, leaves, rebind_holder
+            gc.collect()
 
 class TestGradSafetyCpu(_GradSafetyContract, unittest.TestCase):
     use_cuda = 0

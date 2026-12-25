@@ -86,29 +86,64 @@ vector<int64> end_step_backward_probe(uint64 token) {
 }
 
 PyObject* step_leaf_holders(const vector<VarHolder*>& roots) {
-    unordered_set<Var*> seen, leaves;
-    vector<Var*> stack;
-    for (auto* holder : roots)
-        if (seen.insert(holder->var).second) stack.push_back(holder->var);
-    while (!stack.empty()) {
-        Var* var = stack.back();
-        stack.pop_back();
-        Op* op = var->input();
-        if (var->is_finished() || !op) {
-            leaves.insert(var);
-            continue;
+    // Collect owning Python references BEFORE allocating the Python result list,
+    // so GC triggered by `PyList_New()` cannot invoke finalizers that rebind a
+    // root holder and invalidate raw `Var*` leaf pointers mid-walk. Returns
+    // unordered leaf-holder membership (proportional to leaf ring sizes).
+    struct OwnedPyRefs {
+        vector<PyObject*> items;
+        ~OwnedPyRefs() {
+            for (PyObject* obj : items) Py_XDECREF(obj);
         }
-        for (Var* input : op->inputs())
-            if (seen.insert(input).second) stack.push_back(input);
+    } owners;
+    {
+        vector<Var*> leaves;
+        {
+            TraversalEpoch epoch("step_leaf_holders");
+            vector<Var*> stack;
+            stack.reserve(roots.size());
+            for (auto* holder : roots) {
+                if (!epoch.marked(holder->var)) {
+                    epoch.mark(holder->var);
+                    stack.push_back(holder->var);
+                }
+            }
+            while (!stack.empty()) {
+                Var* var = stack.back();
+                stack.pop_back();
+                Op* op = var->input();
+                if (var->is_finished() || !op) {
+                    leaves.push_back(var);
+                    continue;
+                }
+                for (Var* input : op->inputs()) {
+                    if (!epoch.marked(input)) {
+                        epoch.mark(input);
+                        stack.push_back(input);
+                    }
+                }
+            }
+        }
+        owners.items.reserve(leaves.size());
+        for (Var* leaf : leaves) {
+            VarHolder* head = leaf->holder;
+            if (!head) continue;
+            VarHolder* cur = head;
+            do {
+                if (cur->holder_link.linked() && cur->python_owner) {
+                    owners.items.push_back(cur->python_owner);
+                    Py_INCREF(cur->python_owner);
+                }
+                cur = cur->var_holder_next;
+            } while (cur && cur != head);
+        }
     }
-    PyObjHolder holders(PyList_New(0));
+    PyObjHolder holders(PyList_New(static_cast<Py_ssize_t>(owners.items.size())));
     if (!holders.obj) return nullptr;
-    // Use the existing Python owner: a thaw may rebind its holder while the
-    // captured graph still refers to the old, permanently stopped Var.
-    for (VarHolder* holder : runtime_holder_state().holders())
-        if (holder->python_owner && leaves.count(holder->var)
-                && PyList_Append(holders.obj, holder->python_owner) < 0)
-            return nullptr;
+    for (size_t i = 0; i < owners.items.size(); ++i) {
+        PyList_SET_ITEM(holders.obj, static_cast<Py_ssize_t>(i), owners.items[i]);
+        owners.items[i] = nullptr;
+    }
     return holders.release();
 }
 
@@ -470,16 +505,16 @@ void warn_grad_break(int i, Var* v) {
 
 static thread_local const vector<Var*>* active_grad_gvars = nullptr;
 static thread_local const NodeIndex* active_grad_gvar_index = nullptr;
-static thread_local const vector<bool>* active_grad_is_target = nullptr;
+static thread_local const vector<uint8_t>* active_grad_is_target = nullptr;
 
 struct ActiveGradTargetScope {
     const vector<Var*>* prev_gvars;
     const NodeIndex* prev_index;
-    const vector<bool>* prev_target;
+    const vector<uint8_t>* prev_target;
     ActiveGradTargetScope(
         const vector<Var*>* gvars,
         const NodeIndex* idx,
-        const vector<bool>* tgt
+        const vector<uint8_t>* tgt
     )
         : prev_gvars(active_grad_gvars),
           prev_index(active_grad_gvar_index),
@@ -500,8 +535,7 @@ bool any_active_grad_target(const vector<VarHolder*>& vars) {
         if (!vh || !vh->var) continue;
         Var* v = vh->var;
         if (v->grad_hook) return true;
-        if (active_grad_gvar_index && active_grad_is_target
-                && active_grad_gvar_index->has(v)) {
+        if (active_grad_gvar_index && active_grad_is_target) {
             int idx = active_grad_gvar_index->get(v);
             if (idx >= 0 && idx < (int)active_grad_is_target->size()
                     && (*active_grad_is_target)[idx])
@@ -512,16 +546,18 @@ bool any_active_grad_target(const vector<VarHolder*>& vars) {
 }
 
 bool any_active_grad_target_ptrs(const vector<int64>& ptrs) {
-    if (ptrs.empty() || !active_grad_gvars || !active_grad_is_target)
+    if (ptrs.empty() || !active_grad_gvars || !active_grad_gvar_index || !active_grad_is_target)
         return false;
-    const size_t n = active_grad_gvars->size();
-    for (size_t i = 0; i < n; ++i) {
-        Var* v = (*active_grad_gvars)[i];
-        if (!(*active_grad_is_target)[i] && !v->grad_hook)
-            continue;
-        int64 vp = static_cast<int64>(reinterpret_cast<uintptr_t>(v));
-        for (int64 p : ptrs) {
-            if (p == vp) return true;
+    const int n = (int)active_grad_is_target->size();
+    for (int64 p : ptrs) {
+        if (!p) continue;
+        Node* key = reinterpret_cast<Node*>(static_cast<uintptr_t>(p));
+        // NodeIndex::get hashes/compares pointer addresses without dereferencing;
+        // `idx >= 0` proves `(*active_grad_gvars)[idx]` is a live Var in this grad().
+        int idx = active_grad_gvar_index->get(key);
+        if (idx >= 0 && idx < n) {
+            if ((*active_grad_is_target)[idx] || (*active_grad_gvars)[idx]->grad_hook)
+                return true;
         }
     }
     return false;
@@ -579,8 +615,7 @@ struct GradScratch {
     vector<Node*> sorted;
     vector<Var*> gvars;
     vector<int> target_id;
-    vector<bool> is_target;
-    NodeIndex successors;
+    vector<uint8_t> is_target;
     NodeIndex topo_deps;
     NodeIndex grad_nodes;
     NodeIndex gvar_index;
@@ -616,7 +651,6 @@ struct GradScratch {
         clear_and_cap(batched, 4096);
         clear_and_cap(single_slice_info);
         clear_and_cap(cands, 4096);
-        successors.clear_and_cap(131072);
         topo_deps.clear_and_cap(131072);
         grad_nodes.clear_and_cap(131072);
         gvar_index.clear_and_cap(131072);
@@ -720,7 +754,6 @@ vector<VarPtr> grad(
     };
     // successors of targets
     auto& ts = scratch.ts;
-    auto& successors = scratch.successors;
     auto& gnodes = scratch.gnodes;
     auto& sorted = scratch.sorted;
 
@@ -728,10 +761,14 @@ vector<VarPtr> grad(
         released = loss->flag(VarFlags::_graph_freed) ? static_cast<Node*>(loss) : nullptr;
         ts.assign(targets.begin(), targets.end());
         LOGvv << "Size of successors:" << ts.size();
+        gnodes.clear();
         {
-            TraversalEpoch epoch("grad_bfs_forward");
+            // Single TraversalQueueMarks replaces both TraversalEpochs and
+            // `NodeIndex successors`: queued stamp = forward-reachable from
+            // targets, expanded stamp = also backward-reachable from loss.
+            TraversalQueueMarks marks("grad_bfs");
             size_t i = 0;
-            for (Node* node : ts) epoch.mark(node);
+            for (Node* node : ts) marks.mark_queued(node);
             while (i < ts.size()) {
                 Node* node = ts[i++];
                 if (!can_traverse_forward(node))
@@ -740,33 +777,28 @@ vector<VarPtr> grad(
                     if (o.index < 0)
                         continue;
                     if (!is_requires_grad_disabled_edge(node, o.node)
-                            && !epoch.marked(o.node)
+                            && !marks.contains(o.node)
                             && can_traverse_forward(o.node)) {
-                        epoch.mark(o.node);
+                        marks.mark_queued(o.node);
                         ts.push_back(o.node);
                     }
                 }
             }
-        }
-        successors.reset(ts.size());
-        for (Node* node : ts) successors[node] = 1;
-        gnodes.clear();
-        gnodes.reserve(ts.size());
-        if (successors.has(loss))
-            gnodes.push_back(loss);
-        {
-            TraversalEpoch epoch("grad_bfs_backward");
-            size_t i = 0;
-            for (Node* node : gnodes) epoch.mark(node);
-            while (i < gnodes.size()) {
-                Node* node = gnodes[i++];
+            gnodes.reserve(ts.size());
+            if (marks.contains(loss)) {
+                marks.mark_expanded(loss);
+                gnodes.push_back(loss);
+            }
+            size_t bi = 0;
+            while (bi < gnodes.size()) {
+                Node* node = gnodes[bi++];
                 for (auto& in : node->_inputs) {
                     if (in.is_control())
                         continue;
                     Node* next = in.node;
                     if (is_requires_grad_disabled_edge(next, node)
-                            || epoch.marked(next)
-                            || !successors.has(next))
+                            || !marks.contains(next)
+                            || marks.expanded(next))
                         continue;
                     if (next->is_var() && next->var()->flag(VarFlags::_graph_freed))
                         released = next;
@@ -776,7 +808,7 @@ vector<VarPtr> grad(
                             || (next->is_var()
                                 && next->var()->flag(VarFlags::_requires_grad_disabled)))
                         continue;
-                    epoch.mark(next);
+                    marks.mark_expanded(next);
                     gnodes.push_back(next);
                 }
             }
@@ -803,14 +835,17 @@ vector<VarPtr> grad(
     // Purely shape-agnostic dynamic chains (like `(x[x>0]**2).sum()` or
     // `x[x>0].mean()`) stay completely lazy.
     bool resolved_any_dynamic = false;
-    unordered_set<Op*> visited_grad_dyn_ops;
+    unique_ptr<unordered_set<Op*>> visited_grad_dyn_ops;
     for (;;) {
         vector<VarPtr> dyn_hold;
         vector<Var*> dyn_roots;
         for (Node* node : sorted) {
             if (node->is_var()) continue;
             Op* op = node->op();
-            if (op->needs_concrete_shapes_for_grad() && visited_grad_dyn_ops.insert(op).second) {
+            if (PREDICT_BRANCH_NOT_TAKEN(op->needs_concrete_shapes_for_grad())) {
+                if (!visited_grad_dyn_ops)
+                    visited_grad_dyn_ops.reset(new unordered_set<Op*>());
+                if (!visited_grad_dyn_ops->insert(op).second) continue;
                 for (Var* out : op->outputs())
                     if (out && !out->is_finished()) {
                         dyn_hold.emplace_back(out);
@@ -906,34 +941,90 @@ vector<VarPtr> grad(
                 infer_shape_or_mark_failed(op, forward_ops, idx);
         }
     }
+    size_t n_vars = 0;
+    for (Node* node : sorted)
+        if (node->is_var()) ++n_vars;
+    const size_t n_ops = sorted.size() - n_vars;
+    // `grad_nodes` is queried only on Ops (never Vars); sizing `grad_nodes` for
+    // `n_ops` and `gvar_index` for `n_vars` halves both hash tables and fuses
+    // their population into a single pass over `sorted`.
     auto& grad_nodes = scratch.grad_nodes;
-    grad_nodes.reset(sorted.size());
-    for (Node* node : sorted) grad_nodes[node] = 1;
+    grad_nodes.reset(n_ops);
     auto& gvars = scratch.gvars;
     gvars.clear();
-    gvars.reserve(sorted.size());
+    gvars.reserve(n_vars);
     // Position of each gradient var in `gvars`. This used to be written into
     // Node::custom_data, the per-node int the executor keeps *its* op and var
     // indices in -- and building the backward ops below re-enters run_sync
     // (Op::init does, for a vary-shape op), so the two numberings were live at
     // the same time on the same nodes.
     auto& gvar_index = scratch.gvar_index;
-    gvar_index.reset(sorted.size());
-    for (Node* node : sorted)
+    gvar_index.reset(n_vars);
+    for (Node* node : sorted) {
         if (node->is_var()) {
             Var* v = node->var();
             gvar_index[v] = (int32)gvars.size();
             gvars.push_back(v);
+        } else {
+            grad_nodes[node] = 1;
         }
+    }
     LOGvv << "Size of grad vars:" << gvars.size();
     
     vector<VarPtr> grads(gvars.size());
+    // Release all `grads` VarPtrs under a single `GraphMutationMutex` +
+    // `SetupFreeBuffer` while consuming each slot immediately before processing
+    // it so an exception mid-loop preserves ownership of every remaining entry
+    // and never leaks or double-releases.
+    struct GradVecBatchRelease {
+        vector<VarPtr>& vec;
+        bool completed = false;
+        explicit GradVecBatchRelease(vector<VarPtr>& v) noexcept : vec(v) {}
+        void release_locked() {
+            for (auto& vp : vec) {
+                Var* v = vp.ptr;
+                if (!v) continue;
+                vp.ptr = nullptr;
+                release_both_liveness_batch_locked(&v, 1);
+            }
+            completed = true;
+        }
+        ~GradVecBatchRelease() noexcept {
+            if (completed) return;
+            bool any = false;
+            for (const auto& vp : vec) {
+                if (vp.ptr) { any = true; break; }
+            }
+            if (!any) return;
+            try {
+                SetupFreeBuffer setup_free_buffer;
+                std::lock_guard<GraphMutationMutex> gm_guard(graph_mutation_mutex());
+                for (auto& vp : vec) {
+                    Var* v = vp.ptr;
+                    if (!v) continue;
+                    vp.ptr = nullptr;
+                    try {
+                        release_both_liveness_batch_locked(&v, 1);
+                    } catch (const std::exception& e) {
+                        LOGe << "error while batch-releasing grad VarPtr: " << e.what();
+                    } catch (...) {
+                        LOGe << "unknown error while batch-releasing grad VarPtr";
+                    }
+                }
+                completed = true;
+            } catch (const std::exception& e) {
+                LOGe << "error while setting up batch release for grad VarPtrs: " << e.what();
+            } catch (...) {
+                LOGe << "unknown error while setting up batch release for grad VarPtrs";
+            }
+        }
+    } grads_batch_release(grads);
     vector<VarPtr> results(targets.size());
     auto& target_id = scratch.target_id;
     target_id.resize(targets.size());
     auto& is_target = scratch.is_target;
-    is_target.assign(gvars.size(), false);
-    unordered_map<Var*, VarPtr> observed_target_grads;
+    is_target.assign(gvars.size(), 0);
+    unique_ptr<unordered_map<Var*, VarPtr>> observed_target_grads;
     for (int i=0; i<targets.size(); i++) {
         Var* var = targets[i];
         // Traversal follows the input-edge snapshot taken by each consumer.
@@ -946,16 +1037,22 @@ vector<VarPtr> grad(
         if (tid >= 0) is_target[tid] = true;
     }
 
+    {
     ActiveGradTargetScope active_target_scope(&gvars, &gvar_index, &is_target);
 
     if (grads.size()) {
         grads[0] = make_number(1.f, loss);
         assign_attrs(grads[0].ptr, loss);
         auto producer = backward_grad_fn(loss);
-        if (loss->grad_hook && is_target[0] && producer && grad_nodes.has(producer))
-            observed_target_grads[loss] = grads[0].ptr;
-        if (!loss->flag(VarFlags::_unrecorded_view))
-            apply_tensor_hook(loss, grads[0]);
+        if (PREDICT_BRANCH_NOT_TAKEN(bool(loss->grad_hook))) {
+            if (is_target[0] && producer && grad_nodes.has(producer)) {
+                if (!observed_target_grads)
+                    observed_target_grads.reset(new unordered_map<Var*, VarPtr>());
+                (*observed_target_grads)[loss] = grads[0].ptr;
+            }
+            if (!loss->flag(VarFlags::_unrecorded_view) && grads[0])
+                apply_tensor_hook(loss, grads[0]);
+        }
     }
 
     auto& consumed_grouped_ops = scratch.consumed_grouped_ops;
@@ -1012,7 +1109,14 @@ vector<VarPtr> grad(
         // Many one-element slices of one var (a circuit reading its parameters
         // one gate at a time): their gradients are stacked into one vector and
         // added in a single scatter, rather than one setitem each.
-        batched.assign(outgoing.size(), 0);
+        bool any_batched = false;
+        auto mark_batched = [&](int idx) {
+            if (!any_batched) {
+                batched.assign(outgoing.size(), 0);
+                any_batched = true;
+            }
+            batched[idx] = 1;
+        };
         if (batch_slice_grads > 0 && (int)outgoing.size() >= batch_slice_grads
                 && !var->recorded_gradient_shape
                 && var->dtype() != ns_bool) {
@@ -1087,7 +1191,7 @@ vector<VarPtr> grad(
                     check_backward_storage_read(grad.ptr);
                     if (var->loop_options) grad->loop_options = var->loop_options;
                     assign_attrs(grad.ptr, var);
-                    for (int k : members) batched[k] = 1;
+                    for (int k : members) mark_batched(k);
                 }
             }
         }
@@ -1096,7 +1200,7 @@ vector<VarPtr> grad(
         // or through identical-shape `reshape -> getitem` consumers (e.g. fused
         // QKV views unwrapped into separate `reshape` nodes before SDPA): avoid
         // allocating zero-filled buffers and running N additive `setitem` kernels.
-        if (!grad && outgoing.size() == 1 && !batched[0]
+        if (!grad && outgoing.size() == 1 && !any_batched
                 && !var->grad_hook && !var->recorded_gradient_shape
                 && !var->flag(VarFlags::_unrecorded_view)
                 && var->dtype() != ns_bool && var->num > 0) {
@@ -1121,7 +1225,7 @@ vector<VarPtr> grad(
                 && var->dtype() != ns_bool && var->num > 0) {
             cands.clear();
             for (uint k = 0; k < outgoing.size(); ++k) {
-                if (batched[k]) continue;
+                if (any_batched && batched[k]) continue;
                 const auto& snapshot = outgoing[k];
                 Op* op = snapshot.op;
                 if (snapshot.input_index != 0 || op->flag(OpFlags::_grads)
@@ -1360,12 +1464,12 @@ vector<VarPtr> grad(
                         grad = make_binary(grad, combined, ns_add);
                         assign_attrs(grad.ptr, var);
                     }
-                    for (const auto& p : group) batched[p.out_idx] = 1;
+                    for (const auto& p : group) mark_batched(p.out_idx);
                 }
             }
         }
         for (uint k = 0; k < outgoing.size(); k++) {
-            if (batched[k]) continue;
+            if (any_batched && batched[k]) continue;
             const auto& snapshot = outgoing[k];
             Op* op = snapshot.op;
             int n_o = (int)snapshot.out_size;
@@ -1434,6 +1538,7 @@ vector<VarPtr> grad(
                     int id = output.second;
                     if (id<0) continue;
                     Var* dout = grads[id];
+                    if (!dout) continue;
                     TraceGradGuard trace_guard(op);
                     if (grad && dout && snapshot.input_index == 0
                             && op->is_op(op_ids::getitem())
@@ -1508,24 +1613,30 @@ vector<VarPtr> grad(
         // executes (and before that node's Tensor hooks), if this traversal
         // also differentiates upstream of it. At a terminal target the hooks
         // still run, and the returned gradient includes their replacement.
-        if (grad && var->grad_hook && is_target[i]) {
-            auto producer = backward_grad_fn(var);
-            if (producer && grad_nodes.has(producer))
-                observed_target_grads[var] = grad.ptr;
+        if (PREDICT_BRANCH_NOT_TAKEN(grad && var->grad_hook)) {
+            if (is_target[i]) {
+                auto producer = backward_grad_fn(var);
+                if (producer && grad_nodes.has(producer)) {
+                    if (!observed_target_grads)
+                        observed_target_grads.reset(new unordered_map<Var*, VarPtr>());
+                    (*observed_target_grads)[var] = grad.ptr;
+                }
+            }
+            apply_tensor_hook(var, grad);
         }
-        apply_tensor_hook(var, grad);
     }
+    } // ActiveGradTargetScope ends before any teardown/node deletion
     // set zero grad
     for (size_t i=0; i<results.size(); i++) {
         Var* var = targets[i];
         VarPtr& grad = results[i];
         auto id = target_id[i];
         if (id>=0) {
-            if (observed_target_grads.empty()) {
+            if (!observed_target_grads || observed_target_grads->empty()) {
                 grad = VarPtr(grads[id].ptr);
             } else {
-                auto observed = observed_target_grads.find(var);
-                if (observed == observed_target_grads.end() || observed->second.ptr == grads[id].ptr)
+                auto observed = observed_target_grads->find(var);
+                if (observed == observed_target_grads->end() || observed->second.ptr == grads[id].ptr)
                     grad = VarPtr(grads[id].ptr);
                 else
                     grad = VarPtr(observed->second.ptr);
@@ -1586,52 +1697,60 @@ vector<VarPtr> grad(
             grad_held_idx[rv] = 1;
         }
         SetupFreeBuffer setup_free_buffer;
-        // Record saved-state consumption on each differentiated non-view op
-        // before teardown may release unheld nodes. This preserves pure
-        // storage-view edges for sibling losses while catching repeated
-        // backward through ops like `h * h` or `h.exp()` whose outputs are held.
-        for (Op* op : saved_state_ops) {
-            if (op && !op->is_storage_view())
-                op->saved_state_released = true;
-        }
-        // Mark before releasing: set_stop_grad drops backward liveness and can
-        // queue the node for free. The mark records *why* this var stopped
-        // being differentiable -- stop_grad alone cannot say -- so a later
-        // backward reaching it can report the released graph instead of
-        // returning zeros that look like a legitimate x.stop_grad().
-        // A held output whose producer this backward consumed keeps its
-        // grad_fn in torch (`running_loss += loss` afterwards is legal); the
-        // producer is about to be released, so record it now.
-        for (size_t i = 0; i < gvars.size(); ++i) {
-            Var* v = gvars[i];
-            if (gvar_held[i] && v->input() && backward_grad_fn(v))
-                v->set_flag(VarFlags::_had_backward_producer);
-        }
-        for (int i=int(gvars.size())-1; i>=0; i--) {
-            Var* v = gvars[i];
-            if (gvar_held[i] || !v->liveness.backward.active())
-                continue;
-            // Pure storage-view intermediates (reshape, strided slice, expand,
-            // reinterpret, clone, storage-view transpose) own no independent
-            // activation buffer: their storage is released by pending liveness
-            // once forward consumers finish, and their backward only uses
-            // static layout metadata. Stopping them here would sever finished
-            // view edges under a live base and silently drop sibling branches'
-            // gradients (or break released-graph reachability on same-loss
-            // second backward) while freeing zero device memory.
-            Op* prod = v->input();
-            if (prod && prod->is_storage_view())
-                continue;
-            v->set_flag(VarFlags::_graph_freed);
-            v->set_stop_grad();
-        }
-        for (size_t i = 0; i < grads.size(); ++i) {
-            Var* gv = grads[i].ptr;
-            if (gv && !has_published_holder(gv)
-                    && (!has_result_held || !grad_held_idx.has(gv))) {
-                gv->set_flag(VarFlags::_graph_freed);
-                gv->set_stop_grad();
+        {
+            // Hold GraphMutationMutex once across non-retained teardown and
+            // batch-release `grads` under the same SetupFreeBuffer so thousands
+            // of `set_stop_grad()` + `~VarPtr()` calls do not bounce the mutex.
+            std::lock_guard<GraphMutationMutex> gm_guard(graph_mutation_mutex());
+            // Record saved-state consumption on each differentiated non-view op
+            // before teardown may release unheld nodes. This preserves pure
+            // storage-view edges for sibling losses while catching repeated
+            // backward through ops like `h * h` or `h.exp()` whose outputs are held.
+            for (Op* op : saved_state_ops) {
+                if (op && !op->is_storage_view())
+                    op->saved_state_released = true;
             }
+            // Mark before releasing: set_stop_grad drops backward liveness and can
+            // queue the node for free. The mark records *why* this var stopped
+            // being differentiable -- stop_grad alone cannot say -- so a later
+            // backward reaching it can report the released graph instead of
+            // returning zeros that look like a legitimate x.stop_grad().
+            // A held output whose producer this backward consumed keeps its
+            // grad_fn in torch (`running_loss += loss` afterwards is legal); the
+            // producer is about to be released, so record it now.
+            for (size_t i = 0; i < gvars.size(); ++i) {
+                Var* v = gvars[i];
+                if (gvar_held[i] && v->input() && backward_grad_fn(v))
+                    v->set_flag(VarFlags::_had_backward_producer);
+            }
+            for (int i=int(gvars.size())-1; i>=0; i--) {
+                Var* v = gvars[i];
+                if (gvar_held[i] || !v->liveness.backward.active())
+                    continue;
+                // Pure storage-view intermediates (reshape, strided slice, expand,
+                // reinterpret, clone, storage-view transpose) own no independent
+                // activation buffer: their storage is released by pending liveness
+                // once forward consumers finish, and their backward only uses
+                // static layout metadata. Stopping them here would sever finished
+                // view edges under a live base and silently drop sibling branches'
+                // gradients (or break released-graph reachability on same-loss
+                // second backward) while freeing zero device memory.
+                Op* prod = v->input();
+                if (prod && prod->is_storage_view())
+                    continue;
+                v->set_flag(VarFlags::_graph_freed);
+                v->set_stop_grad();
+            }
+            for (size_t i = 0; i < grads.size(); ++i) {
+                Var* gv = grads[i].ptr;
+                if (gv && !has_published_holder(gv)
+                        && (!has_result_held || !grad_held_idx.has(gv))) {
+                    gv->set_flag(VarFlags::_graph_freed);
+                    gv->set_stop_grad();
+                }
+            }
+            if (observed_target_grads) observed_target_grads->clear();
+            grads_batch_release.release_locked();
         }
     }
     for (auto& probe : step_backward_probes)
