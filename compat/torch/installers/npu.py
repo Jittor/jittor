@@ -9,8 +9,8 @@ and went to the host.
 
 What is published here is discovery, selection and synchronization, plus the
 three ``torch_npu`` primitives a Torch model reaches for directly. It is not
-the torch_npu extension: streams, RNG state and the memory statistics have
-their own contracts and are left refusing rather than answered with a zero.
+the torch_npu extension. Memory counters use the native pools and device
+free/total bytes come from ACL. Unsupported stream APIs still refuse.
 """
 import contextlib
 import types
@@ -204,6 +204,46 @@ def set_rng_state_all(states):
     jt.core.set_rng_states("acl", payloads)
 
 
+def memory_allocated(device=None):
+    return int(jt.core.device_memory_used(_index(device)))
+
+
+def memory_reserved(device=None):
+    return int(jt.core.device_memory_reserved(_index(device)))
+
+
+def max_memory_allocated(device=None):
+    return int(jt.core.device_memory_peak(_index(device)))
+
+
+def max_memory_reserved(device=None):
+    return int(jt.core.device_memory_reserved_peak(_index(device)))
+
+
+def reset_peak_memory_stats(device=None):
+    jt.core.reset_device_memory_peak(_index(device))
+
+
+def mem_get_info(device=None):
+    from .cuda.api import _acl_mem_get_info_fn
+
+    selected = _index(device)
+    query = _acl_mem_get_info_fn()
+    if query is None:
+        raise RuntimeError("ACL memory query is unavailable")
+    previous = current_device()
+    try:
+        if selected != previous:
+            set_device(selected)
+        result = query()
+        if result is None:
+            raise RuntimeError("aclrtGetMemInfo failed")
+        return result
+    finally:
+        if selected != previous:
+            set_device(previous)
+
+
 def _unsupported(*args, **kw):
     raise NotImplementedError(
         "This NPU API is outside the Jittor ACL device facade")
@@ -214,14 +254,15 @@ def _unsupported(*args, **kw):
 #: as a measurement, and a caller cannot tell it from one.
 _REFUSED = (
     "is_initialized", "get_device_name", "get_device_properties",
-    "reset_max_memory_allocated", "reset_peak_memory_stats", "memory_stats",
-    "memory_allocated", "max_memory_allocated", "memory_reserved",
-    "max_memory_reserved", "mem_get_info",
+    "reset_max_memory_allocated", "memory_stats",
     "current_stream", "default_stream", "set_stream", "Stream", "Event",
     "set_compile_mode", "ipc_collect",
 )
 
-_SUPPORTED = ("is_available", "device_count", "current_device", "set_device",
+_MEMORY = ("memory_allocated", "memory_reserved", "max_memory_allocated",
+           "max_memory_reserved", "reset_peak_memory_stats", "mem_get_info")
+
+_SUPPORTED = _MEMORY + ("is_available", "device_count", "current_device", "set_device",
               "device", "synchronize", "empty_cache", "is_bf16_supported",
               "manual_seed", "manual_seed_all",
               'get_rng_state', 'set_rng_state', 'get_rng_state_all',
@@ -267,6 +308,9 @@ def install(ctx):
         Fidelity.APPROXIMATE,
         "Executed as ACL tensor graphs rather than the fused CANN kernels; "
         "npu_rms_norm does not produce the auxiliary reciprocal-norm output.")
+    register_api_bindings(
+        npu, "torch.npu", _MEMORY, Fidelity.EXACT,
+        "Native per-device allocator statistics and ACL driver free/total memory.")
     register_api_bindings(
         npu, "torch.npu", _REFUSED, Fidelity.UNIMPLEMENTED,
         "Refused rather than answered: no synthetic device metadata, memory "
