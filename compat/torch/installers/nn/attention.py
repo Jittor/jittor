@@ -3,6 +3,7 @@ from jittor._core.flags import _output_requires_grad
 from enum import IntEnum as _IntEnum
 from functools import lru_cache as _lru_cache
 import math as _math
+import threading as _threading
 import jittor as jt
 from jittor._runtime import dispatch as _dispatch_module
 from jittor.nn.backends import hooks as _backend_hooks
@@ -31,13 +32,19 @@ def _sdpa_flash_stats():
     return sdpa_flash_stats(jt)
 
 
-def _sdpa_flash_miss(reason):
+def _record_flash_miss(reason):
     misses = _sdpa_flash_stats()["misses"]
     misses[reason] = misses.get(reason, 0) + 1
     _LAST_MISS[0] = reason
 
 
+def _sdpa_flash_miss(reason):
+    _record_flash_miss(reason)
+    _ROUTE_TLS.miss = reason
+
+
 _LAST_MISS = [None]
+_ROUTE_TLS = _threading.local()
 
 
 def _sdpa_flash_cast(reason):
@@ -406,11 +413,39 @@ def _try_flash_scaled_dot_product_attention(query, key, value, attn_mask,
     return out
 
 
-# Cache entries store `(miss, cast, fp32)` to replay stable flash rejections.
-# `fp32` is only set for the metadata-determined stock unmasked CUDA FP32 route;
-# all other fused providers run once through native SDPA so dynamic declines
-# are never invoked twice.
+# Cache entries store `(miss, cast, direct)` to replay stable flash rejections.
+# `direct` is set only for metadata-determined stock unmasked CUDA fused
+# providers whose predecessors cannot dynamically take over; custom or
+# dynamically-gated providers run once through native SDPA.
 _ROUTES = {}
+_ROUTES_LOCK = _threading.Lock()
+
+
+def _remember_route(route_key, entry):
+    with _ROUTES_LOCK:
+        if (route_key[-3] != _dispatch_module.generation
+                or route_key[-2] != _env_state["epoch"]
+                or route_key[-1] != _flash_loader().backend_cache_token()):
+            return False
+        if len(_ROUTES) >= 256:
+            state = route_key[-3:]
+            for stale in [k for k in _ROUTES if k[-3:] != state]:
+                _ROUTES.pop(stale, None)
+        if route_key in _ROUTES or len(_ROUTES) < 256:
+            _ROUTES[route_key] = entry
+            return True
+        return False
+
+
+def _demote_direct_route(route_key, route, training):
+    det_fn = getattr(getattr(jt, "core", None),
+                     "backend_deterministic_algorithms_enabled", None)
+    if training and det_fn is not None and det_fn():
+        return
+    miss, cast, _ = route
+    with _ROUTES_LOCK:
+        if _ROUTES.get(route_key) is route:
+            _ROUTES[route_key] = (miss, cast, None)
 # Native _repeated_heads can unwrap pending clones and contiguous views.
 _POSSIBLE_REPEAT = ("reshape", "clone", "contiguous")
 _STABLE_MISSES = frozenset((
@@ -419,42 +454,214 @@ _STABLE_MISSES = frozenset((
 ))
 
 
-def _stock_fp32_route(kernel, q_shape):
-    """Can the built-in FP32 provider be tried without scanning its predecessors?
-
-    Called only for unmasked CUDA FP32. cuDNN and BF16 MMA reject that dtype,
-    CUTLASS needs its source setting, and the encoder's FP32 decision depends
-    only on the guarded shapes, scale sign, causal flag, grad mode and arch.
-    Query peeling folds only positive finite factors into the scale. Any other
-    predicate ahead of this provider requires full native selection.
+def _stock_fused_policy(q_shape, k_shape, v_shape, q_dtype, training, archs, *,
+                        grouped=False):
+    """Build stock CUDA fused-attention policy tables using already-loaded
+    modules and object identity only (zero optional imports, zero custom
+    predicate evaluation, zero hashing/``__eq__`` on arbitrary callables).
     """
-    # Only this branch of fused_attention_f32_cuda._supports is independent
-    # of capture state. The route already guards all three FP32 dtypes.
-    if (len(q_shape) != 4 or not 32 <= q_shape[-1] <= 64 or q_shape[-1] % 4
-            or _getenv("JITTOR_EFFICIENT_ATTN_SRC")):
+    if len(q_shape) != 4 or len(k_shape) != 4 or len(v_shape) != 4:
         return None
-    from jittor.backends.cuda.kernels.nn import (
-        cudnn_attention_cuda, efficient_attention_cuda, flash_attention_cuda,
-        fused_attention_f32_cuda as f32,
+    b, h, lq, d = q_shape
+    lk = k_shape[2]
+    if b <= 0 or h <= 0 or lq <= 0 or lk <= 0 or d <= 0:
+        return None
+    if k_shape != v_shape or q_shape[0] != k_shape[0] or q_shape[3] != k_shape[3]:
+        return None
+    kh = k_shape[1]
+    if kh <= 0 or (kh != h if not grouped else h % kh != 0):
+        return None
+    cuda_nn = getattr(
+        getattr(getattr(getattr(jt, "backends", None), "cuda", None),
+                "kernels", None),
+        "nn", None)
+    flash_mod = getattr(cuda_nn, "flash_attention_cuda", None)
+    cudnn_mod = getattr(cuda_nn, "cudnn_attention_cuda", None)
+    f32_mod = getattr(cuda_nn, "fused_attention_f32_cuda", None)
+    eff_mod = getattr(cuda_nn, "efficient_attention_cuda", None)
+    det_fn = getattr(getattr(jt, "core", None),
+                     "backend_deterministic_algorithms_enabled", None)
+    deterministic = bool(training and det_fn is not None and det_fn())
+    f32_stable = not training or (32 <= d <= 64 and d % 4 == 0)
+    f32_admitted = (
+        f32_mod is not None and q_dtype == "float32" and f32_stable
+        and d <= getattr(f32_mod, "_MAX_HEAD_DIM", 256) and not deterministic
     )
-    if kernel is not f32._fused_attention_f32:
+    cudnn_admitted = (
+        cudnn_mod is not None and not training and q_dtype in ("float16", "bfloat16")
+        and getattr(cudnn_mod, "_state", {}).get("library", True) is not None
+    )
+
+    if grouped:
+        allowed = []
+        known = []
+        if flash_mod is not None:
+            pair = (flash_mod._bf16_mma_fa2_gqa_cuda,
+                    flash_mod._bf16_mma_fa2_gqa_supports)
+            known.append(pair)
+            allowed.append((*pair, not training and q_dtype == "bfloat16"))
+        if cudnn_mod is not None:
+            pair = (cudnn_mod._cudnn_fused_attention_gqa, cudnn_mod._supports)
+            known.append(pair)
+            allowed.append((*pair, cudnn_admitted))
+        if f32_mod is not None:
+            pair = (f32_mod._fused_attention_f32_gqa, f32_mod._supports)
+            known.append(pair)
+            allowed.append((*pair, f32_admitted))
+        return ("nn.fused_attention_gqa", allowed, known, flash_mod, f32_mod,
+                False, f32_stable)
+
+    if _getenv("JITTOR_EFFICIENT_ATTN_SRC"):
         return None
-    for entry in _dispatch_module._candidates("nn.fused_attention", "cuda"):
-        if entry.implementation is kernel:
-            if (entry.supports is f32._supports and entry.dtypes is None
-                    and entry.runtime_modes is None):
-                return kernel
+    sdpa_entries = _dispatch_module._candidates("nn.scaled_dot_product_attention", "cuda")
+    if len(sdpa_entries) > 1:
+        return None
+    if sdpa_entries:
+        sdpa_entry = sdpa_entries[0]
+        if (flash_mod is None
+                or sdpa_entry.implementation is not flash_mod._flash_scaled_dot_product_attention
+                or sdpa_entry.supports is not None
+                or sdpa_entry.runtime_modes is not None):
             return None
-        if not (entry.supports is cudnn_attention_cuda._supports
-                or entry.supports is efficient_attention_cuda._supports
-                or entry.supports is flash_attention_cuda._bf16_mma_fa2_supports
-                or entry.supports is flash_attention_cuda._lazy_fast_encoder_attention_supports):
+        fa_dtype = flash_mod._DTYPES.get(q_dtype)
+        fa_template = flash_mod._template_dim(d)
+        if fa_dtype is not None and fa_template is not None:
+            # Frontend-only rejections (e.g. short_square_math, short_training_math,
+            # no_training_backend, or template mismatches) leave the native bridge
+            # able to invoke an external flash_attn_func that may decline dynamically.
+            # Only bypass when the bridge itself is disabled or proved unavailable
+            # under the guarded loader token.
+            loader = flash_mod._bridge()
+            if loader.enabled() and (
+                    loader.required()
+                    or not loader.known_unavailable(fa_template, fa_dtype)):
+                return None
+    min_arch = min(map(int, archs)) if archs else 0
+    # In this FP16 d=64 window, short_attention_cuda inspects pending RoPE
+    # producers dynamically, so neither it nor lower-priority providers can
+    # bypass predicate evaluation.
+    fp16_rope_dynamic = (
+        q_dtype == "float16" and not training and d == 64
+        and lq >= 64 and lk >= 64
+        and b * h * ((lq + 63) // 64) >= 32
+        and (lq < 256 or lk < 256 or min_arch >= 90)
+    )
+    allowed = []
+    known = []
+    if eff_mod is not None:
+        known.append((eff_mod._efficient_attention, eff_mod._supports))
+    if flash_mod is not None:
+        bf16_pair = (flash_mod._bf16_mma_fa2_cuda, flash_mod._bf16_mma_fa2_supports)
+        enc_pair = (flash_mod._lazy_fast_encoder_attention_cuda,
+                    flash_mod._lazy_fast_encoder_attention_supports)
+        known.extend((bf16_pair, enc_pair))
+        allowed.append((*bf16_pair, not training and q_dtype == "bfloat16"))
+        allowed.append((*enc_pair,
+                        not training and q_dtype in ("float32", "float16")
+                        and not fp16_rope_dynamic))
+    if cudnn_mod is not None:
+        pair = (cudnn_mod._cudnn_fused_attention_auto, cudnn_mod._supports)
+        known.append(pair)
+        allowed.append((*pair, cudnn_admitted and not fp16_rope_dynamic))
+    if f32_mod is not None:
+        pair = (f32_mod._fused_attention_f32, f32_mod._supports)
+        known.append(pair)
+        allowed.append((*pair, f32_admitted))
+    return ("nn.fused_attention", allowed, known, flash_mod, f32_mod,
+            fp16_rope_dynamic, f32_stable)
+
+
+def _stock_fused_route(kernel, q_shape, k_shape, v_shape, q_dtype, training,
+                       archs, *, grouped=False):
+    """Return `kernel` when it is a stock unmasked CUDA fused provider whose
+    admission and all higher-priority predicates depend strictly on route-key
+    metadata so no higher-priority predicate can take over on replay. Query
+    peeling folds only positive finite factors into the scale.
+    """
+    policy = _stock_fused_policy(
+        q_shape, k_shape, v_shape, q_dtype, training, archs, grouped=grouped)
+    if policy is None:
+        return None
+    op, allowed, known, flash_mod, f32_mod, fp16_rope_dynamic, f32_stable = policy
+    expected_supports = None
+    for stock_impl, stock_supports, eligible in allowed:
+        if kernel is stock_impl:
+            if not eligible:
+                return None
+            expected_supports = stock_supports
+            break
+    if expected_supports is None:
+        return None
+    for entry in _dispatch_module._candidates(op, "cuda"):
+        if entry.dtypes is not None or entry.runtime_modes is not None:
+            return None
+        if entry.implementation is kernel:
+            return kernel if entry.supports is expected_supports else None
+        if not any(entry.implementation is impl and entry.supports is sup
+                   for impl, sup in known):
+            return None
+        if (flash_mod is not None
+                and entry.supports is flash_mod._lazy_fast_encoder_attention_supports
+                and fp16_rope_dynamic):
+            return None
+        if f32_mod is not None and entry.supports is f32_mod._supports and not f32_stable:
             return None
     return None
 
 
+def _select_stock_fused_route(query, key, value, q_shape, k_shape, v_shape,
+                              q_dtype, is_causal, scale, enable_gqa,
+                              precision_options, training, archs, flags,
+                              *, grouped=False):
+    """Invocation-locally select a stock unmasked CUDA fused provider by
+    inspecting candidate identities before evaluating any predicate, so custom
+    or dynamically-gated predicates are never invoked a second time.
+    """
+    if (len(q_shape) != 4 or q_shape[2] == 1
+            or q_dtype not in ("float32", "float16", "bfloat16")):
+        return None
+    policy = _stock_fused_policy(
+        q_shape, k_shape, v_shape, q_dtype, training, archs, grouped=grouped)
+    if policy is None:
+        return None
+    op, allowed, known, flash_mod, f32_mod, fp16_rope_dynamic, f32_stable = policy
+    if grouped:
+        args = (query, key, value)
+        kwargs = {"attn_mask": None, "dropout_p": 0.0,
+                  "is_causal": is_causal, "scale": scale}
+    else:
+        if flags.no_grad and not (
+                query.is_finished and key.is_finished and value.is_finished):
+            pq, pk, pv, pscale = _peel_attention_qkv_views(query, key, value, scale)
+        else:
+            pq, pk, pv, pscale = query, key, value, scale
+        args = (pq, pk, pv)
+        kwargs = {"attn_mask": None, "dropout_p": 0.0,
+                  "is_causal": is_causal, "scale": pscale}
+        if not enable_gqa and precision_options:
+            kwargs.update(precision_options)
+    for entry in _dispatch_module._candidates(op, "cuda"):
+        if entry.dtypes is not None or entry.runtime_modes is not None:
+            return None
+        if not any(entry.implementation is impl and entry.supports is sup
+                   for impl, sup in known):
+            return None
+        if (flash_mod is not None
+                and entry.supports is flash_mod._lazy_fast_encoder_attention_supports
+                and fp16_rope_dynamic):
+            return None
+        if f32_mod is not None and entry.supports is f32_mod._supports and not f32_stable:
+            return None
+        if entry.supports(*args, **kwargs):
+            for stock_impl, stock_supports, eligible in allowed:
+                if (entry.implementation is stock_impl
+                        and entry.supports is stock_supports):
+                    return stock_impl if eligible else None
+            return None
+    return None
+
 def _route_key(query, key, value, attn_mask, dropout_p, is_causal, scale,
-               enable_gqa, backend, metadata, archs):
+               enable_gqa, backend, metadata, archs, training):
     signature, _, hook = metadata
     q_shape, k_shape = signature[:2]
     flags = jt.flags
@@ -483,7 +690,7 @@ def _route_key(query, key, value, attn_mask, dropout_p, is_causal, scale,
     return (signature, mask, bool(is_causal), scale, bool(enable_gqa),
             backend, archs, flags.device_id, query.placement_backend, query.device_id,
             key.placement_backend, key.device_id, value.placement_backend, value.device_id,
-            flags.no_grad, _output_requires_grad(query, key, value),
+            flags.no_grad, training,
             id(hook), _dispatch_module.generation, _env_state["epoch"], token)
 
 
@@ -511,7 +718,8 @@ def _get_cuda_backends():
     ctx = get_install_context(jt)
     if _cuda_backends_cache[0] is ctx:
         return _cuda_backends_cache[1]
-    _ROUTES.clear()
+    with _ROUTES_LOCK:
+        _ROUTES.clear()
     cuda = ctx.target_namespace.backends.cuda
     _cuda_backends_cache = (ctx, cuda)
     return cuda
@@ -523,9 +731,13 @@ def _requested_attention(query, key, value, mask, dropout, causal, scale, gqa, p
     flash, efficient, math, cudnn = policy
     sf = 1./_math.sqrt(int(q_shape[-1])) if scale is None else scale
     if flash:
-        output = _try_flash_scaled_dot_product_attention(
-            query, key, value, mask, dropout, causal, sf, enable_gqa=gqa,
-            allow_math_fallback=math, causal_alignment=causal_alignment)
+        prev_miss = getattr(_ROUTE_TLS, "miss", None)
+        try:
+            output = _try_flash_scaled_dot_product_attention(
+                query, key, value, mask, dropout, causal, sf, enable_gqa=gqa,
+                allow_math_fallback=math, causal_alignment=causal_alignment)
+        finally:
+            _ROUTE_TLS.miss = prev_miss
         if output is not None:
             return output
     if causal_alignment == "bottom_right" and causal and mask is None \
@@ -599,7 +811,8 @@ def _scaled_dot_product_attention_body(query, key, value, attn_mask,
     # Ask the native owner for its admitted backend-precision path; its math
     # fallback and the native public default keep FP32 intermediates.
     rocm_backend = backend == "rocm"
-    q_dtype = _jittor_dtype_name(query.dtype)
+    q_dt_raw = query.dtype
+    q_dtype = _jittor_dtype_name(q_dt_raw)
     precision_options = (
         {"allow_reduced_precision": True}
         if q_dtype == "bfloat16" or (q_dtype == "float16" and rocm_backend) else {}
@@ -612,11 +825,13 @@ def _scaled_dot_product_attention_body(query, key, value, attn_mask,
     q_shape = tuple(q_shape)
     k_shape = tuple(key.shape if k_shape is None else k_shape)
     v_shape = tuple(value.shape)
-    k_dtype, v_dtype = _jittor_dtype_name(key.dtype), _jittor_dtype_name(value.dtype)
-    archs = tuple(getattr(jt.flags, "cuda_archs", None) or ())
+    k_dtype = q_dtype if key.dtype == q_dt_raw else _jittor_dtype_name(key.dtype)
+    v_dtype = q_dtype if value.dtype == q_dt_raw else _jittor_dtype_name(value.dtype)
+    flags = jt.flags
+    archs = tuple(getattr(flags, "cuda_archs", None) or ())
     hopper, sm90 = _architecture(archs)
     ambient = backend
-    if backend == "cuda" and jt.flags.use_cuda and _backend_hooks is _REGISTRY_HOOKS:
+    if backend == "cuda" and flags.use_cuda and _backend_hooks is _REGISTRY_HOOKS:
         # Empty operands ask only for the ambient backend. Preserve the
         # published dispatch-context override used by non-native frontends.
         context = _REGISTRY_HOOKS.dispatch_context
@@ -631,16 +846,18 @@ def _scaled_dot_product_attention_body(query, key, value, attn_mask,
     route_key = None
     # Hopper inference must reconsider FA3 and direct cuDNN selection on
     # every call. Neither a cuDNN success nor a declined plan is a flash miss.
-    hopper_inference = hopper and not _output_requires_grad(query, key, value)
+    training = False if flags.no_grad else _output_requires_grad(query, key, value)
+    hopper_inference = hopper and not training
     if causal_alignment == "top_left" and not hopper_inference and ambient == backend:
         route_key = _route_key(query, key, value, attn_mask, dropout_p,
-                               is_causal, scale, enable_gqa, backend, metadata, archs)
+                               is_causal, scale, enable_gqa, backend, metadata,
+                               archs, training)
     route = _ROUTES.get(route_key) if route_key is not None else None
     if route is not None:
-        miss, cast, fp32 = route
+        miss, cast, direct = route
         if cast:
             _sdpa_flash_cast(cast)
-        _sdpa_flash_miss(miss)
+        _record_flash_miss(miss)
         # Decode precedes fused selection in native SDPA. The C++ shortcut
         # checks identity but cannot enforce custom dtype/support constraints.
         if len(q_shape) == 4 and q_shape[2] == 1:
@@ -653,17 +870,27 @@ def _scaled_dot_product_attention_body(query, key, value, attn_mask,
                         bool(enable_gqa), impl)
                     if decoded is not None:
                         return decoded
-        elif fp32 is not None and (
-                key._producer_name() not in _POSSIBLE_REPEAT
-                and value._producer_name() not in _POSSIBLE_REPEAT):
-            if jt.flags.no_grad:
-                pq, pk, pv, pscale = _peel_attention_qkv_views(query, key, value, scale)
-            else:
-                pq, pk, pv, pscale = query, key, value, scale
-            out = fp32(pq, pk, pv, attn_mask=None, dropout_p=0.0,
-                       is_causal=is_causal, scale=pscale)
-            if out is not None:
-                return out
+        elif direct is not None:
+            if enable_gqa and (k_shape[-3] != q_shape[-3] or v_shape[-3] != q_shape[-3]):
+                out = direct(query, key, value, attn_mask=None, dropout_p=0.0,
+                             is_causal=is_causal, scale=scale)
+                if out is not None:
+                    return out
+                _demote_direct_route(route_key, route, training)
+            elif enable_gqa or (
+                    (key.is_finished or key._producer_name() not in _POSSIBLE_REPEAT)
+                    and (value.is_finished or value._producer_name() not in _POSSIBLE_REPEAT)):
+                if flags.no_grad and not (
+                        query.is_finished and key.is_finished and value.is_finished):
+                    pq, pk, pv, pscale = _peel_attention_qkv_views(query, key, value, scale)
+                else:
+                    pq, pk, pv, pscale = query, key, value, scale
+                out = direct(pq, pk, pv, attn_mask=None, dropout_p=0.0,
+                             is_causal=is_causal, scale=pscale,
+                             **({} if enable_gqa else precision_options))
+                if out is not None:
+                    return out
+                _demote_direct_route(route_key, route, training)
         return _native_scaled_dot_product_attention(
             query, key, value, attn_mask=attn_mask, dropout_p=dropout_p,
             is_causal=is_causal, scale=scale, enable_gqa=enable_gqa,
@@ -693,19 +920,32 @@ def _scaled_dot_product_attention_body(query, key, value, attn_mask,
             if cudnn_out is not None:
                 return cudnn_out
     _LAST_MISS[0] = None
-    flash = _try_flash_scaled_dot_product_attention(
-        query, key, value, attn_mask, dropout_p, is_causal,
-        scale_factor, enable_gqa=enable_gqa, causal_alignment=causal_alignment,
-        metadata=metadata, backend_token=route_key[-1] if route_key else None)
+    prev_miss = getattr(_ROUTE_TLS, "miss", None)
+    _ROUTE_TLS.miss = None
+    try:
+        flash = _try_flash_scaled_dot_product_attention(
+            query, key, value, attn_mask, dropout_p, is_causal,
+            scale_factor, enable_gqa=enable_gqa, causal_alignment=causal_alignment,
+            metadata=metadata, backend_token=route_key[-1] if route_key else None)
+        miss = getattr(_ROUTE_TLS, "miss", None)
+    finally:
+        _ROUTE_TLS.miss = prev_miss
     if flash is not None:
         return flash
     if causal_alignment == "bottom_right" and is_causal and attn_mask is None \
             and int(q_shape[-2]) > 0 and int(q_shape[-2]) != int(k_shape[-2]):
         attn_mask = _bottom_right_causal_mask(query, q_shape[-2], k_shape[-2])
         is_causal = False
-    miss = _LAST_MISS[0]
-    _NATIVE_LAST_FUSED[0] = None
-    _NATIVE_LAST_GROUPED[0] = None
+    grouped = bool(
+        enable_gqa and len(q_shape) >= 3 and len(k_shape) >= 3 and len(v_shape) >= 3
+        and (k_shape[-3] != q_shape[-3] or v_shape[-3] != q_shape[-3])
+    )
+    can_try_direct = (
+        route_key is not None and miss in _STABLE_MISSES
+        and backend == "cuda" and attn_mask is None and not dropout_p
+        and len(q_shape) == 4 and q_shape[2] != 1
+        and (not callable(hook) or getattr(hook, "torch_frontend_loads_directly", False))
+    )
     out = _native_scaled_dot_product_attention(
         query,
         key,
@@ -719,17 +959,26 @@ def _scaled_dot_product_attention_body(query, key, value, attn_mask,
     )
     # An arbitrary hook may return a different answer on identical metadata.
     # Only the direct CUDA frontend (or no hook) admits a stable rejection.
-    if (route_key is not None and miss in _STABLE_MISSES and len(_ROUTES) < 256
-            and (not callable(hook) or getattr(hook, "torch_frontend_loads_directly", False))):
-        fp32 = None
-        if (not enable_gqa and _NATIVE_LAST_FUSED[0] is not None
-                and backend == "cuda" and q_dtype == "float32" and attn_mask is None):
-            fp32 = _stock_fp32_route(_NATIVE_LAST_FUSED[0], q_shape)
-        cast = None
-        if q_dtype == "float32" and miss in (
-                "no_backend", "no_training_backend", "short_training_math"):
-            cast = "float32_to_%s" % _sdpa_flash_float32_cast_target()
-        _ROUTES[route_key] = (miss, cast, fp32)
+    # Direct fused selection is computed invocation-locally by inspecting stock
+    # CUDA candidates rather than reading shared native slots, and only
+    # committed while generation, environment epoch and loader token hold.
+    if (route_key is not None and miss in _STABLE_MISSES
+            and (not callable(hook) or getattr(hook, "torch_frontend_loads_directly", False))
+            and _dispatch_module.generation == route_key[-3]
+            and _env_state["epoch"] == route_key[-2]):
+        direct = None
+        if can_try_direct:
+            direct = _select_stock_fused_route(
+                query, key, value, q_shape, k_shape, v_shape, q_dtype,
+                is_causal, scale, enable_gqa, precision_options, training,
+                archs, flags, grouped=grouped)
+        if (_dispatch_module.generation == route_key[-3]
+                and _env_state["epoch"] == route_key[-2]):
+            cast = None
+            if q_dtype == "float32" and miss in (
+                    "no_backend", "no_training_backend", "short_training_math"):
+                cast = "float32_to_%s" % _sdpa_flash_float32_cast_target()
+            _remember_route(route_key, (miss, cast, direct))
     return out
 
 
@@ -805,7 +1054,8 @@ def _scaled_grouped_mm(*args, **kwargs):
 def install_attention(ctx):
     global _cuda_backends_cache
     _cuda_backends_cache = (None, None)
-    _ROUTES.clear()
+    with _ROUTES_LOCK:
+        _ROUTES.clear()
     _cuda_attention_hook.cache_clear()
     _flash_loader.cache_clear()
     _hopper_fa3.cache_clear()

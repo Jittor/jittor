@@ -49,6 +49,7 @@ def routes(monkeypatch):
     monkeypatch.setattr(fused_attention_f32_cuda, "_LAST_MASK", [None] * 4)
     monkeypatch.setattr(cudnn_attention_cuda, "_MASK_TERMS", [])
     monkeypatch.setattr(attention, "_ROUTES", {})
+    monkeypatch.delenv("JITTOR_EFFICIENT_ATTN_SRC", raising=False)
     monkeypatch.setenv("JITTOR_FLASH_ATTN_JITTOR", "0")
     monkeypatch.setenv("JITTOR_TORCH_INFERENCE", "0")
     monkeypatch.setenv("JITTOR_FLASH_ATTN_CAST_FLOAT32", "0")
@@ -460,3 +461,715 @@ def test_declining_fused_provider_is_invoked_once_on_replay(cached_routes, case)
     np.testing.assert_allclose(out.float().cpu().numpy(), 1.)
     assert len(calls) == 2
     assert cached_routes.call_count == 1
+
+
+
+def _ref_attention(q, k, v, *, is_causal=False, scale=None, enable_gqa=False):
+    qa = q.float().cpu().numpy()
+    ka = k.float().cpu().numpy()
+    va = v.float().cpu().numpy()
+    if enable_gqa and ka.shape[1] != qa.shape[1]:
+        reps = qa.shape[1] // ka.shape[1]
+        ka = np.repeat(ka, reps, axis=1)
+        va = np.repeat(va, reps, axis=1)
+    sf = (1.0 / np.sqrt(qa.shape[-1])) if scale is None else float(scale)
+    logits = (qa @ ka.swapaxes(-1, -2)) * sf
+    if is_causal:
+        lq, lk = qa.shape[-2], ka.shape[-2]
+        mask = np.triu(np.ones((lq, lk), dtype=bool), k=1)
+        logits = np.where(mask, -np.inf, logits)
+    logits = logits - logits.max(axis=-1, keepdims=True)
+    probs = np.exp(logits)
+    probs = probs / probs.sum(axis=-1, keepdims=True)
+    return probs @ va
+
+
+def test_bf16_fp32_and_gqa_direct_routes_bypass_native_dispatch(cached_routes):
+    archs = tuple(int(a) for a in getattr(jt.flags, "cuda_archs", ()) or ())
+    if not archs or min(archs) < 80:
+        pytest.skip("SM80+ stock BF16 MMA / FP32 encoder providers required")
+    from jittor.backends.cuda.kernels.nn import flash_attention_cuda, fused_attention_f32_cuda
+
+    rng = np.random.default_rng(2026)
+    cases = (
+        ("bf16_causal", (2, 4, 128, 128), (2, 4, 128, 128), torch.bfloat16,
+         True, False, True, 0.25, flash_attention_cuda._bf16_mma_fa2_cuda, 2e-2),
+        ("fp32_causal_nograd", (2, 4, 128, 64), (2, 4, 128, 64), torch.float32,
+         True, False, True, None, flash_attention_cuda._lazy_fast_encoder_attention_cuda, 2e-4),
+        ("fp32_causal_default_grad", (2, 4, 128, 64), (2, 4, 128, 64), torch.float32,
+         True, False, False, None, flash_attention_cuda._lazy_fast_encoder_attention_cuda, 2e-4),
+        ("fp32_noncausal_default_grad", (2, 4, 128, 64), (2, 4, 128, 64), torch.float32,
+         False, False, False, 0.15, flash_attention_cuda._lazy_fast_encoder_attention_cuda, 2e-4),
+        ("bf16_gqa_causal", (2, 4, 128, 128), (2, 2, 128, 128), torch.bfloat16,
+         True, True, True, None, flash_attention_cuda._bf16_mma_fa2_gqa_cuda, 2e-2),
+    )
+    for (name, q_shape, kv_shape, dtype, is_causal, enable_gqa, use_no_grad,
+         scale, expected_kernel, atol) in cases:
+        q = torch.tensor(rng.normal(0, 0.5, q_shape).astype("float32"), device="cuda", dtype=dtype)
+        k = torch.tensor(rng.normal(0, 0.5, kv_shape).astype("float32"), device="cuda", dtype=dtype)
+        v_base = torch.tensor(rng.normal(0, 0.5, kv_shape).astype("float32"), device="cuda", dtype=dtype)
+        q.sync(); k.sync(); v_base.sync()
+        ctx = torch.no_grad() if use_no_grad else torch.enable_grad()
+        with ctx:
+            sdpa(q, k, v_base, is_causal=is_causal, scale=scale, enable_gqa=enable_gqa).sync()
+        attention._ROUTES.clear()
+        with ctx, mock.patch.object(
+                attention, "_native_scaled_dot_product_attention",
+                wraps=attention._native_scaled_dot_product_attention) as native_walk:
+            for mult in (1.0, 2.0, -0.5):
+                v = v_base * mult
+                if mult == 2.0:
+                    v.sync()
+                out = sdpa(q, k, v, is_causal=is_causal, scale=scale, enable_gqa=enable_gqa)
+                expected = _ref_attention(q, k, v, is_causal=is_causal, scale=scale,
+                                          enable_gqa=enable_gqa)
+                np.testing.assert_allclose(out.float().cpu().numpy(), expected, atol=atol, rtol=atol)
+            assert native_walk.call_count == 1, name
+            assert len(attention._ROUTES) == 1, name
+            assert next(iter(attention._ROUTES.values()))[2] is expected_kernel, name
+
+    # Gradient-bearing FP32 direct replay (specialized d=64 range) keeps live autograd.
+    q_np = rng.normal(0, 0.5, (1, 2, 16, 64)).astype("float32")
+    k_np = rng.normal(0, 0.5, (1, 2, 16, 64)).astype("float32")
+    v_np = rng.normal(0, 0.5, (1, 2, 16, 64)).astype("float32")
+    qw = torch.tensor(q_np, device="cuda", requires_grad=True)
+    kw = torch.tensor(k_np, device="cuda", requires_grad=True)
+    vw = torch.tensor(v_np, device="cuda", requires_grad=True)
+    sdpa(qw, kw, vw, is_causal=True).sum().backward()
+    attention._ROUTES.clear()
+    grads = []
+    with mock.patch.object(
+            attention, "_native_scaled_dot_product_attention",
+            wraps=attention._native_scaled_dot_product_attention) as native_walk:
+        for mult in (1.0, 2.5):
+            qg = torch.tensor(q_np, device="cuda", requires_grad=True)
+            kg = torch.tensor(k_np, device="cuda", requires_grad=True)
+            vg = torch.tensor(v_np * mult, device="cuda", requires_grad=True)
+            qg.sync(); kg.sync(); vg.sync()
+            out = sdpa(qg, kg, vg, is_causal=True)
+            out.sum().backward()
+            grads.append(qg.grad.cpu().numpy())
+        assert native_walk.call_count == 1
+        assert len(attention._ROUTES) == 1
+        assert next(iter(attention._ROUTES.values()))[2] is fused_attention_f32_cuda._fused_attention_f32
+    np.testing.assert_allclose(grads[1], grads[0] * 2.5, atol=1e-4, rtol=1e-4)
+
+
+def test_stock_fused_route_guards_dynamic_fp16_rope_and_extra_sdpa_kernel(cached_routes):
+    # FP16 d=64 window where short_attention_cuda inspects pending RoPE producers:
+    # b=2, h=16, lq=lk=64 -> b*h*((lq+63)//64) == 32 >= 32 and lq < 256.
+    attention._ROUTES.clear()
+    q = torch.ones((2, 16, 64, 64), device="cuda", dtype=torch.float16)
+    with torch.no_grad():
+        out = sdpa(q, q, q)
+        np.testing.assert_allclose(out.float().cpu().numpy(), 1.0, atol=1e-2)
+    assert len(attention._ROUTES) == 1
+    assert next(iter(attention._ROUTES.values()))[2] is None
+
+    # A custom lower-priority nn.scaled_dot_product_attention kernel must disable
+    # direct fused caching so native dispatch still consults it.
+    attention._ROUTES.clear()
+    q32 = torch.ones((2, 4, 128, 64), device="cuda", dtype=torch.float32)
+    sentinel = q32 * 9.0
+    seen = []
+
+    def custom_sdpa(query, key, value, **kwargs):
+        seen.append(1)
+        return sentinel if len(seen) >= 2 else None
+
+    dispatch.register_kernel("nn.scaled_dot_product_attention", "cuda",
+                             custom_sdpa, priority=-100)
+    try:
+        with torch.no_grad():
+            first = sdpa(q32, q32, q32, is_causal=True)
+            np.testing.assert_allclose(first.cpu().numpy(), 1.0, atol=1e-3)
+            assert len(attention._ROUTES) == 1
+            assert next(iter(attention._ROUTES.values()))[2] is None
+            second = sdpa(q32, q32, q32, is_causal=True)
+            assert second is sentinel
+            assert len(seen) == 2
+    finally:
+        dispatch.unregister_kernel("nn.scaled_dot_product_attention", "cuda",
+                                   custom_sdpa)
+
+
+def test_unhashable_custom_callables_and_cold_classification_are_safe(cached_routes):
+    import sys
+
+    class UnhashableCallable:
+        __hash__ = None
+
+        def __init__(self, result):
+            self.result = result
+
+        def __call__(self, *args, **kwargs):
+            return self.result
+
+    q = _ones(8, torch.float32, dim=64, heads=4)
+    kv = _ones(8, torch.float32, dim=64, heads=2)
+    q.sync(); kv.sync()
+
+    # Unhashable custom implementation on both ordinary and grouped ops.
+    for op, k_in, grouped in (("nn.fused_attention", q, False),
+                              ("nn.fused_attention_gqa", kv, True)):
+        impl = UnhashableCallable(q * 3.0)
+        attention._ROUTES.clear()
+        with torch.no_grad(), override_kernel(op, "cuda", impl):
+            out = sdpa(q, k_in, k_in, enable_gqa=grouped)
+            np.testing.assert_allclose(out.cpu().numpy(), 3.0)
+            assert len(attention._ROUTES) == 1
+            assert next(iter(attention._ROUTES.values()))[2] is None
+
+    # Unhashable declining higher-priority predicate on both ops.
+    for op, k_in, grouped in (("nn.fused_attention", q, False),
+                              ("nn.fused_attention_gqa", kv, True)):
+        pred = UnhashableCallable(False)
+        impl = UnhashableCallable(q * 5.0)
+        attention._ROUTES.clear()
+        dispatch.register_kernel(op, "cuda", impl, supports=pred, priority=100)
+        try:
+            with torch.no_grad():
+                out = sdpa(q, k_in, k_in, enable_gqa=grouped)
+                np.testing.assert_allclose(out.cpu().numpy(), 1.0, atol=1e-4)
+                assert len(attention._ROUTES) == 1
+                assert next(iter(attention._ROUTES.values()))[2] is None
+        finally:
+            dispatch.unregister_kernel(op, "cuda", impl)
+
+    # Cold classification must not import efficient_attention_cuda or mutate generation.
+    saved = sys.modules.pop("jittor.backends.cuda.kernels.nn.efficient_attention_cuda", None)
+    try:
+        gen_before = dispatch.generation
+        attention._ROUTES.clear()
+        with torch.no_grad():
+            sdpa(q, q, q).sync()
+        assert dispatch.generation == gen_before
+        assert "jittor.backends.cuda.kernels.nn.efficient_attention_cuda" not in sys.modules
+    finally:
+        if saved is not None:
+            sys.modules["jittor.backends.cuda.kernels.nn.efficient_attention_cuda"] = saved
+
+
+def test_short_square_math_preserves_dynamic_native_flash_bridge(cached_routes, monkeypatch):
+    q = _ones(16, torch.float16, dim=64, heads=12)
+    q.sync()
+    with torch.no_grad():
+        sdpa(q, q, q).sync()
+    monkeypatch.setenv("JITTOR_TORCH_INFERENCE", "1")
+    monkeypatch.setenv("JITTOR_FLASH_ATTN_JITTOR", "1")
+    cached_routes.reset_mock()
+    calls = []
+
+    def dynamic_flash(qd, kd, vd, *args):
+        calls.append(len(calls))
+        if len(calls) == 1:
+            return None
+        return vd * 7.0
+
+    fake_backend = SimpleNamespace(flash_attn_func=dynamic_flash)
+    monkeypatch.setattr(flash, "enabled", lambda: True)
+    monkeypatch.setattr(flash, "required", lambda: False)
+    monkeypatch.setattr(flash, "known_unavailable", lambda *a: False)
+    monkeypatch.setattr(flash, "load_backend_for", lambda *a: (fake_backend, None))
+
+    attention._ROUTES.clear()
+    with torch.no_grad():
+        first = sdpa(q, q, q)
+        np.testing.assert_allclose(first.float().cpu().numpy(), 1.0, atol=1e-2)
+        assert len(attention._ROUTES) == 1
+        assert next(iter(attention._ROUTES.values()))[2] is None
+        second = sdpa(q, q, q)
+        np.testing.assert_allclose(second.float().cpu().numpy(), 7.0, atol=1e-2)
+        assert len(calls) == 2
+        assert cached_routes.call_count == 1
+
+
+def test_route_cache_prunes_obsolete_epoch_entries_at_capacity(cached_routes, monkeypatch):
+    q = _ones(8, torch.float32, dim=64, heads=2)
+    q.sync()
+    with torch.no_grad():
+        sdpa(q, q, q).sync()
+    cached_routes.reset_mock()
+    # Fill capacity with 256 stale entries from an older generation/epoch.
+    attention._ROUTES.clear()
+    for i in range(256):
+        attention._ROUTES[("stale", i, -1, -1, None)] = ("dtype", None, None)
+    assert len(attention._ROUTES) == 256
+    with torch.no_grad():
+        sdpa(q, q, q).sync()
+        sdpa(q, q, q).sync()
+    assert len(attention._ROUTES) == 1
+    assert cached_routes.call_count == 1
+
+
+def test_remember_route_concurrent_pruning_and_capacity_bound(monkeypatch):
+    import threading
+
+    monkeypatch.setattr(attention, "_ROUTES", {})
+    tok = (1, 2, 3)
+    monkeypatch.setattr(
+        attention, "_flash_loader",
+        lambda: SimpleNamespace(backend_cache_token=lambda: tok))
+    gen = attention._dispatch_module.generation
+    epoch = attention._env_state["epoch"]
+    errors = []
+
+    # 1. Simultaneous stale pruning from 256 obsolete entries raises no errors.
+    for _ in range(50):
+        with attention._ROUTES_LOCK:
+            attention._ROUTES.clear()
+            for i in range(256):
+                attention._ROUTES[("stale", i, gen - 1, epoch - 1, None)] = ("dtype", None, None)
+        gate = threading.Barrier(2)
+
+        def prune_worker(idx):
+            try:
+                gate.wait()
+                assert attention._remember_route(
+                    ("live", idx, gen, epoch, (1, 2, 3)), ("dtype", None, None))
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=prune_worker, args=(i,)) for i in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert not errors
+        assert len(attention._ROUTES) == 2
+
+    # 2. Simultaneous admission at size 255 strictly preserves the 256 cap.
+    for _ in range(50):
+        with attention._ROUTES_LOCK:
+            attention._ROUTES.clear()
+            for i in range(255):
+                attention._ROUTES[("live", i, gen, epoch, (1, 2, 3))] = ("dtype", None, None)
+        gate = threading.Barrier(2)
+
+        def admit_worker(idx):
+            try:
+                gate.wait()
+                attention._remember_route(("live", 255 + idx, gen, epoch, (1, 2, 3)),
+                                          ("dtype", None, None))
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=admit_worker, args=(i,)) for i in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert not errors
+        assert len(attention._ROUTES) == 256
+
+    # 3. A delayed stale writer (generation, epoch, OR loader token) must NOT
+    #    evict current-state entries.
+    with attention._ROUTES_LOCK:
+        attention._ROUTES.clear()
+        for i in range(256):
+            attention._ROUTES[("live", i, gen, epoch, tok)] = ("dtype", None, None)
+    assert not attention._remember_route(
+        ("stale_late", 0, gen - 1, epoch, tok), ("dtype", None, None))
+    assert not attention._remember_route(
+        ("stale_epoch", 0, gen, epoch - 1, tok), ("dtype", None, None))
+    assert not attention._remember_route(
+        ("stale_token", 0, gen, epoch, (1, 2, 2)), ("dtype", None, None))
+    assert len(attention._ROUTES) == 256
+    assert all(k[-3:] == (gen, epoch, tok) for k in attention._ROUTES)
+
+
+def test_overlapping_calls_never_poison_route_cache_miss_or_kernel(monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    monkeypatch.setattr(attention, "_ROUTES", {})
+    monkeypatch.setattr(
+        attention, "_flash_loader",
+        lambda: SimpleNamespace(backend_cache_token=lambda: (1, 2, 3)))
+    policy_flags = [True, True, True, True]
+    monkeypatch.setattr(attention, "_get_cuda_backends", lambda: SimpleNamespace(
+        flash_sdp_enabled=lambda: policy_flags[0],
+        mem_efficient_sdp_enabled=lambda: policy_flags[1],
+        math_sdp_enabled=lambda: policy_flags[2],
+        cudnn_sdp_enabled=lambda: policy_flags[3],
+    ))
+    monkeypatch.setattr(attention, "_architecture", lambda archs: (False, False))
+    monkeypatch.setattr(attention, "_REGISTRY_HOOKS", None)
+    monkeypatch.setattr(attention, "_backend_hooks",
+                        SimpleNamespace(acl_scaled_dot_product_attention=None))
+    monkeypatch.setattr(attention, "_jittor_dtype_name", lambda dt: str(dt))
+    monkeypatch.setattr(attention, "_output_requires_grad", lambda *args: False)
+    monkeypatch.setattr(
+        attention, "_route_key",
+        lambda q, k, *args: (
+            q.dtype, q.shape, k.shape,
+            attention._dispatch_module.generation,
+            attention._env_state["epoch"],
+            (1, 2, 3),
+        ),
+    )
+
+    def make_tensor(dtype, shape=(1, 4, 128, 64)):
+        return SimpleNamespace(
+            shape=shape, dtype=dtype, is_finished=True,
+            _producer_name=lambda: "",
+        )
+
+    def enc_supports(q, k, v, **kw):
+        return q.shape == (1, 4, 128, 64)
+
+    def enc_kernel(*args, **kw):
+        return "encoder"
+
+    def f32_supports(q, k, v, **kw):
+        return q.shape == (1, 4, 64, 64)
+
+    def f32_kernel(*args, **kw):
+        return "f32"
+
+    def gqa_supports(q, k, v, **kw):
+        return k.shape != q.shape
+
+    def gqa_kernel(*args, **kw):
+        return "gqa"
+
+    def make_entry(impl, sup):
+        return SimpleNamespace(
+            implementation=impl, supports=sup, dtypes=None, runtime_modes=None)
+
+    stock_entries = {
+        "nn.fused_attention": (
+            make_entry(enc_kernel, enc_supports),
+            make_entry(f32_kernel, f32_supports),
+        ),
+        "nn.fused_attention_gqa": (
+            make_entry(gqa_kernel, gqa_supports),
+        ),
+    }
+
+    def fake_stock_policy(q_shape, k_shape, v_shape, q_dtype, training, archs, *,
+                          grouped=False):
+        if grouped:
+            pair = (gqa_kernel, gqa_supports)
+            return ("nn.fused_attention_gqa", [(*pair, True)], [pair],
+                    None, None, False, True)
+        pairs = [(enc_kernel, enc_supports), (f32_kernel, f32_supports)]
+        return ("nn.fused_attention", [(*p, True) for p in pairs], pairs,
+                None, None, False, True)
+
+    monkeypatch.setattr(attention, "_stock_fused_policy", fake_stock_policy)
+    monkeypatch.setattr(
+        attention._dispatch_module, "_candidates",
+        lambda op, backend: stock_entries.get(op, ()))
+
+    def invoke(dtype, shape=(1, 4, 128, 64), *, kv_shape=None, enable_gqa=False):
+        q = make_tensor(dtype, shape)
+        kv = make_tensor(dtype, shape if kv_shape is None else kv_shape)
+        return attention._scaled_dot_product_attention_body(
+            q, kv, kv, None, 0.0, False, None, enable_gqa, "top_left", "cuda")
+
+    def key_for(dtype, shape=(1, 4, 128, 64), kv_shape=None):
+        return (
+            dtype, shape, shape if kv_shape is None else kv_shape,
+            attention._dispatch_module.generation,
+            attention._env_state["epoch"],
+            (1, 2, 3),
+        )
+
+    # 1. Cross-thread overlapping FP16 dynamic flash miss + FP32 dtype rejection
+    #    must not cache FP32's "dtype" miss onto the FP16 route key.
+    ready, done = threading.Event(), threading.Event()
+    fp16_flash_calls = [0]
+
+    def fake_flash(q, *args, **kw):
+        if q.dtype == "float32":
+            attention._sdpa_flash_miss("dtype")
+            return None
+        fp16_flash_calls[0] += 1
+        if fp16_flash_calls[0] == 1:
+            attention._sdpa_flash_miss("returned_none")
+            ready.set()
+            assert done.wait(5)
+            return None
+        return "flash_hit"
+
+    monkeypatch.setattr(attention, "_try_flash_scaled_dot_product_attention", fake_flash)
+    monkeypatch.setattr(attention, "_native_scaled_dot_product_attention",
+                        lambda *args, **kw: "native_out")
+
+    with ThreadPoolExecutor(1) as pool:
+        fut = pool.submit(invoke, "float16")
+        assert ready.wait(5)
+        assert invoke("float32") == "native_out"
+        done.set()
+        assert fut.result() == "native_out"
+    assert key_for("float16") not in attention._ROUTES
+    assert invoke("float16") == "flash_hit"
+    assert fp16_flash_calls[0] == 2
+
+    # 2. Same-thread nested cold walk, nested direct cache hit, AND nested
+    #    explicit-policy (`_requested_attention`) walk inside
+    #    `_try_flash_scaled_dot_product_attention` must not overwrite outer miss.
+    attention._ROUTES.clear()
+    fp16_nested_calls = [0]
+    monkeypatch.setattr(attention, "_native_attention_dispatch",
+                        lambda *args, **kw: "explicit_math")
+
+    def fake_flash_nested(q, *args, **kw):
+        if q.dtype == "float32":
+            attention._sdpa_flash_miss("dtype")
+            return None
+        fp16_nested_calls[0] += 1
+        if fp16_nested_calls[0] == 1:
+            attention._sdpa_flash_miss("returned_none")
+            # 2a. Nested default cold walk + warm direct hit
+            assert invoke("float32", (1, 4, 128, 64)) == "native_out"
+            assert invoke("float32", (1, 4, 128, 64)) == "encoder"
+            # 2b. Nested explicit-policy (flash + math only) call
+            policy_flags[:] = [True, False, True, False]
+            try:
+                assert invoke("float32", (1, 4, 64, 64)) == "explicit_math"
+            finally:
+                policy_flags[:] = [True, True, True, True]
+            return None
+        return "flash_hit"
+
+    monkeypatch.setattr(attention, "_try_flash_scaled_dot_product_attention",
+                        fake_flash_nested)
+    assert invoke("float16") == "native_out"
+    assert key_for("float16") not in attention._ROUTES
+    assert attention._ROUTES[key_for("float32")][0] == "dtype"
+    assert attention._ROUTES[key_for("float32")][2] is enc_kernel
+    assert invoke("float16") == "flash_hit"
+    assert fp16_nested_calls[0] == 2
+
+    # 3. Overlapping native selections in BOTH LIFO and FIFO completion orders,
+    #    plus an independent concurrent native writer, must bind every route to
+    #    its own invocation-local kernel rather than shared native slots.
+    def fake_flash_miss(q, *args, **kw):
+        attention._sdpa_flash_miss("dtype")
+        return None
+
+    monkeypatch.setattr(attention, "_try_flash_scaled_dot_product_attention", fake_flash_miss)
+
+    # 3a. LIFO completion order: enc starts, f32 starts and finishes, enc finishes.
+    attention._ROUTES.clear()
+    enc_ready, enc_done = threading.Event(), threading.Event()
+
+    def fake_native_sync(q, k, *args, **kw):
+        if k.shape != q.shape:
+            attention._NATIVE_LAST_GROUPED[0] = gqa_kernel
+            enc_ready.set()
+            assert enc_done.wait(5)
+            return "gqa"
+        if q.shape == (1, 4, 128, 64):
+            attention._NATIVE_LAST_FUSED[0] = enc_kernel
+            enc_ready.set()
+            assert enc_done.wait(5)
+            return "encoder"
+        attention._NATIVE_LAST_FUSED[0] = f32_kernel
+        return "f32"
+
+    monkeypatch.setattr(attention, "_native_scaled_dot_product_attention", fake_native_sync)
+
+    with ThreadPoolExecutor(1) as pool:
+        fut = pool.submit(invoke, "float32", (1, 4, 128, 64))
+        assert enc_ready.wait(5)
+        assert invoke("float32", (1, 4, 64, 64)) == "f32"
+        enc_done.set()
+        assert fut.result() == "encoder"
+    assert attention._ROUTES[key_for("float32", (1, 4, 128, 64))][2] is enc_kernel
+    assert attention._ROUTES[key_for("float32", (1, 4, 64, 64))][2] is f32_kernel
+    assert invoke("float32", (1, 4, 128, 64)) == "encoder"
+    assert invoke("float32", (1, 4, 64, 64)) == "f32"
+
+    # 3b. FIFO (reverse) completion order: f32 starts first & pauses, enc starts
+    #     & pauses, f32 overwrites shared slot & exits, enc resumes & commits.
+    attention._ROUTES.clear()
+    f32_started = threading.Event()
+    enc_ready.clear()
+    enc_done.clear()
+
+    def flash_fifo(q, *args, **kw):
+        attention._sdpa_flash_miss("dtype")
+        if q.shape == (1, 4, 64, 64):
+            f32_started.set()
+            assert enc_ready.wait(5)
+        return None
+
+    def earlier_f32():
+        try:
+            return invoke("float32", (1, 4, 64, 64))
+        finally:
+            enc_done.set()
+
+    monkeypatch.setattr(attention, "_try_flash_scaled_dot_product_attention", flash_fifo)
+    with ThreadPoolExecutor(1) as pool:
+        fut = pool.submit(earlier_f32)
+        assert f32_started.wait(5)
+        assert invoke("float32", (1, 4, 128, 64)) == "encoder"
+        assert fut.result() == "f32"
+    assert attention._ROUTES[key_for("float32", (1, 4, 128, 64))][2] is enc_kernel
+    assert attention._ROUTES[key_for("float32", (1, 4, 64, 64))][2] is f32_kernel
+    assert invoke("float32", (1, 4, 128, 64)) == "encoder"
+    assert invoke("float32", (1, 4, 64, 64)) == "f32"
+
+    # 3c. Independent concurrent native writer clobbering shared slots (both
+    #     non-grouped and grouped) must never poison Torch route admission.
+    monkeypatch.setattr(attention, "_try_flash_scaled_dot_product_attention", fake_flash_miss)
+    attention._ROUTES.clear()
+    enc_ready.clear()
+    enc_done.clear()
+    with ThreadPoolExecutor(1) as pool:
+        fut = pool.submit(invoke, "float32", (1, 4, 128, 64))
+        assert enc_ready.wait(5)
+        attention._NATIVE_LAST_FUSED[0] = f32_kernel
+        enc_done.set()
+        assert fut.result() == "encoder"
+    assert attention._ROUTES[key_for("float32", (1, 4, 128, 64))][2] is enc_kernel
+    assert invoke("float32", (1, 4, 128, 64)) == "encoder"
+
+    attention._ROUTES.clear()
+    enc_ready.clear()
+    enc_done.clear()
+    with ThreadPoolExecutor(1) as pool:
+        fut = pool.submit(invoke, "float32", (1, 4, 128, 64),
+                          kv_shape=(1, 2, 128, 64), enable_gqa=True)
+        assert enc_ready.wait(5)
+        attention._NATIVE_LAST_GROUPED[0] = f32_kernel
+        enc_done.set()
+        assert fut.result() == "gqa"
+    gqa_key = key_for("float32", (1, 4, 128, 64), (1, 2, 128, 64))
+    assert attention._ROUTES[gqa_key][2] is gqa_kernel
+    assert invoke("float32", (1, 4, 128, 64),
+                  kv_shape=(1, 2, 128, 64), enable_gqa=True) == "gqa"
+
+    # 4. Custom higher-priority predicates on both nn.fused_attention and
+    #    nn.fused_attention_gqa must NEVER be invoked a second time by route
+    #    classification on cold calls (even on finished tensors).
+    for op, shape, kv_shape, gqa in (
+        ("nn.fused_attention", (1, 4, 128, 64), (1, 4, 128, 64), False),
+        ("nn.fused_attention_gqa", (1, 4, 128, 64), (1, 2, 128, 64), True),
+    ):
+        attention._ROUTES.clear()
+        seen = []
+
+        def custom_supports(*args, **kw):
+            accepted = len(seen) >= 1
+            seen.append(accepted)
+            return accepted
+
+        def custom_kernel(*args, **kw):
+            return "custom"
+
+        custom_entries = {
+            **stock_entries,
+            op: (make_entry(custom_kernel, custom_supports),) + stock_entries[op],
+        }
+        monkeypatch.setattr(
+            attention._dispatch_module, "_candidates",
+            lambda name, backend, ce=custom_entries: ce.get(name, ()))
+
+        def native_with_custom(q, k, v, **kw):
+            for e in custom_entries[op]:
+                if e.supports(q, k, v, **kw):
+                    return e.implementation(q, k, v, **kw)
+            return "math"
+
+        monkeypatch.setattr(attention, "_native_scaled_dot_product_attention",
+                            native_with_custom)
+        assert invoke("float32", shape, kv_shape=kv_shape, enable_gqa=gqa) in ("encoder", "gqa")
+        assert seen == [False]
+        assert attention._ROUTES[key_for("float32", shape, kv_shape)][2] is None
+        assert invoke("float32", shape, kv_shape=kv_shape, enable_gqa=gqa) == "custom"
+        assert seen == [False, True]
+
+    # Restore stock entries for remaining checks.
+    monkeypatch.setattr(
+        attention._dispatch_module, "_candidates",
+        lambda op, backend: stock_entries.get(op, ()))
+
+    # 5. Mid-walk dispatch generation bump (e.g. concurrent override_kernel)
+    #    refuses to commit a stale-generation route entry.
+    attention._ROUTES.clear()
+    orig_gen = attention._dispatch_module.generation
+    try:
+        stale_key = key_for("float32", (1, 4, 128, 64))
+
+        def bumping_native(q, *args, **kw):
+            attention._dispatch_module.generation += 1
+            return "native_bumped"
+
+        monkeypatch.setattr(attention, "_native_scaled_dot_product_attention",
+                            bumping_native)
+        assert invoke("float32", (1, 4, 128, 64)) == "native_bumped"
+        assert stale_key not in attention._ROUTES
+    finally:
+        attention._dispatch_module.generation = orig_gen
+
+    # 6. Runtime decline on replay demotes the cached direct kernel to None and
+    #    falls back cleanly without resurrecting cleared entries.
+    attention._ROUTES.clear()
+    declining_calls = [0]
+
+    def declining_kernel(*args, **kw):
+        declining_calls[0] += 1
+        return None
+
+    dec_entry = make_entry(declining_kernel, enc_supports)
+    monkeypatch.setattr(
+        attention, "_stock_fused_policy",
+        lambda *args, **kw: (
+            "nn.fused_attention",
+            [(declining_kernel, enc_supports, True)],
+            [(declining_kernel, enc_supports)],
+            None, None, False, True,
+        ))
+    monkeypatch.setattr(
+        attention._dispatch_module, "_candidates",
+        lambda op, backend: (dec_entry,) if op == "nn.fused_attention" else ())
+    monkeypatch.setattr(attention, "_native_scaled_dot_product_attention",
+                        lambda *args, **kw: "fallback_math")
+    assert invoke("float32", (1, 4, 128, 64)) == "fallback_math"
+    k_dec = key_for("float32", (1, 4, 128, 64))
+    assert attention._ROUTES[k_dec][2] is declining_kernel
+    assert invoke("float32", (1, 4, 128, 64)) == "fallback_math"
+    assert declining_calls[0] == 1
+    assert attention._ROUTES[k_dec][2] is None
+    assert invoke("float32", (1, 4, 128, 64)) == "fallback_math"
+    assert declining_calls[0] == 1
+
+    # 7. Unsynced cold inputs with a `_POSSIBLE_REPEAT` producer (e.g. `clone`
+    #    from `torch.tensor(...).to(dtype)`) must still admit `direct` so
+    #    finished warm replays bypass native dispatch, while pending
+    #    `_POSSIBLE_REPEAT` replays still fall back to native dispatch.
+    attention._ROUTES.clear()
+    monkeypatch.setattr(attention, "_stock_fused_policy", fake_stock_policy)
+    monkeypatch.setattr(
+        attention._dispatch_module, "_candidates",
+        lambda op, backend: stock_entries.get(op, ()))
+    native_calls = [0]
+
+    def counting_native(*args, **kw):
+        native_calls[0] += 1
+        return "native_pending"
+
+    monkeypatch.setattr(attention, "_peel_attention_qkv_views", lambda q, k, v, s: (q, k, v, s))
+    monkeypatch.setattr(attention, "_native_scaled_dot_product_attention", counting_native)
+    pending_q = SimpleNamespace(
+        shape=(1, 4, 128, 64), dtype="float32", is_finished=False,
+        _producer_name=lambda: "clone",
+    )
+    assert attention._scaled_dot_product_attention_body(
+        pending_q, pending_q, pending_q, None, 0.0, False, None, False,
+        "top_left", "cuda") == "native_pending"
+    assert native_calls[0] == 1
+    assert attention._ROUTES[key_for("float32", (1, 4, 128, 64))][2] is enc_kernel
+    # Pending `_POSSIBLE_REPEAT` replay still falls back to native SDPA.
+    assert attention._scaled_dot_product_attention_body(
+        pending_q, pending_q, pending_q, None, 0.0, False, None, False,
+        "top_left", "cuda") == "native_pending"
+    assert native_calls[0] == 2
+    # Finished replay takes the cached direct kernel directly.
+    assert invoke("float32", (1, 4, 128, 64)) == "encoder"
+    assert native_calls[0] == 2

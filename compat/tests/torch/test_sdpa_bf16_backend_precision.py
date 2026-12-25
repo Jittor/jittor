@@ -146,8 +146,8 @@ class TestBFloat16BackendPrecision(unittest.TestCase):
         hopper = frontend._architecture(tuple(getattr(jt.flags, "cuda_archs", None) or ()))[0]
         frontend._ROUTES.clear()
         with torch.no_grad(), mock.patch.object(
-                frontend, "_try_flash_scaled_dot_product_attention",
-                wraps=frontend._try_flash_scaled_dot_product_attention) as walk, mock.patch.object(
+                frontend, "_native_scaled_dot_product_attention",
+                wraps=frontend._native_scaled_dot_product_attention) as walk, mock.patch.object(
                     provider, "_forward", wraps=provider._forward) as execute:
             first = torch.nn.functional.scaled_dot_product_attention(*tensors)
             first.sync()
