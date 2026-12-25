@@ -963,10 +963,15 @@ void Executor::run_sync(vector<Var*> vars, bool device_sync, bool weak_sync,
     // on this thread and pass straight through; constructors never submit.
     ExecutorEntryScope entry;
     // Automatic flush selected pending roots while the preceding batch was
-    // in flight. Some of them may have finished while we waited for it.
-    if (may_defer) {
+    // in flight. Some of them may have finished while we waited for it; drop
+    // already-materialized healthy roots so the deferred batch neither pins
+    // their memory nor plans an empty run, while preserving exceptional roots
+    // (kept, failed, unbacked, unresolved shape) for ordinary handling.
+    if (may_defer && !device_sync) {
         vars.erase(std::remove_if(vars.begin(), vars.end(), [](Var* root) {
-            return root->is_finished();
+            return root->is_finished() && !root->flag(VarFlags::_kept)
+                && !root->flag(VarFlags::_execution_failed) && root->num >= 0
+                && (root->mem_ptr || !root->size);
         }), vars.end());
         if (vars.empty())
             return;
@@ -1004,8 +1009,13 @@ void Executor::run_sync(vector<Var*> vars, bool device_sync, bool weak_sync,
     auto& pipeline = runtime_submission_pipeline();
     const int64 prev_last_run_ops = pipeline.last_run_ops;
     pipeline.last_run_ops = Op::number_of_created_ops;
+    const size_t roots_before_weak_sync = vars.size();
     if (weak_sync && !use_threading)
         top_weak_sync(vars);
+    if (vars.size() > roots_before_weak_sync) {
+        vector<Var*> added_roots(vars.begin() + roots_before_weak_sync, vars.end());
+        root_hold.own_all(added_roots);
+    }
     int entry_device = -1;
     #ifdef HAS_ACCELERATOR
     entry_device = current_device();
@@ -1082,34 +1092,31 @@ void Executor::run_sync(vector<Var*> vars, bool device_sync, bool weak_sync,
         if (!plan.epoch->marked(o))
             extra_vars.push_back(o);
     }
+    if (vars.size() != static_cast<size_t>(plan.start_var_num)) {
+        // Dynamic-input resolution (or non-deferred calls / exceptional roots)
+        // can leave some requested roots unmarked by the planner. The runner
+        // still checks every entry of `vars` at the end, after the caller has
+        // resumed and can rebind their holders, so retain them on both paths.
+        for (Var* v : vars)
+            if (!plan.epoch->marked(v)) extra_vars.push_back(v);
+    }
+    if (extra_vars.size() > 1) {
+        std::sort(extra_vars.begin(), extra_vars.end(), std::less<Var*>{});
+        extra_vars.erase(std::unique(extra_vars.begin(), extra_vars.end()), extra_vars.end());
+    }
     if (planning_hold.size() == plan.all_vars.size()
             && std::equal(plan.all_vars.begin(), plan.all_vars.end(), planning_hold.vars.begin())) {
         // The traversal can own exactly the runner's Vars in release-slot
         // order. Transfer those claims without a second liveness pass.
         batch_hold = std::move(planning_hold);
         if (!extra_vars.empty()) {
-            if (extra_vars.size() > 1) {
-                std::sort(extra_vars.begin(), extra_vars.end(), std::less<Var*>{});
-                extra_vars.erase(std::unique(extra_vars.begin(), extra_vars.end()), extra_vars.end());
-            }
             batch_hold.own_all(extra_vars);
             extra_vars.clear();
         }
     } else {
         std::lock_guard<GraphMutationMutex> guard(graph_mutation_mutex());
         batch_hold.own_all_locked(plan.all_vars);
-        if (vars.size() != static_cast<size_t>(plan.start_var_num)) {
-            // Waiting for the previous batch can finish some requested roots
-            // before planning starts. The runner still checks them at the
-            // end, after the caller has resumed and can rebind their holders.
-            for (Var* v : vars)
-                if (!plan.epoch->marked(v)) extra_vars.push_back(v);
-        }
         if (!extra_vars.empty()) {
-            if (extra_vars.size() > 1) {
-                std::sort(extra_vars.begin(), extra_vars.end(), std::less<Var*>{});
-                extra_vars.erase(std::unique(extra_vars.begin(), extra_vars.end()), extra_vars.end());
-            }
             batch_hold.own_all_locked(extra_vars);
             extra_vars.clear();
         }
