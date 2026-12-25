@@ -312,6 +312,7 @@ struct FastOpsScratch {
     uint64_t last_stream_tag = 0;
     bool has_pending = false;
     bool needs_device_sync = false;
+    bool current_borrow_capturing = false;
 
     void* ensure_buf(size_t bytes);
     bool ensure_counts();
@@ -319,12 +320,17 @@ struct FastOpsScratch {
     void record_done(int dev_id, cudaStream_t cur_stream);
 };
 
-std::mutex& scratch_mutex();
+enum class CallerDeviceQuery { Bound, Unbound, Unknown };
+void ensure_cuda_driver_api_loaded() noexcept;
+CallerDeviceQuery query_bound_cuda_device_no_bind(int& out_dev) noexcept;
+bool is_primary_ctx_confirmed_inactive_or_terminal(int dev) noexcept;
+
+std::mutex& scratch_mutex(int dev_id);
 FastOpsScratch& device_scratch(int dev_id);
 
 // Orders shared per-device scratch across independent CUDA streams (including
 // PTDS <-> user streams) using a lightweight non-blocking event handoff.
-// Must be constructed AFTER acquiring `scratch_mutex()` so `record_done()`
+// Must be constructed AFTER acquiring `scratch_mutex(dev_id)` so `record_done()`
 // executes before the mutex unlocks.
 struct ScratchStreamGuard {
     int dev_id;

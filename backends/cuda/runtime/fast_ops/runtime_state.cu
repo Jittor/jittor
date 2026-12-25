@@ -6,14 +6,143 @@
 #include <atomic>
 #include <dlfcn.h>
 #include "common.cuh"
+#include "mem/allocator.h"
 #include "runtime/backend_streams.h"
 
 namespace jittor {
 namespace fast_ops_detail {
 
 namespace {
-std::mutex g_scratch_mu;
-FastOpsScratch g_scratch[16];
+constexpr int kMaxFastOpsDevices = 16;
+std::mutex g_scratch_mu[kMaxFastOpsDevices];
+FastOpsScratch g_scratch[kMaxFastOpsDevices];
+std::once_flag g_scratch_gc_hook_once;
+
+struct FastOpsCudaDriverApi {
+    int (*ctx_get_current)(void**) = nullptr;
+    int (*ctx_get_device)(int*) = nullptr;
+    int (*primary_ctx_get_state)(int, unsigned int*, int*) = nullptr;
+
+    FastOpsCudaDriverApi() {
+        // Resolve driver symbols from an explicit libcuda handle: Jittor loads
+        // libcuda.so.1 with RTLD_LOCAL, so RTLD_DEFAULT misses these symbols.
+        void* lib = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_NOLOAD);
+        if (!lib) lib = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
+        if (!lib) lib = dlopen("libcuda.so", RTLD_LAZY | RTLD_LOCAL);
+        if (!lib) lib = RTLD_DEFAULT;
+        ctx_get_current = reinterpret_cast<int (*)(void**)>(dlsym(lib, "cuCtxGetCurrent"));
+        ctx_get_device = reinterpret_cast<int (*)(int*)>(dlsym(lib, "cuCtxGetDevice"));
+        primary_ctx_get_state = reinterpret_cast<int (*)(int, unsigned int*, int*)>(
+            dlsym(lib, "cuDevicePrimaryCtxGetState"));
+    }
+
+    static const FastOpsCudaDriverApi& instance() {
+        static const FastOpsCudaDriverApi api;
+        return api;
+    }
+};
+
+void gc_release_fast_ops_scratch() {
+    if (capture_hold_active.load(std::memory_order_acquire))
+        return;
+    int caller_dev = -1;
+    const CallerDeviceQuery dev_query = query_bound_cuda_device_no_bind(caller_dev);
+    const auto allow_blocking_sync = [&](int dev) noexcept {
+        if (dev_query == CallerDeviceQuery::Bound) return dev == caller_dev;
+        if (dev_query == CallerDeviceQuery::Unbound) return true;
+        return false; // Unknown driver state: conservative, never block.
+    };
+    for (int dev = 0; dev < kMaxFastOpsDevices; ++dev) {
+        std::unique_lock<std::mutex> lk(g_scratch_mu[dev], std::try_to_lock);
+        if (!lk.owns_lock()) continue;
+        if (capture_hold_active.load(std::memory_order_acquire))
+            return;
+        auto& sc = g_scratch[dev];
+        if (!sc.buf || sc.current_borrow_capturing) continue;
+        PrimaryCtxCleanupScope ctx_scope(dev);
+        if (!ctx_scope.active) continue;
+        // Query PTDS directly without calling fast_ops_stream(dev), avoiding any
+        // indirect read of non-atomic graph capture state.
+        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(cudaStreamPerThread, &cap_status) != cudaSuccess
+                || cap_status != cudaStreamCaptureStatusNone) {
+            cudaGetLastError();
+            continue;
+        }
+        if (capture_hold_active.load(std::memory_order_acquire))
+            return;
+        if (sc.needs_device_sync) {
+            if (!allow_blocking_sync(dev)) continue;
+            if (cudaDeviceSynchronize() != cudaSuccess) {
+                cudaGetLastError();
+                continue;
+            }
+            sc.needs_device_sync = false;
+            sc.has_pending = false;
+            sc.last_stream_tag = 0;
+        } else if (sc.has_pending) {
+            cudaError_t err = cudaSuccess;
+            if (sc.done_event) {
+                err = cudaEventQuery(sc.done_event);
+                if (err == cudaErrorNotReady) {
+                    // Only block on the active device's pending scratch event
+                    // (or when the caller has no bound CUDA context).
+                    if (!allow_blocking_sync(dev)) continue;
+                    err = cudaEventSynchronize(sc.done_event);
+                }
+            } else {
+                if (!allow_blocking_sync(dev)) continue;
+                if (capture_hold_active.load(std::memory_order_acquire))
+                    return;
+                err = cudaDeviceSynchronize();
+            }
+            if (err != cudaSuccess) {
+                cudaGetLastError();
+                if (err == cudaErrorCudartUnloading) {
+                    sc.buf = nullptr;
+                    sc.cap = 0;
+                    sc.has_pending = false;
+                    sc.last_stream_tag = 0;
+                    continue;
+                }
+                if (!allow_blocking_sync(dev)) {
+                    sc.needs_device_sync = true;
+                    continue;
+                }
+                if (capture_hold_active.load(std::memory_order_acquire))
+                    return;
+                err = cudaDeviceSynchronize();
+                if (err != cudaSuccess) {
+                    cudaGetLastError();
+                    sc.needs_device_sync = true;
+                    continue;
+                }
+            }
+            sc.has_pending = false;
+            sc.last_stream_tag = 0;
+        }
+        if (capture_hold_active.load(std::memory_order_acquire))
+            return;
+        cudaError_t free_err = cudaFree(sc.buf);
+        if (free_err != cudaSuccess) {
+            cudaGetLastError();
+            if (free_err == cudaErrorCudartUnloading) {
+                sc.buf = nullptr;
+                sc.cap = 0;
+            }
+            continue;
+        }
+        sc.buf = nullptr;
+        sc.cap = 0;
+    }
+}
+
+void ensure_fast_ops_scratch_gc_hook() {
+    std::call_once(g_scratch_gc_hook_once, []() {
+        (void)FastOpsCudaDriverApi::instance();
+        register_pinned_gc_hook(&gc_release_fast_ops_scratch);
+    });
+}
 
 std::mutex g_lib_path_mu;
 std::string g_lib_paths[3]; // 0=cublas, 1=cudnn, 2=cusolver
@@ -24,6 +153,11 @@ constexpr uint64_t kScratchStreamMulti = ~uint64_t(0);
 } // namespace
 
 void* FastOpsScratch::ensure_buf(size_t bytes) {
+    // Never hand out shared mutable scratch during CUDA graph capture: captured
+    // graphs would bake in a raw pointer that can neither be safely reclaimed
+    // nor fenced against concurrent eager callers on replay.
+    if (current_borrow_capturing) return nullptr;
+    ensure_fast_ops_scratch_gc_hook();
     if (bytes == 0) bytes = 256;
     if (bytes > cap) {
         if (buf) {
@@ -42,6 +176,13 @@ void* FastOpsScratch::ensure_buf(size_t bytes) {
                     : cudaDeviceSynchronize();
                 if (err != cudaSuccess) {
                     cudaGetLastError();
+                    if (err == cudaErrorCudartUnloading) {
+                        buf = nullptr;
+                        cap = 0;
+                        has_pending = false;
+                        last_stream_tag = 0;
+                        return nullptr;
+                    }
                     err = cudaDeviceSynchronize();
                     if (err != cudaSuccess) {
                         cudaGetLastError();
@@ -52,12 +193,26 @@ void* FastOpsScratch::ensure_buf(size_t bytes) {
                 has_pending = false;
                 last_stream_tag = 0;
             }
-            cudaFree(buf);
+            cudaError_t free_err = cudaFree(buf);
+            if (free_err != cudaSuccess) {
+                cudaGetLastError();
+                if (free_err == cudaErrorCudartUnloading) {
+                    buf = nullptr;
+                    cap = 0;
+                }
+                // Preserve ownership of `buf` on unexpected operational free
+                // failure rather than dropping and leaking it.
+                return nullptr;
+            }
         }
         buf = nullptr;
         cap = 0;
         size_t alloc_sz = std::max<size_t>(bytes, 64 * 1024);
-        if (cudaMalloc(&buf, alloc_sz) != cudaSuccess) return nullptr;
+        if (cudaMalloc(&buf, alloc_sz) != cudaSuccess) {
+            cudaGetLastError();
+            buf = nullptr;
+            return nullptr;
+        }
         cap = alloc_sz;
     }
     return buf;
@@ -68,9 +223,14 @@ void FastOpsScratch::wait_for_previous(int dev_id, cudaStream_t cur_stream) {
     // Fail closed if stream capture status query itself fails.
     checkCudaErrors(cudaStreamIsCapturing(cur_stream, &status));
     const bool is_capturing = (status != cudaStreamCaptureStatusNone);
+    if (is_capturing) {
+        // Reject capturing borrows cleanly via ensure_buf/ensure_counts without
+        // throwing here (so ScratchStreamGuard's destructor always resets state).
+        current_borrow_capturing = true;
+        return;
+    }
+    current_borrow_capturing = false;
     if (needs_device_sync) {
-        CHECK(!is_capturing)
-            << "Cannot reuse unsynchronized shared CUDA scratch during CUDA graph capture";
         checkCudaErrors(cudaDeviceSynchronize());
         needs_device_sync = false;
         has_pending = false;
@@ -78,13 +238,13 @@ void FastOpsScratch::wait_for_previous(int dev_id, cudaStream_t cur_stream) {
     }
     // Pre-create `done_event` before launching scratch work so `record_done`
     // avoids late event allocation failures whenever possible.
-    if (!done_event && !is_capturing) {
+    if (!done_event) {
         if (cudaEventCreateWithFlags(&done_event, cudaEventDisableTiming) != cudaSuccess) {
             cudaGetLastError();
             done_event = nullptr;
         }
     }
-    if (!has_pending || is_capturing) return;
+    if (!has_pending) return;
     // Compare globally unique monotonic stream tokens: per-thread PTDS tags
     // distinguish host threads, owned-stream tags (`gen << 1`) distinguish
     // lifetimes across recycled pointers, and non-owning external streams
@@ -103,6 +263,7 @@ void FastOpsScratch::wait_for_previous(int dev_id, cudaStream_t cur_stream) {
 }
 
 void FastOpsScratch::record_done(int dev_id, cudaStream_t cur_stream) {
+    current_borrow_capturing = false;
     cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
     const cudaError_t cap_err = cudaStreamIsCapturing(cur_stream, &status);
     if (cap_err == cudaSuccess && status != cudaStreamCaptureStatusNone) {
@@ -141,23 +302,90 @@ void FastOpsScratch::record_done(int dev_id, cudaStream_t cur_stream) {
 }
 
 bool FastOpsScratch::ensure_counts() {
+    if (current_borrow_capturing) return false;
     if (!d_count) {
-        if (cudaMalloc(&d_count, sizeof(int)) != cudaSuccess) return false;
+        if (cudaMalloc(&d_count, sizeof(int)) != cudaSuccess) {
+            cudaGetLastError();
+            d_count = nullptr;
+            return false;
+        }
     }
     if (!h_count) {
-        if (cudaHostAlloc(&h_count, sizeof(int), cudaHostAllocDefault) != cudaSuccess) return false;
+        if (cudaHostAlloc(&h_count, sizeof(int), cudaHostAllocDefault) != cudaSuccess) {
+            cudaGetLastError();
+            h_count = nullptr;
+            return false;
+        }
     }
     if (!d_range) {
-        if (cudaMalloc(&d_range, 2 * sizeof(unsigned long long)) != cudaSuccess) return false;
+        if (cudaMalloc(&d_range, 2 * sizeof(unsigned long long)) != cudaSuccess) {
+            cudaGetLastError();
+            d_range = nullptr;
+            return false;
+        }
     }
     if (!h_range) {
-        if (cudaHostAlloc(&h_range, 2 * sizeof(unsigned long long), cudaHostAllocDefault) != cudaSuccess) return false;
+        if (cudaHostAlloc(&h_range, 2 * sizeof(unsigned long long), cudaHostAllocDefault) != cudaSuccess) {
+            cudaGetLastError();
+            h_range = nullptr;
+            return false;
+        }
     }
     return true;
 }
 
-std::mutex& scratch_mutex() { return g_scratch_mu; }
-FastOpsScratch& device_scratch(int dev_id) { return g_scratch[dev_id]; }
+void ensure_cuda_driver_api_loaded() noexcept {
+    (void)FastOpsCudaDriverApi::instance();
+}
+
+CallerDeviceQuery query_bound_cuda_device_no_bind(int& out_dev) noexcept {
+    out_dev = -1;
+    const auto& api = FastOpsCudaDriverApi::instance();
+    if (!api.ctx_get_current || !api.ctx_get_device)
+        return CallerDeviceQuery::Unknown;
+    void* cur = nullptr;
+    const int cur_rc = api.ctx_get_current(&cur);
+    constexpr int kCudaSuccess = 0;
+    constexpr int kCudaErrorNotInitialized = 3;
+    constexpr int kCudaErrorDeinitialized = 4;
+    if (cur_rc == kCudaErrorNotInitialized || cur_rc == kCudaErrorDeinitialized)
+        return CallerDeviceQuery::Unbound;
+    if (cur_rc != kCudaSuccess)
+        return CallerDeviceQuery::Unknown;
+    if (!cur)
+        return CallerDeviceQuery::Unbound;
+    int dev = -1;
+    if (api.ctx_get_device(&dev) != kCudaSuccess || dev < 0)
+        return CallerDeviceQuery::Unknown;
+    out_dev = dev;
+    return CallerDeviceQuery::Bound;
+}
+
+bool is_primary_ctx_confirmed_inactive_or_terminal(int dev) noexcept {
+    if (dev < 0) return true;
+    const auto& api = FastOpsCudaDriverApi::instance();
+    if (!api.primary_ctx_get_state) return false;
+    unsigned int flags = 0;
+    int active = 0;
+    const int rc = api.primary_ctx_get_state(dev, &flags, &active);
+    constexpr int kCudaSuccess = 0;
+    constexpr int kCudaErrorNotInitialized = 3;
+    constexpr int kCudaErrorDeinitialized = 4;
+    if (rc == kCudaErrorNotInitialized || rc == kCudaErrorDeinitialized)
+        return true;
+    return rc == kCudaSuccess && active == 0;
+}
+
+std::mutex& scratch_mutex(int dev_id) {
+    CHECK(dev_id >= 0 && dev_id < kMaxFastOpsDevices)
+        << "Invalid CUDA device id for fast_ops scratch: " << dev_id;
+    return g_scratch_mu[dev_id];
+}
+FastOpsScratch& device_scratch(int dev_id) {
+    CHECK(dev_id >= 0 && dev_id < kMaxFastOpsDevices)
+        << "Invalid CUDA device id for fast_ops scratch: " << dev_id;
+    return g_scratch[dev_id];
+}
 
 std::mutex& lib_path_mutex() { return g_lib_path_mu; }
 const std::string& registered_lib_path(int kind) {
