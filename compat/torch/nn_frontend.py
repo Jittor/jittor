@@ -12,6 +12,29 @@ from .parameter_containers import make_parameter_containers
 from .nn_adoption import adopt_owned_children
 
 
+def _lstm_execute(self, input, hx=None):
+    # Torch accepts both [h, c] and (h, c). Native recurrence uses a tuple
+    # to distinguish the two states from a single tensor with a layer axis.
+    if isinstance(hx, list):
+        hx = tuple(hx)
+    return self._torch_native_layer.execute(self, input, hx)
+
+
+def _recurrent_all_weights(module):
+    """Resolve live parameters in Torch layer, direction and gate-group order."""
+    names = ["weight_ih", "weight_hh"]
+    if module.bias:
+        names.extend(("bias_ih", "bias_hh"))
+    if module.proj_size:
+        names.append("weight_hr")
+    directions = ("", "_reverse") if module.bidirectional else ("",)
+    return [
+        [getattr(module, f"{name}_l{layer}{direction}") for name in names]
+        for layer in range(module.num_layers)
+        for direction in directions
+    ]
+
+
 def module_setattr(module, name, value):
     owner = type(module)._nn_frontend_owner
     attributes = vars(module)
@@ -475,6 +498,11 @@ class NNFrontendOwner:
                 and isinstance(getattr(self.backend.nn, "InstanceNorm", None), type)
                 and issubclass(native, self.backend.nn.InstanceNorm)):
             namespace["execute"] = _instance_norm_execute
+        recurrent = getattr(self.backend.nn, "RNNBase", None)
+        if isinstance(recurrent, type) and issubclass(native, recurrent):
+            namespace["all_weights"] = property(_recurrent_all_weights)
+        if native is getattr(self.backend.nn, "LSTM", None):
+            namespace["execute"] = _lstm_execute
         if native is getattr(self.backend.nn, "MultiheadAttention", None):
             namespace["_reset_parameters"] = _reset_multihead_parameters
         # `super(nn.Linear, self).__init__()` must reach `nn.Module.__init__`,
