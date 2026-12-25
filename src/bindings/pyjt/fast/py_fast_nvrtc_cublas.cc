@@ -66,8 +66,13 @@ void run_cat_pair(Var* const* inputs, Var* out, const NativeCudaCode& kernel) {
 }
 
 void run_eager_binary(Var* const* inputs, Var* out, const NativeCudaCode& kernel) {
-    cuda_fast_binary_f32(static_cast<FastBinaryOp>(kernel.first), inputs[0]->ptr<float>(),
-        inputs[1]->ptr<float>(), out->ptr<float>(), out->num);
+    if (out->dtype() == ns_float32) {
+        cuda_fast_binary_f32(static_cast<FastBinaryOp>(kernel.first), inputs[0]->ptr<float>(),
+            inputs[1]->ptr<float>(), out->ptr<float>(), out->num);
+    } else {
+        cuda_fast_binary_16f(static_cast<FastBinaryOp>(kernel.first), inputs[0]->mem_ptr,
+            inputs[1]->mem_ptr, out->mem_ptr, out->num, out->dtype() == ns_bfloat16 ? 1 : 0);
+    }
 }
 
 void run_eager_gelu(Var* const* inputs, Var* out, const NativeCudaCode& kernel) {

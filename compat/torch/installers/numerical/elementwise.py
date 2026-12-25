@@ -68,6 +68,13 @@ def pow(input, exponent):
 
 def sqrt(input, *, out=None):
     """Elementwise square root with Torch integer promotion and ``out=`` support."""
+    if out is None:
+        if not _CE_PROBED:
+            _probe_cuda_eager()
+        if _CE_UNARY is not None:
+            res = _CE_UNARY(input, 6)
+            if res is not None:
+                return res
     from . import jt
     from jittor._core.dtypes import dtype_name
     from ...context import get_install_context
@@ -224,6 +231,13 @@ def logit(input, eps=None, *, out=None):
 
 def reciprocal(input, *, out=None):
     """Compute the elementwise multiplicative reciprocal."""
+    if out is None:
+        if not _CE_PROBED:
+            _probe_cuda_eager()
+        if _CE_UNARY is not None:
+            res = _CE_UNARY(input, 8)
+            if res is not None:
+                return res
     from . import jt
     from jittor._core.dtypes import dtype_name
     from jittor._runtime.dispatch import backend_op, try_dispatch
@@ -254,6 +268,12 @@ def remainder(input, other):
     the functional form raised AttributeError -- PEFT's CPT prompt encoder
     calls it while building its prompt mask.
     """
+    if not _CE_PROBED:
+        _probe_cuda_eager()
+    if _CE_BINARY is not None:
+        res = _CE_BINARY(input, other, 12)
+        if res is not None:
+            return res
     return input % other
 
 
@@ -305,6 +325,13 @@ def log_softmax(input, dim=None, dtype=None, **kwargs):
 
 def relu(input, **kwargs):
     """Compute elementwise rectified linear activation."""
+    if not kwargs:
+        if not _CE_PROBED:
+            _probe_cuda_eager()
+        if _CE_UNARY is not None:
+            res = _CE_UNARY(input, 16)
+            if res is not None:
+                return res
     from . import (
         jt,
     )
@@ -681,6 +708,12 @@ def diff(x, n=1, dim=-1, prepend=None, append=None):
 
 def square(x):
     """Return the elementwise square of a tensor."""
+    if not _CE_PROBED:
+        _probe_cuda_eager()
+    if _CE_UNARY is not None:
+        res = _CE_UNARY(x, 51)
+        if res is not None:
+            return res
     from jittor._runtime.dispatch import backend_op
     res = backend_op("unary_ext")(x, 51, 0.0, 0.0, 0)
     if res is not None:
@@ -721,6 +754,13 @@ def div(input, other, *, rounding_mode=None, out=None):
 
     An optional ``out`` receives the result after rounding and is returned.
     """
+    if out is None and (rounding_mode is None or rounding_mode == "floor"):
+        if not _CE_PROBED:
+            _probe_cuda_eager()
+        if _CE_BINARY is not None:
+            res = _CE_BINARY(input, other, 5 if rounding_mode is None else 10)
+            if res is not None:
+                return res
     result = _div_result(input, other, rounding_mode)
     if out is not None:
         from ..core import _write_tensor_out
@@ -927,6 +967,13 @@ def _tensor_div(self, other, *, rounding_mode=None):
 
 def round(input, *, decimals=0, out=None):
     """``torch.round`` supporting ``decimals`` and ``out=`` on CPU and CUDA."""
+    if out is None and decimals == 0:
+        if not _CE_PROBED:
+            _probe_cuda_eager()
+        if _CE_UNARY is not None:
+            res = _CE_UNARY(input, 20)
+            if res is not None:
+                return res
     from . import jt
     from jittor._core.dtypes import dtype_name
 

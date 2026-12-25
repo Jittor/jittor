@@ -940,14 +940,16 @@ PyObject* eager_binary_method(PyObject* self, PyObject* other) {
 #if defined(IS_CUDA) && !defined(IS_COREX)
                     const bool same_or_scalar1 = (a->shape == b->shape)
                         || (a->num == 1 && b->num == 1);
-                    if (dtype == ns_float32 && a->num > 0 && same_or_scalar1
+                    if ((dtype == ns_float32 || dtype == ns_float16 || dtype == ns_bfloat16)
+                            && a->num > 0 && a->num <= kMaxEagerElementwiseNumel && same_or_scalar1
                             && runtime_flag_cuda_kernel_math() == "strict") {
                         const auto eager_op = Code < B_SUB ? FastBinaryOp::Add
                             : Code < B_MUL ? FastBinaryOp::Sub : FastBinaryOp::Mul;
                         const NanoVector& out_shape = (a->shape.size() >= b->shape.size())
                             ? a->shape : b->shape;
 #if !defined(_WIN32)
-                        if ((Code == B_MUL || Code == B_RMUL) && a->shape == b->shape
+                        if (dtype == ns_float32 && (Code == B_MUL || Code == B_RMUL)
+                                && a->shape == b->shape
                                 && (a->is_finished() != b->is_finished())
                                 && fast_mean_nvrtc_available()) {
                             Var* pending_s = a->is_finished() ? b : a;
@@ -979,7 +981,8 @@ PyObject* eager_binary_method(PyObject* self, PyObject* other) {
                         VarPtr const_buf;
                         Var* eager_a = a;
                         Var* eager_b = b;
-                        if (a->num == 1 && b->num == 1 && (a->is_finished() != b->is_finished())
+                        if (dtype == ns_float32 && a->num == 1 && b->num == 1
+                                && (a->is_finished() != b->is_finished())
                                 && !save_mem && !profiler_enable
                                 && !graph_capture_active() && !state_capture_active()
                                 && async_exec_inflight.load(std::memory_order_acquire) == 0) {
@@ -1157,6 +1160,23 @@ PyObject* eager_binary_method(PyObject* self, PyObject* other) {
                     && !arithmetic_offer(other, rotate_half_key);
             }
             if (plain) {
+#if defined(IS_CUDA) && !defined(IS_COREX)
+                if (accelerator_backend_id() == BackendId::Cuda
+                        && a->placement.device.backend == BackendId::Cuda
+                        && (dtype == ns_float32 || dtype == ns_float16 || dtype == ns_bfloat16)
+                        && a->num > 0 && a->num <= kMaxEagerElementwiseNumel && a->shape == b->shape
+                        && a->is_finished() && b->is_finished()
+                        && runtime_flag_cuda_kernel_math() == "strict") {
+                    const auto eager_op = Code < B_SUB ? FastBinaryOp::Add
+                        : Code < B_MUL ? FastBinaryOp::Sub : FastBinaryOp::Mul;
+                    PyObject* lo = (Code % 2) ? other : self;
+                    PyObject* ro = (Code % 2) ? self : other;
+                    PyObject* eager = cuda_eager_binary(lo, ro, static_cast<int>(eager_op));
+                    if (!eager) return nullptr;
+                    if (eager != Py_None) return eager;
+                    Py_DECREF(eager);
+                }
+#endif
                 const NanoString op = Code < B_SUB ? ns_add
                     : Code < B_MUL ? ns_subtract : ns_multiply;
                 VarHolder* lh = (Code % 2) ? oh : sh;

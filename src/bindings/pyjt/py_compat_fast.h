@@ -338,6 +338,12 @@ PyObject* jt_setitem(PyObject* self, PyObject* index, PyObject* value);
 PyObject* cuda_eager_unary(PyObject* x, int op_id, double p0=0.0, double p1=0.0, int flags=0);
 // @pyjt(_cuda_eager_binary)
 PyObject* cuda_eager_binary(PyObject* x, PyObject* y, int op_id);
+// @pyjt(_cuda_eager_bitwise)
+PyObject* cuda_eager_bitwise(PyObject* x, PyObject* y, int op_id);
+// @pyjt(_cuda_eager_predicate)
+PyObject* cuda_eager_predicate(PyObject* x, int op_id);
+// @pyjt(_cuda_eager_compare)
+PyObject* cuda_eager_compare(PyObject* x, PyObject* y, int op_id);
 // @pyjt(_cuda_eager_var_std)
 PyObject* cuda_eager_var_std(PyObject* x, int dim, double correction, bool keepdim, bool take_sqrt);
 // @pyjt(_cuda_eager_prod)
