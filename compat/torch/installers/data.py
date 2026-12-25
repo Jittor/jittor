@@ -1981,6 +1981,7 @@ def install(ctx):
         _data.sampler = _sampler_mod
         _dataloader_mod = _types2.ModuleType("torch.utils.data.dataloader")
         _dataloader_mod.DataLoader = _DataLoader
+        _dataloader_mod.IterableDataset = _data.IterableDataset
         _dataloader_mod.default_collate = _default_collate
         _dataloader_mod._collate_fn_t = _COLLATE_FN_T
         _dataloader_mod._DatasetKind = type("_DatasetKind", (), {"Iterable": 0, "Map": 1})
