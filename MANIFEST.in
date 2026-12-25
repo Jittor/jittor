@@ -1991,6 +1991,7 @@ include src/tests/test_allocator_contract.cc
 include src/tests/test_backend_fallback.cc
 include src/tests/test_backward_leaf.cc
 include src/tests/test_error_categories.cc
+include src/tests/test_event_queue.cc
 include src/tests/test_exec_plan_properties.cc
 include src/tests/test_expr.cc
 include src/tests/test_fast_shared_ptr.cc
