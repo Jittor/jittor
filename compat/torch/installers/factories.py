@@ -1036,6 +1036,9 @@ def empty(*args, **kwargs):
 _PY_EMPTY = empty
 
 
+_LIKE_DELEGATE_CACHE = {}
+
+
 def _cuda_like_delegate_matches(name, state):
     impl = state.get("factory_implementations", {}).get(name)
     if name == "empty_like":
@@ -1043,7 +1046,17 @@ def _cuda_like_delegate_matches(name, state):
             _fresh_cuda_empty is _ORIG_FRESH_CUDA_EMPTY
             and impl is _empty_like_implementation
         )
-    return _is_stock_constructor_partial(name, impl)
+    key = (id(state), name)
+    func = getattr(impl, "func", None)
+    pargs = getattr(impl, "args", None)
+    has_kw = bool(getattr(impl, "keywords", None))
+    cached = _LIKE_DELEGATE_CACHE.get(key)
+    if (cached is not None and cached[0] is impl
+            and cached[2] is func and cached[3] is pargs and cached[4] == has_kw):
+        return cached[1]
+    ok = _is_stock_constructor_partial(name, impl)
+    _LIKE_DELEGATE_CACHE[key] = (impl, ok, func, pargs, has_kw)
+    return ok
 
 
 def empty_like(*args, **kwargs):
@@ -1057,9 +1070,10 @@ def empty_like(*args, **kwargs):
         _, tensor_type, namespace, state = _EMPTY_FAST_TARGET
         if (type(x) is tensor_type
                 and getattr(namespace, "Var", None) is tensor_type
-                and not getattr(x, "_is_meta", False)
-                and not getattr(x, "_jittor_torch_meta", False)
-                and not getattr(x, "_jittor_torch_meta_data", False)
+                and (not x.__dict__ or (
+                    not getattr(x, "_is_meta", False)
+                    and not getattr(x, "_jittor_torch_meta", False)
+                    and not getattr(x, "_jittor_torch_meta_data", False)))
                 and int(x.placement_backend) in (1, 2) and x._storage_is_contiguous()
                 and _cuda_like_delegate_matches("empty_like", state)):
             dt_name = _EMPTY_DTYPE_CACHE.get(x.dtype)
@@ -1466,9 +1480,10 @@ def zeros_like(*args, **kwargs):
         _, tensor_type, namespace, state = _EMPTY_FAST_TARGET
         if (type(x) is tensor_type
                 and getattr(namespace, "Var", None) is tensor_type
-                and not getattr(x, "_is_meta", False)
-                and not getattr(x, "_jittor_torch_meta", False)
-                and not getattr(x, "_jittor_torch_meta_data", False)
+                and (not x.__dict__ or (
+                    not getattr(x, "_is_meta", False)
+                    and not getattr(x, "_jittor_torch_meta", False)
+                    and not getattr(x, "_jittor_torch_meta_data", False)))
                 and int(x.placement_backend) in (1, 2) and x._storage_is_contiguous()
                 and _cuda_like_delegate_matches("zeros_like", state)):
             dt_name = _EMPTY_DTYPE_CACHE.get(x.dtype)
