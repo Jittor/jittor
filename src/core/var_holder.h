@@ -128,6 +128,12 @@ struct VarView {
     // Optional frontend ownership of the actual Python root. The native
     // writeback pointer above remains weak and may be severed by .data.
     PyObject* base_owner = nullptr;
+    // CPython weakref to `base->python_owner` so cyclic GC weakref callbacks
+    // observe expiry before `tp_clear`/`tp_dealloc` run on `base`.
+    PyObject* base_weakref = nullptr;
+    // CPython weakref mirroring `base_owner` so cyclic GC weakref callbacks
+    // also observe expiry before `tp_clear` drops the strong `base_owner`.
+    PyObject* base_owner_weakref = nullptr;
     ~VarView();
 };
 
@@ -1299,6 +1305,7 @@ public:
     // the first one alone when a holder is re-pointed.
     void drop_view();
     void orphan_views();
+    void detach_for_dealloc();
     void attach_view(VarHolder* base, VarViewStep step, VarHolder* grad_source = nullptr);
     void refresh_transpose_views(bool preserve_grad_policy = true, VarView* only = nullptr, bool preserve_copy_storage=false);
 };

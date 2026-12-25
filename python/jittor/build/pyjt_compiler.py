@@ -842,8 +842,21 @@ def compile_src(src, h, basename):
             # its storage goes away; untracking an object that was never
             # tracked is a no-op, so this is safe on the failed-tp_init path.
             untrack = "PyObject_GC_UnTrack(self);\n" if has_attr_dict else ""
-            func_fill = (f"int64 n = 0; (void)n;\n{untrack}"
-                f"if (!{inited_flag}) {{ {before_return} return; }}")
+            if class_name == "VarHolder":
+                # Invalidate borrowed Python back-pointers and detach surviving
+                # views BEFORE running weakref callbacks/finalizers, so
+                # re-entrant lookups (e.g. `_view_base_object()` or
+                # `_storage_view_base_object()`) can never resurrect a dying
+                # VarHolder during tp_dealloc.
+                func_fill = (
+                    f"int64 n = 0; (void)n;\n{untrack}"
+                    f"if (!{inited_flag}) {{ PyObject_ClearWeakRefs(self); {before_return} return; }}\n"
+                    f"GET_RAW_PTR(VarHolder, self)->detach_for_dealloc();\n"
+                    f"PyObject_ClearWeakRefs(self);\n"
+                )
+            else:
+                func_fill = (f"int64 n = 0; (void)n;\n{untrack}"
+                    f"if (!{inited_flag}) {{ {before_return} return; }}")
 
         elif name in binary_number_slots:
             slot_name = "tp_as_number->"+binary_number_slots[name]
@@ -1293,6 +1306,7 @@ def compile_src(src, h, basename):
         {"tp.tp_basicsize += sizeof(uint64); // GET_INITED_FLAG slot" if has_dealloc else ""}
         tp.tp_new = PyType_GenericNew;
         tp.tp_flags = Py_TPFLAGS_DEFAULT;
+        {"tp.tp_weaklistoffset = tp.tp_basicsize; tp.tp_basicsize += sizeof(PyObject*);" if class_name == "VarHolder" else ""}
         {"tp.tp_flags |= Py_TPFLAGS_BASETYPE;" if class_name == "VarHolder" else ""}
         {gc_type_code}
         {"tp.tp_flags |= Py_TPFLAGS_HEAPTYPE; htp.ht_name = htp.ht_qualname = to_py_object<string>(tp.tp_name);"

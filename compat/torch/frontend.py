@@ -376,7 +376,7 @@ def make_tensor_type(backend):
     from .wrapper_subclass import tensor_make_wrapper_subclass
     tensor_type = _TensorMeta("Tensor", (backend.Var,), {
         "__module__": "torch",
-        "__slots__": ("__weakref__",),
+        "__slots__": () if getattr(backend.Var, "__weakrefoffset__", 0) else ("__weakref__",),
         "__torch_function__": staticmethod(_api_c_mod__disabled_torch_function_impl),
         "_frontend_backend": backend,
         "_frontend_autograd_policy": 3,

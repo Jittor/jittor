@@ -424,12 +424,76 @@ VarHolder* VarHolder::physical_storage_window() {
 
 // Holders rebound while a step is being captured, with the Var each held
 // first. See `state_capture_begin`.
-static std::unordered_map<VarHolder*, VarPtr>* state_capture = nullptr;
+static PyObject* make_py_weakref(PyObject* owner) {
+    if (!owner) return nullptr;
+    PyObject* ref = PyWeakref_NewRef(owner, nullptr);
+    if (!ref) {
+        PyErr_Clear();
+        throw std::runtime_error("cannot create weak reference to Python VarHolder");
+    }
+    return ref;
+}
+
+static PyObject* live_weakref_target(PyObject* wr) {
+    if (!wr) return nullptr;
+    PyObject* target = PyWeakref_GetObject(wr);
+    if (!target || target == Py_None) return nullptr;
+    return target;
+}
+
+struct PyDecrefDeleter {
+    void operator()(PyObject* p) const noexcept { Py_XDECREF(p); }
+};
+using PyOwnedPtr = std::unique_ptr<PyObject, PyDecrefDeleter>;
+
+struct PyStrongRef {
+    PyObject* obj = nullptr;
+    explicit PyStrongRef(PyObject* p) noexcept : obj(p) { Py_XINCREF(obj); }
+    PyStrongRef(PyStrongRef&& o) noexcept : obj(o.obj) { o.obj = nullptr; }
+    PyStrongRef& operator=(PyStrongRef&& o) noexcept {
+        if (this != &o) {
+            Py_XDECREF(obj);
+            obj = o.obj;
+            o.obj = nullptr;
+        }
+        return *this;
+    }
+    PyStrongRef(const PyStrongRef&) = delete;
+    PyStrongRef& operator=(const PyStrongRef&) = delete;
+    ~PyStrongRef() { Py_XDECREF(obj); }
+};
+
+struct StateCaptureEntry {
+    VarPtr old_var;
+    PyObject* holder_weakref = nullptr;
+    StateCaptureEntry(VarPtr&& v, PyObject* wr)
+        : old_var(move(v)), holder_weakref(wr) {}
+    StateCaptureEntry(StateCaptureEntry&& o) noexcept
+        : old_var(move(o.old_var)), holder_weakref(o.holder_weakref) {
+        o.holder_weakref = nullptr;
+    }
+    StateCaptureEntry& operator=(StateCaptureEntry&& o) noexcept {
+        if (this != &o) {
+            old_var = move(o.old_var);
+            Py_XDECREF(holder_weakref);
+            holder_weakref = o.holder_weakref;
+            o.holder_weakref = nullptr;
+        }
+        return *this;
+    }
+    StateCaptureEntry(const StateCaptureEntry&) = delete;
+    StateCaptureEntry& operator=(const StateCaptureEntry&) = delete;
+    ~StateCaptureEntry() { Py_XDECREF(holder_weakref); }
+};
+
+static std::unordered_map<VarHolder*, StateCaptureEntry>* state_capture = nullptr;
 
 static inline void note_rebind(VarHolder* holder) {
     if (PREDICT_BRANCH_NOT_TAKEN(state_capture != nullptr)
             && !state_capture->count(holder))
-        state_capture->emplace(holder, VarPtr(holder->var));
+        state_capture->emplace(
+            holder,
+            StateCaptureEntry(VarPtr(holder->var), make_py_weakref(holder->python_owner)));
 }
 
 // A capture's record stops counting once its holder holds something else.
@@ -444,18 +508,36 @@ static bool capture_saw_readback = false;
 
 void state_capture_begin() {
     USER_CHECK(!state_capture) << "a step capture is already recording state";
-    state_capture = new std::unordered_map<VarHolder*, VarPtr>();
+    state_capture = new std::unordered_map<VarHolder*, StateCaptureEntry>();
     capture_saw_readback = false;
 }
 
 PyObject* state_capture_end() {
-    unique_ptr<std::unordered_map<VarHolder*, VarPtr>> records(state_capture);
+    unique_ptr<std::unordered_map<VarHolder*, StateCaptureEntry>> records(state_capture);
     state_capture = nullptr;
-    PyObjHolder result(PyList_New(0));
-    if (!records) return result.release();
+    if (!records) {
+        PyObjHolder empty(PyList_New(0));
+        return empty.release();
+    }
+    // Pass 1: resolve and strongly pin every still-live holder via its CPython
+    // weakref BEFORE dereferencing any `VarHolder*` or allocating Python objects
+    // (which could trigger GC and destroy other entries now that `state_capture`
+    // is null). Never fall back to raw pointer recovery without a live weakref.
+    std::unordered_map<VarHolder*, PyStrongRef> live_owners;
+    live_owners.reserve(records->size());
     for (auto& kv : *records) {
+        PyObject* owner = live_weakref_target(kv.second.holder_weakref);
+        if (!owner) continue;
+        live_owners.emplace(kv.first, PyStrongRef(owner));
+    }
+    PyObjHolder result(PyList_New(0));
+    // Pass 2: every holder in `live_owners` is pinned for the entire loop.
+    for (auto& kv : *records) {
+        auto live_it = live_owners.find(kv.first);
+        if (live_it == live_owners.end()) continue;
         VarHolder* holder = kv.first;
-        Var* old = kv.second.ptr;
+        if (!holder->python_owner) continue;
+        Var* old = kv.second.old_var.ptr;
         // Rebound and back again, or state created inside the capture: a
         // temporary's first Var is not an executed leaf.
         if (holder->var == old || !old->is_finished() || !old->mem_ptr) continue;
@@ -467,13 +549,13 @@ PyObject* state_capture_end() {
         if (holder->view && holder->view->base && holder->view->physical_storage) {
             auto* base = holder->view->base;
             auto found = records->find(base);
-            if (found != records->end()) {
-                auto* previous = found->second.ptr;
+            if (found != records->end() && live_owners.count(base) && base->python_owner) {
+                auto* previous = found->second.old_var.ptr;
                 if (base->var != previous && previous->is_finished() && previous->mem_ptr)
                     continue;
             }
         }
-        PyObject* holder_obj = GET_OBJ_FROM_RAW_PTR(holder);
+        PyObject* holder_obj = live_it->second.obj;
         Py_INCREF(holder_obj);
         PyObjHolder item(PyTuple_New(3));
         PyTuple_SET_ITEM(item.obj, 0, holder_obj);
@@ -1518,14 +1600,41 @@ static void unlink_view_owner(VarView* view) {
         if (view->next) view->next->prev = view->prev;
     }
     view->base = nullptr;
+    Py_CLEAR(view->base_weakref);
     view->prev = view->next = nullptr;
 }
 
-VarView::~VarView() { Py_XDECREF(base_owner); }
+VarView::~VarView() {
+    Py_XDECREF(base_owner);
+    Py_XDECREF(base_weakref);
+    Py_XDECREF(base_owner_weakref);
+}
+
+static size_t count_views(VarView* head) {
+    size_t n = 0;
+    for (auto* w = head; w; w = w->next) ++n;
+    return n;
+}
 
 void VarHolder::bind_python_owner(PyObject* owner, bool retain_view_base) {
+    // Acquire weakrefs without holding a live `VarView*` iterator across
+    // allocating Python APIs (`make_py_weakref`), in case GC unlinks a view.
+    vector<PyOwnedPtr> new_refs;
+    for (size_t needed = count_views(views); new_refs.size() < needed; needed = count_views(views)) {
+        new_refs.reserve(needed);
+        for (size_t i = new_refs.size(); i < needed; ++i)
+            new_refs.emplace_back(make_py_weakref(owner));
+    }
+    vector<PyOwnedPtr> old_refs;
+    old_refs.reserve(new_refs.size());
     python_owner = owner;
     retain_view_base_owner = retain_view_base;
+    size_t idx = 0;
+    for (auto* w = views; w; w = w->next, ++idx) {
+        old_refs.emplace_back(w->base_weakref);
+        w->base_weakref = new_refs[idx].release();
+    }
+    old_refs.clear();
     retain_python_view_base();
 }
 
@@ -1538,8 +1647,11 @@ void VarHolder::retain_python_view_base() {
     PyObject* owner = root->view && root->view->base_owner
         ? root->view->base_owner : root->python_owner;
     if (!owner || owner == python_owner) return;
+    PyOwnedPtr ref(make_py_weakref(owner));
     Py_INCREF(owner);
     view->base_owner = owner;
+    PyOwnedPtr old_ref(view->base_owner_weakref);
+    view->base_owner_weakref = ref.release();
 }
 
 PyObject* VarHolder::collectable_view_base() {
@@ -1547,20 +1659,36 @@ PyObject* VarHolder::collectable_view_base() {
 }
 
 void VarHolder::clear_collectable_view_base() {
-    if (view) Py_CLEAR(view->base_owner);
+    if (view) {
+        Py_CLEAR(view->base_owner);
+        Py_CLEAR(view->base_owner_weakref);
+    }
 }
 
 PyObject* VarHolder::view_base_object() {
-    PyObject* owner = collectable_view_base();
-    if (!owner && view && view->base) owner = view->base->python_owner;
+    PyObject* owner = nullptr;
+    if (view) {
+        if (view->base_owner)
+            owner = live_weakref_target(view->base_owner_weakref);
+        if (!owner && view->base && view->base->python_owner) {
+            owner = live_weakref_target(view->base_weakref);
+            if (owner && owner != view->base->python_owner)
+                owner = nullptr;
+        }
+    }
     if (!owner) owner = Py_None;
     Py_INCREF(owner);
     return owner;
 }
 
 PyObject* VarHolder::storage_view_base_object() {
-    PyObject* owner = (view && view->base && view->base->python_owner)
-        ? view->base->python_owner : Py_None;
+    PyObject* owner = nullptr;
+    if (view && view->base && view->base->python_owner) {
+        owner = live_weakref_target(view->base_weakref);
+        if (owner && owner != view->base->python_owner)
+            owner = nullptr;
+    }
+    if (!owner) owner = Py_None;
     Py_INCREF(owner);
     return owner;
 }
@@ -1713,15 +1841,37 @@ bool VarHolder::reanchor_views_to_flat(VarHolder* flat) {
     } else if (views) {
         return false;
     }
-    for (auto* w = views; w; ) {
-        auto* next = w->next;
+    // Phase 1a: acquire replacement weakrefs without holding a live `VarView*`
+    // iterator across allocating Python APIs (`make_py_weakref`).
+    vector<PyOwnedPtr> new_base_refs;
+    for (size_t needed = count_views(views); new_base_refs.size() < needed; needed = count_views(views)) {
+        new_base_refs.reserve(needed);
+        for (size_t i = new_base_refs.size(); i < needed; ++i)
+            new_base_refs.emplace_back(make_py_weakref(flat->python_owner));
+    }
+    // Phase 1b: pure C++ allocation of combined steps (no Python GC possible).
+    vector<vector<VarViewStep>> new_steps;
+    vector<pair<VarHolder*, PyStrongRef>> reanchored_owners;
+    for (auto* w = views; w; w = w->next) {
         if (!prefix.empty()) {
             vector<VarViewStep> combined;
             combined.reserve(prefix.size() + w->steps.size());
             for (const auto& s : prefix) combined.push_back(s);
-            for (auto& s : w->steps) combined.push_back(move(s));
-            w->steps = move(combined);
+            for (const auto& s : w->steps) combined.push_back(s);
+            new_steps.push_back(move(combined));
         }
+        if (w->owner)
+            reanchored_owners.emplace_back(w->owner, PyStrongRef(w->owner->python_owner));
+    }
+    // Phase 2: non-throwing intrusive relink; defer Python decrefs until both
+    // intrusive lists are consistent and `retain_python_view_base()` finishes.
+    vector<PyOwnedPtr> old_py_refs;
+    old_py_refs.reserve(new_base_refs.size() * 3);
+    size_t idx = 0;
+    for (auto* w = views; w; ++idx) {
+        auto* next = w->next;
+        if (!prefix.empty())
+            w->steps = move(new_steps[idx]);
         w->base = flat;
         w->prev = nullptr;
         w->next = flat->views;
@@ -1729,12 +1879,17 @@ bool VarHolder::reanchor_views_to_flat(VarHolder* flat) {
         flat->views = w;
         w->physical_storage = w->physical_storage
             && w->owner && shares_physical_storage(w->owner->var, flat->var);
-        Py_XDECREF(w->base_owner);
+        old_py_refs.emplace_back(w->base_weakref);
+        w->base_weakref = new_base_refs[idx].release();
+        old_py_refs.emplace_back(w->base_owner);
         w->base_owner = nullptr;
-        if (w->owner) w->owner->retain_python_view_base();
+        old_py_refs.emplace_back(w->base_owner_weakref);
+        w->base_owner_weakref = nullptr;
         w = next;
     }
     views = nullptr;
+    for (auto& entry : reanchored_owners)
+        entry.first->retain_python_view_base();
     return true;
 }
 
@@ -1874,10 +2029,19 @@ void VarHolder::orphan_views() {
         w->physical_storage = w->physical_storage
             && shares_physical_storage(w->owner->var, var);
         w->base = nullptr;
+        Py_CLEAR(w->base_weakref);
         w->prev = w->next = nullptr;
         w = next;
     }
     views = nullptr;
+}
+
+void VarHolder::detach_for_dealloc() {
+    python_owner = nullptr;
+    if (PREDICT_BRANCH_NOT_TAKEN(state_capture != nullptr))
+        state_capture->erase(this);
+    orphan_views();
+    if (view) unlink_view_owner(view);
 }
 
 VarHolder* VarHolder::set_view_of(VarHolder* base, VarSlices&& slices,
@@ -1959,8 +2123,11 @@ void VarHolder::attach_view(VarHolder* base, VarViewStep final_step,
             phys_root_bytes = var->num * static_cast<int64>(var->dsize());
         }
     }
+    PyOwnedPtr base_wr(make_py_weakref(root->python_owner));
     view = new VarView{root, this, move(steps), nullptr, root->views, physical,
-                       phys_step_off, phys_root_bytes};
+                       phys_step_off, phys_root_bytes, nullptr,
+                       nullptr, nullptr};
+    view->base_weakref = base_wr.release();
     if (root->views) root->views->prev = view;
     root->views = view;
     retain_python_view_base();
@@ -2163,7 +2330,10 @@ VarHolder* VarHolder::transpose_view_source() {
         steps.emplace_back(VarViewStep::Reshape, NanoVector(root->var->shape));
     bool physical = shares_physical_storage(result->var, root->var)
         && (!root->view || root->view->physical_storage);
-    result->view = new VarView{root, result, move(steps), nullptr, root->views, physical};
+    PyOwnedPtr base_wr(make_py_weakref(root->python_owner));
+    result->view = new VarView{root, result, move(steps), nullptr, root->views, physical,
+                               0, -1, nullptr, nullptr, nullptr};
+    result->view->base_weakref = base_wr.release();
     if (root->views) root->views->prev = result->view;
     root->views = result->view;
     return result;
@@ -3114,8 +3284,11 @@ VarHolder* VarHolder::strided_view_in_allocation(
                 steps.push_back(view->steps[i]);
             steps.emplace_back(move(shape), move(strides), storage_offset, var->dtype());
             bool out_physical = view->physical_storage && shares_physical_storage(out->var, root->var);
+            PyOwnedPtr base_wr(make_py_weakref(root->python_owner));
             out->view = new VarView{root, out, move(steps), nullptr, root->views, out_physical,
-                                    prefix_len, alloc_bytes};
+                                    prefix_len, alloc_bytes, nullptr,
+                                    nullptr, nullptr};
+            out->view->base_weakref = base_wr.release();
             if (root->views) root->views->prev = out->view;
             root->views = out->view;
             out->retain_python_view_base();
