@@ -293,62 +293,202 @@ class SetItemACL(jt.Function):
         # (``start``/``stop``/``step`` set) mixed with a Var index keeps
         # raising below -- its begin/end is itself dynamic in a way this
         # construction does not cover.
+        _INT_INDEX_DTYPES = frozenset((
+            "int8", "int16", "int32", "int64",
+            "uint8", "uint16", "uint32",
+        ))
+        _WIDE_INT_DTYPES = frozenset(("int64", "uint32"))
+
         def _is_full_slice(s):
             return isinstance(s, slice) and s.start is None and s.stop is None and s.step is None
-        has_var_index = any(isinstance(s, jt.Var) for s in slices_list)
+
+        def _is_int_index(s):
+            return isinstance(s, int) and not isinstance(s, bool)
+
+        def _is_int_var(s):
+            return isinstance(s, jt.Var) and _jittor_dtype_name(s.dtype) in _INT_INDEX_DTYPES
+
+        for s in slices_list:
+            if isinstance(s, jt.Var):
+                dt_name = _jittor_dtype_name(s.dtype)
+                if dt_name not in _INT_INDEX_DTYPES and dt_name != "bool":
+                    raise IndexError(
+                        f"tensors used as indices must be integer or boolean tensors, got {dt_name}"
+                    )
+
+        has_var_index = any(_is_int_var(s) for s in slices_list)
         mixable = has_var_index and all(
-            isinstance(s, jt.Var) or isinstance(s, int) or _is_full_slice(s)
+            _is_int_var(s) or _is_int_index(s) or _is_full_slice(s)
             for s in slices_list
         )
         if mixable:
-            ndim_idx = len(slices_list)
+            if len(slices_list) > x.ndim:
+                raise IndexError("too many indices for tensor")
+            # Follow PyTorch/NumPy advanced-indexing rules:
+            # - All advanced indices (jt.Var and int) broadcast jointly into one
+            #   subspace; scalar indices (Python int or 0-D jt.Var) remove their
+            #   axis without causing non-adjacent tensor separation.
+            # - If a full slice (`:`) sits strictly between two non-scalar tensor
+            #   indices, the broadcast advanced subspace moves to axis 0; otherwise
+            #   it stays at the position of the first non-scalar tensor index.
+            # - Trailing full slices past the last advanced index stay implicit
+            #   in aclnnIndexPutImpl.
+            last_adv = max(
+                dim for dim, s in enumerate(slices_list) if not _is_full_slice(s)
+            )
+            active_slices = slices_list[: last_adv + 1]
+            adv_dims = [
+                dim for dim, s in enumerate(active_slices) if not _is_full_slice(s)
+            ]
+            slice_dims = [
+                dim for dim, s in enumerate(active_slices) if _is_full_slice(s)
+            ]
+            for dim in adv_dims:
+                s = active_slices[dim]
+                if _is_int_index(s):
+                    dim_size = int(x.shape[dim])
+                    if s < 0 or s >= dim_size:
+                        raise IndexError(
+                            f"index is out of bounds for dimension {dim} with size {dim_size}"
+                        )
+            adv_shape = ()
+            for dim in adv_dims:
+                s = active_slices[dim]
+                s_shape = tuple(int(d) for d in s.shape) if isinstance(s, jt.Var) else ()
+                can, adv_shape = can_broadcast_and_shape(adv_shape, s_shape)
+                if not can:
+                    raise ValueError("setitem indices cannot be broadcast")
+
+            non_scalar_var_dims = [
+                dim for dim, s in enumerate(active_slices)
+                if isinstance(s, jt.Var) and s.ndim > 0
+            ]
+            if len(non_scalar_var_dims) >= 2:
+                first_v, last_v = non_scalar_var_dims[0], non_scalar_var_dims[-1]
+                has_intervening_slice = any(
+                    _is_full_slice(active_slices[d]) for d in range(first_v + 1, last_v)
+                )
+            else:
+                has_intervening_slice = False
+
+            if not non_scalar_var_dims:
+                leading_slice_dims = slice_dims
+                trailing_slice_dims = []
+            elif has_intervening_slice:
+                leading_slice_dims = []
+                trailing_slice_dims = slice_dims
+            else:
+                first_v = non_scalar_var_dims[0]
+                leading_slice_dims = [d for d in slice_dims if d < first_v]
+                trailing_slice_dims = [d for d in slice_dims if d > first_v]
+
+            adv_ndim = len(adv_shape)
+            n_lead = len(leading_slice_dims)
+            n_trail = len(trailing_slice_dims)
+            total_ndim = n_lead + adv_ndim + n_trail
+            lead_shape = tuple(int(x.shape[d]) for d in leading_slice_dims)
+            trail_slice_shape = tuple(int(x.shape[d]) for d in trailing_slice_dims)
+            broadcast_shape = lead_shape + adv_shape + trail_slice_shape
+            trailing_shape = tuple(int(d) for d in x.shape[last_adv + 1 :])
+            logical_shape = broadcast_shape + trailing_shape
+            put_value_shape = ((1,) + logical_shape) if total_ndim == 0 else logical_shape
+
+            # Preserve 64-bit integer coordinates when any index Var is wide so
+            # out-of-range int64 indices are never silently wrapped mod 2^32.
+            index_dtype = (
+                "int64"
+                if any(
+                    isinstance(active_slices[d], jt.Var)
+                    and _jittor_dtype_name(active_slices[d].dtype) in _WIDE_INT_DTYPES
+                    for d in adv_dims
+                )
+                else "int32"
+            )
+
+            slice_axis_map = {}
+            for pos, d in enumerate(leading_slice_dims):
+                slice_axis_map[d] = pos
+            for pos, d in enumerate(trailing_slice_dims):
+                slice_axis_map[d] = n_lead + adv_ndim + pos
+
             axis_indices = []
-            ok = True
-            for dim, s in enumerate(slices_list):
-                if isinstance(s, jt.Var):
-                    if s.ndim > 1:
-                        ok = False
-                        break
-                    idx = s.int32()
-                    if idx.ndim == 1:
-                        shape = [1] * ndim_idx
-                        shape[dim] = idx.shape[0]
-                        idx = idx.reshape(shape)
-                elif isinstance(s, int):
-                    idx = jt.Var(s).int32()
-                else:  # a trivial full-range slice: every position on this axis
-                    shape = [1] * ndim_idx
-                    shape[dim] = x.shape[dim]
-                    idx = jt.arange(x.shape[dim]).int32().reshape(shape)
-                axis_indices.append(idx)
-            if ok:
-                broadcast_shape = axis_indices[0].shape
-                for idx in axis_indices[1:]:
-                    can, broadcast_shape = can_broadcast_and_shape(broadcast_shape, idx.shape)
-                    if not can:
-                        ok = False
-                        break
-            if ok:
-                value_shape = list(broadcast_shape) + list(x.shape[ndim_idx:])
-                if isinstance(value, (int, float)):
-                    value = jt.full(value_shape, value, dtype=x.dtype)
-                    self.value_shape = tuple(value_shape)
+            for dim, s in enumerate(active_slices):
+                if _is_full_slice(s):
+                    shape = [1] * total_ndim
+                    shape[slice_axis_map[dim]] = int(x.shape[dim])
+                    idx = jt.arange(int(x.shape[dim])).cast(index_dtype).reshape(shape).contiguous()
+                elif _is_int_index(s):
+                    target = (1,) * (1 if total_ndim == 0 else total_ndim)
+                    idx = jt.array([s], dtype=index_dtype).reshape(target).contiguous()
                 else:
-                    self.value_shape = tuple(value.shape)
-                    value = value.broadcast(value_shape)
-                self.indices = axis_indices
-                self.type_ = "index"
-                attr_code = """
-                op.jt_name = "indexputimpl";
-                """
-                # IndexPutImpl's base is a tracked input. Match the ordinary
-                # index branch so cache updates preserve all untouched slots.
-                inputs = [x.contiguous(), value] + axis_indices
-                outputs = [jt.empty(x.shape, x.dtype)]
-                result = setitem_cmd(
-                    "IndexPutImpl", inputs=inputs, outputs=outputs, attr_code=attr_code
-                )[0]
-                return result
+                    idx = s.cast(index_dtype)
+                    dim_size = int(x.shape[dim])
+                    # Normalize only valid negative indices [-dim_size, -1] to [0, dim_size - 1];
+                    # map invalid indices < -dim_size to dim_size so CANN IndexCheckKernel
+                    # rejects them deterministically instead of double-wrapping them.
+                    dim_size_var = jt.array(dim_size, dtype=index_dtype)
+                    neg_bound_var = jt.array(-dim_size, dtype=index_dtype)
+                    zero_var = jt.array(0, dtype=index_dtype)
+                    idx = jt.ternary(idx < neg_bound_var, dim_size_var, idx)
+                    idx = jt.ternary(idx < zero_var, idx + dim_size_var, idx)
+                    s_shape = tuple(int(d) for d in idx.shape)
+                    if total_ndim == 0:
+                        target = (1,)
+                    else:
+                        padded = (1,) * (adv_ndim - len(s_shape)) + s_shape
+                        target = (1,) * n_lead + padded + (1,) * n_trail
+                    if tuple(idx.shape) != target:
+                        idx = idx.reshape(target)
+                    idx = idx.contiguous()
+                axis_indices.append(idx)
+
+            if isinstance(value, (int, float, bool)):
+                value = jt.full(put_value_shape, value, dtype=x.dtype)
+                self.value_shape = tuple(logical_shape)
+                self._reduced_value_shape = tuple(logical_shape)
+            else:
+                orig_shape = tuple(int(d) for d in value.shape)
+                self.value_shape = orig_shape
+                # Strip redundant leading singleton axes allowed by NumPy/PyTorch
+                # assignment (e.g. RHS (1, 2) into selection (2,)) while rejecting
+                # excess non-singleton leading axes explicitly.
+                trimmed = orig_shape
+                while len(trimmed) > len(logical_shape) and trimmed[0] == 1:
+                    trimmed = trimmed[1:]
+                if len(trimmed) > len(logical_shape) or any(
+                    src != 1 and src != dst
+                    for src, dst in zip(reversed(trimmed), reversed(logical_shape))
+                ):
+                    raise ValueError(
+                        f"cannot broadcast value of shape {orig_shape} to {logical_shape}"
+                    )
+                self._reduced_value_shape = trimmed
+                if value.dtype != x.dtype:
+                    value = value.cast(x.dtype)
+                if trimmed != orig_shape:
+                    value = value.reshape(trimmed)
+                value = value.broadcast(logical_shape)
+                if total_ndim == 0:
+                    value = value.reshape(put_value_shape)
+                value = value.contiguous()
+
+            self.indices = axis_indices
+            self._grad_index_tuple = tuple(axis_indices)
+            self._empty_index = (0 in logical_shape)
+            self.type_ = "index"
+            if self._empty_index:
+                return x.clone()
+            attr_code = """
+            op.jt_name = "indexputimpl";
+            """
+            # IndexPutImpl's base is a tracked input. Match the ordinary
+            # index branch so cache updates preserve all untouched slots.
+            inputs = [x.contiguous(), value] + axis_indices
+            outputs = [jt.empty(x.shape, x.dtype)]
+            result = setitem_cmd(
+                "IndexPutImpl", inputs=inputs, outputs=outputs, attr_code=attr_code
+            )[0]
+            return result
 
         # check slices contains slice type
         contains_slice = False
@@ -578,16 +718,32 @@ class SetItemACL(jt.Function):
                 else:
                     value_grad = grad_output[mask]
             return jt.where(mask, 0, grad_output), None, value_grad
+        if getattr(self, "_empty_index", False):
+            value_grad = (
+                jt.zeros(self.value_shape, dtype=grad_output.dtype)
+                if self.value_var
+                else None
+            )
+            return grad_output.clone(), None, value_grad
+        grad_index = (
+            self._grad_index_tuple
+            if self.type_ == "index"
+            and getattr(self, "_grad_index_tuple", None) is not None
+            else self.input_slice
+        )
         value_grad = None
         if self.value_var:
-            value_grad = grad_output[self.input_slice]
+            value_grad = grad_output[grad_index]
             if self.type_ in ("slicev2", "index"):
-                padded = (1,) * (value_grad.ndim - len(self.value_shape)) + self.value_shape
+                target_shape = getattr(self, "_reduced_value_shape", self.value_shape)
+                while len(target_shape) > value_grad.ndim and target_shape[0] == 1:
+                    target_shape = target_shape[1:]
+                padded = (1,) * (value_grad.ndim - len(target_shape)) + target_shape
                 axes = tuple(i for i, (actual, target) in enumerate(zip(value_grad.shape, padded))
                              if target == 1 and actual != 1)
                 if axes:
                     value_grad = value_grad.sum(axes, keepdims=True)
                 value_grad = value_grad.reshape(self.value_shape)
         base_grad = grad_output.clone()
-        base_grad[self.input_slice] = 0
+        base_grad[grad_index] = 0
         return base_grad, None, value_grad

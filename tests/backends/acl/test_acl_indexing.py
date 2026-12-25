@@ -624,6 +624,391 @@ def _integer_axis_assignment_case(case, dtype):
     return original.astype(dtype), index, values.astype(dtype)
 
 
+def _oracle_reduce_rhs_grad(raw_grad, rhs_shape):
+    """Independent reference reduction matching broadcast-to-selection adjoint."""
+    rhs_shape = tuple(rhs_shape)
+    trimmed = rhs_shape
+    while len(trimmed) > raw_grad.ndim and trimmed[0] == 1:
+        trimmed = trimmed[1:]
+    pad = raw_grad.ndim - len(trimmed)
+    out = raw_grad
+    if pad > 0:
+        out = out.sum(axis=tuple(range(pad)))
+    for axis, (actual, target) in enumerate(zip(out.shape, trimmed)):
+        if target == 1 and actual != 1:
+            out = out.sum(axis=axis, keepdims=True)
+    return out.reshape(rhs_shape)
+
+
+@pytest.mark.parametrize("dtype", ["int32", "int64"])
+def test_acl_setitem_pairs_equal_length_index_vectors(dtype):
+    if not _test_capability.check_accelerator("acl", backend=jt).enabled:
+        pytest.skip("ACL backend is unavailable")
+    from jittor._runtime.fallback import forbid_backend_fallbacks
+
+    original = np.arange(12, dtype=np.float32).reshape(4, 3)
+    rows = np.arange(4, dtype=dtype)
+    cols = np.array([2, 0, 2, 1], dtype=dtype)
+    scores = np.array([1.0, 0.0, 3.0, 0.0], dtype=np.float32)
+    expected = original.copy()
+    expected[rows, cols] = scores
+    with jt.flag_scope(use_cuda=1), jt.no_grad(), forbid_backend_fallbacks():
+        base = jt.array(original)
+        rows_jt = jt.array(rows, dtype=dtype)
+        cols_jt = jt.array(cols, dtype=dtype)
+        assert str(rows_jt.dtype) == dtype
+        assert str(cols_jt.dtype) == dtype
+        result = jt.setitem(base, (rows_jt, cols_jt), jt.array(scores))
+        actual, before = jt.fetch_sync([result, base])
+    np.testing.assert_array_equal(actual, expected)
+    np.testing.assert_array_equal(before, original)
+
+
+@pytest.mark.parametrize("dtype", ["int32", "int64"])
+def test_acl_setitem_advanced_index_with_slices_ints_and_broadcasting(dtype):
+    if not _test_capability.check_accelerator("acl", backend=jt).enabled:
+        pytest.skip("ACL backend is unavailable")
+    from jittor._runtime.fallback import forbid_backend_fallbacks
+
+    def _idx(arr):
+        v = jt.array(np.asarray(arr, dtype=dtype), dtype=dtype)
+        assert str(v.dtype) == dtype
+        return v
+
+    before_fallbacks = jt.core.backend_fallback_count()
+    with jt.flag_scope(use_cuda=1), jt.no_grad(), forbid_backend_fallbacks():
+        # 1. Paired vectors + trailing slice: writes ONLY 2 paired rows, not 4 Cartesian rows.
+        orig_3d = np.arange(4 * 3 * 5, dtype=np.float32).reshape(4, 3, 5)
+        rows = np.array([0, 2], dtype=dtype)
+        cols = np.array([1, 2], dtype=dtype)
+        vals_2x5 = np.arange(100, 110, dtype=np.float32).reshape(2, 5)
+        exp_paired_slice = orig_3d.copy()
+        exp_paired_slice[rows, cols, :] = vals_2x5
+        res = jt.setitem(jt.array(orig_3d), (_idx(rows), _idx(cols), slice(None)), jt.array(vals_2x5))
+        np.testing.assert_array_equal(res.numpy(), exp_paired_slice)
+
+        # 2. Vector index + scalar Python int: x[rows, 0] and x[:, rows, 0].
+        orig_2d = np.arange(12, dtype=np.float32).reshape(4, 3)
+        vals_2 = np.array([99.0, -42.0], dtype=np.float32)
+        exp_vec_int = orig_2d.copy()
+        exp_vec_int[rows, 0] = vals_2
+        res = jt.setitem(jt.array(orig_2d), (_idx(rows), 0), jt.array(vals_2))
+        np.testing.assert_array_equal(res.numpy(), exp_vec_int)
+
+        vals_leading = np.arange(200, 208, dtype=np.float32).reshape(4, 2)
+        exp_slice_vec_int = orig_3d.copy()
+        exp_slice_vec_int[:, np.array([0, 2], dtype=dtype), 1] = vals_leading
+        res = jt.setitem(
+            jt.array(orig_3d),
+            (slice(None), _idx([0, 2]), 1),
+            jt.array(vals_leading),
+        )
+        np.testing.assert_array_equal(res.numpy(), exp_slice_vec_int)
+
+        # 3. Leading slice + paired vectors: x[:, rows, cols].
+        orig_4d = np.arange(3 * 4 * 5 * 6, dtype=np.float32).reshape(3, 4, 5, 6)
+        vals_lead = np.arange(500, 536, dtype=np.float32).reshape(3, 2, 6)
+        exp_lead = orig_4d.copy()
+        exp_lead[:, rows, cols] = vals_lead
+        res = jt.setitem(jt.array(orig_4d), (slice(None), _idx(rows), _idx(cols)), jt.array(vals_lead))
+        np.testing.assert_array_equal(res.numpy(), exp_lead)
+
+        # 4. Non-adjacent tensor indices separated by `:`: x[rows, :, cols].
+        vals_nonadj = np.arange(300, 306, dtype=np.float32).reshape(2, 3)
+        exp_nonadj = orig_3d.copy()
+        exp_nonadj[rows, :, cols] = vals_nonadj
+        res = jt.setitem(jt.array(orig_3d), (_idx(rows), slice(None), _idx(cols)), jt.array(vals_nonadj))
+        np.testing.assert_array_equal(res.numpy(), exp_nonadj)
+
+        # 5. Scalar index separated from vector index by `:` (PyTorch axis order, unequal dims).
+        #    x[0, :, rows] -> shape (4, 2, 6); x[scalar_var, :, rows] -> shape (4, 2, 6);
+        #    x[:, rows, :, 0] -> shape (3, 2, 5); x[:, rows, 0, cols] -> shape (3, 2).
+        vals_4_2_6 = np.arange(1000, 1048, dtype=np.float32).reshape(4, 2, 6)
+        exp_0_s_r = orig_4d.copy()
+        exp_0_s_r[0][:, rows] = vals_4_2_6
+        res = jt.setitem(jt.array(orig_4d), (0, slice(None), _idx(rows)), jt.array(vals_4_2_6))
+        np.testing.assert_array_equal(res.numpy(), exp_0_s_r)
+
+        scalar0 = _idx(0)
+        assert scalar0.ndim == 0
+        res = jt.setitem(jt.array(orig_4d), (scalar0, slice(None), _idx(rows)), jt.array(vals_4_2_6))
+        np.testing.assert_array_equal(res.numpy(), exp_0_s_r)
+
+        vals_3_2_5 = np.arange(2000, 2030, dtype=np.float32).reshape(3, 2, 5)
+        exp_s_r_s_0 = orig_4d.copy()
+        exp_s_r_s_0[:, :, :, 0][:, rows, :] = vals_3_2_5
+        res = jt.setitem(
+            jt.array(orig_4d),
+            (slice(None), _idx(rows), slice(None), 0),
+            jt.array(vals_3_2_5),
+        )
+        np.testing.assert_array_equal(res.numpy(), exp_s_r_s_0)
+
+        vals_3_2 = np.arange(3000, 3006, dtype=np.float32).reshape(3, 2)
+        exp_s_r_0_c = orig_4d.copy()
+        exp_s_r_0_c[:, rows, 0, cols] = vals_3_2
+        res = jt.setitem(
+            jt.array(orig_4d),
+            (slice(None), _idx(rows), 0, _idx(cols)),
+            jt.array(vals_3_2),
+        )
+        np.testing.assert_array_equal(res.numpy(), exp_s_r_0_c)
+
+        # 6. Broadcastable lengths: (2, 1) and (1, 3), and (1,) vs (3,).
+        orig_bc = np.arange(4 * 5 * 2, dtype=np.float32).reshape(4, 5, 2)
+        r_bc = np.array([[0], [3]], dtype=dtype)
+        c_bc = np.array([[1, 2, 4]], dtype=dtype)
+        vals_bc = np.arange(600, 612, dtype=np.float32).reshape(2, 3, 2)
+        exp_bc = orig_bc.copy()
+        exp_bc[r_bc, c_bc, :] = vals_bc
+        res = jt.setitem(jt.array(orig_bc), (_idx(r_bc), _idx(c_bc), slice(None)), jt.array(vals_bc))
+        np.testing.assert_array_equal(res.numpy(), exp_bc)
+
+        r_one = np.array([1], dtype=dtype)
+        c_three = np.array([0, 2, 4], dtype=dtype)
+        vals_one_three = np.arange(700, 706, dtype=np.float32).reshape(3, 2)
+        exp_one_three = orig_bc.copy()
+        exp_one_three[r_one, c_three, :] = vals_one_three
+        res = jt.setitem(jt.array(orig_bc), (_idx(r_one), _idx(c_three), slice(None)), jt.array(vals_one_three))
+        np.testing.assert_array_equal(res.numpy(), exp_one_three)
+
+        # 7. Two 0-D scalar Vars, 0-D scalar Var + vector, and negative paired coordinates.
+        exp_0d = orig_2d.copy()
+        exp_0d[2, 1] = -7.5
+        res = jt.setitem(jt.array(orig_2d), (_idx(2), _idx(1)), jt.array(-7.5, dtype="float32"))
+        np.testing.assert_array_equal(res.numpy(), exp_0d)
+
+        exp_0d_vec = orig_2d.copy()
+        exp_0d_vec[1, np.array([0, 2], dtype=dtype)] = np.array([5.5, 6.5], dtype=np.float32)
+        res = jt.setitem(
+            jt.array(orig_2d), (_idx(1), _idx([0, 2])), jt.array(np.array([5.5, 6.5], dtype=np.float32))
+        )
+        np.testing.assert_array_equal(res.numpy(), exp_0d_vec)
+
+        neg_r = np.array([-1, -3], dtype=dtype)
+        neg_c = np.array([-2, -1], dtype=dtype)
+        exp_neg = orig_2d.copy()
+        exp_neg[neg_r, neg_c] = np.array([11.0, 22.0], dtype=np.float32)
+        res = jt.setitem(
+            jt.array(orig_2d), (_idx(neg_r), _idx(neg_c)), jt.array(np.array([11.0, 22.0], dtype=np.float32))
+        )
+        np.testing.assert_array_equal(res.numpy(), exp_neg)
+
+        # 8. Empty selections: (0,) + (0,), (0,) + (1,), and trailing zero-length axis.
+        empty0 = _idx(np.empty((0,), dtype=dtype))
+        one0 = _idx(np.array([0], dtype=dtype))
+        res_e1 = jt.setitem(jt.array(orig_2d), (empty0, empty0), jt.empty((0,), dtype="float32"))
+        np.testing.assert_array_equal(res_e1.numpy(), orig_2d)
+        res_e2 = jt.setitem(jt.array(orig_2d), (empty0, one0), jt.empty((0,), dtype="float32"))
+        np.testing.assert_array_equal(res_e2.numpy(), orig_2d)
+        zero_trail = jt.empty((3, 4, 0), dtype="float32")
+        res_e3 = jt.setitem(zero_trail, (_idx([0, 2]), _idx([1, 3])), jt.empty((2, 0), dtype="float32"))
+        assert tuple(res_e3.shape) == (3, 4, 0)
+
+        # 9. Invalid shapes, invalid dtypes, and out-of-range Python int indices.
+        bad_r = _idx([0, 1])
+        bad_c = _idx([0, 1, 2])
+        with pytest.raises(ValueError, match="broadcast"):
+            jt.setitem(jt.array(orig_3d), (bad_r, bad_c, slice(None)), jt.zeros((2, 5), dtype="float32"))
+        with pytest.raises(ValueError, match="broadcast"):
+            jt.setitem(jt.array(orig_2d), (bad_r, bad_c), jt.zeros((2,), dtype="float32"))
+        with pytest.raises(ValueError, match="broadcast"):
+            jt.setitem(jt.array(orig_2d), (empty0, bad_r), jt.empty((0,), dtype="float32"))
+        with pytest.raises(ValueError, match="broadcast"):
+            jt.setitem(jt.array(orig_2d), (_idx(rows), _idx(cols)), jt.zeros((2, 2), dtype="float32"))
+        # Directional RHS mismatch must fail even on empty/size-1 selections (Astra P1 #1)
+        x_tail1 = jt.zeros((4, 3, 1), dtype="float32")
+        with pytest.raises(ValueError, match="broadcast"):
+            jt.setitem(x_tail1, (empty0, one0), jt.ones((0, 2), dtype="float32"))
+        with pytest.raises(ValueError, match="broadcast"):
+            jt.setitem(x_tail1, (one0, one0), jt.ones((1, 2), dtype="float32"))
+        with pytest.raises(IndexError, match="integer or boolean"):
+            jt.setitem(
+                jt.array(orig_2d),
+                (jt.array(np.array([0], dtype=np.uint64), dtype="uint64"), 0),
+                jt.zeros((1,), dtype="float32"),
+            )
+        with pytest.raises(IndexError, match="integer or boolean"):
+            jt.setitem(
+                jt.array(orig_2d),
+                (jt.array(np.array([0.75], dtype=np.float32)), 0),
+                jt.zeros((1,), dtype="float32"),
+            )
+        for bad_int in (99, -99, 4294967296):
+            with pytest.raises(IndexError, match="out of bounds"):
+                jt.setitem(jt.array(orig_2d), (_idx(rows), bad_int), jt.zeros((2,), dtype="float32"))
+    assert jt.core.backend_fallback_count() == before_fallbacks
+
+
+def test_acl_setitem_paired_and_mixed_advanced_index_backward():
+    if not _test_capability.check_accelerator("acl", backend=jt).enabled:
+        pytest.skip("ACL backend is unavailable")
+    from jittor._runtime.fallback import forbid_backend_fallbacks
+
+    rng = np.random.default_rng(18799)
+    cases = [
+        # (shape, index_spec, val_shape, oracle_fn)
+        (
+            (4, 3, 5),
+            (np.array([0, 2], dtype=np.int32), np.array([1, 2], dtype=np.int32), slice(None)),
+            (2, 5),
+        ),
+        # Redundant leading singleton dims on RHS (Astra P1 #1)
+        (
+            (4, 3),
+            (np.array([0, 1], dtype=np.int32), np.array([0, 1], dtype=np.int32)),
+            (1, 2),
+        ),
+        (
+            (4, 3, 5),
+            (np.array([0, 2], dtype=np.int32), np.array([1, 2], dtype=np.int32), slice(None)),
+            (1, 2, 5),
+        ),
+        (
+            (4, 3, 5),
+            (np.array([0, 2], dtype=np.int32), np.array([1, 2], dtype=np.int32), slice(None)),
+            (1, 1, 5),
+        ),
+        (
+            (4, 3),
+            (np.array([1, 3], dtype=np.int32), 0),
+            (2,),
+        ),
+        (
+            (2, 4, 3),
+            (slice(None), np.array([0, 2], dtype=np.int32), np.array([1, 2], dtype=np.int32)),
+            (2, 2),
+        ),
+        (
+            (4, 3, 5),
+            (np.array([0, 2], dtype=np.int32), slice(None), np.array([1, 4], dtype=np.int32)),
+            (2, 3),
+        ),
+        # Broadcastable 2-D indices (2, 1) and (1, 3) with RHS broadcast reduction
+        (
+            (4, 5, 2),
+            (np.array([[0], [3]], dtype=np.int32), np.array([[1, 2, 4]], dtype=np.int32), slice(None)),
+            (1, 3, 2),
+        ),
+        # 0-D scalar Vars
+        (
+            (4, 3),
+            (np.array(2, dtype=np.int32), np.array(1, dtype=np.int32)),
+            (),
+        ),
+        # Empty index selection
+        (
+            (4, 3),
+            (np.empty((0,), dtype=np.int32), np.empty((0,), dtype=np.int32)),
+            (0,),
+        ),
+    ]
+    before_fallbacks = jt.core.backend_fallback_count()
+    with jt.flag_scope(use_cuda=1), forbid_backend_fallbacks():
+        for shape, np_index, val_shape in cases:
+            base_np = rng.standard_normal(shape).astype(np.float32)
+            val_np = rng.standard_normal(val_shape).astype(np.float32)
+            weight_np = rng.standard_normal(shape).astype(np.float32)
+
+            exp_out = base_np.copy()
+            exp_out[np_index] = val_np
+            exp_base_grad = weight_np.copy()
+            exp_base_grad[np_index] = 0.0
+            raw_val_grad = weight_np[np_index]
+            exp_val_grad = _oracle_reduce_rhs_grad(raw_val_grad, val_shape)
+
+            jt_index = tuple(
+                jt.array(item, dtype="int32") if isinstance(item, np.ndarray) else item
+                for item in np_index
+            )
+            base = jt.array(base_np).start_grad()
+            val = jt.array(val_np).start_grad()
+            weight = jt.array(weight_np)
+            out = jt.setitem(base, jt_index, val)
+            base_grad, val_grad = jt.grad((out * weight).sum(), [base, val])
+            out_np, bg_np, vg_np = jt.fetch_sync([out, base_grad, val_grad])
+            assert bg_np.shape == base_np.shape
+            assert vg_np.shape == val_shape
+            np.testing.assert_allclose(out_np, exp_out, atol=1e-5, rtol=1e-5)
+            np.testing.assert_allclose(bg_np, exp_base_grad, atol=1e-5, rtol=1e-5)
+            np.testing.assert_allclose(vg_np, exp_val_grad, atol=1e-5, rtol=1e-5)
+
+        # Scalar index separated by `:` backward (PyTorch axis order)
+        base_4d = rng.standard_normal((3, 4, 5, 6)).astype(np.float32)
+        val_4d = rng.standard_normal((3, 2, 5)).astype(np.float32)
+        weight_4d = rng.standard_normal((3, 4, 5, 6)).astype(np.float32)
+        rows_np = np.array([1, 3], dtype=np.int32)
+        exp_out_4d = base_4d.copy()
+        exp_out_4d[:, :, :, 0][:, rows_np, :] = val_4d
+        exp_bg_4d = weight_4d.copy()
+        exp_bg_4d[:, :, :, 0][:, rows_np, :] = 0.0
+        exp_vg_4d = weight_4d[:, :, :, 0][:, rows_np, :]
+        b4 = jt.array(base_4d).start_grad()
+        v4 = jt.array(val_4d).start_grad()
+        o4 = jt.setitem(b4, (slice(None), jt.array(rows_np, dtype="int32"), slice(None), 0), v4)
+        bg4, vg4 = jt.grad((o4 * jt.array(weight_4d)).sum(), [b4, v4])
+        o4_np, bg4_np, vg4_np = jt.fetch_sync([o4, bg4, vg4])
+        np.testing.assert_allclose(o4_np, exp_out_4d, atol=1e-5, rtol=1e-5)
+        np.testing.assert_allclose(bg4_np, exp_bg_4d, atol=1e-5, rtol=1e-5)
+        np.testing.assert_allclose(vg4_np, exp_vg_4d, atol=1e-5, rtol=1e-5)
+
+        # Index holder reassignment after synchronized forward must not cause
+        # base_grad and val_grad to disagree (Astra P1 #3).
+        base_m = rng.standard_normal((4, 3)).astype(np.float32)
+        val_m = rng.standard_normal((2,)).astype(np.float32)
+        weight_m = rng.standard_normal((4, 3)).astype(np.float32)
+        r_orig = np.array([0, 2], dtype=np.int32)
+        c_orig = np.array([1, 2], dtype=np.int32)
+        rows_var = jt.array(r_orig, dtype="int32")
+        cols_var = jt.array(c_orig, dtype="int32")
+        bm = jt.array(base_m).start_grad()
+        vm = jt.array(val_m).start_grad()
+        om = jt.setitem(bm, (rows_var, cols_var), vm)
+        om.sync()
+        rows_var.assign(jt.array(np.array([1, 3], dtype=np.int32), dtype="int32"))
+        rows_var.sync()
+        bgm, vgm = jt.grad((om * jt.array(weight_m)).sum(), [bm, vm])
+        bgm_np, vgm_np = jt.fetch_sync([bgm, vgm])
+        exp_bgm = weight_m.copy()
+        exp_bgm[r_orig, c_orig] = 0.0
+        exp_vgm = weight_m[r_orig, c_orig]
+        np.testing.assert_allclose(bgm_np, exp_bgm, atol=1e-5, rtol=1e-5)
+        np.testing.assert_allclose(vgm_np, exp_vgm, atol=1e-5, rtol=1e-5)
+    assert jt.core.backend_fallback_count() == before_fallbacks
+
+
+@pytest.mark.parametrize("bad_row", [4294967296, -5])
+def test_acl_setitem_rejects_out_of_range_int64_and_negative_indices(bad_row):
+    if not _test_capability.check_accelerator("acl", backend=jt).enabled:
+        pytest.skip("ACL backend is unavailable")
+    from _helpers.child_process import run_python_child
+
+    code = "; ".join([
+        "import numpy as np, jittor as jt",
+        "jt.flags.use_cuda = 1",
+        "jt.flags.no_grad = 1",
+        "x = jt.array(np.arange(12, dtype=np.float32).reshape(4, 3))",
+        "r_ok = jt.array(np.array([0, 2], dtype=np.int64), dtype='int64')",
+        "c_ok = jt.array(np.array([1, 2], dtype=np.int64), dtype='int64')",
+        "v_ok = jt.array(np.array([7.0, 8.0], dtype=np.float32))",
+        "ok_out = jt.setitem(x, (r_ok, c_ok), v_ok).numpy()",
+        "assert ok_out[0, 1] == 7.0 and ok_out[2, 2] == 8.0",
+        "print('READY_FOR_OOB', flush=True)",
+        f"r_bad = jt.array(np.array([{bad_row}], dtype=np.int64), dtype='int64')",
+        "c_one = jt.array(np.array([1], dtype=np.int64), dtype='int64')",
+        "v_one = jt.array(np.array([99.0], dtype=np.float32))",
+        "jt.setitem(x, (r_bad, c_one), v_one).numpy()",
+    ])
+    proc = run_python_child(["-c", code], timeout=120, crash_isolated=True)
+    combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    assert "READY_FOR_OOB" in (proc.stdout or ""), f"child failed before OOB check:\n{combined}"
+    assert proc.returncode != 0, f"expected out-of-range index {bad_row} to fail:\n{combined}"
+    assert any(
+        token in combined
+        for token in ("Index out of range", "exceeds bounds", "index_check", "507035")
+    ), f"unexpected failure diagnostic for {bad_row}:\n{combined}"
+
+
 @pytest.mark.parametrize("case", ["column", "middle", "leading", "two_integer_axes"])
 @pytest.mark.parametrize("dtype", ["bool", "int8", "int32", "float32"])
 def test_acl_integer_axis_assignment_preserves_inputs(case, dtype):
