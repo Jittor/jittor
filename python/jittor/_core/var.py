@@ -364,11 +364,16 @@ Var.device = property(_logical_device_spelling)
 
 def float_auto(x):
     import jittor as jt
-    if jt.flags.amp_reg & amp_flags.prefer32:
+    register = jt.flags.amp_reg
+    if register and _jittor_dtype_name(x.dtype) == "float64":
+        from jittor._runtime.amp_context import torch_autocast_active
+        if torch_autocast_active():
+            return x
+    if register & amp_flags.prefer32:
         return x.float32()
-    if jt.flags.amp_reg & amp_flags.prefer_bfloat16:
+    if register & amp_flags.prefer_bfloat16:
         return x.bfloat16()
-    if jt.flags.amp_reg & amp_flags.prefer16:
+    if register & amp_flags.prefer16:
         return x.float16()
     return x.float32()
 
