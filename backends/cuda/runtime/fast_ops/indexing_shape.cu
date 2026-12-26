@@ -31,43 +31,101 @@ static inline uint16_t host_f32_to_bf16_bits_idx(float v) {
     return static_cast<uint16_t>((u + rounding_bias) >> 16);
 }
 
+__device__ __forceinline__ unsigned int atomic_load_relaxed_u32(const unsigned int* addr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && (defined(__LP64__) || defined(_WIN64))
+    unsigned int val;
+    asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(val) : "l"(addr));
+    return val;
+#else
+    // Pre-sm_70 lacks PTX ld.relaxed.gpu; seeding CAS with 0u avoids ordinary
+    // concurrent loads (data-race-free under the CUDA memory model) and succeeds
+    // in a single CAS on zero-initialized gradient buffers.
+    (void)addr;
+    return 0u;
+#endif
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+__device__ __forceinline__ unsigned short atomic_load_relaxed_u16(const unsigned short* addr) {
+#if defined(__LP64__) || defined(_WIN64)
+    unsigned short val;
+    asm volatile("ld.relaxed.gpu.global.u16 %0, [%1];" : "=h"(val) : "l"(addr));
+    return val;
+#else
+    (void)addr;
+    return 0u;
+#endif
+}
+#endif
+
 template <int DTYPE>
+__device__ __forceinline__ float round_to_16f(float x) {
+    if constexpr (DTYPE == 2) return bf16_bits_to_f32(f32_to_bf16_bits(x));
+    else return fp16_bits_to_f32(f32_to_fp16_bits(x));
+}
+
+// Adds an FP32-accumulated scalar delta into a single 16-bit lane in FP32
+// before narrowing, using native 16-bit atomicCAS on sm_70+ so odd-sized
+// 16-bit tensors never perform out-of-bounds 32-bit accesses.
+template <int DTYPE>
+__device__ __forceinline__ void atomic_add_scalar_16f_f32cas(void* base, int64_t idx, float delta) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    unsigned short* addr = static_cast<unsigned short*>(base) + idx;
+    unsigned short old = atomic_load_relaxed_u16(addr), assumed;
+    do {
+        assumed = old;
+        float oval = (DTYPE == 2) ? bf16_bits_to_f32(assumed) : fp16_bits_to_f32(assumed);
+        unsigned short next = (DTYPE == 2) ? f32_to_bf16_bits(oval + delta) : f32_to_fp16_bits(oval + delta);
+        old = atomicCAS(addr, assumed, next);
+    } while (assumed != old);
+#else
+    uintptr_t byte_addr = reinterpret_cast<uintptr_t>(static_cast<uint16_t*>(base) + idx);
+    unsigned int* aligned = reinterpret_cast<unsigned int*>(byte_addr & ~uintptr_t(3));
+    unsigned int shift = static_cast<unsigned int>((byte_addr & 2u) << 3);
+    unsigned int old = atomic_load_relaxed_u32(aligned), assumed;
+    do {
+        assumed = old;
+        uint16_t obits = static_cast<uint16_t>((assumed >> shift) & 0xffffu);
+        float oval = (DTYPE == 2) ? bf16_bits_to_f32(obits) : fp16_bits_to_f32(obits);
+        uint16_t nbits = (DTYPE == 2) ? f32_to_bf16_bits(oval + delta) : f32_to_fp16_bits(oval + delta);
+        unsigned int next = (assumed & ~(0xffffu << shift)) | (static_cast<unsigned int>(nbits) << shift);
+        old = atomicCAS(aligned, assumed, next);
+    } while (assumed != old);
+#endif
+}
+
+template <int DTYPE, bool CHECK_RANGE = true>
 __device__ __forceinline__ void atomic_add_elem(void* base, int64_t idx, float delta) {
     if constexpr (DTYPE == 0) {
         atomicAdd(static_cast<float*>(base) + idx, delta);
     } else if constexpr (DTYPE == 1) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-        atomicAdd(static_cast<__half*>(base) + idx, __float2half(delta));
+        if constexpr (CHECK_RANGE) {
+            uint16_t hbits = f32_to_fp16_bits(delta);
+            if (isfinite(delta) && fp16_bits_to_f32(hbits) != delta) {
+                atomic_add_scalar_16f_f32cas<1>(base, idx, delta);
+                return;
+            }
+            __half h;
+            memcpy(&h, &hbits, sizeof(h));
+            atomicAdd(static_cast<__half*>(base) + idx, h);
+        } else {
+            atomicAdd(static_cast<__half*>(base) + idx, __float2half(delta));
+        }
 #else
-        uintptr_t addr = reinterpret_cast<uintptr_t>(static_cast<uint16_t*>(base) + idx);
-        unsigned int* aligned = reinterpret_cast<unsigned int*>(addr & ~uintptr_t(3));
-        unsigned int shift = static_cast<unsigned int>((addr & 2u) << 3);
-        unsigned int old = *aligned, assumed;
-        do {
-            assumed = old;
-            uint16_t hbits = static_cast<uint16_t>((assumed >> shift) & 0xffffu);
-            float val = fp16_bits_to_f32(hbits) + delta;
-            uint16_t nbits = f32_to_fp16_bits(val);
-            unsigned int next = (assumed & ~(0xffffu << shift)) | (static_cast<unsigned int>(nbits) << shift);
-            old = atomicCAS(aligned, assumed, next);
-        } while (assumed != old);
+        atomic_add_scalar_16f_f32cas<1>(base, idx, delta);
 #endif
     } else if constexpr (DTYPE == 2) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        if constexpr (CHECK_RANGE) {
+            if (isfinite(delta) && ((__float_as_uint(delta) & 0xffffu) != 0u)) {
+                atomic_add_scalar_16f_f32cas<2>(base, idx, delta);
+                return;
+            }
+        }
         atomicAdd(static_cast<__nv_bfloat16*>(base) + idx, __float2bfloat16(delta));
 #else
-        uintptr_t addr = reinterpret_cast<uintptr_t>(static_cast<uint16_t*>(base) + idx);
-        unsigned int* aligned = reinterpret_cast<unsigned int*>(addr & ~uintptr_t(3));
-        unsigned int shift = static_cast<unsigned int>((addr & 2u) << 3);
-        unsigned int old = *aligned, assumed;
-        do {
-            assumed = old;
-            uint16_t bbits = static_cast<uint16_t>((assumed >> shift) & 0xffffu);
-            float val = bf16_bits_to_f32(bbits) + delta;
-            uint16_t nbits = f32_to_bf16_bits(val);
-            unsigned int next = (assumed & ~(0xffffu << shift)) | (static_cast<unsigned int>(nbits) << shift);
-            old = atomicCAS(aligned, assumed, next);
-        } while (assumed != old);
+        atomic_add_scalar_16f_f32cas<2>(base, idx, delta);
 #endif
     } else if constexpr (DTYPE == 3) {
         atomicAdd(static_cast<int*>(base) + idx, static_cast<int>(delta));
@@ -194,12 +252,30 @@ __device__ __forceinline__ int64_t fast_bounded_index(
 ) {
     int64_t w = v < 0 ? v + size : v;
     if (w < 0 || w >= size) {
-        if (fault && atomicCAS(&fault->claimed, 0, 1) == 0) {
-            fault->index = v;
-            fault->size = size;
-            __threadfence_system();
-            fault->dim = dim;
-            __threadfence_system();
+        if (fault) {
+            // Elect one lane per faulting warp so intra-warp threads never spin
+            // against each other; losing warps perform a bounded best-effort wait
+            // for fault->dim publication so the host usually gets full diagnostics,
+            // while bounds enforcement via __trap() remains unconditional.
+            const unsigned mask = __activemask();
+            const int leader = __ffs(mask) - 1;
+            if ((static_cast<int>(threadIdx.x) & 31) == leader) {
+                if (atomicCAS(&fault->claimed, 0, 1) == 0) {
+                    fault->index = v;
+                    fault->size = size;
+                    __threadfence_system();
+                    atomicExch(&fault->dim, dim);
+                    __threadfence_system();
+                } else {
+                    for (int spin = 0; spin < 4096; ++spin) {
+                        if (atomicAdd(&fault->dim, 0) >= 0) break;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+                        __nanosleep(64);
+#endif
+                    }
+                }
+            }
+            __syncwarp(mask);
         } else if (!Mapped) {
             printf("[jittor] index %lld is out of bounds for dimension %d "
                    "with size %lld\n", (long long)v, dim, (long long)size);
@@ -468,6 +544,1184 @@ __global__ void k_index_add_t(
             atomic_add_elem<DTYPE>(out, dst_idx, v);
         }
     }
+}
+
+
+// Adds FP32-accumulated deltas (a0, a1) directly into an aligned 16-bit pair
+// in FP32 before narrowing, avoiding intermediate FP16/BF16 overflow and
+// catastrophic cancellation when merging duplicate contributions.
+template <int DTYPE>
+__device__ __forceinline__ void atomic_add_pair_16f_f32cas(void* base, int64_t pair_idx, float a0, float a1) {
+    unsigned int* addr = static_cast<unsigned int*>(base) + pair_idx;
+    unsigned int old = atomic_load_relaxed_u32(addr), assumed;
+    do {
+        assumed = old;
+        float o0, o1;
+        unpack_pair_16f<DTYPE == 2>(assumed, o0, o1);
+        unsigned int next = pack_pair_16f<DTYPE == 2>(o0 + a0, o1 + a1);
+        old = atomicCAS(addr, assumed, next);
+    } while (assumed != old);
+}
+
+template <int DTYPE>
+__device__ __forceinline__ void atomic_add_pair_16f(void* base, int64_t pair_idx, float a0, float a1) {
+    if constexpr (DTYPE == 1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        uint16_t h0 = f32_to_fp16_bits(a0);
+        uint16_t h1 = f32_to_fp16_bits(a1);
+        if ((isfinite(a0) && fp16_bits_to_f32(h0) != a0) ||
+            (isfinite(a1) && fp16_bits_to_f32(h1) != a1)) {
+            atomic_add_pair_16f_f32cas<1>(base, pair_idx, a0, a1);
+        } else {
+            uint32_t packed = static_cast<uint32_t>(h0) | (static_cast<uint32_t>(h1) << 16);
+            __half2 h2;
+            memcpy(&h2, &packed, sizeof(h2));
+            atomicAdd(static_cast<__half2*>(base) + pair_idx, h2);
+        }
+#else
+        atomic_add_pair_16f_f32cas<1>(base, pair_idx, a0, a1);
+#endif
+    } else if constexpr (DTYPE == 2) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        if ((isfinite(a0) && ((__float_as_uint(a0) & 0xffffu) != 0u)) ||
+            (isfinite(a1) && ((__float_as_uint(a1) & 0xffffu) != 0u))) {
+            atomic_add_pair_16f_f32cas<2>(base, pair_idx, a0, a1);
+        } else {
+            uint32_t packed = pack_pair_16f<true>(a0, a1);
+            __nv_bfloat162 b2;
+            memcpy(&b2, &packed, sizeof(b2));
+            atomicAdd(static_cast<__nv_bfloat162*>(base) + pair_idx, b2);
+        }
+#else
+        atomic_add_pair_16f_f32cas<2>(base, pair_idx, a0, a1);
+#endif
+    }
+}
+
+template <int DTYPE>
+__device__ __forceinline__ void atomic_add_raw_pair_16f(void* base, int64_t didx, uint32_t pair) {
+    if constexpr (DTYPE == 1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        __half2 h2;
+        memcpy(&h2, &pair, sizeof(h2));
+        atomicAdd(static_cast<__half2*>(base) + didx, h2);
+#else
+        float f0, f1;
+        unpack_pair_16f<false>(pair, f0, f1);
+        atomic_add_pair_16f_f32cas<1>(base, didx, f0, f1);
+#endif
+    } else {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        __nv_bfloat162 b2;
+        memcpy(&b2, &pair, sizeof(b2));
+        atomicAdd(static_cast<__nv_bfloat162*>(base) + didx, b2);
+#else
+        float f0, f1;
+        unpack_pair_16f<true>(pair, f0, f1);
+        atomic_add_pair_16f_f32cas<2>(base, didx, f0, f1);
+#endif
+    }
+}
+
+// Chunk-local duplicate-aggregating FP16/BF16 index_add kernel (inner >= 64, idx_len >= 16).
+// Each CTA processes one (o, chunk) of r_chunk <= 128 rows across 64 column lanes (VEC2=true
+// handles 128 elements/tile via 32-bit packed loads and atomics; VEC2=false handles scalar
+// or unaligned/odd-sized outputs with CHECK_BOUNDARY skipping edge slots handled by
+// k_index_add_16f_edge_t). A 512-entry shared hash probe triggers bitonic sort + run-length
+// FP32 accumulation whenever >= 5 rows in the chunk map to the same hash bucket, reducing
+// per-target atomic contention and narrow-precision rounding error locally within each
+// r_chunk-row chunk (not across chunks). Non-finite chunk subtotals fall back per-lane to
+// element-by-element atomic adds so finite cancellation results never regress to +/-Inf.
+template <int DTYPE, typename IdxT, bool VEC2, bool CHECK_BOUNDARY = false>
+__global__ __launch_bounds__(256, 4) void k_index_add_chunk_agg_t(
+    const IdxT* __restrict__ idxp, const void* __restrict__ srcp, void* __restrict__ out,
+    int64_t outer, int64_t x_dim, int64_t idx_len, int64_t inner,
+    float alpha_f, int r_chunk, int dim, IndexFault* fault,
+    int64_t skip_lo = -1, int64_t skip_hi = -1
+) {
+    static_assert(!CHECK_BOUNDARY || !VEC2, "CHECK_BOUNDARY requires scalar VEC2=false");
+    __shared__ uint32_t s_orig_ti[128];
+    __shared__ uint32_t s_ti[128];
+    __shared__ uint16_t s_row[128];
+    __shared__ uint16_t s_run_start[129];
+    union Scratch {
+        int hash[512];
+        struct {
+            float c0[4][64];
+            float c1[4][64];
+        } red;
+    };
+    __shared__ Scratch smem;
+    __shared__ int s_warp_cnt[4];
+    __shared__ int s_hot_dup;
+    __shared__ int s_n_runs;
+
+    const int tid = threadIdx.x;
+    const int lane_r = tid >> 6;
+    const int c_off = tid & 63;
+    const int64_t vec_cols = VEC2 ? (inner >> 1) : inner;
+    const int64_t n_chunks = (idx_len + r_chunk - 1) / r_chunk;
+    const int64_t total_work = outer * n_chunks;
+    const bool has_alpha = (alpha_f != 1.0f);
+
+    for (int64_t work = blockIdx.y; work < total_work; work += gridDim.y) {
+        const int64_t o = work / n_chunks;
+        const int64_t chunk = work - o * n_chunks;
+        const int64_t r0 = chunk * r_chunk;
+        const int cnt = static_cast<int>(
+            (idx_len - r0 < r_chunk) ? (idx_len - r0) : static_cast<int64_t>(r_chunk));
+        const int64_t dst_outer_base = o * x_dim * vec_cols;
+
+        if (tid < cnt) {
+            const int64_t ti = fast_bounded_index(static_cast<int64_t>(idxp[r0 + tid]), x_dim, dim, fault);
+            s_orig_ti[tid] = static_cast<uint32_t>(ti);
+        }
+        smem.hash[tid] = 0;
+        smem.hash[tid + 256] = 0;
+        if (tid == 0) s_hot_dup = 0;
+        __syncthreads();
+
+        if (tid < cnt) {
+            const uint32_t h = (s_orig_ti[tid] * 2654435761u) >> 23;
+            if (atomicAdd(&smem.hash[h], 1) == 4) {
+                atomicExch(&s_hot_dup, 1);
+            }
+        }
+        __syncthreads();
+
+        const int hot_dup = s_hot_dup;
+        int n_runs = 0;
+        if (hot_dup && cnt >= 2) {
+            int sort_n = 1;
+            while (sort_n < cnt) sort_n <<= 1;
+            if (tid < sort_n) {
+                if (tid < cnt) {
+                    s_ti[tid] = s_orig_ti[tid];
+                    s_row[tid] = static_cast<uint16_t>(tid);
+                } else {
+                    s_ti[tid] = 0xffffffffu;
+                    s_row[tid] = 0xffffu;
+                }
+            }
+            __syncthreads();
+
+            const int half = sort_n >> 1;
+            for (int k = 2; k <= sort_n; k <<= 1) {
+                for (int j = k >> 1; j > 0; j >>= 1) {
+                    if (tid < half) {
+                        const int mask = j - 1;
+                        const int lo = ((tid & ~mask) << 1) + (tid & mask);
+                        const int hi = lo + j;
+                        const uint32_t a = s_ti[lo];
+                        const uint32_t b = s_ti[hi];
+                        const uint16_t ra = s_row[lo];
+                        const uint16_t rb = s_row[hi];
+                        const bool asc = ((lo & k) == 0);
+                        const bool swap = (a != b) ? (asc ? (a > b) : (a < b))
+                                                   : (asc ? (ra > rb) : (ra < rb));
+                        if (swap) {
+                            s_ti[lo] = b;
+                            s_ti[hi] = a;
+                            s_row[lo] = rb;
+                            s_row[hi] = ra;
+                        }
+                    }
+                    __syncthreads();
+                }
+            }
+
+            if (tid < 128) {
+                const int w = tid >> 5;
+                const int lane = tid & 31;
+                const bool is_start = (tid < cnt) && (tid == 0 || s_ti[tid] != s_ti[tid - 1]);
+                const unsigned m = __ballot_sync(0xffffffffu, is_start);
+                if (lane == 0) s_warp_cnt[w] = __popc(m);
+            }
+            __syncthreads();
+            if (tid < 128) {
+                const int w = tid >> 5;
+                const int lane = tid & 31;
+                const bool is_start = (tid < cnt) && (tid == 0 || s_ti[tid] != s_ti[tid - 1]);
+                const unsigned m = __ballot_sync(0xffffffffu, is_start);
+                if (is_start) {
+                    int off = 0;
+                    if (w > 0) off += s_warp_cnt[0];
+                    if (w > 1) off += s_warp_cnt[1];
+                    if (w > 2) off += s_warp_cnt[2];
+                    off += __popc(m & ((1u << lane) - 1u));
+                    s_run_start[off] = static_cast<uint16_t>(tid);
+                }
+            }
+            if (tid == 0) {
+                const int nr = s_warp_cnt[0] + s_warp_cnt[1] + s_warp_cnt[2] + s_warp_cnt[3];
+                s_n_runs = nr;
+                s_run_start[nr] = static_cast<uint16_t>(cnt);
+            }
+            __syncthreads();
+            n_runs = s_n_runs;
+        }
+
+        const int64_t src_chunk_base = (o * idx_len + r0) * vec_cols;
+
+        for (int64_t col_base = static_cast<int64_t>(blockIdx.x) * 64;
+             col_base < vec_cols;
+             col_base += static_cast<int64_t>(gridDim.x) * 64) {
+            const int64_t col = col_base + c_off;
+            const bool col_valid = (col < vec_cols);
+            const int64_t src_col = src_chunk_base + col;
+            const int64_t dst_col = dst_outer_base + col;
+
+            if (!hot_dup || n_runs == 0) {
+                if (col_valid) {
+                    #pragma unroll 1
+                    for (int i = lane_r; i < cnt; i += 4) {
+                        const uint32_t ti = s_orig_ti[i];
+                        const int64_t sidx = src_col + static_cast<int64_t>(i) * vec_cols;
+                        const int64_t didx = dst_col + static_cast<int64_t>(ti) * vec_cols;
+                        if constexpr (VEC2) {
+                            uint32_t pair = static_cast<const uint32_t*>(srcp)[sidx];
+                            if (has_alpha) {
+                                float f0, f1;
+                                unpack_pair_16f<DTYPE == 2>(pair, f0, f1);
+                                atomic_add_pair_16f<DTYPE>(out, didx, f0 * alpha_f, f1 * alpha_f);
+                            } else {
+                                atomic_add_raw_pair_16f<DTYPE>(out, didx, pair);
+                            }
+                        } else {
+                            if constexpr (CHECK_BOUNDARY) {
+                                if (didx == skip_lo || didx == skip_hi) continue;
+                            }
+                            float v = load_elem_f32<DTYPE>(srcp, sidx);
+                            if (has_alpha) {
+                                atomic_add_elem<DTYPE, true>(out, didx, v * alpha_f);
+                            } else {
+                                atomic_add_elem<DTYPE, false>(out, didx, v);
+                            }
+                        }
+                    }
+                }
+            } else if (CHECK_BOUNDARY || n_runs >= 4) {
+                if (col_valid) {
+                    #pragma unroll 1
+                    for (int r = lane_r; r < n_runs; r += 4) {
+                        const int rs = static_cast<int>(s_run_start[r]);
+                        const uint32_t ti = s_ti[rs];
+                        const int re = static_cast<int>(s_run_start[r + 1]);
+                        const int64_t didx = dst_col + static_cast<int64_t>(ti) * vec_cols;
+                        if constexpr (VEC2) {
+                            if (re - rs == 1) {
+                                const int64_t sidx = src_col + static_cast<int64_t>(s_row[rs]) * vec_cols;
+                                uint32_t pair = static_cast<const uint32_t*>(srcp)[sidx];
+                                if (has_alpha) {
+                                    float f0, f1;
+                                    unpack_pair_16f<DTYPE == 2>(pair, f0, f1);
+                                    atomic_add_pair_16f<DTYPE>(out, didx, f0 * alpha_f, f1 * alpha_f);
+                                } else {
+                                    atomic_add_raw_pair_16f<DTYPE>(out, didx, pair);
+                                }
+                            } else {
+                                float acc0 = 0.0f, acc1 = 0.0f;
+                                #pragma unroll 1
+                                for (int i = rs; i < re; ++i) {
+                                    const int64_t sidx = src_col + static_cast<int64_t>(s_row[i]) * vec_cols;
+                                    uint32_t pair = static_cast<const uint32_t*>(srcp)[sidx];
+                                    float f0, f1;
+                                    unpack_pair_16f<DTYPE == 2>(pair, f0, f1);
+                                    if (has_alpha) { f0 = __fmul_rn(f0, alpha_f); f1 = __fmul_rn(f1, alpha_f); }
+                                    acc0 = __fadd_rn(acc0, f0);
+                                    acc1 = __fadd_rn(acc1, f1);
+                                }
+                                if (isfinite(acc0) && isfinite(acc1)) {
+                                    atomic_add_pair_16f_f32cas<DTYPE>(out, didx, acc0, acc1);
+                                } else {
+                                    if (isfinite(acc0)) {
+                                        atomic_add_scalar_16f_f32cas<DTYPE>(out, didx * 2, acc0);
+                                    } else {
+                                        #pragma unroll 1
+                                        for (int i = rs; i < re; ++i) {
+                                            const int64_t sidx = src_col + static_cast<int64_t>(s_row[i]) * vec_cols;
+                                            uint32_t pair = static_cast<const uint32_t*>(srcp)[sidx];
+                                            float f0, f1;
+                                            unpack_pair_16f<DTYPE == 2>(pair, f0, f1);
+                                            if (has_alpha) f0 *= alpha_f;
+                                            atomic_add_elem<DTYPE>(out, didx * 2, f0);
+                                        }
+                                    }
+                                    if (isfinite(acc1)) {
+                                        atomic_add_scalar_16f_f32cas<DTYPE>(out, didx * 2 + 1, acc1);
+                                    } else {
+                                        #pragma unroll 1
+                                        for (int i = rs; i < re; ++i) {
+                                            const int64_t sidx = src_col + static_cast<int64_t>(s_row[i]) * vec_cols;
+                                            uint32_t pair = static_cast<const uint32_t*>(srcp)[sidx];
+                                            float f0, f1;
+                                            unpack_pair_16f<DTYPE == 2>(pair, f0, f1);
+                                            if (has_alpha) f1 *= alpha_f;
+                                            atomic_add_elem<DTYPE>(out, didx * 2 + 1, f1);
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            if constexpr (CHECK_BOUNDARY) {
+                                if (didx == skip_lo || didx == skip_hi) continue;
+                            }
+                            if (re - rs == 1) {
+                                const int64_t sidx = src_col + static_cast<int64_t>(s_row[rs]) * vec_cols;
+                                float v = load_elem_f32<DTYPE>(srcp, sidx);
+                                if (has_alpha) {
+                                    atomic_add_elem<DTYPE, true>(out, didx, v * alpha_f);
+                                } else {
+                                    atomic_add_elem<DTYPE, false>(out, didx, v);
+                                }
+                            } else {
+                                float acc = 0.0f;
+                                #pragma unroll 1
+                                for (int i = rs; i < re; ++i) {
+                                    const int64_t sidx = src_col + static_cast<int64_t>(s_row[i]) * vec_cols;
+                                    float v = load_elem_f32<DTYPE>(srcp, sidx);
+                                    if (has_alpha) v = __fmul_rn(v, alpha_f);
+                                    acc = __fadd_rn(acc, v);
+                                }
+                                if (isfinite(acc)) {
+                                    atomic_add_scalar_16f_f32cas<DTYPE>(out, didx, acc);
+                                } else {
+                                    #pragma unroll 1
+                                    for (int i = rs; i < re; ++i) {
+                                        const int64_t sidx = src_col + static_cast<int64_t>(s_row[i]) * vec_cols;
+                                        float v = load_elem_f32<DTYPE>(srcp, sidx);
+                                        if (has_alpha) v *= alpha_f;
+                                        atomic_add_elem<DTYPE>(out, didx, v);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                for (int r = 0; r < n_runs; ++r) {
+                    const int rs = static_cast<int>(s_run_start[r]);
+                    const uint32_t ti = s_ti[rs];
+                    const int re = static_cast<int>(s_run_start[r + 1]);
+                    const int64_t didx = dst_col + static_cast<int64_t>(ti) * vec_cols;
+                    if constexpr (VEC2) {
+                        float acc0 = 0.0f, acc1 = 0.0f;
+                        if (col_valid) {
+                            #pragma unroll 1
+                            for (int i = rs + lane_r; i < re; i += 4) {
+                                const int64_t sidx = src_col + static_cast<int64_t>(s_row[i]) * vec_cols;
+                                uint32_t pair = static_cast<const uint32_t*>(srcp)[sidx];
+                                float f0, f1;
+                                unpack_pair_16f<DTYPE == 2>(pair, f0, f1);
+                                if (has_alpha) { f0 = __fmul_rn(f0, alpha_f); f1 = __fmul_rn(f1, alpha_f); }
+                                acc0 = __fadd_rn(acc0, f0);
+                                acc1 = __fadd_rn(acc1, f1);
+                            }
+                        }
+                        smem.red.c0[lane_r][c_off] = acc0;
+                        smem.red.c1[lane_r][c_off] = acc1;
+                        __syncthreads();
+                        if (lane_r == 0 && col_valid) {
+                            const float s0 = smem.red.c0[0][c_off] + smem.red.c0[1][c_off]
+                                           + smem.red.c0[2][c_off] + smem.red.c0[3][c_off];
+                            const float s1 = smem.red.c1[0][c_off] + smem.red.c1[1][c_off]
+                                           + smem.red.c1[2][c_off] + smem.red.c1[3][c_off];
+                            if (re - rs == 1) {
+                                atomic_add_pair_16f<DTYPE>(out, didx, s0, s1);
+                            } else if (isfinite(s0) && isfinite(s1)) {
+                                atomic_add_pair_16f_f32cas<DTYPE>(out, didx, s0, s1);
+                            } else {
+                                if (isfinite(s0)) {
+                                    atomic_add_scalar_16f_f32cas<DTYPE>(out, didx * 2, s0);
+                                } else {
+                                    #pragma unroll 1
+                                    for (int i = rs; i < re; ++i) {
+                                        const int64_t sidx = src_col + static_cast<int64_t>(s_row[i]) * vec_cols;
+                                        uint32_t pair = static_cast<const uint32_t*>(srcp)[sidx];
+                                        float f0, f1;
+                                        unpack_pair_16f<DTYPE == 2>(pair, f0, f1);
+                                        if (has_alpha) f0 *= alpha_f;
+                                        atomic_add_elem<DTYPE>(out, didx * 2, f0);
+                                    }
+                                }
+                                if (isfinite(s1)) {
+                                    atomic_add_scalar_16f_f32cas<DTYPE>(out, didx * 2 + 1, s1);
+                                } else {
+                                    #pragma unroll 1
+                                    for (int i = rs; i < re; ++i) {
+                                        const int64_t sidx = src_col + static_cast<int64_t>(s_row[i]) * vec_cols;
+                                        uint32_t pair = static_cast<const uint32_t*>(srcp)[sidx];
+                                        float f0, f1;
+                                        unpack_pair_16f<DTYPE == 2>(pair, f0, f1);
+                                        if (has_alpha) f1 *= alpha_f;
+                                        atomic_add_elem<DTYPE>(out, didx * 2 + 1, f1);
+                                    }
+                                }
+                            }
+                        }
+                        __syncthreads();
+                    } else {
+                        const bool write_valid = col_valid && (!CHECK_BOUNDARY || (didx != skip_lo && didx != skip_hi));
+                        float acc = 0.0f;
+                        if (write_valid) {
+                            #pragma unroll 1
+                            for (int i = rs + lane_r; i < re; i += 4) {
+                                const int64_t sidx = src_col + static_cast<int64_t>(s_row[i]) * vec_cols;
+                                float v = load_elem_f32<DTYPE>(srcp, sidx);
+                                if (has_alpha) v = __fmul_rn(v, alpha_f);
+                                acc = __fadd_rn(acc, v);
+                            }
+                        }
+                        smem.red.c0[lane_r][c_off] = acc;
+                        __syncthreads();
+                        if (lane_r == 0 && write_valid) {
+                            const float s0 = smem.red.c0[0][c_off] + smem.red.c0[1][c_off]
+                                           + smem.red.c0[2][c_off] + smem.red.c0[3][c_off];
+                            if (re - rs == 1) {
+                                atomic_add_elem<DTYPE>(out, didx, s0);
+                            } else if (isfinite(s0)) {
+                                atomic_add_scalar_16f_f32cas<DTYPE>(out, didx, s0);
+                            } else {
+                                #pragma unroll 1
+                                for (int i = rs; i < re; ++i) {
+                                    const int64_t sidx = src_col + static_cast<int64_t>(s_row[i]) * vec_cols;
+                                    float v = load_elem_f32<DTYPE>(srcp, sidx);
+                                    if (has_alpha) v *= alpha_f;
+                                    atomic_add_elem<DTYPE>(out, didx, v);
+                                }
+                            }
+                        }
+                        __syncthreads();
+                    }
+                }
+            }
+        }
+
+        if (work + static_cast<int64_t>(gridDim.y) < total_work) {
+            __syncthreads();
+        }
+    }
+}
+
+// FastDivmod + printf-free mapped-fault scatter/scatter_add/index_add kernels.
+template <typename ElemT, typename IdxT, int N>
+__global__ __launch_bounds__(256) void k_scatter_assign_lastdim_vec_t(
+    const GatherPack<IdxT, N>* __restrict__ idxp,
+    const GatherPack<ElemT, N>* __restrict__ srcp,
+    ElemT* __restrict__ out,
+    int64_t outer, int64_t x_dim, int64_t idx_dim_n,
+    int dim, IndexFault* fault
+) {
+    const int64_t col_n = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (col_n >= idx_dim_n) return;
+    for (int64_t o = static_cast<int64_t>(blockIdx.y); o < outer; o += static_cast<int64_t>(gridDim.y)) {
+        const int64_t p = o * idx_dim_n + col_n;
+        const auto ids = idxp[p];
+        const auto vals = srcp[p];
+        ElemT* dst_row = out + o * x_dim;
+        #pragma unroll
+        for (int j = 0; j < N; ++j) {
+            const int64_t ti = fast_bounded_index<true>(static_cast<int64_t>(ids.lane[j]), x_dim, dim, fault);
+            dst_row[ti] = vals.lane[j];
+        }
+    }
+}
+
+template <int DTYPE, typename IdxT, int N, bool CHECK_BOUNDARY = false>
+__global__ __launch_bounds__(256) void k_scatter_add_lastdim_vec_t(
+    const GatherPack<IdxT, N>* __restrict__ idxp,
+    const void* __restrict__ srcp,
+    void* __restrict__ out,
+    int64_t outer, int64_t x_dim, int64_t idx_dim_n,
+    int dim, IndexFault* fault,
+    int64_t skip_lo = -1, int64_t skip_hi = -1
+) {
+    const int64_t col_n = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (col_n >= idx_dim_n) return;
+    using RawT = typename std::conditional<DTYPE == 0, float,
+                 typename std::conditional<DTYPE == 3, int32_t, uint16_t>::type>::type;
+    const auto* src_v = static_cast<const GatherPack<RawT, N>*>(srcp);
+    for (int64_t o = static_cast<int64_t>(blockIdx.y); o < outer; o += static_cast<int64_t>(gridDim.y)) {
+        const int64_t p = o * idx_dim_n + col_n;
+        const auto ids = idxp[p];
+        const auto raw = src_v[p];
+        const int64_t base = o * x_dim;
+        int64_t tis[N];
+        #pragma unroll
+        for (int j = 0; j < N; ++j) {
+            tis[j] = fast_bounded_index<true>(static_cast<int64_t>(ids.lane[j]), x_dim, dim, fault);
+        }
+        if constexpr (DTYPE == 3) {
+            #pragma unroll
+            for (int j = 0; j < N; ++j) {
+                atomicAdd(static_cast<int*>(out) + base + tis[j], static_cast<int>(raw.lane[j]));
+            }
+        } else if constexpr (DTYPE == 0) {
+            // FP32 atomics have native L2 coalescing; emit individually to avoid
+            // intermediate subtotal overflow/cancellation across matching lanes.
+            #pragma unroll
+            for (int j = 0; j < N; ++j) {
+                atomicAdd(static_cast<float*>(out) + base + tis[j], raw.lane[j]);
+            }
+        } else {
+            float vals[N];
+            #pragma unroll
+            for (int j = 0; j < N; ++j) {
+                if constexpr (DTYPE == 1) vals[j] = fp16_bits_to_f32(raw.lane[j]);
+                else vals[j] = bf16_bits_to_f32(raw.lane[j]);
+            }
+            if constexpr (CHECK_BOUNDARY) {
+                // Boundary-split launches disable pack-local FP32 merging while retaining
+                // vectorized loads so interior elements and k_scatter_add_16f_edge_t obey
+                // identical per-element narrow rounding semantics.
+                #pragma unroll
+                for (int j = 0; j < N; ++j) {
+                    const int64_t dst_idx = base + tis[j];
+                    if (dst_idx == skip_lo || dst_idx == skip_hi) continue;
+                    atomic_add_elem<DTYPE, false>(out, dst_idx, vals[j]);
+                }
+            } else {
+                // Combine any matching targets within a pack in FP32 registers and
+                // apply merged updates via FP32-CAS (falling back to per-lane updates
+                // if the FP32 subtotal itself overflows).
+                unsigned done_mask = 0u;
+                #pragma unroll
+                for (int j = 0; j < N; ++j) {
+                    if (done_mask & (1u << j)) continue;
+                    const int64_t ti = tis[j];
+                    float acc = vals[j];
+                    int count = 1;
+                    #pragma unroll
+                    for (int k = j + 1; k < N; ++k) {
+                        if (!(done_mask & (1u << k)) && tis[k] == ti) {
+                            acc += vals[k];
+                            ++count;
+                            done_mask |= (1u << k);
+                        }
+                    }
+                    if (count == 1) {
+                        atomic_add_elem<DTYPE, false>(out, base + ti, acc);
+                    } else if (isfinite(acc)) {
+                        atomic_add_scalar_16f_f32cas<DTYPE>(out, base + ti, acc);
+                    } else {
+                        atomic_add_elem<DTYPE, false>(out, base + ti, vals[j]);
+                        #pragma unroll
+                        for (int k = j + 1; k < N; ++k) {
+                            if (tis[k] == ti) {
+                                atomic_add_elem<DTYPE, false>(out, base + ti, vals[k]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+template <typename ElemT, typename IdxT>
+__global__ __launch_bounds__(256) void k_scatter_assign_fast_t(
+    const IdxT* __restrict__ idxp, const ElemT* __restrict__ srcp, ElemT* __restrict__ out,
+    uint32_t total, uint32_t x_dim, FastDivmod idx_di_dm, FastDivmod inner_dm,
+    int dim, IndexFault* fault
+) {
+    const uint32_t inner = inner_dm.d;
+    const int64_t x_di = static_cast<int64_t>(x_dim) * static_cast<int64_t>(inner);
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    for (uint64_t pos64 = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         pos64 < static_cast<uint64_t>(total);
+         pos64 += stride) {
+        const uint32_t pos = static_cast<uint32_t>(pos64);
+        uint32_t rem = 0, inn = 0;
+        const uint32_t o = fast_divmod_u32(pos, idx_di_dm, rem);
+        if (inner > 1) fast_divmod_u32(rem, inner_dm, inn);
+        const int64_t ti = fast_bounded_index<true>(static_cast<int64_t>(idxp[pos]), x_dim, dim, fault);
+        const int64_t dst_idx = static_cast<int64_t>(o) * x_di + ti * static_cast<int64_t>(inner) + inn;
+        out[dst_idx] = srcp[pos];
+    }
+}
+
+template <int DTYPE, typename IdxT>
+__global__ __launch_bounds__(256) void k_scatter_add_fast_t(
+    const IdxT* __restrict__ idxp, const void* __restrict__ srcp, void* __restrict__ out,
+    uint32_t total, uint32_t x_dim, FastDivmod idx_di_dm, FastDivmod inner_dm,
+    int dim, IndexFault* fault
+) {
+    const uint32_t inner = inner_dm.d;
+    const int64_t x_di = static_cast<int64_t>(x_dim) * static_cast<int64_t>(inner);
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    for (uint64_t pos64 = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         pos64 < static_cast<uint64_t>(total);
+         pos64 += stride) {
+        const uint32_t pos = static_cast<uint32_t>(pos64);
+        uint32_t rem = 0, inn = 0;
+        const uint32_t o = fast_divmod_u32(pos, idx_di_dm, rem);
+        if (inner > 1) fast_divmod_u32(rem, inner_dm, inn);
+        const int64_t ti = fast_bounded_index<true>(static_cast<int64_t>(idxp[pos]), x_dim, dim, fault);
+        const int64_t dst_idx = static_cast<int64_t>(o) * x_di + ti * static_cast<int64_t>(inner) + inn;
+        if constexpr (DTYPE == 3) {
+            atomicAdd(static_cast<int*>(out) + dst_idx, static_cast<int>(static_cast<const int32_t*>(srcp)[pos]));
+        } else {
+            atomic_add_elem<DTYPE>(out, dst_idx, load_elem_f32<DTYPE>(srcp, pos));
+        }
+    }
+}
+
+template <int DTYPE, typename IdxT>
+__global__ __launch_bounds__(256) void k_index_add_fast_t(
+    const IdxT* __restrict__ idxp, const void* __restrict__ srcp, void* __restrict__ out,
+    uint32_t total, uint32_t x_dim, FastDivmod src_di_dm, FastDivmod inner_dm,
+    double alpha, int dim, IndexFault* fault
+) {
+    const uint32_t inner = inner_dm.d;
+    const int64_t x_di = static_cast<int64_t>(x_dim) * static_cast<int64_t>(inner);
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    for (uint64_t pos64 = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         pos64 < static_cast<uint64_t>(total);
+         pos64 += stride) {
+        const uint32_t pos = static_cast<uint32_t>(pos64);
+        uint32_t rem = 0, inn = 0;
+        const uint32_t o = fast_divmod_u32(pos, src_di_dm, rem);
+        const uint32_t k = (inner > 1) ? fast_divmod_u32(rem, inner_dm, inn) : rem;
+        const int64_t ti = fast_bounded_index<true>(static_cast<int64_t>(idxp[k]), x_dim, dim, fault);
+        const int64_t dst_idx = static_cast<int64_t>(o) * x_di + ti * static_cast<int64_t>(inner) + inn;
+        if constexpr (DTYPE == 3) {
+            int32_t sv = static_cast<const int32_t*>(srcp)[pos];
+            int32_t v = (alpha == 1.0)
+                ? sv
+                : static_cast<int32_t>(static_cast<double>(sv) * alpha);
+            atomicAdd(static_cast<int*>(out) + dst_idx, static_cast<int>(v));
+        } else {
+            float v = load_elem_f32<DTYPE>(srcp, pos) * static_cast<float>(alpha);
+            atomic_add_elem<DTYPE>(out, dst_idx, v);
+        }
+    }
+}
+
+// Returns true iff every 16-bit element in [out, out + 2 * total_out_elems)
+// has its enclosing 4-byte aligned word strictly inside the allocation.
+// When false, skip_lo (0) and/or skip_hi (total_out_elems - 1) identify the
+// 1-2 boundary elements handled via exact 16-bit load/store reduction so
+// 32-bit aligned atomicCAS never touches bytes outside [out, out + 2*N),
+// regardless of compiled PTX architecture (sm_52..sm_90) or allocator padding.
+static inline bool is_16f_32bit_cas_in_bounds(
+    const void* out, int64_t total_out_elems, int64_t& skip_lo, int64_t& skip_hi
+) {
+    const uintptr_t a = reinterpret_cast<uintptr_t>(out);
+    const uintptr_t b = a + static_cast<uintptr_t>(total_out_elems) * 2u;
+    skip_lo = ((a & 3u) != 0 && total_out_elems > 0) ? 0 : -1;
+    skip_hi = ((b & 3u) != 0 && total_out_elems > 0) ? (total_out_elems - 1) : -1;
+    return skip_lo < 0 && skip_hi < 0;
+}
+
+template <int DTYPE, typename IdxT>
+__global__ void k_scatter_add_16f_interior_t(
+    const IdxT* __restrict__ idxp, const void* __restrict__ srcp, void* __restrict__ out,
+    int64_t outer, int64_t x_dim, int64_t idx_dim, int64_t inner,
+    int64_t skip_lo, int64_t skip_hi, int dim, IndexFault* fault
+) {
+    const int64_t idx_di = idx_dim * inner;
+    const int64_t x_di = x_dim * inner;
+    const int64_t total = outer * idx_di;
+    for (int64_t pos = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         pos < total;
+         pos += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+        const int64_t o = pos / idx_di;
+        const int64_t rem = pos - o * idx_di;
+        const int64_t inn = (inner == 1) ? 0 : (rem % inner);
+        const int64_t ti = fast_bounded_index(static_cast<int64_t>(idxp[pos]), x_dim, dim, fault);
+        const int64_t dst_idx = o * x_di + ti * inner + inn;
+        if (dst_idx == skip_lo || dst_idx == skip_hi) continue;
+        atomic_add_elem<DTYPE>(out, dst_idx, load_elem_f32<DTYPE>(srcp, pos));
+    }
+}
+
+template <int DTYPE, typename IdxT>
+__global__ __launch_bounds__(256) void k_scatter_add_16f_edge_t(
+    const IdxT* __restrict__ idxp, const void* __restrict__ srcp, void* __restrict__ out,
+    int64_t outer, int64_t x_dim, int64_t idx_dim, int64_t inner,
+    int64_t skip_lo, int64_t skip_hi
+) {
+    __shared__ float s_val_lo[256];
+    __shared__ float s_val_hi[256];
+    __shared__ unsigned s_wmask_lo[8];
+    __shared__ unsigned s_wmask_hi[8];
+
+    const bool do_lo = (skip_lo >= 0);
+    const bool do_hi = (skip_hi >= 0 && skip_hi != skip_lo);
+    if (!do_lo && !do_hi) return;
+
+    const int64_t idx_di = idx_dim * inner;
+    const int64_t x_di = x_dim * inner;
+    const int64_t o_lo = do_lo ? (skip_lo / x_di) : 0;
+    const int64_t rem_lo = do_lo ? (skip_lo - o_lo * x_di) : 0;
+    const int64_t ti_lo = do_lo ? (rem_lo / inner) : -1;
+    const int64_t inn_lo = do_lo ? (rem_lo - ti_lo * inner) : 0;
+    const int64_t base_lo = o_lo * idx_di + inn_lo;
+
+    const int64_t o_hi = do_hi ? (skip_hi / x_di) : 0;
+    const int64_t rem_hi = do_hi ? (skip_hi - o_hi * x_di) : 0;
+    const int64_t ti_hi = do_hi ? (rem_hi / inner) : -1;
+    const int64_t inn_hi = do_hi ? (rem_hi - ti_hi * inner) : 0;
+    const int64_t base_hi = o_hi * idx_di + inn_hi;
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    float cur_lo = 0.0f, cur_hi = 0.0f;
+    bool touched_lo = false, touched_hi = false;
+
+    for (int64_t k0 = 0; k0 < idx_dim; k0 += 256) {
+        const int64_t k = k0 + tid;
+        bool h_lo = false, h_hi = false;
+        if (k < idx_dim) {
+            if (do_lo) {
+                const int64_t pos = base_lo + k * inner;
+                int64_t ti = static_cast<int64_t>(idxp[pos]);
+                if (ti < 0) ti += x_dim;
+                if (ti == ti_lo) {
+                    s_val_lo[tid] = load_elem_f32<DTYPE>(srcp, pos);
+                    h_lo = true;
+                }
+            }
+            if (do_hi) {
+                const int64_t pos = base_hi + k * inner;
+                int64_t ti = static_cast<int64_t>(idxp[pos]);
+                if (ti < 0) ti += x_dim;
+                if (ti == ti_hi) {
+                    s_val_hi[tid] = load_elem_f32<DTYPE>(srcp, pos);
+                    h_hi = true;
+                }
+            }
+        }
+        const unsigned m_lo = __ballot_sync(0xffffffffu, h_lo);
+        const unsigned m_hi = __ballot_sync(0xffffffffu, h_hi);
+        if (lane == 0) {
+            s_wmask_lo[wid] = m_lo;
+            s_wmask_hi[wid] = m_hi;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            if (do_lo) {
+                for (int w = 0; w < 8; ++w) {
+                    unsigned m = s_wmask_lo[w];
+                    while (m) {
+                        if (!touched_lo) { cur_lo = load_elem_f32<DTYPE>(out, skip_lo); touched_lo = true; }
+                        int ln = __ffs(m) - 1;
+                        m &= m - 1;
+                        cur_lo = round_to_16f<DTYPE>(cur_lo + s_val_lo[(w << 5) + ln]);
+                    }
+                }
+            }
+            if (do_hi) {
+                for (int w = 0; w < 8; ++w) {
+                    unsigned m = s_wmask_hi[w];
+                    while (m) {
+                        if (!touched_hi) { cur_hi = load_elem_f32<DTYPE>(out, skip_hi); touched_hi = true; }
+                        int ln = __ffs(m) - 1;
+                        m &= m - 1;
+                        cur_hi = round_to_16f<DTYPE>(cur_hi + s_val_hi[(w << 5) + ln]);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        if (touched_lo) store_elem_f32<DTYPE>(out, skip_lo, cur_lo);
+        if (touched_hi) store_elem_f32<DTYPE>(out, skip_hi, cur_hi);
+    }
+}
+
+template <int DTYPE, typename IdxT>
+__global__ void k_index_add_16f_interior_t(
+    const IdxT* __restrict__ idxp, const void* __restrict__ srcp, void* __restrict__ out,
+    int64_t outer, int64_t x_dim, int64_t idx_len, int64_t inner, double alpha,
+    int64_t skip_lo, int64_t skip_hi, int dim, IndexFault* fault
+) {
+    const int64_t src_di = idx_len * inner;
+    const int64_t x_di = x_dim * inner;
+    const int64_t total = outer * src_di;
+    const float alpha_f = static_cast<float>(alpha);
+    for (int64_t pos = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         pos < total;
+         pos += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+        const int64_t o = pos / src_di;
+        const int64_t rem = pos - o * src_di;
+        const int64_t k = rem / inner;
+        const int64_t inn = rem - k * inner;
+        const int64_t ti = fast_bounded_index(static_cast<int64_t>(idxp[k]), x_dim, dim, fault);
+        const int64_t dst_idx = o * x_di + ti * inner + inn;
+        if (dst_idx == skip_lo || dst_idx == skip_hi) continue;
+        atomic_add_elem<DTYPE>(out, dst_idx, load_elem_f32<DTYPE>(srcp, pos) * alpha_f);
+    }
+}
+
+// Boundary-slot complement for FP16/BF16 contiguous index_add when the output
+// buffer has an odd element count or 2-byte misalignment. Mirrors the local
+// accumulation policy of its paired interior kernel:
+//   - r_chunk > 0: paired with k_index_add_chunk_agg_t<..., CHECK_BOUNDARY=true>
+//     (identical r_chunk tiles, 512-slot hash probe == 4, identical ascending-row
+//     left-to-right FP32 reduction when hot_dup && n_hits >= 2, identical isfinite
+//     check, and ascending-row per-element narrow replay otherwise). Across
+//     multiple chunks, independent block atomics on interior lanes may still
+//     commit in arbitrary block order.
+//   - r_chunk == 0: paired with k_index_add_16f_interior_t (per-element narrow
+//     accumulation matching interior atomic_add_elem<DTYPE>).
+template <int DTYPE, typename IdxT>
+__global__ __launch_bounds__(256, 1) void k_index_add_16f_edge_t(
+    const IdxT* __restrict__ idxp, const void* __restrict__ srcp, void* __restrict__ out,
+    int64_t outer, int64_t x_dim, int64_t idx_len, int64_t inner, float alpha_f,
+    int64_t skip_lo, int64_t skip_hi, int r_chunk = 0
+) {
+    __shared__ int s_hash[512];
+    __shared__ float s_val_lo[256];
+    __shared__ float s_val_hi[256];
+    __shared__ unsigned s_wmask_lo[8];
+    __shared__ unsigned s_wmask_hi[8];
+    __shared__ int s_hot_dup;
+
+    const bool do_lo = (skip_lo >= 0);
+    const bool do_hi = (skip_hi >= 0 && skip_hi != skip_lo);
+    if (!do_lo && !do_hi) return;
+
+    const int64_t src_di = idx_len * inner;
+    const int64_t x_di = x_dim * inner;
+    const int64_t o_lo = do_lo ? (skip_lo / x_di) : 0;
+    const int64_t rem_lo = do_lo ? (skip_lo - o_lo * x_di) : 0;
+    const int64_t ti_lo = do_lo ? (rem_lo / inner) : -1;
+    const int64_t inn_lo = do_lo ? (rem_lo - ti_lo * inner) : 0;
+
+    const int64_t o_hi = do_hi ? (skip_hi / x_di) : 0;
+    const int64_t rem_hi = do_hi ? (skip_hi - o_hi * x_di) : 0;
+    const int64_t ti_hi = do_hi ? (rem_hi / inner) : -1;
+    const int64_t inn_hi = do_hi ? (rem_hi - ti_hi * inner) : 0;
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    const bool has_alpha = (alpha_f != 1.0f);
+    float cur_lo = 0.0f, cur_hi = 0.0f;
+    bool touched_lo = false, touched_hi = false;
+
+    if (r_chunk > 0) {
+        for (int64_t r0 = 0; r0 < idx_len; r0 += r_chunk) {
+            const int cnt = static_cast<int>(
+                (idx_len - r0 < r_chunk) ? (idx_len - r0) : static_cast<int64_t>(r_chunk));
+            s_hash[tid] = 0;
+            s_hash[tid + 256] = 0;
+            if (tid == 0) s_hot_dup = 0;
+            __syncthreads();
+
+            bool h_lo = false, h_hi = false;
+            if (tid < cnt) {
+                int64_t ti = static_cast<int64_t>(idxp[r0 + tid]);
+                if (ti < 0) ti += x_dim;
+                if (ti >= 0 && ti < x_dim) {
+                    const uint32_t h = (static_cast<uint32_t>(ti) * 2654435761u) >> 23;
+                    if (atomicAdd(&s_hash[h], 1) == 4) {
+                        atomicExch(&s_hot_dup, 1);
+                    }
+                    if (do_lo && ti == ti_lo) {
+                        float v = load_elem_f32<DTYPE>(srcp, o_lo * src_di + (r0 + tid) * inner + inn_lo);
+                        s_val_lo[tid] = has_alpha ? __fmul_rn(v, alpha_f) : v;
+                        h_lo = true;
+                    }
+                    if (do_hi && ti == ti_hi) {
+                        float v = load_elem_f32<DTYPE>(srcp, o_hi * src_di + (r0 + tid) * inner + inn_hi);
+                        s_val_hi[tid] = has_alpha ? __fmul_rn(v, alpha_f) : v;
+                        h_hi = true;
+                    }
+                }
+            }
+            if (tid < 128) {
+                const unsigned m_lo = __ballot_sync(0xffffffffu, h_lo);
+                const unsigned m_hi = __ballot_sync(0xffffffffu, h_hi);
+                if (lane == 0) {
+                    s_wmask_lo[wid] = m_lo;
+                    s_wmask_hi[wid] = m_hi;
+                }
+            }
+            __syncthreads();
+
+            if (tid == 0) {
+                const int hot_dup = s_hot_dup;
+                auto apply_chunk = [&](float& cur, bool& touched, int64_t target,
+                                       const unsigned* wmask, const float* s_val) {
+                    const int n_hits = __popc(wmask[0]) + __popc(wmask[1])
+                                     + __popc(wmask[2]) + __popc(wmask[3]);
+                    if (n_hits == 0) return;
+                    if (!touched) { cur = load_elem_f32<DTYPE>(out, target); touched = true; }
+                    if (hot_dup && n_hits >= 2) {
+                        float csum = 0.0f;
+                        for (int w = 0; w < 4; ++w) {
+                            unsigned m = wmask[w];
+                            while (m) {
+                                int ln = __ffs(m) - 1;
+                                m &= m - 1;
+                                csum = __fadd_rn(csum, s_val[(w << 5) + ln]);
+                            }
+                        }
+                        if (isfinite(csum)) {
+                            cur = round_to_16f<DTYPE>(cur + csum);
+                            return;
+                        }
+                    }
+                    for (int w = 0; w < 4; ++w) {
+                        unsigned m = wmask[w];
+                        while (m) {
+                            int ln = __ffs(m) - 1;
+                            m &= m - 1;
+                            cur = round_to_16f<DTYPE>(cur + s_val[(w << 5) + ln]);
+                        }
+                    }
+                };
+                if (do_lo) apply_chunk(cur_lo, touched_lo, skip_lo, s_wmask_lo, s_val_lo);
+                if (do_hi) apply_chunk(cur_hi, touched_hi, skip_hi, s_wmask_hi, s_val_hi);
+            }
+            __syncthreads();
+        }
+    } else {
+        for (int64_t r0 = 0; r0 < idx_len; r0 += 256) {
+            const int64_t k = r0 + tid;
+            bool h_lo = false, h_hi = false;
+            if (k < idx_len) {
+                int64_t ti = static_cast<int64_t>(idxp[k]);
+                if (ti < 0) ti += x_dim;
+                if (ti >= 0 && ti < x_dim) {
+                    if (do_lo && ti == ti_lo) {
+                        float v = load_elem_f32<DTYPE>(srcp, o_lo * src_di + k * inner + inn_lo);
+                        s_val_lo[tid] = has_alpha ? __fmul_rn(v, alpha_f) : v;
+                        h_lo = true;
+                    }
+                    if (do_hi && ti == ti_hi) {
+                        float v = load_elem_f32<DTYPE>(srcp, o_hi * src_di + k * inner + inn_hi);
+                        s_val_hi[tid] = has_alpha ? __fmul_rn(v, alpha_f) : v;
+                        h_hi = true;
+                    }
+                }
+            }
+            const unsigned m_lo = __ballot_sync(0xffffffffu, h_lo);
+            const unsigned m_hi = __ballot_sync(0xffffffffu, h_hi);
+            if (lane == 0) {
+                s_wmask_lo[wid] = m_lo;
+                s_wmask_hi[wid] = m_hi;
+            }
+            __syncthreads();
+            if (tid == 0) {
+                if (do_lo) {
+                    for (int w = 0; w < 8; ++w) {
+                        unsigned m = s_wmask_lo[w];
+                        while (m) {
+                            if (!touched_lo) { cur_lo = load_elem_f32<DTYPE>(out, skip_lo); touched_lo = true; }
+                            int ln = __ffs(m) - 1;
+                            m &= m - 1;
+                            cur_lo = round_to_16f<DTYPE>(cur_lo + s_val_lo[(w << 5) + ln]);
+                        }
+                    }
+                }
+                if (do_hi) {
+                    for (int w = 0; w < 8; ++w) {
+                        unsigned m = s_wmask_hi[w];
+                        while (m) {
+                            if (!touched_hi) { cur_hi = load_elem_f32<DTYPE>(out, skip_hi); touched_hi = true; }
+                            int ln = __ffs(m) - 1;
+                            m &= m - 1;
+                            cur_hi = round_to_16f<DTYPE>(cur_hi + s_val_hi[(w << 5) + ln]);
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    if (tid == 0) {
+        if (touched_lo) store_elem_f32<DTYPE>(out, skip_lo, cur_lo);
+        if (touched_hi) store_elem_f32<DTYPE>(out, skip_hi, cur_hi);
+    }
+}
+
+static inline unsigned pick_lastdim_threads(int64_t idx_dim_n) {
+    if (idx_dim_n <= 64) return 64u;
+    if (idx_dim_n <= 128) return 128u;
+    return 256u;
+}
+
+template <typename ElemT, typename IdxT>
+static bool try_scatter_assign_fast(
+    const void* idx, const void* src, void* out,
+    int64_t outer, int64_t x_dim, int64_t idx_dim, int64_t inner,
+    int dim, IndexFault* fault
+) {
+    if (!fault) return false;
+    const int64_t total = outer * idx_dim * inner;
+    if (inner == 1 && outer > 0 && idx_dim > 0) {
+        constexpr int wide = (sizeof(ElemT) == 8) ? 2 : 4;
+        auto launch_vec = [&](auto n_tag) -> bool {
+            constexpr int N = decltype(n_tag)::value;
+            if ((idx_dim % N) != 0) return false;
+            if ((reinterpret_cast<uintptr_t>(idx) % alignof(GatherPack<IdxT, N>)) != 0 ||
+                (reinterpret_cast<uintptr_t>(src) % alignof(GatherPack<ElemT, N>)) != 0) {
+                return false;
+            }
+            const int64_t idx_dim_n = idx_dim / N;
+            const unsigned threads = pick_lastdim_threads(idx_dim_n);
+            const int64_t gx64 = (idx_dim_n + threads - 1) / threads;
+            if (gx64 > 65535) return false;
+            const unsigned gy = static_cast<unsigned>(std::min<int64_t>(outer, 65535));
+            k_scatter_assign_lastdim_vec_t<ElemT, IdxT, N><<<dim3(static_cast<unsigned>(gx64), gy), threads, 0, fast_ops_stream()>>>(
+                static_cast<const GatherPack<IdxT, N>*>(idx),
+                static_cast<const GatherPack<ElemT, N>*>(src),
+                static_cast<ElemT*>(out), outer, x_dim, idx_dim_n, dim, fault);
+            return true;
+        };
+        if (idx_dim >= wide * 128 && launch_vec(std::integral_constant<int, wide>{})) return true;
+        if (idx_dim >= 128 && launch_vec(std::integral_constant<int, 1>{})) return true;
+    }
+    if (total <= UINT32_MAX && x_dim > 0 && x_dim <= UINT32_MAX / std::max<int64_t>(inner, 1)
+            && can_divmod(idx_dim * inner) && can_divmod(inner)) {
+        k_scatter_assign_fast_t<ElemT, IdxT><<<grid_blocks(total), 256, 0, fast_ops_stream()>>>(
+            static_cast<const IdxT*>(idx), static_cast<const ElemT*>(src), static_cast<ElemT*>(out),
+            static_cast<uint32_t>(total), static_cast<uint32_t>(x_dim),
+            make_fast_divmod(static_cast<uint32_t>(idx_dim * inner)),
+            make_fast_divmod(static_cast<uint32_t>(inner)), dim, fault);
+        return true;
+    }
+    return false;
+}
+
+template <int DTYPE, typename IdxT>
+static bool try_scatter_add_fast(
+    const void* idx, const void* src, void* out,
+    int64_t outer, int64_t x_dim, int64_t idx_dim, int64_t inner,
+    int dim, IndexFault* fault
+) {
+    if (!fault) return false;
+    const int64_t total = outer * idx_dim * inner;
+    int64_t skip_lo = -1, skip_hi = -1;
+    bool in_bounds = true;
+    if constexpr (DTYPE == 1 || DTYPE == 2) {
+        in_bounds = is_16f_32bit_cas_in_bounds(out, outer * x_dim * inner, skip_lo, skip_hi);
+    }
+    if (inner == 1 && outer > 0 && idx_dim > 0) {
+        using RawT = typename std::conditional<DTYPE == 0, float,
+                     typename std::conditional<DTYPE == 3, int32_t, uint16_t>::type>::type;
+        auto launch_vec = [&](auto n_tag) -> bool {
+            constexpr int N = decltype(n_tag)::value;
+            if ((idx_dim % N) != 0) return false;
+            if ((reinterpret_cast<uintptr_t>(idx) % alignof(GatherPack<IdxT, N>)) != 0 ||
+                (reinterpret_cast<uintptr_t>(src) % alignof(GatherPack<RawT, N>)) != 0) {
+                return false;
+            }
+            const int64_t idx_dim_n = idx_dim / N;
+            const unsigned threads = pick_lastdim_threads(idx_dim_n);
+            const int64_t gx64 = (idx_dim_n + threads - 1) / threads;
+            if (gx64 > 65535) return false;
+            const unsigned gy = static_cast<unsigned>(std::min<int64_t>(outer, 65535));
+            if constexpr (DTYPE == 1 || DTYPE == 2) {
+                if (!in_bounds) {
+                    k_scatter_add_lastdim_vec_t<DTYPE, IdxT, N, true><<<dim3(static_cast<unsigned>(gx64), gy), threads, 0, fast_ops_stream()>>>(
+                        static_cast<const GatherPack<IdxT, N>*>(idx), src, out,
+                        outer, x_dim, idx_dim_n, dim, fault, skip_lo, skip_hi);
+                    k_scatter_add_16f_edge_t<DTYPE, IdxT><<<1, 256, 0, fast_ops_stream()>>>(
+                        static_cast<const IdxT*>(idx), src, out,
+                        outer, x_dim, idx_dim, inner, skip_lo, skip_hi);
+                    return true;
+                }
+            }
+            k_scatter_add_lastdim_vec_t<DTYPE, IdxT, N, false><<<dim3(static_cast<unsigned>(gx64), gy), threads, 0, fast_ops_stream()>>>(
+                static_cast<const GatherPack<IdxT, N>*>(idx), src, out,
+                outer, x_dim, idx_dim_n, dim, fault);
+            return true;
+        };
+        if (idx_dim >= 128 && launch_vec(std::integral_constant<int, 4>{})) return true;
+        if (idx_dim >= 32 && launch_vec(std::integral_constant<int, 1>{})) return true;
+    }
+    if constexpr (DTYPE == 1 || DTYPE == 2) {
+        if (!in_bounds) return false;
+    }
+    if (total <= UINT32_MAX && x_dim > 0 && x_dim <= UINT32_MAX / std::max<int64_t>(inner, 1)
+            && can_divmod(idx_dim * inner) && can_divmod(inner)) {
+        k_scatter_add_fast_t<DTYPE, IdxT><<<grid_blocks(total), 256, 0, fast_ops_stream()>>>(
+            static_cast<const IdxT*>(idx), src, out,
+            static_cast<uint32_t>(total), static_cast<uint32_t>(x_dim),
+            make_fast_divmod(static_cast<uint32_t>(idx_dim * inner)),
+            make_fast_divmod(static_cast<uint32_t>(inner)), dim, fault);
+        return true;
+    }
+    return false;
+}
+
+template <int DTYPE, typename IdxT>
+static void dispatch_index_add_typed(
+    const void* idx, const void* src, void* out,
+    int64_t outer, int64_t x_dim, int64_t idx_len, int64_t inner,
+    double alpha, int dim, IndexFault* fault
+) {
+    // Only FP16/BF16 suffer narrow-atomic serialization on duplicate indices;
+    // FP32 has hardware L2 coalescing and stays on the zero-overhead fast path.
+    if constexpr (DTYPE == 1 || DTYPE == 2) {
+        int64_t skip_lo = -1, skip_hi = -1;
+        const bool in_bounds = is_16f_32bit_cas_in_bounds(out, outer * x_dim * inner, skip_lo, skip_hi);
+        // Gate chunk-aggregated 64-col-lane kernel to inner >= 64 so narrow tensors
+        // stay on the full-occupancy flattened fast path with zero regression.
+        if (fault && idx_len >= 16 && inner >= 64 && x_dim > 0 && x_dim <= INT32_MAX) {
+            const bool use_vec2 = in_bounds && ((inner & 1) == 0)
+                && ((reinterpret_cast<uintptr_t>(src) & 3u) == 0)
+                && ((reinterpret_cast<uintptr_t>(out) & 3u) == 0);
+            const int64_t vec_cols = use_vec2 ? (inner >> 1) : inner;
+            const int64_t gx64 = (vec_cols + 63) >> 6;
+            const unsigned gx = static_cast<unsigned>(std::min<int64_t>(gx64, 65535));
+            int r_chunk = 128;
+            if (outer * ((idx_len + 127) / 128) * gx64 < 256) r_chunk = 64;
+            if (outer * ((idx_len + 63) / 64) * gx64 < 256) r_chunk = 32;
+            if (outer * ((idx_len + 31) / 32) * gx64 < 128) r_chunk = 16;
+            const int64_t n_chunks = (idx_len + r_chunk - 1) / r_chunk;
+            const unsigned gy = static_cast<unsigned>(std::min<int64_t>(outer * n_chunks, 65535));
+            dim3 grid(gx, gy);
+            const float alpha_f = static_cast<float>(alpha);
+            if (use_vec2) {
+                k_index_add_chunk_agg_t<DTYPE, IdxT, true, false><<<grid, 256, 0, fast_ops_stream()>>>(
+                    static_cast<const IdxT*>(idx), src, out,
+                    outer, x_dim, idx_len, inner, alpha_f, r_chunk, dim, fault);
+            } else if (in_bounds) {
+                k_index_add_chunk_agg_t<DTYPE, IdxT, false, false><<<grid, 256, 0, fast_ops_stream()>>>(
+                    static_cast<const IdxT*>(idx), src, out,
+                    outer, x_dim, idx_len, inner, alpha_f, r_chunk, dim, fault);
+            } else {
+                k_index_add_chunk_agg_t<DTYPE, IdxT, false, true><<<grid, 256, 0, fast_ops_stream()>>>(
+                    static_cast<const IdxT*>(idx), src, out,
+                    outer, x_dim, idx_len, inner, alpha_f, r_chunk, dim, fault, skip_lo, skip_hi);
+                k_index_add_16f_edge_t<DTYPE, IdxT><<<1, 256, 0, fast_ops_stream()>>>(
+                    static_cast<const IdxT*>(idx), src, out,
+                    outer, x_dim, idx_len, inner, alpha_f, skip_lo, skip_hi, r_chunk);
+            }
+            return;
+        }
+        if (!in_bounds) {
+            const int64_t total = outer * idx_len * inner;
+            k_index_add_16f_interior_t<DTYPE, IdxT><<<grid_blocks(total), 256, 0, fast_ops_stream()>>>(
+                static_cast<const IdxT*>(idx), src, out,
+                outer, x_dim, idx_len, inner, alpha, skip_lo, skip_hi, dim, fault);
+            k_index_add_16f_edge_t<DTYPE, IdxT><<<1, 256, 0, fast_ops_stream()>>>(
+                static_cast<const IdxT*>(idx), src, out,
+                outer, x_dim, idx_len, inner, static_cast<float>(alpha), skip_lo, skip_hi, 0);
+            return;
+        }
+    }
+    const int64_t total = outer * idx_len * inner;
+    if (fault && total <= UINT32_MAX && x_dim > 0 && x_dim <= UINT32_MAX / std::max<int64_t>(inner, 1)
+            && can_divmod(idx_len * inner) && can_divmod(inner)) {
+        k_index_add_fast_t<DTYPE, IdxT><<<grid_blocks(total), 256, 0, fast_ops_stream()>>>(
+            static_cast<const IdxT*>(idx), src, out,
+            static_cast<uint32_t>(total), static_cast<uint32_t>(x_dim),
+            make_fast_divmod(static_cast<uint32_t>(idx_len * inner)),
+            make_fast_divmod(static_cast<uint32_t>(inner)), alpha, dim, fault);
+        return;
+    }
+    int blocks = grid_blocks(total);
+    k_index_add_t<DTYPE, IdxT><<<blocks, 256, 0, fast_ops_stream()>>>(
+        static_cast<const IdxT*>(idx), src, out, outer, x_dim, idx_len, inner, alpha, dim, fault);
 }
 
 template <typename ElemT, typename IdxT>
@@ -802,10 +2056,11 @@ __global__ void k_scatter_assign_strided_t(
     }
 }
 
-template <int DTYPE, typename IdxT>
+template <int DTYPE, typename IdxT, bool CHECK_BOUNDARY = false>
 __global__ void k_scatter_add_strided_t(
     const IdxT* __restrict__ idxp, const void* __restrict__ srcp, void* __restrict__ out,
-    FastScatterDesc desc, int64_t x_dim, int64_t total, int orig_dim, IndexFault* fault
+    FastScatterDesc desc, int64_t x_dim, int64_t total, int orig_dim, IndexFault* fault,
+    int64_t skip_lo = -1, int64_t skip_hi = -1
 ) {
     for (int64_t pos = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
          pos < total;
@@ -841,6 +2096,9 @@ __global__ void k_scatter_add_strided_t(
         }
         int64_t ti = fast_bounded_index(static_cast<int64_t>(idxp[idx_off]), x_dim, orig_dim, fault);
         int64_t dst_idx = out_base + ti * desc.out_stride[desc.dim];
+        if constexpr (CHECK_BOUNDARY) {
+            if (dst_idx == skip_lo || dst_idx == skip_hi) continue;
+        }
         if constexpr (DTYPE == 3) {
             int32_t v = static_cast<const int32_t*>(srcp)[src_off];
             atomicAdd(static_cast<int*>(out) + dst_idx, static_cast<int>(v));
@@ -851,11 +2109,197 @@ __global__ void k_scatter_add_strided_t(
     }
 }
 
+// Uniquely decomposes a flat output element index `target` into coordinates for
+// contiguous row-major output strides so strided edge kernels scan only the
+// O(src_shape[dim]) elements sharing all non-scatter coordinates. Returns false
+// for non-canonical output strides so callers fall back to a full scan.
+__device__ __forceinline__ bool try_decompose_strided_edge_target(
+    int64_t target, const FastScatterDesc& desc, int64_t x_dim,
+    bool& in_src_range, int64_t& ti_target, int64_t& idx_base, int64_t& src_base
+) {
+    if (desc.ndim <= 0 || desc.out_stride[desc.ndim - 1] != 1) return false;
+    for (int d = 0; d < desc.ndim - 1; ++d) {
+        if (desc.out_stride[d + 1] <= 0 || desc.out_stride[d] < desc.out_stride[d + 1]) return false;
+        if ((desc.out_stride[d] % desc.out_stride[d + 1]) != 0) return false;
+    }
+    if (desc.ndim > 1 && desc.out_stride[0] == desc.out_stride[1]) {
+        const int64_t sz0 = (desc.dim == 0) ? x_dim : desc.src_shape[0];
+        const int64_t sz1 = (desc.dim == 1) ? x_dim : desc.src_shape[1];
+        if (sz0 == 1 && sz1 > 1) return false;
+    }
+    int64_t rem = target;
+    idx_base = 0;
+    src_base = 0;
+    ti_target = -1;
+    in_src_range = true;
+    for (int d = 0; d < desc.ndim; ++d) {
+        const int64_t st = desc.out_stride[d];
+        const int64_t c = rem / st;
+        rem -= c * st;
+        if (d > 0) {
+            const int64_t dim_extent = desc.out_stride[d - 1] / st;
+            if (c >= dim_extent) return false;
+        }
+        if (d == desc.dim) {
+            if (c >= x_dim) { in_src_range = false; return true; }
+            ti_target = c;
+        } else {
+            if (c >= desc.src_shape[d]) { in_src_range = false; return true; }
+            idx_base += c * desc.idx_stride[d];
+            src_base += c * desc.src_stride[d];
+        }
+    }
+    return (rem == 0);
+}
+
 template <int DTYPE, typename IdxT>
+__global__ __launch_bounds__(256) void k_scatter_add_strided_16f_edge_t(
+    const IdxT* __restrict__ idxp, const void* __restrict__ srcp, void* __restrict__ out,
+    FastScatterDesc desc, int64_t x_dim, int64_t total,
+    int64_t skip_lo, int64_t skip_hi
+) {
+    __shared__ float s_val_lo[256];
+    __shared__ float s_val_hi[256];
+    __shared__ unsigned s_wmask_lo[8];
+    __shared__ unsigned s_wmask_hi[8];
+
+    const bool do_lo = (skip_lo >= 0);
+    const bool do_hi = (skip_hi >= 0 && skip_hi != skip_lo);
+    if (!do_lo && !do_hi) return;
+
+    bool in_lo = false, in_hi = false;
+    int64_t ti_lo = -1, idx_base_lo = 0, src_base_lo = 0;
+    int64_t ti_hi = -1, idx_base_hi = 0, src_base_hi = 0;
+    const bool fast_lo = !do_lo || try_decompose_strided_edge_target(skip_lo, desc, x_dim, in_lo, ti_lo, idx_base_lo, src_base_lo);
+    const bool fast_hi = !do_hi || try_decompose_strided_edge_target(skip_hi, desc, x_dim, in_hi, ti_hi, idx_base_hi, src_base_hi);
+    const bool use_fast = fast_lo && fast_hi;
+    const int64_t dim_len = desc.src_shape[desc.dim];
+    const int64_t idx_dim_st = desc.idx_stride[desc.dim];
+    const int64_t src_dim_st = desc.src_stride[desc.dim];
+
+    auto decode_pos = [&](int64_t pos, int64_t& idx_off, int64_t& src_off, int64_t& out_base) {
+        out_base = 0;
+        idx_off = 0;
+        src_off = 0;
+        if (desc.use_u32) {
+            uint32_t rem = static_cast<uint32_t>(pos);
+            for (int d = desc.ndim - 1; d > 0; --d) {
+                uint32_t c;
+                rem = fast_divmod_u32(rem, desc.dm[d], c);
+                idx_off += static_cast<int64_t>(c) * desc.idx_stride[d];
+                src_off += static_cast<int64_t>(c) * desc.src_stride[d];
+                if (d != desc.dim) out_base += static_cast<int64_t>(c) * desc.out_stride[d];
+            }
+            idx_off += static_cast<int64_t>(rem) * desc.idx_stride[0];
+            src_off += static_cast<int64_t>(rem) * desc.src_stride[0];
+            if (0 != desc.dim) out_base += static_cast<int64_t>(rem) * desc.out_stride[0];
+        } else {
+            int64_t rem = pos;
+            for (int d = desc.ndim - 1; d > 0; --d) {
+                int64_t s = desc.src_shape[d];
+                int64_t c = rem % s;
+                rem /= s;
+                idx_off += c * desc.idx_stride[d];
+                src_off += c * desc.src_stride[d];
+                if (d != desc.dim) out_base += c * desc.out_stride[d];
+            }
+            idx_off += rem * desc.idx_stride[0];
+            src_off += rem * desc.src_stride[0];
+            if (0 != desc.dim) out_base += rem * desc.out_stride[0];
+        }
+    };
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    float cur_lo = 0.0f, cur_hi = 0.0f;
+    bool touched_lo = false, touched_hi = false;
+
+    const int64_t n_elems = use_fast ? dim_len : total;
+    for (int64_t p0 = 0; p0 < n_elems; p0 += 256) {
+        const int64_t p = p0 + tid;
+        bool h_lo = false, h_hi = false;
+        if (p < n_elems) {
+            if (use_fast) {
+                if (do_lo && in_lo) {
+                    int64_t ti = static_cast<int64_t>(idxp[idx_base_lo + p * idx_dim_st]);
+                    if (ti < 0) ti += x_dim;
+                    if (ti == ti_lo) {
+                        s_val_lo[tid] = load_elem_f32<DTYPE>(srcp, src_base_lo + p * src_dim_st);
+                        h_lo = true;
+                    }
+                }
+                if (do_hi && in_hi) {
+                    int64_t ti = static_cast<int64_t>(idxp[idx_base_hi + p * idx_dim_st]);
+                    if (ti < 0) ti += x_dim;
+                    if (ti == ti_hi) {
+                        s_val_hi[tid] = load_elem_f32<DTYPE>(srcp, src_base_hi + p * src_dim_st);
+                        h_hi = true;
+                    }
+                }
+            } else {
+                int64_t idx_off, src_off, out_base;
+                decode_pos(p, idx_off, src_off, out_base);
+                int64_t ti = static_cast<int64_t>(idxp[idx_off]);
+                if (ti < 0) ti += x_dim;
+                if (ti >= 0 && ti < x_dim) {
+                    const int64_t dst_idx = out_base + ti * desc.out_stride[desc.dim];
+                    if (do_lo && dst_idx == skip_lo) {
+                        s_val_lo[tid] = load_elem_f32<DTYPE>(srcp, src_off);
+                        h_lo = true;
+                    }
+                    if (do_hi && dst_idx == skip_hi) {
+                        s_val_hi[tid] = load_elem_f32<DTYPE>(srcp, src_off);
+                        h_hi = true;
+                    }
+                }
+            }
+        }
+        const unsigned m_lo = __ballot_sync(0xffffffffu, h_lo);
+        const unsigned m_hi = __ballot_sync(0xffffffffu, h_hi);
+        if (lane == 0) {
+            s_wmask_lo[wid] = m_lo;
+            s_wmask_hi[wid] = m_hi;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            if (do_lo) {
+                for (int w = 0; w < 8; ++w) {
+                    unsigned m = s_wmask_lo[w];
+                    while (m) {
+                        if (!touched_lo) { cur_lo = load_elem_f32<DTYPE>(out, skip_lo); touched_lo = true; }
+                        int ln = __ffs(m) - 1;
+                        m &= m - 1;
+                        cur_lo = round_to_16f<DTYPE>(cur_lo + s_val_lo[(w << 5) + ln]);
+                    }
+                }
+            }
+            if (do_hi) {
+                for (int w = 0; w < 8; ++w) {
+                    unsigned m = s_wmask_hi[w];
+                    while (m) {
+                        if (!touched_hi) { cur_hi = load_elem_f32<DTYPE>(out, skip_hi); touched_hi = true; }
+                        int ln = __ffs(m) - 1;
+                        m &= m - 1;
+                        cur_hi = round_to_16f<DTYPE>(cur_hi + s_val_hi[(w << 5) + ln]);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        if (touched_lo) store_elem_f32<DTYPE>(out, skip_lo, cur_lo);
+        if (touched_hi) store_elem_f32<DTYPE>(out, skip_hi, cur_hi);
+    }
+}
+
+template <int DTYPE, typename IdxT, bool CHECK_BOUNDARY = false>
 __global__ void k_index_add_strided_t(
     const IdxT* __restrict__ idxp, const void* __restrict__ srcp, void* __restrict__ out,
     FastScatterDesc desc, int64_t idx_stride, int64_t x_dim, int64_t total,
-    double alpha, int orig_dim, IndexFault* fault
+    double alpha, int orig_dim, IndexFault* fault,
+    int64_t skip_lo = -1, int64_t skip_hi = -1
 ) {
     for (int64_t pos = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
          pos < total;
@@ -891,6 +2335,9 @@ __global__ void k_index_add_strided_t(
         }
         int64_t ti = fast_bounded_index(static_cast<int64_t>(idxp[c_dim * idx_stride]), x_dim, orig_dim, fault);
         int64_t dst_idx = out_base + ti * desc.out_stride[desc.dim];
+        if constexpr (CHECK_BOUNDARY) {
+            if (dst_idx == skip_lo || dst_idx == skip_hi) continue;
+        }
         if constexpr (DTYPE == 3) {
             int32_t sv = static_cast<const int32_t*>(srcp)[src_off];
             int32_t v = (alpha == 1.0)
@@ -901,6 +2348,148 @@ __global__ void k_index_add_strided_t(
             float v = load_elem_f32<DTYPE>(srcp, src_off) * static_cast<float>(alpha);
             atomic_add_elem<DTYPE>(out, dst_idx, v);
         }
+    }
+}
+
+template <int DTYPE, typename IdxT>
+__global__ __launch_bounds__(256) void k_index_add_strided_16f_edge_t(
+    const IdxT* __restrict__ idxp, const void* __restrict__ srcp, void* __restrict__ out,
+    FastScatterDesc desc, int64_t idx_stride, int64_t x_dim, int64_t total,
+    float alpha_f, int64_t skip_lo, int64_t skip_hi
+) {
+    __shared__ float s_val_lo[256];
+    __shared__ float s_val_hi[256];
+    __shared__ unsigned s_wmask_lo[8];
+    __shared__ unsigned s_wmask_hi[8];
+
+    const bool do_lo = (skip_lo >= 0);
+    const bool do_hi = (skip_hi >= 0 && skip_hi != skip_lo);
+    if (!do_lo && !do_hi) return;
+
+    bool in_lo = false, in_hi = false;
+    int64_t ti_lo = -1, dummy_ib_lo = 0, src_base_lo = 0;
+    int64_t ti_hi = -1, dummy_ib_hi = 0, src_base_hi = 0;
+    const bool fast_lo = !do_lo || try_decompose_strided_edge_target(skip_lo, desc, x_dim, in_lo, ti_lo, dummy_ib_lo, src_base_lo);
+    const bool fast_hi = !do_hi || try_decompose_strided_edge_target(skip_hi, desc, x_dim, in_hi, ti_hi, dummy_ib_hi, src_base_hi);
+    const bool use_fast = fast_lo && fast_hi;
+    const int64_t dim_len = desc.src_shape[desc.dim];
+    const int64_t src_dim_st = desc.src_stride[desc.dim];
+
+    auto decode_pos = [&](int64_t pos, int64_t& c_dim, int64_t& src_off, int64_t& out_base) {
+        out_base = 0;
+        src_off = 0;
+        c_dim = 0;
+        if (desc.use_u32) {
+            uint32_t rem = static_cast<uint32_t>(pos);
+            for (int d = desc.ndim - 1; d > 0; --d) {
+                uint32_t c;
+                rem = fast_divmod_u32(rem, desc.dm[d], c);
+                src_off += static_cast<int64_t>(c) * desc.src_stride[d];
+                if (d == desc.dim) c_dim = static_cast<int64_t>(c);
+                else out_base += static_cast<int64_t>(c) * desc.out_stride[d];
+            }
+            src_off += static_cast<int64_t>(rem) * desc.src_stride[0];
+            if (0 == desc.dim) c_dim = static_cast<int64_t>(rem);
+            else out_base += static_cast<int64_t>(rem) * desc.out_stride[0];
+        } else {
+            int64_t rem = pos;
+            for (int d = desc.ndim - 1; d > 0; --d) {
+                int64_t s = desc.src_shape[d];
+                int64_t c = rem % s;
+                rem /= s;
+                src_off += c * desc.src_stride[d];
+                if (d == desc.dim) c_dim = c;
+                else out_base += c * desc.out_stride[d];
+            }
+            src_off += rem * desc.src_stride[0];
+            if (0 == desc.dim) c_dim = rem;
+            else out_base += rem * desc.out_stride[0];
+        }
+    };
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    const bool has_alpha = (alpha_f != 1.0f);
+    float cur_lo = 0.0f, cur_hi = 0.0f;
+    bool touched_lo = false, touched_hi = false;
+
+    const int64_t n_elems = use_fast ? dim_len : total;
+    for (int64_t p0 = 0; p0 < n_elems; p0 += 256) {
+        const int64_t p = p0 + tid;
+        bool h_lo = false, h_hi = false;
+        if (p < n_elems) {
+            if (use_fast) {
+                int64_t ti = static_cast<int64_t>(idxp[p * idx_stride]);
+                if (ti < 0) ti += x_dim;
+                if (ti >= 0 && ti < x_dim) {
+                    if (do_lo && in_lo && ti == ti_lo) {
+                        float v = load_elem_f32<DTYPE>(srcp, src_base_lo + p * src_dim_st);
+                        s_val_lo[tid] = has_alpha ? __fmul_rn(v, alpha_f) : v;
+                        h_lo = true;
+                    }
+                    if (do_hi && in_hi && ti == ti_hi) {
+                        float v = load_elem_f32<DTYPE>(srcp, src_base_hi + p * src_dim_st);
+                        s_val_hi[tid] = has_alpha ? __fmul_rn(v, alpha_f) : v;
+                        h_hi = true;
+                    }
+                }
+            } else {
+                int64_t c_dim, src_off, out_base;
+                decode_pos(p, c_dim, src_off, out_base);
+                int64_t ti = static_cast<int64_t>(idxp[c_dim * idx_stride]);
+                if (ti < 0) ti += x_dim;
+                if (ti >= 0 && ti < x_dim) {
+                    const int64_t dst_idx = out_base + ti * desc.out_stride[desc.dim];
+                    if (do_lo && dst_idx == skip_lo) {
+                        float v = load_elem_f32<DTYPE>(srcp, src_off);
+                        s_val_lo[tid] = has_alpha ? __fmul_rn(v, alpha_f) : v;
+                        h_lo = true;
+                    }
+                    if (do_hi && dst_idx == skip_hi) {
+                        float v = load_elem_f32<DTYPE>(srcp, src_off);
+                        s_val_hi[tid] = has_alpha ? __fmul_rn(v, alpha_f) : v;
+                        h_hi = true;
+                    }
+                }
+            }
+        }
+        const unsigned m_lo = __ballot_sync(0xffffffffu, h_lo);
+        const unsigned m_hi = __ballot_sync(0xffffffffu, h_hi);
+        if (lane == 0) {
+            s_wmask_lo[wid] = m_lo;
+            s_wmask_hi[wid] = m_hi;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            if (do_lo) {
+                for (int w = 0; w < 8; ++w) {
+                    unsigned m = s_wmask_lo[w];
+                    while (m) {
+                        if (!touched_lo) { cur_lo = load_elem_f32<DTYPE>(out, skip_lo); touched_lo = true; }
+                        int ln = __ffs(m) - 1;
+                        m &= m - 1;
+                        cur_lo = round_to_16f<DTYPE>(cur_lo + s_val_lo[(w << 5) + ln]);
+                    }
+                }
+            }
+            if (do_hi) {
+                for (int w = 0; w < 8; ++w) {
+                    unsigned m = s_wmask_hi[w];
+                    while (m) {
+                        if (!touched_hi) { cur_hi = load_elem_f32<DTYPE>(out, skip_hi); touched_hi = true; }
+                        int ln = __ffs(m) - 1;
+                        m &= m - 1;
+                        cur_hi = round_to_16f<DTYPE>(cur_hi + s_val_hi[(w << 5) + ln]);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        if (touched_lo) store_elem_f32<DTYPE>(out, skip_lo, cur_lo);
+        if (touched_hi) store_elem_f32<DTYPE>(out, skip_hi, cur_hi);
     }
 }
 
@@ -1395,33 +2984,50 @@ void cuda_fast_scatter(
     int blocks = grid_blocks(total);
     if (!is_add) {
         int eb = (dtype_id == 0 || dtype_id == 3) ? 4 : ((dtype_id == 1 || dtype_id == 2) ? 2 : ((dtype_id == 4) ? 8 : 1));
-        if (eb == 4) {
-            if (idx_is_i64) k_scatter_assign_t<uint32_t, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(idx), static_cast<const uint32_t*>(src), static_cast<uint32_t*>(out), outer, x_dim, idx_dim, inner, dim, fault);
-            else            k_scatter_assign_t<uint32_t, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(idx), static_cast<const uint32_t*>(src), static_cast<uint32_t*>(out), outer, x_dim, idx_dim, inner, dim, fault);
-        } else if (eb == 2) {
-            if (idx_is_i64) k_scatter_assign_t<uint16_t, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(idx), static_cast<const uint16_t*>(src), static_cast<uint16_t*>(out), outer, x_dim, idx_dim, inner, dim, fault);
-            else            k_scatter_assign_t<uint16_t, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(idx), static_cast<const uint16_t*>(src), static_cast<uint16_t*>(out), outer, x_dim, idx_dim, inner, dim, fault);
-        } else if (eb == 8) {
-            if (idx_is_i64) k_scatter_assign_t<uint64_t, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(idx), static_cast<const uint64_t*>(src), static_cast<uint64_t*>(out), outer, x_dim, idx_dim, inner, dim, fault);
-            else            k_scatter_assign_t<uint64_t, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(idx), static_cast<const uint64_t*>(src), static_cast<uint64_t*>(out), outer, x_dim, idx_dim, inner, dim, fault);
-        } else {
-            if (idx_is_i64) k_scatter_assign_t<uint8_t, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(idx), static_cast<const uint8_t*>(src), static_cast<uint8_t*>(out), outer, x_dim, idx_dim, inner, dim, fault);
-            else            k_scatter_assign_t<uint8_t, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(idx), static_cast<const uint8_t*>(src), static_cast<uint8_t*>(out), outer, x_dim, idx_dim, inner, dim, fault);
-        }
+        auto run_assign = [&](auto elem_tag) {
+            using ElemT = decltype(elem_tag);
+            if (idx_is_i64) {
+                if (!try_scatter_assign_fast<ElemT, int64_t>(idx, src, out, outer, x_dim, idx_dim, inner, dim, fault))
+                    k_scatter_assign_t<ElemT, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(idx), static_cast<const ElemT*>(src), static_cast<ElemT*>(out), outer, x_dim, idx_dim, inner, dim, fault);
+            } else {
+                if (!try_scatter_assign_fast<ElemT, int32_t>(idx, src, out, outer, x_dim, idx_dim, inner, dim, fault))
+                    k_scatter_assign_t<ElemT, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(idx), static_cast<const ElemT*>(src), static_cast<ElemT*>(out), outer, x_dim, idx_dim, inner, dim, fault);
+            }
+        };
+        if (eb == 4) run_assign(uint32_t{});
+        else if (eb == 2) run_assign(uint16_t{});
+        else if (eb == 8) run_assign(uint64_t{});
+        else run_assign(uint8_t{});
     } else {
-        if (dtype_id == 0) {
-            if (idx_is_i64) k_scatter_add_t<0, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(idx), src, out, outer, x_dim, idx_dim, inner, dim, fault);
-            else            k_scatter_add_t<0, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(idx), src, out, outer, x_dim, idx_dim, inner, dim, fault);
-        } else if (dtype_id == 1) {
-            if (idx_is_i64) k_scatter_add_t<1, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(idx), src, out, outer, x_dim, idx_dim, inner, dim, fault);
-            else            k_scatter_add_t<1, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(idx), src, out, outer, x_dim, idx_dim, inner, dim, fault);
-        } else if (dtype_id == 2) {
-            if (idx_is_i64) k_scatter_add_t<2, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(idx), src, out, outer, x_dim, idx_dim, inner, dim, fault);
-            else            k_scatter_add_t<2, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(idx), src, out, outer, x_dim, idx_dim, inner, dim, fault);
-        } else if (dtype_id == 3) {
-            if (idx_is_i64) k_scatter_add_t<3, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(idx), src, out, outer, x_dim, idx_dim, inner, dim, fault);
-            else            k_scatter_add_t<3, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(idx), src, out, outer, x_dim, idx_dim, inner, dim, fault);
-        }
+        auto run_add = [&](auto dt_tag) {
+            constexpr int DTYPE = decltype(dt_tag)::value;
+            auto launch_typed = [&](auto idx_tag) {
+                using IdxT = decltype(idx_tag);
+                if (try_scatter_add_fast<DTYPE, IdxT>(idx, src, out, outer, x_dim, idx_dim, inner, dim, fault)) {
+                    return;
+                }
+                if constexpr (DTYPE == 1 || DTYPE == 2) {
+                    int64_t skip_lo = -1, skip_hi = -1;
+                    if (!is_16f_32bit_cas_in_bounds(out, outer * x_dim * inner, skip_lo, skip_hi)) {
+                        k_scatter_add_16f_interior_t<DTYPE, IdxT><<<blocks, 256, 0, fast_ops_stream()>>>(
+                            static_cast<const IdxT*>(idx), src, out,
+                            outer, x_dim, idx_dim, inner, skip_lo, skip_hi, dim, fault);
+                        k_scatter_add_16f_edge_t<DTYPE, IdxT><<<1, 256, 0, fast_ops_stream()>>>(
+                            static_cast<const IdxT*>(idx), src, out,
+                            outer, x_dim, idx_dim, inner, skip_lo, skip_hi);
+                        return;
+                    }
+                }
+                k_scatter_add_t<DTYPE, IdxT><<<blocks, 256, 0, fast_ops_stream()>>>(
+                    static_cast<const IdxT*>(idx), src, out, outer, x_dim, idx_dim, inner, dim, fault);
+            };
+            if (idx_is_i64) launch_typed(int64_t{});
+            else            launch_typed(int32_t{});
+        };
+        if (dtype_id == 0)      run_add(std::integral_constant<int, 0>{});
+        else if (dtype_id == 1) run_add(std::integral_constant<int, 1>{});
+        else if (dtype_id == 2) run_add(std::integral_constant<int, 2>{});
+        else if (dtype_id == 3) run_add(std::integral_constant<int, 3>{});
     }
     checkCudaErrors(cudaGetLastError());
 }
@@ -1442,20 +3048,15 @@ void cuda_fast_index_add(
     }
     int64_t total = outer * idx_len * inner;
     if (total <= 0) return;
-    int blocks = grid_blocks(total);
-    if (dtype_id == 0) {
-        if (idx_is_i64) k_index_add_t<0, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(idx), src, out, outer, x_dim, idx_len, inner, alpha, dim, fault);
-        else            k_index_add_t<0, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(idx), src, out, outer, x_dim, idx_len, inner, alpha, dim, fault);
-    } else if (dtype_id == 1) {
-        if (idx_is_i64) k_index_add_t<1, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(idx), src, out, outer, x_dim, idx_len, inner, alpha, dim, fault);
-        else            k_index_add_t<1, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(idx), src, out, outer, x_dim, idx_len, inner, alpha, dim, fault);
-    } else if (dtype_id == 2) {
-        if (idx_is_i64) k_index_add_t<2, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(idx), src, out, outer, x_dim, idx_len, inner, alpha, dim, fault);
-        else            k_index_add_t<2, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(idx), src, out, outer, x_dim, idx_len, inner, alpha, dim, fault);
-    } else if (dtype_id == 3) {
-        if (idx_is_i64) k_index_add_t<3, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(idx), src, out, outer, x_dim, idx_len, inner, alpha, dim, fault);
-        else            k_index_add_t<3, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(idx), src, out, outer, x_dim, idx_len, inner, alpha, dim, fault);
-    }
+    auto run_ia = [&](auto dt_tag) {
+        constexpr int DTYPE = decltype(dt_tag)::value;
+        if (idx_is_i64) dispatch_index_add_typed<DTYPE, int64_t>(idx, src, out, outer, x_dim, idx_len, inner, alpha, dim, fault);
+        else            dispatch_index_add_typed<DTYPE, int32_t>(idx, src, out, outer, x_dim, idx_len, inner, alpha, dim, fault);
+    };
+    if (dtype_id == 0)      run_ia(std::integral_constant<int, 0>{});
+    else if (dtype_id == 1) run_ia(std::integral_constant<int, 1>{});
+    else if (dtype_id == 2) run_ia(std::integral_constant<int, 2>{});
+    else if (dtype_id == 3) run_ia(std::integral_constant<int, 3>{});
     checkCudaErrors(cudaGetLastError());
 }
 
@@ -1638,19 +3239,30 @@ void cuda_fast_scatter_strided(
             else            k_scatter_assign_strided_t<uint8_t, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(idx), static_cast<const uint8_t*>(src), static_cast<uint8_t*>(out), desc, x_dim, total, orig_dim, fault);
         }
     } else {
-        if (dtype_id == 0) {
-            if (idx_is_i64) k_scatter_add_strided_t<0, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(idx), src, out, desc, x_dim, total, orig_dim, fault);
-            else            k_scatter_add_strided_t<0, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(idx), src, out, desc, x_dim, total, orig_dim, fault);
-        } else if (dtype_id == 1) {
-            if (idx_is_i64) k_scatter_add_strided_t<1, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(idx), src, out, desc, x_dim, total, orig_dim, fault);
-            else            k_scatter_add_strided_t<1, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(idx), src, out, desc, x_dim, total, orig_dim, fault);
-        } else if (dtype_id == 2) {
-            if (idx_is_i64) k_scatter_add_strided_t<2, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(idx), src, out, desc, x_dim, total, orig_dim, fault);
-            else            k_scatter_add_strided_t<2, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(idx), src, out, desc, x_dim, total, orig_dim, fault);
-        } else if (dtype_id == 3) {
-            if (idx_is_i64) k_scatter_add_strided_t<3, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(idx), src, out, desc, x_dim, total, orig_dim, fault);
-            else            k_scatter_add_strided_t<3, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(idx), src, out, desc, x_dim, total, orig_dim, fault);
-        }
+        auto launch_scatter_add_strided = [&](auto dt_tag) {
+            constexpr int DTYPE = decltype(dt_tag)::value;
+            auto launch_idx = [&](auto idx_tag) {
+                using IdxT = decltype(idx_tag);
+                if constexpr (DTYPE == 1 || DTYPE == 2) {
+                    int64_t skip_lo = -1, skip_hi = -1;
+                    if (!is_16f_32bit_cas_in_bounds(out, x_bytes / 2, skip_lo, skip_hi)) {
+                        k_scatter_add_strided_t<DTYPE, IdxT, true><<<blocks, 256, 0, fast_ops_stream()>>>(
+                            static_cast<const IdxT*>(idx), src, out, desc, x_dim, total, orig_dim, fault, skip_lo, skip_hi);
+                        k_scatter_add_strided_16f_edge_t<DTYPE, IdxT><<<1, 256, 0, fast_ops_stream()>>>(
+                            static_cast<const IdxT*>(idx), src, out, desc, x_dim, total, skip_lo, skip_hi);
+                        return;
+                    }
+                }
+                k_scatter_add_strided_t<DTYPE, IdxT, false><<<blocks, 256, 0, fast_ops_stream()>>>(
+                    static_cast<const IdxT*>(idx), src, out, desc, x_dim, total, orig_dim, fault);
+            };
+            if (idx_is_i64) launch_idx(int64_t{});
+            else            launch_idx(int32_t{});
+        };
+        if (dtype_id == 0)      launch_scatter_add_strided(std::integral_constant<int, 0>{});
+        else if (dtype_id == 1) launch_scatter_add_strided(std::integral_constant<int, 1>{});
+        else if (dtype_id == 2) launch_scatter_add_strided(std::integral_constant<int, 2>{});
+        else if (dtype_id == 3) launch_scatter_add_strided(std::integral_constant<int, 3>{});
     }
     checkCudaErrors(cudaGetLastError());
 }
@@ -1685,19 +3297,30 @@ void cuda_fast_index_add_strided(
         return;
     }
     int blocks = grid_blocks(total);
-    if (dtype_id == 0) {
-        if (idx_is_i64) k_index_add_strided_t<0, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(idx), src, out, desc, idx_stride, x_dim, total, alpha, orig_dim, fault);
-        else            k_index_add_strided_t<0, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(idx), src, out, desc, idx_stride, x_dim, total, alpha, orig_dim, fault);
-    } else if (dtype_id == 1) {
-        if (idx_is_i64) k_index_add_strided_t<1, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(idx), src, out, desc, idx_stride, x_dim, total, alpha, orig_dim, fault);
-        else            k_index_add_strided_t<1, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(idx), src, out, desc, idx_stride, x_dim, total, alpha, orig_dim, fault);
-    } else if (dtype_id == 2) {
-        if (idx_is_i64) k_index_add_strided_t<2, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(idx), src, out, desc, idx_stride, x_dim, total, alpha, orig_dim, fault);
-        else            k_index_add_strided_t<2, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(idx), src, out, desc, idx_stride, x_dim, total, alpha, orig_dim, fault);
-    } else if (dtype_id == 3) {
-        if (idx_is_i64) k_index_add_strided_t<3, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(idx), src, out, desc, idx_stride, x_dim, total, alpha, orig_dim, fault);
-        else            k_index_add_strided_t<3, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(idx), src, out, desc, idx_stride, x_dim, total, alpha, orig_dim, fault);
-    }
+    auto launch_index_add_strided = [&](auto dt_tag) {
+        constexpr int DTYPE = decltype(dt_tag)::value;
+        auto launch_idx = [&](auto idx_tag) {
+            using IdxT = decltype(idx_tag);
+            if constexpr (DTYPE == 1 || DTYPE == 2) {
+                int64_t skip_lo = -1, skip_hi = -1;
+                if (!is_16f_32bit_cas_in_bounds(out, x_bytes / 2, skip_lo, skip_hi)) {
+                    k_index_add_strided_t<DTYPE, IdxT, true><<<blocks, 256, 0, fast_ops_stream()>>>(
+                        static_cast<const IdxT*>(idx), src, out, desc, idx_stride, x_dim, total, alpha, orig_dim, fault, skip_lo, skip_hi);
+                    k_index_add_strided_16f_edge_t<DTYPE, IdxT><<<1, 256, 0, fast_ops_stream()>>>(
+                        static_cast<const IdxT*>(idx), src, out, desc, idx_stride, x_dim, total, static_cast<float>(alpha), skip_lo, skip_hi);
+                    return;
+                }
+            }
+            k_index_add_strided_t<DTYPE, IdxT, false><<<blocks, 256, 0, fast_ops_stream()>>>(
+                static_cast<const IdxT*>(idx), src, out, desc, idx_stride, x_dim, total, alpha, orig_dim, fault);
+        };
+        if (idx_is_i64) launch_idx(int64_t{});
+        else            launch_idx(int32_t{});
+    };
+    if (dtype_id == 0)      launch_index_add_strided(std::integral_constant<int, 0>{});
+    else if (dtype_id == 1) launch_index_add_strided(std::integral_constant<int, 1>{});
+    else if (dtype_id == 2) launch_index_add_strided(std::integral_constant<int, 2>{});
+    else if (dtype_id == 3) launch_index_add_strided(std::integral_constant<int, 3>{});
     checkCudaErrors(cudaGetLastError());
 }
 
