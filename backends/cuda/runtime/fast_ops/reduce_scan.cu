@@ -542,32 +542,32 @@ __device__ __forceinline__ uint64_t row_prod_int(
     return acc;
 }
 
-template <typename T>
+template <typename InT, typename OutT = InT>
 __global__ __launch_bounds__(256) void k_prod_int_warp(
-    const T* __restrict__ xp, T* __restrict__ out, int64_t rows, int64_t width
+    const InT* __restrict__ xp, OutT* __restrict__ out, int64_t rows, int64_t width
 ) {
     const int wid = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int wpb = blockDim.x >> 5;
     const int64_t total_w = static_cast<int64_t>(gridDim.x) * wpb;
     for (int64_t row = static_cast<int64_t>(blockIdx.x) * wpb + wid; row < rows; row += total_w) {
-        unsigned long long acc = static_cast<unsigned long long>(row_prod_int<T, 32>(xp + row * width, width, lane));
+        unsigned long long acc = static_cast<unsigned long long>(row_prod_int<InT, 32>(xp + row * width, width, lane));
         #pragma unroll
         for (int o = 16; o > 0; o >>= 1) acc *= __shfl_down_sync(0xffffffffu, acc, o);
-        if (lane == 0) out[row] = static_cast<T>(static_cast<int64_t>(acc));
+        if (lane == 0) out[row] = static_cast<OutT>(static_cast<int64_t>(acc));
     }
 }
 
-template <typename T>
+template <typename InT, typename OutT = InT>
 __global__ __launch_bounds__(256) void k_prod_int_block(
-    const T* __restrict__ xp, T* __restrict__ out, int64_t rows, int64_t width
+    const InT* __restrict__ xp, OutT* __restrict__ out, int64_t rows, int64_t width
 ) {
     __shared__ unsigned long long s[8];
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int wid = tid >> 5;
     for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
-        unsigned long long acc = static_cast<unsigned long long>(row_prod_int<T, 256>(xp + row * width, width, tid));
+        unsigned long long acc = static_cast<unsigned long long>(row_prod_int<InT, 256>(xp + row * width, width, tid));
         #pragma unroll
         for (int o = 16; o > 0; o >>= 1) acc *= __shfl_down_sync(0xffffffffu, acc, o);
         if (lane == 0) s[wid] = acc;
@@ -576,7 +576,7 @@ __global__ __launch_bounds__(256) void k_prod_int_block(
             unsigned long long v = (lane < 8) ? s[lane] : 1ULL;
             #pragma unroll
             for (int o = 4; o > 0; o >>= 1) v *= __shfl_down_sync(0xffffffffu, v, o);
-            if (lane == 0) out[row] = static_cast<T>(static_cast<int64_t>(v));
+            if (lane == 0) out[row] = static_cast<OutT>(static_cast<int64_t>(v));
         }
         if (row + gridDim.x < rows) __syncthreads();
     }
@@ -912,6 +912,11 @@ __global__ __launch_bounds__(256) void k_arg_reduce_int_block(
     }
 }
 
+__device__ __forceinline__ int scan_prod_is_risky(float x) {
+    uint32_t e = (__float_as_uint(x) >> 23) & 0xffu;
+    return (e <= 2u || e >= 253u) ? 1 : 0;
+}
+
 template <int DTYPE, int IS_PROD>
 __global__ __launch_bounds__(256) void k_scan_warp_t(
     const void* __restrict__ xp, void* __restrict__ yp, int64_t rows, int64_t width
@@ -923,16 +928,51 @@ __global__ __launch_bounds__(256) void k_scan_warp_t(
     for (int64_t row = static_cast<int64_t>(blockIdx.x) * wpb + wid; row < rows; row += total_w) {
         const int64_t row_start = row * width;
         float carry = IS_PROD ? 1.0f : 0.0f;
+        int64_t seq_ckpt = 0;
+        float seq_ckpt_carry = 1.0f;
         for (int64_t tile = 0; tile < width; tile += 32) {
             int64_t col = tile + lane;
             bool active = col < width;
-            float v = active ? load_elem_f32<DTYPE>(xp, row_start + col) : (IS_PROD ? 1.0f : 0.0f);
+            float v_orig = active ? load_elem_f32<DTYPE>(xp, row_start + col) : (IS_PROD ? 1.0f : 0.0f);
+            float v = v_orig;
+            int risky = 0;
+            if constexpr (IS_PROD) {
+                risky = scan_prod_is_risky(carry) | scan_prod_is_risky(v);
+            }
             #pragma unroll
             for (int d = 1; d < 32; d <<= 1) {
                 float n = __shfl_up_sync(0xffffffffu, v, d);
-                if (lane >= d) v = IS_PROD ? (v * n) : (v + n);
+                if (lane >= d) {
+                    v = IS_PROD ? (v * n) : (v + n);
+                    if constexpr (IS_PROD) risky |= scan_prod_is_risky(v);
+                }
             }
             v = IS_PROD ? (v * carry) : (v + carry);
+            if constexpr (IS_PROD) {
+                risky |= scan_prod_is_risky(v);
+                if (__any_sync(0xffffffffu, risky)) {
+                    float seq = seq_ckpt_carry;
+                    if (seq_ckpt < tile) {
+                        __syncwarp(0xffffffffu);
+                        if (lane == 0) {
+                            float exact = seq_ckpt_carry;
+                            for (int64_t c = seq_ckpt; c < tile; ++c) {
+                                exact = exact * load_elem_f32<DTYPE>(xp, row_start + c);
+                                store_elem_f32<DTYPE>(yp, row_start + c, exact);
+                            }
+                            seq = exact;
+                        }
+                        seq = __shfl_sync(0xffffffffu, seq, 0);
+                    }
+                    for (int i = 0; i < 32; ++i) {
+                        float xi = __shfl_sync(0xffffffffu, v_orig, i);
+                        seq = seq * xi;
+                        if (lane == i) v = seq;
+                    }
+                    seq_ckpt = tile + 32;
+                    seq_ckpt_carry = __shfl_sync(0xffffffffu, v, 31);
+                }
+            }
             if (active) store_elem_f32<DTYPE>(yp, row_start + col, v);
             carry = __shfl_sync(0xffffffffu, v, 31);
         }
@@ -943,23 +983,33 @@ __global__ __launch_bounds__(256) void k_scan_warp_t(
 // eight totals in order, starting with the preceding tile's carry: a tree
 // over these totals would reassociate FP32 operations (notably Inf * 0).
 template <int DTYPE, int IS_PROD>
-__global__ void k_scan_block_t(
+__global__ __launch_bounds__(256) void k_scan_block_t(
     const void* __restrict__ xp, void* __restrict__ yp, int64_t rows, int64_t width
 ) {
     __shared__ float totals[2][8];
+    __shared__ float s_seq_carry;
     const int wid = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     constexpr float identity = IS_PROD ? 1.0f : 0.0f;
     for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
         float carry = identity;
+        int64_t seq_ckpt = 0;
+        float seq_ckpt_carry = 1.0f;
         for (int64_t tile = 0; tile < width; tile += 256) {
             const int64_t c = tile + threadIdx.x;
             const int64_t index = row * width + c;
             float v = c < width ? load_elem_f32<DTYPE>(xp, index) : identity;
+            int risky = 0;
+            if constexpr (IS_PROD) {
+                risky = scan_prod_is_risky(carry) | scan_prod_is_risky(v);
+            }
             #pragma unroll
             for (int d = 1; d < 32; d <<= 1) {
                 float n = __shfl_up_sync(0xffffffffu, v, d);
-                if (lane >= d) v = IS_PROD ? v * n : v + n;
+                if (lane >= d) {
+                    v = IS_PROD ? v * n : v + n;
+                    if constexpr (IS_PROD) risky |= scan_prod_is_risky(v);
+                }
             }
             // Alternate slots so the next tile can start loading immediately.
             float* slot = totals[(tile >> 8) & 1];
@@ -970,8 +1020,34 @@ __global__ void k_scan_block_t(
             for (int w = 0; w < 8; ++w) {
                 if (w == wid) prefix = carry;
                 carry = IS_PROD ? slot[w] * carry : slot[w] + carry;
+                if constexpr (IS_PROD) risky |= scan_prod_is_risky(carry);
             }
-            if (c < width) store_elem_f32<DTYPE>(yp, index, IS_PROD ? v * prefix : v + prefix);
+            float out_v = IS_PROD ? (v * prefix) : (v + prefix);
+            if constexpr (IS_PROD) {
+                risky |= scan_prod_is_risky(out_v);
+                if (__syncthreads_or(risky)) {
+                    if (threadIdx.x == 0) {
+                        float seq = seq_ckpt_carry;
+                        for (int64_t col = seq_ckpt; col < tile; ++col) {
+                            seq = seq * load_elem_f32<DTYPE>(xp, row * width + col);
+                            store_elem_f32<DTYPE>(yp, row * width + col, seq);
+                        }
+                        const int64_t end = (tile + 256 < width) ? (tile + 256) : width;
+                        for (int64_t col = tile; col < end; ++col) {
+                            seq = seq * load_elem_f32<DTYPE>(xp, row * width + col);
+                            store_elem_f32<DTYPE>(yp, row * width + col, seq);
+                        }
+                        s_seq_carry = seq;
+                    }
+                    __syncthreads();
+                    carry = s_seq_carry;
+                    seq_ckpt = tile + 256;
+                    seq_ckpt_carry = carry;
+                    __syncthreads();
+                    continue;
+                }
+            }
+            if (c < width) store_elem_f32<DTYPE>(yp, index, out_v);
         }
         if (row + gridDim.x < rows) __syncthreads();
     }
@@ -2260,6 +2336,119 @@ __global__ __launch_bounds__(256) void k_reduce_int_warp(
     }
 }
 
+template <typename InT, typename OutT, int OP>
+__global__ __launch_bounds__(256) void k_reduce_int_block(
+    const InT* __restrict__ xp, OutT* __restrict__ out, int64_t rows, int64_t width
+) {
+    __shared__ unsigned long long s_sum[8];
+    __shared__ long long s_val[8];
+    __shared__ int s_has[8];
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
+        const InT* r = xp + row * width;
+        if constexpr (OP == 0) {
+            uint64_t acc = 0;
+            if constexpr (sizeof(InT) == 4) {
+                if (width >= 16 && (reinterpret_cast<uintptr_t>(r) & 3u) == 0u) {
+                    int64_t mis = static_cast<int64_t>((reinterpret_cast<uintptr_t>(r) >> 2) & 3u);
+                    int64_t lead = mis ? (4 - mis) : 0;
+                    int64_t n4 = (width - lead) >> 2;
+                    int64_t tail = lead + (n4 << 2);
+                    if (tid < lead) acc += static_cast<uint64_t>(static_cast<int64_t>(r[tid]));
+                    const int4* p4 = reinterpret_cast<const int4*>(r + lead);
+                    for (int64_t c = tid; c < n4; c += 256) {
+                        int4 v = p4[c];
+                        acc += static_cast<uint64_t>(static_cast<int64_t>(v.x))
+                             + static_cast<uint64_t>(static_cast<int64_t>(v.y))
+                             + static_cast<uint64_t>(static_cast<int64_t>(v.z))
+                             + static_cast<uint64_t>(static_cast<int64_t>(v.w));
+                    }
+                    if (tail + tid < width) acc += static_cast<uint64_t>(static_cast<int64_t>(r[tail + tid]));
+                } else {
+                    for (int64_t c = tid; c < width; c += 256)
+                        acc += static_cast<uint64_t>(static_cast<int64_t>(r[c]));
+                }
+            } else {
+                if (width >= 8 && (reinterpret_cast<uintptr_t>(r) & 7u) == 0u) {
+                    int64_t lead = static_cast<int64_t>((reinterpret_cast<uintptr_t>(r) >> 3) & 1u);
+                    int64_t n2 = (width - lead) >> 1;
+                    int64_t tail = lead + (n2 << 1);
+                    if (tid < lead) acc += static_cast<uint64_t>(static_cast<int64_t>(r[tid]));
+                    const longlong2* p2 = reinterpret_cast<const longlong2*>(r + lead);
+                    for (int64_t c = tid; c < n2; c += 256) {
+                        longlong2 v = p2[c];
+                        acc += static_cast<uint64_t>(static_cast<int64_t>(v.x))
+                             + static_cast<uint64_t>(static_cast<int64_t>(v.y));
+                    }
+                    if (tail + tid < width) acc += static_cast<uint64_t>(static_cast<int64_t>(r[tail + tid]));
+                } else {
+                    for (int64_t c = tid; c < width; c += 256)
+                        acc += static_cast<uint64_t>(static_cast<int64_t>(r[c]));
+                }
+            }
+            acc = warp_allsum_u64(acc);
+            if (lane == 0) s_sum[wid] = static_cast<unsigned long long>(acc);
+            __syncthreads();
+            if (wid == 0) {
+                unsigned long long v = (lane < 8) ? s_sum[lane] : 0ULL;
+                #pragma unroll
+                for (int o = 4; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
+                if (lane == 0) out[row] = static_cast<OutT>(v);
+            }
+        } else {
+            bool has = false;
+            long long best = 0;
+            auto upd = [&](long long v) {
+                if (!has || (OP == 2 ? (v > best) : (v < best))) { best = v; has = true; }
+            };
+            if constexpr (sizeof(InT) == 4) {
+                if (width >= 16 && (reinterpret_cast<uintptr_t>(r) & 3u) == 0u) {
+                    int64_t mis = static_cast<int64_t>((reinterpret_cast<uintptr_t>(r) >> 2) & 3u);
+                    int64_t lead = mis ? (4 - mis) : 0;
+                    int64_t n4 = (width - lead) >> 2;
+                    int64_t tail = lead + (n4 << 2);
+                    if (tid < lead) upd(static_cast<long long>(r[tid]));
+                    const int4* p4 = reinterpret_cast<const int4*>(r + lead);
+                    for (int64_t c = tid; c < n4; c += 256) {
+                        int4 v = p4[c];
+                        upd(static_cast<long long>(v.x));
+                        upd(static_cast<long long>(v.y));
+                        upd(static_cast<long long>(v.z));
+                        upd(static_cast<long long>(v.w));
+                    }
+                    if (tail + tid < width) upd(static_cast<long long>(r[tail + tid]));
+                } else {
+                    for (int64_t c = tid; c < width; c += 256) upd(static_cast<long long>(r[c]));
+                }
+            } else {
+                for (int64_t c = tid; c < width; c += 256) upd(static_cast<long long>(r[c]));
+            }
+            #pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+                long long ob = __shfl_xor_sync(0xffffffffu, best, o);
+                int oh = __shfl_xor_sync(0xffffffffu, has ? 1 : 0, o);
+                if (oh && (!has || (OP == 2 ? (ob > best) : (ob < best)))) { best = ob; has = true; }
+            }
+            if (lane == 0) { s_val[wid] = best; s_has[wid] = has ? 1 : 0; }
+            __syncthreads();
+            if (wid == 0) {
+                long long bv = (lane < 8) ? s_val[lane] : 0LL;
+                int bh = (lane < 8) ? s_has[lane] : 0;
+                #pragma unroll
+                for (int o = 4; o > 0; o >>= 1) {
+                    long long ob = __shfl_xor_sync(0xffffffffu, bv, o);
+                    int oh = __shfl_xor_sync(0xffffffffu, bh, o);
+                    if (oh && (!bh || (OP == 2 ? (ob > bv) : (ob < bv)))) { bv = ob; bh = 1; }
+                }
+                if (lane == 0) out[row] = static_cast<OutT>(bv);
+            }
+        }
+        if (row + gridDim.x < rows) __syncthreads();
+    }
+}
+
 template <int DTYPE>
 __device__ __forceinline__ int is_elem_nz(const void* xp, int64_t idx) {
     if constexpr (DTYPE == 0) return static_cast<const float*>(xp)[idx] != 0.0f ? 1 : 0;
@@ -2734,12 +2923,14 @@ void cuda_fast_prod_lastdim_int(
     if (width <= 1024 && rows >= 8) {
         int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
         if (blocks < 1) blocks = 1;
-        if (is_i64) k_prod_int_warp<int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(x), static_cast<int64_t*>(out), rows, width);
-        else        k_prod_int_warp<int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(x), static_cast<int32_t*>(out), rows, width);
+        if (is_i64 == 1)      k_prod_int_warp<int64_t, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(x), static_cast<int64_t*>(out), rows, width);
+        else if (is_i64 == 2) k_prod_int_warp<int32_t, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(x), static_cast<int64_t*>(out), rows, width);
+        else                  k_prod_int_warp<int32_t, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(x), static_cast<int32_t*>(out), rows, width);
     } else {
         int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
-        if (is_i64) k_prod_int_block<int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(x), static_cast<int64_t*>(out), rows, width);
-        else        k_prod_int_block<int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(x), static_cast<int32_t*>(out), rows, width);
+        if (is_i64 == 1)      k_prod_int_block<int64_t, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(x), static_cast<int64_t*>(out), rows, width);
+        else if (is_i64 == 2) k_prod_int_block<int32_t, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(x), static_cast<int64_t*>(out), rows, width);
+        else                  k_prod_int_block<int32_t, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(x), static_cast<int32_t*>(out), rows, width);
     }
     checkCudaErrors(cudaGetLastError());
 }
@@ -2995,24 +3186,40 @@ void cuda_fast_reduce_lastdim(
         else if (op == 6) dispatch_reduce_bool_cnz<6>(x, out, rows, width, dtype_id, use_block, blocks);
         else              dispatch_reduce_bool_cnz<7>(x, out, rows, width, dtype_id, use_block, blocks);
     } else if (dtype_id == 3 || dtype_id == 4) {
-        int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
+        const bool use_block = (width > 2048 || rows < 8);
+        int blocks = use_block
+            ? static_cast<int>(std::min<int64_t>(rows, 65535))
+            : static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
         if (blocks < 1) blocks = 1;
         if (dtype_id == 3) {
             const int32_t* ix = static_cast<const int32_t*>(x);
             if (op == 0) {
-                if (out_i64) k_reduce_int_warp<int32_t, int64_t, 0><<<blocks, 256, 0, fast_ops_stream()>>>(ix, static_cast<int64_t*>(out), rows, width);
-                else         k_reduce_int_warp<int32_t, int32_t, 0><<<blocks, 256, 0, fast_ops_stream()>>>(ix, static_cast<int32_t*>(out), rows, width);
+                if (use_block) {
+                    if (out_i64) k_reduce_int_block<int32_t, int64_t, 0><<<blocks, 256, 0, fast_ops_stream()>>>(ix, static_cast<int64_t*>(out), rows, width);
+                    else         k_reduce_int_block<int32_t, int32_t, 0><<<blocks, 256, 0, fast_ops_stream()>>>(ix, static_cast<int32_t*>(out), rows, width);
+                } else {
+                    if (out_i64) k_reduce_int_warp<int32_t, int64_t, 0><<<blocks, 256, 0, fast_ops_stream()>>>(ix, static_cast<int64_t*>(out), rows, width);
+                    else         k_reduce_int_warp<int32_t, int32_t, 0><<<blocks, 256, 0, fast_ops_stream()>>>(ix, static_cast<int32_t*>(out), rows, width);
+                }
             } else if (op == 2) {
-                k_reduce_int_warp<int32_t, int32_t, 2><<<blocks, 256, 0, fast_ops_stream()>>>(ix, static_cast<int32_t*>(out), rows, width);
+                if (use_block) k_reduce_int_block<int32_t, int32_t, 2><<<blocks, 256, 0, fast_ops_stream()>>>(ix, static_cast<int32_t*>(out), rows, width);
+                else           k_reduce_int_warp<int32_t, int32_t, 2><<<blocks, 256, 0, fast_ops_stream()>>>(ix, static_cast<int32_t*>(out), rows, width);
             } else if (op == 3) {
-                k_reduce_int_warp<int32_t, int32_t, 3><<<blocks, 256, 0, fast_ops_stream()>>>(ix, static_cast<int32_t*>(out), rows, width);
+                if (use_block) k_reduce_int_block<int32_t, int32_t, 3><<<blocks, 256, 0, fast_ops_stream()>>>(ix, static_cast<int32_t*>(out), rows, width);
+                else           k_reduce_int_warp<int32_t, int32_t, 3><<<blocks, 256, 0, fast_ops_stream()>>>(ix, static_cast<int32_t*>(out), rows, width);
             }
         } else {
             const int64_t* ix = static_cast<const int64_t*>(x);
             int64_t* io = static_cast<int64_t*>(out);
-            if (op == 0)      k_reduce_int_warp<int64_t, int64_t, 0><<<blocks, 256, 0, fast_ops_stream()>>>(ix, io, rows, width);
-            else if (op == 2) k_reduce_int_warp<int64_t, int64_t, 2><<<blocks, 256, 0, fast_ops_stream()>>>(ix, io, rows, width);
-            else if (op == 3) k_reduce_int_warp<int64_t, int64_t, 3><<<blocks, 256, 0, fast_ops_stream()>>>(ix, io, rows, width);
+            if (use_block) {
+                if (op == 0)      k_reduce_int_block<int64_t, int64_t, 0><<<blocks, 256, 0, fast_ops_stream()>>>(ix, io, rows, width);
+                else if (op == 2) k_reduce_int_block<int64_t, int64_t, 2><<<blocks, 256, 0, fast_ops_stream()>>>(ix, io, rows, width);
+                else if (op == 3) k_reduce_int_block<int64_t, int64_t, 3><<<blocks, 256, 0, fast_ops_stream()>>>(ix, io, rows, width);
+            } else {
+                if (op == 0)      k_reduce_int_warp<int64_t, int64_t, 0><<<blocks, 256, 0, fast_ops_stream()>>>(ix, io, rows, width);
+                else if (op == 2) k_reduce_int_warp<int64_t, int64_t, 2><<<blocks, 256, 0, fast_ops_stream()>>>(ix, io, rows, width);
+                else if (op == 3) k_reduce_int_warp<int64_t, int64_t, 3><<<blocks, 256, 0, fast_ops_stream()>>>(ix, io, rows, width);
+            }
         }
     }
     checkCudaErrors(cudaGetLastError());
