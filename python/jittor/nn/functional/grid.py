@@ -7,18 +7,24 @@ import jittor as jt
 import numpy as np
 
 from .interpolation import _interpolate
-from ..._runtime.dispatch import dispatch_context, register_kernel, select_kernel
+from ..._runtime.dispatch import backend_op, dispatch_context, register_kernel, select_kernel, try_dispatch
 
-_CUDA_GRID_SAMPLE_LOADED = False
+_BACKEND_GRID_SAMPLE = backend_op("grid_sample")
+_BACKEND_AFFINE_GRID = backend_op("affine_grid")
 _GS_MODE_MAP = {"bilinear": 0, "nearest": 1}
 _GS_PAD_MAP = {"zeros": 0, "border": 1, "reflection": 2}
+_CAPTURE_GS_HELPER = None
 
 
-def _ensure_cuda_grid_sample():
-    global _CUDA_GRID_SAMPLE_LOADED
-    if not _CUDA_GRID_SAMPLE_LOADED:
-        _CUDA_GRID_SAMPLE_LOADED = True
-        from jittor.backends.cuda.kernels.nn import grid_sample_cuda as _cuda_grid_sample_kernels  # noqa: F401
+def _get_capture_gs_helper():
+    global _CAPTURE_GS_HELPER
+    if _CAPTURE_GS_HELPER is None:
+        from jittor.backends.cuda.kernels.nn.grid_sample_cuda import (
+            _grid_sample_capture_bilinear,
+            _supports_capture_bilinear,
+        )
+        _CAPTURE_GS_HELPER = (_supports_capture_bilinear, _grid_sample_capture_bilinear)
+    return _CAPTURE_GS_HELPER
 
 
 def grid_sample_v0(input, grid, mode="bilinear", padding_mode="zeros"):
@@ -142,8 +148,10 @@ def make_base_grid_5D(theta, N, C, D, H, W, align_corners):
 
 
 def affine_grid_generator_4D(theta, N, C, H, W, align_corners):
-    from ..._runtime.dispatch import try_dispatch
-    _ensure_cuda_grid_sample()
+    if int(theta.shape[0]) == int(N):
+        res = _BACKEND_AFFINE_GRID(theta, int(H), int(W), bool(align_corners))
+        if res is not None:
+            return res
     fast = try_dispatch("nn.affine_grid_4d", theta, N, C, H, W, align_corners)
     if fast is not None:
         return fast
@@ -393,7 +401,22 @@ def grid_sample(
         raise jt.JittorValueError(
             f"grid_sample padding_mode must be 'zeros', 'border' or 'reflection', got {padding_mode!r}"
         )
-    _ensure_cuda_grid_sample()
+    if (input.ndim == 4 and grid.ndim == 4 and input.dtype == grid.dtype
+            and input.shape[0] == grid.shape[0] and grid.shape[3] == 2
+            and input.shape[0] > 0 and input.shape[1] > 0
+            and input.shape[2] > 0 and input.shape[3] > 0
+            and grid.shape[1] > 0 and grid.shape[2] > 0):
+        if (jt.flags.no_grad and mode == "bilinear" and padding_mode == "zeros"
+                and type(align_corners) is bool and 1 <= int(grid.shape[2]) <= 8):
+            supports_cap, run_cap = _get_capture_gs_helper()
+            if supports_cap(input, grid, mode, padding_mode, align_corners):
+                with device_scope_like(input):
+                    return run_cap(input, grid, mode, padding_mode, align_corners)
+        res = _BACKEND_GRID_SAMPLE(
+            input, grid, _GS_MODE_MAP[mode], _GS_PAD_MAP[padding_mode], bool(align_corners)
+        )
+        if res is not None:
+            return res
     kernel = select_kernel("nn.grid_sample", input, grid, mode, padding_mode, align_corners)
     if kernel is not None:
         return kernel(input, grid, mode, padding_mode, align_corners)

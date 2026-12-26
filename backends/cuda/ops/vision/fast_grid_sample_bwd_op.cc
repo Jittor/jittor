@@ -15,6 +15,7 @@ static inline int fast_gsb_dtype_id(NanoString dt) {
     if (dt == ns_float32) return 0;
     if (dt == ns_float16) return 1;
     if (dt == ns_bfloat16) return 2;
+    if (dt == ns_float64) return 3;
     return -1;
 }
 
@@ -23,6 +24,8 @@ FastGridSampleBwdOp::FastGridSampleBwdOp(
 ) : x(x), grid(grid), dy(dy), out(nullptr),
     mode(mode), padding_mode(padding_mode), align_corners(align_corners), for_grid(for_grid) {
     USER_CHECK(accelerator_backend_id() == BackendId::Cuda) << "fast_grid_sample_bwd requires CUDA";
+    USER_CHECK(mode == 0 || mode == 1) << "fast_grid_sample_bwd invalid mode";
+    USER_CHECK(padding_mode >= 0 && padding_mode <= 2) << "fast_grid_sample_bwd invalid padding_mode";
     if (!x->is_contiguous() || !grid->is_contiguous() || !dy->is_contiguous()) {
         VarPtr xc = x->is_contiguous() ? VarPtr(x) : contiguous_storage(x);
         VarPtr gc = grid->is_contiguous() ? VarPtr(grid) : contiguous_storage(grid);
@@ -31,7 +34,7 @@ FastGridSampleBwdOp::FastGridSampleBwdOp(
         forward(ctor(xc.ptr, gc.ptr, dc.ptr, mode, padding_mode, align_corners, for_grid));
         return;
     }
-    USER_CHECK(fast_gsb_dtype_id(x->dtype()) >= 0) << "fast_grid_sample_bwd requires float32/float16/bfloat16";
+    USER_CHECK(fast_gsb_dtype_id(x->dtype()) >= 0) << "fast_grid_sample_bwd requires float32/float16/bfloat16/float64";
     set_flag(OpFlags::_cuda, 1);
     set_flag(OpFlags::_cpu, 0);
     set_flag(OpFlags::_manual_set_vnbb);

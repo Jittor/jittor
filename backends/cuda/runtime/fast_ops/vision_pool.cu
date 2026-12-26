@@ -75,18 +75,56 @@ __device__ __forceinline__ void atomic_add_vp(void* base, int64_t idx, float del
     }
 }
 
-// ---- Affine Grid 4D (16f) ----
 template <int DTYPE>
-__global__ void k_affine_grid_4d_t(
+struct VisAcc { using type = float; };
+template <>
+struct VisAcc<3> { using type = double; };
+
+template <int DTYPE>
+__device__ __forceinline__ typename VisAcc<DTYPE>::type vis_load(const void* base, int64_t idx) {
+    if constexpr (DTYPE == 3) return static_cast<const double*>(base)[idx];
+    else return load_elem_f32<DTYPE>(base, idx);
+}
+
+template <int DTYPE>
+__device__ __forceinline__ void vis_store(void* base, int64_t idx, typename VisAcc<DTYPE>::type val) {
+    if constexpr (DTYPE == 3) static_cast<double*>(base)[idx] = val;
+    else store_elem_f32<DTYPE>(base, idx, val);
+}
+
+template <int DTYPE>
+__device__ __forceinline__ void vis_atomic_add(void* base, int64_t idx, typename VisAcc<DTYPE>::type delta) {
+    if (delta == static_cast<typename VisAcc<DTYPE>::type>(0)) return;
+    if constexpr (DTYPE == 3) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 600
+        atomicAdd(static_cast<double*>(base) + idx, delta);
+#else
+        unsigned long long* addr = reinterpret_cast<unsigned long long*>(static_cast<double*>(base) + idx);
+        unsigned long long old = *addr, assumed;
+        do {
+            assumed = old;
+            double next_val = __longlong_as_double(static_cast<long long>(assumed)) + delta;
+            old = atomicCAS(addr, assumed, static_cast<unsigned long long>(__double_as_longlong(next_val)));
+        } while (assumed != old);
+#endif
+    } else {
+        atomic_add_vp<DTYPE>(base, idx, delta);
+    }
+}
+
+// ---- Affine Grid 4D (f32 / f16 / bf16 / f64) ----
+template <int DTYPE>
+__global__ __launch_bounds__(256) void k_affine_grid_4d_t(
     const void* __restrict__ theta, void* __restrict__ out,
     int64_t N, int64_t H, int64_t W, int align_corners
 ) {
+    using AccT = typename VisAcc<DTYPE>::type;
     const int64_t HW = H * W;
     const int64_t total = N * HW;
-    const float sx = (W > 1) ? (2.0f / static_cast<float>(W - 1)) : 0.0f;
-    const float sy = (H > 1) ? (2.0f / static_cast<float>(H - 1)) : 0.0f;
-    const float fx = align_corners ? 1.0f : (static_cast<float>(W - 1) / static_cast<float>(W));
-    const float fy = align_corners ? 1.0f : (static_cast<float>(H - 1) / static_cast<float>(H));
+    const AccT sx = (W > 1) ? (static_cast<AccT>(2) / static_cast<AccT>(W - 1)) : static_cast<AccT>(0);
+    const AccT sy = (H > 1) ? (static_cast<AccT>(2) / static_cast<AccT>(H - 1)) : static_cast<AccT>(0);
+    const AccT fx = align_corners ? static_cast<AccT>(1) : (static_cast<AccT>(W - 1) / static_cast<AccT>(W));
+    const AccT fy = align_corners ? static_cast<AccT>(1) : (static_cast<AccT>(H - 1) / static_cast<AccT>(H));
     for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
          idx < total;
          idx += static_cast<int64_t>(gridDim.x) * blockDim.x) {
@@ -94,13 +132,13 @@ __global__ void k_affine_grid_4d_t(
         int64_t rem = idx - n * HW;
         int64_t h = rem / W;
         int64_t w = rem - h * W;
-        float x = (W > 1) ? ((static_cast<float>(w) * sx - 1.0f) * fx) : 0.0f;
-        float y = (H > 1) ? ((static_cast<float>(h) * sy - 1.0f) * fy) : 0.0f;
+        AccT x = (W > 1) ? ((static_cast<AccT>(w) * sx - static_cast<AccT>(1)) * fx) : static_cast<AccT>(0);
+        AccT y = (H > 1) ? ((static_cast<AccT>(h) * sy - static_cast<AccT>(1)) * fy) : static_cast<AccT>(0);
         int64_t tb = n * 6;
-        float ox = load_elem_f32<DTYPE>(theta, tb + 0) * x + load_elem_f32<DTYPE>(theta, tb + 1) * y + load_elem_f32<DTYPE>(theta, tb + 2);
-        float oy = load_elem_f32<DTYPE>(theta, tb + 3) * x + load_elem_f32<DTYPE>(theta, tb + 4) * y + load_elem_f32<DTYPE>(theta, tb + 5);
-        store_elem_f32<DTYPE>(out, idx * 2, ox);
-        store_elem_f32<DTYPE>(out, idx * 2 + 1, oy);
+        AccT ox = vis_load<DTYPE>(theta, tb + 0) * x + vis_load<DTYPE>(theta, tb + 1) * y + vis_load<DTYPE>(theta, tb + 2);
+        AccT oy = vis_load<DTYPE>(theta, tb + 3) * x + vis_load<DTYPE>(theta, tb + 4) * y + vis_load<DTYPE>(theta, tb + 5);
+        vis_store<DTYPE>(out, idx * 2, ox);
+        vis_store<DTYPE>(out, idx * 2 + 1, oy);
     }
 }
 
@@ -509,39 +547,64 @@ __global__ __launch_bounds__(256) void k_maxpool_bwd_scatter(
     }
 }
 
-// ---- Grid Sample 2D (forward + exact backward for both dx and dgrid) ----
-__device__ __forceinline__ float gs_coord_grad_f32(
-    float c, int64_t sz, int pad, int align, float& d_ix_dc
+// ---- Grid Sample 2D (f32 / f16 / bf16 / f64 forward + backward) ----
+template <typename AccT>
+__device__ __forceinline__ AccT gs_floor(AccT v) {
+    if constexpr (sizeof(AccT) == 8) return ::floor(v);
+    else return ::floorf(v);
+}
+template <typename AccT>
+__device__ __forceinline__ AccT gs_rint(AccT v) {
+    if constexpr (sizeof(AccT) == 8) return ::rint(v);
+    else return ::rintf(v);
+}
+template <typename AccT>
+__device__ __forceinline__ AccT gs_fabs(AccT v) {
+    if constexpr (sizeof(AccT) == 8) return ::fabs(v);
+    else return ::fabsf(v);
+}
+template <typename AccT>
+__device__ __forceinline__ AccT gs_fmod(AccT a, AccT b) {
+    if constexpr (sizeof(AccT) == 8) return ::fmod(a, b);
+    else return ::fmodf(a, b);
+}
+
+template <typename AccT>
+__device__ __forceinline__ AccT gs_coord_grad_t(
+    AccT c, int64_t sz, int pad, int align, AccT& d_ix_dc
 ) {
-    float mult = align ? (0.5f * static_cast<float>(sz - 1)) : (0.5f * static_cast<float>(sz));
-    float u = align ? (((c + 1.0f) * 0.5f) * static_cast<float>(sz - 1))
-                    : (((c + 1.0f) * static_cast<float>(sz) - 1.0f) * 0.5f);
+    const AccT zero = static_cast<AccT>(0);
+    const AccT one = static_cast<AccT>(1);
+    const AccT half = static_cast<AccT>(0.5);
+    const AccT mult = align ? (static_cast<AccT>(sz - 1) * half) : (static_cast<AccT>(sz) * half);
+    const AccT u = align
+        ? ((c + one) * half * static_cast<AccT>(sz - 1))
+        : (((c + one) * static_cast<AccT>(sz) - one) * half);
     if (pad == 0) {
         d_ix_dc = mult;
         return u;
     }
     if (pad == 1) {
-        if (u <= 0.0f) { d_ix_dc = 0.0f; return 0.0f; }
-        if (u >= static_cast<float>(sz - 1)) { d_ix_dc = 0.0f; return static_cast<float>(sz - 1); }
+        if (u <= zero) { d_ix_dc = zero; return zero; }
+        if (u >= static_cast<AccT>(sz - 1)) { d_ix_dc = zero; return static_cast<AccT>(sz - 1); }
         d_ix_dc = mult;
         return u;
     }
-    // pad == 2: reflection
-    float tlo = align ? 0.0f : -1.0f;
-    float thi = align ? static_cast<float>(2 * (sz - 1)) : static_cast<float>(2 * sz - 1);
+    AccT tlo = align ? zero : -one;
+    AccT thi = align ? static_cast<AccT>(2 * (sz - 1)) : static_cast<AccT>(2 * sz - 1);
     if (tlo == thi) {
-        d_ix_dc = 0.0f;
-        return 0.0f;
+        d_ix_dc = zero;
+        return zero;
     }
-    float m = tlo * 0.5f;
-    float span = (thi - tlo) * 0.5f;
-    float diff = u - m;
-    float a = ::fabsf(diff);
-    float ex = ::fmodf(a, span);
-    int64_t fl = static_cast<int64_t>(::floorf(a / span));
-    float v;
-    float sgn = (diff < 0.0f) ? -1.0f : 1.0f;
-    float dv_du;
+    AccT m = tlo * half;
+    AccT span = (thi - tlo) * half;
+    AccT diff = u - m;
+    AccT a = gs_fabs(diff);
+    AccT ex = gs_fmod(a, span);
+    int64_t fl = static_cast<int64_t>(gs_floor(a / span));
+    AccT v;
+    AccT sgn = (diff < zero) ? -one : one;
+    AccT dv_du;
     if ((fl & 1LL) == 0) {
         v = ex + m;
         dv_du = sgn;
@@ -549,27 +612,28 @@ __device__ __forceinline__ float gs_coord_grad_f32(
         v = span - ex + m;
         dv_du = -sgn;
     }
-    if (v <= 0.0f) { d_ix_dc = 0.0f; return 0.0f; }
-    if (v >= static_cast<float>(sz - 1)) { d_ix_dc = 0.0f; return static_cast<float>(sz - 1); }
+    if (v <= zero) { d_ix_dc = zero; return zero; }
+    if (v >= static_cast<AccT>(sz - 1)) { d_ix_dc = zero; return static_cast<AccT>(sz - 1); }
     d_ix_dc = mult * dv_du;
     return v;
 }
 
 template <int DTYPE>
-__global__ __launch_bounds__(256) void k_grid_sample_2d_nchw_fast(
+__global__ __launch_bounds__(256, 2) void k_grid_sample_2d_nchw_fast(
     const void* __restrict__ xp, const void* __restrict__ gp, void* __restrict__ yp,
     int64_t N, int64_t C, int64_t H, int64_t W, int64_t oH, int64_t oW,
     int mode, int pad, int align
 ) {
+    using AccT = typename VisAcc<DTYPE>::type;
     constexpr int CH_TILE = 8;
     const int64_t oHW = oH * oW;
     const int64_t HW = H * W;
-    const int64_t c0 = static_cast<int64_t>(blockIdx.y) * CH_TILE;
-    const int64_t c_end = (c0 + CH_TILE < C) ? (c0 + CH_TILE) : C;
-    const int64_t c_cnt = c_end - c0;
-    if (c_cnt <= 0) return;
-
-    for (int64_t n = blockIdx.z; n < N; n += gridDim.z) {
+    for (int64_t c0 = static_cast<int64_t>(blockIdx.y) * CH_TILE;
+         c0 < C;
+         c0 += static_cast<int64_t>(gridDim.y) * CH_TILE) {
+      const int64_t c_end = (c0 + CH_TILE < C) ? (c0 + CH_TILE) : C;
+      const int64_t c_cnt = c_end - c0;
+      for (int64_t n = blockIdx.z; n < N; n += gridDim.z) {
         const int64_t grid_n = n * oHW;
         const int64_t x_nc0 = (n * C + c0) * HW;
         const int64_t y_nc0 = (n * C + c0) * oHW;
@@ -577,32 +641,32 @@ __global__ __launch_bounds__(256) void k_grid_sample_2d_nchw_fast(
              hw < oHW;
              hw += static_cast<int64_t>(gridDim.x) * blockDim.x) {
             int64_t go = (grid_n + hw) * 2;
-            float dummy;
-            float ix = gs_coord_grad_f32(load_elem_f32<DTYPE>(gp, go), W, pad, align, dummy);
-            float iy = gs_coord_grad_f32(load_elem_f32<DTYPE>(gp, go + 1), H, pad, align, dummy);
+            AccT dummy;
+            AccT ix = gs_coord_grad_t<AccT>(vis_load<DTYPE>(gp, go), W, pad, align, dummy);
+            AccT iy = gs_coord_grad_t<AccT>(vis_load<DTYPE>(gp, go + 1), H, pad, align, dummy);
             int64_t y_off = y_nc0 + hw;
             if (mode == 1) {
-                int64_t ixn = static_cast<int64_t>(::rintf(ix));
-                int64_t iyn = static_cast<int64_t>(::rintf(iy));
+                int64_t ixn = static_cast<int64_t>(gs_rint(ix));
+                int64_t iyn = static_cast<int64_t>(gs_rint(iy));
                 if (ixn >= 0 && ixn < W && iyn >= 0 && iyn < H) {
                     int64_t x_off = x_nc0 + iyn * W + ixn;
                     for (int64_t dc = 0; dc < c_cnt; ++dc) {
-                        store_elem_f32<DTYPE>(yp, y_off + dc * oHW, load_elem_f32<DTYPE>(xp, x_off + dc * HW));
+                        vis_store<DTYPE>(yp, y_off + dc * oHW, vis_load<DTYPE>(xp, x_off + dc * HW));
                     }
                 } else {
                     for (int64_t dc = 0; dc < c_cnt; ++dc) {
-                        store_elem_f32<DTYPE>(yp, y_off + dc * oHW, 0.0f);
+                        vis_store<DTYPE>(yp, y_off + dc * oHW, static_cast<AccT>(0));
                     }
                 }
             } else {
-                int64_t ix0 = static_cast<int64_t>(::floorf(ix));
-                int64_t iy0 = static_cast<int64_t>(::floorf(iy));
+                int64_t ix0 = static_cast<int64_t>(gs_floor(ix));
+                int64_t iy0 = static_cast<int64_t>(gs_floor(iy));
                 int64_t ix1 = ix0 + 1, iy1 = iy0 + 1;
-                float dx = ix - static_cast<float>(ix0);
-                float dy = iy - static_cast<float>(iy0);
-                float dnx = static_cast<float>(ix1) - ix;
-                float dny = static_cast<float>(iy1) - iy;
-                float w00 = dnx * dny, w10 = dnx * dy, w01 = dx * dny, w11 = dx * dy;
+                AccT dx = ix - static_cast<AccT>(ix0);
+                AccT dy = iy - static_cast<AccT>(iy0);
+                AccT dnx = static_cast<AccT>(ix1) - ix;
+                AccT dny = static_cast<AccT>(iy1) - iy;
+                AccT w00 = dnx * dny, w10 = dnx * dy, w01 = dx * dny, w11 = dx * dy;
                 bool ok_y0 = (iy0 >= 0 && iy0 < H), ok_y1 = (iy1 >= 0 && iy1 < H);
                 bool ok_x0 = (ix0 >= 0 && ix0 < W), ok_x1 = (ix1 >= 0 && ix1 < W);
                 bool b00 = ok_y0 && ok_x0, b10 = ok_y1 && ok_x0, b01 = ok_y0 && ok_x1, b11 = ok_y1 && ok_x1;
@@ -612,25 +676,27 @@ __global__ __launch_bounds__(256) void k_grid_sample_2d_nchw_fast(
                 int64_t p11 = x_nc0 + iy1 * W + ix1;
                 for (int64_t dc = 0; dc < c_cnt; ++dc) {
                     int64_t c_off = dc * HW;
-                    float val = 0.0f;
-                    if (b00) val += load_elem_f32<DTYPE>(xp, p00 + c_off) * w00;
-                    if (b10) val += load_elem_f32<DTYPE>(xp, p10 + c_off) * w10;
-                    if (b01) val += load_elem_f32<DTYPE>(xp, p01 + c_off) * w01;
-                    if (b11) val += load_elem_f32<DTYPE>(xp, p11 + c_off) * w11;
-                    store_elem_f32<DTYPE>(yp, y_off + dc * oHW, val);
+                    AccT val = static_cast<AccT>(0);
+                    if (b00) val += vis_load<DTYPE>(xp, p00 + c_off) * w00;
+                    if (b10) val += vis_load<DTYPE>(xp, p10 + c_off) * w10;
+                    if (b01) val += vis_load<DTYPE>(xp, p01 + c_off) * w01;
+                    if (b11) val += vis_load<DTYPE>(xp, p11 + c_off) * w11;
+                    vis_store<DTYPE>(yp, y_off + dc * oHW, val);
                 }
             }
         }
     }
+    }
 }
 
 template <int DTYPE>
-__global__ __launch_bounds__(256) void k_grid_sample_2d_bwd_t(
+__global__ __launch_bounds__(256, 2) void k_grid_sample_2d_bwd_t(
     const void* __restrict__ xp, const void* __restrict__ gp, const void* __restrict__ dyp,
     void* __restrict__ dxp, void* __restrict__ dgp,
     int64_t N, int64_t C, int64_t H, int64_t W, int64_t oH, int64_t oW,
     int mode, int pad, int align
 ) {
+    using AccT = typename VisAcc<DTYPE>::type;
     const int64_t oHW = oH * oW;
     const int64_t HW = H * W;
     const int64_t total_nhw = N * oHW;
@@ -640,61 +706,61 @@ __global__ __launch_bounds__(256) void k_grid_sample_2d_bwd_t(
         int64_t n = nhw / oHW;
         int64_t hw = nhw - n * oHW;
         int64_t go = nhw * 2;
-        float dix_dc, diy_dc;
-        float ix = gs_coord_grad_f32(load_elem_f32<DTYPE>(gp, go), W, pad, align, dix_dc);
-        float iy = gs_coord_grad_f32(load_elem_f32<DTYPE>(gp, go + 1), H, pad, align, diy_dc);
+        AccT dix_dc, diy_dc;
+        AccT ix = gs_coord_grad_t<AccT>(vis_load<DTYPE>(gp, go), W, pad, align, dix_dc);
+        AccT iy = gs_coord_grad_t<AccT>(vis_load<DTYPE>(gp, go + 1), H, pad, align, diy_dc);
         if (mode == 1) {
             if (dxp) {
-                int64_t ixn = static_cast<int64_t>(::rintf(ix));
-                int64_t iyn = static_cast<int64_t>(::rintf(iy));
+                int64_t ixn = static_cast<int64_t>(gs_rint(ix));
+                int64_t iyn = static_cast<int64_t>(gs_rint(iy));
                 if (ixn >= 0 && ixn < W && iyn >= 0 && iyn < H) {
                     int64_t x_sp = iyn * W + ixn;
                     for (int64_t c = 0; c < C; ++c) {
                         int64_t nc = n * C + c;
-                        float g = load_elem_f32<DTYPE>(dyp, nc * oHW + hw);
-                        atomic_add_vp<DTYPE>(dxp, nc * HW + x_sp, g);
+                        AccT g = vis_load<DTYPE>(dyp, nc * oHW + hw);
+                        vis_atomic_add<DTYPE>(dxp, nc * HW + x_sp, g);
                     }
                 }
             }
             if (dgp) {
-                store_elem_f32<DTYPE>(dgp, go, 0.0f);
-                store_elem_f32<DTYPE>(dgp, go + 1, 0.0f);
+                vis_store<DTYPE>(dgp, go, static_cast<AccT>(0));
+                vis_store<DTYPE>(dgp, go + 1, static_cast<AccT>(0));
             }
         } else {
-            int64_t ix0 = static_cast<int64_t>(::floorf(ix));
-            int64_t iy0 = static_cast<int64_t>(::floorf(iy));
+            int64_t ix0 = static_cast<int64_t>(gs_floor(ix));
+            int64_t iy0 = static_cast<int64_t>(gs_floor(iy));
             int64_t ix1 = ix0 + 1, iy1 = iy0 + 1;
-            float dx = ix - static_cast<float>(ix0);
-            float dy = iy - static_cast<float>(iy0);
-            float dnx = static_cast<float>(ix1) - ix;
-            float dny = static_cast<float>(iy1) - iy;
-            float w00 = dnx * dny, w10 = dnx * dy, w01 = dx * dny, w11 = dx * dy;
+            AccT dx = ix - static_cast<AccT>(ix0);
+            AccT dy = iy - static_cast<AccT>(iy0);
+            AccT dnx = static_cast<AccT>(ix1) - ix;
+            AccT dny = static_cast<AccT>(iy1) - iy;
+            AccT w00 = dnx * dny, w10 = dnx * dy, w01 = dx * dny, w11 = dx * dy;
             bool ok_y0 = (iy0 >= 0 && iy0 < H), ok_y1 = (iy1 >= 0 && iy1 < H);
             bool ok_x0 = (ix0 >= 0 && ix0 < W), ok_x1 = (ix1 >= 0 && ix1 < W);
             bool b00 = ok_y0 && ok_x0, b10 = ok_y1 && ok_x0, b01 = ok_y0 && ok_x1, b11 = ok_y1 && ok_x1;
-            float gix = 0.0f, giy = 0.0f;
+            AccT gix = static_cast<AccT>(0), giy = static_cast<AccT>(0);
             for (int64_t c = 0; c < C; ++c) {
                 int64_t nc = n * C + c;
-                float g = load_elem_f32<DTYPE>(dyp, nc * oHW + hw);
+                AccT g = vis_load<DTYPE>(dyp, nc * oHW + hw);
                 int64_t xb = nc * HW;
                 if (dxp) {
-                    if (b00) atomic_add_vp<DTYPE>(dxp, xb + iy0 * W + ix0, g * w00);
-                    if (b10) atomic_add_vp<DTYPE>(dxp, xb + iy1 * W + ix0, g * w10);
-                    if (b01) atomic_add_vp<DTYPE>(dxp, xb + iy0 * W + ix1, g * w01);
-                    if (b11) atomic_add_vp<DTYPE>(dxp, xb + iy1 * W + ix1, g * w11);
+                    if (b00) vis_atomic_add<DTYPE>(dxp, xb + iy0 * W + ix0, g * w00);
+                    if (b10) vis_atomic_add<DTYPE>(dxp, xb + iy1 * W + ix0, g * w10);
+                    if (b01) vis_atomic_add<DTYPE>(dxp, xb + iy0 * W + ix1, g * w01);
+                    if (b11) vis_atomic_add<DTYPE>(dxp, xb + iy1 * W + ix1, g * w11);
                 }
                 if (dgp) {
-                    float v00 = b00 ? load_elem_f32<DTYPE>(xp, xb + iy0 * W + ix0) : 0.0f;
-                    float v10 = b10 ? load_elem_f32<DTYPE>(xp, xb + iy1 * W + ix0) : 0.0f;
-                    float v01 = b01 ? load_elem_f32<DTYPE>(xp, xb + iy0 * W + ix1) : 0.0f;
-                    float v11 = b11 ? load_elem_f32<DTYPE>(xp, xb + iy1 * W + ix1) : 0.0f;
+                    AccT v00 = b00 ? vis_load<DTYPE>(xp, xb + iy0 * W + ix0) : static_cast<AccT>(0);
+                    AccT v10 = b10 ? vis_load<DTYPE>(xp, xb + iy1 * W + ix0) : static_cast<AccT>(0);
+                    AccT v01 = b01 ? vis_load<DTYPE>(xp, xb + iy0 * W + ix1) : static_cast<AccT>(0);
+                    AccT v11 = b11 ? vis_load<DTYPE>(xp, xb + iy1 * W + ix1) : static_cast<AccT>(0);
                     gix += g * ((v01 - v00) * dny + (v11 - v10) * dy);
                     giy += g * ((v10 - v00) * dnx + (v11 - v01) * dx);
                 }
             }
             if (dgp) {
-                store_elem_f32<DTYPE>(dgp, go, gix * dix_dc);
-                store_elem_f32<DTYPE>(dgp, go + 1, giy * diy_dc);
+                vis_store<DTYPE>(dgp, go, gix * dix_dc);
+                vis_store<DTYPE>(dgp, go + 1, giy * diy_dc);
             }
         }
     }
@@ -923,12 +989,34 @@ __device__ __forceinline__ ResizeAxis resize_axis(
     return {lo, hi, frac};
 }
 
+template <typename AccT>
+__device__ __forceinline__ AccT rs_coord_t(int64_t o, int64_t size, int64_t out, int align, int tf_mode) {
+    AccT c;
+    if (align) {
+        c = (static_cast<AccT>(o) * static_cast<AccT>(size - 1)) / static_cast<AccT>(out > 1 ? out - 1 : 1);
+    } else if (tf_mode) {
+        c = (static_cast<AccT>(o) * static_cast<AccT>(size)) / static_cast<AccT>(out);
+        if (out > size) {
+            if (c < static_cast<AccT>(0)) c = static_cast<AccT>(0);
+            if (c > static_cast<AccT>(size - 1)) c = static_cast<AccT>(size - 1);
+        }
+    } else {
+        c = ((static_cast<AccT>(o) + static_cast<AccT>(0.5)) * static_cast<AccT>(size)) / static_cast<AccT>(out) - static_cast<AccT>(0.5);
+        if (out > size) {
+            if (c < static_cast<AccT>(0)) c = static_cast<AccT>(0);
+            if (c > static_cast<AccT>(size - 1)) c = static_cast<AccT>(size - 1);
+        }
+    }
+    return c;
+}
+
 template <int DTYPE, int MODE, bool EXACT_2X = false, bool STRIDE = false>
-__global__ __launch_bounds__(256) void k_resize_2d_t(
+__global__ __launch_bounds__(256, 2) void k_resize_2d_t(
     const void* __restrict__ xp, void* __restrict__ yp,
     int64_t NC, int64_t H, int64_t W, int64_t oH, int64_t oW,
     int align, int tf_mode
 ) {
+    using AccT = typename VisAcc<DTYPE>::type;
     resize_spatial_tiles<STRIDE>(oW, oH, [&](int64_t ow, int64_t oh) {
         const int64_t oHW = oH * oW, HW = H * W;
         if constexpr (MODE == 1) {
@@ -941,6 +1029,8 @@ __global__ __launch_bounds__(256) void k_resize_2d_t(
             for (int64_t nc = blockIdx.z; nc < NC; nc += gridDim.z) {
                 if constexpr (DTYPE == 0)
                     static_cast<float*>(yp)[nc * oHW + dst_off] = static_cast<const float*>(xp)[nc * HW + src_off];
+                else if constexpr (DTYPE == 3)
+                    static_cast<double*>(yp)[nc * oHW + dst_off] = static_cast<const double*>(xp)[nc * HW + src_off];
                 else
                     static_cast<uint16_t*>(yp)[nc * oHW + dst_off] = static_cast<const uint16_t*>(xp)[nc * HW + src_off];
             }
@@ -954,10 +1044,12 @@ __global__ __launch_bounds__(256) void k_resize_2d_t(
             for (int64_t nc = blockIdx.z; nc < NC; nc += gridDim.z) {
                 if constexpr (DTYPE == 0)
                     static_cast<float*>(yp)[nc * oHW + dst_off] = static_cast<const float*>(xp)[nc * HW + src_off];
+                else if constexpr (DTYPE == 3)
+                    static_cast<double*>(yp)[nc * oHW + dst_off] = static_cast<const double*>(xp)[nc * HW + src_off];
                 else
                     static_cast<uint16_t*>(yp)[nc * oHW + dst_off] = static_cast<const uint16_t*>(xp)[nc * HW + src_off];
             }
-        } else if constexpr (EXACT_2X) {
+        } else if constexpr (EXACT_2X && DTYPE != 3) {
             const ResizeAxis h = resize_axis(oh, H, oH, 0, tf_mode);
             const ResizeAxis w = resize_axis(ow, W, oW, 0, tf_mode);
             const int64_t dst_off = oh * oW + ow;
@@ -973,25 +1065,12 @@ __global__ __launch_bounds__(256) void k_resize_2d_t(
                 store_elem_f32<DTYPE>(yp, nc * oHW + dst_off, y);
             }
         } else {
-            float x, y;
-            if (align) {
-                x = (static_cast<float>(oh) * static_cast<float>(H - 1)) / static_cast<float>(oH > 1 ? oH - 1 : 1);
-                y = (static_cast<float>(ow) * static_cast<float>(W - 1)) / static_cast<float>(oW > 1 ? oW - 1 : 1);
-            } else if (tf_mode) {
-                x = (static_cast<float>(oh) * static_cast<float>(H)) / static_cast<float>(oH);
-                y = (static_cast<float>(ow) * static_cast<float>(W)) / static_cast<float>(oW);
-                if (oH > H) { if (x < 0.0f) x = 0.0f; if (x > static_cast<float>(H - 1)) x = static_cast<float>(H - 1); }
-                if (oW > W) { if (y < 0.0f) y = 0.0f; if (y > static_cast<float>(W - 1)) y = static_cast<float>(W - 1); }
-            } else {
-                x = ((static_cast<float>(oh) + 0.5f) * static_cast<float>(H)) / static_cast<float>(oH) - 0.5f;
-                y = ((static_cast<float>(ow) + 0.5f) * static_cast<float>(W)) / static_cast<float>(oW) - 0.5f;
-                if (oH > H) { if (x < 0.0f) x = 0.0f; if (x > static_cast<float>(H - 1)) x = static_cast<float>(H - 1); }
-                if (oW > W) { if (y < 0.0f) y = 0.0f; if (y > static_cast<float>(W - 1)) y = static_cast<float>(W - 1); }
-            }
-            int64_t fx = static_cast<int64_t>(::floorf(x)), fy = static_cast<int64_t>(::floorf(y));
+            AccT x = rs_coord_t<AccT>(oh, H, oH, align, tf_mode);
+            AccT y = rs_coord_t<AccT>(ow, W, oW, align, tf_mode);
+            int64_t fx = static_cast<int64_t>(gs_floor(x)), fy = static_cast<int64_t>(gs_floor(y));
             int64_t cx = fx + 1, cy = fy + 1;
-            float dx = x - static_cast<float>(fx), dy = y - static_cast<float>(fy);
-            float dnx = 1.0f - dx, dny = 1.0f - dy;
+            AccT dx = x - static_cast<AccT>(fx), dy = y - static_cast<AccT>(fy);
+            AccT dnx = static_cast<AccT>(1) - dx, dny = static_cast<AccT>(1) - dy;
             if (fx < 0) fx = 0; else if (fx >= H) fx = H - 1;
             if (cx < 0) cx = 0; else if (cx >= H) cx = H - 1;
             if (fy < 0) fy = 0; else if (fy >= W) fy = W - 1;
@@ -999,11 +1078,11 @@ __global__ __launch_bounds__(256) void k_resize_2d_t(
             const int64_t dst_off = oh * oW + ow;
             for (int64_t nc = blockIdx.z; nc < NC; nc += gridDim.z) {
                 int64_t pbase = nc * HW;
-                float ab = dx * load_elem_f32<DTYPE>(xp, pbase + cx * W + fy)
-                         + dnx * load_elem_f32<DTYPE>(xp, pbase + fx * W + fy);
-                float cd = dx * load_elem_f32<DTYPE>(xp, pbase + cx * W + cy)
-                         + dnx * load_elem_f32<DTYPE>(xp, pbase + fx * W + cy);
-                store_elem_f32<DTYPE>(yp, nc * oHW + dst_off, ab * dny + cd * dy);
+                AccT ab = dx * vis_load<DTYPE>(xp, pbase + cx * W + fy)
+                        + dnx * vis_load<DTYPE>(xp, pbase + fx * W + fy);
+                AccT cd = dx * vis_load<DTYPE>(xp, pbase + cx * W + cy)
+                        + dnx * vis_load<DTYPE>(xp, pbase + fx * W + cy);
+                vis_store<DTYPE>(yp, nc * oHW + dst_off, ab * dny + cd * dy);
             }
         }
     });
@@ -1157,11 +1236,12 @@ static void resize_bilinear_2x_bwd(
 }
 
 template <int DTYPE, int MODE, bool EXACT_2X = false, bool STRIDE = false>
-__global__ __launch_bounds__(256) void k_resize_2d_bwd_t(
+__global__ __launch_bounds__(256, 2) void k_resize_2d_bwd_t(
     const void* __restrict__ dyp, void* __restrict__ dxp,
     int64_t NC, int64_t H, int64_t W, int64_t oH, int64_t oW,
     int align, int tf_mode
 ) {
+    using AccT = typename VisAcc<DTYPE>::type;
     resize_spatial_tiles<STRIDE>(oW, oH, [&](int64_t ow, int64_t oh) {
         const int64_t oHW = oH * oW, HW = H * W;
         const int64_t out_off = oh * oW + ow;
@@ -1172,10 +1252,10 @@ __global__ __launch_bounds__(256) void k_resize_2d_bwd_t(
             if (iw >= W) iw = W - 1;
             int64_t src_off = ih * W + iw;
             for (int64_t nc = blockIdx.z; nc < NC; nc += gridDim.z) {
-                float g = load_elem_f32<DTYPE>(dyp, nc * oHW + out_off);
-                atomic_add_vp<DTYPE>(dxp, nc * HW + src_off, g);
+                AccT g = vis_load<DTYPE>(dyp, nc * oHW + out_off);
+                vis_atomic_add<DTYPE>(dxp, nc * HW + src_off, g);
             }
-        } else if constexpr (EXACT_2X) {
+        } else if constexpr (EXACT_2X && DTYPE != 3) {
             const ResizeAxis h = resize_axis(oh, H, oH, 0, tf_mode);
             const ResizeAxis w = resize_axis(ow, W, oW, 0, tf_mode);
             const float dh = 1.0f - h.frac, dw = 1.0f - w.frac;
@@ -1192,39 +1272,292 @@ __global__ __launch_bounds__(256) void k_resize_2d_bwd_t(
                 }
             }
         } else {
-            float x, y;
-            if (align) {
-                x = (static_cast<float>(oh) * static_cast<float>(H - 1)) / static_cast<float>(oH > 1 ? oH - 1 : 1);
-                y = (static_cast<float>(ow) * static_cast<float>(W - 1)) / static_cast<float>(oW > 1 ? oW - 1 : 1);
-            } else if (tf_mode) {
-                x = (static_cast<float>(oh) * static_cast<float>(H)) / static_cast<float>(oH);
-                y = (static_cast<float>(ow) * static_cast<float>(W)) / static_cast<float>(oW);
-                if (oH > H) { if (x < 0.0f) x = 0.0f; if (x > static_cast<float>(H - 1)) x = static_cast<float>(H - 1); }
-                if (oW > W) { if (y < 0.0f) y = 0.0f; if (y > static_cast<float>(W - 1)) y = static_cast<float>(W - 1); }
-            } else {
-                x = ((static_cast<float>(oh) + 0.5f) * static_cast<float>(H)) / static_cast<float>(oH) - 0.5f;
-                y = ((static_cast<float>(ow) + 0.5f) * static_cast<float>(W)) / static_cast<float>(oW) - 0.5f;
-                if (oH > H) { if (x < 0.0f) x = 0.0f; if (x > static_cast<float>(H - 1)) x = static_cast<float>(H - 1); }
-                if (oW > W) { if (y < 0.0f) y = 0.0f; if (y > static_cast<float>(W - 1)) y = static_cast<float>(W - 1); }
-            }
-            int64_t fx = static_cast<int64_t>(::floorf(x)), fy = static_cast<int64_t>(::floorf(y));
+            AccT x = rs_coord_t<AccT>(oh, H, oH, align, tf_mode);
+            AccT y = rs_coord_t<AccT>(ow, W, oW, align, tf_mode);
+            int64_t fx = static_cast<int64_t>(gs_floor(x)), fy = static_cast<int64_t>(gs_floor(y));
             int64_t cx = fx + 1, cy = fy + 1;
-            float dx_w = x - static_cast<float>(fx), dy_w = y - static_cast<float>(fy);
-            float dnx = 1.0f - dx_w, dny = 1.0f - dy_w;
+            AccT dx_w = x - static_cast<AccT>(fx), dy_w = y - static_cast<AccT>(fy);
+            AccT dnx = static_cast<AccT>(1) - dx_w, dny = static_cast<AccT>(1) - dy_w;
             if (fx < 0) fx = 0; else if (fx >= H) fx = H - 1;
             if (cx < 0) cx = 0; else if (cx >= H) cx = H - 1;
             if (fy < 0) fy = 0; else if (fy >= W) fy = W - 1;
             if (cy < 0) cy = 0; else if (cy >= W) cy = W - 1;
             for (int64_t nc = blockIdx.z; nc < NC; nc += gridDim.z) {
-                float g = load_elem_f32<DTYPE>(dyp, nc * oHW + out_off);
+                AccT g = vis_load<DTYPE>(dyp, nc * oHW + out_off);
                 int64_t pbase = nc * HW;
-                atomic_add_vp<DTYPE>(dxp, pbase + fx * W + fy, g * dnx * dny);
-                atomic_add_vp<DTYPE>(dxp, pbase + cx * W + fy, g * dx_w * dny);
-                atomic_add_vp<DTYPE>(dxp, pbase + fx * W + cy, g * dnx * dy_w);
-                atomic_add_vp<DTYPE>(dxp, pbase + cx * W + cy, g * dx_w * dy_w);
+                vis_atomic_add<DTYPE>(dxp, pbase + fx * W + fy, g * dnx * dny);
+                vis_atomic_add<DTYPE>(dxp, pbase + cx * W + fy, g * dx_w * dny);
+                vis_atomic_add<DTYPE>(dxp, pbase + fx * W + cy, g * dnx * dy_w);
+                vis_atomic_add<DTYPE>(dxp, pbase + cx * W + cy, g * dx_w * dy_w);
             }
         }
     });
+}
+
+// ---- Resize 2D NHWC Bilinear + Nearest-2x + Bicubic (single-path, zero-workspace, zero-spill) ----
+template <int DTYPE, typename VecT, int VEC>
+__device__ __forceinline__ VecT rs_nhwc_bilerp(
+    const VecT& va, const VecT& vb, const VecT& vc, const VecT& vd,
+    typename VisAcc<DTYPE>::type dx, typename VisAcc<DTYPE>::type dnx,
+    typename VisAcc<DTYPE>::type dy, typename VisAcc<DTYPE>::type dny
+) {
+    using AccT = typename VisAcc<DTYPE>::type;
+    auto bilerp1 = [&](AccT a, AccT b, AccT c, AccT d) -> AccT {
+        return (dx * b + dnx * a) * dny + (dx * d + dnx * c) * dy;
+    };
+    if constexpr (DTYPE == 0 && VEC == 4) {
+        return make_uint4(
+            __float_as_uint(bilerp1(__uint_as_float(va.x), __uint_as_float(vb.x), __uint_as_float(vc.x), __uint_as_float(vd.x))),
+            __float_as_uint(bilerp1(__uint_as_float(va.y), __uint_as_float(vb.y), __uint_as_float(vc.y), __uint_as_float(vd.y))),
+            __float_as_uint(bilerp1(__uint_as_float(va.z), __uint_as_float(vb.z), __uint_as_float(vc.z), __uint_as_float(vd.z))),
+            __float_as_uint(bilerp1(__uint_as_float(va.w), __uint_as_float(vb.w), __uint_as_float(vc.w), __uint_as_float(vd.w))));
+    } else if constexpr (DTYPE == 0 && VEC == 2) {
+        return make_uint2(
+            __float_as_uint(bilerp1(__uint_as_float(va.x), __uint_as_float(vb.x), __uint_as_float(vc.x), __uint_as_float(vd.x))),
+            __float_as_uint(bilerp1(__uint_as_float(va.y), __uint_as_float(vb.y), __uint_as_float(vc.y), __uint_as_float(vd.y))));
+    } else if constexpr ((DTYPE == 1 || DTYPE == 2) && (VEC == 8 || VEC == 4 || VEC == 2)) {
+        constexpr bool IS_BF16 = (DTYPE == 2);
+        auto bilerp_pair = [&](uint32_t pa, uint32_t pb, uint32_t pc, uint32_t pd) -> uint32_t {
+            float a0, a1, b0, b1, c0, c1, d0, d1;
+            unpack_pair_16f<IS_BF16>(pa, a0, a1);
+            unpack_pair_16f<IS_BF16>(pb, b0, b1);
+            unpack_pair_16f<IS_BF16>(pc, c0, c1);
+            unpack_pair_16f<IS_BF16>(pd, d0, d1);
+            return pack2_16f<IS_BF16>(bilerp1(a0, b0, c0, d0), bilerp1(a1, b1, c1, d1));
+        };
+        if constexpr (VEC == 8) {
+            return make_uint4(
+                bilerp_pair(va.x, vb.x, vc.x, vd.x), bilerp_pair(va.y, vb.y, vc.y, vd.y),
+                bilerp_pair(va.z, vb.z, vc.z, vd.z), bilerp_pair(va.w, vb.w, vc.w, vd.w));
+        } else if constexpr (VEC == 4) {
+            return make_uint2(bilerp_pair(va.x, vb.x, vc.x, vd.x), bilerp_pair(va.y, vb.y, vc.y, vd.y));
+        } else {
+            return bilerp_pair(va, vb, vc, vd);
+        }
+    } else if constexpr (DTYPE == 3 && VEC == 2) {
+        double r0 = bilerp1(
+            __hiloint2double(static_cast<int>(va.y), static_cast<int>(va.x)),
+            __hiloint2double(static_cast<int>(vb.y), static_cast<int>(vb.x)),
+            __hiloint2double(static_cast<int>(vc.y), static_cast<int>(vc.x)),
+            __hiloint2double(static_cast<int>(vd.y), static_cast<int>(vd.x)));
+        double r1 = bilerp1(
+            __hiloint2double(static_cast<int>(va.w), static_cast<int>(va.z)),
+            __hiloint2double(static_cast<int>(vb.w), static_cast<int>(vb.z)),
+            __hiloint2double(static_cast<int>(vc.w), static_cast<int>(vc.z)),
+            __hiloint2double(static_cast<int>(vd.w), static_cast<int>(vd.z)));
+        return make_uint4(
+            static_cast<unsigned int>(__double2loint(r0)), static_cast<unsigned int>(__double2hiint(r0)),
+            static_cast<unsigned int>(__double2loint(r1)), static_cast<unsigned int>(__double2hiint(r1)));
+    } else if constexpr (DTYPE == 1 && VEC == 1) {
+        return f32_to_fp16_bits(bilerp1(fp16_bits_to_f32(va), fp16_bits_to_f32(vb), fp16_bits_to_f32(vc), fp16_bits_to_f32(vd)));
+    } else if constexpr (DTYPE == 2 && VEC == 1) {
+        return f32_to_bf16_bits(bilerp1(bf16_bits_to_f32(va), bf16_bits_to_f32(vb), bf16_bits_to_f32(vc), bf16_bits_to_f32(vd)));
+    } else {
+        return bilerp1(va, vb, vc, vd);
+    }
+}
+
+template <int DTYPE, typename VecT, int VEC>
+__global__ __launch_bounds__(256, 2) void k_resize_bilinear_nhwc_t(
+    const VecT* __restrict__ xp, VecT* __restrict__ yp,
+    int64_t N, int H, int W, int oH, int oW, int Cvec,
+    int align_corners, int tf_mode
+) {
+    using AccT = typename VisAcc<DTYPE>::type;
+    const int64_t oHW = static_cast<int64_t>(oH) * oW;
+    const int64_t total = N * oHW * Cvec;
+    const int64_t in_row_stride = static_cast<int64_t>(W) * Cvec;
+    const int64_t in_batch_stride = static_cast<int64_t>(H) * in_row_stride;
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < total;
+         idx += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+        const int64_t pix = idx / Cvec;
+        const int cv = static_cast<int>(idx - pix * Cvec);
+        const int64_t n = pix / oHW;
+        const int64_t rem = pix - n * oHW;
+        const int oh = static_cast<int>(rem / oW);
+        const int ow = static_cast<int>(rem - static_cast<int64_t>(oh) * oW);
+
+        AccT x = rs_coord_t<AccT>(oh, H, oH, align_corners, tf_mode);
+        AccT y = rs_coord_t<AccT>(ow, W, oW, align_corners, tf_mode);
+        int fx = static_cast<int>(gs_floor(x)), fy = static_cast<int>(gs_floor(y));
+        int cx = fx + 1, cy = fy + 1;
+        AccT dx = x - static_cast<AccT>(fx), dy = y - static_cast<AccT>(fy);
+        AccT dnx = static_cast<AccT>(1) - dx, dny = static_cast<AccT>(1) - dy;
+        if (fx < 0) fx = 0; else if (fx >= H) fx = H - 1;
+        if (cx < 0) cx = 0; else if (cx >= H) cx = H - 1;
+        if (fy < 0) fy = 0; else if (fy >= W) fy = W - 1;
+        if (cy < 0) cy = 0; else if (cy >= W) cy = W - 1;
+
+        const VecT* base = xp + n * in_batch_stride + cv;
+        const VecT* r0 = base + static_cast<int64_t>(fx) * in_row_stride;
+        const VecT* r1 = base + static_cast<int64_t>(cx) * in_row_stride;
+        const VecT va = __ldg(&r0[static_cast<int64_t>(fy) * Cvec]);
+        const VecT vb = __ldg(&r1[static_cast<int64_t>(fy) * Cvec]);
+        const VecT vc = __ldg(&r0[static_cast<int64_t>(cy) * Cvec]);
+        const VecT vd = __ldg(&r1[static_cast<int64_t>(cy) * Cvec]);
+        yp[idx] = rs_nhwc_bilerp<DTYPE, VecT, VEC>(va, vb, vc, vd, dx, dnx, dy, dny);
+    }
+}
+
+template <typename VecT>
+__global__ __launch_bounds__(256) void k_resize_nearest2x_nhwc_t(
+    const VecT* __restrict__ xp, VecT* __restrict__ yp,
+    int64_t N, int H, int W, int Cvec
+) {
+    const int64_t row_vecs = static_cast<int64_t>(W) * Cvec;
+    const int64_t out_row_vecs = row_vecs * 2;
+    const int64_t total = N * H * row_vecs;
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < total;
+         idx += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+        const int64_t nh = idx / row_vecs;
+        const int64_t rem = idx - nh * row_vecs;
+        const int w = static_cast<int>(rem / Cvec);
+        const int cv = static_cast<int>(rem - static_cast<int64_t>(w) * Cvec);
+        const VecT v = xp[idx];
+        const int64_t out_row0 = (nh * 2) * out_row_vecs + static_cast<int64_t>(w) * 2 * Cvec + cv;
+        const int64_t out_row1 = out_row0 + out_row_vecs;
+        yp[out_row0] = v;
+        yp[out_row0 + Cvec] = v;
+        yp[out_row1] = v;
+        yp[out_row1 + Cvec] = v;
+    }
+}
+
+__device__ __forceinline__ float cubic_inner_vp(float x) {
+    float s = x * x;
+    return 1.25f * (s * x) - 2.25f * s + 1.0f;
+}
+__device__ __forceinline__ float cubic_outer_vp(float x) {
+    float s = x * x;
+    return -0.75f * (s * x) + 3.75f * s - 6.0f * x + 3.0f;
+}
+__device__ __forceinline__ void cubic_taps_vp(
+    int out_idx, int in_size, int out_size, int align,
+    int& i0, int& i1, int& i2, int& i3,
+    float& w0, float& w1, float& w2, float& w3
+) {
+    int64_t st;
+    float f;
+    if (!align && static_cast<int64_t>(out_size) == 2LL * static_cast<int64_t>(in_size)) {
+        st = static_cast<int64_t>(out_idx >> 1) - ((out_idx & 1) ? 0 : 1);
+        f = (out_idx & 1) ? 0.25f : 0.75f;
+    } else {
+        const float pos = align
+            ? (static_cast<float>(out_idx) * static_cast<float>(in_size - 1) / static_cast<float>(out_size > 1 ? out_size - 1 : 1))
+            : ((static_cast<float>(out_idx) + 0.5f) * static_cast<float>(in_size) / static_cast<float>(out_size) - 0.5f);
+        st = static_cast<int64_t>(::floorf(pos));
+        f = pos - static_cast<float>(st);
+    }
+    auto cl = [in_size](int64_t k) -> int {
+        return k < 0 ? 0 : (k >= in_size ? in_size - 1 : static_cast<int>(k));
+    };
+    i0 = cl(st - 1); i1 = cl(st); i2 = cl(st + 1); i3 = cl(st + 2);
+    w0 = cubic_outer_vp(f + 1.0f);
+    w1 = cubic_inner_vp(f);
+    w2 = cubic_inner_vp(1.0f - f);
+    w3 = cubic_outer_vp(2.0f - f);
+}
+
+// Exact 2x bicubic upsample (align_corners=False, oH=2*H, oW=2*W, even W):
+// Dyadic weights for f=0.75 (even out): {-9, 67, 225, -27}/256; f=0.25 (odd out): mirror.
+// Each thread emits 2x4 outputs via two 128-bit float4 stores (0 smem, 0 barriers, 0 divs).
+__global__ __launch_bounds__(256, 4) void k_resize_bicubic_2x_f32(
+    const float* __restrict__ xp, float* __restrict__ yp,
+    int64_t NC, int64_t H, int64_t W
+) {
+    constexpr float wA = -9.0f / 256.0f;
+    constexpr float wB = 67.0f / 256.0f;
+    constexpr float wC = 225.0f / 256.0f;
+    constexpr float wD = -27.0f / 256.0f;
+    const int64_t ow4_n = W >> 1;
+    resize_spatial_tiles(ow4_n, H, [&](int64_t ow4, int64_t ih) {
+        const int64_t HW = H * W;
+        const int64_t oW = W << 1;
+        const int64_t oHW = (H << 1) * oW;
+        const int64_t r0 = (ih >= 2) ? (ih - 2) : 0;
+        const int64_t r1 = (ih >= 1) ? (ih - 1) : 0;
+        const int64_t r2 = ih;
+        const int64_t r3 = (ih + 1 < H) ? (ih + 1) : (H - 1);
+        const int64_t r4 = (ih + 2 < H) ? (ih + 2) : (H - 1);
+        const int64_t iw0 = ow4 << 1;
+        const int64_t c0 = (iw0 >= 2) ? (iw0 - 2) : 0;
+        const int64_t c1 = (iw0 >= 1) ? (iw0 - 1) : 0;
+        const int64_t c4 = (iw0 + 2 < W) ? (iw0 + 2) : (W - 1);
+        const int64_t c5 = (iw0 + 3 < W) ? (iw0 + 3) : (W - 1);
+        for (int64_t nc = blockIdx.z; nc < NC; nc += gridDim.z) {
+            const float* base = xp + nc * HW;
+            const float* p0 = base + r0 * W;
+            const float* p1 = base + r1 * W;
+            const float* p2 = base + r2 * W;
+            const float* p3 = base + r3 * W;
+            const float* p4 = base + r4 * W;
+
+            auto col_tb = [&](int64_t c, float& t, float& b) {
+                const float v0 = p0[c], v1 = p1[c], v2 = p2[c], v3 = p3[c], v4 = p4[c];
+                t = v0 * wA + v1 * wB + v2 * wC + v3 * wD;
+                b = v1 * wD + v2 * wC + v3 * wB + v4 * wA;
+            };
+            float t0, b0, t1, b1, t4, b4, t5, b5;
+            col_tb(c0, t0, b0);
+            col_tb(c1, t1, b1);
+            const float2 m0 = reinterpret_cast<const float2*>(p0)[ow4];
+            const float2 m1 = reinterpret_cast<const float2*>(p1)[ow4];
+            const float2 m2 = reinterpret_cast<const float2*>(p2)[ow4];
+            const float2 m3 = reinterpret_cast<const float2*>(p3)[ow4];
+            const float2 m4 = reinterpret_cast<const float2*>(p4)[ow4];
+            const float t2 = m0.x * wA + m1.x * wB + m2.x * wC + m3.x * wD;
+            const float b2 = m1.x * wD + m2.x * wC + m3.x * wB + m4.x * wA;
+            const float t3 = m0.y * wA + m1.y * wB + m2.y * wC + m3.y * wD;
+            const float b3 = m1.y * wD + m2.y * wC + m3.y * wB + m4.y * wA;
+            col_tb(c4, t4, b4);
+            col_tb(c5, t5, b5);
+
+            const float4 ot = make_float4(
+                t0 * wA + t1 * wB + t2 * wC + t3 * wD,
+                t1 * wD + t2 * wC + t3 * wB + t4 * wA,
+                t1 * wA + t2 * wB + t3 * wC + t4 * wD,
+                t2 * wD + t3 * wC + t4 * wB + t5 * wA);
+            const float4 ob = make_float4(
+                b0 * wA + b1 * wB + b2 * wC + b3 * wD,
+                b1 * wD + b2 * wC + b3 * wB + b4 * wA,
+                b1 * wA + b2 * wB + b3 * wC + b4 * wD,
+                b2 * wD + b3 * wC + b4 * wB + b5 * wA);
+            reinterpret_cast<float4*>(yp + nc * oHW + (ih << 1) * oW)[ow4] = ot;
+            reinterpret_cast<float4*>(yp + nc * oHW + ((ih << 1) + 1) * oW)[ow4] = ob;
+        }
+    });
+}
+
+__global__ __launch_bounds__(256, 2) void k_resize_bicubic_2d_f32(
+    const float* __restrict__ xp, float* __restrict__ yp,
+    int64_t NC, int H, int W, int oH, int oW, int align
+) {
+    const int64_t HW = static_cast<int64_t>(H) * W;
+    const int64_t oHW = static_cast<int64_t>(oH) * oW;
+    const int64_t sy = static_cast<int64_t>(gridDim.y) * blockDim.y;
+    const int64_t sx = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t oh64 = static_cast<int64_t>(blockIdx.y) * blockDim.y + threadIdx.y; oh64 < oH; oh64 += sy) {
+        int y0, y1, y2, y3;
+        float wy0, wy1, wy2, wy3;
+        cubic_taps_vp(static_cast<int>(oh64), H, oH, align, y0, y1, y2, y3, wy0, wy1, wy2, wy3);
+        for (int64_t ow64 = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; ow64 < oW; ow64 += sx) {
+            int x0, x1, x2, x3;
+            float wx0, wx1, wx2, wx3;
+            cubic_taps_vp(static_cast<int>(ow64), W, oW, align, x0, x1, x2, x3, wx0, wx1, wx2, wx3);
+            const int64_t dst_off = oh64 * oW + ow64;
+            for (int64_t nc = blockIdx.z; nc < NC; nc += gridDim.z) {
+                const float* p = xp + nc * HW;
+                auto sample_row = [&](int r) -> float {
+                    const float* row = p + static_cast<int64_t>(r) * W;
+                    return row[x0] * wx0 + row[x1] * wx1 + row[x2] * wx2 + row[x3] * wx3;
+                };
+                float v = sample_row(y0) * wy0 + sample_row(y1) * wy1 + sample_row(y2) * wy2 + sample_row(y3) * wy3;
+                yp[nc * oHW + dst_off] = v;
+            }
+        }
+    }
 }
 
 // ---- Pad 4D (forward + exact backward for constant/replicate/reflect/circular) ----
@@ -1322,15 +1655,25 @@ __global__ __launch_bounds__(256) void k_pad_4d_bwd_t(
 
 } // anonymous namespace
 
+void cuda_fast_affine_grid_4d_t(
+    const void* theta, void* out,
+    int64_t N, int64_t H, int64_t W, int align_corners, int dtype_id
+) {
+    int64_t total = N * H * W;
+    if (total <= 0) return;
+    int blocks = grid_blocks(total);
+    if (dtype_id == 0)      k_affine_grid_4d_t<0><<<blocks, 256, 0, fast_ops_stream()>>>(theta, out, N, H, W, align_corners);
+    else if (dtype_id == 1) k_affine_grid_4d_t<1><<<blocks, 256, 0, fast_ops_stream()>>>(theta, out, N, H, W, align_corners);
+    else if (dtype_id == 2) k_affine_grid_4d_t<2><<<blocks, 256, 0, fast_ops_stream()>>>(theta, out, N, H, W, align_corners);
+    else if (dtype_id == 3) k_affine_grid_4d_t<3><<<blocks, 256, 0, fast_ops_stream()>>>(theta, out, N, H, W, align_corners);
+    checkCudaErrors(cudaGetLastError());
+}
+
 void cuda_fast_affine_grid_4d_16f(
     const void* theta, void* out,
     int64_t N, int64_t H, int64_t W, int align_corners, int is_bf16
 ) {
-    int64_t total = N * H * W;
-    if (total <= 0) return;
-    if (is_bf16) k_affine_grid_4d_t<2><<<grid_blocks(total), 256, 0, fast_ops_stream()>>>(theta, out, N, H, W, align_corners);
-    else         k_affine_grid_4d_t<1><<<grid_blocks(total), 256, 0, fast_ops_stream()>>>(theta, out, N, H, W, align_corners);
-    checkCudaErrors(cudaGetLastError());
+    cuda_fast_affine_grid_4d_t(theta, out, N, H, W, align_corners, is_bf16 ? 2 : 1);
 }
 
 void cuda_fast_adaptive_avg_pool2d_16f(
@@ -1534,6 +1877,7 @@ void cuda_fast_grid_sample_2d_t(
     if (dtype_id == 0)      k_grid_sample_2d_nchw_fast<0><<<gdim, block, 0, fast_ops_stream()>>>(x, grid, y, N, C, H, W, oH, oW, mode, padding_mode, align_corners);
     else if (dtype_id == 1) k_grid_sample_2d_nchw_fast<1><<<gdim, block, 0, fast_ops_stream()>>>(x, grid, y, N, C, H, W, oH, oW, mode, padding_mode, align_corners);
     else if (dtype_id == 2) k_grid_sample_2d_nchw_fast<2><<<gdim, block, 0, fast_ops_stream()>>>(x, grid, y, N, C, H, W, oH, oW, mode, padding_mode, align_corners);
+    else if (dtype_id == 3) k_grid_sample_2d_nchw_fast<3><<<gdim, block, 0, fast_ops_stream()>>>(x, grid, y, N, C, H, W, oH, oW, mode, padding_mode, align_corners);
     checkCudaErrors(cudaGetLastError());
 }
 
@@ -1543,7 +1887,7 @@ void cuda_fast_grid_sample_2d_bwd(
     int64_t N, int64_t C, int64_t H, int64_t W, int64_t oH, int64_t oW,
     int mode, int padding_mode, int align_corners, int dtype_id
 ) {
-    int elem_bytes = (dtype_id == 0) ? 4 : 2;
+    int elem_bytes = (dtype_id == 3) ? 8 : ((dtype_id == 0) ? 4 : 2);
     if (dx && N * C * H * W > 0) {
         checkCudaErrors(cudaMemsetAsync(dx, 0, static_cast<size_t>(N * C * H * W * elem_bytes), fast_ops_stream()));
     }
@@ -1553,6 +1897,7 @@ void cuda_fast_grid_sample_2d_bwd(
     if (dtype_id == 0)      k_grid_sample_2d_bwd_t<0><<<blocks, 256, 0, fast_ops_stream()>>>(x, grid, dy, dx, dgrid, N, C, H, W, oH, oW, mode, padding_mode, align_corners);
     else if (dtype_id == 1) k_grid_sample_2d_bwd_t<1><<<blocks, 256, 0, fast_ops_stream()>>>(x, grid, dy, dx, dgrid, N, C, H, W, oH, oW, mode, padding_mode, align_corners);
     else if (dtype_id == 2) k_grid_sample_2d_bwd_t<2><<<blocks, 256, 0, fast_ops_stream()>>>(x, grid, dy, dx, dgrid, N, C, H, W, oH, oW, mode, padding_mode, align_corners);
+    else if (dtype_id == 3) k_grid_sample_2d_bwd_t<3><<<blocks, 256, 0, fast_ops_stream()>>>(x, grid, dy, dx, dgrid, N, C, H, W, oH, oW, mode, padding_mode, align_corners);
     checkCudaErrors(cudaGetLastError());
 }
 
@@ -1562,11 +1907,12 @@ static inline int64_t checked_resize_nc(
     int64_t N, int64_t C, int64_t H, int64_t W, int64_t oH, int64_t oW,
     int dtype_id
 ) {
-    CHECK(dtype_id >= 0 && dtype_id <= 2) << "Invalid resize dtype_id" << dtype_id;
+    CHECK(dtype_id >= 0 && dtype_id <= 3) << "Invalid resize dtype_id" << dtype_id;
     if (N <= 0 || C <= 0 || H <= 0 || W <= 0) return 0;
     CHECK(N <= INT64_MAX / C) << "Resize batch/channel product overflow";
     const int64_t NC = N * C;
-    const int64_t max_elems = std::min<uint64_t>(SIZE_MAX, INT64_MAX) / (dtype_id == 0 ? 4 : 2);
+    const int64_t elem_b = (dtype_id == 3) ? 8 : ((dtype_id == 0) ? 4 : 2);
+    const int64_t max_elems = std::min<uint64_t>(SIZE_MAX, INT64_MAX) / elem_b;
     CHECK(NC <= max_elems / H / W) << "Resize input byte count overflow";
     if (oH > 0 && oW > 0) {
         CHECK(NC <= max_elems / oH / oW) << "Resize output byte count overflow";
@@ -1616,6 +1962,10 @@ static void launch_resize_2d_generic(
         }
         else if (mode == 1) k_resize_2d_t<2, 1, false, STRIDE><<<grid, block, 0, fast_ops_stream()>>>(x, y, NC, H, W, oH, oW, align_corners, tf_mode);
         else                k_resize_2d_t<2, 2, false, STRIDE><<<grid, block, 0, fast_ops_stream()>>>(x, y, NC, H, W, oH, oW, align_corners, tf_mode);
+    } else if (dtype_id == 3) {
+        if (mode == 0)      k_resize_2d_t<3, 0, false, STRIDE><<<grid, block, 0, fast_ops_stream()>>>(x, y, NC, H, W, oH, oW, align_corners, tf_mode);
+        else if (mode == 1) k_resize_2d_t<3, 1, false, STRIDE><<<grid, block, 0, fast_ops_stream()>>>(x, y, NC, H, W, oH, oW, align_corners, tf_mode);
+        else                k_resize_2d_t<3, 2, false, STRIDE><<<grid, block, 0, fast_ops_stream()>>>(x, y, NC, H, W, oH, oW, align_corners, tf_mode);
     }
 }
 
@@ -1645,6 +1995,10 @@ static void launch_resize_2d_bwd_generic(
         }
         else if (mode == 1) k_resize_2d_bwd_t<2, 1, false, STRIDE><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, H, W, oH, oW, align_corners, tf_mode);
         else                k_resize_2d_bwd_t<2, 2, false, STRIDE><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, H, W, oH, oW, align_corners, tf_mode);
+    } else if (dtype_id == 3) {
+        if (mode == 0)      k_resize_2d_bwd_t<3, 0, false, STRIDE><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, H, W, oH, oW, align_corners, tf_mode);
+        else if (mode == 1) k_resize_2d_bwd_t<3, 1, false, STRIDE><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, H, W, oH, oW, align_corners, tf_mode);
+        else                k_resize_2d_bwd_t<3, 2, false, STRIDE><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, H, W, oH, oW, align_corners, tf_mode);
     }
 }
 
@@ -1728,14 +2082,14 @@ void cuda_fast_resize_2d_bwd(
 ) {
     const int64_t NC = checked_resize_nc(N, C, H, W, oH, oW, dtype_id);
     if (NC == 0) return;
-    if (mode == 0 && !align_corners && resize_is_2x(H, W, oH, oW)) {
+    if (dtype_id != 3 && mode == 0 && !align_corners && resize_is_2x(H, W, oH, oW)) {
         if (dtype_id == 0)      resize_bilinear_2x_bwd<0>(dy, dx, NC, H, W, tf_mode);
         else if (dtype_id == 1) resize_bilinear_2x_bwd<1>(dy, dx, NC, H, W, tf_mode);
         else                    resize_bilinear_2x_bwd<2>(dy, dx, NC, H, W, tf_mode);
         checkCudaErrors(cudaGetLastError());
         return;
     }
-    int elem_bytes = (dtype_id == 0) ? 4 : 2;
+    int elem_bytes = (dtype_id == 3) ? 8 : ((dtype_id == 0) ? 4 : 2);
     checkCudaErrors(cudaMemsetAsync(dx, 0, static_cast<size_t>(NC * H * W * elem_bytes), fast_ops_stream()));
     if (oH <= 0 || oW <= 0) return;
     checked_nearest_coords(H, W, oH, oW, mode);
@@ -1747,6 +2101,121 @@ void cuda_fast_resize_2d_bwd(
         launch_resize_2d_bwd_generic<true>(dy, dx, NC, H, W, oH, oW, mode, align_corners, tf_mode, dtype_id, exact_2x_axis, grid, block);
     else
         launch_resize_2d_bwd_generic<false>(dy, dx, NC, H, W, oH, oW, mode, align_corners, tf_mode, dtype_id, exact_2x_axis, grid, block);
+    checkCudaErrors(cudaGetLastError());
+}
+
+template <int DTYPE, typename ScalarT>
+static inline void launch_resize_bilinear_nhwc(
+    const void* x, void* y,
+    int64_t N, int64_t H, int64_t W, int64_t C, int64_t oH, int64_t oW,
+    int align_corners, int tf_mode
+) {
+    constexpr int elem_bytes = static_cast<int>(sizeof(ScalarT));
+    constexpr int vec16 = 16 / elem_bytes;
+    constexpr int vec8 = 8 / elem_bytes;
+    const size_t row_bytes = static_cast<size_t>(C) * elem_bytes;
+    const uintptr_t ptr_bits = reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(y);
+    cudaStream_t stream = fast_ops_stream();
+    int iH = static_cast<int>(H), iW = static_cast<int>(W), ioH = static_cast<int>(oH), ioW = static_cast<int>(oW);
+    if ((row_bytes & 15u) == 0 && (ptr_bits & 15u) == 0) {
+        int Cvec = static_cast<int>(C / vec16);
+        int64_t total = N * oH * oW * Cvec;
+        if (total > 0) k_resize_bilinear_nhwc_t<DTYPE, uint4, vec16><<<grid_blocks(total), 256, 0, stream>>>(
+            static_cast<const uint4*>(x), static_cast<uint4*>(y), N, iH, iW, ioH, ioW, Cvec, align_corners, tf_mode);
+    } else if constexpr (vec8 > 1) {
+        if ((row_bytes & 7u) == 0 && (ptr_bits & 7u) == 0) {
+            int Cvec = static_cast<int>(C / vec8);
+            int64_t total = N * oH * oW * Cvec;
+            if (total > 0) k_resize_bilinear_nhwc_t<DTYPE, uint2, vec8><<<grid_blocks(total), 256, 0, stream>>>(
+                static_cast<const uint2*>(x), static_cast<uint2*>(y), N, iH, iW, ioH, ioW, Cvec, align_corners, tf_mode);
+        } else if constexpr (elem_bytes == 2) {
+            if ((row_bytes & 3u) == 0 && (ptr_bits & 3u) == 0) {
+                int Cvec = static_cast<int>(C / 2);
+                int64_t total = N * oH * oW * Cvec;
+                if (total > 0) k_resize_bilinear_nhwc_t<DTYPE, uint32_t, 2><<<grid_blocks(total), 256, 0, stream>>>(
+                    static_cast<const uint32_t*>(x), static_cast<uint32_t*>(y), N, iH, iW, ioH, ioW, Cvec, align_corners, tf_mode);
+            } else {
+                int64_t total = N * oH * oW * C;
+                if (total > 0) k_resize_bilinear_nhwc_t<DTYPE, ScalarT, 1><<<grid_blocks(total), 256, 0, stream>>>(
+                    static_cast<const ScalarT*>(x), static_cast<ScalarT*>(y), N, iH, iW, ioH, ioW, static_cast<int>(C), align_corners, tf_mode);
+            }
+        } else {
+            int64_t total = N * oH * oW * C;
+            if (total > 0) k_resize_bilinear_nhwc_t<DTYPE, ScalarT, 1><<<grid_blocks(total), 256, 0, stream>>>(
+                static_cast<const ScalarT*>(x), static_cast<ScalarT*>(y), N, iH, iW, ioH, ioW, static_cast<int>(C), align_corners, tf_mode);
+        }
+    } else {
+        int64_t total = N * oH * oW * C;
+        if (total > 0) k_resize_bilinear_nhwc_t<DTYPE, ScalarT, 1><<<grid_blocks(total), 256, 0, stream>>>(
+            static_cast<const ScalarT*>(x), static_cast<ScalarT*>(y), N, iH, iW, ioH, ioW, static_cast<int>(C), align_corners, tf_mode);
+    }
+}
+
+void cuda_fast_resize_bilinear_nhwc_t(
+    const void* x, void* y,
+    int64_t N, int64_t H, int64_t W, int64_t C, int64_t oH, int64_t oW,
+    int align_corners, int tf_mode, int dtype_id
+) {
+    if (N <= 0 || C <= 0 || H <= 0 || W <= 0 || oH <= 0 || oW <= 0) return;
+    if (dtype_id == 0)      launch_resize_bilinear_nhwc<0, float>(x, y, N, H, W, C, oH, oW, align_corners, tf_mode);
+    else if (dtype_id == 1) launch_resize_bilinear_nhwc<1, uint16_t>(x, y, N, H, W, C, oH, oW, align_corners, tf_mode);
+    else if (dtype_id == 2) launch_resize_bilinear_nhwc<2, uint16_t>(x, y, N, H, W, C, oH, oW, align_corners, tf_mode);
+    else if (dtype_id == 3) launch_resize_bilinear_nhwc<3, double>(x, y, N, H, W, C, oH, oW, align_corners, tf_mode);
+    checkCudaErrors(cudaGetLastError());
+}
+
+void cuda_fast_resize_nearest2x_nhwc_t(
+    const void* x, void* y,
+    int64_t N, int64_t H, int64_t W, int64_t C, int dtype_id
+) {
+    if (N <= 0 || C <= 0 || H <= 0 || W <= 0) return;
+    int elem_bytes = (dtype_id == 3) ? 8 : ((dtype_id == 0) ? 4 : 2);
+    size_t row_bytes = static_cast<size_t>(C) * elem_bytes;
+    uintptr_t ptr_bits = reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(y);
+    cudaStream_t stream = fast_ops_stream();
+    if ((row_bytes & 15u) == 0 && (ptr_bits & 15u) == 0) {
+        int Cvec = static_cast<int>(row_bytes / 16u);
+        int64_t total = N * H * W * Cvec;
+        k_resize_nearest2x_nhwc_t<uint4><<<grid_blocks(total), 256, 0, stream>>>(
+            static_cast<const uint4*>(x), static_cast<uint4*>(y), N, static_cast<int>(H), static_cast<int>(W), Cvec);
+    } else if (elem_bytes == 4) {
+        int64_t total = N * H * W * C;
+        k_resize_nearest2x_nhwc_t<float><<<grid_blocks(total), 256, 0, stream>>>(
+            static_cast<const float*>(x), static_cast<float*>(y), N, static_cast<int>(H), static_cast<int>(W), static_cast<int>(C));
+    } else if (elem_bytes == 2) {
+        int64_t total = N * H * W * C;
+        k_resize_nearest2x_nhwc_t<uint16_t><<<grid_blocks(total), 256, 0, stream>>>(
+            static_cast<const uint16_t*>(x), static_cast<uint16_t*>(y), N, static_cast<int>(H), static_cast<int>(W), static_cast<int>(C));
+    } else {
+        int64_t total = N * H * W * C;
+        k_resize_nearest2x_nhwc_t<double><<<grid_blocks(total), 256, 0, stream>>>(
+            static_cast<const double*>(x), static_cast<double*>(y), N, static_cast<int>(H), static_cast<int>(W), static_cast<int>(C));
+    }
+    checkCudaErrors(cudaGetLastError());
+}
+
+void cuda_fast_resize_bicubic_2d_f32(
+    const float* x, float* y,
+    int64_t N, int64_t C, int64_t H, int64_t W, int64_t oH, int64_t oW, int align_corners
+) {
+    int64_t NC = N * C;
+    if (NC <= 0 || H <= 0 || W <= 0 || oH <= 0 || oW <= 0) return;
+    if (!align_corners && oH == H * 2 && oW == W * 2 && W >= 2 && (W & 1) == 0
+            && (reinterpret_cast<uintptr_t>(x) & 7u) == 0
+            && (reinterpret_cast<uintptr_t>(y) & 15u) == 0) {
+        int64_t ow4_n = W >> 1;
+        unsigned bx = (ow4_n <= 8) ? 8u : ((ow4_n <= 16) ? 16u : 32u);
+        unsigned by = 256u / bx;
+        dim3 block(bx, by);
+        const dim3 grid = resize_grid(ow4_n, H, NC, block);
+        k_resize_bicubic_2x_f32<<<grid, block, 0, fast_ops_stream()>>>(x, y, NC, H, W);
+        checkCudaErrors(cudaGetLastError());
+        return;
+    }
+    dim3 block(32, 8);
+    const dim3 grid = resize_grid(oW, oH, NC, block);
+    k_resize_bicubic_2d_f32<<<grid, block, 0, fast_ops_stream()>>>(
+        x, y, NC, static_cast<int>(H), static_cast<int>(W), static_cast<int>(oH), static_cast<int>(oW), align_corners);
     checkCudaErrors(cudaGetLastError());
 }
 
