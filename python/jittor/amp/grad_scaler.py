@@ -375,7 +375,10 @@ class GradScaler:
                 if _jittor_dtype_name(unscaled.dtype) != g_dtype:
                     unscaled = unscaled.cast(g_dtype)
             g.update(unscaled)
-        return not bool(jt.stack(checks).all().item()) if checks else False
+        if not checks:
+            return False
+        finite = checks[0] if len(checks) == 1 else jt.stack(checks).all()
+        return not bool(finite.item())
 
     def _gradient_isfinite(self, grad):
         """AMP's check domain, before the reciprocal changes any values.
@@ -460,7 +463,7 @@ class GradScaler:
             found_inf = self._found_inf
             found_inf_var = self._found_inf_var
         self._unscaled = False
-        if self._on_device() and found_inf_var is not None:
+        if found_inf_var is not None and self._on_device():
             from jittor._runtime import step_capture
             skips = getattr(optimizer, "_skips_step_on_device", None)
             if step_capture.active() and skips is not None and skips():
@@ -514,7 +517,7 @@ class GradScaler:
             agg_var = None
         self._per_optimizer_states.clear()
         self._unscaled = False
-        if self._on_device() and new_scale is None and agg_var is not None:
+        if agg_var is not None and new_scale is None and self._on_device():
             self._found_inf_var = agg_var
             return self._update_on_device()
         self._found_inf_var = None
