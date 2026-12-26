@@ -87,6 +87,7 @@ Three ways, increasing in transparency:
 import os
 import sys
 import types
+import weakref
 
 from . import language
 from ..diagnostics import EXPECTED, swallowed
@@ -492,6 +493,365 @@ def _install_benchmarker_without_driver_init(active, bench):
         type(active).get_benchmarker = lambda self, *a, **k: bench
 
 
+_AUTOTUNER_DTYPE_ID_CACHE = {}
+_AUTOTUNER_SCALAR_TYPES = frozenset((int, float, bool, str, type(None)))
+# Side-table for per-Config autotuner fast-path state keyed by id(config).
+# Never attach _jt_* attributes onto triton.Config instances: Triton 3.x disk
+# autotune caching serializes ``config.__dict__`` via ``json.dumps`` and
+# reloads it via ``Config(**config)``.
+_AUTOTUNER_CONFIG_STATE = {}
+
+
+def _evict_at_config_state(dead_ref, cid, _state=_AUTOTUNER_CONFIG_STATE):
+    cur = _state.get(cid)
+    if cur is not None and cur[0] is dead_ref:
+        _state.pop(cid, None)
+
+
+_C_PLANS_KEY = object()
+
+
+def _install_fast_autotuner_hooks(at_mod, _backend=None):
+    """Accelerate Triton Autotuner.run (cache hits) and Heuristics.run without altering semantics."""
+    _try_ufd_bkey_h = getattr(_backend, "_try_ultra_fast_direct_bkey", None) if _backend is not None else None
+    _compile_heur_fused = getattr(_backend, "_compile_heur_fused_fn", None) if _backend is not None else None
+    _compile_heur_c = getattr(_backend, "_compile_heur_c_plan", None) if _backend is not None else None
+    _get_fast_mod_h = getattr(_backend, "_fast_launcher", None) if _backend is not None else None
+    _run_resolved = getattr(_backend, "_run_with_resolved_grid", None) if _backend is not None else None
+    _post_grid_tag = getattr(_backend, "_POST_GRID_TAG", None) if _backend is not None else None
+    _dispatch_box = [None]
+
+    def _get_dispatch():
+        d = _dispatch_box[0]
+        if d is None and _get_fast_mod_h is not None:
+            fm = _get_fast_mod_h()
+            if fm is not None:
+                d = getattr(fm, "dispatch_plans", None)
+                if d is not None:
+                    _dispatch_box[0] = d
+        return d
+
+    AT = getattr(at_mod, "Autotuner", None)
+    Heur = getattr(at_mod, "Heuristics", None)
+    if Heur is not None and not getattr(Heur, "_jt_fast_heuristics", False):
+        orig_heur_run = Heur.run
+
+        def _fast_heur_run(self, *args, **kwargs):
+            values = self.values
+            if not values:
+                return self.fn.run(*args, **kwargs)
+            if not args:
+                # kwargs is a freshly constructed dict for this call.
+                for v, heur in values.items():
+                    kwargs[v] = heur(kwargs)
+                fn = self.fn
+                if AT is not None and isinstance(fn, AT):
+                    return fn.run(**kwargs)
+                fused = self.__dict__.get("_jt_heur_fused")
+                if fused is not None:
+                    cplans = fused.get(_C_PLANS_KEY)
+                    if cplans is not None:
+                        disp = _dispatch_box[0]
+                        if disp is not None:
+                            res = disp(cplans, self, (), kwargs)
+                            if res is True:
+                                return None
+                            if res is not False:
+                                kwargs.pop("grid", None)
+                                kwargs.pop("warmup", None)
+                                return _run_resolved(fn, (), kwargs, res[0], res[1])
+                    kw_keys = tuple(kwargs)
+                    flist = fused.get(kw_keys)
+                    if flist is not None:
+                        for fi, ffn in enumerate(flist):
+                            res = ffn(self, kwargs)
+                            if res is True:
+                                if fi > 1 and fi < len(flist) and flist[fi] is ffn:
+                                    flist[0], flist[fi] = flist[fi], flist[0]
+                                return None
+                            if res is not False:
+                                kwargs.pop("grid", None)
+                                kwargs.pop("warmup", None)
+                                return _run_resolved(fn, (), kwargs, res[0], res[1])
+                hcache = getattr(fn, "_jt_hot_direct_cache", None)
+                if hcache is not None and _try_ufd_bkey_h is not None:
+                    full_kw_keys = tuple(kwargs)
+                    grid = kwargs.pop("grid", None)
+                    warmup = kwargs.pop("warmup", False)
+                    if grid is not None and not warmup:
+                        bkey = (0, tuple(kwargs), callable(grid))
+                        matched_desc = _try_ufd_bkey_h(fn, (), kwargs, grid, hcache, bkey)
+                        if matched_desc is not None:
+                            if matched_desc[0] is _post_grid_tag:
+                                return _run_resolved(fn, (), kwargs, matched_desc[1], matched_desc[2])
+                            cplan = None
+                            if _compile_heur_c is not None and _get_dispatch() is not None:
+                                cplan = _compile_heur_c(self, fn, full_kw_keys, matched_desc)
+                            if cplan is not None:
+                                if fused is None:
+                                    fused = {}
+                                    self._jt_heur_fused = fused
+                                cplans = fused.get(_C_PLANS_KEY)
+                                if cplans is None:
+                                    cplans = []
+                                    fused[_C_PLANS_KEY] = cplans
+                                if len(cplans) >= 16:
+                                    cplans.pop()
+                                cplans.insert(0, cplan)
+                            elif _compile_heur_fused is not None:
+                                if fused is None:
+                                    fused = {}
+                                    self._jt_heur_fused = fused
+                                flist = fused.setdefault(full_kw_keys, [])
+                                if len(flist) < 16:
+                                    ffn = _compile_heur_fused(self, fn, full_kw_keys, matched_desc)
+                                    if ffn is not None:
+                                        flist.insert(0, ffn)
+                            return None
+                    return fn.run(grid=grid, warmup=warmup, **kwargs)
+                return fn.run(**kwargs)
+            merged = dict(zip(self.arg_names, args))
+            if kwargs:
+                merged.update(kwargs)
+            for v, heur in values.items():
+                res = heur(merged)
+                kwargs[v] = res
+                merged[v] = res
+            return self.fn.run(*args, **kwargs)
+
+        _fast_heur_run._jittor_orig = orig_heur_run
+        Heur.run = _fast_heur_run
+        Heur._jt_fast_heuristics = True
+
+    if AT is not None and not getattr(AT, "_jt_fast_autotuner", False):
+        orig_at_run = AT.run
+        _dtype_id_cache = _AUTOTUNER_DTYPE_ID_CACHE
+        _scalar_types = _AUTOTUNER_SCALAR_TYPES
+        _cfg_state = _AUTOTUNER_CONFIG_STATE
+        _evict_cfg = _evict_at_config_state
+        _wref = weakref.ref
+
+        def _dt_str_slow(dt):
+            s = str(dt)
+            if len(_dtype_id_cache) < 512:
+                _dtype_id_cache[id(dt)] = (dt, s)
+            return s
+
+        def _compile_at_key_builder(self, args, kwargs, kw_keys):
+            arg_names = self.arg_names
+            arg_set = getattr(self, "_jt_arg_names_set", None)
+            if arg_set is None:
+                arg_set = frozenset(arg_names)
+                self._jt_arg_names_set = arg_set
+            loc = {}
+            ordered_locs = []
+            pos_limit = min(len(args), len(arg_names))
+            for i in range(pos_limit):
+                loc[arg_names[i]] = (False, i)
+            for k in kw_keys:
+                if k in arg_set:
+                    loc[k] = (True, k)
+            seen = set()
+            for i in range(pos_limit):
+                name = arg_names[i]
+                seen.add(name)
+                ordered_locs.append(loc[name])
+            for k in kw_keys:
+                if k in arg_set and k not in seen:
+                    seen.add(k)
+                    ordered_locs.append((True, k))
+            key_locs = [loc[k] for k in self.keys if k in loc]
+
+            ns = {
+                "_dt_cache": _dtype_id_cache,
+                "_dt_slow": _dt_str_slow,
+                "_scalar_types": _scalar_types,
+                "_id": id,
+                "_type": type,
+            }
+            lines = ["def _make_key(args, kwargs):"]
+            tuple_elems = []
+            for is_kw, k in key_locs:
+                tuple_elems.append(f"kwargs[{k!r}]" if is_kw else f"args[{k}]")
+            for oi, (is_kw, k) in enumerate(ordered_locs):
+                expr = f"kwargs[{k!r}]" if is_kw else f"args[{k}]"
+                sample = kwargs[k] if is_kw else args[k]
+                ts = type(sample)
+                if ts in _scalar_types:
+                    lines.append(f"    if _type({expr}) not in _scalar_types: return None")
+                elif hasattr(sample, "dtype"):
+                    vt = f"_vt{oi}"
+                    ns[vt] = ts
+                    dn = f"_ds{oi}"
+                    lines.append(f"    _a{oi} = {expr}")
+                    lines.append(f"    if _type(_a{oi}) is not {vt}: return None")
+                    lines.append(f"    _dt{oi} = _a{oi}.dtype")
+                    lines.append(f"    _ce{oi} = _dt_cache.get(_id(_dt{oi}))")
+                    lines.append(f"    if _ce{oi} is not None and _ce{oi}[0] is _dt{oi}:")
+                    lines.append(f"        {dn} = _ce{oi}[1]")
+                    lines.append(f"    else:")
+                    lines.append(f"        {dn} = _dt_slow(_dt{oi})")
+                    tuple_elems.append(dn)
+                else:
+                    return None
+            t_expr = "(" + ", ".join(tuple_elems) + ("," if len(tuple_elems) == 1 else "") + ")"
+            lines.append(f"    return {t_expr}")
+            exec(compile("\n".join(lines) + "\n", "<jittor-triton-at-key>", "exec"), ns)
+            return ns["_make_key"]
+
+        _try_ufd_bkey = getattr(_backend, "_try_ultra_fast_direct_bkey", None) if _backend is not None else None
+        _compile_at_fused = getattr(_backend, "_compile_at_fused_fn", None) if _backend is not None else None
+        _compile_at_c = getattr(_backend, "_compile_at_c_plan", None) if _backend is not None else None
+        _cfg_fp = getattr(_backend, "_triton_cfg_fingerprint", None) if _backend is not None else None
+
+        def _fast_at_run(self, *args, **kwargs):
+            fused = self.__dict__.get("_jt_fused_plans")
+            if fused is not None:
+                cplans = fused.get(_C_PLANS_KEY)
+                if cplans is not None:
+                    disp = _dispatch_box[0]
+                    if disp is not None:
+                        res = disp(cplans, self, args, kwargs)
+                        if res is True:
+                            return None
+                        if res is not False:
+                            merged_kw = dict(kwargs)
+                            merged_kw.pop("grid", None)
+                            merged_kw.pop("warmup", None)
+                            merged_kw.update(res[2])
+                            return _run_resolved(self.fn, args, merged_kw, res[0], res[1])
+            kw_keys = tuple(kwargs) if kwargs else ()
+            if fused and kw_keys:
+                flist = fused.get((len(args), kw_keys))
+                if flist is not None:
+                    for fi, ffn in enumerate(flist):
+                        res = ffn(self, args, kwargs)
+                        if res is True:
+                            if fi > 1 and fi < len(flist) and flist[fi] is ffn:
+                                flist[0], flist[fi] = flist[fi], flist[0]
+                            return None
+                        if res is not False:
+                            merged_kw = dict(kwargs)
+                            merged_kw.pop("grid", None)
+                            merged_kw.pop("warmup", None)
+                            merged_kw.update(res[2])
+                            return _run_resolved(self.fn, args, merged_kw, res[0], res[1])
+            cache = self.cache
+            if len(self.configs) > 1 and cache:
+                plans = getattr(self, "_jt_key_builders", None)
+                if plans is None:
+                    plans = {}
+                    self._jt_key_builders = plans
+                pkey = (len(args), kw_keys)
+                builders = plans.get(pkey)
+                key = None
+                if builders is not None:
+                    for b in builders:
+                        key = b(args, kwargs)
+                        if key is not None:
+                            break
+                if key is None:
+                    builder = _compile_at_key_builder(self, args, kwargs, kw_keys)
+                    if builder is not None:
+                        if builders is None:
+                            if len(plans) < 64:
+                                plans[pkey] = [builder]
+                        elif len(builders) < 8:
+                            builders.append(builder)
+                        key = builder(args, kwargs)
+                if key is not None:
+                    config = cache.get(key)
+                    if config is not None and config.pre_hook is None:
+                        self.best_config = config
+                        fp_now = _cfg_fp(config) if _cfg_fp is not None else (tuple(sorted(config.all_kwargs().items())), getattr(config, "pre_hook", None))
+                        cid = id(config)
+                        entry = _cfg_state.get(cid)
+                        if entry is not None and entry[0]() is config:
+                            if entry[1] == fp_now:
+                                all_kw, disj, bkeys = entry[2], entry[3], entry[4]
+                            else:
+                                all_kw = dict(config.all_kwargs())
+                                disj = set()
+                                bkeys = {}
+                                _cfg_state[cid] = (entry[0], fp_now, all_kw, disj, bkeys)
+                        else:
+                            all_kw = dict(config.all_kwargs())
+                            disj = set()
+                            bkeys = {}
+                            try:
+                                ref = _wref(config, lambda _r, _cid=cid: _evict_cfg(_r, _cid))
+                            except TypeError:
+                                ref = None
+                            if ref is not None:
+                                if len(_cfg_state) >= 4096:
+                                    _cfg_state.clear()
+                                _cfg_state[cid] = (ref, fp_now, all_kw, disj, bkeys)
+                        if kw_keys in disj or all_kw.keys().isdisjoint(kwargs):
+                            if len(disj) < 32:
+                                disj.add(kw_keys)
+                            fn = self.fn
+                            hot_cache = getattr(fn, "_jt_hot_direct_cache", None)
+                            if hot_cache and all_kw.get("ir_override") is None:
+                                caller_kw_snap = dict(kwargs) if (_compile_at_c is not None or _compile_at_fused is not None) else None
+                                grid = kwargs.pop("grid", None)
+                                warmup = kwargs.pop("warmup", False)
+                                if grid is not None and not warmup:
+                                    kwargs.update(all_kw)
+                                    is_cg = callable(grid)
+                                    mk = (len(args), kw_keys, is_cg)
+                                    bkey = bkeys.get(mk)
+                                    if bkey is None:
+                                        bkey = (len(args), tuple(kwargs), is_cg)
+                                        if len(bkeys) < 32:
+                                            bkeys[mk] = bkey
+                                    matched_desc = _try_ufd_bkey(fn, args, kwargs, grid, hot_cache, bkey) if _try_ufd_bkey is not None else None
+                                    if matched_desc is not None:
+                                        if matched_desc[0] is _post_grid_tag:
+                                            return _run_resolved(fn, args, kwargs, matched_desc[1], matched_desc[2])
+                                        fp_after = _cfg_fp(config) if _cfg_fp is not None else (tuple(sorted(config.all_kwargs().items())), getattr(config, "pre_hook", None))
+                                        if fp_after != fp_now or config.pre_hook is not None:
+                                            _cfg_state.pop(cid, None)
+                                            return None
+                                        cplan = None
+                                        if _compile_at_c is not None and caller_kw_snap is not None and _get_dispatch() is not None:
+                                            cplan = _compile_at_c(
+                                                self, config, fn, args, caller_kw_snap, kw_keys, all_kw, matched_desc
+                                            )
+                                        if cplan is not None:
+                                            if fused is None:
+                                                fused = {}
+                                                self._jt_fused_plans = fused
+                                            cplans = fused.get(_C_PLANS_KEY)
+                                            if cplans is None:
+                                                cplans = []
+                                                fused[_C_PLANS_KEY] = cplans
+                                            if len(cplans) >= 16:
+                                                cplans.pop()
+                                            cplans.insert(0, cplan)
+                                        elif _compile_at_fused is not None and caller_kw_snap is not None:
+                                            if fused is None:
+                                                fused = {}
+                                                self._jt_fused_plans = fused
+                                            flist = fused.setdefault(pkey, [])
+                                            if len(flist) < 16:
+                                                ffn = _compile_at_fused(
+                                                    self, config, fn, args, caller_kw_snap, kw_keys, all_kw, matched_desc
+                                                )
+                                                if ffn is not None:
+                                                    flist.insert(0, ffn)
+                                        return None
+                                    return fn.run(*args, grid=grid, warmup=False, **kwargs)
+                                kwargs.update(all_kw)
+                                return fn.run(*args, grid=grid, warmup=warmup, **kwargs)
+                            kwargs.update(all_kw)
+                            return fn.run(*args, **kwargs)
+            return orig_at_run(self, *args, **kwargs)
+
+        _fast_at_run._jittor_orig = orig_at_run
+        AT.run = _fast_at_run
+        AT._jt_fast_autotuner = True
+
+
 def activate_bridge(real=None):
     """Patch a real triton's ``JITFunction.run`` to run on jittor Vars.
 
@@ -521,10 +881,36 @@ def activate_bridge(real=None):
             _bridge_active = True
             return True
         orig_run = JF.run
+        _backend_run = backend.run
+        _run_resolved = backend._run_with_resolved_grid
+        _ultra_fast = backend._try_ultra_fast_direct
+        _var_type_box = [None]
 
         def _bridge_run(self, *args, grid=None, warmup=False, **kwargs):
+            if not warmup:
+                _hcache = getattr(self, "_jt_hot_direct_cache", None)
+                if _hcache is not None:
+                    _ures = _ultra_fast(self, args, kwargs, grid, _hcache)
+                    if _ures is True:
+                        return None
+                    if _ures is not False:
+                        return _run_resolved(self, args, kwargs, _ures[0], _ures[1])
+            vt = _var_type_box[0]
+            if vt is None:
+                _jt = sys.modules.get("jittor")
+                if _jt is not None:
+                    vt = getattr(_jt, "Var", None)
+                    _var_type_box[0] = vt
+            if vt is not None:
+                for _v in args:
+                    if isinstance(_v, vt):
+                        return _backend_run(self, args, kwargs, grid, warmup=warmup)
+                if kwargs:
+                    for _v in kwargs.values():
+                        if isinstance(_v, vt):
+                            return _backend_run(self, args, kwargs, grid, warmup=warmup)
             if _args_have_jittor_var(args, kwargs):
-                return backend.run(self, args, kwargs, grid, warmup=warmup)
+                return _backend_run(self, args, kwargs, grid, warmup=warmup)
             return orig_run(self, *args, grid=grid, warmup=warmup, **kwargs)
 
         _bridge_run._jittor_orig = orig_run
@@ -541,6 +927,7 @@ def activate_bridge(real=None):
             try:
                 import triton.runtime.autotuner as _at
                 _at.do_bench = bench  # rebind the name already imported there
+                _install_fast_autotuner_hooks(_at, backend)
             except (AttributeError, TypeError) as exc:
                 swallowed("triton/__init__.py activate_bridge: import triton.runtime.autotuner as _at", exc)
             # Triton >=3.2's Autotuner.__init__ does
