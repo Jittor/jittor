@@ -56,6 +56,75 @@ register_fidelity(
 )
 
 from .reductions import broadcast_shapes
+import math as _math
+from jittor._runtime import step_capture as _step_capture
+from jittor._runtime.graph_replay import _capture_state as _GRAPH_REPLAY_STATE
+
+_CUDA_FAST_EMPTY_TENSOR = (
+    None if jt.compiler.has_rocm else getattr(jt.core, "_cuda_fast_empty", None)
+)
+_CUDA_FAST_ZEROS_TENSOR = (
+    None if jt.compiler.has_rocm else getattr(jt.core, "_cuda_fast_zeros", None)
+)
+_CUDA_SCALAR_FAST_DTYPES = frozenset((
+    "float32", "float16", "bfloat16", "int32", "int64", "bool",
+))
+
+
+def _resolve_cuda_fast_dev_id(dev):
+    if dev is None:
+        return None
+    if isinstance(dev, device):
+        if dev.type == "cuda":
+            return -1 if dev.index is None else int(dev.index)
+        return None
+    if type(dev) is str:
+        if dev == "cuda":
+            return -1
+        if dev.startswith("cuda:"):
+            idx_s = dev[5:]
+            if idx_s.isdigit():
+                return int(idx_s)
+    return None
+
+
+def _try_cuda_fast_scalar_tensor(scalar, shape, ds, dev_id, var_cls):
+    if (ds not in _CUDA_SCALAR_FAST_DTYPES
+            or _CUDA_FAST_EMPTY_TENSOR is None
+            or _CUDA_FAST_ZEROS_TENSOR is None
+            or jt.flags.keep_graph
+            or jt.core.graph_capture_active()
+            or _step_capture.active()
+            or getattr(_GRAPH_REPLAY_STATE, "stack", ())):
+        return None
+    stype = type(scalar)
+    is_pos_zero = False
+    if stype is bool:
+        is_pos_zero = (scalar is False)
+    elif stype is int:
+        if ds == "int32":
+            if scalar < -(1 << 31) or scalar >= (1 << 31):
+                return None
+        elif ds == "int64":
+            if scalar < -(1 << 53) or scalar > (1 << 53):
+                return None
+        elif ds in ("float16", "bfloat16", "float32"):
+            if scalar < -(1 << 53) or scalar > (1 << 53):
+                return None
+        is_pos_zero = (scalar == 0)
+    elif stype is float:
+        if ds in ("int32", "int64", "bool"):
+            return None
+        is_pos_zero = (scalar == 0.0 and _math.copysign(1.0, scalar) > 0.0)
+    else:
+        return None
+    if is_pos_zero:
+        return _CUDA_FAST_ZEROS_TENSOR(shape, ds, var_cls, dev_id)
+    out = _CUDA_FAST_EMPTY_TENSOR(shape, ds, var_cls, dev_id)
+    if out is None:
+        return None
+    out[...] = True if ds == "bool" else scalar
+    return out
 
 register_fidelity(
     "torch.broadcast_shapes", broadcast_shapes, Fidelity.APPROXIMATE,
@@ -867,44 +936,93 @@ def tensor(data, dtype=None, device=None, requires_grad=False, pin_memory=False,
         raise TypeError(f"tensor() got an unexpected keyword argument '{next(iter(kw))}'")
     g = compatibility_owner(jt)
     Var = g.Var
+    if (not requires_grad and not pin_memory and device is not None
+            and jt.flags.use_cuda):
+        _dt_raw0 = type(data)
+        _sval0 = None
+        _sshp0 = None
+        if _dt_raw0 in (int, float, bool):
+            _sval0 = data
+            _sshp0 = ()
+        elif _dt_raw0 in (list, tuple) and len(data) == 1 and type(data[0]) in (int, float, bool):
+            _sval0 = data[0]
+            _sshp0 = (1,)
+        if _sval0 is not None:
+            _fdev0 = _resolve_cuda_fast_dev_id(device)
+            if _fdev0 is not None:
+                _svt0 = type(_sval0)
+                if dtype is None:
+                    if _svt0 is bool:
+                        _ds0 = "bool"
+                    elif _svt0 is int:
+                        _ds0 = "int64"
+                    else:
+                        _getter0 = getattr(g, "get_default_dtype", None)
+                        _ds0 = _dtype_to_str(_getter0()) if _getter0 is not None else "float32"
+                else:
+                    _ds0 = _dtype_to_str(dtype)
+                if (_ds0 is not None
+                        and not (_ds0 in ("int64", "float64")
+                                 and getattr(jt.flags, "auto_convert_64_to_32", 0))):
+                    _fast0 = _try_cuda_fast_scalar_tensor(_sval0, _sshp0, _ds0, _fdev0, Var)
+                    if _fast0 is not None:
+                        return _fast0
     meta = _is_meta_device_request(device) or (device is None and in_meta_device_context())
     source_device = "meta" if meta else (data.device if isinstance(data, jt.Var) else device)
     with tensor_frontend(Var, device=source_device, like=data):
-        if (type(data) in (int, float, bool)
-                and not requires_grad and not meta and not pin_memory):
-            if dtype is None:
-                if type(data) is bool:
-                    ds = "bool"
-                elif type(data) is int:
-                    ds = "int64"
+        if (not requires_grad and not meta and not pin_memory):
+            _scalar_val = None
+            _scalar_shape = None
+            _dt_raw = type(data)
+            if _dt_raw in (int, float, bool):
+                _scalar_val = data
+                _scalar_shape = ()
+            elif _dt_raw in (list, tuple) and len(data) == 1 and type(data[0]) in (int, float, bool):
+                _scalar_val = data[0]
+                _scalar_shape = (1,)
+            if _scalar_val is not None:
+                _sv_type = type(_scalar_val)
+                if dtype is None:
+                    if _sv_type is bool:
+                        ds = "bool"
+                    elif _sv_type is int:
+                        ds = "int64"
+                    else:
+                        getter = getattr(g, "get_default_dtype", None)
+                        ds = _dtype_to_str(getter()) if getter is not None else "float32"
                 else:
-                    getter = getattr(g, "get_default_dtype", None)
-                    ds = _dtype_to_str(getter()) if getter is not None else "float32"
-            else:
-                ds = _dtype_to_str(dtype)
-            if (ds is not None
-                    and not (ds in ("int64", "float64") and getattr(jt.flags, "auto_convert_64_to_32", 0))
-                    and ((type(data) is bool and ds in ("bool", "int32", "int64", "float16", "bfloat16", "float32", "float64"))
-                         or (type(data) is int and -(1 << 62) <= data <= (1 << 62)
-                             and (ds in ("int64", "float16", "bfloat16", "float32", "float64")
-                                  or (ds == "int32" and -(1 << 31) <= data < (1 << 31))))
-                         or (type(data) is float and ds in ("float16", "bfloat16", "float32", "float64")))):
-                if ds == "bfloat16":
-                    v = jt.array(float(data), dtype="float32").cast("bfloat16")
-                elif ds in ("float16", "float32", "float64"):
-                    v = jt.array(float(data), dtype=ds)
-                elif ds == "bool":
-                    v = jt.array(bool(data), dtype="bool")
-                else:
-                    v = jt.array(int(data), dtype=ds)
-                if _device_is_cpu(device):
-                    v = _make_cpu_resident(v)
-                elif _device_is_cuda(device):
-                    v = _make_cuda_resident(v, force=True, device=device)
-                    v = _move_to_cuda_index(v, g.device(device))
-                v = v.detach()
-                v.requires_grad_(False)
-                return v
+                    ds = _dtype_to_str(dtype)
+                if (ds is not None
+                        and not (ds in ("int64", "float64") and getattr(jt.flags, "auto_convert_64_to_32", 0))):
+                    _fast_dev = _resolve_cuda_fast_dev_id(device)
+                    if _fast_dev is not None and jt.flags.use_cuda:
+                        _fast_v = _try_cuda_fast_scalar_tensor(
+                            _scalar_val, _scalar_shape, ds, _fast_dev, Var
+                        )
+                        if _fast_v is not None:
+                            return _fast_v
+                    if (_scalar_shape == ()
+                            and ((_sv_type is bool and ds in ("bool", "int32", "int64", "float16", "bfloat16", "float32", "float64"))
+                                 or (_sv_type is int and -(1 << 62) <= _scalar_val <= (1 << 62)
+                                     and (ds in ("int64", "float16", "bfloat16", "float32", "float64")
+                                          or (ds == "int32" and -(1 << 31) <= _scalar_val < (1 << 31))))
+                                 or (_sv_type is float and ds in ("float16", "bfloat16", "float32", "float64")))):
+                        if ds == "bfloat16":
+                            v = jt.array(float(_scalar_val), dtype="float32").cast("bfloat16")
+                        elif ds in ("float16", "float32", "float64"):
+                            v = jt.array(float(_scalar_val), dtype=ds)
+                        elif ds == "bool":
+                            v = jt.array(bool(_scalar_val), dtype="bool")
+                        else:
+                            v = jt.array(int(_scalar_val), dtype=ds)
+                        if _device_is_cpu(device):
+                            v = _make_cpu_resident(v)
+                        elif _device_is_cuda(device):
+                            v = _make_cuda_resident(v, force=True, device=device)
+                            v = _move_to_cuda_index(v, g.device(device))
+                        v = v.detach()
+                        v.requires_grad_(False)
+                        return v
         if type(data) in (list, tuple) and not data:
             # There are no host bytes to convert or migrate. Construct fresh
             # storage metadata directly in the requested frontend/device scope.

@@ -30,7 +30,6 @@ _ORIG_GET_STATE = _tensor_object_state._GRAD_PUBLICATION_PROTOCOL[6]
 _ORIG_OPTIMIZER_UPDATE = _optimizer_update
 _ORIG_OPTIMIZER_UPDATE_MANY = _optimizer_update_many
 
-
 def _grad_slot_protocol_intact(frontend, *, check_grad_setter=False):
     """True when Tensor/Parameter gradient accessors have not been patched."""
     if (_tensor_object_state.TensorObjectState.grad is not _ORIG_GRAD_SLOT
@@ -53,12 +52,10 @@ def _grad_slot_protocol_intact(frontend, *, check_grad_setter=False):
                 return False
     return True
 
-
 def _can_fast_clear_grads(opt, frontend):
     if _grad_slot_protocol_intact(frontend, check_grad_setter=True):
         return (frontend.Tensor, frontend.nn.Parameter)
     return ()
-
 
 def _clear_module_grad_slots(params, canonical_types):
     """Clear stock gradient slots only for parameters in this module."""
@@ -104,7 +101,6 @@ def _clear_module_grad_slots(params, canonical_types):
         state.grad = None
     return True
 
-
 def _fast_clear_param_grads(params, canonical_types):
     for param in params:
         if type(param) in canonical_types:
@@ -124,12 +120,10 @@ def _fast_clear_param_grads(params, canonical_types):
             swallowed("torch/optimizers.py _zero_grad_compat: _p.grad = _value", exc)
             object.__setattr__(param, "_torch_grad", None)
 
-
 _NATIVE_SHAPE = jt.core.Var.__dict__["shape"]
 _NATIVE_GETATTRIBUTE = jt.core.Var.__getattribute__
 _NATIVE_REQUIRES_GRAD = jt.core.Var.__dict__["requires_grad"]
 _BUILTIN_CUDA_FUSED_ADAMW_MOD = None
-
 
 def _class_descriptor(cls, name):
     """Inspect an owner without invoking a replacement descriptor."""
@@ -138,7 +132,6 @@ def _class_descriptor(cls, name):
         if name in fields:
             return fields[name]
     return None
-
 
 def _adam_native_metadata_types():
     if type(_NATIVE_SHAPE) is not GetSetDescriptorType:
@@ -149,7 +142,6 @@ def _adam_native_metadata_types():
         if _class_descriptor(cls, "shape") is _NATIVE_SHAPE
         and _class_descriptor(cls, "__getattribute__") is _NATIVE_GETATTRIBUTE
     )
-
 
 def _adam_state_shape_changes(params, moments, variances):
     """Check current shapes without publishing per-tensor Python shapes."""
@@ -177,11 +169,9 @@ def _adam_state_shape_changes(params, moments, variances):
             resized.append(index)
     return resized
 
-
 class _CaptureStepEpoch:
     def __init__(self, indices, uniform):
         self.indices, self.count, self.uniform, self.valid = indices, 0, uniform, True
-
 
 class _AdamStep:
     """Keep native bookkeeping until a caller asks for the tensor state.
@@ -234,9 +224,11 @@ class _AdamStep:
         return self.counter
 
     def __int__(self):
-        return int(self.value if self.counter is None else self.counter.item())
+        return int(self.value) if self.counter is None else int(float(self))
 
     def __float__(self):
+        if type(self.counter) is jt.Var:
+            return float(self.counter.copy().item())
         return float(self.value if self.counter is None else self.counter.item())
 
     def __eq__(self, other):
@@ -246,8 +238,10 @@ class _AdamStep:
         self.value = value
         if self.counter is not None:
             with jt.no_grad():
-                self.counter.fill_(value)
-
+                if type(self.counter) is jt.Var:
+                    self.counter._copy_into(jt.full_like(self.counter, value))
+                else:
+                    self.counter.fill_(value)
 
 class _AdamSteps(list):
     """Native step bookkeeping backed by Torch's mutable scalar state.
@@ -320,6 +314,9 @@ class _AdamSteps(list):
 
     def __setitem__(self, index, value):
         old = self[index]
+        if isinstance(old, jt.Var) and not isinstance(value, jt.Var):
+            old = _AdamStep(old)
+            super().__setitem__(index, old)
         if isinstance(old, _AdamStep):
             old._detach_capture_epoch()
         if isinstance(value, jt.Var):
@@ -335,11 +332,9 @@ class _AdamSteps(list):
             value = _AdamStep(value, dtype=dtype, device=device)
         super().__setitem__(index, value)
 
-
 def _method_contract(owner, name):
     method = _class_descriptor(owner, name)
     return (owner, name, method, getattr(method, "__code__", None))
-
 
 # Implementation identities only. Parameter collections, eligibility, shapes
 # and numeric counters are read again in each native call. In particular an
@@ -360,7 +355,6 @@ _ADAM_METADATA_PROTOCOL = (
      _AdamStep.value.fset, _AdamStep.value.fset.__code__),
 )
 
-
 def _adam_metadata_batch(group, grads, steps, advance=False):
     frontend = get_install_context(jt).target_namespace
     return jt.core._try_optimizer_adam_entries(
@@ -368,25 +362,28 @@ def _adam_metadata_batch(group, grads, steps, advance=False):
         (jt.core.Var, frontend.Tensor, frontend.nn.Parameter),
         _ADAM_METADATA_PROTOCOL, advance)
 
+_update_in_target_dtype = _update_preserve_dtype
 
-def _update_in_target_dtype(target, value):
-    _update_preserve_dtype(target, value)
-
+def _cuda_adamw_fe_false(pg, grads, steps, lr, b0, b1, wd, eps):
+    from jittor.backends.cuda.kernels.optim import fused_adamw_cuda as _f
+    return _f._try_cuda_adamw_foreach_false(
+        pg, grads, steps, lr, b0, b1, wd, eps, _eager_cuda_adamw_writers_intact,
+        _optimizer_write_scope, _try_batch_update, _update_preserve_dtype)
 
 def _eager_cuda_adamw_writers_intact(active):
     """True when canonical tensor/batch writers have not been patched."""
     if _optimizer_update_many is not _ORIG_OPTIMIZER_UPDATE_MANY:
         return False
     frontend = get_install_context(jt).target_namespace
-    allowed = (frontend.Tensor, frontend.nn.Parameter)
-    for cls in allowed:
-        if getattr(cls, "_optimizer_update", None) is not _ORIG_OPTIMIZER_UPDATE:
-            return False
+    allowed = (jt.Var, frontend.Tensor, frontend.nn.Parameter)
+    if (getattr(frontend.Tensor, "_optimizer_update", None) is not _ORIG_OPTIMIZER_UPDATE
+            or getattr(frontend.nn.Parameter, "_optimizer_update", None) is not _ORIG_OPTIMIZER_UPDATE
+            or getattr(jt.Var, "_optimizer_update", None) not in (None, _ORIG_OPTIMIZER_UPDATE)):
+        return False
     for p, m, v, _, _ in active:
         if type(p) not in allowed or type(m) not in allowed or type(v) not in allowed:
             return False
     return True
-
 
 def _try_batch_update(active, updates):
     """Batch canonical writes, preserving custom writers and capture paths."""
@@ -415,7 +412,6 @@ def _try_batch_update(active, updates):
             values.append(value)
     return _optimizer_update_many(targets, values)
 
-
 # Implementation identities only; the native call reads all rows and classes anew.
 _BATCH_UPDATE_PROTOCOL = (
     _try_batch_update, _try_batch_update.__code__,
@@ -425,11 +421,7 @@ _BATCH_UPDATE_PROTOCOL = (
     )),
 )
 
-
-_CACHED_OPT_API = None
-_CACHED_STEP_CAPTURE = None
-
-
+_CACHED_OPT_API = _CACHED_STEP_CAPTURE = None
 def _get_opt_api():
     global _CACHED_OPT_API
     if _CACHED_OPT_API is None:
@@ -437,14 +429,12 @@ def _get_opt_api():
         _CACHED_OPT_API = _mod
     return _CACHED_OPT_API
 
-
 def _get_step_capture():
     global _CACHED_STEP_CAPTURE
     if _CACHED_STEP_CAPTURE is None:
         from jittor._runtime import step_capture as _mod
         _CACHED_STEP_CAPTURE = _mod
     return _CACHED_STEP_CAPTURE
-
 
 def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay):
     _api = _get_opt_api()
@@ -708,6 +698,10 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
                         p.start_grad()
             continue
         step_capture.refuse("the per-parameter Adam update bakes its step count in")
+        if (pg.get("foreach") is False and fused is None and jt.flags.use_cuda and (group_decoupled or weight_decay == 0)
+                and not pg.get("amsgrad") and not pg.get("maximize") and not step_capture.active() and not step_capture.tracing()
+                and not isinstance(lr, jt.Var) and _cuda_adamw_fe_false(pg, grads, param_steps, lr, b0, b1, weight_decay, eps)):
+            continue
         # A single unfused update uses the ordinary storage-preserving
         # tensor writers. They order pending readers of each destination
         # themselves, without draining unrelated graphs on every step.
@@ -718,6 +712,14 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
                     pg["params"], grads, pg["values"], pg["m"])):
                 was_trainable = bool(p.requires_grad)
                 if not was_trainable or not isinstance(g, jt.Var) or list(g.shape) != list(p.shape):
+                    continue
+                if (pg.get("foreach") is False and group_decoupled and fused is None
+                        and not step_capture.active() and not step_capture.tracing()
+                        and not jt.core.graph_capture_active() and not jt.flags.keep_graph
+                        and p.is_floating_point() and hasattr(m, "lerp_") and hasattr(v, "addcmul_")
+                        and getattr(type(p), "_optimizer_update", None) is _ORIG_OPTIMIZER_UPDATE):
+                    from .optim_frontend import _ordered_adamw_update
+                    _ordered_adamw_update(p, g, m, v, param_steps, i, lr, b0, b1, weight_decay, eps, maximize)
                     continue
                 param_steps[i] = int(param_steps[i]) + 1
                 _update_in_target_dtype(p, adam_update(
@@ -742,13 +744,11 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
     object.__setattr__(self, "_torch_backward_advanced_n_step", False)
     return native_fsdp_loss if native_fsdp_loss is not None else loss
 
-
 def _validate_adam_execution_options(options):
     for name in ("amsgrad", "differentiable", "capturable"):
         if options.get(name, False):
             raise NotImplementedError(
                 "Adam/AdamW %s=True is not supported by this frontend" % name)
-
 
 def _initialize_adam(self, params, lr, args, kwargs, name):
     from . import optimizer_api as _api

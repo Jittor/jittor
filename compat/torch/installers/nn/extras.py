@@ -493,11 +493,15 @@ def _install_nn_extras(nn, registry=None):
     _clip_grad = _types_nn_utils.ModuleType("torch.nn.utils.clip_grad")
 
     _clip_grad._get_total_norm = _get_total_norm
+    _clip_grad.get_total_norm = _get_total_norm
     _clip_grad._clip_grads_with_norm_ = _clip_grads_with_norm_
+    _clip_grad.clip_grads_with_norm_ = _clip_grads_with_norm_
     _clip_grad.clip_grad_norm_ = getattr(_u, "clip_grad_norm_", None)
     _clip_grad.clip_grad_value_ = getattr(_u, "clip_grad_value_", None)
     _modules["torch.nn.utils.clip_grad"] = _clip_grad
     _u.clip_grad = _clip_grad
+    _u.get_total_norm = _get_total_norm
+    _u.clip_grads_with_norm_ = _clip_grads_with_norm_
     if not hasattr(_u, "parametrize"):
         _parametrize = _types_nn_utils.ModuleType("torch.nn.utils.parametrize")
         _parametrize.register_parametrization = _api_parametrize_register_parametrization
