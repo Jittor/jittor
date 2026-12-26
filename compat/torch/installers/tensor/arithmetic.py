@@ -1,5 +1,57 @@
 """Torch tensor arithmetic ownership."""
 
+import math
+
+import jittor as jt
+import numpy as np
+
+from jittor._core.dtypes import var_dtype_name
+from ...context import get_install_context
+from ...types import _dtype_to_str
+
+
+def _scaled_add_operands(left, right, alpha, *, inplace=False):
+    """Apply alpha after promotion, including the CPU Half range check."""
+    if not isinstance(left, jt.Var):
+        return left, right * alpha
+    common = left_dtype = var_dtype_name(left)
+    if isinstance(right, jt.Var):
+        right_dtype = var_dtype_name(right)
+        has_half = "float16" in (left_dtype, right_dtype)
+        if left_dtype != right_dtype and (has_half or inplace):
+            namespace = get_install_context(jt).target_namespace
+            common = _dtype_to_str(namespace.result_type(left, right))
+            if common is not None:
+                if has_half and left_dtype != common:
+                    left = left.cast(common)
+                if right_dtype != common:
+                    right = right.cast(common)
+    if common == "float16" and isinstance(alpha, (int, float)) and left.device.type == "cpu":
+        if abs(alpha) > 65504 and math.isfinite(alpha):
+            raise RuntimeError("value cannot be converted to type c10::Half without overflow")
+        alpha = float(np.float16(alpha))
+    return left, right * alpha
+
+
+class _HalfScalarProduct(jt.Function):
+    """CPU scalar RHS uses FP32 opmath, but its gradient reduces Half products."""
+
+    def execute(self, x, scale):
+        self.x, self.scale = x, scale
+        return (x.float32() * scale).float16()
+
+    def grad(self, dy):
+        dx = (dy.float32() * self.scale).float16()
+        # Accumulate rounded products in float, round the reduction to
+        # the product dtype, then return it to the FP32 scalar leaf.
+        ds = (dy * self.x).float32().sum().float16().float32()
+        return dx, ds
+
+
+# Function creates an independent autograd context on every call.
+_half_scalar_product = _HalfScalarProduct()
+
+
 def foreach_zero_(tensors):
     """Clear detached/no-grad tensor lists through the existing zero_ owner."""
     from importlib import import_module
