@@ -2,26 +2,12 @@ import numpy as np
 import pytest
 import jittor as jt
 from jittor._runtime.dispatch import backend_op
+from tests.backends.cuda.test_reduce_scan_vec_cuda import _misaligned_view_from_device
 
 
 def _skip_if_no_cuda():
     if not jt.has_cuda:
         pytest.skip("CUDA not available")
-
-
-def _misaligned_view(x_dev):
-    x_sync = x_dev.detach().sync()
-    prefix = jt.zeros((1,), dtype=x_sync.dtype)
-    base = jt.concat([prefix, x_sync.reshape((-1,))], dim=0).sync()
-    strides = []
-    stride = 1
-    for s in reversed(x_sync.shape):
-        strides.append(stride)
-        stride *= int(s)
-    strides.reverse()
-    v = base._strided_view(tuple(int(s) for s in x_sync.shape), tuple(strides), 1).sync()
-    assert v._storage_address % 16 != 0
-    return v
 
 
 @pytest.mark.parametrize("dtype", ["float32", "float16", "bfloat16"])
@@ -225,7 +211,7 @@ def test_cumminmax_and_arg_reduce_parity_and_misaligned(dtype):
     with jt.flag_scope(use_cuda=1, backend_fallback="error"):
         rng = np.random.default_rng(88)
         arr = rng.uniform(-5.0, 5.0, size=(8, 129)).astype(np.float32)
-        x = _misaligned_view(jt.array(arr).cast(dtype))
+        x = _misaligned_view_from_device(jt.array(arr).cast(dtype))
         xr = np.asarray(x.float32().numpy())
         rtol, atol = (1e-4, 1e-4) if dtype == "float32" else (2e-2, 2e-2)
 
