@@ -1,7 +1,7 @@
 // ***************************************************************
 // Copyright (c) 2026 Jittor. All Rights Reserved.
 // This file is subject to the terms and conditions defined in
-// file 'LICENSE.txt', which is part of this source code package.
+// file LICENSE.txt, which is part of this source code package.
 // ***************************************************************
 // Precompiled CUDA sorting, selection, searchsorted, and CUB kernels.
 // Isolates <cub/cub.cuh> and <thrust/iterator/counting_iterator.h> into a
@@ -17,47 +17,376 @@ using namespace fast_ops_detail;
 
 namespace {
 
-// ---- CUB BlockRadixSort selection for topk / kthvalue / median / sort / argsort (width <= 2048) ----
-template <int LARGEST>
-__device__ __forceinline__ uint32_t float_to_radix_key(float v) {
-    if (isnan(v)) return LARGEST ? 0x00000001u : 0xffc00000u;
-    if (v == 0.0f) v = 0.0f; // canonicalize -0.0f == +0.0f for index tie-breaking
-    uint32_t u = __float_as_uint(v);
-    uint32_t mask = (u & 0x80000000u) ? 0xffffffffu : 0x80000000u;
-    uint32_t ordered = u ^ mask;
-    return LARGEST ? ~ordered : ordered;
+// ---- Unified Radix-Select & CUB BlockRadixSort for topk / kthvalue / median / sort / argsort (width <= 2048) ----
+template <int DTYPE>
+struct RadixKeyType { using type = uint32_t; };
+template <>
+struct RadixKeyType<1> { using type = uint16_t; };
+template <>
+struct RadixKeyType<2> { using type = uint16_t; };
+
+template <int DTYPE>
+using RawElemT = typename RadixKeyType<DTYPE>::type;
+
+template <int DTYPE>
+__device__ __forceinline__ bool raw_is_nan(RawElemT<DTYPE> raw) {
+    if constexpr (DTYPE == 0) {
+        return (raw & 0x7fffffffu) > 0x7f800000u;
+    } else if constexpr (DTYPE == 1) {
+        return (raw & 0x7fffu) > 0x7c00u;
+    } else {
+        return (raw & 0x7fffu) > 0x7f80u;
+    }
 }
 
+template <int DTYPE, int LARGEST>
+__device__ __forceinline__ RawElemT<DTYPE> raw_to_radix_key(RawElemT<DTYPE> raw) {
+    if constexpr (DTYPE == 0) {
+        if ((raw & 0x7fffffffu) > 0x7f800000u) return LARGEST ? 0x00000001u : 0xffc00000u;
+        if ((raw & 0x7fffffffu) == 0u) raw = 0u; // canonicalize -0.0 == +0.0 for stable index tie-breaking
+        uint32_t mask = (raw & 0x80000000u) ? 0xffffffffu : 0x80000000u;
+        uint32_t ordered = raw ^ mask;
+        return LARGEST ? ~ordered : ordered;
+    } else if constexpr (DTYPE == 1) {
+        if ((raw & 0x7fffu) > 0x7c00u) return static_cast<uint16_t>(LARGEST ? 0x0001u : 0xfe00u);
+        if ((raw & 0x7fffu) == 0u) raw = 0u;
+        uint16_t mask = (raw & 0x8000u) ? static_cast<uint16_t>(0xffffu) : static_cast<uint16_t>(0x8000u);
+        uint16_t ordered = static_cast<uint16_t>(raw ^ mask);
+        return LARGEST ? static_cast<uint16_t>(~ordered) : ordered;
+    } else {
+        if ((raw & 0x7fffu) > 0x7f80u) return static_cast<uint16_t>(LARGEST ? 0x0001u : 0xffc0u);
+        if ((raw & 0x7fffu) == 0u) raw = 0u;
+        uint16_t mask = (raw & 0x8000u) ? static_cast<uint16_t>(0xffffu) : static_cast<uint16_t>(0x8000u);
+        uint16_t ordered = static_cast<uint16_t>(raw ^ mask);
+        return LARGEST ? static_cast<uint16_t>(~ordered) : ordered;
+    }
+}
+
+// Block-level 8-bit histogram radix-select (2 passes for FP16/BF16, <=4 passes for FP32)
+// with exact stable tie-breaking and NaN semantics for kthvalue (MODE=1), median (MODE=2),
+// and small-k topk (MODE=0, 1 <= k <= 32).
+template <int DTYPE, int LARGEST, int MODE, int BLOCK_THREADS, int ITEMS_PER_THREAD>
+__global__ __launch_bounds__(BLOCK_THREADS, (ITEMS_PER_THREAD >= 8 ? 1 : 2)) void k_radix_select_fast_lastdim(
+    const void* __restrict__ xp, void* __restrict__ val_out, int64_t* __restrict__ idx_out,
+    int64_t rows, int width, int k, int check_nan
+) {
+    using KeyT = RawElemT<DTYPE>;
+    constexpr int NUM_WARPS = BLOCK_THREADS >> 5;
+    constexpr int BINS_PER_THREAD = 256 / BLOCK_THREADS;
+    constexpr int NUM_PASSES = (DTYPE == 0) ? 4 : 2;
+
+    __shared__ uint32_t s_hist[256];
+    __shared__ uint32_t s_warp[NUM_WARPS];
+    __shared__ uint32_t s_win_bin;
+    __shared__ uint32_t s_win_before;
+    __shared__ uint32_t s_win_count;
+    __shared__ KeyT s_top_keys[MODE == 0 ? 32 : 1];
+    __shared__ int  s_top_idxs[MODE == 0 ? 32 : 1];
+
+    const auto* xp_raw = static_cast<const KeyT*>(xp);
+    auto* val_raw = static_cast<KeyT*>(val_out);
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+
+    for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
+        const int64_t base = row * static_cast<int64_t>(width);
+
+        #pragma unroll
+        for (int b = 0; b < BINS_PER_THREAD; ++b) {
+            s_hist[tid * BINS_PER_THREAD + b] = 0u;
+        }
+
+        KeyT keys[ITEMS_PER_THREAD];
+        int local_nan = width;
+        #pragma unroll
+        for (int m = 0; m < ITEMS_PER_THREAD; ++m) {
+            int i = tid * ITEMS_PER_THREAD + m;
+            if (i < width) {
+                KeyT raw = xp_raw[base + i];
+                if constexpr (MODE == 1) {
+                    if (check_nan && raw_is_nan<DTYPE>(raw) && i < local_nan) local_nan = i;
+                }
+                keys[m] = raw_to_radix_key<DTYPE, LARGEST>(raw);
+            } else {
+                keys[m] = static_cast<KeyT>(~KeyT(0));
+            }
+        }
+        if constexpr (MODE == 1) {
+            if (check_nan) {
+                #pragma unroll
+                for (int o = 16; o > 0; o >>= 1) {
+                    int other = __shfl_down_sync(0xffffffffu, local_nan, o);
+                    if (other < local_nan) local_nan = other;
+                }
+                if (lane == 0) s_warp[wid] = static_cast<uint32_t>(local_nan);
+            }
+        }
+        __syncthreads();
+
+        if constexpr (MODE == 1) {
+            if (check_nan) {
+                int first_nan = width;
+                #pragma unroll
+                for (int w = 0; w < NUM_WARPS; ++w) {
+                    int wn = static_cast<int>(s_warp[w]);
+                    if (wn < first_nan) first_nan = wn;
+                }
+                if (first_nan < width) {
+                    if (tid == 0) {
+                        val_raw[row] = xp_raw[base + first_nan];
+                        idx_out[row] = static_cast<int64_t>(first_nan);
+                    }
+                    __syncthreads();
+                    continue;
+                }
+            }
+        }
+
+        const uint32_t target = static_cast<uint32_t>(k - 1);
+        uint32_t remaining_k = target;
+        uint32_t prefix = 0u;
+        uint32_t prefix_mask = 0u;
+        bool unique_found = false;
+
+        #pragma unroll
+        for (int pass = 0; pass < NUM_PASSES; ++pass) {
+            const int shift = (NUM_PASSES - 1 - pass) * 8;
+            if (pass > 0) {
+                #pragma unroll
+                for (int b = 0; b < BINS_PER_THREAD; ++b) {
+                    s_hist[tid * BINS_PER_THREAD + b] = 0u;
+                }
+                __syncthreads();
+            }
+            #pragma unroll
+            for (int m = 0; m < ITEMS_PER_THREAD; ++m) {
+                int i = tid * ITEMS_PER_THREAD + m;
+                if (i < width) {
+                    uint32_t kv = static_cast<uint32_t>(keys[m]);
+                    if (pass == 0 || (kv & prefix_mask) == prefix) {
+                        atomicAdd(&s_hist[(kv >> shift) & 0xffu], 1u);
+                    }
+                }
+            }
+            __syncthreads();
+
+            uint32_t bval[BINS_PER_THREAD];
+            uint32_t local_sum = 0u;
+            #pragma unroll
+            for (int b = 0; b < BINS_PER_THREAD; ++b) {
+                uint32_t c = s_hist[tid * BINS_PER_THREAD + b];
+                bval[b] = c;
+                local_sum += c;
+            }
+            uint32_t warp_incl = local_sum;
+            #pragma unroll
+            for (int d = 1; d < 32; d <<= 1) {
+                uint32_t v = __shfl_up_sync(0xffffffffu, warp_incl, d);
+                if (lane >= d) warp_incl += v;
+            }
+            if (lane == 31) s_warp[wid] = warp_incl;
+            __syncthreads();
+
+            if (wid == 0) {
+                uint32_t ws = (lane < NUM_WARPS) ? s_warp[lane] : 0u;
+                #pragma unroll
+                for (int d = 1; d < NUM_WARPS; d <<= 1) {
+                    uint32_t v = __shfl_up_sync(0xffffffffu, ws, d);
+                    if (lane >= d) ws += v;
+                }
+                if (lane < NUM_WARPS) s_warp[lane] = ws;
+            }
+            __syncthreads();
+
+            uint32_t base_excl = ((wid > 0) ? s_warp[wid - 1] : 0u) + (warp_incl - local_sum);
+            #pragma unroll
+            for (int b = 0; b < BINS_PER_THREAD; ++b) {
+                uint32_t c = bval[b];
+                uint32_t next_excl = base_excl + c;
+                if (base_excl <= remaining_k && remaining_k < next_excl) {
+                    s_win_bin = static_cast<uint32_t>(tid * BINS_PER_THREAD + b);
+                    s_win_before = base_excl;
+                    s_win_count = c;
+                }
+                base_excl = next_excl;
+            }
+            __syncthreads();
+
+            prefix |= (s_win_bin << shift);
+            prefix_mask |= (0xffu << shift);
+            remaining_k -= s_win_before;
+            if (s_win_count == 1u) {
+                unique_found = true;
+                break;
+            }
+        }
+
+        if constexpr (MODE == 1) {
+            if (unique_found) {
+                #pragma unroll
+                for (int m = 0; m < ITEMS_PER_THREAD; ++m) {
+                    int i = tid * ITEMS_PER_THREAD + m;
+                    if (i < width && (static_cast<uint32_t>(keys[m]) & prefix_mask) == prefix) {
+                        val_raw[row] = xp_raw[base + i];
+                        idx_out[row] = static_cast<int64_t>(i);
+                    }
+                }
+            } else {
+                uint32_t cnt = 0u;
+                #pragma unroll
+                for (int m = 0; m < ITEMS_PER_THREAD; ++m) {
+                    int i = tid * ITEMS_PER_THREAD + m;
+                    if (i < width && static_cast<uint32_t>(keys[m]) == prefix) ++cnt;
+                }
+                uint32_t warp_incl = cnt;
+                #pragma unroll
+                for (int d = 1; d < 32; d <<= 1) {
+                    uint32_t v = __shfl_up_sync(0xffffffffu, warp_incl, d);
+                    if (lane >= d) warp_incl += v;
+                }
+                if (lane == 31) s_warp[wid] = warp_incl;
+                __syncthreads();
+                if (wid == 0) {
+                    uint32_t ws = (lane < NUM_WARPS) ? s_warp[lane] : 0u;
+                    #pragma unroll
+                    for (int d = 1; d < NUM_WARPS; d <<= 1) {
+                        uint32_t v = __shfl_up_sync(0xffffffffu, ws, d);
+                        if (lane >= d) ws += v;
+                    }
+                    if (lane < NUM_WARPS) s_warp[lane] = ws;
+                }
+                __syncthreads();
+                uint32_t off = ((wid > 0) ? s_warp[wid - 1] : 0u) + (warp_incl - cnt);
+                if (off <= remaining_k && remaining_k < off + cnt) {
+                    #pragma unroll
+                    for (int m = 0; m < ITEMS_PER_THREAD; ++m) {
+                        int i = tid * ITEMS_PER_THREAD + m;
+                        if (i < width && static_cast<uint32_t>(keys[m]) == prefix) {
+                            if (off == remaining_k) {
+                                val_raw[row] = xp_raw[base + i];
+                                idx_out[row] = static_cast<int64_t>(i);
+                            }
+                            ++off;
+                        }
+                    }
+                }
+            }
+        } else {
+            // MODE == 0: small-k topk (1 <= k <= 32).
+            uint32_t cnt_lt = 0u;
+            uint32_t cnt_eq = 0u;
+            #pragma unroll
+            for (int m = 0; m < ITEMS_PER_THREAD; ++m) {
+                int i = tid * ITEMS_PER_THREAD + m;
+                if (i < width) {
+                    uint32_t masked = static_cast<uint32_t>(keys[m]) & prefix_mask;
+                    if (masked < prefix) ++cnt_lt;
+                    else if (masked == prefix) ++cnt_eq;
+                }
+            }
+            uint32_t packed = (cnt_lt << 16) | cnt_eq;
+            uint32_t warp_incl = packed;
+            #pragma unroll
+            for (int d = 1; d < 32; d <<= 1) {
+                uint32_t v = __shfl_up_sync(0xffffffffu, warp_incl, d);
+                if (lane >= d) warp_incl += v;
+            }
+            if (lane == 31) s_warp[wid] = warp_incl;
+            __syncthreads();
+            if (wid == 0) {
+                uint32_t ws = (lane < NUM_WARPS) ? s_warp[lane] : 0u;
+                #pragma unroll
+                for (int d = 1; d < NUM_WARPS; d <<= 1) {
+                    uint32_t v = __shfl_up_sync(0xffffffffu, ws, d);
+                    if (lane >= d) ws += v;
+                }
+                if (lane < NUM_WARPS) s_warp[lane] = ws;
+            }
+            __syncthreads();
+            uint32_t excl = ((wid > 0) ? s_warp[wid - 1] : 0u) + (warp_incl - packed);
+            uint32_t off_lt = excl >> 16;
+            uint32_t off_eq = excl & 0xffffu;
+            const uint32_t total_lt = target - remaining_k;
+
+            #pragma unroll
+            for (int m = 0; m < ITEMS_PER_THREAD; ++m) {
+                int i = tid * ITEMS_PER_THREAD + m;
+                if (i < width) {
+                    uint32_t masked = static_cast<uint32_t>(keys[m]) & prefix_mask;
+                    if (masked < prefix) {
+                        s_top_keys[off_lt] = keys[m];
+                        s_top_idxs[off_lt] = i;
+                        ++off_lt;
+                    } else if (masked == prefix) {
+                        if (off_eq <= remaining_k) {
+                            s_top_keys[total_lt + off_eq] = keys[m];
+                            s_top_idxs[total_lt + off_eq] = i;
+                        }
+                        ++off_eq;
+                    }
+                }
+            }
+            __syncthreads();
+
+            if (tid < 32) {
+                uint32_t my_k = (tid < k) ? static_cast<uint32_t>(s_top_keys[tid]) : 0xffffffffu;
+                int my_i = (tid < k) ? s_top_idxs[tid] : 0x7fffffff;
+                #pragma unroll
+                for (int size = 2; size <= 32; size <<= 1) {
+                    bool dir = ((tid & size) == 0);
+                    #pragma unroll
+                    for (int stride = size >> 1; stride > 0; stride >>= 1) {
+                        uint32_t other_k = __shfl_xor_sync(0xffffffffu, my_k, stride);
+                        int other_i = __shfl_xor_sync(0xffffffffu, my_i, stride);
+                        bool is_upper = ((tid & stride) != 0);
+                        bool my_lt = (my_k < other_k) || (my_k == other_k && my_i < other_i);
+                        bool swap = (dir == is_upper)
+                            ? my_lt
+                            : (!my_lt && (my_k != other_k || my_i != other_i));
+                        if (swap) {
+                            my_k = other_k;
+                            my_i = other_i;
+                        }
+                    }
+                }
+                if (tid < k) {
+                    const int64_t obase = row * static_cast<int64_t>(k);
+                    val_raw[obase + tid] = xp_raw[base + my_i];
+                    idx_out[obase + tid] = static_cast<int64_t>(my_i);
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+// CUB BlockRadixSort for full sort (MODE=3), argsort (MODE=4), and wide-k topk (MODE=0, k > 32).
+// Uses native 16-bit keys for FP16/BF16 (4 radix passes instead of 8).
 template <int DTYPE, int LARGEST, int MODE, int BLOCK_THREADS, int ITEMS_PER_THREAD>
 __global__ __launch_bounds__(BLOCK_THREADS) void k_radix_select_lastdim(
     const void* __restrict__ xp, void* __restrict__ val_out, int64_t* __restrict__ idx_out,
     int64_t rows, int width, int k
 ) {
-    using BlockRadixSort = cub::BlockRadixSort<uint32_t, BLOCK_THREADS, ITEMS_PER_THREAD, int>;
+    using KeyT = RawElemT<DTYPE>;
+    using BlockRadixSort = cub::BlockRadixSort<KeyT, BLOCK_THREADS, ITEMS_PER_THREAD, int>;
     __shared__ typename BlockRadixSort::TempStorage temp_storage;
-    __shared__ int s_nan_idx;
 
+    const auto* xp_raw = static_cast<const KeyT*>(xp);
+    auto* val_raw = static_cast<KeyT*>(val_out);
     const int tid = threadIdx.x;
     for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
         const int64_t base = row * static_cast<int64_t>(width);
-        if constexpr (MODE == 2) {
-            if (tid == 0) s_nan_idx = width;
-            __syncthreads();
-        }
-        uint32_t keys[ITEMS_PER_THREAD];
+        KeyT keys[ITEMS_PER_THREAD];
         int idxs[ITEMS_PER_THREAD];
         #pragma unroll
         for (int m = 0; m < ITEMS_PER_THREAD; ++m) {
             int i = tid * ITEMS_PER_THREAD + m;
             if (i < width) {
-                float v = load_elem_f32<DTYPE>(xp, base + i);
-                keys[m] = float_to_radix_key<LARGEST>(v);
+                keys[m] = raw_to_radix_key<DTYPE, LARGEST>(xp_raw[base + i]);
                 idxs[m] = i;
-                if constexpr (MODE == 2) {
-                    if (isnan(v)) atomicMin(&s_nan_idx, i);
-                }
             } else {
-                keys[m] = 0xffffffffu;
+                keys[m] = static_cast<KeyT>(~KeyT(0));
                 idxs[m] = 0x7fffffff;
             }
         }
@@ -70,32 +399,8 @@ __global__ __launch_bounds__(BLOCK_THREADS) void k_radix_select_lastdim(
                 int pos = tid * ITEMS_PER_THREAD + m;
                 if (pos < k) {
                     int orig = idxs[m];
-                    store_elem_f32<DTYPE>(val_out, obase + pos, load_elem_f32<DTYPE>(xp, base + orig));
+                    val_raw[obase + pos] = xp_raw[base + orig];
                     idx_out[obase + pos] = static_cast<int64_t>(orig);
-                }
-            }
-        } else if constexpr (MODE == 1) {
-            const int target = k - 1;
-            const int lo = tid * ITEMS_PER_THREAD;
-            if (target >= lo && target < lo + ITEMS_PER_THREAD) {
-                int orig = idxs[target - lo];
-                store_elem_f32<DTYPE>(val_out, row, load_elem_f32<DTYPE>(xp, base + orig));
-                idx_out[row] = static_cast<int64_t>(orig);
-            }
-        } else if constexpr (MODE == 2) {
-            __syncthreads();
-            if (s_nan_idx < width) {
-                if (tid == 0) {
-                    store_elem_f32<DTYPE>(val_out, row, __int_as_float(0x7fc00000));
-                    idx_out[row] = static_cast<int64_t>(s_nan_idx);
-                }
-            } else {
-                const int target = (width - 1) >> 1;
-                const int lo = tid * ITEMS_PER_THREAD;
-                if (target >= lo && target < lo + ITEMS_PER_THREAD) {
-                    int orig = idxs[target - lo];
-                    store_elem_f32<DTYPE>(val_out, row, load_elem_f32<DTYPE>(xp, base + orig));
-                    idx_out[row] = static_cast<int64_t>(orig);
                 }
             }
         } else if constexpr (MODE == 3) {
@@ -105,7 +410,7 @@ __global__ __launch_bounds__(BLOCK_THREADS) void k_radix_select_lastdim(
                 int pos = tid * ITEMS_PER_THREAD + m;
                 if (pos < width) {
                     int orig = idxs[m];
-                    store_elem_f32<DTYPE>(val_out, obase + pos, load_elem_f32<DTYPE>(xp, base + orig));
+                    val_raw[obase + pos] = xp_raw[base + orig];
                     idx_out[obase + pos] = static_cast<int64_t>(orig);
                 }
             }
@@ -118,6 +423,23 @@ __global__ __launch_bounds__(BLOCK_THREADS) void k_radix_select_lastdim(
             }
         }
         __syncthreads();
+    }
+}
+
+template <int DTYPE, int LARGEST, int MODE>
+static void launch_radix_select_fast_sized(
+    const void* x, void* val_out, int64_t* idx_out,
+    int64_t rows, int w, int ki, int check_nan = 0
+) {
+    int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
+    if (w <= 256) {
+        k_radix_select_fast_lastdim<DTYPE, LARGEST, MODE, 64, 4><<<blocks, 64, 0, fast_ops_stream()>>>(x, val_out, idx_out, rows, w, ki, check_nan);
+    } else if (w <= 512) {
+        k_radix_select_fast_lastdim<DTYPE, LARGEST, MODE, 128, 4><<<blocks, 128, 0, fast_ops_stream()>>>(x, val_out, idx_out, rows, w, ki, check_nan);
+    } else if (w <= 1024) {
+        k_radix_select_fast_lastdim<DTYPE, LARGEST, MODE, 256, 4><<<blocks, 256, 0, fast_ops_stream()>>>(x, val_out, idx_out, rows, w, ki, check_nan);
+    } else {
+        k_radix_select_fast_lastdim<DTYPE, LARGEST, MODE, 256, 8><<<blocks, 256, 0, fast_ops_stream()>>>(x, val_out, idx_out, rows, w, ki, check_nan);
     }
 }
 
@@ -146,12 +468,18 @@ static void dispatch_topk_select(
     int w = static_cast<int>(width);
     int ki = static_cast<int>(k);
     if (mode == 0) {
-        if (largest) launch_radix_select_sized<DTYPE, 1, 0>(x, val_out, idx_out, rows, w, ki);
-        else         launch_radix_select_sized<DTYPE, 0, 0>(x, val_out, idx_out, rows, w, ki);
+        if (ki <= 0) return;
+        if (ki <= 32) {
+            if (largest) launch_radix_select_fast_sized<DTYPE, 1, 0>(x, val_out, idx_out, rows, w, ki);
+            else         launch_radix_select_fast_sized<DTYPE, 0, 0>(x, val_out, idx_out, rows, w, ki);
+        } else {
+            if (largest) launch_radix_select_sized<DTYPE, 1, 0>(x, val_out, idx_out, rows, w, ki);
+            else         launch_radix_select_sized<DTYPE, 0, 0>(x, val_out, idx_out, rows, w, ki);
+        }
     } else if (mode == 1) {
-        launch_radix_select_sized<DTYPE, 0, 1>(x, val_out, idx_out, rows, w, ki);
+        launch_radix_select_fast_sized<DTYPE, 0, 1>(x, val_out, idx_out, rows, w, ki, 0);
     } else if (mode == 2) {
-        launch_radix_select_sized<DTYPE, 0, 2>(x, val_out, idx_out, rows, w, ki);
+        launch_radix_select_fast_sized<DTYPE, 0, 1>(x, val_out, idx_out, rows, w, ((w - 1) >> 1) + 1, 1);
     } else if (mode == 3) {
         if (largest) launch_radix_select_sized<DTYPE, 1, 3>(x, val_out, idx_out, rows, w, w);
         else         launch_radix_select_sized<DTYPE, 0, 3>(x, val_out, idx_out, rows, w, w);
@@ -405,23 +733,80 @@ static int64_t cub_masked_select_typed(
     return static_cast<int64_t>(*sc.h_count);
 }
 
-// ---- Parallel Binary Search (Searchsorted) ----
+// ---- Parallel Branchless Binary Search (Searchsorted) ----
+template <int DTYPE, int RIGHT>
+__device__ __forceinline__ bool searchsorted_go_right_f32(float sm, float v) {
+    return RIGHT ? !(sm > v) : !(sm >= v);
+}
+
 template <int DTYPE, typename OutT, int RIGHT>
-__global__ void k_searchsorted_t(
+__global__ __launch_bounds__(256) void k_searchsorted_t(
     const void* __restrict__ sorted, const void* __restrict__ values, OutT* __restrict__ out,
-    int64_t batches, int64_t sorted_len, int64_t vals_per_batch, int64_t batch_stride
+    int64_t total, int64_t sorted_len, int64_t vals_per_batch, int64_t batch_stride,
+    FastDivmod vpb_dm, int use_u32
 ) {
-    const int64_t total = batches * vals_per_batch;
+    if (use_u32) {
+        const uint32_t tot32 = static_cast<uint32_t>(total);
+        const int32_t slen32 = static_cast<int32_t>(sorted_len);
+        const bool batched = (batch_stride != 0);
+        for (uint32_t pos = blockIdx.x * blockDim.x + threadIdx.x;
+             pos < tot32;
+             pos += gridDim.x * blockDim.x) {
+            int64_t s_base = 0;
+            if (batched) {
+                uint32_t rem = 0u;
+                uint32_t b = fast_divmod_u32(pos, vpb_dm, rem);
+                s_base = static_cast<int64_t>(b) * batch_stride;
+            }
+            int32_t l = 0;
+            int32_t len = slen32;
+            if (len > 0) {
+                if constexpr (DTYPE <= 2) {
+                    float v = load_elem_f32<DTYPE>(values, static_cast<int64_t>(pos));
+                    int32_t r = len;
+                    while (l < r) {
+                        int32_t mid = l + ((r - l) >> 1);
+                        float sm = load_elem_f32<DTYPE>(sorted, s_base + mid);
+                        if (searchsorted_go_right_f32<DTYPE, RIGHT>(sm, v)) l = mid + 1;
+                        else r = mid;
+                    }
+                } else if constexpr (DTYPE == 3) {
+                    int32_t v = static_cast<const int32_t*>(values)[pos];
+                    const int32_t* sp = static_cast<const int32_t*>(sorted) + s_base;
+                    while (len > 1) {
+                        int32_t half = len >> 1;
+                        int32_t sm = __ldg(sp + l + half);
+                        if (RIGHT ? (sm <= v) : (sm < v)) l += half;
+                        len -= half;
+                    }
+                    int32_t sm = __ldg(sp + l);
+                    if (RIGHT ? (sm <= v) : (sm < v)) l += 1;
+                } else {
+                    int64_t v = static_cast<const int64_t*>(values)[pos];
+                    const int64_t* sp = static_cast<const int64_t*>(sorted) + s_base;
+                    while (len > 1) {
+                        int32_t half = len >> 1;
+                        int64_t sm = __ldg(sp + l + half);
+                        if (RIGHT ? (sm <= v) : (sm < v)) l += half;
+                        len -= half;
+                    }
+                    int64_t sm = __ldg(sp + l);
+                    if (RIGHT ? (sm <= v) : (sm < v)) l += 1;
+                }
+            }
+            out[pos] = static_cast<OutT>(l);
+        }
+        return;
+    }
     for (int64_t pos = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
          pos < total;
          pos += static_cast<int64_t>(gridDim.x) * blockDim.x) {
-        int64_t b = pos / vals_per_batch;
-        int64_t s_base = b * batch_stride;
+        int64_t s_base = (batch_stride == 0) ? 0 : ((pos / vals_per_batch) * batch_stride);
         int64_t l = 0, r = sorted_len;
         if constexpr (DTYPE <= 2) {
             float v = load_elem_f32<DTYPE>(values, pos);
             while (l < r) {
-                int64_t m = (l + r) >> 1;
+                int64_t m = l + ((r - l) >> 1);
                 float sm = load_elem_f32<DTYPE>(sorted, s_base + m);
                 if (RIGHT ? !(sm > v) : !(sm >= v)) l = m + 1;
                 else r = m;
@@ -430,7 +815,7 @@ __global__ void k_searchsorted_t(
             int32_t v = static_cast<const int32_t*>(values)[pos];
             const int32_t* sp = static_cast<const int32_t*>(sorted) + s_base;
             while (l < r) {
-                int64_t m = (l + r) >> 1;
+                int64_t m = l + ((r - l) >> 1);
                 if (RIGHT ? (sp[m] <= v) : (sp[m] < v)) l = m + 1;
                 else r = m;
             }
@@ -438,13 +823,29 @@ __global__ void k_searchsorted_t(
             int64_t v = static_cast<const int64_t*>(values)[pos];
             const int64_t* sp = static_cast<const int64_t*>(sorted) + s_base;
             while (l < r) {
-                int64_t m = (l + r) >> 1;
+                int64_t m = l + ((r - l) >> 1);
                 if (RIGHT ? (sp[m] <= v) : (sp[m] < v)) l = m + 1;
                 else r = m;
             }
         }
         out[pos] = static_cast<OutT>(l);
     }
+}
+
+template <int DTYPE, typename OutT, int RIGHT>
+static void launch_searchsorted_typed(
+    const void* sorted, const void* values, OutT* io,
+    int64_t batches, int64_t sorted_len, int64_t vals_per_batch, int64_t batch_stride
+) {
+    int64_t total = batches * vals_per_batch;
+    int blocks = grid_blocks(total);
+    bool fast_u32 = (total <= 0x7fffffffLL && sorted_len >= 0 && sorted_len <= 0x7fffffffLL
+                     && (batch_stride == 0 || (vals_per_batch >= 1 && vals_per_batch <= 0x7fffffffLL)));
+    FastDivmod dm = (fast_u32 && batch_stride != 0)
+        ? make_fast_divmod(static_cast<uint32_t>(vals_per_batch))
+        : FastDivmod{1u, 0u, 0u};
+    k_searchsorted_t<DTYPE, OutT, RIGHT><<<blocks, 256, 0, fast_ops_stream()>>>(
+        sorted, values, io, total, sorted_len, vals_per_batch, batch_stride, dm, fast_u32 ? 1 : 0);
 }
 
 } // anonymous namespace
@@ -454,6 +855,8 @@ void cuda_fast_topk_select_lastdim(
     int64_t rows, int64_t width, int64_t k, int largest, int mode, int dtype_id
 ) {
     if (rows <= 0 || width <= 0 || width > 2048) return;
+    if (mode == 0 && (k <= 0 || k > width)) return;
+    if (mode == 1 && (k < 1 || k > width)) return;
     if (dtype_id == 0) dispatch_topk_select<0>(x, val_out, idx_out, rows, width, k, largest, mode);
     else if (dtype_id == 1) dispatch_topk_select<1>(x, val_out, idx_out, rows, width, k, largest, mode);
     else if (dtype_id == 2) dispatch_topk_select<2>(x, val_out, idx_out, rows, width, k, largest, mode);
@@ -545,50 +948,31 @@ void cuda_fast_searchsorted(
 ) {
     int64_t total = batches * vals_per_batch;
     if (total <= 0) return;
-    int blocks = grid_blocks(total);
-    if (out_i32) {
-        int32_t* io = static_cast<int32_t*>(out);
+    auto dispatch_out = [&](auto out_tag) {
+        using OutT = decltype(out_tag);
+        OutT* io = static_cast<OutT*>(out);
         if (right) {
             switch (dtype_id) {
-                case 0: k_searchsorted_t<0, int32_t, 1><<<blocks, 256, 0, fast_ops_stream()>>>(sorted, values, io, batches, sorted_len, vals_per_batch, batch_stride); break;
-                case 1: k_searchsorted_t<1, int32_t, 1><<<blocks, 256, 0, fast_ops_stream()>>>(sorted, values, io, batches, sorted_len, vals_per_batch, batch_stride); break;
-                case 2: k_searchsorted_t<2, int32_t, 1><<<blocks, 256, 0, fast_ops_stream()>>>(sorted, values, io, batches, sorted_len, vals_per_batch, batch_stride); break;
-                case 3: k_searchsorted_t<3, int32_t, 1><<<blocks, 256, 0, fast_ops_stream()>>>(sorted, values, io, batches, sorted_len, vals_per_batch, batch_stride); break;
-                case 4: k_searchsorted_t<4, int32_t, 1><<<blocks, 256, 0, fast_ops_stream()>>>(sorted, values, io, batches, sorted_len, vals_per_batch, batch_stride); break;
+                case 0: launch_searchsorted_typed<0, OutT, 1>(sorted, values, io, batches, sorted_len, vals_per_batch, batch_stride); break;
+                case 1: launch_searchsorted_typed<1, OutT, 1>(sorted, values, io, batches, sorted_len, vals_per_batch, batch_stride); break;
+                case 2: launch_searchsorted_typed<2, OutT, 1>(sorted, values, io, batches, sorted_len, vals_per_batch, batch_stride); break;
+                case 3: launch_searchsorted_typed<3, OutT, 1>(sorted, values, io, batches, sorted_len, vals_per_batch, batch_stride); break;
+                case 4: launch_searchsorted_typed<4, OutT, 1>(sorted, values, io, batches, sorted_len, vals_per_batch, batch_stride); break;
                 default: break;
             }
         } else {
             switch (dtype_id) {
-                case 0: k_searchsorted_t<0, int32_t, 0><<<blocks, 256, 0, fast_ops_stream()>>>(sorted, values, io, batches, sorted_len, vals_per_batch, batch_stride); break;
-                case 1: k_searchsorted_t<1, int32_t, 0><<<blocks, 256, 0, fast_ops_stream()>>>(sorted, values, io, batches, sorted_len, vals_per_batch, batch_stride); break;
-                case 2: k_searchsorted_t<2, int32_t, 0><<<blocks, 256, 0, fast_ops_stream()>>>(sorted, values, io, batches, sorted_len, vals_per_batch, batch_stride); break;
-                case 3: k_searchsorted_t<3, int32_t, 0><<<blocks, 256, 0, fast_ops_stream()>>>(sorted, values, io, batches, sorted_len, vals_per_batch, batch_stride); break;
-                case 4: k_searchsorted_t<4, int32_t, 0><<<blocks, 256, 0, fast_ops_stream()>>>(sorted, values, io, batches, sorted_len, vals_per_batch, batch_stride); break;
+                case 0: launch_searchsorted_typed<0, OutT, 0>(sorted, values, io, batches, sorted_len, vals_per_batch, batch_stride); break;
+                case 1: launch_searchsorted_typed<1, OutT, 0>(sorted, values, io, batches, sorted_len, vals_per_batch, batch_stride); break;
+                case 2: launch_searchsorted_typed<2, OutT, 0>(sorted, values, io, batches, sorted_len, vals_per_batch, batch_stride); break;
+                case 3: launch_searchsorted_typed<3, OutT, 0>(sorted, values, io, batches, sorted_len, vals_per_batch, batch_stride); break;
+                case 4: launch_searchsorted_typed<4, OutT, 0>(sorted, values, io, batches, sorted_len, vals_per_batch, batch_stride); break;
                 default: break;
             }
         }
-    } else {
-        int64_t* io = static_cast<int64_t*>(out);
-        if (right) {
-            switch (dtype_id) {
-                case 0: k_searchsorted_t<0, int64_t, 1><<<blocks, 256, 0, fast_ops_stream()>>>(sorted, values, io, batches, sorted_len, vals_per_batch, batch_stride); break;
-                case 1: k_searchsorted_t<1, int64_t, 1><<<blocks, 256, 0, fast_ops_stream()>>>(sorted, values, io, batches, sorted_len, vals_per_batch, batch_stride); break;
-                case 2: k_searchsorted_t<2, int64_t, 1><<<blocks, 256, 0, fast_ops_stream()>>>(sorted, values, io, batches, sorted_len, vals_per_batch, batch_stride); break;
-                case 3: k_searchsorted_t<3, int64_t, 1><<<blocks, 256, 0, fast_ops_stream()>>>(sorted, values, io, batches, sorted_len, vals_per_batch, batch_stride); break;
-                case 4: k_searchsorted_t<4, int64_t, 1><<<blocks, 256, 0, fast_ops_stream()>>>(sorted, values, io, batches, sorted_len, vals_per_batch, batch_stride); break;
-                default: break;
-            }
-        } else {
-            switch (dtype_id) {
-                case 0: k_searchsorted_t<0, int64_t, 0><<<blocks, 256, 0, fast_ops_stream()>>>(sorted, values, io, batches, sorted_len, vals_per_batch, batch_stride); break;
-                case 1: k_searchsorted_t<1, int64_t, 0><<<blocks, 256, 0, fast_ops_stream()>>>(sorted, values, io, batches, sorted_len, vals_per_batch, batch_stride); break;
-                case 2: k_searchsorted_t<2, int64_t, 0><<<blocks, 256, 0, fast_ops_stream()>>>(sorted, values, io, batches, sorted_len, vals_per_batch, batch_stride); break;
-                case 3: k_searchsorted_t<3, int64_t, 0><<<blocks, 256, 0, fast_ops_stream()>>>(sorted, values, io, batches, sorted_len, vals_per_batch, batch_stride); break;
-                case 4: k_searchsorted_t<4, int64_t, 0><<<blocks, 256, 0, fast_ops_stream()>>>(sorted, values, io, batches, sorted_len, vals_per_batch, batch_stride); break;
-                default: break;
-            }
-        }
-    }
+    };
+    if (out_i32) dispatch_out(int32_t{});
+    else         dispatch_out(int64_t{});
     checkCudaErrors(cudaGetLastError());
 }
 
