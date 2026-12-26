@@ -346,7 +346,7 @@ def _invoke_factory(name, args, kwargs, *, context=None, full_dtype=None):
             with tensor_frontend(tensor_type, like=reference):
                 output = _native_creation.full(reference.shape,
                                                _CONSTANT_LIKE_VALUES[name], reference.dtype)
-                if not reference._storage_is_contiguous():
+                if not _has_canonical_contiguous_strides(reference):
                     output = _format_constant_like(output, reference, None).detach()
                 else:
                     output.stop_grad()
@@ -666,6 +666,8 @@ _CUDA_FAST_ZEROS = (None if jt.compiler.has_rocm else getattr(jt.core, "_cuda_fa
 _MAKE_FAST_EMPTY = getattr(jt.core, "_make_fast_empty", None)
 _MAKE_FAST_ZEROS = getattr(jt.core, "_make_fast_zeros", None)
 _EMPTY_FAST_KWARGS = frozenset(("dtype", "device", "requires_grad"))
+_EMPTY_LIKE_FAST_KWARGS = frozenset(("dtype", "device", "requires_grad", "pin_memory", "memory_format"))
+_NANO_STRING_TYPE = type(jt.core.NanoString("float32"))
 _DEFAULT_EMPTY_IMPL = None
 _EMPTY_FAST_TARGET = None
 _EMPTY_DTYPE_CACHE = {}
@@ -1041,6 +1043,7 @@ _PY_EMPTY = empty
 
 
 _LIKE_DELEGATE_CACHE = {}
+_NANO_STR_CACHE = {}
 
 
 def _cuda_like_delegate_matches(name, state):
@@ -1063,31 +1066,152 @@ def _cuda_like_delegate_matches(name, state):
     return ok
 
 
+def _canonical_contiguous_shape(x):
+    if not x._storage_is_contiguous():
+        return None
+    sh = tuple(x.shape)
+    nd = len(sh)
+    if nd == 0 or (1 not in sh and 0 not in sh):
+        return sh
+    st = x._storage_strides()
+    if len(st) != nd:
+        return None
+    exp = 1
+    for i in range(nd - 1, -1, -1):
+        if st[i] != exp:
+            return None
+        exp *= sh[i]
+    return sh
+
+
+def _has_canonical_contiguous_strides(x):
+    return _canonical_contiguous_shape(x) is not None
+
+
+def _resolve_fast_dtype_name(req_dtype):
+    t = type(req_dtype)
+    if t is str:
+        return req_dtype
+    if t is _NANO_STRING_TYPE:
+        e = _NANO_STR_CACHE.get(id(req_dtype))
+        if e is not None and e[0] is req_dtype:
+            return e[1]
+        dt_name = str(req_dtype)
+        if len(_NANO_STR_CACHE) < 128:
+            _NANO_STR_CACHE[id(req_dtype)] = (req_dtype, dt_name)
+        return dt_name
+    try:
+        dt_name = _EMPTY_DTYPE_CACHE.get(req_dtype)
+    except TypeError:
+        dt_name = None
+    if dt_name is None:
+        try:
+            dt_name = _dtype_to_str(req_dtype)
+        except (TypeError, ValueError, KeyError, AttributeError):
+            return None
+        if type(dt_name) is str and len(_EMPTY_DTYPE_CACHE) < 128:
+            _EMPTY_DTYPE_CACHE[req_dtype] = dt_name
+    return dt_name
+
+
+def _try_cuda_fast_like(name, fast_fn, x, kwargs):
+    target = _EMPTY_FAST_TARGET
+    if target is None:
+        return None
+    _, tensor_type, namespace, state = target
+    if type(x) is not tensor_type or namespace.__dict__.get("Var") is not tensor_type:
+        return None
+    if x._is_meta:
+        return None
+    xd = x.__dict__
+    if xd and ("_jittor_torch_meta" in xd or "_jittor_torch_meta_data" in xd):
+        if xd.get("_jittor_torch_meta") or xd.get("_jittor_torch_meta_data"):
+            return None
+    if not _cuda_like_delegate_matches(name, state):
+        return None
+    if not kwargs:
+        pb = x.placement_backend
+        if pb != 1 and (pb != -1 or not jt.flags.use_cuda):
+            return None
+        sh = _canonical_contiguous_shape(x)
+        if sh is None:
+            return None
+        dt_name = _resolve_fast_dtype_name(x.dtype)
+        return fast_fn(sh, dt_name, tensor_type, x.device_id) if type(dt_name) is str else None
+    if len(kwargs) == 1 and "dtype" in kwargs:
+        pb = x.placement_backend
+        if pb != 1 and (pb != -1 or not jt.flags.use_cuda):
+            return None
+        sh = _canonical_contiguous_shape(x)
+        if sh is None:
+            return None
+        req_dtype = kwargs["dtype"]
+        dt_name = _resolve_fast_dtype_name(x.dtype if req_dtype is None else req_dtype)
+        return fast_fn(sh, dt_name, tensor_type, x.device_id) if type(dt_name) is str else None
+    if (not (kwargs.keys() <= _EMPTY_LIKE_FAST_KWARGS)
+            or kwargs.get("requires_grad", False) is not False
+            or kwargs.get("pin_memory", False) is not False):
+        return None
+    mf = kwargs.get("memory_format")
+    if mf is None or mf == "preserve_format":
+        sh = _canonical_contiguous_shape(x)
+        if sh is None:
+            return None
+    elif mf == "contiguous_format":
+        sh = tuple(x.shape)
+    else:
+        return None
+    dev = kwargs.get("device")
+    if dev is None:
+        pb = x.placement_backend
+        if pb != 1 and (pb != -1 or not jt.flags.use_cuda):
+            return None
+        dev_id = x.device_id
+    else:
+        dev_id = -1 if (type(dev) is str and dev == "cuda") else _parse_cuda_device_id(dev)
+        if dev_id < -1:
+            return None
+    req_dtype = kwargs.get("dtype")
+    dt_name = _resolve_fast_dtype_name(x.dtype if req_dtype is None else req_dtype)
+    if type(dt_name) is str:
+        return fast_fn(sh, dt_name, tensor_type, dev_id)
+    return None
+
+
 def empty_like(*args, **kwargs):
-    if _ROCM_FACTORY is not None and not kwargs and len(args) == 1:
-        result = _fast_rocm_like("empty_like", args[0], -1)
-        if result is not None:
-            return result
-    if (not kwargs and len(args) == 1 and _CUDA_FAST_EMPTY is not None
-            and _EMPTY_FAST_TARGET is not None):
-        x = args[0]
-        _, tensor_type, namespace, state = _EMPTY_FAST_TARGET
-        if (type(x) is tensor_type
-                and getattr(namespace, "Var", None) is tensor_type
-                and (not x.__dict__ or (
-                    not getattr(x, "_is_meta", False)
-                    and not getattr(x, "_jittor_torch_meta", False)
-                    and not getattr(x, "_jittor_torch_meta_data", False)))
-                and int(x.placement_backend) in (1, 2) and x._storage_is_contiguous()
-                and _cuda_like_delegate_matches("empty_like", state)):
-            dt_name = _EMPTY_DTYPE_CACHE.get(x.dtype)
-            if dt_name is None:
-                dt_name = _dtype_to_str(x.dtype)
-                _EMPTY_DTYPE_CACHE[x.dtype] = dt_name
-            if dt_name is not None:
-                res = _CUDA_FAST_EMPTY(tuple(x.shape), dt_name, tensor_type, int(x.device_id))
-                if res is not None:
-                    return res
+    if len(args) == 1:
+        if not kwargs:
+            if _ROCM_FACTORY is not None:
+                result = _fast_rocm_like("empty_like", args[0], -1)
+                if result is not None:
+                    return result
+            if _CUDA_FAST_EMPTY is not None:
+                target = _EMPTY_FAST_TARGET
+                if target is not None:
+                    x = args[0]
+                    _, tensor_type, namespace, state = target
+                    if (type(x) is tensor_type
+                            and namespace.__dict__.get("Var") is tensor_type
+                            and not x._is_meta
+                            and _fresh_cuda_empty is _ORIG_FRESH_CUDA_EMPTY
+                            and state.get("factory_implementations", {}).get("empty_like") is _empty_like_implementation):
+                        xd = x.__dict__
+                        if not (xd and (xd.get("_jittor_torch_meta") or xd.get("_jittor_torch_meta_data"))):
+                            pb = x.placement_backend
+                            if pb == 1 or (pb == -1 and jt.flags.use_cuda):
+                                sh = _canonical_contiguous_shape(x)
+                                if sh is not None:
+                                    dt = x.dtype
+                                    e = _NANO_STR_CACHE.get(id(dt))
+                                    dt_name = e[1] if (e is not None and e[0] is dt) else _resolve_fast_dtype_name(dt)
+                                    if type(dt_name) is str:
+                                        res = _CUDA_FAST_EMPTY(sh, dt_name, tensor_type, x.device_id)
+                                        if res is not None:
+                                            return res
+        elif _CUDA_FAST_EMPTY is not None:
+            res = _try_cuda_fast_like("empty_like", _CUDA_FAST_EMPTY, args[0], kwargs)
+            if res is not None:
+                return res
     return _invoke_factory("empty_like", args, kwargs)
 
 
@@ -1478,26 +1602,10 @@ def zeros_like(*args, **kwargs):
         result = _fast_rocm_like("zeros_like", args[0], 0)
         if result is not None:
             return result
-    if (not kwargs and len(args) == 1 and _CUDA_FAST_ZEROS is not None
-            and _EMPTY_FAST_TARGET is not None):
-        x = args[0]
-        _, tensor_type, namespace, state = _EMPTY_FAST_TARGET
-        if (type(x) is tensor_type
-                and getattr(namespace, "Var", None) is tensor_type
-                and (not x.__dict__ or (
-                    not getattr(x, "_is_meta", False)
-                    and not getattr(x, "_jittor_torch_meta", False)
-                    and not getattr(x, "_jittor_torch_meta_data", False)))
-                and int(x.placement_backend) in (1, 2) and x._storage_is_contiguous()
-                and _cuda_like_delegate_matches("zeros_like", state)):
-            dt_name = _EMPTY_DTYPE_CACHE.get(x.dtype)
-            if dt_name is None:
-                dt_name = _dtype_to_str(x.dtype)
-                _EMPTY_DTYPE_CACHE[x.dtype] = dt_name
-            if dt_name is not None:
-                res = _CUDA_FAST_ZEROS(tuple(x.shape), dt_name, tensor_type, int(x.device_id))
-                if res is not None:
-                    return res
+    if len(args) == 1 and _CUDA_FAST_ZEROS is not None:
+        res = _try_cuda_fast_like("zeros_like", _CUDA_FAST_ZEROS, args[0], kwargs)
+        if res is not None:
+            return res
     return _invoke_factory("zeros_like", args, kwargs)
 
 
@@ -1590,8 +1698,39 @@ def _factory_implementation(value):
     return value
 
 
+def _is_non_overlapping_and_dense(shape, strides):
+    if 0 in shape:
+        return False
+    pairs = sorted((strides[i], shape[i]) for i in range(len(shape)) if shape[i] > 1)
+    expected = 1
+    for st, sz in pairs:
+        if st != expected:
+            return False
+        expected *= sz
+    return True
+
+
+def _apply_singleton_strides(output, shape, ref_strides):
+    if (len(shape) == 0 or len(ref_strides) != len(shape) or output.numel() == 0
+            or not _is_non_overlapping_and_dense(shape, ref_strides)):
+        return output
+    cur = output._storage_strides()
+    if len(cur) != len(shape):
+        return output
+    target = None
+    for i, (sz, rst, cst) in enumerate(zip(shape, ref_strides, cur)):
+        if sz == 1 and rst >= 0 and rst != cst:
+            if target is None:
+                target = list(cur)
+            target[i] = rst
+    if target is not None and hasattr(output, "as_strided"):
+        return output.as_strided(shape, tuple(target))
+    return output
+
+
 def _format_constant_like(output, reference, memory_format):
     """Give a freshly filled tensor the requested dense physical order."""
+    strides = None
     if memory_format in ("channels_last", CHANNELS_LAST_3D):
         shape = tuple(output.shape)
         rank = len(shape)
@@ -1599,7 +1738,7 @@ def _format_constant_like(output, reference, memory_format):
         if rank != required_rank:
             raise RuntimeError(f"required rank {required_rank} tensor to use {memory_format} format")
         order = [0, *range(2, rank), 1]
-    elif memory_format in (None, "preserve_format") and not reference._storage_is_contiguous():
+    elif memory_format in (None, "preserve_format") and not _has_canonical_contiguous_strides(reference):
         shape = tuple(output.shape)
         rank = len(shape)
         strides = reference._storage_strides()
@@ -1610,13 +1749,15 @@ def _format_constant_like(output, reference, memory_format):
         order = sorted(range(rank), key=lambda axis: (strides[axis], shape[axis]), reverse=True)
     else:
         return output
-    if order == list(range(rank)):
-        return output
-    inverse = [0] * rank
-    for position, axis in enumerate(order):
-        inverse[axis] = position
-    physical = output.reshape(tuple(shape[axis] for axis in order))
-    return physical._storage_permute(jt.NanoVector(inverse))
+    if order != list(range(rank)):
+        inverse = [0] * rank
+        for position, axis in enumerate(order):
+            inverse[axis] = position
+        physical = output.reshape(tuple(shape[axis] for axis in order))
+        output = physical._storage_permute(jt.NanoVector(inverse))
+    if strides is not None:
+        output = _apply_singleton_strides(output, shape, strides)
+    return output
 
 
 def _allocate_empty_like(input, dtype=None, memory_format=None):
@@ -1624,7 +1765,7 @@ def _allocate_empty_like(input, dtype=None, memory_format=None):
     dtype = input.dtype if dtype is None else dtype
     if memory_format == CHANNELS_LAST_3D:
         return empty_channels_last_3d(shape, dtype=dtype)
-    if memory_format in (None, "preserve_format") and not input._storage_is_contiguous():
+    if memory_format in (None, "preserve_format") and not _has_canonical_contiguous_strides(input):
         strides = input._storage_strides()
         # Torch densifies a strided slice in its physical axis order. The
         # dimension order matters even when the source has gaps between rows.
@@ -1636,7 +1777,10 @@ def _allocate_empty_like(input, dtype=None, memory_format=None):
                 for position, axis in enumerate(order):
                     inverse[axis] = position
                 storage = jt.empty([shape[axis] for axis in order], dtype=dtype)
-                return storage._storage_permute(jt.NanoVector(inverse))
+                out = storage._storage_permute(jt.NanoVector(inverse))
+            else:
+                out = jt.empty(shape, dtype=dtype)
+            return _apply_singleton_strides(out, shape, strides)
     return jt.empty(shape, dtype=dtype)
 
 
@@ -1645,7 +1789,7 @@ def _fresh_cuda_empty(namespace, name, implementation, args, kwargs, device, lik
     # stopped leaf instead of an additional detached storage alias.
     rocm_like = (name == "empty_like" and jt.compiler.has_rocm and jt.flags.no_grad
                  and type(like) is namespace.Var and like.placement_backend == 3
-                 and like._storage_is_contiguous())
+                 and _has_canonical_contiguous_strides(like))
     if (not args or kwargs.keys() - {"dtype", "device", "requires_grad"}
             or kwargs.get("requires_grad", False) is not False
             or (device is None and (not isinstance(like, jt.Var)
@@ -1661,7 +1805,7 @@ def _fresh_cuda_empty(namespace, name, implementation, args, kwargs, device, lik
     elif (implementation is not _empty_like_implementation or len(args) != 1
           or not isinstance(like, jt.Var) or getattr(like, "_is_meta", False)):
         return None
-    elif not jt.flags.no_grad and not like._storage_is_contiguous():
+    elif not jt.flags.no_grad and not _has_canonical_contiguous_strides(like):
         # Densifying in physical axis order may return a view. In grad mode
         # let the existing constructor apply the frontend's leaf policy.
         return None
@@ -1686,10 +1830,12 @@ def _fresh_cuda_empty(namespace, name, implementation, args, kwargs, device, lik
             fast = _CUDA_FAST_EMPTY(shape_arg, dtype, tensor_type, placement[1])
             if fast is not None:
                 return fast
-        elif like._storage_is_contiguous():
-            fast = _CUDA_FAST_EMPTY(tuple(like.shape), dtype, tensor_type, placement[1])
-            if fast is not None:
-                return fast
+        else:
+            shape_arg = _canonical_contiguous_shape(like)
+            if shape_arg is not None:
+                fast = _CUDA_FAST_EMPTY(shape_arg, dtype, tensor_type, placement[1])
+                if fast is not None:
+                    return fast
 
     # These built-ins only allocate a fresh leaf. The native constructors
     # still read the frontend and placement, and the leaf is explicitly stopped.
@@ -1854,7 +2000,7 @@ def _constructor_adapter(name, orig, _accepts_dtype, *args, **kwargs):
         # Stop the fresh result's internal constant/broadcast history without
         # creating a second holder through detach or changing the input leaf.
         out = orig(*args)
-        if name in _CONSTANT_LIKE_VALUES and not args[0]._storage_is_contiguous():
+        if name in _FRESH_CONSTANT_LIKE and not _has_canonical_contiguous_strides(args[0]):
             out = _format_constant_like(out, args[0], None).detach()
         else:
             out.stop_grad()
@@ -2036,7 +2182,7 @@ def _constructor_adapter(name, orig, _accepts_dtype, *args, **kwargs):
     if (_cast_to is not None and
             _jittor_dtype_name(out.dtype) != _jittor_dtype_name(_cast_to)):
         out = out.cast(_cast_to)
-    if name in _CONSTANT_LIKE_VALUES and orig is _FRESH_CONSTANT_LIKE[name] and args:
+    if name in _FRESH_CONSTANT_LIKE and orig is _FRESH_CONSTANT_LIKE[name] and args:
         out = _format_constant_like(out, args[0], memory_format)
     if fresh_leaf or not (_requires_grad or input_requires_grad):
         # Internal allocation/cast nodes do not create public history for a

@@ -20,9 +20,11 @@
 #include "runtime/device.h"
 #include "runtime/submission_pipeline.h"
 #include <atomic>
+#include <mutex>
 #include <cstring>
 #include <limits>
 #include <algorithm>
+#include <unordered_map>
 
 namespace jittor {
 
@@ -725,6 +727,9 @@ vector<VarPtr> grad(
     // Hand off the unflushed forward tail on non-fusing backends (e.g. ACL)
     // to the async worker so forward launches overlap with backward building.
     runtime_executor().flush_before_grad(loss);
+    const int64 before_backward = total_node.load(std::memory_order_relaxed);
+    vector<VarPtr> results(targets.size());
+    {
     // No auto-flush while the backward graph is half built; see
     // `SubmissionPipeline::grad_construction_depth`.
     GradConstructionScope construction(runtime_submission_pipeline());
@@ -1019,7 +1024,6 @@ vector<VarPtr> grad(
             }
         }
     } grads_batch_release(grads);
-    vector<VarPtr> results(targets.size());
     auto& target_id = scratch.target_id;
     target_id.resize(targets.size());
     auto& is_target = scratch.is_target;
@@ -1755,6 +1759,8 @@ vector<VarPtr> grad(
     }
     for (auto& probe : step_backward_probes)
         probe.variables.insert(completed_backward_vars.begin(), completed_backward_vars.end());
+    } // Unwind construction, scratch, grads_batch_release, and observed_target_grads before isolating.
+    isolate_shared_leaf_gradients(results, before_backward);
     return results;
 }
 
@@ -1762,6 +1768,128 @@ vector<VarPtr> grad(
 // and out-of-tree users. The optional binding calls the four-argument overload.
 vector<VarPtr> grad(Var* loss, vector<Var*> targets, bool retain_graph) {
     return grad(loss, move(targets), retain_graph, true);
+}
+
+// Caller holds `share_ring_mutex()` so `share_src`, `share_prev`, `share_next`,
+// `storage`, `mem_ptr`, and `allocator` are observed atomically against async
+// worker allocation/unlinking without blocking graph construction outside.
+static bool has_exclusive_leaf_storage_locked(
+    Var* v,
+    int64 before_backward,
+    const std::unordered_map<Var*, int>& root_counts
+) {
+    if (!v || v->is_meta || v->num == 0) return true;
+    Var* const v_share_src = atomic_load_acquire_ptr(&v->share_src);
+    Var* const v_share_next = atomic_load_acquire_ptr(&v->share_next);
+    VarStorage* const v_storage = atomic_load_acquire_ptr(&v->storage);
+    if (v->is_finished()) {
+        // An already-finished eager CUDA/Triton backward output created during
+        // this backward pass has exclusive leaf storage when owned solely by
+        // its single grads[i] slot with no aliases, external storage pins, or
+        // shared autograd alias state.
+        const bool private_alias = !v->autograd_alias
+            || (v->autograd_alias.use_count() == 1
+                && (!v->autograd_alias->version
+                    || v->autograd_alias->version.use_count() == 1));
+        if (v->id <= before_backward
+                || !v->allocator
+                || v->holder != nullptr
+                || v_share_src != nullptr
+                || v->share_prev != nullptr
+                || v_share_next != nullptr
+                || (v_storage && v_storage->ref_count() != 1)
+                || !private_alias
+                || v->borrowed_storage
+                || v->capture_owners != 0
+                || v->flag(VarFlags::_kept)
+                || v->flag(VarFlags::_execution_failed)
+                || v->has_dynamic_shape()
+                || v->has_unresolved_storage_layout()
+                || v->liveness.forward.count() != 1
+                || v->liveness.backward.count() != 1
+                || !v->_outputs.empty())
+            return false;
+        auto it = root_counts.find(v);
+        return it != root_counts.end() && it->second == 1;
+    }
+    Var* root = v;
+    int depth = 0;
+    while (root) {
+        if (++depth > 64) return false;
+        Var* const r_share_next = atomic_load_acquire_ptr(&root->share_next);
+        VarStorage* const r_storage = atomic_load_acquire_ptr(&root->storage);
+        if (root->is_finished() || root->id <= before_backward
+                || root->holder != nullptr
+                || root->share_prev != nullptr
+                || r_share_next != nullptr
+                || r_storage != nullptr
+                || root->borrowed_storage || root->capture_owners != 0
+                || root->has_dynamic_shape() || root->has_unresolved_storage_layout()
+                || root->liveness.backward.count() != 1)
+            return false;
+        if (root == v) {
+            if (!root->_outputs.empty()) return false;
+        } else {
+            if (root->_outputs.size() != 1) return false;
+        }
+        Var* const next_src = atomic_load_acquire_ptr(&root->share_src);
+        if (!next_src) break;
+        root = next_src;
+    }
+    auto it = root_counts.find(root);
+    return it != root_counts.end() && it->second == 1;
+}
+
+void isolate_shared_leaf_gradients(
+    vector<VarPtr>& grads,
+    int64 before_backward
+) {
+    static auto make_copy = op_constructor<VarPtr, Var*>("copy");
+    static auto make_copy_preserve = op_constructor<VarPtr, Var*, bool>("copy");
+    if (grads.empty()) return;
+    std::vector<uint8_t> needs_copy(grads.size(), 0);
+    bool any_copy = false;
+    {
+        // Snapshot alias/storage ownership under `share_ring_mutex()` and emit
+        // copy ops strictly outside the lock to obey the share-ring lock order.
+        std::lock_guard<std::mutex> ring_guard(share_ring_mutex());
+        std::unordered_map<Var*, int> root_counts;
+        root_counts.reserve(grads.size());
+        for (auto& value : grads) {
+            if (!value || value->is_meta || value->num == 0) continue;
+            Var* root = value.ptr;
+            int depth = 0;
+            while (depth < 64) {
+                Var* const next_src = atomic_load_acquire_ptr(&root->share_src);
+                if (!next_src) break;
+                root = next_src;
+                ++depth;
+            }
+            root_counts[root]++;
+        }
+        for (size_t i = 0; i < grads.size(); ++i) {
+            auto& value = grads[i];
+            if (!value || value->is_meta || value->num == 0) continue;
+            if (!has_exclusive_leaf_storage_locked(value.ptr, before_backward, root_counts)) {
+                needs_copy[i] = 1;
+                any_copy = true;
+            }
+        }
+    }
+    if (!any_copy) return;
+    for (size_t i = 0; i < grads.size(); ++i) {
+        if (!needs_copy[i]) continue;
+        auto& value = grads[i];
+        auto placement = value->placement;
+        TensorPlacementScope scope(placement.explicit_backend
+            ? placement : current_tensor_placement());
+        if (!value->has_dynamic_shape() && !value->has_unresolved_storage_layout()
+                && !value->is_contiguous()) {
+            value = make_copy_preserve(value.ptr, true);
+        } else {
+            value = make_copy(value.ptr);
+        }
+    }
 }
 
 } // jittor

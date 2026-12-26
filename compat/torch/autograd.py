@@ -4,7 +4,6 @@ Installation publishes these objects. Native delegates belong to InstallContext;
 Function input/output bookkeeping belongs to each native one-shot call context.
 """
 import contextlib
-from contextvars import ContextVar
 from typing import Callable, Deque, Optional
 import threading
 from collections import deque
@@ -17,9 +16,8 @@ from . import profiler as _profiler
 from ..diagnostics import EXPECTED, swallowed
 
 
-# Keep the Torch create_graph mode visible to custom Function backward calls.
-# Native jt.grad behavior remains unchanged outside a Torch autograd call.
-_backward_create_graph: ContextVar[Optional[bool]] = ContextVar("torch_backward_create_graph", default=None)
+from jittor._core.hooks import _backward_grad_mode as _backward_create_graph
+from jittor._runtime import step_capture as _step_capture
 
 
 @contextlib.contextmanager
@@ -46,14 +44,20 @@ def snapshot_saved_storage_version(tensor):
 
 
 def save_for_backward(self, *tensors):
-    # Forward receives native input tapes. Saving a direct input must retain
-    # the caller's gradient edge so a differentiable backward can reach it.
-    origins = getattr(self, "_torch_saved_input_origins", {})
-    self._saved_tensors = tuple(origins.get(id(t), t) for t in tensors)
-    # Keep the existing holder-rebinding guard on the tensors actually saved.
-    # Forward intermediates retain their own identity and history.
-    self._saved_versions = tuple(
-        snapshot_saved_storage_version(t) for t in self._saved_tensors)
+    _Var, origins = jt.Var, self.__dict__.get("_torch_saved_input_origins")
+    if origins:
+        saved = tuple(origins.get(id(t), t) if t is not None else None for t in tensors)
+        self._saved_tensors_rebound = True
+    else:
+        saved = tensors
+    self._saved_tensors = saved
+    vers = []
+    for t in saved:
+        if t is None or (type(t) is not _Var and not isinstance(t, _Var)): vers.append(None)
+        else:
+            if not t.is_finished: t._resolve_dynamic_layout_if_needed()
+            vers.append(t._saved_storage_version())
+    self._saved_versions = tuple(vers)
 
 
 def save_for_forward(self, *tensors):
@@ -68,16 +72,14 @@ def mark_non_differentiable(self, *args):
 
 
 def _saved_tensors(self):
-    saved = getattr(self, "_saved_tensors", ())
-    versions = getattr(self, "_saved_versions", None)
+    saved, versions = getattr(self, "_saved_tensors", ()), getattr(self, "_saved_versions", None)
     if versions:
+        _Var = jt.Var
         for tensor, version in zip(saved, versions):
-            if isinstance(tensor, jt.Var) and version is not None \
-                    and tuple(tensor._saved_storage_version()) != version:
-                raise RuntimeError(
-                    "one of the variables needed for gradient "
-                    "computation has been modified by an inplace "
-                    "operation")
+            if version is not None and isinstance(tensor, _Var):
+                cur = tensor._saved_storage_version()
+                if (tuple(cur) if type(version) is tuple else cur) != version:
+                    raise RuntimeError("one of the variables needed for gradient computation has been modified by an inplace operation")
     return saved
 
 
@@ -88,8 +90,6 @@ def _sum_grad_to(grad, shape, *, requires_grad=True, fn_name=None, input_index=N
     tshape = tuple(int(s) for s in shape)
     if gshape == tshape:
         return grad
-
-    # The input must expand to the returned gradient, including its rank.
     extra = len(gshape) - len(tshape)
     if extra < 0 or any(t != g and t != 1 for t, g in zip(tshape, gshape[extra:])):
         if requires_grad:
@@ -98,141 +98,114 @@ def _sum_grad_to(grad, shape, *, requires_grad=True, fn_name=None, input_index=N
             raise RuntimeError(
                 f"{name} returned an invalid gradient{index} - got {list(gshape)} "
                 f"but expected shape compatible with {list(tshape)}")
-        # Torch silently ignores gradients for frozen placeholders (e.g. 3DGS).
-        # Keep the slot shape-correct until the native Function filters it out.
         from jittor._core.var import device_scope_like
         with device_scope_like(grad, prefer_reference=True):
             return jt.zeros(tshape, dtype=grad.dtype).stop_grad()
-
-    # Reduce all leading and broadcast-singleton dimensions in one pass so
-    # intermediate sums do not overflow narrow dtypes (e.g. float16).
     reduce_dims = tuple(range(extra)) + tuple(
         extra + i for i, (t, g) in enumerate(zip(tshape, gshape[extra:]))
         if t == 1 and g != 1)
     if extra and len(reduce_dims) > extra:
-        grad = grad.sum(dims=reduce_dims, keepdims=True)
-        grad = grad.reshape(tshape)
-    else:
-        grad = grad.sum(dims=reduce_dims, keepdims=(extra == 0))
-    return grad
+        return grad.sum(dims=reduce_dims, keepdims=True).reshape(tshape)
+    return grad.sum(dims=reduce_dims, keepdims=(extra == 0))
 
+
+_DIFF_DTYPE_CACHE = {}
+
+def _is_diff_dtype(dt):
+    e = _DIFF_DTYPE_CACHE.get(id(dt))
+    if e is not None and e[0] is dt: return e[1]
+    res = _jittor_dtype_name(dt).startswith(("float", "bfloat", "complex"))
+    if len(_DIFF_DTYPE_CACHE) < 128: _DIFF_DTYPE_CACHE[id(dt)] = (dt, res)
+    return res
 
 def _ensure_diff_function_outputs(ctx, result):
-    non_diff_slots = ctx.__dict__.get("_non_differentiable_slots")
-    if isinstance(result, jt.Var):
-        if ((not non_diff_slots or 0 not in non_diff_slots)
-                and _jittor_dtype_name(result.dtype).startswith(("float", "bfloat", "complex"))):
-            result.start_grad()
-        return
-    if isinstance(result, (tuple, list)):
-        for i, value in enumerate(result):
-            if (isinstance(value, jt.Var)
-                    and (not non_diff_slots or i not in non_diff_slots)
-                    and _jittor_dtype_name(value.dtype).startswith(("float", "bfloat", "complex"))):
-                value.start_grad()
+    _Var, nd = jt.Var, ctx.__dict__.get("_non_differentiable_slots")
+    if type(result) is _Var or isinstance(result, _Var):
+        if (not nd or 0 not in nd) and _is_diff_dtype(result.dtype): result.start_grad()
+    elif type(result) is tuple or type(result) is list or isinstance(result, (tuple, list)):
+        for i, v in enumerate(result):
+            if (type(v) is _Var or isinstance(v, _Var)) and (not nd or i not in nd) and _is_diff_dtype(v.dtype):
+                v.start_grad()
 
 
-def _call_record_inputs(self, *args, **kw):
-    # Native Jittor Functions provide grad() directly and do not need any
-    # torch ctx bookkeeping. ACL uses many such Functions in model hot
-    # paths, so avoid recording shapes and requires-grad state for them.
-    if getattr(type(self), "backward", None) is None:
-        return _state()["native_function_call"](self, *args, **kw)
-    # Everything below is recorded on the CALL CONTEXT, never on the
-    # Function instance. jittor's Function runs each call against a
-    # one-shot context (a shallow copy of the instance), which is the
-    # object handed to forward() and to backward() as torch's `ctx`.
-    # Recording on `self` used to look like it worked because the context
-    # is copied from the instance at the start of the call -- but only for
-    # the values written BEFORE the call. `_fwd_outputs`, written after it,
-    # never reached the backward at all, so materialize_grads silently did
-    # nothing and a Function with an unused output got None where torch
-    # gives zeros. Building the context here and running the call against
-    # it puts all three on the object that backward() actually reads.
-    ctx = self._new_call_context()
-    # torch.autograd.Function.apply() rejects keyword arguments outright.
-    if kw:
-        raise TypeError("apply() takes no keyword arguments")
-    # Single pass capturing forward input shapes and needs_input_grad.
-    shapes = []
-    needs = []
-    any_grad = False
+_GRAPH_CAP_ACTIVE = getattr(jt.core, "graph_capture_active", None)
+_STATE_CAP_ACTIVE = getattr(jt.core, "_state_capture_active", None)
+_GRAD_OPTIONAL_PREPARE = getattr(jt.core, "_grad_optional_prepare", None)
+_IS_COMPLEX_DTYPE_CACHE = {}
+_NANO_STRING_TYPE = type(jt.core.NanoString("float32"))
+
+
+def _detach_stopped(out, slots=None, alias_ids=None):
+    _Var = jt.Var
+    if isinstance(out, _Var):
+        if ((slots is None and (out.requires_grad or (alias_ids and id(out) in alias_ids)))
+                or (slots is not None and 0 in slots)):
+            v = out.detach(); v.stop_grad(); return v
+        return out
+    if isinstance(out, (tuple, list)):
+        fixed = None
+        for i in (range(len(out)) if slots is None else slots):
+            if i < len(out) and isinstance(out[i], _Var) and (
+                slots is not None or out[i].requires_grad or (alias_ids and id(out[i]) in alias_ids)
+            ):
+                if fixed is None: fixed = list(out)
+                dv = out[i].detach(); dv.stop_grad(); fixed[i] = dv
+        if fixed is not None:
+            return tuple(fixed) if isinstance(out, tuple) else list(fixed)
+        return tuple(out) if (isinstance(out, tuple) and type(out) is not tuple) else out
+    return out
+
+
+def _call_record_inputs_ctx(ctx, cls, args, kw):
+    if getattr(cls, "backward", None) is None: return _state()["native_function_call"](ctx, *args, **kw)
+    if kw: raise TypeError("apply() takes no keyword arguments")
+    _Var, no_grad_now, any_grad = jt.Var, bool(jt.flags.no_grad), False
     try:
+        needs_l, shapes_l = [], (None if no_grad_now else [])
         for v in args:
-            if isinstance(v, jt.Var):
-                shapes.append(tuple(v.shape))
-                rg = bool(v.requires_grad)
-                needs.append(rg)
-                if rg:
-                    any_grad = True
+            if type(v) is _Var or isinstance(v, _Var):
+                rg = bool(v.requires_grad); needs_l.append(rg)
+                if rg: any_grad = True
+                if shapes_l is not None: shapes_l.append(tuple(v.shape))
             else:
-                shapes.append(None)
-                needs.append(False)
-        ctx._fwd_input_shapes = shapes
-        ctx.needs_input_grad = tuple(needs)
+                needs_l.append(False)
+                if shapes_l is not None: shapes_l.append(None)
+        ctx.needs_input_grad, ctx._fwd_input_shapes = tuple(needs_l), (shapes_l if any_grad else None)
     except EXPECTED as exc:
         swallowed("torch/installers/autograd.py _call_record_inputs: input metadata", exc)
-        try:
-            ctx._fwd_input_shapes = [
-                (tuple(v.shape) if isinstance(v, jt.Var) else None) for v in args]
-        except EXPECTED as exc2:
-            swallowed("torch/installers/autograd.py _call_record_inputs: ctx._fwd_input_shapes = [", exc2)
-            ctx._fwd_input_shapes = None
-        try:
-            ctx.needs_input_grad = tuple(
-                bool(isinstance(v, jt.Var) and v.requires_grad) for v in args)
+        ctx._fwd_input_shapes = None
+        try: ctx.needs_input_grad = tuple(bool(isinstance(v, _Var) and v.requires_grad) for v in args)
         except EXPECTED as exc3:
             swallowed("torch/installers/autograd.py _call_record_inputs: ctx.needs_input_grad = tuple(", exc3)
-            ctx.needs_input_grad = tuple(isinstance(v, jt.Var) for v in args)
+            ctx.needs_input_grad = tuple(isinstance(v, _Var) for v in args)
         any_grad = any(ctx.needs_input_grad)
-    # Torch custom Functions own their backward edge even when forward()
-    # returns input.detach(). Clear the stop-grad bit before Jittor tapes the
-    # output, using a module-level hook instead of allocating a per-call closure.
-    post_exec = _ensure_diff_function_outputs if (any_grad and not jt.flags.no_grad) else None
+    if no_grad_now or not any_grad:
+        out = ctx.execute(*args)
+        alias_ids = {id(v) for v in args if type(v) is _Var or isinstance(v, _Var)}
+        return _detach_stopped(out, None, alias_ids)
     ctx._torch_caller_inputs = args
-    try:
-        out = ctx._run_call_impl(args, kw, post_exec)
-    finally:
-        ctx.__dict__.pop("_torch_caller_inputs", None)
-    # jittor's Function swaps the saved taped inputs onto the caller's Vars
-    # after forward (so backward stays differentiable, see
-    # `Function._rebind_saved_inputs`); that is not an in-place edit.
-    ctx_dict = ctx.__dict__
-    rebinds = ctx_dict.get("_taped_input_rebinds")
+    try: out = ctx._run_call_impl(args, kw, _ensure_diff_function_outputs)
+    finally: ctx.__dict__.pop("_torch_caller_inputs", None)
+    d = ctx.__dict__
+    rebinds = d.get("_taped_input_rebinds")
     if rebinds:
-        versions = ctx_dict.get("_saved_versions")
+        versions = d.get("_saved_versions")
         if versions:
-            ctx._saved_versions = tuple(
-                (rebinds.get(v[0], v[0]), *v[1:]) if v is not None else None
-                for v in versions)
-    non_diff_slots = ctx_dict.get("_non_differentiable_slots")
-    if non_diff_slots:
-        if isinstance(out, (tuple, list)):
-            out_list = list(out)
-            for i in non_diff_slots:
-                if i < len(out_list) and isinstance(out_list[i], jt.Var):
-                    v = out_list[i].detach()
-                    v.stop_grad()
-                    out_list[i] = v
-            out = type(out)(out_list)
-        elif 0 in non_diff_slots and isinstance(out, jt.Var):
-            out = out.detach()
-            out.stop_grad()
+            ctx._saved_versions = tuple(([rebinds.get(v[0], v[0]), v[1], v[2]] if type(v) is list else (rebinds.get(v[0], v[0]), *v[1:])) if v is not None else None for v in versions)
+    nd = d.get("_non_differentiable_slots")
+    if nd: out = _detach_stopped(out, nd)
     try:
-        if isinstance(out, jt.Var):
-            ctx._fwd_outputs = [
-                (tuple(out.shape), _jittor_dtype_name(out.dtype), getattr(out, "device", None), type(out))
-            ]
-        else:
-            outs = out if isinstance(out, (tuple, list)) else (out,)
-            ctx._fwd_outputs = [
-                (tuple(o.shape), _jittor_dtype_name(o.dtype), getattr(o, "device", None), type(o))
-                if isinstance(o, jt.Var) else None
-                for o in outs]
+        outs = (out,) if (type(out) is _Var or isinstance(out, _Var)) else (out if isinstance(out, (tuple, list)) else (out,))
+        ctx._fwd_outputs = [(tuple(o.shape), o.dtype, (-2 if (getattr(o, "_is_meta", False) or getattr(o, "_jittor_torch_meta", False)) else o.placement_backend), o.device_id, type(o)) if (type(o) is _Var or isinstance(o, _Var)) else None for o in outs]
     except EXPECTED as exc:
         swallowed("torch/installers/autograd.py _call_record_inputs: outs = out if isinstance(out, (tuple, list)) else (out,)", exc)
         ctx._fwd_outputs = None
     return out
+
+def _call_record_inputs(self, *args, **kw):
+    cls = type(self)
+    if getattr(cls, "backward", None) is None: return _state()["native_function_call"](self, *args, **kw)
+    return _call_record_inputs_ctx(self._new_call_context(), cls, args, kw)
 
 
 def set_materialize_grads(self, value):
@@ -256,12 +229,15 @@ def function_grad(self, *grad_outputs):
             go = list(grad_outputs)
             for i in range(min(len(go), len(outs))):
                 if go[i] is None and outs[i] is not None:
-                    shp, dt, dev, otype = outs[i]
+                    shp, raw_dt, pb, dev_id, otype = outs[i]
+                    dt = _jittor_dtype_name(raw_dt)
+                    dev = ("meta" if pb == -2 else "cpu" if pb == 0 else (f"cuda:{dev_id}" if dev_id >= 0 else "cuda") if pb in (1, 3, 4) else (("cuda" if jt.flags.use_cuda else "cpu") if pb == -1 else None))
                     if dev is not None:
                         with tensor_frontend(otype, device=dev):
                             go[i] = jt.zeros(shp, dtype=dt)
                     else:
                         go[i] = jt.zeros(shp, dtype=dt)
+                    go[i].stop_grad()
             grad_outputs = tuple(go)
     requested = _backward_create_graph.get()
     grad_scope = (contextlib.nullcontext() if requested is None else
@@ -302,8 +278,15 @@ def _as_list(x):
 
 
 def _is_complex_var(var):
-    from jittor._core.dtypes import dtype_name as _dtype_name
-    return isinstance(var, jt.Var) and _dtype_name(var.dtype).startswith("complex")
+    if not isinstance(var, jt.Var): return False
+    dt = var.dtype
+    if type(dt) is _NANO_STRING_TYPE: return str(dt).startswith("complex")
+    try: res = _IS_COMPLEX_DTYPE_CACHE.get(dt)
+    except TypeError: return _jittor_dtype_name(dt).startswith("complex")
+    if res is None:
+        res = _jittor_dtype_name(dt).startswith("complex")
+        if len(_IS_COMPLEX_DTYPE_CACHE) < 64: _IS_COMPLEX_DTYPE_CACHE[dt] = res
+    return res
 
 
 class _VJPSeed(jt.Function):
@@ -317,6 +300,16 @@ class _VJPSeed(jt.Function):
 
     def grad(self, grad_out):
         return grad_out * self._seed, None
+
+
+class _VJPSeedDirect(jt.Function):
+    def execute(self, out):
+        pb = out.placement_backend
+        if pb == 0 and jt.flags.use_cuda:
+            with jt.flag_scope(use_cuda=0): return jt.core.ops.array(0.0).cpu()
+        z = jt.core.ops.array(0.0)
+        return z.to_device(out.device_id) if (pb > 0 and out.device_id >= 0 and out.device_id != jt.flags.device_id) else z
+    def grad(self, grad_out): return self._seed
 
 
 def _materialized_zero_like(inp, create_graph):
@@ -358,9 +351,27 @@ def _vjp_term(out, weight, *, create_graph, allow_non_scalar_none=False):
         raise RuntimeError(
             "Mismatch in shape: grad_output[0] has a shape of %s and "
             "output[0] has a shape of %s." % (tuple(w.shape), tuple(out.shape)))
-    w = w.cast(out.dtype)
+    if w.dtype != out.dtype:
+        w = w.cast(out.dtype)
     if create_graph and getattr(w, "requires_grad", False):
         return _VJPSeed()(out, w)
+    if not create_graph and not out_complex:
+        out_meta = bool(getattr(out, "_is_meta", False) or getattr(out, "_jittor_torch_meta", False))
+        w_meta = bool(getattr(w, "_is_meta", False) or getattr(w, "_jittor_torch_meta", False))
+        if out_meta or w_meta:
+            if out_meta != w_meta:
+                raise RuntimeError("Expected all tensors to be on the same device, but grad_outputs and outputs are on different devices")
+        else:
+            out_pb, w_pb = int(out.placement_backend), int(w.placement_backend)
+            cur_dev = int(jt.flags.device_id) if jt.flags.use_cuda else -1
+            out_eff = (0, -1) if (out_pb == 0 or (out_pb < 0 and not jt.flags.use_cuda)) else (out_pb if out_pb > 0 else 1, int(out.device_id) if int(out.device_id) >= 0 else cur_dev)
+            w_eff = (0, -1) if (w_pb == 0 or (w_pb < 0 and not jt.flags.use_cuda)) else (w_pb if w_pb > 0 else 1, int(w.device_id) if int(w.device_id) >= 0 else cur_dev)
+            if out_eff != w_eff:
+                raise RuntimeError("Expected all tensors to be on the same device, but grad_outputs and outputs are on different devices")
+        w_det = w.detach() if (getattr(w, "requires_grad", False) or w._has_gradient_edge()) else w
+        if w_det is not w: w_det.stop_grad()
+        fn = _VJPSeedDirect(); fn._seed = w_det
+        return fn(out)
     w_det = w.detach()
     w_det.stop_grad()
     if out_complex:
@@ -485,36 +496,39 @@ def grad(outputs, inputs, grad_outputs=None, retain_graph=None,
                 stacked.append(s)
         return tuple(stacked)
     gos = None if grad_outputs is None else _as_list(grad_outputs)
-    with jt.enable_grad():
-        loss = _build_vjp_loss(outs, gos, create_graph=bool(create_graph),
-                               allow_non_scalar_none=False)
-        with _create_graph_scope(create_graph):
-            with _backward_callbacks():
-                gs = list(jt.core.grad_optional(loss, ins, rg))
-    missing = [i for i, value in enumerate(gs) if value is None]
-    if missing and materialize_grads:
-        for i in missing:
-            gs[i] = _materialized_zero_like(ins[i], create_graph)
-    elif missing and not allow_unused:
-        raise RuntimeError(
-            "One of the differentiated Tensors appears to not have been "
-            "used in the graph. Set allow_unused=True if this is desired.")
-    # Each public gradient has its input dtype, including promoted concat.
-    for i, gradient in enumerate(gs):
-        if gradient is not None and gradient.dtype != ins[i].dtype:
-            gs[i] = gradient.cast(ins[i].dtype)
-    if not create_graph:
-        # detach() severs the graph edge but leaves jittor's requires_grad
-        # flag set, and torch reports requires_grad=False here; clear it on
-        # the detached copy so the *returned* tensor answers like torch's
-        # without touching the graph the caller may still be using.
-        detached = []
-        for g in gs:
+    cg, prepared = bool(create_graph), False
+    eg_cm = jt.enable_grad() if jt.flags.no_grad else None
+    if eg_cm is not None: eg_cm.__enter__()
+    try:
+        loss = _build_vjp_loss(outs, gos, create_graph=cg, allow_non_scalar_none=False)
+        cb_stack = getattr(_callback_tasks, "stack", None)
+        if cb_stack is None: cb_stack = _callback_tasks.stack = []
+        callbacks = deque()
+        cb_stack.append(callbacks)
+        cg_tok = _backward_create_graph.set(cg)
+        try:
+            if _GRAD_OPTIONAL_PREPARE is not None and not cg and not (_step_capture.active() or _step_capture.tracing()):
+                gs, prepared = _GRAD_OPTIONAL_PREPARE(loss, ins, rg, False)
+            else:
+                gs = jt.core.grad_optional(loss, ins, rg)
+            while callbacks: callbacks.popleft()()
+        finally:
+            _backward_create_graph.reset(cg_tok); cb_stack.pop(); callbacks.clear()
+    finally:
+        if eg_cm is not None: eg_cm.__exit__(None, None, None)
+    if any(g is None for g in gs):
+        gs = list(gs)
+        if materialize_grads:
+            for i, value in enumerate(gs):
+                if value is None: gs[i] = _materialized_zero_like(ins[i], cg)
+        elif not allow_unused:
+            raise RuntimeError("One of the differentiated Tensors appears to not have been used in the graph. Set allow_unused=True if this is desired.")
+    if prepared: return tuple(gs)
+    gs = [g.cast(ins[i].dtype) if (g is not None and g.dtype != ins[i].dtype) else g for i, g in enumerate(gs)]
+    if not cg:
+        for i, g in enumerate(gs):
             if isinstance(g, jt.Var):
-                g = g.detach()
-                g.stop_grad()
-            detached.append(g)
-        gs = detached
+                g = g.detach(); g.stop_grad(); gs[i] = g
     return tuple(gs)
 
 
@@ -589,19 +603,13 @@ class profile(_profiler.profile):
 
 class saved_tensors_hooks:
     def __init__(self, pack_hook=None, unpack_hook=None):
-        self.pack_hook = pack_hook
-        self.unpack_hook = unpack_hook
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *args):
-        return False
+        self.pack_hook, self.unpack_hook = pack_hook, unpack_hook
+    def __enter__(self): return self
+    def __exit__(self, *args): return False
 
 
 class save_on_cpu(saved_tensors_hooks):
-    def __init__(self, pin_memory=False, device_type="cuda"):
-        super().__init__(None, None)
+    def __init__(self, pin_memory=False, device_type="cuda"): super().__init__(None, None)
 
 
 def _normalize_index(idx):
@@ -623,46 +631,76 @@ def _normalize_index(idx):
 class Function(jt.Function):
     """Torch-style callbacks with native per-call tape and context ownership."""
 
+    @classmethod
+    def apply(cls, *args, **kw):
+        if cls.__call__ is _call_record_inputs and cls._new_call_context is jt.Function._new_call_context:
+            return _call_record_inputs_ctx(cls(), cls, args, kw)
+        return cls()(*args, **kw)
+
+    def _rebind_saved_inputs(self, taped_inputs, input_sources=None):
+        d = self.__dict__
+        if d.pop("_jt_direct_caller_inputs", False): return
+        if d.pop("_saved_tensors_rebound", False):
+            st = d.pop("_saved_tensors", None)
+            try: super()._rebind_saved_inputs(taped_inputs, input_sources)
+            finally:
+                if st is not None: d["_saved_tensors"] = st
+            return
+        super()._rebind_saved_inputs(taped_inputs, input_sources)
+
     def execute(self, *args, **kwargs):
-        callers = self.__dict__.pop("_torch_caller_inputs", ())
-        self._torch_saved_input_origins = {
-            id(taped): caller for taped, caller in zip(args, callers)
-            if isinstance(taped, jt.Var) and isinstance(caller, jt.Var)
-        }
+        cls, d, _Var = type(self), self.__dict__, jt.Var
+        callers, input_ids = d.pop("_torch_caller_inputs", ()), None
+        if callers:
+            uses_triton = getattr(cls, "_jt_uses_triton", False)
+            if (uses_triton and not jt.flags.keep_graph
+                    and not (_GRAPH_CAP_ACTIVE and _GRAPH_CAP_ACTIVE())
+                    and not (_STATE_CAP_ACTIVE and _STATE_CAP_ACTIVE())):
+                fwd_args, origins, input_ids, has_direct = [], {}, set(), False
+                for t, c in zip(args, callers):
+                    if t is not c and (type(t) is _Var or isinstance(t, _Var)) and (type(c) is _Var or isinstance(c, _Var)):
+                        if not t.is_finished and c.is_finished and t._producer_name() == "tape":
+                            fwd_args.append(c); input_ids.add(id(c)); has_direct = True
+                        else: fwd_args.append(t); input_ids.add(id(t)); origins[id(t)] = c
+                    else:
+                        fwd_args.append(t)
+                        if type(t) is _Var or isinstance(t, _Var): input_ids.add(id(t))
+                if has_direct:
+                    args = tuple(fwd_args)
+                    if not origins: d["_jt_direct_caller_inputs"] = True
+                if origins: self._torch_saved_input_origins = origins
+            else:
+                input_ids = {id(t) for t in args if type(t) is _Var or isinstance(t, _Var)}
+                self._torch_saved_input_origins = {id(t): c for t, c in zip(args, callers) if t is not c and isinstance(t, _Var) and isinstance(c, _Var)}
         try:
-            # Only the custom backward edge is recorded. Input requires_grad
-            # metadata remains available to kernels preparing backward buffers.
             with jt.no_grad():
-                setup_context = getattr(type(self), "setup_context", None)
+                setup_context = getattr(cls, "setup_context", None)
                 if setup_context is not None:
-                    result = type(self).forward(*args, **kwargs)
-                    setup_context(self, args, result)
-                else:
-                    result = type(self).forward(self, *args, **kwargs)
-            non_diff = getattr(self, "_non_differentiable", ())
-            if non_diff:
-                non_diff_ids = {id(v) for v in non_diff if isinstance(v, jt.Var)}
-                values = result if isinstance(result, (tuple, list)) else (result,)
-                slots = {
-                    i for i, v in enumerate(values)
-                    if isinstance(v, jt.Var) and id(v) in non_diff_ids
-                }
-                self._non_differentiable_slots = slots
-                # Detach marked output slots before returning to Function._run_call so
-                # tape_together never mutates an external/aliased tensor's stop_grad bit.
-                if slots:
-                    if isinstance(result, (tuple, list)):
-                        out_list = list(result)
-                        for i in slots:
-                            out_list[i] = out_list[i].detach()
-                        result = type(result)(out_list)
-                    elif 0 in slots and isinstance(result, jt.Var):
-                        result = result.detach()
-            return result
+                    result = cls.forward(*args, **kwargs); setup_context(self, args, result)
+                else: result = cls.forward(self, *args, **kwargs)
         finally:
-            # Retain only explicitly saved tensors, not every call argument.
-            self.__dict__.pop("_torch_saved_input_origins", None)
-            self.__dict__.pop("_non_differentiable", None)
+            d.pop("_torch_saved_input_origins", None)
+            non_diff = d.pop("_non_differentiable", ())
+        detach_ids = input_ids
+        if non_diff:
+            nd_ids = {id(v) for v in non_diff if isinstance(v, _Var)}
+            values = result if isinstance(result, (tuple, list)) else (result,)
+            self._non_differentiable_slots = {i for i, v in enumerate(values) if isinstance(v, _Var) and id(v) in nd_ids}
+            detach_ids = (detach_ids | nd_ids) if detach_ids else nd_ids
+        if detach_ids:
+            if type(result) is _Var or isinstance(result, _Var):
+                if id(result) in detach_ids: result = result.detach()
+            elif isinstance(result, (tuple, list)):
+                out_list = None
+                for i, v in enumerate(result):
+                    if isinstance(v, _Var) and id(v) in detach_ids:
+                        if out_list is None: out_list = list(result)
+                        out_list[i] = v.detach()
+                if out_list is not None:
+                    result = tuple(out_list) if isinstance(result, tuple) else list(out_list)
+                elif isinstance(result, tuple) and type(result) is not tuple:
+                    result = tuple(result)
+        return result
 
     __call__ = _call_record_inputs
     save_for_backward = save_for_backward
@@ -685,28 +723,15 @@ class Node:
     """Metadata placeholder; native connectivity is exposed by Tensor.grad_fn."""
 
 
-def once_differentiable(function):
-    return function
-
-
-def set_detect_anomaly(*args, **kwargs):
-    return contextlib.nullcontext()
-
-
-def detect_anomaly(*args, **kwargs):
-    return contextlib.nullcontext()
-
+def once_differentiable(function): return function
+def set_detect_anomaly(*args, **kwargs): return contextlib.nullcontext()
+def detect_anomaly(*args, **kwargs): return contextlib.nullcontext()
 
 class record_function(_profiler.record_function):
     """``torch.autograd.profiler.record_function``: a named range in the trace."""
 
-
-def emit_nvtx(*args, **kwargs):
-    return _PlaceholderContext()
-
-
-def kineto_available():
-    return False
+def emit_nvtx(*args, **kwargs): return _PlaceholderContext()
+def kineto_available(): return False
 
 
 _is_profiler_enabled = _profiler._is_profiler_enabled

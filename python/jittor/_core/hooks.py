@@ -1,7 +1,13 @@
 """Removable hooks and explicit taped-gradient attachment."""
+from contextvars import ContextVar
 from jittor_core import Var
 import warnings
 import weakref
+
+# Explicit grad-enabled mode override for Torch backward callbacks and hooks.
+# None preserves native jt.grad's ambient grad mode; False disables grad;
+# True enables grad (create_graph=True).
+_backward_grad_mode = ContextVar("torch_backward_create_graph", default=None)
 
 
 class _RemovableHandle:
@@ -71,10 +77,7 @@ class _ModuleBackwardHooks:
         self.input_count = len(args)
         return self._attach(args, self.input_indices, self._on_inputs)
 
-    def _on_inputs(self, gradients):
-        outputs, self.output_gradients = self.output_gradients, None
-        if outputs is None:
-            return None
+    def _invoke_input_hooks(self, gradients, outputs):
         for hook in self.hooks:
             replacement = hook(self.module, gradients, outputs)
             if replacement is None:
@@ -86,6 +89,26 @@ class _ModuleBackwardHooks:
             gradients = replacement
         return gradients
 
+    def _on_inputs(self, gradients):
+        outputs, self.output_gradients = self.output_gradients, None
+        if outputs is None:
+            return None
+        mode = _backward_grad_mode.get()
+        if mode is None:
+            return self._invoke_input_hooks(gradients, outputs)
+        from .flags import enable_grad, no_grad
+        with (enable_grad() if mode else no_grad()):
+            return self._invoke_input_hooks(gradients, outputs)
+
+    def _invoke_output_hooks(self, inputs, gradients):
+        for hook in self.hooks:
+            replacement = hook(self.module, inputs, gradients)
+            if replacement is not None and not (
+                isinstance(replacement, tuple) and all(item is None for item in replacement)
+            ):
+                raise RuntimeError("Backward hook cannot replace gradients when no "
+                                   "positional input requires gradients")
+
     def _on_outputs(self, gradients):
         if self.input_indices:
             self.output_gradients = gradients
@@ -94,13 +117,13 @@ class _ModuleBackwardHooks:
         warnings.warn("Full backward hook is firing on module outputs because no "
                       "positional inputs require gradients.", stacklevel=3)
         inputs = (None,) * self.input_count
-        for hook in self.hooks:
-            replacement = hook(self.module, inputs, gradients)
-            if replacement is not None and not (
-                isinstance(replacement, tuple) and all(item is None for item in replacement)
-            ):
-                raise RuntimeError("Backward hook cannot replace gradients when no "
-                                   "positional input requires gradients")
+        mode = _backward_grad_mode.get()
+        if mode is None:
+            self._invoke_output_hooks(inputs, gradients)
+            return
+        from .flags import enable_grad, no_grad
+        with (enable_grad() if mode else no_grad()):
+            self._invoke_output_hooks(inputs, gradients)
 
     def wrap_outputs(self, result):
         if isinstance(result, Var):
@@ -117,7 +140,7 @@ class _TensorGradientHooks:
         self.hooks = {}
         self.next_id = 0
 
-    def __call__(self, gradient):
+    def _invoke(self, gradient):
         for key, hook in tuple(self.hooks.items()):
             if key not in self.hooks:
                 continue
@@ -131,6 +154,14 @@ class _TensorGradientHooks:
                     raise RuntimeError("Tensor gradient hook changed the gradient dtype")
                 gradient = replacement
         return gradient
+
+    def __call__(self, gradient):
+        mode = _backward_grad_mode.get()
+        if mode is None:
+            return self._invoke(gradient)
+        from .flags import enable_grad, no_grad
+        with (enable_grad() if mode else no_grad()):
+            return self._invoke(gradient)
 
 
 def register_hook(v, hook):
