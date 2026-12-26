@@ -457,7 +457,8 @@ def _dense_cpu_moments(grad, value, momentum, b0, b1):
 
 
 def adam_update(param, grad, value, momentum, *, lr, eps, weight_decay,
-                betas, step, decoupled_weight_decay=False, torch_math=False):
+                betas, step, decoupled_weight_decay=False, torch_math=False,
+                scalar_correction=False):
     """Shared Adam arithmetic; callers own gradient sourcing and step counters.
 
     Native Adam historically puts epsilon before bias scaling. Torch and
@@ -476,8 +477,8 @@ def adam_update(param, grad, value, momentum, *, lr, eps, weight_decay,
         grad_sq = (grad.real * grad.real + grad.imag * grad.imag).cast(value.dtype)
     else:
         grad_sq = grad * grad
-    stable_state = torch_math and dispatch_context(param).backend == "cpu"
-    if stable_state:
+    backend = dispatch_context(param).backend if torch_math else None
+    if backend == "cpu":
         # Checkpointed states and a live state's views can give the CPU fuser
         # different intermediate outputs. Prevent contraction across the state
         # summands, so identical gradients/state round alike in both graphs.
@@ -506,12 +507,18 @@ def adam_update(param, grad, value, momentum, *, lr, eps, weight_decay,
     v_for_sqrt = value.real if is_complex else value
     if torch_math or decoupled_weight_decay:
         correction = (1 - b1 ** float(step)) ** 0.5
-        scalar = (jt.array(correction, dtype="float32" if dtype_name(v_for_sqrt.dtype) == "bfloat16"
-                           else v_for_sqrt.dtype).cast(v_for_sqrt.dtype).stop_grad()
-                  if torch_math else correction)
-        denom = jt.sqrt(v_for_sqrt) / scalar + eps
-        if (torch_math and dtype_name(param.dtype) == "float16"
-                and dispatch_context(param).backend == "cuda"):
+        if (scalar_correction and backend == "cuda"
+                and dtype_name(v_for_sqrt.dtype) == "float32"
+                and isinstance(correction, float)):
+            # CUDA Tensor / Python scalar rounds the reciprocal to FP32,
+            # whereas foreach divides by the rounded correction itself.
+            denom = jt.sqrt(v_for_sqrt) * (1.0 / correction) + eps
+        else:
+            scalar = (jt.array(correction, dtype="float32" if dtype_name(v_for_sqrt.dtype) == "bfloat16"
+                               else v_for_sqrt.dtype).cast(v_for_sqrt.dtype).stop_grad()
+                      if torch_math else correction)
+            denom = jt.sqrt(v_for_sqrt) / scalar + eps
+        if backend == "cuda" and dtype_name(param.dtype) == "float16":
             # CUDA addcdiv computes the scaled quotient in opmath precision.
             # Rounding the numerator to half first can erase the entire step.
             scale = lr / (1 - b0 ** float(step))
