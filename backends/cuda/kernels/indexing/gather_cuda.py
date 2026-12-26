@@ -5,7 +5,11 @@ from functools import lru_cache
 import jittor as jt
 from jittor._core.dtypes import dtype_name as _dtype_name
 from jittor._runtime.core_api import _output_requires_grad
-from jittor._runtime.dispatch import optional_kernel
+from jittor._runtime.dispatch import backend_op, optional_kernel
+
+_BACKEND_CROSS_ENTROPY = backend_op("cross_entropy")
+_BACKEND_GATHER = backend_op("gather")
+_BACKEND_SOFTMAX = backend_op("softmax")
 
 _CUDA_BACKENDS = ("cuda",)
 _GATHER_DTYPES = {"float32", "float16", "bfloat16", "int64", "int32"}
@@ -52,7 +56,7 @@ def lookup_pending_last_dim_gather(var):
     if (var._saved_storage_version() != ver
             or x._saved_storage_version() != x_ver
             or base_idx._saved_storage_version() != idx_ver
-            or var._producer_op() not in ("code", "getitem", "reindex")):
+            or var._producer_op() not in ("code", "getitem", "reindex", "tape")):
         return None
     return x, base_idx, idx_outer_stride, out_shape
 
@@ -124,14 +128,36 @@ def _unwrap_last_dim_index(index):
     return None
 
 
-_GATHER_LAST_DIM_HEADER = r"""
+_GATHER_FAULT_HEADER = r"""
 #include <stdint.h>
+#include <stdio.h>
 #include <type/fp16_compute.h>
+#include "ops/composite/index_bounds.h"
+#include <helper_cuda.h>
 
+__device__ __noinline__ static void jt_gather_trap_oob(
+        int64_t k, int64_t src_cols, int orig_dim, jittor::IndexFault* fault) {
+    if (fault && atomicCAS(&fault->claimed, 0, 1) == 0) {
+        fault->index = k;
+        fault->size = src_cols;
+        __threadfence_system();
+        fault->dim = orig_dim;
+        __threadfence_system();
+    } else {
+        // Another thread may trap before the winning writer publishes dim.
+        printf("[jittor] index %lld is out of bounds for dimension %d "
+               "with size %lld\n", (long long)k, orig_dim, (long long)src_cols);
+    }
+    __trap();
+}
+
+"""
+
+_GATHER_LAST_DIM_HEADER = _GATHER_FAULT_HEADER + r"""
 // Mode 0: dense index (outer, out_cols), idx_off = o * out_cols + c
 // Mode 1: broadcast outer over rows_per_group: idx_off = (o % rows_per_group) * row_stride + c
 // Mode 2: 4D (B, 1, R, C) -> (B, H, R, C): b = o / (H * R), r = o % R, idx_off = (b * R + r) * out_cols + c
-template <typename T, typename IdxT, int MODE>
+template <typename T, typename IdxT, int MODE, int STRICT_BOUNDS>
 __global__ __launch_bounds__(256) static void jt_gather_last_dim_k(
         const T* __restrict__ src,
         const IdxT* __restrict__ idx,
@@ -140,7 +166,9 @@ __global__ __launch_bounds__(256) static void jt_gather_last_dim_k(
         int64_t src_cols,
         int64_t out_cols,
         int64_t param1,
-        int64_t param2) {
+        int64_t param2,
+        int orig_dim,
+        jittor::IndexFault* fault) {
     const int64_t total = outer * out_cols;
     const int64_t stride = (int64_t)gridDim.x * blockDim.x;
     for (int64_t tid = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -163,12 +191,19 @@ __global__ __launch_bounds__(256) static void jt_gather_last_dim_k(
             idx_off = (b * param2 + r) * out_cols + c;
         }
         int64_t k = static_cast<int64_t>(idx[idx_off]);
-        if (k < 0) k += src_cols;
-        out[tid] = (k >= 0 && k < src_cols) ? src[o * src_cols + k] : static_cast<T>(0.0f);
+        if constexpr (STRICT_BOUNDS) {
+            if (k < 0 || k >= src_cols) {
+                jt_gather_trap_oob(k, src_cols, orig_dim, fault);
+            }
+            out[tid] = src[o * src_cols + k];
+        } else {
+            if (k < 0) k += src_cols;
+            out[tid] = (k >= 0 && k < src_cols) ? src[o * src_cols + k] : static_cast<T>(0.0f);
+        }
     }
 }
 
-template <typename IdxT, int MODE>
+template <typename IdxT, int MODE, int STRICT_BOUNDS>
 __global__ __launch_bounds__(256) static void jt_gather_last_dim_f32_vec4_k(
         const float* __restrict__ src,
         const IdxT* __restrict__ idx,
@@ -177,7 +212,9 @@ __global__ __launch_bounds__(256) static void jt_gather_last_dim_f32_vec4_k(
         int64_t src_cols,
         int64_t out_cols4,
         int64_t param1,
-        int64_t param2) {
+        int64_t param2,
+        int orig_dim,
+        jittor::IndexFault* fault) {
     const int64_t total4 = outer * out_cols4;
     const int64_t stride = (int64_t)gridDim.x * blockDim.x;
     const int64_t out_cols = out_cols4 << 2;
@@ -205,53 +242,595 @@ __global__ __launch_bounds__(256) static void jt_gather_last_dim_f32_vec4_k(
         int64_t k1 = static_cast<int64_t>(idx[idx_base + 1]);
         int64_t k2 = static_cast<int64_t>(idx[idx_base + 2]);
         int64_t k3 = static_cast<int64_t>(idx[idx_base + 3]);
-        if (k0 < 0) k0 += src_cols;
-        if (k1 < 0) k1 += src_cols;
-        if (k2 < 0) k2 += src_cols;
-        if (k3 < 0) k3 += src_cols;
         float4 v;
-        v.x = (k0 >= 0 && k0 < src_cols) ? __ldg(row_src + k0) : 0.0f;
-        v.y = (k1 >= 0 && k1 < src_cols) ? __ldg(row_src + k1) : 0.0f;
-        v.z = (k2 >= 0 && k2 < src_cols) ? __ldg(row_src + k2) : 0.0f;
-        v.w = (k3 >= 0 && k3 < src_cols) ? __ldg(row_src + k3) : 0.0f;
+        if constexpr (STRICT_BOUNDS) {
+            if (k0 < 0 || k0 >= src_cols) jt_gather_trap_oob(k0, src_cols, orig_dim, fault);
+            if (k1 < 0 || k1 >= src_cols) jt_gather_trap_oob(k1, src_cols, orig_dim, fault);
+            if (k2 < 0 || k2 >= src_cols) jt_gather_trap_oob(k2, src_cols, orig_dim, fault);
+            if (k3 < 0 || k3 >= src_cols) jt_gather_trap_oob(k3, src_cols, orig_dim, fault);
+            v.x = __ldg(row_src + k0);
+            v.y = __ldg(row_src + k1);
+            v.z = __ldg(row_src + k2);
+            v.w = __ldg(row_src + k3);
+        } else {
+            if (k0 < 0) k0 += src_cols;
+            if (k1 < 0) k1 += src_cols;
+            if (k2 < 0) k2 += src_cols;
+            if (k3 < 0) k3 += src_cols;
+            v.x = (k0 >= 0 && k0 < src_cols) ? __ldg(row_src + k0) : 0.0f;
+            v.y = (k1 >= 0 && k1 < src_cols) ? __ldg(row_src + k1) : 0.0f;
+            v.z = (k2 >= 0 && k2 < src_cols) ? __ldg(row_src + k2) : 0.0f;
+            v.w = (k3 >= 0 && k3 < src_cols) ? __ldg(row_src + k3) : 0.0f;
+        }
         out4[tid] = v;
     }
 }
 """
 
 
-@lru_cache(maxsize=16)
-def _gather_last_dim_src(mode, is_f32):
+@lru_cache(maxsize=32)
+def _gather_last_dim_src(mode, is_f32, strict_bounds=0):
+    sb = 1 if strict_bounds else 0
     vec_branch = f"""
     if ((out_cols & 3) == 0 && (reinterpret_cast<uintptr_t>(out0_p) & 15u) == 0) {{
         const int64_t out_cols4 = out_cols >> 2;
         const int64_t total4 = outer * out_cols4;
         const int blocks = (int)std::min<int64_t>((total4 + 255) / 256, 65535);
-        jt_gather_last_dim_f32_vec4_k<in1_type, {mode}><<<blocks, 256>>>(
+        jt_gather_last_dim_f32_vec4_k<in1_type, {mode}, {sb}><<<blocks, 256>>>(
             reinterpret_cast<const float*>(in0_p), in1_p,
             reinterpret_cast<float*>(out0_p),
-            outer, src_cols, out_cols4, param1, param2);
-        CHECK(0 == cudaGetLastError());
+            outer, src_cols, out_cols4, param1, param2, orig_dim, fault);
+        checkCudaErrors(cudaGetLastError());
         return;
     }}
     """ if is_f32 else ""
+    fault_expr = "jittor::device_index_fault()" if sb else "nullptr"
     return f"""
     const int64_t outer = (int64_t)data.at("outer");
     const int64_t src_cols = (int64_t)data.at("src_cols");
     const int64_t out_cols = (int64_t)data.at("out_cols");
     const int64_t param1 = (int64_t)data.at("param1");
     const int64_t param2 = (int64_t)data.at("param2");
+    const int orig_dim = (int)data.at("dim");
     if (outer <= 0 || out_cols <= 0) return;
+    jittor::IndexFault* fault = {fault_expr};
     {vec_branch}
     const int64_t total = outer * out_cols;
     const int blocks = (int)std::min<int64_t>((total + 255) / 256, 65535);
-    jt_gather_last_dim_k<in0_type, in1_type, {mode}><<<blocks, 256>>>(
-        in0_p, in1_p, out0_p, outer, src_cols, out_cols, param1, param2);
-    CHECK(0 == cudaGetLastError());
+    jt_gather_last_dim_k<in0_type, in1_type, {mode}, {sb}><<<blocks, 256>>>(
+        in0_p, in1_p, out0_p, outer, src_cols, out_cols, param1, param2, orig_dim, fault);
+    checkCudaErrors(cudaGetLastError());
     """
 
 
-def _supports_gather_cuda(x, dim, index):
+_SELECTIVE_LOG_SOFTMAX_K_HEADER = _GATHER_FAULT_HEADER + r"""
+#include <cuda_fp16.h>
+#include <cuda_bf16.h>
+#include <math.h>
+
+template <int DTYPE>
+__device__ __forceinline__ float jt_sls_load_f32(const void* p, int64_t idx) {
+    if constexpr (DTYPE == 0) return static_cast<const float*>(p)[idx];
+    else if constexpr (DTYPE == 1) return __half2float(static_cast<const __half*>(p)[idx]);
+    else return __bfloat162float(static_cast<const __nv_bfloat16*>(p)[idx]);
+}
+
+template <int DTYPE>
+__device__ __forceinline__ void jt_sls_store_f32(void* p, int64_t idx, float v) {
+    if constexpr (DTYPE == 0) static_cast<float*>(p)[idx] = v;
+    else if constexpr (DTYPE == 1) static_cast<__half*>(p)[idx] = __float2half_rn(v);
+    else static_cast<__nv_bfloat16*>(p)[idx] = __float2bfloat16_rn(v);
+}
+
+template <bool IS_BF16>
+__device__ __forceinline__ void jt_sls_unpack2(uint32_t packed, float& a, float& b) {
+    if constexpr (IS_BF16) {
+        __nv_bfloat162 h = *reinterpret_cast<const __nv_bfloat162*>(&packed);
+        float2 f = __bfloat1622float2(h);
+        a = f.x; b = f.y;
+    } else {
+        __half2 h = *reinterpret_cast<const __half2*>(&packed);
+        float2 f = __half22float2(h);
+        a = f.x; b = f.y;
+    }
+}
+
+__device__ __forceinline__ void jt_sls_add1(float& m, float& s, float v) {
+    if (isnan(v) || isnan(m) || v == INFINITY) { m = NAN; s = NAN; return; }
+    if (v == -INFINITY) return;
+    if (s == 0.0f) { m = v; s = 1.0f; }
+    else if (v > m) { s = s * ::expf(m - v) + 1.0f; m = v; }
+    else { s += ::expf(v - m); }
+}
+
+__device__ __forceinline__ void jt_sls_add4(float& m, float& s, float v0, float v1, float v2, float v3) {
+    if (isnan(m) || isnan(v0) || isnan(v1) || isnan(v2) || isnan(v3)) { m = NAN; s = NAN; return; }
+    float lm = fmaxf(fmaxf(v0, v1), fmaxf(v2, v3));
+    if (lm == INFINITY) { m = NAN; s = NAN; return; }
+    if (lm > -INFINITY) {
+        if (lm > m) { s = (s == 0.0f) ? 0.0f : (s * ::expf(m - lm)); m = lm; }
+        s += ::expf(v0 - m) + ::expf(v1 - m) + ::expf(v2 - m) + ::expf(v3 - m);
+    }
+}
+
+__device__ __forceinline__ void jt_sls_add8(
+    float& m, float& s,
+    float v0, float v1, float v2, float v3,
+    float v4, float v5, float v6, float v7
+) {
+    if (isnan(m) || isnan(v0) || isnan(v1) || isnan(v2) || isnan(v3)
+            || isnan(v4) || isnan(v5) || isnan(v6) || isnan(v7)) { m = NAN; s = NAN; return; }
+    float lm = fmaxf(fmaxf(fmaxf(v0, v1), fmaxf(v2, v3)),
+                     fmaxf(fmaxf(v4, v5), fmaxf(v6, v7)));
+    if (lm == INFINITY) { m = NAN; s = NAN; return; }
+    if (lm > -INFINITY) {
+        if (lm > m) { s = (s == 0.0f) ? 0.0f : (s * ::expf(m - lm)); m = lm; }
+        s += ::expf(v0 - m) + ::expf(v1 - m) + ::expf(v2 - m) + ::expf(v3 - m)
+           + ::expf(v4 - m) + ::expf(v5 - m) + ::expf(v6 - m) + ::expf(v7 - m);
+    }
+}
+
+__device__ __forceinline__ void jt_sls_merge(float& m, float& s, float om, float os) {
+    if (isnan(m) || isnan(om)) { m = NAN; s = NAN; return; }
+    if (os == 0.0f) return;
+    if (s == 0.0f) { m = om; s = os; return; }
+    if (m >= om) s += os * ::expf(om - m);
+    else { s = os + s * ::expf(m - om); m = om; }
+}
+
+template <int DTYPE, typename IdxT, int THREADS, int SAVE_STATS>
+__global__ __launch_bounds__(THREADS) static void jt_sls_k_fwd_k(
+    const void* __restrict__ xp, const IdxT* __restrict__ idxp,
+    void* __restrict__ outp, float* __restrict__ stats_p,
+    int64_t N, int64_t C, int64_t K, int orig_dim, jittor::IndexFault* fault
+) {
+    constexpr int NWARPS = THREADS >> 5;
+    __shared__ float sm_m[NWARPS];
+    __shared__ float sm_s[NWARPS];
+    __shared__ float s_row_m;
+    __shared__ float s_row_ls;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    for (int64_t row = blockIdx.x; row < N; row += gridDim.x) {
+        const int64_t base = row * C;
+        float m = -INFINITY, s = 0.0f;
+        if constexpr (DTYPE == 0) {
+            const float* rx = static_cast<const float*>(xp) + base;
+            if ((reinterpret_cast<uintptr_t>(rx) & 15u) == 0u) {
+                int64_t c4 = C >> 2;
+                const float4* rx4 = reinterpret_cast<const float4*>(rx);
+                for (int64_t i = tid; i < c4; i += THREADS) {
+                    float4 v = rx4[i];
+                    jt_sls_add4(m, s, v.x, v.y, v.z, v.w);
+                }
+                for (int64_t c = (c4 << 2) + tid; c < C; c += THREADS) jt_sls_add1(m, s, rx[c]);
+            } else {
+                for (int64_t c = tid; c < C; c += THREADS) jt_sls_add1(m, s, rx[c]);
+            }
+        } else {
+            constexpr bool IS_BF16 = (DTYPE == 2);
+            const uint16_t* rx = static_cast<const uint16_t*>(xp) + base;
+            if ((reinterpret_cast<uintptr_t>(rx) & 15u) == 0u) {
+                int64_t c8 = C >> 3;
+                const uint4* rx8 = reinterpret_cast<const uint4*>(rx);
+                for (int64_t i = tid; i < c8; i += THREADS) {
+                    uint4 v = rx8[i];
+                    float f0, f1, f2, f3, f4, f5, f6, f7;
+                    jt_sls_unpack2<IS_BF16>(v.x, f0, f1);
+                    jt_sls_unpack2<IS_BF16>(v.y, f2, f3);
+                    jt_sls_unpack2<IS_BF16>(v.z, f4, f5);
+                    jt_sls_unpack2<IS_BF16>(v.w, f6, f7);
+                    jt_sls_add8(m, s, f0, f1, f2, f3, f4, f5, f6, f7);
+                }
+                for (int64_t c = (c8 << 3) + tid; c < C; c += THREADS) {
+                    jt_sls_add1(m, s, jt_sls_load_f32<DTYPE>(xp, base + c));
+                }
+            } else {
+                for (int64_t c = tid; c < C; c += THREADS) {
+                    jt_sls_add1(m, s, jt_sls_load_f32<DTYPE>(xp, base + c));
+                }
+            }
+        }
+        #pragma unroll
+        for (int d = 16; d > 0; d >>= 1) {
+            float om = __shfl_down_sync(0xffffffffu, m, d);
+            float os = __shfl_down_sync(0xffffffffu, s, d);
+            jt_sls_merge(m, s, om, os);
+        }
+        if (lane == 0) { sm_m[wid] = m; sm_s[wid] = s; }
+        __syncthreads();
+        if (wid == 0) {
+            m = (lane < NWARPS) ? sm_m[lane] : -INFINITY;
+            s = (lane < NWARPS) ? sm_s[lane] : 0.0f;
+            #pragma unroll
+            for (int d = NWARPS >> 1; d > 0; d >>= 1) {
+                float om = __shfl_down_sync(0xffffffffu, m, d);
+                float os = __shfl_down_sync(0xffffffffu, s, d);
+                jt_sls_merge(m, s, om, os);
+            }
+            if (lane == 0) {
+                float log_s = (s == 0.0f || isnan(m) || !isfinite(m)) ? NAN : ::logf(s);
+                if (isnan(log_s)) m = NAN;
+                s_row_m = m;
+                s_row_ls = log_s;
+                if constexpr (SAVE_STATS) {
+                    stats_p[row] = m;
+                    stats_p[N + row] = log_s;
+                }
+            }
+        }
+        __syncthreads();
+        const float rm = s_row_m;
+        const float rls = s_row_ls;
+        for (int64_t k = tid; k < K; k += THREADS) {
+            int64_t t = static_cast<int64_t>(idxp[row * K + k]);
+            if (t < 0 || t >= C) {
+                jt_gather_trap_oob(t, C, orig_dim, fault);
+            }
+            float xv = jt_sls_load_f32<DTYPE>(xp, base + t);
+            jt_sls_store_f32<DTYPE>(outp, row * K + k, (xv - rm) - rls);
+        }
+        __syncthreads();
+    }
+}
+
+"""
+
+_SLS_DTYPE_IDS = {"float32": 0, "float16": 1, "bfloat16": 2}
+
+
+@lru_cache(maxsize=16)
+def _sls_k_fwd_src(dtype_id, save_stats, threads):
+    stats_arg = "reinterpret_cast<float*>(out1_p)" if save_stats else "nullptr"
+    return f"""
+    const int64_t N = (int64_t)data.at("N");
+    const int64_t C = (int64_t)data.at("C");
+    const int64_t K = (int64_t)data.at("K");
+    const int orig_dim = (int)data.at("dim");
+    if (N <= 0 || C <= 0 || K <= 0) return;
+    const int blocks = (int)std::min<int64_t>(N, 65535);
+    jittor::IndexFault* fault = jittor::device_index_fault();
+    jt_sls_k_fwd_k<{dtype_id}, in1_type, {threads}, {save_stats}><<<blocks, {threads}>>>(
+        in0_p, in1_p, out0_p, {stats_arg}, N, C, K, orig_dim, fault);
+    checkCudaErrors(cudaGetLastError());
+    """
+
+
+_ACTIVE_RETAINED_PTRS = None
+
+
+def _has_grad_observer(v):
+    if _ACTIVE_RETAINED_PTRS is not None and v.var_ptr in _ACTIVE_RETAINED_PTRS:
+        return True
+    if jt.core._any_active_grad_target([v]):
+        return True
+    if (getattr(v, "_torch_retains_grad", False)
+            or getattr(v, "_retains_grad", False)
+            or getattr(v, "retains_grad", False)):
+        return True
+    from jittor._core import hooks as _hooks_mod
+    check_fn = getattr(_hooks_mod, "has_registered_grad_hook", None)
+    if check_fn is not None and check_fn(v):
+        return True
+    st = getattr(v, "_jittor_gradient_hooks", None)
+    if st is not None:
+        hooks_map = getattr(st, "hooks", None)
+        if hooks_map is None or bool(hooks_map):
+            return True
+    return bool(
+        getattr(v, "_grad_hooks", None)
+        or getattr(v, "_backward_hooks", None)
+    )
+
+
+def _is_lp_grad_observed(lp_ref, lp_id, lp_ptr=0):
+    if lp_ptr and jt.core._any_active_grad_target_ptrs([lp_ptr]):
+        return True
+    if lp_ptr:
+        retained = _get_retained_var_ptrs()
+        if retained is not None and lp_ptr in retained:
+            return True
+    from jittor._core import hooks as _hooks_mod
+    hooked_ids = getattr(_hooks_mod, "_HOOKED_VAR_IDS", None)
+    if hooked_ids is not None and lp_id in hooked_ids:
+        return True
+    import sys
+    ag_mod = sys.modules.get("jittor.compat.torch.autograd")
+    if ag_mod is not None:
+        is_target = getattr(ag_mod, "is_active_grad_target", None)
+        if is_target is not None and is_target(lp_id):
+            return True
+    lp = lp_ref() if lp_ref is not None else None
+    if lp is not None and _has_grad_observer(lp):
+        return True
+    return False
+
+
+def _snapshot_storage_ver(v):
+    if not isinstance(v, jt.Var):
+        return None
+    v._resolve_dynamic_layout_if_needed()
+    return tuple(v._saved_storage_version())
+
+
+def _collect_saved_version_checks(*tensors):
+    checks = []
+    seen = set()
+    for t in tensors:
+        if not isinstance(t, jt.Var):
+            continue
+        for cand in (t, t._view_base_object() if t._is_view() else None):
+            if isinstance(cand, jt.Var) and cand.id not in seen:
+                seen.add(cand.id)
+                checks.append((cand, _snapshot_storage_ver(cand)))
+    return tuple(checks)
+
+
+def _assert_saved_versions_intact(checks):
+    for t, ver in checks:
+        if ver is not None and tuple(t._saved_storage_version()) != ver:
+            raise RuntimeError(
+                "one of the variables needed for gradient computation "
+                "has been modified by an inplace operation"
+            )
+
+
+def _collect_weak_saved_version_checks(*tensors):
+    import weakref
+    checks = []
+    seen = set()
+    for t in tensors:
+        if not isinstance(t, jt.Var):
+            continue
+        for cand in (t, t._view_base_object() if t._is_view() else None):
+            if isinstance(cand, jt.Var) and cand.id not in seen:
+                seen.add(cand.id)
+                try:
+                    ref = weakref.ref(cand)
+                except TypeError:
+                    continue
+                checks.append((ref, _snapshot_storage_ver(cand)))
+    return tuple(checks)
+
+
+def _assert_weak_saved_versions_intact(checks):
+    for ref, ver in checks:
+        t = ref()
+        if t is not None and ver is not None and tuple(t._saved_storage_version()) != ver:
+            raise RuntimeError(
+                "one of the variables needed for gradient computation "
+                "has been modified by an inplace operation"
+            )
+
+
+class _FusedLogSoftmaxGather(jt.Function):
+    """Fused K=1 ``log_softmax(src, -1).gather(-1, idx)`` preserving ``lp`` and ``src`` autograd semantics."""
+
+    def __init__(self, orig_lp, src_orig, out_shape, lp_shape, lp_dtype, idx_orig, idx_flat_orig, src_shape, n, c):
+        import weakref
+        try:
+            self.orig_lp_ref = weakref.ref(orig_lp)
+        except TypeError:
+            self.orig_lp_ref = None
+        self.lp_id = orig_lp.id
+        self.lp_ptr = orig_lp.var_ptr
+        self.out_shape = tuple(int(d) for d in out_shape)
+        self.lp_shape = tuple(int(d) for d in lp_shape)
+        self.lp_dtype = lp_dtype
+        self.idx_orig = idx_orig
+        self.src_shape = tuple(int(d) for d in src_shape)
+        self.n = int(n)
+        self.c = int(c)
+        # PyTorch LogSoftmaxBackward saves lp (not src) and GatherBackward saves idx.
+        # Track orig_lp and idx as fatal version checks, and snapshot src_orig separately:
+        # when src_orig is mutated in-place after forward, Jittor saved_storage_readers
+        # auto-materializes pending lp from pre-mutation src before the overwrite, so
+        # grad() can fall back to lp_taped cleanly with zero extra VRAM on the hot path.
+        self._saved_ver_checks = _collect_saved_version_checks(
+            orig_lp, idx_orig, idx_flat_orig
+        )
+        self._src_ver_snap = _collect_saved_version_checks(src_orig)
+
+    def execute(self, lp_taped, src_taped, idx_flat):
+        self._saved_src = src_taped
+        self._idx_flat = idx_flat
+        src_leaf = src_taped.detach()
+        src_leaf.start_grad()
+        ce = _BACKEND_CROSS_ENTROPY(
+            src_leaf.reshape((self.n, self.c)),
+            idx_flat,
+            False, 0, 0, False,
+        )
+        if ce is None:
+            raise RuntimeError("fused cross_entropy kernel unavailable")
+        self._ce_out = ce
+        self._ce_src_leaf = src_leaf
+        return (-ce).reshape(self.out_shape)
+
+    def grad(self, grad_out):
+        if grad_out is None:
+            return None, None, None
+        _assert_saved_versions_intact(self._saved_ver_checks)
+        src_mutated = any(
+            ver is not None and tuple(t._saved_storage_version()) != ver
+            for t, ver in self._src_ver_snap
+        )
+        if src_mutated or _is_lp_grad_observed(self.orig_lp_ref, self.lp_id, self.lp_ptr):
+            g = grad_out if grad_out.dtype == self.lp_dtype else grad_out.cast(self.lp_dtype)
+            base_zeros = jt.zeros(self.lp_shape, dtype=self.lp_dtype)
+            grad_lp = base_zeros.scatter(-1, self.idx_orig, g)
+            return grad_lp, None, None
+        import sys
+        ag_mod = sys.modules.get("jittor.compat.torch.autograd")
+        cg = ag_mod._backward_create_graph.get() if ag_mod is not None else None
+        need_graph = (cg is True) or (cg is None and (not jt.flags.no_grad) and grad_out.requires_grad)
+        if need_graph:
+            # Analytic K=1 VJP ``scatter(0, idx, g) - softmax(src) * g`` keeps full
+            # differentiability w.r.t. both ``src`` and ``grad_out`` (even when
+            # ``grad_out`` is a constant ones seed under ``create_graph=True``)
+            # without calling nested ``jt.grad`` on ``self._saved_src`` (so any
+            # tensor hook on ``self._saved_src`` fires exactly once).
+            with jt.enable_grad():
+                p = _BACKEND_SOFTMAX(self._saved_src, -1, False)
+                if p is None:
+                    p = jt.nn.softmax(self._saved_src, dim=-1)
+                g = grad_out if grad_out.dtype == self._saved_src.dtype else grad_out.cast(self._saved_src.dtype)
+                grad_lp = jt.zeros_like(self._saved_src).scatter(-1, self.idx_orig, g)
+                g_src = grad_lp - p * g
+            return None, g_src, None
+        g_flat = -grad_out.reshape((self.n,))
+        with jt.enable_grad():
+            g_src = jt.grad((self._ce_out * g_flat).sum(), self._ce_src_leaf, retain_graph=True)
+        g_src.stop_grad()
+        return None, g_src.reshape(self.src_shape), None
+
+
+def _match_pending_log_softmax_gather(x, dim, index):
+    if jt.flags.amp_reg:
+        return None
+    if not (isinstance(x, jt.Var) and isinstance(index, jt.Var)):
+        return None
+    if x.ndim < 2 or index.ndim != x.ndim or dim != x.ndim - 1:
+        return None
+    if _dtype_name(x.dtype) not in _SLS_DTYPE_IDS:
+        return None
+    if _dtype_name(index.dtype) not in ("int64", "int32"):
+        return None
+    if int(index.numel()) <= 0:
+        return None
+    k = int(index.shape[-1])
+    if k <= 0 or k > 64:
+        return None
+    for d in range(x.ndim - 1):
+        if int(index.shape[d]) != int(x.shape[d]):
+            return None
+    from jittor.backends.cuda.kernels.nn.softmax_cuda import lookup_pending_log_softmax_with_grad
+    src, lp_req_grad = lookup_pending_log_softmax_with_grad(x)
+    if src is None:
+        return None
+    if (src.placement_backend != 1 or index.placement_backend != 1
+            or src.device_id != index.device_id or not src._storage_is_contiguous()):
+        return None
+    need_grad = (not jt.flags.no_grad) and lp_req_grad and (not x.is_stop_grad()) and (not src.is_stop_grad())
+    if need_grad:
+        import sys
+        ag_mod = sys.modules.get("jittor.compat.torch.autograd")
+        if ag_mod is not None and ag_mod._backward_create_graph.get() is True:
+            return None
+    if k > 1 and need_grad:
+        return None
+    if need_grad and _has_grad_observer(x):
+        return None
+    return (src, need_grad)
+
+
+_GATHER_BOUNDS_CHECK_HEADER = _GATHER_FAULT_HEADER + r"""
+
+template <typename IdxT>
+__global__ __launch_bounds__(256) static void jt_validate_gather_idx_k(
+    const IdxT* __restrict__ inp,
+    IdxT* __restrict__ outp,
+    int64_t numel,
+    int64_t C,
+    int orig_dim,
+    jittor::IndexFault* fault
+) {
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t i = idx; i < numel; i += stride) {
+        const IdxT raw = inp[i];
+        const int64_t t = static_cast<int64_t>(raw);
+        if (t < 0 || t >= C) {
+            jt_gather_trap_oob(t, C, orig_dim, fault);
+        }
+        outp[i] = raw;
+    }
+}
+"""
+
+_GATHER_BOUNDS_CHECK_SRC = """
+const int64_t numel = (int64_t)data.at("numel");
+const int64_t C = (int64_t)data.at("C");
+const int orig_dim = (int)data.at("dim");
+if (numel <= 0) return;
+const int threads = 256;
+const int blocks = (int)std::min<int64_t>((numel + threads - 1) / threads, 65535);
+jittor::IndexFault* fault = jittor::device_index_fault();
+jt_validate_gather_idx_k<in0_type><<<blocks, threads>>>(
+    in0_p, out0_p, numel, C, orig_dim, fault);
+checkCudaErrors(cudaGetLastError());
+"""
+
+
+class _AssertIndexVersionOnGrad(jt.Function):
+    """Preserve original gather-index storage-version checks when bounds validation copies indices."""
+
+    def __init__(self, idx_orig):
+        self._idx_ver_checks = _collect_saved_version_checks(idx_orig)
+
+    def execute(self, y):
+        return y
+
+    def grad(self, grad_out):
+        _assert_saved_versions_intact(self._idx_ver_checks)
+        return grad_out
+
+
+def _is_torch_tensor(v):
+    return isinstance(v, jt.Var) and type(v) is not jt.Var
+
+
+def _validate_torch_gather_idx(index, c, dim):
+    ic = index if index._storage_is_contiguous() else index.contiguous()
+    out = jt.code(
+        ic.shape,
+        ic.dtype,
+        [ic],
+        data={"numel": int(ic.numel()), "C": int(c), "dim": int(dim)},
+        cuda_header=_GATHER_BOUNDS_CHECK_HEADER,
+        cuda_src=_GATHER_BOUNDS_CHECK_SRC,
+        backend="cuda",
+    ).stop_grad()
+    if jt.flags.keep_graph == 2:
+        from jittor._runtime.step_capture import _remember_pure_code
+        out = _remember_pure_code(out)
+    return out
+
+
+def _is_pending_log_softmax_gather_cuda(x, dim, index):
+    if not (isinstance(x, jt.Var) and isinstance(index, jt.Var)):
+        return False
+    if x.ndim < 2 or index.ndim != x.ndim or dim != x.ndim - 1:
+        return False
+    if _dtype_name(index.dtype) not in ("int64", "int32"):
+        return False
+    if int(index.numel()) <= 0:
+        return False
+    if (x.placement_backend != 1 or index.placement_backend != 1
+            or x.device_id != index.device_id):
+        return False
+    from jittor.backends.cuda.kernels.nn.softmax_cuda import lookup_pending_log_softmax_with_grad
+    src, _ = lookup_pending_log_softmax_with_grad(x)
+    return src is not None
+
+
+def _is_torch_cuda_gather_bounds_target(x, dim, index):
+    if not (_is_torch_tensor(x) and isinstance(index, jt.Var)):
+        return False
+    if x.ndim < 1 or index.ndim != x.ndim or dim < 0 or dim >= x.ndim:
+        return False
+    if _dtype_name(index.dtype) not in ("int64", "int32"):
+        return False
+    if int(index.numel()) <= 0:
+        return False
+    if (x.placement_backend != 1 or index.placement_backend != 1
+            or x.device_id != index.device_id):
+        return False
+    return True
+
+
+def _supports_last_dim_broadcast_gather(x, dim, index):
     if jt.flags.amp_reg:
         return False
     if not (isinstance(x, jt.Var) and isinstance(index, jt.Var)):
@@ -260,7 +839,7 @@ def _supports_gather_cuda(x, dim, index):
         return False
     dname = _dtype_name(x.dtype)
     if _output_requires_grad(x):
-        if dname != "float32" or x.ndim != 3:
+        if dname != "float32" or x.ndim != 3 or x.is_finished:
             return False
     elif dname not in _GATHER_DTYPES:
         return False
@@ -279,72 +858,164 @@ def _supports_gather_cuda(x, dim, index):
         return False
     _, _, _, rows_per_group, mode_tag = unwrapped
     # Plain contiguous last-dim gathers belong to zero-JIT precompiled fast_gather,
-    # except 3D FP32 gathers which feed downstream DeBERTa relative-bias masked-softmax fusion.
+    # except 3D FP32 gathers with out_cols >= 16 which feed downstream DeBERTa
+    # relative-bias masked-softmax fusion.
     if mode_tag == 1 and rows_per_group == 0:
-        return x.ndim == 3 and _dtype_name(x.dtype) == "float32"
+        return x.ndim == 3 and _dtype_name(x.dtype) == "float32" and int(index.shape[-1]) >= 16
     return True
+
+
+def _supports_gather_cuda(x, dim, index):
+    if not isinstance(x, jt.Var):
+        return False
+    if dim < 0:
+        dim += x.ndim
+    if _is_pending_log_softmax_gather_cuda(x, dim, index):
+        return True
+    if _is_torch_cuda_gather_bounds_target(x, dim, index):
+        return True
+    return _supports_last_dim_broadcast_gather(x, dim, index)
 
 
 @optional_kernel("tensor.gather", _CUDA_BACKENDS, supports=_supports_gather_cuda)
 def _gather_last_dim_cuda(x, dim, index):
-    unwrapped = _unwrap_last_dim_index(index)
-    if unwrapped is None:
+    # Direct backend calls can bypass the public gather normalizer. Never
+    # publish a negative axis to IndexFault (dim == -1 means no fault).
+    dim = int(dim)
+    if dim < 0:
+        dim += x.ndim
+    matched = _match_pending_log_softmax_gather(x, dim, index)
+    if matched is not None:
+        src, need_grad = matched
+        k = int(index.shape[-1])
+        c = int(src.shape[-1])
+        n = int(src.numel()) // c
+        if k == 1:
+            idx_flat = (index if index._storage_is_contiguous() else index.contiguous()).reshape((n,))
+            if not need_grad:
+                with jt.no_grad():
+                    ce = _BACKEND_CROSS_ENTROPY(
+                        src.reshape((n, c)),
+                        idx_flat,
+                        False, 0, 0, False,
+                    )
+                if ce is not None:
+                    res = (-ce).reshape(index.shape)
+                    res.stop_grad()
+                    return res
+            else:
+                fn = _FusedLogSoftmaxGather(
+                    orig_lp=x,
+                    src_orig=src,
+                    out_shape=index.shape,
+                    lp_shape=x.shape,
+                    lp_dtype=x.dtype,
+                    idx_orig=index,
+                    idx_flat_orig=idx_flat,
+                    src_shape=src.shape,
+                    n=n,
+                    c=c,
+                )
+                return fn(x, src, idx_flat)
+        if not need_grad:
+            xc = src if src._storage_is_contiguous() else src.contiguous()
+            ic = index if index._storage_is_contiguous() else index.contiguous()
+            dtype_id = _SLS_DTYPE_IDS[_dtype_name(xc.dtype)]
+            threads = 512 if c >= 4096 else 256
+            return jt.code(
+                ic.shape,
+                xc.dtype,
+                [xc, ic],
+                data={"N": int(n), "C": int(c), "K": int(k), "dim": int(dim)},
+                cuda_header=_SELECTIVE_LOG_SOFTMAX_K_HEADER,
+                cuda_src=_sls_k_fwd_src(dtype_id, 0, threads),
+                backend="cuda",
+            ).stop_grad()
         return None
-    base_idx, row_stride, param_h, rows_per_group, mode_tag = unwrapped
-    out_shape = tuple(int(d) for d in index.shape)
-    src_cols = int(x.shape[-1])
-    out_cols = out_shape[-1]
-    outer = 1
-    for d in out_shape[:-1]:
-        outer *= d
+    is_pending_ls = _is_pending_log_softmax_gather_cuda(x, dim, index)
+    if not is_pending_ls and _supports_last_dim_broadcast_gather(x, dim, index):
+        unwrapped = _unwrap_last_dim_index(index)
+        if unwrapped is not None:
+            base_idx, row_stride, param_h, rows_per_group, mode_tag = unwrapped
+            out_shape = tuple(int(d) for d in index.shape)
+            src_cols = int(x.shape[-1])
+            out_cols = out_shape[-1]
+            outer = 1
+            for d in out_shape[:-1]:
+                outer *= d
 
-    if mode_tag == 1 and rows_per_group == 0:
-        mode = 0
-        param1 = out_cols
-        param2 = 0
-    elif mode_tag == 1:
-        mode = 1
-        param1 = row_stride
-        param2 = rows_per_group
-    else:
-        mode = 2
-        param1 = param_h
-        param2 = rows_per_group
+            if mode_tag == 1 and rows_per_group == 0:
+                mode = 0
+                param1 = out_cols
+                param2 = 0
+            elif mode_tag == 1:
+                mode = 1
+                param1 = row_stride
+                param2 = rows_per_group
+            else:
+                mode = 2
+                param1 = param_h
+                param2 = rows_per_group
 
-    is_f32 = _dtype_name(x.dtype) == "float32"
-    if _output_requires_grad(x):
-        out = x.getitem(('i0', 'i1', index))
-        if is_f32 and len(out_shape) == 3 and mode in (0, 1):
-            _record_pending_gather(out, x, base_idx, (mode, param1, param2), out_shape)
-        return out
-    out = jt.code(
-        out_shape,
-        x.dtype,
-        [x, base_idx],
-        data={
-            "outer": int(outer),
-            "src_cols": int(src_cols),
-            "out_cols": int(out_cols),
-            "param1": int(param1),
-            "param2": int(param2),
-        },
-        cuda_header=_GATHER_LAST_DIM_HEADER,
-        cuda_src=_gather_last_dim_src(mode, is_f32),
-    ).stop_grad()
-    if jt.flags.keep_graph == 2:
-        from jittor._runtime.step_capture import _remember_pure_code
-        out = _remember_pure_code(out)
-    # Record 3D float32 last-dim gathers for downstream relative-bias masked softmax fusion.
-    if is_f32 and len(out_shape) == 3 and mode in (0, 1):
-        _record_pending_gather(out, x, base_idx, (mode, param1, param2), out_shape)
-    return out
+            is_f32 = _dtype_name(x.dtype) == "float32"
+            is_torch = _is_torch_tensor(x)
+            if _output_requires_grad(x):
+                idx_eff = _validate_torch_gather_idx(index, src_cols, dim) if is_torch else index
+                out = x.getitem(('i0', 'i1', idx_eff))
+                if is_torch:
+                    # The getitem saves the checked copy. Keep the original index
+                    # version on the public edge, including expanded index views.
+                    out = _AssertIndexVersionOnGrad(index)(out)
+                if is_f32 and len(out_shape) == 3 and mode in (0, 1):
+                    _record_pending_gather(out, x, base_idx, (mode, param1, param2), out_shape)
+                return out
+            out = jt.code(
+                out_shape,
+                x.dtype,
+                [x, base_idx],
+                data={
+                    "outer": int(outer),
+                    "src_cols": int(src_cols),
+                    "out_cols": int(out_cols),
+                    "param1": int(param1),
+                    "param2": int(param2),
+                    "dim": int(dim),
+                },
+                cuda_header=_GATHER_LAST_DIM_HEADER,
+                cuda_src=_gather_last_dim_src(mode, is_f32, 1 if is_torch else 0),
+            ).stop_grad()
+            if jt.flags.keep_graph == 2:
+                from jittor._runtime.step_capture import _remember_pure_code
+                out = _remember_pure_code(out)
+            # Record 3D float32 last-dim gathers for downstream relative-bias masked softmax fusion.
+            if is_f32 and len(out_shape) == 3 and mode in (0, 1):
+                _record_pending_gather(out, x, base_idx, (mode, param1, param2), out_shape)
+            return out
+    if is_pending_ls or _is_torch_cuda_gather_bounds_target(x, dim, index):
+        # Enforce Torch [0, C) gather bounds independently of pending-expression
+        # recognition, materialization, dim, index count, dtype, and grad mode.
+        idx_checked = _validate_torch_gather_idx(index, int(x.shape[dim]), int(dim))
+        same_non_dim = all(
+            int(index.shape[a]) == int(x.shape[a]) for a in range(x.ndim) if a != dim
+        )
+        res = None
+        if same_non_dim:
+            res = _BACKEND_GATHER(x, idx_checked, dim, 0)
+        if res is None:
+            indexes = [f"i{i}" for i in range(index.ndim)]
+            indexes[dim] = idx_checked
+            res = x.getitem(tuple(indexes))
+        if (not jt.flags.no_grad) and (not x.is_stop_grad()) and (not res.is_stop_grad()):
+            res = _AssertIndexVersionOnGrad(index)(res)
+        return res
+    return None
 
 
 # ---------------------------------------------------------------------------
 # Fused Relative-Bias Gather + Scale + Add + Masked-Fill + Softmax (FP32 CUDA)
 # ---------------------------------------------------------------------------
 
-_FUSED_MASKED_SOFTMAX_HEADER = r"""
+_FUSED_MASKED_SOFTMAX_HEADER = _GATHER_FAULT_HEADER + r"""
 #include <math.h>
 #include <stdint.h>
 
@@ -476,7 +1147,7 @@ __global__ __launch_bounds__(THREADS) static void jt_fused_2gather_masked_softma
         int s1_mode, int s2_mode,
         int64_t ms0, int64_t ms1, int64_t ms2, int64_t ms3,
         float fill_val,
-        bool invert_mask) {
+        bool invert_mask, bool torch_bounds, jittor::IndexFault* fault) {
     const int64_t row_id = (int64_t)blockIdx.x;
     const int64_t bh = row_id / L;
     const int64_t i = row_id - bh * L;
@@ -500,22 +1171,24 @@ __global__ __launch_bounds__(THREADS) static void jt_fused_2gather_masked_softma
         const int64_t j = (int64_t)it * THREADS + threadIdx.x;
         if (j < L) {
             const bool is_masked = jt_eval_mask(mask, b, h, i, j, ms0, ms1, ms2, ms3, invert_mask);
+            const int64_t r1 = T1 ? j : i;
+            const int64_t c1 = T1 ? i : j;
+            int64_t k1 = static_cast<int64_t>(idx1_base[r1 * L + c1]);
+            if (torch_bounds && (k1 < 0 || k1 >= S1)) jt_gather_trap_oob(k1, S1, 2, fault);
+            const int64_t r2 = T2 ? j : i;
+            const int64_t c2 = T2 ? i : j;
+            int64_t k2 = static_cast<int64_t>(idx2_base[r2 * L + c2]);
+            if (torch_bounds && (k2 < 0 || k2 >= S2)) jt_gather_trap_oob(k2, S2, 2, fault);
             float v;
             if (is_masked) {
                 v = fill_val;
             } else {
                 v = row_base[j];
                 // Term 1
-                const int64_t r1 = T1 ? j : i;
-                const int64_t c1 = T1 ? i : j;
-                int64_t k1 = static_cast<int64_t>(idx1_base[r1 * L + c1]);
                 if (k1 < 0) k1 += S1;
                 const float g1 = (k1 >= 0 && k1 < S1) ? __ldg(raw1_bh + r1 * S1 + k1) : 0.0f;
                 const float t1 = div1 ? (g1 / sc1) : (g1 * sc1);
                 // Term 2
-                const int64_t r2 = T2 ? j : i;
-                const int64_t c2 = T2 ? i : j;
-                int64_t k2 = static_cast<int64_t>(idx2_base[r2 * L + c2]);
                 if (k2 < 0) k2 += S2;
                 const float g2 = (k2 >= 0 && k2 < S2) ? __ldg(raw2_bh + r2 * S2 + k2) : 0.0f;
                 const float t2 = div2 ? (g2 / sc2) : (g2 * sc2);
@@ -566,7 +1239,7 @@ __global__ __launch_bounds__(256) static void jt_fused_2gather_masked_softmax_ti
         int s1_mode, int s2_mode,
         int64_t ms0, int64_t ms1, int64_t ms2, int64_t ms3,
         float fill_val,
-        bool invert_mask) {
+        bool invert_mask, bool torch_bounds, jittor::IndexFault* fault) {
     extern __shared__ float smem[];
     const int64_t n_tiles = (L + 15) >> 4;
     const int64_t bh = (int64_t)blockIdx.x / n_tiles;
@@ -588,6 +1261,7 @@ __global__ __launch_bounds__(256) static void jt_fused_2gather_masked_softmax_ti
         float* __restrict__ smem_row = smem + i_off * L;
         for (int64_t j = j_lane; j < L; j += 16) {
             int64_t k2 = static_cast<int64_t>(idx2_base[j * L + i]);
+            if (torch_bounds && (k2 < 0 || k2 >= S2)) jt_gather_trap_oob(k2, S2, 2, fault);
             if (k2 < 0) k2 += S2;
             const float g2 = (k2 >= 0 && k2 < S2) ? __ldg(raw2_bh + j * S2 + k2) : 0.0f;
             smem_row[j] = div2 ? (g2 / sc2) : (g2 * sc2);
@@ -619,11 +1293,12 @@ __global__ __launch_bounds__(256) static void jt_fused_2gather_masked_softmax_ti
             const int64_t j = (int64_t)it * 32 + lane;
             if (j < L) {
                 const bool is_masked = jt_eval_mask(mask, b, h, i, j, ms0, ms1, ms2, ms3, invert_mask);
+                int64_t k1 = static_cast<int64_t>(idx1_row[j]);
+                if (torch_bounds && (k1 < 0 || k1 >= S1)) jt_gather_trap_oob(k1, S1, 2, fault);
                 float v;
                 if (is_masked) {
                     v = fill_val;
                 } else {
-                    int64_t k1 = static_cast<int64_t>(idx1_row[j]);
                     if (k1 < 0) k1 += S1;
                     const float g1 = (k1 >= 0 && k1 < S1) ? __ldg(raw1_row + k1) : 0.0f;
                     const float t1 = div1 ? (g1 / sc1) : (g1 * sc1);
@@ -931,7 +1606,7 @@ def _fused_masked_softmax_src(threads, max_items):
     if (rows <= 0 || L <= 0) return;
     jt_fused_masked_softmax_f32_k<{threads}, {max_items}, in1_type><<<(int)rows, {threads}, 0, cudaStreamPerThread>>>(
         in0_p, in1_p, out0_p, H, L, ms0, ms1, ms2, ms3, fill_val, invert_mask);
-    CHECK(0 == cudaGetLastError());
+    checkCudaErrors(cudaGetLastError());
     """
 
 
@@ -959,8 +1634,9 @@ def _fused_2gather_masked_softmax_tiled_src(max_w, b1, b2):
     const size_t smem_bytes = (size_t)(16 * L) * sizeof(float);
     jt_fused_2gather_masked_softmax_tiled_f32_k<{max_w}, in2_type, in4_type, in5_type, {b1}, {b2}><<<blocks, 256, smem_bytes, cudaStreamPerThread>>>(
         in0_p, in1_p, in2_p, in3_p, in4_p, in5_p, in6_p, in7_p, out0_p,
-        H, L, S1, S2, scale1_host, scale2_host, s1_mode, s2_mode, ms0, ms1, ms2, ms3, fill_val, invert_mask);
-    CHECK(0 == cudaGetLastError());
+        H, L, S1, S2, scale1_host, scale2_host, s1_mode, s2_mode, ms0, ms1, ms2, ms3, fill_val, invert_mask,
+        data.at("torch_bounds") != 0, data.at("torch_bounds") ? jittor::device_index_fault() : nullptr);
+    checkCudaErrors(cudaGetLastError());
     """
 
 
@@ -985,8 +1661,9 @@ def _fused_2gather_masked_softmax_src(threads, max_items, b1, t1, b2, t2):
     if (rows <= 0 || L <= 0) return;
     jt_fused_2gather_masked_softmax_f32_k<{threads}, {max_items}, in2_type, in4_type, in5_type, {b1}, {t1}, {b2}, {t2}><<<(int)rows, {threads}, 0, cudaStreamPerThread>>>(
         in0_p, in1_p, in2_p, in3_p, in4_p, in5_p, in6_p, in7_p, out0_p,
-        H, L, S1, S2, scale1_host, scale2_host, s1_mode, s2_mode, ms0, ms1, ms2, ms3, fill_val, invert_mask);
-    CHECK(0 == cudaGetLastError());
+        H, L, S1, S2, scale1_host, scale2_host, s1_mode, s2_mode, ms0, ms1, ms2, ms3, fill_val, invert_mask,
+        data.at("torch_bounds") != 0, data.at("torch_bounds") ? jittor::device_index_fault() : nullptr);
+    checkCudaErrors(cudaGetLastError());
     """
 
 
@@ -1070,6 +1747,7 @@ def try_fused_masked_gather_softmax(a):
                     data={
                         "H": int(H), "L": int(L),
                         "S1": int(raw1.shape[-1]), "S2": int(raw2.shape[-1]),
+                        "torch_bounds": int(_is_torch_tensor(a)),
                         "rows": int(rows),
                         "scale1_host": float(s1_host), "scale2_host": float(s2_host),
                         "s1_mode": int(s1_mode), "s2_mode": int(s2_mode),
@@ -1136,7 +1814,7 @@ __global__ __launch_bounds__(128, 4) static void jt_fused_2bmm_gather_masked_sof
         int s0_mode, int s1_mode, int s2_mode,
         int64_t ms0, int64_t ms1, int64_t ms2, int64_t ms3,
         float fill_val,
-        bool invert_mask) {
+        bool invert_mask, bool torch_bounds, jittor::IndexFault* fault) {
     constexpr int COLS_PER_BLK = 128 / SUB;
     const int tid = threadIdx.x;
     const int lane = tid & (SUB - 1);
@@ -1181,10 +1859,16 @@ __global__ __launch_bounds__(128, 4) static void jt_fused_2bmm_gather_masked_sof
         float p0 = 0.0f;
         float p1 = 0.0f;
         float p2 = 0.0f;
+        // Validate even masked positions. This relative-attention kernel
+        // treats positive out-of-table positions as zero padding.
+        int64_t k1 = valid_j ? static_cast<int64_t>(idx1_row[j]) : 0;
+        int64_t k2 = valid_j ? static_cast<int64_t>(idx2_base[(int64_t)j * L + i]) : 0;
+        if (torch_bounds) {
+            if (k1 < 0) jt_gather_trap_oob(k1, S1, 2, fault);
+            if (k2 < 0) jt_gather_trap_oob(k2, S2, 2, fault);
+        }
         if (valid_j && !is_masked && lane < D4) {
-            int64_t k1 = static_cast<int64_t>(idx1_row[j]);
             if (k1 < 0) k1 += S1;
-            int64_t k2 = static_cast<int64_t>(idx2_base[(int64_t)j * L + i]);
             if (k2 < 0) k2 += S2;
             const float4 a2_v = __ldg(A2_4 + (int64_t)j * D4 + lane);
             if constexpr (FUSE_C2C != 0) {
@@ -1660,21 +2344,6 @@ def _get_retained_var_ptrs():
     return {t.var_ptr for t in retained.values()}
 
 
-_ACTIVE_RETAINED_PTRS = None
-
-
-def _has_grad_observer(v):
-    if _ACTIVE_RETAINED_PTRS is not None and v.var_ptr in _ACTIVE_RETAINED_PTRS:
-        return True
-    return bool(
-        getattr(v, "_jittor_gradient_hooks", None)
-        or getattr(v, "_backward_hooks", None)
-        or getattr(v, "_retains_grad", False)
-        or getattr(v, "retains_grad", False)
-        or getattr(v, "_torch_retains_grad", False)
-    )
-
-
 def _is_bypassable_intermediate(v):
     return (not v.is_finished) and (not _has_grad_observer(v)) and (not v.is_backward_leaf)
 
@@ -2146,6 +2815,8 @@ def _match_fused_2bmm_gather_masked_softmax_train_impl(a):
         "b2_shape": tuple(int(d) for d in B2.shape),
         "same_idx": int(ib1 == 1 and ib2 == 1 and S1 == S2 and idx1.var_ptr == idx2.var_ptr),
         "bypassed_ptrs": tuple(uniq_bp_ptrs),
+        # Fused backward reads the compact indices directly, bypassing gather's version checks.
+        "index_versions": _collect_saved_version_checks(idx1, idx2) if _is_torch_tensor(a) else (),
     }
     # Positional args to CodeSoftmax: logical masked_logits input `a` first
     # (lazy via Tapes _no_input_storage, never materialized in forward, only
@@ -2189,8 +2860,9 @@ def _fused_2bmm_train_fwd_src(sub, fuse_c2c, b1_sh, b2_sh, ib1, ib2):
             in8_p, in9_p, in10_p, out0_p,
             H, L, D4, S1, S2,
             s0_host, s1_host, s2_host, s0_mode, s1_mode, s2_mode,
-            ms0, ms1, ms2, ms3, fill_val, invert_mask);
-    CHECK(0 == cudaGetLastError());
+            ms0, ms1, ms2, ms3, fill_val, invert_mask,
+            data.at("torch_bounds") != 0, data.at("torch_bounds") ? jittor::device_index_fault() : nullptr);
+    checkCudaErrors(cudaGetLastError());
     """
 
 
@@ -2324,7 +2996,7 @@ def _fused_2bmm_train_bwd_src(sub, fuse_c2c, b1_sh, b2_sh, ib1, ib2, same_idx):
         H, L, D4, S2, s0_host, s2_host, s0_mode, s2_mode);
     {db1_block}
     {db2_block}
-    CHECK(0 == cudaGetLastError());
+    checkCudaErrors(cudaGetLastError());
     """
 
 
@@ -2346,6 +3018,7 @@ def run_fused_2bmm_gather_masked_softmax_fwd(spec, args):
             "H": int(spec["H"]), "L": int(spec["L"]), "D4": int(spec["D4"]),
             "S1": int(spec["S1"]), "S2": int(spec["S2"]),
             "rows": int(spec["BH"] * spec["L"]),
+            "torch_bounds": int(bool(spec["index_versions"])),
             "s0_host": float(spec["s0_host"]),
             "s1_host": float(spec["s1_host"]),
             "s2_host": float(spec["s2_host"]),
@@ -2370,6 +3043,7 @@ def run_fused_2bmm_gather_masked_softmax_bwd(spec, out, grad_out, saved_args):
     # saved_args holds args[1:] (all fused inputs excluding logical masked_logits args[0]).
     if grad_out is None:
         return (None,) * (len(saved_args) + 1)
+    _assert_saved_versions_intact(spec["index_versions"])
     bypassed_ptrs = spec.get("bypassed_ptrs", ())
     if bypassed_ptrs:
         retained_ptrs = _get_retained_var_ptrs()

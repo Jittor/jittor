@@ -3945,6 +3945,10 @@ PyObject* cuda_eager_gather(PyObject* x_obj, int dim, PyObject* idx_obj) {
     if (amp_reg || save_mem || profiler_enable || step_trace_active()
             || !is_fast_eager_accel_backend(accel_backend))
         Py_RETURN_NONE;
+    // Torch gather strictly requires 0 <= index < shape[dim] (no negative wrapping);
+    // route Torch tensors through the CUDA gather dispatcher that enforces [0, C) bounds.
+    if (accel_backend == BackendId::Cuda && Py_TYPE(x_obj) != &PyjtVarHolder.ht_type)
+        Py_RETURN_NONE;
     Var* x = nullptr;
     Var* idx = nullptr;
     int x_dev = -1;
@@ -4979,7 +4983,7 @@ PyObject* fast_functional_call(PyObject* state, PyObject* const* args,
                     }
                     bool sm_kernel_ok = sm_cache.ok;
                     if (dt_ok && dim_ok && dim == nd - 1 && xv->num > 0 && sm_len > 0
-                            && (sm_len <= 65536 || target_dt != ns_float32)
+                            && Kind == FOP_SOFTMAX && sm_len <= 4096
                             && !sm_masked_gather && !sm_short_attn
                             && (dt == ns_float32 || dt == ns_float16 || dt == ns_bfloat16)
                             && (target_dt == ns_float32 || target_dt == ns_float16 || target_dt == ns_bfloat16)

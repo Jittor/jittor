@@ -305,7 +305,7 @@ def _route(native, mean):
                 fast = _spatial_mean_cuda(x, keepdim=keep)
                 if fast is not None:
                     return fast
-        if (not mean and jt.flags.no_grad and is_var
+        if (not mean and is_var
                 and x.placement_backend == 1 and not x.is_finished
                 and x._producer_op() == "binary.multiply"):
             axis_spec = _single_axis_reduction(x.ndim, args, kwargs)
