@@ -163,14 +163,50 @@ void cuda_indexing_optimize(Op* op, NanoVector o_shape, string& src) {
         func->push_back("if (try_packed_slice_write<index_t>(out, data, vs, op, dp)) return;");
     }
     if (op->execution_backend() == BackendId::Cuda && jd_map["OP"] == "add"
-            && jd_map["Ti"] == "float32" && jd_map["Td"] == "float32"
             && !jd_map.count("CONST_VAL")
-            && jd_map["IDIM"] == "2" && jd_map["ODIM"] == "2"
-            && jd_map["BMASK"] == "3"
-            && jd_map["IV0"] == "0" && jd_map["IO0"] == "-1" && jd_map["VS0"] == "1"
-            && jd_map["IV1"] == "-1" && jd_map["IO1"] == "1"
-            && (jd_map["VST0"] == "int64" || jd_map["VST0"] == "int32")) {
-        func->push_back("if (try_fast_row_scatter_add<index_t, VST0>(out, data, vs.slices[0].var, op, dp, device_fault)) return;");
+            && jd_map["Ti"] == jd_map["Td"]
+            && (jd_map["Ti"] == "float32" || jd_map["Ti"] == "bfloat16" || jd_map["Ti"] == "float16")
+            && jd_map.count("IDIM") && jd_map.count("ODIM")
+            && jd_map.count("FOV") && jd_map.count("VD")
+            && jd_map.count("IV0") && jd_map.count("IO0") && jd_map.count("VS0")
+            && jd_map.count("VST0")
+            && (jd_map["VST0"] == "int64" || jd_map["VST0"] == "int32")
+            && jd_map["FOV"] == "0" && jd_map["IV0"] == "0" && jd_map["IO0"] == "-1") {
+        const int idim = std::stoi(jd_map["IDIM"]);
+        const int odim = std::stoi(jd_map["ODIM"]);
+        const int vd = std::stoi(jd_map["VD"]);
+        // SetitemOp::infer_shape merges adjacent trailing identity dims into one
+        // loop axis (marking merged dims with IVk == -2 and sharing IOk with the
+        // previous axis) and clears BMASK bits on singleton dims. Validate the
+        // optimized loop structure here; try_fast_row_scatter_add enforces exact
+        // physical shapes, contiguity, and full-identity trailing VarSlices.
+        bool row_scatter_ok = (idim >= 2 && odim >= 2 && vd >= 1 && vd <= 30 && odim > vd);
+        if (row_scatter_ok) {
+            const uint64_t expected_vs0 = (1ull << vd) - 1ull;
+            if (std::stoull(jd_map["VS0"]) != expected_vs0)
+                row_scatter_ok = false;
+        }
+        int next_io = vd;
+        for (int k = 1; row_scatter_ok && k < idim; ++k) {
+            const string iv_key = "IV" + S(k);
+            const string io_key = "IO" + S(k);
+            if (!jd_map.count(iv_key) || !jd_map.count(io_key)) {
+                row_scatter_ok = false;
+                break;
+            }
+            const string& iv = jd_map[iv_key];
+            const string& io = jd_map[io_key];
+            if (iv == "-1" && io == S(next_io)) {
+                ++next_io;
+            } else if (k > 1 && iv == "-2" && io == S(next_io - 1)) {
+                // Adjacent identity trailing dim merged by infer_shape.
+            } else {
+                row_scatter_ok = false;
+            }
+        }
+        if (row_scatter_ok && next_io == odim) {
+            func->push_back("if (try_fast_row_scatter_add<index_t, Ti, VST0>(out, data, vs, op, dp, vp0, device_fault)) return;");
+        }
     }
     int no = o_shape.size();
     STACK_ALLOC(KernelIR*, loops, no);
