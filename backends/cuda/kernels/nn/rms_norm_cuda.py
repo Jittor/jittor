@@ -7,7 +7,8 @@ from functools import lru_cache
 
 import jittor as jt
 from jittor._runtime.core_api import _output_requires_grad, _stop_grad_outputs
-from jittor._runtime.dispatch import backend_op, dispatch_context, native_rule, optional_kernel
+from jittor._runtime import dispatch as _dispatch_mod
+from jittor._runtime.dispatch import _NATIVE_DISPATCH_CONTEXT, backend_op, dispatch_context, native_rule, optional_kernel
 
 from ._inference import cached_source
 
@@ -881,13 +882,73 @@ def _is_wide_bfloat16_row(x):
     return x.ndim == 2 and x.shape[1] == 4096 and _jittor_dtype_name(x.dtype) == "bfloat16"
 
 
+_PARALLEL_LINEAR_MOD = None
+_NEOX_ROPE_CUDA_IMPL = None
+_CUDA_EXPLICIT_PB = None
+
+
+def _is_cuda_triplet_fast(x, a, b):
+    global _CUDA_EXPLICIT_PB
+    live_ctx = _dispatch_mod.dispatch_context
+    native_ctx = (dispatch_context is _NATIVE_DISPATCH_CONTEXT
+                  and live_ctx is _NATIVE_DISPATCH_CONTEXT)
+    if native_ctx:
+        cuda_pb = _CUDA_EXPLICIT_PB
+        if cuda_pb is not None:
+            x_pb = x.placement_backend
+            if (x_pb == cuda_pb and a.placement_backend == cuda_pb
+                    and b.placement_backend == cuda_pb):
+                x_dev = x.device_id
+                if x_dev >= 0 and a.device_id == x_dev and b.device_id == x_dev:
+                    return True
+    ctx_fn = dispatch_context if dispatch_context is not _NATIVE_DISPATCH_CONTEXT else live_ctx
+    try:
+        backend = ctx_fn(x, a, b).backend
+    except RuntimeError:
+        return False
+    if backend != "cuda":
+        return False
+    if (native_ctx and _CUDA_EXPLICIT_PB is None
+            and x.placement_backend >= 0
+            and a.placement_backend == x.placement_backend
+            and b.placement_backend == x.placement_backend
+            and x.device_id >= 0
+            and a.device_id == x.device_id
+            and b.device_id == x.device_id):
+        _CUDA_EXPLICIT_PB = x.placement_backend
+    return True
+
+
+def _active_packed_planner():
+    global _PARALLEL_LINEAR_MOD
+    mod = _PARALLEL_LINEAR_MOD
+    if mod is None:
+        from jittor.nn.functional import _parallel_linear as mod
+        _PARALLEL_LINEAR_MOD = mod
+    planner = mod._PLANNER.get()
+    if isinstance(planner, mod.PackedLinears) and planner.slices:
+        return planner
+    return None
+
+
+def _get_neox_rope_cuda_impl():
+    global _NEOX_ROPE_CUDA_IMPL
+    fn = _NEOX_ROPE_CUDA_IMPL
+    if fn is None:
+        from .rope_cuda import _neox_rope_cuda
+        fn = getattr(_neox_rope_cuda, "__wrapped__", _neox_rope_cuda)
+        _NEOX_ROPE_CUDA_IMPL = fn
+    return fn
+
+
 def _resolve_dense_view_layout(tensor, *, allow_packed=True):
     """Resolve a (possibly pending) strided view or PackedLinears slice to dense storage."""
     if not isinstance(tensor, jt.Var) or tensor.ndim < 1:
         return None
     shape = tuple(int(n) for n in tensor.shape)
     strides = tuple(int(s) for s in tensor._storage_strides())
-    if any(n <= 0 for n in shape) or strides[-1] != 1 or any(s < 0 for s in strides):
+    if (len(strides) != len(shape) or any(n <= 0 for n in shape)
+            or strides[-1] != 1 or any(s < 0 for s in strides)):
         return None
     root = tensor
     seen = set()
@@ -916,8 +977,8 @@ def _resolve_dense_view_layout(tensor, *, allow_packed=True):
     end = offset + sum((n - 1) * s for n, s in zip(shape, strides))
     if offset < 0 or end >= int(root.numel()):
         return None
-    if allow_packed:
-        from jittor.nn.functional._parallel_linear import lookup_packed_slice
+    if allow_packed and _active_packed_planner() is not None:
+        lookup_packed_slice = _PARALLEL_LINEAR_MOD.lookup_packed_slice
         packed_root = root
         packed_info = lookup_packed_slice(packed_root)
         pseen = set()
@@ -972,15 +1033,24 @@ def _resolve_dense_view_layout(tensor, *, allow_packed=True):
 
 
 _RMS_NORM_SRC = {}
+_RMS_NORM_LIVE_BY_PTR = {}
+_RMS_NORM_LIVE_TAGS = 0
 
 
 def _evict_rms_norm_src(var_ptr, entry):
+    global _RMS_NORM_LIVE_TAGS
+    if _RMS_NORM_LIVE_TAGS > 0:
+        _RMS_NORM_LIVE_TAGS -= 1
     if _RMS_NORM_SRC.get(var_ptr) is entry:
         _RMS_NORM_SRC.pop(var_ptr, None)
+    live = _RMS_NORM_LIVE_BY_PTR.get(var_ptr)
+    if live is not None and live[1] is entry:
+        _RMS_NORM_LIVE_BY_PTR.pop(var_ptr, None)
 
 
 def _tag_rms_norm_src(out, base, strides, offset, gamma, epsilon,
                       round_before_weight=False):
+    global _RMS_NORM_LIVE_TAGS
     try:
         base_ref = weakref.ref(base)
         gamma_ref = weakref.ref(gamma)
@@ -1002,10 +1072,14 @@ def _tag_rms_norm_src(out, base, strides, offset, gamma, epsilon,
         _RMS_NORM_SRC.pop(next(iter(_RMS_NORM_SRC)), None)
     _RMS_NORM_SRC[ptr] = entry
     try:
-        weakref.finalize(out, _evict_rms_norm_src, ptr, entry)
+        out_ref = weakref.ref(out)
         out._jt_rms_norm_src = entry
-    except TypeError:
+        weakref.finalize(out, _evict_rms_norm_src, ptr, entry)
+        _RMS_NORM_LIVE_BY_PTR[ptr] = (out_ref, entry)
+        _RMS_NORM_LIVE_TAGS += 1
+    except (TypeError, AttributeError):
         _RMS_NORM_SRC.pop(ptr, None)
+        _RMS_NORM_LIVE_BY_PTR.pop(ptr, None)
     return out
 
 
@@ -1038,9 +1112,10 @@ def _lookup_rms_norm_src(x):
     if x.is_finished:
         return None
     entry = getattr(x, "_jt_rms_norm_src", None)
-    resolved = _resolve_rms_entry(entry, stamp)
-    if resolved is not None:
-        return None if x.is_finished else resolved
+    if entry is not None:
+        resolved = _resolve_rms_entry(entry, stamp)
+        if resolved is not None:
+            return None if x.is_finished else resolved
     resolved = _resolve_rms_entry(_RMS_NORM_SRC.get(ptr), stamp)
     if resolved is not None:
         return None if x.is_finished else resolved
@@ -1068,7 +1143,8 @@ def _lookup_rms_norm_src(x):
                 and int(cand._storage_offset()) == int(cur._storage_offset())):
             cur_st = tuple(int(s) for s in cur._storage_strides())
             cand_st = tuple(int(s) for s in cand._storage_strides())
-            if cur_st[-1] == 1 and cand_st[-1] == 1:
+            if (len(cur_st) == len(cand_st) == cur.ndim and cur.ndim > 0
+                    and cur_st[-1] == 1 and cand_st[-1] == 1):
                 used = set()
                 inferred = []
                 ok = True
@@ -1091,7 +1167,13 @@ def _lookup_rms_norm_src(x):
         sstamp = (sptr, src._saved_storage_version())
         if cur.is_finished or src.is_finished:
             return None
-        sentry = _resolve_rms_entry(_RMS_NORM_SRC.get(sptr), sstamp)
+        sentry = _resolve_rms_entry(getattr(src, "_jt_rms_norm_src", None), sstamp)
+        if sentry is None:
+            sentry = _resolve_rms_entry(_RMS_NORM_SRC.get(sptr), sstamp)
+        if sentry is None:
+            live = _RMS_NORM_LIVE_BY_PTR.get(sptr)
+            if live is not None and live[0]() is not None:
+                sentry = _resolve_rms_entry(live[1], sstamp)
         if sentry is not None and len(sentry[2]) == len(axes):
             if cur.is_finished or src.is_finished:
                 return None
@@ -1118,37 +1200,46 @@ def _rms_norm_row_offset_expr(shape, strides, offset, use_int32=False):
     return " + ".join(indices) if indices else f"0{lit}"
 
 
-def _rms_norm_view_is_aligned_and_int32(shape, strides, offset):
+def _rms_norm_view_fits_int32(shape, strides, offset):
     rows = 1
     for d in shape[:-1]:
         rows *= d
     max_elem = offset + sum((d - 1) * s for d, s in zip(shape, strides))
-    use_int32 = (rows < (1 << 30)) and (max_elem < (1 << 30))
-    aligned8 = (offset % 8 == 0) and all(
-        (d <= 1 or s % 8 == 0) for d, s in zip(shape[:-1], strides[:-1])
-    )
-    return use_int32, aligned8
+    return rows < (1 << 30) and max_elem < (1 << 30)
+
+
+def _load_half8(ptr, raw, dtype="in0_type"):
+    """A DLPack base may itself be offset, even with storage_offset == 0."""
+    return f"""if ((reinterpret_cast<uintptr_t>({ptr}) & 15u) == 0) {{
+                {raw} = *reinterpret_cast<const uint4*>({ptr});
+            }} else {{
+                {dtype}* elements = reinterpret_cast<{dtype}*>(&{raw});
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) elements[k] = {ptr}[k];
+            }}"""
+
+
+def _load_float8(ptr, values):
+    return f"""float {values}[8];
+            if ((reinterpret_cast<uintptr_t>({ptr}) & 15u) == 0) {{
+                float4 a = *reinterpret_cast<const float4*>({ptr});
+                float4 b = *reinterpret_cast<const float4*>({ptr} + 4);
+                {values}[0] = a.x; {values}[1] = a.y; {values}[2] = a.z; {values}[3] = a.w;
+                {values}[4] = b.x; {values}[5] = b.y; {values}[6] = b.z; {values}[7] = b.w;
+            }} else {{
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) {values}[k] = {ptr}[k];
+            }}"""
 
 
 @lru_cache(maxsize=128)
 def _rms_norm_view_source(shape, strides, offset, round_before_weight=False):
     hidden = shape[-1]
-    use_int32, aligned8 = _rms_norm_view_is_aligned_and_int32(shape, strides, offset)
+    use_int32 = _rms_norm_view_fits_int32(shape, strides, offset)
     row_offset = _rms_norm_row_offset_expr(shape, strides, offset, use_int32=use_int32)
-    if aligned8:
-        load = f"""
+    load = f"""
                 const in0_type* src = x + ({row_offset}) + lane * 8;
-                raw = *reinterpret_cast<const uint4*>(src);"""
-    else:
-        load = f"""
-                const in0_type* src = x + ({row_offset}) + lane * 8;
-                if ((reinterpret_cast<uintptr_t>(src) & 15u) == 0) {{
-                    raw = *reinterpret_cast<const uint4*>(src);
-                }} else {{
-                    in0_type* elements = reinterpret_cast<in0_type*>(&raw);
-                    #pragma unroll
-                    for (int i = 0; i < 8; ++i) elements[i] = src[i];
-                }}"""
+                {_load_half8("src", "raw")}"""
     launch = r"""
     const long long rows = out0->num / %(hidden_size)d;
     constexpr int kRowsPerBlock = 128 / %(vec2_group)d;
@@ -1164,23 +1255,13 @@ def _rms_norm_view_source(shape, strides, offset, round_before_weight=False):
 def _rms_norm_dual_view_source(shape, strides, offset0, offset1, round_before_weight=False):
     hidden = shape[-1]
     vec2_n, _, vec2_group, _, _ = _vec_launch_params(hidden, 8)
-    use_int32_0, aligned8_0 = _rms_norm_view_is_aligned_and_int32(shape, strides, offset0)
-    use_int32_1, aligned8_1 = _rms_norm_view_is_aligned_and_int32(shape, strides, offset1)
+    use_int32_0 = _rms_norm_view_fits_int32(shape, strides, offset0)
+    use_int32_1 = _rms_norm_view_fits_int32(shape, strides, offset1)
     use_int32 = use_int32_0 and use_int32_1
-    aligned8 = aligned8_0 and aligned8_1
     base_row_off = _rms_norm_row_offset_expr(shape, strides, 0, use_int32=use_int32)
     lit = "" if use_int32 else "LL"
     rbw = 1 if round_before_weight else 0
-    if aligned8:
-        load_stmt = "raw = *reinterpret_cast<const uint4*>(src);"
-    else:
-        load_stmt = """if ((reinterpret_cast<uintptr_t>(src) & 15u) == 0) {
-                raw = *reinterpret_cast<const uint4*>(src);
-            } else {
-                in0_type* elements = reinterpret_cast<in0_type*>(&raw);
-                #pragma unroll
-                for (int i = 0; i < 8; ++i) elements[i] = src[i];
-            }"""
+    load_stmt = _load_half8("src", "raw")
     return f"""
     __global__ __launch_bounds__(128) static void rms_norm_dual_subwarp_2b(
             const in0_type* __restrict__ x,
@@ -1327,21 +1408,12 @@ def _rms_norm_interleaved_rope_source(shape, x_strides, x_offset, cos_strides, s
                                       round_before_weight=False):
     hidden = shape[-1]
     vec2_n, _, vec2_group, _, _ = _vec_launch_params(hidden, 8)
-    use_int32, aligned8 = _rms_norm_view_is_aligned_and_int32(shape, x_strides, x_offset)
+    use_int32 = _rms_norm_view_fits_int32(shape, x_strides, x_offset)
     x_row_off = _rms_norm_interleaved_rope_row_offset(shape, x_strides, x_offset, use_int32=use_int32)
     cos_row_off = _rms_norm_interleaved_rope_row_offset(shape, cos_strides, 0, use_int32=use_int32)
     sin_row_off = _rms_norm_interleaved_rope_row_offset(shape, sin_strides, 0, use_int32=use_int32)
     rbw = 1 if round_before_weight else 0
-    if aligned8:
-        load_stmt = "raw = *reinterpret_cast<const uint4*>(src);"
-    else:
-        load_stmt = """if ((reinterpret_cast<uintptr_t>(src) & 15u) == 0) {
-                raw = *reinterpret_cast<const uint4*>(src);
-            } else {
-                in0_type* elements = reinterpret_cast<in0_type*>(&raw);
-                #pragma unroll
-                for (int i = 0; i < 8; ++i) elements[i] = src[i];
-            }"""
+    load_stmt = _load_half8("src", "raw")
     return f"""
     __global__ __launch_bounds__(128) static void rms_norm_interleaved_rope_subwarp_2b(
             const in0_type* __restrict__ x,
@@ -1399,12 +1471,8 @@ def _rms_norm_interleaved_rope_source(shape, x_strides, x_offset, cos_strides, s
             }}
             const float* cp = reinterpret_cast<const float*>(cos_p) + ({cos_row_off}) + lane * 8;
             const float* sp = reinterpret_cast<const float*>(sin_p) + ({sin_row_off}) + lane * 8;
-            float4 c0 = *reinterpret_cast<const float4*>(cp);
-            float4 c1 = *reinterpret_cast<const float4*>(cp + 4);
-            float4 s0 = *reinterpret_cast<const float4*>(sp);
-            float4 s1 = *reinterpret_cast<const float4*>(sp + 4);
-            float cv[8] = {{c0.x, c0.y, c0.z, c0.w, c1.x, c1.y, c1.z, c1.w}};
-            float sv[8] = {{s0.x, s0.y, s0.z, s0.w, s1.x, s1.y, s1.z, s1.w}};
+            {_load_float8("cp", "cv")}
+            {_load_float8("sp", "sv")}
             uint4 outraw;
             out0_type* op = reinterpret_cast<out0_type*>(&outraw);
             #pragma unroll
@@ -1570,11 +1638,14 @@ def _rms_norm_cuda_code(x, gamma, epsilon, *, round_before_weight):
     if contract is None:
         return None
     hidden_size, threads, warps, epsilon_value = contract
-    cuda_src = _rms_norm_source(hidden_size, threads, warps, epsilon_value, round_before_weight)
     layout = None
     if not x._storage_is_contiguous() and dispatch_context(x, gamma).backend == "cuda":
         layout = _physical_row_order(x)
     matrix = x if layout is None else layout[0]
+    # _RMS_NORM_SOURCE checks actual launch pointers and has a scalar path.
+    # Declining here would promote mixed-weight results in the generic fallback.
+    cuda_src = _rms_norm_source(
+        hidden_size, threads, warps, epsilon_value, round_before_weight)
     normalized = _stop_grad_outputs(
         jt.code(matrix.shape, matrix.dtype, [matrix, gamma], cuda_src=cuda_src,
                 data={"eps": epsilon_value, "_jt_rms_norm_rbw": 1.0 if round_before_weight else 0.0}))
@@ -1877,18 +1948,9 @@ def _rms_norm_weightless_view_source(shape, strides, offset):
         group = 32
         iters = (vec_n + 31) // 32
     rows_per_block = 128 // group
-    use_int32, aligned8 = _rms_norm_view_is_aligned_and_int32(shape, strides, offset)
+    use_int32 = _rms_norm_view_fits_int32(shape, strides, offset)
     row_off = _rms_norm_row_offset_expr(shape, strides, offset, use_int32=use_int32)
-    if aligned8:
-        load_stmt = "raw[i] = *reinterpret_cast<const uint4*>(src);"
-    else:
-        load_stmt = """if ((reinterpret_cast<uintptr_t>(src) & 15u) == 0) {
-                    raw[i] = *reinterpret_cast<const uint4*>(src);
-                } else {
-                    in0_type* ep = reinterpret_cast<in0_type*>(&raw[i]);
-                    #pragma unroll
-                    for (int k = 0; k < 8; ++k) ep[k] = src[k];
-                }"""
+    load_stmt = _load_half8("src", "raw[i]")
     return f"""
     __global__ __launch_bounds__(128) static void rms_norm_wl_view_2b(
             const in0_type* __restrict__ x, out0_type* __restrict__ y,
@@ -2994,25 +3056,217 @@ def multihead_rms_norm_cuda(x, gamma, scale=None, min_norm=1e-12):
         jt.code(x.shape, x.dtype, [x, gamma], cuda_src=cuda_src))
 
 
+def _contiguous_strides(shape):
+    strides = [1] * len(shape)
+    acc = 1
+    for axis in range(len(shape) - 1, -1, -1):
+        strides[axis] = acc
+        acc *= shape[axis]
+    return tuple(strides)
+
+
+def _plan_neox_broadcast_factor(tensor):
+    """Plan zero-copy collapse of a pending or finished zero-stride broadcast factor.
+
+    Returns ``(base, collapsed_shape, dense_strides)`` where ``dense_strides`` is
+    ``None`` when ``base`` is already densely contiguous with ``collapsed_shape``,
+    or a tuple of contiguous strides for ``base._strided_view(..., 0)`` when
+    zero-stride broadcast axes must be collapsed. Returns ``None`` when ``tensor``
+    is not a valid contiguous or zero-stride-broadcasted dense factor.
+    """
+    if not isinstance(tensor, jt.Var):
+        return None
+    if tensor.placement_backend < 0 and getattr(tensor, "is_meta", False):
+        return None
+    cur = tensor
+    if not cur.is_finished:
+        while not cur.is_finished and cur._producer_name() == "broadcast_to":
+            parent = _first_input_if_pending(cur)
+            if not isinstance(parent, jt.Var):
+                break
+            cnd = cur.ndim
+            pnd = parent.ndim
+            extra = cnd - pnd
+            if extra < 0:
+                break
+            cshape = cur.shape
+            cstrides = cur._storage_strides()
+            pshape = parent.shape
+            pstrides = parent._storage_strides()
+            if len(cstrides) != cnd or len(pstrides) != pnd:
+                break
+            ok = True
+            for i in range(cnd):
+                b = cshape[i]
+                a = 1 if i < extra else pshape[i - extra]
+                if a != 1 and a != b:
+                    ok = False
+                    break
+                if b > 1:
+                    expected_s = (0 if i < extra else pstrides[i - extra]) if a == b else 0
+                    if cstrides[i] != expected_s:
+                        ok = False
+                        break
+            if not ok:
+                break
+            cur = parent
+    ndim = cur.ndim
+    if ndim < 1:
+        return None
+    shape = cur.shape
+    if cur._storage_is_contiguous():
+        if ndim == 4:
+            d0, d1, d2, d3 = shape[0], shape[1], shape[2], shape[3]
+            if d0 <= 0 or d1 <= 0 or d2 <= 0 or d3 <= 0:
+                return None
+            return cur, (d0, d1, d2, d3), None
+        out_shape = []
+        for i in range(ndim):
+            d = shape[i]
+            if d <= 0:
+                return None
+            out_shape.append(d)
+        return cur, tuple(out_shape), None
+    is_fin = cur.is_finished
+    if not is_fin and not cur._producer_is_view():
+        return None
+    strides = cur._storage_strides()
+    if len(strides) != ndim or strides[ndim - 1] != 1:
+        return None
+    collapsed = [1] * ndim
+    dense_strides = [1] * ndim
+    has_broadcast = False
+    expected = 1
+    for axis in range(ndim - 1, -1, -1):
+        d = shape[axis]
+        if d <= 0:
+            return None
+        s = strides[axis]
+        if d == 1:
+            collapsed[axis] = 1
+            dense_strides[axis] = expected
+        elif s == 0:
+            if axis == ndim - 1:
+                return None
+            has_broadcast = True
+            collapsed[axis] = 1
+            dense_strides[axis] = expected
+        else:
+            if s != expected:
+                return None
+            collapsed[axis] = d
+            dense_strides[axis] = expected
+            expected *= d
+    if not has_broadcast:
+        return None
+    offset = cur._storage_offset()
+    if offset < 0:
+        return None
+    if is_fin and offset + expected > cur._physical_storage_numel():
+        return None
+    return cur, tuple(collapsed), tuple(dense_strides)
+
+
+def _plan_neox_broadcast_pair(x, cos, sin):
+    """Return collapse plan for ``(cos, sin)`` when zero-stride broadcast views block ``_neox_rope``."""
+    from .rope_cuda import _neox_logical_shapes_match
+
+    # Validate the logical factors before the producer walk strips broadcasts.
+    if not _neox_logical_shapes_match(x, cos, sin):
+        return None
+    if x.placement_backend < 0 and getattr(x, "is_meta", False):
+        return None
+    x0, x1, x2, x3 = x.shape
+    if x3 & 1:
+        return None
+    x_dt = x.dtype
+    if cos.dtype != x_dt or sin.dtype != x_dt:
+        return None
+    if _jittor_dtype_name(x_dt) not in ("bfloat16", "float16", "float32"):
+        return None
+    c_plan = _plan_neox_broadcast_factor(cos)
+    if c_plan is None:
+        return None
+    s_plan = _plan_neox_broadcast_factor(sin)
+    if s_plan is None:
+        return None
+    c_base, c_shape, c_strides = c_plan
+    s_base, s_shape, s_strides = s_plan
+    cn = len(c_shape)
+    sn = len(s_shape)
+    if cn > 4 or sn > 4:
+        return None
+    if c_strides is None and s_strides is None and c_base is cos and s_base is sin and cn == sn:
+        return None
+    if c_base.dtype != x_dt or s_base.dtype != x_dt:
+        return None
+    if not _is_cuda_triplet_fast(x, c_base, s_base):
+        return None
+    if (c_base is not cos or s_base is not sin) and not _is_cuda_triplet_fast(x, cos, sin):
+        return None
+    if cn == 4:
+        c0, c1, c2, c3 = c_shape
+    else:
+        cp = (1,) * (4 - cn) + c_shape
+        c0, c1, c2, c3 = cp
+    if sn == 4:
+        s0, s1, s2, s3 = s_shape
+    else:
+        sp = (1,) * (4 - sn) + s_shape
+        s0, s1, s2, s3 = sp
+    if c0 != s0 or c1 != s1 or c2 != s2 or c3 != s3 or c3 != x3:
+        return None
+    if (c0 != 1 and c0 != x0) or (c1 != 1 and c1 != x1) or (c2 != 1 and c2 != x2):
+        return None
+    if cn > sn:
+        trim = cn - sn
+        c_shape = c_shape[trim:]
+        c_strides = (
+            c_strides[trim:] if c_strides is not None else _contiguous_strides(c_shape)
+        )
+    elif sn > cn:
+        trim = sn - cn
+        s_shape = s_shape[trim:]
+        s_strides = (
+            s_strides[trim:] if s_strides is not None else _contiguous_strides(s_shape)
+        )
+    return c_base, c_shape, c_strides, s_base, s_shape, s_strides
+
+
+def _collapse_neox_broadcast_pair(x, cos, sin):
+    """Materialize zero-copy contiguous views for broadcast-expanded NeoX cos/sin."""
+    plan = _plan_neox_broadcast_pair(x, cos, sin)
+    if plan is None:
+        return None
+    c_base, c_shape, c_strides, s_base, s_shape, s_strides = plan
+    cos_out = (
+        c_base._strided_view(jt.NanoVector(c_shape), jt.NanoVector(c_strides), 0)
+        if c_strides is not None else c_base
+    )
+    sin_out = (
+        s_base._strided_view(jt.NanoVector(s_shape), jt.NanoVector(s_strides), 0)
+        if s_strides is not None else s_base
+    )
+    return cos_out, sin_out
+
+
 def _resolve_neox_freq_layout(freqs, target_shape):
     """Unwrap broadcast_to views on NeoX cos/sin and compute per-axis strides."""
-    cur = freqs
-    while not cur.is_finished and cur._producer_name() == "broadcast_to":
-        parent = _first_input_if_pending(cur)
-        if not isinstance(parent, jt.Var):
-            break
-        extra = cur.ndim - parent.ndim
-        pshape = (1,) * extra + tuple(int(d) for d in parent.shape)
-        pstrides = (0,) * extra + tuple(int(s) for s in parent._storage_strides())
-        if (len(pshape) != cur.ndim
-                or any(a not in (1, b) for a, b in zip(pshape, cur.shape))
-                or any(s != (p if a == b else 0)
-                       for a, b, p, s in zip(pshape, cur.shape, pstrides, cur._storage_strides())
-                       if b > 1)):
-            break
-        cur = parent
-    if not cur._storage_is_contiguous() or cur.ndim > len(target_shape):
+    if not isinstance(freqs, jt.Var) or freqs.ndim < 1 or freqs.ndim > len(target_shape):
         return None
+    orig_dims = (1,) * (len(target_shape) - freqs.ndim) + tuple(int(s) for s in freqs.shape)
+    if orig_dims[-1] != target_shape[-1] or any(a not in (1, b) for a, b in zip(orig_dims, target_shape)):
+        return None
+    was_finished = freqs.is_finished
+    plan = _plan_neox_broadcast_factor(freqs)
+    if plan is None:
+        return None
+    cur, shape, strides = plan
+    if strides is not None:
+        # A flush during the producer walk invalidates the pending layout.
+        if not was_finished:
+            return None
+        cur = cur._strided_view(jt.NanoVector(shape), jt.NanoVector(strides), 0)
     dims = (1,) * (len(target_shape) - cur.ndim) + tuple(int(s) for s in cur.shape)
     if dims[-1] != target_shape[-1] or any(a not in (1, b) for a, b in zip(dims, target_shape)):
         return None
@@ -3021,7 +3275,48 @@ def _resolve_neox_freq_layout(freqs, target_shape):
     for dim in reversed(dims):
         fstrides.append(stride if dim != 1 else 0)
         stride *= dim
+    if _jittor_dtype_name(cur.dtype) not in ("bfloat16", "float16", "float32"):
+        return None
     return cur, tuple(reversed(fstrides))
+
+
+def _neox_rotate_source(half, freq_is_f32, cos_type, sin_type, lane, lo, hi):
+    """Apply the same product rounding as standalone NeoX RoPE in every fusion."""
+    def load(name, row, dtype, offset):
+        ptr = name + "_ptr"
+        address = f"{row} + {lane} * 8 + {offset}"
+        if freq_is_f32:
+            return f"""
+            const float* {ptr} = reinterpret_cast<const float*>({row}) + {lane} * 8 + {offset};
+            {_load_float8(ptr, name)}"""
+        raw = name + "_raw"
+        return f"""
+            const {dtype}* {ptr} = {address};
+            uint4 {raw};
+            {_load_half8(ptr, raw, dtype)}
+            const {dtype}* {name} = reinterpret_cast<const {dtype}*>(&{raw});"""
+
+    loads = (load("clo", "cos_row", cos_type, 0) + load("chi", "cos_row", cos_type, half)
+             + load("slo", "sin_row", sin_type, 0) + load("shi", "sin_row", sin_type, half))
+    if freq_is_f32:
+        rotate = """
+                olo[k] = out0_type(__fadd_rn(__fmul_rn(a, clo[k]), __fmul_rn(-b, slo[k])));
+                ohi[k] = out0_type(__fadd_rn(__fmul_rn(b, chi[k]), __fmul_rn(a, shi[k])));"""
+    else:
+        rotate = """
+                out0_type p1a = out0_type(a * static_cast<float>(clo[k]));
+                out0_type p1b = out0_type((-b) * static_cast<float>(slo[k]));
+                olo[k] = out0_type(static_cast<float>(p1a) + static_cast<float>(p1b));
+                out0_type p2a = out0_type(b * static_cast<float>(chi[k]));
+                out0_type p2b = out0_type(a * static_cast<float>(shi[k]));
+                ohi[k] = out0_type(static_cast<float>(p2a) + static_cast<float>(p2b));"""
+    return f"""{loads}
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {{
+                float a = static_cast<float>({lo}[k]);
+                float b = static_cast<float>({hi}[k]);
+                {rotate}
+            }}"""
 
 
 @lru_cache(maxsize=128)
@@ -3035,62 +3330,12 @@ def _rms_norm_neox_rope_source(shape, x_strides, x_offset, cos_strides, sin_stri
     while group < half_vec:
         group <<= 1
     rows_per_block = 128 // group
-    use_int32, aligned8 = _rms_norm_view_is_aligned_and_int32(shape, x_strides, x_offset)
+    use_int32 = _rms_norm_view_fits_int32(shape, x_strides, x_offset)
     x_row_off = _rms_norm_row_offset_expr(shape, x_strides, x_offset, use_int32=use_int32)
     cos_row_off = _rms_norm_row_offset_expr(shape, cos_strides, 0, use_int32=use_int32)
     sin_row_off = _rms_norm_row_offset_expr(shape, sin_strides, 0, use_int32=use_int32)
     rbw = 1 if round_before_weight else 0
-    if aligned8:
-        load_pair = (
-            f"lo_raw = *reinterpret_cast<const uint4*>(src_lo);\n"
-            f"            hi_raw = *reinterpret_cast<const uint4*>(src_hi);"
-        )
-    else:
-        load_pair = """if ((((reinterpret_cast<uintptr_t>(src_lo) | reinterpret_cast<uintptr_t>(src_hi)) & 15u)) == 0) {
-                lo_raw = *reinterpret_cast<const uint4*>(src_lo);
-                hi_raw = *reinterpret_cast<const uint4*>(src_hi);
-            } else {
-                in0_type* le = reinterpret_cast<in0_type*>(&lo_raw);
-                in0_type* he = reinterpret_cast<in0_type*>(&hi_raw);
-                #pragma unroll
-                for (int i = 0; i < 8; ++i) { le[i] = src_lo[i]; he[i] = src_hi[i]; }
-            }"""
-    if freq_is_f32:
-        freq_load = f"""
-            const float* c_base = reinterpret_cast<const float*>(cos_p) + ({cos_row_off});
-            const float* s_base = reinterpret_cast<const float*>(sin_p) + ({sin_row_off});
-            float4 cl0 = *reinterpret_cast<const float4*>(c_base + lane * 8);
-            float4 cl1 = *reinterpret_cast<const float4*>(c_base + lane * 8 + 4);
-            float4 ch0 = *reinterpret_cast<const float4*>(c_base + {half} + lane * 8);
-            float4 ch1 = *reinterpret_cast<const float4*>(c_base + {half} + lane * 8 + 4);
-            float4 sl0 = *reinterpret_cast<const float4*>(s_base + lane * 8);
-            float4 sl1 = *reinterpret_cast<const float4*>(s_base + lane * 8 + 4);
-            float4 sh0 = *reinterpret_cast<const float4*>(s_base + {half} + lane * 8);
-            float4 sh1 = *reinterpret_cast<const float4*>(s_base + {half} + lane * 8 + 4);
-            float clo[8] = {{cl0.x, cl0.y, cl0.z, cl0.w, cl1.x, cl1.y, cl1.z, cl1.w}};
-            float chi[8] = {{ch0.x, ch0.y, ch0.z, ch0.w, ch1.x, ch1.y, ch1.z, ch1.w}};
-            float slo[8] = {{sl0.x, sl0.y, sl0.z, sl0.w, sl1.x, sl1.y, sl1.z, sl1.w}};
-            float shi[8] = {{sh0.x, sh0.y, sh0.z, sh0.w, sh1.x, sh1.y, sh1.z, sh1.w}};"""
-    else:
-        freq_load = f"""
-            const in2_type* c_base = cos_p + ({cos_row_off});
-            const in3_type* s_base = sin_p + ({sin_row_off});
-            uint4 cl_raw = *reinterpret_cast<const uint4*>(c_base + lane * 8);
-            uint4 ch_raw = *reinterpret_cast<const uint4*>(c_base + {half} + lane * 8);
-            uint4 sl_raw = *reinterpret_cast<const uint4*>(s_base + lane * 8);
-            uint4 sh_raw = *reinterpret_cast<const uint4*>(s_base + {half} + lane * 8);
-            const in2_type* clp = reinterpret_cast<const in2_type*>(&cl_raw);
-            const in2_type* chp = reinterpret_cast<const in2_type*>(&ch_raw);
-            const in3_type* slp = reinterpret_cast<const in3_type*>(&sl_raw);
-            const in3_type* shp = reinterpret_cast<const in3_type*>(&sh_raw);
-            float clo[8], chi[8], slo[8], shi[8];
-            #pragma unroll
-            for (int k = 0; k < 8; ++k) {{
-                clo[k] = static_cast<float>(clp[k]);
-                chi[k] = static_cast<float>(chp[k]);
-                slo[k] = static_cast<float>(slp[k]);
-                shi[k] = static_cast<float>(shp[k]);
-            }}"""
+    rotate = _neox_rotate_source(half, freq_is_f32, "in2_type", "in3_type", "lane", "ylo", "yhi")
     return f"""
     __global__ __launch_bounds__(128) static void rms_norm_neox_rope_subwarp_2b(
             const in0_type* __restrict__ x,
@@ -3113,15 +3358,19 @@ def _rms_norm_neox_rope_source(shape, x_strides, x_offset, cos_strides, sin_stri
             const in0_type* row_ptr = x + ({x_row_off});
             const in0_type* src_lo = row_ptr + lane * 8;
             const in0_type* src_hi = row_ptr + {half} + lane * 8;
-            {load_pair}
+            {_load_half8("src_lo", "lo_raw")}
+            {_load_half8("src_hi", "hi_raw")}
             const in0_type* lp = reinterpret_cast<const in0_type*>(&lo_raw);
             const in0_type* hp = reinterpret_cast<const in0_type*>(&hi_raw);
+            float sum_lo = 0.0f, sum_hi = 0.0f;
             #pragma unroll
             for (int k = 0; k < 8; ++k) {{
                 float vlo = static_cast<float>(lp[k]);
                 float vhi = static_cast<float>(hp[k]);
-                sum += vlo * vlo + vhi * vhi;
+                sum_lo += vlo * vlo;
+                sum_hi += vhi * vhi;
             }}
+            sum = sum_lo + sum_hi;
         }}
         #pragma unroll
         for (int offset = kGroup >> 1; offset > 0; offset >>= 1)
@@ -3162,15 +3411,12 @@ def _rms_norm_neox_rope_source(shape, x_strides, x_offset, cos_strides, sin_stri
                     yhi[k] = static_cast<float>(out0_type(nhi * static_cast<float>(gamma[{half} + d + k])));
                 }}
             }}
-            {freq_load}
+            const in2_type* cos_row = cos_p + ({cos_row_off});
+            const in3_type* sin_row = sin_p + ({sin_row_off});
             uint4 out_lo_raw, out_hi_raw;
             out0_type* olo = reinterpret_cast<out0_type*>(&out_lo_raw);
             out0_type* ohi = reinterpret_cast<out0_type*>(&out_hi_raw);
-            #pragma unroll
-            for (int k = 0; k < 8; ++k) {{
-                olo[k] = out0_type(__fadd_rn(__fmul_rn(ylo[k], clo[k]), __fmul_rn(-yhi[k], slo[k])));
-                ohi[k] = out0_type(__fadd_rn(__fmul_rn(yhi[k], chi[k]), __fmul_rn(ylo[k], shi[k])));
-            }}
+            {rotate}
             out0_type* dst_row = y + row * {hidden}LL;
             reinterpret_cast<uint4*>(dst_row)[lane] = out_lo_raw;
             reinterpret_cast<uint4*>(dst_row + {half})[lane] = out_hi_raw;
@@ -3227,25 +3473,9 @@ def _rms_norm_neox_rope_multi_source(
     total_blocks = q_blocks + k_blocks + v_blocks
 
     def _load_pair(sh, st, off):
-        u32, al8 = _rms_norm_view_is_aligned_and_int32(sh, st, off)
+        u32 = _rms_norm_view_fits_int32(sh, st, off)
         expr = _rms_norm_row_offset_expr(sh, st, off, use_int32=u32)
-        if al8:
-            ld = "lo_raw = *reinterpret_cast<const uint4*>(p_lo); hi_raw = *reinterpret_cast<const uint4*>(p_hi);"
-        else:
-            ld = """if ((reinterpret_cast<uintptr_t>(p_lo) & 15u) == 0) {
-                    lo_raw = *reinterpret_cast<const uint4*>(p_lo);
-                } else {
-                    in0_type* ep = reinterpret_cast<in0_type*>(&lo_raw);
-                    #pragma unroll
-                    for (int k = 0; k < 8; ++k) ep[k] = p_lo[k];
-                }
-                if ((reinterpret_cast<uintptr_t>(p_hi) & 15u) == 0) {
-                    hi_raw = *reinterpret_cast<const uint4*>(p_hi);
-                } else {
-                    in0_type* ep = reinterpret_cast<in0_type*>(&hi_raw);
-                    #pragma unroll
-                    for (int k = 0; k < 8; ++k) ep[k] = p_hi[k];
-                }"""
+        ld = _load_half8("p_lo", "lo_raw") + _load_half8("p_hi", "hi_raw")
         return expr, ld
 
     q_row_off, q_ld = _load_pair(q_shape, q_strides, q_offset)
@@ -3255,32 +3485,7 @@ def _rms_norm_neox_rope_multi_source(
     kc_off = _rms_norm_row_offset_expr(k_shape, k_cos_strides, 0, use_int32=True)
     ks_off = _rms_norm_row_offset_expr(k_shape, k_sin_strides, 0, use_int32=True)
 
-    if freq_is_f32:
-        freq_apply = f"""
-                const float* clo = reinterpret_cast<const float*>(cos_row) + lane * 8;
-                const float* chi = reinterpret_cast<const float*>(cos_row) + {half} + lane * 8;
-                const float* slo = reinterpret_cast<const float*>(sin_row) + lane * 8;
-                const float* shi = reinterpret_cast<const float*>(sin_row) + {half} + lane * 8;
-                #pragma unroll
-                for (int k = 0; k < 8; ++k) {{
-                    olo[k] = out0_type(rlo[k] * clo[k] - rhi[k] * slo[k]);
-                    ohi[k] = out0_type(rhi[k] * chi[k] + rlo[k] * shi[k]);
-                }}"""
-    else:
-        freq_apply = f"""
-                uint4 clo_raw = reinterpret_cast<const uint4*>(cos_row)[lane];
-                uint4 chi_raw = reinterpret_cast<const uint4*>(cos_row + {half})[lane];
-                uint4 slo_raw = reinterpret_cast<const uint4*>(sin_row)[lane];
-                uint4 shi_raw = reinterpret_cast<const uint4*>(sin_row + {half})[lane];
-                const in3_type* clo = reinterpret_cast<const in3_type*>(&clo_raw);
-                const in3_type* chi = reinterpret_cast<const in3_type*>(&chi_raw);
-                const in4_type* slo = reinterpret_cast<const in4_type*>(&slo_raw);
-                const in4_type* shi = reinterpret_cast<const in4_type*>(&shi_raw);
-                #pragma unroll
-                for (int k = 0; k < 8; ++k) {{
-                    olo[k] = out0_type(rlo[k] * static_cast<float>(clo[k]) - rhi[k] * static_cast<float>(slo[k]));
-                    ohi[k] = out0_type(rhi[k] * static_cast<float>(chi[k]) + rlo[k] * static_cast<float>(shi[k]));
-                }}"""
+    freq_apply = _neox_rotate_source(half, freq_is_f32, "in3_type", "in4_type", "lane", "rlo", "rhi")
 
     def _norm_rope_branch(tag, row_off_expr, ld_stmt, gamma_var, c_off_expr, s_off_expr, y_var, max_rows):
         return f"""
@@ -3295,12 +3500,15 @@ def _rms_norm_neox_rope_multi_source(
                 {ld_stmt}
                 const in0_type* lp = reinterpret_cast<const in0_type*>(&lo_raw);
                 const in0_type* hp = reinterpret_cast<const in0_type*>(&hi_raw);
+                float sum_lo = 0.0f, sum_hi = 0.0f;
                 #pragma unroll
                 for (int k = 0; k < 8; ++k) {{
                     float a = static_cast<float>(lp[k]);
                     float b = static_cast<float>(hp[k]);
-                    sum += a * a + b * b;
+                    sum_lo += a * a;
+                    sum_hi += b * b;
                 }}
+                sum = sum_lo + sum_hi;
             }}
             #pragma unroll
             for (int off = {group} >> 1; off > 0; off >>= 1)
@@ -3370,12 +3578,15 @@ def _rms_norm_neox_rope_multi_source(
                 {v_ld}
                 const in0_type* lp = reinterpret_cast<const in0_type*>(&lo_raw);
                 const in0_type* hp = reinterpret_cast<const in0_type*>(&hi_raw);
+                float sum_lo = 0.0f, sum_hi = 0.0f;
                 #pragma unroll
                 for (int k = 0; k < 8; ++k) {{
                     float a = static_cast<float>(lp[k]);
                     float b = static_cast<float>(hp[k]);
-                    sum += a * a + b * b;
+                    sum_lo += a * a;
+                    sum_hi += b * b;
                 }}
+                sum = sum_lo + sum_hi;
             }}
             #pragma unroll
             for (int off = {group} >> 1; off > 0; off >>= 1)
@@ -3469,8 +3680,10 @@ def _try_rms_norm_neox_rope_cuda(x, cos, sin):
         return None
     freq_is_f32 = (cos_dt == "float32")
     base_ptr = int(base.var_ptr)
-    cos_stamp = (int(cos_base.var_ptr), cos_base._saved_storage_version())
-    sin_stamp = (int(sin_base.var_ptr), sin_base._saved_storage_version())
+    # The collapsed views are temporary wrappers. Match the live input views
+    # across Q/K calls, including when their dense parents have been released.
+    cos_stamp = (int(cos.var_ptr), cos._saved_storage_version())
+    sin_stamp = (int(sin.var_ptr), sin._saved_storage_version())
 
     prev = _LAST_PACKED_RMS_ROPE.get(base_ptr)
     if prev is not None:
@@ -3542,8 +3755,8 @@ def _try_rms_norm_neox_rope_cuda(x, cos, sin):
         _LAST_PACKED_RMS_ROPE.pop(next(iter(_LAST_PACKED_RMS_ROPE)), None)
     entry = (
         weakref.ref(out), base_stamp, shape, x_strides, x_offset,
-        weakref.ref(gamma), gamma_stamp, weakref.ref(cos_base), cos_stamp, cos_strides,
-        weakref.ref(sin_base), sin_stamp, sin_strides, dtype, freq_is_f32,
+        weakref.ref(gamma), gamma_stamp, weakref.ref(cos), cos_stamp, cos_strides,
+        weakref.ref(sin), sin_stamp, sin_strides, dtype, freq_is_f32,
         eps_value, rbw,
     )
     _LAST_PACKED_RMS_ROPE[base_ptr] = entry
@@ -3558,62 +3771,11 @@ def _packed_neox_rope_source(shape, x_strides, x_offset, cos_strides, sin_stride
     hidden = shape[-1]
     half = hidden // 2
     half_vec = half // 8
-    use_int32, aligned8 = _rms_norm_view_is_aligned_and_int32(shape, x_strides, x_offset)
+    use_int32 = _rms_norm_view_fits_int32(shape, x_strides, x_offset)
     x_row_off = _rms_norm_row_offset_expr(shape, x_strides, x_offset, use_int32=use_int32)
     c_row_off = _rms_norm_row_offset_expr(shape, cos_strides, 0, use_int32=True)
     s_row_off = _rms_norm_row_offset_expr(shape, sin_strides, 0, use_int32=True)
-    load_lo = (
-        "lo_raw = *reinterpret_cast<const uint4*>(p_lo);"
-        if aligned8 else
-        """if ((reinterpret_cast<uintptr_t>(p_lo) & 15u) == 0) {
-                    lo_raw = *reinterpret_cast<const uint4*>(p_lo);
-                } else {
-                    in0_type* ep = reinterpret_cast<in0_type*>(&lo_raw);
-                    #pragma unroll
-                    for (int k = 0; k < 8; ++k) ep[k] = p_lo[k];
-                }"""
-    )
-    load_hi = (
-        "hi_raw = *reinterpret_cast<const uint4*>(p_hi);"
-        if aligned8 else
-        """if ((reinterpret_cast<uintptr_t>(p_hi) & 15u) == 0) {
-                    hi_raw = *reinterpret_cast<const uint4*>(p_hi);
-                } else {
-                    in0_type* ep = reinterpret_cast<in0_type*>(&hi_raw);
-                    #pragma unroll
-                    for (int k = 0; k < 8; ++k) ep[k] = p_hi[k];
-                }"""
-    )
-    if freq_is_f32:
-        freq_load = """
-                const float* clo = reinterpret_cast<const float*>(cos_row) + v * 8;
-                const float* chi = reinterpret_cast<const float*>(cos_row) + %(half)d + v * 8;
-                const float* slo = reinterpret_cast<const float*>(sin_row) + v * 8;
-                const float* shi = reinterpret_cast<const float*>(sin_row) + %(half)d + v * 8;
-                #pragma unroll
-                for (int k = 0; k < 8; ++k) {
-                    float a = static_cast<float>(lp[k]);
-                    float b = static_cast<float>(hp[k]);
-                    olo[k] = out0_type(a * clo[k] - b * slo[k]);
-                    ohi[k] = out0_type(b * chi[k] + a * shi[k]);
-                }""" % {"half": half}
-    else:
-        freq_load = """
-                uint4 clo_raw = reinterpret_cast<const uint4*>(cos_row)[v];
-                uint4 chi_raw = reinterpret_cast<const uint4*>(cos_row + %(half)d)[v];
-                uint4 slo_raw = reinterpret_cast<const uint4*>(sin_row)[v];
-                uint4 shi_raw = reinterpret_cast<const uint4*>(sin_row + %(half)d)[v];
-                const in1_type* clo = reinterpret_cast<const in1_type*>(&clo_raw);
-                const in1_type* chi = reinterpret_cast<const in1_type*>(&chi_raw);
-                const in2_type* slo = reinterpret_cast<const in2_type*>(&slo_raw);
-                const in2_type* shi = reinterpret_cast<const in2_type*>(&shi_raw);
-                #pragma unroll
-                for (int k = 0; k < 8; ++k) {
-                    float a = static_cast<float>(lp[k]);
-                    float b = static_cast<float>(hp[k]);
-                    olo[k] = out0_type(a * static_cast<float>(clo[k]) - b * static_cast<float>(slo[k]));
-                    ohi[k] = out0_type(b * static_cast<float>(chi[k]) + a * static_cast<float>(shi[k]));
-                }""" % {"half": half}
+    rotate = _neox_rotate_source(half, freq_is_f32, "in1_type", "in2_type", "v", "lp", "hp")
     return f"""
     __global__ __launch_bounds__(256) static void packed_neox_rope_2b(
             const in0_type* __restrict__ x,
@@ -3629,8 +3791,8 @@ def _packed_neox_rope_source(shape, x_strides, x_offset, cos_strides, sin_stride
         const in0_type* p_lo = x_row + v * 8;
         const in0_type* p_hi = x_row + {half} + v * 8;
         uint4 lo_raw, hi_raw;
-        {load_lo}
-        {load_hi}
+        {_load_half8("p_lo", "lo_raw")}
+        {_load_half8("p_hi", "hi_raw")}
         const in0_type* lp = reinterpret_cast<const in0_type*>(&lo_raw);
         const in0_type* hp = reinterpret_cast<const in0_type*>(&hi_raw);
         const in1_type* cos_row = cos_p + ({c_row_off});
@@ -3638,7 +3800,7 @@ def _packed_neox_rope_source(shape, x_strides, x_offset, cos_strides, sin_stride
         uint4 out_lo_raw, out_hi_raw;
         out0_type* olo = reinterpret_cast<out0_type*>(&out_lo_raw);
         out0_type* ohi = reinterpret_cast<out0_type*>(&out_hi_raw);
-        {freq_load}
+        {rotate}
         out0_type* dst_row = y + row * {hidden}LL;
         reinterpret_cast<uint4*>(dst_row)[v] = out_lo_raw;
         reinterpret_cast<uint4*>(dst_row + {half})[v] = out_hi_raw;
@@ -3654,6 +3816,8 @@ def _packed_neox_rope_source(shape, x_strides, x_offset, cos_strides, sin_stride
 
 def _try_packed_neox_rope_cuda(x, cos, sin):
     """Peel a PackedLinears slice copy out of NeoX RoPE when reading a packed view."""
+    if _active_packed_planner() is None:
+        return None
     dtype = _jittor_dtype_name(x.dtype)
     if dtype not in ("bfloat16", "float16"):
         return None
@@ -3693,18 +3857,24 @@ def _neox_rope_rms_or_tag_supports(x, cos, sin):
             or not isinstance(cos, jt.Var) or not isinstance(sin, jt.Var)):
         return False
     dtype = _jittor_dtype_name(x.dtype)
-    if dtype not in ("bfloat16", "float16"):
+    if dtype not in ("bfloat16", "float16", "float32"):
         return False
     if _output_requires_grad(x, cos, sin):
         return False
-    if _lookup_rms_norm_src(x) is not None:
-        return True
-    hidden = int(x.shape[-1]) if x.ndim >= 2 else 0
-    if dtype == "bfloat16" and x.ndim == 4 and hidden == 64:
-        return True
-    if 16 <= hidden <= 512 and hidden % 16 == 0:
-        layout = _resolve_dense_view_layout(x, allow_packed=True)
-        return layout is not None and layout[3]
+    if dtype != "float32":
+        if ((_RMS_NORM_LIVE_TAGS or _RMS_NORM_SRC or getattr(x, "_jt_rms_norm_src", None) is not None)
+                and _lookup_rms_norm_src(x) is not None):
+            return True
+        nd = x.ndim
+        hidden = x.shape[nd - 1] if nd >= 2 else 0
+        if dtype == "bfloat16" and nd == 4 and hidden == 64:
+            return True
+        if 16 <= hidden <= 512 and (hidden & 15) == 0 and _active_packed_planner() is not None:
+            layout = _resolve_dense_view_layout(x, allow_packed=True)
+            if layout is not None and layout[3]:
+                return True
+    if not cos._storage_is_contiguous() or not sin._storage_is_contiguous():
+        return _plan_neox_broadcast_pair(x, cos, sin) is not None
     return False
 
 
@@ -3751,17 +3921,22 @@ def _lookup_neox_rope_bf16_src(tensor):
 @optional_kernel("nn.neox_rope.inference", "cuda", priority=10,
                  supports=_neox_rope_rms_or_tag_supports)
 def _neox_rope_rms_or_tag_cuda(x, cos, sin):
-    """Fuse RMSNorm+NeoX RoPE, peel PackedLinears views, or tag BF16 RoPE for FA2 peeling."""
-    fused = _try_rms_norm_neox_rope_cuda(x, cos, sin)
-    if fused is not None:
-        return fused
+    """Fuse RMSNorm+NeoX RoPE, peel PackedLinears views, collapse broadcast views, or tag BF16 RoPE."""
+    if _RMS_NORM_LIVE_TAGS or _RMS_NORM_SRC or getattr(x, "_jt_rms_norm_src", None) is not None:
+        fused = _try_rms_norm_neox_rope_cuda(x, cos, sin)
+        if fused is not None:
+            return fused
+    collapsed = None
     out = _try_packed_neox_rope_cuda(x, cos, sin)
     if out is None:
-        from .rope_cuda import _neox_rope_source
-        out = jt.core._neox_rope(x, cos, sin, _neox_rope_source)
-    if (out is not None and not out.is_finished
+        if not cos._storage_is_contiguous() or not sin._storage_is_contiguous():
+            collapsed = _collapse_neox_broadcast_pair(x, cos, sin)
+            if collapsed is not None:
+                cos, sin = collapsed
+        out = _get_neox_rope_cuda_impl()(x, cos, sin)
+    if (out is not None and collapsed is None and not out.is_finished
+            and x.ndim == 4 and x.shape[3] == 64
             and _jittor_dtype_name(x.dtype) == "bfloat16"
-            and x.ndim == 4 and int(x.shape[-1]) == 64
             and not _output_requires_grad(x, cos, sin)):
         _tag_neox_rope_bf16_src(out, x, cos, sin)
     return out
