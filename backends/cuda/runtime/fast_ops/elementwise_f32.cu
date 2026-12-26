@@ -576,6 +576,66 @@ __global__ void k_loss_reduce_f32(
     }
 }
 
+__device__ __noinline__ void nll_f32_trap_oob(int64_t t, int64_t C, IndexFault* fault) {
+    if (fault && atomicCAS(&fault->claimed, 0, 1) == 0) {
+        fault->index = t;
+        fault->size = C;
+        __threadfence_system();
+        fault->dim = 1;
+        __threadfence_system();
+    } else {
+        printf("[jittor] index %lld is out of bounds for dimension 1 with size %lld\n",
+               (long long)t, (long long)C);
+    }
+    __trap();
+}
+
+template <typename TType>
+__global__ __launch_bounds__(256) void k_nll_fwd_reduce_1blk_f32(
+    const float* __restrict__ xp, const TType* __restrict__ tp,
+    const float* __restrict__ wp, float* __restrict__ out_scalar,
+    int64_t N, int64_t C, int64_t ignore_idx, int is_mean, IndexFault* fault
+) {
+    __shared__ float sl[8];
+    __shared__ float sw[8];
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    float ls = 0.0f;
+    float ws = 0.0f;
+    for (int64_t row = tid; row < N; row += 256) {
+        int64_t t = (int64_t)tp[row];
+        if (t == ignore_idx) continue;
+        if (t < 0 || t >= C) {
+            nll_f32_trap_oob(t, C, fault);
+            return;
+        }
+        float w = wp ? wp[t] : 1.0f;
+        if (w != 0.0f) {
+            const float loss = __fmul_rn(-xp[row * C + t], w);
+            ls = __fadd_rn(ls, loss);
+        }
+        ws += w;
+    }
+    #pragma unroll
+    for (int d = 16; d > 0; d >>= 1) {
+        ls += __shfl_down_sync(0xffffffffu, ls, d);
+        ws += __shfl_down_sync(0xffffffffu, ws, d);
+    }
+    if (lane == 0) { sl[wid] = ls; sw[wid] = ws; }
+    __syncthreads();
+    if (wid == 0) {
+        ls = (lane < 8) ? sl[lane] : 0.0f;
+        ws = (lane < 8) ? sw[lane] : 0.0f;
+        #pragma unroll
+        for (int d = 4; d > 0; d >>= 1) {
+            ls += __shfl_down_sync(0xffffffffu, ls, d);
+            ws += __shfl_down_sync(0xffffffffu, ws, d);
+        }
+        if (lane == 0) out_scalar[0] = is_mean ? (ls / ws) : ls;
+    }
+}
+
 template <typename TType>
 __global__ void k_nll_fwd_f32(
     const float* __restrict__ xp, const TType* __restrict__ tp,
@@ -1700,23 +1760,10 @@ void cuda_fast_cross_entropy_f32(
     int red_mode, IndexFault* fault
 ) {
     if (N <= 0 || C <= 0) return;
-    int blocks = static_cast<int>(std::min<int64_t>(N, 65535));
-    float* loss_dst = (red_mode == 0) ? out : temp_losses;
-    float* rw_dst = (red_mode == 0) ? nullptr : temp_weights;
-    if (target_is_i64) {
-        k_ce_fwd_f32<int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(
-            x, static_cast<const int64_t*>(target), weight, loss_dst, rw_dst,
-            N, C, has_ignore, ignore_idx, fault);
-    } else {
-        k_ce_fwd_f32<int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(
-            x, static_cast<const int32_t*>(target), weight, loss_dst, rw_dst,
-            N, C, has_ignore, ignore_idx, fault);
-    }
-    if (red_mode != 0) {
-        k_loss_reduce_f32<<<1, 256, 0, fast_ops_stream()>>>(
-            temp_losses, temp_weights, out, N, red_mode == 2 ? 1 : 0);
-    }
-    checkCudaErrors(cudaGetLastError());
+    cuda_fast_cross_entropy_fused_fwd(
+        x, target, target_is_i64, weight, out,
+        nullptr, temp_losses, temp_weights,
+        N, C, has_ignore, ignore_idx, red_mode, /*dtype_id=*/0, /*out_f32=*/1, fault);
 }
 
 void cuda_fast_nll_loss_f32(
@@ -1726,6 +1773,20 @@ void cuda_fast_nll_loss_f32(
     int red_mode, IndexFault* fault
 ) {
     if (N <= 0 || C <= 0) return;
+    if (red_mode != 0 && (N <= 1024 || !temp_losses || !temp_weights)) {
+        const int is_mean = (red_mode == 2) ? 1 : 0;
+        if (target_is_i64) {
+            k_nll_fwd_reduce_1blk_f32<int64_t><<<1, 256, 0, fast_ops_stream()>>>(
+                x, static_cast<const int64_t*>(target), weight, out,
+                N, C, ignore_idx, is_mean, fault);
+        } else {
+            k_nll_fwd_reduce_1blk_f32<int32_t><<<1, 256, 0, fast_ops_stream()>>>(
+                x, static_cast<const int32_t*>(target), weight, out,
+                N, C, ignore_idx, is_mean, fault);
+        }
+        checkCudaErrors(cudaGetLastError());
+        return;
+    }
     float* loss_dst = (red_mode == 0) ? out : temp_losses;
     float* rw_dst = (red_mode == 0) ? nullptr : temp_weights;
     if (target_is_i64) {
