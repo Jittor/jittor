@@ -84,8 +84,6 @@ Example::
     assert (ret == [[1, 3, 4], [1, 3, 4]]).all(), ret
 
     """
-    import jittor as jt
-    from jittor._core.var import device_scope_like
     if side is not None:
         if side not in ("left", "right"):
             raise ValueError("side must be 'left' or 'right'")
@@ -93,7 +91,30 @@ Example::
     if sorter is not None:
         raise NotImplementedError("searchsorted sorter is not supported")
     out_dtype = "int32" if out_int32 else "int64"
-    _validate_searchsorted_out(out, out_dtype, out_int32)
+    if out is not None:
+        _validate_searchsorted_out(out, out_dtype, out_int32)
+    already_probed = False
+    if (isinstance(sorted, Var) and isinstance(values, Var)
+            and sorted.ndim >= 1 and values.ndim >= 1
+            and sorted.dtype == values.dtype):
+        if sorted.ndim > 1:
+            if values.ndim != sorted.ndim or tuple(sorted.shape[:-1]) != tuple(values.shape[:-1]):
+                raise RuntimeError(
+                    f"searchsorted(): sorted_sequence shape {tuple(sorted.shape)} and values shape {tuple(values.shape)} "
+                    f"must have matching leading dimensions"
+                )
+        slen = int(sorted.shape[-1])
+        if out_int32 and slen > 2147483647:
+            raise RuntimeError(
+                f"searchsorted(): sorted_sequence size ({slen}) exceeds INT32_MAX for out_int32=True"
+            )
+        if slen > 0 and int(values.numel()) > 0:
+            already_probed = True
+            ret = _BACKEND_SEARCHSORTED(sorted, values, bool(right), bool(out_int32))
+            if ret is not None:
+                return ret if out is None else _finalize_searchsorted_out(ret, out)
+    import jittor as jt
+    from jittor._core.var import device_scope_like
     if not isinstance(sorted, Var):
         sorted = jt.array(sorted)
     if sorted.ndim < 1:
@@ -132,18 +153,18 @@ Example::
                 f"searchsorted(): sorted_sequence shape {tuple(sorted.shape)} and values shape {orig_shape} "
                 f"must have matching leading dimensions"
             )
-    if int(sorted.shape[-1]) == 0 or int(values.numel()) == 0:
+    slen = int(sorted.shape[-1])
+    if out_int32 and slen > 2147483647:
+        raise RuntimeError(
+            f"searchsorted(): sorted_sequence size ({slen}) exceeds INT32_MAX for out_int32=True"
+        )
+    if slen == 0 or int(values.numel()) == 0:
         from jittor._core.var import _zeros_with_frontend
         ret = _zeros_with_frontend(values, orig_shape, out_dtype)
         return _finalize_searchsorted_out(ret, out)
     if scalar_value or values.ndim == 0:
         values = values.reshape((1,))
-    result = _searchsorted_acl(sorted, values, right, out_dtype, None)
-    if result is not None:
-        if scalar_value and result.ndim != 0:
-            result = result.reshape(())
-        return _finalize_searchsorted_out(result, out)
-    if (isinstance(sorted, Var) and isinstance(values, Var)
+    if (not already_probed and isinstance(sorted, Var) and isinstance(values, Var)
             and sorted.ndim >= 1 and values.ndim >= 1
             and sorted.dtype == values.dtype
             and (sorted.ndim == 1 or tuple(sorted.shape[:-1]) == tuple(values.shape[:-1]))):
@@ -152,6 +173,11 @@ Example::
             if scalar_value:
                 ret = ret.reshape(())
             return _finalize_searchsorted_out(ret, out)
+    result = _searchsorted_acl(sorted, values, right, out_dtype, None)
+    if result is not None:
+        if scalar_value and result.ndim != 0:
+            result = result.reshape(())
+        return _finalize_searchsorted_out(result, out)
     out_ctype = "int32" if out_int32 else "int64"
     _searchsorted_header = f"""
 namespace jittor {{
