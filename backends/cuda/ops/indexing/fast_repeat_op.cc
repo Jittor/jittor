@@ -3,6 +3,7 @@
 // This file is subject to the terms and conditions defined in
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
+#include <limits>
 #include "ops/indexing/fast_repeat_op.h"
 #include "core/var.h"
 #include "ops/op_register.h"
@@ -34,8 +35,23 @@ FastRepeatOp::FastRepeatOp(Var* x, NanoVector repeats)
 
 void FastRepeatOp::infer_shape() {
     NanoVector oshape;
-    for (int i = 0; i < (int)x->shape.size(); ++i)
-        oshape.push_back(x->shape[i] * repeats[i]);
+    int64 total = 1;
+    for (int i = 0; i < (int)x->shape.size(); ++i) {
+        USER_CHECK(repeats[i] == 0 || x->shape[i] <= std::numeric_limits<int64>::max() / repeats[i])
+            << "fast_repeat output dimension overflow";
+        int64 dim_sz = x->shape[i] * repeats[i];
+        if (dim_sz > 0 && total > 0) {
+            USER_CHECK(total <= std::numeric_limits<int64>::max() / dim_sz)
+                << "fast_repeat output element count overflow";
+            total *= dim_sz;
+        } else {
+            total = 0;
+        }
+        oshape.push_back_check_overflow(dim_sz);
+    }
+    const int64 eb = static_cast<int64>(x->dsize());
+    USER_CHECK(total == 0 || total <= std::numeric_limits<int64>::max() / eb)
+        << "fast_repeat output byte size overflow";
     out->set_shape(oshape);
 }
 

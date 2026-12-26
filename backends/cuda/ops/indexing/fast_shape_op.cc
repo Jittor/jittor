@@ -3,6 +3,7 @@
 // This file is subject to the terms and conditions defined in
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
+#include <limits>
 #include "ops/indexing/fast_shape_op.h"
 #include "core/var.h"
 #include "ops/op_register.h"
@@ -61,15 +62,30 @@ void FastShapeOp::infer_shape() {
         out->set_shape({});
     } else if (mode == 5) {
         int64 n = x->shape[0];
+        USER_CHECK(param1 != std::numeric_limits<int64>::min())
+            << "fast_shape diag offset overflow";
         int64 abs_d = param1 >= 0 ? param1 : -param1;
-        out->set_shape({n + abs_d, n + abs_d});
+        USER_CHECK(n <= std::numeric_limits<int64>::max() - abs_d)
+            << "fast_shape diag output dimension overflow";
+        int64 out_n = n + abs_d;
+        const int64 eb = static_cast<int64>(x->dsize());
+        USER_CHECK(out_n == 0 || (out_n <= std::numeric_limits<int64>::max() / out_n
+                && (out_n * out_n) <= std::numeric_limits<int64>::max() / eb))
+            << "fast_shape diag output byte size overflow";
+        NanoVector oshape;
+        oshape.push_back_check_overflow(out_n);
+        oshape.push_back_check_overflow(out_n);
+        out->set_shape(oshape);
     } else {
         int64 rows = x->shape[ndim - 2];
         int64 cols = x->shape[ndim - 1];
         int64 offset = param1;
-        int64 dlen = (offset >= 0)
-            ? std::max<int64>(0, std::min<int64>(rows, cols - offset))
-            : std::max<int64>(0, std::min<int64>(rows + offset, cols));
+        int64 dlen = 0;
+        if (offset >= 0) {
+            dlen = (offset >= cols) ? 0 : std::min<int64>(rows, cols - offset);
+        } else if (offset != std::numeric_limits<int64>::min() && -offset < rows) {
+            dlen = std::min<int64>(rows + offset, cols);
+        }
         NanoVector oshape;
         for (int i = 0; i < ndim - 2; ++i) oshape.push_back(x->shape[i]);
         oshape.push_back(dlen);
@@ -98,9 +114,7 @@ void FastShapeOp::run() {
         int64_t cols = x->shape[ndim - 1];
         int is_lower = (mode == 3) ? 1 : 0;
         if (eb == 4) {
-            cuda_fast_triu_tril_f32(
-                static_cast<const float*>(x->mem_ptr), static_cast<float*>(out->mem_ptr),
-                batch, rows, cols, param1, is_lower);
+            cuda_fast_triu_tril_u32(x->mem_ptr, out->mem_ptr, batch, rows, cols, param1, is_lower);
         } else {
             cuda_fast_triu_tril_16f(x->mem_ptr, out->mem_ptr, batch, rows, cols, param1, is_lower);
         }
@@ -144,7 +158,16 @@ VarPtr FastShapeOp::grad(Var* out_v, Var* dout, Var* v, int v_index) {
         df = df_h.ptr;
     }
     if (mode == 0) return make_shape(df, param0, 0, 0);
-    if (mode == 1) return make_shape(df, param0, -param1, 1);
+    if (mode == 1) {
+        int64 dsz = x->shape[param0];
+        int64 rev_shift = 0;
+        if (dsz > 0) {
+            int64 rem = param1 % dsz;
+            if (rem < 0) rem += dsz;
+            rev_shift = (rem == 0) ? 0 : (dsz - rem);
+        }
+        return make_shape(df, param0, rev_shift, 1);
+    }
     if (mode == 2 || mode == 3) return make_shape(df, 0, param1, mode);
     if (mode == 4) {
         int64 d = std::min<int64>(x->shape[0], x->shape[1]);
@@ -155,6 +178,10 @@ VarPtr FastShapeOp::grad(Var* out_v, Var* dout, Var* v, int v_index) {
         return make_shape(df, 0, param1, 6);
     }
     // mode == 6: diagonal_last2 backward -> scatter into x->shape
+    if (out_v->num == 0 || x->num == 0) {
+        static auto make_number = op_constructor<VarPtr, float, Var*>("number");
+        return make_number(0.0f, x);
+    }
     int ndim = static_cast<int>(x->shape.size());
     int64 row_off = param1 < 0 ? -param1 : 0;
     int64 col_off = param1 > 0 ? param1 : 0;

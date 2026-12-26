@@ -1249,7 +1249,8 @@ Var.transpose = Var.permute = permute = transpose
 def _flatten_cpu(input, start_dim=0, end_dim=-1):
     '''flatten dimentions by reshape'''
     in_shape = input.shape
-    if not in_shape:
+    ndim = len(in_shape)
+    if ndim == 0:
         if start_dim not in (-1, 0):
             raise IndexError(
                 "Dimension out of range (expected to be in range of [-1, 0], "
@@ -1258,24 +1259,38 @@ def _flatten_cpu(input, start_dim=0, end_dim=-1):
             raise IndexError(
                 "Dimension out of range (expected to be in range of [-1, 0], "
                 f"but got {end_dim})")
-        return input.reshape([1])
-    start_dim = len(in_shape) + start_dim if start_dim < 0 else start_dim
-    end_dim = len(in_shape) + end_dim if end_dim < 0 else end_dim
+        return input.reshape((1,))
+    orig_start = start_dim
+    orig_end = end_dim
+    if start_dim < 0:
+        start_dim += ndim
+    if end_dim < 0:
+        end_dim += ndim
+    if start_dim < 0 or start_dim >= ndim:
+        raise IndexError(f"Dimension out of range (expected to be in range of [{-ndim}, {ndim - 1}], but got {orig_start})")
+    if end_dim < 0 or end_dim >= ndim:
+        raise IndexError(f"Dimension out of range (expected to be in range of [{-ndim}, {ndim - 1}], but got {orig_end})")
     if end_dim < start_dim:
         raise ValueError("flatten: end_dim must be greater than or equal to start_dim")
-    if len(in_shape) <= end_dim:
-        raise IndexError(f"Dimension out of range (expected to be in range of [{-len(in_shape)}, {len(in_shape) - 1}], but got {end_dim})")
-    out_shape = []
-    for i in range(0,start_dim,1): out_shape.append(in_shape[i])
+    if start_dim == end_dim:
+        return input
     dims = 1
-    for i in range(start_dim, end_dim+1, 1): dims *= in_shape[i]
+    for i in range(start_dim, end_dim + 1):
+        dims *= in_shape[i]
+    if start_dim == 0 and end_dim == ndim - 1:
+        return input.reshape((dims,))
+    out_shape = list(in_shape[:start_dim])
     out_shape.append(dims)
-    for i in range(end_dim+1,len(in_shape),1): out_shape.append(in_shape[i])
+    if end_dim + 1 < ndim:
+        out_shape.extend(in_shape[end_dim + 1:])
     return input.reshape(out_shape)
 
 _register_kernel("flatten", "*", _flatten_cpu)
 
 def flatten(input, start_dim=0, end_dim=-1):
+    sole_default = getattr(_try_dispatch, "_sole_default", None)
+    if sole_default is not None and sole_default("flatten", _flatten_cpu):
+        return _flatten_cpu(input, start_dim, end_dim)
     return _try_dispatch("flatten", input, start_dim, end_dim)
 
 Var.flatten = flatten

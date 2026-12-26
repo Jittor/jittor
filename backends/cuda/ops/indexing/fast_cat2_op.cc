@@ -3,6 +3,7 @@
 // This file is subject to the terms and conditions defined in
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
+#include <limits>
 #include "ops/indexing/fast_cat2_op.h"
 #include "ops/composite/array_op.h"
 #include "core/var.h"
@@ -72,6 +73,7 @@ FastCat2Op::FastCat2Op(Var* x, int dim, int64 fill_len, int64 fill_bits, bool fi
     int dsize = x->dtype().dsize();
     USER_CHECK(dsize == 1 || dsize == 2 || dsize == 4 || dsize == 8)
         << "fast_cat2 unsupported dtype size " << dsize;
+    USER_CHECK(fill_len >= 0) << "fast_cat2 fill_len must be non-negative: " << fill_len;
     int nd = (int)x->shape.size();
     if (!x->is_contiguous() && nd > 4) {
         VarPtr xc = contiguous_storage(x);
@@ -169,9 +171,23 @@ void FastCat2Op::infer_shape() {
         USER_CHECK(d >= 0 && d < nd) << "fast_cat2 dim out of range: " << dim;
         dim = d;
         NanoVector shape;
+        USER_CHECK(fill_len >= 0 && a->shape[d] <= std::numeric_limits<int64>::max() - fill_len)
+            << "fast_cat2 output dimension overflow";
+        int64 total = 1;
         for (int i = 0; i < nd; ++i) {
-            shape.push_back_check_overflow(i == d ? (a->shape[i] + fill_len) : a->shape[i]);
+            int64 dim_sz = (i == d) ? (a->shape[i] + fill_len) : a->shape[i];
+            if (dim_sz > 0 && total > 0) {
+                USER_CHECK(total <= std::numeric_limits<int64>::max() / dim_sz)
+                    << "fast_cat2 output element count overflow";
+                total *= dim_sz;
+            } else {
+                total = 0;
+            }
+            shape.push_back_check_overflow(dim_sz);
         }
+        const int64 eb = static_cast<int64>(a->dtype().dsize());
+        USER_CHECK(total == 0 || total <= std::numeric_limits<int64>::max() / eb)
+            << "fast_cat2 output byte size overflow";
         out->set_shape(shape);
         return;
     }
@@ -181,15 +197,30 @@ void FastCat2Op::infer_shape() {
     USER_CHECK(d >= 0 && d < nd) << "fast_cat2 dim out of range: " << dim;
     dim = d;
     NanoVector shape;
+    int64 total = 1;
     for (int i = 0; i < nd; ++i) {
+        int64 dim_sz = 0;
         if (i == d) {
-            shape.push_back_check_overflow(a->shape[i] + b->shape[i]);
+            USER_CHECK(a->shape[i] <= std::numeric_limits<int64>::max() - b->shape[i])
+                << "fast_cat2 output dimension overflow";
+            dim_sz = a->shape[i] + b->shape[i];
         } else {
             USER_CHECK(a->shape[i] == b->shape[i])
                 << "fast_cat2 shape mismatch at axis " << i << ": " << a->shape << " vs " << b->shape;
-            shape.push_back_check_overflow(a->shape[i]);
+            dim_sz = a->shape[i];
         }
+        if (dim_sz > 0 && total > 0) {
+            USER_CHECK(total <= std::numeric_limits<int64>::max() / dim_sz)
+                << "fast_cat2 output element count overflow";
+            total *= dim_sz;
+        } else {
+            total = 0;
+        }
+        shape.push_back_check_overflow(dim_sz);
     }
+    const int64 eb = static_cast<int64>(a->dtype().dsize());
+    USER_CHECK(total == 0 || total <= std::numeric_limits<int64>::max() / eb)
+        << "fast_cat2 output byte size overflow";
     out->set_shape(shape);
 }
 

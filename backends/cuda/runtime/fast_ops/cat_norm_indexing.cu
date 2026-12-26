@@ -606,14 +606,44 @@ struct CatNArgs {
     int64_t ends[kFastCatNMax];
     int64_t row_strides[kFastCatNMax];
     int64_t uniform_w;
+    FastDivmod row_dm;
+    FastDivmod uni_dm;
     int n;
+    int use_u32;
 };
 
 template <typename T>
-__global__ void k_cat_n_contig(
+__global__ __launch_bounds__(256) void k_cat_n_contig(
     CatNArgs args, T* __restrict__ out, int64_t outer, int64_t row_w
 ) {
-    int64_t total = outer * row_w;
+    const int64_t total = outer * row_w;
+    if (args.use_u32) {
+        const uint32_t tot32 = static_cast<uint32_t>(total);
+        for (uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+             idx < tot32;
+             idx += gridDim.x * blockDim.x) {
+            uint32_t col = 0u;
+            uint32_t o = fast_divmod_u32(idx, args.row_dm, col);
+            if (args.uniform_w > 0) {
+                uint32_t off = 0u;
+                uint32_t k = fast_divmod_u32(col, args.uni_dm, off);
+                const T* src = static_cast<const T*>(args.ptrs[k]);
+                out[idx] = __ldg(src + static_cast<int64_t>(o) * args.row_strides[k] + static_cast<int64_t>(off));
+            } else {
+                int lo = 0, hi = args.n - 1;
+                int64_t col64 = static_cast<int64_t>(col);
+                while (lo < hi) {
+                    int mid = (lo + hi) >> 1;
+                    if (col64 < args.ends[mid]) hi = mid;
+                    else lo = mid + 1;
+                }
+                int64_t prev = lo > 0 ? args.ends[lo - 1] : 0;
+                const T* src = static_cast<const T*>(args.ptrs[lo]);
+                out[idx] = __ldg(src + static_cast<int64_t>(o) * args.row_strides[lo] + (col64 - prev));
+            }
+        }
+        return;
+    }
     for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
          idx < total;
          idx += static_cast<int64_t>(gridDim.x) * blockDim.x) {
@@ -674,7 +704,13 @@ void cuda_fast_cat_n_contig(
     }
     args.uniform_w = uniform ? first_w : 0;
     int64_t row_w = acc;
-    int blocks = grid_blocks(outer * row_w);
+    int64_t total_items = outer * row_w;
+    bool u32_ok = (total_items <= 0x7fffffffLL && row_w >= 1 && row_w <= 0x7fffffffLL
+                   && (!uniform || (first_w >= 1 && first_w <= 0x7fffffffLL)));
+    args.use_u32 = u32_ok ? 1 : 0;
+    args.row_dm = u32_ok ? make_fast_divmod(static_cast<uint32_t>(row_w)) : FastDivmod{1u, 0u, 0u};
+    args.uni_dm = (u32_ok && uniform) ? make_fast_divmod(static_cast<uint32_t>(first_w)) : FastDivmod{1u, 0u, 0u};
+    int blocks = grid_blocks(total_items);
     if (shift == 4) {
         k_cat_n_contig<int4><<<blocks, 256, 0, fast_ops_stream()>>>(args, static_cast<int4*>(out), outer, row_w);
     } else if (shift == 2) {
@@ -3260,28 +3296,63 @@ __global__ void k_histc_global_f32(
     }
 }
 
-// ---- Fast 3D Cross Product ----
-__global__ void k_cross_inner1_f32(
+// ---- Fast 3D Cross Product (coalesced shared-memory tile + FastDivmod strided) ----
+__global__ __launch_bounds__(256) void k_cross_inner1_f32(
     const float* __restrict__ a, const float* __restrict__ b, float* __restrict__ out,
     int64_t outer
 ) {
-    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-         i < outer;
-         i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
-        int64_t base = i * 3;
-        float a0 = a[base], a1 = a[base + 1], a2 = a[base + 2];
-        float b0 = b[base], b1 = b[base + 1], b2 = b[base + 2];
-        out[base]     = a1 * b2 - a2 * b1;
-        out[base + 1] = a2 * b0 - a0 * b2;
-        out[base + 2] = a0 * b1 - a1 * b0;
+    __shared__ float sa[768];
+    __shared__ float sb[768];
+    const int tid = threadIdx.x;
+    const int64_t n_tiles = (outer + 255) >> 8;
+    for (int64_t tile = blockIdx.x; tile < n_tiles; tile += gridDim.x) {
+        const int64_t vec_base = tile << 8;
+        const int64_t rem_vec = outer - vec_base;
+        const int n_vec = static_cast<int>(rem_vec < 256 ? rem_vec : 256);
+        const int n_elem = n_vec * 3;
+        const int64_t elem_base = vec_base * 3;
+        for (int j = tid; j < n_elem; j += 256) {
+            sa[j] = a[elem_base + j];
+            sb[j] = b[elem_base + j];
+        }
+        __syncthreads();
+        if (tid < n_vec) {
+            const int t3 = tid * 3;
+            float a0 = sa[t3], a1 = sa[t3 + 1], a2 = sa[t3 + 2];
+            float b0 = sb[t3], b1 = sb[t3 + 1], b2 = sb[t3 + 2];
+            sa[t3]     = a1 * b2 - a2 * b1;
+            sa[t3 + 1] = a2 * b0 - a0 * b2;
+            sa[t3 + 2] = a0 * b1 - a1 * b0;
+        }
+        __syncthreads();
+        for (int j = tid; j < n_elem; j += 256) {
+            out[elem_base + j] = sa[j];
+        }
+        __syncthreads();
     }
 }
 
-__global__ void k_cross_strided_f32(
+__global__ __launch_bounds__(256) void k_cross_strided_f32(
     const float* __restrict__ a, const float* __restrict__ b, float* __restrict__ out,
-    int64_t outer, int64_t inner
+    int64_t outer, int64_t inner, FastDivmod inner_dm, int use_u32
 ) {
-    int64_t total = outer * inner;
+    const int64_t total = outer * inner;
+    if (use_u32) {
+        const uint32_t tot32 = static_cast<uint32_t>(total);
+        for (uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+             idx < tot32;
+             idx += gridDim.x * blockDim.x) {
+            uint32_t ii = 0u;
+            uint32_t o = fast_divmod_u32(idx, inner_dm, ii);
+            int64_t base = static_cast<int64_t>(o) * 3 * inner + static_cast<int64_t>(ii);
+            float a0 = a[base], a1 = a[base + inner], a2 = a[base + 2 * inner];
+            float b0 = b[base], b1 = b[base + inner], b2 = b[base + 2 * inner];
+            out[base]             = a1 * b2 - a2 * b1;
+            out[base + inner]     = a2 * b0 - a0 * b2;
+            out[base + 2 * inner] = a0 * b1 - a1 * b0;
+        }
+        return;
+    }
     for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
          idx < total;
          idx += static_cast<int64_t>(gridDim.x) * blockDim.x) {
@@ -3673,10 +3744,14 @@ void cuda_fast_cross_f32(
     int64_t outer, int64_t inner
 ) {
     if (outer <= 0 || inner <= 0) return;
+    cudaStream_t stream = fast_ops_stream();
     if (inner == 1) {
-        k_cross_inner1_f32<<<grid_blocks(outer), 256, 0, fast_ops_stream()>>>(a, b, out, outer);
+        k_cross_inner1_f32<<<grid_blocks(outer), 256, 0, stream>>>(a, b, out, outer);
     } else {
-        k_cross_strided_f32<<<grid_blocks(outer * inner), 256, 0, fast_ops_stream()>>>(a, b, out, outer, inner);
+        int64_t total = outer * inner;
+        bool u32 = (total <= 0x7fffffffLL && inner >= 1 && inner <= 0x7fffffffLL);
+        FastDivmod dm = u32 ? make_fast_divmod(static_cast<uint32_t>(inner)) : FastDivmod{1u, 0u, 0u};
+        k_cross_strided_f32<<<grid_blocks(total), 256, 0, stream>>>(a, b, out, outer, inner, dm, u32 ? 1 : 0);
     }
     checkCudaErrors(cudaGetLastError());
 }

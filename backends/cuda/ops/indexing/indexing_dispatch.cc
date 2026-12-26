@@ -5,7 +5,10 @@
 // ***************************************************************
 // CUDA BackendOpSlot dispatcher registrations for the indexing domain.
 
+#include <limits>
 #include "ops/dispatch_common.h"
+#include "ops/fast_direct_exec.h"
+#include "runtime/cuda_fast_ops.h"
 
 namespace jittor {
 
@@ -117,6 +120,15 @@ PyObject* cuda_dispatch_masked_fill(PyObject* const* args, Py_ssize_t nargs) {
     return wrap_one(ctor(x->grad_input(), m->grad_input(), fill_val));
 }
 
+#if defined(IS_CUDA) && !defined(IS_COREX)
+static inline int direct_shape_fp_dtype_id(NanoString dt) {
+    if (dt == ns_float32) return 0;
+    if (dt == ns_float16) return 1;
+    if (dt == ns_bfloat16) return 2;
+    return -1;
+}
+#endif
+
 PyObject* cuda_dispatch_shape(PyObject* const* args, Py_ssize_t nargs) {
     if (nargs != 4) return nullptr;
     VarHolder* x = check_cuda_vh(args[0], kDtypeAll);
@@ -125,10 +137,139 @@ PyObject* cuda_dispatch_shape(PyObject* const* args, Py_ssize_t nargs) {
     int64 p1 = 0;
     if (!parse_int(args[1], p0) || !parse_int64(args[2], p1) || !parse_int(args[3], mode))
         return nullptr;
+    if (mode < 0 || mode > 6) return nullptr;
     if ((mode == 2 || mode == 3) && x->var->dsize() != 2 && x->var->dsize() != 4)
         return nullptr;
     if (mode == 4 && (backend_dtype_bit(x->var->dtype()) & kDtypeFloat3) == 0)
         return nullptr;
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    {
+        Var* xv = nullptr;
+        DirectExecTarget tgt;
+        DirectExecOptions opts;
+        opts.allow_empty = true;
+        if (can_direct_exec_cuda(args[0], xv, tgt, opts)) {
+            const int ndim = static_cast<int>(xv->shape.size());
+            const int eb = static_cast<int>(xv->dsize());
+            if (dsize_1_2_4_8(xv)) {
+                bool valid = false;
+                int norm_p0 = p0;
+                NanoVector oshape;
+                if (mode == 0 || mode == 1) {
+                    if (ndim >= 1) {
+                        if (norm_p0 < 0) norm_p0 += ndim;
+                        if (norm_p0 >= 0 && norm_p0 < ndim) {
+                            oshape = xv->shape;
+                            valid = true;
+                        }
+                    }
+                } else if (mode == 2 || mode == 3) {
+                    if (ndim >= 2 && (eb == 2 || eb == 4)) {
+                        oshape = xv->shape;
+                        valid = true;
+                    }
+                } else if (mode == 4) {
+                    if (ndim == 2 && direct_shape_fp_dtype_id(xv->dtype()) >= 0) {
+                        oshape = NanoVector();
+                        valid = true;
+                    }
+                } else if (mode == 5) {
+                    if (ndim == 1 && p1 != std::numeric_limits<int64>::min()) {
+                        const int64 abs_d = p1 >= 0 ? p1 : -p1;
+                        if (xv->shape[0] <= std::numeric_limits<int64>::max() - abs_d) {
+                            const int64 out_n = xv->shape[0] + abs_d;
+                            if (out_n == 0 || (out_n <= std::numeric_limits<int64>::max() / out_n
+                                    && (out_n * out_n) <= std::numeric_limits<int64>::max() / eb)) {
+                                oshape = NanoVector(out_n, out_n);
+                                valid = true;
+                            }
+                        }
+                    }
+                } else if (mode == 6) {
+                    if (ndim >= 2) {
+                        const int64 rows = xv->shape[ndim - 2];
+                        const int64 cols = xv->shape[ndim - 1];
+                        int64 dlen = 0;
+                        if (p1 >= 0) {
+                            dlen = (p1 >= cols) ? 0 : std::min<int64>(rows, cols - p1);
+                        } else if (p1 != std::numeric_limits<int64>::min() && -p1 < rows) {
+                            dlen = std::min<int64>(rows + p1, cols);
+                        }
+                        for (int i = 0; i < ndim - 2; ++i) oshape.push_back(xv->shape[i]);
+                        oshape.push_back(dlen);
+                        valid = true;
+                    }
+                }
+                if (valid) {
+                    PyObject* res = run_direct_cuda_single(
+                            tgt, oshape, xv->dtype(),
+                            [&](Var* out, DirectExecCudaScope& sc) -> bool {
+                                if (!out->num && mode != 4 && mode != 5) return true;
+                                if (mode == 0 || mode == 1) {
+                                    int64_t outer = 1, inner = 1;
+                                    for (int i = 0; i < norm_p0; ++i) outer *= xv->shape[i];
+                                    for (int i = norm_p0 + 1; i < ndim; ++i) inner *= xv->shape[i];
+                                    sc.arm_launch();
+                                    if (mode == 0) {
+                                        cuda_fast_flip_1d(
+                                            xv->mem_ptr, out->mem_ptr,
+                                            outer, xv->shape[norm_p0], inner, eb);
+                                    } else {
+                                        cuda_fast_roll_1d(
+                                            xv->mem_ptr, out->mem_ptr,
+                                            outer, xv->shape[norm_p0], inner, p1, eb);
+                                    }
+                                } else if (mode == 2 || mode == 3) {
+                                    int64_t batch = 1;
+                                    for (int i = 0; i < ndim - 2; ++i) batch *= xv->shape[i];
+                                    const int64_t rows = xv->shape[ndim - 2];
+                                    const int64_t cols = xv->shape[ndim - 1];
+                                    const int is_lower = (mode == 3) ? 1 : 0;
+                                    sc.arm_launch();
+                                    if (eb == 4) {
+                                        cuda_fast_triu_tril_u32(
+                                            xv->mem_ptr, out->mem_ptr, batch, rows, cols, p1, is_lower);
+                                    } else {
+                                        cuda_fast_triu_tril_16f(
+                                            xv->mem_ptr, out->mem_ptr, batch, rows, cols, p1, is_lower);
+                                    }
+                                } else if (mode == 4) {
+                                    const int64_t size = std::min<int64_t>(xv->shape[0], xv->shape[1]);
+                                    const int64_t stride = xv->shape[1] + 1;
+                                    sc.arm_launch();
+                                    if (size <= 0) {
+                                        cuda_fill_bytes(
+                                            out->mem_ptr, Device{BackendId::Cuda, sc.device_id()},
+                                            0, static_cast<size_t>(eb));
+                                    } else {
+                                        cuda_fast_trace_t(
+                                            xv->mem_ptr, out->mem_ptr, size, stride,
+                                            direct_shape_fp_dtype_id(xv->dtype()));
+                                    }
+                                } else if (mode == 5) {
+                                    if (out->num > 0) {
+                                        sc.arm_launch();
+                                        cuda_fast_diag_1d_to_2d(
+                                            xv->mem_ptr, out->mem_ptr, xv->shape[0], p1, eb);
+                                    }
+                                } else {
+                                    int64_t batch = 1;
+                                    for (int i = 0; i < ndim - 2; ++i) batch *= xv->shape[i];
+                                    const int64_t rows = xv->shape[ndim - 2];
+                                    const int64_t cols = xv->shape[ndim - 1];
+                                    const int64_t dlen = out->shape[out->shape.size() - 1];
+                                    sc.arm_launch();
+                                    cuda_fast_diagonal_last2(
+                                        xv->mem_ptr, out->mem_ptr, batch, rows, cols, p1, dlen, eb);
+                                }
+                                return true;
+                            });
+                    if (res || PyErr_Occurred()) return res;
+                }
+            }
+        }
+    }
+#endif
     static auto ctor = op_constructor<VarPtr, Var*, int, int64, int>("fast_shape");
     return wrap_one(ctor(x->grad_input(), p0, p1, mode));
 }
@@ -142,6 +283,62 @@ PyObject* cuda_dispatch_repeat(PyObject* const* args, Py_ssize_t nargs) {
     NanoVector repeats;
     if (!parse_nanovec(args[1], repeats) || static_cast<int>(repeats.size()) != ndim)
         return nullptr;
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    {
+        Var* xv = nullptr;
+        DirectExecTarget tgt;
+        DirectExecOptions opts;
+        opts.allow_empty = true;
+        if (can_direct_exec_cuda(args[0], xv, tgt, opts)) {
+            const int xnd = static_cast<int>(xv->shape.size());
+            if (xnd >= 1 && xnd <= 6 && static_cast<int>(repeats.size()) == xnd && dsize_1_2_4_8(xv)) {
+                NanoVector oshape;
+                bool ok = true;
+                int64 total = 1;
+                for (int i = 0; i < xnd; ++i) {
+                    if (repeats[i] < 0) { ok = false; break; }
+                    if (repeats[i] > 0 && xv->shape[i] > std::numeric_limits<int64>::max() / repeats[i]) {
+                        ok = false;
+                        break;
+                    }
+                    const int64 dim_sz = xv->shape[i] * repeats[i];
+                    if (dim_sz > 0 && total > 0) {
+                        if (total > std::numeric_limits<int64>::max() / dim_sz) {
+                            ok = false;
+                            break;
+                        }
+                        total *= dim_sz;
+                    } else {
+                        total = 0;
+                    }
+                    oshape.push_back(dim_sz);
+                }
+                if (ok && total > 0 && total > std::numeric_limits<int64>::max() / static_cast<int64>(xv->dsize())) {
+                    ok = false;
+                }
+                if (ok) {
+                    const int eb = static_cast<int>(xv->dsize());
+                    PyObject* res = run_direct_cuda_single(
+                            tgt, oshape, xv->dtype(),
+                            [&](Var* out, DirectExecCudaScope& sc) -> bool {
+                                if (out->num > 0) {
+                                    int64_t in_s[6] = {}, out_s[6] = {};
+                                    for (int i = 0; i < xnd; ++i) {
+                                        in_s[i] = xv->shape[i];
+                                        out_s[i] = out->shape[i];
+                                    }
+                                    sc.arm_launch();
+                                    cuda_fast_repeat_nd(
+                                        xv->mem_ptr, out->mem_ptr, xnd, in_s, out_s, out->num, eb);
+                                }
+                                return true;
+                            });
+                    if (res || PyErr_Occurred()) return res;
+                }
+            }
+        }
+    }
+#endif
     static auto ctor = op_constructor<VarPtr, Var*, NanoVector>("fast_repeat");
     return wrap_one(ctor(x->grad_input(), repeats));
 }
@@ -157,6 +354,65 @@ PyObject* cuda_dispatch_cat2(PyObject* const* args, Py_ssize_t nargs) {
         bool neg_a = false;
         if (nargs >= 3 && !parse_int(args[2], dim)) return nullptr;
         if (nargs >= 4 && !parse_bool(args[3], neg_a)) return nullptr;
+#if defined(IS_CUDA) && !defined(IS_COREX)
+        {
+            Var* av = nullptr;
+            Var* bv = nullptr;
+            DirectExecTarget tgt;
+            DirectExecOptions opts;
+            opts.allow_empty = false;
+            if (can_direct_exec_cuda(args[0], args[1], av, bv, tgt, opts)) {
+                const int nd = static_cast<int>(av->shape.size());
+                const int d = dim < 0 ? dim + nd : dim;
+                bool ok = (nd > 0 && static_cast<int>(bv->shape.size()) == nd
+                           && d >= 0 && d < nd && av->dtype() == bv->dtype()
+                           && dsize_1_2_4_8(av));
+                NanoVector oshape;
+                for (int i = 0; ok && i < nd; ++i) {
+                    if (i == d) {
+                        if (av->shape[i] > std::numeric_limits<int64>::max() - bv->shape[i]) {
+                            ok = false;
+                            break;
+                        }
+                        oshape.push_back(av->shape[i] + bv->shape[i]);
+                    } else {
+                        if (av->shape[i] != bv->shape[i]) { ok = false; break; }
+                        oshape.push_back(av->shape[i]);
+                    }
+                }
+                if (ok) {
+                    int64 total = 1;
+                    for (int i = 0; i < nd; ++i) {
+                        if (oshape[i] > 0 && total > 0) {
+                            if (total > std::numeric_limits<int64>::max() / oshape[i]) { ok = false; break; }
+                            total *= oshape[i];
+                        } else {
+                            total = 0;
+                        }
+                    }
+                }
+                if (ok) {
+                    const int dsize = static_cast<int>(av->dtype().dsize());
+                    PyObject* res = run_direct_cuda_single(
+                            tgt, oshape, av->dtype(),
+                            [&](Var* out, DirectExecCudaScope& sc) -> bool {
+                                if (out->num > 0) {
+                                    int64_t outer = 1, inner = dsize;
+                                    for (int i = 0; i < d; ++i) outer *= out->shape[i];
+                                    for (int i = d + 1; i < nd; ++i) inner *= out->shape[i];
+                                    sc.arm_launch();
+                                    cuda_fast_cat2_contig(
+                                        av->mem_ptr, bv->mem_ptr, out->mem_ptr,
+                                        outer, av->shape[d] * inner, bv->shape[d] * inner,
+                                        neg_a ? dsize : 0);
+                                }
+                                return true;
+                            });
+                    if (res || PyErr_Occurred()) return res;
+                }
+            }
+        }
+#endif
         static auto ctor = op_constructor<VarPtr, Var*, Var*, int, bool>("fast_cat2");
         return wrap_one(ctor(a->grad_input(), b->grad_input(), dim, neg_a));
     }
@@ -169,6 +425,56 @@ PyObject* cuda_dispatch_cat2(PyObject* const* args, Py_ssize_t nargs) {
         if (!parse_int(args[1], dim) || !parse_int64(args[2], fill_len)
                 || !parse_int64(args[3], fill_bits) || !parse_bool(args[4], fill_first))
             return nullptr;
+        if (fill_len < 0) return nullptr;
+#if defined(IS_CUDA) && !defined(IS_COREX)
+        {
+            Var* xv = nullptr;
+            DirectExecTarget tgt;
+            DirectExecOptions opts;
+            opts.allow_empty = false;
+            if (fill_len >= 0 && can_direct_exec_cuda(args[0], xv, tgt, opts)) {
+                const int nd = static_cast<int>(xv->shape.size());
+                const int d = dim < 0 ? dim + nd : dim;
+                if (nd > 0 && d >= 0 && d < nd && dsize_1_2_4_8(xv)
+                        && xv->shape[d] <= std::numeric_limits<int64>::max() - fill_len) {
+                    NanoVector oshape;
+                    bool ok = true;
+                    int64 total = 1;
+                    for (int i = 0; i < nd; ++i) {
+                        const int64 dim_sz = (i == d) ? (xv->shape[i] + fill_len) : xv->shape[i];
+                        if (dim_sz > 0 && total > 0) {
+                            if (total > std::numeric_limits<int64>::max() / dim_sz) { ok = false; break; }
+                            total *= dim_sz;
+                        } else {
+                            total = 0;
+                        }
+                        oshape.push_back(dim_sz);
+                    }
+                    if (ok) {
+                    const int dsize = static_cast<int>(xv->dtype().dsize());
+                    PyObject* res = run_direct_cuda_single(
+                            tgt, oshape, xv->dtype(),
+                            [&](Var* out, DirectExecCudaScope& sc) -> bool {
+                                if (out->num > 0) {
+                                    int64_t outer = 1, inner = 1;
+                                    for (int i = 0; i < d; ++i) outer *= out->shape[i];
+                                    for (int i = d + 1; i < nd; ++i) inner *= out->shape[i];
+                                    sc.arm_launch();
+                                    cuda_fast_cat2_const(
+                                        xv->mem_ptr, out->mem_ptr,
+                                        1, outer, out->shape[d], inner,
+                                        2, fill_len, fill_first ? 1 : 0,
+                                        0, xv->shape[d] * inner, inner, 1,
+                                        dsize, static_cast<uint64_t>(fill_bits));
+                                }
+                                return true;
+                            });
+                    if (res || PyErr_Occurred()) return res;
+                    }
+                }
+            }
+        }
+#endif
         static auto ctor = op_constructor<VarPtr, Var*, int, int64, int64, bool>("fast_cat2");
         return wrap_one(ctor(x->grad_input(), dim, fill_len, fill_bits, fill_first));
     }
@@ -177,15 +483,95 @@ PyObject* cuda_dispatch_cat2(PyObject* const* args, Py_ssize_t nargs) {
 
 PyObject* cuda_dispatch_cat_n(PyObject* const* args, Py_ssize_t nargs) {
     if (nargs < 1 || nargs > 2) return nullptr;
-    PyObject* seq = args[0];
-    Py_ssize_t len = 0;
-    bool is_list = PyList_Check(seq);
-    bool is_tuple = PyTuple_Check(seq);
-    if (!is_list && !is_tuple) return nullptr;
-    len = is_list ? PyList_GET_SIZE(seq) : PyTuple_GET_SIZE(seq);
+    PyObject* raw_seq = args[0];
+    if (!PyList_Check(raw_seq) && !PyTuple_Check(raw_seq)) return nullptr;
+    PyObject* snap_raw = PyTuple_CheckExact(raw_seq)
+        ? (Py_INCREF(raw_seq), raw_seq)
+        : PySequence_Tuple(raw_seq);
+    if (!snap_raw) return nullptr;
+    PyObjHolder snap(snap_raw);
+    PyObject* seq = snap.obj;
+    const bool is_list = false;
+    Py_ssize_t len = PyTuple_GET_SIZE(seq);
     if (len < 2 || len > 32) return nullptr;
     int dim = 0;
     if (nargs >= 2 && !parse_int(args[1], dim)) return nullptr;
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    {
+        vector<Var*> dvars;
+        DirectExecTarget tgt;
+        DirectExecOptions opts;
+        opts.allow_empty = false;
+        if (can_direct_exec_cuda_sequence(seq, dvars, tgt, opts)
+                && dvars.size() >= 2 && dvars.size() <= 32) {
+            Var* first = dvars[0];
+            const int nd = static_cast<int>(first->shape.size());
+            const int d = dim < 0 ? dim + nd : dim;
+            bool ok = (nd > 0 && d >= 0 && d < nd && dsize_1_2_4_8(first));
+            int64 extent = 0;
+            for (size_t i = 0; ok && i < dvars.size(); ++i) {
+                Var* v = dvars[i];
+                if (v->dtype() != first->dtype() || static_cast<int>(v->shape.size()) != nd) {
+                    ok = false;
+                    break;
+                }
+                for (int a = 0; a < nd; ++a) {
+                    if (a != d && v->shape[a] != first->shape[a]) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (!ok || extent > std::numeric_limits<int64>::max() - v->shape[d]) {
+                    ok = false;
+                    break;
+                }
+                extent += v->shape[d];
+            }
+            if (ok) {
+                NanoVector oshape;
+                int64 total = 1;
+                for (int a = 0; a < nd; ++a) {
+                    const int64 dim_sz = (a == d) ? extent : first->shape[a];
+                    if (dim_sz > 0 && total > 0) {
+                        if (total > std::numeric_limits<int64>::max() / dim_sz) { ok = false; break; }
+                        total *= dim_sz;
+                    } else {
+                        total = 0;
+                    }
+                    oshape.push_back(dim_sz);
+                }
+                if (ok) {
+                PyObject* res = run_direct_cuda_single(
+                        tgt, oshape, first->dtype(),
+                        [&](Var* out, DirectExecCudaScope& sc) -> bool {
+                            if (out->num > 0) {
+                                int64_t outer = 1, inner = out->dtype().dsize();
+                                for (int a = 0; a < d; ++a) outer *= out->shape[a];
+                                for (int a = d + 1; a < nd; ++a) inner *= out->shape[a];
+                                const void* ptrs[32];
+                                int64_t dim_bytes[32];
+                                int64_t src_row_strides[32];
+                                const int n = static_cast<int>(dvars.size());
+                                for (int i = 0; i < n; ++i) {
+                                    ptrs[i] = dvars[i]->mem_ptr;
+                                    dim_bytes[i] = dvars[i]->shape[d] * inner;
+                                    src_row_strides[i] = dim_bytes[i];
+                                }
+                                sc.arm_launch();
+                                cuda_fast_cat_n_contig(
+                                    ptrs, dim_bytes, n, out->mem_ptr, outer, src_row_strides);
+                            }
+                            return true;
+                        });
+                    if (res || PyErr_Occurred()) return res;
+                }
+            }
+        }
+    }
+#endif
+    // Snapshot `seq` is immutable in case prepare_direct_exec_cuda drained releases.
+    len = is_list ? PyList_GET_SIZE(seq) : PyTuple_GET_SIZE(seq);
+    if (len < 2 || len > 32) return nullptr;
     vector<Var*> vars;
     vars.reserve(static_cast<size_t>(len));
     Var* first = nullptr;
