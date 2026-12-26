@@ -297,18 +297,7 @@ Example::
         raise TypeError("scatter() received both 'src' and 'value'")
     if reduce is None:
         reduce = 'void'
-    # Clone first: the write below goes through setitem, which mutates its
-    # target. Without the clone `y = x.scatter(...)` silently rewrote x -- the
-    # opposite of torch, and the reason scatter_add had to clone by hand.
-    if reduce in ("void", "add") and isinstance(x, Var) and isinstance(index, Var) and isinstance(src, Var):
-        d = _indexing_dim("scatter", x, dim)
-        _indexing_index("scatter", x, d, index, bounded=True)
-        if (x.dtype == src.dtype and tuple(index.shape) == tuple(src.shape)
-                and all(index.shape[a] == x.shape[a] for a in range(x.ndim) if a != d)):
-            res = _BACKEND_SCATTER(x, index, src, d, 1.0, 1 if reduce == "add" else 0, False)
-            if res is not None:
-                return res
-    return _scatter_into(x.clone(), dim, index, src, reduce)
+    return _scatter_impl(x, dim, index, src, reduce, False)
 
 
 def scatter_(x, dim, index, src=None, reduce='void', *, value=None):
@@ -328,25 +317,46 @@ def scatter_(x, dim, index, src=None, reduce='void', *, value=None):
         result = _core._rocm_eager_scatter_inplace(x, dim, index, src, reduce == 'add')
         if result is not None:
             return result
-    if reduce in ("void", "add") and isinstance(x, Var) and isinstance(index, Var) and isinstance(src, Var):
-        import jittor as jt
-        d = _indexing_dim("scatter", x, dim)
-        _indexing_index("scatter", x, d, index, bounded=True)
-        if (x.dtype == src.dtype and tuple(index.shape) == tuple(src.shape)
-                and all(index.shape[a] == x.shape[a] for a in range(x.ndim) if a != d)):
-            import jittor as jt
-            _xd = x.__dict__
-            if ((jt.flags.no_grad or (not x.requires_grad and not src.requires_grad))
-                    and (not _xd or (len(_xd) == 1 and "_jittor_torch_ext_mutable" in _xd))):
-                eager = getattr(_core, "_cuda_eager_scatter_inplace", None)
-                if eager is not None:
-                    res = eager(x, d, index, src, reduce == "add")
-                    if res is not None:
-                        return res
-            res = _BACKEND_SCATTER(x, index, src, d, 1.0, 1 if reduce == "add" else 0, False)
-            if res is not None:
-                return x.assign(res)
-    return x.assign(_scatter_into(x, dim, index, src, reduce))
+    return _scatter_impl(x, dim, index, src, reduce, True)
+
+
+# Matches FastScatterOp::strict_bounds. Native Var accepts negative indices.
+_STRICT_SCATTER_BOUNDS = 16
+
+
+def _scatter_impl(x, dim, index, src, reduce, inplace):
+    d = _indexing_dim("scatter", x, dim)
+    _indexing_index("scatter", x, d, index, bounded=True)
+    strict = _STRICT_SCATTER_BOUNDS if type(x) is not Var and x.placement_backend == 1 else 0
+    if reduce in ("void", "add") and all(
+            index.shape[a] == x.shape[a] for a in range(x.ndim) if a != d):
+        res = None
+        if isinstance(src, Var):
+            if x.dtype == src.dtype and tuple(index.shape) == tuple(src.shape):
+                mode = strict | int(reduce == "add")
+                # Torch calls its strict eager entry directly. Native scatter_
+                # uses the lazy writer so it retains negative index wrapping.
+                if inplace and x.placement_backend == 1:
+                    res = _BACKEND_SCATTER(x, index, src, d, 1.0, mode, False, True, True)
+                else:
+                    res = _BACKEND_SCATTER(x, index, src, d, 1.0, mode, False)
+        elif type(src) in (int, float, bool) and x.placement_backend == 1:
+            # Scalar launches take a double. Preserve large integers through
+            # the tensor fallback instead of discarding their low bits.
+            dtype = _jittor_dtype_name(x.dtype)
+            if not (type(src) is int and (
+                    (dtype == "int64" and abs(src) > (1 << 53)) or
+                    (dtype == "int32" and not -(1 << 31) <= src < (1 << 31)))):
+                mode = strict | (4 if reduce == "add" else 3)
+                res = _BACKEND_SCATTER(x, index, None, d, float(src), mode, False)
+        if res is not None:
+            return x.assign(res) if inplace else res
+    # Partial shapes and unsupported fast dtypes still require Torch bounds.
+    guard = _torch_cuda_index_guard(x, index, d) if strict else None
+    res = _scatter_into(x if inplace else x.clone(), d, index, src, reduce)
+    if guard is not None:
+        res._add_dependency([guard])
+    return x.assign(res) if inplace else res
 
 
 def scatter_add(x, dim, index, src):
@@ -492,6 +502,98 @@ def index_add(x, dim, index, source, alpha=1):
     return x.scatter_add(d, full_idx, src)
 
 
+
+_TORCH_INDEX_BOUNDS_HEADER = r"""
+#include <stdint.h>
+#include <stdio.h>
+#include "ops/composite/index_bounds.h"
+
+template <typename IdxT>
+__global__ __launch_bounds__(256) static void jt_validate_torch_idx_k(
+    const IdxT* __restrict__ inp,
+    IdxT* __restrict__ outp,
+    int64_t numel,
+    int64_t size,
+    int orig_dim,
+    jittor::IndexFault* fault
+) {
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t i = idx; i < numel; i += stride) {
+        const IdxT raw = inp[i];
+        const int64_t v = static_cast<int64_t>(raw);
+        if (v < 0 || v >= size) {
+            const unsigned mask = __activemask();
+            if (fault && (threadIdx.x & 31) == __ffs(mask) - 1) {
+                if (atomicCAS(&fault->claimed, 0, 1) == 0) {
+                    fault->index = v;
+                    fault->size = size;
+                    __threadfence_system();
+                    atomicExch(&fault->dim, orig_dim);
+                    __threadfence_system();
+                } else {
+                    for (int spin = 0; spin < 4096; ++spin)
+                        if (atomicAdd(&fault->dim, 0) >= 0) break;
+                }
+            } else if (!fault) {
+                printf("[jittor] index %lld is out of bounds for dimension %d "
+                       "with size %lld\n", (long long)v, orig_dim, (long long)size);
+            }
+            __syncwarp(mask);
+            __trap();
+        }
+        if (i == 0) outp[0] = raw;
+    }
+}
+"""
+
+_TORCH_INDEX_BOUNDS_SRC = """
+const int64_t numel = (int64_t)data.at("numel");
+const int64_t size = (int64_t)data.at("size");
+const int orig_dim = (int)data.at("dim");
+if (numel <= 0) return;
+const int threads = 256;
+const int blocks = (int)std::min<int64_t>((numel + threads - 1) / threads, 65535);
+jittor::IndexFault* fault = jittor::device_index_fault();
+jt_validate_torch_idx_k<in0_type><<<blocks, threads>>>(
+    in0_p, out0_p, numel, size, orig_dim, fault);
+CHECK(0 == cudaGetLastError());
+"""
+
+
+def _run_torch_bounds_kernel(ic, size, dim):
+    import jittor as jt
+    out = jt.code(
+        (1,),
+        ic.dtype,
+        [ic],
+        data={"numel": int(ic.numel()), "size": int(size), "dim": int(dim)},
+        cuda_header=_TORCH_INDEX_BOUNDS_HEADER,
+        cuda_src=_TORCH_INDEX_BOUNDS_SRC,
+        backend="cuda",
+    ).stop_grad()
+    if jt.flags.keep_graph == 2:
+        from .._runtime.step_capture import _remember_pure_code
+        out = _remember_pure_code(out)
+    return out
+
+
+def _torch_cuda_index_guard(x, index, dim):
+    """Check Torch bounds without copying a broadcast index or replacing its version token."""
+    if (type(x) is Var or x.placement_backend != 1 or index.placement_backend != 1
+            or x.device_id != index.device_id
+            or _jittor_dtype_name(index.dtype) not in ("int64", "int32") or not index.numel()):
+        return None
+    ic = index
+    if not index._storage_is_contiguous():
+        # Only one element along each zero-stride axis needs checking.
+        strides = tuple(index._storage_strides())
+        if 0 in strides:
+            ic = index[tuple(slice(0, 1) if s == 0 else slice(None) for s in strides)]
+        ic = ic.contiguous()
+    return _run_torch_bounds_kernel(ic, int(x.shape[dim]), dim)
+
+
 def gather(x, dim, index):
     ''' if x is a 3-D array, reindex x like:
 
@@ -535,23 +637,27 @@ Example::
         isinstance(x, Var) and isinstance(index, Var)
         and all(index.shape[a] == x.shape[a] for a in range(x.ndim) if a != dim)
     )
-    if same_non_dim:
+    is_torch = (type(x) is not Var)
+    if same_non_dim and not (is_torch and x.placement_backend == 1):
         eager = getattr(_core, "_cuda_eager_gather", None)
         if eager is not None:
             res = eager(x, dim, index)
             if res is not None:
                 return res
-    result = try_dispatch("tensor.gather", x, dim, index)
-    if result is not None:
-        return result
+    guard = _torch_cuda_index_guard(x, index, dim)
+    if guard is None:
+        result = try_dispatch("tensor.gather", x, dim, index)
+        if result is not None:
+            return result
     if same_non_dim:
         res = _BACKEND_GATHER(x, index, dim, 0)
         if res is not None:
-            return res
-    shape = index.shape
-    indexes = [ f'i{i}' for i in range(len(shape)) ]
+            # Preserve the original index as the saved backward input.
+            return res if guard is None else res._add_dependency([guard])
+    indexes = [f'i{i}' for i in range(index.ndim)]
     indexes[dim] = index
-    return x.getitem(tuple(indexes))
+    res = x.getitem(tuple(indexes))
+    return res if guard is None else res._add_dependency([guard])
 
 
 def isin(elements, test_elements, assume_unique=False, invert=False):

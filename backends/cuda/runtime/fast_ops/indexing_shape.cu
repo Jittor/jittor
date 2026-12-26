@@ -250,7 +250,11 @@ template <bool Mapped = false>
 __device__ __forceinline__ int64_t fast_bounded_index(
     int64_t v, int64_t size, int dim, IndexFault* fault
 ) {
-    int64_t w = v < 0 ? v + size : v;
+    // Negative `dim` encodes strict non-negative [0, size) checking (Torch semantics)
+    // where the logical reporting dimension is `~dim` (>= 0).
+    const bool no_wrap = (dim < 0);
+    const int report_dim = no_wrap ? ~dim : dim;
+    int64_t w = (!no_wrap && v < 0) ? (v + size) : v;
     if (w < 0 || w >= size) {
         if (fault) {
             // Elect one lane per faulting warp so intra-warp threads never spin
@@ -264,7 +268,7 @@ __device__ __forceinline__ int64_t fast_bounded_index(
                     fault->index = v;
                     fault->size = size;
                     __threadfence_system();
-                    atomicExch(&fault->dim, dim);
+                    atomicExch(&fault->dim, report_dim);
                     __threadfence_system();
                 } else {
                     for (int spin = 0; spin < 4096; ++spin) {
@@ -278,7 +282,7 @@ __device__ __forceinline__ int64_t fast_bounded_index(
             __syncwarp(mask);
         } else if (!Mapped) {
             printf("[jittor] index %lld is out of bounds for dimension %d "
-                   "with size %lld\n", (long long)v, dim, (long long)size);
+                   "with size %lld\n", (long long)v, report_dim, (long long)size);
         }
         __trap();
         return 0;
@@ -511,6 +515,149 @@ __global__ void k_scatter_add_t(
         } else {
             float v = load_elem_f32<DTYPE>(srcp, pos);
             atomic_add_elem<DTYPE>(out, dst_idx, v);
+        }
+    }
+}
+
+template <typename ElemT, typename IdxT>
+__global__ void k_scatter_assign_scalar_t(
+    const IdxT* __restrict__ idxp, ElemT fill_val, ElemT* __restrict__ out,
+    int64_t outer, int64_t x_dim, int64_t idx_dim, int64_t inner,
+    int dim, IndexFault* fault
+) {
+    const int64_t idx_di = idx_dim * inner;
+    const int64_t x_di = x_dim * inner;
+    const int64_t total = outer * idx_di;
+    if (inner == 1) {
+        for (int64_t pos = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+             pos < total;
+             pos += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+            int64_t o = pos / idx_dim;
+            int64_t ti = fast_bounded_index(static_cast<int64_t>(idxp[pos]), x_dim, dim, fault);
+            out[o * x_dim + ti] = fill_val;
+        }
+        return;
+    }
+    for (int64_t pos = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         pos < total;
+         pos += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+        int64_t o = pos / idx_di;
+        int64_t rem = pos - o * idx_di;
+        int64_t inn = rem % inner;
+        int64_t ti = fast_bounded_index(static_cast<int64_t>(idxp[pos]), x_dim, dim, fault);
+        out[o * x_di + ti * inner + inn] = fill_val;
+    }
+}
+
+template <int DTYPE, typename IdxT, bool CHECK_SKIP = false>
+__global__ void k_scatter_add_scalar_t(
+    const IdxT* __restrict__ idxp, float fval, int32_t ival, void* __restrict__ out,
+    int64_t outer, int64_t x_dim, int64_t idx_dim, int64_t inner,
+    int dim, IndexFault* fault, int64_t skip_lo = -1, int64_t skip_hi = -1
+) {
+    const int64_t idx_di = idx_dim * inner;
+    const int64_t x_di = x_dim * inner;
+    const int64_t total = outer * idx_di;
+    const float add_f = (DTYPE == 1 || DTYPE == 2) ? round_to_16f<DTYPE>(fval) : fval;
+    if (inner == 1) {
+        for (int64_t pos = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+             pos < total;
+             pos += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+            int64_t o = pos / idx_dim;
+            int64_t ti = fast_bounded_index(static_cast<int64_t>(idxp[pos]), x_dim, dim, fault);
+            const int64_t dst_idx = o * x_dim + ti;
+            if constexpr (CHECK_SKIP) {
+                if (dst_idx == skip_lo || dst_idx == skip_hi) continue;
+            }
+            if constexpr (DTYPE == 3) {
+                atomicAdd(static_cast<int*>(out) + dst_idx, static_cast<int>(ival));
+            } else {
+                atomic_add_elem<DTYPE>(out, dst_idx, add_f);
+            }
+        }
+        return;
+    }
+    for (int64_t pos = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         pos < total;
+         pos += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+        int64_t o = pos / idx_di;
+        int64_t rem = pos - o * idx_di;
+        int64_t inn = rem % inner;
+        int64_t ti = fast_bounded_index(static_cast<int64_t>(idxp[pos]), x_dim, dim, fault);
+        const int64_t dst_idx = o * x_di + ti * inner + inn;
+        if constexpr (CHECK_SKIP) {
+            if (dst_idx == skip_lo || dst_idx == skip_hi) continue;
+        }
+        if constexpr (DTYPE == 3) {
+            atomicAdd(static_cast<int*>(out) + dst_idx, static_cast<int>(ival));
+        } else {
+            atomic_add_elem<DTYPE>(out, dst_idx, add_f);
+        }
+    }
+}
+
+template <int DTYPE, typename IdxT>
+__global__ __launch_bounds__(256) void k_scatter_add_scalar_16f_edge_t(
+    const IdxT* __restrict__ idxp, float fval, void* __restrict__ out,
+    int64_t outer, int64_t x_dim, int64_t idx_dim, int64_t inner,
+    int64_t skip_lo, int64_t skip_hi
+) {
+    __shared__ unsigned s_cnt_lo[8];
+    __shared__ unsigned s_cnt_hi[8];
+    const bool do_lo = (skip_lo >= 0);
+    const bool do_hi = (skip_hi >= 0 && skip_hi != skip_lo);
+    if (!do_lo && !do_hi) return;
+    const float add_f = round_to_16f<DTYPE>(fval);
+    const int64_t idx_di = idx_dim * inner;
+    const int64_t x_di = x_dim * inner;
+    const int64_t o_lo = do_lo ? (skip_lo / x_di) : 0;
+    const int64_t rem_lo = do_lo ? (skip_lo - o_lo * x_di) : 0;
+    const int64_t ti_lo = do_lo ? (rem_lo / inner) : -1;
+    const int64_t base_lo = o_lo * idx_di + (do_lo ? (rem_lo - ti_lo * inner) : 0);
+    const int64_t o_hi = do_hi ? (skip_hi / x_di) : 0;
+    const int64_t rem_hi = do_hi ? (skip_hi - o_hi * x_di) : 0;
+    const int64_t ti_hi = do_hi ? (rem_hi / inner) : -1;
+    const int64_t base_hi = o_hi * idx_di + (do_hi ? (rem_hi - ti_hi * inner) : 0);
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    unsigned local_lo = 0, local_hi = 0;
+    for (int64_t k = tid; k < idx_dim; k += 256) {
+        if (do_lo) {
+            int64_t ti = static_cast<int64_t>(idxp[base_lo + k * inner]);
+            if (ti < 0) ti += x_dim;
+            if (ti == ti_lo) ++local_lo;
+        }
+        if (do_hi) {
+            int64_t ti = static_cast<int64_t>(idxp[base_hi + k * inner]);
+            if (ti < 0) ti += x_dim;
+            if (ti == ti_hi) ++local_hi;
+        }
+    }
+    for (int d = 16; d > 0; d >>= 1) {
+        local_lo += __shfl_down_sync(0xffffffffu, local_lo, d);
+        local_hi += __shfl_down_sync(0xffffffffu, local_hi, d);
+    }
+    if (lane == 0) {
+        s_cnt_lo[wid] = local_lo;
+        s_cnt_hi[wid] = local_hi;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        unsigned tot_lo = 0, tot_hi = 0;
+        for (int w = 0; w < 8; ++w) {
+            tot_lo += s_cnt_lo[w];
+            tot_hi += s_cnt_hi[w];
+        }
+        if (do_lo && tot_lo > 0) {
+            float cur = load_elem_f32<DTYPE>(out, skip_lo);
+            for (unsigned i = 0; i < tot_lo; ++i) cur = round_to_16f<DTYPE>(cur + add_f);
+            store_elem_f32<DTYPE>(out, skip_lo, cur);
+        }
+        if (do_hi && tot_hi > 0) {
+            float cur = load_elem_f32<DTYPE>(out, skip_hi);
+            for (unsigned i = 0; i < tot_hi; ++i) cur = round_to_16f<DTYPE>(cur + add_f);
+            store_elem_f32<DTYPE>(out, skip_hi, cur);
         }
     }
 }
@@ -1844,7 +1991,7 @@ static inline FastScatterDesc make_scatter_desc(
         desc.src_shape[i] = src_shape[i];
         desc.out_stride[i] = out_strides[i];
         desc.idx_stride[i] = idx_strides ? idx_strides[i] : 0;
-        desc.src_stride[i] = src_strides[i];
+        desc.src_stride[i] = src_strides ? src_strides[i] : 0;
         if (src_shape[i] <= 0) {
             total = 0;
             u32_ok = false;
@@ -2056,7 +2203,7 @@ __global__ void k_scatter_assign_strided_t(
     }
 }
 
-template <int DTYPE, typename IdxT, bool CHECK_BOUNDARY = false>
+template <int DTYPE, typename IdxT, bool CHECK_BOUNDARY = false, int OUT_DTYPE = DTYPE>
 __global__ void k_scatter_add_strided_t(
     const IdxT* __restrict__ idxp, const void* __restrict__ srcp, void* __restrict__ out,
     FastScatterDesc desc, int64_t x_dim, int64_t total, int orig_dim, IndexFault* fault,
@@ -2104,7 +2251,7 @@ __global__ void k_scatter_add_strided_t(
             atomicAdd(static_cast<int*>(out) + dst_idx, static_cast<int>(v));
         } else {
             float v = load_elem_f32<DTYPE>(srcp, src_off);
-            atomic_add_elem<DTYPE>(out, dst_idx, v);
+            atomic_add_elem<OUT_DTYPE>(out, dst_idx, v);
         }
     }
 }
@@ -2291,6 +2438,186 @@ __global__ __launch_bounds__(256) void k_scatter_add_strided_16f_edge_t(
     if (tid == 0) {
         if (touched_lo) store_elem_f32<DTYPE>(out, skip_lo, cur_lo);
         if (touched_hi) store_elem_f32<DTYPE>(out, skip_hi, cur_hi);
+    }
+}
+
+template <typename ElemT, typename IdxT>
+__global__ void k_scatter_assign_scalar_strided_t(
+    const IdxT* __restrict__ idxp, ElemT fill_val, ElemT* __restrict__ out,
+    FastScatterDesc desc, int64_t x_dim, int64_t total, int orig_dim, IndexFault* fault
+) {
+    for (int64_t pos = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         pos < total;
+         pos += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+        int64_t out_base = 0;
+        int64_t idx_off = 0;
+        if (desc.use_u32) {
+            uint32_t rem = static_cast<uint32_t>(pos);
+            for (int d = desc.ndim - 1; d > 0; --d) {
+                uint32_t c;
+                rem = fast_divmod_u32(rem, desc.dm[d], c);
+                idx_off += static_cast<int64_t>(c) * desc.idx_stride[d];
+                if (d != desc.dim) out_base += static_cast<int64_t>(c) * desc.out_stride[d];
+            }
+            idx_off += static_cast<int64_t>(rem) * desc.idx_stride[0];
+            if (0 != desc.dim) out_base += static_cast<int64_t>(rem) * desc.out_stride[0];
+        } else {
+            int64_t rem = pos;
+            for (int d = desc.ndim - 1; d > 0; --d) {
+                int64_t s = desc.src_shape[d];
+                int64_t c = rem % s;
+                rem /= s;
+                idx_off += c * desc.idx_stride[d];
+                if (d != desc.dim) out_base += c * desc.out_stride[d];
+            }
+            idx_off += rem * desc.idx_stride[0];
+            if (0 != desc.dim) out_base += rem * desc.out_stride[0];
+        }
+        int64_t ti = fast_bounded_index(static_cast<int64_t>(idxp[idx_off]), x_dim, orig_dim, fault);
+        out[out_base + ti * desc.out_stride[desc.dim]] = fill_val;
+    }
+}
+
+template <int DTYPE, typename IdxT, bool CHECK_SKIP = false>
+__global__ void k_scatter_add_scalar_strided_t(
+    const IdxT* __restrict__ idxp, float fval, int32_t ival, void* __restrict__ out,
+    FastScatterDesc desc, int64_t x_dim, int64_t total, int orig_dim, IndexFault* fault,
+    int64_t skip_lo = -1, int64_t skip_hi = -1
+) {
+    const float add_f = (DTYPE == 1 || DTYPE == 2) ? round_to_16f<DTYPE>(fval) : fval;
+    for (int64_t pos = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         pos < total;
+         pos += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+        int64_t out_base = 0;
+        int64_t idx_off = 0;
+        if (desc.use_u32) {
+            uint32_t rem = static_cast<uint32_t>(pos);
+            for (int d = desc.ndim - 1; d > 0; --d) {
+                uint32_t c;
+                rem = fast_divmod_u32(rem, desc.dm[d], c);
+                idx_off += static_cast<int64_t>(c) * desc.idx_stride[d];
+                if (d != desc.dim) out_base += static_cast<int64_t>(c) * desc.out_stride[d];
+            }
+            idx_off += static_cast<int64_t>(rem) * desc.idx_stride[0];
+            if (0 != desc.dim) out_base += static_cast<int64_t>(rem) * desc.out_stride[0];
+        } else {
+            int64_t rem = pos;
+            for (int d = desc.ndim - 1; d > 0; --d) {
+                int64_t s = desc.src_shape[d];
+                int64_t c = rem % s;
+                rem /= s;
+                idx_off += c * desc.idx_stride[d];
+                if (d != desc.dim) out_base += c * desc.out_stride[d];
+            }
+            idx_off += rem * desc.idx_stride[0];
+            if (0 != desc.dim) out_base += rem * desc.out_stride[0];
+        }
+        int64_t ti = fast_bounded_index(static_cast<int64_t>(idxp[idx_off]), x_dim, orig_dim, fault);
+        int64_t dst_idx = out_base + ti * desc.out_stride[desc.dim];
+        if constexpr (CHECK_SKIP) {
+            if (dst_idx == skip_lo || dst_idx == skip_hi) continue;
+        }
+        if constexpr (DTYPE == 3) {
+            atomicAdd(static_cast<int*>(out) + dst_idx, static_cast<int>(ival));
+        } else {
+            atomic_add_elem<DTYPE>(out, dst_idx, add_f);
+        }
+    }
+}
+
+template <int DTYPE, typename IdxT>
+__global__ __launch_bounds__(256) void k_scatter_add_scalar_strided_16f_edge_t(
+    const IdxT* __restrict__ idxp, float fval, void* __restrict__ out,
+    FastScatterDesc desc, int64_t x_dim, int64_t total,
+    int64_t skip_lo, int64_t skip_hi
+) {
+    __shared__ unsigned s_cnt_lo[8];
+    __shared__ unsigned s_cnt_hi[8];
+    const bool do_lo = (skip_lo >= 0);
+    const bool do_hi = (skip_hi >= 0 && skip_hi != skip_lo);
+    if (!do_lo && !do_hi) return;
+    const float add_f = round_to_16f<DTYPE>(fval);
+    bool in_lo = false, in_hi = false;
+    int64_t ti_lo = -1, idx_base_lo = 0, src_base_lo = 0;
+    int64_t ti_hi = -1, idx_base_hi = 0, src_base_hi = 0;
+    const bool fast_lo = !do_lo || try_decompose_strided_edge_target(skip_lo, desc, x_dim, in_lo, ti_lo, idx_base_lo, src_base_lo);
+    const bool fast_hi = !do_hi || try_decompose_strided_edge_target(skip_hi, desc, x_dim, in_hi, ti_hi, idx_base_hi, src_base_hi);
+    const bool use_fast = fast_lo && fast_hi;
+    const int64_t dim_len = desc.src_shape[desc.dim];
+    const int64_t idx_dim_st = desc.idx_stride[desc.dim];
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    unsigned local_lo = 0, local_hi = 0;
+    const int64_t n_elems = use_fast ? dim_len : total;
+    for (int64_t p = tid; p < n_elems; p += 256) {
+        if (use_fast) {
+            if (do_lo && in_lo) {
+                int64_t ti = static_cast<int64_t>(idxp[idx_base_lo + p * idx_dim_st]);
+                if (ti < 0) ti += x_dim;
+                if (ti == ti_lo) ++local_lo;
+            }
+            if (do_hi && in_hi) {
+                int64_t ti = static_cast<int64_t>(idxp[idx_base_hi + p * idx_dim_st]);
+                if (ti < 0) ti += x_dim;
+                if (ti == ti_hi) ++local_hi;
+            }
+        } else {
+            int64_t out_base = 0, idx_off = 0;
+            if (desc.use_u32) {
+                uint32_t rem = static_cast<uint32_t>(p);
+                for (int d = desc.ndim - 1; d > 0; --d) {
+                    uint32_t c;
+                    rem = fast_divmod_u32(rem, desc.dm[d], c);
+                    idx_off += static_cast<int64_t>(c) * desc.idx_stride[d];
+                    if (d != desc.dim) out_base += static_cast<int64_t>(c) * desc.out_stride[d];
+                }
+                idx_off += static_cast<int64_t>(rem) * desc.idx_stride[0];
+                if (0 != desc.dim) out_base += static_cast<int64_t>(rem) * desc.out_stride[0];
+            } else {
+                int64_t rem = p;
+                for (int d = desc.ndim - 1; d > 0; --d) {
+                    int64_t s = desc.src_shape[d];
+                    int64_t c = rem % s;
+                    rem /= s;
+                    idx_off += c * desc.idx_stride[d];
+                    if (d != desc.dim) out_base += c * desc.out_stride[d];
+                }
+                idx_off += rem * desc.idx_stride[0];
+                if (0 != desc.dim) out_base += rem * desc.out_stride[0];
+            }
+            int64_t ti = static_cast<int64_t>(idxp[idx_off]);
+            if (ti < 0) ti += x_dim;
+            int64_t dst_idx = out_base + ti * desc.out_stride[desc.dim];
+            if (do_lo && dst_idx == skip_lo) ++local_lo;
+            if (do_hi && dst_idx == skip_hi) ++local_hi;
+        }
+    }
+    for (int d = 16; d > 0; d >>= 1) {
+        local_lo += __shfl_down_sync(0xffffffffu, local_lo, d);
+        local_hi += __shfl_down_sync(0xffffffffu, local_hi, d);
+    }
+    if (lane == 0) {
+        s_cnt_lo[wid] = local_lo;
+        s_cnt_hi[wid] = local_hi;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        unsigned tot_lo = 0, tot_hi = 0;
+        for (int w = 0; w < 8; ++w) {
+            tot_lo += s_cnt_lo[w];
+            tot_hi += s_cnt_hi[w];
+        }
+        if (do_lo && tot_lo > 0) {
+            float cur = load_elem_f32<DTYPE>(out, skip_lo);
+            for (unsigned i = 0; i < tot_lo; ++i) cur = round_to_16f<DTYPE>(cur + add_f);
+            store_elem_f32<DTYPE>(out, skip_lo, cur);
+        }
+        if (do_hi && tot_hi > 0) {
+            float cur = load_elem_f32<DTYPE>(out, skip_hi);
+            for (unsigned i = 0; i < tot_hi; ++i) cur = round_to_16f<DTYPE>(cur + add_f);
+            store_elem_f32<DTYPE>(out, skip_hi, cur);
+        }
     }
 }
 
@@ -2965,11 +3292,21 @@ void cuda_fast_gather(
     checkCudaErrors(cudaGetLastError());
 }
 
+// The eager Torch entry uses strict bounds. Lazy callers pass the frontend policy explicitly.
 void cuda_fast_scatter(
     const void* x, const void* idx, const void* src, void* out,
     int64_t x_bytes, int64_t outer, int64_t x_dim, int64_t idx_dim, int64_t inner,
-    int idx_is_i64, int is_add, int dtype_id, int dim, IndexFault* fault
+    int idx_is_i64, int is_add, int dtype_id, int dim, IndexFault* fault) {
+    cuda_fast_scatter(x, idx, src, out, x_bytes, outer, x_dim, idx_dim, inner,
+                      idx_is_i64, is_add, dtype_id, dim, fault, true);
+}
+
+void cuda_fast_scatter(
+    const void* x, const void* idx, const void* src, void* out,
+    int64_t x_bytes, int64_t outer, int64_t x_dim, int64_t idx_dim, int64_t inner,
+    int idx_is_i64, int is_add, int dtype_id, int dim, IndexFault* fault, bool strict_bounds
 ) {
+    if (strict_bounds) dim = ~dim;
     if (x_bytes > 0) {
         if (x != nullptr) {
             if (x != out) {
@@ -3030,6 +3367,96 @@ void cuda_fast_scatter(
         else if (dtype_id == 3) run_add(std::integral_constant<int, 3>{});
     }
     checkCudaErrors(cudaGetLastError());
+}
+
+void cuda_fast_scatter_scalar(
+    const void* x, const void* idx, void* out,
+    int64_t x_bytes, int64_t outer, int64_t x_dim, int64_t idx_dim, int64_t inner,
+    int idx_is_i64, int is_add, double scalar_val, int dtype_id,
+    int dim, IndexFault* fault
+) {
+    if (x_bytes > 0) {
+        if (x != nullptr) {
+            if (x != out) {
+                checkCudaErrors(cudaMemcpyAsync(out, x, static_cast<size_t>(x_bytes), cudaMemcpyDeviceToDevice, fast_ops_stream()));
+            }
+        } else {
+            checkCudaErrors(cudaMemsetAsync(out, 0, static_cast<size_t>(x_bytes), fast_ops_stream()));
+        }
+    }
+    int64_t total = outer * idx_dim * inner;
+    if (total <= 0) return;
+    int blocks = grid_blocks(total);
+    if (!is_add) {
+        if (dtype_id == 0) {
+            float fv = static_cast<float>(scalar_val);
+            uint32_t bits = 0; memcpy(&bits, &fv, sizeof(bits));
+            if (idx_is_i64) k_scatter_assign_scalar_t<uint32_t, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(idx), bits, static_cast<uint32_t*>(out), outer, x_dim, idx_dim, inner, dim, fault);
+            else            k_scatter_assign_scalar_t<uint32_t, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(idx), bits, static_cast<uint32_t*>(out), outer, x_dim, idx_dim, inner, dim, fault);
+        } else if (dtype_id == 1) {
+            uint16_t bits = host_f32_to_fp16_bits_idx(static_cast<float>(scalar_val));
+            if (idx_is_i64) k_scatter_assign_scalar_t<uint16_t, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(idx), bits, static_cast<uint16_t*>(out), outer, x_dim, idx_dim, inner, dim, fault);
+            else            k_scatter_assign_scalar_t<uint16_t, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(idx), bits, static_cast<uint16_t*>(out), outer, x_dim, idx_dim, inner, dim, fault);
+        } else if (dtype_id == 2) {
+            uint16_t bits = host_f32_to_bf16_bits_idx(static_cast<float>(scalar_val));
+            if (idx_is_i64) k_scatter_assign_scalar_t<uint16_t, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(idx), bits, static_cast<uint16_t*>(out), outer, x_dim, idx_dim, inner, dim, fault);
+            else            k_scatter_assign_scalar_t<uint16_t, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(idx), bits, static_cast<uint16_t*>(out), outer, x_dim, idx_dim, inner, dim, fault);
+        } else if (dtype_id == 3) {
+            int32_t iv = static_cast<int32_t>(scalar_val);
+            uint32_t bits = static_cast<uint32_t>(iv);
+            if (idx_is_i64) k_scatter_assign_scalar_t<uint32_t, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(idx), bits, static_cast<uint32_t*>(out), outer, x_dim, idx_dim, inner, dim, fault);
+            else            k_scatter_assign_scalar_t<uint32_t, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(idx), bits, static_cast<uint32_t*>(out), outer, x_dim, idx_dim, inner, dim, fault);
+        } else if (dtype_id == 4) {
+            int64_t iv = static_cast<int64_t>(scalar_val);
+            uint64_t bits = static_cast<uint64_t>(iv);
+            if (idx_is_i64) k_scatter_assign_scalar_t<uint64_t, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(idx), bits, static_cast<uint64_t*>(out), outer, x_dim, idx_dim, inner, dim, fault);
+            else            k_scatter_assign_scalar_t<uint64_t, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(idx), bits, static_cast<uint64_t*>(out), outer, x_dim, idx_dim, inner, dim, fault);
+        } else {
+            uint8_t bits = (scalar_val != 0.0) ? 1u : 0u;
+            if (idx_is_i64) k_scatter_assign_scalar_t<uint8_t, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(idx), bits, static_cast<uint8_t*>(out), outer, x_dim, idx_dim, inner, dim, fault);
+            else            k_scatter_assign_scalar_t<uint8_t, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(idx), bits, static_cast<uint8_t*>(out), outer, x_dim, idx_dim, inner, dim, fault);
+        }
+    } else {
+        float fv = static_cast<float>(scalar_val);
+        int32_t iv = (dtype_id == 3) ? static_cast<int32_t>(scalar_val) : 0;
+        auto run_add = [&](auto dt_tag) {
+            constexpr int DTYPE = decltype(dt_tag)::value;
+            auto launch_idx = [&](auto idx_tag) {
+                using IdxT = decltype(idx_tag);
+                if constexpr (DTYPE == 1 || DTYPE == 2) {
+                    int64_t skip_lo = -1, skip_hi = -1;
+                    if (!is_16f_32bit_cas_in_bounds(out, outer * x_dim * inner, skip_lo, skip_hi)) {
+                        k_scatter_add_scalar_t<DTYPE, IdxT, true><<<blocks, 256, 0, fast_ops_stream()>>>(
+                            static_cast<const IdxT*>(idx), fv, iv, out,
+                            outer, x_dim, idx_dim, inner, dim, fault, skip_lo, skip_hi);
+                        k_scatter_add_scalar_16f_edge_t<DTYPE, IdxT><<<1, 256, 0, fast_ops_stream()>>>(
+                            static_cast<const IdxT*>(idx), fv, out,
+                            outer, x_dim, idx_dim, inner, skip_lo, skip_hi);
+                        return;
+                    }
+                }
+                k_scatter_add_scalar_t<DTYPE, IdxT, false><<<blocks, 256, 0, fast_ops_stream()>>>(
+                    static_cast<const IdxT*>(idx), fv, iv, out,
+                    outer, x_dim, idx_dim, inner, dim, fault);
+            };
+            if (idx_is_i64) launch_idx(int64_t{});
+            else            launch_idx(int32_t{});
+        };
+        if (dtype_id == 0)      run_add(std::integral_constant<int, 0>{});
+        else if (dtype_id == 1) run_add(std::integral_constant<int, 1>{});
+        else if (dtype_id == 2) run_add(std::integral_constant<int, 2>{});
+        else if (dtype_id == 3) run_add(std::integral_constant<int, 3>{});
+    }
+    checkCudaErrors(cudaGetLastError());
+}
+
+template <bool WIDEN>
+__global__ void k_index_add_convert(const void* x, float* acc, void* out, int64_t n) {
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < n; i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+        if constexpr (WIDEN) acc[i] = x ? load_elem_f32<1>(x, i) : 0.0f;
+        else store_elem_f32<1>(out, i, acc[i]);
+    }
 }
 
 void cuda_fast_index_add(
@@ -3119,6 +3546,41 @@ void cuda_fast_gather_strided(
     int64_t x_dim, int idx_is_i64, int elem_bytes,
     int orig_dim, IndexFault* fault
 ) {
+    // Fast path: 1D index broadcast across all non-dim axes with contiguous x -> cuda_fast_index_select
+    if (ndim >= 1 && dim >= 0 && dim < ndim && x_dim > 0 && out_shape[dim] > 0 && (out_shape[dim] <= 1 || idx_strides[dim] == 1)) {
+        bool idx_1d = true;
+        bool x_contig = true;
+        int64_t expected_st = 1;
+        int64_t outer = 1, inner = 1;
+        for (int d = ndim - 1; d >= 0; --d) {
+            if (d != dim && idx_strides[d] != 0) {
+                idx_1d = false;
+                break;
+            }
+            if (d == dim) {
+                if (x_dim > 1 && x_strides[d] != expected_st) {
+                    x_contig = false;
+                    break;
+                }
+                expected_st *= x_dim;
+            } else {
+                int64_t sz = out_shape[d];
+                if (sz > 1 && x_strides[d] != expected_st) {
+                    x_contig = false;
+                    break;
+                }
+                expected_st *= sz;
+                if (d > dim) inner *= sz;
+                else outer *= sz;
+            }
+        }
+        if (idx_1d && x_contig) {
+            cuda_fast_index_select(
+                x, idx, out, outer, x_dim, out_shape[dim], inner,
+                idx_is_i64, elem_bytes, orig_dim, fault);
+            return;
+        }
+    }
     int64_t total = 0;
     FastGatherDesc desc = make_gather_desc(ndim, dim, out_shape, x_strides, idx_strides, total);
     if (total <= 0) return;
@@ -3201,10 +3663,23 @@ void cuda_fast_scatter_strided(
     const int64_t* src_shape, const int64_t* out_strides,
     const int64_t* idx_strides, const int64_t* src_strides,
     int64_t x_dim, int idx_is_i64, int is_add, int dtype_id,
-    int orig_dim, IndexFault* fault
+    int orig_dim, IndexFault* fault) {
+    cuda_fast_scatter_strided(x, x_layout, x_is_contig, idx, src, out, x_bytes, ndim, dim,
+                              src_shape, out_strides, idx_strides, src_strides, x_dim,
+                              idx_is_i64, is_add, dtype_id, orig_dim, fault, nullptr);
+}
+
+void cuda_fast_scatter_strided(
+    const void* x, const FastStridedLayout* x_layout, int x_is_contig,
+    const void* idx, const void* src, void* out,
+    int64_t x_bytes, int ndim, int dim,
+    const int64_t* src_shape, const int64_t* out_strides,
+    const int64_t* idx_strides, const int64_t* src_strides,
+    int64_t x_dim, int idx_is_i64, int is_add, int dtype_id,
+    int orig_dim, IndexFault* fault, float* fp32_acc
 ) {
     int eb = (dtype_id == 0 || dtype_id == 3) ? 4 : ((dtype_id == 1 || dtype_id == 2) ? 2 : ((dtype_id == 4) ? 8 : 1));
-    if (x_bytes > 0) {
+    if (x_bytes > 0 && !(fp32_acc && x_is_contig)) {
         if (x != nullptr) {
             if (x_is_contig) {
                 if (x != out) {
@@ -3224,7 +3699,21 @@ void cuda_fast_scatter_strided(
         return;
     }
     int blocks = grid_blocks(total);
-    if (!is_add) {
+    if (fp32_acc) {
+        // Keep the accumulator wide across all source rows. A half-precision
+        // subtotal per block could overflow even when the final sum is zero.
+        const int64_t n = x_bytes / sizeof(__half);
+        auto stream = fast_ops_stream();
+        k_index_add_convert<true><<<grid_blocks(n), 256, 0, stream>>>(
+            x_is_contig ? x : out, fp32_acc, out, n);
+        if (idx_is_i64)
+            k_scatter_add_strided_t<1, int64_t, false, 0><<<blocks, 256, 0, stream>>>(
+                static_cast<const int64_t*>(idx), src, fp32_acc, desc, x_dim, total, orig_dim, fault);
+        else
+            k_scatter_add_strided_t<1, int32_t, false, 0><<<blocks, 256, 0, stream>>>(
+                static_cast<const int32_t*>(idx), src, fp32_acc, desc, x_dim, total, orig_dim, fault);
+        k_index_add_convert<false><<<grid_blocks(n), 256, 0, stream>>>(nullptr, fp32_acc, out, n);
+    } else if (!is_add) {
         if (eb == 4) {
             if (idx_is_i64) k_scatter_assign_strided_t<uint32_t, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(idx), static_cast<const uint32_t*>(src), static_cast<uint32_t*>(out), desc, x_dim, total, orig_dim, fault);
             else            k_scatter_assign_strided_t<uint32_t, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(idx), static_cast<const uint32_t*>(src), static_cast<uint32_t*>(out), desc, x_dim, total, orig_dim, fault);
@@ -3263,6 +3752,97 @@ void cuda_fast_scatter_strided(
         else if (dtype_id == 1) launch_scatter_add_strided(std::integral_constant<int, 1>{});
         else if (dtype_id == 2) launch_scatter_add_strided(std::integral_constant<int, 2>{});
         else if (dtype_id == 3) launch_scatter_add_strided(std::integral_constant<int, 3>{});
+    }
+    checkCudaErrors(cudaGetLastError());
+}
+
+void cuda_fast_scatter_scalar_strided(
+    const void* x, const FastStridedLayout* x_layout, int x_is_contig,
+    const void* idx, void* out,
+    int64_t x_bytes, int ndim, int dim,
+    const int64_t* idx_shape, const int64_t* out_strides,
+    const int64_t* idx_strides,
+    int64_t x_dim, int idx_is_i64, int is_add, double scalar_val, int dtype_id,
+    int orig_dim, IndexFault* fault
+) {
+    int eb = (dtype_id == 0 || dtype_id == 3) ? 4 : ((dtype_id == 1 || dtype_id == 2) ? 2 : ((dtype_id == 4) ? 8 : 1));
+    if (x_bytes > 0) {
+        if (x != nullptr) {
+            if (x_is_contig) {
+                if (x != out) {
+                    checkCudaErrors(cudaMemcpyAsync(out, x, static_cast<size_t>(x_bytes), cudaMemcpyDeviceToDevice, fast_ops_stream()));
+                }
+            } else {
+                launch_strided_copy_to_contig(x, out, *x_layout, x_bytes / eb, eb);
+            }
+        } else {
+            checkCudaErrors(cudaMemsetAsync(out, 0, static_cast<size_t>(x_bytes), fast_ops_stream()));
+        }
+    }
+    int64_t total = 0;
+    FastScatterDesc desc = make_scatter_desc(ndim, dim, idx_shape, out_strides, idx_strides, nullptr, total);
+    if (total <= 0) {
+        checkCudaErrors(cudaGetLastError());
+        return;
+    }
+    int blocks = grid_blocks(total);
+    if (!is_add) {
+        if (dtype_id == 0) {
+            float fv = static_cast<float>(scalar_val);
+            uint32_t bits = 0; memcpy(&bits, &fv, sizeof(bits));
+            if (idx_is_i64) k_scatter_assign_scalar_strided_t<uint32_t, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(idx), bits, static_cast<uint32_t*>(out), desc, x_dim, total, orig_dim, fault);
+            else            k_scatter_assign_scalar_strided_t<uint32_t, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(idx), bits, static_cast<uint32_t*>(out), desc, x_dim, total, orig_dim, fault);
+        } else if (dtype_id == 1) {
+            uint16_t bits = host_f32_to_fp16_bits_idx(static_cast<float>(scalar_val));
+            if (idx_is_i64) k_scatter_assign_scalar_strided_t<uint16_t, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(idx), bits, static_cast<uint16_t*>(out), desc, x_dim, total, orig_dim, fault);
+            else            k_scatter_assign_scalar_strided_t<uint16_t, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(idx), bits, static_cast<uint16_t*>(out), desc, x_dim, total, orig_dim, fault);
+        } else if (dtype_id == 2) {
+            uint16_t bits = host_f32_to_bf16_bits_idx(static_cast<float>(scalar_val));
+            if (idx_is_i64) k_scatter_assign_scalar_strided_t<uint16_t, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(idx), bits, static_cast<uint16_t*>(out), desc, x_dim, total, orig_dim, fault);
+            else            k_scatter_assign_scalar_strided_t<uint16_t, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(idx), bits, static_cast<uint16_t*>(out), desc, x_dim, total, orig_dim, fault);
+        } else if (dtype_id == 3) {
+            uint32_t bits = static_cast<uint32_t>(static_cast<int32_t>(scalar_val));
+            if (idx_is_i64) k_scatter_assign_scalar_strided_t<uint32_t, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(idx), bits, static_cast<uint32_t*>(out), desc, x_dim, total, orig_dim, fault);
+            else            k_scatter_assign_scalar_strided_t<uint32_t, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(idx), bits, static_cast<uint32_t*>(out), desc, x_dim, total, orig_dim, fault);
+        } else if (dtype_id == 4) {
+            uint64_t bits = static_cast<uint64_t>(static_cast<int64_t>(scalar_val));
+            if (idx_is_i64) k_scatter_assign_scalar_strided_t<uint64_t, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(idx), bits, static_cast<uint64_t*>(out), desc, x_dim, total, orig_dim, fault);
+            else            k_scatter_assign_scalar_strided_t<uint64_t, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(idx), bits, static_cast<uint64_t*>(out), desc, x_dim, total, orig_dim, fault);
+        } else {
+            uint8_t bits = (scalar_val != 0.0) ? 1u : 0u;
+            if (idx_is_i64) k_scatter_assign_scalar_strided_t<uint8_t, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(idx), bits, static_cast<uint8_t*>(out), desc, x_dim, total, orig_dim, fault);
+            else            k_scatter_assign_scalar_strided_t<uint8_t, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(idx), bits, static_cast<uint8_t*>(out), desc, x_dim, total, orig_dim, fault);
+        }
+    } else {
+        float fv = static_cast<float>(scalar_val);
+        int32_t iv = (dtype_id == 3) ? static_cast<int32_t>(scalar_val) : 0;
+        auto run_add = [&](auto dt_tag) {
+            constexpr int DTYPE = decltype(dt_tag)::value;
+            auto launch_idx = [&](auto idx_tag) {
+                using IdxT = decltype(idx_tag);
+                if constexpr (DTYPE == 1 || DTYPE == 2) {
+                    int64_t skip_lo = -1, skip_hi = -1;
+                    if (!is_16f_32bit_cas_in_bounds(out, x_bytes / 2, skip_lo, skip_hi)) {
+                        k_scatter_add_scalar_strided_t<DTYPE, IdxT, true><<<blocks, 256, 0, fast_ops_stream()>>>(
+                            static_cast<const IdxT*>(idx), fv, iv, out,
+                            desc, x_dim, total, orig_dim, fault, skip_lo, skip_hi);
+                        k_scatter_add_scalar_strided_16f_edge_t<DTYPE, IdxT><<<1, 256, 0, fast_ops_stream()>>>(
+                            static_cast<const IdxT*>(idx), fv, out,
+                            desc, x_dim, total, skip_lo, skip_hi);
+                        return;
+                    }
+                }
+                k_scatter_add_scalar_strided_t<DTYPE, IdxT, false><<<blocks, 256, 0, fast_ops_stream()>>>(
+                    static_cast<const IdxT*>(idx), fv, iv, out,
+                    desc, x_dim, total, orig_dim, fault);
+            };
+            if (idx_is_i64) launch_idx(int64_t{});
+            else            launch_idx(int32_t{});
+        };
+        if (dtype_id == 0)      run_add(std::integral_constant<int, 0>{});
+        else if (dtype_id == 1) run_add(std::integral_constant<int, 1>{});
+        else if (dtype_id == 2) run_add(std::integral_constant<int, 2>{});
+        else if (dtype_id == 3) run_add(std::integral_constant<int, 3>{});
     }
     checkCudaErrors(cudaGetLastError());
 }
