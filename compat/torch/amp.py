@@ -265,7 +265,10 @@ def _refresh_amp_register():
 
 def set_autocast_enabled_state(device_type, enabled):
     """Turn autocast on or off for one device type (torch.set_autocast_enabled)."""
-    base = _autocast_device_type(device_type)
+    _set_enabled(_autocast_device_type(device_type), enabled)
+
+
+def _set_enabled(base, enabled):
     enabled = bool(enabled)
     _autocast_state.enabled[base] = enabled
     order = _autocast_state.order
@@ -280,6 +283,11 @@ def set_autocast_enabled_state(device_type, enabled):
 def set_autocast_dtype_state(device_type, dtype):
     """Set the fast dtype for one device type (torch.set_autocast_dtype)."""
     base = _autocast_device_type(device_type)
+    _set_dtype(base, dtype)
+    _refresh_amp_register()
+
+
+def _set_dtype(base, dtype):
     name = _autocast_dtype_name(dtype)
     if name is None:
         raise ValueError("set_autocast_dtype() requires a dtype, got None")
@@ -292,8 +300,6 @@ def set_autocast_dtype_state(device_type, dtype):
             "Use torch.float16, torch.bfloat16 or torch.float32.")
         return None
     _autocast_state.dtype[base] = name
-    _refresh_amp_register()
-    return None
 
 
 def autocast_cache_enabled():
@@ -413,8 +419,8 @@ class autocast:
         self._saved.append((autocast_is_enabled(self.device),
                             autocast_configured_dtype(self.device),
                             autocast_cache_enabled()))
-        set_autocast_dtype_state(self.device, self.fast_dtype)
-        set_autocast_enabled_state(self.device, self._enabled)
+        _set_dtype(self.device, self.fast_dtype)
+        _set_enabled(self.device, self._enabled)
         autocast_increment_nesting()
         set_autocast_cache_enabled_state(self._cache_enabled)
         return self
@@ -425,8 +431,8 @@ class autocast:
         prev_enabled, prev_dtype, prev_cache = self._saved.pop()
         if autocast_decrement_nesting() == 0:
             clear_autocast_cache()
-        set_autocast_dtype_state(self.device, prev_dtype)
-        set_autocast_enabled_state(self.device, prev_enabled)
+        _autocast_state.dtype[self.device] = prev_dtype
+        _set_enabled(self.device, prev_enabled)
         set_autocast_cache_enabled_state(prev_cache)
         return False
 

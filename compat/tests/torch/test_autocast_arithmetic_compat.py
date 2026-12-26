@@ -63,3 +63,26 @@ def test_disabled_nested_autocast_restores_fp32(device):
             assert result.dtype == torch.float32
     np.testing.assert_allclose(result.detach().cpu().numpy(), np.array([1.00123, 2.34567], dtype=np.float32) ** 2,
                                rtol=1e-6, atol=1e-7)
+
+
+def test_autocast_enter_exit_refreshes_once(device, monkeypatch):
+    from jittor.compat.torch import amp as compat_amp
+
+    calls = 0
+    orig_refresh = compat_amp._refresh_amp_register
+
+    def counting_refresh():
+        nonlocal calls
+        calls += 1
+        return orig_refresh()
+
+    monkeypatch.setattr(compat_amp, "_refresh_amp_register", counting_refresh)
+    prev_enabled = torch.is_autocast_enabled(device)
+    prev_dtype = torch.get_autocast_dtype(device)
+    with torch.autocast(device, dtype=torch.bfloat16):
+        assert calls == 1
+        assert torch.is_autocast_enabled(device)
+        assert torch.get_autocast_dtype(device) == torch.bfloat16
+    assert calls == 2
+    assert torch.is_autocast_enabled(device) == prev_enabled
+    assert torch.get_autocast_dtype(device) == prev_dtype
