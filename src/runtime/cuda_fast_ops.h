@@ -223,6 +223,17 @@ EXTERN_LIB void cuda_fast_var_std_lastdim_f32(
     const float* x, float* out, int64_t rows, int64_t width,
     float correction, int take_sqrt);
 
+EXTERN_LIB void cuda_fast_sum_lastdim_f32(
+    const float* x, float* out, int64_t rows, int64_t width);
+
+EXTERN_LIB void cuda_fast_var_std_welford_f32(
+    const float* x, float* out, int64_t rows, int64_t width,
+    double correction, int take_sqrt);
+
+// op_code: 0=add, 1=sub(x-s), 2=rsub(s-x), 3=mul, 4=div(x/s), 5=rdiv(s/x).
+EXTERN_LIB void cuda_fast_binary_scalar_f32(
+    int op_code, const float* x, float scalar, float* out, int64_t n);
+
 EXTERN_LIB void cuda_fast_prod_lastdim_f32(
     const float* x, float* out, int64_t rows, int64_t width);
 
