@@ -15,7 +15,7 @@ namespace jittor {
 struct AtomicTunerPass : Pass {
     AtomicTunerPass() : Pass("atomic") {
         reads = {kir::rvalue, kir::code, kir::rely, kir::lvalue, kir::loop_func, kir::dtype, kir::has_bc};
-        writes = {kir::code, kir::rvalue, kir::direct_store_tnum, kir::warp_direct_tnum};
+        writes = {kir::code, kir::rvalue, kir::direct_store_tnum, kir::warp_direct_tnum, kir::block_reduce_1d};
     };
     void run() override;
 };

@@ -94,13 +94,12 @@ struct DirectReduceFlush {
     KernelIR* ir;
     string dst;
     string store_val;
-    bool is_add;
-    bool warp_shuffleable;
-    bool needs_ordered_float_atomic;
+    bool warp_reducible;
 };
 
 struct DirectReduceInfo {
     bool eligible = false;
+    bool has_float_mul = false;
     bool rocm_wide_mean = false;
     bool rocm_column_sum = false;
     bool rocm_dense_prefix_sum = false;
@@ -169,12 +168,31 @@ static bool is_plain_ident(const string& s) {
     return true;
 }
 
-static bool is_warp_shuffleable_dtype(NanoString dtype) {
+static bool is_warp_shuffleable_scalar_dtype(NanoString dtype) {
     return dtype == ns_float32 || dtype == ns_float64
         || dtype == ns_float16 || dtype == ns_bfloat16
         || dtype == ns_int32 || dtype == ns_int64
-        || dtype == ns_uint32 || dtype == ns_uint64
-        || dtype == ns_complex64 || dtype == ns_complex128;
+        || dtype == ns_uint32 || dtype == ns_uint64;
+}
+
+static bool is_warp_shuffleable_int_dtype(NanoString dtype) {
+    return dtype == ns_int32 || dtype == ns_int64
+        || dtype == ns_uint32 || dtype == ns_uint64;
+}
+
+static bool is_warp_reducible_atomic(const string& cuda_pat, NanoString dtype) {
+    if (startswith(cuda_pat, "atomicAdd("))
+        return is_warp_shuffleable_scalar_dtype(dtype)
+            || dtype == ns_complex64 || dtype == ns_complex128;
+    if (startswith(cuda_pat, "cuda_atomic_mul(")
+            || startswith(cuda_pat, "cuda_atomic_max(")
+            || startswith(cuda_pat, "cuda_atomic_min("))
+        return is_warp_shuffleable_scalar_dtype(dtype);
+    if (startswith(cuda_pat, "atomicAnd(")
+            || startswith(cuda_pat, "atomicOr(")
+            || startswith(cuda_pat, "atomicXor("))
+        return is_warp_shuffleable_int_dtype(dtype);
+    return false;
 }
 
 static string reduce_substitute(const string& s, const unordered_map<string, string>& defs, int depth = 0) {
@@ -248,7 +266,7 @@ static vector<ReduceVecAccess> reduce_vec_accesses(const string& code,
 static void vectorize_reduce_loop(Pass* pass, KernelIR* func, const vector<KernelIR*>& loops,
                                   const DirectReduceInfo& dinfo) {
     if (pass->op->execution_backend() != BackendId::Cuda) return;
-    if (loops.size() < 2) return;
+    if (loops.empty()) return;
     KernelIR* inner_loop = loops.back();
     if (inner_loop->type != KernelIRType::loop || !inner_loop->has_attr(kir::lvalue)
             || !inner_loop->has_attr(kir::rvalue) || inner_loop->inner.size() != 3)
@@ -530,6 +548,17 @@ static void tune_atomic(Pass* pass, KernelIR* func, bool is_cuda,
         direct_infos.emplace_back();
         auto& dinfo = direct_infos.back();
         dinfo.eligible = is_cuda && top_level_loops == 1 && loops.size() >= 2;
+        bool vec_1d_eligible = is_cuda && top_level_loops == 1 && loops.size() == 1;
+        bool block_1d_eligible = pass->op->execution_backend() == BackendId::Cuda
+            && top_level_loops == 1 && loops.size() == 1
+            && !pass->op->get_loop_option("no_warp_reduce")
+            && pass->op->get_loop_option("use_shared_reduce", 1) != 0
+            && !pass->op->get_loop_option("fix_thread_num", 0)
+            && !pass->op->loop_options->count("cuda_block_num")
+            && cuda_block_width(pass->op) >= 32
+            && cuda_block_width(pass->op) <= 1024
+            && (cuda_block_width(pass->op) & (cuda_block_width(pass->op) - 1)) == 0;
+        vector<KernelIR*> block_1d_flushes;
         const bool is_rocm = is_cuda && pass->pm->oc->op->execution_backend() == BackendId::Rocm;
         if (is_rocm && loops.size() == 2 && new_order == vector<int>{0, 1}) {
             const auto& row = loop_lvalues.front();
@@ -567,6 +596,8 @@ static void tune_atomic(Pass* pass, KernelIR* func, bool is_cuda,
             for (KernelIR* p = stmt->father; p && p != func; p = p->father) {
                 if (p->type == KernelIRType::branch) {
                     dinfo.eligible = false;
+                    vec_1d_eligible = false;
+                    block_1d_eligible = false;
                     break;
                 }
             }
@@ -590,7 +621,6 @@ static void tune_atomic(Pass* pass, KernelIR* func, bool is_cuda,
             auto try_atomic = [&](const string& acc_code, const vector<string>& syms,
                                   const string& cpu_pat, const string& cuda_pat,
                                   const string& cpu_flush, const string& cuda_flush,
-                                  bool is_add_op = false,
                                   const string& direct_val_tmpl = "") -> bool {
                 auto pattern = is_cuda ? expr::make(cuda_pat) : expr::make(cpu_pat);
                 if (!expr::match(e.get(), pattern.get(), syms, {}, matches)) return false;
@@ -608,6 +638,8 @@ static void tune_atomic(Pass* pass, KernelIR* func, bool is_cuda,
                 // so there is nothing to hoist
                 if (last_rely_pos >= 0 && index_def->father == loops[last_rely_pos]) {
                     dinfo.eligible = false;
+                    vec_1d_eligible = false;
+                    block_1d_eligible = false;
                     return true;
                 }
                 auto& target = loops.at(last_rely_pos + 1);
@@ -634,31 +666,39 @@ static void tune_atomic(Pass* pass, KernelIR* func, bool is_cuda,
                 // statement, encoding the init kernel, and appending fix_float().
                 // Wrapping it in `if (tnum==1) ... else cuda_atomic_min(...)` hides it
                 // from FloatAtomicFixPass and leaves negative floats in ordered-int form.
+                dinfo.output_ptrs.insert(ptr);
                 const bool needs_ordered_float_atomic =
                     is_cuda
                     && backend_ops(pass->op->execution_backend()).execution.ordered_float_atomics
                     && (var->dtype() == ns_float32 || var->dtype() == ns_float64)
                     && (startswith(cuda_pat, "cuda_atomic_max(")
                         || startswith(cuda_pat, "cuda_atomic_min("));
+                if (is_cuda && startswith(cuda_pat, "cuda_atomic_mul(")
+                        && var->dtype().is_float()) {
+                    dinfo.has_float_mul = true;
+                }
+                const bool warp_reducible = is_cuda && is_warp_reducible_atomic(cuda_pat, var->dtype());
+                const bool block_reducible = warp_reducible && !var->dtype().is_complex();
+                if (!is_cuda || !op->is_op(op_ids::reduce())
+                        || last_rely_pos != (int)loops.size() - 2) {
+                    vec_1d_eligible = false;
+                    block_1d_eligible = false;
+                } else if (block_1d_eligible && block_reducible && !guarded_in_nest(stmt, child.get())) {
+                    block_1d_flushes.push_back(target->after.back().get());
+                } else {
+                    block_1d_eligible = false;
+                }
                 if (!is_cuda || !op->is_op(op_ids::reduce())
                         || last_rely_pos != (int)loops.size() - 2
                         || direct_val_tmpl.empty()
                         || needs_ordered_float_atomic) {
                     dinfo.eligible = false;
                 } else {
-                    bool ordered_float_minmax = is_cuda
-                        && backend_ops(op->execution_backend()).execution.ordered_float_atomics
-                        && (var->dtype() == ns_float32 || var->dtype() == ns_float64)
-                        && (startswith(cuda_flush, "cuda_atomic_max(")
-                            || startswith(cuda_flush, "cuda_atomic_min("));
-                    dinfo.output_ptrs.insert(ptr);
                     dinfo.flushes.push_back({
                         target->after.back().get(),
                         dst,
                         OpCompiler::precompile(smap, direct_val_tmpl),
-                        is_add_op,
-                        is_warp_shuffleable_dtype(var->dtype()),
-                        ordered_float_minmax,
+                        warp_reducible,
                     });
                 }
                 auto init_code = get_reduce_init_code(op, var, is_cuda);
@@ -685,49 +725,53 @@ static void tune_atomic(Pass* pass, KernelIR* func, bool is_cuda,
             if (try_atomic(tmp_name + "=" + tmp_name + "+@b", {"a", "b"},
                     "cpu_atomic_add(&a,b)", "atomicAdd(&a,b)",
                     "cpu_atomic_add(&@a," + tmp_name + ")", "atomicAdd(&@a," + tmp_name + ")",
-                    true, tmp_name) ||
+                    tmp_name) ||
                 try_atomic(tmp_name + "=" + tmp_name + "-@b", {"a", "b"},
                     "cpu_atomic_sub(&a,b)", "atomicSub(&a,b)",
                     "cpu_atomic_sub(&@a," + tmp_name + ")", "atomicSub(&@a," + tmp_name + ")") ||
                 try_atomic(tmp_name + "=" + tmp_name + "*@b", {"a", "b"},
                     "cpu_atomic_mul(&a,b)", "cuda_atomic_mul(&a,b)",
                     "cpu_atomic_mul(&@a," + tmp_name + ")", "cuda_atomic_mul(&@a," + tmp_name + ")",
-                    false, tmp_name) ||
+                    tmp_name) ||
                 try_atomic(tmp_name + "=jittor::_max(@T@@(" + tmp_name + "),@T@@(@b))", {"a", "b", "T"},
                     "cpu_atomic_max(&a,T(b))", "cuda_atomic_max(&a,T(b))",
                     "cpu_atomic_max(&@a,@T@@(" + tmp_name + "))", "cuda_atomic_max(&@a,@T@@(" + tmp_name + "))",
-                    false, "@T@@(" + tmp_name + ")") ||
+                    "@T@@(" + tmp_name + ")") ||
                 try_atomic(tmp_name + "=jittor::_min(@T@@(" + tmp_name + "),@T@@(@b))", {"a", "b", "T"},
                     "cpu_atomic_min(&a,T(b))", "cuda_atomic_min(&a,T(b))",
                     "cpu_atomic_min(&@a,@T@@(" + tmp_name + "))", "cuda_atomic_min(&@a,@T@@(" + tmp_name + "))",
-                    false, "@T@@(" + tmp_name + ")") ||
+                    "@T@@(" + tmp_name + ")") ||
                 try_atomic(tmp_name + "=" + tmp_name + "&@b", {"a", "b"},
                     "cpu_atomic_and(&a,b)", "atomicAnd(&a,b)",
                     "cpu_atomic_and(&@a," + tmp_name + ")", "atomicAnd(&@a," + tmp_name + ")",
-                    false, tmp_name) ||
+                    tmp_name) ||
                 try_atomic(tmp_name + "=" + tmp_name + "|@b", {"a", "b"},
                     "cpu_atomic_or(&a,b)", "atomicOr(&a,b)",
                     "cpu_atomic_or(&@a," + tmp_name + ")", "atomicOr(&@a," + tmp_name + ")",
-                    false, tmp_name) ||
+                    tmp_name) ||
                 try_atomic(tmp_name + "=" + tmp_name + "^@b", {"a", "b"},
                     "cpu_atomic_xor(&a,b)", "atomicXor(&a,b)",
                     "cpu_atomic_xor(&@a," + tmp_name + ")", "atomicXor(&@a," + tmp_name + ")",
-                    false, tmp_name) ||
+                    tmp_name) ||
                 try_atomic(tmp_name + "=" + tmp_name + "&&@b", {"a", "b"},
                     "cpu_atomic_and(&a,bool(b))", "atomicAnd(&a,bool(b))",
                     "cpu_atomic_and(&@a,bool(" + tmp_name + "))", "atomicAnd(&@a,bool(" + tmp_name + "))",
-                    false, "bool(" + tmp_name + ")") ||
+                    "bool(" + tmp_name + ")") ||
                 try_atomic(tmp_name + "=" + tmp_name + "||@b", {"a", "b"},
                     "cpu_atomic_or(&a,bool(b))", "atomicOr(&a,bool(b))",
                     "cpu_atomic_or(&@a,bool(" + tmp_name + "))", "atomicOr(&@a,bool(" + tmp_name + "))",
-                    false, "bool(" + tmp_name + ")") ||
+                    "bool(" + tmp_name + ")") ||
                 try_atomic(tmp_name + "=((bool(" + tmp_name + "))!=(bool(@b)))", {"a", "b"},
                     "cpu_atomic_xor(&@a,bool(@b))", "atomicXor(&@a,bool(@b))",
                     "cpu_atomic_xor(&@a,bool(@b))", "atomicXor(&@a,bool(@b))"))
                 continue;
             LOGf << "Atomic not match" << e;
         }
-        if (is_cuda && dinfo.eligible) {
+        if (block_1d_eligible && !block_1d_flushes.empty()) {
+            for (auto* fl_ir : block_1d_flushes)
+                fl_ir->attrs[kir::block_reduce_1d] = "1";
+        }
+        if (is_cuda && (dinfo.eligible || vec_1d_eligible)) {
             vectorize_reduce_loop(pass, func, loops, dinfo);
         }
     }
@@ -892,31 +936,46 @@ void AtomicTunerPass::run() {
                                 }
                             }
                             string tnum_inner = "tnum" + S(target_tn);
-                            // FloatAtomicFixPass rewrites top-level cuda_atomic_max/min
-                            // statements on float32/float64 buffers to ordered-int
-                            // representation and appends fix_float(). Wrapping them
-                            // inside an `if (tnum == 1)` branch hides them from that
-                            // pass and corrupts negative reductions.
-                            bool any_ordered_float_atomic = false;
-                            for (const auto& fl : dinfo.flushes) {
-                                if (fl.needs_ordered_float_atomic) {
-                                    any_ordered_float_atomic = true;
-                                    break;
-                                }
-                            }
+                            const auto& policy = backend_ops(op->execution_backend()).execution;
+                            const int blk_w = cuda_block_width(op);
+                            const int raw_blk_n = op->get_loop_option("cuda_block_num", 256);
+                            int blk_n = raw_blk_n > 0 ? 1 : 0;
+                            while (blk_n > 0 && blk_n <= (raw_blk_n >> 1)) blk_n <<= 1;
+                            const bool launch_budget_ge_warp =
+                                blk_w > 0 && blk_n > 0 && (int64)blk_w * blk_n >= 32;
+                            // Ordered float32/float64 max/min reductions are excluded
+                            // from dinfo.eligible in tune_atomic so FloatAtomicFixPass
+                            // sees bare top-level atomics. Require para_opt_level > 0,
+                            // !fix_thread_num, and launch_budget_ge_warp: ParallelPass
+                            // clamps tn0 >= 5 (32 threads) and overwrites tn0 at level 0,
+                            // either of which could leave tnum_inner > 1 while init was
+                            // skipped if the total thread budget is below 32.
                             bool can_direct = is_cuda && dinfo.eligible && !dinfo.flushes.empty()
-                                && !any_ordered_float_atomic
+                                && para_opt_level > 0
+                                && !op->get_loop_option("fix_thread_num", 0)
+                                && launch_budget_ge_warp
                                 && !range_product.empty()
                                 && op->get_loop_option("use_shared_reduce", 1) != 2
                                 && target_func && target_func->find_define(tnum_inner) != nullptr;
-                            const auto& policy = backend_ops(op->execution_backend()).execution;
-                            bool all_warp_shuffle_add = !dinfo.flushes.empty();
+                            const bool warp_pass_excluded =
+                                exclude_pass == "*"
+                                || exclude_pass == "warp_reduce"
+                                || startswith(exclude_pass, "after:");
+                            const bool warp_pass_runs = !warp_pass_excluded
+                                && policy.supports_generated_device_kernels
+                                && (policy.warp_shuffle_width == 32
+                                    || (policy.warp_shuffle_width == 64
+                                        && op->execution_backend() == BackendId::Rocm));
+                            bool all_warp_reducible = !dinfo.flushes.empty();
                             for (const auto& fl : dinfo.flushes) {
-                                if (!fl.is_add || !fl.warp_shuffleable) {
-                                    all_warp_shuffle_add = false;
+                                if (!fl.warp_reducible) {
+                                    all_warp_reducible = false;
                                     break;
                                 }
                             }
+                            const bool block_fits_warp = policy.warp_shuffle_width > 0
+                                && blk_w >= policy.warp_shuffle_width
+                                && (blk_w % policy.warp_shuffle_width) == 0;
                             // The wave64 direct store requires an unsplit suffix
                             // reduction with exactly one output axis in the loop
                             // nest. In that geometry an entire wave executes the
@@ -924,25 +983,45 @@ void AtomicTunerPass::run() {
                             // reduction tails. Do not apply this to column sums.
                             const bool wave64_direct = dinfo.rocm_wide_mean
                                 && policy.warp_shuffle_width == 64
-                                && cuda_block_width(op) >= 64
+                                && blk_w >= 64
                                 && !op->loop_options->count("cuda_block_num");
                             bool can_warp_direct = can_direct
-                                && all_warp_shuffle_add
+                                && warp_pass_runs
+                                && block_fits_warp
+                                && all_warp_reducible
                                 && target_tn == (int)loop_orders[fi].size() - 1
                                 && para_opt_level >= 2
                                 && !op->get_loop_option("no_warp_reduce")
-                                && !op->get_loop_option("fix_thread_num", 0)
-                                && policy.supports_generated_device_kernels
                                 && (policy.warp_shuffle_width == 32 || wave64_direct);
                             string small_cond;
                             string warp_direct_cond;
+                            const string normal_tn = "((" + range + ")<=0 ? 0 : "
+                                "get_thread_range_log(thread_num_left, std::min<int64>(" + range +
+                                ", std::max<int64>(" + range + "/4,32))))";
                             if (can_direct) {
                                 // For small/medium reductions with ample outer
                                 // parallelism, keep 1 thread per output
                                 // (tn_inner = 0, tnum_inner = 1): overwrite the output
-                                // directly without atomics and skip the zero-init kernel.
-                                small_cond = "(((" + range + ")<32 && (" + range_product + ")>=256)"
-                                    " || ((" + range + ")<=128 && (" + range_product + ")>=65536))";
+                                // directly without atomics and skip the init kernel.
+                                // On CUDA non-last-axis reductions, warp lanes already
+                                // coalesce along the trailing unreduced axis, so larger
+                                // outer parallelism can safely avoid the init kernel and
+                                // 32-way global atomic contention. Exclude floating-point
+                                // multiplication so serializing longer reductions cannot
+                                // introduce intermediate FP16/BF16/FP32/FP64 overflow.
+                                if (op->execution_backend() == BackendId::Cuda
+                                        && target_tn != (int)loop_orders[fi].size() - 1
+                                        && !dinfo.has_float_mul) {
+                                    small_cond = "((" + range + ")>0 && ("
+                                        "((" + range + ")<32 && (" + range_product + ")>=256)"
+                                        " || ((" + range + ")<=256 && (" + range_product + ")>=8192)"
+                                        " || ((" + range + ")<=2048 && (" + range_product + ")>=32768)"
+                                        " || ((" + range_product + ")>=65536)))";
+                                } else {
+                                    small_cond = "((" + range + ")>0 && ("
+                                        "((" + range + ")<32 && (" + range_product + ")>=256)"
+                                        " || ((" + range + ")<=128 && (" + range_product + ")>=65536)))";
+                                }
                                 // Direct-store reductions have no atomic contention. In
                                 // particular, a short non-last-axis reduction with many
                                 // output columns needs enough independent threads to fill
@@ -972,28 +1051,22 @@ void AtomicTunerPass::run() {
                                     }
                                 }
                                 if (can_warp_direct) {
-                                    // For medium last-axis additive reductions with ample
+                                    // For medium last-axis warp-reducible reductions with ample
                                     // outer parallelism, give each output one complete
-                                    // warp/wave. The last lane group stores directly,
-                                    // skipping both atomics and the zero-init kernel.
+                                    // warp/wave. The lane-0 leader stores directly,
+                                    // skipping both atomics and the init kernel.
                                     const string width = S(policy.warp_shuffle_width);
                                     warp_direct_cond = "((" + range + ")>=" + width + " && (" + range + ")<=4096 && (" + range_product + ")>=256)";
                                     rvalue = small_cond + " ? 0 : (" + warp_direct_cond
                                         + " ? get_thread_range_log(thread_num_left, " + width + ")"
-                                        + " : get_thread_range_log(thread_num_left, std::min<int64>(" + range +
-                                        ", std::max<int64>(" + range + "/4,32))))";
+                                        + " : " + normal_tn + ")";
                                 } else {
-                                    rvalue = small_cond + " ? 0 : get_thread_range_log(thread_num_left, std::min<int64>(" + range +
-                                             ", std::max<int64>(" + range + "/4,32)))";
+                                    rvalue = small_cond + " ? 0 : " + normal_tn;
                                 }
                                 // The warp pass consumes the direct-store attribute on
-                                // CUDA and ROCm; other backends need an inline guard.
-                                const bool warp_pass_runs = policy.supports_generated_device_kernels
-                                    && (policy.warp_shuffle_width == 32
-                                        || (policy.warp_shuffle_width == 64
-                                            && op->execution_backend() == BackendId::Rocm));
+                                // CUDA and ROCm when enabled; otherwise emit an inline guard.
                                 for (const auto& fl : dinfo.flushes) {
-                                    if (fl.is_add && warp_pass_runs) {
+                                    if (fl.warp_reducible && warp_pass_runs) {
                                         fl.ir->attrs[kir::direct_store_tnum] = tnum_inner;
                                         if (can_warp_direct) {
                                             fl.ir->attrs[kir::warp_direct_tnum] = tnum_inner;
@@ -1046,8 +1119,7 @@ void AtomicTunerPass::run() {
                                     }
                                 }
                             } else {
-                                rvalue = "get_thread_range_log(thread_num_left, std::min<int64>(" + range +
-                                         ", std::max<int64>(" + range + "/4,32)))";
+                                rvalue = normal_tn;
                             }
                             LOGvvvv << "change rvalue to" << rvalue;
                             if (para_opt_level >= 2) {
