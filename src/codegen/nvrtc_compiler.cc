@@ -436,17 +436,27 @@ static NvrtcDType to_nvrtc_dtype(NanoString ns) {
     if (ns == ns_int8) return NvrtcDType::I8;
     if (ns == ns_uint8) return NvrtcDType::U8;
     if (ns == ns_bool) return NvrtcDType::BOOL;
+#ifndef IS_ROCM
+    if (ns == ns_int16) return NvrtcDType::I16;
+    if (ns == ns_uint16) return NvrtcDType::U16;
+    if (ns == ns_uint32) return NvrtcDType::U32;
+    if (ns == ns_uint64) return NvrtcDType::U64;
+#endif
     return NvrtcDType::INVALID;
 }
 
 static int nvrtc_dtype_size(NvrtcDType dt) {
     switch (dt) {
         case NvrtcDType::F32:
-        case NvrtcDType::I32: return 4;
+        case NvrtcDType::I32:
+        case NvrtcDType::U32: return 4;
         case NvrtcDType::F64:
-        case NvrtcDType::I64: return 8;
+        case NvrtcDType::I64:
+        case NvrtcDType::U64: return 8;
         case NvrtcDType::F16:
-        case NvrtcDType::BF16: return 2;
+        case NvrtcDType::BF16:
+        case NvrtcDType::I16:
+        case NvrtcDType::U16: return 2;
         case NvrtcDType::I8:
         case NvrtcDType::U8:
         case NvrtcDType::BOOL: return 1;
@@ -463,8 +473,14 @@ static bool is_half_dtype(NvrtcDType dt) {
     return dt == NvrtcDType::F16 || dt == NvrtcDType::BF16;
 }
 
+static bool is_ext_int_dtype(NvrtcDType dt) {
+    return dt == NvrtcDType::I16 || dt == NvrtcDType::U16
+        || dt == NvrtcDType::U32 || dt == NvrtcDType::U64;
+}
+
 static bool is_signed_int_dtype(NvrtcDType dt) {
-    return dt == NvrtcDType::I8 || dt == NvrtcDType::I32 || dt == NvrtcDType::I64;
+    return dt == NvrtcDType::I8 || dt == NvrtcDType::I16
+        || dt == NvrtcDType::I32 || dt == NvrtcDType::I64;
 }
 
 static const char* storage_ctype(NvrtcDType dt) {
@@ -474,7 +490,11 @@ static const char* storage_ctype(NvrtcDType dt) {
         case NvrtcDType::F16: return "unsigned short";
         case NvrtcDType::BF16: return "unsigned short";
         case NvrtcDType::I32: return "int";
+        case NvrtcDType::U32: return "unsigned int";
         case NvrtcDType::I64: return "long long";
+        case NvrtcDType::U64: return "unsigned long long";
+        case NvrtcDType::I16: return "short";
+        case NvrtcDType::U16: return "unsigned short";
         case NvrtcDType::I8: return "signed char";
         case NvrtcDType::U8: return "unsigned char";
         case NvrtcDType::BOOL: return "unsigned char";
@@ -486,6 +506,9 @@ static const char* vec4_ctype(NvrtcDType dt) {
     switch (dt) {
         case NvrtcDType::F32: return "float4";
         case NvrtcDType::I32: return "int4";
+        case NvrtcDType::U32: return "uint4";
+        case NvrtcDType::I16: return "short4";
+        case NvrtcDType::U16:
         case NvrtcDType::F16:
         case NvrtcDType::BF16: return "ushort4";
         case NvrtcDType::I8: return "char4";
@@ -511,7 +534,15 @@ static const char* nvrtc_pack_ctype(NvrtcDType dt, int vec_width) {
 
 static bool unary_op_supported(NanoString op, NvrtcDType tx, NvrtcDType ty) {
     if (tx == NvrtcDType::INVALID || ty == NvrtcDType::INVALID) return false;
-    if (op == ns_cast || op == ns_conj || op == ns_logical_not) return true;
+    if (op == ns_cast || op == ns_conj) {
+        if (ty == NvrtcDType::BF16 && (tx == NvrtcDType::U32 || tx == NvrtcDType::U64))
+            return false;
+        return true;
+    }
+    if (op == ns_logical_not) return true;
+#ifndef IS_ROCM
+    if (op == ns_isnan || op == ns_isinf || op == ns_isfinite) return ty == NvrtcDType::BOOL;
+#endif
     if (op == ns_bitwise_not) return !is_float_dtype(tx) && !is_float_dtype(ty);
     if (op == ns_abs) return tx == ty || (is_float_dtype(tx) && is_float_dtype(ty));
     if (op == ns_negative) return tx != NvrtcDType::BOOL && ty != NvrtcDType::BOOL;
@@ -533,6 +564,27 @@ static bool binary_op_supported(NanoString op, NvrtcDType tx, NvrtcDType ty, Nvr
     if (tx == NvrtcDType::INVALID || ty == NvrtcDType::INVALID || tz == NvrtcDType::INVALID)
         return false;
     if (op == ns_divide && !is_float_dtype(tz)) return false;
+    // Preserve native half operand conversion & BF16 rounding policies for newly
+    // added integer dtypes (mixed half/int ops and U32/U64 -> BF16).
+    if ((is_half_dtype(tx) || is_half_dtype(ty) || is_half_dtype(tz))
+            && (is_ext_int_dtype(tx) || is_ext_int_dtype(ty) || is_ext_int_dtype(tz))) {
+        return false;
+    }
+    // Preserve native C++ left-operand signedness/width on mixed shifts with
+    // newly added integer dtypes.
+    if ((op == ns_left_shift || op == ns_right_shift)
+            && (is_ext_int_dtype(tx) || is_ext_int_dtype(ty) || is_ext_int_dtype(tz))
+            && (tx != ty || ty != tz)) {
+        return false;
+    }
+    // Native CUDA applies C++ 32-bit/64-bit unsigned promotion for mixed
+    // (U32/U64, signed-int) pairs before widening, whereas NVRTC widens to
+    // I64 first. Exclude mixed (U32/U64, signed-int) binary ops for exact parity.
+    if (!is_float_dtype(tx) && !is_float_dtype(ty) && tx != ty
+            && (((tx == NvrtcDType::U32 || tx == NvrtcDType::U64) && is_signed_int_dtype(ty))
+                || ((ty == NvrtcDType::U32 || ty == NvrtcDType::U64) && is_signed_int_dtype(tx)))) {
+        return false;
+    }
     if (tz == NvrtcDType::BOOL) {
         return op == ns_less || op == ns_less_equal ||
                op == ns_greater || op == ns_greater_equal ||
@@ -541,6 +593,11 @@ static bool binary_op_supported(NanoString op, NvrtcDType tx, NvrtcDType ty, Nvr
                op == ns_bitwise_and || op == ns_bitwise_or || op == ns_bitwise_xor ||
                op == ns_add || op == ns_subtract || op == ns_multiply ||
                op == ns_maximum || op == ns_minimum;
+    }
+    if ((op == ns_floor_divide || op == ns_mod || op == ns_fmod)
+            && !is_float_dtype(tz) && !is_signed_int_dtype(tz)
+            && (is_signed_int_dtype(tx) || is_signed_int_dtype(ty))) {
+        return false;
     }
     if (op == ns_add || op == ns_subtract || op == ns_multiply || op == ns_divide ||
         op == ns_floor_divide || op == ns_mod || op == ns_fmod || op == ns_pow ||
@@ -686,6 +743,31 @@ static std::string emit_unary_expr(NanoString op, const std::string& x, NvrtcDTy
         const char* cmp = op == ns_isnan ? " > " : op == ns_isinf ? " == " : " < ";
         return "((__float_as_uint(" + emit_as_float(x, tx) + ") & 0x7fffffffu)" + cmp + "0x7f800000u)";
     }
+#else
+    if (op == ns_isnan || op == ns_isinf || op == ns_isfinite) {
+        if (tx == NvrtcDType::F32) {
+            if (op == ns_isnan) return "(unsigned char)((__float_as_uint(" + x + ") & 0x7fffffffu) > 0x7f800000u)";
+            if (op == ns_isinf) return "(unsigned char)((__float_as_uint(" + x + ") & 0x7fffffffu) == 0x7f800000u)";
+            return "(unsigned char)((__float_as_uint(" + x + ") & 0x7f800000u) != 0x7f800000u)";
+        }
+        if (tx == NvrtcDType::F64) {
+            std::string b = "((unsigned long long)__double_as_longlong(" + x + "))";
+            if (op == ns_isnan) return "(unsigned char)((" + b + " & 0x7fffffffffffffffull) > 0x7ff0000000000000ull)";
+            if (op == ns_isinf) return "(unsigned char)((" + b + " & 0x7fffffffffffffffull) == 0x7ff0000000000000ull)";
+            return "(unsigned char)((" + b + " & 0x7ff0000000000000ull) != 0x7ff0000000000000ull)";
+        }
+        if (tx == NvrtcDType::F16) {
+            if (op == ns_isnan) return "(unsigned char)(((unsigned int)(" + x + ") & 0x7fffu) > 0x7c00u)";
+            if (op == ns_isinf) return "(unsigned char)(((unsigned int)(" + x + ") & 0x7fffu) == 0x7c00u)";
+            return "(unsigned char)(((unsigned int)(" + x + ") & 0x7c00u) != 0x7c00u)";
+        }
+        if (tx == NvrtcDType::BF16) {
+            if (op == ns_isnan) return "(unsigned char)(((unsigned int)(" + x + ") & 0x7fffu) > 0x7f80u)";
+            if (op == ns_isinf) return "(unsigned char)(((unsigned int)(" + x + ") & 0x7fffu) == 0x7f80u)";
+            return "(unsigned char)(((unsigned int)(" + x + ") & 0x7f80u) != 0x7f80u)";
+        }
+        return op == ns_isfinite ? "(unsigned char)1" : "(unsigned char)0";
+    }
 #endif
     if (op == ns_bitwise_not) {
         if (ty == NvrtcDType::BOOL) return "(unsigned char)(!" + emit_as_bool(x, tx) + ")";
@@ -797,6 +879,9 @@ static std::string emit_binary_expr(
         } else if (tx == ty) {
             a = x;
             b = y;
+        } else if (!is_signed_int_dtype(tx) && !is_signed_int_dtype(ty)) {
+            a = "((unsigned long long)(" + x + "))";
+            b = "((unsigned long long)(" + y + "))";
         } else {
             a = "((long long)(" + x + "))";
             b = "((long long)(" + y + "))";
@@ -842,6 +927,9 @@ static std::string emit_binary_expr(
             b = y;
         }
 #endif
+        if (tz == NvrtcDType::U16) {
+            return "((unsigned short)(((unsigned int)(" + a + ")) " + sym + " ((unsigned int)(" + b + "))))";
+        }
         return "((" + std::string(storage_ctype(tz)) + ")((" + a + ") " + sym + " (" + b + ")))";
     };
     if (op == ns_add) return emit_arith("+");
@@ -871,6 +959,13 @@ static std::string emit_binary_expr(
                 "_jt_signed_pow_f32(" + emit_as_float(x, tx) + ", " + emit_as_float(y, ty) + ")", tz);
         }
         if (tz == NvrtcDType::F32) {
+            auto needs_f64_pow = [](NvrtcDType dt) {
+                return dt == NvrtcDType::I32 || dt == NvrtcDType::U32
+                    || dt == NvrtcDType::I64 || dt == NvrtcDType::U64;
+            };
+            if (needs_f64_pow(tx) || needs_f64_pow(ty)) {
+                return "((float)_jt_signed_pow_f64(" + emit_as_double(x, tx) + ", " + emit_as_double(y, ty) + "))";
+            }
             const std::string f32_exp = emit_as_float(y, ty);
             const std::string f32_base = emit_as_float(x, tx);
 #ifndef IS_ROCM
@@ -901,6 +996,7 @@ static std::string emit_binary_expr(
         if (tz == NvrtcDType::I32) return "_jt_floor_div_i32(" + a + ", " + b + ")";
         if (tz == NvrtcDType::I64) return "_jt_floor_div_i64(" + a + ", " + b + ")";
         if (tz == NvrtcDType::I8) return "(signed char)_jt_floor_div_i32((int)(" + a + "), (int)(" + b + "))";
+        if (tz == NvrtcDType::I16) return "(short)_jt_floor_div_i32((int)(" + a + "), (int)(" + b + "))";
         return "((" + b + ") == 0 ? (" + std::string(storage_ctype(tz)) + ")0 : (" + std::string(storage_ctype(tz)) + ")((" + a + ") / (" + b + ")))";
     }
 
@@ -916,6 +1012,7 @@ static std::string emit_binary_expr(
         if (tz == NvrtcDType::I32) return "_jt_floor_mod_i32(" + a + ", " + b + ")";
         if (tz == NvrtcDType::I64) return "_jt_floor_mod_i64(" + a + ", " + b + ")";
         if (tz == NvrtcDType::I8) return "(signed char)_jt_floor_mod_i32((int)(" + a + "), (int)(" + b + "))";
+        if (tz == NvrtcDType::I16) return "(short)_jt_floor_mod_i32((int)(" + a + "), (int)(" + b + "))";
         return "((" + b + ") == 0 ? (" + std::string(storage_ctype(tz)) + ")0 : (" + std::string(storage_ctype(tz)) + ")((" + a + ") % (" + b + ")))";
     }
 
@@ -931,6 +1028,7 @@ static std::string emit_binary_expr(
         if (tz == NvrtcDType::I32) return "_jt_fmod_i32(" + a + ", " + b + ")";
         if (tz == NvrtcDType::I64) return "_jt_fmod_i64(" + a + ", " + b + ")";
         if (tz == NvrtcDType::I8) return "(signed char)_jt_fmod_i32((int)(" + a + "), (int)(" + b + "))";
+        if (tz == NvrtcDType::I16) return "(short)_jt_fmod_i32((int)(" + a + "), (int)(" + b + "))";
         return "((" + b + ") == 0 ? (" + std::string(storage_ctype(tz)) + ")0 : (" + std::string(storage_ctype(tz)) + ")((" + a + ") % (" + b + ")))";
     }
 
@@ -953,17 +1051,32 @@ static std::string emit_binary_expr(
 }
 
 #ifndef IS_ROCM
+static std::atomic<int> g_cu_dev_sm_cache[64]{};
+
+static int query_cu_device_sm_arch(CUdevice dev) {
+    if (dev >= 0 && dev < 64) {
+        int cached = g_cu_dev_sm_cache[dev].load(std::memory_order_relaxed);
+        if (cached > 0) return cached;
+    }
+    auto& api = nvrtc_api();
+    int maj = 0, min = 0;
+    if (api.cuDeviceGetAttribute(&maj, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, dev) == CUDA_SUCCESS &&
+        api.cuDeviceGetAttribute(&min, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, dev) == CUDA_SUCCESS &&
+        maj > 0) {
+        int sm = maj * 10 + min;
+        if (dev >= 0 && dev < 64) g_cu_dev_sm_cache[dev].store(sm, std::memory_order_relaxed);
+        return sm;
+    }
+    return 0;
+}
+
 static int detect_device_sm_arch(int device_id) {
     auto& api = nvrtc_api();
     if (api.available && api.cuDeviceGet && device_id >= 0) {
         CUdevice dev = 0;
         if (api.cuDeviceGet(&dev, device_id) == CUDA_SUCCESS) {
-            int maj = 0, min = 0;
-            if (api.cuDeviceGetAttribute(&maj, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, dev) == CUDA_SUCCESS &&
-                api.cuDeviceGetAttribute(&min, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, dev) == CUDA_SUCCESS &&
-                maj > 0) {
-                return maj * 10 + min;
-            }
+            int sm = query_cu_device_sm_arch(dev);
+            if (sm > 0) return sm;
         }
     }
     if (!cuda_archs.empty()) {
@@ -981,12 +1094,8 @@ static int detect_sm_arch() {
         CUdevice dev = 0;
         if (api.cuCtxGetCurrent(&ctx) == CUDA_SUCCESS && ctx &&
             api.cuCtxGetDevice(&dev) == CUDA_SUCCESS) {
-            int maj = 0, min = 0;
-            if (api.cuDeviceGetAttribute(&maj, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, dev) == CUDA_SUCCESS &&
-                api.cuDeviceGetAttribute(&min, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, dev) == CUDA_SUCCESS &&
-                maj > 0) {
-                return maj * 10 + min;
-            }
+            int sm = query_cu_device_sm_arch(dev);
+            if (sm > 0) return sm;
         }
     }
     if (!cuda_archs.empty()) {
@@ -1520,6 +1629,8 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
             NvrtcDType tz = to_nvrtc_dtype(top->z->dtype());
             if (tc == NvrtcDType::INVALID || tx == NvrtcDType::INVALID ||
                 ty == NvrtcDType::INVALID || tz == NvrtcDType::INVALID) return false;
+            if (is_half_dtype(tz)
+                    && (is_ext_int_dtype(tx) || is_ext_int_dtype(ty))) return false;
 #ifdef IS_ROCM
             if ((tx != tz || ty != tz) &&
                 (is_half_dtype(tx) || is_half_dtype(ty) || is_half_dtype(tz))) return false;
@@ -1727,8 +1838,11 @@ struct JtIndexDivisor {
         }
     }
     ss << "\n) {\n";
-    ss << "    long long tid = (long long)blockIdx.x * blockDim.x + threadIdx.x;\n";
-    ss << "    long long gstride = (long long)gridDim.x * blockDim.x;\n";
+    // `num` is guaranteed < INT32_MAX and grid*block <= 65535*256 < 1.7e7,
+    // so unsigned 32-bit induction variables cannot overflow and avoid 64-bit
+    // loop arithmetic and extra register pressure.
+    ss << "    unsigned int tid = blockIdx.x * blockDim.x + threadIdx.x;\n";
+    ss << "    unsigned int gstride = gridDim.x * blockDim.x;\n";
 
     // Use the same indexing for the first lane of a pack and each
     // scalar lane. Stride metadata remains a launch argument.
@@ -1774,7 +1888,7 @@ struct JtIndexDivisor {
         return input.is_strided && input.stride_mask && lane_broadcast(input);
 #endif
     };
-    const auto emit_eval = [&](int lane, bool use_raw) {
+    const auto emit_eval = [&](int lane, bool use_raw, bool fast_no_gather) {
         constexpr const char* fields[] = {".x", ".y", ".z", ".w"};
         std::string suffix;
         if (lane >= 0)
@@ -1791,7 +1905,7 @@ struct JtIndexDivisor {
         for (size_t k = 0; k < plan.inputs.size(); ++k) {
             sep();
             ss << "iv" << k;
-            if (lane >= 0 && broadcast_lanes(plan.inputs[k])) ss << "[" << lane << "]";
+            if (lane >= 0 && !fast_no_gather && broadcast_lanes(plan.inputs[k])) ss << "[" << lane << "]";
             else if (!lane_broadcast(plan.inputs[k])) ss << suffix;
         }
         for (size_t k = 0; k < plan.scalar_arrays.size(); ++k) {
@@ -1809,20 +1923,23 @@ struct JtIndexDivisor {
     const auto emit_crossing_load = [&](size_t k, int w, const std::string& target) {
         ss << "            #pragma unroll\n"
            << "            for (int j = 0; j < " << w << "; ++j) {\n"
-           << "                int i = (int)(vi * " << w << ") + j;\n";
+           << "                int i = (int)(vi * " << w << "u) + j;\n";
         emit_offsets((int)k);
         ss << "                " << target << "[j] = in" << k << "[off" << k << "];\n"
            << "            }\n";
     };
 #endif
-    const auto emit_vec_loop = [&](int w, bool use_raw, const char* count_expr) {
+    const auto emit_vec_loop_impl = [&](int w, bool use_raw, const char* count_expr, bool fast_no_gather) {
         // Load every input before storing outputs so a dying input buffer
         // can also serve as an output.
-        ss << "    for (long long vi = tid; vi < (long long)" << count_expr << "; vi += gstride) {\n";
-        ss << "        int i = (int)(vi * " << w << ");\n";
+        ss << "    for (unsigned int vi = tid; vi < (unsigned int)" << count_expr << "; vi += gstride) {\n";
+        const bool need_elem_i = plan.any_strided || index_axes != 0 || !fast_no_gather;
+        if (need_elem_i) {
+            ss << "        int i = (int)(vi * " << w << "u);\n";
+        }
         std::string pack_index = "vi";
 #ifndef IS_ROCM
-        if (plan.any_strided && plan.rank >= 2 && (plan.coordinate_mask & inner_axis)) {
+        if (!fast_no_gather && plan.any_strided && plan.rank >= 2 && (plan.coordinate_mask & inner_axis)) {
             // Within each 16-row tile, consecutive threads take the same
             // pack from adjacent rows. A transposed operand then reads adjacent
             // words, and every output pack still belongs to exactly one thread.
@@ -1836,7 +1953,7 @@ struct JtIndexDivisor {
             }
             ss << "            unsigned base = (row & ~15u) * cols;\n"
                << "            unsigned col = (((unsigned)i - base) >> 4) & ~" << (w - 1) << "u;\n"
-               << "            i = base + ((unsigned)vi & 15u) * cols + col;\n"
+               << "            i = base + (vi & 15u) * cols + col;\n"
                << "        }\n";
             pack_index = "(unsigned)i / " + std::to_string(w) + "u";
         }
@@ -1846,7 +1963,7 @@ struct JtIndexDivisor {
             auto dtype = plan.inputs[k].dtype;
             auto offset = input_offset(k);
 #ifndef IS_ROCM
-            if (broadcast_lanes(plan.inputs[k])) {
+            if (!fast_no_gather && broadcast_lanes(plan.inputs[k])) {
                 ss << "        " << storage_ctype(dtype) << " iv" << k << "[" << w << "];\n"
                    << "        if (gather_mask & " << (1u << k) << "u) {\n";
                 emit_crossing_load(k, w, "iv" + std::to_string(k));
@@ -1864,25 +1981,35 @@ struct JtIndexDivisor {
             } else {
                 const char* pack = use_raw ? nvrtc_raw_pack_ctype(dtype, w) : nvrtc_pack_ctype(dtype, w);
                 const std::string var = "iv" + std::to_string(k) + (use_raw ? "_raw" : "");
-                ss << "        " << pack << " " << var << ";\n";
+                if (fast_no_gather) {
+                    if (!plan.inputs[k].is_strided) {
+                        ss << "        " << pack << " " << var
+                           << " = reinterpret_cast<const " << pack << "*>(in" << k << ")[vi];\n";
+                    } else {
+                        ss << "        " << pack << " " << var
+                           << " = *reinterpret_cast<const " << pack << "*>(in" << k << " + " << offset << ");\n";
+                    }
+                } else {
+                    ss << "        " << pack << " " << var << ";\n";
 #ifndef IS_ROCM
-                ss << "        if (gather_mask & " << (1u << k) << "u) {\n"
-                   << "            auto* lanes = reinterpret_cast<" << storage_ctype(dtype)
-                   << "*>(&" << var << ");\n";
-                if (plan.inputs[k].is_strided && plan.rank > 1) {
-                    ss << "            if (gather_mask & " << kCrossRow << "u) {\n";
-                    emit_crossing_load(k, w, "lanes");
-                    ss << "            } else\n";
-                }
-                ss << "            #pragma unroll\n"
-                   << "            for (int j = 0; j < " << w << "; ++j) lanes[j] = in"
-                   << k << "[" << offset << " + j";
-                if (plan.inputs[k].is_strided)
-                    ss << " * stride_" << k << "_" << (plan.rank - 1);
-                ss << "];\n        } else\n";
+                    ss << "        if (gather_mask & " << (1u << k) << "u) {\n"
+                       << "            auto* lanes = reinterpret_cast<" << storage_ctype(dtype)
+                       << "*>(&" << var << ");\n";
+                    if (plan.inputs[k].is_strided && plan.rank > 1) {
+                        ss << "            if (gather_mask & " << kCrossRow << "u) {\n";
+                        emit_crossing_load(k, w, "lanes");
+                        ss << "            } else\n";
+                    }
+                    ss << "            #pragma unroll\n"
+                       << "            for (int j = 0; j < " << w << "; ++j) lanes[j] = in"
+                       << k << "[" << offset << " + j";
+                    if (plan.inputs[k].is_strided)
+                        ss << " * stride_" << k << "_" << (plan.rank - 1);
+                    ss << "];\n        } else\n";
 #endif
-                ss << "        " << var << " = *reinterpret_cast<const " << pack
-                   << "*>(in" << k << " + " << offset << ");\n";
+                    ss << "        " << var << " = *reinterpret_cast<const " << pack
+                       << "*>(in" << k << " + " << offset << ");\n";
+                }
                 if (use_raw) {
                     ss << "        const auto* iv" << k << " = reinterpret_cast<const "
                        << storage_ctype(dtype) << "*>(&iv" << k << "_raw);\n";
@@ -1898,7 +2025,7 @@ struct JtIndexDivisor {
                    << storage_ctype(dtype) << "*>(&ov" << k << "_raw);\n";
             }
         }
-        for (int lane = 0; lane < w; ++lane) emit_eval(lane, use_raw);
+        for (int lane = 0; lane < w; ++lane) emit_eval(lane, use_raw, fast_no_gather);
         for (size_t k = 0; k < plan.outputs.size(); ++k) {
             const char* pack = use_raw ? nvrtc_raw_pack_ctype(plan.outputs[k].dtype, w)
                                        : nvrtc_pack_ctype(plan.outputs[k].dtype, w);
@@ -1906,6 +2033,20 @@ struct JtIndexDivisor {
                << "*>(out" << k << ")[" << pack_index << "] = ov" << k << (use_raw ? "_raw" : "") << ";\n";
         }
         ss << "    }\n";
+    };
+
+    const auto emit_vec_loop = [&](int w, bool use_raw, const char* count_expr) {
+#ifdef IS_ROCM
+        emit_vec_loop_impl(w, use_raw, count_expr, true);
+#else
+        // Hoist the warp-uniform gather_mask==0 check outside the hot loop so
+        // ptxas never predicates scalar gather loads inside the aligned fast loop.
+        ss << "    if (gather_mask == 0u) {\n";
+        emit_vec_loop_impl(w, use_raw, count_expr, true);
+        ss << "    } else {\n";
+        emit_vec_loop_impl(w, use_raw, count_expr, false);
+        ss << "    }\n";
+#endif
     };
 
     const bool has_v4_fallback = (vec_width == 8 && plan.any_strided);
@@ -1916,20 +2057,20 @@ struct JtIndexDivisor {
         ss << "        int v4_num = -vec_num;\n";
         emit_vec_loop(4, true, "v4_num");
         ss << "    }\n";
-        ss << "    long long tail_start = (vec_num > 0) ? ((long long)vec_num * 8LL) : ((vec_num < 0) ? ((long long)(-vec_num) * 4LL) : 0LL);\n";
-        ss << "    long long remaining = (long long)num - tail_start;\n";
-        ss << "    for (long long t = tid; t < remaining; t += gstride) {\n";
+        ss << "    unsigned int tail_start = (vec_num > 0) ? ((unsigned int)vec_num * 8u) : ((vec_num < 0) ? ((unsigned int)(-vec_num) * 4u) : 0u);\n";
+        ss << "    unsigned int remaining = (unsigned int)num - tail_start;\n";
+        ss << "    for (unsigned int t = tid; t < remaining; t += gstride) {\n";
         ss << "        int i = (int)(tail_start + t);\n";
     } else {
         if (vec_width > 1) {
             emit_vec_loop(vec_width, vec_width != 4, "vec_num");
         }
         // Scalar tail and the fallback for layouts that cannot load a pack.
-        ss << "    long long tail_start = ";
-        if (vec_width > 1) ss << "(long long)vec_num * " << vec_width << "LL;\n";
-        else ss << "0LL;\n";
-        ss << "    long long remaining = (long long)num - tail_start;\n";
-        ss << "    for (long long t = tid; t < remaining; t += gstride) {\n";
+        ss << "    unsigned int tail_start = ";
+        if (vec_width > 1) ss << "(unsigned int)vec_num * " << vec_width << "u;\n";
+        else ss << "0u;\n";
+        ss << "    unsigned int remaining = (unsigned int)num - tail_start;\n";
+        ss << "    for (unsigned int t = tid; t < remaining; t += gstride) {\n";
         ss << "        int i = (int)(tail_start + t);\n";
     }
     emit_offsets();
@@ -1939,7 +2080,7 @@ struct JtIndexDivisor {
     }
     for (size_t k = 0; k < plan.outputs.size(); ++k)
         ss << "        " << storage_ctype(plan.outputs[k].dtype) << " ov" << k << ";\n";
-    emit_eval(-1, false);
+    emit_eval(-1, false, true);
     for (size_t k = 0; k < plan.outputs.size(); ++k)
         ss << "        out" << k << "[i] = ov" << k << ";\n";
     ss << "    }\n";
@@ -2049,6 +2190,9 @@ struct NvrtcCompiledBinary {
     // Modules live for the process lifetime (matching dlopen'd JIT .so handles)
     // so unloading can never race with in-flight stream launches or exit teardown.
     std::unordered_map<CUcontext, DeviceFunc> loaded;
+    // Immutable first-context lock-free fast slot (published once under `mu`).
+    std::atomic<CUcontext> fast_ctx{nullptr};
+    CUfunction fast_fn = nullptr;
 
     CUfunction get_or_load_for_current_context(bool allow_load = true) {
         auto& api = nvrtc_api();
@@ -2056,6 +2200,9 @@ struct NvrtcCompiledBinary {
         if (api.cuCtxGetCurrent(&ctx) != CUDA_SUCCESS || !ctx) {
             if (!allow_load) return nullptr;
             LOGf << "NVRTC launch failed: no active CUDA context on calling thread";
+        }
+        if (fast_ctx.load(std::memory_order_acquire) == ctx) {
+            return fast_fn;
         }
         {
             std::lock_guard<std::mutex> lock(mu);
@@ -2107,6 +2254,10 @@ struct NvrtcCompiledBinary {
                 unload_dup = true;
             }
             out_fn = slot.func;
+            if (!fast_ctx.load(std::memory_order_relaxed) && out_fn) {
+                fast_fn = out_fn;
+                fast_ctx.store(ctx, std::memory_order_release);
+            }
         }
         if (unload_dup && mod && api.cuModuleUnload) {
             api.cuModuleUnload(mod);
@@ -2595,7 +2746,35 @@ void nvrtc_fused_entry(Op* op) {
 
     int vec_num = 0;
     if (width > 1) {
-        if (select_pack(width)) {
+        if (!plan.any_strided && !plan.coordinate_mask) {
+            if (num >= width) {
+                bool out_aligned = true;
+                for (size_t k = 0; k < plan.outputs.size(); ++k) {
+                    if (reinterpret_cast<uintptr_t>(out_ptrs[k]) & (nvrtc_dtype_size(plan.outputs[k].dtype) * width - 1u)) {
+                        out_aligned = false;
+                        break;
+                    }
+                }
+                if (out_aligned) {
+                    uint32_t mask = 0;
+                    for (size_t k = 0; k < plan.inputs.size(); ++k) {
+                        const auto& input = plan.inputs[k];
+                        if (input.is_scalar) continue;
+                        if (reinterpret_cast<uintptr_t>(in_ptrs[k]) & (nvrtc_dtype_size(input.dtype) * width - 1u))
+                            mask |= 1u << k;
+                    }
+#ifdef IS_ROCM
+                    if (mask == 0u) {
+                        gather_mask = 0u;
+                        vec_num = num / width;
+                    }
+#else
+                    gather_mask = mask;
+                    vec_num = num / width;
+#endif
+                }
+            }
+        } else if (select_pack(width)) {
             vec_num = num / width;
         } else if (width == 8 && plan.any_strided && select_pack(4)) {
             vec_num = -(num / 4);
@@ -2880,6 +3059,8 @@ struct NvrtcRawKernel {
     };
     std::mutex mu;
     std::unordered_map<CUcontext, DeviceFunc> loaded;
+    std::atomic<CUcontext> fast_ctx{nullptr};
+    CUfunction fast_fn = nullptr;
 
     CUfunction get_or_load_for_current_context(CUcontext* out_ctx = nullptr, bool allow_load = true) {
         auto& api = nvrtc_api();
@@ -2894,6 +3075,9 @@ struct NvrtcRawKernel {
             }
         }
         if (out_ctx) *out_ctx = ctx;
+        if (fast_ctx.load(std::memory_order_acquire) == ctx) {
+            return fast_fn;
+        }
         {
             std::lock_guard<std::mutex> lock(mu);
             auto it = loaded.find(ctx);
@@ -2939,6 +3123,10 @@ struct NvrtcRawKernel {
                 unload_dup = true;
             }
             out_fn = slot.func;
+            if (!fast_ctx.load(std::memory_order_relaxed) && out_fn) {
+                fast_fn = out_fn;
+                fast_ctx.store(ctx, std::memory_order_release);
+            }
         }
         if (unload_dup && mod && api.cuModuleUnload) {
             api.cuModuleUnload(mod);
@@ -3502,6 +3690,8 @@ struct NvrtcCodeKernel {
     mutable std::unordered_map<int, std::shared_ptr<NvrtcRawKernel>> arch_kernels;
     mutable std::unordered_set<int> failed_sms;
     mutable jit_op_entry_t nvcc_fallback = nullptr;
+    mutable std::atomic<CUcontext> fast_ctx{nullptr};
+    mutable CUfunction fast_fn = nullptr;
     LaunchExprPool pool;
     LaunchDim3Plan grid_plan;
     LaunchDim3Plan block_plan;
@@ -3930,72 +4120,88 @@ void nvrtc_code_op_entry(Op* op) {
     params[pi++] = &tmp_arg;
 
     int dev = current_device();
-    int cur_sm = detect_sm_arch();
-    std::shared_ptr<NvrtcRawKernel> raw_k = ck->raw;
-    if (cur_sm > 0 && cur_sm != raw_k->sm_arch) {
-        std::shared_ptr<NvrtcRawKernel> cached_sm;
-        bool sm_failed = false;
-        jit_op_entry_t nvcc_entry = nullptr;
-        {
-            std::lock_guard<std::mutex> lock(ck->arch_mu);
-            auto it = ck->arch_kernels.find(cur_sm);
-            if (it != ck->arch_kernels.end()) {
-                cached_sm = it->second;
-            } else if (ck->failed_sms.count(cur_sm)) {
-                sm_failed = true;
-                nvcc_entry = ck->nvcc_fallback;
-            }
-        }
-        auto run_nvcc_fallback = [&](bool mark_sm_failed) {
-            if (!nvcc_entry) {
-                struct SkipNvrtcGuard {
-                    bool prev;
-                    SkipNvrtcGuard() : prev(g_nvrtc_skip_code_compile) { g_nvrtc_skip_code_compile = true; }
-                    ~SkipNvrtcGuard() { g_nvrtc_skip_code_compile = prev; }
-                } skip_guard;
-                jit_op_entry_t compiled = OpCompiler::do_compile(op);
+    auto& api = nvrtc_api();
+    CUcontext cur_ctx = nullptr;
+    CUfunction func = nullptr;
+    if (api.cuCtxGetCurrent(&cur_ctx) == CUDA_SUCCESS && cur_ctx
+            && ck->fast_ctx.load(std::memory_order_acquire) == cur_ctx) {
+        func = ck->fast_fn;
+    }
+    if (!func) {
+        int cur_sm = detect_sm_arch();
+        std::shared_ptr<NvrtcRawKernel> raw_k = ck->raw;
+        if (cur_sm > 0 && cur_sm != raw_k->sm_arch) {
+            std::shared_ptr<NvrtcRawKernel> cached_sm;
+            bool sm_failed = false;
+            jit_op_entry_t nvcc_entry = nullptr;
+            {
                 std::lock_guard<std::mutex> lock(ck->arch_mu);
-                if (!ck->nvcc_fallback) ck->nvcc_fallback = compiled;
-                nvcc_entry = ck->nvcc_fallback;
-            }
-            nvcc_entry(op);
-            if (mark_sm_failed) {
-                std::lock_guard<std::mutex> lock(ck->arch_mu);
-                ck->failed_sms.insert(cur_sm);
-            }
-        };
-        if (sm_failed) {
-            run_nvcc_fallback(false);
-            return;
-        }
-        if (!cached_sm) {
-            std::string err_log;
-            cached_sm = nvrtc_compile_raw_kernel(
-                ck->final_src, "jittor_code_nvrtc_k", ck->compile_opts,
-                ck->cache_key_hint, true, &err_log, cur_sm);
-            if (!cached_sm) {
-                g_nvrtc_code_fallback_count.fetch_add(1, std::memory_order_relaxed);
-                LOGv << "CodeOp NVRTC compile failed for sm_" << cur_sm
-                     << ", falling back to nvcc. Log:\n" << err_log;
-                {
-                    std::lock_guard<std::mutex> lock(ck->arch_mu);
+                auto it = ck->arch_kernels.find(cur_sm);
+                if (it != ck->arch_kernels.end()) {
+                    cached_sm = it->second;
+                } else if (ck->failed_sms.count(cur_sm)) {
+                    sm_failed = true;
                     nvcc_entry = ck->nvcc_fallback;
                 }
-                run_nvcc_fallback(true);
+            }
+            auto run_nvcc_fallback = [&](bool mark_sm_failed) {
+                if (!nvcc_entry) {
+                    struct SkipNvrtcGuard {
+                        bool prev;
+                        SkipNvrtcGuard() : prev(g_nvrtc_skip_code_compile) { g_nvrtc_skip_code_compile = true; }
+                        ~SkipNvrtcGuard() { g_nvrtc_skip_code_compile = prev; }
+                    } skip_guard;
+                    jit_op_entry_t compiled = OpCompiler::do_compile(op);
+                    std::lock_guard<std::mutex> lock(ck->arch_mu);
+                    if (!ck->nvcc_fallback) ck->nvcc_fallback = compiled;
+                    nvcc_entry = ck->nvcc_fallback;
+                }
+                nvcc_entry(op);
+                if (mark_sm_failed) {
+                    std::lock_guard<std::mutex> lock(ck->arch_mu);
+                    ck->failed_sms.insert(cur_sm);
+                }
+            };
+            if (sm_failed) {
+                run_nvcc_fallback(false);
                 return;
             }
-            std::lock_guard<std::mutex> lock(ck->arch_mu);
-            auto& slot = ck->arch_kernels[cur_sm];
-            if (!slot) slot = cached_sm;
-            else cached_sm = slot;
+            if (!cached_sm) {
+                std::string err_log;
+                cached_sm = nvrtc_compile_raw_kernel(
+                    ck->final_src, "jittor_code_nvrtc_k", ck->compile_opts,
+                    ck->cache_key_hint, true, &err_log, cur_sm);
+                if (!cached_sm) {
+                    g_nvrtc_code_fallback_count.fetch_add(1, std::memory_order_relaxed);
+                    LOGv << "CodeOp NVRTC compile failed for sm_" << cur_sm
+                         << ", falling back to nvcc. Log:\n" << err_log;
+                    {
+                        std::lock_guard<std::mutex> lock(ck->arch_mu);
+                        nvcc_entry = ck->nvcc_fallback;
+                    }
+                    run_nvcc_fallback(true);
+                    return;
+                }
+                std::lock_guard<std::mutex> lock(ck->arch_mu);
+                auto& slot = ck->arch_kernels[cur_sm];
+                if (!slot) slot = cached_sm;
+                else cached_sm = slot;
+            }
+            raw_k = std::move(cached_sm);
         }
-        raw_k = std::move(cached_sm);
+        CUcontext loaded_ctx = nullptr;
+        func = raw_k->get_or_load_for_current_context(&loaded_ctx);
+        if (!func) return; // Capture refused as retryable
+        if (loaded_ctx && !ck->fast_ctx.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> lock(ck->arch_mu);
+            if (!ck->fast_ctx.load(std::memory_order_relaxed)) {
+                ck->fast_fn = func;
+                ck->fast_ctx.store(loaded_ctx, std::memory_order_release);
+            }
+        }
     }
-    CUfunction func = raw_k->get_or_load_for_current_context();
-    if (!func) return; // Capture refused as retryable
     CUstream stream = reinterpret_cast<CUstream>(
         backend_stream({BackendId::Cuda, dev >= 0 ? dev : 0}, BackendStreamKind::Compute).handle);
-    auto& api = nvrtc_api();
     CUresult rc = api.cuLaunchKernel(func, gx, gy, gz, bx, by, bz, smem, stream, params, nullptr);
     if (rc != CUDA_SUCCESS) {
         const char* err = "unknown";
