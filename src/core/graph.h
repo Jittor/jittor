@@ -70,13 +70,16 @@ bool lookup_requires_grad_disabled_edge(Node* source, Node* target);
 bool lookup_unrecorded_view_edge(Node* source, Node* target);
 
 inline bool is_requires_grad_disabled_edge(Node* source, Node* target) {
-    // Only ops carry the Op meaning of this bit ("I own frozen edge
-    // snapshots"); on a Var the same bit number means the user's reversible
-    // requires_grad_(False). The is_var() test above is what makes the read
-    // below an Op read, and it is now the type system that says so.
-    if (target->is_var()
-            || !target->op()->flag(OpFlags::_requires_grad_disabled))
-        return false;
+    // Only ops carry frozen disabled-edge snapshots. `inline_disabled_edge_delta`
+    // avoids both flag atomics and global hash lookups for the common 0- and
+    // 1-disabled-input cases, spilling only on >= 2 distinct disabled inputs
+    // or out-of-range id deltas.
+    if (target->is_var()) return false;
+    const Op* op = target->op();
+    const uint32_t delta = op->inline_disabled_edge_delta;
+    if (!PREDICT_BRANCH_NOT_TAKEN(delta != 0)) return false;
+    if (!PREDICT_BRANCH_NOT_TAKEN(delta == Op::kDisabledEdgeSpilled))
+        return op->matches_inline_disabled_edge(source->id);
     return lookup_requires_grad_disabled_edge(source, target);
 }
 

@@ -71,8 +71,29 @@ void publish_jit_key_mapping(const string& prev_key, const string& new_key) {
 
 std::atomic<int64> Op::number_of_lived_ops{0};
 std::atomic<int64> Op::number_of_created_ops{0};
+std::atomic<int64> g_unresolved_layout_ops{0};
+std::atomic<int32> g_host_execution_scope_depth{0};
 
 std::atomic<int32> backward_storage_read_active_count{0};
+
+namespace {
+struct ConditionalFloat32PrecisionScope {
+    Float32PrecisionPolicy previous;
+    explicit ConditionalFloat32PrecisionScope(Float32PrecisionPolicy policy)
+        : previous(current_float32_precision_policy()) {
+        if (PREDICT_BRANCH_NOT_TAKEN(previous != policy))
+            set_float32_precision_policy(policy);
+    }
+    ~ConditionalFloat32PrecisionScope() {
+        // Restore whenever the ambient policy differs from `previous` at exit,
+        // preserving exact restoration even if a callback mutated policy.
+        if (PREDICT_BRANCH_NOT_TAKEN(current_float32_precision_policy() != previous))
+            set_float32_precision_policy(previous);
+    }
+    ConditionalFloat32PrecisionScope(const ConditionalFloat32PrecisionScope&) = delete;
+    ConditionalFloat32PrecisionScope& operator=(const ConditionalFloat32PrecisionScope&) = delete;
+};
+} // namespace
 struct OpThreadState {
     const BackwardStorageReadScope* backward_storage_reads = nullptr;
     int execution_target_override = -1;
@@ -222,6 +243,12 @@ static unordered_map<int64, vector<DisabledGradientEdge>>& requires_grad_disable
 }
 
 bool lookup_requires_grad_disabled_edge(Node* source, Node* target) {
+    if (target->is_var()) return false;
+    const Op* op = target->op();
+    const uint32_t delta = op->inline_disabled_edge_delta;
+    if (delta == 0) return false;
+    if (delta != Op::kDisabledEdgeSpilled)
+        return op->matches_inline_disabled_edge(source->id);
     auto& edges = requires_grad_disabled_edges();
     auto found = edges.find(target->id);
     if (found == edges.end()) return false;
@@ -231,6 +258,12 @@ bool lookup_requires_grad_disabled_edge(Node* source, Node* target) {
 }
 
 bool lookup_unrecorded_view_edge(Node* source, Node* target) {
+    if (target->is_var()) return false;
+    const Op* op = target->op();
+    const uint32_t delta = op->inline_disabled_edge_delta;
+    if (delta == 0) return false;
+    if (delta != Op::kDisabledEdgeSpilled)
+        return op->matches_inline_disabled_edge(source->id) && op->has_inline_unrecorded_view_edge();
     auto& edges = requires_grad_disabled_edges();
     auto found = edges.find(target->id);
     if (found == edges.end()) return false;
@@ -247,28 +280,24 @@ Op::Op() {
     if (PREDICT_BRANCH_NOT_TAKEN(step_trace_mode.load(std::memory_order_relaxed) & st_ops))
         step_trace_note_op_built(this);
     float32_precision = current_float32_precision_policy();
-    flags.set(NodeFlags::_var, 0);
     set_flag(OpFlags::_cpu, 1);
-    // The seven amp bits are one field, so they move as one. `set_flag` with a
-    // width also *clears* the field first, which `|=` did not -- identical
-    // here (a fresh Op has them at zero) and the honest spelling of "this is
-    // the amp field".
-    set_flag(OpFlags::_prefer_32, amp_reg & ((1<<OpFlags::_amp_nbits)-1),
-        OpFlags::_amp_nbits);
+    // The seven amp bits are one field, so they move as one. A fresh Op starts
+    // with all amp bits zero, so skip the flag update when `amp_reg == 0`.
+    if (PREDICT_BRANCH_NOT_TAKEN(amp_reg != 0)) {
+        set_flag(OpFlags::_prefer_32, amp_reg & ((1<<OpFlags::_amp_nbits)-1),
+            OpFlags::_amp_nbits);
+    }
     number_of_lived_ops.fetch_add(1, std::memory_order_relaxed);
     number_of_created_ops.fetch_add(1, std::memory_order_relaxed);
     notify_node_created(this);
 }
 
 Op::~Op() {
-    if (flag(OpFlags::_requires_grad_disabled))
+    if (PREDICT_BRANCH_NOT_TAKEN(has_spilled_disabled_edges()))
         requires_grad_disabled_edges().erase(id);
+    if (PREDICT_BRANCH_NOT_TAKEN(init_tracking_flags & kTrackedUnresolvedLayout))
+        g_unresolved_layout_ops.fetch_sub(1, std::memory_order_acq_rel);
     number_of_lived_ops.fetch_sub(1, std::memory_order_relaxed);
-}
-
-OpId Op::type_id() const {
-    bind_definition();
-    return registered_op_id;
 }
 
 void Op::bind_definition(bool required) const {
@@ -276,11 +305,6 @@ void Op::bind_definition(bool required) const {
         registered_definition = get_op_definition(name(), required);
         if (registered_definition) registered_op_id = registered_definition->id;
     }
-}
-
-const OpDef& Op::definition() const {
-    bind_definition();
-    return *registered_definition;
 }
 
 BackendId execution_target_backend() {
@@ -309,23 +333,17 @@ ExecutionBackendScope::ExecutionBackendScope(BackendId backend)
 ExecutionBackendScope::~ExecutionBackendScope() { op_tls.execution_target_override = previous; }
 
 HostExecutionScope::HostExecutionScope() : previous(op_tls.host_execution_forced) {
+    g_host_execution_scope_depth.fetch_add(1, std::memory_order_relaxed);
     op_tls.host_execution_forced = true;
 }
 
-HostExecutionScope::~HostExecutionScope() { op_tls.host_execution_forced = previous; }
+HostExecutionScope::~HostExecutionScope() {
+    op_tls.host_execution_forced = previous;
+    g_host_execution_scope_depth.fetch_sub(1, std::memory_order_relaxed);
+}
 
 TensorPlacement Op::graph_placement() const {
-    // An op asks this several times per execution (requested and execution
-    // backend, the placement scope, the implementation lookup), and each walk
-    // reads every output var: a cache miss per output, for an answer that is
-    // "none" in any program that never placed a tensor explicitly.
-    if (!explicit_tensor_placement_made.load(std::memory_order_relaxed)) return {};
-    for (const auto& edge : _outputs) {
-        Var* output = edge.node->var();
-        if (output->placement.explicit_backend)
-            return output->placement;
-    }
-    return {};
+    return own_graph_placement();
 }
 
 BackendId Op::requested_backend() const {
@@ -334,12 +352,15 @@ BackendId Op::requested_backend() const {
 }
 
 BackendId Op::execution_backend() const {
-    if (PREDICT_BRANCH_NOT_TAKEN(op_tls.host_execution_forced)) return BackendId::Cpu;
+    if (PREDICT_BRANCH_NOT_TAKEN(
+            g_host_execution_scope_depth.load(std::memory_order_relaxed) != 0)
+            && op_tls.host_execution_forced)
+        return BackendId::Cpu;
     return execution_backend_for(requested_backend());
 }
 
-BackendId Op::execution_backend_for(BackendId requested) const {
-    if (PREDICT_BRANCH_NOT_TAKEN(op_tls.host_execution_forced)) return BackendId::Cpu;
+BackendId Op::execution_backend_for_slow(BackendId requested) const {
+    if (op_tls.host_execution_forced) return BackendId::Cpu;
     return flag(OpFlags::_cuda) && requested != BackendId::Cpu
         ? requested : BackendId::Cpu;
 }
@@ -348,11 +369,8 @@ const OpImplementation& Op::implementation() const {
     return implementation_on(execution_backend());
 }
 
-const OpImplementation& Op::implementation_on(BackendId backend) const {
+const OpImplementation& Op::implementation_on_slow(BackendId backend) const {
     static_assert(alignof(OpImplementation) >= 8, "the backend id is kept in the low bits");
-    const uintptr_t cached = implementation_cache.load(std::memory_order_relaxed);
-    if (cached && (cached & 7) == (uintptr_t)backend)
-        return *reinterpret_cast<const OpImplementation*>(cached & ~uintptr_t(7));
     const auto& owner = definition();
     auto found = owner.implementations.find(backend);
     USER_CHECK(found != owner.implementations.end())
@@ -565,6 +583,48 @@ static void fail_mixed_placement(const Op* op, TensorPlacement expected, TensorP
 }
 
 void Op::propagate_device() {
+    if (explicit_tensor_placement_made.load(std::memory_order_relaxed)) {
+        // Fast single-pass path: when every non-control input carries the same
+        // explicit placement (the common steady-state case), there are no mixed
+        // devices and nothing to retarget -- even if an input is a pending
+        // scalar, its placement already equals `fast_target`, so the full path
+        // picks the identical target and stamps every output identically.
+        const size_t n_in = _inputs.size();
+        if (!PREDICT_BRANCH_NOT_TAKEN(n_in == 0)) {
+            TensorPlacement fast_target;
+            bool uniform_explicit = true;
+            for (size_t i = 0; i < n_in; ++i) {
+                const auto& edge = _inputs[i];
+                if (PREDICT_BRANCH_NOT_TAKEN(edge.is_control())) continue;
+                const TensorPlacement& p = edge.node->var()->placement;
+                if (!p.explicit_backend) {
+                    uniform_explicit = false;
+                    break;
+                }
+                if (!fast_target.explicit_backend) {
+                    fast_target = p;
+                } else if (PREDICT_BRANCH_NOT_TAKEN(p != fast_target)) {
+                    uniform_explicit = false;
+                    break;
+                }
+            }
+            if (!PREDICT_BRANCH_NOT_TAKEN(!uniform_explicit || !fast_target.explicit_backend)) {
+                const int dev = fast_target.device.backend == BackendId::Cpu
+                    ? -1 : fast_target.device.index;
+                for (Var* v : outputs()) {
+                    v->placement = fast_target;
+                    v->device_id = dev;
+                }
+                return;
+            }
+        }
+    } else {
+        // No explicit placement exists anywhere in this process (including
+        // `current_tensor_placement()`), so only multi-GPU implicit propagation
+        // can have work to do.
+        static int device_count = get_device_count();
+        if (device_count < 2) return;
+    }
     TensorPlacement target;
     for (auto& edge : _inputs) {
         if (edge.is_control()) continue;
@@ -666,7 +726,7 @@ void Op::propagate_device() {
         v->device_id = dev;
 }
 
-bool Op::is_meta() const {
+bool Op::is_meta_slow() const {
     for (const auto& edge : _inputs)
         if (!edge.is_control() && edge.node->is_var() && edge.node->var()->is_meta) return true;
     for (const auto& edge : _outputs)
@@ -675,51 +735,119 @@ bool Op::is_meta() const {
 }
 
 void Op::init() {
-    Float32PrecisionScope precision_scope(float32_precision);
+    ConditionalFloat32PrecisionScope precision_scope(float32_precision);
     JT_GBP_SCOPE(gbp_op_init);
     // Graph-only diagnostic Ops may deliberately be unregistered. Execution
     // still requires a definition; registered instances pin one coherent
     // constructor/codegen/kernel generation for their entire lifetime.
     bind_definition(false);
-    bool first_init = !flag(OpFlags::_requires_grad_snapshot);
+    const bool first_init = !flag(OpFlags::_requires_grad_snapshot);
+    const bool no_input_storage = flag(OpFlags::_no_input_storage);
+    const bool no_grad = runtime_flag_no_grad();
+    const bool check_unresolved_layout = !no_input_storage
+        && has_active_unresolved_storage_layouts();
     bool has_disabled_input = false;
     bool has_unrecorded_view_input = false;
     bool has_first_order_only_input = false;
-    bool all_inputs_stopped = _inputs.size() != 0;
-    if (first_init) {
+    bool all_inputs_stopped = !_inputs.empty();
+    bool metadata_only = false;
+    bool any_dynamic_input = false;
+    int64 first_disabled_id = 0;
+    bool first_disabled_unrecorded = false;
+    int disabled_distinct_count = 0;
+
+    if (!PREDICT_BRANCH_NOT_TAKEN(!first_init)) {
         if (PREDICT_BRANCH_NOT_TAKEN(
                 step_backward_probe_active_count.load(std::memory_order_relaxed) != 0)
-                && !runtime_flag_no_grad())
+                && !no_grad)
             note_step_backward_probe_grad_enabled_work();
         set_flag(OpFlags::_requires_grad_snapshot);
-        for (Var* v : inputs()) {
-            v->refresh_alias_requires_grad();
-            if (!runtime_flag_no_grad() && !is_stop_grad()) v->check_alias_history();
-            bool disabled = v->flag(VarFlags::_requires_grad_disabled);
-            has_disabled_input |= disabled;
-            has_unrecorded_view_input |= v->flag(VarFlags::_unrecorded_view);
-            has_first_order_only_input |=
-                v->flag(VarFlags::_first_order_only);
+        const bool check_alias = !no_grad && !is_stop_grad();
+        const bool stop_when_inputs_stopped = autograd_policy.stop_outputs_when_inputs_stopped;
+        for (const auto& edge : _inputs) {
+            Var* v = edge.node->var();
+            if (PREDICT_BRANCH_NOT_TAKEN(v->autograd_alias != nullptr)) {
+                v->refresh_alias_requires_grad();
+                if (check_alias) v->check_alias_history();
+            }
+            const bool disabled = bool(v->flag(VarFlags::_requires_grad_disabled));
+            const bool unrec = bool(v->flag(VarFlags::_unrecorded_view));
+            if (PREDICT_BRANCH_NOT_TAKEN(disabled || unrec)) {
+                has_disabled_input |= disabled;
+                has_unrecorded_view_input |= unrec;
+                if (disabled_distinct_count == 0) {
+                    first_disabled_id = v->id;
+                    first_disabled_unrecorded = unrec;
+                    disabled_distinct_count = 1;
+                } else if (v->id == first_disabled_id) {
+                    first_disabled_unrecorded |= unrec;
+                } else {
+                    disabled_distinct_count = 2;
+                }
+            }
+            if (PREDICT_BRANCH_NOT_TAKEN(v->flag(VarFlags::_first_order_only)))
+                has_first_order_only_input = true;
             // Under torch's rule a Python scalar never asks for a gradient,
             // so `1.0 - mask` does not either. Counted as one, it made every
             // float attention mask Transformers builds "require grad", and
             // the fused attention kernels, which take no mask gradient,
             // declined it for the O(L^2) math path.
-            all_inputs_stopped &= disabled || v->is_stop_grad()
-                || (autograd_policy.stop_outputs_when_inputs_stopped
-                    && is_constant_scalar(v));
+            if (all_inputs_stopped && !disabled && !v->is_stop_grad()
+                    && !(stop_when_inputs_stopped && is_constant_scalar(v))) {
+                all_inputs_stopped = false;
+            }
+            if (PREDICT_BRANCH_NOT_TAKEN(!edge.is_control() && edge.node->is_var() && v->is_meta))
+                metadata_only = true;
+            if (!no_input_storage && !any_dynamic_input) {
+                if (PREDICT_BRANCH_NOT_TAKEN(v->has_dynamic_shape())
+                        || (PREDICT_BRANCH_NOT_TAKEN(check_unresolved_layout)
+                            && v->has_unresolved_storage_layout())) {
+                    any_dynamic_input = true;
+                }
+            }
         }
-        if (has_disabled_input || has_unrecorded_view_input) {
+        if (PREDICT_BRANCH_NOT_TAKEN(has_disabled_input || has_unrecorded_view_input)) {
             set_flag(OpFlags::_requires_grad_disabled);
-            auto& sources = requires_grad_disabled_edges()[id];
-            for (Var* v : inputs())
-                if (v->flag(VarFlags::_requires_grad_disabled)
-                        || v->flag(VarFlags::_unrecorded_view))
-                    sources.push_back({v->id, bool(v->flag(VarFlags::_unrecorded_view))});
+            const int64 delta = id - first_disabled_id;
+            if (!PREDICT_BRANCH_NOT_TAKEN(disabled_distinct_count != 1)
+                    && delta > 0
+                    && static_cast<uint64>(delta) < static_cast<uint64>(kDisabledEdgeSpilled)) {
+                inline_disabled_edge_delta = static_cast<uint32_t>(delta);
+                if (first_disabled_unrecorded)
+                    init_tracking_flags |= kInlineDisabledUnrecorded;
+            } else {
+                inline_disabled_edge_delta = kDisabledEdgeSpilled;
+                auto& sources = requires_grad_disabled_edges()[id];
+                for (Var* v : inputs()) {
+                    const bool unrec = bool(v->flag(VarFlags::_unrecorded_view));
+                    if (v->flag(VarFlags::_requires_grad_disabled) || unrec)
+                        sources.push_back({v->id, unrec});
+                }
+            }
+        }
+    } else {
+        for (const auto& edge : _inputs) {
+            Var* v = edge.node->var();
+            if (PREDICT_BRANCH_NOT_TAKEN(!edge.is_control() && edge.node->is_var() && v->is_meta))
+                metadata_only = true;
+            if (!no_input_storage && !any_dynamic_input) {
+                if (PREDICT_BRANCH_NOT_TAKEN(v->has_dynamic_shape())
+                        || (PREDICT_BRANCH_NOT_TAKEN(check_unresolved_layout)
+                            && v->has_unresolved_storage_layout())) {
+                    any_dynamic_input = true;
+                }
+            }
         }
     }
-    const bool metadata_only = is_meta();
-    if (metadata_only) {
+    if (!metadata_only) {
+        for (const auto& edge : _outputs) {
+            if (PREDICT_BRANCH_NOT_TAKEN(edge.node->is_var() && edge.node->var()->is_meta)) {
+                metadata_only = true;
+                break;
+            }
+        }
+    }
+    if (PREDICT_BRANCH_NOT_TAKEN(metadata_only)) {
         if (!allows_real_inputs_in_meta()) {
             static OpId concat_id = has_op("concat") ? get_op_id("concat") : OpId{};
             static OpId ternary_id = has_op("ternary") ? get_op_id("ternary") : OpId{};
@@ -800,16 +928,15 @@ void Op::init() {
             v->placement = TensorPlacement{};
         }
     }
-    if (!flag(OpFlags::_no_input_storage)) {
-        for (Var* v : inputs()) {
-            if (v->has_dynamic_shape() || v->has_unresolved_storage_layout()) {
-                pending_dynamic_inputs = true;
-                break;
-            }
-        }
-    }
+    if (PREDICT_BRANCH_NOT_TAKEN(any_dynamic_input))
+        pending_dynamic_inputs = true;
     infer_shape();
-    if (metadata_only) {
+    if (!(init_tracking_flags & kTrackedUnresolvedLayout)
+            && PREDICT_BRANCH_NOT_TAKEN(has_unresolved_storage_layout())) {
+        init_tracking_flags |= kTrackedUnresolvedLayout;
+        g_unresolved_layout_ops.fetch_add(1, std::memory_order_acq_rel);
+    }
+    if (PREDICT_BRANCH_NOT_TAKEN(metadata_only)) {
         constexpr int64 max_i64 = std::numeric_limits<int64>::max();
         constexpr int64 max_packed = int64(1) << 61;
         for (Var* v : outputs()) {
@@ -843,59 +970,64 @@ void Op::init() {
             }
         }
     }
-    if (!flag(OpFlags::_no_input_storage) && PREDICT_BRANCH_NOT_TAKEN(
+    if (!no_input_storage && PREDICT_BRANCH_NOT_TAKEN(
             backward_storage_read_active_count.load(std::memory_order_relaxed) != 0))
         for (Var* value : inputs()) check_backward_storage_read_slow(value);
-    if (!metadata_only && first_init && _inputs.size() && !flag(OpFlags::_manual_device))
+    const size_t post_n_inputs = _inputs.size();
+    if (!metadata_only && first_init && post_n_inputs && !flag(OpFlags::_manual_device))
         propagate_device();
-    if (first_init && has_first_order_only_input)
-        for (Var* v : outputs())
-            v->set_flag(VarFlags::_first_order_only);
-    bool manual_set_vnbb = flag(OpFlags::_manual_set_vnbb)
-        || _inputs.size()==0
-        || (_outputs.size()==1 && _outputs.front().node->is_stop_grad());
-    for (Var* v : inputs()) {
-        if (!manual_set_vnbb) {
-            v->set_flag(VarFlags::_needed_by_backward);
+    // Evaluate `manual_set_vnbb` before `stop_outputs` mutates output stop-grad.
+    const bool manual_set_vnbb = flag(OpFlags::_manual_set_vnbb)
+        || post_n_inputs == 0
+        || (_outputs.size() == 1 && _outputs.front().node->is_stop_grad());
+    // Record values, never owning the saved Vars. The read scope below the
+    // native backward builder decides which of these the derivative uses.
+    // Native assignment/rebinding remains unchanged.
+    const bool record_saved_versions = first_init && !no_grad && !all_inputs_stopped
+        && autograd_policy.preserve_requires_grad_on_assignment;
+    if (record_saved_versions)
+        saved_storage_versions.reserve(post_n_inputs + _outputs.size());
+    if (!manual_set_vnbb || record_saved_versions) {
+        for (Var* v : inputs()) {
+            if (!manual_set_vnbb)
+                v->set_flag(VarFlags::_needed_by_backward);
+            if (record_saved_versions) {
+                auto token = v->peek_storage_version();
+                uint64 ver = token ? token->value.load(std::memory_order_relaxed) : 0;
+                saved_storage_versions.push_back({move(token), ver, v->id});
+            }
         }
-    }
-    for (Var* v : outputs()) {
-        if (!manual_set_vnbb)
-            v->set_flag(VarFlags::_needed_by_backward);
     }
     // A negative extent is an allocation upper bound until execution resolves
     // the data-dependent shape. Construction only publishes that graph state;
     // the Python result/submission boundary materializes it when required.
-    if (first_init && _inputs.size()) {
-        // A temporary freeze is reversible on the input leaf. The edges
-        // recorded during that freeze stay disabled even after it thaws.
-        // Propagating the leaf's reversible flag through a frozen subgraph
-        // keeps its producers forward-live and retains their activations.
-        if (all_inputs_stopped && autograd_policy.stop_outputs_when_inputs_stopped) {
-            for (Var* v : outputs())
-                v->set_stop_grad();
-        } else if (all_inputs_stopped && has_disabled_input) {
-            for (Var* v : outputs())
-                v->set_flag(VarFlags::_requires_grad_disabled);
+    const bool set_first_order = first_init && has_first_order_only_input;
+    // A temporary freeze is reversible on the input leaf. The edges
+    // recorded during that freeze stay disabled even after it thaws.
+    // Propagating the leaf's reversible flag through a frozen subgraph
+    // keeps its producers forward-live and retains their activations.
+    const bool stop_outputs = first_init && post_n_inputs && all_inputs_stopped
+        && autograd_policy.stop_outputs_when_inputs_stopped;
+    const bool disable_outputs = !stop_outputs && first_init && post_n_inputs
+        && all_inputs_stopped && has_disabled_input;
+    bool output_meta = metadata_only;
+    for (Var* v : outputs()) {
+        if (PREDICT_BRANCH_NOT_TAKEN(v->is_meta)) output_meta = true;
+        if (PREDICT_BRANCH_NOT_TAKEN(set_first_order))
+            v->set_flag(VarFlags::_first_order_only);
+        if (!manual_set_vnbb)
+            v->set_flag(VarFlags::_needed_by_backward);
+        if (stop_outputs)
+            v->set_stop_grad();
+        else if (PREDICT_BRANCH_NOT_TAKEN(disable_outputs))
+            v->set_flag(VarFlags::_requires_grad_disabled);
+        if (record_saved_versions) {
+            auto token = v->peek_storage_version();
+            uint64 ver = token ? token->value.load(std::memory_order_relaxed) : 0;
+            saved_storage_versions.push_back({move(token), ver, v->id});
         }
     }
-    // Record values, never owning the saved Vars. The read scope below the
-    // native backward builder decides which of these the derivative uses.
-    // Native assignment/rebinding remains unchanged.
-    if (first_init && !runtime_flag_no_grad() && !all_inputs_stopped &&
-            autograd_policy.preserve_requires_grad_on_assignment) {
-        saved_storage_versions.reserve(_inputs.size() + _outputs.size());
-        for (Var* value : inputs()) {
-            auto token = value->peek_storage_version();
-            uint64 ver = token ? token->value.load(std::memory_order_relaxed) : 0;
-            saved_storage_versions.push_back({move(token), ver, value->id});
-        }
-        for (Var* value : outputs()) {
-            auto token = value->peek_storage_version();
-            uint64 ver = token ? token->value.load(std::memory_order_relaxed) : 0;
-            saved_storage_versions.push_back({move(token), ver, value->id});
-        }
-    }
+    cached_meta_state = output_meta ? 1 : 0;
     if (first_init && !metadata_only && is_storage_view()) {
         if (_inputs.size() == 1 && !_inputs[0].is_control()
                 && !all_inputs_stopped && !runtime_flag_no_grad())
@@ -1249,7 +1381,7 @@ void Op::prepare_execution(JK& jk) {
 
 void Op::prepare_execution_on(JK& jk, BackendId backend) {
     USER_CHECK(!is_meta()) << "Cannot execute meta tensor operation:" << name();
-    Float32PrecisionScope precision_scope(float32_precision);
+    ConditionalFloat32PrecisionScope precision_scope(float32_precision);
     JT_GBP_SCOPE(gbp_jit_key);
     jk.clear();
     if (is_storage_view()) return;
@@ -1269,7 +1401,7 @@ void Op::execute_prepared(JK& jk) {
 
 void Op::execute_prepared_on(JK& jk, BackendId backend) {
     USER_CHECK(!is_meta()) << "Cannot execute meta tensor operation:" << name();
-    Float32PrecisionScope precision_scope(float32_precision);
+    ConditionalFloat32PrecisionScope precision_scope(float32_precision);
     if (is_storage_view()) return;
     const auto& kernel = implementation_on(backend).kernel;
     if (!jk.empty()) {
