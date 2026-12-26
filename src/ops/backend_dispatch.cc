@@ -79,6 +79,10 @@ static constexpr const char* kSlotNames[kBackendOpSlotCount] = {
     "pad4d",
     "dot",
     "linalg_pair",
+    "sdpa",
+    "diag",
+    "group_norm",
+    "cross",
 };
 
 const std::unordered_map<string, BackendOpSlot>& slot_name_map() {

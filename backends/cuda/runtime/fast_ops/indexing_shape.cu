@@ -2900,6 +2900,84 @@ __global__ void k_cross_strided_t(
     }
 }
 
+// ---- Generalized N-D Fancy 2D Gather: out[k, ...] = x[idx0[k], idx1[k], ...] ----
+__device__ __forceinline__ int64_t load_fancy_idx(const void* p, int64_t k, int is_i64) {
+    return is_i64 ? static_cast<const int64_t*>(p)[k]
+                  : static_cast<int64_t>(static_cast<const int32_t*>(p)[k]);
+}
+
+template <typename T, bool HasFault>
+__global__ __launch_bounds__(256) void k_gather_fancy2d_inner1_t(
+    const T* __restrict__ x,
+    const void* __restrict__ idx0, const void* __restrict__ idx1,
+    T* __restrict__ out,
+    int64_t dim0, int64_t dim1, int64_t n_idx,
+    int idx0_is_i64, int idx1_is_i64, IndexFault* fault
+) {
+    for (int64_t k = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         k < n_idx;
+         k += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+        int64_t r0 = fast_bounded_index<HasFault>(load_fancy_idx(idx0, k, idx0_is_i64), dim0, 0, fault);
+        int64_t r1 = fast_bounded_index<HasFault>(load_fancy_idx(idx1, k, idx1_is_i64), dim1, 1, fault);
+        out[k] = x[r0 * dim1 + r1];
+    }
+}
+
+template <typename T, bool HasFault>
+__global__ __launch_bounds__(256) void k_gather_fancy2d_u32_t(
+    const T* __restrict__ x,
+    const void* __restrict__ idx0, const void* __restrict__ idx1,
+    T* __restrict__ out,
+    int64_t dim0, int64_t dim1, uint32_t total, uint32_t inner, FastDivmod inner_dm,
+    int idx0_is_i64, int idx1_is_i64, IndexFault* fault
+) {
+    for (uint32_t pos = blockIdx.x * blockDim.x + threadIdx.x;
+         pos < total;
+         pos += gridDim.x * blockDim.x) {
+        uint32_t c = 0u;
+        uint32_t k = fast_divmod_u32(pos, inner_dm, c);
+        int64_t r0 = fast_bounded_index<HasFault>(load_fancy_idx(idx0, static_cast<int64_t>(k), idx0_is_i64), dim0, 0, fault);
+        int64_t r1 = fast_bounded_index<HasFault>(load_fancy_idx(idx1, static_cast<int64_t>(k), idx1_is_i64), dim1, 1, fault);
+        out[pos] = x[(r0 * dim1 + r1) * static_cast<int64_t>(inner) + static_cast<int64_t>(c)];
+    }
+}
+
+template <typename T, bool HasFault>
+__global__ __launch_bounds__(256, 1) void k_gather_fancy2d_i64_t(
+    const T* __restrict__ x,
+    const void* __restrict__ idx0, const void* __restrict__ idx1,
+    T* __restrict__ out,
+    int64_t dim0, int64_t dim1, int64_t n_idx, int64_t inner,
+    int idx0_is_i64, int idx1_is_i64, IndexFault* fault
+) {
+    const int64_t total = n_idx * inner;
+    for (int64_t pos = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         pos < total;
+         pos += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+        int64_t k = pos / inner;
+        int64_t c = pos - k * inner;
+        int64_t r0 = fast_bounded_index<HasFault>(load_fancy_idx(idx0, k, idx0_is_i64), dim0, 0, fault);
+        int64_t r1 = fast_bounded_index<HasFault>(load_fancy_idx(idx1, k, idx1_is_i64), dim1, 1, fault);
+        out[pos] = x[(r0 * dim1 + r1) * inner + c];
+    }
+}
+
+template <bool HasFault>
+__global__ __launch_bounds__(256) void k_flatten_fancy2d_idx(
+    const void* __restrict__ idx0, const void* __restrict__ idx1,
+    int64_t* __restrict__ out_flat,
+    int64_t dim0, int64_t dim1, int64_t n_idx,
+    int idx0_is_i64, int idx1_is_i64, IndexFault* fault
+) {
+    for (int64_t k = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         k < n_idx;
+         k += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+        int64_t r0 = fast_bounded_index<HasFault>(load_fancy_idx(idx0, k, idx0_is_i64), dim0, 0, fault);
+        int64_t r1 = fast_bounded_index<HasFault>(load_fancy_idx(idx1, k, idx1_is_i64), dim1, 1, fault);
+        if (out_flat) out_flat[k] = r0 * dim1 + r1;
+    }
+}
+
 } // anonymous namespace
 
 void cuda_fast_embedding(
@@ -3533,6 +3611,76 @@ void cuda_fast_cross_16f(
         int blocks = grid_blocks(outer * inner);
         if (is_bf16) k_cross_strided_t<2><<<blocks, 256, 0, fast_ops_stream()>>>(a, b, out, outer, inner);
         else         k_cross_strided_t<1><<<blocks, 256, 0, fast_ops_stream()>>>(a, b, out, outer, inner);
+    }
+    checkCudaErrors(cudaGetLastError());
+}
+
+
+void cuda_fast_gather_fancy2d(
+    const void* x, const void* idx0, const void* idx1, void* out,
+    int64_t dim0, int64_t dim1, int64_t n_idx, int64_t inner,
+    int idx0_is_i64, int idx1_is_i64, int elem_bytes, IndexFault* fault
+) {
+    int64_t total = n_idx * inner;
+    if (total <= 0) return;
+    if (elem_bytes != 1 && elem_bytes != 2 && elem_bytes != 4 && elem_bytes != 8) return;
+    cudaStream_t stream = fast_ops_stream();
+    auto run_with_fault = [&](auto has_fault_tag) {
+        constexpr bool HF = decltype(has_fault_tag)::value;
+        auto launch = [&](auto tag, int64_t inn) {
+            using T = decltype(tag);
+            if (inn == 1) {
+                k_gather_fancy2d_inner1_t<T, HF><<<grid_blocks(n_idx), 256, 0, stream>>>(
+                    static_cast<const T*>(x), idx0, idx1, static_cast<T*>(out),
+                    dim0, dim1, n_idx, idx0_is_i64, idx1_is_i64, fault);
+                return;
+            }
+            int64_t tot = n_idx * inn;
+            int blocks = grid_blocks(tot);
+            if (tot <= 0x7fffffffLL && inn >= 1 && inn <= 0x7fffffffLL) {
+                FastDivmod dm = make_fast_divmod(static_cast<uint32_t>(inn));
+                k_gather_fancy2d_u32_t<T, HF><<<blocks, 256, 0, stream>>>(
+                    static_cast<const T*>(x), idx0, idx1, static_cast<T*>(out),
+                    dim0, dim1, static_cast<uint32_t>(tot), static_cast<uint32_t>(inn), dm,
+                    idx0_is_i64, idx1_is_i64, fault);
+            } else {
+                k_gather_fancy2d_i64_t<T, HF><<<blocks, 256, 0, stream>>>(
+                    static_cast<const T*>(x), idx0, idx1, static_cast<T*>(out),
+                    dim0, dim1, n_idx, inn, idx0_is_i64, idx1_is_i64, fault);
+            }
+        };
+        int64_t inner_bytes = inner * elem_bytes;
+        if ((inner_bytes & 15) == 0 && is_aligned16(x) && is_aligned16(out)) {
+            launch(int4{}, inner_bytes >> 4);
+        } else if (elem_bytes == 4) {
+            launch(uint32_t{}, inner);
+        } else if (elem_bytes == 2) {
+            launch(uint16_t{}, inner);
+        } else if (elem_bytes == 8) {
+            launch(uint64_t{}, inner);
+        } else {
+            launch(uint8_t{}, inner);
+        }
+    };
+    if (fault) run_with_fault(std::true_type{});
+    else       run_with_fault(std::false_type{});
+    checkCudaErrors(cudaGetLastError());
+}
+
+void cuda_fast_flatten_fancy2d_idx(
+    const void* idx0, const void* idx1, int64_t* out_flat,
+    int64_t dim0, int64_t dim1, int64_t n_idx,
+    int idx0_is_i64, int idx1_is_i64, IndexFault* fault
+) {
+    if (n_idx <= 0) return;
+    cudaStream_t stream = fast_ops_stream();
+    int blocks = grid_blocks(n_idx);
+    if (fault) {
+        k_flatten_fancy2d_idx<true><<<blocks, 256, 0, stream>>>(
+            idx0, idx1, out_flat, dim0, dim1, n_idx, idx0_is_i64, idx1_is_i64, fault);
+    } else {
+        k_flatten_fancy2d_idx<false><<<blocks, 256, 0, stream>>>(
+            idx0, idx1, out_flat, dim0, dim1, n_idx, idx0_is_i64, idx1_is_i64, fault);
     }
     checkCudaErrors(cudaGetLastError());
 }

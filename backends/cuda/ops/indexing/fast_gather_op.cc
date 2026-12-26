@@ -78,7 +78,7 @@ static bool build_gather_coalesced(
 }
 
 FastGatherOp::FastGatherOp(Var* x, Var* idx, int d, int mode)
-    : x(x), idx(idx), out(nullptr), dim(d), mode(mode) {
+    : x(x), idx(idx), idx2(nullptr), out(nullptr), dim(d), mode(mode) {
     USER_CHECK(accelerator_backend_id() == BackendId::Cuda) << "fast_gather requires CUDA";
     USER_CHECK(mode >= 0 && mode <= 2) << "fast_gather invalid mode";
     USER_CHECK(idx->dtype() == ns_int32 || idx->dtype() == ns_int64) << "fast_gather requires int32/int64 idx";
@@ -133,7 +133,92 @@ FastGatherOp::FastGatherOp(Var* x, Var* idx, int d, int mode)
     }
 }
 
+
+FastGatherOp::FastGatherOp(Var* x, Var* idx0, Var* idx1)
+    : x(x), idx(idx0), idx2(idx1), out(nullptr), dim(0), mode(3), bound_d0(0), bound_d1(0) {
+    USER_CHECK(accelerator_backend_id() == BackendId::Cuda) << "fast_gather requires CUDA";
+    USER_CHECK(x->shape.size() >= 2) << "fast_gather fancy2d requires rank >= 2";
+    USER_CHECK(idx0->shape.size() == 1 && idx1->shape.size() == 1)
+        << "fast_gather fancy2d requires 1D index tensors";
+    USER_CHECK(idx0->shape[0] == idx1->shape[0])
+        << "fast_gather fancy2d requires matching index lengths";
+    USER_CHECK((idx0->dtype() == ns_int32 || idx0->dtype() == ns_int64)
+               && (idx1->dtype() == ns_int32 || idx1->dtype() == ns_int64))
+        << "fast_gather fancy2d requires int32/int64 indices";
+    int eb = static_cast<int>(x->dsize());
+    USER_CHECK(eb == 1 || eb == 2 || eb == 4 || eb == 8) << "fast_gather unsupported element size";
+    if (!x->is_contiguous() || !idx0->is_contiguous() || !idx1->is_contiguous()) {
+        VarPtr xc = x->is_contiguous() ? VarPtr(x) : contiguous_storage(x);
+        VarPtr i0c = idx0->is_contiguous() ? VarPtr(idx0) : contiguous_storage(idx0);
+        VarPtr i1c = idx1->is_contiguous() ? VarPtr(idx1) : contiguous_storage(idx1);
+        static auto ctor = op_constructor<VarPtr, Var*, Var*, Var*>("fast_gather");
+        forward(ctor(xc.ptr, i0c.ptr, i1c.ptr));
+        return;
+    }
+    set_flag(OpFlags::_cuda, 1);
+    set_flag(OpFlags::_cpu, 0);
+    set_flag(OpFlags::_manual_set_vnbb);
+    out = create_output(nullptr, x->dtype());
+    bool grad_off = runtime_flag_no_grad() || x->is_stop_grad() || x->flag(VarFlags::_requires_grad_disabled);
+    if (!grad_off) {
+        idx->set_flag(VarFlags::_needed_by_backward);
+        idx2->set_flag(VarFlags::_needed_by_backward);
+    }
+}
+
+FastGatherOp::FastGatherOp(Var* idx0, Var* idx1, NanoVector dims)
+    : x(nullptr), idx(idx0), idx2(idx1), out(nullptr), dim(0), mode(4), bound_d0(0), bound_d1(0) {
+    USER_CHECK(accelerator_backend_id() == BackendId::Cuda) << "fast_gather requires CUDA";
+    USER_CHECK(dims.size() == 2 && dims[0] >= 0 && dims[1] >= 0)
+        << "fast_gather flatten requires two non-negative extents";
+    USER_CHECK(idx0->shape.size() == 1 && idx1->shape.size() == 1)
+        << "fast_gather fancy2d requires 1D index tensors";
+    USER_CHECK(idx0->shape[0] == idx1->shape[0])
+        << "fast_gather fancy2d requires matching index lengths";
+    USER_CHECK((idx0->dtype() == ns_int32 || idx0->dtype() == ns_int64)
+               && (idx1->dtype() == ns_int32 || idx1->dtype() == ns_int64))
+        << "fast_gather fancy2d requires int32/int64 indices";
+    bound_d0 = dims[0];
+    bound_d1 = dims[1];
+    if (!idx0->is_contiguous() || !idx1->is_contiguous()) {
+        VarPtr i0c = idx0->is_contiguous() ? VarPtr(idx0) : contiguous_storage(idx0);
+        VarPtr i1c = idx1->is_contiguous() ? VarPtr(idx1) : contiguous_storage(idx1);
+        static auto ctor = op_constructor<VarPtr, Var*, Var*, NanoVector>("fast_gather");
+        forward(ctor(i0c.ptr, i1c.ptr, dims));
+        return;
+    }
+    set_flag(OpFlags::_cuda, 1);
+    set_flag(OpFlags::_cpu, 0);
+    set_flag(OpFlags::_manual_set_vnbb);
+    out = create_output(nullptr, ns_int64);
+    out->set_stop_grad();
+}
+
 void FastGatherOp::infer_shape() {
+    if (mode == 4) {
+        if (idx->num > 0) {
+            USER_INDEX_CHECK(bound_d0 > 0)
+                << "index is out of bounds for dimension 0 with size 0";
+            USER_INDEX_CHECK(bound_d1 > 0)
+                << "index is out of bounds for dimension 1 with size 0";
+        }
+        out->set_shape(NanoVector(idx->shape[0]));
+        return;
+    }
+    if (mode == 3) {
+        if (idx->num > 0) {
+            USER_INDEX_CHECK(x->shape[0] > 0)
+                << "index is out of bounds for dimension 0 with size 0";
+            USER_INDEX_CHECK(x->shape[1] > 0)
+                << "index is out of bounds for dimension 1 with size 0";
+        }
+        NanoVector oshape;
+        oshape.push_back(idx->shape[0]);
+        for (int i = 2; i < (int)x->shape.size(); ++i)
+            oshape.push_back(x->shape[i]);
+        out->set_shape(oshape);
+        return;
+    }
     if (idx->num > 0) {
         int64 extent = (mode == 2) ? x->num : x->shape[dim];
         USER_INDEX_CHECK(extent > 0)
@@ -151,9 +236,41 @@ void FastGatherOp::infer_shape() {
 
 void FastGatherOp::run() {
 #if defined(IS_CUDA) && !defined(IS_COREX)
-    if (!out->num) return;
+    if (mode == 4) {
+        if (!out->num) return;
+        int idx_is_i64 = (idx->dtype() == ns_int64) ? 1 : 0;
+        int idx2_is_i64 = (idx2->dtype() == ns_int64) ? 1 : 0;
+        cuda_fast_flatten_fancy2d_idx(
+            idx->mem_ptr, idx2->mem_ptr, static_cast<int64_t*>(out->mem_ptr),
+            bound_d0, bound_d1, idx->shape[0],
+            idx_is_i64, idx2_is_i64, device_index_fault());
+        return;
+    }
+    if (!out->num) {
+        if (mode == 3 && idx->num > 0) {
+            int i0_i64 = (idx->dtype() == ns_int64) ? 1 : 0;
+            int i1_i64 = (idx2->dtype() == ns_int64) ? 1 : 0;
+            cuda_fast_flatten_fancy2d_idx(
+                idx->mem_ptr, idx2->mem_ptr, nullptr,
+                x->shape[0], x->shape[1], idx->shape[0],
+                i0_i64, i1_i64, device_index_fault());
+        }
+        return;
+    }
     int idx_is_i64 = (idx->dtype() == ns_int64) ? 1 : 0;
     int eb = static_cast<int>(x->dsize());
+    if (mode == 3) {
+        int64_t d0 = x->shape[0];
+        int64_t d1 = x->shape[1];
+        int64_t n_idx = idx->shape[0];
+        int64_t inner = 1;
+        for (size_t i = 2; i < x->shape.size(); ++i) inner *= x->shape[i];
+        int idx2_is_i64 = (idx2->dtype() == ns_int64) ? 1 : 0;
+        cuda_fast_gather_fancy2d(
+            x->mem_ptr, idx->mem_ptr, idx2->mem_ptr, out->mem_ptr,
+            d0, d1, n_idx, inner, idx_is_i64, idx2_is_i64, eb, device_index_fault());
+        return;
+    }
     const bool both_contig = x->is_contiguous() && idx->is_contiguous();
     if (mode == 2) {
         if (both_contig) {
@@ -210,9 +327,10 @@ void FastGatherOp::run() {
 VarPtr FastGatherOp::grad(Var* out_v, Var* dout, Var* v, int v_index) {
     (void)out_v;
     (void)v;
-    if (v_index != 0) return nullptr;
+    if (v_index != 0 || mode == 4) return nullptr;
     static auto make_unary = op_constructor<VarPtr, Var*, NanoString>("unary");
     static auto make_reshape = op_constructor<VarPtr, Var*, NanoVector>("reshape");
+    static auto make_number = op_constructor<VarPtr, float, Var*>("number");
     static auto make_scatter_zero = op_constructor<VarPtr, Var*, Var*, NanoVector, int, double, int>("fast_scatter");
     static auto make_reindex_reduce = op_constructor<VarPtr, Var*, NanoString, NanoVector, vector<string>&&, vector<string>&&, vector<Var*>&&>("reindex_reduce");
 
@@ -225,15 +343,52 @@ VarPtr FastGatherOp::grad(Var* out_v, Var* dout, Var* v, int v_index) {
     const bool scatter_supported = (
         x->dtype() == ns_float32 || x->dtype() == ns_float16
         || x->dtype() == ns_bfloat16 || x->dtype() == ns_int32);
+    if (mode == 3) {
+        if (idx->num == 0) {
+            // Build zero gradient from x's shape/dtype metadata only (no tensor input on x).
+            static auto make_array = op_constructor<VarPtr, const void*, NanoVector, NanoString>("array");
+            static auto make_broadcast = op_constructor<VarPtr, Var*, NanoVector, NanoVector>("broadcast_to");
+            float zf = 0.0f;
+            double zd = 0.0;
+            int32 zi32 = 0;
+            int64 zi64 = 0;
+            VarPtr zero_s;
+            if (x->dtype() == ns_float32) zero_s = make_array(&zf, NanoVector(), ns_float32);
+            else if (x->dtype() == ns_float64) zero_s = make_array(&zd, NanoVector(), ns_float64);
+            else if (x->dtype() == ns_int32) zero_s = make_array(&zi32, NanoVector(), ns_int32);
+            else if (x->dtype() == ns_int64) zero_s = make_array(&zi64, NanoVector(), ns_int64);
+            else {
+                zero_s = make_array(&zf, NanoVector(), ns_float32);
+                zero_s->device_id = x->device_id;
+                if (x->placement.explicit_backend) zero_s->placement = x->placement;
+                zero_s = make_unary(zero_s.ptr, x->dtype());
+            }
+            zero_s->device_id = x->device_id;
+            if (x->placement.explicit_backend) zero_s->placement = x->placement;
+            return make_broadcast(zero_s.ptr, x->shape, NanoVector());
+        }
+        int64 d0 = x->shape[0];
+        int64 d1 = x->shape[1];
+        int64 flat_rows = d0 * d1;
+        int64 inner = 1;
+        for (size_t i = 2; i < x->shape.size(); ++i) inner *= x->shape[i];
+        static auto make_checked_flat = op_constructor<VarPtr, Var*, Var*, NanoVector>("fast_gather");
+        VarPtr flat_idx = make_checked_flat(idx, idx2, NanoVector(d0, d1));
+        VarPtr df_c = df->is_contiguous() ? VarPtr(df) : contiguous_storage(df);
+        VarPtr df_2d = make_reshape(df_c.ptr, NanoVector(idx->shape[0], inner));
+        VarPtr dx_2d = scatter_supported
+            ? make_scatter_zero(flat_idx.ptr, df_2d.ptr, NanoVector(flat_rows, inner), 0, 1.0, 2)
+            : make_reindex_reduce(
+                df_2d.ptr, ns_add, NanoVector(flat_rows, inner),
+                vector<string>{"@e0(i0)", "i1"}, vector<string>{}, vector<Var*>{flat_idx.ptr});
+        return make_reshape(dx_2d.ptr, x->shape);
+    }
     if (!scatter_supported) {
         auto wrap_neg_idx = [&](Var* raw_idx, int64 limit_val) -> VarPtr {
             static auto make_array = op_constructor<VarPtr, const void*, NanoVector, NanoString>("array");
             static auto make_broadcast = op_constructor<VarPtr, Var*, NanoVector, NanoVector>("broadcast_to");
             static auto make_binary = op_constructor<VarPtr, Var*, Var*, NanoString>("binary");
             static auto make_ternary = op_constructor<VarPtr, Var*, Var*, Var*>("ternary");
-            static auto make_number = op_constructor<VarPtr, float, Var*>("number");
-            // Widen to int64 before wrapping so negative indices remain exact
-            // even when limit_val exceeds INT32_MAX (matching forward 64-bit wrap).
             VarPtr idx64 = (raw_idx->dtype() == ns_int64)
                 ? VarPtr(raw_idx) : make_unary(raw_idx, ns_int64);
             int64 lv = limit_val;
@@ -247,9 +402,11 @@ VarPtr FastGatherOp::grad(Var* out_v, Var* dout, Var* v, int v_index) {
             return make_ternary(is_neg.ptr, shifted.ptr, idx64.ptr);
         };
         if (mode == 2) {
-            VarPtr idx_flat = make_reshape(idx, NanoVector(idx->num));
+            VarPtr idx_c = idx->is_contiguous() ? VarPtr(idx) : contiguous_storage(idx);
+            VarPtr df_c = df->is_contiguous() ? VarPtr(df) : contiguous_storage(df);
+            VarPtr idx_flat = make_reshape(idx_c.ptr, NanoVector(idx->num));
             VarPtr idx_pos = wrap_neg_idx(idx_flat.ptr, x->num);
-            VarPtr df_flat = make_reshape(df, NanoVector(idx->num));
+            VarPtr df_flat = make_reshape(df_c.ptr, NanoVector(idx->num));
             VarPtr dx_flat = make_reindex_reduce(
                 df_flat.ptr, ns_add, NanoVector(x->num),
                 vector<string>{"@e0(i0)"}, vector<string>{}, vector<Var*>{idx_pos.ptr});
@@ -282,9 +439,10 @@ VarPtr FastGatherOp::grad(Var* out_v, Var* dout, Var* v, int v_index) {
     if (mode == 1) {
         return make_scatter_zero(idx, df, x->shape, dim, 1.0, 2);
     }
-    // mode == 2 (take): scatter_add into flat x->num then reshape to x->shape
-    VarPtr idx_flat = make_reshape(idx, NanoVector(idx->num));
-    VarPtr df_flat = make_reshape(df, NanoVector(idx->num));
+    VarPtr idx_c = idx->is_contiguous() ? VarPtr(idx) : contiguous_storage(idx);
+    VarPtr df_c = df->is_contiguous() ? VarPtr(df) : contiguous_storage(df);
+    VarPtr idx_flat = make_reshape(idx_c.ptr, NanoVector(idx->num));
+    VarPtr df_flat = make_reshape(df_c.ptr, NanoVector(idx->num));
     VarPtr dx_flat = make_scatter_zero(idx_flat.ptr, df_flat.ptr, NanoVector(x->num), 0, 1.0, 1);
     return make_reshape(dx_flat.ptr, x->shape);
 }

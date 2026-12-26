@@ -3,12 +3,10 @@
 import jittor as jt
 from jittor._core.dtypes import dtype_name as _dtype_name
 from jittor._runtime.core_api import _output_requires_grad
-from jittor._runtime.dispatch import optional_kernel
+from jittor._runtime.dispatch import backend_op, optional_kernel
+
 
 _CUDA_BACKENDS = ("cuda",)
-_CUDA_INF_CODE = getattr(jt.core, "_cuda_inference_code", None)
-_CUDA_EAGER_GATHER_ROWS_2D = getattr(jt.core, "_cuda_eager_gather_rows_2d", None)
-_CUDA_EAGER_GATHER_PAIRS_2D = getattr(jt.core, "_cuda_eager_gather_pairs_2d", None)
 _CUDA_EAGER_INDEX_ADD_INPLACE = getattr(jt.core, "_cuda_eager_index_add_inplace", None)
 _INDEX_ADD_DTYPES = {"float32", "float16", "bfloat16"}
 _FAST_DTYPE_MAP = {
@@ -235,97 +233,6 @@ jt_index_add_dim0_scaled_rows_k<out0_type, in1_type><<<(int)total_blocks, 256, 0
     jittor::device_index_fault());
 CHECK(0 == cudaGetLastError());
 """
-
-_GATHER_ROWS_2D_HEADER = r"""
-#include <stdint.h>
-#include "ops/composite/index_bounds.h"
-
-template <typename T, typename IdxT>
-__global__ __launch_bounds__(256) static void jt_gather_rows_2d_k(
-        T* __restrict__ out,
-        const T* __restrict__ x,
-        const IdxT* __restrict__ idx,
-        int64_t N,
-        int64_t E,
-        int64_t C,
-        int64_t blocks_per_row,
-        jittor::IndexFault* fault) {
-    const int64_t total_blocks = E * blocks_per_row;
-    const bool vec16 = ((C * (int64_t)sizeof(T)) & 15LL) == 0;
-    const int64_t n_vec = (C * (int64_t)sizeof(T)) >> 4;
-    for (int64_t blk = (int64_t)blockIdx.x; blk < total_blocks; blk += (int64_t)gridDim.x) {
-        const int64_t row = blk / blocks_per_row;
-        const int64_t tile = blk - row * blocks_per_row;
-        const int64_t src_idx = jittor::bounded_index(static_cast<int64_t>(idx[row]), N, 0, fault);
-        T* __restrict__ dst_row = out + row * C;
-        const T* __restrict__ src_row = x + src_idx * C;
-        if (vec16 && ((((uintptr_t)dst_row | (uintptr_t)src_row) & 15u) == 0)) {
-            uint4* __restrict__ dv = reinterpret_cast<uint4*>(dst_row);
-            const uint4* __restrict__ sv = reinterpret_cast<const uint4*>(src_row);
-            const int64_t start = tile * blockDim.x + threadIdx.x;
-            const int64_t step = blocks_per_row * blockDim.x;
-            for (int64_t i = start; i < n_vec; i += step) {
-                dv[i] = sv[i];
-            }
-        } else {
-            const int64_t start = tile * blockDim.x + threadIdx.x;
-            const int64_t step = blocks_per_row * blockDim.x;
-            for (int64_t c = start; c < C; c += step) {
-                dst_row[c] = src_row[c];
-            }
-        }
-    }
-}
-"""
-
-_GATHER_ROWS_2D_SRC = r"""
-const int64_t N = (int64_t)in0_shape0;
-const int64_t C = (int64_t)in0_shape1;
-const int64_t E = (int64_t)in1_shape0;
-if (E <= 0 || C <= 0 || N <= 0) return;
-const bool vec16 = ((C * (int64_t)sizeof(out0_type)) & 15LL) == 0;
-const int64_t work_per_row = vec16 ? ((C * (int64_t)sizeof(out0_type)) >> 4) : C;
-const int64_t blocks_per_row = std::max<int64_t>(1, std::min<int64_t>((work_per_row + 255) / 256, 16));
-const int blocks = (int)std::min<int64_t>(E * blocks_per_row, 65535);
-jt_gather_rows_2d_k<out0_type, in1_type><<<blocks, 256, 0, cudaStreamPerThread>>>(
-    out0_p, in0_p, in1_p, N, E, C, blocks_per_row, jittor::device_index_fault());
-CHECK(0 == cudaGetLastError());
-"""
-
-_GATHER_PAIRS_2D_HEADER = r"""
-#include <stdint.h>
-#include "ops/composite/index_bounds.h"
-
-template <typename T, typename Idx0T, typename Idx1T>
-__global__ __launch_bounds__(256) static void jt_gather_pairs_2d_k(
-        T* __restrict__ out,
-        const T* __restrict__ x,
-        const Idx0T* __restrict__ idx0,
-        const Idx1T* __restrict__ idx1,
-        int64_t N,
-        int64_t K,
-        int64_t E,
-        jittor::IndexFault* fault) {
-    const int64_t stride = (int64_t)gridDim.x * blockDim.x;
-    for (int64_t e = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; e < E; e += stride) {
-        const int64_t r = jittor::bounded_index(static_cast<int64_t>(idx0[e]), N, 0, fault);
-        const int64_t c = jittor::bounded_index(static_cast<int64_t>(idx1[e]), K, 1, fault);
-        out[e] = x[r * K + c];
-    }
-}
-"""
-
-_GATHER_PAIRS_2D_SRC = r"""
-const int64_t N = (int64_t)in0_shape0;
-const int64_t K = (int64_t)in0_shape1;
-const int64_t E = (int64_t)in1_shape0;
-if (E <= 0 || N <= 0 || K <= 0) return;
-const int blocks = (int)std::min<int64_t>((E + 255) / 256, 65535);
-jt_gather_pairs_2d_k<out0_type, in1_type, in2_type><<<blocks, 256, 0, cudaStreamPerThread>>>(
-    out0_p, in0_p, in1_p, in2_p, N, K, E, jittor::device_index_fault());
-CHECK(0 == cudaGetLastError());
-"""
-
 
 def _unwrap_row_scale_1d(t, e_dim, c_dim, dtype, dev):
     if (t.ndim != 2 or int(t.shape[0]) != e_dim or int(t.shape[1]) != c_dim
@@ -596,104 +503,5 @@ def try_index_add_inplace_cuda(x, dim, index, source, alpha=1):
 
 
 def try_fast_advanced_getitem_cuda(x, slices):
-    """Fast vectorized CUDA gather for 2D row/pair advanced indexing under ``no_grad``."""
-    if _CUDA_INF_CODE is None or not x._storage_is_contiguous():
-        return None
-    if int(x.shape[0]) <= 0 or int(x.shape[1]) <= 0:
-        return None
-    dt = _FAST_DTYPE_MAP.get(str(x.dtype))
-    if dt is None:
-        return None
-    dev = x.device_id
-    # Pattern A: 2D row gather: x[idx], x[None, idx], x[idx, :], x[None, idx, :]
-    idx = None
-    leading_none = False
-    if isinstance(slices, jt.Var):
-        idx = slices
-    elif isinstance(slices, tuple):
-        n_s = len(slices)
-        if n_s == 2:
-            s0, s1 = slices
-            if s0 is None and isinstance(s1, jt.Var):
-                idx = s1
-                leading_none = True
-            elif isinstance(s0, jt.Var) and s1 == _FULL_SLICE:
-                idx = s0
-            elif isinstance(s0, jt.Var) and isinstance(s1, jt.Var):
-                # Pattern B: x[idx0, idx1]
-                if (s0.ndim == 1 and s1.ndim == 1
-                        and s0.placement_backend == 1 and s1.placement_backend == 1
-                        and s0.device_id == dev and s1.device_id == dev
-                        and _IDX_INT_MAP.get(str(s0.dtype)) is not None
-                        and _IDX_INT_MAP.get(str(s1.dtype)) is not None
-                        and int(s0.shape[0]) == int(s1.shape[0])):
-                    i0 = s0 if s0._storage_is_contiguous() else s0.contiguous()
-                    i1 = s1 if s1._storage_is_contiguous() else s1.contiguous()
-                    if (_CUDA_EAGER_GATHER_PAIRS_2D is not None and not jt.flags.keep_graph
-                            and not jt.core.graph_capture_active()
-                            and not jt.core._state_capture_active()):
-                        if not x.is_finished and int(x.numel()) <= 65536:
-                            x.sync(False, False)
-                        eager = _CUDA_EAGER_GATHER_PAIRS_2D(x, i0, i1, False)
-                        if eager is not None:
-                            return eager
-                    out = _CUDA_INF_CODE((int(i0.shape[0]),), dt, [x, i0, i1],
-                                         _GATHER_PAIRS_2D_SRC, _GATHER_PAIRS_2D_HEADER)
-                    if jt.flags.keep_graph == 2:
-                        from jittor._runtime.step_capture import _remember_pure_code
-                        out = _remember_pure_code(out)
-                    return out
-                return None
-        elif n_s == 3:
-            s0, s1, s2 = slices
-            if s0 is None and isinstance(s1, jt.Var) and s2 == _FULL_SLICE:
-                idx = s1
-                leading_none = True
-            elif isinstance(s0, jt.Var) and isinstance(s1, jt.Var) and s2 is None:
-                # Pattern B: x[idx0, idx1, None]
-                if (s0.ndim == 1 and s1.ndim == 1
-                        and s0.placement_backend == 1 and s1.placement_backend == 1
-                        and s0.device_id == dev and s1.device_id == dev
-                        and _IDX_INT_MAP.get(str(s0.dtype)) is not None
-                        and _IDX_INT_MAP.get(str(s1.dtype)) is not None
-                        and int(s0.shape[0]) == int(s1.shape[0])):
-                    i0 = s0 if s0._storage_is_contiguous() else s0.contiguous()
-                    i1 = s1 if s1._storage_is_contiguous() else s1.contiguous()
-                    if (_CUDA_EAGER_GATHER_PAIRS_2D is not None and not jt.flags.keep_graph
-                            and not jt.core.graph_capture_active()
-                            and not jt.core._state_capture_active()):
-                        if not x.is_finished and int(x.numel()) <= 65536:
-                            x.sync(False, False)
-                        eager = _CUDA_EAGER_GATHER_PAIRS_2D(x, i0, i1, True)
-                        if eager is not None:
-                            return eager
-                    out = _CUDA_INF_CODE((int(i0.shape[0]), 1), dt, [x, i0, i1],
-                                         _GATHER_PAIRS_2D_SRC, _GATHER_PAIRS_2D_HEADER)
-                    if jt.flags.keep_graph == 2:
-                        from jittor._runtime.step_capture import _remember_pure_code
-                        out = _remember_pure_code(out)
-                    return out
-                return None
-    if idx is None:
-        return None
-    if (idx.ndim != 1 or idx.placement_backend != 1 or idx.device_id != dev
-            or _IDX_INT_MAP.get(str(idx.dtype)) is None):
-        return None
-    idx_c = idx if idx._storage_is_contiguous() else idx.contiguous()
-    if (_CUDA_EAGER_GATHER_ROWS_2D is not None and not jt.flags.keep_graph
-            and not jt.core.graph_capture_active()
-            and not jt.core._state_capture_active()):
-        if not x.is_finished and int(x.numel()) <= 1048576:
-            x.sync(False, False)
-        eager = _CUDA_EAGER_GATHER_ROWS_2D(x, idx_c, leading_none)
-        if eager is not None:
-            return eager
-    e_dim = int(idx_c.shape[0])
-    c_dim = int(x.shape[1])
-    out_shape = (1, e_dim, c_dim) if leading_none else (e_dim, c_dim)
-    out = _CUDA_INF_CODE(out_shape, dt, [x, idx_c],
-                         _GATHER_ROWS_2D_SRC, _GATHER_ROWS_2D_HEADER)
-    if jt.flags.keep_graph == 2:
-        from jittor._runtime.step_capture import _remember_pure_code
-        out = _remember_pure_code(out)
-    return out
+    """Retired: CUDA fancy 1D/2D indexing is handled authoritatively in C++ fast_getitem."""
+    return None
