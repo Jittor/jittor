@@ -60,6 +60,21 @@ class TestAdamwFusedByDefault(unittest.TestCase):
         for want, got in zip(reference, fused):
             np.testing.assert_allclose(got, want, rtol=1e-5, atol=1e-7)
 
+    def test_fp32_scalar_bias_correction(self):
+        # Native CUDA AdamW with foreach=False. Dividing by an FP32 tensor
+        # instead of the scalar gives 399360.03125 on the first step.
+        expected = (0.8989999890327454, 0.7981009483337402,
+                    0.6973028779029846, 0.5966055393218994)
+        with jt.flag_scope(use_cuda=1, backend_fallback="error"):
+            for options in (dict(foreach=False), dict(fused=False)):
+                p = torch.nn.Parameter(torch.ones(1, device="cuda", dtype=torch.float32))
+                opt = torch.optim.AdamW([p], lr=0.1, **options)
+                for weight in expected:
+                    p.grad = torch.full_like(p, 399360.)
+                    opt.step()
+                    self.assertEqual(p.item(), weight)
+        self.assertEqual(self.calls, [])
+
     def test_provider_iterator_is_not_consumed_before_writeback(self):
         from jittor._runtime.dispatch import override_kernel
         with jt.flag_scope(use_cuda=1):
