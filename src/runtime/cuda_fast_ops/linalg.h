@@ -7,3 +7,9 @@
 // Included by src/runtime/cuda_fast_ops.h inside
 // `#if defined(IS_CUDA) && !defined(IS_COREX)` and `namespace jittor`.
 #pragma once
+
+void cuda_fast_dot_single_block(
+    const void* a, const void* b, void* out, int64_t n, int dtype_id);
+void cuda_fast_inner_2d(
+    const void* a, const void* b, void* out,
+    int64_t M, int64_t N, int64_t K, int dtype_id);

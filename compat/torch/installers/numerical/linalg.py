@@ -209,8 +209,28 @@ def _run_in_frontend_like(like, fn, *args, **kwargs):
         return fn(*args, **kwargs)
 
 
-_CUDA_EAGER_DOT = None
-_DOT_BOUND = False
+_BACKEND_DOT = None
+_BACKEND_LINALG_PAIR = None
+
+
+def _get_backend_dot():
+    global _BACKEND_DOT
+    fn = _BACKEND_DOT
+    if fn is None:
+        from jittor._runtime.dispatch import backend_op
+        fn = backend_op("dot")
+        _BACKEND_DOT = fn
+    return fn
+
+
+def _get_backend_linalg_pair():
+    global _BACKEND_LINALG_PAIR
+    fn = _BACKEND_LINALG_PAIR
+    if fn is None:
+        from jittor._runtime.dispatch import backend_op
+        fn = backend_op("linalg_pair")
+        _BACKEND_LINALG_PAIR = fn
+    return fn
 
 
 def _check_out_autograd(op_name, out, *tensors):
@@ -224,14 +244,33 @@ def _check_out_autograd(op_name, out, *tensors):
         )
 
 
+def _finish_linalg_out(op_name, out, result, inputs, *, exact_dtype=True):
+    from ..core import _write_tensor_out
+    from . import jt
+    if not isinstance(out, jt.Var):
+        raise TypeError(
+            f"{op_name}(): argument 'out' must be Tensor, not {type(out).__name__}"
+        )
+    if not _same_device(out, result):
+        raise RuntimeError(
+            f"Expected all tensors to be on the same device, but found at least two devices, {result.device} and {out.device}!"
+        )
+    if exact_dtype and _linalg_dt_name(out.dtype) != _linalg_dt_name(result.dtype):
+        raise RuntimeError(
+            f"{op_name}(): expected out tensor to have dtype {result.dtype}, but got {out.dtype} instead"
+        )
+    return _write_tensor_out(out, result, op_name, inputs)
+
+
 def dot(input, tensor, *, out=None):
     """torch.dot: 1-D inner product returning a 0-D scalar tensor."""
-    global _CUDA_EAGER_DOT, _DOT_BOUND
     from . import jt
-    _check_out_autograd("dot", out, input, tensor)
-    if not _DOT_BOUND:
-        _CUDA_EAGER_DOT = getattr(jt.core, "_cuda_eager_dot", None)
-        _DOT_BOUND = True
+    if out is not None:
+        if not isinstance(out, jt.Var):
+            raise TypeError(
+                f"dot(): argument 'out' must be Tensor, not {type(out).__name__}"
+            )
+        _check_out_autograd("dot", out, input, tensor)
     if input.ndim != 1 or tensor.ndim != 1:
         raise RuntimeError(
             "1D tensors expected, but got %dD and %dD tensors"
@@ -241,14 +280,23 @@ def dot(input, tensor, *, out=None):
             "inconsistent tensor size, expected tensor [%d] and src [%d] to have the same number of elements"
             % (int(input.shape[0]), int(tensor.shape[0])))
     result = None
-    if int(input.shape[0]) > 0:
-        from jittor._runtime.dispatch import backend_op
-        result = backend_op("dot")(input, tensor)
+    _, VarCls, _ = _linalg_fast_ready()
+    ta, tb = type(input), type(tensor)
+    if ta is VarCls and tb is VarCls:
+        dot_op = _BACKEND_DOT if _BACKEND_DOT is not None else _get_backend_dot()
+        result = dot_op(input, tensor)
+    elif ta in (VarCls, jt.Var) and tb in (VarCls, jt.Var):
+        dot_op = _BACKEND_DOT if _BACKEND_DOT is not None else _get_backend_dot()
+        result = _run_in_frontend_like(input, dot_op, input, tensor)
     if result is None:
-        result = _run_in_frontend(lambda a, b: jt.sum(a * b).reshape(()), input, tensor)
+        if isinstance(input, jt.Var):
+            result = _run_in_frontend_like(
+                input, lambda a, b: jt.sum(a * b).reshape(()), input, tensor
+            )
+        else:
+            result = _run_in_frontend(lambda a, b: jt.sum(a * b).reshape(()), input, tensor)
     if out is not None:
-        out.copy_(result)
-        return out
+        return _finish_linalg_out("dot", out, result, (input, tensor), exact_dtype=True)
     return result
 
 
@@ -509,6 +557,11 @@ def einsum(equation, *operands):
                                         res = torch_matmul(a, b.transpose(-1, -2))
                                         return res.cast(a.dtype) if dt == "int32" and res.dtype != a.dtype else res
                                     if kind == "dot_1d":
+                                        if dt in _LINALG_FLOAT_DTYPES and a.placement_backend == 1 and b.placement_backend == 1:
+                                            dot_op = _BACKEND_DOT if _BACKEND_DOT is not None else _get_backend_dot()
+                                            r = dot_op(a, b)
+                                            if r is not None:
+                                                return r
                                         if dt in _LINALG_16F_DTYPES:
                                             # Accumulate in FP32 (GEMM on CUDA, FP32 cast on CPU) to avoid 16f overflow.
                                             if a.placement_backend == 1 and b.placement_backend == 1:
@@ -516,10 +569,6 @@ def einsum(equation, *operands):
                                             if a.placement_backend == 0 and b.placement_backend == 0:
                                                 return (a.float() * b.float()).sum().cast(a.dtype)
                                         else:
-                                            if _CUDA_EAGER_DOT is not None:
-                                                r = _CUDA_EAGER_DOT(a, b)
-                                                if r is not None:
-                                                    return r.cast(a.dtype) if dt == "int32" and r.dtype != a.dtype else r
                                             res = (a * b).sum()
                                             return res.cast(a.dtype) if dt == "int32" and res.dtype != a.dtype else res
                                     if kind == "outer":
@@ -807,10 +856,13 @@ def tensordot(a, b, dims=2, out=None):
                             break
                         k_sz *= da
                     if match and k_sz > 0:
-                        if na == 1 and nb == 1 and k_leading == 1 and _CUDA_EAGER_DOT is not None:
-                            r = _CUDA_EAGER_DOT(a, b)
+                        if (na == 1 and nb == 1 and k_leading == 1
+                                and dt in _LINALG_FLOAT_DTYPES
+                                and a.placement_backend == 1 and b.placement_backend == 1):
+                            dot_op = _BACKEND_DOT if _BACKEND_DOT is not None else _get_backend_dot()
+                            r = dot_op(a, b)
                             if r is not None:
-                                return r.cast(a.dtype) if dt == "int32" and r.dtype != a.dtype else r
+                                return r
                         fa = tuple(sa[:na - k_leading])
                         fb = tuple(sb[k_leading:])
                         m_sz = 1
@@ -921,9 +973,10 @@ def inner(input, other, *, out=None):
                         raise RuntimeError(
                             "inner: last dimensions must match, got %d and %d"
                             % (int(input.shape[-1]), int(other.shape[-1])))
-                    if (ni == 1 and no == 1 and dt not in _LINALG_16F_DTYPES
-                            and _CUDA_EAGER_DOT is not None):
-                        res = _CUDA_EAGER_DOT(input, other)
+                    if (ni == 1 and no == 1 and dt in _LINALG_FLOAT_DTYPES
+                            and input.placement_backend == 1 and other.placement_backend == 1):
+                        dot_op = _BACKEND_DOT if _BACKEND_DOT is not None else _get_backend_dot()
+                        res = dot_op(input, other)
                         if res is not None:
                             return res
                     elif (ni == 2 and no == 2 and dt == "float16"
@@ -933,6 +986,13 @@ def inner(input, other, *, out=None):
                         ).cast(input.dtype)
                     elif (ni == 2 and no == 2 and dt in _LINALG_FLOAT_DTYPES
                             and input.placement_backend == other.placement_backend):
+                        if (input.placement_backend == 1
+                                and int(input.shape[0]) * int(other.shape[0]) <= 4096
+                                and int(input.shape[1]) <= 8192):
+                            lp_op = _BACKEND_LINALG_PAIR if _BACKEND_LINALG_PAIR is not None else _get_backend_linalg_pair()
+                            res = lp_op(input, other, 0, 4)
+                            if res is not None:
+                                return res
                         return _run_in_frontend_like(input, jt.nn.matmul_transpose, input, other)
                     else:
                         return tensordot(input, other, dims=([-1], [-1]))
@@ -952,16 +1012,38 @@ def inner(input, other, *, out=None):
             raise RuntimeError(
                 "inner: last dimensions must match, got %d and %d"
                 % (int(input.shape[-1]), int(other.shape[-1])))
-        if (input.ndim == 1 and other.ndim == 1
-                and _CUDA_EAGER_DOT is not None):
-            result = _CUDA_EAGER_DOT(input, other)
+        ac, VarCls, _ = _linalg_fast_ready()
+        ti, to = type(input), type(other)
+        if (not ac.order and input.ndim == 1 and other.ndim == 1
+                and in_dname in _LINALG_FLOAT_DTYPES
+                and getattr(input, "placement_backend", -1) == 1
+                and getattr(other, "placement_backend", -1) == 1
+                and ti in (VarCls, jt.Var) and to in (VarCls, jt.Var)):
+            dot_op = _BACKEND_DOT if _BACKEND_DOT is not None else _get_backend_dot()
+            if ti is VarCls and to is VarCls:
+                result = dot_op(input, other)
+            else:
+                result = _run_fn(dot_op, input, other)
         elif (input.ndim == 2 and other.ndim == 2 and input.dtype == other.dtype
                 and in_dname == "float16"
                 and getattr(input, "placement_backend", -1) == 0
                 and getattr(other, "placement_backend", -1) == 0):
             result = _run_fn(jt.nn.matmul_transpose, input.float(), other.float()).cast(target_dtype)
         elif input.ndim == 2 and other.ndim == 2 and input.dtype == other.dtype:
-            result = _run_fn(jt.nn.matmul_transpose, input, other)
+            result = None
+            if (not ac.order and in_dname in _LINALG_FLOAT_DTYPES
+                    and getattr(input, "placement_backend", -1) == 1
+                    and getattr(other, "placement_backend", -1) == 1
+                    and int(input.shape[0]) * int(other.shape[0]) <= 4096
+                    and int(input.shape[1]) <= 8192
+                    and ti in (VarCls, jt.Var) and to in (VarCls, jt.Var)):
+                lp_op = _BACKEND_LINALG_PAIR if _BACKEND_LINALG_PAIR is not None else _get_backend_linalg_pair()
+                if ti is VarCls and to is VarCls:
+                    result = lp_op(input, other, 0, 4)
+                else:
+                    result = _run_fn(lp_op, input, other, 0, 4)
+            if result is None:
+                result = _run_fn(jt.nn.matmul_transpose, input, other)
         else:
             result = None
         if result is None:
@@ -1014,7 +1096,23 @@ def cross(input, other, *, dim=-1, out=None):
         raise RuntimeError(
             f"expected scalar type {input.dtype} but found {other.dtype}"
         )
-    result = _run_in_frontend(jt.cross, input, other, dim=axis)
+    result = None
+    if (isinstance(input, jt.Var) and isinstance(other, jt.Var)
+            and input.placement_backend == 1 and other.placement_backend == 1
+            and tuple(input.shape) == tuple(other.shape)):
+        _, VarCls, _ = _linalg_fast_ready()
+        ti, to = type(input), type(other)
+        if ti is VarCls and to is VarCls:
+            lp_op = _BACKEND_LINALG_PAIR if _BACKEND_LINALG_PAIR is not None else _get_backend_linalg_pair()
+            result = lp_op(input, other, axis, 3)
+        elif ti in (VarCls, jt.Var) and to in (VarCls, jt.Var):
+            lp_op = _BACKEND_LINALG_PAIR if _BACKEND_LINALG_PAIR is not None else _get_backend_linalg_pair()
+            result = _run_in_frontend_like(input, lp_op, input, other, axis, 3)
+    if result is None:
+        if isinstance(input, jt.Var):
+            result = _run_in_frontend_like(input, jt.cross, input, other, dim=axis)
+        else:
+            result = _run_in_frontend(jt.cross, input, other, dim=axis)
     if out is not None:
         if not _same_device(out, result):
             raise RuntimeError(
@@ -1288,16 +1386,32 @@ def spmm(input, mat2, *, out=None):
 def ger(input, vec2, *, out=None):
     """``torch.ger``: outer product alias for ``torch.outer`` with ``out=``."""
     from . import jt
-    from ...frontend import tensor_frontend
-    from ...tensor_state import compatibility_owner
 
-    target = compatibility_owner(jt)
-    with tensor_frontend(target.Var, like=input):
-        result = jt.outer(input, vec2)
     if out is not None:
-        if tuple(out.shape) != tuple(result.shape):
-            out.resize_(result.shape)
-        return out.copy_(result)
+        if not isinstance(out, jt.Var):
+            raise TypeError(
+                f"ger(): argument 'out' must be Tensor, not {type(out).__name__}"
+            )
+        _check_out_autograd("ger", out, input, vec2)
+    result = None
+    if (isinstance(input, jt.Var) and isinstance(vec2, jt.Var)
+            and input.ndim == 1 and vec2.ndim == 1
+            and input.placement_backend == 1 and vec2.placement_backend == 1):
+        _, VarCls, _ = _linalg_fast_ready()
+        ti, tv = type(input), type(vec2)
+        if ti is VarCls and tv is VarCls:
+            lp_op = _BACKEND_LINALG_PAIR if _BACKEND_LINALG_PAIR is not None else _get_backend_linalg_pair()
+            result = lp_op(input, vec2, 0, 0)
+        elif ti in (VarCls, jt.Var) and tv in (VarCls, jt.Var):
+            lp_op = _BACKEND_LINALG_PAIR if _BACKEND_LINALG_PAIR is not None else _get_backend_linalg_pair()
+            result = _run_in_frontend_like(input, lp_op, input, vec2, 0, 0)
+    if result is None:
+        if isinstance(input, jt.Var):
+            result = _run_in_frontend_like(input, jt.outer, input, vec2)
+        else:
+            result = _run_in_frontend(jt.outer, input, vec2)
+    if out is not None:
+        return _finish_linalg_out("ger", out, result, (input, vec2), exact_dtype=False)
     return result
 
 
@@ -1499,6 +1613,12 @@ def _mv_impl(input, vec, out=None):
     from . import (
         jt,
     )
+    if out is not None:
+        if not isinstance(out, jt.Var):
+            raise TypeError(
+                f"mv(): argument 'out' must be Tensor, not {type(out).__name__}"
+            )
+        _check_out_autograd("mv", out, input, vec)
     if input.ndim != 2 or vec.ndim != 1:
         raise RuntimeError(
             "mv: expected a 2-D matrix and a 1-D vector, got "
@@ -1507,18 +1627,22 @@ def _mv_impl(input, vec, out=None):
         raise RuntimeError(
             "mv: size mismatch, matrix has %s columns but vector has %s elements"
             % (input.shape[1], vec.shape[0]))
-    if isinstance(input, jt.Var) and isinstance(vec, jt.Var) and input.numel() > 0:
-        from jittor._runtime.dispatch import backend_op
-        result = backend_op("linalg_pair")(input, vec, 0, 2)
-        if result is not None:
-            if out is not None:
-                out.assign(result)
-                return out
-            return result
-    result = jt.matmul(input, vec)
+    result = None
+    _, VarCls, _ = _linalg_fast_ready()
+    ti, tv = type(input), type(vec)
+    if ti is VarCls and tv is VarCls:
+        lp_op = _BACKEND_LINALG_PAIR if _BACKEND_LINALG_PAIR is not None else _get_backend_linalg_pair()
+        result = lp_op(input, vec, 0, 2)
+    elif ti in (VarCls, jt.Var) and tv in (VarCls, jt.Var):
+        lp_op = _BACKEND_LINALG_PAIR if _BACKEND_LINALG_PAIR is not None else _get_backend_linalg_pair()
+        result = _run_in_frontend_like(input, lp_op, input, vec, 0, 2)
+    if result is None:
+        if ti is jt.Var or tv is jt.Var:
+            result = _run_in_frontend_like(input, jt.matmul, input, vec)
+        else:
+            result = jt.matmul(input, vec)
     if out is not None:
-        out.assign(result)
-        return out
+        return _finish_linalg_out("mv", out, result, (input, vec), exact_dtype=True)
     return result
 
 
@@ -1701,20 +1825,34 @@ def mm(input, mat2, dtype_or_out=None, *, out=None, out_dtype=None):
 def kron(a, b):
     """Compute the Kronecker product through broadcasted Jittor views."""
     from . import jt
-    if isinstance(a, jt.Var) and isinstance(b, jt.Var) and a.ndim == 2 and b.ndim == 2:
-        from jittor._runtime.dispatch import backend_op
-        res = backend_op("linalg_pair")(a, b, 0, 1)
-        if res is not None:
-            return res
-    nd = max(a.ndim, b.ndim)
-    a2 = a.reshape((1,) * (nd - a.ndim) + tuple(a.shape))
-    b2 = b.reshape((1,) * (nd - b.ndim) + tuple(b.shape))
-    aex, bex, fin = [], [], []
-    for i in range(nd):
-        aex += [int(a2.shape[i]), 1]
-        bex += [1, int(b2.shape[i])]
-        fin.append(int(a2.shape[i]) * int(b2.shape[i]))
-    return (a2.reshape(aex) * b2.reshape(bex)).reshape(fin)
+    _, VarCls, _ = _linalg_fast_ready()
+    ta, tb = type(a), type(b)
+    if a.ndim == 2 and b.ndim == 2:
+        if ta is VarCls and tb is VarCls:
+            lp_op = _BACKEND_LINALG_PAIR if _BACKEND_LINALG_PAIR is not None else _get_backend_linalg_pair()
+            res = lp_op(a, b, 0, 1)
+            if res is not None:
+                return res
+        elif ta in (VarCls, jt.Var) and tb in (VarCls, jt.Var):
+            lp_op = _BACKEND_LINALG_PAIR if _BACKEND_LINALG_PAIR is not None else _get_backend_linalg_pair()
+            res = _run_in_frontend_like(a, lp_op, a, b, 0, 1)
+            if res is not None:
+                return res
+
+    def _kron_view(x, y):
+        nd = max(x.ndim, y.ndim)
+        a2 = x.reshape((1,) * (nd - x.ndim) + tuple(x.shape))
+        b2 = y.reshape((1,) * (nd - y.ndim) + tuple(y.shape))
+        aex, bex, fin = [], [], []
+        for i in range(nd):
+            aex += [int(a2.shape[i]), 1]
+            bex += [1, int(b2.shape[i])]
+            fin.append(int(a2.shape[i]) * int(b2.shape[i]))
+        return (a2.reshape(aex) * b2.reshape(bex)).reshape(fin)
+
+    if ta is jt.Var or tb is jt.Var:
+        return _run_in_frontend_like(a, _kron_view, a, b)
+    return _kron_view(a, b)
 
 
 def vander(x, N=None, increasing=False):
