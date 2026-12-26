@@ -16,6 +16,8 @@ import tempfile
 import warnings
 
 _SOURCE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fastlaunch.c")
+_ORIG_ENV = os.environ
+_ENV_DATA = getattr(os.environ, "_data", None)
 _module = None
 _tried = False
 
@@ -57,7 +59,11 @@ def load():
     """Return the launcher, or diagnose a known optional-toolchain failure."""
     global _module, _tried
     # Honor a per-call opt-out even after the module has been loaded.
-    if os.environ.get("JITTOR_TRITON_FASTLAUNCH", "1") == "0":
+    d = _ENV_DATA
+    if os.environ is _ORIG_ENV and d is not None:
+        if d.get(b"JITTOR_TRITON_FASTLAUNCH") == b"0":
+            return None
+    elif os.environ.get("JITTOR_TRITON_FASTLAUNCH", "1") == "0":
         return None
     if _tried:
         return _module

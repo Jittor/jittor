@@ -225,6 +225,156 @@ class TestTritonTorchCompat(unittest.TestCase):
         softmax_kernel[(M,)](o, x, Ncols, Ncols, Ncols, BLOCK=BLOCK)
         self.ac(o.numpy(), ref, atol=1e-5, msg="torch softmax 2d")
 
+    def test_callable_grid_runtime_mutations_and_call_count_torch_mode(self):
+        """P0#3 / Astra P0-1 in Torch-shim mode: tuple & list callable grids on Autotuner & Heuristics."""
+        import contextlib
+        from unittest import mock
+        from jittor._runtime.fallback import forbid_backend_fallbacks
+        from jittor.compat.triton import backend as tb
+
+        n = 1024
+        x = torch.ones((n,), device="cuda", dtype=torch.float32)
+        alt = torch.full((n,), 4.0, device="cuda", dtype=torch.float32)
+        torch.cuda.synchronize()
+
+        with forbid_backend_fallbacks():
+            for disable_c_plan in (False, True):
+                with contextlib.ExitStack() as stack:
+                    if disable_c_plan:
+                        stack.enter_context(mock.patch.object(tb, "_build_c_plan_common", return_value=None))
+
+                    @triton.autotune(
+                        configs=[
+                            triton.Config({"BLOCK": 128}, num_warps=2),
+                            triton.Config({"BLOCK": 256}, num_warps=4),
+                        ],
+                        key=["n"],
+                    )
+                    @triton.jit
+                    def _at_add_bias(x, y, n, bias, BLOCK: tl.constexpr):
+                        offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+                        m = offs < n
+                        tl.store(y + offs, tl.load(x + offs, mask=m, other=0.0) + bias, mask=m)
+
+                    @triton.heuristics({"BLOCK": lambda args: 128})
+                    @triton.jit
+                    def _heur_add_bias(x, y, n, bias, BLOCK: tl.constexpr):
+                        offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+                        m = offs < n
+                        tl.store(y + offs, tl.load(x + offs, mask=m, other=0.0) + bias, mask=m)
+
+                    y = torch.empty_like(x)
+                    warm_g = lambda meta: (triton.cdiv(n, meta["BLOCK"]),)
+                    for _ in range(3):
+                        _at_add_bias[warm_g](x, y, n, 2.0)
+                        _heur_add_bias[warm_g](x=x, y=y, n=n, bias=2.0)
+                    torch.cuda.synchronize()
+
+                    for disp_name, invoke in (
+                        ("autotuner_pos", lambda g, yv: _at_add_bias[g](x, yv, n, 2.0)),
+                        ("heuristics_kw", lambda g, yv: _heur_add_bias[g](x=x, y=yv, n=n, bias=2.0)),
+                    ):
+                        for grid_kind in ("tuple", "list"):
+                            for case, mut_x, mut_bias, exp in (
+                                ("none", False, None, 3.0),
+                                ("bias_float", False, 8.0, 9.0),
+                                ("bias_int", False, 8, 9.0),
+                                ("x_alt", True, None, 6.0),
+                                ("both_float", True, 8.0, 12.0),
+                                ("both_int", True, 8, 12.0),
+                            ):
+                                with self.subTest(
+                                    disable_c_plan=disable_c_plan,
+                                    disp=disp_name,
+                                    grid_kind=grid_kind,
+                                    case=case,
+                                ):
+                                    out = torch.full((n,), -1.0, device="cuda", dtype=torch.float32)
+                                    calls = [0]
+
+                                    def _grid(meta, _mx=mut_x, _mb=mut_bias, _gk=grid_kind, _c=calls):
+                                        _c[0] += 1
+                                        if _mx:
+                                            meta["x"] = alt
+                                        if _mb is not None:
+                                            meta["bias"] = _mb
+                                        blk = triton.cdiv(n, meta["BLOCK"])
+                                        return [blk] if _gk == "list" else (blk,)
+
+                                    invoke(_grid, out)
+                                    torch.cuda.synchronize()
+                                    self.assertEqual(calls[0], 1)
+                                    np.testing.assert_allclose(
+                                        out.cpu().numpy(),
+                                        np.full((n,), exp, dtype=np.float32),
+                                        atol=1e-5,
+                                    )
+
+    def test_fp_scalar_signed_zero_and_overflow_torch_mode(self):
+        """P0#4 / Astra P1-1 in Torch-shim mode: -0.0 after +0.0 and 1e50 twice -> +inf."""
+        import contextlib
+        from unittest import mock
+        from jittor._runtime.fallback import forbid_backend_fallbacks
+        from jittor.compat.triton import backend as tb
+
+        n = 128
+        out = torch.empty((n,), device="cuda", dtype=torch.float32)
+        seq = [3.0, 3.0, 3.0, 0.0, -0.0, 5.0, 1e50, 1e50, -1e50, 2.0]
+
+        with forbid_backend_fallbacks():
+            for disable_c_plan in (False, True):
+                with contextlib.ExitStack() as stack:
+                    if disable_c_plan:
+                        stack.enter_context(mock.patch.object(tb, "_build_c_plan_common", return_value=None))
+
+                    @triton.heuristics({"BLOCK": lambda args: 128})
+                    @triton.jit
+                    def _fill_fp32(out_ptr, n, val, BLOCK: tl.constexpr):
+                        offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+                        m = offs < n
+                        tl.store(out_ptr + offs, tl.full([BLOCK], val, tl.float32), mask=m)
+
+                    for v in seq:
+                        out.fill_(-99.0)
+                        _fill_fp32[(1,)](out_ptr=out, n=n, val=v)
+                        torch.cuda.synchronize()
+                        arr = out.cpu().numpy()
+                        if v == 0.0:
+                            self.assertTrue(bool(np.all(arr == 0.0)))
+                            self.assertEqual(int(np.sum(np.signbit(arr))), n if np.signbit(v) else 0)
+                        elif v > 3.4028235e38:
+                            self.assertTrue(bool(np.all(np.isposinf(arr))))
+                        elif v < -3.4028235e38:
+                            self.assertTrue(bool(np.all(np.isneginf(arr))))
+                        else:
+                            np.testing.assert_allclose(arr, np.full((n,), np.float32(v), dtype=np.float32))
+
+    def test_torch_cuda_stream_with_warmed_fastplan(self):
+        """#18880 CP-6 in Torch-shim mode: warmed FastPlan respects torch.cuda.stream context."""
+        from jittor._runtime.fallback import forbid_backend_fallbacks
+
+        @triton.heuristics({"BLOCK": lambda args: 128})
+        @triton.jit
+        def _inc_k(x, y, n, BLOCK: tl.constexpr):
+            offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+            m = offs < n
+            tl.store(y + offs, tl.load(x + offs, mask=m, other=0.0) + 2.0, mask=m)
+
+        n = 128
+        x = torch.ones((n,), device="cuda", dtype=torch.float32)
+        y = torch.empty_like(x)
+        with forbid_backend_fallbacks():
+            for _ in range(3):
+                _inc_k[(1,)](x=x, y=y, n=n)
+            torch.cuda.synchronize()
+            s = torch.cuda.Stream()
+            with torch.cuda.stream(s):
+                x2 = x * 3.0
+                y2 = torch.empty_like(x2)
+                _inc_k[(1,)](x=x2, y=y2, n=n)
+            s.synchronize()
+            np.testing.assert_allclose(y2.cpu().numpy(), np.full((n,), 5.0, dtype=np.float32))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
