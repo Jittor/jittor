@@ -831,3 +831,92 @@ def test_storage_address_lazy_storage_view_acquires_worker_stream():
     if "NO_WORKER" in proc.stdout:
         pytest.skip("no core available to place the async worker on")
     assert "ASYNC_STORAGE_ADDR_LAZY_VIEW_OK" in proc.stdout
+
+
+
+_RECORD_STREAM_FIFO_MULTI_STREAM_SAFETY = r"""
+import numpy as np
+import jittor as jt
+import torch
+
+jt.flags.use_cuda = 1
+dev = torch.device("cuda:0")
+
+# 1. Multi-stream record_stream safety: establish explicit producer->consumer
+#    stream waits so s1 and s2 safely read `src`, record BOTH streams on `src`,
+#    drop `src`, and aggressively clobber same-sized allocations on default stream
+#    while s2 is still queued.
+s1 = torch.cuda.Stream(device=dev)
+s2 = torch.cuda.Stream(device=dev)
+big_a = torch.randn((1536, 1536), device=dev)
+big_b = torch.randn((1536, 1536), device=dev)
+torch.cuda.synchronize()
+
+for step in range(4):
+    src = torch.full((256, 256), float(step + 1), device=dev)
+    ready_ev = torch.cuda.Event()
+    ready_ev.record(torch.cuda.current_stream(dev))
+    with torch.cuda.stream(s1):
+        s1.wait_event(ready_ev)
+        out1 = src + 1.0
+        src.record_stream(s1)
+    with torch.cuda.stream(s2):
+        s2.wait_event(ready_ev)
+        tmp = torch.matmul(big_a, big_b)
+        tmp = torch.matmul(tmp, big_b)
+        out2 = src + 2.0 + tmp[:256, :256] * 0.0
+        src.record_stream(s2)
+    del src
+    clobbers = [torch.full((256, 256), -999.0, device=dev) for _ in range(8)]
+    torch.cuda.synchronize()
+    np.testing.assert_allclose(out1.cpu().numpy(), np.full((256, 256), float(step + 2), dtype=np.float32))
+    np.testing.assert_allclose(out2.cpu().numpy(), np.full((256, 256), float(step + 3), dtype=np.float32))
+    del clobbers, out1, out2, tmp
+
+# 2. Genuine cross-stream FIFO stress: allocate tensors on default stream
+#    (owner_stream != s2), synchronize producer->s2, consume + record_stream(s2),
+#    drop them so all 150 enter pending_event_queues, then churn default stream
+#    across 3 batches and verify tight bounded reserved VRAM (no leaked batches).
+jt.sync_all(True)
+jt.gc()
+res_baseline = None
+for batch in range(3):
+    tensors = [torch.full((4096,), float(batch + 1), device=dev) for _ in range(150)]
+    prod_ev = torch.cuda.Event()
+    prod_ev.record(torch.cuda.current_stream(dev))
+    with torch.cuda.stream(s2):
+        s2.wait_event(prod_ev)
+        busy = torch.matmul(big_a, big_b)
+        busy = torch.matmul(busy, big_b)
+        acc = torch.zeros((4096,), device=dev)
+        for t in tensors:
+            acc = acc + t
+            t.record_stream(s2)
+    del t, tensors
+    for _ in range(150):
+        x = torch.empty((8192,), device=dev)
+        del x
+    torch.cuda.synchronize()
+    np.testing.assert_allclose(acc.cpu().numpy(), np.full((4096,), float((batch + 1) * 150), dtype=np.float32))
+    del acc, busy
+    jt.sync_all(True)
+    jt.gc()
+    cur_res = torch.cuda.memory_reserved()
+    if res_baseline is None:
+        res_baseline = cur_res
+    else:
+        assert cur_res <= res_baseline + (4 << 20), (
+            f"VRAM grew across FIFO batches (batch={batch}): baseline={res_baseline}, cur={cur_res}"
+        )
+print(f"RECORD_STREAM_FIFO_OK res_baseline={res_baseline} cur_res={cur_res}")
+"""
+
+
+def test_record_stream_fifo_event_draining_and_multi_stream_correctness():
+    """Per-stream FIFO pending-event draining preserves multi-stream record_stream safety and bounds VRAM."""
+    proc = run_python_child(
+        ["-c", _RECORD_STREAM_FIFO_MULTI_STREAM_SAFETY],
+        env={"JITTOR_TORCH_SHIM": "1", "REAL_TORCH_SITE": ""},
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "RECORD_STREAM_FIFO_OK" in proc.stdout

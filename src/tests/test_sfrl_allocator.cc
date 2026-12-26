@@ -2256,4 +2256,310 @@ JIT_TEST(sfrl_compute_handoff_stream_readiness_and_fault_recovery) {
 #endif
 }
 
+
+// Regression for MC-12:
+// 1. Secondary per-stream intrusive trees (`CachingBlockPool::pop_block_for_stream`,
+//    `reindex_stream_block`, `free_all_cached_blocks(..., skip_stream_tagged=true)`)
+//    maintain exact best-fit parity with the global tree while skipping foreign-stream
+//    and `kStreamMulti` blocks without touching any tracked device/host telemetry slot.
+// 2. Per-stream FIFO `pending_event_queues` polls in O(active_streams) when fronts
+//    are busy, handles partial multi-stream completion, isolates failing event queries
+//    without head-of-line blocking (retiring on verified device sync), preserves mixed
+//    legacy + FIFO entries and fast-bin hits, and quarantines under `kStreamMulti`
+//    on backends without `event_query`.
+// 3. `CudaDualAllocator` issues 1-based non-zero IDs and reuses IDs after final free.
+JIT_TEST(sfrl_stream_index_best_fit_and_fifo_pending_events) {
+    // Part 1: White-box per-stream intrusive tree exact best-fit parity.
+    {
+        CachingBlockPool pool;
+        pool.enable_stream_index();
+        ASSERT(pool.stream_index_active);
+
+        const uint64 S1 = SFRLAllocator::owned_stream_tag(101);
+        const uint64 S2 = SFRLAllocator::owned_stream_tag(102);
+
+        auto make_blk = [&](size_t sz, size_t orig, uint64 tag, uintptr_t addr) {
+            auto* b = new CachingBlock(sz, orig, &pool, reinterpret_cast<void*>(addr));
+            b->owner_stream = tag;
+            pool.insert(b);
+            return b;
+        };
+
+        auto* b_s2_small = make_blk(512, 512, S2, 0x1000);
+        auto* b_multi    = make_blk(512, 512, SFRLAllocator::kStreamMulti, 0x2000);
+        auto* b_s1_big_o = make_blk(1024, 4096, S1, 0x3000);
+        auto* b_any_med  = make_blk(2048, 2048, SFRLAllocator::kStreamAny, 0x4000);
+        auto* b_s1_large = make_blk(4096, 4096, S1, 0x5000);
+
+        CachingBlock* got = pool.pop_block_for_stream(512, S1, 2048);
+        ASSERT(got == b_any_med);
+        delete got;
+
+        got = pool.pop_block_for_stream(512, S1, 0);
+        ASSERT(got == b_s1_big_o);
+        delete got;
+
+        got = pool.pop_block_for_stream(512, SFRLAllocator::kStreamMulti, 0);
+        ASSERT(got == nullptr);
+
+        b_s2_small->owner_stream = SFRLAllocator::kStreamAny;
+        pool.reindex_stream_block(b_s2_small);
+        got = pool.pop_block_for_stream(512, SFRLAllocator::kStreamMulti, 0);
+        ASSERT(got == b_s2_small);
+        delete got;
+
+        pool.erase(b_multi);
+        delete b_multi;
+        pool.erase(b_s1_large);
+        delete b_s1_large;
+        ASSERTop(pool.blocks.size(), ==, size_t(0));
+        ASSERTop(pool.any_stream_blocks.size(), ==, size_t(0));
+        ASSERTop(pool.tagged_stream_trees.size(), ==, size_t(0));
+    }
+
+    // Part 2: `free_all_cached_blocks(..., skip_stream_tagged=true)` using a
+    // genuinely untracked device slot (64 >= kPeakDevices, where slot() returns -1)
+    // so neither device-0 nor host (-1) telemetry counters are touched.
+    {
+        constexpr int kUntrackedDevice = 64;
+        FakeCudaAddressAllocator under;
+        CachingBlockPool pool;
+        pool.enable_stream_index();
+        const uint64 S1 = SFRLAllocator::owned_stream_tag(201);
+        size_t id1 = 0, id2 = 0;
+        void* p1 = under.alloc(1024, id1);
+        void* p2 = under.alloc(2048, id2);
+        auto* b_tagged = new CachingBlock(1024, 1024, &pool, p1);
+        b_tagged->allocation = id1;
+        b_tagged->owner_stream = S1;
+        auto* b_any = new CachingBlock(2048, 2048, &pool, p2);
+        b_any->allocation = id2;
+        b_any->owner_stream = SFRLAllocator::kStreamAny;
+        pool.insert(b_tagged);
+        pool.insert(b_any);
+
+        const size_t freed = pool.free_all_cached_blocks(&under, -1, kUntrackedDevice, true);
+        ASSERTop(freed, ==, size_t(2048));
+        ASSERTop(pool.blocks.size(), ==, size_t(1));
+        ASSERTop(pool.any_stream_blocks.size(), ==, size_t(0));
+        ASSERTop(under.live, ==, size_t(1));
+
+        b_tagged->owner_stream = SFRLAllocator::kStreamAny;
+        pool.reindex_stream_block(b_tagged);
+        const size_t freed2 = pool.free_all_cached_blocks(&under, -1, kUntrackedDevice, true);
+        ASSERTop(freed2, ==, size_t(1024));
+        ASSERTop(pool.blocks.size(), ==, size_t(0));
+        ASSERTop(under.live, ==, size_t(0));
+    }
+
+#ifdef HAS_ACCELERATOR
+    if (get_device_count() > 0) {
+        const auto& ops = backend_ops(accelerator_backend_id());
+        UserStreamResetGuard stream_guard(0);
+        if (ops.event_query != nullptr) {
+            FakeCudaAddressAllocator under;
+            SFRLAllocator pool;
+            pool.setup_unregistered(&under);
+            uint64 s1 = cuda_user_stream_create(0);
+            uint64 s2 = cuda_user_stream_create(0);
+            ASSERT(s1 != 0 && s2 != 0);
+            try {
+                // 3a. Busy front stops per-stream FIFO scan in O(active_streams) = 2 queries/poll,
+                //     partial multi-stream completion keeps blocks quarantined until BOTH finish,
+                //     and fast-bin hits incur 0 event queries while pending blocks exist.
+                constexpr size_t kN = 32;
+                std::vector<size_t> ids(kN);
+                std::vector<void*> ptrs(kN);
+                cuda_user_stream_set_current(0, s1);
+                for (size_t i = 0; i < kN; ++i) {
+                    ptrs[i] = pool.alloc(512, ids[i]);
+                    sfrl_record_block_stream(&pool, ids[i], s2);
+                }
+                for (size_t i = 0; i < kN; ++i) {
+                    pool.free(ptrs[i], 512, ids[i]);
+                }
+                ASSERTop(pool.pending_event_blocks.size(), ==, kN);
+                ASSERTop(pool.queued_pending_blocks, ==, kN);
+                ASSERTop(pool.pending_event_queues.size(), ==, size_t(2));
+                ASSERT(pool.small_blocks.stream_index_active);
+                ASSERT(pool.large_blocks.stream_index_active);
+
+                // Per-instance override: only intercepts events created by this test `pool`
+                // under `pool.mutex` (returns -1 for any unknown handle, zero interference
+                // with unrelated SFRL allocators).
+                static std::unordered_set<void*> s_q0_events;
+                static std::unordered_set<void*> s_q1_events;
+                static void* s_fail_event = nullptr;
+                static int s_mode = 0;
+                s_q0_events.clear();
+                s_q1_events.clear();
+                for (const auto& item : pool.pending_event_queues[0].events)
+                    s_q0_events.insert(item.event);
+                for (const auto& item : pool.pending_event_queues[1].events)
+                    s_q1_events.insert(item.event);
+                s_fail_event = nullptr;
+                s_mode = 0;
+
+                {
+                    std::lock_guard<std::recursive_mutex> lk(pool.mutex);
+                    pool.test_event_query_override = [](void* ev) -> int {
+                        if (!s_q0_events.count(ev) && !s_q1_events.count(ev)) return -1;
+                        if (s_fail_event && ev == s_fail_event) return 2;
+                        if (s_mode == 0) return 0;
+                        if (s_mode == 1) return s_q0_events.count(ev) ? 1 : 0;
+                        return 1;
+                    };
+                    pool.test_event_query_tracking = true;
+                    pool.test_event_query_count = 0;
+                    // 10 polls with both queues busy execute exactly 10 * 2 = 20 queries (NOT 10 * 64).
+                    for (int iter = 0; iter < 10; ++iter) {
+                        pool.process_pending_events_locked();
+                    }
+                    ASSERTop(pool.test_event_query_count, ==, uint64(20));
+                    ASSERTop(pool.pending_event_blocks.size(), ==, kN);
+                }
+
+                // Fast-bin hit on default stream must NOT trigger any event queries.
+                cuda_user_stream_set_current(0, 0);
+                size_t fb_id = 0;
+                void* fb_ptr = pool.alloc(1024, fb_id);
+                pool.free(fb_ptr, 1024, fb_id);
+                {
+                    std::lock_guard<std::recursive_mutex> lk(pool.mutex);
+                    pool.test_event_query_count = 0;
+                }
+                size_t fb_id2 = 0;
+                void* fb_ptr2 = pool.alloc(1024, fb_id2);
+                {
+                    std::lock_guard<std::recursive_mutex> lk(pool.mutex);
+                    ASSERTop(pool.test_event_query_count, ==, uint64(0));
+                }
+                ASSERT(fb_ptr2 == fb_ptr);
+                pool.free(fb_ptr2, 1024, fb_id2);
+
+                // Partial completion: q0 finishes while q1 stays busy -> all kN stay quarantined.
+                {
+                    std::lock_guard<std::recursive_mutex> lk(pool.mutex);
+                    s_mode = 1;
+                    pool.process_pending_events_locked();
+                    ASSERTop(pool.pending_event_queues.size(), ==, size_t(1));
+                    ASSERTop(pool.pending_event_blocks.size(), ==, kN);
+                    ASSERTop(pool.queued_pending_blocks, ==, kN);
+                }
+
+                // Create a balanced legacy pending block through `pool` itself (so segment
+                // allocation/release telemetry stays balanced), move it into
+                // `pending_event_blocks` with empty `pending_events`, and inject a
+                // front-event query failure on q1 while the remaining kN-1 events are ready.
+                size_t leg_id = 0;
+                void* leg_ptr = pool.alloc(2048, leg_id);
+                pool.free(leg_ptr, 2048, leg_id);
+                {
+                    std::lock_guard<std::recursive_mutex> lk(pool.mutex);
+                    pool.flush_fast_bin();
+                    CachingBlock* legacy_blk = pool.small_blocks.pop_block(2048);
+                    ASSERT(legacy_blk != nullptr);
+                    pool.unlink_stream_tagged_locked(legacy_blk);
+                    legacy_blk->in_pending_events = true;
+                    legacy_blk->owner_stream = SFRLAllocator::kStreamMulti;
+                    legacy_blk->pending_event_remaining = 0;
+                    legacy_blk->pending_events.clear();
+                    pool.pending_event_blocks.push_back(legacy_blk);
+
+                    s_fail_event = pool.pending_event_queues[0].events.front().event;
+                    s_mode = 2;
+                    pool.process_pending_events_locked();
+                    // All kN-1 healthy FIFO blocks + legacy block retired; only 1 failed block remains.
+                    ASSERTop(pool.pending_event_queues.size(), ==, size_t(0));
+                    ASSERTop(pool.queued_pending_blocks, ==, size_t(0));
+                    ASSERTop(pool.pending_event_blocks.size(), ==, size_t(1));
+                    ASSERT(pool.pending_event_blocks[0]->has_failed_pending_event);
+
+                    // Polling again without verified device sync stays fail-closed.
+                    pool.process_pending_events_locked();
+                    ASSERTop(pool.pending_event_blocks.size(), ==, size_t(1));
+                }
+
+                // Verified full-device sync retires the failed block cleanly.
+                {
+                    std::unique_lock<std::recursive_mutex> lk(pool.mutex);
+                    pool.sync_and_clear_stream_blocks(&lk);
+                    ASSERTop(pool.pending_event_blocks.size(), ==, size_t(0));
+                    // Uninstall per-instance override before stream teardown.
+                    pool.test_event_query_override = nullptr;
+                    pool.test_event_query_tracking = false;
+                }
+                s_q0_events.clear();
+                s_q1_events.clear();
+                s_fail_event = nullptr;
+            } catch (...) {
+                {
+                    std::lock_guard<std::recursive_mutex> lk(pool.mutex);
+                    pool.test_event_query_override = nullptr;
+                    pool.test_event_query_tracking = false;
+                }
+                cuda_user_stream_set_current(0, 0);
+                cuda_user_stream_destroy(0, s1);
+                cuda_user_stream_destroy(0, s2);
+                throw;
+            }
+            cuda_user_stream_set_current(0, 0);
+            cuda_user_stream_destroy(0, s1);
+            cuda_user_stream_destroy(0, s2);
+            pool.gc();
+            ASSERTop(under.live, ==, 0u);
+        } else {
+            // Backends without event_query (e.g. ACL): verify `kStreamMulti` quarantine
+            // blocks reuse on foreign streams until verified device sync.
+            FakeCudaAddressAllocator under;
+            SFRLAllocator pool;
+            pool.setup_unregistered(&under);
+            uint64 s1 = cuda_user_stream_create(0);
+            if (s1 != 0) {
+                cuda_user_stream_set_current(0, s1);
+                size_t id = 0;
+                void* ptr = pool.alloc(512, id);
+                sfrl_record_block_stream(&pool, id, 0);
+                pool.free(ptr, 512, id);
+                ASSERTop(pool.pending_event_blocks.size(), ==, size_t(0));
+                {
+                    std::lock_guard<std::recursive_mutex> lk(pool.mutex);
+                    pool.flush_fast_bin();
+                    CachingBlock* b = pool.small_blocks.blocks.first();
+                    ASSERT(b != nullptr);
+                    ASSERTop(b->owner_stream, ==, SFRLAllocator::kStreamMulti);
+                }
+                // Foreign stream (default stream) must NOT reuse the quarantined block pre-sync.
+                cuda_user_stream_set_current(0, 0);
+                size_t id2 = 0;
+                void* ptr2 = pool.alloc(512, id2);
+                ASSERT(ptr2 != ptr);
+                pool.free(ptr2, 512, id2);
+                cuda_user_stream_destroy(0, s1);
+                pool.gc();
+                ASSERTop(under.live, ==, 0u);
+            }
+        }
+
+        // Part 4: CudaDualAllocator issues non-zero 1-based IDs and recycles IDs after final free.
+        size_t first_id = 0;
+        void* first_ptr = cuda_dual_allocator.alloc(256, first_id);
+        ASSERT(first_ptr != nullptr);
+        ASSERTop(first_id, >=, size_t(1));
+        auto da = cuda_dual_allocator.get_dual_allocation(first_id);
+        ASSERT(da.device_ptr == first_ptr);
+        ASSERT(da.host_ptr != nullptr);
+        ASSERT(cuda_dual_allocator.share_with(256, first_id, 0));
+        cuda_dual_allocator.free(first_ptr, 256, first_id);
+        cuda_dual_allocator.free(first_ptr, 256, first_id);
+
+        size_t reused_id = 0;
+        void* reused_ptr = cuda_dual_allocator.alloc(256, reused_id);
+        ASSERT(reused_ptr != nullptr);
+        ASSERTop(reused_id, ==, first_id);
+        cuda_dual_allocator.free(reused_ptr, 256, reused_id);
+    }
+#endif
+}
+
 } // jittor
