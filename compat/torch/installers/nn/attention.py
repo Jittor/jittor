@@ -9,7 +9,9 @@ from jittor._runtime import dispatch as _dispatch_module
 from jittor.nn.backends import hooks as _backend_hooks
 from jittor.nn.functional._layout import peel_attention_qkv_views as _peel_attention_qkv_views
 from jittor.nn.functional.attention import (
+    _repeated_heads,
     causal_mask_rewrite,
+    padded_causal_mask_rewrite,
     scaled_dot_product_attention as _native_scaled_dot_product_attention,
     _scaled_dot_product_attention as _native_attention_dispatch,
     LAST_FUSED_KERNEL as _NATIVE_LAST_FUSED,
@@ -650,7 +652,7 @@ _STABLE_MISSES = frozenset((
 
 
 def _stock_fused_policy(q_shape, k_shape, v_shape, q_dtype, training, archs, *,
-                        grouped=False):
+                        grouped=False, dev_id=None):
     """Build stock CUDA fused-attention policy tables using already-loaded
     modules and object identity only (zero optional imports, zero custom
     predicate evaluation, zero hashing/``__eq__`` on arbitrary callables).
@@ -683,8 +685,12 @@ def _stock_fused_policy(q_shape, k_shape, v_shape, q_dtype, training, archs, *,
         and d <= getattr(f32_mod, "_MAX_HEAD_DIM", 256) and not deterministic
     )
     cudnn_admitted = (
-        cudnn_mod is not None and not training and q_dtype in ("float16", "bfloat16")
-        and getattr(cudnn_mod, "_state", {}).get("library", True) is not None
+        cudnn_mod is not None and q_dtype in ("float16", "bfloat16")
+        and not deterministic
+        and (not training or d >= 32)
+        and (getattr(cudnn_mod, "_state", {}).get("library", True) is not None
+             or (training and q_dtype == "bfloat16" and d == 128
+                 and cudnn_mod._fa2_ampere_ada_available(dev_id)))
     )
 
     if grouped:
@@ -816,7 +822,8 @@ def _select_stock_fused_route(query, key, value, q_shape, k_shape, v_shape,
             or q_dtype not in ("float32", "float16", "bfloat16")):
         return None
     policy = _stock_fused_policy(
-        q_shape, k_shape, v_shape, q_dtype, training, archs, grouped=grouped)
+        q_shape, k_shape, v_shape, q_dtype, training, archs, grouped=grouped,
+        dev_id=getattr(query, "device_id", -1))
     if policy is None:
         return None
     op, allowed, known, flash_mod, f32_mod, fp16_rope_dynamic, f32_stable = policy
@@ -963,14 +970,36 @@ def _scaled_dot_product_attention_body(query, key, value, attn_mask,
                                        dropout_p, is_causal, scale,
                                        enable_gqa, causal_alignment, backend,
                                        _decode_attempted=False):
-    if attn_mask is not None and causal_mask_rewrite(query, key, attn_mask, is_causal):
-        # The mask states exactly what `is_causal` states, and every backend
-        # runs the latter more cheaply: cuDNN one engine call instead of a
-        # score-sized bias. Decided here, before the flash hook and the native
-        # call, because either can answer first. `causal_mask_rewrite` keeps
-        # Ascend out of it: the verdict's host read defeats that backend's
-        # graph replay (35.5 -> 84 ms a qwen3 prefill, device 4.5 ms better).
-        attn_mask, is_causal = None, True
+    if attn_mask is not None:
+        if causal_mask_rewrite(query, key, attn_mask, is_causal):
+            # The mask states exactly what `is_causal` states, and every backend
+            # runs the latter more cheaply: cuDNN one engine call instead of a
+            # score-sized bias. Decided here, before the flash hook and the native
+            # call, because either can answer first. `causal_mask_rewrite` keeps
+            # Ascend out of it: the verdict's host read defeats that backend's
+            # graph replay (35.5 -> 84 ms a qwen3 prefill, device 4.5 ms better).
+            attn_mask, is_causal = None, True
+        elif (causal_alignment == "top_left"
+              and padded_causal_mask_rewrite(
+                  query, key, attn_mask, is_causal, value=value)):
+            # Static KV-cache prefill: keys at index >= Lq are masked out and
+            # [:Lq] is strictly lower-triangular. Unwrap any repeat_kv before
+            # slicing so GQA kernels read the compact KV prefix directly.
+            k_len = int(key.shape[-2])
+            if not enable_gqa:
+                rk, rv = _repeated_heads(key), _repeated_heads(value)
+                if (rk is not None and rv is not None and rk[1] == rv[1]
+                        and len(rk[0].shape) == 4 and len(rv[0].shape) == 4
+                        and int(rk[0].shape[-2]) == k_len
+                        and int(rv[0].shape[-2]) == k_len
+                        and int(rk[0].shape[1]) == int(rv[0].shape[1])
+                        and int(rk[0].shape[1]) > 0
+                        and int(query.shape[1]) % int(rk[0].shape[1]) == 0):
+                    key, value, enable_gqa = rk[0], rv[0], True
+            q_len = int(query.shape[-2])
+            key = key[:, :, :q_len, :]
+            value = value[:, :, :q_len, :]
+            attn_mask, is_causal = None, True
     cuda = _get_cuda_backends()
     flash_enabled = cuda.flash_sdp_enabled()
     efficient = cuda.mem_efficient_sdp_enabled()
@@ -1292,7 +1321,13 @@ def scaled_dot_product_attention(query, key, value, attn_mask=None,
                                         if direct is not None:
                                             if enable_gqa and (k_shape_t[-3] != q_shape_t[-3] or v_shape_t[-3] != q_shape_t[-3]):
                                                 out = None
-                                                if not training and q_dt == "bfloat16":
+                                                if training:
+                                                    fast_verified = getattr(direct, "_jt_fast_verified", None)
+                                                    if fast_verified is not None:
+                                                        out = fast_verified(
+                                                            query, key, value, is_causal, scale, True,
+                                                            q_shape_t, k_shape_t, False, q_dt_raw, 1, query.device_id)
+                                                elif q_dt == "bfloat16":
                                                     out = _try_fast_bf16_mma_fa2(
                                                         direct, query, key, value,
                                                         q_shape_t, k_shape_t, is_causal, scale, True)
@@ -1311,7 +1346,13 @@ def scaled_dot_product_attention(query, key, value, attn_mask=None,
                                                 else:
                                                     pq, pk, pv, pscale = query, key, value, scale
                                                 out = None
-                                                if not training and q_dt == "bfloat16":
+                                                if training:
+                                                    fast_verified = getattr(direct, "_jt_fast_verified", None)
+                                                    if fast_verified is not None:
+                                                        out = fast_verified(
+                                                            pq, pk, pv, is_causal, pscale, bool(enable_gqa),
+                                                            q_shape_t, k_shape_t, False, q_dt_raw, 1, query.device_id)
+                                                elif q_dt == "bfloat16":
                                                     out = _try_fast_bf16_mma_fa2(
                                                         direct, pq, pk, pv,
                                                         q_shape_t, k_shape_t, is_causal, pscale, bool(enable_gqa))
