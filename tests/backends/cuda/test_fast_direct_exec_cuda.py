@@ -1100,11 +1100,13 @@ def test_split_domain_dispatch_registration_and_reserved_slots():
     }
     assert expected_41 <= dispatched, f"missing registered CUDA slots: {expected_41 - dispatched}"
 
-    # Reserved Stage-0 slots resolve cleanly via backend_op(...) and decline (return None) while unregistered.
+    assert "sdpa" in dispatched
+    # Reserved Stage-0 slots resolve cleanly via backend_op(...) and decline (return None) on unsupported args or while unregistered.
     with jt.flag_scope(use_cuda=1):
         x = _cuda_var(np.ones((4, 4), dtype=np.float32), grad=False)
         for reserved in ("sdpa", "diag", "group_norm", "cross"):
-            assert reserved not in dispatched
+            if reserved != "sdpa":
+                assert reserved not in dispatched
             fn = backend_op(reserved)
             assert fn(x) is None
 

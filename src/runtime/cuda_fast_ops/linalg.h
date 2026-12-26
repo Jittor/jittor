@@ -13,3 +13,12 @@ void cuda_fast_dot_single_block(
 void cuda_fast_inner_2d(
     const void* a, const void* b, void* out,
     int64_t M, int64_t N, int64_t K, int dtype_id);
+
+bool cuda_fast_sdpa_fwd_supported(int dtype_id, int64_t D, int dev_id = -1);
+bool cuda_fast_sdpa_fwd(
+    const void* q, const void* k, const void* v, void* out,
+    int64_t B, int64_t Hq, int64_t Hkv, int64_t Lq, int64_t Lk, int64_t D,
+    int64_t q_sb, int64_t q_sh, int64_t q_ss,
+    int64_t k_sb, int64_t k_sh, int64_t k_ss,
+    int64_t v_sb, int64_t v_sh, int64_t v_ss,
+    int dtype_id, int is_causal, int seq_major_out, float scale);

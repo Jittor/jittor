@@ -370,6 +370,8 @@ include backends/cuda/ops/linalg/fast_dot_op.cc
 include backends/cuda/ops/linalg/fast_dot_op.h
 include backends/cuda/ops/linalg/fast_linalg_pair_op.cc
 include backends/cuda/ops/linalg/fast_linalg_pair_op.h
+include backends/cuda/ops/linalg/fast_sdpa_op.cc
+include backends/cuda/ops/linalg/fast_sdpa_op.h
 include backends/cuda/ops/linalg/linalg_dispatch.cc
 include backends/cuda/ops/nn/fast_cosine_sim_op.cc
 include backends/cuda/ops/nn/fast_cosine_sim_op.h
