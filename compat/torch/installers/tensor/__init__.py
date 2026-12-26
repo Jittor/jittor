@@ -1283,8 +1283,9 @@ class memory_format:
     pass
 
 
-def _nested_from_tensors(tensors, *a, layout=None, **k):
-    return _NestedTensor.from_tensors(tensors, ragged_idx=k.pop("ragged_idx", 1))
+def _nested_from_tensors(tensors, *a, layout=None, dtype=None, device=None, **k):
+    return _NestedTensor.from_tensors(
+        tensors, ragged_idx=k.pop("ragged_idx", 1), dtype=dtype, device=device)
 
 
 def _nested_from_jagged(values, offsets, *a, **k):

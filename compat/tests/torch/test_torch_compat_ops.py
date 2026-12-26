@@ -385,6 +385,24 @@ class TestGather(Base):
 
 
 class TestNestedTensor(Base):
+    def test_nested_tensor_row_dtype_and_device(self):
+        def body(dev):
+            rows = [[1, 2, 3], [1], [1, 2]]
+            with jt.flag_scope(backend_fallback="error"):
+                nested = torch.nested.nested_tensor(rows, device=dev)
+                self.assertEqual(nested.device.type, dev)
+                self.assertEqual(nested.dtype, torch.int64)
+                self.assertEqual([row.tolist() for row in nested.unbind()], rows)
+                for row in nested.unbind():
+                    self.assertIsInstance(row, torch.Tensor)
+                    self.assertEqual(row.device.type, dev)
+                    self.assertEqual(row.dtype, torch.int64)
+                converted = torch.nested.nested_tensor(rows, dtype=torch.float32, device=dev)
+                self.assertEqual(converted.dtype, torch.float32)
+                self.assertEqual(converted.device.type, dev)
+
+        both_devices(body)
+
     def test_nested_jagged_basic(self):
         def body(dev):
             items = [torch.arange(2), torch.arange(3) + 10, torch.arange(4) + 20]
