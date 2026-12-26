@@ -10,29 +10,37 @@ def _reduce_alias(native, input, dim=None, keepdim=False, *, axis=None,
                   keepdims=None, out=None):
     d = axis if axis is not None else dim
     kd = keepdims if keepdims is not None else keepdim
-    if d is None:
-        dims = tuple(range(input.ndim))
+    if type(d) is int and input.ndim > 0:
+        rank = input.ndim
+        if not -rank <= d < rank:
+            raise IndexError(
+                "Dimension out of range (expected to be in range of "
+                "[%d, %d], but got %d)" % (-rank, rank - 1, d))
+        result = native(input, d if d >= 0 else d + rank, keepdims=kd)
     else:
-        requested = d if isinstance(d, (tuple, list)) else (d,)
-        rank = max(input.ndim, 1)
-        dims = []
-        for value in requested:
-            value = operator.index(value)
-            if not -rank <= value < rank:
-                raise IndexError(
-                    "Dimension out of range (expected to be in range of "
-                    "[%d, %d], but got %d)" % (-rank, rank - 1, value))
-            value %= rank
-            if value in dims:
-                raise RuntimeError("dim %d appears multiple times in the list of dims" % value)
-            dims.append(value)
-        dims = tuple(dims)
-    # An empty explicit axis tuple performs no reduction in Torch. Native
-    # Jittor uses () for all axes, so handle this and scalar inputs separately.
-    if input.ndim == 0 or (d is not None and not dims):
-        result = input != 0
-    else:
-        result = native(input, dims, keepdims=kd)
+        if d is None:
+            dims = tuple(range(input.ndim))
+        else:
+            requested = d if isinstance(d, (tuple, list)) else (d,)
+            rank = max(input.ndim, 1)
+            dims = []
+            for value in requested:
+                value = operator.index(value)
+                if not -rank <= value < rank:
+                    raise IndexError(
+                        "Dimension out of range (expected to be in range of "
+                        "[%d, %d], but got %d)" % (-rank, rank - 1, value))
+                value %= rank
+                if value in dims:
+                    raise RuntimeError("dim %d appears multiple times in the list of dims" % value)
+                dims.append(value)
+            dims = tuple(dims)
+        # An empty explicit axis tuple performs no reduction in Torch. Native
+        # Jittor uses () for all axes, so handle this and scalar inputs separately.
+        if input.ndim == 0 or (d is not None and not dims):
+            result = input != 0
+        else:
+            result = native(input, dims, keepdims=kd)
     # Torch retains the legacy byte-mask result for uint8 inputs; every other
     # input dtype returns bool. Both the truth conversion and cast stay on device.
     if dtype_name(input.dtype) == "uint8":
@@ -441,7 +449,7 @@ def logsumexp(input, dim, keepdim=False):
         jt,
     )
     nd = input.ndim
-    dims_list = [dim] if isinstance(dim, int) else list(dim)
+    dims_list = [dim] if (isinstance(dim, int) and not isinstance(dim, bool)) else list(dim)
     if nd == 0:
         seen_0d = False
         for d in dims_list:

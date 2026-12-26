@@ -1,30 +1,31 @@
 """Torch tensor reductions ownership."""
 
-_CUDA_EAGER_VAR_STD = None
-_CUDA_EAGER_MINMAX = None
-_CUDA_EAGER_RED_PROBED = False
+from importlib import import_module as _import_module
+from jittor._runtime.dispatch import backend_op
+
+_BACKEND_ARG_REDUCE = backend_op("arg_reduce")
+_BACKEND_REDUCE_EXT = backend_op("reduce_ext")
+_OWNER = None
 
 
-def _probe_eager_red():
-    global _CUDA_EAGER_VAR_STD, _CUDA_EAGER_MINMAX, _CUDA_EAGER_RED_PROBED
-    if not _CUDA_EAGER_RED_PROBED:
-        import jittor as jt
-        _CUDA_EAGER_VAR_STD = getattr(jt.core, "_cuda_eager_var_std", None)
-        _CUDA_EAGER_MINMAX = getattr(jt.core, "_cuda_eager_minmax_dim", None)
-        _CUDA_EAGER_RED_PROBED = True
+def _get_owner():
+    global _OWNER
+    owner = _OWNER
+    if owner is None:
+        owner = _import_module(__package__)
+        _OWNER = owner
+    return owner
 
 def corrcoef(x, *args, **kwargs):
     """Return a CPU NumPy correlation matrix as a Jittor tensor."""
-    from importlib import import_module as _import_module
-    _owner = _import_module(__package__)
+    _owner = _get_owner()
     result = _owner.np.corrcoef(x.float32().numpy())
     return _owner.jt.array(_owner.np.ascontiguousarray(result))
 
 
 def broadcast_shapes(*shapes):
     """Return Torch-compatible broadcasted shape metadata."""
-    from importlib import import_module as _import_module
-    _owner = _import_module(__package__)
+    _owner = _get_owner()
     norm = [
         (int(shape),) if isinstance(shape, (int, _owner.np.integer))
         else tuple(int(dim) for dim in shape)
@@ -35,8 +36,7 @@ def broadcast_shapes(*shapes):
 
 def amax(input, dim=None, keepdim=False, keepdims=None, axis=None):
     """Return a values-only maximum reduction through the native owner."""
-    from importlib import import_module as _import_module
-    _owner = _import_module(__package__)
+    _owner = _get_owner()
     return _owner._NATIVE_AMAX(
         input, dim if axis is None else axis,
         keepdim=keepdim, keepdims=keepdims)
@@ -44,8 +44,7 @@ def amax(input, dim=None, keepdim=False, keepdims=None, axis=None):
 
 def amin(input, dim=None, keepdim=False, keepdims=None, axis=None):
     """Return a values-only minimum reduction through the native owner."""
-    from importlib import import_module as _import_module
-    _owner = _import_module(__package__)
+    _owner = _get_owner()
     return _owner._NATIVE_AMIN(
         input, dim if axis is None else axis,
         keepdim=keepdim, keepdims=keepdims)
@@ -53,15 +52,13 @@ def amin(input, dim=None, keepdim=False, keepdims=None, axis=None):
 
 def count_nonzero(input, dim=None):
     """Count non-zero entries through the native owner."""
-    from importlib import import_module as _import_module
-    _owner = _import_module(__package__)
+    _owner = _get_owner()
     return _owner._NATIVE_COUNT_NONZERO(input, dim)
 
 
 def _reduce_index(result):
     """Return only the index half of a Jittor arg-reduction, as int64."""
-    from importlib import import_module as _import_module
-    _owner = _import_module(__package__)
+    _owner = _get_owner()
     if isinstance(result, (tuple, list)):
         result = result[0]
     return result.int64()
@@ -76,8 +73,7 @@ def _try_fast_arg_reduce(jt, x, dim, keepdim, is_min):
     rows = x.numel() // x.shape[norm_dim]
     if rows < 8 and x.shape[norm_dim] > 16384:
         return None
-    from jittor._runtime.dispatch import backend_op
-    return backend_op("arg_reduce")(x, bool(is_min), bool(keepdim))
+    return _BACKEND_ARG_REDUCE(x, bool(is_min), bool(keepdim))
 
 
 def _try_fast_var_std(jt, x, dim, corr_val, kept, take_sqrt):
@@ -89,14 +85,12 @@ def _try_fast_var_std(jt, x, dim, corr_val, kept, take_sqrt):
     rows = x.numel() // x.shape[norm_dim]
     if rows < 8 and x.shape[norm_dim] > 65536:
         return None
-    from jittor._runtime.dispatch import backend_op
-    return backend_op("reduce_ext")(x, 1 if take_sqrt else 0, float(corr_val), bool(kept))
+    return _BACKEND_REDUCE_EXT(x, 1 if take_sqrt else 0, float(corr_val), bool(kept))
 
 
 def argmax(input, dim=None, keepdim=False, keepdims=None, axis=None):
     """Return the indices of the maxima, as Torch's ``argmax`` does."""
-    from importlib import import_module as _import_module
-    _owner = _import_module(__package__)
+    _owner = _get_owner()
     if axis is not None:
         dim = axis
     if keepdims is not None:
@@ -127,8 +121,7 @@ def argmax(input, dim=None, keepdim=False, keepdims=None, axis=None):
 
 def argmin(input, dim=None, keepdim=False, keepdims=None, axis=None):
     """Return the indices of the minima, as Torch's ``argmin`` does."""
-    from importlib import import_module as _import_module
-    _owner = _import_module(__package__)
+    _owner = _get_owner()
     if axis is not None:
         dim = axis
     if keepdims is not None:
@@ -159,8 +152,7 @@ def argmin(input, dim=None, keepdim=False, keepdims=None, axis=None):
 
 def _maxmin(which, x, *args, **kwargs):
     """Shared body of Torch's ``max``/``min``, which have three shapes."""
-    from importlib import import_module as _import_module
-    _owner = _import_module(__package__)
+    _owner = _get_owner()
     # jittor-internal callers use the `keepdims` kwarg (with an 's') and
     # expect values-only semantics; delegate straight to the native op so
     # we don't break jittor's own softmax/layernorm/etc.
@@ -228,22 +220,19 @@ def _maxmin(which, x, *args, **kwargs):
 def max(input, *args, **kwargs):
     """Return Torch's ``max``: a scalar, a ``(values, indices)`` pair, or a
     pairwise maximum, depending on how it was called."""
-    from importlib import import_module as _import_module
-    _owner = _import_module(__package__)
+    _owner = _get_owner()
     return _owner._maxmin("max", input, *args, **kwargs)
 
 
 def min(input, *args, **kwargs):
     """Return Torch's ``min``, in the same three shapes as ``max``."""
-    from importlib import import_module as _import_module
-    _owner = _import_module(__package__)
+    _owner = _get_owner()
     return _owner._maxmin("min", input, *args, **kwargs)
 
 
 def _correction_to_unbiased(unbiased, correction):
     """Collapse Torch's legacy ``unbiased=`` and modern ``correction=``."""
-    from importlib import import_module as _import_module
-    _owner = _import_module(__package__)
+    _owner = _get_owner()
     if correction is not None:
         return correction != 0
     if unbiased is not None:
@@ -270,8 +259,7 @@ def _multidim_var(input, dims, unbiased, keepdim, correction=None):
     directly from mean/sum (which DO accept a tuple) so every axis subset
     matches torch exactly, preserving correction/Bessel + keepdim semantics.
     """
-    from importlib import import_module as _import_module
-    _owner = _import_module(__package__)
+    _owner = _get_owner()
     dims = [int(d) % input.ndim for d in dims]
     mean = _owner.jt.mean(input, dims, keepdims=True)
     diff = input - mean
@@ -290,8 +278,7 @@ def _multidim_var(input, dims, unbiased, keepdim, correction=None):
 def var(input, dim=None, unbiased=None, keepdim=False, keepdims=None,
         correction=None, axis=None, **kwargs):
     """Return Torch's variance, unbiased unless told otherwise."""
-    from importlib import import_module as _import_module
-    _owner = _import_module(__package__)
+    _owner = _get_owner()
     if axis is not None:
         dim = axis
     corr_val = _resolve_correction(unbiased, correction, "var")

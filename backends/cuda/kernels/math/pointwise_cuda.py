@@ -7,7 +7,11 @@ dtype serves every tensor rank and shape, with exact analytical backward passes.
 import jittor as jt
 from jittor._core.dtypes import dtype_name as _dtype_name
 from jittor._core.var import device_scope_like
-from jittor._runtime.dispatch import register_kernel
+from jittor._runtime.dispatch import backend_op, register_kernel
+
+_BACKEND_UNARY_EXT = backend_op("unary_ext")
+_BACKEND_BINARY_EXT = backend_op("binary_ext")
+_BACKEND_REDUCE_EXT = backend_op("reduce_ext")
 
 
 _POINTWISE_CUDA_HEADER = r"""
@@ -400,6 +404,10 @@ def _dispatch_pw_unary(x, op_id, p0=0.0, p1=0.0):
             and jt.core.backend_op_impl_name("cuda", "unary_ext")
             and jt.core._can_fuse_lazy_unary_ext(x, _fast_op)):
         return None
+    if _fast_op is not None and dname in ("float32", "float16", "bfloat16"):
+        res = _BACKEND_UNARY_EXT(x, _fast_op, float(p0), float(p1), 0)
+        if res is not None:
+            return res
     if jt.flags.no_grad:
         return _pw_unary_fwd_code(x, op_id, p0, p1)
     return _PointwiseUnaryCuda(op_id, p0, p1)(x)
@@ -509,6 +517,10 @@ def _atan2_cuda(y, x):
     dname = _dtype_name(y.dtype)
     if dname not in ("float32", "float64", "float16", "bfloat16"):
         return None
+    if dname != "float64":
+        res = _BACKEND_BINARY_EXT(y, x, 1)
+        if res is not None:
+            return res
     if jt.flags.no_grad:
         return _atan2_fwd_code(y, x)
     return _Atan2Cuda()(y, x)
@@ -595,7 +607,7 @@ class _VarStdLastdimCuda(jt.Function):
 
 
 def _var_std_cuda(x, dim, correction, keepdim, take_sqrt):
-    if x.ndim < 2 or x.numel() == 0:
+    if x.ndim < 1 or x.numel() == 0:
         return None
     d = int(dim)
     if d < 0:
@@ -603,11 +615,17 @@ def _var_std_cuda(x, dim, correction, keepdim, take_sqrt):
     if d != x.ndim - 1:
         return None
     width = int(x.shape[-1])
-    rows = int(x.numel() // width)
-    if width < 2 or width > 2048 or rows < 8:
+    if width <= correction:
         return None
     dname = _dtype_name(x.dtype)
-    if dname not in ("float32", "float64", "float16", "bfloat16"):
+    if dname in ("float32", "float16", "bfloat16"):
+        res = _BACKEND_REDUCE_EXT(x, 1 if take_sqrt else 0, float(correction), bool(keepdim))
+        if res is not None:
+            return res
+    if dname != "float64":
+        return None
+    rows = int(x.numel() // width)
+    if x.ndim < 2 or width < 2 or width > 2048 or rows < 8:
         return None
     if jt.flags.no_grad:
         out, _, _ = _var_std_fwd_code(x, correction, take_sqrt, keepdim)
@@ -683,7 +701,7 @@ class _ProdLastdimCuda(jt.Function):
 
 
 def _prod_cuda(x, dim, keepdim):
-    if x.ndim < 2 or x.numel() == 0:
+    if x.ndim < 1 or x.numel() == 0:
         return None
     d = int(dim)
     if d < 0:
@@ -691,16 +709,20 @@ def _prod_cuda(x, dim, keepdim):
     if d != x.ndim - 1:
         return None
     width = int(x.shape[-1])
-    rows = int(x.numel() // width)
-    if width < 2 or width > 2048 or rows < 8:
+    if width <= 0:
         return None
     dname = _dtype_name(x.dtype)
-    if dname not in ("float32", "float64", "float16", "bfloat16", "int32", "int64"):
+    if dname in ("float32", "float16", "bfloat16", "int32", "int64"):
+        res = _BACKEND_REDUCE_EXT(x, 5, 0.0, bool(keepdim))
+        if res is not None:
+            return res
+    if dname != "float64":
+        return None
+    rows = int(x.numel() // width)
+    if x.ndim < 2 or width < 2 or width > 2048 or rows < 8:
         return None
     if jt.flags.no_grad:
         return _prod_fwd_code(x, keepdim)
-    if dname in ("int32", "int64"):
-        return None
     return _ProdLastdimCuda(keepdim)(x)
 
 
