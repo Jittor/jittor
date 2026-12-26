@@ -6,6 +6,7 @@ changing the compatibility semantics.
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 
 from functools import lru_cache
+from importlib import import_module as _import_module
 from typing import List, Tuple, Union
 
 import jittor as jt
@@ -35,6 +36,8 @@ from ..types import (
     SymBool, SymFloat, SymInt,
 )
 from ..core_install_api import bind_core_install_api
+from ..context import get_install_context
+from ..tensor_state import _CONTEXT_CACHE
 from ..generator import Generator as _Generator
 from ..nested import _TorchSize
 from ..fidelity import Fidelity, register_fidelity
@@ -241,8 +244,6 @@ _seed_sentinel = object()
 
 
 def _misc_context():
-    from ..context import get_install_context
-
     return get_install_context(jt)
 
 
@@ -1197,6 +1198,13 @@ def initial_seed():
 
 def is_tensor(value):
     return isinstance(value, _misc_context().state["Var"])
+
+
+_python_is_tensor = is_tensor
+if hasattr(jt.core, "_make_fast_is_tensor"):
+    # The native predicate reads this module's live jt and _CONTEXT_CACHE
+    # bindings and delegates misses and keyword calls to the Python owner.
+    is_tensor = jt.core._make_fast_is_tensor(_import_module(__name__))
 
 
 def numel(value):
