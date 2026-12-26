@@ -854,21 +854,38 @@ CachingBlock* CachingBlockPool::pop_block_max_origin(size_t size, size_t max_ori
     return nullptr;
 }
 
-CachingBlock* CachingBlockPool::pop_block_for_stream(
-        size_t size, uint64 cur_stream, size_t max_origin) {
-    auto find_in = [&](const IntrusiveStreamTree& tree) noexcept -> CachingBlock* {
+namespace {
+
+// Giant-stranding predicate used by `take_cached` to keep giant whole segments
+// intact below pressure so a small request does not strand >= half a huge buffer.
+static inline bool is_giant_stranding_split(
+        size_t seg_size, size_t aligned_req, size_t device_capacity) noexcept {
+    if (!device_capacity || seg_size <= aligned_req) return false;
+    const size_t slack = seg_size - aligned_req;
+    return slack >= seg_size / 2 && slack >= device_capacity / 32;
+}
+
+template <typename RejectFn>
+static CachingBlock* pop_block_for_stream_pred(
+        CachingBlockPool* pool, size_t size, uint64 cur_stream,
+        size_t max_origin, RejectFn&& reject) {
+    auto find_in = [&](const IntrusiveStreamTree& tree) -> CachingBlock* {
         CachingBlock* cur = tree.lower_bound(size);
-        if (max_origin == 0) return cur;
-        while (cur && cur->size <= max_origin) {
-            if (cur->origin_size <= max_origin) return cur;
+        while (cur) {
+            if (max_origin > 0) {
+                if (cur->size > max_origin) return nullptr;
+                if (cur->origin_size <= max_origin && !reject(cur)) return cur;
+            } else {
+                if (!reject(cur)) return cur;
+            }
             cur = IntrusiveStreamTree::next_node(cur);
         }
         return nullptr;
     };
-    CachingBlock* best = find_in(any_stream_blocks);
+    CachingBlock* best = find_in(pool->any_stream_blocks);
     if (cur_stream != SFRLAllocator::kStreamMulti
             && cur_stream != SFRLAllocator::kStreamAny) {
-        for (const auto& bucket : tagged_stream_trees) {
+        for (const auto& bucket : pool->tagged_stream_trees) {
             if (bucket.stream_tag == cur_stream) {
                 CachingBlock* own = find_in(bucket.tree);
                 if (own && (!best || IntrusiveBlockTree::less(own, best))) {
@@ -878,8 +895,17 @@ CachingBlock* CachingBlockPool::pop_block_for_stream(
             }
         }
     }
-    if (best) erase(best);
+    if (best) pool->erase(best);
     return best;
+}
+
+}  // namespace
+
+CachingBlock* CachingBlockPool::pop_block_for_stream(
+        size_t size, uint64 cur_stream, size_t max_origin) {
+    return pop_block_for_stream_pred(
+        this, size, cur_stream, max_origin,
+        [](const CachingBlock*) noexcept { return false; });
 }
 
 CachingBlock* SFRLAllocator::new_block(size_t size, size_t origin_size, CachingBlockPool* blocks, void* memory_ptr) {
@@ -1335,9 +1361,12 @@ void SFRLAllocator::trim_before_growing(size_t need, std::unique_lock<std::recur
     // SD1.5 VAE decode; the one that held more was BERT-base training, by
     // 42 MB of 3.9 GB.
     constexpr uint64 kTrimIdle = 16;
+    constexpr uint64 kTrimIdleCross = 64;
+    constexpr uint64 kTrimIdleSmall = 256;
     constexpr size_t kTrimFraction = 8;
     if (retain_free_segments || !sfrl_trim_before_grow || !is_cuda()
-            || capture_hold_active.load(std::memory_order_acquire)) return;
+            || capture_hold_active.load(std::memory_order_acquire)
+            || graph_capture_active()) return;
 #ifdef HAS_ACCELERATOR
     if (backend_ops(accelerator_backend_id()).execution.raw_free_is_synchronous)
         return;
@@ -1360,37 +1389,97 @@ void SFRLAllocator::trim_before_growing(size_t need, std::unique_lock<std::recur
         backend_ops(target.backend).memory_info(target.index, available, total);
         const size_t headroom = std::min(size_t(1) << 29, total / 32);
         if (available < need + headroom) {
-            release_cached(large_blocks, need + headroom - available, lock);
+            const size_t shortfall = need + headroom - available;
+            const size_t released = release_cached(large_blocks, (long long)shortfall, lock);
+            if (released < shortfall) {
+                release_cached(small_blocks, (long long)(shortfall - released), lock);
+            }
             return;
         }
     }
     #endif
-    if (used_memory + unused_memory + (int64)need <= held_high) return;
+    const int64 current_held = used_memory + unused_memory;
+    const int64 projected = current_held + (int64)need;
+    if (projected <= held_high) return;
+    const size_t overshoot = (size_t)(projected - held_high);
+    const size_t target_free = std::min(need, overshoot);
     const size_t cuda_large_seg = sfrl_large_block_size_device > 0
         ? size_t(sfrl_large_block_size_device) : 0;
     const bool need_shared = cuda_large_seg > 0 && need <= cuda_large_seg;
+    const bool trim_under_pressure = device_capacity
+        && size_t(projected) >= device_capacity / 3;
     size_t freed = 0;
     const uint64 cur_stream_tag = active_cuda_stream_tag();
+    auto stream_safe = [&](const CachingBlock* b) noexcept -> bool {
+        return b->owner_stream == kStreamAny
+            || (cur_stream_tag != kStreamMulti && b->owner_stream == cur_stream_tag);
+    };
+    auto release_whole = [&](CachingBlockPool& pool, CachingBlock* b) {
+        underlying->free((void*)b->memory_ptr, b->size, b->allocation);
+        if (PREDICT_BRANCH_NOT_TAKEN(memory_history_mode.load(std::memory_order_relaxed)))
+            memory_history_segment(mha_segment_free, device(), b->memory_ptr, b->size);
+        note_segment_released(device(), b);
+        freed += b->size;
+        unlink_stream_tagged_locked(b);
+        pool.erase(b);
+        recycle_block(b);
+    };
+    // Pass 1: conservative same-class trim on large_blocks (largest-first).
+    // Only strictly smaller same-class segments (`cur->size < need`) that
+    // cannot serve `need` are eligible (`kTrimFraction` avoids shredding tiny
+    // segments). Larger whole segments (`cur->size > need`) remain cached here
+    // only because `take_cached` intentionally preserved them intact (giant
+    // protection below pressure or whole-segment protection under pressure);
+    // never evicting larger segments makes Pass 1 + Pass 2 strictly acyclic by
+    // (tier, size), eliminating reciprocal steady-state alloc/free thrashing.
     auto& cached = large_blocks.blocks;
     CachingBlock* cur = cached.last();
-    while (cur && freed < need) {
+    while (cur && freed < target_free) {
         CachingBlock* prev = IntrusiveBlockTree::prev_node(cur);
         if (!cur->prev && !cur->next
-                && (cur->owner_stream == kStreamAny
-                    || (cur_stream_tag != kStreamMulti && cur->owner_stream == cur_stream_tag))
+                && stream_safe(cur)
                 && (cuda_large_seg == 0 || (cur->origin_size <= cuda_large_seg) == need_shared)
+                && cur->size < need
+                && alloc_count >= cur->freed_at
                 && alloc_count - cur->freed_at >= kTrimIdle
                 && cur->size * kTrimFraction >= need) {
-            underlying->free((void*)cur->memory_ptr, cur->size, cur->allocation);
-            if (PREDICT_BRANCH_NOT_TAKEN(memory_history_mode.load(std::memory_order_relaxed)))
-                memory_history_segment(mha_segment_free, device(), cur->memory_ptr, cur->size);
-            note_segment_released(device(), cur);
-            freed += cur->size;
-            unlink_stream_tagged_locked(cur);
-            large_blocks.erase(cur);
-            recycle_block(cur);
+            release_whole(large_blocks, cur);
         }
         cur = prev;
+    }
+    // Pass 2: under memory pressure (projected >= 1/3 device capacity), when a
+    // dedicated (>20 MiB) miss still grows past held_high, reclaim deep-idle
+    // whole segments strictly from lower tiers: shared-origin segments
+    // (`origin_size <= cuda_large_seg`, aged >= kTrimIdleCross), then dead
+    // small_blocks (aged >= kTrimIdleSmall). Dedicated-to-dedicated eviction
+    // remains exclusively in Pass 1 (enforcing `kTrimFraction`), keeping
+    // cross-class reclamation strictly acyclic (dedicated -> shared -> small).
+    if (freed < target_free && !need_shared && trim_under_pressure) {
+        if (cuda_large_seg > 0) {
+            cur = cached.last();
+            while (cur && freed < target_free) {
+                CachingBlock* prev = IntrusiveBlockTree::prev_node(cur);
+                if (!cur->prev && !cur->next
+                        && cur->origin_size <= cuda_large_seg
+                        && stream_safe(cur)
+                        && alloc_count >= cur->freed_at
+                        && alloc_count - cur->freed_at >= kTrimIdleCross) {
+                    release_whole(large_blocks, cur);
+                }
+                cur = prev;
+            }
+        }
+        CachingBlock* scur = small_blocks.blocks.last();
+        while (scur && freed < target_free) {
+            CachingBlock* sprev = IntrusiveBlockTree::prev_node(scur);
+            if (!scur->prev && !scur->next
+                    && stream_safe(scur)
+                    && alloc_count >= scur->freed_at
+                    && alloc_count - scur->freed_at >= kTrimIdleSmall) {
+                release_whole(small_blocks, scur);
+            }
+            scur = sprev;
+        }
     }
     if (!freed) return;
     unused_memory -= freed;
@@ -2216,23 +2305,67 @@ void* SFRLAllocator::alloc(size_t size, size_t& allocation) {
     auto take_cached = [&](bool allow_any_origin) -> CachingBlock* {
         const bool cur_filter = need_stream_filter();
         const bool cur_restrict = restrict_origin && !allow_any_origin;
+        // Populate device_capacity once outside the lookup predicate so
+        // `should_skip_whole` performs purely non-throwing arithmetic (never
+        // invoking potentially-throwing `memory_info` inside tree traversal).
+        #ifdef HAS_ACCELERATOR
+        const bool check_whole_skip = !allow_any_origin && !cur_restrict
+            && cuda_large_seg && !retain_free_segments
+            && blocks == &large_blocks
+            && !capture_hold_active.load(std::memory_order_acquire)
+            && !graph_capture_active();
+        if (check_whole_skip && !device_capacity) {
+            size_t available = 0;
+            auto target = allocation_device(this);
+            backend_ops(target.backend).memory_info(target.index, available, device_capacity);
+        }
+        const size_t cap_cached = device_capacity;
+        const bool held_under_pressure = cap_cached
+            && size_t(used_memory + unused_memory) >= cap_cached / 3;
+        #endif
+        // Shared candidate-rejection predicate across indexed stream, fallback
+        // stream, and ordinary lookups. Below pressure, giant-stranding
+        // protection is gated on `sfrl_trim_before_grow` so `=0` cleanly
+        // restores baseline below-pressure packing alongside disabling trim.
+        const size_t aligned_req = (size + LARGE_ALIGN_SIZE - 1) / LARGE_ALIGN_SIZE * LARGE_ALIGN_SIZE;
+        auto should_skip_whole = [&](const CachingBlock* cand) noexcept -> bool {
+            #ifdef HAS_ACCELERATOR
+            if (!check_whole_skip || !cap_cached
+                    || cand->prev || cand->next
+                    || cand->size < size
+                    || cand->size - size < LARGE_ALIGN_SIZE) {
+                return false;
+            }
+            if (held_under_pressure)
+                return true;
+            if (!sfrl_trim_before_grow)
+                return false;
+            return is_giant_stranding_split(cand->size, aligned_req, cap_cached);
+            #else
+            (void)cand;
+            (void)aligned_req;
+            return false;
+            #endif
+        };
         if (PREDICT_BRANCH_NOT_TAKEN(cur_filter)) {
             if (!PREDICT_BRANCH_NOT_TAKEN(!blocks->stream_index_active)) {
-                CachingBlock* candidate = blocks->pop_block_for_stream(
-                    size, cur_stream, cur_restrict ? cuda_large_seg : 0);
+                CachingBlock* candidate = pop_block_for_stream_pred(
+                    blocks, size, cur_stream, cur_restrict ? cuda_large_seg : 0,
+                    should_skip_whole);
                 if (candidate) unlink_stream_tagged_locked(candidate);
                 return candidate;
             }
             CachingBlock* candidate = blocks->blocks.lower_bound(size);
             while (candidate) {
+                if (cur_restrict && candidate->size > cuda_large_seg)
+                    return nullptr;
                 if (block_matches_stream(candidate)
-                        && (!cur_restrict || candidate->origin_size <= cuda_large_seg)) {
+                        && (!cur_restrict || candidate->origin_size <= cuda_large_seg)
+                        && !should_skip_whole(candidate)) {
                     blocks->erase(candidate);
                     unlink_stream_tagged_locked(candidate);
                     return candidate;
                 }
-                if (cur_restrict && candidate->size > cuda_large_seg)
-                    return nullptr;
                 candidate = IntrusiveBlockTree::next_node(candidate);
             }
             return nullptr;
@@ -2243,27 +2376,10 @@ void* SFRLAllocator::alloc(size_t size, size_t& allocation) {
             return candidate;
         }
         auto* candidate = blocks->blocks.lower_bound(size);
-        if (!candidate) return nullptr;
-        #ifdef HAS_ACCELERATOR
-        if (!allow_any_origin && cuda_large_seg && !retain_free_segments && blocks == &large_blocks
-                && candidate->size - size >= LARGE_ALIGN_SIZE
-                && !candidate->prev && !candidate->next
-                && !capture_hold_active.load(std::memory_order_acquire)) {
-            if (!device_capacity) {
-                size_t available = 0;
-                auto target = allocation_device(this);
-                backend_ops(target.backend).memory_info(target.index, available, device_capacity);
-            }
-            if (device_capacity && size_t(used_memory + unused_memory) >= device_capacity / 3) {
-                // Every later whole segment has at least as much slack.
-                // A split tail, however, is already pinned by a live neighbour.
-                do {
-                    candidate = IntrusiveBlockTree::next_node(candidate);
-                    if (!candidate) return nullptr;
-                } while (!candidate->prev && !candidate->next);
-            }
+        while (candidate && should_skip_whole(candidate)) {
+            candidate = IntrusiveBlockTree::next_node(candidate);
         }
-        #endif
+        if (!candidate) return nullptr;
         blocks->erase(candidate);
         unlink_stream_tagged_locked(candidate);
         return candidate;
