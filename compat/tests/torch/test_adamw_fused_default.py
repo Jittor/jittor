@@ -183,6 +183,28 @@ class TestAdamwFusedByDefault(unittest.TestCase):
 class TestCudaEagerFusedAdamw(unittest.TestCase):
     """Exercises the real un-overridden C++ multi-tensor CUDA eager AdamW path."""
 
+    def test_foreach_second_moment_matches_cuda_addcmul(self):
+        # Native FP32 CUDA mul_ then addcmul_. The second step distinguishes
+        # a fused accumulation from rounding the scaled square separately.
+        steps = (
+            ([5., .7, 7., -1.1], [.025, .00049, .049000002, .0012100001]),
+            ([.3, -15., 7., -5.], [.025065, .22548953, .097951, .026208792]),
+        )
+        with jt.runtime.scope(use_cuda=1, backend_fallback="error"):
+            for foreach, ready in ((None, True), (True, False)):
+                with self.subTest(foreach=foreach, ready=ready):
+                    p = torch.nn.Parameter(torch.ones(4, device="cuda"))
+                    opt = torch.optim.AdamW([p], foreach=foreach)
+                    for grad, expected in steps:
+                        g = torch.tensor(grad, device="cuda")
+                        p.grad = g if ready else g * 1.
+                        if ready:
+                            jt.sync_all(True)
+                        opt.step()
+                        v = opt.state[p]["exp_avg_sq"]
+                        self.assertEqual(v.device.type, "cuda")
+                        np.testing.assert_array_equal(v.cpu().numpy(), np.array(expected, np.float32))
+
     def test_eager_adamw_matches_per_param_across_dtypes_and_mixed_steps(self):
         rng = np.random.RandomState(123)
         from jittor._runtime.dispatch import override_kernel
