@@ -36,7 +36,8 @@ from ..types import (
 )
 from ..core_install_api import bind_core_install_api
 from ..generator import Generator as _Generator
-from ..nested import _TorchSize
+from ..nested import _NestedTensor, _TorchSize
+from ..context import get_install_context
 from ..fidelity import Fidelity, register_fidelity
 from ...diagnostics import EXPECTED, swallowed
 from ...transaction import set_flag
@@ -241,8 +242,6 @@ _seed_sentinel = object()
 
 
 def _misc_context():
-    from ..context import get_install_context
-
     return get_install_context(jt)
 
 
@@ -1196,7 +1195,9 @@ def initial_seed():
 
 
 def is_tensor(value):
-    return isinstance(value, _misc_context().state["Var"])
+    # The packed type is shared across installations. Dense Tensor types
+    # are installation-owned, so resolve the active one on every call.
+    return type(value) is _NestedTensor or isinstance(value, get_install_context(jt).state["Var"])
 
 
 def numel(value):
