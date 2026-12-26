@@ -3,15 +3,23 @@
 from collections import OrderedDict
 import math
 from threading import RLock
+import weakref
 
 import jittor as jt
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
+from jittor._core.var import device_scope_like as _device_scope_like
 from jittor._runtime.dispatch import dispatch_context, try_dispatch
 
 
 _CU_SEQLENS_CACHE = OrderedDict()
 _CU_SEQLENS_CACHE_LOCK = RLock()
 _CU_SEQLENS_CACHE_LIMIT = 128
+_VARLEN_META_CACHE = OrderedDict()
+_VARLEN_META_CACHE_LOCK = RLock()
+_VARLEN_META_CACHE_LIMIT = 64
+_VARLEN_META_CACHE_TOKEN = 0
+_VARLEN_DERIVED_VALUE_CACHE = OrderedDict()
+_VARLEN_DERIVED_VALUE_CACHE_LIMIT = 64
 _LEGACY_PUBLIC_NAMES = frozenset(
     (
         "MultiheadAttention",
@@ -155,6 +163,191 @@ def _restore_dense(value, shape):
     return value.reshape(shape + tuple(int(size) for size in value.shape[1:]))
 
 
+def _evict_varlen_cache_entry(cache, cache_key, token):
+    lock = _VARLEN_META_CACHE_LOCK
+    if lock is None or cache is None:
+        return
+    old_entry = None
+    with lock:
+        entry = cache.get(cache_key)
+        if entry is not None and entry[0] == token:
+            old_entry = cache.pop(cache_key, None)
+    if old_entry is not None:
+        for fin in old_entry[2]:
+            fin.detach()
+
+
+def _varlen_cache_allowed(ctx, is_tracing):
+    if is_tracing or jt.flags.keep_graph:
+        return False
+    core = jt.core
+    gc_active = getattr(core, "graph_capture_active", None)
+    if gc_active is not None and gc_active():
+        return False
+    sc_active = getattr(core, "_state_capture_active", None)
+    if sc_active is not None and sc_active():
+        return False
+    if ctx.backend in ("cuda", "rocm"):
+        get_stream = getattr(core, "_cuda_user_stream_get_current", None)
+        if get_stream is not None:
+            dev = int(ctx.device_id) if int(ctx.device_id) >= 0 else 0
+            if get_stream(dev) != 0:
+                return False
+            ambient_dev = int(jt.flags.device_id)
+            if ambient_dev >= 0 and ambient_dev != dev and get_stream(ambient_dev) != 0:
+                return False
+    return True
+
+
+def _varlen_var_snapshot(t):
+    if t is None:
+        return None, True
+    dtype_name = _jittor_dtype_name(t.dtype)
+    get_ver = getattr(t, "_step_guarded_storage_version", None)
+    ver = tuple(get_ver()) if get_ver is not None else ()
+    if ver:
+        return (
+            id(t),
+            t.var_ptr,
+            dtype_name,
+            ver,
+            int(t._storage_offset()),
+            tuple(int(s) for s in t._storage_strides()),
+            tuple(int(s) for s in t.shape),
+            int(t.device_id),
+            int(t.placement_backend),
+        ), True
+    saved_fn = getattr(t, "_saved_storage_version", None)
+    saved_ver = tuple(saved_fn()) if saved_fn is not None else ()
+    if t.is_finished:
+        layout = (
+            int(t._storage_offset()),
+            tuple(int(s) for s in t._storage_strides()),
+            tuple(int(s) for s in t.shape),
+        )
+    else:
+        layout = None
+    return (
+        id(t),
+        t.var_ptr,
+        dtype_name,
+        None,
+        saved_ver,
+        layout,
+        int(t.device_id),
+        int(t.placement_backend),
+    ), False
+
+
+def _build_varlen_meta_snapshot(ctx, orig_args, has_kv_meta, batch, max_q_i, max_kv_i,
+                                q_tok, kv_tok, h, hk, d):
+    sigs = []
+    guarded_flags = []
+    all_guarded = True
+    for t in orig_args:
+        sig, guarded = _varlen_var_snapshot(t)
+        sigs.append(sig)
+        guarded_flags.append(guarded)
+        if not guarded:
+            all_guarded = False
+    snapshot = (
+        ctx.backend,
+        int(ctx.device_id),
+        _active_device_key(),
+        tuple(sigs),
+        bool(has_kv_meta),
+        batch, max_q_i, max_kv_i, q_tok, kv_tok, h, hk, d,
+    )
+    return snapshot, all_guarded, tuple(guarded_flags)
+
+
+def _lookup_varlen_cache(cache, cache_key, orig_args):
+    stale_entry = None
+    with _VARLEN_META_CACHE_LOCK:
+        entry = cache.get(cache_key)
+        if entry is None:
+            return None
+        payload = entry[1]
+        resolved = []
+        valid = True
+        for item in payload:
+            if item[0] == 0:
+                resolved.append(orig_args[item[1]])
+            else:
+                _, dvar, dptr, dver = item
+                get_ver = getattr(dvar, "_step_guarded_storage_version", None)
+                if (get_ver is None
+                        or dvar.var_ptr != dptr
+                        or tuple(get_ver()) != dver
+                        or not dvar._storage_is_contiguous()):
+                    valid = False
+                    break
+                resolved.append(dvar)
+        if valid:
+            cache.move_to_end(cache_key)
+            return tuple(resolved)
+        stale_entry = cache.pop(cache_key, None)
+    if stale_entry is not None:
+        for fin in stale_entry[2]:
+            fin.detach()
+    return None
+
+
+def _store_varlen_cache(cache, limit, cache_key, orig_args, resolved_vars, supplied_vars):
+    global _VARLEN_META_CACHE_TOKEN
+    orig_idx_by_id = {}
+    for idx, t in enumerate(orig_args):
+        if t is not None and id(t) not in orig_idx_by_id:
+            orig_idx_by_id[id(t)] = idx
+    payload = []
+    for v in resolved_vars:
+        src_idx = orig_idx_by_id.get(id(v))
+        if src_idx is not None:
+            payload.append((0, src_idx))
+        else:
+            get_ver = getattr(v, "_step_guarded_storage_version", None)
+            if get_ver is None:
+                return
+            ver = get_ver()
+            if not ver or not v._storage_is_contiguous():
+                return
+            payload.append((1, v, v.var_ptr, tuple(ver)))
+    payload = tuple(payload)
+
+    unique_supplied = []
+    seen_ids = set()
+    for t in supplied_vars:
+        tid = id(t)
+        if tid not in seen_ids:
+            seen_ids.add(tid)
+            unique_supplied.append(t)
+
+    evicted = []
+    with _VARLEN_META_CACHE_LOCK:
+        _VARLEN_META_CACHE_TOKEN += 1
+        token = _VARLEN_META_CACHE_TOKEN
+        finalizers = []
+        try:
+            for t in unique_supplied:
+                fin = weakref.finalize(t, _evict_varlen_cache_entry, cache, cache_key, token)
+                fin.atexit = False
+                finalizers.append(fin)
+        except TypeError:
+            for fin in finalizers:
+                fin.detach()
+            return
+        old = cache.pop(cache_key, None)
+        if old is not None:
+            evicted.append(old)
+        cache[cache_key] = (token, payload, tuple(finalizers))
+        while len(cache) > limit:
+            _, old_val = cache.popitem(last=False)
+            evicted.append(old_val)
+    for old_entry in evicted:
+        for fin in old_entry[2]:
+            fin.detach()
+
+
 def varlen_scaled_dot_product_attention(
     q,
     k=None,
@@ -224,19 +417,6 @@ def varlen_scaled_dot_product_attention(
                 raise ValueError(f"{name} must be 1D with length >= {min_len}, got shape {tuple(tensor.shape)}")
             return tensor
 
-        if seq_lens_q is not None:
-            seq_lens_q = _require_int32_1d("seq_lens_q", seq_lens_q, 1)
-        if cu_seqlens_q is not None:
-            cu_seqlens_q = _require_int32_1d("cu_seqlens_q", cu_seqlens_q, 2)
-        if seq_lens_kv is not None:
-            seq_lens_kv = _require_int32_1d("seq_lens_kv", seq_lens_kv, 1)
-        if cu_seqlens_kv is not None:
-            cu_seqlens_kv = _require_int32_1d("cu_seqlens_kv", cu_seqlens_kv, 2)
-        if ragged_q is not None:
-            ragged_q = _require_int32_1d("ragged_q", ragged_q, 2)
-        if ragged_kv is not None:
-            ragged_kv = _require_int32_1d("ragged_kv", ragged_kv, 2)
-
         from jittor._runtime import step_capture
         is_tracing = step_capture.tracing()
         q_tok = int(q.shape[0])
@@ -251,19 +431,34 @@ def varlen_scaled_dot_product_attention(
         orig_rq = ragged_q
         orig_rkv = ragged_kv
 
-        batch = int(orig_sq.shape[0]) if orig_sq is not None else int(orig_cuq.shape[0]) - 1
-        if batch <= 0:
-            raise ValueError(f"native varlen SDPA requires positive batch size, got {batch}")
-        if orig_cuq is not None and int(orig_cuq.shape[0]) != batch + 1:
-            raise ValueError(f"cu_seqlens_q must have shape ({batch + 1},), got {tuple(orig_cuq.shape)}")
-        if orig_rq is not None and int(orig_rq.shape[0]) != batch + 1:
-            raise ValueError(f"ragged_q must have shape ({batch + 1},), got {tuple(orig_rq.shape)}")
-        if orig_skv is not None and int(orig_skv.shape[0]) != batch:
-            raise ValueError(f"seq_lens_kv must have shape ({batch},), got {tuple(orig_skv.shape)}")
-        if orig_cukv is not None and int(orig_cukv.shape[0]) != batch + 1:
-            raise ValueError(f"cu_seqlens_kv must have shape ({batch + 1},), got {tuple(orig_cukv.shape)}")
-        if orig_rkv is not None and int(orig_rkv.shape[0]) != batch + 1:
-            raise ValueError(f"ragged_kv must have shape ({batch + 1},), got {tuple(orig_rkv.shape)}")
+        def _validate_native_meta_structure():
+            if orig_sq is not None:
+                _require_int32_1d("seq_lens_q", orig_sq, 1)
+            if orig_cuq is not None:
+                _require_int32_1d("cu_seqlens_q", orig_cuq, 2)
+            if orig_skv is not None:
+                _require_int32_1d("seq_lens_kv", orig_skv, 1)
+            if orig_cukv is not None:
+                _require_int32_1d("cu_seqlens_kv", orig_cukv, 2)
+            if orig_rq is not None:
+                _require_int32_1d("ragged_q", orig_rq, 2)
+            if orig_rkv is not None:
+                _require_int32_1d("ragged_kv", orig_rkv, 2)
+
+            b = int(orig_sq.shape[0]) if orig_sq is not None else int(orig_cuq.shape[0]) - 1
+            if b <= 0:
+                raise ValueError(f"native varlen SDPA requires positive batch size, got {b}")
+            if orig_cuq is not None and int(orig_cuq.shape[0]) != b + 1:
+                raise ValueError(f"cu_seqlens_q must have shape ({b + 1},), got {tuple(orig_cuq.shape)}")
+            if orig_rq is not None and int(orig_rq.shape[0]) != b + 1:
+                raise ValueError(f"ragged_q must have shape ({b + 1},), got {tuple(orig_rq.shape)}")
+            if orig_skv is not None and int(orig_skv.shape[0]) != b:
+                raise ValueError(f"seq_lens_kv must have shape ({b},), got {tuple(orig_skv.shape)}")
+            if orig_cukv is not None and int(orig_cukv.shape[0]) != b + 1:
+                raise ValueError(f"cu_seqlens_kv must have shape ({b + 1},), got {tuple(orig_cukv.shape)}")
+            if orig_rkv is not None and int(orig_rkv.shape[0]) != b + 1:
+                raise ValueError(f"ragged_kv must have shape ({b + 1},), got {tuple(orig_rkv.shape)}")
+            return b
 
         # Pure argument semantics (independent of Python tensor object identity):
         # omitting all KV metadata selects the self-attention shorthand mirroring Q;
@@ -282,6 +477,10 @@ def varlen_scaled_dot_product_attention(
         if max_q_i <= 0 or max_kv_i <= 0:
             raise ValueError(f"max_seqlen_q/kv must be positive, got {max_q_i}, {max_kv_i}")
 
+        # Scalar conversions can themselves synchronize or invoke caller code.
+        eff_scale = (1.0 / math.sqrt(d)) if scale is None else float(scale)
+        causal = bool(is_causal)
+        batch = _validate_native_meta_structure()
         if orig_skv is None and orig_cukv is None and has_kv_meta:
             raise ValueError("seq_lens_kv or cu_seqlens_kv is required when ragged_kv is provided")
         if has_kv_meta and orig_rkv is None and orig_cukv is None and orig_rq is not None:
@@ -294,18 +493,19 @@ def varlen_scaled_dot_product_attention(
         if orig_rkv is None and kv_tok * kv_row >= (1 << 31) - 1:
             raise ValueError("packed KV element count exceeds cuDNN INT32 ragged offset range")
 
-        def _validate_native_meta_bundle():
-            supplied_map = {}
-            ordered = []
-            for t in (orig_sq, orig_cuq, orig_rq, orig_skv, orig_cukv, orig_rkv):
-                if t is not None and id(t) not in supplied_map:
-                    supplied_map[id(t)] = len(ordered)
-                    ordered.append(t)
-            fetched = jt.fetch_sync(ordered) if ordered else []
-            host_lists = [arr.reshape(-1).tolist() for arr in fetched]
+        orig_args = (orig_sq, orig_cuq, orig_rq, orig_skv, orig_cukv, orig_rkv)
+        supplied_vars = list({id(t): t for t in orig_args if t is not None}.values())
+
+        def _fetch_native_meta():
+            fetched = jt.fetch_sync(supplied_vars)
+            return {id(t): arr.reshape(-1).tolist() for t, arr in zip(supplied_vars, fetched)}
+
+        def _validate_native_meta_bundle(host_values=None):
+            if host_values is None:
+                host_values = _fetch_native_meta()
 
             def _vals(t):
-                return host_lists[supplied_map[id(t)]] if t is not None else None
+                return host_values[id(t)] if t is not None else None
 
             def _check_cu(name, vals, max_tok):
                 if vals[0] < 0 or vals[-1] > max_tok:
@@ -401,60 +601,222 @@ def varlen_scaled_dot_product_attention(
 
             _check_axis("query", sq_vals, rq_vals, max_q_i, q_row, q_tok * q_row)
             _check_axis("kv", skv_vals, rkv_vals, max_kv_i, kv_row, kv_tok * kv_row)
+            return sq_vals, skv_vals, rq_vals, rkv_vals
 
-        supplied_vars = [t for t in (orig_sq, orig_cuq, orig_rq, orig_skv, orig_cukv, orig_rkv) if t is not None]
-        if not is_tracing:
-            _validate_native_meta_bundle()
-        elif all(t.is_finished for t in supplied_vars):
-            def _sig(t):
-                if t is None:
-                    return None
-                ver = (
-                    tuple(t._step_guarded_storage_version())
-                    if hasattr(t, "_step_guarded_storage_version") else ()
+        ctx = dispatch_context(q)
+
+        def _snapshot():
+            return _build_varlen_meta_snapshot(
+                ctx, orig_args, has_kv_meta, batch, max_q_i, max_kv_i,
+                q_tok, kv_tok, h, hk, d,
+            )
+
+        cache_eligible = _varlen_cache_allowed(ctx, is_tracing)
+        resolved = False
+        store_spec = None
+        if cache_eligible:
+            before = _snapshot()
+            lookup_key, all_guarded, _ = before
+            if all_guarded:
+                cached_meta = _lookup_varlen_cache(_VARLEN_META_CACHE, lookup_key, orig_args)
+                if cached_meta is not None:
+                    if _snapshot() == before:
+                        seq_lens_q, seq_lens_kv, ragged_q, ragged_kv = cached_meta
+                        resolved = True
+                    else:
+                        batch = _validate_native_meta_structure()
+                        before = _snapshot()
+
+        if cache_eligible and not resolved:
+            # A lookup, host read or derived tensor sync can release the GIL.
+            # Retry once from the live inputs, without caching a raced call.
+            for attempt in range(2):
+                if attempt:
+                    seq_lens_q, seq_lens_kv, ragged_q, ragged_kv = orig_sq, orig_skv, orig_rq, orig_rkv
+                pending = [t for t in supplied_vars if not t.is_finished]
+                if pending:
+                    jt.sync(pending)
+                if pending or attempt:
+                    batch = _validate_native_meta_structure()
+                    before = _snapshot()
+
+                host_values = _fetch_native_meta()
+                # Check before indexing by batch. A rebind can shorten the arrays.
+                if _snapshot() != before:
+                    continue
+                sq_vals, skv_vals, rq_vals, rkv_vals = _validate_native_meta_bundle(host_values)
+                meta_key, all_guarded, guarded_flags = before
+                val_cache_hit = False
+                q_src = orig_cuq if orig_cuq is not None else (orig_sq if orig_sq is not None else orig_rq)
+                kv_src = (
+                    orig_cukv if orig_cukv is not None else
+                    (orig_skv if orig_skv is not None else
+                     (orig_rkv if orig_rkv is not None else
+                      (orig_rq if (not has_kv_meta and orig_rq is not None) else q_src)))
                 )
-                return (id(t), t.var_ptr, ver, int(t._storage_offset()), tuple(int(s) for s in t._storage_strides()))
+                need_sq = (orig_sq is None)
+                need_rq = (orig_rq is None)
+                need_skv = (orig_skv is None and orig_cukv is not None)
+                share_rkv_with_rq = (orig_rkv is None and orig_cukv is None and not has_kv_meta and hk == h)
+                need_rkv = (orig_rkv is None and not share_rkv_with_rq)
+                has_missing_derived = (need_sq or need_rq or need_skv or need_rkv)
 
-            native_key = (
-                "native_varlen_meta",
-                tuple(_sig(t) for t in (orig_sq, orig_cuq, orig_rq, orig_skv, orig_cukv, orig_rkv)),
-                batch, max_q_i, max_kv_i, q_tok, kv_tok, h, hk, d,
-            )
-            step_capture.validate_capture_leaves(
-                native_key, _validate_native_meta_bundle, watched_vars=supplied_vars
-            )
-        else:
-            step_capture.validate_refused_now(
-                "dynamic varlen attention metadata requires eager validation",
-                _validate_native_meta_bundle,
-            )
+                if not all_guarded and not has_missing_derived:
+                    # All dispatched values are already supplied. Keep the eager path.
+                    break
 
-        def _cumsum_offsets(lens):
-            cs64 = lens.int64().cumsum(0)
-            return jt.concat([jt.zeros((1,), dtype="int32"), cs64.int32()], dim=0)
+                # For unguarded / externally-visible inputs (which can be mutated
+                # via raw pointers or retained writable `.data` views without
+                # bumping `_saved_storage_version()`), never mix live unguarded
+                # dispatched tensors with host-derived offsets: materialize coherent
+                # private immutable copies of unguarded dispatched slots too and
+                # reuse them via `_VARLEN_DERIVED_VALUE_CACHE` on warm Tier 2 hits.
+                sq_unguarded = (orig_sq is not None and not guarded_flags[0])
+                rq_unguarded = (orig_rq is not None and not guarded_flags[2])
+                skv_unguarded = (orig_skv is not None and not guarded_flags[3])
+                rkv_unguarded = (orig_rkv is not None and not guarded_flags[5])
 
-        if seq_lens_q is None:
-            seq_lens_q = (cu_seqlens_q[1:] - cu_seqlens_q[:-1]).int32()
-        if ragged_q is None:
-            cu_q = cu_seqlens_q if cu_seqlens_q is not None else _cumsum_offsets(seq_lens_q)
-            ragged_q = (cu_q.int64() * q_row).int32()
+                mat_sq = need_sq or sq_unguarded
+                mat_rq = need_rq or rq_unguarded
+                share_skv_with_sq = (
+                    (orig_skv is None and orig_cukv is None)
+                    or (skv_unguarded and orig_skv is orig_sq)
+                )
+                mat_skv = need_skv or (skv_unguarded and not share_skv_with_sq)
+                share_rkv_with_rq_eff = (
+                    share_rkv_with_rq
+                    or (rkv_unguarded and orig_rkv is orig_rq)
+                )
+                mat_rkv = need_rkv or (rkv_unguarded and not share_rkv_with_rq_eff)
 
-        if seq_lens_kv is None:
-            if cu_seqlens_kv is not None:
-                seq_lens_kv = (cu_seqlens_kv[1:] - cu_seqlens_kv[:-1]).int32()
+                sq_src = orig_sq if orig_sq is not None else q_src
+                rq_src = orig_rq if orig_rq is not None else q_src
+                skv_src = orig_skv if orig_skv is not None else kv_src
+                rkv_src = orig_rkv if orig_rkv is not None else kv_src
+
+                if not all_guarded:
+                    val_key = (
+                        ctx.backend,
+                        int(ctx.device_id),
+                        _active_device_key(),
+                        tuple(
+                            None if t is None else (id(t), int(t.device_id), int(t.placement_backend))
+                            for t in orig_args
+                        ),
+                        (id(sq_src), int(sq_src.device_id), int(sq_src.placement_backend)),
+                        (id(rq_src), int(rq_src.device_id), int(rq_src.placement_backend)),
+                        (id(skv_src), int(skv_src.device_id), int(skv_src.placement_backend)),
+                        (id(rkv_src), int(rkv_src.device_id), int(rkv_src.placement_backend)),
+                        mat_sq, mat_rq, mat_skv, mat_rkv,
+                        share_skv_with_sq, share_rkv_with_rq_eff,
+                        tuple(sq_vals) if mat_sq else (),
+                        tuple(rq_vals) if mat_rq else (),
+                        tuple(skv_vals) if mat_skv else (),
+                        tuple(rkv_vals) if mat_rkv else (),
+                    )
+                    cached_val_meta = _lookup_varlen_cache(
+                        _VARLEN_DERIVED_VALUE_CACHE, val_key, orig_args
+                    )
+                    if cached_val_meta is not None:
+                        seq_lens_q, seq_lens_kv, ragged_q, ragged_kv = cached_val_meta
+                        val_cache_hit = True
+                if not val_cache_hit:
+                    newly_derived = []
+                    if mat_sq:
+                        with _device_scope_like(sq_src, prefer_reference=True):
+                            seq_lens_q = jt.array(sq_vals, dtype="int32")
+                        newly_derived.append((sq_src, seq_lens_q))
+                    if mat_rq:
+                        with _device_scope_like(rq_src, prefer_reference=True):
+                            ragged_q = jt.array(rq_vals, dtype="int32")
+                        newly_derived.append((rq_src, ragged_q))
+                    if share_skv_with_sq:
+                        seq_lens_kv = seq_lens_q
+                    elif mat_skv:
+                        with _device_scope_like(skv_src, prefer_reference=True):
+                            seq_lens_kv = jt.array(skv_vals, dtype="int32")
+                        newly_derived.append((skv_src, seq_lens_kv))
+                    if share_rkv_with_rq_eff:
+                        ragged_kv = ragged_q
+                    elif mat_rkv:
+                        with _device_scope_like(rkv_src, prefer_reference=True):
+                            ragged_kv = jt.array(rkv_vals, dtype="int32")
+                        newly_derived.append((rkv_src, ragged_kv))
+                    if newly_derived:
+                        # Materialize tiny derived metadata buffers now so downstream
+                        # backend metadata caches see finished guarded versions on call 1.
+                        if all(src is newly_derived[0][0] for src, _ in newly_derived):
+                            with _device_scope_like(newly_derived[0][0], prefer_reference=True):
+                                jt.sync([v for _, v in newly_derived])
+                        else:
+                            for src, dvar in newly_derived:
+                                with _device_scope_like(src, prefer_reference=True):
+                                    jt.sync([dvar])
+                if _snapshot() != before:
+                    continue
+                resolved = True
+                if not attempt and all_guarded:
+                    store_spec = (_VARLEN_META_CACHE, _VARLEN_META_CACHE_LIMIT, meta_key)
+                elif not attempt and not val_cache_hit:
+                    store_spec = (_VARLEN_DERIVED_VALUE_CACHE, _VARLEN_DERIVED_VALUE_CACHE_LIMIT, val_key)
+                break
             else:
-                seq_lens_kv = seq_lens_q
-        if ragged_kv is None:
-            if cu_seqlens_kv is not None:
-                ragged_kv = (cu_seqlens_kv.int64() * kv_row).int32()
-            elif not has_kv_meta:
-                if hk == h:
-                    ragged_kv = ragged_q
+                raise ValueError("native varlen SDPA metadata changed repeatedly during validation")
+
+        if not cache_eligible:
+            if not is_tracing:
+                _validate_native_meta_bundle()
+            elif all(t.is_finished for t in supplied_vars):
+                def _sig(t):
+                    if t is None:
+                        return None
+                    ver = (
+                        tuple(t._step_guarded_storage_version())
+                        if hasattr(t, "_step_guarded_storage_version") else ()
+                    )
+                    return (id(t), t.var_ptr, ver, int(t._storage_offset()), tuple(int(s) for s in t._storage_strides()))
+
+                native_key = (
+                    "native_varlen_meta",
+                    tuple(_sig(t) for t in orig_args),
+                    batch, max_q_i, max_kv_i, q_tok, kv_tok, h, hk, d,
+                )
+                step_capture.validate_capture_leaves(
+                    native_key, _validate_native_meta_bundle, watched_vars=supplied_vars
+                )
+            else:
+                step_capture.validate_refused_now(
+                    "dynamic varlen attention metadata requires eager validation",
+                    _validate_native_meta_bundle,
+                )
+
+        if not resolved:
+            def _cumsum_offsets(lens):
+                cs64 = lens.int64().cumsum(0)
+                return jt.concat([jt.zeros((1,), dtype="int32"), cs64.int32()], dim=0)
+
+            if seq_lens_q is None:
+                seq_lens_q = (cu_seqlens_q[1:] - cu_seqlens_q[:-1]).int32()
+            if ragged_q is None:
+                cu_q = cu_seqlens_q if cu_seqlens_q is not None else _cumsum_offsets(seq_lens_q)
+                ragged_q = (cu_q.int64() * q_row).int32()
+
+            if seq_lens_kv is None:
+                if cu_seqlens_kv is not None:
+                    seq_lens_kv = (cu_seqlens_kv[1:] - cu_seqlens_kv[:-1]).int32()
                 else:
-                    ragged_kv = ((ragged_q.int64() // q_row) * kv_row).int32()
-            else:
-                cu_kv = _cumsum_offsets(seq_lens_kv)
-                ragged_kv = (cu_kv.int64() * kv_row).int32()
+                    seq_lens_kv = seq_lens_q
+            if ragged_kv is None:
+                if cu_seqlens_kv is not None:
+                    ragged_kv = (cu_seqlens_kv.int64() * kv_row).int32()
+                elif not has_kv_meta:
+                    if hk == h:
+                        ragged_kv = ragged_q
+                    else:
+                        ragged_kv = ((ragged_q.int64() // q_row) * kv_row).int32()
+                else:
+                    cu_kv = _cumsum_offsets(seq_lens_kv)
+                    ragged_kv = (cu_kv.int64() * kv_row).int32()
 
         if is_tracing:
             derived_key = (
@@ -467,7 +829,6 @@ def varlen_scaled_dot_product_attention(
             )
             step_capture.mark_replay_validated(derived_key)
 
-        eff_scale = (1.0 / math.sqrt(d)) if scale is None else float(scale)
         out = try_dispatch(
             "nn.varlen_scaled_dot_product_attention",
             q, k, v,
@@ -475,14 +836,20 @@ def varlen_scaled_dot_product_attention(
             seq_lens_kv=seq_lens_kv,
             ragged_q=ragged_q,
             ragged_kv=ragged_kv,
-            max_seqlen_q=int(max_seqlen_q),
-            max_seqlen_kv=int(max_seqlen_kv),
+            max_seqlen_q=max_q_i,
+            max_seqlen_kv=max_kv_i,
             scale=eff_scale,
-            is_causal=bool(is_causal),
+            is_causal=causal,
         )
         if out is None:
             raise NotImplementedError(
                 "native varlen_scaled_dot_product_attention is not supported for this device/input"
+            )
+        if store_spec is not None and _varlen_cache_allowed(ctx, is_tracing) and _snapshot() == before:
+            _store_varlen_cache(
+                *store_spec, orig_args,
+                (seq_lens_q, seq_lens_kv, ragged_q, ragged_kv),
+                supplied_vars,
             )
         return out
     if k is None:
