@@ -3061,4 +3061,826 @@ void cuda_fast_cross_entropy_fused_bwd(
     checkCudaErrors(cudaGetLastError());
 }
 
+
+// =========================================================================
+// Precompiled Single-Path NCHW GroupNorm Forward & Backward (FP32/FP16/BF16)
+// Single-pass register-cached vectorized forward + 2-pass L1/L2 vectorized
+// forward + scalar generic fallback + exact half-ULP-preserving backward.
+// CUB-free warp-shuffle Welford with median3 finite reference + 1 recenter.
+// =========================================================================
+namespace {
+
+struct GnWelford {
+    float n;
+    float mean;
+    float m2;
+};
+
+__device__ __forceinline__ float gn_median3_finite(float a, float b, float c) {
+    float fa = isfinite(a) ? a : 0.0f;
+    float fb = isfinite(b) ? b : 0.0f;
+    float fc = isfinite(c) ? c : 0.0f;
+    return fmaxf(fminf(fa, fb), fminf(fmaxf(fa, fb), fc));
+}
+
+__device__ __forceinline__ GnWelford gn_welford_combine(GnWelford a, GnWelford b) {
+    if (b.n == 0.0f) return a;
+    if (a.n == 0.0f) return b;
+    float n = a.n + b.n;
+    float delta = b.mean - a.mean;
+    return GnWelford{n, a.mean + delta * (b.n / n), a.m2 + b.m2 + delta * delta * a.n * (b.n / n)};
+}
+
+template <int THREADS>
+__device__ __forceinline__ void gn_block_welford_mr(
+    GnWelford local, float eps, float& m_off, float& rstd
+) {
+    constexpr int WARPS = THREADS >> 5;
+    __shared__ float s_n[WARPS];
+    __shared__ float s_m[WARPS];
+    __shared__ float s_m2[WARPS];
+    __shared__ float s_out_m;
+    __shared__ float s_out_r;
+    const int lane = threadIdx.x & 31;
+    const int wid = threadIdx.x >> 5;
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        GnWelford other;
+        other.n = __shfl_down_sync(0xffffffffu, local.n, offset);
+        other.mean = __shfl_down_sync(0xffffffffu, local.mean, offset);
+        other.m2 = __shfl_down_sync(0xffffffffu, local.m2, offset);
+        local = gn_welford_combine(local, other);
+    }
+    if (lane == 0) {
+        s_n[wid] = local.n;
+        s_m[wid] = local.mean;
+        s_m2[wid] = local.m2;
+    }
+    __syncthreads();
+    if (wid == 0) {
+        GnWelford w = (lane < WARPS) ? GnWelford{s_n[lane], s_m[lane], s_m2[lane]}
+                                     : GnWelford{0.0f, 0.0f, 0.0f};
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            if (offset < WARPS) {
+                GnWelford other;
+                other.n = __shfl_down_sync(0xffffffffu, w.n, offset);
+                other.mean = __shfl_down_sync(0xffffffffu, w.mean, offset);
+                other.m2 = __shfl_down_sync(0xffffffffu, w.m2, offset);
+                w = gn_welford_combine(w, other);
+            }
+        }
+        if (lane == 0) {
+            float var = w.n > 0.0f ? (w.m2 / w.n) : 0.0f;
+            if (var < 0.0f) var = 0.0f;
+            s_out_m = w.mean;
+            s_out_r = rsqrtf(var + eps);
+        }
+    }
+    __syncthreads();
+    m_off = s_out_m;
+    rstd = s_out_r;
+}
+
+__device__ __forceinline__ float gn_apply_act(float v, int act_kind) {
+    if (act_kind == 0) return v;
+    if (act_kind == 1) return v / (1.0f + ::expf(-v));
+    if (act_kind == 2) return v > 0.0f ? v : 0.0f;
+    return 1.0f / (1.0f + ::expf(-v));
+}
+
+__device__ __forceinline__ float gn_apply_act_grad(float dy, float pre, int act_kind) {
+    if (act_kind == 0) return dy;
+    if (act_kind == 1) {
+        if (isfinite(pre)) {
+            if (pre <= -88.0f) return 0.0f;
+            if (pre >= 88.0f) return dy;
+        }
+        float sig = 1.0f / (1.0f + ::expf(-pre));
+        return dy * (sig * (1.0f + pre * (1.0f - sig)));
+    }
+    if (act_kind == 2) return pre > 0.0f ? dy : 0.0f;
+    float sig = 1.0f / (1.0f + ::expf(-pre));
+    return dy * (sig * (1.0f - sig));
+}
+
+template <int DTYPE>
+__device__ __forceinline__ float gn_load_f32(const void* p, int64_t idx) {
+    if constexpr (DTYPE == 0) return static_cast<const float*>(p)[idx];
+    else if constexpr (DTYPE == 1) return fp16_bits_to_f32(static_cast<const uint16_t*>(p)[idx]);
+    else return bf16_bits_to_f32(static_cast<const uint16_t*>(p)[idx]);
+}
+
+template <int DTYPE>
+__device__ __forceinline__ void gn_store_f32(void* p, int64_t idx, float v) {
+    if constexpr (DTYPE == 0) static_cast<float*>(p)[idx] = v;
+    else if constexpr (DTYPE == 1) static_cast<uint16_t*>(p)[idx] = f32_to_fp16_bits(v);
+    else static_cast<uint16_t*>(p)[idx] = f32_to_bf16_bits(v);
+}
+
+template <int DTYPE>
+__device__ __forceinline__ float2 gn_u32_to_f2(uint32_t u) {
+    if constexpr (DTYPE == 1) {
+        return __half22float2(__halves2half2(
+            __ushort_as_half(static_cast<unsigned short>(u & 0xffffu)),
+            __ushort_as_half(static_cast<unsigned short>(u >> 16))));
+    } else {
+        return __bfloat1622float2(__halves2bfloat162(
+            __ushort_as_bfloat16(static_cast<unsigned short>(u & 0xffffu)),
+            __ushort_as_bfloat16(static_cast<unsigned short>(u >> 16))));
+    }
+}
+
+template <int DTYPE>
+__device__ __forceinline__ uint32_t gn_f2_to_u32(float a, float b) {
+    if constexpr (DTYPE == 1) {
+        __half2 h = __floats2half2_rn(a, b);
+        return static_cast<uint32_t>(__half_as_ushort(__low2half(h)))
+            | (static_cast<uint32_t>(__half_as_ushort(__high2half(h))) << 16);
+    } else {
+        __nv_bfloat162 h = __floats2bfloat162_rn(a, b);
+        return static_cast<uint32_t>(__bfloat16_as_ushort(__low2bfloat16(h)))
+            | (static_cast<uint32_t>(__bfloat16_as_ushort(__high2bfloat16(h))) << 16);
+    }
+}
+
+__device__ __forceinline__ void gn_accum4(GnWelford& local, float d0, float d1, float d2, float d3) {
+    float bm = 0.25f * ((d0 + d1) + (d2 + d3));
+    float e0 = d0 - bm, e1 = d1 - bm, e2 = d2 - bm, e3 = d3 - bm;
+    float bm2 = (e0 * e0 + e1 * e1) + (e2 * e2 + e3 * e3);
+    local = gn_welford_combine(local, GnWelford{4.0f, bm, bm2});
+}
+
+// Single-pass register-cached vectorized NCHW GroupNorm forward
+template <int DTYPE, int THREADS, int KMAX>
+__global__ __launch_bounds__(THREADS, (THREADS == 512 ? 2 : 4)) void k_gn_fwd_vec_reg(
+    const void* __restrict__ xp,
+    const void* __restrict__ wp,
+    const void* __restrict__ bp,
+    void* __restrict__ yp,
+    float* __restrict__ mean_out,
+    float* __restrict__ rstd_out,
+    int64_t rows, int64_t G, int64_t cpg, int64_t spatial,
+    float eps, float w_scalar, float b_scalar, int act_kind
+) {
+    using VecT = typename std::conditional<DTYPE == 0, float4, uint4>::type;
+    constexpr int VEC = (DTYPE == 0) ? 4 : 8;
+    const int64_t plane_v = spatial / VEC;
+    const int64_t vec_items = cpg * plane_v;
+    const int64_t group_size = cpg * spatial;
+    __shared__ float s_w[256];
+    __shared__ float s_b[256];
+    const bool use_smem = (cpg <= 256);
+
+    for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
+        const int64_t c_base = (row % G) * cpg;
+        const int64_t base = row * group_size;
+        const VecT* __restrict__ xg = reinterpret_cast<const VecT*>(
+            static_cast<const char*>(xp) + base * (DTYPE == 0 ? 4 : 2));
+        VecT* __restrict__ yg = reinterpret_cast<VecT*>(
+            static_cast<char*>(yp) + base * (DTYPE == 0 ? 4 : 2));
+
+        if (use_smem) {
+            for (int lc = threadIdx.x; lc < cpg; lc += THREADS) {
+                s_w[lc] = wp ? gn_load_f32<DTYPE>(wp, c_base + lc) : w_scalar;
+                s_b[lc] = bp ? gn_load_f32<DTYPE>(bp, c_base + lc) : b_scalar;
+            }
+        }
+        float ref = gn_median3_finite(
+            gn_load_f32<DTYPE>(xp, base),
+            gn_load_f32<DTYPE>(xp, base + (group_size >> 1)),
+            gn_load_f32<DTYPE>(xp, base + group_size - 1));
+
+        VecT cache[KMAX];
+        #pragma unroll
+        for (int k = 0; k < KMAX; ++k) {
+            int64_t idx = static_cast<int64_t>(threadIdx.x) + static_cast<int64_t>(k) * THREADS;
+            if (idx < vec_items) cache[k] = xg[idx];
+        }
+
+        float m_off = 0.0f, r = 0.0f;
+        for (int pass = 0; pass < 2; ++pass) {
+            GnWelford local{0.0f, 0.0f, 0.0f};
+            #pragma unroll
+            for (int k = 0; k < KMAX; ++k) {
+                int64_t idx = static_cast<int64_t>(threadIdx.x) + static_cast<int64_t>(k) * THREADS;
+                if (idx < vec_items) {
+                    if constexpr (DTYPE == 0) {
+                        float4 raw = cache[k];
+                        gn_accum4(local, raw.x - ref, raw.y - ref, raw.z - ref, raw.w - ref);
+                    } else {
+                        uint4 raw = cache[k];
+                        float2 p0 = gn_u32_to_f2<DTYPE>(raw.x);
+                        float2 p1 = gn_u32_to_f2<DTYPE>(raw.y);
+                        gn_accum4(local, p0.x - ref, p0.y - ref, p1.x - ref, p1.y - ref);
+                        float2 p2 = gn_u32_to_f2<DTYPE>(raw.z);
+                        float2 p3 = gn_u32_to_f2<DTYPE>(raw.w);
+                        gn_accum4(local, p2.x - ref, p2.y - ref, p3.x - ref, p3.y - ref);
+                    }
+                }
+            }
+            gn_block_welford_mr<THREADS>(local, eps, m_off, r);
+            if (pass == 0 && fabsf(m_off) * r > 1.0f && isfinite(m_off) && isfinite(ref + m_off)) {
+                ref += m_off;
+                __syncthreads();
+            } else {
+                break;
+            }
+        }
+        if (threadIdx.x == 0 && mean_out && rstd_out) {
+            mean_out[2 * row] = ref;
+            mean_out[2 * row + 1] = m_off;
+            rstd_out[row] = r;
+        }
+        #pragma unroll
+        for (int k = 0; k < KMAX; ++k) {
+            int64_t idx = static_cast<int64_t>(threadIdx.x) + static_cast<int64_t>(k) * THREADS;
+            if (idx < vec_items) {
+                int lc = (plane_v == 1) ? static_cast<int>(idx) : static_cast<int>(idx / plane_v);
+                float w = use_smem ? s_w[lc] : (wp ? gn_load_f32<DTYPE>(wp, c_base + lc) : w_scalar);
+                float b = use_smem ? s_b[lc] : (bp ? gn_load_f32<DTYPE>(bp, c_base + lc) : b_scalar);
+                if constexpr (DTYPE == 0) {
+                    float4 raw = cache[k];
+                    yg[idx] = make_float4(
+                        gn_apply_act(fmaf(((raw.x - ref) - m_off) * r, w, b), act_kind),
+                        gn_apply_act(fmaf(((raw.y - ref) - m_off) * r, w, b), act_kind),
+                        gn_apply_act(fmaf(((raw.z - ref) - m_off) * r, w, b), act_kind),
+                        gn_apply_act(fmaf(((raw.w - ref) - m_off) * r, w, b), act_kind));
+                } else {
+                    uint4 raw = cache[k];
+                    uint4 out_raw;
+                    float2 p = gn_u32_to_f2<DTYPE>(raw.x);
+                    out_raw.x = gn_f2_to_u32<DTYPE>(
+                        gn_apply_act(fmaf(((p.x - ref) - m_off) * r, w, b), act_kind),
+                        gn_apply_act(fmaf(((p.y - ref) - m_off) * r, w, b), act_kind));
+                    p = gn_u32_to_f2<DTYPE>(raw.y);
+                    out_raw.y = gn_f2_to_u32<DTYPE>(
+                        gn_apply_act(fmaf(((p.x - ref) - m_off) * r, w, b), act_kind),
+                        gn_apply_act(fmaf(((p.y - ref) - m_off) * r, w, b), act_kind));
+                    p = gn_u32_to_f2<DTYPE>(raw.z);
+                    out_raw.z = gn_f2_to_u32<DTYPE>(
+                        gn_apply_act(fmaf(((p.x - ref) - m_off) * r, w, b), act_kind),
+                        gn_apply_act(fmaf(((p.y - ref) - m_off) * r, w, b), act_kind));
+                    p = gn_u32_to_f2<DTYPE>(raw.w);
+                    out_raw.w = gn_f2_to_u32<DTYPE>(
+                        gn_apply_act(fmaf(((p.x - ref) - m_off) * r, w, b), act_kind),
+                        gn_apply_act(fmaf(((p.y - ref) - m_off) * r, w, b), act_kind));
+                    yg[idx] = out_raw;
+                }
+            }
+        }
+        if (row + gridDim.x < rows) __syncthreads();
+    }
+}
+
+// Two-pass L1/L2 vectorized NCHW GroupNorm forward (arbitrary group size)
+template <int DTYPE>
+__global__ __launch_bounds__(256) void k_gn_fwd_vec_2pass(
+    const void* __restrict__ xp,
+    const void* __restrict__ wp,
+    const void* __restrict__ bp,
+    void* __restrict__ yp,
+    float* __restrict__ mean_out,
+    float* __restrict__ rstd_out,
+    int64_t rows, int64_t G, int64_t cpg, int64_t spatial,
+    float eps, float w_scalar, float b_scalar, int act_kind
+) {
+    using VecT = typename std::conditional<DTYPE == 0, float4, uint4>::type;
+    constexpr int VEC = (DTYPE == 0) ? 4 : 8;
+    const int64_t plane_v = spatial / VEC;
+    const int64_t vec_items = cpg * plane_v;
+    const int64_t group_size = cpg * spatial;
+
+    for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
+        const int64_t c_base = (row % G) * cpg;
+        const int64_t base = row * group_size;
+        const VecT* __restrict__ xg = reinterpret_cast<const VecT*>(
+            static_cast<const char*>(xp) + base * (DTYPE == 0 ? 4 : 2));
+        VecT* __restrict__ yg = reinterpret_cast<VecT*>(
+            static_cast<char*>(yp) + base * (DTYPE == 0 ? 4 : 2));
+
+        float ref = gn_median3_finite(
+            gn_load_f32<DTYPE>(xp, base),
+            gn_load_f32<DTYPE>(xp, base + (group_size >> 1)),
+            gn_load_f32<DTYPE>(xp, base + group_size - 1));
+
+        float m_off = 0.0f, r = 0.0f;
+        for (int pass = 0; pass < 2; ++pass) {
+            GnWelford local{0.0f, 0.0f, 0.0f};
+            for (int64_t idx = threadIdx.x; idx < vec_items; idx += 256) {
+                if constexpr (DTYPE == 0) {
+                    float4 raw = xg[idx];
+                    gn_accum4(local, raw.x - ref, raw.y - ref, raw.z - ref, raw.w - ref);
+                } else {
+                    uint4 raw = xg[idx];
+                    float2 p0 = gn_u32_to_f2<DTYPE>(raw.x);
+                    float2 p1 = gn_u32_to_f2<DTYPE>(raw.y);
+                    gn_accum4(local, p0.x - ref, p0.y - ref, p1.x - ref, p1.y - ref);
+                    float2 p2 = gn_u32_to_f2<DTYPE>(raw.z);
+                    float2 p3 = gn_u32_to_f2<DTYPE>(raw.w);
+                    gn_accum4(local, p2.x - ref, p2.y - ref, p3.x - ref, p3.y - ref);
+                }
+            }
+            gn_block_welford_mr<256>(local, eps, m_off, r);
+            if (pass == 0 && fabsf(m_off) * r > 1.0f && isfinite(m_off) && isfinite(ref + m_off)) {
+                ref += m_off;
+                __syncthreads();
+            } else {
+                break;
+            }
+        }
+        if (threadIdx.x == 0 && mean_out && rstd_out) {
+            mean_out[2 * row] = ref;
+            mean_out[2 * row + 1] = m_off;
+            rstd_out[row] = r;
+        }
+        for (int64_t lc = 0; lc < cpg; ++lc) {
+            float w = wp ? gn_load_f32<DTYPE>(wp, c_base + lc) : w_scalar;
+            float b = bp ? gn_load_f32<DTYPE>(bp, c_base + lc) : b_scalar;
+            const VecT* __restrict__ xc = xg + lc * plane_v;
+            VecT* __restrict__ yc = yg + lc * plane_v;
+            for (int64_t j = threadIdx.x; j < plane_v; j += 256) {
+                if constexpr (DTYPE == 0) {
+                    float4 raw = xc[j];
+                    yc[j] = make_float4(
+                        gn_apply_act(fmaf(((raw.x - ref) - m_off) * r, w, b), act_kind),
+                        gn_apply_act(fmaf(((raw.y - ref) - m_off) * r, w, b), act_kind),
+                        gn_apply_act(fmaf(((raw.z - ref) - m_off) * r, w, b), act_kind),
+                        gn_apply_act(fmaf(((raw.w - ref) - m_off) * r, w, b), act_kind));
+                } else {
+                    uint4 raw = xc[j];
+                    uint4 out_raw;
+                    float2 p = gn_u32_to_f2<DTYPE>(raw.x);
+                    out_raw.x = gn_f2_to_u32<DTYPE>(
+                        gn_apply_act(fmaf(((p.x - ref) - m_off) * r, w, b), act_kind),
+                        gn_apply_act(fmaf(((p.y - ref) - m_off) * r, w, b), act_kind));
+                    p = gn_u32_to_f2<DTYPE>(raw.y);
+                    out_raw.y = gn_f2_to_u32<DTYPE>(
+                        gn_apply_act(fmaf(((p.x - ref) - m_off) * r, w, b), act_kind),
+                        gn_apply_act(fmaf(((p.y - ref) - m_off) * r, w, b), act_kind));
+                    p = gn_u32_to_f2<DTYPE>(raw.z);
+                    out_raw.z = gn_f2_to_u32<DTYPE>(
+                        gn_apply_act(fmaf(((p.x - ref) - m_off) * r, w, b), act_kind),
+                        gn_apply_act(fmaf(((p.y - ref) - m_off) * r, w, b), act_kind));
+                    p = gn_u32_to_f2<DTYPE>(raw.w);
+                    out_raw.w = gn_f2_to_u32<DTYPE>(
+                        gn_apply_act(fmaf(((p.x - ref) - m_off) * r, w, b), act_kind),
+                        gn_apply_act(fmaf(((p.y - ref) - m_off) * r, w, b), act_kind));
+                    yc[j] = out_raw;
+                }
+            }
+        }
+        if (row + gridDim.x < rows) __syncthreads();
+    }
+}
+
+// Generic scalar NCHW GroupNorm forward (any spatial size / alignment)
+template <int DTYPE>
+__global__ __launch_bounds__(256) void k_gn_fwd_scalar(
+    const void* __restrict__ xp,
+    const void* __restrict__ wp,
+    const void* __restrict__ bp,
+    void* __restrict__ yp,
+    float* __restrict__ mean_out,
+    float* __restrict__ rstd_out,
+    int64_t rows, int64_t G, int64_t cpg, int64_t spatial,
+    float eps, float w_scalar, float b_scalar, int act_kind
+) {
+    const int64_t group_size = cpg * spatial;
+    for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
+        const int64_t c_base = (row % G) * cpg;
+        const int64_t base = row * group_size;
+        float ref = gn_median3_finite(
+            gn_load_f32<DTYPE>(xp, base),
+            gn_load_f32<DTYPE>(xp, base + (group_size >> 1)),
+            gn_load_f32<DTYPE>(xp, base + group_size - 1));
+        float m_off = 0.0f, r = 0.0f;
+        for (int pass = 0; pass < 2; ++pass) {
+            GnWelford local{0.0f, 0.0f, 0.0f};
+            int64_t idx = threadIdx.x;
+            for (; idx + 768 < group_size; idx += 1024) {
+                float d0 = gn_load_f32<DTYPE>(xp, base + idx) - ref;
+                float d1 = gn_load_f32<DTYPE>(xp, base + idx + 256) - ref;
+                float d2 = gn_load_f32<DTYPE>(xp, base + idx + 512) - ref;
+                float d3 = gn_load_f32<DTYPE>(xp, base + idx + 768) - ref;
+                gn_accum4(local, d0, d1, d2, d3);
+            }
+            for (; idx < group_size; idx += 256) {
+                float d = gn_load_f32<DTYPE>(xp, base + idx) - ref;
+                local.n += 1.0f;
+                float delta = d - local.mean;
+                local.mean += delta / local.n;
+                local.m2 += delta * (d - local.mean);
+            }
+            gn_block_welford_mr<256>(local, eps, m_off, r);
+            if (pass == 0 && fabsf(m_off) * r > 1.0f && isfinite(m_off) && isfinite(ref + m_off)) {
+                ref += m_off;
+                __syncthreads();
+            } else {
+                break;
+            }
+        }
+        if (threadIdx.x == 0 && mean_out && rstd_out) {
+            mean_out[2 * row] = ref;
+            mean_out[2 * row + 1] = m_off;
+            rstd_out[row] = r;
+        }
+        for (int64_t lc = 0; lc < cpg; ++lc) {
+            float w = wp ? gn_load_f32<DTYPE>(wp, c_base + lc) : w_scalar;
+            float b = bp ? gn_load_f32<DTYPE>(bp, c_base + lc) : b_scalar;
+            const int64_t c_off = base + lc * spatial;
+            for (int64_t j = threadIdx.x; j < spatial; j += 256) {
+                float d = gn_load_f32<DTYPE>(xp, c_off + j) - ref;
+                gn_store_f32<DTYPE>(yp, c_off + j,
+                    gn_apply_act(fmaf((d - m_off) * r, w, b), act_kind));
+            }
+        }
+        if (row + gridDim.x < rows) __syncthreads();
+    }
+}
+
+// Backward pass 1: per-(n, c) plane sums of d_pre and d_pre * xhat
+template <int DTYPE, bool BLOCK_MODE>
+__global__ __launch_bounds__(256) void k_gn_bwd_plane_sums(
+    const void* __restrict__ dyp,
+    const void* __restrict__ xp,
+    const void* __restrict__ wp,
+    const void* __restrict__ bp,
+    const float* __restrict__ mean,
+    const float* __restrict__ rstd,
+    float* __restrict__ plane_sums,
+    int64_t planes, int64_t C, int64_t spatial, int64_t G, int64_t cpg,
+    float w_scalar, float b_scalar, int act_kind
+) {
+    using VecT = typename std::conditional<DTYPE == 0, float4, uint4>::type;
+    constexpr int VEC = (DTYPE == 0) ? 4 : 8;
+    __shared__ float s_a[8];
+    __shared__ float s_b[8];
+
+    const int lane = threadIdx.x & 31;
+    const int wid = threadIdx.x >> 5;
+    const int64_t start_plane = BLOCK_MODE ? static_cast<int64_t>(blockIdx.x)
+                                           : (static_cast<int64_t>(blockIdx.x) * 8 + wid);
+    const int64_t step_plane = BLOCK_MODE ? static_cast<int64_t>(gridDim.x)
+                                          : (static_cast<int64_t>(gridDim.x) * 8);
+    const int tid_local = BLOCK_MODE ? threadIdx.x : lane;
+    const int stride_local = BLOCK_MODE ? 256 : 32;
+    const bool can_vec = ((spatial % VEC) == 0)
+        && (((reinterpret_cast<uintptr_t>(dyp) | reinterpret_cast<uintptr_t>(xp)) & 15u) == 0u);
+    const int64_t plane_v = spatial / VEC;
+
+    for (int64_t plane = start_plane; plane < planes; plane += step_plane) {
+        const int64_t n = plane / C;
+        const int64_t c = plane - n * C;
+        const int64_t row = n * G + (c / cpg);
+        const float ref = mean[2 * row];
+        const float m_off = mean[2 * row + 1];
+        const float r = rstd[row];
+        const float w = wp ? gn_load_f32<DTYPE>(wp, c) : w_scalar;
+        const float b = bp ? gn_load_f32<DTYPE>(bp, c) : b_scalar;
+        const int64_t base = plane * spatial;
+        float sum_a = 0.0f, sum_b = 0.0f;
+
+        if (can_vec) {
+            const VecT* __restrict__ gv = reinterpret_cast<const VecT*>(
+                static_cast<const char*>(dyp) + base * (DTYPE == 0 ? 4 : 2));
+            const VecT* __restrict__ xv = reinterpret_cast<const VecT*>(
+                static_cast<const char*>(xp) + base * (DTYPE == 0 ? 4 : 2));
+            for (int64_t j = tid_local; j < plane_v; j += stride_local) {
+                if constexpr (DTYPE == 0) {
+                    float4 g = gv[j], x = xv[j];
+                    float h0 = ((x.x - ref) - m_off) * r, h1 = ((x.y - ref) - m_off) * r;
+                    float h2 = ((x.z - ref) - m_off) * r, h3 = ((x.w - ref) - m_off) * r;
+                    float d0 = gn_apply_act_grad(g.x, fmaf(h0, w, b), act_kind);
+                    float d1 = gn_apply_act_grad(g.y, fmaf(h1, w, b), act_kind);
+                    float d2 = gn_apply_act_grad(g.z, fmaf(h2, w, b), act_kind);
+                    float d3 = gn_apply_act_grad(g.w, fmaf(h3, w, b), act_kind);
+                    sum_a += (d0 + d1) + (d2 + d3);
+                    sum_b += (d0 * h0 + d1 * h1) + (d2 * h2 + d3 * h3);
+                } else {
+                    uint4 g = gv[j], x = xv[j];
+                    float2 g0 = gn_u32_to_f2<DTYPE>(g.x), g1 = gn_u32_to_f2<DTYPE>(g.y);
+                    float2 g2 = gn_u32_to_f2<DTYPE>(g.z), g3 = gn_u32_to_f2<DTYPE>(g.w);
+                    float2 x0 = gn_u32_to_f2<DTYPE>(x.x), x1 = gn_u32_to_f2<DTYPE>(x.y);
+                    float2 x2 = gn_u32_to_f2<DTYPE>(x.z), x3 = gn_u32_to_f2<DTYPE>(x.w);
+                    float h0 = ((x0.x - ref) - m_off) * r, h1 = ((x0.y - ref) - m_off) * r;
+                    float h2 = ((x1.x - ref) - m_off) * r, h3 = ((x1.y - ref) - m_off) * r;
+                    float h4 = ((x2.x - ref) - m_off) * r, h5 = ((x2.y - ref) - m_off) * r;
+                    float h6 = ((x3.x - ref) - m_off) * r, h7 = ((x3.y - ref) - m_off) * r;
+                    float d0 = gn_apply_act_grad(g0.x, fmaf(h0, w, b), act_kind);
+                    float d1 = gn_apply_act_grad(g0.y, fmaf(h1, w, b), act_kind);
+                    float d2 = gn_apply_act_grad(g1.x, fmaf(h2, w, b), act_kind);
+                    float d3 = gn_apply_act_grad(g1.y, fmaf(h3, w, b), act_kind);
+                    float d4 = gn_apply_act_grad(g2.x, fmaf(h4, w, b), act_kind);
+                    float d5 = gn_apply_act_grad(g2.y, fmaf(h5, w, b), act_kind);
+                    float d6 = gn_apply_act_grad(g3.x, fmaf(h6, w, b), act_kind);
+                    float d7 = gn_apply_act_grad(g3.y, fmaf(h7, w, b), act_kind);
+                    sum_a += ((d0 + d1) + (d2 + d3)) + ((d4 + d5) + (d6 + d7));
+                    sum_b += ((d0 * h0 + d1 * h1) + (d2 * h2 + d3 * h3))
+                           + ((d4 * h4 + d5 * h5) + (d6 * h6 + d7 * h7));
+                }
+            }
+        } else {
+            for (int64_t j = tid_local; j < spatial; j += stride_local) {
+                float h = ((gn_load_f32<DTYPE>(xp, base + j) - ref) - m_off) * r;
+                float d = gn_apply_act_grad(gn_load_f32<DTYPE>(dyp, base + j), fmaf(h, w, b), act_kind);
+                sum_a += d;
+                sum_b += d * h;
+            }
+        }
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            sum_a += __shfl_down_sync(0xffffffffu, sum_a, o);
+            sum_b += __shfl_down_sync(0xffffffffu, sum_b, o);
+        }
+        if constexpr (BLOCK_MODE) {
+            if (lane == 0) { s_a[wid] = sum_a; s_b[wid] = sum_b; }
+            __syncthreads();
+            if (wid == 0) {
+                float va = (lane < 8) ? s_a[lane] : 0.0f;
+                float vb = (lane < 8) ? s_b[lane] : 0.0f;
+                #pragma unroll
+                for (int o = 4; o > 0; o >>= 1) {
+                    va += __shfl_down_sync(0xffffffffu, va, o);
+                    vb += __shfl_down_sync(0xffffffffu, vb, o);
+                }
+                if (lane == 0) {
+                    plane_sums[plane] = va;
+                    plane_sums[planes + plane] = vb;
+                }
+            }
+            if (plane + step_plane < planes) __syncthreads();
+        } else {
+            if (lane == 0) {
+                plane_sums[plane] = sum_a;
+                plane_sums[planes + plane] = sum_b;
+            }
+        }
+    }
+}
+
+// Backward pass 2: compute dw[c], db[c], and per-group coef_a/coef_b
+template <int DTYPE>
+__global__ __launch_bounds__(256) void k_gn_bwd_finish(
+    const float* __restrict__ plane_sums,
+    const void* __restrict__ wp,
+    void* __restrict__ dwp,
+    void* __restrict__ dbp,
+    float* __restrict__ coef,
+    int64_t N, int64_t C, int64_t G, int64_t cpg, int64_t group_size,
+    float w_scalar
+) {
+    const int64_t planes = N * C;
+    const int64_t rows = N * G;
+    const int64_t tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+
+    if (dwp || dbp) {
+        for (int64_t c = tid; c < C; c += stride) {
+            float sa = 0.0f, sb = 0.0f;
+            for (int64_t n = 0; n < N; ++n) {
+                int64_t slot = n * C + c;
+                sa += plane_sums[slot];
+                sb += plane_sums[planes + slot];
+            }
+            if (dbp) gn_store_f32<DTYPE>(dbp, c, sa);
+            if (dwp) gn_store_f32<DTYPE>(dwp, c, sb);
+        }
+    }
+    if (coef) {
+        const float inv_gs = 1.0f / static_cast<float>(group_size);
+        for (int64_t row = tid; row < rows; row += stride) {
+            int64_t n = row / G;
+            int64_t first_c = (row - n * G) * cpg;
+            float ga = 0.0f, gb = 0.0f;
+            for (int64_t lc = 0; lc < cpg; ++lc) {
+                int64_t c = first_c + lc;
+                float w = wp ? gn_load_f32<DTYPE>(wp, c) : w_scalar;
+                int64_t slot = n * C + c;
+                ga += w * plane_sums[slot];
+                gb += w * plane_sums[planes + slot];
+            }
+            coef[row] = ga * inv_gs;
+            coef[rows + row] = gb * inv_gs;
+        }
+    }
+}
+
+// Backward pass 3: vectorized 128-bit & scalar dx apply
+template <int DTYPE>
+__global__ __launch_bounds__(256) void k_gn_bwd_dx_vec(
+    const void* __restrict__ dyp,
+    const void* __restrict__ xp,
+    const void* __restrict__ wp,
+    const void* __restrict__ bp,
+    const float* __restrict__ mean,
+    const float* __restrict__ rstd,
+    const float* __restrict__ coef,
+    void* __restrict__ dxp,
+    int64_t total_v, int64_t C, int64_t plane_v, int64_t G, int64_t cpg, int64_t rows,
+    float w_scalar, float b_scalar, int act_kind
+) {
+    using VecT = typename std::conditional<DTYPE == 0, float4, uint4>::type;
+    const VecT* __restrict__ gv = reinterpret_cast<const VecT*>(dyp);
+    const VecT* __restrict__ xv = reinterpret_cast<const VecT*>(xp);
+    VecT* __restrict__ dxv = reinterpret_cast<VecT*>(dxp);
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < total_v; i += stride) {
+        const int64_t plane = i / plane_v;
+        const int64_t n = plane / C;
+        const int64_t c = plane - n * C;
+        const int64_t row = n * G + (c / cpg);
+        const float ref = mean[2 * row];
+        const float m_off = mean[2 * row + 1];
+        const float r = rstd[row];
+        const float ca = coef[row];
+        const float cb = coef[rows + row];
+        const float w = wp ? gn_load_f32<DTYPE>(wp, c) : w_scalar;
+        const float b = bp ? gn_load_f32<DTYPE>(bp, c) : b_scalar;
+        if constexpr (DTYPE == 0) {
+            float4 g = gv[i], x = xv[i];
+            float h0 = ((x.x - ref) - m_off) * r, h1 = ((x.y - ref) - m_off) * r;
+            float h2 = ((x.z - ref) - m_off) * r, h3 = ((x.w - ref) - m_off) * r;
+            float d0 = gn_apply_act_grad(g.x, fmaf(h0, w, b), act_kind);
+            float d1 = gn_apply_act_grad(g.y, fmaf(h1, w, b), act_kind);
+            float d2 = gn_apply_act_grad(g.z, fmaf(h2, w, b), act_kind);
+            float d3 = gn_apply_act_grad(g.w, fmaf(h3, w, b), act_kind);
+            dxv[i] = make_float4(
+                (d0 * w - ca - h0 * cb) * r,
+                (d1 * w - ca - h1 * cb) * r,
+                (d2 * w - ca - h2 * cb) * r,
+                (d3 * w - ca - h3 * cb) * r);
+        } else {
+            uint4 g = gv[i], x = xv[i], out_raw;
+            auto comp2 = [&](uint32_t gu, uint32_t xu) -> uint32_t {
+                float2 gf = gn_u32_to_f2<DTYPE>(gu), xf = gn_u32_to_f2<DTYPE>(xu);
+                float h0 = ((xf.x - ref) - m_off) * r, h1 = ((xf.y - ref) - m_off) * r;
+                float d0 = gn_apply_act_grad(gf.x, fmaf(h0, w, b), act_kind);
+                float d1 = gn_apply_act_grad(gf.y, fmaf(h1, w, b), act_kind);
+                return gn_f2_to_u32<DTYPE>(
+                    (d0 * w - ca - h0 * cb) * r,
+                    (d1 * w - ca - h1 * cb) * r);
+            };
+            out_raw.x = comp2(g.x, x.x);
+            out_raw.y = comp2(g.y, x.y);
+            out_raw.z = comp2(g.z, x.z);
+            out_raw.w = comp2(g.w, x.w);
+            dxv[i] = out_raw;
+        }
+    }
+}
+
+template <int DTYPE>
+__global__ __launch_bounds__(256) void k_gn_bwd_dx_scalar(
+    const void* __restrict__ dyp,
+    const void* __restrict__ xp,
+    const void* __restrict__ wp,
+    const void* __restrict__ bp,
+    const float* __restrict__ mean,
+    const float* __restrict__ rstd,
+    const float* __restrict__ coef,
+    void* __restrict__ dxp,
+    int64_t total, int64_t C, int64_t spatial, int64_t G, int64_t cpg, int64_t rows,
+    float w_scalar, float b_scalar, int act_kind
+) {
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < total; i += stride) {
+        const int64_t plane = i / spatial;
+        const int64_t n = plane / C;
+        const int64_t c = plane - n * C;
+        const int64_t row = n * G + (c / cpg);
+        const float ref = mean[2 * row];
+        const float m_off = mean[2 * row + 1];
+        const float r = rstd[row];
+        const float ca = coef[row];
+        const float cb = coef[rows + row];
+        const float w = wp ? gn_load_f32<DTYPE>(wp, c) : w_scalar;
+        const float b = bp ? gn_load_f32<DTYPE>(bp, c) : b_scalar;
+        const float h = ((gn_load_f32<DTYPE>(xp, i) - ref) - m_off) * r;
+        const float d = gn_apply_act_grad(gn_load_f32<DTYPE>(dyp, i), fmaf(h, w, b), act_kind);
+        gn_store_f32<DTYPE>(dxp, i, (d * w - ca - h * cb) * r);
+    }
+}
+
+template <int DTYPE>
+static void dispatch_gn_fwd(
+    const void* x, const void* w, const void* b, void* y,
+    float* mean_out, float* rstd_out,
+    int64_t N, int64_t C, int64_t spatial, int64_t G,
+    float eps, float w_scalar, float b_scalar, int act_kind
+) {
+    constexpr int VEC = (DTYPE == 0) ? 4 : 8;
+    const int64_t rows = N * G;
+    const int64_t cpg = C / G;
+    const int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
+    const bool aligned16 = (((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(y)) & 15u) == 0u);
+    if ((spatial % VEC) == 0 && aligned16) {
+        const int64_t vec_items = cpg * (spatial / VEC);
+        if (vec_items <= 512) {
+            k_gn_fwd_vec_reg<DTYPE, 256, 2><<<blocks, 256, 0, fast_ops_stream()>>>(
+                x, w, b, y, mean_out, rstd_out, rows, G, cpg, spatial, eps, w_scalar, b_scalar, act_kind);
+        } else if (vec_items <= 1024) {
+            k_gn_fwd_vec_reg<DTYPE, 256, 4><<<blocks, 256, 0, fast_ops_stream()>>>(
+                x, w, b, y, mean_out, rstd_out, rows, G, cpg, spatial, eps, w_scalar, b_scalar, act_kind);
+        } else if (vec_items <= 2048) {
+            k_gn_fwd_vec_reg<DTYPE, 512, 4><<<blocks, 512, 0, fast_ops_stream()>>>(
+                x, w, b, y, mean_out, rstd_out, rows, G, cpg, spatial, eps, w_scalar, b_scalar, act_kind);
+        } else {
+            k_gn_fwd_vec_2pass<DTYPE><<<blocks, 256, 0, fast_ops_stream()>>>(
+                x, w, b, y, mean_out, rstd_out, rows, G, cpg, spatial, eps, w_scalar, b_scalar, act_kind);
+        }
+    } else {
+        k_gn_fwd_scalar<DTYPE><<<blocks, 256, 0, fast_ops_stream()>>>(
+            x, w, b, y, mean_out, rstd_out, rows, G, cpg, spatial, eps, w_scalar, b_scalar, act_kind);
+    }
+}
+
+template <int DTYPE>
+static void dispatch_gn_bwd(
+    const void* dy, const void* x, const void* w, const void* b,
+    const float* mean, const float* rstd,
+    void* dx, void* dw, void* db,
+    float* tmp_plane, float* tmp_coef,
+    int64_t N, int64_t C, int64_t spatial, int64_t G,
+    float w_scalar, float b_scalar, int act_kind
+) {
+    constexpr int VEC = (DTYPE == 0) ? 4 : 8;
+    const int64_t planes = N * C;
+    const int64_t rows = N * G;
+    const int64_t cpg = C / G;
+    const int64_t group_size = cpg * spatial;
+    const bool use_block_ps = (planes < 256 && spatial >= 1024);
+    if (use_block_ps) {
+        int ps_blocks = static_cast<int>(std::min<int64_t>(planes, 65535));
+        k_gn_bwd_plane_sums<DTYPE, true><<<ps_blocks, 256, 0, fast_ops_stream()>>>(
+            dy, x, w, b, mean, rstd, tmp_plane, planes, C, spatial, G, cpg, w_scalar, b_scalar, act_kind);
+    } else {
+        int ps_blocks = static_cast<int>(std::min<int64_t>((planes + 7) / 8, 65535));
+        if (ps_blocks < 1) ps_blocks = 1;
+        k_gn_bwd_plane_sums<DTYPE, false><<<ps_blocks, 256, 0, fast_ops_stream()>>>(
+            dy, x, w, b, mean, rstd, tmp_plane, planes, C, spatial, G, cpg, w_scalar, b_scalar, act_kind);
+    }
+    int64_t fin_work = std::max<int64_t>(dx ? rows : 0, (dw || db) ? C : 0);
+    int fin_blocks = static_cast<int>(std::min<int64_t>((fin_work + 255) / 256, 65535));
+    if (fin_blocks < 1) fin_blocks = 1;
+    k_gn_bwd_finish<DTYPE><<<fin_blocks, 256, 0, fast_ops_stream()>>>(
+        tmp_plane, w, dw, db, dx ? tmp_coef : nullptr,
+        N, C, G, cpg, group_size, w_scalar);
+    if (dx) {
+        const bool aligned16 = (((reinterpret_cast<uintptr_t>(dy) | reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(dx)) & 15u) == 0u);
+        if ((spatial % VEC) == 0 && aligned16) {
+            const int64_t plane_v = spatial / VEC;
+            const int64_t total_v = planes * plane_v;
+            int dx_blocks = grid_blocks(total_v);
+            k_gn_bwd_dx_vec<DTYPE><<<dx_blocks, 256, 0, fast_ops_stream()>>>(
+                dy, x, w, b, mean, rstd, tmp_coef, dx,
+                total_v, C, plane_v, G, cpg, rows, w_scalar, b_scalar, act_kind);
+        } else {
+            const int64_t total = planes * spatial;
+            int dx_blocks = grid_blocks(total);
+            k_gn_bwd_dx_scalar<DTYPE><<<dx_blocks, 256, 0, fast_ops_stream()>>>(
+                dy, x, w, b, mean, rstd, tmp_coef, dx,
+                total, C, spatial, G, cpg, rows, w_scalar, b_scalar, act_kind);
+        }
+    }
+}
+
+} // namespace
+
+void cuda_fast_group_norm_fwd(
+    const void* x, const void* weight, const void* bias, void* y,
+    float* mean_out, float* rstd_out,
+    int64_t N, int64_t C, int64_t spatial, int64_t G,
+    float eps, float w_scalar, float b_scalar, int act_kind, int dtype_id
+) {
+    if (N <= 0 || C <= 0 || spatial <= 0 || G <= 0) return;
+    if (dtype_id == 0)      dispatch_gn_fwd<0>(x, weight, bias, y, mean_out, rstd_out, N, C, spatial, G, eps, w_scalar, b_scalar, act_kind);
+    else if (dtype_id == 1) dispatch_gn_fwd<1>(x, weight, bias, y, mean_out, rstd_out, N, C, spatial, G, eps, w_scalar, b_scalar, act_kind);
+    else if (dtype_id == 2) dispatch_gn_fwd<2>(x, weight, bias, y, mean_out, rstd_out, N, C, spatial, G, eps, w_scalar, b_scalar, act_kind);
+    checkCudaErrors(cudaGetLastError());
+}
+
+void cuda_fast_group_norm_bwd(
+    const void* dy, const void* x, const void* weight, const void* bias,
+    const float* mean, const float* rstd,
+    void* dx, void* dw, void* db,
+    float* tmp_plane, float* tmp_coef,
+    int64_t N, int64_t C, int64_t spatial, int64_t G,
+    float w_scalar, float b_scalar, int act_kind, int dtype_id
+) {
+    if (C <= 0 || G <= 0) return;
+    if (N <= 0 || spatial <= 0) {
+        const size_t elem_sz = (dtype_id == 0) ? sizeof(float) : sizeof(uint16_t);
+        if (dw) checkCudaErrors(cudaMemsetAsync(dw, 0, static_cast<size_t>(C) * elem_sz, fast_ops_stream()));
+        if (db) checkCudaErrors(cudaMemsetAsync(db, 0, static_cast<size_t>(C) * elem_sz, fast_ops_stream()));
+        return;
+    }
+    if (dtype_id == 0)      dispatch_gn_bwd<0>(dy, x, weight, bias, mean, rstd, dx, dw, db, tmp_plane, tmp_coef, N, C, spatial, G, w_scalar, b_scalar, act_kind);
+    else if (dtype_id == 1) dispatch_gn_bwd<1>(dy, x, weight, bias, mean, rstd, dx, dw, db, tmp_plane, tmp_coef, N, C, spatial, G, w_scalar, b_scalar, act_kind);
+    else if (dtype_id == 2) dispatch_gn_bwd<2>(dy, x, weight, bias, mean, rstd, dx, dw, db, tmp_plane, tmp_coef, N, C, spatial, G, w_scalar, b_scalar, act_kind);
+    checkCudaErrors(cudaGetLastError());
+}
+
 } // namespace jittor

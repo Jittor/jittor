@@ -4,14 +4,15 @@ import sys
 
 import jittor as jt
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
-from jittor._runtime.dispatch import backend_op, dispatch_context, try_dispatch
+from jittor._runtime import dispatch as _dispatch_mod
+from jittor._runtime.dispatch import backend_op, dispatch_context, registered_kernel, try_dispatch
 
 from .vector import cosine_similarity
 
 _CUDA_LOSS_KERNELS_LOADED = False
-_CUDA_EAGER_CE = getattr(jt.core, "_cuda_eager_cross_entropy", None)
-_CUDA_EAGER_NLL = getattr(jt.core, "_cuda_eager_nll_loss", None)
-_CUDA_EAGER_BCE_LOGITS = getattr(jt.core, "_cuda_eager_bce_with_logits", None)
+_CUDA_EAGER_CE = None  # retained for monkeypatch compatibility; unified path uses _BACKEND_CROSS_ENTROPY
+_ORIG_CE_CUDA = None
+_ORIG_NLL_CUDA = None
 _BACKEND_LOSS = backend_op("loss")
 _BACKEND_CROSS_ENTROPY = backend_op("cross_entropy")
 _BACKEND_NLL_LOSS = backend_op("nll_loss")
@@ -210,11 +211,10 @@ def _ce_cast_candidate(x, target, weight, tensor_type=jt.Var):
     from jittor._runtime import step_capture
     if step_capture.tracing():
         return False
-    # A caller-installed kernel must still see the requested FP32 operand.
-    _ensure_cuda_loss_kernels()
-    from jittor._runtime.dispatch import registered_kernel
-    from jittor.backends.cuda.kernels.nn.loss_cuda import _cross_entropy_cuda
-    return registered_kernel("nn.cross_entropy_loss", "cuda") is _cross_entropy_cuda
+    # A caller-installed kernel (including wildcard overrides) must still see the requested FP32 operand.
+    if _ORIG_CE_CUDA is None:
+        _ensure_canonical_loss_cuda()
+    return _loss_cuda_is_canonical("nn.cross_entropy_loss", _ORIG_CE_CUDA)
 
 
 def _ce_cast_input(operand):
@@ -226,24 +226,70 @@ def _ce_cast_input(operand):
     return operand[0] if narrow is None else narrow
 
 
-def cross_entropy_loss(output, target, weight=None, ignore_index=None,reduction='mean'):
+_LOSS_CANON_CACHE = {}
+
+
+def _ensure_canonical_loss_cuda():
+    global _ORIG_CE_CUDA, _ORIG_NLL_CUDA
+    if _ORIG_CE_CUDA is None:
+        _ensure_cuda_loss_kernels()
+        from jittor.backends.cuda.kernels.nn import loss_cuda as _lc
+        _ORIG_CE_CUDA = _lc._cross_entropy_cuda
+        _ORIG_NLL_CUDA = _lc._nll_loss_cuda
+
+
+def _loss_cuda_is_canonical(op_name, orig_fn):
+    gen = _dispatch_mod.generation
+    cached = _LOSS_CANON_CACHE.get(op_name)
+    if cached is not None and cached[0] == gen:
+        return cached[1]
+    entries = _dispatch_mod._candidates(op_name, "cuda")
+    ok = (len(entries) == 1 and entries[0].implementation is orig_fn)
+    _LOSS_CANON_CACHE[op_name] = (gen, ok)
+    return ok
+
+
+def _try_ce_single_path(output, target, weight, ignore_index, reduction, out_f32):
+    if (not isinstance(output, jt.Var) or not isinstance(target, jt.Var)
+            or (weight is not None and not isinstance(weight, jt.Var))
+            or output.ndim != 2 or target.ndim != 1
+            or output.shape[0] != target.shape[0]
+            or output.shape[0] <= 0 or output.shape[1] <= 0
+            or reduction not in _RED_MODE):
+        return None
+    if _ORIG_CE_CUDA is None:
+        _ensure_canonical_loss_cuda()
+    if not _loss_cuda_is_canonical("nn.cross_entropy_loss", _ORIG_CE_CUDA):
+        return None
+    if weight is not None:
+        if weight.ndim != 1 or int(weight.shape[0]) != int(output.shape[1]):
+            raise jt.JittorShapeError(
+                "cross_entropy_loss: weight must have shape (%d,), got %s"
+                % (int(output.shape[1]), list(weight.shape)))
+        if weight.dtype != output.dtype:
+            return None
+    has_ign = ignore_index is not None
+    ign = int(ignore_index) if has_ign else 0
+    rmode = _RED_MODE[reduction]
+    if weight is None:
+        return _BACKEND_CROSS_ENTROPY(output, target, has_ign, ign, rmode, bool(out_f32))
+    return _BACKEND_CROSS_ENTROPY(output, target, weight, has_ign, ign, rmode, bool(out_f32))
+
+
+def cross_entropy_loss(output, target, weight=None, ignore_index=None, reduction='mean', *, _preserve_half_dtype=False):
     if output.ndim == 1 and target.ndim == 0:
         # Treat a single class vector as one row for every backend.
         loss = cross_entropy_loss(output.unsqueeze(0), target.unsqueeze(0),
-                                  weight=weight, ignore_index=ignore_index, reduction=reduction)
+                                  weight=weight, ignore_index=ignore_index, reduction=reduction,
+                                  _preserve_half_dtype=_preserve_half_dtype)
         return loss.reshape(()) if reduction == "none" else loss
-    if _CUDA_EAGER_CE is not None and reduction in _RED_MODE:
-        eager = _CUDA_EAGER_CE(
-            output, target, weight,
-            ignore_index is not None,
-            int(ignore_index) if ignore_index is not None else 0,
-            _RED_MODE[reduction],
-        )
-        if eager is not None:
-            return eager
-    if _ce_cast_candidate(output, target, weight):
+    if not _preserve_half_dtype and not output.is_finished and _ce_cast_candidate(output, target, weight):
         output = (output,)
         output = _ce_cast_input(output)
+    out_f32 = not _preserve_half_dtype
+    fast = _try_ce_single_path(output, target, weight, ignore_index, reduction, out_f32)
+    if fast is not None:
+        return fast
     _ensure_cuda_loss_kernels()
     fast = try_dispatch("nn.cross_entropy_loss", output, target, weight=weight,
                         ignore_index=ignore_index, reduction=reduction)
@@ -581,15 +627,20 @@ def nll_loss(output,target,weight=None,ignore_index=-100,reduction='mean'):
         raise jt.JittorShapeError(
             f"nll_loss weight must have shape ({n_classes},), got {tuple(weight.shape)}"
         )
-    if output.ndim == 2 and output.shape[0] > 0 and output.shape[1] > 0:
-        if weight is None:
-            res = _BACKEND_NLL_LOSS(output, target, int(ignore_index), _RED_MODE[reduction])
-            if res is not None:
-                return res
-        elif isinstance(weight, jt.Var) and weight.ndim == 1:
-            res = _BACKEND_NLL_LOSS(output, target, weight, int(ignore_index), _RED_MODE[reduction])
-            if res is not None:
-                return res
+    if (isinstance(output, jt.Var) and isinstance(target, jt.Var)
+            and output.ndim == 2 and output.shape[0] > 0 and output.shape[1] > 0
+            and reduction in _RED_MODE):
+        if _ORIG_NLL_CUDA is None:
+            _ensure_canonical_loss_cuda()
+        if _loss_cuda_is_canonical("nn.nll_loss", _ORIG_NLL_CUDA):
+            if weight is None:
+                res = _BACKEND_NLL_LOSS(output, target, int(ignore_index), _RED_MODE[reduction])
+                if res is not None:
+                    return res
+            elif isinstance(weight, jt.Var) and weight.ndim == 1:
+                res = _BACKEND_NLL_LOSS(output, target, weight, int(ignore_index), _RED_MODE[reduction])
+                if res is not None:
+                    return res
     _ensure_cuda_loss_kernels()
     fast = try_dispatch("nn.nll_loss", output, target, weight=weight,
                         ignore_index=ignore_index, reduction=reduction)

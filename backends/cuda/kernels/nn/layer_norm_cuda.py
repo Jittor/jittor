@@ -9,7 +9,6 @@ from jittor._runtime.core_api import _output_requires_grad, _stop_grad_outputs
 from jittor._runtime.dispatch import backend_op, dispatch_context, native_rule, optional_kernel
 
 
-_CUDA_EAGER_LN = getattr(jt.core, "_cuda_eager_layer_norm", None)
 _BACKEND_LAYER_NORM = backend_op("layer_norm")
 _ORIGINAL_JT_CODE = jt.code
 
@@ -1389,18 +1388,6 @@ def _layer_norm_no_grad_cuda(
         if xd in ("float32", "float16", "bfloat16") and w_ok and b_ok:
             w_arg = weight if w_is_var else None
             b_arg = bias if b_is_var else None
-            plain_non_affine = scalar_affine and w_arg is None and b_arg is None
-            narrow_candidate = (
-                not scalar_affine and jt.flags.no_grad and not jt.flags.amp_reg
-                and not x.is_finished and x._producer_unary() == "float32"
-            )
-            # Do not eagerly execute plain non-affine LayerNorm (may fuse into
-            # modulated LayerNorm) or FP32-cast affine LayerNorm (may narrow via
-            # `.type_as(...)` and fuse its pending residual).
-            if _CUDA_EAGER_LN is not None and not plain_non_affine and not narrow_candidate:
-                eager = _CUDA_EAGER_LN(x, w_arg, b_arg, eps_value)
-                if eager is not None:
-                    return eager
             if w_arg is not None or b_arg is None:
                 # When an FP32 LayerNorm consumes a pending cast from BF16/FP16
                 # in lazy inference (e.g. FP32LayerNorm returning from an
