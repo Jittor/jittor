@@ -1,4 +1,5 @@
 #include "runtime/backend.h"
+#include "ops/composite/indexed_storage_write_cuda.h"
 #include "runtime/backend_streams.h"
 #include "runtime/cuda_streams.h"
 #include "runtime/device.h"
@@ -22,6 +23,8 @@ EXTERN_LIB bool no_device_error_when_free;
 void cuda_backend_check_nan(Var*, Op*);
 #if defined(IS_CUDA) && !defined(IS_COREX)
 bool cuda_copy_strided_from_dense(void*, const void*, const int64*, const int64*, int, size_t, cudaStream_t);
+bool cuda_copy_dense_from_strided(void*, const void*, const int64*, const int64*, int, size_t, cudaStream_t);
+bool cuda_indexed_storage_write(void*, const void*, size_t, const IndexedStorageLayout&, IndexFault*, cudaStream_t);
 #endif
 namespace {
 int accelerator_count() {
@@ -793,6 +796,31 @@ bool copy_strided_from_dense(void* dst, const void* src, Device device,
         return cuda_copy_strided_from_dense(dst, src, shape, strides, rank, item_size, stream);
     });
 }
+
+bool copy_dense_from_strided(void* dst, const void* src, Device device,
+                             const int64* shape, const int64* strides,
+                             int rank, size_t item_size) {
+    cuda_assert_primary_context(device.index);
+    return on_device(device.index, [&] {
+        auto stream = reinterpret_cast<cudaStream_t>(compute_stream(device.index));
+        LaunchErrorScope error_scope(device, false,
+                                    reinterpret_cast<uintptr_t>(stream));
+        return cuda_copy_dense_from_strided(dst, src, shape, strides, rank, item_size, stream);
+    });
+}
+
+bool indexed_storage_write_cuda_dispatch(void* dst, const void* src, Device device,
+                                         size_t item_size,
+                                         const IndexedStorageLayout& layout,
+                                         IndexFault* fault) {
+    cuda_assert_primary_context(device.index);
+    return on_device(device.index, [&] {
+        auto stream = reinterpret_cast<cudaStream_t>(compute_stream(device.index));
+        LaunchErrorScope error_scope(device, false,
+                                    reinterpret_cast<uintptr_t>(stream));
+        return cuda_indexed_storage_write(dst, src, item_size, layout, fault, stream);
+    });
+}
 #endif
 
 void copy(void* dst, Device target, const void* src, Device source, size_t size, bool ordered) {
@@ -1048,6 +1076,8 @@ BackendOps make_cuda_backend() {
     ops.copy_async = copy_async;
 #if defined(IS_CUDA) && !defined(IS_COREX)
     ops.copy_strided_from_dense = copy_strided_from_dense;
+    ops.copy_dense_from_strided = copy_dense_from_strided;
+    ops.indexed_storage_write = indexed_storage_write_cuda_dispatch;
 #endif
     ops.synchronize = accelerator_sync;
     ops.stream = accelerator_backend_stream;

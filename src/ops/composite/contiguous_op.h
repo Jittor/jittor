@@ -14,6 +14,7 @@ struct ContiguousOp : Op {
     int cuda_transpose_axis = -1;
     ContiguousOp(Var* x);
     void update_cuda_specialization();
+    bool can_native_cuda_run() const;
     const char* name() const override { return "contiguous"; }
     void infer_shape() override;
     VarPtr grad(Var*, Var* dout, Var*, int) override;

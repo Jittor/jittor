@@ -12,6 +12,7 @@ struct IndexedStorageLayout {
     int64 outer_size, inner_size, index_rows;
 };
 
+#if defined(__CUDACC__) || defined(__HIPCC__) || defined(JIT_cuda)
 template<class T>
 __global__ void indexed_storage_write_cuda(T* dst, const T* src,
                                       IndexedStorageLayout layout, IndexFault* fault) {
@@ -97,4 +98,5 @@ __global__ void indexed_storage_write_cuda(T* dst, const T* src,
         dst[offset]=src[linear];
     }
 }
+#endif
 }
