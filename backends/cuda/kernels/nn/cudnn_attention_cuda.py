@@ -167,7 +167,23 @@ int jt_cudnn_sdpa_varlen_forward(cudnnHandle_t, int, int64_t, int64_t, int64_t, 
 # in. `layout` has a bit per tensor (q 1, k 2, v 4) for one given to the kernel
 # as [batch, seq, heads, head_dim] -- the tensor a transpose view was taken of
 # -- rather than [batch, heads, seq, head_dim]; see cudnn_sdpa.cc.
-_Q, _K, _V, _PACKED_QKV, _TUNE_FORWARD, _DENSE_OUTPUT, _PACKED_KV = 1, 2, 4, 8, 16, 32, 64
+_Q, _K, _V, _PACKED_QKV, _TUNE_FORWARD, _DENSE_OUTPUT, _PACKED_KV, _DO_FLIP = 1, 2, 4, 8, 16, 32, 64, 128
+_DTYPE_OBJ_NAMES = {}
+_NANO_STRING_TYPE = type(jt.core.NanoString("float32"))
+
+
+def _fast_dtype_name(dt):
+    if type(dt) is _NANO_STRING_TYPE:
+        return str(dt)
+    try:
+        name = _DTYPE_OBJ_NAMES.get(dt)
+    except TypeError:
+        return _jittor_dtype_name(dt)
+    if name is None:
+        name = _jittor_dtype_name(dt)
+        if len(_DTYPE_OBJ_NAMES) < 64:
+            _DTYPE_OBJ_NAMES[dt] = name
+    return name
 
 
 def _dims(layout):
@@ -203,7 +219,7 @@ def _dense_storage_layout(tensor):
         if id(root) in seen:
             return None
         seen.add(id(root))
-        parent = root._view_base_object()
+        parent = root._storage_view_base_object()
         if not isinstance(parent, jt.Var):
             return None
         root = parent
@@ -283,16 +299,25 @@ def _packed_kv_view(key, value):
     return root.detach().reshape((b, s, 2, h, d))
 
 
+_REAL_JT_VAR = jt.Var
+
+
 def _physical(t, allow_pending=False):
     """(tensor, seq_major): the [b, s, h, d] source of a [b, h, s, d] transpose
     view, which the kernel reads in place, or `t` itself."""
-    if not isinstance(t, jt.Var):
-        return t, False
-    if (getattr(t, "_jittor_gradient_hooks", None)
-            or getattr(t, "_backward_hooks", None)
-            or getattr(t, "_retains_grad", False)
-            or getattr(t, "retains_grad", False)):
-        return t, False
+    if type(t) is _REAL_JT_VAR:
+        td = t.__dict__
+        if td and (td.get("_jittor_gradient_hooks") or td.get("_backward_hooks")
+                   or td.get("_retains_grad") or td.get("retains_grad")):
+            return t, False
+    else:
+        if not isinstance(t, jt.Var):
+            return t, False
+        if (getattr(t, "_jittor_gradient_hooks", None)
+                or getattr(t, "_backward_hooks", None)
+                or getattr(t, "_retains_grad", False)
+                or getattr(t, "retains_grad", False)):
+            return t, False
     if allow_pending:
         pending = _pending_sequence_input(t)
         if pending is not None:
@@ -308,7 +333,11 @@ def _physical(t, allow_pending=False):
         if inputs:
             return inputs[0], True
     # Finished zero-copy strided view: strides identify dense [b, s, h, d].
-    if len(t.shape) == 4 and not t._storage_is_contiguous() and not t._storage_offset():
+    shape = getattr(t, "shape", None)
+    if (shape is not None and len(shape) == 4
+            and hasattr(t, "_storage_is_contiguous")
+            and hasattr(t, "_storage_offset")
+            and not t._storage_is_contiguous() and not t._storage_offset()):
         b, h, s, d = (int(size) for size in t.shape)
         if min(b, h, s, d) > 0:
             expected = (s * h * d, d, h * d, 1)
@@ -374,8 +403,9 @@ def _bias_uses_io_dtype(library):
 
 
 def _supported(query, key, scale, causal, training, bias=None, layout=0):
-    bias_b, bias_h = _bias_dims(bias)
-    shape = (tuple(query.shape), tuple(key.shape), _jittor_dtype_name(query.dtype),
+    bias_b, bias_h = (0, 0) if bias is None else (int(bias.shape[0]), int(bias.shape[1]))
+    dt_name = _fast_dtype_name(query.dtype)
+    shape = (tuple(query.shape), tuple(key.shape), dt_name,
              float(scale), bool(causal), bool(training), bias_b, bias_h, jt.flags.device_id,
              layout)
     answer = _supported_shapes.get(shape)
@@ -383,17 +413,21 @@ def _supported(query, key, scale, causal, training, bias=None, layout=0):
         lib = _library()
         if lib is None:
             return False
-        dtype = _DTYPES[shape[2]]
+        dtype = _DTYPES[dt_name]
         b, h, sq, d = _logical(query, layout & _Q)
         _, hk, skv, _ = _logical(key, layout & _K)
-        fn = getattr(lib, "jt_cudnn_sdpa_supported_host", None)
+        fn = _state.get("supported_host_fn")
+        if fn is None and "supported_host_fn" not in _state:
+            fn = getattr(lib, "jt_cudnn_sdpa_supported_host", None)
+            if fn is not None:
+                fn.argtypes = [
+                    ctypes.c_int, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
+                    ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_float,
+                    ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int64, ctypes.c_int64,
+                ]
+                fn.restype = ctypes.c_int
+            _state["supported_host_fn"] = fn
         if fn is not None:
-            fn.argtypes = [
-                ctypes.c_int, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
-                ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_float,
-                ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int64, ctypes.c_int64,
-            ]
-            fn.restype = ctypes.c_int
             answer = bool(fn(dtype, b, h, hk, sq, skv, d, float(scale),
                              int(causal), int(training), int(layout),
                              int(bias_b), int(bias_h)))
@@ -428,21 +462,23 @@ def _align16_contiguous(tensor):
     """Return a 16-byte aligned contiguous view or a fresh zero-offset copy."""
     if not tensor._storage_is_contiguous():
         return tensor.contiguous()
-    if (_byte_offset(tensor) & 15) != 0:
+    off = tensor._storage_offset()
+    if off and (_byte_offset(tensor) & 15) != 0:
         return jt.core.ops.copy(tensor)
     return tensor
 
 
-def _forward(query, key, value, scale, causal, training, bias=None, layout=0):
+def _forward(query, key, value, scale, causal, training, bias=None, layout=0, *, aligned=False):
     dtype = _DTYPES[_jittor_dtype_name(query.dtype)]
     bias_b, bias_h = _bias_dims(bias)
     packed_qkv = bool(layout & _PACKED_QKV)
     packed_kv = bool(layout & _PACKED_KV)
-    query = _align16_contiguous(query)
-    if not packed_qkv:
-        key = _align16_contiguous(key)
-        if not packed_kv:
-            value = _align16_contiguous(value)
+    if not aligned:
+        query = _align16_contiguous(query)
+        if not packed_qkv:
+            key = _align16_contiguous(key)
+            if not packed_kv:
+                value = _align16_contiguous(value)
     b, h, sq, d = _logical(query, layout & _Q)
     out_shape = (b, h, sq, d) if layout & _DENSE_OUTPUT else (
         (b, sq, h, d) if packed_qkv else query.shape)
@@ -526,34 +562,44 @@ def _forward_source(dtype, layout, scale, causal, training, has_bias, bias_b, bi
         """
 
 
-def _backward(query, key, value, out, grad_out, stats, scale, causal, layout=0, bias=None):
-    query = _align16_contiguous(query)
-    key = _align16_contiguous(key)
-    value = _align16_contiguous(value)
-    out = _align16_contiguous(out)
-    grad_out = _align16_contiguous(grad_out)
-    stats = _align16_contiguous(stats)
-    dtype = _DTYPES[_jittor_dtype_name(query.dtype)]
+@functools.lru_cache(maxsize=256)
+def _backward_source(dtype, layout, scale, causal, has_bias, bias_b, bias_h):
     dims = _dims(layout)
-    bias_b, bias_h = _bias_dims(bias)
+    return f"""
+        cudnnHandle_t handle = jittor::cudnn_bind_stream();
+        int64_t size = jt_cudnn_sdpa_backward_workspace(handle, {dtype}, {dims},
+            {scale!r}f, {int(causal)}, {layout}, {bias_b}, {bias_h});
+        if (size < 0) LOGf << "cuDNN attention backward:" << jt_cudnn_sdpa_last_error();
+        jittor::CudnnWorkspace workspace(size);
+        if (jt_cudnn_sdpa_backward(handle, {dtype}, {dims}, {scale!r}f, {int(causal)},
+                {layout}, {bias_b}, {bias_h},
+                in0_p, in1_p, in2_p, in3_p, in4_p, in5_p,
+                {"in6_p" if has_bias else "nullptr"}, out0_p, out1_p, out2_p,
+                workspace.ptr))
+            LOGf << "cuDNN attention backward:" << jt_cudnn_sdpa_last_error();
+        """
+
+
+def _backward(query, key, value, out, grad_out, stats, scale, causal, layout=0, bias=None, *, aligned=False):
+    if not aligned:
+        query = _align16_contiguous(query)
+        key = _align16_contiguous(key)
+        value = _align16_contiguous(value)
+        out = _align16_contiguous(out)
+        grad_out = _align16_contiguous(grad_out)
+        stats = _align16_contiguous(stats)
+    dt_name = _fast_dtype_name(query.dtype)
+    dtype = _DTYPES[dt_name]
+    bias_b, bias_h = (0, 0) if bias is None else (int(bias.shape[0]), int(bias.shape[1]))
+    if _HEADER_TEXT[0] is None:
+        _HEADER_TEXT[0] = _header()
     return jt.code(
         [query.shape, key.shape, value.shape],
         [query.dtype, key.dtype, value.dtype],
-        [query, key, value, out, grad_out, stats] + ([] if bias is None else [bias]),
-        cuda_header=_header(),
-        cuda_src=f"""
-        cudnnHandle_t handle = jittor::cudnn_bind_stream();
-        int64_t size = jt_cudnn_sdpa_backward_workspace(handle, {dtype}, {dims},
-            {float(scale)!r}f, {int(causal)}, {layout}, {bias_b}, {bias_h});
-        if (size < 0) LOGf << "cuDNN attention backward:" << jt_cudnn_sdpa_last_error();
-        jittor::CudnnWorkspace workspace(size);
-        if (jt_cudnn_sdpa_backward(handle, {dtype}, {dims}, {float(scale)!r}f, {int(causal)},
-                {layout}, {bias_b}, {bias_h},
-                in0_p, in1_p, in2_p, in3_p, in4_p, in5_p,
-                {"in6_p" if bias is not None else "nullptr"}, out0_p, out1_p, out2_p,
-                workspace.ptr))
-            LOGf << "cuDNN attention backward:" << jt_cudnn_sdpa_last_error();
-        """)
+        [query, key, value, out, grad_out, stats] if bias is None else [query, key, value, out, grad_out, stats, bias],
+        cuda_header=_HEADER_TEXT[0],
+        cuda_src=_backward_source(dtype, int(layout), float(scale), bool(causal),
+                                  bias is not None, bias_b, bias_h))
 
 
 _UNPACK_QKV_SRC = r'''
@@ -1355,17 +1401,62 @@ __global__ __launch_bounds__(128, 3) static void jt_fa2_bwd_dkv_kernel(
 '''
 
 
-def _fa2_sm80_available():
-    archs = getattr(jt.flags, "cuda_archs", None)
-    return bool(archs) and min(int(a) for a in archs) >= 80
+_FA2_ARCH_CACHE = [None, 0]
+
+
+def _fa2_min_arch():
+    raw = getattr(jt.flags, "cuda_archs", None)
+    if not raw:
+        return 0
+    key = tuple(raw)
+    if _FA2_ARCH_CACHE[0] == key:
+        return _FA2_ARCH_CACHE[1]
+    val = min(int(a) for a in key)
+    _FA2_ARCH_CACHE[0] = key
+    _FA2_ARCH_CACHE[1] = val
+    return val
+
+
+def _fa2_active_arch(dev_id=None):
+    """Query actual compute capability of active CUDA device (safe on mixed-GPU hosts)."""
+    from .fa2_bwd_cuda import _fa2_device_sm
+    sm = _fa2_device_sm(dev_id)
+    return sm if sm > 0 else _fa2_min_arch()
+
+
+def _fa2_sm80_available(dev_id=None):
+    return _fa2_active_arch(dev_id) >= 80
+
+
+def _fa2_ampere_ada_available(dev_id=None):
+    arch = _fa2_active_arch(dev_id)
+    return 80 <= arch < 90
+
+
+_FA2_WIDE_FWD_STATS = [None]
+_FA2_EAGER_FWD = [None]
+_FA2_PLAIN_TYPE = [None]
+_FA2_D128_BWD = [None]
+_STEP_CAPTURE_MOD = [None]
+_GRAPH_CAP_ACTIVE = jt.core.graph_capture_active
+_STATE_CAP_ACTIVE = jt.core._state_capture_active
+_JT_FLAGS_CA = jt.flags
+_TRANSPOSE_0213 = jt.NanoVector((0, 2, 1, 3))
+_BF16_NANO = jt.NanoString("bfloat16")
+_F16_NANO = jt.NanoString("float16")
 
 
 def _fa2_packed_bwd_supported(qkv, bias):
-    if bias is not None or not _fa2_sm80_available():
+    if bias is not None or not _fa2_sm80_available(getattr(qkv, "device_id", -1)):
         return False
     if _jittor_dtype_name(qkv.dtype) not in ("bfloat16", "float16"):
         return False
-    return len(qkv.shape) == 5 and int(qkv.shape[4]) == 64
+    if len(qkv.shape) != 5 or int(qkv.shape[4]) != 64:
+        return False
+    b = int(qkv.shape[0])
+    s_len = int(qkv.shape[1])
+    h = int(qkv.shape[3])
+    return s_len > 0 and (s_len + 63) // 64 <= 65535 and b * h <= 0x7fffffff
 
 
 @functools.lru_cache(maxsize=64)
@@ -1427,15 +1518,17 @@ CHECK(0 == cudaGetLastError());
 """
 
 
-def _unwrap_fa2_grad_out(grad_out, default_seq):
-    do_seq = bool(default_seq)
-    if not grad_out._storage_is_contiguous():
-        unwrapped, is_perm = _physical(grad_out, allow_pending=False)
-        if (is_perm and unwrapped._storage_is_contiguous()
-                and (_byte_offset(unwrapped) & 15) == 0):
-            return unwrapped, not do_seq
-        return _align16_contiguous(grad_out), do_seq
-    return _align16_contiguous(grad_out), do_seq
+def _resolve_logical_grad_out(grad_out, b, h, sq, d):
+    """Resolve logical ``[b, h, sq, d]`` grad_out into ``(aligned_phys, do_seq)`` without copies when possible."""
+    if grad_out._storage_is_contiguous():
+        return _align16_contiguous(grad_out), False
+    unwrapped, is_perm = _physical(grad_out, allow_pending=False)
+    if (is_perm and unwrapped._storage_is_contiguous()
+            and (not unwrapped._storage_offset() or (_byte_offset(unwrapped) & 15) == 0)):
+        us = unwrapped.shape
+        if len(us) == 4 and us[0] == b and us[1] == sq and us[2] == h and us[3] == d:
+            return unwrapped, True
+    return _align16_contiguous(grad_out), False
 
 
 def _fa2_packed_backward(qkv, out, grad_out, stats, scale, causal):
@@ -1443,7 +1536,7 @@ def _fa2_packed_backward(qkv, out, grad_out, stats, scale, causal):
     qkv = _align16_contiguous(qkv)
     out = _align16_contiguous(out)
     stats = _align16_contiguous(stats)
-    grad_out, do_seq = _unwrap_fa2_grad_out(grad_out, True)
+    grad_out, do_seq = _resolve_logical_grad_out(grad_out, b, h, s, d)
     dqkv, _ = jt.code(
         [qkv.shape, (b, h, s)],
         [qkv.dtype, "float32"],
@@ -1455,15 +1548,18 @@ def _fa2_packed_backward(qkv, out, grad_out, stats, scale, causal):
 
 
 def _fa2_unpacked_bwd_supported(query, key, value, bias, layout):
-    if bias is not None or not _fa2_sm80_available():
+    if bias is not None or len(query.shape) != 4 or query.shape[3] != 64:
+        return False
+    if not _fa2_sm80_available(getattr(query, "device_id", -1)):
         return False
     if layout & (_PACKED_QKV | _PACKED_KV | _DENSE_OUTPUT):
         return False
-    if _jittor_dtype_name(query.dtype) not in ("bfloat16", "float16"):
+    q_dt = query.dtype
+    if _fast_dtype_name(q_dt) not in ("bfloat16", "float16"):
         return False
-    if query.dtype != key.dtype or query.dtype != value.dtype:
+    if (key.dtype is not q_dt and key.dtype != q_dt) or (value.dtype is not q_dt and value.dtype != q_dt):
         return False
-    if len(query.shape) != 4 or len(key.shape) != 4 or len(value.shape) != 4:
+    if len(key.shape) != 4 or len(value.shape) != 4:
         return False
     b, hq, sq, d = _logical(query, layout & _Q)
     bk, hkv, skv, dk = _logical(key, layout & _K)
@@ -1472,7 +1568,36 @@ def _fa2_unpacked_bwd_supported(query, key, value, bias, layout):
         return False
     if b != bk or b != bv or hkv != hv or skv != sv or hkv <= 0 or (hq % hkv) != 0:
         return False
-    return sq > 0 and skv > 0
+    return (sq > 0 and skv > 0
+            and (sq + 63) // 64 <= 65535 and (skv + 63) // 64 <= 65535
+            and b * hq <= 0x7fffffff)
+
+
+def _fa2_d128_bwd_supported(query, key, value, bias, layout):
+    if bias is not None or len(query.shape) != 4 or query.shape[3] != 128:
+        return False
+    if not _fa2_ampere_ada_available(getattr(query, "device_id", -1)):
+        return False
+    if layout & (_PACKED_QKV | _PACKED_KV | _DENSE_OUTPUT):
+        return False
+    q_dt = query.dtype
+    if _fast_dtype_name(q_dt) not in ("bfloat16", "float16"):
+        return False
+    if (key.dtype is not q_dt and key.dtype != q_dt) or (value.dtype is not q_dt and value.dtype != q_dt):
+        return False
+    if len(key.shape) != 4 or len(value.shape) != 4:
+        return False
+    b, hq, sq, d = _logical(query, layout & _Q)
+    bk, hkv, skv, dk = _logical(key, layout & _K)
+    bv, hv, sv, dv = _logical(value, layout & _V)
+    if d != 128 or dk != 128 or dv != 128:
+        return False
+    if b != bk or b != bv or hkv != hv or skv != sv or hkv <= 0 or (hq % hkv) != 0:
+        return False
+    return (sq > 0 and skv > 0
+            and (skv + 63) // 64 <= 65535
+            and b * hq <= 0x7fffffff
+            and (max(sq, skv) + 15) // 16 <= 0x7fffffff)
 
 
 @functools.lru_cache(maxsize=64)
@@ -1551,7 +1676,7 @@ def _fa2_unpacked_backward(query, key, value, out, grad_out, stats, scale, causa
     value = _align16_contiguous(value)
     out = _align16_contiguous(out)
     stats = _align16_contiguous(stats)
-    grad_out, do_seq = _unwrap_fa2_grad_out(grad_out, bool(layout & _Q))
+    grad_out, do_seq = _resolve_logical_grad_out(grad_out, b, hq, sq, d)
     dq, dk, dv, _ = jt.code(
         [query.shape, key.shape, value.shape, (b, hq, sq)],
         [query.dtype, key.dtype, value.dtype, "float32"],
@@ -1562,16 +1687,104 @@ def _fa2_unpacked_backward(query, key, value, out, grad_out, stats, scale, causa
     return dq, dk, dv
 
 
+def _to_physical_view(tensor, seq_major):
+    """Zero-copy [b, h, s, d] -> [b, s, h, d] view for seq-major storage."""
+    if not seq_major:
+        return tensor
+    # Fast path: unwrap tape -> 1-hop (0, 2, 1, 3) transpose view directly
+    # without constructing an extra TransposeOp in the execution graph.
+    if tensor._producer_name() == "tape":
+        inp = tensor._input(0)
+        if inp is not None:
+            if inp._transpose_view_axes() == _TRANSPOSE_0213:
+                src = inp._transpose_view_source()
+                if (src is not None and src._storage_is_contiguous()
+                        and not src._storage_offset() and not inp._storage_offset()):
+                    ts = tensor.shape
+                    ss = src.shape
+                    if (len(ss) == 4 and ss[0] == ts[0] and ss[1] == ts[2]
+                            and ss[2] == ts[1] and ss[3] == ts[3]
+                            and (src.dtype is tensor.dtype or src.dtype == tensor.dtype)
+                            and src.placement_backend == tensor.placement_backend
+                            and (src.device_id < 0 or tensor.device_id < 0 or src.device_id == tensor.device_id)):
+                        return src
+            phys, ok = _physical(inp)
+            if ok and phys._storage_is_contiguous():
+                return phys
+    view = jt.ops.transpose(tensor, _TRANSPOSE_0213)
+    if view._storage_is_contiguous():
+        return view
+    return view
+
+
 class _CudnnAttention(jt.Function):
     """Fused attention that saves one float per query row for its backward."""
 
-    # The tensors are the physical ones (see `_physical`); every gradient
-    # comes back in its tensor's own layout, and the output in the query's.
-    # When `layout & _PACKED_QKV`, `query` is a contiguous `[b, s, 3, h, d]`
-    # packed QKV tensor (`key` and `value` are None). On SM80+ with D=64 and
-    # no additive bias, cuDNN runs directly on packed QKV in forward and the
-    # SM80 tensor-core FA2 backward writes packed dQKV directly (zero unpack/pack).
-    def execute(self, query, key, value, bias, scale, causal, layout):
+    # One-shot Function context: skip Module.__init__ dict allocations.
+    def __init__(self):
+        pass
+
+    # Accepts logical `[b, h, s, d]` inputs (or packed `[b, s, 3, h, d]` when
+    # `layout & _PACKED_QKV`) and returns logical `[b, h, s, d]` output directly
+    # so backward receives logical `[b, h, s, d]` grad_out with zero outer
+    # differentiable transpose node.
+    def execute(self, query, key, value, bias=None, scale=None, causal=False, layout=0):
+        pre = getattr(self, "_pre_fast", None)
+        if pre is not None:
+            q_phys, k_phys, v_phys, scale, causal, layout, b, h, sq, hk, skv, d, is_bf16 = pre
+            self._pre_fast = None
+            self.scale, self.causal, self.layout = scale, causal, layout
+            q_seq = bool(layout & _Q)
+            k_seq = bool(layout & _K)
+            v_seq = bool(layout & _V)
+            bwd_d128_ok = (
+                d == 128 and _fa2_ampere_ada_available(getattr(q_phys, "device_id", -1))
+                and sq > 0 and skv > 0
+                and (skv + 63) // 64 <= 65535
+                and b * h <= 0x7fffffff
+                and (max(sq, skv) + 15) // 16 <= 0x7fffffff
+            )
+            if (is_bf16 and bwd_d128_ok
+                    and sq >= 128 and skv >= 128 and b * h * ((sq + 31) // 32) >= 96
+                    and b * h * ((sq + 31) // 32) <= 0x7fffffff
+                    and b * h * sq * 128 < (1 << 30) and b * hk * skv * 128 < (1 << 30)):
+                efn = _FA2_EAGER_FWD[0]
+                if efn is None:
+                    from .fa2_bwd_cuda import (
+                        fa2_d128_eager_fwd_bf16 as efn,
+                        _plain_tensor_type as ptfn,
+                    )
+                    _FA2_EAGER_FWD[0] = efn
+                    _FA2_PLAIN_TYPE[0] = ptfn
+                eager_res = efn(
+                    q_phys, k_phys, v_phys, scale, causal,
+                    q_seq, k_seq, v_seq, q_seq, True,
+                    _FA2_PLAIN_TYPE[0](query), (b, h, sq, hk, skv),
+                )
+                if eager_res is not None:
+                    out, stats = eager_res
+                    out.start_grad()
+                    self._bwd_fast_d128 = (b, h, sq, hk, skv, q_seq, k_seq, v_seq)
+                    self._fast_3arg = True
+                    self.saved = (q_phys, k_phys, v_phys, out, stats, None, None, None, False)
+                    return out._storage_permute(_TRANSPOSE_0213) if q_seq else out
+                fn = _FA2_WIDE_FWD_STATS[0]
+                if fn is None:
+                    from .flash_attention_cuda import _bf16_mma_fa2_wide_forward_with_stats as fn
+                    _FA2_WIDE_FWD_STATS[0] = fn
+                out, stats = fn(q_phys, k_phys, v_phys, scale, causal, q_seq, k_seq, v_seq)
+                self._bwd_fast_d128 = (b, h, sq, hk, skv, q_seq, k_seq, v_seq)
+            else:
+                out, stats = _forward(q_phys, k_phys, v_phys, scale, causal, True, None, layout, aligned=True)
+                self._bwd_fast_d128 = (
+                    (b, h, sq, hk, skv, q_seq, k_seq, v_seq) if bwd_d128_ok else None
+                )
+            self._fast_3arg = True
+            self.saved = (q_phys, k_phys, v_phys, out, stats, None, None, None, False)
+            return out._storage_permute(_TRANSPOSE_0213) if q_seq else out
+
+        self._fast_3arg = False
+        self._bwd_fast_d128 = None
         self.scale, self.causal, self.layout = scale, causal, layout
         if layout & _PACKED_QKV:
             query = _align16_contiguous(query)
@@ -1579,7 +1792,7 @@ class _CudnnAttention(jt.Function):
                     and _supported(query, query, scale, causal, True, bias, _PACKED_QKV)):
                 out, stats = _forward(query, query, query, scale, causal, True, bias, _PACKED_QKV)
                 self.saved = (query, None, None, out, stats, bias, query.shape, query.dtype, True)
-                return out
+                return jt.ops.transpose(out, _TRANSPOSE_0213)
             b, s, _, h, d = (int(x) for x in query.shape)
             q, k, v = jt.code(
                 [(b, s, h, d), (b, s, h, d), (b, s, h, d)],
@@ -1590,32 +1803,142 @@ class _CudnnAttention(jt.Function):
             inner_layout = _Q | _K | _V
             out, stats = _forward(q, k, v, scale, causal, True, bias, inner_layout)
             self.saved = (q, k, v, out, stats, bias, query.shape, query.dtype, False)
-            return out
-        query = _align16_contiguous(query)
-        key = _align16_contiguous(key)
-        value = _align16_contiguous(value)
-        out, stats = _forward(query, key, value, scale, causal, True, bias, layout)
+            return jt.ops.transpose(out, _TRANSPOSE_0213)
+        q_seq = bool(layout & _Q)
+        k_seq = bool(layout & _K)
+        v_seq = bool(layout & _V)
+        query = _align16_contiguous(_to_physical_view(query, q_seq))
+        key = _align16_contiguous(_to_physical_view(key, k_seq))
+        value = _align16_contiguous(_to_physical_view(value, v_seq))
+        out = None
+        if (bias is None and not (layout & (_PACKED_QKV | _PACKED_KV | _DENSE_OUTPUT))
+                and _fast_dtype_name(query.dtype) == "bfloat16" and query.shape[3] == 128
+                and _fa2_ampere_ada_available(getattr(query, "device_id", -1))):
+            b, h, sq, d = _logical(query, q_seq)
+            _, hk, skv, _ = _logical(key, k_seq)
+            if (sq >= 128 and skv >= 128 and hk > 0 and (h % hk) == 0
+                    and (skv + 63) // 64 <= 65535
+                    and b * h * ((sq + 31) // 32) >= 96
+                    and b * h * ((sq + 31) // 32) <= 0x7fffffff
+                    and query.numel() < (1 << 30)
+                    and key.numel() < (1 << 30)
+                    and value.numel() < (1 << 30)):
+                efn = _FA2_EAGER_FWD[0]
+                if efn is None:
+                    from .fa2_bwd_cuda import (
+                        fa2_d128_eager_fwd_bf16 as efn,
+                        _plain_tensor_type as ptfn,
+                    )
+                    _FA2_EAGER_FWD[0] = efn
+                    _FA2_PLAIN_TYPE[0] = ptfn
+                eager_res = efn(
+                    query, key, value, scale, causal,
+                    q_seq, k_seq, v_seq, q_seq, True,
+                    _FA2_PLAIN_TYPE[0](query), (b, h, sq, hk, skv),
+                )
+                if eager_res is not None:
+                    out, stats = eager_res
+                    out.start_grad()
+                    self.saved = (query, key, value, out, stats, bias, None, None, False)
+                    return out._storage_permute(_TRANSPOSE_0213) if q_seq else out
+                fn = _FA2_WIDE_FWD_STATS[0]
+                if fn is None:
+                    from .flash_attention_cuda import _bf16_mma_fa2_wide_forward_with_stats as fn
+                    _FA2_WIDE_FWD_STATS[0] = fn
+                out, stats = fn(query, key, value, scale, causal, q_seq, k_seq, v_seq)
+        if out is None:
+            out, stats = _forward(query, key, value, scale, causal, True, bias, layout, aligned=True)
         self.saved = (query, key, value, out, stats, bias, None, None, False)
-        return out
+        return jt.ops.transpose(out, _TRANSPOSE_0213) if q_seq else out
 
     def grad(self, grad_out):
         query, key, value, out, stats, bias, qkv_shape, qkv_dtype, direct_packed = self.saved
-        grad_out = grad_out.cast(query.dtype)
-        if self.layout & _PACKED_QKV:
+        if grad_out.dtype is not query.dtype and grad_out.dtype != query.dtype:
+            grad_out = grad_out.cast(query.dtype)
+        fast_d128 = self._bwd_fast_d128
+        if fast_d128 is not None:
+            b, h, sq, hk, skv, q_seq, k_seq, v_seq = fast_d128
+            if grad_out._storage_is_contiguous() and not grad_out._storage_offset():
+                go_phys, do_seq = grad_out, False
+            else:
+                go_phys, do_seq = _fast_training_phys_resolve(grad_out, (b, h, sq, 128), query.dtype)
+                if go_phys is None:
+                    go_phys, do_seq = _resolve_logical_grad_out(grad_out, b, h, sq, 128)
+            fn = _FA2_D128_BWD[0]
+            if fn is None:
+                from .fa2_bwd_cuda import fa2_d128_backward as fn
+                _FA2_D128_BWD[0] = fn
+            grad_query, grad_key, grad_value = fn(
+                query, key, value, out, go_phys, stats, self.scale, self.causal,
+                q_seq, k_seq, v_seq, do_seq, dims=(b, h, sq, hk, skv))
+            if q_seq:
+                grad_query = grad_query._storage_permute(_TRANSPOSE_0213)
+            if k_seq:
+                grad_key = grad_key._storage_permute(_TRANSPOSE_0213)
+            if v_seq:
+                grad_value = grad_value._storage_permute(_TRANSPOSE_0213)
+            return grad_query, grad_key, grad_value
+        layout = self.layout
+        if layout & _PACKED_QKV:
             if direct_packed:
                 dqkv = _fa2_packed_backward(query, out, grad_out, stats, self.scale, self.causal)
                 return dqkv, None, None, None, None, None, None
+            b, s, _, h, d = (int(x) for x in qkv_shape)
+            go_phys, do_seq = _resolve_logical_grad_out(grad_out, b, h, s, d)
+            inner_layout = _Q | _K | _V
+            if not do_seq:
+                cand = inner_layout | _DO_FLIP
+                if _supported(query, key, self.scale, self.causal, True, bias, cand):
+                    inner_layout = cand
+                else:
+                    go_phys = _align16_contiguous(jt.ops.transpose(grad_out, _TRANSPOSE_0213))
             dq, dk, dv = _backward(
-                query, key, value, out, grad_out, stats, self.scale, self.causal,
-                _Q | _K | _V, bias)
+                query, key, value, out, go_phys, stats, self.scale, self.causal,
+                inner_layout, bias, aligned=True)
             dqkv = jt.code(qkv_shape, qkv_dtype, [dq, dk, dv], cuda_src=_PACK_DQKV_SRC)
             return dqkv, None, None, None, None, None, None
-        if _fa2_unpacked_bwd_supported(query, key, value, bias, self.layout):
+        q_seq = bool(layout & _Q)
+        k_seq = bool(layout & _K)
+        v_seq = bool(layout & _V)
+        if _fa2_d128_bwd_supported(query, key, value, bias, layout):
+            b, h, sq, d = _logical(query, q_seq)
+            _, hk, skv, _ = _logical(key, k_seq)
+            go_phys, do_seq = _resolve_logical_grad_out(grad_out, b, h, sq, d)
+            fn = _FA2_D128_BWD[0]
+            if fn is None:
+                from .fa2_bwd_cuda import fa2_d128_backward as fn
+                _FA2_D128_BWD[0] = fn
+            grad_query, grad_key, grad_value = fn(
+                query, key, value, out, go_phys, stats, self.scale, self.causal,
+                q_seq, k_seq, v_seq, do_seq, dims=(b, h, sq, hk, skv))
+        elif _fa2_unpacked_bwd_supported(query, key, value, bias, layout):
             grad_query, grad_key, grad_value = _fa2_unpacked_backward(
-                query, key, value, out, grad_out, stats, self.scale, self.causal, self.layout)
-            return grad_query, grad_key, grad_value, None, None, None, None
-        grad_query, grad_key, grad_value = _backward(
-            query, key, value, out, grad_out, stats, self.scale, self.causal, self.layout, bias)
+                query, key, value, out, grad_out, stats, self.scale, self.causal, layout)
+        else:
+            b, h, sq, d = _logical(query, q_seq)
+            go_phys, do_seq = _resolve_logical_grad_out(grad_out, b, h, sq, d)
+            bwd_layout = layout
+            if do_seq != q_seq:
+                cand_layout = layout | _DO_FLIP
+                if _supported(query, key, self.scale, self.causal, True, bias, cand_layout):
+                    bwd_layout = cand_layout
+                else:
+                    go_phys = _align16_contiguous(
+                        jt.ops.transpose(grad_out, _TRANSPOSE_0213) if q_seq else grad_out)
+            grad_query, grad_key, grad_value = _backward(
+                query, key, value, out, go_phys, stats, self.scale, self.causal,
+                bwd_layout, bias, aligned=True)
+        if q_seq:
+            grad_query = (grad_query._storage_permute(_TRANSPOSE_0213)
+                          if grad_query.is_finished else jt.ops.transpose(grad_query, _TRANSPOSE_0213))
+        if k_seq:
+            grad_key = (grad_key._storage_permute(_TRANSPOSE_0213)
+                        if grad_key.is_finished else jt.ops.transpose(grad_key, _TRANSPOSE_0213))
+        if v_seq:
+            grad_value = (grad_value._storage_permute(_TRANSPOSE_0213)
+                          if grad_value.is_finished else jt.ops.transpose(grad_value, _TRANSPOSE_0213))
+        if self._fast_3arg:
+            return grad_query, grad_key, grad_value
         return grad_query, grad_key, grad_value, None, None, None, None
 
 
@@ -1639,19 +1962,17 @@ class _CudnnRoundedAttention(_CudnnAttention):
             _attention_gradients, _attention_probabilities,
         )
 
-        def logical(tensor, flag):
-            return tensor.transpose(0, 2, 1, 3) if self.layout & flag else tensor
+        def logical_q(tensor):
+            return tensor.transpose(0, 2, 1, 3) if self.layout & _Q else tensor
 
-        query, key, value = (logical(tensor, flag)
-                             for tensor, flag in zip(self.inputs, (_Q, _K, _V)))
-        out = logical(self.saved[3], _Q)
+        query, key, value = self.inputs
+        out = logical_q(self.saved[3])
         with jt.flag_scope(amp_reg=0):
             probabilities = _attention_probabilities(query, key, None, False, self.scale)
             gradients = _attention_gradients(
-                query, key, value, probabilities, logical(grad_out, _Q), self.scale,
+                query, key, value, probabilities, grad_out, self.scale,
                 rounded_output=out)
-        return tuple(logical(tensor, flag) for tensor, flag in
-                     zip(gradients, (_Q, _K, _V))) + (None, None, None, None)
+        return tuple(gradients) + (None, None, None, None)
 
 
 def _mask_bias(attn_mask, query_dims, key_dims, dtype):
@@ -1737,9 +2058,13 @@ def _cudnn_fused_attention(query, key, value, attn_mask=None, dropout_p=0.0,
     heads, key_heads = int(query_shape[1]), int(key_shape[1])
     if key_heads != heads and not ((grouped or enable_gqa) and key_heads > 0 and heads % key_heads == 0):
         return None
-    dtype = _jittor_dtype_name(query.dtype)
-    if dtype not in _DTYPES or _jittor_dtype_name(key.dtype) != dtype \
-            or _jittor_dtype_name(value.dtype) != dtype:
+    q_dt = query.dtype
+    dtype = _jittor_dtype_name(q_dt)
+    if dtype not in _DTYPES:
+        return None
+    if key.dtype is not q_dt and _jittor_dtype_name(key.dtype) != dtype:
+        return None
+    if value.dtype is not q_dt and _jittor_dtype_name(value.dtype) != dtype:
         return None
     reduced_precision = False
     if not _accuracy_admitted(query):
@@ -1834,7 +2159,7 @@ def _cudnn_fused_attention(query, key, value, attn_mask=None, dropout_p=0.0,
     def logical(out):
         # The output is laid out as the query is; hand it back as the
         # [b, h, s, d] view the caller asked for.
-        return out.transpose(0, 2, 1, 3) if q_seq else out
+        return jt.ops.transpose(out, (0, 2, 1, 3)) if q_seq else out
 
     if attn_mask is None:
         if not training and min(_logical(query, q_seq)[2], _logical(key, k_seq)[2]) >= 256:
@@ -1857,16 +2182,16 @@ def _cudnn_fused_attention(query, key, value, attn_mask=None, dropout_p=0.0,
             else:
                 return None
         if training:
-            if not reduced_precision:
+            if not reduced_precision and not q_own_contig and query_shape == key_shape:
                 packed_train = _packed_qkv_root_for_training(orig_query, orig_key, orig_value)
                 if packed_train is not None and _supported(
                         query, key, scale, is_causal, True, layout=_Q | _K | _V):
                     return _CudnnAttention.apply(
                         packed_train, None, None, None, scale, bool(is_causal),
-                        _PACKED_QKV).transpose(0, 2, 1, 3)
+                        _PACKED_QKV)
             implementation = _CudnnRoundedAttention if reduced_precision else _CudnnAttention
-            return logical(implementation.apply(
-                query, key, value, None, scale, bool(is_causal), layout))
+            return implementation.apply(
+                orig_query, orig_key, orig_value, None, scale, bool(is_causal), layout)
         return logical(_forward(query, key, value, scale, bool(is_causal), False,
                                 layout=layout)[0])
     # Constant masks can use cuDNN's biased backward.
@@ -1888,13 +2213,13 @@ def _cudnn_fused_attention(query, key, value, attn_mask=None, dropout_p=0.0,
     if io_bias:
         bias = _cast_io_bias(bias, query.dtype)
     if training:
-        out = _CudnnAttention.apply(query, key, value, bias, scale, bool(is_causal), layout)
-    else:
-        out = _forward(query, key, value, scale, bool(is_causal), False, bias, layout)[0]
+        out = _CudnnAttention.apply(orig_query, orig_key, orig_value, bias, scale, bool(is_causal), layout)
+        return jt.ternary(live.broadcast(out.shape), out, jt.zeros_like(out))
+    out = _forward(query, key, value, scale, bool(is_causal), False, bias, layout)[0]
     # Empty rows were made safe before cuDNN computes statistics. This masks
     # their outputs and upstream gradients to zero in the kernel's layout.
     if q_seq:
-        live = live._storage_permute(jt.NanoVector((0, 2, 1, 3)))
+        live = live._storage_permute(_TRANSPOSE_0213)
     return logical(jt.ternary(live.broadcast(out.shape), out, jt.zeros_like(out)))
 
 
@@ -2011,8 +2336,113 @@ def _supports(query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False,
             query, key, value, attn_mask, dropout_p, is_causal)))
 
 
+def _fast_training_phys_resolve(t, shape, dt=None, pb=None, dev=None):
+    """Return ``(phys_var, seq_major_flag)`` or ``(None, False)`` for fast verified training route."""
+    td = t.__dict__
+    if td and (td.get("_jittor_gradient_hooks") or td.get("_backward_hooks")
+               or td.get("_retains_grad") or td.get("retains_grad")):
+        return None, False
+    if t._storage_is_contiguous() and not t._storage_offset():
+        return t, False
+    if dt is None:
+        dt = t.dtype
+    if pb is None:
+        pb = t.placement_backend
+    if dev is None:
+        dev = t.device_id
+    s0, s1, s2, s3 = shape
+    base = t._storage_view_base_object()
+    if base is not None and base._storage_is_contiguous():
+        bs = base.shape
+        if len(bs) == 4 and bs[0] == s0 and bs[1] == s2 and bs[2] == s1 and bs[3] == s3:
+            st2 = s1 * s3
+            st0 = s2 * st2
+            ts = t._storage_strides()
+            if (ts[0] == st0 and ts[1] == s3 and ts[2] == st2 and ts[3] == 1
+                    and not base._storage_offset() and not t._storage_offset()
+                    and (base.dtype is dt or base.dtype == dt)
+                    and base.placement_backend == pb
+                    and (base.device_id < 0 or dev < 0 or base.device_id == dev)):
+                return base, True
+    if t._transpose_view_axes() == _TRANSPOSE_0213:
+        src = t._transpose_view_source()
+        if (src is not None and src._storage_is_contiguous()
+                and not src._storage_offset() and not t._storage_offset()):
+            ss = src.shape
+            if (len(ss) == 4 and ss[0] == s0 and ss[1] == s2
+                    and ss[2] == s1 and ss[3] == s3
+                    and (src.dtype is dt or src.dtype == dt)
+                    and src.placement_backend == pb
+                    and (src.device_id < 0 or dev < 0 or src.device_id == dev)):
+                return src, True
+    return None, False
+
+
+def _cudnn_fused_attention_verified(query, key, value, is_causal=False, scale=None,
+                                    enable_gqa=False, q_shape=None, k_shape=None,
+                                    finished=False, q_dt=None, pb=None, dev=None):
+    """Fast verified training/inference entry for warm _ROUTES hits (no mask, no dropout)."""
+    if _JT_FLAGS_CA.no_grad or not (query.requires_grad or key.requires_grad or value.requires_grad):
+        return _cudnn_fused_attention(
+            query, key, value, is_causal=is_causal, scale=scale,
+            grouped=enable_gqa, enable_gqa=enable_gqa, optimize_inference=True)
+    if jt.core.backend_deterministic_algorithms_enabled():
+        return None
+    if q_shape is None:
+        q_shape = query.shape
+    if len(q_shape) != 4 or q_shape[3] < 32:
+        return _cudnn_fused_attention(
+            query, key, value, is_causal=is_causal, scale=scale,
+            grouped=enable_gqa, enable_gqa=enable_gqa, optimize_inference=True)
+    if k_shape is None:
+        k_shape = key.shape
+    if q_dt is None:
+        q_dt = query.dtype
+        pb = query.placement_backend
+        dev = query.device_id
+    q_phys, q_seq = _fast_training_phys_resolve(query, q_shape, q_dt, pb, dev)
+    k_phys, k_seq = _fast_training_phys_resolve(key, k_shape, q_dt, pb, dev)
+    v_phys, v_seq = _fast_training_phys_resolve(value, k_shape, q_dt, pb, dev)
+    if q_phys is None or k_phys is None or v_phys is None:
+        return _cudnn_fused_attention(
+            query, key, value, is_causal=is_causal, scale=scale,
+            grouped=enable_gqa, enable_gqa=enable_gqa, optimize_inference=True)
+    b, h, sq, d = q_shape
+    hk, skv = k_shape[1], k_shape[2]
+    is_bf16 = (q_dt == _BF16_NANO)
+    if (hk <= 0 or (h % hk) != 0 or (not enable_gqa and hk != h)
+            or not (is_bf16 or q_dt == _F16_NANO)):
+        return _cudnn_fused_attention(
+            query, key, value, is_causal=is_causal, scale=scale,
+            grouped=enable_gqa, enable_gqa=enable_gqa, optimize_inference=True)
+    layout = (_Q if q_seq else 0) | (_K if k_seq else 0) | (_V if v_seq else 0)
+    scale_f = float(scale) if scale is not None else float(d) ** -0.5
+    # Native SM80/SM89 BF16 D=128 path runs both forward and backward without cuDNN.
+    if not (d == 128 and is_bf16 and _fa2_ampere_ada_available(dev)
+            and sq >= 128 and skv >= 128 and (skv + 63) // 64 <= 65535
+            and b * h * ((sq + 31) // 32) >= 96
+            and b * h * ((sq + 31) // 32) <= 0x7fffffff
+            and b * h * sq * 128 < (1 << 30) and b * hk * skv * 128 < (1 << 30)):
+        if not _supported(q_phys, k_phys, scale_f, is_causal, True, layout=layout):
+            return None
+    ctx = _CudnnAttention()
+    ctx._pre_fast = (q_phys, k_phys, v_phys, scale_f, bool(is_causal), layout,
+                     b, h, sq, hk, skv, d, is_bf16)
+    return ctx._run_call(query, key, value)
+
+
+def _cudnn_fused_attention_gqa_verified(query, key, value, is_causal=False, scale=None,
+                                        enable_gqa=True, q_shape=None, k_shape=None,
+                                        finished=False, q_dt=None, pb=None, dev=None):
+    return _cudnn_fused_attention_verified(
+        query, key, value, is_causal, scale, True, q_shape, k_shape, finished, q_dt, pb, dev)
+
+
 def _cudnn_fused_attention_auto(query, key, value, **kwargs):
     return _cudnn_fused_attention(query, key, value, optimize_inference=True, **kwargs)
+
+
+_cudnn_fused_attention_auto._jt_fast_verified = _cudnn_fused_attention_verified
 
 
 # Not `dtypes=`: the registry filters on every tensor argument, and a bool mask
@@ -2024,6 +2454,9 @@ register_kernel("nn.cudnn_attention", "cuda", _cudnn_fused_attention, supports=_
 
 def _cudnn_fused_attention_gqa(query, key, value, **kwargs):
     return _cudnn_fused_attention(query, key, value, grouped=True, optimize_inference=True, **kwargs)
+
+
+_cudnn_fused_attention_gqa._jt_fast_verified = _cudnn_fused_attention_gqa_verified
 
 
 # Grouped-query attention without repeating the key and value heads first: a

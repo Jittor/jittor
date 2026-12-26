@@ -295,6 +295,8 @@ include backends/cuda/kernels/nn/cudnn_conv_epilogue.cc
 include backends/cuda/kernels/nn/cudnn_sdpa.cc
 include backends/cuda/kernels/nn/efficient_attention.cu
 include backends/cuda/kernels/nn/efficient_attention.h
+include backends/cuda/kernels/nn/fa2_d128_bwd_kernels.cuh
+include backends/cuda/kernels/nn/fa2_d128_eager.cu
 include backends/cuda/kernels/nn/fused_attention_f32_vjp.cc
 include backends/cuda/kernels/nn/split_kv_attention.cuh
 include backends/cuda/libraries/cub/include/cub_test.h
@@ -1925,6 +1927,8 @@ include src/runtime/backends/cuda_streams.h
 include src/runtime/collective_dtype.h
 include src/runtime/configuration.cc
 include src/runtime/configuration.h
+include src/runtime/cuda_eager_launch.cc
+include src/runtime/cuda_eager_launch.h
 include src/runtime/cuda_fast_ops.h
 include src/runtime/cuda_streams.h
 include src/runtime/device.cc

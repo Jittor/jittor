@@ -122,7 +122,7 @@ def _official_packed_build_dir(root: pathlib.Path) -> str:
     dtypes = sorted(set(_facade._official_dtypes()))
     digest_key += "|head_dims=" + ",".join(dims)
     digest_key += "|dtypes=" + ",".join(dtypes)
-    digest_key += "|direct_packed_forward=7"
+    digest_key += "|direct_packed_forward=8"
     digest = _facade.hashlib.sha256(digest_key.encode("utf-8")).hexdigest()[:16]
     return _facade._default_build_root("flashattn_jittor", "official_flash_attn_packed", digest)
 
