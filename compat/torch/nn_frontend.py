@@ -11,6 +11,19 @@ from .frontend import _default_tensor_dtype, make_parameter_type, tensor_fronten
 from .parameter_containers import make_parameter_containers
 from .nn_adoption import adopt_owned_children
 
+_EMPTY_EXTERNAL = frozenset()
+_FLOATING_DTYPES = frozenset(
+    ("float16", "bfloat16", "float32", "float64", "complex64", "complex128")
+)
+_POSITIONAL_KINDS = (
+    inspect.Parameter.POSITIONAL_ONLY,
+    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+)
+_KEYWORD_KINDS = (
+    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+    inspect.Parameter.KEYWORD_ONLY,
+)
+
 
 def _lstm_execute(self, input, hx=None):
     # Torch accepts both [h, c] and (h, c). Native recurrence uses a tuple
@@ -41,26 +54,42 @@ def module_setattr(module, name, value):
     if attributes.get("_native_parameter_construction", False):
         return owner.native_module.__setattr__(module, name, value)
     layers = attributes.get("layers")
-    if layers is not None and isinstance(module, owner.backend.nn.Sequential) and name in layers:
+    if layers is not None and isinstance(module, owner.sequential_type) and name in layers:
         if value is not None and not isinstance(value, owner.native_module):
             raise TypeError(f"cannot assign '{type(value).__name__}' as child module '{name}'")
         # Sequential's registry, traversal and forward all read this mapping.
         layers[name] = value
         return
-    if getattr(type(value), "_torch_is_buffer", False) and not name.startswith("_"):
+    tv = type(value)
+    if tv is int or tv is float or tv is bool or tv is str or tv is bytes:
+        object.__setattr__(module, name, value)
+        return
+    if value is None:
+        return owner.native_module.__setattr__(module, name, value)
+    if getattr(tv, "_torch_is_buffer", False) and not name.startswith("_"):
         module.register_buffer(name, value, persistent=getattr(value, "persistent", True))
         return
-    if isinstance(value, owner.backend.Var) and not name.startswith("_"):
-        parameters = attributes.setdefault("_parameter_names", set())
-        non_parameters = attributes.setdefault("_non_parameter_names", set())
-        if isinstance(value, owner.Parameter):
-            parameters.add(name)
-            non_parameters.discard(name)
-            attributes.setdefault("_buffer_names", set()).discard(name)
-            attributes.setdefault("_non_persistent_buffer_names", set()).discard(name)
-        elif name not in attributes.get("_buffer_names", ()):
-            if name not in parameters:
-                non_parameters.add(name)
+    param_type = owner.Parameter
+    is_param = tv is param_type
+    is_var = is_param or tv is owner.tensor_type or isinstance(value, owner.var_type)
+    if is_var:
+        if not is_param:
+            is_param = isinstance(value, param_type)
+        if not name.startswith("_"):
+            parameters = attributes.setdefault("_parameter_names", set())
+            non_parameters = attributes.setdefault("_non_parameter_names", set())
+            if is_param:
+                parameters.add(name)
+                non_parameters.discard(name)
+                attributes.setdefault("_buffer_names", set()).discard(name)
+                attributes.setdefault("_non_persistent_buffer_names", set()).discard(name)
+            elif name not in attributes.get("_buffer_names", ()):
+                if name not in parameters:
+                    non_parameters.add(name)
+        if is_param and name in attributes and not isinstance(attributes[name], owner.module_or_var):
+            del attributes[name]
+        object.__setattr__(module, name, value)
+        return
     # torch registers a submodule or parameter when one is first assigned. A
     # name that held something else until then -- diffusers writes
     # `self.mid_block = None` and builds the block later -- is registered at
@@ -69,10 +98,9 @@ def module_setattr(module, name, value):
     # it `named_parameters()` listed an SD UNet's mid block before its up
     # blocks, where torch lists it after, and anything pairing parameters by
     # position paired the wrong ones.
-    if name in attributes and isinstance(value, (owner.native_module, owner.Parameter)) \
-            and not isinstance(attributes[name], (owner.native_module, owner.backend.Var)):
-        del attributes[name]
-    if isinstance(value, owner.native_module) or value is None:
+    if isinstance(value, owner.native_module):
+        if name in attributes and not isinstance(attributes[name], owner.module_or_var):
+            del attributes[name]
         return owner.native_module.__setattr__(module, name, value)
     object.__setattr__(module, name, value)
 
@@ -325,34 +353,159 @@ class LayerInitializer:
     def __init__(self, owner, native):
         self.owner = owner
         self.native = native
-        self._group_norm = native is getattr(owner.backend.nn, "GroupNorm", None)
-        self._conv1d = native is getattr(owner.backend.nn, "Conv1d", None)
+        nn_mod = owner.backend.nn
+        self._group_norm = native is getattr(nn_mod, "GroupNorm", None)
+        self._conv1d = native is getattr(nn_mod, "Conv1d", None)
+        self._is_embedding = native.__name__ == "Embedding"
+        bn_base = getattr(nn_mod, "BatchNorm", ())
+        self._is_batch_norm = isinstance(bn_base, type) and issubclass(native, bn_base)
+        standard_norms = tuple(
+            getattr(nn_mod, name, None)
+            for name in ("BatchNorm", "BatchNorm1d", "BatchNorm2d", "BatchNorm3d")
+        )
+        self._is_standard_batch_norm = self._is_batch_norm and (native in standard_norms)
+        self._needs_dtype_cast = (
+            native.__name__ not in ("Linear", "Embedding")
+            and not getattr(native, "_torch_typed_initializer", False)
+        )
         if self._group_norm:
             self.original = partial(_init_group_norm, native.__init__)
         elif (isinstance(native, type)
-              and isinstance(getattr(owner.backend.nn, "InstanceNorm", None), type)
-              and issubclass(native, owner.backend.nn.InstanceNorm)):
+              and isinstance(getattr(nn_mod, "InstanceNorm", None), type)
+              and issubclass(native, nn_mod.InstanceNorm)):
             self.original = partial(_init_instance_norm, native.__init__)
         else:
             self.original = native.__init__
         self.signature = inspect.signature(self.original)
+        self._has_padding_mode = "padding_mode" in self.signature.parameters
+        self._init_fast_bind()
         self.__wrapped__ = self.original
         self.__name__ = "__init__"
+
+    def _init_fast_bind(self):
+        params = tuple(self.signature.parameters.values())
+        self._fast_bind = False
+        self._max_pos = 0
+        self._has_var_kw = False
+        self._kw_names = _EMPTY_EXTERNAL
+        self._pos_by_name = {}
+        self._dtype_pos = -1
+        self._dtype_kw = False
+        self._device_pos = -1
+        self._device_kw = False
+        self._freeze_pos = -1
+        self._freeze_kw = False
+        self._sync_pos = -1
+        self._sync_kw = False
+        if not params or params[0].kind not in _POSITIONAL_KINDS:
+            return
+        kw_names = set()
+        pos_by_name = {}
+        pos_idx = 0
+        for param in params[1:]:
+            kind = param.kind
+            if kind is inspect.Parameter.VAR_POSITIONAL:
+                return
+            if kind is inspect.Parameter.VAR_KEYWORD:
+                self._has_var_kw = True
+                continue
+            pname = param.name
+            if kind in _POSITIONAL_KINDS:
+                if kind is inspect.Parameter.POSITIONAL_OR_KEYWORD:
+                    kw_names.add(pname)
+                    pos_by_name[pname] = pos_idx
+                if pname == "dtype":
+                    self._dtype_pos = pos_idx
+                    self._dtype_kw = kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
+                elif pname == "device":
+                    self._device_pos = pos_idx
+                    self._device_kw = kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
+                elif pname == "_freeze":
+                    self._freeze_pos = pos_idx
+                    self._freeze_kw = kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
+                elif pname == "sync":
+                    self._sync_pos = pos_idx
+                    self._sync_kw = kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
+                pos_idx += 1
+            elif kind is inspect.Parameter.KEYWORD_ONLY:
+                kw_names.add(pname)
+                if pname == "dtype":
+                    self._dtype_kw = True
+                elif pname == "device":
+                    self._device_kw = True
+                elif pname == "_freeze":
+                    self._freeze_kw = True
+                elif pname == "sync":
+                    self._sync_kw = True
+        self._max_pos = pos_idx
+        self._kw_names = frozenset(kw_names)
+        self._pos_by_name = pos_by_name
+        self._fast_bind = True
+
+    def _extract_init_options(self, module, args, kwargs):
+        if self._fast_bind:
+            n_args = len(args)
+            if n_args <= self._max_pos:
+                valid = True
+                if kwargs:
+                    kw_names = self._kw_names
+                    pos_by_name = self._pos_by_name
+                    has_var_kw = self._has_var_kw
+                    for k in kwargs:
+                        if not has_var_kw and k not in kw_names:
+                            valid = False
+                            break
+                        pos = pos_by_name.get(k)
+                        if pos is not None and pos < n_args:
+                            valid = False
+                            break
+                if valid:
+                    dp = self._dtype_pos
+                    if dp >= 0 and dp < n_args:
+                        requested_dtype = args[dp]
+                    elif self._dtype_kw and "dtype" in kwargs:
+                        requested_dtype = kwargs["dtype"]
+                    else:
+                        requested_dtype = None
+                    devp = self._device_pos
+                    if devp >= 0 and devp < n_args:
+                        requested_device = args[devp]
+                    elif self._device_kw and "device" in kwargs:
+                        requested_device = kwargs["device"]
+                    else:
+                        requested_device = None
+                    frozen = False
+                    if self._is_embedding:
+                        fp = self._freeze_pos
+                        if fp >= 0 and fp < n_args:
+                            frozen = bool(args[fp])
+                        elif self._freeze_kw and "_freeze" in kwargs:
+                            frozen = bool(kwargs["_freeze"])
+                    sync_supplied = False
+                    if self._is_standard_batch_norm:
+                        sp = self._sync_pos
+                        sync_supplied = (
+                            (sp >= 0 and sp < n_args)
+                            or (self._sync_kw and "sync" in kwargs)
+                        )
+                    return requested_dtype, requested_device, frozen, sync_supplied
+        arguments = self.signature.bind_partial(module, *args, **kwargs).arguments
+        requested_dtype = arguments.get("dtype")
+        requested_device = arguments.get("device")
+        frozen = bool(arguments.get("_freeze", False)) if self._is_embedding else False
+        sync_supplied = "sync" in arguments if self._is_standard_batch_norm else False
+        return requested_dtype, requested_device, frozen, sync_supplied
 
     def __get__(self, instance, owner=None):
         return self if instance is None else types.MethodType(self, instance)
 
     def __call__(self, module, *args, **kwargs):
         owner = self.owner
-        padding_mode = self._take_torch_only_kwargs(kwargs)
-        arguments = self.signature.bind_partial(module, *args, **kwargs)
-        requested_dtype = arguments.arguments.get("dtype")
-        requested_device = arguments.arguments.get("device")
+        padding_mode = self._take_torch_only_kwargs(kwargs) if kwargs else None
+        requested_dtype, requested_device, frozen, sync_supplied = self._extract_init_options(
+            module, args, kwargs
+        )
         external = owner.external_objects(args, kwargs)
-        frozen = False
-        if self.native.__name__ == "Embedding":
-            arguments = inspect.signature(self.original).bind_partial(module, *args, **kwargs)
-            frozen = bool(arguments.arguments.get("_freeze", False))
         with tensor_frontend(owner.tensor_type, device=requested_device):
             previous = vars(module).get("_native_parameter_construction")
             object.__setattr__(module, "_native_parameter_construction", True)
@@ -372,10 +525,8 @@ class LayerInitializer:
                 adopt_owned_children(owner, module, external, frozen)
                 for _view_attr in ("_modules", "_parameters", "_buffers"):
                     getattr(module, _view_attr, None)
-                if issubclass(self.native, getattr(owner.backend.nn, "BatchNorm", ())):
-                    standard_norms = tuple(getattr(owner.backend.nn, name, None) for name in
-                                           ("BatchNorm", "BatchNorm1d", "BatchNorm2d", "BatchNorm3d"))
-                    if self.native in standard_norms and "sync" not in arguments.arguments:
+                if self._is_batch_norm:
+                    if self._is_standard_batch_norm and not sync_supplied:
                         # Torch BatchNorm keeps rank-local statistics. Global
                         # statistics belong to the explicit SyncBatchNorm API.
                         object.__setattr__(module, "sync", False)
@@ -390,8 +541,7 @@ class LayerInitializer:
                 # explicit float32 spelling, ignoring Torch's default dtype
                 # and even a public dtype= argument. Checkpoint loaders infer
                 # their destination dtype from these freshly built tensors.
-                if (self.native.__name__ not in ("Linear", "Embedding")
-                        and not getattr(self.native, "_torch_typed_initializer", False)):
+                if self._needs_dtype_cast:
                     target_dtype = (_default_tensor_dtype(owner.backend)
                                     if requested_dtype is None else dtype_name(requested_dtype))
                     _cast_owned_constructor_tensors(owner, module, external, target_dtype)
@@ -410,9 +560,7 @@ class LayerInitializer:
         torch itself accepts only ``'zeros'`` -- has it removed and recorded
         on the module, and any other mode is refused rather than ignored.
         """
-        if "padding_mode" not in kwargs:
-            return None
-        if "padding_mode" in inspect.signature(self.original).parameters:
+        if "padding_mode" not in kwargs or self._has_padding_mode:
             return None
         mode = kwargs.pop("padding_mode")
         if mode != "zeros":
@@ -424,16 +572,21 @@ class LayerInitializer:
 def _cast_owned_constructor_tensors(owner, module, external, target_dtype):
     """Apply a Torch constructor's dtype without touching supplied objects."""
     seen, converted, pending = set(), {}, [module]
-    floating = ("float16", "bfloat16", "float32", "float64", "complex64", "complex128")
+    floating = _FLOATING_DTYPES
+    has_external = bool(external)
+    native_module = owner.native_module
     while pending:
         current = pending.pop()
-        if id(current) in seen or id(current) in external:
+        cid = id(current)
+        if cid in seen or (has_external and cid in external):
             continue
-        seen.add(id(current))
-        pending.extend(child for child in current._modules.values()
-                       if isinstance(child, owner.native_module))
+        seen.add(cid)
+        for child in current._modules.values():
+            if isinstance(child, native_module):
+                pending.append(child)
         for name, value, role in tuple(current._var_roles()):
-            if role not in ("parameter", "buffer", "non_persistent_buffer") or id(value) in external:
+            if (role not in ("parameter", "buffer", "non_persistent_buffer")
+                    or (has_external and id(value) in external)):
                 continue
             source_dtype = dtype_name(value.dtype)
             if source_dtype not in floating or source_dtype == target_dtype:
@@ -458,6 +611,13 @@ class NNFrontendOwner:
         self.backend = backend
         self.tensor_type = tensor_type
         self.native_module = backend.nn.Module
+        self.var_type = getattr(backend, "Var", ())
+        self.sequential_type = getattr(backend.nn, "Sequential", ())
+        self.module_or_var = (
+            (self.native_module, self.var_type)
+            if isinstance(self.var_type, type)
+            else self.native_module
+        )
         self.Parameter = make_parameter_type(backend, tensor_type)
         self.Module = type("Module", (self.native_module,), {
             "__module__": "torch.nn", "__slots__": (),
@@ -470,19 +630,64 @@ class NNFrontendOwner:
         self.modules = {}
 
     def external_objects(self, args, kwargs):
-        seen = set()
-        pending = [args, kwargs]
-        while pending:
-            value = pending.pop()
-            if id(value) in seen:
+        pending = None
+        for v in args:
+            if v is None:
                 continue
-            seen.add(id(value))
-            if isinstance(value, self.native_module):
-                pending.extend(vars(value).values())
+            tv = type(v)
+            if tv is int or tv is float or tv is bool or tv is str or tv is bytes:
+                continue
+            if pending is None:
+                pending = [v]
+            else:
+                pending.append(v)
+        if kwargs:
+            for v in kwargs.values():
+                if v is None:
+                    continue
+                tv = type(v)
+                if tv is int or tv is float or tv is bool or tv is str or tv is bytes:
+                    continue
+                if pending is None:
+                    pending = [v]
+                else:
+                    pending.append(v)
+        if pending is None:
+            return _EMPTY_EXTERNAL
+        seen = set()
+        seen_add = seen.add
+        native_module = self.native_module
+        tensor_type = self.tensor_type
+        param_type = self.Parameter
+        pop = pending.pop
+        extend = pending.extend
+        while pending:
+            value = pop()
+            if value is None:
+                continue
+            tv = type(value)
+            if tv is int or tv is float or tv is bool or tv is str or tv is bytes:
+                continue
+            vid = id(value)
+            if vid in seen:
+                continue
+            seen_add(vid)
+            if tv is tensor_type or tv is param_type:
+                continue
+            if tv is dict:
+                if value:
+                    extend(value.values())
+            elif tv is list or tv is tuple:
+                if value:
+                    extend(value)
+            elif isinstance(value, native_module):
+                attrs = getattr(value, "__dict__", None)
+                if attrs:
+                    extend(attrs.values())
             elif isinstance(value, dict):
-                pending.extend(value.values())
+                extend(value.values())
             elif isinstance(value, (tuple, list)):
-                pending.extend(value)
+                extend(value)
         return seen
 
     def adapt_class(self, native):
