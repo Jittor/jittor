@@ -3407,6 +3407,12 @@ _FAST_BINARY_OPERATORS = ('__add__', '__radd__', '__sub__', '__rsub__',
 
 def _try_fused_neox_rope_add(cos_term, src, sin_tensor, sin_term=None):
     """Fuse ``(x * cos) + (rotate_half(x) * sin)`` into one CUDA/ACL RoPE kernel."""
+    if not isinstance(cos_term, _owner.jt.Var) or cos_term.shape != src.shape:
+        return None
+    if sin_term is not None and (
+        not isinstance(sin_term, _owner.jt.Var) or sin_term.shape != src.shape
+    ):
+        return None
     if not _owner.jt.flags.no_grad:
         if not src.is_stop_grad() and (
             cos_term.is_stop_grad()

@@ -709,7 +709,10 @@ PyObject* eager_rope_add(PyObject* product, PyObject* tag, const Var* like) {
         return none();
     PyObject* source = PyTuple_GET_ITEM(tag, 0);
     PyObject* sine = PyTuple_GET_ITEM(tag, 1);
+    // Factor recovery strips pending broadcasts. Check both products before
+    // replacing the addition with a kernel whose output has the source shape.
     if (!is_var(source) || !is_var(sine)
+            || like->shape != GET_RAW_PTR(VarHolder, source)->var->shape
             || !same_accelerator_placement(like, GET_RAW_PTR(VarHolder, source)->var)
             || !same_accelerator_placement(like, GET_RAW_PTR(VarHolder, sine)->var))
         return none();
