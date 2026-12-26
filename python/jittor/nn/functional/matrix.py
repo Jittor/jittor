@@ -895,6 +895,12 @@ def matmul(a, b):
         c = jt.matmul(a, b)
         assert c.shape == [8, 10, 3, 5]
     """
+    if (jt.flags.amp_reg and isinstance(a, jt.Var) and var_dtype_name(a) == "float64"
+            and isinstance(b, jt.Var) and var_dtype_name(b) == "float64"):
+        from jittor._runtime.amp_context import torch_autocast_active
+        if torch_autocast_active():
+            with jt.flag_scope(amp_reg=jt.amp_flags.disabled):
+                return jt.core._matmul_contraction_call(_matmul_impl, _matmul_fallback, a, b)
     return jt.core._matmul_contraction_call(_matmul_impl, _matmul_fallback, a, b)
 
 
