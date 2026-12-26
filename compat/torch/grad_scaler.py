@@ -69,7 +69,6 @@ class GradScaler(_NativeGradScaler):
                          backoff_factor=backoff_factor,
                          growth_interval=growth_interval, enabled=enabled)
         self._scale_initialized = False
-        self._optimizer_states = {}
 
     # Native optimizers clear consumed gradients on a skipped step. Torch's
     # caller owns zero_grad(), and may inspect non-finite gradients afterwards.
@@ -105,30 +104,24 @@ class GradScaler(_NativeGradScaler):
             "not use scaler.scale(loss or outputs) earlier in the iteration."
             % operation)
 
-    def _optimizer_state(self, optimizer):
-        return self._optimizer_states.setdefault(id(optimizer), {
-            "stage": OptState.READY, "checked": False,
-            "found_inf": False, "found_inf_var": None})
-
     def unscale_(self, optimizer):
         if not self._enabled:
             return
         self._check_initialized("unscale_")
-        state = self._optimizer_state(optimizer)
-        if state["stage"] is OptState.UNSCALED:
+        state = self._per_optimizer_states.get(id(optimizer))
+        if state is not None and state["stage"] is OptState.UNSCALED:
             raise RuntimeError("unscale_() has already been called on this optimizer since the last update().")
-        if state["stage"] is OptState.STEPPED:
+        if state is not None and state["stage"] is OptState.STEPPED:
             raise RuntimeError("unscale_() is being called after step().")
         grads = self._grads(optimizer)
         self._unscale_grads(optimizer, grads, self._allow_fp16_grads)
+        state = self._per_optimizer_states[id(optimizer)]
+        state["stage"] = OptState.UNSCALED
+        state["checked"] = False
         self._synchronize_found_inf(optimizer)
-        native_state = self._per_optimizer_states.get(id(optimizer))
-        if native_state is not None:
-            native_state["found_inf"] = self._found_inf
-            native_state["found_inf_var"] = self._found_inf_var
-        state.update(stage=OptState.UNSCALED,
-                     checked=bool(grads) or self._allow_empty_gradients,
-                     found_inf=self._found_inf, found_inf_var=self._found_inf_var)
+        state["found_inf"] = self._found_inf
+        state["found_inf_var"] = self._found_inf_var
+        state["checked"] = bool(grads) or self._allow_empty_gradients
 
     def _validate_grads(self, grads):
         if not self._allow_fp16_grads and any(
@@ -144,15 +137,13 @@ class GradScaler(_NativeGradScaler):
         if "closure" in kwargs:
             raise RuntimeError("Closure use is not currently supported if GradScaler is enabled.")
         self._check_initialized("step")
-        state = self._optimizer_state(optimizer)
-        if state["stage"] is OptState.STEPPED:
-            raise RuntimeError("step() has already been called since the last update().")
-        if state["stage"] is OptState.READY:
+        state = self._per_optimizer_states.get(id(optimizer))
+        if state is None:
             self.unscale_(optimizer)
+            state = self._per_optimizer_states[id(optimizer)]
+        elif state["stage"] is OptState.STEPPED:
+            raise RuntimeError("step() has already been called since the last update().")
         assert state["checked"], "No inf checks were recorded for this optimizer."
-        self._unscaled = True
-        self._found_inf = state["found_inf"]
-        self._found_inf_var = state["found_inf_var"]
         result = super().step(optimizer, *args, **kwargs)
         state["stage"] = OptState.STEPPED
         return result
@@ -162,14 +153,8 @@ class GradScaler(_NativeGradScaler):
             return
         self._check_initialized("update")
         if new_scale is None:
-            states = [state for state in self._optimizer_states.values() if state["checked"]]
-            assert states, "No inf checks were recorded prior to update."
-            self._found_inf = any(state["found_inf"] for state in states)
-            flags = [state["found_inf_var"] for state in states
-                     if state["found_inf_var"] is not None]
-            self._found_inf_var = jt.stack(flags).any() if flags else None
-            if self._found_inf and self._found_inf_var is not None:
-                self._found_inf_var = jt.ones_like(self._found_inf_var)
+            assert any(state["checked"] for state in self._per_optimizer_states.values()), (
+                "No inf checks were recorded prior to update.")
         elif isinstance(new_scale, jt.Var):
             reason = ("new_scale should be a float or a 1-element tensor "
                       "with requires_grad=False on the scaler device.")
@@ -191,8 +176,6 @@ class GradScaler(_NativeGradScaler):
         if new_scale is not None:
             with np.errstate(over="ignore", invalid="ignore"):
                 self._scale = float(np.float32(self._scale))
-        self._optimizer_states.clear()
-        self._unscaled = False
 
 
 class _LegacyDeviceGradScaler(GradScaler):
