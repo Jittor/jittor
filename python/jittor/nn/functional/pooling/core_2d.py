@@ -229,15 +229,35 @@ def _pool2d(x, *, ceil_mode, count_include_pad, kernel_size, op, padding, return
             w -= 1
         use_code_op = op in ['maximum', 'minimum']
 
+    may_be_nhwc = (
+        use_code_op and _state.pool_use_code_op and not return_indices
+        and (not x._storage_is_contiguous() or C == 1 or (H == 1 and W == 1))
+    )
+    backend_max_tried = False
+    if (
+        not may_be_nhwc
+        and op == "maximum"
+        and _state.pool_use_code_op
+        and h > 0 and w > 0
+        and (h - 1) * stride[0] < H + padding[0]
+        and (w - 1) * stride[1] < W + padding[1]
+    ):
+        backend_max_tried = True
+        need_idx = bool(return_indices)
+        res = _BACKEND_MAX_POOL(
+            x, kernel_size, stride, padding,
+            (int(h), int(w)), need_idx, False, not need_idx,
+        )
+        if res is not None:
+            return res
+
     fast = try_dispatch(
         "nn.pool2d", x, kernel_size, stride, padding,
         None, return_indices, ceil_mode, count_include_pad, op)
     if fast is not None:
         return fast
-    from jittor._core.dtypes import dtype_name
     dtype = dtype_name(x.dtype)
     if dtype in ("float16", "bfloat16"):
-        from jittor._runtime.dispatch import dispatch_context
         if dispatch_context(x).backend == "rocm":
             # Max/min selects one of the original half values exactly in
             # FP32. The FP32 pooling backward also avoids unsupported
@@ -250,11 +270,11 @@ def _pool2d(x, *, ceil_mode, count_include_pad, kernel_size, op, padding, return
                     values, indices = result
                     return values.cast(dtype), indices
                 return result.cast(dtype)
-    if use_code_op and _state.pool_use_code_op and not return_indices:
+    if may_be_nhwc:
         source = channels_last_source(x)
         if source is not None:
             if (jt.flags.no_grad and not jt.flags.amp_reg and op == "maximum"
-                    and dtype_name(x.dtype) == "float16" and x.numel() >= (1 << 20)
+                    and dtype == "float16" and x.numel() >= (1 << 20)
                     and kernel_size[0] * kernel_size[1] <= 16
                     and dispatch_context(x).backend == "cuda"):
                 inputs = _affine_relu_inputs(x, source)
@@ -263,18 +283,19 @@ def _pool2d(x, *, ceil_mode, count_include_pad, kernel_size, op, padding, return
             return _max_pool2d_nhwc(source, op, kernel_size, stride, padding, h, w)
     if use_code_op and _state.pool_use_code_op:
         if (
-            op == "maximum"
+            not backend_max_tried
+            and op == "maximum"
             and h > 0 and w > 0
             and (h - 1) * stride[0] < H + padding[0]
             and (w - 1) * stride[1] < W + padding[1]
         ):
+            need_idx = bool(return_indices)
             res = _BACKEND_MAX_POOL(
-                x, list(kernel_size), list(stride), list(padding),
-                [int(h), int(w)], bool(return_indices), False,
+                x, kernel_size, stride, padding,
+                (int(h), int(w)), need_idx, False, not need_idx,
             )
             if res is not None:
-                out_val, out_idx = res
-                return (out_val, out_idx) if return_indices else out_val
+                return res
         forward_body = f'''
                 int k3 = i3*{stride[1]}-{padding[1]};
                 int k2 = i2*{stride[0]}-{padding[0]};

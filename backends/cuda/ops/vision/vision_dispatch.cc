@@ -13,9 +13,35 @@ namespace {
 
 using namespace cuda_dispatch;
 
+#if defined(IS_CUDA) && !defined(IS_COREX)
+inline int pool_float_dtype_id(NanoString dt) {
+    if (dt == ns_float32) return 0;
+    if (dt == ns_float16) return 1;
+    if (dt == ns_bfloat16) return 2;
+    if (dt == ns_float64) return 3;
+    return -1;
+}
+
+inline bool pool_vec_i32_bounds(const NanoVector& v, int64 lo) {
+    constexpr int64 kMax = std::numeric_limits<int>::max();
+    for (int i = 0; i < (int)v.size(); ++i) {
+        if (v[i] < lo || v[i] > kMax) return false;
+    }
+    return true;
+}
+
+inline bool pool_spatial_i32_bounds(const NanoVector& shape, int start, int end) {
+    constexpr int64 kMax = std::numeric_limits<int>::max();
+    for (int i = start; i < end; ++i) {
+        if (shape[i] < 0 || shape[i] > kMax) return false;
+    }
+    return true;
+}
+#endif
+
 PyObject* cuda_dispatch_avg_pool(PyObject* const* args, Py_ssize_t nargs) {
     if (nargs != 7) return nullptr;
-    VarHolder* x = check_cuda_vh(args[0], kDtypeFloat3);
+    VarHolder* x = check_cuda_vh(args[0], kDtypeFloat4);
     if (!x) return nullptr;
     NanoVector kernel, stride, padding, out_spatial;
     bool count_include_pad = true;
@@ -24,23 +50,211 @@ PyObject* cuda_dispatch_avg_pool(PyObject* const* args, Py_ssize_t nargs) {
             || !parse_nanovec(args[3], padding) || !parse_nanovec(args[4], out_spatial)
             || !parse_bool(args[5], count_include_pad) || !parse_int(args[6], mode))
         return nullptr;
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    Var* xv = nullptr;
+    DirectExecTarget tgt;
+    if (can_direct_exec_cuda(args[0], xv, tgt)) {
+        const int dt = pool_float_dtype_id(xv->dtype());
+        const int ndim = static_cast<int>(xv->shape.size());
+        bool valid = (dt >= 0) && (mode >= 0 && mode <= 3)
+            && pool_vec_i32_bounds(out_spatial, 0);
+        if (valid) {
+            if (mode == 1) {
+                valid = (ndim == 5 && kernel.size() == 3 && stride.size() == 3
+                         && padding.size() == 3 && out_spatial.size() == 3
+                         && pool_vec_i32_bounds(kernel, 1)
+                         && pool_vec_i32_bounds(stride, 1)
+                         && pool_vec_i32_bounds(padding, 0)
+                         && pool_spatial_i32_bounds(xv->shape, 2, 5));
+            } else if (mode == 0) {
+                const bool ok_1d = (ndim == 3 && kernel.size() == 1 && stride.size() == 1
+                                    && padding.size() == 1 && out_spatial.size() == 1);
+                const bool ok_2d = (ndim == 4 && kernel.size() == 2 && stride.size() == 2
+                                    && padding.size() == 2 && out_spatial.size() == 2);
+                valid = (ok_1d || ok_2d)
+                    && pool_vec_i32_bounds(kernel, 1)
+                    && pool_vec_i32_bounds(stride, 1)
+                    && pool_vec_i32_bounds(padding, 0)
+                    && pool_spatial_i32_bounds(xv->shape, 2, ndim);
+            } else if (mode == 2) {
+                const bool ok_1d = (ndim == 3 && out_spatial.size() == 1);
+                const bool ok_2d = (ndim == 4 && out_spatial.size() == 2);
+                valid = (ok_1d || ok_2d) && pool_spatial_i32_bounds(xv->shape, 2, ndim);
+            } else {
+                valid = (ndim == 4 && out_spatial.size() == 2)
+                    && pool_spatial_i32_bounds(xv->shape, 1, 4);
+            }
+        }
+        if (valid) {
+            NanoVector oshape;
+            if (mode == 3) {
+                oshape.push_back(xv->shape[0]);
+                oshape.push_back(out_spatial[0]);
+                oshape.push_back(out_spatial[1]);
+                oshape.push_back(xv->shape[3]);
+            } else {
+                oshape.push_back(xv->shape[0]);
+                oshape.push_back(xv->shape[1]);
+                for (int i = 0; i < (int)out_spatial.size(); ++i) oshape.push_back(out_spatial[i]);
+            }
+            const int cp = count_include_pad ? 1 : 0;
+            if (PyObject* res = run_direct_cuda_single(
+                    tgt, oshape, xv->dtype(),
+                    [&](Var* out, DirectExecCudaScope& sc) -> bool {
+                        if (!out->num) return true;
+                        sc.arm_launch();
+                        if (mode == 3) {
+                            cuda_fast_adaptive_avg_pool2d_nhwc_t(
+                                xv->mem_ptr, out->mem_ptr,
+                                xv->shape[0], xv->shape[1], xv->shape[2], xv->shape[3],
+                                out_spatial[0], out_spatial[1], dt);
+                        } else if (mode == 2) {
+                            if (ndim == 3) {
+                                cuda_fast_adaptive_avg_pool2d_t(
+                                    xv->mem_ptr, out->mem_ptr,
+                                    xv->shape[0], xv->shape[1], 1, xv->shape[2],
+                                    1, out_spatial[0], dt);
+                            } else {
+                                cuda_fast_adaptive_avg_pool2d_t(
+                                    xv->mem_ptr, out->mem_ptr,
+                                    xv->shape[0], xv->shape[1], xv->shape[2], xv->shape[3],
+                                    out_spatial[0], out_spatial[1], dt);
+                            }
+                        } else if (mode == 0) {
+                            if (ndim == 3) {
+                                cuda_fast_avg_pool2d_t(
+                                    xv->mem_ptr, out->mem_ptr,
+                                    xv->shape[0], xv->shape[1], 1, xv->shape[2],
+                                    1, out_spatial[0],
+                                    1, kernel[0], 1, stride[0], 0, padding[0], cp, dt);
+                            } else {
+                                cuda_fast_avg_pool2d_t(
+                                    xv->mem_ptr, out->mem_ptr,
+                                    xv->shape[0], xv->shape[1], xv->shape[2], xv->shape[3],
+                                    out_spatial[0], out_spatial[1],
+                                    kernel[0], kernel[1], stride[0], stride[1],
+                                    padding[0], padding[1], cp, dt);
+                            }
+                        } else {
+                            cuda_fast_avg_pool3d_t(
+                                xv->mem_ptr, out->mem_ptr,
+                                xv->shape[0], xv->shape[1],
+                                xv->shape[2], xv->shape[3], xv->shape[4],
+                                out_spatial[0], out_spatial[1], out_spatial[2],
+                                kernel[0], kernel[1], kernel[2],
+                                stride[0], stride[1], stride[2],
+                                padding[0], padding[1], padding[2], cp, dt);
+                        }
+                        return true;
+                    })) {
+                return res;
+            }
+        }
+    }
+#endif
     static auto ctor = op_constructor<VarPtr, Var*, NanoVector, NanoVector, NanoVector, NanoVector, bool, int>("fast_avg_pool");
     return wrap_one(ctor(x->grad_input(), kernel, stride, padding, out_spatial, count_include_pad, mode));
 }
 
 PyObject* cuda_dispatch_max_pool(PyObject* const* args, Py_ssize_t nargs) {
-    if (nargs < 5 || nargs > 7) return nullptr;
-    VarHolder* x = check_cuda_vh(args[0], kDtypeFloat3);
+    if (nargs < 5 || nargs > 8) return nullptr;
+    VarHolder* x = check_cuda_vh(args[0], kDtypeFloat4);
     if (!x) return nullptr;
     NanoVector kernel, stride, padding, out_spatial;
-    bool need_indices = false, is_3d = false;
+    bool need_indices = false, is_3d = false, return_single = false;
     if (!parse_nanovec(args[1], kernel) || !parse_nanovec(args[2], stride)
             || !parse_nanovec(args[3], padding) || !parse_nanovec(args[4], out_spatial))
         return nullptr;
     if (nargs >= 6 && !parse_bool(args[5], need_indices)) return nullptr;
     if (nargs >= 7 && !parse_bool(args[6], is_3d)) return nullptr;
+    if (nargs >= 8 && !parse_bool(args[7], return_single)) return nullptr;
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    Var* xv = nullptr;
+    DirectExecTarget tgt;
+    if (can_direct_exec_cuda(args[0], xv, tgt)) {
+        const int dt = pool_float_dtype_id(xv->dtype());
+        const int ndim = static_cast<int>(xv->shape.size());
+        bool valid = (dt >= 0)
+            && pool_vec_i32_bounds(kernel, 1)
+            && pool_vec_i32_bounds(stride, 1)
+            && pool_vec_i32_bounds(padding, 0)
+            && pool_vec_i32_bounds(out_spatial, 0);
+        if (valid) {
+            if (is_3d) {
+                valid = (ndim == 5 && kernel.size() == 3 && stride.size() == 3
+                         && padding.size() == 3 && out_spatial.size() == 3
+                         && pool_spatial_i32_bounds(xv->shape, 2, 5));
+            } else {
+                const bool ok_1d = (ndim == 3 && kernel.size() == 1 && stride.size() == 1
+                                    && padding.size() == 1 && out_spatial.size() == 1);
+                const bool ok_2d = (ndim == 4 && kernel.size() == 2 && stride.size() == 2
+                                    && padding.size() == 2 && out_spatial.size() == 2);
+                valid = (ok_1d || ok_2d) && pool_spatial_i32_bounds(xv->shape, 2, ndim);
+            }
+        }
+        if (valid) {
+            NanoVector oshape;
+            oshape.push_back(xv->shape[0]);
+            oshape.push_back(xv->shape[1]);
+            for (int i = 0; i < (int)out_spatial.size(); ++i) oshape.push_back(out_spatial[i]);
+            auto launch_mp = [&](Var* out, int64_t* idx_ptr, DirectExecCudaScope& sc) {
+                if (!out->num) return;
+                sc.arm_launch();
+                if (!is_3d) {
+                    if (ndim == 3) {
+                        cuda_fast_max_pool2d_t(
+                            xv->mem_ptr, out->mem_ptr, idx_ptr,
+                            xv->shape[0], xv->shape[1], 1, xv->shape[2], 1, out_spatial[0],
+                            1, kernel[0], 1, stride[0], 0, padding[0], dt);
+                    } else {
+                        cuda_fast_max_pool2d_t(
+                            xv->mem_ptr, out->mem_ptr, idx_ptr,
+                            xv->shape[0], xv->shape[1], xv->shape[2], xv->shape[3],
+                            out_spatial[0], out_spatial[1],
+                            kernel[0], kernel[1], stride[0], stride[1],
+                            padding[0], padding[1], dt);
+                    }
+                } else {
+                    cuda_fast_max_pool3d_t(
+                        xv->mem_ptr, out->mem_ptr, idx_ptr,
+                        xv->shape[0], xv->shape[1],
+                        xv->shape[2], xv->shape[3], xv->shape[4],
+                        out_spatial[0], out_spatial[1], out_spatial[2],
+                        kernel[0], kernel[1], kernel[2],
+                        stride[0], stride[1], stride[2],
+                        padding[0], padding[1], padding[2], dt);
+                }
+            };
+            if (return_single && !need_indices) {
+                if (PyObject* res = run_direct_cuda_single(
+                        tgt, oshape, xv->dtype(),
+                        [&](Var* out, DirectExecCudaScope& sc) -> bool {
+                            launch_mp(out, nullptr, sc);
+                            return true;
+                        })) {
+                    return res;
+                }
+            } else {
+                NanoVector shapes[2] = {oshape, need_indices ? oshape : NanoVector(0)};
+                NanoString dtypes[2] = {xv->dtype(), ns_int64};
+                if (PyObject* res = run_direct_cuda_multi(
+                        tgt, 2, shapes, dtypes,
+                        [&](vector<VarPtr>& outs, DirectExecCudaScope& sc) -> bool {
+                            int64_t* idx_ptr = need_indices
+                                ? static_cast<int64_t*>(outs[1]->mem_ptr) : nullptr;
+                            launch_mp(outs[0].ptr, idx_ptr, sc);
+                            return true;
+                        })) {
+                    return res;
+                }
+            }
+        }
+    }
+#endif
     static auto ctor = op_constructor<vector<VarPtr>, Var*, NanoVector, NanoVector, NanoVector, NanoVector, bool, bool>("fast_max_pool");
-    return wrap_many(ctor(x->grad_input(), kernel, stride, padding, out_spatial, need_indices, is_3d));
+    auto res = ctor(x->grad_input(), kernel, stride, padding, out_spatial, need_indices, is_3d);
+    if (return_single && !need_indices) return wrap_one(move(res[0]));
+    return wrap_many(move(res));
 }
 
 PyObject* cuda_dispatch_resize(PyObject* const* args, Py_ssize_t nargs) {
@@ -111,8 +325,8 @@ PyObject* cuda_dispatch_pad4d(PyObject* const* args, Py_ssize_t nargs) {
 
 // ---------------- Static Registration Table ----------------
 
-RegisterBackendOp reg_cuda_avg_pool     (BackendId::Cuda, BackendOpSlot::AvgPool,      cuda_dispatch_avg_pool,      "fast_avg_pool",      kDtypeFloat3, /*allow_amp=*/true);
-RegisterBackendOp reg_cuda_max_pool     (BackendId::Cuda, BackendOpSlot::MaxPool,      cuda_dispatch_max_pool,      "fast_max_pool",      kDtypeFloat3, /*allow_amp=*/true);
+RegisterBackendOp reg_cuda_avg_pool     (BackendId::Cuda, BackendOpSlot::AvgPool,      cuda_dispatch_avg_pool,      "fast_avg_pool",      kDtypeFloat4, /*allow_amp=*/true);
+RegisterBackendOp reg_cuda_max_pool     (BackendId::Cuda, BackendOpSlot::MaxPool,      cuda_dispatch_max_pool,      "fast_max_pool",      kDtypeFloat4, /*allow_amp=*/true);
 RegisterBackendOp reg_cuda_resize       (BackendId::Cuda, BackendOpSlot::Resize,       cuda_dispatch_resize,        "fast_resize",        kDtypeFloat3);
 RegisterBackendOp reg_cuda_grid_sample  (BackendId::Cuda, BackendOpSlot::GridSample,   cuda_dispatch_grid_sample,   "fast_grid_sample",   kDtypeFloat3);
 RegisterBackendOp reg_cuda_affine_grid  (BackendId::Cuda, BackendOpSlot::AffineGrid,   cuda_dispatch_affine_grid,   "fast_affine_grid",   kDtypeFloat3);
