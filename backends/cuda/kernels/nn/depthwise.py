@@ -95,7 +95,7 @@ def depthwise_forward_nhwc(x_nhwc, weight, output_shape_nhwc, stride, padding, d
 
 
 _DEPTHWISE_ROWS_KERNEL = r"""
-template <typename T, int KH, int KW, int ROWS, bool BIAS>
+template <typename T, int KH, int KW, int ROWS, bool BIAS, bool SEED_BIAS>
 __global__ void depthwise_reuse_rows(
         const T* __restrict__ x, const T* __restrict__ weight,
         const T* __restrict__ bias, T* __restrict__ out,
@@ -115,7 +115,12 @@ __global__ void depthwise_reuse_rows(
     #pragma unroll
     for (int i = 0; i < KH * KW; ++i) filter[i] = static_cast<float>(weight[i]);
 
+    const float shift = BIAS ? static_cast<float>(bias[channel]) : 0.f;
     float result[ROWS][2] = {};
+    if (SEED_BIAS) {
+        #pragma unroll
+        for (int r = 0; r < ROWS; ++r) result[r][0] = result[r][1] = shift;
+    }
     #pragma unroll
     for (int i = 0; i < KH + ROWS - 1; ++i) {
         const int h = row - ph + i;
@@ -136,14 +141,13 @@ __global__ void depthwise_reuse_rows(
             }
         }
     }
-    const float shift = BIAS ? static_cast<float>(bias[channel]) : 0.f;
     #pragma unroll
     for (int r = 0; r < ROWS; ++r) {
         if (row + r < oh) {
             T* pair = out + (row + r) * ow + column;
-            pair[0] = static_cast<T>(BIAS ? result[r][0] + shift : result[r][0]);
+            pair[0] = static_cast<T>(BIAS && !SEED_BIAS ? result[r][0] + shift : result[r][0]);
             if (column + 1 < ow)
-                pair[1] = static_cast<T>(BIAS ? result[r][1] + shift : result[r][1]);
+                pair[1] = static_cast<T>(BIAS && !SEED_BIAS ? result[r][1] + shift : result[r][1]);
         }
     }
 }
@@ -160,8 +164,10 @@ def _depthwise_forward_rows(x, weight, output_shape, padding, bias=None):
     blocks = (items + threads - 1) // threads
     inputs = [x, weight] if bias is None else [x, weight, bias]
     bias_pointer = "nullptr" if bias is None else "in2_p"
+    seed_bias = bias is not None and dtype_name(x.dtype) == "bfloat16"
     return jt.code(output_shape, x.dtype, inputs, cuda_header=_DEPTHWISE_ROWS_KERNEL, cuda_src=f"""
-        depthwise_reuse_rows<in0_type, {kh}, {kw}, {rows}, {str(bias is not None).lower()}>
+        depthwise_reuse_rows<in0_type, {kh}, {kw}, {rows},
+                             {str(bias is not None).lower()}, {str(seed_bias).lower()}>
             <<<dim3({blocks}, {channels}, {batch}), {threads}>>>(
                 in0_p, in1_p, {bias_pointer}, out0_p, {channels}, {height}, {width},
                 {oh}, {ow}, {padding[0]}, {padding[1]});
@@ -195,8 +201,7 @@ __device__ __forceinline__ float jt_depthwise_accumulate(
 
 # Conv1d can arrive as either NCL1 or NC1L. Both store one dense signal
 # per plane. Skip 2-D tile division and the shared filter barrier for short
-# filters. Keep forward accumulation in T and input gradients in FP32, just
-# as in the spatial kernels below.
+# filters. Keep signal forward accumulation in T and input gradients in FP32.
 _SIGNAL_HEADER = _ACCUMULATE_HEADER + r"""
 template <typename T, int K, bool Backward>
 __global__ void depthwise_signal(const T* __restrict__ src,
@@ -236,11 +241,11 @@ def _signal_geometry(x, kernel, stride, padding, dilation):
     return None
 
 
-def depthwise_forward(x, weight, output_shape, stride, padding, dilation):
+def depthwise_forward(x, weight, output_shape, stride, padding, dilation, bias=None):
     if _supports_depthwise_rows(x, weight, output_shape, stride, dilation):
-        return _depthwise_forward_rows(x, weight, output_shape, padding)
+        return _depthwise_forward_rows(x, weight, output_shape, padding, bias)
     Kh, Kw = weight.shape[-2:]
-    signal = _signal_geometry(x, (Kh, Kw), stride, padding, dilation)
+    signal = None if bias is not None else _signal_geometry(x, (Kh, Kw), stride, padding, dilation)
     if signal is not None:
         k, pad = signal
         return jt.code(output_shape, x.dtype, [x, weight], cuda_header=_SIGNAL_HEADER,
@@ -251,18 +256,23 @@ def depthwise_forward(x, weight, output_shape, stride, padding, dilation):
                     <<<dim3((int64_t(length) + 127) / 128, in0_shape1, in0_shape0), 128>>>(
                         in0_p, in1_p, out0_p, in0_shape2 * in0_shape3, length, {pad});
         """)
+    # CUDA depthwise BF16 starts the FP32 dot product at the bias and
+    # rounds once on store. Other dtypes keep their original accumulator.
+    accumulator = "float" if dtype_name(x.dtype) == "bfloat16" else "input_type"
+    inputs = [x, weight] if bias is None else [x, weight, bias]
     return jt.code(
             output_shape,
             x.dtype,
-            [x, weight],
+            inputs,
             cuda_header=_ACCUMULATE_HEADER + """
-        template <typename T,
+        template <typename T, typename Acc, bool BIAS,
             int filter_height,
             int filter_width,
             int stride_height,
             int stride_width>
         __global__ void KernelDepthwiseConv(
             const T *const __restrict__ input_data, const T *const __restrict__ filter_data,
+            const T *const __restrict__ bias,
             const int batch_size, const int output_channels, const int output_height,
             const int output_width, const int input_channels,
             const int input_height, const int input_width,
@@ -290,7 +300,7 @@ def depthwise_forward(x, weight, output_shape, stride, padding, dilation):
                 ((size_t)batch * input_channels + c_out) * input_height * input_width;
             const int h_in_start = -padding_height + h_out * stride_height;
             const int w_in_start = -padding_width + w_out * stride_width;
-            T value = 0;
+            Acc value = BIAS ? static_cast<Acc>(bias[c_out]) : Acc(0);
             #pragma unroll
             for (int h_f = 0; h_f < filter_height; ++h_f) {
                 const int h_in = h_in_start + h_f * dilate_height;
@@ -301,7 +311,8 @@ def depthwise_forward(x, weight, output_shape, stride, padding, dilation):
                         const int w_in = w_in_start + w_f * dilate_width;
                         if ((unsigned)w_in < (unsigned)input_width) {
                             value = jt_depthwise_accumulate(
-                                s_weight[h_f * filter_width + w_f], x_row[w_in], value);
+                                static_cast<Acc>(s_weight[h_f * filter_width + w_f]),
+                                static_cast<Acc>(x_row[w_in]), value);
                         }
                     }
                 }
@@ -309,7 +320,7 @@ def depthwise_forward(x, weight, output_shape, stride, padding, dilation):
             const size_t index =
                 (((size_t)batch * output_channels + c_out) * output_height + h_out)
                 * output_width + w_out;
-            output_data[index] = value;
+            output_data[index] = static_cast<T>(value);
         }
         """,
         cuda_src=f"""
@@ -341,10 +352,11 @@ def depthwise_forward(x, weight, output_shape, stride, padding, dilation):
                 dim3 threads(tx, ty, 1);
                 dim3 grid(tiles_w * tiles_h, output_channels, batch_size);
                 KernelDepthwiseConv<
-                    input_type, ksize_height, ksize_width,
-                    stride_height, stride_width>
+                    input_type, {accumulator}, {str(bias is not None).lower()},
+                    ksize_height, ksize_width, stride_height, stride_width>
                 <<<grid, threads>>>(
-                    input_p, filter_p, batch_size, output_channels, output_height,
+                    input_p, filter_p, {"in2_p" if bias is not None else "nullptr"},
+                    batch_size, output_channels, output_height,
                     output_width, input_channels, input_height, input_width,
                     padding_height, padding_width, dilate_height,
                     dilate_width, tiles_w, output_p);
