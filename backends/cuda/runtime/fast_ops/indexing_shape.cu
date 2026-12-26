@@ -132,69 +132,286 @@ __device__ __forceinline__ void atomic_add_elem(void* base, int64_t idx, float d
     }
 }
 
-// ---- Embedding (+ optional max_norm renorm) ----
+// ---- Embedding (+ O(V/32 + n_idx + n_unique * D) bitset-compacted vectorized max_norm renorm) ----
 template <typename IdxT>
-__global__ void k_emb_mark_used(
-    const IdxT* __restrict__ idx, uint8_t* __restrict__ used,
-    int64_t n_idx, int64_t V
+__global__ __launch_bounds__(256) void k_emb_validate_bounds(
+    const IdxT* __restrict__ idx, int64_t n_idx, int64_t V, IndexFault* fault
 ) {
     for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
          i < n_idx;
          i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
         int64_t r = static_cast<int64_t>(idx[i]);
-        if (r >= 0 && r < V) used[r] = 1u;
+        if (r < 0 || r >= V) {
+            if (fault) {
+                if (atomicCAS(&fault->claimed, 0, 1) == 0) {
+                    fault->index = r;
+                    fault->size = V;
+                    __threadfence_system();
+                    fault->dim = 0;
+                    __threadfence_system();
+                }
+            } else {
+                printf("index %lld is out of bounds for dimension 0 with size %lld\n",
+                       (long long)r, (long long)V);
+            }
+            __trap();
+            return;
+        }
     }
 }
 
-template <int DTYPE>
-__global__ void k_emb_renorm_warp(
-    void* __restrict__ weight, const uint8_t* __restrict__ used,
-    int64_t V, int64_t D, float max_norm, float norm_type
+template <typename IdxT, typename UniqueRowT>
+__global__ __launch_bounds__(256) void k_emb_validate_and_collect_unique(
+    const IdxT* __restrict__ idx,
+    uint32_t* __restrict__ n_unique,
+    uint32_t* __restrict__ bitset,
+    UniqueRowT* __restrict__ unique_rows,
+    int64_t n_idx, int64_t V, IndexFault* fault
 ) {
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < n_idx;
+         i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+        int64_t r = static_cast<int64_t>(idx[i]);
+        if (r < 0 || r >= V) {
+            if (fault) {
+                if (atomicCAS(&fault->claimed, 0, 1) == 0) {
+                    fault->index = r;
+                    fault->size = V;
+                    __threadfence_system();
+                    fault->dim = 0;
+                    __threadfence_system();
+                }
+            } else {
+                printf("index %lld is out of bounds for dimension 0 with size %lld\n",
+                       (long long)r, (long long)V);
+            }
+            __trap();
+            return;
+        }
+        uint64_t ur = static_cast<uint64_t>(r);
+        uint32_t bit = 1u << (ur & 31u);
+        uint32_t old = atomicOr(&bitset[ur >> 5], bit);
+        if ((old & bit) == 0u) {
+            uint32_t pos = atomicAdd(n_unique, 1u);
+            unique_rows[pos] = static_cast<UniqueRowT>(r);
+        }
+    }
+}
+
+__device__ __forceinline__ float emb_norm_accum_val(float v, float norm_type, int norm_mode) {
+    // norm_mode: 0 -> L2, 1 -> L1, 2 -> L0, 3 -> +inf, 4 -> -inf, 5 -> general p
+    if (norm_mode == 0) return v * v;
+    if (norm_mode == 1) return ::fabsf(v);
+    if (norm_mode == 2) return (v != 0.0f) ? 1.0f : 0.0f;
+    if (norm_mode == 3 || norm_mode == 4) return ::fabsf(v);
+    return ::powf(::fabsf(v), norm_type);
+}
+
+__device__ __forceinline__ float emb_norm_finalize(float acc, float norm_type, int norm_mode) {
+    if (norm_mode == 0) {
+        acc = warp_allsum_f32(acc);
+        return ::sqrtf(acc);
+    }
+    if (norm_mode == 1 || norm_mode == 2) {
+        return warp_allsum_f32(acc);
+    }
+    if (norm_mode == 3) {
+        return warp_allmax_nan_f32(acc);
+    }
+    if (norm_mode == 4) {
+        return warp_allmin_nan_f32(acc);
+    }
+    acc = warp_allsum_f32(acc);
+    return ::powf(acc, 1.0f / norm_type);
+}
+
+// Fast 1-pass register-cached vectorized renorm for aligned D <= 512 (1 load + 1 store per row).
+template <int DTYPE, typename UniqueRowT>
+__global__ __launch_bounds__(256) void k_emb_renorm_unique_vec16(
+    void* __restrict__ weight,
+    const uint32_t* __restrict__ n_unique_ptr,
+    const UniqueRowT* __restrict__ unique_rows,
+    int64_t D, float max_norm, float norm_type, int norm_mode
+) {
+    const uint32_t total_u = *n_unique_ptr;
     const int wid = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int wpb = blockDim.x >> 5;
-    const int64_t total_w = static_cast<int64_t>(gridDim.x) * wpb;
-    for (int64_t row = static_cast<int64_t>(blockIdx.x) * wpb + wid; row < V; row += total_w) {
-        if (!used[row]) continue;
-        const int64_t base = row * D;
-        float acc = 0.0f;
-        if (norm_type == 2.0f) {
-            for (int64_t c = lane; c < D; c += 32) {
-                float v = load_elem_f32<DTYPE>(weight, base + c);
-                acc += v * v;
-            }
-            acc = warp_allsum_f32(acc);
-            float norm = ::sqrtf(acc);
-            if (norm > max_norm) {
-                float scale = max_norm / (norm + 1e-7f);
-                for (int64_t c = lane; c < D; c += 32) {
-                    store_elem_f32<DTYPE>(weight, base + c, load_elem_f32<DTYPE>(weight, base + c) * scale);
+    const uint32_t total_w = static_cast<uint32_t>(gridDim.x) * static_cast<uint32_t>(wpb);
+    const uint32_t start_w = static_cast<uint32_t>(blockIdx.x) * static_cast<uint32_t>(wpb) + static_cast<uint32_t>(wid);
+
+    if constexpr (DTYPE == 0) {
+        const int64_t D4 = D >> 2;
+        float4* w4 = static_cast<float4*>(weight);
+        for (uint32_t u = start_w; u < total_u; u += total_w) {
+            int64_t row = static_cast<int64_t>(unique_rows[u]);
+            float4* rptr = w4 + row * D4;
+            float4 buf[4];
+            float acc = (norm_mode == 4) ? CUDART_INF_F : 0.0f;
+            int n_load = 0;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                int64_t c4 = lane + (j << 5);
+                if (c4 < D4) {
+                    float4 v4 = rptr[c4];
+                    buf[j] = v4;
+                    ++n_load;
+                    float a0 = emb_norm_accum_val(v4.x, norm_type, norm_mode);
+                    float a1 = emb_norm_accum_val(v4.y, norm_type, norm_mode);
+                    float a2 = emb_norm_accum_val(v4.z, norm_type, norm_mode);
+                    float a3 = emb_norm_accum_val(v4.w, norm_type, norm_mode);
+                    if (norm_mode == 3) {
+                        acc = (isnan(acc) || isnan(a0)) ? CUDART_NAN_F : fmaxf(acc, a0);
+                        acc = (isnan(acc) || isnan(a1)) ? CUDART_NAN_F : fmaxf(acc, a1);
+                        acc = (isnan(acc) || isnan(a2)) ? CUDART_NAN_F : fmaxf(acc, a2);
+                        acc = (isnan(acc) || isnan(a3)) ? CUDART_NAN_F : fmaxf(acc, a3);
+                    } else if (norm_mode == 4) {
+                        acc = (isnan(acc) || isnan(a0)) ? CUDART_NAN_F : fminf(acc, a0);
+                        acc = (isnan(acc) || isnan(a1)) ? CUDART_NAN_F : fminf(acc, a1);
+                        acc = (isnan(acc) || isnan(a2)) ? CUDART_NAN_F : fminf(acc, a2);
+                        acc = (isnan(acc) || isnan(a3)) ? CUDART_NAN_F : fminf(acc, a3);
+                    } else {
+                        acc += a0 + a1 + a2 + a3;
+                    }
                 }
             }
-        } else {
-            for (int64_t c = lane; c < D; c += 32) {
-                float v = ::fabsf(load_elem_f32<DTYPE>(weight, base + c));
-                acc += (norm_type == 1.0f) ? v : ::powf(v, norm_type);
-            }
-            acc = warp_allsum_f32(acc);
-            float norm = (norm_type == 1.0f) ? acc : ::powf(acc, 1.0f / norm_type);
+            float norm = emb_norm_finalize(acc, norm_type, norm_mode);
             if (norm > max_norm) {
-                float scale = max_norm / (norm + 1e-7f);
-                for (int64_t c = lane; c < D; c += 32) {
-                    store_elem_f32<DTYPE>(weight, base + c, load_elem_f32<DTYPE>(weight, base + c) * scale);
+                float scale = max_norm / fmaxf(norm, 1e-7f);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    if (j < n_load) {
+                        float4 v4 = buf[j];
+                        v4.x *= scale;
+                        v4.y *= scale;
+                        v4.z *= scale;
+                        v4.w *= scale;
+                        rptr[lane + (j << 5)] = v4;
+                    }
+                }
+            }
+        }
+    } else {
+        constexpr bool IS_BF16 = (DTYPE == 2);
+        const int64_t D8 = D >> 3;
+        uint4* w8 = static_cast<uint4*>(weight);
+        for (uint32_t u = start_w; u < total_u; u += total_w) {
+            int64_t row = static_cast<int64_t>(unique_rows[u]);
+            uint4* rptr = w8 + row * D8;
+            float fbuf[2][8];
+            float acc = (norm_mode == 4) ? CUDART_INF_F : 0.0f;
+            int n_load = 0;
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                int64_t c8 = lane + (j << 5);
+                if (c8 < D8) {
+                    uint4 raw = rptr[c8];
+                    unpack_pair_16f<IS_BF16>(raw.x, fbuf[j][0], fbuf[j][1]);
+                    unpack_pair_16f<IS_BF16>(raw.y, fbuf[j][2], fbuf[j][3]);
+                    unpack_pair_16f<IS_BF16>(raw.z, fbuf[j][4], fbuf[j][5]);
+                    unpack_pair_16f<IS_BF16>(raw.w, fbuf[j][6], fbuf[j][7]);
+                    ++n_load;
+                    #pragma unroll
+                    for (int k = 0; k < 8; ++k) {
+                        float av = emb_norm_accum_val(fbuf[j][k], norm_type, norm_mode);
+                        if (norm_mode == 3) {
+                            acc = (isnan(acc) || isnan(av)) ? CUDART_NAN_F : fmaxf(acc, av);
+                        } else if (norm_mode == 4) {
+                            acc = (isnan(acc) || isnan(av)) ? CUDART_NAN_F : fminf(acc, av);
+                        } else {
+                            acc += av;
+                        }
+                    }
+                }
+            }
+            float norm = emb_norm_finalize(acc, norm_type, norm_mode);
+            if (norm > max_norm) {
+                float scale = max_norm / fmaxf(norm, 1e-7f);
+                #pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    if (j < n_load) {
+                        uint4 out_v;
+                        out_v.x = pack_pair_16f<IS_BF16>(fbuf[j][0] * scale, fbuf[j][1] * scale);
+                        out_v.y = pack_pair_16f<IS_BF16>(fbuf[j][2] * scale, fbuf[j][3] * scale);
+                        out_v.z = pack_pair_16f<IS_BF16>(fbuf[j][4] * scale, fbuf[j][5] * scale);
+                        out_v.w = pack_pair_16f<IS_BF16>(fbuf[j][6] * scale, fbuf[j][7] * scale);
+                        rptr[lane + (j << 5)] = out_v;
+                    }
                 }
             }
         }
     }
 }
 
+template <int DTYPE, typename UniqueRowT>
+__global__ __launch_bounds__(256) void k_emb_renorm_unique_general(
+    void* __restrict__ weight,
+    const uint32_t* __restrict__ n_unique_ptr,
+    const UniqueRowT* __restrict__ unique_rows,
+    int64_t D, float max_norm, float norm_type, int norm_mode
+) {
+    const uint32_t total_u = *n_unique_ptr;
+    const int wid = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int wpb = blockDim.x >> 5;
+    const uint32_t total_w = static_cast<uint32_t>(gridDim.x) * static_cast<uint32_t>(wpb);
+    const uint32_t start_w = static_cast<uint32_t>(blockIdx.x) * static_cast<uint32_t>(wpb) + static_cast<uint32_t>(wid);
+
+    for (uint32_t u = start_w; u < total_u; u += total_w) {
+        int64_t row = static_cast<int64_t>(unique_rows[u]);
+        const int64_t base = row * D;
+        float acc = (norm_mode == 4) ? CUDART_INF_F : 0.0f;
+        for (int64_t c = lane; c < D; c += 32) {
+            float v = load_elem_f32<DTYPE>(weight, base + c);
+            float av = emb_norm_accum_val(v, norm_type, norm_mode);
+            if (norm_mode == 3) {
+                acc = (isnan(acc) || isnan(av)) ? CUDART_NAN_F : fmaxf(acc, av);
+            } else if (norm_mode == 4) {
+                acc = (isnan(acc) || isnan(av)) ? CUDART_NAN_F : fminf(acc, av);
+            } else {
+                acc += av;
+            }
+        }
+        float norm = emb_norm_finalize(acc, norm_type, norm_mode);
+        if (norm > max_norm) {
+            float scale = max_norm / fmaxf(norm, 1e-7f);
+            for (int64_t c = lane; c < D; c += 32) {
+                store_elem_f32<DTYPE>(weight, base + c, load_elem_f32<DTYPE>(weight, base + c) * scale);
+            }
+        }
+    }
+}
+
 template <typename ElemT, typename IdxT>
-__global__ void k_emb_gather(
+__global__ __launch_bounds__(256) void k_emb_gather(
     const ElemT* __restrict__ weight, const IdxT* __restrict__ idx,
-    ElemT* __restrict__ out, int64_t V, int64_t D, int64_t n_idx, IndexFault* fault
+    ElemT* __restrict__ out, int64_t V, int64_t D, int64_t n_idx,
+    FastDivmod d_dm, int use_u32, IndexFault* fault
 ) {
     const int64_t total = n_idx * D;
+    if (use_u32) {
+        const uint32_t tot32 = static_cast<uint32_t>(total);
+        for (uint32_t pos = blockIdx.x * blockDim.x + threadIdx.x;
+             pos < tot32;
+             pos += gridDim.x * blockDim.x) {
+            uint32_t col = 0u;
+            uint32_t row = fast_divmod_u32(pos, d_dm, col);
+            int64_t r = static_cast<int64_t>(idx[row]);
+            if (r < 0 || r >= V) {
+                if (fault && atomicCAS(&fault->claimed, 0, 1) == 0) {
+                    fault->index = r;
+                    fault->size = V;
+                    __threadfence_system();
+                    fault->dim = 0;
+                    __threadfence_system();
+                }
+                __trap();
+                return;
+            }
+            out[pos] = weight[r * D + static_cast<int64_t>(col)];
+        }
+        return;
+    }
     for (int64_t pos = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
          pos < total;
          pos += static_cast<int64_t>(gridDim.x) * blockDim.x) {
@@ -217,11 +434,35 @@ __global__ void k_emb_gather(
 }
 
 template <typename IdxT>
-__global__ void k_emb_gather_vec16(
+__global__ __launch_bounds__(256) void k_emb_gather_vec16(
     const int4* __restrict__ weight, const IdxT* __restrict__ idx,
-    int4* __restrict__ out, int64_t V, int64_t D16, int64_t n_idx, IndexFault* fault
+    int4* __restrict__ out, int64_t V, int64_t D16, int64_t n_idx,
+    FastDivmod d16_dm, int use_u32, IndexFault* fault
 ) {
     const int64_t total = n_idx * D16;
+    if (use_u32) {
+        const uint32_t tot32 = static_cast<uint32_t>(total);
+        for (uint32_t pos = blockIdx.x * blockDim.x + threadIdx.x;
+             pos < tot32;
+             pos += gridDim.x * blockDim.x) {
+            uint32_t col = 0u;
+            uint32_t row = fast_divmod_u32(pos, d16_dm, col);
+            int64_t r = static_cast<int64_t>(idx[row]);
+            if (r < 0 || r >= V) {
+                if (fault && atomicCAS(&fault->claimed, 0, 1) == 0) {
+                    fault->index = r;
+                    fault->size = V;
+                    __threadfence_system();
+                    fault->dim = 0;
+                    __threadfence_system();
+                }
+                __trap();
+                return;
+            }
+            out[pos] = weight[r * D16 + static_cast<int64_t>(col)];
+        }
+        return;
+    }
     for (int64_t pos = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
          pos < total;
          pos += static_cast<int64_t>(gridDim.x) * blockDim.x) {
@@ -2907,32 +3148,88 @@ void cuda_fast_embedding(
     int64_t V, int64_t D, int64_t n_idx, int idx_is_i64,
     int has_max_norm, float max_norm, float norm_type, int dtype_id, IndexFault* fault
 ) {
-    if (V <= 0 || D <= 0 || n_idx <= 0) return;
-    if (has_max_norm && used_buf) {
-        checkCudaErrors(cudaMemsetAsync(used_buf, 0, static_cast<size_t>(V), fast_ops_stream()));
-        if (idx_is_i64) k_emb_mark_used<int64_t><<<grid_blocks(n_idx), 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(indices), used_buf, n_idx, V);
-        else            k_emb_mark_used<int32_t><<<grid_blocks(n_idx), 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(indices), used_buf, n_idx, V);
-        int rblocks = static_cast<int>(std::min<int64_t>((V + 7) / 8, 65535));
-        if (rblocks < 1) rblocks = 1;
-        if (dtype_id == 0)      k_emb_renorm_warp<0><<<rblocks, 256, 0, fast_ops_stream()>>>(weight, used_buf, V, D, max_norm, norm_type);
-        else if (dtype_id == 1) k_emb_renorm_warp<1><<<rblocks, 256, 0, fast_ops_stream()>>>(weight, used_buf, V, D, max_norm, norm_type);
-        else if (dtype_id == 2) k_emb_renorm_warp<2><<<rblocks, 256, 0, fast_ops_stream()>>>(weight, used_buf, V, D, max_norm, norm_type);
+    if (n_idx <= 0) return;
+    cudaStream_t stream = fast_ops_stream();
+    if (D <= 0 || V <= 0) {
+        if (idx_is_i64) {
+            k_emb_validate_bounds<int64_t><<<grid_blocks(n_idx), 256, 0, stream>>>(
+                static_cast<const int64_t*>(indices), n_idx, V, fault);
+        } else {
+            k_emb_validate_bounds<int32_t><<<grid_blocks(n_idx), 256, 0, stream>>>(
+                static_cast<const int32_t*>(indices), n_idx, V, fault);
+        }
+        checkCudaErrors(cudaGetLastError());
+        return;
     }
     int elem_bytes = (dtype_id == 0) ? 4 : 2;
     int64_t row_bytes = D * elem_bytes;
-    if ((row_bytes & 15) == 0 && is_aligned16(weight) && is_aligned16(out)) {
-        int64_t D16 = row_bytes >> 4;
-        int blocks = grid_blocks(n_idx * D16);
-        if (idx_is_i64) k_emb_gather_vec16<int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int4*>(weight), static_cast<const int64_t*>(indices), static_cast<int4*>(out), V, D16, n_idx, fault);
-        else            k_emb_gather_vec16<int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int4*>(weight), static_cast<const int32_t*>(indices), static_cast<int4*>(out), V, D16, n_idx, fault);
-    } else if (elem_bytes == 4) {
-        int blocks = grid_blocks(n_idx * D);
-        if (idx_is_i64) k_emb_gather<uint32_t, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint32_t*>(weight), static_cast<const int64_t*>(indices), static_cast<uint32_t*>(out), V, D, n_idx, fault);
-        else            k_emb_gather<uint32_t, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint32_t*>(weight), static_cast<const int32_t*>(indices), static_cast<uint32_t*>(out), V, D, n_idx, fault);
-    } else {
-        int blocks = grid_blocks(n_idx * D);
-        if (idx_is_i64) k_emb_gather<uint16_t, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint16_t*>(weight), static_cast<const int64_t*>(indices), static_cast<uint16_t*>(out), V, D, n_idx, fault);
-        else            k_emb_gather<uint16_t, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint16_t*>(weight), static_cast<const int32_t*>(indices), static_cast<uint16_t*>(out), V, D, n_idx, fault);
+
+    if (has_max_norm && used_buf) {
+        int norm_mode = 5;
+        if (norm_type == 2.0f) norm_mode = 0;
+        else if (norm_type == 1.0f) norm_mode = 1;
+        else if (norm_type == 0.0f) norm_mode = 2;
+        else if (std::isinf(norm_type)) norm_mode = (norm_type > 0.0f) ? 3 : 4;
+
+        EmbeddingRenormLayout layout;
+        if (!cuda_fast_embedding_renorm_layout(V, n_idx, layout)) return;
+        uint32_t* d_n_unique = reinterpret_cast<uint32_t*>(used_buf);
+        uint32_t* d_bitset = reinterpret_cast<uint32_t*>(used_buf + 256u);
+        void* d_unique_rows = used_buf + layout.row_list_offset;
+
+        checkCudaErrors(cudaMemsetAsync(used_buf, 0, 256u + layout.bitset_bytes, stream));
+
+        int64_t max_u = std::min<int64_t>(V, n_idx);
+        int rblocks = static_cast<int>(std::min<int64_t>((max_u + 7) / 8, 65535));
+        if (rblocks < 1) rblocks = 1;
+        bool vec16_ok = (D <= 512 && (row_bytes & 15) == 0 && is_aligned16(weight));
+
+        auto launch_renorm = [&](auto row_tag) {
+            using RowT = decltype(row_tag);
+            RowT* urows = static_cast<RowT*>(d_unique_rows);
+            if (idx_is_i64) {
+                k_emb_validate_and_collect_unique<int64_t, RowT><<<grid_blocks(n_idx), 256, 0, stream>>>(
+                    static_cast<const int64_t*>(indices), d_n_unique, d_bitset, urows, n_idx, V, fault);
+            } else {
+                k_emb_validate_and_collect_unique<int32_t, RowT><<<grid_blocks(n_idx), 256, 0, stream>>>(
+                    static_cast<const int32_t*>(indices), d_n_unique, d_bitset, urows, n_idx, V, fault);
+            }
+            if (vec16_ok) {
+                if (dtype_id == 0)      k_emb_renorm_unique_vec16<0, RowT><<<rblocks, 256, 0, stream>>>(weight, d_n_unique, urows, D, max_norm, norm_type, norm_mode);
+                else if (dtype_id == 1) k_emb_renorm_unique_vec16<1, RowT><<<rblocks, 256, 0, stream>>>(weight, d_n_unique, urows, D, max_norm, norm_type, norm_mode);
+                else if (dtype_id == 2) k_emb_renorm_unique_vec16<2, RowT><<<rblocks, 256, 0, stream>>>(weight, d_n_unique, urows, D, max_norm, norm_type, norm_mode);
+            } else {
+                if (dtype_id == 0)      k_emb_renorm_unique_general<0, RowT><<<rblocks, 256, 0, stream>>>(weight, d_n_unique, urows, D, max_norm, norm_type, norm_mode);
+                else if (dtype_id == 1) k_emb_renorm_unique_general<1, RowT><<<rblocks, 256, 0, stream>>>(weight, d_n_unique, urows, D, max_norm, norm_type, norm_mode);
+                else if (dtype_id == 2) k_emb_renorm_unique_general<2, RowT><<<rblocks, 256, 0, stream>>>(weight, d_n_unique, urows, D, max_norm, norm_type, norm_mode);
+            }
+        };
+        if (V <= 0x7fffffffLL) launch_renorm(uint32_t{});
+        else                   launch_renorm(int64_t{});
+    }
+
+    if (out != nullptr) {
+        if ((row_bytes & 15) == 0 && is_aligned16(weight) && is_aligned16(out)) {
+            int64_t D16 = row_bytes >> 4;
+            int64_t total = n_idx * D16;
+            int blocks = grid_blocks(total);
+            bool fast_u32 = (total <= 0x7fffffffLL && D16 >= 1 && D16 <= 0x7fffffffLL);
+            FastDivmod dm = fast_u32 ? make_fast_divmod(static_cast<uint32_t>(D16)) : FastDivmod{1u, 0u, 0u};
+            if (idx_is_i64) k_emb_gather_vec16<int64_t><<<blocks, 256, 0, stream>>>(static_cast<const int4*>(weight), static_cast<const int64_t*>(indices), static_cast<int4*>(out), V, D16, n_idx, dm, fast_u32 ? 1 : 0, fault);
+            else            k_emb_gather_vec16<int32_t><<<blocks, 256, 0, stream>>>(static_cast<const int4*>(weight), static_cast<const int32_t*>(indices), static_cast<int4*>(out), V, D16, n_idx, dm, fast_u32 ? 1 : 0, fault);
+        } else {
+            int64_t total = n_idx * D;
+            int blocks = grid_blocks(total);
+            bool fast_u32 = (total <= 0x7fffffffLL && D >= 1 && D <= 0x7fffffffLL);
+            FastDivmod dm = fast_u32 ? make_fast_divmod(static_cast<uint32_t>(D)) : FastDivmod{1u, 0u, 0u};
+            if (elem_bytes == 4) {
+                if (idx_is_i64) k_emb_gather<uint32_t, int64_t><<<blocks, 256, 0, stream>>>(static_cast<const uint32_t*>(weight), static_cast<const int64_t*>(indices), static_cast<uint32_t*>(out), V, D, n_idx, dm, fast_u32 ? 1 : 0, fault);
+                else            k_emb_gather<uint32_t, int32_t><<<blocks, 256, 0, stream>>>(static_cast<const uint32_t*>(weight), static_cast<const int32_t*>(indices), static_cast<uint32_t*>(out), V, D, n_idx, dm, fast_u32 ? 1 : 0, fault);
+            } else {
+                if (idx_is_i64) k_emb_gather<uint16_t, int64_t><<<blocks, 256, 0, stream>>>(static_cast<const uint16_t*>(weight), static_cast<const int64_t*>(indices), static_cast<uint16_t*>(out), V, D, n_idx, dm, fast_u32 ? 1 : 0, fault);
+                else            k_emb_gather<uint16_t, int32_t><<<blocks, 256, 0, stream>>>(static_cast<const uint16_t*>(weight), static_cast<const int32_t*>(indices), static_cast<uint16_t*>(out), V, D, n_idx, dm, fast_u32 ? 1 : 0, fault);
+            }
+        }
     }
     checkCudaErrors(cudaGetLastError());
 }
