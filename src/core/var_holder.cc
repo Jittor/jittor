@@ -50,6 +50,25 @@ namespace jittor {
 
 EXTERN_LIB void register_cleanup_callback(void (*cb)());
 
+static inline bool may_have_saved_storage_readers(const Var* v) noexcept {
+    return async_exec_inflight.load(std::memory_order_acquire) != 0
+        || atomic_load_acquire_ptr(&v->share_src) != nullptr
+        || atomic_load_acquire_ptr(&v->share_next) != nullptr
+        || !v->_outputs.empty();
+}
+
+static inline bool any_may_have_saved_storage_readers(const vector<Var*>& vars) noexcept {
+    if (PREDICT_BRANCH_NOT_TAKEN(async_exec_inflight.load(std::memory_order_acquire) != 0))
+        return true;
+    for (const Var* v : vars) {
+        if (atomic_load_acquire_ptr(&v->share_src) != nullptr
+                || atomic_load_acquire_ptr(&v->share_next) != nullptr
+                || !v->_outputs.empty())
+            return true;
+    }
+    return false;
+}
+
 namespace {
 struct VarDataOwner {
     PyObject* holder;
@@ -1091,7 +1110,8 @@ bool try_stage_cuda_step_inputs(const vector<VarHolder*>& targets,
     if (!pending.empty()) {
         // A pending reader or alias of a destination belongs to the existing
         // ordered write path. Detect either before publishing any sources.
-        if (!saved_storage_readers(destinations).empty()) return false;
+        if (any_may_have_saved_storage_readers(destinations)
+                && !saved_storage_readers(destinations).empty()) return false;
         for (Var* source : pending) {
             auto owner = source->peek_storage_version();
             if (owner)
@@ -1121,7 +1141,8 @@ bool try_stage_cuda_step_inputs(const vector<VarHolder*>& targets,
             if (overlaps(destinations[i], sources[j]->var)
                     || (i < j && overlaps(destinations[i], destinations[j])))
                 return false;
-    if (!saved_storage_readers(destinations).empty()) return false;
+    if (any_may_have_saved_storage_readers(destinations)
+            && !saved_storage_readers(destinations).empty()) return false;
 
     vector<VarPtr> held_sources;
     vector<VarPtr> held_targets;
@@ -1293,8 +1314,10 @@ void VarHolder::copy_into_impl(VarHolder* src, bool sync_src,
     ExecutorEntryScope entry;
     // Preserve saved values before a physical write can invalidate their
     // recomputation inputs. Holder sinks may have fused those values away.
-    auto readers = saved_storage_readers({var});
-    if (!readers.empty()) materialize_step_values(readers, false);
+    if (PREDICT_BRANCH_NOT_TAKEN(may_have_saved_storage_readers(var))) {
+        auto readers = saved_storage_readers({var});
+        if (!readers.empty()) materialize_step_values(readers, false);
+    }
     // Neither sync waits on the device; both only resolve what the Var is
     // still pending on. The copy itself is stream-ordered against the work
     // already queued, which is what makes this usable once per step.
@@ -1653,10 +1676,6 @@ void VarHolder::retain_python_view_base() {
     view->base_owner = owner;
     PyOwnedPtr old_ref(view->base_owner_weakref);
     view->base_owner_weakref = ref.release();
-}
-
-PyObject* VarHolder::collectable_view_base() {
-    return view ? view->base_owner : nullptr;
 }
 
 void VarHolder::clear_collectable_view_base() {
@@ -3674,14 +3693,14 @@ void VarHolder::clear_grad_hook() {
     var->grad_hook.reset();
 }
 
-PyObject* VarHolder::collectable_grad_hook() {
-    if (!var->_outputs.empty() ||
-        !var->grad_hook || var->grad_hook.use_count() != 1)
+PyObject* VarHolder::collectable_grad_hook_slow() {
+    if (!var->_outputs.empty() || var->grad_hook.use_count() != 1)
         return nullptr;
-    // `Var::holder` is the most recently constructed holder and temporary
-    // aliases clear it on destruction. Check the actual ownership registry.
-    for (auto holder : runtime_holder_state().holders())
-        if (holder != this && holder->var == var) return nullptr;
+    // Every registered holder in `runtime_holder_state().holders()` belongs to
+    // `var`'s exact-Var intrusive ring (`var_holder_prev`/`var_holder_next`).
+    // Checking whether any other registered holder shares `var` is O(1).
+    if (var_holder_prev ? (var_holder_next != this) : (var->holder != nullptr))
+        return nullptr;
     return reinterpret_cast<PyObject*>(var->grad_hook->python_callable);
 }
 
@@ -4272,7 +4291,8 @@ bool VarHolder::try_indexed_storage_write(VarHolder* values,
         extent = item.first * item.second;
     }
     check_inplace_autograd();
-    if (hip_slice && !capturing_step) {
+    if (hip_slice && !capturing_step
+            && PREDICT_BRANCH_NOT_TAKEN(may_have_saved_storage_readers(allocation))) {
         auto readers = saved_storage_readers({allocation});
         if (!readers.empty()) {
             materialize_step_values(readers, false);
@@ -4509,9 +4529,13 @@ VarHolder* VarHolder::_update(VarHolder* v, bool logical_write) {
 }
 
 
+static void sync_holders_span(
+        VarHolder* const* vh_data, size_t vh_size, bool device_sync, bool weak_sync);
+
 VarHolder* VarHolder::sync(bool device_sync, bool weak_sync) {
     check_backward_storage_read(var);
-    jittor::sync({this}, device_sync, weak_sync);
+    VarHolder* self = this;
+    sync_holders_span(&self, 1, device_sync, weak_sync);
     return this;
 }
 
@@ -4678,11 +4702,16 @@ static PyObject* collect_step_readback_guards(Var* var, int64 epoch,
             auto* owner = value->holder;
             if (!owner || owner->var != value || !owner->python_owner) {
                 owner = nullptr;
-                for (auto* candidate : runtime_holder_state().holders())
-                    if (candidate->var == value && candidate->python_owner) {
-                        owner = candidate;
-                        break;
-                    }
+                if (auto* head = value->holder) {
+                    auto* candidate = head;
+                    do {
+                        if (candidate->var == value && candidate->python_owner) {
+                            owner = candidate;
+                            break;
+                        }
+                        candidate = candidate->var_holder_next;
+                    } while (candidate && candidate != head);
+                }
                 if (!owner) Py_RETURN_NONE;
             }
             auto version = owner->step_guarded_storage_version();
@@ -5189,27 +5218,30 @@ void sync_all(bool device_sync) {
     graph_check();
 }
 
-void sync(const vector<VarHolder*>& vh, bool device_sync, bool weak_sync) {
+static void sync_holders_span(
+        VarHolder* const* vh_data, size_t vh_size, bool device_sync, bool weak_sync) {
     auto& holder_state = runtime_holder_state();
     if (!check_graph && !keep_graph && !graph_capture_active()
             && fetcher.empty() && fetcher_to_free.empty()
             && (!weak_sync || holder_state.pending_size() == 0)) {
         auto all_ready = [&](uint64& extra_devices) -> bool {
             extra_devices = 0;
-            for (auto* h : vh) {
-                Var* v = h->var;
+            for (size_t i = 0; i < vh_size; ++i) {
+                Var* v = vh_data[i]->var;
                 if (!v->is_finished() || v->flag(VarFlags::_kept)
                         || v->flag(VarFlags::_execution_failed) || v->num < 0
                         || (!v->mem_ptr && v->size))
                     return false;
                 #ifdef HAS_ACCELERATOR
-                if (v->allocator && v->allocator->is_cuda()) {
-                    int d = v->allocator->device();
-                    if (d >= 0 && d < 64) extra_devices |= 1ull << d;
-                } else if (v->placement.explicit_backend
-                        && v->placement.device.backend != BackendId::Cpu) {
-                    int d = v->placement.device.index;
-                    if (d >= 0 && d < 64) extra_devices |= 1ull << d;
+                if (device_sync) {
+                    if (v->allocator && v->allocator->is_cuda()) {
+                        int d = v->allocator->device();
+                        if (d >= 0 && d < 64) extra_devices |= 1ull << d;
+                    } else if (v->placement.explicit_backend
+                            && v->placement.device.backend != BackendId::Cpu) {
+                        int d = v->placement.device.index;
+                        if (d >= 0 && d < 64) extra_devices |= 1ull << d;
+                    }
                 }
                 #endif
             }
@@ -5217,8 +5249,8 @@ void sync(const vector<VarHolder*>& vh, bool device_sync, bool weak_sync) {
         };
         bool pre_all_finished = true;
         if (!weak_sync) {
-            for (auto* h : vh) {
-                if (!h->var->is_finished()) {
+            for (size_t i = 0; i < vh_size; ++i) {
+                if (!vh_data[i]->var->is_finished()) {
                     pre_all_finished = false;
                     break;
                 }
@@ -5271,11 +5303,15 @@ void sync(const vector<VarHolder*>& vh, bool device_sync, bool weak_sync) {
         }
     }
     vector<Var*> vars;
-    vars.reserve(vh.size());
-    for (auto v : vh) vars.push_back(v->var);
+    vars.reserve(vh_size);
+    for (size_t i = 0; i < vh_size; ++i) vars.push_back(vh_data[i]->var);
     graph_check();
     runtime_executor().run_sync(vars, device_sync, weak_sync); //need sync at last
     graph_check();
+}
+
+void sync(const vector<VarHolder*>& vh, bool device_sync, bool weak_sync) {
+    sync_holders_span(vh.data(), vh.size(), device_sync, weak_sync);
 }
 
 void sync_async(const vector<VarHolder*>& vh) {

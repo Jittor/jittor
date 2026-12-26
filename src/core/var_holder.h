@@ -195,7 +195,9 @@ struct VarHolder {
     bool retain_view_base_owner = false;
     void bind_python_owner(PyObject* owner, bool retain_view_base);
     void retain_python_view_base();
-    PyObject* collectable_view_base();
+    inline PyObject* collectable_view_base() {
+        return view ? view->base_owner : nullptr;
+    }
     void clear_collectable_view_base();
     // @pyjt(_view_base_object)
     PyObject* view_base_object();
@@ -735,7 +737,12 @@ public:
     void clear_grad_hook();
     // GC may follow the native callback only when its single holder is also
     // its sole graph owner. An active consumer must keep its callback alive.
-    PyObject* collectable_grad_hook();
+    PyObject* collectable_grad_hook_slow();
+    inline PyObject* collectable_grad_hook() {
+        if (PREDICT_BRANCH_NOT_TAKEN(var && var->grad_hook))
+            return collectable_grad_hook_slow();
+        return nullptr;
+    }
     void clear_collectable_grad_hook();
 
     /**
