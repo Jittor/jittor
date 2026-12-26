@@ -8,6 +8,7 @@
 #include <cstring>
 #include <mutex>
 #include "core/exec_plan.h"
+#include "core/exec_runner.h"
 #include "runtime/launch_diagnostics.h"
 #include "core/var.h"
 #include "core/op.h"
@@ -1785,6 +1786,7 @@ vector<int64> exec_plan_cache_stats() {
 void exec_plan_cache_clear() {
     ExecPlanCache::instance().clear();
     fused_kernel_cache_clear();
+    prepared_code_entry_cache_clear();
     g_plan_hits.store(0, std::memory_order_relaxed);
     g_plan_direct_hits.store(0, std::memory_order_relaxed);
     g_plan_misses.store(0, std::memory_order_relaxed);

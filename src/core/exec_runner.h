@@ -44,6 +44,9 @@ namespace jittor {
 void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
                    vector<Var*>& vars, bool device_sync, int entry_device);
 
+// Clear process-global and thread-local PreparedCodeEntryCache entries.
+void prepared_code_entry_cache_clear() noexcept;
+
 // Wait for any accelerator devices with asynchronously submitted work that
 // has not yet been synchronized (e.g. explicit CUDA runs submitted while
 // use_cuda=0 before a global sync_all(true) barrier).
