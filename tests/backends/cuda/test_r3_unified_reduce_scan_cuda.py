@@ -2,7 +2,6 @@ import numpy as np
 import pytest
 import jittor as jt
 from jittor._runtime.dispatch import backend_op
-from tests.backends.cuda.test_reduce_scan_vec_cuda import _misaligned_view_from_device
 
 
 def _skip_if_no_cuda():
@@ -211,7 +210,10 @@ def test_cumminmax_and_arg_reduce_parity_and_misaligned(dtype):
     with jt.flag_scope(use_cuda=1, backend_fallback="error"):
         rng = np.random.default_rng(88)
         arr = rng.uniform(-5.0, 5.0, size=(8, 129)).astype(np.float32)
-        x = _misaligned_view_from_device(jt.array(arr).cast(dtype))
+        x_sync = jt.array(arr).cast(dtype).detach().sync()
+        base = jt.concat([jt.zeros((1,), dtype=x_sync.dtype), x_sync.reshape((-1,))], dim=0).sync()
+        x = base._strided_view((8, 129), (129, 1), 1).sync()
+        assert x._storage_address % 16 != 0
         xr = np.asarray(x.float32().numpy())
         rtol, atol = (1e-4, 1e-4) if dtype == "float32" else (2e-2, 2e-2)
 
