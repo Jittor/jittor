@@ -1227,40 +1227,119 @@ __global__ __launch_bounds__(256) void k_resize_2d_bwd_t(
     });
 }
 
-// ---- Pad 4D (forward + exact backward for constant/replicate/reflect/circular) ----
+// ---- Pad 3D/4D/5D (forward + zero-atomic gather backward for constant/replicate/reflect/circular) ----
+template <int DTYPE>
+struct PadAcc { using type = float; };
+template <>
+struct PadAcc<3> { using type = double; };
+
+template <int DTYPE>
+__device__ __forceinline__ typename PadAcc<DTYPE>::type pad_load_acc(const void* base, int64_t idx) {
+    if constexpr (DTYPE == 3) return static_cast<const double*>(base)[idx];
+    else return load_elem_f32<DTYPE>(base, idx);
+}
+
+template <int DTYPE>
+__device__ __forceinline__ void pad_store_acc(void* base, int64_t idx, typename PadAcc<DTYPE>::type val) {
+    if constexpr (DTYPE == 3) static_cast<double*>(base)[idx] = val;
+    else store_elem_f32<DTYPE>(base, idx, val);
+}
+
+static inline void make_pad2d_grid(int64_t oW, int64_t oH, int64_t NC, dim3& block, dim3& grid) {
+    if (oH == 1) {
+        block = dim3(256, 1);
+    } else if (oW <= 16) {
+        block = dim3(16, 16);
+    } else {
+        block = dim3(32, 8);
+    }
+    grid = dim3(
+        static_cast<unsigned>(std::min<int64_t>((oW + block.x - 1) / block.x, 65535)),
+        static_cast<unsigned>(std::min<int64_t>((oH + block.y - 1) / block.y, 65535)),
+        static_cast<unsigned>(std::min<int64_t>(NC, 65535)));
+}
+
+template <int MODE>
+__device__ __forceinline__ int pad_map_coord(int o, int p0, int L, bool& oob) {
+    int c = o - p0;
+    if constexpr (MODE == 0) {
+        if (c < 0 || c >= L) { oob = true; return 0; }
+        return c;
+    } else if constexpr (MODE == 1) {
+        if (c < 0) return 0;
+        if (c >= L) return L - 1;
+        return c;
+    } else if constexpr (MODE == 2) {
+        if (c < 0) return -c;
+        if (c >= L) return static_cast<int>(2LL * static_cast<int64_t>(L - 1) - static_cast<int64_t>(c));
+        return c;
+    } else {
+        if (c < 0) return c + L;
+        if (c >= L) return c - L;
+        return c;
+    }
+}
+
+template <int MODE>
+__device__ __forceinline__ void pad_bwd_indices_3(int i, int L, int p0, int p1, int& c0, int& c1, int& c2) {
+    c0 = i + p0;
+    c1 = -1;
+    c2 = -1;
+    if constexpr (MODE == 2) {
+        if (i >= 1 && i <= p0) c1 = p0 - i;
+        if (i < L - 1 && (L - 1 - i) <= p1) {
+            c2 = static_cast<int>(static_cast<int64_t>(p0) + 2LL * static_cast<int64_t>(L - 1) - static_cast<int64_t>(i));
+        }
+    } else if constexpr (MODE == 3) {
+        const int64_t p0i = static_cast<int64_t>(p0) + static_cast<int64_t>(i);
+        if (p0i >= L) c1 = static_cast<int>(p0i - L);
+        if (i < p1) c2 = static_cast<int>(p0i + L);
+    }
+}
+
 template <typename T, int MODE>
-__global__ void k_pad_4d_t(
+__global__ __launch_bounds__(256) void k_pad_4d_t(
     const T* __restrict__ xp, T* __restrict__ yp,
     int64_t NC, int64_t H, int64_t W,
     int64_t oH, int64_t oW,
     int64_t pl, int64_t pt, T fill_val
 ) {
-    const int64_t ow = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const int64_t oh = static_cast<int64_t>(blockIdx.y) * blockDim.y + threadIdx.y;
-    if (ow >= oW || oh >= oH) return;
-    int64_t ih = oh - pt;
-    int64_t iw = ow - pl;
-    bool oob = false;
-    if constexpr (MODE == 0) {
-        oob = (ih < 0 || ih >= H || iw < 0 || iw >= W);
-    } else if constexpr (MODE == 1) {
-        if (ih < 0) ih = 0; else if (ih >= H) ih = H - 1;
-        if (iw < 0) iw = 0; else if (iw >= W) iw = W - 1;
-    } else if constexpr (MODE == 2) {
-        if (ih < 0) ih = -ih;
-        else if (ih >= H) ih = 2 * (H - 1) - ih;
-        if (iw < 0) iw = -iw;
-        else if (iw >= W) iw = 2 * (W - 1) - iw;
-    } else {
-        if (ih < 0) ih += H; else if (ih >= H) ih -= H;
-        if (iw < 0) iw += W; else if (iw >= W) iw -= W;
-    }
     const int64_t HW = H * W;
     const int64_t oHW = oH * oW;
-    const int64_t in_off = ih * W + iw;
-    const int64_t out_off = oh * oW + ow;
-    for (int64_t nc = blockIdx.z; nc < NC; nc += gridDim.z) {
-        yp[nc * oHW + out_off] = oob ? fill_val : xp[nc * HW + in_off];
+    const int64_t sy = static_cast<int64_t>(gridDim.y) * blockDim.y;
+    const int64_t sx = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t oh = static_cast<int64_t>(blockIdx.y) * blockDim.y + threadIdx.y; oh < oH; oh += sy) {
+        bool oob_h = false;
+        int64_t ih = oh - pt;
+        if constexpr (MODE == 0) {
+            oob_h = (ih < 0 || ih >= H);
+        } else if constexpr (MODE == 1) {
+            if (ih < 0) ih = 0; else if (ih >= H) ih = H - 1;
+        } else if constexpr (MODE == 2) {
+            if (ih < 0) ih = -ih;
+            else if (ih >= H) ih = 2 * (H - 1) - ih;
+        } else {
+            if (ih < 0) ih += H; else if (ih >= H) ih -= H;
+        }
+        for (int64_t ow = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; ow < oW; ow += sx) {
+            bool oob = oob_h;
+            int64_t iw = ow - pl;
+            if constexpr (MODE == 0) {
+                if (iw < 0 || iw >= W) oob = true;
+            } else if constexpr (MODE == 1) {
+                if (iw < 0) iw = 0; else if (iw >= W) iw = W - 1;
+            } else if constexpr (MODE == 2) {
+                if (iw < 0) iw = -iw;
+                else if (iw >= W) iw = 2 * (W - 1) - iw;
+            } else {
+                if (iw < 0) iw += W; else if (iw >= W) iw -= W;
+            }
+            const int64_t in_off = ih * W + iw;
+            const int64_t out_off = oh * oW + ow;
+            for (int64_t nc = blockIdx.z; nc < NC; nc += gridDim.z) {
+                yp[nc * oHW + out_off] = oob ? fill_val : xp[nc * HW + in_off];
+            }
+        }
     }
 }
 
@@ -1273,11 +1352,8 @@ static void dispatch_pad_4d_t(
     int64_t oH = H + pt + pb;
     int64_t oW = W + pl + pr;
     if (NC <= 0 || oH <= 0 || oW <= 0) return;
-    dim3 block(32, 8);
-    dim3 grid(
-        static_cast<unsigned>((oW + 31) / 32),
-        static_cast<unsigned>((oH + 7) / 8),
-        static_cast<unsigned>(std::min<int64_t>(NC, 65535)));
+    dim3 block, grid;
+    make_pad2d_grid(oW, oH, NC, block, grid);
     if (mode == 0)      k_pad_4d_t<T, 0><<<grid, block, 0, fast_ops_stream()>>>(x, y, NC, H, W, oH, oW, pl, pt, fill_val);
     else if (mode == 1) k_pad_4d_t<T, 1><<<grid, block, 0, fast_ops_stream()>>>(x, y, NC, H, W, oH, oW, pl, pt, fill_val);
     else if (mode == 2) k_pad_4d_t<T, 2><<<grid, block, 0, fast_ops_stream()>>>(x, y, NC, H, W, oH, oW, pl, pt, fill_val);
@@ -1285,38 +1361,218 @@ static void dispatch_pad_4d_t(
 }
 
 template <int DTYPE, int MODE>
-__global__ __launch_bounds__(256) void k_pad_4d_bwd_t(
+__global__ __launch_bounds__(256, 2) void k_pad_4d_bwd_t(
     const void* __restrict__ dyp, void* __restrict__ dxp,
-    int64_t NC, int64_t H, int64_t W,
-    int64_t oH, int64_t oW,
-    int64_t pl, int64_t pt
+    int64_t NC, int H, int W, int oH, int oW,
+    int pl, int pr, int pt, int pb
 ) {
-    const int64_t ow = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const int64_t oh = static_cast<int64_t>(blockIdx.y) * blockDim.y + threadIdx.y;
-    if (ow >= oW || oh >= oH) return;
-    int64_t ih = oh - pt;
-    int64_t iw = ow - pl;
-    if constexpr (MODE == 0) {
-        if (ih < 0 || ih >= H || iw < 0 || iw >= W) return;
-    } else if constexpr (MODE == 1) {
-        if (ih < 0) ih = 0; else if (ih >= H) ih = H - 1;
-        if (iw < 0) iw = 0; else if (iw >= W) iw = W - 1;
-    } else if constexpr (MODE == 2) {
-        if (ih < 0) ih = -ih;
-        else if (ih >= H) ih = 2 * (H - 1) - ih;
-        if (iw < 0) iw = -iw;
-        else if (iw >= W) iw = 2 * (W - 1) - iw;
-    } else {
-        if (ih < 0) ih += H; else if (ih >= H) ih -= H;
-        if (iw < 0) iw += W; else if (iw >= W) iw -= W;
+    using AccT = typename PadAcc<DTYPE>::type;
+    const int64_t HW = static_cast<int64_t>(H) * W;
+    const int64_t oHW = static_cast<int64_t>(oH) * oW;
+    const int64_t sy = static_cast<int64_t>(gridDim.y) * blockDim.y;
+    const int64_t sx = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t ih64 = static_cast<int64_t>(blockIdx.y) * blockDim.y + threadIdx.y; ih64 < H; ih64 += sy) {
+        const int ih = static_cast<int>(ih64);
+        for (int64_t iw64 = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; iw64 < W; iw64 += sx) {
+            const int iw = static_cast<int>(iw64);
+            const int64_t in_off = ih64 * W + iw64;
+            if constexpr (MODE == 0) {
+                const int64_t out_off = static_cast<int64_t>(ih + pt) * oW + (iw + pl);
+                for (int64_t nc = blockIdx.z; nc < NC; nc += gridDim.z) {
+                    pad_store_acc<DTYPE>(dxp, nc * HW + in_off, pad_load_acc<DTYPE>(dyp, nc * oHW + out_off));
+                }
+            } else if constexpr (MODE == 1) {
+                const int h_lo = (ih == 0) ? 0 : (ih + pt);
+                const int h_hi = (ih == H - 1) ? oH : (ih + pt + 1);
+                const int w_lo = (iw == 0) ? 0 : (iw + pl);
+                const int w_hi = (iw == W - 1) ? oW : (iw + pl + 1);
+                for (int64_t nc = blockIdx.z; nc < NC; nc += gridDim.z) {
+                    const int64_t obase = nc * oHW;
+                    AccT acc = static_cast<AccT>(0);
+                    for (int oh = h_lo; oh < h_hi; ++oh) {
+                        const int64_t row = obase + static_cast<int64_t>(oh) * oW;
+                        for (int ow = w_lo; ow < w_hi; ++ow) {
+                            acc += pad_load_acc<DTYPE>(dyp, row + ow);
+                        }
+                    }
+                    pad_store_acc<DTYPE>(dxp, nc * HW + in_off, acc);
+                }
+            } else {
+                int h0, h1, h2, w0, w1, w2;
+                pad_bwd_indices_3<MODE>(ih, H, pt, pb, h0, h1, h2);
+                pad_bwd_indices_3<MODE>(iw, W, pl, pr, w0, w1, w2);
+                for (int64_t nc = blockIdx.z; nc < NC; nc += gridDim.z) {
+                    const int64_t obase = nc * oHW;
+                    AccT acc = static_cast<AccT>(0);
+                    auto add_row = [&](int oh) {
+                        const int64_t row = obase + static_cast<int64_t>(oh) * oW;
+                        acc += pad_load_acc<DTYPE>(dyp, row + w0);
+                        if (w1 >= 0) acc += pad_load_acc<DTYPE>(dyp, row + w1);
+                        if (w2 >= 0) acc += pad_load_acc<DTYPE>(dyp, row + w2);
+                    };
+                    add_row(h0);
+                    if (h1 >= 0) add_row(h1);
+                    if (h2 >= 0) add_row(h2);
+                    pad_store_acc<DTYPE>(dxp, nc * HW + in_off, acc);
+                }
+            }
+        }
     }
-    const int64_t HW = H * W;
-    const int64_t oHW = oH * oW;
-    const int64_t in_off = ih * W + iw;
-    const int64_t out_off = oh * oW + ow;
-    for (int64_t nc = blockIdx.z; nc < NC; nc += gridDim.z) {
-        float g = load_elem_f32<DTYPE>(dyp, nc * oHW + out_off);
-        atomic_add_vp<DTYPE>(dxp, nc * HW + in_off, g);
+}
+
+template <typename T, int MODE>
+__global__ __launch_bounds__(256, 2) void k_pad_5d_t(
+    const T* __restrict__ xp, T* __restrict__ yp,
+    int64_t NC, int D, int H, int W,
+    int oD, int oH, int oW,
+    int pl, int pt, int pd0, T fill_val
+) {
+    const int64_t HW = static_cast<int64_t>(H) * W;
+    const int64_t DHW = static_cast<int64_t>(D) * HW;
+    const int64_t oHW = static_cast<int64_t>(oH) * oW;
+    const int64_t oDHW = static_cast<int64_t>(oD) * oHW;
+    const int64_t sy = static_cast<int64_t>(gridDim.y) * blockDim.y;
+    const int64_t sx = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    const int64_t gz = static_cast<int64_t>(gridDim.z);
+    const int64_t step_nc = gz / oD;
+    const int64_t step_od = gz - step_nc * oD;
+    const int64_t init_nc = static_cast<int64_t>(blockIdx.z) / oD;
+    const int64_t init_od = static_cast<int64_t>(blockIdx.z) - init_nc * oD;
+    for (int64_t oh64 = static_cast<int64_t>(blockIdx.y) * blockDim.y + threadIdx.y; oh64 < oH; oh64 += sy) {
+        bool oob_h = false;
+        const int ih = pad_map_coord<MODE>(static_cast<int>(oh64), pt, H, oob_h);
+        for (int64_t ow64 = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; ow64 < oW; ow64 += sx) {
+            bool oob_hw = oob_h;
+            const int iw = pad_map_coord<MODE>(static_cast<int>(ow64), pl, W, oob_hw);
+            const int64_t in_hw_off = static_cast<int64_t>(ih) * W + iw;
+            const int64_t out_hw_off = oh64 * oW + ow64;
+            int64_t nc = init_nc;
+            int64_t od = init_od;
+            while (nc < NC) {
+                bool oob = oob_hw;
+                const int id = pad_map_coord<MODE>(static_cast<int>(od), pd0, D, oob);
+                const int64_t out_pos = nc * oDHW + od * oHW + out_hw_off;
+                yp[out_pos] = oob ? fill_val : xp[nc * DHW + static_cast<int64_t>(id) * HW + in_hw_off];
+                nc += step_nc;
+                od += step_od;
+                if (od >= oD) { od -= oD; ++nc; }
+            }
+        }
+    }
+}
+
+template <typename T>
+static void dispatch_pad_5d_t(
+    const T* x, T* y, int64_t N, int64_t C, int64_t D, int64_t H, int64_t W,
+    int64_t pl, int64_t pr, int64_t pt, int64_t pb, int64_t pd0, int64_t pd1,
+    int mode, T fill_val
+) {
+    int64_t NC = N * C;
+    int64_t oD = D + pd0 + pd1;
+    int64_t oH = H + pt + pb;
+    int64_t oW = W + pl + pr;
+    if (NC <= 0 || oD <= 0 || oH <= 0 || oW <= 0) return;
+    dim3 block(16, 16);
+    dim3 grid(
+        static_cast<unsigned>(std::min<int64_t>((oW + 15) / 16, 65535)),
+        static_cast<unsigned>(std::min<int64_t>((oH + 15) / 16, 65535)),
+        static_cast<unsigned>(std::min<int64_t>(NC * oD, 65535)));
+    int iD = static_cast<int>(D), iH = static_cast<int>(H), iW = static_cast<int>(W);
+    int ioD = static_cast<int>(oD), ioH = static_cast<int>(oH), ioW = static_cast<int>(oW);
+    int ipl = static_cast<int>(pl), ipt = static_cast<int>(pt), ipd0 = static_cast<int>(pd0);
+    if (mode == 0)      k_pad_5d_t<T, 0><<<grid, block, 0, fast_ops_stream()>>>(x, y, NC, iD, iH, iW, ioD, ioH, ioW, ipl, ipt, ipd0, fill_val);
+    else if (mode == 1) k_pad_5d_t<T, 1><<<grid, block, 0, fast_ops_stream()>>>(x, y, NC, iD, iH, iW, ioD, ioH, ioW, ipl, ipt, ipd0, fill_val);
+    else if (mode == 2) k_pad_5d_t<T, 2><<<grid, block, 0, fast_ops_stream()>>>(x, y, NC, iD, iH, iW, ioD, ioH, ioW, ipl, ipt, ipd0, fill_val);
+    else                k_pad_5d_t<T, 3><<<grid, block, 0, fast_ops_stream()>>>(x, y, NC, iD, iH, iW, ioD, ioH, ioW, ipl, ipt, ipd0, fill_val);
+}
+
+template <int DTYPE, int MODE>
+__global__ __launch_bounds__(256, 2) void k_pad_5d_bwd_t(
+    const void* __restrict__ dyp, void* __restrict__ dxp,
+    int64_t NC, int D, int H, int W, int oD, int oH, int oW,
+    int pl, int pr, int pt, int pb, int pd0, int pd1
+) {
+    using AccT = typename PadAcc<DTYPE>::type;
+    const int64_t HW = static_cast<int64_t>(H) * W;
+    const int64_t DHW = static_cast<int64_t>(D) * HW;
+    const int64_t oHW = static_cast<int64_t>(oH) * oW;
+    const int64_t oDHW = static_cast<int64_t>(oD) * oHW;
+    const int64_t sy = static_cast<int64_t>(gridDim.y) * blockDim.y;
+    const int64_t sx = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    const int64_t gz = static_cast<int64_t>(gridDim.z);
+    const int64_t step_nc = gz / D;
+    const int64_t step_id = gz - step_nc * D;
+    const int64_t init_nc = static_cast<int64_t>(blockIdx.z) / D;
+    const int64_t init_id = static_cast<int64_t>(blockIdx.z) - init_nc * D;
+    for (int64_t ih64 = static_cast<int64_t>(blockIdx.y) * blockDim.y + threadIdx.y; ih64 < H; ih64 += sy) {
+        const int ih = static_cast<int>(ih64);
+        for (int64_t iw64 = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; iw64 < W; iw64 += sx) {
+            const int iw = static_cast<int>(iw64);
+            const int64_t in_hw_off = ih64 * W + iw64;
+            int64_t nc = init_nc;
+            int64_t id = init_id;
+            if constexpr (MODE == 0) {
+                const int64_t out_hw_off = static_cast<int64_t>(ih + pt) * oW + (iw + pl);
+                while (nc < NC) {
+                    const int64_t out_pos = nc * oDHW + (id + pd0) * oHW + out_hw_off;
+                    pad_store_acc<DTYPE>(dxp, nc * DHW + id * HW + in_hw_off, pad_load_acc<DTYPE>(dyp, out_pos));
+                    nc += step_nc; id += step_id;
+                    if (id >= D) { id -= D; ++nc; }
+                }
+            } else if constexpr (MODE == 1) {
+                const int h_lo = (ih == 0) ? 0 : (ih + pt);
+                const int h_hi = (ih == H - 1) ? oH : (ih + pt + 1);
+                const int w_lo = (iw == 0) ? 0 : (iw + pl);
+                const int w_hi = (iw == W - 1) ? oW : (iw + pl + 1);
+                while (nc < NC) {
+                    const int id32 = static_cast<int>(id);
+                    const int d_lo = (id32 == 0) ? 0 : (id32 + pd0);
+                    const int d_hi = (id32 == D - 1) ? oD : (id32 + pd0 + 1);
+                    const int64_t obase = nc * oDHW;
+                    AccT acc = static_cast<AccT>(0);
+                    for (int od = d_lo; od < d_hi; ++od) {
+                        const int64_t dplane = obase + static_cast<int64_t>(od) * oHW;
+                        for (int oh = h_lo; oh < h_hi; ++oh) {
+                            const int64_t row = dplane + static_cast<int64_t>(oh) * oW;
+                            for (int ow = w_lo; ow < w_hi; ++ow) {
+                                acc += pad_load_acc<DTYPE>(dyp, row + ow);
+                            }
+                        }
+                    }
+                    pad_store_acc<DTYPE>(dxp, nc * DHW + id * HW + in_hw_off, acc);
+                    nc += step_nc; id += step_id;
+                    if (id >= D) { id -= D; ++nc; }
+                }
+            } else {
+                int h0, h1, h2, w0, w1, w2;
+                pad_bwd_indices_3<MODE>(ih, H, pt, pb, h0, h1, h2);
+                pad_bwd_indices_3<MODE>(iw, W, pl, pr, w0, w1, w2);
+                while (nc < NC) {
+                    int d0, d1, d2;
+                    pad_bwd_indices_3<MODE>(static_cast<int>(id), D, pd0, pd1, d0, d1, d2);
+                    const int64_t obase = nc * oDHW;
+                    AccT acc = static_cast<AccT>(0);
+                    auto add_plane = [&](int od) {
+                        const int64_t dplane = obase + static_cast<int64_t>(od) * oHW;
+                        auto add_row = [&](int oh) {
+                            const int64_t row = dplane + static_cast<int64_t>(oh) * oW;
+                            acc += pad_load_acc<DTYPE>(dyp, row + w0);
+                            if (w1 >= 0) acc += pad_load_acc<DTYPE>(dyp, row + w1);
+                            if (w2 >= 0) acc += pad_load_acc<DTYPE>(dyp, row + w2);
+                        };
+                        add_row(h0);
+                        if (h1 >= 0) add_row(h1);
+                        if (h2 >= 0) add_row(h2);
+                    };
+                    add_plane(d0);
+                    if (d1 >= 0) add_plane(d1);
+                    if (d2 >= 0) add_plane(d2);
+                    pad_store_acc<DTYPE>(dxp, nc * DHW + id * HW + in_hw_off, acc);
+                    nc += step_nc; id += step_id;
+                    if (id >= D) { id -= D; ++nc; }
+                }
+            }
+        }
     }
 }
 
@@ -1762,6 +2018,7 @@ void cuda_fast_pad_4d(
         case 2: dispatch_pad_4d_t<uint16_t>(static_cast<const uint16_t*>(x), static_cast<uint16_t*>(y), N, C, H, W, pl, pr, pt, pb, mode, host_f32_to_bf16_bits_vp(static_cast<float>(fill_val))); break;
         case 3: dispatch_pad_4d_t<int32_t>(static_cast<const int32_t*>(x), static_cast<int32_t*>(y), N, C, H, W, pl, pr, pt, pb, mode, static_cast<int32_t>(fill_val)); break;
         case 4: dispatch_pad_4d_t<int64_t>(static_cast<const int64_t*>(x), static_cast<int64_t*>(y), N, C, H, W, pl, pr, pt, pb, mode, static_cast<int64_t>(fill_val)); break;
+        case 5: dispatch_pad_4d_t<double>(static_cast<const double*>(x), static_cast<double*>(y), N, C, H, W, pl, pr, pt, pb, mode, fill_val); break;
         default: break;
     }
     checkCudaErrors(cudaGetLastError());
@@ -1776,31 +2033,77 @@ void cuda_fast_pad_4d_bwd(
     int64_t NC = N * C;
     int64_t oH = H + pt + pb;
     int64_t oW = W + pl + pr;
-    int elem_bytes = (dtype_id == 0) ? 4 : 2;
-    if (NC * H * W > 0) {
-        checkCudaErrors(cudaMemsetAsync(dx, 0, static_cast<size_t>(NC * H * W * elem_bytes), fast_ops_stream()));
+    if (NC <= 0 || H <= 0 || W <= 0) return;
+    dim3 block, grid;
+    make_pad2d_grid(W, H, NC, block, grid);
+    int iH = static_cast<int>(H), iW = static_cast<int>(W);
+    int ioH = static_cast<int>(oH), ioW = static_cast<int>(oW);
+    int ipl = static_cast<int>(pl), ipr = static_cast<int>(pr);
+    int ipt = static_cast<int>(pt), ipb = static_cast<int>(pb);
+    auto launch = [&](auto tag) {
+        constexpr int DT = decltype(tag)::value;
+        if (mode == 0)      k_pad_4d_bwd_t<DT, 0><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, iH, iW, ioH, ioW, ipl, ipr, ipt, ipb);
+        else if (mode == 1) k_pad_4d_bwd_t<DT, 1><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, iH, iW, ioH, ioW, ipl, ipr, ipt, ipb);
+        else if (mode == 2) k_pad_4d_bwd_t<DT, 2><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, iH, iW, ioH, ioW, ipl, ipr, ipt, ipb);
+        else                k_pad_4d_bwd_t<DT, 3><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, iH, iW, ioH, ioW, ipl, ipr, ipt, ipb);
+    };
+    if (dtype_id == 0)      launch(std::integral_constant<int, 0>{});
+    else if (dtype_id == 1) launch(std::integral_constant<int, 1>{});
+    else if (dtype_id == 2) launch(std::integral_constant<int, 2>{});
+    else if (dtype_id == 3) launch(std::integral_constant<int, 3>{});
+    checkCudaErrors(cudaGetLastError());
+}
+
+void cuda_fast_pad_5d(
+    const void* x, void* y,
+    int64_t N, int64_t C, int64_t D, int64_t H, int64_t W,
+    int64_t pl, int64_t pr, int64_t pt, int64_t pb, int64_t pd0, int64_t pd1,
+    int mode, double fill_val, int dtype_id
+) {
+    switch (dtype_id) {
+        case 0: dispatch_pad_5d_t<float>(static_cast<const float*>(x), static_cast<float*>(y), N, C, D, H, W, pl, pr, pt, pb, pd0, pd1, mode, static_cast<float>(fill_val)); break;
+        case 1: dispatch_pad_5d_t<uint16_t>(static_cast<const uint16_t*>(x), static_cast<uint16_t*>(y), N, C, D, H, W, pl, pr, pt, pb, pd0, pd1, mode, host_f32_to_fp16_bits_vp(static_cast<float>(fill_val))); break;
+        case 2: dispatch_pad_5d_t<uint16_t>(static_cast<const uint16_t*>(x), static_cast<uint16_t*>(y), N, C, D, H, W, pl, pr, pt, pb, pd0, pd1, mode, host_f32_to_bf16_bits_vp(static_cast<float>(fill_val))); break;
+        case 3: dispatch_pad_5d_t<int32_t>(static_cast<const int32_t*>(x), static_cast<int32_t*>(y), N, C, D, H, W, pl, pr, pt, pb, pd0, pd1, mode, static_cast<int32_t>(fill_val)); break;
+        case 4: dispatch_pad_5d_t<int64_t>(static_cast<const int64_t*>(x), static_cast<int64_t*>(y), N, C, D, H, W, pl, pr, pt, pb, pd0, pd1, mode, static_cast<int64_t>(fill_val)); break;
+        case 5: dispatch_pad_5d_t<double>(static_cast<const double*>(x), static_cast<double*>(y), N, C, D, H, W, pl, pr, pt, pb, pd0, pd1, mode, fill_val); break;
+        default: break;
     }
-    if (NC <= 0 || oH <= 0 || oW <= 0) return;
-    dim3 block(32, 8);
-    dim3 grid(static_cast<unsigned>((oW + 31) / 32),
-              static_cast<unsigned>((oH + 7) / 8),
-              static_cast<unsigned>(std::min<int64_t>(NC, 65535)));
-    if (dtype_id == 0) {
-        if (mode == 0)      k_pad_4d_bwd_t<0, 0><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, H, W, oH, oW, pl, pt);
-        else if (mode == 1) k_pad_4d_bwd_t<0, 1><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, H, W, oH, oW, pl, pt);
-        else if (mode == 2) k_pad_4d_bwd_t<0, 2><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, H, W, oH, oW, pl, pt);
-        else                k_pad_4d_bwd_t<0, 3><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, H, W, oH, oW, pl, pt);
-    } else if (dtype_id == 1) {
-        if (mode == 0)      k_pad_4d_bwd_t<1, 0><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, H, W, oH, oW, pl, pt);
-        else if (mode == 1) k_pad_4d_bwd_t<1, 1><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, H, W, oH, oW, pl, pt);
-        else if (mode == 2) k_pad_4d_bwd_t<1, 2><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, H, W, oH, oW, pl, pt);
-        else                k_pad_4d_bwd_t<1, 3><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, H, W, oH, oW, pl, pt);
-    } else if (dtype_id == 2) {
-        if (mode == 0)      k_pad_4d_bwd_t<2, 0><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, H, W, oH, oW, pl, pt);
-        else if (mode == 1) k_pad_4d_bwd_t<2, 1><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, H, W, oH, oW, pl, pt);
-        else if (mode == 2) k_pad_4d_bwd_t<2, 2><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, H, W, oH, oW, pl, pt);
-        else                k_pad_4d_bwd_t<2, 3><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, H, W, oH, oW, pl, pt);
-    }
+    checkCudaErrors(cudaGetLastError());
+}
+
+void cuda_fast_pad_5d_bwd(
+    const void* dy, void* dx,
+    int64_t N, int64_t C, int64_t D, int64_t H, int64_t W,
+    int64_t pl, int64_t pr, int64_t pt, int64_t pb, int64_t pd0, int64_t pd1,
+    int mode, int dtype_id
+) {
+    int64_t NC = N * C;
+    int64_t oD = D + pd0 + pd1;
+    int64_t oH = H + pt + pb;
+    int64_t oW = W + pl + pr;
+    if (NC <= 0 || D <= 0 || H <= 0 || W <= 0) return;
+    dim3 block(16, 16);
+    dim3 grid(
+        static_cast<unsigned>(std::min<int64_t>((W + 15) / 16, 65535)),
+        static_cast<unsigned>(std::min<int64_t>((H + 15) / 16, 65535)),
+        static_cast<unsigned>(std::min<int64_t>(NC * D, 65535)));
+    int iD = static_cast<int>(D), iH = static_cast<int>(H), iW = static_cast<int>(W);
+    int ioD = static_cast<int>(oD), ioH = static_cast<int>(oH), ioW = static_cast<int>(oW);
+    int ipl = static_cast<int>(pl), ipr = static_cast<int>(pr);
+    int ipt = static_cast<int>(pt), ipb = static_cast<int>(pb);
+    int ipd0 = static_cast<int>(pd0), ipd1 = static_cast<int>(pd1);
+    auto launch = [&](auto tag) {
+        constexpr int DT = decltype(tag)::value;
+        if (mode == 0)      k_pad_5d_bwd_t<DT, 0><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, iD, iH, iW, ioD, ioH, ioW, ipl, ipr, ipt, ipb, ipd0, ipd1);
+        else if (mode == 1) k_pad_5d_bwd_t<DT, 1><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, iD, iH, iW, ioD, ioH, ioW, ipl, ipr, ipt, ipb, ipd0, ipd1);
+        else if (mode == 2) k_pad_5d_bwd_t<DT, 2><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, iD, iH, iW, ioD, ioH, ioW, ipl, ipr, ipt, ipb, ipd0, ipd1);
+        else                k_pad_5d_bwd_t<DT, 3><<<grid, block, 0, fast_ops_stream()>>>(dy, dx, NC, iD, iH, iW, ioD, ioH, ioW, ipl, ipr, ipt, ipb, ipd0, ipd1);
+    };
+    if (dtype_id == 0)      launch(std::integral_constant<int, 0>{});
+    else if (dtype_id == 1) launch(std::integral_constant<int, 1>{});
+    else if (dtype_id == 2) launch(std::integral_constant<int, 2>{});
+    else if (dtype_id == 3) launch(std::integral_constant<int, 3>{});
     checkCudaErrors(cudaGetLastError());
 }
 
