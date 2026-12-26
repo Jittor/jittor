@@ -25,8 +25,17 @@ from jittor.backends.cuda.kernels.nn.layer_norm_cuda import _layer_norm_no_grad_
 from jittor.backends.cuda.kernels.nn.layer_norm_training_cuda import _layer_norm_cuda
 
 _ORIG_LN_CUDA = _layer_norm_cuda
-_ORIG_LN_NO_GRAD_CUDA = _layer_norm_no_grad_cuda
+_ORIG_LN_NO_GRAD_CUDA_WRAPPER = _layer_norm_no_grad_cuda
+_ORIG_LN_NO_GRAD_CUDA = getattr(_layer_norm_no_grad_cuda, "__wrapped__", _layer_norm_no_grad_cuda)
+_ORIG_GN_CUDA_WRAPPER = _group_norm_cuda
+_ORIG_GN_CUDA = getattr(_group_norm_cuda, "__wrapped__", _group_norm_cuda)
 _ORIG_BN_EVAL_CUDA = _batch_norm_eval_cuda
+_ORIG_JT_CODE = jt.code
+from jittor._runtime.dispatch import backend_op as _backend_op, registered_kernel as _registered_kernel
+from jittor.nn.functional.activation import offer_activation as _offer_activation
+_BACKEND_GROUP_NORM = _backend_op("group_norm")
+_BACKEND_LAYER_NORM = _backend_op("layer_norm")
+_GN_ACT_IDS = {"silu": 1}
 _ORIG_BACKEND_HOOKS = _backend_hooks
 _ORIG_DISPATCH_CONTEXT = dispatch_context
 _ACL_FAST_LAYER_NORM = getattr(jt.core, "_acl_fast_layer_norm", None)
@@ -613,6 +622,36 @@ def group_norm(x,
     assert C % num_groups == 0
     weight = 1.0 if weight is None else weight
     bias = 0.0 if bias is None else bias
+    if (_backend_hooks is _ORIG_BACKEND_HOOKS
+            and _group_norm_cuda is _ORIG_GN_CUDA_WRAPPER
+            and isinstance(x, jt.Var) and x._storage_is_contiguous()
+            and not jt.flags.amp_reg):
+        if _registered_kernel("nn.group_norm", "cuda") is _ORIG_GN_CUDA:
+            need_grad = _output_requires_grad(x, weight, bias)
+            custom_train = (
+                need_grad
+                and _select_kernel('nn.group_norm.training', x, num_groups, weight, bias, eps) is not None
+            )
+            if not custom_train:
+                fast = _BACKEND_GROUP_NORM(x, int(num_groups), weight, bias, float(eps), 0)
+                if fast is not None:
+                    if not fast.is_finished:
+                        snap_vars = tuple(v for v in (x, weight, bias) if isinstance(v, jt.Var))
+                        snap_stamps = tuple((v.id, v._saved_storage_version()) for v in snap_vars)
+                        snap_shape = tuple(int(s) for s in x.shape)
+                        snap_dtype = _jittor_dtype_name(x.dtype)
+                        def _fuse_gn_act(act, _x=x, _g=int(num_groups), _w=weight, _b=bias, _e=float(eps),
+                                         _sv=snap_vars, _ss=snap_stamps, _sh=snap_shape, _dt=snap_dtype):
+                            act_id = _GN_ACT_IDS.get(act)
+                            if act_id is None:
+                                return None
+                            if tuple((v.id, v._saved_storage_version()) for v in _sv) != _ss:
+                                return None
+                            if tuple(int(s) for s in _x.shape) != _sh or _jittor_dtype_name(_x.dtype) != _dt:
+                                return None
+                            return _BACKEND_GROUP_NORM(_x, _g, _w, _b, _e, act_id)
+                        _offer_activation(fast, _fuse_gn_act)
+                    return fast
     if _output_requires_grad(x, weight, bias):
         training = _select_kernel('nn.group_norm.training', x, num_groups, weight, bias, eps)
         if training is not None:
@@ -686,7 +725,7 @@ def layer_norm(
         if (
             _ACL_FAST_LAYER_NORM is not None
             and _layer_norm_cuda is _ORIG_LN_CUDA
-            and _layer_norm_no_grad_cuda is _ORIG_LN_NO_GRAD_CUDA
+            and _layer_norm_no_grad_cuda is _ORIG_LN_NO_GRAD_CUDA_WRAPPER
             and elementwise_affine
             and type(eps) in (float, int)
         ):
@@ -739,17 +778,18 @@ def layer_norm(
     if _output_requires_grad(x, weight, bias):
         fast = _layer_norm_cuda(x, normalized_shape, weight, bias, eps)
     else:
-        fast = _layer_norm_no_grad_cuda(x, normalized_shape, weight, bias, eps)
+        fast = None
+        if (rank == 1 and isinstance(x, jt.Var) and x.is_finished
+                and _layer_norm_no_grad_cuda is _ORIG_LN_NO_GRAD_CUDA_WRAPPER
+                and jt.code is _ORIG_JT_CODE and not jt.flags.amp_reg
+                and isinstance(weight, jt.Var) and isinstance(bias, jt.Var)):
+            if _registered_kernel("nn.layer_norm.inference", "cuda") is _ORIG_LN_NO_GRAD_CUDA:
+                fast = _BACKEND_LAYER_NORM(x, weight, bias, float(eps))
+        if fast is None:
+            fast = _layer_norm_no_grad_cuda(x, normalized_shape, weight, bias, eps)
     if fast is not None:
-        # The restore only ever changes a half-typed result, so ask that
-        # question first and keep `_restore_half_dtype` off every call that is
-        # not in half. It has to be asked on the normalised spelling: a torch
-        # frontend tensor reports `torch.bfloat16` where the native Var reports
-        # `bfloat16`, which is why `_restore_half_dtype` itself strips the
-        # prefix before comparing. Comparing the dtype objects directly -- by
-        # `!=` or by identity -- calls that pair different and sends a float32
-        # result into the restore, where it dies on `.dsize`.
-        if str(x.dtype).replace("torch.", "") in ("float16", "bfloat16"):
+        if (_jittor_dtype_name(fast.dtype) != input_dtype
+                and input_dtype in ("float16", "bfloat16")):
             return _restore_half_dtype(fast, x)
         return fast
     dims = [-i for i in range(rank, 0, -1)]

@@ -17,7 +17,7 @@ from ...types import _dtype_to_str
 from jittor._runtime.dispatch import backend_op, try_dispatch
 
 _CUDA_EAGER_UNARY = getattr(jt.core, "_cuda_eager_unary", None)
-_CUDA_EAGER_RMS_NORM = getattr(jt.core, "_cuda_eager_rms_norm", None)
+_BACKEND_RMS_NORM = backend_op("rms_norm")
 _BACKEND_UNARY_EXT = backend_op("unary_ext")
 _CANONICAL_RMS_NORM_IMPLS = None
 
@@ -189,17 +189,20 @@ def _rms_norm(input, normalized_shape, weight=None, eps=None):
     # silently widened every model whose norms are RMSNorm -- MiniMax-H3's
     # block stack is bfloat16 throughout -- to float32, which takes the matmuls
     # off the tensor cores and the attention off the flash backend.
-    if (_CUDA_EAGER_RMS_NORM is not None and not jt.flags.amp_reg
+    if (_BACKEND_RMS_NORM is not None and not jt.flags.amp_reg
             and name in ("float32", "float16", "bfloat16")
             and len(normalized) == 1
             and tuple(input.shape[-1:]) == normalized
+            and input._storage_is_contiguous()
+            and input.numel() > 0
             and (weight is None or (
                 _dtype_to_str(weight.dtype) == name
-                and tuple(weight.shape) == normalized))
+                and tuple(weight.shape) == normalized
+                and weight._storage_is_contiguous()))
             and not _rms_norm_inference_overridden(weight is not None)):
-        eager = _CUDA_EAGER_RMS_NORM(input, weight, float(eps), False)
-        if eager is not None:
-            return eager
+        fast_rms = _BACKEND_RMS_NORM(input, weight, float(eps), False)
+        if fast_rms is not None:
+            return fast_rms
     fast = _try_single_round_rms_norm(input, normalized, weight, eps)
     if fast is not None:
         return fast
@@ -1060,13 +1063,15 @@ def _cross_entropy(input, target, weight=None, size_average=None,
         # Check ownership before flattening or forwarding the original
         # operand. Keep the public dtype, including autocast's FP32.
         in_dt = _jittor_dtype_name(input.dtype)
-        if _ce_cast_candidate(input, target, weight, _context.target_namespace.Var):
+        preserve_half = in_dt in ("float16", "bfloat16")
+        if not input.is_finished and _ce_cast_candidate(input, target, weight, _context.target_namespace.Var):
             input = (input,)
             input = _ce_cast_input(input)
         if input.ndim == 1:
             target = _checked_class_target(target, C, ignore_index)
             out = _jt_ce(input.reshape((1, C)), target.reshape((1,)),
-                         weight=weight, ignore_index=ii, reduction=reduction)
+                         weight=weight, ignore_index=ii, reduction=reduction,
+                         _preserve_half_dtype=preserve_half)
             res = out.reshape(()) if reduction == "none" else out
         elif input.ndim > 2:
             perm = [0] + list(range(2, input.ndim)) + [1]
@@ -1082,7 +1087,7 @@ def _cross_entropy(input, target, weight=None, size_average=None,
                 )
             if res is None:
                 res = _jt_ce(x_flat, t_flat, weight=weight, ignore_index=ii,
-                             reduction=reduction)
+                             reduction=reduction, _preserve_half_dtype=preserve_half)
             if reduction == "none":
                 res = res.reshape(target.shape)
         else:
@@ -1096,7 +1101,7 @@ def _cross_entropy(input, target, weight=None, size_average=None,
                 )
             if res is None:
                 res = _jt_ce(input, target, weight=weight, ignore_index=ii,
-                             reduction=reduction)
+                             reduction=reduction, _preserve_half_dtype=preserve_half)
         if in_dt in ("float16", "bfloat16") and _jittor_dtype_name(res.dtype) != in_dt:
             res = res.cast(in_dt)
         return res
