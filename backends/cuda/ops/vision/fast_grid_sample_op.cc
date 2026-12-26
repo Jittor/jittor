@@ -17,6 +17,7 @@ static inline int fast_gs_dtype_id(NanoString dt) {
     if (dt == ns_float32) return 0;
     if (dt == ns_float16) return 1;
     if (dt == ns_bfloat16) return 2;
+    if (dt == ns_float64) return 3;
     return -1;
 }
 
@@ -26,7 +27,9 @@ FastGridSampleOp::FastGridSampleOp(Var* x, Var* grid, int mode, int padding_mode
     USER_CHECK(x->shape.size() == 4 && grid->shape.size() == 4 && grid->shape[3] == 2 && x->shape[0] == grid->shape[0])
         << "fast_grid_sample requires 4D NCHW x and NHW2 grid";
     USER_CHECK(x->dtype() == grid->dtype()) << "fast_grid_sample dtype mismatch";
-    USER_CHECK(fast_gs_dtype_id(x->dtype()) >= 0) << "fast_grid_sample requires float32/float16/bfloat16";
+    USER_CHECK(mode == 0 || mode == 1) << "fast_grid_sample invalid mode";
+    USER_CHECK(padding_mode >= 0 && padding_mode <= 2) << "fast_grid_sample invalid padding_mode";
+    USER_CHECK(fast_gs_dtype_id(x->dtype()) >= 0) << "fast_grid_sample requires float32/float16/bfloat16/float64";
     if (!x->is_contiguous() || !grid->is_contiguous()) {
         VarPtr xc = x->is_contiguous() ? VarPtr(x) : contiguous_storage(x);
         VarPtr gc = grid->is_contiguous() ? VarPtr(grid) : contiguous_storage(grid);

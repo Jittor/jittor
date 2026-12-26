@@ -15,6 +15,7 @@ static inline int fast_rsb_dtype_id(NanoString dt) {
     if (dt == ns_float32) return 0;
     if (dt == ns_float16) return 1;
     if (dt == ns_bfloat16) return 2;
+    if (dt == ns_float64) return 3;
     return -1;
 }
 
@@ -27,7 +28,7 @@ FastResizeBwdOp::FastResizeBwdOp(Var* dy, int64 H, int64 W, int mode, bool align
         forward(ctor(dc.ptr, H, W, mode, align_corners, tf_mode));
         return;
     }
-    USER_CHECK(fast_rsb_dtype_id(dy->dtype()) >= 0) << "fast_resize_bwd requires float32/float16/bfloat16";
+    USER_CHECK(fast_rsb_dtype_id(dy->dtype()) >= 0) << "fast_resize_bwd requires float32/float16/bfloat16/float64";
     set_flag(OpFlags::_cuda, 1);
     set_flag(OpFlags::_cpu, 0);
     set_flag(OpFlags::_manual_set_vnbb);
