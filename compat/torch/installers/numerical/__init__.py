@@ -1687,8 +1687,9 @@ def install(ctx):
         "torch.logdet", logdet, Fidelity.APPROXIMATE,
         "Backed by native slogdet with PyTorch sign handling (>0 -> logabsdet, 0 -> -inf, <0 -> nan).",
     )
-    from .elementwise import i0, sqrt
+    from .elementwise import i0, sqrt, tensor_sqrt
     g.sqrt = sqrt
+    Var.sqrt = tensor_sqrt
     g.i0 = i0
     register_api_bindings(
         g, "torch", ("sqrt", "i0"), Fidelity.APPROXIMATE,
