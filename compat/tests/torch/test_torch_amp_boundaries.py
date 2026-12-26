@@ -272,6 +272,63 @@ class TestAmpBoundaries(cu.JittorTestCase):
         self.assertGreaterEqual(pending.item(), 600000000)
 
     @_no_fallbacks
+    def test_overflow_releases_only_skipped_step_inputs(self, device):
+        first, second, other = [torch.nn.Parameter(torch.ones(1, device=device))
+                                for _ in range(3)]
+        optimizer = torch.optim.SGD([{"params": [first]}, {"params": [second]}],
+                                    lr=0.25, momentum=0.5)
+        peer = torch.optim.SGD([other], lr=0.25)
+        scaler = torch.amp.GradScaler(_region(device), init_scale=8., growth_interval=2)
+        scaler.scale((first + second).sum()).backward()
+        scaler.step(optimizer)
+        scaler.update()
+        optimizer.zero_grad(set_to_none=True)
+        scaler.scale((first * float("inf") + second * 2. + other).sum()).backward()
+        scaler.unscale_(optimizer)
+        visible = first.grad
+        scaler.unscale_(peer)
+        scaler.step(optimizer)
+        for group in optimizer.param_groups:
+            self.assertIsNone(group.get("grads"))
+        self.assertIs(first.grad, visible)
+        self.assertEqual(first.grad.item(), float("inf"))
+        self.assertEqual(second.grad.item(), 2.)
+        for parameter in (first, second):
+            self.assertEqual(parameter.item(), 0.75)
+            self.assertEqual(optimizer.state[parameter]["momentum_buffer"].item(), 1.)
+        scaler.step(peer)
+        scaler.update()
+        self.assertEqual(other.item(), 0.75)
+        self.assertEqual(scaler.get_scale(), 4.)
+        self.assertIs(first.grad, visible)
+
+        optimizer.zero_grad(set_to_none=True)
+        self.assertIsNone(first.grad)
+        self.assertIsNone(second.grad)
+        scaler.scale((first + second).sum()).backward()
+        scaler.step(optimizer)
+        scaler.update()
+        for parameter in (first, second):
+            self.assertEqual(parameter.grad.item(), 1.)
+            self.assertEqual(parameter.item(), 0.375)
+            self.assertEqual(optimizer.state[parameter]["momentum_buffer"].item(), 1.5)
+        self.assertEqual(scaler.get_scale(), 4.)
+
+    @_no_fallbacks
+    def test_failed_overflow_check_cannot_commit_a_local_step(self, device):
+        from unittest.mock import patch
+        parameter, optimizer, scaler = _scaler_case(device, 4., 8.)
+        with patch.object(scaler, "_synchronize_found_inf", side_effect=RuntimeError("sync failed")):
+            with self.assertRaisesRegex(RuntimeError, "sync failed"):
+                scaler.step(optimizer)
+        with self.assertRaisesRegex(AssertionError, "No inf checks"):
+            scaler.step(optimizer)
+        with self.assertRaisesRegex(AssertionError, "No inf checks"):
+            scaler.update()
+        self.assertEqual(parameter.item(), 1.)
+        self.assertEqual(parameter.grad.item(), 2.)
+
+    @_no_fallbacks
     def test_each_optimizer_has_its_own_unscale_and_step_stage(self, device):
         p, first, scaler = _scaler_case(device, 4., 8.)
         q = torch.nn.Parameter(torch.tensor([1.], device=device))
