@@ -67,6 +67,9 @@ class TorchNamespace(types.ModuleType):
         object.__setattr__(self, "_torch_owner", owner)
         object.__setattr__(self, "_hidden_owner_names", frozenset())
         object.__setattr__(self, "_sealed", False)
+        # PEP 562 calls a module hook only on misses. A class-level
+        # __getattr__ puts even successful reads through Python's hook slot.
+        object.__setattr__(self, "__getattr__", self._delegate_missing)
         # Import metadata belongs to this detached module.  In particular,
         # assigning ``__spec__`` through the public delegation path would
         # silently write it onto the Jittor owner and make the package look
@@ -96,7 +99,7 @@ class TorchNamespace(types.ModuleType):
     def owner(self):
         return object.__getattribute__(self, "_torch_owner")
 
-    def __getattr__(self, name):
+    def _delegate_missing(self, name):
         # Import metadata is owned by this detached module.  Once a caller
         # removes a local metadata field, do not resurrect the owner's value
         # through the public delegation path (e.g. ``owner.__file__``).
