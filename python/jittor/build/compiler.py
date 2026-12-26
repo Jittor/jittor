@@ -8,6 +8,7 @@ import subprocess as sp
 import json
 import os
 import re
+import shlex
 import sys
 import glob
 import inspect
@@ -67,10 +68,68 @@ def make_backend_context(config=None, *, publish_library=None, mpi_compile_flags
     )
 
 
-def compile_backend_sources(config, common_flags):
+def _has_explicit_cuda_arch_flag(flags):
+    """True when ``flags`` already carries an explicit nvcc architecture option.
+
+    Uses shell-consistent tokenization (``shlex.split`` with whitespace/quote
+    fallback) so quoted (``"-arch=sm_80"``) and tab/newline-separated flags are
+    recognized while host flags like ``-march=native`` are never mistaken for
+    nvcc's ``-arch=...``.
+    """
+    try:
+        tokens = shlex.split(flags)
+    except ValueError:
+        tokens = [tok.strip("\"'") for tok in flags.split()]
+    for token in tokens:
+        if (token in ("-arch", "--gpu-architecture", "-gencode", "--generate-code")
+                or token.startswith(("-arch=", "--gpu-architecture=",
+                                     "-gencode=", "--generate-code="))):
+            return True
+    return False
+
+
+def _nvcc_max_arch(driver):
+    """Highest virtual architecture supported by ``driver``, or None if unknown."""
+    supported_archs = query_nvcc_archs(driver)
+    if supported_archs:
+        return max(supported_archs)
+    try:
+        ver = list(jit_utils.get_int_version(driver))
+    except Exception:
+        return None
+    if not ver:
+        return None
+    # nvcc too old for --list-gpu-arch (before CUDA 11.1), so the ceiling
+    # has to come from its version. This table only has to stay correct
+    # for toolkits that cannot answer for themselves, which is why it is
+    # no longer the source of the answer for the ones that can.
+    if ver < [11,]:
+        return 75
+    if ver < [11, 1]:
+        return 80
+    return 86
+
+
+def _backend_cuda_arch_flags(driver, detected_archs):
+    """Build ``--generate-code=...`` flags for precompiled CUDA backend sources."""
+    if not driver or not detected_archs:
+        return ""
+    raw_archs = [int(a) for a in detected_archs]
+    max_arch = _nvcc_max_arch(driver)
+    if max_arch is None:
+        return ""
+    needs_ptx = any(a > max_arch for a in raw_archs)
+    selected = select_cuda_archs(raw_archs, max_arch)
+    return cuda_arch_flags(
+        selected, include_ptx=(not fast_dev_enabled()) or needs_ptx)
+
+
+def compile_backend_sources(config, common_flags, cuda_archs=None):
     objects, commands = [], []
     directory = os.path.join(config.cache_path, "obj_files", "backends")
     os.makedirs(directory, exist_ok=True)
+    target_cuda_archs = _detected_cuda_archs if cuda_archs is None else cuda_archs
+    arch_flags_by_driver = {}
     for source in config.backend_sources:
         path = os.path.abspath(source.path)
         identity = json.dumps((path, source.language, source.flags, source.compiler),
@@ -88,6 +147,13 @@ def compile_backend_sources(config, common_flags):
                 # The user's JT_BUILD_NVCC_FLAGS, as the core's .cu files get
                 # them (nvcc_flags below).
                 flags += " " + build_env("nvcc_flags", "")
+                if not _has_explicit_cuda_arch_flag(flags):
+                    if driver not in arch_flags_by_driver:
+                        arch_flags_by_driver[driver] = _backend_cuda_arch_flags(
+                            driver, target_cuda_archs)
+                    arch_flags = arch_flags_by_driver[driver]
+                    if arch_flags:
+                        flags += " " + arch_flags
             if config.convert_nvcc_flags is not None:
                 flags = config.convert_nvcc_flags(flags)
         if "nan_checker" in path:
@@ -934,6 +1000,7 @@ gdb_path = env_or_try_find('gdb_path', 'gdb')
 addr2line_path = try_find_exe('addr2line')
 has_pybt = check_pybt(gdb_path, python_path)
 
+_detected_cuda_archs = None
 if nvcc_path:
     # gen cuda key for cache_path
     cu = "cu"
@@ -944,6 +1011,7 @@ if nvcc_path:
     if cuda_wheel_stack:
         cu += "_" + cuda_wheel_stack.fingerprint
     archs = query_cuda_archs()
+    _detected_cuda_archs = list(archs) if archs else None
     if archs is not None:
         if len(archs) == 0:
             LOG.e("No GPU Device Found!")
@@ -1558,6 +1626,7 @@ def core_build_ingredients():
         "lto_flags": lto_flags,
         "nvcc_path": nvcc_path,
         "nvcc_flags": build_env("nvcc_flags", ""),
+        "backend_cuda_archs": list(_detected_cuda_archs) if _detected_cuda_archs else [],
         "extension_suffix": extension_suffix,
         "lib_suffix": lib_suffix,
         "has_cuda": int(bool(has_cuda)),
@@ -1908,19 +1977,9 @@ if has_cuda and is_cuda:
     nvcc_flags = " " + build_env("nvcc_flags", "") + " "
     nvcc_flags += convert_nvcc_flags(cc_flags)
     nvcc_version = list(jit_utils.get_int_version(nvcc_path))
-    supported_archs = query_nvcc_archs(nvcc_path)
-    if supported_archs:
-        max_arch = max(supported_archs)
-    else:
-        # nvcc too old for --list-gpu-arch (before CUDA 11.1), so the ceiling
-        # has to come from its version. This table only has to stay correct
-        # for toolkits that cannot answer for themselves, which is why it is
-        # no longer the source of the answer for the ones that can.
+    max_arch = _nvcc_max_arch(nvcc_path)
+    if max_arch is None:
         max_arch = 86
-        if nvcc_version < [11,]:
-            max_arch = 75
-        elif nvcc_version < [11,1]:
-            max_arch = 80
     if len(flags.cuda_archs):
         raw_archs = [int(a) for a in flags.cuda_archs]
         needs_ptx = any(a > max_arch for a in raw_archs)

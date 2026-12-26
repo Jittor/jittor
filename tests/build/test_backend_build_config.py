@@ -97,3 +97,112 @@ atexit.register(_fail_if_a_late_call_arrived)
     # The last line means the import path finished; the exit status above means
     # no call arrived after it either.
     assert "CPU_BUILD_CONFIG_END" in result.stdout, result.stdout[-2000:]
+
+
+def test_backend_cuda_sources_receive_detected_arch_flags(tmp_path, monkeypatch):
+    """Precompiled backend .cu files receive detected --generate-code flags.
+
+    Regression: `compile_backend_sources` omitted `cuda_arch_flags`, so all
+    precompiled `fast_ops/*.cu` fell back to nvcc's default SM (e.g. sm_75) and
+    compiled out `#if __CUDA_ARCH__ >= 800` paths even when `cache_path` was
+    keyed on `_sm_89`. Host `-march=native` must not suppress CUDA arch flags.
+    """
+    import jittor as jt
+    from jittor_utils.build_config import BuildConfig, BuildSource
+
+    cu_src = tmp_path / "fast_op.cu"
+    cc_src = tmp_path / "driver.cc"
+    cu_src.write_text("")
+    cc_src.write_text("")
+    config = BuildConfig(
+        cache_path=str(tmp_path),
+        nvcc_path="/fake/nvcc",
+        backend_sources=(
+            BuildSource(str(cu_src), language="cuda"),
+            BuildSource(str(cc_src), language="cxx"),
+        ),
+    )
+    monkeypatch.delenv("JT_BUILD_NVCC_FLAGS", raising=False)
+    monkeypatch.delenv("JT_FAST_DEV", raising=False)
+    with mock.patch.object(jt.compiler, "query_nvcc_archs", return_value=[75, 80, 89]),          mock.patch.object(jt.compiler.jit_utils, "run_cmds") as run_cmds:
+        jt.compiler.compile_backend_sources(
+            config, "-DCOMMON -march=native", cuda_archs=["89"])
+    cuda_command, cxx_command = run_cmds.call_args[0][0]
+    assert "--generate-code=arch=compute_89,code=sm_89" in cuda_command, cuda_command
+    assert "--generate-code=arch=compute_89,code=compute_89" in cuda_command, cuda_command
+    assert "--generate-code=" not in cxx_command, cxx_command
+
+
+def test_backend_cuda_sources_respect_user_arch_override(tmp_path, monkeypatch):
+    """Explicit -arch / --gpu-architecture / -gencode / --generate-code overrides auto archs."""
+    import jittor as jt
+    from jittor_utils.build_config import BuildConfig, BuildSource
+
+    cu_src = tmp_path / "fast_op.cu"
+    cu_src.write_text("")
+    config = BuildConfig(
+        cache_path=str(tmp_path),
+        nvcc_path="/fake/nvcc",
+        backend_sources=(BuildSource(str(cu_src), language="cuda"),),
+    )
+    overrides = [
+        "-arch=sm_75",
+        "-arch sm_80",
+        "--gpu-architecture=sm_80",
+        "-gencode arch=compute_80,code=sm_80",
+        "--generate-code=arch=compute_80,code=sm_80",
+        '"-arch=sm_80"',
+        "'-arch=sm_80'",
+        "-O2\t-arch=sm_80",
+        "-O2\n--generate-code=arch=compute_80,code=sm_80",
+    ]
+    for user_flag in overrides:
+        monkeypatch.setenv("JT_BUILD_NVCC_FLAGS", user_flag)
+        with mock.patch.object(jt.compiler, "query_nvcc_archs", return_value=[75, 80, 89]) as q,              mock.patch.object(jt.compiler.jit_utils, "run_cmds") as run_cmds:
+            jt.compiler.compile_backend_sources(
+                config, "-DCOMMON -march=native", cuda_archs=["89"])
+        cuda_command = run_cmds.call_args[0][0][0]
+        assert user_flag in cuda_command, (user_flag, cuda_command)
+        assert "compute_89" not in cuda_command, (user_flag, cuda_command)
+        assert q.call_count == 0, (user_flag, q.call_count)
+
+
+def test_backend_cuda_sources_skip_arch_flags_when_none_detected(tmp_path, monkeypatch):
+    """Empty/headless arch list emits no --generate-code and avoids nvcc arch probing."""
+    import jittor as jt
+    from jittor_utils.build_config import BuildConfig, BuildSource
+
+    cu_src = tmp_path / "fast_op.cu"
+    cu_src.write_text("")
+    config = BuildConfig(
+        cache_path=str(tmp_path),
+        nvcc_path="/fake/nvcc",
+        backend_sources=(BuildSource(str(cu_src), language="cuda"),),
+    )
+    monkeypatch.delenv("JT_BUILD_NVCC_FLAGS", raising=False)
+    with mock.patch.object(jt.compiler, "query_nvcc_archs") as q,          mock.patch.object(jt.compiler.jit_utils, "run_cmds") as run_cmds:
+        jt.compiler.compile_backend_sources(config, "-DCOMMON", cuda_archs=[])
+    cuda_command = run_cmds.call_args[0][0][0]
+    assert "--generate-code=" not in cuda_command, cuda_command
+    assert q.call_count == 0
+
+
+def test_backend_cuda_sources_clamp_future_arch_with_ptx_under_fast_dev(tmp_path, monkeypatch):
+    """GPU newer than nvcc ceiling clamps to max_arch and keeps PTX even under JT_FAST_DEV=1."""
+    import jittor as jt
+    from jittor_utils.build_config import BuildConfig, BuildSource
+
+    cu_src = tmp_path / "fast_op.cu"
+    cu_src.write_text("")
+    config = BuildConfig(
+        cache_path=str(tmp_path),
+        nvcc_path="/fake/nvcc",
+        backend_sources=(BuildSource(str(cu_src), language="cuda"),),
+    )
+    monkeypatch.delenv("JT_BUILD_NVCC_FLAGS", raising=False)
+    monkeypatch.setenv("JT_FAST_DEV", "1")
+    with mock.patch.object(jt.compiler, "query_nvcc_archs", return_value=[75, 80, 89, 90]),          mock.patch.object(jt.compiler.jit_utils, "run_cmds") as run_cmds:
+        jt.compiler.compile_backend_sources(config, "-DCOMMON", cuda_archs=["120"])
+    cuda_command = run_cmds.call_args[0][0][0]
+    assert "--generate-code=arch=compute_90,code=sm_90" in cuda_command, cuda_command
+    assert "--generate-code=arch=compute_90,code=compute_90" in cuda_command, cuda_command
