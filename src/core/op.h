@@ -42,6 +42,17 @@ struct HostExecutionScope {
     HostExecutionScope(const HostExecutionScope&) = delete;
     HostExecutionScope& operator=(const HostExecutionScope&) = delete;
 };
+// Live count of initialized Ops whose `Op::init()` completed with
+// `has_unresolved_storage_layout() == true`. While zero, no published output
+// of an initialized Op can report an unresolved storage layout, letting hot
+// construction and dispatch paths skip per-input virtual checks.
+EXTERN_LIB std::atomic<int64> g_unresolved_layout_ops;
+// Active `HostExecutionScope` nesting count across threads. While zero,
+// `Op::execution_backend_for()` skips thread-local lookup completely.
+EXTERN_LIB std::atomic<int32> g_host_execution_scope_depth;
+inline bool has_active_unresolved_storage_layouts() noexcept {
+    return g_unresolved_layout_ops.load(std::memory_order_acquire) != 0;
+}
 struct Op : Node {
     Float32PrecisionPolicy float32_precision;
     uint64 launch_origin = 0;
@@ -57,6 +68,17 @@ struct Op : Node {
     // concrete inputs (even when the op's own output shape is concrete, e.g.
     // scalar max/min empty-reduction validation). Fits in alignment padding.
     bool pending_dynamic_inputs = false;
+    // Cached result of Op::is_meta(): -1 = unset (before Op::init() or ops
+    // such as FusedOp that do not call Op::init()), 0 = non-meta, 1 = meta.
+    // Fits in the natural alignment padding before `rematerialization_owner`.
+    int8_t cached_meta_state = -1;
+    // Compact bitset fitting in the remaining alignment byte before
+    // `rematerialization_owner`:
+    //   bit 0: this op incremented `g_unresolved_layout_ops` in Op::init()
+    //   bit 1: the inline disabled-gradient edge below is an unrecorded view
+    static constexpr uint8_t kTrackedUnresolvedLayout = 1u << 0;
+    static constexpr uint8_t kInlineDisabledUnrecorded = 1u << 1;
+    uint8_t init_tracking_flags = 0;
     // Functional construction provenance; temporary fused wrappers never
     // replace the ownership of their original member producers.
     uint64 rematerialization_owner = 0;
@@ -92,7 +114,15 @@ struct Op : Node {
     // Monotone count of every operator ever constructed; the auto-flush
     // pipeline measures how much graph was built since it last launched.
     static std::atomic<int64> number_of_created_ops;
+    static constexpr uint32_t kDisabledEdgeSpilled = 0xffffffffu;
     mutable OpId registered_op_id = 0;
+    // Compact 1-entry inline snapshot for frozen requires-grad-disabled /
+    // unrecorded-view input edges, placed in the 4-byte alignment gap after
+    // `registered_op_id` (+0 bytes to `sizeof(Op)`):
+    //   0                -> no disabled edges
+    //   1 .. 0xfffffffe  -> single distinct source with `source->id == id - delta`
+    //   0xffffffff       -> spilled to `requires_grad_disabled_edges()`
+    uint32_t inline_disabled_edge_delta = 0;
     mutable shared_ptr<const OpDef> registered_definition;
     // The last `implementation()` answer and the backend it was for, packed in
     // one word (the entry's address, whose low three bits are zero, or-ed with
@@ -115,21 +145,69 @@ struct Op : Node {
         { return flags.get_bit((int)f, nbits); }
     inline uint type() const { CHECK_EXIST; return flag(OpFlags::_op_type, OpFlags::_op_type_nbits); }
     inline void set_type(OpType t) { CHECK_EXIST; set_flag(OpFlags::_op_type, t, OpFlags::_op_type_nbits); }
-    bool is_meta() const;
+    inline bool has_inline_unrecorded_view_edge() const noexcept {
+        return (init_tracking_flags & kInlineDisabledUnrecorded) != 0;
+    }
+    inline bool matches_inline_disabled_edge(int64 source_id) const noexcept {
+        return id - static_cast<int64>(inline_disabled_edge_delta) == source_id;
+    }
+    inline bool has_spilled_disabled_edges() const noexcept {
+        return inline_disabled_edge_delta == kDisabledEdgeSpilled;
+    }
+    bool is_meta_slow() const;
+    inline bool is_meta() const {
+        if (PREDICT_BRANCH_NOT_TAKEN(cached_meta_state < 0))
+            return is_meta_slow();
+        return cached_meta_state != 0;
+    }
     virtual bool allows_real_inputs_in_meta() const { return false; }
-    OpId type_id() const;
+    inline OpId type_id() const {
+        if (PREDICT_BRANCH_NOT_TAKEN(!registered_definition)) bind_definition();
+        return registered_op_id;
+    }
     void bind_definition(bool required = true) const;
-    const OpDef& definition() const;
+    inline const OpDef& definition() const {
+        if (PREDICT_BRANCH_NOT_TAKEN(!registered_definition)) bind_definition();
+        return *registered_definition;
+    }
     BackendId execution_backend() const;
+    BackendId execution_backend_for_slow(BackendId requested) const;
     // `execution_backend()` for a caller that already knows this op's
     // `requested_backend()` -- every op of a fused segment shares it.
-    BackendId execution_backend_for(BackendId requested) const;
+    inline BackendId execution_backend_for(BackendId requested) const {
+        if (PREDICT_BRANCH_NOT_TAKEN(
+                g_host_execution_scope_depth.load(std::memory_order_relaxed) != 0))
+            return execution_backend_for_slow(requested);
+        return (requested != BackendId::Cpu && flag(OpFlags::_cuda))
+            ? requested : BackendId::Cpu;
+    }
+    // Non-virtual placement read for unfused ops (only FusedOp overrides
+    // `graph_placement()`).
+    inline TensorPlacement own_graph_placement() const {
+        if (!explicit_tensor_placement_made.load(std::memory_order_relaxed)) return {};
+        const size_t n = _outputs.size();
+        if (!PREDICT_BRANCH_NOT_TAKEN(n != 1)) {
+            const auto& p = _outputs.front().node->var()->placement;
+            return p.explicit_backend ? p : TensorPlacement{};
+        }
+        for (size_t i = 0; i < n; ++i) {
+            const auto& p = _outputs[i].node->var()->placement;
+            if (p.explicit_backend) return p;
+        }
+        return {};
+    }
     virtual BackendId requested_backend() const;
     virtual TensorPlacement graph_placement() const;
     bool executes_on_accelerator() const { return execution_backend() != BackendId::Cpu; }
     const OpImplementation& implementation() const;
+    const OpImplementation& implementation_on_slow(BackendId backend) const;
     // The implementation for `backend`, which must be `execution_backend()`.
-    const OpImplementation& implementation_on(BackendId backend) const;
+    inline const OpImplementation& implementation_on(BackendId backend) const {
+        const uintptr_t cached = implementation_cache.load(std::memory_order_relaxed);
+        if (PREDICT_BRANCH_NOT_TAKEN(!cached || (cached & 7) != (uintptr_t)backend))
+            return implementation_on_slow(backend);
+        return *reinterpret_cast<const OpImplementation*>(cached & ~uintptr_t(7));
+    }
     const Codegen& codegen() const;
     void prepare_fragment(JK& key);
     // `prepare_fragment` with `execution_backend()` already in hand.
