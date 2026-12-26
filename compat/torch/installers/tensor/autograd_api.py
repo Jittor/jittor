@@ -1,5 +1,6 @@
 """Stable Tensor gradient APIs using the shared native Var/Op graph."""
 from importlib import import_module
+from weakref import ReferenceType as _WEAKREF_TYPE
 from ...context import get_install_context
 from ...tensor_object_state import _GRAD_PUBLICATION_PROTOCOL
 from .distributed import _HCCL_OVERLAP_BUCKETS, _ddp_backward_bucket_scope
@@ -157,6 +158,8 @@ def _run_post_accumulate_hooks(leaves, grad_by_id, create_graph=False):
 
 _CACHED_ADAM_METADATA_PROTOCOL = None
 _CACHED_AUTOGRAD_MOD = None
+from jittor._core.dtypes import dtype_name as _DTYPE_NAME
+from jittor.autograd.checkpoint import _replay_accumulator as _REPLAY_ACCUMULATOR
 
 
 def _get_adam_metadata_protocol():
@@ -286,20 +289,19 @@ _accumulate_replayed_leaves._jittor_hook_only = True
 
 
 def _backward(self, gradient=None, retain_graph=None, create_graph=False, inputs=None):
-    from jittor.autograd.checkpoint import _replay_accumulator
     accumulator = _accumulate_replayed_leaves if inputs is None and not create_graph else None
-    token = _replay_accumulator.set(accumulator)
+    token = _REPLAY_ACCUMULATOR.set(accumulator)
     try:
         with _get_autograd_mod()._backward_callbacks():
             return _backward_impl(self, gradient, retain_graph, create_graph, inputs=inputs)
     finally:
-        _replay_accumulator.reset(token)
+        _REPLAY_ACCUMULATOR.reset(token)
 
 
 def _backward_impl(self, gradient=None, retain_graph=None, create_graph=False, inputs=None):
     if not self.requires_grad or not self._has_gradient_edge():
         raise RuntimeError("element 0 of tensors does not require grad and does not have a grad_fn")
-    from jittor._core.dtypes import dtype_name as _dtype_name
+    _dtype_name = _DTYPE_NAME
     self_complex = _dtype_name(self.dtype).startswith("complex")
     retain_graph = bool(create_graph) if retain_graph is None else bool(retain_graph)
     if gradient is None:
@@ -411,16 +413,24 @@ def _backward_impl(self, gradient=None, retain_graph=None, create_graph=False, i
             if isinstance(v, _NativeVar) and v.requires_grad:
                 leaf_map.setdefault(id(v), v)
                 retained_ids.add(id(v))
-    if opts:
-        # Optimizer parameter groups supersede stale Parameter objects after
-        # parameter replacement, but unrelated input leaves must still receive
-        # gradients just as they do in Torch.
-        _owner._torch_prune_leaf_registry(
-            opt_ids | retained_ids if retained_ids else opt_ids,
-            keep_non_parameters=True,
-        )
-    else:
-        _owner._torch_prune_leaf_registry()
+    leaf_reg = tensor_state.leaf_params
+    has_legacy = False
+    if leaf_reg:
+        for raw in dict.values(leaf_reg):
+            if type(raw) is not _WEAKREF_TYPE:
+                has_legacy = True
+                break
+    if has_legacy:
+        if opts:
+            # Optimizer parameter groups supersede stale Parameter objects after
+            # parameter replacement, but unrelated input leaves must still receive
+            # gradients just as they do in Torch.
+            _owner._torch_prune_leaf_registry(
+                opt_ids | retained_ids if retained_ids else opt_ids,
+                keep_non_parameters=True,
+            )
+        else:
+            _owner._torch_prune_leaf_registry()
     if inputs is not None:
         req_inputs = [inputs] if isinstance(inputs, _NativeVar) else list(inputs)
         if not req_inputs:
@@ -435,30 +445,63 @@ def _backward_impl(self, gradient=None, retain_graph=None, create_graph=False, i
             leaf_map.setdefault(id(target), target)
         opt_ids &= set(leaf_map)
         retained_ids &= set(leaf_map)
-    else:
-        for vid, v in tensor_state.leaf_params.items(exclude=leaf_map):
-            if isinstance(v, _NativeVar) and v.requires_grad and v.is_backward_leaf:
-                leaf_map[vid] = v
+    elif leaf_reg:
+        if not has_legacy:
+            for vid, raw in list(dict.items(leaf_reg)):
+                if vid in leaf_map:
+                    continue
+                v = raw()
+                if v is not None and isinstance(v, _NativeVar) and v.requires_grad and v.is_backward_leaf:
+                    leaf_map[vid] = v
+        else:
+            for vid, v in leaf_reg.items(exclude=leaf_map):
+                if isinstance(v, _NativeVar) and v.requires_grad and v.is_backward_leaf:
+                    leaf_map[vid] = v
     if not leaf_map:
         return None
     leaves = list(leaf_map.values())
     # torch leaves a disconnected target at grad=None. Keep jt.grad's
     # historical zero-materialization untouched and use the compatibility
     # core entry point that preserves missing gradients explicitly.
-    with _ddp_backward_bucket_scope(leaves, create_graph):
-        with _owner.jt.enable_grad(), _get_autograd_mod()._create_graph_scope(create_graph):
-            if _step_capture.active() or _step_capture.tracing():
-                grads = _owner.jt.core.grad_optional(self, leaves, retain_graph)
-                prepared = False
+    _use_ddp_scope = (not create_graph and _owner._collectives._world_size() > 1)
+    _ag_mod = _get_autograd_mod()
+    _cg = bool(create_graph)
+    _cg_var = _ag_mod._backward_create_graph
+    # Distinguish unset ContextVar (None) from explicit False so ordinary
+    # Tensor.backward() establishes torch.is_grad_enabled() == False inside
+    # custom Function.backward and gradient hooks while preserving nested
+    # create_graph transitions and exception unwinding.
+    _need_cg_scope = (_cg_var.get() is not _cg)
+    _need_eg_scope = bool(_owner.jt.flags.no_grad)
+    _capturing_step = _step_capture.active() or _step_capture.tracing()
+
+    def _run_backward_body():
+        _cg_tok = _cg_var.set(_cg) if _need_cg_scope else None
+        try:
+            if _need_eg_scope:
+                with _owner.jt.enable_grad():
+                    if _capturing_step:
+                        grads = _owner.jt.core.grad_optional(self, leaves, retain_graph)
+                        prepared = False
+                    else:
+                        grads, prepared = _owner.jt.core._grad_optional_prepare(
+                            self, leaves, retain_graph, create_graph)
             else:
-                grads, prepared = _owner.jt.core._grad_optional_prepare(
-                    self, leaves, retain_graph, create_graph)
+                if _capturing_step:
+                    grads = _owner.jt.core.grad_optional(self, leaves, retain_graph)
+                    prepared = False
+                else:
+                    grads, prepared = _owner.jt.core._grad_optional_prepare(
+                        self, leaves, retain_graph, create_graph)
+        finally:
+            if _cg_tok is not None:
+                _cg_var.reset(_cg_tok)
         # Flush all newly computed CUDA leaf gradients in one fused async batch
         # before per-parameter accumulation or post-accumulate hooks consume
         # them one by one (which would otherwise split backward into N tiny batches).
         if (not create_graph and not retain_graph and _owner.jt.flags.use_cuda
                 and not _HCCL_OVERLAP_BUCKETS.get()
-                and not _step_capture.active() and not _step_capture.tracing()
+                and not _capturing_step
                 and not getattr(_GRAPH_REPLAY_STATE, "stack", ())):
             pending_grads = [
                 g for g in grads
@@ -513,17 +556,18 @@ def _backward_impl(self, gradient=None, retain_graph=None, create_graph=False, i
         # fill each optimizer's pg["grads"] so its step(loss=None) consumes them
         if _fsdp2_backward is not None and fsdp_opts:
             _fsdp2_backward.fill_fsdp_optimizer_grads_from_grad_map(fsdp_opts, grad_by_id)
+        multi_opt = len(opts) > 1
         for o in opts:
             if _fsdp2_backward is not None and id(o) in fsdp_opt_ids \
                     and not _fsdp2_backward.optimizer_has_non_fsdp_params(o):
                 continue
-            if inputs is not None and not any(
+            if (inputs is not None or multi_opt) and not any(
                 id(p) in grad_by_id
                 for pg in getattr(o, "param_groups", ())
                 for p in pg.get("params", ())
             ):
                 continue
-            _fill_opt_grads(o, grad_by_id, filled_param_ids, create_graph=bool(create_graph))
+            _fill_opt_grads(o, grad_by_id, filled_param_ids, create_graph=_cg)
         # DDP's synchronisation point, deliberately here rather than next to
         # grad_optional above: it has to average the *accumulated* gradient.
         # `no_sync()` exists so several micro-batches accumulate locally and
@@ -535,10 +579,19 @@ def _backward_impl(self, gradient=None, retain_graph=None, create_graph=False, i
         # step() consumes together. Still before backward() returns, which is
         # what torch's autograd hooks guarantee: clipping and norm logging in
         # between must see the synchronised gradient.
-        _run_post_accumulate_hooks(leaves, grad_by_id, create_graph=bool(create_graph))
-        _owner._ddp_all_reduce_grads(leaves)
-    _step_capture.publish_gradients(
-        parameter for parameter in leaves if id(parameter) in grad_by_id)
+        _run_post_accumulate_hooks(leaves, grad_by_id, create_graph=_cg)
+        if any(p.__dict__.get("_jittor_ddp_state") is not None for p in leaves):
+            _owner._ddp_all_reduce_grads(leaves)
+        return grad_by_id
+
+    if _use_ddp_scope:
+        with _ddp_backward_bucket_scope(leaves, create_graph):
+            grad_by_id = _run_backward_body()
+    else:
+        grad_by_id = _run_backward_body()
+    if _step_capture._ACTIVE is not None:
+        _step_capture.publish_gradients(
+            parameter for parameter in leaves if id(parameter) in grad_by_id)
     # Independent retain_grad lasts as long as its weakly indexed holder.
     # Preserve bounded cleanup only for legacy non-weak-referenceable Vars.
     if retained:
