@@ -286,98 +286,485 @@ __global__ void k_var_std_block_f32(
     }
 }
 
-__global__ void k_prod_warp_f32(
+__device__ __forceinline__ float prod_mul_risk_f32(float a, float b, uint32_t& risk) {
+    float r = a * b;
+    uint32_t e = __float_as_uint(r) & 0x7f800000u;
+    risk |= static_cast<uint32_t>((e == 0u) || (e == 0x7f800000u));
+    return r;
+}
+
+template <int STRIDE>
+__device__ __forceinline__ float row_prod_f32(
+    const float* __restrict__ r, int64_t width, int idx, uint32_t& risk
+) {
+    float acc = 1.0f;
+    if (width >= 8 && (reinterpret_cast<uintptr_t>(r) & 3u) == 0u) {
+        int64_t mis = static_cast<int64_t>((reinterpret_cast<uintptr_t>(r) >> 2) & 3u);
+        int64_t lead = mis ? (4 - mis) : 0;
+        int64_t n4 = (width - lead) >> 2;
+        int64_t tail = lead + (n4 << 2);
+        if (idx < lead) acc = prod_mul_risk_f32(acc, r[idx], risk);
+        const float4* r4 = reinterpret_cast<const float4*>(r + lead);
+        for (int64_t c = idx; c < n4; c += STRIDE) {
+            float4 v = r4[c];
+            float p01 = prod_mul_risk_f32(v.x, v.y, risk);
+            float p23 = prod_mul_risk_f32(v.z, v.w, risk);
+            float p4 = prod_mul_risk_f32(p01, p23, risk);
+            acc = prod_mul_risk_f32(acc, p4, risk);
+        }
+        if (tail + idx < width) acc = prod_mul_risk_f32(acc, r[tail + idx], risk);
+    } else {
+        for (int64_t c = idx; c < width; c += STRIDE) acc = prod_mul_risk_f32(acc, r[c], risk);
+    }
+    return acc;
+}
+
+struct ProdScaledF32 {
+    float mant;
+    int64_t exp2;
+    uint32_t flags;  // bit0=nan, bit1=inf, bit2=zero, bit3=neg
+};
+
+__device__ __forceinline__ void prod_scaled_accum_f32(ProdScaledF32& p, float v) {
+    if (isnan(v)) {
+        p.flags |= 1u;
+    } else if (isinf(v)) {
+        p.flags |= 2u;
+        if (signbit(v)) p.flags ^= 8u;
+    } else if (v == 0.0f) {
+        p.flags |= 4u;
+        if (signbit(v)) p.flags ^= 8u;
+    } else {
+        if (signbit(v)) p.flags ^= 8u;
+        int e = 0;
+        float m = frexpf(fabsf(v), &e);
+        p.mant *= m;
+        p.exp2 += static_cast<int64_t>(e);
+        if (p.mant < 0.5f) { p.mant *= 2.0f; p.exp2 -= 1; }
+    }
+}
+
+__device__ __forceinline__ void prod_scaled_merge_f32(
+    ProdScaledF32& a, float bm, int64_t be, uint32_t bf
+) {
+    a.flags = (a.flags & 7u) | (bf & 7u) | ((a.flags ^ bf) & 8u);
+    a.mant *= bm;
+    a.exp2 += be;
+    if (a.mant < 0.5f) { a.mant *= 2.0f; a.exp2 -= 1; }
+}
+
+__device__ __forceinline__ float prod_scaled_finalize_f32(const ProdScaledF32& p) {
+    if ((p.flags & 1u) || ((p.flags & 2u) && (p.flags & 4u))) return NAN;
+    if (p.flags & 2u) return (p.flags & 8u) ? -INFINITY : INFINITY;
+    if (p.flags & 4u) return (p.flags & 8u) ? -0.0f : 0.0f;
+    if (p.exp2 > 1024) return (p.flags & 8u) ? -INFINITY : INFINITY;
+    if (p.exp2 < -1024) return (p.flags & 8u) ? -0.0f : 0.0f;
+    float r = ldexpf(p.mant, static_cast<int>(p.exp2));
+    return (p.flags & 8u) ? -r : r;
+}
+
+__device__ __noinline__ float prod_scaled_warp_f32(
+    const float* __restrict__ r, int64_t width, int lane
+) {
+    ProdScaledF32 p{1.0f, 0, 0u};
+    for (int64_t c = lane; c < width; c += 32) prod_scaled_accum_f32(p, r[c]);
+    #pragma unroll
+    for (int d = 16; d > 0; d >>= 1) {
+        float bm = __shfl_down_sync(0xffffffffu, p.mant, d);
+        int64_t be = __shfl_down_sync(0xffffffffu, p.exp2, d);
+        uint32_t bf = __shfl_down_sync(0xffffffffu, p.flags, d);
+        prod_scaled_merge_f32(p, bm, be, bf);
+    }
+    return prod_scaled_finalize_f32(p);
+}
+
+__device__ __noinline__ float prod_scaled_block_f32(
+    const float* __restrict__ r, int64_t width, int tid, int lane, int wid
+) {
+    __shared__ float sm[8];
+    __shared__ int64_t se[8];
+    __shared__ uint32_t sf[8];
+    ProdScaledF32 p{1.0f, 0, 0u};
+    for (int64_t c = tid; c < width; c += 256) prod_scaled_accum_f32(p, r[c]);
+    #pragma unroll
+    for (int d = 16; d > 0; d >>= 1) {
+        float bm = __shfl_down_sync(0xffffffffu, p.mant, d);
+        int64_t be = __shfl_down_sync(0xffffffffu, p.exp2, d);
+        uint32_t bf = __shfl_down_sync(0xffffffffu, p.flags, d);
+        prod_scaled_merge_f32(p, bm, be, bf);
+    }
+    if (lane == 0) { sm[wid] = p.mant; se[wid] = p.exp2; sf[wid] = p.flags; }
+    __syncthreads();
+    float out_v = 1.0f;
+    if (wid == 0) {
+        p = (lane < 8) ? ProdScaledF32{sm[lane], se[lane], sf[lane]} : ProdScaledF32{1.0f, 0, 0u};
+        #pragma unroll
+        for (int d = 4; d > 0; d >>= 1) {
+            float bm = __shfl_down_sync(0xffffffffu, p.mant, d);
+            int64_t be = __shfl_down_sync(0xffffffffu, p.exp2, d);
+            uint32_t bf = __shfl_down_sync(0xffffffffu, p.flags, d);
+            prod_scaled_merge_f32(p, bm, be, bf);
+        }
+        out_v = prod_scaled_finalize_f32(p);
+    }
+    return out_v;
+}
+
+__global__ __launch_bounds__(256) void k_prod_warp_f32(
     const float* __restrict__ xp, float* __restrict__ out, int64_t rows, int64_t width
 ) {
     const int wid = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int wpb = blockDim.x >> 5;
-    const int64_t total_w = (int64_t)gridDim.x * wpb;
-    const bool vec4_ok = ((width & 3) == 0) && is_aligned16(xp);
-    const int64_t w4 = width >> 2;
-    for (int64_t row = (int64_t)blockIdx.x * wpb + wid; row < rows; row += total_w) {
-        const float* r = xp + row * width;
-        float acc = 1.0f;
-        if (vec4_ok) {
-            const float4* r4 = reinterpret_cast<const float4*>(r);
-            for (int64_t c = lane; c < w4; c += 32) {
-                float4 v = r4[c];
-                acc *= (v.x * v.y) * (v.z * v.w);
-            }
-        } else {
-            for (int64_t c = lane; c < width; c += 32) acc *= r[c];
-        }
+    const int64_t total_w = static_cast<int64_t>(gridDim.x) * wpb;
+    for (int64_t row = static_cast<int64_t>(blockIdx.x) * wpb + wid; row < rows; row += total_w) {
+        const float* rp = xp + row * width;
+        uint32_t risk = 0u;
+        float acc = row_prod_f32<32>(rp, width, lane, risk);
         #pragma unroll
-        for (int d = 16; d > 0; d >>= 1) acc *= __shfl_down_sync(0xffffffffu, acc, d);
-        if (lane == 0) out[row] = acc;
+        for (int d = 16; d > 0; d >>= 1) {
+            acc = prod_mul_risk_f32(acc, __shfl_down_sync(0xffffffffu, acc, d), risk);
+        }
+        float res = __shfl_sync(0xffffffffu, acc, 0);
+        if (__any_sync(0xffffffffu, risk != 0u)) {
+            res = prod_scaled_warp_f32(rp, width, lane);
+        }
+        if (lane == 0) out[row] = res;
+    }
+}
+
+__global__ __launch_bounds__(256) void k_prod_block_f32(
+    const float* __restrict__ xp, float* __restrict__ out, int64_t rows, int64_t width
+) {
+    __shared__ float s[8];
+    __shared__ int sr[8];
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
+        const float* rp = xp + row * width;
+        uint32_t risk = 0u;
+        float acc = row_prod_f32<256>(rp, width, tid, risk);
+        #pragma unroll
+        for (int d = 16; d > 0; d >>= 1) {
+            acc = prod_mul_risk_f32(acc, __shfl_down_sync(0xffffffffu, acc, d), risk);
+        }
+        int w_risk = __any_sync(0xffffffffu, risk != 0u) ? 1 : 0;
+        if (lane == 0) { s[wid] = acc; sr[wid] = w_risk; }
+        __syncthreads();
+        if (wid == 0) {
+            float v = (lane < 8) ? s[lane] : 1.0f;
+            uint32_t r0 = (lane < 8) ? static_cast<uint32_t>(sr[lane]) : 0u;
+            #pragma unroll
+            for (int d = 4; d > 0; d >>= 1) {
+                v = prod_mul_risk_f32(v, __shfl_down_sync(0xffffffffu, v, d), r0);
+            }
+            int any_r = __any_sync(0xffffffffu, r0 != 0u) ? 1 : 0;
+            if (lane == 0) { s[0] = v; sr[0] = any_r; }
+        }
+        __syncthreads();
+        float res = s[0];
+        if (sr[0] != 0) {
+            res = prod_scaled_block_f32(rp, width, tid, lane, wid);
+        }
+        if (tid == 0) out[row] = res;
+        if (row + gridDim.x < rows) __syncthreads();
+    }
+}
+
+template <int IS_MIN, typename IdxT>
+__device__ __forceinline__ bool arg_better_f32(float cv, IdxT ci, float bv, IdxT bi) {
+    const bool cn = isnan(cv);
+    const bool bn = isnan(bv);
+    if (cn || bn) {
+        if (cn != bn) return cn;
+        return ci < bi;
+    }
+    if (IS_MIN ? (cv < bv) : (cv > bv)) return true;
+    if (cv == bv) return ci < bi;
+    return false;
+}
+
+template <int IS_MIN, int STRIDE>
+__device__ __forceinline__ void row_arg_reduce_f32_i32(
+    const float* __restrict__ r, int64_t width, int idx,
+    float& best_v, int32_t& best_i, bool& has_v
+) {
+    has_v = false;
+    best_v = 0.0f;
+    best_i = 0;
+    auto upd = [&](float v, int32_t pos) {
+        if (!has_v || arg_better_f32<IS_MIN>(v, pos, best_v, best_i)) {
+            best_v = v; best_i = pos; has_v = true;
+        }
+    };
+    if (width >= 8 && (width & 3) == 0 && is_aligned16(r)) {
+        const float4* r4 = reinterpret_cast<const float4*>(r);
+        const int64_t w4 = width >> 2;
+        if (idx < w4) {
+            float4 v0 = r4[idx];
+            int32_t b0 = static_cast<int32_t>(idx << 2);
+            best_v = v0.x; best_i = b0; has_v = true;
+            if (arg_better_f32<IS_MIN>(v0.y, b0 + 1, best_v, best_i)) { best_v = v0.y; best_i = b0 + 1; }
+            if (arg_better_f32<IS_MIN>(v0.z, b0 + 2, best_v, best_i)) { best_v = v0.z; best_i = b0 + 2; }
+            if (arg_better_f32<IS_MIN>(v0.w, b0 + 3, best_v, best_i)) { best_v = v0.w; best_i = b0 + 3; }
+            for (int64_t c = idx + STRIDE; c < w4; c += STRIDE) {
+                float4 v = r4[c];
+                int32_t bc = static_cast<int32_t>(c << 2);
+                if (arg_better_f32<IS_MIN>(v.x, bc, best_v, best_i)) { best_v = v.x; best_i = bc; }
+                if (arg_better_f32<IS_MIN>(v.y, bc + 1, best_v, best_i)) { best_v = v.y; best_i = bc + 1; }
+                if (arg_better_f32<IS_MIN>(v.z, bc + 2, best_v, best_i)) { best_v = v.z; best_i = bc + 2; }
+                if (arg_better_f32<IS_MIN>(v.w, bc + 3, best_v, best_i)) { best_v = v.w; best_i = bc + 3; }
+            }
+        }
+    } else if (width >= 8 && (reinterpret_cast<uintptr_t>(r) & 3u) == 0u) {
+        int64_t mis = static_cast<int64_t>((reinterpret_cast<uintptr_t>(r) >> 2) & 3u);
+        int64_t lead = mis ? (4 - mis) : 0;
+        int64_t n4 = (width - lead) >> 2;
+        int64_t tail = lead + (n4 << 2);
+        if (idx < lead) upd(r[idx], static_cast<int32_t>(idx));
+        const float4* r4 = reinterpret_cast<const float4*>(r + lead);
+        for (int64_t c = idx; c < n4; c += STRIDE) {
+            float4 v = r4[c];
+            int32_t bc = static_cast<int32_t>(lead + (c << 2));
+            upd(v.x, bc); upd(v.y, bc + 1); upd(v.z, bc + 2); upd(v.w, bc + 3);
+        }
+        if (tail + idx < width) upd(r[tail + idx], static_cast<int32_t>(tail + idx));
+    } else {
+        for (int64_t c = idx; c < width; c += STRIDE) upd(r[c], static_cast<int32_t>(c));
     }
 }
 
 template <int IS_MIN>
-__global__ void k_arg_reduce_warp_f32(
+__global__ __launch_bounds__(256) void k_arg_reduce_warp_f32_i32(
     const float* __restrict__ xp, float* __restrict__ val_out,
     int64_t* __restrict__ idx_out, int64_t rows, int64_t width
 ) {
     const int wid = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int wpb = blockDim.x >> 5;
-    const int64_t total_w = (int64_t)gridDim.x * wpb;
-    const bool vec4_ok = ((width & 3) == 0) && is_aligned16(xp);
-    const int64_t w4 = width >> 2;
+    const int64_t total_w = static_cast<int64_t>(gridDim.x) * wpb;
+    for (int64_t row = static_cast<int64_t>(blockIdx.x) * wpb + wid; row < rows; row += total_w) {
+        float best_v;
+        int32_t best_i;
+        bool has_v;
+        row_arg_reduce_f32_i32<IS_MIN, 32>(xp + row * width, width, lane, best_v, best_i, has_v);
+        #pragma unroll
+        for (int d = 16; d > 0; d >>= 1) {
+            float ov = __shfl_down_sync(0xffffffffu, best_v, d);
+            int32_t oi = __shfl_down_sync(0xffffffffu, best_i, d);
+            int oh = __shfl_down_sync(0xffffffffu, has_v ? 1 : 0, d);
+            if (oh && (!has_v || arg_better_f32<IS_MIN>(ov, oi, best_v, best_i))) {
+                best_v = ov; best_i = oi; has_v = true;
+            }
+        }
+        if (lane == 0) {
+            if (val_out) val_out[row] = best_v;
+            if (idx_out) idx_out[row] = static_cast<int64_t>(best_i);
+        }
+    }
+}
 
-    for (int64_t row = (int64_t)blockIdx.x * wpb + wid; row < rows; row += total_w) {
+template <int IS_MIN>
+__global__ __launch_bounds__(256) void k_arg_reduce_block_f32_i32(
+    const float* __restrict__ xp, float* __restrict__ val_out,
+    int64_t* __restrict__ idx_out, int64_t rows, int64_t width
+) {
+    __shared__ float sv[8];
+    __shared__ int32_t si[8];
+    __shared__ int sh[8];
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
+        float best_v;
+        int32_t best_i;
+        bool has_v;
+        row_arg_reduce_f32_i32<IS_MIN, 256>(xp + row * width, width, tid, best_v, best_i, has_v);
+        #pragma unroll
+        for (int d = 16; d > 0; d >>= 1) {
+            float ov = __shfl_down_sync(0xffffffffu, best_v, d);
+            int32_t oi = __shfl_down_sync(0xffffffffu, best_i, d);
+            int oh = __shfl_down_sync(0xffffffffu, has_v ? 1 : 0, d);
+            if (oh && (!has_v || arg_better_f32<IS_MIN>(ov, oi, best_v, best_i))) {
+                best_v = ov; best_i = oi; has_v = true;
+            }
+        }
+        if (lane == 0) { sv[wid] = best_v; si[wid] = best_i; sh[wid] = has_v ? 1 : 0; }
+        __syncthreads();
+        if (wid == 0) {
+            has_v = (lane < 8) && (sh[lane] != 0);
+            best_v = has_v ? sv[lane] : 0.0f;
+            best_i = has_v ? si[lane] : 0;
+            #pragma unroll
+            for (int d = 4; d > 0; d >>= 1) {
+                float ov = __shfl_down_sync(0xffffffffu, best_v, d);
+                int32_t oi = __shfl_down_sync(0xffffffffu, best_i, d);
+                int oh = __shfl_down_sync(0xffffffffu, has_v ? 1 : 0, d);
+                if (oh && (!has_v || arg_better_f32<IS_MIN>(ov, oi, best_v, best_i))) {
+                    best_v = ov; best_i = oi; has_v = true;
+                }
+            }
+            if (lane == 0) {
+                if (val_out) val_out[row] = best_v;
+                if (idx_out) idx_out[row] = static_cast<int64_t>(best_i);
+            }
+        }
+        if (row + gridDim.x < rows) __syncthreads();
+    }
+}
+
+template <int IS_MIN>
+__global__ __launch_bounds__(256) void k_arg_reduce_warp_f32(
+    const float* __restrict__ xp, float* __restrict__ val_out,
+    int64_t* __restrict__ idx_out, int64_t rows, int64_t width
+) {
+    const int wid = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int wpb = blockDim.x >> 5;
+    const int64_t total_w = static_cast<int64_t>(gridDim.x) * wpb;
+    for (int64_t row = static_cast<int64_t>(blockIdx.x) * wpb + wid; row < rows; row += total_w) {
         const float* r = xp + row * width;
         bool has_v = false;
         float best_v = 0.0f;
         int64_t best_i = 0;
-
-        auto update = [&](float v, int64_t i) {
-            if (!has_v) {
-                best_v = v; best_i = i; has_v = true;
-            } else {
-                bool better = IS_MIN ? (v < best_v) : (v > best_v);
-                if (better) { best_v = v; best_i = i; }
+        for (int64_t c = lane; c < width; c += 32) {
+            float v = r[c];
+            if (!has_v || arg_better_f32<IS_MIN>(v, c, best_v, best_i)) {
+                best_v = v; best_i = c; has_v = true;
             }
-        };
-
-        if (vec4_ok) {
-            const float4* r4 = reinterpret_cast<const float4*>(r);
-            for (int64_t c = lane; c < w4; c += 32) {
-                float4 v = r4[c];
-                int64_t base = c << 2;
-                update(v.x, base);
-                update(v.y, base + 1);
-                update(v.z, base + 2);
-                update(v.w, base + 3);
-            }
-        } else {
-            for (int64_t c = lane; c < width; c += 32) update(r[c], c);
         }
-
         #pragma unroll
         for (int d = 16; d > 0; d >>= 1) {
             float ov = __shfl_down_sync(0xffffffffu, best_v, d);
             int64_t oi = __shfl_down_sync(0xffffffffu, best_i, d);
             int oh = __shfl_down_sync(0xffffffffu, (int)has_v, d);
-            if (oh) {
-                if (!has_v) {
-                    best_v = ov; best_i = oi; has_v = true;
-                } else {
-                    bool better = IS_MIN ? ((ov < best_v) || (ov == best_v && oi < best_i))
-                                         : ((ov > best_v) || (ov == best_v && oi < best_i));
-                    if (better) { best_v = ov; best_i = oi; }
-                }
+            if (oh && (!has_v || arg_better_f32<IS_MIN>(ov, oi, best_v, best_i))) {
+                best_v = ov; best_i = oi; has_v = true;
             }
         }
         if (lane == 0) {
-            val_out[row] = best_v;
-            idx_out[row] = best_i;
+            if (val_out) val_out[row] = best_v;
+            if (idx_out) idx_out[row] = best_i;
         }
     }
 }
 
+__device__ __noinline__ void scan_block_sum_f64_fallback(
+    const float* __restrict__ xp, float* __restrict__ yp,
+    int64_t base, int64_t width, int64_t first_nf_col, int wid, int lane
+) {
+    __shared__ double dtotals[2][8];
+    double dcarry = 0.0;
+    for (int64_t tile = 0; tile < width; tile += 256) {
+        int64_t c = tile + threadIdx.x;
+        int64_t index = base + c;
+        double dv = (c < width) ? static_cast<double>(xp[index]) : 0.0;
+        #pragma unroll
+        for (int d = 1; d < 32; d <<= 1) {
+            double dn = __shfl_up_sync(0xffffffffu, dv, d);
+            if (lane >= d) dv += dn;
+        }
+        double* dslot = dtotals[(tile >> 8) & 1];
+        if (lane == 31) dslot[wid] = dv;
+        __syncthreads();
+        double dprefix = dcarry;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            if (w == wid) dprefix = dcarry;
+            dcarry += dslot[w];
+        }
+        if (c >= first_nf_col && c < width) yp[index] = static_cast<float>(dv + dprefix);
+    }
+}
+
+// Block-wide inclusive FP32 cumsum with causal, prefix-preserving FP64 fallback:
+// only outputs at or after the exact first non-finite column are replaced, so
+// unaffected earlier prefixes never depend on later elements in the row.
+__global__ __launch_bounds__(256) void k_scan_block_sum_f32(
+    const float* __restrict__ xp, float* __restrict__ yp, int64_t rows, int64_t width
+) {
+    __shared__ float totals[2][8];
+    __shared__ int64_t s_nf[8];
+    const int wid = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
+        float carry = 0.0f;
+        int64_t my_nf = width;
+        const int64_t base = row * width;
+        for (int64_t tile = 0; tile < width; tile += 256) {
+            int64_t c = tile + threadIdx.x;
+            int64_t index = base + c;
+            float v = (c < width) ? xp[index] : 0.0f;
+            #pragma unroll
+            for (int d = 1; d < 32; d <<= 1) {
+                float n = __shfl_up_sync(0xffffffffu, v, d);
+                if (lane >= d) v += n;
+            }
+            float* slot = totals[(tile >> 8) & 1];
+            if (lane == 31) slot[wid] = v;
+            __syncthreads();
+            float prefix = carry;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                if (w == wid) prefix = carry;
+                carry += slot[w];
+            }
+            float out_v = v + prefix;
+            if (c < width) {
+                if ((!isfinite(v) || !isfinite(prefix) || !isfinite(out_v)) && c < my_nf) {
+                    my_nf = c;
+                }
+                yp[index] = out_v;
+            }
+        }
+        #pragma unroll
+        for (int d = 16; d > 0; d >>= 1) {
+            int64_t o = __shfl_down_sync(0xffffffffu, my_nf, d);
+            if (o < my_nf) my_nf = o;
+        }
+        if (lane == 0) s_nf[wid] = my_nf;
+        __syncthreads();
+        if (wid == 0) {
+            int64_t b = (lane < 8) ? s_nf[lane] : width;
+            #pragma unroll
+            for (int d = 4; d > 0; d >>= 1) {
+                int64_t o = __shfl_down_sync(0xffffffffu, b, d);
+                if (o < b) b = o;
+            }
+            if (lane == 0) s_nf[0] = b;
+        }
+        __syncthreads();
+        int64_t first_nf_col = s_nf[0];
+        if (first_nf_col < width) {
+            scan_block_sum_f64_fallback(xp, yp, base, width, first_nf_col, wid, lane);
+        }
+        if (row + gridDim.x < rows) __syncthreads();
+    }
+}
+
+__device__ __noinline__ void scan_warp_sum_f64_fallback(
+    const float* __restrict__ xp, float* __restrict__ yp,
+    int64_t row_start, int64_t width, int64_t first_nf_col, int lane
+) {
+    double dcarry = 0.0;
+    for (int64_t tile = 0; tile < width; tile += 32) {
+        int64_t col = tile + lane;
+        bool active = col < width;
+        double dv = active ? static_cast<double>(xp[row_start + col]) : 0.0;
+        #pragma unroll
+        for (int d = 1; d < 32; d <<= 1) {
+            double dn = __shfl_up_sync(0xffffffffu, dv, d);
+            if (lane >= d) dv += dn;
+        }
+        dv += dcarry;
+        if (active && col >= first_nf_col) yp[row_start + col] = static_cast<float>(dv);
+        dcarry = __shfl_sync(0xffffffffu, dv, 31);
+    }
+}
+
 template <int IS_PROD>
-__global__ void k_scan_warp_f32(
+__global__ __launch_bounds__(256) void k_scan_warp_f32(
     const float* __restrict__ xp, float* __restrict__ yp, int64_t rows, int64_t width
 ) {
     const int wid = threadIdx.x >> 5;
@@ -387,6 +774,7 @@ __global__ void k_scan_warp_f32(
     for (int64_t row = (int64_t)blockIdx.x * wpb + wid; row < rows; row += total_w) {
         const int64_t row_start = row * width;
         float carry = IS_PROD ? 1.0f : 0.0f;
+        int64_t first_nf_col = width;
         for (int64_t tile = 0; tile < width; tile += 32) {
             int64_t col = tile + lane;
             bool active = col < width;
@@ -397,8 +785,19 @@ __global__ void k_scan_warp_f32(
                 if (lane >= d) v = IS_PROD ? (v * n) : (v + n);
             }
             v = IS_PROD ? (v * carry) : (v + carry);
+            if constexpr (!IS_PROD) {
+                unsigned nf_mask = __ballot_sync(0xffffffffu, active && !isfinite(v));
+                if (nf_mask != 0u && first_nf_col == width) {
+                    first_nf_col = tile + static_cast<int64_t>(__ffs(nf_mask) - 1);
+                }
+            }
             if (active) yp[row_start + col] = v;
             carry = __shfl_sync(0xffffffffu, v, 31);
+        }
+        if constexpr (!IS_PROD) {
+            if (first_nf_col < width) {
+                scan_warp_sum_f64_fallback(xp, yp, row_start, width, first_nf_col, lane);
+            }
         }
     }
 }
@@ -1657,8 +2056,13 @@ void cuda_fast_prod_lastdim_f32(
     const float* x, float* out, int64_t rows, int64_t width
 ) {
     if (rows <= 0 || width <= 0) return;
-    int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
-    k_prod_warp_f32<<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width);
+    if (width <= 1024 && rows >= 8) {
+        int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
+        k_prod_warp_f32<<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width);
+    } else {
+        int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
+        k_prod_block_f32<<<blocks, 256, 0, fast_ops_stream()>>>(x, out, rows, width);
+    }
     checkCudaErrors(cudaGetLastError());
 }
 
@@ -1667,11 +2071,20 @@ void cuda_fast_arg_reduce_lastdim_f32(
     int64_t rows, int64_t width, int is_min
 ) {
     if (rows <= 0 || width <= 0) return;
-    int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
-    if (is_min) {
-        k_arg_reduce_warp_f32<1><<<blocks, 256, 0, fast_ops_stream()>>>(x, val_out, idx_out, rows, width);
+    if (width <= INT32_MAX) {
+        if (width <= 1024 && rows >= 8) {
+            int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
+            if (is_min) k_arg_reduce_warp_f32_i32<1><<<blocks, 256, 0, fast_ops_stream()>>>(x, val_out, idx_out, rows, width);
+            else        k_arg_reduce_warp_f32_i32<0><<<blocks, 256, 0, fast_ops_stream()>>>(x, val_out, idx_out, rows, width);
+        } else {
+            int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
+            if (is_min) k_arg_reduce_block_f32_i32<1><<<blocks, 256, 0, fast_ops_stream()>>>(x, val_out, idx_out, rows, width);
+            else        k_arg_reduce_block_f32_i32<0><<<blocks, 256, 0, fast_ops_stream()>>>(x, val_out, idx_out, rows, width);
+        }
     } else {
-        k_arg_reduce_warp_f32<0><<<blocks, 256, 0, fast_ops_stream()>>>(x, val_out, idx_out, rows, width);
+        int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
+        if (is_min) k_arg_reduce_warp_f32<1><<<blocks, 256, 0, fast_ops_stream()>>>(x, val_out, idx_out, rows, width);
+        else        k_arg_reduce_warp_f32<0><<<blocks, 256, 0, fast_ops_stream()>>>(x, val_out, idx_out, rows, width);
     }
     checkCudaErrors(cudaGetLastError());
 }
@@ -1682,9 +2095,14 @@ void cuda_fast_scan_f32(
 ) {
     if (outer <= 0 || dim_size <= 0 || inner <= 0) return;
     if (inner == 1) {
-        int blocks = static_cast<int>(std::min<int64_t>((outer + 7) / 8, 65535));
-        if (is_prod) k_scan_warp_f32<1><<<blocks, 256, 0, fast_ops_stream()>>>(x, y, outer, dim_size);
-        else         k_scan_warp_f32<0><<<blocks, 256, 0, fast_ops_stream()>>>(x, y, outer, dim_size);
+        if (!is_prod && dim_size >= 512 && dim_size <= 16384 && outer >= 2 && outer <= 2048) {
+            int blocks = static_cast<int>(std::min<int64_t>(outer, 65535));
+            k_scan_block_sum_f32<<<blocks, 256, 0, fast_ops_stream()>>>(x, y, outer, dim_size);
+        } else {
+            int blocks = static_cast<int>(std::min<int64_t>((outer + 7) / 8, 65535));
+            if (is_prod) k_scan_warp_f32<1><<<blocks, 256, 0, fast_ops_stream()>>>(x, y, outer, dim_size);
+            else         k_scan_warp_f32<0><<<blocks, 256, 0, fast_ops_stream()>>>(x, y, outer, dim_size);
+        }
     } else {
         int64_t fibers = outer * inner;
         if (is_prod) k_scan_strided_f32<1><<<grid_blocks(fibers), 256, 0, fast_ops_stream()>>>(x, y, outer, dim_size, inner);
