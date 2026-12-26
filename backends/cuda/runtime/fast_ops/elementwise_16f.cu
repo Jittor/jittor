@@ -593,6 +593,299 @@ __global__ void k_prelu_t(
     }
 }
 
+// ---- Vectorized SiLU / SwiGLU Backward (FP32 / FP16 / BF16, FP32 opmath) ----
+// mode=1: silu dx     = dout * dsilu(x)
+// mode=2: silu_mul dx = (dout * y) * dsilu(x)
+// mode=3: silu_mul dy = dout * (x * sigmoid(x))
+template <int MODE>
+__device__ __forceinline__ float silu_grad_eval_f32(float x, float d, float y) {
+    // Use non-contracting IEEE FP32 intrinsics so precompiled fast_ops
+    // (built without --fmad=false) matches strict parent JIT rounding around
+    // SiLU's stationary point x ~= -1.278464556.
+    const float sig = __fdiv_rn(1.0f, __fadd_rn(1.0f, ::expf(-x)));
+    if constexpr (MODE == 3) {
+        (void)y;
+        return __fmul_rn(d, __fmul_rn(x, sig));
+    } else {
+        const float oms = __fsub_rn(1.0f, sig);
+        const float inner = __fadd_rn(1.0f, __fmul_rn(x, oms));
+        const float dsilu = (x < -88.0f) ? 0.0f : __fmul_rn(sig, inner);
+        if constexpr (MODE == 2) {
+            return __fmul_rn(__fmul_rn(d, y), dsilu);
+        } else {
+            (void)y;
+            return __fmul_rn(d, dsilu);
+        }
+    }
+}
+
+template <int MODE, bool IS_BF16>
+__global__ __launch_bounds__(256) void k_fast_silu_grad_16f_vec8(
+    const uint16_t* __restrict__ xp,
+    const uint16_t* __restrict__ dp,
+    const uint16_t* __restrict__ yp,
+    uint16_t* __restrict__ outp,
+    int64_t n
+) {
+    const int64_t n8 = n >> 3;
+    const int64_t tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    const uint4* __restrict__ x8 = reinterpret_cast<const uint4*>(xp);
+    const uint4* __restrict__ d8 = reinterpret_cast<const uint4*>(dp);
+    uint4* __restrict__ o8 = reinterpret_cast<uint4*>(outp);
+    for (int64_t i = tid; i < n8; i += stride) {
+        uint4 vx = x8[i];
+        uint4 vd = d8[i];
+        uint4 vy{};
+        if constexpr (MODE == 2) {
+            vy = reinterpret_cast<const uint4*>(yp)[i];
+        }
+        uint4 r;
+        float x0, x1, d0, d1, y0 = 0.0f, y1 = 0.0f;
+
+        unpack_pair_16f<IS_BF16>(vx.x, x0, x1);
+        unpack_pair_16f<IS_BF16>(vd.x, d0, d1);
+        if constexpr (MODE == 2) unpack_pair_16f<IS_BF16>(vy.x, y0, y1);
+        r.x = pack_pair_16f<IS_BF16>(
+            silu_grad_eval_f32<MODE>(x0, d0, y0),
+            silu_grad_eval_f32<MODE>(x1, d1, y1));
+
+        unpack_pair_16f<IS_BF16>(vx.y, x0, x1);
+        unpack_pair_16f<IS_BF16>(vd.y, d0, d1);
+        if constexpr (MODE == 2) unpack_pair_16f<IS_BF16>(vy.y, y0, y1);
+        r.y = pack_pair_16f<IS_BF16>(
+            silu_grad_eval_f32<MODE>(x0, d0, y0),
+            silu_grad_eval_f32<MODE>(x1, d1, y1));
+
+        unpack_pair_16f<IS_BF16>(vx.z, x0, x1);
+        unpack_pair_16f<IS_BF16>(vd.z, d0, d1);
+        if constexpr (MODE == 2) unpack_pair_16f<IS_BF16>(vy.z, y0, y1);
+        r.z = pack_pair_16f<IS_BF16>(
+            silu_grad_eval_f32<MODE>(x0, d0, y0),
+            silu_grad_eval_f32<MODE>(x1, d1, y1));
+
+        unpack_pair_16f<IS_BF16>(vx.w, x0, x1);
+        unpack_pair_16f<IS_BF16>(vd.w, d0, d1);
+        if constexpr (MODE == 2) unpack_pair_16f<IS_BF16>(vy.w, y0, y1);
+        r.w = pack_pair_16f<IS_BF16>(
+            silu_grad_eval_f32<MODE>(x0, d0, y0),
+            silu_grad_eval_f32<MODE>(x1, d1, y1));
+
+        o8[i] = r;
+    }
+    const int64_t tail = n8 << 3;
+    for (int64_t i = tail + tid; i < n; i += stride) {
+        float fx = IS_BF16 ? bf16_bits_to_f32(xp[i]) : fp16_bits_to_f32(xp[i]);
+        float fd = IS_BF16 ? bf16_bits_to_f32(dp[i]) : fp16_bits_to_f32(dp[i]);
+        float fy = 0.0f;
+        if constexpr (MODE == 2) {
+            fy = IS_BF16 ? bf16_bits_to_f32(yp[i]) : fp16_bits_to_f32(yp[i]);
+        } else {
+            (void)yp;
+        }
+        float fo = silu_grad_eval_f32<MODE>(fx, fd, fy);
+        outp[i] = IS_BF16 ? f32_to_bf16_bits(fo) : f32_to_fp16_bits(fo);
+    }
+}
+
+template <int MODE, bool IS_BF16>
+__global__ __launch_bounds__(256) void k_fast_silu_grad_16f_df32_vec8(
+    const uint16_t* __restrict__ xp,
+    const float* __restrict__ dp,
+    const uint16_t* __restrict__ yp,
+    uint16_t* __restrict__ outp,
+    int64_t n
+) {
+    const int64_t n8 = n >> 3;
+    const int64_t tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    const uint4* __restrict__ x8 = reinterpret_cast<const uint4*>(xp);
+    const float4* __restrict__ d4 = reinterpret_cast<const float4*>(dp);
+    uint4* __restrict__ o8 = reinterpret_cast<uint4*>(outp);
+    for (int64_t i = tid; i < n8; i += stride) {
+        uint4 vx = x8[i];
+        float4 vd0 = d4[i * 2];
+        float4 vd1 = d4[i * 2 + 1];
+        uint4 vy{};
+        if constexpr (MODE == 2) {
+            vy = reinterpret_cast<const uint4*>(yp)[i];
+        }
+        uint4 r;
+        float x0, x1, y0 = 0.0f, y1 = 0.0f;
+
+        unpack_pair_16f<IS_BF16>(vx.x, x0, x1);
+        if constexpr (MODE == 2) unpack_pair_16f<IS_BF16>(vy.x, y0, y1);
+        r.x = pack_pair_16f<IS_BF16>(
+            silu_grad_eval_f32<MODE>(x0, vd0.x, y0),
+            silu_grad_eval_f32<MODE>(x1, vd0.y, y1));
+
+        unpack_pair_16f<IS_BF16>(vx.y, x0, x1);
+        if constexpr (MODE == 2) unpack_pair_16f<IS_BF16>(vy.y, y0, y1);
+        r.y = pack_pair_16f<IS_BF16>(
+            silu_grad_eval_f32<MODE>(x0, vd0.z, y0),
+            silu_grad_eval_f32<MODE>(x1, vd0.w, y1));
+
+        unpack_pair_16f<IS_BF16>(vx.z, x0, x1);
+        if constexpr (MODE == 2) unpack_pair_16f<IS_BF16>(vy.z, y0, y1);
+        r.z = pack_pair_16f<IS_BF16>(
+            silu_grad_eval_f32<MODE>(x0, vd1.x, y0),
+            silu_grad_eval_f32<MODE>(x1, vd1.y, y1));
+
+        unpack_pair_16f<IS_BF16>(vx.w, x0, x1);
+        if constexpr (MODE == 2) unpack_pair_16f<IS_BF16>(vy.w, y0, y1);
+        r.w = pack_pair_16f<IS_BF16>(
+            silu_grad_eval_f32<MODE>(x0, vd1.z, y0),
+            silu_grad_eval_f32<MODE>(x1, vd1.w, y1));
+
+        o8[i] = r;
+    }
+    const int64_t tail = n8 << 3;
+    for (int64_t i = tail + tid; i < n; i += stride) {
+        float fx = IS_BF16 ? bf16_bits_to_f32(xp[i]) : fp16_bits_to_f32(xp[i]);
+        float fd = dp[i];
+        float fy = 0.0f;
+        if constexpr (MODE == 2) {
+            fy = IS_BF16 ? bf16_bits_to_f32(yp[i]) : fp16_bits_to_f32(yp[i]);
+        } else {
+            (void)yp;
+        }
+        float fo = silu_grad_eval_f32<MODE>(fx, fd, fy);
+        outp[i] = IS_BF16 ? f32_to_bf16_bits(fo) : f32_to_fp16_bits(fo);
+    }
+}
+
+template <int MODE>
+__global__ __launch_bounds__(256, 4) void k_fast_silu_grad_f32_vec4(
+    const float* __restrict__ xp,
+    const float* __restrict__ dp,
+    const float* __restrict__ yp,
+    float* __restrict__ outp,
+    int64_t n
+) {
+    const int64_t n4 = n >> 2;
+    const int64_t tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    const float4* __restrict__ x4 = reinterpret_cast<const float4*>(xp);
+    const float4* __restrict__ d4 = reinterpret_cast<const float4*>(dp);
+    float4* __restrict__ o4 = reinterpret_cast<float4*>(outp);
+    for (int64_t i = tid; i < n4; i += stride) {
+        const float4 vx = x4[i];
+        const float4 vd = d4[i];
+        if constexpr (MODE == 2) {
+            const float4 vy = reinterpret_cast<const float4*>(yp)[i];
+            o4[i] = make_float4(
+                silu_grad_eval_f32<2>(vx.x, vd.x, vy.x),
+                silu_grad_eval_f32<2>(vx.y, vd.y, vy.y),
+                silu_grad_eval_f32<2>(vx.z, vd.z, vy.z),
+                silu_grad_eval_f32<2>(vx.w, vd.w, vy.w));
+        } else {
+            o4[i] = make_float4(
+                silu_grad_eval_f32<MODE>(vx.x, vd.x, 0.0f),
+                silu_grad_eval_f32<MODE>(vx.y, vd.y, 0.0f),
+                silu_grad_eval_f32<MODE>(vx.z, vd.z, 0.0f),
+                silu_grad_eval_f32<MODE>(vx.w, vd.w, 0.0f));
+        }
+    }
+    const int64_t tail = n4 << 2;
+    for (int64_t i = tail + tid; i < n; i += stride) {
+        float fy = 0.0f;
+        if constexpr (MODE == 2) {
+            fy = yp[i];
+        } else {
+            (void)yp;
+        }
+        outp[i] = silu_grad_eval_f32<MODE>(xp[i], dp[i], fy);
+    }
+}
+
+template <int MODE, int DTYPE, int DDTYPE>
+__global__ __launch_bounds__(256) void k_fast_silu_grad_scalar(
+    const void* __restrict__ xp,
+    const void* __restrict__ dp,
+    const void* __restrict__ yp,
+    void* __restrict__ outp,
+    int64_t n
+) {
+    const int64_t tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t i = tid; i < n; i += stride) {
+        float fx = load_elem_f32<DTYPE>(xp, i);
+        float fd = load_elem_f32<DDTYPE>(dp, i);
+        float fy = 0.0f;
+        if constexpr (MODE == 2) {
+            fy = load_elem_f32<DTYPE>(yp, i);
+        } else {
+            (void)yp;
+        }
+        store_elem_f32<DTYPE>(outp, i, silu_grad_eval_f32<MODE>(fx, fd, fy));
+    }
+}
+
+template <int MODE>
+static void dispatch_fast_silu_grad_mode(
+    const void* x, const void* dout, const void* y, void* out,
+    int64_t n, int dtype_id, int dout_dtype_id
+) {
+    const cudaStream_t stream = fast_ops_stream();
+    const bool aligned = is_aligned16(x) && is_aligned16(dout) && is_aligned16(out)
+        && (MODE != 2 || is_aligned16(y));
+    if (dtype_id == 0) {
+        if (aligned) {
+            int blocks = grid_blocks(std::max<int64_t>(1, (n + 3) >> 2));
+            k_fast_silu_grad_f32_vec4<MODE><<<blocks, 256, 0, stream>>>(
+                static_cast<const float*>(x), static_cast<const float*>(dout),
+                static_cast<const float*>(y), static_cast<float*>(out), n);
+        } else {
+            k_fast_silu_grad_scalar<MODE, 0, 0><<<grid_blocks(n), 256, 0, stream>>>(
+                x, dout, y, out, n);
+        }
+    } else if (dtype_id == 1) {
+        if (dout_dtype_id == 1) {
+            if (aligned) {
+                int blocks = grid_blocks(std::max<int64_t>(1, (n + 7) >> 3));
+                k_fast_silu_grad_16f_vec8<MODE, false><<<blocks, 256, 0, stream>>>(
+                    static_cast<const uint16_t*>(x), static_cast<const uint16_t*>(dout),
+                    static_cast<const uint16_t*>(y), static_cast<uint16_t*>(out), n);
+            } else {
+                k_fast_silu_grad_scalar<MODE, 1, 1><<<grid_blocks(n), 256, 0, stream>>>(
+                    x, dout, y, out, n);
+            }
+        } else {
+            if (aligned) {
+                int blocks = grid_blocks(std::max<int64_t>(1, (n + 7) >> 3));
+                k_fast_silu_grad_16f_df32_vec8<MODE, false><<<blocks, 256, 0, stream>>>(
+                    static_cast<const uint16_t*>(x), static_cast<const float*>(dout),
+                    static_cast<const uint16_t*>(y), static_cast<uint16_t*>(out), n);
+            } else {
+                k_fast_silu_grad_scalar<MODE, 1, 0><<<grid_blocks(n), 256, 0, stream>>>(
+                    x, dout, y, out, n);
+            }
+        }
+    } else if (dtype_id == 2) {
+        if (dout_dtype_id == 2) {
+            if (aligned) {
+                int blocks = grid_blocks(std::max<int64_t>(1, (n + 7) >> 3));
+                k_fast_silu_grad_16f_vec8<MODE, true><<<blocks, 256, 0, stream>>>(
+                    static_cast<const uint16_t*>(x), static_cast<const uint16_t*>(dout),
+                    static_cast<const uint16_t*>(y), static_cast<uint16_t*>(out), n);
+            } else {
+                k_fast_silu_grad_scalar<MODE, 2, 2><<<grid_blocks(n), 256, 0, stream>>>(
+                    x, dout, y, out, n);
+            }
+        } else {
+            if (aligned) {
+                int blocks = grid_blocks(std::max<int64_t>(1, (n + 7) >> 3));
+                k_fast_silu_grad_16f_df32_vec8<MODE, true><<<blocks, 256, 0, stream>>>(
+                    static_cast<const uint16_t*>(x), static_cast<const float*>(dout),
+                    static_cast<const uint16_t*>(y), static_cast<uint16_t*>(out), n);
+            } else {
+                k_fast_silu_grad_scalar<MODE, 2, 0><<<grid_blocks(n), 256, 0, stream>>>(
+                    x, dout, y, out, n);
+            }
+        }
+    }
+}
+
 } // namespace
 
 void cuda_fast_unary_16f(
@@ -1086,6 +1379,26 @@ void cuda_fast_inplace_tensor(
         case FastInplaceOp::Sub: dispatch_ip_tensor<1>(dst, src, alpha, alpha_i64, n, dtype_id); break;
         case FastInplaceOp::Mul: dispatch_ip_tensor<2>(dst, src, alpha, alpha_i64, n, dtype_id); break;
         case FastInplaceOp::Div: dispatch_ip_tensor<3>(dst, src, alpha, alpha_i64, n, dtype_id); break;
+    }
+    checkCudaErrors(cudaGetLastError());
+}
+
+EXTERN_LIB void cuda_fast_silu_grad(
+    const void* x, const void* dout, const void* y, void* out,
+    int64_t n, int dtype_id, int dout_dtype_id, int mode
+) {
+    if (n <= 0) return;
+    USER_CHECK(mode >= 1 && mode <= 3) << "cuda_fast_silu_grad invalid mode: " << mode;
+    USER_CHECK(dtype_id >= 0 && dtype_id <= 2) << "cuda_fast_silu_grad invalid dtype_id: " << dtype_id;
+    USER_CHECK(dout_dtype_id == dtype_id || dout_dtype_id == 0)
+        << "cuda_fast_silu_grad invalid dout_dtype_id: " << dout_dtype_id;
+    USER_CHECK(mode != 2 || y != nullptr) << "cuda_fast_silu_grad mode 2 requires y";
+    if (mode == 1) {
+        dispatch_fast_silu_grad_mode<1>(x, dout, y, out, n, dtype_id, dout_dtype_id);
+    } else if (mode == 2) {
+        dispatch_fast_silu_grad_mode<2>(x, dout, y, out, n, dtype_id, dout_dtype_id);
+    } else {
+        dispatch_fast_silu_grad_mode<3>(x, dout, y, out, n, dtype_id, dout_dtype_id);
     }
     checkCudaErrors(cudaGetLastError());
 }
