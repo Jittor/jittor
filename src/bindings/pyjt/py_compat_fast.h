@@ -571,6 +571,8 @@ PyObject* make_fast_chunk(PyObject* fallback, PyObject* tensor_type,
 // @pyjt(_make_fast_split)
 PyObject* make_fast_split(PyObject* fallback, PyObject* tensor_type,
                           PyObject* param_type);
+// @pyjt(_make_fast_is_tensor)
+PyObject* make_fast_is_tensor(PyObject* owner);
 // @pyjt(_make_fast_grad_mode)
 PyObject* make_fast_grad_mode(PyObject* fallback, int mode);
 // @pyjt(_is_inference_mode_enabled)
