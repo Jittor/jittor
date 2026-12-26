@@ -92,11 +92,11 @@ void FastNllLossOp::run() {
     int dt = fast_nll_dtype_id(x->dtype());
     int target_i64 = (target->dtype() == ns_int64) ? 1 : 0;
     IndexFault* fault = device_index_fault();
-    if (red_mode == 0) {
+    if (red_mode == 0 || N <= 1024) {
         cuda_fast_nll_loss_t(
             x->mem_ptr, target->mem_ptr, target_i64,
             weight ? weight->mem_ptr : nullptr, out->mem_ptr,
-            nullptr, nullptr, N, C, ignore_idx, 0, dt, fault);
+            nullptr, nullptr, N, C, ignore_idx, red_mode, dt, fault);
     } else {
         auto tmp_l = runtime_executor().alloc_temp(static_cast<size_t>(N) * sizeof(float));
         auto tmp_w = runtime_executor().alloc_temp(static_cast<size_t>(N) * sizeof(float));
