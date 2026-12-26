@@ -66,6 +66,10 @@ def sign(input):
     every input, so the module-level function and ``Tensor.sign`` -- which came
     from a second copy in installers/tensor.py -- disagreed on integer tensors.
     """
+    if _CUDA_EAGER_UNARY is not None:
+        res = _CUDA_EAGER_UNARY(input, 22)
+        if res is not None:
+            return res
     res = _BACKEND_UNARY_EXT(input, 22, 0.0, 0.0, 0)
     if res is not None:
         return res
@@ -78,6 +82,10 @@ def sign(input):
 
 def trunc(input):
     """Round toward zero elementwise."""
+    if _CUDA_EAGER_UNARY is not None:
+        res = _CUDA_EAGER_UNARY(input, 21)
+        if res is not None:
+            return res
     res = _BACKEND_UNARY_EXT(input, 21, 0.0, 0.0, 0)
     if res is not None:
         return res
@@ -95,6 +103,10 @@ def frac(input):
 
 def exp2(input):
     """Return ``2 ** input`` elementwise."""
+    if _CUDA_EAGER_UNARY is not None:
+        res = _CUDA_EAGER_UNARY(input, 4)
+        if res is not None:
+            return res
     res = _BACKEND_UNARY_EXT(input, 4, 0.0, 0.0, 0)
     if res is not None:
         return res

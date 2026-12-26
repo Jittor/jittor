@@ -81,12 +81,26 @@ def angle(input):
     return input.angle() if isinstance(input, (jt.nn.ComplexNumber, jt.Var)) else jt.zeros_like(input)
 
 
+_CE_UNARY_COMPLEX = None
+_CE_COMPLEX_PROBED = False
+
+
 def abs(input):
+    global _CE_UNARY_COMPLEX, _CE_COMPLEX_PROBED
     from . import (
         _native_abs,
         jt,
     )
-    return input.abs() if isinstance(input, jt.nn.ComplexNumber) else _native_abs(input)
+    if isinstance(input, jt.nn.ComplexNumber):
+        return input.abs()
+    if not _CE_COMPLEX_PROBED:
+        _CE_UNARY_COMPLEX = getattr(jt.core, "_cuda_eager_unary", None)
+        _CE_COMPLEX_PROBED = True
+    if _CE_UNARY_COMPLEX is not None:
+        res = _CE_UNARY_COMPLEX(input, 9)
+        if res is not None:
+            return res
+    return _native_abs(input)
 
 
 def polar(abs, angle, **kwargs):

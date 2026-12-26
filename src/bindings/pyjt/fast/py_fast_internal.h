@@ -321,8 +321,15 @@ inline VarPtr alloc_cuda_var(const NanoVector& shape, NanoString dtype, int dev_
     return vp;
 }
 
+// Roofline fusion-preservation threshold for eager elementwise CUDA ops.
+// Tensors up to 2M elements (~4 MiB BF16/FP16, 8 MiB FP32) are host-dispatch
+// latency bound and benefit 1.6-5.0x from eager launch; larger tensors are
+// memory-bandwidth bound and must stay lazy so multi-op chains fuse.
+constexpr int64 kMaxEagerElementwiseNumel = 2LL << 20;
+
 inline bool can_eager_cuda_var(PyObject* obj, Var*& out_var, int& dev_id, bool check_grad = true) {
-    if (keep_graph || graph_capture_active() || state_capture_active()
+    if (keep_graph || save_mem || profiler_enable
+            || graph_capture_active() || state_capture_active() || step_trace_active()
             || async_exec_inflight.load(std::memory_order_acquire) != 0
             || !is_fast_eager_accel_backend(accelerator_backend_id())) return false;
     if (!is_plain_frontend_var(obj) || has_blocking_torch_wrapper_state(obj)) return false;
