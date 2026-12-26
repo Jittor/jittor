@@ -26,6 +26,19 @@ def _clip_grads_with_norm_(parameters, max_norm, total_norm,
     from ...tensor_state import latest_optimizer
     opt = latest_optimizer(_jt)
     grads = []
+    if opt is not None:
+        from jittor.optim.base import Optimizer
+        if getattr(opt.find_grad, "__func__", None) is Optimizer.find_grad:
+            opt._build_grad_map()
+            by_id = opt._grad_map
+            for parameter in params:
+                grad = by_id.get(id(parameter))
+                if grad is None:
+                    grad = getattr(parameter, "grad", None)
+                if grad is not None:
+                    grads.append(grad)
+            _clip_grads_with_norm_device(grads, max_norm, total_norm)
+            return
     for parameter in params:
         grad = None
         if opt is not None:

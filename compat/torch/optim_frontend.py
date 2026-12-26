@@ -4,13 +4,162 @@ from types import ModuleType, MappingProxyType
 from collections.abc import Mapping
 from .frontend import tensor_frontend
 from .context import get_install_context
+import itertools
 import jittor as jt
+
+_TRACKED_PARAM_LIST_UID = itertools.count(1)
+
+
+class _TrackedParamList(list):
+    """List subclass tracking all in-place mutations for O(1) optimizer slot cache validation."""
+    __slots__ = ("_version", "_uid", "_index_ver", "_index", "__weakref__")
+
+    def __new__(cls, *args, **kwargs):
+        obj = super().__new__(cls)
+        obj._version = 0
+        obj._uid = next(_TRACKED_PARAM_LIST_UID)
+        obj._index_ver = -1
+        obj._index = None
+        return obj
+
+    def __init__(self, iterable=()):
+        super().__init__(iterable)
+        self._version = 0
+        self._index_ver = -1
+        self._index = None
+
+    def _rebuild_index(self):
+        idx_map = {}
+        for i, p in enumerate(self):
+            k = id(p)
+            prev = idx_map.get(k)
+            if prev is None:
+                idx_map[k] = i
+            elif type(prev) is int:
+                idx_map[k] = (prev, i)
+            else:
+                idx_map[k] = prev + (i,)
+        self._index = idx_map
+        self._index_ver = self._version
+
+    def __setitem__(self, index, value):
+        try:
+            super().__setitem__(index, value)
+        finally:
+            self._version += 1
+
+    def __delitem__(self, index):
+        try:
+            super().__delitem__(index)
+        finally:
+            self._version += 1
+
+    def append(self, value):
+        try:
+            super().append(value)
+        finally:
+            self._version += 1
+
+    def extend(self, values):
+        try:
+            super().extend(values)
+        finally:
+            self._version += 1
+
+    def insert(self, index, value):
+        try:
+            super().insert(index, value)
+        finally:
+            self._version += 1
+
+    def pop(self, index=-1):
+        try:
+            return super().pop(index)
+        finally:
+            self._version += 1
+
+    def remove(self, value):
+        try:
+            super().remove(value)
+        finally:
+            self._version += 1
+
+    def clear(self):
+        try:
+            super().clear()
+        finally:
+            self._version += 1
+
+    def reverse(self):
+        try:
+            super().reverse()
+        finally:
+            self._version += 1
+
+    def sort(self, *, key=None, reverse=False):
+        try:
+            super().sort(key=key, reverse=reverse)
+        finally:
+            self._version += 1
+
+    def __iadd__(self, values):
+        try:
+            return super().__iadd__(values)
+        finally:
+            self._version += 1
+
+    def __imul__(self, count):
+        try:
+            return super().__imul__(count)
+        finally:
+            self._version += 1
+
+    def __getstate__(self):
+        return self._version
+
+    def __setstate__(self, state):
+        self._version = int(state) if isinstance(state, int) else 0
+        self._uid = next(_TRACKED_PARAM_LIST_UID)
+        self._index_ver = -1
+        self._index = None
+
+
+def _ordered_adamw_update(p, grad, m, v, steps, i, lr, beta1, beta2, decay, eps, maximize):
+    """Preserve observable write order when AdamW operands can share storage."""
+    with jt.no_grad():
+        if maximize:
+            grad = -grad
+        old = steps[i]
+        if type(old) is jt.Var:
+            old = old.copy()
+        exposed = isinstance(old, jt.Var) or getattr(old, "counter", None) is not None
+        steps[i] = (float(old) if exposed else int(old)) + 1
+        if decay:
+            p.mul_(1 - lr * decay)
+        # PyTorch reads grad after step increment and decoupled decay. Snapshot
+        # the bytes before a later in-place moment/parameter write can alias it.
+        grad = grad.copy()
+        if m.dtype != grad.dtype:
+            raise RuntimeError(f"expected dtype {m.dtype} for end but got dtype {grad.dtype}")
+        m.lerp_(grad, 1 - beta1)
+        v.mul_(beta2).addcmul_(grad, grad, value=1 - beta2)
+        # Even the bias correction can change when step aliases a moment.
+        step = float(steps[i])
+        denom = v.sqrt() / ((1 - beta2 ** step) ** 0.5) + eps
+        p.addcdiv_(m, denom, value=-lr / (1 - beta1 ** step))
 
 
 def _group_parameters(params):
     # A Tensor is iterable along its first dimension, but as a group's
     # "params" value it represents one parameter, including for scalars.
-    return [params] if isinstance(params, jt.Var) else list(params)
+    return _TrackedParamList((params,)) if isinstance(params, jt.Var) else _TrackedParamList(params)
+
+
+def _ensure_tracked_param_lists(groups):
+    for pg in groups:
+        pl = pg.get("params")
+        if pl is not None and type(pl) is not _TrackedParamList:
+            pg["params"] = _TrackedParamList(pl)
 
 
 def _adopt_published_gradients(self, groups):
@@ -38,6 +187,7 @@ def add_param_group(self, param_group):
     if self.param_groups[-1] is not param_group:
         param_group.update(self.param_groups[-1])
         self.param_groups[-1] = param_group
+    _ensure_tracked_param_lists((param_group,))
     _adopt_published_gradients(self, (param_group,))
 
 
@@ -51,6 +201,7 @@ def initialize_base(self, params, lr, *args, **kwargs):
               if isinstance(group, Mapping) else group for group in params]
     with tensor_frontend(tensor_type):
         state["base_init"](self, params, lr, *args, **kwargs)
+    _ensure_tracked_param_lists(self.param_groups)
     _adopt_published_gradients(self, self.param_groups)
 
 

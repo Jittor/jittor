@@ -1,7 +1,11 @@
 """Stable Tensor gradient APIs using the shared native Var/Op graph."""
 from importlib import import_module
+from weakref import ReferenceType as _WEAKREF_TYPE
 from ...context import get_install_context
-from ...tensor_object_state import _GRAD_PUBLICATION_PROTOCOL
+from ...tensor_object_state import (
+    _GRAD_PUBLICATION_PROTOCOL,
+    TensorObjectState as _TensorObjectState,
+)
 from .distributed import _HCCL_OVERLAP_BUCKETS, _ddp_backward_bucket_scope
 from jittor._runtime import step_capture as _step_capture
 from jittor._runtime.graph_replay import _capture_state as _GRAPH_REPLAY_STATE
@@ -157,6 +161,10 @@ def _run_post_accumulate_hooks(leaves, grad_by_id, create_graph=False):
 
 _CACHED_ADAM_METADATA_PROTOCOL = None
 _CACHED_AUTOGRAD_MOD = None
+_TRACKED_PARAM_LIST_CLS = None
+_CUDA_FAST_INPLACE_ADD = getattr(_owner.jt.core, "_cuda_fast_inplace_add", None)
+from jittor._core.dtypes import dtype_name as _DTYPE_NAME
+from jittor.autograd.checkpoint import _replay_accumulator as _REPLAY_ACCUMULATOR
 
 
 def _get_adam_metadata_protocol():
@@ -187,53 +195,98 @@ def _fill_opt_grads(opt, grad_by_id, filled_param_ids=None, create_graph=False):
     # A native batch validates current accessors and every slot first. Shared
     # parameters, accumulation, create_graph and custom Python protocols keep
     # the loop below.
+    param_groups = opt.param_groups
     if not create_graph:
         frontend = get_install_context(_owner.jt).target_namespace
         published = _owner.jt.core._try_publish_fresh_gradients(
-            opt.param_groups, grad_by_id, filled_param_ids,
+            param_groups, grad_by_id, filled_param_ids,
             (_NativeVar, frontend.Tensor, frontend.nn.Parameter),
             _get_adam_metadata_protocol(), _FRESH_GRAD_PROTOCOL,
         )
         if published:
             _finish_opt_gradient_publication(opt)
             return
-    for pg in opt.param_groups:
+    can_fast_add = (
+        not create_graph
+        and _CUDA_FAST_INPLACE_ADD is not None
+        and not _owner.jt.flags.keep_graph
+        and not _owner.jt.core.graph_capture_active()
+        and not _step_capture.active()
+        and not _step_capture.tracing()
+        and not getattr(_GRAPH_REPLAY_STATE, "stack", ())
+    )
+    fast_add = _CUDA_FAST_INPLACE_ADD
+    grad_get = grad_by_id.get
+    filled_add = filled_param_ids.add
+    # Canonical unmodified Tensor._torch_grad / TensorObjectState.grad check:
+    # avoids redundant descriptor writes when fast_add accumulates in place
+    # into an existing grad already published in both grads_list[i] and state.
+    default_grad_slot = _FRESH_GRAD_PROTOCOL[2]
+    default_state_cls = _FRESH_GRAD_PROTOCOL[0]
+    default_tensor_prop = _FRESH_GRAD_PROTOCOL[3]
+    for pg in param_groups:
         grads_list = pg.get("grads")
         if grads_list is None:
             grads_list = pg["grads"] = [None] * len(pg["params"])
+        g_len = len(grads_list)
         for i, p in enumerate(pg["params"]):
-            if not isinstance(p, _NativeVar) or not p.requires_grad:
-                continue
-            g = grad_by_id.get(id(p))
+            pid = id(p)
+            g = grad_get(pid)
             if g is None:
                 continue
-            if id(p) in filled_param_ids:
-                while len(grads_list) <= i:
+            if not isinstance(p, _NativeVar) or not p.requires_grad:
+                continue
+            if pid in filled_param_ids:
+                while g_len <= i:
                     grads_list.append(None)
+                    g_len += 1
                 grads_list[i] = getattr(p, "_torch_grad", None)
                 continue
-            if not create_graph:
-                g = g.stop_grad()
-            existing = grads_list[i] if i < len(grads_list) else None
-            if not isinstance(existing, _NativeVar):
-                existing = getattr(p, "_torch_grad", None)
-            if isinstance(existing, _NativeVar) and existing.shape == g.shape:
-                if create_graph:
-                    stored = existing + g
-                else:
-                    # zero_grad(set_to_none=False) already zeroes existing in
-                    # place; accumulating here preserves any manual .grad edits
-                    # performed after zero_grad(set_to_none=False).
-                    g = existing + g
-                    existing.update(g)
-                    stored = existing
+            existing = grads_list[i] if i < g_len else None
+            if (can_fast_add and type(existing) is not type(None)
+                    and isinstance(existing, _NativeVar)
+                    and existing.shape == g.shape
+                    and fast_add(existing, g, 1.0)):
+                st = p.__dict__.get("_torch_object_state")
+                if (type(st) is default_state_cls
+                        and getattr(type(p), "_torch_grad", None) is default_tensor_prop
+                        and getattr(default_state_cls, "grad", None) is default_grad_slot
+                        and default_grad_slot.__get__(st) is existing):
+                    filled_add(pid)
+                    continue
+                stored = existing
             else:
-                stored = g
-            while len(grads_list) <= i:
-                grads_list.append(None)
-            grads_list[i] = stored
-            object.__setattr__(p, "_torch_grad", stored)
-            filled_param_ids.add(id(p))
+                if not create_graph and not g.is_stop_grad():
+                    g = g.stop_grad()
+                if not isinstance(existing, _NativeVar):
+                    existing = getattr(p, "_torch_grad", None)
+                if isinstance(existing, _NativeVar) and existing.shape == g.shape:
+                    if create_graph:
+                        stored = existing + g
+                    else:
+                        # zero_grad(set_to_none=False) already zeroes existing in
+                        # place; accumulating here preserves any manual .grad edits
+                        # performed after zero_grad(set_to_none=False).
+                        if can_fast_add and fast_add(existing, g, 1.0):
+                            stored = existing
+                        else:
+                            g = existing + g
+                            existing.update(g)
+                            stored = existing
+                else:
+                    stored = g
+            if i >= g_len:
+                while g_len <= i:
+                    grads_list.append(None)
+                    g_len += 1
+                grads_list[i] = stored
+                object.__setattr__(p, "_torch_grad", stored)
+            else:
+                if grads_list[i] is not stored:
+                    grads_list[i] = stored
+                if getattr(p, "_torch_grad", None) is not stored:
+                    object.__setattr__(p, "_torch_grad", stored)
+            filled_add(pid)
     _finish_opt_gradient_publication(opt)
 
 
@@ -286,20 +339,19 @@ _accumulate_replayed_leaves._jittor_hook_only = True
 
 
 def _backward(self, gradient=None, retain_graph=None, create_graph=False, inputs=None):
-    from jittor.autograd.checkpoint import _replay_accumulator
     accumulator = _accumulate_replayed_leaves if inputs is None and not create_graph else None
-    token = _replay_accumulator.set(accumulator)
+    token = _REPLAY_ACCUMULATOR.set(accumulator)
     try:
         with _get_autograd_mod()._backward_callbacks():
             return _backward_impl(self, gradient, retain_graph, create_graph, inputs=inputs)
     finally:
-        _replay_accumulator.reset(token)
+        _REPLAY_ACCUMULATOR.reset(token)
 
 
 def _backward_impl(self, gradient=None, retain_graph=None, create_graph=False, inputs=None):
     if not self.requires_grad or not self._has_gradient_edge():
         raise RuntimeError("element 0 of tensors does not require grad and does not have a grad_fn")
-    from jittor._core.dtypes import dtype_name as _dtype_name
+    _dtype_name = _DTYPE_NAME
     self_complex = _dtype_name(self.dtype).startswith("complex")
     retain_graph = bool(create_graph) if retain_graph is None else bool(retain_graph)
     if gradient is None:
@@ -352,12 +404,20 @@ def _backward_impl(self, gradient=None, retain_graph=None, create_graph=False, i
     # freed after their last use and was computed again by that run -- a
     # Qwen3 training step's forward ran twice to capture it. Nor can a
     # capture replay an extension that writes out of band anyway.
-    if not _step_capture.active() and not getattr(self, "_is_meta", False):
+    _defer_fwd_sync = (
+        not create_graph and not retain_graph
+        and _owner.jt.flags.use_cuda
+        and not _step_capture.active() and not _step_capture.tracing()
+        and not getattr(self, "_is_meta", False)
+        and not getattr(_GRAPH_REPLAY_STATE, "stack", ())
+    )
+    if not _defer_fwd_sync and not _step_capture.active() and not getattr(self, "_is_meta", False):
         _NativeVar.sync(self, weak_sync=False)
     # Collect EVERY live optimizer (torch allows several at once — 3DGS uses a
     # Gaussian Adam + an exposure Adam; routing to just _current_optimizer
     # left the other's params with .grad=None -> KeyError 'grads' in step()).
-    reg = _owner.get_tensor_state(_owner.jt).active_optimizers
+    tensor_state = _cached_tensor_state()
+    reg = tensor_state.active_optimizers
     opts = []
     if reg:
         alive = []
@@ -389,38 +449,57 @@ def _backward_impl(self, gradient=None, retain_graph=None, create_graph=False, i
     opt_ids = set()
     filled_param_ids = set()
     for o in opts:
-        for pg in getattr(o, "param_groups", []):
-            for p in pg.get("params", []):
-                if not isinstance(p, _NativeVar) or not p.requires_grad:
+        od = getattr(o, "__dict__", None)
+        pgs = od.get("param_groups") if od is not None else None
+        if pgs is None:
+            pgs = getattr(o, "param_groups", ())
+        for pg in pgs:
+            for p in pg.get("params", ()):
+                if not isinstance(p, _NativeVar):
                     continue
+                if not p.requires_grad:
+                    continue
+                pid = id(p)
                 if _fsdp2_backward is not None and _fsdp2_backward.is_fsdp_managed_param(p):
-                    opt_ids.add(id(p))
+                    opt_ids.add(pid)
                     continue
-                leaf_map.setdefault(id(p), p)
-                opt_ids.add(id(p))
+                if pid not in leaf_map:
+                    leaf_map[pid] = p
+                opt_ids.add(pid)
     if _fsdp2_backward is not None and fsdp_opts:
         for p in _fsdp2_backward.collect_fsdp_full_params_for_backward(fsdp_opts):
             if isinstance(p, _NativeVar) and p.requires_grad:
-                leaf_map.setdefault(id(p), p)
-                opt_ids.add(id(p))
-    tensor_state = _owner.get_tensor_state(_owner.jt)
+                pid = id(p)
+                if pid not in leaf_map:
+                    leaf_map[pid] = p
+                opt_ids.add(pid)
     retained = tensor_state.retained
     retained_ids = set()
     if retained:
         for v in list(retained.values()):
             if isinstance(v, _NativeVar) and v.requires_grad:
-                leaf_map.setdefault(id(v), v)
-                retained_ids.add(id(v))
-    if opts:
-        # Optimizer parameter groups supersede stale Parameter objects after
-        # parameter replacement, but unrelated input leaves must still receive
-        # gradients just as they do in Torch.
-        _owner._torch_prune_leaf_registry(
-            opt_ids | retained_ids if retained_ids else opt_ids,
-            keep_non_parameters=True,
-        )
-    else:
-        _owner._torch_prune_leaf_registry()
+                vid = id(v)
+                if vid not in leaf_map:
+                    leaf_map[vid] = v
+                retained_ids.add(vid)
+    leaf_reg = tensor_state.leaf_params
+    has_legacy = False
+    if leaf_reg:
+        for raw in dict.values(leaf_reg):
+            if type(raw) is not _WEAKREF_TYPE:
+                has_legacy = True
+                break
+    if has_legacy:
+        if opts:
+            # Optimizer parameter groups supersede stale Parameter objects after
+            # parameter replacement, but unrelated input leaves must still receive
+            # gradients just as they do in Torch.
+            _owner._torch_prune_leaf_registry(
+                opt_ids | retained_ids if retained_ids else opt_ids,
+                keep_non_parameters=True,
+            )
+        else:
+            _owner._torch_prune_leaf_registry()
     if inputs is not None:
         req_inputs = [inputs] if isinstance(inputs, _NativeVar) else list(inputs)
         if not req_inputs:
@@ -435,19 +514,32 @@ def _backward_impl(self, gradient=None, retain_graph=None, create_graph=False, i
             leaf_map.setdefault(id(target), target)
         opt_ids &= set(leaf_map)
         retained_ids &= set(leaf_map)
-    else:
-        for vid, v in tensor_state.leaf_params.items(exclude=leaf_map):
-            if isinstance(v, _NativeVar) and v.requires_grad and v.is_backward_leaf:
-                leaf_map[vid] = v
+    elif leaf_reg:
+        if not has_legacy:
+            for vid, raw in list(dict.items(leaf_reg)):
+                if vid in leaf_map:
+                    continue
+                v = raw()
+                if v is not None and isinstance(v, _NativeVar) and v.requires_grad and v.is_backward_leaf:
+                    leaf_map[vid] = v
+        else:
+            for vid, v in leaf_reg.items(exclude=leaf_map):
+                if isinstance(v, _NativeVar) and v.requires_grad and v.is_backward_leaf:
+                    leaf_map[vid] = v
     if not leaf_map:
+        if _defer_fwd_sync and not self.is_finished:
+            _NativeVar.sync(self, weak_sync=False)
         return None
     leaves = list(leaf_map.values())
     # torch leaves a disconnected target at grad=None. Keep jt.grad's
     # historical zero-materialization untouched and use the compatibility
     # core entry point that preserves missing gradients explicitly.
-    with _ddp_backward_bucket_scope(leaves, create_graph):
-        with _owner.jt.enable_grad(), _get_autograd_mod()._create_graph_scope(create_graph):
-            if _step_capture.active() or _step_capture.tracing():
+    _use_ddp_scope = (not create_graph and _owner._collectives._world_size() > 1)
+    _ag_mod = _get_autograd_mod()
+    _capturing_step = _step_capture.active() or _step_capture.tracing()
+    def _run_backward_body():
+        with _owner.jt.enable_grad(), _ag_mod._create_graph_scope(create_graph):
+            if _capturing_step:
                 grads = _owner.jt.core.grad_optional(self, leaves, retain_graph)
                 prepared = False
             else:
@@ -458,13 +550,15 @@ def _backward_impl(self, gradient=None, retain_graph=None, create_graph=False, i
         # them one by one (which would otherwise split backward into N tiny batches).
         if (not create_graph and not retain_graph and _owner.jt.flags.use_cuda
                 and not _HCCL_OVERLAP_BUCKETS.get()
-                and not _step_capture.active() and not _step_capture.tracing()
+                and not _capturing_step
                 and not getattr(_GRAPH_REPLAY_STATE, "stack", ())):
             pending_grads = [
                 g for g in grads
                 if g is not None and not g.is_finished and not getattr(g, "_is_meta", False)
             ]
-            if len(pending_grads) >= 2:
+            if _defer_fwd_sync and not self.is_finished:
+                pending_grads.append(self)
+            if len(pending_grads) >= 2 or (_defer_fwd_sync and pending_grads):
                 _owner.jt.sync(pending_grads, False, False)
         if prepared and _fsdp2_backward is None and len(opt_ids) == len(leaves):
             grad_by_id = {id(p): gr for p, gr in zip(leaves, grads) if gr is not None}
@@ -513,11 +607,12 @@ def _backward_impl(self, gradient=None, retain_graph=None, create_graph=False, i
         # fill each optimizer's pg["grads"] so its step(loss=None) consumes them
         if _fsdp2_backward is not None and fsdp_opts:
             _fsdp2_backward.fill_fsdp_optimizer_grads_from_grad_map(fsdp_opts, grad_by_id)
+        multi_opt = len(opts) > 1
         for o in opts:
             if _fsdp2_backward is not None and id(o) in fsdp_opt_ids \
                     and not _fsdp2_backward.optimizer_has_non_fsdp_params(o):
                 continue
-            if inputs is not None and not any(
+            if (inputs is not None or multi_opt) and not any(
                 id(p) in grad_by_id
                 for pg in getattr(o, "param_groups", ())
                 for p in pg.get("params", ())
@@ -536,9 +631,17 @@ def _backward_impl(self, gradient=None, retain_graph=None, create_graph=False, i
         # what torch's autograd hooks guarantee: clipping and norm logging in
         # between must see the synchronised gradient.
         _run_post_accumulate_hooks(leaves, grad_by_id, create_graph=bool(create_graph))
-        _owner._ddp_all_reduce_grads(leaves)
-    _step_capture.publish_gradients(
-        parameter for parameter in leaves if id(parameter) in grad_by_id)
+        if any(p.__dict__.get("_jittor_ddp_state") is not None for p in leaves):
+            _owner._ddp_all_reduce_grads(leaves)
+        return grad_by_id
+    if _use_ddp_scope:
+        with _ddp_backward_bucket_scope(leaves, create_graph):
+            grad_by_id = _run_backward_body()
+    else:
+        grad_by_id = _run_backward_body()
+    if _step_capture._ACTIVE is not None:
+        _step_capture.publish_gradients(
+            parameter for parameter in leaves if id(parameter) in grad_by_id)
     # Independent retain_grad lasts as long as its weakly indexed holder.
     # Preserve bounded cleanup only for legacy non-weak-referenceable Vars.
     if retained:
@@ -577,9 +680,12 @@ def _param_slots(opt, param):
     densification does ``group["params"][0] = new``) or a group added later
     is rebuilt, never trusted.
     """
-    index = opt.__dict__.get("_torch_param_slots")
+    global _TRACKED_PARAM_LIST_CLS
+    od = opt.__dict__
+    index = od.get("_torch_param_slots")
+    pid = id(param)
     if index is not None:
-        slots = index.get(id(param))
+        slots = index.get(pid)
         if slots is not None:
             for pg, i in slots:
                 params = pg.get("params", ())
@@ -587,19 +693,99 @@ def _param_slots(opt, param):
                     break
             else:
                 return slots
+        else:
+            # Only trust cached_sig on a genuine miss; a stale positive slot
+            # above must unconditionally force a full rebuild below.
+            cached_sig = od.get("_torch_param_slots_sig")
+            if cached_sig is not None:
+                tracked_cls = _TRACKED_PARAM_LIST_CLS
+                if tracked_cls is None:
+                    from ...optim_frontend import _TrackedParamList as tracked_cls
+                    _TRACKED_PARAM_LIST_CLS = tracked_cls
+                pgs = od.get("param_groups")
+                if pgs is None:
+                    pgs = getattr(opt, "param_groups", ())
+                if len(pgs) == len(cached_sig):
+                    for pg, (exp_pg_id, exp_pl_uid, exp_ver) in zip(pgs, cached_sig):
+                        pl = pg.get("params")
+                        if (id(pg) != exp_pg_id or type(pl) is not tracked_cls
+                                or pl._uid != exp_pl_uid or pl._version != exp_ver):
+                            break
+                    else:
+                        return ()
+    tracked_cls = _TRACKED_PARAM_LIST_CLS
+    if tracked_cls is None:
+        from ...optim_frontend import _TrackedParamList as tracked_cls
+        _TRACKED_PARAM_LIST_CLS = tracked_cls
     index = {}
+    sig = []
+    all_tracked = True
     for pg in getattr(opt, "param_groups", []):
-        for i, p in enumerate(pg.get("params", [])):
+        pl = pg.get("params", ())
+        if type(pl) is tracked_cls:
+            sig.append((id(pg), pl._uid, pl._version))
+        else:
+            all_tracked = False
+        for i, p in enumerate(pl):
             index.setdefault(id(p), []).append((pg, i))
     object.__setattr__(opt, "_torch_param_slots", index)
-    return index.get(id(param), ())
+    object.__setattr__(opt, "_torch_param_slots_sig", tuple(sig) if all_tracked else None)
+    return index.get(pid, ())
+
+
+_STOCK_GRAD_PROP = None
+_STOCK_GRAD_TENSOR_CLS = None
+_STOCK_GRAD_PARAM_CLS = None
+_TENSOR_STATE_CACHE = None
+
+
+def _clear_autograd_state_cache():
+    global _STOCK_GRAD_PROP, _STOCK_GRAD_TENSOR_CLS, _STOCK_GRAD_PARAM_CLS, _TENSOR_STATE_CACHE
+    _STOCK_GRAD_PROP = None
+    _STOCK_GRAD_TENSOR_CLS = None
+    _STOCK_GRAD_PARAM_CLS = None
+    _TENSOR_STATE_CACHE = None
+
+
+def _cached_tensor_state():
+    global _TENSOR_STATE_CACHE
+    ts = _TENSOR_STATE_CACHE
+    if ts is None:
+        ts = _owner.get_tensor_state(_owner.jt)
+        _TENSOR_STATE_CACHE = ts
+    return ts
 
 
 def _grad_set(self, value):
-    object.__setattr__(self, "_torch_grad", value)
-    fsdp_entry = getattr(self, "_jittor_fsdp2_entry", None)
+    global _TRACKED_PARAM_LIST_CLS
+    global _STOCK_GRAD_PROP, _STOCK_GRAD_TENSOR_CLS, _STOCK_GRAD_PARAM_CLS
+    sd = self.__dict__
+    st = sd.get("_torch_object_state") if sd else None
+    cls = type(self)
+    if _STOCK_GRAD_PROP is None:
+        gp = getattr(cls, "_torch_grad", None)
+        if (isinstance(gp, property) and gp.fset is not None
+                and gp.fset.__module__ == "jittor.compat.torch.tensor_object_state"):
+            _STOCK_GRAD_PROP = gp
+            if "_torch_grad" in cls.__dict__:
+                _STOCK_GRAD_TENSOR_CLS = cls
+            else:
+                _STOCK_GRAD_PARAM_CLS = cls
+    elif _STOCK_GRAD_PARAM_CLS is None and cls is not _STOCK_GRAD_TENSOR_CLS:
+        if "_torch_grad" not in cls.__dict__ and getattr(cls, "_torch_grad", None) is _STOCK_GRAD_PROP:
+            _STOCK_GRAD_PARAM_CLS = cls
+    if (type(st) is _TensorObjectState
+            and ((cls is _STOCK_GRAD_TENSOR_CLS
+                  and cls.__dict__.get("_torch_grad") is _STOCK_GRAD_PROP)
+                 or (cls is _STOCK_GRAD_PARAM_CLS
+                     and "_torch_grad" not in cls.__dict__
+                     and getattr(cls, "_torch_grad", None) is _STOCK_GRAD_PROP))):
+        st.grad = value
+    else:
+        object.__setattr__(self, "_torch_grad", value)
+    fsdp_entry = sd.get("_jittor_fsdp2_entry") if sd else None
     if fsdp_entry is not None:
-        fsdp_role = getattr(self, "_jittor_fsdp2_role", None)
+        fsdp_role = sd.get("_jittor_fsdp2_role")
         try:
             if value is None:
                 fsdp_entry.last_grad = None
@@ -617,13 +803,71 @@ def _grad_set(self, value):
             _owner.swallowed("torch/installers/tensor.py _grad_set: if value is None:", exc)
     # Write through by identity so step() sees manual grad assignment and,
     # critically, p.grad=None cannot leave an old optimizer slot behind.
-    for r in _owner.get_tensor_state(_owner.jt).active_optimizers:
-        o = r() if callable(r) else r
+    active = _cached_tensor_state().active_optimizers
+    if not active:
+        return
+    pid = id(self)
+    has_dead = False
+    for r in active:
+        o = r() if type(r) is _WEAKREF_TYPE else (r() if callable(r) else r)
         if o is None:
+            has_dead = True
             continue
         changed = False
         if fsdp_entry is None:
-            slots = _param_slots(o, self)
+            od = o.__dict__
+            pgs_raw = od.get("param_groups")
+            if type(pgs_raw) is list and len(pgs_raw) == 1:
+                pg0 = pgs_raw[0]
+                pl0 = pg0.get("params") if type(pg0) is dict else None
+                tracked_cls = _TRACKED_PARAM_LIST_CLS
+                if tracked_cls is None:
+                    from ...optim_frontend import _TrackedParamList as tracked_cls
+                    _TRACKED_PARAM_LIST_CLS = tracked_cls
+                if type(pl0) is tracked_cls:
+                    if pl0._index_ver != pl0._version:
+                        pl0._rebuild_index()
+                    slot = pl0._index.get(pid)
+                    if slot is None:
+                        grad_map = od.get("_grad_map")
+                        if isinstance(grad_map, dict) and grad_map:
+                            grad_map.pop(pid, None)
+                        continue
+                    grads = pg0.get("grads")
+                    if grads is None:
+                        grads = [None] * len(pl0)
+                        pg0["grads"] = grads
+                    if type(slot) is int:
+                        while len(grads) <= slot:
+                            grads.append(None)
+                        grads[slot] = value
+                    else:
+                        for i in slot:
+                            while len(grads) <= i:
+                                grads.append(None)
+                            grads[i] = value
+                    changed = True
+                    slots = ()
+                elif type(pl0) is list and len(pl0) <= 8:
+                    if len(pl0) == 1:
+                        if pl0[0] is self:
+                            slots = ((pg0, 0),)
+                        else:
+                            grad_map = od.get("_grad_map")
+                            if isinstance(grad_map, dict) and grad_map:
+                                grad_map.pop(pid, None)
+                            continue
+                    else:
+                        slots = [(pg0, i) for i, p in enumerate(pl0) if p is self]
+                        if not slots:
+                            grad_map = od.get("_grad_map")
+                            if isinstance(grad_map, dict) and grad_map:
+                                grad_map.pop(pid, None)
+                            continue
+                else:
+                    slots = _param_slots(o, self)
+            else:
+                slots = _param_slots(o, self)
         else:
             # An FSDP shard answers for its full parameter too, which only a
             # scan comparing entries finds.
@@ -650,21 +894,27 @@ def _grad_set(self, value):
                     grads.append(None)
                 grads[i] = value
             changed = True
+        od = o.__dict__
         if not changed:
             # A parameter removed in place may still be cached by find_grad.
             # It no longer has a slot to invalidate through the write above.
-            grad_map = getattr(o, "_grad_map", None)
-            if isinstance(grad_map, dict):
-                grad_map.pop(id(self), None)
+            grad_map = od.get("_grad_map")
+            if isinstance(grad_map, dict) and grad_map:
+                grad_map.pop(pid, None)
         else:
             try:
-                object.__setattr__(o, "_grad_map", {})
+                if od.get("_grad_map"):
+                    object.__setattr__(o, "_grad_map", {})
                 if value is None:
-                    object.__setattr__(o, "_torch_backward_advanced_n_step", False)
-                if value is not None:
-                    object.__setattr__(o, "_Optimizer__zero_grad", False)
+                    if od.get("_torch_backward_advanced_n_step", True):
+                        object.__setattr__(o, "_torch_backward_advanced_n_step", False)
+                else:
+                    if od.get("_Optimizer__zero_grad", True):
+                        object.__setattr__(o, "_Optimizer__zero_grad", False)
             except (AttributeError, TypeError) as exc:
                 _owner.swallowed("torch/installers/tensor.py _grad_set: object.__setattr__(o, '_grad_map', {})", exc)
+    if has_dead:
+        active[:] = [r for r in active if not callable(r) or r() is not None]
 
 
 class _TorchGradFn:
