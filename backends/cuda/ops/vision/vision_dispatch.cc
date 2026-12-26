@@ -85,28 +85,106 @@ PyObject* cuda_dispatch_affine_grid(PyObject* const* args, Py_ssize_t nargs) {
     return wrap_one(ctor(theta->grad_input(), H, W, align_corners));
 }
 
+#if defined(IS_CUDA) && !defined(IS_COREX)
+inline int pad_dispatch_dtype_id(NanoString dt) {
+    if (dt == ns_float32) return 0;
+    if (dt == ns_float16) return 1;
+    if (dt == ns_bfloat16) return 2;
+    if (dt == ns_int32) return 3;
+    if (dt == ns_int64) return 4;
+    if (dt == ns_float64) return 5;
+    return -1;
+}
+#endif
+
+inline bool pad_sum_fits_i32(int64 base, int64 a, int64 b) {
+    constexpr int64 kMax = std::numeric_limits<int>::max();
+    if (base < 0 || a < 0 || b < 0) return false;
+    if (base > kMax || a > kMax - base) return false;
+    return b <= kMax - (base + a);
+}
+
 PyObject* cuda_dispatch_pad4d(PyObject* const* args, Py_ssize_t nargs) {
-    if (nargs < 5 || nargs > 7) return nullptr;
-    VarHolder* x = check_cuda_vh(args[0], kDtypeFloat3 | kDtypeInt32_64);
-    if (!x || x->var->shape.size() != 4) return nullptr;
-    int64 pl = 0, pr = 0, pt = 0, pb = 0;
+    if (nargs < 5 || nargs > 9) return nullptr;
+    VarHolder* x = check_cuda_vh(args[0], kDtypeFloat4 | kDtypeInt32_64);
+    if (!x) return nullptr;
+    const int ndim = static_cast<int>(x->var->shape.size());
+    if (ndim < 3 || ndim > 5) return nullptr;
+    int64 pl = 0, pr = 0, pt = 0, pb = 0, pd0 = 0, pd1 = 0;
     int mode = 0;
     double fill_val = 0.0;
     if (!parse_int64(args[1], pl) || !parse_int64(args[2], pr)
             || !parse_int64(args[3], pt) || !parse_int64(args[4], pb))
         return nullptr;
-    if (pl < 0 || pr < 0 || pt < 0 || pb < 0) return nullptr;
     if (nargs >= 6 && !parse_int(args[5], mode)) return nullptr;
     if (nargs >= 7 && !parse_double(args[6], fill_val)) return nullptr;
+    if (nargs >= 8 && !parse_int64(args[7], pd0)) return nullptr;
+    if (nargs >= 9 && !parse_int64(args[8], pd1)) return nullptr;
+    if (pl < 0 || pr < 0 || pt < 0 || pb < 0 || pd0 < 0 || pd1 < 0) return nullptr;
     if (mode < 0 || mode > 3) return nullptr;
-    if (mode == 2 && (pl >= x->var->shape[3] || pr >= x->var->shape[3]
-                      || pt >= x->var->shape[2] || pb >= x->var->shape[2]))
+    if (ndim == 3 && (pt != 0 || pb != 0 || pd0 != 0 || pd1 != 0)) return nullptr;
+    if (ndim == 4 && (pd0 != 0 || pd1 != 0)) return nullptr;
+    const int64 W = x->var->shape[ndim - 1];
+    const int64 H = (ndim >= 4) ? x->var->shape[ndim - 2] : 1;
+    const int64 D = (ndim == 5) ? x->var->shape[2] : 1;
+    if (!pad_sum_fits_i32(W, pl, pr) || !pad_sum_fits_i32(H, pt, pb)
+            || !pad_sum_fits_i32(D, pd0, pd1))
         return nullptr;
-    if (mode == 3 && (pl > x->var->shape[3] || pr > x->var->shape[3]
-                      || pt > x->var->shape[2] || pb > x->var->shape[2]))
-        return nullptr;
-    static auto ctor = op_constructor<VarPtr, Var*, int64, int64, int64, int64, int, double>("fast_pad4d");
-    return wrap_one(ctor(x->grad_input(), pl, pr, pt, pb, mode, fill_val));
+    if (mode == 1 && (W <= 0 || H <= 0 || D <= 0)) return nullptr;
+    if (mode == 2) {
+        if (pl >= W || pr >= W) return nullptr;
+        if (ndim >= 4 && (pt >= H || pb >= H)) return nullptr;
+        if (ndim == 5 && (pd0 >= D || pd1 >= D)) return nullptr;
+    } else if (mode == 3) {
+        if (W <= 0 || pl > W || pr > W) return nullptr;
+        if (ndim >= 4 && (H <= 0 || pt > H || pb > H)) return nullptr;
+        if (ndim == 5 && (D <= 0 || pd0 > D || pd1 > D)) return nullptr;
+    }
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    Var* xv = nullptr;
+    DirectExecTarget tgt;
+    if (can_direct_exec_cuda(args[0], xv, tgt)) {
+        const int dt = pad_dispatch_dtype_id(xv->dtype());
+        const int xndim = static_cast<int>(xv->shape.size());
+        if (dt >= 0 && xndim == ndim) {
+            NanoVector oshape;
+            if (xndim == 3) {
+                oshape = NanoVector{xv->shape[0], xv->shape[1], xv->shape[2] + pl + pr};
+            } else if (xndim == 4) {
+                oshape = NanoVector{xv->shape[0], xv->shape[1], xv->shape[2] + pt + pb, xv->shape[3] + pl + pr};
+            } else {
+                oshape = NanoVector{xv->shape[0], xv->shape[1], xv->shape[2] + pd0 + pd1, xv->shape[3] + pt + pb, xv->shape[4] + pl + pr};
+            }
+            if (PyObject* res = run_direct_cuda_single(
+                    tgt, oshape, xv->dtype(),
+                    [&](Var* out, DirectExecCudaScope& sc) -> bool {
+                        if (!out->num) return true;
+                        sc.arm_launch();
+                        if (xndim == 3) {
+                            cuda_fast_pad_4d(
+                                xv->mem_ptr, out->mem_ptr,
+                                xv->shape[0], xv->shape[1], 1, xv->shape[2],
+                                pl, pr, 0, 0, mode, fill_val, dt);
+                        } else if (xndim == 4) {
+                            cuda_fast_pad_4d(
+                                xv->mem_ptr, out->mem_ptr,
+                                xv->shape[0], xv->shape[1], xv->shape[2], xv->shape[3],
+                                pl, pr, pt, pb, mode, fill_val, dt);
+                        } else {
+                            cuda_fast_pad_5d(
+                                xv->mem_ptr, out->mem_ptr,
+                                xv->shape[0], xv->shape[1], xv->shape[2], xv->shape[3], xv->shape[4],
+                                pl, pr, pt, pb, pd0, pd1, mode, fill_val, dt);
+                        }
+                        return true;
+                    })) {
+                return res;
+            }
+        }
+    }
+#endif
+    static auto ctor = op_constructor<VarPtr, Var*, int64, int64, int64, int64, int, double, int64, int64>("fast_pad4d");
+    return wrap_one(ctor(x->grad_input(), pl, pr, pt, pb, mode, fill_val, pd0, pd1));
 }
 
 // ---------------- Static Registration Table ----------------
@@ -116,7 +194,7 @@ RegisterBackendOp reg_cuda_max_pool     (BackendId::Cuda, BackendOpSlot::MaxPool
 RegisterBackendOp reg_cuda_resize       (BackendId::Cuda, BackendOpSlot::Resize,       cuda_dispatch_resize,        "fast_resize",        kDtypeFloat3);
 RegisterBackendOp reg_cuda_grid_sample  (BackendId::Cuda, BackendOpSlot::GridSample,   cuda_dispatch_grid_sample,   "fast_grid_sample",   kDtypeFloat3);
 RegisterBackendOp reg_cuda_affine_grid  (BackendId::Cuda, BackendOpSlot::AffineGrid,   cuda_dispatch_affine_grid,   "fast_affine_grid",   kDtypeFloat3);
-RegisterBackendOp reg_cuda_pad4d        (BackendId::Cuda, BackendOpSlot::Pad4d,        cuda_dispatch_pad4d,         "fast_pad4d",         kDtypeFloat3 | kDtypeInt32_64, /*allow_amp=*/true);
+RegisterBackendOp reg_cuda_pad4d        (BackendId::Cuda, BackendOpSlot::Pad4d,        cuda_dispatch_pad4d,         "fast_pad4d",         kDtypeFloat4 | kDtypeInt32_64, /*allow_amp=*/true);
 } // namespace
 
 namespace cuda_dispatch {
