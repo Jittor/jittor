@@ -71,7 +71,33 @@ def cumprod(input, dim=-1, dtype=None, out=None, axis=None, **kwargs):
             from jittor._runtime.dispatch import select_kernel
             actual_dim = dim % result.ndim
             kernel = select_kernel("tensor.cumprod", result, actual_dim)
-            if kernel is not None:
+            # Consolidate ready FP32/FP16/BF16 (and pending FP16/BF16) cumprod onto the single
+            # unified scan.py -> _CUDA_EAGER_SCAN / FastScanOp path unless a custom override
+            # is registered; pending FP32 stays eligible for cat_exclusive_cumprod fusion.
+            # Compare against the stock CUDA function by object identity (without eagerly
+            # importing CUDA modules on non-CUDA backends) so functools.wraps overrides win.
+            is_stock_cuda_cumprod = False
+            if (kernel is not None
+                    and getattr(kernel, "__name__", None) == "_cumprod_cuda_fast"
+                    and getattr(kernel, "__module__", "") == "jittor.backends.cuda.kernels.misc.tensor_ops"):
+                _cuda_mod = _import_module("jittor.backends.cuda.kernels.misc.tensor_ops")
+                _stock_fn = getattr(_cuda_mod, "_cumprod_cuda_fast", None)
+                is_stock_cuda_cumprod = (_stock_fn is not None and kernel is _stock_fn)
+            # Stock _cumprod_cuda_fast runs sequential per-fiber products for contiguous widths
+            # > 256 (avoiding intermediate overflow or 0*inf=NaN in parallel prefix scans).
+            # Keep that sequential path for inner == 1 and dim_size > 256.
+            dim_size = int(result.shape[actual_dim])
+            inner = 1
+            for _s in result.shape[actual_dim + 1:]:
+                inner *= int(_s)
+            preserve_sequential_cumprod = (inner == 1 and dim_size > 256)
+            use_unified_scan = (
+                name in ("float32", "float16", "bfloat16")
+                and ((result.is_finished and owner.jt.flags.no_grad) or name != "float32")
+                and (kernel is None or is_stock_cuda_cumprod)
+                and not (is_stock_cuda_cumprod and preserve_sequential_cumprod)
+            )
+            if kernel is not None and not use_unified_scan:
                 # An out-of-range float-to-narrow-integer C++ cast has undefined
                 # behavior. Round toward zero in a wide integer before narrowing;
                 # this also preserves the modular values of explicit uint8/int8
