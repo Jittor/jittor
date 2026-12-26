@@ -23,7 +23,7 @@ static inline int fast_lp_dtype_id(NanoString dt) {
 FastLinalgPairOp::FastLinalgPairOp(Var* a, Var* b, int d, int mode)
     : a(a), b(b), out(nullptr), dim(d), mode(mode) {
     USER_CHECK(accelerator_backend_id() == BackendId::Cuda) << "fast_linalg_pair requires CUDA";
-    USER_CHECK(mode >= 0 && mode <= 3) << "fast_linalg_pair invalid mode";
+    USER_CHECK(mode >= 0 && mode <= 4) << "fast_linalg_pair invalid mode";
     USER_CHECK(a->dtype() == b->dtype()) << "fast_linalg_pair dtype mismatch";
     int dt = fast_lp_dtype_id(a->dtype());
     USER_CHECK(dt >= 0) << "fast_linalg_pair requires float32/float16/bfloat16";
@@ -34,6 +34,9 @@ FastLinalgPairOp::FastLinalgPairOp(Var* a, Var* b, int d, int mode)
     } else if (mode == 2) {
         USER_CHECK(a->shape.size() == 2 && b->shape.size() == 1 && a->shape[1] == b->shape[0])
             << "mv shape mismatch";
+    } else if (mode == 4) {
+        USER_CHECK(a->shape.size() == 2 && b->shape.size() == 2 && a->shape[1] == b->shape[1])
+            << "inner_2d shape mismatch";
     } else {
         USER_CHECK(a->shape == b->shape && a->shape.size() >= 1) << "cross shape mismatch";
         int nd = static_cast<int>(a->shape.size());
@@ -67,6 +70,8 @@ void FastLinalgPairOp::infer_shape() {
         out->set_shape({a->shape[0] * b->shape[0], a->shape[1] * b->shape[1]});
     } else if (mode == 2) {
         out->set_shape({a->shape[0]});
+    } else if (mode == 4) {
+        out->set_shape({a->shape[0], b->shape[0]});
     } else {
         out->set_shape(a->shape);
     }
@@ -83,7 +88,15 @@ void FastLinalgPairOp::run() {
             a->mem_ptr, b->mem_ptr, out->mem_ptr,
             a->shape[0], a->shape[1], b->shape[0], b->shape[1], dt);
     } else if (mode == 2) {
-        cuda_fast_mv(a->mem_ptr, b->mem_ptr, out->mem_ptr, a->shape[0], a->shape[1], dt);
+        if (a->shape[1] == 0) {
+            cuda_fast_inner_2d(a->mem_ptr, b->mem_ptr, out->mem_ptr, a->shape[0], 1, 0, dt);
+        } else {
+            cuda_fast_mv(a->mem_ptr, b->mem_ptr, out->mem_ptr, a->shape[0], a->shape[1], dt);
+        }
+    } else if (mode == 4) {
+        cuda_fast_inner_2d(
+            a->mem_ptr, b->mem_ptr, out->mem_ptr,
+            a->shape[0], b->shape[0], a->shape[1], dt);
     } else {
         int nd = static_cast<int>(a->shape.size());
         int64_t outer = 1, inner = 1;
@@ -112,6 +125,23 @@ VarPtr FastLinalgPairOp::grad(Var* out_v, Var* dout, Var* v, int v_index) {
     static auto make_reduce = op_constructor<VarPtr, Var*, NanoString, NanoVector, bool>("reduce");
     static auto make_lp = op_constructor<VarPtr, Var*, Var*, int, int>("fast_linalg_pair");
 
+    if (mode == 4) {
+        // inner_2d(a[M,K], b[N,K]): dL/da = dout @ b, dL/db = dout^T @ a
+        static auto make_transpose = op_constructor<VarPtr, Var*, NanoVector>("transpose");
+        VarPtr df_h;
+        Var* df = dout;
+        if (dout->dtype() != a->dtype()) {
+            df_h = make_unary(dout, a->dtype());
+            df = df_h.ptr;
+        }
+        if (v_index == 0) {
+            VarPtr bt = make_transpose(b, NanoVector(1, 0));
+            return make_lp(df, bt.ptr, 0, 4);
+        }
+        VarPtr dft = make_transpose(df, NanoVector(1, 0));
+        VarPtr at = make_transpose(a, NanoVector(1, 0));
+        return make_lp(dft.ptr, at.ptr, 0, 4);
+    }
     if (mode == 3) {
         // cross(a, b): dL/da = cross(b, dout), dL/db = cross(dout, a)
         VarPtr df_h;
