@@ -47,16 +47,50 @@ def test_every_cuda_forward_op_is_registered_once_in_backend_dispatcher():
     )
     assert len(forward_ops) >= 38, f"unexpected forward op count: {len(forward_ops)}"
 
-    dispatch_cc = (ops_root / "cuda_ops_dispatch.cc").read_text(encoding="utf-8")
-    registered = re.findall(
-        r'RegisterBackendOp\s+\w+\s*\(\s*BackendId::Cuda\s*,\s*BackendOpSlot::\w+\s*,\s*\w+\s*,\s*"(fast_[a-z0-9_]+)"',
-        dispatch_cc,
+    dispatch_files = [ops_root / "cuda_ops_dispatch.cc", *sorted(ops_root.glob("*/*_dispatch.cc"))]
+    reg_re = re.compile(
+        r'RegisterBackendOp\s+\w+\s*\(\s*BackendId::Cuda\s*,\s*BackendOpSlot::(\w+)\s*,\s*(\w+)\s*,\s*"(fast_[a-z0-9_]+)"'
     )
-    assert len(registered) == len(set(registered)), "duplicate CUDA dispatcher registration"
+    entries = []
+    by_domain = {}
+    for dispatch_path in dispatch_files:
+        if not dispatch_path.is_file():
+            continue
+        found = reg_re.findall(dispatch_path.read_text(encoding="utf-8"))
+        entries.extend(found)
+        if dispatch_path.parent != ops_root:
+            domain = dispatch_path.parent.name
+            assert dispatch_path.name == f"{domain}_dispatch.cc", (
+                f"expected unique basename {domain}_dispatch.cc, got {dispatch_path.name}"
+            )
+            by_domain[domain] = sorted(impl for _, _, impl in found)
+
+    slots = [slot for slot, _, _ in entries]
+    handlers = [handler for _, handler, _ in entries]
+    registered = [impl for _, _, impl in entries]
+
+    assert len(slots) == len(set(slots)), "duplicate CUDA BackendOpSlot registration"
+    assert len(handlers) == len(set(handlers)), "duplicate CUDA dispatcher handler registration"
+    assert len(registered) == len(set(registered)), "duplicate CUDA dispatcher impl registration"
     assert sorted(registered) == forward_ops, (
-        f"mismatch between backends/cuda/ops/ and cuda_ops_dispatch.cc: "
+        f"mismatch between backends/cuda/ops/ and CUDA dispatch files: "
         f"missing={sorted(set(forward_ops) - set(registered))}, "
         f"extra={sorted(set(registered) - set(forward_ops))}"
+    )
+
+    # Verify each slot name corresponds consistently to its handler and impl name.
+    for slot, handler, impl in entries:
+        snake = re.sub(r"(?<!^)(?=[A-Z])", "_", slot).lower()
+        assert impl == f"fast_{snake}", f"slot/impl mismatch: BackendOpSlot::{slot} -> {impl}"
+        assert handler == f"cuda_dispatch_{snake}", f"slot/handler mismatch: BackendOpSlot::{slot} -> {handler}"
+
+    expected_by_domain = {}
+    for p in ops_root.rglob("fast_*_op.cc"):
+        if not p.name.endswith("_bwd_op.cc"):
+            expected_by_domain.setdefault(p.parent.name, []).append(p.stem[:-3])
+    expected_by_domain = {k: sorted(v) for k, v in expected_by_domain.items()}
+    assert by_domain == expected_by_domain, (
+        f"domain *_dispatch.cc ownership mismatch: got={by_domain}, expected={expected_by_domain}"
     )
 
 

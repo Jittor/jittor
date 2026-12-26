@@ -368,8 +368,6 @@ PyObject* cuda_eager_silu(PyObject* x);
 PyObject* cuda_eager_cumminmax(PyObject* x, int dim, bool is_min);
 // @pyjt(_cuda_eager_histc)
 PyObject* cuda_eager_histc(PyObject* x, int64 bins, double min_val, double max_val);
-// @pyjt(_cuda_eager_dot)
-PyObject* cuda_eager_dot(PyObject* a, PyObject* b);
 // @pyjt(_cuda_eager_where)
 PyObject* cuda_eager_where(PyObject* cond, PyObject* a, PyObject* b);
 // @pyjt(_cuda_eager_stack)
