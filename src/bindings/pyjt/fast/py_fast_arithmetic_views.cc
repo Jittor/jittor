@@ -519,6 +519,17 @@ PyObject* eager_rope_source = nullptr;
 PyObject* eager_autocast_order = nullptr;
 uint64 eager_binding_thread = 0;
 PyObject* eager_binary_fallback[6] = {};
+
+#if defined(IS_CUDA) && !defined(IS_COREX)
+void run_eager_binary_scalar(Var* const* inputs, Var* out, const NativeCudaCode& kernel) {
+    cuda_fast_binary_scalar_f32(
+        static_cast<int>(kernel.first),
+        inputs[0]->ptr<float>(),
+        static_cast<float>(kernel.scalar),
+        out->ptr<float>(),
+        out->num);
+}
+#endif
 PyObject* eager_copy_fallback = nullptr;
 PyObject* eager_inplace_fallback[9] = {};
 PyObject* eager_getitem_fallback = nullptr;
@@ -1082,6 +1093,28 @@ PyObject* eager_binary_method(PyObject* self, PyObject* other) {
                         plain = !has_any_offer(self, mul_offers, 5);
                     }
                     if (plain) {
+#if defined(IS_CUDA) && !defined(IS_COREX)
+                        if (dtype == ns_float32 && a->num == 1 && a->is_finished()
+                                && a->is_contiguous()
+                                && !has_blocking_torch_wrapper_state(self)
+                                && runtime_flag_cuda_kernel_math() == "strict"
+                                && std::isfinite(val)
+                                && std::isfinite(static_cast<float>(val))) {
+                            const int scalar_op = (Code == B_ADD || Code == B_RADD) ? 0
+                                : (Code == B_SUB) ? 1
+                                : (Code == B_RSUB) ? 2 : 3;
+                            Var* inputs[] = {a};
+                            if (auto out = try_eager_cuda_code(
+                                    a->shape, dtype, inputs, 1,
+                                    {run_eager_binary_scalar, scalar_op, 0, val},
+                                    "cuda_eager_binary_scalar")) {
+                                if (!frontend_placement_request().explicit_backend)
+                                    return make_py_var_typed(Py_TYPE(self), move(out), false);
+                                PyTensorFrontendScope scope(self, nullptr, 0, false);
+                                return to_py_object<VarHolder*>(new VarHolder(move(out)));
+                            }
+                        }
+#endif
                         const NanoString op = Code < B_SUB ? ns_add
                             : Code < B_MUL ? ns_subtract : ns_multiply;
                         if (!frontend_placement_request().explicit_backend) {
@@ -1731,6 +1764,95 @@ PyObject* eager_getitem_call(PyObject* self, PyObject* index) {
     return PyObject_CallFunctionObjArgs(eager_getitem_fallback, self, index, nullptr);
 }
 
+
+PyObject* eager_truediv_fallback[2] = {};
+
+template <bool Reflected>
+PyObject* eager_truediv_call(PyObject* self, PyObject* const* args, Py_ssize_t n, PyObject* keywords) {
+    if (PREDICT_BRANCH_NOT_TAKEN(!eager_mean_checked)) install_eager_mean_if_ready();
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    if (n == 1 && !keywords
+            && Py_TYPE(self) == reinterpret_cast<PyTypeObject*>(eager_tensor_type)
+            && Py_TYPE(self)->tp_getattro == PyObject_GenericGetAttr
+            && eager_cuda_arithmetic(eager_autocast_order, eager_binding_thread)
+            && runtime_flag_cuda_kernel_math() == "strict") {
+        PyObject* other = args[0];
+        if (Py_TYPE(other) == Py_TYPE(self)) {
+            try {
+                GraphEntryScope entry{true};
+                if (!has_blocking_torch_wrapper_state(self)
+                        && !has_blocking_torch_wrapper_state(other)) {
+                    Var* a = GET_RAW_PTR(VarHolder, self)->var;
+                    Var* b = GET_RAW_PTR(VarHolder, other)->var;
+                    if (Reflected) std::swap(a, b);
+                    const bool same_or_scalar1 = (a->shape == b->shape)
+                        || (a->num == 1 && b->num == 1);
+                    if (a->dtype() == ns_float32 && b->dtype() == ns_float32
+                            && a->num > 0 && a->num <= kMaxEagerElementwiseNumel && same_or_scalar1
+                            && a->is_finished() && b->is_finished()
+                            && same_accelerator_placement(a, b)) {
+                        const NanoVector& out_shape = (a->shape.size() >= b->shape.size())
+                            ? a->shape : b->shape;
+                        Var* inputs[] = {a, b};
+                        if (auto out = try_eager_cuda_code(
+                                out_shape, ns_float32, inputs, 2,
+                                {run_eager_binary, static_cast<int>(FastBinaryOp::Div)},
+                                "cuda_eager_truediv")) {
+                            if (!frontend_placement_request().explicit_backend)
+                                return make_py_var_typed(Py_TYPE(self), move(out), false);
+                            PyObject* operands[] = {self, other};
+                            PyTensorFrontendScope scope(nullptr, operands, 2, false);
+                            return to_py_object<VarHolder*>(new VarHolder(move(out)));
+                        }
+                    }
+                }
+            } catch (const std::exception& error) {
+                if (!PyErr_Occurred()) PyErr_SetString(python_error_class(error), error.what());
+                return nullptr;
+            }
+        } else if (PyFloat_CheckExact(other) || PyLong_CheckExact(other)) {
+            double val = PyFloat_CheckExact(other)
+                ? PyFloat_AS_DOUBLE(other)
+                : PyLong_AsDouble(other);
+            if (val == -1.0 && PyErr_Occurred()) {
+                PyErr_Clear();
+            } else if (std::isfinite(val) && std::isfinite(static_cast<float>(val))) {
+                try {
+                    GraphEntryScope entry{true};
+                    if (!has_blocking_torch_wrapper_state(self)) {
+                        Var* a = GET_RAW_PTR(VarHolder, self)->var;
+                        if (a->dtype() == ns_float32 && a->num == 1
+                                && a->is_finished() && a->is_contiguous()
+                                && a->placement.explicit_backend
+                                && a->placement.device.backend == BackendId::Cuda) {
+                            Var* inputs[] = {a};
+                            if (auto out = try_eager_cuda_code(
+                                    a->shape, ns_float32, inputs, 1,
+                                    {run_eager_binary_scalar, Reflected ? 5 : 4, 0, val},
+                                    "cuda_eager_truediv_scalar")) {
+                                if (!frontend_placement_request().explicit_backend)
+                                    return make_py_var_typed(Py_TYPE(self), move(out), false);
+                                PyTensorFrontendScope scope(self, nullptr, 0, false);
+                                return to_py_object<VarHolder*>(new VarHolder(move(out)));
+                            }
+                        }
+                    }
+                } catch (const std::exception& error) {
+                    if (!PyErr_Occurred()) PyErr_SetString(python_error_class(error), error.what());
+                    return nullptr;
+                }
+            }
+        }
+    }
+#endif
+    PyObject* fb = eager_truediv_fallback[Reflected ? 1 : 0];
+    if (n == 1 && !keywords)
+        return PyObject_CallFunctionObjArgs(fb, self, args[0], nullptr);
+    PyObjHolder method(PyMethod_New(fb, self));
+    if (!method.obj) return nullptr;
+    return PyObject_Vectorcall(method.obj, args, size_t(n), keywords);
+}
+
 PyObject* eager_setitem_fallback = nullptr;
 
 PyObject* eager_setitem_call(PyObject* self, PyObject* const* args, Py_ssize_t n) {
@@ -1909,6 +2031,20 @@ PyObject* compat_eager_arithmetic(PyObject* tensor_type, PyObject* operators,
                 }
             } else {
                 PyErr_Clear();
+            }
+        }
+        static PyMethodDef truediv_methods[2] = {
+            {"__truediv__",  reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)()>(eager_truediv_call<false>)), METH_FASTCALL | METH_KEYWORDS, nullptr},
+            {"__rtruediv__", reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)()>(eager_truediv_call<true>)),  METH_FASTCALL | METH_KEYWORDS, nullptr},
+        };
+        for (int i = 0; i < 2; ++i) {
+            PyObject* existing_td = PyDict_GetItemString(ttype->tp_dict, truediv_methods[i].ml_name);
+            if (existing_td && !(Py_TYPE(existing_td) == &PyMethodDescr_Type
+                    && reinterpret_cast<PyMethodDescrObject*>(existing_td)->d_method == &truediv_methods[i])) {
+                replace_reference(eager_truediv_fallback[i], existing_td);
+                PyObjHolder descr(PyDescr_NewMethod(ttype, &truediv_methods[i]));
+                if (PyObject_SetAttrString(tensor_type, truediv_methods[i].ml_name, descr.obj) < 0)
+                    return nullptr;
             }
         }
         static PyMethodDef setitem_method = {
@@ -3530,12 +3666,23 @@ PyObject* fast_stack_call(PyObject* state, PyObject* const* args, Py_ssize_t n, 
                             }
                             if (compat) {
                                 try {
-                                    if (count <= 8 && runtime_flag_no_grad()
+#if PY_VERSION_HEX >= 0x03090000
+                                    if (PREDICT_BRANCH_NOT_TAKEN(!eager_mean_checked))
+                                        install_eager_mean_if_ready();
+#endif
+                                    const Py_ssize_t eager_stack_limit = (nd == 0) ? 32 : 8;
+                                    if (count <= eager_stack_limit && runtime_flag_no_grad()
                                             && v0->placement.device.backend == BackendId::Cuda) {
-                                        PyObject* eager = cuda_eager_stack(seq_obj, static_cast<int>(d));
-                                        if (!eager) return nullptr;
-                                        if (eager != Py_None) return eager;
-                                        Py_DECREF(eager);
+                                        if (count <= 8) {
+                                            PyObject* eager = cuda_eager_stack(seq_obj, static_cast<int>(d));
+                                            if (!eager) return nullptr;
+                                            if (eager != Py_None) return eager;
+                                            Py_DECREF(eager);
+                                        }
+                                        PyObject* eager_v = cuda_eager_stack_views(seq_obj, static_cast<int>(d));
+                                        if (!eager_v) return nullptr;
+                                        if (eager_v != Py_None) return eager_v;
+                                        Py_DECREF(eager_v);
                                     }
                                     GraphEntryScope entry{true};
                                     NanoVector unsqueezed_shape;

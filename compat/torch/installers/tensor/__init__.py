@@ -1637,7 +1637,7 @@ def stack(tensors, dim=0, *, axis=None, out=None):
                 out.assign(eager)
                 return out
             return tag_stack(values, dim, eager)
-    if not is_meta_stack and 2 <= n <= 32:
+    if not is_meta_stack and n >= 2:
         first = values[0]
         if isinstance(first, jt.Var) and (
             first.placement_backend == 1
@@ -1652,9 +1652,10 @@ def stack(tensors, dim=0, *, axis=None, out=None):
                             for t in values)):
                 from jittor._runtime.dispatch import backend_op
                 res = None
-                if (all(t._storage_is_contiguous() for t in values)
+                if (n > 32
+                        or all(t._storage_is_contiguous() for t in values)
                         or (n >= 3 and nd == 1 and d == 1)):
-                    res = backend_op("cat_n")([t.unsqueeze(d) for t in values], d)
+                    res = backend_op("cat_n")(values, d, True)
                 elif n == 2 and nd <= 3:
                     res = backend_op("cat2")(values[0].unsqueeze(d), values[1].unsqueeze(d), d, False)
                 if res is not None:
