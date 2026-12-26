@@ -195,6 +195,26 @@ class TestImplicitGradOutputs(unittest.TestCase):
         g = torch.autograd.grad((x * 2).sum(), x)[0]
         np.testing.assert_allclose(g.numpy(), np.full(3, 2.0), rtol=1e-5)
 
+    def test_implicit_scalar_reuses_root_with_hook_and_double_backward(self):
+        from jittor.compat.torch.autograd import _vjp_term
+
+        x = torch.tensor(2.0, requires_grad=True)
+        y = x * x
+        y.register_hook(lambda grad: grad * 3)
+        self.assertIs(_vjp_term(y, None, create_graph=True), y)
+        g, = torch.autograd.grad(y, x, create_graph=True)
+        self.assertEqual(g.item(), 12.0)
+        self.assertEqual(torch.autograd.grad(g, x)[0].item(), 6.0)
+
+    def test_mixed_implicit_and_explicit_singleton_seeds(self):
+        x = torch.tensor(2.0, requires_grad=True)
+        seed = torch.tensor(3.0, requires_grad=True)
+        y = x * x
+        g, = torch.autograd.grad((y, y.reshape(1, 1), y), x,
+                                 (None, None, seed), create_graph=True)
+        self.assertEqual(g.item(), 20.0)
+        self.assertEqual(torch.autograd.grad(g, seed)[0].item(), 4.0)
+
     def test_several_scalar_outputs_are_summed_like_torch(self):
         x = jt.array(np.ones(3, dtype="float32"))
         x.requires_grad = True
