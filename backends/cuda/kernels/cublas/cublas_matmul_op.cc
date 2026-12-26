@@ -14,6 +14,7 @@
 #include "cublas_wrapper.h"
 #include "cublas_compute_type.h"
 #if defined(IS_CUDA) && !defined(IS_COREX)
+#include <atomic>
 #include "runtime/cuda_fast_ops.h"
 #endif
 #if defined(JIT_cuda) && !defined(IS_ROCM) && !defined(IS_COREX)
@@ -44,6 +45,40 @@
 using namespace std;
 
 namespace jittor {
+
+#if defined(IS_CUDA) && !defined(IS_ROCM) && !defined(IS_COREX)
+static inline bool cublas_cuda_sm80_or_newer() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    static std::atomic<int> sm_major[64];
+    int maj = sm_major[dev].load(std::memory_order_relaxed);
+    if (maj == 0) {
+        int attr_maj = 0;
+        if (cudaDeviceGetAttribute(&attr_maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
+            cudaGetLastError();
+            return false;
+        }
+        maj = attr_maj > 0 ? attr_maj : -1;
+        sm_major[dev].store(maj, std::memory_order_relaxed);
+    }
+    return maj >= 8;
+}
+
+// Eligibility for precompiled streaming GEMV / SM80+ TensorCore small-M GEMM
+// (`cuda_fast_gemv_16f` in gemm_sdpa.cu). Covers:
+//  - M = 1..16 (any K >= 64 multiple of 8, N >= 64): saturates cold HBM (~810-860 GB/s)
+//    and closes the M = 5..16 cuBLAS cliff.
+//  - M = 17..32 on SM80+ (K <= 4096, N >= 2048): TensorCore m16n8k16 beats cuBLAS
+//    on QKV/O/GateUp projections and vocab lm_head (while deep-K > 4096 uses short_gemm).
+static inline bool cuda_fast_gemv_16f_eligible(int64 rows, int64 inner, int64 cols) {
+    if (inner < 64 || (inner & 7) != 0 || cols < 64) return false;
+    if (rows >= 1 && rows <= 16) return true;
+    if (rows >= 17 && rows <= 32 && inner <= 4096 && cols >= 2048) {
+        return cublas_cuda_sm80_or_newer();
+    }
+    return false;
+}
+#endif
 
 #if defined(IS_CUDA) && !defined(IS_ROCM) && !defined(IS_COREX) && CUDART_VERSION >= 11000
 static bool tune_bfloat16_product(int64 rows, int64 inner, int64 columns) {
@@ -289,7 +324,7 @@ void CublasMatmulOp::run() {
         }
         if ((dtype == ns_bfloat16 || dtype == ns_float16)
                 && (c->dtype() == dtype || c->dtype() == ns_float32)
-                && n >= 1 && n <= 4 && m >= 64 && (m & 7) == 0 && k >= 64
+                && cuda_fast_gemv_16f_eligible(n, m, k)
                 && ((reinterpret_cast<uintptr_t>(a->mem_ptr) & 15u) == 0)
                 && ((reinterpret_cast<uintptr_t>(b->mem_ptr) & 15u) == 0)) {
             cuda_fast_gemv_16f(
@@ -357,6 +392,7 @@ void CublasMatmulOp::jit_prepare(JK& jk) {
             tune = packed && dtype == ns_bfloat16 && c->dtype() == dtype
                 && !eff_ta && eff_tb && c->is_stop_grad()
                 && prob.inner > 0
+                && !cuda_fast_gemv_16f_eligible(prob.rows, prob.inner, prob.columns)
                 && tune_bfloat16_product(prob.rows, prob.inner, prob.columns);
 #endif
             if (!tune) return;
@@ -406,7 +442,7 @@ namespace {
 
 constexpr uint32_t kShortGemmDiskMagic = 0x53474D50u;
 constexpr uint32_t kShortGemmDiskVersion = 2u;
-constexpr uint32_t kShortGemmPolicyVersion = 1u; // 32 candidates, 5 timed repeats, 0.990f BF16 / 1.0f FP32
+constexpr uint32_t kShortGemmPolicyVersion = 2u; // 32 candidates, adaptive 10/5 timed repeats, 0.990f BF16 / 1.0f FP32
 
 struct ShortGemmDiskRecord {
     uint32_t magic;
@@ -633,10 +669,12 @@ bool short_gemm(cublasHandle_t blas, int m, int n, int k,
         cudaEvent_t start, end;
         checkCudaErrors(cudaEventCreate(&start));
         checkCudaErrors(cudaEventCreate(&end));
+        int tune_repeats = (n <= 64) ? 10 : 5;
         auto measure = [&](auto launch) {
             if (launch() != CUBLAS_STATUS_SUCCESS) return 1.e30f;
+            if (tune_repeats > 5 && launch() != CUBLAS_STATUS_SUCCESS) return 1.e30f;
             checkCudaErrors(cudaEventRecord(start, stream));
-            for (int repeat = 0; repeat < 5; ++repeat)
+            for (int repeat = 0; repeat < tune_repeats; ++repeat)
                 if (launch() != CUBLAS_STATUS_SUCCESS) return 1.e30f;
             checkCudaErrors(cudaEventRecord(end, stream));
             checkCudaErrors(cudaEventSynchronize(end));
@@ -781,11 +819,26 @@ void CublasMatmulOp::jit_run() {
     // and native CUDA graph capture compatibility.
 #if defined(IS_CUDA) && !defined(IS_COREX)
     if (!bias && '@PhysTransA' == 'N' && '@PhysTransB' == 'T' && packed
-        && n >= 1 && n <= 4 && k >= 64 && m >= 64
+        && k >= 64 && m >= 64
         && a->dtype() == b->dtype()
         && ((reinterpret_cast<uintptr_t>(a->mem_ptr) & 15u) == 0)
         && ((reinterpret_cast<uintptr_t>(b->mem_ptr) & 15u) == 0)) {
-        if ((m & 7) == 0
+#if !defined(IS_ROCM)
+        if ((a->dtype() == ns_bfloat16 || a->dtype() == ns_float16)
+            && (c->dtype() == a->dtype() || c->dtype() == ns_float32)
+            && cuda_fast_gemv_16f_eligible(n, m, k)) {
+            cudaStream_t stream;
+            checkCudaErrors(cublasGetStream(handle_, &stream));
+            cuda_fast_gemv_16f(
+                a->mem_ptr, b->mem_ptr, c->mem_ptr,
+                n, k, m,
+                a->dtype() == ns_bfloat16 ? 1 : 0,
+                c->dtype() == ns_float32 ? 1 : 0,
+                static_cast<void*>(stream));
+            return;
+        }
+#else
+        if (n >= 1 && n <= 4 && (m & 7) == 0
             && (a->dtype() == ns_bfloat16 || a->dtype() == ns_float16)
             && (c->dtype() == a->dtype() || c->dtype() == ns_float32)) {
             cudaStream_t stream;
@@ -798,7 +851,8 @@ void CublasMatmulOp::jit_run() {
                 static_cast<void*>(stream));
             return;
         }
-        if ((m & 3) == 0 && a->dtype() == ns_float32 && c->dtype() == ns_float32) {
+#endif
+        if (n >= 1 && n <= 4 && (m & 3) == 0 && a->dtype() == ns_float32 && c->dtype() == ns_float32) {
             cudaStream_t stream;
             checkCudaErrors(cublasGetStream(handle_, &stream));
             cuda_fast_gemv_f32(

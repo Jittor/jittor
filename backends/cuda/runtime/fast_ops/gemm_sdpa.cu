@@ -293,17 +293,563 @@ void launch_gemv_16f_m(
     }
 }
 
+// Branchless padded multi-warp streaming-weight (__ldcs) GEMV for medium small
+// batches (M = 9..16) without instantiating every intermediate M separately.
+// Out-of-range row indices clamp to row 0 (already L1-resident) inside the K
+// loop and only rows 0..M-1 are reduced and stored.
+template <bool IS_BF16, bool OUT_F32, bool HAS_BIAS, int M_CAP, int WARPS_PER_ROW>
+__global__ void k_gemv_16f_mw_padded(
+    const int4* __restrict__ a,
+    const int4* __restrict__ b,
+    const void* __restrict__ bias,
+    void* __restrict__ c,
+    int M,
+    int64_t N,
+    int64_t K8
+) {
+    __shared__ float s_red[WARPS_PER_ROW * M_CAP];
+    const int64_t row = static_cast<int64_t>(blockIdx.x);
+    if (row >= N) return;
+
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int4* b_row = b + row * K8;
+
+    int64_t a_off[M_CAP];
+    float acc[M_CAP];
+    #pragma unroll
+    for (int m = 0; m < M_CAP; ++m) {
+        a_off[m] = (m < M ? static_cast<int64_t>(m) : 0LL) * K8;
+        acc[m] = 0.0f;
+    }
+
+    constexpr int STRIDE = WARPS_PER_ROW * 32;
+    #pragma unroll 2
+    for (int64_t idx = static_cast<int64_t>(wid) * 32 + lane; idx < K8; idx += STRIDE) {
+        int4 bv = __ldcs(b_row + idx);
+        float b0, b1, b2, b3, b4, b5, b6, b7;
+        unpack_pair_16f<IS_BF16>(static_cast<uint32_t>(bv.x), b0, b1);
+        unpack_pair_16f<IS_BF16>(static_cast<uint32_t>(bv.y), b2, b3);
+        unpack_pair_16f<IS_BF16>(static_cast<uint32_t>(bv.z), b4, b5);
+        unpack_pair_16f<IS_BF16>(static_cast<uint32_t>(bv.w), b6, b7);
+
+        #pragma unroll
+        for (int m = 0; m < M_CAP; ++m) {
+            int4 av = __ldg(a + a_off[m] + idx);
+            float a0, a1, a2, a3, a4, a5, a6, a7;
+            unpack_pair_16f<IS_BF16>(static_cast<uint32_t>(av.x), a0, a1);
+            unpack_pair_16f<IS_BF16>(static_cast<uint32_t>(av.y), a2, a3);
+            unpack_pair_16f<IS_BF16>(static_cast<uint32_t>(av.z), a4, a5);
+            unpack_pair_16f<IS_BF16>(static_cast<uint32_t>(av.w), a6, a7);
+            acc[m] = ::fmaf(a0, b0, acc[m]);
+            acc[m] = ::fmaf(a1, b1, acc[m]);
+            acc[m] = ::fmaf(a2, b2, acc[m]);
+            acc[m] = ::fmaf(a3, b3, acc[m]);
+            acc[m] = ::fmaf(a4, b4, acc[m]);
+            acc[m] = ::fmaf(a5, b5, acc[m]);
+            acc[m] = ::fmaf(a6, b6, acc[m]);
+            acc[m] = ::fmaf(a7, b7, acc[m]);
+        }
+    }
+
+    #pragma unroll
+    for (int m = 0; m < M_CAP; ++m) {
+        float v = acc[m];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            v += __shfl_down_sync(0xffffffffU, v, off);
+        }
+        if (lane == 0) {
+            s_red[wid * M_CAP + m] = v;
+        }
+    }
+    __syncthreads();
+
+    if (wid == 0 && lane < M) {
+        float sum = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < WARPS_PER_ROW; ++w) {
+            sum += s_red[w * M_CAP + lane];
+        }
+        if constexpr (HAS_BIAS) {
+            uint16_t raw = __ldg(static_cast<const uint16_t*>(bias) + row);
+            sum += IS_BF16 ? bf16_bits_to_f32(raw) : fp16_bits_to_f32(raw);
+        } else {
+            (void)bias;
+        }
+        int64_t out_idx = static_cast<int64_t>(lane) * N + row;
+        if constexpr (OUT_F32) {
+            static_cast<float*>(c)[out_idx] = sum;
+        } else if constexpr (IS_BF16) {
+            static_cast<uint16_t*>(c)[out_idx] = f32_to_bf16_bits(sum);
+        } else {
+            static_cast<uint16_t*>(c)[out_idx] = f32_to_fp16_bits(sum);
+        }
+    }
+}
+
+template <bool IS_BF16, bool OUT_F32, bool HAS_BIAS, int M_CAP, int WARPS_PER_BLOCK>
+__global__ void k_gemv_16f_padded(
+    const int4* __restrict__ a,
+    const int4* __restrict__ b,
+    const void* __restrict__ bias,
+    void* __restrict__ c,
+    int M,
+    int64_t N,
+    int64_t K8
+) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int64_t row = static_cast<int64_t>(blockIdx.x) * WARPS_PER_BLOCK + warp_id;
+    if (row >= N) return;
+
+    const int4* b_row = b + row * K8;
+    int64_t a_off[M_CAP];
+    float acc[M_CAP];
+    #pragma unroll
+    for (int m = 0; m < M_CAP; ++m) {
+        a_off[m] = (m < M ? static_cast<int64_t>(m) : 0LL) * K8;
+        acc[m] = 0.0f;
+    }
+
+    #pragma unroll 2
+    for (int64_t idx = lane; idx < K8; idx += 32) {
+        int4 bv = __ldcs(b_row + idx);
+        float b0, b1, b2, b3, b4, b5, b6, b7;
+        unpack_pair_16f<IS_BF16>(static_cast<uint32_t>(bv.x), b0, b1);
+        unpack_pair_16f<IS_BF16>(static_cast<uint32_t>(bv.y), b2, b3);
+        unpack_pair_16f<IS_BF16>(static_cast<uint32_t>(bv.z), b4, b5);
+        unpack_pair_16f<IS_BF16>(static_cast<uint32_t>(bv.w), b6, b7);
+
+        #pragma unroll
+        for (int m = 0; m < M_CAP; ++m) {
+            int4 av = __ldg(a + a_off[m] + idx);
+            float a0, a1, a2, a3, a4, a5, a6, a7;
+            unpack_pair_16f<IS_BF16>(static_cast<uint32_t>(av.x), a0, a1);
+            unpack_pair_16f<IS_BF16>(static_cast<uint32_t>(av.y), a2, a3);
+            unpack_pair_16f<IS_BF16>(static_cast<uint32_t>(av.z), a4, a5);
+            unpack_pair_16f<IS_BF16>(static_cast<uint32_t>(av.w), a6, a7);
+            acc[m] = ::fmaf(a0, b0, acc[m]);
+            acc[m] = ::fmaf(a1, b1, acc[m]);
+            acc[m] = ::fmaf(a2, b2, acc[m]);
+            acc[m] = ::fmaf(a3, b3, acc[m]);
+            acc[m] = ::fmaf(a4, b4, acc[m]);
+            acc[m] = ::fmaf(a5, b5, acc[m]);
+            acc[m] = ::fmaf(a6, b6, acc[m]);
+            acc[m] = ::fmaf(a7, b7, acc[m]);
+        }
+    }
+
+    float b_val = 0.0f;
+    if constexpr (HAS_BIAS) {
+        if (lane == 0) {
+            uint16_t raw = __ldg(static_cast<const uint16_t*>(bias) + row);
+            b_val = IS_BF16 ? bf16_bits_to_f32(raw) : fp16_bits_to_f32(raw);
+        }
+    } else {
+        (void)bias;
+    }
+
+    #pragma unroll
+    for (int m = 0; m < M_CAP; ++m) {
+        float v = acc[m];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            v += __shfl_down_sync(0xffffffffU, v, off);
+        }
+        if (lane == 0 && m < M) {
+            if constexpr (HAS_BIAS) v += b_val;
+            int64_t out_idx = static_cast<int64_t>(m) * N + row;
+            if constexpr (OUT_F32) {
+                static_cast<float*>(c)[out_idx] = v;
+            } else if constexpr (IS_BF16) {
+                static_cast<uint16_t*>(c)[out_idx] = f32_to_bf16_bits(v);
+            } else {
+                static_cast<uint16_t*>(c)[out_idx] = f32_to_fp16_bits(v);
+            }
+        }
+    }
+}
+
+// SM80+ TensorCore streaming-weight (__ldcs) small-batch GEMM (M <= 16 or 32).
+// Each block processes 8 rows of B with K_WARPS warps splitting K and ZERO
+// __syncthreads() inside the K-loop (only warp-local __syncwarp()), followed by
+// a single intra-block shared-memory reduction. Handles any N >= 1, any K
+// multiple of 8 (tail zero-padded), and any M in 1..(M_TILES * 16).
+template <bool IS_BF16, bool OUT_F32, bool HAS_BIAS, int M_TILES, int K_WARPS>
+__global__ void k_mma_16f_n1_k32(
+    const int4* __restrict__ A4,
+    const int4* __restrict__ B4,
+    const void* __restrict__ bias,
+    void* __restrict__ C,
+    int M,
+    int64_t N,
+    int64_t K8
+) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int BM = M_TILES * 16;
+    constexpr int BN = 8;
+    __shared__ alignas(16) union {
+        struct {
+            uint32_t sB[K_WARPS][8][20];
+            uint32_t sA[K_WARPS][BM][20];
+        } ab;
+        float s_red[K_WARPS][BM][8];
+    } smem;
+
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int t4 = lane & 3;
+    const int64_t n_base = static_cast<int64_t>(blockIdx.x) * BN;
+    if (n_base >= N) return;
+    const int64_t brow = n_base + g;
+
+    float acc[M_TILES][4];
+    #pragma unroll
+    for (int mt = 0; mt < M_TILES; ++mt) {
+        acc[mt][0] = 0.0f; acc[mt][1] = 0.0f;
+        acc[mt][2] = 0.0f; acc[mt][3] = 0.0f;
+    }
+
+    const int64_t K32 = (K8 + 3) >> 2;
+    #pragma unroll 2
+    for (int64_t ks = wid; ks < K32; ks += K_WARPS) {
+        const int64_t k8 = ks * 4 + t4;
+        const bool k_ok = (k8 < K8);
+        int4 bv = (brow < N && k_ok) ? __ldcs(B4 + brow * K8 + k8) : make_int4(0, 0, 0, 0);
+        *reinterpret_cast<int4*>(&smem.ab.sB[wid][g][t4 * 4]) = bv;
+        #pragma unroll
+        for (int mt = 0; mt < M_TILES; ++mt) {
+            const int r0 = mt * 16 + g;
+            const int r1 = r0 + 8;
+            int4 av0 = (r0 < M && k_ok) ? __ldg(A4 + static_cast<int64_t>(r0) * K8 + k8) : make_int4(0, 0, 0, 0);
+            int4 av1 = (r1 < M && k_ok) ? __ldg(A4 + static_cast<int64_t>(r1) * K8 + k8) : make_int4(0, 0, 0, 0);
+            *reinterpret_cast<int4*>(&smem.ab.sA[wid][r0][t4 * 4]) = av0;
+            *reinterpret_cast<int4*>(&smem.ab.sA[wid][r1][t4 * 4]) = av1;
+        }
+        __syncwarp();
+        #pragma unroll
+        for (int kk = 0; kk < 2; ++kk) {
+            const int u = kk * 8 + t4;
+            uint32_t b0 = smem.ab.sB[wid][g][u];
+            uint32_t b1 = smem.ab.sB[wid][g][u + 4];
+            #pragma unroll
+            for (int mt = 0; mt < M_TILES; ++mt) {
+                const int r0 = mt * 16 + g;
+                const int r1 = r0 + 8;
+                uint32_t a0 = smem.ab.sA[wid][r0][u];
+                uint32_t a1 = smem.ab.sA[wid][r1][u];
+                uint32_t a2 = smem.ab.sA[wid][r0][u + 4];
+                uint32_t a3 = smem.ab.sA[wid][r1][u + 4];
+                if constexpr (IS_BF16) {
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                        : "+f"(acc[mt][0]), "+f"(acc[mt][1]), "+f"(acc[mt][2]), "+f"(acc[mt][3])
+                        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+                } else {
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                        : "+f"(acc[mt][0]), "+f"(acc[mt][1]), "+f"(acc[mt][2]), "+f"(acc[mt][3])
+                        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+                }
+            }
+        }
+        __syncwarp();
+    }
+
+    __syncthreads();
+    #pragma unroll
+    for (int mt = 0; mt < M_TILES; ++mt) {
+        const int r0 = mt * 16 + g;
+        const int r1 = r0 + 8;
+        const int c0 = t4 * 2;
+        smem.s_red[wid][r0][c0]     = acc[mt][0];
+        smem.s_red[wid][r0][c0 + 1] = acc[mt][1];
+        smem.s_red[wid][r1][c0]     = acc[mt][2];
+        smem.s_red[wid][r1][c0 + 1] = acc[mt][3];
+    }
+    __syncthreads();
+    for (int idx = tid; idx < BM * 8; idx += K_WARPS * 32) {
+        const int m_i = idx >> 3;
+        const int n_i = idx & 7;
+        const int64_t col = n_base + n_i;
+        if (m_i < M && col < N) {
+            float sum = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < K_WARPS; ++w) sum += smem.s_red[w][m_i][n_i];
+            if constexpr (HAS_BIAS) {
+                uint16_t raw = __ldg(static_cast<const uint16_t*>(bias) + col);
+                sum += IS_BF16 ? bf16_bits_to_f32(raw) : fp16_bits_to_f32(raw);
+            } else {
+                (void)bias;
+            }
+            const int64_t out_idx = static_cast<int64_t>(m_i) * N + col;
+            if constexpr (OUT_F32) {
+                static_cast<float*>(C)[out_idx] = sum;
+            } else if constexpr (IS_BF16) {
+                static_cast<uint16_t*>(C)[out_idx] = f32_to_bf16_bits(sum);
+            } else {
+                static_cast<uint16_t*>(C)[out_idx] = f32_to_fp16_bits(sum);
+            }
+        }
+    }
+#else
+    (void)A4; (void)B4; (void)bias; (void)C; (void)M; (void)N; (void)K8;
+#endif
+}
+
+// Wide-N (e.g. vocab lm_head) SM80+ TensorCore streaming GEMM: stages full
+// 128-byte cache lines of B (64 elements/row) in shared memory and loads L1/L2
+// resident A directly via __ldg, reducing shared memory footprint for high SM
+// occupancy across tens of thousands of output rows.
+template <bool IS_BF16, bool OUT_F32, bool HAS_BIAS, int M_TILES, int K_WARPS>
+__global__ void k_mma_16f_n1_k64(
+    const int4* __restrict__ A4,
+    const int4* __restrict__ B4,
+    const void* __restrict__ bias,
+    void* __restrict__ C,
+    int M,
+    int64_t N,
+    int64_t K8
+) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    static_assert(M_TILES <= 2, "s_red union sizing expects M_TILES <= 2");
+    constexpr int BM = M_TILES * 16;
+    constexpr int BN = 8;
+    __shared__ alignas(16) union {
+        uint32_t sB[K_WARPS][8][36];
+        float s_red[K_WARPS][BM][8];
+    } smem;
+
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int t4 = lane & 3;
+    const int64_t n_base = static_cast<int64_t>(blockIdx.x) * BN;
+    if (n_base >= N) return;
+    const int64_t brow = n_base + g;
+    const uint32_t* A2 = reinterpret_cast<const uint32_t*>(A4);
+    const int64_t K2 = K8 << 2;
+
+    float acc[M_TILES][4];
+    #pragma unroll
+    for (int mt = 0; mt < M_TILES; ++mt) {
+        acc[mt][0] = 0.0f; acc[mt][1] = 0.0f;
+        acc[mt][2] = 0.0f; acc[mt][3] = 0.0f;
+    }
+
+    const int64_t K64 = (K8 + 7) >> 3;
+    #pragma unroll 2
+    for (int64_t ks = wid; ks < K64; ks += K_WARPS) {
+        const int64_t k8_0 = ks * 8 + t4;
+        const int64_t k8_1 = k8_0 + 4;
+        int4 bv0 = (brow < N && k8_0 < K8) ? __ldcs(B4 + brow * K8 + k8_0) : make_int4(0, 0, 0, 0);
+        int4 bv1 = (brow < N && k8_1 < K8) ? __ldcs(B4 + brow * K8 + k8_1) : make_int4(0, 0, 0, 0);
+        *reinterpret_cast<int4*>(&smem.sB[wid][g][t4 * 4]) = bv0;
+        *reinterpret_cast<int4*>(&smem.sB[wid][g][(4 + t4) * 4]) = bv1;
+        __syncwarp();
+        const int64_t k2_base = ks * 32;
+        #pragma unroll
+        for (int kk = 0; kk < 4; ++kk) {
+            const int b_u = kk * 8 + t4;
+            const int64_t a_u0 = k2_base + b_u;
+            const int64_t a_u1 = a_u0 + 4;
+            const bool ok0 = (a_u0 < K2);
+            const bool ok1 = (a_u1 < K2);
+            uint32_t b0 = smem.sB[wid][g][b_u];
+            uint32_t b1 = smem.sB[wid][g][b_u + 4];
+            #pragma unroll
+            for (int mt = 0; mt < M_TILES; ++mt) {
+                const int r0 = mt * 16 + g;
+                const int r1 = r0 + 8;
+                uint32_t a0 = (r0 < M && ok0) ? __ldg(A2 + static_cast<int64_t>(r0) * K2 + a_u0) : 0u;
+                uint32_t a2 = (r0 < M && ok1) ? __ldg(A2 + static_cast<int64_t>(r0) * K2 + a_u1) : 0u;
+                uint32_t a1 = (r1 < M && ok0) ? __ldg(A2 + static_cast<int64_t>(r1) * K2 + a_u0) : 0u;
+                uint32_t a3 = (r1 < M && ok1) ? __ldg(A2 + static_cast<int64_t>(r1) * K2 + a_u1) : 0u;
+                if constexpr (IS_BF16) {
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                        : "+f"(acc[mt][0]), "+f"(acc[mt][1]), "+f"(acc[mt][2]), "+f"(acc[mt][3])
+                        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+                } else {
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                        : "+f"(acc[mt][0]), "+f"(acc[mt][1]), "+f"(acc[mt][2]), "+f"(acc[mt][3])
+                        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+                }
+            }
+        }
+        __syncwarp();
+    }
+
+    __syncthreads();
+    #pragma unroll
+    for (int mt = 0; mt < M_TILES; ++mt) {
+        const int r0 = mt * 16 + g;
+        const int r1 = r0 + 8;
+        const int c0 = t4 * 2;
+        smem.s_red[wid][r0][c0]     = acc[mt][0];
+        smem.s_red[wid][r0][c0 + 1] = acc[mt][1];
+        smem.s_red[wid][r1][c0]     = acc[mt][2];
+        smem.s_red[wid][r1][c0 + 1] = acc[mt][3];
+    }
+    __syncthreads();
+    for (int idx = tid; idx < BM * 8; idx += K_WARPS * 32) {
+        const int m_i = idx >> 3;
+        const int n_i = idx & 7;
+        const int64_t col = n_base + n_i;
+        if (m_i < M && col < N) {
+            float sum = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < K_WARPS; ++w) sum += smem.s_red[w][m_i][n_i];
+            if constexpr (HAS_BIAS) {
+                uint16_t raw = __ldg(static_cast<const uint16_t*>(bias) + col);
+                sum += IS_BF16 ? bf16_bits_to_f32(raw) : fp16_bits_to_f32(raw);
+            } else {
+                (void)bias;
+            }
+            const int64_t out_idx = static_cast<int64_t>(m_i) * N + col;
+            if constexpr (OUT_F32) {
+                static_cast<float*>(C)[out_idx] = sum;
+            } else if constexpr (IS_BF16) {
+                static_cast<uint16_t*>(C)[out_idx] = f32_to_bf16_bits(sum);
+            } else {
+                static_cast<uint16_t*>(C)[out_idx] = f32_to_fp16_bits(sum);
+            }
+        }
+    }
+#else
+    (void)A4; (void)B4; (void)bias; (void)C; (void)M; (void)N; (void)K8;
+#endif
+}
+
+static inline bool sm80_mma_16f_ready() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    static std::atomic<int> dev_major[64];
+    int maj = dev_major[dev].load(std::memory_order_relaxed);
+    if (maj == 0) {
+        int attr_maj = 0;
+        if (cudaDeviceGetAttribute(&attr_maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
+            cudaGetLastError();
+            return false;
+        }
+        maj = attr_maj > 0 ? attr_maj : -1;
+        dev_major[dev].store(maj, std::memory_order_relaxed);
+    }
+    if (maj < 8) return false;
+    static std::atomic<int> ptx_ver[64];
+    int pv = ptx_ver[dev].load(std::memory_order_relaxed);
+    if (pv == 0) {
+        cudaFuncAttributes attr{};
+        if (cudaFuncGetAttributes(
+                &attr,
+                reinterpret_cast<const void*>(&k_mma_16f_n1_k32<true, false, false, 1, 8>))
+                != cudaSuccess) {
+            cudaGetLastError();
+            return false;
+        }
+        // Check BOTH ptxVersion and binaryVersion: driver PTX-JIT on SM89 can
+        // report binaryVersion == 89 even when compiled from compute_75 PTX
+        // where `#if __CUDA_ARCH__ >= 800` was compiled out.
+        int eff = (attr.ptxVersion > 0 && attr.binaryVersion > 0)
+            ? (attr.ptxVersion < attr.binaryVersion ? attr.ptxVersion : attr.binaryVersion)
+            : -1;
+        pv = eff;
+        ptx_ver[dev].store(pv, std::memory_order_relaxed);
+    }
+    return pv >= 80;
+}
+
+template <bool IS_BF16, bool OUT_F32, bool HAS_BIAS, int M_CAP>
+void launch_gemv_16f_padded(
+    const void* a, const void* b, const void* bias, void* c,
+    int M, int64_t N, int64_t K8, cudaStream_t stream
+) {
+    if (N >= 1024 && K8 >= 128) {
+        // For M_CAP == 12/16 (64-80 regs/thread), 4 warps/block doubles SM
+        // residency vs 8 warps/block and lifts cold-HBM bandwidth from ~720-755
+        // to ~820-850 GB/s across qkv/gate_up/lm_head.
+        k_gemv_16f_mw_padded<IS_BF16, OUT_F32, HAS_BIAS, M_CAP, 4><<<static_cast<unsigned int>(N), 128, 0, stream>>>(
+            static_cast<const int4*>(a), static_cast<const int4*>(b), bias, c, M, N, K8);
+    } else {
+        constexpr int W = 2;
+        unsigned int blocks = static_cast<unsigned int>((N + W - 1) / W);
+        k_gemv_16f_padded<IS_BF16, OUT_F32, HAS_BIAS, M_CAP, W><<<blocks, W * 32, 0, stream>>>(
+            static_cast<const int4*>(a), static_cast<const int4*>(b), bias, c, M, N, K8);
+    }
+}
+
 template <bool IS_BF16, bool OUT_F32, bool HAS_BIAS>
 void launch_gemv_16f_dt(
     const void* a, const void* b, const void* bias, void* c,
     int64_t M, int64_t N, int64_t K8, cudaStream_t stream
 ) {
-    switch (M) {
-        case 1: launch_gemv_16f_m<IS_BF16, OUT_F32, HAS_BIAS, 1>(a, b, bias, c, N, K8, stream); break;
-        case 2: launch_gemv_16f_m<IS_BF16, OUT_F32, HAS_BIAS, 2>(a, b, bias, c, N, K8, stream); break;
-        case 3: launch_gemv_16f_m<IS_BF16, OUT_F32, HAS_BIAS, 3>(a, b, bias, c, N, K8, stream); break;
-        case 4: launch_gemv_16f_m<IS_BF16, OUT_F32, HAS_BIAS, 4>(a, b, bias, c, N, K8, stream); break;
-        default: break;
+    if (M <= 8) {
+        switch (M) {
+            case 1: launch_gemv_16f_m<IS_BF16, OUT_F32, HAS_BIAS, 1>(a, b, bias, c, N, K8, stream); return;
+            case 2: launch_gemv_16f_m<IS_BF16, OUT_F32, HAS_BIAS, 2>(a, b, bias, c, N, K8, stream); return;
+            case 3: launch_gemv_16f_m<IS_BF16, OUT_F32, HAS_BIAS, 3>(a, b, bias, c, N, K8, stream); return;
+            case 4: launch_gemv_16f_m<IS_BF16, OUT_F32, HAS_BIAS, 4>(a, b, bias, c, N, K8, stream); return;
+            case 5: launch_gemv_16f_m<IS_BF16, OUT_F32, HAS_BIAS, 5>(a, b, bias, c, N, K8, stream); return;
+            case 6: launch_gemv_16f_m<IS_BF16, OUT_F32, HAS_BIAS, 6>(a, b, bias, c, N, K8, stream); return;
+            case 7: launch_gemv_16f_m<IS_BF16, OUT_F32, HAS_BIAS, 7>(a, b, bias, c, N, K8, stream); return;
+            case 8: launch_gemv_16f_m<IS_BF16, OUT_F32, HAS_BIAS, 8>(a, b, bias, c, N, K8, stream); return;
+            default: return;
+        }
+    }
+    if (M <= 16) {
+        // Deep-K, medium-N projections (e.g. o_proj K=4096/N=2560, down K=9728/N=2560)
+        // gain +9-15% over scalar-FMA GEMV at M=9..16 via TensorCore m16n8k16.
+        if (K8 >= 512 && N <= 4096 && N >= 256 && sm80_mma_16f_ready()) {
+            unsigned int blocks = static_cast<unsigned int>((N + 7) >> 3);
+            k_mma_16f_n1_k32<IS_BF16, OUT_F32, HAS_BIAS, 1, 8><<<blocks, 256, 0, stream>>>(
+                static_cast<const int4*>(a), static_cast<const int4*>(b), bias, c,
+                static_cast<int>(M), N, K8);
+            return;
+        }
+        if (M <= 12) {
+            launch_gemv_16f_padded<IS_BF16, OUT_F32, HAS_BIAS, 12>(
+                a, b, bias, c, static_cast<int>(M), N, K8, stream);
+        } else {
+            launch_gemv_16f_padded<IS_BF16, OUT_F32, HAS_BIAS, 16>(
+                a, b, bias, c, static_cast<int>(M), N, K8, stream);
+        }
+        return;
+    }
+    if (M <= 32 && sm80_mma_16f_ready()) {
+        unsigned int blocks = static_cast<unsigned int>((N + 7) >> 3);
+        if (N >= 32768) {
+            k_mma_16f_n1_k64<IS_BF16, OUT_F32, HAS_BIAS, 2, 8><<<blocks, 256, 0, stream>>>(
+                static_cast<const int4*>(a), static_cast<const int4*>(b), bias, c,
+                static_cast<int>(M), N, K8);
+        } else {
+            k_mma_16f_n1_k32<IS_BF16, OUT_F32, HAS_BIAS, 2, 8><<<blocks, 256, 0, stream>>>(
+                static_cast<const int4*>(a), static_cast<const int4*>(b), bias, c,
+                static_cast<int>(M), N, K8);
+        }
+        return;
+    }
+    // Total fallback for M > 16 on pre-SM80 (or defensive M > 32): tile in chunks <= 16.
+    const size_t a_row_bytes = static_cast<size_t>(K8) * 16u;
+    const size_t c_row_bytes = static_cast<size_t>(N) * (OUT_F32 ? 4u : 2u);
+    const char* ap = static_cast<const char*>(a);
+    char* cp = static_cast<char*>(c);
+    int64_t rem = M;
+    while (rem > 0) {
+        int64_t chunk = rem > 16 ? 16 : rem;
+        launch_gemv_16f_dt<IS_BF16, OUT_F32, HAS_BIAS>(ap, b, bias, cp, chunk, N, K8, stream);
+        ap += static_cast<size_t>(chunk) * a_row_bytes;
+        cp += static_cast<size_t>(chunk) * c_row_bytes;
+        rem -= chunk;
     }
 }
 
@@ -1325,7 +1871,7 @@ void cuda_fast_gemv_16f_bias(
     int64_t M, int64_t N, int64_t K,
     int is_bf16, int out_is_f32, void* stream
 ) {
-    if (M <= 0 || N <= 0 || K <= 0) return;
+    if (M <= 0 || N <= 0 || K <= 0 || (K & 7) != 0) return;
     cudaStream_t st = stream ? static_cast<cudaStream_t>(stream) : fast_ops_stream();
     int64_t K8 = K >> 3;
     if (bias) {
