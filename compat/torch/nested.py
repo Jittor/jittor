@@ -5,6 +5,7 @@ from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 import numpy as np
 from typing import Any, cast
 import jittor as jt
+from jittor_core import Var as _NativeVar
 from ..diagnostics import EXPECTED, swallowed
 from .tensor_state import get_tensor_state, compatibility_owner
 
@@ -52,10 +53,17 @@ class _NestedTensor:
 
     is_nested = True
 
-    def __init__(self, tensors, ragged_idx=None):
+    def __init__(self, tensors, ragged_idx=None, *, dtype=None, device=None):
         if len(tensors) == 0:
             raise ValueError("nested tensor requires at least one tensor")
-        self._tensors = [t if isinstance(t, jt.Var) else jt.array(t) for t in tensors]
+        owner = compatibility_owner(jt)
+        # Use the frontend's dtype inference and placement for Python rows.
+        # Keep existing Tensor rows and their gradient edges when possible.
+        self._tensors = [
+            t if isinstance(t, jt.Var) and dtype is None and device is None
+            else owner.as_tensor(t, dtype=dtype, device=device)
+            for t in tensors
+        ]
         sample_dim = int(self._tensors[0].ndim)
         self._ragged_idx = 1 if ragged_idx is None else int(ragged_idx)
         if not (1 <= self._ragged_idx <= sample_dim):
@@ -68,13 +76,12 @@ class _NestedTensor:
         offs = [0]
         for length in lengths:
             offs.append(offs[-1] + length)
-        owner = compatibility_owner(jt)
         self._offsets = owner.tensor(offs, dtype=owner.int64, device=self._values.device)
         self._lengths = None
 
     @classmethod
-    def from_tensors(cls, tensors, ragged_idx=None):
-        return cls(list(tensors), ragged_idx=ragged_idx)
+    def from_tensors(cls, tensors, ragged_idx=None, *, dtype=None, device=None):
+        return cls(list(tensors), ragged_idx=ragged_idx, dtype=dtype, device=device)
 
     @classmethod
     def from_jagged(cls, values, offsets, ragged_idx=None, lengths=None):
@@ -361,6 +368,20 @@ class _NestedTensor:
 def _rebuild_nested_tensor(encoded_tensors, ragged_idx):
     tensors = [_rebuild_var_from_numpy(arr, dtype_str) for arr, dtype_str in encoded_tensors]
     return _NestedTensor.from_tensors(tensors, ragged_idx=ragged_idx)
+
+
+class _TensorIdentityMeta(type):
+    # A ragged shape cannot be stored in a dense VarHolder. Recognize the
+    # packed representation only at the public Tensor root, never through
+    # an inherited check on Parameter or a user-defined Tensor subclass.
+    def __instancecheck__(cls, instance):
+        if cls.__base__ is _NativeVar and issubclass(type(instance), _NestedTensor):
+            return True
+        return type.__instancecheck__(cls, instance)
+
+    def __subclasscheck__(cls, subclass):
+        return (type.__subclasscheck__(cls, subclass) or
+                (cls.__base__ is _NativeVar and issubclass(subclass, _NestedTensor)))
 
 
 def nested_tensor_type():
