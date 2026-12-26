@@ -200,6 +200,15 @@ def _run_in_frontend(fn, *args, **kwargs):
         return fn(*args, **kwargs)
 
 
+def _run_in_frontend_like(like, fn, *args, **kwargs):
+    from . import jt
+    from ...frontend import tensor_frontend
+    from ...tensor_state import compatibility_owner
+    target = compatibility_owner(jt)
+    with tensor_frontend(target.Var, like=like, default_placement=False):
+        return fn(*args, **kwargs)
+
+
 _CUDA_EAGER_DOT = None
 _DOT_BOUND = False
 
@@ -259,14 +268,681 @@ def _same_device(a, b):
     return str(da) == str(db)
 
 
+_EINSUM_PLAN_CACHE = {}
+_EINSUM_FALLBACK = [None]
+_TENSORDOT_FALLBACK = [None]
+_LINALG_AC_STATE = [None]
+_LINALG_NS = [None]
+_LINALG_VAR_TYPE = [None]
+_LINALG_FLOAT_DTYPES = frozenset(("float32", "float16", "bfloat16"))
+_LINALG_ALL_FLOAT_DTYPES = frozenset(("float32", "float16", "bfloat16", "float64"))
+_LINALG_16F_DTYPES = frozenset(("float16", "bfloat16"))
+_LINALG_FAST_DTYPES = frozenset(("float32", "float16", "bfloat16", "float64", "int32", "int64"))
+_LINALG_DT_CACHE = {}
+
+
+def _linalg_fast_ready():
+    ac = _LINALG_AC_STATE[0]
+    if ac is None:
+        from . import jt
+        from ...amp import _autocast_state as ac
+        from ...context import get_install_context
+        _LINALG_AC_STATE[0] = ac
+        ns = get_install_context(jt).target_namespace
+        _LINALG_NS[0] = ns
+        _LINALG_VAR_TYPE[0] = getattr(ns, "Var", jt.Var)
+    ns = _LINALG_NS[0]
+    return ac, _LINALG_VAR_TYPE[0], getattr(ns, "matmul", None) or ns.Var.matmul
+
+
+def _linalg_dt_name(dt):
+    if type(dt) is str:
+        return dt
+    try:
+        s = _LINALG_DT_CACHE.get(dt)
+    except TypeError:
+        return _canonical_dtype_name(dt)
+    if s is None:
+        s = _canonical_dtype_name(dt)
+        if len(_LINALG_DT_CACHE) < 64:
+            _LINALG_DT_CACHE[dt] = s
+    return s
+
+
+def _compile_einsum_plan(equation, ndims):
+    """Compile common 1- and 2-operand string einsum equations into direct tensor plans."""
+    eq = equation.replace(" ", "")
+    if "." in eq:
+        return None
+    if "->" in eq:
+        parts = eq.split("->")
+        if len(parts) != 2:
+            return None
+        lhs, out_sub = parts
+        explicit = True
+    else:
+        lhs, out_sub = eq, None
+        explicit = False
+    in_subs = lhs.split(",")
+    n_ops = len(in_subs)
+    if n_ops != len(ndims) or n_ops not in (1, 2):
+        return None
+    for sub, nd in zip(in_subs, ndims):
+        if len(sub) != nd:
+            return None
+        for ch in sub:
+            if not ("a" <= ch <= "z" or "A" <= ch <= "Z"):
+                return None
+        if len(set(sub)) != nd:
+            return None  # repeated label within an operand -> native fallback
+    if explicit:
+        if len(set(out_sub)) != len(out_sub):
+            return None
+        all_in = set("".join(in_subs))
+        for ch in out_sub:
+            if ch not in all_in:
+                return None
+    else:
+        counts = {}
+        for sub in in_subs:
+            for ch in sub:
+                counts[ch] = counts.get(ch, 0) + 1
+        out_sub = "".join(sorted(ch for ch, c in counts.items() if c == 1))
+
+    if n_ops == 1:
+        sa = in_subs[0]
+        if out_sub == sa:
+            return ("u_id",)
+        if len(out_sub) == len(sa):
+            perm = tuple(sa.index(ch) for ch in out_sub)
+            return ("u_perm", perm)
+        out_set = set(out_sub)
+        sum_dims = tuple(i for i, ch in enumerate(sa) if ch not in out_set)
+        rem = [ch for ch in sa if ch in out_set]
+        perm = tuple(rem.index(ch) for ch in out_sub)
+        if perm == tuple(range(len(rem))):
+            perm = None
+        return ("u_sum", sum_dims, perm)
+
+    sa, sb = in_subs
+    set_a, set_b, set_o = set(sa), set(sb), set(out_sub)
+    # Any axis private to A or B that is summed out -> fallback to native
+    for ch in set_a - set_b:
+        if ch not in set_o:
+            return None
+    for ch in set_b - set_a:
+        if ch not in set_o:
+            return None
+
+    batch = [ch for ch in out_sub if ch in set_a and ch in set_b]
+    free_a = [ch for ch in out_sub if ch in set_a and ch not in set_b]
+    free_b = [ch for ch in out_sub if ch in set_b and ch not in set_a]
+    contract = [ch for ch in sa if ch in set_b and ch not in set_o]
+
+    # Exact shape equality checks needed for all shared labels (batch + contract)
+    eq_pairs = tuple((sa.index(ch), sb.index(ch)) for ch in sa if ch in set_b)
+
+    if not contract:
+        if len(sa) == 1 and len(sb) == 1 and out_sub == sa + sb:
+            return ("outer", eq_pairs)
+        if sa == sb and out_sub == sa:
+            return ("mul_same", eq_pairs)
+        return None
+
+    if not batch and not free_a and not free_b:
+        if len(sa) == 1 and len(sb) == 1:
+            return ("dot_1d", eq_pairs)
+        if sa == sb:
+            return ("mul_sum_all", eq_pairs)
+        perm_b = tuple(sb.index(ch) for ch in sa)
+        return ("mul_perm_sum_all", eq_pairs, perm_b)
+
+    # Pure contraction with non-empty contract and at least one output axis
+    if not free_a and not free_b:
+        # e.g. "bij,bij->b"
+        if sa == sb:
+            sum_dims = tuple(sa.index(ch) for ch in contract)
+            rem = [ch for ch in sa if ch in set_o]
+            perm = tuple(rem.index(ch) for ch in out_sub)
+            if perm == tuple(range(len(rem))):
+                perm = None
+            return ("mul_sum", eq_pairs, sum_dims, perm)
+        return None
+
+    # Special zero-reshape GEMM/BMM fast paths
+    if len(free_a) == 1 and len(free_b) == 1 and len(contract) == 1:
+        b_str = "".join(batch)
+        fa_c, fb_c, ct_c = free_a[0], free_b[0], contract[0]
+        if sa == b_str + fa_c + ct_c and out_sub == b_str + fa_c + fb_c:
+            if sb == b_str + ct_c + fb_c:
+                return ("mm_direct", eq_pairs)
+            if sb == b_str + fb_c + ct_c:
+                if not batch:
+                    return ("mm_2d_nt", eq_pairs)
+                return ("mm_nd_nt", eq_pairs)
+
+    # General 2-operand contraction via permute -> reshape -> matmul -> reshape -> permute
+    a_target = batch + free_a + contract
+    b_target = batch + contract + free_b
+    a_perm = tuple(sa.index(ch) for ch in a_target)
+    if a_perm == tuple(range(len(sa))):
+        a_perm = None
+    b_perm = tuple(sb.index(ch) for ch in b_target)
+    if b_perm == tuple(range(len(sb))):
+        b_perm = None
+    out_raw = batch + free_a + free_b
+    out_perm = tuple(out_raw.index(ch) for ch in out_sub)
+    if out_perm == tuple(range(len(out_raw))):
+        out_perm = None
+    return ("contract", eq_pairs, a_perm, b_perm,
+            len(batch), len(free_a), len(free_b), len(contract), out_perm)
+
+
+def einsum(equation, *operands):
+    """torch.einsum with cached direct GEMM/BMM/dot/permute planning."""
+    from . import jt
+    if isinstance(equation, str):
+        ops = operands[0] if (len(operands) == 1 and isinstance(operands[0], (list, tuple))) else operands
+        n_ops = len(ops)
+        if n_ops in (1, 2):
+            ac, VarCls, torch_matmul = _linalg_fast_ready()
+            if not ac.order:
+                if n_ops == 1:
+                    a = ops[0]
+                    if type(a) is VarCls:
+                        dt = _linalg_dt_name(a.dtype)
+                        if dt in _LINALG_FAST_DTYPES:
+                            key = (equation, (a.ndim,))
+                            plan = _EINSUM_PLAN_CACHE.get(key, False)
+                            if plan is False:
+                                plan = _compile_einsum_plan(equation, (a.ndim,))
+                                if len(_EINSUM_PLAN_CACHE) >= 512:
+                                    _EINSUM_PLAN_CACHE.clear()
+                                _EINSUM_PLAN_CACHE[key] = plan
+                            if plan is not None:
+                                kind = plan[0]
+                                if kind == "u_id":
+                                    return a.view(a.shape)
+                                if kind == "u_perm":
+                                    return a.permute(plan[1])
+                                if kind == "u_sum":
+                                    res = a.sum(plan[1])
+                                    return res.permute(plan[2]) if plan[2] is not None else res
+                else:
+                    a, b = ops[0], ops[1]
+                    if type(a) is VarCls and type(b) is VarCls and a.dtype == b.dtype:
+                        dt = _linalg_dt_name(a.dtype)
+                        if dt in _LINALG_FAST_DTYPES:
+                            sa_shape = a.shape
+                            sb_shape = b.shape
+                            key = (equation, (len(sa_shape), len(sb_shape)))
+                            plan = _EINSUM_PLAN_CACHE.get(key, False)
+                            if plan is False:
+                                plan = _compile_einsum_plan(equation, (len(sa_shape), len(sb_shape)))
+                                if len(_EINSUM_PLAN_CACHE) >= 512:
+                                    _EINSUM_PLAN_CACHE.clear()
+                                _EINSUM_PLAN_CACHE[key] = plan
+                            if plan is not None:
+                                eq_pairs = plan[1]
+                                shapes_match = True
+                                for ia, ib in eq_pairs:
+                                    if sa_shape[ia] != sb_shape[ib]:
+                                        shapes_match = False
+                                        break
+                                if shapes_match:
+                                    kind = plan[0]
+                                    if kind == "mm_direct":
+                                        if dt == "float16" and a.placement_backend == 0 and b.placement_backend == 0:
+                                            return torch_matmul(a.float(), b.float()).cast(a.dtype)
+                                        res = torch_matmul(a, b)
+                                        return res.cast(a.dtype) if dt == "int32" and res.dtype != a.dtype else res
+                                    if kind == "mm_2d_nt":
+                                        if dt == "float16" and a.placement_backend == 0 and b.placement_backend == 0:
+                                            return _run_in_frontend_like(a, jt.nn.matmul_transpose, a.float(), b.float()).cast(a.dtype)
+                                        if dt in _LINALG_FLOAT_DTYPES and a.placement_backend == b.placement_backend:
+                                            return _run_in_frontend_like(a, jt.nn.matmul_transpose, a, b)
+                                        res = torch_matmul(a, b.transpose(0, 1))
+                                        return res.cast(a.dtype) if dt == "int32" and res.dtype != a.dtype else res
+                                    if kind == "mm_nd_nt":
+                                        if dt == "float16" and a.placement_backend == 0 and b.placement_backend == 0:
+                                            return torch_matmul(a.float(), b.float().transpose(-1, -2)).cast(a.dtype)
+                                        res = torch_matmul(a, b.transpose(-1, -2))
+                                        return res.cast(a.dtype) if dt == "int32" and res.dtype != a.dtype else res
+                                    if kind == "dot_1d":
+                                        if dt in _LINALG_16F_DTYPES:
+                                            # Accumulate in FP32 (GEMM on CUDA, FP32 cast on CPU) to avoid 16f overflow.
+                                            if a.placement_backend == 1 and b.placement_backend == 1:
+                                                return torch_matmul(a.reshape((1, -1)), b.reshape((-1, 1))).reshape(())
+                                            if a.placement_backend == 0 and b.placement_backend == 0:
+                                                return (a.float() * b.float()).sum().cast(a.dtype)
+                                        else:
+                                            if _CUDA_EAGER_DOT is not None:
+                                                r = _CUDA_EAGER_DOT(a, b)
+                                                if r is not None:
+                                                    return r.cast(a.dtype) if dt == "int32" and r.dtype != a.dtype else r
+                                            res = (a * b).sum()
+                                            return res.cast(a.dtype) if dt == "int32" and res.dtype != a.dtype else res
+                                    if kind == "outer":
+                                        return a.unsqueeze(1) * b.unsqueeze(0)
+                                    if kind == "mul_same":
+                                        return a * b
+                                    if kind == "mul_sum_all":
+                                        if dt in _LINALG_16F_DTYPES:
+                                            if a.placement_backend == 1 and b.placement_backend == 1:
+                                                return torch_matmul(a.reshape((1, -1)), b.reshape((-1, 1))).reshape(())
+                                            if a.placement_backend == 0 and b.placement_backend == 0:
+                                                return (a.float() * b.float()).sum().cast(a.dtype)
+                                        else:
+                                            res = (a * b).sum()
+                                            return res.cast(a.dtype) if dt == "int32" and res.dtype != a.dtype else res
+                                    if kind == "mul_perm_sum_all":
+                                        if dt not in _LINALG_16F_DTYPES:
+                                            res = (a * b.permute(plan[2])).sum()
+                                            return res.cast(a.dtype) if dt == "int32" and res.dtype != a.dtype else res
+                                    if kind == "mul_sum":
+                                        if dt not in _LINALG_16F_DTYPES:
+                                            res = (a * b).sum(plan[2])
+                                            if dt == "int32" and res.dtype != a.dtype:
+                                                res = res.cast(a.dtype)
+                                            return res.permute(plan[3]) if plan[3] is not None else res
+                                    if kind == "contract":
+                                        _, _, a_perm, b_perm, nb, nfa, nfb, nc, out_perm = plan
+                                        ta = a.permute(a_perm) if a_perm is not None else a
+                                        tb = b.permute(b_perm) if b_perm is not None else b
+                                        as_ = ta.shape
+                                        bs_ = tb.shape
+                                        b_dims = tuple(as_[:nb])
+                                        fa_dims = tuple(as_[nb:nb + nfa])
+                                        fb_dims = tuple(bs_[nb + nc:])
+                                        m_sz = 1
+                                        for d in fa_dims:
+                                            m_sz *= d
+                                        k_sz = 1
+                                        for d in as_[nb + nfa:]:
+                                            k_sz *= d
+                                        n_sz = 1
+                                        for d in fb_dims:
+                                            n_sz *= d
+                                        if m_sz > 0 and k_sz > 0 and n_sz > 0:
+                                            a_mat = ta.reshape(b_dims + (m_sz, k_sz))
+                                            b_mat = tb.reshape(b_dims + (k_sz, n_sz))
+                                            if dt == "float16" and a.placement_backend == 0 and b.placement_backend == 0:
+                                                out = torch_matmul(a_mat.float(), b_mat.float()).cast(a.dtype)
+                                            else:
+                                                out = torch_matmul(a_mat, b_mat)
+                                                if dt == "int32" and out.dtype != a.dtype:
+                                                    out = out.cast(a.dtype)
+                                            out_shape = b_dims + fa_dims + fb_dims
+                                            if tuple(out.shape) != out_shape:
+                                                out = out.reshape(out_shape)
+                                            return out.permute(out_perm) if out_perm is not None else out
+    from ...wrapper_subclass import dispatch_torch_function, dispatch_torch_dispatch
+    all_args = (equation,) + operands
+    handled, res = dispatch_torch_function(einsum, all_args, {})
+    if handled:
+        return res
+    ns = _LINALG_NS[0]
+    if ns is None:
+        _linalg_fast_ready()
+        ns = _LINALG_NS[0]
+    aten = getattr(getattr(ns, "ops", None), "aten", None)
+    aten_op = getattr(aten, "einsum", None)
+    # Normalize equation/operands into canonical PyTorch form for ATen dispatch and
+    # int32 contraction-vs-reduction analysis (matching python/jittor/linalg/contractions.py).
+    _torch_subs = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+    norm_eq = None
+    norm_tensors = None
+    if isinstance(equation, str):
+        norm_eq = equation
+        norm_tensors = list(operands[0]) if (len(operands) == 1 and isinstance(operands[0], (list, tuple))) else list(operands)
+    else:
+        _in_parts = []
+        _norm_t = []
+        _idx = 0
+        _n_all = len(all_args)
+        _valid_sub = True
+        while _idx + 1 < _n_all:
+            _norm_t.append(all_args[_idx])
+            _sub = all_args[_idx + 1]
+            if not isinstance(_sub, (list, tuple)):
+                _valid_sub = False
+                break
+            _chars = []
+            for _tok in _sub:
+                if _tok is Ellipsis:
+                    _chars.append("...")
+                elif isinstance(_tok, int) and not isinstance(_tok, bool):
+                    if _tok < 0 or _tok >= len(_torch_subs):
+                        raise RuntimeError(
+                            f"einsum(): subscript {_tok} is out of range [0, {len(_torch_subs)})"
+                        )
+                    _chars.append(_torch_subs[_tok])
+                else:
+                    _valid_sub = False
+                    break
+            if not _valid_sub:
+                break
+            _in_parts.append("".join(_chars))
+            _idx += 2
+        if _valid_sub and _in_parts:
+            _eq_str = ",".join(_in_parts)
+            if _idx < _n_all:
+                _out_sub = all_args[_idx]
+                if not isinstance(_out_sub, (list, tuple)):
+                    _valid_sub = False
+                else:
+                    _out_chars = []
+                    for _tok in _out_sub:
+                        if _tok is Ellipsis:
+                            _out_chars.append("...")
+                        elif isinstance(_tok, int) and not isinstance(_tok, bool):
+                            if _tok < 0 or _tok >= len(_torch_subs):
+                                raise RuntimeError(
+                                    f"einsum(): subscript {_tok} is out of range [0, {len(_torch_subs)})"
+                                )
+                            _out_chars.append(_torch_subs[_tok])
+                        else:
+                            _valid_sub = False
+                            break
+                    if _valid_sub:
+                        _eq_str = _eq_str + "->" + "".join(_out_chars)
+            if _valid_sub:
+                norm_eq = _eq_str
+                norm_tensors = _norm_t
+    if aten_op is not None and norm_eq is not None and norm_tensors is not None:
+        handled, res = dispatch_torch_dispatch(aten_op.default, (norm_eq, norm_tensors), {})
+        if handled:
+            return res
+    # Collect Var operands across string-variadic, string-packed, and interleaved sublist forms.
+    if isinstance(equation, str):
+        packed = (len(operands) == 1 and isinstance(operands[0], (list, tuple)))
+        var_items = [x for x in (operands[0] if packed else operands) if isinstance(x, jt.Var)]
+    else:
+        packed = False
+        var_items = [all_args[i] for i in range(0, len(all_args) - (len(all_args) % 2), 2) if isinstance(all_args[i], jt.Var)]
+    like_var = var_items[0] if var_items else (equation if isinstance(equation, jt.Var) else None)
+    fb = _EINSUM_FALLBACK[0]
+    fn = fb if fb is not None else jt.einsum
+    # Consistent binary-contraction policy (P1-1 int32 wrap, P1-2 CPU FP16 FP32 accumulation).
+    # For int32, only restore int32 when every reduced axis is a shared equal-size contraction
+    # across >= 2 operands (preserving int64 promotion for independent/broadcast reductions).
+    restore_dt = None
+    call_eq = equation
+    call_ops = operands
+    if len(var_items) >= 2:
+        d0 = var_items[0].dtype
+        d0_name = _linalg_dt_name(d0)
+        if all(_linalg_dt_name(v.dtype) == d0_name for v in var_items[1:]):
+            if d0_name == "float16" and all(getattr(v, "placement_backend", -1) == 0 for v in var_items):
+                restore_dt = d0
+                if isinstance(equation, str):
+                    if packed:
+                        call_ops = ([x.float() if isinstance(x, jt.Var) else x for x in operands[0]],)
+                    else:
+                        call_ops = tuple(x.float() if isinstance(x, jt.Var) else x for x in operands)
+                else:
+                    w_all = list(all_args)
+                    for i in range(0, len(w_all) - (len(w_all) % 2), 2):
+                        if isinstance(w_all[i], jt.Var):
+                            w_all[i] = w_all[i].float()
+                    call_eq = w_all[0]
+                    call_ops = tuple(w_all[1:])
+            elif d0_name == "int32" and norm_eq is not None and norm_tensors is not None and len(norm_tensors) == len(var_items):
+                _eq_clean = norm_eq.replace(" ", "")
+                _lhs, _has_arrow, _rhs = _eq_clean.partition("->")
+                _in_specs = _lhs.split(",")
+                if len(_in_specs) == len(var_items):
+                    _op_labels = []
+                    _label_sizes = {}
+                    _label_ops = {}
+                    _parse_ok = True
+                    _ell_ndim = 0
+                    for _spec, _v in zip(_in_specs, var_items):
+                        if "..." in _spec:
+                            if _spec.count("...") > 1:
+                                _parse_ok = False
+                                break
+                            _pre, _post = _spec.split("...")
+                            _ed = _v.ndim - len(_pre) - len(_post)
+                            if _ed < 0:
+                                _parse_ok = False
+                                break
+                            if _ed > _ell_ndim:
+                                _ell_ndim = _ed
+                        elif len(_spec) != _v.ndim:
+                            _parse_ok = False
+                            break
+                    if _parse_ok:
+                        for _oi, (_spec, _v) in enumerate(zip(_in_specs, var_items)):
+                            if "..." in _spec:
+                                _pre, _post = _spec.split("...")
+                                _ed = _v.ndim - len(_pre) - len(_post)
+                                _elabs = [f"@{_ell_ndim - _ed + k}" for k in range(_ed)]
+                                _labs = list(_pre) + _elabs + list(_post)
+                            else:
+                                _labs = list(_spec)
+                            _op_labels.append(_labs)
+                            for _ax, _lb in enumerate(_labs):
+                                _sz = int(_v.shape[_ax])
+                                _label_sizes.setdefault(_lb, []).append(_sz)
+                                _label_ops.setdefault(_lb, set()).add(_oi)
+                        if _has_arrow:
+                            if "..." in _rhs:
+                                _rpre, _rpost = _rhs.split("...", 1)
+                                _out_set = set(_rpre) | {f"@{k}" for k in range(_ell_ndim)} | set(_rpost)
+                            else:
+                                _out_set = set(_rhs)
+                        else:
+                            _counts = {}
+                            for _labs in _op_labels:
+                                for _lb in _labs:
+                                    _counts[_lb] = _counts.get(_lb, 0) + 1
+                            _out_set = {_lb for _lb, _c in _counts.items() if _c == 1 or _lb.startswith("@")}
+                        _reduced = [lb for lb in _label_sizes if lb not in _out_set]
+                        if _reduced and all(
+                            len(_label_ops[lb]) >= 2 and len(set(_label_sizes[lb])) == 1
+                            for lb in _reduced
+                        ):
+                            restore_dt = d0
+    res = (_run_in_frontend_like(like_var, fn, call_eq, *call_ops)
+           if like_var is not None else _run_in_frontend(fn, call_eq, *call_ops))
+    if restore_dt is not None and isinstance(res, jt.Var) and _linalg_dt_name(res.dtype) != _linalg_dt_name(restore_dt):
+        res = res.cast(restore_dt)
+    return res
+
+
+def tensordot(a, b, dims=2, out=None):
+    """torch.tensordot with direct matmul fast path for standard contractions."""
+    from . import jt
+    if out is None:
+        ac, VarCls, torch_matmul = _linalg_fast_ready()
+        if (not ac.order
+                and type(a) is VarCls and type(b) is VarCls and a.dtype == b.dtype):
+            dt = _linalg_dt_name(a.dtype)
+            if dt in _LINALG_FAST_DTYPES:
+                sa, sb = a.shape, b.shape
+                na, nb = len(sa), len(sb)
+                k_leading = 0
+                k_trailing = 0
+                if type(dims) is int:
+                    if 0 < dims <= na and dims <= nb:
+                        k_leading = dims
+                elif (isinstance(dims, (tuple, list)) and len(dims) == 2
+                        and isinstance(dims[0], (tuple, list)) and isinstance(dims[1], (tuple, list))):
+                    da_seq, db_seq = dims[0], dims[1]
+                    k = len(da_seq)
+                    if 0 < k <= na and k <= nb and len(db_seq) == k:
+                        is_trailing_a = True
+                        is_leading_b = True
+                        is_trailing_b = True
+                        for i in range(k):
+                            ax_a = da_seq[i]
+                            ax_b = db_seq[i]
+                            if type(ax_a) is not int or type(ax_b) is not int:
+                                is_trailing_a = False
+                                break
+                            if ax_a < 0:
+                                ax_a += na
+                            if ax_b < 0:
+                                ax_b += nb
+                            if ax_a != na - k + i:
+                                is_trailing_a = False
+                                break
+                            if ax_b != i:
+                                is_leading_b = False
+                            if ax_b != nb - k + i:
+                                is_trailing_b = False
+                        if is_trailing_a:
+                            if is_leading_b:
+                                k_leading = k
+                            elif is_trailing_b:
+                                k_trailing = k
+                if k_leading > 0:
+                    match = True
+                    k_sz = 1
+                    for i in range(k_leading):
+                        da = sa[na - k_leading + i]
+                        if da != sb[i]:
+                            match = False
+                            break
+                        k_sz *= da
+                    if match and k_sz > 0:
+                        if na == 1 and nb == 1 and k_leading == 1 and _CUDA_EAGER_DOT is not None:
+                            r = _CUDA_EAGER_DOT(a, b)
+                            if r is not None:
+                                return r.cast(a.dtype) if dt == "int32" and r.dtype != a.dtype else r
+                        fa = tuple(sa[:na - k_leading])
+                        fb = tuple(sb[k_leading:])
+                        m_sz = 1
+                        for d in fa:
+                            m_sz *= d
+                        n_sz = 1
+                        for d in fb:
+                            n_sz *= d
+                        if m_sz > 0 and n_sz > 0:
+                            if na == 2 and nb == 2 and k_leading == 1:
+                                if dt == "float16" and a.placement_backend == 0 and b.placement_backend == 0:
+                                    return torch_matmul(a.float(), b.float()).cast(a.dtype)
+                                res = torch_matmul(a, b)
+                                return res.cast(a.dtype) if dt == "int32" and res.dtype != a.dtype else res
+                            a2 = a if (na == 2 and k_leading == 1) else a.reshape((m_sz, k_sz))
+                            b2 = b if (nb == 2 and k_leading == 1) else b.reshape((k_sz, n_sz))
+                            if dt == "float16" and a.placement_backend == 0 and b.placement_backend == 0:
+                                res = torch_matmul(a2.float(), b2.float()).cast(a.dtype)
+                            else:
+                                res = torch_matmul(a2, b2)
+                                if dt == "int32" and res.dtype != a.dtype:
+                                    res = res.cast(a.dtype)
+                            out_shape = fa + fb
+                            if not out_shape:
+                                return res.reshape(())
+                            return res if tuple(res.shape) == out_shape else res.reshape(out_shape)
+                elif k_trailing > 0:
+                    match = True
+                    k_sz = 1
+                    for i in range(k_trailing):
+                        da = sa[na - k_trailing + i]
+                        if da != sb[nb - k_trailing + i]:
+                            match = False
+                            break
+                        k_sz *= da
+                    if match and k_sz > 0:
+                        fa = tuple(sa[:na - k_trailing])
+                        fb = tuple(sb[:nb - k_trailing])
+                        m_sz = 1
+                        for d in fa:
+                            m_sz *= d
+                        n_sz = 1
+                        for d in fb:
+                            n_sz *= d
+                        if m_sz > 0 and n_sz > 0:
+                            a2 = a if (na == 2 and k_trailing == 1) else a.reshape((m_sz, k_sz))
+                            b2 = b if (nb == 2 and k_trailing == 1) else b.reshape((n_sz, k_sz))
+                            if dt == "float16" and a.placement_backend == 0 and b.placement_backend == 0:
+                                res = _run_in_frontend_like(a2, jt.nn.matmul_transpose, a2.float(), b2.float()).cast(a.dtype)
+                            elif dt in _LINALG_FLOAT_DTYPES and a.placement_backend == b.placement_backend:
+                                res = _run_in_frontend_like(a2, jt.nn.matmul_transpose, a2, b2)
+                            else:
+                                res = torch_matmul(a2, b2.transpose(0, 1))
+                            if dt == "int32" and res.dtype != a.dtype:
+                                res = res.cast(a.dtype)
+                            out_shape = fa + fb
+                            if not out_shape:
+                                return res.reshape(())
+                            return res if tuple(res.shape) == out_shape else res.reshape(out_shape)
+    if out is not None:
+        _check_out_autograd("tensordot", out, a, b)
+    fb = _TENSORDOT_FALLBACK[0]
+    fn = fb if fb is not None else jt.tensordot
+    like_var = a if isinstance(a, jt.Var) else (b if isinstance(b, jt.Var) else None)
+    a_in, b_in = a, b
+    restore_dt = None
+    if isinstance(a, jt.Var) and isinstance(b, jt.Var):
+        da_name = _linalg_dt_name(a.dtype)
+        db_name = _linalg_dt_name(b.dtype)
+        if da_name == db_name:
+            if da_name == "float16" and getattr(a, "placement_backend", -1) == 0 and getattr(b, "placement_backend", -1) == 0:
+                a_in, b_in = a.float(), b.float()
+                restore_dt = a.dtype
+            elif da_name == "int32":
+                restore_dt = a.dtype
+    res = (_run_in_frontend_like(like_var, fn, a_in, b_in, dims=dims)
+           if like_var is not None else _run_in_frontend(fn, a_in, b_in, dims=dims))
+    if restore_dt is not None and isinstance(res, jt.Var) and _linalg_dt_name(res.dtype) != _linalg_dt_name(restore_dt):
+        res = res.cast(restore_dt)
+    if out is not None:
+        if not isinstance(out, jt.Var):
+            raise TypeError(f"tensordot(): argument 'out' must be Tensor, not {type(out).__name__}")
+        if not _same_device(out, res):
+            raise RuntimeError(
+                f"Expected all tensors to be on the same device, but found at least two devices, {res.device} and {out.device}!"
+            )
+        if _linalg_dt_name(out.dtype) != _linalg_dt_name(res.dtype):
+            raise RuntimeError(
+                f"tensordot(): expected out tensor to have dtype {res.dtype}, but got {out.dtype} instead"
+            )
+        from ..core import _write_tensor_out
+        return _write_tensor_out(out, res, "tensordot", (a, b))
+    return res
+
+
 def inner(input, other, *, out=None):
     """torch.inner: sum product over the last dimension of both inputs."""
     from . import jt
+    if out is None:
+        ac, VarCls, _ = _linalg_fast_ready()
+        if (not ac.order and type(input) is VarCls and type(other) is VarCls
+                and input.dtype == other.dtype):
+            dt = _linalg_dt_name(input.dtype)
+            if dt in _LINALG_ALL_FLOAT_DTYPES:
+                ni, no = input.ndim, other.ndim
+                if ni > 0 and no > 0:
+                    if int(input.shape[-1]) != int(other.shape[-1]):
+                        raise RuntimeError(
+                            "inner: last dimensions must match, got %d and %d"
+                            % (int(input.shape[-1]), int(other.shape[-1])))
+                    if (ni == 1 and no == 1 and dt not in _LINALG_16F_DTYPES
+                            and _CUDA_EAGER_DOT is not None):
+                        res = _CUDA_EAGER_DOT(input, other)
+                        if res is not None:
+                            return res
+                    elif (ni == 2 and no == 2 and dt == "float16"
+                            and input.placement_backend == 0 and other.placement_backend == 0):
+                        return _run_in_frontend_like(
+                            input, jt.nn.matmul_transpose, input.float(), other.float()
+                        ).cast(input.dtype)
+                    elif (ni == 2 and no == 2 and dt in _LINALG_FLOAT_DTYPES
+                            and input.placement_backend == other.placement_backend):
+                        return _run_in_frontend_like(input, jt.nn.matmul_transpose, input, other)
+                    else:
+                        return tensordot(input, other, dims=([-1], [-1]))
     _check_out_autograd("inner", out, input, other)
-    in_dname = _canonical_dtype_name(input.dtype)
-    other_dname = _canonical_dtype_name(other.dtype)
+    in_dname = _linalg_dt_name(input.dtype)
+    other_dname = _linalg_dt_name(other.dtype)
+    like_var = input if isinstance(input, jt.Var) else (other if isinstance(other, jt.Var) else None)
+    _run_fn = (lambda fn, *a: _run_in_frontend_like(like_var, fn, *a)) if like_var is not None else _run_in_frontend
     if input.ndim == 0 or other.ndim == 0:
-        result = _run_in_frontend(lambda a, b: a * b, input, other)
+        result = _run_fn(lambda a, b: a * b, input, other)
         target_dtype = result.dtype
     else:
         if in_dname != other_dname:
@@ -279,14 +955,25 @@ def inner(input, other, *, out=None):
         if (input.ndim == 1 and other.ndim == 1
                 and _CUDA_EAGER_DOT is not None):
             result = _CUDA_EAGER_DOT(input, other)
+        elif (input.ndim == 2 and other.ndim == 2 and input.dtype == other.dtype
+                and in_dname == "float16"
+                and getattr(input, "placement_backend", -1) == 0
+                and getattr(other, "placement_backend", -1) == 0):
+            result = _run_fn(jt.nn.matmul_transpose, input.float(), other.float()).cast(target_dtype)
         elif input.ndim == 2 and other.ndim == 2 and input.dtype == other.dtype:
-            result = _run_in_frontend(
-                lambda a, b: jt.nn.matmul_transpose(a, b), input, other)
+            result = _run_fn(jt.nn.matmul_transpose, input, other)
         else:
             result = None
         if result is None:
-            result = _run_in_frontend(
-                lambda a, b: jt.tensordot(a, b, dims=([-1], [-1])), input, other)
+            if (in_dname == "float16"
+                    and getattr(input, "placement_backend", -1) == 0
+                    and getattr(other, "placement_backend", -1) == 0):
+                result = _run_fn(
+                    lambda a, b: jt.tensordot(a, b, dims=([-1], [-1])), input.float(), other.float()
+                ).cast(target_dtype)
+            else:
+                result = _run_fn(
+                    lambda a, b: jt.tensordot(a, b, dims=([-1], [-1])), input, other)
     if _canonical_dtype_name(result.dtype) != _canonical_dtype_name(target_dtype):
         result = result.cast(target_dtype)
     if out is not None:

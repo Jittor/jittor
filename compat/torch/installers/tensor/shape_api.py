@@ -488,28 +488,37 @@ def _scatter_inplace(self, dim, index, src=None, reduce=None, *, value=None):
         src = value
     elif value is not None:
         raise TypeError("scatter_() received both 'src' and 'value'")
-    if (type(dim) is int and -(1 << 63) <= dim < (1 << 63)
+    rocm_eager = getattr(jt.core, "_rocm_eager_scatter_inplace", None)
+    if (rocm_eager is not None
+            and type(dim) is int and -(1 << 63) <= dim < (1 << 63)
             and (reduce is None or (type(reduce) is str and reduce in ("void", "add")))):
-        rocm_eager = getattr(jt.core, "_rocm_eager_scatter_inplace", None)
-        if rocm_eager is not None:
-            res = rocm_eager(self, dim, index, src, reduce == "add")
-            if res is not None:
-                return res
-    _sd = self.__dict__
-    if (jt.flags.no_grad and not jt.flags.amp_reg and self.placement_backend in (1, 2)
-            and (not _sd or (len(_sd) == 1 and "_jittor_torch_ext_mutable" in _sd))
-            and not self._is_view()
+        res = rocm_eager(self, dim, index, src, reduce == "add")
+        if res is not None:
+            return res
+    eager = getattr(jt.core, "_cuda_eager_scatter_inplace", None)
+    if (eager is not None and jt.flags.no_grad and not jt.flags.amp_reg
+            and self.placement_backend in (1, 2)
             and (reduce is None or reduce in ("void", "add"))
+            and type(dim) is int
             and isinstance(index, jt.Var) and isinstance(src, jt.Var)):
-        eager = getattr(jt.core, "_cuda_eager_scatter_inplace", None)
-        if eager is not None:
-            d = dim + self.ndim if dim < 0 else dim
-            if (0 <= d < self.ndim and self.dtype == src.dtype
-                    and tuple(index.shape) == tuple(src.shape)
-                    and all(index.shape[a] == self.shape[a] for a in range(self.ndim) if a != d)):
-                res = eager(self, d, index, src, reduce == "add")
-                if res is not None:
-                    return res
+        _sd = self.__dict__
+        if ((not _sd or (len(_sd) == 1 and "_jittor_torch_ext_mutable" in _sd))
+                and not self._is_view()):
+            nd = self.ndim
+            d = dim + nd if dim < 0 else dim
+            if 0 <= d < nd and self.dtype == src.dtype:
+                ish = index.shape
+                if ish == src.shape:
+                    ssh = self.shape
+                    ok = True
+                    for a in range(nd):
+                        if a != d and ish[a] != ssh[a]:
+                            ok = False
+                            break
+                    if ok:
+                        res = eager(self, d, index, src, reduce == "add")
+                        if res is not None:
+                            return res
     return _ip(self, self.scatter(dim, index, src, reduce=reduce))
 
 

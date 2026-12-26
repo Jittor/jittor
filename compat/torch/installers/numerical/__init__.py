@@ -448,11 +448,24 @@ register_fidelity(
     _ISIN_FIDELITY_DETAIL,
 )
 
-tensordot = jt.tensordot
+from .linalg import (
+    einsum as _fast_einsum,
+    tensordot as _fast_tensordot,
+    _EINSUM_FALLBACK,
+    _TENSORDOT_FALLBACK,
+)
+_TENSORDOT_FALLBACK[0] = jt.tensordot
+tensordot = _fast_tensordot
 
 register_fidelity(
     "torch.tensordot",
     tensordot,
+    Fidelity.APPROXIMATE,
+    _NATIVE_OWNER_FIDELITY_DETAIL,
+)
+register_fidelity(
+    "torch.einsum",
+    _fast_einsum,
     Fidelity.APPROXIMATE,
     _NATIVE_OWNER_FIDELITY_DETAIL,
 )
@@ -1528,6 +1541,10 @@ def install(ctx):
     _bind_missing(g, "vander", vander)
     _bind_missing(g, "logcumsumexp", logcumsumexp); Var.logcumsumexp = _logcumsumexp_impl
     g.tensordot = tensordot
+    _orig_einsum = getattr(g, "einsum", None)
+    if _orig_einsum is not None and _orig_einsum is not _fast_einsum:
+        _EINSUM_FALLBACK[0] = _orig_einsum
+    g.einsum = _fast_einsum
     _bind_missing(g, "pdist", pdist); Var.pdist = _pdist_impl
     _bind_missing(g, "dist", dist); Var.dist = _dist_impl
     # shape ops: unflatten / swapaxes / swapdims / ravel + numpy-style stacking helpers.
