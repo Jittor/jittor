@@ -1197,7 +1197,7 @@ def initial_seed():
 
 
 def is_tensor(value):
-    return isinstance(value, _misc_context().state["Var"])
+    return isinstance(value, get_install_context(jt).state["Var"])
 
 
 _python_is_tensor = is_tensor

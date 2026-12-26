@@ -84,6 +84,28 @@ def test_predicate_uses_live_context_and_respects_virtual_instances(monkeypatch)
     assert get_install_context(jt) is context
 
 
+def test_nested_tensor_predicate_follows_live_context(monkeypatch):
+    nested = torch.nested.nested_tensor([torch.ones(2), torch.ones(3)])
+    check = torch.is_tensor
+    context = get_install_context(jt)
+    target = context.target_namespace
+    assert check(nested) and check(value=nested)
+
+    with monkeypatch.context() as patch:
+        replacement = InstallContext(target, context.registry, state={"Var": int})
+        patch.setattr(target, InstallContext.CONTEXT_ATTR, replacement)
+        assert get_install_context(jt) is replacement  # Warm the native predicate's cache.
+        assert not check(nested)
+        assert not check(value=nested)
+
+        patch.delattr(target, InstallContext.CONTEXT_ATTR)
+        with pytest.raises(RuntimeError, match="activated installation"):
+            check(nested)
+        with pytest.raises(RuntimeError, match="activated installation"):
+            check(value=nested)
+    assert check(nested) and check(value=nested)
+
+
 def test_predicate_follows_owner_rollback(monkeypatch):
     from jittor._runtime.state import RuntimeContext, RuntimeState
 
