@@ -1,5 +1,56 @@
 """Torch tensor arithmetic ownership."""
 
+import math
+
+import jittor as jt
+import numpy as np
+
+from jittor._core.dtypes import var_dtype_name
+from ...context import get_install_context
+from ...types import _dtype_to_str
+
+
+def _scaled_add_operands(left, right, alpha, *, inplace=False):
+    """Apply alpha after promotion, including the CPU Half range check."""
+    if not isinstance(left, jt.Var):
+        return left, right * alpha
+    common = left_dtype = var_dtype_name(left)
+    if isinstance(right, jt.Var):
+        right_dtype = var_dtype_name(right)
+        has_half = "float16" in (left_dtype, right_dtype)
+        if left_dtype != right_dtype and (has_half or inplace):
+            namespace = get_install_context(jt).target_namespace
+            common = _dtype_to_str(namespace.result_type(left, right))
+            if common is not None:
+                if has_half and left_dtype != common:
+                    left = left.cast(common)
+                if right_dtype != common:
+                    right = right.cast(common)
+    if common == "float16" and isinstance(alpha, (int, float)) and left.device.type == "cpu":
+        if abs(alpha) > 65504 and math.isfinite(alpha):
+            raise RuntimeError("value cannot be converted to type c10::Half without overflow")
+        alpha = float(np.float16(alpha))
+    return left, right * alpha
+
+
+def _round_half_gradient(grad):
+    return grad.float16().float32()
+
+
+def _half_scalar_product(x, scale):
+    """Keep the FP32 multiply differentiable, including its mixed derivatives."""
+    # Round each product before the broadcast reduction and its sum after
+    # reduction. Both hooks belong to this use only, never to the caller's
+    # scalar, which may also feed unrelated FP32 expressions.
+    local = jt.ops.reshape(scale, (1,))
+    # A broadcast can be cloned for a higher derivative. Give its
+    # consumer a private view so the hook stays on the differentiated path.
+    expanded = jt.ops.reshape(local.broadcast(x), x.shape)
+    local._set_grad_hook(_round_half_gradient)
+    expanded._set_grad_hook(_round_half_gradient)
+    return (x.float32() * expanded).float16()
+
+
 def foreach_zero_(tensors):
     """Clear detached/no-grad tensor lists through the existing zero_ owner."""
     from importlib import import_module

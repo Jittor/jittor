@@ -11,7 +11,7 @@ import enum as _enum
 import numpy as np
 
 import jittor as jt
-from jittor._core.dtypes import dtype_name
+from jittor._core.dtypes import dtype_name, var_dtype_name
 
 from jittor.amp import GradScaler as _NativeGradScaler
 
@@ -90,8 +90,21 @@ class GradScaler(_NativeGradScaler):
                 self._scale_initialized = True
             # PyTorch multiplies by a float32 scale tensor: a 0-D float16 or
             # bfloat16 scalar promotes to float32, preventing 65536*loss -> inf.
-            if outputs.ndim == 0 and dtype_name(outputs.dtype) in ("float16", "bfloat16"):
+            dtype = var_dtype_name(outputs)
+            if outputs.ndim == 0 and dtype in ("float16", "bfloat16"):
                 outputs = outputs.float32()
+            elif dtype == "float16":
+                # A device scale is a typed scalar, unlike a weak Python
+                # number. Keep captured scale updates connected to the graph.
+                if self._on_device():
+                    scale = self._device_state(outputs)[0].reshape(())
+                elif outputs.device.type == "cuda":
+                    from jittor._core.var import placement_scope_like
+                    with placement_scope_like(outputs), jt.flag_scope(amp_reg=0):
+                        scale = jt.array(np.array(self._scale, np.float32)).reshape(()).stop_grad()
+                else:
+                    scale = self._scale
+                return outputs * scale
             return super().scale(outputs)
         if isinstance(outputs, (list, tuple)):
             return type(outputs)(self.scale(item) for item in outputs)
