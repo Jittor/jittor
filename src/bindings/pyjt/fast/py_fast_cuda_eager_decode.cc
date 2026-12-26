@@ -849,40 +849,6 @@ PyObject* cuda_eager_histc(PyObject* x, int64 bins, double min_val, double max_v
 #endif
 }
 
-PyObject* cuda_eager_dot(PyObject* a, PyObject* b) {
-#if defined(IS_CUDA) && !defined(IS_COREX)
-    Var* av = nullptr;
-    Var* bv = nullptr;
-    int dev_a = -1, dev_b = -1;
-    if (!can_eager_cuda_var(a, av, dev_a) || !can_eager_cuda_var(b, bv, dev_b)) return none();
-    if (dev_a != dev_b || av->dtype() != bv->dtype()) return none();
-    int dt_id = eager_fp_dtype_id(av->dtype());
-    if (dt_id < 0 || av->shape.size() != 1 || bv->shape.size() != 1 || av->shape[0] != bv->shape[0])
-        return none();
-    int64 n = av->shape[0];
-    if (n <= 0) return none();
-    EagerCudaStreamScope stream_scope(dev_a);
-    VarPtr out = alloc_cuda_var({}, av->dtype(), dev_a, true);
-    int64 elems_per_block = (dt_id == 0) ? 1024 : 512;
-    int n_blocks = (int)std::min<int64>(std::max<int64>((n + elems_per_block - 1) / elems_per_block, 1), 256);
-    Allocator* talloc = get_allocator(Device{BackendId::Cuda, dev_a}, true);
-    Allocation tmp_p(talloc, (size_t)n_blocks * sizeof(float));
-    float* part = static_cast<float*>(tmp_p.ptr);
-    if (dt_id == 0) {
-        cuda_fast_dot_f32(
-            static_cast<const float*>(av->mem_ptr),
-            static_cast<const float*>(bv->mem_ptr),
-            static_cast<float*>(out->mem_ptr), part, n, n_blocks);
-    } else {
-        cuda_fast_dot_16f(av->mem_ptr, bv->mem_ptr, out->mem_ptr, part, n, n_blocks, dt_id == 2 ? 1 : 0);
-    }
-    return wrap_like(a, new VarHolder(std::move(out)));
-#else
-    (void)a; (void)b;
-    return none();
-#endif
-}
-
 PyObject* cuda_eager_where(PyObject* cond, PyObject* a, PyObject* b) {
 #if defined(IS_CUDA) && !defined(IS_COREX)
     Var* cv = nullptr;
