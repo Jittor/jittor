@@ -1,4 +1,5 @@
 """Installation-owned NN types; implementation lives outside type factories."""
+from collections import OrderedDict
 import types
 import inspect
 from contextlib import contextmanager
@@ -320,11 +321,88 @@ def _reset_multihead_parameters(module, dtype_name=None):
         init.xavier_normal_(module.bias_v)
 
 
+_PRIMITIVE_TYPES = (int, float, bool, str, bytes, type(None))
+_SEQUENTIAL_OWNED_ATTRS = frozenset((
+    "layers",
+    "_modules",
+    "_parameters",
+    "_buffers",
+    "_native_parameter_construction",
+))
+
+
+def _has_non_primitive_arg(args, kwargs):
+    for value in args:
+        if type(value) not in _PRIMITIVE_TYPES:
+            return True
+    if kwargs:
+        for value in kwargs.values():
+            if type(value) not in _PRIMITIVE_TYPES:
+                return True
+    return False
+
+
+def _is_adopted_sequential_container(owner, module):
+    attrs = vars(module)
+    layers = attrs.get("layers")
+    if not isinstance(layers, dict):
+        return False
+    if not attrs.keys() <= _SEQUENTIAL_OWNED_ATTRS:
+        return False
+    frontend_module = owner.Module
+    for value in layers.values():
+        if value is not None and not isinstance(value, frontend_module):
+            return False
+    return True
+
+
+_MISSING = object()
+
+
+def _can_skip_sequential_external_scan(owner, native, module, args):
+    cls = type(module)
+    if (
+        inspect.getattr_static(cls, "__getattribute__", _MISSING) is not object.__getattribute__
+        or inspect.getattr_static(cls, "__setattr__", _MISSING) is not inspect.getattr_static(native, "__setattr__", _MISSING)
+        or inspect.getattr_static(cls, "add_module", _MISSING) is not inspect.getattr_static(native, "add_module", _MISSING)
+        or inspect.getattr_static(cls, "append", _MISSING) is not inspect.getattr_static(native, "append", _MISSING)
+        or inspect.getattr_static(cls, "_modules", _MISSING) is not inspect.getattr_static(native, "_modules", _MISSING)
+        or inspect.getattr_static(cls, "layers", _MISSING) is not _MISSING
+    ):
+        return False
+    if not vars(module).keys() <= _SEQUENTIAL_OWNED_ATTRS:
+        return False
+    frontend_module = owner.Module
+    for arg in args:
+        if arg is None:
+            continue
+        arg_type = type(arg)
+        if arg_type is OrderedDict:
+            for key, item in arg.items():
+                if type(key) is not str:
+                    return False
+                if item is not None and not isinstance(item, frontend_module):
+                    return False
+        elif arg_type is list or arg_type is tuple:
+            for item in arg:
+                if item is not None and not isinstance(item, frontend_module):
+                    return False
+        elif (
+            isinstance(arg, frontend_module)
+            and not isinstance(arg, (OrderedDict, list, tuple, types.GeneratorType))
+        ):
+            continue
+        else:
+            return False
+    return True
+
+
 class LayerInitializer:
     """Descriptor binds one native initializer to one frontend owner."""
     def __init__(self, owner, native):
         self.owner = owner
         self.native = native
+        self._sequential = native is getattr(owner.backend.nn, "Sequential", None)
         self._group_norm = native is getattr(owner.backend.nn, "GroupNorm", None)
         self._conv1d = native is getattr(owner.backend.nn, "Conv1d", None)
         if self._group_norm:
@@ -344,11 +422,54 @@ class LayerInitializer:
 
     def __call__(self, module, *args, **kwargs):
         owner = self.owner
+        if self._sequential and not kwargs:
+            skip_external = _can_skip_sequential_external_scan(
+                owner, self.native, module, args
+            )
+            external = (
+                None
+                if skip_external
+                else (
+                    owner.external_objects(args, kwargs)
+                    if _has_non_primitive_arg(args, kwargs)
+                    else set()
+                )
+            )
+            with tensor_frontend(owner.tensor_type):
+                previous = vars(module).get("_native_parameter_construction")
+                object.__setattr__(module, "_native_parameter_construction", True)
+                try:
+                    self.original(module, *args)
+                    if _is_adopted_sequential_container(owner, module):
+                        for _view_attr in ("_modules", "_parameters", "_buffers"):
+                            getattr(module, _view_attr, None)
+                        return
+                    if external is None:
+                        external = (
+                            owner.external_objects(args, kwargs)
+                            if _has_non_primitive_arg(args, kwargs)
+                            else set()
+                        )
+                    adopt_owned_children(owner, module, external, False)
+                    for _view_attr in ("_modules", "_parameters", "_buffers"):
+                        getattr(module, _view_attr, None)
+                    target_dtype = _default_tensor_dtype(owner.backend)
+                    _cast_owned_constructor_tensors(owner, module, external, target_dtype)
+                finally:
+                    if previous is None:
+                        vars(module).pop("_native_parameter_construction", None)
+                    else:
+                        object.__setattr__(module, "_native_parameter_construction", previous)
+            return
         padding_mode = self._take_torch_only_kwargs(kwargs)
         arguments = self.signature.bind_partial(module, *args, **kwargs)
         requested_dtype = arguments.arguments.get("dtype")
         requested_device = arguments.arguments.get("device")
-        external = owner.external_objects(args, kwargs)
+        external = (
+            owner.external_objects(args, kwargs)
+            if _has_non_primitive_arg(args, kwargs)
+            else set()
+        )
         frozen = False
         if self.native.__name__ == "Embedding":
             arguments = inspect.signature(self.original).bind_partial(module, *args, **kwargs)
@@ -472,12 +593,17 @@ class NNFrontendOwner:
     def external_objects(self, args, kwargs):
         seen = set()
         pending = [args, kwargs]
+        native_module = self.native_module
+        primitives = _PRIMITIVE_TYPES
         while pending:
             value = pending.pop()
-            if id(value) in seen:
+            if type(value) in primitives:
                 continue
-            seen.add(id(value))
-            if isinstance(value, self.native_module):
+            obj_id = id(value)
+            if obj_id in seen:
+                continue
+            seen.add(obj_id)
+            if isinstance(value, native_module):
                 pending.extend(vars(value).values())
             elif isinstance(value, dict):
                 pending.extend(value.values())
