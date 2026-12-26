@@ -18,14 +18,13 @@ def allow_composite(op, x, weight, bias, stride, padding, dilation, groups, outp
 
 
 def check_volume_bias(op, x, weight, bias, channels):
-    import jittor as jt
-    from jittor._core.dtypes import dtype_name
-    from jittor._runtime import dispatch
-
     # The 3-D library ABI computes the unbiased result. Validate the separate
     # affine operand before a provider can admit just the first two operands.
     if bias is None:
         return
+    import jittor as jt
+    from jittor._core.dtypes import dtype_name
+    from jittor._runtime import dispatch
     if not isinstance(bias, jt.Var) or tuple(bias.shape) != (channels,):
         raise jt.JittorShapeError(f"{op} expects a bias of shape ({channels},)")
     ctx = dispatch.dispatch_context(x, weight, bias)
