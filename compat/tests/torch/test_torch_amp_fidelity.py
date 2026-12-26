@@ -667,6 +667,7 @@ class TestTorchAutocastNumerics(cu.JittorTestCase):
         infinite = jt.array(np.full(4, np.inf, dtype="float32"))
         optimizer.param_groups[0]["grads"] = [infinite]
         self.assertIsNone(scaler.step(optimizer))
+        self.assertIs(optimizer.param_groups[0]["grads"][0], infinite)
         scaler.update()
         self.assertEqual(optimizer.steps, 0)
         self.assertEqual(scaler.get_scale(), 64.0)

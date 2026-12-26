@@ -71,11 +71,15 @@ class GradScaler(_NativeGradScaler):
         self._scale_initialized = False
         self._optimizer_states = {}
 
-    # Native optimizers clear consumed gradients on a skipped step. Torch's
-    # caller owns zero_grad(), and may inspect non-finite gradients afterwards.
-    _clear_grads_on_skip = False
     _allow_fp16_grads = False
     _allow_empty_gradients = False
+
+    def _clear_grads_on_skip(self, optimizer):
+        """Drop the bridge's step inputs, leaving Tensor.grad for the caller."""
+        if isinstance(optimizer, jt.optim.Optimizer):
+            for group in optimizer.param_groups:
+                group.pop("grads", None)
+            optimizer._grad_map.clear()
 
     def scale(self, outputs):
         if not self._enabled:
