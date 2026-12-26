@@ -3,6 +3,9 @@ from jittor._core.dtypes import dtype_name
 from typing import Any
 
 
+_PRIMITIVE_TYPES = (int, float, bool, str, bytes, type(None))
+
+
 class ChildAdoption:
     def __init__(self, owner, module, external):
         self.owner = owner
@@ -11,6 +14,8 @@ class ChildAdoption:
         self.memo = {id(module): module}
 
     def adapt_value(self, value):
+        if type(value) in _PRIMITIVE_TYPES:
+            return value
         if id(value) in self.external:
             return value
         if id(value) in self.memo:
@@ -68,6 +73,8 @@ class ParameterRewrite:
         self.memo = {}
 
     def replace(self, value):
+        if type(value) in _PRIMITIVE_TYPES:
+            return value
         if id(value) in self.protected:
             return value
         if id(value) in self.replacements:
