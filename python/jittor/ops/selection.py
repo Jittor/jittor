@@ -99,10 +99,10 @@ The returned var has the same number of dimensions as the original var (x). The 
         raise IndexError(
             "index_select: index is supposed to be a vector, but got a %d-D "
             "index of shape %s" % (indices.ndim, list(indices.shape)))
-    result = _index_select_acl(input, dim, indices)
-    if result is not None:
-        return result
     res = _BACKEND_GATHER(input, indices, dim, 1)
     if res is not None:
         return res
+    result = _index_select_acl(input, dim, indices)
+    if result is not None:
+        return result
     return input[(slice(None),) * dim + (indices,)]
