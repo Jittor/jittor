@@ -5,6 +5,8 @@
 #include <vector>
 #include "ops/composite/contiguous_op.h"
 #include "core/var.h"
+#include "runtime/backend.h"
+#include "runtime/device.h"
 
 namespace jittor {
 static int transpose_column_begin(const Var* input, int unit_axis, int64& columns) {
@@ -300,8 +302,45 @@ static void copy_strided_bytes_cpu(
 
 } // namespace
 
+bool ContiguousOp::can_native_cuda_run() const {
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    if (!x || !y) return false;
+    if (x->has_dynamic_shape() || x->has_unresolved_storage_layout()) return false;
+    const int rank = static_cast<int>(x->shape.size());
+    if (rank < 0 || rank > 32) return false;
+    const size_t item_size = static_cast<size_t>(x->dsize());
+    if (!item_size || item_size > 16 || (item_size & (item_size - 1))) return false;
+    for (int d = 0; d < rank; ++d) {
+        if (x->storage_stride(d) < 0) return false;
+    }
+    return backend_ops(BackendId::Cuda).copy_dense_from_strided != nullptr;
+#else
+    return false;
+#endif
+}
+
 void ContiguousOp::run() {
     if (x->num <= 0) return;
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    if (execution_backend() == BackendId::Cuda) {
+        const int rank = static_cast<int>(x->shape.size());
+        CHECK(rank >= 0 && rank <= 32);
+        int64 shape[32];
+        int64 strides[32];
+        for (int d = 0; d < rank; ++d) {
+            shape[d] = x->shape[d];
+            strides[d] = x->storage_stride(d);
+        }
+        const int dev = (y->allocator && y->allocator->is_cuda())
+            ? y->allocator->device()
+            : ((x->allocator && x->allocator->is_cuda())
+                ? x->allocator->device() : current_device());
+        CHECK(backend_copy_dense_from_strided(
+            y->ptr<void>(), x->ptr<void>(), Device{BackendId::Cuda, dev},
+            shape, strides, rank, static_cast<size_t>(x->dsize())));
+        return;
+    }
+#endif
     pack_strided_cpu(x, x->ptr<void>(), y->ptr<void>());
 }
 

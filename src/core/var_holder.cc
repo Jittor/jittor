@@ -35,6 +35,7 @@
 #include "ops/composite/clone_op.h"
 #include "ops/composite/strided_view_op.h"
 #include "ops/composite/getitem_op.h"
+#include "ops/composite/indexed_storage_write_cuda.h"
 #include "type/fp16_compute.h"
 #include "mem/swap.h"
 #include "runtime/executor_entry.h"
@@ -4101,7 +4102,7 @@ bool VarHolder::try_indexed_storage_write(VarHolder* values,
     const bool hip_slice = target_backend == BackendId::Rocm;
     const bool single_axis = (count == 1 && axes.size() == 1 && axes[0] > 0);
     if (hip_slice && !capturing_step && keep_graph) return false;
-    if (rank <= 0 || rank > 16 || count <= 0 || count > rank || count != axes.size()
+    if (rank <= 0 || rank > 16 || count <= 0 || count > rank || count != axes.size() || axes[0] < 0 || axes[0] >= rank
             || (hip_slice ? count != 1 : (!single_axis && axes[0] != 0))
             || (dtype != ns_float32 && dtype != ns_bfloat16 && dtype != ns_float16)
             || source->dtype() != dtype
@@ -4109,7 +4110,7 @@ bool VarHolder::try_indexed_storage_write(VarHolder* values,
             || (target_backend != BackendId::Cuda && target_backend != BackendId::Rocm
                 && target_backend != BackendId::Acl)
             || construction_target_backend(source) != target_backend
-            || (hip_slice && source->device_id != target->device_id)) return false;
+            || ((hip_slice || target_backend == BackendId::Cuda) && source->device_id != target->device_id)) return false;
     if (hip_slice && (target->num <= 0
             || axes[0] < 0 || axes[0] >= rank
             || (!capturing_step && (!target->is_finished() || !target->mem_ptr || target->flag(VarFlags::_kept))))) return false;
@@ -4261,8 +4262,9 @@ bool VarHolder::try_indexed_storage_write(VarHolder* values,
     const int64 rows = indices[0]->var->num;
     const int64 src_rows = (hip_slice || single_axis) ? source->shape[axes[0]] : source->shape[0];
     if (!rows || src_rows != rows || !source->num) return false;
-    vector<bool> indexed(rank, false);
+    bool indexed[16]{};
     vector<Var*> native_indices;
+    native_indices.reserve(count);
     for (int i = 0; i < count; ++i) {
         const int axis = axes[i];
         auto* index = indices[i]->var;
@@ -4270,24 +4272,26 @@ bool VarHolder::try_indexed_storage_write(VarHolder* values,
                 || index->shape.size() != 1 || index->num != rows || !index->is_contiguous()
                 || (index->dtype() != ns_int32 && index->dtype() != ns_int64)
                 || construction_target_backend(index) != target_backend
-                || (hip_slice && index->device_id != target->device_id)
+                || ((hip_slice || target_backend == BackendId::Cuda) && index->device_id != target->device_id)
                 || may_alias(index)) return false;
         indexed[axis] = true;
         native_indices.push_back(index);
     }
-    vector<std::pair<int64, int64>> layout;
+    std::pair<int64, int64> layout[16];
+    int nlayout = 0;
     int dimension = 1;
     for (int i = 0; i < rank; ++i) {
         const int64 stride = target->storage_stride(i);
         const int src_dim = (hip_slice || single_axis) ? i : dimension;
         if (stride < 0 || (!indexed[i] && source->shape[src_dim] != target->shape[i])) return false;
         if (!indexed[i]) ++dimension;
-        if (target->shape[i] > 1) layout.emplace_back(stride, target->shape[i]);
+        if (target->shape[i] > 1) layout[nlayout++] = {stride, target->shape[i]};
     }
-    std::sort(layout.begin(), layout.end());
+    std::sort(layout, layout + nlayout);
     int64 extent = 1;
-    for (auto item : layout) {
-        if (item.first < extent) return false;
+    for (int i = 0; i < nlayout; ++i) {
+        const auto& item = layout[i];
+        if (item.first < extent || item.first > INT64_MAX / item.second) return false;
         extent = item.first * item.second;
     }
     check_inplace_autograd();
@@ -4303,7 +4307,7 @@ bool VarHolder::try_indexed_storage_write(VarHolder* values,
         allocation->set_flag(VarFlags::_stop_fuse, 1);
     static auto make_store = op_constructor<VarPtr, Var*, Var*, Var*, vector<Var*>&&, NanoVector>(
         "indexed_storage_write");
-    if (hip_slice) {
+    if (hip_slice || (target_backend == BackendId::Cuda && autograd_policy.stop_outputs_when_inputs_stopped)) {
         root->ensure_autograd_alias();
         if (root != this) ensure_autograd_alias();
     }
@@ -4318,6 +4322,153 @@ bool VarHolder::try_indexed_storage_write(VarHolder* values,
         *root = move(updated);
     }
     return true;
+}
+
+bool VarHolder::try_index_copy_inplace(int64 dim, VarHolder* index, VarHolder* source) {
+    if (!index || !source || var->is_meta || index->var->is_meta || source->var->is_meta)
+        return false;
+    if (!runtime_flag_no_grad() || graph_capture_active())
+        return false;
+    Var* target = var;
+    const int rank = static_cast<int>(target->shape.size());
+    if (rank <= 0 || rank > 16 || dim < -rank || dim >= rank)
+        return false;
+    const int axis = static_cast<int>(dim < 0 ? dim + rank : dim);
+    if (construction_target_backend(target) != BackendId::Cuda)
+        return false;
+    const auto dtype = target->dtype();
+    Var* src_v = source->var;
+    Var* idx_v = index->var;
+    if ((dtype != ns_float32 && dtype != ns_bfloat16 && dtype != ns_float16)
+            || src_v->dtype() != dtype)
+        return false;
+    if (static_cast<int>(src_v->shape.size()) != rank)
+        return false;
+    const int idx_rank = static_cast<int>(idx_v->shape.size());
+    if (idx_rank > 1)
+        return false;
+    const auto idx_dtype = idx_v->dtype();
+    if (idx_dtype != ns_int32 && idx_dtype != ns_int64)
+        return false;
+    if (construction_target_backend(src_v) != BackendId::Cuda
+            || construction_target_backend(idx_v) != BackendId::Cuda)
+        return false;
+    const int64 rows = idx_v->num;
+    if (target->num <= 0 || rows <= 0 || src_v->shape[axis] != rows || src_v->num <= 0)
+        return false;
+    for (int d = 0; d < rank; ++d) {
+        if (d != axis && src_v->shape[d] != target->shape[d])
+            return false;
+    }
+
+#if defined(IS_CUDA) && !defined(IS_COREX) && !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
+    // Direct eager CUDA launch when all operands are finished, contiguous
+    // (source/index), unaliased on the same CUDA device, with no pending readers,
+    // step capture, or inflight async work. Avoids O(N^2) lazy write chains.
+    if (!state_capture_active() && !keep_graph && !check_graph
+            && async_exec_inflight.load(std::memory_order_acquire) == 0
+            && !profiler_enable
+            && !is_view() && !views
+            && target->is_finished() && target->mem_ptr && target->is_contiguous()
+            && src_v->is_finished() && src_v->mem_ptr && src_v->is_contiguous()
+            && idx_v->is_finished() && idx_v->mem_ptr && idx_v->is_contiguous()
+            && target->allocator && target->allocator->is_cuda()
+            && src_v->allocator && src_v->allocator->is_cuda()
+            && idx_v->allocator && idx_v->allocator->is_cuda()
+            && target->allocator->device() == src_v->allocator->device()
+            && target->allocator->device() == idx_v->allocator->device()
+            && !target->flag(VarFlags::_kept) && !target->flag(VarFlags::_is_swapped)
+            && !target->flag(VarFlags::_execution_failed)
+            && !src_v->flag(VarFlags::_kept) && !src_v->flag(VarFlags::_is_swapped)
+            && !src_v->flag(VarFlags::_execution_failed)
+            && !idx_v->flag(VarFlags::_kept) && !idx_v->flag(VarFlags::_is_swapped)
+            && !idx_v->flag(VarFlags::_execution_failed)
+            && target->allocator->device() >= 0 && target->allocator->device() < 64
+            && (!target->input() || target->input()->saved_storage_versions.empty())
+            && !may_have_saved_storage_readers(target)
+            && backend_ops(BackendId::Cuda).indexed_storage_write != nullptr) {
+        TryExecutorEntryScope entry;
+        // mem_ptr already includes the view offset. All three operands
+        // are dense, so their spans are exactly size bytes.
+        auto disjoint = [target](const Var* v) {
+            const auto a = reinterpret_cast<uintptr_t>(target->mem_ptr);
+            const auto b = reinterpret_cast<uintptr_t>(v->mem_ptr);
+            return a < b ? b - a >= uintptr_t(target->size) : a - b >= uintptr_t(v->size);
+        };
+        if (entry.owns && disjoint(src_v) && disjoint(idx_v)) {
+            IndexedStorageLayout layout{};
+            layout.rank = rank;
+            layout.nindex = 1;
+            layout.count = src_v->num;
+            layout.src_axis = axis;
+            layout.dst_contig = 1;
+            int64 stride = 1;
+            for (int d = rank - 1; d >= 0; --d) {
+                layout.shape[d] = target->shape[d];
+                layout.stride[d] = stride;
+                stride *= target->shape[d];
+            }
+            int64 outer = 1, inner = 1;
+            for (int d = 0; d < axis; ++d) outer *= target->shape[d];
+            for (int d = axis + 1; d < rank; ++d) inner *= target->shape[d];
+            layout.outer_size = outer;
+            layout.inner_size = inner;
+            layout.index_rows = rows;
+            layout.axes[0] = axis;
+            layout.indices[0] = idx_v->mem_ptr;
+            layout.is64[0] = (idx_dtype == ns_int64) ? 1 : 0;
+            check_inplace_autograd();
+            const int dev = target->allocator->device();
+            const Device device{BackendId::Cuda, dev};
+            const uint64 dev_mask = 1ull << dev;
+            struct DirectWriteStreamGuard {
+                uint64 devices;
+                explicit DirectWriteStreamGuard(uint64 devs) : devices(devs) {
+                    backend_compute_stream_acquire();
+                }
+                void release() {
+                    const auto mask = devices;
+                    devices = 0;
+                    backend_compute_stream_release(mask);
+                }
+                ~DirectWriteStreamGuard() {
+                    if (devices) {
+                        // Preserve the original exception during unwinding.
+                        try { release(); } catch (...) {}
+                    }
+                }
+            } stream_guard(dev_mask);
+            StepTraceDirectOpScope write_trace("indexed_storage_write", dev, src_v->size);
+            record_inplace_write();
+            record_active_launch(backend_stream(device, BackendStreamKind::Compute));
+            publish_outstanding_accelerator_devices(dev_mask);
+            CHECK(backend_indexed_storage_write(
+                target->ptr<void>(), src_v->ptr<void>(), device,
+                static_cast<size_t>(target->dsize()), layout, device_index_fault()));
+            stream_guard.release();
+            return true;
+        }
+    }
+#endif
+
+    unique_ptr<VarHolder> src_owned;
+    VarHolder* src_arg = source;
+    if (!src_v->is_contiguous()) {
+        src_owned.reset(new VarHolder(contiguous_storage(src_v)));
+        src_arg = src_owned.get();
+    }
+    unique_ptr<VarHolder> idx_owned;
+    VarHolder* idx_arg = index;
+    if (idx_rank == 0) {
+        VarPtr flat = make_storage_reshape(idx_v, NanoVector({1}));
+        if (!flat->is_contiguous()) flat = contiguous_storage(flat.ptr);
+        idx_owned.reset(new VarHolder(move(flat)));
+        idx_arg = idx_owned.get();
+    } else if (!idx_v->is_contiguous()) {
+        idx_owned.reset(new VarHolder(contiguous_storage(idx_v)));
+        idx_arg = idx_owned.get();
+    }
+    return try_indexed_storage_write(src_arg, vector<VarHolder*>{idx_arg}, NanoVector({axis}));
 }
 
 bool VarHolder::try_slice_fill_write(NanoVector starts, NanoVector lens,

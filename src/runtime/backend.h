@@ -7,6 +7,8 @@ namespace jittor {
 struct Allocator;
 struct Var;
 struct Op;
+struct IndexFault;
+struct IndexedStorageLayout;
 
 enum class BackendId : uint32 { Cpu = 0, Cuda = 1, Acl = 2, Rocm = 3, Corex = 4 };
 
@@ -104,6 +106,13 @@ struct BackendOps {
     // caller must use its contiguous-run fallback. No dtype conversion.
     bool (*copy_strided_from_dense)(void*, const void*, Device, const int64*,
                                     const int64*, int, size_t) = nullptr;
+    // Optional same-device copy from a validated strided source into dense
+    // storage on the compute stream. False asks the caller to use its fallback.
+    bool (*copy_dense_from_strided)(void*, const void*, Device, const int64*,
+                                    const int64*, int, size_t) = nullptr;
+    // Optional same-device precompiled indexed storage write on the compute stream.
+    bool (*indexed_storage_write)(void*, const void*, Device, size_t,
+                                  const IndexedStorageLayout&, IndexFault*) = nullptr;
     void (*synchronize)(uint64) = nullptr;
     void* (*stream)(int, BackendStreamKind) = nullptr;
     void (*enable_peer)(int, int) = nullptr;
@@ -186,6 +195,13 @@ EXTERN_LIB void cuda_fill_bytes(void* dst, Device device, int value, size_t size
 EXTERN_LIB bool backend_copy_strided_from_dense(void* dst, const void* src, Device device,
                                                const vector<int64>& shape,
                                                const vector<int64>& strides, size_t item_size);
+EXTERN_LIB bool backend_copy_dense_from_strided(void* dst, const void* src, Device device,
+                                                const int64* shape, const int64* strides,
+                                                int rank, size_t item_size);
+EXTERN_LIB bool backend_indexed_storage_write(void* dst, const void* src, Device device,
+                                              size_t item_size,
+                                              const IndexedStorageLayout& layout,
+                                              IndexFault* fault);
 EXTERN_LIB void backend_synchronize(Device device);
 EXTERN_LIB BackendStream backend_stream(Device device, BackendStreamKind kind);
 EXTERN_LIB BackendEvent backend_event(Device device, bool timing = false);

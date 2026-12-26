@@ -1334,7 +1334,10 @@ void Op::prepare_codegen_key(JK& jk, bool fused_member) {
     jk << name();
     auto pre_size = jk.size;
     const auto backend = execution_backend();
-    if (fused_member || !(backend == BackendId::Cpu && is_op(op_ids::contiguous())))
+    const bool native_contiguous = !fused_member && is_op(op_ids::contiguous())
+        && (backend == BackendId::Cpu
+            || (backend == BackendId::Cuda && static_cast<ContiguousOp*>(this)->can_native_cuda_run()));
+    if (!native_contiguous)
         prepare_fragment_on(jk, backend);
     if (jk.size == pre_size) {
         // not a jit op

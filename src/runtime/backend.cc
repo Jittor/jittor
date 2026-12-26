@@ -96,6 +96,26 @@ bool backend_copy_strided_from_dense(void* dst, const void* src, Device device,
     return copy(dst, src, device, shape.data(), strides.data(), int(shape.size()), item_size);
 }
 
+bool backend_copy_dense_from_strided(void* dst, const void* src, Device device,
+                                     const int64* shape, const int64* strides,
+                                     int rank, size_t item_size) {
+    const auto copy = backend_ops(device.backend).copy_dense_from_strided;
+    if (!copy) return false;
+    USER_CHECK(rank >= 0 && item_size && (rank == 0 || (shape && strides)))
+        << "Invalid strided storage copy descriptor";
+    return copy(dst, src, device, shape, strides, rank, item_size);
+}
+
+bool backend_indexed_storage_write(void* dst, const void* src, Device device,
+                                   size_t item_size,
+                                   const IndexedStorageLayout& layout,
+                                   IndexFault* fault) {
+    const auto writer = backend_ops(device.backend).indexed_storage_write;
+    if (!writer) return false;
+    USER_CHECK(item_size) << "Invalid indexed storage write descriptor";
+    return writer(dst, src, device, item_size, layout, fault);
+}
+
 void backend_synchronize(Device device) {
     USER_CHECK(device.index >= 0 && device.index < 64) << "Invalid synchronization device";
     backend_ops(device.backend).synchronize(1ull << device.index);

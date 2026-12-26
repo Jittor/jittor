@@ -669,6 +669,9 @@ struct VarHolder {
     // @pyjt(_try_indexed_storage_write)
     bool try_indexed_storage_write(VarHolder* values, vector<VarHolder*>&& indices,
                                    NanoVector axes);
+    // Fast single-axis in-place index_copy_ path for CUDA tensors.
+    // @pyjt(_try_index_copy_inplace)
+    bool try_index_copy_inplace(int64 dim, VarHolder* index, VarHolder* source);
     // @pyjt(_try_slice_fill_write)
     bool try_slice_fill_write(NanoVector starts, NanoVector lens, NanoVector steps,
                               float64 fill_val);

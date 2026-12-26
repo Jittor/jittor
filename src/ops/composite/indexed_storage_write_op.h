@@ -20,6 +20,7 @@ struct IndexedStorageWriteOp : Op {
                          vector<Var*>&& indices, NanoVector axes);
     const char* name() const override { return "indexed_storage_write"; }
     void infer_shape() override;
+    void run() override;
     DECLARE_jit_run;
 };
 

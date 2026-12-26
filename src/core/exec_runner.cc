@@ -87,7 +87,7 @@ static bool op_name_is_stream_aware_cuda(const char* n) {
     if (!n) return false;
     static const std::unordered_set<std::string> kAllowlist{
         // Core runtime / copy ops
-        "copy", "array", "device_copy", "empty",
+        "copy", "array", "device_copy", "empty", "indexed_storage_write",
         // Audited cuBLAS ops (`cublas_bind_stream` + `cuda_compute_stream`)
         "cublas_matmul", "cublas_batched_matmul", "cublas_acc_matmul",
         "cublas_solve_batched", "cublas_trsm",
@@ -118,6 +118,9 @@ static inline bool op_uses_active_cuda_stream(const Op* op, bool is_fused_op, bo
     if (is_nvrtc) return true;
     if (is_fused_op || !op) return false;
     if (op->is_storage_view()) return true;
+    // A dynamic layout can still select a legacy JIT kernel for this OpId.
+    if (op->is_op(op_ids::contiguous()))
+        return static_cast<const ContiguousOp*>(op)->can_native_cuda_run();
     // Cache allowlist membership per OpId (1=allowed, 2=relay) in an O(1) table.
     // ExecutorEntryScope serializes callers; an atomic array stays data-race-free.
     static constexpr size_t kMaxCachedOpIds = 1024;
@@ -1868,7 +1871,8 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
                             single_contig = true;
                         } else if (cb == BackendId::Cuda) {
                             const auto* contig = static_cast<ContiguousOp*>(sop);
-                            if (contig->cuda_copy_width > 1 || contig->cuda_transpose_axis >= 0)
+                            if (contig->can_native_cuda_run()
+                                    || contig->cuda_copy_width > 1 || contig->cuda_transpose_axis >= 0)
                                 single_contig = true;
                         }
                     }
