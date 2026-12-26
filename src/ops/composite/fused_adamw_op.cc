@@ -13,10 +13,11 @@ FusedAdamwOp::FusedAdamwOp(
     vector<Var*>&& parameters, vector<Var*>&& moments,
     vector<Var*>&& variances, vector<Var*>&& gradients, Var* step,
     float64 lr, float64 beta1, float64 beta2,
-    float64 weight_decay, float64 eps, bool torch_bf16_rounds)
+    float64 weight_decay, float64 eps, bool torch_bf16_rounds, bool torch_foreach)
     : parameters(parameters), moments(moments), variances(variances),
       gradients(gradients), step(step), lr(lr), beta1(beta1), beta2(beta2),
-      weight_decay(weight_decay), eps(eps), torch_bf16_rounds(torch_bf16_rounds) {
+      weight_decay(weight_decay), eps(eps), torch_bf16_rounds(torch_bf16_rounds),
+      torch_foreach(torch_foreach) {
     USER_CHECKop(parameters.size(),>,0);
     USER_CHECKop(parameters.size(),==,moments.size());
     USER_CHECKop(parameters.size(),==,variances.size());
@@ -76,6 +77,7 @@ void FusedAdamwOp::infer_shape() {
 void FusedAdamwOp::jit_prepare(JK& jk) {
     add_jit_define(jk, "T", parameters[0]->dtype());
     add_jit_define(jk, "StepT", step->dtype());
+    if (torch_foreach && parameters[0]->dtype() == ns_float32) jk << "«FOREACH_ADDCMUL=1";
     if (torch_bf16_rounds) jk << "«BF16_STAGED=1";
 }
 
@@ -164,7 +166,11 @@ __device__ __forceinline__ void adamw_element(const AdamwStep& s, ElemT grad, El
                                               ElemT& m, ElemT& v) {
     const AccT param = AccT(T(AccT(p) * s.decay));
     const AccT moment = s.beta1 * AccT(m) + s.one_minus_beta1 * AccT(grad);
+#ifdef FOREACH_ADDCMUL
+    const AccT variance = fmaf(s.one_minus_beta2, grad * grad, s.beta2 * v);
+#else
     const AccT variance = s.beta2 * AccT(v) + s.one_minus_beta2 * AccT(grad) * AccT(grad);
+#endif
     const AccT m_r = AccT(T(moment));
     const AccT v_r = AccT(T(variance));
     m = ElemT(m_r);
