@@ -856,3 +856,18 @@ def test_missing_parent_does_not_leave_root_alias_rebound():
 
     assert published["torch.torch"] is owner
     assert not hasattr(namespace, "optim")
+
+
+def test_namespace_only_delegates_bootstrap_misses():
+    native = types.ModuleType("native")
+    native.Tensor = object()
+    native.backend_only = object()
+    target = TorchNamespace(native)
+    assert target.Tensor is native.Tensor
+    target.Tensor = local = object()
+    assert target.Tensor is local
+    target._seal()
+    assert target.Tensor is local
+    assert not hasattr(target, "backend_only")
+    del target.Tensor
+    assert not hasattr(target, "Tensor")
