@@ -7,6 +7,7 @@
 #include <cmath>
 #include <climits>
 #include "core/var.h"
+#include "core/grad.h"
 #include "core/executor.h"
 #include "core/var_holder.h"
 #include "ops/composite/getitem_op.h"
@@ -25,6 +26,9 @@ namespace jittor {
 
 static auto make_number = op_constructor<VarPtr, float, Var*>("number");
 static auto make_unary = op_constructor<VarPtr, Var*, NanoString>("unary");
+static auto make_reshape = op_constructor<VarPtr, Var*, NanoVector>("reshape");
+static auto make_contiguous = op_constructor<VarPtr, Var*>("contiguous");
+static auto make_copy = op_constructor<VarPtr, Var*>("copy");
 static auto make_setitem = op_constructor<VarPtr, Var*, VarSlices&&, Var*, NanoString>("setitem");
 static auto make_reindex = op_constructor<VarPtr, Var*, NanoVector, vector<string>&&, float64, vector<string>&&, vector<Var*>&&>("reindex");
 
@@ -547,23 +551,108 @@ static VarPtr try_slice_grad_reindex(GetitemOp* op, Var* v, Var* out, Var* dout)
     return make_reindex(dout, v->shape, move(indexes), 0, move(overflow), {});
 }
 
+static bool is_bijective_full_slice(const GetitemOp* op, const Var* v, const Var* out, const Var* dout) {
+    if (op->pending_dynamic_infer || op->needs_shape_reinfer() || op->_outputs.size() != 1)
+        return false;
+    if (!v || !out || !dout || v->has_dynamic_shape() || out->has_dynamic_shape()
+            || dout->has_dynamic_shape())
+        return false;
+    const int nin = (int)v->shape.size();
+    if (nin <= 0 || v->num <= 0 || out->num != v->num || dout->num != v->num
+            || dout->shape != out->shape || (int)op->i_to_vs.size() != nin)
+        return false;
+    for (int k = 0; k < op->vs.n; ++k) {
+        if (op->vs.slices[k].is_var() || op->vs.slices[k].is_str())
+            return false;
+    }
+    for (int i = 0; i < nin; ++i) {
+        const int vid = op->i_to_vs[i];
+        if (vid < 0) continue;
+        if (vid >= op->vs.n) return false;
+        const auto& s = op->vs.slices[vid];
+        if (s.is_int()) {
+            if (v->shape[i] != 1) return false;
+        } else if (s.is_slice()) {
+            if (s.slice.mask == 7) continue;
+            if (s.slice.step != 1 || s.slice.start != 0 || s.slice.stop != v->shape[i])
+                return false;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+// `zeros` is a freshly created, unexposed `make_number(0, ...)` buffer owned
+// solely by this gradient node. Sharing its storage with the `SetitemOp`
+// output lets `SetitemOp` scatter directly into the zero-filled buffer
+// (`op == ip`), skipping a duplicate full-size allocation and full-tensor copy.
+static inline void try_share_fresh_zeros(Var* zeros, Var* gradient, Var* value) {
+    if (zeros && gradient
+            && !zeros->is_meta && !gradient->is_meta
+            && zeros->num > 0 && !zeros->mem_ptr && !zeros->is_sharing()
+            && zeros->is_contiguous()
+            && !gradient->mem_ptr && !gradient->is_sharing()
+            && !gradient->is_finished() && gradient->is_contiguous()
+            && gradient->num == zeros->num && gradient->dtype() == zeros->dtype()
+            && gradient->size == zeros->size && gradient->shape == zeros->shape
+            && zeros != value && (!value || !zeros->shares_allocation_with(value)))
+        gradient->share_with(zeros);
+}
+
+// Whether `dout` is an unshared, pending internal gradient owned solely by
+// `grad()` for this output node. Returning a zero-alloc `make_reshape` alias
+// is only safe when `dout` cannot be observed elsewhere (e.g. finished tensor,
+// live Python holder from a hook or `grad_outputs`, established share ring,
+// sibling fan-out consumer, or `out` itself being an active grad target/hook).
+static inline bool has_external_grad_aliasing(const Var* var) {
+    return !var || var->is_finished() || var->mem_ptr != nullptr
+        || var->holder != nullptr || var->is_sharing()
+        || var->share_prev != nullptr || var->share_next != nullptr
+        || var->storage != nullptr || !var->_outputs.empty();
+}
+
+static inline bool is_exclusive_pending_grad(const Var* dout, Var* out) {
+    if (!dout || dout->is_meta)
+        return true;
+    if (has_external_grad_aliasing(dout))
+        return false;
+    if (dout->liveness.backward.count() > 1)
+        return false;
+    if (out && (out->grad_hook
+            || any_active_grad_target_ptrs({static_cast<int64>(reinterpret_cast<uintptr_t>(out))})))
+        return false;
+    return true;
+}
+
 VarPtr GetitemOp::grad(Var* out, Var* dout, Var* v, int v_index) {
     if (v_index)
         return nullptr;
+    if (is_bijective_full_slice(this, v, out, dout)) {
+        const bool dout_exclusive = is_exclusive_pending_grad(dout, out);
+        VarPtr value = dout;
+        if (value->dtype() != v->dtype()) value = make_unary(value, v->dtype());
+        if (value->has_dynamic_shape() || value->has_unresolved_storage_layout() || !value->is_contiguous())
+            value = make_contiguous(value);
+        if (!value->is_meta && ((value.ptr == dout && !dout_exclusive)
+                || has_external_grad_aliasing(value.ptr)))
+            value = make_copy(value);
+        return make_reshape(value, v->shape);
+    }
     if (auto dx = try_slice_grad_reindex(this, v, out, dout); dx.ptr)
         return dx;
     auto zeros = make_number(0, v);
     for (int i=0; i<vs.n; i++)
         if (vs.slices[i].is_var()) {
             auto gradient = make_setitem(zeros, VarSlices(vs, true), dout, ns_add);
-            if (zeros->num >= 0 && !zeros->mem_ptr && !zeros->is_sharing()
-                    && zeros->is_contiguous())
-                gradient->share_with(zeros);
+            try_share_fresh_zeros(zeros.ptr, gradient.ptr, dout);
             return gradient;
         }
     VarPtr value = dout;
     if (value->dtype() != zeros->dtype()) value = make_unary(value, zeros->dtype());
-    return make_setitem(zeros, VarSlices(vs, true), value, ns_void);
+    auto gradient = make_setitem(zeros, VarSlices(vs, true), value, ns_void);
+    try_share_fresh_zeros(zeros.ptr, gradient.ptr, value.ptr);
+    return gradient;
 }
 
 VarPtr GetitemOp::grad_into(Var* acc, Var* dout) {
@@ -575,6 +664,7 @@ VarPtr GetitemOp::grad_into(Var* acc, Var* dout) {
 void GetitemOp::grads(Var** dout, VarPtr* dins) {
     VarPtr x = dout[1];
     VarPtr y = dout[0];
+    const bool fresh_zeros = !x;
     if (!x) {
         auto in = inputs().front();
         // Zero-initialize whenever allocating a fresh accumulator: earlier
@@ -587,6 +677,8 @@ void GetitemOp::grads(Var** dout, VarPtr* dins) {
     }
     if (y->dtype() != x->dtype()) y = make_unary(y, x->dtype());
     dins[0] = make_setitem(x, VarSlices(vs, true), y, dout[1] ? ns_add : ns_void);
+    if (fresh_zeros)
+        try_share_fresh_zeros(x.ptr, dins[0].ptr, y.ptr);
 }
 
 bool GetitemOp::can_fast_cuda_gather() {
