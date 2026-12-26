@@ -67,3 +67,29 @@ def test_cpu_half_scalar_rounding_and_gradient():
     assert torch.add(scale, x, alpha=1.0006).dtype == torch.float16
     with pytest.raises(RuntimeError, match="without overflow"):
         torch.add(scale, x, alpha=65505.)
+
+
+def test_cpu_trainable_scale_mixed_derivatives():
+    x = torch.tensor([.23, .44, .05], dtype=torch.float16, device="cpu", requires_grad=True)
+    scale = torch.tensor(1.0006, dtype=torch.float32, device="cpu", requires_grad=True)
+    view = x.view(1, 1, 1, 1, 3)
+    dy = torch.full_like(view, .15)
+    dx, ds = torch.autograd.grad(view * scale, (view, scale), dy, create_graph=True)
+    assert torch.autograd.grad(ds, view, retain_graph=True)[0].tolist() == dy.tolist()
+    mixed, = torch.autograd.grad(dx, scale, view.detach())
+    # Rounding only after reduction would give .1080322265625.
+    assert ds.item() == mixed.item() == .10797119140625
+
+
+def test_cpu_trainable_scale_rounding_is_local_to_each_product():
+    x = torch.tensor([.23, .44, .789], dtype=torch.float16, device="cpu", requires_grad=True)
+    scale = torch.tensor(1.0006, dtype=torch.float32, device="cpu", requires_grad=True)
+    dy = torch.full_like(x, .15)
+    # Only the two half products round their contributions. The caller's
+    # hook must still see the complete FP32 gradient including the third use.
+    seen = []
+    scale.register_hook(lambda grad: seen.append(grad.item()))
+    torch.autograd.backward([x * scale, x[:1] * scale, scale * .123456],
+                            [dy, dy[:1], torch.ones_like(scale)])
+    assert seen == [.3768434524536133]
+    assert scale.grad.item() == seen[0]

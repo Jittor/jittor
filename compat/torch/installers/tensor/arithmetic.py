@@ -33,23 +33,22 @@ def _scaled_add_operands(left, right, alpha, *, inplace=False):
     return left, right * alpha
 
 
-class _HalfScalarProduct(jt.Function):
-    """CPU scalar RHS uses FP32 opmath, but its gradient reduces Half products."""
-
-    def execute(self, x, scale):
-        self.x, self.scale = x, scale
-        return (x.float32() * scale).float16()
-
-    def grad(self, dy):
-        dx = (dy.float32() * self.scale).float16()
-        # Accumulate rounded products in float, round the reduction to
-        # the product dtype, then return it to the FP32 scalar leaf.
-        ds = (dy * self.x).float32().sum().float16().float32()
-        return dx, ds
+def _round_half_gradient(grad):
+    return grad.float16().float32()
 
 
-# Function creates an independent autograd context on every call.
-_half_scalar_product = _HalfScalarProduct()
+def _half_scalar_product(x, scale):
+    """Keep the FP32 multiply differentiable, including its mixed derivatives."""
+    # Round each product before the broadcast reduction and its sum after
+    # reduction. Both hooks belong to this use only, never to the caller's
+    # scalar, which may also feed unrelated FP32 expressions.
+    local = jt.ops.reshape(scale, (1,))
+    # A broadcast can be cloned for a higher derivative. Give its
+    # consumer a private view so the hook stays on the differentiated path.
+    expanded = jt.ops.reshape(local.broadcast(x), x.shape)
+    local._set_grad_hook(_round_half_gradient)
+    expanded._set_grad_hook(_round_half_gradient)
+    return (x.float32() * expanded).float16()
 
 
 def foreach_zero_(tensors):
