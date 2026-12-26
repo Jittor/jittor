@@ -9,7 +9,8 @@
 namespace jittor {
 
 // Unified differentiable CUDA avg pooling op:
-// mode: 0=avg_pool2d (4D), 1=avg_pool3d (5D), 2=adaptive_avg_pool2d (4D)
+// mode: 0=avg_pool1d/2d (3D/4D NCHW), 1=avg_pool3d (5D NCDHW),
+//       2=adaptive_avg_pool1d/2d (3D/4D NCHW), 3=adaptive_avg_pool2d (4D NHWC)
 struct FastAvgPoolOp : Op {
     Var* x;
     Var* out;

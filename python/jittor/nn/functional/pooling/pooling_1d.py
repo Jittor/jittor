@@ -25,6 +25,8 @@ def _with_batch_dim(x, operation):
 
 def _adaptive_avg_pool1d(x, *, output_size):
     # x: (N, C, L) -> (N, C, output_size); mirrors AdaptiveAvgPool2d for 1d.
+    if x.ndim == 3:
+        return _adaptive_avg_pool1d_batched(x, output_size=output_size)
     return _with_batch_dim(
         x, lambda batched: _adaptive_avg_pool1d_batched(
             batched, output_size=output_size))
@@ -32,13 +34,15 @@ def _adaptive_avg_pool1d(x, *, output_size):
 
 def _adaptive_avg_pool1d_batched(x, *, output_size):
     ol = output_size[0] if isinstance(output_size, (tuple, list)) else output_size
-    if ol is None:
-        ol = x.shape[2]
     N, C, L = x.shape
+    if ol is None:
+        ol = L
+    else:
+        ol = int(ol)
     if ol > 0 and L > 0:
-        res = _BACKEND_AVG_POOL(x.reshape((N, C, 1, L)), [], [], [], [1, int(ol)], True, 2)
+        res = _BACKEND_AVG_POOL(x, (), (), (), (ol,), True, 2)
         if res is not None:
-            return res.reshape((N, C, int(ol)))
+            return res
     if ol == 1:
         return x.reduce("mean", [2], keepdims=True)
     if ol == L:
@@ -76,6 +80,10 @@ def _max_pool1d_parameters(kernel_size, stride=None, padding=0, dilation=1, retu
 
 
 def _max_pool1d(x, *, ceil_mode, kernel_size, padding, return_indices, stride):
+    if x.ndim == 3:
+        return _max_pool1d_batched(
+            x, ceil_mode=ceil_mode, kernel_size=kernel_size,
+            padding=padding, return_indices=return_indices, stride=stride)
     return _with_batch_dim(
         x, lambda batched: _max_pool1d_batched(
             batched, ceil_mode=ceil_mode, kernel_size=kernel_size,
@@ -84,34 +92,29 @@ def _max_pool1d(x, *, ceil_mode, kernel_size, padding, return_indices, stride):
 
 def _max_pool1d_batched(x, *, ceil_mode, kernel_size, padding, return_indices, stride):
     N, C, L = x.shape
-    k, s, p = kernel_size, stride, padding
+    k, s, p = int(kernel_size), int(stride), int(padding)
     lo = _pool_output_size(L, k, s, p, ceil_mode)
     if lo > 0 and (lo - 1) * s < L + p:
+        need_idx = bool(return_indices)
+        res = _BACKEND_MAX_POOL(x, (k,), (s,), (p,), (lo,), need_idx, False, not need_idx)
+        if res is not None:
+            return res
         cast_bf16 = (
             not getattr(jt.flags, "no_grad", 0)
             and str(x.dtype).replace("torch.", "") == "bfloat16"
         )
         x_in = x.cast("float32") if cast_bf16 else x
         fast = try_dispatch(
-            "nn.pool2d", x_in.reshape((N, C, 1, L)), (1, int(k)), (1, int(s)),
-            (0, int(p)), None, bool(return_indices), bool(ceil_mode), False, "maximum",
+            "nn.pool2d", x_in.reshape((N, C, 1, L)), (1, k), (1, s),
+            (0, p), None, need_idx, bool(ceil_mode), False, "maximum",
         )
         if fast is not None:
-            if return_indices and isinstance(fast, tuple):
-                v = fast[0].reshape((N, C, int(lo)))
-                return (v.cast("bfloat16") if cast_bf16 else v), fast[1].reshape((N, C, int(lo))).int64()
-            if not return_indices:
-                v = fast.reshape((N, C, int(lo)))
+            if need_idx and isinstance(fast, tuple):
+                v = fast[0].reshape((N, C, lo))
+                return (v.cast("bfloat16") if cast_bf16 else v), fast[1].reshape((N, C, lo)).int64()
+            if not need_idx:
+                v = fast.reshape((N, C, lo))
                 return v.cast("bfloat16") if cast_bf16 else v
-        res = _BACKEND_MAX_POOL(
-            x.reshape((N, C, 1, L)), [1, int(k)], [1, int(s)], [0, int(p)],
-            [1, int(lo)], bool(return_indices), False,
-        )
-        if res is not None:
-            values = res[0].reshape((N, C, int(lo)))
-            if return_indices:
-                return values, res[1].reshape((N, C, int(lo)))
-            return values
     # Start padded windows at the first real element so even an all -inf
     # window selects a valid input. Arg-reduction routes ties to one winner.
     pos = f"i2*{s}+i3-{p}"
@@ -143,6 +146,11 @@ def _avg_pool1d_parameters(kernel_size, stride=None, padding=0, ceil_mode=False,
 
 
 def _avg_pool1d(x, *, ceil_mode, count_include_pad, kernel_size, padding, stride):
+    if x.ndim == 3:
+        return _avg_pool1d_batched(
+            x, ceil_mode=ceil_mode,
+            count_include_pad=count_include_pad, kernel_size=kernel_size,
+            padding=padding, stride=stride)
     return _with_batch_dim(
         x, lambda batched: _avg_pool1d_batched(
             batched, ceil_mode=ceil_mode,
@@ -152,26 +160,18 @@ def _avg_pool1d(x, *, ceil_mode, count_include_pad, kernel_size, padding, stride
 
 def _avg_pool1d_batched(x, *, ceil_mode, count_include_pad, kernel_size, padding, stride):
     N, C, L = x.shape
-    k, s, p = kernel_size, stride, padding
-    if ceil_mode:
-        lo = (L + 2 * p - k + s - 1) // s + 1
-        if (lo - 1) * s >= L + p:
-            lo -= 1
-    else:
-        lo = (L + 2 * p - k) // s + 1
+    k, s, p = int(kernel_size), int(stride), int(padding)
+    lo = _pool_output_size(L, k, s, p, ceil_mode)
     if lo > 0:
+        res = _BACKEND_AVG_POOL(x, (k,), (s,), (p,), (lo,), bool(count_include_pad), 0)
+        if res is not None:
+            return res
         fast = try_dispatch(
-            "nn.pool2d", x.reshape((N, C, 1, L)), (1, int(k)), (1, int(s)),
-            (0, int(p)), None, False, bool(ceil_mode), bool(count_include_pad), "mean",
+            "nn.pool2d", x.reshape((N, C, 1, L)), (1, k), (1, s),
+            (0, p), None, False, bool(ceil_mode), bool(count_include_pad), "mean",
         )
         if fast is not None:
-            return fast.reshape((N, C, int(lo)))
-        res = _BACKEND_AVG_POOL(
-            x.reshape((N, C, 1, L)), [1, int(k)], [1, int(s)], [0, int(p)],
-            [1, int(lo)], bool(count_include_pad), 0,
-        )
-        if res is not None:
-            return res.reshape((N, C, int(lo)))
+            return fast.reshape((N, C, lo))
     idx = ["i0", "i1", f"i2*{s}+i3-{p}"]
     summed = x.reindex([N, C, lo, k], idx, overflow_value=0.0).reduce("add", [3])
     if count_include_pad:
