@@ -543,7 +543,8 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
         maximize = bool(pg.get("maximize"))
         # Zero decay can use AdamW; coupled decay/maximize uses optim.adam_fused.
         coupled = not group_decoupled and (weight_decay != 0 or maximize)
-        want_fused = (fused is not False and (fused is True or pg.get("foreach") is not False)
+        foreach = pg.get("foreach")
+        want_fused = (fused is not False and (fused is True or foreach is not False)
                       and not pg.get("amsgrad") and (coupled or not maximize)
                       and (not coupled or all(isinstance(x, (int, float))
                                               for x in (lr, b0, b1, weight_decay, eps))))
@@ -708,11 +709,12 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
                         p.start_grad()
             continue
         step_capture.refuse("the per-parameter Adam update bakes its step count in")
-        # A single unfused update uses the ordinary storage-preserving
-        # tensor writers. They order pending readers of each destination
-        # themselves, without draining unrelated graphs on every step.
+        # For a single unfused update the storage-preserving writers order
+        # pending readers without draining unrelated graphs.
         single = (len(pg["params"]) == 1 and not step_capture.active()
                   and not step_capture.tracing())
+        scalar_adamw = (group_decoupled and fused is not True
+                        and (foreach is False or (foreach is None and fused is False)))
         with nullcontext() if single else _optimizer_write_scope():
             for i, (p, g, v, m) in enumerate(zip(
                     pg["params"], grads, pg["values"], pg["m"])):
@@ -725,7 +727,7 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
                     lr=lr, eps=eps, weight_decay=weight_decay,
                     betas=(b0, b1), step=param_steps[i],
                     decoupled_weight_decay=group_decoupled,
-                    torch_math=True,
+                    torch_math=True, scalar_correction=scalar_adamw,
                 ))
                 try:
                     if was_trainable and p.is_stop_grad():
