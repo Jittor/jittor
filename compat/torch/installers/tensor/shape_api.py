@@ -424,17 +424,15 @@ def _torch_var_sum(self, *a, **k):
 
 
 def _torch_sum(input, *a, **k):
-    _context = get_install_context(jt)
-    Var = _context.state["Var"]
-    _native = _context.state["tensor_shape_api"]
-    _orig_module_sum = _native['_orig_module_sum']
-    if isinstance(input, (Var, jt.Var)):
+    # Only a native holder can use the dense reduction descriptor.
+    if isinstance(input, jt.Var):
         return _torch_var_sum(input, *a, **k)
     if getattr(input, "is_nested", False) and hasattr(input, "sum"):
         return input.sum(*a, **k)
     if getattr(input, "is_sparse", False) and hasattr(input, "sum"):
         return input.sum(*a, **k)
-    return _orig_module_sum(input, *a, **k)
+    native = get_install_context(jt).state['tensor_shape_api']
+    return native['_orig_module_sum'](input, *a, **k)
 
 
 def _torch_mean(input, *a, **k):
