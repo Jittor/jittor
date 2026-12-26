@@ -68,7 +68,7 @@ def _supports(entries, *args, **kwargs):
     return True
 
 
-def _cuda_fused_adamw_updates(entries, lr, beta1, beta2, weight_decay, eps):
+def _cuda_fused_adamw_updates(entries, lr, beta1, beta2, weight_decay, eps, *, torch_foreach=False):
     """(new parameter, new moment, new variance) per entry, in entry order.
 
     An entry is (parameter, moment, variance, gradient, steps taken so far);
@@ -151,7 +151,8 @@ def _cuda_fused_adamw_updates(entries, lr, beta1, beta2, weight_decay, eps):
                     [entries[i][2] for i in batch],
                     [entries[i][3] if entries[i][3]._storage_is_contiguous() else entries[i][3].contiguous()
                      for i in batch],
-                    batch_step, float(lr_val), float(beta1), float(beta2), float(weight_decay), float(eps))
+                    batch_step, float(lr_val), float(beta1), float(beta2), float(weight_decay), float(eps),
+                    torch_foreach=torch_foreach)
                 for position, index in enumerate(batch):
                     results[index] = (out[position], out[count + position], out[2 * count + position])
     return results

@@ -1781,6 +1781,7 @@ include src/ops/binary_op.jit.cc
 include src/ops/broadcast_to_op.cc
 include src/ops/broadcast_to_op.h
 include src/ops/broadcast_to_op.jit.cc
+include src/ops/composite/adamw_lerp.h
 include src/ops/composite/arg_reduce_op.cc
 include src/ops/composite/arg_reduce_op.h
 include src/ops/composite/argsort_op.cc

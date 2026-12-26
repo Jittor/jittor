@@ -6,6 +6,7 @@
 // Precompiled CUDA multi-dtype reduction, scan, cumminmax, norm,
 // normalize, cosine_similarity, and count_nonzero kernels.
 #include "common.cuh"
+#include "ops/composite/adamw_lerp.h"
 #include <type_traits>
 
 namespace jittor {
@@ -3621,6 +3622,7 @@ struct FastAdamwStep {
     float one_minus_beta2;
     float eps;
     int zero_update;
+    bool torch_foreach;
 };
 
 __device__ __forceinline__ bool adamw_pos_zero_f4(float4 value) {
@@ -3636,7 +3638,9 @@ __device__ __forceinline__ void fast_adamw_elem_f32(
     const FastAdamwStep& s, float grad, float& p, float& m, float& v
 ) {
     const float param = p * s.decay;
-    const float moment = s.beta1 * m + s.one_minus_beta1 * grad;
+    const float moment = s.torch_foreach
+        ? adamw_lerp(m, grad, s.one_minus_beta1)
+        : s.beta1 * m + s.one_minus_beta1 * grad;
     const float variance = s.beta2 * v + s.one_minus_beta2 * grad * grad;
     m = moment;
     v = variance;
@@ -3815,11 +3819,12 @@ void cuda_fast_fused_adamw(
     void* const* params, void* const* moments, void* const* variances,
     const void* const* grads, const int64_t* numels, int count,
     int dtype_id, double step_val, double lr, double beta1, double beta2,
-    double weight_decay, double eps
+    double weight_decay, double eps, bool torch_foreach
 ) {
     if (count <= 0) return;
     constexpr float kFltMin = 1.1754943508222875e-38f;
     FastAdamwStep scalars;
+    scalars.torch_foreach = torch_foreach;
     scalars.step_size = static_cast<float>(lr / (1.0 - ::pow(beta1, step_val)));
     scalars.correction = static_cast<float>(::sqrt(1.0 - ::pow(beta2, step_val)));
     scalars.decay = static_cast<float>(1.0 - lr * weight_decay);

@@ -482,7 +482,7 @@ PyObject* acl_eager_matmul_fast(PyObject* a_obj, PyObject* b_obj,
 // Returns true if the entire active batch was executed in-place on CUDA.
 // @pyjt(_try_cuda_eager_fused_adamw)
 bool try_cuda_eager_fused_adamw(PyObject* active_entries, double lr, double beta1,
-    double beta2, double weight_decay, double eps);
+    double beta2, double weight_decay, double eps, bool torch_foreach=false);
 // Direct eager in-place ACL multi-tensor AdamW step via aclnnApplyAdamWV2.
 // @pyjt(_try_acl_eager_fused_adamw)
 bool try_acl_eager_fused_adamw(PyObject* active_entries, double lr, double beta1,
