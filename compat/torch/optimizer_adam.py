@@ -667,6 +667,10 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
                         param_steps[i] = cur_step + 1
                         stepped.append(i)
                         active.append((p, m, v, g, cur_step))
+            # CUDA defaults to foreach. Explicit fused updates and third-party
+            # providers keep their own arithmetic and call signatures.
+            torch_foreach = (fused is not True and getattr(
+                fused_impl, "_builtin_cuda_fused_adamw_identity", None) is fused_impl)
             lr_arg = lr
             if (not coupled and not step_capture.active() and not step_capture.tracing()
                     and not isinstance(lr_arg, jt.Var)
@@ -678,8 +682,9 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
                     eager_adamw = getattr(jt.core, "_try_acl_eager_fused_adamw", None)
                 if eager_adamw is not None:
                     with jt.no_grad():
-                        if eager_adamw(active, float(lr_arg), float(b0), float(b1),
-                                       float(weight_decay), float(eps)):
+                        args = (active, float(lr_arg), float(b0), float(b1),
+                                float(weight_decay), float(eps))
+                        if (eager_adamw(*args, True) if torch_foreach else eager_adamw(*args)):
                             continue
             if step_capture.active():   # a replay advances these without step()
                 if coupled:
@@ -694,8 +699,13 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
                     lambda g=pg: (tuple(g.get("betas", self.betas)),
                                   g.get("weight_decay", self.weight_decay), g.get("eps", self.eps)),
                     self.__dict__.get("_amp_found_inf"), self)
-            updates = (fused_impl(active, lr_arg, b0, b1, weight_decay, eps, torch_math=True, maximize=maximize)
-                       if coupled else fused_impl(active, lr_arg, b0, b1, weight_decay, eps))
+            args = (active, lr_arg, b0, b1, weight_decay, eps)
+            if coupled:
+                updates = fused_impl(*args, torch_math=True, maximize=maximize)
+            elif torch_foreach:
+                updates = fused_impl(*args, torch_foreach=True)
+            else:
+                updates = fused_impl(*args)
             with _optimizer_write_scope():
                 copied = _try_batch_update(active, updates)
                 for (p, m, v, _, _), (new_p, new_m, new_v) in zip(
@@ -752,9 +762,7 @@ def _validate_adam_execution_options(options):
 
 def _initialize_adam(self, params, lr, args, kwargs, name):
     from . import optimizer_api as _api
-    # Normalize Torch's positional signature (betas, eps, weight_decay) into
-    # explicit keywords so native Jittor's (eps, betas, weight_decay) order
-    # cannot swap betas and eps when passed positionally.
+    # Torch takes betas before eps, while native Jittor takes eps first.
     if args:
         positional_names = ("betas", "eps", "weight_decay")
         if len(args) > len(positional_names):
@@ -772,8 +780,7 @@ def _initialize_adam(self, params, lr, args, kwargs, name):
     foreach = kwargs.pop("foreach", None)
     decoupled_weight_decay = bool(kwargs.pop("decoupled_weight_decay", name == "AdamW"))
     options = {
-        "amsgrad": kwargs.pop("amsgrad", False),
-        "maximize": kwargs.pop("maximize", False),
+        "amsgrad": kwargs.pop("amsgrad", False), "maximize": kwargs.pop("maximize", False),
         "capturable": kwargs.pop("capturable", False),
         "differentiable": kwargs.pop("differentiable", False),
     }
@@ -783,13 +790,8 @@ def _initialize_adam(self, params, lr, args, kwargs, name):
     options.update(foreach=foreach, fused=fused, decoupled_weight_decay=decoupled_weight_decay)
     for key, value in options.items():
         setattr(self, key, value)
-    defaults = {
-        "lr": self.lr,
-        "betas": self.betas,
-        "eps": self.eps,
-        "weight_decay": self.weight_decay,
-        **options,
-    }
+    defaults = {"lr": self.lr, "betas": self.betas, "eps": self.eps,
+                "weight_decay": self.weight_decay, **options}
     for group in self.param_groups:
         for key, value in defaults.items():
             group.setdefault(key, value)
