@@ -255,7 +255,6 @@ class GradScaler:
     #: float16's largest finite value. A scale above it cannot be applied to a
     #: float16 loss of magnitude 1 or more without overflowing.
     _FLOAT16_MAX = 65504.0
-    _clear_grads_on_skip = True
 
     def scale(self, outputs):
         """Multiply a Var, or every Var in a container, by the scale.
@@ -477,24 +476,15 @@ class GradScaler:
                 opt_state["found_inf"] = found_inf
         self._found_inf = found_inf
         if found_inf:
-            # Clear the gradients the skipped step would have consumed.
-            # `Optimizer.backward` *accumulates* into `pg["grads"]` and
-            # `post_step` is what normally empties them, so a skip that left
-            # them in place would add the next iteration's gradients on top of
-            # these -- and these contain the inf that caused the skip. Measured
-            # without this line: one overflow poisoned every later step, the
-            # scale backed off to 1 and stayed there, and training silently did
-            # not happen. torch does not need it because its callers zero the
-            # gradients themselves each iteration.
-            # `getattr`, because the only thing torch's GradScaler requires of
-            # an optimizer is `step`, and the compatibility suite steps objects
-            # that implement exactly that. An optimizer without `zero_grad` is
-            # one whose gradients the caller manages.
-            zero_grad = getattr(optimizer, "zero_grad", None)
-            if self._clear_grads_on_skip and callable(zero_grad):
-                zero_grad()
+            self._clear_grads_on_skip(optimizer)
             return None
         return optimizer.step(*args, **kwargs)
+
+    def _clear_grads_on_skip(self, optimizer):
+        """Without post_step, native backward would accumulate into the overflow."""
+        zero_grad = getattr(optimizer, "zero_grad", None)
+        if callable(zero_grad):
+            zero_grad()
 
     def update(self, new_scale=None):
         """Back off after an overflow, or grow after a clean run."""
