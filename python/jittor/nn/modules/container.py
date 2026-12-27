@@ -9,9 +9,46 @@ import jittor._core.module as _core_module
 from jittor._core.module import _WALK_CHILDREN
 
 
+def _is_stock_sequential_init(init):
+    return (
+        init is Sequential.__init__
+        or (
+            getattr(init, "__wrapped__", None) is Sequential.__init__
+            and getattr(init, "native", None) is Sequential
+        )
+    )
+
+
+_MISSING = object()
+
+
+def _can_fast_slice_sequential(target_cls, sliced):
+    if (
+        inspect.getattr_static(type(target_cls), "__call__", _MISSING) is not type.__call__
+        or inspect.getattr_static(target_cls, "__new__", _MISSING) is not object.__new__
+        or inspect.getattr_static(target_cls, "__getattribute__", _MISSING) is not object.__getattribute__
+        or inspect.getattr_static(target_cls, "__setattr__", _MISSING) is not Sequential.__setattr__
+        or inspect.getattr_static(target_cls, "add_module", _MISSING) is not Sequential.add_module
+        or inspect.getattr_static(target_cls, "_modules", _MISSING) is not inspect.getattr_static(Sequential, "_modules", _MISSING)
+        or inspect.getattr_static(target_cls, "layers", _MISSING) is not _MISSING
+        or not _is_stock_sequential_init(inspect.getattr_static(target_cls, "__init__", _MISSING))
+    ):
+        return False
+    owner = inspect.getattr_static(target_cls, "_nn_frontend_owner", None)
+    frontend_module = None if owner is None else owner.Module
+    for _, value in sliced:
+        if value is None:
+            continue
+        if not callable(value) or isinstance(value, type):
+            return False
+        if frontend_module is not None and not isinstance(value, frontend_module):
+            return False
+    return True
+
+
 def _slice_container_cls(cls):
     """Return the nearest Sequential class in MRO that accepts ``(OrderedDict,)``."""
-    if cls is Sequential or cls.__init__ is Sequential.__init__:
+    if cls is Sequential or _is_stock_sequential_init(cls.__init__):
         return cls
     for candidate in cls.__mro__:
         if candidate is Sequential:
@@ -19,7 +56,7 @@ def _slice_container_cls(cls):
         if not issubclass(candidate, Sequential):
             continue
         init = candidate.__init__
-        if init is Sequential.__init__:
+        if _is_stock_sequential_init(init):
             return candidate
         try:
             params = list(inspect.signature(init).parameters.values())[1:]
@@ -82,8 +119,21 @@ class Sequential(jt.Module):
 
     def __getitem__(self, idx):
         if isinstance(idx, slice):
-            items = collections.OrderedDict(list(self.layers.items())[idx])
-            return _slice_container_cls(type(self))(items)
+            sliced = list(self.layers.items())[idx]
+            target_cls = _slice_container_cls(type(self))
+            if _can_fast_slice_sequential(target_cls, sliced):
+                items = collections.OrderedDict(
+                    (str(key), value) for key, value in sliced
+                )
+                result = object.__new__(target_cls)
+                result_dict = result.__dict__
+                result_dict["layers"] = items
+                result_dict["_modules"] = items
+                result._parameters
+                result._buffers
+                return result
+            items = collections.OrderedDict(sliced)
+            return target_cls(items)
         if isinstance(idx, str):
             if idx in self.layers:
                 return self.layers[idx]

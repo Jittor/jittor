@@ -9,9 +9,11 @@ from jittor._core.dtypes import dtype_name
 from jittor._runtime.graph_replay import _module_regions
 from .frontend import _default_tensor_dtype, make_parameter_type, tensor_frontend
 from .parameter_containers import make_parameter_containers
-from .nn_adoption import adopt_owned_children
+from .nn_adoption import (
+    _EMPTY_EXTERNAL, _can_skip_sequential_external_scan, _constructor_external_objects,
+    _is_adopted_sequential_container, _is_primitive, adopt_owned_children,
+)
 
-_EMPTY_EXTERNAL = frozenset()
 _FLOATING_DTYPES = frozenset(
     ("float16", "bfloat16", "float32", "float64", "complex64", "complex128")
 )
@@ -354,6 +356,7 @@ class LayerInitializer:
         self.owner = owner
         self.native = native
         nn_mod = owner.backend.nn
+        self._sequential = native is getattr(nn_mod, "Sequential", None)
         self._group_norm = native is getattr(nn_mod, "GroupNorm", None)
         self._conv1d = native is getattr(nn_mod, "Conv1d", None)
         self._is_embedding = native.__name__ == "Embedding"
@@ -501,16 +504,26 @@ class LayerInitializer:
 
     def __call__(self, module, *args, **kwargs):
         owner = self.owner
+        sequential = self._sequential and not kwargs
+        skip_external = sequential and _can_skip_sequential_external_scan(
+            owner, self.native, module, args
+        )
         padding_mode = self._take_torch_only_kwargs(kwargs) if kwargs else None
         requested_dtype, requested_device, frozen, sync_supplied = self._extract_init_options(
             module, args, kwargs
         )
-        external = owner.external_objects(args, kwargs)
+        external = None if skip_external else _constructor_external_objects(owner, args, kwargs)
         with tensor_frontend(owner.tensor_type, device=requested_device):
             previous = vars(module).get("_native_parameter_construction")
             object.__setattr__(module, "_native_parameter_construction", True)
             try:
                 self.original(module, *args, **kwargs)
+                if sequential and _is_adopted_sequential_container(owner, module):
+                    for _view_attr in ("_modules", "_parameters", "_buffers"):
+                        getattr(module, _view_attr, None)
+                    return
+                if external is None:
+                    external = _constructor_external_objects(owner, args, kwargs)
                 if self._conv1d:
                     # The native Conv1d owns a singleton-width Conv2d. Torch
                     # exposes only the logical (length,) dimension on its
@@ -632,10 +645,7 @@ class NNFrontendOwner:
     def external_objects(self, args, kwargs):
         pending = None
         for v in args:
-            if v is None:
-                continue
-            tv = type(v)
-            if tv is int or tv is float or tv is bool or tv is str or tv is bytes:
+            if _is_primitive(v):
                 continue
             if pending is None:
                 pending = [v]
@@ -643,10 +653,7 @@ class NNFrontendOwner:
                 pending.append(v)
         if kwargs:
             for v in kwargs.values():
-                if v is None:
-                    continue
-                tv = type(v)
-                if tv is int or tv is float or tv is bool or tv is str or tv is bytes:
+                if _is_primitive(v):
                     continue
                 if pending is None:
                     pending = [v]
@@ -663,11 +670,9 @@ class NNFrontendOwner:
         extend = pending.extend
         while pending:
             value = pop()
-            if value is None:
+            if _is_primitive(value):
                 continue
             tv = type(value)
-            if tv is int or tv is float or tv is bool or tv is str or tv is bytes:
-                continue
             vid = id(value)
             if vid in seen:
                 continue

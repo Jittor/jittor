@@ -1,6 +1,95 @@
 """Per-construction graph rewriting; external objects are never rewritten."""
-from jittor._core.dtypes import dtype_name
+from collections import OrderedDict
+import inspect
+import types
 from typing import Any
+
+from jittor._core.dtypes import dtype_name
+
+
+_PRIMITIVE_TYPES = (int, float, bool, str, bytes, type(None))
+
+
+_EMPTY_EXTERNAL = frozenset()
+_SEQUENTIAL_OWNED_ATTRS = frozenset((
+    "layers",
+    "_modules",
+    "_parameters",
+    "_buffers",
+    "_native_parameter_construction",
+))
+
+
+def _is_primitive(value):
+    kind = type(value)
+    return (value is None or kind is int or kind is float or kind is bool
+            or kind is str or kind is bytes)
+
+
+def _constructor_external_objects(owner, args, kwargs):
+    for value in args:
+        if not _is_primitive(value):
+            return owner.external_objects(args, kwargs)
+    if kwargs:
+        for value in kwargs.values():
+            if not _is_primitive(value):
+                return owner.external_objects(args, kwargs)
+    return _EMPTY_EXTERNAL
+
+
+def _is_adopted_sequential_container(owner, module):
+    attrs = vars(module)
+    layers = attrs.get("layers")
+    if not isinstance(layers, dict):
+        return False
+    if not attrs.keys() <= _SEQUENTIAL_OWNED_ATTRS:
+        return False
+    frontend_module = owner.Module
+    for value in layers.values():
+        if value is not None and not isinstance(value, frontend_module):
+            return False
+    return True
+
+
+_MISSING = object()
+
+
+def _can_skip_sequential_external_scan(owner, native, module, args):
+    cls = type(module)
+    if (
+        inspect.getattr_static(cls, "__getattribute__", _MISSING) is not object.__getattribute__
+        or inspect.getattr_static(cls, "__setattr__", _MISSING) is not inspect.getattr_static(native, "__setattr__", _MISSING)
+        or inspect.getattr_static(cls, "add_module", _MISSING) is not inspect.getattr_static(native, "add_module", _MISSING)
+        or inspect.getattr_static(cls, "append", _MISSING) is not inspect.getattr_static(native, "append", _MISSING)
+        or inspect.getattr_static(cls, "_modules", _MISSING) is not inspect.getattr_static(native, "_modules", _MISSING)
+        or inspect.getattr_static(cls, "layers", _MISSING) is not _MISSING
+    ):
+        return False
+    if not vars(module).keys() <= _SEQUENTIAL_OWNED_ATTRS:
+        return False
+    frontend_module = owner.Module
+    for arg in args:
+        if arg is None:
+            continue
+        arg_type = type(arg)
+        if arg_type is OrderedDict:
+            for key, item in arg.items():
+                if type(key) is not str:
+                    return False
+                if item is not None and not isinstance(item, frontend_module):
+                    return False
+        elif arg_type is list or arg_type is tuple:
+            for item in arg:
+                if item is not None and not isinstance(item, frontend_module):
+                    return False
+        elif (
+            isinstance(arg, frontend_module)
+            and not isinstance(arg, (OrderedDict, list, tuple, types.GeneratorType))
+        ):
+            continue
+        else:
+            return False
+    return True
 
 
 class ChildAdoption:
@@ -11,6 +100,8 @@ class ChildAdoption:
         self.memo = {id(module): module}
 
     def adapt_value(self, value):
+        if type(value) in _PRIMITIVE_TYPES:
+            return value
         if id(value) in self.external:
             return value
         if id(value) in self.memo:
@@ -68,6 +159,8 @@ class ParameterRewrite:
         self.memo = {}
 
     def replace(self, value):
+        if type(value) in _PRIMITIVE_TYPES:
+            return value
         if id(value) in self.protected:
             return value
         if id(value) in self.replacements:
