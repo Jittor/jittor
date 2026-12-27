@@ -42,13 +42,10 @@ def _sdpa_flash_stats():
 _SDPA_SERVICE_CACHE = [None, None]
 _IS_PURE_CUDA_BUILD = (not jt.compiler.has_rocm) and (not jt.compiler.has_acl)
 _NATIVE_DISPATCH_CONTEXT = _dispatch_module._NATIVE_DISPATCH_CONTEXT
-_INFERENCE_CODE = getattr(jt.core, "_cuda_inference_code", None)
 _NANO_STRING_TYPE = type(jt.core.NanoString("float32"))
 _DTYPE_STR_CACHE = {}
 _ARCH_CACHE = [None, (False, False)]
 _DECODE_SOLE_CACHE = [-1, None, False]  # [gen, impl, sole_ok]
-_FA2_MOD_CACHE = [None, None, None, None]  # [flash_mod, planner, bf16_fa2, bf16_fa2_gqa]
-_FA2_CODE_CACHE = {}
 
 
 def _fast_dt_str(dt):
@@ -150,156 +147,6 @@ _REGISTRY_HOOKS = _backend_hooks
 
 
 
-
-def _get_fa2_fast_handles():
-    fm = _FA2_MOD_CACHE[0]
-    if fm is None:
-        try:
-            from jittor.backends.cuda.kernels.nn import flash_attention_cuda as fm
-            from jittor.nn.functional._parallel_linear import _PLANNER as planner
-            _FA2_MOD_CACHE[0] = fm
-            _FA2_MOD_CACHE[1] = planner
-            _FA2_MOD_CACHE[2] = getattr(fm, "_bf16_mma_fa2_cuda", None)
-            _FA2_MOD_CACHE[3] = getattr(fm, "_bf16_mma_fa2_gqa_cuda", None)
-        except ImportError as exc:
-            swallowed("torch/nn/attention.py _get_fa2_fast_handles", exc)
-            return None, None, None, None
-    return _FA2_MOD_CACHE[0], _FA2_MOD_CACHE[1], _FA2_MOD_CACHE[2], _FA2_MOD_CACHE[3]
-
-
-def _fast_dense_4d_layout(t):
-    """Fast 4D dense layout resolver for contiguous or 1-hop transpose views."""
-    if not (t.is_finished or not t._is_pending_contiguous()):
-        return None
-    s0, s1, s2, s3 = t.shape
-    if s0 <= 0 or s1 <= 0 or s2 <= 0 or s3 <= 0:
-        return None
-    st0, st1, st2, st3 = t._storage_strides()
-    if st3 != 1 or st0 < 0 or st1 < 0 or st2 < 0:
-        return None
-    if t._storage_is_contiguous():
-        if "_jt_packed_4d_views" in t.__dict__:
-            return None
-        al = (t.numel() < (1 << 30)
-              and ((t._storage_offset() | st0 | st1 | st2) & 7) == 0)
-        return t, (st0, st1, st2), 0, al
-    if not t._transpose_view_axes():
-        return None
-    src = t._transpose_view_source()
-    if src is not None and isinstance(src, jt.Var) and src._storage_is_contiguous():
-        if "_jt_packed_4d_views" in src.__dict__:
-            return None
-        tdt = t.dtype
-        if ((src.dtype is tdt or src.dtype == tdt)
-                and src.placement_backend == t.placement_backend
-                and (src.device_id < 0 or t.device_id < 0 or src.device_id == t.device_id)):
-            src_off = src._storage_offset()
-            off = t._storage_offset() - src_off
-            end = off + (s0 - 1) * st0 + (s1 - 1) * st1 + (s2 - 1) * st2 + (s3 - 1)
-            src_numel = src.numel()
-            if off >= 0 and end < src_numel:
-                al = (src_numel < (1 << 30)
-                      and ((src_off | off | st0 | st1 | st2) & 7) == 0)
-                return src, (st0, st1, st2), off, al
-    return None
-
-
-def _try_fast_bf16_mma_fa2(direct, query, key, value, q_shape, k_shape, is_causal, scale, enable_gqa):
-    """Zero-hash C++ _cuda_inference_code launcher for cached stock BF16 MMA FA2 routes."""
-    if _INFERENCE_CODE is None or not jt.flags.no_grad:
-        return None
-    fm, planner, fa2_fn, fa2_gqa_fn = _get_fa2_fast_handles()
-    if fm is None or (direct is not fa2_fn and direct is not fa2_gqa_fn):
-        return None
-    if planner.get() is not None:
-        return None
-    b, h, lq, d = q_shape
-    if d not in (64, 128, 256, 512) or lq <= 1:
-        return None
-    kh = k_shape[1]
-    lk = k_shape[2]
-    if kh <= 0 or h % kh != 0:
-        return None
-    group_size = h // kh
-    if group_size > 1 and not (enable_gqa or direct is fa2_gqa_fn):
-        return None
-    bh = b * h
-    if d != 64:
-        q_blocks = (lq + 31) // 32
-        if bh * q_blocks < 96 and lk >= 256:
-            return None  # Split-KV sk_wide==2 handled by stock direct
-    else:
-        if not is_causal and lk >= 512:
-            return None  # Potential split-KV handled by stock direct
-        if not query.is_finished:
-            return None  # Preserve pending NeoX RoPE fusion (all group sizes) and pending-concat peeling
-        if group_size == 1 and not (key.is_finished and value.is_finished):
-            return None  # Preserve two-stream pending-concat peeling in stock direct
-        q_blocks = (lq + 63) // 64
-    ql = _fast_dense_4d_layout(query)
-    if ql is None:
-        return None
-    kl = _fast_dense_4d_layout(key)
-    if kl is None:
-        return None
-    vl = _fast_dense_4d_layout(value)
-    if vl is None:
-        return None
-    qr, qs, qo, qal = ql
-    kr, ks, ko, kal = kl
-    vr, vs, vo, val = vl
-    aligned_qkv = qal and kal and val
-    scale_val = (1.0 / (d ** 0.5)) if scale is None else float(scale)
-    scale_log2e = scale_val * 1.4426950408889634
-    seq_major_out = (h > 1 and lq > 1)
-    out_shape = (b, lq, h, d) if seq_major_out else (b, h, lq, d)
-    ckey = (d, bh, q_blocks, bool(is_causal), seq_major_out, aligned_qkv, group_size,
-            qo, qs[0], qs[1], qs[2], ko, ks[0], ks[1], ks[2], vo, vs[0], vs[1], vs[2],
-            h, lq, lk, scale_log2e)
-    cached_code = _FA2_CODE_CACHE.get(ckey)
-    if cached_code is None:
-        suffix = "" if aligned_qkv else "LL"
-        if d != 64:
-            threads = 256 if d == 512 else 128
-            smem_bytes = (32 * d + 2 * 64 * 64 + 32 * 64) * 2
-            smem_cfg = (
-                f"static bool jt_fa2_smem_cfg = false;\n"
-                f"if (!jt_fa2_smem_cfg) {{\n"
-                f"    cudaFuncSetAttribute(jittor::jt_bf16_mma_fa2_d{d}, "
-                f"cudaFuncAttributeMaxDynamicSharedMemorySize, {smem_bytes});\n"
-                f"    jt_fa2_smem_cfg = true;\n"
-                f"}}\n"
-            ) if smem_bytes > 49152 else ""
-            header = fm._bf16_mma_fa2_wide_header(
-                d, 1, bool(is_causal), seq_major_out, aligned_qkv=aligned_qkv,
-                group_size=group_size, window_size=0)
-            src = (
-                f"{smem_cfg}"
-                f"jittor::jt_bf16_mma_fa2_d{d}<<<{bh * q_blocks}u, {threads}, {smem_bytes}>>>("
-                f"in0_p + {qo}, {qs[0]}{suffix}, {qs[1]}{suffix}, {qs[2]}{suffix}, "
-                f"in1_p + {ko}, {ks[0]}{suffix}, {ks[1]}{suffix}, {ks[2]}{suffix}, "
-                f"in2_p + {vo}, {vs[0]}{suffix}, {vs[1]}{suffix}, {vs[2]}{suffix}, "
-                f"out0_p, {h}, {lq}, {lk}, {scale_log2e!r}f);\n"
-                f"CHECK(cudaGetLastError() == cudaSuccess);\n"
-            )
-        else:
-            header = fm._bf16_mma_fa2_d64_header(
-                64, 1, bool(is_causal), seq_major_out, aligned_qkv=aligned_qkv,
-                two_stream=False, group_size=group_size, window_size=0)
-            src = (
-                f"jittor::jt_bf16_mma_fa2_d64<<<{bh * q_blocks}u, 128>>>("
-                f"in0_p + {qo}, {qs[0]}{suffix}, {qs[1]}{suffix}, {qs[2]}{suffix}, "
-                f"in1_p + {ko}, {ks[0]}{suffix}, {ks[1]}{suffix}, {ks[2]}{suffix}, "
-                f"in2_p + {vo}, {vs[0]}{suffix}, {vs[1]}{suffix}, {vs[2]}{suffix}, "
-                f"out0_p, {h}, {lq}, {lk}, {scale_log2e!r}f);\n"
-                f"CHECK(cudaGetLastError() == cudaSuccess);\n"
-            )
-        if len(_FA2_CODE_CACHE) >= 512:
-            _FA2_CODE_CACHE.clear()
-        cached_code = (src, header)
-        _FA2_CODE_CACHE[ckey] = cached_code
-    out = _INFERENCE_CODE(out_shape, "bfloat16", [qr, kr, vr], cached_code[0], cached_code[1])
-    return out.transpose((0, 2, 1, 3)) if seq_major_out else out
 
 
 @_lru_cache(maxsize=1)
@@ -1069,13 +916,8 @@ def _scaled_dot_product_attention_body(query, key, value, attn_mask,
                         return decoded
         elif direct is not None:
             if enable_gqa and (k_shape[-3] != q_shape[-3] or v_shape[-3] != q_shape[-3]):
-                out = None
-                if not training and q_dtype == "bfloat16":
-                    out = _try_fast_bf16_mma_fa2(
-                        direct, query, key, value, q_shape, k_shape, is_causal, scale, True)
-                if out is None:
-                    out = direct(query, key, value, attn_mask=None, dropout_p=0.0,
-                                 is_causal=is_causal, scale=scale)
+                out = direct(query, key, value, attn_mask=None, dropout_p=0.0,
+                             is_causal=is_causal, scale=scale)
                 if out is not None:
                     return out
                 _demote_direct_route(route_key, route, training)
@@ -1087,14 +929,9 @@ def _scaled_dot_product_attention_body(query, key, value, attn_mask,
                     pq, pk, pv, pscale = _peel_attention_qkv_views(query, key, value, scale)
                 else:
                     pq, pk, pv, pscale = query, key, value, scale
-                out = None
-                if not training and q_dtype == "bfloat16":
-                    out = _try_fast_bf16_mma_fa2(
-                        direct, pq, pk, pv, q_shape, k_shape, is_causal, pscale, bool(enable_gqa))
-                if out is None:
-                    out = direct(pq, pk, pv, attn_mask=None, dropout_p=0.0,
-                                 is_causal=is_causal, scale=pscale,
-                                 **({} if enable_gqa else precision_options))
+                out = direct(pq, pk, pv, attn_mask=None, dropout_p=0.0,
+                             is_causal=is_causal, scale=pscale,
+                             **({} if enable_gqa else precision_options))
                 if out is not None:
                     return out
                 _demote_direct_route(route_key, route, training)
@@ -1291,14 +1128,8 @@ def scaled_dot_product_attention(query, key, value, attn_mask=None,
                                         _record_flash_miss(miss)
                                         if direct is not None:
                                             if enable_gqa and (k_shape_t[-3] != q_shape_t[-3] or v_shape_t[-3] != q_shape_t[-3]):
-                                                out = None
-                                                if not training and q_dt == "bfloat16":
-                                                    out = _try_fast_bf16_mma_fa2(
-                                                        direct, query, key, value,
-                                                        q_shape_t, k_shape_t, is_causal, scale, True)
-                                                if out is None:
-                                                    out = direct(query, key, value, attn_mask=None, dropout_p=0.0,
-                                                                 is_causal=is_causal, scale=scale)
+                                                out = direct(query, key, value, attn_mask=None, dropout_p=0.0,
+                                                             is_causal=is_causal, scale=scale)
                                                 if out is not None:
                                                     return out
                                                 _demote_direct_route(route_key, route, training)
@@ -1310,16 +1141,10 @@ def scaled_dot_product_attention(query, key, value, attn_mask=None,
                                                     pq, pk, pv, pscale = _peel_attention_qkv_views(query, key, value, scale)
                                                 else:
                                                     pq, pk, pv, pscale = query, key, value, scale
-                                                out = None
-                                                if not training and q_dt == "bfloat16":
-                                                    out = _try_fast_bf16_mma_fa2(
-                                                        direct, pq, pk, pv,
-                                                        q_shape_t, k_shape_t, is_causal, pscale, bool(enable_gqa))
-                                                if out is None:
-                                                    precision_options = {"allow_reduced_precision": True} if q_dt == "bfloat16" else {}
-                                                    out = direct(pq, pk, pv, attn_mask=None, dropout_p=0.0,
-                                                                 is_causal=is_causal, scale=pscale,
-                                                                 **({} if enable_gqa else precision_options))
+                                                precision_options = {"allow_reduced_precision": True} if q_dt == "bfloat16" else {}
+                                                out = direct(pq, pk, pv, attn_mask=None, dropout_p=0.0,
+                                                             is_causal=is_causal, scale=pscale,
+                                                             **({} if enable_gqa else precision_options))
                                                 if out is not None:
                                                     return out
                                                 _demote_direct_route(route_key, route, training)
