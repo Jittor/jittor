@@ -34,6 +34,27 @@ def _train(fused=None, steps=4):
 
 @unittest.skipIf(not _test_capability.check_accelerator("cuda", backend=jt).enabled,
                  "no usable CUDA in this build")
+class TestAdamwForeachRounding(unittest.TestCase):
+    def test_fp32_division_precedes_fused_parameter_update(self):
+        # Native CUDA foreach AdamW, fixed gradient. Step three distinguishes
+        # addcdiv's single rounding from both orders of an unfused update.
+        expected = [0.8990000486373901, 0.798101007938385, 0.6973028779029846]
+        for foreach, size in ((None, 1), (True, 4)):
+            with self.subTest(foreach=foreach), jt.flag_scope(use_cuda=1, backend_fallback="error"):
+                p = torch.nn.Parameter(torch.ones(size, device="cuda"))
+                opt = torch.optim.AdamW([p], lr=0.1, foreach=foreach)
+                grad = torch.full_like(p, 399360.)
+                for weight in expected:
+                    p.grad = grad if foreach is None else grad * 1.
+                    if foreach is None:
+                        jt.sync_all(True)  # eligible for the eager CUDA kernel
+                    opt.step()
+                    np.testing.assert_array_equal(p.detach().cpu().numpy(),
+                                                  np.full(size, weight, np.float32))
+
+
+@unittest.skipIf(not _test_capability.check_accelerator("cuda", backend=jt).enabled,
+                 "no usable CUDA in this build")
 class TestAdamwFusedByDefault(unittest.TestCase):
     def setUp(self):
         from jittor.backends.cuda.kernels.optim import fused_adamw_cuda
@@ -197,6 +218,50 @@ class TestAdamwFusedByDefault(unittest.TestCase):
                  "no usable CUDA in this build")
 class TestCudaEagerFusedAdamw(unittest.TestCase):
     """Exercises the real un-overridden C++ multi-tensor CUDA eager AdamW path."""
+
+    def test_foreach_first_moment_matches_cuda_lerp(self):
+        # Native CUDA FP32 AdamW after four steps, on both sides of weight=0.5.
+        cases = (
+            (None, .9, [137339.90625, -137339.90625, -.67867005, -.0015000063]),
+            (True, .23, [398242.4375, -398242.4375, -5.394422, .09188795]),
+        )
+        with jt.runtime.scope(use_cuda=1, backend_fallback="error"):
+            for foreach, beta, expected in cases:
+                for ready in (True, False):
+                    with self.subTest(beta=beta, ready=ready):
+                        p = torch.nn.Parameter(torch.ones(4, device="cuda"))
+                        opt = torch.optim.AdamW([p], betas=(beta, .999), foreach=foreach)
+                        for x, y in ((.7, 5.), (-.4, -5.), (.03, .1), (-7., .3)):
+                            g = torch.tensor([399360., -399360., x, y], device="cuda")
+                            p.grad = g if ready else g * 1.
+                            if ready:
+                                jt.sync_all(True)
+                            opt.step()
+                        m = opt.state[p]["exp_avg"]
+                        self.assertEqual(m.device.type, "cuda")
+                        np.testing.assert_array_equal(m.cpu().numpy(), np.array(expected, np.float32))
+
+    def test_foreach_second_moment_matches_cuda_addcmul(self):
+        # Native FP32 CUDA mul_ then addcmul_. The second step distinguishes
+        # a fused accumulation from rounding the scaled square separately.
+        steps = (
+            ([5., .7, 7., -1.1], [.025, .00049, .049000002, .0012100001]),
+            ([.3, -15., 7., -5.], [.025065, .22548953, .097951, .026208792]),
+        )
+        with jt.runtime.scope(use_cuda=1, backend_fallback="error"):
+            for foreach, ready in ((None, True), (True, False)):
+                with self.subTest(foreach=foreach, ready=ready):
+                    p = torch.nn.Parameter(torch.ones(4, device="cuda"))
+                    opt = torch.optim.AdamW([p], foreach=foreach)
+                    for grad, expected in steps:
+                        g = torch.tensor(grad, device="cuda")
+                        p.grad = g if ready else g * 1.
+                        if ready:
+                            jt.sync_all(True)
+                        opt.step()
+                        v = opt.state[p]["exp_avg_sq"]
+                        self.assertEqual(v.device.type, "cuda")
+                        np.testing.assert_array_equal(v.cpu().numpy(), np.array(expected, np.float32))
 
     def test_eager_adamw_matches_per_param_across_dtypes_and_mixed_steps(self):
         rng = np.random.RandomState(123)

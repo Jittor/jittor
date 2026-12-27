@@ -1245,7 +1245,8 @@ PyObject* region_tensor_specs(PyObject* tensors) {
 }
 
 bool try_cuda_eager_fused_adamw(PyObject* active_entries, double lr, double beta1,
-                                double beta2, double weight_decay, double eps) {
+                                double beta2, double weight_decay, double eps,
+                                bool torch_foreach) {
 #if defined(IS_CUDA) && !defined(IS_COREX)
     if (!runtime_flag_no_grad() || keep_graph || save_mem || profiler_enable
             || step_trace_active()
@@ -1425,7 +1426,7 @@ bool try_cuda_eager_fused_adamw(PyObject* active_entries, double lr, double beta
                 b.p.data(), b.m.data(), b.v.data(), b.g.data(),
                 b.numels.data(), static_cast<int>(b.p.size()),
                 b.dtype_id, static_cast<double>(b.step + 1),
-                lr, beta1, beta2, weight_decay, eps);
+                lr, beta1, beta2, weight_decay, eps, torch_foreach);
         }
     }
     for (const auto& e : parsed) {
@@ -1435,6 +1436,7 @@ bool try_cuda_eager_fused_adamw(PyObject* active_entries, double lr, double beta
     }
     return true;
 #else
+    (void)torch_foreach;
     (void)active_entries; (void)lr; (void)beta1; (void)beta2; (void)weight_decay; (void)eps;
     return false;
 #endif
