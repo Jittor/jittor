@@ -1027,8 +1027,8 @@ def _softmax_v1(a, log=False, zero_all_neg_inf=False, dim=-1):
         flat = a.reshape(a.shape[:norm_dim + 1])
         return _softmax_v1(flat, log=log, zero_all_neg_inf=zero_all_neg_inf, dim=-1).reshape(a.shape)
     length = int(a.shape[-1])
-    if (not log and not zero_all_neg_inf and not jt.flags.amp_reg
-            and a.ndim == 4 and 16 <= length <= 2048
+    if (not log and not zero_all_neg_inf and ndim == 4
+            and 16 <= length <= 2048 and not jt.flags.amp_reg
             and a.placement_backend == 1 and _dtype_name(a.dtype) == "float32"
             and not a.is_finished and a._producer_op() == "ternary"):
         if jt.flags.no_grad:
@@ -1045,42 +1045,32 @@ def _softmax_v1(a, log=False, zero_all_neg_inf=False, dim=-1):
                 rel_spec, rel_args = matched_rel
                 cls = _softmax_v1_cls(length, False, False)
                 return cls(rel_spec)(*rel_args)
-    if not zero_all_neg_inf and length > 0 and (length <= 65536 or _dtype_name(a.dtype) != "float32"):
+    # Only ordinary softmax zeroes fully masked rows. Log-softmax must
+    # preserve NaNs even when the attention caller requests this option.
+    if log:
+        zero_all_neg_inf = False
+    result = None
+    if not zero_all_neg_inf and (length <= 65536 or _dtype_name(a.dtype) != "float32"):
         result = _BACKEND_SOFTMAX(a, -1, bool(log))
-        if result is not None:
-            no_grad = jt.flags.no_grad
-            if (log and not result.is_finished
-                    and a.placement_backend == 1 and a._storage_is_contiguous()):
-                _record_pending_log_softmax(result, a)
-            else:
-                if (not log and length > 4096 and not result.is_finished
-                        and a.placement_backend == 1):
-                    _record_pending_softmax(result, a)
-                if (not log and no_grad and a.ndim in (3, 4)
-                        and ((a.ndim == 4 and 16 <= length <= 64 and a.numel() // length >= 1024)
-                             or length >= 128)):
-                    from .short_attention_cuda import record_softmax
-                    record_softmax(result, a)
-            return result
-    kind, threads = _softmax_schedule(length)
-    cls = (_softmax_v1_cls(length, bool(log), bool(zero_all_neg_inf))
-           if kind == "register" else
-           _softmax_streaming_cls(threads, bool(log), bool(zero_all_neg_inf)))
     no_grad = jt.flags.no_grad
-    result = cls.inference(a) if kind == "register" and no_grad else cls()(a)
-    if (log and not zero_all_neg_inf and not result.is_finished
-            and a.placement_backend == 1 and a._storage_is_contiguous()):
-        _record_pending_log_softmax(result, a)
-    else:
-        if (not log and not zero_all_neg_inf and length > 4096
-                and not result.is_finished and a.placement_backend == 1):
+    if result is None:
+        # Masked rows, AMP/dynamic declines and wide FP32 vocabulary rows
+        # (exact reduction order and row-floor fusion) still need CodeOps.
+        kind, threads = _softmax_schedule(length)
+        cls = (_softmax_v1_cls(length, bool(log), zero_all_neg_inf)
+               if kind == "register" else
+               _softmax_streaming_cls(threads, bool(log), zero_all_neg_inf))
+        result = cls.inference(a) if kind == "register" and no_grad else cls()(a)
+    if not zero_all_neg_inf and not result.is_finished and a.placement_backend == 1:
+        if log and a._storage_is_contiguous():
+            _record_pending_log_softmax(result, a)
+        elif not log and length > 4096:
             _record_pending_softmax(result, a)
-        if (not log and not zero_all_neg_inf and no_grad and a.ndim in (3, 4)
-                and ((a.ndim == 4 and 16 <= length <= 64 and a.numel() // length >= 1024)
-                     or length >= 128)):
-            from .short_attention_cuda import record_softmax
-
-            record_softmax(result, a)
+    if (not log and not zero_all_neg_inf and no_grad and a.ndim in (3, 4)
+            and ((a.ndim == 4 and 16 <= length <= 64 and a.numel() // length >= 1024)
+                 or length >= 128)):
+        from .short_attention_cuda import record_softmax
+        record_softmax(result, a)
     return result
 
 
@@ -2141,12 +2131,14 @@ __global__ __launch_bounds__(THREADS) static void jt_online_lse_dot_fwd_k(
 template <int DTYPE, int THREADS, int BWD_MODE>
 __global__ __launch_bounds__(THREADS) static void jt_online_lse_dot_bwd_k(
     const void* __restrict__ xp,
-    const float* __restrict__ stats_p,
+    const void* __restrict__ saved_p,
     const float* __restrict__ grad_p,
     void* __restrict__ dxp,
     JtEntOuter4 outer_desc,
     int64_t N, int64_t C
 ) {
+    // Logsumexp saves its rounded output. Only the dot product uses FP32 stats.
+    const float* stats_p = static_cast<const float*>(saved_p);
     const int tid = threadIdx.x;
     if constexpr (DTYPE == 2 && BWD_MODE == 1) {
         constexpr int NWARPS = THREADS >> 5;
@@ -2248,17 +2240,22 @@ __global__ __launch_bounds__(THREADS) static void jt_online_lse_dot_bwd_k(
     for (int64_t row = blockIdx.x; row < N; row += gridDim.x) {
         const int64_t x_base = jt_ent_row_offset(row, outer_desc);
         const int64_t y_base = row * C;
-        const float m = stats_p[row];
-        const float log_s = stats_p[N + row];
-        const float t_over_s = (BWD_MODE == 1) ? stats_p[2 * N + row] : 0.0f;
+        const float m = BWD_MODE == 0 ? jt_ent_load_f32<DTYPE>(saved_p, row) : stats_p[row];
+        const float log_s = BWD_MODE == 1 ? stats_p[N + row] : 0.0f;
+        const float t_over_s = BWD_MODE == 1 ? stats_p[2 * N + row] : 0.0f;
         const float g = grad_p[row];
         const bool ts_finite = isfinite(t_over_s);
         auto eval_grad = [&](float xv) -> float {
             float d = xv - m;
-            float p = ::expf(d - log_s);
             if constexpr (BWD_MODE == 0) {
-                return g * p;
+                // Match Torch's g * exp(x - result), including intermediate rounding.
+                if constexpr (DTYPE == 2)
+                    return g * jt_ent_round_bf16(::expf(jt_ent_round_bf16(d)));
+                if constexpr (DTYPE == 1)
+                    return g * __half2float(__float2half_rn(::expf(__half2float(__float2half_rn(d)))));
+                return g * ::expf(d);
             } else {
+                float p = ::expf(d - log_s);
                 float term = (p == 0.0f && ts_finite) ? 0.0f : (p * (1.0f + d - t_over_s));
                 return g * term;
             }
@@ -2382,7 +2379,7 @@ def _lse_dot_bwd_src(dtype_id, bwd_mode, threads):
     desc.stride[3] = (int64_t)data.at("st3");
     const int blocks = (int)std::min<int64_t>(N, 65535);
     jt_online_lse_dot_bwd_k<{dtype_id}, {threads}, {bwd_mode}><<<blocks, {threads}>>>(
-        in0_p, reinterpret_cast<const float*>(in1_p), reinterpret_cast<const float*>(in2_p),
+        in0_p, in1_p, reinterpret_cast<const float*>(in2_p),
         out0_p, desc, N, C);
     CHECK(0 == cudaGetLastError());
     """
@@ -2534,7 +2531,7 @@ def _launch_lse_dot_fwd(read_buf, off, outer_shape, outer_strides, N, C, out_sha
     )
 
 
-def _launch_lse_dot_bwd(read_buf, stats, grad_out, off, outer_shape, outer_strides, N, C, x_shape, x_dtype, bwd_mode):
+def _launch_lse_dot_bwd(read_buf, saved, grad_out, off, outer_shape, outer_strides, N, C, x_shape, x_dtype, bwd_mode):
     dname = _dtype_name(x_dtype)
     dtype_id = _ENT_DTYPE_IDS[dname]
     threads = 512 if C >= 4096 else 256
@@ -2546,7 +2543,7 @@ def _launch_lse_dot_bwd(read_buf, stats, grad_out, off, outer_shape, outer_strid
     return jt.code(
         x_shape,
         x_dtype,
-        [read_buf, stats, g_flat],
+        [read_buf, saved, g_flat],
         data=data,
         cuda_header=_FUSED_ENTROPY_HEADER,
         cuda_src=_lse_dot_bwd_src(dtype_id, bwd_mode, threads),
@@ -2631,6 +2628,19 @@ def _need_create_graph(grad_out):
     return (cg is True) or (cg is None and (not jt.flags.no_grad) and grad_out.requires_grad)
 
 
+class _StridedLogSumExpVJP(jt.Function):
+    """Use the returned logsumexp for both the first VJP and its derivative."""
+
+    def execute(self, x, seed, lse):
+        self.x, self.seed, self.lse = x, seed, lse
+        return jt.exp(x - lse) * seed
+
+    def grad(self, direction):
+        p = jt.exp(self.x - self.lse)
+        dot = (p * direction).sum(-1, keepdims=True)
+        return self.seed * p * (direction - dot), dot, None
+
+
 class _FusedStridedLogSumExp(jt.Function):
     """Zero-copy strided-outer last-dim online ``logsumexp`` (optionally piggybacking ``sum(softmax*x)``)."""
 
@@ -2664,7 +2674,6 @@ class _FusedStridedLogSumExp(jt.Function):
                 self._N, self._C, base_shape, self._x_dtype, out_mode=2, save_stats=True,
             )
             stats_raw.stop_grad()
-            self._stats = stats_raw
             if self._x_orig is not None:
                 _record_lse_companion(
                     self._x_orig, self._read_buf, self._off, self._outer_shape,
@@ -2672,18 +2681,16 @@ class _FusedStridedLogSumExp(jt.Function):
                 )
                 self._x_orig = None
             out_raw = lse_raw.reshape(out_shape) if self._keepdim else lse_raw
-            # Track untaped output storage version (no cycle with the taped output -> FunctionOp -> ctx).
-            self._out_raw_ver_checks = _collect_saved_version_checks(out_raw)
-            return out_raw
-        self._x_orig = None
-        lse_raw, stats_raw = _launch_lse_dot_fwd(
-            buf_in, self._off, self._outer_shape, self._outer_strides,
-            self._N, self._C, out_shape, self._x_dtype, out_mode=0, save_stats=True,
-        )
-        stats_raw.stop_grad()
-        self._stats = stats_raw
-        self._out_raw_ver_checks = _collect_saved_version_checks(lse_raw)
-        return lse_raw
+        else:
+            self._x_orig = None
+            out_raw = _launch_lse_dot_fwd(
+                buf_in, self._off, self._outer_shape, self._outer_strides,
+                self._N, self._C, out_shape, self._x_dtype, out_mode=0, save_stats=False,
+            )
+        # Keep the untaped result to avoid a reference cycle through the FunctionOp.
+        self._lse = out_raw.detach()
+        self._out_raw_ver_checks = _collect_saved_version_checks(out_raw)
+        return out_raw
 
     def grad(self, grad_out):
         if grad_out is None:
@@ -2696,16 +2703,12 @@ class _FusedStridedLogSumExp(jt.Function):
         _assert_saved_versions_intact(self._out_raw_ver_checks)
         _assert_weak_saved_versions_intact(self._weak_out_ver_checks)
         if _need_create_graph(grad_out):
-            with jt.enable_grad():
-                p = _BACKEND_SOFTMAX(self._saved_x, -1, False)
-                if p is None:
-                    p = jt.nn.softmax(self._saved_x, dim=-1)
-                g = grad_out if grad_out.dtype == self._x_dtype else grad_out.cast(self._x_dtype)
-                if not self._keepdim:
-                    g = g.unsqueeze(-1)
-                return g * p
+            with jt.enable_grad(), jt.flag_scope(amp_reg=jt.amp_flags.disabled):
+                shape = self._x_shape[:-1] + (1,)
+                seed = grad_out.cast(self._x_dtype).reshape(shape)
+                return _StridedLogSumExpVJP()(self._saved_x, seed, self._lse.reshape(shape))
         dx = _launch_lse_dot_bwd(
-            self._read_buf.detach(), self._stats, grad_out.detach(),
+            self._read_buf.detach(), self._lse, grad_out.detach(),
             self._off, self._outer_shape, self._outer_strides,
             self._N, self._C, self._x_shape, self._x_dtype, bwd_mode=0,
         )

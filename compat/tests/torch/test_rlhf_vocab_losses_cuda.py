@@ -597,6 +597,50 @@ def test_selective_log_softmax_native_grad_targets(dtype):
 # New PR-5 Regression Tests (M-P1-2, M-P1-6, M-PERF-2, and #87 verl entropy)
 # ---------------------------------------------------------------------------
 
+@pytest.mark.parametrize("create_graph", [False, True])
+def test_log_softmax_gather_peaked_bf16(create_graph):
+    with jt.flag_scope(use_cuda=1, backend_fallback="error"):
+        logits = np.full((1, 4103), -100., dtype=np.float32)
+        logits[0, :2] = (0., -7.)
+        x = torch.tensor(logits, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        idx = torch.zeros((1, 1), device="cuda", dtype=torch.long)
+        y = F.log_softmax(x, dim=-1).gather(-1, idx)
+        grad, = torch.autograd.grad(y.sum() * 1024., x, create_graph=create_graph)
+        assert grad.is_cuda and grad.dtype == x.dtype
+        # 1024 * (1 - 1 / (1 + exp(-7))) rounded once to BF16.
+        assert grad[0, 0].float().item() == 0.93359375
+
+
+@pytest.mark.parametrize("create_graph", [False, True])
+@pytest.mark.parametrize("dtype,offset", [
+    (torch.float32, float("inf")),
+    (torch.float32, 1e9),
+    (torch.bfloat16, 4096.),
+])
+def test_strided_logsumexp_output_based_grad(create_graph, dtype, offset):
+    with jt.flag_scope(use_cuda=1, backend_fallback="error"):
+        logits = np.zeros((2, 4, 4103), dtype=np.float32)
+        if np.isinf(offset):
+            logits[..., 0] = offset
+        else:
+            logits.fill(offset)
+        base = torch.tensor(logits, device="cuda", dtype=dtype, requires_grad=True)
+        x = base[:, 1:3, :]
+        assert not x.is_contiguous()
+        y = torch.logsumexp(x, dim=-1)
+        grad, = torch.autograd.grad(y.sum(), x, create_graph=create_graph)
+        assert grad.is_cuda and grad.dtype == dtype
+        if create_graph:
+            assert grad.requires_grad
+        np.testing.assert_array_equal(y.detach().float().cpu().numpy(), offset)
+        # Torch differentiates exp(x - returned_lse), including inf - inf.
+        expected = np.ones((2, 2, 4103), dtype=np.float32)
+        if np.isinf(offset):
+            expected.fill(0.)
+            expected[..., 0] = np.nan
+        np.testing.assert_array_equal(grad.detach().float().cpu().numpy(), expected)
+
+
 @pytest.mark.parametrize("dtype,tol1,tol2", [
     (torch.float32, 2e-5, 5e-5),
     (torch.bfloat16, 4e-2, 6e-2),
@@ -1272,13 +1316,15 @@ def test_p0_1_bf16_auto_softmax_dot_preserves_intermediate_rounding_and_sign():
         pde_ref = F.softmax(xe_ref, dim=-1)
         pde_ref.sync()
         ent_ref = torch.logsumexp(xe_ref, dim=-1) - torch.sum((pde_ref * xe_ref).contiguous(), dim=-1)
-        (ent_ref * g_val).sum().backward()
-        np.testing.assert_allclose(
-            ent.float().detach().cpu().numpy(), ent_ref.float().detach().cpu().numpy(), rtol=1e-2, atol=1e-2
+        np.testing.assert_array_equal(
+            ent.float().detach().cpu().numpy(), ent_ref.float().detach().cpu().numpy()
         )
-        np.testing.assert_allclose(
-            xe.grad.float().cpu().numpy(), xe_ref.grad.float().cpu().numpy(), rtol=1e-2, atol=1e-2
-        )
+        # PyTorch 2.11 rounds logsumexp to 1000 in BF16. Its contribution is
+        # exp(1000 - 1000) = 1 on each peak, including in the companion path.
+        expected = np.zeros((2, V), dtype=np.float32)
+        expected[0, :3] = 1.3203125
+        expected[1, :3] = 3.28125
+        np.testing.assert_array_equal(xe.grad.float().cpu().numpy(), expected)
 
 
 def test_p1_2_strided_lse_and_fused_losses_do_not_leak_discarded_graphs():

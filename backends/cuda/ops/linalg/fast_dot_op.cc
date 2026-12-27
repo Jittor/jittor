@@ -57,6 +57,10 @@ void FastDotOp::run() {
 #if defined(IS_CUDA) && !defined(IS_COREX)
     const int64_t n = a->num;
     int dt = fast_dot_dtype_id(a->dtype());
+    if (n <= 16384) {
+        cuda_fast_dot_single_block(a->mem_ptr, b->mem_ptr, out->mem_ptr, n, dt);
+        return;
+    }
     int n_blocks = static_cast<int>(std::min<int64_t>((n + 255) / 256, 256));
     if (n_blocks < 1) n_blocks = 1;
     auto tmp = runtime_executor().alloc_temp(static_cast<size_t>(n_blocks) * sizeof(float));

@@ -895,6 +895,17 @@ def matmul(a, b):
         c = jt.matmul(a, b)
         assert c.shape == [8, 10, 3, 5]
     """
+    if jt.flags.amp_reg and isinstance(a, jt.Var) and isinstance(b, jt.Var):
+        left, right = var_dtype_name(a), var_dtype_name(b)
+        if "float64" in (left, right):
+            from jittor._runtime.amp_context import torch_autocast_active_for
+            if torch_autocast_active_for(a) and torch_autocast_active_for(b):
+                if left != right:
+                    raise RuntimeError(
+                        f"expected mat1 and mat2 to have the same dtype, but got {left} != {right}")
+                # Autocast excludes doubles, including inside the contraction.
+                with jt.flag_scope(amp_reg=jt.amp_flags.disabled):
+                    return jt.core._matmul_contraction_call(_matmul_impl, _matmul_fallback, a, b)
     return jt.core._matmul_contraction_call(_matmul_impl, _matmul_fallback, a, b)
 
 

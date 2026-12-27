@@ -53,6 +53,11 @@ void restore_construction_placement(PyObject* previous);
 // @pyjt(_current_tensor_placement)
 PyObject* current_tensor_placement_request();
 
+// Same-device scopes return both reset tokens, None for a no-op, or
+// NotImplemented to leave device switching and custom accessors to Python.
+// @pyjt(_try_enter_device_scope_like)
+PyObject* try_enter_device_scope_like(PyObject* reference, PyObject* prefer_reference);
+
 // The same request for native code, not explicit when there is none. A
 // binding applies it only inside the frontend scope it enters, which only a
 // binding that takes or returns a Var does; one that takes neither (the

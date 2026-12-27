@@ -1,5 +1,8 @@
 #include "ops/composite/fused_adamw_op.h"
 #include "core/var.h"
+#ifdef JIT_cuda
+#include "ops/composite/adamw_lerp.h"
+#endif
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
@@ -13,10 +16,11 @@ FusedAdamwOp::FusedAdamwOp(
     vector<Var*>&& parameters, vector<Var*>&& moments,
     vector<Var*>&& variances, vector<Var*>&& gradients, Var* step,
     float64 lr, float64 beta1, float64 beta2,
-    float64 weight_decay, float64 eps, bool torch_bf16_rounds)
+    float64 weight_decay, float64 eps, bool torch_bf16_rounds, bool torch_foreach)
     : parameters(parameters), moments(moments), variances(variances),
       gradients(gradients), step(step), lr(lr), beta1(beta1), beta2(beta2),
-      weight_decay(weight_decay), eps(eps), torch_bf16_rounds(torch_bf16_rounds) {
+      weight_decay(weight_decay), eps(eps), torch_bf16_rounds(torch_bf16_rounds),
+      torch_foreach(torch_foreach) {
     USER_CHECKop(parameters.size(),>,0);
     USER_CHECKop(parameters.size(),==,moments.size());
     USER_CHECKop(parameters.size(),==,variances.size());
@@ -76,6 +80,7 @@ void FusedAdamwOp::infer_shape() {
 void FusedAdamwOp::jit_prepare(JK& jk) {
     add_jit_define(jk, "T", parameters[0]->dtype());
     add_jit_define(jk, "StepT", step->dtype());
+    if (torch_foreach && parameters[0]->dtype() == ns_float32) jk << "«TORCH_FOREACH=1";
     if (torch_bf16_rounds) jk << "«BF16_STAGED=1";
 }
 
@@ -162,6 +167,9 @@ __device__ __forceinline__ bool positive_zero(uint4 value) {
 template <typename ElemT>
 __device__ __forceinline__ void adamw_element(const AdamwStep& s, ElemT grad, ElemT& p,
                                               ElemT& m, ElemT& v) {
+#ifdef TORCH_FOREACH
+    adamw_foreach_element(s, grad, p, m, v);
+#else
     const AccT param = AccT(T(AccT(p) * s.decay));
     const AccT moment = s.beta1 * AccT(m) + s.one_minus_beta1 * AccT(grad);
     const AccT variance = s.beta2 * AccT(v) + s.one_minus_beta2 * AccT(grad) * AccT(grad);
@@ -176,6 +184,7 @@ __device__ __forceinline__ void adamw_element(const AdamwStep& s, ElemT grad, El
         denom = sqrtf(v_r) / s.correction + s.eps;
     }
     p = ElemT(param - m_r * s.step_size / denom);
+#endif
 }
 
 __device__ __forceinline__ void adamw_element_half(const AdamwStep& s, T gt, T& pt, T& mt, T& vt) {

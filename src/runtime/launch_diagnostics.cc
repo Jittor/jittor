@@ -1,5 +1,6 @@
 #include "runtime/launch_diagnostics.h"
 #include "runtime/device_state.h"
+#include "runtime/graph_entry_state.h"
 #include "ops/composite/index_bounds.h"
 #include <array>
 #include <atomic>
@@ -12,16 +13,7 @@
 
 namespace jittor {
 namespace {
-// All-ones means no override. Zero is an explicit unavailable source and must
-// not be replaced with a later synchronization/backward caller's location.
-// Grouped into one TLS struct so hot entries perform one lookup instead of
-// several __tls_get_addr calls.
 struct LaunchDiagThreadState {
-    uint64 active_origin = ~uint64(0);
-    // The origin captured in the innermost native entry, 0 until its first
-    // capture; see enter_launch_origin_entry.
-    bool entry_active = false;
-    uint64 entry_origin = 0;
     const LaunchRecord* active_launch = nullptr;
     Device error_device{BackendId::Cuda, -1};
     uintptr_t error_stream = 0;
@@ -224,28 +216,19 @@ string LaunchHistory::report(Device device, bool exact_stream, uintptr_t stream)
 
 void set_launch_origin_capture(LaunchOriginCapture capture) { origin_capture.store(capture); }
 uint64 capture_launch_origin() {
-    auto& tls = launch_tls;
+    auto& tls = graph_entry_state();
     if (tls.active_origin != ~uint64(0)) return tls.active_origin;
-    if (tls.entry_origin) return tls.entry_origin;
+    auto* entry = tls.top_scope;
+    if (entry && entry->launch_origin) return entry->launch_origin;
     auto capture = origin_capture.load(std::memory_order_relaxed);
     uint64 origin = capture ? capture() : 0;
-    if (tls.entry_active) tls.entry_origin = origin;
+    if (entry) entry->launch_origin = origin;
     return origin;
 }
-void enter_launch_origin_entry(bool& outer_active, uint64& outer_origin) {
-    auto& tls = launch_tls;
-    outer_active = tls.entry_active;
-    outer_origin = tls.entry_origin;
-    tls.entry_active = true;
-    tls.entry_origin = 0;
+LaunchOriginScope::LaunchOriginScope(uint64 origin) : previous(graph_entry_state().active_origin) {
+    graph_entry_state().active_origin = origin;
 }
-void leave_launch_origin_entry(bool outer_active, uint64 outer_origin) {
-    auto& tls = launch_tls;
-    tls.entry_active = outer_active;
-    tls.entry_origin = outer_origin;
-}
-LaunchOriginScope::LaunchOriginScope(uint64 origin) : previous(launch_tls.active_origin) { launch_tls.active_origin = origin; }
-LaunchOriginScope::~LaunchOriginScope() { launch_tls.active_origin = previous; }
+LaunchOriginScope::~LaunchOriginScope() { graph_entry_state().active_origin = previous; }
 LaunchOperationScope::LaunchOperationScope(const LaunchRecord& record)
     : previous(launch_tls.active_launch), active(true) {
     launch_tls.active_launch = &record;

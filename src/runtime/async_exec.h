@@ -64,10 +64,9 @@ struct GraphEntryScope {
     GraphEntryScope* outer;
     bool locked;
     bool counted_thread;
-    // The enclosing entry's launch origin, restored on the way out; see
-    // enter_launch_origin_entry (runtime/launch_diagnostics.h).
-    bool outer_origin_active;
-    uint64 outer_origin;
+    // Cached by capture_launch_origin on first use. Popping this scope
+    // restores the outer cache along with the rest of the binding state.
+    uint64 launch_origin = 0;
     explicit GraphEntryScope(bool may_release_gil=true);
     ~GraphEntryScope();
 };
