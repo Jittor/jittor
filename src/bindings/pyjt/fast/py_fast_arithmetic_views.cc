@@ -720,7 +720,10 @@ PyObject* eager_rope_add(PyObject* product, PyObject* tag, const Var* like) {
         return none();
     PyObject* source = PyTuple_GET_ITEM(tag, 0);
     PyObject* sine = PyTuple_GET_ITEM(tag, 1);
+    // Factor recovery strips pending broadcasts. Check both products before
+    // replacing the addition with a kernel whose output has the source shape.
     if (!is_var(source) || !is_var(sine)
+            || like->shape != GET_RAW_PTR(VarHolder, source)->var->shape
             || !same_accelerator_placement(like, GET_RAW_PTR(VarHolder, source)->var)
             || !same_accelerator_placement(like, GET_RAW_PTR(VarHolder, sine)->var))
         return none();
@@ -921,7 +924,7 @@ PyObject* eager_binary_method(PyObject* self, PyObject* other) {
                 if (Code == B_ADD || Code == B_RADD) {
                     PyObject* left = arithmetic_offer(self, rope_sin_key);
                     PyObject* right = arithmetic_offer(other, rope_sin_key);
-                    if (plain && bool(left) != bool(right)) {
+                    if (plain && a->shape == b->shape && bool(left) != bool(right)) {
                         PyObject* fused = left ? eager_rope_add(other, left, a)
                                                : eager_rope_add(self, right, a);
                         if (!fused || fused != Py_None) return fused;

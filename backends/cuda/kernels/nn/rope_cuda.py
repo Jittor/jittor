@@ -290,13 +290,44 @@ def partial_rotary_embedding_cuda(q, k, cos, sin, *, prefix_tokens, rotary_dim=N
     ))
 
 
+def _neox_logical_shapes_match(x, cos, sin):
+    if (not isinstance(x, jt.Var) or not isinstance(cos, jt.Var)
+            or not isinstance(sin, jt.Var)):
+        return False
+    if x.ndim != 4:
+        return False
+    x_shape = x.shape
+    x0, x1, x2, x3 = x_shape[0], x_shape[1], x_shape[2], x_shape[3]
+    if x0 <= 0 or x1 <= 0 or x2 <= 0 or x3 <= 0:
+        return False
+    for factor in (cos, sin):
+        nd = factor.ndim
+        if nd < 1 or nd > 4:
+            return False
+        fshape = factor.shape
+        if nd == 4:
+            f0, f1, f2, f3 = fshape[0], fshape[1], fshape[2], fshape[3]
+        else:
+            f0, f1, f2, f3 = (1,) * (4 - nd) + tuple(fshape)
+        if (f3 != x3
+                or (f0 != 1 and f0 != x0)
+                or (f1 != 1 and f1 != x1)
+                or (f2 != 1 and f2 != x2)):
+            return False
+    return True
+
+
 def _neox_rope_supported(x, cos, sin):
+    if not _neox_logical_shapes_match(x, cos, sin):
+        return False
     return jt.core._neox_rope(x, cos, sin) is not None
 
 
 @optional_kernel("nn.neox_rope.inference", "cuda", supports=_neox_rope_supported)
 def _neox_rope_cuda(x, cos, sin):
     """Fused vectorized CUDA NeoX RoPE: ``x * cos + rotate_half(x) * sin``."""
+    if not _neox_logical_shapes_match(x, cos, sin):
+        return None
     out = jt.core._neox_rope(x, cos, sin, _neox_rope_source)
     if out is not None and jt.flags.keep_graph == 2 and _jittor_dtype_name(x.dtype) == "float32":
         # The CodeOp inputs include the original broadcast factors. Keep the
