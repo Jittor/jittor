@@ -44,8 +44,8 @@ def test_fallback_and_empty(device, dtype):
 
 @pytest.mark.parametrize("dim", [0, 1, 2, -2, -1])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
-@pytest.mark.parametrize("index,itype", [(1, torch.int32), ([-1], torch.int64),
-                                        ([2, 0], torch.int32), ([-1, 1], torch.int64)])
+@pytest.mark.parametrize("index,itype", [(1, torch.int32), ([0], torch.int64),
+                                        ([2, 0], torch.int32), ([2, 1], torch.int64)])
 @pytest.mark.parametrize("pending", [False, True])
 @torch.no_grad()
 def test_index_copy(cuda, dim, dtype, index, itype, pending):
@@ -228,7 +228,7 @@ def test_dlpack_alignment(cuda, dtype, misalign_data):
     k = make(np.zeros((4, 8), np.float32))
     data = np.arange(16, dtype=np.float32).reshape(2, 8)
     src = make(data)
-    idx = _unaligned(np.array([-1, 1], dtype=dtype))
+    idx = _unaligned(np.array([3, 1], dtype=dtype))
     jt.sync([k, idx, src])
     torch.index_copy_(k, 0, idx, src)
     jt.sync([k])
@@ -367,16 +367,63 @@ def test_repeat_kv_stays_lazy_for_decode(cuda):
     np.testing.assert_allclose(expanded.contiguous().log().cpu().numpy(), np.log(2), atol=1e-6)
 
 
-def test_oob_traps_in_child(cuda):
-    code = """
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("indices,shape,reason", [
+    ([[2, 5]], (2, 128), "scalar or vector"),
+    ([2, 5], (128,), "rank"),
+    ([2, 5], (1, 128), "number of indices"),
+    ([2, 5], (2, 1), "slice shape"),
+])
+@torch.no_grad()
+def test_index_copy_rejects_broadcasting(device, indices, shape, reason):
+    if device == "cuda":
+        require_accelerator("cuda")
+    k = torch.zeros(8, 128, device=device)
+    idx = torch.tensor(indices, dtype=torch.long, device=device)
+    src = torch.ones(shape, device=device)
+    with pytest.raises(RuntimeError, match=reason):
+        k.index_copy_(-2, idx, src)
+    with torch.enable_grad(), pytest.raises(RuntimeError, match=reason):
+        k.index_copy_(0, idx, src)
+    np.testing.assert_array_equal(k.cpu().numpy(), 0)
+
+
+def test_index_copy_cpu_bounds():
+    k = torch.zeros(3, 8, device="cpu")
+    with pytest.raises(IndexError, match="out of bounds"):
+        k.index_copy_(0, torch.tensor([-1], device="cpu"), torch.ones(1, 8, device="cpu"))
+    np.testing.assert_array_equal(k.numpy(), 0)
+
+
+@torch.no_grad()
+def test_generic_storage_write_wraps_negative_indices(cuda):
+    k = torch.zeros(3, 8, device="cuda")
+    src = torch.ones(1, 8, device="cuda")
+    idx = _tensor([-1], torch.long)
+    jt.sync([k, src, idx])
+    assert k._try_indexed_storage_write(src, [idx], [0])
+    np.testing.assert_array_equal(k.cpu().numpy()[:, 0], [0, 0, 1])
+
+
+@pytest.mark.parametrize("indices,path", [
+    ([-1], "eager"), ([-1], "deferred"), ([-1], "fallback"),
+    ([0, -1], "eager"), ([0, -1], "deferred"), ([3], "eager"),
+])
+def test_oob_traps_in_child(cuda, indices, path):
+    code = f"""
 import torch, jittor as jt
-with torch.no_grad():
+with torch.no_grad(), jt.flag_scope(use_cuda=1, backend_fallback='error', auto_graph_replay=0):
     k = torch.zeros(3, 8, device='cuda')
-    src = torch.ones(1, 8, device='cuda')
-    idx = torch.tensor([99], device='cuda', dtype=torch.long)
+    src = torch.ones({len(indices)}, 8, device='cuda')
+    idx = torch.tensor({indices}, device='cuda', dtype=torch.long)
     jt.sync([k, src, idx], True)
+    if {path == "fallback"}:
+        k, src = k.double(), src.double()
+    if {path == "deferred"}:
+        src = src + 1
+        assert not src.is_finished
     torch.index_copy_(k, 0, idx, src)
-    jt.sync_all(True)
+    jt.sync([k], True)
 """
     result = run_child_script(code, text=True, merge_stderr=True, crash_isolated=True)
     assert result.returncode != 0

@@ -4077,7 +4077,7 @@ VarHolder* VarHolder::update_copy_result(VarHolder* value) {
 }
 
 bool VarHolder::try_indexed_storage_write(VarHolder* values,
-        vector<VarHolder*>&& indices, NanoVector axes) {
+        vector<VarHolder*>&& indices, NanoVector axes, bool strict_bounds) {
     if (var->is_meta || values->var->is_meta) return false;
     for (auto* index : indices)
         if (index->var->is_meta) return false;
@@ -4305,13 +4305,13 @@ bool VarHolder::try_indexed_storage_write(VarHolder* values,
     }
     if (!allocation->mem_ptr)
         allocation->set_flag(VarFlags::_stop_fuse, 1);
-    static auto make_store = op_constructor<VarPtr, Var*, Var*, Var*, vector<Var*>&&, NanoVector>(
+    static auto make_store = op_constructor<VarPtr, Var*, Var*, Var*, vector<Var*>&&, NanoVector, bool>(
         "indexed_storage_write");
     if (hip_slice || (target_backend == BackendId::Cuda && autograd_policy.stop_outputs_when_inputs_stopped)) {
         root->ensure_autograd_alias();
         if (root != this) ensure_autograd_alias();
     }
-    auto updated = make_store(root->var, target, source, move(native_indices), axes);
+    auto updated = make_store(root->var, target, source, move(native_indices), axes, strict_bounds);
     if ((hip_slice && !capturing_step) || write_through_window) {
         // Submit the store while the caller still owns the result. In eager
         // mode callers may discard the target holder immediately and retain
@@ -4334,18 +4334,24 @@ bool VarHolder::try_index_copy_inplace(int64 dim, VarHolder* index, VarHolder* s
     if (rank <= 0 || rank > 16 || dim < -rank || dim >= rank)
         return false;
     const int axis = static_cast<int>(dim < 0 ? dim + rank : dim);
+    Var* src_v = source->var;
+    Var* idx_v = index->var;
+    const int idx_rank = static_cast<int>(idx_v->shape.size());
+    const int64 rows = idx_v->num;
+    USER_CHECK(idx_rank <= 1) << "index_copy_ expects a scalar or vector index";
+    USER_CHECK(static_cast<int>(src_v->shape.size()) == rank)
+        << "index_copy_ source and destination must have the same rank";
+    USER_CHECK(src_v->shape[axis] == rows)
+        << "index_copy_ source length along dim must match the number of indices";
+    for (int d = 0; d < rank; ++d) {
+        USER_CHECK(d == axis || src_v->shape[d] == target->shape[d])
+            << "index_copy_ source and destination must have the same slice shape";
+    }
     if (construction_target_backend(target) != BackendId::Cuda)
         return false;
     const auto dtype = target->dtype();
-    Var* src_v = source->var;
-    Var* idx_v = index->var;
     if ((dtype != ns_float32 && dtype != ns_bfloat16 && dtype != ns_float16)
             || src_v->dtype() != dtype)
-        return false;
-    if (static_cast<int>(src_v->shape.size()) != rank)
-        return false;
-    const int idx_rank = static_cast<int>(idx_v->shape.size());
-    if (idx_rank > 1)
         return false;
     const auto idx_dtype = idx_v->dtype();
     if (idx_dtype != ns_int32 && idx_dtype != ns_int64)
@@ -4353,13 +4359,8 @@ bool VarHolder::try_index_copy_inplace(int64 dim, VarHolder* index, VarHolder* s
     if (construction_target_backend(src_v) != BackendId::Cuda
             || construction_target_backend(idx_v) != BackendId::Cuda)
         return false;
-    const int64 rows = idx_v->num;
-    if (target->num <= 0 || rows <= 0 || src_v->shape[axis] != rows || src_v->num <= 0)
+    if (target->num <= 0 || rows <= 0 || src_v->num <= 0)
         return false;
-    for (int d = 0; d < rank; ++d) {
-        if (d != axis && src_v->shape[d] != target->shape[d])
-            return false;
-    }
 
 #if defined(IS_CUDA) && !defined(IS_COREX) && !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
     // Direct eager CUDA launch when all operands are finished, contiguous
@@ -4399,6 +4400,7 @@ bool VarHolder::try_index_copy_inplace(int64 dim, VarHolder* index, VarHolder* s
             IndexedStorageLayout layout{};
             layout.rank = rank;
             layout.nindex = 1;
+            layout.strict_bounds = true;
             layout.count = src_v->num;
             layout.src_axis = axis;
             layout.dst_contig = 1;
@@ -4468,7 +4470,7 @@ bool VarHolder::try_index_copy_inplace(int64 dim, VarHolder* index, VarHolder* s
         idx_owned.reset(new VarHolder(contiguous_storage(idx_v)));
         idx_arg = idx_owned.get();
     }
-    return try_indexed_storage_write(src_arg, vector<VarHolder*>{idx_arg}, NanoVector({axis}));
+    return try_indexed_storage_write(src_arg, vector<VarHolder*>{idx_arg}, NanoVector({axis}), true);
 }
 
 bool VarHolder::try_slice_fill_write(NanoVector starts, NanoVector lens,

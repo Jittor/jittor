@@ -14,10 +14,11 @@ struct IndexedStorageWriteOp : Op {
     NanoVector axes;
     uint64 mutation_id = 0;
     bool ordered = false;
+    bool strict_bounds;
 
     // @pybind(None)
     IndexedStorageWriteOp(Var* storage_root, Var* x, Var* values,
-                         vector<Var*>&& indices, NanoVector axes);
+                         vector<Var*>&& indices, NanoVector axes, bool strict_bounds);
     const char* name() const override { return "indexed_storage_write"; }
     void infer_shape() override;
     void run() override;

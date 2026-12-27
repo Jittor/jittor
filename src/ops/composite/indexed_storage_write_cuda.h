@@ -6,6 +6,7 @@ struct IndexedStorageLayout {
     const void* indices[16];
     int axes[16], free_axes[16], is64[16];
     int rank, nindex, nfree;
+    bool strict_bounds;  // index_copy_ rejects negative indices, advanced indexing wraps them.
     int64 count, row_size;
     int src_axis;     // -1: leading-axis values [rows, *free]; >=0: rank-preserving values [*pre, rows, *post]
     int dst_contig;   // 1 when dst is standard C-contiguous

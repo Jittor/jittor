@@ -458,8 +458,8 @@ bool try_copy_dense_from_strided_transpose(void* dst, const void* src,
 // ---- Precompiled IndexedStorageWriteOp kernels ----
 
 __device__ __forceinline__ int64 indexed_bounded_index(
-        int64 v, int64 size, int dim, IndexFault* fault) {
-    int64 w = v < 0 ? v + size : v;
+        int64 v, int64 size, int dim, IndexFault* fault, bool strict_bounds) {
+    const int64 w = !strict_bounds && v < 0 ? v + size : v;
     if (w < 0 || w >= size) {
         if (fault && atomicCAS(&fault->claimed, 0, 1) == 0) {
             fault->index = v;
@@ -492,10 +492,10 @@ __global__ void indexed_write_single_row(
         const void* __restrict__ idx_ptr, int is64,
         int64 dst_axis_len, int axis,
         int64 outer, int64 inner, uint32_t inner_recip,
-        IndexFault* fault) {
+        IndexFault* fault, bool strict_bounds) {
     const int64 idx = is64 ? *static_cast<const int64*>(idx_ptr)
                            : static_cast<int64>(*static_cast<const int32*>(idx_ptr));
-    const int64 b = indexed_bounded_index(idx, dst_axis_len, axis, fault);
+    const int64 b = indexed_bounded_index(idx, dst_axis_len, axis, fault, strict_bounds);
     const int64 total = outer * inner;
     const bool is_pow2 = (inner & (inner - 1)) == 0;
     const int64 mask = inner - 1;
@@ -526,7 +526,7 @@ __global__ void indexed_write_multi_row_vec16(
         const void* __restrict__ idx_ptr, int is64,
         int64 dst_axis_len, int axis,
         int64 outer, int64 rows, int64 inner_v,
-        IndexFault* fault) {
+        IndexFault* fault, bool strict_bounds) {
     const int64 total_v = outer * rows * inner_v;
     const int64 step = int64(blockDim.x) * gridDim.x;
     for (int64 linear = int64(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -537,7 +537,7 @@ __global__ void indexed_write_multi_row_vec16(
         const int64 o = tmp / rows;
         const int64 idx = is64 ? static_cast<const int64*>(idx_ptr)[r]
                                : static_cast<int64>(static_cast<const int32*>(idx_ptr)[r]);
-        const int64 b = indexed_bounded_index(idx, dst_axis_len, axis, fault);
+        const int64 b = indexed_bounded_index(idx, dst_axis_len, axis, fault, strict_bounds);
         dst_v[(o * dst_axis_len + b) * inner_v + iv] = src_v[linear];
     }
 }
@@ -562,7 +562,7 @@ __global__ void indexed_write_general_words(
                 const int64 idx = layout.is64[0]
                     ? static_cast<const int64*>(layout.indices[0])[r]
                     : static_cast<int64>(static_cast<const int32*>(layout.indices[0])[r]);
-                const int64 b = indexed_bounded_index(idx, dst_axis_len, axis, fault);
+                const int64 b = indexed_bounded_index(idx, dst_axis_len, axis, fault, layout.strict_bounds);
                 dst[(o * dst_axis_len + b) * inner + i] = src[linear];
             }
             return;
@@ -585,7 +585,7 @@ __global__ void indexed_write_general_words(
             const int64 idx = layout.is64[0]
                 ? static_cast<const int64*>(layout.indices[0])[r]
                 : static_cast<int64>(static_cast<const int32*>(layout.indices[0])[r]);
-            offset += indexed_bounded_index(idx, dst_axis_len, axis, fault) * layout.stride[axis];
+            offset += indexed_bounded_index(idx, dst_axis_len, axis, fault, layout.strict_bounds) * layout.stride[axis];
             dst[offset] = src[linear];
         }
         return;
@@ -603,7 +603,7 @@ __global__ void indexed_write_general_words(
             const int64 index = layout.is64[k]
                 ? static_cast<const int64*>(layout.indices[k])[row]
                 : static_cast<int64>(static_cast<const int32*>(layout.indices[k])[row]);
-            offset += indexed_bounded_index(index, layout.shape[axis], axis, fault) * layout.stride[axis];
+            offset += indexed_bounded_index(index, layout.shape[axis], axis, fault, layout.strict_bounds) * layout.stride[axis];
         }
         dst[offset] = src[linear];
     }
@@ -635,7 +635,7 @@ __global__ void indexed_write_general_bytes(
             const int64 idx = layout.is64[0]
                 ? read_index_bytes<int64>(layout.indices[0], r)
                 : read_index_bytes<int32>(layout.indices[0], r);
-            offset += indexed_bounded_index(idx, layout.shape[axis], axis, fault) * layout.stride[axis];
+            offset += indexed_bounded_index(idx, layout.shape[axis], axis, fault, layout.strict_bounds) * layout.stride[axis];
         } else {
             int64 row = linear / layout.row_size, rest = linear % layout.row_size;
             for (int d = layout.nfree - 1; d >= 0; --d) {
@@ -648,7 +648,7 @@ __global__ void indexed_write_general_bytes(
                 const int64 index = layout.is64[k]
                     ? read_index_bytes<int64>(layout.indices[k], row)
                     : read_index_bytes<int32>(layout.indices[k], row);
-                offset += indexed_bounded_index(index, layout.shape[axis], axis, fault) * layout.stride[axis];
+                offset += indexed_bounded_index(index, layout.shape[axis], axis, fault, layout.strict_bounds) * layout.stride[axis];
             }
         }
         unsigned char* d = dst + offset * item_size;
@@ -830,7 +830,7 @@ bool cuda_indexed_storage_write(void* dst, const void* src, size_t item_size,
                 indexed_write_single_row<uint4><<<blocks, threads, 0, stream>>>(
                     static_cast<uint4*>(dst), static_cast<const uint4*>(src),
                     layout.indices[0], layout.is64[0],
-                    dst_axis_len, axis, layout.outer_size, inner_v, recip, fault);
+                    dst_axis_len, axis, layout.outer_size, inner_v, recip, fault, layout.strict_bounds);
                 checkCudaErrors(cudaGetLastError());
                 return true;
             }
@@ -843,7 +843,7 @@ bool cuda_indexed_storage_write(void* dst, const void* src, size_t item_size,
             const int blocks = int(std::min<int64>((total + threads - 1) / threads, 4096));
 #define INDEXED_SINGLE(N) case N: indexed_write_single_row<Word<N>><<<blocks, threads, 0, stream>>>( \
         static_cast<Word<N>*>(dst), static_cast<const Word<N>*>(src), \
-        layout.indices[0], layout.is64[0], dst_axis_len, axis, layout.outer_size, inner, recip, fault); break
+        layout.indices[0], layout.is64[0], dst_axis_len, axis, layout.outer_size, inner, recip, fault, layout.strict_bounds); break
             switch (item_size) {
                 INDEXED_SINGLE(1);
                 INDEXED_SINGLE(2);
@@ -862,7 +862,7 @@ bool cuda_indexed_storage_write(void* dst, const void* src, size_t item_size,
             indexed_write_multi_row_vec16<<<blocks, 256, 0, stream>>>(
                 static_cast<uint4*>(dst), static_cast<const uint4*>(src),
                 layout.indices[0], layout.is64[0],
-                dst_axis_len, axis, layout.outer_size, layout.index_rows, inner_v, fault);
+                dst_axis_len, axis, layout.outer_size, layout.index_rows, inner_v, fault, layout.strict_bounds);
             checkCudaErrors(cudaGetLastError());
             return true;
         }

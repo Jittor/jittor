@@ -223,10 +223,10 @@ std::vector<int64> probe_distinct_root_and_view_dedup(
     const uint64 view_av0 = view_v->autograd_alias->load_version();
     const int64 b0 = async_exec_batches();
 
-    static auto make_store = op_constructor<VarPtr, Var*, Var*, Var*, std::vector<Var*>&&, NanoVector>(
+    static auto make_store = op_constructor<VarPtr, Var*, Var*, Var*, std::vector<Var*>&&, NanoVector, bool>(
         "indexed_storage_write");
     std::vector<Var*> idxs = {idx_h->var};
-    VarPtr out = make_store(root, view_v.ptr, val_h->var, std::move(idxs), NanoVector(0));
+    VarPtr out = make_store(root, view_v.ptr, val_h->var, std::move(idxs), NanoVector(0), false);
     runtime_executor().run_sync({out.ptr}, false, false, true);
     async_exec_wait();
 

@@ -16,9 +16,10 @@ DECLARE_RUNTIME_FLAG(bool, no_grad);
 static std::atomic<uint64> next_indexed_storage_mutation_id{1};
 // The generated factory registers edges from the caller's indices after construction.
 IndexedStorageWriteOp::IndexedStorageWriteOp(Var* storage_root, Var* x, Var* values,
-        vector<Var*>&& indices, NanoVector axes)
+        vector<Var*>&& indices, NanoVector axes, bool strict_bounds)
     : x(x), values(values), storage_root(storage_root), indices(indices), axes(axes),
-      mutation_id(next_indexed_storage_mutation_id.fetch_add(1, std::memory_order_relaxed)) {
+      mutation_id(next_indexed_storage_mutation_id.fetch_add(1, std::memory_order_relaxed)),
+      strict_bounds(strict_bounds) {
     const BackendId x_be = construction_target_backend(x);
     USER_CHECK(x_be == BackendId::Cuda || x_be == BackendId::Rocm || x_be == BackendId::Acl)
         << "Accelerator storage write required";
@@ -80,6 +81,7 @@ void IndexedStorageWriteOp::run() {
     USER_CHECK(execution_backend() == BackendId::Cuda)
         << "Precompiled indexed storage write requires CUDA backend";
     IndexedStorageLayout layout{};
+    layout.strict_bounds = strict_bounds;
     layout.rank = static_cast<int>(x->shape.size());
     layout.nindex = static_cast<int>(indices.size());
     layout.count = values->num;
