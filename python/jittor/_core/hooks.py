@@ -125,6 +125,9 @@ class _TensorGradientHooks:
             if replacement is not None:
                 if not isinstance(replacement, Var):
                     raise TypeError("Tensor gradient hook must return a Var or None")
+                # A pass-through hook would compare the Var's metadata to itself.
+                if replacement is gradient:
+                    continue
                 if tuple(replacement.shape) != tuple(gradient.shape):
                     raise RuntimeError("Tensor gradient hook changed the gradient shape")
                 if replacement.dtype != gradient.dtype:

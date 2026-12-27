@@ -125,15 +125,32 @@ static string inject_scalar_bindings(const string& src, const vector<string>& sc
 static bool parse_data_dict(PyObject* obj, DataMap& out) {
     if (!obj || obj == Py_None) return true;
     if (!PyDict_Check(obj)) return false;
-    PyObject* items = PyDict_Items(obj);
-    if (!items) { PyErr_Clear(); return false; }
-    PyRefGuard items_guard;
-    items_guard.reset(items);
-    Py_ssize_t n = PyList_GET_SIZE(items);
-    for (Py_ssize_t i = 0; i < n; ++i) {
-        PyObject* pair = PyList_GET_ITEM(items, i);
-        PyObject* key = PyTuple_GET_ITEM(pair, 0);
-        PyObject* val = PyTuple_GET_ITEM(pair, 1);
+    // __float__ can clear or rewrite the dict. Own the entire snapshot before
+    // converting any value, without allocating a Python list and tuple per item.
+    struct Snapshot {
+        SmallVector<PyObject*, 16> refs;
+        ~Snapshot() {
+            for (size_t i = refs.size(); i; --i) Py_DECREF(refs[i - 1]);
+        }
+    } items;
+#ifdef Py_GIL_DISABLED
+    Py_BEGIN_CRITICAL_SECTION(obj);
+#endif
+    items.refs.reserve(2 * static_cast<size_t>(PyDict_Size(obj)));
+    Py_ssize_t pos = 0;
+    PyObject *k, *v;
+    while (PyDict_Next(obj, &pos, &k, &v)) {
+        Py_INCREF(k);
+        Py_INCREF(v);
+        items.refs.push_back(k);
+        items.refs.push_back(v);
+    }
+#ifdef Py_GIL_DISABLED
+    Py_END_CRITICAL_SECTION();
+#endif
+    for (size_t i = 0; i < items.refs.size(); i += 2) {
+        PyObject* key = items.refs[i];
+        PyObject* val = items.refs[i + 1];
         Py_ssize_t klen = 0;
         const char* kstr = PyUnicode_AsUTF8AndSize(key, &klen);
         if (!kstr) { PyErr_Clear(); return false; }

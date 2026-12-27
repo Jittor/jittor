@@ -73,6 +73,22 @@ class TestReductions(Base):
     def setUp(self):
         self.x = np.random.RandomState(0).randn(3, 4, 5).astype("float32")
 
+    def test_plain_sum_skips_dimension_normalization(self):
+        from unittest.mock import patch
+        from jittor.compat.torch.installers.tensor import shape_api
+
+        def body(dev):
+            x = torch.tensor([[1., 2.], [3., 4.]], device=dev, requires_grad=True)
+            with patch.object(shape_api, "_norm_reduce_kw", wraps=shape_api._norm_reduce_kw) as normalize:
+                method, function = x.sum(), torch.sum(x)
+            normalize.assert_not_called()
+            total = method + function
+            self.assertEqual(total.item(), 20.)
+            self.ae(torch.autograd.grad(total, x)[0].cpu().numpy(), np.full((2, 2), 2.))
+            self.ae(x.sum(axis=1, keepdims=True).detach().cpu().numpy(), [[3.], [7.]])
+
+        both_devices(body)
+
     def test_sum_dim_keepdim(self):
         x = self.x
         for dim in [0, 1, 2, -1]:

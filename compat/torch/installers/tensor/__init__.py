@@ -428,8 +428,6 @@ def _install_reductions(g):
         g.logaddexp = logaddexp
         Var.logaddexp = logaddexp
 
-from .methods import _install_tensor_methods
-
 from ...tensor_state import compatibility_owner
 from ...frontend import _placement_request, tensor_frontend
 
@@ -447,6 +445,10 @@ def no_grad(func=None):
 
 def enable_grad(func=None):
     return _GradDecoratorCtx(_orig_enable_grad, func, _no_grad_target=0)
+
+
+# Tensor writers use the grad decorators at definition time.
+from .methods import _install_tensor_methods
 
 
 class _InferenceModeScope:

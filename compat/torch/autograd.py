@@ -11,6 +11,7 @@ from collections import deque
 import jittor as jt
 import numpy as np
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
+from jittor._runtime import step_capture as _step_capture
 from .context import get_install_context
 from ._placeholder_context import _PlaceholderContext
 from . import profiler as _profiler
@@ -341,7 +342,9 @@ def _vjp_term(out, weight, *, create_graph, allow_non_scalar_none=False):
             raise RuntimeError(
                 "grad can be implicitly created only for real scalar outputs, "
                 "got %s" % out.dtype)
-        return out.sum()
+        # Core autograd already seeds a scalar root with one. Reduce
+        # higher-rank singletons so multiple VJP terms stay scalar.
+        return out if out.ndim == 0 else out.sum()
     if not isinstance(weight, jt.Var):
         raise TypeError(
             "grad_outputs must contain Tensors or None, got %s"
@@ -490,7 +493,11 @@ def grad(outputs, inputs, grad_outputs=None, retain_graph=None,
                                allow_non_scalar_none=False)
         with _create_graph_scope(create_graph):
             with _backward_callbacks():
-                gs = list(jt.core.grad_optional(loss, ins, rg))
+                if create_graph or _step_capture.active() or _step_capture.tracing():
+                    gs = list(jt.core.grad_optional(loss, ins, rg))
+                    prepared = False
+                else:
+                    gs, prepared = jt.core._grad_optional_prepare(loss, ins, rg, False)
     missing = [i for i, value in enumerate(gs) if value is None]
     if missing and materialize_grads:
         for i in missing:
@@ -499,6 +506,10 @@ def grad(outputs, inputs, grad_outputs=None, retain_graph=None,
         raise RuntimeError(
             "One of the differentiated Tensors appears to not have been "
             "used in the graph. Set allow_unused=True if this is desired.")
+    # Native preparation already stopped the results (detaching aliases)
+    # when all dtypes matched. Materialized zeros are stopped above too.
+    if prepared:
+        return tuple(gs)
     # Each public gradient has its input dtype, including promoted concat.
     for i, gradient in enumerate(gs):
         if gradient is not None and gradient.dtype != ins[i].dtype:

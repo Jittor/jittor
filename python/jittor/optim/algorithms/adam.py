@@ -465,8 +465,14 @@ def adam_update(param, grad, value, momentum, *, lr, eps, weight_decay,
     AdamW put it after scaling; keep that policy explicit at the call site.
     """
     b0, b1 = betas
+    backend = dispatch_context(param).backend if torch_math else None
+    stable_state = backend == "cpu"
     if weight_decay != 0 and decoupled_weight_decay:
         param = (param * (1 - lr * weight_decay)).cast(param.dtype)
+        if stable_state and dtype_name(param.dtype) == "float32":
+            # Torch rounds the in-place decay before addcdiv_. Keep the CPU
+            # compiler from contracting the multiply and final subtraction.
+            param.stop_fuse()
     elif weight_decay != 0 or not torch_math and not decoupled_weight_decay:
         grad = grad + param * weight_decay
     is_complex = dtype_name(grad.dtype).startswith("complex")
@@ -477,8 +483,7 @@ def adam_update(param, grad, value, momentum, *, lr, eps, weight_decay,
         grad_sq = (grad.real * grad.real + grad.imag * grad.imag).cast(value.dtype)
     else:
         grad_sq = grad * grad
-    backend = dispatch_context(param).backend if torch_math else None
-    if backend == "cpu":
+    if stable_state:
         # Checkpointed states and a live state's views can give the CPU fuser
         # different intermediate outputs. Prevent contraction across the state
         # summands, so identical gradients/state round alike in both graphs.

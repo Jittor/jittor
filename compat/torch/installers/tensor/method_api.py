@@ -641,7 +641,9 @@ def _copy_detached_storage(self, value, *, fresh_result=False, fresh_basic_resul
     in_barrier = bool(getattr(_GRAPH_REPLAY_STATE, "stack", ()))
     entry_id = _CAPTURE_BARRIER_ENTRY_ID() if in_barrier else None
     capture_local = (not in_barrier) or (entry_id is not None and self.id > entry_id)
-    if self._mem_ptr_now:
+    # Only replay needs an early attempt, so a graph-local write can avoid
+    # the barrier. Otherwise probe once below, after storage is ready.
+    if in_barrier and self._mem_ptr_now:
         if (self.numel() and not _OPTIMIZER_WRITES[0] and not _step_capture.tracing()
                 and capture_local
                 and _owner.jt.core._try_ordered_unaliased_inplace(self, value)):
@@ -768,24 +770,24 @@ def _ip(self, value, preserve_storage=False, *, fresh_result=False, fresh_basic_
     return self
 
 
+@_owner.no_grad()
 def _optimizer_update(self, value):
     # Optimizers write values without building an autograd edge. Reuse the
     # same storage, pending-reader and version rules as public in-place ops.
-    with _owner.jt.no_grad():
-        if (_OPTIMIZER_WRITES[0] and isinstance(value, _NativeVar)
-                and self._mem_ptr_now and self._mem_ptr_now == value._mem_ptr_now
-                and self.shape == value.shape and self.dtype == value.dtype
-                and self._storage_is_contiguous() and value._storage_is_contiguous()):
-            from jittor._runtime import step_capture
-            if not step_capture.active():
-                # Fused optimizers have already written into these buffers.
-                # The group scope resolved their readers and all RHS outputs;
-                # do not materialize each output again through the generic
-                # view-write path. The native store still validates aliases
-                # and advances their shared mutation/version bookkeeping.
-                self._copy_into(value, False)
-                return self
-        return _ip(self, value, preserve_storage=True)
+    if (_OPTIMIZER_WRITES[0] and isinstance(value, _NativeVar)
+            and self._mem_ptr_now and self._mem_ptr_now == value._mem_ptr_now
+            and self.shape == value.shape and self.dtype == value.dtype
+            and self._storage_is_contiguous() and value._storage_is_contiguous()):
+        from jittor._runtime import step_capture
+        if not step_capture.active():
+            # Fused optimizers have already written into these buffers.
+            # The group scope resolved their readers and all RHS outputs;
+            # do not materialize each output again through the generic
+            # view-write path. The native store still validates aliases
+            # and advances their shared mutation/version bookkeeping.
+            self._copy_into(value, False)
+            return self
+    return _ip(self, value, preserve_storage=True)
 
 
 class _CopyGradAnchor(_owner.jt.Function):
