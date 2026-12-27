@@ -23,7 +23,6 @@
 #include "core/node.h"
 #include "runtime/async_exec.h"
 #include "runtime/graph_entry_state.h"
-#include "runtime/launch_diagnostics.h"
 
 namespace jittor {
 
@@ -423,7 +422,6 @@ GraphEntryScope::GraphEntryScope(bool may_release_gil)
     auto& tls = graph_entry_state();
     outer = tls.top_scope;
     tls.top_scope = this;
-    enter_launch_origin_entry(outer_origin_active, outer_origin);
     // Track currently-active binding threads via Dekker seq_cst fence against
     // async_exec_try_submit instead of a permanent one-way latch, so transient
     // weight-loader threads (e.g. transformers from_pretrained ThreadPoolExecutor)
@@ -445,7 +443,6 @@ GraphEntryScope::GraphEntryScope(bool may_release_gil)
 }
 
 GraphEntryScope::~GraphEntryScope() {
-    leave_launch_origin_entry(outer_origin_active, outer_origin);
     if (locked) graph_mutation_mutex().unlock();
     graph_entry_state().top_scope = outer;
     if (counted_thread)

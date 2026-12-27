@@ -10,6 +10,8 @@ namespace jittor {
 struct GraphEntryState {
     GraphEntryScope* top_scope = nullptr;
     GraphEntryScope* suspended_at = nullptr;
+    // All ones means no override. Zero explicitly suppresses attribution.
+    uint64 active_origin = ~uint64(0);
     bool is_worker = false;
 };
 
