@@ -26,6 +26,27 @@ class TestTensorGradientHooks:
         value.square().sum().backward()
         np.testing.assert_array_equal(value.grad.cpu().numpy(), [4., 6.])
 
+    def test_grad_preserves_hook_result_history(self, device):
+        value = torch.tensor([2., 3.], device=device, requires_grad=True)
+        source = torch.tensor([4., 5.], device=device, requires_grad=True)
+        result = source.square()
+        with value.register_hook(lambda gradient: result):
+            hooked, ordinary = torch.autograd.grad((value * source).sum(), (value, source))
+        assert hooked is result
+        assert hooked.requires_grad and hooked.grad_fn is not None
+        assert not ordinary.requires_grad and ordinary.grad_fn is None
+        assert value.grad is None and source.grad is None
+        derivative, = torch.autograd.grad(hooked.sum(), source)
+        np.testing.assert_array_equal(derivative.cpu().numpy(), [8., 10.])
+        np.testing.assert_array_equal(ordinary.cpu().numpy(), [2., 3.])
+
+    def test_grad_hook_computation_does_not_create_history(self, device):
+        value = torch.tensor([2., 3.], device=device, requires_grad=True)
+        with value.register_hook(lambda gradient: gradient * value):
+            result, = torch.autograd.grad(value.square().sum(), value)
+        assert not result.requires_grad and result.grad_fn is None
+        np.testing.assert_array_equal(result.cpu().numpy(), [8., 18.])
+
     def test_nonleaf_hook_changes_upstream_and_requested_target(self, device):
         value = torch.tensor([2.], device=device, requires_grad=True)
         middle = value * 3

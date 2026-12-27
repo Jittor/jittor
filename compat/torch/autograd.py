@@ -11,6 +11,7 @@ from collections import deque
 import jittor as jt
 import numpy as np
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
+from jittor._core.hooks import _tensor_hook_runner
 from .context import get_install_context
 from ._placeholder_context import _PlaceholderContext
 from . import profiler as _profiler
@@ -23,11 +24,13 @@ _backward_create_graph: ContextVar[Optional[bool]] = ContextVar("torch_backward_
 
 
 @contextlib.contextmanager
-def _create_graph_scope(create_graph):
+def _create_graph_scope(create_graph, hook_runner=None):
     token = _backward_create_graph.set(bool(create_graph))
+    hook_token = _tensor_hook_runner.set(hook_runner)
     try:
         yield
     finally:
+        _tensor_hook_runner.reset(hook_token)
         _backward_create_graph.reset(token)
 
 
@@ -390,6 +393,19 @@ def _build_vjp_loss(outs, gos, *, create_graph, allow_non_scalar_none=False):
     return loss
 
 
+class _GradHookResults(dict):
+    """Keep the Python replacements across the native Var round trip."""
+
+    def __call__(self, hooks, gradient):
+        # Only computations inside the hooks should lose history. A hook
+        # can return an existing tensor or explicitly re-enable grad.
+        with jt.no_grad():
+            result = hooks._run(gradient)
+        if result is not gradient:
+            self[hooks] = result
+        return result
+
+
 def grad(outputs, inputs, grad_outputs=None, retain_graph=None,
          create_graph=False, only_inputs=True, allow_unused=None,
          is_grads_batched=False, materialize_grads=False):
@@ -488,7 +504,8 @@ def grad(outputs, inputs, grad_outputs=None, retain_graph=None,
     with jt.enable_grad():
         loss = _build_vjp_loss(outs, gos, create_graph=bool(create_graph),
                                allow_non_scalar_none=False)
-        with _create_graph_scope(create_graph):
+        hook_results = None if create_graph else _GradHookResults()
+        with _create_graph_scope(create_graph, hook_results):
             with _backward_callbacks():
                 gs = list(jt.core.grad_optional(loss, ins, rg))
     missing = [i for i, value in enumerate(gs) if value is None]
@@ -508,13 +525,17 @@ def grad(outputs, inputs, grad_outputs=None, retain_graph=None,
         # flag set, and torch reports requires_grad=False here; clear it on
         # the detached copy so the *returned* tensor answers like torch's
         # without touching the graph the caller may still be using.
-        detached = []
-        for g in gs:
-            if isinstance(g, jt.Var):
-                g = g.detach()
-                g.stop_grad()
-            detached.append(g)
-        gs = detached
+        for i, g in enumerate(gs):
+            if not isinstance(g, jt.Var):
+                continue
+            if hook_results:
+                # A nonterminal target can report its pre-hook gradient.
+                result = hook_results.get(getattr(ins[i], "_jittor_gradient_hooks", None))
+                if result is not None and result.id == g.id:
+                    gs[i] = result
+                    continue
+            gs[i] = g.detach()
+            gs[i].stop_grad()
     return tuple(gs)
 
 
