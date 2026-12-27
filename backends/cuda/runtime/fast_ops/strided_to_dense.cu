@@ -7,6 +7,7 @@
 // independent of concatenation, normalization and indexing kernels.
 #include "common.cuh"
 #include "strided_copy.cuh"
+#include "ops/composite/contiguous_transpose_cuda.h"
 
 namespace jittor {
 using namespace fast_ops_detail;
@@ -102,6 +103,21 @@ void cuda_fast_strided_to_dense(
             dst, src, static_cast<size_t>(args.total) * static_cast<size_t>(elem_bytes),
             cudaMemcpyDeviceToDevice, stream));
         return;
+    }
+    // Coalescing above leaves at most one dense batch dimension.
+    if (args.rank == 2 || args.rank == 3) {
+        const int last = args.rank - 1;
+        const auto rows = args.lens[last], cols = args.lens[last-1];
+        if (args.strides[last-1] == 1 && args.strides[last] == cols &&
+                (last == 1 || args.strides[0] == rows * cols)) {
+            using cuda_transpose::launch;
+            if ((elem_bytes == 2 && launch<uint16_t>(src, dst, rows, cols, args.total, stream)) ||
+                (elem_bytes == 4 && launch<uint32_t>(src, dst, rows, cols, args.total, stream)) ||
+                (elem_bytes == 8 && launch<uint64_t>(src, dst, rows, cols, args.total, stream))) {
+                checkCudaErrors(cudaGetLastError());
+                return;
+            }
+        }
     }
     if (args.rank >= 2 && args.strides[args.rank - 1] == 1) {
         int64_t inner_bytes = 0;

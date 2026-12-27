@@ -13,6 +13,7 @@ from ..diagnostics import EXPECTED, swallowed
 from typing import Any, Dict, List
 from .. import fsdp_hooks as _fsdp_hooks
 from .optimizer_state import (
+    _adam_state_realigned, _write_adamw_variance,
     _OptState, _ParamState, _TORCH_TO_NATIVE_STATE, _NATIVE_TO_TORCH_STATE,
     _adagrad_step_tensor, _torch_optimizer_kind, _load_custom_parameter_state,
     _optimizer_extra_state, _uses_native_state, _restore_state_buffer,
