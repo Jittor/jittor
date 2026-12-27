@@ -377,6 +377,10 @@ include backends/cuda/ops/nn/fast_cross_entropy_bwd_op.cc
 include backends/cuda/ops/nn/fast_cross_entropy_bwd_op.h
 include backends/cuda/ops/nn/fast_cross_entropy_op.cc
 include backends/cuda/ops/nn/fast_cross_entropy_op.h
+include backends/cuda/ops/nn/fast_group_norm_bwd_op.cc
+include backends/cuda/ops/nn/fast_group_norm_bwd_op.h
+include backends/cuda/ops/nn/fast_group_norm_op.cc
+include backends/cuda/ops/nn/fast_group_norm_op.h
 include backends/cuda/ops/nn/fast_layer_norm_op.cc
 include backends/cuda/ops/nn/fast_layer_norm_op.h
 include backends/cuda/ops/nn/fast_loss_op.cc

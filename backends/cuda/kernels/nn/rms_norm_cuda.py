@@ -795,7 +795,14 @@ def _rms_norm_cuda(x, gamma, epsilon=1e-6):
                     x, base, strides, offset, gamma, epsilon,
                     round_before_weight=True)
         if x._storage_is_contiguous():
-            result = jt.core._try_rms_norm_cuda(x, gamma, epsilon, _rms_norm_source)
+            result = None
+            if (dtype in ("float32", "float16", "bfloat16")
+                    and _jittor_dtype_name(gamma.dtype) == dtype
+                    and _rms_norm_contract(x, gamma, epsilon) is not None
+                    and dispatch_context(x, gamma).backend == "cuda"):
+                result = _BACKEND_RMS_NORM(x, gamma, float(epsilon), True)
+            if result is None:
+                result = jt.core._try_rms_norm_cuda(x, gamma, epsilon, _rms_norm_source)
             if result is not None:
                 if (0 < hidden <= 512 and hidden % 8 == 0
                         and dtype in ("bfloat16", "float16")
