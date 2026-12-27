@@ -46,8 +46,11 @@ def test_rotary_operand_recognition():
         np.testing.assert_array_equal(factor_t.cpu().numpy(), factors.reshape(1, 1, 1, 8))
 
 
+@pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("keep_graph", [0, 2])
 @pytest.mark.parametrize(("cos_heads", "sin_heads", "finish_cos", "finish_sin"), [
+    (1, 16, False, False),
+    (16, 1, False, False),
     (16, 1, False, True),
     (1, 16, True, False),
     (16, 16, False, False),
@@ -55,7 +58,7 @@ def test_rotary_operand_recognition():
     (1, 1, False, False),
     (1, 1, True, True),
 ])
-def test_rotary_expression_preserves_broadcast_shape(cos_heads, sin_heads, finish_cos, finish_sin, keep_graph):
+def test_rotary_expression_preserves_broadcast_shape(cos_heads, sin_heads, finish_cos, finish_sin, keep_graph, reverse):
     device = "cuda" if jt.compiler.has_cuda and jt.flags.use_cuda else "cpu"
     values = np.arange(512, dtype=np.float32).reshape(1, 1, 4, 128)
     factors = np.arange(128, dtype=np.float32).reshape(1, 1, 1, 128) / 128
@@ -74,7 +77,8 @@ def test_rotary_expression_preserves_broadcast_shape(cos_heads, sin_heads, finis
         sin = factor(2., sin_heads, finish_sin)
         with jt.flag_scope(keep_graph=keep_graph):
             rotated = torch.cat((-x[..., 64:], x[..., :64]), dim=-1)
-            result = x * cos + rotated * sin
+            left, right = x * cos, rotated * sin
+            result = right + left if reverse else left + right
         expected_shape = (1, max(cos_heads, sin_heads), 4, 128)
         assert tuple(result.shape) == expected_shape
         ref_rot = np.concatenate((-values[..., 64:], values[..., :64]), axis=-1)
