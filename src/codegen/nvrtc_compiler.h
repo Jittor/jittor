@@ -59,9 +59,11 @@ struct NvrtcScalarArrayBinding {
 
 struct NvrtcKernelPlan {
     int rank = 0;
-    // One optional ReduceOp/ReindexOp separates two iteration domains.
+    // The first of up to four sibling reductions, or a single reindex.
     int transform_op = -1;
+    int reduction_count = 0;
     bool reduction = false;
+    bool column_write_through = false;
     bool tiled_reindex = false;
     bool any_strided = false;
     bool fixed_coordinates = false;
