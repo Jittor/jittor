@@ -98,6 +98,7 @@ PyObject* build_lt_linear_inference_shared(PyObject* x, PyObject* weight, PyObje
                                            PyObject* header, PyObject* source_fn);
 bool cuda_fast_copy_impl(PyObject* dst_obj, PyObject* src_obj, bool non_blocking = false);
 bool cuda_fast_setitem_basic_impl(PyObject* self_obj, PyObject* slices_obj, PyObject* value_obj);
+PyObject* cuda_eager_stack_views(PyObject* tensors, int dim);
 #if defined(IS_ROCM) && !defined(IS_COREX) && PY_VERSION_HEX >= 0x03090000
 bool try_rocm_fresh_copy(PyObject* dst_obj, PyObject* src_obj);
 #endif

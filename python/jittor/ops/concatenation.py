@@ -412,6 +412,28 @@ def _concat_after_kernel(arr, dim, dtype):
                 if src is not None:
                     fused._jt_rotate_half_src = src
             return fused
+    if (len(arr) >= 3
+            and not select_kernel._is_registered("tensor.setitem")):
+        jt = _jt()
+        first = arr[0]
+        if (isinstance(first, jt.Var)
+                and not getattr(first, "_is_meta", False)
+                and first.placement_backend != 0):
+            dev_id = int(first.device_id)
+            if (dev_id < 0 or dev_id == int(jt.current_device())) and (
+                len(arr) > _MAX_DIRECT_INPUTS
+                or all(isinstance(v, jt.Var) and not getattr(v, "_is_meta", False)
+                       and v._storage_is_contiguous() for v in arr)
+            ):
+                dtype_name = _jittor_dtype_name(dtype)
+                inputs = [
+                    v if _jittor_dtype_name(v.dtype) == dtype_name else v.cast(dtype_name)
+                    for v in arr
+                ]
+                from .._runtime.dispatch import backend_op
+                fast = backend_op("cat_n")(inputs, dim)
+                if fast is not None:
+                    return fast
     out = _concat_bounded(arr, dim, dtype)
     if len(arr) == 2 and dim == len(arr[0].shape) - 1:
         src = _detect_rotate_half_source(arr, dim)

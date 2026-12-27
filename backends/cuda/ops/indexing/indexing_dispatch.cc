@@ -1109,7 +1109,7 @@ PyObject* cuda_dispatch_cat2(PyObject* const* args, Py_ssize_t nargs) {
 }
 
 PyObject* cuda_dispatch_cat_n(PyObject* const* args, Py_ssize_t nargs) {
-    if (nargs < 1 || nargs > 2) return nullptr;
+    if (nargs < 1 || nargs > 3) return nullptr;
     PyObject* raw_seq = args[0];
     if (!PyList_Check(raw_seq) && !PyTuple_Check(raw_seq)) return nullptr;
     PyObject* snap_raw = PyTuple_CheckExact(raw_seq)
@@ -1118,13 +1118,14 @@ PyObject* cuda_dispatch_cat_n(PyObject* const* args, Py_ssize_t nargs) {
     if (!snap_raw) return nullptr;
     PyObjHolder snap(snap_raw);
     PyObject* seq = snap.obj;
-    const bool is_list = false;
-    Py_ssize_t len = PyTuple_GET_SIZE(seq);
-    if (len < 2 || len > 32) return nullptr;
+    const Py_ssize_t len = PyTuple_GET_SIZE(seq);
+    if (len < 2 || len > INT_MAX) return nullptr;
     int dim = 0;
     if (nargs >= 2 && !parse_int(args[1], dim)) return nullptr;
+    bool is_stack = false;
+    if (nargs == 3 && !parse_bool(args[2], is_stack)) return nullptr;
 #if defined(IS_CUDA) && !defined(IS_COREX)
-    {
+    if (!is_stack && len <= 32) {
         vector<Var*> dvars;
         DirectExecTarget tgt;
         DirectExecOptions opts;
@@ -1167,8 +1168,9 @@ PyObject* cuda_dispatch_cat_n(PyObject* const* args, Py_ssize_t nargs) {
                     }
                     oshape.push_back(dim_sz);
                 }
-                if (ok) {
-                PyObject* res = run_direct_cuda_single(
+                int64_t bytes;
+                if (ok && fast_checked_mul_nonneg_i64(total, first->dsize(), bytes)) {
+                    PyObject* res = run_direct_cuda_single(
                         tgt, oshape, first->dtype(),
                         [&](Var* out, DirectExecCudaScope& sc) -> bool {
                             if (out->num > 0) {
@@ -1197,13 +1199,11 @@ PyObject* cuda_dispatch_cat_n(PyObject* const* args, Py_ssize_t nargs) {
     }
 #endif
     // Snapshot `seq` is immutable in case prepare_direct_exec_cuda drained releases.
-    len = is_list ? PyList_GET_SIZE(seq) : PyTuple_GET_SIZE(seq);
-    if (len < 2 || len > 32) return nullptr;
     vector<Var*> vars;
     vars.reserve(static_cast<size_t>(len));
     Var* first = nullptr;
     for (Py_ssize_t i = 0; i < len; ++i) {
-        PyObject* item = is_list ? PyList_GET_ITEM(seq, i) : PyTuple_GET_ITEM(seq, i);
+        PyObject* item = PyTuple_GET_ITEM(seq, i);
         VarHolder* vh = check_cuda_vh(item, kDtypeAll);
         if (!vh || !dsize_1_2_4_8(vh->var)) return nullptr;
         if (!first) first = vh->var;
@@ -1211,8 +1211,8 @@ PyObject* cuda_dispatch_cat_n(PyObject* const* args, Py_ssize_t nargs) {
             return nullptr;
         vars.push_back(vh->grad_input());
     }
-    static auto ctor = op_constructor<VarPtr, vector<Var*>&&, int>("fast_cat_n");
-    return wrap_one(ctor(move(vars), dim));
+    static auto ctor = op_constructor<VarPtr, vector<Var*>&&, int, bool>("fast_cat_n");
+    return wrap_one(ctor(move(vars), dim, is_stack));
 }
 
 PyObject* cuda_dispatch_slice_fill(PyObject* const* args, Py_ssize_t nargs) {

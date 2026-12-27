@@ -349,6 +349,10 @@ PyObject* cuda_eager_bitwise(PyObject* x, PyObject* y, int op_id);
 PyObject* cuda_eager_predicate(PyObject* x, int op_id);
 // @pyjt(_cuda_eager_compare)
 PyObject* cuda_eager_compare(PyObject* x, PyObject* y, int op_id);
+// @pyjt(_cuda_eager_var_std_fast)
+PyObject* cuda_eager_var_std_fast(PyObject* x, PyObject* dim_obj, double correction, bool keepdim, bool take_sqrt);
+// @pyjt(_cuda_eager_sum_lastdim)
+PyObject* cuda_eager_sum_lastdim(PyObject* x, int64 dim, bool keepdim);
 // @pyjt(_cuda_eager_prod)
 PyObject* cuda_eager_prod(PyObject* x, int dim, bool keepdim);
 // @pyjt(_cuda_eager_layer_norm)
