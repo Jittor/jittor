@@ -643,6 +643,14 @@ def cuda_arch_flags(archs, include_ptx=True):
     return "".join(parts)
 
 
+def _cuda_targets(requested, max_arch):
+    raw = [int(arch) for arch in requested]
+    archs = select_cuda_archs(raw, max_arch)
+    needs_ptx = any(arch > max_arch for arch in raw)
+    return archs, cuda_arch_flags(
+        archs, include_ptx=not fast_dev_enabled() or needs_ptx)
+
+
 def check_pybt(gdb_path, python_path):
     if gdb_path=='' or python_path=='':
         return False
@@ -1246,6 +1254,19 @@ nvcc_flags = build_env("nvcc_flags", "")
 def convert_nvcc_flags(value):
     return value
 if has_cuda:
+    supported_archs = query_nvcc_archs(nvcc_path)
+    if supported_archs:
+        max_arch = max(supported_archs)
+    else:
+        # nvcc too old for --list-gpu-arch (before CUDA 11.1), so the ceiling
+        # has to come from its version. This table only has to stay correct
+        # for toolkits that cannot answer for themselves, which is why it is
+        # no longer the source of the answer for the ones that can.
+        max_arch = 86
+        if nvcc_version < [11,]:
+            max_arch = 75
+        elif nvcc_version < [11,1]:
+            max_arch = 80
     nvcc_flags += cc_flags + cuda_sdk_flags
     def convert_nvcc_flags(nvcc_flags):
         # nvcc don't support -Wall option
@@ -1907,27 +1928,10 @@ if has_cuda and is_cuda and not hasattr(flags, "cuda_archs"):
 if has_cuda and is_cuda:
     nvcc_flags = " " + build_env("nvcc_flags", "") + " "
     nvcc_flags += convert_nvcc_flags(cc_flags)
-    nvcc_version = list(jit_utils.get_int_version(nvcc_path))
-    supported_archs = query_nvcc_archs(nvcc_path)
-    if supported_archs:
-        max_arch = max(supported_archs)
-    else:
-        # nvcc too old for --list-gpu-arch (before CUDA 11.1), so the ceiling
-        # has to come from its version. This table only has to stay correct
-        # for toolkits that cannot answer for themselves, which is why it is
-        # no longer the source of the answer for the ones that can.
-        max_arch = 86
-        if nvcc_version < [11,]:
-            max_arch = 75
-        elif nvcc_version < [11,1]:
-            max_arch = 80
     if len(flags.cuda_archs):
-        raw_archs = [int(a) for a in flags.cuda_archs]
-        needs_ptx = any(a > max_arch for a in raw_archs)
-        archs = select_cuda_archs(raw_archs, max_arch)
+        archs, targets = _cuda_targets(flags.cuda_archs, max_arch)
         flags.cuda_archs = archs
-        nvcc_flags += cuda_arch_flags(
-            archs, include_ptx=(not fast_dev_enabled()) or needs_ptx)
+        nvcc_flags += targets
 
 
 _HEADER_EXTENSIONS = (".h", ".hpp", ".cuh", ".inc")
