@@ -17,6 +17,7 @@ from ..diagnostics import swallowed
 
 _TRUTHY = {"1", "true", "yes", "on"}
 _NATIVE_SUFFIXES = (".cu", ".cuh", ".cpp", ".cc", ".cxx", ".c")
+_HEADER_SUFFIXES = (".h", ".hh", ".hpp", ".hxx")
 _PRUNE_DIRS = {
     ".git",
     ".hg",
@@ -70,7 +71,7 @@ def _rel_depth(root: pathlib.Path, path: pathlib.Path) -> int:
     return len(rel.parts)
 
 
-def _native_sources(root: pathlib.Path, max_depth: int) -> Tuple[str, ...]:
+def _native_sources(root: pathlib.Path, max_depth: int, suffixes=_NATIVE_SUFFIXES) -> Tuple[str, ...]:
     found: List[str] = []
     for cur, dirs, files in os.walk(os.fspath(root)):
         cur_path = pathlib.Path(cur)
@@ -82,7 +83,7 @@ def _native_sources(root: pathlib.Path, max_depth: int) -> Tuple[str, ...]:
         if _rel_depth(root, cur_path) > max_depth:
             continue
         for name in files:
-            if name.endswith(_NATIVE_SUFFIXES):
+            if name.endswith(suffixes):
                 found.append(os.fspath(cur_path / name))
     found.sort()
     return tuple(found)
@@ -122,20 +123,39 @@ def _setup_declared_inputs(setup_py: pathlib.Path) -> Tuple[Tuple[str, ...], Tup
     root = setup_py.parent
     sources: List[str] = []
     depends: List[str] = []
+    incomplete = False
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
-        for kw in node.keywords:
-            if kw.arg not in ("sources", "depends"):
-                continue
-            values = _literal_string_list(kw.value)
+        inputs = [(kw.arg, kw.value) for kw in node.keywords if kw.arg in ("sources", "depends")]
+        name = node.func.id if isinstance(node.func, ast.Name) else getattr(node.func, "attr", "")
+        if name in ("Extension", "CppExtension", "CUDAExtension"):
+            # setuptools.Extension(name, sources, ..., swig_opts, depends, ...)
+            if len(node.args) > 1:
+                inputs.append(("sources", node.args[1]))
+            if len(node.args) > 13:
+                inputs.append(("depends", node.args[13]))
+            if any(isinstance(arg, ast.Starred) for arg in node.args) or any(
+                    kw.arg is None for kw in node.keywords):
+                incomplete = True
+        for kind, expression in inputs:
+            values = _literal_string_list(expression)
             if values is None:
+                incomplete = True
                 continue
             for value in values:
-                if kw.arg == "depends":
+                if kind == "depends":
                     depends.append(os.fspath((root / value).resolve()))
                 elif value.endswith(_NATIVE_SUFFIXES):
                     sources.append(os.fspath((root / value).resolve()))
+    # One literal extension says nothing about a sibling's computed inputs.
+    # Keep explicit paths (including external files) and scan the project too.
+    if incomplete:
+        for path in _native_sources(root, sys.maxsize, _NATIVE_SUFFIXES + _HEADER_SUFFIXES):
+            if path.endswith(_HEADER_SUFFIXES):
+                depends.append(path)
+            else:
+                sources.append(path)
     return tuple(dict.fromkeys(sources)), tuple(dict.fromkeys(depends))
 
 
@@ -193,7 +213,6 @@ def _extension_from_root(root: pathlib.Path, max_source_depth: int = 4) -> Optio
     setup_py = root / "setup.py"
     pyproject = root / "pyproject.toml"
     cmake = root / "CMakeLists.txt"
-    # A literal depends list must not suppress scanning for positional sources.
     setup_sources, depends = _setup_declared_inputs(setup_py) if setup_py.is_file() else ((), ())
     sources = setup_sources or _native_sources(root, max_source_depth)
     reasons: List[str] = []

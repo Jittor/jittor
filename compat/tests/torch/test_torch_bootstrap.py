@@ -1151,6 +1151,32 @@ class TestTorchBootstrap(unittest.TestCase):
             self.assertEqual([item.setup_py for item in extensions], [str(root / "setup.py")])
 
     def test_setuptools_rechecks_declared_headers_and_c_sources(self):
+        self._check_setuptools_inputs(
+            "setup(ext_modules=[Extension('probe', sources=['probe.cpp', 'helper.c'], "
+            "depends=['probe.h'])])", "probe.h", "helper.c",
+        )
+
+    def test_setuptools_rechecks_dynamic_dependencies(self):
+        self._check_setuptools_inputs(
+            "headers = ['probe.h']\n"
+            "setup(ext_modules=[Extension('probe', sources=['probe.cpp'], depends=headers)])",
+            "probe.h",
+        )
+
+    def test_setuptools_rechecks_mixed_source_declarations(self):
+        self._check_setuptools_inputs(
+            "setup(ext_modules=[Extension('a', sources=['a.c']), Extension('b', ['b.c'])])",
+            "a.c", "b.c",
+        )
+
+    def test_setuptools_rechecks_dynamic_sources_alongside_literals(self):
+        self._check_setuptools_inputs(
+            "extra = ['helper.cc']\n"
+            "setup(ext_modules=[Extension('probe', sources=['probe.cpp']), "
+            "Extension('helper', sources=extra)])", "helper.cc",
+        )
+
+    def _check_setuptools_inputs(self, declarations, *changed_files):
         from jittor.compat.shim import build, cpp_extension
 
         with tempfile.TemporaryDirectory(dir=_TEST_STATE_ROOT) as directory, \
@@ -1160,26 +1186,24 @@ class TestTorchBootstrap(unittest.TestCase):
             root = pathlib.Path(directory).resolve() / "project"
             root.mkdir()
             (root / "setup.py").write_text(
-                "from setuptools import Extension, setup\n"
-                "setup(ext_modules=[Extension('probe', sources=['probe.cpp', 'helper.c'], "
-                "depends=['probe.h'])])\n"
+                "from setuptools import Extension, setup\n" + declarations + "\n"
             )
             (root / "probe.cpp").touch()
-            header, helper = root / "probe.h", root / "helper.c"
-            header.touch()
-            helper.touch()
+            for name in changed_files:
+                (root / name).touch()
             output = root / "probe.so"
             setup.side_effect = lambda *args, **kwargs: output.touch()
             self.assertEqual(build.build_extension_dirs([root]), [str(root)])
             self.assertEqual(build.build_extension_dirs([root]), [])
-            for path in (header, helper):
+            for name in changed_files:
+                path = root / name
                 with self.subTest(path=path.name):
                     path.write_text("/* edited */")
                     os.utime(path, (output.stat().st_mtime + 10,) * 2)
                     self.assertEqual(build.build_extension_dirs([root]), [str(root)])
                     os.utime(path, (output.stat().st_mtime - 1,) * 2)
                     self.assertEqual(build.build_extension_dirs([root]), [])
-            self.assertEqual(setup.call_count, 3)
+            self.assertEqual(setup.call_count, 1 + len(changed_files))
 
     def test_explicit_extension_directory_can_build_plain_setup(self):
         from jittor.compat.shim.build import _extension_from_user_item
