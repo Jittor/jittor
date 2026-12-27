@@ -106,6 +106,85 @@ class TestAmpBoundaries(cu.JittorTestCase):
                 np.testing.assert_array_equal(bias.grad.numpy(), np.full(2, count))
 
     @_no_fallbacks
+    def test_cuda_depthwise_conv2d_autocasts_operands_before_multiplication(self, device):
+        if device != "cuda":
+            self.skipTest("requires CUDA depthwise dispatch")
+        # Both operands round to 1 in BF16. Casting their FP32 product
+        # instead would give 1.0078125 even without the bias.
+        for channels in (1, 2):
+            with self.subTest(channels=channels):
+                layer = torch.nn.Conv2d(channels, channels, 1, groups=channels).to(device)
+                x = torch.full((1, channels, 2, 2), 1.003, device=device, requires_grad=True)
+                with torch.no_grad():
+                    layer.weight.fill_(1.003)
+                    layer.bias.fill_(0.009)
+                with torch.autocast("cuda", dtype=torch.bfloat16):
+                    y = layer(x)
+                    with torch.autocast("cuda", enabled=False):
+                        self.assertEqual(str(layer(x).dtype), "torch.float32")
+                    plain = torch.nn.functional.conv2d(x, layer.weight, groups=channels)
+                for result, expected in ((y, 1.0078125), (plain, 1.)):
+                    self.assertEqual(str(result.dtype), "torch.bfloat16")
+                    _resident(self, result, device)
+                    np.testing.assert_array_equal(result.float().numpy(), expected)
+                y.float().sum().backward()
+                for value, original, grad in ((x, 1.003, 1.), (layer.weight, 1.003, 4.),
+                                              (layer.bias, 0.009, 4.)):
+                    self.assertEqual(str(value.dtype), "torch.float32")
+                    self.assertEqual(str(value.grad.dtype), "torch.float32")
+                    _resident(self, value.grad, device)
+                    np.testing.assert_array_equal(value.numpy(), np.float32(original))
+                    np.testing.assert_array_equal(value.grad.numpy(), grad)
+
+    @_no_fallbacks
+    def test_cuda_autocast_depthwise_bias_seeds_float_accumulator(self, device):
+        if device != "cuda":
+            self.skipTest("requires CUDA depthwise dispatch")
+        # Half a BF16 ulp at one. The last channel distinguishes a bias
+        # seeded accumulator from adding bias after the FP32 reduction.
+        delta = 2. ** -8
+        filters = np.zeros((3, 1, 3, 3), dtype=np.float32)
+        filters[:, 0, 0] = [[1, delta, 0], [1, delta, -1], [2**26, -(2**26), 1]]
+        for size in (3, 40):  # spatial and row-reuse kernels
+            x = torch.ones((1, 3, size, size), device=device, requires_grad=True)
+            w = torch.tensor(filters, device=device, requires_grad=True)
+            b = torch.tensor([-1., 0., 1.], device=device, requires_grad=True)
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                plain = torch.nn.functional.conv2d(x, w, groups=3)
+                with torch.autocast("cuda", enabled=False):
+                    full = torch.nn.functional.conv2d(x, w, b, groups=3)
+                y = torch.nn.functional.conv2d(x, w, b, groups=3)
+            for result, dtype, expected in (
+                    (plain, torch.bfloat16, [1, delta, 1]),
+                    (full, torch.float32, [delta, delta, 2]),
+                    (y, torch.bfloat16, [delta, delta, 1])):
+                self.assertEqual(str(result.dtype), str(dtype))
+                _resident(self, result, device)
+                reference = np.array(expected)[None, :, None, None]
+                np.testing.assert_array_equal(result.float().numpy(), np.broadcast_to(reference, result.shape))
+            if size == 3:
+                y.float().sum().backward()
+                for value, expected in ((x, filters.reshape(x.shape)), (w, np.ones_like(filters)),
+                                        (b, np.ones(3))):
+                    self.assertEqual(str(value.grad.dtype), "torch.float32")
+                    _resident(self, value.grad, device)
+                    np.testing.assert_array_equal(value.grad.numpy(), expected)
+
+    @_no_fallbacks
+    def test_cuda_depthwise_separate_bias_for_single_channel_and_short_signals(self, device):
+        if device != "cuda":
+            self.skipTest("requires CUDA depthwise dispatch")
+        for channels, width in ((1, 2), (2, 64)):
+            x = torch.ones((1, channels, 1, width), device=device)
+            w = torch.tensor([[[[1., 2. ** -8]]]] * channels, device=device)
+            b = torch.full((channels,), -1., device=device)
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                y = torch.nn.functional.conv2d(x, w, b, groups=channels)
+            _resident(self, y, device)
+            self.assertEqual(str(y.dtype), "torch.bfloat16")
+            np.testing.assert_array_equal(y.float().numpy(), 0.)
+
+    @_no_fallbacks
     def test_bfloat16_request_overrides_a_float16_operand(self, device):
         x = torch.full((2, 2), 1e5, device=device)
         weight = torch.eye(2, dtype=torch.float16, device=device)
