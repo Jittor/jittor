@@ -1,4 +1,5 @@
 """Removable hooks and explicit taped-gradient attachment."""
+from contextvars import ContextVar
 from jittor_core import Var
 import warnings
 import weakref
@@ -112,12 +113,23 @@ class _ModuleBackwardHooks:
         return result
 
 
+_tensor_hook_runner = ContextVar("jittor_tensor_hook_runner", default=None)
+
+
 class _TensorGradientHooks:
     def __init__(self):
         self.hooks = {}
         self.next_id = 0
 
     def __call__(self, gradient):
+        if not self.hooks:
+            return gradient
+        runner = _tensor_hook_runner.get()
+        if runner is not None:
+            return runner(self, gradient)
+        return self._run(gradient)
+
+    def _run(self, gradient):
         for key, hook in tuple(self.hooks.items()):
             if key not in self.hooks:
                 continue
