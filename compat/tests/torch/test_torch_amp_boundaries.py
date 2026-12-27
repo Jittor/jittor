@@ -298,6 +298,75 @@ class TestAmpBoundaries(cu.JittorTestCase):
         self.assertEqual(scaler.get_scale(), 16.)
 
     @_no_fallbacks
+    def test_overflow_releases_only_skipped_step_inputs(self, device):
+        first, second, other = [torch.nn.Parameter(torch.ones(1, device=device))
+                                for _ in range(3)]
+        optimizer = torch.optim.SGD([{"params": [first]}, {"params": [second]}],
+                                    lr=0.25, momentum=0.5)
+        peer = torch.optim.SGD([other], lr=0.25)
+        scaler = torch.amp.GradScaler(_region(device), init_scale=8., growth_interval=2)
+        scaler.scale((first + second).sum()).backward()
+        scaler.step(optimizer)
+        scaler.update()
+        optimizer.zero_grad(set_to_none=True)
+        scaler.scale((first * float("inf") + second * 2. + other).sum()).backward()
+        scaler.unscale_(optimizer)
+        visible = first.grad
+        scaler.unscale_(peer)
+        scaler.step(optimizer)
+        for group in optimizer.param_groups:
+            self.assertIsNone(group.get("grads"))
+        self.assertIs(first.grad, visible)
+        self.assertEqual(first.grad.item(), float("inf"))
+        self.assertEqual(second.grad.item(), 2.)
+        for parameter in (first, second):
+            self.assertEqual(parameter.item(), 0.75)
+            self.assertEqual(optimizer.state[parameter]["momentum_buffer"].item(), 1.)
+        scaler.step(peer)
+        scaler.update()
+        self.assertEqual(other.item(), 0.75)
+        self.assertEqual(scaler.get_scale(), 4.)
+        self.assertIs(first.grad, visible)
+
+        optimizer.zero_grad(set_to_none=True)
+        self.assertIsNone(first.grad)
+        self.assertIsNone(second.grad)
+        scaler.scale((first + second).sum()).backward()
+        scaler.step(optimizer)
+        scaler.update()
+        for parameter in (first, second):
+            self.assertEqual(parameter.grad.item(), 1.)
+            self.assertEqual(parameter.item(), 0.375)
+            self.assertEqual(optimizer.state[parameter]["momentum_buffer"].item(), 1.5)
+        self.assertEqual(scaler.get_scale(), 4.)
+
+    @_no_fallbacks
+    def test_adamw_rechecks_retained_inf_after_partial_grad_replacement(self, device):
+        p, q = (torch.nn.Parameter(torch.ones(1, device=device)) for _ in range(2))
+        optimizer = torch.optim.AdamW([p, q], lr=.125, weight_decay=0., betas=(.5, .5))
+        scaler = torch.amp.GradScaler(_region(device), init_scale=8.)
+        # Initialize nonzero moments before the two skipped steps.
+        scaler.scale((p + q).sum()).backward()
+        scaler.step(optimizer)
+        scaler.update()
+        p.grad = torch.full_like(p, float("inf"))
+        for scale in (4., 2.):
+            # Only q gets a fresh gradient. AdamW still reads p.grad.
+            q.grad = torch.full_like(q, 8.)
+            scaler.step(optimizer)
+            scaler.update()
+            self.assertEqual(scaler.get_scale(), scale)
+            self.assertEqual(p.grad.item(), float("inf"))
+            self.assertEqual(q.grad.item(), 4. / scale)
+            for parameter in (p, q):
+                _resident(self, parameter, device)
+                self.assertEqual(parameter.item(), .875)
+                state = optimizer.state[parameter]
+                self.assertEqual(state["step"].item(), 1.)
+                self.assertEqual(state["exp_avg"].item(), .5)
+                self.assertEqual(state["exp_avg_sq"].item(), .5)
+
+    @_no_fallbacks
     def test_each_optimizer_has_its_own_unscale_and_step_stage(self, device):
         p, first, scaler = _scaler_case(device, 4., 8.)
         q = torch.nn.Parameter(torch.tensor([1.], device=device))
