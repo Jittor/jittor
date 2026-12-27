@@ -345,7 +345,21 @@ def _managed_stamp(check, path):
     # Older shims sometimes stamped project-local build-lib files as source
     # outputs. Only the custom builder's own stamps can exempt a cached binary.
     stamp = check.read_stamp(path)
-    return stamp if stamp and "root" not in stamp else None
+    if stamp and "root" not in stamp and stamp.get("binary") == _file_state(path):
+        return stamp
+    return None
+
+
+def _retired_provenance(previous, rel, state):
+    # An inactive library was not built by this run. Only carry forward
+    # provenance established for this exact file, even across multiple builds.
+    retired = previous.get("retired", {}).get(rel)
+    if isinstance(retired, dict) and retired.get("binary") == state:
+        return retired
+    if previous.get("cached", {}).get(rel) == state:
+        return {"binary": state, "toolchain": previous["toolchain"],
+                "setuptools": previous["setuptools"]}
+    return {"binary": state}
 
 
 def _record_outputs(ext_root, build_lib, env, inputs):
@@ -362,6 +376,7 @@ def _record_outputs(ext_root, build_lib, env, inputs):
     # Learn package_dir destinations from the actual copies. The filename
     # alone is ambiguous when different packages export the same module.
     pairs = []
+    previous = _read_manifest(build_lib)
     cached = {}
     retired = {}
     managed = set()
@@ -374,7 +389,7 @@ def _record_outputs(ext_root, build_lib, env, inputs):
             cached[rel] = _file_state(path)
         else:
             # setup.py may drop a module but leave its old library behind.
-            retired[rel] = _file_state(path)
+            retired[rel] = _retired_provenance(previous, rel, _file_state(path))
         pairs.extend([rel, dest] for dest in copies)
 
     for dest, path in outputs.items():
@@ -413,6 +428,7 @@ def _build_mode(ext: NativeExtension, env: Optional[dict] = None, *,
     # merely needs copying. Setuptools itself only compares timestamps.
     managed = {}
     incremental = False
+    rebuild_mode = "incremental"
     for rel, path in _output_files(build_lib).items():
         stamp = _managed_stamp(check, path)
         if stamp:
@@ -422,7 +438,13 @@ def _build_mode(ext: NativeExtension, env: Optional[dict] = None, *,
                 managed[dest] = path if current else None
             continue
         state = _file_state(path)
-        if manifest.get("retired", {}).get(rel) == state:
+        retired = manifest.get("retired", {}).get(rel)
+        if isinstance(retired, dict) and retired.get("binary") == state:
+            # An unchanged project can still skip. Any invocation of setup.py
+            # could reactivate this library and copy it without recompiling.
+            if (retired.get("setuptools") != overrides
+                    or retired.get("toolchain") != check.signature()):
+                rebuild_mode = "force"
             continue
         if (rel not in destinations or manifest["cached"].get(rel) != state
                 or manifest.get("setuptools") != overrides
@@ -453,11 +475,11 @@ def _build_mode(ext: NativeExtension, env: Optional[dict] = None, *,
             incremental = True
 
     if incremental or not outputs:
-        return "incremental"
+        return rebuild_mode
     if manifest:
         snapshot = _input_state(ext)
         if snapshot is None or manifest.get("inputs") != snapshot:
-            return "incremental"
+            return rebuild_mode
         return "skip"
 
     # Standalone and legacy source stamps have no setup input snapshot.

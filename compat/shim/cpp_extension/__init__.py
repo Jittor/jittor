@@ -36,6 +36,7 @@ import threading
 
 from jittor.compat.diagnostics import swallowed
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from ..build import _file_state as _binary_state
 from ...diagnostics import EXPECTED, swallowed
 
 # --- in-jittor shim locations (was jtorch/include + jtorch/src in the adapter) ---
@@ -455,6 +456,10 @@ class _ToolchainCheck:
     def write_stamp(self, output_path, payload):
         data = dict(payload)
         data["toolchain"] = self.signature()
+        # A plain setuptools build can replace a BuildExtension output at
+        # the same path without touching its out-of-tree stamp.
+        if "root" not in data and os.path.isfile(output_path):
+            data["binary"] = _binary_state(output_path)
         _atomic_write_json(self._path(output_path), data)
 
 
@@ -494,14 +499,14 @@ def _file_state(path):
 
 
 def _output_matches_build(output_path, payload):
-    try:
-        if not os.path.exists(output_path):
-            return False
-        with open(stamp_path(output_path), "r", encoding="utf-8") as f:
-            data = json.load(f)
-    except OSError:
+    data = _ToolchainCheck().read_stamp(output_path)
+    if data is None:
         return False
     expected = dict(payload)
+    try:
+        expected["binary"] = _binary_state(output_path)
+    except OSError:
+        return False
     expected["toolchain"] = toolchain_signature()
     return data == expected
 
