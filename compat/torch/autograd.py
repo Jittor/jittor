@@ -341,7 +341,8 @@ def _vjp_term(out, weight, *, create_graph, allow_non_scalar_none=False):
             raise RuntimeError(
                 "grad can be implicitly created only for real scalar outputs, "
                 "got %s" % out.dtype)
-        return out.sum()
+        # Core autograd seeds a scalar root with one. Keep reducing singleton axes.
+        return out if out.ndim == 0 else out.sum()
     if not isinstance(weight, jt.Var):
         raise TypeError(
             "grad_outputs must contain Tensors or None, got %s"

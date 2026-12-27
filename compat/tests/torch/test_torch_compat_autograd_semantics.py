@@ -19,6 +19,7 @@ Run: python -m pytest compat/tests/torch/test_torch_compat_autograd_semantics.py
 """
 import inspect
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -194,6 +195,15 @@ class TestImplicitGradOutputs(unittest.TestCase):
         x.requires_grad = True
         g = torch.autograd.grad((x * 2).sum(), x)[0]
         np.testing.assert_allclose(g.numpy(), np.full(3, 2.0), rtol=1e-5)
+
+    def test_implicit_scalar_grad_skips_reduction(self):
+        x = torch.tensor(3.0, requires_grad=True)
+        y = x * x * x
+        with patch.object(torch.Tensor, "sum", side_effect=AssertionError("redundant sum")):
+            first, = torch.autograd.grad(y, x, create_graph=True)
+            second, = torch.autograd.grad(first, x)
+        self.assertEqual(first.item(), 27.0)
+        self.assertEqual(second.item(), 18.0)
 
     def test_several_scalar_outputs_are_summed_like_torch(self):
         x = jt.array(np.ones(3, dtype="float32"))
