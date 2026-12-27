@@ -123,6 +123,23 @@ def test_basic_slice_setitem_version_counter_and_autograd():
 # 2. Strided views & GQA repeat chain (unsqueeze -> expand -> reshape/contiguous)
 # ---------------------------------------------------------------------------
 
+@pytest.mark.parametrize("dtype", [np.uint8, np.int16, np.float32, np.int64])
+def test_cuda_transpose_materializes_independent_dense_storage(dtype):
+    require_accelerator("cuda")
+    data = np.arange(21, dtype=dtype).reshape(3, 7)
+    with torch.no_grad(), jt.flag_scope(backend_fallback="error"):
+        source = torch.tensor(data, device="cuda").sync()
+        view = source.t()
+        assert not view.is_contiguous()
+        assert view.data_ptr() == source.data_ptr()
+        dense = view.contiguous()
+        assert dense.is_contiguous()
+        assert dense.location() == "device"
+        assert dense.data_ptr() != source.data_ptr()
+        assert dense.dtype == source.dtype
+        np.testing.assert_array_equal(dense.cpu().numpy(), data.T)
+
+
 def test_strided_gqa_repeat_chain_zero_copy_and_materialize():
     require_accelerator("cuda")
     torch.manual_seed(202)
