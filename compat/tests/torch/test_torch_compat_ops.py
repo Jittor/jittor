@@ -470,6 +470,46 @@ class TestNestedTensor(Base):
 
         both_devices(body)
 
+    def test_nested_tensor_row_dtype_and_device(self):
+        def body(dev):
+            rows = [[1, 2, 3], [1], [1, 2]]
+            with jt.flag_scope(backend_fallback="error"):
+                nested = torch.nested.nested_tensor(rows, device=dev)
+                self.assertEqual(nested.device.type, dev)
+                self.assertEqual(nested.dtype, torch.int64)
+                self.assertEqual([row.tolist() for row in nested.unbind()], rows)
+                for row in nested.unbind():
+                    self.assertIsInstance(row, torch.Tensor)
+                    self.assertEqual(row.device.type, dev)
+                    self.assertEqual(row.dtype, torch.int64)
+                converted = torch.nested.nested_tensor(rows, dtype=torch.float32, device=dev)
+                self.assertEqual(converted.dtype, torch.float32)
+                self.assertEqual(converted.device.type, dev)
+
+        both_devices(body)
+
+    def test_as_nested_tensor_positional_options_preserve_gradients(self):
+        def body(dev):
+            rows = [torch.tensor(row, device="cpu", requires_grad=True)
+                    for row in ([1., 2.], [3.])]
+            with jt.flag_scope(backend_fallback="error"):
+                nested = torch.nested.as_nested_tensor(rows, torch.float64, dev, torch.jagged)
+                self.assertEqual(nested.dtype, torch.float64)
+                self.assertEqual(nested.device.type, dev)
+                self.assertEqual(nested.layout, torch.jagged)
+                values = nested.values()
+                (values * values).sum().backward()
+                for row, expected in zip(rows, ([2., 4.], [6.])):
+                    self.assertEqual(row.grad.dtype, row.dtype)
+                    self.assertEqual(row.grad.device, row.device)
+                    self.ae(row.grad.cpu().numpy(), expected)
+
+        both_devices(body)
+
+    def test_nested_tensor_requires_keyword_options(self):
+        with self.assertRaises(TypeError):
+            torch.nested.nested_tensor([[1], [2, 3]], torch.float64)
+
 
 class TestTypeAndDeviceSemantics(Base):
     def test_type_as_inherits_dtype_and_device(self):
