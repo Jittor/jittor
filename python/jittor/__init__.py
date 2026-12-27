@@ -156,6 +156,7 @@ from .ops.scan_ops import affine_scan, associative_scan, selective_scan_affine
 from .ops.segmented_ops import (
     segmented_sum, segmented_mean, segmented_max, segmented_min, segmented_softmax,
 )
+from .ops.tile_contraction_ops import grouped_gemm, tiled_matmul
 from .backends.cuda.kernels.misc import tensor_ops as _cuda_tensor_kernels
 from .tools.benchmarking import BenchmarkResult, benchmark
 
@@ -386,6 +387,7 @@ _env_report.report(core, LOG)
 
 _ROOT_EXPORTS = (
     "affine_scan", "associative_scan", "selective_scan_affine",
+    "grouped_gemm", "tiled_matmul",
     "LOG", "__version__", "attention", "autograd", "baddbmm", "bmm",
     "bmm_transpose", "cat", "compile_code", "compile_cuda_kernel",
     "compile_custom_op", "compile_custom_ops",

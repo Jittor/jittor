@@ -11,6 +11,11 @@
 #include "cublas_row_product.h"
 #include "mem/allocator.h"
 #include "runtime/backend_streams.h"
+#if defined(__linux__) && CUDART_VERSION >= 12000 && __has_include(<cublasLt.h>)
+#include <cublasLt.h>
+#include <dlfcn.h>
+#define JT_CONTRACTION_LT
+#endif
 
 namespace jittor {
 using namespace fast_ops_detail;
@@ -3281,4 +3286,569 @@ bool cuda_fast_sdpa_fwd(
     return true;
 }
 
+} // namespace jittor
+
+namespace jittor {
+namespace contraction {
+using Args = TileContractionArgs;
+
+#if defined(JT_CONTRACTION_LT)
+// The core links only cudart. Reuse the optional Lt library loaded by
+// compile_extern, without making CUDA installations depend on cuBLASLt.
+struct Lt {
+    template<class Fn>
+    static Fn symbol(const char* name) {
+        return reinterpret_cast<Fn>(dlsym(RTLD_DEFAULT,name));
+    }
+    decltype(&cublasLtCreate) create = symbol<decltype(create)>("cublasLtCreate");
+    decltype(&cublasLtDestroy) destroy = symbol<decltype(destroy)>("cublasLtDestroy");
+    decltype(&cublasLtMatrixLayoutInit_internal) layout =
+        symbol<decltype(layout)>("cublasLtMatrixLayoutInit_internal");
+    decltype(&cublasLtMatmulDescInit_internal) init =
+        symbol<decltype(init)>("cublasLtMatmulDescInit_internal");
+    decltype(&cublasLtMatmulDescSetAttribute) set =
+        symbol<decltype(set)>("cublasLtMatmulDescSetAttribute");
+    decltype(&cublasLtMatmul) mm = symbol<decltype(mm)>("cublasLtMatmul");
+    cublasLtHandle_t handle = nullptr;
+
+    Lt() {
+        if (create && destroy && layout && init && set && mm)
+            USER_CHECK(create(&handle) == CUBLAS_STATUS_SUCCESS) << "cuBLASLt initialization failed";
+    }
+    ~Lt() { if (handle) destroy(handle); }
+
+    bool run(const Args& p, cudaStream_t stream) const {
+        if (!handle) return false;
+        // Column major Y^T = W X^T + residual^T, bias along rows.
+        cudaDataType_t type = p.dtype == 0 ? CUDA_R_32F : p.dtype == 1 ? CUDA_R_16F : CUDA_R_16BF;
+        cublasLtMatrixLayoutOpaque_t w, x, y;
+        cublasLtMatmulDescOpaque_t op;
+        cublasOperation_t trans = CUBLAS_OP_T;
+        cublasLtEpilogue_t ep = p.act ? CUBLASLT_EPILOGUE_RELU_BIAS : CUBLASLT_EPILOGUE_BIAS;
+        USER_CHECK(!layout(&w,sizeof(w),type,p.k,p.n,p.k) &&
+                   !layout(&x,sizeof(x),type,p.k,p.m,p.k) &&
+                   !layout(&y,sizeof(y),type,p.n,p.m,p.n) &&
+                   !init(&op,sizeof(op),CUBLAS_COMPUTE_32F,CUDA_R_32F) &&
+                   !set(&op,CUBLASLT_MATMUL_DESC_TRANSA,&trans,sizeof(trans)) &&
+                   !set(&op,CUBLASLT_MATMUL_DESC_EPILOGUE,&ep,sizeof(ep)) &&
+                   !set(&op,CUBLASLT_MATMUL_DESC_BIAS_POINTER,&p.bias,sizeof(p.bias)))
+            << "Invalid cuBLASLt contraction descriptors";
+        const float alpha = 1.f, beta = p.residual ? 1.f : 0.f;
+        auto rc = mm(handle,&op,&alpha,p.b,&w,p.a,&x,&beta,p.residual ? p.residual : p.out,
+                     &y,p.out,&y,nullptr,nullptr,0,stream);
+        if (rc == CUBLAS_STATUS_NOT_SUPPORTED) return false;
+        USER_CHECK(rc == CUBLAS_STATUS_SUCCESS) << "cuBLASLt contraction failed" << int(rc);
+        return true;
+    }
+};
+#endif
+
+__device__ inline int64_t boundary(const Args& p, int e) {
+    return p.wide_offsets ? static_cast<const int64_t*>(p.offsets)[e]
+                          : static_cast<const int*>(p.offsets)[e];
+}
+
+// Validate all intervals in the first CTAs, including intervals with no
+// output tiles. Every CTA also checks its own bounds before dereferencing.
+__device__ inline void validate(const Args& p) {
+    if (!p.offsets) return;
+    int total = p.weight_grad ? p.k : p.m;
+    for (int64_t e = int64_t(blockIdx.x)*blockDim.x + threadIdx.x; e < p.groups;
+         e += int64_t(gridDim.x)*blockDim.x) {
+        int64_t lo = boundary(p,e), hi = boundary(p,e+1);
+        if (lo < 0 || hi < lo || hi > total || (!e && lo) || (e+1 == p.groups && hi != total))
+            __trap();
+    }
+}
+
+struct Block {
+    int e, row, col, m, k;
+    int64_t a, b, y;
+};
+
+// The prefix floor(offset[e]/64)+e increases strictly, even across
+// empty experts. It reserves at most one extra CTA row per expert.
+// dW has fixed output tiles and variable reduction bounds instead.
+__device__ inline bool locate(Args p, Block& t) {
+    validate(p);
+    if (!p.n || !p.m) return false;
+    int width = 1+(p.n-1)/64;
+    int tile = blockIdx.x / width;
+    t.col = (blockIdx.x % width)*64;
+    int first = 0;
+    t.m = p.m;
+    t.k = p.k;
+    if (p.offsets && !p.weight_grad) {
+        int lo = 0, hi = p.groups;
+        while (hi-lo > 1) {
+            int mid = lo+(hi-lo)/2;
+            if (boundary(p,mid)/64+mid <= tile) lo = mid;
+            else hi = mid;
+        }
+        t.e = lo;
+        int64_t l = boundary(p,lo), h = boundary(p,lo+1);
+        if (l < 0 || h < l || h > p.m) return false;
+        first = int(l);
+        t.m = int(h-l);
+        tile -= lo+first/64;
+        if (tile < 0 || tile > t.m/64) return false;
+        t.row = tile*64;
+    } else {
+        int height = 1+(p.m-1)/64;
+        t.e = tile/height;
+        t.row = (tile%height)*64;
+        if (p.weight_grad) {
+            int64_t l = boundary(p,t.e), h = boundary(p,t.e+1);
+            if (l < 0 || h < l || h > p.k) return false;
+            first = int(l);
+            t.k = int(h-l);
+        }
+    }
+    int64_t base = p.offsets && !p.weight_grad ? first : int64_t(t.e)*t.m;
+    t.a = p.weight_grad ? int64_t(first)*t.m : base*t.k;
+    t.b = (p.weight_grad ? first : int64_t(t.e)*t.k)*p.n;
+    t.y = base*p.n;
+    return t.row < t.m;
+}
+
+template<int D> using Data = typename std::conditional<D == 0, float, uint16_t>::type;
+
+template<int D>
+__device__ __forceinline__ float load(const void* ptr, int64_t i) {
+    auto x = static_cast<const Data<D>*>(ptr)[i];
+    if constexpr (D == 0) return x;
+    if constexpr (D == 1) return fp16_bits_to_f32(x);
+    return bf16_bits_to_f32(x);
+}
+
+template<int D>
+__device__ __forceinline__ void store(void* ptr, int64_t i, float v) {
+    if constexpr (D == 0) static_cast<float*>(ptr)[i] = v;
+    else static_cast<uint16_t*>(ptr)[i] = D == 1 ? f32_to_fp16_bits(v) : f32_to_bf16_bits(v);
+}
+
+template<int D>
+__device__ __forceinline__ void finish(const Args& p, int e, int64_t i, int j, float x) {
+    if (p.bias) x += load<D>(p.bias, (p.offsets ? int64_t(e)*p.n : 0)+j);
+    if (p.residual) x += load<D>(p.residual,i);
+    float dy = p.upstream ? load<D>(p.upstream,i) : 0;
+    if (p.act == 1) {
+        x = x <= 0 ? 0 : (p.upstream ? dy : x);
+    } else if (p.act == 2) {
+        float cdf = 0.5f*erfcf(-0.7071067811865475f*x);
+        x = p.upstream ? dy*(cdf + x*0.3989422804014327f*expf(-0.5f*x*x)) : x*cdf;
+    } else if (p.act == 3) {
+        float s = __fdiv_rn(1.f,1.f+expf(-x));
+        x = p.upstream ? dy*s*(1.f+x*(1.f-s)) : x*s;
+    } else if (p.upstream) x = dy;
+    store<D>(p.out,i,x);
+}
+
+template<int D>
+__global__ void column_sum(Args p) {
+    validate(p);
+    if (!p.n) return;
+    int width = 1+(p.n-1)/128;
+    int e = blockIdx.x/width, col = (blockIdx.x%width)*128 + threadIdx.x;
+    if (col >= p.n) return;
+    int64_t l = p.offsets ? boundary(p,e) : 0;
+    int64_t h = p.offsets ? boundary(p,e+1) : p.m;
+    if (l < 0 || h < l || h > p.m) return;
+    float sum = 0;
+    for (int64_t i = l; i < h; ++i) sum += load<D>(p.a,i*p.n+col);
+    store<D>(p.out,int64_t(e)*p.n+col,sum);
+}
+
+// Warp per output channel for contiguous short decode. Reuse each
+// 128-bit weight load for up to four input rows.
+template<int D, int Rows>
+__global__ void decode(Args p) {
+    int col = blockIdx.x*4+(threadIdx.x>>5), lane = threadIdx.x&31;
+    if (col >= p.n) return;
+    constexpr int V = 16/sizeof(Data<D>);
+    int64_t base = int64_t(blockIdx.y)*p.m+blockIdx.z*Rows;
+    auto a = static_cast<const Data<D>*>(p.a)+base*p.k;
+    auto w = static_cast<const Data<D>*>(p.b)+(int64_t(blockIdx.y)*p.n+col)*p.k;
+    float sums[Rows] = {};
+    for (int i = lane*V; i < p.k; i += 32*V) {
+        uint4 b = *reinterpret_cast<const uint4*>(w+i);
+        #pragma unroll
+        for (int r = 0; r < Rows; ++r) {
+            uint4 x = *reinterpret_cast<const uint4*>(a+int64_t(r)*p.k+i);
+            #pragma unroll
+            for (int j = 0; j < V; ++j) sums[r] = fmaf(load<D>(&x,j),load<D>(&b,j),sums[r]);
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+        for (int d = 16; d; d >>= 1) sums[r] += __shfl_down_sync(0xffffffff,sums[r],d);
+        if (!lane) finish<D>(p,blockIdx.y,(base+r)*p.n+col,col,sums[r]);
+    }
+}
+
+// Store both operands as [reduction, output] in shared memory. The
+// 65-wide pitch makes the transposing write conflict-free.
+template<int D>
+__device__ inline void stage_float(float sm[][65], const void* src, int64_t base,
+                                   int start, int rows, int k, int step, bool trans) {
+    #pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        int idx = threadIdx.x+q*256;
+        int row = trans ? idx%64 : idx/16;
+        int d = trans ? idx/64 : idx%16;
+        int i = start+row, j = step+d;
+        int64_t off = trans ? int64_t(j)*rows+i : int64_t(i)*k+j;
+        sm[d][row] = i < rows && j < k ? load<D>(src,base+off) : 0.f;
+    }
+}
+
+template<int D>
+__global__ void fma_tiles(Args p) {
+    Block t;
+    if (!locate(p,t)) return;
+    __shared__ float a[16][65], b[16][65];
+    float c[4][4] = {};
+    int r = threadIdx.x/16, s = threadIdx.x%16;
+    for (int l = 0; l < t.k; l += 16) {
+        stage_float<D>(a,p.a,t.a,t.row,t.m,t.k,l,p.ta);
+        stage_float<D>(b,p.b,t.b,t.col,p.n,t.k,l,!p.tb);
+        __syncthreads();
+        #pragma unroll
+        for (int d = 0; d < 16; ++d) {
+            #pragma unroll
+            for (int i = 0; i < 4; ++i)
+                #pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    c[i][j] = fmaf(a[d][r+i*16],b[d][s+j*16],c[i][j]);
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            int row = t.row+r+i*16, col = t.col+s+j*16;
+            if (row < t.m && col < p.n)
+                finish<D>(p,t.e,t.y+int64_t(row)*p.n+col,col,c[i][j]);
+        }
+    }
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+// Keep the global layout through shared memory. ldmatrix.trans handles
+// the physical transpose for dW/dX without strided global loads.
+__device__ __forceinline__ void stage_half(uint16_t* sm, const void* src, int64_t base,
+                                          int start, int rows, int k, int step, bool trans) {
+    const auto* x = static_cast<const uint16_t*>(src)+base;
+    int pitch = trans ? 72 : 40;
+    int stride = trans ? rows : k;
+    int size = trans ? k : rows;
+    #pragma unroll
+    for (int q = 0; q < 2; ++q) {
+        int idx = threadIdx.x+q*128;
+        int row = trans ? idx/8 : idx/4;
+        int col = (trans ? idx%8 : idx%4)*8;
+        int i = (trans ? step : start)+row, j = (trans ? start : step)+col;
+        int64_t pos = int64_t(i)*stride+j;
+        uint4 vec = {};
+        if (i < size && j < stride) {
+            if (stride-j >= 8 && is_aligned16(x+pos))
+                vec = *reinterpret_cast<const uint4*>(x+pos);
+            else {
+                #pragma unroll
+                for (int l = 0; l < 8; ++l)
+                    if (j+l < stride) reinterpret_cast<uint16_t*>(&vec)[l] = x[pos+l];
+            }
+        }
+        *reinterpret_cast<uint4*>(sm+row*pitch+col) = vec;
+    }
+}
+
+__device__ __forceinline__ void fragment(uint32_t* f, const uint16_t* sm,
+                                         int row, int k, bool trans) {
+    int lane = threadIdx.x&31;
+    // Each group of eight lanes supplies eight 16-byte aligned rows.
+    // Keep quadrant order (00,10,01,11) for both layouts.
+    int i = row+(lane&8), j = k+((lane>>4)*8);
+    if (trans) sdpa_fwd_ldm4_t(f[0],f[1],f[2],f[3],sm+(j+(lane&7))*72+i);
+    else sdpa_fwd_ldm4(f[0],f[1],f[2],f[3],sm+(i+(lane&7))*40+j);
+}
+#endif
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+__device__ __forceinline__ void prefetch_half(uint16_t* a, uint16_t* b,
+                                              const Args& p, const Block& t, int step) {
+    #pragma unroll
+    for (int q = 0; q < 2; ++q) {
+        int row = threadIdx.x/4+q*(blockDim.x/4), col = threadIdx.x%4*8;
+        int64_t pos = int64_t(row)*t.k+step+col;
+        sdpa_fwd_cp16(a+row*40+col, static_cast<const uint16_t*>(p.a)+int64_t(t.row)*t.k+pos);
+        sdpa_fwd_cp16(b+row*40+col, static_cast<const uint16_t*>(p.b)+int64_t(t.col)*t.k+pos);
+    }
+    asm volatile("cp.async.commit_group;" ::: "memory");
+}
+#endif
+
+// Full contiguous tiles can overlap 128-bit loads with the preceding
+// MMA stage. The general (Tile=0) path handles ragged and edge tiles.
+template<int D, int Tile=0>
+__global__ void mma_tiles(Args p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr bool Pipeline = Tile != 0;
+    constexpr int span = Pipeline ? Tile : 64;
+    constexpr int columns = span/16;
+    Block t{};
+    if constexpr (Pipeline) {
+        int width = p.n/span;
+        t.row = (blockIdx.x/width)*span;
+        t.col = (blockIdx.x%width)*span;
+        t.k = p.k;
+        t.m = p.m;
+    } else if (!locate(p,t)) return;
+    constexpr int stages = Pipeline ? 2 : 1;
+    __shared__ __align__(16) uint16_t sa[stages][span*40], sb[stages][span*40];
+    if constexpr (Pipeline) prefetch_half(sa[0],sb[0],p,t,0);
+    int row = (threadIdx.x>>6)*32, col = ((threadIdx.x>>5)&1)*(span/2);
+    float c[2][columns][4] = {};
+    for (int l = 0; l < t.k; l += 32) {
+        int buf = l/32%stages;
+        auto* a = sa[buf];
+        auto* b = sb[buf];
+        if constexpr (Pipeline) {
+            asm volatile("cp.async.wait_group 0;" ::: "memory");
+            __syncthreads();
+            if (l+32 < t.k) prefetch_half(sa[1-buf],sb[1-buf],p,t,l+32);
+        } else {
+            stage_half(a,p.a,t.a,t.row,t.m,t.k,l,p.ta);
+            stage_half(b,p.b,t.b,t.col,p.n,t.k,l,!p.tb);
+            __syncthreads();
+        }
+        #pragma unroll
+        for (int d = 0; d < 32; d += 16) {
+            uint32_t x[2][4], w[columns/2][4];
+            #pragma unroll
+            for (int i = 0; i < 2; ++i)
+                fragment(x[i],a,row+i*16,d,!Pipeline && p.ta);
+            #pragma unroll
+            for (int i = 0; i < columns/2; ++i)
+                fragment(w[i],b,col+i*16,d,!Pipeline && !p.tb);
+            #pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                #pragma unroll
+                for (int j = 0; j < columns; ++j) {
+                    auto& v = c[i][j];
+                    sdpa_fwd_mma<D == 2>(v[0],v[1],v[2],v[3],
+                        x[i][0],x[i][1],x[i][2],x[i][3],w[j/2][j%2],w[j/2][j%2+2]);
+                }
+            }
+        }
+        if constexpr (!Pipeline) __syncthreads();
+    }
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        #pragma unroll
+        for (int j = 0; j < columns; ++j) {
+            #pragma unroll
+            for (int v = 0; v < 4; ++v) {
+                int r = t.row+row+i*16+(threadIdx.x%32)/4+v/2*8;
+                int s = t.col+col+j*8+(threadIdx.x%4)*2+v%2;
+                if (r < t.m && s < p.n)
+                    finish<D>(p,t.e,t.y+int64_t(r)*p.n+s,s,c[i][j][v]);
+            }
+        }
+    }
+#endif
+}
+
+// A warp computes four strips of 8x8 register tiles. In the aligned
+// case each half-warp fetches consecutive float4s; prefetch the next
+// stage into registers while the current one is consumed.
+__device__ __forceinline__ float4 fetch4(const float* x, int width, int rows,
+                                         int row, int col, bool trans, int part) {
+    int i = threadIdx.x+part*64;
+    int r = row+(trans ? (i%16)*4 : i/2);
+    int k = col+(trans ? i/16 : (i%2)*4);
+    if (r >= rows || k >= width) return make_float4(0,0,0,0);
+    int64_t off = trans ? int64_t(k)*rows+r : int64_t(r)*width+k;
+    return *reinterpret_cast<const float4*>(x+off);
+}
+
+__device__ __forceinline__ void scatter4(float sm[][68], float4 v, bool trans, int part) {
+    int i = threadIdx.x+part*64;
+    if (trans) {
+        *reinterpret_cast<float4*>(&sm[i/16][(i%16)*4]) = v;
+    } else {
+        int d = i%2*4, r = i/2;
+        sm[d][r] = v.x;
+        sm[d+1][r] = v.y;
+        sm[d+2][r] = v.z;
+        sm[d+3][r] = v.w;
+    }
+}
+
+__global__ void aligned_fma(Args p) {
+    Block t;
+    if (!locate(p,t)) return;
+    __shared__ __align__(16) float a[2][8][68], b[2][8][68];
+    const float* x = static_cast<const float*>(p.a)+t.a;
+    const float* w = static_cast<const float*>(p.b)+t.b;
+    float c[8][8] = {};
+    int row = threadIdx.x/8*4, col = threadIdx.x%8*4;
+    float4 u[2], v[2];
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        u[i] = fetch4(x,t.k,t.m,t.row,0,p.ta,i);
+        v[i] = fetch4(w,t.k,p.n,t.col,0,!p.tb,i);
+    }
+    for (int l = 0; l < t.k; l += 8) {
+        int buf = l/8%2;
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            scatter4(a[buf],u[i],p.ta,i);
+            scatter4(b[buf],v[i],!p.tb,i);
+            u[i] = fetch4(x,t.k,t.m,t.row,l+8,p.ta,i);
+            v[i] = fetch4(w,t.k,p.n,t.col,l+8,!p.tb,i);
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int d = 0; d < 8; ++d) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                float f = a[buf][d][row+i%4+(i/4)*32];
+                #pragma unroll
+                for (int j = 0; j < 8; ++j)
+                    c[i][j] = fmaf(f,b[buf][d][col+j%4+(j/4)*32],c[i][j]);
+            }
+        }
+    }
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        int r = t.row+row+i%4+(i/4)*32;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            int s = t.col+col+j%4+(j/4)*32;
+            if (r < t.m && s < p.n)
+                finish<0>(p,t.e,t.y+int64_t(r)*p.n+s,s,c[i][j]);
+        }
+    }
+}
+
+// Full 128x128 tiles reuse each operand twice as much as 64x64.
+// Use only when there are enough tiles to fill the GPU.
+__global__ void dense_fma(Args p) {
+    __shared__ __align__(16) float a[2][8][132], b[2][8][132];
+    int row = blockIdx.y*128, col = blockIdx.x*128;
+    int r = threadIdx.x/16*4, s = threadIdx.x%16*4;
+    int lane = threadIdx.x/2, d = threadIdx.x%2*4;
+    const auto* x = static_cast<const float*>(p.a)+int64_t(row+lane)*p.k+d;
+    const auto* w = static_cast<const float*>(p.b)+int64_t(col+lane)*p.k+d;
+    float4 u = *reinterpret_cast<const float4*>(x);
+    float4 v = *reinterpret_cast<const float4*>(w);
+    float c[8][8] = {};
+    for (int l = 0; l < p.k; l += 8) {
+        int buf = l/8%2;
+        a[buf][d][lane] = u.x;
+        a[buf][d+1][lane] = u.y;
+        a[buf][d+2][lane] = u.z;
+        a[buf][d+3][lane] = u.w;
+        b[buf][d][lane] = v.x;
+        b[buf][d+1][lane] = v.y;
+        b[buf][d+2][lane] = v.z;
+        b[buf][d+3][lane] = v.w;
+        if (l+8 < p.k) {
+            u = *reinterpret_cast<const float4*>(x+l+8);
+            v = *reinterpret_cast<const float4*>(w+l+8);
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                float f = a[buf][t][r+i%4+(i/4)*64];
+                #pragma unroll
+                for (int j = 0; j < 8; ++j)
+                    c[i][j] = fmaf(f,b[buf][t][s+j%4+(j/4)*64],c[i][j]);
+            }
+        }
+    }
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            int m = row+r+i%4+(i/4)*64, n = col+s+j%4+(j/4)*64;
+            finish<0>(p,0,int64_t(m)*p.n+n,n,c[i][j]);
+        }
+    }
+}
+
+template<int D>
+void launch(Args p, cudaStream_t stream) {
+    if (!p.groups) return;
+    if (p.column_sum) {
+        int64_t blocks = ((int64_t(p.n)+127)/128)*p.groups;
+        USER_CHECK(blocks <= INT_MAX) << "Column reduction grid too large";
+        column_sum<D><<<blocks ? blocks : 1,128,0,stream>>>(p);
+        return;
+    }
+    if (!p.offsets && !p.ta && p.tb && p.n && p.k && p.groups <= 65535 &&
+        (p.m == 1 || p.m == 4 || p.m == 16) && p.k%(16/sizeof(Data<D>)) == 0 &&
+        is_aligned16(p.a) && is_aligned16(p.b)) {
+        dim3 grid(1+(p.n-1)/4,p.groups,p.m == 16 ? 4 : 1);
+        if (p.m == 1) decode<D,1><<<grid,128,0,stream>>>(p);
+        else decode<D,4><<<grid,128,0,stream>>>(p);
+        return;
+    }
+    int64_t rows = p.offsets && !p.weight_grad ? int64_t(p.m)/64+p.groups
+                                               : ((int64_t(p.m)+63)/64)*p.groups;
+    int64_t width = (int64_t(p.n)+63)/64;
+    USER_CHECK(!width || rows <= INT_MAX/width) << "Contraction grid too large";
+    int blocks = p.m && p.n ? int(rows*width) : 1;
+    bool full = !p.offsets && p.groups == 1 && !p.ta && p.tb && p.k && p.m && p.n &&
+                is_aligned16(p.a) && is_aligned16(p.b);
+    if constexpr (D != 0) {
+        if (sdpa_fwd_16f_sm80_available(-1)) {
+            if (full && blocks >= 1024 && !(p.m%128 || p.n%128 || p.k%32))
+                mma_tiles<D,128><<<blocks/4,256,0,stream>>>(p);
+            else if (full && blocks <= 256 && !(p.m%64 || p.n%64 || p.k%32))
+                mma_tiles<D,64><<<blocks,128,0,stream>>>(p);
+            else mma_tiles<D><<<blocks,128,0,stream>>>(p);
+            return;
+        }
+    }
+    if constexpr (D == 0) {
+        if (full && blocks >= 512 && p.m <= 65535*128 && p.n >= 2048 &&
+            !(p.m%128 || p.n%128 || p.k%8)) {
+            dense_fma<<<dim3(p.n/128,p.m/128),256,0,stream>>>(p);
+            return;
+        }
+        bool sparse = p.offsets && !p.weight_grad && p.m/p.groups <= 32;
+        if (!sparse && p.k && (p.ta ? p.m : p.k)%4 == 0 && (p.tb ? p.k : p.n)%4 == 0 &&
+            is_aligned16(p.a) && is_aligned16(p.b)) {
+            aligned_fma<<<blocks,64,0,stream>>>(p);
+            return;
+        }
+    }
+    fma_tiles<D><<<blocks,256,0,stream>>>(p);
+}
+} // namespace contraction
+
+void cuda_tile_contraction(TileContractionArgs p) {
+    auto stream = fast_ops_stream();
+#if defined(JT_CONTRACTION_LT)
+    // Lt's GELU uses a tanh approximation. The native kernel owns exact
+    // Gaussian GELU, SiLU, ragged products and small/decode shapes.
+    if (!p.offsets && !p.ta && p.tb && p.groups == 1 && p.bias && !p.upstream &&
+        p.act <= 1 && p.m >= 128 && p.n >= 512 && p.k >= 512 &&
+        (p.dtype != 0 || p.n < 4096) &&
+        p.k%8 == 0 && p.n%8 == 0 && is_aligned16(p.a) && is_aligned16(p.b) &&
+        is_aligned16(p.bias) && is_aligned16(p.residual)) {
+        static thread_local contraction::Lt lt;
+        if (lt.run(p,stream)) return;
+    }
+#endif
+    if (p.dtype == 0) contraction::launch<0>(p,stream);
+    else if (p.dtype == 1) contraction::launch<1>(p,stream);
+    else contraction::launch<2>(p,stream);
+    checkCudaErrors(cudaGetLastError());
+}
 } // namespace jittor

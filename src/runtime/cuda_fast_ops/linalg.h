@@ -22,3 +22,13 @@ bool cuda_fast_sdpa_fwd(
     int64_t k_sb, int64_t k_sh, int64_t k_ss,
     int64_t v_sb, int64_t v_sh, int64_t v_ss,
     int dtype_id, int is_causal, int seq_major_out, float scale);
+
+// For packed dW, K is the total token count and the reduction bounds
+// come from offsets. For packed forward/dX, M is the total token count.
+struct TileContractionArgs {
+    const void *a, *b, *offsets, *bias, *residual, *upstream;
+    void* out;
+    int groups, m, n, k, dtype, act;
+    bool ta, tb, wide_offsets, weight_grad, column_sum;
+};
+void cuda_tile_contraction(TileContractionArgs args);

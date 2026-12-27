@@ -1936,6 +1936,8 @@ include src/ops/segmented_op.h
 include src/ops/ternary_op.cc
 include src/ops/ternary_op.h
 include src/ops/ternary_op.jit.cc
+include src/ops/tile_contraction_op.cc
+include src/ops/tile_contraction_op.h
 include src/ops/unary_op.cc
 include src/ops/unary_op.h
 include src/ops/unary_op.jit.cc
