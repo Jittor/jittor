@@ -427,7 +427,7 @@ _cuda_adam_updates.pack_live_adam_hyperparameters = _adam_scalars
 register_kernel("optim.adam_fused", "cuda", _cuda_adam_updates, supports=_supports_cuda_adam)
 
 
-def _dense_cpu_moments(grad, value, momentum, b0, b1):
+def _dense_cpu_moments(grad, value, momentum, b0, b1, variance_writer=None):
     """Fuse the FP32 moment passes for large contiguous CPU vectors."""
     if (len(grad.shape) != 1 or grad.numel() < 262144
             or not isinstance(b0, (int, float)) or not isinstance(b1, (int, float))
@@ -452,49 +452,70 @@ def _dense_cpu_moments(grad, value, momentum, b0, b1):
             }
         """)
     _update_preserve_dtype(momentum, mean)
-    _update_preserve_dtype(value, variance)
+    (variance_writer or _update_preserve_dtype)(value, variance)
     return True
 
 
 def adam_update(param, grad, value, momentum, *, lr, eps, weight_decay,
-                betas, step, decoupled_weight_decay=False, torch_math=False):
+                betas, step, decoupled_weight_decay=False, torch_math=False,
+                scalar_adamw=False, variance_writer=None):
     """Shared Adam arithmetic; callers own gradient sourcing and step counters.
 
     Native Adam historically puts epsilon before bias scaling. Torch and
     AdamW put it after scaling; keep that policy explicit at the call site.
     """
+    write_variance = variance_writer or _update_preserve_dtype
     b0, b1 = betas
+    backend = dispatch_context(param).backend if torch_math else None
+    stable_state = backend == "cpu"
     if weight_decay != 0 and decoupled_weight_decay:
         param = (param * (1 - lr * weight_decay)).cast(param.dtype)
+        if stable_state and dtype_name(param.dtype) == "float32":
+            # Torch rounds the in-place decay before addcdiv_. Keep the CPU
+            # compiler from contracting the multiply and final subtraction.
+            param.stop_fuse()
     elif weight_decay != 0 or not torch_math and not decoupled_weight_decay:
         grad = grad + param * weight_decay
     is_complex = dtype_name(grad.dtype).startswith("complex")
-    if is_complex and torch_math:
+    cuda_scalar = (scalar_adamw and backend == "cuda" and dtype_name(param.dtype) == "float32"
+                   and grad.dtype == momentum.dtype == value.dtype == param.dtype
+                   and grad.shape == momentum.shape == value.shape == param.shape
+                   and isinstance(b0, (float, int)) and isinstance(b1, (float, int)))
+    if cuda_scalar:
+        # Reuse the CUDA Adam overlap check for allocated and pending views.
+        if _supports_cuda_adam([(param, momentum, value, grad, step)]):
+            mean, variance = _fused_adamw_cuda.scalar_moments(grad, momentum, value, b0, b1)
+            _update_preserve_dtype(momentum, mean)
+        else:
+            mean, = _fused_adamw_cuda.scalar_moments(grad, momentum, None, b0, b1)
+            _update_preserve_dtype(momentum, mean)
+            variance, = _fused_adamw_cuda.scalar_moments(grad, None, value, b0, b1)
+        write_variance(value, variance)
+    elif is_complex and torch_math:
         # PyTorch updates complex parameters via componentwise real/imag second moments.
         grad_sq = (grad.real * grad.real + jt.unary(grad.imag * grad.imag, "as_imag")).cast(value.dtype)
     elif is_complex:
         grad_sq = (grad.real * grad.real + grad.imag * grad.imag).cast(value.dtype)
     else:
         grad_sq = grad * grad
-    stable_state = torch_math and dispatch_context(param).backend == "cpu"
     if stable_state:
         # Checkpointed states and a live state's views can give the CPU fuser
         # different intermediate outputs. Prevent contraction across the state
         # summands, so identical gradients/state round alike in both graphs.
         # These are lazy materialization boundaries, not a graph-wide sync.
         grad.stop_fuse()
-        if not _dense_cpu_moments(grad, value, momentum, b0, b1):
+        if not _dense_cpu_moments(grad, value, momentum, b0, b1, write_variance):
             old_m = (b0 * momentum).stop_fuse()
             new_m = ((1 - b0) * grad).stop_fuse()
             old_v = (b1 * value).stop_fuse()
             new_v = ((1 - b1) * grad_sq).stop_fuse()
             _update_preserve_dtype(momentum, old_m + new_m)
-            _update_preserve_dtype(value, old_v + new_v)
+            write_variance(value, old_v + new_v)
         momentum.stop_fuse()
         value.stop_fuse()
-    else:
+    elif not cuda_scalar:
         _update_preserve_dtype(momentum, b0 * momentum + (1 - b0) * grad)
-        _update_preserve_dtype(value, b1 * value + (1 - b1) * grad_sq)
+        write_variance(value, b1 * value + (1 - b1) * grad_sq)
     if is_complex and torch_math:
         correction = (1 - b1 ** float(step)) ** 0.5
         step_scale = lr / (1 - b0 ** float(step))
@@ -506,12 +527,22 @@ def adam_update(param, grad, value, momentum, *, lr, eps, weight_decay,
     v_for_sqrt = value.real if is_complex else value
     if torch_math or decoupled_weight_decay:
         correction = (1 - b1 ** float(step)) ** 0.5
-        scalar = (jt.array(correction, dtype="float32" if dtype_name(v_for_sqrt.dtype) == "bfloat16"
-                           else v_for_sqrt.dtype).cast(v_for_sqrt.dtype).stop_grad()
-                  if torch_math else correction)
-        denom = jt.sqrt(v_for_sqrt) / scalar + eps
-        if (torch_math and dtype_name(param.dtype) == "float16"
-                and dispatch_context(param).backend == "cuda"):
+        if (scalar_adamw and backend == "cuda"
+                and dtype_name(v_for_sqrt.dtype) == "float32"
+                and isinstance(correction, float)):
+            # CUDA Tensor / Python scalar rounds the reciprocal to FP32,
+            # whereas foreach divides by the rounded correction itself.
+            inv_correction = 1.0 / correction
+            if cuda_scalar and isinstance(lr, (int, float)) and isinstance(eps, (int, float)):
+                scale = -lr / (1 - b0 ** float(step))
+                return _fused_adamw_cuda.scalar_addcdiv(param, momentum, value, inv_correction, eps, scale)
+            denom = jt.sqrt(v_for_sqrt) * inv_correction + eps
+        else:
+            scalar = (jt.array(correction, dtype="float32" if dtype_name(v_for_sqrt.dtype) == "bfloat16"
+                               else v_for_sqrt.dtype).cast(v_for_sqrt.dtype).stop_grad()
+                      if torch_math else correction)
+            denom = jt.sqrt(v_for_sqrt) / scalar + eps
+        if backend == "cuda" and dtype_name(param.dtype) == "float16":
             # CUDA addcdiv computes the scaled quotient in opmath precision.
             # Rounding the numerator to half first can erase the entire step.
             scale = lr / (1 - b0 ** float(step))

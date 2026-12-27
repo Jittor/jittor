@@ -120,6 +120,15 @@ vector<VarPtr> grad(
     bool materialize_grads
 );
 
+// Torch autograd.grad recovers Python hook objects by their native gradient ID.
+vector<VarPtr> grad(
+    Var* loss,
+    vector<Var*> targets,
+    bool retain_graph,
+    bool materialize_grads,
+    bool preserve_hook_results
+);
+
 // @pyjt(_any_active_grad_target)
 bool any_active_grad_target(const vector<VarHolder*>& vars);
 

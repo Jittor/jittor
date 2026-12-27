@@ -37,10 +37,12 @@ PyObject* frontend_dtype(PyObject* self);
 // Differentiate once, preserving missing targets. If every result already
 // has its target's dtype, prepare ordinary stopped gradients in native code;
 // otherwise return the untouched results for the frontend's normalization.
-// The tuple is (gradients, prepared); create_graph keeps derivative edges.
+// A hook result dictionary populated during grad() also needs the original
+// Var IDs. The tuple is (gradients, prepared); create_graph keeps derivative edges.
 // @pyjt(_grad_optional_prepare)
 PyObject* grad_optional_prepare(VarHolder* loss,
-    const vector<VarHolder*>& targets, bool retain_graph, bool create_graph);
+    const vector<VarHolder*>& targets, bool retain_graph, bool create_graph,
+    PyObject* hook_results=nullptr);
 
 // Batch the existing imperative storage writes after the optimizer has
 // resolved its group readers. False leaves every destination untouched.
@@ -270,6 +272,9 @@ PyObject* fast_contiguous(PyObject* self, PyObject* tensor_type);
 // @pyjt(_fast_storage_transpose)
 PyObject* fast_storage_transpose(PyObject* self, PyObject* dims);
 
+// @pyjt(_diagonal_view)
+PyObject* diagonal_view(VarHolder* input, int64 offset, int64 dim1, int64 dim2);
+
 // @pyjt(_fast_storage_permute)
 PyObject* fast_storage_permute(PyObject* self, PyObject* axes);
 
@@ -348,32 +353,14 @@ PyObject* cuda_eager_bitwise(PyObject* x, PyObject* y, int op_id);
 PyObject* cuda_eager_predicate(PyObject* x, int op_id);
 // @pyjt(_cuda_eager_compare)
 PyObject* cuda_eager_compare(PyObject* x, PyObject* y, int op_id);
-// @pyjt(_cuda_eager_var_std)
-PyObject* cuda_eager_var_std(PyObject* x, int dim, double correction, bool keepdim, bool take_sqrt);
 // @pyjt(_cuda_eager_prod)
 PyObject* cuda_eager_prod(PyObject* x, int dim, bool keepdim);
-// @pyjt(_cuda_eager_minmax_dim)
-PyObject* cuda_eager_minmax_dim(PyObject* x, int dim, bool keepdim, bool is_min);
-// @pyjt(_cuda_eager_scan)
-PyObject* cuda_eager_scan(PyObject* x, int dim, bool is_prod);
-// @pyjt(_cuda_eager_cross_entropy)
-PyObject* cuda_eager_cross_entropy(PyObject* x, PyObject* target, PyObject* weight,
-    bool has_ignore, int64 ignore_idx, int red_mode);
-// @pyjt(_cuda_eager_nll_loss)
-PyObject* cuda_eager_nll_loss(PyObject* x, PyObject* target, PyObject* weight,
-    int64 ignore_idx, int red_mode);
-// @pyjt(_cuda_eager_bce_with_logits)
-PyObject* cuda_eager_bce_with_logits(PyObject* x, PyObject* target, int red_mode);
 // @pyjt(_cuda_eager_layer_norm)
 PyObject* cuda_eager_layer_norm(PyObject* x, PyObject* weight, PyObject* bias, double eps);
 // @pyjt(_cuda_eager_silu)
 PyObject* cuda_eager_silu(PyObject* x);
-// @pyjt(_cuda_eager_cumminmax)
-PyObject* cuda_eager_cumminmax(PyObject* x, int dim, bool is_min);
 // @pyjt(_cuda_eager_histc)
 PyObject* cuda_eager_histc(PyObject* x, int64 bins, double min_val, double max_val);
-// @pyjt(_cuda_eager_dot)
-PyObject* cuda_eager_dot(PyObject* a, PyObject* b);
 // @pyjt(_cuda_eager_where)
 PyObject* cuda_eager_where(PyObject* cond, PyObject* a, PyObject* b);
 // @pyjt(_cuda_eager_stack)
@@ -446,17 +433,10 @@ bool can_replace_pending_var_training(PyObject* x);
 // @pyjt(_replace_pending_var_training)
 bool replace_pending_var_training(PyObject* target, PyObject* replacement);
 
-// @pyjt(_cuda_eager_gather_rows_2d)
-PyObject* cuda_eager_gather_rows_2d(PyObject* x_obj, PyObject* idx_obj, bool leading_none);
-// @pyjt(_cuda_eager_gather_pairs_2d)
-PyObject* cuda_eager_gather_pairs_2d(PyObject* x_obj, PyObject* idx0_obj, PyObject* idx1_obj,
-    bool trailing_none);
 // @pyjt(_cuda_eager_index_add_inplace)
 PyObject* cuda_eager_index_add_inplace(PyObject* x_obj, int dim, PyObject* idx_obj,
     PyObject* src_obj, double alpha);
-// Direct eager precompiled CUDA gather & in-place scatter/scatter_add fast paths.
-// @pyjt(_cuda_eager_gather)
-PyObject* cuda_eager_gather(PyObject* x_obj, int dim, PyObject* idx_obj);
+// Direct eager precompiled CUDA in-place scatter/scatter_add fast paths.
 // @pyjt(_cuda_eager_scatter_inplace)
 PyObject* cuda_eager_scatter_inplace(PyObject* x_obj, int dim, PyObject* idx_obj,
     PyObject* src_obj, bool is_add);
@@ -486,7 +466,7 @@ PyObject* acl_eager_matmul_fast(PyObject* a_obj, PyObject* b_obj,
 // Returns true if the entire active batch was executed in-place on CUDA.
 // @pyjt(_try_cuda_eager_fused_adamw)
 bool try_cuda_eager_fused_adamw(PyObject* active_entries, double lr, double beta1,
-    double beta2, double weight_decay, double eps);
+    double beta2, double weight_decay, double eps, bool torch_foreach=false);
 // Direct eager in-place ACL multi-tensor AdamW step via aclnnApplyAdamWV2.
 // @pyjt(_try_acl_eager_fused_adamw)
 bool try_acl_eager_fused_adamw(PyObject* active_entries, double lr, double beta1,
@@ -575,6 +555,8 @@ PyObject* make_fast_chunk(PyObject* fallback, PyObject* tensor_type,
 // @pyjt(_make_fast_split)
 PyObject* make_fast_split(PyObject* fallback, PyObject* tensor_type,
                           PyObject* param_type);
+// @pyjt(_make_fast_is_tensor)
+PyObject* make_fast_is_tensor(PyObject* owner);
 // @pyjt(_make_fast_grad_mode)
 PyObject* make_fast_grad_mode(PyObject* fallback, int mode);
 // @pyjt(_is_inference_mode_enabled)

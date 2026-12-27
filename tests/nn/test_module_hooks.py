@@ -280,6 +280,21 @@ class TestVarRegisterHook(unittest.TestCase):
         y.register_hook(lambda g: g * 2)
         np.testing.assert_allclose(jt.grad(y, x).numpy(), [2.0, 4.0])
 
+    def test_passthrough_does_not_read_gradient_metadata(self):
+        from unittest.mock import PropertyMock, patch
+
+        x, gradient = self._pair()
+        seen = []
+        x.register_hook(lambda g: g)
+        x.register_hook(seen.append)
+        with patch.object(jt.Var, "shape", new_callable=PropertyMock) as shape, \
+             patch.object(jt.Var, "dtype", new_callable=PropertyMock) as dtype:
+            result = x._jittor_gradient_hooks(gradient)
+        self.assertIs(result, gradient)
+        self.assertIs(seen[0], gradient)
+        shape.assert_not_called()
+        dtype.assert_not_called()
+
     def test_it_returns_a_removable_handle(self):
         x, y = self._pair()
         handle = y.register_hook(lambda g: g * 2)

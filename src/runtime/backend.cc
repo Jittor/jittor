@@ -28,14 +28,27 @@ BackendId accelerator_backend_id() {
     return BackendId::Acl;
 #elif defined(IS_ROCM)
     return BackendId::Rocm;
-#elif defined(HAS_CUDA) && !defined(IS_CUDA)
+#elif defined(IS_COREX)
     return BackendId::Corex;
 #else
     return BackendId::Cuda;
 #endif
 }
 
-const BackendOps& backend_ops(BackendId id) { return backend_registry().get(id); }
+const BackendOps& backend_ops(BackendId id) {
+    // The runtime publishes both tables once. Its std::map keeps references
+    // stable across further registrations. Keep the tables by reference so
+    // in-place changes to callbacks remain visible on every dispatch.
+    if (id == BackendId::Cpu) {
+        static const auto& cpu = backend_registry().get(BackendId::Cpu);
+        return cpu;
+    }
+    if (id == accelerator_backend_id()) {
+        static const auto& accelerator = backend_registry().get(id);
+        return accelerator;
+    }
+    return backend_registry().get(id);
+}
 
 Device allocation_device(const Allocator* allocator) {
     if (!allocator || !allocator->is_cuda()) return {BackendId::Cpu, 0};

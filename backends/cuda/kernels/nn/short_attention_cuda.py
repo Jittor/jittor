@@ -8,7 +8,11 @@ stage. A fresh sequence-major output replaces the requested contiguous copy.
 from functools import lru_cache
 
 import jittor as jt
+import math as _math
 from jittor._core.dtypes import dtype_name
+from jittor._runtime.dispatch import backend_op
+
+_BACKEND_SDPA = backend_op("sdpa")
 
 
 def _offset_expression(layout, row, column):
@@ -2457,14 +2461,40 @@ def _prepare_mask_4d(attn_mask, b, h, lq, lk, allow_fp16=False):
     return kind, m, strides
 
 
+_SDPA_MAX_SEQ = 1 << 20
+_SDPA_LOG2E = 1.4426950408889634
+_SDPA_F32_MAX = 3.4028234663852886e38
+
+
+def _fp32_splitkv_eligible(d, b, h, lq, lk, is_causal, attn_mask, scale_nonpos, min_arch):
+    return (
+        d == 64
+        and not scale_nonpos
+        and attn_mask is None
+        and not is_causal
+        and lq <= 32
+        and lk >= 256
+        and lq <= _SDPA_MAX_SEQ
+        and lk <= _SDPA_MAX_SEQ
+        and b * h < 32
+        and min_arch >= 80
+    )
+
+
 def _fast_encoder_attention_supports(
         query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False,
         scale=None, enable_gqa=False, **kwargs):
     del kwargs
     if float(dropout_p or 0.0) != 0.0 or enable_gqa:
         return False
-    if scale is not None and float(scale) <= 0.0:
-        return False
+    scale_nonpos = False
+    if scale is not None:
+        sf = float(scale)
+        if not _math.isfinite(sf) or abs(sf) * _SDPA_LOG2E > _SDPA_F32_MAX:
+            return False
+        scale_nonpos = (sf <= 0.0)
+        if scale_nonpos and attn_mask is not None:
+            return False
     if not all(isinstance(x, jt.Var) and x.ndim == 4 for x in (query, key, value)):
         return False
     from jittor._core.flags import _output_requires_grad
@@ -2476,14 +2506,16 @@ def _fast_encoder_attention_supports(
     b, h, lq, d = (int(s) for s in query.shape)
     kb, kh, lk, kd = (int(s) for s in key.shape)
     vb, vh, lv, vd = (int(s) for s in value.shape)
-    if d != 64 or kd != 64 or vd != 64 or kb != b or vb != b or kh != h or vh != h or lv != lk:
+    if d not in (64, 128) or kd != d or vd != d or kb != b or vb != b or kh != h or vh != h or lv != lk:
         return False
-    if b <= 0 or h <= 0 or lq <= 0 or lk <= 0:
+    if b <= 0 or h <= 0 or lq <= 0 or lk <= 0 or lq > _SDPA_MAX_SEQ or lk > _SDPA_MAX_SEQ:
         return False
-    if _cuda_min_arch() < 80:
-        return False
+    min_arch = _cuda_min_arch()
+    amp_active = bool(jt.flags.amp_reg)
     if qd == "float16":
-        if lq <= 32 and lk <= 32 and b * h >= 8:
+        if min_arch < 80:
+            return False
+        if d == 64 and not scale_nonpos and lq <= 32 and lk <= 32 and b * h >= 8:
             if attn_mask is not None:
                 if not isinstance(attn_mask, jt.Var) or attn_mask.ndim == 0 or attn_mask.ndim > 4:
                     return False
@@ -2492,32 +2524,37 @@ def _fast_encoder_attention_supports(
             return True
         if attn_mask is not None:
             return False
-        if lq >= 64 and lk >= 64 and b * h * ((lq + 63) // 64) < 32:
-            return True
-        if lq >= 64 and lk >= 64 and not query.is_finished and not key.is_finished:
-            if (_peel_prefix_interleaved_rope_4d(query) is not None
-                    and _peel_prefix_interleaved_rope_4d(key) is not None):
+        if lq >= 64 and lk >= 64:
+            if not amp_active and min_arch < 90:
                 return True
-        if lq < 256 or lk < 256:
-            return False
-        if _cuda_min_arch() >= 90:
-            # On Hopper (SM90+), cuDNN 9.20 WGMMA+TMA SDPA outperforms Ampere MMA.
-            return False
-        if b * h * ((lq + 63) // 64) < 32:
-            return False
-        return True
+            # Legacy D=64 domain (Hopper low-BH/RoPE, or active AMP where unified slot declines):
+            if d == 64 and not scale_nonpos:
+                if b * h * ((lq + 63) // 64) < 32:
+                    return True
+                if not query.is_finished and not key.is_finished:
+                    if (_peel_prefix_interleaved_rope_4d(query) is not None
+                            and _peel_prefix_interleaved_rope_4d(key) is not None):
+                        return True
+                if min_arch < 90 and lq >= 256 and lk >= 256:
+                    return True
+        return False
     # float32:
     # 1) Split-KV for low-query / long-key cross-attention (e.g. Whisper decoder Lq=16, Lk=1500)
-    if attn_mask is None and not is_causal and lq <= 32 and lk >= 256 and b * h < 32:
+    if _fp32_splitkv_eligible(d, b, h, lq, lk, is_causal, attn_mask, scale_nonpos, min_arch):
         return True
-    # 2) Register-tiled FlashAttention for medium/long encoder attention (e.g. RoBERTa S=512,
-    #    Whisper encoder S=1500). Keep short S<=96 on forward_short_tile / mea_fwd.
+    # 2) Precompiled register-tiled FlashAttention for medium/long encoder attention
+    #    (e.g. RoBERTa S=512, Whisper encoder S=1500, OpInfo 128x128).
     if lq * lk >= 16384:
         if attn_mask is not None:
+            if d != 64 or min_arch < 80:
+                return False
             if not isinstance(attn_mask, jt.Var) or attn_mask.ndim == 0 or attn_mask.ndim > 4:
                 return False
             if dtype_name(attn_mask.dtype) not in ("bool", "float32"):
                 return False
+            return True
+        if amp_active and (d != 64 or scale_nonpos or min_arch < 80):
+            return False
         return True
     return False
 
@@ -2534,6 +2571,70 @@ def _fast_encoder_attention_cuda(
     qd = dtype_name(query.dtype)
     scale_val = (1.0 / (d ** 0.5)) if scale is None else float(scale)
     scale_log2e = scale_val * 1.4426950408889634
+
+    def _seq_major_out_flag(q_var, v_var):
+        if h <= 1 or lq <= 1:
+            return False
+        qs_ = q_var._storage_strides()
+        if qs_[1] == d and qs_[2] >= h * d:
+            return True
+        if lq == lk:
+            vs_ = v_var._storage_strides()
+            if vs_[1] == d and vs_[2] >= h * d:
+                return True
+        return False
+
+    def _unwrap_pending_contig_4d(t):
+        if not t.is_finished and t._is_pending_contiguous():
+            ins = t._inputs()
+            view = ins[0] if ins else None
+            while isinstance(view, jt.Var) and not view.is_finished and view._producer_name() == "clone":
+                vins = view._inputs()
+                view = vins[0] if vins else None
+            if (isinstance(view, jt.Var) and view.ndim == 4
+                    and view.shape == t.shape and view.dtype == t.dtype
+                    and _same_cuda_placement(view, t)):
+                vs_ = view._storage_strides()
+                if vs_[-1] == 1 and all(s >= 0 for s in vs_):
+                    return view
+        return t
+
+    splitkv_ok = (
+        qd == "float32"
+        and _fp32_splitkv_eligible(
+            d, b, h, lq, lk, is_causal, attn_mask, scale_val <= 0.0, _cuda_min_arch()
+        )
+    )
+    if attn_mask is None:
+        if qd == "float32" and not splitkv_ok:
+            q_in = query if query.is_finished else _unwrap_pending_contig_4d(query)
+            k_in = key if key.is_finished else _unwrap_pending_contig_4d(key)
+            v_in = value if value.is_finished else _unwrap_pending_contig_4d(value)
+            out = _BACKEND_SDPA(q_in, k_in, v_in, bool(is_causal), _seq_major_out_flag(q_in, v_in), scale)
+            if out is not None:
+                return out
+            # Legacy jt_fp32_tiled_attn_d64 only supports D==64, scale>0, SM80+.
+            if d != 64 or scale_val <= 0.0 or _cuda_min_arch() < 80:
+                return None
+        elif qd == "float16" and lq >= 64 and lk >= 64:
+            # Check pending interleaved RoPE fusion for d==64 before unified SDPA.
+            has_pending_rope = (
+                d == 64 and scale_val > 0.0
+                and not query.is_finished and not key.is_finished
+                and _peel_prefix_interleaved_rope_4d(query) is not None
+                and _peel_prefix_interleaved_rope_4d(key) is not None
+            )
+            if not has_pending_rope:
+                q_in = query if query.is_finished else _unwrap_pending_contig_4d(query)
+                k_in = key if key.is_finished else _unwrap_pending_contig_4d(key)
+                v_in = value if value.is_finished else _unwrap_pending_contig_4d(value)
+                out = _BACKEND_SDPA(q_in, k_in, v_in, bool(is_causal), _seq_major_out_flag(q_in, v_in), scale)
+                if out is not None:
+                    return out
+                # Legacy FP16 jt.code only supports D==64, scale>0, and (low-BH or lq,lk>=256 on SM80-89).
+                low_bh = b * h * ((lq + 63) // 64) < 32
+                if d != 64 or scale_val <= 0.0 or (not low_bh and (lq < 256 or lk < 256 or _cuda_min_arch() >= 90)):
+                    return None
 
     if qd == "float16" and attn_mask is None and lq >= 64 and lk >= 64:
         q_rope = _peel_prefix_interleaved_rope_4d(query)
@@ -2685,7 +2786,7 @@ def _fast_encoder_attention_cuda(
         return out._storage_permute((0, 2, 1, 3)) if seq_major_out else out
 
     # float32 Split-KV path
-    if attn_mask is None and not is_causal and lq <= 32 and lk >= 256 and b * h < 32:
+    if splitkv_ok:
         warps = max(1, (lq + 3) // 4)
         n_splits = min(24, max(4, (lk + 63) // 64))
         header = _fp32_splitkv_header(warps, seq_major_out)

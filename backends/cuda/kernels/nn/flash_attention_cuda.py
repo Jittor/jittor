@@ -32,11 +32,15 @@ C++ extension builder, and core jittor must not pay for that at import time --
 or need it at all when nobody asks for attention.
 """
 from functools import lru_cache
+import math as _math
 
 import jittor as jt
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 from jittor._core.flags import _output_requires_grad
-from jittor._runtime.dispatch import register_kernel
+from jittor._runtime.dispatch import backend_op, register_kernel
+
+_BACKEND_SDPA = backend_op("sdpa")
+_FAST_ENCODER_MOD = [None, None]
 
 #: Head dimensions the official kernels are instantiated for.
 _TEMPLATE_DIMS = (32, 64, 96, 128, 160, 192, 224, 256)
@@ -163,13 +167,29 @@ register_kernel("nn.scaled_dot_product_attention", "cuda",
                 dtypes=("float16", "bfloat16"))
 
 def _lazy_fast_encoder_attention_supports(*args, **kwargs):
-    from .short_attention_cuda import _fast_encoder_attention_supports
-    return _fast_encoder_attention_supports(*args, **kwargs)
+    fn = _FAST_ENCODER_MOD[0]
+    if fn is None:
+        from .short_attention_cuda import (
+            _fast_encoder_attention_supports as sup,
+            _fast_encoder_attention_cuda as impl,
+        )
+        _FAST_ENCODER_MOD[0] = sup
+        _FAST_ENCODER_MOD[1] = impl
+        fn = sup
+    return fn(*args, **kwargs)
 
 
 def _lazy_fast_encoder_attention_cuda(*args, **kwargs):
-    from .short_attention_cuda import _fast_encoder_attention_cuda
-    return _fast_encoder_attention_cuda(*args, **kwargs)
+    fn = _FAST_ENCODER_MOD[1]
+    if fn is None:
+        from .short_attention_cuda import (
+            _fast_encoder_attention_supports as sup,
+            _fast_encoder_attention_cuda as impl,
+        )
+        _FAST_ENCODER_MOD[0] = sup
+        _FAST_ENCODER_MOD[1] = impl
+        fn = impl
+    return fn(*args, **kwargs)
 
 
 # Priority 10 sits below explicit CUTLASS efficient_attention (priority 20)
@@ -1810,7 +1830,11 @@ static void jt_bf16_mma_fa2_d{head_dim}(
 def _bf16_mma_fa2_supports(
         query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False,
         scale=None, enable_gqa=False, **kwargs):
-    del scale, kwargs
+    del kwargs
+    if scale is not None:
+        sf = float(scale)
+        if not _math.isfinite(sf) or abs(sf) * 1.4426950408889634 > 3.4028234663852886e38:
+            return False
     if float(dropout_p or 0.0) != 0.0:
         return False
     if not all(isinstance(x, jt.Var) and x.ndim == 4 for x in (query, key, value)):
@@ -1830,7 +1854,7 @@ def _bf16_mma_fa2_supports(
         return False
     if kh != h and not (enable_gqa and (h % kh) == 0):
         return False
-    if b <= 0 or h <= 0 or lq < 128 or lk < 128:
+    if b <= 0 or h <= 0 or lq < 128 or lk < 128 or lq > (1 << 20) or lk > (1 << 20):
         return False
     q_blocks = (lq + (63 if d == 64 else 31)) // (64 if d == 64 else 32)
     max_sk = 3 if d == 64 else 2
@@ -1884,6 +1908,22 @@ def _bf16_mma_fa2_cuda(
                 for root, st, off in items
             )
         )
+
+    if d == 128 and window_size == 0:
+        q_blocks_128 = (lq + 31) // 32
+        bh_128 = b * h
+        sk_wide_128 = 2 if (bh_128 * q_blocks_128 < 96 and lk >= 256) else 1
+        if sk_wide_128 == 1:
+            if query.is_finished and key.is_finished and value.is_finished:
+                out = _BACKEND_SDPA(query, key, value, bool(is_causal), seq_major_out, scale)
+                if out is not None:
+                    return out
+            else:
+                from jittor.nn.functional._parallel_linear import _PLANNER as _pl_planner
+                if _pl_planner.get() is None:
+                    out = _BACKEND_SDPA(query, key, value, bool(is_causal), seq_major_out, scale)
+                    if out is not None:
+                        return out
 
     if d in (128, 256, 512):
         layouts = []
@@ -1962,6 +2002,13 @@ def _bf16_mma_fa2_cuda(
             sk = 1
     else:
         sk = 1
+
+    sdpa_attempted = False
+    if window_size == 0 and sk == 1 and query.is_finished and key.is_finished and value.is_finished:
+        sdpa_attempted = True
+        out = _BACKEND_SDPA(query, key, value, bool(is_causal), seq_major_out, scale)
+        if out is not None:
+            return out
 
     if window_size == 0 and group_size == 1:
         q_cat = _peel_concat_dim2_bf16(query)
@@ -2051,6 +2098,13 @@ def _bf16_mma_fa2_cuda(
                     cuda_header=header, cuda_src=src,
                 ).stop_grad()
                 return out.transpose((0, 2, 1, 3)) if seq_major_out else out
+
+    if not sdpa_attempted and window_size == 0 and sk == 1:
+        from jittor.nn.functional._parallel_linear import _PLANNER as _pl_planner
+        if _pl_planner.get() is None:
+            out = _BACKEND_SDPA(query, key, value, bool(is_causal), seq_major_out, scale)
+            if out is not None:
+                return out
 
     layouts = []
     for t in (query, key, value):

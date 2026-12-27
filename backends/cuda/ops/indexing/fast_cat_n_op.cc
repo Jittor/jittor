@@ -3,6 +3,7 @@
 // This file is subject to the terms and conditions defined in
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
+#include <limits>
 #include "ops/indexing/fast_cat_n_op.h"
 #include "core/var.h"
 #include "core/var_slices.h"
@@ -140,11 +141,26 @@ void FastCatNOp::infer_shape() {
             USER_CHECK(i == d || v->shape[i] == first[i])
                 << "fast_cat_n shape mismatch at axis " << i;
         }
+        USER_CHECK(extent <= std::numeric_limits<int64>::max() - v->shape[d])
+            << "fast_cat_n output dimension overflow";
         extent += v->shape[d];
     }
     NanoVector shape;
-    for (int i = 0; i < nd; ++i)
-        shape.push_back_check_overflow(i == d ? extent : first[i]);
+    int64 total = 1;
+    for (int i = 0; i < nd; ++i) {
+        int64 dim_sz = (i == d) ? extent : first[i];
+        if (dim_sz > 0 && total > 0) {
+            USER_CHECK(total <= std::numeric_limits<int64>::max() / dim_sz)
+                << "fast_cat_n output element count overflow";
+            total *= dim_sz;
+        } else {
+            total = 0;
+        }
+        shape.push_back_check_overflow(dim_sz);
+    }
+    const int64 eb = static_cast<int64>(tensors[0]->dtype().dsize());
+    USER_CHECK(total == 0 || total <= std::numeric_limits<int64>::max() / eb)
+        << "fast_cat_n output byte size overflow";
     out->set_shape(shape);
 }
 

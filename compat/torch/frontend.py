@@ -9,6 +9,8 @@ from types import MethodType
 import weakref
 from typing import Any, Callable, Optional
 
+from .nested import _TensorIdentityMeta
+
 
 def _is_size_argument(value):
     """An integer dimension as torch reads it: Python or NumPy integers, not bool or tensors."""
@@ -305,7 +307,7 @@ def frontend_factory(function, tensor_type):
     return FrontendFactory(function, tensor_type)
 
 
-class _TensorMeta(type):
+class _TensorMeta(_TensorIdentityMeta):
     def __call__(cls, *args, **kwargs):
         backend = vars(cls).get("_frontend_backend")
         if backend is None:

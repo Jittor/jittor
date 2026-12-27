@@ -5,7 +5,6 @@ from jittor._core.dtypes import dtype_name as _dtype_name
 from jittor._core.var import device_scope_like
 from jittor._runtime.dispatch import backend_op, dispatch_context, register_kernel
 
-_BACKEND_SOFTMAX = backend_op("softmax")
 _BACKEND_NLL_LOSS = backend_op("nll_loss")
 _BACKEND_CROSS_ENTROPY = backend_op("cross_entropy")
 _BACKEND_LOSS = backend_op("loss")

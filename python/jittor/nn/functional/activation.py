@@ -4,6 +4,7 @@ from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 import numpy as np
 
 import jittor as jt
+from jittor._runtime import dispatch as _jt_dispatch
 from jittor._runtime.dispatch import _is_registered, backend_op, dispatch_context, try_dispatch
 from jittor.nn.functional._layout import channels_last_source
 
@@ -12,6 +13,8 @@ from ... import _arg_policy
 
 _BACKEND_UNARY_EXT = backend_op("unary_ext")
 _BACKEND_PRELU = backend_op("prelu")
+_BACKEND_SILU = backend_op("silu")
+_silu_module = None
 
 
 _INPLACE_CONSEQUENCE = (
@@ -115,7 +118,6 @@ def _fused_activation(x, act, *, inplace=False):
 
 
 _CUDA_EAGER_UNARY = getattr(jt.core, "_cuda_eager_unary", None)
-_CUDA_EAGER_SILU = getattr(jt.core, "_cuda_eager_silu", None)
 _ORIG_TRY_DISPATCH = try_dispatch
 
 
@@ -216,6 +218,9 @@ def relu6(x):
         >>> nn.relu6(a)
         jt.Var([0.        1.1338731 6.       ], dtype=float32)
     '''
+    res = _BACKEND_UNARY_EXT(x, 30, 0.0, 6.0, 0)
+    if res is not None:
+        return res
     return jt.minimum(jt.maximum(x, 0.0), 6.0)
 
 
@@ -403,24 +408,6 @@ def sigmoid(x):
     return jt.sigmoid(x)
 
 
-class _SwiGLUTrainingFunction(jt.Function):
-    """Differentiable vectorized CUDA SwiGLU ``silu(gate) * up``."""
-
-    def execute(self, gate, up):
-        from jittor.backends.cuda.kernels.nn.silu_cuda import _swiglu_forward_cuda
-
-        self.saved = (gate, up)
-        return _swiglu_forward_cuda(gate, up)
-
-    def grad(self, grad_out):
-        if grad_out is None:
-            return None, None
-        from jittor.backends.cuda.kernels.nn.silu_cuda import _swiglu_backward_cuda
-
-        gate, up = self.saved
-        return _swiglu_backward_cuda(grad_out, gate, up)
-
-
 class _FusedSwiGLUGateUp(jt.Function):
     """Fused SwiGLU ``silu(x @ w_gate.T) * (x @ w_up.T)`` for BF16/FP16 training.
 
@@ -567,22 +554,32 @@ def silu(x, inplace=False):     # inplace: accepted for torch/mmcv compat, ignor
                 if len(cse_cap.pure_unary) >= 64:
                     cse_key = None
     # Register lazily, then retain the shared dispatch entry for every backend.
-    from jittor.backends.cuda.kernels.nn.silu_cuda import _silu_no_grad_cuda
-    from jittor._runtime import dispatch as _jt_dispatch
-    _canonical_silu = getattr(_silu_no_grad_cuda, "__wrapped__", _silu_no_grad_cuda)
+    global _silu_module
+    if _silu_module is None:
+        from jittor.backends.cuda.kernels.nn import silu_cuda as _silu_module
+    provider = _silu_module._silu_no_grad_cuda
+    _canonical_silu = getattr(provider, "__wrapped__", provider)
     _silu_entries = _jt_dispatch._kernels.get(("nn.silu", "cuda"))
     _silu_overridden = bool(_silu_entries and not (
         len(_silu_entries) == 1
         and getattr(_silu_entries[0], "implementation", None) is _canonical_silu
     ))
-    if (not _silu_overridden and not jt.flags.amp_reg and (jt.flags.no_grad or x.is_stop_grad())
-            and _CUDA_EAGER_SILU is not None
+    if (not _silu_overridden and not jt.flags.amp_reg
+            and isinstance(x, jt.Var) and x._storage_is_contiguous()
             and dtype_name in ("float32", "float16", "bfloat16")):
-        eager = _CUDA_EAGER_SILU(x)
-        if eager is not None:
+        fast_silu = _BACKEND_SILU(x)
+        if fast_silu is not None:
+            if not fast_silu.is_finished:
+                if jt.flags.no_grad and x.placement_backend == 1:
+                    fast_silu._jt_silu_operand = (
+                        x, x.var_ptr, x._saved_storage_version(),
+                        fast_silu.var_ptr, fast_silu._saved_storage_version(),
+                    )
+                elif not inplace:
+                    fast_silu = _remember_silu_operand(x, fast_silu)
             if cse_key is not None:
-                cse_cap.pure_unary[cse_key] = (x, eager, tuple(eager._saved_storage_version()))
-            return eager
+                cse_cap.pure_unary[cse_key] = (x, fast_silu, tuple(fast_silu._saved_storage_version()))
+            return fast_silu
     fast = try_dispatch("nn.silu", x, inplace=inplace)
     if fast is None:
         # The inference-opmath provider is the default after any user-supplied
@@ -694,10 +691,6 @@ def hardswish(x):
         return fast
     if _jittor_dtype_name(x.dtype) in ("float16", "bfloat16"):
         return _hard_activation_low_precision(x, swish=True)
-    if _CUDA_EAGER_UNARY is not None:
-        eager = _CUDA_EAGER_UNARY(x, 28)
-        if eager is not None:
-            return eager
     return x * jt.clamp(x + 3, min_v=0, max_v=6) / 6
 
 
@@ -719,10 +712,6 @@ def hardsigmoid(x):
         return fast
     if _jittor_dtype_name(x.dtype) in ("float16", "bfloat16"):
         return _hard_activation_low_precision(x, swish=False)
-    if _CUDA_EAGER_UNARY is not None:
-        eager = _CUDA_EAGER_UNARY(x, 29)
-        if eager is not None:
-            return eager
     # Match fast_unary_ext's `(x + 3.0f) * (1.0f / 6.0f)` order to avoid
     # catastrophic cancellation near x = -3 (e.g. nextafter(-3, 0)).
     return jt.clamp(x + 3.0, min_v=0.0, max_v=6.0) * (1.0 / 6.0)
