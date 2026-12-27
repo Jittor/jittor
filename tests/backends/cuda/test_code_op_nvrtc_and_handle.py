@@ -309,6 +309,38 @@ def test_nvrtc_flat_interpolation_reuses_two_input_kernel():
         assert after[3] == before[3]
 
 
+def test_nvrtc_flat_independent_float_coefficients():
+    _require_cuda()
+    if not jt.core._nvrtc_stats()[0]:
+        pytest.skip("NVRTC not available in this runtime")
+
+    src = """
+    __global__ static void accumulate(const float* x, const float* y, float* z,
+                                      int64_t n, float a, float b) {
+        int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+        if (i < n) z[i] = fmaf(b, __fmul_rn(y[i], y[i]), __fmul_rn(a, x[i]));
+    }
+    const int64_t n = out0->num;
+    if (n) accumulate<<<(n + 63) / 64, 64>>>(in0_p, in1_p, out0_p, n, data["a"], data["b"]);
+    """
+    with jt.flag_scope(use_cuda=1, use_nvrtc=1):
+        x = jt.array([.00049, 0.], dtype="float32")
+        y = jt.array([-.4, 1.], dtype="float32")
+        before = jt.core._nvrtc_code_stats()
+        # The first case distinguishes fmaf from a split multiply and add.
+        # In the second, a rounds to 1 in FP32 but b must stay nonzero.
+        cases = [(.999, .00064951), (1 - 2**-26, .0004900024)]
+        # Queue both calls before materializing either result.
+        outputs = [jt.code(x.shape, x.dtype, [x, y], data={"a": a, "b": 1 - a}, cuda_src=src)
+                   for a, _ in cases]
+        for z, (a, expected) in zip(outputs, cases):
+            np.testing.assert_array_equal(z.numpy(), np.array([expected, 1 - a], np.float32))
+        after = jt.core._nvrtc_code_stats()
+        assert after[0] - before[0] <= 1
+        assert after[2] - before[2] == 2
+        assert after[3] == before[3]
+
+
 def test_l2_transparent_auto_nvrtc_for_code_op_and_nvcc_fallback():
     _require_cuda()
     if not jt.core._nvrtc_stats()[0]:
