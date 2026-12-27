@@ -547,11 +547,13 @@ def _scatter_inplace(self, dim, index, src=None, reduce=None, *, value=None):
         if res is not None:
             return res
     eager = getattr(jt.core, "_cuda_eager_scatter_inplace", None)
-    if (eager is not None and jt.flags.no_grad and not jt.flags.amp_reg
+    if (eager is not None and not jt.flags.amp_reg
             and self.placement_backend in (1, 2)
             and (reduce is None or reduce in ("void", "add"))
             and type(dim) is int
-            and isinstance(index, jt.Var) and isinstance(src, jt.Var)):
+            and isinstance(index, jt.Var) and isinstance(src, jt.Var)
+            and (jt.flags.no_grad or (self.placement_backend == 1
+                                      and not self.requires_grad and not src.requires_grad))):
         _sd = self.__dict__
         if ((not _sd or (len(_sd) == 1 and "_jittor_torch_ext_mutable" in _sd))
                 and not self._is_view()):

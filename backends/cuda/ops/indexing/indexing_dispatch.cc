@@ -9,10 +9,24 @@
 #include <limits>
 #include "ops/composite/index_bounds.h"
 #include "ops/dispatch_common.h"
+#include "ops/indexing/fast_gather_op.h"
+#include "ops/indexing/fast_scatter_op.h"
+#include "runtime/async_exec.h"
+#include "runtime/graph_capture.h"
 #include "ops/fast_direct_exec.h"
 #include "runtime/cuda_fast_ops.h"
 
 namespace jittor {
+
+// Keep holder and capture checks at the frontend boundary. The op also
+// calls this for direct construction, where dispatch may have been bypassed.
+bool FastScatterOp::standalone_target(Var* x) {
+    if (async_exec_inflight.load(std::memory_order_acquire) != 0) return false;
+    auto* holder = x->holder;
+    return (!holder || (!holder->view && !holder->views && holder->var_holder_next == holder))
+        && !x->share_next && !x->share_src && !x->flag(VarFlags::_kept)
+        && !x->capture_owners && !graph_capture_active() && !state_capture_active();
+}
 
 namespace {
 
@@ -474,6 +488,8 @@ PyObject* cuda_dispatch_gather(PyObject* const* args, Py_ssize_t nargs) {
         return nullptr;
     int dim = 0, mode = 0, shape_mode = 0;
     if (!parse_int(args[2], dim) || !parse_int(args[3], mode)) return nullptr;
+    const bool strict = mode == FastGatherOp::strict_bounds;
+    if (strict) mode = 0;
     if (mode < 0 || mode > 2) return nullptr;
     if (nargs == 5 && (!parse_int(args[4], shape_mode)
                        || (shape_mode != 0 && shape_mode != 1 && shape_mode != 3)))
@@ -575,7 +591,7 @@ PyObject* cuda_dispatch_gather(PyObject* const* args, Py_ssize_t nargs) {
                                             cuda_fast_gather(
                                                 xm->mem_ptr, im->mem_ptr, out->mem_ptr,
                                                 outer, xv->shape[d], iv->shape[d], inner,
-                                                idx_is_i64, eb, d, fault);
+                                                idx_is_i64, eb, strict ? ~d : d, fault);
                                         } else {
                                             cuda_fast_index_select(
                                                 xm->mem_ptr, im->mem_ptr, out->mem_ptr,
@@ -593,7 +609,8 @@ PyObject* cuda_dispatch_gather(PyObject* const* args, Py_ssize_t nargs) {
     }
 #endif
     static auto ctor = op_constructor<VarPtr, Var*, Var*, int, int>("fast_gather");
-    VarPtr out = ctor(x->grad_input(), idx->grad_input(), dim, mode);
+    VarPtr out = ctor(x->grad_input(), idx->grad_input(), dim,
+                      strict ? FastGatherOp::strict_bounds : mode);
     if (shape_mode == 1) {
         static auto make_reshape = op_constructor<VarPtr, Var*, NanoVector>("reshape");
         NanoVector oshape;
@@ -606,34 +623,62 @@ PyObject* cuda_dispatch_gather(PyObject* const* args, Py_ssize_t nargs) {
 }
 
 PyObject* cuda_dispatch_scatter(PyObject* const* args, Py_ssize_t nargs) {
-    if (nargs < 4 || nargs > 7) return nullptr;
+    if (nargs < 4 || nargs > 9) return nullptr;
     VarHolder* x = check_cuda_vh(args[0], kDtypeBasic6);
     VarHolder* idx = check_cuda_vh(args[1], kDtypeInt32_64);
-    VarHolder* src = check_cuda_vh(args[2], kDtypeBasic6);
-    if (!x || !idx || !src || x->var->dtype() != src->var->dtype()
-            || !same_cuda_device(x->var, idx->var) || !same_cuda_device(x->var, src->var))
+    if (!x || !idx || !same_cuda_device(x->var, idx->var))
         return nullptr;
     int dim = 0, mode = 0;
     double alpha = 1.0;
     bool zero_base = false;
+    bool in_place = false;
+    bool version_recorded = false;
     if (!parse_int(args[3], dim)) return nullptr;
     if (nargs >= 5 && !parse_double(args[4], alpha)) return nullptr;
     if (nargs >= 6 && !parse_int(args[5], mode)) return nullptr;
     if (nargs >= 7 && !parse_bool(args[6], zero_base)) return nullptr;
-    if (mode != 0 && (backend_dtype_bit(x->var->dtype()) & (kDtypeFloat3 | kDtypeInt32)) == 0)
+    if (nargs >= 8 && !parse_bool(args[7], in_place)) return nullptr;
+    if (nargs >= 9 && !parse_bool(args[8], version_recorded)) return nullptr;
+    const int base_mode = mode & ~FastScatterOp::strict_bounds;
+    if (args[2] == Py_None && (base_mode == 3 || base_mode == 4)) {
+        const NanoString xdt = x->var->dtype();
+        if (base_mode == 4 && (backend_dtype_bit(xdt) & (kDtypeFloat3 | kDtypeInt32)) == 0)
+            return nullptr;
+        // Guard integer casts against UB on NaN/Inf/out-of-range doubles.
+        if (xdt == ns_int32) {
+            if (!std::isfinite(alpha) || alpha < -2147483648.0 || alpha > 2147483647.0)
+                return nullptr;
+        } else if (xdt == ns_int64) {
+            if (!std::isfinite(alpha) || alpha < -9007199254740992.0 || alpha > 9007199254740992.0)
+                return nullptr;
+        }
+        int ndim = static_cast<int>(x->var->shape.size());
+        if (ndim < 1) return nullptr;
+        int d = dim < 0 ? dim + ndim : dim;
+        if (d < 0 || d >= ndim) return nullptr;
+        if (static_cast<int>(idx->var->shape.size()) != ndim) return nullptr;
+        for (int a = 0; a < ndim; ++a)
+            if (a != d && idx->var->shape[a] != x->var->shape[a]) return nullptr;
+        static auto ctor_sc = op_constructor<VarPtr, Var*, Var*, int, double, int, bool>("fast_scatter");
+        return wrap_one(ctor_sc(x->grad_input(), idx->grad_input(), dim, alpha, mode, zero_base));
+    }
+    VarHolder* src = check_cuda_vh(args[2], kDtypeBasic6);
+    if (!src || x->var->dtype() != src->var->dtype() || !same_cuda_device(x->var, src->var))
+        return nullptr;
+    if (base_mode != 0 && (backend_dtype_bit(x->var->dtype()) & (kDtypeFloat3 | kDtypeInt32)) == 0)
         return nullptr;
     {
         int ndim = static_cast<int>(x->var->shape.size());
         if (ndim < 1) return nullptr;
         int d = dim < 0 ? dim + ndim : dim;
         if (d < 0 || d >= ndim) return nullptr;
-        if (mode == 2) {
+        if (base_mode == 2) {
             if (idx->var->shape.size() != 1 || static_cast<int>(src->var->shape.size()) != ndim
                     || src->var->shape[d] != idx->var->shape[0])
                 return nullptr;
             for (int a = 0; a < ndim; ++a)
                 if (a != d && src->var->shape[a] != x->var->shape[a]) return nullptr;
-        } else if (mode == 0 || mode == 1) {
+        } else if (base_mode == 0 || base_mode == 1) {
             if (idx->var->shape != src->var->shape || static_cast<int>(idx->var->shape.size()) != ndim)
                 return nullptr;
             for (int a = 0; a < ndim; ++a)
@@ -641,6 +686,11 @@ PyObject* cuda_dispatch_scatter(PyObject* const* args, Py_ssize_t nargs) {
         } else {
             return nullptr;
         }
+    }
+    if (in_place) {
+        static auto ctor_ip = op_constructor<VarPtr, Var*, Var*, Var*, int, double, int, bool, bool, bool>("fast_scatter");
+        return wrap_one(ctor_ip(x->grad_input(), idx->grad_input(), src->grad_input(),
+                                dim, alpha, mode, zero_base, true, version_recorded));
     }
 #if defined(IS_CUDA) && !defined(IS_COREX)
     {
@@ -655,11 +705,11 @@ PyObject* cuda_dispatch_scatter(PyObject* const* args, Py_ssize_t nargs) {
             const int ndim = static_cast<int>(xv->shape.size());
             const int d = dim < 0 ? dim + ndim : dim;
             bool ok = (dt >= 0 && xv->dtype() == sv->dtype()
-                       && (mode == 0 || dt <= 3)
+                       && (base_mode == 0 || dt <= 3)
                        && (iv->dtype() == ns_int32 || iv->dtype() == ns_int64)
                        && ndim >= 1 && d >= 0 && d < ndim);
             if (ok) {
-                if (mode == 2) {
+                if (base_mode == 2) {
                     ok = (iv->shape.size() == 1 && static_cast<int>(sv->shape.size()) == ndim
                           && sv->shape[d] == iv->shape[0]);
                     for (int a = 0; ok && a < ndim; ++a)
@@ -685,7 +735,7 @@ PyObject* cuda_dispatch_scatter(PyObject* const* args, Py_ssize_t nargs) {
                                 const void* base_ptr = zero_base ? nullptr : xv->mem_ptr;
                                 IndexFault* fault = device_index_fault();
                                 sc.arm_launch();
-                                if (mode == 2) {
+                                if (base_mode == 2) {
                                     cuda_fast_index_add(
                                         base_ptr, iv->mem_ptr, sv->mem_ptr, out->mem_ptr,
                                         x_bytes, outer, x_dim, src_dim, inner,
@@ -694,7 +744,7 @@ PyObject* cuda_dispatch_scatter(PyObject* const* args, Py_ssize_t nargs) {
                                     cuda_fast_scatter(
                                         base_ptr, iv->mem_ptr, sv->mem_ptr, out->mem_ptr,
                                         x_bytes, outer, x_dim, src_dim, inner,
-                                        idx_is_i64, mode == 1 ? 1 : 0, dt, d, fault);
+                                        idx_is_i64, base_mode == 1 ? 1 : 0, dt, d, fault, (mode & FastScatterOp::strict_bounds) != 0);
                                 }
                             }
                             return true;
