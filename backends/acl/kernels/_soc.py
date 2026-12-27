@@ -103,9 +103,35 @@ def allow_reduced_precision():
     return bool(getattr(jt.flags, "acl_allow_hf32", 0))
 
 
+_optional_aclnn_cache = {}
+
+
+def optional_aclnn_available(symbol_name):
+    """Return whether an optional CANN aclnn symbol is resolvable at runtime."""
+    cached = _optional_aclnn_cache.get(symbol_name)
+    if cached is not None:
+        return cached
+    import ctypes
+    ok = False
+    try:
+        lib = ctypes.CDLL(None)
+        ok = hasattr(lib, symbol_name)
+    except OSError:
+        ok = False
+    if not ok:
+        try:
+            opapi = ctypes.CDLL("libopapi.so")
+            ok = hasattr(opapi, symbol_name)
+        except OSError:
+            ok = False
+    _optional_aclnn_cache[symbol_name] = ok
+    return ok
+
+
 __all__ = [
     "soc_name",
     "kernel_available",
+    "optional_aclnn_available",
     "supports_bfloat16",
     "supports_fp32_cube",
     "ieee_comparisons",

@@ -1391,65 +1391,110 @@ namespace jittor
             return cached;
         }
 
-        Toolchain &toolchain()
+        const Toolchain &toolchain()
         {
-            static Toolchain tc;
-            if (tc.probed) return tc;
-            tc.probed = true;
-            string home = ascend_home();
-            if (home.empty())
-            {
-                LOGw << "AscendC fusion disabled: no ASCEND_TOOLKIT_HOME/ASCEND_HOME_PATH";
-                return tc;
-            }
-            string devkit = home + "/x86_64-linux";
-            if (!dir_exists(devkit)) devkit = home + "/aarch64-linux";
-            if (!dir_exists(devkit))
-            {
-                LOGw << "AscendC fusion disabled: no <toolkit>/<arch>-linux devkit under" << home;
-                return tc;
-            }
-            string ccec = home + "/bin/ccec";
-            if (access(ccec.c_str(), X_OK) != 0)
-            {
-                LOGw << "AscendC fusion disabled: no ccec at" << ccec;
-                return tc;
-            }
-            string arch = ccec_arch(home, devkit);
-            if (arch.empty())
-            {
-                LOGw << "AscendC fusion disabled: no CCEC vector arch for" << aclrtGetSocName();
-                return tc;
-            }
-            string cxx = host_cxx_includes();
-            if (cxx.empty())
-            {
-                LOGw << "AscendC fusion disabled: no libstdc++ headers for ccec";
-                return tc;
-            }
-            string inc;
-            const char *dirs[] = {
-                "/asc/impl/adv_api", "/asc/impl/basic_api", "/asc/impl/c_api",
-                "/asc/impl/basic_api/reg_compute", "/asc/impl/simt_api", "/asc/impl/utils",
-                "/asc", "/asc/include", "/asc/include/adv_api", "/asc/include/basic_api",
-                "/asc/include/aicpu_api", "/asc/include/c_api",
-                "/asc/include/basic_api/reg_compute", "/asc/include/simt_api",
-                "/asc/include/utils", "/tikcpp/tikcfw", "/tikcpp/tikcfw/interface",
-                "/tikcpp/tikcfw/impl", nullptr};
-            for (int i = 0; dirs[i]; i++) inc += " -I" + devkit + dirs[i];
-            inc += " -I" + home + "/include";
+            static const Toolchain tc = []() -> Toolchain {
+                Toolchain out;
+                out.probed = true;
+                string home = ascend_home();
+                if (home.empty())
+                {
+                    LOGw << "AscendC fusion disabled: no ASCEND_TOOLKIT_HOME/ASCEND_HOME_PATH";
+                    return out;
+                }
+                string devkit = home + "/x86_64-linux";
+                if (!dir_exists(devkit)) devkit = home + "/aarch64-linux";
+                if (!dir_exists(devkit))
+                {
+                    LOGw << "AscendC fusion disabled: no <toolkit>/<arch>-linux devkit under" << home;
+                    return out;
+                }
+                string ccec = home + "/bin/ccec";
+                if (access(ccec.c_str(), X_OK) != 0)
+                {
+                    LOGw << "AscendC fusion disabled: no ccec at" << ccec;
+                    return out;
+                }
+                string arch = ccec_arch(home, devkit);
+                if (arch.empty())
+                {
+                    LOGw << "AscendC fusion disabled: no CCEC vector arch for" << aclrtGetSocName();
+                    return out;
+                }
+                string cxx = host_cxx_includes();
+                if (cxx.empty())
+                {
+                    LOGw << "AscendC fusion disabled: no libstdc++ headers for ccec";
+                    return out;
+                }
+                string inc;
+                const char *dirs[] = {
+                    "/asc/impl/adv_api", "/asc/impl/basic_api", "/asc/impl/c_api",
+                    "/asc/impl/basic_api/reg_compute", "/asc/impl/simt_api", "/asc/impl/utils",
+                    "/asc", "/asc/include", "/asc/include/adv_api", "/asc/include/basic_api",
+                    "/asc/include/aicpu_api", "/asc/include/c_api",
+                    "/asc/include/basic_api/reg_compute", "/asc/include/simt_api",
+                    "/asc/include/utils", "/tikcpp/tikcfw", "/tikcpp/tikcfw/interface",
+                    "/tikcpp/tikcfw/impl", nullptr};
+                for (int i = 0; dirs[i]; i++) inc += " -I" + devkit + dirs[i];
+                inc += " -I" + home + "/include";
 
-            string arch_define;
-            if (arch.compare(0, 8, "dav-c310") == 0) arch_define = " -D__DAV_C310__";
+                string arch_define;
+                if (arch.compare(0, 8, "dav-c310") == 0) arch_define = " -D__DAV_C310__";
 
-            tc.ccec = ccec;
-            tc.flags = " -O2 -std=c++17 --cce-aicore-lang" + arch_define
-                + " --cce-aicore-arch=" + arch
-                + " --cce-auto-sync --cce-mask-opt -w -DTILING_KEY_VAR=0 -fPIC -shared"
-                + cxx + inc;
-            tc.link = " -L" + home + "/lib64 -lascendcl -lruntime";
-            tc.ready = true;
-            LOGv << "AscendC fusion toolchain:" << ccec << "arch" << arch;
+                out.ccec = ccec;
+                out.flags = " -O2 -std=c++17 --cce-aicore-lang" + arch_define
+                    + " --cce-aicore-arch=" + arch
+                    + " --cce-auto-sync --cce-mask-opt -w -DTILING_KEY_VAR=0 -fPIC -shared"
+                    + cxx + inc;
+                out.link = " -L" + home + "/lib64 -lascendcl -lruntime";
+                out.ready = true;
+                LOGv << "AscendC fusion toolchain:" << ccec << "arch" << arch;
+                return out;
+            }();
+            return tc;
+        }
+
+        const Toolchain &mix_toolchain()
+        {
+            static const Toolchain tc = []() -> Toolchain {
+                Toolchain out;
+                out.probed = true;
+                string home = ascend_home();
+                if (home.empty()) return out;
+                string devkit = home + "/x86_64-linux";
+                if (!dir_exists(devkit)) devkit = home + "/aarch64-linux";
+                if (!dir_exists(devkit)) return out;
+                string bisheng = home + "/bin/bisheng";
+                if (access(bisheng.c_str(), X_OK) != 0) return out;
+                string arch = ccec_arch(home, devkit);
+                if (arch.empty()) return out;
+                // MIX Cube+Vector compilation uses the base SoC arch (e.g. dav-c220-vec -> dav-c220).
+                for (const char *suffix : {"-vec", "-cube"})
+                {
+                    size_t slen = std::strlen(suffix);
+                    if (arch.size() > slen && arch.compare(arch.size() - slen, slen, suffix) == 0)
+                    {
+                        arch.erase(arch.size() - slen);
+                        break;
+                    }
+                }
+                string cxx = host_cxx_includes();
+                if (cxx.empty()) return out;
+                string inc;
+                const char *dirs[] = {
+                    "/tikcpp/tikcfw", "/tikcpp/tikcfw/interface", "/tikcpp/tikcfw/impl",
+                    "/asc", "/asc/include", nullptr};
+                for (int i = 0; dirs[i]; i++) inc += " -I" + devkit + dirs[i];
+                inc += " -I" + home + "/include";
+                out.ccec = bisheng;
+                out.flags = " -xcce -O2 -std=c++17 --cce-aicore-arch=" + arch
+                    + " -fPIC -shared -w" + cxx + inc;
+                out.link = " -L" + home + "/lib64 -lascendcl -lruntime";
+                out.ready = true;
+                LOGv << "AscendC MIX toolchain:" << bisheng << "arch" << arch;
+                return out;
+            }();
             return tc;
         }
 
@@ -1512,11 +1557,14 @@ namespace jittor
             return rc;
         }
 
-        void *compile_or_get_symbol(const string &tag_prefix, const string &src,
-                                    const char *symbol_name)
+        void *compile_or_get_symbol_with_tc(const string &tag_prefix, const string &src,
+                                            const char *symbol_name, const Toolchain &tc,
+                                            const char *mode_tag)
         {
             string cache_key;
-            cache_key.reserve(tag_prefix.size() + std::strlen(symbol_name) + src.size() + 2);
+            cache_key.reserve(tag_prefix.size() + std::strlen(mode_tag) + std::strlen(symbol_name) + src.size() + 3);
+            cache_key += mode_tag;
+            cache_key.push_back('\0');
             cache_key += tag_prefix;
             cache_key.push_back('\0');
             cache_key += symbol_name;
@@ -1527,7 +1575,6 @@ namespace jittor
             auto found = lib_cache.find(cache_key);
             if (found != lib_cache.end()) return found->second.symbol;
 
-            Toolchain &tc = toolchain();
             if (!tc.ready) { lib_cache[cache_key] = KernelLib(); return nullptr; }
 
             string disk_payload = "// jittor_ascendc_tc: ccec=" + tc.ccec
@@ -1590,6 +1637,12 @@ namespace jittor
             return sym;
         }
 
+        void *compile_or_get_symbol(const string &tag_prefix, const string &src,
+                                    const char *symbol_name)
+        {
+            return compile_or_get_symbol_with_tc(tag_prefix, src, symbol_name, toolchain(), "vec");
+        }
+
         std::mutex hit_mutex;
         std::unordered_map<string, int> hit_counts;
 
@@ -1614,7 +1667,7 @@ namespace jittor
             }
             if (acl_ascendc_min_hits > 1)
             {
-                Toolchain &tc = toolchain();
+                const Toolchain &tc = toolchain();
                 if (!tc.ready) return nullptr;
                 string disk_payload = "// jittor_ascendc_tc: ccec=" + tc.ccec
                     + " flags=" + tc.flags + " link=" + tc.link + "\n" + src;
@@ -2260,6 +2313,12 @@ namespace jittor
                                      const char *symbol_name)
     {
         return compile_or_get_symbol(tag_prefix, src, symbol_name);
+    }
+
+    void *acl_compile_ascendc_mix_kernel(const string &tag_prefix, const string &src,
+                                         const char *symbol_name)
+    {
+        return compile_or_get_symbol_with_tc(tag_prefix, src, symbol_name, mix_toolchain(), "mix");
     }
 
     int acl_ascendc_vector_cores()

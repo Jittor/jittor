@@ -418,8 +418,40 @@ namespace jittor
         string inputLayout = "BNSD";
         bool hasPse = false;
         bool hasAttenMask = false;
+        int64_t blockSize = 0;
+        bool hasBlockTable = false;
         vector<int64_t> actualSeqLengths;
         vector<int64_t> actualSeqLengthsKv;
+    };
+
+    struct LightningIndexerAttr : AclOpAttr
+    {
+        int64_t sparseCount = 512;
+        int64_t sparseMode = 3;
+        int64_t preTokens = -1;
+        int64_t nextTokens = -1;
+        bool returnValues = false;
+        string layoutQuery = "TND";
+        string layoutKey = "PA_BSND";
+        bool hasBlockTable = true;
+        bool hasDepToken = false;
+    };
+
+    struct SparseFlashAttentionAttr : AclOpAttr
+    {
+        double scale = 1.0;
+        int64_t sparseBlockSize = 4;
+        int64_t sparseMode = 3;
+        int64_t preTokens = -1;
+        int64_t nextTokens = -1;
+        int64_t attentionMode = 2;
+        bool returnSoftmaxLse = false;
+        string layoutQuery = "TND";
+        string layoutKv = "PA_BSND";
+        bool hasBlockTable = false;
+        bool hasQueryRope = false;
+        bool hasKeyRope = false;
+        bool hasDepToken = false;
     };
 
     struct IncreFlashAttentionAttr : AclOpAttr

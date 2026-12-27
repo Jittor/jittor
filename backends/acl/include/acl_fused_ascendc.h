@@ -45,6 +45,12 @@ namespace jittor
                                      const string &src,
                                      const char *symbol_name);
 
+    // Compile (or reuse from the JITTOR_HOME disk/memory cache) an AscendC
+    // MIX (Cube+Vector) kernel source with bisheng and resolve `symbol_name`.
+    EXTERN_LIB void *acl_compile_ascendc_mix_kernel(const string &tag_prefix,
+                                     const string &src,
+                                     const char *symbol_name);
+
     // Number of AI vector cores on the active Ascend SoC.
     EXTERN_LIB int acl_ascendc_vector_cores();
 

@@ -313,6 +313,11 @@ def test_all_runner_constructors_have_a_valid_registry_or_direct_owner():
     registered = set(re.findall(r'\{"([^"]+)"',
                                 (ACL_ROOT / 'src/acl_jittor.cc').read_text()))
     checked, direct, generic = set(), set(), set()
+    direct_owners = {
+        "KVCacheMemcpyOpRunner",
+        "LightningIndexerOpRunner",
+        "SparseFlashAttentionOpRunner",
+    }
     dynamic_names = {"ExpandOpRunner", "ReduceOpRunner", "TernaryOpRunner"}
     dispatch = EXEC.read_text() + "\n" + PLANNER.read_text()
     for path in ACLOPS.glob('*.cc'):
@@ -324,10 +329,10 @@ def test_all_runner_constructors_have_a_valid_registry_or_direct_owner():
             assert owner in bodies, owner
             checked.add(owner)
             uses_registry = bool(re.search(r'\bit\s*->', bodies[owner]))
-            if owner == 'KVCacheMemcpyOpRunner':
+            if owner in direct_owners:
                 direct.add(owner)
                 assert not uses_registry, owner
-                assert "void KVCacheMemcpyOpRunner::run()" in source
+                assert f"void {owner}::run()" in source
                 continue
             if uses_registry:
                 generic.add(owner)
@@ -347,5 +352,5 @@ def test_all_runner_constructors_have_a_valid_registry_or_direct_owner():
                 continue
             names = re.findall(r'"([^"]+)"', arguments)
             assert set(names) <= registered, (owner, set(names) - registered)
-    assert checked and direct == {"KVCacheMemcpyOpRunner"}
+    assert checked and direct == direct_owners
     assert generic == {'UnaryOpRunner', 'BinaryOpRunner'}
