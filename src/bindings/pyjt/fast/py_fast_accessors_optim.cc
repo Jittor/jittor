@@ -876,8 +876,10 @@ bool try_publish_fresh_gradients(PyObject* groups, PyObject* gradients,
     // GC-triggering allocations, and never release the GIL.
     PyObjHolder keys(PyList_New(0));
     if (!keys.obj) throw std::runtime_error("could not allocate gradient identities");
-    if (!optimizer_adam_protocol(metadata_protocol, types)
-            || !gradient_publication_protocol(types, state_protocol)) return false;
+    auto protocols_match = [&] {
+        return optimizer_adam_protocol(metadata_protocol, types)
+            && gradient_publication_protocol(types, state_protocol);
+    };
     Py_ssize_t position = 0;
     PyObject *key, *value;
     while (PyDict_Next(gradients, &position, &key, &value))
@@ -893,17 +895,21 @@ bool try_publish_fresh_gradients(PyObject* groups, PyObject* gradients,
         if (!params || !PyList_CheckExact(params) || !slots || !PyList_CheckExact(slots)
                 || PyList_GET_SIZE(params) != PyList_GET_SIZE(slots)) return false;
         for (Py_ssize_t i = 0; i < PyList_GET_SIZE(params); ++i) {
+            if (PyList_GET_ITEM(slots, i) != Py_None) return false;
             auto* p = PyList_GET_ITEM(params, i);
-            if (!canonical_optimizer_holder(p, types) || !seen.insert(p).second
-                    || PyList_GET_ITEM(slots, i) != Py_None
-                    || !optimizer_type_field((PyObject*)Py_TYPE(p), "_torch_grad")) return false;
-            auto* holder = GET_RAW_PTR(VarHolder, p);
-            if (holder->view || !holder->get_requires_grad()) return false;
             PyObjHolder identity(PyLong_FromVoidPtr(p));
             if (!identity.obj || PyList_Append(keys.obj, identity.obj) < 0)
                 throw std::runtime_error("could not allocate gradient identity");
             auto* g = PyDict_GetItemWithError(gradients, identity.obj);
-            if (!g || !canonical_optimizer_holder(g, types)) return false;
+            if (!g) return false;
+            // Backward visits every live optimizer. Defer the accessor checks
+            // until the first matching gradient, before inspecting either holder.
+            if (rows.empty() && !protocols_match()) return false;
+            if (!canonical_optimizer_holder(p, types) || !seen.insert(p).second
+                    || !optimizer_type_field((PyObject*)Py_TYPE(p), "_torch_grad")
+                    || !canonical_optimizer_holder(g, types)) return false;
+            auto* holder = GET_RAW_PTR(VarHolder, p);
+            if (holder->view || !holder->get_requires_grad()) return false;
             auto* gradient = GET_RAW_PTR(VarHolder, g);
             if (gradient->view || !gradient->var->is_stop_grad()
                     || holder->var->shape != gradient->var->shape
@@ -923,6 +929,7 @@ bool try_publish_fresh_gradients(PyObject* groups, PyObject* gradients,
             rows.push_back({p, g, state, slots, identity.obj, i});
         }
     }
+    if (rows.empty()) return protocols_match();
     for (const auto& row : rows) {
         // stop_grad also resets alias/first-order policy on an already stopped
         // gradient. Keep that operation rather than assuming it is a no-op.
