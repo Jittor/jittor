@@ -257,7 +257,8 @@ def optimizer_step(opt, loss=None, retain_graph=False, *, native_kind=None):
     # regular Optimizer.pre_step() hook that realigns lazily-created state
     # buffers after a parameter moves between CPU and CUDA. Keep moment and
     # variance buffers on the current local shard before mixed-precision math.
-    _realign_state_buffers(getattr(opt, "param_groups", ()))
+    _realign_state_buffers(getattr(opt, "param_groups", ()),
+                           getattr(opt, "_on_state_realign", None))
     has_fsdp_grad = False
     for pg in getattr(opt, "param_groups", []):
         grads = pg.get("grads") or []

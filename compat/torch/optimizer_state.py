@@ -23,7 +23,7 @@ def _adam_state_realigned(group, buffers, index, buffer):
     if (buffers is group.get("values") and group.get("decoupled_weight_decay")
             and group.get("fused") is not True and group.get("foreach") is not True
             and buffer._autograd_version() == 1):
-        steps = group.get("param_steps")
+        steps = group.get("_torch_steps")
         if steps is None or index >= len(steps) or int(steps[index]) == 0:
             buffer._adam_variance_relocation = 1
 

@@ -312,6 +312,23 @@ class TestOptimizerBatchWriteback:
             assert variance._version == expected
 
     @onlyCUDA
+    def test_scalar_adamw_relocated_replacement_variance(self, device):
+        model = torch.nn.Linear(2, 1, bias=False, device="cpu")
+        opt = torch.optim.AdamW(model.parameters(), foreach=False)
+        model.weight.grad = torch.ones_like(model.weight)
+        opt.step()
+        variance = torch.zeros_like(model.weight)
+        opt.state[model.weight]["exp_avg_sq"] = variance
+        model.to(device)
+        model.weight.grad = torch.ones_like(model.weight)
+        opt.clip_grad_norm(1.)
+        assert variance.device.type == device
+        assert variance._version == 1
+        opt.step()
+        assert opt.state[model.weight]["exp_avg_sq"] is variance
+        assert variance._version == 3
+
+    @onlyCUDA
     def test_scalar_adamw_variance_relocation_expires_on_intervening_write(self, device):
         model = torch.nn.Linear(2, 1, bias=False, device="cpu")
         opt = torch.optim.AdamW(model.parameters(), foreach=False)
