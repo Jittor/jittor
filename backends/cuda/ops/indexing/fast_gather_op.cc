@@ -77,8 +77,9 @@ static bool build_gather_coalesced(
     return true;
 }
 
-FastGatherOp::FastGatherOp(Var* x, Var* idx, int d, int mode)
-    : x(x), idx(idx), idx2(nullptr), out(nullptr), dim(d), mode(mode) {
+FastGatherOp::FastGatherOp(Var* x, Var* idx, int d, int raw_mode)
+    : x(x), idx(idx), idx2(nullptr), out(nullptr), dim(d),
+      mode(raw_mode & ~strict_bounds), strict_nonneg((raw_mode & strict_bounds) != 0) {
     USER_CHECK(accelerator_backend_id() == BackendId::Cuda) << "fast_gather requires CUDA";
     USER_CHECK(mode >= 0 && mode <= 2) << "fast_gather invalid mode";
     USER_CHECK(idx->dtype() == ns_int32 || idx->dtype() == ns_int64) << "fast_gather requires int32/int64 idx";
@@ -119,7 +120,7 @@ FastGatherOp::FastGatherOp(Var* x, Var* idx, int d, int mode)
             VarPtr xc = x_ok ? VarPtr(x) : contiguous_storage(x);
             VarPtr ic = i_ok ? VarPtr(idx) : contiguous_storage(idx);
             static auto ctor = op_constructor<VarPtr, Var*, Var*, int, int>("fast_gather");
-            forward(ctor(xc.ptr, ic.ptr, dim, mode));
+            forward(ctor(xc.ptr, ic.ptr, dim, raw_mode));
             return;
         }
     }
@@ -297,7 +298,7 @@ void FastGatherOp::run() {
         for (int i = dim + 1; i < ndim; ++i) inner *= x->shape[i];
         if (mode == 0) {
             cuda_fast_gather(x->mem_ptr, idx->mem_ptr, out->mem_ptr, outer, x_dim, idx->shape[dim], inner, idx_is_i64, eb,
-                             dim, device_index_fault());
+                             strict_nonneg ? ~dim : dim, device_index_fault());
         } else {
             cuda_fast_index_select(x->mem_ptr, idx->mem_ptr, out->mem_ptr, outer, x_dim, idx->shape[0], inner, idx_is_i64, eb,
                                    dim, device_index_fault());
@@ -312,7 +313,7 @@ void FastGatherOp::run() {
         cuda_fast_gather_strided(
             x->mem_ptr, idx->mem_ptr, out->mem_ptr,
             c_ndim, c_dim, osh, xst, ist, x_dim,
-            idx_is_i64, eb, dim, device_index_fault());
+            idx_is_i64, eb, strict_nonneg ? ~dim : dim, device_index_fault());
     } else {
         cuda_fast_index_select_strided(
             x->mem_ptr, idx->mem_ptr, out->mem_ptr,
@@ -434,7 +435,7 @@ VarPtr FastGatherOp::grad(Var* out_v, Var* dout, Var* v, int v_index) {
             df, ns_add, x->shape, move(indexes), vector<string>{}, vector<Var*>{idx_pos.ptr});
     }
     if (mode == 0) {
-        return make_scatter_zero(idx, df, x->shape, dim, 1.0, 1);
+        return make_scatter_zero(idx, df, x->shape, dim, 1.0, strict_nonneg ? strict_bounds | 1 : 1);
     }
     if (mode == 1) {
         return make_scatter_zero(idx, df, x->shape, dim, 1.0, 2);

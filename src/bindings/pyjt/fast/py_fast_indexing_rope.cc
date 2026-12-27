@@ -1,6 +1,8 @@
 #include "bindings/pyjt/fast/py_fast_internal.h"
 #include "ops/backend_dispatch.h"
 #include "ops/broadcast_to_op.h"
+#include <cmath>
+#include <limits>
 
 namespace jittor {
 using namespace compat_fast_detail;
@@ -35,7 +37,7 @@ PyObject* fast_cat(PyObject* tensors, int64 dim) {
     PyObjHolder seq(tuple_raw);
     Py_ssize_t n = PyTuple_GET_SIZE(seq.obj);
     PyObject** items = PySequence_Fast_ITEMS(seq.obj);
-    if (n < 2 || n > 64) return not_implemented();
+    if (n < 2 || n > INT_MAX) return not_implemented();
     vector<Var*> vars(n);
     for (Py_ssize_t i = 0; i < n; i++) {
         if (!PyObject_TypeCheck(items[i], &PyjtVarHolder.ht_type)) return not_implemented();
@@ -163,7 +165,7 @@ PyObject* fast_cat(PyObject* tensors, int64 dim) {
     NanoVector out_shape;
     for (int d = 0; d < ndim; d++) out_shape.push_back(d == dim ? total : shape[d]);
 
-    // Single-path precompiled 2..32-tensor CUDA concatenation via
+    // Single-path precompiled multi-input CUDA concatenation via
     // BackendOpSlot::Cat2 / CatN (direct-exec when materialized & no_grad,
     // FastCat2Op / FastCatNOp otherwise — zero duplicate eager side-paths).
     if (!has_meta
@@ -185,53 +187,18 @@ PyObject* fast_cat(PyObject* tensors, int64 dim) {
                 if (PyErr_Occurred()) return nullptr;
             }
         }
-        if (n >= 3 && n <= 32) {
-            auto cat_n_row_ok = [](const Var* v, int d) -> bool {
-                int nd = (int)v->shape.size();
-                if (nd <= 0 || d < 0 || d >= nd) return false;
-                if (v->is_contiguous()) return true;
-                if ((int)v->storage_strides.size() != nd) return false;
-                int64_t expected = 1;
-                for (int i = nd - 1; i >= d; --i) {
-                    int64_t sz = v->shape[i];
-                    if (sz > 1 && v->storage_strides[i] != expected) return false;
-                    expected *= sz;
-                }
-                int64_t expected_outer = 0;
-                bool have_outer = false;
-                for (int i = d - 1; i >= 0; --i) {
-                    int64_t sz = v->shape[i];
-                    if (sz <= 1) continue;
-                    int64_t st = v->storage_strides[i];
-                    if (st < 0) return false;
-                    if (!have_outer) {
-                        expected_outer = st * sz;
-                        have_outer = true;
-                    } else {
-                        if (st != expected_outer) return false;
-                        expected_outer *= sz;
-                    }
-                }
-                return true;
-            };
-            bool all_supported = true;
-            for (auto* v : vars) {
-                if (!cat_n_row_ok(v, (int)dim)) {
-                    all_supported = false;
-                    break;
-                }
-            }
-            if (all_supported) {
-                const BackendOpEntry& entry = lookup_backend_op(BackendId::Cuda, BackendOpSlot::CatN);
-                if (entry.py_fn && (entry.allow_amp || amp_reg == 0)) {
-                    PyObjHolder dim_obj(PyLong_FromLongLong(dim));
-                    if (!dim_obj.obj) return nullptr;
-                    PyObject* call_args[2] = {seq.obj, dim_obj.obj};
-                    PyTensorFrontendScope frontend_scope(nullptr, items, n, true);
-                    PyObject* res = entry.py_fn(call_args, 2);
-                    if (res) return res;
-                    if (PyErr_Occurred()) return nullptr;
-                }
+        if (n >= 3) {
+            // The graph op handles row strides and materializes unsupported
+            // layouts. Only the dispatcher may select the bounded direct path.
+            const BackendOpEntry& entry = lookup_backend_op(BackendId::Cuda, BackendOpSlot::CatN);
+            if (entry.py_fn && (entry.allow_amp || amp_reg == 0)) {
+                PyObjHolder dim_obj(PyLong_FromLongLong(dim));
+                if (!dim_obj.obj) return nullptr;
+                PyObject* call_args[2] = {seq.obj, dim_obj.obj};
+                PyTensorFrontendScope frontend_scope(nullptr, items, n, true);
+                PyObject* res = entry.py_fn(call_args, 2);
+                if (res) return res;
+                if (PyErr_Occurred()) return nullptr;
             }
         }
     }
@@ -699,7 +666,9 @@ static PyObject* fast_getitem_impl(PyObject* self, PyObject* index, bool allow_f
                         out_nd++;
                         cur_dim++;
                     }
-                    if (ok && out_nd > 0 && out_nd <= 10 && elem_off >= 0) {
+                    if (ok && out_nd >= 0 && out_nd <= 10 && elem_off >= 0
+                            && var->dsize() > 0
+                            && elem_off <= (std::numeric_limits<int64>::max() / var->dsize())) {
                         const int64 dsz = var->dsize();
                         const int64 rel_bytes = elem_off * dsz;
                         NanoVector out_shape, out_strides;
@@ -708,7 +677,11 @@ static PyObject* fast_getitem_impl(PyObject* self, PyObject* index, bool allow_f
                             out_strides.push_back(out_strides_arr[i]);
                         }
                         VarPtr vp(out_shape, var->dtype());
-                        vp->set_storage_strides(out_strides);
+                        if (out_nd == 0) {
+                            vp->set_flag(VarFlags::_is_scalar, 1);
+                        } else {
+                            vp->set_storage_strides(out_strides);
+                        }
                         if (vp->storage_span_bytes() > 0
                                 && materialize_shared_storage_alias(
                                     vp.ptr, var, rel_bytes,
@@ -2832,6 +2805,200 @@ PyObject* make_fast_split(PyObject* fallback, PyObject* tensor_type, PyObject* p
     if (!owner) { PyErr_Clear(); owner = Py_None; Py_INCREF(owner); }
     PyObjHolder owner_hold(owner);
     return PyCFunction_NewEx(&def, state.obj, owner_hold.obj);
+}
+
+#if defined(IS_CUDA) && !defined(IS_COREX)
+namespace {
+
+inline bool can_eager_cuda_readable_var(PyObject* obj, Var*& out_var, int& dev_id) {
+    if (keep_graph || save_mem || profiler_enable || amp_reg
+            || graph_capture_active() || state_capture_active() || step_trace_active()
+            || async_exec_inflight.load(std::memory_order_acquire) != 0
+            || accelerator_backend_id() != BackendId::Cuda)
+        return false;
+    if (!is_plain_frontend_var(obj) || has_blocking_torch_wrapper_state(obj))
+        return false;
+    auto* vh = GET_RAW_PTR(VarHolder, obj);
+    Var* v = vh->var;
+    if (!v || v->is_meta || v->borrowed_storage
+            || v->flag(VarFlags::_kept) || v->flag(VarFlags::_execution_failed)
+            || v->flag(VarFlags::_is_swapped) || v->flag(VarFlags::_host_resident))
+        return false;
+    if (vh->view) {
+        if (!vh->storage_view_is_physical()) return false;
+        v->refresh_alias_requires_grad();
+        if (!runtime_flag_no_grad() && v->autograd_alias && !v->autograd_alias->created_without_grad
+                && v->autograd_alias->source
+                && v->autograd_alias->creation_version != *v->autograd_alias->version)
+            return false;
+    }
+    if (!runtime_flag_no_grad() && (vh->get_requires_grad() || !v->is_stop_grad())) return false;
+    if (!v->mem_ptr || !v->is_finished() || !v->allocator || !v->allocator->is_cuda())
+        return false;
+    if (!v->is_contiguous() || v->num <= 0) return false;
+    if (v->placement.explicit_backend) {
+        if (v->placement.device.backend != BackendId::Cuda) return false;
+    } else if (!runtime_use_cuda()) {
+        return false;
+    }
+    int d = v->device_id;
+    if (d < 0) d = allocation_device(v->allocator).index;
+    if (d < 0 || d >= 64 || d != current_device()) return false;
+    const auto ambient = frontend_placement_request();
+    if (ambient.explicit_backend
+            && (ambient.device.backend != BackendId::Cuda || ambient.device.index != d))
+        return false;
+    out_var = v;
+    dev_id = d;
+    return true;
+}
+
+} // namespace
+#endif
+
+namespace compat_fast_detail {
+
+PyObject* cuda_eager_stack_views(PyObject* tensors, int dim) {
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    if (!(PyList_CheckExact(tensors) || PyTuple_CheckExact(tensors))) return none();
+    PyObjHolder seq(PySequence_Tuple(tensors));
+    if (!seq.obj) {
+        PyErr_Clear();
+        return none();
+    }
+    Py_ssize_t n = PySequence_Fast_GET_SIZE(seq.obj);
+    if (n < 2 || n > 32) return none();
+    PyObject** items = PySequence_Fast_ITEMS(seq.obj);
+    Var* first = nullptr;
+    int dev_id = -1;
+    if (!can_eager_cuda_readable_var(items[0], first, dev_id)) return none();
+    int eb = static_cast<int>(first->dsize());
+    if (eb != 1 && eb != 2 && eb != 4 && eb != 8) return none();
+    int nd = static_cast<int>(first->shape.size());
+    int d = dim < 0 ? dim + nd + 1 : dim;
+    if (d < 0 || d > nd) return none();
+    const void* ptrs[32];
+    int64_t dim_bytes[32];
+    ptrs[0] = first->mem_ptr;
+    for (Py_ssize_t i = 1; i < n; ++i) {
+        Var* vi = nullptr;
+        int dev_i = -1;
+        if (!can_eager_cuda_readable_var(items[i], vi, dev_i) || dev_i != dev_id
+                || vi->dtype() != first->dtype() || vi->shape != first->shape)
+            return none();
+        ptrs[i] = vi->mem_ptr;
+    }
+    int64_t bytes;
+    if (!fast_checked_mul_nonneg_i64(first->size, n, bytes)) return none();
+    int64_t outer = 1, inner = 1;
+    for (int i = 0; i < d; ++i) outer *= first->shape[i];
+    for (int i = d; i < nd; ++i) inner *= first->shape[i];
+    int64_t chunk_bytes = inner * eb;
+    for (Py_ssize_t i = 0; i < n; ++i) dim_bytes[i] = chunk_bytes;
+    NanoVector out_shape;
+    for (int i = 0; i < d; ++i) out_shape.push_back(first->shape[i]);
+    out_shape.push_back(static_cast<int64>(n));
+    for (int i = d; i < nd; ++i) out_shape.push_back(first->shape[i]);
+    FastEagerCudaScope scope(dev_id, true);
+    VarPtr out = alloc_cuda_var(out_shape, first->dtype(), dev_id, false);
+    StepTraceDirectOpScope trace("cuda_eager_stack_views", dev_id, out->size);
+    cuda_fast_cat_n_contig(ptrs, dim_bytes, static_cast<int>(n), out->mem_ptr, outer);
+    return wrap_like(items[0], new VarHolder(std::move(out)));
+#else
+    (void)tensors;
+    (void)dim;
+    return none();
+#endif
+}
+
+} // namespace compat_fast_detail
+
+PyObject* cuda_eager_var_std_fast(
+    PyObject* x, PyObject* dim_obj, double correction, bool keepdim, bool take_sqrt
+) {
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    if (runtime_flag_cuda_kernel_math() != "strict") return none();
+    Var* xv = nullptr;
+    int dev_id = -1;
+    if (!can_eager_cuda_readable_var(x, xv, dev_id) || xv->dtype() != ns_float32)
+        return none();
+    const int nd = static_cast<int>(xv->shape.size());
+    if (nd < 1 || xv->num <= 0) return none();
+
+    int64 rows = 0;
+    int64 width = 0;
+    NanoVector out_shape;
+    if (dim_obj == Py_None) {
+        rows = 1;
+        width = xv->num;
+        if (keepdim) {
+            for (int i = 0; i < nd; ++i) out_shape.push_back(1);
+        }
+    } else if (PyLong_CheckExact(dim_obj) && !PyBool_Check(dim_obj)) {
+        int overflow = 0;
+        int64 dim = PyLong_AsLongLongAndOverflow(dim_obj, &overflow);
+        if (overflow) return none();
+        if (dim < 0) dim += nd;
+        if (dim != nd - 1) return none();
+        width = xv->shape[nd - 1];
+        rows = xv->num / width;
+        for (int i = 0; i < nd - 1; ++i) out_shape.push_back(xv->shape[i]);
+        if (keepdim) out_shape.push_back(1);
+    } else {
+        return none();
+    }
+
+    if (width < 1 || rows <= 0 || width > 65536)
+        return none();
+
+    FastEagerCudaScope scope(dev_id, true);
+    VarPtr out = alloc_cuda_var(out_shape, ns_float32, dev_id, out_shape.size() == 0);
+    StepTraceDirectOpScope trace(
+        take_sqrt ? "cuda_eager_std_fast" : "cuda_eager_var_fast", dev_id, out->size);
+    cuda_fast_var_std_welford_f32(
+        static_cast<const float*>(xv->mem_ptr),
+        static_cast<float*>(out->mem_ptr),
+        rows, width, correction, take_sqrt ? 1 : 0);
+    return wrap_like(x, new VarHolder(std::move(out)));
+#else
+    (void)x; (void)dim_obj; (void)correction; (void)keepdim; (void)take_sqrt;
+    return none();
+#endif
+}
+
+PyObject* cuda_eager_sum_lastdim(PyObject* x, int64 dim, bool keepdim) {
+#if defined(IS_CUDA) && !defined(IS_COREX)
+#if PY_VERSION_HEX >= 0x03090000
+    maybe_install_eager_mean();
+#endif
+    if (runtime_flag_cuda_kernel_math() != "strict") return none();
+    Var* xv = nullptr;
+    int dev_id = -1;
+    if (!can_eager_cuda_readable_var(x, xv, dev_id) || xv->dtype() != ns_float32)
+        return none();
+    const int nd = static_cast<int>(xv->shape.size());
+    if (nd < 1 || xv->num <= 0) return none();
+    int64 d = dim < 0 ? dim + nd : dim;
+    if (d != nd - 1) return none();
+    int64 width = xv->shape[nd - 1];
+    if (width <= 0) return none();
+    int64 rows = xv->num / width;
+    if (rows <= 0 || width > 65536) return none();
+    NanoVector out_shape;
+    for (int i = 0; i < nd - 1; ++i) out_shape.push_back(xv->shape[i]);
+    if (keepdim) out_shape.push_back(1);
+    FastEagerCudaScope scope(dev_id, true);
+    VarPtr out = alloc_cuda_var(out_shape, ns_float32, dev_id, out_shape.size() == 0);
+    StepTraceDirectOpScope trace("cuda_eager_sum_lastdim", dev_id, out->size);
+    cuda_fast_sum_lastdim_f32(
+        static_cast<const float*>(xv->mem_ptr),
+        static_cast<float*>(out->mem_ptr),
+        rows, width);
+    return wrap_like(x, new VarHolder(std::move(out)));
+#else
+    (void)x; (void)dim; (void)keepdim;
+    return none();
+#endif
 }
 
 } // namespace jittor
