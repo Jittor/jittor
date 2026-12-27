@@ -1,3 +1,6 @@
+import math
+import os
+from pathlib import Path
 from ._code import acl_emit, acl_program, canonical_dtype_name, scalar_key, structured_program
 from ._attributes import code_program
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
@@ -348,11 +351,133 @@ def _rmsnorm_program(eps):
 
 _GEMMA_RMS_SRCS = {}
 _ADD_GEMMA_RMS_SRCS = {}
+_ASCENDC_NORM_DIR = Path(__file__).resolve().parent.parent / "ascendc"
+_ADD_GEMMA_RMS_ASCENDC_PATH = str(_ASCENDC_NORM_DIR / "add_gemma_rmsnorm.cpp").replace("\\", "/")
+
+_ADD_GEMMA_RMS_FUSED_HEADER = f"""
+#include <cstdint>
+#include <fstream>
+#include <sstream>
+#include "acl_fused_ascendc.h"
+#include "acl_jittor.h"
+#include "acl_runtime.h"
+#include "aclops/aclops.h"
+
+namespace jittor {{
+namespace {{
+
+static string jt_norm_read_file(const char* path) {{
+    std::ifstream ifs(path);
+    if (!ifs.good()) return "";
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    return oss.str();
+}}
+
+using AddGemmaRmsBf16Fn = void (*)(
+    void*, void*, void*, void*, void*, uint32_t, uint32_t, float, uint32_t, void*
+);
+
+static const string& jt_add_gemma_rmsnorm_src() {{
+    static const string src = jt_norm_read_file(R"JTPATH({_ADD_GEMMA_RMS_ASCENDC_PATH})JTPATH");
+    return src;
+}}
+
+static AddGemmaRmsBf16Fn jt_add_gemma_rmsnorm_bf16_fn() {{
+    static auto fn = []() -> AddGemmaRmsBf16Fn {{
+        const string& src = jt_add_gemma_rmsnorm_src();
+        if (src.empty()) return nullptr;
+        return reinterpret_cast<AddGemmaRmsBf16Fn>(
+            acl_compile_ascendc_kernel(
+                "acl_asc_add_gemma_rmsnorm_v1",
+                src,
+                "acl_add_gemma_rmsnorm_bf16_launch"
+            )
+        );
+    }}();
+    return fn;
+}}
+
+}}  // namespace
+}}  // namespace jittor
+"""
+
+_ADD_GEMMA_RMS_FUSED_SRC = r"""
+    float eps = static_cast<float>(this->data.at("eps"));
+    bool strict = (this->data.at("strict") != 0.0);
+    auto fn = jt_add_gemma_rmsnorm_bf16_fn();
+    bool can_run_fused = (fn != nullptr)
+        && ((reinterpret_cast<uintptr_t>(in0_p) & 31u) == 0u)
+        && ((reinterpret_cast<uintptr_t>(in1_p) & 31u) == 0u)
+        && ((reinterpret_cast<uintptr_t>(in2_p) & 31u) == 0u)
+        && ((reinterpret_cast<uintptr_t>(out0_p) & 31u) == 0u)
+        && ((reinterpret_cast<uintptr_t>(out1_p) & 31u) == 0u);
+    if (strict) {
+        CHECK(can_run_fused) << "Fused AddGemmaRmsNorm strict mode: launcher unavailable or unaligned pointer";
+    }
+    if (can_run_fused) {
+        (void)out2_p;
+        uint32_t D = static_cast<uint32_t>(in2->shape[0]);
+        CHECK(D > 0u && D <= 8192u && (D & 15u) == 0u);
+        uint64_t total_el = static_cast<uint64_t>(in0->num);
+        CHECK(total_el % D == 0u);
+        uint32_t num_rows = static_cast<uint32_t>(total_el / D);
+        uint32_t cores = static_cast<uint32_t>(acl_ascendc_vector_cores());
+        if (cores < 1u) cores = 1u;
+        fn(in0_p, in1_p, in2_p, out0_p, out1_p, num_rows, D, eps, cores, acl_current_stream());
+        acl_ascendc_maybe_sync();
+    } else {
+        GemmaRmsNormOpRunner op;
+        op.eps = eps;
+        op.add(in0, true);
+        op.add(in1, true);
+        op.add(in2, true);
+        op.add(out0, false);
+        op.add(out1, false);
+        op.add(out2, false);
+        op.jt_name = "acl_add_gemma_rms_norm_fallback";
+        op.run();
+    }
+"""
+
+
+def _can_use_fused_add_gemma_bf16(x, residual, weight):
+    if os.environ.get("JT_ACL_FUSED_ADD_GEMMA_NORM", "1") == "0":
+        return False
+    if not getattr(jt.flags, "use_cuda", 0) or not jt.flags.no_grad:
+        return False
+    if not (isinstance(x, jt.Var) and isinstance(residual, jt.Var) and isinstance(weight, jt.Var)):
+        return False
+    if (canonical_dtype_name(x.dtype) != "bfloat16"
+            or canonical_dtype_name(residual.dtype) != "bfloat16"
+            or canonical_dtype_name(weight.dtype) != "bfloat16"):
+        return False
+    devs = {
+        int(getattr(t, "device_id", -1))
+        for t in (x, residual, weight)
+        if getattr(t, "device_id", None) is not None and int(getattr(t, "device_id", -1)) >= 0
+    }
+    if len(devs) > 1:
+        return False
+    if tuple(x.shape) != tuple(residual.shape) or len(x.shape) < 1 or len(weight.shape) != 1:
+        return False
+    d = int(x.shape[-1])
+    if d <= 0 or d > 8192 or (d & 15) != 0 or int(weight.shape[0]) != d:
+        return False
+    total = int(x.numel())
+    if total <= 0 or (total // d) > 0x7FFFFFFF:
+        return False
+    return True
+
+
+_FLT32_MAX = float(np.finfo(np.float32).max)
 
 
 def gemma_rms_norm_acl(x, weight, eps=1e-6, residual=None):
-    """Native CANN aclnnGemmaRmsNorm (and fused residual add+norm), ACLGraph-capturable."""
+    """Native CANN aclnnGemmaRmsNorm (and single-pass fused residual add+norm), ACLGraph-capturable."""
     eps_f = float(eps)
+    if not math.isfinite(eps_f) or eps_f < 0.0 or eps_f > _FLT32_MAX:
+        raise ValueError(f"gemma_rms_norm_acl requires finite non-negative float32 eps, got {eps!r}")
     reduced_shape = list(x.shape[:-1]) + [1]
     if residual is None:
         src = _GEMMA_RMS_SRCS.get(eps_f)
@@ -373,6 +498,21 @@ def gemma_rms_norm_acl(x, weight, eps=1e-6, residual=None):
             cuda_src=src,
             backend="acl",
         )[0]
+    if _can_use_fused_add_gemma_bf16(x, residual, weight):
+        x_c = x if x._storage_is_contiguous() else x.contiguous()
+        r_c = residual if residual._storage_is_contiguous() else residual.contiguous()
+        w_c = weight if weight._storage_is_contiguous() else weight.contiguous()
+        strict_f = 1.0 if os.environ.get("JT_ACL_FUSED_ADD_GEMMA_NORM", "1") == "strict" else 0.0
+        out0, out1, _ = jt.code(
+            [x_c.shape, x_c.shape, reduced_shape],
+            ["bfloat16", "bfloat16", "float32"],
+            [x_c, r_c, w_c],
+            cuda_header=_ADD_GEMMA_RMS_FUSED_HEADER,
+            cuda_src=_ADD_GEMMA_RMS_FUSED_SRC,
+            data={"eps": eps_f, "strict": strict_f},
+            backend="acl",
+        )
+        return out0, out1
     src = _ADD_GEMMA_RMS_SRCS.get(eps_f)
     if src is None:
         src = (

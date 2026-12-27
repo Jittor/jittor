@@ -328,3 +328,158 @@ class TestAclBatchD1EagerOpsNative(unittest.TestCase):
                     qkvz, ba, cs_mix[:4].contiguous(), conv_w, a_log, dt_bias, norm_w, ss_mix,
                     n_dec, dec_idx_v, None, None, None, hk, hv, plan=plan,
                 )
+
+    def test_e1_gdn_grouped_prep_v7_parity_against_decode(self):
+        """Verify grouped-H_k + ping-pong TQue prep_v2 matches step-by-step decode tightly."""
+        if not supports_bfloat16():
+            self.skipTest("bfloat16 required for GDN kernels")
+        import jittor.kernels as jtk
+
+        rng = np.random.default_rng(601)
+        # Cover rep=1, rep=2 (Qwen4), rep=3 (27B), rep=5 (n_rblk=2), and H_v > 64 fallback table.
+        cases = (
+            (4, 4, [65]),
+            (4, 8, [67]),
+            (8, 24, [5, 70]),
+            (2, 10, [66]),
+            (33, 66, [5]),
+        )
+        for hk, hv, pf_lens in cases:
+            hd = 128
+            qkv_dim = (2 * hk + hv) * hd
+            qkvz_dim = qkv_dim + hv * hd
+            t_pf = sum(pf_lens)
+            cu = [0]
+            for l in pf_lens:
+                cu.append(cu[-1] + l)
+            num_slots = 4
+            slots = list(range(len(pf_lens)))
+            inits = [1 if i % 2 == 0 else 0 for i in range(len(pf_lens))]
+
+            qkvz = jt.array(rng.standard_normal((t_pf, qkvz_dim)).astype(np.float32) * 0.08).cast("bfloat16")
+            ba = jt.array(rng.standard_normal((t_pf, 2 * hv)).astype(np.float32) * 0.1).cast("bfloat16")
+            conv_w = jt.array(rng.standard_normal((4, qkv_dim)).astype(np.float32) * 0.1).cast("bfloat16")
+            a_log = jt.array(rng.uniform(-2.0, -0.5, size=(hv,)).astype(np.float32))
+            dt_bias = jt.array(rng.standard_normal((hv,)).astype(np.float32) * 0.1).cast("bfloat16")
+            norm_w = jt.array(rng.standard_normal((hd,)).astype(np.float32) * 0.1).cast("bfloat16")
+            cs_init = rng.standard_normal((num_slots, 3, qkv_dim)).astype(np.float32) * 0.1
+            ss_init = rng.standard_normal((num_slots, hv, hd, hd)).astype(np.float32) * 0.05
+
+            with jt.no_grad():
+                # 1. Chunked prefill via grouped-H_k prep_v2
+                cs_pf = jt.array(cs_init).cast("bfloat16").contiguous()
+                ss_pf = jt.array(ss_init).contiguous()
+                plan = jtk.acl_gdn_build_prefill_plan(cu, slots, inits)
+                o_pf = jtk.acl_gdn_prefill_chunked(
+                    qkvz, ba, cs_pf, conv_w, a_log, dt_bias, norm_w, ss_pf,
+                    None, None, None, hk, hv, plan=plan,
+                )
+                jt.sync([o_pf, cs_pf, ss_pf])
+
+                # 2. Token-by-token reference via fused decode kernel
+                cs_ref = jt.array(cs_init).cast("bfloat16").contiguous()
+                ss_ref = jt.array(ss_init).contiguous()
+                ref_outs = []
+                for seq_i, seq_len in enumerate(pf_lens):
+                    slot = slots[seq_i]
+                    if inits[seq_i] == 0:
+                        cs_ref[slot] = jt.zeros((3, qkv_dim), dtype="bfloat16")
+                        ss_ref[slot] = jt.zeros((hv, hd, hd), dtype="float32")
+                    s_idx = jt.array([slot], dtype="int32")
+                    for tok in range(cu[seq_i], cu[seq_i + 1]):
+                        od = jtk.acl_gdn_decode_fused(
+                            qkvz[tok : tok + 1].contiguous(),
+                            ba[tok : tok + 1].contiguous(),
+                            cs_ref, conv_w, a_log, dt_bias, norm_w, ss_ref, s_idx, hk, hv,
+                        )
+                        ref_outs.append(od)
+                o_ref = jt.concat(ref_outs, dim=0)
+                jt.sync([o_ref, cs_ref, ss_ref])
+
+                np.testing.assert_allclose(o_pf.cast("float32").numpy(), o_ref.cast("float32").numpy(), rtol=3e-2, atol=1e-3)
+                np.testing.assert_allclose(ss_pf.numpy(), ss_ref.numpy(), rtol=3e-2, atol=1e-3)
+                np.testing.assert_allclose(cs_pf.cast("float32").numpy(), cs_ref.cast("float32").numpy(), rtol=0, atol=0)
+
+    def test_e2_fused_add_gemma_rmsnorm_bf16_parity(self):
+        if not supports_bfloat16():
+            self.skipTest("bfloat16 required for fused AddGemmaRmsNorm")
+        import os
+        import jittor.kernels as jtk
+        from jittor.backends.acl.kernels.ops import norms_op as _norms
+
+        rng = np.random.default_rng(602)
+        saved = os.environ.get("JT_ACL_FUSED_ADD_GEMMA_NORM")
+        try:
+            with jt.no_grad():
+                # Cover depth-2 (D<=5120) and depth-1 (5120<D<=8192) with >40 rows so
+                # every AIV core executes multi-row reuse; plus 1-row decode and 3D shape.
+                for shape in ((1, 256), (81, 16), (17, 2048), (128, 5120), (81, 5136), (81, 8192), (2, 8, 256)):
+                    d = shape[-1]
+                    x_bf = jt.array(rng.standard_normal(shape).astype(np.float32)).cast("bfloat16")
+                    r_bf = jt.array(rng.standard_normal(shape).astype(np.float32)).cast("bfloat16")
+                    w_bf = jt.array(rng.standard_normal((d,)).astype(np.float32) * 0.2).cast("bfloat16")
+                    jt.sync([x_bf, r_bf, w_bf])
+
+                    # Strict mode asserts the AscendC fused kernel actually executed (never fell back).
+                    os.environ["JT_ACL_FUSED_ADD_GEMMA_NORM"] = "strict"
+                    self.assertTrue(_norms._can_use_fused_add_gemma_bf16(x_bf, r_bf, w_bf))
+                    y_fused, xr_fused = jtk.acl_gemma_rms_norm(x_bf, w_bf, eps=1e-6, residual=r_bf)
+
+                    os.environ["JT_ACL_FUSED_ADD_GEMMA_NORM"] = "0"
+                    self.assertFalse(_norms._can_use_fused_add_gemma_bf16(x_bf, r_bf, w_bf))
+                    y_ref, xr_ref = jtk.acl_gemma_rms_norm(x_bf, w_bf, eps=1e-6, residual=r_bf)
+                    jt.sync([y_ref, xr_ref, y_fused, xr_fused])
+
+                    # Residual sum matches aclnnAdd bit-for-bit; normalized output within 1-2 BF16 ULP.
+                    np.testing.assert_allclose(
+                        xr_fused.cast("float32").numpy(),
+                        xr_ref.cast("float32").numpy(),
+                        rtol=0, atol=0,
+                    )
+                    np.testing.assert_allclose(
+                        y_fused.cast("float32").numpy(),
+                        y_ref.cast("float32").numpy(),
+                        rtol=2e-2, atol=2e-2,
+                    )
+
+                # Zero & FLT32_MAX inputs + unaligned BF16 view (strict fails, default falls back to aclnn)
+                os.environ["JT_ACL_FUSED_ADD_GEMMA_NORM"] = "strict"
+                z_bf = jt.zeros((4, 64), dtype="bfloat16")
+                w64 = jt.zeros((64,), dtype="bfloat16")
+                flt32_max = float(np.finfo(np.float32).max)
+                for ok_eps in (0.0, 1e-6, flt32_max):
+                    yz, xrz = jtk.acl_gemma_rms_norm(z_bf, w64, eps=ok_eps, residual=z_bf)
+                    jt.sync([yz, xrz])
+                    np.testing.assert_allclose(xrz.cast("float32").numpy(), np.zeros((4, 64), dtype=np.float32), atol=0)
+                    if ok_eps > 0.0:
+                        np.testing.assert_allclose(yz.cast("float32").numpy(), np.zeros((4, 64), dtype=np.float32), atol=0)
+
+                flat_x = jt.array(rng.standard_normal((4 * 64 + 1,)).astype(np.float32)).cast("bfloat16")
+                flat_r = jt.array(rng.standard_normal((4 * 64 + 1,)).astype(np.float32)).cast("bfloat16")
+                jt.sync([flat_x, flat_r])
+                xu = flat_x[1:].reshape((4, 64))
+                ru = flat_r[1:].reshape((4, 64))
+                os.environ["JT_ACL_FUSED_ADD_GEMMA_NORM"] = "strict"
+                with self.assertRaises(RuntimeError):
+                    yu_bad, _ = jtk.acl_gemma_rms_norm(xu, w64, eps=1e-6, residual=ru)
+                    jt.sync([yu_bad])
+                os.environ["JT_ACL_FUSED_ADD_GEMMA_NORM"] = "1"
+                yu_f, xru_f = jtk.acl_gemma_rms_norm(xu, w64, eps=1e-6, residual=ru)
+                os.environ["JT_ACL_FUSED_ADD_GEMMA_NORM"] = "0"
+                yu_r, xru_r = jtk.acl_gemma_rms_norm(xu, w64, eps=1e-6, residual=ru)
+                jt.sync([yu_f, xru_f, yu_r, xru_r])
+                np.testing.assert_allclose(xru_f.cast("float32").numpy(), xru_r.cast("float32").numpy(), rtol=0, atol=0)
+                np.testing.assert_allclose(yu_f.cast("float32").numpy(), yu_r.cast("float32").numpy(), rtol=2e-2, atol=2e-2)
+
+                # Invalid eps (NaN / Inf / negative / > FLT_MAX) rejected under both fused and aclnn modes
+                above_flt32 = float(np.nextafter(np.float64(flt32_max), np.float64(np.inf)))
+                for mode in ("1", "0"):
+                    os.environ["JT_ACL_FUSED_ADD_GEMMA_NORM"] = mode
+                    for bad_eps in (float("nan"), float("inf"), -1e-6, above_flt32):
+                        with self.assertRaises(ValueError):
+                            jtk.acl_gemma_rms_norm(z_bf, w64, eps=bad_eps, residual=z_bf)
+        finally:
+            if saved is None:
+                os.environ.pop("JT_ACL_FUSED_ADD_GEMMA_NORM", None)
+            else:
+                os.environ["JT_ACL_FUSED_ADD_GEMMA_NORM"] = saved

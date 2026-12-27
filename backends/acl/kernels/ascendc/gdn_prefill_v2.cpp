@@ -225,7 +225,8 @@ extern "C" __global__ __aicore__ void acl_gdn_conv1d_save_state_kernel(
     }
 }
 
-// 2. Fast Prefill Prep V5: 100% Brcb + BinaryRepeatParams vectorized + single dec_i output (saves 32 MB/layer!)
+// 2. Fast Prefill Prep V6: Grouped by (H_k, rep_blk, chunk) to share Q/K/ba DMA & L2-norm
+// across rep=H_v/H_k heads + double-buffered TQue<VECOUT, 2> async output streaming.
 extern "C" __global__ __aicore__ void acl_gdn_prefill_prep_v2_kernel(
     GM_ADDR qkv_addr,
     GM_ADDR ba_addr,
@@ -247,33 +248,34 @@ extern "C" __global__ __aicore__ void acl_gdn_prefill_prep_v2_kernel(
     uint32_t TotalNC
 ) {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    constexpr uint32_t REP_BLK = 4u;
     TPipe pipe;
-    // UB: xb(16KB) + xf(32KB) + tf(32KB) + ob(16KB) + vec(6KB) + mi(16KB) = 118 KB
-    TBuf<TPosition::VECCALC> buf_xb, buf_xf, buf_tf, buf_ob, buf_vec, buf_mi;
+    // UB: xb(16KB) + xf(32KB) + tf(32KB) + qOut(2x16KB=32KB) + vec(10KB) + mi(16KB) = 138 KB
+    TBuf<TPosition::VECCALC> buf_xb, buf_xf, buf_tf, buf_vec, buf_mi;
+    TQue<QuePosition::VECOUT, 2> qOut;
     pipe.InitBuffer(buf_xb,  FP_ELEM * sizeof(bfloat16_t));
     pipe.InitBuffer(buf_xf,  FP_ELEM * sizeof(float));
     pipe.InitBuffer(buf_tf,  FP_ELEM * sizeof(float));
-    pipe.InitBuffer(buf_ob,  FP_ELEM * sizeof(bfloat16_t));
-    pipe.InitBuffer(buf_vec, 1536 * sizeof(float));
+    pipe.InitBuffer(qOut, 2, FP_ELEM * sizeof(bfloat16_t));
+    pipe.InitBuffer(buf_vec, 2560 * sizeof(float));
     pipe.InitBuffer(buf_mi,  FP_BT * FP_BT * sizeof(float));
 
     LocalTensor<bfloat16_t> xb = buf_xb.Get<bfloat16_t>();
     LocalTensor<float> xf = buf_xf.Get<float>();
     LocalTensor<float> tf = buf_tf.Get<float>();
-    LocalTensor<bfloat16_t> ob = buf_ob.Get<bfloat16_t>();
     LocalTensor<float> vbuf = buf_vec.Get<float>();
     LocalTensor<float> mi = buf_mi.Get<float>();
 
-    LocalTensor<float> beta_v  = vbuf[0];    // [64]
-    LocalTensor<float> gcum_v  = vbuf[64];   // [64]
-    LocalTensor<float> gexp_v  = vbuf[128];  // [64]
-    LocalTensor<float> neg_gc  = vbuf[192];  // [64]
-    LocalTensor<float> bwg_v   = vbuf[256];  // [64]
-    LocalTensor<float> gl_exp  = vbuf[320];  // [64]
-    LocalTensor<float> row_s   = vbuf[384];  // [64]
-    LocalTensor<float> gdiff_v = vbuf[448];  // [64]
-    LocalTensor<float> ones_v  = vbuf[512];  // [128]
-    LocalTensor<float> row_bc  = vbuf[640];  // [512] = 64 blocks of 8 floats for Brcb!
+    LocalTensor<float> beta_all = vbuf[0];     // [4 * 64]
+    LocalTensor<float> gexp_all = vbuf[256];   // [4 * 64]
+    LocalTensor<float> bwg_all  = vbuf[512];   // [4 * 64]
+    LocalTensor<float> gl_all   = vbuf[768];   // [4 * 64]
+    LocalTensor<float> gcum_v   = vbuf[1024];  // [64]
+    LocalTensor<float> neg_gc   = vbuf[1088];  // [64]
+    LocalTensor<float> row_s    = vbuf[1152];  // [64]
+    LocalTensor<float> gdiff_v  = vbuf[1216];  // [64]
+    LocalTensor<float> ones_v   = vbuf[1280];  // [128]
+    LocalTensor<float> row_bc   = vbuf[1408];  // [512] = 64 blocks of 8 floats for Brcb!
 
     // Pre-build 64x64 inclusive lower-triangular mask ONCE per core!
     Duplicate<float>(mi, 0.0f, FP_BT * FP_BT);
@@ -309,8 +311,9 @@ extern "C" __global__ __aicore__ void acl_gdn_prefill_prep_v2_kernel(
 
     uint32_t bid = GetBlockIdx();
     uint32_t bnum = GetBlockNum();
-    uint32_t total = H_v * TotalNC;
     uint32_t rep = H_v / H_k;
+    uint32_t n_rblk = (rep + REP_BLK - 1u) / REP_BLK;
+    uint32_t total_groups = H_k * n_rblk * TotalNC;
     uint32_t k_dim = H_k * FP_HD;
     uint32_t qkv_dim = (2 * H_k + H_v) * FP_HD;
     uint32_t ba_stride = 2 * H_v;
@@ -365,118 +368,142 @@ extern "C" __global__ __aicore__ void acl_gdn_prefill_prep_v2_kernel(
     decay_add_p.src0RepStride = 0;
     decay_add_p.src1RepStride = 1;
 
-    for (uint32_t task = bid; task < total; task += bnum) {
-        uint32_t hv = task / TotalNC;
-        uint32_t c  = task % TotalNC;
-        uint32_t hk = hv / rep;
+    for (uint32_t g = bid; g < total_groups; g += bnum) {
+        uint32_t c = g % TotalNC;
+        uint32_t hr = g / TotalNC;
+        uint32_t hk = hr / n_rblk;
+        uint32_t rblk = hr - hk * n_rblk;
+        uint32_t r_off = rblk * REP_BLK;
+        uint32_t n_sub = rep - r_off;
+        if (n_sub > REP_BLK) n_sub = REP_BLK;
+        uint32_t hv_base = hk * rep + r_off;
 
         int32_t t0 = csGm.GetValue(c);
         int32_t tlen = clGm.GetValue(c);
         if (tlen < 0) tlen = 0;
         if (tlen > (int32_t)FP_BT) tlen = (int32_t)FP_BT;
 
-        float neg_exp_a, dtb_val;
-        if (hv < hv_pre) {
-            neg_exp_a = neg_exp_a_tbl[hv];
-            dtb_val = dtb_tbl[hv];
-        } else {
-            float alog_val = alogGm.GetValue(hv);
-            dtb_val = bf16_to_f32(dtbGm.GetValue(hv));
-            Duplicate<float>(row_s, 0.0f, 8);
-            PipeBarrier<PIPE_ALL>();
-            row_s.SetValue(0, alog_val);
-            PipeBarrier<PIPE_ALL>();
-            Exp(row_s, row_s, 8);
-            PipeBarrier<PIPE_ALL>();
-            neg_exp_a = -row_s.GetValue(0);
-        }
-
-        // 1. Batched DMA load of ba
-        Duplicate<float>(beta_v, 0.0f, FP_BT);
-        Duplicate<float>(ones_v, 0.0f, FP_BT);
-        if (tlen > 0 && can_batch_ba) {
-            DataCopy(xb, baGm[(uint64_t)t0 * ba_stride], (uint32_t)tlen * ba_stride);
-            PipeBarrier<PIPE_ALL>();
-            for (int32_t i = 0; i < tlen; ++i) {
-                uint32_t boff = (uint32_t)i * ba_stride;
-                beta_v.SetValue(i, bf16_to_f32(xb.GetValue(boff + hv)));
-                ones_v.SetValue(i, bf16_to_f32(xb.GetValue(boff + H_v + hv)) + dtb_val);
-            }
-        } else {
-            PipeBarrier<PIPE_ALL>();
-            for (int32_t i = 0; i < tlen; ++i) {
-                uint64_t boff = (uint64_t)(t0 + i) * ba_stride;
-                beta_v.SetValue(i, bf16_to_f32(baGm.GetValue(boff + hv)));
-                ones_v.SetValue(i, bf16_to_f32(baGm.GetValue(boff + H_v + hv)) + dtb_val);
-            }
-        }
-        PipeBarrier<PIPE_ALL>();
-        Muls(gdiff_v, beta_v, -1.0f, FP_BT);
-        PipeBarrier<PIPE_V>();
-        Exp(gdiff_v, gdiff_v, FP_BT);
-        PipeBarrier<PIPE_V>();
-        Adds(gdiff_v, gdiff_v, 1.0f, FP_BT);
-        PipeBarrier<PIPE_V>();
-        Reciprocal(beta_v, gdiff_v, FP_BT);
-
-        Mins(gdiff_v, ones_v, 20.0f, FP_BT);
-        PipeBarrier<PIPE_V>();
-        Exp(gdiff_v, gdiff_v, FP_BT);
-        PipeBarrier<PIPE_V>();
-        Adds(gdiff_v, gdiff_v, 1.0f, FP_BT);
-        PipeBarrier<PIPE_V>();
-        Ln(gdiff_v, gdiff_v, FP_BT);
-        PipeBarrier<PIPE_ALL>();
-
-        float acc_g = 0.0f;
-        for (int32_t i = 0; i < (int32_t)FP_BT; ++i) {
-            if (i < tlen) {
-                float xsp = ones_v.GetValue(i);
-                float sp = (xsp > 20.0f) ? xsp : gdiff_v.GetValue(i);
-                acc_g += neg_exp_a * sp;
-                gcum_v.SetValue(i, acc_g);
-            } else {
-                beta_v.SetValue(i, 0.0f);
-                gcum_v.SetValue(i, acc_g);
-            }
-        }
-        float g_last = acc_g;
-        PipeBarrier<PIPE_ALL>();
-
-        Exp(gexp_v, gcum_v, FP_BT);
-        Muls(neg_gc, gcum_v, -1.0f, FP_BT);
-        PipeBarrier<PIPE_V>();
-        Adds(gl_exp, neg_gc, g_last, FP_BT);
-        PipeBarrier<PIPE_V>();
-        Mins(gl_exp, gl_exp, 0.0f, FP_BT);
-        PipeBarrier<PIPE_V>();
-        Exp(gl_exp, gl_exp, FP_BT);
-        Mul(bwg_v, beta_v, gexp_v, FP_BT);
-        PipeBarrier<PIPE_ALL>();
-
-        row_s.SetValue(0, gexp_v.GetValue(FP_BT - 1));
-        PipeBarrier<PIPE_ALL>();
-        DataCopy(gelGm[(uint64_t)task * 8], row_s, 8);
-
-        // 2. Build 64x64 inclusive lower-triangular decay matrix (dec_s = dec_i - I in solve_tril!)
-        Brcb(row_bc, gcum_v, (uint8_t)8, brcb_p);
-        PipeBarrier<PIPE_V>();
-        Add(xf, neg_gc, row_bc, (uint64_t)64, (uint8_t)64, decay_add_p);
-        PipeBarrier<PIPE_V>();
-        Mins(xf, xf, 0.0f, FP_BT * FP_BT);
-        PipeBarrier<PIPE_V>();
-        Exp(xf, xf, FP_BT * FP_BT);
-        PipeBarrier<PIPE_V>();
-        Mul(tf, xf, mi, FP_BT * FP_BT);
-        PipeBarrier<PIPE_ALL>();
-        uint64_t d_off = (uint64_t)task * FP_BT * FP_BT;
-        DataCopy(diGm[d_off], tf, FP_BT * FP_BT);
-        PipeBarrier<PIPE_ALL>();
-
-        uint64_t out_off = (uint64_t)task * FP_ELEM;
         uint32_t n_el = (uint32_t)tlen * FP_HD;
         uint32_t pad_el = FP_ELEM - n_el;
         uint8_t tl8 = (uint8_t)tlen;
+
+        // 1. Load ba ONCE for all n_sub heads sharing (hk, c), then compute per-head scalars + dec_i.
+        if (tlen > 0 && can_batch_ba) {
+            DataCopy(xb, baGm[(uint64_t)t0 * ba_stride], (uint32_t)tlen * ba_stride);
+            PipeBarrier<PIPE_ALL>();
+        }
+
+        for (uint32_t s = 0; s < n_sub; ++s) {
+            uint32_t hv = hv_base + s;
+            uint32_t task = hv * TotalNC + c;
+            LocalTensor<float> beta_v = beta_all[s * FP_BT];
+            LocalTensor<float> gexp_v = gexp_all[s * FP_BT];
+            LocalTensor<float> bwg_v  = bwg_all[s * FP_BT];
+            LocalTensor<float> gl_exp = gl_all[s * FP_BT];
+
+            float neg_exp_a, dtb_val;
+            if (hv < hv_pre) {
+                neg_exp_a = neg_exp_a_tbl[hv];
+                dtb_val = dtb_tbl[hv];
+            } else {
+                float alog_val = alogGm.GetValue(hv);
+                dtb_val = bf16_to_f32(dtbGm.GetValue(hv));
+                Duplicate<float>(row_s, 0.0f, 8);
+                PipeBarrier<PIPE_ALL>();
+                row_s.SetValue(0, alog_val);
+                PipeBarrier<PIPE_ALL>();
+                Exp(row_s, row_s, 8);
+                PipeBarrier<PIPE_ALL>();
+                neg_exp_a = -row_s.GetValue(0);
+            }
+
+            Duplicate<float>(beta_v, 0.0f, FP_BT);
+            Duplicate<float>(ones_v, 0.0f, FP_BT);
+            SetFlag<HardEvent::V_S>(EVENT_ID0);
+            WaitFlag<HardEvent::V_S>(EVENT_ID0);
+            if (tlen > 0 && can_batch_ba) {
+                for (int32_t i = 0; i < tlen; ++i) {
+                    uint32_t boff = (uint32_t)i * ba_stride;
+                    beta_v.SetValue(i, bf16_to_f32(xb.GetValue(boff + hv)));
+                    ones_v.SetValue(i, bf16_to_f32(xb.GetValue(boff + H_v + hv)) + dtb_val);
+                }
+            } else {
+                for (int32_t i = 0; i < tlen; ++i) {
+                    uint64_t boff = (uint64_t)(t0 + i) * ba_stride;
+                    beta_v.SetValue(i, bf16_to_f32(baGm.GetValue(boff + hv)));
+                    ones_v.SetValue(i, bf16_to_f32(baGm.GetValue(boff + H_v + hv)) + dtb_val);
+                }
+            }
+            SetFlag<HardEvent::S_V>(EVENT_ID0);
+            WaitFlag<HardEvent::S_V>(EVENT_ID0);
+
+            Muls(gdiff_v, beta_v, -1.0f, FP_BT);
+            PipeBarrier<PIPE_V>();
+            Exp(gdiff_v, gdiff_v, FP_BT);
+            PipeBarrier<PIPE_V>();
+            Adds(gdiff_v, gdiff_v, 1.0f, FP_BT);
+            PipeBarrier<PIPE_V>();
+            Reciprocal(beta_v, gdiff_v, FP_BT);
+
+            Mins(gdiff_v, ones_v, 20.0f, FP_BT);
+            PipeBarrier<PIPE_V>();
+            Exp(gdiff_v, gdiff_v, FP_BT);
+            PipeBarrier<PIPE_V>();
+            Adds(gdiff_v, gdiff_v, 1.0f, FP_BT);
+            PipeBarrier<PIPE_V>();
+            Ln(gdiff_v, gdiff_v, FP_BT);
+            SetFlag<HardEvent::V_S>(EVENT_ID0);
+            WaitFlag<HardEvent::V_S>(EVENT_ID0);
+
+            float acc_g = 0.0f;
+            for (int32_t i = 0; i < (int32_t)FP_BT; ++i) {
+                if (i < tlen) {
+                    float xsp = ones_v.GetValue(i);
+                    float sp = (xsp > 20.0f) ? xsp : gdiff_v.GetValue(i);
+                    acc_g += neg_exp_a * sp;
+                    gcum_v.SetValue(i, acc_g);
+                } else {
+                    beta_v.SetValue(i, 0.0f);
+                    gcum_v.SetValue(i, acc_g);
+                }
+            }
+            float g_last = acc_g;
+            SetFlag<HardEvent::S_V>(EVENT_ID0);
+            WaitFlag<HardEvent::S_V>(EVENT_ID0);
+
+            Exp(gexp_v, gcum_v, FP_BT);
+            Muls(neg_gc, gcum_v, -1.0f, FP_BT);
+            PipeBarrier<PIPE_V>();
+            Adds(gl_exp, neg_gc, g_last, FP_BT);
+            PipeBarrier<PIPE_V>();
+            Mins(gl_exp, gl_exp, 0.0f, FP_BT);
+            PipeBarrier<PIPE_V>();
+            Exp(gl_exp, gl_exp, FP_BT);
+            Mul(bwg_v, beta_v, gexp_v, FP_BT);
+            SetFlag<HardEvent::V_S>(EVENT_ID0);
+            WaitFlag<HardEvent::V_S>(EVENT_ID0);
+
+            row_s.SetValue(0, gexp_v.GetValue(FP_BT - 1));
+            PipeBarrier<PIPE_ALL>();
+            DataCopy(gelGm[(uint64_t)task * 8], row_s, 8);
+            PipeBarrier<PIPE_ALL>();
+
+            // Build 64x64 inclusive lower-triangular decay matrix and stream via qOut
+            Brcb(row_bc, gcum_v, (uint8_t)8, brcb_p);
+            PipeBarrier<PIPE_V>();
+            Add(xf, neg_gc, row_bc, (uint64_t)64, (uint8_t)64, decay_add_p);
+            PipeBarrier<PIPE_V>();
+            Mins(xf, xf, 0.0f, FP_BT * FP_BT);
+            PipeBarrier<PIPE_V>();
+            Exp(xf, xf, FP_BT * FP_BT);
+            PipeBarrier<PIPE_V>();
+            LocalTensor<float> d_out = qOut.AllocTensor<float>();
+            Mul(d_out, xf, mi, FP_BT * FP_BT);
+            qOut.EnQue(d_out);
+            d_out = qOut.DeQue<float>();
+            DataCopy(diGm[(uint64_t)task * FP_BT * FP_BT], d_out, FP_BT * FP_BT);
+            qOut.FreeTensor(d_out);
+        }
 
         DataCopyParams qkv_p;
         qkv_p.blockCount = (uint16_t)tlen;
@@ -484,11 +511,15 @@ extern "C" __global__ __aicore__ void acl_gdn_prefill_prep_v2_kernel(
         qkv_p.srcStride = qkv_src_stride;
         qkv_p.dstStride = 0;
 
-        // 3. Q: 1 DMA + vectorized L2 norm + Brcb row scale (ZERO scalar loops!)
+        // 2. Q: load & L2-normalize ONCE per (hk, c), reuse across all n_sub heads!
+        PipeBarrier<PIPE_ALL>();
         if (tlen > 0) {
             DataCopy(xb, qkvGm[(uint64_t)t0 * qkv_dim + (uint64_t)hk * FP_HD], qkv_p);
-            PipeBarrier<PIPE_ALL>();
+            SetFlag<HardEvent::MTE2_V>(EVENT_ID1);
+            WaitFlag<HardEvent::MTE2_V>(EVENT_ID1);
             Cast(xf, xb, RoundMode::CAST_NONE, n_el);
+            SetFlag<HardEvent::V_MTE2>(EVENT_ID2);
+            WaitFlag<HardEvent::V_MTE2>(EVENT_ID2);
             PipeBarrier<PIPE_V>();
             Mul(tf, xf, xf, n_el);
             PipeBarrier<PIPE_V>();
@@ -510,31 +541,52 @@ extern "C" __global__ __aicore__ void acl_gdn_prefill_prep_v2_kernel(
             Mul(xf[0],  xf[0],  row_bc, (uint64_t)64, tl8, row_scale_p);
             Mul(xf[64], xf[64], row_bc, (uint64_t)64, tl8, row_scale_p);
             PipeBarrier<PIPE_V>();
-            Brcb(row_bc, gexp_v, (uint8_t)8, brcb_p);
-            PipeBarrier<PIPE_V>();
-            Mul(tf[0],  xf[0],  row_bc, (uint64_t)64, tl8, row_scale_p);
-            Mul(tf[64], xf[64], row_bc, (uint64_t)64, tl8, row_scale_p);
-            PipeBarrier<PIPE_V>();
         }
         if (pad_el > 0) {
             Duplicate<float>(xf[n_el], 0.0f, pad_el);
-            Duplicate<float>(tf[n_el], 0.0f, pad_el);
             PipeBarrier<PIPE_V>();
         }
-        Cast(ob, xf, RoundMode::CAST_RINT, FP_ELEM);
-        PipeBarrier<PIPE_ALL>();
-        DataCopy(qBfGm[out_off], ob, FP_ELEM);
-        PipeBarrier<PIPE_ALL>();
-        Cast(ob, tf, RoundMode::CAST_RINT, FP_ELEM);
-        PipeBarrier<PIPE_ALL>();
-        DataCopy(qgBfGm[out_off], ob, FP_ELEM);
-        PipeBarrier<PIPE_ALL>();
+        // Single BF16 cast of normalized Q emitted to all n_sub heads
+        {
+            LocalTensor<bfloat16_t> ob_q = qOut.AllocTensor<bfloat16_t>();
+            Cast(ob_q, xf, RoundMode::CAST_RINT, FP_ELEM);
+            qOut.EnQue(ob_q);
+            ob_q = qOut.DeQue<bfloat16_t>();
+            for (uint32_t s = 0; s < n_sub; ++s) {
+                uint64_t out_off = (uint64_t)((hv_base + s) * TotalNC + c) * FP_ELEM;
+                DataCopy(qBfGm[out_off], ob_q, FP_ELEM);
+            }
+            qOut.FreeTensor(ob_q);
+        }
+        for (uint32_t s = 0; s < n_sub; ++s) {
+            uint64_t out_off = (uint64_t)((hv_base + s) * TotalNC + c) * FP_ELEM;
+            if (tlen > 0) {
+                Brcb(row_bc, gexp_all[s * FP_BT], (uint8_t)8, brcb_p);
+                PipeBarrier<PIPE_V>();
+                Mul(tf[0],  xf[0],  row_bc, (uint64_t)64, tl8, row_scale_p);
+                Mul(tf[64], xf[64], row_bc, (uint64_t)64, tl8, row_scale_p);
+                PipeBarrier<PIPE_V>();
+            }
+            if (pad_el > 0) {
+                Duplicate<float>(tf[n_el], 0.0f, pad_el);
+                PipeBarrier<PIPE_V>();
+            }
+            LocalTensor<bfloat16_t> ob = qOut.AllocTensor<bfloat16_t>();
+            Cast(ob, tf, RoundMode::CAST_RINT, FP_ELEM);
+            qOut.EnQue(ob);
+            ob = qOut.DeQue<bfloat16_t>();
+            DataCopy(qgBfGm[out_off], ob, FP_ELEM);
+            qOut.FreeTensor(ob);
+        }
 
-        // 4. K: 1 DMA + vectorized L2 norm + 3x Brcb row scale!
+        // 3. K: load & L2-normalize ONCE per (hk, c), reuse across all n_sub heads!
         if (tlen > 0) {
             DataCopy(xb, qkvGm[(uint64_t)t0 * qkv_dim + k_dim + (uint64_t)hk * FP_HD], qkv_p);
-            PipeBarrier<PIPE_ALL>();
+            SetFlag<HardEvent::MTE2_V>(EVENT_ID1);
+            WaitFlag<HardEvent::MTE2_V>(EVENT_ID1);
             Cast(xf, xb, RoundMode::CAST_NONE, n_el);
+            SetFlag<HardEvent::V_MTE2>(EVENT_ID2);
+            WaitFlag<HardEvent::V_MTE2>(EVENT_ID2);
             PipeBarrier<PIPE_V>();
             Mul(tf, xf, xf, n_el);
             PipeBarrier<PIPE_V>();
@@ -560,67 +612,95 @@ extern "C" __global__ __aicore__ void acl_gdn_prefill_prep_v2_kernel(
             Duplicate<float>(tf[n_el], 0.0f, pad_el);
             PipeBarrier<PIPE_V>();
         }
-        Cast(ob, xf, RoundMode::CAST_RINT, FP_ELEM);
-        PipeBarrier<PIPE_ALL>();
-        DataCopy(kBfGm[out_off], ob, FP_ELEM);
-        PipeBarrier<PIPE_ALL>();
+        {
+            LocalTensor<bfloat16_t> ob_k = qOut.AllocTensor<bfloat16_t>();
+            Cast(ob_k, xf, RoundMode::CAST_RINT, FP_ELEM);
+            qOut.EnQue(ob_k);
+            ob_k = qOut.DeQue<bfloat16_t>();
+            for (uint32_t s = 0; s < n_sub; ++s) {
+                uint64_t out_off = (uint64_t)((hv_base + s) * TotalNC + c) * FP_ELEM;
+                DataCopy(kBfGm[out_off], ob_k, FP_ELEM);
+            }
+            qOut.FreeTensor(ob_k);
+        }
+        for (uint32_t s = 0; s < n_sub; ++s) {
+            uint64_t out_off = (uint64_t)((hv_base + s) * TotalNC + c) * FP_ELEM;
+            if (tlen > 0) {
+                Brcb(row_bc, beta_all[s * FP_BT], (uint8_t)8, brcb_p);
+                PipeBarrier<PIPE_V>();
+                Mul(tf[0],  xf[0],  row_bc, (uint64_t)64, tl8, row_scale_p);
+                Mul(tf[64], xf[64], row_bc, (uint64_t)64, tl8, row_scale_p);
+                PipeBarrier<PIPE_V>();
+            }
+            {
+                LocalTensor<bfloat16_t> ob = qOut.AllocTensor<bfloat16_t>();
+                Cast(ob, tf, RoundMode::CAST_RINT, FP_ELEM);
+                qOut.EnQue(ob);
+                ob = qOut.DeQue<bfloat16_t>();
+                DataCopy(kbBfGm[out_off], ob, FP_ELEM);
+                qOut.FreeTensor(ob);
+            }
+            if (tlen > 0) {
+                Brcb(row_bc, bwg_all[s * FP_BT], (uint8_t)8, brcb_p);
+                PipeBarrier<PIPE_V>();
+                Mul(tf[0],  xf[0],  row_bc, (uint64_t)64, tl8, row_scale_p);
+                Mul(tf[64], xf[64], row_bc, (uint64_t)64, tl8, row_scale_p);
+                PipeBarrier<PIPE_V>();
+            }
+            {
+                LocalTensor<bfloat16_t> ob = qOut.AllocTensor<bfloat16_t>();
+                Cast(ob, tf, RoundMode::CAST_RINT, FP_ELEM);
+                qOut.EnQue(ob);
+                ob = qOut.DeQue<bfloat16_t>();
+                DataCopy(kwGm[out_off], ob, FP_ELEM);
+                qOut.FreeTensor(ob);
+            }
+            if (tlen > 0) {
+                Brcb(row_bc, gl_all[s * FP_BT], (uint8_t)8, brcb_p);
+                PipeBarrier<PIPE_V>();
+                Mul(tf[0],  xf[0],  row_bc, (uint64_t)64, tl8, row_scale_p);
+                Mul(tf[64], xf[64], row_bc, (uint64_t)64, tl8, row_scale_p);
+                PipeBarrier<PIPE_V>();
+            }
+            {
+                LocalTensor<bfloat16_t> ob = qOut.AllocTensor<bfloat16_t>();
+                Cast(ob, tf, RoundMode::CAST_RINT, FP_ELEM);
+                qOut.EnQue(ob);
+                ob = qOut.DeQue<bfloat16_t>();
+                DataCopy(kdGm[out_off], ob, FP_ELEM);
+                qOut.FreeTensor(ob);
+            }
+        }
 
-        if (tlen > 0) {
-            Brcb(row_bc, beta_v, (uint8_t)8, brcb_p);
-            PipeBarrier<PIPE_V>();
-            Mul(tf[0],  xf[0],  row_bc, (uint64_t)64, tl8, row_scale_p);
-            Mul(tf[64], xf[64], row_bc, (uint64_t)64, tl8, row_scale_p);
-            PipeBarrier<PIPE_V>();
+        // 4. V: per-head load + beta scale, streamed via qOut
+        for (uint32_t s = 0; s < n_sub; ++s) {
+            uint32_t hv = hv_base + s;
+            uint64_t out_off = (uint64_t)(hv * TotalNC + c) * FP_ELEM;
+            if (tlen > 0) {
+                DataCopy(xb, qkvGm[(uint64_t)t0 * qkv_dim + 2 * k_dim + (uint64_t)hv * FP_HD], qkv_p);
+                SetFlag<HardEvent::MTE2_V>(EVENT_ID1);
+                WaitFlag<HardEvent::MTE2_V>(EVENT_ID1);
+                Cast(xf, xb, RoundMode::CAST_NONE, n_el);
+                SetFlag<HardEvent::V_MTE2>(EVENT_ID2);
+                WaitFlag<HardEvent::V_MTE2>(EVENT_ID2);
+                PipeBarrier<PIPE_V>();
+                Brcb(row_bc, beta_all[s * FP_BT], (uint8_t)8, brcb_p);
+                PipeBarrier<PIPE_V>();
+                Mul(tf[0],  xf[0],  row_bc, (uint64_t)64, tl8, row_scale_p);
+                Mul(tf[64], xf[64], row_bc, (uint64_t)64, tl8, row_scale_p);
+                PipeBarrier<PIPE_V>();
+            }
+            if (pad_el > 0) {
+                Duplicate<float>(tf[n_el], 0.0f, pad_el);
+                PipeBarrier<PIPE_V>();
+            }
+            LocalTensor<bfloat16_t> ob = qOut.AllocTensor<bfloat16_t>();
+            Cast(ob, tf, RoundMode::CAST_RINT, FP_ELEM);
+            qOut.EnQue(ob);
+            ob = qOut.DeQue<bfloat16_t>();
+            DataCopy(vuGm[out_off], ob, FP_ELEM);
+            qOut.FreeTensor(ob);
         }
-        Cast(ob, tf, RoundMode::CAST_RINT, FP_ELEM);
-        PipeBarrier<PIPE_ALL>();
-        DataCopy(kbBfGm[out_off], ob, FP_ELEM);
-        PipeBarrier<PIPE_ALL>();
-
-        if (tlen > 0) {
-            Brcb(row_bc, bwg_v, (uint8_t)8, brcb_p);
-            PipeBarrier<PIPE_V>();
-            Mul(tf[0],  xf[0],  row_bc, (uint64_t)64, tl8, row_scale_p);
-            Mul(tf[64], xf[64], row_bc, (uint64_t)64, tl8, row_scale_p);
-            PipeBarrier<PIPE_V>();
-        }
-        Cast(ob, tf, RoundMode::CAST_RINT, FP_ELEM);
-        PipeBarrier<PIPE_ALL>();
-        DataCopy(kwGm[out_off], ob, FP_ELEM);
-        PipeBarrier<PIPE_ALL>();
-
-        if (tlen > 0) {
-            Brcb(row_bc, gl_exp, (uint8_t)8, brcb_p);
-            PipeBarrier<PIPE_V>();
-            Mul(tf[0],  xf[0],  row_bc, (uint64_t)64, tl8, row_scale_p);
-            Mul(tf[64], xf[64], row_bc, (uint64_t)64, tl8, row_scale_p);
-            PipeBarrier<PIPE_V>();
-        }
-        Cast(ob, tf, RoundMode::CAST_RINT, FP_ELEM);
-        PipeBarrier<PIPE_ALL>();
-        DataCopy(kdGm[out_off], ob, FP_ELEM);
-        PipeBarrier<PIPE_ALL>();
-
-        // 5. V: 1 DMA + Brcb row scale!
-        if (tlen > 0) {
-            DataCopy(xb, qkvGm[(uint64_t)t0 * qkv_dim + 2 * k_dim + (uint64_t)hv * FP_HD], qkv_p);
-            PipeBarrier<PIPE_ALL>();
-            Cast(xf, xb, RoundMode::CAST_NONE, n_el);
-            PipeBarrier<PIPE_V>();
-            Brcb(row_bc, beta_v, (uint8_t)8, brcb_p);
-            PipeBarrier<PIPE_V>();
-            Mul(tf[0],  xf[0],  row_bc, (uint64_t)64, tl8, row_scale_p);
-            Mul(tf[64], xf[64], row_bc, (uint64_t)64, tl8, row_scale_p);
-            PipeBarrier<PIPE_V>();
-        }
-        if (pad_el > 0) {
-            Duplicate<float>(tf[n_el], 0.0f, pad_el);
-            PipeBarrier<PIPE_V>();
-        }
-        Cast(ob, tf, RoundMode::CAST_RINT, FP_ELEM);
-        PipeBarrier<PIPE_ALL>();
-        DataCopy(vuGm[out_off], ob, FP_ELEM);
-        PipeBarrier<PIPE_ALL>();
     }
 }
 
@@ -1046,9 +1126,12 @@ extern "C" void acl_gdn_prefill_prep_v2_launch(
     void* dec_i,
     uint32_t H_k, uint32_t H_v, uint32_t TotalNC, uint32_t cores, void* stream
 ) {
-    uint32_t grid = H_v * TotalNC;
+    if (H_k == 0u || H_v == 0u || TotalNC == 0u) return;
+    uint32_t rep = H_v / H_k;
+    uint32_t n_rblk = (rep + 3u) / 4u;
+    uint32_t grid = H_k * n_rblk * TotalNC;
     if (grid > cores) grid = cores;
-    if (grid == 0) return;
+    if (grid == 0u) return;
     acl_gdn_prefill_prep_v2_kernel<<<grid, nullptr, stream>>>(
         (uint8_t*)qkv, (uint8_t*)ba, (uint8_t*)alog, (uint8_t*)dtb, (uint8_t*)cs, (uint8_t*)cl,
         (uint8_t*)q_bf, (uint8_t*)q_g_bf, (uint8_t*)k_bf, (uint8_t*)k_beta_bf,
