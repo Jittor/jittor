@@ -1125,6 +1125,45 @@ class TestTorchBootstrap(unittest.TestCase):
             extensions = scan_extension_dirs(project_root=root)
             self.assertEqual([item.setup_py for item in extensions], [str(root / "setup.py")])
 
+    def test_toolchain_signature_is_lazy_and_local_to_one_build_check(self):
+        from jittor.compat.shim import build, cpp_extension
+
+        with tempfile.TemporaryDirectory(dir=_TEST_STATE_ROOT) as directory, \
+                mock.patch.dict(os.environ, {"JITTOR_TORCH_EXTENSIONS_DIR": directory}), \
+                mock.patch.object(cpp_extension, "toolchain_signature", return_value={"v": 1}) as scan:
+            root = pathlib.Path(directory) / "project"
+            root.mkdir()
+            (root / "setup.py").touch()
+            ext = build._extension_from_user_item(root)
+            outputs = [root / "a.so", root / "b.so"]
+            for path in outputs:
+                path.touch()
+            self.assertTrue(build._needs_build(ext))
+            scan.assert_not_called()
+
+            for path in outputs:
+                cpp_extension.write_toolchain_stamp(path)
+            scan.reset_mock()
+            self.assertFalse(build._needs_build(ext))
+            scan.assert_called_once_with()
+
+            # A cached output can also supply the missing in-place stamp.
+            _, lib = build._setuptools_build_dirs(root.resolve())
+            lib.mkdir(parents=True)
+            cached = lib / outputs[0].name
+            cached.touch()
+            cpp_extension.write_toolchain_stamp(cached)
+            os.unlink(cpp_extension.stamp_path(outputs[0]))
+            scan.reset_mock()
+            self.assertFalse(build._needs_build(ext))
+            scan.assert_called_once_with()
+            self.assertTrue(cpp_extension.output_matches_toolchain(outputs[0]))
+
+            scan.return_value = {"v": 2}
+            scan.reset_mock()
+            self.assertTrue(build._needs_build(ext))
+            scan.assert_called_once_with()
+
     def test_explicit_extension_directory_can_build_plain_setup(self):
         from jittor.compat.shim.build import _extension_from_user_item
 

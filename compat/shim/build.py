@@ -271,7 +271,7 @@ def _setuptools_build_root(ext_root: pathlib.Path, env: Optional[dict] = None) -
 def _cached_setuptools_outputs_current(
     ext: NativeExtension,
     inputs: Sequence[str],
-    cpp_ext,
+    check,
     env: Optional[dict],
 ) -> bool:
     if not ext.setup_py:
@@ -289,7 +289,7 @@ def _cached_setuptools_outputs_current(
 
     valid_cached: List[Tuple[str, str]] = []
     for cached in cached_outputs:
-        if not cpp_ext.output_matches_toolchain(cached):
+        if not check.matches(cached):
             continue
         try:
             rel = pathlib.Path(cached).resolve().relative_to(build_lib)
@@ -306,11 +306,11 @@ def _cached_setuptools_outputs_current(
         return False
 
     for source_out, cached in valid_cached:
-        if cpp_ext.output_matches_toolchain(source_out):
+        if check.matches(source_out):
             continue
         if not _same_file_contents(source_out, cached):
             return False
-        cpp_ext.write_toolchain_stamp(
+        check.write_stamp(
             source_out,
             {"root": ext.root, "mirrored_from": cached},
         )
@@ -321,12 +321,12 @@ def _source_outputs_current(
     ext: NativeExtension,
     outputs: Sequence[str],
     inputs: Sequence[str],
-    cpp_ext,
+    check,
 ) -> bool:
     if not outputs:
         return False
     for path in outputs:
-        if not cpp_ext.output_matches_toolchain(path):
+        if not check.matches(path):
             return False
     newest_input = _newest_mtime(inputs)
     if newest_input is None:
@@ -351,9 +351,10 @@ def _needs_build(ext: NativeExtension, env: Optional[dict] = None) -> bool:
     except EXPECTED as exc:
         swallowed("shim/build.py _needs_build: from jittor.compat.shim import cpp_extension as _cpp_ext", exc)
         return True
-    if _cached_setuptools_outputs_current(ext, inputs, _cpp_ext, env):
+    check = _cpp_ext._ToolchainCheck()
+    if _cached_setuptools_outputs_current(ext, inputs, check, env):
         return False
-    return not _source_outputs_current(ext, outputs, inputs, _cpp_ext)
+    return not _source_outputs_current(ext, outputs, inputs, check)
 
 
 def _build_timeout_seconds() -> Optional[float]:
