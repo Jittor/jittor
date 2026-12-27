@@ -28,7 +28,7 @@ BackendId accelerator_backend_id() {
     return BackendId::Acl;
 #elif defined(IS_ROCM)
     return BackendId::Rocm;
-#elif defined(HAS_CUDA) && !defined(IS_CUDA)
+#elif defined(IS_COREX)
     return BackendId::Corex;
 #else
     return BackendId::Cuda;
@@ -43,8 +43,10 @@ const BackendOps& backend_ops(BackendId id) {
         static const auto& cpu = backend_registry().get(BackendId::Cpu);
         return cpu;
     }
-    static const auto& accelerator = backend_registry().get(accelerator_backend_id());
-    if (id == accelerator.id) return accelerator;
+    if (id == accelerator_backend_id()) {
+        static const auto& accelerator = backend_registry().get(id);
+        return accelerator;
+    }
     return backend_registry().get(id);
 }
 
