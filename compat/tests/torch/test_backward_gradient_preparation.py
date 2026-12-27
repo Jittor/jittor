@@ -17,6 +17,31 @@ class HalfGradient(jt.Function):
 
 
 class TestBackwardGradientPreparation:
+    def test_grad_reuses_prepared_results(self, device):
+        value = torch.tensor([2., 3.], device=device, requires_grad=True)
+        unused = torch.tensor([7.], device=device, requires_grad=True)
+        prepared = []
+        native = jt.core._grad_optional_prepare
+
+        def observe(*args):
+            gradients, ready = native(*args)
+            if ready:
+                prepared.extend(gradients)
+            return gradients, ready
+
+        with patch.object(jt.core, '_grad_optional_prepare', observe):
+            grad, missing = torch.autograd.grad(
+                value.square().sum(), (value, unused), allow_unused=True)
+        assert len(prepared) == 2 and grad is prepared[0] and missing is None
+        assert not grad.requires_grad and grad.grad_fn is None
+        np.testing.assert_array_equal(grad.cpu().numpy(), [4., 6.])
+
+    def test_grad_normalizes_unprepared_results(self, device):
+        value = torch.tensor([1., 2.], device=device, requires_grad=True)
+        grad, = torch.autograd.grad(HalfGradient.apply(value).sum(), value)
+        assert grad.dtype == value.dtype and not grad.requires_grad
+        np.testing.assert_array_equal(grad.cpu().numpy(), [2., 2.])
+
     def test_missing_target_and_stopped_gradient(self, device):
         first = torch.tensor([2., 3.], device=device, requires_grad=True)
         unused = torch.tensor([7.], device=device, requires_grad=True)
@@ -135,7 +160,10 @@ class TestBackwardGradientPreparation:
         with patch.object(step_capture, 'tracing', return_value=True), \
                 patch.object(jt.core, '_grad_optional_prepare') as native:
             value.square().sum().backward()
+            grad, = torch.autograd.grad(value.square().sum(), value)
         native.assert_not_called()
+        assert not grad.requires_grad
+        np.testing.assert_array_equal(grad.cpu().numpy(), [6.])
         assert not value.grad.requires_grad
         np.testing.assert_array_equal(value.grad.cpu().numpy(), [6.])
 
