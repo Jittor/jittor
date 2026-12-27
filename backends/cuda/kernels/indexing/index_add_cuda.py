@@ -1,9 +1,9 @@
-"""Fast CUDA index_add and 2D advanced-indexing gather kernels."""
+"""CUDA index_add for row-scaled sources and bound in-place writes."""
 
 import jittor as jt
 from jittor._core.dtypes import dtype_name as _dtype_name
 from jittor._runtime.core_api import _output_requires_grad
-from jittor._runtime.dispatch import backend_op, optional_kernel
+from jittor._runtime.dispatch import optional_kernel
 
 
 _CUDA_BACKENDS = ("cuda",)
@@ -20,7 +20,6 @@ _IDX_INT_MAP = {
     "int64": "int64", "torch.int64": "int64",
     "int32": "int32", "torch.int32": "int32",
 }
-_FULL_SLICE = slice(None)
 
 _INDEX_ADD_HEADER = r"""
 #include <cuda_fp16.h>
@@ -402,6 +401,10 @@ def _launch_index_add_cuda(x_c, d, idx_c, source, alpha, inplace_bound):
             backend="cuda",
         ).stop_grad()
 
+    # A pending scale may have materialized since the supports probe.
+    # Decline so functional index_add reaches the native scatter slot.
+    if not inplace_bound:
+        return None
     src_c = source if source._storage_is_contiguous() else source.contiguous()
     data = {
         "outer": outer,
@@ -410,27 +413,17 @@ def _launch_index_add_cuda(x_c, d, idx_c, source, alpha, inplace_bound):
         "inner": inner,
         "dim": d,
         "alpha": float(alpha),
+        "_order_prepared_storage_writes": 1,
     }
-    if inplace_bound:
-        data["_order_prepared_storage_writes"] = 1
-        out, = jt.code(
-            [x_c, idx_c, src_c],
-            [x_c],
-            data=data,
-            cuda_header=_INDEX_ADD_HEADER,
-            cuda_src=_INDEX_ADD_SRC,
-            backend="cuda",
-        )
-        return out.stop_grad()
-    return jt.code(
-        x_c.shape,
-        dtype,
+    out, = jt.code(
         [x_c, idx_c, src_c],
+        [x_c],
         data=data,
         cuda_header=_INDEX_ADD_HEADER,
         cuda_src=_INDEX_ADD_SRC,
         backend="cuda",
-    ).stop_grad()
+    )
+    return out.stop_grad()
 
 
 @optional_kernel("tensor.index_add", _CUDA_BACKENDS, supports=_supports_index_add_cuda)
@@ -439,7 +432,7 @@ def _index_add_cuda(x, dim, index, source, alpha=1):
     x_c = x if x._storage_is_contiguous() else x.contiguous()
     idx_c = index if index._storage_is_contiguous() else index.contiguous()
     out = _launch_index_add_cuda(x_c, d, idx_c, source, alpha, inplace_bound=False)
-    if jt.flags.keep_graph == 2:
+    if out is not None and jt.flags.keep_graph == 2:
         from jittor._runtime.step_capture import _remember_pure_code
         out = _remember_pure_code(out)
     return out

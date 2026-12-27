@@ -20,7 +20,7 @@ from jittor.backends.cuda.kernels.nn.batch_norm_training_cuda import (
     _batch_norm_eval_cuda,
     _supports_batch_norm_eval,
 )
-from jittor.backends.cuda.kernels.nn.group_norm_cuda import _group_norm_cuda
+from jittor.backends.cuda.kernels.nn.group_norm_cuda import _group_norm_cuda, _offer_group_norm_silu
 from jittor.backends.cuda.kernels.nn.layer_norm_cuda import _layer_norm_no_grad_cuda
 from jittor.backends.cuda.kernels.nn.layer_norm_training_cuda import _layer_norm_cuda
 
@@ -32,10 +32,8 @@ _ORIG_GN_CUDA = getattr(_group_norm_cuda, "__wrapped__", _group_norm_cuda)
 _ORIG_BN_EVAL_CUDA = _batch_norm_eval_cuda
 _ORIG_JT_CODE = jt.code
 from jittor._runtime.dispatch import backend_op as _backend_op, registered_kernel as _registered_kernel
-from jittor.nn.functional.activation import offer_activation as _offer_activation
 _BACKEND_GROUP_NORM = _backend_op("group_norm")
 _BACKEND_LAYER_NORM = _backend_op("layer_norm")
-_GN_ACT_IDS = {"silu": 1}
 _ORIG_BACKEND_HOOKS = _backend_hooks
 _ORIG_DISPATCH_CONTEXT = dispatch_context
 _ACL_FAST_LAYER_NORM = getattr(jt.core, "_acl_fast_layer_norm", None)
@@ -636,21 +634,7 @@ def group_norm(x,
                 fast = _BACKEND_GROUP_NORM(x, int(num_groups), weight, bias, float(eps), 0)
                 if fast is not None:
                     if not fast.is_finished:
-                        snap_vars = tuple(v for v in (x, weight, bias) if isinstance(v, jt.Var))
-                        snap_stamps = tuple((v.id, v._saved_storage_version()) for v in snap_vars)
-                        snap_shape = tuple(int(s) for s in x.shape)
-                        snap_dtype = _jittor_dtype_name(x.dtype)
-                        def _fuse_gn_act(act, _x=x, _g=int(num_groups), _w=weight, _b=bias, _e=float(eps),
-                                         _sv=snap_vars, _ss=snap_stamps, _sh=snap_shape, _dt=snap_dtype):
-                            act_id = _GN_ACT_IDS.get(act)
-                            if act_id is None:
-                                return None
-                            if tuple((v.id, v._saved_storage_version()) for v in _sv) != _ss:
-                                return None
-                            if tuple(int(s) for s in _x.shape) != _sh or _jittor_dtype_name(_x.dtype) != _dt:
-                                return None
-                            return _BACKEND_GROUP_NORM(_x, _g, _w, _b, _e, act_id)
-                        _offer_activation(fast, _fuse_gn_act)
+                        _offer_group_norm_silu(fast, x, int(num_groups), weight, bias, float(eps))
                     return fast
     if _output_requires_grad(x, weight, bias):
         training = _select_kernel('nn.group_norm.training', x, num_groups, weight, bias, eps)

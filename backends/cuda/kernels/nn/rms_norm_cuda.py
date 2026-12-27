@@ -1533,26 +1533,10 @@ def _rms_norm_single_round_cuda(x, gamma, epsilon=1e-6):
                 return _emit_packed_rms_norm_view(
                     x, base, strides, offset, gamma, epsilon,
                     round_before_weight=False)
-            out = None
-            if (not x._storage_is_contiguous()
-                    and _physical_row_order(x) is None
-                    and _jittor_dtype_name(gamma.dtype) == dtype
-                    and _rms_norm_contract(x, gamma, epsilon) is not None):
-                out = _BACKEND_RMS_NORM(x, gamma, float(epsilon), False)
-            if out is None:
-                out = _rms_norm_cuda_code(x, gamma, epsilon, round_before_weight=False)
+            out = _rms_norm_cuda_code(x, gamma, epsilon, round_before_weight=False)
             if out is not None:
                 return _tag_rms_norm_src(out, base, strides, offset, gamma, epsilon)
             return None
-    if (not x._storage_is_contiguous()
-            and dtype in ("float32", "float16", "bfloat16")
-            and _jittor_dtype_name(gamma.dtype) == dtype
-            and _physical_row_order(x) is None
-            and dispatch_context(x, gamma).backend == "cuda"
-            and _rms_norm_contract(x, gamma, epsilon) is not None):
-        out = _BACKEND_RMS_NORM(x, gamma, float(epsilon), False)
-        if out is not None:
-            return out
     return _rms_norm_cuda_code(x, gamma, epsilon, round_before_weight=False)
 
 
@@ -1577,11 +1561,20 @@ def _rms_norm_cuda_code(x, gamma, epsilon, *, round_before_weight):
     if contract is None:
         return None
     hidden_size, threads, warps, epsilon_value = contract
-    cuda_src = _rms_norm_source(hidden_size, threads, warps, epsilon_value, round_before_weight)
     layout = None
     if not x._storage_is_contiguous() and dispatch_context(x, gamma).backend == "cuda":
         layout = _physical_row_order(x)
     matrix = x if layout is None else layout[0]
+    # The residual/sandwich matcher in py_module_call.cc consumes the
+    # _jt_rms_norm_rbw tag on a pending, aligned half-precision CodeOp.
+    allow_residual = (jt.flags.no_grad and hidden_size % 8 == 0
+                      and _jittor_dtype_name(x.dtype) in ("float16", "bfloat16")
+                      and matrix._storage_is_contiguous() and gamma._storage_is_contiguous())
+    if not round_before_weight and not allow_residual:
+        normalized = _BACKEND_RMS_NORM(matrix, gamma, epsilon_value, False)
+        if normalized is not None:
+            return normalized if layout is None else normalized._storage_permute(layout[1])
+    cuda_src = _rms_norm_source(hidden_size, threads, warps, epsilon_value, round_before_weight)
     normalized = _stop_grad_outputs(
         jt.code(matrix.shape, matrix.dtype, [matrix, gamma], cuda_src=cuda_src,
                 data={"eps": epsilon_value, "_jt_rms_norm_rbw": 1.0 if round_before_weight else 0.0}))
@@ -1997,6 +1990,10 @@ def _rms_norm_weightless_cuda(x, epsilon=1e-6):
                     _LAST_PACKED_WL_RMS[base_ptr] = entry
                     weakref.finalize(out, _evict_last_packed_wl_rms, base_ptr, entry)
                 return out
+    # Weightless has a direct launcher but no lazy FastRmsNormOp constructor.
+    out = _BACKEND_RMS_NORM(x, None, epsilon_value, False)
+    if out is not None:
+        return out
     cuda_src = _format_rms_norm_source(
         _RMS_NORM_WEIGHTLESS_SOURCE, hidden_size, threads, warps, False,
     )

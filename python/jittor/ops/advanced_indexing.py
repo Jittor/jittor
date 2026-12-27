@@ -620,7 +620,6 @@ Example::
     if (fast is not None
             and fast[11]("tensor.gather", _CANONICAL_GATHER_CUDA, _CANONICAL_GATHER_SUPPORTS)
             and same_non_dim
-            and (dim != x.ndim - 1 or index._storage_is_contiguous())
             and not (x.ndim == 3 and dim == 2 and _jittor_dtype_name(x.dtype) == "float32")):
         res = fast[10](x, index, dim, 0)
         if res is not None:
