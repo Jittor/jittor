@@ -5,6 +5,7 @@ from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 import numpy as np
 from typing import Any, cast
 import jittor as jt
+from jittor_core import Var as _NativeVar
 from ..diagnostics import EXPECTED, swallowed
 from .tensor_state import get_tensor_state, compatibility_owner
 
@@ -361,6 +362,20 @@ class _NestedTensor:
 def _rebuild_nested_tensor(encoded_tensors, ragged_idx):
     tensors = [_rebuild_var_from_numpy(arr, dtype_str) for arr, dtype_str in encoded_tensors]
     return _NestedTensor.from_tensors(tensors, ragged_idx=ragged_idx)
+
+
+class _TensorIdentityMeta(type):
+    # A ragged shape cannot be stored in a dense VarHolder. Recognize the
+    # packed representation only at the public Tensor root, never through
+    # an inherited check on Parameter or a user-defined Tensor subclass.
+    def __instancecheck__(cls, instance):
+        if cls.__base__ is _NativeVar and issubclass(type(instance), _NestedTensor):
+            return True
+        return type.__instancecheck__(cls, instance)
+
+    def __subclasscheck__(cls, subclass):
+        return (type.__subclasscheck__(cls, subclass) or
+                (cls.__base__ is _NativeVar and issubclass(subclass, _NestedTensor)))
 
 
 def nested_tensor_type():
