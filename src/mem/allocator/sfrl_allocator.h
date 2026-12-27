@@ -18,6 +18,7 @@
 
 namespace jittor {
 struct CachingBlockPool;
+struct SFRLAllocator;
 
 struct CachingBlock {
     size_t size;
@@ -323,7 +324,7 @@ struct CachingBlockPool {
     // insert a free block into the pool.
     void insert(CachingBlock* block);
     // delete a free block from the pool.
-    void erase(CachingBlock* block);
+    void erase(CachingBlock* block) noexcept;
     // insert an occupied block, id of this block will be obtained and returned in this function.
     size_t insert_occupied(CachingBlock* block);
     // free all unsplit unoccupied blocks.
@@ -331,7 +332,8 @@ struct CachingBlockPool {
     // When `skip_stream_tagged` is true, blocks with `owner_stream != 0` are
     // left cached so concurrently freed post-sync blocks are never released early.
     size_t free_all_cached_blocks(Allocator* underlying, long long free_size = -1,
-                                  int device = -1, bool skip_stream_tagged = false);
+                                  int device = -1, bool skip_stream_tagged = false,
+                                  SFRLAllocator* owner = nullptr);
 };
 
 // Segregate fit range list allocator
@@ -390,9 +392,7 @@ struct SFRLAllocator : Allocator {
     bool should_split(CachingBlock* block, size_t size);
     void try_merge_two_blocks(CachingBlock* b1, CachingBlock* b2);
     // Hand cached blocks of `pool` back to the underlying allocator, keeping
-    // `unused_memory` and the per-device reserved counters in step. Every
-    // release of cached memory goes through here, so the reserved high-water
-    // below cannot drift from what the pools actually hold.
+    // `unused_memory` and the per-device reserved counters in step on each free.
     size_t release_cached(CachingBlockPool& pool, long long free_size = -1,
                           std::unique_lock<std::recursive_mutex>* lock = nullptr);
     // The most this allocator has held from the underlying one, and the trim
@@ -445,6 +445,7 @@ struct SFRLAllocator : Allocator {
     size_t queued_pending_blocks = 0;
     // Per-instance test hooks accessed strictly under `mutex` (zero global state
     // or cross-allocator interference; null/false in production).
+    void (*test_segment_history_override)(int, const void*, int64) = nullptr;
     int (*test_event_query_override)(void* ev) = nullptr;
     uint64 test_event_query_count = 0;
     bool test_event_query_tracking = false;
