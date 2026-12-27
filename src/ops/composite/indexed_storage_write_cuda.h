@@ -14,6 +14,34 @@ struct IndexedStorageLayout {
 };
 
 #if defined(__CUDACC__) || defined(__HIPCC__) || defined(JIT_cuda)
+// `bounded_index` implements Python's negative-index wrapping.  index_copy_
+// uses the same kernel layout, but its contract rejects every negative index.
+// Keep the strict check here so the JIT fallback has exactly the same behavior
+// as the precompiled CUDA kernels.
+__device__ __forceinline__ int64 indexed_storage_index(
+        int64 v, int64 size, int dim, IndexFault* fault, bool strict_bounds) {
+    if (!strict_bounds)
+        return ::jittor::bounded_index(v, size, dim, fault);
+    if (v >= 0 && v < size)
+        return v;
+    if (fault && atomicCAS(&fault->claimed, 0, 1) == 0) {
+        fault->index = v;
+        fault->size = size;
+        __threadfence_system();
+        fault->dim = dim;
+        __threadfence_system();
+    } else {
+        printf("[jittor] index %lld is out of bounds for dimension %d "
+               "with size %lld\n", (long long)v, dim, (long long)size);
+    }
+#if defined(__HIP_DEVICE_COMPILE__) && __HIP_DEVICE_COMPILE__
+    __builtin_trap();
+#else
+    __trap();
+#endif
+    return 0;
+}
+
 template<class T>
 __global__ void indexed_storage_write_cuda(T* dst, const T* src,
                                       IndexedStorageLayout layout, IndexFault* fault) {
@@ -39,7 +67,8 @@ __global__ void indexed_storage_write_cuda(T* dst, const T* src,
                     const int64 idx = layout.is64[0]
                         ? static_cast<const int64*>(layout.indices[0])[r]
                         : static_cast<const int32*>(layout.indices[0])[r];
-                    const int64 b = ::jittor::bounded_index(idx, dst_axis_len, axis, fault);
+                    const int64 b = indexed_storage_index(idx, dst_axis_len, axis, fault,
+                                                          layout.strict_bounds);
                     dst_v[(o * dst_axis_len + b) * inner_v + iv] = src_v[linear];
                 }
                 return;
@@ -53,7 +82,8 @@ __global__ void indexed_storage_write_cuda(T* dst, const T* src,
                 const int64 idx = layout.is64[0]
                     ? static_cast<const int64*>(layout.indices[0])[r]
                     : static_cast<const int32*>(layout.indices[0])[r];
-                const int64 b = ::jittor::bounded_index(idx, dst_axis_len, axis, fault);
+                const int64 b = indexed_storage_index(idx, dst_axis_len, axis, fault,
+                                                      layout.strict_bounds);
                 dst[(o * dst_axis_len + b) * inner + i] = src[linear];
             }
             return;
@@ -76,7 +106,8 @@ __global__ void indexed_storage_write_cuda(T* dst, const T* src,
             const int64 idx = layout.is64[0]
                 ? static_cast<const int64*>(layout.indices[0])[r]
                 : static_cast<const int32*>(layout.indices[0])[r];
-            offset += ::jittor::bounded_index(idx, dst_axis_len, axis, fault) * layout.stride[axis];
+            offset += indexed_storage_index(idx, dst_axis_len, axis, fault,
+                                            layout.strict_bounds) * layout.stride[axis];
             dst[offset] = src[linear];
         }
         return;
@@ -94,7 +125,8 @@ __global__ void indexed_storage_write_cuda(T* dst, const T* src,
             int64 index=layout.is64[k]
                 ? static_cast<const int64*>(layout.indices[k])[row]
                 : static_cast<const int32*>(layout.indices[k])[row];
-            offset+=::jittor::bounded_index(index,layout.shape[axis],axis,fault)*layout.stride[axis];
+            offset+=indexed_storage_index(index,layout.shape[axis],axis,fault,
+                                          layout.strict_bounds)*layout.stride[axis];
         }
         dst[offset]=src[linear];
     }

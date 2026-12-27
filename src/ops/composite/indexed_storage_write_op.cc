@@ -178,6 +178,7 @@ void IndexedStorageWriteOp::jit_prepare(JK& jk) {
 void IndexedStorageWriteOp::jit_run() {
     IndexedStorageLayout layout{};
     layout.rank=x->shape.size();layout.nindex=indices.size();layout.count=values->num;
+    layout.strict_bounds = strict_bounds;
     layout.src_axis = (indices.size() == 1 && axes[0] > 0) ? axes[0] : -1;
     uintptr_t begin=reinterpret_cast<uintptr_t>(x->mem_ptr);
     uintptr_t end=begin+x->storage_span_bytes();

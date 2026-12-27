@@ -395,6 +395,24 @@ def test_index_copy_cpu_bounds():
     np.testing.assert_array_equal(k.numpy(), 0)
 
 
+def test_index_copy_strict_negative_index_jit_fallback(cuda):
+    """An unsupported dtype must still reject index_copy_'s negative index."""
+    code = """
+import torch, jittor as jt
+with torch.no_grad(), jt.flag_scope(use_cuda=1, backend_fallback='error', auto_graph_replay=0):
+    # float64 is outside IndexedStorageWriteOp's precompiled dtype set and
+    # takes the fallback/JIT route. index_copy_ still has strict bounds.
+    k = torch.zeros(3, 8, device='cuda', dtype=torch.float64)
+    src = torch.ones(1, 8, device='cuda', dtype=torch.float64)
+    idx = torch.tensor([-1], device='cuda', dtype=torch.long)
+    torch.index_copy_(k, 0, idx, src)
+    jt.sync([k], True)
+"""
+    result = run_child_script(code, text=True, merge_stderr=True, crash_isolated=True)
+    assert result.returncode != 0
+    assert "out of bounds" in result.stdout, result.stdout[-2000:]
+
+
 @torch.no_grad()
 def test_generic_storage_write_wraps_negative_indices(cuda):
     k = torch.zeros(3, 8, device="cuda")
