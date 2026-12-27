@@ -11,6 +11,8 @@ import tempfile
 import unittest
 from unittest import mock
 
+from _helpers.child_process import run_python_child
+
 
 # Loading the leaf file avoids importing jittor and starting its JIT runtime.
 _MODULE_PATH = (
@@ -780,6 +782,44 @@ class TestTorchShimDeploy(unittest.TestCase):
                     ]
                     self.assertEqual(torch_dists, ["2.12.0"])
                     self.assertIsNone(PathFinder.find_spec("torch_xla", [str(target)]))
+
+    @unittest.skipUnless(os.name == "posix", "requires flock")
+    def test_concurrent_deploy_cannot_read_a_live_journal(self):
+        target = self._deployed_target()
+        write_manifest = deploy_module._write_manifest
+
+        def commit_with_contender(*args):
+            # A second deployment must wait before reading ownership, even
+            # after the first has committed but not yet cleared its journal.
+            write_manifest(*args)
+            self.assertTrue((target / deploy_module.PENDING_MANIFEST_NAME).exists())
+            contender = """
+import fcntl
+import runpy
+import sys
+
+deploy = runpy.run_path(sys.argv[1])["deploy"]
+def unexpected_read(*args, **kwargs):
+    sys.exit("concurrent deployment reached ownership checks")
+deploy.__globals__["_check_ownership"] = unexpected_read
+flock = fcntl.flock
+fcntl.flock = lambda fd, mode: flock(fd, mode | fcntl.LOCK_NB)
+try:
+    deploy(sys.argv[2])
+except BlockingIOError:
+    sys.exit(0)
+sys.exit("concurrent deployment entered a live transaction")
+"""
+            result = run_python_child(
+                ["-S", "-c", contender, _MODULE_PATH, target], timeout=30,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+        with mock.patch.object(deploy_module, "_write_manifest", commit_with_contender):
+            deploy_module.deploy(target)
+        self.assertFalse((target / deploy_module.PENDING_MANIFEST_NAME).exists())
+        deploy_module.deploy(target)
+        self.assertEqual(deploy_module.check_details(target)[1], [])
 
     def test_repeated_deploy_is_byte_identical(self):
         target = self._deployed_target()
