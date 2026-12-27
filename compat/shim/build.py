@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import ctypes
 import glob
 import importlib.machinery
 import hashlib
+import json
 import os
 import pathlib
 import subprocess
@@ -203,9 +205,15 @@ def _extension_from_user_item(item: Union[NativeExtension, str, os.PathLike]) ->
     return None
 
 
-def _extension_outputs(root: str) -> List[str]:
+def _extension_outputs(root: str, exclude: Optional[pathlib.Path] = None) -> List[str]:
     outputs: List[str] = []
+    # Both the walk root and the active cache come from resolved paths.
+    if exclude == pathlib.Path(root):
+        exclude = exclude / "setuptools"
     for cur, dirs, files in os.walk(root):
+        if exclude is not None and pathlib.Path(cur) == exclude:
+            dirs.clear()
+            continue
         dirs[:] = [d for d in dirs if d not in {"build", "__pycache__", ".git"}]
         for name in files:
             if name.endswith((".so", ".pyd", ".dylib")):
@@ -214,8 +222,26 @@ def _extension_outputs(root: str) -> List[str]:
     return outputs
 
 
+def _config_paths(ext: NativeExtension) -> List[str]:
+    paths: List[str] = []
+    seen = set()
+    root = pathlib.Path(ext.root)
+    candidates = [ext.setup_py, ext.pyproject_toml, ext.cmake_lists]
+    for name in ("setup.py", "setup.cfg", "pyproject.toml", "CMakeLists.txt"):
+        candidate = root / name
+        if candidate.is_file():
+            candidates.append(os.fspath(candidate))
+    for path in candidates:
+        if path:
+            norm = os.path.abspath(path)
+            if norm not in seen:
+                seen.add(norm)
+                paths.append(path)
+    return paths
+
+
 def _extension_inputs(ext: NativeExtension) -> List[str]:
-    inputs = [p for p in (ext.setup_py, ext.pyproject_toml, ext.cmake_lists) if p]
+    inputs = _config_paths(ext)
     inputs += list(ext.sources)
     inputs.extend(ext.depends)
     return inputs
@@ -264,97 +290,276 @@ def _setuptools_build_dirs(
     return base / "temp", base / "lib"
 
 
-def _setuptools_build_root(ext_root: pathlib.Path, env: Optional[dict] = None) -> pathlib.Path:
-    build_temp, _build_lib = _setuptools_build_dirs(ext_root, env)
-    return build_temp.parents[3]
+@contextmanager
+def _build_lock(root):
+    # The in-place tree is shared even by callers with different cache roots.
+    # Keep the lock file in place so waiters always lock the same inode.
+    if os.name == "posix":
+        import fcntl
+        with (root / ".jittor-build.lock").open("a+b") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
+    else:
+        yield
 
 
-def _cached_setuptools_outputs_current(
-    ext: NativeExtension,
-    inputs: Sequence[str],
-    cpp_ext,
-    env: Optional[dict],
-) -> bool:
-    if not ext.setup_py:
-        return False
-    ext_root = pathlib.Path(ext.root).resolve()
-    _build_temp, build_lib = _setuptools_build_dirs(ext_root, env)
-    if not build_lib.is_dir():
-        return False
-    cached_outputs = _extension_outputs(os.fspath(build_lib))
-    if not cached_outputs:
-        return False
-    newest_input = _newest_mtime(inputs)
-    if newest_input is None and inputs:
-        return False
+def _setuptools_overrides(env):
+    # These options configure setuptools' own compiler independently of cfg().
+    keys = ("CC", "CXX", "CPP", "LDSHARED", "LDCXXSHARED", "AR", "ARFLAGS", "RANLIB",
+            "CFLAGS", "CXXFLAGS", "CPPFLAGS", "LDFLAGS", "ARCHFLAGS", "SDKROOT")
+    return {key: env[key] for key in keys if key in env}
 
-    valid_cached: List[Tuple[str, str]] = []
-    for cached in cached_outputs:
-        if not cpp_ext.output_matches_toolchain(cached):
+
+def _file_state(path):
+    # Different cache roots can replace the same in-place file, preserving mtime.
+    st = os.stat(path)
+    return [st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+
+
+def _input_state(ext):
+    # setuptools can round the in-place copy's mtime down to whole seconds.
+    # Compare inputs with the snapshot taken before setup instead.
+    try:
+        return [_file_state(path) for path in _extension_inputs(ext)]
+    except OSError:
+        return None
+
+
+def _config_state(ext):
+    try:
+        return {
+            os.path.basename(path): _file_state(path)
+            for path in _config_paths(ext)
+        }
+    except OSError:
+        return None
+
+
+def _output_files(root, exclude=None):
+    return {os.path.relpath(path, root): path
+            for path in _extension_outputs(os.fspath(root), exclude)}
+
+
+def _valid_relative_path(value):
+    if not isinstance(value, str) or not value or "\0" in value:
+        return False
+    path = pathlib.PureWindowsPath(value)  # Also reject drive names and backslash traversal.
+    return (not path.anchor and ".." not in path.parts
+            and path.suffix in (".so", ".pyd", ".dylib"))
+
+
+def _read_manifest(build_lib):
+    try:
+        data = json.loads((build_lib.parent / "plain-outputs.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return {}
+    if (not isinstance(data, dict) or not isinstance(data.get("outputs"), list)
+            or not data["outputs"] or not isinstance(data.get("toolchain"), dict)
+            or not isinstance(data.get("setuptools"), dict)):
+        return {}
+    for field in ("cached", "retired"):
+        if not isinstance(data.get(field), dict) or not all(map(_valid_relative_path, data[field])):
+            return {}
+    for pair in data["outputs"]:
+        if (not isinstance(pair, list) or len(pair) != 2
+                or not all(map(_valid_relative_path, pair))
+                or pair[0] in data["retired"]
+                or os.path.basename(pair[0]) != os.path.basename(pair[1])):
+            return {}
+    return data
+
+
+def _managed_stamp(check, path):
+    # Older shims sometimes stamped project-local build-lib files as source
+    # outputs. Only the custom builder's own stamps can exempt a cached binary.
+    stamp = check.read_stamp(path)
+    if stamp and "root" not in stamp and stamp.get("binary") == _file_state(path):
+        return stamp
+    return None
+
+
+def _retired_provenance(previous, rel, state):
+    # An inactive library was not built by this run. Only carry forward
+    # provenance established for this exact file, even across multiple builds.
+    retired = previous.get("retired", {}).get(rel)
+    if isinstance(retired, dict) and retired.get("binary") == state:
+        return retired
+    if previous.get("cached", {}).get(rel) == state:
+        return {"binary": state, "toolchain": previous["toolchain"],
+                "setuptools": previous["setuptools"]}
+    return {"binary": state}
+
+
+def _prepare_outputs(ext_root, build_lib, config, previous):
+    """Require BuildExtension to reclaim its outputs when build config changes."""
+    from jittor.compat.shim import cpp_extension
+
+    cache_root = build_lib.parents[3]
+    cached = _output_files(build_lib)
+    before = {path: _file_state(path) for path in _output_files(ext_root, cache_root).values()}
+    before.update({path: _file_state(path) for path in cached.values()})
+    old_config = previous.get("config")
+    if isinstance(old_config, dict) and config is not None and old_config == config:
+        return before, False
+
+    check = cpp_extension._ToolchainCheck(cache_root)
+    invalidated = False
+    for path in cached.values():
+        if _managed_stamp(check, path):
+            os.unlink(check._path(path))
+            invalidated = True
+    return before, invalidated
+
+
+def _same_provenance(provenance, overrides, check):
+    return (provenance.get("setuptools") == overrides
+            and provenance.get("toolchain") == check.signature())
+
+
+def _record_outputs(ext_root, build_lib, env, inputs, config, before, previous):
+    from jittor.compat.shim import cpp_extension
+
+    cache_root = build_lib.parents[3]
+    check = cpp_extension._ToolchainCheck(cache_root)
+    overrides = _setuptools_overrides(env)
+    outputs = _output_files(ext_root, cache_root)
+    by_name = {}
+    for dest in outputs:
+        by_name.setdefault(os.path.basename(dest), []).append(dest)
+
+    # Learn package_dir destinations from the actual copies. The filename
+    # alone is ambiguous when different packages export the same module.
+    pairs = []
+    cached = {}
+    retired = {}
+    managed = set()
+    for rel, path in _output_files(build_lib).items():
+        state = _file_state(path)
+        copies = [dest for dest in by_name.get(os.path.basename(rel), ())
+                  if _same_file_contents(path, outputs[dest])]
+        if _managed_stamp(check, path):
+            managed.update(copies)
+        else:
+            provenance = _retired_provenance(previous, rel, state)
+            untouched = before.get(path) == state and all(
+                before.get(outputs[dest]) == _file_state(outputs[dest]) for dest in copies)
+            if not copies or (untouched and not _same_provenance(provenance, overrides, check)):
+                retired[rel] = dict(provenance, copies={dest: before[outputs[dest]] for dest in copies})
+                continue
+            cached[rel] = state
+        pairs.extend([rel, dest] for dest in copies)
+
+    for dest, path in outputs.items():
+        state = _file_state(path)
+        if before.get(path) == state:
             continue
-        try:
-            rel = pathlib.Path(cached).resolve().relative_to(build_lib)
-        except ValueError:
-            return False
-        source_out = ext_root / rel
-        if not source_out.is_file():
-            return False
-        if newest_input is not None and os.path.getmtime(os.fspath(source_out)) < newest_input:
-            return False
-        valid_cached.append((os.fspath(source_out), cached))
+        payload = {"root": os.fspath(ext_root), "binary": state}
+        if dest not in managed:
+            payload["setuptools"] = overrides
+        check.write_stamp(path, payload)
 
-    if not valid_cached:
-        return False
+    index = build_lib.parent / "plain-outputs.json"
+    if pairs or index.exists():
+        cpp_extension._atomic_write_json(index, {
+            "toolchain": check.signature(), "setuptools": overrides,
+            "inputs": inputs, "config": config, "cached": cached, "outputs": pairs, "retired": retired,
+        })
 
-    for source_out, cached in valid_cached:
-        if cpp_ext.output_matches_toolchain(source_out):
+
+def _build_mode(ext: NativeExtension, env: Optional[dict] = None, *,
+                force=False, build_lib=None) -> str:
+    if force:
+        return "force"
+    from jittor.compat.shim import cpp_extension
+
+    root = pathlib.Path(ext.root).resolve()
+    if build_lib is None:
+        _, build_lib = _setuptools_build_dirs(root, env)
+    cache_root = build_lib.parents[3]
+    check = cpp_extension._ToolchainCheck(cache_root)
+    overrides = _setuptools_overrides(env if env is not None else os.environ)
+    outputs = _output_files(root, cache_root)
+    manifest = _read_manifest(build_lib)
+    destinations = {}
+    for rel, dest in manifest.get("outputs", ()):
+        destinations.setdefault(rel, []).append(dest)
+
+    # Check every surviving library before deciding that a missing sibling
+    # merely needs copying. Setuptools itself only compares timestamps.
+    managed = {}
+    inactive = set()
+    incremental = False
+    rebuild_mode = "incremental"
+    for rel, path in _output_files(build_lib).items():
+        stamp = _managed_stamp(check, path)
+        if stamp:
+            # BuildExtension owns object invalidation and ignores --force.
+            current = stamp["toolchain"] == check.signature()
+            for dest in destinations.get(rel, [rel]):
+                managed[dest] = path if current else None
             continue
-        if not _same_file_contents(source_out, cached):
-            return False
-        cpp_ext.write_toolchain_stamp(
-            source_out,
-            {"root": ext.root, "mirrored_from": cached},
-        )
-    return True
+        state = _file_state(path)
+        retired = manifest.get("retired", {}).get(rel)
+        if isinstance(retired, dict) and retired.get("binary") == state:
+            copies = retired.get("copies", {})
+            if isinstance(copies, dict):
+                inactive.update(dest for dest in copies.keys() & outputs.keys()
+                                if copies[dest] == _file_state(outputs[dest]))
+            # An unchanged project can still skip. Any invocation of setup.py
+            # could reactivate this library and copy it without recompiling.
+            if not _same_provenance(retired, overrides, check):
+                rebuild_mode = "force"
+            continue
+        if (rel not in destinations or manifest["cached"].get(rel) != state
+                or manifest.get("setuptools") != overrides
+                or manifest.get("toolchain") != check.signature()):
+            return "force"
 
+    expected = {dest for copies in destinations.values() for dest in copies}
+    for dest in (outputs.keys() - inactive) | expected | managed.keys():
+        path = root / dest
+        stamp = check.read_stamp(path)
+        binary_changed = (dest in outputs and stamp and "binary" in stamp
+                          and stamp["binary"] != _file_state(path))
+        if dest in managed:
+            cached = managed[dest]
+            if not cached or dest not in outputs:
+                incremental = True
+            elif not stamp or stamp["toolchain"] != check.signature() or binary_changed:
+                if not _same_file_contents(path, cached):
+                    incremental = True
+                else:
+                    check.write_stamp(path, {"root": ext.root, "mirrored_from": cached,
+                                             "binary": _file_state(path)})
+            continue
+        if stamp and (stamp["toolchain"] != check.signature() or binary_changed
+                      or stamp.get("setuptools", {}) != overrides):
+            return "force"
+        if not stamp or dest not in outputs:
+            incremental = True
 
-def _source_outputs_current(
-    ext: NativeExtension,
-    outputs: Sequence[str],
-    inputs: Sequence[str],
-    cpp_ext,
-) -> bool:
-    if not outputs:
-        return False
-    for path in outputs:
-        if not cpp_ext.output_matches_toolchain(path):
-            return False
+    if incremental or not outputs:
+        return rebuild_mode
+    if manifest:
+        snapshot = _input_state(ext)
+        config = _config_state(ext)
+        if (snapshot is None or manifest.get("inputs") != snapshot
+                or config is None or manifest.get("config") != config):
+            return rebuild_mode
+        return "skip"
+
+    # Standalone and legacy source stamps have no setup input snapshot.
+    inputs = _extension_inputs(ext)
     newest_input = _newest_mtime(inputs)
-    if newest_input is None:
-        return not inputs
-    newest_output = 0.0
-    for path in outputs:
-        try:
-            newest_output = max(newest_output, os.path.getmtime(path))
-        except OSError:
-            return False
-    return newest_output >= newest_input
+    newest_output = _newest_mtime(list(outputs.values()))
+    if inputs and (newest_input is None or newest_output is None or newest_output < newest_input):
+        return "incremental"
+    return "skip"
 
 
 def _needs_build(ext: NativeExtension, env: Optional[dict] = None) -> bool:
-    outputs = [
-        p for p in _extension_outputs(ext.root)
-        if os.path.sep + "build" + os.path.sep not in p
-    ]
-    inputs = _extension_inputs(ext)
-    try:
-        from jittor.compat.shim import cpp_extension as _cpp_ext
-    except EXPECTED as exc:
-        swallowed("shim/build.py _needs_build: from jittor.compat.shim import cpp_extension as _cpp_ext", exc)
-        return True
-    if _cached_setuptools_outputs_current(ext, inputs, _cpp_ext, env):
-        return False
-    return not _source_outputs_current(ext, outputs, inputs, _cpp_ext)
+    with _build_lock(pathlib.Path(ext.root).resolve()):
+        return _build_mode(ext, env) != "skip"
 
 
 def _build_timeout_seconds() -> Optional[float]:
@@ -384,48 +589,50 @@ def build_extension_dirs(
         if not ext.setup_py:
             _log(verbose, "skip native extension without setup.py: %s" % ext.root)
             continue
-        child_env = (env or os.environ.copy()).copy()
+        child_env = (env or os.environ).copy()
         ext_root = pathlib.Path(ext.root).resolve()
         build_temp_path, build_lib_path = _setuptools_build_dirs(ext_root, child_env)
-        build_root = _setuptools_build_root(ext_root, child_env)
+        build_root = build_lib_path.parents[3]
         child_env["JITTOR_TORCH_EXTENSIONS_DIR"] = os.fspath(build_root)
-        if not force and not _needs_build(ext, env=child_env):
-            _log(verbose, "extension up-to-date: %s" % ext.root)
-            continue
-        _log(verbose, "build_ext: %s" % ext.root)
-        build_temp = _ensure_dir(build_temp_path)
-        build_lib = _ensure_dir(build_lib_path)
-        # setup.py may import torch before any outputs exist. Its shim must
-        # not start another automatic build of the same extension.
-        child_env["JITTOR_TORCH_SKIP_EXT_BUILD"] = "1"
-        cmd = [
-            sys.executable,
-            os.path.basename(ext.setup_py),
-            "build_ext",
-            "--inplace",
-            "--build-temp",
-            os.fspath(build_temp),
-            "--build-lib",
-            os.fspath(build_lib),
-        ]
-        try:
-            subprocess.run(
-                cmd,
-                cwd=ext.root,
-                env=child_env,
-                check=True,
-                timeout=_build_timeout_seconds(),
-            )
-        except subprocess.TimeoutExpired:
-            if force or _needs_build(ext, env=child_env):
-                raise
-            _log(verbose, "build_ext timed out after usable outputs were produced: %s" % ext.root)
-        try:
-            from jittor.compat.shim import cpp_extension as _cpp_ext
-            for path in _extension_outputs(ext.root):
-                if os.path.sep + "build" + os.path.sep not in path:
-                    _cpp_ext.write_toolchain_stamp(path, {"root": ext.root})
-        except EXPECTED as exc:
-            swallowed("shim/build.py build_extension_dirs: from jittor.compat.shim import cpp_extension as _cpp_ext", exc)
+        with _build_lock(ext_root):
+            mode = _build_mode(ext, child_env, force=force, build_lib=build_lib_path)
+            if mode == "skip":
+                _log(verbose, "extension up-to-date: %s" % ext.root)
+                continue
+            _log(verbose, "build_ext: %s" % ext.root)
+            build_temp = _ensure_dir(build_temp_path)
+            build_lib = _ensure_dir(build_lib_path)
+            # setup.py may import torch before any outputs exist. Its shim must
+            # not start another automatic build of the same extension.
+            child_env["JITTOR_TORCH_SKIP_EXT_BUILD"] = "1"
+            cmd = [
+                sys.executable,
+                os.path.basename(ext.setup_py),
+                "build_ext",
+                "--inplace",
+                "--build-temp",
+                os.fspath(build_temp),
+                "--build-lib",
+                os.fspath(build_lib),
+            ]
+            inputs = _input_state(ext)
+            config = _config_state(ext)
+            previous = _read_manifest(build_lib)
+            before, invalidated = _prepare_outputs(ext_root, build_lib, config, previous)
+            if mode == "force" or invalidated:
+                cmd.append("--force")
+            try:
+                subprocess.run(
+                    cmd,
+                    cwd=ext.root,
+                    env=child_env,
+                    check=True,
+                    timeout=_build_timeout_seconds(),
+                )
+            except subprocess.TimeoutExpired:
+                if force or _build_mode(ext, child_env, build_lib=build_lib) != "skip":
+                    raise
+                _log(verbose, "build_ext timed out after usable outputs were produced: %s" % ext.root)
+            _record_outputs(ext_root, build_lib, child_env, inputs, config, before, previous)
         built.append(ext.root)
     return built
