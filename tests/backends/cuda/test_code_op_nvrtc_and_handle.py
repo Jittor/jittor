@@ -247,6 +247,132 @@ def test_l2_compile_cuda_kernel_nvrtc_and_cuda_launch_op():
     assert "NVRTC compilation failed" in str(exc_info.value)
 
 
+@pytest.mark.parametrize("policy", ["strict", "fast", "backend"])
+def test_nvrtc_flat_code_matches_nvcc_subnormal_bits(policy):
+    _require_cuda()
+    if not jt.core._nvrtc_stats()[0]:
+        pytest.skip("NVRTC not available in this runtime")
+
+    src = """
+    __global__ static void scale(const float* x, float* y, int64_t n, float a) {
+        int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+        if (i < n) y[i] = x[i] * a;
+    }
+    const int64_t n = out0->num;
+    if (n) scale<<<(n + 31) / 32, 32>>>(in0_p, out0_p, n, data["a"]);
+    """
+    with jt.flag_scope(use_cuda=1, cuda_kernel_math=policy):
+        x = jt.array(np.array([2.0**-126, -2.0**-126, 1.0], np.float32))
+
+        def bits(source):
+            y = jt.code(x.shape, x.dtype, [x], data={"a": 0.5}, cuda_src=source)
+            return y.numpy().view(np.uint32)
+
+        # Changing use_nvrtc alone can reuse an already compiled CodeOp.
+        before = jt.core._nvrtc_code_stats()[2]
+        with jt.flag_scope(use_nvrtc=0):
+            reference = bits(src.replace("scale", "scale_nvcc"))
+        assert jt.core._nvrtc_code_stats()[2] == before
+        with jt.flag_scope(use_nvrtc=1):
+            actual = bits(src)
+        np.testing.assert_array_equal(actual, reference)
+        assert jt.core._nvrtc_code_stats()[2] - before == int(policy != "backend")
+
+
+def test_nvrtc_flat_code_refreshes_float_arguments():
+    _require_cuda()
+    if not jt.core._nvrtc_stats()[0]:
+        pytest.skip("NVRTC not available in this runtime")
+
+    src = """
+    __global__ static void affine(const float* x, float* y, int64_t size, float a, float b) {
+        int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+        if (i < size) y[i] = fmaf(a, x[i], b);
+    }
+    const int64_t count = out0->num;
+    if (count) affine<<<(count + 63) / 64, 64>>>(in0_p, out0_p, count, data["a"], data["b"]);
+    """
+    with jt.flag_scope(use_cuda=1, use_nvrtc=1):
+        before = jt.core._nvrtc_code_stats()
+        for n, a, b in [(65, .25, -1.5), (0, 1., 0.), (129, -.5, .125)]:
+            x = np.arange(n, dtype=np.float32)
+            y = jt.code(x.shape, "float32", [jt.array(x)], data={"b": b, "a": a}, cuda_src=src)
+            np.testing.assert_array_equal(y.numpy(), x * a + b)
+        after = jt.core._nvrtc_code_stats()
+        assert after[0] - before[0] <= 1
+        assert after[2] - before[2] == 2
+        assert after[3] == before[3]
+
+        # A double requires a different launch ABI and must stay on nvcc.
+        other = src.replace("float a", "double a").replace("fmaf(a,", "fmaf(float(a),")
+        z = jt.code(x.shape, "float32", [jt.array(x)], data={"a": a, "b": b}, cuda_src=other)
+        np.testing.assert_array_equal(z.numpy(), x * a + b)
+        # Do not drop host-side arithmetic when binding a data key.
+        scaled = src.replace('data["a"]', '2 * data["a"]')
+        z = jt.code(x.shape, "float32", [jt.array(x)], data={"a": a, "b": b}, cuda_src=scaled)
+        np.testing.assert_array_equal(z.numpy(), x * (2 * a) + b)
+        assert jt.core._nvrtc_code_stats()[2:] == after[2:]
+
+
+def test_nvrtc_flat_interpolation_reuses_two_input_kernel():
+    _require_cuda()
+    if not jt.core._nvrtc_stats()[0]:
+        pytest.skip("NVRTC not available in this runtime")
+
+    src = """
+    __global__ static void blend(const float* x, const float* y, float* z, int64_t n, float w) {
+        int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+        if (i < n) z[i] = fmaf(w, __fsub_rn(y[i], x[i]), x[i]);
+    }
+    const int64_t n = out0->num;
+    if (n) blend<<<(n + 31) / 32, 32>>>(in0_p, in1_p, out0_p, n, data["weight"]);
+    """
+    with jt.flag_scope(use_cuda=1, use_nvrtc=1):
+        x = jt.array([.07, -.07], dtype="float32")
+        y = jt.array([-.4, .4], dtype="float32")
+        before = jt.core._nvrtc_code_stats()
+        # For w=.1, rounding the product before adding x changes the last bit.
+        for weight, expected in [(.1, .023), (.25, -.0475)]:
+            z = jt.code(x.shape, x.dtype, [x, y], data={"weight": weight}, cuda_src=src)
+            np.testing.assert_array_equal(z.numpy(), np.array([expected, -expected], np.float32))
+        after = jt.core._nvrtc_code_stats()
+        assert after[0] - before[0] <= 1
+        assert after[2] - before[2] == 2
+        assert after[3] == before[3]
+
+
+def test_nvrtc_flat_independent_float_coefficients():
+    _require_cuda()
+    if not jt.core._nvrtc_stats()[0]:
+        pytest.skip("NVRTC not available in this runtime")
+
+    src = """
+    __global__ static void accumulate(const float* x, const float* y, float* z,
+                                      int64_t n, float a, float b) {
+        int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+        if (i < n) z[i] = fmaf(b, __fmul_rn(y[i], y[i]), __fmul_rn(a, x[i]));
+    }
+    const int64_t n = out0->num;
+    if (n) accumulate<<<(n + 63) / 64, 64>>>(in0_p, in1_p, out0_p, n, data["a"], data["b"]);
+    """
+    with jt.flag_scope(use_cuda=1, use_nvrtc=1):
+        x = jt.array([.00049, 0.], dtype="float32")
+        y = jt.array([-.4, 1.], dtype="float32")
+        before = jt.core._nvrtc_code_stats()
+        # The first case distinguishes fmaf from a split multiply and add.
+        # In the second, a rounds to 1 in FP32 but b must stay nonzero.
+        cases = [(.999, .00064951), (1 - 2**-26, .0004900024)]
+        # Queue both calls before materializing either result.
+        outputs = [jt.code(x.shape, x.dtype, [x, y], data={"a": a, "b": 1 - a}, cuda_src=src)
+                   for a, _ in cases]
+        for z, (a, expected) in zip(outputs, cases):
+            np.testing.assert_array_equal(z.numpy(), np.array([expected, 1 - a], np.float32))
+        after = jt.core._nvrtc_code_stats()
+        assert after[0] - before[0] <= 1
+        assert after[2] - before[2] == 2
+        assert after[3] == before[3]
+
+
 def test_l2_transparent_auto_nvrtc_for_code_op_and_nvcc_fallback():
     _require_cuda()
     if not jt.core._nvrtc_stats()[0]:
