@@ -282,6 +282,33 @@ def test_nvrtc_flat_code_refreshes_float_arguments():
         assert jt.core._nvrtc_code_stats()[2:] == after[2:]
 
 
+def test_nvrtc_flat_interpolation_reuses_two_input_kernel():
+    _require_cuda()
+    if not jt.core._nvrtc_stats()[0]:
+        pytest.skip("NVRTC not available in this runtime")
+
+    src = """
+    __global__ static void blend(const float* x, const float* y, float* z, int64_t n, float w) {
+        int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+        if (i < n) z[i] = fmaf(w, __fsub_rn(y[i], x[i]), x[i]);
+    }
+    const int64_t n = out0->num;
+    if (n) blend<<<(n + 31) / 32, 32>>>(in0_p, in1_p, out0_p, n, data["weight"]);
+    """
+    with jt.flag_scope(use_cuda=1, use_nvrtc=1):
+        x = jt.array([.07, -.07], dtype="float32")
+        y = jt.array([-.4, .4], dtype="float32")
+        before = jt.core._nvrtc_code_stats()
+        # For w=.1, rounding the product before adding x changes the last bit.
+        for weight, expected in [(.1, .023), (.25, -.0475)]:
+            z = jt.code(x.shape, x.dtype, [x, y], data={"weight": weight}, cuda_src=src)
+            np.testing.assert_array_equal(z.numpy(), np.array([expected, -expected], np.float32))
+        after = jt.core._nvrtc_code_stats()
+        assert after[0] - before[0] <= 1
+        assert after[2] - before[2] == 2
+        assert after[3] == before[3]
+
+
 def test_l2_transparent_auto_nvrtc_for_code_op_and_nvcc_fallback():
     _require_cuda()
     if not jt.core._nvrtc_stats()[0]:
