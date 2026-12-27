@@ -1651,6 +1651,10 @@ include src/codegen/opt/pass/const_var_pass.cc
 include src/codegen/opt/pass/const_var_pass.h
 include src/codegen/opt/pass/cpu_parallel_pass.cc
 include src/codegen/opt/pass/cpu_parallel_pass.h
+include src/codegen/opt/pass/cuda_fast_divmod.h
+include src/codegen/opt/pass/cuda_fast_divmod_pass.cc
+include src/codegen/opt/pass/cuda_fast_divmod_pass.h
+include src/codegen/opt/pass/cuda_vectorize_pass.h
 include src/codegen/opt/pass/expand_empty_block_pass.cc
 include src/codegen/opt/pass/expand_empty_block_pass.h
 include src/codegen/opt/pass/fake_main_pass.cc
@@ -1817,6 +1821,7 @@ include src/ops/composite/compiled_code.cc
 include src/ops/composite/compiled_code.h
 include src/ops/composite/contiguous_op.cc
 include src/ops/composite/contiguous_op.h
+include src/ops/composite/contiguous_transpose_cuda.h
 include src/ops/composite/contiguous_transpose_rocm.h
 include src/ops/composite/copy_op.cc
 include src/ops/composite/copy_op.h
