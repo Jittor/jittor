@@ -369,10 +369,6 @@ def _adam_metadata_batch(group, grads, steps, advance=False):
         _ADAM_METADATA_PROTOCOL, advance)
 
 
-def _update_in_target_dtype(target, value):
-    _update_preserve_dtype(target, value)
-
-
 def _eager_cuda_adamw_writers_intact(active):
     """True when canonical tensor/batch writers have not been patched."""
     if _optimizer_update_many is not _ORIG_OPTIMIZER_UPDATE_MANY:
@@ -529,6 +525,7 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
         grads = pg.get("grads") or [None] * len(pg["params"])
         fused_impl = None
         fused = pg.get("fused", getattr(self, "fused", None))
+        count_decay = group_decoupled and fused is not True and weight_decay != 0
         maximize = bool(pg.get("maximize"))
         # Zero decay can use AdamW; coupled decay/maximize uses optim.adam_fused.
         coupled = not group_decoupled and (weight_decay != 0 or maximize)
@@ -672,6 +669,9 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
                         eager = (acl and getattr(fused_impl, "_is_builtin_acl_fused_adamw", False)
                                  and acl(active, float(lr), float(b0), float(b1), float(weight_decay), float(eps)))
                     if eager:
+                        if count_decay:
+                            for p, _, _, _, _ in active:
+                                p._bump_inplace_version()
                         continue
             if step_capture.active():   # a replay advances these without step()
                 if coupled:
@@ -697,9 +697,11 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
                 for (p, m, v, _, _), (new_p, new_m, new_v) in zip(
                         active, updates):  # fused_adamw keeps each input's dtype
                     if not copied:
-                        _update_preserve_dtype(p, new_p)
+                        _api._update_in_target_dtype(p, new_p, count_decay and not step_capture.active())
                         _update_preserve_dtype(m, new_m)
                         _update_preserve_dtype(v, new_v)
+                    elif count_decay:
+                        p._bump_inplace_version()
                     if p.is_stop_grad():
                         p.start_grad()
             continue
@@ -717,13 +719,13 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
                 if not was_trainable or not isinstance(g, jt.Var) or list(g.shape) != list(p.shape):
                     continue
                 param_steps[i] = int(param_steps[i]) + 1
-                _update_in_target_dtype(p, adam_update(
+                _api._update_in_target_dtype(p, adam_update(
                     p, -g if pg.get("maximize", False) else g, v, m,
                     lr=lr, eps=eps, weight_decay=weight_decay,
                     betas=(b0, b1), step=param_steps[i],
                     decoupled_weight_decay=group_decoupled,
                     torch_math=True, scalar_adamw=scalar_adamw,
-                ))
+                ), count_decay)
                 try:
                     if was_trainable and p.is_stop_grad():
                         p.start_grad()

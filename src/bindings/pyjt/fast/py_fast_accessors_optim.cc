@@ -759,9 +759,14 @@ bool optimizer_plain_type_dicts(PyTypeObject* type,
         auto* base = PyTuple_GET_ITEM(type->tp_mro, i);
         if (!PyType_Check(base)) return false;
         auto* cls = (PyTypeObject*)base;
-        if (checked.insert(cls).second
-                && (!cls->tp_dict || !optimizer_string_keys(cls->tp_dict)))
-            return false;
+        if (!checked.insert(cls).second) continue;
+#if PY_VERSION_HEX >= 0x030C0000
+        // Static builtins such as object keep their dict in interpreter state.
+        auto* dict = PyType_GetDict(cls);
+#else
+        auto* dict = cls->tp_dict;
+#endif
+        if (!dict || !optimizer_string_keys(dict)) return false;
     }
     return true;
 }
