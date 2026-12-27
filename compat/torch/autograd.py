@@ -10,22 +10,23 @@ from collections import deque
 import jittor as jt
 import numpy as np
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
+from jittor._core.hooks import _backward_grad_mode as _backward_create_graph, _tensor_hook_runner
+from jittor._runtime import step_capture as _step_capture
 from .context import get_install_context
+from ._grad_hooks import _GradHookResults
 from ._placeholder_context import _PlaceholderContext
 from . import profiler as _profiler
 from ..diagnostics import EXPECTED, swallowed
 
 
-from jittor._core.hooks import _backward_grad_mode as _backward_create_graph
-from jittor._runtime import step_capture as _step_capture
-
-
 @contextlib.contextmanager
-def _create_graph_scope(create_graph):
+def _create_graph_scope(create_graph, hook_runner=None):
     token = _backward_create_graph.set(bool(create_graph))
+    hook_token = _tensor_hook_runner.set(hook_runner)
     try:
         yield
     finally:
+        _tensor_hook_runner.reset(hook_token)
         _backward_create_graph.reset(token)
 
 
@@ -130,7 +131,6 @@ def _ensure_diff_function_outputs(ctx, result):
 
 _GRAPH_CAP_ACTIVE = getattr(jt.core, "graph_capture_active", None)
 _STATE_CAP_ACTIVE = getattr(jt.core, "_state_capture_active", None)
-_GRAD_OPTIONAL_PREPARE = getattr(jt.core, "_grad_optional_prepare", None)
 _IS_COMPLEX_DTYPE_CACHE = {}
 _NANO_STRING_TYPE = type(jt.core.NanoString("float32"))
 
@@ -195,8 +195,11 @@ def _call_record_inputs_ctx(ctx, cls, args, kw):
     nd = d.get("_non_differentiable_slots")
     if nd: out = _detach_stopped(out, nd)
     try:
-        outs = (out,) if (type(out) is _Var or isinstance(out, _Var)) else (out if isinstance(out, (tuple, list)) else (out,))
-        ctx._fwd_outputs = [(tuple(o.shape), o.dtype, (-2 if (getattr(o, "_is_meta", False) or getattr(o, "_jittor_torch_meta", False)) else o.placement_backend), o.device_id, type(o)) if (type(o) is _Var or isinstance(o, _Var)) else None for o in outs]
+        outs = out if isinstance(out, (tuple, list)) else (out,)
+        # Keep each logical device, including its index, across backward scopes.
+        ctx._fwd_outputs = [
+            (tuple(o.shape), o.dtype, o.device, type(o)) if isinstance(o, _Var) else None
+            for o in outs]
     except EXPECTED as exc:
         swallowed("torch/installers/autograd.py _call_record_inputs: outs = out if isinstance(out, (tuple, list)) else (out,)", exc)
         ctx._fwd_outputs = None
@@ -229,14 +232,9 @@ def function_grad(self, *grad_outputs):
             go = list(grad_outputs)
             for i in range(min(len(go), len(outs))):
                 if go[i] is None and outs[i] is not None:
-                    shp, raw_dt, pb, dev_id, otype = outs[i]
-                    dt = _jittor_dtype_name(raw_dt)
-                    dev = ("meta" if pb == -2 else "cpu" if pb == 0 else (f"cuda:{dev_id}" if dev_id >= 0 else "cuda") if pb in (1, 3, 4) else (("cuda" if jt.flags.use_cuda else "cpu") if pb == -1 else None))
-                    if dev is not None:
-                        with tensor_frontend(otype, device=dev):
-                            go[i] = jt.zeros(shp, dtype=dt)
-                    else:
-                        go[i] = jt.zeros(shp, dtype=dt)
+                    shp, raw_dt, device, otype = outs[i]
+                    with tensor_frontend(otype, device=device):
+                        go[i] = jt.zeros(shp, dtype=_jittor_dtype_name(raw_dt))
                     go[i].stop_grad()
             grad_outputs = tuple(go)
     requested = _backward_create_graph.get()
@@ -334,7 +332,9 @@ def _vjp_term(out, weight, *, create_graph, allow_non_scalar_none=False):
             raise RuntimeError(
                 "grad can be implicitly created only for real scalar outputs, "
                 "got %s" % out.dtype)
-        return out.sum()
+        # Core autograd already seeds a scalar root with one. Reduce
+        # higher-rank singletons so multiple VJP terms stay scalar.
+        return out if out.ndim == 0 else out.sum()
     if not isinstance(weight, jt.Var):
         raise TypeError(
             "grad_outputs must contain Tensors or None, got %s"
@@ -496,39 +496,45 @@ def grad(outputs, inputs, grad_outputs=None, retain_graph=None,
                 stacked.append(s)
         return tuple(stacked)
     gos = None if grad_outputs is None else _as_list(grad_outputs)
-    cg, prepared = bool(create_graph), False
-    eg_cm = jt.enable_grad() if jt.flags.no_grad else None
-    if eg_cm is not None: eg_cm.__enter__()
-    try:
-        loss = _build_vjp_loss(outs, gos, create_graph=cg, allow_non_scalar_none=False)
-        cb_stack = getattr(_callback_tasks, "stack", None)
-        if cb_stack is None: cb_stack = _callback_tasks.stack = []
-        callbacks = deque()
-        cb_stack.append(callbacks)
-        cg_tok = _backward_create_graph.set(cg)
-        try:
-            if _GRAD_OPTIONAL_PREPARE is not None and not cg and not (_step_capture.active() or _step_capture.tracing()):
-                gs, prepared = _GRAD_OPTIONAL_PREPARE(loss, ins, rg, False)
-            else:
-                gs = jt.core.grad_optional(loss, ins, rg)
-            while callbacks: callbacks.popleft()()
-        finally:
-            _backward_create_graph.reset(cg_tok); cb_stack.pop(); callbacks.clear()
-    finally:
-        if eg_cm is not None: eg_cm.__exit__(None, None, None)
-    if any(g is None for g in gs):
-        gs = list(gs)
-        if materialize_grads:
-            for i, value in enumerate(gs):
-                if value is None: gs[i] = _materialized_zero_like(ins[i], cg)
-        elif not allow_unused:
-            raise RuntimeError("One of the differentiated Tensors appears to not have been used in the graph. Set allow_unused=True if this is desired.")
-    if prepared: return tuple(gs)
-    gs = [g.cast(ins[i].dtype) if (g is not None and g.dtype != ins[i].dtype) else g for i, g in enumerate(gs)]
-    if not cg:
-        for i, g in enumerate(gs):
-            if isinstance(g, jt.Var):
-                g = g.detach(); g.stop_grad(); gs[i] = g
+    with jt.enable_grad():
+        loss = _build_vjp_loss(outs, gos, create_graph=bool(create_graph),
+                               allow_non_scalar_none=False)
+        hook_results = _GradHookResults(ins, create_graph)
+        with _create_graph_scope(create_graph, hook_results):
+            with _backward_callbacks():
+                if create_graph or _step_capture.active() or _step_capture.tracing():
+                    gs = list(jt.core.grad_optional(loss, ins, rg, True))
+                    prepared = False
+                else:
+                    gs, prepared = jt.core._grad_optional_prepare(
+                        loss, ins, rg, False, hook_results)
+    missing = [i for i, value in enumerate(gs) if value is None]
+    if missing and materialize_grads:
+        for i in missing:
+            gs[i] = _materialized_zero_like(ins[i], create_graph)
+    elif missing and not allow_unused:
+        raise RuntimeError(
+            "One of the differentiated Tensors appears to not have been "
+            "used in the graph. Set allow_unused=True if this is desired.")
+    # Native preparation already stopped the results (detaching aliases)
+    # when all dtypes matched. Materialized zeros are stopped above too.
+    if prepared:
+        return tuple(gs)
+    # Each public gradient has its input dtype, including promoted concat.
+    for i, gradient in enumerate(gs):
+        if gradient is None:
+            continue
+        if gradient.dtype != ins[i].dtype:
+            gradient = gradient.cast(ins[i].dtype)
+        if hook_results:
+            observed = hook_results.recover(ins[i], gradient)
+            if observed is not None:
+                gs[i] = observed
+                continue
+        if not create_graph:
+            # Clear requires_grad on a copy, preserving the caller's graph.
+            gradient = gradient.detach().stop_grad()
+        gs[i] = gradient
     return tuple(gs)
 
 

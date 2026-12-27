@@ -120,12 +120,13 @@ vector<VarPtr> grad(
     bool materialize_grads
 );
 
-// Ensure each returned leaf gradient owns an independent writable allocation
-// whenever its backing storage is shared with another gradient, another
-// consumer in the backward graph, or a pre-existing / held tensor.
-void isolate_shared_leaf_gradients(
-    vector<VarPtr>& grads,
-    int64 before_backward
+// Torch autograd.grad recovers Python hook objects by their native gradient ID.
+vector<VarPtr> grad(
+    Var* loss,
+    vector<Var*> targets,
+    bool retain_graph,
+    bool materialize_grads,
+    bool preserve_hook_results
 );
 
 // @pyjt(_any_active_grad_target)

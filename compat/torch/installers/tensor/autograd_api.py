@@ -304,6 +304,7 @@ def _backward_impl(self, gradient=None, retain_graph=None, create_graph=False, i
     _dtype_name = _DTYPE_NAME
     self_complex = _dtype_name(self.dtype).startswith("complex")
     retain_graph = bool(create_graph) if retain_graph is None else bool(retain_graph)
+    sync_roots = None
     if gradient is None:
         if self.numel() != 1:
             raise RuntimeError("grad can be implicitly created only for scalar outputs")
@@ -321,17 +322,12 @@ def _backward_impl(self, gradient=None, retain_graph=None, create_graph=False, i
         if not self_complex and grad_complex:
             raise RuntimeError(
                 "Expected real gradient for real output, got %s" % gradient.dtype)
-        grad_var = gradient
-        if tuple(grad_var.shape) != tuple(self.shape):
-            try:
-                grad_var = grad_var.broadcast(self.shape)
-            except Exception:
-                raise RuntimeError(
-                    "Tensor.backward(gradient=...) expects a gradient with "
-                    "the same shape as the tensor, got %s for a tensor of "
-                    "shape %s" % (tuple(grad_var.shape), tuple(self.shape)))
+        if tuple(gradient.shape) != tuple(self.shape):
+            raise RuntimeError(
+                "Mismatch in shape: grad_output[0] has a shape of %s and "
+                "output[0] has a shape of %s." % (tuple(gradient.shape), tuple(self.shape)))
         with _owner.jt.enable_grad():
-            grad_cast = grad_var.cast(self.dtype)
+            grad_cast = gradient.cast(self.dtype)
             if create_graph and getattr(grad_cast, "requires_grad", False):
                 self = _get_autograd_mod()._VJPSeed()(self, grad_cast)
             else:
@@ -340,6 +336,10 @@ def _backward_impl(self, gradient=None, retain_graph=None, create_graph=False, i
                 if self_complex:
                     self = (self * grad_det.conj()).real.sum()
                 else:
+                    if not create_graph:
+                        # Hooks can mutate storage backing a lazy seed. Settle both
+                        # operands without executing the synthetic product and sum.
+                        sync_roots = [self, grad_det]
                     self = (self * grad_det).sum()
     # Materialize the loss's FORWARD graph before computing gradients. A custom
     # CUDA-ext Function (3DGS rasterizer / fused-ssim) writes its outputs
@@ -355,7 +355,10 @@ def _backward_impl(self, gradient=None, retain_graph=None, create_graph=False, i
     # Qwen3 training step's forward ran twice to capture it. Nor can a
     # capture replay an extension that writes out of band anyway.
     if not _step_capture.active() and not getattr(self, "_is_meta", False):
-        _NativeVar.sync(self, weak_sync=False)
+        if sync_roots is None:
+            _NativeVar.sync(self, weak_sync=False)
+        else:
+            _owner.jt.sync(sync_roots, weak_sync=False)
     # Collect EVERY live optimizer (torch allows several at once — 3DGS uses a
     # Gaussian Adam + an exposure Adam; routing to just _current_optimizer
     # left the other's params with .grad=None -> KeyError 'grads' in step()).
@@ -466,36 +469,17 @@ def _backward_impl(self, gradient=None, retain_graph=None, create_graph=False, i
     _use_ddp_scope = (not create_graph and _owner._collectives._world_size() > 1)
     _ag_mod = _get_autograd_mod()
     _cg = bool(create_graph)
-    _cg_var = _ag_mod._backward_create_graph
-    # Distinguish unset ContextVar (None) from explicit False so ordinary
-    # Tensor.backward() establishes torch.is_grad_enabled() == False inside
-    # custom Function.backward and gradient hooks while preserving nested
-    # create_graph transitions and exception unwinding.
-    _need_cg_scope = (_cg_var.get() is not _cg)
-    _need_eg_scope = bool(_owner.jt.flags.no_grad)
     _capturing_step = _step_capture.active() or _step_capture.tracing()
 
     def _run_backward_body():
-        _cg_tok = _cg_var.set(_cg) if _need_cg_scope else None
-        try:
-            if _need_eg_scope:
-                with _owner.jt.enable_grad():
-                    if _capturing_step:
-                        grads = _owner.jt.core.grad_optional(self, leaves, retain_graph)
-                        prepared = False
-                    else:
-                        grads, prepared = _owner.jt.core._grad_optional_prepare(
-                            self, leaves, retain_graph, create_graph)
+        # Nested backward must not inherit an outer autograd.grad hook registry.
+        with _owner.jt.enable_grad(), _ag_mod._create_graph_scope(_cg):
+            if _capturing_step:
+                grads = _owner.jt.core.grad_optional(self, leaves, retain_graph)
+                prepared = False
             else:
-                if _capturing_step:
-                    grads = _owner.jt.core.grad_optional(self, leaves, retain_graph)
-                    prepared = False
-                else:
-                    grads, prepared = _owner.jt.core._grad_optional_prepare(
-                        self, leaves, retain_graph, create_graph)
-        finally:
-            if _cg_tok is not None:
-                _cg_var.reset(_cg_tok)
+                grads, prepared = _owner.jt.core._grad_optional_prepare(
+                    self, leaves, retain_graph, create_graph)
         # Flush all newly computed CUDA leaf gradients in one fused async batch
         # before per-parameter accumulation or post-accumulate hooks consume
         # them one by one (which would otherwise split backward into N tiny batches).

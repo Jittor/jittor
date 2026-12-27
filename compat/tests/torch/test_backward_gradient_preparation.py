@@ -18,6 +18,31 @@ class HalfGradient(jt.Function):
 
 
 class TestBackwardGradientPreparation:
+    def test_grad_reuses_prepared_results(self, device):
+        value = torch.tensor([2., 3.], device=device, requires_grad=True)
+        unused = torch.tensor([7.], device=device, requires_grad=True)
+        prepared = []
+        native = jt.core._grad_optional_prepare
+
+        def observe(*args):
+            gradients, ready = native(*args)
+            if ready:
+                prepared.extend(gradients)
+            return gradients, ready
+
+        with patch.object(jt.core, '_grad_optional_prepare', observe):
+            grad, missing = torch.autograd.grad(
+                value.square().sum(), (value, unused), allow_unused=True)
+        assert len(prepared) == 2 and grad is prepared[0] and missing is None
+        assert not grad.requires_grad and grad.grad_fn is None
+        np.testing.assert_array_equal(grad.cpu().numpy(), [4., 6.])
+
+    def test_grad_normalizes_unprepared_results(self, device):
+        value = torch.tensor([1., 2.], device=device, requires_grad=True)
+        grad, = torch.autograd.grad(HalfGradient.apply(value).sum(), value)
+        assert grad.dtype == value.dtype and not grad.requires_grad
+        np.testing.assert_array_equal(grad.cpu().numpy(), [2., 2.])
+
     def test_missing_target_and_stopped_gradient(self, device):
         first = torch.tensor([2., 3.], device=device, requires_grad=True)
         unused = torch.tensor([7.], device=device, requires_grad=True)
@@ -136,7 +161,10 @@ class TestBackwardGradientPreparation:
         with patch.object(step_capture, 'tracing', return_value=True), \
                 patch.object(jt.core, '_grad_optional_prepare') as native:
             value.square().sum().backward()
+            grad, = torch.autograd.grad(value.square().sum(), value)
         native.assert_not_called()
+        assert not grad.requires_grad
+        np.testing.assert_array_equal(grad.cpu().numpy(), [6.])
         assert not value.grad.requires_grad
         np.testing.assert_array_equal(value.grad.cpu().numpy(), [6.])
 
@@ -240,6 +268,21 @@ class TestBackwardGradientPreparation:
         ((x_sib[0] + y_sib[0] * 2.0) * w).sum().backward()
         x_sib.grad.zero_()
         np.testing.assert_allclose(y_sib.grad.cpu().numpy().reshape(3, 4), 2.0 * w.cpu().numpy(), atol=1e-5)
+
+    def test_passthrough_hook_preserves_only_its_own_gradient(self, device):
+        for create_graph in (False, True):
+            x = torch.ones(2, device=device, requires_grad=True)
+            y = torch.ones(2, device=device, requires_grad=True)
+            weight = torch.tensor([3., 5.], device=device)
+            seen = []
+            with x.register_hook(seen.append):
+                gx, gy = torch.autograd.grad(
+                    ((x + y) * weight).sum(), (x, y), create_graph=create_graph)
+            assert gx is seen[0]
+            assert gx.data_ptr() != gy.data_ptr()
+            with torch.no_grad():
+                gy.zero_()
+            np.testing.assert_array_equal(gx.cpu().numpy(), [3., 5.])
 
     def test_ordinary_backward_disables_grad_in_custom_function_and_hooks(self, device):
         """Astra P0-2: ordinary Tensor.backward() must establish is_grad_enabled()==False
@@ -477,27 +520,16 @@ def test_autograd_function_no_grad_detaches_returned_and_enabled_outputs():
         assert t2.requires_grad is False
 
 
-def test_autograd_grad_skips_grad_optional_prepare_during_step_capture():
-    import jittor.compat.torch.autograd as _ag_mod
-    from jittor._runtime import step_capture as _sc
+@pytest.mark.parametrize("phase", ["active", "tracing"])
+def test_autograd_grad_skips_grad_optional_prepare_during_step_capture(phase):
+    from jittor._runtime import step_capture
 
-    called = []
-    orig_prep = _ag_mod._GRAD_OPTIONAL_PREPARE
-    orig_active = _sc.active
-    try:
-        def _spy(*args, **kwargs):
-            called.append(True)
-            return orig_prep(*args, **kwargs)
-
-        _ag_mod._GRAD_OPTIONAL_PREPARE = _spy
-        _sc.active = lambda: True
-        x = torch.randn(4, requires_grad=True)
+    x = torch.randn(4, requires_grad=True)
+    with patch.object(jt.core, "_grad_optional_prepare", wraps=jt.core._grad_optional_prepare) as prepare, \
+            patch.object(step_capture, phase, return_value=True):
         (g,) = torch.autograd.grad((x * x).sum(), (x,))
-        assert called == []
-        assert torch.allclose(g, 2.0 * x.detach())
-    finally:
-        _ag_mod._GRAD_OPTIONAL_PREPARE = orig_prep
-        _sc.active = orig_active
+    prepare.assert_not_called()
+    assert torch.allclose(g, 2.0 * x.detach())
 
 
 def test_autograd_function_frozen_identity_does_not_alias_caller():
@@ -594,6 +626,37 @@ def test_autograd_grad_vjp_validates_meta_device_mismatch_and_unused_aux_grad():
             assert g1_info[0] == dev
             assert g2_info == (dev, False)
             assert g3_info == ("meta", False)
+
+
+def test_unused_auxiliary_gradient_preserves_explicit_device():
+    # Keep backward on the CPU and create the unused output elsewhere.
+    if getattr(jt.compiler, "has_acl", False):
+        aux_device = "npu:0"
+    elif torch.cuda.is_available():
+        aux_device = "cuda:0"
+    else:
+        aux_device = "meta"
+    seen = []
+
+    class WithAux(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x):
+            return x * 2, torch.empty(3, dtype=x.dtype, device=aux_device)
+
+        @staticmethod
+        def backward(ctx, grad, unused):
+            seen.append(unused)
+            return grad * 2
+
+    with jt.flag_scope(use_cuda=0):
+        x = torch.ones(3, device="cpu", requires_grad=True)
+        primary, auxiliary = WithAux.apply(x)
+        torch.autograd.grad(primary.sum(), x)
+        assert len(seen) == 1
+        assert seen[0].device == auxiliary.device == torch.device(aux_device)
+        assert not seen[0].requires_grad
+        if aux_device != "meta":
+            np.testing.assert_array_equal(seen[0].cpu().numpy(), np.zeros(3))
 
 
 def test_autograd_function_namedtuple_output_grad_and_no_grad():

@@ -313,6 +313,34 @@ class TestAutogradGradAPI(Base):
             self.ac(g.numpy(), w0 * 2 * x0, atol=1e-5, msg=f"vjp {dev}")
         both_devices(body)
 
+    def test_backward_through_permutation_with_explicit_seed(self):
+        def body(dev):
+            values = np.arange(12, dtype=np.float32).reshape(2, 2, 3)
+            x = torch.tensor(values, device=dev, requires_grad=True)
+            out = (x * x).transpose(1, 2)
+            seed = torch.tensor(values + 1, device=dev).transpose(1, 2)
+            out.backward(seed, retain_graph=True)
+            self.ac(out.detach().cpu().numpy(), (values ** 2).transpose(0, 2, 1))
+            self.ac(x.grad.cpu().numpy(), 2 * values * (values + 1))
+            out.backward(seed + 1)
+            self.ac(x.grad.cpu().numpy(), 2 * values * (2 * values + 3))
+        both_devices(body)
+
+    def test_backward_materializes_lazy_seed_before_hooks(self):
+        buf = np.array([1., 2.], dtype=np.float32)
+
+        def overwrite_source(grad):
+            buf.fill(0)
+            return grad
+
+        with jt.flag_scope(use_cuda=0, lazy_execution=1, auto_flush_ops=0):
+            x = torch.ones(2, device="cpu", requires_grad=True)
+            seed = torch.from_numpy(buf) * 2
+            x.register_hook(overwrite_source)
+            x.backward(seed)
+            np.testing.assert_array_equal(buf, [0., 0.])
+            np.testing.assert_array_equal(x.grad.numpy(), [2., 4.])
+
     def test_backward_sets_grad(self):
         # torch-style: loss.backward() then read leaf .grad (no optimizer leaf path).
         x0 = np.random.RandomState(13).randn(4).astype("float32")
@@ -322,6 +350,20 @@ class TestAutogradGradAPI(Base):
             (x * x).sum().backward()
             self.assertIsNotNone(getattr(x, "grad", None), f"x.grad set {dev}")
             self.ac(x.grad.numpy(), 2 * x0, atol=1e-5, msg=f"backward grad {dev}")
+        both_devices(body)
+
+    def test_backward_rejects_broadcastable_gradient(self):
+        def body(dev):
+            x = torch.ones(2, 3, device=dev, requires_grad=True)
+            y = x.transpose(0, 1)
+            for shape in [(), (2,), (1, 2), (3, 1)]:
+                with self.subTest(device=dev, shape=shape):
+                    with self.assertRaisesRegex(RuntimeError, "Mismatch in shape"):
+                        y.backward(torch.ones(shape, device=dev))
+                    self.assertIsNone(x.grad)
+            # A rejected seed must leave the graph usable.
+            y.backward(torch.ones_like(y))
+            self.ac(x.grad.cpu().numpy(), np.ones((2, 3)))
         both_devices(body)
 
 

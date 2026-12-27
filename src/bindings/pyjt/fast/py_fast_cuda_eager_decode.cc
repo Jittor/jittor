@@ -337,34 +337,6 @@ PyObject* cuda_eager_compare(PyObject* x, PyObject* y, int op_id) {
 #endif
 }
 
-PyObject* cuda_eager_var_std(PyObject* x, int dim, double correction, bool keepdim, bool take_sqrt) {
-#if defined(IS_CUDA) && !defined(IS_COREX)
-    Var* xv = nullptr;
-    int dev_id = -1;
-    if (!can_eager_cuda_var(x, xv, dev_id) || xv->dtype() != ns_float32) return none();
-    int nd = (int)xv->shape.size();
-    if (nd < 2) return none();
-    if (dim < 0) dim += nd;
-    if (dim != nd - 1) return none();
-    int64 width = xv->shape[nd - 1];
-    if (width < 2 || (double)width <= correction) return none();
-    int64 rows = xv->num / width;
-    NanoVector out_shape;
-    for (int i = 0; i < nd - 1; ++i) out_shape.push_back(xv->shape[i]);
-    if (keepdim) out_shape.push_back(1);
-    EagerCudaLaunchScope launch(dev_id);
-    VarPtr out = alloc_cuda_var(out_shape, ns_float32, dev_id, out_shape.size() == 0);
-    cuda_fast_var_std_lastdim_f32(
-        static_cast<const float*>(xv->mem_ptr),
-        static_cast<float*>(out->mem_ptr),
-        rows, width, static_cast<float>(correction), take_sqrt ? 1 : 0);
-    return wrap_like(x, new VarHolder(std::move(out)));
-#else
-    (void)x; (void)dim; (void)correction; (void)keepdim; (void)take_sqrt;
-    return none();
-#endif
-}
-
 PyObject* cuda_eager_prod(PyObject* x, int dim, bool keepdim) {
 #if defined(IS_CUDA) && !defined(IS_COREX)
     Var* xv = nullptr;
@@ -388,210 +360,6 @@ PyObject* cuda_eager_prod(PyObject* x, int dim, bool keepdim) {
     return wrap_like(x, new VarHolder(std::move(out)));
 #else
     (void)x; (void)dim; (void)keepdim;
-    return none();
-#endif
-}
-
-PyObject* cuda_eager_minmax_dim(PyObject* x, int dim, bool keepdim, bool is_min) {
-#if defined(IS_CUDA) && !defined(IS_COREX)
-    Var* xv = nullptr;
-    int dev_id = -1;
-    if (!can_eager_cuda_var(x, xv, dev_id) || xv->dtype() != ns_float32) return none();
-    int nd = (int)xv->shape.size();
-    if (nd < 2) return none();
-    if (dim < 0) dim += nd;
-    if (dim != nd - 1) return none();
-    int64 width = xv->shape[nd - 1];
-    int64 rows = xv->num / width;
-    if (width < 1 || width > 2048 || rows < 8) return none();
-    NanoVector out_shape;
-    for (int i = 0; i < nd - 1; ++i) out_shape.push_back(xv->shape[i]);
-    if (keepdim) out_shape.push_back(1);
-    EagerCudaLaunchScope launch(dev_id);
-    VarPtr vals = alloc_cuda_var(out_shape, ns_float32, dev_id, out_shape.size() == 0);
-    VarPtr idxs = alloc_cuda_var(out_shape, ns_int64, dev_id, out_shape.size() == 0);
-    cuda_fast_arg_reduce_lastdim_f32(
-        static_cast<const float*>(xv->mem_ptr),
-        static_cast<float*>(vals->mem_ptr),
-        static_cast<int64_t*>(idxs->mem_ptr),
-        rows, width, is_min ? 1 : 0);
-    PyObject* py_val = wrap_like(x, new VarHolder(std::move(vals)));
-    if (!py_val) return nullptr;
-    PyObject* py_idx = wrap_like(x, new VarHolder(std::move(idxs)));
-    if (!py_idx) { Py_DECREF(py_val); return nullptr; }
-    PyObject* tup = PyTuple_New(2);
-    PyTuple_SET_ITEM(tup, 0, py_val);
-    PyTuple_SET_ITEM(tup, 1, py_idx);
-    return tup;
-#else
-    (void)x; (void)dim; (void)keepdim; (void)is_min;
-    return none();
-#endif
-}
-
-PyObject* cuda_eager_scan(PyObject* x, int dim, bool is_prod) {
-#if defined(IS_CUDA) && !defined(IS_COREX)
-    if (save_mem || profiler_enable || step_trace_active()) return none();
-    Var* xv = nullptr;
-    int dev_id = -1;
-    if (!can_eager_cuda_var(x, xv, dev_id)) return none();
-    const NanoString dt = xv->dtype();
-    if (dt != ns_float32 && dt != ns_float16 && dt != ns_bfloat16) return none();
-    if (dt != ns_float32 && amp_reg) return none();
-    int nd = (int)xv->shape.size();
-    if (nd == 0) return none();
-    if (dim < 0) dim += nd;
-    if (dim < 0 || dim >= nd) return none();
-    int64 outer = 1, inner = 1;
-    for (int i = 0; i < dim; ++i) outer *= xv->shape[i];
-    int64 dim_size = xv->shape[dim];
-    for (int i = dim + 1; i < nd; ++i) inner *= xv->shape[i];
-    if (dim_size > 2048 || (inner == 1 && outer < 8 && dim_size > 256)) return none();
-    EagerCudaLaunchScope launch(dev_id);
-    VarPtr out = alloc_cuda_var(xv->shape, dt, dev_id);
-    if (dt == ns_float32) {
-        cuda_fast_scan_f32(
-            static_cast<const float*>(xv->mem_ptr),
-            static_cast<float*>(out->mem_ptr),
-            outer, dim_size, inner, is_prod ? 1 : 0);
-    } else {
-        cuda_fast_scan_16f(
-            xv->mem_ptr, out->mem_ptr,
-            outer, dim_size, inner, is_prod ? 1 : 0, dt == ns_bfloat16 ? 1 : 0);
-    }
-    return wrap_like(x, new VarHolder(std::move(out)));
-#elif defined(IS_ACL)
-    if (is_prod || amp_reg || save_mem || profiler_enable || step_trace_active()
-            || !runtime_use_cuda() || accelerator_backend_id() != BackendId::Acl)
-        return none();
-    Var* xv = nullptr;
-    int dev_id = -1;
-    if (!can_eager_cuda_var(x, xv, dev_id)) return none();
-    const NanoString dt = xv->dtype();
-    if (dt != ns_float32 && dt != ns_float16 && dt != ns_bfloat16) return none();
-    if (dt == ns_bfloat16 && !acl_soc_supports_bfloat16()) return none();
-    if (xv->placement.explicit_backend && xv->placement.device.backend != BackendId::Acl)
-        return none();
-    int nd = static_cast<int>(xv->shape.size());
-    if (nd < 1 || nd > 8) return none();
-    if (dim < 0) dim += nd;
-    if (dim < 0 || dim >= nd) return none();
-    VarPtr out;
-    {
-        FastEagerCudaScope scope(dev_id, true);
-        out = alloc_cuda_var(xv->shape, dt, dev_id, false);
-        if (!acl_eager_cumsum(xv, dim, out.ptr)) return none();
-    }
-    return wrap_like(x, new VarHolder(std::move(out)));
-#else
-    (void)x; (void)dim; (void)is_prod;
-    return none();
-#endif
-}
-
-PyObject* cuda_eager_cross_entropy(PyObject* x, PyObject* target, PyObject* weight,
-    bool has_ignore, int64 ignore_idx, int red_mode) {
-#if defined(IS_CUDA) && !defined(IS_COREX)
-    Var* xv = nullptr;
-    Var* tv = nullptr;
-    int dev_x = -1, dev_t = -1;
-    if (!can_eager_cuda_var(x, xv, dev_x) || !can_eager_cuda_var(target, tv, dev_t, false)) return none();
-    if (dev_x != dev_t || xv->dtype() != ns_float32) return none();
-    if (xv->shape.size() != 2 || tv->shape.size() != 1 || tv->shape[0] != xv->shape[0]) return none();
-    int t_i64 = (tv->dtype() == ns_int64) ? 1 : ((tv->dtype() == ns_int32) ? 0 : -1);
-    if (t_i64 < 0) return none();
-    const float* wp = nullptr;
-    if (weight != Py_None) {
-        Var* wv = nullptr;
-        int dev_w = -1;
-        if (!can_eager_cuda_var(weight, wv, dev_w, false) || dev_w != dev_x
-                || wv->dtype() != ns_float32 || wv->shape.size() != 1 || wv->shape[0] != xv->shape[1])
-            return none();
-        wp = static_cast<const float*>(wv->mem_ptr);
-    }
-    int64 N = xv->shape[0], C = xv->shape[1];
-    EagerCudaLaunchScope launch(dev_x);
-    NanoVector out_shape = (red_mode == 0) ? NanoVector{N} : NanoVector{};
-    VarPtr out = alloc_cuda_var(out_shape, ns_float32, dev_x, red_mode != 0);
-    Allocator* talloc = get_allocator(Device{BackendId::Cuda, dev_x}, true);
-    Allocation tmp_l(talloc, red_mode != 0 ? (size_t)N * sizeof(float) : 0);
-    Allocation tmp_w(talloc, red_mode != 0 ? (size_t)N * sizeof(float) : 0);
-    float* tl = red_mode != 0 ? static_cast<float*>(tmp_l.ptr) : nullptr;
-    float* tw = red_mode != 0 ? static_cast<float*>(tmp_w.ptr) : nullptr;
-    cuda_fast_cross_entropy_f32(
-        static_cast<const float*>(xv->mem_ptr), tv->mem_ptr, t_i64, wp,
-        static_cast<float*>(out->mem_ptr), tl, tw,
-        N, C, has_ignore ? 1 : 0, ignore_idx, red_mode, device_index_fault());
-    return wrap_like(x, new VarHolder(std::move(out)));
-#else
-    (void)x; (void)target; (void)weight; (void)has_ignore; (void)ignore_idx; (void)red_mode;
-    return none();
-#endif
-}
-
-PyObject* cuda_eager_nll_loss(PyObject* x, PyObject* target, PyObject* weight,
-    int64 ignore_idx, int red_mode) {
-#if defined(IS_CUDA) && !defined(IS_COREX)
-    Var* xv = nullptr;
-    Var* tv = nullptr;
-    int dev_x = -1, dev_t = -1;
-    if (!can_eager_cuda_var(x, xv, dev_x) || !can_eager_cuda_var(target, tv, dev_t, false)) return none();
-    if (dev_x != dev_t || xv->dtype() != ns_float32) return none();
-    if (xv->shape.size() != 2 || tv->shape.size() != 1 || tv->shape[0] != xv->shape[0]) return none();
-    int t_i64 = (tv->dtype() == ns_int64) ? 1 : ((tv->dtype() == ns_int32) ? 0 : -1);
-    if (t_i64 < 0) return none();
-    const float* wp = nullptr;
-    if (weight != Py_None) {
-        Var* wv = nullptr;
-        int dev_w = -1;
-        if (!can_eager_cuda_var(weight, wv, dev_w, false) || dev_w != dev_x
-                || wv->dtype() != ns_float32 || wv->shape.size() != 1 || wv->shape[0] != xv->shape[1])
-            return none();
-        wp = static_cast<const float*>(wv->mem_ptr);
-    }
-    int64 N = xv->shape[0], C = xv->shape[1];
-    EagerCudaLaunchScope launch(dev_x);
-    NanoVector out_shape = (red_mode == 0) ? NanoVector{N} : NanoVector{};
-    VarPtr out = alloc_cuda_var(out_shape, ns_float32, dev_x, red_mode != 0);
-    Allocator* talloc = get_allocator(Device{BackendId::Cuda, dev_x}, true);
-    Allocation tmp_l(talloc, red_mode != 0 ? (size_t)N * sizeof(float) : 0);
-    Allocation tmp_w(talloc, red_mode != 0 ? (size_t)N * sizeof(float) : 0);
-    float* tl = red_mode != 0 ? static_cast<float*>(tmp_l.ptr) : nullptr;
-    float* tw = red_mode != 0 ? static_cast<float*>(tmp_w.ptr) : nullptr;
-    cuda_fast_nll_loss_f32(
-        static_cast<const float*>(xv->mem_ptr), tv->mem_ptr, t_i64, wp,
-        static_cast<float*>(out->mem_ptr), tl, tw,
-        N, C, ignore_idx, red_mode, device_index_fault());
-    return wrap_like(x, new VarHolder(std::move(out)));
-#else
-    (void)x; (void)target; (void)weight; (void)ignore_idx; (void)red_mode;
-    return none();
-#endif
-}
-
-PyObject* cuda_eager_bce_with_logits(PyObject* x, PyObject* target, int red_mode) {
-#if defined(IS_CUDA) && !defined(IS_COREX)
-    Var* xv = nullptr;
-    Var* tv = nullptr;
-    int dev_x = -1, dev_t = -1;
-    if (!can_eager_cuda_var(x, xv, dev_x) || !can_eager_cuda_var(target, tv, dev_t)) return none();
-    if (dev_x != dev_t || xv->dtype() != ns_float32 || tv->dtype() != ns_float32) return none();
-    if (xv->shape != tv->shape) return none();
-    EagerCudaLaunchScope launch(dev_x);
-    NanoVector out_shape = (red_mode == 0) ? xv->shape : NanoVector{};
-    VarPtr out = alloc_cuda_var(out_shape, ns_float32, dev_x, red_mode != 0);
-    int n_blocks = (int)std::min<int64>(std::max<int64>((xv->num + 255) / 256, 1), 256);
-    Allocator* talloc = get_allocator(Device{BackendId::Cuda, dev_x}, true);
-    Allocation tmp_p(talloc, red_mode != 0 ? (size_t)n_blocks * sizeof(float) : 0);
-    float* part = red_mode != 0 ? static_cast<float*>(tmp_p.ptr) : nullptr;
-    cuda_fast_bce_with_logits_f32(
-        static_cast<const float*>(xv->mem_ptr),
-        static_cast<const float*>(tv->mem_ptr),
-        static_cast<float*>(out->mem_ptr),
-        part, xv->num, n_blocks, red_mode);
-    return wrap_like(x, new VarHolder(std::move(out)));
-#else
-    (void)x; (void)target; (void)red_mode;
     return none();
 #endif
 }
@@ -795,41 +563,6 @@ PyObject* cuda_eager_silu(PyObject* x) {
 #endif
 }
 
-PyObject* cuda_eager_cumminmax(PyObject* x, int dim, bool is_min) {
-#if defined(IS_CUDA) && !defined(IS_COREX)
-    Var* xv = nullptr;
-    int dev_id = -1;
-    if (!can_eager_cuda_var(x, xv, dev_id) || xv->dtype() != ns_float32) return none();
-    int nd = (int)xv->shape.size();
-    if (nd == 0) return none();
-    if (dim < 0) dim += nd;
-    if (dim < 0 || dim >= nd) return none();
-    int64 outer = 1, inner = 1;
-    for (int i = 0; i < dim; ++i) outer *= xv->shape[i];
-    int64 dim_size = xv->shape[dim];
-    for (int i = dim + 1; i < nd; ++i) inner *= xv->shape[i];
-    EagerCudaStreamScope stream_scope(dev_id);
-    VarPtr vals = alloc_cuda_var(xv->shape, ns_float32, dev_id);
-    VarPtr idxs = alloc_cuda_var(xv->shape, ns_int64, dev_id);
-    cuda_fast_cumminmax_f32(
-        static_cast<const float*>(xv->mem_ptr),
-        static_cast<float*>(vals->mem_ptr),
-        static_cast<int64_t*>(idxs->mem_ptr),
-        outer, dim_size, inner, is_min ? 1 : 0);
-    PyObject* py_val = wrap_like(x, new VarHolder(std::move(vals)));
-    if (!py_val) return nullptr;
-    PyObject* py_idx = wrap_like(x, new VarHolder(std::move(idxs)));
-    if (!py_idx) { Py_DECREF(py_val); return nullptr; }
-    PyObject* tup = PyTuple_New(2);
-    PyTuple_SET_ITEM(tup, 0, py_val);
-    PyTuple_SET_ITEM(tup, 1, py_idx);
-    return tup;
-#else
-    (void)x; (void)dim; (void)is_min;
-    return none();
-#endif
-}
-
 PyObject* cuda_eager_histc(PyObject* x, int64 bins, double min_val, double max_val) {
 #if defined(IS_CUDA) && !defined(IS_COREX)
     Var* xv = nullptr;
@@ -845,40 +578,6 @@ PyObject* cuda_eager_histc(PyObject* x, int64 bins, double min_val, double max_v
     return wrap_like(x, new VarHolder(std::move(out)));
 #else
     (void)x; (void)bins; (void)min_val; (void)max_val;
-    return none();
-#endif
-}
-
-PyObject* cuda_eager_dot(PyObject* a, PyObject* b) {
-#if defined(IS_CUDA) && !defined(IS_COREX)
-    Var* av = nullptr;
-    Var* bv = nullptr;
-    int dev_a = -1, dev_b = -1;
-    if (!can_eager_cuda_var(a, av, dev_a) || !can_eager_cuda_var(b, bv, dev_b)) return none();
-    if (dev_a != dev_b || av->dtype() != bv->dtype()) return none();
-    int dt_id = eager_fp_dtype_id(av->dtype());
-    if (dt_id < 0 || av->shape.size() != 1 || bv->shape.size() != 1 || av->shape[0] != bv->shape[0])
-        return none();
-    int64 n = av->shape[0];
-    if (n <= 0) return none();
-    EagerCudaStreamScope stream_scope(dev_a);
-    VarPtr out = alloc_cuda_var({}, av->dtype(), dev_a, true);
-    int64 elems_per_block = (dt_id == 0) ? 1024 : 512;
-    int n_blocks = (int)std::min<int64>(std::max<int64>((n + elems_per_block - 1) / elems_per_block, 1), 256);
-    Allocator* talloc = get_allocator(Device{BackendId::Cuda, dev_a}, true);
-    Allocation tmp_p(talloc, (size_t)n_blocks * sizeof(float));
-    float* part = static_cast<float*>(tmp_p.ptr);
-    if (dt_id == 0) {
-        cuda_fast_dot_f32(
-            static_cast<const float*>(av->mem_ptr),
-            static_cast<const float*>(bv->mem_ptr),
-            static_cast<float*>(out->mem_ptr), part, n, n_blocks);
-    } else {
-        cuda_fast_dot_16f(av->mem_ptr, bv->mem_ptr, out->mem_ptr, part, n, n_blocks, dt_id == 2 ? 1 : 0);
-    }
-    return wrap_like(a, new VarHolder(std::move(out)));
-#else
-    (void)a; (void)b;
     return none();
 #endif
 }
@@ -3495,83 +3194,6 @@ PyObject* fast_sdpa_decode(PyObject* q, PyObject* k, PyObject* v, PyObject* attn
 #endif
 }
 
-PyObject* cuda_eager_gather_rows_2d(PyObject* x_obj, PyObject* idx_obj, bool leading_none) {
-#if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
-    if (!runtime_flag_no_grad() || amp_reg || keep_graph || save_mem || profiler_enable
-            || !is_var(x_obj) || !is_var(idx_obj)
-            || !fast_mean_nvrtc_available())
-        Py_RETURN_NONE;
-    Var* x = GET_RAW_PTR(VarHolder, x_obj)->var;
-    Var* idx = GET_RAW_PTR(VarHolder, idx_obj)->var;
-    if (x->dtype() != ns_float32 || x->shape.size() != 2 || idx->shape.size() != 1)
-        Py_RETURN_NONE;
-    const NanoString idt = idx->dtype();
-    if (idt != ns_int64 && idt != ns_int32) Py_RETURN_NONE;
-    const int64 N = x->shape[0];
-    const int64 E = idx->shape[0];
-    const int64 C = x->shape[1];
-    if (E > 0 && (N <= 0 || C <= 0)) Py_RETURN_NONE;
-    Var* xr = unwrap_ready_cuda_view(x);
-    Var* ir = unwrap_ready_cuda_view(idx);
-    if (!xr || !ir) Py_RETURN_NONE;
-    NanoVector out_shape;
-    if (leading_none) out_shape.push_back_check_overflow(1);
-    out_shape.push_back_check_overflow(E);
-    out_shape.push_back_check_overflow(C);
-    Var* inputs[] = {xr, ir};
-    const int64 packed_n = (N << 1) | (idt == ns_int32 ? 1 : 0);
-    auto out = try_eager_cuda_code(out_shape, ns_float32, inputs, 2,
-        {run_eager_gather_rows_2d_f32, C, packed_n}, "cuda_eager_gather_rows");
-    if (!out) Py_RETURN_NONE;
-    return make_py_var_typed(Py_TYPE(x_obj), move(out), false);
-#else
-    (void)x_obj; (void)idx_obj; (void)leading_none;
-    Py_RETURN_NONE;
-#endif
-}
-
-PyObject* cuda_eager_gather_pairs_2d(PyObject* x_obj, PyObject* idx0_obj, PyObject* idx1_obj,
-                                     bool trailing_none) {
-#if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
-    if (!runtime_flag_no_grad() || amp_reg || keep_graph || save_mem || profiler_enable
-            || !is_var(x_obj) || !is_var(idx0_obj) || !is_var(idx1_obj)
-            || !fast_mean_nvrtc_available())
-        Py_RETURN_NONE;
-    Var* x = GET_RAW_PTR(VarHolder, x_obj)->var;
-    Var* i0 = GET_RAW_PTR(VarHolder, idx0_obj)->var;
-    Var* i1 = GET_RAW_PTR(VarHolder, idx1_obj)->var;
-    if (x->dtype() != ns_float32 || x->shape.size() != 2
-            || i0->shape.size() != 1 || i1->shape.size() != 1
-            || i0->shape[0] != i1->shape[0])
-        Py_RETURN_NONE;
-    const NanoString d0 = i0->dtype(), d1 = i1->dtype();
-    if ((d0 != ns_int64 && d0 != ns_int32) || (d1 != ns_int64 && d1 != ns_int32))
-        Py_RETURN_NONE;
-    const int64 N = x->shape[0];
-    const int64 K = x->shape[1];
-    const int64 E = i0->shape[0];
-    if (E > 0 && (N <= 0 || K <= 0)) Py_RETURN_NONE;
-    Var* xr = unwrap_ready_cuda_view(x);
-    Var* i0r = unwrap_ready_cuda_view(i0);
-    Var* i1r = unwrap_ready_cuda_view(i1);
-    if (!xr || !i0r || !i1r) Py_RETURN_NONE;
-    NanoVector out_shape;
-    out_shape.push_back_check_overflow(E);
-    if (trailing_none) out_shape.push_back_check_overflow(1);
-    Var* inputs[] = {xr, i0r, i1r};
-    const int64 packed_n = (N << 1) | (d0 == ns_int32 ? 1 : 0);
-    const int64 packed_k = (K << 1) | (d1 == ns_int32 ? 1 : 0);
-    auto out = try_eager_cuda_code(out_shape, ns_float32, inputs, 3,
-        {run_eager_gather_pairs_2d_f32, packed_n, packed_k},
-        "cuda_eager_gather_pairs");
-    if (!out) Py_RETURN_NONE;
-    return make_py_var_typed(Py_TYPE(x_obj), move(out), false);
-#else
-    (void)x_obj; (void)idx0_obj; (void)idx1_obj; (void)trailing_none;
-    Py_RETURN_NONE;
-#endif
-}
-
 PyObject* cuda_eager_index_add_inplace(PyObject* x_obj, int dim, PyObject* idx_obj,
                                        PyObject* src_obj, double alpha) {
 #if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
@@ -3935,77 +3557,6 @@ PyObject* cuda_upload_packed_slices_i64(PyObject* arr_obj, PyObject* bounds_obj,
     return res;
 #else
     (void)arr_obj; (void)bounds_obj; (void)tensor_type; (void)dev_id;
-    Py_RETURN_NONE;
-#endif
-}
-
-PyObject* cuda_eager_gather(PyObject* x_obj, int dim, PyObject* idx_obj) {
-#if (defined(IS_CUDA) && !defined(IS_COREX)) || defined(IS_ACL)
-    const BackendId accel_backend = accelerator_backend_id();
-    if (amp_reg || save_mem || profiler_enable || step_trace_active()
-            || !is_fast_eager_accel_backend(accel_backend))
-        Py_RETURN_NONE;
-    Var* x = nullptr;
-    Var* idx = nullptr;
-    int x_dev = -1;
-    int idx_dev = -1;
-    if (!can_eager_cuda_var(x_obj, x, x_dev, true)
-            || !can_eager_cuda_var(idx_obj, idx, idx_dev, false)
-            || x_dev != idx_dev || x_dev < 0 || x_dev >= 64)
-        Py_RETURN_NONE;
-    if ((x->placement.explicit_backend && x->placement.device.backend != accel_backend)
-            || (idx->placement.explicit_backend && idx->placement.device.backend != accel_backend))
-        Py_RETURN_NONE;
-    const NanoString idt = idx->dtype();
-    if (idt != ns_int32 && idt != ns_int64) Py_RETURN_NONE;
-    const int eb = static_cast<int>(x->dsize());
-    if (eb != 1 && eb != 2 && eb != 4 && eb != 8) Py_RETURN_NONE;
-    const int ndim = static_cast<int>(x->shape.size());
-    if (ndim < 1 || static_cast<int>(idx->shape.size()) != ndim) Py_RETURN_NONE;
-#ifdef IS_ACL
-    if (accel_backend == BackendId::Acl) {
-        if (ndim > 8) Py_RETURN_NONE;
-        const NanoString xdt = x->dtype();
-        if (xdt != ns_float32 && xdt != ns_float16 && xdt != ns_bfloat16
-                && xdt != ns_int32 && xdt != ns_int64 && xdt != ns_int16
-                && xdt != ns_int8 && xdt != ns_uint8 && xdt != ns_bool)
-            Py_RETURN_NONE;
-        if (xdt == ns_bfloat16 && !acl_soc_supports_bfloat16())
-            Py_RETURN_NONE;
-    }
-#endif
-    if (dim < 0) dim += ndim;
-    if (dim < 0 || dim >= ndim || x->shape[dim] <= 0) Py_RETURN_NONE;
-    int64_t outer = 1, inner = 1;
-    for (int a = 0; a < ndim; ++a) {
-        if (a != dim && idx->shape[a] != x->shape[a]) Py_RETURN_NONE;
-        if (a < dim) outer *= x->shape[a];
-        else if (a > dim) inner *= x->shape[a];
-    }
-
-    VarPtr out;
-    {
-        FastEagerCudaScope scope(x_dev, true);
-        out = alloc_cuda_var(idx->shape, x->dtype(), x_dev, false);
-        StepTraceDirectOpScope trace("cuda_fast_gather", x_dev, out->size);
-#if defined(IS_CUDA) && !defined(IS_COREX)
-        if (accel_backend == BackendId::Cuda) {
-            cuda_fast_gather(
-                x->mem_ptr, idx->mem_ptr, out->mem_ptr,
-                outer, x->shape[dim], idx->shape[dim], inner,
-                idt == ns_int64 ? 1 : 0, eb, dim, device_index_fault());
-        }
-#endif
-#ifdef IS_ACL
-        if (accel_backend == BackendId::Acl) {
-            if (!acl_eager_gather(x, dim, idx, out.ptr))
-                Py_RETURN_NONE;
-        }
-#endif
-    }
-    return make_py_var_typed(Py_TYPE(x_obj), move(out), false);
-#else
-    (void)x_obj; (void)dim; (void)idx_obj;
     Py_RETURN_NONE;
 #endif
 }
@@ -4620,7 +4171,7 @@ PyObject* fast_functional_call(PyObject* state, PyObject* const* args,
     if (n >= 1 && is_plain_compat_var(args[0], ttype, ptype)
             && !has_blocking_torch_wrapper_state(args[0])) {
         {
-            if constexpr (Kind == FOP_DROPOUT) {
+            if (Kind == FOP_DROPOUT) {
                 // Exact PyTorch signature: dropout(input, p=0.5, training=True, inplace=False)
                 double p = 0.5;
                 int training = 1;
@@ -4661,7 +4212,7 @@ PyObject* fast_functional_call(PyObject* state, PyObject* const* args,
                     Py_INCREF(args[0]);
                     return args[0];
                 }
-            } else if constexpr (Kind == FOP_RELU) {
+            } else if (Kind == FOP_RELU) {
                 bool inplace = false;
                 bool has_inplace = (n >= 2);
                 bool ok = (n <= 2);
@@ -4715,7 +4266,7 @@ PyObject* fast_functional_call(PyObject* state, PyObject* const* args,
                         return to_py_object<VarHolder*>(new VarHolder(make_relu_u(xh->grad_input(), ns_relu)));
                     }
                 }
-            } else if constexpr (Kind == FOP_SILU) {
+            } else if (Kind == FOP_SILU) {
                 bool inplace = false;
                 bool has_inplace = (n >= 2);
                 bool ok = (n <= 2);
@@ -4790,7 +4341,7 @@ PyObject* fast_functional_call(PyObject* state, PyObject* const* args,
                         }
                     }
                 }
-            } else if constexpr (Kind == FOP_GELU) {
+            } else if (Kind == FOP_GELU) {
                 bool is_tanh = false;
                 bool has_approx = (n >= 2);
                 bool ok = (n <= 2);
@@ -4881,7 +4432,7 @@ PyObject* fast_functional_call(PyObject* state, PyObject* const* args,
                         }
                     }
                 }
-            } else if constexpr (Kind == FOP_SOFTMAX || Kind == FOP_LOG_SOFTMAX) {
+            } else if (Kind == FOP_SOFTMAX || Kind == FOP_LOG_SOFTMAX) {
                 bool has_dim = (n >= 2);
                 bool has_stacklevel = (n >= 3);
                 bool has_dtype = (n >= 4);
@@ -4916,7 +4467,7 @@ PyObject* fast_functional_call(PyObject* state, PyObject* const* args,
                     bool dim_ok = false;
                     if (dt_ok) {
                         if (!dim_obj) {
-                            if constexpr (Kind == FOP_SOFTMAX) {
+                            if (Kind == FOP_SOFTMAX) {
                                 dim = nd - 1;
                                 dim_ok = (nd > 0);
                             } else {
@@ -4924,7 +4475,7 @@ PyObject* fast_functional_call(PyObject* state, PyObject* const* args,
                                 dim_ok = (nd > 0);
                             }
                         } else if (dim_obj == Py_None) {
-                            if constexpr (Kind == FOP_LOG_SOFTMAX) {
+                            if (Kind == FOP_LOG_SOFTMAX) {
                                 dim = (nd == 0 || nd == 1 || nd == 3) ? 0 : 1;
                                 dim_ok = (nd > 0);
                             }
@@ -5003,7 +4554,7 @@ PyObject* fast_functional_call(PyObject* state, PyObject* const* args,
                             make_fsm(sm_in, static_cast<int>(dim), Kind == FOP_LOG_SOFTMAX)));
                     }
                 }
-            } else if constexpr (Kind == FOP_RMS_NORM) {
+            } else if (Kind == FOP_RMS_NORM) {
                 // F.rms_norm(input, normalized_shape, weight=None, eps=None)
                 PyObject* shape_obj = (n >= 2) ? args[1] : nullptr;
                 bool has_weight = (n >= 3);
@@ -5154,7 +4705,7 @@ PyObject* fast_functional_call(PyObject* state, PyObject* const* args,
                         }
                     }
                 }
-            } else if constexpr (Kind == FOP_LAYER_NORM) {
+            } else if (Kind == FOP_LAYER_NORM) {
                 // F.layer_norm(input, normalized_shape, weight=None, bias=None, eps=1e-5)
                 PyObject* shape_obj = (n >= 2) ? args[1] : nullptr;
                 bool has_weight = (n >= 3);
@@ -5276,7 +4827,7 @@ PyObject* fast_functional_call(PyObject* state, PyObject* const* args,
                         }
                     }
                 }
-            } else if constexpr (Kind == FOP_CONV2D || Kind == FOP_CONV1D) {
+            } else if (Kind == FOP_CONV2D || Kind == FOP_CONV1D) {
                 // F.conv2d / F.conv1d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1)
                 PyObject* w_obj = (n >= 2) ? args[1] : nullptr;
                 bool has_b = (n >= 3);
@@ -5344,7 +4895,7 @@ PyObject* fast_functional_call(PyObject* state, PyObject* const* args,
                         static auto make_bcast_f = op_constructor<VarPtr, Var*, NanoVector, NanoVector>("broadcast_to");
                         static auto make_add_f = op_constructor<VarPtr, Var*, Var*, NanoString>("binary");
                         static auto make_reshape_f = op_constructor<VarPtr, Var*, NanoVector>("reshape");
-                        if constexpr (Kind == FOP_CONV2D) {
+                        if (Kind == FOP_CONV2D) {
                             int sh = 1, sw = 1, ph = 0, pw = 0, dh = 1, dw = 1;
                             bool p_ok = (!stride_obj || parse_int_pair(stride_obj, sh, sw))
                                 && (!pad_obj || parse_int_pair(pad_obj, ph, pw))
@@ -5415,7 +4966,7 @@ PyObject* fast_functional_call(PyObject* state, PyObject* const* args,
                         }
                     }
                 }
-            } else if constexpr (Kind == FOP_EMBEDDING) {
+            } else if (Kind == FOP_EMBEDDING) {
                 // F.embedding(input, weight, padding_idx=None, max_norm=None,
                 //             norm_type=2.0, scale_grad_by_freq=False, sparse=False)
                 PyObject* w_obj = (n >= 2) ? args[1] : nullptr;

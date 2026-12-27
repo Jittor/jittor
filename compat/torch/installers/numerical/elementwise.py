@@ -1,5 +1,9 @@
 """Torch numerical elementwise operations."""
 
+import jittor as jt
+from jittor._core.dtypes import var_dtype_name
+from ...amp import _autocast_fp32_call, _autocast_state
+
 _CE_UNARY = None
 _CE_BINARY = None
 _CE_PROBED = False
@@ -66,6 +70,12 @@ def pow(input, exponent):
         raise TypeError('pow expects at least one Tensor argument')
 
 
+def tensor_sqrt(self):
+    if not _autocast_state.order:
+        return jt.Var.sqrt(self)
+    return sqrt(self)
+
+
 def sqrt(input, *, out=None):
     """Elementwise square root with Torch integer promotion and ``out=`` support."""
     if out is None:
@@ -75,17 +85,14 @@ def sqrt(input, *, out=None):
             res = _CE_UNARY(input, 6)
             if res is not None:
                 return res
-    from . import jt
-    from jittor._core.dtypes import dtype_name
-    from ...context import get_install_context
-    from ...types import _dtype_to_str
-
     x = input
-    name = dtype_name(x.dtype)
+    name = var_dtype_name(x)
     if name == "bool" or name.startswith(("int", "uint")):
+        from ...context import get_install_context
+        from ...types import _dtype_to_str
         default = get_install_context(jt).target_namespace.get_default_dtype()
         x = x.cast(_dtype_to_str(default))
-    result = jt.ops.sqrt(x)
+    result = _autocast_fp32_call(jt.ops.sqrt, x, eligible=False)
     if out is not None:
         if out.shape != result.shape:
             out.resize_(result.shape)

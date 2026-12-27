@@ -25,6 +25,7 @@
 #include <limits>
 #include <algorithm>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace jittor {
 
@@ -710,6 +711,19 @@ vector<VarPtr> grad(
     bool retain_graph,
     bool materialize_grads
 ) {
+    return grad(loss, move(targets), retain_graph, materialize_grads, false);
+}
+
+static void isolate_shared_leaf_gradients(vector<VarPtr>& grads, int64 before_backward,
+                                          const vector<uint8_t>& preserve_identity);
+
+vector<VarPtr> grad(
+    Var* loss,
+    vector<Var*> targets,
+    bool retain_graph,
+    bool materialize_grads,
+    bool preserve_hook_results
+) {
     GradRetainScope retain_scope(retain_graph);
     LOGvv << "loss:" >> loss << "targets:" >> targets;
     USER_CHECK(loss->is_float()) << "Loss should be float, got dtype"
@@ -729,6 +743,16 @@ vector<VarPtr> grad(
     runtime_executor().flush_before_grad(loss);
     const int64 before_backward = total_node.load(std::memory_order_relaxed);
     vector<VarPtr> results(targets.size());
+    // Only torch.autograd.grad returns the Python tensors observed by hooks.
+    // A replacement can also pass through addition to an unhooked target.
+    std::unordered_set<int64> replacements;
+    vector<uint8_t> preserve_identity;
+    auto run_hook = [&](Var* var, VarPtr& gradient) {
+        const auto incoming = gradient->id;
+        apply_tensor_hook(var, gradient);
+        if (preserve_hook_results && gradient->id != incoming)
+            replacements.insert(gradient->id);
+    };
     {
     // No auto-flush while the backward graph is half built; see
     // `SubmissionPipeline::grad_construction_depth`.
@@ -1055,7 +1079,7 @@ vector<VarPtr> grad(
                 (*observed_target_grads)[loss] = grads[0].ptr;
             }
             if (!loss->flag(VarFlags::_unrecorded_view) && grads[0])
-                apply_tensor_hook(loss, grads[0]);
+                run_hook(loss, grads[0]);
         }
     }
 
@@ -1626,7 +1650,7 @@ vector<VarPtr> grad(
                     (*observed_target_grads)[var] = grad.ptr;
                 }
             }
-            apply_tensor_hook(var, grad);
+            run_hook(var, grad);
         }
     }
     } // ActiveGradTargetScope ends before any teardown/node deletion
@@ -1645,6 +1669,13 @@ vector<VarPtr> grad(
                 else
                     grad = VarPtr(observed->second.ptr);
             }
+        }
+        // A pass-through hook only observes its own target. Other targets
+        // may share its incoming Var and still need an independent copy.
+        if (preserve_hook_results && grad
+                && (var->grad_hook || (!replacements.empty() && replacements.count(grad->id)))) {
+            if (preserve_identity.empty()) preserve_identity.resize(results.size());
+            preserve_identity[i] = 1;
         }
         if (!grad && materialize_grads) {
             // TODO: better warning message
@@ -1760,7 +1791,7 @@ vector<VarPtr> grad(
     for (auto& probe : step_backward_probes)
         probe.variables.insert(completed_backward_vars.begin(), completed_backward_vars.end());
     } // Unwind construction, scratch, grads_batch_release, and observed_target_grads before isolating.
-    isolate_shared_leaf_gradients(results, before_backward);
+    isolate_shared_leaf_gradients(results, before_backward, preserve_identity);
     return results;
 }
 
@@ -1840,9 +1871,10 @@ static bool has_exclusive_leaf_storage_locked(
     return it != root_counts.end() && it->second == 1;
 }
 
-void isolate_shared_leaf_gradients(
+static void isolate_shared_leaf_gradients(
     vector<VarPtr>& grads,
-    int64 before_backward
+    int64 before_backward,
+    const vector<uint8_t>& preserve_identity
 ) {
     static auto make_copy = op_constructor<VarPtr, Var*>("copy");
     static auto make_copy_preserve = op_constructor<VarPtr, Var*, bool>("copy");
@@ -1870,6 +1902,7 @@ void isolate_shared_leaf_gradients(
         for (size_t i = 0; i < grads.size(); ++i) {
             auto& value = grads[i];
             if (!value || value->is_meta || value->num == 0) continue;
+            if (!preserve_identity.empty() && preserve_identity[i]) continue;
             if (!has_exclusive_leaf_storage_locked(value.ptr, before_backward, root_counts)) {
                 needs_copy[i] = 1;
                 any_copy = true;

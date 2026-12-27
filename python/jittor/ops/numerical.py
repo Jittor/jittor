@@ -6,10 +6,12 @@ import math
 from jittor_core import Var
 import jittor_core as _jittor_core
 from jittor_core import ops as _native_ops
-from .._runtime.dispatch import backend_op, select_kernel, try_dispatch
+from .._core.flags import flags as _jt_flags
+from .._runtime.dispatch import backend_op, registered_kernel, select_kernel, try_dispatch
 
 _BACKEND_UNARY_EXT = backend_op("unary_ext")
 _BACKEND_BINARY_EXT = backend_op("binary_ext")
+_BACKEND_REDUCE_EXT = backend_op("reduce_ext")
 
 # `jittor.ops.any_` and `all_` are the native ops (jittor/ops/__init__.py
 # resolves every name it does not define there); asked for directly, without
@@ -22,10 +24,31 @@ _BACKEND_BINARY_EXT = backend_op("binary_ext")
 _logical_reduce = getattr(_jittor_core, "_logical_reduce", None)
 
 
+def _try_lastdim_bool_reduce(x, dim, keepdims, kind, op_name):
+    if not isinstance(x, Var) or x.ndim < 1 or x.numel() == 0 or _jt_flags.profiler_enable:
+        return None
+    if isinstance(dim, int) and not isinstance(dim, bool):
+        d = dim
+    elif (isinstance(dim, (tuple, list)) and len(dim) == 1
+          and isinstance(dim[0], int) and not isinstance(dim[0], bool)):
+        d = dim[0]
+    else:
+        return None
+    nd = d + x.ndim if d < 0 else d
+    if nd != x.ndim - 1 or x.shape[nd] <= 0:
+        return None
+    if registered_kernel(op_name, "cuda") is not None:
+        return None
+    return _BACKEND_REDUCE_EXT(x, kind, 0.0, bool(keepdims))
+
+
 def all(x, dim=(), keepdims=False, keepdim=None):
     """Reduce with logical AND. Takes `keepdims` or torch's `keepdim`."""
     if keepdim is not None:
         keepdims = keepdim
+    fast = _try_lastdim_bool_reduce(x, dim, keepdims, 11, "tensor.all")
+    if fast is not None:
+        return fast
     result = try_dispatch("tensor.all", x, dim, keepdims)
     if result is not None:
         return result
@@ -41,6 +64,9 @@ def any(x, dim=(), keepdims=False, keepdim=None):
     """Reduce with logical OR. Takes `keepdims` or torch's `keepdim`."""
     if keepdim is not None:
         keepdims = keepdim
+    fast = _try_lastdim_bool_reduce(x, dim, keepdims, 10, "tensor.any")
+    if fast is not None:
+        return fast
     result = try_dispatch("tensor.any", x, dim, keepdims)
     if result is not None:
         return result

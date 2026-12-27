@@ -17,16 +17,10 @@ import jittor as jt
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 from jittor._core.var import device_scope_like
 from jittor.misc import _pair, _triple
-from jittor._runtime.dispatch import try_dispatch
+from jittor._runtime.dispatch import backend_op, try_dispatch
+from .._layout import channels_last_source, channels_last_view, records_no_grad
 
-_CUDA_AVG_POOL_LOADED = False
-
-
-def _ensure_cuda_avg_pool():
-    global _CUDA_AVG_POOL_LOADED
-    if not _CUDA_AVG_POOL_LOADED:
-        _CUDA_AVG_POOL_LOADED = True
-        from jittor.backends.cuda.kernels.pooling import avg_pool_cuda as _cuda_avg_pool_kernels  # noqa: F401
+_BACKEND_AVG_POOL = backend_op("avg_pool")
 
 
 def _pool_output_size(size, kernel, stride, padding, ceil_mode):
@@ -66,6 +60,23 @@ def _window_counts(size, kernel, stride, padding, out_size, count_include_pad):
     return counts
 
 
+def _fast_pair_int(v):
+    if type(v) is int:
+        return (v, v)
+    if type(v) is tuple and len(v) == 2 and type(v[0]) is int and type(v[1]) is int:
+        return v
+    return _pair(v)
+
+
+def _fast_triple_int(v):
+    if type(v) is int:
+        return (v, v, v)
+    if (type(v) is tuple and len(v) == 3
+            and type(v[0]) is int and type(v[1]) is int and type(v[2]) is int):
+        return v
+    return _triple(v)
+
+
 def _avg_pool_nd(x, rank, kernel_size, stride, padding, ceil_mode,
                  count_include_pad, api, divisor_override=None):
     """Average pooling over the trailing ``rank`` dimensions.
@@ -73,17 +84,18 @@ def _avg_pool_nd(x, rank, kernel_size, stride, padding, ceil_mode,
     2-D and 3-D differ only in the rank, so they share this body; keeping two
     copies is what let the two of them drift apart in the first place.
     """
-    if x.ndim == rank + 1:
+    x_ndim = x.ndim
+    if x_ndim == rank + 1:
         return _avg_pool_nd(
             x.unsqueeze(0), rank, kernel_size, stride, padding,
             ceil_mode, count_include_pad, api,
             divisor_override=divisor_override,
         ).squeeze(0)
-    if x.ndim != rank + 2:
+    if x_ndim != rank + 2:
         raise ValueError(
             "{}: expected a {}-D or {}-D input, but got a "
             "{}-D input of shape {}.".format(
-                api, rank + 1, rank + 2, x.ndim, tuple(x.shape)))
+                api, rank + 1, rank + 2, x_ndim, tuple(x.shape)))
     div_override = None
     if divisor_override is not None:
         if isinstance(divisor_override, bool):
@@ -91,56 +103,94 @@ def _avg_pool_nd(x, rank, kernel_size, stride, padding, ceil_mode,
         div_override = operator.index(divisor_override)
         if div_override == 0:
             raise RuntimeError("divisor must be not zero")
-    as_tuple = _pair if rank == 2 else _triple
+    as_tuple = _fast_pair_int if rank == 2 else _fast_triple_int
     kernel = as_tuple(kernel_size)
     strides = kernel if stride is None else as_tuple(stride)
     pads = as_tuple(padding)
-    sizes = [int(s) for s in x.shape[2:]]
-    for axis in range(rank):
-        if kernel[axis] <= 0:
+    x_shape = x.shape
+    if rank == 2:
+        k0, k1 = kernel
+        s0, s1 = strides
+        p0, p1 = pads
+        if k0 <= 0 or k1 <= 0:
             raise RuntimeError(
                 "{}: kernel_size must be greater than zero, but got {}".format(
                     api, kernel_size))
-        if strides[axis] <= 0:
+        if s0 <= 0 or s1 <= 0:
             raise RuntimeError(
                 "{}: stride must be greater than zero, but got {}".format(
                     api, stride))
-        if pads[axis] < 0:
+        if p0 < 0 or p1 < 0:
             raise RuntimeError(
                 "{}: padding must be non-negative, but got {}".format(
                     api, padding))
-        if pads[axis] * 2 > kernel[axis]:
+        if p0 * 2 > k0 or p1 * 2 > k1:
             raise RuntimeError(
                 "{}: padding should be at most half of kernel size, but got "
-                "padding={} and kernel_size={}".format(api, padding,
-                                                       kernel_size))
-    out_sizes = [
-        _pool_output_size(sizes[a], kernel[a], strides[a], pads[a], ceil_mode)
-        for a in range(rank)
-    ]
-    if min(out_sizes) <= 0:
-        raise RuntimeError(
-            "{}: output size is non-positive ({}): input {} is too small for "
-            "kernel {}, stride {}, padding {}.".format(
-                api, tuple(out_sizes), tuple(x.shape), kernel, strides, pads))
-    if div_override is None:
-        if rank == 2:
-            _ensure_cuda_avg_pool()
+                "padding={} and kernel_size={}".format(api, padding, kernel_size))
+        sz0, sz1 = int(x_shape[2]), int(x_shape[3])
+        o0 = _pool_output_size(sz0, k0, s0, p0, ceil_mode)
+        o1 = _pool_output_size(sz1, k1, s1, p1, ceil_mode)
+        if o0 <= 0 or o1 <= 0:
+            raise RuntimeError(
+                "{}: output size is non-positive ({}): input {} is too small for "
+                "kernel {}, stride {}, padding {}.".format(
+                    api, (o0, o1), tuple(x_shape), kernel, strides, pads))
+        if div_override is None:
+            res = _BACKEND_AVG_POOL(x, kernel, strides, pads, (o0, o1), bool(count_include_pad), 0)
+            if res is not None:
+                return res
             fast = try_dispatch("nn.pool2d", x, kernel, strides, pads, None, False,
                                 ceil_mode, count_include_pad, "mean")
             if fast is not None:
                 return fast
-        elif rank == 3:
-            _ensure_cuda_avg_pool()
+        sizes = (sz0, sz1)
+        out_sizes = [o0, o1]
+    else:
+        k0, k1, k2 = kernel
+        s0, s1, s2 = strides
+        p0, p1, p2 = pads
+        if k0 <= 0 or k1 <= 0 or k2 <= 0:
+            raise RuntimeError(
+                "{}: kernel_size must be greater than zero, but got {}".format(
+                    api, kernel_size))
+        if s0 <= 0 or s1 <= 0 or s2 <= 0:
+            raise RuntimeError(
+                "{}: stride must be greater than zero, but got {}".format(
+                    api, stride))
+        if p0 < 0 or p1 < 0 or p2 < 0:
+            raise RuntimeError(
+                "{}: padding must be non-negative, but got {}".format(
+                    api, padding))
+        if p0 * 2 > k0 or p1 * 2 > k1 or p2 * 2 > k2:
+            raise RuntimeError(
+                "{}: padding should be at most half of kernel size, but got "
+                "padding={} and kernel_size={}".format(api, padding, kernel_size))
+        sz0, sz1, sz2 = int(x_shape[2]), int(x_shape[3]), int(x_shape[4])
+        o0 = _pool_output_size(sz0, k0, s0, p0, ceil_mode)
+        o1 = _pool_output_size(sz1, k1, s1, p1, ceil_mode)
+        o2 = _pool_output_size(sz2, k2, s2, p2, ceil_mode)
+        if o0 <= 0 or o1 <= 0 or o2 <= 0:
+            raise RuntimeError(
+                "{}: output size is non-positive ({}): input {} is too small for "
+                "kernel {}, stride {}, padding {}.".format(
+                    api, (o0, o1, o2), tuple(x_shape), kernel, strides, pads))
+        if div_override is None:
+            res = _BACKEND_AVG_POOL(x, kernel, strides, pads, (o0, o1, o2), bool(count_include_pad), 1)
+            if res is not None:
+                return res
             fast = try_dispatch("nn.avg_pool3d", x, kernel, strides, pads,
                                 ceil_mode, count_include_pad)
             if fast is not None:
                 return fast
+        sizes = (sz0, sz1, sz2)
+        out_sizes = [o0, o1, o2]
+
     window = ["i{}*{}-{}+i{}".format(2 + a, strides[a], pads[a], 2 + rank + a)
               for a in range(rank)]
     with device_scope_like(x, prefer_reference=True):
         summed = x.reindex(
-            [x.shape[0], x.shape[1]] + out_sizes + list(kernel),
+            [x_shape[0], x_shape[1]] + out_sizes + list(kernel),
             ["i0", "i1"] + window,
             overflow_value=0.0,
         ).reduce("add", list(range(2 + rank, 2 + 2 * rank)))
@@ -211,41 +261,64 @@ def _adaptive_axis(size, output_size):
 
 def adaptive_avg_pool2d(input, output_size):
     """Apply two-dimensional adaptive average pooling with overlapping bins."""
-    if input.ndim not in (3, 4):
+    in_ndim = input.ndim
+    if in_ndim != 4 and in_ndim != 3:
         raise ValueError("adaptive_avg_pool2d expects a 3-D or 4-D input")
-    if isinstance(output_size, bool):
-        raise ValueError("adaptive_avg_pool2d output dimensions must be positive integers")
-    try:
-        scalar_size = operator.index(output_size)
-    except TypeError:
-        if (isinstance(output_size, str) or not hasattr(output_size, "__len__")
-                or len(output_size) != 2):
-            raise ValueError("adaptive_avg_pool2d output_size must be an int or a pair")
+    in_shape = input.shape
+    if type(output_size) is int:
+        if output_size <= 0:
+            raise ValueError("adaptive_avg_pool2d output dimensions must be positive integers")
+        out_height = out_width = output_size
+        output_size = (output_size, output_size)
+    elif (type(output_size) is tuple and len(output_size) == 2
+          and type(output_size[0]) is int and type(output_size[1]) is int):
+        out_height, out_width = output_size
+        if out_height <= 0 or out_width <= 0:
+            raise ValueError("adaptive_avg_pool2d output dimensions must be positive integers")
     else:
-        output_size = (scalar_size, scalar_size)
-    normalized_size = []
-    for i, size in enumerate(output_size):
-        size = input.shape[-2 + i] if size is None else size
-        if isinstance(size, bool):
+        if isinstance(output_size, bool):
             raise ValueError("adaptive_avg_pool2d output dimensions must be positive integers")
         try:
-            size = operator.index(size)
+            scalar_size = operator.index(output_size)
         except TypeError:
-            raise ValueError("adaptive_avg_pool2d output dimensions must be positive integers") from None
-        if size <= 0:
-            raise ValueError("adaptive_avg_pool2d output dimensions must be positive integers")
-        normalized_size.append(size)
-    output_size = tuple(normalized_size)
-    if any(size <= 0 for size in input.shape[-3:]):
+            if (isinstance(output_size, str) or not hasattr(output_size, "__len__")
+                    or len(output_size) != 2):
+                raise ValueError("adaptive_avg_pool2d output_size must be an int or a pair")
+        else:
+            output_size = (scalar_size, scalar_size)
+        normalized_size = []
+        for i, size in enumerate(output_size):
+            size = in_shape[-2 + i] if size is None else size
+            if isinstance(size, bool):
+                raise ValueError("adaptive_avg_pool2d output dimensions must be positive integers")
+            try:
+                size = operator.index(size)
+            except TypeError:
+                raise ValueError("adaptive_avg_pool2d output dimensions must be positive integers") from None
+            if size <= 0:
+                raise ValueError("adaptive_avg_pool2d output dimensions must be positive integers")
+            normalized_size.append(size)
+        out_height, out_width = normalized_size
+        output_size = (out_height, out_width)
+    if in_shape[-3] <= 0 or in_shape[-2] <= 0 or in_shape[-1] <= 0:
         raise ValueError("adaptive_avg_pool2d requires nonempty channel and spatial dimensions")
-    if input.ndim == 3:
+    if in_ndim == 3:
         return adaptive_avg_pool2d(input.unsqueeze(0), output_size).squeeze(0)
-    out_height, out_width = output_size
-    _ensure_cuda_avg_pool()
+    n, channels, height, width = in_shape
+    if (out_height != 1 or out_width != 1) and (
+            not input._storage_is_contiguous() or channels == 1 or (height == 1 and width == 1)
+    ) and records_no_grad(input):
+        source = channels_last_source(input)
+        if source is not None:
+            res = _BACKEND_AVG_POOL(source, (), (), (), output_size, True, 3)
+            if res is not None:
+                return channels_last_view(res).stop_grad()
+    res = _BACKEND_AVG_POOL(input, (), (), (), output_size, True, 2)
+    if res is not None:
+        return res
     dispatched = try_dispatch("nn.adaptive_avg_pool2d", input, output_size)
     if dispatched is not None:
         return dispatched
-    n, channels, height, width = input.shape
     if out_height == 1 and out_width == 1:
         return jt.mean(input, [2, 3], keepdims=True)
 
