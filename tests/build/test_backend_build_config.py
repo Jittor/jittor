@@ -27,6 +27,48 @@ def test_user_nvcc_flags_reach_backend_cuda_sources(tmp_path, monkeypatch):
     assert "-DUSER_NVCC_FLAG_PROBE" not in cxx_command, cxx_command
 
 
+def test_cuda_backend_objects_target_probed_devices(tmp_path, monkeypatch):
+    import jittor as jt
+    from jittor_utils.build_config import BuildConfig, BuildSource
+
+    config = BuildConfig(cache_path=str(tmp_path), nvcc_path="nvcc", backend_sources=(
+        BuildSource("kernel.cu", language="cuda", flags="-DKEEP"),
+        BuildSource("driver.cc"),
+    ))
+    monkeypatch.setenv("JT_BUILD_NVCC_FLAGS", "-lineinfo")
+    monkeypatch.setenv("JT_FAST_DEV", "0")
+    targeted = jt.compiler._target_cuda_backend(config, ["80", "89"], max_arch=90)
+    with mock.patch.object(jt.compiler.jit_utils, "run_cmds") as run:
+        original = jt.compiler.compile_backend_sources(config, "-DCOMMON")
+        objects = jt.compiler.compile_backend_sources(targeted, "-DCOMMON")
+    assert objects[0] != original[0]
+    assert objects[1] == original[1]
+    cuda, host = run.call_args[0][0]
+    assert "-DKEEP" in cuda and "-lineinfo" in cuda
+    assert "--generate-code" not in host
+    assert "--generate-code=arch=compute_80,code=sm_80" in cuda
+    assert "--generate-code=arch=compute_89,code=sm_89" in cuda
+    assert "--generate-code=arch=compute_89,code=compute_89" in cuda
+
+
+def test_cuda_backend_preserves_target_policy(monkeypatch):
+    import jittor as jt
+    from jittor_utils.build_config import BuildConfig, BuildSource
+
+    target = jt.compiler._target_cuda_backend
+    config = BuildConfig(backend_sources=(BuildSource("kernel.cu", language="cuda"),))
+    monkeypatch.setenv("JT_FAST_DEV", "1")
+    monkeypatch.setenv("JT_BUILD_NVCC_FLAGS", "")
+    assert target(config, None, 90) is config
+    native = target(config, ["89"], 90).backend_sources[0].flags
+    assert "code=sm_89" in native and "code=compute_" not in native
+    assert "code=compute_90" in target(config, ["100"], 90).backend_sources[0].flags
+    for flags in ("-arch=sm_80", '-O2\t"-arch=sm_80"',
+                  "--generate-code=arch=compute_80,code=sm_80"):
+        monkeypatch.setenv("JT_BUILD_NVCC_FLAGS", flags)
+        assert target(config, ["89"], 90) is config
+
+
 def test_explicit_cpu_import_skips_cuda_services(tmp_path):
     script = r'''
 import atexit
