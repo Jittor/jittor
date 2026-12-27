@@ -80,15 +80,13 @@ class TestCudaKernelsAndCtcRegressions(unittest.TestCase):
 
     @unittest.skipUnless(jt.has_cuda, "CUDA required")
     def test_generated_cuda_grid_sample_border_grad_is_zero(self):
-        from jittor.backends.cuda.kernels.nn import grid_sample_cuda as gs_cuda
-
         with jt.flag_scope(use_cuda=1):
-            # Exercise the generated CUDA fallback directly (bilinear=0, border=1, align_corners=True)
+            # Exercise the unified CUDA grid_sample path (bilinear, border, align_corners=True)
             x = jt.array([[[[1.0, 3.0], [1.0, 3.0]]]], dtype="float32")
             x.start_grad()
             grid = jt.array([[[[-1.0, 0.0]]]], dtype="float32")
             grid.start_grad()
-            y = gs_cuda._GridSample2dCuda(0, 1, True)(x, grid)
+            y = jt.nn.grid_sample(x, grid, mode="bilinear", padding_mode="border", align_corners=True)
             np.testing.assert_allclose(y.numpy(), [[[[1.0]]]], atol=1e-6)
             dgrid = jt.grad(y.sum(), grid)
             np.testing.assert_allclose(dgrid.numpy(), np.zeros((1, 1, 1, 2), dtype=np.float32), atol=1e-6)
