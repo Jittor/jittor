@@ -1311,6 +1311,13 @@ class TestTorchBootstrap(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "posix" and shutil.which("cc"), "requires a POSIX C compiler")
     def test_setuptools_rechecks_retired_library_before_restore(self):
+        self._check_retired_library(keep_copy=False)
+
+    @unittest.skipUnless(os.name == "posix" and shutil.which("cc"), "requires a POSIX C compiler")
+    def test_setuptools_rechecks_retired_library_with_inplace_copy(self):
+        self._check_retired_library(keep_copy=True)
+
+    def _check_retired_library(self, keep_copy):
         from jittor.compat.shim import build
 
         with tempfile.TemporaryDirectory(dir=_TEST_STATE_ROOT) as directory, \
@@ -1341,16 +1348,25 @@ class TestTorchBootstrap(unittest.TestCase):
                 self.assertEqual(build.build_extension_dirs([root], env), [])
 
             compile_modules(["a", "b"], 1)
-            next(root.glob("a.*.so")).unlink()
+            if not keep_copy:
+                next(root.glob("a.*.so")).unlink()
             compile_modules(["b"], 2)
             self.assertEqual(marker(root, "b"), 2)
             self.assertEqual(marker(lib, "a"), 1)
+            if keep_copy:
+                self.assertEqual(marker(root, "a"), 1)
             # The native sources are unchanged. Without --force setuptools
             # would just copy the surviving compiler-1 library back into place.
             compile_modules(["a", "b"], 2)
             self.assertEqual(marker(root, "a"), 2)
 
     def test_setuptools_replaces_custom_builder_binary(self):
+        self._check_custom_builder_transition(replace=True)
+
+    def test_setuptools_reuses_custom_builder_binary(self):
+        self._check_custom_builder_transition(replace=False)
+
+    def _check_custom_builder_transition(self, replace):
         from jittor.compat.shim import build, cpp_extension
 
         with tempfile.TemporaryDirectory(dir=_TEST_STATE_ROOT) as directory, \
@@ -1369,7 +1385,7 @@ class TestTorchBootstrap(unittest.TestCase):
                 if script.read_text() == "BuildExtension":
                     cached.write_text("custom")
                     cpp_extension.write_toolchain_stamp(cached)
-                elif cached.read_text() == "custom" or "--force" in cmd:
+                elif replace or (kwargs["env"]["CXX"] == "cxx2" and "--force" in cmd):
                     cached.write_text(kwargs["env"]["CXX"])
                 shutil.copyfile(cached, output)
 
@@ -1380,7 +1396,7 @@ class TestTorchBootstrap(unittest.TestCase):
             self.assertEqual(build.build_extension_dirs([root], env), [])
             script.write_text("setuptools")
             self.assertEqual(build.build_extension_dirs([root], env), [str(root)])
-            self.assertEqual(output.read_text(), "cxx1")
+            self.assertEqual(output.read_text(), "cxx1" if replace else "custom")
             self.assertFalse(cpp_extension._output_matches_build(cached, {}))
             self.assertEqual(build.build_extension_dirs([root], env), [])
 

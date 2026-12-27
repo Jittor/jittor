@@ -362,7 +362,33 @@ def _retired_provenance(previous, rel, state):
     return {"binary": state}
 
 
-def _record_outputs(ext_root, build_lib, env, inputs):
+def _prepare_outputs(ext_root, build_lib, inputs, previous):
+    """Require BuildExtension to reclaim its outputs when setup.py changes."""
+    from jittor.compat.shim import cpp_extension
+
+    cache_root = build_lib.parents[3]
+    cached = _output_files(build_lib)
+    before = {path: _file_state(path) for path in _output_files(ext_root, cache_root).values()}
+    before.update({path: _file_state(path) for path in cached.values()})
+    old_inputs = previous.get("inputs")
+    if isinstance(old_inputs, list) and old_inputs and inputs and old_inputs[0] == inputs[0]:
+        return before, False
+
+    check = cpp_extension._ToolchainCheck(cache_root)
+    invalidated = False
+    for path in cached.values():
+        if _managed_stamp(check, path):
+            os.unlink(check._path(path))
+            invalidated = True
+    return before, invalidated
+
+
+def _same_provenance(provenance, overrides, check):
+    return (provenance.get("setuptools") == overrides
+            and provenance.get("toolchain") == check.signature())
+
+
+def _record_outputs(ext_root, build_lib, env, inputs, before, previous):
     from jittor.compat.shim import cpp_extension
 
     cache_root = build_lib.parents[3]
@@ -376,24 +402,30 @@ def _record_outputs(ext_root, build_lib, env, inputs):
     # Learn package_dir destinations from the actual copies. The filename
     # alone is ambiguous when different packages export the same module.
     pairs = []
-    previous = _read_manifest(build_lib)
     cached = {}
     retired = {}
     managed = set()
     for rel, path in _output_files(build_lib).items():
+        state = _file_state(path)
         copies = [dest for dest in by_name.get(os.path.basename(rel), ())
                   if _same_file_contents(path, outputs[dest])]
         if _managed_stamp(check, path):
             managed.update(copies)
-        elif copies:
-            cached[rel] = _file_state(path)
         else:
-            # setup.py may drop a module but leave its old library behind.
-            retired[rel] = _retired_provenance(previous, rel, _file_state(path))
+            provenance = _retired_provenance(previous, rel, state)
+            untouched = before.get(path) == state and all(
+                before.get(outputs[dest]) == _file_state(outputs[dest]) for dest in copies)
+            if not copies or (untouched and not _same_provenance(provenance, overrides, check)):
+                retired[rel] = dict(provenance, copies={dest: before[outputs[dest]] for dest in copies})
+                continue
+            cached[rel] = state
         pairs.extend([rel, dest] for dest in copies)
 
     for dest, path in outputs.items():
-        payload = {"root": os.fspath(ext_root), "binary": _file_state(path)}
+        state = _file_state(path)
+        if before.get(path) == state:
+            continue
+        payload = {"root": os.fspath(ext_root), "binary": state}
         if dest not in managed:
             payload["setuptools"] = overrides
         check.write_stamp(path, payload)
@@ -427,6 +459,7 @@ def _build_mode(ext: NativeExtension, env: Optional[dict] = None, *,
     # Check every surviving library before deciding that a missing sibling
     # merely needs copying. Setuptools itself only compares timestamps.
     managed = {}
+    inactive = set()
     incremental = False
     rebuild_mode = "incremental"
     for rel, path in _output_files(build_lib).items():
@@ -440,10 +473,13 @@ def _build_mode(ext: NativeExtension, env: Optional[dict] = None, *,
         state = _file_state(path)
         retired = manifest.get("retired", {}).get(rel)
         if isinstance(retired, dict) and retired.get("binary") == state:
+            copies = retired.get("copies", {})
+            if isinstance(copies, dict):
+                inactive.update(dest for dest in copies.keys() & outputs.keys()
+                                if copies[dest] == _file_state(outputs[dest]))
             # An unchanged project can still skip. Any invocation of setup.py
             # could reactivate this library and copy it without recompiling.
-            if (retired.get("setuptools") != overrides
-                    or retired.get("toolchain") != check.signature()):
+            if not _same_provenance(retired, overrides, check):
                 rebuild_mode = "force"
             continue
         if (rel not in destinations or manifest["cached"].get(rel) != state
@@ -452,7 +488,7 @@ def _build_mode(ext: NativeExtension, env: Optional[dict] = None, *,
             return "force"
 
     expected = {dest for copies in destinations.values() for dest in copies}
-    for dest in outputs.keys() | expected | managed.keys():
+    for dest in (outputs.keys() - inactive) | expected | managed.keys():
         path = root / dest
         stamp = check.read_stamp(path)
         binary_changed = (dest in outputs and stamp and "binary" in stamp
@@ -549,9 +585,11 @@ def build_extension_dirs(
                 "--build-lib",
                 os.fspath(build_lib),
             ]
-            if mode == "force":
-                cmd.append("--force")
             inputs = _input_state(ext)
+            previous = _read_manifest(build_lib)
+            before, invalidated = _prepare_outputs(ext_root, build_lib, inputs, previous)
+            if mode == "force" or invalidated:
+                cmd.append("--force")
             try:
                 subprocess.run(
                     cmd,
@@ -564,6 +602,6 @@ def build_extension_dirs(
                 if force or _build_mode(ext, child_env, build_lib=build_lib) != "skip":
                     raise
                 _log(verbose, "build_ext timed out after usable outputs were produced: %s" % ext.root)
-            _record_outputs(ext_root, build_lib, child_env, inputs)
+            _record_outputs(ext_root, build_lib, child_env, inputs, before, previous)
         built.append(ext.root)
     return built
