@@ -6,6 +6,8 @@ from jittor_core import Var
 from .._runtime.dispatch import backend_op, select_kernel, try_dispatch
 
 _BACKEND_SHAPE = backend_op("shape")
+
+
 from .indexing import var_getitem
 
 def _repeat_interleave_cpu_source():
@@ -300,19 +302,42 @@ def flip(x, dim=0, dims=None):
     '''
     if dims is not None:          # torch spells the flip axis kwarg `dims`
         dim = dims
+    single_axis = None
     if isinstance(dim, int):
-        dim = [dim]
-    else:
-        dim = list(dim)           # copy: the loop below mutates dim in place
-    for i in range(len(dim)):
-        if dim[i]<0:
-            dim[i] += x.ndim
-        if dim[i] < 0 or dim[i] >= x.ndim:
+        d0 = dim + x.ndim if dim < 0 else dim
+        if d0 < 0 or d0 >= x.ndim:
             raise ValueError(
                 "flip: dim {} out of range for tensor with {} dimensions".format(
-                    dim[i], x.ndim
+                    d0, x.ndim
                 )
             )
+        single_axis = d0
+        dim = [d0]
+    elif isinstance(dim, (tuple, list)) and len(dim) == 1:
+        d0 = int(dim[0])
+        if d0 < 0:
+            d0 += x.ndim
+        if d0 < 0 or d0 >= x.ndim:
+            raise ValueError(
+                "flip: dim {} out of range for tensor with {} dimensions".format(
+                    d0, x.ndim
+                )
+            )
+        single_axis = d0
+        dim = [d0]
+    else:
+        dim = list(dim)           # copy/materialize iterables before mutating in place
+        for i in range(len(dim)):
+            if dim[i] < 0:
+                dim[i] += x.ndim
+            if dim[i] < 0 or dim[i] >= x.ndim:
+                raise ValueError(
+                    "flip: dim {} out of range for tensor with {} dimensions".format(
+                        dim[i], x.ndim
+                    )
+                )
+        if len(dim) == 1:
+            single_axis = int(dim[0])
     if len(dim) > 1:
         from .._runtime.dispatch import dispatch_context
         if dispatch_context(x).backend == "acl":
@@ -322,11 +347,13 @@ def flip(x, dim=0, dims=None):
             for axis in dict.fromkeys(dim):
                 x = flip(x, axis)
             return x
-    result = try_dispatch("tensor.flip", x, dim)
-    if result is not None:
-        return result
-    if len(dim) == 1 and isinstance(x, Var):
-        res = _BACKEND_SHAPE(x, int(dim[0]), 0, 0)
+    _is_reg = getattr(try_dispatch, "_is_registered", None)
+    if _is_reg is None or _is_reg("tensor.flip"):
+        result = try_dispatch("tensor.flip", x, dim)
+        if result is not None:
+            return result
+    if single_axis is not None and isinstance(x, Var):
+        res = _BACKEND_SHAPE(x, single_axis, 0, 0)
         if res is not None:
             return res
     dim = set(dim)
@@ -393,7 +420,7 @@ def meshgrid(*tensors, indexing=None):
     native behavior) or 'xy' (Cartesian, which swaps the first two axes). swin and
     many vision models call torch.meshgrid(..., indexing='ij').
     '''
-    if len(tensors)==1 and isinstance(tensors[0], list):
+    if len(tensors) == 1 and isinstance(tensors[0], (list, tuple)):
         tensors = tensors[0]
     size = len(tensors)
     norm_tensors = []
@@ -406,15 +433,16 @@ def meshgrid(*tensors, indexing=None):
         ti = tensors[i].reshape((1,)) if tensors[i].ndim == 0 else tensors[i]
         norm_tensors.append(ti)
         shape.append(ti.shape[0])
+    is_xy = (indexing == "xy" and size >= 2)
+    if is_xy:
+        shape[0], shape[1] = shape[1], shape[0]
     grids = []
-    view_shape = [1]*size
+    view_shape = [1] * size
     for i in range(size):
         vs = view_shape[:]
-        vs[i]=-1
+        axis = (1 - i) if (is_xy and i < 2) else i
+        vs[axis] = -1
         grids.append(norm_tensors[i].reshape(vs).expand(shape))
-
-    if indexing == "xy" and size >= 2:
-        grids = [g.transpose(0, 1) for g in grids]
     return grids
 
 
@@ -531,9 +559,11 @@ def diag(x,diagonal=0):
     if not (x.ndim == 1 or x.ndim == 2):
         raise ValueError("diag: input must be a 1-D vector or 2-D matrix")
     diagonal = int(diagonal)
-    result = try_dispatch("tensor.diag", x, diagonal)
-    if result is not None:
-        return result
+    _is_reg = getattr(try_dispatch, "_is_registered", None)
+    if _is_reg is None or _is_reg("tensor.diag"):
+        result = try_dispatch("tensor.diag", x, diagonal)
+        if result is not None:
+            return result
     if isinstance(x, Var):
         if x.ndim == 1:
             res = _BACKEND_SHAPE(x, 0, diagonal, 5)
@@ -654,10 +684,31 @@ Examples::
         assert (y.numpy() == [[6,5],[8,7],[2,1],[4,3]]).all()
 
     '''
+    if dims is not None:
+        s_t = (shifts,) if isinstance(shifts, int) else shifts
+        d_t = (dims,) if isinstance(dims, int) else dims
+        if len(d_t) != len(s_t):
+            raise ValueError(
+                "roll: shifts and dims must have the same length, got {} and {}".format(
+                    len(d_t), len(s_t)
+                )
+            )
+        if len(d_t) == 1 and isinstance(x, Var) and x.ndim > 0:
+            _is_reg = getattr(try_dispatch, "_is_registered", None)
+            if _is_reg is None or _is_reg("tensor.roll"):
+                result = try_dispatch("tensor.roll", x, shifts, dims)
+                if result is not None:
+                    return result
+            d0 = d_t[0] % x.ndim
+            if x.shape[d0] > 0:
+                res = _BACKEND_SHAPE(x, int(d0), int(s_t[0]), 1)
+                if res is not None:
+                    return res
     import jittor as jt
-    result = try_dispatch("tensor.roll", x, shifts, dims)
-    if result is not None:
-        return result
+    if dims is None or not (isinstance(x, Var) and x.ndim > 0 and len(dims if not isinstance(dims, int) else (dims,)) == 1):
+        result = try_dispatch("tensor.roll", x, shifts, dims)
+        if result is not None:
+            return result
     if dims is None:
         # torch: when dims is None the tensor is FLATTENED, rolled by the (scalar)
         # shift, then restored to the original shape (NOT rolled along dim 0).
@@ -667,18 +718,6 @@ Examples::
         shifts = (shifts,)
     if isinstance(dims, int):
         dims = (dims,)
-    if len(dims) != len(shifts):
-        raise ValueError(
-            "roll: shifts and dims must have the same length, got {} and {}".format(
-                len(shifts), len(dims)
-            )
-        )
-    if len(dims) == 1 and isinstance(x, Var) and x.ndim > 0:
-        d0 = dims[0] % x.ndim
-        if x.shape[d0] > 0:
-            res = _BACKEND_SHAPE(x, int(d0), int(shifts[0]), 1)
-            if res is not None:
-                return res
     ids = [ f'i{i}' for i in range(x.ndim) ]
     axis_shifts = {}
     for i in range(len(dims)):
@@ -727,14 +766,16 @@ def triu(input: Var, diagonal:int=0) -> Var:
         assert jt.all_equal(b, [[1,1,1],[1,1,1],[0,1,1]])
 
     '''
-    import jittor as jt
-    result = try_dispatch("tensor.triu", input, diagonal)
-    if result is not None:
-        return result
+    _is_reg = getattr(try_dispatch, "_is_registered", None)
+    if _is_reg is None or _is_reg("tensor.triu"):
+        result = try_dispatch("tensor.triu", input, diagonal)
+        if result is not None:
+            return result
     if isinstance(input, Var) and input.ndim >= 2:
         res = _BACKEND_SHAPE(input, 0, int(diagonal), 2)
         if res is not None:
             return res
+    import jittor as jt
     nd = input.ndim
     if nd >= 2:
         d = int(diagonal)
@@ -768,14 +809,16 @@ def tril(input: Var, diagonal:int=0) -> Var:
         assert jt.all_equal(b, [[0,0,0],[1,0,0],[1,1,0]])
 
     '''
-    import jittor as jt
-    result = try_dispatch("tensor.tril", input, diagonal)
-    if result is not None:
-        return result
+    _is_reg = getattr(try_dispatch, "_is_registered", None)
+    if _is_reg is None or _is_reg("tensor.tril"):
+        result = try_dispatch("tensor.tril", input, diagonal)
+        if result is not None:
+            return result
     if isinstance(input, Var) and input.ndim >= 2:
         res = _BACKEND_SHAPE(input, 0, int(diagonal), 3)
         if res is not None:
             return res
+    import jittor as jt
     nd = input.ndim
     if nd >= 2:
         d = int(diagonal)

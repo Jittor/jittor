@@ -1,4 +1,5 @@
 #include "bindings/pyjt/fast/py_fast_internal.h"
+#include "ops/backend_dispatch.h"
 #include "ops/broadcast_to_op.h"
 
 namespace jittor {
@@ -16,8 +17,6 @@ auto make_prepared_code = op_constructor<VarPtr, NanoVector, NanoString, vector<
     const string*, DataMap&&, string&&>("code");
 auto make_strided_code = op_constructor<VarPtr, NanoVector, NanoString, vector<Var*>&&,
     const string*, DataMap&&, string&&, bool>("code");
-auto make_fast_cat2 = op_constructor<VarPtr, Var*, Var*, int, bool>("fast_cat2");
-auto make_fast_cat_n = op_constructor<VarPtr, vector<Var*>&&, int>("fast_cat_n");
 #if defined(IS_CUDA) && !defined(IS_COREX)
 auto make_native_cuda_code = op_constructor<VarPtr, NanoVector, NanoString, vector<Var*>&&,
     NativeCudaCode>("code");
@@ -27,8 +26,14 @@ auto make_native_cuda_code = op_constructor<VarPtr, NanoVector, NanoString, vect
 PyObject* fast_cat(PyObject* tensors, int64 dim) {
     if (!tracing_fn || !(PyList_CheckExact(tensors) || PyTuple_CheckExact(tensors)))
         return not_implemented();
-    PyObjHolder seq(PySequence_Fast(tensors, "tensors"));
-    Py_ssize_t n = PySequence_Fast_GET_SIZE(seq.obj);
+    // Take an owning immutable tuple snapshot so list-mutating finalizers
+    // cannot invalidate `items` or `vars` during direct-exec preparation.
+    PyObject* tuple_raw = PyTuple_CheckExact(tensors)
+        ? (Py_INCREF(tensors), tensors)
+        : PySequence_Tuple(tensors);
+    if (!tuple_raw) return nullptr;
+    PyObjHolder seq(tuple_raw);
+    Py_ssize_t n = PyTuple_GET_SIZE(seq.obj);
     PyObject** items = PySequence_Fast_ITEMS(seq.obj);
     if (n < 2 || n > 64) return not_implemented();
     vector<Var*> vars(n);
@@ -73,6 +78,7 @@ PyObject* fast_cat(PyObject* tensors, int64 dim) {
             return not_implemented();
         for (int d = 0; d < ndim; d++)
             if (d != dim && v->shape[d] != shape[d]) return not_implemented();
+        if (v->shape[dim] > std::numeric_limits<int64>::max() - total) return not_implemented();
         total += v->shape[dim];
     }
     // A tensor moved to another device keeps no placement to follow; there
@@ -105,13 +111,16 @@ PyObject* fast_cat(PyObject* tensors, int64 dim) {
     if (direct) {
         shape = vars[0]->shape;
         total = 0;
-        for (auto* v : vars) total += v->shape[dim];
+        for (auto* v : vars) {
+            if (v->shape[dim] > std::numeric_limits<int64>::max() - total) return not_implemented();
+            total += v->shape[dim];
+        }
     }
     if (registered && !direct) {
         // torch.cat normalizes to a list before selection; concat then passes
         // a tuple of the promoted inputs to its provider. Keep that observable
         // distinction for custom supports predicates and implementations.
-        PyObjHolder normalized(PySequence_List(tensors));
+        PyObjHolder normalized(PySequence_List(seq.obj));
         PyObjHolder axis(PyLong_FromLongLong(dim));
         PyObjHolder select_args(PyTuple_Pack(2, normalized.obj, axis.obj));
         PyObjHolder name(PyUnicode_FromString("tensor.concat"));
@@ -154,47 +163,29 @@ PyObject* fast_cat(PyObject* tensors, int64 dim) {
     NanoVector out_shape;
     for (int d = 0; d < ndim; d++) out_shape.push_back(d == dim ? total : shape[d]);
 
-#if defined(IS_CUDA) && !defined(IS_COREX)
-    // Eager fast path when both contiguous inputs are already materialized on
-    // CUDA outside capture: launches directly without constructing graph nodes.
-    constexpr int64 max_pair_elements = 1 << 24;
-    constexpr int64 max_scalar_elements = 1 << 20;
-    if (!has_meta && n == 2 && runtime_flag_no_grad() && !state_capture_active()
-            && accelerator_backend_id() == BackendId::Cuda && !dtype.is_complex()
-            && vars[0]->num <= max_pair_elements
-            && vars[1]->num <= max_pair_elements - vars[0]->num
-            && vars[0]->is_contiguous() && vars[1]->is_contiguous()
-            && query_dispatch_context(vars).backend == "cuda") {
-        int64 outer = 1;
-        for (int axis = 0; axis < dim; ++axis) outer *= shape[axis];
-        const int64 left = vars[0]->num / outer, right = vars[1]->num / outer;
-        const int64 alignment = (left * dtype.dsize()) | (right * dtype.dsize())
-            | vars[0]->storage_offset_bytes | vars[1]->storage_offset_bytes;
-        if (vars[0]->num + vars[1]->num <= max_scalar_elements || (alignment & 15) == 0) {
-            NativeCudaCode kernel{run_cat_pair, left, right};
-            auto result = try_eager_cuda_code(out_shape, dtype, vars.data(), 2, kernel,
-                                              "cuda_eager_cat");
-            if (result) return to_py_object<VarHolder*>(new VarHolder(move(result)));
-        }
-    }
-#endif
-    // Single-kernel precompiled 2..32-tensor CUDA concatenation (works in both
-    // inference and training, eager, GraphReplay, and StepCapture because
-    // FastCat2Op/FastCatNOp are purely functional with exact slice backward).
+    // Single-path precompiled 2..32-tensor CUDA concatenation via
+    // BackendOpSlot::Cat2 / CatN (direct-exec when materialized & no_grad,
+    // FastCat2Op / FastCatNOp otherwise — zero duplicate eager side-paths).
     if (!has_meta
             && accelerator_backend_id() == BackendId::Cuda
             && (dtype.dsize() == 1 || dtype.dsize() == 2
-                || dtype.dsize() == 4 || dtype.dsize() == 8)) {
+                || dtype.dsize() == 4 || dtype.dsize() == 8)
+            && query_dispatch_context(vars).backend == "cuda") {
         if (n == 2
                 && !(state_capture_active() && runtime_flag_no_grad())
-                && has_op("fast_cat2")
-                && ((vars[0]->is_contiguous() && vars[1]->is_contiguous()) || ndim <= 4)
-                && query_dispatch_context(vars).backend == "cuda") {
-            VarPtr out = make_fast_cat2(vars[0], vars[1], (int)dim, false);
-            return to_py_object<VarHolder*>(new VarHolder(move(out)));
+                && ((vars[0]->is_contiguous() && vars[1]->is_contiguous()) || ndim <= 4)) {
+            const BackendOpEntry& entry = lookup_backend_op(BackendId::Cuda, BackendOpSlot::Cat2);
+            if (entry.py_fn && (entry.allow_amp || amp_reg == 0)) {
+                PyObjHolder dim_obj(PyLong_FromLongLong(dim));
+                if (!dim_obj.obj) return nullptr;
+                PyObject* call_args[4] = {items[0], items[1], dim_obj.obj, Py_False};
+                PyTensorFrontendScope frontend_scope(nullptr, items, n, true);
+                PyObject* res = entry.py_fn(call_args, 4);
+                if (res) return res;
+                if (PyErr_Occurred()) return nullptr;
+            }
         }
-        if (n >= 3 && n <= 32 && has_op("fast_cat_n")
-                && query_dispatch_context(vars).backend == "cuda") {
+        if (n >= 3 && n <= 32) {
             auto cat_n_row_ok = [](const Var* v, int d) -> bool {
                 int nd = (int)v->shape.size();
                 if (nd <= 0 || d < 0 || d >= nd) return false;
@@ -231,31 +222,19 @@ PyObject* fast_cat(PyObject* tensors, int64 dim) {
                 }
             }
             if (all_supported) {
-                VarPtr out = make_fast_cat_n(move(vars), (int)dim);
-                return to_py_object<VarHolder*>(new VarHolder(move(out)));
+                const BackendOpEntry& entry = lookup_backend_op(BackendId::Cuda, BackendOpSlot::CatN);
+                if (entry.py_fn && (entry.allow_amp || amp_reg == 0)) {
+                    PyObjHolder dim_obj(PyLong_FromLongLong(dim));
+                    if (!dim_obj.obj) return nullptr;
+                    PyObject* call_args[2] = {seq.obj, dim_obj.obj};
+                    PyTensorFrontendScope frontend_scope(nullptr, items, n, true);
+                    PyObject* res = entry.py_fn(call_args, 2);
+                    if (res) return res;
+                    if (PyErr_Occurred()) return nullptr;
+                }
             }
         }
     }
-#if defined(IS_CUDA) && !defined(IS_COREX)
-    // Fallback vectorized pair copy for dtypes outside FastCat2Op's 1..8B set.
-    if (!has_meta && n == 2 && runtime_flag_no_grad() && !state_capture_active()
-            && accelerator_backend_id() == BackendId::Cuda && !dtype.is_complex()
-            && vars[0]->num <= max_pair_elements
-            && vars[1]->num <= max_pair_elements - vars[0]->num
-            && vars[0]->is_contiguous() && vars[1]->is_contiguous()
-            && query_dispatch_context(vars).backend == "cuda") {
-        int64 outer = 1;
-        for (int axis = 0; axis < dim; ++axis) outer *= shape[axis];
-        const int64 left = vars[0]->num / outer, right = vars[1]->num / outer;
-        const int64 alignment = (left * dtype.dsize()) | (right * dtype.dsize())
-            | vars[0]->storage_offset_bytes | vars[1]->storage_offset_bytes;
-        if (vars[0]->num + vars[1]->num <= max_scalar_elements || (alignment & 15) == 0) {
-            NativeCudaCode kernel{run_cat_pair, left, right};
-            auto result = make_native_cuda_code(out_shape, dtype, move(vars), kernel);
-            return to_py_object<VarHolder*>(new VarHolder(move(result)));
-        }
-    }
-#endif
     PyObjHolder capturing(PyObject_CallObject(tracing_fn, nullptr));
     if (!capturing.obj) return nullptr;
     int active = PyObject_IsTrue(capturing.obj);

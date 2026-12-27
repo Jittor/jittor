@@ -41,3 +41,6 @@ static inline bool cuda_fast_embedding_renorm_layout(
     out.total_bytes = static_cast<size_t>(header + max_u * row_elem);
     return true;
 }
+EXTERN_LIB void cuda_fast_triu_tril_u32(
+    const void* x, void* y,
+    int64_t batch, int64_t rows, int64_t cols, int64_t diagonal, int is_lower);
