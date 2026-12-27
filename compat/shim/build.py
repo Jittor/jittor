@@ -6,6 +6,7 @@ import ctypes
 import glob
 import importlib.machinery
 import hashlib
+import json
 import os
 import pathlib
 import subprocess
@@ -268,16 +269,39 @@ def _setuptools_build_root(ext_root: pathlib.Path, env: Optional[dict] = None) -
     return build_temp.parents[3]
 
 
+def _record_inplace_outputs(
+    ext: NativeExtension,
+    build_lib: pathlib.Path,
+    outputs: Sequence[str],
+    cpp_ext,
+) -> None:
+    # Only count plain setuptools copies. A library left in build-lib may no
+    # longer be declared, and package_dir can remap its in-place destination.
+    index = build_lib.parent / "plain-outputs.json"
+    if len(outputs) < 2 and not index.exists():
+        return
+    cached = {}
+    for path in _extension_outputs(os.fspath(build_lib)):
+        if not os.path.isfile(cpp_ext.stamp_path(path)):
+            cached.setdefault(os.path.basename(path), []).append(path)
+    copies = [
+        os.path.relpath(output, ext.root) for output in outputs
+        if any(_same_file_contents(output, path)
+               for path in cached.get(os.path.basename(output), ()))
+    ]
+    if copies or index.exists():
+        cpp_ext._atomic_write_json(index, copies)
+
+
 def _cached_setuptools_outputs_current(
     ext: NativeExtension,
     inputs: Sequence[str],
     cpp_ext,
-    env: Optional[dict],
+    build_lib: pathlib.Path,
 ) -> bool:
     if not ext.setup_py:
         return False
     ext_root = pathlib.Path(ext.root).resolve()
-    _build_temp, build_lib = _setuptools_build_dirs(ext_root, env)
     if not build_lib.is_dir():
         return False
     cached_outputs = _extension_outputs(os.fspath(build_lib))
@@ -340,7 +364,7 @@ def _source_outputs_current(
     return newest_output >= newest_input
 
 
-def _needs_build(ext: NativeExtension, env: Optional[dict] = None) -> bool:
+def _needs_build(ext: NativeExtension, build_lib: pathlib.Path) -> bool:
     outputs = [
         p for p in _extension_outputs(ext.root)
         if os.path.sep + "build" + os.path.sep not in p
@@ -351,7 +375,16 @@ def _needs_build(ext: NativeExtension, env: Optional[dict] = None) -> bool:
     except EXPECTED as exc:
         swallowed("shim/build.py _needs_build: from jittor.compat.shim import cpp_extension as _cpp_ext", exc)
         return True
-    if _cached_setuptools_outputs_current(ext, inputs, _cpp_ext, env):
+    # A current sibling must not mask a missing copy. Let build_ext restore
+    # it incrementally so that valid objects and libraries can be reused.
+    index = build_lib.parent / "plain-outputs.json"
+    try:
+        expected = json.loads(index.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        expected = []
+    if expected and not set(expected).issubset(os.path.relpath(p, ext.root) for p in outputs):
+        return True
+    if _cached_setuptools_outputs_current(ext, inputs, _cpp_ext, build_lib):
         return False
     return not _source_outputs_current(ext, outputs, inputs, _cpp_ext)
 
@@ -388,7 +421,7 @@ def build_extension_dirs(
         build_temp_path, build_lib_path = _setuptools_build_dirs(ext_root, child_env)
         build_root = _setuptools_build_root(ext_root, child_env)
         child_env["JITTOR_TORCH_EXTENSIONS_DIR"] = os.fspath(build_root)
-        if not force and not _needs_build(ext, env=child_env):
+        if not force and not _needs_build(ext, build_lib_path):
             _log(verbose, "extension up-to-date: %s" % ext.root)
             continue
         _log(verbose, "build_ext: %s" % ext.root)
@@ -414,14 +447,16 @@ def build_extension_dirs(
                 timeout=_build_timeout_seconds(),
             )
         except subprocess.TimeoutExpired:
-            if force or _needs_build(ext, env=child_env):
+            if force or _needs_build(ext, build_lib_path):
                 raise
             _log(verbose, "build_ext timed out after usable outputs were produced: %s" % ext.root)
         try:
             from jittor.compat.shim import cpp_extension as _cpp_ext
-            for path in _extension_outputs(ext.root):
+            outputs = _extension_outputs(ext.root)
+            for path in outputs:
                 if os.path.sep + "build" + os.path.sep not in path:
                     _cpp_ext.write_toolchain_stamp(path, {"root": ext.root})
+            _record_inplace_outputs(ext, build_lib, outputs, _cpp_ext)
         except EXPECTED as exc:
             swallowed("shim/build.py build_extension_dirs: from jittor.compat.shim import cpp_extension as _cpp_ext", exc)
         built.append(ext.root)

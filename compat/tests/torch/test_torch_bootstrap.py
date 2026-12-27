@@ -1125,6 +1125,50 @@ class TestTorchBootstrap(unittest.TestCase):
             extensions = scan_extension_dirs(project_root=root)
             self.assertEqual([item.setup_py for item in extensions], [str(root / "setup.py")])
 
+    def test_setuptools_restores_one_missing_inplace_extension(self):
+        from jittor.compat.shim import build, cpp_extension
+
+        with tempfile.TemporaryDirectory(dir=_TEST_STATE_ROOT) as directory, \
+                mock.patch.dict(os.environ, JITTOR_TORCH_EXTENSIONS_DIR=directory), \
+                mock.patch.object(cpp_extension, "toolchain_signature", return_value={}), \
+                mock.patch.object(build.subprocess, "run") as run:
+            root = pathlib.Path(directory).resolve() / "project"
+            root.mkdir()
+            (root / "setup.py").touch()
+            _, lib = build._setuptools_build_dirs(root)
+            packages = ["first", "second"]
+
+            def build_ext(cmd, **kwargs):
+                self.assertNotIn("--force", cmd)
+                for pkg in packages:
+                    cached = lib / pkg / "probe.so"
+                    output = root / "src" / pkg / "probe.so"
+                    cached.parent.mkdir(parents=True, exist_ok=True)
+                    output.parent.mkdir(parents=True, exist_ok=True)
+                    if not cached.exists():
+                        cached.write_text(pkg)
+                    shutil.copyfile(cached, output)
+
+            run.side_effect = build_ext
+            unrelated = root / "probe.so"
+            unrelated.write_text("unrelated")
+            self.assertEqual(build.build_extension_dirs([root]), [str(root)])
+            unrelated.unlink()
+            self.assertEqual(build.build_extension_dirs([root]), [])
+
+            first = root / "src" / "first" / "probe.so"
+            first.unlink()
+            self.assertEqual(build.build_extension_dirs([root]), [str(root)])
+            self.assertEqual(first.read_text(), "first")
+            self.assertEqual(build.build_extension_dirs([root]), [])
+
+            # Dropping an extension can leave both its library and stamp behind.
+            packages.remove("first")
+            first.unlink()
+            self.assertEqual(build.build_extension_dirs([root]), [str(root)])
+            self.assertFalse(first.exists())
+            self.assertEqual(build.build_extension_dirs([root]), [])
+
     def test_explicit_extension_directory_can_build_plain_setup(self):
         from jittor.compat.shim.build import _extension_from_user_item
 
