@@ -33,6 +33,29 @@ _ALLOWED_NATIVE_DTYPES = None
 _STORAGE_IS_CONTIGUOUS = None
 
 
+def scalar_first_moment(momentum, grad, weight):
+    """Match the FP32 rounding of CUDA AdamW's single-tensor lerp_."""
+    with device_scope_like(momentum):
+        inputs = [x if x._storage_is_contiguous() else x.contiguous()
+                  for x in (momentum, grad)]
+        return jt.code(
+            momentum.shape, momentum.dtype, inputs, backend="cuda",
+            data={"weight": weight},
+            cuda_src="""
+                __global__ static void adamw_lerp(
+                        const float* m, const float* g, float* out, int64_t n, float w) {
+                    int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+                    if (i >= n) return;
+                    const float delta = __fsub_rn(g[i], m[i]);
+                    out[i] = fabsf(w) < 0.5f ? fmaf(w, delta, m[i])
+                                             : fmaf(w - 1.0f, delta, g[i]);
+                }
+                const int64_t n = out0->num;
+                if (n) adamw_lerp<<<(n + 255) / 256, 256>>>(
+                    in0_p, in1_p, out0_p, n, data["weight"]);
+            """)
+
+
 def _bind_native_dtypes():
     global _NATIVE_DTYPE_GETTER, _ALLOWED_NATIVE_DTYPES, _STORAGE_IS_CONTIGUOUS
     cls = jt.core.Var
