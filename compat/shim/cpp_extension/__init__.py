@@ -133,7 +133,7 @@ def _compiler_cuda_arch_flags(value):
     return flags
 
 
-def _cuda_arch_flags(jittor, compiler):
+def _cuda_arch_flags(jittor, compiler, *, required=True):
     explicit = os.environ.get("TORCH_CUDA_ARCH_LIST")
     if explicit:
         flags = _torch_cuda_arch_flags(explicit)
@@ -143,7 +143,7 @@ def _cuda_arch_flags(jittor, compiler):
     if flags:
         return flags
     flags = _compiler_cuda_arch_flags(getattr(compiler, "nvcc_flags", ""))
-    if flags:
+    if flags or not required:
         return flags
     raise RuntimeError(
         "cannot determine CUDA architecture; make a GPU visible or set "
@@ -273,12 +273,14 @@ def _jittor_config():
 _CFG = None
 
 
-def _arch_flags(c):
+def _arch_flags(c, *, required=True):
     """The CUDA arch flags of config ``c``, resolved on first use."""
     flags = c.get("arch_flags")
     if flags is None:
-        flags = _cuda_arch_flags(*c["_arch_inputs"])
-        c["arch_flags"] = flags
+        flags = _cuda_arch_flags(*c["_arch_inputs"], required=required)
+        # A CPU stamp can have no target. A later nvcc invocation still needs one.
+        if flags:
+            c["arch_flags"] = flags
     return flags
 
 
@@ -372,7 +374,7 @@ def toolchain_signature():
         "cc_path": c["cc_path"],
         "nvcc_path": c["nvcc_path"],
         "ext_suffix": c["ext_suffix"],
-        "arch_flags": list(_arch_flags(c)),
+        "arch_flags": list(_arch_flags(c, required=False)),
         "cuda_libs": [os.path.realpath(path) for path in c["cuda_libs"]],
         "cudart_lib": os.path.realpath(c["cudart_lib"]) if c["cudart_lib"] else None,
         "cuda_wheel_fingerprint": c["cuda_wheel_fingerprint"],

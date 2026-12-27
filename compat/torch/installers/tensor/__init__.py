@@ -428,8 +428,6 @@ def _install_reductions(g):
         g.logaddexp = logaddexp
         Var.logaddexp = logaddexp
 
-from .methods import _install_tensor_methods
-
 from ...tensor_state import compatibility_owner
 from ...frontend import _placement_request, tensor_frontend
 
@@ -447,6 +445,10 @@ def no_grad(func=None):
 
 def enable_grad(func=None):
     return _GradDecoratorCtx(_orig_enable_grad, func, _no_grad_target=0)
+
+
+# Tensor writers use the grad decorators at definition time.
+from .methods import _install_tensor_methods
 
 
 class _InferenceModeScope:
@@ -1283,8 +1285,20 @@ class memory_format:
     pass
 
 
-def _nested_from_tensors(tensors, *a, layout=None, **k):
-    return _NestedTensor.from_tensors(tensors, ragged_idx=k.pop("ragged_idx", 1))
+def _nested_from_tensors(tensors, *, dtype, device, layout, ragged_idx=1):
+    # The packed representation currently supports only jagged layout.
+    return _NestedTensor.from_tensors(
+        tensors, ragged_idx=ragged_idx, dtype=dtype, device=device)
+
+
+def as_nested_tensor(ts, dtype=None, device=None, layout=None):
+    return _nested_from_tensors(ts, dtype=dtype, device=device, layout=layout)
+
+
+def nested_tensor(tensor_list, *, dtype=None, layout=None, device=None, **kwargs):
+    return _nested_from_tensors(
+        tensor_list, dtype=dtype, device=device, layout=layout,
+        ragged_idx=kwargs.get("ragged_idx", 1))
 
 
 def _nested_from_jagged(values, offsets, *a, **k):
@@ -1955,8 +1969,8 @@ def install(ctx):
     import types as _types_nested
     nested_mod = _types_nested.ModuleType("torch.nested")
     nested_mod.__path__ = []
-    nested_mod.as_nested_tensor = _nested_from_tensors
-    nested_mod.nested_tensor = _nested_from_tensors
+    nested_mod.as_nested_tensor = as_nested_tensor
+    nested_mod.nested_tensor = nested_tensor
     nested_mod.nested_tensor_from_jagged = _nested_from_jagged
     g.nested = nested_mod
     _modules["torch.nested"] = nested_mod

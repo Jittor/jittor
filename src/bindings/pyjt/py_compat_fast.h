@@ -33,10 +33,12 @@ PyObject* frontend_dtype(PyObject* self);
 // Differentiate once, preserving missing targets. If every result already
 // has its target's dtype, prepare ordinary stopped gradients in native code;
 // otherwise return the untouched results for the frontend's normalization.
-// The tuple is (gradients, prepared); create_graph keeps derivative edges.
+// A hook result dictionary populated during grad() also needs the original
+// Var IDs. The tuple is (gradients, prepared); create_graph keeps derivative edges.
 // @pyjt(_grad_optional_prepare)
 PyObject* grad_optional_prepare(VarHolder* loss,
-    const vector<VarHolder*>& targets, bool retain_graph, bool create_graph);
+    const vector<VarHolder*>& targets, bool retain_graph, bool create_graph,
+    PyObject* hook_results=nullptr);
 
 // Batch the existing imperative storage writes after the optimizer has
 // resolved its group readers. False leaves every destination untouched.
@@ -482,7 +484,7 @@ PyObject* acl_eager_matmul_fast(PyObject* a_obj, PyObject* b_obj,
 // Returns true if the entire active batch was executed in-place on CUDA.
 // @pyjt(_try_cuda_eager_fused_adamw)
 bool try_cuda_eager_fused_adamw(PyObject* active_entries, double lr, double beta1,
-    double beta2, double weight_decay, double eps);
+    double beta2, double weight_decay, double eps, bool torch_foreach=false);
 // Direct eager in-place ACL multi-tensor AdamW step via aclnnApplyAdamWV2.
 // @pyjt(_try_acl_eager_fused_adamw)
 bool try_acl_eager_fused_adamw(PyObject* active_entries, double lr, double beta1,
@@ -571,6 +573,8 @@ PyObject* make_fast_chunk(PyObject* fallback, PyObject* tensor_type,
 // @pyjt(_make_fast_split)
 PyObject* make_fast_split(PyObject* fallback, PyObject* tensor_type,
                           PyObject* param_type);
+// @pyjt(_make_fast_is_tensor)
+PyObject* make_fast_is_tensor(PyObject* owner);
 // @pyjt(_make_fast_grad_mode)
 PyObject* make_fast_grad_mode(PyObject* fallback, int mode);
 // @pyjt(_is_inference_mode_enabled)

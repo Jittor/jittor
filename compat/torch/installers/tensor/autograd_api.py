@@ -302,6 +302,7 @@ def _backward_impl(self, gradient=None, retain_graph=None, create_graph=False, i
     from jittor._core.dtypes import dtype_name as _dtype_name
     self_complex = _dtype_name(self.dtype).startswith("complex")
     retain_graph = bool(create_graph) if retain_graph is None else bool(retain_graph)
+    sync_roots = None
     if gradient is None:
         if self.numel() != 1:
             raise RuntimeError("grad can be implicitly created only for scalar outputs")
@@ -319,17 +320,12 @@ def _backward_impl(self, gradient=None, retain_graph=None, create_graph=False, i
         if not self_complex and grad_complex:
             raise RuntimeError(
                 "Expected real gradient for real output, got %s" % gradient.dtype)
-        grad_var = gradient
-        if tuple(grad_var.shape) != tuple(self.shape):
-            try:
-                grad_var = grad_var.broadcast(self.shape)
-            except Exception:
-                raise RuntimeError(
-                    "Tensor.backward(gradient=...) expects a gradient with "
-                    "the same shape as the tensor, got %s for a tensor of "
-                    "shape %s" % (tuple(grad_var.shape), tuple(self.shape)))
+        if tuple(gradient.shape) != tuple(self.shape):
+            raise RuntimeError(
+                "Mismatch in shape: grad_output[0] has a shape of %s and "
+                "output[0] has a shape of %s." % (tuple(gradient.shape), tuple(self.shape)))
         with _owner.jt.enable_grad():
-            grad_cast = grad_var.cast(self.dtype)
+            grad_cast = gradient.cast(self.dtype)
             if create_graph and getattr(grad_cast, "requires_grad", False):
                 self = _get_autograd_mod()._VJPSeed()(self, grad_cast)
             else:
@@ -338,6 +334,10 @@ def _backward_impl(self, gradient=None, retain_graph=None, create_graph=False, i
                 if self_complex:
                     self = (self * grad_det.conj()).real.sum()
                 else:
+                    if not create_graph:
+                        # Hooks can mutate storage backing a lazy seed. Settle both
+                        # operands without executing the synthetic product and sum.
+                        sync_roots = [self, grad_det]
                     self = (self * grad_det).sum()
     # Materialize the loss's FORWARD graph before computing gradients. A custom
     # CUDA-ext Function (3DGS rasterizer / fused-ssim) writes its outputs
@@ -353,7 +353,10 @@ def _backward_impl(self, gradient=None, retain_graph=None, create_graph=False, i
     # Qwen3 training step's forward ran twice to capture it. Nor can a
     # capture replay an extension that writes out of band anyway.
     if not _step_capture.active() and not getattr(self, "_is_meta", False):
-        _NativeVar.sync(self, weak_sync=False)
+        if sync_roots is None:
+            _NativeVar.sync(self, weak_sync=False)
+        else:
+            _owner.jt.sync(sync_roots, weak_sync=False)
     # Collect EVERY live optimizer (torch allows several at once — 3DGS uses a
     # Gaussian Adam + an exposure Adam; routing to just _current_optimizer
     # left the other's params with .grad=None -> KeyError 'grads' in step()).

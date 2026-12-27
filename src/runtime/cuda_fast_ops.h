@@ -880,7 +880,7 @@ EXTERN_LIB void cuda_fast_fused_adamw(
     void* const* params, void* const* moments, void* const* variances,
     const void* const* grads, const int64_t* numels, int count,
     int dtype_id, double step_val, double lr, double beta1, double beta2,
-    double weight_decay, double eps);
+    double weight_decay, double eps, bool torch_foreach);
 
 // Internal test hooks:
 // - simulate `cudaEventRecord` failure in `FastOpsScratch`

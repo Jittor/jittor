@@ -446,6 +446,8 @@ include backends/cuda/runtime/fast_ops/nn_loss_softmax.cu
 include backends/cuda/runtime/fast_ops/reduce_scan.cu
 include backends/cuda/runtime/fast_ops/runtime_state.cu
 include backends/cuda/runtime/fast_ops/sorting_cub.cu
+include backends/cuda/runtime/fast_ops/strided_copy.cuh
+include backends/cuda/runtime/fast_ops/strided_to_dense.cu
 include backends/cuda/runtime/fast_ops/vision_pool.cu
 include backends/cuda/runtime/nan_checker.cc
 include backends/cuda/runtime/strided_copy.cu
@@ -1781,6 +1783,7 @@ include src/ops/binary_op.jit.cc
 include src/ops/broadcast_to_op.cc
 include src/ops/broadcast_to_op.h
 include src/ops/broadcast_to_op.jit.cc
+include src/ops/composite/adamw_lerp.h
 include src/ops/composite/arg_reduce_op.cc
 include src/ops/composite/arg_reduce_op.h
 include src/ops/composite/argsort_op.cc

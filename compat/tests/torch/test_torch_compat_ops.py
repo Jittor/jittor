@@ -73,6 +73,22 @@ class TestReductions(Base):
     def setUp(self):
         self.x = np.random.RandomState(0).randn(3, 4, 5).astype("float32")
 
+    def test_plain_sum_skips_dimension_normalization(self):
+        from unittest.mock import patch
+        from jittor.compat.torch.installers.tensor import shape_api
+
+        def body(dev):
+            x = torch.tensor([[1., 2.], [3., 4.]], device=dev, requires_grad=True)
+            with patch.object(shape_api, "_norm_reduce_kw", wraps=shape_api._norm_reduce_kw) as normalize:
+                method, function = x.sum(), torch.sum(x)
+            normalize.assert_not_called()
+            total = method + function
+            self.assertEqual(total.item(), 20.)
+            self.ae(torch.autograd.grad(total, x)[0].cpu().numpy(), np.full((2, 2), 2.))
+            self.ae(x.sum(axis=1, keepdims=True).detach().cpu().numpy(), [[3.], [7.]])
+
+        both_devices(body)
+
     def test_sum_dim_keepdim(self):
         x = self.x
         for dim in [0, 1, 2, -1]:
@@ -385,16 +401,49 @@ class TestGather(Base):
 
 
 class TestNestedTensor(Base):
+    def test_nested_tensor_identity(self):
+        class OtherTensor(torch.Tensor):
+            pass
+
+        class Pretender:
+            is_nested = True
+
+        def body(dev):
+            items = [
+                torch.tensor([1, 2, 3], device=dev),
+                torch.tensor([1], device=dev),
+                torch.tensor([1, 2], device=dev),
+            ]
+            with jt.flag_scope(backend_fallback="error"):
+                nested = torch.nested.nested_tensor(items)
+                self.assertIsInstance(nested, torch.Tensor)
+                self.assertTrue(torch.is_tensor(nested))
+                self.assertTrue(nested.is_nested)
+                self.assertNotIsInstance(nested, jt.Var)
+                self.assertNotIsInstance(nested, OtherTensor)
+                self.assertNotIsInstance(nested, torch.nn.Parameter)
+                self.assertFalse(issubclass(type(nested), OtherTensor))
+                self.assertFalse(issubclass(type(nested), torch.nn.Parameter))
+                dense = torch.ones(2, device=dev)
+                parameter = torch.nn.Parameter(dense)
+                for tensor in (dense, parameter, dense.as_subclass(OtherTensor)):
+                    self.assertIsInstance(tensor, torch.Tensor)
+                    self.assertTrue(torch.is_tensor(tensor))
+                self.assertIsInstance(parameter, torch.nn.Parameter)
+                for obj in (Pretender(), items, jt.array([1])):
+                    self.assertNotIsInstance(obj, torch.Tensor)
+                    self.assertFalse(torch.is_tensor(obj))
+
+        both_devices(body)
+
     def test_nested_jagged_basic(self):
         def body(dev):
             items = [torch.arange(2), torch.arange(3) + 10, torch.arange(4) + 20]
             nested = torch.nested.as_nested_tensor(items, layout=torch.jagged)
 
-            # In torch a nested tensor *is* a Tensor. Here it is a stand-in
-            # (compat/torch/nested.py) that cannot be one: its shape is
-            # (3, -1), which no Var can hold. Asserted as it stands so that
-            # making it a real subclass turns this red -- see KI-COMPAT-001.
-            self.assertFalse(isinstance(nested, torch.Tensor))
+            self.assertIsInstance(nested, torch.Tensor)
+            self.assertTrue(torch.is_tensor(nested))
+            self.assertTrue(issubclass(type(nested), torch.Tensor))
             self.assertTrue(hasattr(nested, "values") and hasattr(nested, "offsets"))
             self.assertTrue(nested.is_nested)
             self.assertEqual(nested.layout, torch.jagged)
@@ -411,6 +460,8 @@ class TestNestedTensor(Base):
                     msg=f"padded output_size {dev}")
 
             rebuilt = torch.nested.nested_tensor_from_jagged(nested.values(), nested.offsets())
+            self.assertIsInstance(rebuilt, torch.Tensor)
+            self.assertTrue(torch.is_tensor(rebuilt))
             self.assertTrue(torch.equal(nested, rebuilt))
             via_nested_tensor = torch.nested.nested_tensor(items, layout=torch.jagged)
             self.assertTrue(torch.equal(nested, via_nested_tensor))
@@ -418,6 +469,46 @@ class TestNestedTensor(Base):
             self.assertIs(NestedTensor, type(nested))
 
         both_devices(body)
+
+    def test_nested_tensor_row_dtype_and_device(self):
+        def body(dev):
+            rows = [[1, 2, 3], [1], [1, 2]]
+            with jt.flag_scope(backend_fallback="error"):
+                nested = torch.nested.nested_tensor(rows, device=dev)
+                self.assertEqual(nested.device.type, dev)
+                self.assertEqual(nested.dtype, torch.int64)
+                self.assertEqual([row.tolist() for row in nested.unbind()], rows)
+                for row in nested.unbind():
+                    self.assertIsInstance(row, torch.Tensor)
+                    self.assertEqual(row.device.type, dev)
+                    self.assertEqual(row.dtype, torch.int64)
+                converted = torch.nested.nested_tensor(rows, dtype=torch.float32, device=dev)
+                self.assertEqual(converted.dtype, torch.float32)
+                self.assertEqual(converted.device.type, dev)
+
+        both_devices(body)
+
+    def test_as_nested_tensor_positional_options_preserve_gradients(self):
+        def body(dev):
+            rows = [torch.tensor(row, device="cpu", requires_grad=True)
+                    for row in ([1., 2.], [3.])]
+            with jt.flag_scope(backend_fallback="error"):
+                nested = torch.nested.as_nested_tensor(rows, torch.float64, dev, torch.jagged)
+                self.assertEqual(nested.dtype, torch.float64)
+                self.assertEqual(nested.device.type, dev)
+                self.assertEqual(nested.layout, torch.jagged)
+                values = nested.values()
+                (values * values).sum().backward()
+                for row, expected in zip(rows, ([2., 4.], [6.])):
+                    self.assertEqual(row.grad.dtype, row.dtype)
+                    self.assertEqual(row.grad.device, row.device)
+                    self.ae(row.grad.cpu().numpy(), expected)
+
+        both_devices(body)
+
+    def test_nested_tensor_requires_keyword_options(self):
+        with self.assertRaises(TypeError):
+            torch.nested.nested_tensor([[1], [2, 3]], torch.float64)
 
 
 class TestTypeAndDeviceSemantics(Base):

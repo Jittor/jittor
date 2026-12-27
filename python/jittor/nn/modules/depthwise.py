@@ -17,7 +17,7 @@ from jittor.nn.functional._amp import bias_for_compute_dtype
 from jittor.nn.functional._layout import channels_last_source, channels_last_view, records_no_grad
 from jittor.backends.cuda.kernels.nn.depthwise import (
     depthwise_forward, depthwise_forward_nhwc, depthwise_backward,
-    _depthwise_forward_rows, _supports_depthwise_rows,
+    _depthwise_forward_rows, _signal_geometry, _supports_depthwise_rows,
 )
 
 class DepthwiseConv(Function):
@@ -46,7 +46,9 @@ class DepthwiseConv(Function):
         self.has_bias = bias is not None
         shape = self._output_shape(x, weight)
         if self.has_bias:
-            # conv2d only supplies a bias to this Function for the row kernel.
+            if dtype_name(x.dtype) == "bfloat16":
+                return depthwise_forward(x, weight, shape, self.stride, self.padding,
+                                         self.dilation, bias)
             return _depthwise_forward_rows(x, weight, shape, self.padding, bias)
         N, C, oh, ow = shape
         if records_no_grad(x, weight):
@@ -106,10 +108,19 @@ def _depthwise_conv2d(x, weight, bias, stride, padding, dilation, groups,
     operator = DepthwiseConv(stride, padding, dilation)
     if (isinstance(bias, jt.Var) and not jt.flags.amp_reg
             and dtype_name(bias.dtype) == dtype_name(x.dtype)
-            and x._storage_is_contiguous()
-            and _supports_depthwise_rows(x, weight, operator._output_shape(x, weight),
-                                         operator.stride, operator.dilation)):
-        return Function.__call__(operator, x, weight, bias)
+            and x._storage_is_contiguous()):
+        if dtype_name(x.dtype) == "bfloat16":
+            # Single-channel cuDNN convolutions add bias after rounding.
+            # Leave short 1-D filters on the dedicated signal kernel.
+            fuse_bias = (groups > 1 and tuple(bias.shape) == (groups,)
+                         and bias._storage_is_contiguous()
+                         and _signal_geometry(x, weight.shape[-2:], operator.stride,
+                                              operator.padding, operator.dilation) is None)
+        else:
+            fuse_bias = _supports_depthwise_rows(x, weight, operator._output_shape(x, weight),
+                                                 operator.stride, operator.dilation)
+        if fuse_bias:
+            return Function.__call__(operator, x, weight, bias)
     y = operator(x, weight)
     if bias is not None:
         y = y + bias_for_compute_dtype(y, bias).broadcast(y.shape, [0, 2, 3])

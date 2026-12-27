@@ -1,6 +1,7 @@
 """Tensor hooks observe complete node gradients without changing the graph."""
 import gc
 import weakref
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -25,6 +26,147 @@ class TestTensorGradientHooks:
         value.grad = None
         value.square().sum().backward()
         np.testing.assert_array_equal(value.grad.cpu().numpy(), [4., 6.])
+
+    def test_grad_passes_the_same_gradient_through_hooks(self, device):
+        value = torch.tensor([2., 3.], device=device, requires_grad=True)
+        loss = value.square().sum()
+        seen = []
+
+        def passthrough(gradient):
+            seen.append(gradient)
+            return gradient
+
+        with value.register_hook(passthrough), value.register_hook(seen.append):
+            first, = torch.autograd.grad(loss, value, retain_graph=True)
+            assert len(seen) == 2 and first is seen[0] is seen[1]
+            assert not first.requires_grad and first.grad_fn is None
+            np.testing.assert_array_equal(first.cpu().numpy(), [4., 6.])
+
+            second, = torch.autograd.grad(loss, value, create_graph=True)
+            assert len(seen) == 4 and second is seen[2] is seen[3]
+            assert second.requires_grad and second.grad_fn is not None
+        derivative, = torch.autograd.grad(second.sum(), value)
+        np.testing.assert_array_equal(derivative.cpu().numpy(), [2., 2.])
+        assert not derivative.requires_grad and value.grad is None
+
+    def test_grad_hook_sees_stopped_input_before_replacement(self, device):
+        value = torch.tensor([2.], device=device, requires_grad=True)
+        middle = value * 3
+        seen = []
+
+        def replace(gradient):
+            seen.append(gradient)
+            return gradient * 2
+
+        with middle.register_hook(replace):
+            gm, gx = torch.autograd.grad(middle.square().sum(), (middle, value))
+        assert gm is seen[0] and not gm.requires_grad and gm.grad_fn is None
+        np.testing.assert_array_equal(gm.cpu().numpy(), [12.])
+        np.testing.assert_array_equal(gx.cpu().numpy(), [72.])
+
+    def test_grad_preserves_hook_result_history(self, device):
+        value = torch.tensor([2., 3.], device=device, requires_grad=True)
+        source = torch.tensor([4., 5.], device=device, requires_grad=True)
+        result = source.square()
+        with value.register_hook(lambda gradient: result):
+            hooked, ordinary = torch.autograd.grad((value * source).sum(), (value, source))
+        assert hooked is result
+        assert hooked.requires_grad and hooked.grad_fn is not None
+        assert not ordinary.requires_grad and ordinary.grad_fn is None
+        assert value.grad is None and source.grad is None
+        derivative, = torch.autograd.grad(hooked.sum(), source)
+        np.testing.assert_array_equal(derivative.cpu().numpy(), [8., 10.])
+        np.testing.assert_array_equal(ordinary.cpu().numpy(), [2., 3.])
+
+    def test_grad_hook_computation_does_not_create_history(self, device):
+        value = torch.tensor([2., 3.], device=device, requires_grad=True)
+        with value.register_hook(lambda gradient: gradient * value):
+            result, = torch.autograd.grad(value.square().sum(), value)
+        assert not result.requires_grad and result.grad_fn is None
+        np.testing.assert_array_equal(result.cpu().numpy(), [8., 18.])
+
+    def test_grad_add_passes_replacement_to_upstream_hook(self, device):
+        value = torch.tensor([2.], device=device, requires_grad=True)
+        bias = torch.tensor([1.], device=device)
+        middle = value + bias
+        source = torch.tensor([4.], device=device, requires_grad=True)
+        replacement = source.square()
+        seen = []
+
+        def upstream(gradient):
+            seen.append(gradient)
+            with torch.enable_grad():
+                return gradient * 2
+
+        with middle.register_hook(lambda g: replacement), value.register_hook(upstream):
+            result, = torch.autograd.grad(middle.square().sum(), value)
+        assert seen[0] is replacement
+        derivative, = torch.autograd.grad(result.sum(), source)
+        np.testing.assert_array_equal(derivative.cpu().numpy(), [16.])
+
+    def test_grad_add_passes_replacement_to_unhooked_target(self, device):
+        value = torch.tensor([2.], device=device, requires_grad=True)
+        bias = torch.tensor([1.], device=device)
+        middle = value + bias
+        source = torch.tensor([4.], device=device, requires_grad=True)
+        replacement = source.square()
+        with middle.register_hook(lambda g: replacement):
+            result, = torch.autograd.grad(middle.square().sum(), value)
+        assert result is replacement
+        derivative, = torch.autograd.grad(result.sum(), source)
+        np.testing.assert_array_equal(derivative.cpu().numpy(), [8.])
+
+    def test_grad_propagates_rebound_hook_argument(self, device):
+        value = torch.tensor([-2.], device=device, requires_grad=True)
+        middle = value * 3
+        with middle.register_hook(lambda g: g.relu_()):
+            result, = torch.autograd.grad(middle.square().sum(), value)
+        np.testing.assert_array_equal(result.cpu().numpy(), [0.])
+
+    def test_grad_validates_rebound_hook_argument_shape(self, device):
+        value = torch.tensor([2.], device=device, requires_grad=True)
+        with value.register_hook(lambda g: g.assign(g.expand(2))):
+            with pytest.raises(RuntimeError, match="shape"):
+                torch.autograd.grad(value.square().sum(), value)
+
+    def test_grad_ignores_cached_holder_rebound_by_callback(self, device):
+        value = torch.tensor([2.], device=device, requires_grad=True)
+        replacement = torch.tensor([7.], device=device)
+        other = torch.tensor([9.], device=device)
+        engine = torch.autograd.Variable._execution_engine
+
+        def replace(gradient):
+            engine.queue_callback(lambda: replacement.assign(other))
+            return replacement
+
+        with value.register_hook(replace):
+            result, = torch.autograd.grad(value.square().sum(), value, create_graph=True)
+        assert result is not replacement
+        np.testing.assert_array_equal(replacement.cpu().numpy(), [9.])
+        np.testing.assert_array_equal(result.cpu().numpy(), [7.])
+
+    def test_grad_ignores_rebound_pre_hook_observation(self, device):
+        value = torch.tensor([2.], device=device, requires_grad=True)
+        middle = value * 3
+        seen = []
+
+        def upstream(gradient):
+            seen[0].assign(gradient)
+
+        with middle.register_hook(seen.append), value.register_hook(upstream):
+            gm, gx = torch.autograd.grad(middle.square().sum(), (middle, value))
+        assert gm is not seen[0]
+        np.testing.assert_array_equal(gm.cpu().numpy(), [12.])
+        np.testing.assert_array_equal(gx.cpu().numpy(), [36.])
+
+    def test_grad_skips_removed_hook_dispatch(self, device):
+        value = torch.tensor([2.], device=device, requires_grad=True)
+        value.register_hook(lambda g: g * 2).remove()
+        hooks = value._jittor_gradient_hooks
+        with patch.object(hooks, "_run", wraps=hooks._run) as run:
+            result, = torch.autograd.grad(value.square().sum(), value)
+        run.assert_not_called()
+        np.testing.assert_array_equal(result.cpu().numpy(), [4.])
 
     def test_nonleaf_hook_changes_upstream_and_requested_target(self, device):
         value = torch.tensor([2.], device=device, requires_grad=True)
