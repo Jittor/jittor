@@ -589,79 +589,25 @@ def diag(x,diagonal=0):
 
 
 def diagonal(input, offset=0, dim1=0, dim2=1):
-    # Torch names the operand ``input`` and accepts it by keyword
-    # (``torch.diagonal(input=x)``); torch.diagonal re-exports this owner.
-    x = input
-    def __normalize_dim(d, rank):
-        if d < 0:
-            d += rank
-        if d < 0 or d >= rank:
-            msg = f"Dimension out of range (expected to be in range of [{-rank}, {rank - 1}], but got {d})"
-            raise IndexError(msg)
-        return d
-    if x.ndim < 2:
-        raise ValueError(
-            "diagonal dimensions requires ndim larger than 2, but got {}".format(x.ndim)
-        )
-    dim1 = __normalize_dim(dim1, x.ndim)
-    dim2 = __normalize_dim(dim2, x.ndim)
-    if dim1 == dim2:
-        raise ValueError("diagonal dimensions cannot be identical {}".format(dim1))
-    if isinstance(x, Var) and dim1 == x.ndim - 2 and dim2 == x.ndim - 1:
-        res = _BACKEND_SHAPE(x, 0, int(offset), 6)
-        if res is not None:
-            return res
+    """Return a storage view with the diagonal axis appended last."""
+    from operator import index
+    from jittor_core import _diagonal_view
 
-    if offset >= 0:
-        diag_size = max(min(x.shape[dim1], x.shape[dim2] - offset), 0)
-    else:
-        diag_size = max(min(x.shape[dim1] + offset, x.shape[dim2]), 0)
-    sizes = []
-    indices = []
-    lsizes = 0
-    dim_diag = x.ndim - 2
-    abs_offset = offset if offset >= 0 else -offset
-    for i, s in enumerate(x.shape):
-        if i == dim1:
-            if offset >= 0:
-                indices.append(f"i{dim_diag}")
-            else:
-                indices.append(f"i{dim_diag}+{abs_offset}")
-        elif i == dim2:
-            if offset >= 0:
-                indices.append(f"i{dim_diag}+{abs_offset}")
-            else:
-                indices.append(f"i{dim_diag}")
-        else:
-            indices.append(f"i{lsizes}")
-            sizes.append(s)
-            lsizes += 1
-    out_shape = tuple(sizes + [diag_size])
-    is_registered = getattr(try_dispatch, "_is_registered", None)
-    if isinstance(x, Var) and (is_registered is None or is_registered("tensor.diag")):
-        from .._runtime.dispatch import dispatch_context
-        if dispatch_context(x).backend == "acl":
-            if diag_size == 0:
-                return x.reshape((-1,))[:0].reshape(out_shape)
-            if x.ndim == 2:
-                mat = x if dim1 == 0 else x.transpose(1, 0)
-                diag_res = try_dispatch("tensor.diag", mat, int(offset))
-                if diag_res is not None:
-                    return diag_res
-                return diag(mat, offset)
-            perm = [i for i in range(x.ndim) if i != dim1 and i != dim2] + [dim1, dim2]
-            x_p = x.permute(perm)
-            h = int(x_p.shape[-2])
-            w = int(x_p.shape[-1])
-            r0 = 0 if offset >= 0 else -offset
-            c0 = offset if offset >= 0 else 0
-            import jittor as _jt
-            k = _jt.arange(diag_size).cast("int64")
-            flat_idx = (k + r0) * w + (k + c0)
-            x_flat = x_p.reshape((-1, h * w))
-            gathered = x_flat.index_select(1, flat_idx)
-            return gathered.reshape(out_shape)
-    return x.reindex(out_shape, indices)
+    offset, dim1, dim2 = index(offset), index(dim1), index(dim2)
+    rank = input.ndim
+    if rank < 2:
+        raise RuntimeError("diagonal requires at least 2 dimensions")
+    for dim in (dim1, dim2):
+        if not -rank <= dim < rank:
+            raise IndexError(
+                f"Dimension out of range (expected to be in range of "
+                f"[{-rank}, {rank - 1}], but got {dim})"
+            )
+    dim1 %= rank
+    dim2 %= rank
+    if dim1 == dim2:
+        raise RuntimeError(f"diagonal dimensions cannot be identical {dim1}, {dim2}")
+    return _diagonal_view(input, offset, dim1, dim2)
 
 
 def roll(x, shifts, dims=None):
