@@ -136,3 +136,30 @@ def test_single_adamw_preserves_readers_without_global_sync(monkeypatch):
     np.testing.assert_array_equal(before.cpu().numpy(), [1., -2.])
     np.testing.assert_array_equal(alias.cpu().numpy(), [.9375, -1.9375])
     assert opt.state[param]["step"].item() == 1
+
+
+def test_optimizer_writer_grad_scope(monkeypatch):
+    from unittest.mock import patch
+
+    import jittor as jt
+    import pytest
+    from jittor.compat.torch.installers.tensor import method_api
+
+    param = torch.nn.Parameter(torch.tensor([1.]))
+    value = torch.tensor([2.])
+
+    def fail(*args, **kwargs):
+        assert not torch.is_grad_enabled()
+        raise RuntimeError("write failed")
+
+    with torch.enable_grad(), patch.object(jt, "no_grad", wraps=jt.no_grad) as scope:
+        param._optimizer_update(value)
+        assert torch.is_grad_enabled() and param.is_leaf
+        monkeypatch.setattr(method_api, "_ip", fail)
+        for mode in (torch.enable_grad, torch.no_grad):
+            with mode():
+                with pytest.raises(RuntimeError, match="write failed"):
+                    param._optimizer_update(value)
+                assert torch.is_grad_enabled() == (mode is torch.enable_grad)
+        # The single-flag writer should never allocate a generic flag scope.
+        scope.assert_not_called()
