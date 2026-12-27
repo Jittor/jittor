@@ -4,6 +4,7 @@
 // This file is subject to the terms and conditions defined in
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
+#include <algorithm>
 #include "core/var.h"
 #include "codegen/op_compiler.h"
 #include "codegen/opt/pass_manager.h"
@@ -62,11 +63,7 @@ namespace jittor {
 static const int WAYS = 8;
 
 //: partials for a loop body big enough that copying it eight times is the
-//: expensive part. A fused reduction -- a softmax backward, say -- already
-//: does enough arithmetic per element that the accumulator chain is not what
-//: limits it, while eight copies of that body cost the JIT half again as long
-//: to compile. Two still breaks the chain; the in-block length, and so the
-//: accuracy, is unchanged because the block scales with it.
+//: expensive part.
 static const int FEW_WAYS = 2;
 
 //: how long a body has to be, in characters of generated C++, to count as
@@ -247,7 +244,8 @@ void BlockedReductionPass::run() {
         for (auto& c : inner->children) body += c->to_string(0);
 
         const string p = "jt_blk_" + index + "_";
-        const int WAY_COUNT = body.size() > BIG_BODY ? FEW_WAYS : WAYS;
+        const bool has_sum = std::find(combs.begin(), combs.end(), "+") != combs.end();
+        const int WAY_COUNT = !has_sum && body.size() > BIG_BODY ? FEW_WAYS : WAYS;
         const int BLOCK = PER_WAY * WAY_COUNT;
         const string blk = S(BLOCK), ways = S(WAY_COUNT);
         // What a partial starts from. For `+` that is a literal zero. For

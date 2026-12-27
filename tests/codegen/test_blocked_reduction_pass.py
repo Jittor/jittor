@@ -93,6 +93,17 @@ class TestBlockedReductionPass(unittest.TestCase):
                                r"jt_blk_\w*top\]\) \+ \(jt_blk_\w*a0_0\);")
         self.assertEqual(float(out), float(N))
 
+    def test_fusion_preserves_row_sum_rounding(self):
+        data = np.arange(256, dtype=np.float32).reshape(4, 64) / 64 + 9
+        expected = (data * data + data).sum(axis=1, dtype=np.float64).astype(np.float32)
+        with jt.flag_scope(use_cuda=0), jt.no_grad():
+            values = jt.array(data)
+            values.sync()
+            terms = values * values + values
+            terms.sync()
+            np.testing.assert_array_equal(terms.sum(1).numpy(), expected)
+            np.testing.assert_array_equal((values * values + values).sum(1).numpy(), expected)
+
     def test_the_identity_is_visible_in_the_value(self):
         """All-negative `max` and all-positive `min`, above and below the
         blocked cutoff. A partial seeded with zero answers 0 for both."""
