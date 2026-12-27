@@ -543,7 +543,7 @@ def _install_fast_autotuner_hooks(at_mod, _backend=None):
             if not args:
                 # kwargs is a freshly constructed dict for this call.
                 for v, heur in values.items():
-                    kwargs[v] = heur(kwargs)
+                    kwargs[v] = heur(dict(kwargs))
                 fn = self.fn
                 if AT is not None and isinstance(fn, AT):
                     return fn.run(**kwargs)
@@ -614,7 +614,7 @@ def _install_fast_autotuner_hooks(at_mod, _backend=None):
             if kwargs:
                 merged.update(kwargs)
             for v, heur in values.items():
-                res = heur(merged)
+                res = heur(dict(merged))
                 kwargs[v] = res
                 merged[v] = res
             return self.fn.run(*args, **kwargs)

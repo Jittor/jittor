@@ -19,6 +19,14 @@ typedef int (*cuLaunch_t)(void *, unsigned, unsigned, unsigned,
 
 static cuLaunch_t g_launch;
 static void *g_lib;
+typedef int (*LaunchGuard)(int (*)(void *, void *), void *);
+static LaunchGuard g_guard;
+
+static PyObject *bind_launch_guard(PyObject *self, PyObject *capsule) {
+    g_guard = (LaunchGuard)PyCapsule_GetPointer(capsule, "jittor.cuda_direct_launch_guard.v1");
+    if (!g_guard) return NULL;
+    Py_RETURN_NONE;
+}
 
 /* Cached env-var key bytes objects for fast C-level env_ok() checks. */
 static PyObject *k_graph_node = NULL;
@@ -226,6 +234,27 @@ static inline int parse_u32(PyObject *obj, unsigned *out) {
     return 0;
 }
 
+typedef struct {
+    void *fn;
+    unsigned gx, gy, gz, bx, by, bz, shared;
+    void **argv;
+} LaunchArgs;
+
+static int submit_kernel(void *ptr, void *stream) {
+    LaunchArgs *a = (LaunchArgs *)ptr;
+    return g_launch(a->fn, a->gx, a->gy, a->gz, a->bx, a->by, a->bz,
+                    a->shared, stream, a->argv, NULL);
+}
+
+static int guarded_launch(LaunchArgs *a, void *stream) {
+    if (stream != (void *)(uintptr_t)2) return submit_kernel(a, stream);
+    if (!g_guard) {
+        PyErr_SetString(PyExc_RuntimeError, "Jittor direct-launch guard is unavailable");
+        return -1;
+    }
+    return g_guard(submit_kernel, a);
+}
+
 static PyObject *fast_launch(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
     (void)self;
     if (nargs != 10) {
@@ -287,8 +316,9 @@ static PyObject *fast_launch(PyObject *self, PyObject *const *args, Py_ssize_t n
         argv[i] = &slots[i];
     }
     Py_XDECREF(seq);
-    int rc = g_launch((void *)(uintptr_t)fn, gx, gy, gz, bx, by, bz, shared,
-                      (void *)(uintptr_t)stream, argv, NULL);
+    LaunchArgs launch = {(void *)(uintptr_t)fn, gx, gy, gz, bx, by, bz, shared, argv};
+    int rc = guarded_launch(&launch, (void *)(uintptr_t)stream);
+    if (rc < 0) return NULL;
     return PyLong_FromLong(rc);
 }
 
@@ -1340,8 +1370,9 @@ static int fast_plan_exec(FastPlan *p, PyObject *owner, PyObject *args,
     for (int i = 0; i < p->total_slots; i++) {
         argv[i] = &slots[i];
     }
-    int rc = g_launch(p->func_ptr, gx, gy, gz, p->bx, 1, 1, p->shared,
-                      p->stream_ptr, argv, NULL);
+    LaunchArgs launch = {p->func_ptr, gx, gy, gz, p->bx, 1, 1, p->shared, argv};
+    int rc = guarded_launch(&launch, p->stream_ptr);
+    if (rc < 0) goto err_post_grid;
     if (has_owned_vars) {
         for (Py_ssize_t k = 0; k < p->n_vars; k++) Py_XDECREF(owned_vars[k]);
     }
@@ -2130,6 +2161,8 @@ static PyObject *dispatch_plans(PyObject *self, PyObject *const *args, Py_ssize_
 }
 
 static PyMethodDef methods[] = {
+    {"bind_launch_guard", (PyCFunction)bind_launch_guard, METH_O,
+     "Install Jittor's executor-owned direct-launch guard"},
     {"launch", (PyCFunction)(void (*)(void))fast_launch, METH_FASTCALL,
      "cuLaunchKernel(fn, grid, block, shared, stream, values)"},
     {"env_ok", (PyCFunction)(void (*)(void))fast_env_ok, METH_FASTCALL,

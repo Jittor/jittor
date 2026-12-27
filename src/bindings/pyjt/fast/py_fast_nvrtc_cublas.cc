@@ -6,6 +6,26 @@
 #endif
 
 namespace jittor {
+using CudaDirectSubmit = int (*)(void*, void*);
+static int cuda_direct_launch_with_scope(CudaDirectSubmit submit, void* args) {
+    try {
+        ExecutorEntryScope entry;
+        DirectLaunchScope launch;
+        auto stream = launch.begin_compute({BackendId::Cuda, current_device()});
+        int rc = submit(args, stream.handle);
+        launch.complete();
+        return rc;
+    } catch (const std::exception& e) {
+        PyErr_SetString(PyExc_RuntimeError, e.what());
+        return -1;
+    }
+}
+
+PyObject* cuda_direct_launch_guard() {
+    return PyCapsule_New(reinterpret_cast<void*>(&cuda_direct_launch_with_scope),
+                         "jittor.cuda_direct_launch_guard.v1", nullptr);
+}
+
 namespace compat_fast_detail {
 
 PyObject* tracing_fn = nullptr;

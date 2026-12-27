@@ -4015,12 +4015,12 @@ def _emit_fast_grid_and_launch(
         dyn_map = dict(dyn_meta_specs)
         for mk, mv in meta_template.items():
             if mk in dyn_map:
-                continue
-            mc = f"_mt_{len(md_items)}"
-            ns[mc] = mv
-            md_items.append(f"{mk!r}: {mc}")
-        for pname, ref_var in dyn_meta_specs:
-            md_items.append(f"{pname!r}: {ref_var}")
+                ref_var = dyn_map[mk]
+                md_items.append(f"{mk!r}: {ref_var}")
+            else:
+                mc = f"_mt_{len(md_items)}"
+                ns[mc] = mv
+                md_items.append(f"{mk!r}: {mc}")
         lines.append("    _md = {" + ", ".join(md_items) + "}")
         lines.append(f"    _g = {grid_expr}(_md)")
         fail_ret = fallback_expr
@@ -4333,10 +4333,13 @@ def _record_hot_direct_plan(
     var_specs = []
     scalar_specs = []
     arg_plan = []
-    meta_template = {
-        "num_warps": options.get("num_warps", 4) if options else 4,
-        "num_stages": options.get("num_stages", 3) if options else 3,
-    }
+    meta_template = {}
+    for _spec in param_specs:
+        meta_template[_spec[1]] = None
+    if options:
+        for _name in ("num_warps", "num_stages"):
+            if _name not in meta_template:
+                meta_template[_name] = options.get(_name)
     dyn_meta_specs = []
 
     for (idx, name, is_ce, ann, allow_align), val, kp in zip(param_specs, bound_vals, key_parts):
@@ -5200,9 +5203,7 @@ def _build_c_plan_common(
         ))
 
     dyn_meta = []
-    meta_clean = None
     if is_callable_grid:
-        dyn_names = set()
         for pname, ref in dyn_meta_specs:
             if ref.startswith("_v"):
                 dyn_meta.append((pname, True, int(ref[2:])))
@@ -5210,8 +5211,6 @@ def _build_c_plan_common(
                 dyn_meta.append((pname, False, int(ref[2:])))
             else:
                 return None
-            dyn_names.add(pname)
-        meta_clean = {k: v for k, v in meta_template.items() if k not in dyn_names}
 
     jt_cur_dev, sync_fn, preserve_fn, _ = _get_hot_hooks()
     jt_core_dict = getattr(_JT_HOT_CORE, "__dict__", None)
@@ -5260,8 +5259,8 @@ def _build_c_plan_common(
         "scalar_specs": c_scalars,
         "dyn_meta": dyn_meta,
     }
-    if meta_clean is not None:
-        spec["meta_template"] = meta_clean
+    if is_callable_grid:
+        spec["meta_template"] = meta_template
     return fast_mod, spec, checked_kw, const_by_loc, var_by_loc
 
 
@@ -5420,6 +5419,8 @@ def _try_rocm_fast_run(jitfn, args, kwargs, grid, *, _skip_cap_check=False, _res
         if cur_dev_fn is not None and int(_get_user_stream(int(cur_dev_fn())) or 0) != 0:
             return False
 
+    if jitfn is None:
+        return False
     _owner, py_sig, param_specs, param_names_set, tuple_binder, _pk, _params_ref = _get_kernel_meta(jitfn)
     if tuple_binder is None:
         return False
@@ -5472,12 +5473,13 @@ def _try_rocm_fast_run(jitfn, args, kwargs, grid, *, _skip_cap_check=False, _res
 
     grid_mutated = False
     if callable(grid):
-        meta_d = {
-            "num_warps": options.get("num_warps", 4) if options else 4,
-            "num_stages": options.get("num_stages", 3) if options else 3,
-        }
+        meta_d = {}
         for spec, v in zip(param_specs, bound_vals):
             meta_d[spec[1]] = v
+        if options:
+            for _name in ("num_warps", "num_stages"):
+                if _name not in meta_d:
+                    meta_d[_name] = options.get(_name)
         grid = grid(meta_d)
         # Preserve explicit constexpr and implicit None specializations across
         # callable grid(meta), matching upstream Triton and _try_graph_node_launch.

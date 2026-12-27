@@ -78,6 +78,13 @@ def load():
                       RuntimeWarning, stacklevel=2)
         _tried = True
         return None
+    try:
+        import jittor as _jt
+        capsule = _jt.core._cuda_direct_launch_guard()
+        module.bind_launch_guard(capsule)
+    except (AttributeError, RuntimeError):
+        _tried = True
+        return None
     _module = module
     _tried = True
     return _module

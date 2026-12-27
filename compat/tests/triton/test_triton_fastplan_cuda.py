@@ -1327,5 +1327,88 @@ class TestTritonCFastPlanCuda(unittest.TestCase):
             else:
                 sys.modules["_fastlaunch"] = orig_fl
 
+    def test_heuristics_callbacks_receive_isolated_argument_copies(self):
+        import triton
+        import triton.language as tl
+
+        def pop_n(args):
+            return args.pop("N")
+
+        def mutate_n(args):
+            args["N"] = 0
+            return 256
+
+        @triton.heuristics({"BLOCK": pop_n, "BIAS": mutate_n})
+        @triton.jit
+        def _kernel(y, N, BLOCK: tl.constexpr, BIAS: tl.constexpr):
+            i = tl.arange(0, BLOCK)
+            tl.store(y + i, i + BIAS, mask=i < N)
+
+        for positional in (False, True):
+            y = _make_cuda_var(np.zeros(128, dtype=np.int32))
+            if positional:
+                _kernel[(1,)](y, 128)
+            else:
+                _kernel[(1,)](y=y, N=128)
+            np.testing.assert_array_equal(y.numpy(), np.arange(128, dtype=np.int32) + 256)
+
+    def test_callable_grid_metadata_preserves_signature_order_after_warmup(self):
+        import triton
+        import triton.language as tl
+
+        @triton.heuristics({"BLOCK": lambda args: 128})
+        @triton.jit
+        def _kernel(x, y, n, BLOCK: tl.constexpr):
+            i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+            mask = i < n
+            tl.store(y + i, tl.load(x + i, mask=mask), mask=mask)
+
+        x = _make_cuda_var(np.arange(1024, dtype=np.float32))
+        seen = []
+
+        def grid(meta):
+            seen.append(tuple(meta))
+            return (triton.cdiv(meta["n"], next(reversed(meta.values()))),)
+
+        for _ in range(4):
+            y = _make_cuda_var(np.zeros(1024, dtype=np.float32))
+            _kernel[grid](x=x, y=y, n=1024)
+            np.testing.assert_array_equal(y.numpy(), np.arange(1024, dtype=np.float32))
+        assert all(keys == seen[0] for keys in seen)
+        assert seen[0][-4:] == ("x", "y", "n", "BLOCK")
+
+
+    def test_cross_thread_direct_launch_handoff_without_device_sync(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import triton
+        import triton.language as tl
+
+        @triton.heuristics({"BLOCK": lambda args: 128})
+        @triton.jit
+        def _kernel(x, y, BLOCK: tl.constexpr):
+            i = tl.arange(0, BLOCK)
+            tl.store(y + i, tl.load(x + i) + 1.0)
+
+        def produce(clocks, value):
+            return jt.code(
+                (128,), "float32", [],
+                cuda_header="""
+                __global__ static void delayed_write(float* out, unsigned long long clocks, float value) {
+                    unsigned long long start = clock64();
+                    while (clock64() - start < clocks) {}
+                    out[threadIdx.x] = value;
+                }
+                """,
+                cuda_src='delayed_write<<<1, 128, 0, cudaStreamPerThread>>>(out0_p, data["clocks"], data["value"]);',
+                data={"clocks": float(clocks), "value": float(value)},
+            ).sync(device_sync=False)
+
+        x = produce(150000000, 39.0)
+        y = _make_cuda_var(np.zeros(128, dtype=np.float32))
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pool.submit(lambda: _kernel[(1,)](x=x, y=y)).result()
+        result = (y + 2.0).sync(device_sync=True)
+        np.testing.assert_array_equal(result.numpy(), np.full(128, 42.0, dtype=np.float32))
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
