@@ -842,6 +842,20 @@ class TestFSDP2Compat(unittest.TestCase):
             retained.numpy(), np.zeros_like(retained.numpy()))
         jt.sync_all(True)
 
+    @pytest.mark.cuda
+    def test_mixed_adamw_realigns_plain_variance_before_first_step(self):
+        _test_capability.require_accelerator("cuda")
+        _, _state, entries, _ = self._fake_fsdp_state(([1.0, 2.0],))
+        model = torch.nn.Linear(2, 1, bias=False, device="cpu")
+        plain = model.weight
+        optimizer = torch.optim.AdamW([entries[0].shard, plain], foreach=False)
+        model.to("cuda")
+        plain.grad = torch.ones_like(plain)
+        optimizer.step()
+        variance = optimizer.state[plain]["exp_avg_sq"]
+        self.assertEqual(variance.device.type, "cuda")
+        self.assertEqual(variance._version, 2)
+
     def test_mixed_fsdp_and_plain_adamw_advances_once(self):
         fsdp, _, entries, full = self._fake_fsdp_state(([1.0, 2.0],))
         plain = torch.tensor(

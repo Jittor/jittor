@@ -725,6 +725,8 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
                     betas=(b0, b1), step=param_steps[i],
                     decoupled_weight_decay=group_decoupled,
                     torch_math=True, scalar_adamw=scalar_adamw,
+                    variance_writer=(_api._write_adamw_variance if group_decoupled
+                                     and fused is not True and foreach is not True else None),
                 ), count_decay)
                 try:
                     if was_trainable and p.is_stop_grad():
@@ -777,6 +779,7 @@ def _initialize_adam(self, params, lr, args, kwargs, name):
     _validate_adam_execution_options(options)
     fused = kwargs.pop("fused", None) if name == "Adam" else kwargs.get("fused", None)
     result = _api._initialize_default(self, params, lr, args, kwargs, name)
+    self._on_state_realign = _api._adam_state_realigned
     options.update(foreach=foreach, fused=fused, decoupled_weight_decay=decoupled_weight_decay)
     for key, value in options.items():
         setattr(self, key, value)
