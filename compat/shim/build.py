@@ -542,7 +542,9 @@ def _build_mode(ext: NativeExtension, env: Optional[dict] = None, *,
         return rebuild_mode
     if manifest:
         snapshot = _input_state(ext)
-        if snapshot is None or manifest.get("inputs") != snapshot:
+        config = _config_state(ext)
+        if (snapshot is None or manifest.get("inputs") != snapshot
+                or config is None or manifest.get("config") != config):
             return rebuild_mode
         return "skip"
 

@@ -1369,6 +1369,47 @@ class TestTorchBootstrap(unittest.TestCase):
     def test_setuptools_reuses_custom_builder_binary_via_pyproject_toml(self):
         self._check_custom_builder_transition(replace=False, config_name="pyproject.toml")
 
+    def test_setuptools_invalidates_custom_builder_on_config_rename(self):
+        from jittor.compat.shim import build, cpp_extension
+
+        with tempfile.TemporaryDirectory(dir=_TEST_STATE_ROOT) as directory, \
+                mock.patch.dict(os.environ, JITTOR_TORCH_EXTENSIONS_DIR=directory), \
+                mock.patch.object(cpp_extension, "toolchain_signature", return_value={}), \
+                mock.patch.object(build.subprocess, "run") as run:
+            root = pathlib.Path(directory).resolve() / "project"
+            root.mkdir()
+            (root / "setup.py").write_text("from setuptools import setup\n")
+            pyproject = root / "pyproject.toml"
+            setup_cfg = root / "setup.cfg"
+            _, lib = build._setuptools_build_dirs(root)
+            cached = lib / "probe.so"
+            output = root / cached.name
+            env = dict(os.environ, CC="cc1", CXX="cxx1")
+
+            def setup(cmd, **kwargs):
+                if pyproject.is_file():
+                    cached.write_text("custom")
+                    cpp_extension.write_toolchain_stamp(cached)
+                elif kwargs["env"]["CXX"] == "cxx2" and "--force" in cmd:
+                    cached.write_text("cxx2")
+                shutil.copyfile(cached, output)
+
+            run.side_effect = setup
+            pyproject.write_text("BuildExtension")
+            self.assertEqual(build.build_extension_dirs([root], env), [str(root)])
+            self.assertTrue(cpp_extension._output_matches_build(cached, {}))
+            self.assertEqual(build.build_extension_dirs([root], env), [])
+
+            pyproject.rename(setup_cfg)
+            self.assertEqual(build.build_extension_dirs([root], env), [str(root)])
+            self.assertFalse(cpp_extension._output_matches_build(cached, {}))
+            self.assertEqual(build.build_extension_dirs([root], env), [])
+
+            env.update(CC="cc2", CXX="cxx2")
+            self.assertEqual(build.build_extension_dirs([root], env), [str(root)])
+            self.assertIn("--force", run.call_args.args[0])
+            self.assertEqual(output.read_text(), "cxx2")
+
     def _check_custom_builder_transition(self, replace, config_name="setup.py"):
         from jittor.compat.shim import build, cpp_extension
 
