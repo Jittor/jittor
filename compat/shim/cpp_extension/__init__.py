@@ -411,28 +411,59 @@ def _shared_object_root():
     return root
 
 
-def _metadata_stamp_path(kind, path):
+def _metadata_stamp_path(kind, path, extensions_dir=None):
     abspath = os.path.abspath(path)
     digest = hashlib.sha256(abspath.encode("utf-8")).hexdigest()[:24]
     name = os.path.basename(path).replace(os.sep, "_")
-    return os.path.join(_metadata_root(), f"{name}.{kind}.{digest}.jittor_torch_build.json")
+    root = _metadata_root() if extensions_dir is None else os.path.join(extensions_dir, "metadata")
+    return os.path.join(root, f"{name}.{kind}.{digest}.jittor_torch_build.json")
 
 
 def stamp_path(output_path):
     return _metadata_stamp_path("so", output_path)
 
 
+class _ToolchainCheck:
+    """Share one lazy signature across the outputs of a single freshness check."""
+
+    def __init__(self, extensions_dir=None):
+        self._extensions_dir = extensions_dir
+        self._signature = None
+
+    def signature(self):
+        if self._signature is None:
+            self._signature = toolchain_signature()
+        return self._signature
+
+    def _path(self, output_path):
+        return _metadata_stamp_path("so", output_path, self._extensions_dir)
+
+    def read_stamp(self, output_path):
+        try:
+            with open(self._path(output_path), "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError, RecursionError):
+            return None
+        if isinstance(data, dict) and isinstance(data.get("toolchain"), dict):
+            return data
+        return None
+
+    def matches(self, output_path):
+        data = self.read_stamp(output_path)
+        return data is not None and data["toolchain"] == self.signature()
+
+    def write_stamp(self, output_path, payload):
+        data = dict(payload)
+        data["toolchain"] = self.signature()
+        _atomic_write_json(self._path(output_path), data)
+
+
 def output_matches_toolchain(output_path):
-    try:
-        with open(stamp_path(output_path), "r", encoding="utf-8") as f:
-            data = json.load(f)
-    except OSError:
-        return False
-    return data.get("toolchain") == toolchain_signature()
+    return _ToolchainCheck().matches(output_path)
 
 
 def write_toolchain_stamp(output_path, payload=None):
-    _write_stamp(output_path, payload or {})
+    _ToolchainCheck().write_stamp(output_path, payload or {})
 
 
 def _atomic_write_json(path, data):
@@ -448,12 +479,6 @@ def _atomic_write_json(path, data):
                 os.unlink(tmp)
             except OSError as exc:
                 swallowed("shim/cpp_extension/__init__.py _atomic_write_json: os.unlink(tmp)", exc)
-
-
-def _write_stamp(output_path, payload):
-    data = dict(payload)
-    data["toolchain"] = toolchain_signature()
-    _atomic_write_json(stamp_path(output_path), data)
 
 
 def _file_state(path):
@@ -836,7 +861,7 @@ def build(name, sources, build_dir, output_path=None,
                 swallowed("shim/cpp_extension/__init__.py build: os.unlink(tmp_out)", exc)
     if verbose:
         print(f"[cpp_extension.build] OK -> {output_path}")
-    _write_stamp(output_path, stamp_payload)
+    write_toolchain_stamp(output_path, stamp_payload)
     return output_path
 
 
