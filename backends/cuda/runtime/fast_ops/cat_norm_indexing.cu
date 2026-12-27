@@ -5,6 +5,7 @@
 // ***************************************************************
 // Precompiled CUDA cat, normalization, SiLU/SwiGLU, gather, slice-fill, and scan kernels.
 #include "common.cuh"
+#include "strided_copy.cuh"
 #include <atomic>
 
 namespace jittor {
@@ -3881,14 +3882,6 @@ void cuda_fast_slice_fill(
 // ============================================================================
 namespace {
 
-struct StridedCopyArgs {
-    int64_t base_offset;
-    int64_t strides[8];
-    int64_t lens[8];
-    int64_t total;
-    int rank;
-};
-
 template <typename T>
 __global__ void k_slice_write_2d_contig_inner(
     T* __restrict__ dst, const T* __restrict__ src,
@@ -3989,10 +3982,6 @@ static void launch_strided_to_dense_t(void* dst_v, const void* src_v, const Stri
     } else {
         k_strided_to_dense_nd<T><<<blocks, 256, 0, stream>>>(dst, src, args);
     }
-}
-
-static inline bool checked_mul_i64(int64_t a, int64_t b, int64_t& out) {
-    return !__builtin_mul_overflow(a, b, &out);
 }
 
 static inline bool checked_add_i64(int64_t a, int64_t b, int64_t& out) {
