@@ -60,6 +60,20 @@ class TestAdamwFusedByDefault(unittest.TestCase):
         for want, got in zip(reference, fused):
             np.testing.assert_allclose(got, want, rtol=1e-5, atol=1e-7)
 
+    def test_fp32_scalar_second_moment_rounding(self):
+        # Native CUDA mul_ then addcmul_ rounds the old contribution and
+        # gradient square separately, then fuses scaling the square and adding.
+        with jt.flag_scope(use_cuda=1):
+            p = torch.nn.Parameter(torch.ones(2, device="cuda"))
+            opt = torch.optim.AdamW([p], betas=(.9, .999), foreach=False)
+            for g in (.7, -.4):
+                p.grad = torch.tensor([g, .1], device="cuda")
+                opt.step()
+            variance = opt.state[p]["exp_avg_sq"]
+            self.assertEqual(variance.device.type, "cuda")
+            np.testing.assert_array_equal(variance.cpu().numpy(),
+                                          [.0006495100096799433, 1.9990002328995615e-05])
+
     def test_provider_iterator_is_not_consumed_before_writeback(self):
         from jittor._runtime.dispatch import override_kernel
         with jt.flag_scope(use_cuda=1):
