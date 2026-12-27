@@ -463,6 +463,7 @@ include backends/cuda/runtime/fast_ops/linalg.cu
 include backends/cuda/runtime/fast_ops/nn_loss_softmax.cu
 include backends/cuda/runtime/fast_ops/reduce_scan.cu
 include backends/cuda/runtime/fast_ops/runtime_state.cu
+include backends/cuda/runtime/fast_ops/segmented_ops.cu
 include backends/cuda/runtime/fast_ops/sorting_cub.cu
 include backends/cuda/runtime/fast_ops/strided_copy.cuh
 include backends/cuda/runtime/fast_ops/strided_to_dense.cu
@@ -1930,6 +1931,8 @@ include src/ops/reindex_reduce_op.h
 include src/ops/rocm_rotary_fusion.h
 include src/ops/scan_op.cc
 include src/ops/scan_op.h
+include src/ops/segmented_op.cc
+include src/ops/segmented_op.h
 include src/ops/ternary_op.cc
 include src/ops/ternary_op.h
 include src/ops/ternary_op.jit.cc
@@ -1962,6 +1965,7 @@ include src/runtime/cuda_fast_ops/linalg.h
 include src/runtime/cuda_fast_ops/nn.h
 include src/runtime/cuda_fast_ops/optim.h
 include src/runtime/cuda_fast_ops/reduce_scan.h
+include src/runtime/cuda_fast_ops/segmented.h
 include src/runtime/cuda_fast_ops/sorting.h
 include src/runtime/cuda_fast_ops/vision.h
 include src/runtime/cuda_streams.h

@@ -8,6 +8,7 @@
 #include <climits>
 #include <cstdint>
 #include "core/common.h"
+#include "runtime/cuda_fast_ops/segmented.h"
 
 namespace jittor {
 
