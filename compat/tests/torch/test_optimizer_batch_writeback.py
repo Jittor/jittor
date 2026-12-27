@@ -3,7 +3,7 @@ import numpy as np
 import jittor as jt
 import torch
 
-from _helpers.device_types import instantiate_device_type_tests
+from _helpers.device_types import instantiate_device_type_tests, onlyCUDA
 from jittor.compat.torch import optimizer_adam
 from jittor.compat.torch.installers.tensor import method_api as tensor_methods
 from jittor.compat.torch.installers.tensor.method_api import _optimizer_update
@@ -233,6 +233,96 @@ class TestOptimizerBatchWriteback:
         with patch.object(type(p), "_optimizer_update", twice):
             opt.step()
         assert p._version == version + 2
+
+    def test_scalar_adamw_variance_counts_both_ops_in_one_store(self, device):
+        from unittest.mock import patch
+
+        p = torch.nn.Parameter(torch.ones(2, device=device))
+        late = torch.nn.Parameter(torch.ones_like(p))
+        opt = torch.optim.AdamW([p, late], foreach=False, betas=(.5, .75), weight_decay=0.)
+        p.grad = torch.ones_like(p)
+        opt.step()
+        mean, variance = (opt.state[p][k] for k in ('exp_avg', 'exp_avg_sq'))
+        assert variance._version == 2
+        alias = variance.detach().view(2, 1)
+        pointer = variance.data_ptr()
+        writes = []
+
+        def writer(target, value):
+            if target is variance:
+                writes.append(target._version)
+            return _optimizer_update(target, value)
+
+        for beta, expected in ((.75, [1.1875, .1875]), (0., [4., 0.])):
+            opt.param_groups[0]['betas'] = (.5, beta)
+            p.grad = torch.tensor([2., 0.], device=device)
+            before = _arrays([variance])[0]
+            pending = alias + 1
+            version = variance._version
+            storage = variance._saved_storage_version()[-1]
+            other = p._version, mean._version
+            with patch.object(type(variance), '_optimizer_update', writer):
+                opt.step()
+            assert writes == [version]
+            writes.clear()
+            assert variance._version == alias._version == version + 2
+            assert (p._version, mean._version) == (other[0] + 1, other[1] + 1)
+            assert variance._saved_storage_version()[-1] == storage + 1
+            assert variance.data_ptr() == alias.data_ptr() == pointer
+            np.testing.assert_array_equal(_arrays([pending])[0].ravel(), before + 1)
+            np.testing.assert_array_equal(_arrays([alias])[0].ravel(), expected)
+        opt.zero_grad(set_to_none=True)
+        late.grad = torch.ones_like(late)
+        opt.step()
+        assert variance._version == version + 2
+        assert opt.state[late]['exp_avg_sq']._version == 2
+
+    def test_scalar_adamw_variance_respects_declined_write(self, device):
+        from unittest.mock import patch
+
+        p = torch.nn.Parameter(torch.ones(1, device=device))
+        opt = torch.optim.AdamW([p], foreach=False)
+        p.grad = torch.ones_like(p)
+        opt.step()
+        variance = opt.state[p]['exp_avg_sq']
+        version = variance._version
+
+        def writer(target, value):
+            if target is not variance:
+                return _optimizer_update(target, value)
+
+        with patch.object(type(variance), '_optimizer_update', writer):
+            opt.step()
+        assert variance._version == version
+
+    @onlyCUDA
+    def test_scalar_adamw_variance_after_move_and_clip(self, device):
+        model = torch.nn.Linear(2, 1, bias=False, device="cpu")
+        opt = torch.optim.AdamW(model.parameters(), foreach=False)
+        model.to(device)
+        p = model.weight
+        p.grad = torch.ones_like(p)
+        opt.clip_grad_norm(1.)
+        variance = opt.param_groups[0]["values"][0]
+        assert variance.device.type == device
+        assert variance._version == 1
+        for expected in (2, 4):
+            opt.step()
+            assert opt.state[p]["exp_avg_sq"] is variance
+            assert variance._version == expected
+
+    @onlyCUDA
+    def test_scalar_adamw_variance_relocation_expires_on_intervening_write(self, device):
+        model = torch.nn.Linear(2, 1, bias=False, device="cpu")
+        opt = torch.optim.AdamW(model.parameters(), foreach=False)
+        model.to(device)
+        opt.clip_grad_norm(1.)
+        variance = opt.param_groups[0]["values"][0]
+        variance.zero_()
+        before = variance._version
+        model.weight.grad = torch.ones_like(model.weight)
+        opt.step()
+        assert variance._version == before + 2
 
     def test_adamw_uses_batch_and_preserves_custom_writer(self, device):
         from unittest.mock import patch
