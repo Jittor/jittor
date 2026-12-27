@@ -48,6 +48,8 @@
 #include "ops/composite/fuse_transpose_op.h"
 #include "ops/composite/index_op.h"
 #include "ops/op_register.h"
+#include "ops/reduce_op.h"
+#include "ops/reindex_op.h"
 #include "ops/ternary_op.h"
 #include "ops/unary_op.h"
 #include "runtime/backend.h"
@@ -1273,6 +1275,406 @@ constexpr uint32_t kGatherInputs = (1u << 24) - 1;
 constexpr uint32_t kTransposeTile = 1u << 30;
 constexpr uint32_t kCrossRow = 1u << 31;
 
+#ifndef IS_ROCM
+// Rebuild expressions exclusively from recognized tokens. Bound both parser
+// recursion and the magnitude of every intermediate for any int32 coordinate
+// (a cached kernel may see larger extents than the original invocation).
+class AffineParser {
+    struct Expr {
+        string code;
+        int64 bound = 0;
+        bool variable = false;
+        bool predicate = false;
+    };
+    const string& text;
+    int rank;
+    size_t pos = 0;
+
+    void spaces() {
+        while (pos < text.size() && std::isspace((unsigned char)text[pos])) ++pos;
+    }
+    bool take(char c) {
+        spaces();
+        if (pos == text.size() || text[pos] != c) return false;
+        ++pos;
+        return true;
+    }
+    bool parse(Expr& lhs, int priority, int depth) {
+        if (depth > 32) return false;
+        spaces();
+        if (pos == text.size()) return false;
+        char c = text[pos];
+        if (take('(')) {
+            if (!parse(lhs, 1, depth+1) || !take(')')) return false;
+        } else if (c == '+' || c == '-' || c == '!') {
+            ++pos;
+            if (!parse(lhs, 8, depth+1) || (c != '!' && lhs.predicate)) return false;
+            lhs.code = "(" + string(1, c) + lhs.code + ")";
+            lhs.predicate = c == '!';
+        } else if (take('i')) {
+            if (pos == text.size() || text[pos] < '0' || text[pos] >= '0'+rank) return false;
+            lhs.code = "((long long)c" + std::to_string(text[pos++]-'0') + ")";
+            lhs.variable = true;
+            lhs.bound = std::numeric_limits<int32_t>::max();
+        } else {
+            size_t start = pos;
+            int64 n = 0;
+            while (pos < text.size() && text[pos] >= '0' && text[pos] <= '9') {
+                n = n*10 + text[pos++]-'0';
+                if (n > std::numeric_limits<int32_t>::max()) return false;
+            }
+            if (pos == start || (pos-start > 1 && c == '0')) return false;
+            lhs.code = std::to_string(n) + "LL";
+            lhs.bound = n;
+        }
+        while (true) {
+            spaces();
+            if (pos == text.size() || text[pos] == ')') return true;
+            string op = text.substr(pos, 2);
+            int p;
+            if (op == "||") p = 1;
+            else if (op == "&&") p = 2;
+            else if (op == "==" || op == "!=") p = 3;
+            else if (op == "<=" || op == ">=") p = 4;
+            else {
+                op.resize(1);
+                if (op == "<" || op == ">") p = 4;
+                else if (op == "+" || op == "-") p = 5;
+                else if (op == "*") p = 6;
+                else return false;
+            }
+            if (p < priority) return true;
+            pos += op.size();
+            Expr rhs;
+            if (!parse(rhs, p+1, depth+1)) return false;
+            if (p > 2 && (lhs.predicate || rhs.predicate)) return false;
+            const int64 limit = std::numeric_limits<int64>::max();
+            if (p == 6) {
+                if ((lhs.variable && rhs.variable) ||
+                    (rhs.bound && lhs.bound > limit / rhs.bound)) return false;
+                lhs.bound *= rhs.bound;
+            } else if (p == 5) {
+                if (lhs.bound > limit-rhs.bound) return false;
+                lhs.bound += rhs.bound;
+            } else {
+                lhs.predicate = true;
+            }
+            lhs.variable |= rhs.variable;
+            lhs.code = "(" + lhs.code + op + rhs.code + ")";
+        }
+    }
+public:
+    AffineParser(const string& text, int rank) : text(text), rank(rank) {}
+    bool read(string& code, bool condition) {
+        Expr result;
+        if (text.size() > 512 || text.find("++") != string::npos ||
+            text.find("--") != string::npos || !parse(result, 1, 0) ||
+            pos != text.size() || (!condition && result.predicate)) return false;
+        code = std::move(result.code);
+        return true;
+    }
+};
+
+// Domain and Strides are passed by value. Layout, alignment and row width
+// can all change on a JIT cache hit. No device metadata allocation is needed.
+template<class EmitStage>
+static void emit_transform(std::ostringstream& ss, const NvrtcKernelPlan& plan,
+                           Var* source, Var* result, int x, int y, Op* op,
+                           const std::vector<string>& indexes,
+                           const std::vector<string>& conditions, const string& pairs, EmitStage emit_stage) {
+    const auto tx = to_nvrtc_dtype(source->dtype());
+    const auto ty = to_nvrtc_dtype(result->dtype());
+    const int rank = source->shape.size(), width = plan.vec_width;
+    // Native arithmetic matches FP16OpType's conversion of both operands
+    // before each operation. Separate rounded instructions preserve strict math.
+    ss << R"CUDA(
+__device__ __forceinline__ unsigned short bfop(unsigned short a, unsigned short b, bool mul) {
+#if __CUDA_ARCH__ >= 800
+    unsigned short r;
+    unsigned short one = 0x3f80, minus_zero = 0x8000;
+    asm("fma.rn.bf16 %0, %1, %2, %3;" : "=h"(r) : "h"(a), "h"(mul ? b : one), "h"(mul ? minus_zero : b));
+    return r;
+#else
+    float x = _jt_bf16_to_f32(a), y = _jt_bf16_to_f32(b);
+    return _jt_f32_to_bf16(mul ? x*y : x+y);
+#endif
+}
+#if __CUDA_ARCH__ >= 800
+__device__ __forceinline__ unsigned bfop2(unsigned a, unsigned b, bool mul) {
+    unsigned r;
+    asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(r) :
+        "r"(a), "r"(mul ? b : 0x3f803f80u), "r"(mul ? 0x80008000u : b));
+    return r;
+}
+#endif
+struct Domain {
+    JtIndexDivisor shape[8], above[8];
+    __device__ __forceinline__ int coord(int axis, unsigned i) const {
+        return shape[axis].mod(above[axis].div(i));
+    }
+};
+struct Strides { int s[8]; };
+extern "C" __global__ __launch_bounds__(256) void jittor_nvrtc_kernel(
+    unsigned num, Domain src, Domain dst)CUDA";
+    if (plan.reduction) ss << ", unsigned inner, int packed, int small";
+    else ss << ", double fill";
+    for (size_t k = 0; k < plan.inputs.size(); ++k) {
+        const auto& ib = plan.inputs[k];
+        ss << ", const " << storage_ctype(ib.dtype) << "* in" << k;
+        if (ib.is_strided) ss << ", Strides st" << k;
+    }
+    for (size_t k = 0; k < plan.outputs.size(); ++k)
+        ss << ", " << storage_ctype(plan.outputs[k].dtype) << "* out" << k;
+    for (size_t k = 0; k < plan.scalar_arrays.size(); ++k)
+        ss << ", " << storage_ctype(plan.scalar_arrays[k].dtype) << " sc" << k;
+    ss << ") {\n";
+    for (size_t k = 0; k < plan.inputs.size(); ++k) {
+        const auto& ib = plan.inputs[k];
+        if (ib.is_scalar) ss << "auto v" << ib.fop_var_idx << " = in" << k << "[0];\n";
+    }
+    emit_stage(1);
+    auto coords = [&](bool before) {
+        for (int d = 0; d < (before ? rank : plan.rank); ++d) {
+            ss << "const int coord" << d << " = ";
+            if (!before && !plan.reduction && plan.rank == 2) ss << "c" << d;
+            else if (!before) ss << "dst.coord(" << d << ", row)";
+            else if (!plan.reduction) ss << "(int)ix" << d;
+            else ss << "src.coord(" << d << ", i)";
+            ss << ";\n";
+        }
+    };
+    auto loads = [&](bool before, int lanes) {
+        for (size_t k = 0; k < plan.inputs.size(); ++k) {
+            const auto& ib = plan.inputs[k];
+            if (ib.is_scalar || ib.before_transform != before) continue;
+            const char* type = storage_ctype(ib.dtype);
+            if (lanes > 1) {
+                auto* pack = nvrtc_raw_pack_ctype(ib.dtype, lanes);
+                ss << "union { " << pack << " raw; " << type << " v[" << lanes << "]; unsigned pair[4]; } p" << k
+                   << ";\np" << k << ".raw = *(const " << pack << "*)(in" << k << " + (";
+            } else {
+                ss << type << " v" << ib.fop_var_idx << " = in" << k << "[";
+            }
+            if (ib.is_strided) {
+                ss << "0";
+                for (int d = 0; d < (before ? rank : plan.rank); ++d)
+                    ss << " + coord" << d << " * st" << k << ".s[" << d << "]";
+            } else {
+                ss << (before ? "i" : "row");
+            }
+            ss << (lanes > 1 ? "));\n" : "];\n");
+        }
+    };
+    auto store = [&]() {
+        coords(false);
+        loads(false, 1);
+        emit_stage(2);
+        for (size_t k = 0; k < plan.outputs.size(); ++k)
+            ss << "out" << k << "[row] = v" << plan.outputs[k].fop_var_idx << ";\n";
+    };
+    if (!plan.reduction) {
+        // Guard every prologue load, including loads that feed an expression
+        // before the reindex. Fill is a launch argument, not source text.
+        auto gather = [&]() {
+            for (int d = 0; d < rank; ++d)
+                ss << "long long ix" << d << " = " << indexes[d] << ";\n";
+            ss << storage_ctype(ty) << " v" << y << ";\nif (false";
+            for (int d = 0; d < rank; ++d)
+                ss << " || (unsigned long long)ix" << d << " >= src.shape[" << d << "].value";
+            for (const auto& cond : conditions) ss << " || (" << cond << ")";
+            ss << ") { v" << y << " = " << emit_cast("fill", NvrtcDType::F64, ty) << "; } else {\n";
+            coords(true);
+            loads(true, 1);
+            emit_stage(4);
+            ss << "v" << y << " = v" << x << ";\n}\n";
+        };
+        if (plan.tiled_reindex) {
+            // A padded shared tile keeps both the gather and the store
+            // coalesced. Use output coordinates even on partial/overflow tiles.
+            ss << "__shared__ " << storage_ctype(ty) << " tile[32][33];\n";
+            ss << R"CUDA(
+    unsigned lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    unsigned h = dst.shape[0].value, w = dst.shape[1].value;
+    for (unsigned top = blockIdx.y*32; top < h; top += gridDim.y*32) {
+        #pragma unroll
+        for (unsigned j = 0; j < 32; j += 8) {
+            const unsigned c0 = top + lane, c1 = blockIdx.x*32 + warp + j;
+            if (c0 < h && c1 < w) {
+)CUDA";
+            gather();
+            ss << "tile[warp+j][lane] = v" << y << ";\n";
+            ss << R"CUDA(
+            }
+        }
+        __syncthreads();
+        #pragma unroll
+        for (unsigned j = 0; j < 32; j += 8) {
+            const unsigned c0 = top + warp + j, c1 = blockIdx.x*32 + lane;
+            if (c0 < h && c1 < w) {
+                unsigned row = c0*w+c1;
+)CUDA";
+            ss << "auto v" << y << " = tile[lane][warp+j];\n";
+            store();
+            ss << "}\n}\n__syncthreads();\n}\n}\n";
+        } else if (plan.rank == 2 && width > 1) {
+            // Decode once per aligned output pack. Bounds checks are per
+            // lane: a single pack may contain both padding and source data.
+            const auto& ob = plan.outputs.front();
+            const char* raw = nvrtc_raw_pack_ctype(ob.dtype, width);
+            ss << "constexpr unsigned W = " << width << ";\n"
+               << "if (dst.shape[1].value % W == 0 && !((unsigned long long)out0 % sizeof("
+               << raw << "))) {\n";
+            const auto& axes = static_cast<ReindexOp*>(op)->indexes;
+            // A dense stride-two slice consumes two consecutive input
+            // packs per output pack. Never widen a load across the allocation
+            // boundary: require both the skipped elements and a packed pitch.
+            if (rank == 2 && conditions.empty() && axes[0] == "i0" &&
+                (axes[1] == "2*i1" || axes[1] == "i1*2") &&
+                width * nvrtc_dtype_size(tx) == 16) {
+                for (size_t k = 0; k < plan.inputs.size(); ++k) {
+                    if (plan.inputs[k].fop_var_idx != x) continue;
+                    ss << "if (src.shape[0].value >= dst.shape[0].value && "
+                          "src.shape[1].value == 2u*dst.shape[1].value && "
+                          "st" << k << ".s[0] == (int)src.shape[1].value && "
+                          "st" << k << ".s[1] == 1 && !((unsigned long long)in" << k << " % 16)) {\n"
+                          "for (unsigned t = blockIdx.x*blockDim.x+threadIdx.x; t < num/W;"
+                          " t += gridDim.x*blockDim.x) {\n"
+                          "union { uint4 raw[2]; " << storage_ctype(tx) << " v[W*2]; } srcpack;\n"
+                          "srcpack.raw[0] = ((const uint4*)in" << k << ")[2*t];\n"
+                          "srcpack.raw[1] = ((const uint4*)in" << k << ")[2*t+1];\n"
+                          "union { " << raw << " raw; " << storage_ctype(ob.dtype) << " v[W]; } pack;\n"
+                          "#pragma unroll\nfor (int j=0; j<W; ++j) {\n"
+                          "unsigned row = t*W+j;\nint c0 = dst.shape[1].div(row);\n"
+                          "int c1 = row - c0*dst.shape[1].value;\n"
+                          "auto v" << y << " = srcpack.v[j*2];\n";
+                    coords(false);
+                    loads(false, 1);
+                    emit_stage(2);
+                    ss << "pack.v[j] = v" << ob.fop_var_idx << ";\n}\n"
+                          "((" << raw << "*)out0)[t] = pack.raw;\n}\nreturn;\n}\n";
+                }
+            }
+            ss << "for (unsigned t = blockIdx.x*blockDim.x + threadIdx.x; t < num/W;"
+                  " t += gridDim.x*blockDim.x) {\n"
+               << "union { " << raw << " raw; " << storage_ctype(ob.dtype) << " v[W]; } pack;\n"
+               << "int c0 = dst.shape[1].div(t*W);\n"
+               << "#pragma unroll\nfor (unsigned j=0; j<W; ++j) {\n"
+               << "unsigned row = t*W+j;\nint c1 = row - c0*dst.shape[1].value;\n";
+            gather();
+            coords(false);
+            loads(false, 1);
+            emit_stage(2);
+            ss << "pack.v[j] = v" << ob.fop_var_idx << ";\n}\n"
+               << "((" << raw << "*)out0)[t] = pack.raw;\n}\nreturn;\n}\n"
+               << "for (unsigned row = blockIdx.x*blockDim.x+threadIdx.x; row < num;"
+                  " row += gridDim.x*blockDim.x) {\n"
+               << "int c0 = dst.shape[1].div(row);\nint c1 = row - c0*dst.shape[1].value;\n";
+            gather();
+            store();
+            ss << "}\n}\n";
+        } else {
+            ss << "for (unsigned row = blockIdx.x*blockDim.x+threadIdx.x; row < num;"
+                  " row += gridDim.x*blockDim.x) {\n";
+            for (int d = 0; d < plan.rank; ++d)
+                ss << "int c" << d << " = dst.coord(" << d << ", row);\n";
+            gather();
+            store();
+            ss << "}\n}\n";
+        }
+        return;
+    }
+
+    NanoString kind = op->ns;
+    const bool fp = is_float_dtype(tx);
+    const auto acc = fp ? NvrtcDType::F32 : ty;
+    const bool maximum = kind == ns_maximum;
+    const bool product = kind == ns_multiply;
+    const bool extremum = maximum || kind == ns_minimum;
+    string identity = product ? "1" : "0";
+    if (extremum) {
+        if (fp) identity = maximum ? "-__int_as_float(0x7f800000)" : "__int_as_float(0x7f800000)";
+        else if (acc == NvrtcDType::I64)
+            identity = maximum ? "(-9223372036854775807LL-1)" : "9223372036854775807LL";
+        else identity = maximum ? "(-2147483647-1)" : "2147483647";
+    }
+    ss << "using Acc = " << storage_ctype(acc) << ";\n"
+       << "constexpr unsigned W = " << width << ";\n"
+       << "const Acc seed = " << identity << ";\n"
+       << "auto combine = [](Acc a, Acc b) -> Acc { return ";
+    if (extremum && fp) ss << (maximum ? "_jt_max_f32(a,b)" : "_jt_min_f32(a,b)");
+    else if (extremum) ss << (maximum ? "a > b ? a : b" : "a < b ? a : b");
+    else {
+        // Use unsigned arithmetic for integer wraparound.
+        if (!fp) ss << (acc == NvrtcDType::I64 ? "(unsigned long long)" : "(unsigned)");
+        ss << (product ? "a * b" : "a + b");
+    }
+    ss << R"CUDA(; };
+    const unsigned lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const unsigned step = small ? 32 : blockDim.x;
+    const unsigned tid = small ? lane : threadIdx.x;
+    const unsigned rows = small ? blockDim.x/32 : 1;
+    __shared__ Acc partial[8];
+    for (unsigned row = blockIdx.x*rows + (small ? warp : 0); row < num;
+         row += gridDim.x*rows) {
+        Acc a = seed;
+        const unsigned base = row * inner;
+        unsigned tail = 0;
+)CUDA";
+    if (width > 1) {
+        ss << R"CUDA(
+        if (packed && !(base % W)) {
+            tail = inner - inner % W;
+            // Split the dependency chain within each pack.
+            Acc b = seed;
+            for (unsigned j = tid*W; j < tail; j += step*W) {
+                const unsigned i = base+j;
+)CUDA";
+        coords(true);
+        loads(true, width);
+        if (!pairs.empty()) {
+            ss << pairs;
+        } else {
+            ss << "\n#pragma unroll\nfor (unsigned l = 0; l < W; ++l) {\n";
+            for (size_t k = 0; k < plan.inputs.size(); ++k)
+                if (plan.inputs[k].before_transform)
+                    ss << "auto v" << plan.inputs[k].fop_var_idx << " = p" << k << ".v[l];\n";
+            ss << "const int coord" << rank-1 << " = src.coord(" << rank-1 << ", i) + l;\n";
+            emit_stage(4);
+            ss << "Acc value = " << emit_cast("v"+std::to_string(x), tx, acc) << ";\n"
+                  "if (l & 1) b = combine(b, value); else a = combine(a, value);\n"
+                  "}\n";
+        }
+        ss << "}\na = combine(a, b);\n}\n";
+    }
+    ss << "for (unsigned j = tail+tid; j < inner; j += step) {\nunsigned i = base+j;\n";
+    coords(true);
+    loads(true, 1);
+    emit_stage(4);
+    ss << "a = combine(a, " << emit_cast("v"+std::to_string(x), tx, acc) << ");\n}\n";
+    ss << R"CUDA(
+        #pragma unroll
+        for (int n = 16; n; n >>= 1)
+            a = combine(a, __shfl_down_sync(0xffffffffu, a, n));
+        if (!small) {
+            if (!lane) partial[warp] = a;
+            __syncthreads();
+            if (!warp) {
+                a = lane < blockDim.x/32 ? partial[lane] : seed;
+                #pragma unroll
+                for (int n = 4; n; n >>= 1)
+                    a = combine(a, __shfl_down_sync(0xffffffffu, a, n));
+            }
+            if (row + gridDim.x < num) __syncthreads();
+        }
+        if (!tid) {
+)CUDA";
+    if (kind == ns_mean) ss << "a /= (float)inner;\n";
+    ss << storage_ctype(ty) << " v" << y << " = " << emit_cast("a", acc, ty) << ";\n";
+    store();
+    ss << "}\n}\n}\n";
+}
+#endif
+
 // Validate eligibility and optionally build the complete snapshot.
 static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCompileSnapshot* out) {
     if (!use_nvrtc || profiler_enable || jit_search_kernel) return false;
@@ -1386,6 +1788,53 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
     static const OpId id_broadcast = get_op_id("broadcast_to");
     static const OpId id_contiguous = op_ids::contiguous();
     static const OpId id_index = get_op_id("index");
+    // A single change of iteration domain splits the DAG into a source
+    // subgraph and an output subgraph. Never specialize on runtime extents.
+    int transform = -1;
+    Var *source = nullptr, *result = nullptr;
+    bool reduction = false;
+    std::vector<string> indexes, conditions;
+#ifndef IS_ROCM
+    static const OpId id_reindex = get_op_id("reindex");
+    for (int oi = 0; oi < nops; ++oi) {
+        Op* op = fop->ops[oi];
+        if (op->type_id() != op_ids::reduce() && op->type_id() != id_reindex) continue;
+        if (transform >= 0) return false;
+        transform = oi;
+        source = op->input(0);
+        result = op->output(0);
+        if (result->shape != main_shape || source->num >= std::numeric_limits<int32_t>::max())
+            return false;
+        int rank = source->shape.size();
+        if (op->type_id() == op_ids::reduce()) {
+            auto* r = static_cast<ReduceOp*>(op);
+            // Leave standalone and full reductions to the existing wide
+            // reduction kernels. A suffix mask is 11..1100..00 in rank bits.
+            unsigned prefix = ((1u << rank)-1) ^ r->reduce_mask;
+            if (nops == 1 || !prefix || (prefix & (prefix+1)) || !r->reduce_mask ||
+                !result->num || !source->num ||
+                (result->num < 16 && source->num / result->num > 65536)) return false;
+            if (r->ns != ns_add && r->ns != ns_mean && r->ns != ns_multiply &&
+                r->ns != ns_maximum && r->ns != ns_minimum) return false;
+            auto dt = to_nvrtc_dtype(source->dtype());
+            if (dt != NvrtcDType::F32 && !is_half_dtype(dt) &&
+                !((dt == NvrtcDType::I32 || dt == NvrtcDType::I64) && r->ns != ns_mean))
+                return false;
+            reduction = true;
+        } else {
+            auto* r = static_cast<ReindexOp*>(op);
+            if (!r->extras.empty() || r->check_bounds || r->wrap_neg ||
+                !rank || (int)r->indexes.size() != rank || r->overflow_conditions.size() > 32)
+                return false;
+            indexes.resize(rank);
+            conditions.resize(r->overflow_conditions.size());
+            for (int d = 0; d < rank; ++d)
+                if (!AffineParser(r->indexes[d], main_rank).read(indexes[d], false)) return false;
+            for (size_t j = 0; j < conditions.size(); ++j)
+                if (!AffineParser(r->overflow_conditions[j], main_rank).read(conditions[j], true)) return false;
+        }
+    }
+#endif
     uint32_t index_axes = 0;
 #ifdef IS_ROCM
     // A standalone scalar ArrayOp already has a precompiled HIP kernel.
@@ -1395,6 +1844,7 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
     // Determine structural var roles purely from the DAG (invariant under jit_key!):
     //   0 = unreached, 1 = scalar broadcast source (always 1 element),
     //   2 = main grid, 3 = permuted external input of a single BC=1 FuseTransposeOp.
+    //   4 = grid before a ReduceOp or ReindexOp.
     // This guarantees that a kernel cached from a 1-element main_shape run never
     // misclassifies a scalar BroadcastToOp input as non-scalar on a later larger run.
     std::vector<uint8_t> var_role(nvars, 0);
@@ -1411,7 +1861,10 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
         Op* op = fop->ops[oi];
         if (!op->codegen().extra_flags.empty()) return false;
         OpId oid = op->type_id();
-        if (oid == id_array) {
+        if (oi == transform) {
+            if (!assign_role(fop->var_index.get(result), 2) ||
+                !assign_role(fop->var_index.get(source), 4)) return false;
+        } else if (oid == id_array) {
             auto* aop = static_cast<ArrayOp*>(op);
             if (aop->output->num != 1 || !aop->host_value_known()) return false;
             int ovi = fop->var_index.get(aop->output);
@@ -1457,7 +1910,7 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
 #ifdef IS_ROCM
             if (btop->needs_shape_reinfer() || var_role[zvi] == 0) return false;
 #else
-            if (var_role[zvi] != 2) return false;
+            if (var_role[zvi] != 2 && var_role[zvi] != 4) return false;
 #endif
             if (!assign_role(xvi, 1)) return false;
         } else if (oid == id_index) {
@@ -1465,12 +1918,13 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
             // Only accept the form with no inputs and main-grid outputs.
             if (op->inputs().size()) return false;
             auto* idx = static_cast<IndexOp*>(op);
-            if (idx->dim < 0 || idx->dim > main_rank) return false;
-            const bool all_axes = idx->dim == main_rank;
-            if (op->outputs().size() != (all_axes ? main_rank : 1)) return false;
+            int rank = idx->x[0]->shape.size();
+            if (idx->dim < 0 || idx->dim > rank) return false;
+            const bool all_axes = idx->dim == rank;
+            if (op->outputs().size() != (all_axes ? rank : 1)) return false;
             for (int k = 0; k < (int)op->outputs().size(); ++k) {
                 const int vi = fop->var_index.get(idx->x[k]);
-                if (vi < 0 || var_role[vi] != 2 ||
+                if (vi < 0 || (var_role[vi] != 2 && var_role[vi] != 4) ||
                     is_half_dtype(to_nvrtc_dtype(idx->x[k]->dtype()))) return false;
                 index_axes |= 1u << (all_axes ? k : (int)idx->dim);
             }
@@ -1480,7 +1934,7 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
             // pxstride[d] = x->storage_stride(axes[d]). Because FuseTransposeOp::jit_prepare
             // omits `axes` from jit_key, NVRTC passes all `main_rank` permuted strides at
             // launch time so one kernel handles every permutation of a given rank/dtype.
-            if (op->type() != OpType::broadcast) return false;
+            if (transform >= 0 || op->type() != OpType::broadcast) return false;
             auto* ftop = static_cast<FuseTransposeOp*>(op);
             if (main_rank < 2 || main_rank > 8 || (int)ftop->axes.size() != main_rank) return false;
             if ((int)ftop->x->shape.size() != main_rank || ftop->x->dtype() != ftop->y->dtype())
@@ -1509,6 +1963,8 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
         if (var_role[vi] == 0) return false;
         if (var_role[vi] == 1) {
             if (v->num != 1) return false;
+        } else if (var_role[vi] == 4) {
+            if (v->shape != source->shape) return false;
         } else if (var_role[vi] == 3) {
             if ((int)v->shape.size() != main_rank) return false;
         } else {
@@ -1518,6 +1974,12 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
 
     NvrtcKernelPlan plan;
     plan.rank = main_rank;
+    plan.transform_op = transform;
+    plan.reduction = reduction;
+    if (transform >= 0 && !reduction && main_rank == 2) {
+        const auto& axes = static_cast<ReindexOp*>(fop->ops[transform])->indexes;
+        plan.tiled_reindex = axes.size() == 2 && axes[0] == "i1" && axes[1] == "i0";
+    }
 
     // Bind external inputs and outputs using structural roles.
     for (int vi = 0; vi < nvars; ++vi) {
@@ -1534,6 +1996,10 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
                 smask = v->stride_pattern();
             }
             plan.inputs.push_back({vi, to_nvrtc_dtype(v->dtype()), strided, scalar_in, smask, ftop_idx});
+            auto& binding = plan.inputs.back();
+            binding.before_transform = var_role[vi] == 4;
+            // ReindexOp's key omits the source layout. Always pass strides.
+            if (binding.before_transform && !reduction) binding.is_strided = true;
             if (strided) {
                 plan.any_strided = true;
                 plan.coordinate_mask |= smask;
@@ -1565,6 +2031,7 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
     for (int oi = 0; oi < nops; ++oi) {
         Op* op = fop->ops[oi];
         OpId oid = op->type_id();
+        if (oi == transform) continue;
 
         if (oid == id_array) {
             auto* aop = static_cast<ArrayOp*>(op);
@@ -1668,7 +2135,7 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
                     d.kind = 6;
                     d.out_vi = fop->var_index.get(idx->x[k]);
                     d.out_dt = to_nvrtc_dtype(idx->x[k]->dtype());
-                    d.index_axis = idx->dim == main_rank ? k : (int)idx->dim;
+                    d.index_axis = idx->dim == (int)idx->x[k]->shape.size() ? k : (int)idx->dim;
                     descs.push_back(d);
                 }
             }
@@ -1678,6 +2145,20 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
     }
 
     if (plan.scalar_arrays.size() > 32) return false;
+    if (transform >= 0) {
+        int width = 8;
+        bool has_load = false;
+        for (const auto& ib : plan.inputs) {
+            if (!ib.before_transform) continue;
+            has_load = true;
+            width = std::min(width, 16 / nvrtc_dtype_size(ib.dtype));
+        }
+        plan.vec_width = reduction && has_load ? width : 1;
+        if (!reduction && !plan.tiled_reindex && main_rank == 2 && plan.outputs.size() == 1)
+            plan.vec_width = std::min(conditions.empty() ? 8 : 4,
+                                      16 / nvrtc_dtype_size(plan.outputs.front().dtype));
+        if (!out) return true;
+    }
     plan.coordinate_mask |= index_axes;
     // Empty launches return before indexing, and must not emit literal / 0.
     plan.fixed_coordinates = use_fixed_shapes &&
@@ -1714,14 +2195,14 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
         else if (max_dsize == 4) vec_width = 4;
         else if (max_dsize == 8) vec_width = 2;
     }
-    plan.vec_width = vec_width;
+    if (transform < 0) plan.vec_width = vec_width;
 
     if (!out) return true;
 
     // Generate pure CUDA C kernel source (ZERO #includes!)
     std::ostringstream ss;
     ss << kRtcConversions << kNvrtcPrelude << "\n";
-    if (needs_coordinates) {
+    if (needs_coordinates || transform >= 0) {
         ss << R"CUDA(
 struct JtIndexDivisor {
     unsigned int value, reciprocal;
@@ -1740,6 +2221,96 @@ struct JtIndexDivisor {
 };
 )CUDA";
     }
+
+    // Emit ops in topological order
+    const auto emit_op = [&](const OpDesc& d) {
+        ss << "    " << storage_ctype(d.out_dt) << " v" << d.out_vi << " = ";
+        if (d.kind == 1) {
+            ss << "sc" << d.scalar_slot;
+        } else if (d.kind == 2) {
+            ss << emit_unary_expr(d.op_ns, "v" + std::to_string(d.in_vi[0]), d.in_dt[0], d.out_dt);
+        } else if (transform >= 0 && d.kind == 3 && d.out_dt == NvrtcDType::BF16 &&
+                   (d.op_ns == ns_multiply || d.op_ns == ns_add)) {
+            ss << "bfop(" << emit_cast("v"+std::to_string(d.in_vi[0]), d.in_dt[0], d.out_dt)
+               << "," << emit_cast("v"+std::to_string(d.in_vi[1]), d.in_dt[1], d.out_dt)
+               << "," << (d.op_ns == ns_multiply) << ")";
+        } else if (d.kind == 3) {
+            ss << emit_binary_expr(d.op_ns,
+                "v" + std::to_string(d.in_vi[0]), d.in_dt[0],
+                "v" + std::to_string(d.in_vi[1]), d.in_dt[1], d.out_dt);
+        } else if (d.kind == 4) {
+            std::string c = emit_as_bool("v" + std::to_string(d.in_vi[0]), d.in_dt[0]);
+            std::string a = emit_cast("v" + std::to_string(d.in_vi[1]), d.in_dt[1], d.out_dt);
+            std::string b = emit_cast("v" + std::to_string(d.in_vi[2]), d.in_dt[2], d.out_dt);
+            ss << "(" << c << " ? (" << a << ") : (" << b << "))";
+        } else if (d.kind == 5) {
+            ss << emit_cast("v" + std::to_string(d.in_vi[0]), d.in_dt[0], d.out_dt);
+        } else if (d.kind == 6) {
+            ss << emit_cast("coord" + std::to_string(d.index_axis), NvrtcDType::I32, d.out_dt);
+        }
+        ss << ";\n";
+    };
+
+#ifndef IS_ROCM
+    if (transform >= 0) {
+        const auto emit_stage = [&](int role) {
+            for (const auto& d : descs)
+                if (var_role[d.out_vi] == role) emit_op(d);
+        };
+        // For a BF16 arithmetic chain, keep adjacent elements packed until
+        // the reduction boundary. Scalar broadcasts still round to BF16
+        // before the arithmetic. Other DAGs use the general lane emitter.
+        const auto packed_bf16 = [&]() -> string {
+            if (!reduction || plan.vec_width != 8 || detect_sm_arch() < 80) return {};
+            std::ostringstream code;
+            std::vector<bool> pair(nvars, false);
+            code << "#pragma unroll\nfor (int l=0; l<4; ++l) {\n";
+            for (size_t k = 0; k < plan.inputs.size(); ++k) {
+                const auto& ib = plan.inputs[k];
+                if (!ib.before_transform) continue;
+                if (ib.dtype != NvrtcDType::BF16) return {};
+                pair[ib.fop_var_idx] = true;
+                code << "unsigned v" << ib.fop_var_idx << " = p" << k << ".pair[l];\n";
+            }
+            int reduced = fop->var_index.get(source);
+            for (const auto& d : descs) {
+                if (var_role[d.out_vi] != 4) continue;
+                if (d.kind == 5 && var_role[d.in_vi[0]] == 1) {
+                    code << "auto v" << d.out_vi << " = v" << d.in_vi[0] << ";\n";
+                    continue;
+                }
+                if (d.kind == 2 && d.op_ns == ns_cast && d.out_vi == reduced &&
+                    pair[d.in_vi[0]] && d.out_dt == NvrtcDType::F32) {
+                    reduced = d.in_vi[0];
+                    continue;
+                }
+                if (d.kind != 3 || d.out_dt != NvrtcDType::BF16 ||
+                    (d.op_ns != ns_add && d.op_ns != ns_multiply)) return {};
+                auto operand = [&](int i) {
+                    string v = "v"+std::to_string(d.in_vi[i]);
+                    if (pair[d.in_vi[i]]) return v;
+                    return "(0x10001u*" + emit_cast(v, d.in_dt[i], NvrtcDType::BF16) + ")";
+                };
+                pair[d.out_vi] = true;
+                code << "unsigned v" << d.out_vi << " = bfop2(" << operand(0)
+                     << "," << operand(1) << "," << (d.op_ns == ns_multiply) << ");\n";
+            }
+            if (!pair[reduced]) return {};
+            code << "a = combine(a, __uint_as_float(v" << reduced << " << 16));\n"
+                 << "b = combine(b, __uint_as_float(v" << reduced << " & 0xffff0000u));\n}\n";
+            return code.str();
+        };
+        emit_transform(ss, plan, source, result, fop->var_index.get(source),
+                       fop->var_index.get(result), fop->ops[transform], indexes,
+                       conditions, packed_bf16(), emit_stage);
+        out->jit_key = *jit_key;
+        out->cuda_source = ss.str();
+        out->math_policy = extract_math_policy(*jit_key);
+        out->plan = std::move(plan);
+        out->sm_arch = detect_sm_arch();
+        return out->sm_arch > 0;
+    }
+#endif
 
     // Helper device function computing one element given loaded inputs and scalar args.
     // Using an inline helper avoids duplicating DAG code between vec4 and scalar tail!
@@ -1771,29 +2342,7 @@ struct JtIndexDivisor {
         int vi = plan.inputs[k].fop_var_idx;
         ss << "    " << storage_ctype(plan.inputs[k].dtype) << " v" << vi << " = in_v" << k << ";\n";
     }
-    // Emit ops in topological order
-    for (const auto& d : descs) {
-        ss << "    " << storage_ctype(d.out_dt) << " v" << d.out_vi << " = ";
-        if (d.kind == 1) {
-            ss << "sc" << d.scalar_slot;
-        } else if (d.kind == 2) {
-            ss << emit_unary_expr(d.op_ns, "v" + std::to_string(d.in_vi[0]), d.in_dt[0], d.out_dt);
-        } else if (d.kind == 3) {
-            ss << emit_binary_expr(d.op_ns,
-                "v" + std::to_string(d.in_vi[0]), d.in_dt[0],
-                "v" + std::to_string(d.in_vi[1]), d.in_dt[1], d.out_dt);
-        } else if (d.kind == 4) {
-            std::string c = emit_as_bool("v" + std::to_string(d.in_vi[0]), d.in_dt[0]);
-            std::string a = emit_cast("v" + std::to_string(d.in_vi[1]), d.in_dt[1], d.out_dt);
-            std::string b = emit_cast("v" + std::to_string(d.in_vi[2]), d.in_dt[2], d.out_dt);
-            ss << "(" << c << " ? (" << a << ") : (" << b << "))";
-        } else if (d.kind == 5) {
-            ss << emit_cast("v" + std::to_string(d.in_vi[0]), d.in_dt[0], d.out_dt);
-        } else if (d.kind == 6) {
-            ss << emit_cast("coord" + std::to_string(d.index_axis), NvrtcDType::I32, d.out_dt);
-        }
-        ss << ";\n";
-    }
+    for (const auto& d : descs) emit_op(d);
     for (size_t k = 0; k < plan.outputs.size(); ++k) {
         int vi = plan.outputs[k].fop_var_idx;
         ss << "    out_v" << k << " = v" << vi << ";\n";
@@ -2746,7 +3295,7 @@ void nvrtc_fused_entry(Op* op) {
     };
 
     int vec_num = 0;
-    if (width > 1) {
+    if (plan.transform_op < 0 && width > 1) {
         if (!plan.any_strided && !plan.coordinate_mask) {
             if (num >= width) {
                 bool out_aligned = true;
@@ -2801,7 +3350,7 @@ void nvrtc_fused_entry(Op* op) {
     int stride_vals[12 * 8];
     int stride_val_count = 0;
 
-    const bool needs_coordinates = plan.coordinate_mask != 0 && !plan.fixed_coordinates;
+    const bool needs_coordinates = plan.transform_op < 0 && plan.coordinate_mask != 0 && !plan.fixed_coordinates;
     if (needs_coordinates) {
         uint32_t stride = 1;
         for (int d = plan.rank - 1; d >= 0; --d) {
@@ -2813,7 +3362,7 @@ void nvrtc_fused_entry(Op* op) {
             stride *= size;
         }
     }
-    if (plan.any_strided) {
+    if (plan.transform_op < 0 && plan.any_strided) {
         for (size_t k = 0; k < plan.inputs.size(); ++k) {
             if (!plan.inputs[k].is_strided) continue;
             for (int d = 0; d < plan.rank; ++d) {
@@ -2864,21 +3413,80 @@ void nvrtc_fused_entry(Op* op) {
     void* params[256];
     int pi = 0;
     params[pi++] = &num;
-    if (plan.vec_width > 1) {
-        params[pi++] = &vec_num;
-        params[pi++] = &gather_mask;
-    }
-    for (size_t k = 0; k < plan.inputs.size(); ++k) params[pi++] = &in_ptrs[k];
-    for (size_t k = 0; k < plan.outputs.size(); ++k) params[pi++] = &out_ptrs[k];
-    for (size_t k = 0; k < plan.scalar_arrays.size(); ++k) params[pi++] = scalar_buf[k];
-    if (needs_coordinates) {
-        for (int d = 0; d < plan.rank; ++d) {
-            if (!(plan.coordinate_mask & (1u << d))) continue;
-            if (d > 0) params[pi++] = &shapes[d];
-            if (d < plan.rank - 1) params[pi++] = &aboves[d];
+    struct Domain { IndexDivisor shape[8], above[8]; };
+    struct Strides { int s[8]; };
+    Domain src, dst;
+    Strides strides[24];
+    int inner = 0, packed = 1, small = 0;
+    if (plan.transform_op >= 0) {
+        Op* transform = fop->ops[plan.transform_op];
+        Var* source = transform->input(0);
+        auto init_domain = [&](Domain& domain, Var* v) {
+            domain = {};
+            uint32_t above = 1;
+            for (int d = (int)v->shape.size()-1; d >= 0; --d) {
+                uint32_t size = v->shape[d];
+                domain.shape[d] = size ? index_divisor(size) : IndexDivisor{};
+                if (above) domain.above[d] = index_divisor(above);
+                above *= size;
+            }
+        };
+        init_domain(src, source);
+        init_domain(dst, ref_out);
+        params[pi++] = &src;
+        params[pi++] = &dst;
+        if (plan.reduction) {
+            inner = source->num / num;
+            params[pi++] = &inner;
+            params[pi++] = &packed;
+            // Enough independent rows hide load latency without a shared
+            // reduction. Keep a full block for sparse or very wide rows.
+            small = inner <= 512 || (inner <= 4096 && num >= 1024 && width == 8);
+            params[pi++] = &small;
+        } else {
+            params[pi++] = &static_cast<ReindexOp*>(transform)->overflow_value;
         }
+        for (size_t k = 0; k < plan.inputs.size(); ++k) {
+            const auto& ib = plan.inputs[k];
+            params[pi++] = &in_ptrs[k];
+            Var* v = fop->vars[ib.fop_var_idx].var;
+            if (ib.is_strided) {
+                strides[k] = {};
+                for (uint d = 0; d < v->shape.size(); ++d)
+                    strides[k].s[d] = v->storage_stride(d);
+                params[pi++] = &strides[k];
+            }
+            if (plan.reduction && ib.before_transform) {
+                int last = v->shape.size()-1;
+                if (reinterpret_cast<uintptr_t>(in_ptrs[k]) % (width*nvrtc_dtype_size(ib.dtype)) ||
+                    ((ib.is_strided || inner != v->shape[last]) && v->shape[last] % width))
+                    packed = 0;
+                if (ib.is_strided) {
+                    if (strides[k].s[last] != 1) packed = 0;
+                    for (int d = 0; d < last; ++d)
+                        if (strides[k].s[d] % width) packed = 0;
+                }
+            }
+        }
+        for (size_t k = 0; k < plan.outputs.size(); ++k) params[pi++] = &out_ptrs[k];
+        for (size_t k = 0; k < plan.scalar_arrays.size(); ++k) params[pi++] = scalar_buf[k];
+    } else {
+        if (plan.vec_width > 1) {
+            params[pi++] = &vec_num;
+            params[pi++] = &gather_mask;
+        }
+        for (size_t k = 0; k < plan.inputs.size(); ++k) params[pi++] = &in_ptrs[k];
+        for (size_t k = 0; k < plan.outputs.size(); ++k) params[pi++] = &out_ptrs[k];
+        for (size_t k = 0; k < plan.scalar_arrays.size(); ++k) params[pi++] = scalar_buf[k];
+        if (needs_coordinates) {
+            for (int d = 0; d < plan.rank; ++d) {
+                if (!(plan.coordinate_mask & (1u << d))) continue;
+                if (d > 0) params[pi++] = &shapes[d];
+                if (d < plan.rank - 1) params[pi++] = &aboves[d];
+            }
+        }
+        for (int si = 0; si < stride_val_count; ++si) params[pi++] = &stride_vals[si];
     }
-    for (int si = 0; si < stride_val_count; ++si) params[pi++] = &stride_vals[si];
     ASSERT(pi <= 256);
 
     auto func = kernel.get_or_load_for_current_context();
@@ -2900,7 +3508,14 @@ void nvrtc_fused_entry(Op* op) {
     // Avoid launching four wavefronts for a tiny scalar/vector tail.
     const unsigned int block = work_items <= 64 ? 64u : (work_items <= 128 ? 128u : 256u);
 #else
-    const unsigned int block = 256u;
+    bool matrix = plan.transform_op >= 0 && !plan.reduction && plan.rank == 2;
+    const unsigned int block = small ? 256u :
+        ((plan.reduction && inner <= 2048) || (matrix && !plan.tiled_reindex)) ? 128u : 256u;
+    if (plan.reduction)
+        work_items = int64_t(num) * (small ? 32 : block);
+    if (matrix && width > 1 && dst.shape[1].value % width == 0 &&
+        !(reinterpret_cast<uintptr_t>(out_ptrs[0]) % (width*nvrtc_dtype_size(plan.outputs[0].dtype))))
+        work_items = num / width;
 #endif
     int64_t grid64 = (work_items + static_cast<int64_t>(block) - 1) / static_cast<int64_t>(block);
     if (grid64 < 1) grid64 = 1;
@@ -2912,13 +3527,20 @@ void nvrtc_fused_entry(Op* op) {
     if (rc != hipSuccess) LOGf << "HIPRTC kernel launch failed:" << hipGetErrorString(rc);
 #else
     auto& api = nvrtc_api();
-    CUresult rc = api.cuLaunchKernel(func, grid, 1, 1, block, 1, 1, 0, stream, params, nullptr);
+    unsigned gy = 1;
+    if (plan.tiled_reindex) {
+        grid = (dst.shape[1].value+31)/32;
+        gy = std::min(65535u, (dst.shape[0].value+31)/32);
+    }
+    CUresult rc = api.cuLaunchKernel(func, grid, gy, 1, block, 1, 1, 0, stream, params, nullptr);
     if (rc != CUDA_SUCCESS) {
         const char* err = "unknown";
         if (api.cuGetErrorString) api.cuGetErrorString(rc, &err);
         LOGf << "cuLaunchKernel failed for NVRTC fused kernel (code=" >> rc << "):" << err >> take_device_index_fault();
     }
 #endif
+    if (V_ON(10) && plan.transform_op >= 0)
+        LOGvv << "NVRTC transform" << fop->ops[plan.transform_op]->name();
     if (V_ON(10) && vec_num) {
         bool alias = false;
         for (size_t k = 0; k < plan.inputs.size(); ++k)
