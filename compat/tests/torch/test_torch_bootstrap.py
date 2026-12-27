@@ -1366,7 +1366,10 @@ class TestTorchBootstrap(unittest.TestCase):
     def test_setuptools_reuses_custom_builder_binary(self):
         self._check_custom_builder_transition(replace=False)
 
-    def _check_custom_builder_transition(self, replace):
+    def test_setuptools_reuses_custom_builder_binary_via_pyproject_toml(self):
+        self._check_custom_builder_transition(replace=False, config_name="pyproject.toml")
+
+    def _check_custom_builder_transition(self, replace, config_name="setup.py"):
         from jittor.compat.shim import build, cpp_extension
 
         with tempfile.TemporaryDirectory(dir=_TEST_STATE_ROOT) as directory, \
@@ -1375,14 +1378,15 @@ class TestTorchBootstrap(unittest.TestCase):
                 mock.patch.object(build.subprocess, "run") as run:
             root = pathlib.Path(directory).resolve() / "project"
             root.mkdir()
-            script = root / "setup.py"
+            (root / "setup.py").write_text("from setuptools import setup\n")
+            config_file = root / config_name
             _, lib = build._setuptools_build_dirs(root)
             cached = lib / "probe.so"
             output = root / cached.name
             env = dict(os.environ, CC="cc1", CXX="cxx1")
 
             def setup(cmd, **kwargs):
-                if script.read_text() == "BuildExtension":
+                if config_file.read_text() == "BuildExtension":
                     cached.write_text("custom")
                     cpp_extension.write_toolchain_stamp(cached)
                 elif replace or (kwargs["env"]["CXX"] == "cxx2" and "--force" in cmd):
@@ -1390,11 +1394,11 @@ class TestTorchBootstrap(unittest.TestCase):
                 shutil.copyfile(cached, output)
 
             run.side_effect = setup
-            script.write_text("BuildExtension")
+            config_file.write_text("BuildExtension")
             self.assertEqual(build.build_extension_dirs([root], env), [str(root)])
             self.assertTrue(cpp_extension._output_matches_build(cached, {}))
             self.assertEqual(build.build_extension_dirs([root], env), [])
-            script.write_text("setuptools")
+            config_file.write_text("setuptools")
             self.assertEqual(build.build_extension_dirs([root], env), [str(root)])
             self.assertEqual(output.read_text(), "cxx1" if replace else "custom")
             self.assertFalse(cpp_extension._output_matches_build(cached, {}))

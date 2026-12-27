@@ -222,8 +222,26 @@ def _extension_outputs(root: str, exclude: Optional[pathlib.Path] = None) -> Lis
     return outputs
 
 
+def _config_paths(ext: NativeExtension) -> List[str]:
+    paths: List[str] = []
+    seen = set()
+    root = pathlib.Path(ext.root)
+    candidates = [ext.setup_py, ext.pyproject_toml, ext.cmake_lists]
+    for name in ("setup.py", "setup.cfg", "pyproject.toml", "CMakeLists.txt"):
+        candidate = root / name
+        if candidate.is_file():
+            candidates.append(os.fspath(candidate))
+    for path in candidates:
+        if path:
+            norm = os.path.abspath(path)
+            if norm not in seen:
+                seen.add(norm)
+                paths.append(path)
+    return paths
+
+
 def _extension_inputs(ext: NativeExtension) -> List[str]:
-    inputs = [p for p in (ext.setup_py, ext.pyproject_toml, ext.cmake_lists) if p]
+    inputs = _config_paths(ext)
     inputs += list(ext.sources)
     inputs.extend(ext.depends)
     return inputs
@@ -307,6 +325,16 @@ def _input_state(ext):
         return None
 
 
+def _config_state(ext):
+    try:
+        return {
+            os.path.basename(path): _file_state(path)
+            for path in _config_paths(ext)
+        }
+    except OSError:
+        return None
+
+
 def _output_files(root, exclude=None):
     return {os.path.relpath(path, root): path
             for path in _extension_outputs(os.fspath(root), exclude)}
@@ -362,16 +390,16 @@ def _retired_provenance(previous, rel, state):
     return {"binary": state}
 
 
-def _prepare_outputs(ext_root, build_lib, inputs, previous):
-    """Require BuildExtension to reclaim its outputs when setup.py changes."""
+def _prepare_outputs(ext_root, build_lib, config, previous):
+    """Require BuildExtension to reclaim its outputs when build config changes."""
     from jittor.compat.shim import cpp_extension
 
     cache_root = build_lib.parents[3]
     cached = _output_files(build_lib)
     before = {path: _file_state(path) for path in _output_files(ext_root, cache_root).values()}
     before.update({path: _file_state(path) for path in cached.values()})
-    old_inputs = previous.get("inputs")
-    if isinstance(old_inputs, list) and old_inputs and inputs and old_inputs[0] == inputs[0]:
+    old_config = previous.get("config")
+    if isinstance(old_config, dict) and config is not None and old_config == config:
         return before, False
 
     check = cpp_extension._ToolchainCheck(cache_root)
@@ -388,7 +416,7 @@ def _same_provenance(provenance, overrides, check):
             and provenance.get("toolchain") == check.signature())
 
 
-def _record_outputs(ext_root, build_lib, env, inputs, before, previous):
+def _record_outputs(ext_root, build_lib, env, inputs, config, before, previous):
     from jittor.compat.shim import cpp_extension
 
     cache_root = build_lib.parents[3]
@@ -434,7 +462,7 @@ def _record_outputs(ext_root, build_lib, env, inputs, before, previous):
     if pairs or index.exists():
         cpp_extension._atomic_write_json(index, {
             "toolchain": check.signature(), "setuptools": overrides,
-            "inputs": inputs, "cached": cached, "outputs": pairs, "retired": retired,
+            "inputs": inputs, "config": config, "cached": cached, "outputs": pairs, "retired": retired,
         })
 
 
@@ -586,8 +614,9 @@ def build_extension_dirs(
                 os.fspath(build_lib),
             ]
             inputs = _input_state(ext)
+            config = _config_state(ext)
             previous = _read_manifest(build_lib)
-            before, invalidated = _prepare_outputs(ext_root, build_lib, inputs, previous)
+            before, invalidated = _prepare_outputs(ext_root, build_lib, config, previous)
             if mode == "force" or invalidated:
                 cmd.append("--force")
             try:
@@ -602,6 +631,6 @@ def build_extension_dirs(
                 if force or _build_mode(ext, child_env, build_lib=build_lib) != "skip":
                     raise
                 _log(verbose, "build_ext timed out after usable outputs were produced: %s" % ext.root)
-            _record_outputs(ext_root, build_lib, child_env, inputs, before, previous)
+            _record_outputs(ext_root, build_lib, child_env, inputs, config, before, previous)
         built.append(ext.root)
     return built
