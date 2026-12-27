@@ -23,6 +23,7 @@ PROVIDER_RUNTIME_SOURCES = (
     "src/workspace.cc",
 )
 CORE_SOURCES = (
+    "src/acl_async_transfer.cc",
     "src/acl_op_exec.cc",
     "src/acl_sequence_planner.cc",
     "src/acl_fused_ascendc.cc",

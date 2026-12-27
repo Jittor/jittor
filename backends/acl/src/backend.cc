@@ -535,6 +535,16 @@ void synchronize_event(BackendEvent event) {
     check_callback_failure();
 }
 
+bool query_event(BackendEvent event) {
+    validate_event(event);
+    aclrtEventRecordedStatus status = ACL_EVENT_RECORDED_STATUS_NOT_READY;
+    on_device(event.device.index, [&] {
+        check_acl(aclrtQueryEventStatus(static_cast<aclrtEvent>(event.handle), &status),
+                  "aclrtQueryEventStatus");
+    });
+    return status == ACL_EVENT_RECORDED_STATUS_COMPLETE;
+}
+
 float elapsed_event(BackendEvent start, BackendEvent end) {
     validate_event(start);
     validate_event(end);
@@ -1050,6 +1060,7 @@ void shutdown_acl_backend() noexcept {
         if (status != ACL_SUCCESS) drained = false;
     }
     if (!drained) {
+        acl_async_transfer_shutdown(false);
         std::fprintf(stderr, "ACL shutdown retained resources because stream drain failed\n");
         return;
     }
@@ -1058,6 +1069,7 @@ void shutdown_acl_backend() noexcept {
     owner->drained = true;
     release_all_acl_workspaces();
     release_all_acl_foreach_coefficients();
+    acl_async_transfer_shutdown();
     acl_eager_adamw_clear();
     acl_binary_scalar_pool_clear();
     for (const auto& stream : owner->streams) {
@@ -1083,8 +1095,10 @@ void shutdown_acl_backend() noexcept {
     owner->resources_closed = true;
     finalize_if_unused();
     } catch (const std::exception& error) {
+        acl_async_transfer_shutdown(false);
         std::fprintf(stderr, "ACL shutdown retained resources after failure: %s\n", error.what());
     } catch (...) {
+        acl_async_transfer_shutdown(false);
         std::fprintf(stderr, "ACL shutdown retained resources after an unknown failure\n");
     }
 }
@@ -1121,6 +1135,7 @@ BackendOps make_acl_backend() {
     ops.event_create = create_event;
     ops.event_destroy = destroy_event;
     ops.event_record = record_event;
+    ops.event_query = query_event;
     ops.event_synchronize = synchronize_event;
     ops.event_elapsed = elapsed_event;
     ops.stream_wait_event = wait_event;

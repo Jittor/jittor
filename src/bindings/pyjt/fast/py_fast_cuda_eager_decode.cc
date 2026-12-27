@@ -18,6 +18,7 @@ namespace jittor { DECLARE_FLAG(int, acl_allow_hf32); }
 #endif
 #include "ops/composite/code_source.h"
 #include <algorithm>
+#include <cstdio>
 #include <list>
 #include <limits>
 #include <map>
@@ -1703,17 +1704,29 @@ struct InflightH2DEntry {
     int dev_id = 0;
 };
 
-static std::mutex h2d_inflight_mutex;
-static std::list<InflightH2DEntry> h2d_inflight;
-static vector<vector<BackendEvent>> h2d_event_pool;
-static vector<VarStoragePtr> h2d_retained_uncertain_storages;
+// Process-lifetime heap singleton (intentionally never destroyed during
+// static teardown) so unconfirmed DMA source storages remain pinned even if
+// shutdown stream synchronization fails or static teardown runs in arbitrary order.
+struct H2DInflightState {
+    std::mutex mutex;
+    std::list<InflightH2DEntry> inflight;
+    vector<vector<BackendEvent>> event_pool;
+    vector<VarStoragePtr> retained_uncertain_storages;
+};
+
+static H2DInflightState& h2d_inflight_state() {
+    static auto* st = new H2DInflightState();
+    return *st;
+}
+
 static std::once_flag h2d_hooks_once;
 
 static void retain_uncertain_h2d_storage(VarStoragePtr&& storage) noexcept {
     if (!storage) return;
     try {
-        std::lock_guard<std::mutex> lock(h2d_inflight_mutex);
-        h2d_retained_uncertain_storages.push_back(std::move(storage));
+        auto& st = h2d_inflight_state();
+        std::lock_guard<std::mutex> lock(st.mutex);
+        st.retained_uncertain_storages.push_back(std::move(storage));
     } catch (...) {
         // Keep the host storage unrecycled if retention storage cannot grow
         // while an asynchronous transfer's completion state is uncertain.
@@ -1722,32 +1735,51 @@ static void retain_uncertain_h2d_storage(VarStoragePtr&& storage) noexcept {
 }
 
 static void drain_h2d_inflight(bool wait_all, bool ignore_errors = false) {
-    const auto& ops = backend_ops(BackendId::Cuda);
+    const BackendId accel_backend = accelerator_backend_id();
+    if (accel_backend != BackendId::Cuda && accel_backend != BackendId::Acl) return;
+    const auto& ops = backend_ops(accel_backend);
+    auto& st = h2d_inflight_state();
     std::list<InflightH2DEntry> finished;
     vector<BackendEvent> to_destroy;
-    vector<VarStoragePtr> shutdown_retained;
     if (wait_all) {
         std::list<InflightH2DEntry> all_entries;
+        vector<vector<BackendEvent>> pooled_events;
         {
-            std::lock_guard<std::mutex> lock(h2d_inflight_mutex);
-            all_entries.splice(all_entries.end(), h2d_inflight);
-            for (auto& pool : h2d_event_pool) {
-                for (auto& evt : pool) to_destroy.push_back(evt);
-                pool.clear();
-            }
-            h2d_event_pool.clear();
-            if (ignore_errors) {
-                shutdown_retained.swap(h2d_retained_uncertain_storages);
-            }
+            std::lock_guard<std::mutex> lock(st.mutex);
+            // Both splice and vector::swap are noexcept and perform zero heap
+            // allocation, so no OOM unwind can drop unsynchronized entries.
+            all_entries.splice(all_entries.end(), st.inflight);
+            pooled_events.swap(st.event_pool);
         }
+        auto destroy_event_quiet = [&](BackendEvent& evt) noexcept {
+            if (!ops.event_destroy) return;
+            try {
+                ops.event_destroy(evt);
+            } catch (const std::exception& error) {
+                std::fprintf(stderr, "Async H2D shutdown event destroy failed: %s\n", error.what());
+            } catch (...) {}
+        };
         for (auto it = all_entries.begin(); it != all_entries.end(); ++it) {
             if (ops.event_synchronize) {
                 if (ignore_errors) {
+                    bool sync_ok = false;
                     try {
                         ops.event_synchronize(it->done);
+                        sync_ok = true;
                     } catch (const std::exception& error) {
-                        LOGe << "Async H2D shutdown synchronize failed:" << error.what();
-                    } catch (...) {}
+                        // Retain host storage FIRST (noexcept, zero throw) before
+                        // non-throwing stderr diagnostic so OOM can never unwind
+                        // `all_entries` and free unsynchronized DMA sources.
+                        retain_uncertain_h2d_storage(std::move(it->host_storage));
+                        std::fprintf(stderr, "Async H2D shutdown synchronize failed: %s\n", error.what());
+                    } catch (...) {
+                        retain_uncertain_h2d_storage(std::move(it->host_storage));
+                        std::fprintf(stderr, "Async H2D shutdown synchronize failed: unknown error\n");
+                    }
+                    if (sync_ok) {
+                        it->host_storage.reset();
+                        destroy_event_quiet(it->done);
+                    }
                 } else {
                     try {
                         ops.event_synchronize(it->done);
@@ -1756,39 +1788,59 @@ static void drain_h2d_inflight(bool wait_all, bool ignore_errors = false) {
                         // is not recycled while DMA completion is uncertain.
                         for (auto rem = it; rem != all_entries.end(); ++rem) {
                             retain_uncertain_h2d_storage(std::move(rem->host_storage));
-                            if (ops.event_destroy) {
-                                try {
-                                    ops.event_destroy(rem->done);
-                                } catch (...) {}
-                            }
+                            destroy_event_quiet(rem->done);
                         }
-                        if (ops.event_destroy) {
-                            for (auto& evt : to_destroy) {
-                                try {
-                                    ops.event_destroy(evt);
-                                } catch (...) {}
-                            }
+                        for (auto& pool : pooled_events) {
+                            for (auto& evt : pool) destroy_event_quiet(evt);
                         }
                         throw;
                     }
+                    it->host_storage.reset();
+                    if (ops.event_destroy) {
+                        try {
+                            ops.event_destroy(it->done);
+                        } catch (...) {
+                            for (auto rem = std::next(it); rem != all_entries.end(); ++rem) {
+                                retain_uncertain_h2d_storage(std::move(rem->host_storage));
+                                destroy_event_quiet(rem->done);
+                            }
+                            for (auto& pool : pooled_events) {
+                                for (auto& evt : pool) destroy_event_quiet(evt);
+                            }
+                            throw;
+                        }
+                    }
                 }
+            } else {
+                retain_uncertain_h2d_storage(std::move(it->host_storage));
             }
-            to_destroy.push_back(it->done);
         }
         all_entries.clear();
+        if (ops.event_destroy) {
+            for (auto& pool : pooled_events) {
+                for (auto& evt : pool) {
+                    if (ignore_errors) {
+                        destroy_event_quiet(evt);
+                    } else {
+                        ops.event_destroy(evt);
+                    }
+                }
+            }
+        }
+        return;
     } else {
-        std::lock_guard<std::mutex> lock(h2d_inflight_mutex);
-        while (!h2d_inflight.empty()) {
-            auto& front = h2d_inflight.front();
+        std::lock_guard<std::mutex> lock(st.mutex);
+        while (!st.inflight.empty()) {
+            auto& front = st.inflight.front();
             if (!ops.event_query || !ops.event_query(front.done)) break;
             if (front.dev_id >= 0) {
-                if ((int)h2d_event_pool.size() <= front.dev_id)
-                    h2d_event_pool.resize(front.dev_id + 1);
-                h2d_event_pool[front.dev_id].push_back(front.done);
+                if ((int)st.event_pool.size() <= front.dev_id)
+                    st.event_pool.resize(front.dev_id + 1);
+                st.event_pool[front.dev_id].push_back(front.done);
             } else {
                 to_destroy.push_back(front.done);
             }
-            finished.splice(finished.end(), h2d_inflight, h2d_inflight.begin());
+            finished.splice(finished.end(), st.inflight, st.inflight.begin());
         }
     }
     // Release VarStorages and destroy events OUTSIDE h2d_inflight_mutex to avoid
@@ -1825,12 +1877,12 @@ struct PreparedH2DHold {
 
     ~PreparedH2DHold() {
         if (ready && !node.empty()) {
-            const auto& ops = backend_ops(BackendId::Cuda);
+            const auto& ops = backend_ops(evt.device.backend);
             if (ops.event_destroy) {
                 try {
                     ops.event_destroy(evt);
                 } catch (const std::exception& error) {
-                    LOGe << "Async H2D rollback event destroy failed:" << error.what();
+                    std::fprintf(stderr, "Async H2D rollback event destroy failed: %s\n", error.what());
                 } catch (...) {}
             }
             node.clear();
@@ -1841,7 +1893,7 @@ struct PreparedH2DHold {
 static bool prepare_h2d_inflight(Device dev, const ReadyHostSrc& hsrc, PreparedH2DHold& out) {
     if (!hsrc.owner_var || !hsrc.ptr)
         return false;
-    const auto& ops = backend_ops(BackendId::Cuda);
+    const auto& ops = backend_ops(dev.backend);
     if (!ops.event_create || !ops.event_record || !ops.event_query
             || !ops.event_synchronize || !ops.event_destroy)
         return false;
@@ -1855,11 +1907,12 @@ static bool prepare_h2d_inflight(Device dev, const ReadyHostSrc& hsrc, PreparedH
 
     // Backpressure if a burst of non-blocking transfers outpaces GPU completion.
     {
+        auto& st = h2d_inflight_state();
         std::list<InflightH2DEntry> oldest;
         {
-            std::lock_guard<std::mutex> lock(h2d_inflight_mutex);
-            if (h2d_inflight.size() >= 256) {
-                oldest.splice(oldest.end(), h2d_inflight, h2d_inflight.begin());
+            std::lock_guard<std::mutex> lock(st.mutex);
+            if (st.inflight.size() >= 256) {
+                oldest.splice(oldest.end(), st.inflight, st.inflight.begin());
             }
         }
         if (!oldest.empty()) {
@@ -1877,10 +1930,10 @@ static bool prepare_h2d_inflight(Device dev, const ReadyHostSrc& hsrc, PreparedH
             }
             int old_dev = oldest.front().dev_id;
             if (old_dev >= 0) {
-                std::lock_guard<std::mutex> lock(h2d_inflight_mutex);
-                if ((int)h2d_event_pool.size() <= old_dev)
-                    h2d_event_pool.resize(old_dev + 1);
-                h2d_event_pool[old_dev].push_back(oldest.front().done);
+                std::lock_guard<std::mutex> lock(st.mutex);
+                if ((int)st.event_pool.size() <= old_dev)
+                    st.event_pool.resize(old_dev + 1);
+                st.event_pool[old_dev].push_back(oldest.front().done);
             } else if (ops.event_destroy) {
                 ops.event_destroy(oldest.front().done);
             }
@@ -1895,11 +1948,12 @@ static bool prepare_h2d_inflight(Device dev, const ReadyHostSrc& hsrc, PreparedH
     BackendEvent evt{};
     bool got_pooled = false;
     {
-        std::lock_guard<std::mutex> lock(h2d_inflight_mutex);
-        if (dev.index >= 0 && dev.index < (int)h2d_event_pool.size()
-                && !h2d_event_pool[dev.index].empty()) {
-            evt = h2d_event_pool[dev.index].back();
-            h2d_event_pool[dev.index].pop_back();
+        auto& st = h2d_inflight_state();
+        std::lock_guard<std::mutex> lock(st.mutex);
+        if (dev.index >= 0 && dev.index < (int)st.event_pool.size()
+                && !st.event_pool[dev.index].empty()) {
+            evt = st.event_pool[dev.index].back();
+            st.event_pool[dev.index].pop_back();
             got_pooled = true;
         }
     }
@@ -1921,8 +1975,9 @@ static bool prepare_h2d_inflight(Device dev, const ReadyHostSrc& hsrc, PreparedH
 }
 
 static void commit_h2d_inflight(PreparedH2DHold& hold) noexcept {
-    std::lock_guard<std::mutex> lock(h2d_inflight_mutex);
-    h2d_inflight.splice(h2d_inflight.end(), hold.node);
+    auto& st = h2d_inflight_state();
+    std::lock_guard<std::mutex> lock(st.mutex);
+    st.inflight.splice(st.inflight.end(), hold.node);
     hold.ready = false;
 }
 
@@ -2411,7 +2466,7 @@ bool cuda_fast_copy_impl(PyObject* dst_obj, PyObject* src_obj, bool non_blocking
                 ? BackendStream{dev, reinterpret_cast<void*>(user_stream)}
                 : backend_stream(dev, BackendStreamKind::Compute);
             PreparedH2DHold hold;
-            if (non_blocking && accel_backend == BackendId::Cuda) {
+            if (non_blocking && (accel_backend == BackendId::Cuda || accel_backend == BackendId::Acl)) {
                 prepare_h2d_inflight(dev, hsrc, hold);
             }
             StepTraceDirectOpScope trace("cuda_fast_h2d_copy", dst.dev_id, dst.var->size);
