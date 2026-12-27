@@ -272,6 +272,32 @@ class TestAmpBoundaries(cu.JittorTestCase):
         self.assertGreaterEqual(pending.item(), 600000000)
 
     @_no_fallbacks
+    def test_failed_overflow_check_cannot_commit_a_local_step(self, device):
+        from unittest.mock import patch
+        parameter, optimizer, scaler = _scaler_case(device, 4., 8.)
+        with patch.object(scaler, "_synchronize_found_inf", side_effect=RuntimeError("sync failed")):
+            with self.assertRaisesRegex(RuntimeError, "sync failed"):
+                scaler.step(optimizer)
+        with self.assertRaisesRegex(RuntimeError, "synchronization failed"):
+            scaler.step(optimizer)
+        with self.assertRaisesRegex(RuntimeError, "synchronization failed"):
+            scaler.update()
+        self.assertEqual(parameter.item(), 1.)
+        self.assertEqual(parameter.grad.item(), 2.)
+
+    @_no_fallbacks
+    def test_empty_optimizer_does_not_invalidate_a_finite_check(self, device):
+        _, first, scaler = _scaler_case(device, 4., 8.)
+        q = torch.nn.Parameter(torch.ones(1, device=device))
+        second = torch.optim.SGD([q], lr=.1)
+        scaler.step(first)
+        scaler.unscale_(second)
+        with self.assertRaisesRegex(AssertionError, "No inf checks"):
+            scaler.step(second)
+        scaler.update()
+        self.assertEqual(scaler.get_scale(), 16.)
+
+    @_no_fallbacks
     def test_each_optimizer_has_its_own_unscale_and_step_stage(self, device):
         p, first, scaler = _scaler_case(device, 4., 8.)
         q = torch.nn.Parameter(torch.tensor([1.], device=device))
