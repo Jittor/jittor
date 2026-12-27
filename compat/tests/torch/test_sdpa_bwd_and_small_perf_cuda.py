@@ -204,6 +204,62 @@ class TestSdpaBwdAndSmallPerfCuda(unittest.TestCase):
         ro_t, _, _, _ = _fp64_sdpa_fwd_bwd(q_tricky, k_tricky, v_tricky, do, True)
         self.assertLess(_rel_err(ot, ro_t), 0.025)
 
+    def test_warm_d128_training_rebind_preserves_saved_inputs(self):
+        if not (80 <= _sm_arch() < 90):
+            self.skipTest("SM80/SM89 required for native FA2 D=128")
+        from unittest import mock
+        from jittor.backends.cuda.kernels.nn import cudnn_attention_cuda as provider
+
+        leaves = _make_qkv(1, 16, 8, 256, 256, 128, torch.bfloat16, False, False, False)
+        q, k, v = [leaf * 1.0 for leaf in leaves]
+        do = torch.randn_like(q)
+        jt.sync_all(True)
+        for _ in range(2):
+            F.scaled_dot_product_attention(q, k, v, enable_gqa=True).sync()
+        with mock.patch.object(provider, "_fast_training_phys_resolve",
+                               wraps=provider._fast_training_phys_resolve) as resolve:
+            out = F.scaled_dot_product_attention(q, k, v, enable_gqa=True)
+            out.sync()
+            self.assertGreaterEqual(resolve.call_count, 3)
+        k.assign(k + 0.3)
+        k.sync()
+        grads = torch.autograd.grad(out, leaves, do)
+        jt.sync_all(True)
+        expected = _fp64_sdpa_fwd_bwd(*leaves, do, False)
+        for actual, ref in zip((out, *grads), expected):
+            self.assertLess(_rel_err(actual, ref), 0.025)
+
+        # A write into the same allocation must still trip the saved version.
+        q, k, v = [leaf * 1.0 for leaf in leaves]
+        jt.sync_all(True)
+        out = F.scaled_dot_product_attention(q, k, v, enable_gqa=True)
+        out.sync()
+        with torch.no_grad():
+            k._copy_into(torch.zeros_like(k))
+        with self.assertRaisesRegex(RuntimeError, "modified by an inplace operation"):
+            torch.autograd.grad(out, leaves, do)
+
+    def test_d128_identical_large_logits_remain_finite(self):
+        if not (80 <= _sm_arch() < 90):
+            self.skipTest("SM80/SM89 required for native FA2 D=128")
+        from jittor.backends.cuda.kernels.nn import fa2_bwd_cuda as fb
+        from jittor.backends.cuda.kernels.nn import flash_attention_cuda as fa
+
+        shape = (1, 24, 128, 128)
+        q, k, v = [torch.full(shape, x, device="cuda", dtype=torch.bfloat16)
+                   for x in (12288., 12288., 1.)]
+        jt.sync_all(True)
+        eager = fb.fa2_d128_eager_fwd_bf16(
+            q, k, v, 1., False, False, False, False, False, True, torch.Tensor,
+            (1, 24, 128, 24, 128))
+        self.assertIsNotNone(eager)
+        generated = fa._bf16_mma_fa2_wide_forward_with_stats(
+            q, k, v, 1., False, False, False, False)
+        for name, (out, stats) in (("eager", eager), ("generated", generated)):
+            with self.subTest(path=name):
+                np.testing.assert_array_equal(out.float().cpu().numpy(), 1.)
+                self.assertTrue(np.isfinite(stats.cpu().numpy()).all())
+
     def test_inplace_mutation_and_rebind_invalidation_on_fast_view_path(self):
         q0 = torch.randn(1, 512, 16, 128, device="cuda", dtype=torch.bfloat16) * 0.5
         k0 = torch.randn(1, 512, 8, 128, device="cuda", dtype=torch.bfloat16) * 0.5
@@ -211,7 +267,7 @@ class TestSdpaBwdAndSmallPerfCuda(unittest.TestCase):
         q, k, v = q0.transpose(1, 2), k0.transpose(1, 2), v0.transpose(1, 2)
         jt.sync_all(True)
         with torch.no_grad():
-            # Warm _ROUTES and _WIDE_FAST_CACHE
+            # Warm the inference route
             o1 = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True).clone()
             jt.sync_all(True)
             # In-place mutation through base tensor

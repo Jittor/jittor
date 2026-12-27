@@ -23,6 +23,7 @@ import functools
 import os
 import subprocess
 import threading
+import weakref
 
 import jittor as jt
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
@@ -1717,6 +1718,23 @@ def _to_physical_view(tensor, seq_major):
     return view
 
 
+def _input_guards(query, key, value):
+    return tuple((weakref.ref(t), t._saved_storage_version()[2])
+                 for t in (query, key, value))
+
+
+def _saved_physical_input(saved, guard):
+    holder = guard[0]()
+    if holder is not None and holder.var_ptr != saved.var_ptr:
+        # assign() increments the old version even when it just replaces the
+        # holder. Only that single increment on disjoint storage is benign.
+        _, storage, version = saved._saved_storage_version()
+        if (version == guard[1] + 1 and storage != holder._saved_storage_version()[1]
+                and saved.is_finished):
+            return saved._storage_data_alias()
+    return saved
+
+
 class _CudnnAttention(jt.Function):
     """Fused attention that saves one float per query row for its backward."""
 
@@ -1855,6 +1873,11 @@ class _CudnnAttention(jt.Function):
         query, key, value, out, stats, bias, qkv_shape, qkv_dtype, direct_packed = self.saved
         if grad_out.dtype is not query.dtype and grad_out.dtype != query.dtype:
             grad_out = grad_out.cast(query.dtype)
+        if self._fast_3arg:
+            guards = self._saved_versions
+            query = _saved_physical_input(query, guards[0])
+            key = _saved_physical_input(key, guards[1])
+            value = _saved_physical_input(value, guards[2])
         fast_d128 = self._bwd_fast_d128
         if fast_d128 is not None:
             b, h, sq, hk, skv, q_seq, k_seq, v_seq = fast_d128
@@ -1953,8 +1976,8 @@ class _CudnnRoundedAttention(_CudnnAttention):
 
     def _run_call(self, query, key, value, *args, **kw):
         # Keep the original graph and values when a caller rebinds its holder.
-        self.inputs = tuple(jt.ops.reshape(tensor, tensor.shape)
-                            for tensor in (query, key, value))
+        self._saved_versions = _input_guards(query, key, value)
+        self.inputs = (query._alias(), key._alias(), value._alias())
         return super()._run_call(query, key, value, *args, **kw)
 
     def grad(self, grad_out):
@@ -1965,7 +1988,7 @@ class _CudnnRoundedAttention(_CudnnAttention):
         def logical_q(tensor):
             return tensor.transpose(0, 2, 1, 3) if self.layout & _Q else tensor
 
-        query, key, value = self.inputs
+        query, key, value = map(_saved_physical_input, self.inputs, self._saved_versions)
         out = logical_q(self.saved[3])
         with jt.flag_scope(amp_reg=0):
             probabilities = _attention_probabilities(query, key, None, False, self.scale)
@@ -2038,6 +2061,10 @@ def _cudnn_fused_attention(query, key, value, attn_mask=None, dropout_p=0.0,
     shared by a group of query heads, which cuDNN reads in place.
     """
     if float(dropout_p or 0.0) != 0.0:
+        return None
+    # cuDNN can overflow the base-2 scale before centering finite logits.
+    # Decline before the dense shortcut, just like the generated FA2 kernels.
+    if scale is not None and abs(float(scale)) * 1.4426950408889634 > 3.4028234663852886e38:
         return None
     query_shape = query.shape
     if (optimize_inference and attn_mask is None and not is_causal
@@ -2426,8 +2453,11 @@ def _cudnn_fused_attention_verified(query, key, value, is_causal=False, scale=No
         if not _supported(q_phys, k_phys, scale_f, is_causal, True, layout=layout):
             return None
     ctx = _CudnnAttention()
-    ctx._pre_fast = (q_phys, k_phys, v_phys, scale_f, bool(is_causal), layout,
-                     b, h, sq, hk, skv, d, is_bf16)
+    # These physical inputs bypass the Function tapes. Keep their Vars alive
+    # independently of any later assign() on the caller's holders.
+    ctx._saved_versions = _input_guards(q_phys, k_phys, v_phys)
+    ctx._pre_fast = (q_phys._alias(), k_phys._alias(), v_phys._alias(),
+                     scale_f, bool(is_causal), layout, b, h, sq, hk, skv, d, is_bf16)
     return ctx._run_call(query, key, value)
 
 

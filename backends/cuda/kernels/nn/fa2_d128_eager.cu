@@ -269,10 +269,12 @@ static void jt_bf16_mma_fa2_d128_eager(
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 int col_local = wd * 32 + j * 8 + col_in_tile;
-                float p00 = jt_bf16_fa2_exp2f(fmaf(s_reg[j][0], scale_log2e, neg_m0));
-                float p01 = jt_bf16_fa2_exp2f(fmaf(s_reg[j][1], scale_log2e, neg_m0));
-                float p10 = jt_bf16_fa2_exp2f(fmaf(s_reg[j][2], scale_log2e, neg_m1));
-                float p11 = jt_bf16_fa2_exp2f(fmaf(s_reg[j][3], scale_log2e, neg_m1));
+                // Match the rounded scaled maximum. An FMA can leave a large
+                // positive residual even when all logits are identical.
+                float p00 = jt_bf16_fa2_exp2f(__fmul_rn(s_reg[j][0], scale_log2e) + neg_m0);
+                float p01 = jt_bf16_fa2_exp2f(__fmul_rn(s_reg[j][1], scale_log2e) + neg_m0);
+                float p10 = jt_bf16_fa2_exp2f(__fmul_rn(s_reg[j][2], scale_log2e) + neg_m1);
+                float p11 = jt_bf16_fa2_exp2f(__fmul_rn(s_reg[j][3], scale_log2e) + neg_m1);
                 psum[0] += p00 + p01;
                 psum[1] += p10 + p11;
                 int cc = col_local >> 3;
@@ -291,15 +293,15 @@ static void jt_bf16_mma_fa2_d128_eager(
                 int cg = k0 + col_local;
                 float p00, p01, p10, p11;
                 if constexpr (IS_CAUSAL) {
-                    p00 = (cg < Lk && cg <= r0)         ? jt_bf16_fa2_exp2f(fmaf(s_reg[j][0], scale_log2e, neg_m0)) : 0.0f;
-                    p01 = (cg + 1 < Lk && cg + 1 <= r0) ? jt_bf16_fa2_exp2f(fmaf(s_reg[j][1], scale_log2e, neg_m0)) : 0.0f;
-                    p10 = (cg < Lk && cg <= r1)         ? jt_bf16_fa2_exp2f(fmaf(s_reg[j][2], scale_log2e, neg_m1)) : 0.0f;
-                    p11 = (cg + 1 < Lk && cg + 1 <= r1) ? jt_bf16_fa2_exp2f(fmaf(s_reg[j][3], scale_log2e, neg_m1)) : 0.0f;
+                    p00 = (cg < Lk && cg <= r0)         ? jt_bf16_fa2_exp2f(__fmul_rn(s_reg[j][0], scale_log2e) + neg_m0) : 0.0f;
+                    p01 = (cg + 1 < Lk && cg + 1 <= r0) ? jt_bf16_fa2_exp2f(__fmul_rn(s_reg[j][1], scale_log2e) + neg_m0) : 0.0f;
+                    p10 = (cg < Lk && cg <= r1)         ? jt_bf16_fa2_exp2f(__fmul_rn(s_reg[j][2], scale_log2e) + neg_m1) : 0.0f;
+                    p11 = (cg + 1 < Lk && cg + 1 <= r1) ? jt_bf16_fa2_exp2f(__fmul_rn(s_reg[j][3], scale_log2e) + neg_m1) : 0.0f;
                 } else {
-                    p00 = (cg < Lk)     ? jt_bf16_fa2_exp2f(fmaf(s_reg[j][0], scale_log2e, neg_m0)) : 0.0f;
-                    p01 = (cg + 1 < Lk) ? jt_bf16_fa2_exp2f(fmaf(s_reg[j][1], scale_log2e, neg_m0)) : 0.0f;
-                    p10 = (cg < Lk)     ? jt_bf16_fa2_exp2f(fmaf(s_reg[j][2], scale_log2e, neg_m1)) : 0.0f;
-                    p11 = (cg + 1 < Lk) ? jt_bf16_fa2_exp2f(fmaf(s_reg[j][3], scale_log2e, neg_m1)) : 0.0f;
+                    p00 = (cg < Lk)     ? jt_bf16_fa2_exp2f(__fmul_rn(s_reg[j][0], scale_log2e) + neg_m0) : 0.0f;
+                    p01 = (cg + 1 < Lk) ? jt_bf16_fa2_exp2f(__fmul_rn(s_reg[j][1], scale_log2e) + neg_m0) : 0.0f;
+                    p10 = (cg < Lk)     ? jt_bf16_fa2_exp2f(__fmul_rn(s_reg[j][2], scale_log2e) + neg_m1) : 0.0f;
+                    p11 = (cg + 1 < Lk) ? jt_bf16_fa2_exp2f(__fmul_rn(s_reg[j][3], scale_log2e) + neg_m1) : 0.0f;
                 }
                 psum[0] += p00 + p01;
                 psum[1] += p10 + p11;

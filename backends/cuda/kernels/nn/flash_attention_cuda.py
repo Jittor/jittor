@@ -1734,10 +1734,12 @@ static void jt_bf16_mma_fa2_d{head_dim}(
             #pragma unroll
             for (int j = 0; j < {n_sreg}; ++j) {{
                 int col_local = wd * {s_cols_per_warp} + j * 8 + col_in_tile;
-                float p00 = jt_bf16_fa2_exp2f(fmaf(s_reg[j][0], scale_log2e, neg_m0));
-                float p01 = jt_bf16_fa2_exp2f(fmaf(s_reg[j][1], scale_log2e, neg_m0));
-                float p10 = jt_bf16_fa2_exp2f(fmaf(s_reg[j][2], scale_log2e, neg_m1));
-                float p11 = jt_bf16_fa2_exp2f(fmaf(s_reg[j][3], scale_log2e, neg_m1));
+                // Match the rounded scaled maximum. An FMA can leave a large
+                // positive residual even when all logits are identical.
+                float p00 = jt_bf16_fa2_exp2f(__fmul_rn(s_reg[j][0], scale_log2e) + neg_m0);
+                float p01 = jt_bf16_fa2_exp2f(__fmul_rn(s_reg[j][1], scale_log2e) + neg_m0);
+                float p10 = jt_bf16_fa2_exp2f(__fmul_rn(s_reg[j][2], scale_log2e) + neg_m1);
+                float p11 = jt_bf16_fa2_exp2f(__fmul_rn(s_reg[j][3], scale_log2e) + neg_m1);
                 psum[0] += p00 + p01;
                 psum[1] += p10 + p11;
                 int cc = col_local >> 3;
@@ -1754,10 +1756,10 @@ static void jt_bf16_mma_fa2_d{head_dim}(
             for (int j = 0; j < {n_sreg}; ++j) {{
                 int col_local = wd * {s_cols_per_warp} + j * 8 + col_in_tile;
                 int cg = k0 + col_local;
-                float p00 = ({pg_00}) ? jt_bf16_fa2_exp2f(fmaf(s_reg[j][0], scale_log2e, neg_m0)) : 0.0f;
-                float p01 = ({pg_01}) ? jt_bf16_fa2_exp2f(fmaf(s_reg[j][1], scale_log2e, neg_m0)) : 0.0f;
-                float p10 = ({pg_10}) ? jt_bf16_fa2_exp2f(fmaf(s_reg[j][2], scale_log2e, neg_m1)) : 0.0f;
-                float p11 = ({pg_11}) ? jt_bf16_fa2_exp2f(fmaf(s_reg[j][3], scale_log2e, neg_m1)) : 0.0f;
+                float p00 = ({pg_00}) ? jt_bf16_fa2_exp2f(__fmul_rn(s_reg[j][0], scale_log2e) + neg_m0) : 0.0f;
+                float p01 = ({pg_01}) ? jt_bf16_fa2_exp2f(__fmul_rn(s_reg[j][1], scale_log2e) + neg_m0) : 0.0f;
+                float p10 = ({pg_10}) ? jt_bf16_fa2_exp2f(__fmul_rn(s_reg[j][2], scale_log2e) + neg_m1) : 0.0f;
+                float p11 = ({pg_11}) ? jt_bf16_fa2_exp2f(__fmul_rn(s_reg[j][3], scale_log2e) + neg_m1) : 0.0f;
                 psum[0] += p00 + p01;
                 psum[1] += p10 + p11;
                 int cc = col_local >> 3;

@@ -516,14 +516,37 @@ using FlashDenseLaunch = void (*)(void*, void*, void*, void*, float*,
             return out, softmax_lse, None
         return out, softmax_lse
 
+    # Keep metadata only. A guarded version includes the Var, storage identity
+    # and write counter, and is empty for pending or externally writable inputs.
+    validated_prefixes = {}
+
     def _can_use_fa3_varlen_prefixes(q, k, v, cu_q, cu_k, max_q, max_k):
-        if jt.core.graph_capture_active() or _step_capture._ACTIVE is not None:
-            return False, None
         if len(q.shape) != 3 or len(k.shape) != 3 or len(v.shape) != 3:
             return False, None
         if _facade._dtype_name(cu_q) not in ("int32", "int64") or _facade._dtype_name(cu_k) not in ("int32", "int64"):
             return False, None
-        info = _inspect_varlen_prefixes(q, k, v, cu_q, cu_k, max_q, max_k)
+        capturing = jt.core.graph_capture_active() or _step_capture._ACTIVE is not None
+        bounds = (int(q.shape[0]), int(k.shape[0]), int(v.shape[0]), max_q, max_k)
+        q_ver = cu_q._step_guarded_storage_version()
+        k_ver = cu_k._step_guarded_storage_version()
+        if capturing:
+            info = validated_prefixes.get((tuple(q_ver), tuple(k_ver), bounds))
+            if info is None:
+                return False, None
+            # Step replay bypasses this Python gate. Recheck both constants
+            # before each replay using the same guards as folded graph leaves.
+            if _step_capture._ACTIVE is not None:
+                _step_capture._remember_folded_leaves((
+                    (cu_q, cu_q.var_ptr, q_ver), (cu_k, cu_k.var_ptr, k_ver)))
+        else:
+            info = _inspect_varlen_prefixes(q, k, v, cu_q, cu_k, max_q, max_k)
+            q_now = cu_q._step_guarded_storage_version()
+            k_now = cu_k._step_guarded_storage_version()
+            if (q_now and k_now and (not q_ver or q_ver == q_now)
+                    and (not k_ver or k_ver == k_now)):
+                if len(validated_prefixes) >= 128:
+                    validated_prefixes.pop(next(iter(validated_prefixes)))
+                validated_prefixes[tuple(q_now), tuple(k_now), bounds] = info
         b_q, used_q, used_k, has_empty_seg, _ = info
         total_q = int(q.shape[0])
         total_k = int(k.shape[0])

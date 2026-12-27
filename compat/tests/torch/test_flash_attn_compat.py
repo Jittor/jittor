@@ -544,6 +544,26 @@ class TestPackedEntryDeviceGuard(unittest.TestCase):
             self.assertEqual(len(fa3_calls), 1)
             self.assertEqual(len(fa2_calls), 1)
 
+            # Capture may only reuse a verdict for the exact, unchanged prefixes.
+            from jittor._runtime import step_capture
+            cu_k = torch.tensor([0, 5], device="cuda", dtype=torch.int32)
+            cu_k.sync()
+            cu5.sync()
+            call = backend.flash_attn_varlen_func
+            self.assertIs(call(q, k, v, cu5, cu_k, 5, 5), sentinel_fa3)
+            cap = step_capture._Capture()
+            with mock.patch.object(step_capture, "_ACTIVE", cap):
+                self.assertIs(call(q, k, v, cu5, cu_k, 5, 5), sentinel_fa3)
+                self.assertIsNone(cap.refused)
+            with mock.patch.object(jt.core, "graph_capture_active", return_value=True):
+                self.assertIs(call(q, k, v, cu5, cu_k, 5, 5), sentinel_fa3)
+                self.assertIs(call(q, k, v, cu5, cu_k, 4, 5), sentinel_fa2)
+                self.assertIs(call(q, k, v, cu5, cu3, 5, 5), sentinel_fa2)
+            cu_k[1] = 3
+            cu_k.sync()
+            with mock.patch.object(jt.core, "graph_capture_active", return_value=True):
+                self.assertIs(call(q, k, v, cu5, cu_k, 5, 5), sentinel_fa2)
+
     def test_native_bridge_varlen_and_empty_dense_when_available(self):
         """Astra #201 P1-3 / P2-3: direct bridge execution coverage when flashattn_jittor is available."""
         import numpy as np
