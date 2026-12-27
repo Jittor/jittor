@@ -1150,6 +1150,37 @@ class TestTorchBootstrap(unittest.TestCase):
             extensions = scan_extension_dirs(project_root=root)
             self.assertEqual([item.setup_py for item in extensions], [str(root / "setup.py")])
 
+    def test_setuptools_rechecks_declared_headers_and_c_sources(self):
+        from jittor.compat.shim import build, cpp_extension
+
+        with tempfile.TemporaryDirectory(dir=_TEST_STATE_ROOT) as directory, \
+                mock.patch.dict(os.environ, JITTOR_TORCH_EXTENSIONS_DIR=directory), \
+                mock.patch.object(cpp_extension, "toolchain_signature", return_value={}), \
+                mock.patch.object(build.subprocess, "run") as setup:
+            root = pathlib.Path(directory).resolve() / "project"
+            root.mkdir()
+            (root / "setup.py").write_text(
+                "from setuptools import Extension, setup\n"
+                "setup(ext_modules=[Extension('probe', sources=['probe.cpp', 'helper.c'], "
+                "depends=['probe.h'])])\n"
+            )
+            (root / "probe.cpp").touch()
+            header, helper = root / "probe.h", root / "helper.c"
+            header.touch()
+            helper.touch()
+            output = root / "probe.so"
+            setup.side_effect = lambda *args, **kwargs: output.touch()
+            self.assertEqual(build.build_extension_dirs([root]), [str(root)])
+            self.assertEqual(build.build_extension_dirs([root]), [])
+            for path in (header, helper):
+                with self.subTest(path=path.name):
+                    path.write_text("/* edited */")
+                    os.utime(path, (output.stat().st_mtime + 10,) * 2)
+                    self.assertEqual(build.build_extension_dirs([root]), [str(root)])
+                    os.utime(path, (output.stat().st_mtime - 1,) * 2)
+                    self.assertEqual(build.build_extension_dirs([root]), [])
+            self.assertEqual(setup.call_count, 3)
+
     def test_explicit_extension_directory_can_build_plain_setup(self):
         from jittor.compat.shim.build import _extension_from_user_item
 
