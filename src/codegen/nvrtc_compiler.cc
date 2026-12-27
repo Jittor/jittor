@@ -4215,6 +4215,44 @@ void nvrtc_code_op_entry(Op* op) {
 #endif
 }
 
+static constexpr char kCodeBodyMark[] = "__JT_NVRTC_CODE_BODY_9F2A__";
+
+// The macro template emits rank-specific #defines even for a flat kernel.
+// Inspect the expanded body (including user headers), so e.g. @ARGS_DEF
+// still contributes its exact parameter list to the raw kernel cache key.
+static void trim_code_defines(std::string& device) {
+    const auto mark = device.find(kCodeBodyMark);
+    if (mark == std::string::npos) return;
+    device.erase(mark, sizeof(kCodeBodyMark) - 1);
+    // Keep all definitions for macro users, preprocessing directives,
+    // line splicing, or code that can observe the prefix's line count.
+    for (const char* token : {"_stride", "out_", "ARGS", "PRECALC", "#",
+                              "%:", "??", "\\", "LINE", "assert"}) {
+        if (device.find(token, mark) != std::string::npos) return;
+    }
+    // @alias also rewrites the bare identifier 'out', independent of rank.
+    device.replace(0, mark, "#define out out0\n");
+}
+
+JIT_TEST(nvrtc_code_rank_defines) {
+    auto source = [](int rank, const std::string& body) {
+        std::string device = OpCompiler::precompile(
+            {{"out0_dim", std::to_string(rank)}, {"out0_type", "float"}},
+            std::string("@alias(out, out0)\n") + kCodeBodyMark + body);
+        trim_code_defines(device);
+        return device;
+    };
+    const std::string flat = "out[i] = x[i] * a;";
+    ASSERT(source(0, flat) == "#define out out0\n" + flat);
+    ASSERT(source(0, flat) == source(2, flat));
+    ASSERT(source(1, flat) != source(1, "out[i] = -x[i];"));
+    ASSERT(source(1, "int n = @out0_dim;") != source(2, "int n = @out0_dim;"));
+    for (const char* body : {"out_dim", "out_shape0", "out0_stride0", "ARGS_DEF",
+                             "PRECALC", "__LINE__", "#define CAT(x,y) x##y\n"}) {
+        ASSERT(source(1, body) != source(2, body));
+    }
+}
+
 jit_op_entry_t nvrtc_try_compile_code_op(Op* op, const std::string& jit_key) {
 #if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
     if (g_nvrtc_skip_code_compile || !use_nvrtc || !nvrtc_is_available() || profiler_enable || jit_search_kernel || graph_capture_recording)
@@ -4324,6 +4362,7 @@ jit_op_entry_t nvrtc_try_compile_code_op(Op* op, const std::string& jit_key) {
 @define(PRECALC, @for(i, 0, IN_SIZE, @for(j, in@i@@_dim-2, -1, -1, auto in@i@@_stride@j = in@i@@_stride@{j+1} * in@i@@_shape@{j+1};)) @for(i, 0, OUT_SIZE, @for(j, out@i@@_dim-2, -1, -1, auto out@i@@_stride@j = out@i@@_stride@{j+1} * out@i@@_shape@{j+1};)))
 @alias(out, out0)
 )JTMACRO";
+    macro_tpl += kCodeBodyMark;
     macro_tpl += lifted_device + kSplitMark + launch_raw + kArgsMark + "@ARGS" + kArgsDefMark + "@ARGS_DEF";
 
     std::string expanded;
@@ -4419,6 +4458,8 @@ jit_op_entry_t nvrtc_try_compile_code_op(Op* op, const std::string& jit_key) {
         sp.skip_ws();
         if (ck->smem_expr < 0 || sp.pos != cfg_parts[2].size()) return nullptr;
     }
+
+    trim_code_defines(exp_device);
 
     // Rewrite `__global__ [static] void <kname>(` -> `extern "C" __global__ void jittor_code_nvrtc_k(`
     size_t g_pos = exp_device.find("__global__");

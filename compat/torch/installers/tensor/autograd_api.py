@@ -319,17 +319,12 @@ def _backward_impl(self, gradient=None, retain_graph=None, create_graph=False, i
         if not self_complex and grad_complex:
             raise RuntimeError(
                 "Expected real gradient for real output, got %s" % gradient.dtype)
-        grad_var = gradient
-        if tuple(grad_var.shape) != tuple(self.shape):
-            try:
-                grad_var = grad_var.broadcast(self.shape)
-            except Exception:
-                raise RuntimeError(
-                    "Tensor.backward(gradient=...) expects a gradient with "
-                    "the same shape as the tensor, got %s for a tensor of "
-                    "shape %s" % (tuple(grad_var.shape), tuple(self.shape)))
+        if tuple(gradient.shape) != tuple(self.shape):
+            raise RuntimeError(
+                "Mismatch in shape: grad_output[0] has a shape of %s and "
+                "output[0] has a shape of %s." % (tuple(gradient.shape), tuple(self.shape)))
         with _owner.jt.enable_grad():
-            grad_cast = grad_var.cast(self.dtype)
+            grad_cast = gradient.cast(self.dtype)
             if create_graph and getattr(grad_cast, "requires_grad", False):
                 self = _get_autograd_mod()._VJPSeed()(self, grad_cast)
             else:

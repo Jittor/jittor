@@ -19,6 +19,33 @@ import jittor.models as jtmodels
 
 
 @pytest.mark.cuda
+@pytest.mark.parametrize("size", (3, 40))  # spatial and row-reuse kernels
+def test_bfloat16_depthwise_bias_seeds_float_accumulator(size):
+    _test_capability.require_accelerator("cuda")
+    # Half a BF16 ulp at one. Rounding before the bias or during the
+    # reduction loses it. The last channel distinguishes bias first vs last.
+    delta = 2.0 ** -8
+    filters = np.zeros((3, 1, 3, 3), dtype=np.float32)
+    filters[:, 0, 0] = [[1, delta, 0], [1, delta, -1], [2**26, -(2**26), 1]]
+    with jt.flag_scope(use_cuda=1, backend_fallback="error", amp_reg=0):
+        x = jt.ones((1, 3, size, size)).bfloat16()
+        weight = jt.array(filters).bfloat16()
+        bias = jt.array([-1., 0., 1.]).bfloat16()
+        plain = jt.nn.conv2d(x, weight, groups=3)
+        y = jt.nn.conv2d(x, weight, bias, groups=3)
+        for result, expected in ((plain, [1, delta, 1]), (y, [delta, delta, 1])):
+            result.sync()
+            assert result.location() == "device" and str(result.dtype) == "bfloat16"
+            reference = np.array(expected)[None, :, None, None]
+            np.testing.assert_array_equal(result.float32().numpy(), np.broadcast_to(reference, result.shape))
+        if size == 3:
+            dx, dw, db = jt.grad(y.float32().sum(), [x, weight, bias])
+            np.testing.assert_array_equal(dx.float32().numpy(), filters.reshape(x.shape))
+            np.testing.assert_array_equal(dw.float32().numpy(), np.ones_like(filters))
+            np.testing.assert_array_equal(db.float32().numpy(), np.ones(3))
+
+
+@pytest.mark.cuda
 @pytest.mark.parametrize("use_bias", (False, True))
 @pytest.mark.parametrize("width", (58, 59))
 def test_large_depthwise_filter_reuses_tiles_with_numerical_gradients(use_bias, width):

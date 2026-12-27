@@ -1347,6 +1347,8 @@ build_config = BuildConfig(
                     language="cuda", flags=cuda_sdk_flags),
         BuildSource(os.path.join(backend_root(jittor_path, "cuda"), "runtime/fast_ops/cat_norm_indexing.cu"),
                     language="cuda", flags=cuda_sdk_flags),
+        BuildSource(os.path.join(backend_root(jittor_path, "cuda"), "runtime/fast_ops/strided_to_dense.cu"),
+                    language="cuda", flags=cuda_sdk_flags),
         BuildSource(os.path.join(backend_root(jittor_path, "cuda"), "runtime/fast_ops/linalg.cu"),
                     language="cuda", flags=cuda_sdk_flags),
     ) if has_cuda else (),

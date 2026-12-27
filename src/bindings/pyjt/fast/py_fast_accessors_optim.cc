@@ -876,8 +876,10 @@ bool try_publish_fresh_gradients(PyObject* groups, PyObject* gradients,
     // GC-triggering allocations, and never release the GIL.
     PyObjHolder keys(PyList_New(0));
     if (!keys.obj) throw std::runtime_error("could not allocate gradient identities");
-    if (!optimizer_adam_protocol(metadata_protocol, types)
-            || !gradient_publication_protocol(types, state_protocol)) return false;
+    auto protocols_match = [&] {
+        return optimizer_adam_protocol(metadata_protocol, types)
+            && gradient_publication_protocol(types, state_protocol);
+    };
     Py_ssize_t position = 0;
     PyObject *key, *value;
     while (PyDict_Next(gradients, &position, &key, &value))
@@ -893,17 +895,21 @@ bool try_publish_fresh_gradients(PyObject* groups, PyObject* gradients,
         if (!params || !PyList_CheckExact(params) || !slots || !PyList_CheckExact(slots)
                 || PyList_GET_SIZE(params) != PyList_GET_SIZE(slots)) return false;
         for (Py_ssize_t i = 0; i < PyList_GET_SIZE(params); ++i) {
+            if (PyList_GET_ITEM(slots, i) != Py_None) return false;
             auto* p = PyList_GET_ITEM(params, i);
-            if (!canonical_optimizer_holder(p, types) || !seen.insert(p).second
-                    || PyList_GET_ITEM(slots, i) != Py_None
-                    || !optimizer_type_field((PyObject*)Py_TYPE(p), "_torch_grad")) return false;
-            auto* holder = GET_RAW_PTR(VarHolder, p);
-            if (holder->view || !holder->get_requires_grad()) return false;
             PyObjHolder identity(PyLong_FromVoidPtr(p));
             if (!identity.obj || PyList_Append(keys.obj, identity.obj) < 0)
                 throw std::runtime_error("could not allocate gradient identity");
             auto* g = PyDict_GetItemWithError(gradients, identity.obj);
-            if (!g || !canonical_optimizer_holder(g, types)) return false;
+            if (!g) return false;
+            // Backward visits every live optimizer. Defer the accessor checks
+            // until the first matching gradient, before inspecting either holder.
+            if (rows.empty() && !protocols_match()) return false;
+            if (!canonical_optimizer_holder(p, types) || !seen.insert(p).second
+                    || !optimizer_type_field((PyObject*)Py_TYPE(p), "_torch_grad")
+                    || !canonical_optimizer_holder(g, types)) return false;
+            auto* holder = GET_RAW_PTR(VarHolder, p);
+            if (holder->view || !holder->get_requires_grad()) return false;
             auto* gradient = GET_RAW_PTR(VarHolder, g);
             if (gradient->view || !gradient->var->is_stop_grad()
                     || holder->var->shape != gradient->var->shape
@@ -923,6 +929,7 @@ bool try_publish_fresh_gradients(PyObject* groups, PyObject* gradients,
             rows.push_back({p, g, state, slots, identity.obj, i});
         }
     }
+    if (rows.empty()) return protocols_match();
     for (const auto& row : rows) {
         // stop_grad also resets alias/first-order policy on an already stopped
         // gradient. Keep that operation rather than assuming it is a no-op.
@@ -1866,6 +1873,90 @@ PyObject* try_collect_module_params(PyObject* root, bool recurse,
         return PyTuple_Pack(2, out.obj, missing.obj);
     }
     return out.release();
+}
+
+namespace {
+
+// Read through the install ledger. The memo is invalidated on rebind and
+// rollback, and the target can independently replace or drop its context.
+// Return a new reference, or nullptr without an error for a cache miss.
+PyObject* active_tensor_type(PyObject* owner) {
+    static auto* cache_key = PyUnicode_InternFromString("_CONTEXT_CACHE");
+    static auto* backend_key = PyUnicode_InternFromString("jt");
+    static auto* context_key = PyUnicode_InternFromString("_torch_compat_install_context");
+    static auto* state_key = PyUnicode_InternFromString("state");
+    static auto* var_key = PyUnicode_InternFromString("Var");
+    if (!cache_key || !backend_key || !context_key || !state_key || !var_key)
+        return PyErr_NoMemory();
+    auto* globals = PyModule_GetDict(owner);
+    auto* cache = PyDict_GetItemWithError(globals, cache_key);
+    if (!cache || !PyDict_CheckExact(cache)) return nullptr;
+    auto* backend = PyDict_GetItemWithError(globals, backend_key);
+    if (!backend) return nullptr;
+    auto* entry = PyDict_GetItemWithError(cache, backend);
+    if (!entry || !PyTuple_CheckExact(entry) || PyTuple_GET_SIZE(entry) != 2) return nullptr;
+    auto* target = PyTuple_GET_ITEM(entry, 0);
+    auto* context = PyTuple_GET_ITEM(entry, 1);
+    if (context == Py_None || !PyModule_Check(target)
+            || PyDict_GetItemWithError(PyModule_GetDict(target), context_key) != context)
+        return nullptr;
+    Py_INCREF(context);
+    auto* state = PyObject_GetAttr(context, state_key);
+    Py_DECREF(context);
+    if (!state) return nullptr;
+    auto* type = PyDict_CheckExact(state) ? PyDict_GetItemWithError(state, var_key) : nullptr;
+    Py_XINCREF(type);
+    Py_DECREF(state);
+    return type;
+}
+
+int tensor_instance(PyObject* value, PyObject* type) {
+    if (reinterpret_cast<PyObject*>(Py_TYPE(value)) == type) return 1;
+    // Bypass descriptor calls only for the default instance protocol.
+    // A proxy can report a different __class__ through a descriptor or
+    // custom attribute access even when its real type is unrelated.
+    static auto* hook = PyUnicode_InternFromString("__instancecheck__");
+    static auto* cls = PyUnicode_InternFromString("__class__");
+    if (!hook || !cls) return -1;
+    static auto* builtin = _PyType_Lookup(&PyType_Type, hook);
+    static auto* default_class = _PyType_Lookup(&PyBaseObject_Type, cls);
+    if (PyType_Check(type) && builtin && _PyType_Lookup(Py_TYPE(type), hook) == builtin) {
+        auto* actual = Py_TYPE(value);
+        if (PyType_IsSubtype(actual, reinterpret_cast<PyTypeObject*>(type))) return 1;
+        if (actual->tp_getattro == PyObject_GenericGetAttr && default_class
+                && _PyType_Lookup(actual, cls) == default_class) return 0;
+    }
+    return PyObject_IsInstance(value, type);
+}
+
+PyObject* fast_is_tensor(PyObject* owner, PyObject* const* args,
+                         Py_ssize_t nargs, PyObject* kwnames) {
+    if (nargs == 1 && !kwnames) {
+        if (auto* type = active_tensor_type(owner)) {
+            int result = tensor_instance(args[0], type);
+            Py_DECREF(type);
+            return result < 0 ? nullptr : PyBool_FromLong(result);
+        }
+        if (PyErr_Occurred()) return nullptr;
+    }
+    auto* slow = PyObject_GetAttrString(owner, "_python_is_tensor");
+    if (!slow) return nullptr;
+    auto* result = PyObject_Vectorcall(slow, args, nargs, kwnames);
+    Py_DECREF(slow);
+    return result;
+}
+
+} // namespace
+
+PyObject* make_fast_is_tensor(PyObject* owner) {
+    if (!PyModule_Check(owner))
+        throw std::runtime_error("_make_fast_is_tensor requires an installer module");
+    static PyMethodDef def = {
+        "is_tensor", reinterpret_cast<PyCFunction>(fast_is_tensor), METH_FASTCALL | METH_KEYWORDS,
+        "is_tensor($module, /, value)\n--\n\nTest membership in the active frontend Tensor type."
+    };
+    PyObjHolder name(PyModule_GetNameObject(owner));
+    return PyCFunction_NewEx(&def, owner, name.obj);
 }
 
 namespace {
