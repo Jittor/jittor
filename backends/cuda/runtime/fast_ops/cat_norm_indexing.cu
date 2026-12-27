@@ -4,6 +4,7 @@
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
 // Precompiled CUDA cat, normalization, SiLU/SwiGLU, gather, slice-fill, and scan kernels.
+#include <type_traits>
 #include "common.cuh"
 #include "strided_copy.cuh"
 #include <atomic>
@@ -1450,6 +1451,36 @@ __device__ __forceinline__ double subwarp_allsum_f64(double v) {
 // Dense launches need neither a stride descriptor nor a per-row divmod.
 struct DenseNormRows {};
 
+// Preserve the original reduction tree, including the nonfinite retry.
+// Round the add at exactly the storage boundary of the elided BinaryOp.
+struct ResidualNormRows : DenseNormRows {
+    const void* residual;
+    explicit ResidualNormRows(const void* p) : residual(p) {}
+};
+
+template <int DTYPE, class Pack, class Layout>
+__device__ __forceinline__ Pack layer_norm_load(const Pack* x, int64_t i, Layout layout) {
+    Pack a = x[i];
+    if constexpr (std::is_same<Layout, ResidualNormRows>::value) {
+        Pack b = static_cast<const Pack*>(layout.residual)[i];
+        if constexpr (DTYPE == 0) {
+            return make_float4(a.x+b.x, a.y+b.y, a.z+b.z, a.w+b.w);
+        } else {
+            uint16_t av[8], bv[8];
+            memcpy(av, &a, 16);
+            memcpy(bv, &b, 16);
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                float sum = load_elem_f32<DTYPE>(av, k) + load_elem_f32<DTYPE>(bv, k);
+                store_elem_f32<DTYPE>(av, k, sum);
+            }
+            memcpy(&a, av, 16);
+        }
+    }
+    return a;
+}
+
+
 template <int SHIFT>
 __device__ __forceinline__ int64_t norm_vec_offset(int64_t row, int64_t n_vec, DenseNormRows) {
     return row * n_vec;
@@ -1485,7 +1516,7 @@ __global__ void k_layer_norm_16f_subwarp_vec8(
         float vals[8];
         float sum = 0.0f;
         if (active) {
-            int4 ax = x8[x_row_off + lane];
+            int4 ax = layer_norm_load<DTYPE>(x8, x_row_off + lane, outer_desc);
             uint16_t ux[8];
             memcpy(ux, &ax, 16);
             #pragma unroll
@@ -1581,7 +1612,7 @@ __global__ void k_layer_norm_f32_subwarp_vec4(
         float4 vx = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         float sum = 0.0f;
         if (active) {
-            vx = x4[x_row_off + lane];
+            vx = layer_norm_load<0>(x4, x_row_off + lane, outer_desc);
             sum = vx.x + vx.y + vx.z + vx.w;
         }
         sum = subwarp_allsum_f32<GROUP>(sum);
@@ -1676,7 +1707,7 @@ __global__ void k_layer_norm_16f_vec8(
         for (int u = 0; u < UNROLL; ++u) {
             const int64_t vi = static_cast<int64_t>(tid) + static_cast<int64_t>(u) * blockDim.x;
             if (vi < n_vec) {
-                int4 ax = x8[x_row_off + vi];
+                int4 ax = layer_norm_load<DTYPE>(x8, x_row_off + vi, outer_desc);
                 uint16_t ux[8];
                 memcpy(ux, &ax, 16);
                 #pragma unroll
@@ -1845,7 +1876,7 @@ __global__ void k_layer_norm_f32_vec4(
         for (int u = 0; u < UNROLL; ++u) {
             const int64_t vi = static_cast<int64_t>(tid) + static_cast<int64_t>(u) * blockDim.x;
             if (vi < n_vec) {
-                float4 vx = x4[x_row_off + vi];
+                float4 vx = layer_norm_load<0>(x4, x_row_off + vi, outer_desc);
                 vals[u] = vx;
                 sum += vx.x + vx.y + vx.z + vx.w;
             }
@@ -2209,10 +2240,10 @@ __global__ void k_layer_norm_block_strided(
     }
 }
 
-template <int DTYPE>
+template <int DTYPE, class Layout = DenseNormRows>
 static void dispatch_layer_norm(
     const void* x, const void* weight, const void* bias, void* y,
-    int64_t rows, int64_t hidden, float eps
+    int64_t rows, int64_t hidden, float eps, Layout layout = {}
 ) {
     constexpr int pack = DTYPE == 0 ? 4 : 8;
     const int64_t n_vec = hidden / pack;
@@ -2220,23 +2251,23 @@ static void dispatch_layer_norm(
         is_aligned16(x) && is_aligned16(y) && is_aligned16(weight) && is_aligned16(bias)) {
         const int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
         const int threads = static_cast<int>(std::min<int64_t>((n_vec + 31) & ~31LL, 512));
-        if (DTYPE == 0) {
+        if constexpr (DTYPE == 0) {
             auto x4 = static_cast<const float4*>(x);
             auto w4 = static_cast<const float4*>(weight);
             auto b4 = static_cast<const float4*>(bias);
             auto y4 = static_cast<float4*>(y);
             if (n_vec <= 16)
                 k_layer_norm_f32_subwarp_vec4<16><<<grid_blocks(rows, 16), 256, 0, fast_ops_stream()>>>(
-                    x4, w4, b4, y4, DenseNormRows{}, rows, hidden, eps);
+                    x4, w4, b4, y4, layout, rows, hidden, eps);
             else if (n_vec <= 32)
                 k_layer_norm_f32_subwarp_vec4<32><<<grid_blocks(rows, 8), 256, 0, fast_ops_stream()>>>(
-                    x4, w4, b4, y4, DenseNormRows{}, rows, hidden, eps);
+                    x4, w4, b4, y4, layout, rows, hidden, eps);
             else if (n_vec <= 512)
                 k_layer_norm_f32_vec4<1><<<blocks, threads, 0, fast_ops_stream()>>>(
-                    x4, w4, b4, y4, DenseNormRows{}, rows, hidden, eps);
+                    x4, w4, b4, y4, layout, rows, hidden, eps);
             else
                 k_layer_norm_f32_vec4<2><<<blocks, 512, 0, fast_ops_stream()>>>(
-                    x4, w4, b4, y4, DenseNormRows{}, rows, hidden, eps);
+                    x4, w4, b4, y4, layout, rows, hidden, eps);
         } else {
             auto x8 = static_cast<const int4*>(x);
             auto w8 = static_cast<const int4*>(weight);
@@ -2244,25 +2275,27 @@ static void dispatch_layer_norm(
             auto y8 = static_cast<int4*>(y);
             if (n_vec <= 8)
                 k_layer_norm_16f_subwarp_vec8<DTYPE, 8><<<grid_blocks(rows, 32), 256, 0, fast_ops_stream()>>>(
-                    x8, w8, b8, y8, DenseNormRows{}, rows, hidden, eps);
+                    x8, w8, b8, y8, layout, rows, hidden, eps);
             else if (n_vec <= 16)
                 k_layer_norm_16f_subwarp_vec8<DTYPE, 16><<<grid_blocks(rows, 16), 256, 0, fast_ops_stream()>>>(
-                    x8, w8, b8, y8, DenseNormRows{}, rows, hidden, eps);
+                    x8, w8, b8, y8, layout, rows, hidden, eps);
             else if (n_vec <= 32)
                 k_layer_norm_16f_subwarp_vec8<DTYPE, 32><<<grid_blocks(rows, 8), 256, 0, fast_ops_stream()>>>(
-                    x8, w8, b8, y8, DenseNormRows{}, rows, hidden, eps);
+                    x8, w8, b8, y8, layout, rows, hidden, eps);
             else if (n_vec <= (DTYPE == 2 ? 384 : 512))
                 k_layer_norm_16f_vec8<DTYPE, 1><<<blocks, threads, 0, fast_ops_stream()>>>(
-                    x8, w8, b8, y8, DenseNormRows{}, rows, hidden, eps);
+                    x8, w8, b8, y8, layout, rows, hidden, eps);
             else {
                 // Two packs per thread. Round up to whole warps for the reduction.
                 const int threads2 = static_cast<int>(((n_vec + 63) / 64) * 32);
                 k_layer_norm_16f_vec8<DTYPE, 2><<<blocks, threads2, 0, fast_ops_stream()>>>(
-                    x8, w8, b8, y8, DenseNormRows{}, rows, hidden, eps);
+                    x8, w8, b8, y8, layout, rows, hidden, eps);
             }
         }
         return;
     }
+    if constexpr (std::is_same<Layout, ResidualNormRows>::value)
+        LOGf << "Invalid residual layer norm pack";
     if (hidden <= 512 && rows >= 64) {
         int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
         k_layer_norm_warp<DTYPE><<<blocks, 256, 0, fast_ops_stream()>>>(
@@ -3870,6 +3903,17 @@ void cuda_fast_layer_norm(
     if (dtype_id == 0) dispatch_layer_norm<0>(x, weight, bias, y, rows, hidden, eps);
     else if (dtype_id == 1) dispatch_layer_norm<1>(x, weight, bias, y, rows, hidden, eps);
     else if (dtype_id == 2) dispatch_layer_norm<2>(x, weight, bias, y, rows, hidden, eps);
+    checkCudaErrors(cudaGetLastError());
+}
+
+void cuda_fast_add_layer_norm(
+    const void* x, const void* residual, const void* weight, const void* bias,
+    void* y, int64_t rows, int64_t hidden, float eps, int dtype_id
+) {
+    ResidualNormRows layout(residual);
+    if (dtype_id == 0) dispatch_layer_norm<0>(x, weight, bias, y, rows, hidden, eps, layout);
+    else if (dtype_id == 1) dispatch_layer_norm<1>(x, weight, bias, y, rows, hidden, eps, layout);
+    else if (dtype_id == 2) dispatch_layer_norm<2>(x, weight, bias, y, rows, hidden, eps, layout);
     checkCudaErrors(cudaGetLastError());
 }
 

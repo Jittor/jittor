@@ -12,7 +12,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <limits>
+#include "ops/binary_op.h"
+#include "ops/broadcast_to_op.h"
+#include "ops/composite/array_op.h"
 #include "ops/composite/clone_op.h"
 #include "ops/composite/index_bounds.h"
 #include "ops/composite/reshape_op.h"
@@ -34,6 +38,132 @@ static inline int nn_float_dtype_id(NanoString dt) {
     return -1;
 }
 
+#if defined(IS_CUDA) && !defined(IS_COREX) && !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
+enum class RowOp { Softmax, RmsNorm, LayerNorm };
+
+// Match before constructing the consumer. At this point zero outgoing edges
+// means this call would be the first reader. Do not mutate or steal the
+// producer: a Python reference to the residual must remain usable afterwards.
+PyObject* try_binary_row(VarHolder* h, RowOp kind, VarHolder* weight = nullptr,
+                         VarHolder* bias = nullptr, float eps = 0, bool round = true) {
+    if (h->var->is_finished() || !runtime_flag_no_grad() || !prepare_direct_exec_cuda())
+        return nullptr;
+    Var* z = h->var;
+    if (!z || !z->shape.size() || z->is_finished() || z->mem_ptr || z->num <= 0 || !z->is_stop_grad() ||
+        z->holder != h || h->var_holder_next != h || h->view || h->views ||
+        cuda_direct_detail::has_blocking_direct_wrapper_state(h->python_owner) ||
+        z->grad_hook || z->is_meta || z->borrowed_storage || z->is_sharing() ||
+        z->share_next || z->autograd_alias || z->capture_owners || z->has_dynamic_shape() ||
+        z->has_unresolved_storage_layout() || !z->is_contiguous() ||
+        z->flag(VarFlags::_stop_fuse) || z->flag(VarFlags::_kept) ||
+        z->flag(VarFlags::_execution_failed) || z->flag(VarFlags::_graph_freed) ||
+        z->flag(VarFlags::_capture_dynamic_input) || z->flags.get(NodeFlags::_fetch) ||
+        !z->_outputs.empty() || z->_inputs.size() != 1 || z->_inputs.front().is_control())
+        return nullptr;
+    Op* op = z->input();
+    if (!op || !op->is_op(op_ids::binary()) || op->rematerialization_owner ||
+        op->_inputs.size() != 2 || op->_inputs[0].is_control() || op->_inputs[1].is_control() ||
+        static_cast<BinaryOp*>(op)->layout_value) return nullptr;
+    const bool softmax = kind == RowOp::Softmax;
+    const bool mul = op->ns == ns_multiply;
+    if (op->ns != ns_add && !(softmax && mul)) return nullptr;
+    if ((weight && (weight->views || weight->var->shape.size() != 1)) ||
+        (bias && (bias->views || bias->var->shape.size() != 1))) return nullptr;
+    const int dt = nn_float_dtype_id(z->dtype());
+    const int64_t width = z->shape[z->shape.size()-1];
+    const int pack = dt ? 8 : 4;
+    if ((weight && weight->var->shape[0] != width) || (bias && bias->var->shape[0] != width) ||
+        dt < 0 || width < 64 || width % pack || width > (softmax ? 4096 : pack*1024))
+        return nullptr;
+
+    Var* x = op->input(0);
+    Var* r = op->input(1);
+    float scale = 1.f;
+    int64_t pitch = width;
+    auto row_mask = [&](Var* v) {
+        if (v->shape != z->shape || v->storage_stride(v->shape.size()-1) != 1) return false;
+        for (uint i = 0; i+1 < v->shape.size(); ++i)
+            if (v->shape[i] > 1 && v->storage_stride(i)) return false;
+        return true;
+    };
+    if (softmax && (!x->is_finished() || (!x->holder && x->share_next))) std::swap(x, r);
+    if (softmax && r->input() && r->input()->is_op(op_ids::broadcast_to())) {
+        auto* bc = static_cast<BroadcastToOp*>(r->input());
+        if (bc->needs_shape_reinfer() || bc->rematerialization_owner ||
+            bc->_inputs.size() != 1 || bc->_inputs.front().is_control() ||
+            r->holder || r->grad_hook || r->capture_owners || r->_outputs.size() != 1 ||
+            r->flag(VarFlags::_stop_fuse) || r->shape != z->shape) return nullptr;
+        if (mul) {
+            Var* scalar = bc->x;
+            Op* src = scalar->input();
+            if (!src || !src->is_op(op_ids::array()) || !src->_inputs.empty() ||
+                scalar->num != 1 || scalar->dtype() != ns_float32 ||
+                !scalar->flag(VarFlags::_is_scalar) || scalar->holder || scalar->grad_hook ||
+                scalar->capture_owners || !static_cast<ArrayOp*>(src)->host_value_known())
+                return nullptr;
+            std::memcpy(&scale, static_cast<ArrayOp*>(src)->ptr<float>(), sizeof(scale));
+            r = nullptr;
+        } else {
+            // Only a contiguous last-axis mask repeated over all outer axes.
+            if (!bc->expand_is_view || bc->x->num != width || !row_mask(r)) return nullptr;
+            r = bc->x;
+            pitch = 0;
+        }
+    } else if (mul) {
+        return nullptr;
+    } else if (softmax && r->is_finished() && !r->holder && r->share_next) {
+        // Eager broadcast views have already released the BroadcastToOp.
+        // Require a unique dense base and prove the exact row addressing.
+        Var* base = r->share_next;
+        if (base->share_next != r || base->num != width || !r->same_backing_storage(base) ||
+            r->mem_ptr != base->mem_ptr || r->dtype() != base->dtype() ||
+            !row_mask(r) || r->flag(VarFlags::_kept) || r->flags.get(NodeFlags::_fetch) ||
+            r->grad_hook || r->capture_owners || r->_outputs.size() != 1 ||
+            r->has_dynamic_shape() || r->has_unresolved_storage_layout() ||
+            r->flag(VarFlags::_stop_fuse)) return nullptr;
+        r = base;
+        pitch = 0;
+    }
+    if (x->shape != z->shape || (r && pitch && r->shape != z->shape)) return nullptr;
+
+    // Reuse the direct path's device, stream, wrapper and capture checks on
+    // every physical operand. A detached view cannot stand in for its base.
+    VarHolder* holders[4];
+    Var* inputs[4];
+    size_t n = 0;
+    for (Var* v : {x, r, weight ? weight->var : nullptr, bias ? bias->var : nullptr}) {
+        if (!v) continue;
+        if (!v->holder || v->holder->var != v || v->holder->view ||
+            v->holder->var_holder_next != v->holder || v->dtype() != z->dtype() ||
+            v->placement != z->placement || v->autograd_alias ||
+            (reinterpret_cast<uintptr_t>(v->mem_ptr) & 15)) return nullptr;
+        for (size_t k = 0; k < n; ++k)
+            if (v == holders[k]->var || v->mem_ptr == holders[k]->var->mem_ptr ||
+                v->same_backing_storage(holders[k]->var)) return nullptr;
+        holders[n++] = v->holder;
+    }
+    DirectExecTarget tgt;
+    if (!can_direct_exec_cuda_prepared(holders, n, inputs, tgt) ||
+        !same_cuda_device(z, x)) return nullptr;
+    const int64_t rows = z->num / width;
+    const void* rp = r ? r->mem_ptr : nullptr;
+    const void* wp = weight ? weight->var->mem_ptr : nullptr;
+    const void* bp = bias ? bias->var->mem_ptr : nullptr;
+    return run_direct_cuda_single(tgt, z->shape, z->dtype(),
+        [&](Var* out, DirectExecCudaScope& sc) {
+            if (reinterpret_cast<uintptr_t>(out->mem_ptr) & 15) return false;
+            sc.arm_launch();
+            if (softmax)
+                cuda_fast_binary_softmax(x->mem_ptr, rp, pitch, scale, out->mem_ptr, rows, width, dt);
+            else if (kind == RowOp::RmsNorm)
+                cuda_fast_add_rms_norm(x->mem_ptr, rp, wp, out->mem_ptr, rows, width, eps, dt, round);
+            else
+                cuda_fast_add_layer_norm(x->mem_ptr, rp, wp, bp, out->mem_ptr, rows, width, eps, dt);
+            return true;
+        });
+}
+#endif
+
 PyObject* cuda_dispatch_softmax(PyObject* const* args, Py_ssize_t nargs) {
     if (nargs < 1 || nargs > 3) return nullptr;
     VarHolder* x = check_cuda_vh(args[0], kDtypeFloat3);
@@ -52,6 +182,9 @@ PyObject* cuda_dispatch_softmax(PyObject* const* args, Py_ssize_t nargs) {
 
 #if defined(IS_CUDA) && !defined(IS_COREX) && !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
     {
+        if (!is_log && d == ndim-1) {
+            if (auto* y = try_binary_row(x, RowOp::Softmax)) return y;
+        }
         Var* xv = nullptr;
         DirectExecTarget tgt;
         DirectExecOptions opts;
@@ -572,6 +705,7 @@ PyObject* cuda_dispatch_layer_norm(PyObject* const* args, Py_ssize_t nargs) {
 
 #if defined(IS_CUDA) && !defined(IS_COREX) && !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
     {
+        if (auto* y = try_binary_row(x, RowOp::LayerNorm, w, b, eps)) return y;
         Var* xv = nullptr;
         Var* wv = nullptr;
         Var* bv = nullptr;
@@ -640,6 +774,7 @@ PyObject* cuda_dispatch_rms_norm(PyObject* const* args, Py_ssize_t nargs) {
 
 #if defined(IS_CUDA) && !defined(IS_COREX) && !defined(JT_CHECK_NAN) && !defined(JT_SYNC)
     {
+        if (auto* y = try_binary_row(x, RowOp::RmsNorm, w, nullptr, eps, round_before_weight)) return y;
         Var* xv = nullptr;
         Var* wv = nullptr;
         DirectExecTarget tgt;

@@ -58,6 +58,7 @@
 #include "runtime/graph_capture.h"
 #include "runtime/jit_policy.h"
 #include "runtime/launch_diagnostics.h"
+#include "utils/deleter.h"
 #include "runtime/profiler/profiler.h"
 #include "runtime/profiler/step_trace.h"
 #include "utils/cache_compile.h"
@@ -1380,6 +1381,7 @@ public:
 template<class EmitStage>
 static void emit_transform(std::ostringstream& ss, const NvrtcKernelPlan& plan,
                            Var* source, Var* result, int x, int y, Op* op,
+                           FusedOp* fop, const std::vector<ReduceOp*>& reductions,
                            const std::vector<string>& indexes,
                            const std::vector<string>& conditions, const string& pairs, EmitStage emit_stage) {
     const auto tx = to_nvrtc_dtype(source->dtype());
@@ -1584,30 +1586,89 @@ extern "C" __global__ __launch_bounds__(256) void jittor_nvrtc_kernel(
         return;
     }
 
-    NanoString kind = op->ns;
+    if (plan.column_write_through) {
+        // Lanes cover consecutive columns. A warp owns every eighth row
+        // and writes the full-resolution value directly from the register
+        // used for the partial sum. No initialization pass or atomics.
+        ss << R"CUDA(
+    __shared__ float partial[8][32];
+    unsigned lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    for (unsigned col = blockIdx.x*32; col < num; col += gridDim.x*32) {
+        unsigned row = col + lane;
+        float sum = 0.f;
+        if (row < num) {
+            for (unsigned j = warp; j < inner; j += 8) {
+                unsigned i = j*num + row;
+)CUDA";
+        coords(true);
+        loads(true, 1);
+        emit_stage(4);
+        ss << "out1[i] = v" << x << ";\nsum += v" << x << ";\n";
+        ss << R"CUDA(
+            }
+        }
+        partial[warp][lane] = sum;
+        __syncthreads();
+        if (!warp && row < num) {
+            #pragma unroll
+            for (int w = 1; w < 8; ++w) sum += partial[w][lane];
+            out0[row] = sum;
+        }
+        __syncthreads();
+    }
+}
+)CUDA";
+        return;
+    }
+
+    // One aggregate per lane keeps the load, prologue and both barriers
+    // shared. Constant field indices let ptxas scalarize every accumulator.
+    const bool multi = reductions.size() > 1;
     const bool fp = is_float_dtype(tx);
     const auto acc = fp ? NvrtcDType::F32 : ty;
-    const bool maximum = kind == ns_maximum;
-    const bool product = kind == ns_multiply;
-    const bool extremum = maximum || kind == ns_minimum;
-    string identity = product ? "1" : "0";
-    if (extremum) {
-        if (fp) identity = maximum ? "-__int_as_float(0x7f800000)" : "__int_as_float(0x7f800000)";
+    ss << "constexpr unsigned W = " << width << ";\n";
+    if (multi) ss << "struct Acc { float v[" << reductions.size() << "]; };\n";
+    else ss << "using Acc = " << storage_ctype(acc) << ";\n";
+    auto field = [&](size_t k) {
+        return multi ? ".v[" + std::to_string(k) + "]" : string();
+    };
+    auto aggregate = [&](const string& start, auto expr) {
+        ss << start;
+        if (multi) ss << "Acc{{";
+        for (size_t k = 0; k < reductions.size(); ++k) {
+            if (k) ss << ", ";
+            expr(k);
+        }
+        if (multi) ss << "}}";
+    };
+    aggregate("const Acc seed = ", [&](size_t k) {
+        NanoString kind = reductions[k]->ns;
+        const bool maximum = kind == ns_maximum;
+        if (!maximum && kind != ns_minimum) ss << (kind == ns_multiply ? "1" : "0");
+        else if (fp) ss << (maximum ? "-__int_as_float(0x7f800000)" : "__int_as_float(0x7f800000)");
         else if (acc == NvrtcDType::I64)
-            identity = maximum ? "(-9223372036854775807LL-1)" : "9223372036854775807LL";
-        else identity = maximum ? "(-2147483647-1)" : "2147483647";
-    }
-    ss << "using Acc = " << storage_ctype(acc) << ";\n"
-       << "constexpr unsigned W = " << width << ";\n"
-       << "const Acc seed = " << identity << ";\n"
-       << "auto combine = [](Acc a, Acc b) -> Acc { return ";
-    if (extremum && fp) ss << (maximum ? "_jt_max_f32(a,b)" : "_jt_min_f32(a,b)");
-    else if (extremum) ss << (maximum ? "a > b ? a : b" : "a < b ? a : b");
-    else {
-        // Use unsigned arithmetic for integer wraparound.
-        if (!fp) ss << (acc == NvrtcDType::I64 ? "(unsigned long long)" : "(unsigned)");
-        ss << (product ? "a * b" : "a + b");
-    }
+            ss << (maximum ? "(-9223372036854775807LL-1)" : "9223372036854775807LL");
+        else ss << (maximum ? "(-2147483647-1)" : "2147483647");
+    });
+    aggregate(";\nauto combine = [](Acc a, Acc b) -> Acc { return ", [&](size_t k) {
+        NanoString kind = reductions[k]->ns;
+        const bool maximum = kind == ns_maximum;
+        const bool extremum = maximum || kind == ns_minimum;
+        if (extremum && fp)
+            ss << (maximum ? "_jt_max_f32(a" : "_jt_min_f32(a") << field(k) << ",b" << field(k) << ")";
+        else if (extremum) ss << (maximum ? "a > b ? a : b" : "a < b ? a : b");
+        else {
+            if (!fp) ss << (acc == NvrtcDType::I64 ? "(unsigned long long)" : "(unsigned)");
+            ss << "a" << field(k) << (kind == ns_multiply ? " * b" : " + b") << field(k);
+        }
+    });
+    aggregate(";\n};\nauto shuffle = [](Acc a, int n) -> Acc { return ", [&](size_t k) {
+        ss << "__shfl_down_sync(0xffffffffu, a" << field(k) << ", n)";
+    });
+    auto value = [&](size_t k) {
+        Var* v = reductions[k]->x;
+        ss << emit_cast("v"+std::to_string(fop->var_index.get(v)), to_nvrtc_dtype(v->dtype()), acc);
+    };
     ss << R"CUDA(; };
     const unsigned lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const unsigned step = small ? 32 : blockDim.x;
@@ -1640,7 +1701,8 @@ extern "C" __global__ __launch_bounds__(256) void jittor_nvrtc_kernel(
                     ss << "auto v" << plan.inputs[k].fop_var_idx << " = p" << k << ".v[l];\n";
             ss << "const int coord" << rank-1 << " = src.coord(" << rank-1 << ", i) + l;\n";
             emit_stage(4);
-            ss << "Acc value = " << emit_cast("v"+std::to_string(x), tx, acc) << ";\n"
+            aggregate("Acc value = ", value);
+            ss << ";\n"
                   "if (l & 1) b = combine(b, value); else a = combine(a, value);\n"
                   "}\n";
         }
@@ -1650,11 +1712,12 @@ extern "C" __global__ __launch_bounds__(256) void jittor_nvrtc_kernel(
     coords(true);
     loads(true, 1);
     emit_stage(4);
-    ss << "a = combine(a, " << emit_cast("v"+std::to_string(x), tx, acc) << ");\n}\n";
+    aggregate("a = combine(a, ", value);
+    ss << ");\n}\n";
     ss << R"CUDA(
         #pragma unroll
         for (int n = 16; n; n >>= 1)
-            a = combine(a, __shfl_down_sync(0xffffffffu, a, n));
+            a = combine(a, shuffle(a, n));
         if (!small) {
             if (!lane) partial[warp] = a;
             __syncthreads();
@@ -1662,14 +1725,19 @@ extern "C" __global__ __launch_bounds__(256) void jittor_nvrtc_kernel(
                 a = lane < blockDim.x/32 ? partial[lane] : seed;
                 #pragma unroll
                 for (int n = 4; n; n >>= 1)
-                    a = combine(a, __shfl_down_sync(0xffffffffu, a, n));
+                    a = combine(a, shuffle(a, n));
             }
             if (row + gridDim.x < num) __syncthreads();
         }
         if (!tid) {
 )CUDA";
-    if (kind == ns_mean) ss << "a /= (float)inner;\n";
-    ss << storage_ctype(ty) << " v" << y << " = " << emit_cast("a", acc, ty) << ";\n";
+    for (size_t k = 0; k < reductions.size(); ++k) {
+        Var* v = reductions[k]->y;
+        const auto dt = to_nvrtc_dtype(v->dtype());
+        if (reductions[k]->ns == ns_mean) ss << "a" << field(k) << " /= (float)inner;\n";
+        ss << storage_ctype(dt) << " v" << fop->var_index.get(v) << " = "
+           << emit_cast("a"+field(k), acc, dt) << ";\n";
+    }
     store();
     ss << "}\n}\n}\n";
 }
@@ -1690,9 +1758,20 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
 
     static const OpId id_fuse_transpose = get_op_id("fuse_transpose");
     bool has_high_rank_fuse_transpose = false;
+    Var* forwarded = nullptr;
 #ifndef IS_ROCM
     for (Op* op : fop->ops) {
-        if (op->type_id() == id_fuse_transpose && op->type() == OpType::broadcast) {
+        // A column sum can also return its elementwise producer. This
+        // pair has distinct output domains and a single writer per column.
+        if (op->type_id() == op_ids::reduce()) {
+            auto* r = static_cast<ReduceOp*>(op);
+            if (r->reduce_mask == 1 && r->ns == ns_add && r->x->shape.size() == 2 &&
+                r->x->dtype() == ns_float32 && r->y->dtype() == ns_float32) {
+                int x = fop->var_index.get(r->x), y = fop->var_index.get(r->y);
+                if (x < 0 || y < 0) return false;
+                if (fop->vars[x].type == 2 && fop->vars[y].type == 2) forwarded = r->x;
+            }
+        } else if (op->type_id() == id_fuse_transpose && op->type() == OpType::broadcast) {
             auto* ftop = static_cast<FuseTransposeOp*>(op);
             if (ftop->axes.size() > 4 && ftop->axes.size() <= 8) {
                 has_high_rank_fuse_transpose = true;
@@ -1770,6 +1849,7 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
         }
         if (vtype == 2) {
             if (!v->is_contiguous()) return false;
+            if (v == forwarded) continue;
             if (!has_main_shape) {
                 main_shape = v->shape;
                 main_rank = (int)v->shape.size();
@@ -1788,21 +1868,32 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
     static const OpId id_broadcast = get_op_id("broadcast_to");
     static const OpId id_contiguous = op_ids::contiguous();
     static const OpId id_index = get_op_id("index");
-    // A single change of iteration domain splits the DAG into a source
-    // subgraph and an output subgraph. Never specialize on runtime extents.
+    // Sibling reductions cross one domain boundary. Keep runtime extents
+    // out of the generated source so a cached kernel can serve new shapes.
     int transform = -1;
     Var *source = nullptr, *result = nullptr;
     bool reduction = false;
+    std::vector<ReduceOp*> reductions;
     std::vector<string> indexes, conditions;
 #ifndef IS_ROCM
     static const OpId id_reindex = get_op_id("reindex");
     for (int oi = 0; oi < nops; ++oi) {
         Op* op = fop->ops[oi];
         if (op->type_id() != op_ids::reduce() && op->type_id() != id_reindex) continue;
-        if (transform >= 0) return false;
-        transform = oi;
-        source = op->input(0);
-        result = op->output(0);
+        if (transform < 0) {
+            transform = oi;
+            source = op->input(0);
+            result = op->output(0);
+        } else {
+            if (!reduction || op->type_id() != op_ids::reduce() || reductions.size() >= 4)
+                return false;
+            auto* r = static_cast<ReduceOp*>(op);
+            if (r->reduce_mask != reductions.front()->reduce_mask ||
+                r->x->shape != source->shape || r->y->shape != main_shape ||
+                !is_float_dtype(to_nvrtc_dtype(source->dtype())) ||
+                (r->x->dtype() != ns_float32 && r->x->dtype() != ns_float16 &&
+                 r->x->dtype() != ns_bfloat16)) return false;
+        }
         if (result->shape != main_shape || source->num >= std::numeric_limits<int32_t>::max())
             return false;
         int rank = source->shape.size();
@@ -1811,7 +1902,7 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
             // Leave standalone and full reductions to the existing wide
             // reduction kernels. A suffix mask is 11..1100..00 in rank bits.
             unsigned prefix = ((1u << rank)-1) ^ r->reduce_mask;
-            if (nops == 1 || !prefix || (prefix & (prefix+1)) || !r->reduce_mask ||
+            if (nops == 1 || !prefix || (!forwarded && (prefix & (prefix+1))) || !r->reduce_mask ||
                 !result->num || !source->num ||
                 (result->num < 16 && source->num / result->num > 65536)) return false;
             if (r->ns != ns_add && r->ns != ns_mean && r->ns != ns_multiply &&
@@ -1820,6 +1911,7 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
             if (dt != NvrtcDType::F32 && !is_half_dtype(dt) &&
                 !((dt == NvrtcDType::I32 || dt == NvrtcDType::I64) && r->ns != ns_mean))
                 return false;
+            reductions.push_back(r);
             reduction = true;
         } else {
             auto* r = static_cast<ReindexOp*>(op);
@@ -1850,7 +1942,7 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
     std::vector<uint8_t> var_role(nvars, 0);
     std::vector<int> transpose_input_op(nvars, -1);
     for (int vi = 0; vi < nvars; ++vi) {
-        if (fop->vars[vi].type == 2) var_role[vi] = 2;
+        if (fop->vars[vi].type == 2) var_role[vi] = fop->vars[vi].var == forwarded ? 4 : 2;
     }
     auto assign_role = [&](int vi, uint8_t role) -> bool {
         if (vi < 0 || vi >= nvars) return false;
@@ -1861,9 +1953,9 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
         Op* op = fop->ops[oi];
         if (!op->codegen().extra_flags.empty()) return false;
         OpId oid = op->type_id();
-        if (oi == transform) {
-            if (!assign_role(fop->var_index.get(result), 2) ||
-                !assign_role(fop->var_index.get(source), 4)) return false;
+        if (oi == transform || (reduction && oid == op_ids::reduce())) {
+            if (!assign_role(fop->var_index.get(op->output(0)), 2) ||
+                !assign_role(fop->var_index.get(op->input(0)), 4)) return false;
         } else if (oid == id_array) {
             auto* aop = static_cast<ArrayOp*>(op);
             if (aop->output->num != 1 || !aop->host_value_known()) return false;
@@ -1976,6 +2068,7 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
     plan.rank = main_rank;
     plan.transform_op = transform;
     plan.reduction = reduction;
+    plan.reduction_count = (int)reductions.size();
     if (transform >= 0 && !reduction && main_rank == 2) {
         const auto& axes = static_cast<ReindexOp*>(fop->ops[transform])->indexes;
         plan.tiled_reindex = axes.size() == 2 && axes[0] == "i1" && axes[1] == "i0";
@@ -2009,6 +2102,13 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
         }
     }
 
+    if (forwarded) {
+        if (reductions.size() != 1 || plan.outputs.size() != 2 || source != forwarded)
+            return false;
+        if (plan.outputs.front().fop_var_idx == fop->var_index.get(forwarded))
+            std::swap(plan.outputs[0], plan.outputs[1]);
+        plan.column_write_through = true;
+    }
     if (plan.inputs.size() > 24 || plan.outputs.size() > 16) return false;
     int strided_count = 0;
     for (const auto& ib : plan.inputs) if (ib.is_strided) ++strided_count;
@@ -2031,7 +2131,7 @@ static bool analyze_and_build(FusedOp* fop, const std::string* jit_key, NvrtcCom
     for (int oi = 0; oi < nops; ++oi) {
         Op* op = fop->ops[oi];
         OpId oid = op->type_id();
-        if (oi == transform) continue;
+        if (oi == transform || (reduction && oid == op_ids::reduce())) continue;
 
         if (oid == id_array) {
             auto* aop = static_cast<ArrayOp*>(op);
@@ -2261,7 +2361,7 @@ struct JtIndexDivisor {
         // the reduction boundary. Scalar broadcasts still round to BF16
         // before the arithmetic. Other DAGs use the general lane emitter.
         const auto packed_bf16 = [&]() -> string {
-            if (!reduction || plan.vec_width != 8 || detect_sm_arch() < 80) return {};
+            if (reductions.size() != 1 || plan.vec_width != 8 || detect_sm_arch() < 80) return {};
             std::ostringstream code;
             std::vector<bool> pair(nvars, false);
             code << "#pragma unroll\nfor (int l=0; l<4; ++l) {\n";
@@ -2301,7 +2401,7 @@ struct JtIndexDivisor {
             return code.str();
         };
         emit_transform(ss, plan, source, result, fop->var_index.get(source),
-                       fop->var_index.get(result), fop->ops[transform], indexes,
+                       fop->var_index.get(result), fop->ops[transform], fop, reductions, indexes,
                        conditions, packed_bf16(), emit_stage);
         out->jit_key = *jit_key;
         out->cuda_source = ss.str();
@@ -2853,6 +2953,8 @@ static NvrtcBinaryCache& nvrtc_binary_cache() {
 
 struct NvrtcFusedKernel {
     NvrtcKernelPlan plan;
+    std::once_flag fallback_once;
+    std::shared_ptr<FusedOpContext> fallback_context;
 #if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
     std::shared_ptr<NvrtcCompiledBinary> binary;
 
@@ -3199,7 +3301,38 @@ void nvrtc_fused_entry(Op* op) {
     auto& kernel = *fop->context->nvrtc_kernel;
     const auto& plan = kernel.plan;
 
-    // Output 0 defines the element count and shape (all outputs share shape)
+    // The parallel compiler can republish an already compiled segment
+    // after use_nvrtc changes. Honor the current policy even on a hot hit.
+    // The source profiler also needs nvcc's inspectable forwarded stores.
+    if (PREDICT_BRANCH_NOT_TAKEN((!use_nvrtc && plan.reduction) ||
+                                 (profiler_enable && plan.column_write_through))) {
+        std::call_once(kernel.fallback_once, [&] {
+            // Cached segment wires can omit edges and indices. Rebuild them
+            // on a private copy, leaving the executing segment untouched.
+            FusedOp copy(*fop);
+            if (!copy.edges_valid) {
+                copy.batch_plan = fop->batch_plan;
+                copy.batch_var_fused = fop->batch_var_fused;
+                copy.batch_stamp_wanted = fop->batch_stamp_wanted;
+                copy.update_ops_and_edges();
+            }
+            copy.ensure_indices();
+            auto ctx = std::make_shared<FusedOpContext>();
+            copy.context_owner = ctx;
+            copy.context = ctx.get();
+            ctx->setup(&copy);
+            copy.prepare_fused_key(get_jk());
+            ctx->entry = OpCompiler::do_compile(&copy);
+            kernel.fallback_context = std::move(ctx);
+        });
+        auto* original = fop->context;
+        Deleter restore([&] { fop->context = original; });
+        fop->context = kernel.fallback_context.get();
+        fop->context->entry(fop);
+        return;
+    }
+
+    // Output 0 defines the reduced domain, even with a forwarded source.
     Var* ref_out = fop->vars[plan.outputs[0].fop_var_idx].var;
     int num = (int)ref_out->num;
     if (num == 0) return;
@@ -3509,9 +3642,10 @@ void nvrtc_fused_entry(Op* op) {
     const unsigned int block = work_items <= 64 ? 64u : (work_items <= 128 ? 128u : 256u);
 #else
     bool matrix = plan.transform_op >= 0 && !plan.reduction && plan.rank == 2;
-    const unsigned int block = small ? 256u :
+    const unsigned int block = (small || plan.column_write_through) ? 256u :
         ((plan.reduction && inner <= 2048) || (matrix && !plan.tiled_reindex)) ? 128u : 256u;
-    if (plan.reduction)
+    if (plan.column_write_through) work_items = int64_t(num) * 8;
+    else if (plan.reduction)
         work_items = int64_t(num) * (small ? 32 : block);
     if (matrix && width > 1 && dst.shape[1].value % width == 0 &&
         !(reinterpret_cast<uintptr_t>(out_ptrs[0]) % (width*nvrtc_dtype_size(plan.outputs[0].dtype))))
@@ -3540,7 +3674,8 @@ void nvrtc_fused_entry(Op* op) {
     }
 #endif
     if (V_ON(10) && plan.transform_op >= 0)
-        LOGvv << "NVRTC transform" << fop->ops[plan.transform_op]->name();
+        LOGvv << "NVRTC transform" << fop->ops[plan.transform_op]->name()
+              << "reductions" << plan.reduction_count;
     if (V_ON(10) && vec_num) {
         bool alias = false;
         for (size_t k = 0; k < plan.inputs.size(); ++k)
