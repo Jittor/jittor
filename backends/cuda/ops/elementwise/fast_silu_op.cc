@@ -22,7 +22,7 @@ static int fast_silu_dtype_id(NanoString dt) {
     return -1;
 }
 
-FastSiluOp::FastSiluOp(Var* x) : x(x), y(nullptr), out(nullptr) {
+FastSiluOp::FastSiluOp(Var* x) : x(x), y(nullptr), dout(nullptr), out(nullptr), bwd_mode(0) {
     USER_CHECK(accelerator_backend_id() == BackendId::Cuda) << "fast_silu requires CUDA";
     if (!x->is_contiguous()) {
         VarPtr xc = contiguous_storage(x);
@@ -45,7 +45,7 @@ FastSiluOp::FastSiluOp(Var* x) : x(x), y(nullptr), out(nullptr) {
     }
 }
 
-FastSiluOp::FastSiluOp(Var* x, Var* y) : x(x), y(y), out(nullptr) {
+FastSiluOp::FastSiluOp(Var* x, Var* y) : x(x), y(y), dout(nullptr), out(nullptr), bwd_mode(0) {
     USER_CHECK(accelerator_backend_id() == BackendId::Cuda) << "fast_silu requires CUDA";
     USER_CHECK(x->dtype() == y->dtype()) << "fast_silu fused mul dtype mismatch";
     if (!x->is_contiguous() || !y->is_contiguous()) {
@@ -74,61 +74,195 @@ FastSiluOp::FastSiluOp(Var* x, Var* y) : x(x), y(y), out(nullptr) {
     }
 }
 
-VarPtr FastSiluOp::grad(Var* out, Var* dout, Var* v, int v_index) {
-    (void)out;
+FastSiluOp::FastSiluOp(Var* x, Var* dout, int bwd_mode)
+    : x(x), y(nullptr), dout(dout), out(nullptr), bwd_mode(bwd_mode) {
+    USER_CHECK(accelerator_backend_id() == BackendId::Cuda) << "fast_silu requires CUDA";
+    USER_CHECK(bwd_mode == 1 || bwd_mode == 3) << "fast_silu invalid 2-input bwd_mode";
+    int dt = fast_silu_dtype_id(x->dtype());
+    int ddt = fast_silu_dtype_id(dout->dtype());
+    USER_CHECK(dt >= 0) << "fast_silu requires float32/float16/bfloat16";
+    USER_CHECK(ddt == dt || ddt == 0) << "fast_silu bwd dout dtype mismatch";
+    if (!x->is_contiguous() || !dout->is_contiguous()) {
+        VarPtr xc = x->is_contiguous() ? VarPtr() : contiguous_storage(x);
+        VarPtr dc = dout->is_contiguous() ? VarPtr() : contiguous_storage(dout);
+        static auto ctor = op_constructor<VarPtr, Var*, Var*, int>("fast_silu");
+        forward(ctor(xc ? xc.ptr : x, dc ? dc.ptr : dout, bwd_mode));
+        return;
+    }
+    set_flag(OpFlags::_cuda, 1);
+    set_flag(OpFlags::_cpu, 0);
+    set_flag(OpFlags::_manual_set_vnbb);
+    out = create_output(nullptr, x->dtype());
+    auto grad_off = [](const Var* v) {
+        return v->is_stop_grad() || v->flag(VarFlags::_requires_grad_disabled);
+    };
+    if (x->is_stop_grad() && dout->is_stop_grad()) {
+        out->set_stop_grad();
+    } else if (!runtime_flag_no_grad() && !(grad_off(x) && grad_off(dout))) {
+        x->set_flag(VarFlags::_needed_by_backward);
+        if (!grad_off(x)) {
+            dout->set_flag(VarFlags::_needed_by_backward);
+        }
+    }
+}
+
+FastSiluOp::FastSiluOp(Var* x, Var* dout, Var* y, int bwd_mode)
+    : x(x), y(y), dout(dout), out(nullptr), bwd_mode(bwd_mode) {
+    USER_CHECK(accelerator_backend_id() == BackendId::Cuda) << "fast_silu requires CUDA";
+    USER_CHECK(bwd_mode == 2) << "fast_silu invalid 3-input bwd_mode";
+    USER_CHECK(x->dtype() == y->dtype()) << "fast_silu fused mul dtype mismatch";
+    int dt = fast_silu_dtype_id(x->dtype());
+    int ddt = fast_silu_dtype_id(dout->dtype());
+    USER_CHECK(dt >= 0) << "fast_silu requires float32/float16/bfloat16";
+    USER_CHECK(ddt == dt || ddt == 0) << "fast_silu bwd dout dtype mismatch";
+    if (!x->is_contiguous() || !dout->is_contiguous() || !y->is_contiguous()) {
+        VarPtr xc = x->is_contiguous() ? VarPtr() : contiguous_storage(x);
+        VarPtr dc = dout->is_contiguous() ? VarPtr() : contiguous_storage(dout);
+        VarPtr yc = y->is_contiguous() ? VarPtr() : contiguous_storage(y);
+        static auto ctor = op_constructor<VarPtr, Var*, Var*, Var*, int>("fast_silu");
+        forward(ctor(xc ? xc.ptr : x, dc ? dc.ptr : dout, yc ? yc.ptr : y, bwd_mode));
+        return;
+    }
+    set_flag(OpFlags::_cuda, 1);
+    set_flag(OpFlags::_cpu, 0);
+    set_flag(OpFlags::_manual_set_vnbb);
+    out = create_output(nullptr, x->dtype());
+    auto grad_off = [](const Var* v) {
+        return v->is_stop_grad() || v->flag(VarFlags::_requires_grad_disabled);
+    };
+    if (x->is_stop_grad() && dout->is_stop_grad() && y->is_stop_grad()) {
+        out->set_stop_grad();
+    } else if (!runtime_flag_no_grad() && !(grad_off(x) && grad_off(dout) && grad_off(y))) {
+        x->set_flag(VarFlags::_needed_by_backward);
+        if (!grad_off(x) || !grad_off(y)) {
+            dout->set_flag(VarFlags::_needed_by_backward);
+        }
+        if (!grad_off(x) || !grad_off(dout)) {
+            y->set_flag(VarFlags::_needed_by_backward);
+        }
+    }
+}
+
+VarPtr FastSiluOp::grad(Var* out_v, Var* g, Var* v, int v_index) {
+    (void)out_v;
     (void)v;
     static auto make_unary = op_constructor<VarPtr, Var*, NanoString>("unary");
     static auto make_binary = op_constructor<VarPtr, Var*, Var*, NanoString>("binary");
     static auto make_ternary = op_constructor<VarPtr, Var*, Var*, Var*>("ternary");
     static auto make_number = op_constructor<VarPtr, float, Var*>("number");
-    const bool widen = (x->dtype() == ns_float16 || x->dtype() == ns_bfloat16);
-    VarPtr xf_hold, df_hold;
-    Var* xf = x;
-    Var* df = dout;
-    if (widen) {
-        xf_hold = make_unary(x, ns_float32);
-        xf = xf_hold.ptr;
-        if (dout->dtype() != ns_float32) {
-            df_hold = make_unary(dout, ns_float32);
-            df = df_hold.ptr;
+    static auto make_broadcast = op_constructor<VarPtr, Var*, NanoVector, NanoVector>("broadcast_to");
+
+    if (bwd_mode == 0) {
+        static auto make_bwd2 = op_constructor<VarPtr, Var*, Var*, int>("fast_silu");
+        static auto make_bwd3 = op_constructor<VarPtr, Var*, Var*, Var*, int>("fast_silu");
+        VarPtr g_bcast, g_cast;
+        Var* gp = g;
+        if (gp->shape != x->shape) {
+            g_bcast = make_broadcast(gp, x->shape, NanoVector());
+            gp = g_bcast.ptr;
         }
-    } else if (dout->dtype() != x->dtype()) {
-        df_hold = make_unary(dout, x->dtype());
-        df = df_hold.ptr;
+        int dt = fast_silu_dtype_id(x->dtype());
+        int gdt = fast_silu_dtype_id(gp->dtype());
+        if (gdt != dt && !(dt > 0 && gdt == 0)) {
+            g_cast = make_unary(gp, dt > 0 ? ns_float32 : x->dtype());
+            gp = g_cast.ptr;
+        }
+        if (!y) {
+            return make_bwd2(x, gp, 1);
+        }
+        if (v_index == 1) {
+            return make_bwd2(x, gp, 3);
+        }
+        return make_bwd3(x, gp, y, 2);
     }
+
+    // Higher-order (create_graph=True) derivatives for backward modes 1..3
+    // using standard differentiable ops in FP32 opmath.
+    auto to_f32 = [&](Var* t, VarPtr& hold) -> Var* {
+        if (t->dtype() == ns_float32) return t;
+        hold = make_unary(t, ns_float32);
+        return hold.ptr;
+    };
+    VarPtr xf_hold, df_hold, yf_hold, gf_hold;
+    Var* xf = to_f32(x, xf_hold);
+    Var* gf = to_f32(g, gf_hold);
+
     VarPtr sig = make_unary(xf, ns_sigmoid);
-    if (y && v_index == 1) {
-        VarPtr s = make_binary(xf, sig.ptr, ns_multiply);
-        VarPtr dy = make_binary(df, s.ptr, ns_multiply);
-        return widen ? make_unary(dy.ptr, y->dtype()) : dy;
-    }
-    VarPtr one = make_number(1.0f, xf);
-    VarPtr zero = make_number(0.0f, xf);
-    VarPtr neg88 = make_number(-88.0f, xf);
-    VarPtr one_minus_sig = make_binary(one.ptr, sig.ptr, ns_subtract);
-    VarPtr x_oms = make_binary(xf, one_minus_sig.ptr, ns_multiply);
-    VarPtr inner = make_binary(one.ptr, x_oms.ptr, ns_add);
-    VarPtr dsilu_raw = make_binary(sig.ptr, inner.ptr, ns_multiply);
-    VarPtr under = make_binary(xf, neg88.ptr, ns_less);
-    VarPtr dsilu = make_ternary(under.ptr, zero.ptr, dsilu_raw.ptr);
-    Var* scale = df;
-    VarPtr scale_hold;
-    if (y) {
-        VarPtr yf_hold;
-        Var* yf = y;
-        if (widen) {
-            yf_hold = make_unary(y, ns_float32);
-            yf = yf_hold.ptr;
+
+    auto make_dsilu_raw = [&]() -> VarPtr {
+        VarPtr one = make_number(1.0f, xf);
+        VarPtr oms = make_binary(one.ptr, sig.ptr, ns_subtract);
+        VarPtr x_oms = make_binary(xf, oms.ptr, ns_multiply);
+        VarPtr inner = make_binary(one.ptr, x_oms.ptr, ns_add);
+        return make_binary(sig.ptr, inner.ptr, ns_multiply);
+    };
+    auto make_dsilu = [&]() -> VarPtr {
+        VarPtr zero = make_number(0.0f, xf);
+        VarPtr neg88 = make_number(-88.0f, xf);
+        VarPtr under = make_binary(xf, neg88.ptr, ns_less);
+        return make_ternary(under.ptr, zero.ptr, make_dsilu_raw().ptr);
+    };
+    auto make_d2silu = [&]() -> VarPtr {
+        VarPtr one = make_number(1.0f, xf);
+        VarPtr zero = make_number(0.0f, xf);
+        VarPtr two = make_number(2.0f, xf);
+        VarPtr neg88 = make_number(-88.0f, xf);
+        VarPtr under = make_binary(xf, neg88.ptr, ns_less);
+        VarPtr oms = make_binary(one.ptr, sig.ptr, ns_subtract);
+        VarPtr two_sig = make_binary(two.ptr, sig.ptr, ns_multiply);
+        VarPtr one_m_2s = make_binary(one.ptr, two_sig.ptr, ns_subtract);
+        VarPtr inner = make_binary(two.ptr, make_binary(xf, one_m_2s.ptr, ns_multiply).ptr, ns_add);
+        VarPtr sig_oms = make_binary(sig.ptr, oms.ptr, ns_multiply);
+        VarPtr raw = make_binary(sig_oms.ptr, inner.ptr, ns_multiply);
+        return make_ternary(under.ptr, zero.ptr, raw.ptr);
+    };
+    auto finish = [&](VarPtr res, NanoString target_dt) -> VarPtr {
+        return (res->dtype() == target_dt) ? res : make_unary(res.ptr, target_dt);
+    };
+
+    if (bwd_mode == 1) {
+        // out = dout * dsilu(x); inputs: (0: x, 1: dout)
+        if (v_index == 0) {
+            Var* df = to_f32(dout, df_hold);
+            VarPtr scale = make_binary(gf, df, ns_multiply);
+            return finish(make_binary(scale.ptr, make_d2silu().ptr, ns_multiply), x->dtype());
         }
-        scale_hold = make_binary(df, yf, ns_multiply);
-        scale = scale_hold.ptr;
+        return finish(make_binary(gf, make_dsilu().ptr, ns_multiply), dout->dtype());
     }
-    VarPtr dx = make_binary(scale, dsilu.ptr, ns_multiply);
-    return widen ? make_unary(dx.ptr, x->dtype()) : dx;
+    if (bwd_mode == 2) {
+        // out = (dout * y) * dsilu(x); inputs: (0: x, 1: dout, 2: y)
+        // Preserve parent chain-rule associativity:
+        //   v_index == 0: (g * (dout * y)) * d2silu(x)
+        //   v_index == 1: (g * dsilu(x)) * y
+        //   v_index == 2: (g * dsilu(x)) * dout
+        if (v_index == 0) {
+            Var* df = to_f32(dout, df_hold);
+            Var* yf = to_f32(y, yf_hold);
+            VarPtr dy_scale = make_binary(df, yf, ns_multiply);
+            VarPtr g_scale = make_binary(gf, dy_scale.ptr, ns_multiply);
+            return finish(make_binary(g_scale.ptr, make_d2silu().ptr, ns_multiply), x->dtype());
+        }
+        VarPtr g_dsilu = make_binary(gf, make_dsilu().ptr, ns_multiply);
+        if (v_index == 1) {
+            Var* yf = to_f32(y, yf_hold);
+            return finish(make_binary(g_dsilu.ptr, yf, ns_multiply), dout->dtype());
+        }
+        Var* df = to_f32(dout, df_hold);
+        return finish(make_binary(g_dsilu.ptr, df, ns_multiply), y->dtype());
+    }
+    // bwd_mode == 3: unmasked out = dout * (x * sigmoid(x)); inputs: (0: x, 1: dout)
+    if (v_index == 0) {
+        Var* df = to_f32(dout, df_hold);
+        VarPtr scale = make_binary(gf, df, ns_multiply);
+        return finish(make_binary(scale.ptr, make_dsilu_raw().ptr, ns_multiply), x->dtype());
+    }
+    VarPtr s = make_binary(xf, sig.ptr, ns_multiply);
+    return finish(make_binary(gf, s.ptr, ns_multiply), dout->dtype());
 }
 
 void FastSiluOp::infer_shape() {
     if (y) USER_CHECK(x->shape == y->shape) << "fast_silu fused mul shape mismatch";
+    if (dout) USER_CHECK(x->shape == dout->shape) << "fast_silu bwd shape mismatch";
     out->set_shape(x->shape);
 }
 
@@ -136,7 +270,12 @@ void FastSiluOp::run() {
 #if defined(IS_CUDA) && !defined(IS_COREX)
     if (!out->num) return;
     int dt = fast_silu_dtype_id(x->dtype());
-    if (y) {
+    if (bwd_mode != 0) {
+        int ddt = fast_silu_dtype_id(dout->dtype());
+        cuda_fast_silu_grad(
+            x->mem_ptr, dout->mem_ptr, y ? y->mem_ptr : nullptr,
+            out->mem_ptr, out->num, dt, ddt, bwd_mode);
+    } else if (y) {
         cuda_fast_silu_mul(x->mem_ptr, y->mem_ptr, out->mem_ptr, out->num, dt);
     } else {
         cuda_fast_silu(x->mem_ptr, out->mem_ptr, out->num, dt);
