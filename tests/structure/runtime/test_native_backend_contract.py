@@ -3,6 +3,7 @@
 import os
 from pathlib import Path
 import subprocess
+import sys
 
 import pytest
 
@@ -10,10 +11,7 @@ import pytest
 SRC = Path(__file__).resolve().parents[3] / "src"
 
 
-@pytest.mark.parametrize("legacy_define", [[], ["-DCUDA=ACL"]])
-def test_backend_registry_validates_and_owns_its_callback_table(tmp_path, legacy_define):
-    source = tmp_path / "backend_registry_contract.cc"
-    source.write_text(r'''
+_CALLBACKS = r'''
 #include "runtime/backend.h"
 #include <cassert>
 #include <cstring>
@@ -60,6 +58,59 @@ BackendOps complete() {
     ops.host_callback = [](BackendStream, void (*)(void*), void*) { ++calls; };
     return ops;
 }
+}
+'''
+
+
+def test_corex_host_dispatch_matches_registered_factory(tmp_path):
+    source = tmp_path / "corex_dispatch.cc"
+    source.write_text(_CALLBACKS + r'''
+namespace jittor {
+BackendOps make_cpu_backend() { return complete(); }
+// Corex wraps the CUDA SDK callbacks. Supply a full table without a driver.
+BackendOps make_cuda_backend() {
+    auto ops = complete();
+    ops.id = BackendId::Cuda;
+    ops.name = "cuda";
+    return ops;
+}
+}
+int main() {
+    const auto factory = make_accelerator_backend();
+    assert(factory.id == BackendId::Corex);
+    const auto& ops = backend_ops(BackendId::Corex);
+    assert(ops.id == factory.id);
+    assert(accelerator_backend_id() == factory.id);
+    assert(&ops == &backend_registry().get(factory.id));
+    assert(ops.device_count == factory.device_count);
+    // A separately registered ID must still resolve its own table.
+    backend_registry().register_backend(make_cuda_backend());
+    assert(&backend_ops(BackendId::Cuda) == &backend_registry().get(BackendId::Cuda));
+    assert(&backend_ops(BackendId::Corex) == &ops);
+    assert(calls == 0);
+}
+''', encoding="utf-8")
+    executable = tmp_path / "corex_dispatch"
+    # Link just the host dispatch path, leaving device allocators and streams out.
+    runtime = SRC / "runtime"
+    strip_unused = "-Wl,-dead_strip" if sys.platform == "darwin" else "-Wl,--gc-sections"
+    result = subprocess.run([
+        os.environ.get("CXX", "g++"), "-std=c++14", "-DHAS_ACCELERATOR", "-DIS_COREX",
+        "-ffunction-sections", strip_unused, "-I", str(SRC), str(source),
+        str(runtime / "backend.cc"), str(runtime / "backend_registry.cc"),
+        str(runtime / "runtime.cc"), str(runtime / "launch_diagnostics.cc"),
+        str(runtime / "backends/accelerator.cc"),
+        str(SRC.parent / "backends/corex/runtime/corex_backend.cc"), "-o", str(executable),
+    ], capture_output=True, text=True, timeout=120)
+    assert result.returncode == 0, result.stdout + result.stderr
+    subprocess.run([str(executable)], check=True, timeout=10)
+
+
+@pytest.mark.parametrize("legacy_define", [[], ["-DCUDA=ACL"]])
+def test_backend_registry_validates_and_owns_its_callback_table(tmp_path, legacy_define):
+    source = tmp_path / "backend_registry_contract.cc"
+    source.write_text(_CALLBACKS + r'''
+namespace {
 template<class F> void invalid(F action) {
     bool rejected = false;
     try { action(); }

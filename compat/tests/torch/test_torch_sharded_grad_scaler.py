@@ -120,6 +120,30 @@ class TestShardedGradScaler(cu.JittorTestCase):
                 np.testing.assert_array_equal(p.numpy(), [1.])
                 self.assertEqual(scaler.get_scale(), 4.)
 
+    def test_failed_collective_blocks_update_after_a_finite_optimizer(self, device):
+        with forbid_backend_fallbacks(), _local_collective(device):
+            p, q = (torch.nn.Parameter(torch.ones(1, device=device)) for _ in range(2))
+            first = torch.optim.SGD([p], lr=.25)
+            second = torch.optim.SGD([q], lr=.25)
+            scaler = ShardedGradScaler(device, init_scale=8., growth_interval=1)
+            scaler.scale((p + q).sum()).backward()
+            scaler.step(first)
+            self.assertEqual(p.item(), .75)
+            work = mock.Mock()
+            work.wait.side_effect = RuntimeError("collective failed")
+            with mock.patch.object(torch.distributed, "all_reduce", return_value=work):
+                with self.assertRaisesRegex(RuntimeError, "collective failed"):
+                    scaler.step(second)
+            with self.assertRaisesRegex(RuntimeError, "synchronization failed"):
+                scaler.update()
+            self.assertEqual(scaler.get_scale(), 8.)
+            with self.assertRaisesRegex(RuntimeError, "synchronization failed"):
+                scaler.step(second)
+            with self.assertRaisesRegex(RuntimeError, "already been called"):
+                scaler.unscale_(second)
+            self.assertEqual(q.grad.item(), 1.)
+            self.assertEqual(q.item(), 1.)
+
     def test_empty_rank_still_collects_remote_overflow(self, device):
         class EmptyOptimizer:
             param_groups = [{"params": [], "grads": []}]

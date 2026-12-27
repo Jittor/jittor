@@ -282,6 +282,19 @@ class TestEagerSumVarStdMean:
 class TestEagerScalarBinaryAndTruediv:
     """Eager CUDA FP32 scalar binary ops and __truediv__/__rtruediv__."""
 
+    def test_reflected_float_reciprocal_overflow(self):
+        with torch.no_grad(), jt.flag_scope(use_cuda=1, cuda_kernel_math="strict",
+                                             async_execution=0, lazy_execution=1):
+            x = _cuda_f32([1e-40])
+            x.sync()
+            eager = 1e-40 / x
+            assert eager.is_finished
+            pending = _cuda_f32([1e-40, 0.0]).sum().reshape(1)
+            assert not pending.is_finished
+            lazy = 1e-40 / pending
+            assert np.isposinf(eager.item())
+            assert lazy.item() == eager.item()
+
     def test_scalar_binary_and_truediv_parity(self):
         rng = np.random.default_rng(307)
         a_np = rng.standard_normal((17,)).astype(np.float32)

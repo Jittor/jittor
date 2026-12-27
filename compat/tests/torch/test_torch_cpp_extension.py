@@ -30,6 +30,41 @@ class TestTorchCppExtensionArchFlags(unittest.TestCase):
         self.assertEqual(torch.compiled_with_cxx11_abi(), expected)
         self.assertEqual(torch._C._GLIBCXX_USE_CXX11_ABI, expected)
 
+    def test_setuptools_stamp_without_cuda_architecture(self):
+        from pathlib import Path
+        from jittor.compat.shim import NativeExtension, build, cpp_extension
+
+        inputs = (SimpleNamespace(flags=SimpleNamespace(cuda_archs=[])),
+                  SimpleNamespace(nvcc_flags=""))
+        config = dict(cpp_extension.cfg(), arch_flags=None, _arch_inputs=inputs)
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.dict(os.environ, {"JITTOR_TORCH_EXTENSIONS_DIR": tmp}), \
+                mock.patch.object(cpp_extension, "_CFG", config), \
+                mock.patch.object(build.subprocess, "run") as setup:
+            os.environ.pop("TORCH_CUDA_ARCH_LIST", None)
+            root = Path(tmp) / "project"
+            root.mkdir()
+            script = root / "setup.py"
+            src = root / "ext.cpp"
+            script.touch()
+            src.touch()
+            ext = NativeExtension(str(root), setup_py=str(script), sources=(str(src),))
+            output = root / "ext.so"
+            setup.side_effect = lambda *args, **kwargs: output.touch()
+            self.assertEqual(build.build_extension_dirs([ext]), [str(root)])
+            self.assertEqual(build.build_extension_dirs([ext]), [])
+            setup.assert_called_once()
+
+            # A metadata probe must not supply empty flags to a later nvcc command.
+            with self.assertRaisesRegex(RuntimeError, "cannot determine CUDA architecture"):
+                cpp_extension._arch_flags(config)
+            with mock.patch.dict(config, cc_path="another-compiler"):
+                self.assertTrue(build._needs_build(ext))
+            with mock.patch.dict(config, arch_flags=["-arch=compute_80"]):
+                self.assertTrue(build._needs_build(ext))
+            os.utime(src, (output.stat().st_mtime + 10,) * 2)
+            self.assertTrue(build._needs_build(ext))
+
     def test_uses_detected_jittor_archs(self):
         from jittor.compat.shim.cpp_extension import _cuda_arch_flags
 

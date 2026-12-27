@@ -32,6 +32,34 @@ def test_cpu_tensor_execution_uses_registered_allocator():
         np.testing.assert_array_equal((value + 1).numpy(), data * 3 + 8)
 
 
+def test_backend_dispatch_preserves_registry_identity_and_rejects_unknown_ids():
+    import jittor as jt
+    import jittor_utils
+
+    probe = jittor_utils.compile_module(r"""
+#pragma once
+#include "runtime/backend.h"
+#include <stdexcept>
+namespace jittor {
+// @pyjt(check_dispatch_tables)
+bool check_dispatch_tables() {
+    const auto accel = accelerator_backend_id();
+    for (auto id : {BackendId::Cpu, accel, BackendId::Cpu, accel}) {
+        const auto& ops = backend_ops(id);
+        if (ops.id != id || &ops != &backend_registry().get(id)) return false;
+    }
+    try {
+        backend_ops(static_cast<BackendId>(-1));
+    } catch (const std::out_of_range&) {
+        return true;
+    }
+    return false;
+}
+}
+""", jt.compiler.cc_flags)
+    assert probe.check_dispatch_tables()
+
+
 def test_unknown_backend_name_is_rejected():
     import jittor as jt
 

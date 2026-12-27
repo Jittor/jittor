@@ -14,6 +14,7 @@ from ...types import _PYTHON_SCALAR_DTYPES, _make_cpu_resident, _make_cuda_resid
 from ....stub_policy import degraded as _degraded, unimplemented as _unimplemented
 from ..core import _promote_pair
 from . import interleaved_rope
+from .arithmetic import _half_scalar_product, _scaled_add_operands
 
 _owner = import_module(__package__)
 _NativeVar = _owner.jt.Var
@@ -641,7 +642,9 @@ def _copy_detached_storage(self, value, *, fresh_result=False, fresh_basic_resul
     in_barrier = bool(getattr(_GRAPH_REPLAY_STATE, "stack", ()))
     entry_id = _CAPTURE_BARRIER_ENTRY_ID() if in_barrier else None
     capture_local = (not in_barrier) or (entry_id is not None and self.id > entry_id)
-    if self._mem_ptr_now:
+    # Only replay needs an early attempt, so a graph-local write can avoid
+    # the barrier. Otherwise probe once below, after storage is ready.
+    if in_barrier and self._mem_ptr_now:
         if (self.numel() and not _OPTIMIZER_WRITES[0] and not _step_capture.tracing()
                 and capture_local
                 and _owner.jt.core._try_ordered_unaliased_inplace(self, value)):
@@ -768,24 +771,24 @@ def _ip(self, value, preserve_storage=False, *, fresh_result=False, fresh_basic_
     return self
 
 
+@_owner.no_grad()
 def _optimizer_update(self, value):
     # Optimizers write values without building an autograd edge. Reuse the
     # same storage, pending-reader and version rules as public in-place ops.
-    with _owner.jt.no_grad():
-        if (_OPTIMIZER_WRITES[0] and isinstance(value, _NativeVar)
-                and self._mem_ptr_now and self._mem_ptr_now == value._mem_ptr_now
-                and self.shape == value.shape and self.dtype == value.dtype
-                and self._storage_is_contiguous() and value._storage_is_contiguous()):
-            from jittor._runtime import step_capture
-            if not step_capture.active():
-                # Fused optimizers have already written into these buffers.
-                # The group scope resolved their readers and all RHS outputs;
-                # do not materialize each output again through the generic
-                # view-write path. The native store still validates aliases
-                # and advances their shared mutation/version bookkeeping.
-                self._copy_into(value, False)
-                return self
-        return _ip(self, value, preserve_storage=True)
+    if (_OPTIMIZER_WRITES[0] and isinstance(value, _NativeVar)
+            and self._mem_ptr_now and self._mem_ptr_now == value._mem_ptr_now
+            and self.shape == value.shape and self.dtype == value.dtype
+            and self._storage_is_contiguous() and value._storage_is_contiguous()):
+        from jittor._runtime import step_capture
+        if not step_capture.active():
+            # Fused optimizers have already written into these buffers.
+            # The group scope resolved their readers and all RHS outputs;
+            # do not materialize each output again through the generic
+            # view-write path. The native store still validates aliases
+            # and advances their shared mutation/version bookkeeping.
+            self._copy_into(value, False)
+            return self
+    return _ip(self, value, preserve_storage=True)
 
 
 class _CopyGradAnchor(_owner.jt.Function):
@@ -1342,6 +1345,8 @@ class _Storage:
 
 
 def _dense_arithmetic_operand(other):
+    if isinstance(other, _NativeVar):
+        return other
     from ..numerical.sparse import _SparseCOO
     return other.to_dense() if isinstance(other, _SparseCOO) else other
 
@@ -1354,7 +1359,7 @@ def _add(input, other, *, alpha=1, out=None):
     _native = _context.state["tensor_native_api"]
     _native_add = _native['_native_add']
     if alpha != 1:
-        other = other * alpha
+        input, other = _scaled_add_operands(input, other, alpha)
     result = _native_add(input, other)
     if out is not None:
         return _owner._assign_out(out, result)
@@ -1367,11 +1372,11 @@ def _sub(input, other, *, alpha=1, out=None):
     if _preserve_autocast_arithmetic():
         with _owner.jt.flag_scope(amp_reg=_owner.jt.amp_flags.disabled):
             if alpha != 1:
-                other = other * alpha
+                input, other = _scaled_add_operands(input, other, alpha)
             result = input - other
     else:
         if alpha != 1:
-            other = other * alpha
+            input, other = _scaled_add_operands(input, other, alpha)
         result = input - other
     if out is not None:
         return _owner._assign_out(out, result)
@@ -3235,6 +3240,15 @@ def _promoting_binary(self, other, opname, reflected):
                 if autocast_dtype() is None and _own_dtype_name(out, native_api) != da:
                     out = out.cast(da)
             return out
+        # The CPU reduced-float mul kernel reads a scalar RHS in FP32.
+        # Keep the tensor edge (including its gradient), and round only the
+        # product. A scalar LHS or a CUDA device scalar follows promotion.
+        if (opname == '__mul__' and not self_scalar and other_scalar
+                and da == "float16" and db == "float32"
+                and not self_cuda and not other_cuda and _device(self).type == "cpu"):
+            if not _owner.jt.flags.no_grad and not other.is_stop_grad():
+                return _half_scalar_product(self, other)
+            return _binary_native(opname, self.float32(), other, native_api).cast(da)
         # `result_type`, not `_promote_pair`: a 0-dim operand promotes only
         # from a higher category, so half_tensor * tensor(2.0) stays half.
         res = _owner._dtype_to_str(g.result_type(self, other))
@@ -3644,12 +3658,16 @@ def _tensor_rsub(self, other):
 def _cuda_scalar_multiply(self, other):
     """Torch CUDA half scalar opmath, without changing native arithmetic.
 
-    A Python float keeps the Tensor's result dtype, but the CUDA coefficient
+    A Python number keeps the Tensor's result dtype, but the CUDA coefficient
     is FP32. Native mixed-half codegen otherwise narrows that coefficient
     before multiplying, changing both the output and its input derivative.
     """
-    if type(other) is not float:
+    if self.placement_backend == 0:
         return None
+    if type(other) is int:
+        if not -(1 << 63) <= other < (1 << 64):
+            return None
+        other = float(other)
     if not self.__dict__:
         product = _owner.jt.core._cuda_half_scalar_product(self, other)
         if product is not None:
@@ -3810,7 +3828,8 @@ def _silu_mul(left, right):
 
 def _tensor_mul(self, other):
     other_is_var = isinstance(other, _NativeVar)
-    has_tags = bool(self.__dict__) or (other_is_var and bool(other.__dict__))
+    # The fusion offers and product tags below require two tensor operands.
+    has_tags = other_is_var and (bool(self.__dict__) or bool(other.__dict__))
     if has_tags:
         gated = _split_silu_mul(self, other)
         if gated is not None:
@@ -3824,7 +3843,7 @@ def _tensor_mul(self, other):
         gated = _pointwise_sigmoid_mul(self, other)
         if gated is not None:
             return gated
-    if type(other) is float:
+    if type(other) in (int, float):
         scalar = _cuda_scalar_multiply(self, other)
         if scalar is not None:
             return scalar
@@ -3849,7 +3868,7 @@ def _tensor_mul(self, other):
 
 def _tensor_rmul(self, other):
     other_is_var = isinstance(other, _NativeVar)
-    has_tags = bool(self.__dict__) or (other_is_var and bool(other.__dict__))
+    has_tags = other_is_var and (bool(self.__dict__) or bool(other.__dict__))
     if has_tags:
         gated = _split_silu_mul(other, self)
         if gated is not None:
@@ -3863,7 +3882,7 @@ def _tensor_rmul(self, other):
         gated = _pointwise_sigmoid_mul(other, self)
         if gated is not None:
             return gated
-    if type(other) is float:
+    if type(other) in (int, float):
         scalar = _cuda_scalar_multiply(self, other)
         if scalar is not None:
             return scalar
@@ -4223,13 +4242,8 @@ def _inplace_add_sub(self, other, alpha, subtract=False):
             raise OverflowError("alpha is outside the integer scalar range")
         value = self + (other if alpha else False)
     else:
-        scaled_other = other
-        if isinstance(other, _NativeVar):
-            namespace = get_install_context(_owner.jt).target_namespace
-            common = _owner._dtype_to_str(namespace.result_type(self, other))
-            if common is not None and _jittor_dtype_name(other.dtype) != common:
-                scaled_other = other.cast(common)
-        value = self - scaled_other * alpha if subtract else self + scaled_other * alpha
+        left, scaled_other = _scaled_add_operands(self, other, alpha, inplace=True)
+        value = left - scaled_other if subtract else left + scaled_other
     return _write_inplace_arithmetic_result(self, value, fresh_result=True)
 
 

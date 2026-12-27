@@ -476,6 +476,39 @@ void restore_construction_placement(PyObject* previous) {
 
 TensorPlacement frontend_placement_request() { return selected_placement(); }
 
+PyObject* try_enter_device_scope_like(PyObject* reference, PyObject* prefer_reference) {
+    if (!PyBool_Check(prefer_reference) ||
+        !is_canonical_plain_torch_type(Py_TYPE(reference), /*allow_param_and_buffer=*/true) ||
+        !PyObject_TypeCheck(reference, &PyjtVarHolder.ht_type) ||
+        !GET_INITED_FLAG(VarHolder, 1, reference))
+        Py_RETURN_NOTIMPLEMENTED;
+    auto* holder = GET_RAW_PTR(VarHolder, reference);
+    if (!holder->var) Py_RETURN_NOTIMPLEMENTED;
+    if (prefer_reference == Py_False && selected_placement().explicit_backend)
+        Py_RETURN_NONE;
+
+    int device = holder->device_id();
+    if (device >= 0 && device != current_device()) Py_RETURN_NOTIMPLEMENTED;
+    int backend = holder->placement_backend();
+    if (backend < 0) Py_RETURN_NONE;
+    if (device < 0) device = 0;
+
+    // Allocate the pair before changing either placement. The existing
+    // Python exit path restores construction first, then the context.
+    PyObjHolder saved;
+    saved.obj = PyTuple_New(2);
+    if (!saved.obj) return nullptr;
+    PyObject* token = set_tensor_placement_context(backend, device);
+    PyTuple_SET_ITEM(saved.obj, 0, token);
+    try {
+        PyTuple_SET_ITEM(saved.obj, 1, set_construction_placement(backend, device));
+    } catch (...) {
+        reset_tensor_placement_context(token);
+        throw;
+    }
+    return saved.release();
+}
+
 PyObject* current_tensor_placement_request() {
     TensorPlacement placement = selected_placement();
     if (!placement.explicit_backend) Py_RETURN_NONE;

@@ -59,6 +59,10 @@ enum class BackendOpSlot : uint16_t {
     Pad4d,
     Dot,
     LinalgPair,
+    Sdpa,
+    Diag,
+    GroupNorm,
+    Cross,
     kCount
 };
 

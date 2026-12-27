@@ -1121,11 +1121,14 @@ def _cublaslt_regime(rows, cin, cout, dtype, capture=False, act=""):
 
 
 def _special_regime(rows, cin, cout, dtype, act=""):
-    if not act and 1 <= rows <= 4 and cout >= 64 and cin >= 64:
-        if dtype == "float32" and (cin % 4) == 0:
+    if not act and cout >= 64 and cin >= 64:
+        if 1 <= rows <= 4 and dtype == "float32" and (cin % 4) == 0:
             return "gemv_f32"
         if dtype in ("float16", "bfloat16") and (cin % 8) == 0:
-            return "gemv_16f"
+            if 1 <= rows <= 16:
+                return "gemv_16f"
+            if 17 <= rows <= 32 and cin <= 4096 and cout >= 2048:
+                return "gemv_16f_m32"
     if (dtype == "float32" and act in ("", "relu")
             and 1 <= cin <= 8 and 16 <= cout <= 512 and rows >= 1024):
         return "tiny_k_vec4" if (cout % 4) == 0 else "tiny_k"
@@ -1152,13 +1155,15 @@ def _compiled_source(special, lt_regime, cin, cout, dtype, act=""):
     if (((reinterpret_cast<uintptr_t>(in0_p) & 15u) == 0)
         && ((reinterpret_cast<uintptr_t>(in1_p) & 15u) == 0)) {{
         const int nrows = in0->num / {cin};
-        jittor::cuda_fast_gemv_f32(
-            reinterpret_cast<const float*>(in0_p),
-            reinterpret_cast<const float*>(in1_p),
-            reinterpret_cast<const float*>(in2_p),
-            reinterpret_cast<float*>(out0_p),
-            nrows, {cout}, {cin}, (void*)cudaStreamPerThread);
-        return;
+        if (nrows >= 1 && nrows <= 4) {{
+            jittor::cuda_fast_gemv_f32(
+                reinterpret_cast<const float*>(in0_p),
+                reinterpret_cast<const float*>(in1_p),
+                reinterpret_cast<const float*>(in2_p),
+                reinterpret_cast<float*>(out0_p),
+                nrows, {cout}, {cin}, (void*)cudaStreamPerThread);
+            return;
+        }}
     }}
     """ + body
     if special == "gemv_16f":
@@ -1167,10 +1172,46 @@ def _compiled_source(special, lt_regime, cin, cout, dtype, act=""):
     if (((reinterpret_cast<uintptr_t>(in0_p) & 15u) == 0)
         && ((reinterpret_cast<uintptr_t>(in1_p) & 15u) == 0)) {{
         const int nrows = in0->num / {cin};
-        jittor::cuda_fast_gemv_16f_bias(
-            in0_p, in1_p, in2_p, out0_p,
-            nrows, {cout}, {cin}, {is_bf16}, 0, (void*)cudaStreamPerThread);
-        return;
+        if (nrows >= 1 && nrows <= 16) {{
+            jittor::cuda_fast_gemv_16f_bias(
+                in0_p, in1_p, in2_p, out0_p,
+                nrows, {cout}, {cin}, {is_bf16}, 0, (void*)cudaStreamPerThread);
+            return;
+        }}
+    }}
+    """ + body
+    if special == "gemv_16f_m32":
+        is_bf16 = 1 if dtype == "bfloat16" else 0
+        return f"""
+    if (((reinterpret_cast<uintptr_t>(in0_p) & 15u) == 0)
+        && ((reinterpret_cast<uintptr_t>(in1_p) & 15u) == 0)) {{
+        const int nrows = in0->num / {cin};
+        if (nrows >= 1 && nrows <= 32) {{
+            bool _jt_ok = (nrows <= 16);
+            if (!_jt_ok) {{
+                static int _jt_sm_maj[64] = {{}};
+                int _jt_dev = 0;
+                if (cudaGetDevice(&_jt_dev) == cudaSuccess && _jt_dev >= 0 && _jt_dev < 64) {{
+                    int _jt_maj = _jt_sm_maj[_jt_dev];
+                    if (_jt_maj == 0) {{
+                        int _attr = 0;
+                        if (cudaDeviceGetAttribute(&_attr, cudaDevAttrComputeCapabilityMajor, _jt_dev) == cudaSuccess) {{
+                            _jt_maj = _attr > 0 ? _attr : -1;
+                            _jt_sm_maj[_jt_dev] = _jt_maj;
+                        }} else {{
+                            cudaGetLastError();
+                        }}
+                    }}
+                    _jt_ok = (_jt_maj >= 8);
+                }}
+            }}
+            if (_jt_ok) {{
+                jittor::cuda_fast_gemv_16f_bias(
+                    in0_p, in1_p, in2_p, out0_p,
+                    nrows, {cout}, {cin}, {is_bf16}, 0, (void*)cudaStreamPerThread);
+                return;
+            }}
+        }}
     }}
     """ + body
     relu_flag = "true" if act == "relu" else "false"
@@ -1467,17 +1508,20 @@ def _compiled_cublaslt(lt_regime, cin, cout, dtype, act="", *, bf16_training=Fal
         # reduction gives the FP32-output GEMM a better decomposition.
         wide_product = f"""
     const int64_t total = (int64_t)rows * cout;
-    auto launch_wide = [&](void* product) {{
-        cublasHandle_t h = jittor::cublas_bind_stream();
+    auto launch_wide = [&](cublasHandle_t h, void* product) {{
         cublasMath_t prev_math = CUBLAS_DEFAULT_MATH;
-        CHECK(cublasGetMathMode(h, &prev_math) == CUBLAS_STATUS_SUCCESS);
+        auto mstatus = cublasGetMathMode(h, &prev_math);
+        if (mstatus != CUBLAS_STATUS_SUCCESS) return mstatus;
         const auto math = static_cast<cublasMath_t>(
             CUBLAS_DEFAULT_MATH | CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION);
-        CHECK(cublasSetMathMode(h, math) == CUBLAS_STATUS_SUCCESS);
+        mstatus = cublasSetMathMode(h, math);
+        if (mstatus != CUBLAS_STATUS_SUCCESS) return mstatus;
         auto status = cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, cout, rows, cin, &alpha,
                                    in1_p, {ct}, cin, in0_p, {ct}, cin, &beta, product,
                                    CUDA_R_32F, cout, compute, CUBLAS_GEMM_DEFAULT);
-        CHECK(cublasSetMathMode(h, prev_math) == CUBLAS_STATUS_SUCCESS);
+        auto rstatus = cublasSetMathMode(h, prev_math);
+        if (status == CUBLAS_STATUS_SUCCESS && rstatus != CUBLAS_STATUS_SUCCESS)
+            return rstatus;
         if (status == CUBLAS_STATUS_SUCCESS) {{
             int blocks = std::min<int64_t>((total + 255) / 256, 65535);
             {round_bias_kernel}<<<blocks, 256>>>(static_cast<const float*>(product),
@@ -1489,11 +1533,11 @@ def _compiled_cublaslt(lt_regime, cin, cout, dtype, act="", *, bf16_training=Fal
         if probe_wide_flag:
             use_wide = "total * sizeof(float) <= wsize"
             probe_wide = """
-            if (index == candidates.size()) return launch_wide(ws);
+            if (index == candidates.size()) return launch_wide(wide_h, ws);
 """
         fallback = """
         JtLtWorkspace product(total * sizeof(float));
-        CHECK(launch_wide(product.ptr) == CUBLAS_STATUS_SUCCESS);
+        CHECK(launch_wide(jittor::cublas_bind_stream(), product.ptr) == CUBLAS_STATUS_SUCCESS);
 """
     else:
         fallback = f"""
@@ -1710,6 +1754,8 @@ def _compiled_cublaslt(lt_regime, cin, cout, dtype, act="", *, bf16_training=Fal
             {nn_candidates}
             {post_act_candidates}
             {deep_dot_plans}
+            cublasHandle_t wide_h = ({use_wide}) ? jittor::cublas_bind_stream() : nullptr;
+            (void)wide_h;
             size_t selected = jt_lt_tune(candidates.size() + ({use_wide}), [&](size_t index) {{
                 {probe_wide}
                 const auto& candidate = candidates[index];
@@ -2679,8 +2725,13 @@ def lt_linear_capture_cuda(x, weight):
     # cublas_matmul_op.cc's short_gemm tuning so eager and capture select the
     # exact same cuBLASLt plan while still offering fused activation epilogues.
     product = rows * cin * cout
+    use_shared_small_gemv = (
+        (cin % 8) == 0 and cin >= 64 and cout >= 64
+        and (rows <= 16 or (rows <= 32 and cin <= 4096 and cout >= 2048))
+    )
     use_shared_bf16_short_gemm = (
-        dtype == "bfloat16" and 8 <= rows <= 16384 and cout >= 1024
+        use_shared_small_gemv
+        or (dtype == "bfloat16" and 8 <= rows <= 16384 and cout >= 1024)
     )
     min_rows = 8 if use_shared_bf16_short_gemm else 16
     if rows < min_rows or min(cin, cout) < 128 or product < (1 << 25):

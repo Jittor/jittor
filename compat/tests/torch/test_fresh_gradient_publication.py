@@ -113,3 +113,25 @@ def test_custom_gradient_accessors_keep_their_python_protocol(device, monkeypatc
         assert events
     optimizer.step()
     np.testing.assert_array_equal(_array(parameter), [.75, 1.5])
+
+
+@pytest.mark.parametrize("clear_first", [False, True])
+def test_disconnected_optimizer_keeps_its_slot_during_fresh_backward(device, clear_first):
+    first, left = _prepared(device)
+    second, right = _prepared(device)
+    first.grad = torch.ones_like(first)
+    second.grad = torch.ones_like(second)
+    if clear_first:
+        left.zero_grad(set_to_none=True)
+    right.zero_grad(set_to_none=True)
+    previous = first.grad
+    decisions, observer = _observe()
+    with observer:
+        second.square().sum().backward()
+    assert decisions == [False, True]
+    assert first.grad is previous
+    assert left.param_groups[0]["grads"][0] is previous
+    if previous is not None:
+        np.testing.assert_array_equal(_array(previous), [1., 1.])
+    assert right.param_groups[0]["grads"][0] is second.grad
+    np.testing.assert_array_equal(_array(second.grad), [2., 4.])

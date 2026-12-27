@@ -3,7 +3,7 @@
 import collections as _collections
 import operator as _operator
 from jittor_core import Var
-from .._runtime.dispatch import backend_op, select_kernel
+from .._runtime.dispatch import backend_op, select_kernel, try_dispatch
 
 _BACKEND_ORDER = backend_op("order")
 _BACKEND_UNIQUE = backend_op("unique")
@@ -21,12 +21,12 @@ def sort(input, dim=-1, descending=False, stable=False):
     ``stable=True`` preserves the input order of equal keys on CPU and CUDA.
     The default keeps the existing, potentially unstable ordering.
     '''
-    import jittor as jt
     if not stable and isinstance(input, Var) and input.ndim > 0:
         d = dim if dim >= 0 else dim + input.ndim
         res = _try_backend_order(input, d, 0, descending, 3, False)
         if res is not None:
             return res
+    import jittor as jt
     index, value = jt.argsort(input, dim, descending, stable=stable)
     return value, index
 
@@ -51,7 +51,6 @@ def median(x, dim=None, keepdim=False, keepdims=False):
     keepdim = keepdim or keepdims
     full_reduction = dim is None
     orig_x = x
-    from .._runtime.dispatch import try_dispatch
     if full_reduction:
         if isinstance(x, Var) and 0 < x.numel() <= 2048:
             res = _try_backend_order(x.reshape(-1), 0, 0, False, 2, False)
@@ -69,19 +68,19 @@ def median(x, dim=None, keepdim=False, keepdims=False):
             f"median(): dimension out of range (expected to be in range of "
             f"[-{x.ndim}, {x.ndim - 1}], but got {requested_dim})"
         )
-    fast_m = try_dispatch("tensor.median", orig_x if full_reduction else x, None if full_reduction else dim, False if full_reduction else keepdim)
-    if fast_m is not None:
-        if full_reduction:
-            return _apply_tied_median_grad(orig_x, fast_m, keepdim)
-        v = fast_m[0]
-        if x.ndim == 1 and not keepdim:
-            return v.reshape(())
-        return v
     res = _try_backend_order(x, dim, 0, False, 2, keepdim)
     if res is not None:
         v = res[0]
         if full_reduction:
             return _apply_tied_median_grad(orig_x, v, keepdim)
+        if x.ndim == 1 and not keepdim:
+            return v.reshape(())
+        return v
+    fast_m = try_dispatch("tensor.median", orig_x if full_reduction else x, None if full_reduction else dim, False if full_reduction else keepdim)
+    if fast_m is not None:
+        if full_reduction:
+            return _apply_tied_median_grad(orig_x, fast_m, keepdim)
+        v = fast_m[0]
         if x.ndim == 1 and not keepdim:
             return v.reshape(())
         return v
@@ -145,19 +144,17 @@ def unique(
         >>> jittor.unique(jittor.array([[1, 3], [1, 3]]), dim=0)
             jt.Var([[1 3]], dtype=int32)
     '''
-    from jittor.backends.cuda.kernels.misc import tensor_ops as _cuda_tensor_ops
-    import jittor as jt
-
-    if dim is None and isinstance(input, Var) and 0 < input.numel() <= 2147483647:
-        from .._runtime.dispatch import try_dispatch
-        fast_u = try_dispatch("tensor.unique", input, bool(sorted), bool(return_inverse), bool(return_counts), dim)
-        if fast_u is not None:
-            return fast_u
     if (dim is None and not return_inverse and not return_counts
             and isinstance(input, Var) and 0 <= input.numel() <= 2147483647):
         res = _BACKEND_UNIQUE(input)
         if res is not None:
             return res
+    if dim is None and isinstance(input, Var) and 0 < input.numel() <= 2147483647:
+        fast_u = try_dispatch("tensor.unique", input, bool(sorted), bool(return_inverse), bool(return_counts), dim)
+        if fast_u is not None:
+            return fast_u
+    from jittor.backends.cuda.kernels.misc import tensor_ops as _cuda_tensor_ops
+    import jittor as jt
 
     # One implementation, every dtype, both devices. There used to be four
     # arms here: the native int32 CUDA kernel; "cast to int32 and recurse" for
@@ -476,26 +473,25 @@ _KthValueResult = _collections.namedtuple("kthvalue", ["values", "indices"])
 
 
 def kthvalue(input, k, dim=None, keepdim=False, keepdims=False):
-    import jittor as jt
     keepdim = keepdim or keepdims
     if dim is None:
         dim = -1
-    if dim<0:
-        dim+=input.ndim
+    if dim < 0:
+        dim += input.ndim
     if 1 <= k <= int(input.shape[dim]):
-        from .._runtime.dispatch import try_dispatch
-        fast_k = try_dispatch("tensor.kthvalue", input, int(k), int(dim), bool(keepdim))
-        if fast_k is not None:
-            v, idx = fast_k
-            if input.ndim == 1 and not keepdim:
-                return _KthValueResult(v.reshape(()), idx.reshape(()))
-            return _KthValueResult(v, idx)
         res = _try_backend_order(input, dim, k, False, 1, keepdim)
         if res is not None:
             v, idx = res
             if input.ndim == 1 and not keepdim:
                 return _KthValueResult(v.reshape(()), idx.reshape(()))
             return _KthValueResult(v, idx)
+        fast_k = try_dispatch("tensor.kthvalue", input, int(k), int(dim), bool(keepdim))
+        if fast_k is not None:
+            v, idx = fast_k
+            if input.ndim == 1 and not keepdim:
+                return _KthValueResult(v.reshape(()), idx.reshape(()))
+            return _KthValueResult(v, idx)
+    import jittor as jt
     # native jt.argsort returns (index, values); the torch_compat layer overrides
     # the module-level argsort to torch's indices-only. Handle both.
     sorter = select_kernel("misc.kthvalue_argsort", input)

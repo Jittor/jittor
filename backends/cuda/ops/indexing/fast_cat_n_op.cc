@@ -3,6 +3,7 @@
 // This file is subject to the terms and conditions defined in
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
+#include <limits>
 #include "ops/indexing/fast_cat_n_op.h"
 #include "core/var.h"
 #include "core/var_slices.h"
@@ -79,8 +80,8 @@ FastCatNOp::FastCatNOp(vector<Var*>&& tensors, int dim)
 FastCatNOp::FastCatNOp(vector<Var*>&& tensors, int dim, bool is_stack)
     : tensors(tensors), out(nullptr), dim(dim), is_stack(is_stack) {
     USER_CHECK(accelerator_backend_id() == BackendId::Cuda) << "fast_cat_n requires CUDA";
-    USER_CHECK(this->tensors.size() >= 2)
-        << "fast_cat_n supports >= 2 inputs, got " << this->tensors.size();
+    USER_CHECK(this->tensors.size() >= 2 && this->tensors.size() <= INT_MAX)
+        << "fast_cat_n requires 2..INT_MAX inputs, got " << this->tensors.size();
     auto dtype = this->tensors[0]->dtype();
     for (auto* v : this->tensors) {
         USER_CHECK(v->dtype() == dtype) << "fast_cat_n requires matching dtypes";
@@ -186,42 +187,33 @@ VarPtr FastCatNOp::grad(Var* out, Var* dout, Var* v, int v_index) {
 
 void FastCatNOp::infer_shape() {
     const auto& first = tensors[0]->shape;
-    int nd = (int)first.size();
-    if (is_stack) {
-        int out_nd = nd + 1;
-        int d = dim < 0 ? dim + out_nd : dim;
-        USER_CHECK(d >= 0 && d < out_nd) << "fast_cat_n stack dim out of range: " << dim;
-        dim = d;
-        for (auto* v : tensors) {
-            USER_CHECK((int)v->shape.size() == nd) << "fast_cat_n stack rank mismatch";
-            for (int i = 0; i < nd; ++i) {
-                USER_CHECK(v->shape[i] == first[i])
-                    << "fast_cat_n stack shape mismatch at axis " << i;
-            }
-        }
-        NanoVector shape;
-        for (int i = 0; i < d; ++i) shape.push_back_check_overflow(first[i]);
-        shape.push_back_check_overflow(static_cast<int64>(tensors.size()));
-        for (int i = d; i < nd; ++i) shape.push_back_check_overflow(first[i]);
-        out->set_shape(shape);
-        return;
-    }
-    USER_CHECK(nd > 0) << "fast_cat_n requires non-zero rank";
-    int d = dim < 0 ? dim + nd : dim;
-    USER_CHECK(d >= 0 && d < nd) << "fast_cat_n dim out of range: " << dim;
-    dim = d;
-    int64 extent = 0;
+    const int nd = static_cast<int>(first.size());
+    const int out_nd = nd + (is_stack ? 1 : 0);
+    if (dim < 0) dim += out_nd;
+    USER_CHECK(dim >= 0 && dim < out_nd) << "fast_cat_n dim out of range: " << dim;
+    int64_t extent = 0;
     for (auto* v : tensors) {
-        USER_CHECK((int)v->shape.size() == nd) << "fast_cat_n rank mismatch";
+        USER_CHECK(static_cast<int>(v->shape.size()) == nd) << "fast_cat_n rank mismatch";
         for (int i = 0; i < nd; ++i) {
-            USER_CHECK(i == d || v->shape[i] == first[i])
+            USER_CHECK((!is_stack && i == dim) || v->shape[i] == first[i])
                 << "fast_cat_n shape mismatch at axis " << i;
         }
-        extent += v->shape[d];
+        const int64_t width = is_stack ? 1 : v->shape[dim];
+        USER_CHECK(width >= 0 && extent <= INT64_MAX - width)
+            << "fast_cat_n output dimension overflow";
+        extent += width;
     }
     NanoVector shape;
-    for (int i = 0; i < nd; ++i)
-        shape.push_back_check_overflow(i == d ? extent : first[i]);
+    int64_t total = 1;
+    for (int i = 0; i < out_nd; ++i) {
+        const int64_t size = i == dim ? extent : first[i - (is_stack && i > dim)];
+        USER_CHECK(fast_checked_mul_nonneg_i64(total, size, total))
+            << "fast_cat_n output element count overflow";
+        shape.push_back_check_overflow(size);
+    }
+    int64_t bytes;
+    USER_CHECK(fast_checked_mul_nonneg_i64(total, tensors[0]->dsize(), bytes))
+        << "fast_cat_n output byte size overflow";
     out->set_shape(shape);
 }
 

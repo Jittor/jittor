@@ -34,9 +34,9 @@ def _ready(t):
         ((16, 512), 1),
         ((4, 32, 16), 1),   # strided inner > 1
         ((8, 16, 4), 0),    # outer == 1, inner > 1
-        ((4, 2048), 1),     # outer < 8, dim_size > 256 -> declines eager to FastScanOp
-        ((8, 2048), 1),     # exact eager cutoff
-        ((8, 2049), 1),     # above eager cutoff -> FastScanOp
+        ((4, 2048), 1),
+        ((8, 2048), 1),
+        ((8, 2049), 1),
     ],
 )
 def test_eager_cumsum_and_cumprod_16f_f32_parity(dtype, shape, dim):
@@ -48,11 +48,6 @@ def test_eager_cumsum_and_cumprod_16f_f32_parity(dtype, shape, dim):
     xp = _ready(torch.tensor(x_prod_np, device="cuda", dtype=dtype))
 
     norm_dim = dim if dim >= 0 else len(shape) + dim
-    outer = int(np.prod(shape[:norm_dim])) if norm_dim > 0 else 1
-    dim_size = shape[norm_dim]
-    inner = int(np.prod(shape[norm_dim + 1:])) if norm_dim + 1 < len(shape) else 1
-    expect_eager = (dim_size <= 2048) and not (inner == 1 and outer < 8 and dim_size > 256)
-
     rtol = 1e-4 if dtype == torch.float32 else (5e-3 if dtype == torch.float16 else 2.5e-2)
     atol = 1e-4 if dtype == torch.float32 else (5e-3 if dtype == torch.float16 else 2.5e-2)
 
@@ -62,15 +57,14 @@ def test_eager_cumsum_and_cumprod_16f_f32_parity(dtype, shape, dim):
         jys = jt.cumsum(xs, dim=dim)
         jyp = jt.cumprod(xp, dim=dim)
 
-    expect_eager_torch_cumprod = expect_eager and not (inner == 1 and dim_size > 256)
-    for name, out, exp_fin in (
-        ("torch.cumsum", ys, expect_eager),
-        ("torch.cumprod", yp, expect_eager_torch_cumprod),
-        ("jt.cumsum", jys, expect_eager),
-        ("jt.cumprod", jyp, expect_eager),
+    # The unified CUDA scan handles every tested width directly for ready
+    # inputs, including long rows formerly excluded by the eager binding.
+    for name, out in (
+        ("torch.cumsum", ys), ("torch.cumprod", yp),
+        ("jt.cumsum", jys), ("jt.cumprod", jyp),
     ):
         assert out.dtype == dtype, f"{name} dtype mismatch"
-        assert out.is_finished is exp_fin, f"{name} shape={shape} dim={dim} expect_eager={exp_fin}"
+        assert out.is_finished, f"{name} shape={shape} dim={dim}"
 
     ref_s = np.cumsum(xs.float().cpu().numpy(), axis=norm_dim)
     ref_p = np.cumprod(xp.float().cpu().numpy(), axis=norm_dim)
@@ -126,14 +120,14 @@ def test_cumprod_zeros_negatives_and_autograd_preserved(dtype):
 def test_cumprod_respects_custom_override_and_flags():
     x = _ready(torch.ones((8, 16), device="cuda", dtype=torch.bfloat16))
     with torch.no_grad():
-        assert jt.core._cuda_eager_scan(x, 1, True) is not None
+        assert torch.cumprod(x, dim=1).is_finished
         # keep_graph / profiler_enable / amp_reg must decline eager 16f scan
         for flag_name in ("keep_graph", "profiler_enable", "amp_reg"):
             prev = getattr(jt.flags, flag_name)
             try:
                 setattr(jt.flags, flag_name, 1)
-                assert jt.core._cuda_eager_scan(x, 1, True) is None
-                assert jt.core._cuda_eager_scan(x, 1, False) is None
+                assert not torch.cumprod(x, dim=1).is_finished
+                assert not torch.cumsum(x, dim=1).is_finished
             finally:
                 setattr(jt.flags, flag_name, prev)
 
@@ -233,20 +227,10 @@ def test_pending_dispatch_fusion_and_boundary_guards():
         x = _ready(torch.full((4, 32), 1.02, device="cuda", dtype=dtype))
         xp = x + 0.0
         assert not xp.is_finished
-        from unittest import mock
-        from jittor.ops import scan as jt_scan
         with torch.no_grad():
-            jt_scan._ensure_scan_bindings()
-            orig_fs = jt_scan._BACKEND_SCAN
-            fs_hits = []
-            def spy_fs(*a, **kw):
-                out = orig_fs(*a, **kw)
-                fs_hits.append(out is not None)
-                return out
-            with mock.patch.object(jt_scan, "_BACKEND_SCAN", side_effect=spy_fs):
-                yp = torch.cumprod(xp, dim=1)
+            yp = torch.cumprod(xp, dim=1)
             assert not yp.is_finished
-            assert fs_hits == [True], f"expected pending {dtype} cumprod to hit _BACKEND_SCAN (FastScanOp), got {fs_hits}"
+            assert yp._producer_name() == "fast_scan"
             yr = torch.cumprod(x, dim=1)
             assert yr.is_finished
             np.testing.assert_allclose(yp.float().cpu().numpy(), yr.float().cpu().numpy(), rtol=2e-2, atol=2e-2)
@@ -277,9 +261,9 @@ def test_pending_dispatch_fusion_and_boundary_guards():
                 torch.cumprod(e1, dim=bad_dim)
         x_sm = _ready(torch.full((4, 16), 1.02, device="cuda", dtype=torch.bfloat16))
         with jt.flag_scope(keep_graph=1):
-            assert jt.core._cuda_eager_scan(x_sm, 1, True) is None
+            assert not torch.cumprod(x_sm, dim=1).is_finished
         with jt.flag_scope(profiler_enable=1):
-            assert jt.core._cuda_eager_scan(x_sm, 1, True) is None
+            assert not torch.cumprod(x_sm, dim=1).is_finished
         del sc, e1, e2, x_sm, x_nc, y_nc, y_c, x, xp, yp, yr, xg, yg
     jt.sync_all(True)
     jt.gc()

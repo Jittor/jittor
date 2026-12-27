@@ -1672,4 +1672,192 @@ int cuda_fast_svd_batched_f32(
 }
 
 
+
+// ============================================================================
+// Unified precompiled CUDA dot (single-block) and 2D inner product kernels
+// ============================================================================
+namespace {
+
+template <int DTYPE>
+__global__ __launch_bounds__(256) void k_dot_single_block(
+    const void* __restrict__ a, const void* __restrict__ b, void* __restrict__ out,
+    int64_t n
+) {
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    float acc = 0.0f;
+
+    if constexpr (DTYPE == 0) {
+        const float* af = static_cast<const float*>(a);
+        const float* bf = static_cast<const float*>(b);
+        if (is_aligned16(af) && is_aligned16(bf)) {
+            const int64_t n4 = n >> 2;
+            const float4* a4 = reinterpret_cast<const float4*>(af);
+            const float4* b4 = reinterpret_cast<const float4*>(bf);
+            for (int64_t i = tid; i < n4; i += 256) {
+                float4 va = a4[i];
+                float4 vb = b4[i];
+                acc = ::fmaf(va.x, vb.x, acc);
+                acc = ::fmaf(va.y, vb.y, acc);
+                acc = ::fmaf(va.z, vb.z, acc);
+                acc = ::fmaf(va.w, vb.w, acc);
+            }
+            for (int64_t i = (n4 << 2) + tid; i < n; i += 256) {
+                acc = ::fmaf(af[i], bf[i], acc);
+            }
+        } else {
+            for (int64_t i = tid; i < n; i += 256) {
+                acc = ::fmaf(af[i], bf[i], acc);
+            }
+        }
+    } else {
+        constexpr bool IS_BF16 = (DTYPE == 2);
+        const uint16_t* au = static_cast<const uint16_t*>(a);
+        const uint16_t* bu = static_cast<const uint16_t*>(b);
+        if (is_aligned16(au) && is_aligned16(bu)) {
+            const int64_t n8 = n >> 3;
+            const uint4* a8 = reinterpret_cast<const uint4*>(au);
+            const uint4* b8 = reinterpret_cast<const uint4*>(bu);
+            for (int64_t i = tid; i < n8; i += 256) {
+                uint4 va = a8[i];
+                uint4 vb = b8[i];
+                float a0, a1, b0, b1;
+                unpack_pair_16f<IS_BF16>(va.x, a0, a1);
+                unpack_pair_16f<IS_BF16>(vb.x, b0, b1);
+                acc = ::fmaf(a0, b0, ::fmaf(a1, b1, acc));
+                unpack_pair_16f<IS_BF16>(va.y, a0, a1);
+                unpack_pair_16f<IS_BF16>(vb.y, b0, b1);
+                acc = ::fmaf(a0, b0, ::fmaf(a1, b1, acc));
+                unpack_pair_16f<IS_BF16>(va.z, a0, a1);
+                unpack_pair_16f<IS_BF16>(vb.z, b0, b1);
+                acc = ::fmaf(a0, b0, ::fmaf(a1, b1, acc));
+                unpack_pair_16f<IS_BF16>(va.w, a0, a1);
+                unpack_pair_16f<IS_BF16>(vb.w, b0, b1);
+                acc = ::fmaf(a0, b0, ::fmaf(a1, b1, acc));
+            }
+            for (int64_t i = (n8 << 3) + tid; i < n; i += 256) {
+                acc = ::fmaf(load_elem_f32<DTYPE>(a, i), load_elem_f32<DTYPE>(b, i), acc);
+            }
+        } else {
+            for (int64_t i = tid; i < n; i += 256) {
+                acc = ::fmaf(load_elem_f32<DTYPE>(a, i), load_elem_f32<DTYPE>(b, i), acc);
+            }
+        }
+    }
+
+    acc = warp_allsum_f32(acc);
+    __shared__ float smem[8];
+    if (lane == 0) smem[wid] = acc;
+    __syncthreads();
+    if (wid == 0) {
+        float v = (lane < 8) ? smem[lane] : 0.0f;
+        v = warp_allsum_f32(v);
+        if (lane == 0) store_elem_f32<DTYPE>(out, 0, v);
+    }
+}
+
+template <int DTYPE>
+__global__ __launch_bounds__(128) void k_inner_2d_warp(
+    const void* __restrict__ a, const void* __restrict__ b, void* __restrict__ out,
+    int64_t M, int64_t N, int64_t K
+) {
+    const int64_t total = M * N;
+    const int wid = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * 4;
+    const bool vec_ok = (DTYPE == 0)
+        ? (((K & 3) == 0) && is_aligned16(a) && is_aligned16(b))
+        : (((K & 7) == 0) && is_aligned16(a) && is_aligned16(b));
+
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * 4 + wid; idx < total; idx += stride) {
+        const int64_t m = idx / N;
+        const int64_t n = idx - m * N;
+        float acc = 0.0f;
+        if constexpr (DTYPE == 0) {
+            const float* ar = static_cast<const float*>(a) + m * K;
+            const float* br = static_cast<const float*>(b) + n * K;
+            if (vec_ok) {
+                const int64_t k4 = K >> 2;
+                const float4* a4 = reinterpret_cast<const float4*>(ar);
+                const float4* b4 = reinterpret_cast<const float4*>(br);
+                for (int64_t k = lane; k < k4; k += 32) {
+                    float4 va = a4[k];
+                    float4 vb = b4[k];
+                    acc = ::fmaf(va.x, vb.x, acc);
+                    acc = ::fmaf(va.y, vb.y, acc);
+                    acc = ::fmaf(va.z, vb.z, acc);
+                    acc = ::fmaf(va.w, vb.w, acc);
+                }
+            } else {
+                for (int64_t k = lane; k < K; k += 32) {
+                    acc = ::fmaf(ar[k], br[k], acc);
+                }
+            }
+        } else {
+            constexpr bool IS_BF16 = (DTYPE == 2);
+            const uint16_t* ar = static_cast<const uint16_t*>(a) + m * K;
+            const uint16_t* br = static_cast<const uint16_t*>(b) + n * K;
+            if (vec_ok) {
+                const int64_t k8 = K >> 3;
+                const uint4* a8 = reinterpret_cast<const uint4*>(ar);
+                const uint4* b8 = reinterpret_cast<const uint4*>(br);
+                for (int64_t k = lane; k < k8; k += 32) {
+                    uint4 va = a8[k];
+                    uint4 vb = b8[k];
+                    float a0, a1, b0, b1;
+                    unpack_pair_16f<IS_BF16>(va.x, a0, a1);
+                    unpack_pair_16f<IS_BF16>(vb.x, b0, b1);
+                    acc = ::fmaf(a0, b0, ::fmaf(a1, b1, acc));
+                    unpack_pair_16f<IS_BF16>(va.y, a0, a1);
+                    unpack_pair_16f<IS_BF16>(vb.y, b0, b1);
+                    acc = ::fmaf(a0, b0, ::fmaf(a1, b1, acc));
+                    unpack_pair_16f<IS_BF16>(va.z, a0, a1);
+                    unpack_pair_16f<IS_BF16>(vb.z, b0, b1);
+                    acc = ::fmaf(a0, b0, ::fmaf(a1, b1, acc));
+                    unpack_pair_16f<IS_BF16>(va.w, a0, a1);
+                    unpack_pair_16f<IS_BF16>(vb.w, b0, b1);
+                    acc = ::fmaf(a0, b0, ::fmaf(a1, b1, acc));
+                }
+            } else {
+                for (int64_t k = lane; k < K; k += 32) {
+                    acc = ::fmaf(load_elem_f32<DTYPE>(ar, k), load_elem_f32<DTYPE>(br, k), acc);
+                }
+            }
+        }
+        acc = warp_allsum_f32(acc);
+        if (lane == 0) store_elem_f32<DTYPE>(out, idx, acc);
+    }
+}
+
+} // namespace
+
+void cuda_fast_dot_single_block(
+    const void* a, const void* b, void* out, int64_t n, int dtype_id
+) {
+    if (n < 0) return;
+    cudaStream_t st = fast_ops_stream();
+    if (dtype_id == 0)      k_dot_single_block<0><<<1, 256, 0, st>>>(a, b, out, n);
+    else if (dtype_id == 1) k_dot_single_block<1><<<1, 256, 0, st>>>(a, b, out, n);
+    else if (dtype_id == 2) k_dot_single_block<2><<<1, 256, 0, st>>>(a, b, out, n);
+    else return;
+    checkCudaErrors(cudaGetLastError());
+}
+
+void cuda_fast_inner_2d(
+    const void* a, const void* b, void* out,
+    int64_t M, int64_t N, int64_t K, int dtype_id
+) {
+    if (M <= 0 || N <= 0 || K < 0) return;
+    if (M > INT64_MAX / N) return;
+    const int64_t total = M * N;
+    const int blocks = static_cast<int>(std::min<int64_t>((total + 3) / 4, 65535));
+    cudaStream_t st = fast_ops_stream();
+    if (dtype_id == 0)      k_inner_2d_warp<0><<<blocks, 128, 0, st>>>(a, b, out, M, N, K);
+    else if (dtype_id == 1) k_inner_2d_warp<1><<<blocks, 128, 0, st>>>(a, b, out, M, N, K);
+    else if (dtype_id == 2) k_inner_2d_warp<2><<<blocks, 128, 0, st>>>(a, b, out, M, N, K);
+    else return;
+    checkCudaErrors(cudaGetLastError());
+}
+
 } // namespace jittor

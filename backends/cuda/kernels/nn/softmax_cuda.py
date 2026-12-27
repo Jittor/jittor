@@ -1027,8 +1027,8 @@ def _softmax_v1(a, log=False, zero_all_neg_inf=False, dim=-1):
         flat = a.reshape(a.shape[:norm_dim + 1])
         return _softmax_v1(flat, log=log, zero_all_neg_inf=zero_all_neg_inf, dim=-1).reshape(a.shape)
     length = int(a.shape[-1])
-    if (not log and not zero_all_neg_inf and not jt.flags.amp_reg
-            and a.ndim == 4 and 16 <= length <= 2048
+    if (not log and not zero_all_neg_inf and ndim == 4
+            and 16 <= length <= 2048 and not jt.flags.amp_reg
             and a.placement_backend == 1 and _dtype_name(a.dtype) == "float32"
             and not a.is_finished and a._producer_op() == "ternary"):
         if jt.flags.no_grad:
@@ -1045,22 +1045,24 @@ def _softmax_v1(a, log=False, zero_all_neg_inf=False, dim=-1):
                 rel_spec, rel_args = matched_rel
                 cls = _softmax_v1_cls(length, False, False)
                 return cls(rel_spec)(*rel_args)
-    if not zero_all_neg_inf and length > 0 and (length <= 65536 or _dtype_name(a.dtype) != "float32"):
+    # Only ordinary softmax zeroes fully masked rows. Log-softmax must
+    # preserve NaNs even when the attention caller requests this option.
+    if log:
+        zero_all_neg_inf = False
+    result = None
+    if not zero_all_neg_inf and (length <= 65536 or _dtype_name(a.dtype) != "float32"):
         result = _BACKEND_SOFTMAX(a, -1, bool(log))
-        if result is not None:
-            no_grad = jt.flags.no_grad
-            if (not log and no_grad and a.ndim in (3, 4)
-                    and ((a.ndim == 4 and 16 <= length <= 64 and a.numel() // length >= 1024)
-                         or length >= 128)):
-                from .short_attention_cuda import record_softmax
-                record_softmax(result, a)
+        if result is not None and (log or ndim not in (3, 4)):
             return result
-    kind, threads = _softmax_schedule(length)
-    cls = (_softmax_v1_cls(length, bool(log), bool(zero_all_neg_inf))
-           if kind == "register" else
-           _softmax_streaming_cls(threads, bool(log), bool(zero_all_neg_inf)))
     no_grad = jt.flags.no_grad
-    result = cls.inference(a) if kind == "register" and no_grad else cls()(a)
+    if result is None:
+        # Masked rows, AMP/dynamic declines and wide FP32 vocabulary rows
+        # (exact reduction order and row-floor fusion) still need CodeOps.
+        kind, threads = _softmax_schedule(length)
+        cls = (_softmax_v1_cls(length, bool(log), zero_all_neg_inf)
+               if kind == "register" else
+               _softmax_streaming_cls(threads, bool(log), zero_all_neg_inf))
+        result = cls.inference(a) if kind == "register" and no_grad else cls()(a)
     if (not log and not zero_all_neg_inf and no_grad and a.ndim in (3, 4)
             and ((a.ndim == 4 and 16 <= length <= 64 and a.numel() // length >= 1024)
                  or length >= 128)):

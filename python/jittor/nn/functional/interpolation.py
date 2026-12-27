@@ -7,17 +7,10 @@ from operator import index
 import jittor as jt
 from jittor._core.dtypes import dtype_name
 from jittor._core.var import device_scope_like
-from jittor._runtime.dispatch import dispatch_context, try_dispatch
+from jittor._runtime.dispatch import backend_op, dispatch_context, try_dispatch
 from ._layout import channels_last_source, channels_last_view, records_no_grad
 
-_CUDA_RESIZE_LOADED = False
-
-
-def _ensure_cuda_resize():
-    global _CUDA_RESIZE_LOADED
-    if not _CUDA_RESIZE_LOADED:
-        _CUDA_RESIZE_LOADED = True
-        from jittor.backends.cuda.kernels.nn import resize_cuda as _cuda_resize_kernels  # noqa: F401
+_BACKEND_RESIZE = backend_op("resize")
 
 
 def _bicubic(x, a, func):
@@ -269,8 +262,35 @@ def resize(img, size, mode="nearest", align_corners=False, tf_mode=False):
         raise ValueError("unsupported interpolation mode: {}".format(mode))
     if mode == "nearest-exact" and (align_corners or tf_mode):
         raise ValueError("nearest-exact requires align_corners=False and tf_mode=False")
-    _ensure_cuda_resize()
-    fast = try_dispatch("nn.resize", img, (H, W), mode, align_corners, tf_mode)
+    out_h, out_w = int(H), int(W)
+    if mode == "bilinear" or mode == "nearest" or mode == "nearest-exact":
+        if not (mode == "nearest" and align_corners):
+            may_be_nhwc = (not img._storage_is_contiguous() or c == 1 or (h == 1 and w == 1))
+            nhwc_handled = False
+            if may_be_nhwc and records_no_grad(img):
+                nhwc_src = channels_last_source(img)
+                if nhwc_src is not None:
+                    nhwc_handled = True
+                    if mode == "nearest" and out_h == h * 2 and out_w == w * 2:
+                        res = _BACKEND_RESIZE(nhwc_src, out_h, out_w, 4, False, False)
+                        if res is not None:
+                            return channels_last_view(res).stop_grad()
+                    elif mode == "bilinear":
+                        res = _BACKEND_RESIZE(nhwc_src, out_h, out_w, 3, bool(align_corners), bool(tf_mode))
+                        if res is not None:
+                            return channels_last_view(res).stop_grad()
+            if not nhwc_handled:
+                _rm = 0 if mode == "bilinear" else (1 if mode == "nearest" else 2)
+                res = _BACKEND_RESIZE(img, out_h, out_w, _rm, bool(align_corners), bool(tf_mode))
+                if res is not None:
+                    return res
+    elif (mode == "bicubic" and not tf_mode and not jt.flags.amp_reg
+          and records_no_grad(img) and dtype_name(img.dtype) == "float32"
+          and h > 0 and w > 0 and out_h > 0 and out_w > 0):
+        res = _BACKEND_RESIZE(img, out_h, out_w, 5, bool(align_corners), False)
+        if res is not None:
+            return res.stop_grad()
+    fast = try_dispatch("nn.resize", img, (out_h, out_w), mode, align_corners, tf_mode)
     if fast is not None:
         return fast
     # A channels-last input is sampled from its NHWC storage and answered in

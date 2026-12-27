@@ -10,6 +10,19 @@ from jittor.backends.cuda.kernels.indexing.index_add_cuda import (
     try_index_add_inplace_cuda as _try_index_add_inplace_cuda,
 )
 
+from importlib import import_module
+from jittor.ops.shape_ops import diagonal
+from ...fidelity import Fidelity, register_fidelity
+
+# _install_reductions publishes the same module-level owner for both spellings.
+# Resolve it before installation so Tensor and module calls share the native view.
+import_module(__package__).diagonal = diagonal
+for _api in ("torch.diagonal", "torch.Tensor.diagonal"):
+    register_fidelity(
+        _api, diagonal, Fidelity.APPROXIMATE,
+        "Torch re-exports the native shared-storage diagonal view for non-negative strides.",
+    )
+
 
 def _torch_view_base(self):
     return self._view_base_object()
@@ -406,12 +419,16 @@ def _torch_var_sum(self, *a, **k):
     _context = get_install_context(jt)
     _native = _context.state["tensor_shape_api"]
     _orig_var_sum = _native['_orig_var_sum']
-    out = k.pop("out", None)
-    dt = k.pop("dtype", None)
-    a, k = _norm_reduce_kw(a, k)
-    if dt is None and len(a) >= 1 and _looks_like_dtype(a[0]):
-        dt = a[0]
-        a = a[1:]
+    plain = not a and not k
+    if plain:
+        out = dt = None
+    else:
+        out = k.pop("out", None)
+        dt = k.pop("dtype", None)
+        a, k = _norm_reduce_kw(a, k)
+        if dt is None and len(a) >= 1 and _looks_like_dtype(a[0]):
+            dt = a[0]
+            a = a[1:]
     # Match Torch's accumulation dtype, including values large enough to
     # overflow int32; native Jittor reductions keep their own policy.
     if out is not None:
@@ -424,7 +441,11 @@ def _torch_var_sum(self, *a, **k):
         dt = "int64"
     if dt is not None:
         self = self.cast(_dtype_to_str(dt))
-    if self.ndim == 0 and ("dim" in k or "dims" in k):
+    elif plain:
+        # No dimension to validate or fuse. Keep the usual autocast and dispatch policy.
+        return _autocast_fp32_call(_orig_var_sum, self)
+    ndim = self.ndim
+    if ndim == 0 and ("dim" in k or "dims" in k):
         # Torch accepts dim 0/-1 on a scalar (it is the only axis); jittor's
         # reduce rejects every dim on a 0-D Var. torchmetrics reduces 0-D
         # statistics this way.
@@ -437,7 +458,7 @@ def _torch_var_sum(self, *a, **k):
                 return out
             return out.copy_(result)
         return result
-    if out is None and dt is None and self.ndim == 4 and jt.flags.no_grad:
+    if out is None and dt is None and ndim == 4 and jt.flags.no_grad:
         if (a == (-1,) and not k) or (not a and k == {"dim": -1}):
             from jittor.backends.cuda.kernels.nn.grid_sample_cuda import try_reduce_sampled_grids
 
@@ -454,17 +475,15 @@ def _torch_var_sum(self, *a, **k):
 
 
 def _torch_sum(input, *a, **k):
-    _context = get_install_context(jt)
-    Var = _context.state["Var"]
-    _native = _context.state["tensor_shape_api"]
-    _orig_module_sum = _native['_orig_module_sum']
-    if isinstance(input, (Var, jt.Var)):
+    # Only a native holder can use the dense reduction descriptor.
+    if isinstance(input, jt.Var):
         return _torch_var_sum(input, *a, **k)
     if getattr(input, "is_nested", False) and hasattr(input, "sum"):
         return input.sum(*a, **k)
     if getattr(input, "is_sparse", False) and hasattr(input, "sum"):
         return input.sum(*a, **k)
-    return _orig_module_sum(input, *a, **k)
+    native = get_install_context(jt).state['tensor_shape_api']
+    return native['_orig_module_sum'](input, *a, **k)
 
 
 def _torch_mean(input, *a, **k):

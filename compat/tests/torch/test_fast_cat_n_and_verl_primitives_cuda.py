@@ -34,6 +34,32 @@ class TestFastCatNAndVerlPrimitivesCuda(unittest.TestCase):
         if not jt.has_cuda:
             self.skipTest("CUDA required")
 
+    def _assert_cat_route(self, out, n):
+        # Materialized inputs can take the bounded direct route. Pending and
+        # larger sequences must retain the graph producer.
+        if n <= 32 and out.is_finished:
+            self.assertEqual(out._producer_name(), "")
+        else:
+            self.assertEqual(out._producer_name(), "fast_cat_n", f"n={n}")
+
+    def test_zero_stride_output_overflow(self):
+        from jittor._runtime.dispatch import backend_op
+
+        cat_n = backend_op("cat_n")
+        with jt.flag_scope(use_cuda=1, async_execution=0, lazy_execution=1), torch.no_grad():
+            base = torch.ones(1, device="cuda", dtype=torch.float32)
+            base.sync()
+            for power, reason in ((55, "byte size"), (56, "element count")):
+                length = (1 << power) + 1
+                # Only one element is backed by storage. Check shape inference
+                # directly so even a regression never syncs a huge output.
+                for stack in (False, True):
+                    view = (base.as_strided((length,), (0,)) if stack else
+                            base.as_strided((length, 1), (0, 1)))
+                    with self.subTest(stack=stack, power=power):
+                        with self.assertRaisesRegex(RuntimeError, f"output {reason} overflow"):
+                            cat_n([view] * 128, 1, stack)
+
     def test_stack_arbitrary_n_counts_and_dims(self):
         rng = np.random.default_rng(17)
         with jt.flag_scope(use_cuda=1, async_execution=0), torch.no_grad():
@@ -81,7 +107,7 @@ class TestFastCatNAndVerlPrimitivesCuda(unittest.TestCase):
                 for dim in (0, 1, -1):
                     out = torch.cat(arrs_t, dim=dim)
                     if n >= 3:
-                        self.assertEqual(out._producer_name(), "fast_cat_n", f"n={n} dim={dim}")
+                        self._assert_cat_route(out, n)
                     np.testing.assert_array_equal(_to_np(out), np.concatenate(arrs_np, axis=dim))
 
             # Non-uniform widths along dim=0, dim=1, dim=2
@@ -92,7 +118,7 @@ class TestFastCatNAndVerlPrimitivesCuda(unittest.TestCase):
                 ]
                 arrs_t = [torch.tensor(a, device="cuda", dtype=torch.float32) for a in arrs_np]
                 out = torch.cat(arrs_t, dim=1)
-                self.assertEqual(out._producer_name(), "fast_cat_n")
+                self._assert_cat_route(out, n)
                 np.testing.assert_array_equal(_to_np(out), np.concatenate(arrs_np, axis=1))
 
             # Empty slices mixed into arbitrary-N cat
@@ -122,7 +148,7 @@ class TestFastCatNAndVerlPrimitivesCuda(unittest.TestCase):
 
                         ref_cat = np.concatenate([_to_f64(t) for t in arrs_t], axis=1)
                         out_cat = torch.cat(arrs_t, dim=1)
-                        self.assertEqual(out_cat._producer_name(), "fast_cat_n")
+                        self._assert_cat_route(out_cat, n)
                         self.assertEqual(out_cat.dtype, dt)
                         np.testing.assert_array_equal(_to_f64(out_cat), ref_cat)
 
@@ -132,7 +158,7 @@ class TestFastCatNAndVerlPrimitivesCuda(unittest.TestCase):
                 out_i64_s = torch.stack(i64_t, dim=1)
                 out_i64_c = torch.cat(i64_t, dim=1)
                 self.assertEqual(out_i64_s._producer_name(), "fast_cat_n")
-                self.assertEqual(out_i64_c._producer_name(), "fast_cat_n")
+                self._assert_cat_route(out_i64_c, n)
                 np.testing.assert_array_equal(_to_np(out_i64_s), np.stack(i64_np, axis=1))
                 np.testing.assert_array_equal(_to_np(out_i64_c), np.concatenate(i64_np, axis=1))
 
@@ -144,7 +170,7 @@ class TestFastCatNAndVerlPrimitivesCuda(unittest.TestCase):
                 ]
                 u8_t = [torch.tensor(a, device="cuda", dtype=torch.uint8) for a in u8_np]
                 out_u8 = torch.cat(u8_t, dim=1)
-                self.assertEqual(out_u8._producer_name(), "fast_cat_n")
+                self._assert_cat_route(out_u8, n)
                 self.assertEqual(out_u8.dtype, torch.uint8)
                 np.testing.assert_array_equal(_to_np(out_u8), np.concatenate(u8_np, axis=1))
 
@@ -154,7 +180,7 @@ class TestFastCatNAndVerlPrimitivesCuda(unittest.TestCase):
                 out_bs = torch.stack(b_t, dim=1)
                 out_bc = torch.cat(b_t, dim=1)
                 self.assertEqual(out_bs._producer_name(), "fast_cat_n")
-                self.assertEqual(out_bc._producer_name(), "fast_cat_n")
+                self._assert_cat_route(out_bc, n)
                 np.testing.assert_array_equal(_to_np(out_bs).astype(bool), np.stack(b_np, axis=1))
                 np.testing.assert_array_equal(_to_np(out_bc).astype(bool), np.concatenate(b_np, axis=1))
 
