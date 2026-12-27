@@ -247,6 +247,41 @@ def test_l2_compile_cuda_kernel_nvrtc_and_cuda_launch_op():
     assert "NVRTC compilation failed" in str(exc_info.value)
 
 
+def test_nvrtc_flat_code_refreshes_float_arguments():
+    _require_cuda()
+    if not jt.core._nvrtc_stats()[0]:
+        pytest.skip("NVRTC not available in this runtime")
+
+    src = """
+    __global__ static void affine(const float* x, float* y, int64_t size, float a, float b) {
+        int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+        if (i < size) y[i] = fmaf(a, x[i], b);
+    }
+    const int64_t count = out0->num;
+    if (count) affine<<<(count + 63) / 64, 64>>>(in0_p, out0_p, count, data["a"], data["b"]);
+    """
+    with jt.flag_scope(use_cuda=1, use_nvrtc=1):
+        before = jt.core._nvrtc_code_stats()
+        for n, a, b in [(65, .25, -1.5), (0, 1., 0.), (129, -.5, .125)]:
+            x = np.arange(n, dtype=np.float32)
+            y = jt.code(x.shape, "float32", [jt.array(x)], data={"b": b, "a": a}, cuda_src=src)
+            np.testing.assert_array_equal(y.numpy(), x * a + b)
+        after = jt.core._nvrtc_code_stats()
+        assert after[0] - before[0] <= 1
+        assert after[2] - before[2] == 2
+        assert after[3] == before[3]
+
+        # A double requires a different launch ABI and must stay on nvcc.
+        other = src.replace("float a", "double a").replace("fmaf(a,", "fmaf(float(a),")
+        z = jt.code(x.shape, "float32", [jt.array(x)], data={"a": a, "b": b}, cuda_src=other)
+        np.testing.assert_array_equal(z.numpy(), x * a + b)
+        # Do not drop host-side arithmetic when binding a data key.
+        scaled = src.replace('data["a"]', '2 * data["a"]')
+        z = jt.code(x.shape, "float32", [jt.array(x)], data={"a": a, "b": b}, cuda_src=scaled)
+        np.testing.assert_array_equal(z.numpy(), x * (2 * a) + b)
+        assert jt.core._nvrtc_code_stats()[2:] == after[2:]
+
+
 def test_l2_transparent_auto_nvrtc_for_code_op_and_nvcc_fallback():
     _require_cuda()
     if not jt.core._nvrtc_stats()[0]:
