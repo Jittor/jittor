@@ -16,7 +16,9 @@ import jittor as jt
 from jittor._core.dtypes import dtype_name as _dtype_name
 from jittor._core.flags import _stop_grad_outputs
 from jittor._runtime.backend_libraries import library_resource
-from jittor._runtime.dispatch import optional_kernel
+from jittor._runtime.dispatch import backend_op, optional_kernel
+
+_BACKEND_GROUP_NORM = backend_op('group_norm')
 from jittor.nn.functional._layout import channels_last_source, channels_last_view, records_no_grad
 from jittor.nn.functional.activation import offer_activation
 
@@ -2279,6 +2281,25 @@ def _group_norm_cuda(x, num_groups, weight, bias, eps):
             nhwc = _group_norm_nhwc_training(source, num_groups, weight, bias, eps)
             if nhwc is not None:
                 return nhwc
+    if not jt.flags.amp_reg:
+        fast = _BACKEND_GROUP_NORM(x, int(num_groups), weight, bias, float(eps), 0)
+        if fast is not None:
+            if not fast.is_finished:
+                snap_vars = tuple(v for v in (x, weight, bias) if isinstance(v, jt.Var))
+                snap_stamps = tuple((v.id, v._saved_storage_version()) for v in snap_vars)
+                snap_dtype = _dtype_name(x.dtype)
+                _act_map = {"silu": 1}
+                def _fuse_act(act):
+                    act_id = _act_map.get(act)
+                    if act_id is None:
+                        return None
+                    if tuple((v.id, v._saved_storage_version()) for v in snap_vars) != snap_stamps:
+                        return None
+                    if tuple(int(s) for s in x.shape) != shape or _dtype_name(x.dtype) != snap_dtype:
+                        return None
+                    return _BACKEND_GROUP_NORM(x, int(num_groups), weight, bias, float(eps), act_id)
+                offer_activation(fast, _fuse_act)
+            return fast
     batch, channels = shape[0], shape[1]
     spatial = math.prod(shape[2:]) if len(shape) > 2 else 1
     num_groups = int(num_groups)
