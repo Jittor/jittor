@@ -33,6 +33,9 @@ FastOrderOp::FastOrderOp(Var* x, int64 k, bool largest, int mode, bool keepdim)
         USER_CHECK(width >= 0 && width <= 2048) << "fast_order requires 0 <= width <= 2048";
     } else {
         USER_CHECK(width > 0 && width <= 2048) << "fast_order requires 0 < width <= 2048";
+        if (mode == 1) {
+            USER_CHECK(k >= 1 && k <= width) << "fast_order kthvalue k out of range: k=" << k << " width=" << width;
+        }
     }
     if (!x->is_contiguous()) {
         VarPtr xc = contiguous_storage(x);
