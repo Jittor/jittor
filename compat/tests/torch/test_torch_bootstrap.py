@@ -1111,6 +1111,48 @@ class TestTorchBootstrap(unittest.TestCase):
             (kernels / "kernel.cu").write_text("// Loaded at runtime.\n", encoding="utf-8")
             self.assertEqual(scan_extension_dirs(project_root=root), [])
 
+    def test_setuptools_restore_remapped_package_dir(self):
+        from jittor.compat.shim import build, cpp_extension
+
+        with tempfile.TemporaryDirectory(dir=_TEST_STATE_ROOT) as directory, \
+                mock.patch.dict(os.environ, JITTOR_TORCH_EXTENSIONS_DIR=directory), \
+                mock.patch.object(cpp_extension, "toolchain_signature") as signature, \
+                mock.patch.object(build.subprocess, "run") as run:
+            root = pathlib.Path(directory).resolve() / "project"
+            root.mkdir()
+            (root / "setup.py").touch()
+            _, lib = build._setuptools_build_dirs(root)
+            cached = lib / "pkg" / "probe.so"
+            output = root / "bindings" / "native" / "probe.so"
+
+            def build_ext(cmd, **kwargs):
+                # Model package_dir={"pkg": "bindings/native"} and setuptools'
+                # timestamp-only reuse of build-lib on an in-place restore.
+                cached.parent.mkdir(parents=True, exist_ok=True)
+                output.parent.mkdir(parents=True, exist_ok=True)
+                if not cached.exists() or "--force" in cmd:
+                    cached.write_text(signature.return_value["cc_path"])
+                shutil.copyfile(cached, output)
+
+            run.side_effect = build_ext
+            signature.return_value = {"cc_path": "old"}
+            self.assertEqual(build.build_extension_dirs([root]), [str(root)])
+            output.unlink()
+            self.assertEqual(build.build_extension_dirs([root]), [str(root)])
+            self.assertNotIn("--force", run.call_args.args[0])
+            output.unlink()
+            signature.return_value = {"cc_path": "new"}
+            self.assertEqual(build.build_extension_dirs([root]), [str(root)])
+            self.assertEqual(output.read_text(), "new")
+            self.assertEqual(build.build_extension_dirs([root]), [])
+
+            # A later switch to BuildExtension supersedes the recorded copy.
+            output.unlink()
+            cpp_extension.write_toolchain_stamp(cached)
+            signature.return_value = {"cc_path": "other"}
+            self.assertEqual(build.build_extension_dirs([root]), [str(root)])
+            self.assertNotIn("--force", run.call_args.args[0])
+
     def test_scan_setuptools_native_extension(self):
         from jittor.compat.shim import scan_extension_dirs
 

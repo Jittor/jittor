@@ -6,6 +6,7 @@ import ctypes
 import glob
 import importlib.machinery
 import hashlib
+import json
 import os
 import pathlib
 import subprocess
@@ -367,6 +368,49 @@ def _build_timeout_seconds() -> Optional[float]:
     return value if value > 0 else None
 
 
+def _record_remapped_outputs(
+    ext_root: pathlib.Path,
+    build_lib: pathlib.Path,
+    outputs: Sequence[str],
+    cpp_ext,
+) -> None:
+    # package_dir can map a package to an arbitrary source directory. Match
+    # actual copies after setup.py succeeds instead of parsing its configuration.
+    by_name = {}
+    for output in outputs:
+        by_name.setdefault(os.path.basename(output), []).append(output)
+    remapped = []
+    for path in _extension_outputs(os.fspath(build_lib)):
+        cached = pathlib.Path(path)
+        rel = cached.relative_to(build_lib)
+        if os.path.isfile(cpp_ext.stamp_path(cached)):
+            continue
+        for output in by_name.get(cached.name, ()):
+            if pathlib.Path(output) != ext_root / rel and _same_file_contents(output, path):
+                remapped.append((os.fspath(rel), os.path.relpath(output, ext_root)))
+    index = build_lib.parent / "inplace.json"
+    if remapped or index.exists():
+        cpp_ext._atomic_write_json(index, remapped)
+
+
+def _stale_remapped_restore(ext_root: pathlib.Path, build_lib: pathlib.Path) -> bool:
+    index = build_lib.parent / "inplace.json"
+    if not index.is_file():
+        return False
+    from jittor.compat.shim import cpp_extension
+
+    for rel, dest in json.loads(index.read_text(encoding="utf-8")):
+        cached, output = build_lib / rel, ext_root / dest
+        if output.is_file() or not cached.is_file():
+            continue
+        # BuildExtension owns its stamped cache and object invalidation.
+        if os.path.isfile(cpp_extension.stamp_path(cached)):
+            continue
+        if not cpp_extension.output_matches_toolchain(output):
+            return True
+    return False
+
+
 def build_extension_dirs(
     extensions: Sequence[Union[NativeExtension, str, os.PathLike]],
     env: Optional[dict] = None,
@@ -405,6 +449,8 @@ def build_extension_dirs(
             "--build-lib",
             os.fspath(build_lib),
         ]
+        if _stale_remapped_restore(ext_root, build_lib):
+            cmd.append("--force")
         try:
             subprocess.run(
                 cmd,
@@ -419,9 +465,11 @@ def build_extension_dirs(
             _log(verbose, "build_ext timed out after usable outputs were produced: %s" % ext.root)
         try:
             from jittor.compat.shim import cpp_extension as _cpp_ext
-            for path in _extension_outputs(ext.root):
+            outputs = _extension_outputs(ext.root)
+            for path in outputs:
                 if os.path.sep + "build" + os.path.sep not in path:
                     _cpp_ext.write_toolchain_stamp(path, {"root": ext.root})
+            _record_remapped_outputs(ext_root, build_lib, outputs, _cpp_ext)
         except EXPECTED as exc:
             swallowed("shim/build.py build_extension_dirs: from jittor.compat.shim import cpp_extension as _cpp_ext", exc)
         built.append(ext.root)
