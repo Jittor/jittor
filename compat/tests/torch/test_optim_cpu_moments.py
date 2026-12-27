@@ -8,6 +8,19 @@ import torch
 from jittor.optim.algorithms import adam
 
 
+@jt.flag_scope(use_cuda=0, backend_fallback="error")
+def test_cpu_adamw_rounds_decay_before_subtracting_update():
+    # Native FP32 AdamW rounds the in-place decay before addcdiv_.
+    # Contracting the two operations gives 0.7981010675430298 at step two.
+    param = torch.nn.Parameter(torch.ones(1, device="cpu", dtype=torch.float32))
+    optimizer = torch.optim.AdamW([param], lr=0.1, weight_decay=0.01)
+    for expected in (0.8990000486373901, 0.798101007938385,
+                     0.6973029375076294, 0.5966055989265442):
+        param.grad = torch.full_like(param, 399360.)
+        optimizer.step()
+        assert param.item() == expected
+
+
 @jt.flag_scope(use_cuda=0)
 def test_dense_cpu_adamw_matches_unfused_state(monkeypatch):
     rng = np.random.default_rng(43)

@@ -1,4 +1,5 @@
 """Removable hooks and explicit taped-gradient attachment."""
+from contextvars import ContextVar
 from jittor_core import Var
 import warnings
 import weakref
@@ -112,12 +113,23 @@ class _ModuleBackwardHooks:
         return result
 
 
+_tensor_hook_runner = ContextVar("jittor_tensor_hook_runner", default=None)
+
+
 class _TensorGradientHooks:
     def __init__(self):
         self.hooks = {}
         self.next_id = 0
 
     def __call__(self, gradient):
+        if not self.hooks:
+            return gradient
+        runner = _tensor_hook_runner.get()
+        if runner is not None:
+            return runner(self, gradient)
+        return self._run(gradient)
+
+    def _run(self, gradient):
         for key, hook in tuple(self.hooks.items()):
             if key not in self.hooks:
                 continue
@@ -125,6 +137,9 @@ class _TensorGradientHooks:
             if replacement is not None:
                 if not isinstance(replacement, Var):
                     raise TypeError("Tensor gradient hook must return a Var or None")
+                # A pass-through hook would compare the Var's metadata to itself.
+                if replacement is gradient:
+                    continue
                 if tuple(replacement.shape) != tuple(gradient.shape):
                     raise RuntimeError("Tensor gradient hook changed the gradient shape")
                 if replacement.dtype != gradient.dtype:

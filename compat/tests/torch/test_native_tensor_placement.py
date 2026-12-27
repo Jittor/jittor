@@ -21,6 +21,45 @@ def _cpu(value):
     assert not getattr(value, "_jittor_torch_force_cpu", False)
 
 
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_device_scope_like_restores_independent_placements(device, monkeypatch):
+    import jittor as jt
+    import torch
+    from jittor._core.var import device_scope_like
+
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    ref = torch.empty(1, device=device)
+    backend = ref.placement_backend
+    target = (backend, max(0, ref.device_id))
+    other = (1 - backend, 0)
+    enter = jt.core._try_enter_device_scope_like
+    calls = []
+
+    def track(x, prefer):
+        saved = enter(x, prefer)
+        calls.append(saved is not NotImplemented)
+        return saved
+
+    monkeypatch.setattr(jt.core, "_try_enter_device_scope_like", track)
+    # A request can exist independently of the native constructor's placement.
+    before = jt.empty(1).placement_backend
+    token = jt.core._set_tensor_placement(*other)
+    try:
+        with device_scope_like(ref):
+            assert jt.core._current_tensor_placement() == other
+        with pytest.raises(RuntimeError, match="unwind"):
+            with device_scope_like(ref, prefer_reference=True):
+                assert jt.core._current_tensor_placement() == target
+                assert jt.empty(1).placement_backend == backend
+                raise RuntimeError("unwind")
+        assert jt.core._current_tensor_placement() == other
+    finally:
+        jt.core._reset_tensor_placement(token)
+    assert jt.empty(1).placement_backend == before
+    assert calls == [True, True]
+
+
 def test_str_enum_device_uses_its_public_value():
     from enum import Enum
     import torch

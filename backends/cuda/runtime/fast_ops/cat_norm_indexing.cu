@@ -5,6 +5,7 @@
 // ***************************************************************
 // Precompiled CUDA cat, normalization, SiLU/SwiGLU, gather, slice-fill, and scan kernels.
 #include "common.cuh"
+#include "strided_copy.cuh"
 #include <atomic>
 
 namespace jittor {
@@ -606,14 +607,44 @@ struct CatNArgs {
     int64_t ends[kFastCatNMax];
     int64_t row_strides[kFastCatNMax];
     int64_t uniform_w;
+    FastDivmod row_dm;
+    FastDivmod uni_dm;
     int n;
+    int use_u32;
 };
 
 template <typename T>
-__global__ void k_cat_n_contig(
+__global__ __launch_bounds__(256) void k_cat_n_contig(
     CatNArgs args, T* __restrict__ out, int64_t outer, int64_t row_w
 ) {
-    int64_t total = outer * row_w;
+    const int64_t total = outer * row_w;
+    if (args.use_u32) {
+        const uint32_t tot32 = static_cast<uint32_t>(total);
+        for (uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+             idx < tot32;
+             idx += gridDim.x * blockDim.x) {
+            uint32_t col = 0u;
+            uint32_t o = fast_divmod_u32(idx, args.row_dm, col);
+            if (args.uniform_w > 0) {
+                uint32_t off = 0u;
+                uint32_t k = fast_divmod_u32(col, args.uni_dm, off);
+                const T* src = static_cast<const T*>(args.ptrs[k]);
+                out[idx] = __ldg(src + static_cast<int64_t>(o) * args.row_strides[k] + static_cast<int64_t>(off));
+            } else {
+                int lo = 0, hi = args.n - 1;
+                int64_t col64 = static_cast<int64_t>(col);
+                while (lo < hi) {
+                    int mid = (lo + hi) >> 1;
+                    if (col64 < args.ends[mid]) hi = mid;
+                    else lo = mid + 1;
+                }
+                int64_t prev = lo > 0 ? args.ends[lo - 1] : 0;
+                const T* src = static_cast<const T*>(args.ptrs[lo]);
+                out[idx] = __ldg(src + static_cast<int64_t>(o) * args.row_strides[lo] + (col64 - prev));
+            }
+        }
+        return;
+    }
     for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
          idx < total;
          idx += static_cast<int64_t>(gridDim.x) * blockDim.x) {
@@ -674,7 +705,13 @@ void cuda_fast_cat_n_contig(
     }
     args.uniform_w = uniform ? first_w : 0;
     int64_t row_w = acc;
-    int blocks = grid_blocks(outer * row_w);
+    int64_t total_items = outer * row_w;
+    bool u32_ok = (total_items <= 0x7fffffffLL && row_w >= 1 && row_w <= 0x7fffffffLL
+                   && (!uniform || (first_w >= 1 && first_w <= 0x7fffffffLL)));
+    args.use_u32 = u32_ok ? 1 : 0;
+    args.row_dm = u32_ok ? make_fast_divmod(static_cast<uint32_t>(row_w)) : FastDivmod{1u, 0u, 0u};
+    args.uni_dm = (u32_ok && uniform) ? make_fast_divmod(static_cast<uint32_t>(first_w)) : FastDivmod{1u, 0u, 0u};
+    int blocks = grid_blocks(total_items);
     if (shift == 4) {
         k_cat_n_contig<int4><<<blocks, 256, 0, fast_ops_stream()>>>(args, static_cast<int4*>(out), outer, row_w);
     } else if (shift == 2) {
@@ -3260,28 +3297,63 @@ __global__ void k_histc_global_f32(
     }
 }
 
-// ---- Fast 3D Cross Product ----
-__global__ void k_cross_inner1_f32(
+// ---- Fast 3D Cross Product (coalesced shared-memory tile + FastDivmod strided) ----
+__global__ __launch_bounds__(256) void k_cross_inner1_f32(
     const float* __restrict__ a, const float* __restrict__ b, float* __restrict__ out,
     int64_t outer
 ) {
-    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-         i < outer;
-         i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
-        int64_t base = i * 3;
-        float a0 = a[base], a1 = a[base + 1], a2 = a[base + 2];
-        float b0 = b[base], b1 = b[base + 1], b2 = b[base + 2];
-        out[base]     = a1 * b2 - a2 * b1;
-        out[base + 1] = a2 * b0 - a0 * b2;
-        out[base + 2] = a0 * b1 - a1 * b0;
+    __shared__ float sa[768];
+    __shared__ float sb[768];
+    const int tid = threadIdx.x;
+    const int64_t n_tiles = (outer + 255) >> 8;
+    for (int64_t tile = blockIdx.x; tile < n_tiles; tile += gridDim.x) {
+        const int64_t vec_base = tile << 8;
+        const int64_t rem_vec = outer - vec_base;
+        const int n_vec = static_cast<int>(rem_vec < 256 ? rem_vec : 256);
+        const int n_elem = n_vec * 3;
+        const int64_t elem_base = vec_base * 3;
+        for (int j = tid; j < n_elem; j += 256) {
+            sa[j] = a[elem_base + j];
+            sb[j] = b[elem_base + j];
+        }
+        __syncthreads();
+        if (tid < n_vec) {
+            const int t3 = tid * 3;
+            float a0 = sa[t3], a1 = sa[t3 + 1], a2 = sa[t3 + 2];
+            float b0 = sb[t3], b1 = sb[t3 + 1], b2 = sb[t3 + 2];
+            sa[t3]     = a1 * b2 - a2 * b1;
+            sa[t3 + 1] = a2 * b0 - a0 * b2;
+            sa[t3 + 2] = a0 * b1 - a1 * b0;
+        }
+        __syncthreads();
+        for (int j = tid; j < n_elem; j += 256) {
+            out[elem_base + j] = sa[j];
+        }
+        __syncthreads();
     }
 }
 
-__global__ void k_cross_strided_f32(
+__global__ __launch_bounds__(256) void k_cross_strided_f32(
     const float* __restrict__ a, const float* __restrict__ b, float* __restrict__ out,
-    int64_t outer, int64_t inner
+    int64_t outer, int64_t inner, FastDivmod inner_dm, int use_u32
 ) {
-    int64_t total = outer * inner;
+    const int64_t total = outer * inner;
+    if (use_u32) {
+        const uint32_t tot32 = static_cast<uint32_t>(total);
+        for (uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+             idx < tot32;
+             idx += gridDim.x * blockDim.x) {
+            uint32_t ii = 0u;
+            uint32_t o = fast_divmod_u32(idx, inner_dm, ii);
+            int64_t base = static_cast<int64_t>(o) * 3 * inner + static_cast<int64_t>(ii);
+            float a0 = a[base], a1 = a[base + inner], a2 = a[base + 2 * inner];
+            float b0 = b[base], b1 = b[base + inner], b2 = b[base + 2 * inner];
+            out[base]             = a1 * b2 - a2 * b1;
+            out[base + inner]     = a2 * b0 - a0 * b2;
+            out[base + 2 * inner] = a0 * b1 - a1 * b0;
+        }
+        return;
+    }
     for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
          idx < total;
          idx += static_cast<int64_t>(gridDim.x) * blockDim.x) {
@@ -3673,10 +3745,14 @@ void cuda_fast_cross_f32(
     int64_t outer, int64_t inner
 ) {
     if (outer <= 0 || inner <= 0) return;
+    cudaStream_t stream = fast_ops_stream();
     if (inner == 1) {
-        k_cross_inner1_f32<<<grid_blocks(outer), 256, 0, fast_ops_stream()>>>(a, b, out, outer);
+        k_cross_inner1_f32<<<grid_blocks(outer), 256, 0, stream>>>(a, b, out, outer);
     } else {
-        k_cross_strided_f32<<<grid_blocks(outer * inner), 256, 0, fast_ops_stream()>>>(a, b, out, outer, inner);
+        int64_t total = outer * inner;
+        bool u32 = (total <= 0x7fffffffLL && inner >= 1 && inner <= 0x7fffffffLL);
+        FastDivmod dm = u32 ? make_fast_divmod(static_cast<uint32_t>(inner)) : FastDivmod{1u, 0u, 0u};
+        k_cross_strided_f32<<<grid_blocks(total), 256, 0, stream>>>(a, b, out, outer, inner, dm, u32 ? 1 : 0);
     }
     checkCudaErrors(cudaGetLastError());
 }
@@ -3877,17 +3953,8 @@ void cuda_fast_slice_fill(
 
 // ============================================================================
 // Basic-slice N-D tensor write (e.g. KV-cache k_cache[:, :, pos:pos+L, :] = k)
-// & strided-to-dense materialization (including stride-0 expanded GQA views)
 // ============================================================================
 namespace {
-
-struct StridedCopyArgs {
-    int64_t base_offset;
-    int64_t strides[8];
-    int64_t lens[8];
-    int64_t total;
-    int rank;
-};
 
 template <typename T>
 __global__ void k_slice_write_2d_contig_inner(
@@ -3938,61 +4005,6 @@ static void launch_slice_write_t(void* dst_v, const void* src_v, const StridedCo
     } else {
         k_slice_write_nd<T><<<blocks, 256, 0, stream>>>(dst, src, args);
     }
-}
-
-template <typename T>
-__global__ void k_strided_to_dense_2d_contig_inner(
-    T* __restrict__ dst, const T* __restrict__ src,
-    int64_t row_stride, int64_t cols, int64_t total
-) {
-    int64_t tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    int64_t step = static_cast<int64_t>(gridDim.x) * blockDim.x;
-    for (int64_t i = tid; i < total; i += step) {
-        int64_t r = i / cols;
-        int64_t c = i - r * cols;
-        dst[i] = src[r * row_stride + c];
-    }
-}
-
-template <typename T>
-__global__ void k_strided_to_dense_nd(
-    T* __restrict__ dst, const T* __restrict__ src, StridedCopyArgs args
-) {
-    int64_t tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    int64_t step = static_cast<int64_t>(gridDim.x) * blockDim.x;
-    for (int64_t i = tid; i < args.total; i += step) {
-        int64_t rem = i;
-        int64_t off = 0;
-        #pragma unroll
-        for (int d = 7; d >= 0; --d) {
-            if (d < args.rank) {
-                int64_t l = args.lens[d];
-                int64_t q = rem / l;
-                int64_t idx = rem - q * l;
-                off += idx * args.strides[d];
-                rem = q;
-            }
-        }
-        dst[i] = src[off];
-    }
-}
-
-template <typename T>
-static void launch_strided_to_dense_t(void* dst_v, const void* src_v, const StridedCopyArgs& args, cudaStream_t stream) {
-    auto* dst = static_cast<T*>(dst_v);
-    const auto* src = static_cast<const T*>(src_v);
-    int64_t raw_blocks = (args.total + 255) / 256;
-    int blocks = raw_blocks > 65535 ? 65535 : (raw_blocks < 1 ? 1 : static_cast<int>(raw_blocks));
-    if (args.rank == 2 && args.strides[1] == 1) {
-        k_strided_to_dense_2d_contig_inner<T><<<blocks, 256, 0, stream>>>(
-            dst, src, args.strides[0], args.lens[1], args.total);
-    } else {
-        k_strided_to_dense_nd<T><<<blocks, 256, 0, stream>>>(dst, src, args);
-    }
-}
-
-static inline bool checked_mul_i64(int64_t a, int64_t b, int64_t& out) {
-    return !__builtin_mul_overflow(a, b, &out);
 }
 
 static inline bool checked_add_i64(int64_t a, int64_t b, int64_t& out) {
@@ -4095,81 +4107,6 @@ void cuda_fast_slice_write_nd(
 
 uint64_t cuda_fast_ops_test_slice_write_vec16_count() {
     return g_test_slice_write_vec16_count.load(std::memory_order_acquire);
-}
-
-void cuda_fast_strided_to_dense(
-    void* dst, const void* src,
-    const int64_t* shape, const int64_t* src_strides,
-    int rank, int elem_bytes
-) {
-    if (rank < 1 || rank > 8) return;
-    if (elem_bytes != 1 && elem_bytes != 2 && elem_bytes != 4 && elem_bytes != 8) return;
-    StridedCopyArgs args{};
-    args.base_offset = 0;
-    args.total = 1;
-    args.rank = 0;
-    for (int d = 0; d < rank; ++d) {
-        if (shape[d] <= 0) return;
-        if (shape[d] > 1) {
-            int64_t st = src_strides[d];
-            int64_t expected_outer = 0;
-            if (args.rank > 0 && st > 0 && checked_mul_i64(st, shape[d], expected_outer)
-                    && args.strides[args.rank - 1] == expected_outer) {
-                CHECK(checked_mul_i64(args.lens[args.rank - 1], shape[d], args.lens[args.rank - 1]))
-                    << "cuda_fast_strided_to_dense length overflow";
-                args.strides[args.rank - 1] = st;
-            } else {
-                args.strides[args.rank] = st;
-                args.lens[args.rank] = shape[d];
-                args.rank++;
-            }
-            CHECK(checked_mul_i64(args.total, shape[d], args.total))
-                << "cuda_fast_strided_to_dense total elements overflow";
-        }
-    }
-    cudaStream_t stream = fast_ops_stream();
-    if (args.rank == 0 || (args.rank == 1 && args.strides[0] == 1)) {
-        checkCudaErrors(cudaMemcpyAsync(
-            dst, src, static_cast<size_t>(args.total) * static_cast<size_t>(elem_bytes),
-            cudaMemcpyDeviceToDevice, stream));
-        return;
-    }
-    if (args.rank >= 2 && args.strides[args.rank - 1] == 1) {
-        int64_t inner_bytes = 0;
-        const bool inner_ok = checked_mul_i64(
-            args.lens[args.rank - 1], static_cast<int64_t>(elem_bytes), inner_bytes);
-        bool vec16 = inner_ok && (inner_bytes % 16 == 0)
-            && (reinterpret_cast<uintptr_t>(dst) % 16 == 0)
-            && (reinterpret_cast<uintptr_t>(src) % 16 == 0);
-        if (vec16) {
-            for (int d = 0; d < args.rank - 1; ++d) {
-                int64_t stride_bytes = 0;
-                if (!checked_mul_i64(args.strides[d], static_cast<int64_t>(elem_bytes), stride_bytes)
-                        || (stride_bytes % 16 != 0)) {
-                    vec16 = false;
-                    break;
-                }
-            }
-        }
-        if (vec16) {
-            StridedCopyArgs vargs = args;
-            int scale = 16 / elem_bytes;
-            vargs.lens[vargs.rank - 1] /= scale;
-            for (int d = 0; d < vargs.rank - 1; ++d) vargs.strides[d] /= scale;
-            vargs.total /= scale;
-            launch_strided_to_dense_t<uint4>(dst, src, vargs, stream);
-            checkCudaErrors(cudaGetLastError());
-            return;
-        }
-    }
-    switch (elem_bytes) {
-        case 1: launch_strided_to_dense_t<uint8_t>(dst, src, args, stream); break;
-        case 2: launch_strided_to_dense_t<uint16_t>(dst, src, args, stream); break;
-        case 4: launch_strided_to_dense_t<uint32_t>(dst, src, args, stream); break;
-        case 8: launch_strided_to_dense_t<uint64_t>(dst, src, args, stream); break;
-        default: break;
-    }
-    checkCudaErrors(cudaGetLastError());
 }
 
 // ============================================================================

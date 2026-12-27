@@ -24,17 +24,17 @@ def test_gather_rows_2d_with_reshaped_view_indices(device, idx_dtype, cols):
     with torch.no_grad(), forbid_backend_fallbacks():
         table = torch.tensor(table_np, device=device, dtype=torch.float32)
         idx_2d = torch.tensor(idx_2d_np, device=device, dtype=idx_dtype)
-        # Materialize the 2-D index tensor before flattening so eager CUDA view
-        # unwrapping encounters a finished multi-D base tensor.
+        # Materialize the 2-D index tensor before flattening so CUDA indexing
+        # of the flattened view encounters a finished multi-D base tensor.
         jt.sync([table, idx_2d], device == "cuda")
 
-        # Probe launcher availability with a materialized 1-D index so a
+        # Probe public indexing readiness with a materialized 1-D index so a
         # view-unwrapping regression cannot silently disable the assertion.
         probe_idx = torch.tensor([0, 1], device=device, dtype=idx_dtype)
         jt.sync([probe_idx], device == "cuda")
         eager_rows_supported = (
             device == "cuda"
-            and jt.core._cuda_eager_gather_rows_2d(table, probe_idx, False) is not None
+            and table[probe_idx].is_finished
         )
         for _ in range(3):
             flat_idx = idx_2d.view(-1)
@@ -69,8 +69,7 @@ def test_gather_pairs_2d_with_reshaped_view_indices(device, i0_dtype, i1_dtype):
     table_np = rng.normal(size=(n_rows, n_cols)).astype(np.float32)
     i0_full_np = rng.integers(0, n_rows, size=(22, 17), dtype=np.int64)
     i1_full_np = rng.integers(0, n_cols, size=(22, 17), dtype=np.int64)
-    # Materialize nonzero-offset slices before reshaping so unwrap_ready_cuda_view
-    # resolves to finished 2-D views with storage_offset_bytes > 0.
+    # Materialize nonzero-offset slices before reshaping the index views.
     i0_2d_np = i0_full_np[3:, :]
     i1_2d_np = i1_full_np[3:, :]
     expected = table_np[i0_2d_np.reshape(-1), i1_2d_np.reshape(-1)]
@@ -90,7 +89,7 @@ def test_gather_pairs_2d_with_reshaped_view_indices(device, i0_dtype, i1_dtype):
         jt.sync([probe_i0, probe_i1], device == "cuda")
         eager_pairs_supported = (
             device == "cuda"
-            and jt.core._cuda_eager_gather_pairs_2d(table, probe_i0, probe_i1, False) is not None
+            and table[probe_i0, probe_i1].is_finished
         )
         for _ in range(3):
             flat_i0 = i0_2d.view(-1)

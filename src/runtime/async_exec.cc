@@ -22,7 +22,7 @@
 #include <Python.h>
 #include "core/node.h"
 #include "runtime/async_exec.h"
-#include "runtime/launch_diagnostics.h"
+#include "runtime/graph_entry_state.h"
 
 namespace jittor {
 
@@ -33,17 +33,6 @@ EXTERN_LIB void register_cleanup_callback(void (*cb)());
 std::atomic<int> async_exec_inflight{0};
 
 namespace {
-
-// The bindings this thread is inside of, innermost first, and the innermost
-// one that is suspended in a call back into Python: the ones above it are
-// running C++ now. Grouped into one struct so hot entries perform at most one
-// TLS lookup instead of three.
-struct AsyncThreadState {
-    GraphEntryScope* top_scope = nullptr;
-    GraphEntryScope* suspended_at = nullptr;
-    bool is_worker = false;
-};
-thread_local AsyncThreadState async_tls;
 
 // Leaked on purpose, as `graph_mutation_mutex()` is: the worker may still be
 // asked to stop from an exit-time callback.
@@ -142,7 +131,7 @@ void lock_graph(int depth=1, bool may_release_gil=true) {
 }
 
 void lock_resumed_bindings() {
-    auto& tls = async_tls;
+    auto& tls = graph_entry_state();
     for (auto* scope = tls.top_scope; scope && scope != tls.suspended_at; scope = scope->outer) {
         if (scope->locked) continue;
         lock_graph();
@@ -154,7 +143,7 @@ void lock_resumed_bindings() {
 // except the ones only graph construction reads, which models flip inside a
 // forward (`torch.no_grad()`, autocast).
 void wait_before_flag_set(const char* name) {
-    if (!async_exec_inflight.load(std::memory_order_acquire) || async_tls.is_worker) return;
+    if (!async_exec_inflight.load(std::memory_order_acquire) || graph_entry_state().is_worker) return;
     if (!strcmp(name, "no_grad") || !strcmp(name, "amp_reg")
             || !strcmp(name, "auto_mixed_precision_level")
             || !strcmp(name, "node_order")
@@ -259,7 +248,7 @@ struct SpinBudget {
 };
 
 void worker_main() {
-    async_tls.is_worker = true;
+    graph_entry_state().is_worker = true;
     SpinBudget worker_spin;
     for (;;) {
         std::function<void()> job;
@@ -368,11 +357,11 @@ void stop_worker() {
 // `subprocess.Popen` forks with the GIL held, and from a thread that may hold
 // the graph lock, so this waits with neither.
 void before_fork() {
-    if (!worker->thread || async_tls.is_worker) return;
+    if (!worker->thread || graph_entry_state().is_worker) return;
     wait_for_worker_unlocked();
 }
 void in_child() {
-    async_tls.is_worker = false;
+    graph_entry_state().is_worker = false;
     worker = new Worker();
     placement->pinned = -2;
     placement->affinity_valid = false;
@@ -430,10 +419,9 @@ bool async_exec_placed() {
 
 GraphEntryScope::GraphEntryScope(bool may_release_gil)
     : outer(nullptr), locked(false), counted_thread(false) {
-    auto& tls = async_tls;
+    auto& tls = graph_entry_state();
     outer = tls.top_scope;
     tls.top_scope = this;
-    enter_launch_origin_entry(outer_origin_active, outer_origin);
     // Track currently-active binding threads via Dekker seq_cst fence against
     // async_exec_try_submit instead of a permanent one-way latch, so transient
     // weight-loader threads (e.g. transformers from_pretrained ThreadPoolExecutor)
@@ -455,29 +443,28 @@ GraphEntryScope::GraphEntryScope(bool may_release_gil)
 }
 
 GraphEntryScope::~GraphEntryScope() {
-    leave_launch_origin_entry(outer_origin_active, outer_origin);
     if (locked) graph_mutation_mutex().unlock();
-    async_tls.top_scope = outer;
+    graph_entry_state().top_scope = outer;
     if (counted_thread)
         active_binding_threads.fetch_sub(1, std::memory_order_release);
 }
 
 GraphLockSuspend::GraphLockSuspend()
     : depth(graph_mutation_mutex().release_all()), boundary(nullptr) {
-    auto& tls = async_tls;
+    auto& tls = graph_entry_state();
     boundary = tls.suspended_at;
     tls.suspended_at = tls.top_scope;
 }
 
 GraphLockSuspend::~GraphLockSuspend() {
-    async_tls.suspended_at = boundary;
+    graph_entry_state().suspended_at = boundary;
     if (depth) lock_graph(depth);
     // A batch handed over while this was suspended: what resumes now runs
     // under the lock as well.
     if (async_exec_inflight.load(std::memory_order_acquire)) lock_resumed_bindings();
 }
 
-bool on_async_worker() { return async_tls.is_worker; }
+bool on_async_worker() { return graph_entry_state().is_worker; }
 
 bool async_exec_single_thread() {
     return active_binding_threads.load(std::memory_order_acquire) <= 1;
@@ -503,7 +490,7 @@ bool async_exec_handover_pays() {
 void async_exec_hold_active_bindings() { lock_resumed_bindings(); }
 
 bool async_exec_defer_python_release(std::function<void()>&& release) {
-    if (!async_tls.is_worker) return false;
+    if (!graph_entry_state().is_worker) return false;
     auto& state = python_releases_state();
     std::lock_guard<std::mutex> lock(state.mutex);
     state.queue.push_back(std::move(release));
@@ -557,7 +544,7 @@ struct PyErrSnapshot {
 
 inline bool has_runnable_python_releases() {
     auto& state = python_releases_state();
-    return !async_tls.is_worker
+    return !graph_entry_state().is_worker
         && state.pending.load(std::memory_order_acquire)
         && Py_IsInitialized()
         && PyGILState_Check();
@@ -680,7 +667,7 @@ void async_exec_submit(std::function<void()>&& job) {
 }
 
 void async_exec_wait() {
-    if (async_tls.is_worker) return;
+    if (graph_entry_state().is_worker) return;
     std::exception_ptr worker_error;
     std::exception_ptr release_error;
     PyErrSnapshot release_py_error;

@@ -5,6 +5,7 @@
 #include <vector>
 #include "ops/composite/contiguous_op.h"
 #include "core/var.h"
+#include "ops/composite/contiguous_transpose_cuda.h"
 
 namespace jittor {
 static int transpose_column_begin(const Var* input, int unit_axis, int64& columns) {
@@ -623,6 +624,15 @@ void launch_tiled_contiguous(Var* x, Var* y, int unit_axis) {
         }
         output_stride *= size;
     }
+    bool dense = copy.input_row_stride == copy.columns && copy.output_column_stride == copy.rows;
+    for (int d = 0; d < copy.batch_dims; ++d)
+        dense &= copy.input_batch_stride[d] == copy.output_batch_stride[d];
+    if (dense && (sizeof(Tx) == 2 || sizeof(Tx) == 4 || sizeof(Tx) == 8)) {
+        using Raw = std::conditional_t<sizeof(Tx) == 2, uint16_t,
+                    std::conditional_t<sizeof(Tx) == 4, uint32_t, uint64_t>>;
+        if (cuda_transpose::launch<Raw>(x->ptr<Tx>(), y->ptr<Tx>(), copy.rows,
+                                        copy.columns, y->num, cudaStreamPerThread)) return;
+    }
     copy.column_tiles = (copy.columns - 1) / transpose_tile_size + 1;
     const index_t row_tiles = (copy.rows - 1) / transpose_tile_size + 1;
     copy.matrix_tiles = row_tiles * copy.column_tiles;
@@ -653,21 +663,35 @@ void ContiguousOp::jit_run() {
         // upstream producer into ContiguousOp.
         index_t above@{DIM-1} = 1;
         @for(d, DIM-2, -1, -1, index_t above@d = above@{d+1} * xshape@{d+1};)
+        // For a 2-D view the address is i*s1 + (i/cols)*(s0-cols*s1).
+        // Subtract in unsigned arithmetic: the row adjustment may be
+        // negative or overflow even when the final storage index fits.
+        @if(@is_def(JIT_cuda) && !@is_def(JIT_rocm) && DIM==2 && @strcmp(@index_t,int32)==0,
+            uint32 row_gap_value = (uint32)xstride0 - (uint32)xshape1 * (uint32)xstride1;
+        )
         index_t num = y->num;
         for (index_t i=0; i<num; ++i) {
-            @if(XBLOCK_LOG2,
-                index_t row = i >> @{XBLOCK_LOG2};
-                index_t offset = i & ((1 << @{XBLOCK_LOG2})-1);
-                @for(d, 0, DIM-1,
-                    @if(XSMASK>>d&1,
-                        offset += @if(d, (row / (above@d >> @{XBLOCK_LOG2}) % xshape@d), (row / (above@d >> @{XBLOCK_LOG2}))) * xstride@d;
-                    )
-                )
+            @if(@is_def(JIT_cuda) && !@is_def(JIT_rocm) && DIM==2 && @strcmp(@index_t,int32)==0,
+                index_t offset = (index_t)((uint32)i * (uint32)xstride1
+                    + (row_gap_value ? (uint32)(i / xshape1) * row_gap_value : 0u));
             ,
-                index_t offset = 0;
-                @for(d, 0, DIM,
-                    @if(XSMASK>>d&1,
-                        offset += @if(d, (i / above@d % xshape@d), (i / above@d)) * xstride@d;
+                @if(XBLOCK_LOG2,
+                    index_t row = i >> @{XBLOCK_LOG2};
+                    index_t offset = i & ((1 << @{XBLOCK_LOG2})-1);
+                    @for(d, 0, DIM-1,
+                        @if(XSMASK>>d&1,
+                            offset += @if(d, (row / (above@d >> @{XBLOCK_LOG2}) % xshape@d), (row / (above@d >> @{XBLOCK_LOG2}))) * xstride@d;
+                        )
+                    )
+                ,
+                    // get_jit_define rebuilds a member key with the standalone
+                    // prefix. Packed and tiled keys omit the mask so their
+                    // fused scalar body must read every live stride including zero.
+                    index_t offset = 0;
+                    @for(d, 0, DIM,
+                        @if(XSMASK>>d&1 || COPY_WIDTH > 1 || @is_def(TILED_TRANSPOSE),
+                            offset += @if(d, (i / above@d % xshape@d), (i / above@d)) * xstride@d;
+                        )
                     )
                 )
             )

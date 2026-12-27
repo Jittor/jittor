@@ -69,6 +69,7 @@ DEFINE_FLAG(int, use_nvrtc, 1,
     "instead of invoking the external compiler (1=enabled, 0=disabled).");
 
 DECLARE_FLAG(string, nvcc_path);
+DECLARE_FLAG(string, nvcc_flags);
 DECLARE_FLAG(string, cache_path);
 DECLARE_FLAG(vector<int>, cuda_archs);
 DECLARE_FLAG(int, profiler_enable);
@@ -3699,6 +3700,8 @@ struct NvrtcCodeKernel {
     int n_in = 0;
     int n_out = 0;
     bool use_int64 = false;
+    static constexpr size_t max_float_args = 16;
+    std::vector<std::string> float_keys;
     std::vector<int> in_dims;
     std::vector<int> out_dims;
 };
@@ -3776,6 +3779,43 @@ static bool split_top_level_commas(const std::string& s, std::vector<std::string
     if (paren != 0 || bracket != 0) return false;
     parts.push_back(s.substr(start));
     return true;
+}
+
+// Flat elementwise kernels may pass pointers, an explicit element count
+// and runtime floats instead of @ARGS. Verify the declaration and call in
+// lockstep: the driver API does not perform C++ argument conversions.
+static bool parse_flat_args(const std::string& device, const std::string& args,
+                            const std::string& kernel, const std::string& count,
+                            NvrtcCodeKernel& ck) {
+    LaunchExprParser def{device, 0, ck.pool, 0, 0, {}, {}};
+    LaunchExprParser call{args, 0, ck.pool, 0, 0, {}, {}};
+    std::string name;
+    if (!def.consume("__global__") || !def.consume("static") || !def.consume("void")
+            || !def.peek_ident(name) || name != kernel || !def.consume("(")) return false;
+    for (int i = 0; i < ck.n_in; ++i) {
+        if (!def.consume("const") || !def.consume("float") || !def.consume("*")
+                || !def.peek_ident(name) || !def.consume(",")
+                || !call.consume(("in" + std::to_string(i) + "_p").c_str())
+                || !call.consume(",")) return false;
+    }
+    if (!def.consume("float") || !def.consume("*") || !def.peek_ident(name)
+            || !def.consume(",") || !def.peek_ident(name) || name != "int64_t"
+            || !def.peek_ident(name) || !call.consume("out0_p")
+            || !call.consume(",") || !call.consume(count.c_str()))
+        return false;
+    while (call.consume(",")) {
+        if (ck.float_keys.size() == NvrtcCodeKernel::max_float_args
+                || !def.consume(",") || !def.peek_ident(name) || name != "float"
+                || !def.peek_ident(name) || !call.consume("data[\"")) return false;
+        size_t start = call.pos;
+        if (!call.peek_ident(name) || name.size() != call.pos - start
+                || args.compare(call.pos, 2, "\"]") != 0) return false;
+        call.pos += 2;
+        ck.float_keys.push_back(name);
+    }
+    call.skip_ws();
+    return !ck.float_keys.empty() && call.pos == args.size()
+        && def.consume(")") && def.consume("{");
 }
 
 static bool has_disallowed_code_op_construct(const std::string& text) {
@@ -4081,7 +4121,8 @@ void nvrtc_code_op_entry(Op* op) {
     USER_CHECK(bx > 0 && by > 0 && bz > 0) << "NVRTC CodeOp invalid block dims";
     unsigned int smem = ck->smem_expr >= 0 ? static_cast<unsigned int>(std::max<int64_t>(0, ck->pool.eval(ck->smem_expr, cop))) : 0u;
 
-    // Pack exact @ARGS signature: (in{i}_p, in{i}_shape{j}..., out{i}_p, out{i}_shape{j}..., int __tmp)
+    // Pack pointers with their shape dimensions (zero for flat calls).
+    // @ARGS signature: (in{i}_p, in{i}_shape{j}..., out{i}_p, out{i}_shape{j}..., int __tmp)
     void* ptr_buf[64];
     int32_t shape_buf32[128];
     int64_t shape_buf64[128];
@@ -4117,7 +4158,19 @@ void nvrtc_code_op_entry(Op* op) {
         }
     }
     int tmp_arg = 0;
-    params[pi++] = &tmp_arg;
+    float float_args[NvrtcCodeKernel::max_float_args];
+    if (ck->float_keys.empty()) {
+        params[pi++] = &tmp_arg;
+    } else {
+        params[pi++] = &cop->_outputs[0]->num;
+        const auto& data = cop->effective_data();
+        for (size_t i = 0; i < ck->float_keys.size(); ++i) {
+            auto it = data.find(ck->float_keys[i]);
+            // Match DataMap::operator[] for absent keys.
+            float_args[i] = it == data.end() ? 0.f : static_cast<float>(it->second);
+            params[pi++] = &float_args[i];
+        }
+    }
 
     int dev = current_device();
     auto& api = nvrtc_api();
@@ -4215,6 +4268,80 @@ void nvrtc_code_op_entry(Op* op) {
 #endif
 }
 
+static constexpr char kCodeBodyMark[] = "__JT_NVRTC_CODE_BODY_9F2A__";
+
+// The macro template emits rank-specific #defines even for a flat kernel.
+// Inspect the expanded body (including user headers), so e.g. @ARGS_DEF
+// still contributes its exact parameter list to the raw kernel cache key.
+static void trim_code_defines(std::string& device) {
+    const auto mark = device.find(kCodeBodyMark);
+    if (mark == std::string::npos) return;
+    device.erase(mark, sizeof(kCodeBodyMark) - 1);
+    // Keep all definitions for macro users, preprocessing directives,
+    // line splicing, or code that can observe the prefix's line count.
+    for (const char* token : {"_stride", "out_", "ARGS", "PRECALC", "#",
+                              "%:", "??", "\\", "LINE", "assert"}) {
+        if (device.find(token, mark) != std::string::npos) return;
+    }
+    // @alias also rewrites the bare identifier 'out', independent of rank.
+    device.replace(0, mark, "#define out out0\n");
+}
+
+JIT_TEST(nvrtc_code_rank_defines) {
+    auto source = [](int rank, const std::string& body) {
+        std::string device = OpCompiler::precompile(
+            {{"out0_dim", std::to_string(rank)}, {"out0_type", "float"}},
+            std::string("@alias(out, out0)\n") + kCodeBodyMark + body);
+        trim_code_defines(device);
+        return device;
+    };
+    const std::string flat = "out[i] = x[i] * a;";
+    ASSERT(source(0, flat) == "#define out out0\n" + flat);
+    ASSERT(source(0, flat) == source(2, flat));
+    ASSERT(source(1, flat) != source(1, "out[i] = -x[i];"));
+    ASSERT(source(1, "int n = @out0_dim;") != source(2, "int n = @out0_dim;"));
+    for (const char* body : {"out_dim", "out_shape0", "out0_stride0", "ARGS_DEF",
+                             "PRECALC", "__LINE__", "#define CAT(x,y) x##y\n"}) {
+        ASSERT(source(1, body) != source(2, body));
+    }
+}
+
+vector<string> shsplit(const string& command);
+
+// The flat path replaces an NVCC launch. Only use its fixed NVRTC options
+// for the standard startup flags. In particular, "backend" preserves NVCC's
+// --use_fast_math (including FTZ), unlike an empty NVRTC option list.
+static bool flat_code_math_supported(const std::string& policy, const std::string& flags) {
+    if (policy == "backend") return false;
+    bool fast_math = false;
+    for (const auto& token : shsplit(flags)) {
+        if (token == "--use_fast_math") {
+            fast_math = true;
+            continue;
+        }
+        // Also reject short spellings, separate values and option files.
+        for (const char* option : {"-ftz", "-fmad", "-prec-div", "-prec-sqrt",
+                                   "-use_fast_math", "-options-file", "-optf"}) {
+            if (token.find(option) != std::string::npos) return false;
+        }
+    }
+    return policy == "strict" || fast_math;
+}
+
+JIT_TEST(nvrtc_flat_math_flags) {
+    const std::string startup = " -O2 --use_fast_math ";
+    ASSERT(flat_code_math_supported("strict", startup));
+    ASSERT(flat_code_math_supported("fast", startup));
+    ASSERT(!flat_code_math_supported("backend", startup));
+    ASSERT(!flat_code_math_supported("fast", "-O2"));
+    for (const char* extra : {"--ftz=true", "-ftz false", "--fmad=false",
+                             "-prec-div=true", "--prec-sqrt=false", "-use_fast_math",
+                             "--options-file=custom.flags", "-optf custom.flags"}) {
+        ASSERT(!flat_code_math_supported("strict", startup + extra));
+        ASSERT(!flat_code_math_supported("fast", startup + extra));
+    }
+}
+
 jit_op_entry_t nvrtc_try_compile_code_op(Op* op, const std::string& jit_key) {
 #if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
     if (g_nvrtc_skip_code_compile || !use_nvrtc || !nvrtc_is_available() || profiler_enable || jit_search_kernel || graph_capture_recording)
@@ -4266,11 +4393,18 @@ jit_op_entry_t nvrtc_try_compile_code_op(Op* op, const std::string& jit_key) {
     if (!src_ptr || src_ptr->empty()) return nullptr;
     if (has_disallowed_code_op_construct(*hdr_ptr) || has_disallowed_code_op_construct(*src_ptr))
         return nullptr;
-    // Fast eligibility check: requires canonical @ARGS_DEF + @ARGS launch pattern
-    if (src_ptr->find("@ARGS_DEF") == std::string::npos && hdr_ptr->find("@ARGS_DEF") == std::string::npos)
+    const bool flat = src_ptr->find("@ARGS_DEF") == std::string::npos &&
+                      hdr_ptr->find("@ARGS_DEF") == std::string::npos;
+    if (flat) {
+        if (!hdr_ptr->empty() || out_types.size() != 1 || cop->_outputs[0]->dtype() != ns_float32
+                || src_ptr->find("out0->num") == std::string::npos
+                || src_ptr->find("data[\"") == std::string::npos
+                || src_ptr->find_first_of("#@") != std::string::npos) return nullptr;
+        for (Var* v : cop->_inputs)
+            if (v->dtype() != ns_float32) return nullptr;
+    } else if (src_ptr->find("@ARGS") == std::string::npos) {
         return nullptr;
-    if (src_ptr->find("@ARGS") == std::string::npos)
-        return nullptr;
+    }
 
     // Split src into lifted device definitions and host launch snippet (matching code_op_build_tail).
     const std::string& src = *src_ptr;
@@ -4324,6 +4458,7 @@ jit_op_entry_t nvrtc_try_compile_code_op(Op* op, const std::string& jit_key) {
 @define(PRECALC, @for(i, 0, IN_SIZE, @for(j, in@i@@_dim-2, -1, -1, auto in@i@@_stride@j = in@i@@_stride@{j+1} * in@i@@_shape@{j+1};)) @for(i, 0, OUT_SIZE, @for(j, out@i@@_dim-2, -1, -1, auto out@i@@_stride@j = out@i@@_stride@{j+1} * out@i@@_shape@{j+1};)))
 @alias(out, out0)
 )JTMACRO";
+    macro_tpl += kCodeBodyMark;
     macro_tpl += lifted_device + kSplitMark + launch_raw + kArgsMark + "@ARGS" + kArgsDefMark + "@ARGS_DEF";
 
     std::string expanded;
@@ -4339,13 +4474,30 @@ jit_op_entry_t nvrtc_try_compile_code_op(Op* op, const std::string& jit_key) {
         return nullptr;
 
     std::string exp_device = expanded.substr(0, p_split);
-    std::string exp_launch = strip_cpp_comments(expanded.substr(p_split + std::strlen(kSplitMark),
-                                                                p_args - (p_split + std::strlen(kSplitMark))));
+    // Keep string literals intact when reading the flat launch's data keys.
+    size_t launch_start = p_split + std::strlen(kSplitMark);
+    std::string exp_launch = flat ? launch_raw :
+        strip_cpp_comments(expanded.substr(launch_start, p_args - launch_start));
     std::string exp_args_norm = normalize_ws(expanded.substr(p_args + std::strlen(kArgsMark),
                                                              p_args_def - (p_args + std::strlen(kArgsMark))));
 
+    auto ck = std::make_unique<NvrtcCodeKernel>();
+    ck->n_in = static_cast<int>(cop->_inputs.size());
+    ck->n_out = static_cast<int>(cop->_outputs.size());
+    ck->in_dims = in_dims;
+    ck->out_dims = out_dims;
+
     // Parse single launch statement: <kname><<<grid, block[, smem]>>>(<args>);
     size_t l_pos = 0;
+    std::string count;
+    if (flat) {
+        LaunchExprParser host{exp_launch, 0, ck->pool, 0, 0, {}, {}};
+        if (!host.consume("const") || !host.consume("int64_t") || !host.peek_ident(count)
+                || !host.consume("=") || !host.consume("out0->num") || !host.consume(";")
+                || !host.consume("if") || !host.consume("(") || !host.consume(count.c_str())
+                || !host.consume(")")) return nullptr;
+        l_pos = host.pos;
+    }
     auto skip_launch_ws = [&]() {
         while (l_pos < exp_launch.size() && std::isspace(static_cast<unsigned char>(exp_launch[l_pos])))
             ++l_pos;
@@ -4374,9 +4526,13 @@ jit_op_entry_t nvrtc_try_compile_code_op(Op* op, const std::string& jit_key) {
         if (depth > 0) ++l_pos;
     }
     if (depth != 0) return nullptr;
-    std::string call_args_norm = normalize_ws(exp_launch.substr(a_start, l_pos - a_start));
+    auto args = exp_launch.substr(a_start, l_pos - a_start);
     ++l_pos; // skip ')'
-    if (call_args_norm != exp_args_norm) return nullptr;
+    if (flat) {
+        if (!parse_flat_args(lifted_device, args, kname, count, *ck)) return nullptr;
+        ck->in_dims.assign(ck->n_in, 0);
+        ck->out_dims.assign(ck->n_out, 0);
+    } else if (normalize_ws(args) != exp_args_norm) return nullptr;
 
     // Trailing text after launch may only contain ';', whitespace, and optional CHECK(0 == cudaGetLastError());
     std::string tail_norm = normalize_ws(exp_launch.substr(l_pos));
@@ -4399,11 +4555,16 @@ jit_op_entry_t nvrtc_try_compile_code_op(Op* op, const std::string& jit_key) {
     if (!split_top_level_commas(cfg_str, cfg_parts) || cfg_parts.size() < 2 || cfg_parts.size() > 3)
         return nullptr;
 
-    auto ck = std::make_unique<NvrtcCodeKernel>();
-    ck->n_in = static_cast<int>(cop->_inputs.size());
-    ck->n_out = static_cast<int>(cop->_outputs.size());
-    ck->in_dims = in_dims;
-    ck->out_dims = out_dims;
+    if (flat) {
+        // A 1D ceil-div grid preserves the host guard for empty tensors.
+        if (cfg_parts.size() != 2) return nullptr;
+        auto block = normalize_ws(cfg_parts[1]);
+        if (block.empty() || block.size() > 4 || block[0] == '0'
+                || block.find_first_not_of("0123456789") != std::string::npos) return nullptr;
+        auto suffix = "+" + std::to_string(std::stoi(block) - 1) + ")/" + block;
+        if (normalize_ws(cfg_parts[0]) != "(" + count + suffix) return nullptr;
+        cfg_parts[0] = "(out0->num" + suffix;
+    }
 
     {
         LaunchExprParser gp{cfg_parts[0], 0, ck->pool, ck->n_in, ck->n_out, in_dims, out_dims};
@@ -4419,6 +4580,8 @@ jit_op_entry_t nvrtc_try_compile_code_op(Op* op, const std::string& jit_key) {
         sp.skip_ws();
         if (ck->smem_expr < 0 || sp.pos != cfg_parts[2].size()) return nullptr;
     }
+
+    trim_code_defines(exp_device);
 
     // Rewrite `__global__ [static] void <kname>(` -> `extern "C" __global__ void jittor_code_nvrtc_k(`
     size_t g_pos = exp_device.find("__global__");
@@ -4505,6 +4668,9 @@ jit_op_entry_t nvrtc_try_compile_code_op(Op* op, const std::string& jit_key) {
         opts.push_back("-DJT_NVRTC_INDEX_I32");
     }
     std::string math_policy = extract_math_policy(jit_key);
+    if (flat && (!flat_code_math_supported(math_policy, nvcc_flags)
+                 || std::getenv("NVCC_PREPEND_FLAGS") || std::getenv("NVCC_APPEND_FLAGS")))
+        return nullptr;
     if (math_policy == "strict") {
         opts.push_back("--fmad=false");
         opts.push_back("--prec-div=true");

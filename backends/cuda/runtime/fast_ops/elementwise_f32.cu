@@ -763,6 +763,11 @@ __device__ __noinline__ void scan_warp_sum_f64_fallback(
     }
 }
 
+__device__ __forceinline__ int scan_prod_f32_is_risky(float x) {
+    uint32_t e = (__float_as_uint(x) >> 23) & 0xffu;
+    return (e <= 2u || e >= 253u) ? 1 : 0;
+}
+
 template <int IS_PROD>
 __global__ __launch_bounds__(256) void k_scan_warp_f32(
     const float* __restrict__ xp, float* __restrict__ yp, int64_t rows, int64_t width
@@ -774,18 +779,52 @@ __global__ __launch_bounds__(256) void k_scan_warp_f32(
     for (int64_t row = (int64_t)blockIdx.x * wpb + wid; row < rows; row += total_w) {
         const int64_t row_start = row * width;
         float carry = IS_PROD ? 1.0f : 0.0f;
+        int64_t seq_ckpt = 0;
+        float seq_ckpt_carry = 1.0f;
         int64_t first_nf_col = width;
         for (int64_t tile = 0; tile < width; tile += 32) {
             int64_t col = tile + lane;
             bool active = col < width;
-            float v = active ? xp[row_start + col] : (IS_PROD ? 1.0f : 0.0f);
+            float v_orig = active ? xp[row_start + col] : (IS_PROD ? 1.0f : 0.0f);
+            float v = v_orig;
+            int risky = 0;
+            if constexpr (IS_PROD) {
+                risky = scan_prod_f32_is_risky(carry) | scan_prod_f32_is_risky(v);
+            }
             #pragma unroll
             for (int d = 1; d < 32; d <<= 1) {
                 float n = __shfl_up_sync(0xffffffffu, v, d);
-                if (lane >= d) v = IS_PROD ? (v * n) : (v + n);
+                if (lane >= d) {
+                    v = IS_PROD ? (v * n) : (v + n);
+                    if constexpr (IS_PROD) risky |= scan_prod_f32_is_risky(v);
+                }
             }
             v = IS_PROD ? (v * carry) : (v + carry);
-            if constexpr (!IS_PROD) {
+            if constexpr (IS_PROD) {
+                risky |= scan_prod_f32_is_risky(v);
+                if (__any_sync(0xffffffffu, risky)) {
+                    float seq = seq_ckpt_carry;
+                    if (seq_ckpt < tile) {
+                        __syncwarp(0xffffffffu);
+                        if (lane == 0) {
+                            float exact = seq_ckpt_carry;
+                            for (int64_t c = seq_ckpt; c < tile; ++c) {
+                                exact = exact * xp[row_start + c];
+                                yp[row_start + c] = exact;
+                            }
+                            seq = exact;
+                        }
+                        seq = __shfl_sync(0xffffffffu, seq, 0);
+                    }
+                    for (int i = 0; i < 32; ++i) {
+                        float xi = __shfl_sync(0xffffffffu, v_orig, i);
+                        seq = seq * xi;
+                        if (lane == i) v = seq;
+                    }
+                    seq_ckpt = tile + 32;
+                    seq_ckpt_carry = __shfl_sync(0xffffffffu, v, 31);
+                }
+            } else {
                 unsigned nf_mask = __ballot_sync(0xffffffffu, active && !isfinite(v));
                 if (nf_mask != 0u && first_nf_col == width) {
                     first_nf_col = tile + static_cast<int64_t>(__ffs(nf_mask) - 1);

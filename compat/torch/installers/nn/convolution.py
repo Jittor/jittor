@@ -26,20 +26,35 @@ def _public(fn):
         # Invoke a Tensor/duck-type override on the original public call,
         # before inspecting ranks or calling a tensor method on its input.
         override = _cuda_api._torch_function_override
-        if not kwargs and len(args) >= 2 and override is _original_override:
-            # Exact frontend types only. Check the live hooks once per type,
-            # including when the bias and weight are both Parameters.
-            tensor, parameter = _tensor_type, _parameter_type
-            x, w = type(args[0]), type(args[1])
-            b = type(args[2]) if len(args) > 2 and args[2] is not None else w
-            disabled = _cuda_api._api_c_mod__disabled_torch_function_impl
-            if ((x is tensor or x is parameter) and (w is tensor or w is parameter)
-                    and (b is tensor or b is parameter)
-                    and getattr(tensor, '__torch_dispatch__', None) is None
-                    and getattr(parameter, '__torch_dispatch__', None) is None
-                    and getattr(tensor, '__torch_function__', None) is disabled
-                    and getattr(parameter, '__torch_function__', None) is disabled):
-                return fn(*args)
+        nargs = len(args)
+        if nargs >= 2 and override is _original_override:
+            if not kwargs:
+                b_arg = args[2] if nargs > 2 else None
+                kw_safe = True
+            elif ('input' not in kwargs and 'weight' not in kwargs
+                    and (nargs <= 2 or 'bias' not in kwargs)):
+                b_arg = args[2] if nargs > 2 else kwargs.get('bias')
+                kw_safe = True
+            else:
+                kw_safe = False
+            if kw_safe:
+                # Exact frontend types only. Check the live hooks once per type,
+                # including when the bias and weight are both Parameters.
+                tensor, parameter = _tensor_type, _parameter_type
+                x, w = type(args[0]), type(args[1])
+                b = type(b_arg) if b_arg is not None else w
+                disabled = _cuda_api._api_c_mod__disabled_torch_function_impl
+                if x is tensor and w is tensor and b is tensor:
+                    if (getattr(tensor, '__torch_dispatch__', None) is None
+                            and getattr(tensor, '__torch_function__', None) is disabled):
+                        return fn(*args, **kwargs) if kwargs else fn(*args)
+                elif ((x is tensor or x is parameter) and (w is tensor or w is parameter)
+                        and (b is tensor or b is parameter)
+                        and getattr(tensor, '__torch_dispatch__', None) is None
+                        and getattr(parameter, '__torch_dispatch__', None) is None
+                        and getattr(tensor, '__torch_function__', None) is disabled
+                        and getattr(parameter, '__torch_function__', None) is disabled):
+                    return fn(*args, **kwargs) if kwargs else fn(*args)
         operands = args[:3]
         if kwargs:
             operands += tuple(kwargs[k] for k in ('input', 'weight', 'bias') if k in kwargs)
@@ -95,16 +110,22 @@ def conv3d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
 
 @_public
 def conv_transpose1d(input, weight, bias=None, stride=1, padding=0, output_padding=0, groups=1, dilation=1):
+    if _with_batch is _original_with_batch and input.ndim == 3:
+        return jt.nn.conv_transpose1d(input, weight, bias, stride, padding, output_padding, groups, dilation)
     return _with_batch(jt.nn.conv_transpose1d, 1, input, weight, bias, stride, padding, output_padding, groups, dilation)
 
 
 @_public
 def conv_transpose2d(input, weight, bias=None, stride=1, padding=0, output_padding=0, groups=1, dilation=1):
+    if _with_batch is _original_with_batch and input.ndim == 4:
+        return jt.nn.conv_transpose2d(input, weight, bias, stride, padding, output_padding, groups, dilation)
     return _with_batch(jt.nn.conv_transpose2d, 2, input, weight, bias, stride, padding, output_padding, groups, dilation)
 
 
 @_public
 def conv_transpose3d(input, weight, bias=None, stride=1, padding=0, output_padding=0, groups=1, dilation=1):
+    if _with_batch is _original_with_batch and input.ndim == 5:
+        return jt.nn.conv_transpose3d(input, weight, bias, stride, padding, output_padding, groups, dilation)
     return _with_batch(jt.nn.conv_transpose3d, 3, input, weight, bias, stride, padding, output_padding, groups, dilation)
 
 

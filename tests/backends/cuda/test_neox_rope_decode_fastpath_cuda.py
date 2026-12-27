@@ -92,7 +92,8 @@ class TestNeoxRopeDecodeFastpathCuda(unittest.TestCase):
             for dlpack in (False, True):
                 co = self._offset_tensor(c, "float32", dlpack)
                 so = self._offset_tensor(s, "float32", dlpack)
-                norm = rnc._rms_norm_cuda(x, gamma)
+                with jt.flag_scope(keep_graph=1):
+                    norm = rnc._rms_norm_cuda(x, gamma)
                 for a, b in ((co, sin), (cos, so), (co, so)):
                     self.assertIsNotNone(rnc._lookup_rms_norm_src(norm), (dlpack, norm.is_finished))
                     out = rnc._rms_norm_interleaved_rope_cuda(norm, a, b)
@@ -184,7 +185,8 @@ class TestNeoxRopeDecodeFastpathCuda(unittest.TestCase):
             gamma = self._offset_tensor(rng.normal(size=128).astype(np.float32), "bfloat16")
             c, s = [self._offset_tensor(f, "bfloat16")
                     for f in rng.normal(size=(2, 1, 1, 2, 128)).astype(np.float32)]
-            pending = [rnc._rms_norm_cuda(x, gamma) for _ in range(257)]
+            with jt.flag_scope(keep_graph=1):
+                pending = [rnc._rms_norm_cuda(x, gamma) for _ in range(257)]
             self.assertTrue(all(not y.is_finished for y in pending))
             first = int(pending[0].var_ptr)
             self.assertEqual(len(rnc._RMS_NORM_SRC), 256)
@@ -555,7 +557,13 @@ class TestNeoxRopeDecodeFastpathCuda(unittest.TestCase):
             x_in = jt.randn((1, 1, 16, 128), dtype="float32").cast("bfloat16")
             gamma = jt.randn((128,), dtype="float32").cast("bfloat16")
             jt.sync([x_in, gamma], True)
-            normed = rnc._rms_norm_cuda(x_in, gamma, 1e-6)
+            # An immediately executed RMSNorm has no pending producer to fuse.
+            finished = rnc._rms_norm_cuda(x_in, gamma, 1e-6)
+            self.assertTrue(finished.is_finished)
+            self.assertIsNone(rnc._lookup_rms_norm_src(finished))
+            self.assertIsNone(rnc._try_rms_norm_neox_rope_cuda(finished, c0, s0))
+            with jt.flag_scope(keep_graph=1):
+                normed = rnc._rms_norm_cuda(x_in, gamma, 1e-6)
             self.assertIsNotNone(normed)
             normed_t = normed.transpose(0, 2, 1, 3)  # (1, 16, 1, 128)
             self.assertIsNotNone(rnc._lookup_rms_norm_src(normed_t))
@@ -624,8 +632,9 @@ class TestNeoxRopeDecodeFastpathCuda(unittest.TestCase):
             # 3b) RMSNorm-tagged input with invalid/expanding/5D pending broadcast must also decline in _resolve_neox_freq_layout & dispatch
             gamma = jt.randn((128,), dtype="float32").cast("bfloat16")
             jt.sync([gamma], True)
-            norm_incompat = rnc._rms_norm_cuda(x_incompat, gamma, 1e-6)
-            norm_4d = rnc._rms_norm_cuda(x_4d, gamma, 1e-6)
+            with jt.flag_scope(keep_graph=1):
+                norm_incompat = rnc._rms_norm_cuda(x_incompat, gamma, 1e-6)
+                norm_4d = rnc._rms_norm_cuda(x_4d, gamma, 1e-6)
             try:
                 self.assertIsNone(rnc._resolve_neox_freq_layout(cos_pend_16, (1, 8, 1, 128)))
                 self.assertIsNone(rnc._resolve_neox_freq_layout(cos_pend_5d, (1, 16, 1, 128)))
@@ -718,7 +727,8 @@ class TestNeoxRopeDecodeFastpathCuda(unittest.TestCase):
             c0 = jt.randn((1, 1, 1, 128), dtype="float32").cast("bfloat16")
             s0 = jt.randn((1, 1, 1, 128), dtype="float32").cast("bfloat16")
             jt.sync([x_in, gamma, c0, s0], True)
-            normed = rnc._rms_norm_cuda(x_in, gamma, 1e-6)
+            with jt.flag_scope(keep_graph=1):
+                normed = rnc._rms_norm_cuda(x_in, gamma, 1e-6)
             normed_t = normed.transpose(0, 2, 1, 3)
             try:
                 self.assertIsNotNone(normed)
@@ -874,7 +884,8 @@ class TestNeoxRopeDecodeFastpathCuda(unittest.TestCase):
             self.assertEqual(int(c_unaligned._storage_offset()), 3)
             self.assertEqual(int(s_unaligned._storage_offset()), 3)
 
-            normed = rnc._rms_norm_cuda(x_in, gamma, 1e-6)
+            with jt.flag_scope(keep_graph=1):
+                normed = rnc._rms_norm_cuda(x_in, gamma, 1e-6)
             normed_t = normed.transpose(0, 2, 1, 3)  # (1, 16, 1, 128)
             try:
                 rnc._RMS_NORM_SRC.pop(int(normed.var_ptr))
@@ -911,7 +922,8 @@ class TestNeoxRopeDecodeFastpathCuda(unittest.TestCase):
             self.assertEqual(int(x_unaligned._storage_offset()), 3)
             self.assertEqual(int(g_unaligned._storage_offset()), 3)
 
-            normed = rnc._rms_norm_cuda(x_unaligned, g_unaligned, 1e-6)
+            with jt.flag_scope(keep_graph=1):
+                normed = rnc._rms_norm_cuda(x_unaligned, g_unaligned, 1e-6)
             normed_t = normed.transpose(0, 2, 1, 3)  # (1, 16, 1, 128)
             try:
                 self.assertIsNotNone(normed)

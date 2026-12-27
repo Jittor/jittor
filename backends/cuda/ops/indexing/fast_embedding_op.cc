@@ -65,22 +65,17 @@ void FastEmbeddingOp::infer_shape() {
 
 void FastEmbeddingOp::run() {
 #if defined(IS_CUDA) && !defined(IS_COREX)
-    if (!out->num) return;
+    if (!indices->num) return;
     int64_t V = weight->shape[0];
     int64_t D = weight->shape[1];
     int64_t n_idx = indices->num;
     int idx_is_i64 = (indices->dtype() == ns_int64) ? 1 : 0;
     IndexFault* fault = device_index_fault();
-    if (has_max_norm) {
-        auto tmp = runtime_executor().alloc_temp(static_cast<size_t>(V));
-        cuda_fast_embedding(
-            weight->mem_ptr, indices->mem_ptr, out->mem_ptr, static_cast<uint8_t*>(tmp.ptr),
-            V, D, n_idx, idx_is_i64, 1, max_norm, norm_type, fast_emb_dtype_id(weight->dtype()), fault);
-    } else {
-        cuda_fast_embedding(
-            weight->mem_ptr, indices->mem_ptr, out->mem_ptr, nullptr,
-            V, D, n_idx, idx_is_i64, 0, 0.0f, norm_type, fast_emb_dtype_id(weight->dtype()), fault);
-    }
+    USER_CHECK(!has_max_norm)
+        << "fast_embedding does not support untracked in-place max_norm renorm; use jittor.nn.embedding";
+    cuda_fast_embedding(
+        weight->mem_ptr, indices->mem_ptr, out->mem_ptr, nullptr,
+        V, D, n_idx, idx_is_i64, 0, 0.0f, norm_type, fast_emb_dtype_id(weight->dtype()), fault);
 #else
     USER_ERROR << "fast_embedding requires CUDA";
 #endif
