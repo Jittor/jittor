@@ -678,8 +678,13 @@ from .optimizer_adam import (  # noqa: E402
 )
 
 
-def _update_in_target_dtype(target, value):
+def _update_in_target_dtype(target, value, count_decay=False):
+    # AdamW combines mul_ and addcdiv_ into one store. Only supply
+    # the missing increment if the writer actually recorded one mutation.
+    before = target._autograd_version() if count_decay else None
     _update_preserve_dtype(target, value)
+    if count_decay and target._autograd_version() == before + 1:
+        target._bump_inplace_version()
 
 
 def adam_step(self, loss=None, retain_graph=False, closure=None, **kwargs):

@@ -11,7 +11,7 @@ from types import GetSetDescriptorType
 from weakref import getweakrefcount
 from jittor.optim.algorithms.adam import adam_update, _cuda_adam_updates, _supports_cuda_adam
 from jittor.optim.base import _effective_device, _update_preserve_dtype
-from jittor._runtime import dispatch as _dispatch
+from jittor._runtime import dispatch as _dispatch, step_capture
 from .context import get_install_context
 from . import tensor_object_state as _tensor_object_state
 from .installers.tensor.method_api import (
@@ -386,7 +386,6 @@ def _eager_cuda_adamw_writers_intact(active):
 
 def _try_batch_update(active, updates):
     """Batch canonical writes, preserving custom writers and capture paths."""
-    from jittor._runtime import step_capture
     if step_capture.active() or step_capture.tracing():
         return False
     # Providers may return iterators. Leave those intact for the ordinary
@@ -423,7 +422,6 @@ _BATCH_UPDATE_PROTOCOL = (
 
 
 _CACHED_OPT_API = None
-_CACHED_STEP_CAPTURE = None
 
 
 def _get_opt_api():
@@ -432,14 +430,6 @@ def _get_opt_api():
         from . import optimizer_api as _mod
         _CACHED_OPT_API = _mod
     return _CACHED_OPT_API
-
-
-def _get_step_capture():
-    global _CACHED_STEP_CAPTURE
-    if _CACHED_STEP_CAPTURE is None:
-        from jittor._runtime import step_capture as _mod
-        _CACHED_STEP_CAPTURE = _mod
-    return _CACHED_STEP_CAPTURE
 
 
 def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay):
@@ -520,7 +510,6 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
             object.__setattr__(
                 self, "_torch_backward_advanced_n_step", False)
         return native_fsdp_loss if native_fsdp_loss is not None else loss
-    step_capture = _get_step_capture()
     if not getattr(self, "_torch_backward_advanced_n_step", False):
         self.n_step = int(getattr(self, "n_step", 0)) + 1
         step_capture.on_replay(lambda: setattr(self, "n_step", int(self.n_step) + 1))
@@ -632,6 +621,9 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
                     fused_impl = _select_rocm_bf16_adamw(
                         self, pg, active, decoupled_weight_decay, lr, b0, b1,
                         weight_decay, eps, step_capture, _optimizer_update)
+        # Torch foreach applies decay and addcdiv_ separately, even when
+        # the backend combines them into one update. Explicit fused opts out.
+        count_decay = group_decoupled and fused is not True and weight_decay != 0
         if fused_impl is not None:
             # Provider selection is an observable callback boundary; rebuild
             # unless the unpatched builtin CUDA provider ran outside capture.
@@ -676,6 +668,9 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
                     with jt.no_grad():
                         if eager_adamw(active, float(lr_arg), float(b0), float(b1),
                                        float(weight_decay), float(eps)):
+                            if count_decay:
+                                for p, _, _, _, _ in active:
+                                    p._bump_inplace_version()
                             continue
             if step_capture.active():   # a replay advances these without step()
                 if coupled:
@@ -697,9 +692,12 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
                 for (p, m, v, _, _), (new_p, new_m, new_v) in zip(
                         active, updates):  # fused_adamw keeps each input's dtype
                     if not copied:
-                        _update_preserve_dtype(p, new_p)
+                        # Capture commits the traced write at its boundary.
+                        _api._update_in_target_dtype(p, new_p, count_decay and not step_capture.active())
                         _update_preserve_dtype(m, new_m)
                         _update_preserve_dtype(v, new_v)
+                    elif count_decay:
+                        p._bump_inplace_version()
                     if p.is_stop_grad():
                         p.start_grad()
             continue
@@ -709,6 +707,7 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
         # themselves, without draining unrelated graphs on every step.
         single = (len(pg["params"]) == 1 and not step_capture.active()
                   and not step_capture.tracing())
+        foreach = pg.get("foreach")
         with nullcontext() if single else _optimizer_write_scope():
             for i, (p, g, v, m) in enumerate(zip(
                     pg["params"], grads, pg["values"], pg["m"])):
@@ -722,7 +721,8 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
                     betas=(b0, b1), step=param_steps[i],
                     decoupled_weight_decay=group_decoupled,
                     torch_math=True,
-                ))
+                ), count_decay and (foreach is True or (
+                    foreach is None and fused is None and p.is_cuda)))
                 try:
                     if was_trainable and p.is_stop_grad():
                         p.start_grad()
