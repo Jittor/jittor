@@ -70,11 +70,23 @@ class GradScaler(_NativeGradScaler):
                          growth_interval=growth_interval, enabled=enabled)
         self._scale_initialized = False
 
-    # Native optimizers clear consumed gradients on a skipped step. Torch's
-    # caller owns zero_grad(), and may inspect non-finite gradients afterwards.
-    _clear_grads_on_skip = False
     _allow_fp16_grads = False
     _allow_empty_gradients = False
+
+    def _grads(self, optimizer):
+        # A partial grad assignment after a skip recreates only some slots.
+        # Check the same tensor-owned gradients that AdamW will consume.
+        if getattr(optimizer, "_torch_compat_wrapped", False):
+            from .optim_frontend import _adopt_published_gradients
+            _adopt_published_gradients(optimizer, optimizer.param_groups)
+        return super()._grads(optimizer)
+
+    def _clear_grads_on_skip(self, optimizer):
+        """Drop the bridge's step inputs, leaving Tensor.grad for the caller."""
+        if isinstance(optimizer, jt.optim.Optimizer):
+            for group in optimizer.param_groups:
+                group.pop("grads", None)
+            optimizer._grad_map.clear()
 
     def scale(self, outputs):
         if not self._enabled:
