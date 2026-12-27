@@ -220,7 +220,8 @@ void parallel_compile_all_ops(vector<int>& queue, vector<int>& range, FusedOp& f
                         if (cb == BackendId::Cpu) single_contig = true;
                         else if (cb == BackendId::Cuda) {
                             const auto* contig = static_cast<ContiguousOp*>(sop);
-                            if (contig->cuda_copy_width > 1 || contig->cuda_transpose_axis >= 0)
+                            if (contig->can_native_cuda_run()
+                                    || contig->cuda_copy_width > 1 || contig->cuda_transpose_axis >= 0)
                                 single_contig = true;
                         }
                     }

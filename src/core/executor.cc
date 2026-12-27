@@ -469,7 +469,8 @@ Op* load_fused_op(FusedOp& fused_op, vector<int>& fuse_ops, vector<Op*>& ops, in
                 return op;
             if (backend == BackendId::Cuda) {
                 const auto* contiguous = static_cast<ContiguousOp*>(op);
-                if (contiguous->cuda_copy_width > 1 || contiguous->cuda_transpose_axis >= 0)
+                if (contiguous->can_native_cuda_run()
+                        || contiguous->cuda_copy_width > 1 || contiguous->cuda_transpose_axis >= 0)
                     return op;
             }
         }
