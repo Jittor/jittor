@@ -14,7 +14,7 @@ import numpy as np
 
 import jittor as jt
 
-from jittor.backends.cuda.kernels.nn.full_reduce_cuda import _full_reduce_cuda
+from jittor.backends.cuda.kernels.nn.full_reduce_cuda import _full_reduce_cuda, _full_sum_cuda_cls
 
 
 class TestFullReduceDispatch(unittest.TestCase):
@@ -45,6 +45,14 @@ class TestFullReduceDispatch(unittest.TestCase):
             with override_kernel("nn.spatial_mean", "*", lambda x, keepdim: x):
                 self.assertIs(jt.mean(x, dims=(2, 3)), x)
             self.assertEqual(x.sum().item(), 28)
+
+    def test_full_reduce_contexts_leave_module_views_lazy(self):
+        for mean in (False, True):
+            function = _full_sum_cuda_cls("float32", mean)
+            first, second = function(), function()
+            for name in ("_modules", "_parameters", "_buffers"):
+                self.assertNotIn(name, vars(first))
+                self.assertIsNot(getattr(first, name), getattr(second, name))
 
     def test_declines_without_cuda(self):
         with jt.flag_scope(use_cuda=0):

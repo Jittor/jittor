@@ -131,6 +131,10 @@ def _full_sum_cuda_cls(dtype, is_mean):
                 """
 
     class FullSumCUDA(jt.Function):
+        # Each apply saves only reduction metadata. Leave the three Module
+        # registration views lazy instead of allocating them on every call.
+        __init__ = object.__init__
+
         def execute(self, x, divisor=None):
             self.input_shape = tuple(int(size) for size in x.shape)
             self.input_dtype = _jittor_dtype_name(x.dtype)
