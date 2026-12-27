@@ -7,8 +7,13 @@
 
 #include "ops/dispatch_common.h"
 #include <climits>
+#include <cmath>
+#include <vector>
 
 namespace jittor {
+
+DECLARE_FLAG(int, transpose_storage_view);
+DECLARE_RUNTIME_FLAG(bool, no_grad);
 
 namespace {
 
@@ -64,6 +69,69 @@ inline bool linalg_pair_validate_shapes(
     }
     return false;
 }
+
+inline int sdpa_dtype_id(NanoString dt) {
+    if (dt == ns_float32) return 0;
+    if (dt == ns_float16) return 1;
+    if (dt == ns_bfloat16) return 2;
+    return -1;
+}
+
+inline bool sdpa_grad_off(const Var* x) {
+    return x->is_stop_grad() || x->flag(VarFlags::_requires_grad_disabled);
+}
+
+inline bool sdpa_validate_shapes(
+    const Var* q, const Var* k, const Var* v,
+    int64& B, int64& Hq, int64& Hkv, int64& Lq, int64& Lk, int64& D
+) {
+    if (q->shape.size() != 4 || k->shape.size() != 4 || v->shape.size() != 4) return false;
+    B = q->shape[0];
+    Hq = q->shape[1];
+    Lq = q->shape[2];
+    D = q->shape[3];
+    Hkv = k->shape[1];
+    Lk = k->shape[2];
+    if (B <= 0 || Hq <= 0 || Hkv <= 0 || Lq <= 0 || Lk <= 0) return false;
+    if ((Hq % Hkv) != 0 || (D != 64 && D != 128)) return false;
+    if (k->shape[0] != B || k->shape[3] != D
+            || v->shape[0] != B || v->shape[1] != Hkv
+            || v->shape[2] != Lk || v->shape[3] != D) {
+        return false;
+    }
+    if (Hq > INT_MAX || Lq > (1LL << 20) || Lk > (1LL << 20) || B > INT64_MAX / Hq) return false;
+    const int64 bh = B * Hq;
+    const int64 q_tiles = (D == 64) ? ((Lq + 63) / 64) : ((Lq + 31) / 32);
+    if (q_tiles <= 0 || bh > INT_MAX / q_tiles) return false;
+    return true;
+}
+
+#if defined(IS_CUDA) && !defined(IS_COREX)
+inline bool sdpa_direct_input_ok(const Var* x) {
+    if (x->is_contiguous()) return true;
+    if (x->shape.size() != 4 || x->storage_strides.size() != 4) return false;
+    for (int i = 0; i < 4; ++i) {
+        if (x->shape[i] < 0) return false;
+        if (x->shape[i] > 1 && x->storage_strides[i] < 0) return false;
+    }
+    return x->shape[3] <= 1 || x->storage_strides[3] == 1;
+}
+
+inline void sdpa_strides_4d(const Var* x, int64_t out_st[4]) {
+    if (x->storage_strides.size() == 4) {
+        for (int i = 0; i < 4; ++i) out_st[i] = x->storage_strides[i];
+    } else {
+        int64_t s = 1;
+        for (int i = 3; i >= 0; --i) {
+            out_st[i] = s;
+            s *= x->shape[i];
+        }
+    }
+    for (int i = 0; i < 4; ++i) {
+        if (x->shape[i] == 1) out_st[i] = 0;
+    }
+}
+#endif
 
 PyObject* cuda_dispatch_dot(PyObject* const* args, Py_ssize_t nargs) {
     if (nargs != 2) return nullptr;
@@ -196,10 +264,115 @@ PyObject* cuda_dispatch_linalg_pair(PyObject* const* args, Py_ssize_t nargs) {
     return wrap_one(ctor(a->grad_input(), b->grad_input(), norm_dim, mode));
 }
 
+PyObject* cuda_dispatch_sdpa(PyObject* const* args, Py_ssize_t nargs) {
+    if (nargs != 6) return nullptr;
+    bool is_causal = false;
+    bool seq_major_out = false;
+    if (!parse_bool(args[3], is_causal) || !parse_bool(args[4], seq_major_out)) return nullptr;
+    bool has_scale = false;
+    double scale_val = 0.0;
+    if (args[5] != Py_None) {
+        if (PyBool_Check(args[5]) || !parse_double(args[5], scale_val) || !std::isfinite(scale_val))
+            return nullptr;
+        const float sf = static_cast<float>(scale_val);
+        if (!std::isfinite(sf))
+            return nullptr;
+        has_scale = true;
+    }
+
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    {
+        DirectExecOptions opts{};
+        opts.require_contiguous = false;
+        opts.require_zero_offset = false;
+        opts.allow_empty = false;
+        opts.check_autograd = true;
+        DirectExecTarget target;
+        Var* dq = nullptr;
+        Var* dk = nullptr;
+        Var* dv = nullptr;
+        if (can_direct_exec_cuda(args[0], args[1], args[2], dq, dk, dv, target, opts)) {
+            const int dt_id = sdpa_dtype_id(dq->dtype());
+            int64 B = 0, Hq = 0, Hkv = 0, Lq = 0, Lk = 0, D = 0;
+            if (dt_id >= 0
+                    && dk->dtype() == dq->dtype() && dv->dtype() == dq->dtype()
+                    && (runtime_flag_no_grad()
+                        || (sdpa_grad_off(dq) && sdpa_grad_off(dk) && sdpa_grad_off(dv)))
+                    && sdpa_validate_shapes(dq, dk, dv, B, Hq, Hkv, Lq, Lk, D)
+                    && sdpa_direct_input_ok(dq)
+                    && sdpa_direct_input_ok(dk)
+                    && sdpa_direct_input_ok(dv)
+                    && cuda_fast_sdpa_fwd_supported(dt_id, D, target.dev_id)) {
+                target.stop_grad_output = true;
+                bool eff_seq_major = false;
+                std::vector<int64> out_strides;
+                if (seq_major_out && (transpose_storage_view != 0) && Hq > 1 && Lq > 1) {
+                    const int64 stride_row = Hq * D;
+                    if (Lq <= INT64_MAX / stride_row) {
+                        const int64 stride_batch = Lq * stride_row;
+                        std::vector<int64> cand{stride_batch, D, stride_row, 1};
+                        if (NanoVector::fits(cand)) {
+                            out_strides = std::move(cand);
+                            eff_seq_major = true;
+                        }
+                    }
+                }
+                int64_t qs[4], ks[4], vs[4];
+                sdpa_strides_4d(dq, qs);
+                sdpa_strides_4d(dk, ks);
+                sdpa_strides_4d(dv, vs);
+                const float eff_scale = has_scale
+                    ? static_cast<float>(scale_val)
+                    : (1.0f / std::sqrt(static_cast<float>(D)));
+                PyObject* direct = run_direct_cuda_single(
+                    target, NanoVector{B, Hq, Lq, D}, dq->dtype(),
+                    [&](Var* out, DirectExecCudaScope& scope) -> bool {
+                        if (eff_seq_major) out->set_storage_strides(out_strides);
+                        scope.arm_launch();
+                        return cuda_fast_sdpa_fwd(
+                            dq->mem_ptr, dk->mem_ptr, dv->mem_ptr, out->mem_ptr,
+                            B, Hq, Hkv, Lq, Lk, D,
+                            qs[0], qs[1], qs[2],
+                            ks[0], ks[1], ks[2],
+                            vs[0], vs[1], vs[2],
+                            dt_id, is_causal ? 1 : 0, eff_seq_major ? 1 : 0, eff_scale);
+                    });
+                if (direct || PyErr_Occurred()) return direct;
+            }
+        }
+    }
+#endif
+
+    VarHolder* qh = check_cuda_vh(args[0], kDtypeFloat3);
+    VarHolder* kh = check_cuda_vh(args[1], kDtypeFloat3);
+    VarHolder* vh = check_cuda_vh(args[2], kDtypeFloat3);
+    if (!qh || !kh || !vh) return nullptr;
+    Var* qv = qh->var;
+    Var* kv = kh->var;
+    Var* vv = vh->var;
+    const int dt_id = sdpa_dtype_id(qv->dtype());
+    if (dt_id < 0 || kv->dtype() != qv->dtype() || vv->dtype() != qv->dtype()) return nullptr;
+    if (!same_cuda_device(qv, kv) || !same_cuda_device(qv, vv)) return nullptr;
+    if (!runtime_flag_no_grad() && !(sdpa_grad_off(qv) && sdpa_grad_off(kv) && sdpa_grad_off(vv)))
+        return nullptr;
+    int64 B = 0, Hq = 0, Hkv = 0, Lq = 0, Lk = 0, D = 0;
+    if (!sdpa_validate_shapes(qv, kv, vv, B, Hq, Hkv, Lq, Lk, D)) return nullptr;
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    if (!cuda_fast_sdpa_fwd_supported(dt_id, D, var_cuda_device_index(qv))) return nullptr;
+#else
+    return nullptr;
+#endif
+    static auto ctor = op_constructor<VarPtr, Var*, Var*, Var*, bool, bool, float64, bool>("fast_sdpa");
+    return wrap_one(ctor(
+        qh->grad_input(), kh->grad_input(), vh->grad_input(),
+        is_causal, seq_major_out, scale_val, has_scale));
+}
+
 // ---------------- Static Registration Table ----------------
 
 RegisterBackendOp reg_cuda_dot          (BackendId::Cuda, BackendOpSlot::Dot,          cuda_dispatch_dot,           "fast_dot",           kDtypeFloat3);
 RegisterBackendOp reg_cuda_linalg_pair  (BackendId::Cuda, BackendOpSlot::LinalgPair,   cuda_dispatch_linalg_pair,   "fast_linalg_pair",   kDtypeFloat3);
+RegisterBackendOp reg_cuda_sdpa         (BackendId::Cuda, BackendOpSlot::Sdpa,         cuda_dispatch_sdpa,          "fast_sdpa",          kDtypeFloat3);
 } // namespace
 
 namespace cuda_dispatch {
