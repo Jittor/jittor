@@ -1027,6 +1027,31 @@ class TestTorchBootstrap(unittest.TestCase):
         self.assertIs(sig.parameters["build_extensions"].default, False)
         self.assertIs(sig.parameters["local_home"].default, False)
 
+    def test_extension_setup_can_import_torch_without_rebuilding_itself(self):
+        with tempfile.TemporaryDirectory(dir=_TEST_STATE_ROOT) as directory:
+            root = pathlib.Path(directory)
+            (root / "setup.py").write_text(
+                # Fail on the second invocation before it can spawn another child.
+                "from pathlib import Path\n"
+                "Path('started').touch(exist_ok=False)\n"
+                "from torch.utils.cpp_extension import BuildExtension\n"
+                "Path('finished').touch()\n",
+                encoding="utf-8",
+            )
+            result = run_python_child(
+                ["-c", "from jittor.compat.shim import activate; activate()"],
+                cwd=directory,
+                env={
+                    "PYTHONPATH": "",
+                    "JITTOR_TORCH_PROJECT_ROOT": directory,
+                    "JITTOR_TORCH_RUNTIME_ROOT": root / "runtime",
+                    "JITTOR_TORCH_AUTO_BUILD_EXT": "1",
+                    "JITTOR_TORCH_SKIP_EXT_BUILD": "0",
+                },
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertTrue((root / "finished").is_file())
+
     def test_shim_environment_trigger_is_reported_as_environment(self):
         from jittor.compat.shim.preflight import prepare_import_environment
 
