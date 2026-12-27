@@ -11,8 +11,10 @@ from collections import deque
 import jittor as jt
 import numpy as np
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
+from jittor._core.hooks import _tensor_hook_runner
 from jittor._runtime import step_capture as _step_capture
 from .context import get_install_context
+from ._grad_hooks import _GradHookResults
 from ._placeholder_context import _PlaceholderContext
 from . import profiler as _profiler
 from ..diagnostics import EXPECTED, swallowed
@@ -24,11 +26,13 @@ _backward_create_graph: ContextVar[Optional[bool]] = ContextVar("torch_backward_
 
 
 @contextlib.contextmanager
-def _create_graph_scope(create_graph):
+def _create_graph_scope(create_graph, hook_runner=None):
     token = _backward_create_graph.set(bool(create_graph))
+    hook_token = _tensor_hook_runner.set(hook_runner)
     try:
         yield
     finally:
+        _tensor_hook_runner.reset(hook_token)
         _backward_create_graph.reset(token)
 
 
@@ -491,13 +495,15 @@ def grad(outputs, inputs, grad_outputs=None, retain_graph=None,
     with jt.enable_grad():
         loss = _build_vjp_loss(outs, gos, create_graph=bool(create_graph),
                                allow_non_scalar_none=False)
-        with _create_graph_scope(create_graph):
+        hook_results = _GradHookResults(ins, create_graph)
+        with _create_graph_scope(create_graph, hook_results):
             with _backward_callbacks():
                 if create_graph or _step_capture.active() or _step_capture.tracing():
                     gs = list(jt.core.grad_optional(loss, ins, rg))
                     prepared = False
                 else:
-                    gs, prepared = jt.core._grad_optional_prepare(loss, ins, rg, False)
+                    gs, prepared = jt.core._grad_optional_prepare(
+                        loss, ins, rg, False, hook_results)
     missing = [i for i, value in enumerate(gs) if value is None]
     if missing and materialize_grads:
         for i in missing:
@@ -512,20 +518,19 @@ def grad(outputs, inputs, grad_outputs=None, retain_graph=None,
         return tuple(gs)
     # Each public gradient has its input dtype, including promoted concat.
     for i, gradient in enumerate(gs):
-        if gradient is not None and gradient.dtype != ins[i].dtype:
-            gs[i] = gradient.cast(ins[i].dtype)
-    if not create_graph:
-        # detach() severs the graph edge but leaves jittor's requires_grad
-        # flag set, and torch reports requires_grad=False here; clear it on
-        # the detached copy so the *returned* tensor answers like torch's
-        # without touching the graph the caller may still be using.
-        detached = []
-        for g in gs:
-            if isinstance(g, jt.Var):
-                g = g.detach()
-                g.stop_grad()
-            detached.append(g)
-        gs = detached
+        if gradient is None:
+            continue
+        if gradient.dtype != ins[i].dtype:
+            gradient = gradient.cast(ins[i].dtype)
+        if hook_results:
+            observed = hook_results.recover(ins[i], gradient)
+            if observed is not None:
+                gs[i] = observed
+                continue
+        if not create_graph:
+            # Clear requires_grad on a copy, preserving the caller's graph.
+            gradient = gradient.detach().stop_grad()
+        gs[i] = gradient
     return tuple(gs)
 
 

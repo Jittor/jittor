@@ -33,10 +33,12 @@ PyObject* frontend_dtype(PyObject* self);
 // Differentiate once, preserving missing targets. If every result already
 // has its target's dtype, prepare ordinary stopped gradients in native code;
 // otherwise return the untouched results for the frontend's normalization.
-// The tuple is (gradients, prepared); create_graph keeps derivative edges.
+// A hook result dictionary populated during grad() also needs the original
+// Var IDs. The tuple is (gradients, prepared); create_graph keeps derivative edges.
 // @pyjt(_grad_optional_prepare)
 PyObject* grad_optional_prepare(VarHolder* loss,
-    const vector<VarHolder*>& targets, bool retain_graph, bool create_graph);
+    const vector<VarHolder*>& targets, bool retain_graph, bool create_graph,
+    PyObject* hook_results=nullptr);
 
 // Batch the existing imperative storage writes after the optimizer has
 // resolved its group readers. False leaves every destination untouched.

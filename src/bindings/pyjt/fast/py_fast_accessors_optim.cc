@@ -262,7 +262,8 @@ bool extract_pending_host_f32(Var* v, float& out_f32) {
 
 
 PyObject* grad_optional_prepare(VarHolder* loss,
-    const vector<VarHolder*>& targets, bool retain_graph, bool create_graph) {
+    const vector<VarHolder*>& targets, bool retain_graph, bool create_graph,
+    PyObject* hook_results) {
     loss->observe_alias_history();
     vector<Var*> inputs;
     inputs.reserve(targets.size());
@@ -274,6 +275,10 @@ PyObject* grad_optional_prepare(VarHolder* loss,
     const int64 before_backward = total_node.load(std::memory_order_relaxed);
     auto grads = grad(loss->var, inputs, retain_graph, false);
     bool prepared = !graph_capture_active();
+    // Check after traversal: even an unhooked target can receive a hook's
+    // replacement unchanged. Detaching it here would lose its native ID.
+    if (hook_results && PyDict_Check(hook_results) && PyDict_Size(hook_results))
+        prepared = false;
     for (size_t i = 0; i < grads.size(); ++i)
         if (grads[i] && grads[i]->dtype() != inputs[i]->dtype()) prepared = false;
     vector<Maybe<VarHolder>> holders;
