@@ -9,10 +9,20 @@
 
 namespace jittor {
 
-// Unified differentiable CUDA last-dim extended reduction/normalization op
-// (FP32/FP16/BF16, exact FP32-opmath grad()).
-// kind: 0=var(param=correction), 1=std(param=correction),
-//       2=norm_p2, 3=logsumexp, 4=normalize_p2(param=eps)
+// Unified differentiable CUDA last-dim reduction/normalization op.
+// kind:
+//   0 = var(param=correction)      [fp32/fp16/bf16]
+//   1 = std(param=correction)      [fp32/fp16/bf16]
+//   2 = norm_p2                    [fp32/fp16/bf16]
+//   3 = logsumexp                  [fp32/fp16/bf16]
+//   4 = normalize_p2(param=eps)    [fp32/fp16/bf16]
+//   5 = prod(param>0.5=>i32->i64)  [fp32/fp16/bf16/int32/int64]
+//   6 = sum(param>0.5=>i32->i64)   [fp32/fp16/bf16/int32/int64]
+//   7 = mean                       [fp32/fp16/bf16]
+//   8 = amax                       [fp32/fp16/bf16/int32/int64]
+//   9 = amin                       [fp32/fp16/bf16/int32/int64]
+//  10 = any                        [fp32/fp16/bf16/int32/int64/bool -> bool]
+//  11 = all                        [fp32/fp16/bf16/int32/int64/bool -> bool]
 struct FastReduceExtOp : Op {
     JT_DECLARE_NODE_POOL()
     Var* x;
