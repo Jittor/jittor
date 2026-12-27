@@ -217,6 +217,7 @@ def _extension_outputs(root: str) -> List[str]:
 def _extension_inputs(ext: NativeExtension) -> List[str]:
     inputs = [p for p in (ext.setup_py, ext.pyproject_toml, ext.cmake_lists) if p]
     inputs += list(ext.sources)
+    inputs.extend(ext.depends)
     return inputs
 
 
