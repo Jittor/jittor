@@ -11,7 +11,7 @@ from types import GetSetDescriptorType
 from weakref import getweakrefcount
 from jittor.optim.algorithms.adam import adam_update, _cuda_adam_updates, _supports_cuda_adam
 from jittor.optim.base import _effective_device, _update_preserve_dtype
-from jittor._runtime import dispatch as _dispatch
+from jittor._runtime import dispatch as _dispatch, step_capture
 from .context import get_install_context
 from . import tensor_object_state as _tensor_object_state
 from .installers.tensor.method_api import (
@@ -390,7 +390,6 @@ def _eager_cuda_adamw_writers_intact(active):
 
 def _try_batch_update(active, updates):
     """Batch canonical writes, preserving custom writers and capture paths."""
-    from jittor._runtime import step_capture
     if step_capture.active() or step_capture.tracing():
         return False
     # Providers may return iterators. Leave those intact for the ordinary
@@ -427,7 +426,6 @@ _BATCH_UPDATE_PROTOCOL = (
 
 
 _CACHED_OPT_API = None
-_CACHED_STEP_CAPTURE = None
 
 
 def _get_opt_api():
@@ -436,14 +434,6 @@ def _get_opt_api():
         from . import optimizer_api as _mod
         _CACHED_OPT_API = _mod
     return _CACHED_OPT_API
-
-
-def _get_step_capture():
-    global _CACHED_STEP_CAPTURE
-    if _CACHED_STEP_CAPTURE is None:
-        from jittor._runtime import step_capture as _mod
-        _CACHED_STEP_CAPTURE = _mod
-    return _CACHED_STEP_CAPTURE
 
 
 def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay):
@@ -524,7 +514,6 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
             object.__setattr__(
                 self, "_torch_backward_advanced_n_step", False)
         return native_fsdp_loss if native_fsdp_loss is not None else loss
-    step_capture = _get_step_capture()
     if not getattr(self, "_torch_backward_advanced_n_step", False):
         self.n_step = int(getattr(self, "n_step", 0)) + 1
         step_capture.on_replay(lambda: setattr(self, "n_step", int(self.n_step) + 1))
@@ -668,20 +657,22 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
                         param_steps[i] = cur_step + 1
                         stepped.append(i)
                         active.append((p, m, v, g, cur_step))
+            builtin_cuda = getattr(fused_impl, "_builtin_cuda_fused_adamw_identity", None) is fused_impl
+            torch_foreach = builtin_cuda and fused is not True
             lr_arg = lr
             if (not coupled and not step_capture.active() and not step_capture.tracing()
                     and not isinstance(lr_arg, jt.Var)
                     and _eager_cuda_adamw_writers_intact(active)):
-                eager_adamw = None
-                if getattr(fused_impl, "_is_builtin_cuda_fused_adamw", False):
-                    eager_adamw = getattr(jt.core, "_try_cuda_eager_fused_adamw", None)
-                elif getattr(fused_impl, "_is_builtin_acl_fused_adamw", False):
-                    eager_adamw = getattr(jt.core, "_try_acl_eager_fused_adamw", None)
-                if eager_adamw is not None:
-                    with jt.no_grad():
-                        if eager_adamw(active, float(lr_arg), float(b0), float(b1),
-                                       float(weight_decay), float(eps)):
-                            continue
+                with jt.no_grad():
+                    if builtin_cuda or getattr(fused_impl, "_is_builtin_cuda_fused_adamw", False):
+                        eager = jt.core._try_cuda_eager_fused_adamw(
+                            active, float(lr), float(b0), float(b1), float(weight_decay), float(eps), torch_foreach)
+                    else:
+                        acl = getattr(jt.core, "_try_acl_eager_fused_adamw", None)
+                        eager = (acl and getattr(fused_impl, "_is_builtin_acl_fused_adamw", False)
+                                 and acl(active, float(lr), float(b0), float(b1), float(weight_decay), float(eps)))
+                    if eager:
+                        continue
             if step_capture.active():   # a replay advances these without step()
                 if coupled:
                     step_capture.guard(lambda g=pg: bool(g.get("maximize")))
@@ -695,8 +686,12 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
                     lambda g=pg: (tuple(g.get("betas", self.betas)),
                                   g.get("weight_decay", self.weight_decay), g.get("eps", self.eps)),
                     self.__dict__.get("_amp_found_inf"), self)
-            updates = (fused_impl(active, lr_arg, b0, b1, weight_decay, eps, torch_math=True, maximize=maximize)
-                       if coupled else fused_impl(active, lr_arg, b0, b1, weight_decay, eps))
+            if coupled:
+                updates = fused_impl(active, lr_arg, b0, b1, weight_decay, eps, torch_math=True, maximize=maximize)
+            elif torch_foreach:
+                updates = fused_impl(active, lr_arg, b0, b1, weight_decay, eps, torch_foreach=True)
+            else:
+                updates = fused_impl(active, lr_arg, b0, b1, weight_decay, eps)
             with _optimizer_write_scope():
                 copied = _try_batch_update(active, updates)
                 for (p, m, v, _, _), (new_p, new_m, new_v) in zip(
@@ -754,9 +749,7 @@ def _validate_adam_execution_options(options):
 
 def _initialize_adam(self, params, lr, args, kwargs, name):
     from . import optimizer_api as _api
-    # Normalize Torch's positional signature (betas, eps, weight_decay) into
-    # explicit keywords so native Jittor's (eps, betas, weight_decay) order
-    # cannot swap betas and eps when passed positionally.
+    # Torch takes betas before eps, while native Jittor takes eps first.
     if args:
         positional_names = ("betas", "eps", "weight_decay")
         if len(args) > len(positional_names):
@@ -785,13 +778,8 @@ def _initialize_adam(self, params, lr, args, kwargs, name):
     options.update(foreach=foreach, fused=fused, decoupled_weight_decay=decoupled_weight_decay)
     for key, value in options.items():
         setattr(self, key, value)
-    defaults = {
-        "lr": self.lr,
-        "betas": self.betas,
-        "eps": self.eps,
-        "weight_decay": self.weight_decay,
-        **options,
-    }
+    defaults = {"lr": self.lr, "betas": self.betas, "eps": self.eps,
+                "weight_decay": self.weight_decay, **options}
     for group in self.param_groups:
         for key, value in defaults.items():
             group.setdefault(key, value)
