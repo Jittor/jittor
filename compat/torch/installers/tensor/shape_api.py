@@ -7,6 +7,19 @@ from jittor.backends.cuda.kernels.indexing.index_add_cuda import (
     try_index_add_inplace_cuda as _try_index_add_inplace_cuda,
 )
 
+from importlib import import_module
+from jittor.ops.shape_ops import diagonal
+from ...fidelity import Fidelity, register_fidelity
+
+# _install_reductions publishes the same module-level owner for both spellings.
+# Resolve it before installation so Tensor and module calls share the native view.
+import_module(__package__).diagonal = diagonal
+for _api in ("torch.diagonal", "torch.Tensor.diagonal"):
+    register_fidelity(
+        _api, diagonal, Fidelity.APPROXIMATE,
+        "Torch re-exports the native shared-storage diagonal view for non-negative strides.",
+    )
+
 
 def _torch_view_base(self):
     return self._view_base_object()

@@ -268,6 +268,9 @@ PyObject* fast_contiguous(PyObject* self, PyObject* tensor_type);
 // @pyjt(_fast_storage_transpose)
 PyObject* fast_storage_transpose(PyObject* self, PyObject* dims);
 
+// @pyjt(_diagonal_view)
+PyObject* diagonal_view(VarHolder* input, int64 offset, int64 dim1, int64 dim2);
+
 // @pyjt(_fast_storage_permute)
 PyObject* fast_storage_permute(PyObject* self, PyObject* axes);
 
@@ -346,28 +349,12 @@ PyObject* cuda_eager_bitwise(PyObject* x, PyObject* y, int op_id);
 PyObject* cuda_eager_predicate(PyObject* x, int op_id);
 // @pyjt(_cuda_eager_compare)
 PyObject* cuda_eager_compare(PyObject* x, PyObject* y, int op_id);
-// @pyjt(_cuda_eager_var_std)
-PyObject* cuda_eager_var_std(PyObject* x, int dim, double correction, bool keepdim, bool take_sqrt);
 // @pyjt(_cuda_eager_prod)
 PyObject* cuda_eager_prod(PyObject* x, int dim, bool keepdim);
-// @pyjt(_cuda_eager_minmax_dim)
-PyObject* cuda_eager_minmax_dim(PyObject* x, int dim, bool keepdim, bool is_min);
-// @pyjt(_cuda_eager_scan)
-PyObject* cuda_eager_scan(PyObject* x, int dim, bool is_prod);
-// @pyjt(_cuda_eager_cross_entropy)
-PyObject* cuda_eager_cross_entropy(PyObject* x, PyObject* target, PyObject* weight,
-    bool has_ignore, int64 ignore_idx, int red_mode);
-// @pyjt(_cuda_eager_nll_loss)
-PyObject* cuda_eager_nll_loss(PyObject* x, PyObject* target, PyObject* weight,
-    int64 ignore_idx, int red_mode);
-// @pyjt(_cuda_eager_bce_with_logits)
-PyObject* cuda_eager_bce_with_logits(PyObject* x, PyObject* target, int red_mode);
 // @pyjt(_cuda_eager_layer_norm)
 PyObject* cuda_eager_layer_norm(PyObject* x, PyObject* weight, PyObject* bias, double eps);
 // @pyjt(_cuda_eager_silu)
 PyObject* cuda_eager_silu(PyObject* x);
-// @pyjt(_cuda_eager_cumminmax)
-PyObject* cuda_eager_cumminmax(PyObject* x, int dim, bool is_min);
 // @pyjt(_cuda_eager_histc)
 PyObject* cuda_eager_histc(PyObject* x, int64 bins, double min_val, double max_val);
 // @pyjt(_cuda_eager_where)
@@ -442,17 +429,10 @@ bool can_replace_pending_var_training(PyObject* x);
 // @pyjt(_replace_pending_var_training)
 bool replace_pending_var_training(PyObject* target, PyObject* replacement);
 
-// @pyjt(_cuda_eager_gather_rows_2d)
-PyObject* cuda_eager_gather_rows_2d(PyObject* x_obj, PyObject* idx_obj, bool leading_none);
-// @pyjt(_cuda_eager_gather_pairs_2d)
-PyObject* cuda_eager_gather_pairs_2d(PyObject* x_obj, PyObject* idx0_obj, PyObject* idx1_obj,
-    bool trailing_none);
 // @pyjt(_cuda_eager_index_add_inplace)
 PyObject* cuda_eager_index_add_inplace(PyObject* x_obj, int dim, PyObject* idx_obj,
     PyObject* src_obj, double alpha);
-// Direct eager precompiled CUDA gather & in-place scatter/scatter_add fast paths.
-// @pyjt(_cuda_eager_gather)
-PyObject* cuda_eager_gather(PyObject* x_obj, int dim, PyObject* idx_obj);
+// Direct eager precompiled CUDA in-place scatter/scatter_add fast paths.
 // @pyjt(_cuda_eager_scatter_inplace)
 PyObject* cuda_eager_scatter_inplace(PyObject* x_obj, int dim, PyObject* idx_obj,
     PyObject* src_obj, bool is_add);

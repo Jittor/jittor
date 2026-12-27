@@ -240,8 +240,8 @@ PyObject* autocast_tensor_binary(PyObject* self, PyObject* other, int code) {
 bool try_eval_host_const_scalar(Var* v, double& out, int depth = 0) {
     if (!v || depth > 6 || v->num != 1 || v->flag(VarFlags::_execution_failed))
         return false;
-    if (auto ver = v->peek_storage_version();
-            ver && ver->externally_visible.load(std::memory_order_relaxed))
+    auto ver = v->peek_storage_version();
+    if (ver && ver->externally_visible.load(std::memory_order_relaxed))
         return false;
     if (v->is_finished()) {
         if (!v->mem_ptr || !v->allocator || v->allocator->is_cuda()
@@ -2643,6 +2643,69 @@ PyObject* transpose_by(PyObject* self, VarHolder* holder, NanoVector axes) {
 }
 } // namespace
 
+// Diagonal is always a subview of the input. StridedViewOp uses an offset
+// relative to that input, so slices keep their physical origin and gradient
+// history without traversing Python base objects or rebuilding the allocation.
+PyObject* diagonal_view(VarHolder* input, int64 offset, int64 dim1, int64 dim2) {
+    input->resolve_dynamic_layout_if_needed();
+    const auto& sizes = input->var->shape;
+    const int rank = sizes.size();
+    USER_CHECK(dim1 >= 0 && dim1 < rank && dim2 >= 0 && dim2 < rank && dim1 != dim2)
+        << "diagonal requires two distinct, normalized dimensions";
+    auto strides = input->get_storage_strides();
+    if (!input->var->num && !input->var->storage_strides.size()) {
+        // A zero extent consumes one stride position in a dense Torch layout.
+        // Explicit strides, including broadcast strides, remain untouched.
+        int64 dense[NanoVector::max_tensor_rank];
+        dense[rank - 1] = 1;
+        for (int i = rank - 1; i > 0; --i) {
+            int64 extent = std::max<int64>(1, sizes[i]);
+            USER_CHECK(dense[i] <= std::numeric_limits<int64>::max() / extent)
+                << "empty diagonal stride overflow";
+            dense[i - 1] = dense[i] * extent;
+        }
+        strides = NanoVector::make(dense, rank);
+    }
+    NanoVector shape, steps;
+    for (int i = 0; i < rank; ++i) {
+        if (i == dim1 || i == dim2) continue;
+        shape.push_back(sizes[i]);
+        steps.push_back(strides[i]);
+    }
+    const int64 length = offset >= 0
+        ? std::min(sizes[dim1], sizes[dim2] - offset)
+        : std::min(sizes[dim1] + offset, sizes[dim2]);
+    shape.push_back(std::max<int64>(0, length));
+    USER_CHECK(strides[dim1] <= std::numeric_limits<int64>::max() - strides[dim2])
+        << "diagonal stride overflow";
+    steps.push_back(strides[dim1] + strides[dim2]);
+
+    // For an out-of-range offset even INT64_MIN must leave the origin intact.
+    int64 start = 0;
+    if (length > 0) {
+        const int64 shift = offset < 0 ? -offset : offset;
+        const int64 step = strides[offset < 0 ? dim1 : dim2];
+        USER_CHECK(!shift || step <= std::numeric_limits<int64>::max() / shift)
+            << "diagonal offset overflow";
+        start = shift * step;
+    }
+    PyObjHolder result(to_py_object<VarHolder*>(
+        input->strided_view(move(shape), move(steps), start)));
+    if (!input->var->num && start && Py_TYPE(result.obj) != &PyjtVarHolder.ht_type) {
+        // StridedViewOp cannot advance a pointer into a zero-byte allocation.
+        // Preserve the logical offset in the same metadata as Torch as_strided.
+        const int64 origin = input->storage_offset();
+        USER_CHECK(start <= std::numeric_limits<int64>::max() - origin)
+            << "diagonal storage offset overflow";
+        auto* view = GET_RAW_PTR(VarHolder, result.obj);
+        PyObjHolder stride_obj(to_py_object<NanoVector>(view->get_storage_strides()));
+        PyObjHolder layout(Py_BuildValue("(OL)", stride_obj.obj, (long long)(origin + start)));
+        if (PyObject_SetAttrString(result.obj, "_jittor_torch_meta_layout", layout.obj) < 0)
+            return nullptr;
+    }
+    return result.release();
+}
+
 PyObject* fast_transpose(PyObject* self, int64 dim0, int64 dim1) {
     if (!is_var(self)) return none();
     auto* holder = GET_RAW_PTR(VarHolder, self);
@@ -3184,19 +3247,19 @@ PyObject* fast_tensor_view_call(PyObject* self, PyObject* const* args, Py_ssize_
     try {
     if ((!kwnames && is_fast_view_self(self))) {
         PyObject* out = nullptr;
-            if constexpr (Slot == FV_VIEW || Slot == FV_RESHAPE) {
+            if (Slot == FV_VIEW || Slot == FV_RESHAPE) {
                 if (n >= 1) {
                     GraphEntryScope entry{true};
                     out = compat_fast_detail::fast_view_from_vec(
                         self, args, n, Slot == FV_RESHAPE,
                         Slot == FV_RESHAPE && native_contiguous_active());
                 }
-            } else if constexpr (Slot == FV_EXPAND) {
+            } else if (Slot == FV_EXPAND) {
                 if (n >= 1) {
                     GraphEntryScope entry{true};
                     out = compat_fast_detail::fast_expand_from_vec(self, args, n);
                 }
-            } else if constexpr (Slot == FV_TRANSPOSE) {
+            } else if (Slot == FV_TRANSPOSE) {
                 if (n == 2) {
                     int64 d0, d1;
                     if (exact_int(args[0], d0) && exact_int(args[1], d1)) {
@@ -3206,12 +3269,12 @@ PyObject* fast_tensor_view_call(PyObject* self, PyObject* const* args, Py_ssize_
                         PyErr_Clear();
                     }
                 }
-            } else if constexpr (Slot == FV_PERMUTE) {
+            } else if (Slot == FV_PERMUTE) {
                 if (n >= 1) {
                     GraphEntryScope entry{true};
                     out = compat_fast_detail::fast_permute_from_vec(self, args, n);
                 }
-            } else if constexpr (Slot == FV_UNSQUEEZE) {
+            } else if (Slot == FV_UNSQUEEZE) {
                 if (n == 1) {
                     int64 d;
                     if (exact_int(args[0], d)) {
@@ -3221,12 +3284,12 @@ PyObject* fast_tensor_view_call(PyObject* self, PyObject* const* args, Py_ssize_
                         PyErr_Clear();
                     }
                 }
-            } else if constexpr (Slot == FV_SQUEEZE) {
+            } else if (Slot == FV_SQUEEZE) {
                 if (n == 0 || n == 1) {
                     GraphEntryScope entry{true};
                     out = compat_fast_detail::fast_squeeze_opt(self, n == 1 ? args[0] : Py_None);
                 }
-            } else if constexpr (Slot == FV_CONTIGUOUS) {
+            } else if (Slot == FV_CONTIGUOUS) {
                 if (n == 0 && !has_blocking_torch_wrapper_state(self)) {
                     Var* v = GET_RAW_PTR(VarHolder, self)->var;
                     if (!v->has_dynamic_shape() && !v->has_unresolved_storage_layout()) {
