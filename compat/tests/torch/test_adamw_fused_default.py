@@ -60,6 +60,21 @@ class TestAdamwFusedByDefault(unittest.TestCase):
         for want, got in zip(reference, fused):
             np.testing.assert_allclose(got, want, rtol=1e-5, atol=1e-7)
 
+    def test_fp32_scalar_first_moment_rounding(self):
+        # Native CUDA lerp_ anchors at the old mean or the gradient depending
+        # on the FP32 weight. These values distinguish both from a weighted sum.
+        with jt.flag_scope(use_cuda=1):
+            for beta, expected in ((.9, [1.7195000648498535, -.6786700487136841]),
+                                   (.23, [4.986008167266846, -5.3944220542907715])):
+                p = torch.nn.Parameter(torch.ones(2, device="cuda"))
+                opt = torch.optim.AdamW([p], betas=(beta, .999), foreach=False)
+                for g in (.7, -.4, .03, -7.):
+                    p.grad = torch.tensor([5., g], device="cuda")
+                    opt.step()
+                mean = opt.state[p]["exp_avg"]
+                self.assertEqual(mean.device.type, "cuda")
+                np.testing.assert_array_equal(mean.cpu().numpy(), expected)
+
     def test_provider_iterator_is_not_consumed_before_writeback(self):
         from jittor._runtime.dispatch import override_kernel
         with jt.flag_scope(use_cuda=1):
