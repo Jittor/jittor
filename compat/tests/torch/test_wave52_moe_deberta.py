@@ -490,9 +490,8 @@ with torch.no_grad():
     x = torch.tensor([[1., 2.], [3., 4.]], dtype=torch.float32, device="cuda")
     rows = torch.tensor([0, 2], dtype=torch.int64, device="cuda")
     jt.sync_all(True)
-    g = jt.core._cuda_eager_gather_rows_2d(x, rows, False)
     try:
-        g.cpu().numpy()
+        x[rows].cpu().numpy()
     except IndexError as e:
         assert "index 2 is out of bounds for dimension 0 with size 2" in str(e), str(e)
         print("OOB_PASS", flush=True)
@@ -507,9 +506,8 @@ with torch.no_grad():
     rows = torch.tensor([0, 1], dtype=torch.int64, device="cuda")
     cols = torch.tensor([0, 3], dtype=torch.int64, device="cuda")
     jt.sync_all(True)
-    g = jt.core._cuda_eager_gather_pairs_2d(x, rows, cols, False)
     try:
-        g.cpu().numpy()
+        x[rows, cols].cpu().numpy()
     except IndexError as e:
         assert "index 3 is out of bounds for dimension 1 with size 2" in str(e), str(e)
         print("OOB_PASS", flush=True)

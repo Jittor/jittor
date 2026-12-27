@@ -338,11 +338,11 @@ def _physical(t, allow_pending=False):
             and hasattr(t, "_storage_is_contiguous")
             and hasattr(t, "_storage_offset")
             and not t._storage_is_contiguous() and not t._storage_offset()):
-        b, h, s, d = (int(size) for size in t.shape)
+        b, h, s, d = (int(size) for size in shape)
         if min(b, h, s, d) > 0:
             expected = (s * h * d, d, h * d, 1)
             if not any(size > 1 and stride != exp
-                       for size, stride, exp in zip(t.shape, t._storage_strides(), expected)):
+                       for size, stride, exp in zip(shape, t._storage_strides(), expected)):
                 restored = t._storage_permute((0, 2, 1, 3))
                 if restored._storage_is_contiguous():
                     return restored, True

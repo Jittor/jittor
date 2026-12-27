@@ -91,7 +91,7 @@ def _state_buffer(param):
     return jt.zeros_like(param).stop_grad()
 
 
-def _realign_state_buffers(param_groups):
+def _realign_state_buffers(param_groups, on_realign=None):
     """Move per-parameter optimizer state back onto its parameter's device.
 
     ``Module.to("cuda:1")`` is in place, so an optimizer built before the move
@@ -105,7 +105,8 @@ def _realign_state_buffers(param_groups):
 
     Runs over the group dicts generically: any list of Vars parallel to
     ``params`` is state, whatever the algorithm calls it (``values``, ``m``,
-    ``v``, ``d``, ``pre_grad``, ...).
+    ``v``, ``d``, ``pre_grad``, ...). After each move, an optional frontend
+    hook receives the group, buffer list, slot index and relocated buffer.
     """
     var_type = jt.core.Var
     for group in param_groups:
@@ -158,6 +159,8 @@ def _realign_state_buffers(param_groups):
                 # in-place kernels both rely on.
                 buffer.update(buffer._copy_to_cpu() if target < 0
                               else buffer.to_device(target))
+                if on_realign is not None:
+                    on_realign(group, buffers, i, buffer)
 
 
 def _effective_device(var):
@@ -398,7 +401,7 @@ class Optimizer(object):
             opt.step()
 
         """
-        _realign_state_buffers(self.param_groups)
+        _realign_state_buffers(self.param_groups, getattr(self, "_on_state_realign", None))
         grads = []
         for pg in self.param_groups:
             for p, g in zip(pg["params"], pg.get("grads") or ()):
@@ -1066,7 +1069,7 @@ class Optimizer(object):
                 self.backward(loss, retain_graph)
             finally:
                 self._in_pre_step = prev
-        _realign_state_buffers(self.param_groups)
+        _realign_state_buffers(self.param_groups, getattr(self, "_on_state_realign", None))
         all_plain = (
             _OPTIM_PARAMS_PLAIN is not None
             and all(_OPTIM_PARAMS_PLAIN(pg["params"], jt.Var, False) for pg in self.param_groups)

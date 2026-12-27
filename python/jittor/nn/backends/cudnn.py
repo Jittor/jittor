@@ -300,29 +300,44 @@ def _try_cudnn_conv2d(x, weight, bias, stride, padding, dilation, groups,
 # ``CudnnConvBackwardXOp::grad`` defines its backward. This layer only has to
 # work out the output size cuDNN needs told.
 
+_FLOATS = ("float16", "bfloat16", "float32", "float64")
+_ORIG_ENVIRON = os.environ
+_ENVIRON_DATA = (
+    getattr(os.environ, "_data", None)
+    if os.supports_bytes_environ else None
+)
+_ENV_CUDNN3D_KEY_B = b"JITTOR_CUDNN3D_HALF_NATIVE"
+
+
+def _cudnn3d_half_fallback_enabled():
+    if os.environ is _ORIG_ENVIRON and _ENVIRON_DATA is not None:
+        return _ENVIRON_DATA.get(_ENV_CUDNN3D_KEY_B) == b"0"
+    return os.environ.get("JITTOR_CUDNN3D_HALF_NATIVE", "1") == "0"
+
+
+@native_rule("same_float:cudnn_conv_backward_x")
 def _supports_conv_transpose2d(x, weight, bias, stride, padding, output_padding, dilation, groups):
-    if get_library_ops("cudnn") is None:
-        return False
-    xd = _jittor_dtype_name(x.dtype)
-    wd = _jittor_dtype_name(weight.dtype)
-    return xd == wd or (xd == "float32" and wd == "float32")
+    return x.dtype == weight.dtype and get_library_ops("cudnn") is not None
 
 
 @optional_kernel("conv_transpose2d", "cuda", dtypes={"float16", "float32", "bfloat16"},
                  supports=_supports_conv_transpose2d)
 def _try_cudnn_conv_transpose2d(x, weight, bias, stride, padding, output_padding, dilation, groups):
     ''' cuDNN-backed conv_transpose2d, or None to fall back to the reindex path. '''
-    sh, sw = stride         if isinstance(stride, tuple)         else (stride, stride)
-    ph, pw = padding        if isinstance(padding, tuple)        else (padding, padding)
+    cudnn = get_library_ops("cudnn")
+    if cudnn is None:
+        return None
+    sh, sw = stride           if isinstance(stride, tuple)         else (stride, stride)
+    ph, pw = padding          if isinstance(padding, tuple)        else (padding, padding)
     oph, opw = output_padding if isinstance(output_padding, tuple) else (output_padding, output_padding)
-    dh, dw = dilation       if isinstance(dilation, tuple)       else (dilation, dilation)
-    H, W = x.shape[2], x.shape[3]
-    Kh, Kw = weight.shape[2], weight.shape[3]
+    dh, dw = dilation         if isinstance(dilation, tuple)       else (dilation, dilation)
+    _, _, H, W = x.shape
+    _, _, Kh, Kw = weight.shape
     oH = (H - 1) * sh - 2 * ph + dh * (Kh - 1) + oph + 1
     oW = (W - 1) * sw - 2 * pw + dw * (Kw - 1) + opw + 1
-    y = get_library_ops("cudnn").cudnn_conv_backward_x(
+    y = cudnn.cudnn_conv_backward_x(
         weight, x, oH, oW, sh, sw, ph, pw, dh, dw, groups)
-    if isinstance(bias, jt.Var):
+    if bias is not None and isinstance(bias, jt.Var):
         y = y + bias_for_compute_dtype(y, bias).broadcast(y.shape, [0, 2, 3])
     return y
 
@@ -332,50 +347,61 @@ def _try_cudnn_conv_transpose2d(x, weight, bias, stride, padding, output_padding
 _CUDNN_3D_HALF_DTYPES = ("float16", "bfloat16")
 
 def _cudnn_conv3d_fp16_safe(op, x, weight, *args):
+    if not _cudnn3d_half_fallback_enabled():
+        return op(x, weight, *args)
     xd, wd = _jittor_dtype_name(x.dtype), _jittor_dtype_name(weight.dtype)
     half = xd if xd in _CUDNN_3D_HALF_DTYPES else (wd if wd in _CUDNN_3D_HALF_DTYPES else None)
     if half is None:
-        return op(x, weight, *args)
-    if os.environ.get("JITTOR_CUDNN3D_HALF_NATIVE", "1") != "0":
         return op(x, weight, *args)
     # Run in fp32 (cuDNN has a working fp32 3D-conv algo), then cast back.
     y = op(x.float32(), weight.float32(), *args)
     return y.cast(half)
 
 
+@native_rule("same_float:cudnn_conv3d")
 def _supports_conv3d(x, weight, stride, padding, dilation, groups):
-    return get_library_ops("cudnn") is not None
+    return (x.dtype == weight.dtype
+            and _jittor_dtype_name(x.dtype) in _FLOATS
+            and get_library_ops("cudnn") is not None)
 
 
-def _conv3d_nonoverlapping_patches(x, weight, stride, padding, dilation, groups):
+def _conv3d_nonoverlapping_patches(x, weight, stride, padding, dilation, groups, *, cudnn=None):
     # With an exact non-overlapping tiling, each input is consumed once by
     # the patch gather. A channels-last 1x1 convolution can then operate on
     # whole patches with Tensor Cores and keep cuDNN's FP32 accumulation.
+    # Reject non-matching geometries first so common padded/strided 3D convs
+    # avoid dtype/autograd/dispatch_context overhead.
+    if (groups != 1 or any(padding) or tuple(dilation) != (1, 1, 1)
+            or x.ndim != 5 or weight.ndim != 5):
+        return None
+    out_channels, weight_channels, kd, kh, kw = weight.shape
+    if (kd, kh, kw) != stride:
+        return None
     dtype = _jittor_dtype_name(x.dtype)
-    if (groups != 1 or dtype not in _HALF or dtype != _jittor_dtype_name(weight.dtype)
+    if (dtype not in _HALF or x.dtype != weight.dtype
             or jt.flags.amp_reg or _output_requires_grad(x, weight)
-            or os.environ.get("JITTOR_CUDNN3D_HALF_NATIVE", "1") == "0"
-            or len(x.shape) != 5 or len(weight.shape) != 5
+            or _cudnn3d_half_fallback_enabled()
             or dispatch_context(x, weight).backend != "cuda"):
         return None
-    batch, channels, *spatial = tuple(x.shape)
-    out_channels, weight_channels, *kernel = tuple(weight.shape)
-    if (channels != weight_channels or tuple(kernel) != stride or any(padding)
-            or dilation != (1, 1, 1)
-            or min(batch, channels, out_channels, *spatial, *kernel) <= 0
-            or any(size % tile for size, tile in zip(spatial, kernel))):
+    batch, channels, sd_in, sh_in, sw_in = x.shape
+    if (channels != weight_channels
+            or min(batch, channels, out_channels, sd_in, sh_in, sw_in, kd, kh, kw) <= 0
+            or sd_in % kd or sh_in % kh or sw_in % kw):
         return None
-    patch_size = channels * math.prod(kernel)
+    patch_size = channels * kd * kh * kw
     if patch_size % 8 or out_channels % 8:
         return None
-    depth, height, width = (size // tile for size, tile in zip(spatial, kernel))
-    kd, kh, kw = kernel
+    if cudnn is None:
+        cudnn = get_library_ops("cudnn")
+        if cudnn is None:
+            return None
+    depth, height, width = sd_in // kd, sh_in // kh, sw_in // kw
     patches = x.reindex(
         (batch, depth, height, width, patch_size),
         ["i0", f"i4/{kd * kh * kw}", f"i1*{kd}+i4/{kh * kw}%{kd}",
          f"i2*{kh}+i4/{kw}%{kh}", f"i3*{kw}+i4%{kw}"],
     )
-    y = get_library_ops("cudnn").cudnn_conv(
+    y = cudnn.cudnn_conv(
         patches.reshape((batch, depth * height, width, patch_size)),
         weight.reshape((out_channels, 1, 1, patch_size)),
         1, 1, 0, 0, 1, 1, 1, "acdb", "ohwi", "acdb",
@@ -385,20 +411,48 @@ def _conv3d_nonoverlapping_patches(x, weight, stride, padding, dilation, groups)
 
 @optional_kernel("conv3d", "cuda", supports=_supports_conv3d)
 def _try_cudnn_conv3d(x, weight, stride, padding, dilation, groups):
-    y = _conv3d_nonoverlapping_patches(x, weight, stride, padding, dilation, groups)
-    if y is not None:
-        return y
-    return _cudnn_conv3d_fp16_safe(get_library_ops("cudnn").cudnn_conv3d,
+    cudnn = get_library_ops("cudnn")
+    if cudnn is None:
+        return None
+    if groups == 1 and not (padding[0] or padding[1] or padding[2]) and dilation == (1, 1, 1):
+        y = _conv3d_nonoverlapping_patches(
+            x, weight, stride, padding, dilation, groups, cudnn=cudnn)
+        if y is not None:
+            return y
+    if not _cudnn3d_half_fallback_enabled():
+        return cudnn.cudnn_conv3d(
+            x, weight,
+            stride[0], stride[1], stride[2],
+            padding[0], padding[1], padding[2],
+            dilation[0], dilation[1], dilation[2],
+            groups,
+        )
+    return _cudnn_conv3d_fp16_safe(cudnn.cudnn_conv3d,
                                   x, weight, *stride, *padding, *dilation, groups)
 
 
+@native_rule("same_float:cudnn_conv3d_backward_x")
 def _supports_conv_transpose3d(x, weight, output_shape, stride, padding, dilation, groups):
-    return get_library_ops("cudnn") is not None
+    return (x.dtype == weight.dtype
+            and _jittor_dtype_name(x.dtype) in _FLOATS
+            and get_library_ops("cudnn") is not None)
 
 
 @optional_kernel("conv_transpose3d", "cuda", supports=_supports_conv_transpose3d)
 def _try_cudnn_conv_transpose3d(x, weight, output_shape, stride, padding, dilation, groups):
-    return _cudnn_conv3d_fp16_safe(get_library_ops("cudnn").cudnn_conv3d_backward_x,
+    cudnn = get_library_ops("cudnn")
+    if cudnn is None:
+        return None
+    if not _cudnn3d_half_fallback_enabled():
+        return cudnn.cudnn_conv3d_backward_x(
+            weight, x,
+            output_shape[0], output_shape[1], output_shape[2],
+            stride[0], stride[1], stride[2],
+            padding[0], padding[1], padding[2],
+            dilation[0], dilation[1], dilation[2],
+            groups,
+        )
+    return _cudnn_conv3d_fp16_safe(cudnn.cudnn_conv3d_backward_x,
                                   weight, x, *output_shape, *stride, *padding, *dilation, groups)
 
 

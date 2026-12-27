@@ -34,6 +34,27 @@ def _train(fused=None, steps=4):
 
 @unittest.skipIf(not _test_capability.check_accelerator("cuda", backend=jt).enabled,
                  "no usable CUDA in this build")
+class TestAdamwForeachRounding(unittest.TestCase):
+    def test_fp32_division_precedes_fused_parameter_update(self):
+        # Native CUDA foreach AdamW, fixed gradient. Step three distinguishes
+        # addcdiv's single rounding from both orders of an unfused update.
+        expected = [0.8990000486373901, 0.798101007938385, 0.6973028779029846]
+        for foreach, size in ((None, 1), (True, 4)):
+            with self.subTest(foreach=foreach), jt.flag_scope(use_cuda=1, backend_fallback="error"):
+                p = torch.nn.Parameter(torch.ones(size, device="cuda"))
+                opt = torch.optim.AdamW([p], lr=0.1, foreach=foreach)
+                grad = torch.full_like(p, 399360.)
+                for weight in expected:
+                    p.grad = grad if foreach is None else grad * 1.
+                    if foreach is None:
+                        jt.sync_all(True)  # eligible for the eager CUDA kernel
+                    opt.step()
+                    np.testing.assert_array_equal(p.detach().cpu().numpy(),
+                                                  np.full(size, weight, np.float32))
+
+
+@unittest.skipIf(not _test_capability.check_accelerator("cuda", backend=jt).enabled,
+                 "no usable CUDA in this build")
 class TestAdamwFusedByDefault(unittest.TestCase):
     def setUp(self):
         from jittor.backends.cuda.kernels.optim import fused_adamw_cuda
@@ -59,6 +80,81 @@ class TestAdamwFusedByDefault(unittest.TestCase):
         self.assertEqual(len(self.calls), 4)
         for want, got in zip(reference, fused):
             np.testing.assert_allclose(got, want, rtol=1e-5, atol=1e-7)
+
+    def test_fp32_scalar_addcdiv_rounding(self):
+        # Native CUDA AdamW, step one. beta2=0 makes the bias correction
+        # exactly one. The second weight nearly cancels the scaled quotient.
+        expected = np.array([-0.17151828110218048, -3.6121709854342043e-05,
+                             0.02697874791920185, -0.0020318711176514626], dtype=np.float32)
+        for options in (dict(foreach=False), dict(fused=False), dict(foreach=False, fused=False)):
+            with self.subTest(options=options), jt.flag_scope(use_cuda=1):
+                p = torch.nn.Parameter(torch.tensor(
+                    [-0.15484733879566193, .017, .01, .015], dtype=torch.float32, device="cuda"))
+                opt = torch.optim.AdamW([p], lr=.017, weight_decay=.125,
+                                        betas=(.9, 0.), eps=1e-6, **options)
+                p.grad = torch.tensor([5., 5., -7., 3.], dtype=p.dtype, device="cuda")
+                opt.step()
+                np.testing.assert_array_equal(p.detach().cpu().numpy(), expected)
+        self.assertEqual(self.calls, [])
+
+    def test_fp32_scalar_first_moment_rounding(self):
+        # Native CUDA lerp_ anchors at the old mean or the gradient depending
+        # on the FP32 weight. These values distinguish both from a weighted sum.
+        with jt.flag_scope(use_cuda=1):
+            for beta, expected in ((.9, [1.7195000648498535, -.6786700487136841]),
+                                   (.23, [4.986008167266846, -5.3944220542907715])):
+                p = torch.nn.Parameter(torch.ones(2, device="cuda"))
+                opt = torch.optim.AdamW([p], betas=(beta, .999), foreach=False)
+                for g in (.7, -.4, .03, -7.):
+                    p.grad = torch.tensor([5., g], device="cuda")
+                    opt.step()
+                mean = opt.state[p]["exp_avg"]
+                self.assertEqual(mean.device.type, "cuda")
+                np.testing.assert_array_equal(mean.cpu().numpy(), expected)
+
+    def test_fp32_scalar_second_moment_rounding(self):
+        # Native CUDA mul_ then addcmul_ rounds the old contribution and
+        # gradient square separately, then fuses scaling the square and adding.
+        with jt.flag_scope(use_cuda=1):
+            p = torch.nn.Parameter(torch.ones(2, device="cuda"))
+            opt = torch.optim.AdamW([p], betas=(.9, .999), foreach=False)
+            for g in (.7, -.4):
+                p.grad = torch.tensor([g, .1], device="cuda")
+                opt.step()
+            variance = opt.state[p]["exp_avg_sq"]
+            self.assertEqual(variance.device.type, "cuda")
+            np.testing.assert_array_equal(variance.cpu().numpy(),
+                                          [.0006495100096799433, 1.9990002328995615e-05])
+
+    def test_fp32_scalar_shared_moments_are_updated_in_order(self):
+        with jt.flag_scope(use_cuda=1, backend_fallback="error"):
+            for view in (False, True):
+                with self.subTest(view=view):
+                    p = torch.nn.Parameter(torch.ones(1, device="cuda"))
+                    opt = torch.optim.AdamW([p], foreach=False, betas=(.5, .5))
+                    shared = torch.zeros_like(p)
+                    opt.state[p]["exp_avg"] = shared
+                    opt.state[p]["exp_avg_sq"] = shared.view(1) if view else shared
+                    p.grad = torch.full_like(p, 2.)
+                    opt.step()
+                    # lerp_ stores 1 before mul_ and addcmul_ use that storage.
+                    self.assertEqual(shared.item(), 2.5)
+                    self.assertEqual(opt.state[p]["exp_avg_sq"].item(), 2.5)
+
+    def test_fp32_scalar_bias_correction(self):
+        # Native CUDA AdamW with foreach=False. Dividing by an FP32 tensor
+        # instead of the scalar gives 399360.03125 on the first step.
+        expected = (0.8989999890327454, 0.7981009483337402,
+                    0.6973028779029846, 0.5966055393218994)
+        with jt.flag_scope(use_cuda=1, backend_fallback="error"):
+            for options in (dict(foreach=False), dict(fused=False)):
+                p = torch.nn.Parameter(torch.ones(1, device="cuda", dtype=torch.float32))
+                opt = torch.optim.AdamW([p], lr=0.1, **options)
+                for weight in expected:
+                    p.grad = torch.full_like(p, 399360.)
+                    opt.step()
+                    self.assertEqual(p.item(), weight)
+        self.assertEqual(self.calls, [])
 
     def test_provider_iterator_is_not_consumed_before_writeback(self):
         from jittor._runtime.dispatch import override_kernel
@@ -182,6 +278,50 @@ class TestAdamwFusedByDefault(unittest.TestCase):
                  "no usable CUDA in this build")
 class TestCudaEagerFusedAdamw(unittest.TestCase):
     """Exercises the real un-overridden C++ multi-tensor CUDA eager AdamW path."""
+
+    def test_foreach_first_moment_matches_cuda_lerp(self):
+        # Native CUDA FP32 AdamW after four steps, on both sides of weight=0.5.
+        cases = (
+            (None, .9, [137339.90625, -137339.90625, -.67867005, -.0015000063]),
+            (True, .23, [398242.4375, -398242.4375, -5.394422, .09188795]),
+        )
+        with jt.runtime.scope(use_cuda=1, backend_fallback="error"):
+            for foreach, beta, expected in cases:
+                for ready in (True, False):
+                    with self.subTest(beta=beta, ready=ready):
+                        p = torch.nn.Parameter(torch.ones(4, device="cuda"))
+                        opt = torch.optim.AdamW([p], betas=(beta, .999), foreach=foreach)
+                        for x, y in ((.7, 5.), (-.4, -5.), (.03, .1), (-7., .3)):
+                            g = torch.tensor([399360., -399360., x, y], device="cuda")
+                            p.grad = g if ready else g * 1.
+                            if ready:
+                                jt.sync_all(True)
+                            opt.step()
+                        m = opt.state[p]["exp_avg"]
+                        self.assertEqual(m.device.type, "cuda")
+                        np.testing.assert_array_equal(m.cpu().numpy(), np.array(expected, np.float32))
+
+    def test_foreach_second_moment_matches_cuda_addcmul(self):
+        # Native FP32 CUDA mul_ then addcmul_. The second step distinguishes
+        # a fused accumulation from rounding the scaled square separately.
+        steps = (
+            ([5., .7, 7., -1.1], [.025, .00049, .049000002, .0012100001]),
+            ([.3, -15., 7., -5.], [.025065, .22548953, .097951, .026208792]),
+        )
+        with jt.runtime.scope(use_cuda=1, backend_fallback="error"):
+            for foreach, ready in ((None, True), (True, False)):
+                with self.subTest(foreach=foreach, ready=ready):
+                    p = torch.nn.Parameter(torch.ones(4, device="cuda"))
+                    opt = torch.optim.AdamW([p], foreach=foreach)
+                    for grad, expected in steps:
+                        g = torch.tensor(grad, device="cuda")
+                        p.grad = g if ready else g * 1.
+                        if ready:
+                            jt.sync_all(True)
+                        opt.step()
+                        v = opt.state[p]["exp_avg_sq"]
+                        self.assertEqual(v.device.type, "cuda")
+                        np.testing.assert_array_equal(v.cpu().numpy(), np.array(expected, np.float32))
 
     def test_eager_adamw_matches_per_param_across_dtypes_and_mixed_steps(self):
         rng = np.random.RandomState(123)
