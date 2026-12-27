@@ -1,5 +1,6 @@
 """Optimizer writes keep retained Tensor storage and pending readers valid."""
 import numpy as np
+import pytest
 import torch
 
 from _helpers.device_types import instantiate_device_type_tests
@@ -74,6 +75,30 @@ class TestOptimizerStorageUpdates:
                                                expected, rtol=1e-6, atol=1e-7)
                 np.testing.assert_allclose(snapshot.cpu().numpy(), before, rtol=1e-6)
                 np.testing.assert_array_equal(published.cpu().numpy(), gradient)
+
+    def test_fused_adamw_invalidates_only_saved_inputs_it_writes(self, device):
+        p = torch.nn.Parameter(torch.tensor([1., -2.], device=device))
+        skipped = torch.nn.Parameter(torch.tensor([3.], device=device))
+        opt = torch.optim.AdamW([p, skipped], fused=True, lr=.125, weight_decay=.125,
+                                betas=(0., 0.), eps=0.)
+        view = p.view(2, 1)
+        saved = (view * view).sum()
+        untouched = (skipped * skipped).sum()
+        pending = p.detach() + 1
+        version = skipped._version
+
+        p.grad = torch.tensor([1., -1.], device=device)
+        opt.step()
+        np.testing.assert_array_equal(pending.cpu().numpy(), [2., -1.])
+        np.testing.assert_array_equal(view.detach().cpu().numpy(), [[.859375], [-1.84375]])
+        assert view._version == p._version
+        assert skipped._version == version
+        untouched.backward()
+        np.testing.assert_array_equal(skipped.grad.cpu().numpy(), [6.])
+
+        # A stale square would silently differentiate the updated weights.
+        with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+            saved.backward()
 
     def test_saved_output_survives_step(self, device):
         _saved_output_survives_step(device, derived=False)
