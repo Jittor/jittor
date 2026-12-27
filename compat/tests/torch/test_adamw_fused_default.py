@@ -81,6 +81,66 @@ class TestAdamwFusedByDefault(unittest.TestCase):
         for want, got in zip(reference, fused):
             np.testing.assert_allclose(got, want, rtol=1e-5, atol=1e-7)
 
+    def test_fp32_scalar_addcdiv_rounding(self):
+        # Native CUDA AdamW, step one. beta2=0 makes the bias correction
+        # exactly one. The second weight nearly cancels the scaled quotient.
+        expected = np.array([-0.17151828110218048, -3.6121709854342043e-05,
+                             0.02697874791920185, -0.0020318711176514626], dtype=np.float32)
+        for options in (dict(foreach=False), dict(fused=False), dict(foreach=False, fused=False)):
+            with self.subTest(options=options), jt.flag_scope(use_cuda=1):
+                p = torch.nn.Parameter(torch.tensor(
+                    [-0.15484733879566193, .017, .01, .015], dtype=torch.float32, device="cuda"))
+                opt = torch.optim.AdamW([p], lr=.017, weight_decay=.125,
+                                        betas=(.9, 0.), eps=1e-6, **options)
+                p.grad = torch.tensor([5., 5., -7., 3.], dtype=p.dtype, device="cuda")
+                opt.step()
+                np.testing.assert_array_equal(p.detach().cpu().numpy(), expected)
+        self.assertEqual(self.calls, [])
+
+    def test_fp32_scalar_first_moment_rounding(self):
+        # Native CUDA lerp_ anchors at the old mean or the gradient depending
+        # on the FP32 weight. These values distinguish both from a weighted sum.
+        with jt.flag_scope(use_cuda=1):
+            for beta, expected in ((.9, [1.7195000648498535, -.6786700487136841]),
+                                   (.23, [4.986008167266846, -5.3944220542907715])):
+                p = torch.nn.Parameter(torch.ones(2, device="cuda"))
+                opt = torch.optim.AdamW([p], betas=(beta, .999), foreach=False)
+                for g in (.7, -.4, .03, -7.):
+                    p.grad = torch.tensor([5., g], device="cuda")
+                    opt.step()
+                mean = opt.state[p]["exp_avg"]
+                self.assertEqual(mean.device.type, "cuda")
+                np.testing.assert_array_equal(mean.cpu().numpy(), expected)
+
+    def test_fp32_scalar_second_moment_rounding(self):
+        # Native CUDA mul_ then addcmul_ rounds the old contribution and
+        # gradient square separately, then fuses scaling the square and adding.
+        with jt.flag_scope(use_cuda=1):
+            p = torch.nn.Parameter(torch.ones(2, device="cuda"))
+            opt = torch.optim.AdamW([p], betas=(.9, .999), foreach=False)
+            for g in (.7, -.4):
+                p.grad = torch.tensor([g, .1], device="cuda")
+                opt.step()
+            variance = opt.state[p]["exp_avg_sq"]
+            self.assertEqual(variance.device.type, "cuda")
+            np.testing.assert_array_equal(variance.cpu().numpy(),
+                                          [.0006495100096799433, 1.9990002328995615e-05])
+
+    def test_fp32_scalar_shared_moments_are_updated_in_order(self):
+        with jt.flag_scope(use_cuda=1, backend_fallback="error"):
+            for view in (False, True):
+                with self.subTest(view=view):
+                    p = torch.nn.Parameter(torch.ones(1, device="cuda"))
+                    opt = torch.optim.AdamW([p], foreach=False, betas=(.5, .5))
+                    shared = torch.zeros_like(p)
+                    opt.state[p]["exp_avg"] = shared
+                    opt.state[p]["exp_avg_sq"] = shared.view(1) if view else shared
+                    p.grad = torch.full_like(p, 2.)
+                    opt.step()
+                    # lerp_ stores 1 before mul_ and addcmul_ use that storage.
+                    self.assertEqual(shared.item(), 2.5)
+                    self.assertEqual(opt.state[p]["exp_avg_sq"].item(), 2.5)
+
     def test_fp32_scalar_bias_correction(self):
         # Native CUDA AdamW with foreach=False. Dividing by an FP32 tensor
         # instead of the scalar gives 399360.03125 on the first step.

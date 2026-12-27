@@ -722,7 +722,7 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
                     lr=lr, eps=eps, weight_decay=weight_decay,
                     betas=(b0, b1), step=param_steps[i],
                     decoupled_weight_decay=group_decoupled,
-                    torch_math=True, scalar_correction=scalar_adamw,
+                    torch_math=True, scalar_adamw=scalar_adamw,
                 ))
                 try:
                     if was_trainable and p.is_stop_grad():
