@@ -69,6 +69,10 @@ include backends/acl/include/aclops/upsample_op_acl.h
 include backends/acl/include/aclops/utils.h
 include backends/acl/include/aclops/vector_norm_op_acl.h
 include backends/acl/include/aclops/where_op_acl.h
+include backends/acl/kernels/ascendc/gdn_chunk_h_mix.cpp
+include backends/acl/kernels/ascendc/gdn_decode.cpp
+include backends/acl/kernels/ascendc/gdn_prefill_v2.cpp
+include backends/acl/kernels/ascendc/moe_gated_shared.cpp
 include backends/acl/kernels/native/acl_eager_ops.cc
 include backends/acl/kernels/native/adamw_op_acl.cc
 include backends/acl/kernels/native/arg_reduce_op_acl.cc
