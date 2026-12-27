@@ -4362,6 +4362,7 @@ jit_op_entry_t nvrtc_try_compile_code_op(Op* op, const std::string& jit_key) {
 @define(PRECALC, @for(i, 0, IN_SIZE, @for(j, in@i@@_dim-2, -1, -1, auto in@i@@_stride@j = in@i@@_stride@{j+1} * in@i@@_shape@{j+1};)) @for(i, 0, OUT_SIZE, @for(j, out@i@@_dim-2, -1, -1, auto out@i@@_stride@j = out@i@@_stride@{j+1} * out@i@@_shape@{j+1};)))
 @alias(out, out0)
 )JTMACRO";
+    macro_tpl += kCodeBodyMark;
     macro_tpl += lifted_device + kSplitMark + launch_raw + kArgsMark + "@ARGS" + kArgsDefMark + "@ARGS_DEF";
 
     std::string expanded;
@@ -4457,6 +4458,8 @@ jit_op_entry_t nvrtc_try_compile_code_op(Op* op, const std::string& jit_key) {
         sp.skip_ws();
         if (ck->smem_expr < 0 || sp.pos != cfg_parts[2].size()) return nullptr;
     }
+
+    trim_code_defines(exp_device);
 
     // Rewrite `__global__ [static] void <kname>(` -> `extern "C" __global__ void jittor_code_nvrtc_k(`
     size_t g_pos = exp_device.find("__global__");
