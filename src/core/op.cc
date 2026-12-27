@@ -272,6 +272,12 @@ bool lookup_unrecorded_view_edge(Node* source, Node* target) {
     return false;
 }
 
+int producer_fusion_role(VarHolder* value) {
+    std::lock_guard<GraphMutationMutex> guard(graph_mutation_mutex());
+    const Op* op = value && value->var ? value->var->input() : nullptr;
+    return op ? static_cast<int>(op->fusion_role()) : -1;
+}
+
 Op::Op() {
     rematerialization_owner = rematerialization_construction_owner();
     launch_origin = capture_launch_origin();

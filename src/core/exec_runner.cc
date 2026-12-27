@@ -85,7 +85,7 @@ static inline void release_sfrl_user_stream_blocks_for_mask(uint64 synced, uint6
 // non-default user stream is active.
 static bool op_name_is_stream_aware_cuda(const char* n) {
     if (!n) return false;
-    static const std::unordered_set<std::string> kAllowlist{
+    static constexpr const char* kAllowlist[] = {
         // Core runtime / copy ops
         "copy", "array", "device_copy", "empty", "indexed_storage_write",
         // Audited cuBLAS ops (`cublas_bind_stream` + `cuda_compute_stream`)
@@ -111,7 +111,9 @@ static bool op_name_is_stream_aware_cuda(const char* n) {
         "fast_affine_grid", "fast_pad4d", "fast_pad4d_bwd",
         "fast_dot", "fast_linalg_pair",
     };
-    return kAllowlist.count(n) != 0;
+    for (const char* name : kAllowlist)
+        if (std::strcmp(name, n) == 0) return true;
+    return false;
 }
 
 static inline bool op_uses_active_cuda_stream(const Op* op, bool is_fused_op, bool is_nvrtc) {
@@ -123,11 +125,20 @@ static inline bool op_uses_active_cuda_stream(const Op* op, bool is_fused_op, bo
         return static_cast<const ContiguousOp*>(op)->can_native_cuda_run();
     // Cache allowlist membership per OpId (1=allowed, 2=relay) in an O(1) table.
     // ExecutorEntryScope serializes callers; an atomic array stays data-race-free.
+    // Direct-mapped overflow entries tag the answer with the complete id.
+    // A collision can only force a new cold lookup, never suppress the relay.
     static constexpr size_t kMaxCachedOpIds = 1024;
     static std::atomic<uint8_t> kCache[kMaxCachedOpIds]{};
     const size_t id = static_cast<size_t>(op->type_id());
     if (PREDICT_BRANCH_NOT_TAKEN(id >= kMaxCachedOpIds)) {
-        return op_name_is_stream_aware_cuda(op->name());
+        static std::atomic<uint64_t> overflow[kMaxCachedOpIds]{};
+        auto& slot = overflow[id % kMaxCachedOpIds];
+        const uint64_t tag = uint64_t(id) << 1;
+        const uint64_t cached = slot.load(std::memory_order_relaxed);
+        if ((cached & ~uint64_t(1)) == tag) return cached & 1;
+        const bool allowed = op_name_is_stream_aware_cuda(op->name());
+        slot.store(tag | uint64_t(allowed), std::memory_order_relaxed);
+        return allowed;
     }
     uint8_t state = kCache[id].load(std::memory_order_relaxed);
     if (state != 0) return state == 1;
@@ -1770,7 +1781,7 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
     // running
     SetupFreeBuffer setup_free_buffer;
     vector<Var*> outputs_bk;
-    vector<Var*> fused_outputs_buf;
+    SmallVector<Var*, 8> fused_outputs_buf;
     ReuseScratchLease reuse_scratch_lease;
     auto& reuse_scratch = *reuse_scratch_lease;
     #ifdef HAS_ACCELERATOR
@@ -1898,7 +1909,7 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
             if (is_fused_op) {
                 fused_outputs_buf.clear();
                 for (Var* var : op->outputs()) fused_outputs_buf.push_back(var);
-                finish_fused_outputs(fused_outputs_buf.data(), fused_outputs_buf.size());
+                finish_fused_outputs(fused_outputs_buf.begin(), fused_outputs_buf.size());
             } else finish_unfused(op, outputs_bk);
             continue;
         }
@@ -2553,7 +2564,7 @@ void run_exec_plan(Executor& exe, ExecPlan& plan, FusedOp& fused_op,
             }
             fused_outputs_buf.clear();
             for (Var* var : op->outputs()) fused_outputs_buf.push_back(var);
-            finish_fused_outputs(fused_outputs_buf.data(), fused_outputs_buf.size());
+            finish_fused_outputs(fused_outputs_buf.begin(), fused_outputs_buf.size());
             continue;
         }
         // Leave everything alive and re-runnable; see the `keep_graph` flag
@@ -3368,6 +3379,10 @@ bool try_run_single_cuda_op_fast(
     (void)exe; (void)op; (void)vars; (void)device_sync; (void)weak_sync; (void)entry_device;
     return false;
 #else
+    // A pending first data input already rules out single-op dispatch.
+    // Avoid the device, allocator and placement probes for a lazy chain.
+    if (op && !op->_inputs.empty() && !op->_inputs.front().is_control()
+            && !op->_inputs.front().node->is_finished()) return false;
     const BackendId accel = accelerator_backend_id();
     if (!op || check_graph || keep_graph || save_mem || use_threading
             || graph_capture_active() || profiler_enable || profile_memory_enable

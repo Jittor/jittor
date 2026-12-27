@@ -465,7 +465,7 @@ struct ExecPlan {
 // Planner: graph -> plan.
 void build_exec_plan(vector<Var*>& vars, bool weak_sync, ExecPlan& plan);
 void build_exec_plan(vector<Var*>& vars, bool weak_sync, ExecPlan& plan,
-                     VarPtrBatch& planning_hold);
+                     VarPtrBatch& planning_hold, bool static_inputs = true);
 
 void mark_failed_batch(const ExecPlan& plan);
 
@@ -475,6 +475,10 @@ void mark_failed_batch(const ExecPlan& plan);
 //           seg_kernel_misses, seg_kernel_entries, code_fast_skips]
 // @pyjt(_exec_plan_cache_stats)
 vector<int64> exec_plan_cache_stats();
+
+// Hits, misses, bypasses for multi-op batches. Reset with the plan cache.
+// @pyjt(_micro_graph_cache_stats)
+vector<int64> micro_graph_cache_stats();
 
 // @pyjt(_exec_plan_cache_clear)
 void exec_plan_cache_clear();
