@@ -150,7 +150,9 @@ def _cpu_adamw_shard(param, grad, value, momentum, lr, eps, weight_decay, betas,
                 out2_p[i] = m;
                 out1_p[i] = v;
                 const float delta = m * scale / (sqrtf(v) / correction + eps);
-                out0_p[i] = in0_p[i] * decay - delta;
+                // Match adam_update's FP32 rounding before addcdiv_.
+                const volatile float decayed = in0_p[i] * decay;
+                out0_p[i] = decayed - delta;
             }
         """)
     _update_preserve_dtype(value, variance)

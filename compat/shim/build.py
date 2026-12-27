@@ -217,6 +217,7 @@ def _extension_outputs(root: str) -> List[str]:
 def _extension_inputs(ext: NativeExtension) -> List[str]:
     inputs = [p for p in (ext.setup_py, ext.pyproject_toml, ext.cmake_lists) if p]
     inputs += list(ext.sources)
+    inputs.extend(ext.depends)
     return inputs
 
 
@@ -394,7 +395,9 @@ def build_extension_dirs(
         _log(verbose, "build_ext: %s" % ext.root)
         build_temp = _ensure_dir(build_temp_path)
         build_lib = _ensure_dir(build_lib_path)
-        child_env["JITTOR_TORCH_EXTENSIONS_DIR"] = os.fspath(build_root)
+        # setup.py may import torch before any outputs exist. Its shim must
+        # not start another automatic build of the same extension.
+        child_env["JITTOR_TORCH_SKIP_EXT_BUILD"] = "1"
         cmd = [
             sys.executable,
             os.path.basename(ext.setup_py),

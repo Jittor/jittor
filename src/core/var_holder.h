@@ -658,6 +658,12 @@ struct VarHolder {
     inline uint64 inplace_version() {
         return *ensure_autograd_alias()->version;
     }
+    // Count an additional logical operation combined into a completed store.
+    // The store already recorded the physical mutation and ordered its readers.
+    // @pyjt(_bump_inplace_version)
+    inline void bump_inplace_version() {
+        ++*ensure_autograd_alias()->version;
+    }
     // @pyjt(_check_inplace_autograd)
     // @attrs(return_self)
     VarHolder* check_inplace_autograd();

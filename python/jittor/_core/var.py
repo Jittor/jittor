@@ -645,6 +645,12 @@ class device_scope_like:
         )
         x = self._x
         prefer = self._prefer_reference
+        saved = core._try_enter_device_scope_like(x, prefer)
+        if saved is not NotImplemented:
+            if saved is not None:
+                self._token, self._prev_construction = saved
+            return None
+
         requested = cur_p()
         dev_id_raw = getattr(x, "device_id", -1)
         device_id = ori_int(dev_id_raw) if dev_id_raw is not None else -1

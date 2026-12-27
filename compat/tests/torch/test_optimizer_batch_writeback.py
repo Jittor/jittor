@@ -134,6 +134,106 @@ class TestOptimizerBatchWriteback:
             assert not jt.core._try_optimizer_copies([target], [value])
         np.testing.assert_array_equal(target.detach().cpu().numpy(), [1., 1.])
 
+    def test_scalar_adamw_counts_decay_without_a_second_store(self, device):
+        from unittest.mock import patch
+
+        p = torch.nn.Parameter(torch.tensor([1., -2.], device=device))
+        unused = torch.nn.Parameter(torch.ones(1, device=device))
+        opt = torch.optim.AdamW([p, unused], lr=.125, betas=(0., 0.), eps=0., foreach=False)
+        alias = p.detach().view(2, 1)
+        pointer = p.data_ptr()
+        skipped = unused._version
+        for decay, increment in ((.125, 2), (0., 1)):
+            opt.param_groups[0]['weight_decay'] = decay
+            p.grad = torch.tensor([1., -1.], device=device)
+            before = _arrays([p])[0]
+            pending = alias + 1
+            version = p._version
+            storage = p._saved_storage_version()[-1]
+            with patch.object(type(p), '_optimizer_update', autospec=True,
+                              side_effect=_optimizer_update) as writer:
+                opt.step()
+            writer.assert_called_once()
+            assert p._version == alias._version == version + increment
+            assert unused._version == skipped
+            assert p._saved_storage_version()[-1] == storage + 1
+            assert p.data_ptr() == alias.data_ptr() == pointer
+            np.testing.assert_array_equal(_arrays([pending])[0].ravel(), before + 1)
+            expected = before * (1 - .125 * decay) - np.array([.125, -.125])
+            np.testing.assert_array_equal(_arrays([alias])[0].ravel(), expected)
+
+    def test_scalar_adamw_declined_writer_keeps_version(self, device):
+        from unittest.mock import patch
+
+        p = torch.nn.Parameter(torch.ones(1, device=device))
+        opt = torch.optim.AdamW([p], weight_decay=.125, foreach=False)
+        p.grad = torch.ones_like(p)
+        version = p._version
+        with patch.object(type(p), '_optimizer_update', return_value=None) as writer:
+            opt.step()
+        writer.assert_called_once()
+        assert p._version == version
+
+    def test_foreach_adamw_decay_counts_once_per_active_parameter(self, device):
+        for options in ([dict(foreach=True), {}] if device == 'cuda' else [dict(foreach=True)]):
+            p = torch.nn.Parameter(torch.tensor([1., -2.], device=device))
+            unused = torch.nn.Parameter(torch.ones(1, device=device))
+            opt = torch.optim.AdamW([p, unused], lr=.125, betas=(0., 0.), eps=0., **options)
+            alias = p.detach().view(2, 1)
+            skipped = unused._version
+            for decay in (.125, 0.):
+                opt.param_groups[0]['weight_decay'] = decay
+                p.grad = torch.tensor([1., -1.], device=device)
+                before = _arrays([p])[0]
+                pending = alias + 1
+                version, storage = p._version, p._saved_storage_version()[-1]
+                opt.step()
+                assert alias._version == p._version == version + 1 + bool(decay)
+                assert unused._version == skipped
+                assert p._saved_storage_version()[-1] == storage + 1
+                np.testing.assert_array_equal(_arrays([pending])[0].ravel(), before + 1)
+                expected = before * (1 - .125 * decay) - np.array([.125, -.125])
+                np.testing.assert_array_equal(_arrays([alias])[0].ravel(), expected)
+
+    def test_foreach_adamw_respects_custom_writers(self, device):
+        from unittest.mock import patch
+
+        p = torch.nn.Parameter(torch.ones(1, device=device))
+        opt = torch.optim.AdamW([p], foreach=True, weight_decay=.125)
+        for writer, increment in ((lambda p, v: None, 0), (_optimizer_update, 2)):
+            p.grad = torch.ones_like(p)
+            version = p._version
+            with patch.object(type(p), '_optimizer_update', autospec=True, side_effect=writer) as call:
+                opt.step()
+            call.assert_called_once()
+            assert p._version == version + increment
+
+    def test_adamw_scalar_and_default_bf16_decay_versions(self, device):
+        for options in (dict(fused=False), {}, dict(foreach=True), dict(fused=True)):
+            p = torch.nn.Parameter(torch.ones(2, device=device, dtype=torch.bfloat16))
+            opt = torch.optim.AdamW([p], lr=.007, **options)
+            p.grad = torch.full_like(p, .125)
+            for _ in range(2):
+                version = p._version
+                opt.step()
+                assert p._version - version == (1 if options.get("fused") else 2)
+
+    def test_decoupled_adam_respects_double_counted_writers(self, device):
+        from unittest.mock import patch
+
+        def twice(target, value):
+            _optimizer_update(target, value)
+            _optimizer_update(target, value)
+
+        p = torch.nn.Parameter(torch.ones(1, device=device))
+        opt = torch.optim.Adam([p], weight_decay=.1, decoupled_weight_decay=True,
+                               foreach=True, maximize=True)
+        p.grad = torch.ones_like(p)
+        version = p._version
+        with patch.object(type(p), "_optimizer_update", twice):
+            opt.step()
+        assert p._version == version + 2
+
     def test_adamw_uses_batch_and_preserves_custom_writer(self, device):
         from unittest.mock import patch
         native = optimizer_adam._optimizer_update_many
