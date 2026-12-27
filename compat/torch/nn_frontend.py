@@ -1,4 +1,5 @@
 """Installation-owned NN types; implementation lives outside type factories."""
+from collections import OrderedDict
 import types
 import inspect
 from contextlib import contextmanager
@@ -348,12 +349,94 @@ def _reset_multihead_parameters(module, dtype_name=None):
         init.xavier_normal_(module.bias_v)
 
 
+_SEQUENTIAL_OWNED_ATTRS = frozenset((
+    "layers",
+    "_modules",
+    "_parameters",
+    "_buffers",
+    "_native_parameter_construction",
+))
+
+
+def _is_primitive(value):
+    kind = type(value)
+    return (value is None or kind is int or kind is float or kind is bool
+            or kind is str or kind is bytes)
+
+
+def _constructor_external_objects(owner, args, kwargs):
+    for value in args:
+        if not _is_primitive(value):
+            return owner.external_objects(args, kwargs)
+    if kwargs:
+        for value in kwargs.values():
+            if not _is_primitive(value):
+                return owner.external_objects(args, kwargs)
+    return _EMPTY_EXTERNAL
+
+
+def _is_adopted_sequential_container(owner, module):
+    attrs = vars(module)
+    layers = attrs.get("layers")
+    if not isinstance(layers, dict):
+        return False
+    if not attrs.keys() <= _SEQUENTIAL_OWNED_ATTRS:
+        return False
+    frontend_module = owner.Module
+    for value in layers.values():
+        if value is not None and not isinstance(value, frontend_module):
+            return False
+    return True
+
+
+_MISSING = object()
+
+
+def _can_skip_sequential_external_scan(owner, native, module, args):
+    cls = type(module)
+    if (
+        inspect.getattr_static(cls, "__getattribute__", _MISSING) is not object.__getattribute__
+        or inspect.getattr_static(cls, "__setattr__", _MISSING) is not inspect.getattr_static(native, "__setattr__", _MISSING)
+        or inspect.getattr_static(cls, "add_module", _MISSING) is not inspect.getattr_static(native, "add_module", _MISSING)
+        or inspect.getattr_static(cls, "append", _MISSING) is not inspect.getattr_static(native, "append", _MISSING)
+        or inspect.getattr_static(cls, "_modules", _MISSING) is not inspect.getattr_static(native, "_modules", _MISSING)
+        or inspect.getattr_static(cls, "layers", _MISSING) is not _MISSING
+    ):
+        return False
+    if not vars(module).keys() <= _SEQUENTIAL_OWNED_ATTRS:
+        return False
+    frontend_module = owner.Module
+    for arg in args:
+        if arg is None:
+            continue
+        arg_type = type(arg)
+        if arg_type is OrderedDict:
+            for key, item in arg.items():
+                if type(key) is not str:
+                    return False
+                if item is not None and not isinstance(item, frontend_module):
+                    return False
+        elif arg_type is list or arg_type is tuple:
+            for item in arg:
+                if item is not None and not isinstance(item, frontend_module):
+                    return False
+        elif (
+            isinstance(arg, frontend_module)
+            and not isinstance(arg, (OrderedDict, list, tuple, types.GeneratorType))
+        ):
+            continue
+        else:
+            return False
+    return True
+
+
 class LayerInitializer:
     """Descriptor binds one native initializer to one frontend owner."""
     def __init__(self, owner, native):
         self.owner = owner
         self.native = native
         nn_mod = owner.backend.nn
+        self._sequential = native is getattr(nn_mod, "Sequential", None)
         self._group_norm = native is getattr(nn_mod, "GroupNorm", None)
         self._conv1d = native is getattr(nn_mod, "Conv1d", None)
         self._is_embedding = native.__name__ == "Embedding"
@@ -501,16 +584,26 @@ class LayerInitializer:
 
     def __call__(self, module, *args, **kwargs):
         owner = self.owner
+        sequential = self._sequential and not kwargs
+        skip_external = sequential and _can_skip_sequential_external_scan(
+            owner, self.native, module, args
+        )
         padding_mode = self._take_torch_only_kwargs(kwargs) if kwargs else None
         requested_dtype, requested_device, frozen, sync_supplied = self._extract_init_options(
             module, args, kwargs
         )
-        external = owner.external_objects(args, kwargs)
+        external = None if skip_external else _constructor_external_objects(owner, args, kwargs)
         with tensor_frontend(owner.tensor_type, device=requested_device):
             previous = vars(module).get("_native_parameter_construction")
             object.__setattr__(module, "_native_parameter_construction", True)
             try:
                 self.original(module, *args, **kwargs)
+                if sequential and _is_adopted_sequential_container(owner, module):
+                    for _view_attr in ("_modules", "_parameters", "_buffers"):
+                        getattr(module, _view_attr, None)
+                    return
+                if external is None:
+                    external = _constructor_external_objects(owner, args, kwargs)
                 if self._conv1d:
                     # The native Conv1d owns a singleton-width Conv2d. Torch
                     # exposes only the logical (length,) dimension on its
@@ -632,10 +725,7 @@ class NNFrontendOwner:
     def external_objects(self, args, kwargs):
         pending = None
         for v in args:
-            if v is None:
-                continue
-            tv = type(v)
-            if tv is int or tv is float or tv is bool or tv is str or tv is bytes:
+            if _is_primitive(v):
                 continue
             if pending is None:
                 pending = [v]
@@ -643,10 +733,7 @@ class NNFrontendOwner:
                 pending.append(v)
         if kwargs:
             for v in kwargs.values():
-                if v is None:
-                    continue
-                tv = type(v)
-                if tv is int or tv is float or tv is bool or tv is str or tv is bytes:
+                if _is_primitive(v):
                     continue
                 if pending is None:
                     pending = [v]
@@ -663,11 +750,9 @@ class NNFrontendOwner:
         extend = pending.extend
         while pending:
             value = pop()
-            if value is None:
+            if _is_primitive(value):
                 continue
             tv = type(value)
-            if tv is int or tv is float or tv is bool or tv is str or tv is bytes:
-                continue
             vid = id(value)
             if vid in seen:
                 continue
