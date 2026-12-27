@@ -33,6 +33,30 @@ _ALLOWED_NATIVE_DTYPES = None
 _STORAGE_IS_CONTIGUOUS = None
 
 
+def scalar_second_moment(variance, grad, beta2):
+    """Match single-tensor CUDA AdamW mul_ followed by addcmul_ in FP32."""
+    with device_scope_like(variance):
+        inputs = [x if x._storage_is_contiguous() else x.contiguous()
+                  for x in (variance, grad)]
+        return jt.code(
+            variance.shape, variance.dtype, inputs, backend="cuda",
+            data={"beta2": beta2, "weight": 1 - beta2},
+            cuda_src="""
+                __global__ static void adamw_variance(
+                        const float* v, const float* g, float* out, int64_t n,
+                        float beta2, float weight) {
+                    int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+                    if (i >= n) return;
+                    const float old = __fmul_rn(beta2, v[i]);
+                    const float square = __fmul_rn(g[i], g[i]);
+                    out[i] = fmaf(weight, square, old);
+                }
+                const int64_t n = out0->num;
+                if (n) adamw_variance<<<(n + 255) / 256, 256>>>(
+                    in0_p, in1_p, out0_p, n, data["beta2"], data["weight"]);
+            """)
+
+
 def _bind_native_dtypes():
     global _NATIVE_DTYPE_GETTER, _ALLOWED_NATIVE_DTYPES, _STORAGE_IS_CONTIGUOUS
     cls = jt.core.Var

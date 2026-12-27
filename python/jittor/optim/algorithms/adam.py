@@ -457,7 +457,8 @@ def _dense_cpu_moments(grad, value, momentum, b0, b1):
 
 
 def adam_update(param, grad, value, momentum, *, lr, eps, weight_decay,
-                betas, step, decoupled_weight_decay=False, torch_math=False):
+                betas, step, decoupled_weight_decay=False, torch_math=False,
+                scalar_adamw=False):
     """Shared Adam arithmetic; callers own gradient sourcing and step counters.
 
     Native Adam historically puts epsilon before bias scaling. Torch and
@@ -469,15 +470,20 @@ def adam_update(param, grad, value, momentum, *, lr, eps, weight_decay,
     elif weight_decay != 0 or not torch_math and not decoupled_weight_decay:
         grad = grad + param * weight_decay
     is_complex = dtype_name(grad.dtype).startswith("complex")
-    if is_complex and torch_math:
+    backend = dispatch_context(param).backend if torch_math else None
+    variance = None
+    if (scalar_adamw and backend == "cuda" and isinstance(b1, (float, int))
+            and dtype_name(param.dtype) == "float32" and grad.dtype == value.dtype == param.dtype
+            and grad.shape == value.shape == param.shape):
+        variance = _fused_adamw_cuda.scalar_second_moment(value, grad, b1)
+    elif is_complex and torch_math:
         # PyTorch updates complex parameters via componentwise real/imag second moments.
         grad_sq = (grad.real * grad.real + jt.unary(grad.imag * grad.imag, "as_imag")).cast(value.dtype)
     elif is_complex:
         grad_sq = (grad.real * grad.real + grad.imag * grad.imag).cast(value.dtype)
     else:
         grad_sq = grad * grad
-    stable_state = torch_math and dispatch_context(param).backend == "cpu"
-    if stable_state:
+    if backend == "cpu":
         # Checkpointed states and a live state's views can give the CPU fuser
         # different intermediate outputs. Prevent contraction across the state
         # summands, so identical gradients/state round alike in both graphs.
@@ -494,7 +500,9 @@ def adam_update(param, grad, value, momentum, *, lr, eps, weight_decay,
         value.stop_fuse()
     else:
         _update_preserve_dtype(momentum, b0 * momentum + (1 - b0) * grad)
-        _update_preserve_dtype(value, b1 * value + (1 - b1) * grad_sq)
+        if variance is None:
+            variance = b1 * value + (1 - b1) * grad_sq
+        _update_preserve_dtype(value, variance)
     if is_complex and torch_math:
         correction = (1 - b1 ** float(step)) ** 0.5
         step_scale = lr / (1 - b0 ** float(step))
@@ -510,8 +518,7 @@ def adam_update(param, grad, value, momentum, *, lr, eps, weight_decay,
                            else v_for_sqrt.dtype).cast(v_for_sqrt.dtype).stop_grad()
                   if torch_math else correction)
         denom = jt.sqrt(v_for_sqrt) / scalar + eps
-        if (torch_math and dtype_name(param.dtype) == "float16"
-                and dispatch_context(param).backend == "cuda"):
+        if backend == "cuda" and dtype_name(param.dtype) == "float16":
             # CUDA addcdiv computes the scaled quotient in opmath precision.
             # Rounding the numerator to half first can erase the entire step.
             scale = lr / (1 - b0 ** float(step))
