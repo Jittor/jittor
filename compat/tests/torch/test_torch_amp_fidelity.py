@@ -655,6 +655,32 @@ class TestTorchAutocastNumerics(cu.JittorTestCase):
         self.assertFalse(torch.is_autocast_enabled(region))
         self.assertEqual(dtype_name(a * a), "float32")
 
+    def test_native_half_alpha_respects_the_device(self, device):
+        x = jt.ones((2,), dtype="float16")
+        alpha = np.float32(65505.)
+        if device == "cpu":
+            with self.assertRaisesRegex(RuntimeError, "without overflow"):
+                torch.add(x, x, alpha=alpha)
+        else:
+            result = torch.add(x, x, alpha=alpha)
+            result.sync()
+            self.assertEqual(result.location(), "device")
+            np.testing.assert_array_equal(result.numpy(), [65504., 65504.])
+
+    def test_grad_scaler_scales_native_half_vars_and_containers(self, device):
+        scaler = torch.amp.GradScaler(region_device(device), init_scale=8.)
+        x = jt.ones((2,), dtype="float16")
+        self.assertIsInstance(x.device, str)
+        direct = scaler.scale(x)
+        nested = scaler.scale([x, (x,)])
+        self.assertIsInstance(nested, list)
+        self.assertIsInstance(nested[1], tuple)
+        for value in (direct, nested[0], nested[1][0]):
+            self.assertEqual(dtype_name(value), "float16")
+            value.sync()
+            self.assertEqual(value.location(), "cpu" if device == "cpu" else "device")
+            np.testing.assert_array_equal(value.numpy(), [8., 8.])
+
     def test_grad_scaler_skips_the_step_and_backs_off_on_inf(self, device):
         """Measured on torch: init 128, backoff 0.5 -> the step is skipped and
         the scale is 64; a finite step then runs and leaves the scale alone."""

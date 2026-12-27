@@ -11,11 +11,12 @@ import enum as _enum
 import numpy as np
 
 import jittor as jt
-from jittor._core.dtypes import dtype_name
+from jittor._core.dtypes import dtype_name, var_dtype_name
 
 from jittor.amp import GradScaler as _NativeGradScaler
 
 from .fidelity import Fidelity, register_fidelity
+from .types import _device_type_name
 
 
 class OptState(_enum.Enum):
@@ -101,8 +102,26 @@ class GradScaler(_NativeGradScaler):
                 self._scale_initialized = True
             # PyTorch multiplies by a float32 scale tensor: a 0-D float16 or
             # bfloat16 scalar promotes to float32, preventing 65536*loss -> inf.
-            if outputs.ndim == 0 and dtype_name(outputs.dtype) in ("float16", "bfloat16"):
+            dtype = var_dtype_name(outputs)
+            if outputs.ndim == 0 and dtype in ("float16", "bfloat16"):
                 outputs = outputs.float32()
+            elif dtype == "float16":
+                # A device scale is a typed scalar, unlike a weak Python
+                # number. Keep captured scale updates connected to the graph.
+                device = _device_type_name(outputs.device)
+                if self._on_device():
+                    scale = self._device_state(outputs)[0].reshape(())
+                elif device == "cuda":
+                    from jittor._core.var import placement_scope_like
+                    with placement_scope_like(outputs), jt.flag_scope(amp_reg=0):
+                        scale = jt.array(np.array(self._scale, np.float32)).reshape(()).stop_grad()
+                else:
+                    scale = self._scale
+                # CUDA promotes the 0-D coefficient to the vector dtype.
+                # Native Vars otherwise promote the entire product to FP32.
+                if device == "cuda":
+                    scale = scale.float16()
+                return outputs * scale
             return super().scale(outputs)
         if isinstance(outputs, (list, tuple)):
             return type(outputs)(self.scale(item) for item in outputs)
@@ -179,7 +198,7 @@ class GradScaler(_NativeGradScaler):
                       "with requires_grad=False on the scaler device.")
             assert new_scale.numel() == 1, reason
             assert not new_scale.requires_grad, reason
-            assert new_scale.device.type == self._device_type, reason
+            assert _device_type_name(new_scale.device) == self._device_type, reason
             if new_scale.ndim != 0:
                 raise RuntimeError(
                     "output with shape [] does not match the broadcast shape %s"
