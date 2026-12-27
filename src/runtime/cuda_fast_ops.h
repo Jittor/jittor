@@ -890,6 +890,16 @@ EXTERN_LIB int cuda_fast_ops_test_scratch_fallback_count();
 EXTERN_LIB int cuda_fast_ops_test_scratch_wait_event_count();
 EXTERN_LIB uint64_t cuda_fast_ops_test_slice_write_vec16_count();
 
+
+#include "runtime/cuda_fast_ops/elementwise.h"
+#include "runtime/cuda_fast_ops/nn.h"
+#include "runtime/cuda_fast_ops/optim.h"
+#include "runtime/cuda_fast_ops/reduce_scan.h"
+#include "runtime/cuda_fast_ops/sorting.h"
+#include "runtime/cuda_fast_ops/indexing.h"
+#include "runtime/cuda_fast_ops/vision.h"
+#include "runtime/cuda_fast_ops/linalg.h"
+
 #endif
 
 } // namespace jittor
