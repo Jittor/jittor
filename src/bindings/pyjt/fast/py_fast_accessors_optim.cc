@@ -273,7 +273,7 @@ PyObject* grad_optional_prepare(VarHolder* loss,
     }
     // Use the same differentiation and alias observation as grad_optional.
     const int64 before_backward = total_node.load(std::memory_order_relaxed);
-    auto grads = grad(loss->var, inputs, retain_graph, false);
+    auto grads = grad(loss->var, inputs, retain_graph, false, hook_results && PyDict_Check(hook_results));
     bool prepared = !graph_capture_active();
     // Check after traversal: even an unhooked target can receive a hook's
     // replacement unchanged. Detaching it here would lose its native ID.

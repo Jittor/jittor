@@ -9,7 +9,7 @@ from jittor.misc import _pair, _triple
 from jittor._runtime import dispatch
 from jittor._runtime.dispatch import _query_backend, dispatch_context, optional_kernel, select_kernel
 
-from ._amp import align_mixed_float_operands, bias_for_compute_dtype
+from ._amp import align_mixed_float_operands, bias_for_compute_dtype, prefers_half
 from . import _convolution_reference
 from ._convolution_dispatch import allow_composite, check_volume_bias
 
@@ -223,6 +223,23 @@ def conv2d(x, weight, bias=None, stride=1, padding=0, dilation=1, groups=1,
     # itself interprets the AMP register in that case.
     if x.dtype != weight.dtype:
         x, weight, _ = align_mixed_float_operands(x, weight)
+    if (_depthwise_fast_path and groups == in_channels == out_channels and prefers_half()
+            and _query_backend(dispatch_context, x, weight) == "cuda"):
+        dtype = dtype_name(x.dtype)
+        eligible = ("float32", "float16", "bfloat16")
+        if (groups > 1 and jt.flags.amp_reg & jt.amp_flags.prefer_bfloat16
+                and dtype in eligible and (bias is None or dtype_name(bias.dtype) in eligible)):
+            # Dispatch as explicit BF16 so the spatial kernel accumulates
+            # with bias before rounding. Keep the casts in the gradient graph.
+            with jt.flag_scope(amp_reg=jt.amp_flags.disabled):
+                if dtype != "bfloat16":
+                    x, weight = x.bfloat16(), weight.bfloat16()
+                if bias is not None and dtype_name(bias.dtype) != "bfloat16":
+                    bias = bias.bfloat16()
+                return conv2d(x, weight, bias, stride, padding, dilation, groups)
+        if dtype == "float32":
+            # cuDNN handles single-channel and FP16 autocast products.
+            _depthwise_fast_path = False
     select = dispatch.select_kernel if select_kernel is _ORIG_SELECT_KERNEL else select_kernel
     kernel = select("conv2d", x, weight, bias, stride, padding, dilation, groups,
                     _depthwise_fast_path=_depthwise_fast_path)

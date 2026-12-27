@@ -39,7 +39,8 @@ vector<VarHolder*> _grad(VarHolder* loss, const vector<VarHolder*>& targets, boo
 vector<Maybe<VarHolder>> _grad_optional(
     VarHolder* loss,
     const vector<VarHolder*>& targets,
-    bool retain_graph=true
+    bool retain_graph=true,
+    bool preserve_hook_results=false
 );
 
 } // jittor

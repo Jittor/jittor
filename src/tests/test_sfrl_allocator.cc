@@ -315,6 +315,87 @@ struct SyntheticOwnedStreamGuard {
 
 } // namespace
 
+// A trim can release several segments before a later free or profiler
+// callback throws. Only the surviving segment may still be reused.
+JIT_TEST(sfrl_trim_partial_release_accounting) {
+    struct FailingAllocator : FakeCudaAddressAllocator {
+        int calls = 0;
+        void* released = nullptr;
+        void free(void* ptr, size_t bytes, const size_t& id) override {
+            if (++calls == 2) throw std::bad_alloc();
+            released = ptr;
+            FakeCudaAddressAllocator::free(ptr, bytes, id);
+        }
+    };
+    UserStreamResetGuard stream_guard(0);
+    for (bool fail_history : {false, true}) {
+        FailingAllocator under;
+        SFRLAllocator pool;
+        pool.setup_unregistered(&under);
+        pool.device_capacity = size_t(512) << 20;
+        pool.multi_stream_mode = true;
+        pool.large_blocks.enable_stream_index();
+        const int64 before = sfrl_device_reserved_bytes(0);
+        const auto stats_before = sfrl_device_memory_stats(0);
+        const size_t bytes = size_t(32) << 20;
+        size_t id1, id2;
+        void* first = pool.alloc(bytes, id1);
+        void* second = pool.alloc(bytes, id2);
+        pool.free(first, bytes, id1);
+        pool.free(second, bytes, id2);
+        pool.flush_fast_bin();
+        pool.alloc_count += 256;
+        auto& blocks = pool.large_blocks.blocks;
+        ASSERT(blocks.first() && blocks.first() != blocks.last());
+        ASSERTop(pool.stream_tagged_count, ==, size_t(2));
+        const int64 remaining = blocks.first()->size;
+        const int64 reserved = sfrl_device_reserved_bytes(0);
+        ASSERTop(reserved, ==, before + pool.unused_memory);
+        if (fail_history) {
+            pool.test_segment_history_override = [](int, const void*, int64) {
+                throw std::bad_alloc();
+            };
+        }
+        bool threw = false;
+        try {
+            pool.trim_before_growing(size_t(96) << 20);
+        } catch (const std::bad_alloc&) {
+            threw = true;
+        }
+        pool.test_segment_history_override = nullptr;
+        ASSERT(threw);
+        ASSERTop(under.calls, ==, fail_history ? 1 : 2);
+        ASSERTop(under.live, ==, size_t(1));
+        ASSERTop(pool.unused_memory, ==, remaining);
+        ASSERTop(sfrl_device_reserved_bytes(0), ==, before + remaining);
+        const auto stats = sfrl_device_memory_stats(0);
+        for (int kind : {sfrl_pool_all, sfrl_pool_large}) {
+            const int segments = (sfrl_stat_segment * 3 + kind) * 4;
+            const int reserved_bytes = (sfrl_stat_reserved_bytes * 3 + kind) * 4;
+            ASSERTop(stats[segments] - stats_before[segments], ==, 1);
+            ASSERTop(stats[reserved_bytes] - stats_before[reserved_bytes], ==, remaining);
+        }
+        ASSERT(blocks.first() && blocks.first() == blocks.last());
+        ASSERT(blocks.first()->memory_ptr != under.released);
+        ASSERT(pool.stream_tagged_head == blocks.first());
+        ASSERTop(pool.stream_tagged_count, ==, size_t(1));
+        under.calls = 2;  // disable the fault for cleanup
+        size_t id;
+        void* reused = pool.alloc(bytes, id);
+        ASSERT(reused == first || reused == second);
+        ASSERT(reused != under.released);
+        pool.free(reused, bytes, id);
+        // The fake device has no pending work or hardware sync on CPU builds.
+        {
+            std::lock_guard<std::recursive_mutex> lock(pool.mutex);
+            pool.clear_stream_blocks_locked(SFRLAllocator::kStreamAny, ~uint64(0));
+        }
+        pool.gc();
+        ASSERTop(under.live, ==, size_t(0));
+        ASSERTop(sfrl_device_reserved_bytes(0), ==, before);
+    }
+}
+
 // Regression for P0-3 (freelist saturation >4096 coalescing UAF), P1-1 (monotonic
 // epoch snapshot prevents releasing post-sync blocks), and P1-3 (multi-allocator
 // tracked-stream counter has zero lost updates).

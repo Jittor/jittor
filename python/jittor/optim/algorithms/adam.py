@@ -427,7 +427,7 @@ _cuda_adam_updates.pack_live_adam_hyperparameters = _adam_scalars
 register_kernel("optim.adam_fused", "cuda", _cuda_adam_updates, supports=_supports_cuda_adam)
 
 
-def _dense_cpu_moments(grad, value, momentum, b0, b1):
+def _dense_cpu_moments(grad, value, momentum, b0, b1, variance_writer=None):
     """Fuse the FP32 moment passes for large contiguous CPU vectors."""
     if (len(grad.shape) != 1 or grad.numel() < 262144
             or not isinstance(b0, (int, float)) or not isinstance(b1, (int, float))
@@ -452,18 +452,19 @@ def _dense_cpu_moments(grad, value, momentum, b0, b1):
             }
         """)
     _update_preserve_dtype(momentum, mean)
-    _update_preserve_dtype(value, variance)
+    (variance_writer or _update_preserve_dtype)(value, variance)
     return True
 
 
 def adam_update(param, grad, value, momentum, *, lr, eps, weight_decay,
                 betas, step, decoupled_weight_decay=False, torch_math=False,
-                scalar_adamw=False):
+                scalar_adamw=False, variance_writer=None):
     """Shared Adam arithmetic; callers own gradient sourcing and step counters.
 
     Native Adam historically puts epsilon before bias scaling. Torch and
     AdamW put it after scaling; keep that policy explicit at the call site.
     """
+    write_variance = variance_writer or _update_preserve_dtype
     b0, b1 = betas
     backend = dispatch_context(param).backend if torch_math else None
     stable_state = backend == "cpu"
@@ -489,7 +490,7 @@ def adam_update(param, grad, value, momentum, *, lr, eps, weight_decay,
             mean, = _fused_adamw_cuda.scalar_moments(grad, momentum, None, b0, b1)
             _update_preserve_dtype(momentum, mean)
             variance, = _fused_adamw_cuda.scalar_moments(grad, None, value, b0, b1)
-        _update_preserve_dtype(value, variance)
+        write_variance(value, variance)
     elif is_complex and torch_math:
         # PyTorch updates complex parameters via componentwise real/imag second moments.
         grad_sq = (grad.real * grad.real + jt.unary(grad.imag * grad.imag, "as_imag")).cast(value.dtype)
@@ -503,18 +504,18 @@ def adam_update(param, grad, value, momentum, *, lr, eps, weight_decay,
         # summands, so identical gradients/state round alike in both graphs.
         # These are lazy materialization boundaries, not a graph-wide sync.
         grad.stop_fuse()
-        if not _dense_cpu_moments(grad, value, momentum, b0, b1):
+        if not _dense_cpu_moments(grad, value, momentum, b0, b1, write_variance):
             old_m = (b0 * momentum).stop_fuse()
             new_m = ((1 - b0) * grad).stop_fuse()
             old_v = (b1 * value).stop_fuse()
             new_v = ((1 - b1) * grad_sq).stop_fuse()
             _update_preserve_dtype(momentum, old_m + new_m)
-            _update_preserve_dtype(value, old_v + new_v)
+            write_variance(value, old_v + new_v)
         momentum.stop_fuse()
         value.stop_fuse()
     elif not cuda_scalar:
         _update_preserve_dtype(momentum, b0 * momentum + (1 - b0) * grad)
-        _update_preserve_dtype(value, b1 * value + (1 - b1) * grad_sq)
+        write_variance(value, b1 * value + (1 - b1) * grad_sq)
     if is_complex and torch_math:
         correction = (1 - b1 ** float(step)) ** 0.5
         step_scale = lr / (1 - b0 ** float(step))

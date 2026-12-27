@@ -26,6 +26,8 @@
 #include "codegen/opt/pass/loop_to_func_pass.h"
 #include "codegen/opt/pass/assume_aligned_pass.h"
 #include "codegen/opt/pass/parallel_pass.h"
+#include "codegen/opt/pass/cuda_fast_divmod_pass.h"
+#include "codegen/opt/pass/cuda_vectorize_pass.h"
 #include "codegen/opt/pass/atomic_tuner_pass.h"
 #include "codegen/opt/pass/shared_reduce_pass.h"
 #include "codegen/opt/pass/warp_reduce_pass.h"
@@ -190,7 +192,10 @@ void PassManager::run_passes() {
         share_rocm_index_metadata(ir, *oc);
     run_pass<LoopToFuncPass>();
     run_pass<AssumeAlignedPass>();
+    const bool cuda = generated_parallel && oc->op->execution_backend() == BackendId::Cuda;
+    run_pass<CudaFastDivmodPass>(cuda);
     run_pass<ParallelPass>(generated_parallel);
+    run_pass<CudaVectorizePass>(cuda);
     run_pass<AtomicTunerPass>(generated_parallel);
     run_pass<SharedReducePass>(generated_parallel);
     // Run FloatAtomicFixPass before WarpReducePass so ordered-int float

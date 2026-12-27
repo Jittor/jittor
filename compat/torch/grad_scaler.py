@@ -11,11 +11,12 @@ import enum as _enum
 import numpy as np
 
 import jittor as jt
-from jittor._core.dtypes import dtype_name
+from jittor._core.dtypes import dtype_name, var_dtype_name
 
 from jittor.amp import GradScaler as _NativeGradScaler
 
 from .fidelity import Fidelity, register_fidelity
+from .types import _device_type_name
 
 
 class OptState(_enum.Enum):
@@ -69,13 +70,24 @@ class GradScaler(_NativeGradScaler):
                          backoff_factor=backoff_factor,
                          growth_interval=growth_interval, enabled=enabled)
         self._scale_initialized = False
-        self._optimizer_states = {}
 
-    # Native optimizers clear consumed gradients on a skipped step. Torch's
-    # caller owns zero_grad(), and may inspect non-finite gradients afterwards.
-    _clear_grads_on_skip = False
     _allow_fp16_grads = False
     _allow_empty_gradients = False
+
+    def _grads(self, optimizer):
+        # A partial grad assignment after a skip recreates only some slots.
+        # Check the same tensor-owned gradients that AdamW will consume.
+        if getattr(optimizer, "_torch_compat_wrapped", False):
+            from .optim_frontend import _adopt_published_gradients
+            _adopt_published_gradients(optimizer, optimizer.param_groups)
+        return super()._grads(optimizer)
+
+    def _clear_grads_on_skip(self, optimizer):
+        """Drop the bridge's step inputs, leaving Tensor.grad for the caller."""
+        if isinstance(optimizer, jt.optim.Optimizer):
+            for group in optimizer.param_groups:
+                group.pop("grads", None)
+            optimizer._grad_map.clear()
 
     def scale(self, outputs):
         if not self._enabled:
@@ -90,8 +102,26 @@ class GradScaler(_NativeGradScaler):
                 self._scale_initialized = True
             # PyTorch multiplies by a float32 scale tensor: a 0-D float16 or
             # bfloat16 scalar promotes to float32, preventing 65536*loss -> inf.
-            if outputs.ndim == 0 and dtype_name(outputs.dtype) in ("float16", "bfloat16"):
+            dtype = var_dtype_name(outputs)
+            if outputs.ndim == 0 and dtype in ("float16", "bfloat16"):
                 outputs = outputs.float32()
+            elif dtype == "float16":
+                # A device scale is a typed scalar, unlike a weak Python
+                # number. Keep captured scale updates connected to the graph.
+                device = _device_type_name(outputs.device)
+                if self._on_device():
+                    scale = self._device_state(outputs)[0].reshape(())
+                elif device == "cuda":
+                    from jittor._core.var import placement_scope_like
+                    with placement_scope_like(outputs), jt.flag_scope(amp_reg=0):
+                        scale = jt.array(np.array(self._scale, np.float32)).reshape(()).stop_grad()
+                else:
+                    scale = self._scale
+                # CUDA promotes the 0-D coefficient to the vector dtype.
+                # Native Vars otherwise promote the entire product to FP32.
+                if device == "cuda":
+                    scale = scale.float16()
+                return outputs * scale
             return super().scale(outputs)
         if isinstance(outputs, (list, tuple)):
             return type(outputs)(self.scale(item) for item in outputs)
@@ -105,30 +135,27 @@ class GradScaler(_NativeGradScaler):
             "not use scaler.scale(loss or outputs) earlier in the iteration."
             % operation)
 
-    def _optimizer_state(self, optimizer):
-        return self._optimizer_states.setdefault(id(optimizer), {
-            "stage": OptState.READY, "checked": False,
-            "found_inf": False, "found_inf_var": None})
-
     def unscale_(self, optimizer):
         if not self._enabled:
             return
         self._check_initialized("unscale_")
-        state = self._optimizer_state(optimizer)
-        if state["stage"] is OptState.UNSCALED:
+        state = self._per_optimizer_states.get(id(optimizer))
+        if state is not None and state["stage"] is OptState.UNSCALED:
             raise RuntimeError("unscale_() has already been called on this optimizer since the last update().")
-        if state["stage"] is OptState.STEPPED:
+        if state is not None and state["stage"] is OptState.STEPPED:
             raise RuntimeError("unscale_() is being called after step().")
         grads = self._grads(optimizer)
         self._unscale_grads(optimizer, grads, self._allow_fp16_grads)
+        state = self._per_optimizer_states[id(optimizer)]
+        state["stage"] = OptState.UNSCALED
+        # Unscaling already mutated the gradients. A failed collective leaves
+        # a local decision that must never authorize a step or scale update.
+        state["sync_failed"] = True
         self._synchronize_found_inf(optimizer)
-        native_state = self._per_optimizer_states.get(id(optimizer))
-        if native_state is not None:
-            native_state["found_inf"] = self._found_inf
-            native_state["found_inf_var"] = self._found_inf_var
-        state.update(stage=OptState.UNSCALED,
-                     checked=bool(grads) or self._allow_empty_gradients,
-                     found_inf=self._found_inf, found_inf_var=self._found_inf_var)
+        state["sync_failed"] = False
+        state["found_inf"] = self._found_inf
+        state["found_inf_var"] = self._found_inf_var
+        state["checked"] = bool(grads) or self._allow_empty_gradients
 
     def _validate_grads(self, grads):
         if not self._allow_fp16_grads and any(
@@ -144,15 +171,15 @@ class GradScaler(_NativeGradScaler):
         if "closure" in kwargs:
             raise RuntimeError("Closure use is not currently supported if GradScaler is enabled.")
         self._check_initialized("step")
-        state = self._optimizer_state(optimizer)
-        if state["stage"] is OptState.STEPPED:
-            raise RuntimeError("step() has already been called since the last update().")
-        if state["stage"] is OptState.READY:
+        state = self._per_optimizer_states.get(id(optimizer))
+        if state is None:
             self.unscale_(optimizer)
+            state = self._per_optimizer_states[id(optimizer)]
+        elif state["stage"] is OptState.STEPPED:
+            raise RuntimeError("step() has already been called since the last update().")
+        if state["sync_failed"]:
+            raise RuntimeError("Overflow synchronization failed for this optimizer.")
         assert state["checked"], "No inf checks were recorded for this optimizer."
-        self._unscaled = True
-        self._found_inf = state["found_inf"]
-        self._found_inf_var = state["found_inf_var"]
         result = super().step(optimizer, *args, **kwargs)
         state["stage"] = OptState.STEPPED
         return result
@@ -162,20 +189,16 @@ class GradScaler(_NativeGradScaler):
             return
         self._check_initialized("update")
         if new_scale is None:
-            states = [state for state in self._optimizer_states.values() if state["checked"]]
-            assert states, "No inf checks were recorded prior to update."
-            self._found_inf = any(state["found_inf"] for state in states)
-            flags = [state["found_inf_var"] for state in states
-                     if state["found_inf_var"] is not None]
-            self._found_inf_var = jt.stack(flags).any() if flags else None
-            if self._found_inf and self._found_inf_var is not None:
-                self._found_inf_var = jt.ones_like(self._found_inf_var)
+            if any(state["sync_failed"] for state in self._per_optimizer_states.values()):
+                raise RuntimeError("Overflow synchronization failed. Cannot update the scale automatically.")
+            assert any(state["checked"] for state in self._per_optimizer_states.values()), (
+                "No inf checks were recorded prior to update.")
         elif isinstance(new_scale, jt.Var):
             reason = ("new_scale should be a float or a 1-element tensor "
                       "with requires_grad=False on the scaler device.")
             assert new_scale.numel() == 1, reason
             assert not new_scale.requires_grad, reason
-            assert new_scale.device.type == self._device_type, reason
+            assert _device_type_name(new_scale.device) == self._device_type, reason
             if new_scale.ndim != 0:
                 raise RuntimeError(
                     "output with shape [] does not match the broadcast shape %s"
@@ -191,8 +214,6 @@ class GradScaler(_NativeGradScaler):
         if new_scale is not None:
             with np.errstate(over="ignore", invalid="ignore"):
                 self._scale = float(np.float32(self._scale))
-        self._optimizer_states.clear()
-        self._unscaled = False
 
 
 class _LegacyDeviceGradScaler(GradScaler):

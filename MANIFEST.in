@@ -370,6 +370,8 @@ include backends/cuda/ops/linalg/fast_dot_op.cc
 include backends/cuda/ops/linalg/fast_dot_op.h
 include backends/cuda/ops/linalg/fast_linalg_pair_op.cc
 include backends/cuda/ops/linalg/fast_linalg_pair_op.h
+include backends/cuda/ops/linalg/fast_sdpa_op.cc
+include backends/cuda/ops/linalg/fast_sdpa_op.h
 include backends/cuda/ops/linalg/linalg_dispatch.cc
 include backends/cuda/ops/nn/fast_cosine_sim_op.cc
 include backends/cuda/ops/nn/fast_cosine_sim_op.h
@@ -377,6 +379,10 @@ include backends/cuda/ops/nn/fast_cross_entropy_bwd_op.cc
 include backends/cuda/ops/nn/fast_cross_entropy_bwd_op.h
 include backends/cuda/ops/nn/fast_cross_entropy_op.cc
 include backends/cuda/ops/nn/fast_cross_entropy_op.h
+include backends/cuda/ops/nn/fast_group_norm_bwd_op.cc
+include backends/cuda/ops/nn/fast_group_norm_bwd_op.h
+include backends/cuda/ops/nn/fast_group_norm_op.cc
+include backends/cuda/ops/nn/fast_group_norm_op.h
 include backends/cuda/ops/nn/fast_layer_norm_op.cc
 include backends/cuda/ops/nn/fast_layer_norm_op.h
 include backends/cuda/ops/nn/fast_loss_op.cc
@@ -1645,6 +1651,10 @@ include src/codegen/opt/pass/const_var_pass.cc
 include src/codegen/opt/pass/const_var_pass.h
 include src/codegen/opt/pass/cpu_parallel_pass.cc
 include src/codegen/opt/pass/cpu_parallel_pass.h
+include src/codegen/opt/pass/cuda_fast_divmod.h
+include src/codegen/opt/pass/cuda_fast_divmod_pass.cc
+include src/codegen/opt/pass/cuda_fast_divmod_pass.h
+include src/codegen/opt/pass/cuda_vectorize_pass.h
 include src/codegen/opt/pass/expand_empty_block_pass.cc
 include src/codegen/opt/pass/expand_empty_block_pass.h
 include src/codegen/opt/pass/fake_main_pass.cc
@@ -1811,6 +1821,7 @@ include src/ops/composite/compiled_code.cc
 include src/ops/composite/compiled_code.h
 include src/ops/composite/contiguous_op.cc
 include src/ops/composite/contiguous_op.h
+include src/ops/composite/contiguous_transpose_cuda.h
 include src/ops/composite/contiguous_transpose_rocm.h
 include src/ops/composite/copy_op.cc
 include src/ops/composite/copy_op.h
@@ -1961,6 +1972,7 @@ include src/runtime/float32_precision.cc
 include src/runtime/float32_precision.h
 include src/runtime/graph_capture.cc
 include src/runtime/graph_capture.h
+include src/runtime/graph_entry_state.h
 include src/runtime/graph_pool.cc
 include src/runtime/graph_pool.h
 include src/runtime/holder_state.cc

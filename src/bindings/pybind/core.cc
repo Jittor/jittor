@@ -37,7 +37,8 @@ vector<VarHolder*> _grad(VarHolder* loss, const vector<VarHolder*>& targets, boo
 vector<Maybe<VarHolder>> _grad_optional(
     VarHolder* loss,
     const vector<VarHolder*>& targets,
-    bool retain_graph
+    bool retain_graph,
+    bool preserve_hook_results
 ) {
    loss->observe_alias_history();
    vector<Var*> vs;
@@ -46,7 +47,7 @@ vector<Maybe<VarHolder>> _grad_optional(
        v->observe_alias_history();
        vs.push_back(v->var);
    }
-   auto grads = grad(loss->var, vs, retain_graph, false);
+   auto grads = grad(loss->var, vs, retain_graph, false, preserve_hook_results);
    vector<Maybe<VarHolder>> grads_hold;
    grads_hold.reserve(targets.size());
    for (auto& grad : grads) {

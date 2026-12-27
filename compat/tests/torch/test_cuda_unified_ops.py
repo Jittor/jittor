@@ -44,13 +44,12 @@ class TestCudaUnifiedOps(unittest.TestCase):
     def test_unified_routing_and_train_infer_parity(self):
         rng = np.random.default_rng(101)
         with jt.flag_scope(use_cuda=1):
-            x = torch.tensor(rng.standard_normal((16, 128)).astype(np.float32), device="cuda")
-            x_pos = torch.tensor((np.abs(rng.standard_normal((16, 128))) + 1.0).astype(np.float32), device="cuda")
-            x_bf = x_pos.to(torch.bfloat16)
-            im = torch.tensor(rng.standard_normal((2, 8, 12, 12)).astype(np.float32), device="cuda")
-            im_bf = im.to(torch.bfloat16)
-            th = torch.tensor(rng.standard_normal((2, 2, 3)).astype(np.float32) * 0.5, device="cuda").to(torch.bfloat16)
-            gr = torch.tensor(rng.uniform(-0.8, 0.8, (2, 8, 8, 2)).astype(np.float32), device="cuda")
+            x = torch.tensor(rng.standard_normal((16, 128)).astype(np.float32), device="cuda", requires_grad=True)
+            x_bf = torch.tensor((np.abs(rng.standard_normal((16, 128))) + 1.0).astype(np.float32), device="cuda", dtype=torch.bfloat16, requires_grad=True)
+            im = torch.tensor(rng.standard_normal((2, 8, 12, 12)).astype(np.float32), device="cuda", requires_grad=True)
+            im_bf = torch.tensor(rng.standard_normal((2, 8, 12, 12)).astype(np.float32), device="cuda", dtype=torch.bfloat16, requires_grad=True)
+            th = torch.tensor(rng.standard_normal((2, 2, 3)).astype(np.float32) * 0.5, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+            gr = torch.tensor(rng.uniform(-0.8, 0.8, (2, 8, 8, 2)).astype(np.float32), device="cuda", requires_grad=True)
 
             cases = [
                 ("softmax", lambda: F.softmax(x, dim=-1), "fast_softmax"),
