@@ -59,6 +59,37 @@ class TestFullReduceDispatch(unittest.TestCase):
             x = jt.array(np.zeros(1 << 16, "float32"))
             self.assertIsNone(_full_reduce_cuda(x))
 
+    def test_spatial_mean_dispatch_reads_axes_once(self):
+        from jittor._runtime.dispatch import override_kernel
+        from jittor.backends.cuda.kernels.nn.full_reduce_cuda import _route
+        from unittest.mock import Mock
+
+        class Axes(list):
+            reads = 0
+
+            def __iter__(self):
+                self.reads += 1
+                return super().__iter__()
+
+        native, provider = Mock(), Mock()
+        mean = _route(native, mean=True)
+        with jt.flag_scope(use_cuda=0), override_kernel("nn.spatial_mean", "cpu", None):
+            x = jt.zeros((1, 2, 8, 8))
+            with override_kernel("nn.spatial_mean", "*", provider):
+                axes = Axes([-1, 2])
+                self.assertIs(mean(x, axes, True), provider.return_value)
+                provider.assert_called_once_with(x, keepdim=True)
+                self.assertEqual(axes.reads, 1)
+
+                with override_kernel("nn.spatial_mean", "cpu", lambda x, keepdim: None):
+                    self.assertIs(mean(x, dims=(2, -1)), native.return_value)
+                    native.assert_called_once_with(x, dims=(2, -1))
+                for kwargs in (dict(dim=(2, -2)), dict(axis=(2, 3.0)),
+                               dict(dims=(2, 3), keepdim=1), dict(dim=(2, 3), dims=None),
+                               dict(dim=(2, 3), keepdim=False, keepdims=True)):
+                    self.assertIs(mean(x, **kwargs), native.return_value)
+                self.assertEqual(provider.call_count, 1)
+
     @unittest.skipIf(not _test_capability.check_accelerator('cuda', backend=jt).enabled, "CUDA is required")
     def test_declines_non_float32_and_small_inputs(self):
         with jt.flag_scope(use_cuda=1):
