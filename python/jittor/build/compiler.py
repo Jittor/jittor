@@ -17,6 +17,7 @@ import platform
 import ctypes
 from ctypes import cdll
 from ctypes.util import find_library
+from dataclasses import replace
 
 import jittor_utils as jit_utils
 from jittor_utils import (
@@ -649,6 +650,24 @@ def _cuda_targets(requested, max_arch):
     needs_ptx = any(arch > max_arch for arch in raw)
     return archs, cuda_arch_flags(
         archs, include_ptx=not fast_dev_enabled() or needs_ptx)
+
+
+def _target_cuda_backend(config, requested, max_arch):
+    # Backend objects are compiled before jittor_core exposes flags.cuda_archs.
+    # Use the same device probe as the cache key. Keeping targets on BuildSource
+    # also records them in the core build stamp and the object identity.
+    explicit = {"-arch", "--gpu-architecture", "-code", "--gpu-code",
+                "-gencode", "--generate-code"}
+    options = build_env("nvcc_flags", "").split()
+    if not requested or any(token.strip("\"'").partition("=")[0] in explicit
+                            for token in options):
+        return config
+    _, targets = _cuda_targets(requested, max_arch)
+    return config.evolve(backend_sources=tuple(
+        replace(source, flags=source.flags + targets)
+        if source.language == "cuda" else source
+        for source in config.backend_sources
+    ))
 
 
 def check_pybt(gdb_path, python_path):
@@ -1380,6 +1399,8 @@ build_config = BuildConfig(
     kernel_source_roots=(os.path.join(backend_root(jittor_path, "cuda"), "kernels/core"),) if has_cuda else (),
     backend_op_roots=(os.path.join(backend_root(jittor_path, "cuda"), "ops"),) if is_cuda else (),
 )
+if has_cuda:
+    build_config = _target_cuda_backend(build_config, archs, max_arch)
 _backend_provider = _backend_discovery.load_backend_provider(_requested_backend)
 backend_modules = () if _backend_provider is None else (_backend_provider,)
 if _backend_provider is not None:
