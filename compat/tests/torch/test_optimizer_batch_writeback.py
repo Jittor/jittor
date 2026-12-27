@@ -162,6 +162,40 @@ class TestOptimizerBatchWriteback:
         assert len(writes) == 1 and writes[0] is parameter
         np.testing.assert_allclose(_arrays([parameter])[0], before - .125, atol=1e-6)
 
+    def test_foreach_adamw_decay_counts_once_per_active_parameter(self, device):
+        for options in ([dict(foreach=True), {}] if device == 'cuda' else [dict(foreach=True)]):
+            p = torch.nn.Parameter(torch.tensor([1., -2.], device=device))
+            unused = torch.nn.Parameter(torch.ones(1, device=device))
+            opt = torch.optim.AdamW([p, unused], lr=.125, betas=(0., 0.), eps=0., **options)
+            alias = p.detach().view(2, 1)
+            skipped = unused._version
+            for decay in (.125, 0.):
+                opt.param_groups[0]['weight_decay'] = decay
+                p.grad = torch.tensor([1., -1.], device=device)
+                before = _arrays([p])[0]
+                pending = alias + 1
+                version, storage = p._version, p._saved_storage_version()[-1]
+                opt.step()
+                assert alias._version == p._version == version + 1 + bool(decay)
+                assert unused._version == skipped
+                assert p._saved_storage_version()[-1] == storage + 1
+                np.testing.assert_array_equal(_arrays([pending])[0].ravel(), before + 1)
+                expected = before * (1 - .125 * decay) - np.array([.125, -.125])
+                np.testing.assert_array_equal(_arrays([alias])[0].ravel(), expected)
+
+    def test_foreach_adamw_respects_custom_writers(self, device):
+        from unittest.mock import patch
+
+        p = torch.nn.Parameter(torch.ones(1, device=device))
+        opt = torch.optim.AdamW([p], foreach=True, weight_decay=.125)
+        for writer, increment in ((lambda p, v: None, 0), (_optimizer_update, 2)):
+            p.grad = torch.ones_like(p)
+            version = p._version
+            with patch.object(type(p), '_optimizer_update', autospec=True, side_effect=writer) as call:
+                opt.step()
+            call.assert_called_once()
+            assert p._version == version + increment
+
     def test_subclasses_and_capture_decline(self, device):
         from unittest.mock import patch
         from jittor._runtime import step_capture
