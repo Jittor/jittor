@@ -836,14 +836,48 @@ static void schedule_hold_release(ExecPlan& plan) {
 //
 // Recycled rather than freed (see `acquire_batch_state`): a plan is some
 // twenty vectors and its scratch twenty more, and a batch that reuses a
-// finished one's plans without allocating any of them. The fusion is not
-// recycled -- it is an op, built afresh for every batch as it always was.
+// finished one's plans without allocating any of them. Construct a fresh
+// FusedOp for its node identity and execution context, but keep the small
+// scratch buffers used to rebuild its segment from each new batch.
 struct BatchState {
     ExecPlan plan;
     VarPtrBatch planning_hold;
     VarPtrBatch batch_hold;
     unique_ptr<FusedOp> fused_op;
     vector<Var*> vars;
+
+    decltype(FusedOp::ops) fusion_ops;
+    decltype(FusedOp::vars) fusion_vars;
+    decltype(FusedOp::edges) fusion_edges;
+    NodeIndex op_index, var_index;
+
+    void recycle_fusion_buffers() {
+        // Never pool a graph reference or retain an unusually large segment.
+        constexpr size_t limit = 256;
+        auto& op = *fused_op;
+        auto recycle = [](auto& live, auto& spare) {
+            if (live.capacity() <= limit) {
+                live.clear();
+                live.swap(spare);
+            }
+        };
+        recycle(op.ops, fusion_ops);
+        recycle(op.vars, fusion_vars);
+        recycle(op.edges, fusion_edges);
+        op.op_index.clear_and_cap(limit);
+        op.var_index.clear_and_cap(limit);
+        op_index = std::move(op.op_index);
+        var_index = std::move(op.var_index);
+    }
+
+    void init_fusion() {
+        fused_op.reset(new FusedOp());
+        fused_op->ops.swap(fusion_ops);
+        fused_op->vars.swap(fusion_vars);
+        fused_op->edges.swap(fusion_edges);
+        fused_op->op_index = std::move(op_index);
+        fused_op->var_index = std::move(var_index);
+    }
 };
 
 namespace {
@@ -867,6 +901,7 @@ BatchStatePool& batch_state_pool() {
 }
 
 void recycle_batch_state(BatchState* state) {
+    state->recycle_fusion_buffers();
     state->fused_op.reset();
     state->vars.clear();
     state->batch_hold.clear();
@@ -896,7 +931,7 @@ shared_ptr<BatchState> acquire_batch_state() {
         }
     }
     if (!state) state = new BatchState();
-    state->fused_op.reset(new FusedOp());
+    state->init_fusion();
     return shared_ptr<BatchState>(state, recycle_batch_state);
 }
 } // namespace

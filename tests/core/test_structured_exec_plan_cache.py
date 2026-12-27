@@ -83,6 +83,22 @@ class TestStructuredExecPlanCache(JittorTestCase):
         jt.core._exec_plan_cache_clear()
         super().tearDown()
 
+    def test_fusion_scratch_across_synchronized_batches(self, device):
+        # Alternate a graph with repeated edges and a single reduction. Old
+        # inputs may die between batches, but every saved result must survive.
+        results = []
+        with jt.flag_scope(lazy_execution=1, auto_graph_replay=0):
+            for rows in (3, 7, 2, 5):
+                data = np.arange(rows * 4, dtype=np.float32).reshape(rows, 4)
+                x = jt.array(data).sync(True)
+                y = ((x + x) * x).sum(1).sync(True)
+                z = x.sum().sync(True)
+                results.append((y, z, data))
+                del x
+        for y, z, data in results:
+            np.testing.assert_array_equal(y.numpy(), ((data + data) * data).sum(1))
+            self.assertEqual(z.item(), data.sum())
+
     def test_cache_hits_and_shape_polymorphism(self, device):
         """Repeated structurally identical graphs (varying values AND shapes) hit Tier 1 & Tier 2A."""
         def run_step(arr_np, w_np):
