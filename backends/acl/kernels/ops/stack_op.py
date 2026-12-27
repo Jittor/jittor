@@ -8,8 +8,23 @@ _STACK_PROGRAMS = {}
 _STACK_PROGRAM_LIMIT = 256
 
 
+def _validate_stack_inputs(input_tensors):
+    if not input_tensors:
+        raise ValueError("stack expects a non-empty list of tensors")
+    first = input_tensors[0]
+    dt0 = first.dtype
+    s0 = tuple(first.shape)
+    for t in input_tensors[1:]:
+        if t.dtype != dt0:
+            raise ValueError("All input tensors must have the same dtype")
+        if tuple(t.shape) != s0:
+            raise ValueError("All input tensors must have the same shape")
+
+
 def stack_acl_fast(input_tensors, dim):
-    """Cached single-kernel aclnnStack for non-differentiable ACL tensors."""
+    """Zero-JIT ACL stack via mapped_concat under no_grad, with cached aclnnStack fallback."""
+    if not input_tensors:
+        raise ValueError("stack expects a non-empty list of tensors")
     n = len(input_tensors)
     in_shape = list(input_tensors[0].shape)
     nd = len(in_shape)
@@ -18,6 +33,11 @@ def stack_acl_fast(input_tensors, dim):
         dim += nd + 1
     if dim < 0 or dim > nd:
         raise IndexError(f"Dimension out of range (got {dim} for rank {nd})")
+    if jt.flags.no_grad:
+        # Route through native MappedConcatOp (AclExecutionRunner<ConcatOpRunner>)
+        # so arbitrary arity/axis runs with zero per-(n, dim) C++ JIT compilations.
+        _validate_stack_inputs(input_tensors)
+        return jt.core.ops.mapped_concat([t.unsqueeze(dim) for t in input_tensors], dim)
     key = (n, dim)
     program = _STACK_PROGRAMS.get(key)
     if program is None:

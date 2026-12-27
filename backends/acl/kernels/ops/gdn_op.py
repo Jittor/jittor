@@ -9,6 +9,7 @@ and TP rank shares the same compiled operator libraries.
 """
 
 import os
+import threading
 from pathlib import Path
 import numpy as np
 
@@ -79,32 +80,32 @@ static GdnChunkHMixFn jt_gdn_chunk_h_mix_fn() {{
 }}
 static GdnConvV2Fn jt_gdn_conv_v2_fn() {{
     static auto fn = reinterpret_cast<GdnConvV2Fn>(
-        acl_compile_ascendc_kernel("acl_asc_gdn_v6e", jt_gdn_prefill_v2_src(), "acl_gdn_conv1d_prefill_v2_launch"));
+        acl_compile_ascendc_kernel("acl_asc_gdn_v6f", jt_gdn_prefill_v2_src(), "acl_gdn_conv1d_prefill_v2_launch"));
     return fn;
 }}
 static GdnPrepV2Fn jt_gdn_prep_v2_fn() {{
     static auto fn = reinterpret_cast<GdnPrepV2Fn>(
-        acl_compile_ascendc_kernel("acl_asc_gdn_v6e", jt_gdn_prefill_v2_src(), "acl_gdn_prefill_prep_v2_launch"));
+        acl_compile_ascendc_kernel("acl_asc_gdn_v6f", jt_gdn_prefill_v2_src(), "acl_gdn_prefill_prep_v2_launch"));
     return fn;
 }}
 static GdnSolveV3Fn jt_gdn_solve64_v3_fn() {{
     static auto fn = reinterpret_cast<GdnSolveV3Fn>(
-        acl_compile_ascendc_kernel("acl_asc_gdn_v6e", jt_gdn_prefill_v2_src(), "acl_gdn_solve_tril_64_v3_launch"));
+        acl_compile_ascendc_kernel("acl_asc_gdn_v6f", jt_gdn_prefill_v2_src(), "acl_gdn_solve_tril_64_v3_launch"));
     return fn;
 }}
 static GdnSolveV3Fn jt_gdn_solve16_split_fn() {{
     static auto fn = reinterpret_cast<GdnSolveV3Fn>(
-        acl_compile_ascendc_kernel("acl_asc_gdn_v6e", jt_gdn_prefill_v2_src(), "acl_gdn_solve_tril_16_split_launch"));
+        acl_compile_ascendc_kernel("acl_asc_gdn_v6f", jt_gdn_prefill_v2_src(), "acl_gdn_solve_tril_16_split_launch"));
     return fn;
 }}
 static GdnMulCastFn jt_gdn_mul_cast_fn() {{
     static auto fn = reinterpret_cast<GdnMulCastFn>(
-        acl_compile_ascendc_kernel("acl_asc_gdn_v6e", jt_gdn_prefill_v2_src(), "acl_gdn_mul_cast_bf16_launch"));
+        acl_compile_ascendc_kernel("acl_asc_gdn_v6f", jt_gdn_prefill_v2_src(), "acl_gdn_mul_cast_bf16_launch"));
     return fn;
 }}
 static GdnOutV2Fn jt_gdn_out_v2_fn() {{
     static auto fn = reinterpret_cast<GdnOutV2Fn>(
-        acl_compile_ascendc_kernel("acl_asc_gdn_v6e", jt_gdn_prefill_v2_src(), "acl_gdn_prefill_out_norm_v2_launch"));
+        acl_compile_ascendc_kernel("acl_asc_gdn_v6f", jt_gdn_prefill_v2_src(), "acl_gdn_prefill_out_norm_v2_launch"));
     return fn;
 }}
 
@@ -115,7 +116,8 @@ static GdnOutV2Fn jt_gdn_out_v2_fn() {{
 _CONV_DEC_SRC = r"""
     auto fn = jt_gdn_conv_dec_fn();
     CHECK(fn != nullptr) << "AscendC gdn conv1d_update_silu compile failed";
-    uint32_t B = static_cast<uint32_t>(in0->shape[0]);
+    uint32_t B = static_cast<uint32_t>(out0->shape[0]);
+    CHECK(in0->shape[0] >= out0->shape[0]);
     uint32_t x_stride = static_cast<uint32_t>(in0->shape[1]);
     uint32_t D = static_cast<uint32_t>(out0->shape[1]);
     uint32_t cores = static_cast<uint32_t>(acl_ascendc_vector_cores());
@@ -129,6 +131,7 @@ _DEC_MEGA_SRC = r"""
     auto fn = jt_gdn_dec_mega_fn();
     CHECK(fn != nullptr) << "AscendC gdn decode_mega compile failed";
     uint32_t B = static_cast<uint32_t>(in0->shape[0]);
+    CHECK(in1->shape[0] >= in0->shape[0] && in2->shape[0] >= in0->shape[0]);
     uint32_t H_v = static_cast<uint32_t>(out0->shape[1]);
     uint32_t H_k = static_cast<uint32_t>(this->data.at("h_k"));
     float eps = static_cast<float>(this->data.at("eps"));
@@ -156,6 +159,25 @@ _CONV_V2_SRC = r"""
     acl_ascendc_maybe_sync();
 """
 
+_CONV_V2_MIXED_SRC = r"""
+    (void)in9_p;
+    auto fn = jt_gdn_conv_v2_fn();
+    CHECK(fn != nullptr) << "AscendC gdn conv1d_prefill_v2 compile failed";
+    uint32_t N = static_cast<uint32_t>(in4->shape[0]);
+    uint32_t num_tc = static_cast<uint32_t>(in6->shape[0]);
+    uint32_t x_stride = static_cast<uint32_t>(in0->shape[1]);
+    uint32_t D = static_cast<uint32_t>(out0->shape[1]);
+    uint32_t num_slots = static_cast<uint32_t>(in1->shape[0]);
+    uint64_t row_off = static_cast<uint64_t>(in9->shape[0]);
+    CHECK(static_cast<uint64_t>(in0->shape[0]) >= row_off + static_cast<uint64_t>(out0->shape[0]));
+    auto* x_pf = in0_p + row_off * static_cast<uint64_t>(x_stride);
+    uint32_t cores = static_cast<uint32_t>(acl_ascendc_vector_cores());
+    if (cores < 1u) cores = 1u;
+    fn(x_pf, in1_p, in2_p, in3_p, in4_p, in5_p, in6_p, in7_p, in8_p, out0_p,
+       N, num_tc, D, x_stride, num_slots, cores, acl_current_stream());
+    acl_ascendc_maybe_sync();
+"""
+
 _PREP_V2_SRC = r"""
     auto fn = jt_gdn_prep_v2_fn();
     CHECK(fn != nullptr) << "AscendC gdn prefill_prep_v2 compile failed";
@@ -165,6 +187,24 @@ _PREP_V2_SRC = r"""
     uint32_t cores = static_cast<uint32_t>(acl_ascendc_vector_cores());
     if (cores < 1u) cores = 1u;
     fn(in0_p, in1_p, in2_p, in3_p, in4_p, in5_p,
+       out0_p, out1_p, out2_p, out3_p, out4_p, out5_p, out6_p, out7_p, out8_p,
+       H_k, H_v, TotalNC, cores, acl_current_stream());
+    acl_ascendc_maybe_sync();
+"""
+
+_PREP_V2_MIXED_SRC = r"""
+    (void)in6_p;
+    auto fn = jt_gdn_prep_v2_fn();
+    CHECK(fn != nullptr) << "AscendC gdn prefill_prep_v2 compile failed";
+    uint32_t TotalNC = static_cast<uint32_t>(in4->shape[0]);
+    uint32_t H_k = static_cast<uint32_t>(this->data.at("h_k"));
+    uint32_t H_v = static_cast<uint32_t>(this->data.at("h_v"));
+    uint64_t row_off = static_cast<uint64_t>(in6->shape[0]);
+    CHECK(static_cast<uint64_t>(in1->shape[0]) >= row_off + static_cast<uint64_t>(in0->shape[0]));
+    auto* ba_pf = in1_p + row_off * static_cast<uint64_t>(2u * H_v);
+    uint32_t cores = static_cast<uint32_t>(acl_ascendc_vector_cores());
+    if (cores < 1u) cores = 1u;
+    fn(in0_p, ba_pf, in2_p, in3_p, in4_p, in5_p,
        out0_p, out1_p, out2_p, out3_p, out4_p, out5_p, out6_p, out7_p, out8_p,
        H_k, H_v, TotalNC, cores, acl_current_stream());
     acl_ascendc_maybe_sync();
@@ -202,6 +242,19 @@ _CHUNK_H_MIX_SRC = r"""
     acl_ascendc_maybe_sync();
 """
 
+_CHUNK_H_MIX_DEP_SRC = r"""
+    (void)in9_p;
+    auto fn = jt_gdn_chunk_h_mix_fn();
+    CHECK(fn != nullptr) << "AscendC MIX Cube chunk_h compile failed";
+    uint32_t H_v = static_cast<uint32_t>(in0->shape[0]);
+    uint32_t TotalNC = static_cast<uint32_t>(in0->shape[1]);
+    uint32_t N = static_cast<uint32_t>(in5->shape[0]);
+    uint32_t num_slots = static_cast<uint32_t>(in7->shape[0]);
+    fn(in0_p, in1_p, in2_p, in3_p, in4_p, in5_p, in6_p,
+       out0_p, out1_p, in7_p, in8_p, N, H_v, TotalNC, num_slots, acl_current_stream());
+    acl_ascendc_maybe_sync();
+"""
+
 _MUL_CAST_BF16_SRC = r"""
     auto fn = jt_gdn_mul_cast_fn();
     CHECK(fn != nullptr) << "AscendC gdn mul_cast_bf16 compile failed";
@@ -223,6 +276,32 @@ _OUT_V2_SRC = r"""
     uint32_t cores = static_cast<uint32_t>(acl_ascendc_vector_cores());
     if (cores < 1u) cores = 1u;
     fn(in0_p, in1_p, in2_p, in3_p, in4_p, in5_p, out0_p,
+       H_v, TotalNC, qkv_dim, eps, gate_sigmoid, cores, acl_current_stream());
+    acl_ascendc_maybe_sync();
+"""
+
+_OUT_V2_MIXED_SRC = r"""
+    auto fn = jt_gdn_out_v2_fn();
+    CHECK(fn != nullptr) << "AscendC gdn prefill_out_norm_v2 compile failed";
+    uint32_t TotalNC = static_cast<uint32_t>(in4->shape[0]);
+    uint32_t H_v = static_cast<uint32_t>(this->data.at("h_v"));
+    uint32_t qkv_dim = static_cast<uint32_t>(this->data.at("qkv_dim"));
+    float eps = static_cast<float>(this->data.at("eps"));
+    uint32_t gate_sigmoid = static_cast<uint32_t>(this->data.at("gate_sigmoid"));
+    uint64_t row_off = static_cast<uint64_t>(in6->shape[0]);
+    uint64_t qkvz_stride = static_cast<uint64_t>(qkv_dim) + static_cast<uint64_t>(H_v) * 128u;
+    CHECK(static_cast<uint64_t>(out0->shape[0]) >= row_off);
+    CHECK(static_cast<uint64_t>(in2->shape[0]) == static_cast<uint64_t>(out0->shape[0]));
+    CHECK(static_cast<uint64_t>(in6->size) == row_off * static_cast<uint64_t>(H_v) * 128u * sizeof(uint16_t));
+    if (in6->size > 0) {
+        CHECK(aclrtMemcpyAsync(out0_p, in6->size, in6_p, in6->size,
+                               ACL_MEMCPY_DEVICE_TO_DEVICE, acl_current_stream()) == ACL_SUCCESS);
+    }
+    auto* qkvz_pf = in2_p + row_off * qkvz_stride;
+    auto* out_pf = out0_p + row_off * static_cast<uint64_t>(H_v) * 128u;
+    uint32_t cores = static_cast<uint32_t>(acl_ascendc_vector_cores());
+    if (cores < 1u) cores = 1u;
+    fn(in0_p, in1_p, qkvz_pf, in3_p, in4_p, in5_p, out_pf,
        H_v, TotalNC, qkv_dim, eps, gate_sigmoid, cores, acl_current_stream());
     acl_ascendc_maybe_sync();
 """
@@ -263,15 +342,51 @@ def _get_mix_ws(ref_tensor=None):
     return ws
 
 
+_GDN_PLAN_META_LOCK = threading.RLock()
+_GDN_PLAN_META = {}
+
+
 class GdnPrefillPlan(tuple):
-    """10-tuple prefill plan carrying host-side bounds to avoid per-layer D2H syncs."""
+    """Immutable 10-tuple prefill plan carrying host-side bounds without __dict__."""
+
+    __slots__ = ()
 
     def __new__(cls, items, max_slot, total_tokens, num_seqs):
+        ms = int(max_slot)
+        tt = int(total_tokens)
+        ns = int(num_seqs)
         obj = super().__new__(cls, items)
-        obj.max_slot = int(max_slot)
-        obj.total_tokens = int(total_tokens)
-        obj.num_seqs = int(num_seqs)
+        with _GDN_PLAN_META_LOCK:
+            _GDN_PLAN_META[id(obj)] = (ms, tt, ns, False, None)
         return obj
+
+    def __del__(self, _meta=_GDN_PLAN_META, _lock=_GDN_PLAN_META_LOCK):
+        with _lock:
+            _meta.pop(id(self), None)
+
+    @property
+    def max_slot(self):
+        with _GDN_PLAN_META_LOCK:
+            entry = _GDN_PLAN_META.get(id(self))
+        if entry is None:
+            raise AttributeError("max_slot")
+        return entry[0]
+
+    @property
+    def total_tokens(self):
+        with _GDN_PLAN_META_LOCK:
+            entry = _GDN_PLAN_META.get(id(self))
+        if entry is None:
+            raise AttributeError("total_tokens")
+        return entry[1]
+
+    @property
+    def num_seqs(self):
+        with _GDN_PLAN_META_LOCK:
+            entry = _GDN_PLAN_META.get(id(self))
+        if entry is None:
+            raise AttributeError("num_seqs")
+        return entry[2]
 
 
 _INT32_MIN = -(1 << 31)
@@ -301,6 +416,11 @@ def _validate_gdn_common(
     hk, hv, hd = int(num_k_heads), int(num_v_heads), 128
     qkv_dim = (2 * hk + hv) * hd
     min_qkvz_cols = qkv_dim + hv * hd
+    if ((min_qkvz_cols - hd) // 16) > 65535:
+        raise ValueError(
+            f"{label} head configuration exceeds AscendC uint16 DMA stride limit: "
+            f"H_k={hk}, H_v={hv}, qkvz_cols={min_qkvz_cols}"
+        )
 
     for name, tensor, expected_dt in (
         ("mixed_qkvz", mixed_qkvz, "bfloat16"),
@@ -341,6 +461,11 @@ def _validate_gdn_common(
             or tuple(int(d) for d in ssm_state.shape[1:]) != (hv, hd, hd)):
         raise ValueError(
             f"{label} ssm_state must be [num_slots>0, {hv}, {hd}, {hd}], got {tuple(ssm_state.shape)}"
+        )
+    if int(conv_state.shape[0]) != int(ssm_state.shape[0]):
+        raise ValueError(
+            f"{label} conv_state and ssm_state must have matching slot counts, "
+            f"got {int(conv_state.shape[0])} vs {int(ssm_state.shape[0])}"
         )
     # In-place mutated state pools must already be contiguous; copying a view
     # inside jt.code would silently drop the updated state.
@@ -453,23 +578,30 @@ def acl_gdn_build_prefill_plan(cu_seqlens, state_idx_list, has_init_list):
     total_nc = seq_chunk_cu[-1]
     total_tokens = cu_list[-1]
     max_slot = max(idx_list, default=-1)
-    return GdnPrefillPlan(
-        (
-            jt.array(np.asarray(cu_list, dtype=np.int32)),
-            jt.array(np.asarray(idx_list, dtype=np.int32)),
-            jt.array(np.asarray(init_list, dtype=np.int32)),
-            jt.array(np.asarray(c_start, dtype=np.int32)),
-            jt.array(np.asarray(c_len, dtype=np.int32)),
-            jt.array(np.asarray(seq_chunk_cu, dtype=np.int32)),
-            jt.array(np.asarray(tc_seq, dtype=np.int32)),
-            jt.array(np.asarray(tc_pos, dtype=np.int32)),
-            jt.array(np.asarray(tc_len, dtype=np.int32)),
-            total_nc,
-        ),
+    np_arrays = (
+        np.asarray(cu_list, dtype=np.int32),
+        np.asarray(idx_list, dtype=np.int32),
+        np.asarray(init_list, dtype=np.int32),
+        np.asarray(c_start, dtype=np.int32),
+        np.asarray(c_len, dtype=np.int32),
+        np.asarray(seq_chunk_cu, dtype=np.int32),
+        np.asarray(tc_seq, dtype=np.int32),
+        np.asarray(tc_pos, dtype=np.int32),
+        np.asarray(tc_len, dtype=np.int32),
+    )
+    public_items = tuple(jt.array(a) for a in np_arrays) + (total_nc,)
+    # Keep unexposed device copies in _GDN_PLAN_META so in-place mutations to the
+    # caller-visible tuple elements can never corrupt kernel descriptors.
+    private_items = tuple(jt.array(a.copy()) for a in np_arrays) + (total_nc,)
+    plan = GdnPrefillPlan(
+        public_items,
         max_slot=max_slot,
         total_tokens=total_tokens,
         num_seqs=n_seq,
     )
+    with _GDN_PLAN_META_LOCK:
+        _GDN_PLAN_META[id(plan)] = (int(max_slot), int(total_tokens), int(n_seq), True, private_items)
+    return plan
 
 
 def _chunk_h_jittor_fallback(
@@ -507,6 +639,255 @@ def _chunk_h_jittor_fallback(
     return jt.stack(h_chunks, dim=1), jt.stack(v_chunks, dim=1)
 
 
+def _validate_decode_state_idx(state_idx, expected_batch, devs, label):
+    if canonical_dtype_name(state_idx.dtype) != "int32":
+        raise TypeError(f"{label} state_idx must be int32, got {state_idx.dtype}")
+    if len(state_idx.shape) != 1 or int(state_idx.shape[0]) != expected_batch:
+        raise ValueError(
+            f"{label} state_idx must be 1D ({expected_batch},), got {tuple(state_idx.shape)}"
+        )
+    idx_dev = int(getattr(state_idx, "device_id", -1))
+    if idx_dev >= 0 and devs and idx_dev not in devs:
+        raise ValueError(
+            f"{label} state_idx device {idx_dev} does not match state device {sorted(devs)}"
+        )
+    if not state_idx._storage_is_contiguous():
+        state_idx = state_idx.contiguous()
+    return state_idx
+
+
+def _validate_unique_decode_slots(slots, num_slots, label):
+    seen = set()
+    for raw in slots:
+        if isinstance(raw, bool) or not isinstance(raw, (int, np.integer)):
+            raise TypeError(f"{label} decode_state_idx_list elements must be int, got {raw!r}")
+        s = int(raw)
+        if s < _INT32_MIN or s > _INT32_MAX:
+            raise ValueError(f"{label} decode_state_idx_list value {s} out of int32 range")
+        if 0 <= s < num_slots:
+            if s in seen:
+                raise ValueError(f"{label} duplicate valid decode state slot {s}")
+            seen.add(s)
+
+
+def _resolve_gdn_prefill_plan(plan, cu_seqlens, state_idx_list, has_init_list, expected_tokens, conv_state, ssm_state, label):
+    if plan is None:
+        if cu_seqlens is None or state_idx_list is None or has_init_list is None:
+            raise ValueError(
+                f"{label} requires cu_seqlens, state_idx_list, and has_init_list when plan is None"
+            )
+        plan = acl_gdn_build_prefill_plan(cu_seqlens, state_idx_list, has_init_list)
+        if plan.total_tokens != expected_tokens:
+            raise ValueError(
+                f"GDN prefill cu_seqlens[-1]={plan.total_tokens} does not match mixed_qkvz tokens T={expected_tokens}"
+            )
+        _check_gdn_prefill_slots(state_idx_list, conv_state, ssm_state)
+        with _GDN_PLAN_META_LOCK:
+            meta = _GDN_PLAN_META.get(id(plan))
+        return meta[4] if (meta is not None and meta[4] is not None) else plan
+    if type(plan) is GdnPrefillPlan:
+        with _GDN_PLAN_META_LOCK:
+            meta = _GDN_PLAN_META.get(id(plan))
+        if meta is not None and meta[3] and meta[4] is not None:
+            max_slot, total_tokens, private_items = meta[0], meta[1], meta[4]
+            if total_tokens != expected_tokens:
+                raise ValueError(
+                    f"GDN prefill plan total_tokens={total_tokens} does not match mixed_qkvz tokens T={expected_tokens}"
+                )
+            _check_gdn_prefill_max_slot(max_slot, conv_state, ssm_state)
+            return private_items
+    if not isinstance(plan, tuple) or len(plan) != 10:
+        raise ValueError("GDN prefill plan must be a GdnPrefillPlan or 10-tuple")
+    cu_vals = [int(v) for v in (plan[0].numpy().reshape(-1).tolist() if hasattr(plan[0], "numpy") else plan[0])]
+    idx_vals = [int(v) for v in (plan[1].numpy().reshape(-1).tolist() if hasattr(plan[1], "numpy") else plan[1])]
+    init_vals = [int(v) for v in (plan[2].numpy().reshape(-1).tolist() if hasattr(plan[2], "numpy") else plan[2])]
+    # Rebuild chunk/tile tables from the canonical (cu, idx, init) triple so
+    # stale or forged chunk descriptors on a raw tuple can never reach device code.
+    rebuilt = acl_gdn_build_prefill_plan(cu_vals, idx_vals, init_vals)
+    if rebuilt.total_tokens != expected_tokens:
+        raise ValueError(
+            f"GDN prefill raw plan cu_seqlens[-1]={rebuilt.total_tokens} does not match mixed_qkvz tokens T={expected_tokens}"
+        )
+    _check_gdn_prefill_max_slot(rebuilt.max_slot, conv_state, ssm_state)
+    with _GDN_PLAN_META_LOCK:
+        meta = _GDN_PLAN_META.get(id(rebuilt))
+    return meta[4] if (meta is not None and meta[4] is not None) else rebuilt
+
+
+def _run_gdn_prefill_body(
+    mixed_qkvz,
+    ba,
+    conv_state,
+    conv_w_4d,
+    a_log,
+    dt_bias,
+    norm_w,
+    ssm_state,
+    plan,
+    hk,
+    hv,
+    qkv_dim,
+    eps,
+    gate_sigmoid,
+    row_offset=0,
+    dec_out=None,
+    conv_dep=None,
+):
+    bt, hd = 64, 128
+    cu_v, idx_v, init_v, cs_v, cl_v, seq_cu_v, tcs_v, tcp_v, tcl_v, total_nc = plan
+    t_total = int(mixed_qkvz.shape[0])
+    t_pf = t_total - int(row_offset)
+    if int(total_nc) <= 0:
+        raise ValueError(f"GDN prefill plan has total_nc={total_nc} for non-empty T={t_pf}")
+    m_chunks = hv * int(total_nc)
+    is_mixed = int(row_offset) > 0
+
+    if is_mixed:
+        qkv_silu = jt.code(
+            (t_pf, qkv_dim),
+            "bfloat16",
+            [mixed_qkvz, conv_state, conv_w_4d, cu_v, idx_v, init_v, tcs_v, tcp_v, tcl_v, conv_dep],
+            cuda_header=_GDN_HEADER,
+            cuda_src=_CONV_V2_MIXED_SRC,
+            backend="acl",
+        )
+        q_bf, q_g_bf, k_bf, k_beta_bf, k_w_in, v_u_in, k_decay, gel_pad, dec_i = jt.code(
+            [(m_chunks, bt, hd)] * 7 + [(m_chunks, 8), (m_chunks, bt, bt)],
+            ["bfloat16"] * 7 + ["float32", "float32"],
+            [qkv_silu, ba, a_log, dt_bias, cs_v, cl_v, dec_out],
+            cuda_header=_GDN_HEADER,
+            cuda_src=_PREP_V2_MIXED_SRC,
+            data={"h_k": float(hk), "h_v": float(hv)},
+            backend="acl",
+        )
+    else:
+        qkv_silu = jt.code(
+            (t_pf, qkv_dim),
+            "bfloat16",
+            [mixed_qkvz, conv_state, conv_w_4d, cu_v, idx_v, init_v, tcs_v, tcp_v, tcl_v],
+            cuda_header=_GDN_HEADER,
+            cuda_src=_CONV_V2_SRC,
+            backend="acl",
+        )
+        q_bf, q_g_bf, k_bf, k_beta_bf, k_w_in, v_u_in, k_decay, gel_pad, dec_i = jt.code(
+            [(m_chunks, bt, hd)] * 7 + [(m_chunks, 8), (m_chunks, bt, bt)],
+            ["bfloat16"] * 7 + ["float32", "float32"],
+            [qkv_silu, ba, a_log, dt_bias, cs_v, cl_v],
+            cuda_header=_GDN_HEADER,
+            cuda_src=_PREP_V2_SRC,
+            data={"h_k": float(hk), "h_v": float(hv)},
+            backend="acl",
+        )
+
+    kkt_bf = jt.matmul(k_beta_bf, k_bf.transpose(-2, -1))
+    if m_chunks <= 256:
+        d_inv, a_off = jt.code(
+            [(m_chunks, bt, bt), (m_chunks, bt, bt)],
+            ["bfloat16", "bfloat16"],
+            [kkt_bf, dec_i],
+            cuda_header=_GDN_HEADER,
+            cuda_src=_SOLVE16_SPLIT_SRC,
+            backend="acl",
+        )
+        b_mat = jt.matmul(d_inv, a_off)
+        t1 = d_inv - jt.matmul(b_mat, d_inv)
+        b2 = jt.matmul(b_mat, b_mat)
+        t_mat = t1 + jt.matmul(b2, t1)
+    else:
+        d_inv, a_off = jt.code(
+            [(m_chunks, bt, bt), (m_chunks, bt, bt)],
+            ["bfloat16", "bfloat16"],
+            [kkt_bf, dec_i],
+            cuda_header=_GDN_HEADER,
+            cuda_src=_SOLVE64_V3_SRC,
+            backend="acl",
+        )
+        b_mat = jt.matmul(d_inv, a_off)
+        t1 = d_inv - jt.matmul(b_mat, d_inv)
+        b2 = jt.matmul(b_mat, b_mat)
+        t2 = t1 + jt.matmul(b2, t1)
+        b4 = jt.matmul(b2, b2)
+        t_mat = t2 + jt.matmul(b4, t2)
+
+    w_m = jt.matmul(t_mat, k_w_in).reshape((hv, total_nc, bt, hd))
+    u_m = jt.matmul(t_mat, v_u_in).reshape((hv, total_nc, bt, hd))
+    mix_ws = _get_mix_ws(ssm_state)
+    if mix_ws is not None:
+        if is_mixed:
+            h_all, v_new = jt.code(
+                [(hv, total_nc, hd, hd), (hv, total_nc, bt, hd)],
+                ["bfloat16", "bfloat16"],
+                [w_m, u_m, k_decay.reshape((hv, total_nc, bt, hd)), gel_pad, seq_cu_v, idx_v, init_v, ssm_state, mix_ws, dec_out],
+                cuda_header=_GDN_HEADER,
+                cuda_src=_CHUNK_H_MIX_DEP_SRC,
+                backend="acl",
+            )
+        else:
+            h_all, v_new = jt.code(
+                [(hv, total_nc, hd, hd), (hv, total_nc, bt, hd)],
+                ["bfloat16", "bfloat16"],
+                [w_m, u_m, k_decay.reshape((hv, total_nc, bt, hd)), gel_pad, seq_cu_v, idx_v, init_v, ssm_state, mix_ws],
+                cuda_header=_GDN_HEADER,
+                cuda_src=_CHUNK_H_MIX_SRC,
+                backend="acl",
+            )
+    else:
+        if is_mixed:
+            jt.sync([dec_out])
+        h_all, v_new = _chunk_h_jittor_fallback(
+            w_m,
+            u_m,
+            k_decay.reshape((hv, total_nc, bt, hd)),
+            gel_pad,
+            seq_cu_v.numpy().tolist(),
+            idx_v.numpy().tolist(),
+            init_v.numpy().tolist(),
+            ssm_state,
+        )
+
+    o_inter = jt.matmul(q_g_bf, h_all.reshape((m_chunks, hd, hd)))
+    qk_bf = jt.matmul(q_bf, k_bf.transpose(-2, -1))
+    qk_dec = jt.code(
+        (m_chunks, bt, bt),
+        "bfloat16",
+        [qk_bf, dec_i],
+        cuda_header=_GDN_HEADER,
+        cuda_src=_MUL_CAST_BF16_SRC,
+        backend="acl",
+    )
+    o_intra = jt.matmul(qk_dec, v_new.reshape((m_chunks, bt, hd)))
+
+    if is_mixed:
+        return jt.code(
+            (t_total, hv, hd),
+            "bfloat16",
+            [o_inter, o_intra, mixed_qkvz, norm_w, cs_v, cl_v, dec_out],
+            cuda_header=_GDN_HEADER,
+            cuda_src=_OUT_V2_MIXED_SRC,
+            data={
+                "h_v": float(hv),
+                "qkv_dim": float(qkv_dim),
+                "eps": float(eps),
+                "gate_sigmoid": 1.0 if gate_sigmoid else 0.0,
+            },
+            backend="acl",
+        )
+    return jt.code(
+        (t_pf, hv, hd),
+        "bfloat16",
+        [o_inter, o_intra, mixed_qkvz, norm_w, cs_v, cl_v],
+        cuda_header=_GDN_HEADER,
+        cuda_src=_OUT_V2_SRC,
+        data={
+            "h_v": float(hv),
+            "qkv_dim": float(qkv_dim),
+            "eps": float(eps),
+            "gate_sigmoid": 1.0 if gate_sigmoid else 0.0,
+        },
+        backend="acl",
+    )
+
+
 def acl_gdn_decode_fused(
     mixed_qkvz,
     ba,
@@ -532,21 +913,9 @@ def acl_gdn_decode_fused(
         mixed_qkvz, ba, conv_state, conv_w_4d, a_log, dt_bias, norm_w, ssm_state,
         num_k_heads, num_v_heads, "acl_gdn_decode_fused",
     )
-    if canonical_dtype_name(state_idx.dtype) != "int32":
-        raise TypeError(f"acl_gdn_decode_fused state_idx must be int32, got {state_idx.dtype}")
-    if len(state_idx.shape) != 1 or int(state_idx.shape[0]) != batch:
-        raise ValueError(
-            f"acl_gdn_decode_fused state_idx must be 1D ({batch},), got {tuple(state_idx.shape)}"
-        )
-    idx_dev = int(getattr(state_idx, "device_id", -1))
-    if idx_dev >= 0 and devs and idx_dev not in devs:
-        raise ValueError(
-            f"acl_gdn_decode_fused state_idx device {idx_dev} does not match state device {sorted(devs)}"
-        )
+    state_idx = _validate_decode_state_idx(state_idx, batch, devs, "acl_gdn_decode_fused")
     if batch == 0:
         return jt.empty((0, hv, 128), dtype="bfloat16")
-    if not state_idx._storage_is_contiguous():
-        state_idx = state_idx.contiguous()
     qkv_silu = jt.code(
         (batch, qkv_dim),
         "bfloat16",
@@ -589,146 +958,117 @@ def acl_gdn_prefill_chunked(
     gate_sigmoid=0,
 ):
     """Chunked WY GDN prefill using AscendC AIV + MIX Cube state recurrence."""
-    bt, hd = 64, 128
     mixed_qkvz, ba, conv_w_4d, a_log, dt_bias, norm_w, t_dim, hk, hv, qkv_dim, _ = _validate_gdn_common(
         mixed_qkvz, ba, conv_state, conv_w_4d, a_log, dt_bias, norm_w, ssm_state,
         num_k_heads, num_v_heads, "acl_gdn_prefill_chunked",
     )
-    if plan is None:
-        if cu_seqlens is None or state_idx_list is None or has_init_list is None:
-            raise ValueError(
-                "acl_gdn_prefill_chunked requires cu_seqlens, state_idx_list, and has_init_list when plan is None"
-            )
-        plan = acl_gdn_build_prefill_plan(cu_seqlens, state_idx_list, has_init_list)
-        if plan.total_tokens != t_dim:
-            raise ValueError(
-                f"GDN prefill cu_seqlens[-1]={plan.total_tokens} does not match mixed_qkvz tokens T={t_dim}"
-            )
-        _check_gdn_prefill_slots(state_idx_list, conv_state, ssm_state)
-    else:
-        if isinstance(plan, GdnPrefillPlan):
-            if plan.total_tokens != t_dim:
-                raise ValueError(
-                    f"GDN prefill plan total_tokens={plan.total_tokens} does not match mixed_qkvz tokens T={t_dim}"
-                )
-            _check_gdn_prefill_max_slot(plan.max_slot, conv_state, ssm_state)
-        else:
-            if not isinstance(plan, tuple) or len(plan) != 10:
-                raise ValueError("GDN prefill plan must be a GdnPrefillPlan or 10-tuple")
-            cu_vals = [int(v) for v in (plan[0].numpy().reshape(-1).tolist() if hasattr(plan[0], "numpy") else plan[0])]
-            idx_vals = [int(v) for v in (plan[1].numpy().reshape(-1).tolist() if hasattr(plan[1], "numpy") else plan[1])]
-            init_vals = [int(v) for v in (plan[2].numpy().reshape(-1).tolist() if hasattr(plan[2], "numpy") else plan[2])]
-            # Rebuild chunk/tile tables from the canonical (cu, idx, init) triple so
-            # stale or forged chunk descriptors on a raw tuple can never reach device code.
-            plan = acl_gdn_build_prefill_plan(cu_vals, idx_vals, init_vals)
-            if plan.total_tokens != t_dim:
-                raise ValueError(
-                    f"GDN prefill raw plan cu_seqlens[-1]={plan.total_tokens} does not match mixed_qkvz tokens T={t_dim}"
-                )
-            _check_gdn_prefill_max_slot(plan.max_slot, conv_state, ssm_state)
-    cu_v, idx_v, init_v, cs_v, cl_v, seq_cu_v, tcs_v, tcp_v, tcl_v, total_nc = plan
+    plan = _resolve_gdn_prefill_plan(
+        plan, cu_seqlens, state_idx_list, has_init_list, t_dim, conv_state, ssm_state,
+        "acl_gdn_prefill_chunked",
+    )
     if t_dim == 0:
-        return jt.empty((0, hv, hd), dtype="bfloat16")
-    if int(total_nc) <= 0:
-        raise ValueError(f"GDN prefill plan has total_nc={total_nc} for non-empty T={t_dim}")
-    m_chunks = hv * int(total_nc)
-
-    qkv_silu = jt.code(
-        (t_dim, qkv_dim),
-        "bfloat16",
-        [mixed_qkvz, conv_state, conv_w_4d, cu_v, idx_v, init_v, tcs_v, tcp_v, tcl_v],
-        cuda_header=_GDN_HEADER,
-        cuda_src=_CONV_V2_SRC,
-        backend="acl",
+        return jt.empty((0, hv, 128), dtype="bfloat16")
+    return _run_gdn_prefill_body(
+        mixed_qkvz, ba, conv_state, conv_w_4d, a_log, dt_bias, norm_w, ssm_state,
+        plan, hk, hv, qkv_dim, eps, gate_sigmoid,
     )
 
-    q_bf, q_g_bf, k_bf, k_beta_bf, k_w_in, v_u_in, k_decay, gel_pad, dec_i = jt.code(
-        [(m_chunks, bt, hd)] * 7 + [(m_chunks, 8), (m_chunks, bt, bt)],
-        ["bfloat16"] * 7 + ["float32", "float32"],
-        [qkv_silu, ba, a_log, dt_bias, cs_v, cl_v],
+
+def acl_gdn_mixed_forward(
+    mixed_qkvz,
+    ba,
+    conv_state,
+    conv_w_4d,
+    a_log,
+    dt_bias,
+    norm_w,
+    ssm_state,
+    num_decode_tokens,
+    decode_state_idx,
+    cu_seqlens,
+    state_idx_list,
+    has_init_list,
+    num_k_heads,
+    num_v_heads,
+    eps=1e-6,
+    plan=None,
+    gate_sigmoid=0,
+    decode_state_idx_list=None,
+):
+    """Zero-copy mixed decode+prefill GDN forward on a single [T_dec + T_pf, ...] batch.
+
+    Eliminates slicing copies of ``mixed_qkvz`` / ``ba`` and output ``concat`` by
+    offsetting device pointers directly inside the AscendC launchers while
+    strictly ordering decode state updates before prefill state reads/writes.
+
+    Valid decode state slots (``0 <= decode_state_idx[b] < num_slots``) across
+    the decode prefix must be distinct because ``conv_state`` and ``ssm_state``
+    are updated in place in parallel across decode rows; duplicate negative
+    padding slots and decode-then-prefill cross-phase slot reuse are supported.
+    Pass ``decode_state_idx_list`` when host slot metadata is already available
+    to enforce decode-slot uniqueness without per-layer D2H syncs.
+    """
+    mixed_qkvz, ba, conv_w_4d, a_log, dt_bias, norm_w, t_dim, hk, hv, qkv_dim, devs = _validate_gdn_common(
+        mixed_qkvz, ba, conv_state, conv_w_4d, a_log, dt_bias, norm_w, ssm_state,
+        num_k_heads, num_v_heads, "acl_gdn_mixed_forward",
+    )
+    if isinstance(num_decode_tokens, bool) or not isinstance(num_decode_tokens, int):
+        raise TypeError(f"acl_gdn_mixed_forward num_decode_tokens must be int, got {num_decode_tokens!r}")
+    n_dec = int(num_decode_tokens)
+    if n_dec < 0 or n_dec > t_dim:
+        raise ValueError(f"acl_gdn_mixed_forward num_decode_tokens={n_dec} out of range [0, {t_dim}]")
+    t_pf = t_dim - n_dec
+
+    if n_dec > 0:
+        decode_state_idx = _validate_decode_state_idx(decode_state_idx, n_dec, devs, "acl_gdn_mixed_forward")
+    elif decode_state_idx is not None:
+        decode_state_idx = _validate_decode_state_idx(decode_state_idx, 0, devs, "acl_gdn_mixed_forward")
+    if decode_state_idx_list is not None:
+        if len(decode_state_idx_list) != n_dec:
+            raise ValueError(
+                f"acl_gdn_mixed_forward decode_state_idx_list length {len(decode_state_idx_list)} "
+                f"does not match num_decode_tokens={n_dec}"
+            )
+        _validate_unique_decode_slots(decode_state_idx_list, int(conv_state.shape[0]), "acl_gdn_mixed_forward")
+
+    if t_pf > 0 or plan is not None or cu_seqlens is not None:
+        plan = _resolve_gdn_prefill_plan(
+            plan, cu_seqlens, state_idx_list, has_init_list, t_pf, conv_state, ssm_state,
+            "acl_gdn_mixed_forward",
+        )
+
+    if t_dim == 0:
+        return jt.empty((0, hv, 128), dtype="bfloat16")
+    if n_dec == 0:
+        return _run_gdn_prefill_body(
+            mixed_qkvz, ba, conv_state, conv_w_4d, a_log, dt_bias, norm_w, ssm_state,
+            plan, hk, hv, qkv_dim, eps, gate_sigmoid,
+        )
+    qkv_dec = jt.code(
+        (n_dec, qkv_dim),
+        "bfloat16",
+        [mixed_qkvz, conv_state, conv_w_4d, decode_state_idx],
         cuda_header=_GDN_HEADER,
-        cuda_src=_PREP_V2_SRC,
-        data={"h_k": float(hk), "h_v": float(hv)},
+        cuda_src=_CONV_DEC_SRC,
         backend="acl",
     )
-
-    kkt_bf = jt.matmul(k_beta_bf, k_bf.transpose(-2, -1))
-    if m_chunks <= 256:
-        d_inv, a_off = jt.code(
-            [(m_chunks, bt, bt), (m_chunks, bt, bt)],
-            ["bfloat16", "bfloat16"],
-            [kkt_bf, dec_i],
-            cuda_header=_GDN_HEADER,
-            cuda_src=_SOLVE16_SPLIT_SRC,
-            backend="acl",
-        )
-        b_mat = jt.matmul(d_inv, a_off)
-        t1 = d_inv - jt.matmul(b_mat, d_inv)
-        b2 = jt.matmul(b_mat, b_mat)
-        t_mat = t1 + jt.matmul(b2, t1)
-    else:
-        d_inv, a_off = jt.code(
-            [(m_chunks, bt, bt), (m_chunks, bt, bt)],
-            ["bfloat16", "bfloat16"],
-            [kkt_bf, dec_i],
-            cuda_header=_GDN_HEADER,
-            cuda_src=_SOLVE64_V3_SRC,
-            backend="acl",
-        )
-        b_mat = jt.matmul(d_inv, a_off)
-        t1 = d_inv - jt.matmul(b_mat, d_inv)
-        b2 = jt.matmul(b_mat, b_mat)
-        t2 = t1 + jt.matmul(b2, t1)
-        b4 = jt.matmul(b2, b2)
-        t_mat = t2 + jt.matmul(b4, t2)
-
-    w_m = jt.matmul(t_mat, k_w_in).reshape((hv, total_nc, bt, hd))
-    u_m = jt.matmul(t_mat, v_u_in).reshape((hv, total_nc, bt, hd))
-    mix_ws = _get_mix_ws(ssm_state)
-    if mix_ws is not None:
-        h_all, v_new = jt.code(
-            [(hv, total_nc, hd, hd), (hv, total_nc, bt, hd)],
-            ["bfloat16", "bfloat16"],
-            [w_m, u_m, k_decay.reshape((hv, total_nc, bt, hd)), gel_pad, seq_cu_v, idx_v, init_v, ssm_state, mix_ws],
-            cuda_header=_GDN_HEADER,
-            cuda_src=_CHUNK_H_MIX_SRC,
-            backend="acl",
-        )
-    else:
-        h_all, v_new = _chunk_h_jittor_fallback(
-            w_m,
-            u_m,
-            k_decay.reshape((hv, total_nc, bt, hd)),
-            gel_pad,
-            seq_cu_v.numpy().tolist(),
-            idx_v.numpy().tolist(),
-            init_v.numpy().tolist(),
-            ssm_state,
-        )
-
-    o_inter = jt.matmul(q_g_bf, h_all.reshape((m_chunks, hd, hd)))
-    qk_bf = jt.matmul(q_bf, k_bf.transpose(-2, -1))
-    qk_dec = jt.code(
-        (m_chunks, bt, bt),
+    dec_out = jt.code(
+        (n_dec, hv, 128),
         "bfloat16",
-        [qk_bf, dec_i],
+        [qkv_dec, mixed_qkvz, ba, a_log, dt_bias, norm_w, ssm_state, decode_state_idx],
         cuda_header=_GDN_HEADER,
-        cuda_src=_MUL_CAST_BF16_SRC,
-        backend="acl",
-    )
-    o_intra = jt.matmul(qk_dec, v_new.reshape((m_chunks, bt, hd)))
-
-    return jt.code(
-        (t_dim, hv, hd),
-        "bfloat16",
-        [o_inter, o_intra, mixed_qkvz, norm_w, cs_v, cl_v],
-        cuda_header=_GDN_HEADER,
-        cuda_src=_OUT_V2_SRC,
+        cuda_src=_DEC_MEGA_SRC,
         data={
-            "h_v": float(hv),
-            "qkv_dim": float(qkv_dim),
+            "h_k": float(hk),
             "eps": float(eps),
             "gate_sigmoid": 1.0 if gate_sigmoid else 0.0,
         },
         backend="acl",
+    )
+    if t_pf == 0:
+        return dec_out
+    return _run_gdn_prefill_body(
+        mixed_qkvz, ba, conv_state, conv_w_4d, a_log, dt_bias, norm_w, ssm_state,
+        plan, hk, hv, qkv_dim, eps, gate_sigmoid,
+        row_offset=n_dec, dec_out=dec_out, conv_dep=qkv_dec,
     )
