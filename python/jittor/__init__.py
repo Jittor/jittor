@@ -153,6 +153,9 @@ _publish(globals(), _core_api, _core_api.__all__)
 from ._core.code_compile import CompiledCudaKernel, compile_code, compile_cuda_kernel
 import jittor.ops as ops
 from .ops.scan_ops import affine_scan, associative_scan, selective_scan_affine
+from .ops.segmented_ops import (
+    segmented_sum, segmented_mean, segmented_max, segmented_min, segmented_softmax,
+)
 from .backends.cuda.kernels.misc import tensor_ops as _cuda_tensor_kernels
 from .tools.benchmarking import BenchmarkResult, benchmark
 
@@ -393,6 +396,7 @@ _ROOT_EXPORTS = (
     "math_util", "matmul", "misc", "mkl_ops", "mpi", "mpi_ops", "nn",
     "numpy2cupy", "optim", "ops", "rank", "sparse", "tensordot", "vmap",
     "amp",
+    "segmented_sum", "segmented_mean", "segmented_max", "segmented_min", "segmented_softmax",
     "world_size", "config", "capability", "introspection", "graph_replay", "graph_replay_barrier", "capture_step", "graphed_module",
     "profile", "profiling",
     "JittorError", "JittorInternalError", "JittorIndexError", "JittorTypeError",
