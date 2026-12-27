@@ -213,6 +213,52 @@ class TestGetitemGradAccumulate(unittest.TestCase):
         want[:, 1] = 2 * a[:, 1]
         np.testing.assert_allclose(g, want, rtol=1e-5, atol=1e-6)
 
+    def test_pending_hook_seed_during_async_execution(self):
+        import jittor_utils
+
+        probe = jittor_utils.compile_module(r'''
+#include "bindings/pyjt/py_converter.h"
+#include "runtime/async_exec.h"
+#include <future>
+namespace jittor {
+// @pyjt(during_async_batch)
+bool during_async_batch(PyObject* callback) {
+    async_exec_wait();
+    if (!async_exec_placed()) return false;
+    std::promise<void> started, done;
+    auto resume = done.get_future();
+    if (!async_exec_try_submit([&] {
+        GraphLockSuspend suspend;
+        started.set_value();
+        if (resume.wait_for(std::chrono::seconds(30)) != std::future_status::ready)
+            throw std::runtime_error("backward waited for the worker");
+    })) return false;
+    started.get_future().wait();
+    PyObjHolder result(PyObject_CallObject(callback, nullptr));
+    done.set_value();
+    async_exec_wait();
+    if (!result.obj) throw std::runtime_error("backward callback failed");
+    return true;
+}
+}
+''', jt.compiler.cc_flags)
+        with jt.flag_scope(auto_flush_ops=0, async_flush_ops=0, backend_fallback="error"):
+            source = jt.ones((1, 4, 6)).start_grad()
+            sliced = source[0]
+            seed = jt.ones((4, 6)) + 2.0
+            sliced.register_hook(lambda _: seed)
+            loss = sliced.sum()
+            gradients = []
+            self.assertFalse(seed.is_finished)
+            if not probe.during_async_batch(lambda: gradients.append(jt.grad(loss, source))):
+                self.skipTest("requires two permitted CPUs in one cache domain")
+            gradient, = gradients
+            self.assertEqual(gradient._producer_op(), "setitem")
+            jt.sync([gradient, seed], True)
+            self.assertEqual(gradient.location(), "device" if self.use_cuda else "cpu")
+            self.assertNotEqual(gradient.raw_ptr, seed.raw_ptr)
+            np.testing.assert_array_equal(gradient.numpy(), np.full((1, 4, 6), 3.0))
+
     def test_bijective_full_slice_grad_preserves_independent_storage_for_external_dout(self):
         # Hook-returned finished & pending gradients, sibling fan-out, and
         # multi-target grad outputs must never alias the returned gradient's

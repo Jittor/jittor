@@ -16,6 +16,7 @@
 #include "ops/op_register.h"
 #include "runtime/cuda_fast_ops.h"
 #ifndef JIT
+#include "runtime/async_exec.h"
 #include "utils/stack_vector.h"
 #endif
 
@@ -92,7 +93,8 @@ static VarPtr try_checked_rows(Var* x, const VarSlices& slices) {
 
 GetitemOp::GetitemOp(Var* x, VarSlices&& slices)
     : vs(move(slices)), raw_vs(vs) {
-    if (auto result = try_checked_rows(x, vs); result.ptr) {
+    auto result = try_checked_rows(x, vs);
+    if (result.ptr) {
         forward(move(result));
         return;
     }
@@ -552,6 +554,7 @@ static VarPtr try_slice_grad_reindex(GetitemOp* op, Var* v, Var* out, Var* dout)
 }
 
 static bool is_bijective_full_slice(const GetitemOp* op, const Var* v, const Var* out, const Var* dout) {
+    if (async_exec_inflight.load(std::memory_order_acquire) != 0) return false;
     if (op->pending_dynamic_infer || op->needs_shape_reinfer() || op->_outputs.size() != 1)
         return false;
     if (!v || !out || !dout || v->has_dynamic_shape() || out->has_dynamic_shape()
@@ -588,6 +591,7 @@ static bool is_bijective_full_slice(const GetitemOp* op, const Var* v, const Var
 // output lets `SetitemOp` scatter directly into the zero-filled buffer
 // (`op == ip`), skipping a duplicate full-size allocation and full-tensor copy.
 static inline void try_share_fresh_zeros(Var* zeros, Var* gradient, Var* value) {
+    if (async_exec_inflight.load(std::memory_order_acquire) != 0) return;
     if (zeros && gradient
             && !zeros->is_meta && !gradient->is_meta
             && zeros->num > 0 && !zeros->mem_ptr && !zeros->is_sharing()
@@ -639,7 +643,8 @@ VarPtr GetitemOp::grad(Var* out, Var* dout, Var* v, int v_index) {
             value = make_copy(value);
         return make_reshape(value, v->shape);
     }
-    if (auto dx = try_slice_grad_reindex(this, v, out, dout); dx.ptr)
+    auto dx = try_slice_grad_reindex(this, v, out, dout);
+    if (dx.ptr)
         return dx;
     auto zeros = make_number(0, v);
     for (int i=0; i<vs.n; i++)
