@@ -63,6 +63,79 @@ class TestVarlenSdpaOffsetCache(unittest.TestCase):
         return q, k, v
 
     @unittest.skipUnless(_cuda_varlen_ready(), "cuDNN 9 varlen SDPA required")
+    def test_lazy_hits_keep_validated_lengths_and_supplied_offsets(self):
+        with jt.flag_scope(use_cuda=1, lazy_execution=1, auto_flush_ops=0,
+                           async_flush_ops=0, keep_graph=0), jt.no_grad():
+            h, d = 4, 64
+            q, k, v = self._make_qkv(12, 12, h, h, d, seed=91)
+            jt.sync([q, k, v])
+            scale = d ** -0.5
+            old, new = [4, 6], [6, 4]
+            refs = [self._ref_attention(q[:10], k[:10], v[:10], lens, lens, scale, True)
+                    for lens in (old, new)]
+            for tier2 in (False, True):
+                for supplied in (False, True):
+                    with self.subTest(tier2=tier2, supplied=supplied):
+                        sq = jt.array(old, dtype="int32")
+                        metadata = dict(seq_lens_q=sq)
+                        if supplied:
+                            rq = jt.array([0, 4*h*d, 10*h*d], dtype="int32")
+                            metadata["ragged_q"] = rq
+                        if tier2:
+                            # Expose a separate input so sq and any supplied rq
+                            # stay guarded even on the value-based lookup path.
+                            cu = jt.array([0, 4, 10], dtype="int32").sync()
+                            _ = cu._storage_address
+                            metadata["cu_seqlens_q"] = cu
+
+                        def attention():
+                            return jt.nn.varlen_scaled_dot_product_attention(
+                                q, k, v, max_seqlen_q=8, scale=scale,
+                                is_causal=True, **metadata)
+
+                        attention().sync()
+                        self.assertTrue(sq._step_guarded_storage_version())
+                        before = jt.core._host_readback_count()
+                        pending = attention()
+                        self.assertFalse(pending.is_finished)
+                        self.assertEqual(jt.core._host_readback_count() - before, int(tier2))
+                        sq._write_inplace(np.array(new, dtype=np.int32))
+                        if supplied:
+                            rq._write_inplace(np.array([0, 6*h*d, 10*h*d], dtype=np.int32))
+                        if tier2:
+                            cu._write_inplace(np.array([0, 6, 10], dtype=np.int32))
+                        self.assertFalse(pending.is_finished)
+                        pending.sync()
+                        np.testing.assert_allclose(pending.float32().numpy()[:10], refs[0], atol=0.015)
+                        np.testing.assert_allclose(attention().float32().numpy()[:10], refs[1], atol=0.015)
+
+    def test_fully_supplied_value_cache_freezes_and_keys_each_slot(self):
+        with jt.flag_scope(use_cuda=0), jt.no_grad():
+            q, k, v = self._make_qkv(12, 12, 2, 2, 8)
+            layout = [[4, 4], [4, 4], [0, 80, 192], [0, 80, 192]]
+            supplied = [jt.array(values, dtype="int32") for values in layout]
+            jt.sync(supplied)
+            _ = supplied[0]._storage_address
+            names = ("seq_lens_q", "seq_lens_kv", "ragged_q", "ragged_kv")
+            with mock.patch.object(attn, "try_dispatch", return_value=q) as dispatch:
+                def call():
+                    jt.nn.varlen_scaled_dot_product_attention(
+                        q, k, v, max_seqlen_q=6, max_seqlen_kv=6,
+                        **dict(zip(names, supplied)))
+                    return [dispatch.call_args.kwargs[name] for name in names]
+
+                original = call()
+                warm = call()
+                for i, (frozen, live) in enumerate(zip(warm, supplied)):
+                    self.assertIs(frozen, original[i])
+                    self.assertIsNot(frozen, live)
+                    self.assertTrue(frozen.is_finished)
+                    values = [3, 4] if i < 2 else [0, 96, 192]
+                    live._write_inplace(np.array(values, dtype=np.int32))
+                    self.assertEqual(frozen.numpy().tolist(), layout[i])
+                    self.assertEqual(call()[i].numpy().tolist(), values)
+
+    @unittest.skipUnless(_cuda_varlen_ready(), "cuDNN 9 varlen SDPA required")
     def test_multi_layer_cache_hit_eliminates_readbacks_and_matches_eager(self):
         with jt.flag_scope(use_cuda=1), jt.no_grad():
             h, hk, d = 8, 2, 64
@@ -472,9 +545,7 @@ class TestVarlenSdpaOffsetCache(unittest.TestCase):
             ).float32().numpy()
             self.assertEqual(len(attn._VARLEN_META_CACHE), 1)
             entry = next(iter(attn._VARLEN_META_CACHE.values()))
-            for item in entry[1]:
-                if item[0] == 1:
-                    item[1].data[1] = 0  # corrupt cached derived ragged tensor via .data!
+            entry[1][2][0].data[1] = 0  # corrupt the cached private ragged_q
             o_rec = jt.nn.varlen_scaled_dot_product_attention(
                 q, k, v, seq_lens_q=sq_t, cu_seqlens_q=cu_t, max_seqlen_q=8, scale=scale, is_causal=True,
             ).float32().numpy()
@@ -1062,8 +1133,8 @@ class TestVarlenSdpaOffsetCache(unittest.TestCase):
                 # (a) Contended lookup: sq mutates [4, 6] -> [3, 6] during lookup
                 fired = [False]
 
-                def contended_lookup(cache, cache_key, orig_args):
-                    res = orig_lookup(cache, cache_key, orig_args)
+                def contended_lookup(cache, cache_key):
+                    res = orig_lookup(cache, cache_key)
                     if not fired[0] and cache is attn._VARLEN_META_CACHE and res is not None:
                         fired[0] = True
                         sq.assign(sq_new)
@@ -1080,8 +1151,8 @@ class TestVarlenSdpaOffsetCache(unittest.TestCase):
                 # (b) Contended lookup rebinding sq to float32 -> raises ValueError
                 fired_bad = [False]
 
-                def contended_lookup_bad(cache, cache_key, orig_args):
-                    res = orig_lookup(cache, cache_key, orig_args)
+                def contended_lookup_bad(cache, cache_key):
+                    res = orig_lookup(cache, cache_key)
                     if not fired_bad[0] and cache is attn._VARLEN_META_CACHE and res is not None:
                         fired_bad[0] = True
                         sq.assign(sq_bad)
@@ -1171,8 +1242,8 @@ class TestVarlenSdpaOffsetCache(unittest.TestCase):
                 orig_lookup = attn._lookup_varlen_cache
                 fired_warm = [False]
 
-                def racing_warm_lookup(cache, cache_key, orig_args):
-                    res = orig_lookup(cache, cache_key, orig_args)
+                def racing_warm_lookup(cache, cache_key):
+                    res = orig_lookup(cache, cache_key)
                     if not fired_warm[0] and cache is attn._VARLEN_DERIVED_VALUE_CACHE and res is not None:
                         fired_warm[0] = True
                         alias[0] = 3
@@ -1436,8 +1507,8 @@ class TestVarlenSdpaOffsetCache(unittest.TestCase):
             d2 = jt.array(np.array([4, 6], dtype=np.int32))
             jt.sync([owner1, owner2, d1, d2])
             shared_key = ("replaced-entry-test-key",)
-            attn._store_varlen_cache(test_cache, 4, shared_key, (None, owner1, None, None, None, None), (d1, d1, d1, d1), [owner1])
-            attn._store_varlen_cache(test_cache, 4, shared_key, (None, owner2, None, None, None, None), (d2, d2, d2, d2), [owner2])
+            attn._store_varlen_cache(test_cache, 4, shared_key, (d1, d1, d1, d1), [owner1])
+            attn._store_varlen_cache(test_cache, 4, shared_key, (d2, d2, d2, d2), [owner2])
             del owner1, d1
             gc.collect()
             self.assertIn(shared_key, test_cache)
