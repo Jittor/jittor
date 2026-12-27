@@ -268,30 +268,56 @@ def conv3d(x, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
     >>> w = jt.randn(32, 24, 3, 3, 3)
     >>> y = nn.conv2d(x, w)
     '''
-    if x.ndim == 4:
+    x_shape = x.shape
+    if len(x_shape) == 4:
         return conv3d(x.unsqueeze(0), weight, bias, stride, padding, dilation, groups).squeeze(0)
-    stride = tuple(map(index, _triple(stride)))
-    dilation = tuple(map(index, _triple(dilation)))
+    if type(stride) is int:
+        stride = (stride, stride, stride)
+    elif not (type(stride) is tuple and len(stride) == 3
+              and type(stride[0]) is int and type(stride[1]) is int and type(stride[2]) is int):
+        stride = tuple(map(index, _triple(stride)))
+    if type(dilation) is int:
+        dilation = (dilation, dilation, dilation)
+    elif not (type(dilation) is tuple and len(dilation) == 3
+              and type(dilation[0]) is int and type(dilation[1]) is int and type(dilation[2]) is int):
+        dilation = tuple(map(index, _triple(dilation)))
+    w_shape = weight.shape
     if isinstance(padding, str):
-        x, padding = _resolve_string_padding(x, padding, weight.shape[-3:], stride, dilation)
-    padding = tuple(map(index, _triple(padding)))
-    if x.ndim != 5 or weight.ndim != 5:
-        raise jt.JittorShapeError(f"conv3d requires 5-D input and weight, got {x.shape} and {weight.shape}")
-    out_channels = weight.shape[0]
-    groups = index(groups)
+        x, padding = _resolve_string_padding(x, padding, w_shape[-3:], stride, dilation)
+        x_shape = x.shape
+    if type(padding) is int:
+        padding = (padding, padding, padding)
+    elif not (type(padding) is tuple and len(padding) == 3
+              and type(padding[0]) is int and type(padding[1]) is int and type(padding[2]) is int):
+        padding = tuple(map(index, _triple(padding)))
+    if len(x_shape) != 5 or len(w_shape) != 5:
+        raise jt.JittorShapeError(f"conv3d requires 5-D input and weight, got {x_shape} and {w_shape}")
+    out_channels, w_in_c, kd, kh, kw = w_shape
+    if type(groups) is not int:
+        groups = index(groups)
     if groups <= 0:
         raise ValueError("groups must be a positive integer")
-    if out_channels % groups or x.shape[1] != weight.shape[1] * groups:
-        raise jt.JittorShapeError(f"conv3d channel mismatch for input={x.shape}, weight={weight.shape}, groups={groups}")
-    if (any(len(v) != 3 for v in (stride, padding, dilation)) or min(stride) <= 0
-            or min(dilation) <= 0 or min(padding) < 0 or min(weight.shape[-3:]) <= 0):
+    if out_channels % groups or x_shape[1] != w_in_c * groups:
+        raise jt.JittorShapeError(f"conv3d channel mismatch for input={x_shape}, weight={w_shape}, groups={groups}")
+    if len(stride) != 3 or len(padding) != 3 or len(dilation) != 3:
         raise ValueError("conv3d requires positive kernel, stride and dilation and nonnegative padding")
-    if any(i + 2*p < d*(k-1)+1 for i, p, d, k in zip(x.shape[-3:], padding, dilation, weight.shape[-3:])):
-        raise jt.JittorShapeError(f"conv3d output is non-positive for input={x.shape}, weight={weight.shape}, "
+    sd, sh, sw = stride
+    pd, ph, pw = padding
+    dd, dh, dw = dilation
+    if (sd <= 0 or sh <= 0 or sw <= 0 or dd <= 0 or dh <= 0 or dw <= 0
+            or pd < 0 or ph < 0 or pw < 0 or kd <= 0 or kh <= 0 or kw <= 0):
+        raise ValueError("conv3d requires positive kernel, stride and dilation and nonnegative padding")
+    if (x_shape[2] + 2 * pd < dd * (kd - 1) + 1
+            or x_shape[3] + 2 * ph < dh * (kh - 1) + 1
+            or x_shape[4] + 2 * pw < dw * (kw - 1) + 1):
+        raise jt.JittorShapeError(f"conv3d output is non-positive for input={x_shape}, weight={w_shape}, "
                                   f"stride={stride}, padding={padding}, dilation={dilation}")
-    check_volume_bias("conv3d", x, weight, bias, out_channels)
-    x, weight, _ = align_mixed_float_operands(x, weight)
-    kernel = select_kernel("conv3d", x, weight, stride, padding, dilation, groups)
+    if bias is not None:
+        check_volume_bias("conv3d", x, weight, bias, out_channels)
+    if x.dtype != weight.dtype:
+        x, weight, _ = align_mixed_float_operands(x, weight)
+    select = dispatch.select_kernel if select_kernel is _ORIG_SELECT_KERNEL else select_kernel
+    kernel = select("conv3d", x, weight, stride, padding, dilation, groups)
     y = kernel(x, weight, stride, padding, dilation, groups) if kernel is not None else None
     if y is None:
         allow_composite("conv3d", x, weight, bias, stride, padding, dilation, groups)
@@ -377,9 +403,10 @@ def _try_grouped_conv1d_im2col(input, weight, bias, stride, padding, dilation, g
 
 @optional_kernel("conv1d_width", "cuda", dtypes={"float32"})
 def _conv1d_width(input, weight, bias, stride, padding, dilation, groups):
-    fast_grouped = _try_grouped_conv1d_im2col(input, weight, bias, stride, padding, dilation, groups)
-    if fast_grouped is not None:
-        return fast_grouped
+    if groups >= 4:
+        fast_grouped = _try_grouped_conv1d_im2col(input, weight, bias, stride, padding, dilation, groups)
+        if fast_grouped is not None:
+            return fast_grouped
     # Keep the same cuDNN geometry in eager and captured execution. Matching
     # the width axis used by Torch also avoids changes in accumulation order
     # from selecting a different implicit convolution for the height axis.
@@ -411,20 +438,24 @@ def conv1d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
         >>> w = jt.randn(16, 8, 3)
         >>> y = nn.conv1d(x, w, stride=2, padding=1)
     '''
-    if input.dim() == 2:
+    if input.ndim == 2:
         return conv1d(input.unsqueeze(0), weight, bias, stride, padding, dilation, groups).squeeze(0)
-    if input.dim() != 3:
+    if input.ndim != 3:
         raise jt.JittorShapeError(f'Expected 2D or 3D input to conv1d, but got input of size: {list(input.shape)}')
-    if weight.dim() != 3:
+    if weight.ndim != 3:
         raise jt.JittorShapeError(f'Expected 3D weight to conv1d, but got weight of size: {list(weight.shape)}')
-    stride = stride[0] if isinstance(stride, (tuple, list)) else stride
-    padding = padding[0] if isinstance(padding, (tuple, list)) else padding
-    dilation = dilation[0] if isinstance(dilation, (tuple, list)) else dilation
-    if isinstance(padding, str):
-        input, (padding,) = _resolve_string_padding(
-            input, padding, weight.shape[-1:], (stride,), (dilation,))
-    if (int(groups) == int(input.shape[1]) and int(weight.shape[0]) == int(groups)
-            and int(weight.shape[1]) == 1):
+    if type(stride) is not int and isinstance(stride, (tuple, list)):
+        stride = stride[0]
+    if type(dilation) is not int and isinstance(dilation, (tuple, list)):
+        dilation = dilation[0]
+    if type(padding) is not int:
+        if isinstance(padding, (tuple, list)):
+            padding = padding[0]
+        if isinstance(padding, str):
+            input, (padding,) = _resolve_string_padding(
+                input, padding, weight.shape[-1:], (stride,), (dilation,))
+    g = groups if type(groups) is int else int(groups)
+    if g == input.shape[1] and weight.shape[0] == g and weight.shape[1] == 1:
         _amp = getattr(jt.flags, "amp_reg", 0)
         if (_amp and (_amp & (jt.amp_flags.prefer16 | jt.amp_flags.prefer_bfloat16))
                 and dispatch_context(input, weight).backend == "cuda"):
@@ -445,9 +476,10 @@ def conv1d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
             dw_res = dw_kernel(input, weight, bias, stride, padding, dilation, groups)
             if dw_res is not None:
                 return dw_res
-    fast_grouped = _try_grouped_conv1d_im2col(input, weight, bias, stride, padding, dilation, groups)
-    if fast_grouped is not None:
-        return fast_grouped
+    if g >= 4:
+        fast_grouped = _try_grouped_conv1d_im2col(input, weight, bias, stride, padding, dilation, groups)
+        if fast_grouped is not None:
+            return fast_grouped
     result = _conv1d_width(input, weight, bias, stride, padding, dilation, groups)
     if result is not None:
         return result
