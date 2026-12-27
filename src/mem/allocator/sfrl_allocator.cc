@@ -204,23 +204,17 @@ void note_segment_allocated(int device, int pool, int64 bytes) {
     if (bytes) st.add_stat_pos(sfrl_stat_reserved_bytes, pool, bytes);
 }
 
-void note_segment_released(int device, const CachingBlock* segment) {
+void note_segment_released(int device, const CachingBlock* segment) noexcept {
     int s = slot(device);
     if (s < 0) return;
     int pool = pool_of(segment);
     int64 bytes = (int64)segment->size;
     SlotGuard guard(telemetry[s]);
     auto& st = telemetry[s];
+    st.add_device_reserve(-bytes);
     st.add_counter(sfrl_counter_device_free);
     st.add_stat_neg(sfrl_stat_segment, pool, 1);
     if (bytes) st.add_stat_neg(sfrl_stat_reserved_bytes, pool, bytes);
-}
-
-void note_device_reserve(int device, int64 bytes) {
-    int s = slot(device);
-    if (s < 0) return;
-    SlotGuard guard(telemetry[s]);
-    telemetry[s].add_device_reserve(bytes);
 }
 
 inline void record_block_alloc(
@@ -820,7 +814,7 @@ void CachingBlockPool::insert(CachingBlock* block) {
     }
 }
 
-void CachingBlockPool::erase(CachingBlock* block) {
+void CachingBlockPool::erase(CachingBlock* block) noexcept {
     if (PREDICT_BRANCH_NOT_TAKEN(block && block->in_stream_pool)) {
         erase_stream_index(block);
     }
@@ -1165,8 +1159,31 @@ bool SFRLAllocator::should_split(CachingBlock* block, size_t size) {
     return block->size - size >= ALIGN_SIZE;
 }
 
+// Caller holds the allocator lock. A physical free cannot be rolled back.
+// Commit ownership and both reservation counters before profiling can throw.
+static size_t release_whole_segment(CachingBlockPool& pool, CachingBlock* block,
+                                    Allocator* underlying, int device, SFRLAllocator* owner) {
+    void* address = block->memory_ptr;
+    const size_t bytes = block->size;
+    if (!owner) { ASSERT(!block->in_stream_tagged_list); }
+    underlying->free(address, bytes, block->allocation);
+    if (owner) owner->unlink_stream_tagged_locked(block);
+    pool.erase(block);
+    if (owner) owner->unused_memory -= bytes;
+    note_segment_released(device, block);
+    // recycle_block may grow its vector. A released descriptor can simply
+    // be deleted without allocating anything under memory pressure.
+    delete block;
+
+    if (PREDICT_BRANCH_NOT_TAKEN(owner && owner->test_segment_history_override))
+        owner->test_segment_history_override(device, address, bytes);
+    else if (PREDICT_BRANCH_NOT_TAKEN(memory_history_mode.load(std::memory_order_relaxed)))
+        memory_history_segment(mha_segment_free, device, address, bytes);
+    return bytes;
+}
+
 size_t CachingBlockPool::free_all_cached_blocks(Allocator* underlying, long long free_size,
-                                                int device, bool skip_stream_tagged) {
+                                                int device, bool skip_stream_tagged, SFRLAllocator* owner) {
     size_t freed_memory = 0;
     if (skip_stream_tagged && stream_index_active) {
         CachingBlock* cur = any_stream_blocks.first();
@@ -1175,14 +1192,7 @@ size_t CachingBlockPool::free_all_cached_blocks(Allocator* underlying, long long
                 break;
             CachingBlock* next = IntrusiveStreamTree::next_node(cur);
             if (!cur->prev && !cur->next) {
-                underlying->free((void*)cur->memory_ptr, cur->size, cur->allocation);
-                if (PREDICT_BRANCH_NOT_TAKEN(memory_history_mode.load(std::memory_order_relaxed)))
-                    memory_history_segment(mha_segment_free, device, cur->memory_ptr, cur->size);
-                note_segment_released(device, cur);
-                freed_memory += cur->size;
-                ASSERT(!cur->in_stream_tagged_list);
-                erase(cur);
-                delete cur;
+                freed_memory += release_whole_segment(*this, cur, underlying, device, owner);
             }
             cur = next;
         }
@@ -1198,14 +1208,7 @@ size_t CachingBlockPool::free_all_cached_blocks(Allocator* underlying, long long
             // Hand back the allocation the underlying allocator gave us, not 0:
             // a nested caching allocator below would otherwise be asked to
             // release block id 0, which is never a live allocation.
-            underlying->free((void*)cur->memory_ptr, cur->size, cur->allocation);
-            if (PREDICT_BRANCH_NOT_TAKEN(memory_history_mode.load(std::memory_order_relaxed)))
-                memory_history_segment(mha_segment_free, device, cur->memory_ptr, cur->size);
-            note_segment_released(device, cur);
-            freed_memory += cur->size;
-            ASSERT(!cur->in_stream_tagged_list);
-            erase(cur);
-            delete cur;
+            freed_memory += release_whole_segment(*this, cur, underlying, device, owner);
         }
         cur = next;
     }
@@ -1415,14 +1418,7 @@ void SFRLAllocator::trim_before_growing(size_t need, std::unique_lock<std::recur
             || (cur_stream_tag != kStreamMulti && b->owner_stream == cur_stream_tag);
     };
     auto release_whole = [&](CachingBlockPool& pool, CachingBlock* b) {
-        underlying->free((void*)b->memory_ptr, b->size, b->allocation);
-        if (PREDICT_BRANCH_NOT_TAKEN(memory_history_mode.load(std::memory_order_relaxed)))
-            memory_history_segment(mha_segment_free, device(), b->memory_ptr, b->size);
-        note_segment_released(device(), b);
-        freed += b->size;
-        unlink_stream_tagged_locked(b);
-        pool.erase(b);
-        recycle_block(b);
+        freed += release_whole_segment(pool, b, underlying, device(), this);
     };
     // Pass 1: conservative same-class trim on large_blocks (largest-first).
     // Only strictly smaller same-class segments (`cur->size < need`) that
@@ -1482,8 +1478,6 @@ void SFRLAllocator::trim_before_growing(size_t need, std::unique_lock<std::recur
         }
     }
     if (!freed) return;
-    unused_memory -= freed;
-    note_device_reserve(device(), -(int64)freed);
     if (PREDICT_BRANCH_NOT_TAKEN(step_trace_mode.load(std::memory_order_relaxed) & st_memory))
         step_trace_mem(stm_reserve, is_cuda() ? device() : -1, -(int64)freed, this, 0);
 }
@@ -2202,10 +2196,8 @@ size_t SFRLAllocator::release_cached(CachingBlockPool& pool, long long free_size
             return 0;
     }
     flush_fast_bin();
-    size_t freed = pool.free_all_cached_blocks(underlying, free_size, device(), is_cuda());
-    unused_memory -= freed;
+    size_t freed = pool.free_all_cached_blocks(underlying, free_size, device(), is_cuda(), this);
     if (freed) {
-        note_device_reserve(device(), -(int64)freed);
         if (PREDICT_BRANCH_NOT_TAKEN(step_trace_mode.load(std::memory_order_relaxed) & st_memory))
             step_trace_mem(stm_reserve, is_cuda() ? device() : -1, -(int64)freed, this, 0);
     }
