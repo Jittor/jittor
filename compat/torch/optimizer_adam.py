@@ -369,10 +369,6 @@ def _adam_metadata_batch(group, grads, steps, advance=False):
         _ADAM_METADATA_PROTOCOL, advance)
 
 
-def _update_in_target_dtype(target, value):
-    _update_preserve_dtype(target, value)
-
-
 def _eager_cuda_adamw_writers_intact(active):
     """True when canonical tensor/batch writers have not been patched."""
     if _optimizer_update_many is not _ORIG_OPTIMIZER_UPDATE_MANY:
@@ -720,7 +716,7 @@ def _adam_step(self, loss, retain_graph, closure, kwargs, decoupled_weight_decay
                 if not was_trainable or not isinstance(g, jt.Var) or list(g.shape) != list(p.shape):
                     continue
                 param_steps[i] = int(param_steps[i]) + 1
-                _update_in_target_dtype(p, adam_update(
+                _api._update_in_target_dtype(p, adam_update(
                     p, -g if pg.get("maximize", False) else g, v, m,
                     lr=lr, eps=eps, weight_decay=weight_decay,
                     betas=(b0, b1), step=param_steps[i],

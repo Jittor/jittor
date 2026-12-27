@@ -18,6 +18,7 @@ from .optimizer_state import (
     _optimizer_extra_state, _uses_native_state, _restore_state_buffer,
     _rmsprop_state_enabled, _clear_other_optimizers_grads,
 )
+from jittor.optim.base import _update_preserve_dtype
 from jittor.optim.algorithms.sgd import (
     MOMENTUM_INITIALIZED as _MOMENTUM_INITIALIZED,
     momentum_initialized_flags as _momentum_initialized_flags,
@@ -672,9 +673,13 @@ def _torch_post_step():
 # The Adam/AdamW update lives in its own module (it is most of the file's
 # implementation); bound here under the names the rest of the package uses.
 from .optimizer_adam import (  # noqa: E402
-    _adam_step, _update_in_target_dtype, _initialize_adam,
+    _adam_step, _initialize_adam,
     _validate_adam_execution_options,
 )
+
+
+def _update_in_target_dtype(target, value):
+    _update_preserve_dtype(target, value)
 
 
 def adam_step(self, loss=None, retain_graph=False, closure=None, **kwargs):
