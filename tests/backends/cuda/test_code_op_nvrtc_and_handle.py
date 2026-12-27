@@ -247,6 +247,38 @@ def test_l2_compile_cuda_kernel_nvrtc_and_cuda_launch_op():
     assert "NVRTC compilation failed" in str(exc_info.value)
 
 
+@pytest.mark.parametrize("policy", ["strict", "fast", "backend"])
+def test_nvrtc_flat_code_matches_nvcc_subnormal_bits(policy):
+    _require_cuda()
+    if not jt.core._nvrtc_stats()[0]:
+        pytest.skip("NVRTC not available in this runtime")
+
+    src = """
+    __global__ static void scale(const float* x, float* y, int64_t n, float a) {
+        int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+        if (i < n) y[i] = x[i] * a;
+    }
+    const int64_t n = out0->num;
+    if (n) scale<<<(n + 31) / 32, 32>>>(in0_p, out0_p, n, data["a"]);
+    """
+    with jt.flag_scope(use_cuda=1, cuda_kernel_math=policy):
+        x = jt.array(np.array([2.0**-126, -2.0**-126, 1.0], np.float32))
+
+        def bits(source):
+            y = jt.code(x.shape, x.dtype, [x], data={"a": 0.5}, cuda_src=source)
+            return y.numpy().view(np.uint32)
+
+        # Changing use_nvrtc alone can reuse an already compiled CodeOp.
+        before = jt.core._nvrtc_code_stats()[2]
+        with jt.flag_scope(use_nvrtc=0):
+            reference = bits(src.replace("scale", "scale_nvcc"))
+        assert jt.core._nvrtc_code_stats()[2] == before
+        with jt.flag_scope(use_nvrtc=1):
+            actual = bits(src)
+        np.testing.assert_array_equal(actual, reference)
+        assert jt.core._nvrtc_code_stats()[2] - before == int(policy != "backend")
+
+
 def test_nvrtc_flat_code_refreshes_float_arguments():
     _require_cuda()
     if not jt.core._nvrtc_stats()[0]:

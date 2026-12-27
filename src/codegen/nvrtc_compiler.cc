@@ -69,6 +69,7 @@ DEFINE_FLAG(int, use_nvrtc, 1,
     "instead of invoking the external compiler (1=enabled, 0=disabled).");
 
 DECLARE_FLAG(string, nvcc_path);
+DECLARE_FLAG(string, nvcc_flags);
 DECLARE_FLAG(string, cache_path);
 DECLARE_FLAG(vector<int>, cuda_archs);
 DECLARE_FLAG(int, profiler_enable);
@@ -4305,6 +4306,42 @@ JIT_TEST(nvrtc_code_rank_defines) {
     }
 }
 
+vector<string> shsplit(const string& command);
+
+// The flat path replaces an NVCC launch. Only use its fixed NVRTC options
+// for the standard startup flags. In particular, "backend" preserves NVCC's
+// --use_fast_math (including FTZ), unlike an empty NVRTC option list.
+static bool flat_code_math_supported(const std::string& policy, const std::string& flags) {
+    if (policy == "backend") return false;
+    bool fast_math = false;
+    for (const auto& token : shsplit(flags)) {
+        if (token == "--use_fast_math") {
+            fast_math = true;
+            continue;
+        }
+        // Also reject short spellings, separate values and option files.
+        for (const char* option : {"-ftz", "-fmad", "-prec-div", "-prec-sqrt",
+                                   "-use_fast_math", "-options-file", "-optf"}) {
+            if (token.find(option) != std::string::npos) return false;
+        }
+    }
+    return policy == "strict" || fast_math;
+}
+
+JIT_TEST(nvrtc_flat_math_flags) {
+    const std::string startup = " -O2 --use_fast_math ";
+    ASSERT(flat_code_math_supported("strict", startup));
+    ASSERT(flat_code_math_supported("fast", startup));
+    ASSERT(!flat_code_math_supported("backend", startup));
+    ASSERT(!flat_code_math_supported("fast", "-O2"));
+    for (const char* extra : {"--ftz=true", "-ftz false", "--fmad=false",
+                             "-prec-div=true", "--prec-sqrt=false", "-use_fast_math",
+                             "--options-file=custom.flags", "-optf custom.flags"}) {
+        ASSERT(!flat_code_math_supported("strict", startup + extra));
+        ASSERT(!flat_code_math_supported("fast", startup + extra));
+    }
+}
+
 jit_op_entry_t nvrtc_try_compile_code_op(Op* op, const std::string& jit_key) {
 #if defined(IS_CUDA) && !defined(IS_COREX) && !defined(_WIN32)
     if (g_nvrtc_skip_code_compile || !use_nvrtc || !nvrtc_is_available() || profiler_enable || jit_search_kernel || graph_capture_recording)
@@ -4631,6 +4668,9 @@ jit_op_entry_t nvrtc_try_compile_code_op(Op* op, const std::string& jit_key) {
         opts.push_back("-DJT_NVRTC_INDEX_I32");
     }
     std::string math_policy = extract_math_policy(jit_key);
+    if (flat && (!flat_code_math_supported(math_policy, nvcc_flags)
+                 || std::getenv("NVCC_PREPEND_FLAGS") || std::getenv("NVCC_APPEND_FLAGS")))
+        return nullptr;
     if (math_policy == "strict") {
         opts.push_back("--fmad=false");
         opts.push_back("--prec-div=true");
