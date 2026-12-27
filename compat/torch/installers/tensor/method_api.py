@@ -641,7 +641,9 @@ def _copy_detached_storage(self, value, *, fresh_result=False, fresh_basic_resul
     in_barrier = bool(getattr(_GRAPH_REPLAY_STATE, "stack", ()))
     entry_id = _CAPTURE_BARRIER_ENTRY_ID() if in_barrier else None
     capture_local = (not in_barrier) or (entry_id is not None and self.id > entry_id)
-    if self._mem_ptr_now:
+    # Only replay needs an early attempt, so a graph-local write can avoid
+    # the barrier. Otherwise probe once below, after storage is ready.
+    if in_barrier and self._mem_ptr_now:
         if (self.numel() and not _OPTIMIZER_WRITES[0] and not _step_capture.tracing()
                 and capture_local
                 and _owner.jt.core._try_ordered_unaliased_inplace(self, value)):
