@@ -3,22 +3,19 @@
 import operator
 
 from jittor._core.dtypes import dtype_name
-from jittor._runtime.dispatch import backend_op, dispatch_context
+from jittor._runtime.dispatch import backend_op, dispatch_context, try_dispatch
 
 _BACKEND_PAD4D = backend_op("pad4d")
-_PAD_ND_CUDA = None
-
-
-def _get_pad_nd_cuda():
-    global _PAD_ND_CUDA
-    if _PAD_ND_CUDA is None:
-        from jittor.backends.cuda.kernels.nn.pad_nd_cuda import _pad_nd_cuda
-        _PAD_ND_CUDA = _pad_nd_cuda
-    return _PAD_ND_CUDA
 
 from ..backends import hooks as _backend_hooks
 from ._layout import channels_last_source, channels_last_view
 
+_PAD_MODE_ID = {
+    "constant": 0,
+    "replicate": 1,
+    "reflect": 2,
+    "circular": 3,
+}
 
 
 def _concat_pad(x, left, right, mode, value):
@@ -82,37 +79,102 @@ def pad(x, padding=None, mode="constant", value=0, pad=None):
     # ``padding``. Keep both spellings on the canonical function.
     if padding is None:
         padding = pad
-    if mode not in ("constant", "replicate", "reflect", "circular"):
+    pm = _PAD_MODE_ID.get(mode)
+    if pm is None:
         raise jt.JittorValueError(
             f"pad: unsupported mode {mode!r}; expected one of 'constant', 'replicate', 'reflect', 'circular'"
         )
-    if len(padding) % 2 != 0 or len(padding) // 2 > x.ndim:
+    plen = len(padding)
+    x_ndim = x.ndim
+    if (plen & 1) != 0 or (plen >> 1) > x_ndim:
         raise jt.JittorValueError(
-            f"pad: padding length ({len(padding)}) must be even and at most 2 * input.ndim ({2 * x.ndim}), "
+            f"pad: padding length ({plen}) must be even and at most 2 * input.ndim ({2 * x_ndim}), "
             f"got padding={padding} for input shape {list(x.shape)}"
         )
 
-    # Widths are shape metadata. Normalize before either backend dispatch or
-    # reindex expression construction; formatting a Var is not an index, and
-    # the ACL constant-pad route deliberately accepts integer widths only.
-    widths = []
-    for width in padding:
-        if isinstance(width, bool):
-            raise TypeError("pad widths must be integers, not bool")
-        if isinstance(width, jt.Var):
-            # Var.__index__ historically truncates floating point values.
-            # Guard it here without changing the global tensor protocol.
-            integral = dtype_name(width.dtype) in ("int8", "uint8", "int16", "int32", "int64")
-            if not integral or width.numel() != 1:
-                raise TypeError("pad tensor widths must contain exactly one integer")
-        widths.append(operator.index(width))
-    padding = widths
-    left = [0] * (x.ndim - len(padding) // 2) + padding[::2][::-1]
-    right = [0] * (x.ndim - len(padding) // 2) + padding[1::2][::-1]
-    if all(w == 0 for w in padding):
-        # Avoid emitting a scalar multi-axis ReindexOp with overflow checks
-        # for a no-op pad while preserving PyTorch's non-aliasing copy contract.
-        return jt.core.ops.copy(x)
+    # Fast exact-int normalization for common 2/4/6-element pad tuples/lists.
+    if plen == 2 and type(padding[0]) is int and type(padding[1]) is int:
+        pl, pr = padding[0], padding[1]
+        if pl == 0 and pr == 0:
+            return jt.core.ops.copy(x)
+        widths = (pl, pr)
+    elif (plen == 4 and type(padding[0]) is int and type(padding[1]) is int
+          and type(padding[2]) is int and type(padding[3]) is int):
+        pl, pr, pt, pb_pad = padding[0], padding[1], padding[2], padding[3]
+        if pl == 0 and pr == 0 and pt == 0 and pb_pad == 0:
+            return jt.core.ops.copy(x)
+        widths = (pl, pr, pt, pb_pad)
+    elif (plen == 6 and type(padding[0]) is int and type(padding[1]) is int
+          and type(padding[2]) is int and type(padding[3]) is int
+          and type(padding[4]) is int and type(padding[5]) is int):
+        pl, pr, pt, pb_pad, pd0, pd1 = padding[0], padding[1], padding[2], padding[3], padding[4], padding[5]
+        if pl == 0 and pr == 0 and pt == 0 and pb_pad == 0 and pd0 == 0 and pd1 == 0:
+            return jt.core.ops.copy(x)
+        widths = (pl, pr, pt, pb_pad, pd0, pd1)
+    else:
+        widths = []
+        for width in padding:
+            if isinstance(width, bool):
+                raise TypeError("pad widths must be integers, not bool")
+            if isinstance(width, jt.Var):
+                # Var.__index__ historically truncates floating point values.
+                # Guard it here without changing the global tensor protocol.
+                integral = dtype_name(width.dtype) in ("int8", "uint8", "int16", "int32", "int64")
+                if not integral or width.numel() != 1:
+                    raise TypeError("pad tensor widths must contain exactly one integer")
+            widths.append(operator.index(width))
+        if all(w == 0 for w in widths):
+            # Avoid emitting a scalar multi-axis ReindexOp with overflow checks
+            # for a no-op pad while preserving PyTorch's non-aliasing copy contract.
+            return jt.core.ops.copy(x)
+
+    # Single-path CUDA pad for 3D (len 2), 4D (len 2/4), and 5D (len 2/4/6).
+    # Keep channels-last 4D constant pad eligible for NHWC storage-order reindex.
+    if 3 <= x_ndim <= 5 and plen <= (x_ndim - 2) * 2:
+        x_shape = x.shape
+        may_be_nhwc_const = (
+            pm == 0 and x_ndim == 4
+            and (not x._storage_is_contiguous() or x_shape[1] == 1 or (x_shape[2] == 1 and x_shape[3] == 1))
+        )
+        if not may_be_nhwc_const:
+            pl = widths[0]
+            pr = widths[1]
+            pt = widths[2] if plen >= 4 else 0
+            pb_pad = widths[3] if plen >= 4 else 0
+            pd0 = widths[4] if plen == 6 else 0
+            pd1 = widths[5] if plen == 6 else 0
+            if pl >= 0 and pr >= 0 and pt >= 0 and pb_pad >= 0 and pd0 >= 0 and pd1 >= 0:
+                in_w = int(x_shape[x_ndim - 1])
+                in_h = int(x_shape[x_ndim - 2]) if x_ndim >= 4 else 1
+                in_d = int(x_shape[2]) if x_ndim == 5 else 1
+                if pm == 0:
+                    pad_ok = True
+                elif pm == 1:
+                    pad_ok = (in_w > 0 and in_h > 0 and in_d > 0)
+                elif pm == 2:
+                    pad_ok = (
+                        pl < in_w and pr < in_w
+                        and (x_ndim < 4 or (pt < in_h and pb_pad < in_h))
+                        and (x_ndim < 5 or (pd0 < in_d and pd1 < in_d))
+                    )
+                else:
+                    pad_ok = (
+                        in_w > 0 and pl <= in_w and pr <= in_w
+                        and (x_ndim < 4 or (in_h > 0 and pt <= in_h and pb_pad <= in_h))
+                        and (x_ndim < 5 or (in_d > 0 and pd0 <= in_d and pd1 <= in_d))
+                    )
+                if pad_ok:
+                    fill = 0.0 if value is None else float(value)
+                    if x_ndim == 5:
+                        res = _BACKEND_PAD4D(x, pl, pr, pt, pb_pad, pm, fill, pd0, pd1)
+                    else:
+                        res = _BACKEND_PAD4D(x, pl, pr, pt, pb_pad, pm, fill)
+                    if res is not None:
+                        return res
+
+    padding = list(widths) if type(widths) is not list else widths
+    left = [0] * (x_ndim - plen // 2) + padding[::2][::-1]
+    right = [0] * (x_ndim - plen // 2) + padding[1::2][::-1]
 
     if mode == "constant":
         acl_pad = _backend_hooks.acl_constant_pad
@@ -122,7 +184,6 @@ def pad(x, padding=None, mode="constant", value=0, pad=None):
                 return result
 
     if mode in ("reflect", "replicate", "circular"):
-        from ..._runtime.dispatch import try_dispatch
         result = try_dispatch("nn.spatial_pad", x, padding, mode)
         if result is not None:
             return result
@@ -161,36 +222,13 @@ def pad(x, padding=None, mode="constant", value=0, pad=None):
     # Spatial padding can run in storage order, keeping the channel axis
     # contiguous for the next convolution.
     source = (channels_last_source(x)
-              if backend == "cuda" and mode == "constant" and len(padding) <= 4 else None)
-    if (
-        source is None
-        and x.ndim == 4
-        and len(padding) in (2, 4)
-        and all(w >= 0 for w in padding)
-    ):
-        pl = int(padding[0])
-        pr = int(padding[1])
-        pt = int(padding[2]) if len(padding) == 4 else 0
-        pb_pad = int(padding[3]) if len(padding) == 4 else 0
-        in_h = int(x.shape[2])
-        in_w = int(x.shape[3])
-        pad_ok = (
-            mode == "constant"
-            or (mode == "replicate" and in_h > 0 and in_w > 0)
-            or (mode == "reflect" and pl < in_w and pr < in_w and pt < in_h and pb_pad < in_h)
-            or (
-                mode == "circular"
-                and in_h > 0 and in_w > 0
-                and pl <= in_w and pr <= in_w and pt <= in_h and pb_pad <= in_h
-            )
-        )
-        if pad_ok:
-            _pm = 0 if mode == "constant" else (1 if mode == "replicate" else (2 if mode == "reflect" else 3))
-            res = _BACKEND_PAD4D(x, pl, pr, pt, pb_pad, _pm, 0.0 if value is None else float(value))
-            if res is not None:
-                return res
-    if source is None and x.ndim in (3, 5) and all(w >= 0 for w in padding):
-        res = _get_pad_nd_cuda()(x, padding, mode, value)
+              if backend == "cuda" and mode == "constant" and plen <= 4 else None)
+    if source is None and pm == 0 and x_ndim == 4 and plen <= 4 and all(w >= 0 for w in padding):
+        pl = padding[0]
+        pr = padding[1]
+        pt = padding[2] if plen == 4 else 0
+        pb_pad = padding[3] if plen == 4 else 0
+        res = _BACKEND_PAD4D(x, pl, pr, pt, pb_pad, 0, 0.0 if value is None else float(value))
         if res is not None:
             return res
     if source is not None:
