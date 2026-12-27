@@ -5,7 +5,11 @@
 // ***************************************************************
 // CUDA BackendOpSlot dispatcher registrations for the indexing domain.
 
+#include <cmath>
+#include "ops/composite/index_bounds.h"
 #include "ops/dispatch_common.h"
+#include "ops/fast_direct_exec.h"
+#include "runtime/cuda_fast_ops.h"
 
 namespace jittor {
 
@@ -13,22 +17,206 @@ namespace {
 
 using namespace cuda_dispatch;
 
+#if defined(IS_CUDA) && !defined(IS_COREX)
+static inline int direct_emb_dtype_id(NanoString dt) {
+    if (dt == ns_float32) return 0;
+    if (dt == ns_float16) return 1;
+    if (dt == ns_bfloat16) return 2;
+    return -1;
+}
+#endif
+
 PyObject* cuda_dispatch_embedding(PyObject* const* args, Py_ssize_t nargs) {
     if (nargs < 2 || nargs > 6) return nullptr;
     VarHolder* w = check_cuda_vh(args[0], kDtypeFloat3);
     VarHolder* idx = check_cuda_vh(args[1], kDtypeInt32_64);
     if (!w || !idx || !same_cuda_device(w->var, idx->var)) return nullptr;
+    if (w->var->shape.size() != 2) return nullptr;
     int64 padding_idx = -1;
     bool has_max_norm = false;
     double max_norm = 0.0, norm_type = 2.0;
     if (nargs >= 3 && !parse_int64(args[2], padding_idx)) return nullptr;
     if (nargs >= 4 && !parse_bool(args[3], has_max_norm)) return nullptr;
-    if (has_max_norm) return nullptr;
     if (nargs >= 5 && !parse_double(args[4], max_norm)) return nullptr;
     if (nargs >= 6 && !parse_double(args[5], norm_type)) return nullptr;
+
     static auto ctor = op_constructor<VarPtr, Var*, Var*, int64, bool, float, float>("fast_embedding");
+
+#if defined(IS_CUDA) && !defined(IS_COREX)
+    if (!has_max_norm) {
+        Var* wv = nullptr;
+        Var* iv = nullptr;
+        DirectExecTarget tgt;
+        DirectExecOptions opts;
+        opts.allow_empty = true;
+        if (can_direct_exec_cuda(args[0], args[1], wv, iv, tgt, opts)) {
+            const int dt = direct_emb_dtype_id(wv->dtype());
+            if (dt >= 0 && wv->shape.size() == 2
+                    && (iv->dtype() == ns_int32 || iv->dtype() == ns_int64)
+                    && (iv->num == 0 || wv->shape[0] > 0)) {
+                NanoVector oshape = iv->shape;
+                oshape.push_back(wv->shape[1]);
+                const int idx_is_i64 = (iv->dtype() == ns_int64) ? 1 : 0;
+                PyObject* res = run_direct_cuda_single(
+                        tgt, oshape, wv->dtype(),
+                        [&](Var* out, DirectExecCudaScope& sc) -> bool {
+                            if (iv->num > 0) {
+                                IndexFault* fault = device_index_fault();
+                                sc.arm_launch();
+                                cuda_fast_embedding(
+                                    wv->mem_ptr, iv->mem_ptr, out->mem_ptr, nullptr,
+                                    wv->shape[0], wv->shape[1], iv->num, idx_is_i64,
+                                    0, 0.0f, static_cast<float>(norm_type), dt, fault);
+                            }
+                            return true;
+                        });
+                    if (res || PyErr_Occurred()) return res;
+            }
+        }
+        return wrap_one(ctor(w->grad_input(), idx->grad_input(), padding_idx,
+                             false, 0.0f, static_cast<float>(norm_type)));
+    }
+
+    // Tracked single-path in-place max_norm renorm + lookup:
+    // Only mutate `w` directly when `w` is an already-materialized contiguous
+    // leaf with zero pending graph consumers and zero view/alias sharing.
+    if (!std::isfinite(max_norm) || max_norm < 0.0 || std::isnan(norm_type))
+        return nullptr;
+    auto weight_inplace_safe = [](VarHolder* wh, Var* wv) -> bool {
+        if (!wh || !wv || wh->var != wv) return false;
+        if (wh->view || wh->views || wv->is_sharing()
+                || atomic_load_acquire_ptr(&wv->share_next) != nullptr
+                || !wv->_outputs.empty())
+            return false;
+        if (wv->autograd_alias) {
+            const auto& alias = wv->autograd_alias;
+            if (alias->source || alias->custom_backward_view || alias->stale_unrecorded_view())
+                return false;
+        }
+        return true;
+    };
+
+    // Case 1: no_grad / non-trainable weight -> ONE fused direct-exec scope
+    // (validate + O(V/32 + n_idx + n_unique * D) renorm + gather), then record_inplace_write().
+    {
+        Var* wv = nullptr;
+        Var* iv = nullptr;
+        DirectExecTarget tgt;
+        DirectExecOptions opts;
+        opts.allow_empty = true;
+        if (can_direct_exec_cuda(args[0], args[1], wv, iv, tgt, opts)
+                && weight_inplace_safe(w, wv)) {
+            const int dt = direct_emb_dtype_id(wv->dtype());
+            EmbeddingRenormLayout layout{};
+            const bool need_renorm = (iv->num > 0 && wv->shape[1] > 0);
+            if (dt >= 0 && wv->shape.size() == 2
+                    && (iv->dtype() == ns_int32 || iv->dtype() == ns_int64)
+                    && (iv->num == 0 || wv->shape[0] > 0)
+                    && (!need_renorm || cuda_fast_embedding_renorm_layout(wv->shape[0], iv->num, layout))) {
+                const size_t tmp_bytes = need_renorm ? layout.total_bytes : 0u;
+                NanoVector oshape = iv->shape;
+                oshape.push_back(wv->shape[1]);
+                const int idx_is_i64 = (iv->dtype() == ns_int64) ? 1 : 0;
+                VarPtr out;
+                bool ok = false;
+                {
+                    DirectExecCudaScope sc(tgt);
+                    if (sc.ready()) {
+                        VarPtr tmp_out = sc.alloc_var(oshape, wv->dtype(), false);
+                        if (need_renorm) {
+                            Allocator* alloc = get_allocator(Device{BackendId::Cuda, sc.device_id()}, false);
+                            Allocation scratch(alloc, tmp_bytes);
+                            IndexFault* fault = device_index_fault();
+                            sc.arm_launch();
+                            cuda_fast_embedding(
+                                wv->mem_ptr, iv->mem_ptr, tmp_out->mem_ptr,
+                                static_cast<uint8_t*>(scratch.ptr),
+                                wv->shape[0], wv->shape[1], iv->num, idx_is_i64,
+                                1, static_cast<float>(max_norm), static_cast<float>(norm_type),
+                                dt, fault);
+                        } else if (iv->num > 0) {
+                            IndexFault* fault = device_index_fault();
+                            sc.arm_launch();
+                            cuda_fast_embedding(
+                                wv->mem_ptr, iv->mem_ptr, tmp_out->mem_ptr, nullptr,
+                                wv->shape[0], 0, iv->num, idx_is_i64,
+                                0, 0.0f, static_cast<float>(norm_type), dt, fault);
+                        }
+                        sc.complete();
+                        out = move(tmp_out);
+                        ok = true;
+                    }
+                }
+                if (ok) {
+                    w->record_inplace_write();
+                    return wrap_direct_cuda_var(move(out));
+                }
+            }
+        }
+    }
+
+    // Case 2: trainable leaf weight in grad mode -> eager tracked
+    // O(V/32 + n_idx + n_unique * D) renorm in-place, record_inplace_write()
+    // to bump _version, then differentiable FastEmbeddingOp lookup (has_max_norm=false).
+    {
+        Var* wv = nullptr;
+        Var* iv = nullptr;
+        DirectExecTarget tgt;
+        DirectExecOptions opts;
+        opts.allow_empty = true;
+        opts.check_autograd = false;
+        if (can_direct_exec_cuda(args[0], args[1], wv, iv, tgt, opts)
+                && weight_inplace_safe(w, wv)) {
+            const int dt = direct_emb_dtype_id(wv->dtype());
+            EmbeddingRenormLayout layout{};
+            const bool need_renorm = (iv->num > 0 && wv->shape[1] > 0);
+            if (dt >= 0 && wv->shape.size() == 2
+                    && (iv->dtype() == ns_int32 || iv->dtype() == ns_int64)
+                    && (iv->num == 0 || wv->shape[0] > 0)
+                    && (!need_renorm || cuda_fast_embedding_renorm_layout(wv->shape[0], iv->num, layout))) {
+                const size_t tmp_bytes = need_renorm ? layout.total_bytes : 0u;
+                const int idx_is_i64 = (iv->dtype() == ns_int64) ? 1 : 0;
+                bool ok = false;
+                {
+                    DirectExecCudaScope sc(tgt);
+                    if (sc.ready()) {
+                        if (need_renorm) {
+                            Allocator* alloc = get_allocator(Device{BackendId::Cuda, sc.device_id()}, false);
+                            Allocation scratch(alloc, tmp_bytes);
+                            IndexFault* fault = device_index_fault();
+                            sc.arm_launch();
+                            cuda_fast_embedding(
+                                wv->mem_ptr, iv->mem_ptr, nullptr,
+                                static_cast<uint8_t*>(scratch.ptr),
+                                wv->shape[0], wv->shape[1], iv->num, idx_is_i64,
+                                1, static_cast<float>(max_norm), static_cast<float>(norm_type),
+                                dt, fault);
+                        } else if (iv->num > 0) {
+                            IndexFault* fault = device_index_fault();
+                            sc.arm_launch();
+                            cuda_fast_embedding(
+                                wv->mem_ptr, iv->mem_ptr, nullptr, nullptr,
+                                wv->shape[0], 0, iv->num, idx_is_i64,
+                                0, 0.0f, static_cast<float>(norm_type), dt, fault);
+                        }
+                        sc.complete();
+                        ok = true;
+                    }
+                }
+                if (ok) {
+                    w->record_inplace_write();
+                    return wrap_one(ctor(w->grad_input(), idx->grad_input(), padding_idx,
+                                         false, 0.0f, static_cast<float>(norm_type)));
+                }
+            }
+        }
+    }
+    return nullptr;
+#else
+    if (has_max_norm) return nullptr;
     return wrap_one(ctor(w->grad_input(), idx->grad_input(), padding_idx,
-                         has_max_norm, static_cast<float>(max_norm), static_cast<float>(norm_type)));
+                         false, 0.0f, static_cast<float>(norm_type)));
+#endif
 }
 
 PyObject* cuda_dispatch_gather(PyObject* const* args, Py_ssize_t nargs) {
