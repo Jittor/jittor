@@ -4109,4 +4109,293 @@ void cuda_fast_fused_adamw(
     checkCudaErrors(cudaGetLastError());
 }
 
+
+// Structural scans. A transition (a,v) maps h to a*h+v. Composition is
+// ordered: the right operand is encountered later, even on reverse scans.
+namespace structural_scan {
+
+template<class T> struct State { T a, v; };
+template<class T> struct Tile {
+    State<T> aggregate, prefix;
+    unsigned status;
+};
+enum { Invalid, Aggregate, Prefix };
+
+template<class T, bool Affine>
+struct Monoid {
+    int kind;
+    using S = State<T>;
+
+    __device__ __forceinline__ S identity() const {
+        T v = kind == 1 ? 1 : 0;
+        if constexpr (std::is_integral<T>::value) {
+            if (kind == 2) v = sizeof(T) == 4 ? INT_MIN : LLONG_MIN;
+            if (kind == 3) v = sizeof(T) == 4 ? INT_MAX : LLONG_MAX;
+        } else {
+            if (kind == 2) v = -CUDART_INF;
+            if (kind == 3) v = CUDART_INF;
+        }
+        return {1, v};
+    }
+
+    __device__ __forceinline__ S join(S l, S r) const {
+        if constexpr (Affine) return {r.a * l.a, r.a * l.v + r.v};
+        if constexpr (std::is_integral<T>::value) {
+            using U = typename std::make_unsigned<T>::type;
+            if (kind == 0) return {1, T(U(l.v) + U(r.v))};
+            if (kind == 1) return {1, T(U(l.v) * U(r.v))};
+        } else {
+            if (kind == 0) return {1, l.v + r.v};
+            if (kind == 1) return {1, l.v * r.v};
+            if (isnan(r.v)) return r;
+        }
+        return (kind == 2 ? r.v >= l.v : r.v <= l.v) ? r : l;
+    }
+
+    __device__ __forceinline__ S warp(S s, int lane) const {
+        #pragma unroll
+        for (int delta = 1; delta < 32; delta *= 2) {
+            S left = {__shfl_up_sync(~0u, s.a, delta), __shfl_up_sync(~0u, s.v, delta)};
+            if (lane >= delta) s = join(left, s);
+        }
+        return s;
+    }
+
+    // Publish immutable aggregates before looking back. Readers can pass
+    // multiple unfinished predecessors and stop at the first ready prefix.
+    // The status word synchronizes both payloads at device scope.
+    __device__ __forceinline__ S lookback(Tile<T>* p, int tile, int64_t stride, S total) const {
+        S carry = identity();
+        if (tile) {
+            p->aggregate = total;
+            __threadfence();
+            atomicExch(&p->status, Aggregate);
+            for (auto* q = p - stride;; q -= stride) {
+                unsigned status;
+                do { status = atomicAdd(&q->status, 0u); } while (status == Invalid);
+                __threadfence();
+                carry = join(status == Prefix ? q->prefix : q->aggregate, carry);
+                if (status == Prefix) break;
+            }
+        }
+        p->prefix = join(carry, total);
+        __threadfence();
+        atomicExch(&p->status, Prefix);
+        return carry;
+    }
+};
+
+template<class V, class T>
+struct Codec {
+    bool bf16;
+    __device__ __forceinline__ T read(V x) const {
+        if constexpr (sizeof(V) == 2)
+            return bf16 ? bf16_bits_to_f32(x) : fp16_bits_to_f32(x);
+        else return x;
+    }
+    __device__ __forceinline__ V write(T x) const {
+        if constexpr (sizeof(V) == 2)
+            return bf16 ? f32_to_bf16_bits(x) : f32_to_fp16_bits(x);
+        else return x;
+    }
+};
+
+template<class V, class T, bool Affine>
+__global__ void scan_warp(const V* x, const V* b, V* y, int64_t rows, int n,
+                          Monoid<T, Affine> op, Codec<V,T> cv, bool rev, bool excl) {
+    int lane = threadIdx.x & 31;
+    int64_t row = int64_t(blockIdx.x) * 8 + (threadIdx.x >> 5);
+    if (row >= rows) return;
+    int64_t i = row * n + (rev ? n - 1 - lane : lane);
+    State<T> s = op.identity();
+    if (lane < n) {
+        if constexpr (Affine)
+            s = {rev && !lane ? T(0) : cv.read(x[i + int(rev)]), cv.read(b[i])};
+        else s.v = cv.read(x[i]);
+    }
+    s = op.warp(s, lane);
+    T prev = __shfl_up_sync(~0u, s.v, 1);
+    if (lane < n) y[i] = cv.write(excl ? (lane ? prev : op.identity().v) : s.v);
+}
+
+// Cooperative 128-bit I/O across D for aligned [B,L,D] tiles, or across
+// time for [B,D,L]. Partial tiles use predicated scalar transfers.
+template<bool Store, int Width, class V>
+__device__ __forceinline__ void transfer(V* global, V* local, int64_t stride,
+                                           int valid, int cols) {
+    constexpr int pack = 16 / sizeof(V);
+    if (cols == Width && is_aligned16(global) && (Width == 2048 || stride % pack == 0)
+            && valid % pack == 0) {
+        for (int k = threadIdx.x * pack; k < valid; k += 256 * pack) {
+            auto* g = reinterpret_cast<uint4*>(global + (k / Width) * stride + k % Width);
+            auto* s = reinterpret_cast<uint4*>(local + k);
+            if constexpr (Store) *g = *s;
+            else *s = *g;
+        }
+    } else {
+        for (int k = threadIdx.x; k < valid; k += 256) {
+            if (k % Width >= cols) continue;
+            auto* g = global + (k / Width) * stride + k % Width;
+            if constexpr (Store) *g = local[k];
+            else local[k] = *g;
+        }
+    }
+}
+
+template<class V, class T, bool Affine, bool Strided>
+__global__ void scan_tile(V* x, V* b, V* y, unsigned* counter, int64_t rows,
+                          int64_t n, int64_t inner, Monoid<T, Affine> op,
+                          Codec<V,T> cv, bool rev, bool excl) {
+    constexpr int width = Strided ? 32 : 2048;
+    constexpr int steps = Strided ? 64 : 2048;
+    using S = State<T>;
+    __shared__ __align__(16) V input[2048], bias[Affine ? 2048 : 1];
+    __shared__ S sums[Strided ? 256 : 8], carry[Strided ? 32 : 1];
+    __shared__ unsigned task;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    // Assign tickets to resident blocks, so waiting on an earlier tile
+    // can never depend on scheduling a block that has not started.
+    if (!tid) task = counter ? atomicAdd(counter, 1u) : blockIdx.x;
+    __syncthreads();
+    const int64_t groups = Strided ? (inner + 31) / 32 : 1;
+    const int64_t tasks = (rows / inner) * groups;
+    const int tile = task / tasks;
+    const int64_t batch = (task % tasks) / groups;
+    const int64_t d = (task % groups) * 32;
+    const int cols = Strided ? int(min(int64_t(32), inner - d)) : width;
+    const int64_t start = int64_t(tile) * steps;
+    const int count = int(min(int64_t(steps), n - start));
+    const int64_t base = (batch * n + (rev ? n - start - count : start)) * inner + d;
+    const int valid = count * (Strided ? 32 : 1);
+    int a_valid = valid - (Affine && rev && !tile ? (Strided ? 32 : 1) : 0);
+    transfer<false, width>(x + base + (Affine && rev ? inner : 0), input, inner, a_valid, cols);
+    if constexpr (Affine) transfer<false, width>(b + base, bias, inner, valid, cols);
+    __syncthreads();
+
+    S values[8], total = op.identity();
+    const int first = (Strided ? warp : tid) * 8;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        int t = first + j;
+        int k = rev ? count - 1 - t : t;
+        if constexpr (Strided) k = k * 32 + lane;
+        S v = op.identity();
+        if (t < count && lane < cols) {
+            if constexpr (Affine)
+                v = {k < a_valid ? cv.read(input[k]) : T(0), cv.read(bias[k])};
+            else v.v = cv.read(input[k]);
+        }
+        values[j] = total;
+        total = op.join(total, v);
+        if (!excl) values[j] = total;
+    }
+
+    S before = op.identity();
+    if constexpr (Strided) {
+        // One warp per eight consecutive steps. Scan the eight warp
+        // aggregates independently for all 32 channels.
+        sums[tid] = total;
+        __syncthreads();
+        #pragma unroll
+        for (int delta = 1; delta < 8; delta *= 2) {
+            if (warp >= delta) total = op.join(sums[tid - delta*32], total);
+            __syncthreads();
+            sums[tid] = total;
+            __syncthreads();
+        }
+        if (warp) before = sums[tid - 32];
+    } else {
+        S w = op.warp(total, lane);
+        if (lane == 31) sums[warp] = w;
+        before = {__shfl_up_sync(~0u, w.a, 1), __shfl_up_sync(~0u, w.v, 1)};
+        if (!lane) before = op.identity();
+        __syncthreads();
+        if (!warp) {
+            S z = op.warp(lane < 8 ? sums[lane] : op.identity(), lane);
+            if (lane < 8) sums[lane] = z;
+        }
+        __syncthreads();
+        if (warp) before = op.join(sums[warp - 1], before);
+    }
+    if (counter) {
+        if (!warp && lane < (Strided ? cols : 1)) {
+            auto* desc = reinterpret_cast<Tile<T>*>(counter + 4);
+            int64_t row = batch * inner + d + lane;
+            carry[lane] = op.lookback(desc + tile * rows + row, tile, rows,
+                                      sums[Strided ? 224 + lane : 7]);
+        }
+        __syncthreads();
+        before = op.join(carry[Strided && lane < cols ? lane : 0], before);
+    }
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        int t = first + j;
+        int k = rev ? count - 1 - t : t;
+        if constexpr (Strided) k = k * 32 + lane;
+        if (t < count && lane < cols) input[k] = cv.write(op.join(before, values[j]).v);
+    }
+    __syncthreads();
+    transfer<true, width>(y + base, input, inner, valid, cols);
+}
+
+template<class V, class T, bool Affine>
+void launch(V* x, V* b, V* y, void* scratch, int64_t outer, int64_t n,
+            int64_t inner, int dtype, int kind, bool rev, bool excl) {
+    Monoid<T, Affine> op{kind};
+    Codec<V,T> cv{dtype == 2};
+    auto stream = fast_ops_stream();
+    auto* ticket = static_cast<unsigned*>(scratch);
+    int64_t rows = outer * inner;
+    if (inner == 1 && n <= 32) {
+        scan_warp<<<(rows + 7)/8, 256, 0, stream>>>(x, b, y, rows, int(n), op, cv, rev, excl);
+    } else if (inner == 1) {
+        int64_t blocks = rows * ((n + 2047) / 2048);
+        scan_tile<V,T,Affine,false><<<blocks, 256, 0, stream>>>(
+            x, b, y, ticket, rows, n, inner, op, cv, rev, excl);
+    } else {
+        int64_t blocks = outer * ((inner + 31)/32) * ((n + 63)/64);
+        scan_tile<V,T,Affine,true><<<blocks, 256, 0, stream>>>(
+            x, b, y, ticket, rows, n, inner, op, cv, rev, excl);
+    }
+}
+
+} // namespace structural_scan
+
+size_t cuda_scan_workspace(int64_t outer, int64_t n, int64_t inner, int dtype, int) {
+    const int steps = inner == 1 ? 2048 : 64;
+    int64_t tiles = (n + steps - 1) / steps;
+    if (tiles <= 1) return 0;
+    size_t bytes = dtype >= 4 ? sizeof(structural_scan::Tile<double>)
+                              : sizeof(structural_scan::Tile<float>);
+    return 16 + bytes * outer * inner * tiles;
+}
+
+void cuda_associative_scan(const void* x, const void* b, void* y, void* scratch,
+                           int64_t outer, int64_t n, int64_t inner,
+                           int dtype, int kind, bool rev, bool excl) {
+    size_t bytes = cuda_scan_workspace(outer, n, inner, dtype, kind);
+    if (bytes) checkCudaErrors(cudaMemsetAsync(scratch, 0, bytes, fast_ops_stream()));
+    auto dispatch = [&](auto storage, auto acc) {
+        using V = decltype(storage);
+        using T = decltype(acc);
+        auto* in = static_cast<V*>(const_cast<void*>(x));
+        auto* bias = static_cast<V*>(const_cast<void*>(b));
+        auto* out = static_cast<V*>(y);
+        if constexpr (std::is_floating_point<T>::value) {
+            if (b) return structural_scan::launch<V,T,true>(
+                in, bias, out, scratch, outer, n, inner, dtype, kind, rev, excl);
+        }
+        structural_scan::launch<V,T,false>(
+            in, bias, out, scratch, outer, n, inner, dtype, kind, rev, excl);
+    };
+    switch (dtype) {
+        case 0: dispatch(0.f, 0.f); break;
+        case 1: case 2: dispatch(uint16_t(0), 0.f); break;
+        case 3: dispatch(0, 0); break;
+        case 4: dispatch(0LL, 0LL); break;
+        case 5: dispatch(0., 0.); break;
+    }
+    checkCudaErrors(cudaGetLastError());
+}
+
 } // namespace jittor

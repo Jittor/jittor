@@ -152,6 +152,7 @@ from ._core.flags import _core_flags
 _publish(globals(), _core_api, _core_api.__all__)
 from ._core.code_compile import CompiledCudaKernel, compile_code, compile_cuda_kernel
 import jittor.ops as ops
+from .ops.scan_ops import affine_scan, associative_scan, selective_scan_affine
 from .backends.cuda.kernels.misc import tensor_ops as _cuda_tensor_kernels
 from .tools.benchmarking import BenchmarkResult, benchmark
 
@@ -381,6 +382,7 @@ _env_report.report(core, LOG)
 
 
 _ROOT_EXPORTS = (
+    "affine_scan", "associative_scan", "selective_scan_affine",
     "LOG", "__version__", "attention", "autograd", "baddbmm", "bmm",
     "bmm_transpose", "cat", "compile_code", "compile_cuda_kernel",
     "compile_custom_op", "compile_custom_ops",

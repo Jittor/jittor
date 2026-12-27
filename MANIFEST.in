@@ -1928,6 +1928,8 @@ include src/ops/reindex_op.h
 include src/ops/reindex_reduce_op.cc
 include src/ops/reindex_reduce_op.h
 include src/ops/rocm_rotary_fusion.h
+include src/ops/scan_op.cc
+include src/ops/scan_op.h
 include src/ops/ternary_op.cc
 include src/ops/ternary_op.h
 include src/ops/ternary_op.jit.cc
