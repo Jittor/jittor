@@ -16,7 +16,9 @@ import jittor as jt
 from jittor._core.dtypes import dtype_name as _dtype_name
 from jittor._core.flags import _stop_grad_outputs
 from jittor._runtime.backend_libraries import library_resource
-from jittor._runtime.dispatch import optional_kernel
+from jittor._runtime.dispatch import backend_op, optional_kernel
+
+_BACKEND_GROUP_NORM = backend_op('group_norm')
 from jittor.nn.functional._layout import channels_last_source, channels_last_view, records_no_grad
 from jittor.nn.functional.activation import offer_activation
 
@@ -2257,6 +2259,24 @@ def _supports_group_norm(x, num_groups, weight, bias, eps):
     return True
 
 
+def _offer_group_norm_silu(out, x, groups, weight, bias, eps):
+    """Only a pending GroupNorm can be replaced by its fused SiLU variant."""
+    operands = tuple(v for v in (x, weight, bias) if isinstance(v, jt.Var))
+    versions = tuple((v.id, v._saved_storage_version()) for v in operands)
+    shape, dtype = tuple(x.shape), _dtype_name(x.dtype)
+
+    def fuse_activation(act):
+        if act != "silu":
+            return None
+        if tuple((v.id, v._saved_storage_version()) for v in operands) != versions:
+            return None
+        if tuple(x.shape) != shape or _dtype_name(x.dtype) != dtype:
+            return None
+        return _BACKEND_GROUP_NORM(x, groups, weight, bias, eps, 1)
+
+    offer_activation(out, fuse_activation)
+
+
 @optional_kernel("nn.group_norm", ("cuda", "rocm_legacy", "corex_legacy"),
                  dtypes=("float32", "float16", "bfloat16"),
                  supports=_supports_group_norm)
@@ -2279,6 +2299,12 @@ def _group_norm_cuda(x, num_groups, weight, bias, eps):
             nhwc = _group_norm_nhwc_training(source, num_groups, weight, bias, eps)
             if nhwc is not None:
                 return nhwc
+    if not jt.flags.amp_reg:
+        fast = _BACKEND_GROUP_NORM(x, int(num_groups), weight, bias, float(eps), 0)
+        if fast is not None:
+            if not fast.is_finished:
+                _offer_group_norm_silu(fast, x, int(num_groups), weight, bias, float(eps))
+            return fast
     batch, channels = shape[0], shape[1]
     spatial = math.prod(shape[2:]) if len(shape) > 2 else 1
     num_groups = int(num_groups)

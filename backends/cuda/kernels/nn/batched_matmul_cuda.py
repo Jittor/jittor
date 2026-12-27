@@ -377,6 +377,20 @@ def lookup_pending_bmm_nt(var):
 
 def lookup_pending_bmm_nn(var):
     """Return operands of a pending a @ b product with unit scale."""
+    # The native torch.bmm shortcut constructs the cuBLAS node directly,
+    # without passing through tiny_batched_matmul. Recover only plain NN
+    # products and never replace a registered but invalidated version.
+    entry = _PENDING_BMM_NN.get(var.var_ptr)
+    if ((entry is None or entry[0] != var.id) and not var.is_finished
+            and var.ndim == 3 and _dtype_name(var.dtype) == "float32"
+            and var._producer_is_plain_bmm()):
+        inputs = var._inputs()
+        if len(inputs) == 2:
+            a, b = inputs
+            if (a.ndim == b.ndim == 3 and a._storage_is_contiguous()
+                    and b._storage_is_contiguous() and a.shape[0] == b.shape[0]
+                    and tuple(var.shape) == (a.shape[0], a.shape[1], b.shape[2])):
+                _record_pending_bmm(_PENDING_BMM_NN, var, a, b)
     return _pending_bmm_operands(_PENDING_BMM_NN, var)
 
 

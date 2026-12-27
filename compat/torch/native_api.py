@@ -96,6 +96,11 @@ _NATIVE_MODULE_NAMES = {
 }
 
 
+_PLAIN_SCALAR_TYPES = frozenset((int, float, bool, str, type(None)))
+def _is_plain_arg(value):
+    return type(value) in (tuple, list) and len(value) <= 8 and all(type(e) in _PLAIN_SCALAR_TYPES for e in value)
+
+
 def _first_tensor(values, var_type):
     for value in values:
         if isinstance(value, var_type):
@@ -138,6 +143,7 @@ class NativeOperation:
                 kind = 200 + self._eager_binary_id
         self._fast_op_kind = kind
         self._is_atan2_hypot = name in ("atan2", "arctan2", "hypot")
+        self._is_plain_kwargs = self._is_plain and name not in ("unsqueeze", "gather", "atan2", "arctan2", "hypot")
         self.__name__ = self.__qualname__ = name.replace(".", "_")
         self.__module__ = __name__
         self.__doc__ = "Native %s under the active Torch frontend policy." % name
@@ -226,9 +232,9 @@ class NativeOperation:
             plain_types = frozenset((tensor_type, state.get("Parameter"), jittor_mod.Var, int, float, bool, str, type(None)))
             state["_plain_arg_types"] = plain_types
         n_args = len(args)
-        if (type(args[0]) not in plain_types if (not kwargs and n_args == 1) else
-                (type(args[0]) not in plain_types or type(args[1]) not in plain_types) if (not kwargs and n_args == 2) else
-                (any(type(a) not in plain_types for a in args) or (bool(kwargs) and any(type(v) not in plain_types for v in kwargs.values())))):
+        if ((type(args[0]) not in plain_types and not _is_plain_arg(args[0])) if (not kwargs and n_args == 1) else
+                ((type(args[0]) not in plain_types and not _is_plain_arg(args[0])) or (type(args[1]) not in plain_types and not _is_plain_arg(args[1]))) if (not kwargs and n_args == 2) else
+                (any(type(a) not in plain_types and not _is_plain_arg(a) for a in args) or (bool(kwargs) and any(type(v) not in plain_types and not _is_plain_arg(v) for v in kwargs.values())))):
             from .wrapper_subclass import dispatch_torch_function, dispatch_torch_dispatch
             handled, res = dispatch_torch_function(self, args, kwargs)
             if handled:
@@ -239,27 +245,29 @@ class NativeOperation:
                 if handled:
                     return res
         implementation = state["native_torch_operations"][self._operation_key]
-        if self._is_plain and not kwargs and out_target is None:
-            if self._operation_key == "gather" and n_args == 3:
-                native = getattr(implementation, "_native_gather", None)
-                if native is not None and _ordinary_gather_context():
-                    result = native(*args, tensor_type)
-                    if result is not NotImplemented:
-                        return result
-            if self._operation_key == "matmul" and n_args == 2:
-                direct = getattr(implementation, "_frontend_batched_matmul", None)
-                if direct is not None:
-                    value = direct(*args, tensor_type)
-                    if value is not None:
-                        return value
+        if self._is_plain and out_target is None and (
+                not kwargs or (self._is_plain_kwargs and "input" not in kwargs and "out" not in kwargs)):
+            if not kwargs:
+                if self._operation_key == "gather" and n_args == 3:
+                    native = getattr(implementation, "_native_gather", None)
+                    if native is not None and _ordinary_gather_context():
+                        result = native(*args, tensor_type)
+                        if result is not NotImplemented:
+                            return result
+                elif self._operation_key == "matmul" and n_args == 2:
+                    direct = getattr(implementation, "_frontend_batched_matmul", None)
+                    if direct is not None:
+                        value = direct(*args, tensor_type)
+                        if value is not None:
+                            return value
             nv = context.native_backend.Var
             source = (args[0] if (n_args and isinstance(args[0], nv)) else
                       args[1] if (n_args > 1 and isinstance(args[1], nv)) else
-                      next((v for v in args[2:] if isinstance(v, nv)), None))
+                      _first_tensor(args, nv))
             with tensor_frontend(tensor_type, like=source, default_placement=False):
                 if isinstance(implementation, type) and issubclass(implementation, context.native_backend.Function):
                     implementation = implementation()
-                return implementation(*args)
+                return implementation(*args, **kwargs) if kwargs else implementation(*args)
         if kwargs and self._operation_key in ("unsqueeze", "pow", "rsqrt", "sqrt"):
             from .installers.tensor.method_api import _normalize_native_op_kwargs
             args, kwargs, out_target = _normalize_native_op_kwargs(

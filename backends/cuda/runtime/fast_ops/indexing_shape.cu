@@ -132,69 +132,286 @@ __device__ __forceinline__ void atomic_add_elem(void* base, int64_t idx, float d
     }
 }
 
-// ---- Embedding (+ optional max_norm renorm) ----
+// ---- Embedding (+ O(V/32 + n_idx + n_unique * D) bitset-compacted vectorized max_norm renorm) ----
 template <typename IdxT>
-__global__ void k_emb_mark_used(
-    const IdxT* __restrict__ idx, uint8_t* __restrict__ used,
-    int64_t n_idx, int64_t V
+__global__ __launch_bounds__(256) void k_emb_validate_bounds(
+    const IdxT* __restrict__ idx, int64_t n_idx, int64_t V, IndexFault* fault
 ) {
     for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
          i < n_idx;
          i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
         int64_t r = static_cast<int64_t>(idx[i]);
-        if (r >= 0 && r < V) used[r] = 1u;
+        if (r < 0 || r >= V) {
+            if (fault) {
+                if (atomicCAS(&fault->claimed, 0, 1) == 0) {
+                    fault->index = r;
+                    fault->size = V;
+                    __threadfence_system();
+                    fault->dim = 0;
+                    __threadfence_system();
+                }
+            } else {
+                printf("index %lld is out of bounds for dimension 0 with size %lld\n",
+                       (long long)r, (long long)V);
+            }
+            __trap();
+            return;
+        }
     }
 }
 
-template <int DTYPE>
-__global__ void k_emb_renorm_warp(
-    void* __restrict__ weight, const uint8_t* __restrict__ used,
-    int64_t V, int64_t D, float max_norm, float norm_type
+template <typename IdxT, typename UniqueRowT>
+__global__ __launch_bounds__(256) void k_emb_validate_and_collect_unique(
+    const IdxT* __restrict__ idx,
+    uint32_t* __restrict__ n_unique,
+    uint32_t* __restrict__ bitset,
+    UniqueRowT* __restrict__ unique_rows,
+    int64_t n_idx, int64_t V, IndexFault* fault
 ) {
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < n_idx;
+         i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+        int64_t r = static_cast<int64_t>(idx[i]);
+        if (r < 0 || r >= V) {
+            if (fault) {
+                if (atomicCAS(&fault->claimed, 0, 1) == 0) {
+                    fault->index = r;
+                    fault->size = V;
+                    __threadfence_system();
+                    fault->dim = 0;
+                    __threadfence_system();
+                }
+            } else {
+                printf("index %lld is out of bounds for dimension 0 with size %lld\n",
+                       (long long)r, (long long)V);
+            }
+            __trap();
+            return;
+        }
+        uint64_t ur = static_cast<uint64_t>(r);
+        uint32_t bit = 1u << (ur & 31u);
+        uint32_t old = atomicOr(&bitset[ur >> 5], bit);
+        if ((old & bit) == 0u) {
+            uint32_t pos = atomicAdd(n_unique, 1u);
+            unique_rows[pos] = static_cast<UniqueRowT>(r);
+        }
+    }
+}
+
+__device__ __forceinline__ float emb_norm_accum_val(float v, float norm_type, int norm_mode) {
+    // norm_mode: 0 -> L2, 1 -> L1, 2 -> L0, 3 -> +inf, 4 -> -inf, 5 -> general p
+    if (norm_mode == 0) return v * v;
+    if (norm_mode == 1) return ::fabsf(v);
+    if (norm_mode == 2) return (v != 0.0f) ? 1.0f : 0.0f;
+    if (norm_mode == 3 || norm_mode == 4) return ::fabsf(v);
+    return ::powf(::fabsf(v), norm_type);
+}
+
+__device__ __forceinline__ float emb_norm_finalize(float acc, float norm_type, int norm_mode) {
+    if (norm_mode == 0) {
+        acc = warp_allsum_f32(acc);
+        return ::sqrtf(acc);
+    }
+    if (norm_mode == 1 || norm_mode == 2) {
+        return warp_allsum_f32(acc);
+    }
+    if (norm_mode == 3) {
+        return warp_allmax_nan_f32(acc);
+    }
+    if (norm_mode == 4) {
+        return warp_allmin_nan_f32(acc);
+    }
+    acc = warp_allsum_f32(acc);
+    return ::powf(acc, 1.0f / norm_type);
+}
+
+// Fast 1-pass register-cached vectorized renorm for aligned D <= 512 (1 load + 1 store per row).
+template <int DTYPE, typename UniqueRowT>
+__global__ __launch_bounds__(256) void k_emb_renorm_unique_vec16(
+    void* __restrict__ weight,
+    const uint32_t* __restrict__ n_unique_ptr,
+    const UniqueRowT* __restrict__ unique_rows,
+    int64_t D, float max_norm, float norm_type, int norm_mode
+) {
+    const uint32_t total_u = *n_unique_ptr;
     const int wid = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int wpb = blockDim.x >> 5;
-    const int64_t total_w = static_cast<int64_t>(gridDim.x) * wpb;
-    for (int64_t row = static_cast<int64_t>(blockIdx.x) * wpb + wid; row < V; row += total_w) {
-        if (!used[row]) continue;
-        const int64_t base = row * D;
-        float acc = 0.0f;
-        if (norm_type == 2.0f) {
-            for (int64_t c = lane; c < D; c += 32) {
-                float v = load_elem_f32<DTYPE>(weight, base + c);
-                acc += v * v;
-            }
-            acc = warp_allsum_f32(acc);
-            float norm = ::sqrtf(acc);
-            if (norm > max_norm) {
-                float scale = max_norm / (norm + 1e-7f);
-                for (int64_t c = lane; c < D; c += 32) {
-                    store_elem_f32<DTYPE>(weight, base + c, load_elem_f32<DTYPE>(weight, base + c) * scale);
+    const uint32_t total_w = static_cast<uint32_t>(gridDim.x) * static_cast<uint32_t>(wpb);
+    const uint32_t start_w = static_cast<uint32_t>(blockIdx.x) * static_cast<uint32_t>(wpb) + static_cast<uint32_t>(wid);
+
+    if constexpr (DTYPE == 0) {
+        const int64_t D4 = D >> 2;
+        float4* w4 = static_cast<float4*>(weight);
+        for (uint32_t u = start_w; u < total_u; u += total_w) {
+            int64_t row = static_cast<int64_t>(unique_rows[u]);
+            float4* rptr = w4 + row * D4;
+            float4 buf[4];
+            float acc = (norm_mode == 4) ? CUDART_INF_F : 0.0f;
+            int n_load = 0;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                int64_t c4 = lane + (j << 5);
+                if (c4 < D4) {
+                    float4 v4 = rptr[c4];
+                    buf[j] = v4;
+                    ++n_load;
+                    float a0 = emb_norm_accum_val(v4.x, norm_type, norm_mode);
+                    float a1 = emb_norm_accum_val(v4.y, norm_type, norm_mode);
+                    float a2 = emb_norm_accum_val(v4.z, norm_type, norm_mode);
+                    float a3 = emb_norm_accum_val(v4.w, norm_type, norm_mode);
+                    if (norm_mode == 3) {
+                        acc = (isnan(acc) || isnan(a0)) ? CUDART_NAN_F : fmaxf(acc, a0);
+                        acc = (isnan(acc) || isnan(a1)) ? CUDART_NAN_F : fmaxf(acc, a1);
+                        acc = (isnan(acc) || isnan(a2)) ? CUDART_NAN_F : fmaxf(acc, a2);
+                        acc = (isnan(acc) || isnan(a3)) ? CUDART_NAN_F : fmaxf(acc, a3);
+                    } else if (norm_mode == 4) {
+                        acc = (isnan(acc) || isnan(a0)) ? CUDART_NAN_F : fminf(acc, a0);
+                        acc = (isnan(acc) || isnan(a1)) ? CUDART_NAN_F : fminf(acc, a1);
+                        acc = (isnan(acc) || isnan(a2)) ? CUDART_NAN_F : fminf(acc, a2);
+                        acc = (isnan(acc) || isnan(a3)) ? CUDART_NAN_F : fminf(acc, a3);
+                    } else {
+                        acc += a0 + a1 + a2 + a3;
+                    }
                 }
             }
-        } else {
-            for (int64_t c = lane; c < D; c += 32) {
-                float v = ::fabsf(load_elem_f32<DTYPE>(weight, base + c));
-                acc += (norm_type == 1.0f) ? v : ::powf(v, norm_type);
-            }
-            acc = warp_allsum_f32(acc);
-            float norm = (norm_type == 1.0f) ? acc : ::powf(acc, 1.0f / norm_type);
+            float norm = emb_norm_finalize(acc, norm_type, norm_mode);
             if (norm > max_norm) {
-                float scale = max_norm / (norm + 1e-7f);
-                for (int64_t c = lane; c < D; c += 32) {
-                    store_elem_f32<DTYPE>(weight, base + c, load_elem_f32<DTYPE>(weight, base + c) * scale);
+                float scale = max_norm / fmaxf(norm, 1e-7f);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    if (j < n_load) {
+                        float4 v4 = buf[j];
+                        v4.x *= scale;
+                        v4.y *= scale;
+                        v4.z *= scale;
+                        v4.w *= scale;
+                        rptr[lane + (j << 5)] = v4;
+                    }
+                }
+            }
+        }
+    } else {
+        constexpr bool IS_BF16 = (DTYPE == 2);
+        const int64_t D8 = D >> 3;
+        uint4* w8 = static_cast<uint4*>(weight);
+        for (uint32_t u = start_w; u < total_u; u += total_w) {
+            int64_t row = static_cast<int64_t>(unique_rows[u]);
+            uint4* rptr = w8 + row * D8;
+            float fbuf[2][8];
+            float acc = (norm_mode == 4) ? CUDART_INF_F : 0.0f;
+            int n_load = 0;
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                int64_t c8 = lane + (j << 5);
+                if (c8 < D8) {
+                    uint4 raw = rptr[c8];
+                    unpack_pair_16f<IS_BF16>(raw.x, fbuf[j][0], fbuf[j][1]);
+                    unpack_pair_16f<IS_BF16>(raw.y, fbuf[j][2], fbuf[j][3]);
+                    unpack_pair_16f<IS_BF16>(raw.z, fbuf[j][4], fbuf[j][5]);
+                    unpack_pair_16f<IS_BF16>(raw.w, fbuf[j][6], fbuf[j][7]);
+                    ++n_load;
+                    #pragma unroll
+                    for (int k = 0; k < 8; ++k) {
+                        float av = emb_norm_accum_val(fbuf[j][k], norm_type, norm_mode);
+                        if (norm_mode == 3) {
+                            acc = (isnan(acc) || isnan(av)) ? CUDART_NAN_F : fmaxf(acc, av);
+                        } else if (norm_mode == 4) {
+                            acc = (isnan(acc) || isnan(av)) ? CUDART_NAN_F : fminf(acc, av);
+                        } else {
+                            acc += av;
+                        }
+                    }
+                }
+            }
+            float norm = emb_norm_finalize(acc, norm_type, norm_mode);
+            if (norm > max_norm) {
+                float scale = max_norm / fmaxf(norm, 1e-7f);
+                #pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    if (j < n_load) {
+                        uint4 out_v;
+                        out_v.x = pack_pair_16f<IS_BF16>(fbuf[j][0] * scale, fbuf[j][1] * scale);
+                        out_v.y = pack_pair_16f<IS_BF16>(fbuf[j][2] * scale, fbuf[j][3] * scale);
+                        out_v.z = pack_pair_16f<IS_BF16>(fbuf[j][4] * scale, fbuf[j][5] * scale);
+                        out_v.w = pack_pair_16f<IS_BF16>(fbuf[j][6] * scale, fbuf[j][7] * scale);
+                        rptr[lane + (j << 5)] = out_v;
+                    }
                 }
             }
         }
     }
 }
 
+template <int DTYPE, typename UniqueRowT>
+__global__ __launch_bounds__(256) void k_emb_renorm_unique_general(
+    void* __restrict__ weight,
+    const uint32_t* __restrict__ n_unique_ptr,
+    const UniqueRowT* __restrict__ unique_rows,
+    int64_t D, float max_norm, float norm_type, int norm_mode
+) {
+    const uint32_t total_u = *n_unique_ptr;
+    const int wid = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int wpb = blockDim.x >> 5;
+    const uint32_t total_w = static_cast<uint32_t>(gridDim.x) * static_cast<uint32_t>(wpb);
+    const uint32_t start_w = static_cast<uint32_t>(blockIdx.x) * static_cast<uint32_t>(wpb) + static_cast<uint32_t>(wid);
+
+    for (uint32_t u = start_w; u < total_u; u += total_w) {
+        int64_t row = static_cast<int64_t>(unique_rows[u]);
+        const int64_t base = row * D;
+        float acc = (norm_mode == 4) ? CUDART_INF_F : 0.0f;
+        for (int64_t c = lane; c < D; c += 32) {
+            float v = load_elem_f32<DTYPE>(weight, base + c);
+            float av = emb_norm_accum_val(v, norm_type, norm_mode);
+            if (norm_mode == 3) {
+                acc = (isnan(acc) || isnan(av)) ? CUDART_NAN_F : fmaxf(acc, av);
+            } else if (norm_mode == 4) {
+                acc = (isnan(acc) || isnan(av)) ? CUDART_NAN_F : fminf(acc, av);
+            } else {
+                acc += av;
+            }
+        }
+        float norm = emb_norm_finalize(acc, norm_type, norm_mode);
+        if (norm > max_norm) {
+            float scale = max_norm / fmaxf(norm, 1e-7f);
+            for (int64_t c = lane; c < D; c += 32) {
+                store_elem_f32<DTYPE>(weight, base + c, load_elem_f32<DTYPE>(weight, base + c) * scale);
+            }
+        }
+    }
+}
+
 template <typename ElemT, typename IdxT>
-__global__ void k_emb_gather(
+__global__ __launch_bounds__(256) void k_emb_gather(
     const ElemT* __restrict__ weight, const IdxT* __restrict__ idx,
-    ElemT* __restrict__ out, int64_t V, int64_t D, int64_t n_idx, IndexFault* fault
+    ElemT* __restrict__ out, int64_t V, int64_t D, int64_t n_idx,
+    FastDivmod d_dm, int use_u32, IndexFault* fault
 ) {
     const int64_t total = n_idx * D;
+    if (use_u32) {
+        const uint32_t tot32 = static_cast<uint32_t>(total);
+        for (uint32_t pos = blockIdx.x * blockDim.x + threadIdx.x;
+             pos < tot32;
+             pos += gridDim.x * blockDim.x) {
+            uint32_t col = 0u;
+            uint32_t row = fast_divmod_u32(pos, d_dm, col);
+            int64_t r = static_cast<int64_t>(idx[row]);
+            if (r < 0 || r >= V) {
+                if (fault && atomicCAS(&fault->claimed, 0, 1) == 0) {
+                    fault->index = r;
+                    fault->size = V;
+                    __threadfence_system();
+                    fault->dim = 0;
+                    __threadfence_system();
+                }
+                __trap();
+                return;
+            }
+            out[pos] = weight[r * D + static_cast<int64_t>(col)];
+        }
+        return;
+    }
     for (int64_t pos = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
          pos < total;
          pos += static_cast<int64_t>(gridDim.x) * blockDim.x) {
@@ -217,11 +434,35 @@ __global__ void k_emb_gather(
 }
 
 template <typename IdxT>
-__global__ void k_emb_gather_vec16(
+__global__ __launch_bounds__(256) void k_emb_gather_vec16(
     const int4* __restrict__ weight, const IdxT* __restrict__ idx,
-    int4* __restrict__ out, int64_t V, int64_t D16, int64_t n_idx, IndexFault* fault
+    int4* __restrict__ out, int64_t V, int64_t D16, int64_t n_idx,
+    FastDivmod d16_dm, int use_u32, IndexFault* fault
 ) {
     const int64_t total = n_idx * D16;
+    if (use_u32) {
+        const uint32_t tot32 = static_cast<uint32_t>(total);
+        for (uint32_t pos = blockIdx.x * blockDim.x + threadIdx.x;
+             pos < tot32;
+             pos += gridDim.x * blockDim.x) {
+            uint32_t col = 0u;
+            uint32_t row = fast_divmod_u32(pos, d16_dm, col);
+            int64_t r = static_cast<int64_t>(idx[row]);
+            if (r < 0 || r >= V) {
+                if (fault && atomicCAS(&fault->claimed, 0, 1) == 0) {
+                    fault->index = r;
+                    fault->size = V;
+                    __threadfence_system();
+                    fault->dim = 0;
+                    __threadfence_system();
+                }
+                __trap();
+                return;
+            }
+            out[pos] = weight[r * D16 + static_cast<int64_t>(col)];
+        }
+        return;
+    }
     for (int64_t pos = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
          pos < total;
          pos += static_cast<int64_t>(gridDim.x) * blockDim.x) {
@@ -2822,7 +3063,46 @@ __global__ __launch_bounds__(256) void k_index_add_strided_16f_edge_t(
 
 // ---- Flip, Roll, Triu/Tril 16f, Trace, Diag, Diagonal, Repeat ----
 template <typename T>
-__global__ void k_flip_1d_t(
+__global__ __launch_bounds__(256) void k_flip_1d_lastdim_t(
+    const T* __restrict__ xp, T* __restrict__ out,
+    int64_t outer, int64_t dim_size, int64_t tiles_per_row
+) {
+    __shared__ T s_tile[256];
+    const int tid = threadIdx.x;
+    for (int64_t o = blockIdx.y; o < outer; o += gridDim.y) {
+        const int64_t row_off = o * dim_size;
+        for (int64_t tile = blockIdx.x; tile < tiles_per_row; tile += gridDim.x) {
+            const int64_t col = tile << 8;
+            const int64_t rem = dim_size - col;
+            const int tile_len = static_cast<int>(rem < 256 ? rem : 256);
+            const int64_t src_start = dim_size - col - static_cast<int64_t>(tile_len);
+            if (tid < tile_len) s_tile[tid] = xp[row_off + src_start + tid];
+            __syncthreads();
+            if (tid < tile_len) out[row_off + col + tid] = s_tile[tile_len - 1 - tid];
+            __syncthreads();
+        }
+    }
+}
+
+template <typename T>
+__global__ __launch_bounds__(256) void k_flip_1d_u32_t(
+    const T* __restrict__ xp, T* __restrict__ out,
+    uint32_t total, uint32_t di, uint32_t dim_size, uint32_t inner,
+    FastDivmod di_dm, FastDivmod inner_dm
+) {
+    const uint32_t dm1 = dim_size - 1u;
+    for (uint32_t pos = blockIdx.x * blockDim.x + threadIdx.x;
+         pos < total;
+         pos += gridDim.x * blockDim.x) {
+        uint32_t rem = 0u, inn = 0u;
+        uint32_t o = fast_divmod_u32(pos, di_dm, rem);
+        uint32_t d = fast_divmod_u32(rem, inner_dm, inn);
+        out[pos] = xp[o * di + (dm1 - d) * inner + inn];
+    }
+}
+
+template <typename T>
+__global__ __launch_bounds__(256, 1) void k_flip_1d_t(
     const T* __restrict__ xp, T* __restrict__ out,
     int64_t outer, int64_t dim_size, int64_t inner
 ) {
@@ -2840,7 +3120,43 @@ __global__ void k_flip_1d_t(
 }
 
 template <typename T>
-__global__ void k_roll_1d_t(
+__global__ __launch_bounds__(256) void k_roll_1d_lastdim_t(
+    const T* __restrict__ xp, T* __restrict__ out,
+    int64_t outer, int64_t dim_size, int64_t norm_shift, int64_t tiles_per_row
+) {
+    const int tid = threadIdx.x;
+    for (int64_t o = blockIdx.y; o < outer; o += gridDim.y) {
+        const int64_t row_off = o * dim_size;
+        for (int64_t tile = blockIdx.x; tile < tiles_per_row; tile += gridDim.x) {
+            const int64_t d = (tile << 8) + tid;
+            if (d < dim_size) {
+                int64_t src_d = d - norm_shift;
+                if (src_d < 0) src_d += dim_size;
+                out[row_off + d] = xp[row_off + src_d];
+            }
+        }
+    }
+}
+
+template <typename T>
+__global__ __launch_bounds__(256) void k_roll_1d_u32_t(
+    const T* __restrict__ xp, T* __restrict__ out,
+    uint32_t total, uint32_t di, uint32_t dim_size, uint32_t inner, uint32_t norm_shift,
+    FastDivmod di_dm, FastDivmod inner_dm
+) {
+    for (uint32_t pos = blockIdx.x * blockDim.x + threadIdx.x;
+         pos < total;
+         pos += gridDim.x * blockDim.x) {
+        uint32_t rem = 0u, inn = 0u;
+        uint32_t o = fast_divmod_u32(pos, di_dm, rem);
+        uint32_t d = fast_divmod_u32(rem, inner_dm, inn);
+        uint32_t src_d = (d >= norm_shift) ? (d - norm_shift) : (d + dim_size - norm_shift);
+        out[pos] = xp[o * di + src_d * inner + inn];
+    }
+}
+
+template <typename T>
+__global__ __launch_bounds__(256, 1) void k_roll_1d_t(
     const T* __restrict__ xp, T* __restrict__ out,
     int64_t outer, int64_t dim_size, int64_t inner, int64_t norm_shift
 ) {
@@ -2859,20 +3175,137 @@ __global__ void k_roll_1d_t(
     }
 }
 
-__global__ void k_triu_tril_u16(
+__global__ __launch_bounds__(256) void k_triu_tril_u16_vec8(
+    const uint4* __restrict__ xp, uint4* __restrict__ yp,
+    int64_t batch, int64_t rows, int64_t cols8, int64_t diagonal, int is_lower
+) {
+    const int64_t mat8 = rows * cols8;
+    for (int64_t b = blockIdx.z; b < batch; b += gridDim.z) {
+        const int64_t b_off = b * mat8;
+        for (int64_t r = blockIdx.y; r < rows; r += gridDim.y) {
+            const int64_t row_off = b_off + r * cols8;
+            const int64_t bound = r + diagonal;
+            for (int64_t c8 = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+                 c8 < cols8;
+                 c8 += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+                const int64_t c0 = c8 << 3;
+                if (is_lower) {
+                    if (c0 + 7 <= bound) {
+                        yp[row_off + c8] = xp[row_off + c8];
+                    } else if (c0 > bound) {
+                        yp[row_off + c8] = make_uint4(0u, 0u, 0u, 0u);
+                    } else {
+                        uint4 v = xp[row_off + c8];
+                        uint16_t* lane = reinterpret_cast<uint16_t*>(&v);
+                        #pragma unroll
+                        for (int k = 0; k < 8; ++k) {
+                            if (c0 + k > bound) lane[k] = 0u;
+                        }
+                        yp[row_off + c8] = v;
+                    }
+                } else {
+                    if (c0 >= bound) {
+                        yp[row_off + c8] = xp[row_off + c8];
+                    } else if (c0 + 7 < bound) {
+                        yp[row_off + c8] = make_uint4(0u, 0u, 0u, 0u);
+                    } else {
+                        uint4 v = xp[row_off + c8];
+                        uint16_t* lane = reinterpret_cast<uint16_t*>(&v);
+                        #pragma unroll
+                        for (int k = 0; k < 8; ++k) {
+                            if (c0 + k < bound) lane[k] = 0u;
+                        }
+                        yp[row_off + c8] = v;
+                    }
+                }
+            }
+        }
+    }
+}
+
+__global__ __launch_bounds__(256) void k_triu_tril_u16(
     const uint16_t* __restrict__ xp, uint16_t* __restrict__ yp,
     int64_t batch, int64_t rows, int64_t cols, int64_t diagonal, int is_lower
 ) {
-    int64_t mat = rows * cols;
-    int64_t total = batch * mat;
-    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-         idx < total;
-         idx += static_cast<int64_t>(gridDim.x) * blockDim.x) {
-        int64_t rem = idx % mat;
-        int64_t r = rem / cols;
-        int64_t c = rem - r * cols;
-        bool keep = is_lower ? (c <= r + diagonal) : (c >= r + diagonal);
-        yp[idx] = keep ? xp[idx] : static_cast<uint16_t>(0);
+    const int64_t mat = rows * cols;
+    for (int64_t b = blockIdx.z; b < batch; b += gridDim.z) {
+        const int64_t b_off = b * mat;
+        for (int64_t r = blockIdx.y; r < rows; r += gridDim.y) {
+            const int64_t row_off = b_off + r * cols;
+            const int64_t bound = r + diagonal;
+            for (int64_t c = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+                 c < cols;
+                 c += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+                bool keep = is_lower ? (c <= bound) : (c >= bound);
+                yp[row_off + c] = keep ? xp[row_off + c] : static_cast<uint16_t>(0);
+            }
+        }
+    }
+}
+
+__global__ __launch_bounds__(256) void k_triu_tril_u32_vec4(
+    const uint4* __restrict__ xp, uint4* __restrict__ yp,
+    int64_t batch, int64_t rows, int64_t cols4, int64_t diagonal, int is_lower
+) {
+    const int64_t mat4 = rows * cols4;
+    for (int64_t b = blockIdx.z; b < batch; b += gridDim.z) {
+        const int64_t b_off = b * mat4;
+        for (int64_t r = blockIdx.y; r < rows; r += gridDim.y) {
+            const int64_t row_off = b_off + r * cols4;
+            const int64_t bound = r + diagonal;
+            for (int64_t c4 = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+                 c4 < cols4;
+                 c4 += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+                const int64_t c0 = c4 << 2;
+                if (is_lower) {
+                    if (c0 + 3 <= bound) {
+                        yp[row_off + c4] = xp[row_off + c4];
+                    } else if (c0 > bound) {
+                        yp[row_off + c4] = make_uint4(0u, 0u, 0u, 0u);
+                    } else {
+                        uint4 v = xp[row_off + c4];
+                        if (c0 + 0 > bound) v.x = 0u;
+                        if (c0 + 1 > bound) v.y = 0u;
+                        if (c0 + 2 > bound) v.z = 0u;
+                        if (c0 + 3 > bound) v.w = 0u;
+                        yp[row_off + c4] = v;
+                    }
+                } else {
+                    if (c0 >= bound) {
+                        yp[row_off + c4] = xp[row_off + c4];
+                    } else if (c0 + 3 < bound) {
+                        yp[row_off + c4] = make_uint4(0u, 0u, 0u, 0u);
+                    } else {
+                        uint4 v = xp[row_off + c4];
+                        if (c0 + 0 < bound) v.x = 0u;
+                        if (c0 + 1 < bound) v.y = 0u;
+                        if (c0 + 2 < bound) v.z = 0u;
+                        if (c0 + 3 < bound) v.w = 0u;
+                        yp[row_off + c4] = v;
+                    }
+                }
+            }
+        }
+    }
+}
+
+__global__ __launch_bounds__(256) void k_triu_tril_u32(
+    const uint32_t* __restrict__ xp, uint32_t* __restrict__ yp,
+    int64_t batch, int64_t rows, int64_t cols, int64_t diagonal, int is_lower
+) {
+    const int64_t mat = rows * cols;
+    for (int64_t b = blockIdx.z; b < batch; b += gridDim.z) {
+        const int64_t b_off = b * mat;
+        for (int64_t r = blockIdx.y; r < rows; r += gridDim.y) {
+            const int64_t row_off = b_off + r * cols;
+            const int64_t bound = r + diagonal;
+            for (int64_t c = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+                 c < cols;
+                 c += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+                bool keep = is_lower ? (c <= bound) : (c >= bound);
+                yp[row_off + c] = keep ? xp[row_off + c] : 0u;
+            }
+        }
     }
 }
 
@@ -3192,27 +3625,72 @@ __global__ void k_mv_warp_t(
 }
 
 template <int DTYPE>
-__global__ void k_cross_inner1_t(
+__global__ __launch_bounds__(256) void k_cross_inner1_t(
     const void* __restrict__ a, const void* __restrict__ b, void* __restrict__ out, int64_t outer
 ) {
-    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-         i < outer;
-         i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
-        int64_t base = i * 3;
-        float a0 = load_elem_f32<DTYPE>(a, base), a1 = load_elem_f32<DTYPE>(a, base + 1), a2 = load_elem_f32<DTYPE>(a, base + 2);
-        float b0 = load_elem_f32<DTYPE>(b, base), b1 = load_elem_f32<DTYPE>(b, base + 1), b2 = load_elem_f32<DTYPE>(b, base + 2);
-        store_elem_f32<DTYPE>(out, base,     a1 * b2 - a2 * b1);
-        store_elem_f32<DTYPE>(out, base + 1, a2 * b0 - a0 * b2);
-        store_elem_f32<DTYPE>(out, base + 2, a0 * b1 - a1 * b0);
+    __shared__ uint16_t sa[768];
+    __shared__ uint16_t sb[768];
+    const auto* ap = static_cast<const uint16_t*>(a);
+    const auto* bp = static_cast<const uint16_t*>(b);
+    auto* op = static_cast<uint16_t*>(out);
+    const int tid = threadIdx.x;
+    const int64_t n_tiles = (outer + 255) >> 8;
+    for (int64_t tile = blockIdx.x; tile < n_tiles; tile += gridDim.x) {
+        const int64_t vec_base = tile << 8;
+        const int64_t rem_vec = outer - vec_base;
+        const int n_vec = static_cast<int>(rem_vec < 256 ? rem_vec : 256);
+        const int n_elem = n_vec * 3;
+        const int64_t elem_base = vec_base * 3;
+        for (int j = tid; j < n_elem; j += 256) {
+            sa[j] = ap[elem_base + j];
+            sb[j] = bp[elem_base + j];
+        }
+        __syncthreads();
+        if (tid < n_vec) {
+            const int t3 = tid * 3;
+            float a0 = (DTYPE == 2) ? bf16_bits_to_f32(sa[t3])     : fp16_bits_to_f32(sa[t3]);
+            float a1 = (DTYPE == 2) ? bf16_bits_to_f32(sa[t3 + 1]) : fp16_bits_to_f32(sa[t3 + 1]);
+            float a2 = (DTYPE == 2) ? bf16_bits_to_f32(sa[t3 + 2]) : fp16_bits_to_f32(sa[t3 + 2]);
+            float b0 = (DTYPE == 2) ? bf16_bits_to_f32(sb[t3])     : fp16_bits_to_f32(sb[t3]);
+            float b1 = (DTYPE == 2) ? bf16_bits_to_f32(sb[t3 + 1]) : fp16_bits_to_f32(sb[t3 + 1]);
+            float b2 = (DTYPE == 2) ? bf16_bits_to_f32(sb[t3 + 2]) : fp16_bits_to_f32(sb[t3 + 2]);
+            float r0 = a1 * b2 - a2 * b1;
+            float r1 = a2 * b0 - a0 * b2;
+            float r2 = a0 * b1 - a1 * b0;
+            sa[t3]     = (DTYPE == 2) ? f32_to_bf16_bits(r0) : f32_to_fp16_bits(r0);
+            sa[t3 + 1] = (DTYPE == 2) ? f32_to_bf16_bits(r1) : f32_to_fp16_bits(r1);
+            sa[t3 + 2] = (DTYPE == 2) ? f32_to_bf16_bits(r2) : f32_to_fp16_bits(r2);
+        }
+        __syncthreads();
+        for (int j = tid; j < n_elem; j += 256) {
+            op[elem_base + j] = sa[j];
+        }
+        __syncthreads();
     }
 }
 
 template <int DTYPE>
-__global__ void k_cross_strided_t(
+__global__ __launch_bounds__(256) void k_cross_strided_t(
     const void* __restrict__ a, const void* __restrict__ b, void* __restrict__ out,
-    int64_t outer, int64_t inner
+    int64_t outer, int64_t inner, FastDivmod inner_dm, int use_u32
 ) {
-    int64_t total = outer * inner;
+    const int64_t total = outer * inner;
+    if (use_u32) {
+        const uint32_t tot32 = static_cast<uint32_t>(total);
+        for (uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+             idx < tot32;
+             idx += gridDim.x * blockDim.x) {
+            uint32_t ii = 0u;
+            uint32_t o = fast_divmod_u32(idx, inner_dm, ii);
+            int64_t base = static_cast<int64_t>(o) * 3 * inner + static_cast<int64_t>(ii);
+            float a0 = load_elem_f32<DTYPE>(a, base), a1 = load_elem_f32<DTYPE>(a, base + inner), a2 = load_elem_f32<DTYPE>(a, base + 2 * inner);
+            float b0 = load_elem_f32<DTYPE>(b, base), b1 = load_elem_f32<DTYPE>(b, base + inner), b2 = load_elem_f32<DTYPE>(b, base + 2 * inner);
+            store_elem_f32<DTYPE>(out, base,             a1 * b2 - a2 * b1);
+            store_elem_f32<DTYPE>(out, base + inner,     a2 * b0 - a0 * b2);
+            store_elem_f32<DTYPE>(out, base + 2 * inner, a0 * b1 - a1 * b0);
+        }
+        return;
+    }
     for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
          idx < total;
          idx += static_cast<int64_t>(gridDim.x) * blockDim.x) {
@@ -3227,6 +3705,84 @@ __global__ void k_cross_strided_t(
     }
 }
 
+// ---- Generalized N-D Fancy 2D Gather: out[k, ...] = x[idx0[k], idx1[k], ...] ----
+__device__ __forceinline__ int64_t load_fancy_idx(const void* p, int64_t k, int is_i64) {
+    return is_i64 ? static_cast<const int64_t*>(p)[k]
+                  : static_cast<int64_t>(static_cast<const int32_t*>(p)[k]);
+}
+
+template <typename T, bool HasFault>
+__global__ __launch_bounds__(256) void k_gather_fancy2d_inner1_t(
+    const T* __restrict__ x,
+    const void* __restrict__ idx0, const void* __restrict__ idx1,
+    T* __restrict__ out,
+    int64_t dim0, int64_t dim1, int64_t n_idx,
+    int idx0_is_i64, int idx1_is_i64, IndexFault* fault
+) {
+    for (int64_t k = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         k < n_idx;
+         k += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+        int64_t r0 = fast_bounded_index<HasFault>(load_fancy_idx(idx0, k, idx0_is_i64), dim0, 0, fault);
+        int64_t r1 = fast_bounded_index<HasFault>(load_fancy_idx(idx1, k, idx1_is_i64), dim1, 1, fault);
+        out[k] = x[r0 * dim1 + r1];
+    }
+}
+
+template <typename T, bool HasFault>
+__global__ __launch_bounds__(256) void k_gather_fancy2d_u32_t(
+    const T* __restrict__ x,
+    const void* __restrict__ idx0, const void* __restrict__ idx1,
+    T* __restrict__ out,
+    int64_t dim0, int64_t dim1, uint32_t total, uint32_t inner, FastDivmod inner_dm,
+    int idx0_is_i64, int idx1_is_i64, IndexFault* fault
+) {
+    for (uint32_t pos = blockIdx.x * blockDim.x + threadIdx.x;
+         pos < total;
+         pos += gridDim.x * blockDim.x) {
+        uint32_t c = 0u;
+        uint32_t k = fast_divmod_u32(pos, inner_dm, c);
+        int64_t r0 = fast_bounded_index<HasFault>(load_fancy_idx(idx0, static_cast<int64_t>(k), idx0_is_i64), dim0, 0, fault);
+        int64_t r1 = fast_bounded_index<HasFault>(load_fancy_idx(idx1, static_cast<int64_t>(k), idx1_is_i64), dim1, 1, fault);
+        out[pos] = x[(r0 * dim1 + r1) * static_cast<int64_t>(inner) + static_cast<int64_t>(c)];
+    }
+}
+
+template <typename T, bool HasFault>
+__global__ __launch_bounds__(256, 1) void k_gather_fancy2d_i64_t(
+    const T* __restrict__ x,
+    const void* __restrict__ idx0, const void* __restrict__ idx1,
+    T* __restrict__ out,
+    int64_t dim0, int64_t dim1, int64_t n_idx, int64_t inner,
+    int idx0_is_i64, int idx1_is_i64, IndexFault* fault
+) {
+    const int64_t total = n_idx * inner;
+    for (int64_t pos = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         pos < total;
+         pos += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+        int64_t k = pos / inner;
+        int64_t c = pos - k * inner;
+        int64_t r0 = fast_bounded_index<HasFault>(load_fancy_idx(idx0, k, idx0_is_i64), dim0, 0, fault);
+        int64_t r1 = fast_bounded_index<HasFault>(load_fancy_idx(idx1, k, idx1_is_i64), dim1, 1, fault);
+        out[pos] = x[(r0 * dim1 + r1) * inner + c];
+    }
+}
+
+template <bool HasFault>
+__global__ __launch_bounds__(256) void k_flatten_fancy2d_idx(
+    const void* __restrict__ idx0, const void* __restrict__ idx1,
+    int64_t* __restrict__ out_flat,
+    int64_t dim0, int64_t dim1, int64_t n_idx,
+    int idx0_is_i64, int idx1_is_i64, IndexFault* fault
+) {
+    for (int64_t k = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         k < n_idx;
+         k += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+        int64_t r0 = fast_bounded_index<HasFault>(load_fancy_idx(idx0, k, idx0_is_i64), dim0, 0, fault);
+        int64_t r1 = fast_bounded_index<HasFault>(load_fancy_idx(idx1, k, idx1_is_i64), dim1, 1, fault);
+        if (out_flat) out_flat[k] = r0 * dim1 + r1;
+    }
+}
+
 } // anonymous namespace
 
 void cuda_fast_embedding(
@@ -3234,32 +3790,88 @@ void cuda_fast_embedding(
     int64_t V, int64_t D, int64_t n_idx, int idx_is_i64,
     int has_max_norm, float max_norm, float norm_type, int dtype_id, IndexFault* fault
 ) {
-    if (V <= 0 || D <= 0 || n_idx <= 0) return;
-    if (has_max_norm && used_buf) {
-        checkCudaErrors(cudaMemsetAsync(used_buf, 0, static_cast<size_t>(V), fast_ops_stream()));
-        if (idx_is_i64) k_emb_mark_used<int64_t><<<grid_blocks(n_idx), 256, 0, fast_ops_stream()>>>(static_cast<const int64_t*>(indices), used_buf, n_idx, V);
-        else            k_emb_mark_used<int32_t><<<grid_blocks(n_idx), 256, 0, fast_ops_stream()>>>(static_cast<const int32_t*>(indices), used_buf, n_idx, V);
-        int rblocks = static_cast<int>(std::min<int64_t>((V + 7) / 8, 65535));
-        if (rblocks < 1) rblocks = 1;
-        if (dtype_id == 0)      k_emb_renorm_warp<0><<<rblocks, 256, 0, fast_ops_stream()>>>(weight, used_buf, V, D, max_norm, norm_type);
-        else if (dtype_id == 1) k_emb_renorm_warp<1><<<rblocks, 256, 0, fast_ops_stream()>>>(weight, used_buf, V, D, max_norm, norm_type);
-        else if (dtype_id == 2) k_emb_renorm_warp<2><<<rblocks, 256, 0, fast_ops_stream()>>>(weight, used_buf, V, D, max_norm, norm_type);
+    if (n_idx <= 0) return;
+    cudaStream_t stream = fast_ops_stream();
+    if (D <= 0 || V <= 0) {
+        if (idx_is_i64) {
+            k_emb_validate_bounds<int64_t><<<grid_blocks(n_idx), 256, 0, stream>>>(
+                static_cast<const int64_t*>(indices), n_idx, V, fault);
+        } else {
+            k_emb_validate_bounds<int32_t><<<grid_blocks(n_idx), 256, 0, stream>>>(
+                static_cast<const int32_t*>(indices), n_idx, V, fault);
+        }
+        checkCudaErrors(cudaGetLastError());
+        return;
     }
     int elem_bytes = (dtype_id == 0) ? 4 : 2;
     int64_t row_bytes = D * elem_bytes;
-    if ((row_bytes & 15) == 0 && is_aligned16(weight) && is_aligned16(out)) {
-        int64_t D16 = row_bytes >> 4;
-        int blocks = grid_blocks(n_idx * D16);
-        if (idx_is_i64) k_emb_gather_vec16<int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int4*>(weight), static_cast<const int64_t*>(indices), static_cast<int4*>(out), V, D16, n_idx, fault);
-        else            k_emb_gather_vec16<int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const int4*>(weight), static_cast<const int32_t*>(indices), static_cast<int4*>(out), V, D16, n_idx, fault);
-    } else if (elem_bytes == 4) {
-        int blocks = grid_blocks(n_idx * D);
-        if (idx_is_i64) k_emb_gather<uint32_t, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint32_t*>(weight), static_cast<const int64_t*>(indices), static_cast<uint32_t*>(out), V, D, n_idx, fault);
-        else            k_emb_gather<uint32_t, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint32_t*>(weight), static_cast<const int32_t*>(indices), static_cast<uint32_t*>(out), V, D, n_idx, fault);
-    } else {
-        int blocks = grid_blocks(n_idx * D);
-        if (idx_is_i64) k_emb_gather<uint16_t, int64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint16_t*>(weight), static_cast<const int64_t*>(indices), static_cast<uint16_t*>(out), V, D, n_idx, fault);
-        else            k_emb_gather<uint16_t, int32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint16_t*>(weight), static_cast<const int32_t*>(indices), static_cast<uint16_t*>(out), V, D, n_idx, fault);
+
+    if (has_max_norm && used_buf) {
+        int norm_mode = 5;
+        if (norm_type == 2.0f) norm_mode = 0;
+        else if (norm_type == 1.0f) norm_mode = 1;
+        else if (norm_type == 0.0f) norm_mode = 2;
+        else if (std::isinf(norm_type)) norm_mode = (norm_type > 0.0f) ? 3 : 4;
+
+        EmbeddingRenormLayout layout;
+        if (!cuda_fast_embedding_renorm_layout(V, n_idx, layout)) return;
+        uint32_t* d_n_unique = reinterpret_cast<uint32_t*>(used_buf);
+        uint32_t* d_bitset = reinterpret_cast<uint32_t*>(used_buf + 256u);
+        void* d_unique_rows = used_buf + layout.row_list_offset;
+
+        checkCudaErrors(cudaMemsetAsync(used_buf, 0, 256u + layout.bitset_bytes, stream));
+
+        int64_t max_u = std::min<int64_t>(V, n_idx);
+        int rblocks = static_cast<int>(std::min<int64_t>((max_u + 7) / 8, 65535));
+        if (rblocks < 1) rblocks = 1;
+        bool vec16_ok = (D <= 512 && (row_bytes & 15) == 0 && is_aligned16(weight));
+
+        auto launch_renorm = [&](auto row_tag) {
+            using RowT = decltype(row_tag);
+            RowT* urows = static_cast<RowT*>(d_unique_rows);
+            if (idx_is_i64) {
+                k_emb_validate_and_collect_unique<int64_t, RowT><<<grid_blocks(n_idx), 256, 0, stream>>>(
+                    static_cast<const int64_t*>(indices), d_n_unique, d_bitset, urows, n_idx, V, fault);
+            } else {
+                k_emb_validate_and_collect_unique<int32_t, RowT><<<grid_blocks(n_idx), 256, 0, stream>>>(
+                    static_cast<const int32_t*>(indices), d_n_unique, d_bitset, urows, n_idx, V, fault);
+            }
+            if (vec16_ok) {
+                if (dtype_id == 0)      k_emb_renorm_unique_vec16<0, RowT><<<rblocks, 256, 0, stream>>>(weight, d_n_unique, urows, D, max_norm, norm_type, norm_mode);
+                else if (dtype_id == 1) k_emb_renorm_unique_vec16<1, RowT><<<rblocks, 256, 0, stream>>>(weight, d_n_unique, urows, D, max_norm, norm_type, norm_mode);
+                else if (dtype_id == 2) k_emb_renorm_unique_vec16<2, RowT><<<rblocks, 256, 0, stream>>>(weight, d_n_unique, urows, D, max_norm, norm_type, norm_mode);
+            } else {
+                if (dtype_id == 0)      k_emb_renorm_unique_general<0, RowT><<<rblocks, 256, 0, stream>>>(weight, d_n_unique, urows, D, max_norm, norm_type, norm_mode);
+                else if (dtype_id == 1) k_emb_renorm_unique_general<1, RowT><<<rblocks, 256, 0, stream>>>(weight, d_n_unique, urows, D, max_norm, norm_type, norm_mode);
+                else if (dtype_id == 2) k_emb_renorm_unique_general<2, RowT><<<rblocks, 256, 0, stream>>>(weight, d_n_unique, urows, D, max_norm, norm_type, norm_mode);
+            }
+        };
+        if (V <= 0x7fffffffLL) launch_renorm(uint32_t{});
+        else                   launch_renorm(int64_t{});
+    }
+
+    if (out != nullptr) {
+        if ((row_bytes & 15) == 0 && is_aligned16(weight) && is_aligned16(out)) {
+            int64_t D16 = row_bytes >> 4;
+            int64_t total = n_idx * D16;
+            int blocks = grid_blocks(total);
+            bool fast_u32 = (total <= 0x7fffffffLL && D16 >= 1 && D16 <= 0x7fffffffLL);
+            FastDivmod dm = fast_u32 ? make_fast_divmod(static_cast<uint32_t>(D16)) : FastDivmod{1u, 0u, 0u};
+            if (idx_is_i64) k_emb_gather_vec16<int64_t><<<blocks, 256, 0, stream>>>(static_cast<const int4*>(weight), static_cast<const int64_t*>(indices), static_cast<int4*>(out), V, D16, n_idx, dm, fast_u32 ? 1 : 0, fault);
+            else            k_emb_gather_vec16<int32_t><<<blocks, 256, 0, stream>>>(static_cast<const int4*>(weight), static_cast<const int32_t*>(indices), static_cast<int4*>(out), V, D16, n_idx, dm, fast_u32 ? 1 : 0, fault);
+        } else {
+            int64_t total = n_idx * D;
+            int blocks = grid_blocks(total);
+            bool fast_u32 = (total <= 0x7fffffffLL && D >= 1 && D <= 0x7fffffffLL);
+            FastDivmod dm = fast_u32 ? make_fast_divmod(static_cast<uint32_t>(D)) : FastDivmod{1u, 0u, 0u};
+            if (elem_bytes == 4) {
+                if (idx_is_i64) k_emb_gather<uint32_t, int64_t><<<blocks, 256, 0, stream>>>(static_cast<const uint32_t*>(weight), static_cast<const int64_t*>(indices), static_cast<uint32_t*>(out), V, D, n_idx, dm, fast_u32 ? 1 : 0, fault);
+                else            k_emb_gather<uint32_t, int32_t><<<blocks, 256, 0, stream>>>(static_cast<const uint32_t*>(weight), static_cast<const int32_t*>(indices), static_cast<uint32_t*>(out), V, D, n_idx, dm, fast_u32 ? 1 : 0, fault);
+            } else {
+                if (idx_is_i64) k_emb_gather<uint16_t, int64_t><<<blocks, 256, 0, stream>>>(static_cast<const uint16_t*>(weight), static_cast<const int64_t*>(indices), static_cast<uint16_t*>(out), V, D, n_idx, dm, fast_u32 ? 1 : 0, fault);
+                else            k_emb_gather<uint16_t, int32_t><<<blocks, 256, 0, stream>>>(static_cast<const uint16_t*>(weight), static_cast<const int32_t*>(indices), static_cast<uint16_t*>(out), V, D, n_idx, dm, fast_u32 ? 1 : 0, fault);
+            }
+        }
     }
     checkCudaErrors(cudaGetLastError());
 }
@@ -3928,11 +4540,49 @@ void cuda_fast_flip_1d(
 ) {
     int64_t total = outer * dim_size * inner;
     if (total <= 0) return;
-    int blocks = grid_blocks(total);
-    if (elem_bytes == 4)      k_flip_1d_t<uint32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint32_t*>(x), static_cast<uint32_t*>(out), outer, dim_size, inner);
-    else if (elem_bytes == 2) k_flip_1d_t<uint16_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint16_t*>(x), static_cast<uint16_t*>(out), outer, dim_size, inner);
-    else if (elem_bytes == 8) k_flip_1d_t<uint64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint64_t*>(x), static_cast<uint64_t*>(out), outer, dim_size, inner);
-    else if (elem_bytes == 1) k_flip_1d_t<uint8_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint8_t*>(x), static_cast<uint8_t*>(out), outer, dim_size, inner);
+    cudaStream_t stream = fast_ops_stream();
+    if (inner == 1) {
+        int64_t tiles = (dim_size + 255) >> 8;
+        dim3 grid(
+            static_cast<unsigned>(std::min<int64_t>(tiles, 65535)),
+            static_cast<unsigned>(std::min<int64_t>(outer, 65535)));
+        if (elem_bytes == 4)      k_flip_1d_lastdim_t<uint32_t><<<grid, 256, 0, stream>>>(static_cast<const uint32_t*>(x), static_cast<uint32_t*>(out), outer, dim_size, tiles);
+        else if (elem_bytes == 2) k_flip_1d_lastdim_t<uint16_t><<<grid, 256, 0, stream>>>(static_cast<const uint16_t*>(x), static_cast<uint16_t*>(out), outer, dim_size, tiles);
+        else if (elem_bytes == 8) k_flip_1d_lastdim_t<uint64_t><<<grid, 256, 0, stream>>>(static_cast<const uint64_t*>(x), static_cast<uint64_t*>(out), outer, dim_size, tiles);
+        else if (elem_bytes == 1) k_flip_1d_lastdim_t<uint8_t><<<grid, 256, 0, stream>>>(static_cast<const uint8_t*>(x), static_cast<uint8_t*>(out), outer, dim_size, tiles);
+        checkCudaErrors(cudaGetLastError());
+        return;
+    }
+    auto launch_nd = [&](auto tag, const void* xp, void* op, int64_t inn) {
+        using T = decltype(tag);
+        int64_t di = dim_size * inn;
+        int64_t tot = outer * di;
+        int blocks = grid_blocks(tot);
+        bool u32 = (tot <= 0x7fffffffLL && di >= 1 && di <= 0x7fffffffLL && inn >= 1 && inn <= 0x7fffffffLL);
+        if (u32) {
+            FastDivmod di_dm = make_fast_divmod(static_cast<uint32_t>(di));
+            FastDivmod in_dm = make_fast_divmod(static_cast<uint32_t>(inn));
+            k_flip_1d_u32_t<T><<<blocks, 256, 0, stream>>>(
+                static_cast<const T*>(xp), static_cast<T*>(op),
+                static_cast<uint32_t>(tot), static_cast<uint32_t>(di),
+                static_cast<uint32_t>(dim_size), static_cast<uint32_t>(inn), di_dm, in_dm);
+        } else {
+            k_flip_1d_t<T><<<blocks, 256, 0, stream>>>(
+                static_cast<const T*>(xp), static_cast<T*>(op), outer, dim_size, inn);
+        }
+    };
+    int64_t inner_bytes = inner * elem_bytes;
+    if ((inner_bytes & 15) == 0 && is_aligned16(x) && is_aligned16(out)) {
+        launch_nd(int4{}, x, out, inner_bytes >> 4);
+    } else if (elem_bytes == 4) {
+        launch_nd(uint32_t{}, x, out, inner);
+    } else if (elem_bytes == 2) {
+        launch_nd(uint16_t{}, x, out, inner);
+    } else if (elem_bytes == 8) {
+        launch_nd(uint64_t{}, x, out, inner);
+    } else if (elem_bytes == 1) {
+        launch_nd(uint8_t{}, x, out, inner);
+    }
     checkCudaErrors(cudaGetLastError());
 }
 
@@ -3942,12 +4592,57 @@ void cuda_fast_roll_1d(
 ) {
     int64_t total = outer * dim_size * inner;
     if (total <= 0 || dim_size <= 0) return;
+    cudaStream_t stream = fast_ops_stream();
     int64_t ns = ((shift % dim_size) + dim_size) % dim_size;
-    int blocks = grid_blocks(total);
-    if (elem_bytes == 4)      k_roll_1d_t<uint32_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint32_t*>(x), static_cast<uint32_t*>(out), outer, dim_size, inner, ns);
-    else if (elem_bytes == 2) k_roll_1d_t<uint16_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint16_t*>(x), static_cast<uint16_t*>(out), outer, dim_size, inner, ns);
-    else if (elem_bytes == 8) k_roll_1d_t<uint64_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint64_t*>(x), static_cast<uint64_t*>(out), outer, dim_size, inner, ns);
-    else if (elem_bytes == 1) k_roll_1d_t<uint8_t><<<blocks, 256, 0, fast_ops_stream()>>>(static_cast<const uint8_t*>(x), static_cast<uint8_t*>(out), outer, dim_size, inner, ns);
+    if (ns == 0) {
+        if (x != out) {
+            checkCudaErrors(cudaMemcpyAsync(out, x, static_cast<size_t>(total * elem_bytes), cudaMemcpyDeviceToDevice, stream));
+        }
+        return;
+    }
+    if (inner == 1) {
+        int64_t tiles = (dim_size + 255) >> 8;
+        dim3 grid(
+            static_cast<unsigned>(std::min<int64_t>(tiles, 65535)),
+            static_cast<unsigned>(std::min<int64_t>(outer, 65535)));
+        if (elem_bytes == 4)      k_roll_1d_lastdim_t<uint32_t><<<grid, 256, 0, stream>>>(static_cast<const uint32_t*>(x), static_cast<uint32_t*>(out), outer, dim_size, ns, tiles);
+        else if (elem_bytes == 2) k_roll_1d_lastdim_t<uint16_t><<<grid, 256, 0, stream>>>(static_cast<const uint16_t*>(x), static_cast<uint16_t*>(out), outer, dim_size, ns, tiles);
+        else if (elem_bytes == 8) k_roll_1d_lastdim_t<uint64_t><<<grid, 256, 0, stream>>>(static_cast<const uint64_t*>(x), static_cast<uint64_t*>(out), outer, dim_size, ns, tiles);
+        else if (elem_bytes == 1) k_roll_1d_lastdim_t<uint8_t><<<grid, 256, 0, stream>>>(static_cast<const uint8_t*>(x), static_cast<uint8_t*>(out), outer, dim_size, ns, tiles);
+        checkCudaErrors(cudaGetLastError());
+        return;
+    }
+    auto launch_nd = [&](auto tag, const void* xp, void* op, int64_t inn) {
+        using T = decltype(tag);
+        int64_t di = dim_size * inn;
+        int64_t tot = outer * di;
+        int blocks = grid_blocks(tot);
+        bool u32 = (tot <= 0x7fffffffLL && di >= 1 && di <= 0x7fffffffLL && inn >= 1 && inn <= 0x7fffffffLL);
+        if (u32) {
+            FastDivmod di_dm = make_fast_divmod(static_cast<uint32_t>(di));
+            FastDivmod in_dm = make_fast_divmod(static_cast<uint32_t>(inn));
+            k_roll_1d_u32_t<T><<<blocks, 256, 0, stream>>>(
+                static_cast<const T*>(xp), static_cast<T*>(op),
+                static_cast<uint32_t>(tot), static_cast<uint32_t>(di),
+                static_cast<uint32_t>(dim_size), static_cast<uint32_t>(inn),
+                static_cast<uint32_t>(ns), di_dm, in_dm);
+        } else {
+            k_roll_1d_t<T><<<blocks, 256, 0, stream>>>(
+                static_cast<const T*>(xp), static_cast<T*>(op), outer, dim_size, inn, ns);
+        }
+    };
+    int64_t inner_bytes = inner * elem_bytes;
+    if ((inner_bytes & 15) == 0 && is_aligned16(x) && is_aligned16(out)) {
+        launch_nd(int4{}, x, out, inner_bytes >> 4);
+    } else if (elem_bytes == 4) {
+        launch_nd(uint32_t{}, x, out, inner);
+    } else if (elem_bytes == 2) {
+        launch_nd(uint16_t{}, x, out, inner);
+    } else if (elem_bytes == 8) {
+        launch_nd(uint64_t{}, x, out, inner);
+    } else if (elem_bytes == 1) {
+        launch_nd(uint8_t{}, x, out, inner);
+    }
     checkCudaErrors(cudaGetLastError());
 }
 
@@ -3955,10 +4650,55 @@ void cuda_fast_triu_tril_16f(
     const void* x, void* y,
     int64_t batch, int64_t rows, int64_t cols, int64_t diagonal, int is_lower
 ) {
-    int64_t total = batch * rows * cols;
-    if (total <= 0) return;
-    k_triu_tril_u16<<<grid_blocks(total), 256, 0, fast_ops_stream()>>>(
-        static_cast<const uint16_t*>(x), static_cast<uint16_t*>(y), batch, rows, cols, diagonal, is_lower);
+    if (batch <= 0 || rows <= 0 || cols <= 0) return;
+    if (diagonal > cols) diagonal = cols;
+    else if (diagonal < -rows) diagonal = -rows;
+    cudaStream_t stream = fast_ops_stream();
+    if ((cols & 7) == 0 && is_aligned16(x) && is_aligned16(y)) {
+        int64_t cols8 = cols >> 3;
+        dim3 grid(
+            static_cast<unsigned>(std::min<int64_t>((cols8 + 255) >> 8, 65535)),
+            static_cast<unsigned>(std::min<int64_t>(rows, 65535)),
+            static_cast<unsigned>(std::min<int64_t>(batch, 65535)));
+        k_triu_tril_u16_vec8<<<grid, 256, 0, stream>>>(
+            static_cast<const uint4*>(x), static_cast<uint4*>(y), batch, rows, cols8, diagonal, is_lower);
+    } else {
+        dim3 grid(
+            static_cast<unsigned>(std::min<int64_t>((cols + 255) >> 8, 65535)),
+            static_cast<unsigned>(std::min<int64_t>(rows, 65535)),
+            static_cast<unsigned>(std::min<int64_t>(batch, 65535)));
+        k_triu_tril_u16<<<grid, 256, 0, stream>>>(
+            static_cast<const uint16_t*>(x), static_cast<uint16_t*>(y), batch, rows, cols, diagonal, is_lower);
+    }
+    checkCudaErrors(cudaGetLastError());
+}
+
+void cuda_fast_triu_tril_u32(
+    const void* x, void* y,
+    int64_t batch, int64_t rows, int64_t cols, int64_t diagonal, int is_lower
+) {
+    if (batch <= 0 || rows <= 0 || cols <= 0) return;
+    if (diagonal > cols) diagonal = cols;
+    else if (diagonal < -rows) diagonal = -rows;
+    cudaStream_t stream = fast_ops_stream();
+    if ((cols & 3) == 0 && is_aligned16(x) && is_aligned16(y)) {
+        int64_t cols4 = cols >> 2;
+        dim3 grid(
+            static_cast<unsigned>(std::min<int64_t>((cols4 + 255) / 256, 65535)),
+            static_cast<unsigned>(std::min<int64_t>(rows, 65535)),
+            static_cast<unsigned>(std::min<int64_t>(batch, 65535))
+        );
+        k_triu_tril_u32_vec4<<<grid, 256, 0, stream>>>(
+            static_cast<const uint4*>(x), static_cast<uint4*>(y), batch, rows, cols4, diagonal, is_lower);
+    } else {
+        dim3 grid(
+            static_cast<unsigned>(std::min<int64_t>((cols + 255) / 256, 65535)),
+            static_cast<unsigned>(std::min<int64_t>(rows, 65535)),
+            static_cast<unsigned>(std::min<int64_t>(batch, 65535))
+        );
+        k_triu_tril_u32<<<grid, 256, 0, stream>>>(
+            static_cast<const uint32_t*>(x), static_cast<uint32_t*>(y), batch, rows, cols, diagonal, is_lower);
+    }
     checkCudaErrors(cudaGetLastError());
 }
 
@@ -3975,10 +4715,11 @@ void cuda_fast_trace_t(
 void cuda_fast_diag_1d_to_2d(
     const void* v, void* out, int64_t n, int64_t diag, int elem_bytes
 ) {
+    if (diag == std::numeric_limits<int64_t>::min()) return;
     int64_t abs_d = diag >= 0 ? diag : -diag;
     int64_t out_n = n + abs_d;
     if (out_n <= 0) return;
-    checkCudaErrors(cudaMemsetAsync(out, 0, static_cast<size_t>(out_n * out_n * elem_bytes), fast_ops_stream()));
+    checkCudaErrors(cudaMemsetAsync(out, 0, static_cast<size_t>(out_n) * static_cast<size_t>(out_n) * static_cast<size_t>(elem_bytes), fast_ops_stream()));
     if (n <= 0) return;
     int64_t row_off = diag < 0 ? abs_d : 0;
     int64_t col_off = diag > 0 ? abs_d : 0;
@@ -4106,13 +4847,88 @@ void cuda_fast_cross_16f(
     int64_t outer, int64_t inner, int is_bf16
 ) {
     if (outer <= 0 || inner <= 0) return;
+    cudaStream_t stream = fast_ops_stream();
     if (inner == 1) {
-        if (is_bf16) k_cross_inner1_t<2><<<grid_blocks(outer), 256, 0, fast_ops_stream()>>>(a, b, out, outer);
-        else         k_cross_inner1_t<1><<<grid_blocks(outer), 256, 0, fast_ops_stream()>>>(a, b, out, outer);
+        int blocks = grid_blocks(outer);
+        if (is_bf16) k_cross_inner1_t<2><<<blocks, 256, 0, stream>>>(a, b, out, outer);
+        else         k_cross_inner1_t<1><<<blocks, 256, 0, stream>>>(a, b, out, outer);
     } else {
-        int blocks = grid_blocks(outer * inner);
-        if (is_bf16) k_cross_strided_t<2><<<blocks, 256, 0, fast_ops_stream()>>>(a, b, out, outer, inner);
-        else         k_cross_strided_t<1><<<blocks, 256, 0, fast_ops_stream()>>>(a, b, out, outer, inner);
+        int64_t total = outer * inner;
+        int blocks = grid_blocks(total);
+        bool u32 = (total <= 0x7fffffffLL && inner >= 1 && inner <= 0x7fffffffLL);
+        FastDivmod dm = u32 ? make_fast_divmod(static_cast<uint32_t>(inner)) : FastDivmod{1u, 0u, 0u};
+        if (is_bf16) k_cross_strided_t<2><<<blocks, 256, 0, stream>>>(a, b, out, outer, inner, dm, u32 ? 1 : 0);
+        else         k_cross_strided_t<1><<<blocks, 256, 0, stream>>>(a, b, out, outer, inner, dm, u32 ? 1 : 0);
+    }
+    checkCudaErrors(cudaGetLastError());
+}
+
+
+void cuda_fast_gather_fancy2d(
+    const void* x, const void* idx0, const void* idx1, void* out,
+    int64_t dim0, int64_t dim1, int64_t n_idx, int64_t inner,
+    int idx0_is_i64, int idx1_is_i64, int elem_bytes, IndexFault* fault
+) {
+    int64_t total = n_idx * inner;
+    if (total <= 0) return;
+    if (elem_bytes != 1 && elem_bytes != 2 && elem_bytes != 4 && elem_bytes != 8) return;
+    cudaStream_t stream = fast_ops_stream();
+    auto run_with_fault = [&](auto has_fault_tag) {
+        constexpr bool HF = decltype(has_fault_tag)::value;
+        auto launch = [&](auto tag, int64_t inn) {
+            using T = decltype(tag);
+            if (inn == 1) {
+                k_gather_fancy2d_inner1_t<T, HF><<<grid_blocks(n_idx), 256, 0, stream>>>(
+                    static_cast<const T*>(x), idx0, idx1, static_cast<T*>(out),
+                    dim0, dim1, n_idx, idx0_is_i64, idx1_is_i64, fault);
+                return;
+            }
+            int64_t tot = n_idx * inn;
+            int blocks = grid_blocks(tot);
+            if (tot <= 0x7fffffffLL && inn >= 1 && inn <= 0x7fffffffLL) {
+                FastDivmod dm = make_fast_divmod(static_cast<uint32_t>(inn));
+                k_gather_fancy2d_u32_t<T, HF><<<blocks, 256, 0, stream>>>(
+                    static_cast<const T*>(x), idx0, idx1, static_cast<T*>(out),
+                    dim0, dim1, static_cast<uint32_t>(tot), static_cast<uint32_t>(inn), dm,
+                    idx0_is_i64, idx1_is_i64, fault);
+            } else {
+                k_gather_fancy2d_i64_t<T, HF><<<blocks, 256, 0, stream>>>(
+                    static_cast<const T*>(x), idx0, idx1, static_cast<T*>(out),
+                    dim0, dim1, n_idx, inn, idx0_is_i64, idx1_is_i64, fault);
+            }
+        };
+        int64_t inner_bytes = inner * elem_bytes;
+        if ((inner_bytes & 15) == 0 && is_aligned16(x) && is_aligned16(out)) {
+            launch(int4{}, inner_bytes >> 4);
+        } else if (elem_bytes == 4) {
+            launch(uint32_t{}, inner);
+        } else if (elem_bytes == 2) {
+            launch(uint16_t{}, inner);
+        } else if (elem_bytes == 8) {
+            launch(uint64_t{}, inner);
+        } else {
+            launch(uint8_t{}, inner);
+        }
+    };
+    if (fault) run_with_fault(std::true_type{});
+    else       run_with_fault(std::false_type{});
+    checkCudaErrors(cudaGetLastError());
+}
+
+void cuda_fast_flatten_fancy2d_idx(
+    const void* idx0, const void* idx1, int64_t* out_flat,
+    int64_t dim0, int64_t dim1, int64_t n_idx,
+    int idx0_is_i64, int idx1_is_i64, IndexFault* fault
+) {
+    if (n_idx <= 0) return;
+    cudaStream_t stream = fast_ops_stream();
+    int blocks = grid_blocks(n_idx);
+    if (fault) {
+        k_flatten_fancy2d_idx<true><<<blocks, 256, 0, stream>>>(
+            idx0, idx1, out_flat, dim0, dim1, n_idx, idx0_is_i64, idx1_is_i64, fault);
+    } else {
+        k_flatten_fancy2d_idx<false><<<blocks, 256, 0, stream>>>(
+            idx0, idx1, out_flat, dim0, dim1, n_idx, idx0_is_i64, idx1_is_i64, fault);
     }
     checkCudaErrors(cudaGetLastError());
 }

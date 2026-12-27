@@ -598,6 +598,72 @@ def test_fast_scatter_inplace_pending_reader_and_live_view_safety():
 # #248 P1-1: Torch non-negative [0, size) index bounds on scatter / scatter_add / gather
 # ---------------------------------------------------------------------------
 
+def test_inflight_worker_declines_lazy_scatter_reuse():
+    import jittor_utils
+
+    # Hold a real worker batch open across construction. A bounded wait also
+    # lets the test fail cleanly if a future binding starts draining the worker.
+    probe = jittor_utils.compile_module(r"""
+#include "bindings/pyjt/py_converter.h"
+#include "runtime/async_exec.h"
+#include "ops/op_register.h"
+#include "core/var_holder.h"
+#include <chrono>
+#include <thread>
+namespace jittor {
+// @pyjt(scatter_during_worker)
+VarHolder* scatter_during_worker(VarHolder* x, VarHolder* index, VarHolder* src) {
+    static auto scatter = op_constructor<VarPtr, Var*, Var*, Var*, int, double, int,
+                                         bool, bool, bool>("fast_scatter");
+    async_exec_wait();
+    CHECK(async_exec_placed());
+    auto done = std::make_shared<std::atomic<bool>>(false);
+    async_exec_submit([done] {
+        const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!done->load() && std::chrono::steady_clock::now() < end)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    });
+    auto out = scatter(x->var, index->var, src->var, 1, 1.0, 0, false, true, false);
+    const bool active = async_exec_inflight.load(std::memory_order_acquire) != 0;
+    done->store(true);
+    async_exec_wait();
+    CHECK(active);
+    return new VarHolder(std::move(out));
+}
+
+// @pyjt(worker_available)
+bool worker_available() { return async_exec_placed(); }
+}
+""", jt.compiler.cc_flags + " " + jt.compiler.opt_flags)
+    with torch.no_grad(), jt.flag_scope(use_cuda=1, async_execution=1, lazy_execution=1,
+                                         auto_flush_ops=0, auto_flush_bytes=0):
+        x = torch.zeros((4, 4), device="cuda")
+        idx = torch.arange(4, device="cuda", dtype=torch.long).expand(4, 4)
+        base = torch.ones((4, 4), device="cuda")
+        jt.sync_all(True)
+        src = (base * 2.0).transpose(0, 1)
+        assert not src.is_finished
+        if not probe.worker_available():
+            pytest.skip("no sibling core available for the async worker")
+        out = probe.scatter_during_worker(x, idx, src)
+        assert out._producer_name() == "fast_scatter"
+        np.testing.assert_array_equal(out.cpu().numpy(), 2.0)
+        assert out.data_ptr() != x.data_ptr()
+        np.testing.assert_array_equal(x.cpu().numpy(), 0.0)
+
+
+@pytest.mark.parametrize("lazy,flush", [(0, 0), (1, 1)])
+def test_eager_and_autoflush_index_bounds(lazy, flush):
+    with jt.flag_scope(use_cuda=1, lazy_execution=lazy, auto_flush_ops=flush, async_execution=0):
+        x = torch.tensor([[1., 2.], [3., 4.]], device="cuda")
+        index = torch.tensor([[1], [0]], dtype=torch.long, device="cuda")
+        np.testing.assert_array_equal(x.gather(1, index).cpu().numpy(), [[2.], [3.]])
+        np.testing.assert_array_equal(x.scatter(1, index, 7.).cpu().numpy(), [[1., 7.], [7., 4.]])
+        partial = index[:1]
+        np.testing.assert_array_equal(x.gather(1, partial).cpu().numpy(), [[2.]])
+        np.testing.assert_array_equal(x.scatter(1, partial, 7.).cpu().numpy(), [[1., 7.], [3., 4.]])
+
+
 def test_torch_scatter_and_gather_reject_negative_indices_while_native_wraps():
     """Verify Torch CUDA scatter/scatter_add/gather reject negative indices with explicit IndexFault diagnostics."""
     from _helpers.child_process import run_python_child
@@ -619,6 +685,10 @@ def test_torch_scatter_and_gather_reject_negative_indices_while_native_wraps():
         ("scalar_scatter_assign", "1", "4"),
         ("scalar_scatter_add", "1", "4"),
         ("partial_scatter", "1", "4"),
+        ("eager_partial_scatter", "1", "4"),
+        ("eager_bcast_gather_nograd", "0", "4"),
+        ("flush_partial_scatter", "1", "4"),
+        ("flush_bcast_gather_nograd", "0", "4"),
         ("tensor_scatter", "1", "4"),
         ("inplace_scatter_nograd", "1", "4"),
         ("bcast_scatter_add", "0", "4"),
@@ -629,6 +699,12 @@ def test_torch_scatter_and_gather_reject_negative_indices_while_native_wraps():
         "import sys, jittor as jt, torch\n"
         "jt.flags.use_cuda = 1\n"
         "mode = sys.argv[1]\n"
+        "if mode.startswith('eager_'):\n"
+        "    jt.flags.lazy_execution = 0\n"
+        "    mode = mode[6:]\n"
+        "elif mode.startswith('flush_'):\n"
+        "    jt.flags.auto_flush_ops = 1\n"
+        "    mode = mode[6:]\n"
         "if mode == 'scalar_scatter_assign':\n"
         "    y = torch.zeros((4, 4), device='cuda').scatter(1, torch.full((4, 1), -1, device='cuda', dtype=torch.int64), 7.0)\n"
         "    jt.sync([y])\n"

@@ -23,15 +23,69 @@ _rocm_scatter_bindings = tuple(
 _BACKEND_NONZERO = backend_op("nonzero")
 _BACKEND_SCATTER = backend_op("scatter")
 _BACKEND_GATHER = backend_op("gather")
+_ORIG_TRY_DISPATCH = try_dispatch
+_ORIG_SELECT_KERNEL = _dispatch.select_kernel
+_ORIG_DISPATCH_CONTEXT = _dispatch.dispatch_context
+_ORIG_CANDIDATES = _dispatch._candidates
+_ORIG_BACKEND_OF = _dispatch.dispatch_context._backend_of
+_CANONICAL_GATHER_CUDA = None
+_CANONICAL_GATHER_SUPPORTS = None
+_CANONICAL_INDEX_ADD_CUDA = None
+_CANONICAL_INDEX_ADD_SUPPORTS = None
+_SOLO_PROVIDER_CACHE = {}
+_GATHER_SOLO_STATE = [-1, False]
+
+
+def _only_builtin_cuda_provider(op_name, canonical_impl, canonical_supports):
+    if (try_dispatch is not _ORIG_TRY_DISPATCH
+            or _dispatch.try_dispatch is not _ORIG_TRY_DISPATCH
+            or _dispatch.select_kernel is not _ORIG_SELECT_KERNEL
+            or _dispatch.dispatch_context is not _ORIG_DISPATCH_CONTEXT
+            or _dispatch._candidates is not _ORIG_CANDIDATES
+            or _dispatch.dispatch_context._backend_of is not _ORIG_BACKEND_OF):
+        return False
+    gen = _dispatch.generation
+    cached = _SOLO_PROVIDER_CACHE.get(op_name)
+    if (cached is not None and cached[0] == gen
+            and cached[1] is canonical_impl and cached[2] is canonical_supports):
+        return cached[3]
+    cands = _ORIG_CANDIDATES(op_name, "cuda")
+    if not cands:
+        ok = True
+    elif len(cands) != 1 or canonical_impl is None:
+        ok = False
+    else:
+        c = cands[0]
+        ok = (c.implementation is canonical_impl
+              and c.supports is canonical_supports
+              and c.dtypes is None
+              and c.runtime_modes is None)
+    _SOLO_PROVIDER_CACHE[op_name] = (gen, canonical_impl, canonical_supports, ok)
+    if op_name == "tensor.gather" and canonical_impl is _CANONICAL_GATHER_CUDA and canonical_supports is _CANONICAL_GATHER_SUPPORTS:
+        _GATHER_SOLO_STATE[0] = gen
+        _GATHER_SOLO_STATE[1] = ok
+    return ok
 
 _CUDA_INDEXING_LOADED = False
 
 
 def _ensure_cuda_indexing():
     global _CUDA_INDEXING_LOADED
+    global _CANONICAL_GATHER_CUDA, _CANONICAL_GATHER_SUPPORTS
+    global _CANONICAL_INDEX_ADD_CUDA, _CANONICAL_INDEX_ADD_SUPPORTS
     if not _CUDA_INDEXING_LOADED:
         _CUDA_INDEXING_LOADED = True
-        from jittor.backends.cuda.kernels import indexing as _cuda_indexing_kernels  # noqa: F401
+        from jittor.backends.cuda.kernels.indexing import (
+            gather_cuda as _gather_cuda_mod,
+            index_add_cuda as _index_add_cuda_mod,
+        )
+        g_fn = getattr(_gather_cuda_mod, "_gather_last_dim_cuda", None)
+        ia_fn = getattr(_index_add_cuda_mod, "_index_add_cuda", None)
+        _CANONICAL_GATHER_CUDA = getattr(g_fn, "__wrapped__", g_fn)
+        _CANONICAL_GATHER_SUPPORTS = getattr(_gather_cuda_mod, "_supports_gather_cuda", None)
+        _CANONICAL_INDEX_ADD_CUDA = getattr(ia_fn, "__wrapped__", ia_fn)
+        _CANONICAL_INDEX_ADD_SUPPORTS = getattr(_index_add_cuda_mod, "_supports_index_add_cuda", None)
+        _only_builtin_cuda_provider("tensor.gather", _CANONICAL_GATHER_CUDA, _CANONICAL_GATHER_SUPPORTS)
 
 def index_add_(x, dim, index, tensor):
     """ Take out each index subscript vector of the dim dimension and add the corresponding tensor variable.
@@ -320,7 +374,7 @@ def scatter_(x, dim, index, src=None, reduce='void', *, value=None):
     return _scatter_impl(x, dim, index, src, reduce, True)
 
 
-# Matches FastScatterOp::strict_bounds. Native Var accepts negative indices.
+# Shared by FastGatherOp and FastScatterOp. Native Var accepts negative indices.
 _STRICT_SCATTER_BOUNDS = 16
 
 
@@ -353,9 +407,10 @@ def _scatter_impl(x, dim, index, src, reduce, inplace):
             return x.assign(res) if inplace else res
     # Partial shapes and unsupported fast dtypes still require Torch bounds.
     guard = _torch_cuda_index_guard(x, index, d) if strict else None
-    res = _scatter_into(x if inplace else x.clone(), d, index, src, reduce)
     if guard is not None:
-        res._add_dependency([guard])
+        # The fallback can finish (or mutate x) before it returns to Python.
+        guard.sync()
+    res = _scatter_into(x if inplace else x.clone(), d, index, src, reduce)
     return x.assign(res) if inplace else res
 
 
@@ -481,9 +536,14 @@ def index_add(x, dim, index, source, alpha=1):
     scatter_add (the proper reduce='add' path) with the 1-D index broadcast to source. '''
     d = _indexing_dim("index_add", x, dim)
     _ensure_cuda_indexing()
-    result = try_dispatch("tensor.index_add", x, d, index, source, alpha)
-    if result is not None:
-        return result
+    can_shortcut = _only_builtin_cuda_provider("tensor.index_add", _CANONICAL_INDEX_ADD_CUDA, _CANONICAL_INDEX_ADD_SUPPORTS)
+    tried_dispatch = False
+    if not can_shortcut or (isinstance(x, Var) and isinstance(source, Var)
+                            and d == 0 and x.ndim == 2 and not source.is_finished):
+        tried_dispatch = True
+        result = try_dispatch("tensor.index_add", x, d, index, source, alpha)
+        if result is not None:
+            return result
     if isinstance(x, Var) and isinstance(index, Var) and isinstance(source, Var):
         if (index.ndim == 1 and source.ndim == x.ndim and x.dtype == source.dtype
                 and source.shape[d] == index.shape[0]
@@ -491,6 +551,10 @@ def index_add(x, dim, index, source, alpha=1):
             res = _BACKEND_SCATTER(x, index, source, d, float(alpha), 2, False)
             if res is not None:
                 return res
+    if not tried_dispatch:
+        result = try_dispatch("tensor.index_add", x, d, index, source, alpha)
+        if result is not None:
+            return result
     src = source if alpha == 1 else source * alpha
     shp = [1] * source.ndim
     shp[d] = index.shape[0]
@@ -500,82 +564,6 @@ def index_add(x, dim, index, source, alpha=1):
     idx = index if _jittor_dtype_name(index.dtype) == 'int64' else index.int32()
     full_idx = idx.reshape(shp).broadcast(source.shape)
     return x.scatter_add(d, full_idx, src)
-
-
-
-_TORCH_INDEX_BOUNDS_HEADER = r"""
-#include <stdint.h>
-#include <stdio.h>
-#include "ops/composite/index_bounds.h"
-
-template <typename IdxT>
-__global__ __launch_bounds__(256) static void jt_validate_torch_idx_k(
-    const IdxT* __restrict__ inp,
-    IdxT* __restrict__ outp,
-    int64_t numel,
-    int64_t size,
-    int orig_dim,
-    jittor::IndexFault* fault
-) {
-    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
-    for (int64_t i = idx; i < numel; i += stride) {
-        const IdxT raw = inp[i];
-        const int64_t v = static_cast<int64_t>(raw);
-        if (v < 0 || v >= size) {
-            const unsigned mask = __activemask();
-            if (fault && (threadIdx.x & 31) == __ffs(mask) - 1) {
-                if (atomicCAS(&fault->claimed, 0, 1) == 0) {
-                    fault->index = v;
-                    fault->size = size;
-                    __threadfence_system();
-                    atomicExch(&fault->dim, orig_dim);
-                    __threadfence_system();
-                } else {
-                    for (int spin = 0; spin < 4096; ++spin)
-                        if (atomicAdd(&fault->dim, 0) >= 0) break;
-                }
-            } else if (!fault) {
-                printf("[jittor] index %lld is out of bounds for dimension %d "
-                       "with size %lld\n", (long long)v, orig_dim, (long long)size);
-            }
-            __syncwarp(mask);
-            __trap();
-        }
-        if (i == 0) outp[0] = raw;
-    }
-}
-"""
-
-_TORCH_INDEX_BOUNDS_SRC = """
-const int64_t numel = (int64_t)data.at("numel");
-const int64_t size = (int64_t)data.at("size");
-const int orig_dim = (int)data.at("dim");
-if (numel <= 0) return;
-const int threads = 256;
-const int blocks = (int)std::min<int64_t>((numel + threads - 1) / threads, 65535);
-jittor::IndexFault* fault = jittor::device_index_fault();
-jt_validate_torch_idx_k<in0_type><<<blocks, threads>>>(
-    in0_p, out0_p, numel, size, orig_dim, fault);
-CHECK(0 == cudaGetLastError());
-"""
-
-
-def _run_torch_bounds_kernel(ic, size, dim):
-    import jittor as jt
-    out = jt.code(
-        (1,),
-        ic.dtype,
-        [ic],
-        data={"numel": int(ic.numel()), "size": int(size), "dim": int(dim)},
-        cuda_header=_TORCH_INDEX_BOUNDS_HEADER,
-        cuda_src=_TORCH_INDEX_BOUNDS_SRC,
-        backend="cuda",
-    ).stop_grad()
-    if jt.flags.keep_graph == 2:
-        from .._runtime.step_capture import _remember_pure_code
-        out = _remember_pure_code(out)
-    return out
 
 
 def _torch_cuda_index_guard(x, index, dim):
@@ -591,6 +579,7 @@ def _torch_cuda_index_guard(x, index, dim):
         if 0 in strides:
             ic = index[tuple(slice(0, 1) if s == 0 else slice(None) for s in strides)]
         ic = ic.contiguous()
+    from jittor.backends.cuda.kernels.indexing.gather_cuda import _run_torch_bounds_kernel
     return _run_torch_bounds_kernel(ic, int(x.shape[dim]), dim)
 
 
@@ -617,11 +606,32 @@ Example::
     assert (data.data == [[ 1,  2], [ 3,  2]]).all()
 
     '''
+    strict = (_STRICT_SCATTER_BOUNDS if isinstance(x, Var) and type(x) is not Var
+              and x.placement_backend == 1 else 0)
+    fast = getattr(gather, "_cuda_fast", None)
+    if fast is not None:
+        if not _CUDA_INDEXING_LOADED:
+            _ensure_cuda_indexing()
+        if (type(dim) is int
+                and fast[0].generation == fast[1][0]
+                and fast[1][1]
+                and try_dispatch is fast[2]
+                and fast[0].try_dispatch is fast[2]
+                and fast[0].select_kernel is fast[3]
+                and fast[0].dispatch_context is fast[4]
+                and fast[0]._candidates is fast[5]
+                and fast[0].dispatch_context._backend_of is fast[6]
+                and _indexing_dim is fast[7]
+                and _indexing_index is fast[8]
+                and _jittor_dtype_name is fast[9]):
+            res = fast[10](x, index, dim, strict, 3)
+            if res is not None:
+                return res
     # The native builder validates the ordinary integer-index contract and
     # builds the same GetitemOp. Custom selectors, tensor methods, invalid
     # arguments and all other index dtypes continue through this Python owner.
     native = getattr(try_dispatch, "_native_gather", None)
-    if native is not None:
+    if native is not None and not strict:
         result = native(x, dim, index, None)
         if result is not NotImplemented:
             return result
@@ -632,32 +642,51 @@ Example::
     if index.numel() == 0:
         return x.reshape((-1,))[:0].reshape(index.shape)
     _indexing_index("gather", x, dim, index, bounded=True)
-    _ensure_cuda_indexing()
     same_non_dim = (
         isinstance(x, Var) and isinstance(index, Var)
         and all(index.shape[a] == x.shape[a] for a in range(x.ndim) if a != dim)
     )
-    is_torch = (type(x) is not Var)
-    if same_non_dim and not (is_torch and x.placement_backend == 1):
-        eager = getattr(_core, "_cuda_eager_gather", None)
-        if eager is not None:
-            res = eager(x, dim, index)
-            if res is not None:
-                return res
-    guard = _torch_cuda_index_guard(x, index, dim)
-    if guard is None:
-        result = try_dispatch("tensor.gather", x, dim, index)
-        if result is not None:
-            return result
-    if same_non_dim:
-        res = _BACKEND_GATHER(x, index, dim, 0)
+    _ensure_cuda_indexing()
+    if (fast is not None
+            and fast[11]("tensor.gather", _CANONICAL_GATHER_CUDA, _CANONICAL_GATHER_SUPPORTS)
+            and same_non_dim
+            and not (x.ndim == 3 and dim == 2 and _jittor_dtype_name(x.dtype) == "float32")):
+        res = fast[10](x, index, dim, strict)
         if res is not None:
-            # Preserve the original index as the saved backward input.
-            return res if guard is None else res._add_dependency([guard])
+            return res
+    result = try_dispatch("tensor.gather", x, dim, index)
+    if result is not None:
+        return result
+    if same_non_dim:
+        res = _BACKEND_GATHER(x, index, dim, strict)
+        if res is not None:
+            return res
+    if strict:
+        guard = _torch_cuda_index_guard(x, index, dim)
+        if guard is not None:
+            guard.sync()
     indexes = [f'i{i}' for i in range(index.ndim)]
     indexes[dim] = index
-    res = x.getitem(tuple(indexes))
-    return res if guard is None else res._add_dependency([guard])
+    return x.getitem(tuple(indexes))
+
+
+_ORIG_INDEXING_DIM = _indexing_dim
+_ORIG_INDEXING_INDEX = _indexing_index
+_ORIG_DTYPE_NAME = _jittor_dtype_name
+gather._cuda_fast = (
+    _dispatch,
+    _GATHER_SOLO_STATE,
+    _ORIG_TRY_DISPATCH,
+    _ORIG_SELECT_KERNEL,
+    _ORIG_DISPATCH_CONTEXT,
+    _ORIG_CANDIDATES,
+    _ORIG_BACKEND_OF,
+    _ORIG_INDEXING_DIM,
+    _ORIG_INDEXING_INDEX,
+    _ORIG_DTYPE_NAME,
+    _BACKEND_GATHER,
+    _only_builtin_cuda_provider,
+)
 
 
 def isin(elements, test_elements, assume_unique=False, invert=False):

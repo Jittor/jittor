@@ -22,6 +22,13 @@ struct ParallelPass : Pass {
         reads = {kir::rvalue, kir::code, kir::lvalue, kir::rvalue2, kir::loop_func, kir::loop_id, kir::dtype, kir::split_id};
         writes = {kir::rely, kir::dtype, kir::code, kir::rvalue, kir::raw, kir::used};
     };
+    // Consumed immediately after scheduling, before any further loop edits.
+    struct VectorLoop {
+        KernelIR *func, *call;
+        vector<KernelIR*> loops;
+        vector<string> ranges;
+    };
+    vector<VectorLoop> cuda_loops;
     void run() override;
 };
 

@@ -4,6 +4,7 @@
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
 #include "ops/indexing/fast_scatter_op.h"
+#include "runtime/async_exec.h"
 #include "ops/indexing/fast_strided_layout.h"
 #include "core/executor.h"
 #include "core/var.h"
@@ -159,7 +160,10 @@ FastScatterOp::FastScatterOp(Var* x, Var* idx, Var* src, int d, double alpha, in
             return;
         }
     }
-    if (in_place_req && !zero_base && (mode == 0 || mode == 1)) {
+    // The worker publishes allocation and alias state outside the graph lock.
+    // Decline reuse before even comparing pointers, including for direct callers.
+    if (in_place_req && !zero_base && (mode == 0 || mode == 1)
+            && async_exec_inflight.load(std::memory_order_acquire) == 0) {
         bool x_grad_off = runtime_flag_no_grad()
             || x->is_stop_grad() || x->flag(VarFlags::_requires_grad_disabled);
         bool no_alias = (x != src) && (x != idx)

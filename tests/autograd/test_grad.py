@@ -24,6 +24,25 @@ class TestGrad(unittest.TestCase):
         assert (dx.data == y.data).all(), f"{dx.data} {y.data}"
         assert (dz.data == 1).all()
         
+    def test_mixed_derivative_through_hooked_broadcast(self):
+        for shape in ((3,), (1, 1, 1, 3), (1, 1, 1, 1, 3)):
+            with self.subTest(shape=shape):
+                x = jt.array([1., 2., 3.]).reshape(shape)
+                scale = jt.array(2.)
+                coefficient = scale.broadcast(shape)
+                seen = []
+
+                def double(grad):
+                    seen.append(tuple(grad.shape))
+                    return grad * 2.
+
+                coefficient.register_hook(double)
+                dx = jt.grad((x * coefficient).sum(), x)
+                self.assertEqual(seen, [])
+                mixed = jt.grad(dx.sum(), scale)
+                self.assertEqual(seen, [shape])
+                self.assertEqual(mixed.item(), 6.)
+
     def test_check_float(self):
         x = jt.array(1)
         y = x*x

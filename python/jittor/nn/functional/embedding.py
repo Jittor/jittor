@@ -73,23 +73,52 @@ def embedding(
         if pad_i < 0:
             pad_i += int(weight.shape[0])
     if (not scale_grad_by_freq and not sparse
-            and max_norm is None
             and isinstance(input, jt.Var) and isinstance(weight, jt.Var)
             and weight.ndim == 2):
-        res = _BACKEND_EMBEDDING(weight, input, -1 if pad_i is None else pad_i, False, 0.0, float(norm_type))
+        has_mn = max_norm is not None
+        res = _BACKEND_EMBEDDING(
+            weight,
+            input,
+            -1 if pad_i is None else pad_i,
+            has_mn,
+            float(max_norm) if has_mn else 0.0,
+            float(norm_type),
+        )
         if res is not None:
             return res
-    if max_norm is not None:
+    checked_input = input
+    if isinstance(input, jt.Var) and isinstance(weight, jt.Var) and weight.ndim == 2:
+        num_emb = int(weight.shape[0])
+        emb_dim = int(weight.shape[1])
+        if emb_dim == 0:
+            if int(input.numel()) > 0:
+                with jt.no_grad():
+                    flat_i = input.reshape((-1,))
+                    mn = int(flat_i.min().item())
+                    mx = int(flat_i.max().item())
+                if mn < 0 or mx >= num_emb:
+                    raise RuntimeError(
+                        f"index out of bounds for dimension 0 with size {num_emb} (got min={mn}, max={mx})"
+                    )
+        else:
+            # Embedding indices must be in [0, V) across both fast CUDA and fallback paths.
+            # Generic weight[input] wraps negative indices; remap < 0 -> V so bounds checks
+            # reject negative indices on both CPU and CUDA without adding a host sync.
+            with jt.no_grad():
+                idx_dt = "int64" if (str(input.dtype) != "int32" or num_emb > 2147483647) else "int32"
+                in_i = input if str(input.dtype) == idx_dt else input.cast(idx_dt)
+                checked_input = jt.ternary(in_i < 0, (in_i * 0) + num_emb, in_i)
+    if max_norm is not None and (not isinstance(weight, jt.Var) or weight.ndim < 2 or int(weight.shape[1]) > 0):
         with jt.no_grad():
-            indices = select_kernel("nn.embedding_renorm_indices", input)(input)
+            indices = select_kernel("nn.embedding_renorm_indices", checked_input)(checked_input)
             _renorm_rows(weight, indices, max_norm, norm_type)
-    result = weight[input]
+    result = weight[checked_input]
     if pad_i is not None:
-        keep = (input != pad_i).unsqueeze(-1)
+        keep = (checked_input != pad_i).unsqueeze(-1)
         # Padding rows retain their stored values without contributing weight gradients.
         result = jt.ternary(keep, result, result.detach())
     if scale_grad_by_freq and not jt.flags.no_grad and not weight.is_stop_grad():
-        flat_idx = input.reshape((-1,)).int32()
+        flat_idx = checked_input.reshape((-1,)).int32()
         if int(flat_idx.shape[0]) > 0:
             num_emb = int(weight.shape[0])
             ones = jt.ones((int(flat_idx.shape[0]),), dtype="float32").stop_grad()

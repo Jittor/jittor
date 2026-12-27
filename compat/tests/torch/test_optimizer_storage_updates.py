@@ -1,5 +1,6 @@
 """Optimizer writes keep retained Tensor storage and pending readers valid."""
 import numpy as np
+import pytest
 import torch
 
 from _helpers.device_types import instantiate_device_type_tests
@@ -75,6 +76,30 @@ class TestOptimizerStorageUpdates:
                 np.testing.assert_allclose(snapshot.cpu().numpy(), before, rtol=1e-6)
                 np.testing.assert_array_equal(published.cpu().numpy(), gradient)
 
+    def test_fused_adamw_invalidates_only_saved_inputs_it_writes(self, device):
+        p = torch.nn.Parameter(torch.tensor([1., -2.], device=device))
+        skipped = torch.nn.Parameter(torch.tensor([3.], device=device))
+        opt = torch.optim.AdamW([p, skipped], fused=True, lr=.125, weight_decay=.125,
+                                betas=(0., 0.), eps=0.)
+        view = p.view(2, 1)
+        saved = (view * view).sum()
+        untouched = (skipped * skipped).sum()
+        pending = p.detach() + 1
+        version = skipped._version
+
+        p.grad = torch.tensor([1., -1.], device=device)
+        opt.step()
+        np.testing.assert_array_equal(pending.cpu().numpy(), [2., -1.])
+        np.testing.assert_array_equal(view.detach().cpu().numpy(), [[.859375], [-1.84375]])
+        assert view._version == p._version
+        assert skipped._version == version
+        untouched.backward()
+        np.testing.assert_array_equal(skipped.grad.cpu().numpy(), [6.])
+
+        # A stale square would silently differentiate the updated weights.
+        with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+            saved.backward()
+
     def test_saved_output_survives_step(self, device):
         _saved_output_survives_step(device, derived=False)
 
@@ -136,3 +161,30 @@ def test_single_adamw_preserves_readers_without_global_sync(monkeypatch):
     np.testing.assert_array_equal(before.cpu().numpy(), [1., -2.])
     np.testing.assert_array_equal(alias.cpu().numpy(), [.9375, -1.9375])
     assert opt.state[param]["step"].item() == 1
+
+
+def test_optimizer_writer_grad_scope(monkeypatch):
+    from unittest.mock import patch
+
+    import jittor as jt
+    import pytest
+    from jittor.compat.torch.installers.tensor import method_api
+
+    param = torch.nn.Parameter(torch.tensor([1.]))
+    value = torch.tensor([2.])
+
+    def fail(*args, **kwargs):
+        assert not torch.is_grad_enabled()
+        raise RuntimeError("write failed")
+
+    with torch.enable_grad(), patch.object(jt, "no_grad", wraps=jt.no_grad) as scope:
+        param._optimizer_update(value)
+        assert torch.is_grad_enabled() and param.is_leaf
+        monkeypatch.setattr(method_api, "_ip", fail)
+        for mode in (torch.enable_grad, torch.no_grad):
+            with mode():
+                with pytest.raises(RuntimeError, match="write failed"):
+                    param._optimizer_update(value)
+                assert torch.is_grad_enabled() == (mode is torch.enable_grad)
+        # The single-flag writer should never allocate a generic flag scope.
+        scope.assert_not_called()

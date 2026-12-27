@@ -25,6 +25,18 @@ FastSearchsortedOp::FastSearchsortedOp(Var* sorted, Var* values, bool right, boo
     USER_CHECK(accelerator_backend_id() == BackendId::Cuda) << "fast_searchsorted requires CUDA";
     USER_CHECK(sorted->dtype() == values->dtype()) << "fast_searchsorted requires matching dtypes";
     USER_CHECK(sorted->shape.size() >= 1) << "fast_searchsorted sorted rank >= 1";
+    if (sorted->shape.size() > 1) {
+        USER_CHECK(values->shape.size() == sorted->shape.size())
+            << "fast_searchsorted batched rank mismatch";
+        for (size_t i = 0; i + 1 < sorted->shape.size(); ++i) {
+            USER_CHECK(sorted->shape[i] == values->shape[i])
+                << "fast_searchsorted batched prefix mismatch at dim " << i;
+        }
+    }
+    if (out_i32) {
+        USER_CHECK(sorted->shape[sorted->shape.size() - 1] <= 0x7fffffffLL)
+            << "fast_searchsorted out_int32 requires sorted length <= INT32_MAX";
+    }
     if (!sorted->is_contiguous() || !values->is_contiguous()) {
         VarPtr sc = sorted->is_contiguous() ? VarPtr(sorted) : contiguous_storage(sorted);
         VarPtr vc = values->is_contiguous() ? VarPtr(values) : contiguous_storage(values);

@@ -15,7 +15,9 @@
 #include "codegen/opt/expr.h"
 #include "codegen/opt/pass_manager.h"
 #include "codegen/opt/pass/parallel_pass.h"
+#include "codegen/opt/pass/cuda_vectorize_pass.h"
 #include "ops/op_register.h"
+#include "ops/reindex_op.h"
 #include "codegen/opt/pass/loop_var_analyze_pass.h"
 
 namespace jittor {
@@ -908,6 +910,11 @@ static void vectorize_flat_loop(KernelIR* ir, KernelIR* func, KernelIR* call, co
     // Where a pointer or broadcast span is not aligned for its vector, the
     // vector part does nothing and the scalar loop does everything -- with a
     // grid sized for vectors, so slower, but the host needs no second kernel.
+    // A scalar broadcast may come from a separate BroadcastToOp. Its
+    // zero offset is independent even of the pack number. Only unconditional
+    // reads qualify, and a thread with no full pack must not touch it.
+    const bool cuda = fop->execution_backend() == BackendId::Cuda;
+    map<string, string> scalar_loads;
     string body, body_direct_only;
     for (auto& c : loop->children) {
         string text = c->to_string();
@@ -942,6 +949,23 @@ static void vectorize_flat_loop(KernelIR* ir, KernelIR* func, KernelIR* call, co
                 continue;
             }
             string idx = vec_trim(text.substr(a.begin + a.name.size() + 1, a.close - a.begin - a.name.size() - 1));
+            if (cuda && !stored.count(a.name) && !direct.count(a.name)
+                    && other.at(a.name) == 1 && endswith(idx, "_xid")
+                    && c->type == KernelIRType::define
+                    && c->check_attr(kir::rvalue, a.name + "[" + idx + "]")) {
+                uint oi, vi; Op* member; Var* var;
+                const auto expanded = vec_substitute(idx, defs);
+                if (pm->oc->try_get_op_var_by_name(a.name.substr(0, a.name.size()-1), oi, vi, member, var)
+                        && member->is_op(op_ids::broadcast_to())
+                        && expanded.find_first_not_of(" +*()0123456789") == string::npos
+                        && expr::make(expanded)->simplify()->to_string() == "0") {
+                    const string value = "jt_scalar_" + a.name;
+                    scalar_loads[a.name] = "const auto " + value + " = " + a.name + "[0];\n";
+                    text.replace(a.begin, a.close-a.begin+1, value);
+                    text_direct.replace(a.begin, a.close-a.begin+1, value);
+                    continue;
+                }
+            }
             auto sit = site_by_key.find(a.name + "@" + idx);
             if (sit != site_by_key.end()) {
                 const StridedSite* s = sit->second;
@@ -1106,21 +1130,36 @@ static void vectorize_flat_loop(KernelIR* ir, KernelIR* func, KernelIR* call, co
 #endif
     const string range_expr = loop->attrs[kir::rvalue];
     string vec_code = "const int64 jt_vecs = (" + aligned + coordinate_guard + ") ? (int64)(" + range_expr + ") / " + V + " : 0;\n";
+    // For 32-bit indices the grid below covers every pack: at least
+    // two lanes per pack and at most 2^30 threads. The scalar fallback
+    // can still have more work than the grid and keeps its 64-bit stride.
+    bool single_pack = cuda;
+    if (cuda)
+        for (auto* member : fop->ops)
+            if (member->uses_int64_index()) single_pack = false;
+    const string pack_loop = single_pack
+        ? "if (tid0 < jt_vecs) {\nconst int jt_iv = tid0;\n"
+        : "for (int64 jt_iv = (int64)tid0; jt_iv < jt_vecs; jt_iv += " + vector_stride + ") {\n";
+    if (!scalar_loads.empty()) {
+        vec_code += "if (tid0 < jt_vecs) {\n";
+        for (const auto& item : scalar_loads) vec_code += item.second;
+    }
     if (strided_sites.empty()) {
-        vec_code += "for (int64 jt_iv = (int64)tid0; jt_iv < jt_vecs; jt_iv += " + vector_stride + ") {\n" + blocked_copy + direct_loads + coordinate_prefix +
+        vec_code += pack_loop + blocked_copy + direct_loads + coordinate_prefix +
             "#pragma unroll\nfor (int jt_k = 0; jt_k < " + V + "; jt_k++) {\n" +
             index_t + " " + lv + " = (" + index_t + ")(jt_iv * " + V + " + jt_k);\n" + body + "}\n" + stores + "}\n";
     } else {
-        vec_code += "if (" + hoist_aligned + ") {\n"
-            "for (int64 jt_iv = (int64)tid0; jt_iv < jt_vecs; jt_iv += " + vector_stride + ") {\n" + direct_loads + strided_loads +
+        vec_code += "if (" + hoist_aligned + ") {\n" +
+            pack_loop + direct_loads + strided_loads +
             "#pragma unroll\nfor (int jt_k = 0; jt_k < " + V + "; jt_k++) {\n" +
             index_t + " " + lv + " = (" + index_t + ")(jt_iv * " + V + " + jt_k);\n" + body + "}\n" + stores + "}\n"
-            "} else {\n"
-            "for (int64 jt_iv = (int64)tid0; jt_iv < jt_vecs; jt_iv += " + vector_stride + ") {\n" + direct_loads +
+            "} else {\n" +
+            pack_loop + direct_loads +
             "#pragma unroll\nfor (int jt_k = 0; jt_k < " + V + "; jt_k++) {\n" +
             index_t + " " + lv + " = (" + index_t + ")(jt_iv * " + V + " + jt_k);\n" + body_direct_only + "}\n" + stores + "}\n"
             "}\n";
     }
+    if (!scalar_loads.empty()) vec_code += "}\n";
     vec_code += "const int64 jt_tail_start = jt_vecs * " + V + ";\n"
         "const int64 jt_remaining = (int64)(" + range_expr + ") - jt_tail_start;\n";
     // The scalar remainder/fallback loop strides in 64-bit arithmetic so
@@ -1277,6 +1316,64 @@ static bool match_affine_in_lv(const expr::Expr* e, const string& lv,
         }
     }
     return false;
+}
+
+// A two-dimensional permutation followed by pointwise arithmetic otherwise
+// vectorizes only the stores. Give a CTA a whole tile and feed the original
+// unrolled lane expression from shared memory. All launch and layout tests
+// are uniform across the block, including on reuse with a different shape.
+static string tiled_reindex(PassManager* pm, KernelIR* func,
+        const vector<KernelIR*>& loops, const unordered_map<string, string>& pointers,
+        const unordered_map<string, string>& defs, const string& dst, string body,
+        const string& base_defs, const string& stores) {
+    if (loops.size() != 2 || pointers.size() != 2 || cuda_block_width(pm->oc->op) != 256
+            || !loops[0]->check_attr(kir::lvalue, "id0") || !loops[1]->check_attr(kir::lvalue, "id1")
+            || !loops[0]->check_attr(kir::rvalue, "range0") || !loops[1]->check_attr(kir::rvalue, "range1")
+            || loops[0]->children.size() != 1 || func->children.back().get() != loops[0]) return "";
+    string p;
+    for (uint i = 0; i < pm->oc->op->ops.size(); ++i) {
+        auto* member = pm->oc->op->ops[i];
+        if (member->uses_int64_index()) return "";
+        if (member->is_op(op_ids::reindex())) {
+            auto* reindex = static_cast<ReindexOp*>(member);
+            if (!p.empty() || reindex->indexes != vector<string>{"i1", "i0"}
+                    || reindex->check_bounds || reindex->wrap_neg || !reindex->extras.empty()
+                    || !reindex->overflow_conditions.empty() || reindex->x->dsize() != 4) return "";
+            p = "op" + S(i) + "_";
+        } else if (!member->is_op(op_ids::binary()) && !member->is_op(op_ids::unary())
+                && !member->is_op(op_ids::array()) && !member->is_op(op_ids::broadcast_to())) return "";
+    }
+    const string src = p + "xp", load = src + "[" + p + "xid]";
+    if (p.empty() || !pointers.count(src) || src == dst || body.find(load) == string::npos
+            || !defs.count(p+"xid_raw0") || defs.at(p+"xid_raw0") != "int64(id1)"
+            || !defs.count(p+"xid_raw1") || defs.at(p+"xid_raw1") != "int64(id0)") return "";
+    for (auto name : {"xshape0", "xshape1", "xstride0", "xstride1"}) {
+        auto* arg = func->find_define(p + name);
+        if (!arg || arg->flist != &func->inner) return "";
+    }
+    body.replace(body.find(load), load.size(), "jt_cached");
+    if (vec_contains_ident(body, src)) return "";
+    return "if (blockDim.x == 256 && range0 >= 32 && range1 >= 32 && "
+        "!(range0 % 32) && !(range1 % 32) && " + p + "xshape0 == range1 && " + p +
+        "xshape1 == range0 && " + p + "xstride0 == range0 && " + p + "xstride1 == 1 && "
+        "!(((size_t)" + src + " | (size_t)" + dst + ") & 15) && "
+        "(size_t)" + src + " - (size_t)" + dst + " >= (size_t)range0*range1*4 && "
+        "(size_t)" + dst + " - (size_t)" + src + " >= (size_t)range0*range1*4) {\n"
+        "__shared__ unsigned jt_tile[32][32];\n"
+        "const int r = threadIdx.x / 8, c = (threadIdx.x % 8) * 4;\n"
+        "const int tiles = (range0/32)*(range1/32);\n"
+        "for (int t = blockIdx.x; t < tiles; t += gridDim.x) {\n"
+        "const int x = t % (range0/32) * 32, y = t / (range0/32) * 32;\n"
+        "uint4 jt_pack = *reinterpret_cast<const uint4*>(" + src + " + (y+r)*range0+x+c);\n"
+        "#pragma unroll\nfor (int k=0; k<4; ++k) jt_tile[r][(c+k)^r] = reinterpret_cast<unsigned*>(&jt_pack)[k];\n"
+        "__syncthreads();\n"
+        "const int id0 = x+r, jt_iv = (y+c)/4;\n" + base_defs +
+        "uint4 jt_raw_" + dst + ";\n"
+        "#pragma unroll\nfor (int jt_k=0; jt_k<4; ++jt_k) {\n"
+        "const int id1 = y+c+jt_k;\n"
+        "unsigned jt_bits = jt_tile[c+jt_k][r^(c+jt_k)];\n"
+        "const auto jt_cached = *reinterpret_cast<" + pointers.at(src) + "*>(&jt_bits);\n"
+        + body + "}\n" + stores + "if (t + gridDim.x < tiles) __syncthreads();\n}\nreturn;\n}\n";
 }
 
 static void vectorize_inner_loop(KernelIR* func, KernelIR* call,
@@ -1454,7 +1551,7 @@ static void vectorize_inner_loop(KernelIR* func, KernelIR* call,
         body += text + "\n";
     }
 
-    string base_defs, aligned = "true", loads, stores;
+    string base_defs, aligned = "true", loads, stores, invariant;
     for (const auto& p : vec_ptrs) {
         uint op_id, opvar_id; Op* vop; Var* var;
         pm->oc->try_get_op_var_by_name(p.substr(0, p.size() - 1), op_id, opvar_id, vop, var);
@@ -1470,16 +1567,25 @@ static void vectorize_inner_loop(KernelIR* func, KernelIR* call,
             stores += "*reinterpret_cast<" + vtype + "*>(" + p + " + jt_base_" + p + " + jt_iv * " + V + ") = jt_raw_" + p + ";\n";
     }
     for (const auto& p : bcast_ptrs) {
-        loads += pointers[p] + " jt_bcast_" + p + " = " + p + "[" + bcast_idx[p] + "];\n";
+        auto& target = pm->oc->op->execution_backend() == BackendId::Cuda ? invariant : loads;
+        target += pointers[p] + " jt_bcast_" + p + " = " + p + "[" + bcast_idx[p] + "];\n";
     }
 
+    if (pm->oc->op->execution_backend() == BackendId::Cuda && lanes == 4
+            && vec_ptrs.size() == 1 && stored.size() == 1 && stored.count(vec_ptrs[0])
+            && stored.at(vec_ptrs[0]) == 1 && unit_base.at(vec_ptrs[0]) == "id0*range1") {
+        string tile = tiled_reindex(pm, func, new_loops, pointers, defs, vec_ptrs[0], body, base_defs, stores);
+        if (!tile.empty()) func->insert(func->children.size() - 1, tile, true);
+    }
     string vec_code = base_defs
         + "const int64 jt_vecs = (" + aligned + ") ? (int64)(" + inner_range + ") / " + V + " : 0;\n"
+        + (invariant.empty() ? "" : "if ((int64)" + tid + " < jt_vecs) {\n" + invariant)
         + "for (int64 jt_iv = (int64)" + tid + "; jt_iv < jt_vecs; jt_iv += (int64)" + tnum + ") {\n"
         + loads
         + "#pragma unroll\nfor (int jt_k = 0; jt_k < " + V + "; jt_k++) {\n"
         + index_t + " " + lv + " = (" + index_t + ")(jt_iv * " + V + " + jt_k);\n"
         + body + "}\n" + stores + "}\n"
+        + (invariant.empty() ? "" : "}\n")
         + "const int64 jt_tail_start = jt_vecs * " + V + ";\n"
         + "const int64 jt_remaining = (int64)(" + inner_range + ") - jt_tail_start;\n";
 
@@ -1788,6 +1894,19 @@ static bool rocm_direct_heavy_grid(KernelIR* ir, KernelIR* func, KernelIR* call,
 }
 #endif
 
+// Reuse the same access proofs and emitter as the other generated devices.
+// ParallelPass has already excluded atomics and non-unit induction steps.
+void CudaVectorizePass::run() {
+    auto* scheduled = pm->get_pass<ParallelPass>();
+    if (!scheduled) return;
+    for (auto& item : scheduled->cuda_loops) {
+        if (item.loops.size() == 1)
+            vectorize_flat_loop(ir, item.func, item.call, item.ranges.front(), op, pm);
+        else
+            vectorize_inner_loop(item.func, item.call, item.loops, item.ranges, pm);
+    }
+}
+
 void ParallelPass::run() {
     auto parallel = op->get_loop_option("parallel");
     auto fix_thread_num = op->get_loop_option("fix_thread_num", 0);
@@ -2066,10 +2185,13 @@ void ParallelPass::run() {
                     tn0->attrs[kir::rvalue] = "std::min(NanoVector::get_nbits(" + range + "-1)-1, 30)";
                     p1->attrs[kir::rvalue] = "(int)std::max(std::min((" + range + "+" + block + "-1)/" + block
                         + ", (int64)std::max(thread_num/" + block + ", 1)), (int64)1)";
-                    if (vectorize_flat_loops)
+                }
+                if (!has_atomic && is_cuda && unit_step && vectorize_flat_loops && !new_loops.empty()) {
+                    if (op->execution_backend() == BackendId::Cuda)
+                        cuda_loops.push_back({func, call.get(), new_loops, ranges});
+                    else if (new_loops.size() == 1)
                         vectorize_flat_loop(ir, func, call.get(), total_range, op, pm);
-                } else if (is_cuda && new_loops.size() >= 2 && unit_step) {
-                    if (vectorize_flat_loops)
+                    else
                         vectorize_inner_loop(func, call.get(), new_loops, ranges, pm);
                 }
                 if (!is_cuda) {
