@@ -13,6 +13,7 @@ The arithmetic is the one ``optimizer_api._adam_step`` uses per parameter.
 """
 
 from contextlib import nullcontext
+from functools import lru_cache
 
 import jittor as jt
 from jittor._core.var import device_scope_like
@@ -31,6 +32,78 @@ _MAX_SINGLE_LAUNCH_ENTRIES = 256
 _NATIVE_DTYPE_GETTER = None
 _ALLOWED_NATIVE_DTYPES = None
 _STORAGE_IS_CONTIGUOUS = None
+
+
+def _dense(t):
+    return t if t._storage_is_contiguous() else t.contiguous()
+
+
+_SCALAR_MOMENTS = """
+    #include "ops/composite/adamw_lerp.h"
+
+    __global__ static void adamw_moments(
+            const float* g, const float* m, const float* v, float* mean,
+            float* variance, int64_t n, float w, float beta2, float a2) {
+        const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+        if (i >= n) return;
+        const float grad = g[i];
+        if (mean) mean[i] = jittor::adamw_lerp(m[i], grad, w);
+        if (variance) variance[i] = fmaf(a2, __fmul_rn(grad, grad), __fmul_rn(beta2, v[i]));
+    }
+"""
+
+
+@lru_cache(maxsize=3)
+def _moment_kernel(args):
+    return jt.compile_code(
+        backend="cuda", scalar_names=("weight", "beta2", "a2"),
+        cuda_header=_SCALAR_MOMENTS, cuda_src=f"""
+            const int64_t n = out0->num;
+            if (n) adamw_moments<<<(n + 255) / 256, 256>>>(
+                in0_p, {args}, n, weight, beta2, a2);
+        """)
+
+
+def scalar_moments(grad, momentum, variance, beta1, beta2):
+    """Combine independent FP32 moments. Omit one input for ordered writes."""
+    if momentum is None:
+        inputs, args = [grad, variance], "nullptr, in1_p, nullptr, out0_p"
+    elif variance is None:
+        inputs, args = [grad, momentum], "in1_p, nullptr, out0_p, nullptr"
+    else:
+        inputs, args = [grad, momentum, variance], "in1_p, in2_p, out0_p, out1_p"
+    count = len(inputs) - 1
+    with device_scope_like(grad):
+        return _moment_kernel(args)(
+            [grad.shape] * count, ["float32"] * count, [_dense(t) for t in inputs],
+            scalars=(1 - beta1, beta2, 1 - beta2))
+
+
+@lru_cache(maxsize=1)
+def _addcdiv_kernel():
+    return jt.compile_code(
+        backend="cuda", scalar_names=("inv_correction", "eps", "scale"),
+        cuda_src="""
+            __global__ static void adamw_addcdiv(
+                    const float* p, const float* m, const float* v, float* out,
+                    int64_t n, float inv_correction, float eps, float scale) {
+                const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+                if (i >= n) return;
+                const float denom = __fmul_rn(__fsqrt_rn(v[i]), inv_correction) + eps;
+                out[i] = fmaf(scale, __fdiv_rn(m[i], denom), p[i]);
+            }
+            const int64_t n = out0->num;
+            if (n) adamw_addcdiv<<<(n + 255) / 256, 256>>>(
+                in0_p, in1_p, in2_p, out0_p, n, inv_correction, eps, scale);
+        """)
+
+
+def scalar_addcdiv(param, momentum, variance, inv_correction, eps, scale):
+    """Round the reciprocal on the host and the quotient before addcdiv_."""
+    with device_scope_like(param):
+        return _addcdiv_kernel()(
+            param.shape, "float32", [_dense(t) for t in (param, momentum, variance)],
+            scalars=(inv_correction, eps, scale))
 
 
 def _bind_native_dtypes():
