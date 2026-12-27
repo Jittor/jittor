@@ -12,6 +12,29 @@ import numpy as np
 from jittor import Function
 
 class TestCodeOp(unittest.TestCase):
+    def test_compiled_code_snapshots_data_before_scalar_conversion(self):
+        kernel = jt.compile_code(cpu_src='out0_p[0] = data["scale"] + data["bias"];')
+        with jt.flag_scope(use_cuda=0, lazy_execution=1):
+            for padding in (0, 16):
+                data = {}
+
+                class Scale:
+                    def __float__(self):
+                        data.clear()
+                        return 2.0
+
+                data["scale"] = Scale()
+                data.update({str(i): i for i in range(padding)})
+                data["bias"] = 3.0
+                first = kernel([1], "float32", [], data=data)
+                self.assertEqual(data, {})
+                data.update(scale=-1.0, bias=4.0)
+                second = kernel([1], "float32", [], data=data)
+                data.clear()
+                self.assertFalse(first.is_finished)
+                self.assertEqual(second.item(), 3.0)
+                self.assertEqual(first.item(), 5.0)
+
     def test_repeated_source_can_use_distinct_headers_and_inputs(self):
         source = "for (int i=0; i<out_shape0; ++i) @out(i) = @in0(i) + OFFSET;"
         with jt.flag_scope(use_cuda=0), jt.no_grad():
