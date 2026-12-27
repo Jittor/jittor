@@ -15,7 +15,7 @@ from _helpers.runtime_policy import preserve_policy as _test_preserve_policy
 from jittor._runtime.dispatch import override_kernel
 from jittor.backends.cuda.kernels.nn.group_norm_cuda import _group_norm_cuda
 from jittor.backends.cuda.kernels.misc.istft_cuda import _istft_overlap_add_cuda
-from jittor.backends.cuda.kernels.nn.pad_nd_cuda import _pad_nd_cuda
+from jittor._runtime.dispatch import backend_op as _backend_op
 
 _HAS_CUDA = _test_capability.check_accelerator("cuda", backend=jt).enabled
 
@@ -645,7 +645,7 @@ class TestPadNDCuda(unittest.TestCase):
                     with jt.flag_scope(use_cuda=use_cuda):
                         x = jt.array(x_np).cast(dt)
                         if use_cuda:
-                            self.assertIsNotNone(_pad_nd_cuda(x, pad, mode, val))
+                            self.assertIsNotNone(_backend_op("pad4d")(x, pad[0], pad[1], 0, 0, {"constant": 0, "replicate": 1, "reflect": 2, "circular": 3}[mode], float(val)))
                         y = nn.pad(x, pad, mode=mode, value=val)
                         dy = jt.array(dy_np).cast(dt)
                         loss = (y.float64() * dy.float64()).sum() if dt == "float64" else (y.float32() * dy.float32()).sum()
