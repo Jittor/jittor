@@ -1138,6 +1138,36 @@ class TestTorchBootstrap(unittest.TestCase):
             self.assertIsNotNone(extension)
             self.assertEqual(extension.setup_py, str(root / "setup.py"))
 
+    def test_setuptools_recovery_checks_deleted_output_stamp(self):
+        from jittor.compat.shim import build, cpp_extension
+
+        with tempfile.TemporaryDirectory(dir=_TEST_STATE_ROOT) as directory, \
+                mock.patch.dict(os.environ, JITTOR_TORCH_EXTENSIONS_DIR=directory), \
+                mock.patch.object(cpp_extension, "toolchain_signature") as signature, \
+                mock.patch.object(build.subprocess, "run") as run:
+            root = pathlib.Path(directory).resolve() / "project"
+            root.mkdir()
+            (root / "setup.py").touch()
+            _, lib = build._setuptools_build_dirs(root)
+            cached = lib / "pkg" / "probe.so"
+            cached.parent.mkdir(parents=True)
+            cached.write_bytes(b"old binary")
+            output = root / "pkg" / "probe.so"
+            signature.return_value = {"cc_path": "old"}
+            cpp_extension.write_toolchain_stamp(output)
+
+            # Only build-lib and the out-of-tree stamp survived cleanup.
+            self.assertEqual(build.build_extension_dirs([root]), [str(root)])
+            self.assertNotIn("--force", run.call_args.args[0])
+            signature.return_value = {"cc_path": "new"}
+            self.assertEqual(build.build_extension_dirs([root]), [str(root)])
+            self.assertIn("--force", run.call_args.args[0])
+
+            # Custom BuildExtension manages its own cached output and objects.
+            cpp_extension.write_toolchain_stamp(cached)
+            self.assertEqual(build.build_extension_dirs([root]), [str(root)])
+            self.assertNotIn("--force", run.call_args.args[0])
+
     def test_explicit_project_runtime_defaults_to_user_cache(self):
         from jittor.compat.shim.preflight import project_runtime_root
 

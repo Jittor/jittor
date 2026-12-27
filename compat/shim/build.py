@@ -268,6 +268,24 @@ def _setuptools_build_root(ext_root: pathlib.Path, env: Optional[dict] = None) -
     return build_temp.parents[3]
 
 
+def _stale_setuptools_restore(ext_root: pathlib.Path, build_lib: pathlib.Path) -> bool:
+    from jittor.compat.shim import cpp_extension
+
+    for cached in _extension_outputs(os.fspath(build_lib)):
+        output = ext_root / pathlib.Path(cached).relative_to(build_lib)
+        if output.is_file():
+            continue
+        # Custom BuildExtension manages its own stamped build-lib outputs.
+        if os.path.isfile(cpp_extension.stamp_path(cached)):
+            continue
+        # Plain setuptools may copy the library back without recompiling.
+        # Its in-place stamp lives outside the source tree and survives deletion.
+        if os.path.isfile(cpp_extension.stamp_path(output)):
+            if not cpp_extension.output_matches_toolchain(output):
+                return True
+    return False
+
+
 def _cached_setuptools_outputs_current(
     ext: NativeExtension,
     inputs: Sequence[str],
@@ -405,6 +423,8 @@ def build_extension_dirs(
             "--build-lib",
             os.fspath(build_lib),
         ]
+        if _stale_setuptools_restore(ext_root, build_lib):
+            cmd.append("--force")
         try:
             subprocess.run(
                 cmd,
