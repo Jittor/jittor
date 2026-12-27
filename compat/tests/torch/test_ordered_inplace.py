@@ -177,3 +177,27 @@ def test_integer_updates_preserve_large_values_and_prior_readers(device, dtype, 
         value.add_(17)
         np.testing.assert_array_equal(value.numpy(), expected + 17)
         np.testing.assert_array_equal(prior.numpy(), expected)
+
+
+@pytest.mark.parametrize('pending', [False, True])
+def test_ordered_probe_once_after_destination_is_ready(device, monkeypatch, pending):
+    original = jt.core._try_ordered_unaliased_inplace
+    probes = []
+
+    def observe(target, source):
+        probes.append(bool(target._mem_ptr_now))
+        return original(target, source)
+
+    with torch.no_grad():
+        base, expected = _allocated(device)
+        value = base + 1
+        if not pending:
+            value.sync()
+        assert bool(value._mem_ptr_now) != pending
+        snapshot = value * 2
+        source = torch.zeros_like(value)
+        monkeypatch.setattr(jt.core, '_try_ordered_unaliased_inplace', observe)
+        value._optimizer_update(source)
+        assert probes == [True]
+        np.testing.assert_array_equal(snapshot.numpy(), (expected + 1) * 2)
+        np.testing.assert_array_equal(value.numpy(), np.zeros_like(expected))
