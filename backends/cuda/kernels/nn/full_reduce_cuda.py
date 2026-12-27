@@ -24,6 +24,7 @@ from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 from functools import lru_cache, wraps
 
 import jittor as jt
+from jittor._runtime import dispatch as _dispatch
 from jittor._runtime.backend_libraries import library_resource
 from jittor._runtime.dispatch import dispatch_context, optional_kernel, try_dispatch
 
@@ -300,8 +301,21 @@ def _route(native, mean):
 
     def reduce_entry(x, *args, **kwargs):
         is_var = isinstance(x, jt.Var)
-        if is_var and any(s < 0 for s in x.uncertain_shape):
-            return native(x, *args, **kwargs)
+        if is_var:
+            # Only explicit CPU placement is independent of the runtime and
+            # frontend device scopes. The registry includes wildcard entries
+            # and invalidates its candidate lists on mutation.
+            if (x.placement_backend == 0
+                    and _dispatch.select_kernel is _dispatch._NATIVE_SELECT_OWNER
+                    and _dispatch.dispatch_context is _dispatch._NATIVE_DISPATCH_CONTEXT
+                    and not _dispatch._candidates("nn.full_reduce", "cpu")
+                    and (not mean or not _dispatch._candidates("nn.spatial_mean", "cpu"))
+                    and not _dispatch._candidates("nn.axis_reduce", "cpu")):
+                return native(x, *args, **kwargs)
+            # Avoid building a generator for every accelerator reduction.
+            for size in x.uncertain_shape:
+                if size < 0:
+                    return native(x, *args, **kwargs)
         if mean and is_var and x.ndim == 4:
             keep = _spatial_reduction(args, kwargs)
             if keep is not None:

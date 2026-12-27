@@ -324,6 +324,20 @@ class TestAutogradGradAPI(Base):
             self.ac(x.grad.numpy(), 2 * x0, atol=1e-5, msg=f"backward grad {dev}")
         both_devices(body)
 
+    def test_backward_rejects_broadcastable_gradient(self):
+        def body(dev):
+            x = torch.ones(2, 3, device=dev, requires_grad=True)
+            y = x.transpose(0, 1)
+            for shape in [(), (2,), (1, 2), (3, 1)]:
+                with self.subTest(device=dev, shape=shape):
+                    with self.assertRaisesRegex(RuntimeError, "Mismatch in shape"):
+                        y.backward(torch.ones(shape, device=dev))
+                    self.assertIsNone(x.grad)
+            # A rejected seed must leave the graph usable.
+            y.backward(torch.ones_like(y))
+            self.ac(x.grad.cpu().numpy(), np.ones((2, 3)))
+        both_devices(body)
+
 
 # ------------------------------------------------------------------------ stop / no_grad
 

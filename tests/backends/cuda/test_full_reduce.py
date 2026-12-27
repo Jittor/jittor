@@ -20,6 +20,32 @@ from jittor.backends.cuda.kernels.nn.full_reduce_cuda import _full_reduce_cuda, 
 class TestFullReduceDispatch(unittest.TestCase):
     """Which calls the fast path accepts. Runs without a GPU."""
 
+    def test_explicit_cpu_skips_empty_registry_but_honors_overrides(self):
+        from unittest.mock import patch
+        from jittor._runtime.dispatch import override_kernel
+        from jittor.backends.cuda.kernels.nn import full_reduce_cuda, spatial_mean_cuda
+
+        with jt.flag_scope(use_cuda=0):
+            x = jt.array(np.arange(8, dtype="float32").reshape(1, 2, 2, 2)).cpu()
+            with patch.object(full_reduce_cuda, "_full_reduce_cuda") as full, \
+                    patch.object(spatial_mean_cuda, "_spatial_mean_cuda") as spatial:
+                sums = x.sum(), jt.sum(x)
+                means = x.mean(), jt.mean(x)
+                planes = x.mean((2, 3))
+                full.assert_not_called()
+                spatial.assert_not_called()
+            for result in sums:
+                self.assertEqual(result.item(), 28)
+            for result in means:
+                self.assertEqual(result.item(), 3.5)
+            np.testing.assert_array_equal(planes.numpy(), [[1.5, 5.5]])
+
+            with override_kernel("nn.full_reduce", "cpu", lambda x, divisor: x):
+                self.assertIs(x.sum(), x)
+            with override_kernel("nn.spatial_mean", "*", lambda x, keepdim: x):
+                self.assertIs(jt.mean(x, dims=(2, 3)), x)
+            self.assertEqual(x.sum().item(), 28)
+
     def test_full_reduce_contexts_leave_module_views_lazy(self):
         for mean in (False, True):
             function = _full_sum_cuda_cls("float32", mean)

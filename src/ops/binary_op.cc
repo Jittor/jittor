@@ -1005,6 +1005,9 @@ VarPtr dirty_clone_broadcast(Var* v) {
     Op* op = v->input();
     // dirty fix conv duplicated
     if (op && !v->is_finished() && v->shape.size() > 4 && op->type() == OpType::broadcast) {
+        // A duplicate bypasses the node where higher-order gradients must
+        // accumulate before its hook runs.
+        if (v->grad_hook) return v;
         auto vp = op->duplicate();
         if (vp) {
             // TODO: loop options should be set to op, rather than var
