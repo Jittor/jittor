@@ -1405,26 +1405,20 @@ def _layer_norm_no_grad_cuda(
                     and (jt.flags.async_flush_ops > 0 or jt.flags.auto_flush_ops > 0)
                     and not x.is_finished and x._producer_unary() == "float32"
                 )
-                if w_arg is not None and b_arg is not None:
+                if b_arg is not None:
                     y = _BACKEND_LAYER_NORM(x, w_arg, b_arg, eps_value)
-                    if y is not None:
-                        if defer_flush:
-                            y = jt.core.ops.multiply(y, jt.float32(1.0).stop_grad())
-                        return _offer_narrow_layer_norm(y, x, normalized_shape, weight, bias, eps)
                 elif w_arg is not None:
                     y = _BACKEND_LAYER_NORM(x, w_arg, eps_value)
-                    if y is not None:
-                        if defer_flush:
-                            y = jt.core.ops.multiply(y, jt.float32(1.0).stop_grad())
-                        return _offer_narrow_layer_norm(y, x, normalized_shape, weight, bias, eps)
                 else:
                     y = _BACKEND_LAYER_NORM(x, eps_value)
-                    if y is not None:
-                        if defer_flush:
-                            y = jt.core.ops.multiply(y, jt.float32(1.0).stop_grad())
-                            y = _offer_narrow_layer_norm(y, x, normalized_shape, weight, bias, eps)
+                if y is not None:
+                    if defer_flush:
+                        y = jt.core.ops.multiply(y, jt.float32(1.0).stop_grad())
+                    if w_arg is not None or defer_flush:
+                        y = _offer_narrow_layer_norm(y, x, normalized_shape, weight, bias, eps)
+                    if w_arg is None:
                         y._jt_plain_ln = (x, eps_value)
-                        return y
+                    return y
     if scalar_affine:
         scale_value = float(weight)
         offset_value = float(bias)

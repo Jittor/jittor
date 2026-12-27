@@ -4,6 +4,7 @@ from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 import numpy as np
 
 import jittor as jt
+from jittor._runtime import dispatch as _jt_dispatch
 from jittor._runtime.dispatch import _is_registered, backend_op, dispatch_context, try_dispatch
 from jittor.nn.functional._layout import channels_last_source
 
@@ -13,6 +14,7 @@ from ... import _arg_policy
 _BACKEND_UNARY_EXT = backend_op("unary_ext")
 _BACKEND_PRELU = backend_op("prelu")
 _BACKEND_SILU = backend_op("silu")
+_silu_module = None
 
 
 _INPLACE_CONSEQUENCE = (
@@ -406,24 +408,6 @@ def sigmoid(x):
     return jt.sigmoid(x)
 
 
-class _SwiGLUTrainingFunction(jt.Function):
-    """Differentiable vectorized CUDA SwiGLU ``silu(gate) * up``."""
-
-    def execute(self, gate, up):
-        from jittor.backends.cuda.kernels.nn.silu_cuda import _swiglu_forward_cuda
-
-        self.saved = (gate, up)
-        return _swiglu_forward_cuda(gate, up)
-
-    def grad(self, grad_out):
-        if grad_out is None:
-            return None, None
-        from jittor.backends.cuda.kernels.nn.silu_cuda import _swiglu_backward_cuda
-
-        gate, up = self.saved
-        return _swiglu_backward_cuda(grad_out, gate, up)
-
-
 class _FusedSwiGLUGateUp(jt.Function):
     """Fused SwiGLU ``silu(x @ w_gate.T) * (x @ w_up.T)`` for BF16/FP16 training.
 
@@ -570,9 +554,11 @@ def silu(x, inplace=False):     # inplace: accepted for torch/mmcv compat, ignor
                 if len(cse_cap.pure_unary) >= 64:
                     cse_key = None
     # Register lazily, then retain the shared dispatch entry for every backend.
-    from jittor.backends.cuda.kernels.nn.silu_cuda import _silu_no_grad_cuda
-    from jittor._runtime import dispatch as _jt_dispatch
-    _canonical_silu = getattr(_silu_no_grad_cuda, "__wrapped__", _silu_no_grad_cuda)
+    global _silu_module
+    if _silu_module is None:
+        from jittor.backends.cuda.kernels.nn import silu_cuda as _silu_module
+    provider = _silu_module._silu_no_grad_cuda
+    _canonical_silu = getattr(provider, "__wrapped__", provider)
     _silu_entries = _jt_dispatch._kernels.get(("nn.silu", "cuda"))
     _silu_overridden = bool(_silu_entries and not (
         len(_silu_entries) == 1

@@ -2259,6 +2259,24 @@ def _supports_group_norm(x, num_groups, weight, bias, eps):
     return True
 
 
+def _offer_group_norm_silu(out, x, groups, weight, bias, eps):
+    """Only a pending GroupNorm can be replaced by its fused SiLU variant."""
+    operands = tuple(v for v in (x, weight, bias) if isinstance(v, jt.Var))
+    versions = tuple((v.id, v._saved_storage_version()) for v in operands)
+    shape, dtype = tuple(x.shape), _dtype_name(x.dtype)
+
+    def fuse_activation(act):
+        if act != "silu":
+            return None
+        if tuple((v.id, v._saved_storage_version()) for v in operands) != versions:
+            return None
+        if tuple(x.shape) != shape or _dtype_name(x.dtype) != dtype:
+            return None
+        return _BACKEND_GROUP_NORM(x, groups, weight, bias, eps, 1)
+
+    offer_activation(out, fuse_activation)
+
+
 @optional_kernel("nn.group_norm", ("cuda", "rocm_legacy", "corex_legacy"),
                  dtypes=("float32", "float16", "bfloat16"),
                  supports=_supports_group_norm)
@@ -2285,20 +2303,7 @@ def _group_norm_cuda(x, num_groups, weight, bias, eps):
         fast = _BACKEND_GROUP_NORM(x, int(num_groups), weight, bias, float(eps), 0)
         if fast is not None:
             if not fast.is_finished:
-                snap_vars = tuple(v for v in (x, weight, bias) if isinstance(v, jt.Var))
-                snap_stamps = tuple((v.id, v._saved_storage_version()) for v in snap_vars)
-                snap_dtype = _dtype_name(x.dtype)
-                _act_map = {"silu": 1}
-                def _fuse_act(act):
-                    act_id = _act_map.get(act)
-                    if act_id is None:
-                        return None
-                    if tuple((v.id, v._saved_storage_version()) for v in snap_vars) != snap_stamps:
-                        return None
-                    if tuple(int(s) for s in x.shape) != shape or _dtype_name(x.dtype) != snap_dtype:
-                        return None
-                    return _BACKEND_GROUP_NORM(x, int(num_groups), weight, bias, float(eps), act_id)
-                offer_activation(fast, _fuse_act)
+                _offer_group_norm_silu(fast, x, int(num_groups), weight, bias, float(eps))
             return fast
     batch, channels = shape[0], shape[1]
     spatial = math.prod(shape[2:]) if len(shape) > 2 else 1
