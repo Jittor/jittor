@@ -86,3 +86,18 @@ def test_autocast_enter_exit_refreshes_once(device, monkeypatch):
     assert calls == 2
     assert torch.is_autocast_enabled(device) == prev_enabled
     assert torch.get_autocast_dtype(device) == prev_dtype
+
+
+@pytest.mark.parametrize('method', [False, True])
+def test_autocast_sqrt_keeps_input_precision(device, method):
+    values = np.array([.25, 2., 9.], dtype=np.float32)
+    inputs = torch.tensor(values, device=device, requires_grad=True)
+    with torch.autocast(device, dtype=torch.bfloat16):
+        output = inputs.sqrt() if method else torch.sqrt(inputs)
+        assert torch.sqrt(inputs.half()).dtype == torch.float16
+    require_residency(output, device)
+    assert output.dtype == torch.float32
+    np.testing.assert_array_equal(output.detach().cpu().numpy(), np.sqrt(values))
+    output.sum().backward()
+    require_residency(inputs.grad, device)
+    np.testing.assert_array_equal(inputs.grad.cpu().numpy(), .5 / np.sqrt(values))
