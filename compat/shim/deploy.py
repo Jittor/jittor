@@ -707,22 +707,45 @@ def _preserve_unrecovered_backups(unrecovered, target):
     return recovery_root, preserved
 
 
+@contextlib.contextmanager
+def _deployment_lock(target):
+    # The manifest and journal are replaced or removed during publication.
+    # Lock the stable directory instead, without writing to an unowned site.
+    if os.name != "posix":
+        yield
+        return
+
+    import fcntl
+
+    fd = os.open(target, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
 def deploy(target=None, resource_root=None, include_xla=False):
     requested_target = target or _default_site_packages()
     normalised_target = _normalise_target(requested_target)
-    done = []
     plan = _plan(
         normalised_target,
         resource_root=resource_root,
         include_xla=bool(include_xla),
     )
+    os.makedirs(normalised_target, exist_ok=True)
+    with _deployment_lock(normalised_target):
+        return _deploy_locked(requested_target, normalised_target, plan, resource_root)
+
+
+def _deploy_locked(requested_target, normalised_target, plan, resource_root):
+    done = []
     for src, dst in plan:
         _ensure_safe_parent(normalised_target, dst)
         _ensure_distinct_files(src, dst)
     _owned, obsolete_entries, prune_only_entries, record_owners = _check_ownership(
         normalised_target, plan, resource_root=resource_root
     )
-    os.makedirs(normalised_target, exist_ok=True)
 
     pending_path = _pending_manifest_path(normalised_target)
     with tempfile.TemporaryDirectory(
