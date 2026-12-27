@@ -1967,6 +1967,7 @@ include src/runtime/float32_precision.cc
 include src/runtime/float32_precision.h
 include src/runtime/graph_capture.cc
 include src/runtime/graph_capture.h
+include src/runtime/graph_entry_state.h
 include src/runtime/graph_pool.cc
 include src/runtime/graph_pool.h
 include src/runtime/holder_state.cc
