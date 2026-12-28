@@ -24,6 +24,43 @@ namespace jittor {
 // and no static-initialisation order between the flag and the tables matters.
 DECLARE_FLAG(int, jit_cache_size);
 
+// Mix one segment of an in-memory cache key. The execution planner and
+// fused kernels chain segments, each with its own length and caller seed.
+// Callers retain the complete key and compare it on lookup.
+inline uint64_t mix_jit_key_bytes(uint64_t h, const void* raw, size_t len) noexcept {
+    const uint64_t m = 0xc6a4a7935bd1e995ULL;
+    const int r = 47;
+    h ^= uint64_t(len) * m;
+    const char* p = static_cast<const char*>(raw);
+    while (len >= 8) {
+        uint64_t k;
+        std::memcpy(&k, p, sizeof(k));
+        p += 8;
+        len -= 8;
+        k *= m;
+        k ^= k >> r;
+        k *= m;
+        h ^= k;
+        h *= m;
+    }
+    const unsigned char* tail = reinterpret_cast<const unsigned char*>(p);
+    switch (len) {
+        case 7: h ^= uint64_t(tail[6]) << 48; // fallthrough
+        case 6: h ^= uint64_t(tail[5]) << 40; // fallthrough
+        case 5: h ^= uint64_t(tail[4]) << 32; // fallthrough
+        case 4: h ^= uint64_t(tail[3]) << 24; // fallthrough
+        case 3: h ^= uint64_t(tail[2]) << 16; // fallthrough
+        case 2: h ^= uint64_t(tail[1]) << 8;  // fallthrough
+        case 1: h ^= uint64_t(tail[0]);
+                h *= m;
+        default: break;
+    }
+    h ^= h >> r;
+    h *= m;
+    h ^= h >> r;
+    return h;
+}
+
 // A bounded map from a jit key to a compiled product.
 //
 // This was `string_view_map`, whose keys were `string_view`s into a
@@ -128,37 +165,7 @@ struct jit_cache_map {
     size_t capacity = 0;
 
     static inline uint64 hash_bytes(const char* data, size_t len) {
-        const uint64 m = 0xc6a4a7935bd1e995ULL;
-        const int r = 47;
-        uint64 h = 0x84222325cbf29ce4ULL ^ (uint64(len) * m);
-        const char* p = data;
-        const char* end = data + (len & ~size_t(7));
-        while (p != end) {
-            uint64 k;
-            std::memcpy(&k, p, sizeof(k));
-            p += 8;
-            k *= m;
-            k ^= k >> r;
-            k *= m;
-            h ^= k;
-            h *= m;
-        }
-        const unsigned char* tail = reinterpret_cast<const unsigned char*>(p);
-        switch (len & 7) {
-            case 7: h ^= uint64(tail[6]) << 48; // fallthrough
-            case 6: h ^= uint64(tail[5]) << 40; // fallthrough
-            case 5: h ^= uint64(tail[4]) << 32; // fallthrough
-            case 4: h ^= uint64(tail[3]) << 24; // fallthrough
-            case 3: h ^= uint64(tail[2]) << 16; // fallthrough
-            case 2: h ^= uint64(tail[1]) << 8;  // fallthrough
-            case 1: h ^= uint64(tail[0]);
-                    h *= m;
-            default: break;
-        }
-        h ^= h >> r;
-        h *= m;
-        h ^= h >> r;
-        return h;
+        return mix_jit_key_bytes(0x84222325cbf29ce4ULL, data, len);
     }
 
     inline size_t max_entries() const {

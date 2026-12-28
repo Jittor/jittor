@@ -16,6 +16,7 @@
 #include "runtime/traversal_state.h"
 #include "ops/op_register.h"
 #include "utils/graph_build_profile.h"
+#include "utils/jit_cache_map.h"
 #include <cstdlib>
 #include <sstream>
 #ifndef JIT
@@ -571,49 +572,15 @@ struct FusedKernelKey {
     }
 };
 
-static inline uint64_t fk_hash_mix(uint64_t h, const void* raw, size_t len) noexcept {
-    const uint64_t m = 0xc6a4a7935bd1e995ULL;
-    const int r = 47;
-    h ^= uint64_t(len) * m;
-    const char* p = static_cast<const char*>(raw);
-    const char* end = p + (len & ~size_t(7));
-    while (p != end) {
-        uint64_t k;
-        std::memcpy(&k, p, sizeof(k));
-        p += 8;
-        k *= m;
-        k ^= k >> r;
-        k *= m;
-        h ^= k;
-        h *= m;
-    }
-    const unsigned char* tail = reinterpret_cast<const unsigned char*>(p);
-    switch (len & 7) {
-        case 7: h ^= uint64_t(tail[6]) << 48; // fallthrough
-        case 6: h ^= uint64_t(tail[5]) << 40; // fallthrough
-        case 5: h ^= uint64_t(tail[4]) << 32; // fallthrough
-        case 4: h ^= uint64_t(tail[3]) << 24; // fallthrough
-        case 3: h ^= uint64_t(tail[2]) << 16; // fallthrough
-        case 2: h ^= uint64_t(tail[1]) << 8;  // fallthrough
-        case 1: h ^= uint64_t(tail[0]);
-                h *= m;
-        default: break;
-    }
-    h ^= h >> r;
-    h *= m;
-    h ^= h >> r;
-    return h;
-}
-
 static inline uint64_t hash_fused_kernel_key(const FusedKernelKey& k) noexcept {
     uint64_t h = 0x9e3779b97f4a7c15ULL;
-    h = fk_hash_mix(h, &k.hdr, sizeof(FusedKernelHeader));
+    h = mix_jit_key_bytes(h, &k.hdr, sizeof(FusedKernelHeader));
     if (!k.ops.empty())
-        h = fk_hash_mix(h, k.ops.data(), k.ops.size() * sizeof(PackedOpKey));
+        h = mix_jit_key_bytes(h, k.ops.data(), k.ops.size() * sizeof(PackedOpKey));
     if (!k.var_type_rank.empty())
-        h = fk_hash_mix(h, k.var_type_rank.data(), k.var_type_rank.size() * sizeof(uint16_t));
+        h = mix_jit_key_bytes(h, k.var_type_rank.data(), k.var_type_rank.size() * sizeof(uint16_t));
     if (!k.edges_flat.empty())
-        h = fk_hash_mix(h, k.edges_flat.data(), k.edges_flat.size() * sizeof(uint32_t));
+        h = mix_jit_key_bytes(h, k.edges_flat.data(), k.edges_flat.size() * sizeof(uint32_t));
     return h;
 }
 

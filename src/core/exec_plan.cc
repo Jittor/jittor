@@ -12,6 +12,7 @@
 #include "runtime/launch_diagnostics.h"
 #include "core/var.h"
 #include "core/op.h"
+#include "utils/jit_cache_map.h"
 #include "core/fuser.h"
 #include "ops/reduce_op.h"
 #include "runtime/graph_capture.h"
@@ -60,55 +61,21 @@ std::atomic<int64> g_seg_kernel_table_hits{0};
 std::atomic<int64> g_seg_kernel_misses{0};
 std::atomic<int64> g_code_fast_skips{0};
 
-static inline uint64_t hash_bytes_mix(uint64_t h, const void* raw, size_t len) noexcept {
-    const uint64_t m = 0xc6a4a7935bd1e995ULL;
-    const int r = 47;
-    h ^= uint64_t(len) * m;
-    const char* p = static_cast<const char*>(raw);
-    const char* end = p + (len & ~size_t(7));
-    while (p != end) {
-        uint64_t k;
-        std::memcpy(&k, p, sizeof(k));
-        p += 8;
-        k *= m;
-        k ^= k >> r;
-        k *= m;
-        h ^= k;
-        h *= m;
-    }
-    const unsigned char* tail = reinterpret_cast<const unsigned char*>(p);
-    switch (len & 7) {
-        case 7: h ^= uint64_t(tail[6]) << 48; // fallthrough
-        case 6: h ^= uint64_t(tail[5]) << 40; // fallthrough
-        case 5: h ^= uint64_t(tail[4]) << 32; // fallthrough
-        case 4: h ^= uint64_t(tail[3]) << 24; // fallthrough
-        case 3: h ^= uint64_t(tail[2]) << 16; // fallthrough
-        case 2: h ^= uint64_t(tail[1]) << 8;  // fallthrough
-        case 1: h ^= uint64_t(tail[0]);
-                h *= m;
-        default: break;
-    }
-    h ^= h >> r;
-    h *= m;
-    h ^= h >> r;
-    return h;
-}
-
 static inline uint64_t hash_exec_plan_key(const ExecPlanKey& key) noexcept {
     uint64_t h = 0x84222325cbf29ce4ULL;
-    h = hash_bytes_mix(h, &key.hdr, sizeof(PlanHeader));
+    h = mix_jit_key_bytes(h, &key.hdr, sizeof(PlanHeader));
     if (!key.ops.empty())
-        h = hash_bytes_mix(h, key.ops.data(), key.ops.size() * sizeof(PlanOpDesc));
+        h = mix_jit_key_bytes(h, key.ops.data(), key.ops.size() * sizeof(PlanOpDesc));
     if (!key.vars.empty())
-        h = hash_bytes_mix(h, key.vars.data(), key.vars.size() * sizeof(PlanVarDesc));
+        h = mix_jit_key_bytes(h, key.vars.data(), key.vars.size() * sizeof(PlanVarDesc));
     if (!key.op_in_edges.empty())
-        h = hash_bytes_mix(h, key.op_in_edges.data(), key.op_in_edges.size() * sizeof(int32_t));
+        h = mix_jit_key_bytes(h, key.op_in_edges.data(), key.op_in_edges.size() * sizeof(int32_t));
     if (!key.op_out_edges.empty())
-        h = hash_bytes_mix(h, key.op_out_edges.data(), key.op_out_edges.size() * sizeof(int32_t));
+        h = mix_jit_key_bytes(h, key.op_out_edges.data(), key.op_out_edges.size() * sizeof(int32_t));
     if (!key.consumers_edges.empty())
-        h = hash_bytes_mix(h, key.consumers_edges.data(), key.consumers_edges.size() * sizeof(uint32_t));
+        h = mix_jit_key_bytes(h, key.consumers_edges.data(), key.consumers_edges.size() * sizeof(uint32_t));
     if (!key.sibling_edges.empty())
-        h = hash_bytes_mix(h, key.sibling_edges.data(), key.sibling_edges.size() * sizeof(PlanSiblingEdge));
+        h = mix_jit_key_bytes(h, key.sibling_edges.data(), key.sibling_edges.size() * sizeof(PlanSiblingEdge));
     return h;
 }
 
