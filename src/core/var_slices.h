@@ -17,13 +17,18 @@ union VarSlice {
     Slice slice;
     Var* var;
     int64 i;
-    inline bool is_var() const { return slice.mask == -1; }
+    // Storage offsets are nonnegative, in-range tensor indices generated
+    // from checked view geometry. They obey the normal tensor index ABI.
+    static constexpr int storage_offsets_mask = -6;
+    inline bool is_storage_offsets() const { return slice.mask == storage_offsets_mask; }
+    inline bool is_var() const { return slice.mask == -1 || is_storage_offsets(); }
     inline bool is_ellipsis() const { return slice.mask == -2; }
     inline bool is_none() const { return slice.mask == -3; }
     inline bool is_int() const { return slice.mask == -4; }
     inline bool is_str() const { return slice.mask == -5; }
     inline bool is_slice() const { return slice.mask >= 0; }
     inline void set_var(Var* v) { slice.mask = -1; var = v; }
+    inline void set_storage_offsets(Var* v) { slice.mask = storage_offsets_mask; var = v; }
     inline void set_ellipsis() { slice.mask = -2; }
     inline void set_none() { slice.mask = -3; }
     inline void set_int(int64 v) { slice.mask = -4; i = v; }

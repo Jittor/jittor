@@ -303,7 +303,7 @@ static VarPtr strided_view_physical_grad(
     auto zero_scalar = make_array(zero_bytes, NanoVector(), accum_dtype);
     auto buf_zeros = make_broadcast_shape(zero_scalar.ptr, NanoVector({buf_len}), NanoVector());
     VarSlices vs_out(1);
-    vs_out.slices[0].set_var(out_idx.ptr);
+    vs_out.slices[0].set_storage_offsets(out_idx.ptr);
     auto buf = make_setitem(buf_zeros.ptr, move(vs_out), flat_dout.ptr, ns_add);
 
     // Deduplicate overlapping input positions (e.g., expanded views where the
@@ -328,14 +328,14 @@ static VarPtr strided_view_physical_grad(
     auto counts_zeros = make_broadcast_shape(cnt_zero_scalar.ptr, NanoVector({buf_len}), NanoVector());
     auto ones = make_broadcast_shape(cnt_one_scalar.ptr, NanoVector({target->num}), NanoVector());
     VarSlices vs_cnt(1);
-    vs_cnt.slices[0].set_var(self_idx.ptr);
+    vs_cnt.slices[0].set_storage_offsets(self_idx.ptr);
     auto counts = make_setitem(counts_zeros.ptr, move(vs_cnt), ones.ptr, ns_add);
 
     VarSlices vs_g1(1);
-    vs_g1.slices[0].set_var(self_idx.ptr);
+    vs_g1.slices[0].set_storage_offsets(self_idx.ptr);
     auto gathered_buf = make_getitem(buf.ptr, move(vs_g1));
     VarSlices vs_g2(1);
-    vs_g2.slices[0].set_var(self_idx.ptr);
+    vs_g2.slices[0].set_storage_offsets(self_idx.ptr);
     auto gathered_cnt = make_getitem(counts.ptr, move(vs_g2));
     if (!accum_dtype.is_complex() && gathered_cnt->dtype() != accum_dtype)
         gathered_cnt = make_unary(gathered_cnt.ptr, accum_dtype);
@@ -382,7 +382,7 @@ VarPtr StridedViewOp::grad(Var* out, Var* dout, Var* v, int v_index) {
         auto flat_zeros = make_broadcast_shape(zero_scalar.ptr, NanoVector({x->num}), NanoVector());
         auto out_pos = strided_flat_offsets(shape, strides, storage_offset, dout);
         VarSlices vs(1);
-        vs.slices[0].set_var(out_pos.ptr);
+        vs.slices[0].set_storage_offsets(out_pos.ptr);
         auto scattered = make_setitem(flat_zeros.ptr, move(vs), flat_dout.ptr, ns_add);
         if (scattered->dtype() != x->dtype())
             scattered = make_unary(scattered.ptr, x->dtype());
