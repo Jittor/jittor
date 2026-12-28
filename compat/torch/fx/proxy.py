@@ -18,6 +18,7 @@ from collections import OrderedDict
 import jittor as jt
 
 from ...diagnostics import EXPECTED, swallowed
+from ...transaction import release_runtime_hooks, runtime_hook
 from .graph import Graph
 from .node import Node, TraceError
 
@@ -305,8 +306,6 @@ class Tracer(object):
         self._tracing = False
         self._parameter_names = {}
         self._parameter_proxies = {}
-        self._orig_getattribute = None
-        self._patched_dispatch = []
 
     # -- IR helpers -------------------------------------------------------
     def create_arg(self, a):
@@ -411,7 +410,7 @@ class Tracer(object):
         self.root = jt.nn.Module()
         return root, False
 
-    def _install_hooks(self):
+    def _install_hooks(self, hooks):
         # The shim has two module bases: the native ``jittor._core.module.
         # Module`` that jittor layers inherit, and the adapted ``torch.nn.
         # Module`` the torch frontend publishes, which defines its own
@@ -420,17 +419,15 @@ class Tracer(object):
         # has to be patched.
         tracer = self
         native_module = jt.nn.Module
-        self._orig_getattribute = native_module.__getattribute__
-        orig_getattribute = self._orig_getattribute
+        orig_getattribute = native_module.__getattribute__
         parameter_names = self._parameter_names
-        self._patched_dispatch = []
         dispatch_classes = [native_module]
         for _, module in self.root.named_modules():
             for cls in type(module).__mro__:
                 if cls is object:
                     break
-                if "_dispatch_call" in cls.__dict__ \
-                        and cls not in dispatch_classes:
+                if ("_dispatch_call" in vars(cls)
+                        and all(cls is not known for known in dispatch_classes)):
                     dispatch_classes.append(cls)
 
         def trace_getattribute(module, name):
@@ -448,28 +445,20 @@ class Tracer(object):
                     return proxy
             return value
 
+        def make_dispatch(original):
+            def dispatch(module, *args, **kwargs):
+                def forward(*a, **k):
+                    return original(module, *a, **k)
+                return tracer.call_module(module, forward, args, kwargs)
+            return dispatch
+
         for cls in dispatch_classes:
-            original = cls.__dict__.get("_dispatch_call")
-            if original is None:
-                continue
-
-            def make_dispatch(original):
-                def dispatch(module, *args, **kwargs):
-                    def forward(*a, **k):
-                        return original(module, *a, **k)
-                    return tracer.call_module(module, forward, args, kwargs)
-                return dispatch
-
-            self._patched_dispatch.append((cls, original,
-                                           make_dispatch(original)))
-            cls._dispatch_call = self._patched_dispatch[-1][2]
-        native_module.__getattribute__ = trace_getattribute
-
-    def _remove_hooks(self):
-        for cls, original, _ in self._patched_dispatch:
-            cls._dispatch_call = original
-        self._patched_dispatch = []
-        jt.nn.Module.__getattribute__ = self._orig_getattribute
+            original = vars(cls).get("_dispatch_call")
+            if original is not None:
+                hooks.mutate_attr(cls, "_dispatch_call", make_dispatch(original))
+        # __getattribute__ is usually inherited. Restoring its resolved
+        # value would add a permanent override on the native Module class.
+        hooks.mutate_attr(native_module, "__getattribute__", trace_getattribute)
 
     def trace(self, root, concrete_args=None):
         """Trace ``root`` and return the resulting :class:`Graph`."""
@@ -526,12 +515,11 @@ class Tracer(object):
                     "placeholder", parameter.name, (), {}))
 
         call_args = ([self.root] if is_module else []) + proxy_args
-        try:
-            self._install_hooks()
-        except BaseException:
-            # Never leave a half-installed class patch behind.
-            self._remove_hooks()
-            raise
+        owner = object()
+        # Only setup and teardown need the transaction lock. User forward
+        # code may activate unrelated runtime integrations.
+        with runtime_hook(owner) as hooks:
+            self._install_hooks(hooks)
         self._tracing = True
         _FX_TRACING_STATE.depth = getattr(_FX_TRACING_STATE, "depth", 0) + 1
         try:
@@ -539,6 +527,6 @@ class Tracer(object):
         finally:
             _FX_TRACING_STATE.depth = max(getattr(_FX_TRACING_STATE, "depth", 1) - 1, 0)
             self._tracing = False
-            self._remove_hooks()
+            release_runtime_hooks(owner)
         self.create_node("output", "output", (output,), {})
         return self.graph
