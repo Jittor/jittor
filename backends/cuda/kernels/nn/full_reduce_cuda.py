@@ -220,20 +220,27 @@ def _is_full_reduction(args, kwargs):
 
 def _spatial_reduction(args, kwargs):
     """Return keepdim for an unambiguous H/W mean, or decline the signature."""
-    if len(args) > 2 or set(kwargs) - {"dim", "dims", "axis", "keepdim", "keepdims"}:
+    # Account for exactly one axis argument and at most one keep flag.
+    # A second argument must be a keep flag, ruling out duplicate aliases.
+    count = len(args) + len(kwargs)
+    if count not in (1, 2):
         return None
-    dimensions = [kwargs[key] for key in ("dim", "dims", "axis") if key in kwargs]
-    if len(dimensions) > 1 or (args and dimensions):
+    dims = args[0] if args else kwargs.get("dims", kwargs.get("dim", kwargs.get("axis")))
+    if not isinstance(dims, (list, tuple)) or len(dims) != 2:
         return None
-    dims = args[0] if args else dimensions[0] if dimensions else None
-    if (not isinstance(dims, (list, tuple)) or len(dims) != 2
-            or any(type(dim) is not int for dim in dims)
-            or tuple(sorted(dim + 4 if dim < 0 else dim for dim in dims)) != (2, 3)):
+    # A sequence subclass can yield a different number of axes than len reports.
+    if type(dims) not in (list, tuple):
+        dims = tuple(dims)
+        if len(dims) != 2:
+            return None
+    a, b = dims
+    if type(a) is not int or type(b) is not int:
         return None
-    keeps = [kwargs[key] for key in ("keepdim", "keepdims") if key in kwargs]
-    if len(keeps) > 1 or (len(args) > 1 and keeps):
+    if not ((a in (2, -2) and b in (3, -1)) or (a in (3, -1) and b in (2, -2))):
         return None
-    keep = args[1] if len(args) > 1 else keeps[0] if keeps else False
+    if count == 1:
+        return False
+    keep = args[1] if len(args) == 2 else kwargs.get("keepdims", kwargs.get("keepdim"))
     return keep if type(keep) is bool else None
 
 
