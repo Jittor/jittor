@@ -314,3 +314,138 @@ def test_acl_scaled_masked_softmax_parity(dtype):
 
     np.testing.assert_allclose(_sync_np(y), y_ref, rtol=rtol, atol=atol)
     np.testing.assert_allclose(_sync_np(dx), dx_ref, rtol=rtol * 2, atol=atol * 2)
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float16", "bfloat16"])
+def test_ascendc_const_inf_nan_ne_and_relu(dtype):
+    rng = np.random.default_rng(707)
+    a_np = rng.normal(0.0, 1.5, (64, 256)).astype(np.float32)
+    b_np = rng.normal(0.0, 1.5, (64, 256)).astype(np.float32)
+    # Inject equal entries and NaNs to verify IEEE != semantics in Compare+Select.
+    a_np[0, :16] = b_np[0, :16]
+    a_np[1, :8] = np.nan
+    b_np[2, :8] = np.nan
+    a_np[3, :8] = np.nan
+    b_np[3, :8] = np.nan
+    rtol, atol = _tols(dtype)
+
+    def run_all(use_fusion):
+        with _AscendcScope(use_fusion), jt.no_grad(), forbid_backend_fallbacks():
+            a = jt.array(a_np).cast(dtype)
+            b = jt.array(b_np).cast(dtype)
+            jt.sync([a, b])
+            before = _ascendc_fused_count()
+            for _ in range(5 if use_fusion else 1):
+                # 1. kConst(-inf / +inf) -> kCopy(broadcast_to) -> kTernary
+                o_ninf = jt.ternary(a > 0.0, a + 1.0, float("-inf"))
+                o_ninf.sync()
+                o_pinf = jt.ternary(b > 0.0, float("inf"), b * 2.0)
+                o_pinf.sync()
+                # 2. kConst(nan) -> kCopy -> kTernary
+                o_nan = jt.ternary(a > 0.5, a, float("nan"))
+                o_nan.sync()
+                # 3. ns_not_equal with NaN inputs (IEEE: NaN != x and NaN != NaN are True)
+                o_ne = jt.ternary(a != b, jt.nn.relu(a) + 1.0, b - 2.0)
+                o_ne.sync()
+                # 4. Direct ns_relu fusion chain
+                o_relu = jt.nn.relu(a * 1.5 - b) + jt.sigmoid(b)
+                o_relu.sync()
+            after = _ascendc_fused_count()
+            return (
+                _sync_np(o_ninf),
+                _sync_np(o_pinf),
+                _sync_np(o_nan),
+                _sync_np(o_ne),
+                _sync_np(o_relu),
+            ), after - before
+
+    ref, _ = run_all(0)
+    got, delta = run_all(1)
+    assert delta >= 5, f"expected >=5 AscendC fused launches, got {delta}"
+    for r, g in zip(ref, got):
+        np.testing.assert_array_equal(np.isnan(g), np.isnan(r))
+        np.testing.assert_array_equal(np.isposinf(g), np.isposinf(r))
+        np.testing.assert_array_equal(np.isneginf(g), np.isneginf(r))
+        fin = np.isfinite(r)
+        np.testing.assert_allclose(g[fin], r[fin], rtol=rtol, atol=atol)
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float16", "bfloat16"])
+def test_ascendc_large_trailing_broadcast_rope_and_reduce(dtype):
+    rng = np.random.default_rng(808)
+    # 1. RoPE-style trailing broadcast with period = 256*128 = 32768 (> kMaxTile=8192)
+    q_np = rng.normal(0.0, 1.0, (4, 4, 256, 128)).astype(np.float32)
+    qr_np = rng.normal(0.0, 1.0, (4, 4, 256, 128)).astype(np.float32)
+    cos_np = rng.uniform(-1.0, 1.0, (1, 1, 256, 128)).astype(np.float32)
+    sin_np = rng.uniform(-1.0, 1.0, (1, 1, 256, 128)).astype(np.float32)
+    # 2. Non-tile-multiple period = 150*128 = 19200 to stress wrap-around streaming
+    w_np = rng.normal(0.0, 1.0, (2, 3, 150, 128)).astype(np.float32)
+    scale_np = rng.uniform(0.5, 1.5, (1, 1, 150, 128)).astype(np.float32)
+    # 3. Trailing reduction with large trailing broadcast (period = 4096)
+    r_np = rng.normal(0.0, 0.5, (16, 4096)).astype(np.float32)
+    rb_np = rng.uniform(-0.5, 0.5, (1, 4096)).astype(np.float32)
+    rtol, atol = _tols(dtype)
+
+    def run_all(use_fusion):
+        with _AscendcScope(use_fusion), jt.no_grad(), forbid_backend_fallbacks():
+            q = jt.array(q_np).cast(dtype)
+            qr = jt.array(qr_np).cast(dtype)
+            cos = jt.array(cos_np).cast(dtype)
+            sin = jt.array(sin_np).cast(dtype)
+            w = jt.array(w_np).cast(dtype)
+            sc = jt.array(scale_np).cast(dtype)
+            r = jt.array(r_np).cast(dtype)
+            rb = jt.array(rb_np).cast(dtype)
+            jt.sync([q, qr, cos, sin, w, sc, r, rb])
+            before = _ascendc_fused_count()
+            for _ in range(5 if use_fusion else 1):
+                o1 = q * cos + qr * sin
+                o1.sync()
+                o2 = w * sc + jt.nn.relu(w)
+                o2.sync()
+                o3 = (r * rb + r).sum(-1)
+                o3.sync()
+            after = _ascendc_fused_count()
+            return (_sync_np(o1), _sync_np(o2), _sync_np(o3)), after - before
+
+    ref, _ = run_all(0)
+    got, delta = run_all(1)
+    assert delta >= 3, f"expected >=3 AscendC fused launches, got {delta}"
+    for i, (r, g) in enumerate(zip(ref, got)):
+        scale_tol = 4.0 if i == 2 else 1.0
+        np.testing.assert_allclose(g, r, rtol=rtol * scale_tol, atol=atol * scale_tol)
+
+
+@pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
+def test_acl_rope_out_of_place_qk_parity(dtype):
+    from jittor.backends.acl.kernels.ops.rope_op import RotaryPositionEmbeddingACL
+    from jittor.backends.acl.kernels.ops._code import acl_code
+
+    rng = np.random.default_rng(909)
+    q_np = rng.normal(0.0, 1.0, (2, 16, 4, 64)).astype(np.float32)
+    k_np = rng.normal(0.0, 1.0, (2, 16, 2, 64)).astype(np.float32)
+    cos_np = rng.uniform(-1.0, 1.0, (2, 16, 1, 64)).astype(np.float32)
+    sin_np = rng.uniform(-1.0, 1.0, (2, 16, 1, 64)).astype(np.float32)
+    rtol, atol = _tols(dtype)
+
+    with jt.no_grad(), forbid_backend_fallbacks():
+        q = jt.array(q_np).cast(dtype)
+        k = jt.array(k_np).cast(dtype)
+        cos = jt.array(cos_np).cast(dtype)
+        sin = jt.array(sin_np).cast(dtype)
+        q_ref = RotaryPositionEmbeddingACL()(q, cos, sin)
+        k_ref = RotaryPositionEmbeddingACL()(k, cos, sin)
+        out_q = jt.empty(q.shape, q.dtype)
+        out_k = jt.empty(k.shape, k.dtype)
+        res = acl_code(
+            "RotaryPositionEmbedding",
+            [q, k, cos, sin],
+            outputs=[out_q, out_k],
+            attr_code='op.jt_name = "rotary_position_embedding";',
+        )
+        jt.sync([q_ref, k_ref, res[0], res[1]])
+        # Inputs must remain unmodified (out-of-place).
+        np.testing.assert_allclose(_sync_np(q), q_np, rtol=rtol, atol=atol)
+        np.testing.assert_allclose(_sync_np(k), k_np, rtol=rtol, atol=atol)
+        np.testing.assert_allclose(_sync_np(res[0]), _sync_np(q_ref), rtol=rtol, atol=atol)
+        np.testing.assert_allclose(_sync_np(res[1]), _sync_np(k_ref), rtol=rtol, atol=atol)

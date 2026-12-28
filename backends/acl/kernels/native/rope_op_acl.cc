@@ -44,27 +44,20 @@ namespace jittor
         if (inputTensors.size() == 4 && outputTensors.size() == 2)
         {
             // Fused Q+K RoPE: in0=q[B,S,Nq,D], in1=k[B,S,Nk,D], in2=cos[B,S,1,D], in3=sin[B,S,1,D]
-            if (out_[0]->mem_ptr != in_[0]->mem_ptr)
+            // aclnnApplyRotaryPosEmb mutates Q/K in-place: only take it when truly in-place
+            // (e.g. GroupedQKRmsNormRotary); for out-of-place calls skip 2x full D2D memcpy
+            // and launch out-of-place aclnnRotaryPositionEmbedding directly.
+            if (out_[0]->mem_ptr == in_[0]->mem_ptr && out_[1]->mem_ptr == in_[1]->mem_ptr)
             {
-                auto c0 = aclrtMemcpyAsync(out_[0]->mem_ptr, out_[0]->size,
-                    in_[0]->mem_ptr, in_[0]->size, ACL_MEMCPY_DEVICE_TO_DEVICE, aclstream);
-                CHECK(c0 == ACL_SUCCESS);
+                ret = aclnnApplyRotaryPosEmbGetWorkspaceSize(
+                    outputTensors[0], outputTensors[1], inputTensors[2], inputTensors[3],
+                    1, &workspaceSize, &executor);
+                if (ret == ACL_SUCCESS)
+                {
+                    launch(ret, aclnnApplyRotaryPosEmb, true);
+                    return;
+                }
             }
-            if (out_[1]->mem_ptr != in_[1]->mem_ptr)
-            {
-                auto c1 = aclrtMemcpyAsync(out_[1]->mem_ptr, out_[1]->size,
-                    in_[1]->mem_ptr, in_[1]->size, ACL_MEMCPY_DEVICE_TO_DEVICE, aclstream);
-                CHECK(c1 == ACL_SUCCESS);
-            }
-            ret = aclnnApplyRotaryPosEmbGetWorkspaceSize(
-                outputTensors[0], outputTensors[1], inputTensors[2], inputTensors[3],
-                1, &workspaceSize, &executor);
-            if (ret == ACL_SUCCESS)
-            {
-                launch(ret, aclnnApplyRotaryPosEmb, true);
-                return;
-            }
-            // Fallback to two aclnnRotaryPositionEmbedding calls
             ret = aclnnRotaryPositionEmbeddingGetWorkspaceSize(
                 inputTensors[0], inputTensors[2], inputTensors[3], 0,
                 outputTensors[0], &workspaceSize, &executor);
