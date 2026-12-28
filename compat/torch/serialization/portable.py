@@ -7,7 +7,7 @@ import numpy as np
 import jittor as jt
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 from ..context import get_install_context
-from ..types import _make_cpu_resident, _make_cuda_resident, _move_to_cuda_index
+from ..types import _make_cpu_resident, _make_cuda_resident
 from ...diagnostics import EXPECTED, swallowed
 from .security import _portable_pickle_load
 from .torch_archive import _load_parameter, _load_torch_pt, _meta_tensor
@@ -525,6 +525,22 @@ def _preserve_parameter(obj, moved, g):
     return moved
 
 
+def _load_accelerator(target, map_location):
+    """Validate the same physical placement for a wrapper and its storage."""
+    from ..frontend import _placement_request
+
+    if str(target).split(":")[0] == "gpu":
+        target = "cuda" + str(target)[3:]
+    try:
+        _placement_request(jt, target)
+    except RuntimeError as exc:
+        raise RuntimeError(
+            f"torch.load(map_location={map_location!r}) cannot place tensors on {target}: "
+            f"{exc}. Load with map_location='cpu'."
+        ) from exc
+    return target
+
+
 def _apply_map_location(obj, map_location, _depth=0, source_devices=None,
                         _view_specs=None, _moved_storages=None, _object_memo=None):
     """Move every loaded Var to the requested device.
@@ -571,16 +587,8 @@ def _apply_map_location(obj, map_location, _depth=0, source_devices=None,
             target = target.get(source, source)
         if not (callable(target) and not isinstance(target, (str, dict))):
             name = str(getattr(target, "type", None) or target).split(":")[0]
-            if name == "gpu":
-                target = "cuda" + str(target)[3:]
-                name = "cuda"
-            if name in ("cuda", "npu") and not jt.flags.use_cuda:
-                if not jt.has_cuda and not getattr(jt.flags, "use_acl", False):
-                    raise RuntimeError(
-                        "torch.load(map_location=%r) asks for an accelerator, but "
-                        "no CUDA/NPU device is available. Load with "
-                        "map_location='cpu'." % (map_location,))
-                jt.flags.use_cuda = 1
+            if name in ("cuda", "npu", "gpu"):
+                target = _load_accelerator(target, map_location)
         inner, ctx, has_flatten = _wrapper_inner_dict(obj)
         moved_inner = {
             k: _apply_map_location(
@@ -712,42 +720,11 @@ def _apply_map_location(obj, map_location, _depth=0, source_devices=None,
         _object_memo[id(obj)] = res
         return res
     if name in ("cuda", "npu", "gpu"):
-        # `placement_backend` is 0 for an *explicitly CPU-placed* Var and > 0 for
-        # an accelerator one (`types.py` reads it the same way: `== 0` is CPU).
-        # Testing it as `>= 0` sent a CPU-placed Var down the direct-move path,
-        # so the diagnosis below never ran: `torch.load(p, map_location="cuda")`
-        # on a build with no accelerator raised the raw
-        # "Invalid cuda device index 0; visible device count is 0" instead of
-        # naming `map_location`. Only a Var that is already on an accelerator
-        # belongs on that path.
-        if obj.placement_backend > 0:
-            if name == "gpu":
-                target = "cuda" + str(target)[3:]
-            moved = _make_cuda_resident(obj, force=True,
-                                       inplace=isinstance(obj, g.nn.Parameter), device=target)
-            res = _preserve_parameter(obj, moved, g)
-            _object_memo[id(obj)] = res
-            return res
-        if not jt.flags.use_cuda:
-            if not jt.has_cuda and not getattr(jt.flags, "use_acl", False):
-                raise RuntimeError(
-                    "torch.load(map_location=%r) asks for an accelerator, but "
-                    "no CUDA/NPU device is available. Load with "
-                    "map_location='cpu'." % (map_location,))
-            jt.flags.use_cuda = 1
-        if name == "gpu":
-            target = "cuda" + str(target)[3:]
-        destination = g.device(target)
         from ..frontend import tensor_frontend
-        with tensor_frontend(g.Var):
-            if destination.index is not None:
-                with jt.flag_scope(device_id=destination.index):
-                    moved = _make_cuda_resident(obj, force=True,
-                                                inplace=isinstance(obj, g.nn.Parameter))
-                    moved = _move_to_cuda_index(moved, destination)
-            else:
-                moved = _make_cuda_resident(obj, force=True,
-                                            inplace=isinstance(obj, g.nn.Parameter))
+        destination = _load_accelerator(target, map_location)
+        with tensor_frontend(g.Var, device=destination):
+            moved = _make_cuda_resident(
+                obj, force=True, inplace=isinstance(obj, g.nn.Parameter), device=destination)
             res = _preserve_parameter(obj, moved, g)
         _object_memo[id(obj)] = res
         return res
