@@ -112,10 +112,12 @@ namespace jittor
 
     void ExpandOpRunner::executeOp(AclOpRegistry::const_iterator &it)
     {
-        // CANN 8.5 Expand rejects int16 even when both tensors have that
-        // dtype. Copy into the fresh result using the same broadcast view.
-        // Keeping the actual dtype preserves every bit, including the sign.
-        if (in_[0]->dtype() == ns_int16)
+        // CANN 8.5 Expand rejects int16 and complex64. InplaceCopy broadcasts
+        // both directly into the fresh output, retaining the original strides
+        // and both complex lanes without a cast or a second descriptor.
+        if (out_[0]->num == 0) return;
+        const auto dtype = in_[0]->dtype();
+        if (dtype == ns_int16 || dtype == ns_complex64)
         {
             ret = aclnnInplaceCopyGetWorkspaceSize(outputTensors[0], inputTensors[0], &workspaceSize, &executor);
             launch(ret, aclnnInplaceCopy, false);
