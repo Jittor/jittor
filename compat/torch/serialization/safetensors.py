@@ -18,7 +18,7 @@ _TENSOR_CREATE_LOCK = threading.Lock()
 
 _ST = {
     "F64": (np.float64, 8), "F32": (np.float32, 4), "F16": (np.float16, 2),
-    "BF16": (None, 2), "I64": (np.int64, 8), "I32": (np.int32, 4),
+    "BF16": (np.uint16, 2), "I64": (np.int64, 8), "I32": (np.int32, 4),
     "I16": (np.int16, 2), "I8": (np.int8, 1), "U8": (np.uint8, 1),
     "U16": (np.uint16, 2), "U32": (np.uint32, 4), "U64": (np.uint64, 8),
     "BOOL": (np.bool_, 1), "C64": (np.dtype("<c8"), 8), "C128": (np.dtype("<c16"), 16),
@@ -43,11 +43,9 @@ def _bytes_to_np(raw, st_dtype, shape):
         raise NotImplementedError(
             "safetensors dtype %s has no supported Jittor decoder" % _jittor_dtype_name(st_dtype))
     npd, _itemsize = _ST[st_dtype]
-    shape = tuple(shape)
-    if _jittor_dtype_name(st_dtype) == "BF16":
-        u16 = np.frombuffer(raw, dtype=np.uint16).astype(np.uint32)
-        return (u16 << 16).view(np.float32).reshape(shape)
-    arr = np.frombuffer(raw, dtype=npd).reshape(shape)
+    # Use the exact storage words for BF16, including signed zero and NaN
+    # payloads. Only reinterpret their dtype after constructing the tensor.
+    arr = np.frombuffer(raw, dtype=npd).reshape(tuple(shape))
     return arr.astype(arr.dtype.newbyteorder("="), copy=False)
 
 
@@ -58,14 +56,21 @@ def _is_cpu_target(target_device):
     return label == "cpu" or label.startswith("cpu:")
 
 
-def _to_tensor(array, st_dtype, device):
+def _to_tensor(array, st_dtype, device, *, owned=False):
     g = get_install_context(jt).target_namespace
     array = np.asarray(array)
     if not array.flags.c_contiguous or not array.flags.writeable:
         array = np.array(array, copy=True, order="C")
-    dtype = "bfloat16" if _jittor_dtype_name(st_dtype) == "BF16" else array.dtype.name
+        owned = True
     with _TENSOR_CREATE_LOCK:
-        tensor = g.tensor(array, dtype=dtype, device="cpu", requires_grad=False)
+        # The frontend's NumPy importer retains the buffer. Only transfer
+        # private storage, never bytes owned by the caller or a cached slice.
+        if owned and array.ndim and array.size and array.dtype.kind in "fiu":
+            tensor = g.from_numpy(array)
+        else:
+            tensor = g.tensor(array, dtype=array.dtype.name, device="cpu", requires_grad=False)
+        if st_dtype == "BF16":
+            tensor = tensor.reinterpret_view(tuple(array.shape), "bfloat16")
     target_device = "cpu" if device is None else device
     if isinstance(target_device, (int, np.integer)) and not isinstance(target_device, bool):
         target_device = "cuda:%d" % int(target_device)
@@ -118,25 +123,9 @@ def _contiguous_span(shape, idx):
     return None
 
 
-def _raw_to_tensor(raw, st_dtype, shape, device):
-    """Build a tensor from file bytes; BF16 keeps its 16-bit payload."""
-    if _jittor_dtype_name(st_dtype) != "BF16":
-        return _to_tensor(_bytes_to_np(raw, st_dtype, shape), st_dtype, device)
-    g = get_install_context(jt).target_namespace
-    # Materialize/copy non-writeable mmap slices outside the Jittor lock so
-    # multi-threaded shard loaders never contend on Jittor runtime locks.
-    array = np.frombuffer(raw, dtype=np.uint16).reshape(tuple(shape))
-    if not array.flags.writeable:
-        array = array.copy()
-    with _TENSOR_CREATE_LOCK:
-        tensor = g.tensor(array, dtype="uint16", device="cpu", requires_grad=False)
-        tensor = tensor.reinterpret_view(tuple(shape), "bfloat16")
-    target_device = "cpu" if device is None else device
-    if isinstance(target_device, (int, np.integer)) and not isinstance(target_device, bool):
-        target_device = "cuda:%d" % int(target_device)
-    if _is_cpu_target(target_device):
-        return tensor
-    return tensor.to(device=target_device)
+def _raw_to_tensor(raw, st_dtype, shape, device, *, owned=False):
+    array = _bytes_to_np(raw, st_dtype, shape)
+    return _to_tensor(array, st_dtype, device, owned=owned)
 
 
 def _read_payload(key, reader, offset, length):
@@ -179,9 +168,6 @@ class _PySafeSlice:
         raw = self._read_all()
         if idx is Ellipsis:
             return _raw_to_tensor(raw, self._dtype, self._shape, self._device)
-        if self._dtype == "BF16":
-            words = np.frombuffer(raw, dtype=np.uint16).reshape(tuple(self._shape))[idx]
-            return _raw_to_tensor(words.tobytes(), self._dtype, words.shape, self._device)
         arr = _bytes_to_np(raw, self._dtype, self._shape)[idx]
         return _to_tensor(arr, self._dtype, self._device)
 
@@ -306,7 +292,7 @@ class _PySafeOpen:
 
     def get_tensor(self, key):
         st_dtype, shape, raw = self._entry(key)
-        return _raw_to_tensor(raw, st_dtype, shape, self._device)
+        return _raw_to_tensor(raw, st_dtype, shape, self._device, owned=self._mmap is None)
 
     def get_dtype(self, key):
         return self._header[key]["dtype"]
@@ -438,9 +424,7 @@ def _snapshot_array(value, snapshots, shared_storages, tensor_groups):
     if st_dtype is None:
         raise NotImplementedError("safetensors cannot snapshot dtype %s" % dtype_name)
     np_dtype, itemsize = _ST[st_dtype]
-    if st_dtype == "BF16":
-        np_dtype = np.uint16
-    elif np_dtype is None:
+    if np_dtype is None:
         raise NotImplementedError("safetensors cannot materialize dtype %s" % dtype_name)
 
     storage_data = np.asarray(storage["data"])
