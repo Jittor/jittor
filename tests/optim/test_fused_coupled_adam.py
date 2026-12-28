@@ -42,6 +42,17 @@ def _native_trajectory(dtype, decay, fused):
 @pytest.mark.parametrize("dtype", ["float32", "float16", "bfloat16"])
 @pytest.mark.parametrize("decay", [0., .01])
 def test_native_trajectory(dtype, decay):
+    _assert_native_trajectory(dtype, decay)
+
+
+@pytest.mark.skipif(not jt.has_cuda, reason="CUDA required")
+@pytest.mark.parametrize("decay", [0., .01])
+def test_native_backend_rounding(decay):
+    with jt.flag_scope(cuda_kernel_math="backend"):
+        _assert_native_trajectory("float32", decay)
+
+
+def _assert_native_trajectory(dtype, decay):
     with jt.flag_scope(use_cuda=1):
         expected = list(_native_trajectory(dtype, decay, False))
         with patch.object(adam, "_cuda_adam_updates", wraps=adam._cuda_adam_updates) as provider:

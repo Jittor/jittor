@@ -202,7 +202,8 @@ template<class T> struct AdamBatch {
 
 template<class T>
 __global__ static void coupled_adam(const AdamBatch<T> batch, AdamScalars s,
-                                    const float* live, bool maximize, bool torch_math) {
+                                    const float* live, bool maximize, bool torch_math,
+                                    bool backend_math) {
     if (live) s = *reinterpret_cast<const AdamScalars*>(live);
     int k = 0;
     while (k+1 < batch.count && batch.rows[k+1].first <= blockIdx.x) ++k;
@@ -214,12 +215,20 @@ __global__ static void coupled_adam(const AdamBatch<T> batch, AdamScalars s,
     if (!torch_math || s.wd != 0) g = g + T(float(p) * s.wd);
     T m = T(float(row.m[i]) * s.b0) + T(float(g) * s.a0);
     T v = T(float(row.v[i]) * s.b1) + T(float(g * g) * s.a1);
+    row.m[i] = m;
+    row.v[i] = v;
+    // Under the backend policy scalar pointwise NVRTC kernels use rounded
+    // sqrt and division, but the NVCC code op can inherit --use_fast_math.
+    // Keep the same moment contractions and round only the native FP32 step.
+    if (std::is_same<T, float>::value && !torch_math && backend_math) {
+        float denom = __fsqrt_rn(float(v)) + s.eps;
+        row.p[i] = T(float(p) - __fdiv_rn(float(m) * s.scale, denom));
+        return;
+    }
     T root = T(sqrtf(float(v)));
     if (torch_math) root = root / T(s.correction);
     // Native scalar addition promotes to float before rounding back.
     T denom = torch_math ? root + T(s.eps) : T(float(root) + s.eps);
-    row.m[i] = m;
-    row.v[i] = v;
     if (torch_math && std::is_same<T, jittor::float16>::value) {
         row.p[i] = T(float(p) - (float(m) * s.scale) / float(denom));
         return;
@@ -244,7 +253,8 @@ _ADAM_SRC = r"""
     if (data["live"]) live = _inputs.back()->ptr<float>();
     else s = {float(data["b0"]), float(data["b1"]), float(data["a0"]), float(data["a1"]),
               float(data["wd"]), float(data["eps"]), float(data["scale"]), float(data["correction"])};
-    if (blocks) coupled_adam<<<blocks, 256>>>(batch, s, live, data["maximize"], data["torch_math"]);
+    if (blocks) coupled_adam<<<blocks, 256>>>(
+        batch, s, live, data["maximize"], data["torch_math"], data["backend_math"]);
 """
 
 
@@ -398,7 +408,8 @@ def _cuda_adam_updates(entries, lr, b0, b1, weight_decay, eps, *, torch_math=Fal
     with jt.no_grad(), device_scope_like(entries[0][0]):
         for (_, step), indices in buckets.items():
             data = dict(_order_prepared_storage_writes=1, live=int(live),
-                        maximize=int(maximize), torch_math=int(torch_math))
+                        maximize=int(maximize), torch_math=int(torch_math),
+                        backend_math=int(jt.flags.cuda_kernel_math == "backend"))
             if not live:
                 scalars = _adam_scalars(step + 1, lr, (b0, b1), weight_decay, eps, torch_math)
                 data.update(zip(("b0", "b1", "a0", "a1", "wd", "eps", "scale", "correction"), scalars))
