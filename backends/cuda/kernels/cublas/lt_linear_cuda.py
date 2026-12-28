@@ -1910,8 +1910,12 @@ def _gemm_source(kind, rows, cin, cout, dtype, fold_bias=False, capture_tuning=F
         split_gemm_chunks = 8 if small_rank_train else (4 if deep_train else (2 if compute_bound_gemm else 0))
     else:
         split_gemm_chunks = 4 if (split_deep_gemm and rows * cout <= (1 << 21)) else (2 if split_deep_gemm else 0)
+    # Only training plans select the optional small-rank tile set.
+    plan_options = f"{split_gemm_chunks}, {int(compute_bound_gemm)}"
+    if half_training_plans:
+        plan_options += f", {int(small_rank_train)}"
     deep_dot_plans = f"""
-        jt_lt_check_algo_plans(lt, op, {ct}, la, lb, lc, candidates, wsize, {split_gemm_chunks}, {int(compute_bound_gemm)}, {int(small_rank_train)});
+        jt_lt_check_algo_plans(lt, op, {ct}, la, lb, lc, candidates, wsize, {plan_options});
 """ if (bf16_inference or half_training_plans) else ""
     gemm_force_post_act = (dtype == "float32" and act == "gelu_tanh"
                            and not forward_bias and not fold_bias)
