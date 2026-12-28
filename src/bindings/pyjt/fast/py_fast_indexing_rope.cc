@@ -2077,9 +2077,12 @@ PyObject* fast_clamp(PyObject* self, PyObject* min_v, PyObject* max_v) {
         return not_implemented();
     if (!clamp_scalar(min_v) || !clamp_scalar(max_v)) return not_implemented();
     if (min_v == Py_None && max_v == Py_None) return not_implemented();
-    // Read as the bindings `_clamp_cpu` calls would read it.
-    Var* x = GET_RAW_PTR(VarHolder, self)->grad_input();
-    if (x->num <= 0) return not_implemented();
+    // Torch's top-level clamp and clip enter here before Var.clamp.
+    auto* holder = GET_RAW_PTR(VarHolder, self);
+    const auto target = construction_target_backend(holder->var);
+    if (!kernel_clamp_is_default(backend_name(target))) return not_implemented();
+    Var* x = holder->grad_input();
+    if (x->num <= 0 || construction_target_backend(x) != target) return not_implemented();
     NanoString dtype = x->dtype();
     bool is_float = clamp_float_dtype(dtype);
     if (!is_float && !clamp_int_dtype(dtype)) return not_implemented();
@@ -2111,7 +2114,11 @@ PyObject* fast_clamp(PyObject* self, PyObject* min_v, PyObject* max_v) {
         }
     }
 #endif
-    if (kernel_op_registered("clamp.scalar")) return not_implemented();
+    // Loading an optional accelerator provider must not disable native
+    // scalar clamps for tensors targeting another backend.
+    if (!kernel_backend_has_no_candidates("clamp.scalar", backend_name(target))
+            || holder->var != x)
+        return not_implemented();
 
 #if defined(IS_CUDA) && !defined(IS_COREX)
     // Precompiled zero-JIT CUDA clamp for float32/float16/bfloat16 (both no_grad & grad)

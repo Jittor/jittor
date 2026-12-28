@@ -57,6 +57,21 @@ class _Clamp:
     def tearDown(self):
         self._scope.__exit__(None, None, None)
 
+    def test_scalar_provider_precedes_the_unary_shortcut(self):
+        from unittest.mock import patch
+        from jittor._core import var
+
+        x = jt.array([-1., 0.5, 3.]).stop_grad()
+        x.sync()
+        backend = "cuda" if self.use_cuda else "cpu"
+        for target in (backend, "*"):
+            with self.subTest(target=target), dispatch.override_kernel(
+                    "clamp.scalar", target, lambda value, lo, hi: value):
+                with patch.object(var, "_BACKEND_UNARY_EXT", wraps=var._BACKEND_UNARY_EXT) as unary:
+                    self.assertIs(x.clamp(0., 1.), x)
+                    unary.assert_not_called()
+        np.testing.assert_array_equal(x.clamp(0., 1.).numpy(), [0., 0.5, 1.])
+
     def test_native_entry_is_bound_and_taken(self):
         self.assertIsNotNone(getattr(dispatch.try_dispatch, "_native_clamp", None))
         x = jt.array(_data("float32"))
@@ -139,6 +154,31 @@ class _Clamp:
 
 class TestNativeClampCPU(_Clamp, unittest.TestCase):
     use_cuda = 0
+
+    def test_unary_shortcut_cannot_bypass_a_registered_kernel_or_empty_policy(self):
+        from unittest.mock import patch
+        from jittor._core import var
+
+        x = jt.array([0., 2.])
+        empty = jt.zeros((0,), "float32")
+        with patch.object(var, "_BACKEND_UNARY_EXT", side_effect=AssertionError("bypassed dispatch")):
+            with dispatch.override_kernel("clamp", "cpu", lambda value, lo, hi: value):
+                self.assertIs(x.clamp(0, 1), x)
+            self.assertEqual(tuple(empty.clamp(0, 1).shape), (0,))
+
+    def test_scalar_override_is_scoped_to_the_construction_backend(self):
+        def foreign(*args):
+            raise AssertionError("a foreign provider ran on a CPU tensor")
+
+        x = jt.array([-1., 0.5, 3.])
+        with dispatch.override_kernel("clamp.scalar", "acl", foreign):
+            result = jt.core._fast_clamp(x, 0., 1.)
+            self.assertIsNot(result, NotImplemented)
+            np.testing.assert_array_equal(result.numpy(), [0., 0.5, 1.])
+            for target in ("cpu", "*"):
+                with self.subTest(target=target), dispatch.override_kernel("clamp.scalar", target, foreign):
+                    self.assertIs(jt.core._fast_clamp(x, 0., 1.), NotImplemented)
+                self.assertIsNot(jt.core._fast_clamp(x, 0., 1.), NotImplemented)
 
 
 @unittest.skipIf(not _test_capability.check_accelerator('cuda', backend=jt).enabled, "No CUDA found")

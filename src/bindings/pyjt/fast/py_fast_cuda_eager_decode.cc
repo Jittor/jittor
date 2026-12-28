@@ -76,7 +76,8 @@ inline bool clamp_cuda_override_clear(bool& queried) {
     const uint64_t cur_epoch = kernel_registry_epoch();
     if (cached_epoch != cur_epoch) {
         queried = true;
-        const bool ok = kernel_cuda_has_no_candidates("clamp.scalar");
+        const bool ok = kernel_cuda_has_no_candidates("clamp.scalar")
+            && kernel_clamp_is_default("cuda");
         cached_ok = ok;
         cached_epoch = cur_epoch;
     }
@@ -162,6 +163,8 @@ PyObject* cuda_eager_unary(PyObject* x, int op_id, double p0, double p1, int fla
 #elif defined(IS_ACL)
     if (amp_reg || save_mem || profiler_enable || step_trace_active()
             || !runtime_use_cuda() || accelerator_backend_id() != BackendId::Acl)
+        return none();
+    if (op_id == static_cast<int>(FastUnaryOp::Clamp) && !kernel_clamp_is_default("acl"))
         return none();
     Var* xv = nullptr;
     int dev_id = -1;
