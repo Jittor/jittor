@@ -83,7 +83,7 @@ void init_scan(ScanOp& op) {
     if (op.dim < 0) op.dim += rank;
     USER_CHECK(op.dim >= 0 && op.dim < rank) << "Scan axis out of range";
     op.set_flag(OpFlags::_cpu);
-#if defined(IS_CUDA) && !defined(IS_COREX)
+#if (defined(IS_CUDA) && !defined(IS_COREX)) || defined(IS_ACL)
     op.set_flag(OpFlags::_cuda);
 #endif
     op.y = op.create_output(nullptr, op.x->dtype());
@@ -160,7 +160,7 @@ VarPtr ScanOp::grad(Var*, Var* dout, Var*, int) {
     // The latest equal value (including a new NaN) owns the prefix.
     // Sum adjoints back to each winner, stopping at the next winner.
     auto inclusive = exclusive ? scan(x, dim, kind, reverse, false) : VarPtr(y);
-    auto wins = binary(binary(x, inclusive, ns_equal), unary(x, ns_isnan), ns_logical_or);
+    auto wins = binary(binary(x, inclusive, ns_equal), binary(x, x, ns_not_equal), ns_logical_or);
     auto propagate = unary(unary(wins, ns_logical_not), x->dtype());
     auto dh = reverse ? affine(previous(propagate, dim, false), dy, dim, false)
                       : affine(propagate, dy, dim, true);
