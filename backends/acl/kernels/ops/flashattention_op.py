@@ -1072,9 +1072,22 @@ def _sdpa_composite(query, key, value, attn_bias, is_causal, scale_factor):
     return jt.matmul(probs.cast(value.dtype), value)
 
 
+def _aligned_mask_shape(shape, target):
+    """SDPA aligns the trailing (query, key) dimensions and then heads."""
+    if not 2 <= len(shape) <= len(target):
+        return None
+    aligned = (1,) * (len(target) - len(shape)) + tuple(shape)
+    if any(size not in (1, expected) for size, expected in zip(aligned, target)):
+        return None
+    return aligned
+
+
 def _invert_bool_mask_cached(attn_mask, reshaped, mask_shape, target_shape):
     """Invert a keep-True boolean mask into a drop-True CANN mask with safe per-Var caching."""
-    need_broadcast = tuple(mask_shape[-2:]) != target_shape[-2:]
+    # CANN supports shared heads and a fully specified [B,H,L,S] mask.
+    # Materialize a per-head mask shared across multiple batches.
+    need_broadcast = (mask_shape[-2:] != target_shape[-2:]
+                      or (mask_shape[1] != 1 and mask_shape[0] != target_shape[0]))
     can_cache = isinstance(attn_mask, jt.Var) and hasattr(attn_mask, "__dict__")
     cache_key = None
     if can_cache:
@@ -1209,18 +1222,15 @@ def scaled_dot_product_attention_acl(
         scaled_dot_product_attention_acl.backend_name = "acl_prompt_flash_attention_v3"
         return _prompt_prefill_padded(query, key, value, scale_factor, is_causal=False)
 
+    batch = int(q_shape[0])
+    target_shape = (batch, query_heads, query_length, source_length)
     # 310P has incremental attention even though FlashAttentionScore is absent.
     if (not flash_available and not training and dtype_name == "float16"
             and query_length == 1 and not is_causal
             and isinstance(attn_mask, jt.Var)
             and _jittor_dtype_name(attn_mask.dtype) == "bool"):
-        mask_shape = tuple(attn_mask.shape)
-        batch = int(q_shape[0])
-        if len(mask_shape) == 2 and mask_shape[0] == 1:
-            mask_shape = (1, 1) + mask_shape
-        if (len(mask_shape) == 4 and mask_shape[0] in (1, batch)
-                and mask_shape[1:3] == (1, 1)
-                and mask_shape[3] in (1, source_length)):
+        mask_shape = _aligned_mask_shape(attn_mask.shape, target_shape)
+        if mask_shape is not None and mask_shape[1:3] == (1, 1):
             keep = attn_mask.reshape((mask_shape[0], mask_shape[3]))
             keep = keep.broadcast((batch, source_length))
             scale_factor = 1.0 / math.sqrt(head_dim) if scale is None else float(scale)
@@ -1228,7 +1238,6 @@ def scaled_dot_product_attention_acl(
             return IncreFlashAttentionACL(query_heads, key_heads, scale_factor)(
                 query, key, value, jt.logical_not(keep))
 
-    batch = int(q_shape[0])
     real_shift = None
     bool_atten_mask = None
     if attn_mask is not None:
@@ -1241,17 +1250,10 @@ def scaled_dot_product_attention_acl(
             return None
         if mask_dtype not in ("float32", "bfloat16", "float16", "bool"):
             return None
-        mask_shape = tuple(int(d) for d in attn_mask.shape)
-        if len(mask_shape) == 2:
-            mask_shape = (1, 1) + mask_shape
-            reshaped = attn_mask.reshape(mask_shape)
-        elif len(mask_shape) == 4:
-            reshaped = attn_mask
-        else:
+        mask_shape = _aligned_mask_shape(attn_mask.shape, target_shape)
+        if mask_shape is None:
             return None
-        target_shape = (batch, query_heads, query_length, source_length)
-        if any(actual not in (1, expected) for actual, expected in zip(mask_shape, target_shape)):
-            return None
+        reshaped = attn_mask if attn_mask.ndim == 4 else attn_mask.reshape(mask_shape)
         if mask_dtype == "bool":
             bool_atten_mask = _invert_bool_mask_cached(attn_mask, reshaped, mask_shape, target_shape)
         else:
