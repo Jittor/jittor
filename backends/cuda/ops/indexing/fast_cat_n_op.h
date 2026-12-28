@@ -32,6 +32,7 @@ struct FastCatNOp : Op {
     VarPtr grad(Var* out, Var* dout, Var* v, int v_index) override;
     void infer_shape() override;
     void run() override;
+    void run_kernel();
 };
 
 } // namespace jittor
