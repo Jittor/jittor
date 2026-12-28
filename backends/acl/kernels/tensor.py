@@ -483,6 +483,20 @@ def index_add_acl(x, dim, index, source, alpha=1):
 def scatter_acl(input, dim, index, src, reduce="void"):
     if not isinstance(src, jt.Var):
         src = jt.full(index.shape, src, input.dtype)
+    elif src.numel() == 1 and tuple(src.shape) != tuple(index.shape):
+        # A scalar tensor has the same fill semantics as a Python scalar.
+        # CANN requires a source element for each index, even for scatter_.
+        src = src.reshape(()).broadcast(index.shape).contiguous()
+    if reduce == "multiply":
+        reduce = "mul"
+    if reduce in ("max", "min", "amax", "amin", "maximum", "minimum"):
+        # Plain Scatter only distinguishes overwrite, add and multiply.
+        # Reuse the collision-aware extremum and its existing tie gradient.
+        if tuple(index.shape) != tuple(src.shape):
+            if src.ndim != index.ndim or any(n < m for n, m in zip(src.shape, index.shape)):
+                raise ValueError("scatter source is smaller than its index")
+            src = src[tuple(slice(0, n) for n in index.shape)]
+        return scatter_reduce_acl(input, dim, index, src, reduce, include_self=True)
     norm_dim = int(dim)
     if isinstance(input, jt.Var) and norm_dim < 0:
         norm_dim += input.ndim
