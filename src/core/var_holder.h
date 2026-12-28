@@ -1493,6 +1493,13 @@ void materialize_step_readouts(const vector<VarHolder*>& roots, bool device_sync
 bool try_stage_cuda_step_inputs(const vector<VarHolder*>& targets,
                                const vector<VarHolder*>& sources, bool resolve_pending=false);
 
+// @pyjt(_try_stage_padded_step_inputs)
+bool try_stage_padded_step_inputs(const vector<VarHolder*>& targets,
+                                  const vector<VarHolder*>& sources,
+                                  const vector<VarHolder*>& tails,
+                                  const vector<int>& axes,
+                                  bool resolve_pending=false);
+
 // @pyjt(_commit_shared_updates)
 bool commit_shared_updates(const vector<VarHolder*>& targets,
                            const vector<VarHolder*>& sources);

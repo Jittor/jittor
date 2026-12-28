@@ -9304,7 +9304,7 @@ def graph_replay(module, *example_inputs):
     """Re-run a captured inference graph instead of rebuilding it each call."""
     ...
 
-def capture_step(fn, *, record=True):
+def capture_step(fn, *, record=True, record_delay=2):
     """Replay a whole captured step -- forward, backward, state update -- each call."""
     ...
 

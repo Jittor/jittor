@@ -7,6 +7,7 @@
 #include "runtime/backend.h"
 #ifdef IS_ACL
 #include "acl_runtime.h"
+#include "acl_workspace.h"
 #include "aclops/adamw_op_acl.h"
 #endif
 #include <algorithm>
@@ -576,6 +577,15 @@ int64 acl_adamw_graph_desc_count_py() {
     return acl_adamw_graph_desc_count();
 #else
     return 0;
+#endif
+}
+
+vector<int64> acl_workspace_stats_py() {
+#ifdef IS_ACL
+    auto s = acl_workspace_stats();
+    return {s.eager_bytes, s.capture_bytes, s.retired_bytes, s.retired_count};
+#else
+    return {0, 0, 0, 0};
 #endif
 }
 

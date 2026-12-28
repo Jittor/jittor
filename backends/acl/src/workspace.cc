@@ -31,39 +31,76 @@ std::recursive_mutex& workspace_mutex() {
     return *mu;
 }
 
-std::map<int, Workspace>*& workspace_state() {
-    // The backend explicitly drains these before destroying CANN resources.
+std::map<int, Workspace>*& eager_workspace_state() {
+    // Eager workspaces are never referenced by recorded aclmdlRI graphs, so
+    // they can always be grown or reclaimed without pinning retired blocks.
     static std::map<int, Workspace>* state = nullptr;
     return state;
 }
 
-std::map<int, Workspace>& workspaces() {
-    auto*& state = workspace_state();
+std::map<int, Workspace>& eager_workspaces() {
+    auto*& state = eager_workspace_state();
     if (!state)
         state = new std::map<int, Workspace>();
     return *state;
 }
 
-// Workspaces replaced while a recorded graph was alive or being recorded: the
-// recording still reads them. Freed with the last graph (acl_live_graphs).
-std::vector<Workspace> retired_workspaces;
+std::map<int, Workspace>*& capture_workspace_state() {
+    // Capture workspaces are handed out only while acl_graph_capture_active().
+    static std::map<int, Workspace>* state = nullptr;
+    return state;
+}
+
+std::map<int, Workspace>& capture_workspaces() {
+    auto*& state = capture_workspace_state();
+    if (!state)
+        state = new std::map<int, Workspace>();
+    return *state;
+}
+
+// Capture workspaces replaced while a recorded graph was alive or being
+// recorded: the recording still reads them. Freed when acl_live_graphs() == 0.
+// Process-lifetime storage avoids cross-TU static destruction order UAF.
+std::vector<Workspace>*& retired_workspace_state() {
+    static std::vector<Workspace>* state = nullptr;
+    return state;
+}
+
+std::vector<Workspace>& retired_workspaces() {
+    auto*& state = retired_workspace_state();
+    if (!state)
+        state = new std::vector<Workspace>();
+    return *state;
+}
 
 // Both entry points below run twice per ACL operator (mallocWorkSpace then the
 // workspaceAddr macro), so the per-device record is reached through a direct
 // index instead of an ordered-map lookup. std::map nodes never move and the
 // map is never cleared, so a cached pointer stays valid for the process.
 constexpr int kFastWorkspaceSlots = 64;
-Workspace* fast_workspace[kFastWorkspaceSlots] = {};
+Workspace* fast_eager_workspace[kFastWorkspaceSlots] = {};
+Workspace* fast_capture_workspace[kFastWorkspaceSlots] = {};
 
-Workspace& workspace_for(int device) {
+Workspace& eager_workspace_for(int device) {
     if (unsigned(device) < unsigned(kFastWorkspaceSlots)) {
-        if (auto* cached = fast_workspace[device])
+        if (auto* cached = fast_eager_workspace[device])
             return *cached;
-        auto& created = workspaces()[device];
-        fast_workspace[device] = &created;
+        auto& created = eager_workspaces()[device];
+        fast_eager_workspace[device] = &created;
         return created;
     }
-    return workspaces()[device];
+    return eager_workspaces()[device];
+}
+
+Workspace& capture_workspace_for(int device) {
+    if (unsigned(device) < unsigned(kFastWorkspaceSlots)) {
+        if (auto* cached = fast_capture_workspace[device])
+            return *cached;
+        auto& created = capture_workspaces()[device];
+        fast_capture_workspace[device] = &created;
+        return created;
+    }
+    return capture_workspaces()[device];
 }
 
 void release_workspace(Workspace& workspace) {
@@ -115,7 +152,7 @@ struct AclDeviceRestoreGuard {
 void gc_release_acl_workspaces() {
     if (g_in_acl_workspace_alloc || on_async_worker()
             || async_exec_inflight.load(std::memory_order_acquire) != 0
-            || !workspace_state() || !acl_backend_is_alive() || acl_live_graphs() > 0)
+            || !acl_backend_is_alive() || acl_graph_capture_active())
         return;
     // Exclude concurrent executor/eager launches before synchronizing and
     // releasing shared per-device workspaces. Using TryExecutorEntryScope when
@@ -126,16 +163,30 @@ void gc_release_acl_workspaces() {
     if (!inside_executor() && !try_exec.owns)
         return;
     std::lock_guard<std::recursive_mutex> ws_lock(workspace_mutex());
-    if (async_exec_inflight.load(std::memory_order_acquire) != 0
-            || !workspace_state() || !acl_backend_is_alive() || acl_live_graphs() > 0)
+    if ((!eager_workspace_state() && !capture_workspace_state())
+            || async_exec_inflight.load(std::memory_order_acquire) != 0
+            || !acl_backend_is_alive() || acl_graph_capture_active())
         return;
     AclDeviceRestoreGuard device_guard;
-    for (auto& entry : workspaces()) {
-        if (!entry.second.address)
-            continue;
-        if (aclrtSetDevice(entry.first) != ACL_SUCCESS)
-            continue;
-        release_workspace(entry.second);
+    if (auto* eager_map = eager_workspace_state()) {
+        for (auto& entry : *eager_map) {
+            if (!entry.second.address)
+                continue;
+            if (aclrtSetDevice(entry.first) != ACL_SUCCESS)
+                continue;
+            release_workspace(entry.second);
+        }
+    }
+    if (acl_live_graphs() == 0) {
+        if (auto* cap_map = capture_workspace_state()) {
+            for (auto& entry : *cap_map) {
+                if (!entry.second.address)
+                    continue;
+                if (aclrtSetDevice(entry.first) != ACL_SUCCESS)
+                    continue;
+                release_workspace(entry.second);
+            }
+        }
     }
 }
 
@@ -151,14 +202,21 @@ void ensure_workspace_gc_hook() {
 void* acl_workspace_address() {
     std::lock_guard<std::recursive_mutex> ws_lock(workspace_mutex());
     const int device = acl_runtime_current_device();
-    return device < 0 ? nullptr : workspace_for(device).address;
+    if (device < 0)
+        return nullptr;
+    return acl_graph_capture_active()
+        ? capture_workspace_for(device).address
+        : eager_workspace_for(device).address;
 }
 
 void releaseWorkSpace() {
     std::lock_guard<std::recursive_mutex> ws_lock(workspace_mutex());
     const int device = acl_runtime_current_device();
-    if (device >= 0)
-        release_workspace_and_gc(workspace_for(device));
+    if (device < 0 || acl_graph_capture_active())
+        return;
+    release_workspace_and_gc(eager_workspace_for(device));
+    if (acl_live_graphs() == 0)
+        release_workspace_and_gc(capture_workspace_for(device));
 }
 
 void* mallocWorkSpace(uint64_t size) {
@@ -172,19 +230,19 @@ void* mallocWorkSpace(uint64_t size) {
              << size << "overflow alignment";
     const size_t alloc_size = (size + 31) / 32 * 32;
     const int device = acl_runtime_current_device();
-    auto& workspace = workspace_for(device);
+    const bool capturing = acl_graph_capture_active();
+    auto& workspace = capturing ? capture_workspace_for(device) : eager_workspace_for(device);
     if (alloc_size <= workspace.size)
         return workspace.address;
 
-    if (acl_live_graphs() > 0) {
-        // Kept, and nothing waited on: the stream may be the one recording.
-        if (workspace.address) retired_workspaces.push_back(workspace);
+    if (capturing && acl_live_graphs() > 0) {
+        // Kept, and nothing waited on: the stream is recording and an earlier
+        // live aclmdlRI may still reference the previous capture workspace.
+        if (workspace.address) retired_workspaces().push_back(workspace);
         workspace = Workspace();
     } else {
-        // Workspace shares the device's caching pool with tensors: do not flush
-        // every cached tensor segment (forcing device-wide syncs on ACL) right
-        // before requesting a larger block from that same pool. OOM retries in
-        // SFRLAllocator already reclaim cached segments when HBM is tight.
+        // Eager workspaces are never referenced by any recorded graph, so they
+        // can always be released immediately without accumulating retired HBM.
         release_workspace(workspace);
     }
     Allocator* allocator = runtime_executor().temp_allocator;
@@ -215,39 +273,165 @@ void* mallocWorkSpace(uint64_t size) {
     return address;
 }
 
-void acl_workspace_release_retired() {
+void acl_workspace_release_retired() noexcept {
     std::lock_guard<std::recursive_mutex> ws_lock(workspace_mutex());
-    for (auto& retired : retired_workspaces) release_workspace_and_gc(retired);
-    retired_workspaces.clear();
+    auto* retired_vec = retired_workspace_state();
+    auto* cap_map = capture_workspace_state();
+    const bool has_retired = (retired_vec && !retired_vec->empty());
+    const bool release_cap = (acl_live_graphs() == 0 && cap_map != nullptr);
+    if (!has_retired && !release_cap)
+        return;
+    int32_t previous_device = 0;
+    const auto previous_status = aclrtGetDevice(&previous_device);
+    if (previous_status != ACL_SUCCESS)
+        std::fprintf(stderr, "ACL workspace release_retired: cannot query current device (%d)\n",
+                     static_cast<int>(previous_status));
+    if (has_retired) {
+        size_t keep = 0;
+        for (size_t i = 0; i < retired_vec->size(); ++i) {
+            Workspace& retired = (*retired_vec)[i];
+            if (!retired.address)
+                continue;
+            if (retired.allocator) {
+                const int dev = retired.allocator->device();
+                if (dev >= 0) {
+                    const auto status = aclrtSetDevice(dev);
+                    if (status != ACL_SUCCESS) {
+                        std::fprintf(stderr, "ACL retired workspace release: cannot select device %d (%d)\n",
+                                     dev, static_cast<int>(status));
+                        (*retired_vec)[keep++] = retired;
+                        continue;
+                    }
+                }
+            }
+            try {
+                release_workspace_and_gc(retired);
+            } catch (const std::exception& error) {
+                std::fprintf(stderr, "ACL retired workspace release failed: %s\n", error.what());
+            } catch (...) {
+                std::fprintf(stderr, "ACL retired workspace release failed: unknown exception\n");
+            }
+            if (retired.address)
+                (*retired_vec)[keep++] = retired;
+        }
+        retired_vec->resize(keep);
+    }
+    if (release_cap) {
+        for (auto& entry : *cap_map) {
+            if (!entry.second.address)
+                continue;
+            const auto status = aclrtSetDevice(entry.first);
+            if (status != ACL_SUCCESS) {
+                std::fprintf(stderr, "ACL capture workspace release: cannot select device %d (%d)\n",
+                             entry.first, static_cast<int>(status));
+                continue;
+            }
+            try {
+                release_workspace_and_gc(entry.second);
+            } catch (const std::exception& error) {
+                std::fprintf(stderr, "ACL capture workspace release failed on device %d: %s\n",
+                             entry.first, error.what());
+            } catch (...) {
+                std::fprintf(stderr, "ACL capture workspace release failed on device %d: unknown exception\n",
+                             entry.first);
+            }
+        }
+    }
+    if (previous_status == ACL_SUCCESS) {
+        const auto status = aclrtSetDevice(previous_device);
+        if (status != ACL_SUCCESS)
+            std::fprintf(stderr, "ACL workspace release_retired: cannot restore device %d (%d)\n",
+                         previous_device, static_cast<int>(status));
+    }
+}
+
+AclWorkspaceStats acl_workspace_stats() {
+    AclWorkspaceStats stats;
+    std::lock_guard<std::recursive_mutex> ws_lock(workspace_mutex());
+    if (auto* eager_map = eager_workspace_state()) {
+        for (const auto& entry : *eager_map)
+            if (entry.second.address) stats.eager_bytes += static_cast<int64_t>(entry.second.size);
+    }
+    if (auto* cap_map = capture_workspace_state()) {
+        for (const auto& entry : *cap_map)
+            if (entry.second.address) stats.capture_bytes += static_cast<int64_t>(entry.second.size);
+    }
+    if (auto* retired_vec = retired_workspace_state()) {
+        for (const auto& retired : *retired_vec) {
+            if (retired.address) {
+                stats.retired_bytes += static_cast<int64_t>(retired.size);
+                stats.retired_count += 1;
+            }
+        }
+    }
+    return stats;
 }
 
 void release_all_acl_workspaces() noexcept {
     std::lock_guard<std::recursive_mutex> ws_lock(workspace_mutex());
-    if (!workspace_state())
+    auto* retired_vec = retired_workspace_state();
+    const bool has_retired = (retired_vec && !retired_vec->empty());
+    if (!eager_workspace_state() && !capture_workspace_state() && !has_retired)
         return;
     int32_t previous_device = 0;
     const auto previous_status = aclrtGetDevice(&previous_device);
     if (previous_status != ACL_SUCCESS)
         std::fprintf(stderr, "ACL workspace shutdown: cannot query current device (%d)\n",
                      static_cast<int>(previous_status));
-    for (auto& entry : workspaces()) {
-        if (!entry.second.address)
-            continue;
-        const auto status = aclrtSetDevice(entry.first);
-        if (status != ACL_SUCCESS) {
-            std::fprintf(stderr, "ACL workspace shutdown: cannot select device %d (%d)\n",
-                         entry.first, static_cast<int>(status));
-            continue;
+    auto release_map = [](std::map<int, Workspace>* map_ptr, const char* label) noexcept {
+        if (!map_ptr) return;
+        for (auto& entry : *map_ptr) {
+            if (!entry.second.address)
+                continue;
+            const auto status = aclrtSetDevice(entry.first);
+            if (status != ACL_SUCCESS) {
+                std::fprintf(stderr, "ACL %s workspace shutdown: cannot select device %d (%d)\n",
+                             label, entry.first, static_cast<int>(status));
+                continue;
+            }
+            try {
+                release_workspace_and_gc(entry.second);
+            } catch (const std::exception& error) {
+                std::fprintf(stderr, "ACL %s workspace release failed during shutdown on device %d: %s\n",
+                             label, entry.first, error.what());
+            } catch (...) {
+                std::fprintf(stderr, "ACL %s workspace release failed during shutdown on device %d: unknown exception\n",
+                             label, entry.first);
+            }
         }
-        try {
-            release_workspace_and_gc(entry.second);
-        } catch (const std::exception& error) {
-            std::fprintf(stderr, "ACL workspace release failed during shutdown on device %d: %s\n",
-                         entry.first, error.what());
-        } catch (...) {
-            std::fprintf(stderr, "ACL workspace release failed during shutdown on device %d: unknown exception\n",
-                         entry.first);
+    };
+    release_map(eager_workspace_state(), "eager");
+    release_map(capture_workspace_state(), "capture");
+    if (has_retired) {
+        size_t keep = 0;
+        for (size_t i = 0; i < retired_vec->size(); ++i) {
+            Workspace& retired = (*retired_vec)[i];
+            if (!retired.address)
+                continue;
+            if (retired.allocator) {
+                const int dev = retired.allocator->device();
+                if (dev >= 0) {
+                    const auto status = aclrtSetDevice(dev);
+                    if (status != ACL_SUCCESS) {
+                        std::fprintf(stderr, "ACL retired workspace shutdown: cannot select device %d (%d)\n",
+                                     dev, static_cast<int>(status));
+                        (*retired_vec)[keep++] = retired;
+                        continue;
+                    }
+                }
+            }
+            try {
+                release_workspace_and_gc(retired);
+            } catch (const std::exception& error) {
+                std::fprintf(stderr, "ACL retired workspace release failed during shutdown: %s\n",
+                             error.what());
+            } catch (...) {
+                std::fprintf(stderr, "ACL retired workspace release failed during shutdown: unknown exception\n");
+            }
+            if (retired.address)
+                (*retired_vec)[keep++] = retired;
         }
+        retired_vec->resize(keep);
     }
     if (previous_status == ACL_SUCCESS) {
         const auto status = aclrtSetDevice(previous_device);

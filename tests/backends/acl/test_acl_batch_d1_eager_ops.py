@@ -483,3 +483,190 @@ class TestAclBatchD1EagerOpsNative(unittest.TestCase):
                 os.environ.pop("JT_ACL_FUSED_ADD_GEMMA_NORM", None)
             else:
                 os.environ["JT_ACL_FUSED_ADD_GEMMA_NORM"] = saved
+
+    def test_f1_acl_eager_workspace_not_leaked_with_live_graph(self):
+        """Eager ops growing ACL workspaces while an ACLGraph is live must not pin retired HBM."""
+        jt.gc()
+        rng = np.random.default_rng(301)
+        w = jt.array(rng.standard_normal((256, 256)).astype(np.float32) * 0.05).cast("bfloat16")
+        jt.sync([w])
+
+        def _small_step(x):
+            return jt.nn.softmax(jt.matmul(x, w), dim=-1)
+
+        step = jt.capture_step(_small_step, record=True, record_delay=0)
+        x0 = jt.array(rng.standard_normal((4, 256)).astype(np.float32)).cast("bfloat16")
+        jt.sync([x0])
+        try:
+            with jt.no_grad():
+                ref = _small_step(x0).cast("float32").numpy()
+                for _ in range(4):
+                    y = step(x0)
+                    jt.sync([y])
+                self.assertGreater(step.stats["graph"], 0)
+                pre_eager_stats = jt.core._acl_workspace_stats()
+                cap_bytes = int(pre_eager_stats[1])
+                self.assertGreater(cap_bytes, 0)
+                before_retired = int(pre_eager_stats[3])
+
+                # Run progressively larger eager matmul_transpose ops that grow aclnn workspaces.
+                eager_sizes = []
+                for m in (256, 1024, 4096):
+                    a = jt.array(rng.standard_normal((m, 1024)).astype(np.float32) * 0.02).cast("bfloat16")
+                    b = jt.array(rng.standard_normal((1024, 1024)).astype(np.float32) * 0.02).cast("bfloat16")
+                    c = jt.nn.matmul_transpose(a, b)
+                    jt.sync([c])
+                    eager_sizes.append(int(jt.core._acl_workspace_stats()[0]))
+                    del a, b, c
+
+                after_stats = jt.core._acl_workspace_stats()
+                # Growing eager workspaces must allocate eager bytes and NOT accumulate in retired_workspaces.
+                self.assertGreater(int(after_stats[0]), 0)
+                self.assertGreaterEqual(eager_sizes[-1], eager_sizes[0])
+                self.assertEqual(int(after_stats[3]), before_retired)
+                self.assertEqual(int(after_stats[2]), int(pre_eager_stats[2]))
+
+                # jt.gc() must reclaim eager workspaces while keeping capture workspace & live graph valid.
+                jt.gc()
+                post_gc = jt.core._acl_workspace_stats()
+                self.assertEqual(int(post_gc[0]), 0)
+                self.assertEqual(int(post_gc[1]), cap_bytes)
+                self.assertEqual(int(post_gc[2]), int(pre_eager_stats[2]))
+                self.assertEqual(int(post_gc[3]), before_retired)
+
+                # Live graph must still replay (incrementing stats["graph"]) on a fresh input after eager GC.
+                x1 = jt.array(rng.standard_normal((4, 256)).astype(np.float32) * 0.1).cast("bfloat16")
+                jt.sync([x1])
+                ref1 = _small_step(x1).cast("float32").numpy()
+                g_before = int(step.stats["graph"])
+                y_after = step(x1)
+                jt.sync([y_after])
+                self.assertEqual(int(step.stats["graph"]), g_before + 1)
+                np.testing.assert_allclose(y_after.cast("float32").numpy(), ref1, rtol=1e-2, atol=1e-2)
+        finally:
+            step.invalidate()
+            jt.gc()
+        final_stats = jt.core._acl_workspace_stats()
+        self.assertEqual(int(final_stats[1]), 0)
+        self.assertEqual(int(final_stats[2]), 0)
+        self.assertEqual(int(final_stats[3]), 0)
+
+    def test_f2_step_capture_record_delay_and_padded_staging(self):
+        """capture_step(record_delay=...) and _try_stage_padded_step_inputs handle axis=0/1 & negative guards."""
+        with self.assertRaises(ValueError):
+            jt.capture_step(lambda x: x, record_delay=-1)
+        for bad_delay in (True, False, 1.5, -0.5, "3", None):
+            with self.assertRaises(TypeError):
+                jt.capture_step(lambda x: x, record_delay=bad_delay)
+
+        # Verify record_delay=0 records on call 3 while default record_delay=2 records on call 5
+        with jt.no_grad():
+            x_d = jt.ones((4, 16), dtype="bfloat16")
+            w_d = jt.ones((16, 16), dtype="bfloat16")
+            jt.sync([x_d, w_d])
+            s0 = jt.capture_step(lambda a: jt.matmul(a, w_d), record=True, record_delay=0)
+            s2 = jt.capture_step(lambda a: jt.matmul(a, w_d), record=True)
+            try:
+                for _ in range(3):
+                    jt.sync([s0(x_d)])
+                    jt.sync([s2(x_d)])
+                self.assertEqual(int(s0.stats["graph"]), 1)
+                self.assertEqual(int(s2.stats["graph"]), 0)
+                for _ in range(2):
+                    jt.sync([s2(x_d)])
+                self.assertEqual(int(s2.stats["graph"]), 1)
+            finally:
+                s0.invalidate()
+                s2.invalidate()
+
+        with jt.no_grad():
+            # Axis 0 (1D + 2D) and Axis 1 (2D [3, B] M-RoPE positions)
+            dst_ids = jt.full((8,), 99, dtype="int32")
+            dst_2d = jt.full((8, 4), 77, dtype="int32")
+            dst_pos = jt.full((3, 8), 55, dtype="int32")
+            jt.sync([dst_ids, dst_2d, dst_pos])
+
+            for b in (5, 2, 8, 3):
+                src_ids = jt.array(np.arange(1, b + 1, dtype=np.int32))
+                src_2d = jt.array(np.arange(b * 4, dtype=np.int32).reshape(b, 4) + 10)
+                src_pos = jt.array(np.arange(3 * b, dtype=np.int32).reshape(3, b) + 100)
+                if b < 8:
+                    tail_ids = jt.full((8 - b,), -1, dtype="int32")
+                    tail_2d = jt.zeros((8 - b, 4), dtype="int32")
+                    tail_pos = jt.zeros((3, 8 - b), dtype="int32")
+                else:
+                    tail_ids, tail_2d, tail_pos = src_ids, src_2d, src_pos
+                jt.sync([src_ids, src_2d, src_pos, tail_ids, tail_2d, tail_pos])
+
+                ok = jt.core._try_stage_padded_step_inputs(
+                    [dst_ids, dst_2d, dst_pos],
+                    [src_ids, src_2d, src_pos],
+                    [tail_ids, tail_2d, tail_pos],
+                    [0, 0, 1],
+                    False,
+                )
+                self.assertTrue(ok)
+                jt.sync([dst_ids, dst_2d, dst_pos])
+
+                exp_ids = np.concatenate([np.arange(1, b + 1, dtype=np.int32), np.full((8 - b,), -1, dtype=np.int32)])
+                exp_2d = np.concatenate([np.arange(b * 4, dtype=np.int32).reshape(b, 4) + 10, np.zeros((8 - b, 4), dtype=np.int32)], axis=0)
+                exp_pos = np.concatenate([np.arange(3 * b, dtype=np.int32).reshape(3, b) + 100, np.zeros((3, 8 - b), dtype=np.int32)], axis=1)
+                np.testing.assert_array_equal(dst_ids.numpy(), exp_ids)
+                np.testing.assert_array_equal(dst_2d.numpy(), exp_2d)
+                np.testing.assert_array_equal(dst_pos.numpy(), exp_pos)
+
+            # Pending source resolution when resolve_pending=True
+            base_src = jt.array(np.array([10, 20, 30], dtype=np.int32))
+            tail5 = jt.full((5,), -2, dtype="int32")
+            jt.sync([base_src, tail5])
+            pend_src = (base_src + 1) * 1
+            self.assertFalse(pend_src.is_finished)
+            self.assertFalse(jt.core._try_stage_padded_step_inputs([dst_ids], [pend_src], [tail5], [0], False))
+            self.assertTrue(jt.core._try_stage_padded_step_inputs([dst_ids], [pend_src], [tail5], [0], True))
+            jt.sync([dst_ids])
+            np.testing.assert_array_equal(dst_ids.numpy(), np.array([11, 21, 31, -2, -2, -2, -2, -2], dtype=np.int32))
+
+            # Reject invalid axis, mismatched tail, overlaps (dst-src/dst-tail/dst-dst),
+            # view dest, active-views dest, >16 rows on axis=1, pending reader, and
+            # multi-item atomic rejection without mutating earlier targets.
+            snap = dst_ids.numpy().copy()
+            bad_src = jt.array(np.arange(3, dtype=np.int32))
+            bad_tail = jt.zeros((4,), dtype="int32")
+            good_tail5 = jt.zeros((5,), dtype="int32")
+            jt.sync([bad_src, bad_tail, good_tail5])
+            # Mismatched tail / invalid axis / self-overlap
+            self.assertFalse(jt.core._try_stage_padded_step_inputs([dst_ids], [bad_src], [bad_tail], [0], False))
+            self.assertFalse(jt.core._try_stage_padded_step_inputs([dst_ids], [dst_ids], [dst_ids], [0], False))
+            self.assertFalse(jt.core._try_stage_padded_step_inputs([dst_ids], [bad_src], [good_tail5], [2], False))
+            # Cross-item dst-src, dst-tail (standalone synced tail), and dst-dst overlap
+            dst_other = jt.zeros((8,), dtype="int32")
+            dst5 = jt.zeros((5,), dtype="int32")
+            tail2 = jt.zeros((2,), dtype="int32")
+            tail1 = jt.zeros((1,), dtype="int32")
+            jt.sync([dst_other, dst5, tail2, tail1])
+            self.assertFalse(jt.core._try_stage_padded_step_inputs([dst_ids, dst_other], [bad_src, dst_ids], [good_tail5, dst_ids], [0, 0], False))
+            self.assertFalse(jt.core._try_stage_padded_step_inputs([dst5, dst_other], [bad_src, bad_src], [tail2, dst5], [0, 0], False))
+            self.assertFalse(jt.core._try_stage_padded_step_inputs([dst_ids, dst_ids], [bad_src, bad_src], [good_tail5, good_tail5], [0, 0], False))
+            # Atomic rollback: item 0 valid, item 1 invalid -> item 0 untouched
+            self.assertFalse(jt.core._try_stage_padded_step_inputs([dst_ids, dst_other], [bad_src, bad_src], [good_tail5, bad_tail], [0, 0], False))
+            # View destination & base with active child view (all inputs pre-synced)
+            v_dst = dst_ids[:4]
+            jt.sync([v_dst])
+            self.assertFalse(jt.core._try_stage_padded_step_inputs([v_dst], [bad_src], [tail1], [0], False))
+            self.assertFalse(jt.core._try_stage_padded_step_inputs([dst_ids], [bad_src], [good_tail5], [0], False))
+            del v_dst
+            # Pending reader of destination
+            pending_reader = dst_ids + 5
+            self.assertFalse(jt.core._try_stage_padded_step_inputs([dst_ids], [bad_src], [good_tail5], [0], False))
+            jt.sync([pending_reader])
+            del pending_reader
+            # Axis=1 > 16 rows rejected
+            dst_17 = jt.zeros((17, 4), dtype="int32")
+            src_17 = jt.ones((17, 2), dtype="int32")
+            tail_17 = jt.zeros((17, 2), dtype="int32")
+            jt.sync([dst_17, src_17, tail_17])
+            self.assertFalse(jt.core._try_stage_padded_step_inputs([dst_17], [src_17], [tail_17], [1], False))
+            np.testing.assert_array_equal(dst_ids.numpy(), snap)
+
+        # Rejected when grad is enabled (outside jt.no_grad())
+        self.assertFalse(jt.core._try_stage_padded_step_inputs([dst_ids], [bad_src], [good_tail5], [0], False))

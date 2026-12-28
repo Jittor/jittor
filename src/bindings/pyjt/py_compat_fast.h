@@ -478,6 +478,10 @@ bool try_acl_eager_fused_adamw(PyObject* active_entries, double lr, double beta1
 // Read-only count of retained ACL AdamW graph-capture descriptor allocations.
 // @pyjt(_acl_adamw_graph_desc_count)
 int64 acl_adamw_graph_desc_count_py();
+// Read-only ACL workspace byte/count telemetry:
+// [eager_bytes, capture_bytes, retired_bytes, retired_count].
+// @pyjt(_acl_workspace_stats)
+vector<int64> acl_workspace_stats_py();
 // Direct eager precompiled CUDA multi-tensor clip_grad_norm_.
 // Returns (total_norm_scalar, out_dtype_kind) on success, or None to fall back.
 // @pyjt(_try_cuda_eager_clip_grad_norm)
