@@ -720,6 +720,19 @@ def getitem_acl(x, slices, return_x=None):
     reverse = _reverse_basic_slice(x, slices)
     if reverse is not None:
         return reverse
+    if isinstance(slices, np.ndarray):
+        from jittor._core.var import device_scope_like
+
+        if slices.dtype.kind == "b":
+            dtype = "bool"
+        elif slices.dtype.kind in "iu" and np.can_cast(slices.dtype, np.int64, casting="safe"):
+            dtype = "int64" if not np.can_cast(slices.dtype, np.int32, casting="safe") else "int32"
+        else:
+            raise TypeError("ACL array indices must be boolean or representable as int64")
+        # Explicit dtype prevents the array constructor from narrowing np.intp.
+        # Reuse the tensor index path including negative indices and its adjoint.
+        with device_scope_like(x, prefer_reference=True):
+            slices = jt.array(slices, dtype=dtype)
     selected = single_axis_gather_acl(x, slices)
     if selected is not None:
         return selected
