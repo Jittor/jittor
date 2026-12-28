@@ -7,47 +7,55 @@ _INDEX_SELECT_PROGRAMS = {}
 _GATHER_INFER_PROGRAMS = {}
 _SCATTER_INFER_PROGRAMS = {}
 
-_INDEX_SELECT_GRAD_SRC = (
-    "\n// aclop\n"
-    "IndexSelectBackwardOpRunner op;\n"
-    "op.add(dout, true);\n"
-    "op.add(in1, true);\n"
-    "op.add(out0, false);\n"
-    "op.run();\n"
-)
+_INDEX_SELECT_BACKWARD_PROGRAMS = {}
 
 
-class IndexSelectACL:
-    """Native aclnnIndexSelect with aclnnIndexAdd backward."""
+class IndexSelectACL(jt.Function):
+    """Each selection and its additive adjoint remain differentiable."""
+
+    @staticmethod
+    def _emit(input, dim, index):
+        program = _INDEX_SELECT_PROGRAMS.get(dim)
+        if program is None:
+            program = acl_program("IndexSelect", 2, 1, attributes={"dim": dim})
+            _INDEX_SELECT_PROGRAMS[dim] = program
+        shape = list(input.shape)
+        shape[dim] = int(index.shape[0])
+        return acl_emit(program, [input, index], [input.dtype], [shape])[0]
 
     def __call__(self, input, dim, index, need_grad=None):
-        dim = int(dim)
-        if need_grad is None:
-            need_grad = not bool(getattr(jt.flags, 'no_grad', 0))
-        no_grad = not bool(need_grad)
-        key = (dim, no_grad)
-        program = _INDEX_SELECT_PROGRAMS.get(key)
+        if need_grad is False or jt.flags.no_grad or input.is_stop_grad():
+            return self._emit(input, int(dim), index)
+        return super().__call__(input, int(dim), index)
+
+    def execute(self, input, dim, index):
+        self.shape = tuple(input.shape)
+        self.dim = dim
+        self.index = index
+        return self._emit(input, dim, index)
+
+    def grad(self, grad_output):
+        grad = _IndexSelectBackwardACL()(grad_output, self.dim, self.index, self.shape)
+        return grad, None, None
+
+
+class _IndexSelectBackwardACL(jt.Function):
+    """The two-input IndexAdd runner clears its own destination on device."""
+
+    def execute(self, source, dim, index, shape):
+        self.dim = dim
+        self.index = index
+        program = _INDEX_SELECT_BACKWARD_PROGRAMS.get(dim)
         if program is None:
-            if no_grad:
-                program = acl_program("IndexSelect", 2, 1, attributes={"dim": dim})
-            else:
-                program = acl_program(
-                    "IndexSelect",
-                    2,
-                    1,
-                    attributes={"dim": dim},
-                    extra_data={
-                        "multi_grad_read_inputs_mask": 3,
-                        "multi_grad_read_outputs_mask": 0,
-                    },
-                    multi_grad_input_count=1,
-                    multi_grad_src=_INDEX_SELECT_GRAD_SRC,
-                    multi_grad_attributes={"dim": dim},
-                )
-            _INDEX_SELECT_PROGRAMS[key] = program
-        out_shape = list(input.shape)
-        out_shape[dim] = int(index.shape[0])
-        return acl_emit(program, [input, index], [input.dtype], [out_shape])[0]
+            program = acl_program("IndexSelectBackward", 2, 1, attributes={"dim": dim})
+            _INDEX_SELECT_BACKWARD_PROGRAMS[dim] = program
+        return acl_emit(program, [source.contiguous(), index], [source.dtype], [shape])[0]
+
+    def grad(self, grad_output):
+        # Repeated coordinates accumulate on the way in. Each occurrence
+        # reads the gradient at its own coordinate on the way back.
+        selected = IndexSelectACL()(grad_output.contiguous(), self.dim, self.index)
+        return selected, None, None, None
 
 
 class IndexCopyACL:
