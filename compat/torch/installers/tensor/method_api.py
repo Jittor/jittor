@@ -1807,6 +1807,22 @@ _FAST_DATA_OWNER_PROP = None
 _FAST_DATA_0D_PROP = None
 
 
+def _inherit_shared_memory(source, alias):
+    # An alias can drop the native view chain. Keep the mapping alive, but
+    # only a whole allocation may be reopened by multiprocessing reduction.
+    if _PLAIN_DATA_METADATA is not None and _PLAIN_DATA_METADATA(source):
+        return
+    from ...frontend import shared_memory_owner
+    shared = shared_memory_owner(source)
+    if shared is source:
+        for name in ("_torch_shared_memory_handle", "_torch_shared_memory_spec"):
+            marker = getattr(source, name, None)
+            if marker is not None:
+                setattr(alias, name, marker)
+    elif shared is not None:
+        alias._torch_shared_memory_view_owner = shared
+
+
 def _data_get(self):
     # Only when this interpreter is actually serving the torch
     # namespace. Composition runs either way, and a plain
@@ -1867,20 +1883,7 @@ def _data_get(self):
         if is_0d:
             view._torch_0d = True
         view._torch_data_owner = self
-    # Scalar-state and owner callbacks run first, as on the generic path.
-    # Only the subsequent shared-memory metadata scan may be elided.
-    if _PLAIN_DATA_METADATA is not None and _PLAIN_DATA_METADATA(self):
-        return view
-    # A fresh .data alias must retain the shared-memory descriptor so its
-    # multiprocessing reduction reopens the same allocation in the child.
-    for name in ("_torch_shared_memory_handle", "_torch_shared_memory_spec"):
-        marker = getattr(self, name, None)
-        if marker is not None:
-            setattr(view, name, marker)
-    from ...frontend import shared_memory_owner
-    shared = shared_memory_owner(self)
-    if shared is not None and shared is not self:
-        view._torch_shared_memory_view_owner = shared
+    _inherit_shared_memory(self, view)
     return view
 
 
@@ -2272,9 +2275,6 @@ def _type_as(self, other):
     # CUDA constants created by Transformers on the host.
     return _to(self, other)
 
-from ...frontend import shared_memory_owner as _shared_memory_owner
-
-
 _DETACH_CACHE_JT = None
 _DETACH_CACHE_NATIVE = None
 _DETACH_CACHE_STOP_ALWAYS = False
@@ -2327,13 +2327,7 @@ def _var_detach(self):
                     out._saved_storage_version(),
                     out._producer_name(),
                 )
-        if "_torch_shared_memory_handle" in sd or "_torch_shared_memory_view_owner" in sd:
-            shared = _shared_memory_owner(self)
-            if shared is self:
-                out._torch_shared_memory_handle = sd["_torch_shared_memory_handle"]
-                out._torch_shared_memory_spec = sd["_torch_shared_memory_spec"]
-            elif shared is not None:
-                out._torch_shared_memory_view_owner = shared
+    _inherit_shared_memory(self, out)
     return out
 
 
