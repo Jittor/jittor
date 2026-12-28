@@ -299,11 +299,21 @@ string prepare_getitem(GetitemOp* op, PreparedIndex& prepared, bool check_storag
     return {};
 }
 
+// An outer slice write can place this result directly in its destination.
+// The optimizer appends ordering edges after the two tensor operands.
+bool has_setitem_operands(const SetitemOp* op) {
+    if (op->has_const_val || op->_inputs.size() < 2) return false;
+    for (size_t i = 0; i < op->_inputs.size(); ++i) {
+        if (op->_inputs[i].is_control() != (i >= 2)) return false;
+    }
+    return true;
+}
+
 string prepare_setitem(SetitemOp* op, PreparedIndex& prepared, bool check_storage = true) {
     if (op->op == ns_add && !op->has_const_val && op->vs.n == 1 &&
         op->vs.slices[0].is_storage_offsets())
         return prepare_offsets(op, op->vs.slices[0].var, true, prepared, check_storage);
-    if (op->inputs().size() != 2 || op->outputs().size() != 1)
+    if (!has_setitem_operands(op) || op->outputs().size() != 1)
         return "advanced or invalid setitem arity";
     if (op->op != ns_void && op->op != ns_add)
         return "unsupported native ACL setitem reduction";
