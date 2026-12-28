@@ -69,6 +69,7 @@
 #include "aclops/tile_contraction_op_acl.h"
 #include "aclops/reindex_op_acl.h"
 #include "aclops/scan_op_acl.h"
+#include "aclops/segmented_op_acl.h"
 #include "acl_fused_ascendc.h"
 #include "acl_sequence_planner.h"
 namespace jittor
@@ -434,6 +435,10 @@ namespace jittor
         static const OpId id = optional_op_id("scan");
         return id;
     }
+    static inline OpId op_id_segmented() {
+        static const OpId id = optional_op_id("segmented");
+        return id;
+    }
 
     static const char *binary_acl_cstr(BinaryOp *op)
     {
@@ -796,6 +801,7 @@ namespace jittor
         {"reindex", exec_acl_reindex},
         {"reindex_reduce", exec_acl_reindex_reduce},
         {"scan", exec_acl_scan},
+        {"segmented", exec_acl_segmented},
         {"setitem", [](Op *op)
          {
              exec_native_acl_setitem(op);
@@ -1413,6 +1419,8 @@ namespace jittor
             unsupported = acl_reindex_reduce_unsupported_reason(op);
         else if (unsupported.empty() && matches_optional_op(op, op_id_scan()))
             unsupported = acl_scan_unsupported_reason(op);
+        else if (unsupported.empty() && matches_optional_op(op, op_id_segmented()))
+            unsupported = acl_segmented_unsupported_reason(op);
         else if (matches_optional_op(op, op_id_argsort()))
         {
             auto *sort = static_cast<ArgsortOp *>(op);

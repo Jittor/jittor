@@ -18,8 +18,8 @@ def _segmented(values, offsets, mode):
         raise ValueError("offsets must have shape [num_segments + 1]")
     if str(offsets.dtype) not in ("int32", "int64"):
         raise TypeError("offsets must have dtype int32 or int64")
-    if dispatch_context(values, offsets).backend not in ("cpu", "cuda"):
-        raise ValueError("segmented operations require CPU or CUDA tensors")
+    if dispatch_context(values, offsets).backend not in ("cpu", "cuda", "acl"):
+        raise ValueError("segmented operations require CPU, CUDA, or ACL tensors")
     return ops.segmented(values, offsets, mode)
 
 

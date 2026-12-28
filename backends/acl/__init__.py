@@ -63,6 +63,7 @@ CORE_SOURCES = (
     "kernels/native/roll_op_acl.cc",
     "kernels/native/rope_op_acl.cc",
     "kernels/native/scan_op_acl.cc",
+    "kernels/native/segmented_op_acl.cc",
     "kernels/native/setitem_op_acl.cc",
     "kernels/native/sigmoid_op_acl.cc",
     "kernels/native/silu_op_acl.cc",
