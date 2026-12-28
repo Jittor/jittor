@@ -6,6 +6,7 @@ import numpy as np
 from collections import OrderedDict
 
 
+from ._slices import expand_slices, normalize_indices
 from ._code import acl_code as getitem_cmd
 from .._soc import kernel_available, soc_name
 from ._code import acl_emit, acl_program, canonical_dtype_name
@@ -20,18 +21,8 @@ def _single_axis_gather_spec(x, slices):
     if (not jt.flags.no_grad or not soc_name().startswith("Ascend310P")
             or canonical_dtype_name(x.dtype) not in ("float16", "float32")):
         return None
-    items = list(slices) if isinstance(slices, tuple) else [slices]
-    ellipses = [axis for axis, item in enumerate(items) if item is Ellipsis]
-    if len(ellipses) > 1:
-        return None
-    if ellipses:
-        position = ellipses[0]
-        fill = x.ndim - len(items) + 1
-        if fill < 0:
-            return None
-        items[position:position + 1] = [slice(None)] * fill
-    items.extend([slice(None)] * (x.ndim - len(items)))
-    if len(items) != x.ndim:
+    items = expand_slices(slices, x.ndim)
+    if items is None or len(items) != x.ndim:
         return None
     selected = None
     for axis, item in enumerate(items):
@@ -90,18 +81,8 @@ def _single_axis_index_select_spec(x, slices):
             return None
     elif x_dtype not in ("float16", "bfloat16", "float32", "int32", "int64", "uint8", "bool"):
         return None
-    items = list(slices) if isinstance(slices, tuple) else [slices]
-    ellipses = [i for i, item in enumerate(items) if item is Ellipsis]
-    if len(ellipses) > 1:
-        return None
-    if ellipses:
-        position = ellipses[0]
-        fill = x.ndim - len(items) + 1
-        if fill < 0:
-            return None
-        items[position:position + 1] = [slice(None)] * fill
-    items.extend([slice(None)] * (x.ndim - len(items)))
-    if len(items) != x.ndim:
+    items = expand_slices(slices, x.ndim)
+    if items is None or len(items) != x.ndim:
         return None
     selected = None
     for axis, item in enumerate(items):
@@ -556,18 +537,9 @@ def basic_slice_acl(x, slices):
         item is Ellipsis or (isinstance(item, slice) and item.step in (None, 1)) for item in slices
     ):
         return None
-    ellipsis = [i for i, item in enumerate(slices) if item is Ellipsis]
-    if len(ellipsis) > 1:
+    slices = expand_slices(slices, x.ndim)
+    if slices is None:
         return None
-    if ellipsis:
-        index = ellipsis[0]
-        fill = x.ndim - len(slices) + 1
-        if fill < 0:
-            return None
-        slices = slices[:index] + (slice(None),) * fill + slices[index + 1 :]
-    if len(slices) > x.ndim:
-        return None
-    slices += (slice(None),) * (x.ndim - len(slices))
 
     shape = tuple(int(size) for size in x.shape)
     begins = []
@@ -851,17 +823,8 @@ class GetItemACL(jt.Function):
         ):
             return None
 
-        expanded_slices = list(slices)
-        ellipsis_dims = [dim for dim, item in enumerate(expanded_slices) if item is Ellipsis]
-        if len(ellipsis_dims) > 1:
-            return None
-        if ellipsis_dims:
-            dim = ellipsis_dims[0]
-            fill = x.ndim - len(expanded_slices) + 1
-            expanded_slices[dim : dim + 1] = [slice(None)] * fill
-        if len(expanded_slices) < x.ndim:
-            expanded_slices.extend([slice(None)] * (x.ndim - len(expanded_slices)))
-        if len(expanded_slices) != x.ndim:
+        expanded_slices = expand_slices(slices, x.ndim)
+        if expanded_slices is None or len(expanded_slices) != x.ndim:
             return None
 
         tensor_dims = [dim for dim, item in enumerate(expanded_slices) if isinstance(item, jt.Var)]
@@ -937,13 +900,9 @@ class GetItemACL(jt.Function):
             result.sync()
             return result
         self.x_shape = x.shape
-        if not isinstance(slices, tuple):
-            slices = (slices,)
-        slices = list(slices)
+        slices = normalize_indices(slices, x.shape)
         for i, s in enumerate(slices):
-            if isinstance(s, int) and s < 0:
-                slices[i] = s + x.shape[i]
-            elif isinstance(s, list):
+            if isinstance(s, list):
                 # A Python list inside a tuple is an advanced index, including
                 # x[[rows], ...]. Lower it through the same device-side Index
                 # path as a tensor index, rather than treating it as a slice.
@@ -1007,17 +966,6 @@ class GetItemACL(jt.Function):
         if not contains_slice:
             raise TypeError("getitem expects at least one slice index")
         x_dim = len(x.shape)
-        slices = list(slices)
-        for s in slices:
-            if not isinstance(s, jt.Var) and s == Ellipsis:
-                slices = (
-                    slices[: slices.index(s)]
-                    + [slice(None, None, None)] * (x_dim - len(slices) + 1)
-                    + slices[slices.index(s) + 1 :]
-                )
-                break
-        slices = tuple(slices)
-
         if len(slices) < x_dim:
             slices += (slice(None, None, None),) * (x_dim - len(slices))
         inputs = [x]
