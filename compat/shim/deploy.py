@@ -720,6 +720,9 @@ def _deployment_lock(target):
     fd = os.open(target, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
+        # A waiter can hold an open descriptor to a directory that was moved.
+        if not os.path.samestat(os.fstat(fd), os.stat(target)):
+            raise RuntimeError("deployment target changed while waiting for lock")
         yield
     finally:
         os.close(fd)

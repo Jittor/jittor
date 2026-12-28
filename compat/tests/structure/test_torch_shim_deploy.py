@@ -821,6 +821,48 @@ sys.exit("concurrent deployment entered a live transaction")
         deploy_module.deploy(target)
         self.assertEqual(deploy_module.check_details(target)[1], [])
 
+    @unittest.skipUnless(os.name == "posix", "requires directory flock")
+    def test_deploy_rejects_a_target_replaced_while_waiting(self):
+        import fcntl
+
+        target = self._deployed_target()
+        previous = target.with_name("previous")
+        real_flock = fcntl.flock
+
+        def replace_before_acquiring(fd, operation):
+            target.rename(previous)
+            target.mkdir()
+            return real_flock(fd, operation)
+
+        with mock.patch.object(fcntl, "flock", replace_before_acquiring):
+            with self.assertRaisesRegex(RuntimeError, "target changed while waiting"):
+                deploy_module.deploy(target)
+
+        self.assertEqual(list(target.iterdir()), [])
+        self.assertTrue((previous / "torch" / "__init__.py").is_file())
+        probe = os.open(previous, os.O_RDONLY)
+        try:
+            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(probe)
+
+    @unittest.skipUnless(os.name == "posix", "requires directory flock")
+    def test_failed_deploy_releases_lock_and_rejects_external_links(self):
+        import fcntl
+
+        target = self._deployed_target()
+        destination = target / "torch" / "__init__.py"
+        external = target.parent / "unmanaged"
+        os.link(destination, external)
+        with self.assertRaisesRegex(RuntimeError, "unmanaged file"):
+            deploy_module.deploy(target)
+        self.assertTrue(os.path.samefile(destination, external))
+        probe = os.open(target, os.O_RDONLY)
+        try:
+            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(probe)
+
     def test_repeated_deploy_is_byte_identical(self):
         target = self._deployed_target()
         first = {

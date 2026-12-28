@@ -51,19 +51,7 @@ def pytest_configure(config):
     marker = os.path.join(target, "torch", "__init__.py")
     is_xdist_worker = bool(os.environ.get("PYTEST_XDIST_WORKER"))
     if not (is_xdist_worker and os.path.isfile(marker)):
-        os.makedirs(os.path.dirname(target), exist_ok=True)
-        lock_path = target + ".lock"
-        try:
-            import fcntl
-        except ImportError:
-            fcntl = None
-        if fcntl is not None:
-            with open(lock_path, "w", encoding="utf-8") as lock_file:
-                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-                if not (is_xdist_worker and os.path.isfile(marker)):
-                    deploy(target)
-        else:
-            deploy(target)
+        deploy(target)
     # In *this* process the stubs come from the packaged resources rather than
     # from the copy: they are what is under test, and a test that asks where
     # `flash_attn` came from should be shown the source it is maintained in.
