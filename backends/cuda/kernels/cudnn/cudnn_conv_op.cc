@@ -109,20 +109,8 @@ void CudnnConvOp::jit_run() {
     // destroyed again the moment the fast path succeeded -- four Creates,
     // seven Sets and four Destroys per call, for a path that never looks at
     // them. They are built further down, only when the fallback needs them.
-    int dimX[] = {
-        (int)x->shape[conv2d::axis("@XFORMAT", 'a')], // n
-        (int)x->shape[conv2d::axis("@XFORMAT", 'b')], // c
-        (int)x->shape[conv2d::axis("@XFORMAT", 'c')], // h
-        (int)x->shape[conv2d::axis("@XFORMAT", 'd')], // w
-    };
-    int _strideX[] = {0,0,0,1};
-    for (int i=2; i>=0; i--) _strideX[i] = _strideX[i+1] * x->shape[i+1];
-    int strideX[] = {
-        _strideX[conv2d::axis("@XFORMAT", 'a')], // n
-        _strideX[conv2d::axis("@XFORMAT", 'b')], // c
-        _strideX[conv2d::axis("@XFORMAT", 'c')], // h
-        _strideX[conv2d::axis("@XFORMAT", 'd')], // w
-    };
+    int dimX[4], strideX[4];
+    conv2d::dense_activation(x, "@XFORMAT", dimX, strideX);
     auto ws = w->shape;
     // cuDNN takes filter dimensions in KCRS order whatever the memory layout;
     // read them through the layout string, as infer_shape does.
@@ -159,20 +147,8 @@ void CudnnConvOp::jit_run() {
         << "computeType=" >> cudnn_data_type_name(conv_compute_type)
         << "mathType=" >> cudnn_math_type_name(conv_math_key);
 
-    int dimY[] = {
-        (int)y->shape[conv2d::axis("@YFORMAT", 'a')], // n
-        (int)y->shape[conv2d::axis("@YFORMAT", 'b')], // c
-        (int)y->shape[conv2d::axis("@YFORMAT", 'c')], // h
-        (int)y->shape[conv2d::axis("@YFORMAT", 'd')], // w
-    };
-    int _strideY[] = {0,0,0,1};
-    for (int i=2; i>=0; i--) _strideY[i] = _strideY[i+1] * y->shape[i+1];
-    int strideY[] = {
-        _strideY[conv2d::axis("@YFORMAT", 'a')], // n
-        _strideY[conv2d::axis("@YFORMAT", 'b')], // c
-        _strideY[conv2d::axis("@YFORMAT", 'c')], // h
-        _strideY[conv2d::axis("@YFORMAT", 'd')], // w
-    };
+    int dimY[4], strideY[4];
+    conv2d::dense_activation(y, "@YFORMAT", dimY, strideY);
 
 #ifndef IS_ROCM
     {

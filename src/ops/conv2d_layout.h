@@ -43,6 +43,22 @@ struct Layout {
     }
 };
 
+// The cuDNN JIT needs dimensions and dense strides in logical NCHW
+// order. Compute the strides in storage order before permuting both.
+inline void dense_activation(const Var* value, const char* format,
+                             int (&dims)[4], int (&strides)[4]) {
+    const auto& shape = value->shape;
+    const int order[] = {axis(format, 'a'), axis(format, 'b'),
+                         axis(format, 'c'), axis(format, 'd')};
+    int physical[] = {0, 0, 0, 1};
+    for (int i = 2; i >= 0; --i)
+        physical[i] = physical[i + 1] * shape[i + 1];
+    for (int i = 0; i < 4; ++i) {
+        dims[i] = static_cast<int>(shape[order[i]]);
+        strides[i] = physical[order[i]];
+    }
+}
+
 inline int64 output_size(int64 input, int64 kernel, int stride, int padding, int dilation) {
     return (input + 2LL * padding - (kernel - 1) * dilation - 1) / stride + 1;
 }
