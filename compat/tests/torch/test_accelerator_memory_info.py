@@ -30,7 +30,9 @@ class TestAcceleratorMemoryInfo(unittest.TestCase):
         self.assertEqual(total, torch.cuda.get_device_properties(index).total_memory)
         self.assertEqual(torch.cuda.current_device(), index)
 
-    def test_current_accelerator_honors_check_available(self):
+    @mock.patch.object(jittor.compiler, "has_acl", 0)
+    @mock.patch.object(torch.npu, "is_available", return_value=False)
+    def test_current_accelerator_honors_check_available(self, _no_npu):
         # D-12: check_available=True must return None when no accelerator is
         # available, and check_available=False must never return device('cpu').
         with mock.patch.object(torch.cuda, "is_available", return_value=False), \
@@ -54,6 +56,28 @@ class TestAcceleratorMemoryInfo(unittest.TestCase):
                              torch.device("cuda"))
             self.assertEqual(torch.accelerator.current_accelerator(check_available=False),
                              torch.device("cuda"))
+
+    @mock.patch.object(jittor.compiler, "has_acl", 1)
+    @mock.patch.object(torch.cuda, "is_available", return_value=True)
+    def test_acl_discovery_does_not_report_the_cuda_alias(self, _alias):
+        with mock.patch.object(torch.npu, "is_available", return_value=True):
+            self.assertTrue(torch.accelerator.is_available())
+            self.assertEqual(torch.accelerator.current_accelerator(), torch.device("npu"))
+            self.assertEqual(torch._utils._get_available_device_type(), "npu")
+            self.assertIs(torch.get_device_module(), torch.npu)
+            self.assertIs(torch.get_device_module("cuda"), torch.cuda)
+        with mock.patch.object(torch.npu, "is_available", return_value=False):
+            self.assertFalse(torch.accelerator.is_available())
+            self.assertIsNone(torch.accelerator.current_accelerator(check_available=True))
+            self.assertEqual(torch.accelerator.current_accelerator(), torch.device("npu"))
+
+    def test_get_device_module_tracks_availability_and_explicit_override(self):
+        with mock.patch.object(torch.accelerator, "current_accelerator",
+                               side_effect=[torch.device("cuda"), None]) as current:
+            assert torch.get_device_module() is torch.cuda
+            assert torch.get_device_module("cpu") is torch.cpu
+            assert torch.get_device_module() is torch.cpu
+            assert current.call_args_list == [mock.call(check_available=True)] * 2
 
 
 if __name__ == "__main__":

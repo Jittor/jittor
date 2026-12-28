@@ -2719,15 +2719,20 @@ def _api_c_mod__cuda_setAllocatorSettings(*args, **kwargs):
     return None
 
 
-def _api_accelerator_is_available(*a, **k):
-    target = _cuda_target()
-    cuda_mod = getattr(target, "cuda", None)
-    if cuda_mod is not None and cuda_mod.is_available():
-        return True
-    npu_mod = getattr(target, "npu", None)
-    if npu_mod is not None and npu_mod.is_available():
-        return True
-    return False
+def _available_accelerator_type(target):
+    # On ACL, torch.cuda remains a compatibility alias for callers that
+    # only know CUDA. The generic API must identify the physical runtime.
+    npu = getattr(target, "npu", None)
+    if npu is not None and npu.is_available():
+        return "npu"
+    cuda = getattr(target, "cuda", None)
+    if not jt.compiler.has_acl and cuda is not None and cuda.is_available():
+        return "cuda"
+    return None
+
+
+def _api_accelerator_is_available():
+    return _available_accelerator_type(_cuda_target()) is not None
 
 
 def _api_accelerator_current_device_index(*a, **k):
@@ -2744,19 +2749,14 @@ def _api_accelerator_set_stream(*a, **k):
 
 def _api_accelerator_current_accelerator(check_available: bool = False):
     target = _cuda_target()
-    cuda_mod = getattr(target, "cuda", None)
-    if cuda_mod is not None and cuda_mod.is_available():
-        return target.device('cuda')
-    npu_mod = getattr(target, "npu", None)
-    if npu_mod is not None and npu_mod.is_available():
-        return target.device('npu')
-    if check_available:
-        return None
-    if bool(getattr(jt, "has_cuda", False)):
-        return target.device('cuda')
-    if bool(getattr(jt, "has_npu", False)) or bool(getattr(jt, "has_acl", False)):
-        return target.device('npu')
-    return None
+    name = _available_accelerator_type(target)
+    if name is None and not check_available:
+        if (jt.compiler.has_acl or getattr(jt, "has_npu", False)
+                or getattr(jt, "has_acl", False)):
+            name = "npu"
+        elif getattr(jt, "has_cuda", False):
+            name = "cuda"
+    return target.device(name) if name is not None else None
 
 
 _CUDA_FIDELITY_DETAILS = {
