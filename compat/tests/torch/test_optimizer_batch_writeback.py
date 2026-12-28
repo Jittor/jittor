@@ -13,6 +13,36 @@ def _arrays(tensors):
     return [x.detach().cpu().numpy().copy() for x in tensors]
 
 
+def test_tracked_optimizer_group_keeps_identity_across_batched_writes():
+    param = torch.nn.Parameter(torch.tensor([1., -2.], device="cpu"))
+    opt = torch.optim.SGD([param], lr=.125)
+    params = opt.param_groups[0]["params"]
+    assert type(params) is not list
+    version = params._version
+    previous = param._version
+    with torch.no_grad():
+        update = param.detach()
+        jt.sync_all()
+        assert tensor_methods._optimizer_write_batch(params, (update,))
+    assert opt.param_groups[0]["params"] is params and params[0] is param
+    assert params._version == version
+    assert param._version == previous + 1
+    np.testing.assert_array_equal(_arrays([param])[0], [1., -2.])
+
+
+def test_batch_writer_leaves_custom_sequences_for_the_normal_writer():
+    class CustomGroup(list):
+        def __iter__(self):
+            raise AssertionError("the batch path must not consume the group")
+
+    target = torch.ones(2, device="cpu")
+    update = target.detach()
+    values = iter([update])
+    assert not tensor_methods._optimizer_write_batch(CustomGroup([target]), (update,))
+    assert not tensor_methods._optimizer_write_batch([target], values)
+    assert next(values) is update
+
+
 def _packing_case():
     parameter = torch.nn.Parameter(torch.tensor([1., 2.], device='cpu'))
     moment, variance, gradient = [torch.zeros(2, device='cpu') for _ in range(3)]
