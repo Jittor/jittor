@@ -580,8 +580,25 @@ void wait_event(BackendStream stream, BackendEvent event) {
     });
 }
 
+// After stream drain the workspace allocator can still request a device
+// barrier before returning a cached block. The provider is closed to all
+// other callers. Only the shutdown thread may fence the selected device.
+thread_local bool releasing_shutdown_workspaces = false;
+
 void synchronize(uint64 devices) {
-    initialize();
+    // Preserve initialize()'s single acquire load on the ready path.
+    if (!backend_ready.load(std::memory_order_acquire)) {
+        if (releasing_shutdown_workspaces) {
+            int32_t device = -1;
+            check_acl(aclrtGetDevice(&device), "query ACL workspace device");
+            USER_CHECK(device >= 0 && device < 64 && devices == (1ull << device))
+                << "unexpected device during ACL workspace shutdown";
+            check_acl(aclrtSynchronizeDevice(), "synchronize ACL workspace device");
+            check_callback_failure();
+            return;
+        }
+        initialize_locked();
+    }
     if (!devices) {
         int device = acl_runtime_current_device();
         USER_CHECK(device >= 0) << "No ACL device is available";
@@ -1075,7 +1092,9 @@ void shutdown_acl_backend() noexcept {
     // Workspace cleanup may return raw cached blocks to the provider. Let
     // those frees run, but defer finalization until all stream resources close.
     owner->drained = true;
-    release_all_acl_workspaces();
+    releasing_shutdown_workspaces = true;
+    release_all_acl_workspaces();  // noexcept, selects each workspace's owning device
+    releasing_shutdown_workspaces = false;
     release_all_acl_foreach_coefficients();
     acl_async_transfer_shutdown();
     acl_eager_adamw_clear();
