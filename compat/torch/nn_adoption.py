@@ -7,9 +7,6 @@ from typing import Any
 from jittor._core.dtypes import dtype_name
 
 
-_PRIMITIVE_TYPES = (int, float, bool, str, bytes, type(None))
-
-
 _EMPTY_EXTERNAL = frozenset()
 _SEQUENTIAL_OWNED_ATTRS = frozenset((
     "layers",
@@ -100,7 +97,7 @@ class ChildAdoption:
         self.memo = {id(module): module}
 
     def adapt_value(self, value):
-        if type(value) in _PRIMITIVE_TYPES:
+        if _is_primitive(value):
             return value
         if id(value) in self.external:
             return value
@@ -159,7 +156,7 @@ class ParameterRewrite:
         self.memo = {}
 
     def replace(self, value):
-        if type(value) in _PRIMITIVE_TYPES:
+        if _is_primitive(value):
             return value
         if id(value) in self.protected:
             return value

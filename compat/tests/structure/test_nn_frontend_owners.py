@@ -114,6 +114,26 @@ class TestNNFrontendOwners(unittest.TestCase):
                 self.tag = "derived"
         self.assertEqual(Derived().tag, "derived")
 
+    def test_adoption_does_not_compare_user_classes_to_primitive_types(self):
+        class NoComparison(type):
+            def __eq__(self, other):
+                raise AssertionError("metadata must be classified by type identity")
+
+        class Metadata(metaclass=NoComparison):
+            pass
+
+        marker = Metadata()
+
+        class Layer(NativeModule):
+            def __init__(self):
+                self.tag = marker
+                self.weight = self.alias = Tensor()
+
+        module = self.owner.adapt_class(Layer)()
+        self.assertIs(module.tag, marker)
+        self.assertIsInstance(module.weight, Parameter)
+        self.assertIs(module.weight, module.alias)
+
     def test_external_and_global_children_keep_source_objects_unchanged(self):
         class Child(NativeModule):
             def __init__(self):
