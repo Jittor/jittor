@@ -318,6 +318,11 @@ class _DistributedDataParallel(_DataParallel):
                     "that parameter's gradient will NOT be synchronised, "
                     "so this rank's copy of it will diverge")
 
+    def register_comm_hook(self, state, hook):
+        # Importing the hook modules is supported, installing a hook is not.
+        from ...ddp_comm_hooks import _unsupported
+        _unsupported()
+
     def no_sync(self):
         """Skip the gradient all-reduce inside the block.
 
@@ -332,19 +337,18 @@ class _DistributedDataParallel(_DataParallel):
 class _DDPNoSync:
     def __init__(self, ddp):
         self._ddp = ddp
-        self._previous = None
+        self._previous = []
 
     def __enter__(self):
         state = self._ddp._jittor_ddp_state
-        self._previous = state.sync_enabled
+        self._previous.append((state.sync_enabled, self._ddp.require_backward_grad_sync))
         state.sync_enabled = False
         self._ddp.require_backward_grad_sync = False
         return self._ddp
 
     def __exit__(self, *exc_info):
         state = self._ddp._jittor_ddp_state
-        state.sync_enabled = self._previous
-        self._ddp.require_backward_grad_sync = bool(self._previous)
+        state.sync_enabled, self._ddp.require_backward_grad_sync = self._previous.pop()
         return False
 
 
