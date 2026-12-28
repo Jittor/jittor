@@ -43,6 +43,45 @@ def test_newaxis_layout_and_reassignment(index, device, materialized):
 
 
 @pytest.mark.parametrize("device", ["cpu", "acl"])
+def test_newaxis_strided_writeback_updates_base_and_sibling(device):
+    if device == "acl" and not capability.check_accelerator("acl", backend=jt).enabled:
+        pytest.skip("ACL backend is unavailable")
+    from jittor.backends.acl.kernels.tensor import getitem_acl
+
+    source = np.arange(12, dtype=np.float32).reshape(3, 4)
+    key = (slice(None), None, slice(1, None, 2))
+    selected = source[key]
+    offset = selected.ctypes.data - source.ctypes.data
+    strides = [s // source.itemsize for s in selected.strides]
+    weights = np.arange(1, selected.size + 1, dtype=np.float32).reshape(selected.shape)
+    weights[1] *= -1
+    expected = source.copy()
+    expected[key] = weights
+
+    scope = dict(use_acl=1, use_cuda=1) if device == "acl" else dict(use_cuda=0)
+    with jt.flag_scope(**scope), jt.no_grad(), forbid_backend_fallbacks():
+        base = jt.array(source.copy())
+        view = base[key] if device == "acl" else getitem_acl(base, key)
+        sibling = base[key] if device == "acl" else getitem_acl(base, key)
+        jt.sync([base, view, sibling])
+        assert view._storage_address == sibling._storage_address == base._storage_address + offset
+        assert list(view._storage_strides()) == strides
+        view.assign(jt.array(weights.copy()))
+        jt.sync([base, view, sibling])
+        for alias in (view, sibling):
+            assert alias._is_view() and alias.device_id == base.device_id
+            assert alias._storage_address == base._storage_address + offset
+            assert alias._storage_offset() == offset // source.itemsize
+            assert list(alias._storage_strides()) == strides
+            assert str(alias.dtype) == "float32"
+            if device == "acl":
+                assert base.location() == alias.location() == "device"
+        np.testing.assert_array_equal(base.numpy(), expected)
+        np.testing.assert_array_equal(view.numpy(), weights)
+        np.testing.assert_array_equal(sibling.numpy(), weights)
+
+
+@pytest.mark.parametrize("device", ["cpu", "acl"])
 def test_logical_view_follows_dtype_change(device):
     if device == "acl" and not capability.check_accelerator("acl", backend=jt).enabled:
         pytest.skip("ACL backend is unavailable")
@@ -93,3 +132,25 @@ def test_newaxis_training_layout_and_gradient(columns):
         assert str(view.dtype) == str(grad.dtype) == "float32"
         np.testing.assert_array_equal(view.numpy(), expected)
         np.testing.assert_array_equal(grad.numpy(), dx)
+
+
+@pytest.mark.parametrize("device", ["cpu", "acl"])
+def test_newaxis_lazy_write_preserves_untouched_columns(device):
+    if device == "acl" and not capability.check_accelerator("acl", backend=jt).enabled:
+        pytest.skip("ACL backend is unavailable")
+    from jittor.backends.acl.kernels.tensor import getitem_acl
+
+    source = np.arange(12, dtype=np.float32).reshape(3, 4)
+    key = (slice(None), None, slice(1, None, 2))
+    expected = source.copy()
+    expected[key] = -source[key] - 2
+    with jt.flag_scope(use_cuda=int(device == "acl")), jt.no_grad(), forbid_backend_fallbacks():
+        base = jt.array(source.copy())
+        view = base[key] if device == "acl" else getitem_acl(base, key)
+        view.assign(-view - 2)
+        jt.sync([base, view])
+        assert view._is_view()
+        if device == "acl":
+            assert base.location() == view.location() == "device"
+        np.testing.assert_array_equal(base.numpy(), expected)
+        np.testing.assert_array_equal(view.numpy(), expected[key])

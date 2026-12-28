@@ -3120,6 +3120,20 @@ static VarPtr view_assignment_value(Var* base, const vector<VarViewStep>& steps,
                 USER_CHECK(strides_are_non_overlapping(step.axes, st_vec, value->num, dense_unused))
                     << "Cannot write to a strided view with overlapping storage; got strides"
                     << step.strides << "for shape" << step.axes;
+                // A logical index can add a final layout-only step, e.g.
+                // changing a singleton axis to NumPy's zero stride. The
+                // preceding slice already maps its elements to the root.
+                // Its physical strides are not offsets into a dense copy.
+                if (i > 0 && steps[i-1].kind == VarViewStep::Slice
+                        && step.dtype == ns_void && !step.storage_offset
+                        && target->shape == step.axes && value->shape == step.axes
+                        && value->dtype() == target->dtype()) {
+                    bool same_layout = true;
+                    for (size_t d = 0; d < step.axes.size(); ++d)
+                        if (step.axes[d] > 1 && step.strides[d] != target->storage_stride(d))
+                            same_layout = false;
+                    if (same_layout) continue;
+                }
                 int64 hi = step.storage_offset;
                 for (size_t d = 0; d < step.axes.size(); ++d)
                     if (step.axes[d] > 1) hi += (step.axes[d] - 1) * step.strides[d];
