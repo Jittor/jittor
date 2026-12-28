@@ -2,6 +2,7 @@
 
 from .api import (
     CUDAGraph,
+    _CUDAGraphContext,
     CUDAPluggableAllocator,
     CudaRuntimeState,
     DisableTorchFunctionSubclass,
@@ -213,6 +214,7 @@ def _install_cuda(g, registry=None):
             setattr(cuda, _tensor_name, _cuda_tensor_type)
     # stub classes referenced in annotations / guarded paths
     cuda.CUDAGraph = CUDAGraph
+    cuda.graph = _CUDAGraphContext
     cuda.Stream = _Stream
     cuda.ExternalStream = _ExternalStream
     cuda.Event = _Event
