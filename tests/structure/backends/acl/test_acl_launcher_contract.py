@@ -720,6 +720,16 @@ def test_incremental_flash_attention_uses_launcher_and_keeps_cache_cleanup():
     assert "syncRun();" not in forward
 
 
+def test_adamw_list_does_not_retry_the_declined_ascendc_launch():
+    native = (ROOT / "backends/acl/kernels/native/adamw_op_acl.cc").read_text()
+    direct = native.index("bool acl_try_fused_adamw_op(")
+    runner = native.index("void AdamWListOpRunner::executeOp(")
+    eager = native.index("bool acl_fast_fused_adamw(")
+    assert native[direct:runner].count("launch_ascendc_adamw_locked(") == 1
+    assert "launch_ascendc_adamw_locked(" not in native[runner:eager]
+    assert "aclnnApplyAdamWV2GetWorkspaceSize" in native[runner:eager]
+
+
 def test_adamw_list_uses_async_launcher_and_keeps_loop_sync_point():
     source = (ROOT / "backends/acl/kernels/native/adamw_op_acl.cc").read_text()
     assert "aclnnApplyAdamWV2GetWorkspaceSize" in source

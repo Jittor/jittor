@@ -24,13 +24,13 @@
 #include "ops/composite/fused_adamw_op.h"
 #include "acl_runtime.h"
 #include "runtime/graph_capture.h"
+#include "runtime/tensor_access.h"
 #include "matmul_op_acl.h"
 #include <cstdlib>
 #include <cstring>
 #include <atomic>
 #include <mutex>
 #include <unordered_map>
-#include <unordered_set>
 
 namespace jittor
 {
@@ -876,10 +876,7 @@ extern "C" void JT_ADAMW_LAUNCH_NAME(
 
         std::vector<AscendCAdamWDesc> descs;
         descs.reserve(static_cast<size_t>(count));
-        std::unordered_set<uint64_t> out_ptrs;
-        out_ptrs.reserve(static_cast<size_t>(count) * 3u);
         uint64_t total_tiles = 0;
-        const uint64_t step_addr = reinterpret_cast<uint64_t>(step->mem_ptr);
 
         for (int64_t i = 0; i < count; ++i)
         {
@@ -911,9 +908,6 @@ extern "C" void JT_ADAMW_LAUNCH_NAME(
             if (!pia || !mia || !via || !gia || !poa || !moa || !voa
                 || ((pia | mia | via | gia | poa | moa | voa) & 31ull) != 0ull)
                 return false;
-            if (!out_ptrs.insert(poa).second || !out_ptrs.insert(moa).second
-                || !out_ptrs.insert(voa).second)
-                return false;
             const uint64_t n = static_cast<uint64_t>(pi->num);
             const uint64_t ntiles = (n + kAscendCAdamWTile - 1ull) / kAscendCAdamWTile;
             AscendCAdamWDesc d;
@@ -929,16 +923,10 @@ extern "C" void JT_ADAMW_LAUNCH_NAME(
             descs.push_back(d);
             total_tiles += ntiles;
         }
-        if (out_ptrs.count(step_addr))
+        // The ACLNN list runner submits each row on the same stream in
+        // input order. Keep the parallel AscendC launch for disjoint writes.
+        if (_op->requires_ordered_updates())
             return false;
-        for (const auto& d : descs)
-        {
-            if ((out_ptrs.count(d.p_in_addr) && d.p_in_addr != d.p_out_addr)
-                || (out_ptrs.count(d.m_in_addr) && d.m_in_addr != d.m_out_addr)
-                || (out_ptrs.count(d.v_in_addr) && d.v_in_addr != d.v_out_addr)
-                || out_ptrs.count(d.g_addr))
-                return false;
-        }
         const int dev = acl_runtime_current_device();
         aclrtStream stream = acl_current_stream();
         if (!stream) return false;
@@ -959,7 +947,6 @@ extern "C" void JT_ADAMW_LAUNCH_NAME(
     void AdamWListOpRunner::executeOp(
         AclOpRegistry::const_iterator &it)
     {
-        bool ascendc_handled = false;
         auto attr = dynamic_cast<AdamWAttr *>(op_attr.get());
         CHECK(attr != nullptr);
         int64_t count = attr->tensorCount;
@@ -968,253 +955,142 @@ extern "C" void JT_ADAMW_LAUNCH_NAME(
         CHECK(outputTensors.size() == count * 3);
 
         auto *step = in_[count * 4];
-        // Fast multi-tensor single-launch AscendC path for f32 / bf16 / fp16
-        // (supports both in-place and out-of-place with zero D2D copies).
-        if (ascendc_adamw_enabled() && step && step->dtype() == ns_float32
-            && (step->num == 1 || step->num == 2 || step->num == 3 || step->num == 7)
-            && step->mem_ptr)
+        // The native dispatch already tried AscendC on these exact buffers.
+        // Once descriptors exist, use the per-parameter ACLNN implementation.
+        double eff_lr = attr->lr;
+        double eff_b1 = attr->beta1;
+        double eff_b2 = attr->beta2;
+        double eff_wd = attr->weightDecay;
+        double eff_eps = attr->eps;
+        bool skip_step = false;
+        void *step_ptr = step->mem_ptr;
+        aclDataType step_acl_dt = get_dtype(step->dtype());
+
+        if (step->num > 1)
         {
-            const NanoString dt0 = in_[0]->dtype();
-            int dtype_id = -1;
-            if (dt0 == ns_float32) dtype_id = 0;
-            else if (dt0 == ns_float16) dtype_id = 1;
-            else if (dt0 == ns_bfloat16) dtype_id = 2;
-            if (dtype_id >= 0)
+            // Live capture header: [step_1based, lr, (found_inf, beta1, beta2, wd, eps)].
+            CHECK(step->dtype() == ns_float32
+                  && (step->num == 2 || step->num == 3 || step->num == 7)
+                  && step->mem_ptr != nullptr)
+                << "fused AdamW live header must be float32 with 2, 3, or 7 elements";
+            if (graph_capture_active() || acl_graph_capture_active())
             {
-                std::vector<AscendCAdamWDesc> descs;
-                descs.reserve(static_cast<size_t>(count));
-                std::unordered_set<uint64_t> out_ptrs;
-                out_ptrs.reserve(static_cast<size_t>(count) * 3u);
-                uint64_t total_tiles = 0;
-                bool all_eligible = true;
-                const uint64_t step_addr = reinterpret_cast<uint64_t>(step->mem_ptr);
-
-                for (int64_t i = 0; i < count; ++i)
-                {
-                    Var *pi = in_[i];
-                    Var *mi = in_[count + i];
-                    Var *vi = in_[count * 2 + i];
-                    Var *gi = in_[count * 3 + i];
-                    Var *po = out_[i];
-                    Var *mo = out_[count + i];
-                    Var *vo = out_[count * 2 + i];
-                    if (pi->dtype() != dt0 || mi->dtype() != dt0 || vi->dtype() != dt0
-                        || gi->dtype() != dt0 || po->dtype() != dt0 || mo->dtype() != dt0
-                        || vo->dtype() != dt0
-                        || pi->num != po->num || mi->num != mo->num || vi->num != vo->num
-                        || pi->num != mi->num || pi->num != vi->num || pi->num != gi->num
-                        || !pi->is_contiguous() || !mi->is_contiguous() || !vi->is_contiguous()
-                        || !gi->is_contiguous() || !po->is_contiguous() || !mo->is_contiguous()
-                        || !vo->is_contiguous())
-                    {
-                        all_eligible = false;
-                        break;
-                    }
-                    if (pi->num <= 0) continue;
-                    const uint64_t pia = reinterpret_cast<uint64_t>(pi->mem_ptr);
-                    const uint64_t mia = reinterpret_cast<uint64_t>(mi->mem_ptr);
-                    const uint64_t via = reinterpret_cast<uint64_t>(vi->mem_ptr);
-                    const uint64_t gia = reinterpret_cast<uint64_t>(gi->mem_ptr);
-                    const uint64_t poa = reinterpret_cast<uint64_t>(po->mem_ptr);
-                    const uint64_t moa = reinterpret_cast<uint64_t>(mo->mem_ptr);
-                    const uint64_t voa = reinterpret_cast<uint64_t>(vo->mem_ptr);
-                    if (!pia || !mia || !via || !gia || !poa || !moa || !voa
-                        || ((pia | mia | via | gia | poa | moa | voa) & 31ull) != 0ull)
-                    {
-                        all_eligible = false;
-                        break;
-                    }
-                    if (!out_ptrs.insert(poa).second || !out_ptrs.insert(moa).second
-                        || !out_ptrs.insert(voa).second)
-                    {
-                        all_eligible = false;
-                        break;
-                    }
-                    const uint64_t n = static_cast<uint64_t>(pi->num);
-                    const uint64_t ntiles = (n + kAscendCAdamWTile - 1ull) / kAscendCAdamWTile;
-                    AscendCAdamWDesc d;
-                    d.p_in_addr = pia;
-                    d.m_in_addr = mia;
-                    d.v_in_addr = via;
-                    d.g_addr = gia;
-                    d.p_out_addr = poa;
-                    d.m_out_addr = moa;
-                    d.v_out_addr = voa;
-                    d.numel = n;
-                    d.tile_start = total_tiles;
-                    descs.push_back(d);
-                    total_tiles += ntiles;
-                }
-                if (all_eligible && out_ptrs.count(step_addr))
-                    all_eligible = false;
-                if (all_eligible)
-                {
-                    for (const auto &d : descs)
-                    {
-                        if ((out_ptrs.count(d.p_in_addr) && d.p_in_addr != d.p_out_addr)
-                            || (out_ptrs.count(d.m_in_addr) && d.m_in_addr != d.m_out_addr)
-                            || (out_ptrs.count(d.v_in_addr) && d.v_in_addr != d.v_out_addr)
-                            || out_ptrs.count(d.g_addr))
-                        {
-                            all_eligible = false;
-                            break;
-                        }
-                    }
-                }
-                if (all_eligible)
-                {
-                    const int dev = acl_runtime_current_device();
-                    auto &pool = eager_adamw_pool();
-                    std::lock_guard<std::mutex> lk(pool.mu);
-                    if (auto *st = pool.get_or_init_locked(dev))
-                    {
-                        ascendc_handled = launch_ascendc_adamw_locked(
-                            st, aclstream, dtype_id, descs, total_tiles,
-                            step->mem_ptr, static_cast<uint32_t>(step->num), 0.0f,
-                            attr->lr, attr->beta1, attr->beta2,
-                            attr->weightDecay, attr->eps);
-                    }
-                }
+                graph_capture_refuse(
+                    "ACL fused AdamW live-header fallback to aclnnApplyAdamWV2 "
+                    "is unsupported during graph capture",
+                    false);
+                throw std::runtime_error(
+                    "ACL fused AdamW live-header fallback to aclnnApplyAdamWV2 "
+                    "is unsupported during graph capture");
             }
-        }
-
-        if (!ascendc_handled)
-        {
-            double eff_lr = attr->lr;
-            double eff_b1 = attr->beta1;
-            double eff_b2 = attr->beta2;
-            double eff_wd = attr->weightDecay;
-            double eff_eps = attr->eps;
-            bool skip_step = false;
-            void *step_ptr = step->mem_ptr;
-            aclDataType step_acl_dt = get_dtype(step->dtype());
-
-            if (step->num > 1)
+            ret = aclrtSynchronizeStream(aclstream);
+            if (ret != ACL_SUCCESS)
+                throw std::runtime_error(
+                    "fused AdamW live-header stream sync failed: " +
+                    acl_error_to_string(ret));
+            float hdr[7] = {};
+            const size_t hdr_bytes = static_cast<size_t>(step->num) * sizeof(float);
+            ret = aclrtMemcpy(
+                hdr, hdr_bytes, step->mem_ptr, hdr_bytes,
+                ACL_MEMCPY_DEVICE_TO_HOST);
+            if (ret != ACL_SUCCESS)
+                throw std::runtime_error(
+                    "fused AdamW live-header D2H read failed: " +
+                    acl_error_to_string(ret));
+            if (step->num >= 3 && hdr[2] != 0.0f)
             {
-                // Live capture header: [step_1based, lr, (found_inf, beta1, beta2, wd, eps)].
-                CHECK(step->dtype() == ns_float32
-                      && (step->num == 2 || step->num == 3 || step->num == 7)
-                      && step->mem_ptr != nullptr)
-                    << "fused AdamW live header must be float32 with 2, 3, or 7 elements";
-                if (graph_capture_active() || acl_graph_capture_active())
-                {
-                    graph_capture_refuse(
-                        "ACL fused AdamW live-header fallback to aclnnApplyAdamWV2 "
-                        "is unsupported during graph capture",
-                        false);
-                    throw std::runtime_error(
-                        "ACL fused AdamW live-header fallback to aclnnApplyAdamWV2 "
-                        "is unsupported during graph capture");
-                }
-                ret = aclrtSynchronizeStream(aclstream);
-                if (ret != ACL_SUCCESS)
-                    throw std::runtime_error(
-                        "fused AdamW live-header stream sync failed: " +
-                        acl_error_to_string(ret));
-                float hdr[7] = {};
-                const size_t hdr_bytes = static_cast<size_t>(step->num) * sizeof(float);
-                ret = aclrtMemcpy(
-                    hdr, hdr_bytes, step->mem_ptr, hdr_bytes,
-                    ACL_MEMCPY_DEVICE_TO_HOST);
-                if (ret != ACL_SUCCESS)
-                    throw std::runtime_error(
-                        "fused AdamW live-header D2H read failed: " +
-                        acl_error_to_string(ret));
-                if (step->num >= 3 && hdr[2] != 0.0f)
-                {
-                    skip_step = true;
-                }
-                else
-                {
-                    int32_t step_n = static_cast<int32_t>(hdr[0] + 0.5f);
-                    if (step_n < 1) step_n = 1;
-                    const float step_0based = static_cast<float>(step_n - 1);
-                    eff_lr = static_cast<double>(hdr[1]);
-                    if (step->num >= 7)
-                    {
-                        eff_b1 = static_cast<double>(hdr[3]);
-                        eff_b2 = static_cast<double>(hdr[4]);
-                        eff_wd = static_cast<double>(hdr[5]);
-                        eff_eps = static_cast<double>(hdr[6]);
-                    }
-                    const int dev = acl_runtime_current_device();
-                    auto &pool = eager_adamw_pool();
-                    std::lock_guard<std::mutex> lk(pool.mu);
-                    auto *st = pool.get_or_init_locked(dev);
-                    CHECK(st != nullptr)
-                        << "fused AdamW fallback failed to initialize device step slot";
-                    const size_t slot = st->next_slot++ & (AclEagerAdamWDeviceState::kStepSlots - 1u);
-                    st->host_steps[slot] = step_0based;
-                    ret = aclrtMemcpyAsync(
-                        st->dev_steps + slot, sizeof(float),
-                        st->host_steps + slot, sizeof(float),
-                        ACL_MEMCPY_HOST_TO_DEVICE, aclstream);
-                    if (ret != ACL_SUCCESS)
-                        throw std::runtime_error(
-                            "fused AdamW live-header step H2D copy failed: " +
-                            acl_error_to_string(ret));
-                    step_ptr = st->dev_steps + slot;
-                    step_acl_dt = ACL_FLOAT;
-                }
-            }
-
-            if (skip_step)
-            {
-                for (int64_t index = 0; index < count; ++index)
-                {
-                    for (int64_t tensor = 0; tensor < 3; ++tensor)
-                    {
-                        int64_t position = tensor * count + index;
-                        CHECK(in_[position]->size == out_[position]->size);
-                        if (in_[position]->mem_ptr == out_[position]->mem_ptr)
-                            continue;
-                        ret = aclrtMemcpyAsync(
-                            out_[position]->mem_ptr, out_[position]->size,
-                            in_[position]->mem_ptr, in_[position]->size,
-                            ACL_MEMCPY_DEVICE_TO_DEVICE, aclstream);
-                        if (ret != ACL_SUCCESS)
-                            throw std::runtime_error(
-                                "fused AdamW skip D2D copy failed: " +
-                                acl_error_to_string(ret));
-                    }
-                }
+                skip_step = true;
             }
             else
             {
-                // CANN's AdamW tiling requires a one-element vector. Native scalar
-                // Vars have rank zero, even though they contain the same single value.
-                int64_t one = 1;
-                std::unique_ptr<aclTensor, decltype(&aclDestroyTensor)> stepTensor(
-                    aclCreateTensor(&one, 1, step_acl_dt, &one, 0,
-                        ACL_FORMAT_ND, &one, 1, step_ptr), aclDestroyTensor);
-                CHECK(stepTensor != nullptr);
-
-                for (int64_t index = 0; index < count; ++index)
+                int32_t step_n = static_cast<int32_t>(hdr[0] + 0.5f);
+                if (step_n < 1) step_n = 1;
+                const float step_0based = static_cast<float>(step_n - 1);
+                eff_lr = static_cast<double>(hdr[1]);
+                if (step->num >= 7)
                 {
-                    for (int64_t tensor = 0; tensor < 3; ++tensor)
-                    {
-                        int64_t position = tensor * count + index;
-                        CHECK(in_[position]->size == out_[position]->size);
-                        if (in_[position]->mem_ptr == out_[position]->mem_ptr)
-                            continue;
-                        ret = aclrtMemcpyAsync(
-                            out_[position]->mem_ptr, out_[position]->size,
-                            in_[position]->mem_ptr, in_[position]->size,
-                            ACL_MEMCPY_DEVICE_TO_DEVICE, aclstream);
-                        if (ret != ACL_SUCCESS)
-                            throw std::runtime_error(
-                                "fused AdamW D2D copy failed: " +
-                                acl_error_to_string(ret));
-                    }
-
-                    ret = aclnnApplyAdamWV2GetWorkspaceSize(
-                        outputTensors[index], outputTensors[count + index],
-                        outputTensors[count * 2 + index], nullptr,
-                        inputTensors[count * 3 + index], stepTensor.get(),
-                        eff_lr, eff_b1, eff_b2, eff_wd,
-                        eff_eps, false, false, &workspaceSize, &executor);
-                    launch(ret, aclnnApplyAdamWV2, false);
+                    eff_b1 = static_cast<double>(hdr[3]);
+                    eff_b2 = static_cast<double>(hdr[4]);
+                    eff_wd = static_cast<double>(hdr[5]);
+                    eff_eps = static_cast<double>(hdr[6]);
                 }
+                const int dev = acl_runtime_current_device();
+                auto &pool = eager_adamw_pool();
+                std::lock_guard<std::mutex> lk(pool.mu);
+                auto *st = pool.get_or_init_locked(dev);
+                CHECK(st != nullptr)
+                    << "fused AdamW fallback failed to initialize device step slot";
+                const size_t slot = st->next_slot++ & (AclEagerAdamWDeviceState::kStepSlots - 1u);
+                st->host_steps[slot] = step_0based;
+                ret = aclrtMemcpyAsync(
+                    st->dev_steps + slot, sizeof(float),
+                    st->host_steps + slot, sizeof(float),
+                    ACL_MEMCPY_HOST_TO_DEVICE, aclstream);
+                if (ret != ACL_SUCCESS)
+                    throw std::runtime_error(
+                        "fused AdamW live-header step H2D copy failed: " +
+                        acl_error_to_string(ret));
+                step_ptr = st->dev_steps + slot;
+                step_acl_dt = ACL_FLOAT;
+            }
+        }
+
+        if (skip_step)
+        {
+            for (int64_t index = 0; index < count; ++index)
+            {
+                for (int64_t tensor = 0; tensor < 3; ++tensor)
+                {
+                    int64_t position = tensor * count + index;
+                    CHECK(in_[position]->size == out_[position]->size);
+                    if (in_[position]->mem_ptr == out_[position]->mem_ptr)
+                        continue;
+                    ret = aclrtMemcpyAsync(
+                        out_[position]->mem_ptr, out_[position]->size,
+                        in_[position]->mem_ptr, in_[position]->size,
+                        ACL_MEMCPY_DEVICE_TO_DEVICE, aclstream);
+                    if (ret != ACL_SUCCESS)
+                        throw std::runtime_error(
+                            "fused AdamW skip D2D copy failed: " +
+                            acl_error_to_string(ret));
+                }
+            }
+        }
+        else
+        {
+            // CANN's AdamW tiling requires a one-element vector. Native scalar
+            // Vars have rank zero, even though they contain the same single value.
+            int64_t one = 1;
+            std::unique_ptr<aclTensor, decltype(&aclDestroyTensor)> stepTensor(
+                aclCreateTensor(&one, 1, step_acl_dt, &one, 0,
+                    ACL_FORMAT_ND, &one, 1, step_ptr), aclDestroyTensor);
+            CHECK(stepTensor != nullptr);
+
+            for (int64_t index = 0; index < count; ++index)
+            {
+                for (int64_t tensor = 0; tensor < 3; ++tensor)
+                {
+                    int64_t position = tensor * count + index;
+                    CHECK(in_[position]->size == out_[position]->size);
+                    if (in_[position]->mem_ptr == out_[position]->mem_ptr)
+                        continue;
+                    ret = aclrtMemcpyAsync(
+                        out_[position]->mem_ptr, out_[position]->size,
+                        in_[position]->mem_ptr, in_[position]->size,
+                        ACL_MEMCPY_DEVICE_TO_DEVICE, aclstream);
+                    if (ret != ACL_SUCCESS)
+                        throw std::runtime_error(
+                            "fused AdamW D2D copy failed: " +
+                            acl_error_to_string(ret));
+                }
+
+                ret = aclnnApplyAdamWV2GetWorkspaceSize(
+                    outputTensors[index], outputTensors[count + index],
+                    outputTensors[count * 2 + index], nullptr,
+                    inputTensors[count * 3 + index], stepTensor.get(),
+                    eff_lr, eff_b1, eff_b2, eff_wd,
+                    eff_eps, false, false, &workspaceSize, &executor);
+                launch(ret, aclnnApplyAdamWV2, false);
             }
         }
         syncRun();
@@ -1662,6 +1538,8 @@ extern "C" void JT_ADAMW_LAUNCH_NAME(
         // Fall back for f16 (1) or other dtypes to preserve exact fp32
         // norm accumulation without risking fp16 per-tensor norm overflow.
         std::vector<int> b_f32, b_bf16;
+        std::vector<TensorAccess> writes;
+        writes.reserve(static_cast<size_t>(count));
         b_f32.reserve(static_cast<size_t>(count));
         b_bf16.reserve(static_cast<size_t>(count));
         for (int i = 0; i < count; ++i)
@@ -1672,6 +1550,7 @@ extern "C" void JT_ADAMW_LAUNCH_NAME(
                 continue;
             if (!ptrs[i])
                 return 0;
+            writes.emplace_back(ptrs[i], numels[i], dtypes[i] == 0 ? 4 : 2, true);
             if (dtypes[i] == 0)
                 b_f32.push_back(i);
             else
@@ -2014,6 +1893,21 @@ extern "C" void JT_ADAMW_LAUNCH_NAME(
             return true;
         };
 
+        // The norm uses the original values. Only scale writes need ordering,
+        // including aliases in different buckets or on opposite sides of a chunk.
+        if (has_overlapping_writes(writes.data(), writes.size()))
+        {
+            std::vector<int> one(1);
+            for (int i = 0; i < count; ++i)
+            {
+                if (numels[i] <= 0)
+                    continue;
+                one[0] = i;
+                if (!run_foreach_scale_bucket(one, dtypes[i] == 0 ? ACL_FLOAT : ACL_BF16))
+                    return any_mutated ? -1 : 0;
+            }
+            return 1;
+        }
         if (!b_f32.empty() && !run_foreach_scale_bucket(b_f32, ACL_FLOAT))
             return any_mutated ? -1 : 0;
         if (!b_bf16.empty() && !run_foreach_scale_bucket(b_bf16, ACL_BF16))

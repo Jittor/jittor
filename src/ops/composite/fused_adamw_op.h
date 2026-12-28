@@ -21,6 +21,7 @@ struct FusedAdamwOp : Op {
     const char* name() const override { return "fused_adamw"; }
     VarPtr grad(Var* out, Var* dout, Var* v, int v_index) override;
     void infer_shape() override;
+    bool requires_ordered_updates() const;
     DECLARE_jit_run;
 };
 

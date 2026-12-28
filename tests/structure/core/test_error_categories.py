@@ -1093,8 +1093,12 @@ def test_cudnn_conv3d_bwd_w_x_rank_user_boundary_migration_is_explicit_and_bound
 
 def test_fused_adamw_cardinality_migration_is_explicit_and_bounded():
     source = (ROOT / "src/ops/composite/fused_adamw_op.cc").read_text()
+    # The storage check is independent of the constructor's list, shape,
+    # dtype and step contracts. Keep the original cardinality budget.
+    storage = "USER_CHECK(!has_overlapping_writes(spans.data(), spans.size()))"
+    assert source.count(storage) == 1
     actual = source.count("USER_CHECK(") + source.count("USER_CHECKop(")
-    assert actual == MIGRATED_FUSED_ADAMW_CARDINALITY_BOUNDARIES[
+    assert actual == 1 + MIGRATED_FUSED_ADAMW_CARDINALITY_BOUNDARIES[
         "src/ops/composite/fused_adamw_op.cc"]
     # Keep the list, header and per-index contracts visible independently.
     assert source.count("USER_CHECKop(parameters.size(),") == 4

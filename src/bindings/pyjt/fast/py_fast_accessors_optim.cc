@@ -1,6 +1,8 @@
 #include "bindings/pyjt/fast/py_fast_internal.h"
 #include "bindings/pyjt/fast/py_fast_adamw.h"
+#include "mem/allocator/foreign_allocator.h"
 #include "mem/allocator/sfrl_allocator.h"
+#include "runtime/tensor_access.h"
 #include "ops/composite/tape_op.h"
 #include <algorithm>
 #ifdef IS_ROCM
@@ -2314,19 +2316,19 @@ PyObject* try_cuda_eager_clip_grad_norm(PyObject* grads_obj, double max_norm,
 
     if (dev_id < 0) Py_RETURN_NONE;
     if (active > 1) {
-        struct ClipSpan { uintptr_t lo, hi; };
-        vector<ClipSpan> spans;
-        spans.reserve(static_cast<size_t>(active));
-        for (size_t i = 0; i < mut_ptrs.size(); ++i) {
-            if (numels[i] <= 0) continue;
-            const uintptr_t lo = reinterpret_cast<uintptr_t>(mut_ptrs[i]);
-            const size_t elem_sz = (dtypes[i] == 3) ? 8 : ((dtypes[i] == 0) ? 4 : 2);
-            spans.push_back({lo, lo + static_cast<size_t>(numels[i]) * elem_sz});
-        }
-        std::sort(spans.begin(), spans.end(),
-                  [](const ClipSpan& a, const ClipSpan& b) { return a.lo < b.lo; });
-        for (size_t i = 1; i < spans.size(); ++i) {
-            if (spans[i - 1].hi > spans[i].lo) Py_RETURN_NONE;
+        vector<TensorAccess> spans;
+        spans.reserve(written_vars.size());
+        for (auto* value : written_vars)
+            spans.emplace_back(value->mem_ptr, value->size, 1, true);
+        if (has_overlapping_writes(spans.data(), spans.size())) {
+            // Only independent DLPack imports may have overlapping physical
+            // ranges without sharing an allocation. The CUDA kernel consumes
+            // the original values before scaling each occurrence in order.
+            std::unordered_set<size_t> imports;
+            for (auto* value : written_vars)
+                if (!dynamic_cast<const ForeignAllocator*>(value->allocator)
+                        || !imports.insert(value->allocation).second)
+                    Py_RETURN_NONE;
         }
     }
     if (!validate_and_collect_cuda_share_rings(

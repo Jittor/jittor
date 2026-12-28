@@ -1,5 +1,6 @@
 #pragma once
 #include "bindings/pyjt/fast/py_fast_internal.h"
+#include "runtime/tensor_access.h"
 #include <limits>
 
 #if defined(IS_ACL) || (defined(IS_CUDA) && !defined(IS_COREX))
@@ -97,8 +98,8 @@ struct EagerAdamwBatch {
     // publish a write until the entire batch, including counters, is valid.
     template<class Writable>
     bool prepare(BackendId backend, Writable writable) {
-        vector<Span> writes;
-        writes.reserve(entries.size() * 3 + counters.size());
+        vector<TensorAccess> accesses;
+        accesses.reserve(entries.size() * 4 + counters.size());
         written_vars.reserve(entries.size() * 3 + counters.size());
         for (auto& c : counters) {
             if (!is_plain_frontend_var(c.obj) || has_blocking_torch_wrapper_state(c.obj))
@@ -113,7 +114,7 @@ struct EagerAdamwBatch {
             c.ptr = v->mem_ptr;
             c.is_f64 = v->dtype() == ns_float64;
             written_vars.push_back(v);
-            writes.emplace_back(v);
+            accesses.emplace_back(v->mem_ptr, v->size, 1, true);
         }
         for (size_t i = 0; i < entries.size(); ++i) {
             const auto& row = entries[i];
@@ -133,12 +134,13 @@ struct EagerAdamwBatch {
                 auto* value = h->var;
                 if (!on_device(value, p, backend) || !writable(h)) return false;
                 if (value->num) {
-                    writes.emplace_back(value);
+                    accesses.emplace_back(value->mem_ptr, value->size, 1, true);
                     written_vars.push_back(value);
                 }
             }
             if (!on_device(g, p, backend)) return false;
             if (!p->num) continue;
+            accesses.emplace_back(g->mem_ptr, g->size, 1, false);
             auto& b = bucket(row.step, type);
             b.p.push_back(p->mem_ptr);
             b.m.push_back(m->mem_ptr);
@@ -146,18 +148,7 @@ struct EagerAdamwBatch {
             b.g.push_back(g->mem_ptr);
             b.numels.push_back(p->num);
         }
-        std::sort(writes.begin(), writes.end(),
-                  [](const Span& a, const Span& b) { return a.lo < b.lo; });
-        for (size_t i = 1; i < writes.size(); ++i)
-            if (writes[i - 1].hi > writes[i].lo) return false;
-        for (const auto& row : entries) {
-            if (!row.grad->var->num) continue;
-            Span g(row.grad->var);
-            auto it = std::lower_bound(writes.begin(), writes.end(), g.lo,
-                [](const Span& s, uintptr_t x) { return s.hi <= x; });
-            if (it != writes.end() && it->lo < g.hi) return false;
-        }
-        return true;
+        return !has_overlapping_writes(accesses.data(), accesses.size());
     }
 
     void record_writes() const {
@@ -180,11 +171,6 @@ struct EagerAdamwBatch {
     }
 
 private:
-    struct Span {
-        uintptr_t lo, hi;
-        explicit Span(Var* v) : lo(reinterpret_cast<uintptr_t>(v->mem_ptr)), hi(lo + v->size) {}
-    };
-
     static bool ready(Var* value) {
         return !value->is_meta && value->is_finished() && !value->flag(VarFlags::_kept)
             && !value->flag(VarFlags::_execution_failed) && value->is_contiguous();
