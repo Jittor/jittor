@@ -61,3 +61,35 @@ def test_logical_view_follows_dtype_change(device):
         assert str(view.dtype) == "float32"
         assert list(view._storage_strides()) == [4, 0, 2]
         np.testing.assert_array_equal(view.numpy(), replacement[index])
+
+
+@pytest.mark.parametrize("columns", [slice(None), slice(1, None, 2)],
+                         ids=["dense", "strided-offset"])
+def test_newaxis_training_layout_and_gradient(columns):
+    if not capability.check_accelerator("acl", backend=jt).enabled:
+        pytest.skip("ACL backend is unavailable")
+
+    source = np.arange(12, dtype=np.float32).reshape(3, 4)
+    key = (slice(None), None, columns)
+    expected = source[key]
+    offset = expected.ctypes.data - source.ctypes.data
+    weights = np.arange(1, expected.size + 1, dtype=np.float32).reshape(expected.shape)
+    weights[1] *= -1
+    dx = np.zeros_like(source)
+    dx[key] = weights
+
+    with jt.flag_scope(use_acl=1, use_cuda=1), forbid_backend_fallbacks():
+        base = jt.array(source.copy()).start_grad()
+        view = base[key]
+        assert view.requires_grad
+        grad = jt.grad((view * jt.array(weights.copy()).stop_grad()).sum(), base)
+        jt.sync([base, view, grad])
+        assert base.location() == view.location() == grad.location() == "device"
+        assert base.device_id == view.device_id == grad.device_id
+        assert view._is_view()
+        assert view._storage_address == base._storage_address + offset
+        assert view._storage_offset() == offset // source.itemsize
+        assert list(view._storage_strides()) == [s // source.itemsize for s in expected.strides]
+        assert str(view.dtype) == str(grad.dtype) == "float32"
+        np.testing.assert_array_equal(view.numpy(), expected)
+        np.testing.assert_array_equal(grad.numpy(), dx)
