@@ -66,6 +66,7 @@
 #include "aclnn/aclnn.h"
 #include "aclops/aclops.h"
 #include "aclops/native_indexing_op_acl.h"
+#include "aclops/tile_contraction_op_acl.h"
 #include "acl_fused_ascendc.h"
 #include "acl_sequence_planner.h"
 namespace jittor
@@ -765,6 +766,7 @@ namespace jittor
 
     static unordered_map<string, std::function<void(Op *)>> acl_ops = {
         {"getitem", exec_native_acl_getitem},
+        {"tile_contraction", exec_acl_tile_contraction},
         {"setitem", [](Op *op)
          {
              exec_native_acl_setitem(op);

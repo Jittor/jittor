@@ -106,7 +106,7 @@ TileContractionOp::TileContractionOp(vector<Var*>&& tensors, int mode, bool ta, 
                                 : v->dtype() == dt)
             << "Contraction dtypes must match and offsets must be int32 or int64";
     set_flag(OpFlags::_cpu);
-#if defined(IS_CUDA) && !defined(IS_COREX)
+#if (defined(IS_CUDA) && !defined(IS_COREX)) || defined(IS_ACL)
     set_flag(OpFlags::_cuda);
 #endif
     set_flag(OpFlags::_grads);

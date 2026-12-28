@@ -67,6 +67,7 @@ CORE_SOURCES = (
     "kernels/native/softmax_op_acl.cc",
     "kernels/native/stack_op_acl.cc",
     "kernels/native/ternary_op_acl.cc",
+    "kernels/native/tile_contraction_op_acl.cc",
     "kernels/native/topk_op_acl.cc",
     "kernels/native/vector_norm_op_acl.cc",
     "kernels/native/transpose_op_acl.cc",

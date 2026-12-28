@@ -55,6 +55,7 @@ include backends/acl/include/aclops/softmax_op_acl.h
 include backends/acl/include/aclops/sort_op_acl.h
 include backends/acl/include/aclops/stack_op_acl.h
 include backends/acl/include/aclops/ternary_op_acl.h
+include backends/acl/include/aclops/tile_contraction_op_acl.h
 include backends/acl/include/aclops/topk_op_acl.h
 include backends/acl/include/aclops/transpose_op_acl.h
 include backends/acl/include/aclops/triu_op_acl.h
@@ -106,6 +107,7 @@ include backends/acl/kernels/native/softmax_op_acl.cc
 include backends/acl/kernels/native/sort_op_acl.cc
 include backends/acl/kernels/native/stack_op_acl.cc
 include backends/acl/kernels/native/ternary_op_acl.cc
+include backends/acl/kernels/native/tile_contraction_op_acl.cc
 include backends/acl/kernels/native/topk_op_acl.cc
 include backends/acl/kernels/native/transpose_op_acl.cc
 include backends/acl/kernels/native/triu_op_acl.cc
