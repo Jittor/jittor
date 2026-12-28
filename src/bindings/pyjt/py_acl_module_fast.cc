@@ -13,6 +13,9 @@
 #include "runtime/device_state.h"
 #include "runtime/float32_precision.h"
 #include "runtime/tensor_placement.h"
+#ifdef IS_ACL
+#include "acl_async_transfer.h"
+#endif
 #include <algorithm>
 #include <climits>
 #include <cmath>
@@ -249,6 +252,10 @@ PyObject* acl_fast_linear_impl(PyObject* x, PyObject* weight, PyObject* bias) {
     if (!runtime_flag_use_cuda() || accelerator_backend_id() != BackendId::Acl
             || amp_reg || module_call_in_parallel_linear_scope() || !x || !weight)
         return nullptr;
+    if (runtime_flag_no_grad()) {
+        const char* ap = std::getenv("JT_ACL_AUTO_PACK_LINEAR");
+        if (ap && ap[0] == '1' && ap[1] == '\0') return nullptr;
+    }
     if (!PyObject_TypeCheck(x, &PyjtVarHolder.ht_type)
             || !PyObject_TypeCheck(weight, &PyjtVarHolder.ht_type))
         return nullptr;
@@ -581,5 +588,22 @@ PyObject* acl_fast_layer_norm(PyObject* x, PyObject* normalized_shape,
     Py_RETURN_NONE;
 }
 
+PyObject* acl_copy_h2d_async_py(PyObject* dst, PyObject* src, int64 dst_byte_offset) {
+#ifdef IS_ACL
+    return acl_copy_h2d_async_impl(dst, src, dst_byte_offset);
+#else
+    (void)dst; (void)src; (void)dst_byte_offset;
+    Py_RETURN_FALSE;
+#endif
+}
+
+PyObject* acl_copy_d2h_async_py(PyObject* src) {
+#ifdef IS_ACL
+    return acl_copy_d2h_async_impl(src);
+#else
+    (void)src;
+    Py_RETURN_NONE;
+#endif
+}
 
 } // namespace jittor

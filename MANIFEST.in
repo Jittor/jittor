@@ -3,6 +3,7 @@
 # Exact paths avoid MANIFEST glob's non-recursive ** and cache leakage.
 include MANIFEST.in
 include README.en.md
+include backends/acl/include/acl_async_transfer.h
 include backends/acl/include/acl_foreach_coefficients.h
 include backends/acl/include/acl_fused_ascendc.h
 include backends/acl/include/acl_jittor.h
@@ -123,6 +124,7 @@ include backends/acl/kernels/native/upsample_op_acl.cc
 include backends/acl/kernels/native/utils.cc
 include backends/acl/kernels/native/vector_norm_op_acl.cc
 include backends/acl/kernels/native/where_op_acl.cc
+include backends/acl/src/acl_async_transfer.cc
 include backends/acl/src/acl_error_code.cc
 include backends/acl/src/acl_fused_ascendc.cc
 include backends/acl/src/acl_jittor.cc

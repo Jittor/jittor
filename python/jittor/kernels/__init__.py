@@ -13,6 +13,8 @@ __all__ = [
     "storage_window", "InitializedOutput", "cublas_linear", "prepare_bf16_linear",
     "prepared_bf16_linear_bytes", "tilelang_call", "batch_triton_launches",
     "copy_prefix_async",
+    "acl_copy_h2d_async", "acl_copy_d2h_async",
+    "acl_fp8_e4m3_to_bf16", "acl_fp8_e4m3_to_w8a16_asym",
     "has_acl_fused_infer_attention", "acl_fused_infer_attention",
     "acl_flash_attention",
     "has_acl_lightning_indexer", "acl_lightning_indexer",
@@ -312,6 +314,42 @@ def copy_prefix_async(dst, src):
         return False
     fn(dst, src)
     return True
+
+
+def acl_copy_h2d_async(dst, src, dst_byte_offset=0):
+    """Copy C-contiguous host buffer into an ACL Var via a pinned host ring.
+
+    Returns True if submitted asynchronously on the ACL compute stream, or
+    False when the fast path declines so the caller may fall back cleanly.
+    """
+    fn = getattr(jt.core, "_acl_copy_h2d_async", None)
+    if fn is None:
+        return False
+    return bool(fn(dst, src, int(dst_byte_offset)))
+
+
+def acl_copy_d2h_async(src):
+    """Submit a 2-stream ACL async D2H copy of a small contiguous Var (<= 4096 B).
+
+    Returns a thread-safe handle with ``wait_bytes()``, ``query()``, and
+    ``release()`` methods (bypassing Jittor graph locks), or None if declined.
+    """
+    fn = getattr(jt.core, "_acl_copy_d2h_async", None)
+    if fn is None:
+        return None
+    return fn(src)
+
+
+def acl_fp8_e4m3_to_bf16(w_u8, scale, block_size=(128, 128)):
+    """Vectorized on-NPU blockwise FP8 E4M3FN -> BF16 weight conversion."""
+    from jittor.backends.acl.inference import fp8_e4m3_to_bf16
+    return fp8_e4m3_to_bf16(w_u8, scale, block_size=block_size)
+
+
+def acl_fp8_e4m3_to_w8a16_asym(w_u8, scale, block_size=(128, 128)):
+    """Vectorized on-NPU blockwise FP8 E4M3FN -> per-channel asymmetric INT8."""
+    from jittor.backends.acl.inference import fp8_e4m3_to_w8a16_asym
+    return fp8_e4m3_to_w8a16_asym(w_u8, scale, block_size=block_size)
 
 
 def has_acl_fused_infer_attention():

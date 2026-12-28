@@ -108,6 +108,12 @@ PyObject* acl_fast_conv2d(PyObject* x, PyObject* weight, PyObject* bias,
 PyObject* acl_fast_layer_norm(PyObject* x, PyObject* normalized_shape,
                               PyObject* weight, PyObject* bias, double eps);
 
+// @pyjt(_acl_copy_h2d_async)
+PyObject* acl_copy_h2d_async_py(PyObject* dst, PyObject* src, int64 dst_byte_offset);
+
+// @pyjt(_acl_copy_d2h_async)
+PyObject* acl_copy_d2h_async_py(PyObject* src);
+
 // Internal hooks invoked by py_module_call.cc on ACL backend.
 PyObject* acl_linear_module_fast(PyObject* dict, PyObject* x);
 PyObject* acl_conv2d_module_fast(PyObject* dict, PyObject* x);

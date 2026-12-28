@@ -111,13 +111,19 @@ def test_configure_returns_complete_value_without_global_writes(acl, setup):
     assert config.resources["existing_resource"] == 3
     assert config.extra_core_files[0] == "existing.cc"
     expected_extra = [str(SOURCE.parent / "src" / name) for name in
-                      ("acl_op_exec.cc", "acl_sequence_planner.cc", "acl_fused_ascendc.cc")]
+                      ("acl_async_transfer.cc", "acl_op_exec.cc", "acl_sequence_planner.cc", "acl_fused_ascendc.cc")]
     expected_extra.extend(str(path) for path in sorted(
         (SOURCE.parent / "kernels/native").glob("*.cc")))
     registration_sources = [str(SOURCE.parent / "src" / name) for name in (
         "acl_error_code.cc", "acl_jittor.cc", "aclnn.cc")]
-    # Includes the measured last-axis vector-norm native unit.
-    assert len(expected_extra) == 58
+    expected_extra = [str(SOURCE.parent / "src" / name) for name in
+                      ("acl_async_transfer.cc", "acl_op_exec.cc", "acl_sequence_planner.cc", "acl_fused_ascendc.cc")]
+    expected_extra.extend(str(path) for path in sorted(
+        (SOURCE.parent / "kernels/native").glob("*.cc")))
+    registration_sources = [str(SOURCE.parent / "src" / name) for name in (
+        "acl_error_code.cc", "acl_jittor.cc", "aclnn.cc")]
+    # Includes the measured last-axis vector-norm native unit and native async transfer runtime.
+    assert len(expected_extra) == 59
     assert {"acl_eager_ops.cc", "grid_sample_op_acl.cc", "topk_op_acl.cc", "vector_norm_op_acl.cc", "tile_contraction_op_acl.cc", "reindex_op_acl.cc", "scan_op_acl.cc", "segmented_op_acl.cc"} <= {
         os.path.basename(path) for path in expected_extra}
     assert len(registration_sources) == 3
@@ -249,7 +255,7 @@ def test_backend_has_no_mutable_configuration_or_compiler_imports(acl):
 
 def test_provider_source_inventory_is_explicit_and_complete(acl):
     sources = acl.REGISTRATION_SOURCES + acl.CORE_SOURCES
-    assert len(sources) == len(set(sources)) == 61
+    assert len(sources) == len(set(sources)) == 62
     assert all((SOURCE.parent / name).is_file() for name in sources)
     actual = {str(path.relative_to(SOURCE.parent))
               for path in SOURCE.parent.rglob("*.cc")}

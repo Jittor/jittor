@@ -47,7 +47,7 @@ def clean_file(path, project, excluded):
     relative = path.relative_to(project)
     if not path.is_file() or any(part in IGNORED_DIRECTORIES for part in relative.parts):
         return False
-    if path.suffix in IGNORED_SUFFIXES or path.name == ".DS_Store":
+    if path.suffix in IGNORED_SUFFIXES or path.name == ".DS_Store" or path.name.startswith("._"):
         return False
     return not any(fnmatch.fnmatchcase(relative.as_posix(), pattern) for pattern in excluded)
 

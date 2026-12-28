@@ -1,5 +1,6 @@
 """Functional linear transformation."""
 
+import os
 import jittor as jt
 from jittor._runtime.dispatch import dispatch_context, register_kernel, select_kernel
 from jittor.backends.cuda.kernels.cublas.lt_linear_cuda import (
@@ -42,6 +43,11 @@ def linear(x, weight, bias=None):
     dispatch = getattr(weight, "_jt_op_dispatch", None) or getattr(x, "_jt_op_dispatch", None)
     if dispatch is not None:
         return dispatch("linear", x, weight, bias)
+    if os.environ.get("JT_ACL_AUTO_PACK_LINEAR") == "1":
+        from jittor.backends.acl.inference import acl_auto_packed_linear
+        auto_packed = acl_auto_packed_linear(x, weight, bias)
+        if auto_packed is not None:
+            return auto_packed
     packed = try_parallel_linear(x, weight, bias, _unpacked_linear)
     if packed is not None:
         return packed
