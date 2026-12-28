@@ -21,7 +21,7 @@ opaque CUB boundary. The fast path is installed over ``Var.sum`` and
 """
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 
-from functools import lru_cache, wraps
+from functools import lru_cache
 
 import jittor as jt
 from jittor._runtime import dispatch as _dispatch
@@ -375,23 +375,6 @@ def _route(native, mean):
     return reduce_entry
 
 
-def _wrap_index_select(native):
-    @wraps(native)
-    def index_select_entry(input, dim, indices):
-        out = native(input, dim, indices)
-        if (jt.flags.no_grad and isinstance(out, jt.Var)
-                and isinstance(input, jt.Var) and isinstance(indices, jt.Var)
-                and (dim == 0 or dim == -input.ndim)
-                and input.ndim == 2 and indices.ndim == 1
-                and input.placement_backend == 1 and indices.placement_backend == 1):
-            from .softmax_cuda import record_pending_row_gather
-            record_pending_row_gather(out, input, indices)
-        return out
-
-    index_select_entry._native_index_select = native
-    return index_select_entry
-
-
 def install_full_reduce_fast_path():
     """Route whole-Var ``sum``/``mean`` through the two-stage CUDA reduction.
 
@@ -424,10 +407,6 @@ def install_full_reduce_fast_path():
         if native is None:
             continue
         setattr(jt, name, _route(native, mean=is_mean))
-    if hasattr(jt.Var, "index_select"):
-        jt.Var.index_select = _wrap_index_select(jt.Var.index_select)
-    if hasattr(jt, "index_select"):
-        jt.index_select = _wrap_index_select(jt.index_select)
     jt.Var._full_reduce_fast_path = True
 
 
