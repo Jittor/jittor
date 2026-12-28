@@ -78,6 +78,7 @@ aclError aclInitTensor(aclTensor *tensor, const int64_t *viewDims, uint64_t view
                        aclFormat format, const int64_t *storageDims, uint64_t storageDimsNum,
                        void *addr);
 int aclDestroyTensor(const aclTensor *tensor);
+aclnnStatus aclGetViewShape(const aclTensor *tensor, int64_t **viewDims, uint64_t *viewDimsNum);
 aclScalar *aclCreateScalar(void *value, aclDataType dataType);
 int aclDestroyScalar(const aclScalar *scalar);
 aclIntArray *aclCreateIntArray(const int64_t *value, uint64_t size);
