@@ -4441,35 +4441,33 @@ def _api_zero(self):
 
 
 def _api_zero_batch(tensors):
-    """``Tensor.zero_`` for a list, through one reader sync.
-
-    ``_copy_detached_storage`` resolves every pending reader of a tensor's
-    storage before it writes -- that is what keeps a detached alias correct --
-    and doing it once per tensor also drained the device between writes.
-    ``Module.zero_grad(set_to_none=False)`` paid that 199 times for BERT-large
-    and cost 12 ms against PyTorch's 1.5 ms. Nothing in this list reads a
-    parameter, so one sweep ahead of the writes covers all of them; anything
-    the single-tensor path must handle itself (a deferred capture, an unbuilt
-    tensor, a differentiable one) falls back to it.
-    """
+    """Protect readers of all destinations before the first zero write."""
     if not tensors:
         return
-    _owner.jt.sync_all()
+    if _in_replay_or_capture() or _step_capture.active() or _step_capture.tracing():
+        for tensor in tensors:
+            tensor.zero_()
+        return
+
+    # Independent imports can overlap without a common view root. Preserve
+    # their outstanding reads together, without draining unrelated graphs.
+    jt = _owner.jt
+    jt.core._preserve_step_readers(tensors)
     cache = {}
     for tensor in tensors:
-        if (getattr(tensor, "_mem_ptr_now", None) is None
-                or (tensor.requires_grad and not _owner.jt.flags.no_grad
-                    and not tensor.is_leaf)
-                or _fill_captured_state(tensor, 0)):
+        if (not tensor._mem_ptr_now
+                or (tensor.requires_grad and not jt.flags.no_grad and not tensor.is_leaf)):
             tensor.zero_()
             continue
-        key = (tuple(tensor.shape), str(tensor.dtype))
+        if _fill_captured_state(tensor, 0):
+            continue
+        key = (tensor.device, tuple(tensor.shape), str(tensor.dtype))
         zeros = cache.get(key)
         if zeros is None:
-            with _new_scope(tensor, None), _owner.jt.no_grad():
-                zeros = _owner.jt.zeros(tensor.shape, tensor.dtype)
+            with _new_scope(tensor, None), jt.no_grad():
+                zeros = jt.zeros(tensor.shape, tensor.dtype)
             cache[key] = zeros
-        with _owner.jt.no_grad():
+        with jt.no_grad():
             if not tensor._copy_view_into(zeros):
                 tensor._copy_into(zeros)
 
