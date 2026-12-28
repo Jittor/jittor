@@ -79,6 +79,21 @@ class TestZipFormatRebuildHonoursStride(unittest.TestCase):
         with self.assertRaises(ValueError):
             self._rebuild(23, (4,), (-1,))
 
+    def test_empty_views_still_validate_layout_metadata(self):
+        for offset, size, stride, message in (
+            (-1, (0, 3), (3, 1), "negative storage offset"),
+            (0, (0, 3), (3, -1), "negative stride"),
+            (0, (-1, 0), (1, 1), "negative dimension"),
+        ):
+            with self.subTest(offset=offset, size=size, stride=stride):
+                with self.assertRaisesRegex(ValueError, message):
+                    self._rebuild(offset, size, stride)
+
+    def test_empty_views_do_not_read_the_offset(self):
+        value = self._rebuild(29, (0, 3), None)
+        self.assertEqual(tuple(value.shape), (0, 3))
+        self.assertEqual(value.numel(), 0)
+
     def test_a_stride_of_the_wrong_rank_is_refused(self):
         with self.assertRaises(ValueError):
             self._rebuild(0, (4, 6), (6,))

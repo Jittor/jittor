@@ -1,5 +1,6 @@
 """PyTorch checkpoint reader owned by the tensor runtime."""
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
+from jittor.serialization._torch_layout import checked_layout as _checked_layout, expected_stride
 
 import pickle
 import os
@@ -79,14 +80,6 @@ class StorageType():
     def __str__(self):
         return f'StorageType(dtype={_jittor_dtype_name(self.dtype)})'
 
-def expected_stride(size):
-    """The stride torch gives a freshly allocated (contiguous) tensor of this size."""
-    stride = [1] * len(size)
-    for i in range(len(size) - 2, -1, -1):
-        stride[i] = stride[i + 1] * max(size[i + 1], 1)
-    return tuple(stride)
-
-
 def rebuild_strided(storage, storage_offset, size, stride):
     """Read one tensor out of its storage exactly as torch described it.
 
@@ -103,37 +96,8 @@ def rebuild_strided(storage, storage_offset, size, stride):
     therefore loaded with the right shape, no warning, and zeros (or plain
     wrong values) in place of most of its weights.
     """
-    size = tuple(int(s) for s in size)
-    storage_offset = int(storage_offset)
-    stride = expected_stride(size) if stride is None else tuple(int(s) for s in stride)
-    if len(stride) != len(size):
-        raise ValueError(
-            f"checkpoint describes a tensor of shape {size} with {len(stride)} "
-            f"strides; the two must agree")
-    numel = 1
-    for s in size:
-        numel *= s
-    # The zip format hands over a jt.Var, the legacy one a numpy array; both
-    # are 1-D storages. Slice before converting so a contiguous tensor never
-    # materializes the whole storage twice.
     total = int(storage.numel()) if isinstance(storage, jt.Var) else int(storage.size)
-    if numel > 0:
-        # Every element the description reaches has to exist in the storage.
-        last = storage_offset
-        for extent, step in zip(size, stride):
-            if step < 0:
-                raise ValueError(
-                    f"checkpoint describes shape {size} with negative stride "
-                    f"{stride}; torch does not produce negative strides, so "
-                    f"this is not a tensor this loader can reconstruct")
-            last += (extent - 1) * step
-        if storage_offset < 0 or last >= total:
-            raise ValueError(
-                f"checkpoint storage holds {total} elements, but the tensor "
-                f"saved from it (shape {size}, stride {stride}, offset "
-                f"{storage_offset}) reaches element {last}; the file is "
-                f"truncated or does not match this loader, and loading it "
-                f"would silently produce wrong weights")
+    storage_offset, size, stride, numel = _checked_layout(total, storage_offset, size, stride)
     if len(size) == 0:
         return jt.array(storage[storage_offset:storage_offset + 1]).reshape(())
     if stride == expected_stride(size):
