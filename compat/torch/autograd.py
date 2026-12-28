@@ -48,7 +48,6 @@ def save_for_backward(self, *tensors):
     _Var, origins = jt.Var, self.__dict__.get("_torch_saved_input_origins")
     if origins:
         saved = tuple(origins.get(id(t), t) if t is not None else None for t in tensors)
-        self._saved_tensors_rebound = True
     else:
         saved = tensors
     self._saved_tensors = saved
@@ -648,14 +647,10 @@ class Function(jt.Function):
         return cls()(*args, **kw)
 
     def _rebind_saved_inputs(self, taped_inputs, input_sources=None):
-        d = self.__dict__
-        if d.pop("_jt_direct_caller_inputs", False): return
-        if d.pop("_saved_tensors_rebound", False):
-            st = d.pop("_saved_tensors", None)
-            try: super()._rebind_saved_inputs(taped_inputs, input_sources)
-            finally:
-                if st is not None: d["_saved_tensors"] = st
+        if self.__dict__.pop("_jt_direct_caller_inputs", False):
             return
+        # save_for_backward recognizes exact input objects. A different holder
+        # of the same tape still needs the native Var-id walk and version map.
         super()._rebind_saved_inputs(taped_inputs, input_sources)
 
     def execute(self, *args, **kwargs):
