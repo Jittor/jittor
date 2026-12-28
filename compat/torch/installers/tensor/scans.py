@@ -16,21 +16,33 @@ def _assign_out(out, value):
     return out
 
 
+def _scan_dtype(name, input, dtype, out):
+    """Resolve the public dtype before casting the input or writing out."""
+    if dtype is not None:
+        from .shape_api import _reduction_dtype
+        target = _reduction_dtype(name, dtype)
+        if out is not None and target != _jittor_dtype_name(out.dtype):
+            raise RuntimeError(f"{name}: dtype must match the out tensor dtype")
+    elif out is not None:
+        target = _jittor_dtype_name(out.dtype)
+    else:
+        # Boolean inputs count in int64 by default, including on ACL.
+        source = _jittor_dtype_name(input.dtype)
+        return "int64" if source == "bool" or source.startswith(("int", "uint")) else None
+
+    # CPU scalar and empty scans return before dispatching a scan kernel.
+    # For nonempty vectors PyTorch rejects both explicit and out-implied bool.
+    if target == "bool" and input.ndim and input.numel() and input.device.type == "cpu":
+        raise NotImplementedError(f"{name} is not implemented for Bool on CPU")
+    return target
+
+
 def _cumulative(native, input, dim, dtype, out):
-    # ACL's aclnnCumsum SEGFAULTs on bool input (transformers builds position_ids
-    # via mask.cumsum(-1)); Torch promotes bool/uint8 to int64 anyway, so casting
-    # first matches Torch and dodges the crash.
     _owner = _get_owner()
-    if dtype is not None and out is not None:
-        if _owner._dtype_to_str(dtype) != _jittor_dtype_name(out.dtype):
-            raise RuntimeError("cumsum: dtype must match the out tensor dtype")
     if isinstance(input, _owner.jt.Var):
-        target_dtype = dtype if dtype is not None else (out.dtype if out is not None else None)
-        if target_dtype is None and _jittor_dtype_name(input.dtype) in (
-                "bool", "uint8", "uint16", "uint32", "uint64", "int8", "int16", "int32"):
-            target_dtype = "int64"
-        if target_dtype is not None:
-            input = input.cast(_owner._dtype_to_str(target_dtype))
+        target = _scan_dtype("cumsum", input, dtype, out)
+        if target is not None:
+            input = input.cast(target)
     result = native(input, dim)
     if out is not None:
         return _owner._assign_out(out, result)
@@ -92,14 +104,8 @@ def cumprod(input, dim=-1, dtype=None, out=None, axis=None, **kwargs):
     owner = _get_owner()
     if not -max(input.ndim, 1) <= dim < max(input.ndim, 1):
         raise IndexError("cumprod dimension out of range")
-    target = dtype if dtype is not None else (out.dtype if out is not None else None)
-    if dtype is not None and out is not None and dtype != out.dtype:
-        raise RuntimeError("cumprod: dtype must match the out tensor dtype")
-    input_name = _jittor_dtype_name(input.dtype)
-    if target is None and (input_name == "bool" or input_name.startswith(("int", "uint"))):
-        target = "int64"
-    target_name = owner._dtype_to_str(target) if target is not None else None
-    result = input if target is None else input.cast(target_name)
+    target_name = _scan_dtype("cumprod", input, dtype, out)
+    result = input if target_name is None else input.cast(target_name)
     name = _jittor_dtype_name(result.dtype)
     with device_scope_like(input):
         if result.ndim == 0 or result.numel() == 0:
@@ -142,7 +148,7 @@ def cumprod(input, dim=-1, dtype=None, out=None, axis=None, **kwargs):
                 # products on GPUs whose fused conversion mishandles overflow.
                 candidate = result
                 if (target_name in ("int8", "uint8", "int16", "uint16", "int32", "uint32")
-                        and input_name in ("float16", "bfloat16", "float32", "float64")):
+                        and _jittor_dtype_name(input.dtype) in ("float16", "bfloat16", "float32", "float64")):
                     candidate = input.cast("int64").cast(target_name)
                 dispatched = kernel(candidate, actual_dim)
                 if dispatched is not None:
