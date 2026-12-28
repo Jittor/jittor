@@ -1163,16 +1163,14 @@ def _write_back_in_graph(state, roots):
     if any(v.location() != "device" for v in targets) or any(
             not v._storage_is_contiguous() for v in targets + values):
         return state
-    before = jt.flags.keep_graph
-    jt.flags.keep_graph = 2
-    try:
+    # Capture already committed these values. Building the batched copy
+    # with the caller's flush threshold (even one op) can execute the
+    # update again before the first replay has supplied a new batch.
+    with jt.flag_scope(keep_graph=2, auto_flush_ops=0, async_flush_ops=0):
         written = jt.write_back(targets, values)
-    finally:
-        jt.flags.keep_graph = before
-    written = list(written) if isinstance(written, (list, tuple)) else [written]
-    for var in written:
-        # Added after the capture's run, so that run did not mark it kept.
-        var._mark_kept()
+        written = list(written) if isinstance(written, (list, tuple)) else [written]
+        for var in written:
+            var._mark_kept()
     roots.extend(written)
     state = list(state)
     for i in pending:
