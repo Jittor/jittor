@@ -208,7 +208,7 @@ def _cached_slice_zero(shape, dtype):
 
 
 #: Assembled slice programs by everything they are derived from: the dtype,
-#: the input shape and the bounds. A decode step slices the same q/k heads on
+#: the shape, bounds and gradient kernel. A decode step slices the same q/k heads on
 #: every layer of every token, and deriving the program again -- a key per
 #: attribute dict, sorted and walked value by value, three times over -- cost
 #: more than everything else the slice does. Bounded like `_ACL_PROGRAMS`,
@@ -562,18 +562,19 @@ def basic_slice_acl(x, slices):
         return jt.core.ops.getitem(x, (slice(begins[0], ends[0]),))
 
     dtype = canonical_dtype_name(x.dtype)
-    key = (dtype, shape, tuple(begins), tuple(ends))
+    # The same slice may need a different backward program on another SoC.
+    # Check availability on each call, before looking up a compiled program.
+    gradient = _slice_gradient(shape, begins, ends, dtype)
+    if gradient is None:
+        return None
+    key = (dtype, shape, tuple(begins), tuple(ends), gradient)
     entry = _SLICE_PROGRAMS.get(key)
     if entry is None:
-        entry = _build_slice_program(shape, begins, ends, dtype)
+        entry = _build_slice_program(shape, begins, ends, gradient)
         if len(_SLICE_PROGRAMS) >= _SLICE_PROGRAM_LIMIT:
             _SLICE_PROGRAMS.clear()
         _SLICE_PROGRAMS[key] = entry
-    program, output_shape, fill_shapes, required_kernel = entry
-    # Capability belongs to this invocation's SoC, not the shape-only program
-    # cache. A program cached on another device cannot grant kernel support.
-    if required_kernel and not kernel_available(required_kernel):
-        return None
+    program, output_shape, fill_shapes = entry
     inputs = [x]
     for fill_shape in fill_shapes:
         inputs.append(_cached_slice_zero(fill_shape, x.dtype))
@@ -614,7 +615,22 @@ class ConstantPadNdACL(jt.Function):
         return cropped
 
 
-def _build_slice_program(shape, begins, ends, dtype):
+def _slice_gradient(shape, begins, ends, dtype):
+    if dtype in ("float16", "bfloat16", "float32"):
+        if (len(shape) <= 8 and all(end > start for start, end in zip(begins, ends))
+                and kernel_available("ConstantPadNd")):
+            return "ConstantPadNd"
+        if ends[-1] > begins[-1] and all(
+            begin == 0 and end == size
+            for begin, end, size in zip(begins[:-1], ends[:-1], shape[:-1])
+        ):
+            return "Concat"
+    if kernel_available("StridedSliceAssignV2"):
+        return "StridedSliceAssignV2"
+    return None
+
+
+def _build_slice_program(shape, begins, ends, gradient):
     """The program, output shape and gradient zero-fills one slice needs."""
     steps = [1] * len(shape)
     axes = list(range(len(shape)))
@@ -637,14 +653,8 @@ def _build_slice_program(shape, begins, ends, dtype):
         ]
     )
 
-    use_constant_pad = (
-        dtype in ("float16", "bfloat16", "float32")
-        and len(shape) <= 8
-        and all(sz > 0 for sz in output_shape)
-        and kernel_available("ConstantPadNd")
-    )
     fill_shapes = []
-    if use_constant_pad:
+    if gradient == "ConstantPadNd":
         pads = []
         for b, e, sz in zip(reversed(begins), reversed(ends), reversed(shape)):
             pads.append(int(b))
@@ -671,17 +681,9 @@ def _build_slice_program(shape, begins, ends, dtype):
             },
             multi_grad_src=grad_src,
         )
-        return program, output_shape, fill_shapes, "ConstantPadNd"
+        return program, output_shape, fill_shapes
 
-    contiguous_last_axis = (
-        dtype in ("float16", "bfloat16", "float32")
-        and all(
-            begin == 0 and end == size
-            for begin, end, size in zip(begins[:-1], ends[:-1], shape[:-1])
-        )
-        and output_shape[-1] > 0
-    )
-    if contiguous_last_axis:
+    if gradient == "Concat":
         before = begins[-1]
         after = shape[-1] - ends[-1]
         concat_inputs = []
@@ -733,7 +735,7 @@ def _build_slice_program(shape, begins, ends, dtype):
         attr_code=forward_attr,
         cuda_grad_src=[grad_src],
     )
-    return program, output_shape, fill_shapes, (None if contiguous_last_axis else "StridedSliceAssignV2")
+    return program, output_shape, fill_shapes
 
 
 class GetItemACL(jt.Function):
