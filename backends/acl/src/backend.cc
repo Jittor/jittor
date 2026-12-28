@@ -70,6 +70,10 @@ struct AclState {
     std::map<aclrtStream, StreamRecord> streams;
     std::map<aclrtEvent, EventRecord> events;
     std::map<void*, MemoryRecord> memory;
+    // SFRL keeps raw adapter pointers through workspace teardown. A local
+    // static registry created on first use would die before Finalizer.
+    std::mutex allocator_mutex;
+    std::map<std::pair<int, BackendMemoryKind>, std::unique_ptr<Allocator>> allocators;
     // Device pairs peer access has been enabled for, each way once.
     std::set<std::pair<int, int>> peer_access;
     std::map<int, std::unique_ptr<ReportThread>> reporters;
@@ -874,9 +878,9 @@ Allocator* acl_allocator(int device, BackendMemoryKind kind) {
     USER_CHECK(kind == BackendMemoryKind::Device || kind == BackendMemoryKind::Pinned)
         << "ACL allocator does not support managed memory";
     validate_device(device);
-    static std::mutex mutex;
-    static std::map<std::pair<int, BackendMemoryKind>, std::unique_ptr<AclAllocator>> allocators;
-    std::lock_guard<std::mutex> guard(mutex);
+    auto& owner = state();
+    std::lock_guard<std::mutex> guard(owner.allocator_mutex);
+    auto& allocators = owner.allocators;
     auto key = std::make_pair(device, kind);
     auto found = allocators.find(key);
     if (found == allocators.end())

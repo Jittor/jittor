@@ -27,6 +27,61 @@ def test_acl_allocator_preserves_device_identity_and_pinned_host_semantics():
     assert "free_memory(device_, kind_, pointer);" in body
 
 
+def test_acl_adapters_are_alive_when_workspace_shutdown_begins(tmp_path):
+    """Exercise actual static destruction order without touching a dead pointer."""
+    import os
+    import shlex
+    import subprocess
+
+    text = SOURCE.read_text(encoding="utf-8")
+    state = text[text.index("struct AclState {"):text.index("// One ACL operator resolves")]
+    factory = text[text.index("Allocator* acl_allocator("):text.index("void memory_info(")]
+    finalizer = next(line for line in text.splitlines() if line.startswith("struct Finalizer "))
+    source = tmp_path / "adapter_lifetime.cc"
+    source.write_text(r"""
+#include <atomic>
+#include <cassert>
+#include <cstdio>
+#include <exception>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <utility>
+using aclrtStream = void*;
+using aclrtEvent = void*;
+struct StreamRecord {};
+struct EventRecord {};
+struct MemoryRecord {};
+struct ReportThread {};
+enum class BackendMemoryKind { Device, Pinned, Managed };
+struct Check { template<class T> Check& operator<<(T) { return *this; } };
+#define USER_CHECK(x) (assert(x), Check{})
+void validate_device(int device) { assert(device == 0 || device == 1); }
+int live = 0;
+struct Allocator { virtual ~Allocator() = default; };
+struct AclAllocator final : Allocator {
+    AclAllocator(int, BackendMemoryKind) { ++live; }
+    ~AclAllocator() override { --live; }
+};
+void shutdown_acl_backend() noexcept { std::printf("live=%d\n", live); }
+""" + state + factory + finalizer + r"""
+int main() {
+    auto* first = acl_allocator(0, BackendMemoryKind::Device);
+    assert(first == acl_allocator(0, BackendMemoryKind::Device));
+    assert(first != acl_allocator(1, BackendMemoryKind::Device));
+    assert(first != acl_allocator(0, BackendMemoryKind::Pinned));
+    assert(live == 3);
+}
+""", encoding="utf-8")
+    binary = tmp_path / "adapter_lifetime"
+    subprocess.run([*shlex.split(os.environ.get("CXX", "c++")), "-std=c++17",
+                    "-pthread", "-Wall", "-Wextra", "-Werror", str(source), "-o", str(binary)],
+                   check=True, timeout=60)
+    result = subprocess.run([str(binary)], check=True, timeout=10, capture_output=True, text=True)
+    assert result.stdout.strip() == "live=3"
+
+
 def test_p2p_refusal_is_device_local_and_only_retries_allocation_errors(tmp_path):
     """Execute the allocator against injected ACL statuses; no device claim."""
     import os
