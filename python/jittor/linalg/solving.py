@@ -309,26 +309,16 @@ def matrix_power(x, n):
 
     if n == 0:
         # batched identity, broadcast to x's batch shape and dtype on x's device
+        from jittor._core.function import _with_zero_grad
         from jittor._core.var import device_scope_like
+
         m = x.shape[-1]
         with device_scope_like(x, prefer_reference=True):
             eye = jt.init.eye(m, dtype=x.dtype)
             batch = list(x.shape[:-2])
             if batch:
                 eye = eye.broadcast(batch + [m, m])
-            if not jt.flags.no_grad and bool(x.requires_grad):
-                class _ZeroGradDep(jt.Function):
-                    def execute(self, out_val, dep):
-                        self.dep_shape = tuple(int(s) for s in dep.shape)
-                        self.dep_dtype = dep.dtype
-                        out = jt.Var.copy(out_val)
-                        out.start_grad()
-                        return out
-                    def grad(self, dout):
-                        with device_scope_like(dout, prefer_reference=True):
-                            return dout, jt.zeros(self.dep_shape, dtype=self.dep_dtype)
-                eye = _ZeroGradDep.apply(eye, x)
-        return eye
+            return _with_zero_grad(eye, x)
     if n < 0:
         x = inv(x)
         n = -n

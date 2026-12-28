@@ -1689,19 +1689,9 @@ def _addmm_impl(input, mat1, mat2, *, beta=1, alpha=1):
                 raise RuntimeError(
                     f"The expanded size of the tensor ({res_shape}) must match the existing size ({in_shape})"
                 )
-        if not jt.flags.no_grad and isinstance(input, jt.Var) and not input.is_stop_grad():
-            class _ZeroGradEdge(jt.Function):
-                def execute(self, out_val, dep):
-                    self.dep_shape = tuple(int(s) for s in dep.shape)
-                    self.dep_dtype = dep.dtype
-                    out = jt.Var.copy(out_val)
-                    out.start_grad()
-                    return out
-                def grad(self, dout):
-                    from jittor._core.var import device_scope_like
-                    with device_scope_like(dout, prefer_reference=True):
-                        return dout, jt.zeros(self.dep_shape, dtype=self.dep_dtype)
-            return _ZeroGradEdge.apply(result, input)
+            from jittor._core.function import _with_zero_grad
+
+            return _with_zero_grad(result, input)
         return result
     if beta == 1:
         return input + result
