@@ -28,6 +28,7 @@
 #include "mem/allocator.h"
 #include "aclnn/aclnn.h"
 #include "aclops/aclops.h"
+#include "aclops/reindex_op_acl.h"
 
 namespace jittor
 {
@@ -1101,6 +1102,14 @@ namespace jittor
                     op.op_attr.reset(attr);
 
                     op.run();
+                }
+                else if (acl_matches_reindex(current_op))
+                {
+                    exec_acl_reindex(current_op);
+                }
+                else if (acl_matches_reindex_reduce(current_op))
+                {
+                    exec_acl_reindex_reduce(current_op);
                 }
                 else
                 {

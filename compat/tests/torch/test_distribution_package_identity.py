@@ -79,3 +79,23 @@ class TestPublishedConstraintNumerics(cu.JittorTestCase):
 
 
 instantiate_device_type_tests(TestPublishedConstraintNumerics, globals())
+
+
+def test_distribution_adapter_preserves_class_documentation():
+    import torch
+
+    # Some public adapters originate in the compatibility layer itself.
+    # Use the actual owner mapping, including classes absent in native exports.
+    state = torch.distributions._distribution_adapter_state
+    published = {id(v) for v in vars(torch.distributions).values() if isinstance(v, type)}
+    checked = []
+    for original, adapter in state.adapters.items():
+        if id(adapter) not in published:
+            continue
+        assert adapter.__doc__ and adapter.__doc__.strip()
+        if original.__doc__ and original.__doc__.strip():
+            assert adapter.__doc__ == original.__doc__
+        else:
+            assert original.__name__ in adapter.__doc__
+        checked.append(adapter.__name__)
+    assert {"Normal", "Bernoulli", "Gumbel"} <= set(checked)

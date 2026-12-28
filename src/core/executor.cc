@@ -469,7 +469,8 @@ Op* load_fused_op(FusedOp& fused_op, vector<int>& fuse_ops, vector<Op*>& ops, in
                 return op;
             if (backend == BackendId::Cuda) {
                 const auto* contiguous = static_cast<ContiguousOp*>(op);
-                if (contiguous->cuda_copy_width > 1 || contiguous->cuda_transpose_axis >= 0)
+                if (contiguous->can_native_cuda_run()
+                        || contiguous->cuda_copy_width > 1 || contiguous->cuda_transpose_axis >= 0)
                     return op;
             }
         }
@@ -584,6 +585,22 @@ static void top_weak_sync(vector<Var*>& vars) {
 // hash set and vectors for every one of them was a cost on every sync. The
 // stack can be shared because nothing here re-enters the executor.
 static bool has_dynamic_inputs(const vector<Var*>& roots) {
+    // A single-input path needs neither a traversal stamp nor a stack.
+    // Bound the walk so cycles and branches always go to the marked traversal.
+    if (roots.size() == 1 && !runtime_submission_pipeline().step_readout_depth) {
+        Var* v = roots.front();
+        for (int depth = 0; depth < 8; ++depth) {
+            if (v->is_finished() || !v->input()) return false;
+            Op* op = v->input();
+            if (op->_inputs.size() != 1 || op->_outputs.size() != 1
+                    || op->_inputs.front().is_control() || op->flag(OpFlags::_no_input_storage)) break;
+            v = op->input(0);
+            if (op->needs_shape_reinfer() || op->output(0)->has_dynamic_shape()
+                    || v->has_dynamic_shape() || v->has_unresolved_storage_layout())
+                return true;
+        }
+        if (v->is_finished()) return false;
+    }
     thread_local vector<Op*> stack;
     TraversalEpoch epoch("resolve_dynamic_inputs");
     stack.clear();
@@ -655,13 +672,13 @@ void infer_shape_or_mark_failed(Op* op, const vector<Op*>& ordered, size_t op_in
     op->pending_dynamic_inputs = false;
 }
 
-void resolve_dynamic_inputs(Executor& executor, const vector<Var*>& roots) {
+bool resolve_dynamic_inputs(Executor& executor, const vector<Var*>& roots) {
     // Resolve data-dependent extents in wavefront batches before fusion or
     // kernel compilation. Independent dynamic producers on the same frontier
     // execute in a single batched `run_sync` instead of one-by-one syncs,
     // and downstream ops propagate concrete shapes via `infer_shape()` without
     // forcing intermediate materializations.
-    if (!has_dynamic_inputs(roots)) return;
+    if (!has_dynamic_inputs(roots)) return false;
     unordered_set<Var*> initially_dynamic;
     unordered_set<Var*> dirty_vars;
     for (;;) {
@@ -755,6 +772,7 @@ void resolve_dynamic_inputs(Executor& executor, const vector<Var*>& roots) {
             dirty_vars.insert(v);
         }
     }
+    return true;
 }
 
 // When each var of the batch has been used for the last time, as a queue
@@ -842,7 +860,32 @@ struct BatchState {
     ExecPlan plan;
     VarPtrBatch planning_hold;
     VarPtrBatch batch_hold;
-    unique_ptr<FusedOp> fused_op;
+    // Reconstruct the Node on each use (new id, flags, context and lifetime),
+    // keeping only the empty backing storage used by load_from_wire.
+    alignas(FusedOp) unsigned char storage[sizeof(FusedOp)];
+    FusedOp* fused_op = nullptr;
+    vector<Op*> ops;
+    vector<VarInfo> var_info;
+    decltype(FusedOp::edges) edges;
+
+    void start_fusion() {
+        fused_op = new (storage) FusedOp();
+        fused_op->ops.swap(ops);
+        fused_op->vars.swap(var_info);
+        fused_op->edges.swap(edges);
+    }
+
+    void end_fusion() noexcept {
+        if (!fused_op) return;
+        fused_op->ops.swap(ops);
+        fused_op->vars.swap(var_info);
+        fused_op->edges.swap(edges);
+        ops.clear();
+        var_info.clear();
+        edges.clear();
+        fused_op->~FusedOp();
+        fused_op = nullptr;
+    }
     vector<Var*> vars;
 };
 
@@ -867,7 +910,7 @@ BatchStatePool& batch_state_pool() {
 }
 
 void recycle_batch_state(BatchState* state) {
-    state->fused_op.reset();
+    state->end_fusion();
     state->vars.clear();
     state->batch_hold.clear();
     state->planning_hold.clear();
@@ -885,7 +928,9 @@ void recycle_batch_state(BatchState* state) {
     delete state;
 }
 
-shared_ptr<BatchState> acquire_batch_state() {
+using BatchOwner = std::unique_ptr<BatchState, decltype(&recycle_batch_state)>;
+
+BatchOwner acquire_batch_state() {
     BatchState* state = nullptr;
     {
         auto& pool = batch_state_pool();
@@ -896,8 +941,9 @@ shared_ptr<BatchState> acquire_batch_state() {
         }
     }
     if (!state) state = new BatchState();
-    state->fused_op.reset(new FusedOp());
-    return shared_ptr<BatchState>(state, recycle_batch_state);
+    BatchOwner owner(state, recycle_batch_state);
+    state->start_fusion();
+    return owner;
 }
 } // namespace
 
@@ -1041,21 +1087,25 @@ void Executor::run_sync(vector<Var*> vars, bool device_sync, bool weak_sync,
             return;
         }
     }
-    resolve_dynamic_inputs(*this, vars);
+    const bool dynamic_inputs = resolve_dynamic_inputs(*this, vars);
     this->allocator = get_allocator();
     this->temp_allocator = get_allocator(true);
     // Each op allocates from and launches on the device its outputs live on;
     // the caller gets its own current device back when the run is over, and
     // every device the run touched is waited on rather than just one.
     // == phases 2-5: graph -> execution plan ==
-    auto state = acquire_batch_state();
+    auto owner = acquire_batch_state();
+    BatchState* state = owner.get();
+    shared_ptr<BatchState> deferred;
     ExecPlan& plan = state->plan;
     // Planning and graph optimization use raw node pointers. Own the roots
     // immediately, then let the planner extend this hold to every Var it
     // reaches before any graph rewrite can release their producer Ops.
     VarPtrBatch& planning_hold = state->planning_hold;
-    planning_hold = std::move(root_hold);
-    build_exec_plan(vars, weak_sync, plan, planning_hold);
+    // Transfer claims without discarding a pooled hold's grown capacity.
+    planning_hold.vars = root_hold.vars;
+    root_hold.vars.clear();
+    build_exec_plan(vars, weak_sync, plan, planning_hold, !dynamic_inputs);
     // Hold the batch's vars for its duration -- and with them the ops that
     // produce them, since an op's liveness comes from its outputs, so an op
     // whose output var is held cannot be freed either.
@@ -1078,7 +1128,7 @@ void Executor::run_sync(vector<Var*> vars, bool device_sync, bool weak_sync,
     // use. The edge snapshot stays because a *live* var can still have its
     // edges released (`release_inputs`, which the shim uses to park tensors),
     // and the planner reads them.
-    VarPtrBatch& batch_hold = state->batch_hold;
+    VarPtrBatch* batch_hold = &state->batch_hold;
     // Multi-output ops reached through only one output (for example `topk`
     // reached via `idxs` during backward while `vals` is skipped by
     // `auto_flush`) still allocate, inspect `allocator->is_cuda()`, write, and
@@ -1108,16 +1158,16 @@ void Executor::run_sync(vector<Var*> vars, bool device_sync, bool weak_sync,
             && std::equal(plan.all_vars.begin(), plan.all_vars.end(), planning_hold.vars.begin())) {
         // The traversal can own exactly the runner's Vars in release-slot
         // order. Transfer those claims without a second liveness pass.
-        batch_hold = std::move(planning_hold);
+        batch_hold = &planning_hold;
         if (!extra_vars.empty()) {
-            batch_hold.own_all(extra_vars);
+            batch_hold->own_all(extra_vars);
             extra_vars.clear();
         }
     } else {
         std::lock_guard<GraphMutationMutex> guard(graph_mutation_mutex());
-        batch_hold.own_all_locked(plan.all_vars);
+        batch_hold->own_all_locked(plan.all_vars);
         if (!extra_vars.empty()) {
-            batch_hold.own_all_locked(extra_vars);
+            batch_hold->own_all_locked(extra_vars);
             extra_vars.clear();
         }
         // The final batch hold now owns every pointer the plan keeps. Releasing
@@ -1128,7 +1178,7 @@ void Executor::run_sync(vector<Var*> vars, bool device_sync, bool weak_sync,
     // What phase 7 has to discount: this hold is bookkeeping, not a consumer.
     plan.batch_hold_per_var = 1;
     schedule_hold_release(plan);
-    plan.batch_hold = &batch_hold;
+    plan.batch_hold = batch_hold;
     ExecutionBackendScope backend_scope(plan.backend);
 
     // The fusion verdict goes to FusedOp as the vector it already is, instead
@@ -1165,7 +1215,10 @@ void Executor::run_sync(vector<Var*> vars, bool device_sync, bool weak_sync,
         // so they take the graph lock first.
         state->vars = move(vars);
         async_exec_hold_active_bindings();
-        if (async_exec_try_submit([state, entry_device]() mutable {
+        // Only a real handoff needs a reference-counted owner. Keep it here
+        // as well so a refused submission can still run synchronously.
+        deferred = std::move(owner);
+        if (async_exec_try_submit([state = deferred, entry_device]() mutable {
                 #ifdef HAS_ACCELERATOR
                 if (entry_device >= 0 && entry_device != current_device())
                     set_current_device(entry_device);

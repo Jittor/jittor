@@ -17,10 +17,12 @@ from ..fidelity import Fidelity, register_api_bindings, register_fidelity
 from ..library import _CustomOpDef
 from ..library import infer_schema as _api_library_infer_schema
 from ..library import install_torch_library
+from ..quantization_fusion import bind_activation_fusion
 from ..quantization import (
     MinMaxObserver,
     PerChannelMinMaxObserver,
     QSCHEMES,
+    bind_quantization_protocols,
     install_quantized_decomposed,
     qscheme,
 )
@@ -1511,6 +1513,8 @@ def install(ctx):
                            ("torch.ao.nn", _ao_nn), ("torch.ao.nn.quantized", _ao_quantized)):
         _modules.setdefault(_name, _module)
     _bind_missing(g, "ao", _modules["torch.ao"])
+    bind_quantization_protocols(ctx, _modules["torch.ao.quantization"])
+    bind_activation_fusion(ctx)
     register_api_bindings(
         _ao_quantization, "torch.ao.quantization",
         ("MinMaxObserver", "PerChannelMinMaxObserver"),

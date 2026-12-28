@@ -171,7 +171,34 @@ def _try_vector_norm(x, ord, dim, keepdim):
     return None if kernel is None else kernel(x, ord, dim, keepdim)
 
 
-def vector_norm(x, ord=2, dim=None, keepdim=False):
+_VECTOR_NORM_DTYPE_WIDTHS = {
+    "float16": 16, "bfloat16": 16, "float32": 32, "float64": 64,
+    "complex64": 32, "complex128": 64,
+}
+
+
+def _vector_norm_input_dtype(x, dtype):
+    # Norms keep the input's real/complex category, and an explicit compute
+    # dtype may widen but not narrow. In particular float16 and bfloat16 are
+    # not interchangeable widenings despite having the same storage width.
+    widths = _VECTOR_NORM_DTYPE_WIDTHS
+    source = _jittor_dtype_name(x.dtype)
+    if source not in widths:
+        raise RuntimeError("linalg.vector_norm: Expected a floating point or complex tensor as input, got %s" % source)
+    target = _jittor_dtype_name(dtype)
+    if target not in widths:
+        raise RuntimeError("linalg.vector_norm: dtype should be a supported floating point or complex dtype, got %s" % target)
+    if source.startswith("complex") != target.startswith("complex"):
+        raise RuntimeError("linalg.vector_norm: dtype should be %s for %s inputs, got %s" %
+                           ("complex" if source.startswith("complex") else "real",
+                            "complex" if source.startswith("complex") else "real", target))
+    if widths[target] < widths[source] or (widths[target] == widths[source] and target != source):
+        raise RuntimeError("linalg.vector_norm: input dtype %s should be convertible without narrowing to dtype %s" %
+                           (source, target))
+    return x if target == source else x.cast(target)
+
+
+def vector_norm(x, ord=2, dim=None, keepdim=False, *, dtype=None):
     r"""
     Compute a vector norm, matching ``torch.linalg.vector_norm``.
 
@@ -191,8 +218,13 @@ def vector_norm(x, ord=2, dim=None, keepdim=False):
     :param dim (int | tuple[int] | None): axis/axes to reduce; ``None`` flattens.
     :param keepdim (bool): keep each reduced axis as size 1, including all
         input axes when ``dim`` is ``None``.
+    :param dtype: optional compute dtype applied before reduction. It must
+        preserve the real or complex category and cannot narrow precision.
+        Complex inputs produce a real norm.
     :return: the requested vector norm.
     """
+    if dtype is not None:
+        x = _vector_norm_input_dtype(x, dtype)
     if isinstance(dim, int):
         dims = [dim]
     elif dim is None or (isinstance(dim, (tuple, list)) and not dim):
@@ -243,9 +275,20 @@ def _vector_norm_reduce(x, ord, dims, keepdim=False):
         return _native_ops.reduce_minimum(absx, ax, keepdims=keepdim)
     else:
         p = float(ord)
-        powed = absx ** p
+        power, inverse_power = p, 1.0 / p
+        if _jittor_dtype_name(absx.dtype) == "float64":
+            # A Python float passed to a native binary op first becomes a
+            # float32 scalar. Casting that scalar afterwards cannot recover
+            # 1/p (or a non-integral p) to the requested float64 precision.
+            # Explicit-dtype array construction retains the Python value,
+            # and uses the operand's actual device without reading it back.
+            from jittor._core.var import device_scope_like
+            with device_scope_like(absx, prefer_reference=True):
+                power = jt.array(p, dtype="float64").reshape(()).stop_grad()
+                inverse_power = jt.array(1.0 / p, dtype="float64").reshape(()).stop_grad()
+        powed = absx ** power
         s = powed.sum(dims=ax) if isinstance(ax, list) else powed.sum(dim=ax)
-        res = s ** (1.0 / p)
+        res = s ** inverse_power
     if keepdim and isinstance(ax, list):
         for a in sorted(a % len(x.shape) for a in ax):
             res = res.unsqueeze(a)

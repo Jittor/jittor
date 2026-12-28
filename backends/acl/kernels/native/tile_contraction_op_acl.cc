@@ -1,0 +1,755 @@
+// ***************************************************************
+// Copyright (c) 2026 Jittor. All Rights Reserved.
+// This file is subject to the terms and conditions defined in
+// file 'LICENSE.txt', which is part of this source code package.
+// ***************************************************************
+#include <acl/acl.h>
+#include <dlfcn.h>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "core/common.h"
+#include "core/executor.h"
+#include "core/op.h"
+#include "core/var.h"
+#include "mem/allocator.h"
+#include "ops/tile_contraction_op.h"
+#include "acl_jittor.h"
+#include "acl_runtime.h"
+#include "acl_workspace.h"
+#include "aclnn/aclnn.h"
+#include <aclnnop/aclnn_gelu_v2.h>
+#include <aclnnop/aclnn_gelu_backward_v2.h>
+#include "aclops/utils.h"
+#include "aclops/tile_contraction_op_acl.h"
+
+namespace jittor {
+namespace {
+
+using Tile = TileContractionOp;
+
+// Dynamic CANN 9.1+ symbols resolved once from libopapi.so so older CANN
+// headers compile cleanly while 910B/910C execute natively on Cube hardware.
+using GmmV5WsFn = aclnnStatus (*)(
+    const aclTensorList *, const aclTensorList *, const aclTensorList *,
+    const aclTensorList *, const aclTensorList *, const aclTensorList *,
+    const aclTensorList *, const aclTensorList *, const aclTensor *,
+    const aclTensorList *, const aclTensorList *, const aclTensorList *,
+    int64_t, int64_t, int64_t, int64_t, aclIntArray *,
+    aclTensorList *, aclTensorList *, aclTensorList *,
+    uint64_t *, aclOpExecutor **);
+using GmmV4WsFn = aclnnStatus (*)(
+    const aclTensorList *, const aclTensorList *, const aclTensorList *,
+    const aclTensorList *, const aclTensorList *, const aclTensorList *,
+    const aclTensorList *, const aclTensorList *, const aclTensor *,
+    const aclTensorList *, const aclTensorList *, const aclTensorList *,
+    int64_t, int64_t, int64_t, int64_t,
+    aclTensorList *, aclTensorList *, aclTensorList *,
+    uint64_t *, aclOpExecutor **);
+using GmmExecFn = aclnnStatus (*)(void *, uint64_t, aclOpExecutor *, aclrtStream);
+
+using GroupedBiasGradV2WsFn = aclnnStatus (*)(
+    const aclTensor *, const aclTensor *, int64_t, aclTensor *,
+    uint64_t *, aclOpExecutor **);
+using GroupedBiasGradWsFn = aclnnStatus (*)(
+    const aclTensor *, const aclTensor *, aclTensor *,
+    uint64_t *, aclOpExecutor **);
+
+struct TileAclSymbols {
+    GmmV5WsFn gmm_v5_ws = nullptr;
+    GmmExecFn gmm_v5 = nullptr;
+    GmmV4WsFn gmm_v4_ws = nullptr;
+    GmmExecFn gmm_v4 = nullptr;
+    GroupedBiasGradV2WsFn gbg_v2_ws = nullptr;
+    GmmExecFn gbg_v2 = nullptr;
+    GroupedBiasGradWsFn gbg_ws = nullptr;
+    GmmExecFn gbg = nullptr;
+
+    TileAclSymbols() {
+        auto load = [](const char *name) -> void * {
+            void *sym = dlsym(RTLD_DEFAULT, name);
+            if (!sym) {
+                if (void *h = dlopen("libopapi.so", RTLD_LAZY | RTLD_NOLOAD)) {
+                    sym = dlsym(h, name);
+                    dlclose(h);
+                }
+            }
+            return sym;
+        };
+        gmm_v5_ws = reinterpret_cast<GmmV5WsFn>(load("aclnnGroupedMatmulV5GetWorkspaceSize"));
+        gmm_v5    = reinterpret_cast<GmmExecFn>(load("aclnnGroupedMatmulV5"));
+        gmm_v4_ws = reinterpret_cast<GmmV4WsFn>(load("aclnnGroupedMatmulV4GetWorkspaceSize"));
+        gmm_v4    = reinterpret_cast<GmmExecFn>(load("aclnnGroupedMatmulV4"));
+        gbg_v2_ws = reinterpret_cast<GroupedBiasGradV2WsFn>(load("aclnnGroupedBiasAddGradV2GetWorkspaceSize"));
+        gbg_v2    = reinterpret_cast<GmmExecFn>(load("aclnnGroupedBiasAddGradV2"));
+        gbg_ws    = reinterpret_cast<GroupedBiasGradWsFn>(load("aclnnGroupedBiasAddGradGetWorkspaceSize"));
+        gbg       = reinterpret_cast<GmmExecFn>(load("aclnnGroupedBiasAddGrad"));
+    }
+};
+
+const TileAclSymbols &tile_acl_syms() {
+    static TileAclSymbols syms;
+    return syms;
+}
+
+struct TensorGuard {
+    aclTensor *t = nullptr;
+    TensorGuard() = default;
+    explicit TensorGuard(aclTensor *ptr) : t(ptr) {}
+    ~TensorGuard() { if (t) aclDestroyTensor(t); }
+    TensorGuard(const TensorGuard &) = delete;
+    TensorGuard &operator=(const TensorGuard &) = delete;
+    aclTensor *release() { aclTensor *p = t; t = nullptr; return p; }
+};
+
+struct TensorListGuard {
+    aclTensorList *list = nullptr;
+    explicit TensorListGuard(aclTensorList *p = nullptr) : list(p) {}
+    ~TensorListGuard() { if (list) aclDestroyTensorList(list); }
+    TensorListGuard(const TensorListGuard &) = delete;
+    TensorListGuard &operator=(const TensorListGuard &) = delete;
+};
+
+struct ScalarGuard {
+    aclScalar *s = nullptr;
+    explicit ScalarGuard(aclScalar *p = nullptr) : s(p) {}
+    ~ScalarGuard() { if (s) aclDestroyScalar(s); }
+    ScalarGuard(const ScalarGuard &) = delete;
+    ScalarGuard &operator=(const ScalarGuard &) = delete;
+};
+
+struct IntArrayGuard {
+    aclIntArray *a = nullptr;
+    explicit IntArrayGuard(aclIntArray *p = nullptr) : a(p) {}
+    ~IntArrayGuard() { if (a) aclDestroyIntArray(a); }
+    IntArrayGuard(const IntArrayGuard &) = delete;
+    IntArrayGuard &operator=(const IntArrayGuard &) = delete;
+};
+
+aclTensor *make_tensor_desc(
+    const std::vector<int64_t> &shape,
+    const std::vector<int64_t> &strides,
+    int64_t storage_elems,
+    void *ptr,
+    aclDataType dt
+) {
+    int64_t sdim = storage_elems;
+    aclTensor *t = aclCreateTensor(
+        shape.data(), shape.size(), dt,
+        strides.data(), /*offset=*/0, aclFormat::ACL_FORMAT_ND,
+        &sdim, 1, ptr);
+    INTERNAL_ASSERT(t != nullptr) << "tile_contraction(acl): aclCreateTensor failed";
+    return t;
+}
+
+std::vector<int64_t> contig_strides(const std::vector<int64_t> &shape) {
+    std::vector<int64_t> st(shape.size(), 1);
+    for (int i = static_cast<int>(shape.size()) - 2; i >= 0; --i)
+        st[i] = st[i + 1] * shape[i + 1];
+    return st;
+}
+
+int64_t numel_of(const std::vector<int64_t> &shape) {
+    int64_t n = 1;
+    for (int64_t d : shape) n *= d;
+    return n;
+}
+
+aclTensor *make_contig_tensor(const std::vector<int64_t> &shape, void *ptr, aclDataType dt) {
+    return make_tensor_desc(shape, contig_strides(shape), numel_of(shape), ptr, dt);
+}
+
+// Create a logical transposed view of the last two axes of a contiguous 2D/3D buffer
+// whose physical shape is [B?, rows, cols] -> logical shape [B?, cols, rows].
+aclTensor *make_trans2d_tensor(const std::vector<int64_t> &phys_shape, void *ptr, aclDataType dt) {
+    const size_t r = phys_shape.size();
+    INTERNAL_ASSERT(r == 2 || r == 3);
+    std::vector<int64_t> shape = phys_shape;
+    std::swap(shape[r - 2], shape[r - 1]);
+    std::vector<int64_t> strides(r);
+    if (r == 2) {
+        strides[0] = 1;
+        strides[1] = phys_shape[1];
+    } else {
+        strides[0] = phys_shape[1] * phys_shape[2];
+        strides[1] = 1;
+        strides[2] = phys_shape[2];
+    }
+    return make_tensor_desc(shape, strides, numel_of(phys_shape), ptr, dt);
+}
+
+void exec_aclnn(aclnnStatus ws_ret, uint64_t ws_size, aclOpExecutor *exec,
+                GmmExecFn launcher, const char *ctx) {
+    USER_CHECK(ws_ret == ACL_SUCCESS)
+        << "tile_contraction(acl): " << ctx << " GetWorkspaceSize failed: "
+        << acl_error_to_string(ws_ret);
+    void *ws = ws_size > 0 ? mallocWorkSpace(ws_size) : nullptr;
+    aclnnStatus run_ret = launcher(ws, ws_size, exec, aclstream);
+    USER_CHECK(run_ret == ACL_SUCCESS)
+        << "tile_contraction(acl): " << ctx << " launch failed: "
+        << acl_error_to_string(run_ret);
+}
+
+void zero_device_buf(void *ptr, size_t bytes, const char *ctx) {
+    if (!bytes) return;
+    auto ret = aclrtMemsetAsync(ptr, bytes, 0, bytes, aclstream);
+    USER_CHECK(ret == ACL_SUCCESS)
+        << "tile_contraction(acl): " << ctx << " memset failed: "
+        << acl_error_to_string(ret);
+}
+
+// Materialize a possibly-strided Var into a dense device buffer when needed.
+void *ensure_contiguous(Var *v, ScopedDeviceScratch &scratch, Allocator *alloc, const char *ctx) {
+    if (!v) return nullptr;
+    if (v->is_contiguous() && v->storage_offset_bytes == 0) return v->mem_ptr;
+    const size_t bytes = static_cast<size_t>(v->num) * v->dtype().dsize();
+    scratch.init(alloc, bytes, ctx);
+    std::vector<int64_t> shape(v->shape.size());
+    for (size_t i = 0; i < shape.size(); ++i) shape[i] = v->shape[i];
+    aclTensor *src_raw = nullptr;
+    auto cret = CreateAclTensor(shape, v->mem_ptr, v->size, get_dtype(v->dtype()), &src_raw, false, v);
+    USER_CHECK(cret == ACL_SUCCESS) << "tile_contraction(acl): CreateAclTensor failed";
+    TensorGuard src(src_raw);
+    TensorGuard dst(make_contig_tensor(shape, scratch.ptr, get_dtype(v->dtype())));
+    uint64_t ws = 0;
+    aclOpExecutor *exec = nullptr;
+    exec_aclnn(aclnnInplaceCopyGetWorkspaceSize(dst.t, src.t, &ws, &exec),
+               ws, exec, aclnnInplaceCopy, "InplaceCopy");
+    return scratch.ptr;
+}
+
+void cast_buffer(void *src_ptr, aclDataType src_dt, void *dst_ptr, aclDataType dst_dt,
+                 int64_t numel) {
+    std::vector<int64_t> shape{numel};
+    TensorGuard src(make_contig_tensor(shape, src_ptr, src_dt));
+    TensorGuard dst(make_contig_tensor(shape, dst_ptr, dst_dt));
+    uint64_t ws = 0;
+    aclOpExecutor *exec = nullptr;
+    exec_aclnn(aclnnCastGetWorkspaceSize(src.t, dst_dt, dst.t, &ws, &exec),
+               ws, exec, aclnnCast, "Cast");
+}
+
+void add_inplace(const std::vector<int64_t> &self_shape, void *self_ptr,
+                 const std::vector<int64_t> &other_shape, void *other_ptr,
+                 aclDataType dt) {
+    TensorGuard self_t(make_contig_tensor(self_shape, self_ptr, dt));
+    TensorGuard other_t(make_contig_tensor(other_shape, other_ptr, dt));
+    float one = 1.0f;
+    ScalarGuard alpha(aclCreateScalar(&one, ACL_FLOAT));
+    uint64_t ws = 0;
+    aclOpExecutor *exec = nullptr;
+    exec_aclnn(aclnnInplaceAddGetWorkspaceSize(self_t.t, other_t.t, alpha.s, &ws, &exec),
+               ws, exec, aclnnInplaceAdd, "InplaceAdd");
+}
+
+// Compute forward activation or activation derivative on flat contiguous buffers.
+// `pre_ptr` holds the pre-activation tensor (may alias `out_ptr` for forward).
+void run_activation_op(void *pre_ptr, void *up_ptr, void *out_ptr,
+                       int64_t numel, aclDataType dt, int act) {
+    std::vector<int64_t> shape{numel};
+    TensorGuard pre_t(make_contig_tensor(shape, pre_ptr, dt));
+    TensorGuard out_t(make_contig_tensor(shape, out_ptr, dt));
+    uint64_t ws = 0;
+    aclOpExecutor *exec = nullptr;
+
+    if (!up_ptr) {
+        if (act == Tile::Identity) {
+            if (pre_ptr != out_ptr) {
+                exec_aclnn(aclnnInplaceCopyGetWorkspaceSize(out_t.t, pre_t.t, &ws, &exec),
+                           ws, exec, aclnnInplaceCopy, "CopyIdentity");
+            }
+            return;
+        }
+        if (act == Tile::Relu) {
+            exec_aclnn(aclnnReluGetWorkspaceSize(pre_t.t, out_t.t, &ws, &exec),
+                       ws, exec, aclnnRelu, "Relu");
+            return;
+        }
+        if (act == Tile::Gelu) {
+            // approximate = 0 selects exact erf GELU matching CPU/CUDA TileContractionOp.
+            exec_aclnn(aclnnGeluV2GetWorkspaceSize(pre_t.t, /*approximate=*/0, out_t.t, &ws, &exec),
+                       ws, exec, aclnnGeluV2, "GeluV2");
+            return;
+        }
+        if (act == Tile::Silu) {
+            exec_aclnn(aclnnSiluGetWorkspaceSize(pre_t.t, out_t.t, &ws, &exec),
+                       ws, exec, aclnnSilu, "Silu");
+            return;
+        }
+        USER_ERROR << "tile_contraction(acl): unknown activation " << act;
+    }
+
+    TensorGuard up_t(make_contig_tensor(shape, up_ptr, dt));
+    if (act == Tile::Identity) {
+        if (up_ptr != out_ptr) {
+            exec_aclnn(aclnnInplaceCopyGetWorkspaceSize(out_t.t, up_t.t, &ws, &exec),
+                       ws, exec, aclnnInplaceCopy, "CopyUpstream");
+        }
+        return;
+    }
+    if (act == Tile::Relu) {
+        float slope = 0.0f;
+        ScalarGuard s(aclCreateScalar(&slope, ACL_FLOAT));
+        exec_aclnn(aclnnLeakyReluBackwardGetWorkspaceSize(
+                       up_t.t, pre_t.t, s.s, /*selfIsResult=*/false, out_t.t, &ws, &exec),
+                   ws, exec, aclnnLeakyReluBackward, "ReluBackward");
+        return;
+    }
+    if (act == Tile::Gelu) {
+        static char exact_mode[] = "none";
+        exec_aclnn(aclnnGeluBackwardV2GetWorkspaceSize(
+                       up_t.t, pre_t.t, exact_mode, out_t.t, &ws, &exec),
+                   ws, exec, aclnnGeluBackwardV2, "GeluBackwardV2");
+        return;
+    }
+    if (act == Tile::Silu) {
+        exec_aclnn(aclnnSiluBackwardGetWorkspaceSize(up_t.t, pre_t.t, out_t.t, &ws, &exec),
+                   ws, exec, aclnnSiluBackward, "SiluBackward");
+        return;
+    }
+    USER_ERROR << "tile_contraction(acl): unknown activation backward " << act;
+}
+
+// Build device int64[G] cumulative end-offset tensor from offsets[G+1].
+void *prepare_group_list_i64(Var *offsets, int64_t groups,
+                             ScopedDeviceScratch &contig_scratch,
+                             ScopedDeviceScratch &i64_scratch,
+                             Allocator *alloc) {
+    void *off_ptr = ensure_contiguous(offsets, contig_scratch, alloc, "offsets");
+    if (offsets->dtype() == ns_int64) {
+        return static_cast<char *>(off_ptr) + sizeof(int64_t);
+    }
+    i64_scratch.init(alloc, static_cast<size_t>(groups) * sizeof(int64_t), "groupList_i64");
+    void *src_i32 = static_cast<char *>(off_ptr) + sizeof(int32_t);
+    cast_buffer(src_i32, ACL_INT32, i64_scratch.ptr, ACL_INT64, groups);
+    return i64_scratch.ptr;
+}
+
+int64_t map_gmm_act(int act) {
+    if (act == Tile::Relu) return 1; // GMM_ACT_TYPE_RELU
+    if (act == Tile::Gelu) return 3; // GMM_ACT_TYPE_GELU_ERR_FUNC
+    if (act == Tile::Silu) return 5; // GMM_ACT_TYPE_SILU
+    return 0;                        // GMM_ACT_TYPE_NONE
+}
+
+// Try executing aclnnGroupedMatmulV5 (or V4 fallback). Returns status without throwing
+// if `allow_fail` is true (e.g., probing optional fused actType support).
+aclnnStatus try_grouped_matmul(
+    aclTensor *x_t, aclTensor *w_t, aclTensor *bias_t,
+    aclTensor *group_list_t, aclTensor *out_t,
+    int64_t split_item, int64_t group_type, int64_t act_type,
+    bool allow_fail
+) {
+    const auto &syms = tile_acl_syms();
+    USER_CHECK((syms.gmm_v5_ws && syms.gmm_v5) || (syms.gmm_v4_ws && syms.gmm_v4))
+        << "tile_contraction(acl): aclnnGroupedMatmulV5/V4 not available in libopapi.so";
+
+    // aclDestroyTensorList destroys its member descriptors, so wrap in TensorListGuard.
+    aclTensor *x_arr[1] = {x_t};
+    aclTensor *w_arr[1] = {w_t};
+    aclTensor *o_arr[1] = {out_t};
+    TensorListGuard x_list(aclCreateTensorList(x_arr, 1));
+    TensorListGuard w_list(aclCreateTensorList(w_arr, 1));
+    TensorListGuard o_list(aclCreateTensorList(o_arr, 1));
+    TensorListGuard b_list;
+    if (bias_t) {
+        aclTensor *b_arr[1] = {bias_t};
+        b_list.list = aclCreateTensorList(b_arr, 1);
+    }
+
+    uint64_t ws = 0;
+    aclOpExecutor *exec = nullptr;
+    aclnnStatus st = ACL_ERROR_FAILURE;
+    GmmExecFn launcher = nullptr;
+    if (syms.gmm_v5_ws && syms.gmm_v5) {
+        st = syms.gmm_v5_ws(
+            x_list.list, w_list.list, b_list.list,
+            nullptr, nullptr, nullptr, nullptr, nullptr,
+            group_list_t, nullptr, nullptr, nullptr,
+            split_item, group_type, /*groupListType=*/0, act_type,
+            /*tuningConfigOptional=*/nullptr,
+            o_list.list, nullptr, nullptr, &ws, &exec);
+        launcher = syms.gmm_v5;
+    } else {
+        st = syms.gmm_v4_ws(
+            x_list.list, w_list.list, b_list.list,
+            nullptr, nullptr, nullptr, nullptr, nullptr,
+            group_list_t, nullptr, nullptr, nullptr,
+            split_item, group_type, /*groupListType=*/0, act_type,
+            o_list.list, nullptr, nullptr, &ws, &exec);
+        launcher = syms.gmm_v4;
+    }
+    if (st != ACL_SUCCESS) {
+        if (allow_fail) return st;
+        USER_ERROR << "tile_contraction(acl): aclnnGroupedMatmul GetWorkspaceSize failed: "
+                   << acl_error_to_string(st);
+    }
+    void *ws_ptr = ws > 0 ? mallocWorkSpace(ws) : nullptr;
+    aclnnStatus run_st = launcher(ws_ptr, ws, exec, aclstream);
+    if (run_st != ACL_SUCCESS) {
+        if (allow_fail) return run_st;
+        USER_ERROR << "tile_contraction(acl): aclnnGroupedMatmul launch failed: "
+                   << acl_error_to_string(run_st);
+    }
+    return ACL_SUCCESS;
+}
+
+} // namespace
+
+void exec_acl_tile_contraction(Op *op) {
+    auto *p = static_cast<Tile *>(op);
+    if (!p->y->num) return;
+
+    Allocator *alloc = runtime_executor().allocator;
+    for (auto *in : p->inputs()) {
+        ASSERT(in->mem_ptr || in->num == 0)
+            << "tile_contraction(acl): input not allocated: " << in;
+    }
+    if (!p->y->mem_ptr) {
+        INTERNAL_ASSERT(p->y->alloc(alloc))
+            << "tile_contraction(acl): output allocation failed";
+    }
+
+    const NanoString dt_ns = p->a->dtype();
+    const aclDataType dt = get_dtype(dt_ns);
+    const size_t elem_bytes = dt_ns.dsize();
+
+    // 1. ColumnSum: [m, n] -> [n]
+    if (p->mode == Tile::ColumnSum) {
+        if (p->m == 0) {
+            zero_device_buf(p->y->mem_ptr, static_cast<size_t>(p->y->size), "ColumnSum");
+            return;
+        }
+        ScopedDeviceScratch a_sc;
+        void *a_ptr = ensure_contiguous(p->a, a_sc, alloc, "ColumnSum.a");
+        TensorGuard a_t(make_contig_tensor({p->m, p->n}, a_ptr, dt));
+        TensorGuard y_t(make_contig_tensor({p->n}, p->y->mem_ptr, dt));
+        int64_t dim0 = 0;
+        IntArrayGuard dims(aclCreateIntArray(&dim0, 1));
+        uint64_t ws = 0;
+        aclOpExecutor *exec = nullptr;
+        exec_aclnn(aclnnReduceSumGetWorkspaceSize(a_t.t, dims.a, /*keepDim=*/false, dt, y_t.t, &ws, &exec),
+                   ws, exec, aclnnReduceSum, "ReduceSum");
+        return;
+    }
+
+    // 2. PackedSum: [m, n] + offsets[G+1] -> [G, n]
+    if (p->mode == Tile::PackedSum) {
+        if (p->m == 0) {
+            zero_device_buf(p->y->mem_ptr, static_cast<size_t>(p->y->size), "PackedSum");
+            return;
+        }
+        const auto &syms = tile_acl_syms();
+        ScopedDeviceScratch a_sc, off_sc;
+        void *a_ptr = ensure_contiguous(p->a, a_sc, alloc, "PackedSum.a");
+        void *off_ptr = ensure_contiguous(p->offsets, off_sc, alloc, "PackedSum.offsets");
+        const aclDataType off_dt = get_dtype(p->offsets->dtype());
+        void *end_ptr = static_cast<char *>(off_ptr) + p->offsets->dtype().dsize();
+
+        TensorGuard a_t(make_contig_tensor({p->m, p->n}, a_ptr, dt));
+        TensorGuard g_t(make_contig_tensor({p->groups}, end_ptr, off_dt));
+        TensorGuard y_t(make_contig_tensor({p->groups, p->n}, p->y->mem_ptr, dt));
+
+        uint64_t ws = 0;
+        aclOpExecutor *exec = nullptr;
+        if (syms.gbg_v2_ws && syms.gbg_v2) {
+            exec_aclnn(syms.gbg_v2_ws(a_t.t, g_t.t, /*groupIdxType=*/0, y_t.t, &ws, &exec),
+                       ws, exec, syms.gbg_v2, "GroupedBiasAddGradV2");
+        } else if (syms.gbg_ws && syms.gbg) {
+            exec_aclnn(syms.gbg_ws(a_t.t, g_t.t, y_t.t, &ws, &exec),
+                       ws, exec, syms.gbg, "GroupedBiasAddGrad");
+        } else {
+            USER_ERROR << "tile_contraction(acl): aclnnGroupedBiasAddGrad(V2) unavailable";
+        }
+        return;
+    }
+
+    // 3. WeightGrad: a[K, M]^T @ b[K, N] split along K by offsets[G+1] -> y[G, M, N]
+    if (p->mode == Tile::WeightGrad) {
+        if (p->k == 0) {
+            zero_device_buf(p->y->mem_ptr, static_cast<size_t>(p->y->size), "WeightGrad");
+            return;
+        }
+        ScopedDeviceScratch a_sc, b_sc, off_sc, gl_sc;
+        void *a_ptr = ensure_contiguous(p->a, a_sc, alloc, "WeightGrad.a");
+        void *b_ptr = ensure_contiguous(p->b, b_sc, alloc, "WeightGrad.b");
+        void *gl_ptr = prepare_group_list_i64(p->offsets, p->groups, off_sc, gl_sc, alloc);
+        TensorGuard gl_t(make_contig_tensor({p->groups}, gl_ptr, ACL_INT64));
+
+        // Try direct transposed view of a[K, M] -> [M, K] via strides {1, M} first.
+        aclTensor *x_t = make_trans2d_tensor({p->k, p->m}, a_ptr, dt);
+        aclTensor *w_t = make_contig_tensor({p->k, p->n}, b_ptr, dt);
+        aclTensor *o_t = make_contig_tensor({p->groups, p->m, p->n}, p->y->mem_ptr, dt);
+        aclnnStatus st = try_grouped_matmul(
+            x_t, w_t, nullptr, gl_t.t, o_t,
+            /*splitItem=*/3, /*groupType=*/2, /*actType=*/0, /*allow_fail=*/true);
+        if (st == ACL_SUCCESS) return;
+
+        // If transposed x descriptor is rejected for this dtype/SoC, materialize a^T cleanly.
+        ScopedDeviceScratch at_sc;
+        at_sc.init(alloc, static_cast<size_t>(p->m) * static_cast<size_t>(p->k) * elem_bytes, "WeightGrad.aT");
+        {
+            TensorGuard src_a(make_contig_tensor({p->k, p->m}, a_ptr, dt));
+            TensorGuard dst_at(make_contig_tensor({p->m, p->k}, at_sc.ptr, dt));
+            int64_t perm[2] = {1, 0};
+            IntArrayGuard dims(aclCreateIntArray(perm, 2));
+            uint64_t ws = 0;
+            aclOpExecutor *exec = nullptr;
+            exec_aclnn(aclnnPermuteGetWorkspaceSize(src_a.t, dims.a, dst_at.t, &ws, &exec),
+                       ws, exec, aclnnPermute, "PermuteWeightGradA");
+        }
+        aclTensor *x2_t = make_contig_tensor({p->m, p->k}, at_sc.ptr, dt);
+        aclTensor *w2_t = make_contig_tensor({p->k, p->n}, b_ptr, dt);
+        aclTensor *o2_t = make_contig_tensor({p->groups, p->m, p->n}, p->y->mem_ptr, dt);
+        try_grouped_matmul(
+            x2_t, w2_t, nullptr, gl_t.t, o2_t,
+            /*splitItem=*/3, /*groupType=*/2, /*actType=*/0, /*allow_fail=*/false);
+        return;
+    }
+
+    // 4. Packed MoE: a[M, K] @ op(b)[G, K, N] + optional bias[G, N] + optional epilogue/upstream -> y[M, N]
+    if (p->mode == Tile::Packed) {
+        ScopedDeviceScratch a_sc, b_sc, off_sc, gl_sc, bias_sc, bias32_sc, up_sc, bt_sc;
+        void *a_ptr = ensure_contiguous(p->a, a_sc, alloc, "Packed.a");
+        void *b_ptr = ensure_contiguous(p->b, b_sc, alloc, "Packed.b");
+        void *gl_ptr = prepare_group_list_i64(p->offsets, p->groups, off_sc, gl_sc, alloc);
+        void *bias_ptr = ensure_contiguous(p->bias, bias_sc, alloc, "Packed.bias");
+        void *up_ptr = ensure_contiguous(p->upstream, up_sc, alloc, "Packed.upstream");
+        TensorGuard gl_t(make_contig_tensor({p->groups}, gl_ptr, ACL_INT64));
+
+        // CANN GroupedMatmulV5/V4 requires FLOAT32 bias when inputs are BFLOAT16.
+        aclDataType gmm_bias_dt = dt;
+        void *gmm_bias_ptr = bias_ptr;
+        if (bias_ptr && dt == ACL_BF16) {
+            bias32_sc.init(alloc, static_cast<size_t>(p->groups) * p->n * sizeof(float), "Packed.bias32");
+            cast_buffer(bias_ptr, ACL_BF16, bias32_sc.ptr, ACL_FLOAT, p->groups * p->n);
+            gmm_bias_ptr = bias32_sc.ptr;
+            gmm_bias_dt = ACL_FLOAT;
+        }
+        auto make_bias_desc = [&]() -> aclTensor * {
+            return gmm_bias_ptr ? make_contig_tensor({p->groups, p->n}, gmm_bias_ptr, gmm_bias_dt) : nullptr;
+        };
+
+        auto make_w_desc = [&]() -> aclTensor * {
+            if (!p->tb) return make_contig_tensor({p->groups, p->k, p->n}, b_ptr, dt);
+            if (bt_sc.ptr) return make_contig_tensor({p->groups, p->k, p->n}, bt_sc.ptr, dt);
+            return make_trans2d_tensor({p->groups, p->n, p->k}, b_ptr, dt);
+        };
+        auto materialize_bt = [&]() {
+            if (!p->tb || bt_sc.ptr) return;
+            bt_sc.init(alloc, static_cast<size_t>(p->groups) * p->k * p->n * elem_bytes, "Packed.bT");
+            TensorGuard src_b(make_contig_tensor({p->groups, p->n, p->k}, b_ptr, dt));
+            TensorGuard dst_b(make_contig_tensor({p->groups, p->k, p->n}, bt_sc.ptr, dt));
+            int64_t perm[3] = {0, 2, 1};
+            IntArrayGuard dims(aclCreateIntArray(perm, 3));
+            uint64_t ws = 0;
+            aclOpExecutor *exec = nullptr;
+            exec_aclnn(aclnnPermuteGetWorkspaceSize(src_b.t, dims.a, dst_b.t, &ws, &exec),
+                       ws, exec, aclnnPermute, "PermutePackedW");
+        };
+
+        // Direct single-launch fused Cube fast path when forward with no FP16/BF16 widening needed
+        // (or no bias+nonlinear epilogue). Note: probe fused actType cleanly; fallback to pre + epilogue if unsupported.
+        const bool can_try_fused_act = !up_ptr && (p->act == Tile::Identity || dt == ACL_FLOAT);
+        if (can_try_fused_act && p->k > 0) {
+            aclTensor *x_t = make_contig_tensor({p->m, p->k}, a_ptr, dt);
+            aclTensor *w_t = make_w_desc();
+            aclTensor *b_t = make_bias_desc();
+            aclTensor *o_t = make_contig_tensor({p->m, p->n}, p->y->mem_ptr, dt);
+            aclnnStatus st = try_grouped_matmul(
+                x_t, w_t, b_t, gl_t.t, o_t,
+                /*splitItem=*/3, /*groupType=*/0, map_gmm_act(p->act), /*allow_fail=*/true);
+            if (st == ACL_SUCCESS) return;
+            // Retry once with materialized b^T if tb=true and act==Identity
+            if (p->tb && p->act == Tile::Identity) {
+                materialize_bt();
+                aclTensor *x2_t = make_contig_tensor({p->m, p->k}, a_ptr, dt);
+                aclTensor *w2_t = make_w_desc();
+                aclTensor *b2_t = make_bias_desc();
+                aclTensor *o2_t = make_contig_tensor({p->m, p->n}, p->y->mem_ptr, dt);
+                if (try_grouped_matmul(x2_t, w2_t, b2_t, gl_t.t, o2_t, 3, 0, 0, true) == ACL_SUCCESS)
+                    return;
+            }
+        }
+
+        // General path: compute pre = A_g @ W_g (+ bias_g) into pre_buf, then run epilogue/bwd.
+        const int64_t total = p->m * p->n;
+        ScopedDeviceScratch pre_sc;
+        void *pre_ptr = p->y->mem_ptr;
+        if (up_ptr && p->y->mem_ptr == up_ptr) {
+            pre_sc.init(alloc, static_cast<size_t>(total) * elem_bytes, "Packed.pre");
+            pre_ptr = pre_sc.ptr;
+        }
+        if (p->k == 0) {
+            zero_device_buf(pre_ptr, static_cast<size_t>(total) * elem_bytes, "Packed.k0");
+            if (bias_ptr) {
+                // Degenerate k=0 with bias: copy each group's bias rows via grouped matmul with 0-k fallback not needed;
+                // use a 1-element dummy K=1 of zeros if needed, or copy via bias expansion.
+                ScopedDeviceScratch dummy_a, dummy_w;
+                dummy_a.init(alloc, static_cast<size_t>(p->m) * elem_bytes, "Packed.k0.a");
+                dummy_w.init(alloc, static_cast<size_t>(p->groups) * p->n * elem_bytes, "Packed.k0.w");
+                zero_device_buf(dummy_a.ptr, static_cast<size_t>(p->m) * elem_bytes, "Packed.k0.a");
+                zero_device_buf(dummy_w.ptr, static_cast<size_t>(p->groups) * p->n * elem_bytes, "Packed.k0.w");
+                aclTensor *x_t = make_contig_tensor({p->m, 1}, dummy_a.ptr, dt);
+                aclTensor *w_t = make_contig_tensor({p->groups, 1, p->n}, dummy_w.ptr, dt);
+                aclTensor *b_t = make_bias_desc();
+                aclTensor *o_t = make_contig_tensor({p->m, p->n}, pre_ptr, dt);
+                try_grouped_matmul(x_t, w_t, b_t, gl_t.t, o_t, 3, 0, 0, false);
+            }
+        } else {
+            aclTensor *x_t = make_contig_tensor({p->m, p->k}, a_ptr, dt);
+            aclTensor *w_t = make_w_desc();
+            aclTensor *b_t = make_bias_desc();
+            aclTensor *o_t = make_contig_tensor({p->m, p->n}, pre_ptr, dt);
+            aclnnStatus st = try_grouped_matmul(x_t, w_t, b_t, gl_t.t, o_t, 3, 0, 0, true);
+            if (st != ACL_SUCCESS) {
+                materialize_bt();
+                aclTensor *x2_t = make_contig_tensor({p->m, p->k}, a_ptr, dt);
+                aclTensor *w2_t = make_w_desc();
+                aclTensor *b2_t = make_bias_desc();
+                aclTensor *o2_t = make_contig_tensor({p->m, p->n}, pre_ptr, dt);
+                try_grouped_matmul(x2_t, w2_t, b2_t, gl_t.t, o2_t, 3, 0, 0, false);
+            }
+        }
+
+        if (p->act == Tile::Identity && !up_ptr) {
+            if (pre_ptr != p->y->mem_ptr) {
+                run_activation_op(pre_ptr, nullptr, p->y->mem_ptr, total, dt, Tile::Identity);
+            }
+            return;
+        }
+        if (dt == ACL_FLOAT) {
+            run_activation_op(pre_ptr, up_ptr, p->y->mem_ptr, total, ACL_FLOAT, p->act);
+        } else {
+            // Keep nonlinear epilogue & derivative in FP32 matching CPU/CUDA semantics.
+            ScopedDeviceScratch pre32, up32, out32;
+            const size_t f32_bytes = static_cast<size_t>(total) * sizeof(float);
+            pre32.init(alloc, f32_bytes, "Packed.pre32");
+            out32.init(alloc, f32_bytes, "Packed.out32");
+            cast_buffer(pre_ptr, dt, pre32.ptr, ACL_FLOAT, total);
+            if (up_ptr) {
+                up32.init(alloc, f32_bytes, "Packed.up32");
+                cast_buffer(up_ptr, dt, up32.ptr, ACL_FLOAT, total);
+            }
+            run_activation_op(pre32.ptr, up32.ptr, out32.ptr, total, ACL_FLOAT, p->act);
+            cast_buffer(out32.ptr, ACL_FLOAT, p->y->mem_ptr, dt, total);
+        }
+        return;
+    }
+
+    // 5. Dense: [B?, M, K] @ [B?, K, N] + optional bias[N] + optional residual + optional act/upstream
+    USER_CHECK(p->mode == Tile::Dense);
+    acl_check_fp32_cube(/*cube_math_type=*/0, dt_ns, "tile_contraction");
+    ScopedDeviceScratch a_sc, b_sc, bias_sc, res_sc, up_sc;
+    void *a_ptr = ensure_contiguous(p->a, a_sc, alloc, "Dense.a");
+    void *b_ptr = ensure_contiguous(p->b, b_sc, alloc, "Dense.b");
+    void *bias_ptr = ensure_contiguous(p->bias, bias_sc, alloc, "Dense.bias");
+    void *res_ptr = ensure_contiguous(p->residual, res_sc, alloc, "Dense.residual");
+    void *up_ptr = ensure_contiguous(p->upstream, up_sc, alloc, "Dense.upstream");
+
+    const bool batched = (p->a->shape.size() == 3);
+    const std::vector<int64_t> out_shape = batched
+        ? std::vector<int64_t>{p->groups, p->m, p->n}
+        : std::vector<int64_t>{p->m, p->n};
+    const int64_t total = p->groups * p->m * p->n;
+
+    const bool has_epilogue = (bias_ptr != nullptr) || (res_ptr != nullptr)
+                              || (p->act != Tile::Identity) || (up_ptr != nullptr);
+    void *pre_ptr = p->y->mem_ptr;
+    ScopedDeviceScratch pre_sc;
+    if (has_epilogue && (pre_ptr == res_ptr || pre_ptr == up_ptr)) {
+        pre_sc.init(alloc, static_cast<size_t>(total) * elem_bytes, "Dense.pre");
+        pre_ptr = pre_sc.ptr;
+    }
+
+    ScopedDeviceScratch pre32;
+    bool pre32_ready = false;
+    if (p->k == 0) {
+        if (has_epilogue && dt != ACL_FLOAT) {
+            pre32.init(alloc, static_cast<size_t>(total) * sizeof(float), "Dense.pre32");
+            zero_device_buf(pre32.ptr, static_cast<size_t>(total) * sizeof(float), "Dense.k0.f32");
+            pre32_ready = true;
+        } else {
+            zero_device_buf(pre_ptr, static_cast<size_t>(total) * elem_bytes, "Dense.k0");
+        }
+    } else {
+        std::vector<int64_t> a_phys = batched
+            ? std::vector<int64_t>{p->groups, p->ta ? p->k : p->m, p->ta ? p->m : p->k}
+            : std::vector<int64_t>{p->ta ? p->k : p->m, p->ta ? p->m : p->k};
+        std::vector<int64_t> b_phys = batched
+            ? std::vector<int64_t>{p->groups, p->tb ? p->n : p->k, p->tb ? p->k : p->n}
+            : std::vector<int64_t>{p->tb ? p->n : p->k, p->tb ? p->k : p->n};
+        TensorGuard a_t(p->ta ? make_trans2d_tensor(a_phys, a_ptr, dt) : make_contig_tensor(a_phys, a_ptr, dt));
+        TensorGuard b_t(p->tb ? make_trans2d_tensor(b_phys, b_ptr, dt) : make_contig_tensor(b_phys, b_ptr, dt));
+
+        // When half/bf16 has a fused epilogue, accumulate directly to FP32 output
+        // from Cube L0C FixPipe (no intermediate BF16 rounding before bias/res/ReLU).
+        if (has_epilogue && dt != ACL_FLOAT) {
+            pre32.init(alloc, static_cast<size_t>(total) * sizeof(float), "Dense.pre32");
+            TensorGuard o32_t(make_contig_tensor(out_shape, pre32.ptr, ACL_FLOAT));
+            uint64_t ws = 0;
+            aclOpExecutor *exec = nullptr;
+            aclnnStatus st = batched
+                ? aclnnBatchMatMulGetWorkspaceSize(a_t.t, b_t.t, o32_t.t, /*cubeMathType=*/0, &ws, &exec)
+                : aclnnMatmulGetWorkspaceSize(a_t.t, b_t.t, o32_t.t, /*cubeMathType=*/0, &ws, &exec);
+            if (st == ACL_SUCCESS) {
+                exec_aclnn(st, ws, exec, batched ? aclnnBatchMatMul : aclnnMatmul, "MatmulF32Out");
+                pre32_ready = true;
+            }
+        }
+        if (!pre32_ready) {
+            TensorGuard o_t(make_contig_tensor(out_shape, pre_ptr, dt));
+            uint64_t ws = 0;
+            aclOpExecutor *exec = nullptr;
+            if (batched) {
+                exec_aclnn(aclnnBatchMatMulGetWorkspaceSize(a_t.t, b_t.t, o_t.t, /*cubeMathType=*/0, &ws, &exec),
+                           ws, exec, aclnnBatchMatMul, "BatchMatMul");
+            } else {
+                exec_aclnn(aclnnMatmulGetWorkspaceSize(a_t.t, b_t.t, o_t.t, /*cubeMathType=*/0, &ws, &exec),
+                           ws, exec, aclnnMatmul, "Matmul");
+            }
+        }
+    }
+
+    if (!has_epilogue) return;
+
+    if (dt == ACL_FLOAT) {
+        if (bias_ptr) add_inplace(out_shape, pre_ptr, {p->n}, bias_ptr, ACL_FLOAT);
+        if (res_ptr)  add_inplace(out_shape, pre_ptr, out_shape, res_ptr, ACL_FLOAT);
+        run_activation_op(pre_ptr, up_ptr, p->y->mem_ptr, total, ACL_FLOAT, p->act);
+    } else {
+        ScopedDeviceScratch bias32, res32, up32, out32;
+        const size_t f32_bytes = static_cast<size_t>(total) * sizeof(float);
+        if (!pre32_ready) {
+            if (!pre32.ptr) pre32.init(alloc, f32_bytes, "Dense.pre32");
+            cast_buffer(pre_ptr, dt, pre32.ptr, ACL_FLOAT, total);
+        }
+        if (bias_ptr) {
+            bias32.init(alloc, static_cast<size_t>(p->n) * sizeof(float), "Dense.bias32");
+            cast_buffer(bias_ptr, dt, bias32.ptr, ACL_FLOAT, p->n);
+            add_inplace(out_shape, pre32.ptr, {p->n}, bias32.ptr, ACL_FLOAT);
+        }
+        if (res_ptr) {
+            res32.init(alloc, f32_bytes, "Dense.res32");
+            cast_buffer(res_ptr, dt, res32.ptr, ACL_FLOAT, total);
+            add_inplace(out_shape, pre32.ptr, out_shape, res32.ptr, ACL_FLOAT);
+        }
+        if (p->act == Tile::Identity && !up_ptr) {
+            cast_buffer(pre32.ptr, ACL_FLOAT, p->y->mem_ptr, dt, total);
+        } else {
+            out32.init(alloc, f32_bytes, "Dense.out32");
+            if (up_ptr) {
+                up32.init(alloc, f32_bytes, "Dense.up32");
+                cast_buffer(up_ptr, dt, up32.ptr, ACL_FLOAT, total);
+            }
+            run_activation_op(pre32.ptr, up32.ptr, out32.ptr, total, ACL_FLOAT, p->act);
+            cast_buffer(out32.ptr, ACL_FLOAT, p->y->mem_ptr, dt, total);
+        }
+    }
+}
+
+} // namespace jittor

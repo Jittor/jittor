@@ -185,20 +185,53 @@ def _native_function_for(name, head_dim, dtype):
     return None
 
 
+_FAST_NATIVE_CACHE = {}
+_TENSOR_FRONTEND = None
+
+
 def _call_native(name, *args, **kwargs):
+    global _TENSOR_FRONTEND
     if _native_function is _DEFAULT_NATIVE_FUNCTION:
-        head_dim, dtype = _infer_native_capability(args)
-        fn = _native_function_for(name, head_dim, dtype)
+        fn = None
+        if _flashattn_jittor is not None and args:
+            first = args[0]
+            shape = getattr(first, "shape", None)
+            if shape:
+                tok_fn = getattr(_flashattn_jittor, "backend_cache_token", None)
+                tok = tok_fn() if tok_fn is not None else None
+                if tok is not None:
+                    ckey = (name, int(shape[-1]), getattr(first, "dtype", None))
+                    entry = _FAST_NATIVE_CACHE.get(ckey)
+                    if entry is not None and entry[0] == tok:
+                        fn = entry[1]
+                    else:
+                        head_dim, dtype = _infer_native_capability(args)
+                        fn = _native_function_for(name, head_dim, dtype)
+                        tok2 = tok_fn()
+                        if tok2 is not None:
+                            if len(_FAST_NATIVE_CACHE) > 64:
+                                _FAST_NATIVE_CACHE.clear()
+                            _FAST_NATIVE_CACHE[ckey] = (tok2, fn)
+                else:
+                    head_dim, dtype = _infer_native_capability(args)
+                    fn = _native_function_for(name, head_dim, dtype)
+            else:
+                fn = _native_function(name)
+        else:
+            head_dim, dtype = _infer_native_capability(args)
+            fn = _native_function_for(name, head_dim, dtype)
     else:
         fn = _native_function(name)
     if fn is None:
         return None
     if args and isinstance(args[0], torch.Tensor):
-        from jittor.compat.torch.frontend import tensor_frontend
-
+        tf = _TENSOR_FRONTEND
+        if tf is None:
+            from jittor.compat.torch.frontend import tensor_frontend as tf
+            _TENSOR_FRONTEND = tf
         # Extension factories must publish Torch tensors at this public API
         # boundary, including calls made outside a Module.forward scope.
-        with tensor_frontend(torch.Tensor, like=args[0], default_placement=False):
+        with tf(torch.Tensor, like=args[0], default_placement=False):
             out = fn(*args, **kwargs)
     else:
         out = fn(*args, **kwargs)
@@ -224,46 +257,6 @@ def flashattn_jittor_last_error():
 
 def is_flashattn_jittor_available():
     return _flashattn_jittor is not None and _flashattn_jittor.is_available()
-
-
-_CU_SEQLENS_CACHE = {}
-
-
-def _to_int_list(cu_seqlens):
-    """cu_seqlens [B+1] (prefix-sums) -> python int segment-length list [B].
-
-    Read through a *copy*. The shim's ``.tolist()`` moves the tensor it is called
-    on into host memory and leaves it there: ``location()`` becomes "cpu" while
-    ``device_id`` keeps claiming the accelerator, and ``dispatch_context``
-    compares that metadata, so nothing rejects the host pointer that a later
-    device op is then handed. On the caller's own ``cu_seqlens`` that parks it
-    under every later consumer -- a latent illegal address, observed on the rank
-    whose device is not the process default. The copy is what gets parked.
-    """
-    if isinstance(cu_seqlens, torch.Tensor):
-        ver_fn = getattr(cu_seqlens, "_autograd_version", None)
-        ver = ver_fn() if callable(ver_fn) else -1
-        if ver >= 0:
-            cid = id(cu_seqlens)
-            shape = tuple(int(d) for d in cu_seqlens.shape)
-            entry = _CU_SEQLENS_CACHE.get(cid)
-            if entry is not None and entry[0] is cu_seqlens and entry[1] == ver and entry[2] == shape:
-                return entry[3]
-        source = cu_seqlens
-        try:
-            if not bool(source.is_cpu):
-                source = source.clone()
-        except BaseException:  # noqa: BLE001
-            pass
-        vals = [int(x) for x in source.reshape(-1).tolist()]
-        res = [vals[i + 1] - vals[i] for i in range(len(vals) - 1)]
-        if ver >= 0:
-            if len(_CU_SEQLENS_CACHE) >= 32:
-                _CU_SEQLENS_CACHE.clear()
-            _CU_SEQLENS_CACHE[id(cu_seqlens)] = (cu_seqlens, ver, tuple(int(d) for d in cu_seqlens.shape), res)
-        return res
-    vals = [int(x) for x in cu_seqlens]
-    return [vals[i + 1] - vals[i] for i in range(len(vals) - 1)]
 
 
 def _sdpa_segment(q, k, v, causal, softmax_scale, dropout_p):
@@ -293,6 +286,11 @@ def _sdpa_segment(q, k, v, causal, softmax_scale, dropout_p):
         return FusedInferAttentionACL(
             h_q, h_kv, scale, layout="BSND", sparse_mode=0,
         )(q4, k4, v4).squeeze(0)
+    lq = int(q.shape[0])
+    lk = int(k.shape[0])
+    if lq == 0 or lk == 0:
+        return _zero_with_grad_deps(
+            (lq, int(q.shape[1]), int(v.shape[2])), q.dtype, q.device, q, k, v)
     use_gqa = False
     if q.shape[1] != k.shape[1]:
         if k.shape[1] == 0 or q.shape[1] % k.shape[1]:
@@ -303,6 +301,26 @@ def _sdpa_segment(q, k, v, causal, softmax_scale, dropout_p):
             repeats = q.shape[1] // k.shape[1]
             k = k.repeat_interleave(repeats, dim=1)
             v = v.repeat_interleave(repeats, dim=1)
+    # FlashAttention 2.x aligns causal masks to the bottom-right corner:
+    # row i attends to col j <= i + (Lk - Lq). For Lq > Lk, leading (Lq - Lk)
+    # rows have no valid keys and output exact zeros.
+    if bool(causal) and lq != lk:
+        if lq > lk:
+            pad = lq - lk
+            tail = _sdpa_segment(q[pad:], k, v, True, softmax_scale, dropout_p)
+            zeros = _zero_with_grad_deps(
+                (pad, int(q.shape[1]), int(v.shape[2])), q.dtype, q.device, q[:pad])
+            return torch.cat([zeros, tail], dim=0)
+        q_idx = torch.arange(lq, device=q.device).unsqueeze(1)
+        k_idx = torch.arange(lk, device=q.device).unsqueeze(0)
+        br_mask = (k_idx <= (q_idx + (lk - lq))).unsqueeze(0).unsqueeze(0)
+        qh = q.permute(1, 0, 2).unsqueeze(0)
+        kh = k.permute(1, 0, 2).unsqueeze(0)
+        vh = v.permute(1, 0, 2).unsqueeze(0)
+        oh = F.scaled_dot_product_attention(
+            qh, kh, vh, attn_mask=br_mask, dropout_p=dropout_p,
+            is_causal=False, scale=softmax_scale, enable_gqa=use_gqa)
+        return oh.squeeze(0).permute(1, 0, 2)
     qh = q.permute(1, 0, 2).unsqueeze(0)   # [1,H,Lq,Cq]
     kh = k.permute(1, 0, 2).unsqueeze(0)   # [1,H,Lk,C]
     vh = v.permute(1, 0, 2).unsqueeze(0)   # [1,H,Lk,Cv]
@@ -312,19 +330,121 @@ def _sdpa_segment(q, k, v, causal, softmax_scale, dropout_p):
     return oh.squeeze(0).permute(1, 0, 2)  # [Lq,H,Cv]
 
 
+def _zero_with_grad_deps(shape, dtype, device, *deps):
+    """Return an exact zero tensor that preserves zero-grad edges without FP16 overflow."""
+    out = torch.zeros(shape, dtype=dtype, device=device)
+    if torch.is_grad_enabled():
+        zero_dep = None
+        for dep in deps:
+            if isinstance(dep, torch.Tensor) and dep.requires_grad:
+                # Summing a 0-element float32 slice is mathematically 0 regardless of
+                # input magnitude (never overflows FP16/BF16) while preserving autograd.
+                z = dep.reshape(-1)[:0].float().sum()
+                zero_dep = z if zero_dep is None else (zero_dep + z)
+        if zero_dep is not None:
+            out = out + zero_dep.to(dtype=dtype)
+    return out
+
+
+def _read_cu_seqlens_prefix(cu_seqlens, total_tokens, max_seqlen, name):
+    """Read and validate a 1D cumulative sequence-length prefix array."""
+    if isinstance(cu_seqlens, torch.Tensor):
+        if cu_seqlens.ndim != 1:
+            raise ValueError(f"{name} must be 1D, got ndim={cu_seqlens.ndim}")
+        source = cu_seqlens
+        try:
+            if not bool(source.is_cpu):
+                source = source.clone()
+        except BaseException:  # noqa: BLE001
+            pass
+        vals = [int(x) for x in source.reshape(-1).tolist()]
+    else:
+        vals = [int(x) for x in cu_seqlens]
+    if len(vals) < 1:
+        raise ValueError(f"{name} must have length >= 1")
+    if vals[0] != 0:
+        raise ValueError(f"{name} must start at 0, got {vals[0]}")
+    if max_seqlen is not None and int(max_seqlen) < 0:
+        raise ValueError(f"{name} max_seqlen must be non-negative, got {max_seqlen}")
+    seqlens = []
+    max_s = int(max_seqlen) if max_seqlen is not None else None
+    for i in range(len(vals) - 1):
+        start, end = vals[i], vals[i + 1]
+        if end < start:
+            raise ValueError(f"{name} must be monotonically non-decreasing: {start} > {end}")
+        if end > total_tokens:
+            raise ValueError(f"{name} offset {end} exceeds total tokens {total_tokens}")
+        seg = end - start
+        if max_s is not None and seg > max_s:
+            raise ValueError(f"{name} segment length {seg} exceeds max_seqlen {max_s}")
+        seqlens.append(seg)
+    return vals[-1], seqlens
+
+
 def _varlen_core(q, k, v, cu_seqlens_q, cu_seqlens_k, causal, softmax_scale,
-                 dropout_p):
-    """Per-segment SDPA over packed [total,H,C] var-len tensors -> [total,H,Cv]."""
-    q_seqlen = _to_int_list(cu_seqlens_q)
-    kv_seqlen = q_seqlen if cu_seqlens_k is cu_seqlens_q else _to_int_list(cu_seqlens_k)
-    assert len(q_seqlen) == len(kv_seqlen), \
-        f"cu_seqlens batch mismatch: {len(q_seqlen)} vs {len(kv_seqlen)}"
-    if len(q_seqlen) == 1:
-        ql, kl = q_seqlen[0], kv_seqlen[0]
-        q0 = q if ql == int(q.shape[0]) else q[:ql]
-        k0 = k if kl == int(k.shape[0]) else k[:kl]
-        v0 = v if kl == int(v.shape[0]) else v[:kl]
-        return _sdpa_segment(q0, k0, v0, causal, softmax_scale, dropout_p)
+                 dropout_p, max_seqlen_q=None, max_seqlen_k=None):
+    """Packed [total,H,C] var-len attention -> [total,H,Cv].
+
+    Validates ``cu_seqlens`` prefixes and unused-tail semantics consistently
+    with the compiled FlashAttention bridges before routing to native cuDNN
+    varlen or per-segment SDPA fallback.
+    """
+    total_q = int(q.shape[0])
+    total_k = int(k.shape[0])
+    if int(v.shape[0]) != total_k:
+        raise ValueError(f"k/v total length mismatch: {total_k} vs {int(v.shape[0])}")
+    used_q, q_seqlen = _read_cu_seqlens_prefix(cu_seqlens_q, total_q, max_seqlen_q, "cu_seqlens_q")
+    if cu_seqlens_k is cu_seqlens_q and total_k == total_q and max_seqlen_k == max_seqlen_q:
+        used_k, kv_seqlen = used_q, q_seqlen
+    else:
+        used_k, kv_seqlen = _read_cu_seqlens_prefix(cu_seqlens_k, total_k, max_seqlen_k, "cu_seqlens_k")
+    if len(q_seqlen) != len(kv_seqlen):
+        raise ValueError(f"cu_seqlens batch mismatch: {len(q_seqlen)} vs {len(kv_seqlen)}")
+    if (len(q_seqlen) == 0 or total_q == 0 or total_k == 0
+            or int(q.shape[1]) == 0 or used_q == 0 or used_k == 0
+            or (max_seqlen_q is not None and int(max_seqlen_q) == 0)
+            or (max_seqlen_k is not None and int(max_seqlen_k) == 0)):
+        return _zero_with_grad_deps(
+            (total_q, int(q.shape[1]), int(v.shape[2])), q.dtype, q.device, q, k, v)
+    # cuDNN varlen uses top-left causal alignment whereas FlashAttention uses
+    # bottom-right alignment; only route causal calls when segments are
+    # guaranteed symmetric (Lq == Lk per segment) and there is no unused tail.
+    causal_symmetric = (
+        not bool(causal)
+        or (q_seqlen == kv_seqlen and max_seqlen_q is not None
+            and max_seqlen_k is not None and int(max_seqlen_q) == int(max_seqlen_k))
+    )
+    if (causal_symmetric
+            and used_q == total_q and used_k == total_k
+            and max_seqlen_q is not None and max_seqlen_k is not None
+            and int(max_seqlen_q) > 0 and int(max_seqlen_k) > 0
+            and (dropout_p is None or float(dropout_p) == 0.0)
+            and isinstance(q, torch.Tensor) and isinstance(k, torch.Tensor)
+            and isinstance(v, torch.Tensor)
+            and isinstance(cu_seqlens_q, torch.Tensor)
+            and isinstance(cu_seqlens_k, torch.Tensor)
+            and q.ndim == 3 and k.ndim == 3 and v.ndim == 3
+            and not (torch.is_grad_enabled() and (q.requires_grad or k.requires_grad or v.requires_grad))):
+        import jittor as jt
+        if (getattr(jt.flags, "use_cuda", 0)
+                and not bool(getattr(getattr(jt, "compiler", None), "has_acl", False))
+                and str(q.dtype) in ("bfloat16", "float16", "torch.bfloat16", "torch.float16")
+                and k.dtype == q.dtype and v.dtype == q.dtype):
+            try:
+                from jittor.nn.attention import varlen_scaled_dot_product_attention as _jt_varlen_sdpa
+                out = _jt_varlen_sdpa(
+                    q, k, v,
+                    cu_seqlens_q=cu_seqlens_q,
+                    cu_seqlens_kv=cu_seqlens_k,
+                    max_seqlen_q=int(max_seqlen_q),
+                    max_seqlen_kv=int(max_seqlen_k),
+                    scale=softmax_scale,
+                    is_causal=bool(causal),
+                )
+                if out is not None:
+                    return out
+            except (NotImplementedError, RuntimeError):
+                pass
     outs = []
     qs = ks = 0
     for ql, kl in zip(q_seqlen, kv_seqlen):
@@ -333,8 +453,10 @@ def _varlen_core(q, k, v, cu_seqlens_q, cu_seqlens_k, causal, softmax_scale,
             softmax_scale, dropout_p))
         qs += ql
         ks += kl
-    if not outs:
-        return torch.zeros((0, q.shape[1], v.shape[2]), dtype=q.dtype, device=q.device)
+    if used_q < total_q:
+        outs.append(_zero_with_grad_deps(
+            (total_q - used_q, int(q.shape[1]), int(v.shape[2])),
+            q.dtype, q.device, q[used_q:], k[used_k:], v[used_k:]))
     if len(outs) == 1:
         return outs[0]
     return torch.cat(outs, dim=0)
@@ -354,7 +476,8 @@ def flash_attn_varlen_func(q, k, v, cu_seqlens_q, cu_seqlens_k,
     if out is not None:
         return out
     return _varlen_core(
-        q, k, v, cu_seqlens_q, cu_seqlens_k, causal, softmax_scale, dropout_p)
+        q, k, v, cu_seqlens_q, cu_seqlens_k, causal, softmax_scale, dropout_p,
+        max_seqlen_q=max_seqlen_q, max_seqlen_k=max_seqlen_k)
 
 
 def flash_attn_varlen_qkvpacked_func(qkv, cu_seqlens, max_seqlen,
@@ -370,7 +493,8 @@ def flash_attn_varlen_qkvpacked_func(qkv, cu_seqlens, max_seqlen,
     k = qkv[:, 1]
     v = qkv[:, 2]
     return _varlen_core(
-        q, k, v, cu_seqlens, cu_seqlens, causal, softmax_scale, dropout_p)
+        q, k, v, cu_seqlens, cu_seqlens, causal, softmax_scale, dropout_p,
+        max_seqlen_q=max_seqlen, max_seqlen_k=max_seqlen)
 
 
 def flash_attn_varlen_kvpacked_func(q, kv, cu_seqlens_q, cu_seqlens_k,
@@ -387,7 +511,8 @@ def flash_attn_varlen_kvpacked_func(q, kv, cu_seqlens_q, cu_seqlens_k,
     k = kv[:, 0]
     v = kv[:, 1]
     return _varlen_core(
-        q, k, v, cu_seqlens_q, cu_seqlens_k, causal, softmax_scale, dropout_p)
+        q, k, v, cu_seqlens_q, cu_seqlens_k, causal, softmax_scale, dropout_p,
+        max_seqlen_q=max_seqlen_q, max_seqlen_k=max_seqlen_k)
 
 
 # ------------------------------------------------------------------ dense API

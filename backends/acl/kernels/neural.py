@@ -16,7 +16,7 @@ from .ops.matmul_op import LinearBiasACL, MatmulACL, mapped_matmul
 from .ops.upsample_op import UpsampleNearest2dACL, UpsampleBicubic2dACL, UpsampleBilinear2dACL
 from .ops.relu_op import ReLUACL, LeakyReLUACL
 from .ops.silu_op import SiLUACL, SwishACL, SwiGluACL
-from .ops.softmax_op import LogSoftmaxACL, SoftmaxACL
+from .ops.softmax_op import LogSoftmaxACL, SoftmaxACL, ScaledMaskedSoftmaxACL
 from .ops.pool_op import PoolACL, AdaptiveAvgPool2dACL, Avgpool3dACL, Maxpool3dACL
 from .ops.rope_op import RotaryPositionEmbeddingACL
 
@@ -1151,3 +1151,19 @@ def logsumexp_acl(x, dim, keepdim=False):
         seen.add(di)
         norm_dims.append(di)
     return _lazy_op('pointwise_op', 'LogSumExpACL').apply(x, norm_dims, bool(keepdim))
+
+
+def scaled_masked_softmax_acl(x, mask=None, scale=1.0, fixed_triu_mask=False):
+    """Native CANN aclnnScaledMaskedSoftmax for 4D attention scores [B, H, S, S]."""
+    if (
+        not isinstance(x, jt.Var)
+        or x.ndim != 4
+        or not _dtype_in(x, _F16_F32_BF16)
+        or (_dtype_in(x, ("bfloat16",)) and not supports_bfloat16())
+    ):
+        return None
+    if mask is not None and (not isinstance(mask, jt.Var) or _jittor_dtype_name(mask.dtype) != "bool"):
+        return None
+    if getattr(jt.flags, "no_grad", 0):
+        return ScaledMaskedSoftmaxACL._fwd(x, mask, float(scale), bool(fixed_triu_mask))
+    return ScaledMaskedSoftmaxACL()(x, mask, float(scale), bool(fixed_triu_mask))

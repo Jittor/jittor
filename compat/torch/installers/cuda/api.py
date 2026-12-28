@@ -1696,6 +1696,27 @@ def _native_cudnn():
     return getattr(jt, "cudnn", None)
 
 
+class _QuantizedBackendModule(_types.ModuleType):
+    """Report the absence of native quantized execution engines."""
+
+    @property
+    def supported_engines(self):
+        # Observers and decomposed operations do not provide a packed backend.
+        return []
+
+    @supported_engines.setter
+    def supported_engines(self, value):
+        raise RuntimeError("Assignment not supported")
+
+    @property
+    def engine(self):
+        return "none"
+
+    @engine.setter
+    def engine(self, value):
+        raise RuntimeError(f"Quantized engine {value!r} is not supported by this backend")
+
+
 class _CudnnBackendModule(_types.ModuleType):
     # `allow_tf32` and `benchmark` are *views* of live runtime state, not static
     # stored attributes, so reading them cannot disagree with native jittor

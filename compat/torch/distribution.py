@@ -60,6 +60,8 @@ DISTRIBUTION_MODULES = (
     "torch.distributed._composable.fsdp._fsdp_api",
     "torch.distributed._functional_collectives",
     "torch.distributed.algorithms",
+    "torch.distributed.algorithms.model_averaging",
+    "torch.distributed.algorithms.model_averaging.averagers",
     "torch.distributed.algorithms.ddp_comm_hooks",
     "torch.distributed.algorithms.ddp_comm_hooks.default_hooks",
     "torch.distributed.algorithms.ddp_comm_hooks.powerSGD_hook",

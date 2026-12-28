@@ -1403,6 +1403,8 @@ build_config = BuildConfig(
                     language="cuda", flags=cuda_sdk_flags),
         BuildSource(os.path.join(backend_root(jittor_path, "cuda"), "runtime/fast_ops/reduce_scan.cu"),
                     language="cuda", flags=cuda_sdk_flags),
+        BuildSource(os.path.join(backend_root(jittor_path, "cuda"), "runtime/fast_ops/segmented_ops.cu"),
+                    language="cuda", flags=cuda_sdk_flags),
         BuildSource(os.path.join(backend_root(jittor_path, "cuda"), "runtime/fast_ops/nn_loss_softmax.cu"),
                     language="cuda", flags=cuda_sdk_flags),
         BuildSource(os.path.join(backend_root(jittor_path, "cuda"), "runtime/fast_ops/sorting_cub.cu"),

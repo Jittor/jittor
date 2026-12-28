@@ -245,6 +245,10 @@ def required() -> bool:
     )
 
 
+_TRAINING_MIN_SCORES_CACHE = [-1, 1 << 24]
+from jittor._runtime.environment import _STATE as _JT_ENV_STATE
+
+
 def training_min_scores() -> int:
     """Score elements below which a training call keeps the math path.
 
@@ -252,6 +256,18 @@ def training_min_scores() -> int:
     flash. ``JITTOR_FLASH_ATTN_TRAINING_MIN_SCORES`` sets the threshold
     (default ``2**24``; 0 sends every training call to flash).
     """
+    if _JT_ENV_STATE["watching"]:
+        ep = _JT_ENV_STATE["epoch"]
+        if _TRAINING_MIN_SCORES_CACHE[0] == ep:
+            return _TRAINING_MIN_SCORES_CACHE[1]
+        raw = _getenv("JITTOR_FLASH_ATTN_TRAINING_MIN_SCORES", str(1 << 24))
+        try:
+            val = max(0, int(raw))
+        except ValueError:
+            val = 1 << 24
+        _TRAINING_MIN_SCORES_CACHE[0] = ep
+        _TRAINING_MIN_SCORES_CACHE[1] = val
+        return val
     raw = _getenv("JITTOR_FLASH_ATTN_TRAINING_MIN_SCORES", str(1 << 24))
     try:
         return max(0, int(raw))

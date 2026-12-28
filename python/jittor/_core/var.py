@@ -7,7 +7,7 @@ from jittor._core.dtypes import is_dtype as _is_dtype
 
 import functools as _functools
 import numbers
-from collections.abc import Sequence
+from collections.abc import Iterable as _Iterable, Sequence
 from builtins import bool as ori_bool, complex as ori_complex, float as ori_float, int as ori_int
 
 import numpy as np
@@ -19,6 +19,10 @@ from .._runtime.acl_clamp import dispatch_acl_clamp
 from .._runtime.backend_libraries import get_library as _get_library
 from .._runtime.dispatch import backend_op as _backend_op, register_kernel as _register_kernel, try_dispatch as _try_dispatch
 from .._runtime.dispatch import dispatch_context as _dispatch_context
+
+# NanoVector supports Python's sequence iteration protocol via __getitem__.
+# Let ABC consumers recognize it without replacing the native shape descriptor.
+_Iterable.register(NanoVector)
 
 _BACKEND_UNARY_EXT = _backend_op("unary_ext")
 _BACKEND_LINALG_PAIR = _backend_op("linalg_pair")

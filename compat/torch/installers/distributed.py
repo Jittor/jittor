@@ -27,6 +27,7 @@ from ..checkpoint_state import (
 )
 from .. import checkpoint_io as _checkpoint_io
 from ..ddp_comm_hooks import install_ddp_comm_hooks
+from ..model_averaging import install_model_averaging
 from ..fidelity import Fidelity, register_api_bindings
 from ..gradient_task import (
     current_graph_task_id as _current_graph_task_id_state,
@@ -2130,6 +2131,7 @@ def _install_distributed(g, registry=None):
 
     dist.algorithms.__path__ = getattr(dist.algorithms, "__path__", [])
     install_ddp_comm_hooks(_modules, dist.algorithms)
+    install_model_averaging(_modules, dist.algorithms)
     const_mod = _modules.get("torch.distributed.constants")
     if const_mod is None:
         const_mod = _types.ModuleType("torch.distributed.constants")

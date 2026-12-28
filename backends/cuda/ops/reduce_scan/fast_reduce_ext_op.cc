@@ -35,7 +35,7 @@ static inline bool fast_rext_supports_dtype(int kind, int dt) {
 }
 
 FastReduceExtOp::FastReduceExtOp(Var* x, int kind, float64 param, bool keepdims)
-    : x(x), out(nullptr), kind(kind), param(static_cast<float>(param)), keepdims(keepdims) {
+    : x(x), out(nullptr), kind(kind), param(param), keepdims(keepdims) {
     USER_CHECK(accelerator_backend_id() == BackendId::Cuda) << "fast_reduce_ext requires CUDA";
     USER_CHECK(x->shape.size() >= 1) << "fast_reduce_ext requires rank >= 1";
     USER_CHECK(kind >= 0 && kind <= 11) << "fast_reduce_ext invalid kind";
@@ -97,16 +97,8 @@ void FastReduceExtOp::run() {
     switch (kind) {
         case 0: // var
         case 1: // std
-            if (dt == 0) {
-                cuda_fast_var_std_lastdim_f32(
-                    static_cast<const float*>(x->mem_ptr),
-                    static_cast<float*>(out->mem_ptr),
-                    rows, width, param, kind == 1 ? 1 : 0);
-            } else {
-                cuda_fast_var_std_lastdim_16f(
-                    x->mem_ptr, out->mem_ptr,
-                    rows, width, param, kind == 1 ? 1 : 0, dt == 2 ? 1 : 0);
-            }
+            cuda_fast_var_std_welford_typed(
+                x->mem_ptr, out->mem_ptr, rows, width, param, kind == 1 ? 1 : 0, dt);
             return;
         case 2: // norm_p2
             cuda_fast_norm_p2_lastdim(x->mem_ptr, out->mem_ptr, rows, width, dt);
@@ -115,7 +107,7 @@ void FastReduceExtOp::run() {
             cuda_fast_reduce_lastdim(x->mem_ptr, out->mem_ptr, rows, width, 4, dt, 0);
             return;
         case 4: // normalize_p2
-            cuda_fast_normalize_p2_lastdim(x->mem_ptr, out->mem_ptr, rows, width, param, dt);
+            cuda_fast_normalize_p2_lastdim(x->mem_ptr, out->mem_ptr, rows, width, static_cast<float>(param), dt);
             return;
         case 5: // prod
             if (dt == 0) {
@@ -469,7 +461,7 @@ VarPtr FastReduceExtOp::grad(Var* out_v, Var* dout, Var* v, int v_index) {
     VarPtr x2_sum = make_reduce(make_binary(xf, xf, ns_multiply).ptr, ns_add, NanoVector(last), true);
     VarPtr raw_norm = make_unary(x2_sum.ptr, ns_sqrt);
     VarPtr raw_b = make_broadcast(raw_norm.ptr, x->shape, NanoVector());
-    VarPtr eps_v = num(param);
+    VarPtr eps_v = num(static_cast<float>(param));
     VarPtr clamped_b = make_binary(raw_b.ptr, eps_v.ptr, ns_maximum);
     VarPtr dot = make_reduce(make_binary(df, of, ns_multiply).ptr, ns_add, NanoVector(last), true);
     VarPtr dot_b = make_broadcast(dot.ptr, x->shape, NanoVector());

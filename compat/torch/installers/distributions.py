@@ -489,6 +489,7 @@ def _install_distribution_surface(ctx):
     _dist.utils = _dist_utils
     for _cls_name, _mod_suffix in (
         ("Distribution", "distribution"),
+        ("ExponentialFamily", "exp_family"),
         ("Bernoulli", "bernoulli"),
         ("Categorical", "categorical"),
         ("OneHotCategorical", "one_hot_categorical"),
@@ -634,7 +635,7 @@ def _install_distribution_surface(ctx):
         tuple(name for name in ("Gumbel", "RelaxedBernoulli", "RelaxedOneHotCategorical",
                                 "StudentT", "NegativeBinomial", "Binomial", "LKJCholesky",
                                 "Transform", "AffineTransform", "ComposeTransform",
-                                "TransformedDistribution",
+                                "TransformedDistribution", "ExponentialFamily",
                                 "Normal", "Uniform", "Distribution", "Bernoulli", "Beta",
                                 "Categorical", "Dirichlet", "Exponential", "Gamma", "Geometric",
                                 "Independent", "LogNormal", "LogisticNormal", "MultivariateNormal",

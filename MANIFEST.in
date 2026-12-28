@@ -45,9 +45,12 @@ include backends/acl/include/aclops/norms_op_acl.h
 include backends/acl/include/aclops/pool_op_acl.h
 include backends/acl/include/aclops/random_op_acl.h
 include backends/acl/include/aclops/reduce_op_acl.h
+include backends/acl/include/aclops/reindex_op_acl.h
 include backends/acl/include/aclops/relu_op_acl.h
 include backends/acl/include/aclops/roll_op_acl.h
 include backends/acl/include/aclops/rope_op_acl.h
+include backends/acl/include/aclops/scan_op_acl.h
+include backends/acl/include/aclops/segmented_op_acl.h
 include backends/acl/include/aclops/setitem_op_acl.h
 include backends/acl/include/aclops/sigmoid_op_acl.h
 include backends/acl/include/aclops/silu_op_acl.h
@@ -55,6 +58,7 @@ include backends/acl/include/aclops/softmax_op_acl.h
 include backends/acl/include/aclops/sort_op_acl.h
 include backends/acl/include/aclops/stack_op_acl.h
 include backends/acl/include/aclops/ternary_op_acl.h
+include backends/acl/include/aclops/tile_contraction_op_acl.h
 include backends/acl/include/aclops/topk_op_acl.h
 include backends/acl/include/aclops/transpose_op_acl.h
 include backends/acl/include/aclops/triu_op_acl.h
@@ -96,9 +100,12 @@ include backends/acl/kernels/native/norms_op_acl.cc
 include backends/acl/kernels/native/pool_op_acl.cc
 include backends/acl/kernels/native/random_op_acl.cc
 include backends/acl/kernels/native/reduce_op_acl.cc
+include backends/acl/kernels/native/reindex_op_acl.cc
 include backends/acl/kernels/native/relu_op_acl.cc
 include backends/acl/kernels/native/roll_op_acl.cc
 include backends/acl/kernels/native/rope_op_acl.cc
+include backends/acl/kernels/native/scan_op_acl.cc
+include backends/acl/kernels/native/segmented_op_acl.cc
 include backends/acl/kernels/native/setitem_op_acl.cc
 include backends/acl/kernels/native/sigmoid_op_acl.cc
 include backends/acl/kernels/native/silu_op_acl.cc
@@ -106,6 +113,7 @@ include backends/acl/kernels/native/softmax_op_acl.cc
 include backends/acl/kernels/native/sort_op_acl.cc
 include backends/acl/kernels/native/stack_op_acl.cc
 include backends/acl/kernels/native/ternary_op_acl.cc
+include backends/acl/kernels/native/tile_contraction_op_acl.cc
 include backends/acl/kernels/native/topk_op_acl.cc
 include backends/acl/kernels/native/transpose_op_acl.cc
 include backends/acl/kernels/native/triu_op_acl.cc
@@ -295,6 +303,8 @@ include backends/cuda/kernels/nn/cudnn_conv_epilogue.cc
 include backends/cuda/kernels/nn/cudnn_sdpa.cc
 include backends/cuda/kernels/nn/efficient_attention.cu
 include backends/cuda/kernels/nn/efficient_attention.h
+include backends/cuda/kernels/nn/fa2_d128_bwd_kernels.cuh
+include backends/cuda/kernels/nn/fa2_d128_eager.cu
 include backends/cuda/kernels/nn/fused_attention_f32_vjp.cc
 include backends/cuda/kernels/nn/split_kv_attention.cuh
 include backends/cuda/libraries/cub/include/cub_test.h
@@ -461,6 +471,7 @@ include backends/cuda/runtime/fast_ops/linalg.cu
 include backends/cuda/runtime/fast_ops/nn_loss_softmax.cu
 include backends/cuda/runtime/fast_ops/reduce_scan.cu
 include backends/cuda/runtime/fast_ops/runtime_state.cu
+include backends/cuda/runtime/fast_ops/segmented_ops.cu
 include backends/cuda/runtime/fast_ops/sorting_cub.cu
 include backends/cuda/runtime/fast_ops/strided_copy.cuh
 include backends/cuda/runtime/fast_ops/strided_to_dense.cu
@@ -1926,9 +1937,15 @@ include src/ops/reindex_op.h
 include src/ops/reindex_reduce_op.cc
 include src/ops/reindex_reduce_op.h
 include src/ops/rocm_rotary_fusion.h
+include src/ops/scan_op.cc
+include src/ops/scan_op.h
+include src/ops/segmented_op.cc
+include src/ops/segmented_op.h
 include src/ops/ternary_op.cc
 include src/ops/ternary_op.h
 include src/ops/ternary_op.jit.cc
+include src/ops/tile_contraction_op.cc
+include src/ops/tile_contraction_op.h
 include src/ops/unary_op.cc
 include src/ops/unary_op.h
 include src/ops/unary_op.jit.cc
@@ -1949,6 +1966,8 @@ include src/runtime/backends/cuda_streams.h
 include src/runtime/collective_dtype.h
 include src/runtime/configuration.cc
 include src/runtime/configuration.h
+include src/runtime/cuda_eager_launch.cc
+include src/runtime/cuda_eager_launch.h
 include src/runtime/cuda_fast_ops.h
 include src/runtime/cuda_fast_ops/elementwise.h
 include src/runtime/cuda_fast_ops/indexing.h
@@ -1956,6 +1975,7 @@ include src/runtime/cuda_fast_ops/linalg.h
 include src/runtime/cuda_fast_ops/nn.h
 include src/runtime/cuda_fast_ops/optim.h
 include src/runtime/cuda_fast_ops/reduce_scan.h
+include src/runtime/cuda_fast_ops/segmented.h
 include src/runtime/cuda_fast_ops/sorting.h
 include src/runtime/cuda_fast_ops/vision.h
 include src/runtime/cuda_streams.h

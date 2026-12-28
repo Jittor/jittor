@@ -347,11 +347,25 @@ __device__ __forceinline__ float softmax_reduce(float value, float* scratch) {
     return __shfl_sync(0xffffffffu, value, 0);
 }
 
+struct PlainSoftmax {};
+struct BinarySoftmax {
+    const void* mask;
+    int64_t pitch;
+    float scale;
+};
+
+template <int DTYPE>
+__device__ __forceinline__ float softmax_round(float v) {
+    if constexpr (DTYPE == 1) return fp16_bits_to_f32(f32_to_fp16_bits(v));
+    if constexpr (DTYPE == 2) return bf16_bits_to_f32(f32_to_bf16_bits(v));
+    return v;
+}
+
 // CACHE > 0 keeps a bounded row resident. CACHE == 0 streams longer
 // rows and computes a local online normalizer per thread.
-template <int DTYPE, bool IS_LOG, int CACHE>
+template <int DTYPE, bool IS_LOG, int CACHE, class Input = PlainSoftmax>
 __global__ __launch_bounds__(256) void k_softmax_vec(
-    const void* __restrict__ x, void* __restrict__ y, int64_t rows, int64_t packs
+    const void* __restrict__ x, void* __restrict__ y, int64_t rows, int64_t packs, Input input = {}
 ) {
     using Pack = SoftmaxPack<DTYPE>;
     __shared__ float maxima[8], sums[8];
@@ -365,6 +379,17 @@ __global__ __launch_bounds__(256) void k_softmax_vec(
                 int j = threadIdx.x + 256 * i;
                 if (j < packs) {
                     cache[i].load(x, base + j);
+                    if constexpr (std::is_same<Input, BinarySoftmax>::value) {
+                        Pack mask;
+                        if (input.mask) mask.load(input.mask, row * input.pitch + j);
+                        const float scale = softmax_round<DTYPE>(input.scale);
+                        #pragma unroll
+                        for (int k = 0; k < Pack::size; ++k) {
+                            float v = cache[i].v[k];
+                            cache[i].v[k] = softmax_round<DTYPE>(
+                                input.mask ? v + mask.v[k] : v * scale);
+                        }
+                    }
                     m = cache[i].maximum(m);
                 }
             }
@@ -422,19 +447,20 @@ __global__ __launch_bounds__(256) void k_softmax_vec(
     }
 }
 
-template <int DTYPE, bool IS_LOG>
-static void launch_softmax_vec(const void* x, void* y, int64_t rows, int64_t width) {
+template <int DTYPE, bool IS_LOG, class Input = PlainSoftmax>
+static void launch_softmax_vec(const void* x, void* y, int64_t rows, int64_t width, Input input = {}) {
     int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
     int64_t packs = width / SoftmaxPack<DTYPE>::size;
     auto stream = fast_ops_stream();
-    if (width > 4096)
-        k_softmax_vec<DTYPE, IS_LOG, 0><<<blocks, 256, 0, stream>>>(x, y, rows, packs);
-    else if (packs <= 256)
-        k_softmax_vec<DTYPE, IS_LOG, 1><<<blocks, 256, 0, stream>>>(x, y, rows, packs);
+    if (width > 4096) {
+        if constexpr (std::is_same<Input, PlainSoftmax>::value)
+            k_softmax_vec<DTYPE, IS_LOG, 0><<<blocks, 256, 0, stream>>>(x, y, rows, packs, input);
+    } else if (packs <= 256)
+        k_softmax_vec<DTYPE, IS_LOG, 1><<<blocks, 256, 0, stream>>>(x, y, rows, packs, input);
     else if (packs <= 512)
-        k_softmax_vec<DTYPE, IS_LOG, 2><<<blocks, 256, 0, stream>>>(x, y, rows, packs);
+        k_softmax_vec<DTYPE, IS_LOG, 2><<<blocks, 256, 0, stream>>>(x, y, rows, packs, input);
     else if constexpr (DTYPE == 0)
-        k_softmax_vec<DTYPE, IS_LOG, 4><<<blocks, 256, 0, stream>>>(x, y, rows, packs);
+        k_softmax_vec<DTYPE, IS_LOG, 4><<<blocks, 256, 0, stream>>>(x, y, rows, packs, input);
 }
 
 template <int DTYPE>
@@ -1976,6 +2002,18 @@ void cuda_fast_softmax(
     if (dtype_id == 0)      dispatch_softmax<0>(x, y, rows, width, is_log);
     else if (dtype_id == 1) dispatch_softmax<1>(x, y, rows, width, is_log);
     else if (dtype_id == 2) dispatch_softmax<2>(x, y, rows, width, is_log);
+    checkCudaErrors(cudaGetLastError());
+}
+
+void cuda_fast_binary_softmax(
+    const void* x, const void* mask, int64_t mask_pitch, float scale,
+    void* y, int64_t rows, int64_t width, int dtype_id
+) {
+    CHECK(width > 0 && width <= 4096 && width % (dtype_id == 0 ? 4 : 8) == 0);
+    BinarySoftmax input{mask, mask_pitch / (dtype_id == 0 ? 4 : 8), scale};
+    if (dtype_id == 0) launch_softmax_vec<0, false>(x, y, rows, width, input);
+    else if (dtype_id == 1) launch_softmax_vec<1, false>(x, y, rows, width, input);
+    else if (dtype_id == 2) launch_softmax_vec<2, false>(x, y, rows, width, input);
     checkCudaErrors(cudaGetLastError());
 }
 

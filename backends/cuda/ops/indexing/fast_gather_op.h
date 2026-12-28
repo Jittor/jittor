@@ -21,6 +21,8 @@ struct FastGatherOp : Op {
     Var* out;
     int dim;
     int mode;
+    static constexpr int strict_bounds = 16;  // Same mode bit as FastScatterOp.
+    bool strict_nonneg = false;
     int64 bound_d0 = 0;
     int64 bound_d1 = 0;
 

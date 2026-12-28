@@ -116,7 +116,8 @@ Op* load_fused_op(FusedOp& fused_op, vector<int>& fuse_ops, vector<Op*>& ops, in
 
 // Resolve dynamic-shape producers in wavefront batches and re-infer shapes
 // and infer_shape() validations on pending consumers up to `roots`.
-void resolve_dynamic_inputs(Executor& executor, const vector<Var*>& roots);
+// Returns whether a dynamic wavefront was needed.
+bool resolve_dynamic_inputs(Executor& executor, const vector<Var*>& roots);
 
 // Run `op->infer_shape()` and clear `op->pending_dynamic_inputs` on success;
 // on exception, mark unfinished outputs of `op` and its forward dependents in

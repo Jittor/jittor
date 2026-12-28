@@ -1117,7 +1117,7 @@ def _supports_batch_norm_training(x, weight, bias, eps):
                  supports=_supports_batch_norm_training)
 def _batch_norm_cuda_statistics(x, weight, bias, eps):
     """``(y, mean, var)``: the output and the biased batch statistics it used."""
-    if not _output_requires_grad(x, weight, bias):
+    if not _output_requires_grad(weight, bias):
         from .batch_norm_frozen_cuda import _frozen_batch_norm_statistics
         frozen = _frozen_batch_norm_statistics(x, weight, bias, eps)
         if frozen is not None:

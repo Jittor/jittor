@@ -1,5 +1,17 @@
 """Torch numerical indexing operations."""
 
+from operator import index as _index_dim
+import jittor as jt
+from jittor._core.dtypes import dtype_name
+
+# Capture the native entry points at install time. A dispatch override can
+# already be active on the first call, including during backend simulation.
+_native_dispatch = jt.core.dispatch_context
+_native_indexed_write = jt.Var._try_indexed_storage_write
+_native_cuda = (jt.has_cuda and not getattr(jt.compiler, "has_rocm", False)
+                and not getattr(jt.compiler, "has_acl", False))
+
+
 def take_along_dim(input, indices, dim=None):
     """Gather values after broadcasting input and indices outside ``dim``."""
     from . import (
@@ -276,21 +288,53 @@ def index_copy(input, dim, index, source):
 
 def index_copy_(input, dim, index, source):
     """Copy rows/slices in place along ``dim`` (Torch inplace form)."""
-    from . import (
-        jt,
-    )
-    from jittor._core.dtypes import dtype_name
-    if (jt.flags.no_grad
-            and isinstance(input, jt.Var)
-            and isinstance(source, jt.Var)
-            and isinstance(index, jt.Var)
-            and getattr(input, "_torch_data_owner", None) is None):
-        is_rocm = jt.core.dispatch_context([input, index, source])[0] == "rocm"
-        if is_rocm:
-            if (type(dim) is int and input.ndim and input.ndim == source.ndim
-                    and -input.ndim <= dim < input.ndim
-                    and index.ndim == 1 and index.numel() == 1
-                    and dtype_name(index.dtype) == "int64"
+    Var = jt.Var
+    if type(dim) is not int:
+        if isinstance(dim, bool):
+            raise TypeError("index_copy_ expects an integer dimension")
+        dim = _index_dim(dim)
+    rank = input.ndim
+    if not -rank <= dim < rank:
+        raise IndexError(f"Dimension out of range for index_copy_: {dim}")
+    no_grad = jt.flags.no_grad
+    can_write = (no_grad and isinstance(input, Var) and isinstance(source, Var)
+                 and isinstance(index, Var) and getattr(input, "_torch_data_owner", None) is None)
+    native = (can_write and _native_cuda and jt.core.dispatch_context is _native_dispatch
+              and type(input)._try_indexed_storage_write is _native_indexed_write)
+    if native:
+        if input._mem_ptr_now and not jt.core._state_capture_active():
+            jt.graph_replay_barrier("an in-place storage update requires step capture")
+        # The native path validates shapes before dispatch, without constructing Python tuples.
+        if input._try_index_copy_inplace(dim, index, source):
+            return input
+
+    axis = dim % rank
+    index = index if isinstance(index, Var) else jt.array(index)
+    if dtype_name(index.dtype) not in _INTEGER_INDEX_DTYPES:
+        raise RuntimeError("index_copy_ expects an int32 or int64 index")
+    if index.ndim > 1:
+        raise RuntimeError("index_copy_ expects a scalar or vector index")
+    if source.ndim != rank:
+        raise RuntimeError("index_copy_ source and destination must have the same rank")
+    shape, src_shape = tuple(input.shape), tuple(source.shape)
+    if src_shape[axis] != index.numel():
+        raise RuntimeError("index_copy_ source length along dim must match the number of indices")
+    if src_shape[:axis] != shape[:axis] or src_shape[axis + 1:] != shape[axis + 1:]:
+        raise RuntimeError("index_copy_ source and destination must have the same slice shape")
+    if not index.ndim:
+        index = index.reshape((1,))
+    if index.numel() and not index.is_meta:
+        size = shape[axis]
+        if _device_key(index)[0] == "cpu":
+            if ((index < 0) | (index >= size)).any().item():
+                raise IndexError(f"index_copy_ index out of bounds for dimension {axis} with size {size}")
+        else:
+            # Generic assignment wraps negatives. Send them to its upper-bound
+            # check without synchronizing an accelerator index with the host.
+            index = jt.ternary(index < 0, size, index)
+    if can_write and not native:
+        if jt.core.dispatch_context([input, index, source])[0] == "rocm":
+            if (index.numel() == 1 and dtype_name(index.dtype) == "int64"
                     and source.dtype == input.dtype
                     and dtype_name(input.dtype) in ("float16", "bfloat16", "float32")
                     and not input._has_view_provenance()
@@ -299,38 +343,27 @@ def index_copy_(input, dim, index, source):
                     and source.id != input.id
                     and source._view_base_id() != input.id
                     and input.device == index.device == source.device):
-                axis = dim % input.ndim
-                shape = tuple(input.shape)
-                if tuple(source.shape) == shape[:axis] + (1,) + shape[axis + 1:]:
-                    if input._try_indexed_storage_write(source, [index], [axis]):
-                        return input
-                    if not jt.core._state_capture_active():
-                        indices = [slice(None)] * input.ndim
-                        indices[axis] = index
-                        input[tuple(indices)] = source
-                        return input
+                if input._try_indexed_storage_write(source, [index], [axis]):
+                    return input
+                if not jt.core._state_capture_active():
+                    indices = [slice(None)] * rank
+                    indices[axis] = index
+                    input[tuple(indices)] = source
+                    return input
             return input.copy_(index_copy(input, dim, index, source))
         if input._mem_ptr_now and not jt.core._state_capture_active():
             jt.graph_replay_barrier("an in-place storage update requires step capture")
-        d = int(dim) % input.ndim
-        idx = index if index.ndim == 1 else index.reshape((-1,))
-        if not idx.is_contiguous():
-            idx = idx.contiguous()
+        idx = index if index.is_contiguous() else index.contiguous()
         src = source if source.is_contiguous() else source.contiguous()
-        if input._try_indexed_storage_write(src, [idx], [d]):
+        if input._try_indexed_storage_write(src, [idx], [axis]):
             return input
-    if jt.flags.no_grad or not (
+    if no_grad or not (
         getattr(input, "requires_grad", False)
         or getattr(source, "requires_grad", False)
     ):
-        d = dim % input.ndim
-        idx = index if isinstance(index, jt.Var) else jt.array(index)
-        if d == 0:
-            input[idx] = source
-        else:
-            slices = [slice(None)] * input.ndim
-            slices[d] = idx
-            input[tuple(slices)] = source
+        slices = [slice(None)] * rank
+        slices[axis] = index
+        input[tuple(slices)] = source
         return input
     return input.copy_(index_copy(input, dim, index, source))
 

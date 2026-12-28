@@ -9,9 +9,11 @@
 namespace jittor {
 
 struct FastMaskedSelectOp : Op {
+    static constexpr bool accepts_storage_strides = true;
     Var* x;
     Var* mask;
     Var* out;
+    int64_t row_bcast_len = 0;
 
     FastMaskedSelectOp(Var* x, Var* mask);
 

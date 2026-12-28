@@ -377,6 +377,21 @@ class TestNormParityCPU(_NormParity, unittest.TestCase):
 class TestNormParityCUDA(_NormParity, unittest.TestCase):
     use_cuda = 1
 
+    @_test_capability.library_required('cudnn', backend=jt)
+    def test_frozen_affine_preserves_training_output_with_input_grad(self):
+        x, weight, bias, seed = self._batch_norm_pieces((3, 5, 11, 13))
+        with jt.flag_scope(use_cuda=1, backend_fallback="error"):
+            layer = jt.nn.BatchNorm(5, sync=False)
+            layer.weight.update(jt.array(weight)).stop_grad()
+            layer.bias.update(jt.array(bias)).stop_grad()
+            frozen = layer(jt.array(x).stop_grad()).numpy().copy()
+            xv = jt.array(x).start_grad()
+            y = layer(xv)
+            dx = jt.grad((y * jt.array(seed)).sum(), xv)
+            np.testing.assert_array_equal(y.numpy(), frozen)
+            expected = _reference_grad(x.astype("float64"), weight, seed, layer.eps)
+            np.testing.assert_allclose(dx.numpy(), expected, rtol=1e-4, atol=1e-5)
+
 
 if __name__ == "__main__":
     unittest.main()

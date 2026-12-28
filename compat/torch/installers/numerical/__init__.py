@@ -1649,9 +1649,11 @@ def install(ctx):
         sparse_namespace = native_module_facade(_jt_sparse, "torch.sparse")
     ctx.registry.publish("torch.sparse", sparse_namespace)
     g.sparse = sparse_namespace
-    from .sparse import SparseFloatTensor
+    from .sparse import SparseDoubleTensor, SparseFloatTensor, SparseHalfTensor
     sparse_namespace.mm = sparse_mm
+    sparse_namespace.HalfTensor = SparseHalfTensor
     sparse_namespace.FloatTensor = SparseFloatTensor
+    sparse_namespace.DoubleTensor = SparseDoubleTensor
     if not hasattr(sparse_namespace, "sum"):
         sparse_namespace.sum = _sparse_sum
     # torch.sparse._triton_ops_meta: Triton BSR autotuning metadata. This layer

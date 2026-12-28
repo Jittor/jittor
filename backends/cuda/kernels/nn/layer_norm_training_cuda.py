@@ -242,7 +242,7 @@ def _warp_kernels(hidden, backward, wpb=8):
     backward_x = f"""
     __global__ static void layer_norm_backward_fused_vec4(
             const in3_type* __restrict__ grad_y, const in0_type* __restrict__ x,
-            const in5_type* __restrict__ mean, const in6_type* __restrict__ rstd,
+            const in4_type* __restrict__ mean, const in5_type* __restrict__ rstd,
             const in1_type* __restrict__ weight, out0_type* __restrict__ grad_x,
             float* __restrict__ partial, long long rows) {{
         __shared__ __align__(16) float fold[{wpb}][{hidden}];
@@ -326,7 +326,7 @@ def _warp_kernels(hidden, backward, wpb=8):
     }}
     __global__ static void layer_norm_backward_fused_vec8(
             const in3_type* __restrict__ grad_y, const in0_type* __restrict__ x,
-            const in5_type* __restrict__ mean, const in6_type* __restrict__ rstd,
+            const in4_type* __restrict__ mean, const in5_type* __restrict__ rstd,
             const in1_type* __restrict__ weight, out0_type* __restrict__ grad_x,
             float* __restrict__ partial, long long rows) {{
         __shared__ float fold[{wpb}][{hidden}];
@@ -409,7 +409,7 @@ def _warp_kernels(hidden, backward, wpb=8):
     }}
     __global__ static void layer_norm_backward_fused(
             const in3_type* __restrict__ grad_y, const in0_type* __restrict__ x,
-            const in5_type* __restrict__ mean, const in6_type* __restrict__ rstd,
+            const in4_type* __restrict__ mean, const in5_type* __restrict__ rstd,
             const in1_type* __restrict__ weight, out0_type* __restrict__ grad_x,
             float* __restrict__ partial, long long rows) {{
         __shared__ float fold[{wpb}][{hidden}];
@@ -504,8 +504,8 @@ def _warp_kernels(hidden, backward, wpb=8):
 def _layer_norm_cuda_sources(hidden, warp, blocks, fwd_wpb=8, bwd_wpb=8):
     """Cache immutable programs; each call still builds fresh operators.
 
-    CodeOp's grouped VJP receives x, weight, bias, dout, and the three saved
-    outputs. Its native gradient construction avoids Python Function callbacks
+    CodeOp's grouped VJP receives x, weight, bias, dout, mean and rstd.
+    Its native gradient construction avoids Python Function callbacks
     and tape nodes without retaining an execution graph or a backward result.
     """
     if warp:
@@ -525,15 +525,15 @@ def _layer_norm_cuda_sources(hidden, warp, blocks, fwd_wpb=8, bwd_wpb=8):
                 && ({hidden} % 4 == 0)
                 && ((((size_t)in3_p | (size_t)in0_p | (size_t)out0_p) & 15u) == 0)) {{
             layer_norm_backward_fused_vec4<<<{blocks}, {bwd_wpb * 32}>>>(
-                in3_p, in0_p, in5_p, in6_p, in1_p, out0_p, partial, rows);
+                in3_p, in0_p, in4_p, in5_p, in1_p, out0_p, partial, rows);
         }} else if (sizeof(in3_type) == 2 && sizeof(in0_type) == 2 && sizeof(out0_type) == 2
                 && ({hidden} % 8 == 0)
                 && ((((size_t)in3_p | (size_t)in0_p | (size_t)out0_p) & 15u) == 0)) {{
             layer_norm_backward_fused_vec8<<<{blocks}, {bwd_wpb * 32}>>>(
-                in3_p, in0_p, in5_p, in6_p, in1_p, out0_p, partial, rows);
+                in3_p, in0_p, in4_p, in5_p, in1_p, out0_p, partial, rows);
         }} else {{
             layer_norm_backward_fused<<<{blocks}, {bwd_wpb * 32}>>>(
-                in3_p, in0_p, in5_p, in6_p, in1_p, out0_p, partial, rows);
+                in3_p, in0_p, in4_p, in5_p, in1_p, out0_p, partial, rows);
         }}
         layer_norm_backward_finish<<<{-(-hidden // 32)}, dim3(32, 8)>>>(
             partial, out1_p, out2_p, {blocks});
@@ -625,7 +625,7 @@ def _layer_norm_cuda_sources(hidden, warp, blocks, fwd_wpb=8, bwd_wpb=8):
     backward = f"""
     __global__ static void layer_norm_backward_x(
             const in3_type* grad_y, const in0_type* x,
-            const in5_type* mean, const in6_type* rstd,
+            const in4_type* mean, const in5_type* rstd,
             const in1_type* weight, out0_type* grad_x,
             int rows) {{
         typedef cub::BlockReduce<float, {threads}> BlockReduce;
@@ -690,7 +690,7 @@ def _layer_norm_cuda_sources(hidden, warp, blocks, fwd_wpb=8, bwd_wpb=8):
 
     __global__ static void layer_norm_backward_affine(
             const in3_type* grad_y, const in0_type* x,
-            const in5_type* mean, const in6_type* rstd,
+            const in4_type* mean, const in5_type* rstd,
             out1_type* grad_weight, out2_type* grad_bias,
             int rows) {{
         __shared__ float shared_weight[{tile_y}][{tile_x}];
@@ -733,11 +733,11 @@ def _layer_norm_cuda_sources(hidden, warp, blocks, fwd_wpb=8, bwd_wpb=8):
 
     int rows = in3->num / {hidden};
     layer_norm_backward_x<<<rows, {threads}>>>(
-        in3_p, in0_p, in5_p, in6_p, in1_p, out0_p, rows);
+        in3_p, in0_p, in4_p, in5_p, in1_p, out0_p, rows);
     layer_norm_backward_affine
         <<<({hidden} + {tile_x} - 1) / {tile_x},
            dim3({tile_x}, {tile_y})>>>(
-        in3_p, in0_p, in5_p, in6_p, out1_p, out2_p, rows);
+        in3_p, in0_p, in4_p, in5_p, out1_p, out2_p, rows);
     CHECK(0 == cudaGetLastError());
     """
     return header, forward, backward
@@ -2261,5 +2261,8 @@ def _layer_norm_cuda(x, normalized_shape, weight, bias, eps):
     y, _, _ = jt.code(
         [shape, (rows,), (rows,)], [x.dtype, "float32", "float32"],
         [x, weight, bias], cuda_header=header, cuda_src=forward,
-        cuda_grad_src=[backward], data={"multi_grad": 1, "eps": float(eps)})
+        cuda_grad_src=[backward],
+        # Backward reads mean and rstd only. Retaining y as a gradient input
+        # would invalidate backward after an otherwise legal slice update.
+        data={"multi_grad": 1, "multi_grad_read_outputs_mask": 0b110, "eps": float(eps)})
     return y

@@ -20,6 +20,7 @@ from .api import (
     _CudaDeviceContext,
     _CudaDeviceOf,
     _CudnnBackendModule,
+    _QuantizedBackendModule,
     _Event,
     _MatmulBackend,
     _PrecisionBackend,
@@ -556,6 +557,11 @@ def _install_cuda(g, registry=None):
     backends.cuda = cuda_backend
     backends.mps = mps
     backends.cpu = cpu
+    quantized = _modules.get("torch.backends.quantized")
+    if quantized is None:
+        quantized = _QuantizedBackendModule("torch.backends.quantized")
+        _modules["torch.backends.quantized"] = quantized
+    backends.quantized = quantized
     backends.mkldnn = mkldnn
     g.backends = backends
     # The third spelling of the matmul switch. torch offers a three-step

@@ -8,6 +8,7 @@
 #include <climits>
 #include <cstdint>
 #include "core/common.h"
+#include "runtime/cuda_fast_ops/segmented.h"
 
 namespace jittor {
 
@@ -222,6 +223,22 @@ EXTERN_LIB void cuda_fast_inplace_div_scalar(
 EXTERN_LIB void cuda_fast_var_std_lastdim_f32(
     const float* x, float* out, int64_t rows, int64_t width,
     float correction, int take_sqrt);
+
+EXTERN_LIB void cuda_fast_sum_lastdim_f32(
+    const float* x, float* out, int64_t rows, int64_t width);
+
+EXTERN_LIB void cuda_fast_var_std_welford_f32(
+    const float* x, float* out, int64_t rows, int64_t width,
+    double correction, int take_sqrt);
+
+// dtype_id: 0=float32, 1=float16, 2=bfloat16
+EXTERN_LIB void cuda_fast_var_std_welford_typed(
+    const void* x, void* out, int64_t rows, int64_t width,
+    double correction, int take_sqrt, int dtype_id);
+
+// op_code: 0=add, 1=sub(x-s), 2=rsub(s-x), 3=mul, 4=div(x/s), 5=rdiv(s/x), 6=s*(1/x).
+EXTERN_LIB void cuda_fast_binary_scalar_f32(
+    int op_code, const float* x, float scalar, float* out, int64_t n);
 
 EXTERN_LIB void cuda_fast_prod_lastdim_f32(
     const float* x, float* out, int64_t rows, int64_t width);
@@ -620,6 +637,10 @@ EXTERN_LIB int64_t cuda_fast_masked_select_flat(
     int dev_id, const void* x, const uint8_t* mask, void* out_buf,
     int64_t n, int elem_bytes);
 
+EXTERN_LIB int64_t cuda_fast_masked_select_flat(
+    int dev_id, const void* x, const uint8_t* mask, void* out_buf,
+    int64_t n, int elem_bytes, int64_t row_bcast_len);
+
 EXTERN_LIB void cuda_fast_searchsorted(
     const void* sorted, const void* values, void* out,
     int64_t batches, int64_t sorted_len, int64_t vals_per_batch, int64_t batch_stride,
@@ -639,6 +660,18 @@ EXTERN_LIB void cuda_fast_scatter(
     const void* x, const void* idx, const void* src, void* out,
     int64_t x_bytes, int64_t outer, int64_t x_dim, int64_t idx_dim, int64_t inner,
     int idx_is_i64, int is_add, int dtype_id, int dim = 0, IndexFault* fault = nullptr);
+
+EXTERN_LIB void cuda_fast_scatter(
+    const void* x, const void* idx, const void* src, void* out,
+    int64_t x_bytes, int64_t outer, int64_t x_dim, int64_t idx_dim, int64_t inner,
+    int idx_is_i64, int is_add, int dtype_id, int dim, IndexFault* fault,
+    bool strict_bounds);
+
+EXTERN_LIB void cuda_fast_scatter_scalar(
+    const void* x, const void* idx, void* out,
+    int64_t x_bytes, int64_t outer, int64_t x_dim, int64_t idx_dim, int64_t inner,
+    int idx_is_i64, int is_add, double scalar_val, int dtype_id,
+    int dim = 0, IndexFault* fault = nullptr);
 
 EXTERN_LIB void cuda_fast_index_add(
     const void* x, const void* idx, const void* src, void* out,
@@ -682,6 +715,24 @@ EXTERN_LIB void cuda_fast_scatter_strided(
     const int64_t* src_shape, const int64_t* out_strides,
     const int64_t* idx_strides, const int64_t* src_strides,
     int64_t x_dim, int idx_is_i64, int is_add, int dtype_id,
+    int orig_dim = 0, IndexFault* fault = nullptr);
+
+EXTERN_LIB void cuda_fast_scatter_strided(
+    const void* x, const FastStridedLayout* x_layout, int x_is_contig,
+    const void* idx, const void* src, void* out,
+    int64_t x_bytes, int ndim, int dim,
+    const int64_t* src_shape, const int64_t* out_strides,
+    const int64_t* idx_strides, const int64_t* src_strides,
+    int64_t x_dim, int idx_is_i64, int is_add, int dtype_id,
+    int orig_dim, IndexFault* fault, float* fp32_acc);
+
+EXTERN_LIB void cuda_fast_scatter_scalar_strided(
+    const void* x, const FastStridedLayout* x_layout, int x_is_contig,
+    const void* idx, void* out,
+    int64_t x_bytes, int ndim, int dim,
+    const int64_t* idx_shape, const int64_t* out_strides,
+    const int64_t* idx_strides,
+    int64_t x_dim, int idx_is_i64, int is_add, double scalar_val, int dtype_id,
     int orig_dim = 0, IndexFault* fault = nullptr);
 
 EXTERN_LIB void cuda_fast_index_add_strided(

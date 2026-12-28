@@ -957,6 +957,38 @@ def _interpolate_2d_scale_factor(input, scale_factor, mode, align_corners,
     return res
 
 
+def _nearest_volume(input, size, scale_factor, recompute):
+    if (size is None) == (scale_factor is None):
+        raise ValueError("Specify either size or scale_factor for interpolation")
+    args = size if size is not None else scale_factor
+    if not isinstance(args, (tuple, list)):
+        args = (args,) * 3
+    if len(args) != 3:
+        raise ValueError("Expected three spatial dimensions for NCDHW interpolation")
+
+    # Separate axis gathers keep the index tensors one-dimensional. Backward
+    # accumulates repeated samples through the existing index_select rule.
+    result = input
+    for axis, arg in enumerate(args, 2):
+        length = input.shape[axis]
+        if size is not None:
+            target = operator.index(arg)
+        else:
+            factor = float(arg)
+            if not math.isfinite(factor) or factor <= 0:
+                raise ValueError("scale_factor must be finite and positive")
+            target = math.floor(length * factor)
+        if min(length, target) <= 0:
+            raise RuntimeError("Input and output spatial sizes must be positive")
+        if length == target:
+            continue
+        # An explicit fractional scale need not equal the rounded size ratio.
+        scale = length / target if size is not None or recompute else 1.0 / factor
+        positions = (jt.arange(target, dtype="float32") * scale).int64()
+        result = jt.index_select(result, axis, positions.minimum(length - 1))
+    return result.clone() if result is input else result
+
+
 def _interpolate(input=None, size=None, scale_factor=None,
                  mode="nearest", align_corners=None,
                  recompute_scale_factor=None, antialias=False,
@@ -979,6 +1011,10 @@ def _interpolate(input=None, size=None, scale_factor=None,
     # Resize creates coordinate tensors internally. Allocate them on the
     # input device even when the process is currently using an accelerator.
     with tensor_frontend(_context.target_namespace.Var, device=input.device):
+        if input.ndim == 5 and mode == "nearest":
+            if align_corners is not None:
+                raise ValueError("nearest interpolation does not accept align_corners")
+            return _nearest_volume(input, size, scale_factor, recompute_scale_factor)
         if mode == "linear":
             return _linear_interpolate_1d(input, size, scale_factor, ac, recompute_scale_factor)
         # The optional dense inference provider can carry Torch's explicit
