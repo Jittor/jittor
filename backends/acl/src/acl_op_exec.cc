@@ -67,6 +67,7 @@
 #include "aclops/aclops.h"
 #include "aclops/native_indexing_op_acl.h"
 #include "aclops/tile_contraction_op_acl.h"
+#include "aclops/reindex_op_acl.h"
 #include "acl_fused_ascendc.h"
 #include "acl_sequence_planner.h"
 namespace jittor
@@ -420,6 +421,14 @@ namespace jittor
         static const OpId id = optional_op_id("curand_random");
         return id;
     }
+    static inline OpId op_id_reindex() {
+        static const OpId id = optional_op_id("reindex");
+        return id;
+    }
+    static inline OpId op_id_reindex_reduce() {
+        static const OpId id = optional_op_id("reindex_reduce");
+        return id;
+    }
 
     static const char *binary_acl_cstr(BinaryOp *op)
     {
@@ -497,6 +506,8 @@ namespace jittor
                                          const char **out_name = nullptr)
     {
         if (op->is_op(op_ids::array())) return {};
+        if (matches_optional_op(op, op_id_reindex())) return acl_reindex_unsupported_reason(op);
+        if (matches_optional_op(op, op_id_reindex_reduce())) return acl_reindex_reduce_unsupported_reason(op);
         const char *cname = fused_acl_cstr(op);
         if (!cname)
             return string("unregistered fused operator variant: ") + op->name() + "/" + string(op->ns.to_cstring());
@@ -584,6 +595,16 @@ namespace jittor
     bool acl_matches_fuse_transpose(const Op *op)
     {
         return matches_optional_op(op, op_id_fuse_transpose());
+    }
+
+    bool acl_matches_reindex(const Op *op)
+    {
+        return matches_optional_op(op, op_id_reindex());
+    }
+
+    bool acl_matches_reindex_reduce(const Op *op)
+    {
+        return matches_optional_op(op, op_id_reindex_reduce());
     }
 
     void dispatch_acl_sequence_checked(
@@ -767,6 +788,8 @@ namespace jittor
     static unordered_map<string, std::function<void(Op *)>> acl_ops = {
         {"getitem", exec_native_acl_getitem},
         {"tile_contraction", exec_acl_tile_contraction},
+        {"reindex", exec_acl_reindex},
+        {"reindex_reduce", exec_acl_reindex_reduce},
         {"setitem", [](Op *op)
          {
              exec_native_acl_setitem(op);
@@ -1378,6 +1401,10 @@ namespace jittor
             unsupported = acl_getitem_unsupported_reason(op, /*check_storage=*/throw_invalid_variant);
         else if (unsupported.empty() && op->is_op(op_ids::setitem()))
             unsupported = acl_setitem_unsupported_reason(op, /*check_storage=*/throw_invalid_variant);
+        else if (unsupported.empty() && matches_optional_op(op, op_id_reindex()))
+            unsupported = acl_reindex_unsupported_reason(op);
+        else if (unsupported.empty() && matches_optional_op(op, op_id_reindex_reduce()))
+            unsupported = acl_reindex_reduce_unsupported_reason(op);
         else if (matches_optional_op(op, op_id_argsort()))
         {
             auto *sort = static_cast<ArgsortOp *>(op);
