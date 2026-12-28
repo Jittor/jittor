@@ -609,6 +609,10 @@ Example::
     strict = (_STRICT_SCATTER_BOUNDS if isinstance(x, Var) and type(x) is not Var
               and x.placement_backend == 1 else 0)
     fast = getattr(gather, "_cuda_fast", None)
+    # Pending tensors may match an optional fused gather kernel (e.g. pending
+    # log_softmax -> selective log_softmax gather) before the native gather slot.
+    if isinstance(x, Var) and not x.is_finished:
+        fast = None
     if fast is not None:
         if not _CUDA_INDEXING_LOADED:
             _ensure_cuda_indexing()

@@ -389,6 +389,50 @@ class TestSoftmaxCudaGrad(unittest.TestCase):
                     np.testing.assert_allclose(actual, expected, rtol=0.02, atol=0.002)
 
 
+    def test_native_cuda_selective_log_softmax_grad_and_targets(self):
+        """P0-J & P1-K: pure native jittor_core.Var CUDA log_softmax.gather fusion & jt.grad targets."""
+        for dtype in ("float32", "bfloat16"):
+            tol = 1e-4 if dtype == "float32" else 2e-2
+            with jt.flag_scope(use_cuda=1):
+                x = jt.zeros((4, 8192), dtype=dtype).cuda().start_grad()
+                idx = jt.zeros((4, 1), dtype="int64").cuda().stop_grad()
+
+                # Forward + x grad without weakref TypeError on native jittor_core.Var
+                lp = jt.nn.log_softmax(x, -1)
+                out = lp.gather(-1, idx)
+                gx = jt.grad(out.sum(), x)
+                np.testing.assert_allclose(float(gx[0, 0].item()), 1.0 - 1.0 / 8192, atol=tol)
+
+                # Single-target jt.grad(loss, lp)
+                lp1 = jt.nn.log_softmax(x, -1)
+                g_lp1 = jt.grad(lp1.gather(-1, idx).sum(), lp1)
+                np.testing.assert_allclose(float(g_lp1[0, 0].item()), 1.0, atol=tol)
+                np.testing.assert_allclose(float(g_lp1[0, 1].item()), 0.0, atol=tol)
+
+                # Simultaneous-target jt.grad(loss, [lp, x])
+                lp2 = jt.nn.log_softmax(x, -1)
+                g_lp2, g_x2 = jt.grad(lp2.gather(-1, idx).sum(), [lp2, x])
+                np.testing.assert_allclose(float(g_lp2[0, 0].item()), 1.0, atol=tol)
+                np.testing.assert_allclose(float(g_lp2[0, 1].item()), 0.0, atol=tol)
+                np.testing.assert_allclose(float(g_x2[0, 0].item()), 1.0 - 1.0 / 8192, atol=tol)
+
+                # Multi-consumer jt.grad(loss, lp)
+                lp3 = jt.nn.log_softmax(x, -1)
+                g_lp3 = jt.grad(lp3.gather(-1, idx).sum() + lp3[:, :2].sum(), lp3)
+                np.testing.assert_allclose(float(g_lp3[0, 0].item()), 2.0, atol=tol)
+                np.testing.assert_allclose(float(g_lp3[0, 1].item()), 1.0, atol=tol)
+                np.testing.assert_allclose(float(g_lp3[0, 2].item()), 0.0, atol=tol)
+
+                # Late hook on native lp
+                lp4 = jt.nn.log_softmax(x, -1)
+                out4 = lp4.gather(-1, idx)
+                hits = []
+                lp4.register_hook(lambda g: hits.append(1) or g * 2.0)
+                g_x4 = jt.grad(out4.sum(), x)
+                self.assertEqual(len(hits), 1)
+                np.testing.assert_allclose(float(g_x4[0, 0].item()), 2.0 * (1.0 - 1.0 / 8192), atol=tol)
+
+
 class TestSoftmaxScheduleCoversBothKernels(unittest.TestCase):
     """The case table reaches every backward route. Needs no GPU.
 

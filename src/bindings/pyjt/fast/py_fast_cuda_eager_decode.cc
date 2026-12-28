@@ -4530,7 +4530,7 @@ PyObject* fast_functional_call(PyObject* state, PyObject* const* args,
                     }
                     bool sm_kernel_ok = sm_cache.ok;
                     if (dt_ok && dim_ok && dim == nd - 1 && xv->num > 0 && sm_len > 0
-                            && (sm_len <= 65536 || target_dt != ns_float32)
+                            && Kind == FOP_SOFTMAX && sm_len <= 4096
                             && !sm_masked_gather && !sm_short_attn
                             && (dt == ns_float32 || dt == ns_float16 || dt == ns_bfloat16)
                             && (target_dt == ns_float32 || target_dt == ns_float16 || target_dt == ns_bfloat16)
