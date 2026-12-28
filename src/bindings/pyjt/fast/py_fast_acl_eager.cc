@@ -481,16 +481,11 @@ PyObject* try_acl_eager_clip_grad_norm(PyObject* grads_obj, double max_norm,
     for (Py_ssize_t i = 0; i < n; ++i) {
         PyObject* g_obj = PyTuple_GET_ITEM(grads_tuple.obj, i);
         auto* gh = GET_RAW_PTR(VarHolder, g_obj);
-        Var* gv = gh->var;
-        if (!gv || gh->view || gh->views) Py_RETURN_NONE;
-        if (!no_grad_mode
-                && (gh->get_requires_grad()
-                    || (!gv->is_stop_grad() && !gv->flag(VarFlags::_requires_grad_disabled))))
+        if (!can_write_clip_gradient(gh, no_grad_mode) || gh->view || gh->views)
             Py_RETURN_NONE;
-        if (!gv->is_finished() || gv->flag(VarFlags::_kept)
-                || gv->flag(VarFlags::_execution_failed)
-                || !gv->is_contiguous() || gv->storage_offset_bytes != 0
-                || gv->share_next || gv->capture_owners || !gv->_outputs.empty())
+        Var* gv = gh->var;
+        if (!gv->is_finished() || gv->storage_offset_bytes != 0
+                || gv->share_next || !gv->_outputs.empty())
             Py_RETURN_NONE;
         const NanoString dt = gv->dtype();
         uint8_t dt_id = 255;
@@ -557,15 +552,8 @@ PyObject* try_acl_eager_clip_grad_norm(PyObject* grads_obj, double max_norm,
             Py_RETURN_NONE;
         }
     }
-    for (VarHolder* gh : holders) {
-        gh->record_inplace_write();
-    }
-    PyObjHolder norm_py(make_py_var_typed(
-        reinterpret_cast<PyTypeObject*>(result_type), move(total_norm), false));
-    if (!norm_py.obj) return nullptr;
-    PyObjHolder kind_py(PyLong_FromLong(out_kind));
-    if (!kind_py.obj) return nullptr;
-    return PyTuple_Pack(2, norm_py.obj, kind_py.obj);
+    record_clip_writes(holders);
+    return pack_clip_norm(result_type, move(total_norm), out_kind);
 #else
     (void)grads_obj; (void)max_norm; (void)eps; (void)result_type;
     Py_RETURN_NONE;

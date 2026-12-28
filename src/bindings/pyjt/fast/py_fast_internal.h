@@ -322,6 +322,33 @@ inline VarPtr alloc_cuda_var(const NanoVector& shape, NanoString dtype, int dev_
     return vp;
 }
 
+// A mutable batch may contain pending CUDA gradients. Check their common
+// invariants before submission, then let each backend validate its own views.
+inline bool can_write_clip_gradient(VarHolder* holder, bool no_grad_mode) {
+    auto* value = holder->var;
+    if (!value || value->is_meta || value->flag(VarFlags::_kept)
+            || value->flag(VarFlags::_execution_failed)
+            || !value->is_contiguous() || value->capture_owners)
+        return false;
+    return no_grad_mode || (!holder->get_requires_grad()
+        && (value->is_stop_grad() || value->flag(VarFlags::_requires_grad_disabled)));
+}
+
+inline void record_clip_writes(const vector<VarHolder*>& holders) {
+    for (auto* holder : holders) holder->record_inplace_write();
+}
+
+// Return the accumulation scalar plus the cast requested by the frontend.
+// The read-only norm route shares this conversion but never publishes a write.
+inline PyObject* pack_clip_norm(PyObject* result_type, VarPtr&& total_norm, int out_kind) {
+    PyObjHolder norm(make_py_var_typed(
+        reinterpret_cast<PyTypeObject*>(result_type), std::move(total_norm), false));
+    if (!norm.obj) return nullptr;
+    PyObjHolder kind(PyLong_FromLong(out_kind));
+    if (!kind.obj) return nullptr;
+    return PyTuple_Pack(2, norm.obj, kind.obj);
+}
+
 // Roofline fusion-preservation threshold for eager elementwise CUDA ops.
 // Tensors up to 2M elements (~4 MiB BF16/FP16, 8 MiB FP32) are host-dispatch
 // latency bound and benefit 1.6-5.0x from eager launch; larger tensors are
