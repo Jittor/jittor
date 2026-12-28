@@ -59,6 +59,7 @@ class TriuACL(jt.Function):
 _TRIL_PROGRAMS = {}
 _DIAG_PROGRAMS = {}
 _CUMMIN_PROGRAMS = {}
+_CUMMAX_PROGRAMS = {}
 _HISTC_PROGRAMS = {}
 _ATAN2_PROGRAM = [None]
 
@@ -146,6 +147,33 @@ class CumminACL(jt.Function):
         self._in_dtype = x.dtype
         vals, idx = acl_emit(
             _cummin_program(d), [x.contiguous()], [x.dtype, "int64"], [x.shape, x.shape]
+        )
+        self._idx = idx
+        return vals, idx
+
+    def grad(self, grad_vals, _grad_idx=None):
+        if grad_vals is None:
+            return jt.zeros(self._in_shape, dtype=self._in_dtype)
+        zeros = jt.zeros(self._in_shape, dtype=grad_vals.dtype)
+        return zeros.scatter(self._dim, self._idx, grad_vals, reduce="add")
+
+
+def _cummax_program(dim):
+    program = _CUMMAX_PROGRAMS.get(dim)
+    if program is None:
+        program = acl_program("Cummax", 1, 2, attributes={"dim": int(dim)})
+        _CUMMAX_PROGRAMS[dim] = program
+    return program
+
+
+class CummaxACL(jt.Function):
+    def execute(self, x, dim):
+        d = int(dim)
+        self._dim = d
+        self._in_shape = tuple(int(s) for s in x.shape)
+        self._in_dtype = x.dtype
+        vals, idx = acl_emit(
+            _cummax_program(d), [x.contiguous()], [x.dtype, "int64"], [x.shape, x.shape]
         )
         self._idx = idx
         return vals, idx

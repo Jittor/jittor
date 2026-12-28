@@ -29,6 +29,8 @@
 #include <aclnnop/aclnn_fill_scalar.h>
 #include "aclops/utils.h"
 #include "aclops/scan_op_acl.h"
+#include "ops/backend_dispatch.h"
+#include "bindings/pyjt/fast/py_fast_internal.h"
 
 namespace jittor {
 namespace {
@@ -818,7 +820,966 @@ int choose_affine_regime(int64_t inner) {
     return 1;
 }
 
+
+// =========================================================================
+// Native Ascend C AIV Unary Scan Engine (Add / Mul / Max / Min):
+//   Supports fp32 / fp16 / bf16 with internal FP32 accumulation, runtime
+//   reverse (0/1) and exclusive (0/1) in ONE single device pass (zero Flip,
+//   zero SliceV2/PadNd, zero FP32 HBM scratch).
+//   Exact IEEE NaN propagation (via CMPMODE::EQ + non-aliasing Select) and
+//   exact -0.0 signbit preservation (via UB-to-UB DataCopy).
+// =========================================================================
+using UnaryScanLaunchFn = void (*)(
+    void *x_ptr, void *y_ptr,
+    uint32_t outer, uint32_t length, uint32_t inner,
+    uint32_t reverse, uint32_t exclusive,
+    uint32_t bd, void *stream);
+
+static const char *unary_kind_name(int kind) {
+    switch (kind) {
+        case ScanOp::Add: return "add";
+        case ScanOp::Mul: return "mul";
+        case ScanOp::Max: return "max";
+        case ScanOp::Min: return "min";
+        default: return "unk";
+    }
+}
+
+static const char *unary_identity_expr(int kind) {
+    switch (kind) {
+        case ScanOp::Add: return "0.0f";
+        case ScanOp::Mul: return "1.0f";
+        case ScanOp::Max: return "-__builtin_inff()";
+        case ScanOp::Min: return "__builtin_inff()";
+        default: return "0.0f";
+    }
+}
+
+static void emit_simd_minmax_step(std::string &s, const char *indent,
+                                  const char *h_name, const char *x_expr,
+                                  const char *d_al_expr, bool is_min) {
+    const char *cmp_mode = is_min ? "CMPMODE::LT" : "CMPMODE::GT";
+    s += std::string(indent) + "Compare(m_h, " + h_name + ", " + h_name + ", CMPMODE::EQ, " + d_al_expr + ");\n";
+    s += std::string(indent) + "Compare(m_x, " + x_expr + ", " + x_expr + ", CMPMODE::EQ, " + d_al_expr + ");\n";
+    s += std::string(indent) + "Compare(m_w, " + x_expr + ", " + h_name + ", " + cmp_mode + ", " + d_al_expr + ");\n";
+    s += std::string(indent) + "PipeBarrier<PIPE_V>();\n";
+    s += std::string(indent) + "Select(tmp_f, m_w, " + x_expr + ", " + h_name + ", SELMODE::VSEL_TENSOR_TENSOR_MODE, " + d_al_expr + ");\n";
+    s += std::string(indent) + "PipeBarrier<PIPE_V>();\n";
+    s += std::string(indent) + "Select(cand_f, m_x, tmp_f, " + x_expr + ", SELMODE::VSEL_TENSOR_TENSOR_MODE, " + d_al_expr + ");\n";
+    s += std::string(indent) + "PipeBarrier<PIPE_V>();\n";
+    s += std::string(indent) + "Select(tmp_f, m_h, cand_f, " + h_name + ", SELMODE::VSEL_TENSOR_TENSOR_MODE, " + d_al_expr + ");\n";
+    s += std::string(indent) + "PipeBarrier<PIPE_V>();\n";
+    s += std::string(indent) + "DataCopy(" + h_name + ", tmp_f, " + d_al_expr + ");\n";
+    s += std::string(indent) + "PipeBarrier<PIPE_V>();\n";
+}
+
+std::string build_unary_batched_src(int dt_code, int kind) {
+    const char *CT = ctype_for_code(dt_code);
+    const int dsz = dsize_for_code(dt_code);
+    const bool narrow = (dt_code != 0);
+    const bool is_minmax = (kind == ScanOp::Max || kind == ScanOp::Min);
+    const bool is_min = (kind == ScanOp::Min);
+    std::string s;
+    s += "#include \"kernel_operator.h\"\n#include <acl/acl.h>\nusing namespace AscendC;\n\n";
+    s += "constexpr uint32_t MAX_ELEMS = 8192;\n";
+    s += "constexpr uint32_t MAX_D = 512;\n\n";
+    s += "extern \"C\" __global__ __aicore__ void jt_unary_batched_kernel(\n";
+    s += "    GM_ADDR gx, GM_ADDR gy,\n";
+    s += "    uint32_t outer, uint32_t L, uint32_t D,\n";
+    s += "    uint32_t reverse, uint32_t exclusive)\n{\n";
+    s += "    uint32_t blocks = GetBlockNum();\n";
+    s += "    uint32_t bid = GetBlockIdx();\n";
+    s += "    if (bid >= outer) return;\n";
+    s += "    uint32_t tc_max = MAX_ELEMS / D;\n";
+    s += "    if (tc_max < 1u) tc_max = 1u;\n";
+    s += "    uint32_t d_al = (D + 63u) & ~63u;\n";
+    s += "    TPipe pipe;\n";
+    s += "    TBuf<QuePosition::VECCALC> b_xf, b_yf, b_hf;\n";
+    s += "    pipe.InitBuffer(b_xf, (MAX_ELEMS + 64u) * 4u);\n";
+    s += "    pipe.InitBuffer(b_yf, MAX_ELEMS * 4u);\n";
+    s += "    pipe.InitBuffer(b_hf, MAX_D * 4u);\n";
+    if (is_minmax) {
+        s += "    TBuf<QuePosition::VECCALC> b_tmp, b_cand, b_mh, b_mx, b_mw;\n";
+        s += "    pipe.InitBuffer(b_tmp, MAX_D * 4u);\n";
+        s += "    pipe.InitBuffer(b_cand, MAX_D * 4u);\n";
+        s += "    pipe.InitBuffer(b_mh, 128u);\n";
+        s += "    pipe.InitBuffer(b_mx, 128u);\n";
+        s += "    pipe.InitBuffer(b_mw, 128u);\n";
+        s += "    LocalTensor<float> tmp_f = b_tmp.Get<float>();\n";
+        s += "    LocalTensor<float> cand_f = b_cand.Get<float>();\n";
+        s += "    LocalTensor<uint8_t> m_h = b_mh.Get<uint8_t>();\n";
+        s += "    LocalTensor<uint8_t> m_x = b_mx.Get<uint8_t>();\n";
+        s += "    LocalTensor<uint8_t> m_w = b_mw.Get<uint8_t>();\n";
+    }
+    if (narrow) {
+        s += "    TBuf<QuePosition::VECCALC> b_xr, b_yr;\n";
+        s += "    pipe.InitBuffer(b_xr, MAX_ELEMS * 2u);\n";
+        s += "    pipe.InitBuffer(b_yr, MAX_ELEMS * 2u);\n";
+        s += std::string("    LocalTensor<") + CT + "> x_raw = b_xr.Get<" + CT + ">();\n";
+        s += std::string("    LocalTensor<") + CT + "> y_raw = b_yr.Get<" + CT + ">();\n";
+    }
+    s += "    LocalTensor<float> x_f = b_xf.Get<float>();\n";
+    s += "    LocalTensor<float> y_f = b_yf.Get<float>();\n";
+    s += "    LocalTensor<float> h_f = b_hf.Get<float>();\n";
+    s += std::string("    GlobalTensor<") + CT + "> gm_x, gm_y;\n";
+    s += std::string("    gm_x.SetGlobalBuffer((__gm__ ") + CT + "*)gx);\n";
+    s += std::string("    gm_y.SetGlobalBuffer((__gm__ ") + CT + "*)gy);\n\n";
+
+    auto emit_update = [&](const char *indent, const char *first_cond) {
+        s += std::string(indent) + "if (" + first_cond + ") {\n";
+        s += std::string(indent) + "    if (exclusive) {\n";
+        s += std::string(indent) + "        DataCopy(y_f[off], h_f, D);\n";
+        s += std::string(indent) + "        PipeBarrier<PIPE_V>();\n";
+        s += std::string(indent) + "        DataCopy(h_f, x_f[off], D);\n";
+        s += std::string(indent) + "        PipeBarrier<PIPE_V>();\n";
+        s += std::string(indent) + "    } else {\n";
+        s += std::string(indent) + "        DataCopy(h_f, x_f[off], D);\n";
+        s += std::string(indent) + "        PipeBarrier<PIPE_V>();\n";
+        s += std::string(indent) + "        DataCopy(y_f[off], h_f, D);\n";
+        s += std::string(indent) + "        PipeBarrier<PIPE_V>();\n";
+        s += std::string(indent) + "    }\n";
+        s += std::string(indent) + "} else {\n";
+        s += std::string(indent) + "    if (exclusive) {\n";
+        s += std::string(indent) + "        DataCopy(y_f[off], h_f, D);\n";
+        s += std::string(indent) + "        PipeBarrier<PIPE_V>();\n";
+        s += std::string(indent) + "    }\n";
+        if (kind == ScanOp::Add) {
+            s += std::string(indent) + "    Add(h_f, h_f, x_f[off], D);\n";
+            s += std::string(indent) + "    PipeBarrier<PIPE_V>();\n";
+        } else if (kind == ScanOp::Mul) {
+            s += std::string(indent) + "    Mul(h_f, h_f, x_f[off], D);\n";
+            s += std::string(indent) + "    PipeBarrier<PIPE_V>();\n";
+        } else {
+            emit_simd_minmax_step(s, (std::string(indent) + "    ").c_str(),
+                                  "h_f", "x_f[off]", "d_al", is_min);
+        }
+        s += std::string(indent) + "    if (!exclusive) {\n";
+        s += std::string(indent) + "        DataCopy(y_f[off], h_f, D);\n";
+        s += std::string(indent) + "        PipeBarrier<PIPE_V>();\n";
+        s += std::string(indent) + "    }\n";
+        s += std::string(indent) + "}\n";
+    };
+
+    s += "    for (uint32_t row = bid; row < outer; row += blocks) {\n";
+    s += "        uint64_t row_base = (uint64_t)row * (uint64_t)L * (uint64_t)D;\n";
+    s += std::string("        Duplicate(h_f, ") + unary_identity_expr(kind) + ", d_al);\n";
+    s += "        PipeBarrier<PIPE_ALL>();\n";
+    s += "        if (!reverse) {\n";
+    s += "            for (uint32_t t0 = 0; t0 < L; t0 += tc_max) {\n";
+    s += "                uint32_t cnt = (L - t0) < tc_max ? (L - t0) : tc_max;\n";
+    s += "                uint32_t elems = cnt * D;\n";
+    s += "                uint64_t g_off = row_base + (uint64_t)t0 * (uint64_t)D;\n";
+    s += "                DataCopyExtParams ep{1, elems * " + std::to_string(dsz) + "u, 0, 0, 0};\n";
+    s += std::string("                DataCopyPadExtParams<") + CT + "> pp{false, 0, 0, 0};\n";
+    if (narrow) {
+        s += "                DataCopyPad(x_raw, gm_x[g_off], ep, pp);\n";
+        s += "                PipeBarrier<PIPE_ALL>();\n";
+        s += "                Cast(x_f, x_raw, RoundMode::CAST_NONE, elems);\n";
+        s += "                PipeBarrier<PIPE_V>();\n";
+    } else {
+        s += "                DataCopyPad(x_f, gm_x[g_off], ep, pp);\n";
+        s += "                PipeBarrier<PIPE_ALL>();\n";
+    }
+    s += "                for (uint32_t j = 0; j < cnt; ++j) {\n";
+    s += "                    uint32_t off = j * D;\n";
+    emit_update("                    ", "t0 == 0u && j == 0u");
+    s += "                }\n";
+    if (narrow) {
+        s += "                Cast(y_raw, y_f, RoundMode::CAST_RINT, elems);\n";
+        s += "                PipeBarrier<PIPE_ALL>();\n";
+        s += "                DataCopyPad(gm_y[g_off], y_raw, ep);\n";
+    } else {
+        s += "                PipeBarrier<PIPE_ALL>();\n";
+        s += "                DataCopyPad(gm_y[g_off], y_f, ep);\n";
+    }
+    s += "                PipeBarrier<PIPE_ALL>();\n";
+    s += "            }\n";
+    s += "        } else {\n";
+    s += "            for (uint32_t k0 = 0; k0 < L; k0 += tc_max) {\n";
+    s += "                uint32_t t_end = L - k0;\n";
+    s += "                uint32_t cnt = t_end < tc_max ? t_end : tc_max;\n";
+    s += "                uint32_t t0 = t_end - cnt;\n";
+    s += "                uint32_t elems = cnt * D;\n";
+    s += "                uint64_t g_off = row_base + (uint64_t)t0 * (uint64_t)D;\n";
+    s += "                DataCopyExtParams ep{1, elems * " + std::to_string(dsz) + "u, 0, 0, 0};\n";
+    s += std::string("                DataCopyPadExtParams<") + CT + "> pp{false, 0, 0, 0};\n";
+    if (narrow) {
+        s += "                DataCopyPad(x_raw, gm_x[g_off], ep, pp);\n";
+        s += "                PipeBarrier<PIPE_ALL>();\n";
+        s += "                Cast(x_f, x_raw, RoundMode::CAST_NONE, elems);\n";
+        s += "                PipeBarrier<PIPE_V>();\n";
+    } else {
+        s += "                DataCopyPad(x_f, gm_x[g_off], ep, pp);\n";
+        s += "                PipeBarrier<PIPE_ALL>();\n";
+    }
+    s += "                for (int32_t j = (int32_t)cnt - 1; j >= 0; --j) {\n";
+    s += "                    uint32_t off = (uint32_t)j * D;\n";
+    emit_update("                    ", "k0 == 0u && (uint32_t)j == cnt - 1u");
+    s += "                }\n";
+    if (narrow) {
+        s += "                Cast(y_raw, y_f, RoundMode::CAST_RINT, elems);\n";
+        s += "                PipeBarrier<PIPE_ALL>();\n";
+        s += "                DataCopyPad(gm_y[g_off], y_raw, ep);\n";
+    } else {
+        s += "                PipeBarrier<PIPE_ALL>();\n";
+        s += "                DataCopyPad(gm_y[g_off], y_f, ep);\n";
+    }
+    s += "                PipeBarrier<PIPE_ALL>();\n";
+    s += "            }\n";
+    s += "        }\n";
+    s += "    }\n}\n\n";
+    s += "extern \"C\" void jt_unary_batched_launch(void* x, void* y, uint32_t O, uint32_t L, uint32_t D, uint32_t rev, uint32_t excl, uint32_t bd, void* stream)\n{\n";
+    s += "    jt_unary_batched_kernel<<<bd, nullptr, (aclrtStream)stream>>>((GM_ADDR)x, (GM_ADDR)y, O, L, D, rev, excl);\n}\n";
+    return s;
+}
+
+std::string build_unary_wide_src(int dt_code, int kind) {
+    const char *CT = ctype_for_code(dt_code);
+    const int dsz = dsize_for_code(dt_code);
+    const bool narrow = (dt_code != 0);
+    const bool is_minmax = (kind == ScanOp::Max || kind == ScanOp::Min);
+    const bool is_min = (kind == ScanOp::Min);
+    std::string s;
+    s += "#include \"kernel_operator.h\"\n#include <acl/acl.h>\nusing namespace AscendC;\n\n";
+    s += "constexpr uint32_t TILE_D = 2048;\n\n";
+    s += "extern \"C\" __global__ __aicore__ void jt_unary_wide_kernel(\n";
+    s += "    GM_ADDR gx, GM_ADDR gy,\n";
+    s += "    uint32_t outer, uint32_t L, uint32_t D,\n";
+    s += "    uint32_t reverse, uint32_t exclusive)\n{\n";
+    s += "    uint32_t blocks = GetBlockNum();\n";
+    s += "    uint32_t bid = GetBlockIdx();\n";
+    s += "    uint32_t n_dtiles = (D + TILE_D - 1u) / TILE_D;\n";
+    s += "    uint64_t total_work = (uint64_t)outer * (uint64_t)n_dtiles;\n";
+    s += "    if (bid >= total_work) return;\n";
+    s += "    TPipe pipe;\n";
+    s += "    TBuf<QuePosition::VECCALC> b_xf, b_yf, b_hf;\n";
+    s += "    pipe.InitBuffer(b_xf, TILE_D * 4u);\n";
+    s += "    pipe.InitBuffer(b_yf, TILE_D * 4u);\n";
+    s += "    pipe.InitBuffer(b_hf, TILE_D * 4u);\n";
+    if (is_minmax) {
+        s += "    TBuf<QuePosition::VECCALC> b_tmp, b_cand, b_mh, b_mx, b_mw;\n";
+        s += "    pipe.InitBuffer(b_tmp, TILE_D * 4u);\n";
+        s += "    pipe.InitBuffer(b_cand, TILE_D * 4u);\n";
+        s += "    pipe.InitBuffer(b_mh, 320u);\n";
+        s += "    pipe.InitBuffer(b_mx, 320u);\n";
+        s += "    pipe.InitBuffer(b_mw, 320u);\n";
+        s += "    LocalTensor<float> tmp_f = b_tmp.Get<float>();\n";
+        s += "    LocalTensor<float> cand_f = b_cand.Get<float>();\n";
+        s += "    LocalTensor<uint8_t> m_h = b_mh.Get<uint8_t>();\n";
+        s += "    LocalTensor<uint8_t> m_x = b_mx.Get<uint8_t>();\n";
+        s += "    LocalTensor<uint8_t> m_w = b_mw.Get<uint8_t>();\n";
+    }
+    if (narrow) {
+        s += "    TBuf<QuePosition::VECCALC> b_xr, b_yr;\n";
+        s += "    pipe.InitBuffer(b_xr, TILE_D * 2u);\n";
+        s += "    pipe.InitBuffer(b_yr, TILE_D * 2u);\n";
+        s += std::string("    LocalTensor<") + CT + "> x_raw = b_xr.Get<" + CT + ">();\n";
+        s += std::string("    LocalTensor<") + CT + "> y_raw = b_yr.Get<" + CT + ">();\n";
+    }
+    s += "    LocalTensor<float> x_f = b_xf.Get<float>();\n";
+    s += "    LocalTensor<float> y_f = b_yf.Get<float>();\n";
+    s += "    LocalTensor<float> h_f = b_hf.Get<float>();\n";
+    s += std::string("    GlobalTensor<") + CT + "> gm_x, gm_y;\n";
+    s += std::string("    gm_x.SetGlobalBuffer((__gm__ ") + CT + "*)gx);\n";
+    s += std::string("    gm_y.SetGlobalBuffer((__gm__ ") + CT + "*)gy);\n\n";
+
+    s += "    for (uint64_t w = bid; w < total_work; w += blocks) {\n";
+    s += "        uint32_t row = (uint32_t)(w / n_dtiles);\n";
+    s += "        uint32_t dt = (uint32_t)(w % n_dtiles);\n";
+    s += "        uint32_t d0 = dt * TILE_D;\n";
+    s += "        uint32_t dc = (D - d0) < TILE_D ? (D - d0) : TILE_D;\n";
+    s += "        uint32_t dc_al = (dc + 63u) & ~63u;\n";
+    s += "        uint64_t row_base = (uint64_t)row * (uint64_t)L * (uint64_t)D + (uint64_t)d0;\n";
+    s += "        DataCopyExtParams ep{1, dc * " + std::to_string(dsz) + "u, 0, 0, 0};\n";
+    s += std::string("        DataCopyPadExtParams<") + CT + "> pp{false, 0, 0, 0};\n";
+    s += std::string("        Duplicate(h_f, ") + unary_identity_expr(kind) + ", dc_al);\n";
+    s += "        Duplicate(x_f, 0.0f, dc_al);\n";
+    s += "        PipeBarrier<PIPE_ALL>();\n";
+    s += "        for (uint32_t step = 0; step < L; ++step) {\n";
+    s += "            uint32_t t = reverse ? (L - 1u - step) : step;\n";
+    s += "            uint64_t g_off = row_base + (uint64_t)t * (uint64_t)D;\n";
+    if (narrow) {
+        s += "            DataCopyPad(x_raw, gm_x[g_off], ep, pp);\n";
+        s += "            PipeBarrier<PIPE_ALL>();\n";
+        s += "            Cast(x_f, x_raw, RoundMode::CAST_NONE, dc);\n";
+        s += "            PipeBarrier<PIPE_V>();\n";
+    } else {
+        s += "            DataCopyPad(x_f, gm_x[g_off], ep, pp);\n";
+        s += "            PipeBarrier<PIPE_ALL>();\n";
+    }
+    s += "            if (step == 0u) {\n";
+    s += "                if (exclusive) {\n";
+    s += "                    DataCopy(y_f, h_f, dc_al);\n";
+    s += "                    PipeBarrier<PIPE_V>();\n";
+    s += "                    DataCopy(h_f, x_f, dc_al);\n";
+    s += "                    PipeBarrier<PIPE_V>();\n";
+    s += "                } else {\n";
+    s += "                    DataCopy(h_f, x_f, dc_al);\n";
+    s += "                    PipeBarrier<PIPE_V>();\n";
+    s += "                    DataCopy(y_f, h_f, dc_al);\n";
+    s += "                    PipeBarrier<PIPE_V>();\n";
+    s += "                }\n";
+    s += "            } else {\n";
+    s += "                if (exclusive) {\n";
+    s += "                    DataCopy(y_f, h_f, dc_al);\n";
+    s += "                    PipeBarrier<PIPE_V>();\n";
+    s += "                }\n";
+    if (kind == ScanOp::Add) {
+        s += "                Add(h_f, h_f, x_f, dc);\n";
+        s += "                PipeBarrier<PIPE_V>();\n";
+    } else if (kind == ScanOp::Mul) {
+        s += "                Mul(h_f, h_f, x_f, dc);\n";
+        s += "                PipeBarrier<PIPE_V>();\n";
+    } else {
+        emit_simd_minmax_step(s, "                ", "h_f", "x_f", "dc_al", is_min);
+    }
+    s += "                if (!exclusive) {\n";
+    s += "                    DataCopy(y_f, h_f, dc_al);\n";
+    s += "                    PipeBarrier<PIPE_V>();\n";
+    s += "                }\n";
+    s += "            }\n";
+    if (narrow) {
+        s += "            Cast(y_raw, y_f, RoundMode::CAST_RINT, dc);\n";
+        s += "            PipeBarrier<PIPE_ALL>();\n";
+        s += "            DataCopyPad(gm_y[g_off], y_raw, ep);\n";
+    } else {
+        s += "            PipeBarrier<PIPE_ALL>();\n";
+        s += "            DataCopyPad(gm_y[g_off], y_f, ep);\n";
+    }
+    s += "            PipeBarrier<PIPE_ALL>();\n";
+    s += "        }\n";
+    s += "    }\n}\n\n";
+    s += "extern \"C\" void jt_unary_wide_launch(void* x, void* y, uint32_t O, uint32_t L, uint32_t D, uint32_t rev, uint32_t excl, uint32_t bd, void* stream)\n{\n";
+    s += "    jt_unary_wide_kernel<<<bd, nullptr, (aclrtStream)stream>>>((GM_ADDR)x, (GM_ADDR)y, O, L, D, rev, excl);\n}\n";
+    return s;
+}
+
+std::string build_unary_narrow_src(int dt_code, int kind) {
+    const char *CT = ctype_for_code(dt_code);
+    const int dsz = dsize_for_code(dt_code);
+    const bool narrow = (dt_code != 0);
+    std::string s;
+    s += "#include \"kernel_operator.h\"\n#include <acl/acl.h>\nusing namespace AscendC;\n\n";
+    s += "constexpr uint32_t MAX_ELEMS = 4096;\n\n";
+    s += "static __aicore__ inline bool jt_is_nan_f32(float v) {\n";
+    s += "    uint32_t u = *reinterpret_cast<const uint32_t*>(&v);\n";
+    s += "    return (u & 0x7fffffffu) > 0x7f800000u;\n";
+    s += "}\n\n";
+    s += "static __aicore__ inline float jt_combine(float acc, float v) {\n";
+    if (kind == ScanOp::Add) {
+        s += "    return acc + v;\n";
+    } else if (kind == ScanOp::Mul) {
+        s += "    return acc * v;\n";
+    } else if (kind == ScanOp::Max) {
+        s += "    if (jt_is_nan_f32(acc)) return acc;\n";
+        s += "    if (jt_is_nan_f32(v) || v > acc) return v;\n";
+        s += "    return acc;\n";
+    } else {
+        s += "    if (jt_is_nan_f32(acc)) return acc;\n";
+        s += "    if (jt_is_nan_f32(v) || v < acc) return v;\n";
+        s += "    return acc;\n";
+    }
+    s += "}\n\n";
+
+    s += "extern \"C\" __global__ __aicore__ void jt_unary_narrow_kernel(\n";
+    s += "    GM_ADDR gx, GM_ADDR gy,\n";
+    s += "    uint32_t outer, uint32_t L, uint32_t D,\n";
+    s += "    uint32_t reverse, uint32_t exclusive)\n{\n";
+    s += "    uint32_t blocks = GetBlockNum();\n";
+    s += "    uint32_t bid = GetBlockIdx();\n";
+    s += "    if (bid >= outer) return;\n";
+    s += "    uint32_t rows_per = (outer + blocks - 1u) / blocks;\n";
+    s += "    uint32_t r_beg = bid * rows_per;\n";
+    s += "    if (r_beg >= outer) return;\n";
+    s += "    uint32_t r_end = r_beg + rows_per;\n";
+    s += "    if (r_end > outer) r_end = outer;\n";
+    s += "    TPipe pipe;\n";
+    s += "    TBuf<QuePosition::VECCALC> b_xf, b_yf;\n";
+    s += "    pipe.InitBuffer(b_xf, MAX_ELEMS * 4u);\n";
+    s += "    pipe.InitBuffer(b_yf, MAX_ELEMS * 4u);\n";
+    if (narrow) {
+        s += "    TBuf<QuePosition::VECCALC> b_xr, b_yr;\n";
+        s += "    pipe.InitBuffer(b_xr, MAX_ELEMS * 2u);\n";
+        s += "    pipe.InitBuffer(b_yr, MAX_ELEMS * 2u);\n";
+        s += std::string("    LocalTensor<") + CT + "> x_raw = b_xr.Get<" + CT + ">();\n";
+        s += std::string("    LocalTensor<") + CT + "> y_raw = b_yr.Get<" + CT + ">();\n";
+    }
+    s += "    LocalTensor<float> x_f = b_xf.Get<float>();\n";
+    s += "    LocalTensor<float> y_f = b_yf.Get<float>();\n";
+    s += std::string("    GlobalTensor<") + CT + "> gm_x, gm_y;\n";
+    s += std::string("    gm_x.SetGlobalBuffer((__gm__ ") + CT + "*)gx);\n";
+    s += std::string("    gm_y.SetGlobalBuffer((__gm__ ") + CT + "*)gy);\n\n";
+
+    s += std::string("    const float kIdent = ") + unary_identity_expr(kind) + ";\n";
+    s += "    uint64_t row_elems = (uint64_t)L * (uint64_t)D;\n";
+    s += "    if (row_elems <= (uint64_t)MAX_ELEMS) {\n";
+    s += "        // Batched-Row burst DMA: packs multiple outer rows per DataCopyPad.\n";
+    s += "        uint32_t re = (uint32_t)row_elems;\n";
+    s += "        uint32_t rb_max = MAX_ELEMS / re;\n";
+    s += "        if (rb_max < 1u) rb_max = 1u;\n";
+    s += "        for (uint32_t r0 = r_beg; r0 < r_end; r0 += rb_max) {\n";
+    s += "            uint32_t rb = (r_end - r0) < rb_max ? (r_end - r0) : rb_max;\n";
+    s += "            uint32_t elems = rb * re;\n";
+    s += "            uint64_t g_off = (uint64_t)r0 * row_elems;\n";
+    s += "            DataCopyExtParams ep{1, elems * " + std::to_string(dsz) + "u, 0, 0, 0};\n";
+    s += std::string("            DataCopyPadExtParams<") + CT + "> pp{false, 0, 0, 0};\n";
+    if (narrow) {
+        s += "            DataCopyPad(x_raw, gm_x[g_off], ep, pp);\n";
+        s += "            PipeBarrier<PIPE_ALL>();\n";
+        s += "            Cast(x_f, x_raw, RoundMode::CAST_NONE, elems);\n";
+        s += "            PipeBarrier<PIPE_ALL>();\n";
+    } else {
+        s += "            DataCopyPad(x_f, gm_x[g_off], ep, pp);\n";
+        s += "            PipeBarrier<PIPE_ALL>();\n";
+    }
+    s += "            float h[8];\n";
+    s += "            for (uint32_t r = 0; r < rb; ++r) {\n";
+    s += "                uint32_t rbase = r * re;\n";
+    s += "                for (uint32_t d = 0; d < D; ++d) h[d] = kIdent;\n";
+    s += "                for (uint32_t step = 0; step < L; ++step) {\n";
+    s += "                    uint32_t t = reverse ? (L - 1u - step) : step;\n";
+    s += "                    uint32_t off = rbase + t * D;\n";
+    s += "                    for (uint32_t d = 0; d < D; ++d) {\n";
+    s += "                        float xv = x_f.GetValue(off + d);\n";
+    s += "                        if (step == 0u) {\n";
+    s += "                            if (exclusive) { y_f.SetValue(off + d, h[d]); h[d] = xv; }\n";
+    s += "                            else { h[d] = xv; y_f.SetValue(off + d, h[d]); }\n";
+    s += "                        } else {\n";
+    s += "                            if (exclusive) { y_f.SetValue(off + d, h[d]); h[d] = jt_combine(h[d], xv); }\n";
+    s += "                            else { h[d] = jt_combine(h[d], xv); y_f.SetValue(off + d, h[d]); }\n";
+    s += "                        }\n";
+    s += "                    }\n";
+    s += "                }\n";
+    s += "            }\n";
+    if (narrow) {
+        s += "            PipeBarrier<PIPE_ALL>();\n";
+        s += "            Cast(y_raw, y_f, RoundMode::CAST_RINT, elems);\n";
+        s += "            PipeBarrier<PIPE_ALL>();\n";
+        s += "            DataCopyPad(gm_y[g_off], y_raw, ep);\n";
+    } else {
+        s += "            PipeBarrier<PIPE_ALL>();\n";
+        s += "            DataCopyPad(gm_y[g_off], y_f, ep);\n";
+    }
+    s += "            PipeBarrier<PIPE_ALL>();\n";
+    s += "        }\n";
+    s += "    } else {\n";
+    s += "        // Streaming path for long sequences (L * D > MAX_ELEMS).\n";
+    s += "        uint32_t tc_max = MAX_ELEMS / D;\n";
+    s += "        if (tc_max < 1u) tc_max = 1u;\n";
+    s += "        float h[8];\n";
+    s += "        for (uint32_t row = r_beg; row < r_end; ++row) {\n";
+    s += "            uint64_t row_base = (uint64_t)row * row_elems;\n";
+    s += "            for (uint32_t d = 0; d < D; ++d) h[d] = kIdent;\n";
+    s += "            for (uint32_t k0 = 0; k0 < L; k0 += tc_max) {\n";
+    s += "                uint32_t cnt = (L - k0) < tc_max ? (L - k0) : tc_max;\n";
+    s += "                uint32_t t0 = reverse ? (L - k0 - cnt) : k0;\n";
+    s += "                uint32_t elems = cnt * D;\n";
+    s += "                uint64_t g_off = row_base + (uint64_t)t0 * (uint64_t)D;\n";
+    s += "                DataCopyExtParams ep{1, elems * " + std::to_string(dsz) + "u, 0, 0, 0};\n";
+    s += std::string("                DataCopyPadExtParams<") + CT + "> pp{false, 0, 0, 0};\n";
+    if (narrow) {
+        s += "                DataCopyPad(x_raw, gm_x[g_off], ep, pp);\n";
+        s += "                PipeBarrier<PIPE_ALL>();\n";
+        s += "                Cast(x_f, x_raw, RoundMode::CAST_NONE, elems);\n";
+        s += "                PipeBarrier<PIPE_ALL>();\n";
+    } else {
+        s += "                DataCopyPad(x_f, gm_x[g_off], ep, pp);\n";
+        s += "                PipeBarrier<PIPE_ALL>();\n";
+    }
+    s += "                for (uint32_t j = 0; j < cnt; ++j) {\n";
+    s += "                    uint32_t local_t = reverse ? (cnt - 1u - j) : j;\n";
+    s += "                    uint32_t off = local_t * D;\n";
+    s += "                    bool is_first = (k0 == 0u && j == 0u);\n";
+    s += "                    for (uint32_t d = 0; d < D; ++d) {\n";
+    s += "                        float xv = x_f.GetValue(off + d);\n";
+    s += "                        if (is_first) {\n";
+    s += "                            if (exclusive) { y_f.SetValue(off + d, h[d]); h[d] = xv; }\n";
+    s += "                            else { h[d] = xv; y_f.SetValue(off + d, h[d]); }\n";
+    s += "                        } else {\n";
+    s += "                            if (exclusive) { y_f.SetValue(off + d, h[d]); h[d] = jt_combine(h[d], xv); }\n";
+    s += "                            else { h[d] = jt_combine(h[d], xv); y_f.SetValue(off + d, h[d]); }\n";
+    s += "                        }\n";
+    s += "                    }\n";
+    s += "                }\n";
+    if (narrow) {
+        s += "                PipeBarrier<PIPE_ALL>();\n";
+        s += "                Cast(y_raw, y_f, RoundMode::CAST_RINT, elems);\n";
+        s += "                PipeBarrier<PIPE_ALL>();\n";
+        s += "                DataCopyPad(gm_y[g_off], y_raw, ep);\n";
+    } else {
+        s += "                PipeBarrier<PIPE_ALL>();\n";
+        s += "                DataCopyPad(gm_y[g_off], y_f, ep);\n";
+    }
+    s += "                PipeBarrier<PIPE_ALL>();\n";
+    s += "            }\n";
+    s += "        }\n";
+    s += "    }\n}\n\n";
+    s += "extern \"C\" void jt_unary_narrow_launch(void* x, void* y, uint32_t O, uint32_t L, uint32_t D, uint32_t rev, uint32_t excl, uint32_t bd, void* stream)\n{\n";
+    s += "    jt_unary_narrow_kernel<<<bd, nullptr, (aclrtStream)stream>>>((GM_ADDR)x, (GM_ADDR)y, O, L, D, rev, excl);\n}\n";
+    return s;
+}
+
+UnaryScanLaunchFn get_unary_kernel(int regime, int dt_code, int kind) {
+    // regime: 0=batched, 1=wide, 2=narrow; dt_code: 0=f32, 1=f16, 2=bf16; kind: 0..3
+    static UnaryScanLaunchFn cache[36] = {};
+    static bool tried[36] = {};
+    const int key = (regime * 12) + (dt_code * 4) + kind;
+    if (!tried[key]) {
+        tried[key] = true;
+        static const char *rnames[3] = {"batched", "wide", "narrow"};
+        static const char *dnames[3] = {"f32", "f16", "bf16"};
+        static const char *lnames[3] = {
+            "jt_unary_batched_launch", "jt_unary_wide_launch", "jt_unary_narrow_launch"};
+        std::string tag = std::string("acl_scan_unary_") + rnames[regime] + "_"
+            + dnames[dt_code] + "_" + unary_kind_name(kind);
+        std::string code = (regime == 0) ? build_unary_batched_src(dt_code, kind)
+            : (regime == 1) ? build_unary_wide_src(dt_code, kind)
+                            : build_unary_narrow_src(dt_code, kind);
+        cache[key] = reinterpret_cast<UnaryScanLaunchFn>(
+            acl_compile_ascendc_kernel(tag, code, lnames[regime]));
+    }
+    return cache[key];
+}
+
+int choose_unary_regime(int64_t inner) {
+    if (inner < 8) return 2;
+    if (inner <= 512 && (inner % 8) == 0) return 0;
+    return 1;
+}
+
+// =========================================================================
+// Native Ascend C AIV CumMax / CumMin (Values + int64 Indices) Engine:
+//   Exact PyTorch / CUDA FastCumminmaxOp semantics:
+//     - Earliest-tie index retention
+//     - Earliest-NaN propagation
+//     - Exact -0.0 signbit preservation
+//   3 regimes: Batched-Time (8 <= D <= 512, D%8==0), Wide-D (D >= 8),
+//   Narrow-D Batched-Row (1 <= D < 8, incl. D == 1!).
+// =========================================================================
+using CumminmaxLaunchFn = void (*)(
+    void *x_ptr, void *y_ptr, void *idx_ptr,
+    uint32_t outer, uint32_t length, uint32_t inner,
+    uint32_t bd, void *stream);
+
+static void emit_simd_cumminmax_step(std::string &s, const char *indent,
+                                     const char *x_expr, const char *t_expr,
+                                     const char *d_al_expr, bool is_min) {
+    const char *cmp_mode = is_min ? "CMPMODE::LT" : "CMPMODE::GT";
+    s += std::string(indent) + "Duplicate(cur_t_f, (float)(int32_t)(" + t_expr + "), " + d_al_expr + ");\n";
+    s += std::string(indent) + "Compare(m_h, bv_f, bv_f, CMPMODE::EQ, " + d_al_expr + ");\n";
+    s += std::string(indent) + "Compare(m_x, " + x_expr + ", " + x_expr + ", CMPMODE::EQ, " + d_al_expr + ");\n";
+    s += std::string(indent) + "Compare(m_w, " + x_expr + ", bv_f, " + cmp_mode + ", " + d_al_expr + ");\n";
+    s += std::string(indent) + "PipeBarrier<PIPE_V>();\n";
+    s += std::string(indent) + "Select(tmp_v, m_w, " + x_expr + ", bv_f, SELMODE::VSEL_TENSOR_TENSOR_MODE, " + d_al_expr + ");\n";
+    s += std::string(indent) + "Select(tmp_i, m_w, cur_t_f, bi_f, SELMODE::VSEL_TENSOR_TENSOR_MODE, " + d_al_expr + ");\n";
+    s += std::string(indent) + "PipeBarrier<PIPE_V>();\n";
+    s += std::string(indent) + "Select(cand_v, m_x, tmp_v, " + x_expr + ", SELMODE::VSEL_TENSOR_TENSOR_MODE, " + d_al_expr + ");\n";
+    s += std::string(indent) + "Select(cand_i, m_x, tmp_i, cur_t_f, SELMODE::VSEL_TENSOR_TENSOR_MODE, " + d_al_expr + ");\n";
+    s += std::string(indent) + "PipeBarrier<PIPE_V>();\n";
+    s += std::string(indent) + "Select(tmp_v, m_h, cand_v, bv_f, SELMODE::VSEL_TENSOR_TENSOR_MODE, " + d_al_expr + ");\n";
+    s += std::string(indent) + "Select(tmp_i, m_h, cand_i, bi_f, SELMODE::VSEL_TENSOR_TENSOR_MODE, " + d_al_expr + ");\n";
+    s += std::string(indent) + "PipeBarrier<PIPE_V>();\n";
+    s += std::string(indent) + "DataCopy(bv_f, tmp_v, " + d_al_expr + ");\n";
+    s += std::string(indent) + "DataCopy(bi_f, tmp_i, " + d_al_expr + ");\n";
+    s += std::string(indent) + "PipeBarrier<PIPE_V>();\n";
+}
+
+std::string build_cumminmax_batched_src(int dt_code, bool is_min) {
+    const char *CT = ctype_for_code(dt_code);
+    const int dsz = dsize_for_code(dt_code);
+    const bool narrow = (dt_code != 0);
+    std::string s;
+    s += "#include \"kernel_operator.h\"\n#include <acl/acl.h>\nusing namespace AscendC;\n\n";
+    s += "constexpr uint32_t MAX_ELEMS = 4096;\n";
+    s += "constexpr uint32_t MAX_D = 512;\n\n";
+    s += "extern \"C\" __global__ __aicore__ void jt_cmm_batched_kernel(\n";
+    s += "    GM_ADDR gx, GM_ADDR gy, GM_ADDR gi,\n";
+    s += "    uint32_t outer, uint32_t L, uint32_t D)\n{\n";
+    s += "    uint32_t blocks = GetBlockNum();\n";
+    s += "    uint32_t bid = GetBlockIdx();\n";
+    s += "    if (bid >= outer) return;\n";
+    s += "    uint32_t tc_max = MAX_ELEMS / D;\n";
+    s += "    if (tc_max < 1u) tc_max = 1u;\n";
+    s += "    uint32_t d_al = (D + 63u) & ~63u;\n";
+    s += "    TPipe pipe;\n";
+    s += "    TBuf<QuePosition::VECCALC> b_xf, b_yf, b_idxf, b_i64;\n";
+    s += "    TBuf<QuePosition::VECCALC> b_bv, b_bi, b_ct, b_tv, b_cv, b_ti, b_ci, b_mh, b_mx, b_mw;\n";
+    s += "    pipe.InitBuffer(b_xf, (MAX_ELEMS + 64u) * 4u);\n";
+    s += "    pipe.InitBuffer(b_yf, MAX_ELEMS * 4u);\n";
+    s += "    pipe.InitBuffer(b_idxf, MAX_ELEMS * 4u);\n";
+    s += "    pipe.InitBuffer(b_i64, MAX_ELEMS * 8u);\n";
+    s += "    pipe.InitBuffer(b_bv, MAX_D * 4u);\n";
+    s += "    pipe.InitBuffer(b_bi, MAX_D * 4u);\n";
+    s += "    pipe.InitBuffer(b_ct, MAX_D * 4u);\n";
+    s += "    pipe.InitBuffer(b_tv, MAX_D * 4u);\n";
+    s += "    pipe.InitBuffer(b_cv, MAX_D * 4u);\n";
+    s += "    pipe.InitBuffer(b_ti, MAX_D * 4u);\n";
+    s += "    pipe.InitBuffer(b_ci, MAX_D * 4u);\n";
+    s += "    pipe.InitBuffer(b_mh, 128u);\n";
+    s += "    pipe.InitBuffer(b_mx, 128u);\n";
+    s += "    pipe.InitBuffer(b_mw, 128u);\n";
+    if (narrow) {
+        s += "    TBuf<QuePosition::VECCALC> b_xr, b_yr;\n";
+        s += "    pipe.InitBuffer(b_xr, MAX_ELEMS * 2u);\n";
+        s += "    pipe.InitBuffer(b_yr, MAX_ELEMS * 2u);\n";
+        s += std::string("    LocalTensor<") + CT + "> x_raw = b_xr.Get<" + CT + ">();\n";
+        s += std::string("    LocalTensor<") + CT + "> y_raw = b_yr.Get<" + CT + ">();\n";
+    }
+    s += "    LocalTensor<float> x_f = b_xf.Get<float>();\n";
+    s += "    LocalTensor<float> y_f = b_yf.Get<float>();\n";
+    s += "    LocalTensor<float> idx_f = b_idxf.Get<float>();\n";
+    s += "    LocalTensor<int64_t> i64_buf = b_i64.Get<int64_t>();\n";
+    s += "    LocalTensor<float> bv_f = b_bv.Get<float>();\n";
+    s += "    LocalTensor<float> bi_f = b_bi.Get<float>();\n";
+    s += "    LocalTensor<float> cur_t_f = b_ct.Get<float>();\n";
+    s += "    LocalTensor<float> tmp_v = b_tv.Get<float>();\n";
+    s += "    LocalTensor<float> cand_v = b_cv.Get<float>();\n";
+    s += "    LocalTensor<float> tmp_i = b_ti.Get<float>();\n";
+    s += "    LocalTensor<float> cand_i = b_ci.Get<float>();\n";
+    s += "    LocalTensor<uint8_t> m_h = b_mh.Get<uint8_t>();\n";
+    s += "    LocalTensor<uint8_t> m_x = b_mx.Get<uint8_t>();\n";
+    s += "    LocalTensor<uint8_t> m_w = b_mw.Get<uint8_t>();\n";
+    s += std::string("    GlobalTensor<") + CT + "> gm_x, gm_y;\n";
+    s += "    GlobalTensor<int64_t> gm_i;\n";
+    s += std::string("    gm_x.SetGlobalBuffer((__gm__ ") + CT + "*)gx);\n";
+    s += std::string("    gm_y.SetGlobalBuffer((__gm__ ") + CT + "*)gy);\n";
+    s += "    gm_i.SetGlobalBuffer((__gm__ int64_t*)gi);\n\n";
+
+    s += "    for (uint32_t row = bid; row < outer; row += blocks) {\n";
+    s += "        uint64_t row_base = (uint64_t)row * (uint64_t)L * (uint64_t)D;\n";
+    s += "        for (uint32_t t0 = 0; t0 < L; t0 += tc_max) {\n";
+    s += "            uint32_t cnt = (L - t0) < tc_max ? (L - t0) : tc_max;\n";
+    s += "            uint32_t elems = cnt * D;\n";
+    s += "            uint64_t g_off = row_base + (uint64_t)t0 * (uint64_t)D;\n";
+    s += "            DataCopyExtParams ep_y{1, elems * " + std::to_string(dsz) + "u, 0, 0, 0};\n";
+    s += "            DataCopyExtParams ep_i{1, elems * 8u, 0, 0, 0};\n";
+    s += std::string("            DataCopyPadExtParams<") + CT + "> pp{false, 0, 0, 0};\n";
+    if (narrow) {
+        s += "            DataCopyPad(x_raw, gm_x[g_off], ep_y, pp);\n";
+        s += "            PipeBarrier<PIPE_ALL>();\n";
+        s += "            Cast(x_f, x_raw, RoundMode::CAST_NONE, elems);\n";
+        s += "            PipeBarrier<PIPE_V>();\n";
+    } else {
+        s += "            DataCopyPad(x_f, gm_x[g_off], ep_y, pp);\n";
+        s += "            PipeBarrier<PIPE_ALL>();\n";
+    }
+    s += "            for (uint32_t j = 0; j < cnt; ++j) {\n";
+    s += "                uint32_t t = t0 + j;\n";
+    s += "                uint32_t off = j * D;\n";
+    s += "                if (t == 0u) {\n";
+    s += "                    DataCopy(bv_f, x_f[off], D);\n";
+    s += "                    Duplicate(bi_f, 0.0f, d_al);\n";
+    s += "                    PipeBarrier<PIPE_V>();\n";
+    s += "                } else {\n";
+    emit_simd_cumminmax_step(s, "                    ", "x_f[off]", "t", "d_al", is_min);
+    s += "                }\n";
+    s += "                DataCopy(y_f[off], bv_f, D);\n";
+    s += "                DataCopy(idx_f[off], bi_f, D);\n";
+    s += "                PipeBarrier<PIPE_V>();\n";
+    s += "            }\n";
+    s += "            Cast(i64_buf, idx_f, RoundMode::CAST_RINT, elems);\n";
+    if (narrow) {
+        s += "            Cast(y_raw, y_f, RoundMode::CAST_RINT, elems);\n";
+        s += "            PipeBarrier<PIPE_ALL>();\n";
+        s += "            DataCopyPad(gm_y[g_off], y_raw, ep_y);\n";
+    } else {
+        s += "            PipeBarrier<PIPE_ALL>();\n";
+        s += "            DataCopyPad(gm_y[g_off], y_f, ep_y);\n";
+    }
+    s += "            DataCopyPad(gm_i[g_off], i64_buf, ep_i);\n";
+    s += "            PipeBarrier<PIPE_ALL>();\n";
+    s += "        }\n";
+    s += "    }\n}\n\n";
+    s += "extern \"C\" void jt_cmm_batched_launch(void* x, void* y, void* idx, uint32_t O, uint32_t L, uint32_t D, uint32_t bd, void* stream)\n{\n";
+    s += "    jt_cmm_batched_kernel<<<bd, nullptr, (aclrtStream)stream>>>((GM_ADDR)x, (GM_ADDR)y, (GM_ADDR)idx, O, L, D);\n}\n";
+    return s;
+}
+
+std::string build_cumminmax_wide_src(int dt_code, bool is_min) {
+    const char *CT = ctype_for_code(dt_code);
+    const int dsz = dsize_for_code(dt_code);
+    const bool narrow = (dt_code != 0);
+    std::string s;
+    s += "#include \"kernel_operator.h\"\n#include <acl/acl.h>\nusing namespace AscendC;\n\n";
+    s += "constexpr uint32_t TILE_D = 1024;\n\n";
+    s += "extern \"C\" __global__ __aicore__ void jt_cmm_wide_kernel(\n";
+    s += "    GM_ADDR gx, GM_ADDR gy, GM_ADDR gi,\n";
+    s += "    uint32_t outer, uint32_t L, uint32_t D)\n{\n";
+    s += "    uint32_t blocks = GetBlockNum();\n";
+    s += "    uint32_t bid = GetBlockIdx();\n";
+    s += "    uint32_t n_dtiles = (D + TILE_D - 1u) / TILE_D;\n";
+    s += "    uint64_t total_work = (uint64_t)outer * (uint64_t)n_dtiles;\n";
+    s += "    if (bid >= total_work) return;\n";
+    s += "    TPipe pipe;\n";
+    s += "    TBuf<QuePosition::VECCALC> b_xf, b_bv, b_bi, b_ct, b_tv, b_cv, b_ti, b_ci, b_i64, b_mh, b_mx, b_mw;\n";
+    s += "    pipe.InitBuffer(b_xf, TILE_D * 4u);\n";
+    s += "    pipe.InitBuffer(b_bv, TILE_D * 4u);\n";
+    s += "    pipe.InitBuffer(b_bi, TILE_D * 4u);\n";
+    s += "    pipe.InitBuffer(b_ct, TILE_D * 4u);\n";
+    s += "    pipe.InitBuffer(b_tv, TILE_D * 4u);\n";
+    s += "    pipe.InitBuffer(b_cv, TILE_D * 4u);\n";
+    s += "    pipe.InitBuffer(b_ti, TILE_D * 4u);\n";
+    s += "    pipe.InitBuffer(b_ci, TILE_D * 4u);\n";
+    s += "    pipe.InitBuffer(b_i64, TILE_D * 8u);\n";
+    s += "    pipe.InitBuffer(b_mh, 192u);\n";
+    s += "    pipe.InitBuffer(b_mx, 192u);\n";
+    s += "    pipe.InitBuffer(b_mw, 192u);\n";
+    if (narrow) {
+        s += "    TBuf<QuePosition::VECCALC> b_xr, b_yr;\n";
+        s += "    pipe.InitBuffer(b_xr, TILE_D * 2u);\n";
+        s += "    pipe.InitBuffer(b_yr, TILE_D * 2u);\n";
+        s += std::string("    LocalTensor<") + CT + "> x_raw = b_xr.Get<" + CT + ">();\n";
+        s += std::string("    LocalTensor<") + CT + "> y_raw = b_yr.Get<" + CT + ">();\n";
+    }
+    s += "    LocalTensor<float> x_f = b_xf.Get<float>();\n";
+    s += "    LocalTensor<float> bv_f = b_bv.Get<float>();\n";
+    s += "    LocalTensor<float> bi_f = b_bi.Get<float>();\n";
+    s += "    LocalTensor<float> cur_t_f = b_ct.Get<float>();\n";
+    s += "    LocalTensor<float> tmp_v = b_tv.Get<float>();\n";
+    s += "    LocalTensor<float> cand_v = b_cv.Get<float>();\n";
+    s += "    LocalTensor<float> tmp_i = b_ti.Get<float>();\n";
+    s += "    LocalTensor<float> cand_i = b_ci.Get<float>();\n";
+    s += "    LocalTensor<int64_t> i64_buf = b_i64.Get<int64_t>();\n";
+    s += "    LocalTensor<uint8_t> m_h = b_mh.Get<uint8_t>();\n";
+    s += "    LocalTensor<uint8_t> m_x = b_mx.Get<uint8_t>();\n";
+    s += "    LocalTensor<uint8_t> m_w = b_mw.Get<uint8_t>();\n";
+    s += std::string("    GlobalTensor<") + CT + "> gm_x, gm_y;\n";
+    s += "    GlobalTensor<int64_t> gm_i;\n";
+    s += std::string("    gm_x.SetGlobalBuffer((__gm__ ") + CT + "*)gx);\n";
+    s += std::string("    gm_y.SetGlobalBuffer((__gm__ ") + CT + "*)gy);\n";
+    s += "    gm_i.SetGlobalBuffer((__gm__ int64_t*)gi);\n\n";
+
+    s += "    for (uint64_t w = bid; w < total_work; w += blocks) {\n";
+    s += "        uint32_t row = (uint32_t)(w / n_dtiles);\n";
+    s += "        uint32_t dt = (uint32_t)(w % n_dtiles);\n";
+    s += "        uint32_t d0 = dt * TILE_D;\n";
+    s += "        uint32_t dc = (D - d0) < TILE_D ? (D - d0) : TILE_D;\n";
+    s += "        uint32_t dc_al = (dc + 63u) & ~63u;\n";
+    s += "        uint64_t row_base = (uint64_t)row * (uint64_t)L * (uint64_t)D + (uint64_t)d0;\n";
+    s += "        DataCopyExtParams ep_y{1, dc * " + std::to_string(dsz) + "u, 0, 0, 0};\n";
+    s += "        DataCopyExtParams ep_i{1, dc * 8u, 0, 0, 0};\n";
+    s += std::string("        DataCopyPadExtParams<") + CT + "> pp{false, 0, 0, 0};\n";
+    s += "        Duplicate(x_f, 0.0f, dc_al);\n";
+    s += "        PipeBarrier<PIPE_ALL>();\n";
+    s += "        for (uint32_t t = 0; t < L; ++t) {\n";
+    s += "            uint64_t g_off = row_base + (uint64_t)t * (uint64_t)D;\n";
+    if (narrow) {
+        s += "            DataCopyPad(x_raw, gm_x[g_off], ep_y, pp);\n";
+        s += "            PipeBarrier<PIPE_ALL>();\n";
+        s += "            Cast(x_f, x_raw, RoundMode::CAST_NONE, dc);\n";
+        s += "            PipeBarrier<PIPE_V>();\n";
+    } else {
+        s += "            DataCopyPad(x_f, gm_x[g_off], ep_y, pp);\n";
+        s += "            PipeBarrier<PIPE_ALL>();\n";
+    }
+    s += "            if (t == 0u) {\n";
+    s += "                DataCopy(bv_f, x_f, dc_al);\n";
+    s += "                Duplicate(bi_f, 0.0f, dc_al);\n";
+    s += "                PipeBarrier<PIPE_V>();\n";
+    s += "            } else {\n";
+    emit_simd_cumminmax_step(s, "                ", "x_f", "t", "dc_al", is_min);
+    s += "            }\n";
+    s += "            Cast(i64_buf, bi_f, RoundMode::CAST_RINT, dc);\n";
+    if (narrow) {
+        s += "            Cast(y_raw, bv_f, RoundMode::CAST_RINT, dc);\n";
+        s += "            PipeBarrier<PIPE_ALL>();\n";
+        s += "            DataCopyPad(gm_y[g_off], y_raw, ep_y);\n";
+    } else {
+        s += "            PipeBarrier<PIPE_ALL>();\n";
+        s += "            DataCopyPad(gm_y[g_off], bv_f, ep_y);\n";
+    }
+    s += "            DataCopyPad(gm_i[g_off], i64_buf, ep_i);\n";
+    s += "            PipeBarrier<PIPE_ALL>();\n";
+    s += "        }\n";
+    s += "    }\n}\n\n";
+    s += "extern \"C\" void jt_cmm_wide_launch(void* x, void* y, void* idx, uint32_t O, uint32_t L, uint32_t D, uint32_t bd, void* stream)\n{\n";
+    s += "    jt_cmm_wide_kernel<<<bd, nullptr, (aclrtStream)stream>>>((GM_ADDR)x, (GM_ADDR)y, (GM_ADDR)idx, O, L, D);\n}\n";
+    return s;
+}
+
+std::string build_cumminmax_narrow_src(int dt_code, bool is_min) {
+    const char *CT = ctype_for_code(dt_code);
+    const int dsz = dsize_for_code(dt_code);
+    const bool narrow = (dt_code != 0);
+    std::string s;
+    s += "#include \"kernel_operator.h\"\n#include <acl/acl.h>\nusing namespace AscendC;\n\n";
+    s += "constexpr uint32_t MAX_ELEMS = 4096;\n\n";
+    s += "static __aicore__ inline bool jt_is_nan_f32(float v) {\n";
+    s += "    uint32_t u = *reinterpret_cast<const uint32_t*>(&v);\n";
+    s += "    return (u & 0x7fffffffu) > 0x7f800000u;\n";
+    s += "}\n\n";
+    s += "extern \"C\" __global__ __aicore__ void jt_cmm_narrow_kernel(\n";
+    s += "    GM_ADDR gx, GM_ADDR gy, GM_ADDR gi,\n";
+    s += "    uint32_t outer, uint32_t L, uint32_t D)\n{\n";
+    s += "    uint32_t blocks = GetBlockNum();\n";
+    s += "    uint32_t bid = GetBlockIdx();\n";
+    s += "    if (bid >= outer) return;\n";
+    s += "    uint32_t rows_per = (outer + blocks - 1u) / blocks;\n";
+    s += "    uint32_t r_beg = bid * rows_per;\n";
+    s += "    if (r_beg >= outer) return;\n";
+    s += "    uint32_t r_end = r_beg + rows_per;\n";
+    s += "    if (r_end > outer) r_end = outer;\n";
+    s += "    TPipe pipe;\n";
+    s += "    TBuf<QuePosition::VECCALC> b_xf, b_yf, b_i64;\n";
+    s += "    pipe.InitBuffer(b_xf, MAX_ELEMS * 4u);\n";
+    s += "    pipe.InitBuffer(b_yf, MAX_ELEMS * 4u);\n";
+    s += "    pipe.InitBuffer(b_i64, MAX_ELEMS * 8u);\n";
+    if (narrow) {
+        s += "    TBuf<QuePosition::VECCALC> b_xr, b_yr;\n";
+        s += "    pipe.InitBuffer(b_xr, MAX_ELEMS * 2u);\n";
+        s += "    pipe.InitBuffer(b_yr, MAX_ELEMS * 2u);\n";
+        s += std::string("    LocalTensor<") + CT + "> x_raw = b_xr.Get<" + CT + ">();\n";
+        s += std::string("    LocalTensor<") + CT + "> y_raw = b_yr.Get<" + CT + ">();\n";
+    }
+    s += "    LocalTensor<float> x_f = b_xf.Get<float>();\n";
+    s += "    LocalTensor<float> y_f = b_yf.Get<float>();\n";
+    s += "    LocalTensor<int64_t> i64_buf = b_i64.Get<int64_t>();\n";
+    s += std::string("    GlobalTensor<") + CT + "> gm_x, gm_y;\n";
+    s += "    GlobalTensor<int64_t> gm_i;\n";
+    s += std::string("    gm_x.SetGlobalBuffer((__gm__ ") + CT + "*)gx);\n";
+    s += std::string("    gm_y.SetGlobalBuffer((__gm__ ") + CT + "*)gy);\n";
+    s += "    gm_i.SetGlobalBuffer((__gm__ int64_t*)gi);\n\n";
+
+    const char *cmp_op = is_min ? "xv < bv[d]" : "xv > bv[d]";
+    s += "    uint64_t row_elems = (uint64_t)L * (uint64_t)D;\n";
+    s += "    if (row_elems <= (uint64_t)MAX_ELEMS) {\n";
+    s += "        uint32_t re = (uint32_t)row_elems;\n";
+    s += "        uint32_t rb_max = MAX_ELEMS / re;\n";
+    s += "        if (rb_max < 1u) rb_max = 1u;\n";
+    s += "        for (uint32_t r0 = r_beg; r0 < r_end; r0 += rb_max) {\n";
+    s += "            uint32_t rb = (r_end - r0) < rb_max ? (r_end - r0) : rb_max;\n";
+    s += "            uint32_t elems = rb * re;\n";
+    s += "            uint64_t g_off = (uint64_t)r0 * row_elems;\n";
+    s += "            DataCopyExtParams ep_y{1, elems * " + std::to_string(dsz) + "u, 0, 0, 0};\n";
+    s += "            DataCopyExtParams ep_i{1, elems * 8u, 0, 0, 0};\n";
+    s += std::string("            DataCopyPadExtParams<") + CT + "> pp{false, 0, 0, 0};\n";
+    if (narrow) {
+        s += "            DataCopyPad(x_raw, gm_x[g_off], ep_y, pp);\n";
+        s += "            PipeBarrier<PIPE_ALL>();\n";
+        s += "            Cast(x_f, x_raw, RoundMode::CAST_NONE, elems);\n";
+        s += "            PipeBarrier<PIPE_ALL>();\n";
+    } else {
+        s += "            DataCopyPad(x_f, gm_x[g_off], ep_y, pp);\n";
+        s += "            PipeBarrier<PIPE_ALL>();\n";
+    }
+    s += "            float bv[8];\n";
+    s += "            int64_t bi[8];\n";
+    s += "            for (uint32_t r = 0; r < rb; ++r) {\n";
+    s += "                uint32_t rbase = r * re;\n";
+    s += "                for (uint32_t d = 0; d < D; ++d) {\n";
+    s += "                    bv[d] = x_f.GetValue(rbase + d);\n";
+    s += "                    bi[d] = 0;\n";
+    s += "                    y_f.SetValue(rbase + d, bv[d]);\n";
+    s += "                    i64_buf.SetValue(rbase + d, 0);\n";
+    s += "                }\n";
+    s += "                for (uint32_t t = 1u; t < L; ++t) {\n";
+    s += "                    uint32_t off = rbase + t * D;\n";
+    s += "                    for (uint32_t d = 0; d < D; ++d) {\n";
+    s += "                        float xv = x_f.GetValue(off + d);\n";
+    s += std::string("                        if (!jt_is_nan_f32(bv[d]) && (jt_is_nan_f32(xv) || ") + cmp_op + ")) {\n";
+    s += "                            bv[d] = xv;\n";
+    s += "                            bi[d] = (int64_t)t;\n";
+    s += "                        }\n";
+    s += "                        y_f.SetValue(off + d, bv[d]);\n";
+    s += "                        i64_buf.SetValue(off + d, bi[d]);\n";
+    s += "                    }\n";
+    s += "                }\n";
+    s += "            }\n";
+    if (narrow) {
+        s += "            PipeBarrier<PIPE_ALL>();\n";
+        s += "            Cast(y_raw, y_f, RoundMode::CAST_RINT, elems);\n";
+        s += "            PipeBarrier<PIPE_ALL>();\n";
+        s += "            DataCopyPad(gm_y[g_off], y_raw, ep_y);\n";
+    } else {
+        s += "            PipeBarrier<PIPE_ALL>();\n";
+        s += "            DataCopyPad(gm_y[g_off], y_f, ep_y);\n";
+    }
+    s += "            DataCopyPad(gm_i[g_off], i64_buf, ep_i);\n";
+    s += "            PipeBarrier<PIPE_ALL>();\n";
+    s += "        }\n";
+    s += "    } else {\n";
+    s += "        uint32_t tc_max = MAX_ELEMS / D;\n";
+    s += "        if (tc_max < 1u) tc_max = 1u;\n";
+    s += "        float bv[8];\n";
+    s += "        int64_t bi[8];\n";
+    s += "        for (uint32_t row = r_beg; row < r_end; ++row) {\n";
+    s += "            uint64_t row_base = (uint64_t)row * row_elems;\n";
+    s += "            for (uint32_t t0 = 0; t0 < L; t0 += tc_max) {\n";
+    s += "                uint32_t cnt = (L - t0) < tc_max ? (L - t0) : tc_max;\n";
+    s += "                uint32_t elems = cnt * D;\n";
+    s += "                uint64_t g_off = row_base + (uint64_t)t0 * (uint64_t)D;\n";
+    s += "                DataCopyExtParams ep_y{1, elems * " + std::to_string(dsz) + "u, 0, 0, 0};\n";
+    s += "                DataCopyExtParams ep_i{1, elems * 8u, 0, 0, 0};\n";
+    s += std::string("                DataCopyPadExtParams<") + CT + "> pp{false, 0, 0, 0};\n";
+    if (narrow) {
+        s += "                DataCopyPad(x_raw, gm_x[g_off], ep_y, pp);\n";
+        s += "                PipeBarrier<PIPE_ALL>();\n";
+        s += "                Cast(x_f, x_raw, RoundMode::CAST_NONE, elems);\n";
+        s += "                PipeBarrier<PIPE_ALL>();\n";
+    } else {
+        s += "                DataCopyPad(x_f, gm_x[g_off], ep_y, pp);\n";
+        s += "                PipeBarrier<PIPE_ALL>();\n";
+    }
+    s += "                for (uint32_t j = 0; j < cnt; ++j) {\n";
+    s += "                    uint32_t t = t0 + j;\n";
+    s += "                    uint32_t off = j * D;\n";
+    s += "                    for (uint32_t d = 0; d < D; ++d) {\n";
+    s += "                        float xv = x_f.GetValue(off + d);\n";
+    s += "                        if (t == 0u) {\n";
+    s += "                            bv[d] = xv; bi[d] = 0;\n";
+    s += std::string("                        } else if (!jt_is_nan_f32(bv[d]) && (jt_is_nan_f32(xv) || ") + cmp_op + ")) {\n";
+    s += "                            bv[d] = xv; bi[d] = (int64_t)t;\n";
+    s += "                        }\n";
+    s += "                        y_f.SetValue(off + d, bv[d]);\n";
+    s += "                        i64_buf.SetValue(off + d, bi[d]);\n";
+    s += "                    }\n";
+    s += "                }\n";
+    if (narrow) {
+        s += "                PipeBarrier<PIPE_ALL>();\n";
+        s += "                Cast(y_raw, y_f, RoundMode::CAST_RINT, elems);\n";
+        s += "                PipeBarrier<PIPE_ALL>();\n";
+        s += "                DataCopyPad(gm_y[g_off], y_raw, ep_y);\n";
+    } else {
+        s += "                PipeBarrier<PIPE_ALL>();\n";
+        s += "                DataCopyPad(gm_y[g_off], y_f, ep_y);\n";
+    }
+    s += "                DataCopyPad(gm_i[g_off], i64_buf, ep_i);\n";
+    s += "                PipeBarrier<PIPE_ALL>();\n";
+    s += "            }\n";
+    s += "        }\n";
+    s += "    }\n}\n\n";
+    s += "extern \"C\" void jt_cmm_narrow_launch(void* x, void* y, void* idx, uint32_t O, uint32_t L, uint32_t D, uint32_t bd, void* stream)\n{\n";
+    s += "    jt_cmm_narrow_kernel<<<bd, nullptr, (aclrtStream)stream>>>((GM_ADDR)x, (GM_ADDR)y, (GM_ADDR)idx, O, L, D);\n}\n";
+    return s;
+}
+
+CumminmaxLaunchFn get_cumminmax_kernel(int regime, int dt_code, bool is_min) {
+    static CumminmaxLaunchFn cache[18] = {};
+    static bool tried[18] = {};
+    const int key = (regime * 6) + (dt_code * 2) + (is_min ? 1 : 0);
+    if (!tried[key]) {
+        tried[key] = true;
+        static const char *rnames[3] = {"batched", "wide", "narrow"};
+        static const char *dnames[3] = {"f32", "f16", "bf16"};
+        static const char *lnames[3] = {
+            "jt_cmm_batched_launch", "jt_cmm_wide_launch", "jt_cmm_narrow_launch"};
+        std::string tag = std::string("acl_cmm_") + rnames[regime] + "_"
+            + dnames[dt_code] + (is_min ? "_min" : "_max");
+        std::string code = (regime == 0) ? build_cumminmax_batched_src(dt_code, is_min)
+            : (regime == 1) ? build_cumminmax_wide_src(dt_code, is_min)
+                            : build_cumminmax_narrow_src(dt_code, is_min);
+        cache[key] = reinterpret_cast<CumminmaxLaunchFn>(
+            acl_compile_ascendc_kernel(tag, code, lnames[regime]));
+    }
+    return cache[key];
+}
+
 void exec_unary_scan_acl(ScanOp *op) {
+    if (op->y->num == 0) return;
+    if (acl_ascendc_unary_scan_run(
+            op->x, op->dim, op->kind, op->reverse, op->exclusive, op->y)) {
+        return;
+    }
     const auto &s = syms();
     Allocator *alloc = runtime_executor().temp_allocator;
     const NanoString dt = op->x->dtype();
@@ -827,7 +1788,6 @@ void exec_unary_scan_acl(ScanOp *op) {
 
     std::vector<int64_t> shape(op->x->shape.size());
     for (size_t i = 0; i < shape.size(); ++i) shape[i] = op->x->shape[i];
-    if (op->y->num == 0) return;
 
     ScopedDeviceScratch x_contig_guard;
     void *x_ptr = ensure_contiguous(op->x, x_contig_guard, alloc, "scan_x_contig");
@@ -1022,5 +1982,265 @@ void exec_acl_scan(Op *base) {
     else
         exec_unary_scan_acl(op);
 }
+
+
+bool acl_ascendc_unary_scan_run(
+    Var *x, int dim, int kind, bool reverse, bool exclusive, Var *out) {
+    if (!x || !out || x->num == 0) return true;
+    const int dt_code = dtype_code_of(x->dtype());
+    if (dt_code < 0 || out->dtype() != x->dtype()) return false;
+    if (kind < ScanOp::Add || kind > ScanOp::Min) return false;
+    const int rank = static_cast<int>(x->shape.size());
+    if (rank < 1 || rank > 8) return false;
+    if (dim < 0) dim += rank;
+    if (dim < 0 || dim >= rank) return false;
+
+    const int64_t length = x->shape[dim];
+    int64_t inner = 1;
+    for (int i = dim + 1; i < rank; ++i) inner *= x->shape[i];
+    const int64_t outer = x->num / (length * inner);
+    if (outer > 0x7fffffffLL || length > 0x7fffffffLL || inner > 0x7fffffffLL)
+        return false;
+
+    const int regime = choose_unary_regime(inner);
+    auto launcher = get_unary_kernel(regime, dt_code, kind);
+    if (!launcher) return false;
+
+    Allocator *alloc = runtime_executor().temp_allocator;
+    ScopedDeviceScratch x_contig;
+    void *x_ptr = ensure_contiguous(x, x_contig, alloc, "scan_unary_x_contig");
+
+    const int ncores = std::max(1, acl_ascendc_vector_cores());
+    uint64_t work_units = static_cast<uint64_t>(outer);
+    if (regime == 1) {
+        work_units = static_cast<uint64_t>(outer)
+            * static_cast<uint64_t>((inner + 2047) / 2048);
+    }
+    const uint32_t bd = static_cast<uint32_t>(
+        std::max<uint64_t>(1, std::min<uint64_t>(static_cast<uint64_t>(ncores), work_units)));
+
+    launcher(x_ptr, out->mem_ptr,
+             static_cast<uint32_t>(outer),
+             static_cast<uint32_t>(length),
+             static_cast<uint32_t>(inner),
+             reverse ? 1u : 0u,
+             exclusive ? 1u : 0u,
+             bd, aclstream);
+    acl_ascendc_maybe_sync();
+    return true;
+}
+
+bool acl_ascendc_cumminmax_run(
+    Var *x, int dim, bool is_min, Var *vals, Var *idxs) {
+    if (!x || !vals || !idxs) return false;
+    if (x->num == 0) return true;
+    const int dt_code = dtype_code_of(x->dtype());
+    if (dt_code < 0 || vals->dtype() != x->dtype() || idxs->dtype() != ns_int64)
+        return false;
+    const int rank = static_cast<int>(x->shape.size());
+    if (rank < 1 || rank > 8) return false;
+    if (dim < 0) dim += rank;
+    if (dim < 0 || dim >= rank) return false;
+
+    const int64_t length = x->shape[dim];
+    int64_t inner = 1;
+    for (int i = dim + 1; i < rank; ++i) inner *= x->shape[i];
+    const int64_t outer = x->num / (length * inner);
+    if (outer > 0x7fffffffLL || length > 0x7fffffffLL || inner > 0x7fffffffLL)
+        return false;
+
+    const int regime = choose_unary_regime(inner);
+    // Batched & Wide SIMD regimes store running indices as exact IEEE-754 float (<= 2^24).
+    if (regime != 2 && length > 16777216LL) return false;
+
+    auto launcher = get_cumminmax_kernel(regime, dt_code, is_min);
+    if (!launcher) return false;
+
+    Allocator *alloc = runtime_executor().temp_allocator;
+    ScopedDeviceScratch x_contig;
+    void *x_ptr = ensure_contiguous(x, x_contig, alloc, "cmm_x_contig");
+
+    const int ncores = std::max(1, acl_ascendc_vector_cores());
+    uint64_t work_units = static_cast<uint64_t>(outer);
+    if (regime == 1) {
+        work_units = static_cast<uint64_t>(outer)
+            * static_cast<uint64_t>((inner + 1023) / 1024);
+    }
+    const uint32_t bd = static_cast<uint32_t>(
+        std::max<uint64_t>(1, std::min<uint64_t>(static_cast<uint64_t>(ncores), work_units)));
+
+    launcher(x_ptr, vals->mem_ptr, idxs->mem_ptr,
+             static_cast<uint32_t>(outer),
+             static_cast<uint32_t>(length),
+             static_cast<uint32_t>(inner),
+             bd, aclstream);
+    acl_ascendc_maybe_sync();
+    return true;
+}
+
+namespace {
+
+inline bool parse_py_int_arg(PyObject *obj, int &out) {
+    if (!obj || obj == Py_None) return false;
+    long long v = PyLong_AsLongLong(obj);
+    if (v == -1 && PyErr_Occurred()) {
+        PyErr_Clear();
+        return false;
+    }
+    if (v < std::numeric_limits<int>::min() || v > std::numeric_limits<int>::max())
+        return false;
+    out = static_cast<int>(v);
+    return true;
+}
+
+inline bool parse_py_bool_arg(PyObject *obj, bool &out) {
+    if (!obj) return false;
+    int t = PyObject_IsTrue(obj);
+    if (t < 0) {
+        PyErr_Clear();
+        return false;
+    }
+    out = (t != 0);
+    return true;
+}
+
+inline bool is_acl_var_for_dispatch(PyObject *obj, VarHolder *&vh_out) {
+    if (!obj || !PyObject_TypeCheck(obj, &PyjtVarHolder.ht_type)) return false;
+    VarHolder *vh = GET_RAW_PTR(VarHolder, obj);
+    if (!vh || !vh->var) return false;
+    Var *v = vh->var;
+    if (v->placement.explicit_backend) {
+        if (v->placement.device.backend != BackendId::Acl) return false;
+    } else if (!runtime_use_cuda() || accelerator_backend_id() != BackendId::Acl) {
+        return false;
+    }
+    vh_out = vh;
+    return true;
+}
+
+inline bool can_acl_direct_eager(PyObject *obj, Var *&xv, int &dev_id) {
+    using namespace compat_fast_detail;
+    if (amp_reg || save_mem || keep_graph || profiler_enable || step_trace_active()
+            || graph_capture_active() || state_capture_active()
+            || async_exec_inflight.load(std::memory_order_acquire) != 0
+            || !runtime_use_cuda() || accelerator_backend_id() != BackendId::Acl)
+        return false;
+    if (!can_eager_cuda_var(obj, xv, dev_id, /*check_grad=*/true)) return false;
+    if (!xv || dev_id < 0 || dev_id >= 64) return false;
+    if (xv->placement.explicit_backend && xv->placement.device.backend != BackendId::Acl)
+        return false;
+    return true;
+}
+
+PyObject *acl_dispatch_scan(PyObject *const *args, Py_ssize_t nargs) {
+    if (nargs < 1 || nargs > 3) return nullptr;
+    VarHolder *vh = nullptr;
+    if (!is_acl_var_for_dispatch(args[0], vh)) return nullptr;
+    Var *v = vh->var;
+    const NanoString dt = v->dtype();
+    if (dt == ns_bfloat16 && !acl_soc_supports_bfloat16()) return nullptr;
+    if (dt != ns_float32 && dt != ns_float16 && dt != ns_bfloat16
+            && dt != ns_int32 && dt != ns_int64)
+        return nullptr;
+    const int rank = static_cast<int>(v->shape.size());
+    if (rank < 1 || rank > 8 || v->num <= 0) return nullptr;
+
+    int dim = -1;
+    bool is_prod = false;
+    if (nargs >= 2 && !parse_py_int_arg(args[1], dim)) return nullptr;
+    if (nargs >= 3 && !parse_py_bool_arg(args[2], is_prod)) return nullptr;
+    if (dim < 0) dim += rank;
+    if (dim < 0 || dim >= rank) return nullptr;
+
+    const int kind = is_prod ? ScanOp::Mul : ScanOp::Add;
+
+    // Direct eager execution for materialized stop-grad / no_grad float tensors.
+    if (dtype_code_of(dt) >= 0) {
+        Var *xv = nullptr;
+        int dev_id = -1;
+        if (can_acl_direct_eager(args[0], xv, dev_id)) {
+            using namespace compat_fast_detail;
+            VarPtr out;
+            bool ok = false;
+            {
+                FastEagerCudaScope scope(dev_id, true);
+                out = alloc_cuda_var(xv->shape, dt, dev_id, false);
+                ok = acl_ascendc_unary_scan_run(xv, dim, kind, false, false, out.ptr);
+            }
+            if (ok) {
+                return wrap_like(args[0], new VarHolder(std::move(out)));
+            }
+        }
+    }
+
+    static auto scan_ctor = op_constructor<VarPtr, Var *, int, int, bool, bool>("scan");
+    VarPtr out = scan_ctor(vh->grad_input(), dim, kind, false, false);
+    return compat_fast_detail::wrap_like(args[0], new VarHolder(std::move(out)));
+}
+
+PyObject *acl_dispatch_cumminmax(PyObject *const *args, Py_ssize_t nargs) {
+    if (nargs < 1 || nargs > 3) return nullptr;
+    VarHolder *vh = nullptr;
+    if (!is_acl_var_for_dispatch(args[0], vh)) return nullptr;
+    Var *v = vh->var;
+    const NanoString dt = v->dtype();
+    if (dt == ns_bfloat16 && !acl_soc_supports_bfloat16()) return nullptr;
+    if (dtype_code_of(dt) < 0) return nullptr;
+    const int rank = static_cast<int>(v->shape.size());
+    if (rank < 1 || rank > 8 || v->num <= 0) return nullptr;
+
+    int dim = -1;
+    bool is_min = false;
+    if (nargs >= 2 && !parse_py_int_arg(args[1], dim)) return nullptr;
+    if (nargs >= 3 && !parse_py_bool_arg(args[2], is_min)) return nullptr;
+    if (dim < 0) dim += rank;
+    if (dim < 0 || dim >= rank) return nullptr;
+
+    // Direct eager execution for materialized stop-grad / no_grad float tensors.
+    // Training / lazy tensors decline to CummaxACL / CumminACL, which run the
+    // exact same Ascend C AIV kernel via CummaxOpRunner / CumminOpRunner.
+    Var *xv = nullptr;
+    int dev_id = -1;
+    if (can_acl_direct_eager(args[0], xv, dev_id)) {
+        using namespace compat_fast_detail;
+        VarPtr vals, idxs;
+        bool ok = false;
+        {
+            FastEagerCudaScope scope(dev_id, true);
+            vals = alloc_cuda_var(xv->shape, dt, dev_id, false);
+            idxs = alloc_cuda_var(xv->shape, ns_int64, dev_id, false);
+            ok = acl_ascendc_cumminmax_run(xv, dim, is_min, vals.ptr, idxs.ptr);
+        }
+        if (ok) {
+            PyObject *v_obj = wrap_like(args[0], new VarHolder(std::move(vals)));
+            if (!v_obj) return nullptr;
+            PyObject *i_obj = wrap_like(args[0], new VarHolder(std::move(idxs)));
+            if (!i_obj) {
+                Py_DECREF(v_obj);
+                return nullptr;
+            }
+            PyObject *tup = PyTuple_New(2);
+            if (!tup) {
+                Py_DECREF(v_obj);
+                Py_DECREF(i_obj);
+                return nullptr;
+            }
+            PyTuple_SET_ITEM(tup, 0, v_obj);
+            PyTuple_SET_ITEM(tup, 1, i_obj);
+            return tup;
+        }
+    }
+    return nullptr;
+}
+
+RegisterBackendOp reg_acl_scan(
+    BackendId::Acl, BackendOpSlot::Scan, acl_dispatch_scan,
+    "acl_scan", kDtypeFloat3 | kDtypeInt32_64, /*allow_amp=*/true);
+
+RegisterBackendOp reg_acl_cumminmax(
+    BackendId::Acl, BackendOpSlot::Cumminmax, acl_dispatch_cumminmax,
+    "acl_cumminmax", kDtypeFloat3);
+
+} // namespace
 
 } // namespace jittor

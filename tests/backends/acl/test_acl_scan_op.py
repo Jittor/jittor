@@ -17,16 +17,21 @@ OPS = dict(add=np.add, mul=np.multiply, max=np.maximum, min=np.minimum)
 
 
 def _reference_unary(x, dim, op, rev, excl):
-    x = np.moveaxis(x, dim, -1)
-    if rev:
-        x = x[..., ::-1]
-    y = OPS[op].accumulate(x, axis=-1, dtype=x.dtype)
-    if excl and y.shape[-1]:
-        y = np.roll(y, 1, -1)
-        hi, lo = (np.inf, -np.inf) if x.dtype.kind == "f" else (
-            np.iinfo(x.dtype).max, np.iinfo(x.dtype).min)
-        y[..., 0] = dict(add=0, mul=1, max=lo, min=hi)[op]
-    return np.moveaxis(y[..., ::-1] if rev else y, -1, dim)
+    moved = np.moveaxis(x, dim, -1)
+    seq = moved[..., ::-1] if rev else moved
+    ufunc = {"add": np.add, "mul": np.multiply, "max": np.maximum, "min": np.minimum}[op]
+    acc = ufunc.accumulate(seq, axis=-1, dtype=moved.dtype) if seq.shape[-1] else seq.copy()
+    if excl and acc.shape[-1]:
+        shifted = np.empty_like(acc)
+        shifted[..., 1:] = acc[..., :-1]
+        if moved.dtype.kind == "f":
+            ident = {"add": 0.0, "mul": 1.0, "max": -np.inf, "min": np.inf}[op]
+        else:
+            info = np.iinfo(moved.dtype)
+            ident = {"add": 0, "mul": 1, "max": info.min, "min": info.max}[op]
+        shifted[..., 0] = ident
+        acc = shifted
+    return np.moveaxis(acc[..., ::-1] if rev else acc, -1, dim)
 
 
 def _reference_affine(a, b, dim, rev):
@@ -212,3 +217,175 @@ def test_acl_scan_noncontiguous_and_nan():
         ya = jt.affine_scan(a, x, 0)
         jt.sync_all(True)
         np.testing.assert_array_equal(_read_npu(ya), data.T.cumsum(0))
+
+
+def _ref_cumminmax(arr, dim, is_min):
+    m = np.ascontiguousarray(np.moveaxis(arr.astype(np.float32), dim, -1))
+    L = m.shape[-1]
+    out_v = np.empty_like(m)
+    out_i = np.empty(m.shape, dtype=np.int64)
+    flat = m.reshape(-1, L)
+    fv = out_v.reshape(-1, L)
+    fi = out_i.reshape(-1, L)
+    for r in range(flat.shape[0]):
+        bv = flat[r, 0]
+        bi = 0
+        fv[r, 0] = bv
+        fi[r, 0] = 0
+        for c in range(1, L):
+            v = flat[r, c]
+            if not np.isnan(bv) and (np.isnan(v) or (v < bv if is_min else v > bv)):
+                bv = v
+                bi = c
+            fv[r, c] = bv
+            fi[r, c] = bi
+    return np.moveaxis(out_v, -1, dim), np.moveaxis(out_i, -1, dim)
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float16", "bfloat16"])
+@pytest.mark.parametrize(
+    "shape,dim",
+    [
+        ((4, 64, 64), 1),      # Batched-Time (D=64)
+        ((2, 32, 256), 1),     # Batched-Time (D=256)
+        ((2, 24, 35), 1),      # Wide-D (odd D=35)
+        ((2, 8, 2100), 1),     # Wide-D (> TILE_D=2048)
+        ((32, 64), -1),        # Narrow-D Batched-Row (D=1)
+        ((2, 25, 3), 1),       # Narrow-D (D=3)
+    ],
+)
+@pytest.mark.parametrize("op", OPS)
+@pytest.mark.parametrize("rev,excl", [(False, False), (True, False), (False, True), (True, True)])
+def test_acl_unary_ascendc_regimes_no_fallback(dtype, shape, dim, op, rev, excl):
+    _require_acl()
+    rng = np.random.RandomState(701)
+    if op == "mul":
+        data = rng.choice([-1.0, 0.5, 1.0, 1.5], size=shape).astype(np.float32)
+    else:
+        data = rng.uniform(-2.0, 2.0, size=shape).astype(np.float32)
+    with jt.flag_scope(use_cuda=1, amp_reg=0), forbid_backend_fallbacks():
+        x = jt.array(data, dtype=dtype)
+        x_q = _read_npu(x).astype(np.float32)
+        y = jt.associative_scan(x, dim, op, rev, excl)
+        got = _read_npu(y).astype(np.float32)
+        ref = _reference_unary(x_q, dim, op, rev, excl).astype(np.float32)
+        rtol = 1e-4 if dtype == "float32" else (2e-2 if dtype == "bfloat16" else 1e-2)
+        atol = 1e-4 if dtype == "float32" else (2e-2 if dtype == "bfloat16" else 1e-2)
+        np.testing.assert_allclose(got, ref, rtol=rtol, atol=atol)
+        jt.sync_all(True)
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float16", "bfloat16"])
+@pytest.mark.parametrize("op_name", ["cummax", "cummin"])
+@pytest.mark.parametrize(
+    "shape,dim",
+    [
+        ((5, 64), -1),         # Narrow-D Batched-Row (D=1)
+        ((3, 12, 3), 1),       # Narrow-D (D=3)
+        ((3, 16, 64), 1),      # Batched-Time (D=64)
+        ((2, 10, 35), 1),      # Wide-D (odd D=35)
+        ((2, 6, 1100), 1),     # Wide-D (> TILE_D=1024)
+    ],
+)
+def test_acl_cummax_cummin_earliest_tie_nan_signed_zero_no_fallback(dtype, op_name, shape, dim):
+    _require_acl()
+    rng = np.random.default_rng(910 + shape[-1])
+    x_np = rng.uniform(-2.0, 2.0, size=shape).astype(np.float32)
+    ext = -5.0 if op_name == "cummin" else 5.0
+    m = np.moveaxis(x_np, dim, -1)
+    L = m.shape[-1]
+    if L >= 6 and m.shape[0] >= 2:
+        m[0, ..., 1] = ext
+        m[0, ..., 3] = ext
+        m[1, ..., 2] = np.nan
+        m[1, ..., 4] = np.nan
+        if m.shape[0] >= 3:
+            m[2, ...] = 1.0 if op_name == "cummin" else -1.0
+            m[2, ..., 0] = -0.0
+            m[2, ..., 1] = +0.0
+    x_np = np.moveaxis(m, -1, dim).copy()
+
+    with jt.flag_scope(use_cuda=1, amp_reg=0), forbid_backend_fallbacks():
+        # Test direct eager path (stop_grad materialized) AND lazy path
+        for eager_stop in (True, False):
+            x = jt.array(x_np, dtype=dtype)
+            if eager_stop:
+                x = x.stop_grad().sync()
+            x_ref = _read_npu(x).astype(np.float32)
+            vals, idxs = getattr(jt, op_name)(x, dim=dim)
+            got_v = _read_npu(vals).astype(np.float32)
+            got_i = _read_npu(idxs)
+            assert got_i.dtype == np.int64
+            ref_v, ref_i = _ref_cumminmax(x_ref, dim, op_name == "cummin")
+            np.testing.assert_array_equal(got_i, ref_i)
+            fin = ~np.isnan(ref_v)
+            np.testing.assert_allclose(got_v[fin], ref_v[fin], rtol=0, atol=0)
+            assert np.all(np.isnan(got_v[~fin]))
+            zmask = fin & (ref_v == 0.0)
+            if np.any(zmask):
+                np.testing.assert_array_equal(np.signbit(got_v[zmask]), np.signbit(ref_v[zmask]))
+        jt.sync_all(True)
+
+
+@pytest.mark.parametrize("op_name", ["cummax", "cummin"])
+def test_acl_cummax_cummin_grad_no_fallback(op_name):
+    _require_acl()
+    x_np = np.array([[2.0, 5.0, 5.0, 1.0, 7.0], [3.0, -1.0, 4.0, -1.0, 2.0]], dtype=np.float32)
+    w_np = np.array([[1.0, 2.0, 3.0, 4.0, 5.0], [0.5, 1.5, 2.5, 3.5, 4.5]], dtype=np.float32)
+    with jt.flag_scope(use_cuda=1, amp_reg=0), forbid_backend_fallbacks():
+        for dim in (0, 1, -1):
+            x = jt.array(x_np)
+            w = jt.array(w_np)
+            vals, idxs = getattr(jt, op_name)(x, dim=dim)
+            dx = jt.grad((vals * w).sum(), x)
+            got_dx = _read_npu(dx)
+            _, ref_i = _ref_cumminmax(x_np, dim, op_name == "cummin")
+            ref_dx = np.zeros_like(x_np)
+            if dim == 0:
+                for c in range(x_np.shape[1]):
+                    for r in range(x_np.shape[0]):
+                        ref_dx[ref_i[r, c], c] += w_np[r, c]
+            else:
+                for r in range(x_np.shape[0]):
+                    for c in range(x_np.shape[1]):
+                        ref_dx[r, ref_i[r, c]] += w_np[r, c]
+            np.testing.assert_allclose(got_dx, ref_dx, rtol=1e-5, atol=1e-5)
+        jt.sync_all(True)
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float16", "bfloat16"])
+def test_acl_cumsum_cumprod_eager_and_grad_no_fallback(dtype):
+    _require_acl()
+    x_np = np.array([[1.5, 0.0, 2.0, -1.0], [2.0, -0.5, 1.5, 3.0]], dtype=np.float32)
+    w_np = np.array([[1.0, 2.0, 3.0, 4.0], [0.5, 1.0, 1.5, 2.0]], dtype=np.float32)
+    with jt.flag_scope(use_cuda=1, amp_reg=0), forbid_backend_fallbacks():
+        # Eager no_grad path
+        x_e = jt.array(x_np, dtype=dtype).stop_grad().sync()
+        x_q = _read_npu(x_e).astype(np.float32)
+        cs = jt.cumsum(x_e, dim=-1)
+        cp = jt.cumprod(x_e, dim=-1)
+        tol = 1e-4 if dtype == "float32" else 2e-2
+        np.testing.assert_allclose(_read_npu(cs), np.cumsum(x_q, axis=-1), rtol=tol, atol=tol)
+        np.testing.assert_allclose(_read_npu(cp), np.cumprod(x_q, axis=-1), rtol=tol, atol=tol)
+        # Differentiable path including zero in cumprod
+        x_g = jt.array(x_np, dtype=dtype)
+        w = jt.array(w_np, dtype=dtype)
+        dcs = jt.grad((jt.cumsum(x_g, dim=-1) * w).sum(), x_g)
+        dcp = jt.grad((jt.cumprod(x_g, dim=-1) * w).sum(), x_g)
+        np.testing.assert_allclose(
+            _read_npu(dcs), np.cumsum(w_np[:, ::-1], axis=-1)[:, ::-1], rtol=tol, atol=tol
+        )
+        # Exact reference grad for cumprod at zeros
+        ref_dcp = np.zeros_like(x_q)
+        for r in range(x_q.shape[0]):
+            for j in range(x_q.shape[1]):
+                acc = 0.0
+                for k in range(j, x_q.shape[1]):
+                    prod = 1.0
+                    for m in range(k + 1):
+                        if m != j:
+                            prod *= x_q[r, m]
+                    acc += w_np[r, k] * prod
+                ref_dcp[r, j] = acc
+        np.testing.assert_allclose(_read_npu(dcp), ref_dcp, rtol=tol, atol=tol)
+        jt.sync_all(True)
