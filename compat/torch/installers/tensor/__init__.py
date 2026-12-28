@@ -382,10 +382,10 @@ from .indexing import addcdiv
 
 from .indexing import broadcast_to
 
-from .indexing import diagonal
+from jittor.ops.shape_ops import diagonal
 
 _DIAGONAL_FIDELITY_DETAIL = (
-    "returns a shared-storage diagonal view for supported non-negative "
+    "Torch re-exports the native shared-storage diagonal view for non-negative "
     "strides, including negative offsets and dimensions; out, device, layout, "
     "and dtype keyword semantics are not implemented"
 )

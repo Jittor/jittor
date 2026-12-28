@@ -102,10 +102,7 @@ class TestReductionOwnerMetadata(unittest.TestCase):
     def test_reexported_apis_point_at_their_existing_owner(self):
         """No second copy of an API that already had a final owner.
 
-        ``diagonal`` had a full reindex implementation here on top of the one
-        in ``jittor.misc.tensor_ops`` that ``torch.diagonal`` was already
-        resolving to; ``masked_select``/``softmax``/``log_softmax`` each had a
-        method-side copy on top of the ``numerical`` owner.
+        Both diagonal spellings must reach the native storage view.
         """
         for name, module_name in REEXPORTED.items():
             with self.subTest(name=name):
@@ -215,9 +212,15 @@ class TestReductionOwnerMetadata(unittest.TestCase):
 
     def test_fidelity_records_the_reexported_owners(self):
         fidelity = importlib.import_module("jittor.compat.torch.fidelity")
-        record = fidelity.fidelity_of("torch.diagonal")
-        self.assertIs(record.implementation, _tensor_owner().diagonal)
-        self.assertIn("re-exports", record.detail)
+        native = importlib.import_module("jittor.ops.shape_ops").diagonal
+        self.assertIs(_tensor_owner().diagonal, native)
+        for api in ("torch.diagonal", "torch.Tensor.diagonal"):
+            with self.subTest(api=api):
+                record = fidelity.fidelity_of(api)
+                self.assertIs(record.implementation, native)
+                self.assertIn("shared-storage", record.detail)
+                self.assertIn("strides", record.detail)
+                self.assertIn("re-exports", record.detail)
         for name in ("softmax", "log_softmax"):
             record = fidelity.fidelity_of("torch." + name)
             with self.subTest(name=name):
