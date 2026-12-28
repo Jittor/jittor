@@ -429,6 +429,11 @@ def _bool_mask_fill(x, slices, value):
         fill = jt.array(value, dtype=x.dtype).broadcast(list(x.shape))
         return x.assign(jt.ternary(mask, fill, x))
     if isinstance(value, Var):
+        # A full mask selects a vector. Defer higher-rank values to the
+        # backend's shape check before flattening can erase the mismatch.
+        # Prefix masks can select rows, including legal matrix assignments.
+        if len(items) == 1 and value.ndim > 1:
+            return None
         elements = int(value.numel())
         true_count = int(mask.sum().item())
         if elements != true_count or elements == 0:
