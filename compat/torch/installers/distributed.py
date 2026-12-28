@@ -1303,7 +1303,7 @@ def _new_group(ranks=None, *args, **kwargs):
                     prefix="jittor/torch/gloo/subgroup/{}".format(seq),
                     timeout=timeout,
                 )
-            _process_group._STATE["pg_map"][group] = (group._get_backend_name(),)
+            _process_group._get_state()["pg_map"][group] = (group._get_backend_name(),)
             pg_map[group] = (group._get_backend_name(),)
             return group
     # Let the native owner validate membership and track the communicator
