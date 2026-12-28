@@ -264,6 +264,35 @@ class TestACL(unittest.TestCase):
         np.testing.assert_array_equal(actual_grad, expected_grad)
 
     @jt.flag_scope(use_acl=1, use_cuda=1)
+    def test_clamp_scalar_provider_replacement_and_restoration(self):
+        from jittor._runtime import dispatch
+        from jittor._runtime.fallback import forbid_backend_fallbacks
+
+        calls = []
+
+        def replacement(value, lo, hi):
+            calls.append((lo, hi))
+            return value
+
+        with forbid_backend_fallbacks(), jt.no_grad():
+            x = jt.array([-2., 0.5, 3.], dtype="float32")
+            _assert_acl_device(self, x)
+            before = x.clamp(0., 1.)
+            _assert_acl_device(self, before)
+            with dispatch.override_kernel("clamp.scalar", "acl", replacement):
+                result = x.clamp(0., 1.)
+                self.assertIs(result, x)
+                _assert_acl_device(self, result)
+            after = x.clamp(0., 1.)
+            _assert_acl_device(self, after)
+            self.assertEqual(len(calls), 1)
+            for bound in calls[0]:
+                _assert_acl_device(self, bound)
+        np.testing.assert_array_equal(before.numpy(), [0., 0.5, 1.])
+        np.testing.assert_array_equal(result.numpy(), [-2., 0.5, 3.])
+        np.testing.assert_array_equal(after.numpy(), [0., 0.5, 1.])
+
+    @jt.flag_scope(use_acl=1, use_cuda=1)
     def test_native_fused_adamw_bfloat16_two_steps(self):
         _skip_if_no_bfloat16()
         parameter = jt.array(np.asarray(

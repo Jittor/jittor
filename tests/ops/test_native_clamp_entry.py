@@ -213,6 +213,37 @@ class TestNativeClampCUDA(_Clamp, unittest.TestCase):
     use_cuda = 1
 
 
+class TestACLClampSelection(unittest.TestCase):
+    @jt.flag_scope(use_cuda=0)
+    def test_acl_scalar_override_reaches_the_bound_provider(self):
+        from unittest.mock import patch
+        from jittor.backends.acl.kernels import tensor
+
+        x = jt.array([-2., 0.5, 3.]).stop_grad()
+        fast = jt.array([0., 0.5, 1.]).stop_grad()
+        calls = []
+
+        def replacement(value, lo, hi):
+            self.assertIsInstance(lo, jt.Var)
+            self.assertIsInstance(hi, jt.Var)
+            calls.append((lo, hi))
+            return value
+
+        context = dispatch.DispatchContext("acl", 0, ("float32",))
+        with patch.object(dispatch, "dispatch_context", return_value=context), \
+                patch.object(tensor, "_lazy_op", return_value=lambda *args: fast) as emit, \
+                dispatch.override_kernel("clamp", "acl", tensor.clamp_acl), \
+                dispatch.override_kernel("clamp.scalar", "acl", tensor._clamp_acl):
+            self.assertIs(x.clamp(0., 1.), fast)
+            with dispatch.override_kernel("clamp.scalar", "acl", replacement):
+                self.assertIs(x.clamp(0., 1.), x)
+            with dispatch.override_kernel("clamp.scalar", "*", replacement, priority=1):
+                self.assertIs(x.clamp(0., 1.), x)
+            self.assertIs(x.clamp(0., 1.), fast)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(emit.call_count, 2)
+
+
 class TestToSpellingCache(unittest.TestCase):
 
     def test_spellings_give_what_parsing_gives(self):
