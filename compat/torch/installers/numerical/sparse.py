@@ -386,3 +386,63 @@ class SparseFloatTensor:
         if len(args) == 3:
             return sparse_coo_tensor(args[0], args[1], size=args[2], dtype=dtype, device=device, **kwargs)
         raise TypeError(f"sparse.FloatTensor expected 0-3 arguments, got {len(args)}")
+
+
+class _SparseFactoryMeta(type):
+    def __instancecheck__(cls, value):
+        from ...types import _dtype_to_str
+        return isinstance(value, _SparseCOO) and _dtype_to_str(value.dtype) == cls._value_type
+
+
+_MISSING_SIZE = object()
+
+
+def _legacy_shape(dims):
+    from operator import index
+
+    if any(isinstance(dim, bool) for dim in dims):
+        raise TypeError("expected integer dimensions")
+    shape = tuple(index(dim) for dim in dims)
+    if any(dim < 0 for dim in shape):
+        raise RuntimeError("negative dimension in sparse tensor size")
+    return shape
+
+
+def _legacy_coo(indices, values, size=_MISSING_SIZE, *, device=None):
+    from . import jt
+
+    if not isinstance(indices, jt.Var) or not isinstance(values, jt.Var):
+        raise TypeError("indices and values must be tensors")
+    shape = None if size is _MISSING_SIZE else _legacy_shape(size)
+    return sparse_coo_tensor(indices, values, size=shape, device=device)
+
+
+class _SparseFactory(metaclass=_SparseFactoryMeta):
+    """Legacy sparse constructors select a dtype only for size-only forms."""
+
+    def __new__(cls, *args, device=None, **kwargs):
+        from . import jt
+        from ...tensor_state import compatibility_owner
+
+        owner = compatibility_owner(jt)
+        if device is not None and owner.device(device).type != "cpu":
+            raise RuntimeError("legacy sparse constructor expects a CPU device")
+        if not args and kwargs.keys() == {"size"}:
+            shape = _legacy_shape(kwargs["size"])
+        elif kwargs or (args and isinstance(args[0], jt.Var)):
+            return _legacy_coo(*args, device=device, **kwargs)
+        elif len(args) == 1 and isinstance(args[0], owner.Size):
+            shape = _legacy_shape(args[0])
+        else:
+            shape = _legacy_shape(args or (0,))
+        return sparse_coo_tensor(size=shape, dtype=cls._value_type, device=device)
+
+
+class SparseHalfTensor(_SparseFactory):
+    """Legacy half-precision COO constructor."""
+    _value_type = "float16"
+
+
+class SparseDoubleTensor(_SparseFactory):
+    """Legacy double-precision COO constructor."""
+    _value_type = "float64"
