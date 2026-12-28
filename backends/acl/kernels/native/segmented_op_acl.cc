@@ -355,13 +355,17 @@ std::string build_segmented_wide_src(int dt_code, int mode, bool backward) {
             s += "            PipeBarrier<PIPE_V>();\n";
             s += "            SetFlag<HardEvent::V_MTE2>(EVENT_ID0); WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);\n";
             s += "        }\n";
+            s += "        Duplicate(tmp2_f, 1.0f, dc_al);\n";
+            s += "        PipeBarrier<PIPE_V>();\n";
+            s += "        Div(sum_f, tmp2_f, sum_f, dc);\n";
+            s += "        PipeBarrier<PIPE_V>();\n";
             s += "        for (int64_t i = first; i < last; ++i) {\n";
             emit_load_f32("v_f", "raw_t", "gm_in[(uint64_t)i * (uint64_t)D + d0]", "            ");
             s += "            Sub(tmp_f, v_f, acc_f, dc);\n";
             s += "            PipeBarrier<PIPE_V>();\n";
             s += "            Exp(tmp_f, tmp_f, dc);\n";
             s += "            PipeBarrier<PIPE_V>();\n";
-            s += "            Div(tmp_f, tmp_f, sum_f, dc);\n";
+            s += "            Mul(tmp_f, tmp_f, sum_f, dc);\n";
             s += "            PipeBarrier<PIPE_V>();\n";
             emit_store_f32("tmp_f", "gm_out[(uint64_t)i * (uint64_t)D + d0]", "            ");
             s += "            SetFlag<HardEvent::V_MTE2>(EVENT_ID0); WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);\n";
@@ -734,22 +738,482 @@ std::string build_segmented_narrow_src(int dt_code, int mode, bool backward) {
     return s;
 }
 
-SegLaunchFn get_seg_kernel(bool is_wide, int dt_code, int mode, bool backward) {
-    // 2 * 3 * 5 * 2 = 60 slots
-    static SegLaunchFn cache[60] = {};
-    static bool tried[60] = {};
-    const int key = (((is_wide ? 1 : 0) * 3 + dt_code) * 5 + mode) * 2 + (backward ? 1 : 0);
+
+// =========================================================================
+// Regime 2: Batched-Token Burst DMA SIMD (8 <= D <= 512 && D % 8 == 0)
+//   Packs up to tb_max = 8192 / D consecutive tokens per DataCopyPad burst.
+//   When len <= tb_max, multi-pass modes (SegSoftmax fwd/bwd, SegMax/Min bwd)
+//   keep the entire segment resident in UB SRAM (1 HBM read + 1 HBM write).
+// =========================================================================
+std::string build_segmented_batched_src(int dt_code, int mode, bool backward) {
+    const char *CT = ctype_for_code(dt_code);
+    const int dsz = dsize_for_code(dt_code);
+    const bool narrow = (dt_code != 0);
+    const bool is_minmax = (mode == SegMax || mode == SegMin);
+    const bool is_softmax = (mode == SegSoftmax);
+    const bool is_summean = (mode == SegSum || mode == SegMean);
+    const bool need_buf2 = (backward && is_softmax);
+    const bool need_burst_out = backward || is_softmax;
+
+    std::string s;
+    s += "#include \"kernel_operator.h\"\n#include <acl/acl.h>\nusing namespace AscendC;\n\n";
+    s += "constexpr uint32_t MAX_ELEMS = 8192;\n";
+    s += "constexpr uint32_t MAX_D = 512;\n\n";
+    s += "extern \"C\" __global__ __aicore__ void jt_seg_batched_kernel(\n";
+    s += "    GM_ADDR g_in, GM_ADDR g_off, GM_ADDR g_s0, GM_ADDR g_s1, GM_ADDR g_out,\n";
+    s += "    uint32_t S, uint32_t D, uint32_t init_bits)\n{\n";
+    s += "    uint32_t blocks = GetBlockNum();\n";
+    s += "    uint32_t bid = GetBlockIdx();\n";
+    s += "    if (bid >= S) return;\n";
+    s += "    uint32_t tb_max = MAX_ELEMS / D;\n";
+    s += "    if (tb_max < 1u) tb_max = 1u;\n";
+    s += "    uint32_t d_al = (D + 63u) & ~63u;\n";
+    s += "    union { uint32_t u; float f; } cvt; cvt.u = init_bits;\n";
+    s += "    float init_val = cvt.f;\n";
+    s += "    TPipe pipe;\n";
+    s += "    TBuf<QuePosition::VECCALC> b_off, b_buf, b_acc, b_t, b_t2;\n";
+    s += "    pipe.InitBuffer(b_off, 32u);\n";
+    s += "    pipe.InitBuffer(b_buf, (MAX_ELEMS + 64u) * 4u);\n";
+    s += "    pipe.InitBuffer(b_acc, MAX_D * 4u);\n";
+    s += "    pipe.InitBuffer(b_t, MAX_D * 4u);\n";
+    s += "    pipe.InitBuffer(b_t2, MAX_D * 4u);\n";
+    s += "    LocalTensor<int64_t> off_ub = b_off.Get<int64_t>();\n";
+    s += "    LocalTensor<float> buf_f = b_buf.Get<float>();\n";
+    s += "    LocalTensor<float> acc_f = b_acc.Get<float>();\n";
+    s += "    LocalTensor<float> tmp_f = b_t.Get<float>();\n";
+    s += "    LocalTensor<float> tmp2_f = b_t2.Get<float>();\n";
+    if (need_buf2) {
+        s += "    TBuf<QuePosition::VECCALC> b_buf2;\n";
+        s += "    pipe.InitBuffer(b_buf2, (MAX_ELEMS + 64u) * 4u);\n";
+        s += "    LocalTensor<float> buf2_f = b_buf2.Get<float>();\n";
+    }
+    if ((!backward && (is_minmax || is_softmax)) || (backward && is_minmax)) {
+        s += "    TBuf<QuePosition::VECCALC> b_m0, b_m1, b_m2;\n";
+        s += "    pipe.InitBuffer(b_m0, 128u);\n";
+        s += "    pipe.InitBuffer(b_m1, 128u);\n";
+        s += "    pipe.InitBuffer(b_m2, 128u);\n";
+        s += "    LocalTensor<uint8_t> m0 = b_m0.Get<uint8_t>();\n";
+        s += "    LocalTensor<uint8_t> m1 = b_m1.Get<uint8_t>();\n";
+        s += "    LocalTensor<uint8_t> m2 = b_m2.Get<uint8_t>();\n";
+    }
+    if (!backward && is_softmax) {
+        s += "    TBuf<QuePosition::VECCALC> b_sum;\n";
+        s += "    pipe.InitBuffer(b_sum, MAX_D * 4u);\n";
+        s += "    LocalTensor<float> sum_f = b_sum.Get<float>();\n";
+    }
+    if (backward && is_minmax) {
+        s += "    TBuf<QuePosition::VECCALC> b_best, b_dy, b_one, b_zero;\n";
+        s += "    pipe.InitBuffer(b_best, MAX_D * 4u);\n";
+        s += "    pipe.InitBuffer(b_dy, MAX_D * 4u);\n";
+        s += "    pipe.InitBuffer(b_one, MAX_D * 4u);\n";
+        s += "    pipe.InitBuffer(b_zero, MAX_D * 4u);\n";
+        s += "    LocalTensor<float> best_f = b_best.Get<float>();\n";
+        s += "    LocalTensor<float> dy_f = b_dy.Get<float>();\n";
+        s += "    LocalTensor<float> one_f = b_one.Get<float>();\n";
+        s += "    LocalTensor<float> zero_f = b_zero.Get<float>();\n";
+        s += "    Duplicate(one_f, 1.0f, MAX_D);\n";
+        s += "    Duplicate(zero_f, 0.0f, MAX_D);\n";
+    }
+    if (narrow) {
+        s += "    TBuf<QuePosition::VECCALC> b_raw, b_oraw;\n";
+        s += "    pipe.InitBuffer(b_raw, MAX_ELEMS * 2u);\n";
+        s += std::string("    pipe.InitBuffer(b_oraw, ") + (need_burst_out ? "MAX_ELEMS" : "MAX_D") + " * 2u);\n";
+        s += std::string("    LocalTensor<") + CT + "> raw_t = b_raw.Get<" + CT + ">();\n";
+        s += std::string("    LocalTensor<") + CT + "> out_raw = b_oraw.Get<" + CT + ">();\n";
+        if (need_buf2) {
+            s += "    TBuf<QuePosition::VECCALC> b_raw2;\n";
+            s += "    pipe.InitBuffer(b_raw2, MAX_ELEMS * 2u);\n";
+            s += std::string("    LocalTensor<") + CT + "> raw2_t = b_raw2.Get<" + CT + ">();\n";
+        }
+    }
+
+    s += std::string("    GlobalTensor<") + CT + "> gm_in, gm_s0, gm_s1, gm_out;\n";
+    s += "    GlobalTensor<int64_t> gm_off;\n";
+    s += std::string("    gm_in.SetGlobalBuffer((__gm__ ") + CT + "*)g_in);\n";
+    s += "    gm_off.SetGlobalBuffer((__gm__ int64_t*)g_off);\n";
+    s += std::string("    gm_s0.SetGlobalBuffer((__gm__ ") + CT + "*)g_s0);\n";
+    s += std::string("    gm_s1.SetGlobalBuffer((__gm__ ") + CT + "*)g_s1);\n";
+    s += std::string("    gm_out.SetGlobalBuffer((__gm__ ") + CT + "*)g_out);\n\n";
+
+    auto emit_burst_load = [&](const char *dst_f, const char *raw_b, const char *gm_expr,
+                               const char *elems_expr, const char *indent) {
+        s += std::string(indent) + "{\n";
+        s += std::string(indent) + "    PipeBarrier<PIPE_ALL>();\n";
+        s += std::string(indent) + "    DataCopyExtParams ep_l{1, (uint32_t)(" + elems_expr + ") * " + std::to_string(dsz) + "u, 0, 0, 0};\n";
+        s += std::string(indent) + "    DataCopyPadExtParams<" + CT + "> pp_l{false, 0, 0, 0};\n";
+        if (narrow) {
+            s += std::string(indent) + "    DataCopyPad(" + raw_b + ", " + gm_expr + ", ep_l, pp_l);\n";
+            s += std::string(indent) + "    PipeBarrier<PIPE_ALL>();\n";
+            s += std::string(indent) + "    Cast(" + dst_f + ", " + raw_b + ", RoundMode::CAST_NONE, " + elems_expr + ");\n";
+            s += std::string(indent) + "    PipeBarrier<PIPE_V>();\n";
+        } else {
+            s += std::string(indent) + "    DataCopyPad(" + dst_f + ", " + gm_expr + ", ep_l, pp_l);\n";
+            s += std::string(indent) + "    PipeBarrier<PIPE_ALL>();\n";
+        }
+        s += std::string(indent) + "}\n";
+    };
+
+    auto emit_burst_store = [&](const char *src_f, const char *gm_expr,
+                                const char *elems_expr, const char *indent) {
+        s += std::string(indent) + "{\n";
+        s += std::string(indent) + "    DataCopyExtParams ep_s{1, (uint32_t)(" + elems_expr + ") * " + std::to_string(dsz) + "u, 0, 0, 0};\n";
+        if (narrow) {
+            s += std::string(indent) + "    Cast(out_raw, " + src_f + ", RoundMode::CAST_RINT, " + elems_expr + ");\n";
+            s += std::string(indent) + "    PipeBarrier<PIPE_ALL>();\n";
+            s += std::string(indent) + "    DataCopyPad(" + gm_expr + ", out_raw, ep_s);\n";
+        } else {
+            s += std::string(indent) + "    PipeBarrier<PIPE_ALL>();\n";
+            s += std::string(indent) + "    DataCopyPad(" + gm_expr + ", " + src_f + ", ep_s);\n";
+        }
+        s += std::string(indent) + "    PipeBarrier<PIPE_ALL>();\n";
+        s += std::string(indent) + "}\n";
+    };
+
+    auto emit_nan_minmax_row = [&](const char *cmp_fn, const char *v_expr, const char *indent) {
+        s += std::string(indent) + cmp_fn + "(tmp_f, acc_f, " + v_expr + ", d_al);\n";
+        s += std::string(indent) + "Compare(m0, acc_f, acc_f, CMPMODE::EQ, d_al);\n";
+        s += std::string(indent) + "Compare(m1, " + v_expr + ", " + v_expr + ", CMPMODE::EQ, d_al);\n";
+        s += std::string(indent) + "PipeBarrier<PIPE_V>();\n";
+        s += std::string(indent) + "Select(tmp2_f, m0, tmp_f, acc_f, SELMODE::VSEL_TENSOR_TENSOR_MODE, d_al);\n";
+        s += std::string(indent) + "PipeBarrier<PIPE_V>();\n";
+        s += std::string(indent) + "Select(tmp_f, m1, tmp2_f, " + v_expr + ", SELMODE::VSEL_TENSOR_TENSOR_MODE, d_al);\n";
+        s += std::string(indent) + "PipeBarrier<PIPE_V>();\n";
+        s += std::string(indent) + "DataCopy(acc_f, tmp_f, d_al);\n";
+        s += std::string(indent) + "PipeBarrier<PIPE_V>();\n";
+    };
+
+    s += "    DataCopyExtParams ep_off{1, 16u, 0, 0, 0};\n";
+    s += "    DataCopyPadExtParams<int64_t> pp_off{false, 0, 0, 0};\n\n";
+    s += "    for (uint32_t seg = bid; seg < S; seg += blocks) {\n";
+    s += "        DataCopyPad(off_ub, gm_off[(uint64_t)seg], ep_off, pp_off);\n";
+    s += "        PipeBarrier<PIPE_ALL>();\n";
+    s += "        int64_t first = off_ub.GetValue(0);\n";
+    s += "        int64_t last  = off_ub.GetValue(1);\n";
+    s += "        int64_t len   = last - first;\n\n";
+
+    if (!backward) {
+        if (is_summean) {
+            s += "        if (len <= 0) {\n";
+            s += "            Duplicate(acc_f, init_val, d_al);\n";
+            s += "            PipeBarrier<PIPE_V>();\n";
+            emit_burst_store("acc_f", "gm_out[(uint64_t)seg * (uint64_t)D]", "D", "            ");
+            s += "            continue;\n";
+            s += "        }\n";
+            s += "        Duplicate(acc_f, 0.0f, d_al);\n";
+            s += "        PipeBarrier<PIPE_ALL>();\n";
+            s += "        for (int64_t i0 = first; i0 < last; i0 += (int64_t)tb_max) {\n";
+            s += "            uint32_t tb = (uint32_t)((last - i0) < (int64_t)tb_max ? (last - i0) : (int64_t)tb_max);\n";
+            s += "            uint32_t elems = tb * D;\n";
+            emit_burst_load("buf_f", "raw_t", "gm_in[(uint64_t)i0 * (uint64_t)D]", "elems", "            ");
+            s += "            for (uint32_t j = 0; j < tb; ++j) {\n";
+            s += "                Add(acc_f, acc_f, buf_f[j * D], D);\n";
+            s += "                PipeBarrier<PIPE_V>();\n";
+            s += "            }\n";
+            s += "        }\n";
+            if (mode == SegMean) {
+                s += "        float inv_len = 1.0f / (float)(int32_t)len;\n";
+                s += "        Muls(acc_f, acc_f, inv_len, D);\n";
+                s += "        PipeBarrier<PIPE_V>();\n";
+            }
+            emit_burst_store("acc_f", "gm_out[(uint64_t)seg * (uint64_t)D]", "D", "        ");
+        } else if (is_minmax) {
+            const char *cmp_fn = (mode == SegMax) ? "Max" : "Min";
+            s += "        Duplicate(acc_f, init_val, d_al);\n";
+            s += "        PipeBarrier<PIPE_ALL>();\n";
+            s += "        if (len <= 0) {\n";
+            emit_burst_store("acc_f", "gm_out[(uint64_t)seg * (uint64_t)D]", "D", "            ");
+            s += "            continue;\n";
+            s += "        }\n";
+            s += "        for (int64_t i0 = first; i0 < last; i0 += (int64_t)tb_max) {\n";
+            s += "            uint32_t tb = (uint32_t)((last - i0) < (int64_t)tb_max ? (last - i0) : (int64_t)tb_max);\n";
+            s += "            uint32_t elems = tb * D;\n";
+            emit_burst_load("buf_f", "raw_t", "gm_in[(uint64_t)i0 * (uint64_t)D]", "elems", "            ");
+            s += "            for (uint32_t j = 0; j < tb; ++j) {\n";
+            emit_nan_minmax_row(cmp_fn, "buf_f[j * D]", "                ");
+            s += "            }\n";
+            s += "        }\n";
+            emit_burst_store("acc_f", "gm_out[(uint64_t)seg * (uint64_t)D]", "D", "        ");
+        } else {
+            // SegSoftmax forward
+            s += "        if (len <= 0) { PipeBarrier<PIPE_ALL>(); continue; }\n";
+            s += "        Duplicate(acc_f, init_val, d_al);\n";
+            s += "        Duplicate(sum_f, 0.0f, d_al);\n";
+            s += "        PipeBarrier<PIPE_ALL>();\n";
+            s += "        if (len <= (int64_t)tb_max) {\n";
+            s += "            uint32_t tb = (uint32_t)len;\n";
+            s += "            uint32_t elems = tb * D;\n";
+            emit_burst_load("buf_f", "raw_t", "gm_in[(uint64_t)first * (uint64_t)D]", "elems", "            ");
+            s += "            for (uint32_t j = 0; j < tb; ++j) {\n";
+            emit_nan_minmax_row("Max", "buf_f[j * D]", "                ");
+            s += "            }\n";
+            s += "            for (uint32_t j = 0; j < tb; ++j) {\n";
+            s += "                uint32_t off = j * D;\n";
+            s += "                Sub(buf_f[off], buf_f[off], acc_f, D);\n";
+            s += "                PipeBarrier<PIPE_V>();\n";
+            s += "                Exp(buf_f[off], buf_f[off], D);\n";
+            s += "                PipeBarrier<PIPE_V>();\n";
+            s += "                Add(sum_f, sum_f, buf_f[off], D);\n";
+            s += "                PipeBarrier<PIPE_V>();\n";
+            s += "            }\n";
+            s += "            Duplicate(tmp2_f, 1.0f, d_al);\n";
+            s += "            PipeBarrier<PIPE_V>();\n";
+            s += "            Div(sum_f, tmp2_f, sum_f, D);\n";
+            s += "            PipeBarrier<PIPE_V>();\n";
+            s += "            for (uint32_t j = 0; j < tb; ++j) {\n";
+            s += "                uint32_t off = j * D;\n";
+            s += "                Mul(buf_f[off], buf_f[off], sum_f, D);\n";
+            s += "                PipeBarrier<PIPE_V>();\n";
+            s += "            }\n";
+            emit_burst_store("buf_f", "gm_out[(uint64_t)first * (uint64_t)D]", "elems", "            ");
+            s += "        } else {\n";
+            s += "            for (int64_t i0 = first; i0 < last; i0 += (int64_t)tb_max) {\n";
+            s += "                uint32_t tb = (uint32_t)((last - i0) < (int64_t)tb_max ? (last - i0) : (int64_t)tb_max);\n";
+            s += "                uint32_t elems = tb * D;\n";
+            emit_burst_load("buf_f", "raw_t", "gm_in[(uint64_t)i0 * (uint64_t)D]", "elems", "                ");
+            s += "                for (uint32_t j = 0; j < tb; ++j) {\n";
+            emit_nan_minmax_row("Max", "buf_f[j * D]", "                    ");
+            s += "                }\n";
+            s += "            }\n";
+            s += "            for (int64_t i0 = first; i0 < last; i0 += (int64_t)tb_max) {\n";
+            s += "                uint32_t tb = (uint32_t)((last - i0) < (int64_t)tb_max ? (last - i0) : (int64_t)tb_max);\n";
+            s += "                uint32_t elems = tb * D;\n";
+            emit_burst_load("buf_f", "raw_t", "gm_in[(uint64_t)i0 * (uint64_t)D]", "elems", "                ");
+            s += "                for (uint32_t j = 0; j < tb; ++j) {\n";
+            s += "                    Sub(tmp_f, buf_f[j * D], acc_f, D);\n";
+            s += "                    PipeBarrier<PIPE_V>();\n";
+            s += "                    Exp(tmp_f, tmp_f, D);\n";
+            s += "                    PipeBarrier<PIPE_V>();\n";
+            s += "                    Add(sum_f, sum_f, tmp_f, D);\n";
+            s += "                    PipeBarrier<PIPE_V>();\n";
+            s += "                }\n";
+            s += "            }\n";
+            s += "            Duplicate(tmp2_f, 1.0f, d_al);\n";
+            s += "            PipeBarrier<PIPE_V>();\n";
+            s += "            Div(sum_f, tmp2_f, sum_f, D);\n";
+            s += "            PipeBarrier<PIPE_V>();\n";
+            s += "            for (int64_t i0 = first; i0 < last; i0 += (int64_t)tb_max) {\n";
+            s += "                uint32_t tb = (uint32_t)((last - i0) < (int64_t)tb_max ? (last - i0) : (int64_t)tb_max);\n";
+            s += "                uint32_t elems = tb * D;\n";
+            emit_burst_load("buf_f", "raw_t", "gm_in[(uint64_t)i0 * (uint64_t)D]", "elems", "                ");
+            s += "                for (uint32_t j = 0; j < tb; ++j) {\n";
+            s += "                    uint32_t off = j * D;\n";
+            s += "                    Sub(buf_f[off], buf_f[off], acc_f, D);\n";
+            s += "                    PipeBarrier<PIPE_V>();\n";
+            s += "                    Exp(buf_f[off], buf_f[off], D);\n";
+            s += "                    PipeBarrier<PIPE_V>();\n";
+            s += "                    Mul(buf_f[off], buf_f[off], sum_f, D);\n";
+            s += "                    PipeBarrier<PIPE_V>();\n";
+            s += "                }\n";
+            emit_burst_store("buf_f", "gm_out[(uint64_t)i0 * (uint64_t)D]", "elems", "                ");
+            s += "            }\n";
+            s += "        }\n";
+        }
+    } else {
+        // BACKWARD
+        s += "        if (len <= 0) { PipeBarrier<PIPE_ALL>(); continue; }\n";
+        if (is_summean) {
+            emit_burst_load("acc_f", "raw_t", "gm_in[(uint64_t)seg * (uint64_t)D]", "D", "        ");
+            if (mode == SegMean) {
+                s += "        float inv_len = 1.0f / (float)(int32_t)len;\n";
+                s += "        Muls(acc_f, acc_f, inv_len, D);\n";
+                s += "        PipeBarrier<PIPE_V>();\n";
+            }
+            s += "        uint32_t fill_tb = (uint32_t)(len < (int64_t)tb_max ? len : (int64_t)tb_max);\n";
+            s += "        for (uint32_t j = 0; j < fill_tb; ++j) {\n";
+            s += "            DataCopy(buf_f[j * D], acc_f, D);\n";
+            s += "        }\n";
+            s += "        PipeBarrier<PIPE_V>();\n";
+            if (narrow) {
+                s += "        Cast(out_raw, buf_f, RoundMode::CAST_RINT, fill_tb * D);\n";
+                s += "        PipeBarrier<PIPE_ALL>();\n";
+                s += "        for (int64_t i0 = first; i0 < last; i0 += (int64_t)fill_tb) {\n";
+                s += "            uint32_t tb = (uint32_t)((last - i0) < (int64_t)fill_tb ? (last - i0) : (int64_t)fill_tb);\n";
+                s += "            DataCopyExtParams ep_s{1, tb * D * " + std::to_string(dsz) + "u, 0, 0, 0};\n";
+                s += "            DataCopyPad(gm_out[(uint64_t)i0 * (uint64_t)D], out_raw, ep_s);\n";
+                s += "        }\n";
+                s += "        PipeBarrier<PIPE_ALL>();\n";
+            } else {
+                s += "        PipeBarrier<PIPE_ALL>();\n";
+                s += "        for (int64_t i0 = first; i0 < last; i0 += (int64_t)fill_tb) {\n";
+                s += "            uint32_t tb = (uint32_t)((last - i0) < (int64_t)fill_tb ? (last - i0) : (int64_t)fill_tb);\n";
+                s += "            DataCopyExtParams ep_s{1, tb * D * 4u, 0, 0, 0};\n";
+                s += "            DataCopyPad(gm_out[(uint64_t)i0 * (uint64_t)D], buf_f, ep_s);\n";
+                s += "        }\n";
+                s += "        PipeBarrier<PIPE_ALL>();\n";
+            }
+        } else if (is_minmax) {
+            s += "        Duplicate(best_f, 0.0f, d_al);\n";
+            s += "        Duplicate(dy_f, 0.0f, d_al);\n";
+            s += "        Duplicate(acc_f, 0.0f, d_al);\n";
+            s += "        PipeBarrier<PIPE_ALL>();\n";
+            emit_burst_load("best_f", "raw_t", "gm_s0[(uint64_t)seg * (uint64_t)D]", "D", "        ");
+            emit_burst_load("dy_f", "raw_t", "gm_in[(uint64_t)seg * (uint64_t)D]", "D", "        ");
+            s += "        Compare(m2, best_f, best_f, CMPMODE::EQ, d_al);\n";
+            s += "        PipeBarrier<PIPE_V>();\n";
+            s += "        if (len <= (int64_t)tb_max) {\n";
+            s += "            uint32_t tb = (uint32_t)len;\n";
+            s += "            uint32_t elems = tb * D;\n";
+            emit_burst_load("buf_f", "raw_t", "gm_s1[(uint64_t)first * (uint64_t)D]", "elems", "            ");
+            s += "            for (uint32_t j = 0; j < tb; ++j) {\n";
+            s += "                uint32_t off = j * D;\n";
+            s += "                Compare(m0, buf_f[off], best_f, CMPMODE::EQ, d_al);\n";
+            s += "                Compare(m1, buf_f[off], buf_f[off], CMPMODE::EQ, d_al);\n";
+            s += "                PipeBarrier<PIPE_V>();\n";
+            s += "                Select(tmp_f, m0, one_f, zero_f, SELMODE::VSEL_TENSOR_TENSOR_MODE, d_al);\n";
+            s += "                Select(tmp2_f, m1, zero_f, one_f, SELMODE::VSEL_TENSOR_TENSOR_MODE, d_al);\n";
+            s += "                PipeBarrier<PIPE_V>();\n";
+            s += "                Select(tmp_f, m2, tmp_f, tmp2_f, SELMODE::VSEL_TENSOR_TENSOR_MODE, d_al);\n";
+            s += "                PipeBarrier<PIPE_V>();\n";
+            s += "                Add(acc_f, acc_f, tmp_f, d_al);\n";
+            s += "                PipeBarrier<PIPE_V>();\n";
+            s += "            }\n";
+            s += "            Maxs(acc_f, acc_f, 1.0f, d_al);\n";
+            s += "            PipeBarrier<PIPE_V>();\n";
+            s += "            Div(dy_f, dy_f, acc_f, d_al);\n";
+            s += "            PipeBarrier<PIPE_V>();\n";
+            s += "            for (uint32_t j = 0; j < tb; ++j) {\n";
+            s += "                uint32_t off = j * D;\n";
+            s += "                Compare(m0, buf_f[off], best_f, CMPMODE::EQ, d_al);\n";
+            s += "                Compare(m1, buf_f[off], buf_f[off], CMPMODE::EQ, d_al);\n";
+            s += "                PipeBarrier<PIPE_V>();\n";
+            s += "                Select(tmp_f, m0, dy_f, zero_f, SELMODE::VSEL_TENSOR_TENSOR_MODE, d_al);\n";
+            s += "                Select(tmp2_f, m1, zero_f, dy_f, SELMODE::VSEL_TENSOR_TENSOR_MODE, d_al);\n";
+            s += "                PipeBarrier<PIPE_V>();\n";
+            s += "                Select(tmp_f, m2, tmp_f, tmp2_f, SELMODE::VSEL_TENSOR_TENSOR_MODE, d_al);\n";
+            s += "                PipeBarrier<PIPE_V>();\n";
+            s += "                DataCopy(buf_f[off], tmp_f, D);\n";
+            s += "                PipeBarrier<PIPE_V>();\n";
+            s += "            }\n";
+            emit_burst_store("buf_f", "gm_out[(uint64_t)first * (uint64_t)D]", "elems", "            ");
+            s += "        } else {\n";
+            s += "            for (int64_t i0 = first; i0 < last; i0 += (int64_t)tb_max) {\n";
+            s += "                uint32_t tb = (uint32_t)((last - i0) < (int64_t)tb_max ? (last - i0) : (int64_t)tb_max);\n";
+            s += "                uint32_t elems = tb * D;\n";
+            emit_burst_load("buf_f", "raw_t", "gm_s1[(uint64_t)i0 * (uint64_t)D]", "elems", "                ");
+            s += "                for (uint32_t j = 0; j < tb; ++j) {\n";
+            s += "                    uint32_t off = j * D;\n";
+            s += "                    Compare(m0, buf_f[off], best_f, CMPMODE::EQ, d_al);\n";
+            s += "                    Compare(m1, buf_f[off], buf_f[off], CMPMODE::EQ, d_al);\n";
+            s += "                    PipeBarrier<PIPE_V>();\n";
+            s += "                    Select(tmp_f, m0, one_f, zero_f, SELMODE::VSEL_TENSOR_TENSOR_MODE, d_al);\n";
+            s += "                    Select(tmp2_f, m1, zero_f, one_f, SELMODE::VSEL_TENSOR_TENSOR_MODE, d_al);\n";
+            s += "                    PipeBarrier<PIPE_V>();\n";
+            s += "                    Select(tmp_f, m2, tmp_f, tmp2_f, SELMODE::VSEL_TENSOR_TENSOR_MODE, d_al);\n";
+            s += "                    PipeBarrier<PIPE_V>();\n";
+            s += "                    Add(acc_f, acc_f, tmp_f, d_al);\n";
+            s += "                    PipeBarrier<PIPE_V>();\n";
+            s += "                }\n";
+            s += "            }\n";
+            s += "            Maxs(acc_f, acc_f, 1.0f, d_al);\n";
+            s += "            PipeBarrier<PIPE_V>();\n";
+            s += "            Div(dy_f, dy_f, acc_f, d_al);\n";
+            s += "            PipeBarrier<PIPE_V>();\n";
+            s += "            for (int64_t i0 = first; i0 < last; i0 += (int64_t)tb_max) {\n";
+            s += "                uint32_t tb = (uint32_t)((last - i0) < (int64_t)tb_max ? (last - i0) : (int64_t)tb_max);\n";
+            s += "                uint32_t elems = tb * D;\n";
+            emit_burst_load("buf_f", "raw_t", "gm_s1[(uint64_t)i0 * (uint64_t)D]", "elems", "                ");
+            s += "                for (uint32_t j = 0; j < tb; ++j) {\n";
+            s += "                    uint32_t off = j * D;\n";
+            s += "                    Compare(m0, buf_f[off], best_f, CMPMODE::EQ, d_al);\n";
+            s += "                    Compare(m1, buf_f[off], buf_f[off], CMPMODE::EQ, d_al);\n";
+            s += "                    PipeBarrier<PIPE_V>();\n";
+            s += "                    Select(tmp_f, m0, dy_f, zero_f, SELMODE::VSEL_TENSOR_TENSOR_MODE, d_al);\n";
+            s += "                    Select(tmp2_f, m1, zero_f, dy_f, SELMODE::VSEL_TENSOR_TENSOR_MODE, d_al);\n";
+            s += "                    PipeBarrier<PIPE_V>();\n";
+            s += "                    Select(tmp_f, m2, tmp_f, tmp2_f, SELMODE::VSEL_TENSOR_TENSOR_MODE, d_al);\n";
+            s += "                    PipeBarrier<PIPE_V>();\n";
+            s += "                    DataCopy(buf_f[off], tmp_f, D);\n";
+            s += "                    PipeBarrier<PIPE_V>();\n";
+            s += "                }\n";
+            emit_burst_store("buf_f", "gm_out[(uint64_t)i0 * (uint64_t)D]", "elems", "                ");
+            s += "            }\n";
+            s += "        }\n";
+        } else {
+            // SegSoftmax backward: s0 = y [N, D], in = dy [N, D]
+            s += "        Duplicate(acc_f, 0.0f, d_al);\n";
+            s += "        PipeBarrier<PIPE_ALL>();\n";
+            s += "        if (len <= (int64_t)tb_max) {\n";
+            s += "            uint32_t tb = (uint32_t)len;\n";
+            s += "            uint32_t elems = tb * D;\n";
+            emit_burst_load("buf_f", "raw_t", "gm_s0[(uint64_t)first * (uint64_t)D]", "elems", "            ");
+            emit_burst_load("buf2_f", "raw2_t", "gm_in[(uint64_t)first * (uint64_t)D]", "elems", "            ");
+            s += "            for (uint32_t j = 0; j < tb; ++j) {\n";
+            s += "                uint32_t off = j * D;\n";
+            s += "                Mul(tmp_f, buf_f[off], buf2_f[off], D);\n";
+            s += "                PipeBarrier<PIPE_V>();\n";
+            s += "                Add(acc_f, acc_f, tmp_f, D);\n";
+            s += "                PipeBarrier<PIPE_V>();\n";
+            s += "            }\n";
+            s += "            for (uint32_t j = 0; j < tb; ++j) {\n";
+            s += "                uint32_t off = j * D;\n";
+            s += "                Sub(buf2_f[off], buf2_f[off], acc_f, D);\n";
+            s += "                PipeBarrier<PIPE_V>();\n";
+            s += "                Mul(buf2_f[off], buf_f[off], buf2_f[off], D);\n";
+            s += "                PipeBarrier<PIPE_V>();\n";
+            s += "            }\n";
+            emit_burst_store("buf2_f", "gm_out[(uint64_t)first * (uint64_t)D]", "elems", "            ");
+            s += "        } else {\n";
+            s += "            for (int64_t i0 = first; i0 < last; i0 += (int64_t)tb_max) {\n";
+            s += "                uint32_t tb = (uint32_t)((last - i0) < (int64_t)tb_max ? (last - i0) : (int64_t)tb_max);\n";
+            s += "                uint32_t elems = tb * D;\n";
+            emit_burst_load("buf_f", "raw_t", "gm_s0[(uint64_t)i0 * (uint64_t)D]", "elems", "                ");
+            emit_burst_load("buf2_f", "raw2_t", "gm_in[(uint64_t)i0 * (uint64_t)D]", "elems", "                ");
+            s += "                for (uint32_t j = 0; j < tb; ++j) {\n";
+            s += "                    uint32_t off = j * D;\n";
+            s += "                    Mul(tmp_f, buf_f[off], buf2_f[off], D);\n";
+            s += "                    PipeBarrier<PIPE_V>();\n";
+            s += "                    Add(acc_f, acc_f, tmp_f, D);\n";
+            s += "                    PipeBarrier<PIPE_V>();\n";
+            s += "                }\n";
+            s += "            }\n";
+            s += "            for (int64_t i0 = first; i0 < last; i0 += (int64_t)tb_max) {\n";
+            s += "                uint32_t tb = (uint32_t)((last - i0) < (int64_t)tb_max ? (last - i0) : (int64_t)tb_max);\n";
+            s += "                uint32_t elems = tb * D;\n";
+            emit_burst_load("buf_f", "raw_t", "gm_s0[(uint64_t)i0 * (uint64_t)D]", "elems", "                ");
+            emit_burst_load("buf2_f", "raw2_t", "gm_in[(uint64_t)i0 * (uint64_t)D]", "elems", "                ");
+            s += "                for (uint32_t j = 0; j < tb; ++j) {\n";
+            s += "                    uint32_t off = j * D;\n";
+            s += "                    Sub(buf2_f[off], buf2_f[off], acc_f, D);\n";
+            s += "                    PipeBarrier<PIPE_V>();\n";
+            s += "                    Mul(buf2_f[off], buf_f[off], buf2_f[off], D);\n";
+            s += "                    PipeBarrier<PIPE_V>();\n";
+            s += "                }\n";
+            emit_burst_store("buf2_f", "gm_out[(uint64_t)i0 * (uint64_t)D]", "elems", "                ");
+            s += "            }\n";
+            s += "        }\n";
+        }
+    }
+    s += "    }\n}\n\n";
+    s += "extern \"C\" void jt_seg_batched_launch(void* in_p, void* off_p, void* s0, void* s1, void* out_p, uint32_t S, uint32_t D, uint32_t init_bits, uint32_t bd, void* stream)\n{\n";
+    s += "    jt_seg_batched_kernel<<<bd, nullptr, (aclrtStream)stream>>>((GM_ADDR)in_p, (GM_ADDR)off_p, (GM_ADDR)s0, (GM_ADDR)s1, (GM_ADDR)out_p, S, D, init_bits);\n}\n";
+    return s;
+}
+
+int choose_seg_regime(int64_t width) {
+    if (width < 8) return 0; // narrow scalar
+    if (width <= 512 && (width % 8) == 0) return 2; // batched-token burst DMA
+    return 1; // wide tiled SIMD
+}
+
+SegLaunchFn get_seg_kernel(int regime, int dt_code, int mode, bool backward) {
+    // 3 * 3 * 5 * 2 = 90 slots (0=narrow, 1=wide, 2=batched)
+    static SegLaunchFn cache[90] = {};
+    static bool tried[90] = {};
+    const int key = ((regime * 3 + dt_code) * 5 + mode) * 2 + (backward ? 1 : 0);
     if (!tried[key]) {
         tried[key] = true;
+        static const char *rnames[3] = {"narrow_", "wide_", "batched_"};
+        static const char *syms[3] = {
+            "jt_seg_narrow_launch", "jt_seg_wide_launch", "jt_seg_batched_launch"};
         static const char *dnames[3] = {"f32", "f16", "bf16"};
         static const char *mnames[5] = {"sum", "mean", "max", "min", "softmax"};
-        std::string tag = std::string("acl_seg_") + (is_wide ? "wide_" : "narrow_")
+        std::string tag = std::string("acl_seg_") + rnames[regime]
             + dnames[dt_code] + "_" + mnames[mode] + (backward ? "_bwd" : "_fwd");
-        const char *sym = is_wide ? "jt_seg_wide_launch" : "jt_seg_narrow_launch";
-        std::string code = is_wide ? build_segmented_wide_src(dt_code, mode, backward)
-                                   : build_segmented_narrow_src(dt_code, mode, backward);
+        std::string code = (regime == 0) ? build_segmented_narrow_src(dt_code, mode, backward)
+            : (regime == 1) ? build_segmented_wide_src(dt_code, mode, backward)
+                            : build_segmented_batched_src(dt_code, mode, backward);
         cache[key] = reinterpret_cast<SegLaunchFn>(
-            acl_compile_ascendc_kernel(tag, code, sym));
+            acl_compile_ascendc_kernel(tag, code, syms[regime]));
     }
     return cache[key];
 }
@@ -780,8 +1244,8 @@ std::string acl_segmented_unsupported_reason(Op *base) {
         return {};
     if (segments > 0x7fffffffLL || width > 0x7fffffffLL)
         return "segmented dimensions exceed uint32 kernel limit";
-    const bool is_wide = (width >= 8);
-    if (!get_seg_kernel(is_wide, dt_code, op->mode, op->backward))
+    const int regime = choose_seg_regime(width);
+    if (!get_seg_kernel(regime, dt_code, op->mode, op->backward))
         return "AscendC segmented kernel unavailable";
     return {};
 }
@@ -830,12 +1294,12 @@ void exec_acl_segmented(Op *base) {
     std::memcpy(&init_bits, &init_f, sizeof(init_bits));
 
     const int dt_code = dtype_code_of(op->input->dtype());
-    const bool is_wide = (width >= 8);
-    auto launcher = get_seg_kernel(is_wide, dt_code, op->mode, op->backward);
+    const int regime = choose_seg_regime(width);
+    auto launcher = get_seg_kernel(regime, dt_code, op->mode, op->backward);
     INTERNAL_ASSERT(launcher != nullptr);
 
     const int ncores = std::max(1, acl_ascendc_vector_cores());
-    const uint64_t work_units = is_wide
+    const uint64_t work_units = (regime == 1)
         ? static_cast<uint64_t>(segments) * static_cast<uint64_t>((width + 1023) / 1024)
         : static_cast<uint64_t>(segments);
     const uint32_t bd = static_cast<uint32_t>(
