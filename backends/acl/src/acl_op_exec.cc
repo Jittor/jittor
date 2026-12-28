@@ -745,8 +745,21 @@ namespace jittor
         });
     }
 
+    static bool acl_uses_uniform64(Op *op)
+    {
+        if (!matches_optional_op(op, op_id_random())) return false;
+        const auto *random = static_cast<RandomOp *>(op);
+        return random->type == ns_uniform && random->output->dtype() == ns_float64
+            && !random->gen;
+    }
+
     static void exec_acl_random(Op *op)
     {
+        if (acl_uses_uniform64(op))
+        {
+            exec_acl_uniform64(op->output(0));
+            return;
+        }
         auto _op = (RandomOp *)op;
         auto out = op->output(0);
         if (_op->gen) {
@@ -1420,6 +1433,9 @@ namespace jittor
         }
         else if (matches_optional_op(op, op_id_random()) || matches_optional_op(op, op_id_curand_random()))
         {
+            // This kernel writes binary64 bits directly, without a CANN
+            // floating-point descriptor. Other operations keep their checks.
+            if (acl_uses_uniform64(op)) return {};
             auto *random = static_cast<RandomOp *>(op);
             if (throw_invalid_variant)
                 USER_CHECK(random->type == ns_uniform || random->type == ns_normal)
