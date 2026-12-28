@@ -463,6 +463,16 @@ namespace jittor
 
     static const char *fused_acl_cstr(Op *op)
     {
+        if (op->is_op(op_ids::index()))
+        {
+            // Rank-one native index generators also occur in graphs built
+            // directly in C++, outside the Python index dispatcher.
+            if (op->outputs().size() != 1) return nullptr;
+            auto *out = op->output(0);
+            if (out->shape.size() == 1 && (out->dtype() == ns_int32 || out->dtype() == ns_int64))
+                return "Range";
+            return nullptr;
+        }
         if (op->is_op(op_ids::contiguous())) return "Cast";
         if (op->is_op(op_ids::unary()))
         {
@@ -639,6 +649,21 @@ namespace jittor
         exec_acl_sequence(op, fused->ops);
     }
 
+    void exec_acl_index_range(Op *op)
+    {
+        auto *out = op->output(0);
+        if (out->num == 0) return;
+        AclExecutionRunner<RangeOpRunner> runner;
+        auto attr = std::make_unique<RangeAttr>();
+        attr->start = 0;
+        attr->end = out->num;
+        attr->step = 1;
+        runner.op_attr = std::move(attr);
+        runner.jt_name = "index";
+        runner.add(out, false);
+        runner.run();
+    }
+
     static void exec_single_acl(Op *op)
     {
         AclOpRegistry::const_iterator entry = acl_op_registry().end();
@@ -658,7 +683,11 @@ namespace jittor
                     INTERNAL_ASSERT(out->alloc(runtime_executor().allocator))
                         << "ACL output allocation returned no storage";
             }
-            if (op->is_op(op_ids::binary()))
+            if (op->is_op(op_ids::index()))
+            {
+                exec_acl_index_range(op);
+            }
+            else if (op->is_op(op_ids::binary()))
             {
                 auto *bop = static_cast<BinaryOp *>(op);
                 AclResolvedRunner<BinaryOpRunner> runner;
@@ -1587,7 +1616,7 @@ namespace jittor
         // primitive. Unsupported implementations stay explicit fallback entries;
         // other backends' OpDefs and constructors are never removed.
         static const set<string> primitives = {
-            "unary", "binary", "ternary", "broadcast_to", "fuse_transpose", "reduce", "contiguous"};
+            "unary", "binary", "ternary", "broadcast_to", "fuse_transpose", "reduce", "contiguous", "index"};
         auto implementation = original;
         const auto &name = definition.name;
         // Backend-native extensions such as HCCL declare their own compiler

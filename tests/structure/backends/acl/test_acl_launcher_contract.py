@@ -385,11 +385,15 @@ def test_nonzero_uses_launcher_and_swhere_remains_present():
 def test_range_uses_launcher_and_keeps_scalar_lifecycle():
     source = RANGE_SOURCE.read_text()
     range_source = source[source.index("void RangeOpRunner::executeOp"):source.index("void IndexOpRunner::") if "void IndexOpRunner::" in source else len(source)]
-    assert "aclCreateScalar" in range_source
-    assert "launch(ret, aclnnRange, true);" in range_source
-    assert "aclDestroyScalar(start);" in range_source
-    assert "aclDestroyScalar(end);" in range_source
-    assert "aclDestroyScalar(step);" in range_source
+    # All three descriptors have owners before querying workspace. The
+    # deleter must run on a failed query or launch as well as on success.
+    assert "std::unique_ptr<aclScalar, decltype(&aclDestroyScalar)>" in range_source
+    assert "Scalar result(aclCreateScalar(&value, ACL_INT64), &aclDestroyScalar)" in range_source
+    query = range_source.index("aclnnRangeGetWorkspaceSize(start.get(), end.get(), step.get(),")
+    for name in ("start", "end", "step"):
+        assert range_source.index(f"auto {name} = scalar(attr->{name});") < query
+    assert query < range_source.index("launch(ret, aclnnRange, true);")
+    assert ".release()" not in range_source
     assert "checkRet(ret);" not in range_source
     assert "mallocWorkSpace(workspaceSize)" not in range_source
     assert "syncRun();" not in range_source

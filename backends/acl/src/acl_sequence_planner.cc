@@ -972,6 +972,10 @@ namespace jittor
                     runner.jt_name = current_op->name();
                     runner.run();
                 }
+                else if (current_op->is_op(op_ids::index()))
+                {
+                    exec_acl_index_range(current_op);
+                }
                 else if (current_op->is_op(op_ids::unary()))
                 {
                     auto uop = (UnaryOp *)current_op;
