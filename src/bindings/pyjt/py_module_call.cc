@@ -595,14 +595,16 @@ PyObject* first_var(PyObject* args, PyObject* kwargs) {
 
 // Whether `module` takes the frontend's own dispatch with nothing to do on
 // the way there.
-bool shortcut(PyObject* module, const TypeInfo& info) {
+// Only the descriptor can own an outer call's depth transition. The Python
+// tuple entry must delegate depth zero to its normal module call.
+inline bool shortcut(PyObject* module, const TypeInfo& info, PyObject** outer_depth = nullptr) {
     if (!info.frontend_dispatch) return false;
     PyObject** dict_ptr = _PyObject_GetDictPtr(module);
     PyObject* dict = dict_ptr ? *dict_ptr : nullptr;
     if (!dict) return false;
     const char* hooks[] = {"_forward_pre_hooks", "_forward_hooks",
-                          "_input_backward_hooks", "_output_backward_hooks",
-                          "_full_backward_hooks"};
+                           "_input_backward_hooks", "_output_backward_hooks",
+                           "_full_backward_hooks"};
     for (size_t i = 0; i < sizeof(hooks) / sizeof(hooks[0]); ++i) {
         PyObject* table = PyDict_GetItem(dict, interned(hook_keys[i], hooks[i]));
         if (!table) continue;
@@ -633,14 +635,25 @@ bool shortcut(PyObject* module, const TypeInfo& info) {
         PyObject* raw_d = PyObject_GetAttr(
             depth_borrowed, interned(call_depth_slot_key, "depth"));
         if (!raw_d) { PyErr_Clear(); return false; }
-        PyObjHolder d(raw_d);
-        if (!PyObject_IsTrue(d.obj)) return false;
+        int nz = PyObject_IsTrue(raw_d);
+        Py_DECREF(raw_d);
+        if (nz < 0) { PyErr_Clear(); return false; }
+        if (nz == 0) {
+            if (!outer_depth) return false;
+            // The outer call owns replay policy on every backend. An ordinary
+            // grad-enabled call also retires any earlier inference recording.
+            if (auto_graph_replay && (runtime_flag_no_grad() ||
+                    PyDict_GetItem(dict, interned(auto_replay_key, "_auto_graph_replay"))))
+                return false;
+            *outer_depth = depth_borrowed;
+        }
     } else {
         PyObject* raw_depth = PyObject_GetAttr(
             module_cls, interned(call_depth_key, "_call_depth"));
         if (!raw_depth) { PyErr_Clear(); return false; }
-        PyObjHolder depth(raw_depth);
-        if (!PyObject_IsTrue(depth.obj)) return false;
+        int nz = PyObject_IsTrue(raw_depth);
+        Py_DECREF(raw_depth);
+        if (nz <= 0) { PyErr_Clear(); return false; }
     }
     PyObjHolder id(PyLong_FromVoidPtr(module));
     int done = PySet_Contains(published, id.obj);
@@ -3073,64 +3086,121 @@ PyObject* grn_module_inference(PyObject* module, TypeInfo& info, PyObject* dict,
 
 // `_dispatch_module_call`, for a call `shortcut` cleared: an instance-level
 // forward, a standard RMS norm, the class's forward, or `execute`.
-PyObject* dispatch_native(PyObject* module, TypeInfo& info, PyObject* args, PyObject* kwargs) {
+inline PyObject* call_with_vec(PyObject* fn, PyObject* module,
+                               PyObject* const* args, Py_ssize_t n) {
+    PyObject* local[9];
+    vector<PyObject*> large;
+    PyObject** values = local;
+    if (n + 1 > 9) {
+        large.resize(n + 1);
+        values = large.data();
+    }
+    values[0] = module;
+    for (Py_ssize_t i = 0; i < n; ++i) values[i + 1] = args[i];
+    GraphLockSuspend python_call;
+    return PyObject_Vectorcall(fn, values, static_cast<size_t>(n + 1), nullptr);
+}
+
+// The Python wrapper owns a tuple and optional keywords. The descriptor
+// lends a vector for the duration of the call. Keep both representations
+// borrowed, including on the fast paths that never call Python.
+struct ModuleArguments {
+    PyObject* tuple;
+    PyObject* kwargs;
+    PyObject* const* values;
+    Py_ssize_t count;
+
+    ModuleArguments(PyObject* args, PyObject* kw)
+        : tuple(args), kwargs(kw), values(nullptr), count(PyTuple_GET_SIZE(args)) {}
+    ModuleArguments(PyObject* const* args, Py_ssize_t n)
+        : tuple(nullptr), kwargs(nullptr), values(args), count(n) {}
+
+    PyObject* single() const {
+        if (kwargs || count != 1) return nullptr;
+        return tuple ? PyTuple_GET_ITEM(tuple, 0) : values[0];
+    }
+
+    PyObject* call(PyObject* callable) const {
+        GraphLockSuspend python_call;
+        if (tuple) return PyObject_Call(callable, tuple, kwargs);
+        return PyObject_Vectorcall(callable, values, static_cast<size_t>(count), nullptr);
+    }
+
+    PyObject* call_forward(PyObject* forward, PyObject* module) const {
+        if (tuple) return call_with(forward, module, tuple, kwargs);
+        return call_with_vec(forward, module, values, count);
+    }
+
+    PyObject* call_standard_rms(PyObject* module) const {
+        // Only the Python selector requires a tuple for vector arguments.
+        PyObjHolder packed;
+        if (!tuple) {
+            packed.obj = PyTuple_New(count);
+            if (!packed.obj) return nullptr;
+            for (Py_ssize_t i = 0; i < count; ++i) {
+                Py_INCREF(values[i]);
+                PyTuple_SET_ITEM(packed.obj, i, values[i]);
+            }
+        }
+        PyObject* standard = standard_rms_norm;
+        if (rms_selector_state) {
+            PyObject* current = PyDict_GetItemString(
+                PyTuple_GET_ITEM(rms_selector_state, 0), "_standard_rms_norm");
+            if (current) standard = current;
+        }
+        return PyObject_CallFunctionObjArgs(standard, module, tuple ? tuple : packed.obj,
+                                            kwargs ? kwargs : empty_kwargs, nullptr);
+    }
+};
+
+PyObject* dispatch_native(PyObject* module, TypeInfo& info, const ModuleArguments& args) {
     PyObject** dict_ptr = _PyObject_GetDictPtr(module);
     PyObject* dict = dict_ptr ? *dict_ptr : nullptr;
     if (dict) {
         PyObject* own = PyDict_GetItem(dict, name_forward());
-        if (own && PyCallable_Check(own)) {
-            GraphLockSuspend python_call;
-            return PyObject_Call(own, args, kwargs);
-        }
+        if (own && PyCallable_Check(own)) return args.call(own);
     }
-    const bool rocm_rms_contract = rocm_rms_contract_match(module, dict, args, kwargs, info.rms_named);
+    PyObject* x = args.single();
+    const bool rocm_rms_contract = args.tuple
+        ? rocm_rms_contract_match(module, dict, args.tuple, args.kwargs, info.rms_named)
+        : rocm_rms_contract_match_vec(module, dict, args.count, info.rms_named);
     if (info.rms_named || rocm_rms_contract) {
         bool providers_declined = false;
-        if (info.rms_named && !rocm_rms_contract && !kwargs && PyTuple_GET_SIZE(args) == 1) {
-            PyObject* fast = rms_norm_inference(module, info, dict, PyTuple_GET_ITEM(args, 0));
+        if (info.rms_named && !rocm_rms_contract && x) {
+            PyObject* fast = rms_norm_inference(module, info, dict, x);
             if (fast == Py_None) {
                 Py_DECREF(fast);
                 providers_declined = true;
             } else if (fast || PyErr_Occurred()) return fast;
         }
         if (!providers_declined) {
-            PyObject* standard = standard_rms_norm;
-            if (rms_selector_state) {
-                PyObject* current = PyDict_GetItemString(
-                    PyTuple_GET_ITEM(rms_selector_state, 0), "_standard_rms_norm");
-                if (current) standard = current;
-            }
-            PyObject* fused = PyObject_CallFunctionObjArgs(standard, module, args,
-                                                           kwargs ? kwargs : empty_kwargs, nullptr);
-            if (!fused || fused != Py_None) return fused;
+            PyObject* fused = args.call_standard_rms(module);
+            if (fused != Py_None) return fused;
             Py_DECREF(fused);
         }
     }
-    if (!kwargs && PyTuple_GET_SIZE(args) == 1) {
-        PyObject* fast = rocm_torch_conv2d_inference(module, dict, PyTuple_GET_ITEM(args, 0));
+    if (x) {
+        PyObject* fast = rocm_torch_conv2d_inference(module, dict, x);
         if (fast || PyErr_Occurred()) return fast;
     }
     if (info.prefer_forward) {
-        if (!kwargs && PyTuple_GET_SIZE(args) == 1) {
-            PyObject* x0 = PyTuple_GET_ITEM(args, 0);
-            PyObject* gelu_out = fused_gelu_module_inference(module, info, dict, x0);
+        if (x) {
+            PyObject* gelu_out = fused_gelu_module_inference(module, info, dict, x);
             if (gelu_out || PyErr_Occurred()) return gelu_out;
-            PyObject* grn_out = grn_module_inference(module, info, dict, x0);
+            PyObject* grn_out = grn_module_inference(module, info, dict, x);
             if (grn_out || PyErr_Occurred()) return grn_out;
-            PyObject* mlp_out = gated_mlp_inference(module, info, dict, x0);
+            PyObject* mlp_out = gated_mlp_inference(module, info, dict, x);
             if (mlp_out || PyErr_Occurred()) return mlp_out;
         }
         PyObject* forward = info.cached_forward;
         if (forward) {
             Py_INCREF(forward);
             PyObjHolder hold(forward);
-            return call_with(forward, module, args, kwargs);
+            return args.call_forward(forward, module);
         }
     }
-    if (!kwargs && PyTuple_GET_SIZE(args) == 1
-            && info.fast_execute != FastExecuteKind::None
+    if (x && info.fast_execute != FastExecuteKind::None
             && !(dict && PyDict_GetItem(dict, name_execute()))) {
-        PyObject* x = PyTuple_GET_ITEM(args, 0);
         PyObject* fast = nullptr;
         switch (info.fast_execute) {
             case FastExecuteKind::Linear:
@@ -3188,9 +3258,10 @@ PyObject* dispatch_native(PyObject* module, TypeInfo& info, PyObject* args, PyOb
         }
         if (fast || PyErr_Occurred()) return fast;
     }
-    PyObjHolder execute(PyObject_GetAttr(module, name_execute()));
-    GraphLockSuspend python_call;
-    return PyObject_Call(execute.obj, args, kwargs);
+    PyObjHolder execute;
+    execute.obj = PyObject_GetAttr(module, name_execute());
+    if (!execute.obj) return nullptr;
+    return args.call(execute.obj);
 }
 
 } // namespace
@@ -3477,7 +3548,7 @@ PyObject* module_call_native(PyObject* module, PyObject* args, PyObject* kwargs)
             if (result && parallel_linear_scope && !kwargs && PyTuple_GET_SIZE(args) == 1)
                 maybe_record_gated_mlp_discovery(module, PyTuple_GET_ITEM(args, 0));
         } else if (prefer_forward_fn && standard_rms_norm)
-            result = dispatch_native(module, info, args, kwargs);
+            result = dispatch_native(module, info, ModuleArguments(args, kwargs));
         else
             result = call_with(dispatch_module_call, module, args, kwargs);
     } catch (...) {
@@ -3508,224 +3579,11 @@ PyObject* fast_module_call_fallback = nullptr;
 PyObject* py_int_zero = nullptr;
 PyObject* py_int_one = nullptr;
 
-// Fast check of module shortcut prerequisites; sets `is_depth_zero` when the
-// call is outermost so the caller can manage depth=1 without Python frames.
-inline bool shortcut_vec(PyObject* module, const TypeInfo& info,
-                         bool& is_depth_zero, PyObject*& depth_holder_out) {
-    is_depth_zero = false;
-    depth_holder_out = nullptr;
-    if (!info.frontend_dispatch) return false;
-    PyObject** dict_ptr = _PyObject_GetDictPtr(module);
-    PyObject* dict = dict_ptr ? *dict_ptr : nullptr;
-    if (!dict) return false;
-    const char* hooks[] = {"_forward_pre_hooks", "_forward_hooks",
-                           "_input_backward_hooks", "_output_backward_hooks",
-                           "_full_backward_hooks"};
-    for (size_t i = 0; i < sizeof(hooks) / sizeof(hooks[0]); ++i) {
-        PyObject* table = PyDict_GetItem(dict, interned(hook_keys[i], hooks[i]));
-        if (!table) continue;
-        if (PyDict_CheckExact(table)
-                || (ordered_dict_type && (PyObject*)Py_TYPE(table) == ordered_dict_type)) {
-            if (PyDict_GET_SIZE(table) != 0) return false;
-        } else {
-            Py_INCREF(dict);
-            PyObjHolder dict_holder(dict);
-            if (PyObject_IsTrue(table)) return false;
-        }
-    }
-    if (PyDict_GetItem(dict, interned(fsdp_state_key, "_fsdp_state"))) return false;
-    PyObject* depth_borrowed = nullptr;
-    if (call_depth_state_cached && module_cls_depth_version && PyType_Check(module_cls)
-            && PyType_HasFeature((PyTypeObject*)module_cls, Py_TPFLAGS_VALID_VERSION_TAG)
-            && ((PyTypeObject*)module_cls)->tp_version_tag == module_cls_depth_version) {
-        depth_borrowed = call_depth_state_cached;
-    } else if (PyType_Check(module_cls)) {
-        depth_borrowed = _PyType_Lookup(
-            (PyTypeObject*)module_cls, interned(call_depth_key, "_call_depth"));
-        if (depth_borrowed && depth_borrowed == call_depth_state_cached
-                && PyType_HasFeature((PyTypeObject*)module_cls, Py_TPFLAGS_VALID_VERSION_TAG)) {
-            module_cls_depth_version = ((PyTypeObject*)module_cls)->tp_version_tag;
-        }
-    }
-    if (depth_borrowed && depth_borrowed == call_depth_state_cached) {
-        PyObject* raw_d = PyObject_GetAttr(
-            depth_borrowed, interned(call_depth_slot_key, "depth"));
-        if (!raw_d) { PyErr_Clear(); return false; }
-        int nz = PyObject_IsTrue(raw_d);
-        Py_DECREF(raw_d);
-        if (nz < 0) { PyErr_Clear(); return false; }
-        if (nz == 0) {
-            // The outer call owns replay policy on every backend. An ordinary
-            // grad-enabled call also retires any earlier inference recording.
-            if (auto_graph_replay && (runtime_flag_no_grad() ||
-                    PyDict_GetItem(dict, interned(auto_replay_key, "_auto_graph_replay"))))
-                return false;
-            is_depth_zero = true;
-            depth_holder_out = depth_borrowed;
-        }
-    } else {
-        PyObject* raw_depth = PyObject_GetAttr(
-            module_cls, interned(call_depth_key, "_call_depth"));
-        if (!raw_depth) { PyErr_Clear(); return false; }
-        int nz = PyObject_IsTrue(raw_depth);
-        Py_DECREF(raw_depth);
-        if (nz <= 0) { PyErr_Clear(); return false; }
-    }
-    PyObjHolder id(PyLong_FromVoidPtr(module));
-    int done = PySet_Contains(published, id.obj);
-    if (done <= 0) { PyErr_Clear(); return false; }
-    PyObject* threshold = PyDict_GetItem(pipeline, interned(threshold_key, "threshold"));
-    if (!threshold || !PyLong_Check(threshold) || PyLong_AsLong(threshold) > 0) return false;
-    return true;
-}
-
-inline PyObject* call_with_vec(PyObject* fn, PyObject* module,
-                               PyObject* const* args, Py_ssize_t n) {
-    PyObject* local[9];
-    vector<PyObject*> large;
-    PyObject** values = local;
-    if (n + 1 > 9) {
-        large.resize(n + 1);
-        values = large.data();
-    }
-    values[0] = module;
-    for (Py_ssize_t i = 0; i < n; ++i) values[i + 1] = args[i];
-    GraphLockSuspend python_call;
-    return PyObject_Vectorcall(fn, values, static_cast<size_t>(n + 1), nullptr);
-}
-
 inline PyObject* first_var_vec(PyObject* const* args, Py_ssize_t n) {
     for (Py_ssize_t i = 0; i < n; ++i) {
         if (is_var(args[i])) return args[i];
     }
     return nullptr;
-}
-
-PyObject* dispatch_native_vec(PyObject* module, TypeInfo& info,
-                              PyObject* const* args, Py_ssize_t n) {
-    PyObject** dict_ptr = _PyObject_GetDictPtr(module);
-    PyObject* dict = dict_ptr ? *dict_ptr : nullptr;
-    if (dict) {
-        PyObject* own = PyDict_GetItem(dict, name_forward());
-        if (own && PyCallable_Check(own)) {
-            GraphLockSuspend python_call;
-            return PyObject_Vectorcall(own, args, static_cast<size_t>(n), nullptr);
-        }
-    }
-    const bool rocm_rms_contract = rocm_rms_contract_match_vec(module, dict, n, info.rms_named);
-    if (info.rms_named || rocm_rms_contract) {
-        bool providers_declined = false;
-        if (info.rms_named && !rocm_rms_contract && n == 1) {
-            PyObject* fast = rms_norm_inference(module, info, dict, args[0]);
-            if (fast == Py_None) {
-                Py_DECREF(fast);
-                providers_declined = true;
-            } else if (fast || PyErr_Occurred()) return fast;
-        }
-        if (!providers_declined) {
-            PyObjHolder args_tup(PyTuple_New(n));
-            if (!args_tup.obj) return nullptr;
-            for (Py_ssize_t i = 0; i < n; ++i) {
-                Py_INCREF(args[i]);
-                PyTuple_SET_ITEM(args_tup.obj, i, args[i]);
-            }
-            PyObject* standard = standard_rms_norm;
-            if (rms_selector_state) {
-                PyObject* current = PyDict_GetItemString(
-                    PyTuple_GET_ITEM(rms_selector_state, 0), "_standard_rms_norm");
-                if (current) standard = current;
-            }
-            PyObject* fused = PyObject_CallFunctionObjArgs(standard, module, args_tup.obj,
-                                                           empty_kwargs, nullptr);
-            if (!fused || fused != Py_None) return fused;
-            Py_DECREF(fused);
-        }
-    }
-    if (n == 1) {
-        PyObject* fast = rocm_torch_conv2d_inference(module, dict, args[0]);
-        if (fast || PyErr_Occurred()) return fast;
-    }
-    if (info.prefer_forward) {
-        if (n == 1) {
-            PyObject* x0 = args[0];
-            PyObject* gelu_out = fused_gelu_module_inference(module, info, dict, x0);
-            if (gelu_out || PyErr_Occurred()) return gelu_out;
-            PyObject* grn_out = grn_module_inference(module, info, dict, x0);
-            if (grn_out || PyErr_Occurred()) return grn_out;
-            PyObject* mlp_out = gated_mlp_inference(module, info, dict, x0);
-            if (mlp_out || PyErr_Occurred()) return mlp_out;
-        }
-        PyObject* forward = info.cached_forward;
-        if (forward) {
-            Py_INCREF(forward);
-            PyObjHolder hold(forward);
-            return call_with_vec(forward, module, args, n);
-        }
-    }
-    if (n == 1 && info.fast_execute != FastExecuteKind::None
-            && !(dict && PyDict_GetItem(dict, name_execute()))) {
-        PyObject* x = args[0];
-        PyObject* fast = nullptr;
-        switch (info.fast_execute) {
-            case FastExecuteKind::Linear:
-                if (is_var(x)) {
-                    maybe_fuse_post_norm_residual(x);
-                    if (PyErr_Occurred()) return nullptr;
-                }
-                if (!parallel_linear_scope) {
-                    fast = acl_linear_module_fast(dict, x);
-                    if (fast || PyErr_Occurred()) return fast;
-                    fast = rocm_linear_module_inference(module, dict, x);
-                    if (fast || PyErr_Occurred()) return fast;
-                    fast = linear_without_bias(module, dict, x);
-                    if (fast || PyErr_Occurred()) return fast;
-                    fast = linear_with_bias_inference(module, dict, x);
-                    if (fast || PyErr_Occurred()) return fast;
-                    fast = linear_with_bias_training(module, dict, x);
-                }
-                break;
-            case FastExecuteKind::Conv:
-                fast = acl_conv2d_module_fast(dict, x);
-                if (!fast && !PyErr_Occurred())
-                    fast = rocm_conv_module_inference(module, dict, x);
-                if (!fast && !PyErr_Occurred())
-                    fast = conv2d_inference(module, dict, x);
-                if (!fast && !PyErr_Occurred())
-                    fast = conv2d_training(module, dict, x);
-                break;
-            case FastExecuteKind::Conv1d:
-                fast = conv1d_dispatch(module, dict, x);
-                break;
-            case FastExecuteKind::BatchNorm:
-                fast = batch_norm_eval_channels_last(dict, x);
-                break;
-            case FastExecuteKind::LayerNorm:
-                fast = acl_layer_norm_module_fast(dict, x);
-                if (fast || PyErr_Occurred()) return fast;
-                fast = rocm_norm_module_inference(module, dict, x, false);
-                if (fast || PyErr_Occurred()) return fast;
-                fast = layer_norm_inference(dict, x);
-                break;
-            case FastExecuteKind::Dropout:
-                fast = dropout_passthrough(dict, x);
-                break;
-            case FastExecuteKind::FunctionModule:
-                fast = activation_module(info, dict, x);
-                break;
-            case FastExecuteKind::GroupNorm:
-                fast = rocm_norm_module_inference(module, dict, x, true);
-                if (fast || PyErr_Occurred()) return fast;
-                fast = group_norm_inference(dict, x);
-                break;
-            case FastExecuteKind::None:
-                break;
-        }
-        if (fast || PyErr_Occurred()) return fast;
-    }
-    PyObjHolder execute(PyObject_GetAttr(module, name_execute()));
-    if (!execute.obj) return nullptr;
-    GraphLockSuspend python_call;
-    return PyObject_Vectorcall(execute.obj, args, static_cast<size_t>(n), nullptr);
 }
 
 struct FastModuleCallScopeGuard {
@@ -3838,13 +3696,12 @@ PyObject* fast_module_call_method(PyObject* module, PyObject* const* args,
             set_autograd_policy(true, true);
         }
         PyObject* result = nullptr;
-        bool is_d0 = false;
-        if (!shortcut_vec(module, info, is_d0, scope.depth_holder)) {
+        if (!shortcut(module, info, &scope.depth_holder)) {
             result = call_with_vec(info.native_call, module, args, n);
             if (result && parallel_linear_scope && n == 1)
                 maybe_record_gated_mlp_discovery(module, args[0]);
         } else {
-            if (is_d0 && scope.depth_holder) {
+            if (scope.depth_holder) {
                 if (!py_int_one) { py_int_one = PyLong_FromLong(1); py_int_zero = PyLong_FromLong(0); }
                 if (PyObject_SetAttr(scope.depth_holder, interned(call_depth_slot_key, "depth"), py_int_one) == 0) {
                     scope.depth_bumped = true;
@@ -3853,7 +3710,7 @@ PyObject* fast_module_call_method(PyObject* module, PyObject* const* args,
                 }
             }
             if (prefer_forward_fn && standard_rms_norm)
-                result = dispatch_native_vec(module, info, args, n);
+                result = dispatch_native(module, info, ModuleArguments(args, n));
             else
                 result = call_with_vec(dispatch_module_call, module, args, n);
         }
