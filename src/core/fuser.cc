@@ -974,7 +974,10 @@ void count_fuse(int64_t tt, int start_var_num, const vector<Op*>& ops, const vec
         }
         return false;
     };
-    if (reduction_count >= 2 && (!uniform_backend || execution_target_backend() == BackendId::Cuda)
+    auto sibling_reduce_backend = [](BackendId b) {
+        return b == BackendId::Cuda || b == BackendId::Acl;
+    };
+    if (reduction_count >= 2 && (!uniform_backend || sibling_reduce_backend(execution_target_backend()))
         && has_separate_reductions()) {
         auto& head = work.gm_head;
         auto& next = work.gm_next;
@@ -995,7 +998,7 @@ void count_fuse(int64_t tt, int start_var_num, const vector<Op*>& ops, const vec
             row.root = g;
             for (int i = head[g]; i >= 0; i = next[i]) {
                 Op* o = ops[i];
-                if (!uniform_backend && op_backend[i] != BackendId::Cuda) return false;
+                if (!uniform_backend && !sibling_reduce_backend(op_backend[i])) return false;
                 if (o->outputs().size() != 1) return false;
                 auto dt = o->output(0)->dtype();
                 if (dt != ns_float32 && dt != ns_float16 && dt != ns_bfloat16) return false;

@@ -78,6 +78,23 @@ int main(int argc, char** argv) {
         Node th{}; th.kind = kUnary; th.ns = ns_tanh; th.nin = 1; th.src[0] = -2; th.out_mat = -1; th.dtype = dtype; th.round = p.widen;
         Node sel{}; sel.kind = kTernary; sel.ns = ns_add; sel.nin = 3; sel.src[0] = 0; sel.src[1] = 1; sel.src[2] = 2; sel.out_mat = 0; sel.dtype = dtype; sel.round = p.widen;
         p.nodes = {cmp, sig, th, sel};
+    } else if (mode == 4) {
+        // Horizontal sibling trailing reductions (sum + max sharing one dense input)
+        p.has_reduce = true;
+        p.reduce_nodes = {0, 1};
+        p.reduce_out_idxs = {0, 1};
+        p.reduce_ns_list = {ns_add, ns_maximum};
+        p.input_period = {0};
+        p.input_mode = {kInDense};
+        p.input_dtype = {dtype};
+        p.output_dtype = {dtype, dtype};
+        p.widen = dtype != ns_float32;
+        p.wide_dtype = dtype;
+        p.scratch = false;
+        p.align = p.widen ? 16 : 8;
+        Node r0{}; r0.kind = kReduce; r0.ns = ns_add; r0.nin = 1; r0.src[0] = -1; r0.out_mat = 0; r0.dtype = dtype;
+        Node r1{}; r1.kind = kReduce; r1.ns = ns_maximum; r1.nin = 1; r1.src[0] = -1; r1.out_mat = 1; r1.dtype = dtype;
+        p.nodes = {r0, r1};
     } else if (mode == 3) {
         // Large trailing broadcast (period > kMaxPreloadPeriod) streamed per tile
         p.input_period = {0, 32768};
@@ -158,7 +175,7 @@ def test_generated_buffers_are_initialized_and_fit_ub(generator, dtype, period):
 
 
 @pytest.mark.parametrize('dtype', [0, 1, 2], ids=['fp32', 'fp16', 'bf16'])
-@pytest.mark.parametrize('mode', [1, 2, 3], ids=['cmp_sel_math', 'row_bcast_reduce', 'large_trailing_bcast'])
+@pytest.mark.parametrize('mode', [1, 2, 3, 4], ids=['cmp_sel_math', 'row_bcast_reduce', 'large_trailing_bcast', 'sibling_reduces'])
 def test_broadened_ascendc_buffers_are_initialized_and_fit_ub(generator, dtype, mode):
     source = subprocess.check_output([str(generator), str(dtype), '0', str(mode)], text=True)
     _check_buffers(source)

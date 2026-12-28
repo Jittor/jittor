@@ -87,6 +87,7 @@ namespace jittor
         constexpr int kMinTile = 256;
         constexpr int kElemsPerBlock = 2048;
         constexpr int kReduceOutChunk = 64;
+        constexpr int kMaxReduces = 4;
 
         typedef void (*LaunchFn)(void **, uint32_t, uint32_t, void *);
         typedef void (*LaunchRedFn)(void **, uint32_t, uint32_t, uint32_t, void *);
@@ -183,6 +184,9 @@ namespace jittor
             int reduce_node = -1;
             int reduce_out_idx = -1;
             int reduce_trailing_dims = 0;  // count of trailing reduced axes
+            vector<int> reduce_nodes;      // 1..kMaxReduces terminal reduce nodes
+            vector<int> reduce_out_idxs;   // corresponding materialized output indices
+            vector<NanoString> reduce_ns_list;
             LaunchFn launch = nullptr;
             LaunchRedFn launch_red = nullptr;
         };
@@ -436,6 +440,22 @@ namespace jittor
             const vector<NanoString> &odtype = plan.output_dtype;
             const bool widen = plan.widen;
             const bool has_reduce = plan.has_reduce;
+            vector<int> red_nodes = plan.reduce_nodes;
+            vector<int> red_outs = plan.reduce_out_idxs;
+            vector<NanoString> red_nss = plan.reduce_ns_list;
+            if (has_reduce && red_nodes.empty() && plan.reduce_node >= 0)
+            {
+                red_nodes.push_back(plan.reduce_node);
+                red_outs.push_back(plan.reduce_out_idx);
+                red_nss.push_back(plan.reduce_ns);
+            }
+            const int n_red = has_reduce ? (int)red_nodes.size() : 0;
+            auto is_red_out = [&](int oi) -> bool
+            {
+                for (int ri = 0; ri < n_red; ri++)
+                    if (red_outs[ri] == oi) return true;
+                return false;
+            };
             const int nn = (int)nodes.size();
             const int n_in = (int)period.size();
             const int n_out = (int)odtype.size();
@@ -634,7 +654,7 @@ namespace jittor
             }
             for (int i = 0; i < n_out; i++)
             {
-                if (has_reduce && i == plan.reduce_out_idx)
+                if (has_reduce && is_red_out(i))
                 {
                     // Batched reduced output queue (kReduceOutChunk elements) + float staging.
                     int d = dtype_size(odtype[i]);
@@ -650,9 +670,9 @@ namespace jittor
             if (need_one) bytes += 4;       // exact 1.0f buffer for Div in sigmoid/tanh
             if (has_reduce)
             {
-                // bacc (JT_TILE * 4) + bwork (JT_TILE * 1) + bred (32B)
-                bytes += 4 + 1;
-                fixed_bytes += 32;
+                // bacc<i> (n_red * JT_TILE * 4) + shared bwork (JT_TILE * 1) + bred (n_red * 32B)
+                bytes += (int64)n_red * 4 + 1;
+                fixed_bytes += (int64)n_red * 32;
             }
             if (bytes <= 0) return string();
             int tile_gran = (any_cmp_or_sel || any_bool_input) ? 256 : 64;
@@ -862,7 +882,7 @@ namespace jittor
                 }
                 for (int i = 0; i < n_out; i++)
                 {
-                    if (red_mode && i == plan.reduce_out_idx)
+                    if (red_mode && is_red_out(i))
                     {
                         s << "    TBuf<QuePosition::VECCALC> by" << i << ";\n";
                         continue;
@@ -873,8 +893,9 @@ namespace jittor
                 if (need_one) s << "    TBuf<QuePosition::VECCALC> bone;\n";
                 if (red_mode)
                 {
-                    s << "    TBuf<QuePosition::VECCALC> bacc;\n"
-                      << "    TBuf<QuePosition::VECCALC> bwork;\n"
+                    for (int ri = 0; ri < n_red; ri++)
+                        s << "    TBuf<QuePosition::VECCALC> bacc" << ri << ";\n";
+                    s << "    TBuf<QuePosition::VECCALC> bwork;\n"
                       << "    TBuf<QuePosition::VECCALC> bred;\n";
                 }
 
@@ -884,7 +905,7 @@ namespace jittor
                         s << "    pipe.InitBuffer(qi" << i << ", 2, JT_TILE * " << dtype_size(idtype[i]) << ");\n";
                 for (int i = 0; i < n_out; i++)
                 {
-                    if (red_mode && i == plan.reduce_out_idx)
+                    if (red_mode && is_red_out(i))
                         s << "    pipe.InitBuffer(qo" << i << ", 2, " << kReduceOutChunk << " * " << dtype_size(odtype[i]) << ");\n";
                     else
                         s << "    pipe.InitBuffer(qo" << i << ", 2, JT_TILE * " << dtype_size(odtype[i]) << ");\n";
@@ -914,7 +935,7 @@ namespace jittor
                 }
                 for (int i = 0; i < n_out; i++)
                 {
-                    if (red_mode && i == plan.reduce_out_idx)
+                    if (red_mode && is_red_out(i))
                         s << "    pipe.InitBuffer(by" << i << ", " << kReduceOutChunk << " * 4);\n";
                     else if (dtype_size(odtype[i]) < 4)
                         s << "    pipe.InitBuffer(by" << i << ", JT_TILE * 4);\n";
@@ -923,9 +944,10 @@ namespace jittor
                 if (need_one) s << "    pipe.InitBuffer(bone, JT_TILE * 4);\n";
                 if (red_mode)
                 {
-                    s << "    pipe.InitBuffer(bacc, JT_TILE * 4);\n"
-                      << "    pipe.InitBuffer(bwork, JT_TILE * 1);\n"
-                      << "    pipe.InitBuffer(bred, 32);\n";
+                    for (int ri = 0; ri < n_red; ri++)
+                        s << "    pipe.InitBuffer(bacc" << ri << ", JT_TILE * 4);\n";
+                    s << "    pipe.InitBuffer(bwork, JT_TILE * 1);\n"
+                      << "    pipe.InitBuffer(bred, " << (n_red * 32) << ");\n";
                 }
             };
 
@@ -1107,16 +1129,16 @@ namespace jittor
                 return s.str();
             }
 
-            // ---- Trailing-axis fused elementwise + reduction kernel --------
-            const int ro = plan.reduce_out_idx;
-            const Node &rnd = nodes[plan.reduce_node];
-            const string red_src = operand(rnd, 0);
-            const char *red_fn = (plan.reduce_ns == ns_maximum) ? "ReduceMax"
-                : (plan.reduce_ns == ns_minimum) ? "ReduceMin" : "ReduceSum";
-            const char *comb_vec_fn = (plan.reduce_ns == ns_maximum) ? "Max"
-                : (plan.reduce_ns == ns_minimum) ? "Min" : "Add";
-            const char *red_out_ct = ctype_of(odtype[ro]);
-            const int red_out_d = dtype_size(odtype[ro]);
+            // ---- Trailing-axis fused elementwise + reduction kernel (1..kMaxReduces) ----
+            if (n_red <= 0) return string();
+            auto red_fn_of = [](NanoString rns) -> const char * {
+                return (rns == ns_maximum) ? "ReduceMax"
+                    : (rns == ns_minimum) ? "ReduceMin" : "ReduceSum";
+            };
+            auto comb_vec_of = [](NanoString rns) -> const char * {
+                return (rns == ns_maximum) ? "Max"
+                    : (rns == ns_minimum) ? "Min" : "Add";
+            };
 
             s << "extern \"C\" __global__ __aicore__ void jt_asc_red_kernel(\n    ";
             for (int i = 0; i < n_in; i++) s << "GM_ADDR gi" << i << ", ";
@@ -1152,7 +1174,7 @@ namespace jittor
             {
                 const char *CT = ctype_of(odtype[i]);
                 s << "    GlobalTensor<" << CT << "> mo" << i << ";\n";
-                if (i == ro)
+                if (is_red_out(i))
                     s << "    mo" << i << ".SetGlobalBuffer((__gm__ " << CT << "*)go" << i
                       << ", (uint64_t)rows);\n";
                 else
@@ -1206,10 +1228,12 @@ namespace jittor
                     s << "    LocalTensor<float> pf" << i << " = p" << i << ";\n";
             }
 
-            s << "\n    LocalTensor<float> acc_v = bacc.Get<float>();\n"
-              << "    LocalTensor<float> work_v = bwork.Get<float>();\n"
-              << "    LocalTensor<float> red_v = bred.Get<float>();\n"
-              << "    LocalTensor<float> out_f = by" << ro << ".Get<float>();\n";
+            s << "\n";
+            for (int ri = 0; ri < n_red; ri++)
+                s << "    LocalTensor<float> acc_v" << ri << " = bacc" << ri << ".Get<float>();\n"
+                  << "    LocalTensor<float> out_f" << ri << " = by" << red_outs[ri] << ".Get<float>();\n";
+            s << "    LocalTensor<float> work_v = bwork.Get<float>();\n"
+              << "    LocalTensor<float> red_v = bred.Get<float>();\n";
             for (int i = 0; i < n_temp; i++)
                 s << "    LocalTensor<float> t" << i << " = bt" << i << ".Get<float>();\n";
             for (int i = 0; i < n_mask; i++)
@@ -1260,10 +1284,11 @@ namespace jittor
                 s << "            }\n";
             }
 
-            s << "            bool has_full = false;\n"
-              << "            bool has_tail = false;\n"
-              << "            float tail_val = 0.0f;\n"
-              << "            for (uint32_t off = 0; off < width; off += JT_TILE) {\n"
+            for (int ri = 0; ri < n_red; ri++)
+                s << "            bool has_full" << ri << " = false;\n"
+                  << "            bool has_tail" << ri << " = false;\n"
+                  << "            float tail_val" << ri << " = 0.0f;\n";
+            s << "            for (uint32_t off = 0; off < width; off += JT_TILE) {\n"
               << "                uint32_t cur = (width - off) < (uint32_t)JT_TILE ? (width - off) : (uint32_t)JT_TILE;\n";
 
             for (int i = 0; i < n_in; i++)
@@ -1322,7 +1347,7 @@ namespace jittor
             }
             for (int i = 0; i < n_out; i++)
             {
-                if (i == ro) continue;
+                if (is_red_out(i)) continue;
                 const char *CT = ctype_of(odtype[i]);
                 s << "                LocalTensor<" << CT << "> yr" << i << " = qo" << i << ".AllocTensor<" << CT << ">();\n";
                 if (dtype_size(odtype[i]) < 4)
@@ -1333,41 +1358,70 @@ namespace jittor
 
             emit_node_body("                ");
 
-            // Accumulate tile into row reduction.
-            s << "                if (width <= (uint32_t)JT_TILE) {\n"
-              << "                    " << red_fn << "(red_v, " << red_src << ", work_v, (int32_t)cur);\n"
-              << "                    event_t evr = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::V_S));\n"
+            // Deduplicate identical-source ReduceSum/ReduceMax/ReduceMin reductions
+            // (e.g. sibling sum(x) and mean(x) share one ReduceSum pass).
+            vector<string> red_srcs(n_red);
+            vector<int> red_alias(n_red, -1);
+            for (int ri = 0; ri < n_red; ri++)
+            {
+                red_srcs[ri] = operand(nodes[red_nodes[ri]], 0);
+                auto same_red_kind = [](NanoString a, NanoString b) {
+                    if (a == b) return true;
+                    return (a == ns_add || a == ns_mean) && (b == ns_add || b == ns_mean);
+                };
+                for (int rj = 0; rj < ri; rj++)
+                {
+                    if (red_alias[rj] < 0 && red_srcs[rj] == red_srcs[ri]
+                        && same_red_kind(red_nss[rj], red_nss[ri]))
+                    {
+                        red_alias[ri] = rj;
+                        break;
+                    }
+                }
+            }
+
+            // Accumulate tile into all unique row reductions with ONE batched V_S/S_V sync.
+            s << "                if (width <= (uint32_t)JT_TILE || cur != (uint32_t)JT_TILE) {\n";
+            bool emitted_any = false;
+            for (int ri = 0; ri < n_red; ri++)
+            {
+                if (red_alias[ri] >= 0) continue;
+                if (emitted_any) s << "                    PipeBarrier<PIPE_V>();\n";
+                s << "                    " << red_fn_of(red_nss[ri])
+                  << "(red_v[" << (ri * 8) << "], " << red_srcs[ri] << ", work_v, (int32_t)cur);\n";
+                emitted_any = true;
+            }
+            s << "                    event_t evr = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::V_S));\n"
               << "                    SetFlag<HardEvent::V_S>(evr);\n"
-              << "                    WaitFlag<HardEvent::V_S>(evr);\n"
-              << "                    tail_val = red_v.GetValue(0);\n"
-              << "                    event_t evr2 = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::S_V));\n"
+              << "                    WaitFlag<HardEvent::V_S>(evr);\n";
+            for (int ri = 0; ri < n_red; ri++)
+            {
+                if (red_alias[ri] >= 0) continue;
+                s << "                    tail_val" << ri << " = red_v.GetValue(" << (ri * 8) << ");\n"
+                  << "                    has_tail" << ri << " = true;\n";
+            }
+            s << "                    event_t evr2 = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::S_V));\n"
               << "                    SetFlag<HardEvent::S_V>(evr2);\n"
               << "                    WaitFlag<HardEvent::S_V>(evr2);\n"
-              << "                    has_tail = true;\n"
-              << "                } else if (cur == (uint32_t)JT_TILE) {\n"
-              << "                    if (!has_full) {\n"
-              << "                        Muls(acc_v, " << red_src << ", 1.0f, JT_TILE);\n"
-              << "                        has_full = true;\n"
-              << "                    } else {\n"
-              << "                        " << comb_vec_fn << "(acc_v, acc_v, " << red_src << ", JT_TILE);\n"
-              << "                    }\n"
-              << "                } else {\n"
-              << "                    " << red_fn << "(red_v, " << red_src << ", work_v, (int32_t)cur);\n"
-              << "                    event_t evr = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::V_S));\n"
-              << "                    SetFlag<HardEvent::V_S>(evr);\n"
-              << "                    WaitFlag<HardEvent::V_S>(evr);\n"
-              << "                    tail_val = red_v.GetValue(0);\n"
-              << "                    event_t evr2 = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::S_V));\n"
-              << "                    SetFlag<HardEvent::S_V>(evr2);\n"
-              << "                    WaitFlag<HardEvent::S_V>(evr2);\n"
-              << "                    has_tail = true;\n"
-              << "                }\n";
+              << "                } else {\n";
+            for (int ri = 0; ri < n_red; ri++)
+            {
+                if (red_alias[ri] >= 0) continue;
+                s << "                    if (!has_full" << ri << ") {\n"
+                  << "                        Muls(acc_v" << ri << ", " << red_srcs[ri] << ", 1.0f, JT_TILE);\n"
+                  << "                        has_full" << ri << " = true;\n"
+                  << "                    } else {\n"
+                  << "                        " << comb_vec_of(red_nss[ri]) << "(acc_v" << ri
+                  << ", acc_v" << ri << ", " << red_srcs[ri] << ", JT_TILE);\n"
+                  << "                    }\n";
+            }
+            s << "                }\n";
 
             for (int i = 0; i < n_in; i++)
                 if (is_streamed(i)) s << "                qi" << i << ".FreeTensor(xr" << i << ");\n";
             for (int i = 0; i < n_out; i++)
             {
-                if (i == ro) continue;
+                if (is_red_out(i)) continue;
                 const char *CT = ctype_of(odtype[i]);
                 int lane = vec_lane(odtype[i]);
                 int d = dtype_size(odtype[i]);
@@ -1384,44 +1438,69 @@ namespace jittor
                   << "                qo" << i << ".FreeTensor(yr" << i << ");\n";
             }
 
-            s << "            }\n"
-              << "            float row_val = tail_val;\n"
-              << "            if (has_full) {\n"
-              << "                " << red_fn << "(red_v, acc_v, work_v, JT_TILE);\n"
-              << "                event_t evf = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::V_S));\n"
-              << "                SetFlag<HardEvent::V_S>(evf);\n"
-              << "                WaitFlag<HardEvent::V_S>(evf);\n"
-              << "                float fval = red_v.GetValue(0);\n"
-              << "                event_t evf2 = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::S_V));\n"
-              << "                SetFlag<HardEvent::S_V>(evf2);\n"
-              << "                WaitFlag<HardEvent::S_V>(evf2);\n";
-            if (plan.reduce_ns == ns_maximum)
-                s << "                row_val = has_tail ? ((tail_val != tail_val || fval != fval) ? (tail_val + fval) : (tail_val > fval ? tail_val : fval)) : fval;\n";
-            else if (plan.reduce_ns == ns_minimum)
-                s << "                row_val = has_tail ? ((tail_val != tail_val || fval != fval) ? (tail_val + fval) : (tail_val < fval ? tail_val : fval)) : fval;\n";
-            else
-                s << "                row_val = has_tail ? (fval + tail_val) : fval;\n";
             s << "            }\n";
-            if (plan.reduce_ns == ns_mean)
-                s << "            row_val = row_val / (float)(int32_t)width;\n";
-            s << "            out_f.SetValue(bi, row_val);\n"
-              << "        }\n"
+            // Finalize full-tile accumulators with ONE batched V_S/S_V sync.
+            s << "            if (has_full0) {\n";
+            bool emitted_fin = false;
+            for (int ri = 0; ri < n_red; ri++)
+            {
+                if (red_alias[ri] >= 0) continue;
+                if (emitted_fin) s << "                PipeBarrier<PIPE_V>();\n";
+                s << "                " << red_fn_of(red_nss[ri])
+                  << "(red_v[" << (ri * 8) << "], acc_v" << ri << ", work_v, JT_TILE);\n";
+                emitted_fin = true;
+            }
+            s << "                event_t evf = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::V_S));\n"
+              << "                SetFlag<HardEvent::V_S>(evf);\n"
+              << "                WaitFlag<HardEvent::V_S>(evf);\n";
+            for (int ri = 0; ri < n_red; ri++)
+            {
+                if (red_alias[ri] >= 0) continue;
+                s << "                {\n"
+                  << "                    float fval = red_v.GetValue(" << (ri * 8) << ");\n";
+                if (red_nss[ri] == ns_maximum)
+                    s << "                    tail_val" << ri << " = has_tail" << ri << " ? ((tail_val" << ri << " != tail_val" << ri << " || fval != fval) ? (tail_val" << ri << " + fval) : (tail_val" << ri << " > fval ? tail_val" << ri << " : fval)) : fval;\n";
+                else if (red_nss[ri] == ns_minimum)
+                    s << "                    tail_val" << ri << " = has_tail" << ri << " ? ((tail_val" << ri << " != tail_val" << ri << " || fval != fval) ? (tail_val" << ri << " + fval) : (tail_val" << ri << " < fval ? tail_val" << ri << " : fval)) : fval;\n";
+                else
+                    s << "                    tail_val" << ri << " = has_tail" << ri << " ? (fval + tail_val" << ri << ") : fval;\n";
+                s << "                }\n";
+            }
+            s << "                event_t evf2 = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::S_V));\n"
+              << "                SetFlag<HardEvent::S_V>(evf2);\n"
+              << "                WaitFlag<HardEvent::S_V>(evf2);\n"
+              << "            }\n";
+            for (int ri = 0; ri < n_red; ri++)
+            {
+                int src_ri = (red_alias[ri] >= 0) ? red_alias[ri] : ri;
+                if (red_nss[ri] == ns_mean)
+                    s << "            out_f" << ri << ".SetValue(bi, tail_val" << src_ri << " / (float)(int32_t)width);\n";
+                else
+                    s << "            out_f" << ri << ".SetValue(bi, tail_val" << src_ri << ");\n";
+            }
+            s << "        }\n"
               << "        event_t evout = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::S_V));\n"
               << "        SetFlag<HardEvent::S_V>(evout);\n"
-              << "        WaitFlag<HardEvent::S_V>(evout);\n"
-              << "        LocalTensor<" << red_out_ct << "> yr" << ro << " = qo" << ro << ".AllocTensor<" << red_out_ct << ">();\n";
-            if (red_out_d < 4)
-                s << "        Cast(yr" << ro << ", out_f, RoundMode::CAST_RINT, " << kReduceOutChunk << ");\n";
-            else
-                s << "        Muls(yr" << ro << ", out_f, 1.0f, " << kReduceOutChunk << ");\n";
-            s << "        qo" << ro << ".EnQue(yr" << ro << ");\n"
-              << "        yr" << ro << " = qo" << ro << ".DeQue<" << red_out_ct << ">();\n"
-              << "        {\n"
-              << "            DataCopyExtParams ep{1, bcnt * " << red_out_d << ", 0, 0, 0};\n"
-              << "            DataCopyPad(mo" << ro << "[rb], yr" << ro << ", ep);\n"
-              << "        }\n"
-              << "        qo" << ro << ".FreeTensor(yr" << ro << ");\n"
-              << "        event_t evvs = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::V_S));\n"
+              << "        WaitFlag<HardEvent::S_V>(evout);\n";
+            for (int ri = 0; ri < n_red; ri++)
+            {
+                const int ro = red_outs[ri];
+                const char *red_out_ct = ctype_of(odtype[ro]);
+                const int red_out_d = dtype_size(odtype[ro]);
+                s << "        {\n"
+                  << "            LocalTensor<" << red_out_ct << "> yr" << ro << " = qo" << ro << ".AllocTensor<" << red_out_ct << ">();\n";
+                if (red_out_d < 4)
+                    s << "            Cast(yr" << ro << ", out_f" << ri << ", RoundMode::CAST_RINT, " << kReduceOutChunk << ");\n";
+                else
+                    s << "            Muls(yr" << ro << ", out_f" << ri << ", 1.0f, " << kReduceOutChunk << ");\n";
+                s << "            qo" << ro << ".EnQue(yr" << ro << ");\n"
+                  << "            yr" << ro << " = qo" << ro << ".DeQue<" << red_out_ct << ">();\n"
+                  << "            DataCopyExtParams ep{1, bcnt * " << red_out_d << ", 0, 0, 0};\n"
+                  << "            DataCopyPad(mo" << ro << "[rb], yr" << ro << ", ep);\n"
+                  << "            qo" << ro << ".FreeTensor(yr" << ro << ");\n"
+                  << "        }\n";
+            }
+            s << "        event_t evvs = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::V_S));\n"
               << "        SetFlag<HardEvent::V_S>(evvs);\n"
               << "        WaitFlag<HardEvent::V_S>(evvs);\n"
               << "    }\n}\n\n";
@@ -1881,21 +1960,36 @@ namespace jittor
             if (nn == 0 || nn > kMaxNodes) return reject("group too large");
             if (nn < acl_ascendc_min_nodes) return reject("group below acl_ascendc_min_nodes");
 
-            // Check for at most one terminal trailing-axis ReduceOp.
-            int reduce_op_idx = -1;
+            // Collect 1..kMaxReduces terminal trailing-axis ReduceOps sharing one geometry.
+            vector<int> reduce_op_idxs;
+            vector<char> is_reduce_op(nn, 0);
             int trailing_dims = 0;
             int64 red_rows = 0, red_width = 0;
             for (int i = 0; i < nn; i++)
             {
                 if (std::strcmp(ops[i]->name(), "reduce") == 0)
                 {
-                    if (reduce_op_idx >= 0) return reject("multiple reduce nodes");
+                    if ((int)reduce_op_idxs.size() >= kMaxReduces)
+                        return reject("too many reduce nodes");
                     auto *rop = static_cast<ReduceOp *>(ops[i]);
-                    if (!check_trailing_reduce(rop, trailing_dims, red_rows, red_width))
+                    int td = 0; int64 rr = 0, rw = 0;
+                    if (!check_trailing_reduce(rop, td, rr, rw))
                         return reject("unsupported reduce axes/size");
-                    reduce_op_idx = i;
+                    if (reduce_op_idxs.empty())
+                    {
+                        trailing_dims = td;
+                        red_rows = rr;
+                        red_width = rw;
+                    }
+                    else if (td != trailing_dims || rr != red_rows || rw != red_width)
+                    {
+                        return reject("mismatched sibling reduce geometry");
+                    }
+                    reduce_op_idxs.push_back(i);
+                    is_reduce_op[i] = 1;
                 }
             }
+            const int reduce_op_idx = reduce_op_idxs.empty() ? -1 : reduce_op_idxs[0];
             if (reduce_op_idx >= 0 && nn < 2)
                 return reject("standalone reduce without prologue");
 
@@ -2018,7 +2112,7 @@ namespace jittor
             {
                 Op *op = ops[i];
                 if (std::strcmp(op->name(), "array") == 0) continue;
-                if (i == reduce_op_idx)
+                if (is_reduce_op[i])
                 {
                     Var *rx = op->input(0);
                     if (rx->num != numel) return reject("reduce input numel mismatch");
@@ -2057,9 +2151,10 @@ namespace jittor
                     succ[f->second].push_back(i);
                     indeg[i]++;
                 }
-            // Reduce node must be terminal (no in-group consumer).
-            if (reduce_op_idx >= 0 && !succ[reduce_op_idx].empty())
-                return reject("non-terminal reduce node");
+            // Every reduce node must be terminal (no in-group consumer).
+            for (int ri : reduce_op_idxs)
+                if (!succ[ri].empty())
+                    return reject("non-terminal reduce node");
 
             vector<int> order;
             order.reserve(nn);
@@ -2083,10 +2178,13 @@ namespace jittor
             plan.input_dtype.clear();
             plan.outputs.clear();
             plan.output_dtype.clear();
-            plan.has_reduce = (reduce_op_idx >= 0);
+            plan.has_reduce = !reduce_op_idxs.empty();
             plan.reduce_node = -1;
             plan.reduce_out_idx = -1;
             plan.reduce_trailing_dims = trailing_dims;
+            plan.reduce_nodes.clear();
+            plan.reduce_out_idxs.clear();
+            plan.reduce_ns_list.clear();
             if (reduce_op_idx >= 0) plan.reduce_ns = ops[reduce_op_idx]->ns;
 
             int64 align = plan.widen ? 16 : 8;
@@ -2229,8 +2327,15 @@ namespace jittor
                     plan.output_dtype.push_back(out->dtype());
                     if (nd.kind == kReduce)
                     {
-                        plan.reduce_node = k;
-                        plan.reduce_out_idx = nd.out_mat;
+                        if (plan.reduce_node < 0)
+                        {
+                            plan.reduce_node = k;
+                            plan.reduce_out_idx = nd.out_mat;
+                            plan.reduce_ns = nd.ns;
+                        }
+                        plan.reduce_nodes.push_back(k);
+                        plan.reduce_out_idxs.push_back(nd.out_mat);
+                        plan.reduce_ns_list.push_back(nd.ns);
                     }
                 }
                 else
@@ -2240,7 +2345,9 @@ namespace jittor
                 }
             }
             if (plan.outputs.empty()) return reject("no materialized output");
-            if (plan.has_reduce && (plan.reduce_node < 0 || plan.reduce_out_idx < 0))
+            if (plan.has_reduce
+                && (plan.reduce_nodes.empty()
+                    || plan.reduce_nodes.size() != reduce_op_idxs.size()))
                 return reject("invalid reduce output");
             if ((int)plan.inputs.size() + n_out > kMaxArgs) return reject("too many kernel arguments");
 
@@ -2284,17 +2391,39 @@ namespace jittor
             int64 numel = -1;
             int64 rows = 0, width = 0;
             int outer_dims = 0;
+            auto plan_is_red_out = [&](int oi) -> bool
+            {
+                for (int ro : plan.reduce_out_idxs)
+                    if (ro == oi) return true;
+                return false;
+            };
             if (plan.has_reduce)
             {
-                if (plan.reduce_node < 0 || plan.reduce_node >= nn) return false;
-                Op *rop_base = ops[plan.nodes[plan.reduce_node].op_idx];
-                if (std::strcmp(rop_base->name(), "reduce") != 0) return false;
-                auto *rop = static_cast<ReduceOp *>(rop_base);
-                int tdims = 0;
-                if (!check_trailing_reduce(rop, tdims, rows, width)) return false;
-                if (tdims != plan.reduce_trailing_dims || rop->ns != plan.reduce_ns) return false;
-                numel = rows * width;
-                outer_dims = (int)rop->x->shape.size() - tdims;
+                if (plan.reduce_nodes.empty()) return false;
+                for (size_t ri = 0; ri < plan.reduce_nodes.size(); ri++)
+                {
+                    int rn = plan.reduce_nodes[ri];
+                    if (rn < 0 || rn >= nn) return false;
+                    Op *rop_base = ops[plan.nodes[rn].op_idx];
+                    if (std::strcmp(rop_base->name(), "reduce") != 0) return false;
+                    auto *rop = static_cast<ReduceOp *>(rop_base);
+                    int tdims = 0;
+                    int64 rr = 0, rw = 0;
+                    if (!check_trailing_reduce(rop, tdims, rr, rw)) return false;
+                    if (tdims != plan.reduce_trailing_dims || rop->ns != plan.reduce_ns_list[ri])
+                        return false;
+                    if (ri == 0)
+                    {
+                        rows = rr;
+                        width = rw;
+                        numel = rows * width;
+                        outer_dims = (int)rop->x->shape.size() - tdims;
+                    }
+                    else if (rr != rows || rw != width)
+                    {
+                        return false;
+                    }
+                }
             }
             for (int k = 0; k < nn; k++)
             {
@@ -2402,7 +2531,7 @@ namespace jittor
             {
                 Var *ov = locate(fop, plan.nodes, plan.outputs[oi]);
                 char *ob = (char *)ov->mem_ptr;
-                const bool is_red_out = plan.has_reduce && oi == plan.reduce_out_idx;
+                const bool is_red_out = plan.has_reduce && plan_is_red_out(oi);
                 const int64 out_elems = is_red_out ? rows : numel;
                 const int64 out_bytes = out_elems * dtype_size(ov->dtype());
                 for (int ii = 0; ii < (int)plan.inputs.size(); ii++)
@@ -2424,7 +2553,7 @@ namespace jittor
                 {
                     Var *o2v = locate(fop, plan.nodes, plan.outputs[oj]);
                     char *o2 = (char *)o2v->mem_ptr;
-                    const bool is_red2 = plan.has_reduce && oj == plan.reduce_out_idx;
+                    const bool is_red2 = plan.has_reduce && plan_is_red_out(oj);
                     const int64 o2_bytes = (is_red2 ? rows : numel) * dtype_size(o2v->dtype());
                     if (o2 < ob + out_bytes && ob < o2 + o2_bytes) return false;
                 }

@@ -2299,13 +2299,52 @@ struct SplitViewWrapper {
     }
 };
 
+bool acl_sole_builtin_getitem() {
+    static uint64_t cached_epoch = 0;
+    static bool cached_ok = false;
+    uint64_t ep = kernel_registry_epoch();
+    if (ep != cached_epoch) {
+        cached_ok = kernel_backend_sole_named_candidate(
+            "tensor.getitem", "acl", "jittor.backends.acl.kernels.tensor",
+            "getitem_acl", nullptr, {});
+        cached_epoch = ep;
+    }
+    return cached_ok;
+}
+
+bool acl_sole_builtin_var_std() {
+    static uint64_t cached_epoch = 0;
+    static bool cached_ok = false;
+    uint64_t ep = kernel_registry_epoch();
+    if (ep != cached_epoch) {
+        cached_ok = !kernel_op_registered("math.var_std")
+            || kernel_backend_sole_named_candidate(
+                "math.var_std", "acl", "jittor.backends.acl.kernels.tensor",
+                "var_std_acl", nullptr, {});
+        cached_epoch = ep;
+    }
+    return cached_ok;
+}
+
 // Unbind uses unit extents and integer indices, so its views lose one axis.
 template <bool Unbind = false>
 PyObject* build_split_views_by_extents(PyObject* self, int64 dim,
                                        const int64* extents, Py_ssize_t count,
                                        const SplitViewWrapper& wrap) {
-    if (count <= 0 || count > 4096 || kernel_op_registered("tensor.getitem"))
+    if (count <= 0 || count > 4096)
         return nullptr;
+    bool acl_builtin_getitem_only = false;
+    if (kernel_op_registered("tensor.getitem")) {
+        auto* h0 = GET_RAW_PTR(VarHolder, self);
+        Var* v0 = h0 ? h0->var : nullptr;
+        const bool is_acl_var = v0 && (
+            (v0->placement.explicit_backend && v0->placement.device.backend == BackendId::Acl)
+            || (!v0->placement.explicit_backend
+                && accelerator_backend_id() == BackendId::Acl && runtime_use_cuda()));
+        if (!is_acl_var || !acl_sole_builtin_getitem())
+            return nullptr;
+        acl_builtin_getitem_only = true;
+    }
     auto** attrs = _PyObject_GetDictPtr(self);
     if (attrs && *attrs && PyDict_GetItemString(*attrs, "getitem"))
         return nullptr;
@@ -2394,6 +2433,11 @@ PyObject* build_split_views_by_extents(PyObject* self, int64 dim,
             if (shared_ok) return outputs.release();
         }
     }
+
+    // When ACL's built-in tensor.getitem is active, only take the finished
+    // non-trainable shared-storage fast path (matching getitem_acl's native
+    // basic-view delegation) and leave training/pending tensors to ACL.
+    if (acl_builtin_getitem_only) return nullptr;
 
     // Fast path 2: single-graph-entry VarSlices construction (handles grad & pending)
     if (!Unbind && has_blocking_torch_wrapper_state(self, false)) return nullptr;
@@ -2913,6 +2957,12 @@ PyObject* cuda_eager_stack_views(PyObject* tensors, int dim) {
 
 } // namespace compat_fast_detail
 
+#ifdef IS_ACL
+bool acl_try_var_std_ascendc(
+    const void *x_ptr, void *out_ptr, int64 rows, int64 width,
+    double correction, bool take_sqrt, NanoString dtype);
+#endif
+
 PyObject* cuda_eager_var_std_fast(
     PyObject* x, PyObject* dim_obj, double correction, bool keepdim, bool take_sqrt
 ) {
@@ -2962,6 +3012,72 @@ PyObject* cuda_eager_var_std_fast(
         take_sqrt ? "cuda_eager_std_fast" : "cuda_eager_var_fast", dev_id, out->size);
     cuda_fast_var_std_welford_typed(
         xv->mem_ptr, out->mem_ptr, rows, width, correction, take_sqrt ? 1 : 0, dt_id);
+    return wrap_like(x, new VarHolder(std::move(out)));
+#elif defined(IS_ACL)
+    if (keep_graph || save_mem || profiler_enable || amp_reg
+            || graph_capture_active() || state_capture_active() || step_trace_active()
+            || async_exec_inflight.load(std::memory_order_acquire) != 0
+            || accelerator_backend_id() != BackendId::Acl)
+        return none();
+    if (!acl_sole_builtin_var_std())
+        return none();
+    Var* xv = nullptr;
+    int dev_id = -1;
+    if (!can_eager_cuda_var(x, xv, dev_id, true))
+        return none();
+    if (xv->placement.explicit_backend) {
+        if (xv->placement.device.backend != BackendId::Acl) return none();
+    } else if (!runtime_use_cuda()) {
+        return none();
+    }
+    if (dev_id != current_device()) return none();
+    const auto ambient = frontend_placement_request();
+    if (ambient.explicit_backend
+            && (ambient.device.backend != BackendId::Acl
+                || (ambient.device.index >= 0 && ambient.device.index != dev_id)))
+        return none();
+    const NanoString dt = xv->dtype();
+    if (dt != ns_float32 && dt != ns_float16 && dt != ns_bfloat16)
+        return none();
+    const int nd = static_cast<int>(xv->shape.size());
+    if (nd < 1 || xv->num <= 0) return none();
+
+    int64 rows = 0;
+    int64 width = 0;
+    NanoVector out_shape;
+    if (dim_obj == Py_None) {
+        rows = 1;
+        width = xv->num;
+        if (keepdim) {
+            for (int i = 0; i < nd; ++i) out_shape.push_back(1);
+        }
+    } else if (PyLong_CheckExact(dim_obj) && !PyBool_Check(dim_obj)) {
+        int overflow = 0;
+        int64 dim = PyLong_AsLongLongAndOverflow(dim_obj, &overflow);
+        if (overflow) return none();
+        if (dim < 0) dim += nd;
+        if (dim != nd - 1) return none();
+        width = xv->shape[nd - 1];
+        rows = xv->num / width;
+        for (int i = 0; i < nd - 1; ++i) out_shape.push_back(xv->shape[i]);
+        if (keepdim) out_shape.push_back(1);
+    } else {
+        return none();
+    }
+
+    if (width < 1 || rows <= 0 || width > 65536)
+        return none();
+
+    VarPtr out;
+    {
+        FastEagerCudaScope scope(dev_id, true);
+        out = alloc_cuda_var(out_shape, dt, dev_id, out_shape.size() == 0);
+        StepTraceDirectOpScope trace(
+            take_sqrt ? "acl_eager_std_fast" : "acl_eager_var_fast", dev_id, out->size);
+        if (!acl_try_var_std_ascendc(
+                xv->mem_ptr, out->mem_ptr, rows, width, correction, take_sqrt, dt))
+            return none();
+    }
     return wrap_like(x, new VarHolder(std::move(out)));
 #else
     (void)x; (void)dim_obj; (void)correction; (void)keepdim; (void)take_sqrt;
