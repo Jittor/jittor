@@ -23,8 +23,10 @@ typedef int (*LaunchGuard)(int (*)(void *, void *), void *);
 static LaunchGuard g_guard;
 
 static PyObject *bind_launch_guard(PyObject *self, PyObject *capsule) {
-    g_guard = (LaunchGuard)PyCapsule_GetPointer(capsule, "jittor.cuda_direct_launch_guard.v1");
-    if (!g_guard) return NULL;
+    (void)self;
+    LaunchGuard guard = (LaunchGuard)PyCapsule_GetPointer(capsule, "jittor.cuda_direct_launch_guard.v1");
+    if (!guard) return NULL;
+    g_guard = guard;
     Py_RETURN_NONE;
 }
 

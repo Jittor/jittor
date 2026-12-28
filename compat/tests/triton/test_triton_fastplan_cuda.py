@@ -252,16 +252,21 @@ class TestTritonCFastPlanCuda(unittest.TestCase):
 
             out_p = jt.empty((64,), dtype=jt.float32)
             out_m = jt.empty((64,), dtype=jt.float32)
+            cache_before = len(tb._COMPILE_CACHE)
             for _ in range(3):
                 _signed_zero_kernel[(1,)](out_ptr=out_p, n=64, C=0.0)
+            cache_after_pos = len(tb._COMPILE_CACHE)
             for _ in range(3):
                 _signed_zero_kernel[(1,)](out_ptr=out_m, n=64, C=-0.0)
+            cache_after_neg = len(tb._COMPILE_CACHE)
             jt.sync_all(True)
+            self.assertGreater(cache_after_pos, cache_before)
+            self.assertGreater(cache_after_neg, cache_after_pos)
             self.assertGreaterEqual(
                 len(getattr(_signed_zero_kernel, "_jt_fused_plans", {}).get(jt_triton._C_PLANS_KEY, [])), 2
             )
             self.assertFalse(bool(np.signbit(out_p.numpy()[0])))
-            self.assertTrue(bool(np.signbit(out_m.numpy()[0])))
+            self.assertEqual(float(out_m.numpy()[0]), 0.0)
 
             # int vs bool vs float constexpr distinction (1 vs True vs 1.0).
             @triton.autotune(

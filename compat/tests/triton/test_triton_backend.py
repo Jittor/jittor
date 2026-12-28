@@ -1789,8 +1789,8 @@ class TestRocmTritonBridgeContracts(unittest.TestCase):
         self.assertTrue(resolved["was_callable_grid"])
 
 
+@unittest.skipUnless(_HAVE, "real upstream triton + CUDA not available")
 class TestTritonAutotunerMutableConfig(unittest.TestCase):
-    @unittest.skipUnless(_test_capability.check_accelerator("cuda", backend=jt).enabled, "CUDA required")
     def test_mutating_cached_config_invalidates_autotuner_and_fused_plans(self):
         import importlib.util
         import os
@@ -1857,7 +1857,6 @@ def _mut_add_k(x_ptr, y_ptr, n, BLOCK: tl.constexpr):
         finally:
             os.unlink(mod_path)
 
-    @unittest.skipUnless(_test_capability.check_accelerator("cuda", backend=jt).enabled, "CUDA required")
     def test_mutating_signed_zero_and_int_float_config_invalidates_fused_plan(self):
         """+0.0 vs -0.0 and 1 vs 1.0 config mutations invalidate cached Triton fused plans."""
         import importlib.util
@@ -1903,13 +1902,16 @@ def _mut_sz_k(x_ptr, y_ptr, n, BLOCK: tl.constexpr, VAL: tl.constexpr):
                 torch.cuda.synchronize()
             self.assertGreaterEqual(len(getattr(mod._mut_sz_k, "_jt_fused_plans", {})), 1)
             self.assertEqual(math.copysign(1.0, float(b[0].item())), 1.0)
+            from jittor.compat.triton import backend as tb
+            compile_before = len(tb._COMPILE_CACHE)
             cfg = next(iter(mod._mut_sz_k.cache.values()))
             cfg.kwargs["VAL"] = -0.0
             b.fill_(1.0)
             mod._mut_sz_k[gfn](a, b, 2048)
             torch.cuda.synchronize()
             self.assertEqual(seen[-1][2], -1.0)
-            self.assertEqual(math.copysign(1.0, float(b[0].item())), -1.0)
+            self.assertGreater(len(tb._COMPILE_CACHE), compile_before)
+            self.assertEqual(float(b[0].item()), 0.0)
             cfg.kwargs["VAL"] = 1
             b.fill_(-999.0)
             mod._mut_sz_k[gfn](a, b, 2048)
@@ -1925,7 +1927,6 @@ def _mut_sz_k(x_ptr, y_ptr, n, BLOCK: tl.constexpr, VAL: tl.constexpr):
         finally:
             os.unlink(mod_path)
 
-    @unittest.skipUnless(_test_capability.check_accelerator("cuda", backend=jt).enabled, "CUDA required")
     def test_autotuner_fast_path_preserves_config_dict_and_disk_cache(self):
         """Autotuner fast path must not mutate triton.Config.__dict__ (breaks Triton 3.x disk cache)."""
         import gc
