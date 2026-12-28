@@ -4539,7 +4539,7 @@ def _inplace_add_sub(self, other, alpha, subtract=False):
             raise OverflowError("alpha is outside the integer scalar range")
         value = self + (other if alpha else False)
     else:
-        left, scaled_other = _scaled_add_operands(self, other, alpha, inplace=True)
+        left, scaled_other = _scaled_add_operands(self, other, alpha)
         value = left - scaled_other if subtract else left + scaled_other
     return _write_inplace_arithmetic_result(self, value, fresh_result=True)
 

@@ -12,7 +12,7 @@ from ...tensor_state import compatibility_owner
 from ...types import _device_type_name, _dtype_to_str
 
 
-def _scaled_add_operands(left, right, alpha, *, inplace=False):
+def _scaled_add_operands(left, right, alpha):
     """Apply alpha after promotion, including the CPU Half range check."""
     if isinstance(alpha, np.generic) and alpha.dtype.kind in "biuf":
         alpha = alpha.item()
@@ -22,7 +22,9 @@ def _scaled_add_operands(left, right, alpha, *, inplace=False):
     if isinstance(right, jt.Var):
         right_dtype = var_dtype_name(right)
         has_half = "float16" in (left_dtype, right_dtype)
-        if left_dtype != right_dtype and (has_half or inplace):
+        # Scale in the common dtype. Multiplying a narrow integer first
+        # can wrap even when the result is floating point.
+        if left_dtype != right_dtype:
             namespace = get_install_context(jt).target_namespace
             common = _dtype_to_str(namespace.result_type(left, right))
             if common is not None:
