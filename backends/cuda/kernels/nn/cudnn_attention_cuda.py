@@ -2631,35 +2631,10 @@ def _check_varlen_metadata_values_now(seq_lens_q, seq_lens_kv, ragged_q, ragged_
     rq_list = rq_vals.reshape(-1).tolist()
     rkv_list = rkv_vals.reshape(-1).tolist()
 
-    def _check_axis(name, lens, offsets, max_len, row_elems, total_elems):
-        if offsets[0] < 0:
-            raise ValueError(f"cuDNN varlen SDPA requires non-negative {name} offsets, got {offsets[0]}")
-        for i in range(batch):
-            length = int(lens[i])
-            start = int(offsets[i])
-            end = int(offsets[i + 1])
-            if length < 0 or length > max_len:
-                raise ValueError(
-                    f"cuDNN varlen SDPA {name} seq_len[{i}]={length} exceeds [0, {max_len}]"
-                )
-            if start < 0 or end < start or end > total_elems:
-                raise ValueError(
-                    f"cuDNN varlen SDPA {name} ragged_offset[{i}:{i + 2}]=({start}, {end}) "
-                    f"out of bounds for {total_elems} elements"
-                )
-            if (start % row_elems) != 0 or (end % row_elems) != 0:
-                raise ValueError(
-                    f"cuDNN varlen SDPA {name} ragged_offset[{i}:{i + 2}]=({start}, {end}) "
-                    f"must align to token stride {row_elems}"
-                )
-            if start + length * row_elems > end:
-                raise ValueError(
-                    f"cuDNN varlen SDPA {name} seq_len[{i}]={length} overflows segment "
-                    f"({start}, {end}) with token stride {row_elems}"
-                )
+    from jittor.nn.attention import _validate_varlen_axis
 
-    _check_axis("query", sq_list, rq_list, max_sq, q_row, q_elems)
-    _check_axis("kv", skv_list, rkv_list, max_skv, kv_row, kv_elems)
+    _validate_varlen_axis("query", sq_list, rq_list, max_sq, q_row, q_elems)
+    _validate_varlen_axis("kv", skv_list, rkv_list, max_skv, kv_row, kv_elems)
     if meta_key is not None:
         if len(_VALIDATED_VARLEN_META) >= 64:
             _VALIDATED_VARLEN_META.clear()
