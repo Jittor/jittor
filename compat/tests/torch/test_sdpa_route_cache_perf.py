@@ -809,10 +809,10 @@ def test_overlapping_calls_never_poison_route_cache_miss_or_kernel(monkeypatch):
         ),
     )
 
-    def make_tensor(dtype, shape=(1, 4, 128, 64)):
+    def make_tensor(dtype, shape=(1, 4, 128, 64), *, finished=True):
         return SimpleNamespace(
-            shape=shape, dtype=dtype, is_finished=True,
-            _producer_name=lambda: "",
+            shape=shape, dtype=dtype, is_finished=finished, device_id=3,
+            _producer_name=lambda: "" if finished else "clone",
         )
 
     def enc_supports(q, k, v, **kw):
@@ -848,7 +848,8 @@ def test_overlapping_calls_never_poison_route_cache_miss_or_kernel(monkeypatch):
     }
 
     def fake_stock_policy(q_shape, k_shape, v_shape, q_dtype, training, archs, *,
-                          grouped=False):
+                          grouped=False, dev_id=None):
+        assert dev_id == 3
         if grouped:
             pair = (gqa_kernel, gqa_supports)
             return ("nn.fused_attention_gqa", [(*pair, True)], [pair],
@@ -1156,10 +1157,7 @@ def test_overlapping_calls_never_poison_route_cache_miss_or_kernel(monkeypatch):
 
     monkeypatch.setattr(attention, "_peel_attention_qkv_views", lambda q, k, v, s: (q, k, v, s))
     monkeypatch.setattr(attention, "_native_scaled_dot_product_attention", counting_native)
-    pending_q = SimpleNamespace(
-        shape=(1, 4, 128, 64), dtype="float32", is_finished=False,
-        _producer_name=lambda: "clone",
-    )
+    pending_q = make_tensor("float32", finished=False)
     assert attention._scaled_dot_product_attention_body(
         pending_q, pending_q, pending_q, None, 0.0, False, None, False,
         "top_left", "cuda") == "native_pending"
