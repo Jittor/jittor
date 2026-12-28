@@ -166,6 +166,24 @@ def _positive_slice_index_copy(x, slices, value):
     return IndexCopyACL()(x, axis, index, value)
 
 
+def _broadcast_slice_value(value, logical_shape, storage_shape):
+    """Validate assignment against the public slice, before adding CANN axes."""
+    shape = tuple(value.shape)
+    if len(shape) > len(logical_shape):
+        raise RuntimeError("Data dimension not match")
+    for size, extent in zip(reversed(shape), reversed(logical_shape)):
+        if size >= 0 and extent >= 0 and size not in (1, extent):
+            # Retain SetitemOp's shape diagnostics for both ACL writers.
+            def display(dims):
+                return "[" + "".join(f"{dim}," for dim in dims) + "]"
+
+            raise RuntimeError(
+                f"cannot assign a value of shape {display(shape)} "
+                f"to a slice of shape {display(logical_shape)}"
+            )
+    return value.broadcast(logical_shape).reshape(storage_shape).contiguous()
+
+
 def _is_basic_slice(index):
     indices = index if isinstance(index, tuple) else (index,)
     return all(isinstance(s, (slice, int)) or s is Ellipsis for s in indices)
@@ -187,7 +205,7 @@ def _slice_value(x, value, logical_shape, sizes, bool_payload):
             value = value.cast("bool").cast("int8")
         elif value.dtype != x.dtype:
             value = value.cast(x.dtype)
-        return shape, value.broadcast(logical_shape).reshape(sizes).contiguous()
+        return shape, _broadcast_slice_value(value, logical_shape, sizes)
 
 
 class SetItemACL(jt.Function):
@@ -651,7 +669,7 @@ class SetItemACL(jt.Function):
             # axes; [rows] -> [rows, 1] must not expand into [rows, rows].
             logical_shape = tuple(size for dim, size in enumerate(value_shape)
                                   if not isinstance(slices[dim], int))
-            value = value.broadcast(logical_shape).reshape(value_shape).contiguous()
+            value = _broadcast_slice_value(value, logical_shape, value_shape)
         self.type_ = "index"
         self.indices = indices
         if not indices:
