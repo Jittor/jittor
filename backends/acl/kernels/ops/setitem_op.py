@@ -282,10 +282,20 @@ class SetItemACL(jt.Function):
         def _is_int_var(s):
             return isinstance(s, jt.Var) and _jittor_dtype_name(s.dtype) in _INT_INDEX_DTYPES
 
-        for s in slices_list:
+        for axis, s in enumerate(slices_list):
             if isinstance(s, jt.Var):
                 dt_name = _jittor_dtype_name(s.dtype)
-                if dt_name not in _INT_INDEX_DTYPES and dt_name != "bool":
+                if dt_name == "bool":
+                    # A vector consumes one input axis. Use its nonzero
+                    # positions in the same broadcast subspace as other
+                    # advanced indices, including an empty selection.
+                    if s.ndim != 1 or any(item is None for item in slices_list):
+                        raise NotImplementedError("mixed ACL writes require vector masks and no new axes")
+                    if s.shape[0] != x.shape[axis]:
+                        raise IndexError("boolean index length does not match indexed dimension")
+                    positions = s.nonzero()
+                    slices_list[axis] = positions.reshape((positions.shape[0],))
+                elif dt_name not in _INT_INDEX_DTYPES:
                     raise IndexError(
                         f"tensors used as indices must be integer or boolean tensors, got {dt_name}"
                     )
