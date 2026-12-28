@@ -1541,7 +1541,12 @@ def clamp(x, min_v=None, max_v=None):
         out = native(x, min_v, max_v)
         if out is not NotImplemented:
             return out
-    return _try_dispatch("clamp", x, min_v, max_v)
+    result = _try_dispatch("clamp", x, min_v, max_v)
+    if result is not None:
+        return result
+    # A scalar-only kernel may decline tensor bounds or empty inputs. The
+    # wildcard implementation builds elementwise ops on the input device.
+    return _clamp_cpu(x, min_v, max_v)
 
 Var.clamp = clamp
 

@@ -68,6 +68,23 @@ def test_clamp_min_inplace_preserves_the_original_backward(device):
     np.testing.assert_array_equal(grad.detach().cpu().numpy(), [0.0, 0.0, 1.0, 1.0])
 
 
+@pytest.mark.parametrize("name", ["clamp_min_", "clamp_max_"])
+def test_accelerator_clamp_saves_values_and_rejects_leaf_views(device, name):
+    source = torch.tensor([-2., 1., 3.], device=device, requires_grad=True)
+    result = source * 1.
+    bound = torch.tensor([0., 0., 4.], device=device, requires_grad=True)
+    assert getattr(result, name)(bound) is result
+    dx, db = torch.autograd.grad(result.sum(), (source, bound))
+    mask = [0., 1., 0.] if name == "clamp_min_" else [1., 0., 1.]
+    assert result.device.type == dx.device.type == db.device.type == device
+    np.testing.assert_array_equal(dx.cpu().numpy(), mask)
+    np.testing.assert_array_equal(db.cpu().numpy(), 1. - np.array(mask))
+    version = source._version
+    with pytest.raises(RuntimeError, match="leaf"):
+        getattr(source[:], name)(0.)
+    assert source._version == version
+
+
 @pytest.mark.parametrize("name, bound", [
     ("clamp_min_", "min"), ("clamp_max_", "max"),
     ("clamp_", "max"), ("clip_", "min"),

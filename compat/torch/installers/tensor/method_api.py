@@ -4650,9 +4650,11 @@ def _api_clamp_max(input, max):
     return _clamp(input, max=_required_clamp_bound(max))
 
 
-def _inplace_saved_cuda_self(self):
+def _clamp_saved_input(self):
+    # Accelerator clamp kernels can retain the destination for backward.
+    # Validate before cloning so the snapshot cannot hide illegal view writes.
     if (not _owner.jt.flags.no_grad and isinstance(self, _NativeVar)
-            and self.requires_grad and self.device.type == "cuda"):
+            and self.requires_grad and self.device.type not in ("cpu", "meta")):
         self._check_inplace_autograd()
         if self._view_base_is_trainable_leaf():
             raise RuntimeError(
@@ -4673,7 +4675,7 @@ def _api_clamp_max_(input, max):
 def _api_clamp_alias(input, min=None, max=None, min_v=None, max_v=None):
     if min is max is min_v is max_v is None:
         raise RuntimeError("At least one of 'min' or 'max' must not be None")
-    value = _clamp(_inplace_saved_cuda_self(input), min, max, min_v, max_v)
+    value = _clamp(_clamp_saved_input(input), min, max, min_v, max_v)
     return _write_inplace_arithmetic_result(input, value)
 
 

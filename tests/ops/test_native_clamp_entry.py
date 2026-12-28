@@ -62,6 +62,24 @@ class _Clamp:
         x = jt.array(_data("float32"))
         self.assertIsNot(jt.core._fast_clamp(x, 0.0, 1.0), NotImplemented)
 
+    def test_declined_kernel_builds_the_broadcast_graph(self):
+        calls = []
+
+        def decline(x, lo, hi):
+            calls.append((tuple(lo.shape), hi))
+            return None
+
+        x = jt.array([-2., 1., 3.])
+        bound = jt.array([[0.], [2.]])
+        backend = "cuda" if self.use_cuda else "cpu"
+        with dispatch.override_kernel("clamp", backend, decline):
+            y = x.clamp(bound)
+        self.assertEqual(calls, [((2, 1), None)])
+        np.testing.assert_array_equal(y.numpy(), [[0., 1., 3.], [2., 2., 3.]])
+        dx, db = jt.grad(y.sum(), [x, bound])
+        np.testing.assert_array_equal(dx.numpy(), [0., 1., 2.])
+        np.testing.assert_array_equal(db.numpy(), [[1.], [2.]])
+
     def test_values_and_dtypes_match_the_python_path(self):
         for dtype in _FLOATS + _INTS:
             for lo, hi in _BOUNDS:
