@@ -2064,6 +2064,32 @@ class DefaultLoadPlanner:
             "sharded checkpoint planning is not implemented; use FULL state dicts and torch.load")
 
 
+class _HuggingFaceStorage:
+    def __init__(self, *args, **kwargs):
+        raise NotImplementedError(
+            f"torch.distributed.checkpoint.hf_storage.{type(self).__name__} "
+            "requires Hugging Face distributed checkpoint storage")
+
+
+class HuggingFaceStorageReader(_HuggingFaceStorage):
+    """Importable reader type for optional distributed checkpoint integrations."""
+
+
+class HuggingFaceStorageWriter(_HuggingFaceStorage):
+    """Importable writer type for optional distributed checkpoint integrations."""
+
+
+def _checkpoint_imports(path, classes, effect):
+    """Build an import-only module with explicit capability metadata."""
+    module = _types.ModuleType(path)
+    for cls in classes:
+        setattr(module, cls.__name__, cls)
+        _record_unimplemented(path + "." + cls.__name__, effect, _dcp_hint)
+    register_api_bindings(module, path, tuple(cls.__name__ for cls in classes),
+                          Fidelity.UNIMPLEMENTED, "Import only. Construction refuses to " + effect)
+    return module
+
+
 def _api_checkpoint_fs_write_item(*args, **kwargs):
     return _stub_unimplemented('torch.distributed.checkpoint.filesystem._write_item', _dcp_save_effect, _dcp_hint, stub_result=None)
 
@@ -2302,12 +2328,16 @@ def _install_distributed(g, registry=None):
         _modules[checkpoint_stateful.__name__] = checkpoint_stateful
     if not hasattr(checkpoint_stateful, "Stateful"):
         checkpoint_stateful.Stateful = _checkpoint_io.Stateful
-    checkpoint_planner = _types.ModuleType("torch.distributed.checkpoint.default_planner")
-    checkpoint_planner.DefaultSavePlanner = DefaultSavePlanner
-    checkpoint_planner.DefaultLoadPlanner = DefaultLoadPlanner
-    for name in ("DefaultSavePlanner", "DefaultLoadPlanner"):
-        _record_unimplemented("torch.distributed.checkpoint.default_planner." + name,
-                              "plan no sharded checkpoint reads or writes", _dcp_hint)
+    for name, classes, effect in (
+        ("default_planner", (DefaultSavePlanner, DefaultLoadPlanner),
+         "plan sharded checkpoint reads or writes"),
+        ("hf_storage", (HuggingFaceStorageReader, HuggingFaceStorageWriter),
+         "read or write Hugging Face distributed checkpoints"),
+    ):
+        path = "torch.distributed.checkpoint." + name
+        child = _checkpoint_imports(path, classes, effect)
+        _modules[path] = child
+        setattr(checkpoint, name, child)
     checkpoint_fs = _types.ModuleType("torch.distributed.checkpoint.filesystem")
     checkpoint_fs.FileSystemReader = FileSystemReader
     checkpoint_fs.FileSystemWriter = FileSystemWriter
@@ -2318,8 +2348,6 @@ def _install_distributed(g, registry=None):
     _modules["torch.distributed.checkpoint.state_dict"] = checkpoint_sd
     _modules["torch.distributed.checkpoint.stateful"] = checkpoint_stateful
     _modules["torch.distributed.checkpoint.filesystem"] = checkpoint_fs
-    _modules["torch.distributed.checkpoint.default_planner"] = checkpoint_planner
-    checkpoint.default_planner = checkpoint_planner
     checkpoint.state_dict = checkpoint_sd
     checkpoint.stateful = checkpoint_stateful
     checkpoint.filesystem = checkpoint_fs
@@ -2415,9 +2443,6 @@ def _install_distributed(g, registry=None):
         "torch.save under <checkpoint_id>/<rank>/, rank 0 writes .metadata, "
         "and load reads the same rank layout; planner=, storage_*=, async "
         "staging, deduplication and resharding across world sizes are refused")
-    register_api_bindings(checkpoint_planner, "torch.distributed.checkpoint.default_planner",
-        ("DefaultSavePlanner", "DefaultLoadPlanner"), Fidelity.UNIMPLEMENTED,
-        "Import-compatible names; construction refuses unavailable sharded checkpoint planning")
     register_api_bindings(checkpoint_sd, "torch.distributed.checkpoint.state_dict",
         ("StateDictOptions", "get_model_state_dict", "set_model_state_dict", "get_state_dict", "set_state_dict",
          "get_optimizer_state_dict", "set_optimizer_state_dict"),
