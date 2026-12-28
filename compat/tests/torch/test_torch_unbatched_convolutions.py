@@ -72,6 +72,35 @@ def test_conv2d_native_rank_and_module_override_are_preserved():
             jt.nn.conv2d(torch.ones((4, 5)), torch.ones((3, 2, 1, 1)))
 
 
+@pytest.mark.parametrize("name", ["conv1d", "conv2d"])
+def test_aliases_pass_the_same_public_function_to_subclasses(name):
+    class Override:
+        @classmethod
+        def __torch_function__(cls, fn, types, args=(), kwargs=None):
+            return fn, args, kwargs
+
+    x = Override()
+    public = getattr(F, name)
+    assert getattr(jt.nn, name) is not public
+    for namespace in (torch, torch.nn, F):
+        fn, args, kwargs = getattr(namespace, name)(x, weight=x, padding=2)
+        assert fn is public and args == (x,)
+        assert kwargs == {"weight": x, "padding": 2}
+
+
+def test_installing_fast_convolution_keeps_independent_overrides():
+    from types import SimpleNamespace
+    from jittor.compat.torch.installers.nn import convolution
+
+    original, override, fast = object(), object(), object()
+    target = SimpleNamespace(nn=SimpleNamespace(functional=SimpleNamespace()))
+    convolution._publish(target, "conv1d", original)
+    target.nn.conv1d = override
+    convolution._publish(target, "conv1d", fast, replacing=original)
+    assert target.conv1d is target.nn.functional.conv1d is fast
+    assert target.nn.conv1d is override
+
+
 def test_conv_overrides_run_before_unbatching_and_can_delegate():
     class Override:
         @classmethod

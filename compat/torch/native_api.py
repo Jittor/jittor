@@ -786,12 +786,11 @@ def _install_cpp_fast_dispatch(context, target):
                     wrapped_f = make_fn(fname, f_fb, tensor_type, param_type,
                                         autocast_order, extra)
                     f_ref[0] = wrapped_f
-                    setattr(F, fname, wrapped_f)
-                    if (fname == "conv2d"
-                            and getattr(jt.compiler, "has_rocm", False)
-                            and hasattr(core, "_bind_rocm_torch_conv2d_state")):
-                        from .installers.nn import convolution as _torch_conv
-                        core._bind_rocm_torch_conv2d_state(_torch_conv._native_conv2d_state(nn_mod))
+                    if fname in ("conv1d", "conv2d"):
+                        from .installers.nn import convolution
+                        convolution._publish(target, fname, wrapped_f, replacing=orig_f)
+                    else:
+                        setattr(F, fname, wrapped_f)
 
 
 __all__ = [*_NATIVE_NAMES, "NativeOperation", "operation", "install"]
