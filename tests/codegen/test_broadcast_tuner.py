@@ -18,6 +18,7 @@ import time
 import numpy as np
 from _helpers.logs import find_log_with_re
 from _helpers.tuner_parser import simple_parser
+from _helpers.tuner_normalization import cpu_tile, normalization_candidates
 
 class TestBroadcastTuner(unittest.TestCase):
     @classmethod
@@ -48,6 +49,17 @@ class TestBroadcastTuner(unittest.TestCase):
     @jt.flag_scope(use_cuda=0)
     def test_broadcast_tuner(self):
         self.check(8192,8192, 0, 0, 0, 5, 0)
+
+    @jt.flag_scope(use_cuda=0)
+    def test_broadcast_tuner_with_32k_l1(self):
+        # Stride-zero expand views feed two separate broadcast kernels.
+        self.assertEqual(normalization_candidates(jt, "broadcast"),
+                         [cpu_tile(4096), cpu_tile(2048)])
+
+    @jt.flag_scope(use_cuda=0)
+    def test_tile_fits_at_least_one_element(self):
+        candidates = normalization_candidates(jt, "broadcast", cache_bytes=1, size=128)
+        self.assertEqual(candidates, [cpu_tile(1), cpu_tile(1)])
 
 
 class TestOutputStoresStayOrdinary(unittest.TestCase):
