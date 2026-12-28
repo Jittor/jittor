@@ -1640,15 +1640,17 @@ def where(condition=None, x=None, y=None, dtype=None, **kwargs):
     if y is None and dtype is None and (isinstance(x, (str, NanoString, np.dtype)) or callable(x)):
         dtype, x = x, None
     if x is None and y is None:
-        result = _try_dispatch("tensor.where", condition)
+        # The native coordinate overload converts Python sequences and
+        # creates dynamic outputs. A tensor backend needs a placed Var.
+        result = _try_dispatch("tensor.where", condition) if isinstance(condition, Var) else None
         if result is None:
             result = _native_where(condition) if dtype is None else _native_where(condition, dtype)
             from jittor._runtime.step_capture import _observe_dynamic_indices
             _observe_dynamic_indices(result)
             return result
         if dtype is not None:
-            result = [value.cast(dtype) for value in result]
-        return result
+            return tuple(value.cast(dtype) for value in result)
+        return tuple(result)
     if dtype is not None:
         raise TypeError("where dtype is only valid for the coordinate overload")
     if x is None or y is None:
