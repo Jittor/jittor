@@ -2525,18 +2525,18 @@ def _var_type(self, dst_type=None, non_blocking=False, **kw):
 
 
 def _complex_scalar_var(value, like=None):
-    # Python/NumPy complex scalars are not accepted by Jittor's automatic
-    # Var converter, so materialize one; the arithmetic remains a normal
-    # device op. It must be 0-dim: a one-element vector broadcast
-    # `1j * tensor(0.3)` to shape [1] and joined promotion as a dimensioned
-    # tensor. Torch treats the Python number as a weak scalar computed in the
-    # tensor's precision: double for float64/complex128 operands, otherwise
-    # the default complex64. Building the scalar in that dtype keeps its value
-    # exact (0.1j in complex64 would round 0.1 to float32 under a complex128
-    # result) while the 0-dim tier yields Torch's result dtype.
+    # Choose the weak complex scalar's precision before materializing it.
+    # A 0-D tensor cannot recover precision lost by an early complex64 cast.
     dtype = _owner.np.complex64
-    if like is not None and _jittor_dtype_name(like.dtype) in ("float64", "complex128"):
-        dtype = _owner.np.complex128
+    if like is not None:
+        name = _jittor_dtype_name(like.dtype)
+        if name in ("float64", "complex128"):
+            dtype = _owner.np.complex128
+        elif (isinstance(value, complex)
+              and (name == "bool" or name.startswith(("int", "uint")))):
+            namespace = get_install_context(_owner.jt).target_namespace
+            if namespace.result_type(like, 0j) == namespace.complex128:
+                dtype = _owner.np.complex128
     data = _owner.np.asarray(value, dtype=dtype)
     if like is None:
         return _owner.jt.array(data).stop_grad()
