@@ -139,6 +139,33 @@ class _Clamp:
         empty = jt.zeros((0,), "float32")
         self.assertIs(empty.clamp(0, 1), empty)
 
+    def test_empty_clamp_no_grad_does_not_return_a_trainable_input(self):
+        x = jt.zeros((0, 2), "float32").start_grad()
+        bound = jt.ones((1, 2), "float32").start_grad()
+        with jt.no_grad():
+            scalar = x.clamp(0., 1.)
+            tensor = x.clamp(bound, None)
+        self.assertTrue(x.requires_grad)
+        self.assertTrue(bound.requires_grad)
+        for y in (scalar, tensor):
+            self.assertFalse(y.requires_grad)
+            self.assertEqual(tuple(y.shape), (0, 2))
+            self.assertEqual(str(y.dtype), "float32")
+        self.assertIs(x.clamp(0., 1.), x)
+
+    def test_empty_broadcast_tracks_all_gradient_targets(self):
+        x = jt.zeros((0, 1)).start_grad()
+        lo = jt.ones((1, 3)).start_grad()
+        hi = jt.ones((1, 1)).start_grad()
+        y = x.clamp(lo, hi)
+        self.assertEqual(tuple(y.shape), (0, 3))
+        inputs = [x, lo, hi]
+        for g, v in zip(jt.grad(y.sum(), inputs), inputs):
+            self.assertEqual(tuple(g.shape), tuple(v.shape))
+            np.testing.assert_array_equal(g.numpy(), np.zeros(tuple(v.shape)))
+        with self.assertRaisesRegex(RuntimeError, "not broadcastable"):
+            x.clamp(lo, jt.ones((1, 2)))
+
     def test_a_registered_kernel_is_still_dispatched(self):
         calls = []
 

@@ -1396,7 +1396,9 @@ def _clamp_cpu(x, min_v=None, max_v=None):
         or (isinstance(max_v, jt.Var) and max_v.numel() == 0)
     )
     if any_empty:
-        out_shape = [ori_int(s) for s in x.shape]
+        from .flags import _output_requires_grad
+        from .shapes import broadcast_shape
+
         out_dtype = x.dtype
         var_inputs = [x]
         for bound in (min_v, max_v):
@@ -1404,33 +1406,25 @@ def _clamp_cpu(x, min_v=None, max_v=None):
                 var_inputs.append(bound)
                 if _jittor_dtype_name(bound.dtype) != _jittor_dtype_name(out_dtype):
                     out_dtype = jt.binary_dtype_infer("add", out_dtype, bound.dtype)
-                na, nb = len(out_shape), len(bound.shape)
-                nd = max(na, nb)
-                merged = []
-                for k in range(nd):
-                    da = out_shape[na - nd + k] if k >= nd - na else 1
-                    db = ori_int(bound.shape[nb - nd + k]) if k >= nd - nb else 1
-                    if da == db:
-                        merged.append(da)
-                    elif da == 1:
-                        merged.append(db)
-                    elif db == 1:
-                        merged.append(da)
-                    else:
-                        raise RuntimeError(f"clamp: shapes {out_shape} and {list(bound.shape)} are not broadcastable")
-                out_shape = merged
             elif (bound is not None
                   and "float" not in _jittor_dtype_name(out_dtype)
                   and isinstance(bound, numbers.Real)
                   and not isinstance(bound, numbers.Integral)):
                 out_dtype = "float32"
-        out_shape_t = tuple(out_shape)
-        needs_grad = (not jt.flags.no_grad) and any(not v.is_stop_grad() for v in var_inputs)
+        shapes = [tuple(v.shape) for v in var_inputs]
+        out_shape_t = broadcast_shape(*shapes)
+        if out_shape_t is None:
+            raise RuntimeError(f"clamp: shapes {shapes} are not broadcastable")
+        # A native empty Var with only scalar bounds has no values to clip
+        # and no other gradient target. Frontends require a distinct result.
+        needs_grad = _output_requires_grad(*var_inputs)
+        if (type(x) is Var and (len(var_inputs) == 1 or not needs_grad)
+                and (needs_grad or not x.requires_grad)
+                and out_shape_t == shapes[0]
+                and _jittor_dtype_name(out_dtype) == _jittor_dtype_name(x.dtype)):
+            return x
         if not needs_grad:
-            if (out_shape_t == tuple(ori_int(s) for s in x.shape)
-                    and _jittor_dtype_name(out_dtype) == _jittor_dtype_name(x.dtype)):
-                return x
-            return _zeros_with_frontend(x, out_shape_t, out_dtype)
+            return _zeros_with_frontend(x, out_shape_t, out_dtype).stop_grad()
 
         class _EmptyClamp(jt.Function):
             def execute(self, *args):
@@ -1442,7 +1436,7 @@ def _clamp_cpu(x, min_v=None, max_v=None):
             def grad(self, grad_output):
                 grads = []
                 for a in self._inputs:
-                    if a.is_stop_grad():
+                    if not a.requires_grad:
                         grads.append(None)
                     else:
                         grads.append(_zeros_with_frontend(a, tuple(ori_int(s) for s in a.shape), a.dtype))
