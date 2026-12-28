@@ -206,6 +206,12 @@ _MISC_EXPORTS = tuple(misc.tensor_ops.__all__) + (
     "amax", "amin", "cat", "concat", "count_nonzero",
 )
 _publish(globals(), misc, _MISC_EXPORTS)
+if compiler.is_cuda:
+    # A binding installed before the misc exports is overwritten above.
+    from .backends.cuda.kernels.nn.softmax_cuda import wrap_index_select as _wrap_index_select
+    index_select = Var.index_select = _wrap_index_select(misc.index_select)
+    _record_install("nn.cuda_row_gather")
+    del _wrap_index_select
 from . import sparse
 from . import optim
 # Mixed-precision policy (the loss scaler). Imported after optim, which it
