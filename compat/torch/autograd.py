@@ -537,7 +537,7 @@ def grad(outputs, inputs, grad_outputs=None, retain_graph=None,
     return tuple(gs)
 
 
-from .grad import (  # noqa: E402, F401
+from .gradcheck import (  # noqa: E402, F401
     _gradcheck_evaluate,
     _gradcheck_numpy,
     _gradcheck_outputs,
