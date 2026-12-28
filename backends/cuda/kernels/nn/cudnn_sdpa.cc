@@ -35,6 +35,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <stdexcept>
 #include <tuple>
 
 namespace fe = cudnn_frontend;
@@ -160,6 +161,22 @@ bool bias_uses_io_dtype() {
     // the Q/K/V dtype. Describing the actual input type avoids that mismatch.
     static const bool required = cudnnGetVersion() == 91002;
     return required;
+}
+
+int backward_capture_alignment() {
+    // 9.10.2 can record H2D copies from temporary host storage for partial
+    // sequence tiles. Their source is gone by the time the graph replays.
+    static const int alignment = cudnnGetVersion() == 91002 ? 128 : 1;
+    return alignment;
+}
+
+bool stream_capturing(cudnnHandle_t handle) {
+    cudaStream_t stream;
+    cudaStreamCaptureStatus capture;
+    if (cudnnGetStream(handle, &stream) != CUDNN_STATUS_SUCCESS
+            || cudaStreamIsCapturing(stream, &capture) != cudaSuccess)
+        throw std::runtime_error("could not query the cuDNN attention stream");
+    return capture != cudaStreamCaptureStatusNone;
 }
 
 fe::DataType_t bias_type(int dtype) {
@@ -429,6 +446,10 @@ int jt_cudnn_sdpa_bias_uses_io_dtype() {
     return bias_uses_io_dtype();
 }
 
+int jt_cudnn_sdpa_backward_capture_alignment() {
+    return backward_capture_alignment();
+}
+
 const char* jt_cudnn_sdpa_last_error() { return last_error.c_str(); }
 
 // Builds (and caches) the graphs a call would use; 0 if cuDNN cannot run it.
@@ -523,14 +544,7 @@ int jt_cudnn_sdpa_forward(cudnnHandle_t handle, int dtype, int64_t b, int64_t h,
         if (training) pack.at(forward->stats->get_uid()) = stats;
         if (bias_b) pack.at(forward->bias->get_uid()) = bias;
         if (forward->tune) {
-            cudaStream_t stream;
-            cudaStreamCaptureStatus capture;
-            if (cudnnGetStream(handle, &stream) != CUDNN_STATUS_SUCCESS
-                    || cudaStreamIsCapturing(stream, &capture) != cudaSuccess) {
-                last_error = "could not query the cuDNN attention stream";
-                return 1;
-            }
-            if (capture == cudaStreamCaptureStatusNone) {
+            if (!stream_capturing(handle)) {
                 auto status = forward->graph->autotune(handle, pack, workspace);
                 if (status.is_bad()) {
                     last_error = status.get_message();
@@ -563,6 +577,12 @@ int jt_cudnn_sdpa_backward(cudnnHandle_t handle, int dtype, int64_t b, int64_t h
         void* stats, void* bias,
         void* dq, void* dk, void* dv, void* workspace) {
     try {
+        // A graph may start recording after Python selected its kernels.
+        const auto alignment = backward_capture_alignment();
+        if (alignment > 1 && (sq % alignment || skv % alignment) && stream_capturing(handle)) {
+            last_error = "cuDNN 9.10.2 cannot capture SDPA backward for partial 128-token tiles";
+            return 1;
+        }
         auto backward = backward_graph(handle, dtype, b, h, hk, sq, skv, d, scale, causal,
                                    layout, bias_b, bias_h);
         if (!backward) return 1;

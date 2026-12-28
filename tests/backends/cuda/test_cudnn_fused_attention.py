@@ -453,6 +453,32 @@ class TestCudnnFusedAttention(unittest.TestCase):
             jt.sync_all(True)
         # Masked training uses the composite implementation during tracing.
 
+    def test_partial_tiles_replay_training_with_changed_inputs(self):
+        def step(q, k, v):
+            out = scaled_dot_product_attention(q, k, v)
+            return (out, *jt.grad(out.float32().sum(), [q, k, v]))
+
+        with forbid_backend_fallbacks():
+            for sq, skv in ((65, 128), (128, 97)):
+                with self.subTest(query=sq, key=skv):
+                    run = jt.capture_step(step)
+                    for seed in range(4):
+                        rng = np.random.RandomState(200 + seed)
+                        tensors = [jt.array(rng.normal(0, .4, (1, 2, length, 128))
+                                            .astype("float32")).cast("bfloat16").start_grad()
+                                   for length in (sq, skv, skv)]
+                        values = [t.float32().numpy() for t in tensors]
+                        expected = _reference(*values, None, False, np.ones_like(values[0]))
+                        for got, ref in zip(run(*tensors), expected):
+                            got.sync()
+                            self.assertEqual(got.location(), "device")
+                            np.testing.assert_allclose(
+                                got.float32().numpy(), ref, rtol=2e-2,
+                                atol=2e-2 * max(np.abs(ref).max(), 1e-8))
+                    self.assertEqual(run.stats["captured"], 1)
+                    self.assertGreater(run.stats["replayed"], 0)
+            jt.sync_all(True)
+
     def test_an_updated_mask_does_not_reuse_the_old_bias(self):
         rng = np.random.RandomState(44)
         arrays = [rng.randn(*shape).astype("float32") for shape in

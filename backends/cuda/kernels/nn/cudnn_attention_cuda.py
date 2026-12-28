@@ -311,6 +311,26 @@ def _bias_uses_io_dtype(library):
     return _state["bias_uses_io_dtype"]
 
 
+@functools.lru_cache(maxsize=1)
+def _backward_capture_alignment(library):
+    probe = library.jt_cudnn_sdpa_backward_capture_alignment
+    probe.argtypes = []
+    probe.restype = ctypes.c_int
+    return probe()
+
+
+def _unsafe_backward_capture(library, query, key, value, bias):
+    alignment = _backward_capture_alignment(library)
+    if alignment == 1 or not (query.shape[2] % alignment or key.shape[2] % alignment):
+        return False
+    from jittor._runtime import step_capture
+    if not (jt.flags.keep_graph == 2 or step_capture.tracing() or jt.core.graph_capture_active()):
+        return False
+    # The inputs here are still logical B,H,S,D. Both packed and unpacked
+    # training use the native FA2 backward for this unmasked configuration.
+    return not _fa2_unpacked_bwd_supported(query, key, value, bias, layout=0)
+
+
 def _supported(query, key, scale, causal, training, bias=None, layout=0):
     bias_b, bias_h = (0, 0) if bias is None else (int(bias.shape[0]), int(bias.shape[1]))
     dt_name = _fast_dtype_name(query.dtype)
@@ -2058,6 +2078,9 @@ def _cudnn_fused_attention(query, key, value, attn_mask=None, dropout_p=0.0,
             scale, has_cudnn=(library is not None))
     )
     if library is None and not native_fa2_train:
+        return None
+    if (training and not reduced_precision and not native_fa2_train
+            and _unsafe_backward_capture(library, query, key, value, attn_mask)):
         return None
     io_bias = (library is not None) and attn_mask is not None and _bias_uses_io_dtype(library)
     if io_bias and _jittor_dtype_name(attn_mask.dtype) not in ("bool", dtype):
