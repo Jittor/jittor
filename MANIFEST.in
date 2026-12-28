@@ -45,6 +45,7 @@ include backends/acl/include/aclops/norms_op_acl.h
 include backends/acl/include/aclops/pool_op_acl.h
 include backends/acl/include/aclops/random_op_acl.h
 include backends/acl/include/aclops/reduce_op_acl.h
+include backends/acl/include/aclops/reindex_op_acl.h
 include backends/acl/include/aclops/relu_op_acl.h
 include backends/acl/include/aclops/roll_op_acl.h
 include backends/acl/include/aclops/rope_op_acl.h
@@ -97,6 +98,7 @@ include backends/acl/kernels/native/norms_op_acl.cc
 include backends/acl/kernels/native/pool_op_acl.cc
 include backends/acl/kernels/native/random_op_acl.cc
 include backends/acl/kernels/native/reduce_op_acl.cc
+include backends/acl/kernels/native/reindex_op_acl.cc
 include backends/acl/kernels/native/relu_op_acl.cc
 include backends/acl/kernels/native/roll_op_acl.cc
 include backends/acl/kernels/native/rope_op_acl.cc

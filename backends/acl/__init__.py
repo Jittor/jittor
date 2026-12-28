@@ -58,6 +58,7 @@ CORE_SOURCES = (
     "kernels/native/pool_op_acl.cc",
     "kernels/native/random_op_acl.cc",
     "kernels/native/reduce_op_acl.cc",
+    "kernels/native/reindex_op_acl.cc",
     "kernels/native/relu_op_acl.cc",
     "kernels/native/roll_op_acl.cc",
     "kernels/native/rope_op_acl.cc",
