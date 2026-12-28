@@ -176,6 +176,31 @@ class _ConvParity:
                                          dilation=2, bias=False)
         self._assert_module_matches_functional(layer, x)
 
+    def test_unbatched_convolution_matches_singleton_batch(self):
+        layer, batched = self._layer_and_input(4, 6, 1)
+        sample = batched[0]
+        self._assert_module_matches_functional(layer, sample)
+        with jt.flag_scope(use_cuda=self.use_cuda):
+            actual = layer(jt.array(sample))
+            reference = layer(jt.array(batched[:1]))
+            self.assertEqual(tuple(actual.shape), (6, 7, 8))
+            np.testing.assert_array_equal(actual.numpy(), reference.numpy()[0])
+
+    def test_convolution_rejects_invalid_ranks_and_unbatched_channels(self):
+        layer, _ = self._layer_and_input(4, 6, 1)
+        with jt.flag_scope(use_cuda=self.use_cuda):
+            for shape, reason in (
+                ((9, 10), "3-D or 4-D input"),
+                ((2, 1, 4, 9, 10), "3-D or 4-D input"),
+                ((5, 9, 10), "4 channels"),
+            ):
+                with self.subTest(shape=shape):
+                    x = jt.array(self.rng.standard_normal(shape).astype("float32"))
+                    with self.assertRaisesRegex(ValueError, reason):
+                        jt.nn.conv2d(x, layer.weight)
+                    with self.assertRaisesRegex(ValueError, reason):
+                        layer(x)
+
     def test_functional_validates_what_the_module_used_to_validate_alone(self):
         weight = jt.array(self.rng.standard_normal((6, 4, 3, 3)).astype("float32"))
         with jt.flag_scope(use_cuda=self.use_cuda):
