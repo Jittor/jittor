@@ -1455,6 +1455,19 @@ def _ctc_loss(log_probs, targets, input_lengths, target_lengths, blank=0,
         return (out / tl).mean()
 
 
+def _api_F_relu(input, inplace=False):
+    is_inplace = bool(inplace)
+    if not is_inplace:
+        return nn.relu(input, inplace=False)
+    _check_activation_input(input, "relu")
+    if not jt.flags.no_grad and input.requires_grad:
+        _check_inplace_trainable(input)
+    return _activation_result(input, nn.relu(input, inplace=False), True)
+
+
+_api_F_relu.__name__ = "relu"
+
+
 def _api_F_tanh(input):
     return input.tanh()
 
@@ -1593,7 +1606,7 @@ def _install_functional(ctx):
                 return input
             return out
         F.dropout = _dropout
-    if hasattr(nn, "relu"): F.relu = nn.relu
+    if hasattr(nn, "relu"): F.relu = _api_F_relu
     if hasattr(nn, "gelu"): F.gelu = nn.gelu
     if hasattr(nn, "softmax"):
         # torch: F.softmax(input, dim=None, _stacklevel=3, dtype=None).

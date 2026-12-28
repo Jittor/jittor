@@ -157,18 +157,19 @@ class _AtenOpOverloadProxy:
         object.__setattr__(self, "__qualname__", "aten.%s.%s" % (name, overload))
         object.__setattr__(self, "__module__", "torch.ops.aten")
 
-    def __call__(self, *args, **kwargs):
+    def __call__(_proxy, *args, **kwargs):
         from .wrapper_subclass import dispatch_torch_dispatch
         from .aten_eager import aten_eager_call
-        handled, result = dispatch_torch_dispatch(self, args, kwargs)
+        handled, result = dispatch_torch_dispatch(_proxy, args, kwargs)
         if handled:
             return result
         return aten_eager_call(
             _library_state()["torch_module"],
-            object.__getattribute__(self, "_name"),
-            object.__getattribute__(self, "_function"),
+            object.__getattribute__(_proxy, "_name"),
+            object.__getattribute__(_proxy, "_function"),
             args,
             kwargs,
+            overload=object.__getattribute__(_proxy, "_overload"),
         )
 
     @property
@@ -207,8 +208,8 @@ class _AtenOpProxy:
         object.__setattr__(self, "__qualname__", "aten.%s" % name)
         object.__setattr__(self, "__module__", "torch.ops.aten")
 
-    def __call__(self, *args, **kwargs):
-        return self.__getattr__("default")(*args, **kwargs)
+    def __call__(_proxy, *args, **kwargs):
+        return _proxy.__getattr__("default")(*args, **kwargs)
 
     def overloads(self):
         """Return eager overload names without executing the operator.
@@ -216,6 +217,10 @@ class _AtenOpProxy:
         The proxy cache also contains names probed by dispatch tables. Such
         lookups do not register kernels or extend the operator schema.
         """
+        if self._name == "view":
+            return ["default", "dtype"]
+        if self._name == "_unsafe_view":
+            return ["default"]
         if self._function is None:
             return []
         if self._name == "mm":

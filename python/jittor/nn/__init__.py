@@ -34,7 +34,7 @@ from .fused_moe import (
     moe_unpermute,
 )
 from .hadamard import hadamard_transform
-from .paged_attention import paged_attention, reshape_and_cache
+from .paged_attention import merge_attn_states, paged_attention, reshape_and_cache
 from .serving_ops import (
     dual_rms_norm,
     fused_add_rms_norm,

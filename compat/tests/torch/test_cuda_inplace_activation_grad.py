@@ -47,6 +47,7 @@ def _inplace_op_cases():
          lambda z: F.hardtanh(z, -0.5, 0.5, inplace=False), False),
         ("nn.Hardtanh_inplace", lambda z: nn.Hardtanh(-0.5, 0.5, inplace=True)(z),
          lambda z: nn.Hardtanh(-0.5, 0.5, inplace=False)(z), False),
+        ("F.relu_inplace", lambda z: F.relu(z, inplace=True), lambda z: F.relu(z), False),
         ("F.relu_", lambda z: F.relu_(z), lambda z: F.relu(z), False),
         ("torch.relu_", lambda z: torch.relu_(z), lambda z: torch.relu(z), False),
         ("tensor.relu_", lambda z: z.relu_(), lambda z: z.relu(), False),

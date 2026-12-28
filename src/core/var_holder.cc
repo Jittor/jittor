@@ -4315,7 +4315,35 @@ void copy_wait(VarHolder* dst) {
 }
 
 VarHolder* VarHolder::update_copy_result(VarHolder* value) {
-    if (!view || !view->base) return _update(value);
+    if (!view || !view->base) {
+        check_inplace_autograd();
+        auto token = var->storage_version_token();
+        const bool preserve_policy = !(autograd_policy.preserve_requires_grad_on_assignment
+            && !get_requires_grad() && value && value->get_requires_grad());
+        if (value && value->var && var->is_meta == value->var->is_meta) {
+            if (value->var->peek_storage_version() != token) {
+                value->var->set_storage_version(token);
+            }
+            if (var->is_meta && var->shape == value->var->shape
+                    && var->dtype() == value->var->dtype()) {
+                value->var->storage_strides = var->storage_strides;
+                value->var->storage_offset_bytes = var->storage_offset_bytes;
+                value->var->storage_capacity_bytes = var->storage_capacity_bytes;
+            }
+        }
+        if (!preserve_policy && var->autograd_alias) {
+            var->autograd_alias->own_requires_grad = true;
+            var->autograd_alias->inherit_requires_grad = false;
+        }
+        auto* res = _update(value);
+        if (!preserve_policy) {
+            refresh_transpose_views(false);
+        }
+        if (var && var->peek_storage_version() == token) {
+            rebase_saved_storage_versions(var);
+        }
+        return res;
+    }
     check_inplace_autograd();
     USER_CHECK(!runtime_flag_no_grad()) << "recorded view copy commit requires grad mode";
     USER_CHECK(!state_capture) << "differentiable view copy commit during step capture is unsupported";
