@@ -28,7 +28,7 @@ __all__ = [
     "acl_pack_moe_weights_nz", "acl_pack_fp8_moe_weights_nz", "acl_unpack_bf16_moe_weights_nz",
     "acl_fused_moe_bf16_nz", "acl_fused_moe_w8a8_nz", "acl_moe_add_gated_shared",
     "GdnPrefillPlan", "acl_gdn_build_prefill_plan",
-    "acl_gdn_decode_fused", "acl_gdn_prefill_chunked",
+    "acl_gdn_decode_fused", "acl_gdn_prefill_chunked", "acl_gdn_mixed_forward",
     "acl_rms_norm", "acl_gemma_rms_norm", "acl_swiglu",
     "fused_linear_cross_entropy",
 ]
@@ -550,6 +550,12 @@ def acl_gdn_decode_fused(*args, **kwargs):
 def acl_gdn_prefill_chunked(*args, **kwargs):
     """Run chunked WY AscendC + MIX Cube Gated DeltaNet prefill."""
     from jittor.backends.acl.kernels.ops.gdn_op import acl_gdn_prefill_chunked as _fn
+    return _fn(*args, **kwargs)
+
+
+def acl_gdn_mixed_forward(*args, **kwargs):
+    """Run zero-copy mixed decode+prefill AscendC Gated DeltaNet forward."""
+    from jittor.backends.acl.kernels.ops.gdn_op import acl_gdn_mixed_forward as _fn
     return _fn(*args, **kwargs)
 
 

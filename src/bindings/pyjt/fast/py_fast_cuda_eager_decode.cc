@@ -692,7 +692,7 @@ PyObject* cuda_eager_stack(PyObject* tensors, int dim) {
     if (!(PyList_CheckExact(tensors) || PyTuple_CheckExact(tensors))) return none();
     PyObjHolder seq(PySequence_Fast(tensors, "tensors"));
     Py_ssize_t n = PySequence_Fast_GET_SIZE(seq.obj);
-    if (n < 2 || n > 32) return none();
+    if (n < 2 || n > 64) return none();
     PyObject** items = PySequence_Fast_ITEMS(seq.obj);
     Var* first = nullptr;
     int dev_id = -1;
@@ -700,7 +700,7 @@ PyObject* cuda_eager_stack(PyObject* tensors, int dim) {
     if (first->placement.explicit_backend && first->placement.device.backend != BackendId::Acl)
         return none();
     int nd = static_cast<int>(first->shape.size());
-    if (nd + 1 > 8) return none();
+    if (nd == 0 || nd + 1 > 8) return none();
     int d = dim < 0 ? dim + nd + 1 : dim;
     if (d < 0 || d > nd) return none();
     std::vector<Var*> vars;

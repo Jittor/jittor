@@ -38,14 +38,32 @@ namespace jittor
     void ConcatOpRunner::executeOp(AclOpRegistry::const_iterator &it)
     {
         auto input_num = in_.size();
-        std::vector<aclTensor *> concatTensorList = {};
-        for (int i = 0; i < input_num; i++)
+        USER_CHECK(input_num > 0) << "ACL Concat requires at least one input tensor";
+        std::vector<aclTensor *> concatTensorList;
+        concatTensorList.reserve(input_num);
+        for (size_t i = 0; i < input_num; i++)
         {
             concatTensorList.push_back(inputTensors[i]);
         }
-        auto concatTensorListInput = aclCreateTensorList(&concatTensorList[0], input_num);
+        // aclDestroyTensorList also destroys every aclTensor* inside the list;
+        // detach inputTensors before destruction so BaseOpRunner::cleanupDesc
+        // never recycles or double-destroys already-freed descriptors.
+        struct TensorListGuard {
+            aclTensorList *list = nullptr;
+            std::vector<aclTensor *> *owned = nullptr;
+            ~TensorListGuard() {
+                if (list) {
+                    if (owned) std::fill(owned->begin(), owned->end(), nullptr);
+                    aclDestroyTensorList(list);
+                }
+            }
+        } concatTensorListGuard{
+            aclCreateTensorList(concatTensorList.data(), input_num),
+            &inputTensors,
+        };
+        USER_CHECK(concatTensorListGuard.list != nullptr) << "ACL Concat tensor list creation failed";
         auto attr = dynamic_cast<ConcatAttr *>(op_attr.get());
-        ret = aclnnCatGetWorkspaceSize(concatTensorListInput, attr->dim, outputTensors[0], &workspaceSize, &executor);
+        ret = aclnnCatGetWorkspaceSize(concatTensorListGuard.list, attr->dim, outputTensors[0], &workspaceSize, &executor);
         launch(ret, aclnnCat, true);
         return;
     }

@@ -1762,7 +1762,8 @@ def stack(tensors, dim=0, *, axis=None, out=None):
                 out.assign(fused_scan)
                 return out
             return tag_stack(values, dim, fused_scan)
-    if not is_meta_stack and 2 <= n <= 8 and _CUDA_EAGER_STACK is not None and type(dim) is int:
+    if (not is_meta_stack and _CUDA_EAGER_STACK is not None and type(dim) is int
+            and (2 <= n <= 8 or (2 <= n <= 64 and getattr(jt.compiler, "has_acl", False)))):
         eager = _CUDA_EAGER_STACK(values, dim)
         if eager is not None:
             if out is not None:

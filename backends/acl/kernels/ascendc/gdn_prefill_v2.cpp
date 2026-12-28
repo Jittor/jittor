@@ -198,6 +198,7 @@ extern "C" __global__ __aicore__ void acl_gdn_conv1d_save_state_kernel(
         int32_t s0 = cuGm.GetValue(r);
         int32_t s1 = cuGm.GetValue(r + 1);
         int32_t L = s1 - s0;
+        if (L <= 0) continue;
         int32_t has_i = initGm.GetValue(r);
         uint32_t c_off = ct * C_CW;
         uint32_t clen_c = (D - c_off < C_CW) ? (D - c_off) : C_CW;

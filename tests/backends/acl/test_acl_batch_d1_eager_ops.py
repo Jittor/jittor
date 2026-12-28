@@ -59,6 +59,7 @@ class TestAclBatchD1EagerOpsNative(unittest.TestCase):
         np.testing.assert_allclose(y16.cast("float32").numpy(), x_np.mean(axis=-1), rtol=1e-2, atol=1e-2)
 
     def test_d1_2_aclnn_stack_fast_and_descriptor_pool_safety(self):
+        from jittor.backends.acl.kernels.ops import stack_op as _acl_stack
         from jittor.backends.acl.kernels.ops.stack_op import stack_acl_fast
 
         rng = np.random.default_rng(502)
@@ -69,9 +70,58 @@ class TestAclBatchD1EagerOpsNative(unittest.TestCase):
                 out = stack_acl_fast(vs, dim)
                 ref = np.stack(arrs, axis=dim)
                 np.testing.assert_allclose(out.numpy(), ref, rtol=0, atol=0)
+            # Zero-JIT no_grad path must handle arbitrary arity (incl. 33..65, 0D, empty, neg dim)
+            # without per-(n, dim) compiled programs or ConcatOpRunner descriptor leaks.
+            for n in (2, 7, 13, 16, 24, 32, 33, 64, 65):
+                many = [rng.standard_normal((3, 5)).astype(np.float32) for _ in range(n)]
+                out_n = stack_acl_fast([jt.array(a) for a in many], 0)
+                np.testing.assert_allclose(out_n.numpy(), np.stack(many, axis=0), rtol=0, atol=0)
+            out_neg = stack_acl_fast([jt.array(a) for a in arrs], -1)
+            np.testing.assert_allclose(out_neg.numpy(), np.stack(arrs, axis=-1), rtol=0, atol=0)
+            scalars = [jt.array(np.float32(i + 0.5)) for i in range(6)]
+            np.testing.assert_allclose(
+                stack_acl_fast(scalars, 0).numpy(),
+                np.array([i + 0.5 for i in range(6)], dtype=np.float32),
+                rtol=0, atol=0,
+            )
+            empties = [jt.empty((0, 4), dtype="float32") for _ in range(4)]
+            self.assertEqual(tuple(stack_acl_fast(empties, 1).shape), (0, 4, 4))
+            self.assertEqual(len(_acl_stack._STACK_PROGRAMS), 0)
+            with self.assertRaises(ValueError):
+                stack_acl_fast([jt.zeros((2, 3), dtype="float32"), jt.zeros((2, 3), dtype="int32")], 0)
+
+            # torch.stack compat path across eager (2..64), mapped (65), 0D, out=, and grad
+            import torch
+            for n in (2, 32, 33, 64, 65):
+                ts = [torch.tensor(rng.standard_normal((2, 4)).astype(np.float32), device="cuda") for _ in range(n)]
+                jt.sync(ts)
+                st = torch.stack(ts, dim=1)
+                ref = np.stack([t.numpy() for t in ts], axis=1)
+                np.testing.assert_allclose(st.numpy(), ref, rtol=0, atol=0)
+            out_buf = torch.empty((2, 4, 4), dtype=torch.float32, device="cuda")
+            ts4 = [torch.tensor(rng.standard_normal((2, 4)).astype(np.float32), device="cuda") for _ in range(4)]
+            jt.sync(ts4)
+            torch.stack(ts4, dim=1, out=out_buf)
+            np.testing.assert_allclose(out_buf.numpy(), np.stack([t.numpy() for t in ts4], axis=1), rtol=0, atol=0)
+            ts0d = [torch.tensor(float(i), device="cuda") for i in range(5)]
+            jt.sync(ts0d)
+            np.testing.assert_allclose(torch.stack(ts0d, dim=0).numpy(), np.arange(5, dtype=np.float32), rtol=0, atol=0)
             # Subsequent unary/binary ops must not hit poisoned recycled descriptors.
             z = jt.zeros((4, 8), dtype="float32")
             self.assertEqual(float(jt.abs(z).max().item()), 0.0)
+
+        # Grad mode preserves differentiability via public stack API (torch.stack & jt.stack)
+        import torch
+        g_in = [jt.array(a).start_grad() for a in arrs[:3]]
+        g_out = jt.stack(g_in, dim=0)
+        grads = jt.grad(g_out.sum(), g_in)
+        for g in grads:
+            np.testing.assert_allclose(g.numpy(), np.ones((4, 8), dtype=np.float32), rtol=0, atol=0)
+        tg_in = [torch.tensor(a, device="cuda", requires_grad=True) for a in arrs[:3]]
+        tg_out = torch.stack(tg_in, dim=1)
+        tg_out.sum().backward()
+        for t in tg_in:
+            np.testing.assert_allclose(t.grad.numpy(), np.ones((4, 8), dtype=np.float32), rtol=0, atol=0)
 
     def test_d1_3_cross_boundary_scalar_fold_and_ieee754_identity_elision(self):
         with jt.no_grad():
@@ -191,3 +241,90 @@ class TestAclBatchD1EagerOpsNative(unittest.TestCase):
         out_lin = nn.linear(x_nc, w_v, b_v)
         ref_lin = x_np.transpose(0, 2, 1) @ w_np.T + b_np
         np.testing.assert_allclose(out_lin.numpy(), ref_lin, rtol=1e-4, atol=1e-4)
+
+    def test_d1_6_gdn_mixed_forward_parity_and_validation(self):
+        if not supports_bfloat16():
+            self.skipTest("bfloat16 required for GDN kernels")
+        import jittor.kernels as jtk
+
+        rng = np.random.default_rng(506)
+        hk, hv, hd = 2, 4, 128
+        qkv_dim = (2 * hk + hv) * hd
+        qkvz_dim = qkv_dim + hv * hd
+        n_dec = 3
+        pf_lens = [0, 5, 70]
+        t_pf = sum(pf_lens)
+        t_tot = n_dec + t_pf
+        cu = [0]
+        for l in pf_lens:
+            cu.append(cu[-1] + l)
+        num_slots = 8
+        dec_slots = [0, 2, -1]
+        pf_slots = [0, 3, 4]  # slot 0 reused from decode with L==0 (must NOT clobber conv/ssm!)
+        pf_init = [0, 0, 1]
+
+        qkvz = jt.array(rng.standard_normal((t_tot, qkvz_dim)).astype(np.float32) * 0.1).cast("bfloat16")
+        ba = jt.array(rng.standard_normal((t_tot, 2 * hv)).astype(np.float32) * 0.1).cast("bfloat16")
+        conv_w = jt.array(rng.standard_normal((4, qkv_dim)).astype(np.float32) * 0.1).cast("bfloat16")
+        a_log = jt.array(rng.uniform(-2.0, -0.5, size=(hv,)).astype(np.float32))
+        dt_bias = jt.array(rng.standard_normal((hv,)).astype(np.float32) * 0.1).cast("bfloat16")
+        norm_w = jt.array(rng.standard_normal((hd,)).astype(np.float32) * 0.1).cast("bfloat16")
+        cs_init = rng.standard_normal((num_slots, 3, qkv_dim)).astype(np.float32) * 0.1
+        ss_init = rng.standard_normal((num_slots, hv, hd, hd)).astype(np.float32) * 0.05
+        dec_idx_v = jt.array(np.asarray(dec_slots, dtype=np.int32))
+
+        with jt.no_grad():
+            cs_seq = jt.array(cs_init).cast("bfloat16").contiguous()
+            ss_seq = jt.array(ss_init).contiguous()
+            cs_mix = jt.array(cs_init).cast("bfloat16").contiguous()
+            ss_mix = jt.array(ss_init).contiguous()
+            jt.sync([qkvz, ba, conv_w, a_log, dt_bias, norm_w, cs_seq, ss_seq, cs_mix, ss_mix, dec_idx_v])
+
+            o_d = jtk.acl_gdn_decode_fused(
+                qkvz[:n_dec].contiguous(), ba[:n_dec].contiguous(),
+                cs_seq, conv_w, a_log, dt_bias, norm_w, ss_seq, dec_idx_v, hk, hv,
+            )
+            plan = jtk.acl_gdn_build_prefill_plan(cu, pf_slots, pf_init)
+            o_p = jtk.acl_gdn_prefill_chunked(
+                qkvz[n_dec:].contiguous(), ba[n_dec:].contiguous(),
+                cs_seq, conv_w, a_log, dt_bias, norm_w, ss_seq,
+                None, None, None, hk, hv, plan=plan,
+            )
+            o_ref = jt.concat([o_d, o_p], dim=0)
+
+            o_mix = jtk.acl_gdn_mixed_forward(
+                qkvz, ba, cs_mix, conv_w, a_log, dt_bias, norm_w, ss_mix,
+                n_dec, dec_idx_v, None, None, None, hk, hv,
+                plan=plan, decode_state_idx_list=dec_slots,
+            )
+            jt.sync([o_ref, o_mix, cs_seq, ss_seq, cs_mix, ss_mix])
+            np.testing.assert_allclose(o_mix.cast("float32").numpy(), o_ref.cast("float32").numpy(), rtol=0, atol=0)
+            np.testing.assert_allclose(cs_mix.cast("float32").numpy(), cs_seq.cast("float32").numpy(), rtol=0, atol=0)
+            np.testing.assert_allclose(ss_mix.numpy(), ss_seq.numpy(), rtol=0, atol=0)
+            # Empty L==0 prefill on slot 0 must preserve decode-updated conv_state (not zero it!)
+            self.assertGreater(float(np.abs(cs_mix[0].cast("float32").numpy()).max()), 0.0)
+
+            # Tampered external GdnPrefillPlan must be rejected via canonical rebuild
+            forged = jtk.GdnPrefillPlan(tuple(plan), max_slot=0, total_tokens=1, num_seqs=1)
+            with self.assertRaises(ValueError):
+                jtk.acl_gdn_mixed_forward(
+                    qkvz[:n_dec + 1].contiguous(), ba[:n_dec + 1].contiguous(),
+                    cs_mix, conv_w, a_log, dt_bias, norm_w, ss_mix,
+                    n_dec, dec_idx_v, None, None, None, hk, hv, plan=forged,
+                )
+            with self.assertRaises(AttributeError):
+                plan.total_tokens = 1
+
+            # Duplicate valid decode slot must be rejected; duplicate negative padding is allowed
+            with self.assertRaises(ValueError):
+                jtk.acl_gdn_mixed_forward(
+                    qkvz, ba, cs_mix, conv_w, a_log, dt_bias, norm_w, ss_mix,
+                    n_dec, dec_idx_v, None, None, None, hk, hv,
+                    plan=plan, decode_state_idx_list=[1, 1, -1],
+                )
+            # Mismatched conv_state / ssm_state slot counts must be rejected
+            with self.assertRaises(ValueError):
+                jtk.acl_gdn_mixed_forward(
+                    qkvz, ba, cs_mix[:4].contiguous(), conv_w, a_log, dt_bias, norm_w, ss_mix,
+                    n_dec, dec_idx_v, None, None, None, hk, hv, plan=plan,
+                )
