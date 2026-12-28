@@ -201,6 +201,8 @@ def test_matmul_family_uses_launcher_and_keeps_sync_policy():
 def test_expand_family_uses_launcher_and_keeps_async_policy():
     source = EXPAND_SOURCE.read_text()
     assert "launch(ret, aclnnExpand, false);" in source
+    assert "launch(ret, aclnnInplaceCopy, false);" in source
+    assert "ScopedIntArrayGuard" in source
     assert "checkRet(ret);" not in source
     assert "mallocWorkSpace(workspaceSize)" not in source
     assert "syncRun();" not in source
