@@ -12,6 +12,7 @@ import contextlib
 import unittest
 import jittor as jt
 from _helpers.assertions import expect_error
+from _helpers.child_process import run_child_script
 import numpy as np
 from jittor import init, Module
 from jittor.nn.backends import hooks as backend_hooks
@@ -666,6 +667,123 @@ class TestACL(unittest.TestCase):
         actual = source.gather(1, index).numpy()
 
         np.testing.assert_array_equal(actual, [[3], [4]])
+
+    @jt.flag_scope(use_acl=1, use_cuda=1)
+    def test_var_gather_complex64_uses_acl(self):
+        source_np = np.array(
+            [[1 + 2j, 3 - 4j, 5 + 6j], [7 - 8j, 9 + 10j, -1 - 2j]],
+            dtype=np.complex64,
+        )
+        index_np = np.array([[2, 0, 2], [1, 2, 0]], dtype=np.int64)
+        source = jt.array(source_np, dtype="complex64")
+        index = jt.array(index_np, dtype="int64")
+        weight_np = np.array([[1.0, 2.0, -1.0], [0.5, -0.5, 3.0]], dtype=np.float32)
+
+        with jt.no_grad():
+            gathered = jt.gather(source, 1, index)
+            transposed = source.transpose(1, 0)
+            index_t_np = np.array([[1, 0], [0, 1], [1, 1]], dtype=np.int64)
+            gathered_t = jt.gather(transposed, 1, jt.array(index_t_np, dtype="int64"))
+            actual, actual_t = _fetch_acl(self, [gathered, gathered_t])
+
+        np.testing.assert_array_equal(actual, np.take_along_axis(source_np, index_np, axis=1))
+        np.testing.assert_array_equal(actual_t, np.take_along_axis(source_np.T, index_t_np, axis=1))
+
+        # Verify forward + backward (Scatter add + complex64 Expand zeros) stay on ACL.
+        grad_source = jt.array(source_np, dtype="complex64")
+        out = jt.gather(grad_source, 1, index)
+        grad = jt.grad((out.real * jt.array(weight_np, dtype="float32")).sum(), grad_source)
+        out_val, grad_val = _fetch_acl(self, [out, grad])
+        expected_grad = np.zeros_like(source_np)
+        for row in range(2):
+            for col in range(3):
+                expected_grad[row, index_np[row, col]] += weight_np[row, col]
+        np.testing.assert_array_equal(out_val, np.take_along_axis(source_np, index_np, axis=1))
+        np.testing.assert_allclose(grad_val, expected_grad, rtol=1e-5, atol=1e-5)
+
+    @jt.flag_scope(use_acl=1, use_cuda=1)
+    def test_diagonal_complex64_3d_uses_acl(self):
+        source_np = (
+            np.arange(24, dtype=np.float32) + 1j * np.arange(24, 0, -1, dtype=np.float32)
+        ).reshape(2, 3, 4)
+        for offset in (-1, 0, 1):
+            with self.subTest(offset=offset):
+                source = jt.array(source_np, dtype="complex64")
+                diag = jt.diagonal(source, offset=offset, dim1=1, dim2=2)
+                grad = jt.grad(diag.real.sum(), source)
+                diag_val, grad_val = _fetch_acl(self, [diag, grad])
+                np.testing.assert_array_equal(
+                    diag_val, np.diagonal(source_np, offset=offset, axis1=1, axis2=2)
+                )
+                expected_grad = np.zeros_like(source_np)
+                r0 = 0 if offset >= 0 else -offset
+                c0 = offset if offset >= 0 else 0
+                for k in range(diag_val.shape[-1]):
+                    expected_grad[:, r0 + k, c0 + k] = 1.0 + 0.0j
+                np.testing.assert_allclose(grad_val, expected_grad, rtol=1e-5, atol=1e-5)
+
+    @jt.flag_scope(use_acl=1, use_cuda=1)
+    def test_searchsorted_and_gather_float64_decline_acl_cleanly(self):
+        result = run_child_script(
+            """
+import os
+import numpy as np
+import jittor as jt
+from jittor._runtime.fallback import forbid_backend_fallbacks
+
+assert jt.compiler.has_acl
+jt.flags.use_acl = 1
+jt.flags.use_cuda = 1
+
+s_np = np.array([[0.2, 0.5, 1.0], [0.1, 0.6, 1.0]], dtype=np.float64)
+v_np = np.array([[0.1, 0.2, 0.5, 1.1], [0.0, 0.1, 0.6, 0.9]], dtype=np.float64)
+idx_np = np.array([[2, 0], [1, 2]], dtype=np.int64)
+src_np = np.array([[9.0, 8.0], [7.0, 6.0]], dtype=np.float64)
+
+with jt.runtime.scope(backend_fallback="allow"):
+    s = jt.array(s_np, dtype="float64").to_device(0)
+    v = jt.array(v_np, dtype="float64").to_device(0)
+    idx = jt.array(idx_np, dtype="int64")
+    src = jt.array(src_np, dtype="float64").to_device(0)
+    s.sync(); v.sync(); src.sync()
+
+    for right in (False, True):
+        for out_int32 in (False, True):
+            got = jt.searchsorted(s, v, right=right, out_int32=out_int32)
+            got.sync()
+            expected = np.stack([
+                np.searchsorted(s_np[i], v_np[i], side="right" if right else "left")
+                for i in range(2)
+            ]).astype(np.int32 if out_int32 else np.int64)
+            np.testing.assert_array_equal(got.numpy(), expected)
+
+    gathered = jt.gather(s, 1, idx)
+    gathered.sync()
+    np.testing.assert_array_equal(gathered.numpy(), np.take_along_axis(s_np, idx_np, axis=1))
+
+    scattered = jt.scatter(s, 1, idx, src)
+    scattered.sync()
+    expected_sc = s_np.copy()
+    np.put_along_axis(expected_sc, idx_np, src_np, axis=1)
+    np.testing.assert_array_equal(scattered.numpy(), expected_sc)
+
+before = jt.core.backend_fallback_count()
+with forbid_backend_fallbacks():
+    try:
+        jt.searchsorted(s, v).sync()
+    except RuntimeError as error:
+        message = str(error).lower()
+        assert "fallback" in message, message
+        assert jt.core.backend_fallback_count() > before
+        print("ACL-SEARCHSORTED-FLOAT64-CLEAN", flush=True)
+        os._exit(0)
+    raise AssertionError("ACL unexpectedly accepted float64 searchsorted without fallback")
+""",
+            text=True, timeout=180, crash_isolated=True,
+            without_torch_mode=True, name="acl_searchsorted_float64_clean",
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("ACL-SEARCHSORTED-FLOAT64-CLEAN", result.stdout)
 
     @jt.flag_scope(use_acl=1)
     def test_array(self):

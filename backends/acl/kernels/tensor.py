@@ -251,7 +251,24 @@ def constant_pad_acl(x, amounts, value):
     return result
 
 
+_ACL_GATHER_SCATTER_DTYPES = _ACL_FLOAT_AND_INT_DTYPES + ("bool", "complex64")
+
+
+def _acl_gather_scatter_dtype_ok(dtype_name):
+    if dtype_name == "bfloat16":
+        return supports_bfloat16()
+    return dtype_name in _ACL_GATHER_SCATTER_DTYPES
+
+
 def gather_acl(input, dim, index):
+    if not (isinstance(input, jt.Var) and isinstance(index, jt.Var)):
+        return None
+    if input.ndim < 1 or input.ndim > 8 or index.ndim != input.ndim:
+        return None
+    if not _acl_gather_scatter_dtype_ok(_jittor_dtype_name(input.dtype)):
+        return None
+    if _jittor_dtype_name(index.dtype) not in _SCATTER_INDEX_DTYPES:
+        return None
     if getattr(jt.flags, "no_grad", 0) or input.is_stop_grad():
         return GatherACL._fast_infer(input, dim, index)
     return GatherACL()(input, dim, index)
@@ -465,8 +482,19 @@ def index_add_acl(x, dim, index, source, alpha=1):
 
 
 def scatter_acl(input, dim, index, src, reduce="void"):
+    if not (isinstance(input, jt.Var) and isinstance(index, jt.Var)):
+        return None
+    if input.ndim < 1 or input.ndim > 8 or index.ndim != input.ndim:
+        return None
+    input_dt = _jittor_dtype_name(input.dtype)
+    if not _acl_gather_scatter_dtype_ok(input_dt):
+        return None
+    if _jittor_dtype_name(index.dtype) not in _SCATTER_INDEX_DTYPES:
+        return None
     if not isinstance(src, jt.Var):
         src = jt.full(index.shape, src, input.dtype)
+    elif _jittor_dtype_name(src.dtype) != input_dt:
+        return None
     norm_dim = int(dim)
     if isinstance(input, jt.Var) and norm_dim < 0:
         norm_dim += input.ndim
@@ -631,8 +659,14 @@ def _static_basic_view_index(index):
     return True
 
 
+def _has_symbolic_slice(slices):
+    return isinstance(slices, str) or (
+        isinstance(slices, tuple) and any(isinstance(item, str) for item in slices)
+    )
+
+
 def getitem_acl(x, slices, return_x=None):
-    if return_x is not None:
+    if return_x is not None or _has_symbolic_slice(slices):
         return None
     if (jt.flags.no_grad or x.is_stop_grad()) and _static_basic_view_index(slices):
         # GetitemOp already carries positive strides and the storage offset.
@@ -716,7 +750,7 @@ def _get_insert_positions(x, slices):
 
 
 def setitem_acl(x, slices, value, reduce=None):
-    if reduce not in (None, "void"):
+    if reduce not in (None, "void") or _has_symbolic_slice(slices):
         return None
     return SetItemACL()(x, slices, value)
 

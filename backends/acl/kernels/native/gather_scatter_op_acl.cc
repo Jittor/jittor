@@ -45,6 +45,28 @@ namespace jittor
     void GatherOpRunner::executeOp(AclOpRegistry::const_iterator &it)
     {
         auto attr = dynamic_cast<GatherAttr *>(op_attr.get());
+        // CANN aclnnGather does not implement DT_COMPLEX64. Gather is a pure
+        // element copy without arithmetic, so reinterpret 8-byte complex64
+        // buffers as 8-byte int64 (identical element size and element strides,
+        // zero extra copies or casts).
+        if (in_[0]->dtype() == ns_complex64 && out_[0]->dtype() == ns_complex64)
+        {
+            ScopedRecycledTensor self_i64{&scratch->descriptors, nullptr};
+            ScopedRecycledTensor out_i64{&scratch->descriptors, nullptr};
+            auto r0 = AcquireAclTensor(
+                scratch->descriptors, inputShapes[0], in_[0]->mem_ptr, in_[0]->size,
+                ACL_INT64, &self_i64.tensor, false, in_[0]);
+            auto r1 = AcquireAclTensor(
+                scratch->descriptors, outputShapes[0], out_[0]->mem_ptr, out_[0]->size,
+                ACL_INT64, &out_i64.tensor, false, out_[0]);
+            USER_CHECK(r0 == ACL_SUCCESS && r1 == ACL_SUCCESS)
+                << "ACL Gather complex64 int64 view creation failed";
+            ret = aclnnGatherGetWorkspaceSize(
+                self_i64.tensor, attr->dim, inputTensors[1], out_i64.tensor,
+                &workspaceSize, &executor);
+            launch(ret, aclnnGather, true);
+            return;
+        }
         ret = aclnnGatherGetWorkspaceSize(inputTensors[0], attr->dim, inputTensors[1], outputTensors[0], &workspaceSize, &executor);
 
         launch(ret, aclnnGather, true);
@@ -300,7 +322,8 @@ namespace jittor
             return false;
         if (dt != ns_float32 && dt != ns_float16 && dt != ns_bfloat16
             && dt != ns_int32 && dt != ns_int64 && dt != ns_int16
-            && dt != ns_int8 && dt != ns_uint8 && dt != ns_bool)
+            && dt != ns_int8 && dt != ns_uint8 && dt != ns_bool
+            && dt != ns_complex64)
             return false;
         if (dt == ns_bfloat16 && !acl_soc_supports_bfloat16())
             return false;
@@ -321,9 +344,9 @@ namespace jittor
         const auto x_sh = make_shape(x);
         const auto idx_sh = make_shape(idx);
         const auto out_sh = make_shape(out);
-        const aclDataType x_acl_dt = get_dtype(x->dtype());
-        const aclDataType idx_acl_dt = get_dtype(idx->dtype());
-        const aclDataType out_acl_dt = get_dtype(out->dtype());
+        const aclDataType x_acl_dt = (dt == ns_complex64) ? ACL_INT64 : get_dtype(dt);
+        const aclDataType idx_acl_dt = get_dtype(idt);
+        const aclDataType out_acl_dt = x_acl_dt;
 
         ScopedRecycledTensor x_t{&pool, nullptr};
         ScopedRecycledTensor idx_t{&pool, nullptr};
