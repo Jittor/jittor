@@ -127,9 +127,16 @@ def cumprod_acl(x, dim=-1):
 
 
 def histc_acl(x, bins, min_val, max_val):
-    if x.numel() > 0 and _dt_in(x, _ACL_FLOAT_AND_INT_DTYPES):
-        return histc_acl_call(x, bins, min_val, max_val)
-    return None
+    if not _dt_in(x, _ACL_FLOAT_AND_INT_DTYPES):
+        return None
+    if x.numel() == 0:
+        # The ACL histogram kernel rejects empty tensors. Match its output
+        # dtype and placement without constructing a reindex reduction.
+        from jittor._core.var import device_scope_like
+
+        with device_scope_like(x, prefer_reference=True):
+            return jt.zeros((bins,), dtype=x.dtype)
+    return histc_acl_call(x, bins, min_val, max_val)
 
 
 def atan2_acl(y, x):
