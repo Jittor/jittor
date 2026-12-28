@@ -155,9 +155,13 @@ VarPtr strided_flat_offsets(
         int64 off = storage_offset;
         return make_array(&off, NanoVector({1}), ns_int64);
     }
+    if (numel == 0)
+        return make_index(NanoVector({numel}), 0, ns_int64);
+    // Scale a 1-D coordinate vector before broadcasting. A decomposed
+    // backend can now use Range and only the final sum needs the full grid.
     VarPtr pos;
     for (size_t d = 0; d < shape.size(); ++d) {
-        auto idx_d = make_index(shape, static_cast<int64>(d), ns_int64);
+        auto idx_d = make_index(NanoVector({shape[d]}), 0, ns_int64);
         int64 st = strides[d];
         VarPtr term;
         if (st == 1) {
@@ -165,6 +169,12 @@ VarPtr strided_flat_offsets(
         } else {
             auto st_var = make_array(&st, NanoVector(), ns_int64);
             term = make_binary(idx_d.ptr, st_var.ptr, ns_multiply);
+        }
+        if (d + 1 < shape.size()) {
+            NanoVector axis_shape({shape[d]});
+            for (size_t j = d + 1; j < shape.size(); ++j)
+                axis_shape.push_back(1);
+            term = make_reshape(term.ptr, move(axis_shape));
         }
         pos = pos.ptr ? make_binary(pos.ptr, term.ptr, ns_add) : move(term);
     }

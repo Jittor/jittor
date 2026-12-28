@@ -27,6 +27,27 @@ def _has_cuda():
 class _StridedViewGradNonContigContract:
     use_cuda = 0
 
+    def test_offset_grid_with_singleton_zero_and_overlapping_strides(self):
+        with jt.flag_scope(use_cuda=self.use_cuda):
+            for shape, strides in (((3, 4), (2, 6)), ((2, 1, 3), (1, 99, 4)),
+                                   ((2, 3, 4), (3, 0, 1)), ((1, 1, 1), (0, 0, 0))):
+                with self.subTest(shape=shape, strides=strides):
+                    data = np.arange(24, dtype=np.float32)
+                    x = jt.array(data)
+                    y = x._strided_view(shape, strides, 1)
+                    weights = np.arange(y.numel(), dtype=np.float32).reshape(shape) + 1.
+                    grad = jt.grad((y * jt.array(weights)).sum(), x)
+                    if self.use_cuda:
+                        grad.sync()
+                        self.assertEqual(grad.location(), "device")
+                    offsets = np.empty(shape, dtype=np.int64)
+                    for index in np.ndindex(shape):
+                        offsets[index] = 1 + sum(i * s for i, s in zip(index, strides))
+                    expected = np.zeros_like(data)
+                    np.add.at(expected, offsets, weights)
+                    np.testing.assert_array_equal(y.numpy(), data[offsets])
+                    np.testing.assert_array_equal(grad.numpy(), expected)
+
     def test_transposed_input_grad_fp32_fp64_complex64(self):
         with jt.flag_scope(use_cuda=self.use_cuda):
             for dtype in ("float32", "float64"):
