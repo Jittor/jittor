@@ -126,6 +126,33 @@ class TestRootExportsAreDeclared(unittest.TestCase):
         exec("from jittor import *", {}, namespace)
         self.assertEqual(set(namespace) - {"__builtins__"}, set(jt.__all__))
 
+    def test_compile_and_value_error_exports_keep_their_original_owners(self):
+        from jittor._core import code_compile
+        import jittor_utils
+
+        self.assertIs(jt.JittorValueError, jittor_utils.cc.JittorValueError)
+        self.assertTrue(issubclass(jt.JittorValueError, ValueError))
+        for name in ("compile_code", "compile_cuda_kernel"):
+            self.assertIn(name, jt.__all__)
+            self.assertIs(getattr(jt, name), getattr(code_compile, name))
+        self.assertIn("JittorValueError", jt.__all__)
+
+    def test_root_operators_keep_their_declared_module_owners(self):
+        import importlib
+
+        modules = {
+            "scan_ops": ("affine_scan", "associative_scan", "selective_scan_affine"),
+            "segmented_ops": ("segmented_sum", "segmented_mean", "segmented_min",
+                              "segmented_max", "segmented_softmax"),
+            "tile_contraction_ops": ("grouped_gemm", "tiled_matmul"),
+        }
+        for path, names in modules.items():
+            module = importlib.import_module("jittor.ops." + path)
+            for name in names:
+                with self.subTest(name=name):
+                    self.assertIn(name, jt.__all__)
+                    self.assertIs(getattr(jt, name), getattr(module, name))
+
     def test_stub_export_manifest_matches_runtime(self):
         tree = ast.parse(ROOT_STUB.read_text(encoding="utf-8"))
         assignments = [
