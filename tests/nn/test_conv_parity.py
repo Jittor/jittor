@@ -383,6 +383,24 @@ class TestCudaGradientReproducibility(unittest.TestCase):
             self._bitwise_stable(
                 self._repeat_grads(4, 4, 4, _depthwise_fast_path=False)))
 
+    def test_depthwise_backward_dispatch_respects_the_fast_path_switch(self):
+        from unittest.mock import patch
+        from jittor.nn.modules import depthwise
+
+        with patch.object(depthwise, "depthwise_backward",
+                          wraps=depthwise.depthwise_backward) as backward:
+            fast = self._repeat_grads(4, 4, 4)
+            self.assertEqual(backward.call_count, 5)
+            backward.reset_mock()
+            generic = self._repeat_grads(4, 4, 4, _depthwise_fast_path=False)
+            backward.assert_not_called()
+        for dx, dw in fast + generic:
+            self.assertEqual(dx.shape, (2, 4, 9, 10))
+            self.assertEqual(dw.shape, (4, 1, 3, 3))
+            for grad in (dx, dw):
+                self.assertEqual(grad.dtype, np.float32)
+                self.assertTrue(np.isfinite(grad).all())
+
     def test_depthwise_kernel_agrees_with_the_generic_path(self):
         fast = self._repeat_grads(4, 4, 4)[0]
         generic = self._repeat_grads(4, 4, 4, _depthwise_fast_path=False)[0]
