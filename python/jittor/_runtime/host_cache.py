@@ -831,3 +831,31 @@ def try_host_nonzero_1d_bool(t):
     if out_ver:
         out._jt_host_snap_list = (out.var_ptr, out_ver, nz.reshape(-1).tolist())
     return out
+
+
+def try_index_from_view(var):
+    """Read a scalar index from a small, contiguous integer storage owner.
+
+    Only actual views with the same storage version can borrow the owner's
+    snapshot. In particular, a scalar copy or an externally writable storage
+    must still go through the ordinary item path.
+    """
+    if (var.ndim or var.placement_backend not in (1, 2) or not var._is_view()
+            or jt.flags.keep_graph == 2 or jt.core._state_capture_active()):
+        return None
+    parent = var._storage_view_base_object()
+    if (parent is None or parent.ndim != 1 or parent.dtype != var.dtype
+            or _dtype_name(var.dtype) not in ("int32", "int64")
+            or not parent._storage_is_contiguous()):
+        return None
+    limit = _MAX_ITER_ELEMS_ACL if var.placement_backend == 2 else _MAX_ITER_ELEMS_CUDA
+    if not 0 < parent.numel() <= limit:
+        return None
+    owner = parent._step_guarded_storage_version()
+    if not owner or var._host_cache_version()[1:] != owner[1:]:
+        return None
+    index = var._storage_offset() - parent._storage_offset()
+    if not 0 <= index < parent.numel():
+        return None
+    values = _get_parent_snap_list(parent, allow_sync=True)
+    return values[index] if values is not None else None

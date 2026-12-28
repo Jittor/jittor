@@ -41,6 +41,12 @@ def new(x, *args):
 
 
 def __index__(x):
+    if x.placement_backend in (1, 2):
+        from jittor._runtime.host_cache import try_index_from_view
+
+        index = try_index_from_view(x)
+        if index is not None:
+            return index
     return int(x.item())
 
 
