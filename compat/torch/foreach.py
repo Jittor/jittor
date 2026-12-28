@@ -641,10 +641,12 @@ def _foreach_norm(self, ord=2, dtype=None):
         if req_dt is not None and src_dt in _MT_NORM_DTYPES and req_dt not in _MT_NORM_DTYPES:
             raise RuntimeError("_foreach_norm expects a real floating point dtype for real inputs")
         if t.numel() == 0 and (ord < 0 or ord == float("inf")):
-            raise RuntimeError(
-                f"_foreach_norm cannot compute the {ord} norm on an empty tensor "
-                "because the operation does not have an identity"
-            )
+            from .grad import _empty_shard_has_peers
+            if not _empty_shard_has_peers(t):
+                raise RuntimeError(
+                    f"_foreach_norm cannot compute the {ord} norm on an empty tensor "
+                    "because the operation does not have an identity"
+                )
         if req_dt is not None:
             if src_dt in _MT_NORM_DTYPES and req_dt in _MT_NORM_DTYPES:
                 if (src_dt, req_dt) not in _FOREACH_NORM_SAFE_CONVERT:
@@ -714,7 +716,11 @@ def _foreach_norm(self, ord=2, dtype=None):
     out = []
     for t in items:
         x = t.to(dtype) if dtype is not None else t
-        if hasattr(torch_mod, "linalg") and hasattr(torch_mod.linalg, "vector_norm"):
+        if (ord < 0 or ord == float("inf")) and not x.numel():
+            # Validation above established a nonempty global parameter.
+            zero = x.abs().sum()
+            out.append(zero + float("inf") if ord < 0 else zero)
+        elif hasattr(torch_mod, "linalg") and hasattr(torch_mod.linalg, "vector_norm"):
             out.append(torch_mod.linalg.vector_norm(x.reshape(-1), ord=ord))
         else:
             out.append(torch_mod.norm(x, p=ord))

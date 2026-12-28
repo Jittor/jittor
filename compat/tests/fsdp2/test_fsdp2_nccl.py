@@ -248,6 +248,26 @@ class TestFSDP2Nccl(unittest.TestCase):
             np.testing.assert_allclose(entry.shard.full_tensor().numpy(), expected[entry.name],
                                        rtol=2e-5, atol=2e-5)
 
+    @jt.flag_scope(use_cuda=1, use_parallel_op_compiler=0, backend_fallback="error")
+    def test_mesh_norm_keeps_ranks_with_no_local_piece(self):
+        from types import SimpleNamespace
+
+        import torch
+        from jittor.compat.fsdp2.dtensor import init_device_mesh
+        from jittor.compat.torch.grad import _get_total_norm_device
+
+        group = init_device_mesh("cuda", (int(jt.world_size),)).get_group()
+        # A one-element parameter starts in the first rank's flat shard.
+        value = torch.tensor([12.], device="cuda")
+        piece = value if int(jt.rank) == 0 else value[:0]
+        object.__setattr__(piece, "_fsdp_norm_group", group)
+        object.__setattr__(piece, "_jittor_fsdp2_entry", SimpleNamespace(numel=1))
+        for order in (math.inf, -math.inf, -2.):
+            total = _get_total_norm_device([piece], order, shard_reduce=True)
+            self.assertAlmostEqual(float(total.item()), 12., places=5)
+            total = torch.nn.utils.get_total_norm([piece], order)
+            self.assertAlmostEqual(float(total.item()), 12., places=5)
+
     @jt.flag_scope(use_cuda=1, use_parallel_op_compiler=0)
     def test_mesh_norm_combines_groups_without_replicating(self):
         from jittor.compat.fsdp2.dtensor import init_device_mesh

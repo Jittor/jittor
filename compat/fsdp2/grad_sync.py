@@ -6,6 +6,7 @@ from jittor.distributed.fsdp.gradients import (
     _sync_sharded_grads_from_full_grads as _native_sync_sharded_grads)
 
 import jittor as jt
+from jittor._core.dtypes import dtype_name as _dtype_name
 
 from . import common, shard
 from ..diagnostics import EXPECTED, swallowed
@@ -164,6 +165,14 @@ def _local_grad_from_visible_full(state, entry, full_grad):
         int(entry.shard_numel)))
 
 
+def _mark_norm_group(grad, state, entry):
+    object.__setattr__(grad, "_fsdp_norm_group", getattr(state, "shard_group", None))
+    # A user buffer or a slice copied from a visible full gradient may not
+    # carry the native FSDP entry. Keep only the global size on empty ranks.
+    if getattr(entry, "shard_numel", None) == 0:
+        object.__setattr__(grad, "_fsdp_norm_numel", entry.numel)
+
+
 def _sync_visible_full_grads_to_optimizer(opt):
     for pg in getattr(opt, "param_groups", []):
         params = list(pg.get("params", []))
@@ -188,7 +197,7 @@ def _sync_visible_full_grads_to_optimizer(opt):
             if isinstance(existing, jt.Var) and list(existing.shape) == list(local.shape):
                 existing.update(local)
                 local = existing
-            object.__setattr__(local, "_fsdp_norm_group", getattr(state, "shard_group", None))
+            _mark_norm_group(local, state, entry)
             grads[i] = local
             entry.last_grad = local
             object.__setattr__(entry.shard, "_torch_grad", local)
@@ -554,7 +563,7 @@ def fill_fsdp_optimizer_grads_from_grad_map(optimizers, grad_by_id, *,
                     stored = existing.stop_grad()
                 else:
                     stored = grad.stop_grad()
-                object.__setattr__(stored, "_fsdp_norm_group", getattr(state, "shard_group", None))
+                _mark_norm_group(stored, state, entry)
                 grads_list[i] = stored
                 object.__setattr__(param, "_torch_grad", stored)
                 object.__setattr__(entry.shard, "_torch_grad", stored)
@@ -579,9 +588,15 @@ def _reduce_foreach_norms(items, norms, ord):
             # coerce another tensor's result to the first one's dtype/device.
             norm = norms[index]
             groups.setdefault((group, norm.device, norm.dtype), []).append(index)
-    for (group, device, _), indices in groups.items():
+    for (group, device, dtype), indices in groups.items():
         p = float(ord)
         values = jt.concat([norms[i].reshape((1,)) for i in indices])
+        # A representable FP16 norm can overflow when squared. Accumulate
+        # shard powers and sums in FP32 and round only the final norm.
+        output_dtype = _dtype_name(dtype)
+        narrow = output_dtype in ("float16", "bfloat16")
+        if narrow:
+            values = values.cast("float32")
         if group._get_backend_name() in ("nccl", "hccl"):
             values = values.cuda(jt.current_device())
         if abs(p) == float("inf"):
@@ -590,6 +605,8 @@ def _reduce_foreach_norms(items, norms, ord):
             values = group._all_reduce(values, "sum")
         else:
             values = group._all_reduce(values ** p, "sum") ** (1 / p)
+        if narrow:
+            values = values.cast(output_dtype)
         values = values.to(device)
         for offset, index in enumerate(indices):
             norms[index] = values[offset].reshape(norms[index].shape)

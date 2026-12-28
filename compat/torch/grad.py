@@ -172,6 +172,14 @@ class _GradDecoratorCtx:
 
 
 
+def _empty_shard_has_peers(grad):
+    """A flat parameter may be nonempty globally but absent on this rank."""
+    group = getattr(grad, "_fsdp_norm_group", None)
+    entry = getattr(grad, "_jittor_fsdp2_entry", None)
+    size = getattr(grad, "_fsdp_norm_numel", getattr(entry, "numel", 0))
+    return size > 0 and group is not None and group.size() > 1
+
+
 def _reduce_norm_group(value, how, group):
     if group is None or group.size() == 1:
         return value
@@ -227,16 +235,11 @@ def _get_total_norm_device(grads, norm_type=2.0, error_if_nonfinite=False,
         norms = [_get_total_norm_device(values, norm_type, False,
                                        shard_reduce=group if group is not None else False)
                  for group, values in groups.items()]
-        values = jt.concat([norm.reshape((1,)) for norm in norms])
-        p = float(norm_type)
-        if p == float("inf"):
-            total = values.max()
-        elif p == float("-inf"):
-            total = values.min()
-        elif p == 0:
-            total = values.sum()
-        else:
-            total = (values ** p).sum() ** (1 / p)
+        # Each mesh already returned a norm in its output dtype. Reuse
+        # ordinary accumulation and placement rules instead of squaring
+        # FP16 scalars in place. Zero-order results are counts to add.
+        order = 1.0 if float(norm_type) == 0.0 else norm_type
+        total = norms[0] if len(norms) == 1 else _get_total_norm_device(norms, order)
         if error_if_nonfinite and not _math.isfinite(float(total.item())):
             raise RuntimeError("The total norm for gradients is non-finite")
         return total
@@ -249,10 +252,14 @@ def _get_total_norm_device(grads, norm_type=2.0, error_if_nonfinite=False,
         return _collectives._reduce_scalar(value, how)
     p = float(norm_type)
     if p < 0.0 and any(int(g.numel()) == 0 for g in grads):
-        raise RuntimeError(
-            "linalg.vector_norm cannot compute the %s norm on an empty tensor "
-            "because the operation does not have an identity" % norm_type
-        )
+        if not shard_reduce or any(not g.numel() and not _empty_shard_has_peers(g) for g in grads):
+            raise RuntimeError(
+                "linalg.vector_norm cannot compute the %s norm on an empty tensor "
+                "because the operation does not have an identity" % norm_type
+            )
+        # Infinity contributes zero to a negative power sum and is neutral
+        # for a minimum. All ranks must participate in the same collective.
+        grads = [g if g.numel() else (g.abs().sum() + float("inf")).reshape((1,)) for g in grads]
     real_dtypes = {
         "float64" if name == "complex128" else "float32" if name == "complex64" else name
         for name in (_jittor_dtype_name(g.dtype) for g in grads)
