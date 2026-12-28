@@ -3,22 +3,20 @@
 Its own module because it is its own family: a dozen in-place initialisers that
 share one assignment helper and nothing else with the rest of the nn surface.
 """
-from jittor._core.dtypes import dtype_name as _jittor_dtype_name
-from jittor._core.var import device_scope_like
+import types
+from numbers import Number
+from types import MappingProxyType
 
 import jittor as jt
-
-from ..context import registry_for
-from ..fidelity import Fidelity, register_api_bindings
-from ...diagnostics import EXPECTED, swallowed
-
-
-import types as _types_init
-import jittor as _jt2
-from jittor.init.scaling import _kaiming_uniform_
-from ..context import get_install_context
-from types import MappingProxyType
 import jittor.init as _native_init
+from jittor._core.dtypes import dtype_name as _jittor_dtype_name
+from jittor._core.var import device_scope_like
+from jittor.init.scaling import _kaiming_uniform_
+
+from ...diagnostics import EXPECTED, swallowed
+from ..context import get_install_context, registry_for
+from ..fidelity import Fidelity, register_api_bindings
+
 
 _NATIVE_INITIALIZERS = MappingProxyType({
     name: getattr(_native_init, name)
@@ -54,7 +52,7 @@ def _assign(tensor, value):
 
 
 def _not_var(t):
-    return not isinstance(t, _jt2.Var)
+    return not isinstance(t, jt.Var)
 
 
 def _initialization_dtype(tensor):
@@ -65,12 +63,22 @@ def _initialization_dtype(tensor):
     return dtype, "float32" if dtype in ("float16", "bfloat16") else dtype
 
 
+def _meta_random_values(tensor, generator):
+    from .factories import _validate_meta_generator
+    _validate_meta_generator(get_install_context(jt).target_namespace, generator)
+    # The writeback owner records a metadata-only self-copy. Returning early
+    # from the initializer itself would miss alias and version bookkeeping.
+    return tensor
+
+
 def _normal_values(tensor, mean=0.0, std=1.0, generator=None):
     """Shared draw/validation owner; callers retain their in-place policy."""
     mean, std = float(mean), float(std)
     if not std >= 0:
         raise RuntimeError("normal expects std >= 0.0")
     dtype, compute_dtype = _initialization_dtype(tensor)
+    if getattr(tensor, "_is_meta", False):
+        return _meta_random_values(tensor, generator)
     target = get_install_context(jt).target_namespace
     # Factories own generator validation, device placement and native draws.
     with jt.no_grad():
@@ -88,6 +96,9 @@ def normal_(tensor, mean=0.0, std=1.0, generator=None):
 def _uniform_values(tensor, a=0.0, b=1.0, generator=None):
     """Sample with target dtype/device, before the caller writes any storage."""
     a, b = float(a), float(b)
+    if getattr(tensor, "_is_meta", False):
+        # Torch checks bounds inside the data kernel, which meta never runs.
+        return _meta_random_values(tensor, generator)
     dtype, compute_dtype = _initialization_dtype(tensor)
     target = get_install_context(jt).target_namespace
     limits = target.finfo(tensor.dtype)
@@ -138,9 +149,21 @@ def uniform_(tensor, a=0.0, b=1.0, generator=None, *, low=None, high=None):
     return _assign(tensor, _uniform_values(tensor, a, b, generator))
 
 
+def _fill(tensor, value):
+    if _not_var(tensor):
+        return tensor
+    if getattr(tensor, "_is_meta", False):
+        if not isinstance(value, (Number, jt.Var)):
+            raise TypeError("fill_ expects a number or a scalar tensor")
+        if isinstance(value, jt.Var) and value.ndim:
+            raise RuntimeError("fill_ expects a scalar tensor")
+        return _assign(tensor, tensor)
+    with device_scope_like(tensor):
+        return _assign(tensor, jt.full(tensor.shape, value, dtype=tensor.dtype))
+
+
 def zeros_(tensor):
-    if _not_var(tensor): return tensor
-    return _assign(tensor, _jt2.zeros(tensor.shape, tensor.dtype))
+    return _fill(tensor, 0)
 
 
 def kaiming_uniform_(tensor, a=0, mode='fan_in',
@@ -161,8 +184,7 @@ def kaiming_uniform_(tensor, a=0, mode='fan_in',
 
 
 def ones_(tensor):
-    if _not_var(tensor): return tensor
-    return _assign(tensor, _jt2.ones(tensor.shape, tensor.dtype))
+    return _fill(tensor, 1)
 
 
 def constant_(tensor, val=0.0, *, value=None):
@@ -170,8 +192,7 @@ def constant_(tensor, val=0.0, *, value=None):
         if val != 0.0 and val != value:
             raise TypeError("constant_ received conflicting values for val and value")
         val = value
-    if _not_var(tensor): return tensor
-    return _assign(tensor, _jt2.ones(tensor.shape, tensor.dtype) * val)
+    return _fill(tensor, val)
 
 
 def _cody_erf_or_erfc(x, complementary=False):
@@ -298,6 +319,12 @@ def trunc_normal_(tensor, mean=0.0, std=1.0, a=-2.0, b=2.0, generator=None):
     sqrt2 = _math.sqrt(2.0)
     low_u = _math.erf((float(a) - float(mean)) / (float(std) * sqrt2))
     high_u = _math.erf((float(b) - float(mean)) / (float(std) * sqrt2))
+    if getattr(tensor, "_is_meta", False):
+        # Preserve all five in-place writes without allocating or sampling
+        # a host array proportional to the (possibly enormous) meta shape.
+        with jt.no_grad():
+            uniform_(tensor, low_u, high_u, generator)
+            return tensor.erfinv_().mul_(float(std) * sqrt2).add_(float(mean)).clamp_(a, b)
     if generator is not None and hasattr(generator, "_rng"):
         u = generator._rng.uniform(low_u, high_u, size=tuple(int(d) for d in tensor.shape))
     elif generator is not None and hasattr(generator, "initial_seed"):
@@ -308,7 +335,7 @@ def trunc_normal_(tensor, mean=0.0, std=1.0, a=-2.0, b=2.0, generator=None):
     z = _erfinv_np(u) * sqrt2
     x = _np.clip(z * float(std) + float(mean), float(a), float(b))
     with device_scope_like(tensor):
-        src = _jt2.array(x, dtype="float64").cast(_jittor_dtype_name(tensor.dtype))
+        src = jt.array(x, dtype="float64").cast(_jittor_dtype_name(tensor.dtype))
     return _assign(tensor, src)
 
 
@@ -401,7 +428,7 @@ def _sparse(tensor, sparsity, std=0.01, generator=None):
     return tensor
 
 
-class _GuardedInit(_types_init.ModuleType):
+class _GuardedInit(types.ModuleType):
     _protected = set()
 
     def __reduce__(self):
@@ -419,8 +446,11 @@ class _GuardedInit(_types_init.ModuleType):
         object.__setattr__(self, key, value)
 
 
-def kaiming_normal_(tensor, *args, **kwargs):
-    return _native_initializer('kaiming_normal_', tensor, *args, **kwargs)
+def kaiming_normal_(tensor, a=0, mode="fan_in", nonlinearity="leaky_relu", generator=None):
+    if not getattr(tensor, "_is_meta", False):
+        return _native_initializer("kaiming_normal_", tensor, a, mode, nonlinearity, generator)
+    from jittor.init._fan import calculate_std
+    return normal_(tensor, 0.0, calculate_std(tensor, mode, nonlinearity, a), generator)
 
 
 def gauss_(tensor, *args, **kwargs):
@@ -428,7 +458,7 @@ def gauss_(tensor, *args, **kwargs):
 
 
 def xavier_uniform_(tensor, gain=1.0, generator=None):
-    if generator is None:
+    if generator is None and not getattr(tensor, "_is_meta", False):
         return _native_initializer('xavier_uniform_', tensor, gain)
     # Native xavier_uniform_ has no generator parameter. Its distribution is
     # uniform(-bound, bound) with bound = gain * sqrt(6 / (fan_in + fan_out));
@@ -447,7 +477,7 @@ def xavier_gauss_(tensor, *args, **kwargs):
 
 
 def xavier_normal_(tensor, gain=1.0, generator=None):
-    if generator is None:
+    if generator is None and not getattr(tensor, "_is_meta", False):
         # jittor's xavier_normal implementation is named xavier_gauss_; native
         # jittor.init has no xavier_normal_ symbol.
         return _native_initializer('xavier_gauss_', tensor, gain)
@@ -484,15 +514,11 @@ def _install_init_aliases(registry=None):
     _modules = _registry.module_map
     _tensor_type = _registry.target_namespace.Var
     _target_nn = _registry.target_namespace.nn
-    import jittor.init as _native_init
-    import jittor as _jt2
-    import types as _types_init
-    _init = _types_init.ModuleType("torch.nn.init")
+    _init = types.ModuleType("torch.nn.init")
     _init.__package__ = "torch.nn"
     for _name, _value in vars(_native_init).items():
         if not _name.startswith("__"):
             setattr(_init, _name, _value)
-    from jittor.init.scaling import _kaiming_uniform_
     # Torch-style in-place initializers. uniform_/normal_ use the factory RNG
     # owner; remaining initializer limitations are registered below.
 
