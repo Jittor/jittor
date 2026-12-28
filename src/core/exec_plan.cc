@@ -16,11 +16,21 @@
 #include "ops/reduce_op.h"
 #include "runtime/graph_capture.h"
 #include "runtime/submission_pipeline.h"
+#include "runtime/profiler/step_trace.h"
+#include "runtime/profiler/memory_history.h"
+#include "core/var_holder.h"
+#include "core/graph.h"
+#include "mem/swap.h"
 
 namespace jittor {
 
 // Defined by the executor / fuser / runner, read here.
 DECLARE_FLAG(int, gopt_disable);
+DECLARE_FLAG(int, trace_py_var);
+DECLARE_FLAG(int, use_threading);
+DECLARE_FLAG(int, reuse_dying_inputs);
+DECLARE_FLAG(int, profiler_enable);
+DECLARE_FLAG(int, profile_memory_enable);
 DECLARE_FLAG(int, keep_graph);
 DECLARE_FLAG(int, fuse_op_limit);
 DECLARE_FLAG(int, fuse_scalar_chains);
@@ -434,20 +444,20 @@ struct ExecPlanCache {
     }
 
     // Exact LRU promotion after a candidate has been fully verified.
-    void promote_if_resident(const CachedExecPlan* plan_ptr) {
-        if (!plan_ptr) return;
+    bool promote_if_resident(const CachedExecPlan* plan_ptr) {
+        if (!plan_ptr) return false;
         std::lock_guard<std::mutex> lock(mu);
         const size_t cap = buckets.size();
-        if (!cap) return;
+        if (!cap) return false;
         const uint64_t h = plan_ptr->hash;
         const size_t mask = cap - 1;
         size_t pos = (size_t)h & mask;
         for (;;) {
             const Bucket& b = buckets[pos];
-            if (b.idx == kEmpty) return;
+            if (b.idx == kEmpty) return false;
             if (b.hash == h && entries[b.idx].plan.get() == plan_ptr) {
                 touch_unlocked(b.idx);
-                return;
+                return true;
             }
             pos = (pos + 1) & mask;
         }
@@ -687,6 +697,122 @@ static inline uint64_t compute_quick_plan_hash(const ExecPlan& plan, int64 tt) n
     h *= 0xc6a4a7935bd1e995ULL;
     h ^= h >> 47;
     return h ? h : 1ULL;
+}
+
+// A direct-mapped front end to the existing plan cache. A slot is a weak
+// hint, never a second owner of the plan, kernel or graph. For dense unary
+// chains the wiring is implicit and we can compare all planning inputs inline.
+// All other graphs require the full streaming verifier, including aliasing,
+// sibling order, shape classes and id order.
+struct MicroGraphKey {
+    static constexpr size_t max_ops = 8, max_vars = 24;
+    PlanHeader header;
+    int device = -1;
+    bool chain = false;
+    struct ChainNode {
+        uint32_t op_flags, var_flags;
+        int matmul, cudnn;
+        uint32_t dtype;
+        uint8_t rank, holder, backward, pad;
+    };
+    ChainNode nodes[max_ops] = {};
+
+    bool operator==(const MicroGraphKey& b) const noexcept {
+        return header == b.header && device == b.device
+            && chain == b.chain
+            && (!chain || !std::memcmp(nodes, b.nodes, header.op_num * sizeof(ChainNode)));
+    }
+};
+
+struct MicroGraphCache {
+    MicroGraphKey key;
+    std::weak_ptr<CachedExecPlan> plan;
+
+    static MicroGraphCache& slot(size_t n) {
+        static thread_local MicroGraphCache slots[MicroGraphKey::max_ops];
+        return slots[n - 1];
+    }
+};
+
+std::atomic<int64> micro_hits{0}, micro_misses{0}, micro_bypasses{0};
+
+static bool micro_graph_key(const ExecPlan& plan, MicroGraphKey& key) {
+    if (plan.all_vars.empty() || plan.all_vars.size() > MicroGraphKey::max_vars
+            || plan.op_outputs.size() != plan.all_vars.size()
+            || plan.op_inputs.size() > MicroGraphKey::max_vars
+            || save_mem || check_graph || use_threading || trace_py_var || V_ON(1)
+            || reuse_dying_inputs == 2 || profiler_enable || profile_memory_enable
+            || memory_history_mode.load(std::memory_order_relaxed)
+            || step_trace_active() || graph_capture_active() || state_capture_active()
+            || runtime_submission_pipeline().step_readout_depth
+            || (plan.backend != BackendId::Cpu && plan.backend != BackendId::Cuda))
+        return false;
+    key.device = plan.all_vars[0]->device_id;
+    key.chain = plan.start_var_num == 1 && plan.op_inputs.size() == (size_t)plan.op_num
+        && plan.all_vars.size() == (size_t)plan.op_num;
+    auto valid = [&](Var* v) {
+        if (v->device_id != key.device || v->is_meta || v->capture_owners
+                || v->has_dynamic_shape() || v->flag(VarFlags::_is_swapped)
+                || v->flag(VarFlags::_execution_failed) || v->flag(VarFlags::_kept)
+                || v->flag(VarFlags::_host_resident) || v->flag(VarFlags::_capture_dynamic_input)
+                || v->flags.get(NodeFlags::_fetch) || v->loop_options
+                || (v->placement.explicit_backend && (v->placement.device.backend != plan.backend
+                    || (plan.backend != BackendId::Cpu && v->placement.device.index != key.device))))
+            return false;
+        // Avoid scanning unbounded external fan-out just to decide eligibility.
+        if (v->_outputs.size() >= 16) return false;
+        for (auto& e : v->_inputs) if (e.is_control()) return false;
+        for (auto& e : v->_outputs) if (e.index < 0) return false;
+        return true;
+    };
+    for (Var* v : plan.all_vars) if (!valid(v)) return false;
+    size_t external = 0;
+    for (auto& edge : plan.op_inputs) {
+        if (edge.second < 0) return false;
+        Var* v = edge.first;
+        if (v->tflag == plan.stamp) continue;
+        // Keep the verifier's external alias map entirely inline.
+        if (++external > PlanScratch::FastExtVarMap::kSmallCap
+                || !valid(v) || !v->is_finished() || !v->mem_ptr || !v->allocator
+                || v->allocator->is_cuda() != (plan.backend == BackendId::Cuda)
+                || (plan.backend == BackendId::Cuda && v->allocator->device() != key.device))
+            return false;
+    }
+    for (int i = 0; i < plan.op_num; ++i) {
+        Op* op = plan.ops[i];
+        if (op->fusion_role() != FusionRole::kFusible || op->is_meta()
+                || op->needs_shape_reinfer() || op->has_unresolved_storage_layout()
+                || op->flag(OpFlags::_vary_shape) || op->flag(OpFlags::_has_vary_input)
+                || op->flag(OpFlags::_manual_device) || op->flag(OpFlags::_must_stay_pending)
+                || op->flag(OpFlags::_no_input_storage) || op->flag(OpFlags::_has_gopt)
+                || op->flags.get(NodeFlags::_fetch)
+                || op->execution_backend_for(plan.backend) != plan.backend
+                || op->_outputs.size() != 1 || op->_outputs.front().index < 0
+                || op->_outputs.front().node->tflag != plan.stamp)
+            return false;
+        if (!key.chain) continue;
+        // Root-first, strictly descending producer ids, one output at slot
+        // zero, and no side readers. With num > 16 none of the scalar, tiny
+        // sibling or reduction shape predicates can apply.
+        Var* out = plan.all_vars[i];
+        if (op->type() != OpType::element || op->_inputs.size() != 1
+                || op->_outputs.front().node != out || plan.var_producer[i].first != op
+                || plan.var_producer[i].second || out->num <= kTinyVarNumel
+                || out->_outputs.size() != size_t(i != 0)
+                || (i && (out->_outputs.front().node != plan.ops[i-1]
+                    || op->id >= plan.ops[i-1]->id))
+                || (i+1 < plan.op_num ? op->input(0) != plan.all_vars[i+1]
+                                      : op->input(0)->tflag == plan.stamp)) {
+            key.chain = false;
+            continue;
+        }
+        key.nodes[i] = {op->flags.get(NodeFlags::_node_order_low, NodeBits::_node_order_nbits),
+            out->flag(VarFlags::_force_fuse, VarFlags::_end - VarFlags::_force_fuse),
+            op->float32_precision.matmul, op->float32_precision.cudnn,
+            out->dtype().data, uint8_t(out->shape.size()), uint8_t(out->holder != nullptr),
+            uint8_t(out->liveness.backward.active()), 0};
+    }
+    return true;
 }
 
 struct PlanScratchCleanup {
@@ -1783,7 +1909,15 @@ vector<int64> exec_plan_cache_stats() {
     };
 }
 
+vector<int64> micro_graph_cache_stats() {
+    return {micro_hits.load(std::memory_order_relaxed), micro_misses.load(std::memory_order_relaxed),
+            micro_bypasses.load(std::memory_order_relaxed)};
+}
+
 void exec_plan_cache_clear() {
+    micro_hits.store(0, std::memory_order_relaxed);
+    micro_misses.store(0, std::memory_order_relaxed);
+    micro_bypasses.store(0, std::memory_order_relaxed);
     ExecPlanCache::instance().clear();
     fused_kernel_cache_clear();
     prepared_code_entry_cache_clear();
@@ -1874,7 +2008,7 @@ void build_exec_plan(vector<Var*>& vars, bool weak_sync, ExecPlan& plan) {
 }
 
 void build_exec_plan(vector<Var*>& vars, bool weak_sync, ExecPlan& plan,
-                     VarPtrBatch& planning_hold) {
+                     VarPtrBatch& planning_hold, bool static_inputs) {
     plan.clear();
     std::lock_guard<GraphMutationMutex> graph_guard(graph_mutation_mutex());
     auto& scratch = plan.scratch;
@@ -2065,14 +2199,29 @@ void build_exec_plan(vector<Var*>& vars, bool weak_sync, ExecPlan& plan,
     bool plan_cache_eligible = exec_plan_cache_enable.load(std::memory_order_relaxed) && !keep_graph
         && !graph_capture_recording && !V_ON(100) && !V_ON(1000)
         && (size_t)op_num <= kMaxPlanCacheOps && (size_t)var_num <= kMaxPlanCacheVars;
+    if (!plan_cache_eligible) micro_bypasses.fetch_add(1, std::memory_order_relaxed);
     bool plan_cache_admit = false;
     bool edges_prebuilt = false;
     uint64_t plan_quick_hash = 0;
     uint64_t plan_key_hash = 0;
     if (plan_cache_eligible) {
         auto& cache = ExecPlanCache::instance();
-        plan_quick_hash = compute_quick_plan_hash(plan, tt);
         const bool uniform_backend = !explicit_tensor_placement_made.load(std::memory_order_relaxed);
+        MicroGraphKey micro_key;
+        auto& hdr_prefix = micro_key.header;
+        hdr_prefix.op_num = (uint32_t)op_num;
+        hdr_prefix.var_num = (uint32_t)var_num;
+        hdr_prefix.start_var_num = (uint32_t)plan.start_var_num;
+        hdr_prefix.op_inputs_size = (uint32_t)plan.op_inputs.size();
+        hdr_prefix.op_outputs_size = (uint32_t)plan.op_outputs.size();
+        hdr_prefix.fuse_op_limit = fuse_op_limit;
+        hdr_prefix.fuse_scalar_chains = fuse_scalar_chains;
+        hdr_prefix.fuse_tiny_op_limit = fuse_tiny_op_limit;
+        hdr_prefix.fuse_op_hard_limit = fuse_op_hard_limit;
+        hdr_prefix.fuse_into_reduce = fuse_into_reduce;
+        hdr_prefix.backend = (uint8_t)plan.backend;
+        hdr_prefix.uniform_backend = uniform_backend ? 1 : 0;
+        MicroGraphCache* slot = nullptr;
         auto finish_plan_hit = [&](shared_ptr<CachedExecPlan> hit) {
             // Reserve every output vector BEFORE mutating any live Var flags
             // or incrementing `g_plan_hits`: if any allocation throws, live
@@ -2091,27 +2240,42 @@ void build_exec_plan(vector<Var*>& vars, bool weak_sync, ExecPlan& plan,
                 all_vars[vi]->set_flag(VarFlags::_force_fuse, 0);
             for (int vi : hit->set_fused_before_vars)
                 all_vars[vi]->set_flag(VarFlags::_fused_before, 1);
+            if (slot) {
+                slot->key = micro_key;
+                slot->plan = hit;
+            }
             plan.cached_plan = std::move(hit);
             g_plan_hits.fetch_add(1, std::memory_order_relaxed);
         };
+
+        if (static_inputs && op_num <= (int)MicroGraphKey::max_ops
+                && micro_graph_key(plan, micro_key)) {
+            slot = &MicroGraphCache::slot(op_num);
+            if (slot->key == micro_key) try {
+                auto hit = slot->plan.lock();
+                if (hit && (micro_key.chain || verify_cached_plan_direct(plan, tt, uniform_backend, *hit))
+                        && cache.promote_if_resident(hit.get())) {
+                    slot = nullptr; // Already installed.
+                    finish_plan_hit(std::move(hit));
+                    micro_hits.fetch_add(1, std::memory_order_relaxed);
+                    g_plan_direct_hits.fetch_add(1, std::memory_order_relaxed);
+                    return;
+                }
+            } catch (const std::bad_alloc&) {
+                // A nested batch can have fresh scratch even on a warm slot.
+                // The general path already handles scratch allocation failure.
+                slot = nullptr;
+            }
+            micro_misses.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            micro_bypasses.fetch_add(1, std::memory_order_relaxed);
+        }
+        plan_quick_hash = compute_quick_plan_hash(plan, tt);
 
         // Fast direct verification path: when `resident_bloom` indicates a
         // resident quick_hash, verify the candidate(s) directly in place with
         // zero full-key vector construction, zero full-key hashing, and zero whole-vector comparisons.
         if (cache.bloom_may_contain(plan_quick_hash)) {
-            PlanHeader hdr_prefix;
-            hdr_prefix.op_num = (uint32_t)op_num;
-            hdr_prefix.var_num = (uint32_t)var_num;
-            hdr_prefix.start_var_num = (uint32_t)plan.start_var_num;
-            hdr_prefix.op_inputs_size = (uint32_t)plan.op_inputs.size();
-            hdr_prefix.op_outputs_size = (uint32_t)plan.op_outputs.size();
-            hdr_prefix.fuse_op_limit = fuse_op_limit;
-            hdr_prefix.fuse_scalar_chains = fuse_scalar_chains;
-            hdr_prefix.fuse_tiny_op_limit = fuse_tiny_op_limit;
-            hdr_prefix.fuse_op_hard_limit = fuse_op_hard_limit;
-            hdr_prefix.fuse_into_reduce = fuse_into_reduce;
-            hdr_prefix.backend = (uint8_t)plan.backend;
-            hdr_prefix.uniform_backend = uniform_backend ? 1 : 0;
             shared_ptr<CachedExecPlan> cands[ExecPlanCache::kMaxQuickCand];
             const size_t n_cand = cache.lookup_quick_candidates(
                 plan_quick_hash, hdr_prefix, cands);

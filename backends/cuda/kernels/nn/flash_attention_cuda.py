@@ -1247,7 +1247,7 @@ static void jt_bf16_mma_fa2_d64(
 
 @lru_cache(maxsize=128)
 def _bf16_mma_fa2_wide_header(head_dim, sk, is_causal, seq_major_out, aligned_qkv=True,
-                              group_size=1, window_size=0):
+                              group_size=1, window_size=0, return_stats=False):
     """High-throughput SM80+ BF16 TensorCore FA2 for wide head_dim (128, 256, 512).
 
     BM=32, BN=64, 2D warp grid (2 warps on M=16 x WD warps on D/N):
@@ -1361,7 +1361,7 @@ __device__ __forceinline__ uint4 jt_bf16_fa2_ld8(const __nv_bfloat16* ptr) {
         pg_11 = "cg + 1 < Lk"
 
     if sk == 1:
-        extra_params = ""
+        extra_params = ", float* __restrict__ LSE" if return_stats else ""
         bh_sk_decls = "const int bh = bh_sk;"
         split_bounds = """
     const int t_start = base_t_start;
@@ -1369,9 +1369,17 @@ __device__ __forceinline__ uint4 jt_bf16_fa2_ld8(const __nv_bfloat16* ptr) {
     const int t_full_start = max(t_start, min(t_end, full_lo));
     const int t_full_end = max(t_full_start, min(t_end, full_hi));"""
         empty_split_exit = ""
+        stats_store = """
+    if (wd == 0 && (lane & 3) == 0) {
+        const float lse0 = (l_sum[0] > 0.0f) ? (m_scaled[0] * 0.6931471805599453f + logf(l_sum[0])) : -INFINITY;
+        const float lse1 = (l_sum[1] > 0.0f) ? (m_scaled[1] * 0.6931471805599453f + logf(l_sum[1])) : -INFINITY;
+        const long long base_lse = (long long)bh * Lq;
+        if (r0 < Lq) LSE[base_lse + r0] = lse0;
+        if (r1 < Lq) LSE[base_lse + r1] = lse1;
+    }""" if return_stats else ""
         epilogue = f"""
     const float inv0 = (l_sum[0] > 0.0f) ? (1.0f / l_sum[0]) : 0.0f;
-    const float inv1 = (l_sum[1] > 0.0f) ? (1.0f / l_sum[1]) : 0.0f;
+    const float inv1 = (l_sum[1] > 0.0f) ? (1.0f / l_sum[1]) : 0.0f;{stats_store}
     #pragma unroll
     for (int dc = 0; dc < D_CHUNKS; ++dc) {{
         int o_base = dc * ({v_nt_per_warp} * 2);
@@ -1726,10 +1734,12 @@ static void jt_bf16_mma_fa2_d{head_dim}(
             #pragma unroll
             for (int j = 0; j < {n_sreg}; ++j) {{
                 int col_local = wd * {s_cols_per_warp} + j * 8 + col_in_tile;
-                float p00 = jt_bf16_fa2_exp2f(fmaf(s_reg[j][0], scale_log2e, neg_m0));
-                float p01 = jt_bf16_fa2_exp2f(fmaf(s_reg[j][1], scale_log2e, neg_m0));
-                float p10 = jt_bf16_fa2_exp2f(fmaf(s_reg[j][2], scale_log2e, neg_m1));
-                float p11 = jt_bf16_fa2_exp2f(fmaf(s_reg[j][3], scale_log2e, neg_m1));
+                // Match the rounded scaled maximum. An FMA can leave a large
+                // positive residual even when all logits are identical.
+                float p00 = jt_bf16_fa2_exp2f(__fmul_rn(s_reg[j][0], scale_log2e) + neg_m0);
+                float p01 = jt_bf16_fa2_exp2f(__fmul_rn(s_reg[j][1], scale_log2e) + neg_m0);
+                float p10 = jt_bf16_fa2_exp2f(__fmul_rn(s_reg[j][2], scale_log2e) + neg_m1);
+                float p11 = jt_bf16_fa2_exp2f(__fmul_rn(s_reg[j][3], scale_log2e) + neg_m1);
                 psum[0] += p00 + p01;
                 psum[1] += p10 + p11;
                 int cc = col_local >> 3;
@@ -1746,10 +1756,10 @@ static void jt_bf16_mma_fa2_d{head_dim}(
             for (int j = 0; j < {n_sreg}; ++j) {{
                 int col_local = wd * {s_cols_per_warp} + j * 8 + col_in_tile;
                 int cg = k0 + col_local;
-                float p00 = ({pg_00}) ? jt_bf16_fa2_exp2f(fmaf(s_reg[j][0], scale_log2e, neg_m0)) : 0.0f;
-                float p01 = ({pg_01}) ? jt_bf16_fa2_exp2f(fmaf(s_reg[j][1], scale_log2e, neg_m0)) : 0.0f;
-                float p10 = ({pg_10}) ? jt_bf16_fa2_exp2f(fmaf(s_reg[j][2], scale_log2e, neg_m1)) : 0.0f;
-                float p11 = ({pg_11}) ? jt_bf16_fa2_exp2f(fmaf(s_reg[j][3], scale_log2e, neg_m1)) : 0.0f;
+                float p00 = ({pg_00}) ? jt_bf16_fa2_exp2f(__fmul_rn(s_reg[j][0], scale_log2e) + neg_m0) : 0.0f;
+                float p01 = ({pg_01}) ? jt_bf16_fa2_exp2f(__fmul_rn(s_reg[j][1], scale_log2e) + neg_m0) : 0.0f;
+                float p10 = ({pg_10}) ? jt_bf16_fa2_exp2f(__fmul_rn(s_reg[j][2], scale_log2e) + neg_m1) : 0.0f;
+                float p11 = ({pg_11}) ? jt_bf16_fa2_exp2f(__fmul_rn(s_reg[j][3], scale_log2e) + neg_m1) : 0.0f;
                 psum[0] += p00 + p01;
                 psum[1] += p10 + p11;
                 int cc = col_local >> 3;
@@ -1873,6 +1883,101 @@ def _bf16_mma_fa2_supports(
 _bf16_mma_fa2_d64_supports = _bf16_mma_fa2_supports
 
 
+_BF16_NANO = jt.NanoString("bfloat16")
+_F32_NANO = jt.NanoString("float32")
+_WIDE_FWD_STATS_CACHE = {}
+
+
+@lru_cache(maxsize=256)
+def _bf16_mma_fa2_wide_src(
+        d, bh, q_blocks, sk_wide, threads, smem_bytes, aligned_qkv,
+        qo, qs0, qs1, qs2, ko, ks0, ks1, ks2, vo, vs0, vs1, vs2,
+        h, lq, lk, scale_log2e, return_stats=False):
+    suffix = "" if aligned_qkv else "LL"
+    smem_cfg = (
+        f"static bool jt_fa2_smem_cfg = false;\n"
+        f"if (!jt_fa2_smem_cfg) {{\n"
+        f"    cudaFuncSetAttribute(jittor::jt_bf16_mma_fa2_d{d}, "
+        f"cudaFuncAttributeMaxDynamicSharedMemorySize, {smem_bytes});\n"
+        f"    jt_fa2_smem_cfg = true;\n"
+        f"}}\n"
+    ) if smem_bytes > 49152 else ""
+    if sk_wide == 1:
+        extra_out = ", out1_p" if return_stats else ""
+        return (
+            f"{smem_cfg}"
+            f"jittor::jt_bf16_mma_fa2_d{d}<<<{bh * q_blocks}u, {threads}, {smem_bytes}>>>("
+            f"in0_p + {qo}, {qs0}{suffix}, {qs1}{suffix}, {qs2}{suffix}, "
+            f"in1_p + {ko}, {ks0}{suffix}, {ks1}{suffix}, {ks2}{suffix}, "
+            f"in2_p + {vo}, {vs0}{suffix}, {vs1}{suffix}, {vs2}{suffix}, "
+            f"out0_p{extra_out}, {h}, {lq}, {lk}, {scale_log2e!r}f);\n"
+            f"CHECK(cudaGetLastError() == cudaSuccess);\n"
+        )
+    return (
+        f"{smem_cfg}"
+        f"jittor::jt_bf16_mma_fa2_d{d}<<<{bh * sk_wide * q_blocks}u, {threads}, {smem_bytes}>>>("
+        f"in0_p + {qo}, {qs0}{suffix}, {qs1}{suffix}, {qs2}{suffix}, "
+        f"in1_p + {ko}, {ks0}{suffix}, {ks1}{suffix}, {ks2}{suffix}, "
+        f"in2_p + {vo}, {vs0}{suffix}, {vs1}{suffix}, {vs2}{suffix}, "
+        f"out0_p, out1_p, out2_p, {h}, {lq}, {lk}, {scale_log2e!r}f);\n"
+        f"jittor::jt_bf16_fa2_combine_d{d}<<<{bh * lq}u, 128>>>("
+        f"out1_p, out2_p, out0_p, {bh}, {h}, {lq});\n"
+        f"CHECK(cudaGetLastError() == cudaSuccess);\n"
+    )
+
+
+def _bf16_mma_fa2_wide_forward_with_stats(
+        query, key, value, scale, is_causal, q_seq, k_seq, v_seq):
+    """Fast SM80/SM89 BF16 wide-D FA2 forward returning (out, natural_log_lse) for training.
+
+    ``query, key, value`` are already 16-byte aligned physical tensors:
+    ``[b, s, h, d]`` when the corresponding ``*_seq`` flag is True, else ``[b, h, s, d]``.
+    ``out`` matches ``query.shape`` and ``stats`` is dense FP32 ``[b, h, lq, 1]``.
+    """
+    q_shape = query.shape
+    k_shape = key.shape
+    if q_seq:
+        b, lq, h, d = q_shape
+    else:
+        b, h, lq, d = q_shape
+    if k_seq:
+        _, lk, kh, _ = k_shape
+    else:
+        _, kh, lk, _ = k_shape
+    scale_f = float(scale)
+    ckey = (d, b, h, kh, lq, lk, scale_f, bool(is_causal), bool(q_seq), bool(k_seq), bool(v_seq))
+    cached = _WIDE_FWD_STATS_CACHE.get(ckey)
+    if cached is not None:
+        header, src, stats_shape = cached
+    else:
+        qs0, qs1, qs2 = (lq * h * d, d, h * d) if q_seq else (h * lq * d, lq * d, d)
+        ks0, ks1, ks2 = (lk * kh * d, d, kh * d) if k_seq else (kh * lk * d, lk * d, d)
+        vs0, vs1, vs2 = (lk * kh * d, d, kh * d) if v_seq else (kh * lk * d, lk * d, d)
+        q_blocks = (lq + 31) // 32
+        bh = b * h
+        threads = 256 if d == 512 else 128
+        smem_bytes = (32 * d + 2 * 64 * 64 + 32 * 64) * 2
+        scale_log2e = scale_f * 1.4426950408889634
+        header = _bf16_mma_fa2_wide_header(
+            d, 1, bool(is_causal), bool(q_seq), aligned_qkv=True,
+            group_size=h // kh, window_size=0, return_stats=True)
+        src = _bf16_mma_fa2_wide_src(
+            d, bh, q_blocks, 1, threads, smem_bytes, True,
+            0, qs0, qs1, qs2, 0, ks0, ks1, ks2, 0, vs0, vs1, vs2,
+            h, lq, lk, scale_log2e, return_stats=True)
+        stats_shape = (b, h, lq, 1)
+        if len(_WIDE_FWD_STATS_CACHE) < 256:
+            _WIDE_FWD_STATS_CACHE[ckey] = (header, src, stats_shape)
+    out, stats = jt.code(
+        [q_shape, stats_shape],
+        [_BF16_NANO, _F32_NANO],
+        [query, key, value],
+        cuda_header=header,
+        cuda_src=src,
+    )
+    return out, stats
+
+
 def _bf16_mma_fa2_cuda(
         query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False,
         scale=None, enable_gqa=False, **kwargs):
@@ -1937,46 +2042,20 @@ def _bf16_mma_fa2_cuda(
         for r in (qr, kr, vr):
             r.__dict__.pop("_jt_packed_4d_views", None)
         aligned_qkv = _layouts_aligned(layouts)
-        suffix = "" if aligned_qkv else "LL"
         q_blocks = (lq + 31) // 32
         bh = b * h
         sk_wide = 2 if (bh * q_blocks < 96 and lk >= 256) else 1
         threads = 256 if d == 512 else 128
         smem_bytes = (32 * d + 2 * 64 * 64 + 32 * 64) * 2
-        smem_cfg = (
-            f"static bool jt_fa2_smem_cfg = false;\n"
-            f"if (!jt_fa2_smem_cfg) {{\n"
-            f"    cudaFuncSetAttribute(jittor::jt_bf16_mma_fa2_d{d}, "
-            f"cudaFuncAttributeMaxDynamicSharedMemorySize, {smem_bytes});\n"
-            f"    jt_fa2_smem_cfg = true;\n"
-            f"}}\n"
-        ) if smem_bytes > 49152 else ""
         header = _bf16_mma_fa2_wide_header(
             d, sk_wide, bool(is_causal), seq_major_out, aligned_qkv=aligned_qkv,
             group_size=group_size, window_size=window_size)
+        src = _bf16_mma_fa2_wide_src(
+            d, bh, q_blocks, sk_wide, threads, smem_bytes, aligned_qkv,
+            qo, *qs[:3], ko, *ks[:3], vo, *vs[:3], h, lq, lk, scale_log2e)
         if sk_wide == 1:
-            src = (
-                f"{smem_cfg}"
-                f"jittor::jt_bf16_mma_fa2_d{d}<<<{bh * q_blocks}u, {threads}, {smem_bytes}>>>("
-                f"in0_p + {qo}, {qs[0]}{suffix}, {qs[1]}{suffix}, {qs[2]}{suffix}, "
-                f"in1_p + {ko}, {ks[0]}{suffix}, {ks[1]}{suffix}, {ks[2]}{suffix}, "
-                f"in2_p + {vo}, {vs[0]}{suffix}, {vs[1]}{suffix}, {vs[2]}{suffix}, "
-                f"out0_p, {h}, {lq}, {lk}, {scale_log2e!r}f);\n"
-                f"CHECK(cudaGetLastError() == cudaSuccess);\n"
-            )
             out = jt.code(out_shape, "bfloat16", [qr, kr, vr], cuda_header=header, cuda_src=src).stop_grad()
         else:
-            src = (
-                f"{smem_cfg}"
-                f"jittor::jt_bf16_mma_fa2_d{d}<<<{bh * sk_wide * q_blocks}u, {threads}, {smem_bytes}>>>("
-                f"in0_p + {qo}, {qs[0]}{suffix}, {qs[1]}{suffix}, {qs[2]}{suffix}, "
-                f"in1_p + {ko}, {ks[0]}{suffix}, {ks[1]}{suffix}, {ks[2]}{suffix}, "
-                f"in2_p + {vo}, {vs[0]}{suffix}, {vs[1]}{suffix}, {vs[2]}{suffix}, "
-                f"out0_p, out1_p, out2_p, {h}, {lq}, {lk}, {scale_log2e!r}f);\n"
-                f"jittor::jt_bf16_fa2_combine_d{d}<<<{bh * lq}u, 128>>>("
-                f"out1_p, out2_p, out0_p, {bh}, {h}, {lq});\n"
-                f"CHECK(cudaGetLastError() == cudaSuccess);\n"
-            )
             out, _, _ = jt.code(
                 [out_shape, (bh, sk_wide, lq, d), (bh, sk_wide, lq)],
                 ["bfloat16", "float32", "float32"],

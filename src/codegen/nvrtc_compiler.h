@@ -43,6 +43,7 @@ struct NvrtcInputBinding {
     bool is_scalar = false;
     uint32_t stride_mask = 0;
     int transpose_op_idx = -1;
+    bool before_transform = false;
 };
 
 struct NvrtcOutputBinding {
@@ -58,6 +59,12 @@ struct NvrtcScalarArrayBinding {
 
 struct NvrtcKernelPlan {
     int rank = 0;
+    // The first of up to four sibling reductions, or a single reindex.
+    int transform_op = -1;
+    int reduction_count = 0;
+    bool reduction = false;
+    bool column_write_through = false;
+    bool tiled_reindex = false;
     bool any_strided = false;
     bool fixed_coordinates = false;
     int vec_width = 1;

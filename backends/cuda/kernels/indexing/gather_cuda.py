@@ -13,35 +13,107 @@ _PENDING_LAST_DIM_GATHER = {}
 _PENDING_LAST_DIM_GATHER_MAX = 16
 
 
+_TORCH_INDEX_BOUNDS_HEADER = r"""
+#include <stdint.h>
+#include <stdio.h>
+#include "helper_cuda.h"
+#include "ops/composite/index_bounds.h"
+
+template <typename IdxT>
+__global__ __launch_bounds__(256) static void jt_validate_torch_idx_k(
+    const IdxT* __restrict__ inp,
+    IdxT* __restrict__ outp,
+    int64_t numel,
+    int64_t size,
+    int orig_dim,
+    bool check_upper,
+    jittor::IndexFault* fault
+) {
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t i = idx; i < numel; i += stride) {
+        const IdxT raw = inp[i];
+        const int64_t v = static_cast<int64_t>(raw);
+        if (v < 0 || (check_upper && v >= size)) {
+            const unsigned mask = __activemask();
+            if (fault && (threadIdx.x & 31) == __ffs(mask) - 1) {
+                if (atomicCAS(&fault->claimed, 0, 1) == 0) {
+                    fault->index = v;
+                    fault->size = size;
+                    __threadfence_system();
+                    atomicExch(&fault->dim, orig_dim);
+                    __threadfence_system();
+                } else {
+                    for (int spin = 0; spin < 4096; ++spin)
+                        if (atomicAdd(&fault->dim, 0) >= 0) break;
+                }
+            } else if (!fault) {
+                printf("[jittor] index %lld is out of bounds for dimension %d "
+                       "with size %lld\n", (long long)v, orig_dim, (long long)size);
+            }
+            __syncwarp(mask);
+            __trap();
+        }
+        if (i == 0) outp[0] = raw;
+    }
+}
+"""
+
+_TORCH_INDEX_BOUNDS_SRC = """
+const int64_t numel = (int64_t)data.at("numel");
+const int64_t size = (int64_t)data.at("size");
+const int orig_dim = (int)data.at("dim");
+if (numel <= 0) return;
+const int threads = 256;
+const int blocks = (int)std::min<int64_t>((numel + threads - 1) / threads, 65535);
+jittor::IndexFault* fault = jittor::device_index_fault();
+jt_validate_torch_idx_k<in0_type><<<blocks, threads>>>(
+    in0_p, out0_p, numel, size, orig_dim, data.at("check_upper") != 0, fault);
+checkCudaErrors(cudaGetLastError());
+"""
+
+
+def _run_torch_bounds_kernel(ic, size, dim, check_upper=True):
+    out = jt.code(
+        (1,),
+        ic.dtype,
+        [ic],
+        data={"numel": int(ic.numel()), "size": int(size), "dim": int(dim),
+              "check_upper": int(check_upper)},
+        cuda_header=_TORCH_INDEX_BOUNDS_HEADER,
+        cuda_src=_TORCH_INDEX_BOUNDS_SRC,
+        backend="cuda",
+    ).stop_grad()
+    if jt.flags.keep_graph == 2:
+        from jittor._runtime.step_capture import _remember_pure_code
+        out = _remember_pure_code(out)
+    return out
+
+
+def _fusion_bounds_inputs(idx1, size1, strict1, idx2, size2, strict2, *, check_upper=True):
+    # The fused forward bypasses both gathers, including masked positions.
+    # Validate their compact index tables as data dependencies of the launch.
+    guards = []
+    if strict1:
+        guards.append(_run_torch_bounds_kernel(idx1, size1, 2, check_upper))
+    if strict2 and not (strict1 and size1 == size2 and idx1.var_ptr == idx2.var_ptr):
+        guards.append(_run_torch_bounds_kernel(idx2, size2, 2, check_upper))
+    return guards
+
+
 def lookup_pending_last_dim_gather(var):
     """Recover the native gather inputs for relative-bias softmax fusion."""
     if not _PENDING_LAST_DIM_GATHER or var.is_finished:
         return None
     entry = _PENDING_LAST_DIM_GATHER.get(var.var_ptr)
-    if entry is None:
+    if entry is None or var._producer_op() != "fast_gather":
         return None
-    versions, original_index = entry
-    # A strict Torch gather can be wrapped by the index-version check.
-    source = var
-    # The output tape also has a scheduling input from Tapes. Its first
-    # input is the data edge, followed here through the two wrapper tapes.
-    for _ in range(2):
-        if source._producer_op() != "tape":
-            break
-        inputs = source._inputs()
-        if not inputs:
-            return None
-        source = inputs[0]
-    if source._producer_op() != "fast_gather":
-        return None
-    operands = source._inputs()
+    operands = var._inputs()
     if len(operands) != 2:
         return None
     x, index = operands
-    if original_index is not None:
-        index = original_index
-    if versions != (var.id, var._saved_storage_version(),
-                    x._saved_storage_version(), index._saved_storage_version()):
+    if entry[:4] != (var.id, var._saved_storage_version(),
+                     x._saved_storage_version(), index._saved_storage_version()):
         return None
     shape = tuple(index.shape)
     rows, cols = shape[-2:]
@@ -504,77 +576,8 @@ def _match_pending_log_softmax_gather(x, dim, index):
     return (src, need_grad)
 
 
-_GATHER_BOUNDS_CHECK_HEADER = _GATHER_FAULT_HEADER + r"""
-
-template <typename IdxT>
-__global__ __launch_bounds__(256) static void jt_validate_gather_idx_k(
-    const IdxT* __restrict__ inp,
-    IdxT* __restrict__ outp,
-    int64_t numel,
-    int64_t C,
-    int orig_dim,
-    jittor::IndexFault* fault
-) {
-    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
-    for (int64_t i = idx; i < numel; i += stride) {
-        const IdxT raw = inp[i];
-        const int64_t t = static_cast<int64_t>(raw);
-        if (t < 0 || t >= C) {
-            jt_gather_trap_oob(t, C, orig_dim, fault);
-        }
-        outp[i] = raw;
-    }
-}
-"""
-
-_GATHER_BOUNDS_CHECK_SRC = """
-const int64_t numel = (int64_t)data.at("numel");
-const int64_t C = (int64_t)data.at("C");
-const int orig_dim = (int)data.at("dim");
-if (numel <= 0) return;
-const int threads = 256;
-const int blocks = (int)std::min<int64_t>((numel + threads - 1) / threads, 65535);
-jittor::IndexFault* fault = jittor::device_index_fault();
-jt_validate_gather_idx_k<in0_type><<<blocks, threads>>>(
-    in0_p, out0_p, numel, C, orig_dim, fault);
-checkCudaErrors(cudaGetLastError());
-"""
-
-
-class _AssertIndexVersionOnGrad(jt.Function):
-    """Preserve original gather-index storage-version checks when bounds validation copies indices."""
-
-    def __init__(self, idx_orig):
-        self._idx_ver_checks = _collect_saved_version_checks(idx_orig)
-
-    def execute(self, y):
-        return y
-
-    def grad(self, grad_out):
-        _assert_saved_versions_intact(self._idx_ver_checks)
-        return grad_out
-
-
 def _is_torch_tensor(v):
     return isinstance(v, jt.Var) and type(v) is not jt.Var
-
-
-def _validate_torch_gather_idx(index, c, dim):
-    ic = index if index._storage_is_contiguous() else index.contiguous()
-    out = jt.code(
-        ic.shape,
-        ic.dtype,
-        [ic],
-        data={"numel": int(ic.numel()), "C": int(c), "dim": int(dim)},
-        cuda_header=_GATHER_BOUNDS_CHECK_HEADER,
-        cuda_src=_GATHER_BOUNDS_CHECK_SRC,
-        backend="cuda",
-    ).stop_grad()
-    if jt.flags.keep_graph == 2:
-        from jittor._runtime.step_capture import _remember_pure_code
-        out = _remember_pure_code(out)
-    return out
 
 
 def _is_pending_log_softmax_gather_cuda(x, dim, index):
@@ -594,21 +597,6 @@ def _is_pending_log_softmax_gather_cuda(x, dim, index):
     return src is not None
 
 
-def _is_torch_cuda_gather_bounds_target(x, dim, index):
-    if not (_is_torch_tensor(x) and isinstance(index, jt.Var)):
-        return False
-    if x.ndim < 1 or index.ndim != x.ndim or dim < 0 or dim >= x.ndim:
-        return False
-    if _dtype_name(index.dtype) not in ("int64", "int32"):
-        return False
-    if int(index.numel()) <= 0:
-        return False
-    if (x.placement_backend != 1 or index.placement_backend != 1
-            or x.device_id != index.device_id):
-        return False
-    return True
-
-
 def _attention_gather(x, dim, index):
     return (not jt.flags.amp_reg and isinstance(x, jt.Var) and isinstance(index, jt.Var)
             and x.ndim == index.ndim == 3 and dim == 2 and _dtype_name(x.dtype) == "float32"
@@ -623,8 +611,6 @@ def _supports_gather_cuda(x, dim, index):
     if dim < 0:
         dim += x.ndim
     if _is_pending_log_softmax_gather_cuda(x, dim, index):
-        return True
-    if _is_torch_cuda_gather_bounds_target(x, dim, index):
         return True
     return _attention_gather(x, dim, index)
 
@@ -683,25 +669,18 @@ def _gather_last_dim_cuda(x, dim, index):
                 cuda_src=_sls_k_fwd_src(dtype_id, 0, threads),
                 backend="cuda",
             ).stop_grad()
-    strict = _is_torch_cuda_gather_bounds_target(x, dim, index)
-    checked = _validate_torch_gather_idx(index, int(x.shape[dim]), dim) if strict else index
-    same_non_dim = all(index.shape[d] == x.shape[d] for d in range(x.ndim) if d != dim)
-    out = _BACKEND_GATHER(x, checked, dim, 0) if same_non_dim else None
-    if out is None:
-        if not strict:
-            return None
-        indexes = [f"i{i}" for i in range(index.ndim)]
-        indexes[dim] = checked
-        out = x.getitem(tuple(indexes))
-    if strict and not jt.flags.no_grad and not x.is_stop_grad() and not out.is_stop_grad():
-        out = _AssertIndexVersionOnGrad(index)(out)
-    if _attention_gather(x, dim, index) and not out.is_finished:
-        # Recover the score matrix from FastGatherOp, never pin it in the registry.
+    from jittor.ops.advanced_indexing import _STRICT_SCATTER_BOUNDS
+    strict = type(x) is not jt.Var
+    out = _BACKEND_GATHER(x, index, dim, _STRICT_SCATTER_BOUNDS if strict else 0)
+    if _attention_gather(x, dim, index) and out is not None and not out.is_finished:
+        # FastGatherOp owns both operands. Holding Python references here
+        # would pin the score matrix after execution.
         if len(_PENDING_LAST_DIM_GATHER) >= _PENDING_LAST_DIM_GATHER_MAX:
             _PENDING_LAST_DIM_GATHER.pop(next(iter(_PENDING_LAST_DIM_GATHER)))
-        versions = (out.id, out._saved_storage_version(),
-                    x._saved_storage_version(), index._saved_storage_version())
-        _PENDING_LAST_DIM_GATHER[out.var_ptr] = (versions, index if strict else None)
+        _PENDING_LAST_DIM_GATHER[out.var_ptr] = (
+            out.id, out._saved_storage_version(),
+            x._saved_storage_version(), index._saved_storage_version(), strict,
+        )
     return out
 
 
@@ -1254,7 +1233,7 @@ def _extract_scaled_gather_term(term, expected_3d_shape, device_id):
         bcast = 1
     else:
         return None
-    return raw, base_idx, bcast, int(transposed), s_mode, float(scale_host), scale_var
+    return raw, base_idx, bcast, int(transposed), s_mode, float(scale_host), scale_var, _PENDING_LAST_DIM_GATHER[cur.var_ptr][4]
 
 
 def _collect_add_leaves(v, leaves, depth=0):
@@ -1421,11 +1400,11 @@ def try_fused_masked_gather_softmax(a):
                     and _dtype_name(base.dtype) == "float32"
                     and tuple(int(d) for d in base.shape) == (B * H, L, L)
                     and base._storage_is_contiguous()):
-                (raw1, idx1, b1, t1, s1_mode, s1_host, s1_var), (raw2, idx2, b2, t2, s2_mode, s2_host, s2_var) = gather_terms
+                (raw1, idx1, b1, t1, s1_mode, s1_host, s1_var, strict1), (raw2, idx2, b2, t2, s2_mode, s2_host, s2_var, strict2) = gather_terms
                 if t1 == 1 and t2 == 0:
-                    (raw1, idx1, b1, t1, s1_mode, s1_host, s1_var), (raw2, idx2, b2, t2, s2_mode, s2_host, s2_var) = (
-                        (raw2, idx2, b2, t2, s2_mode, s2_host, s2_var),
-                        (raw1, idx1, b1, t1, s1_mode, s1_host, s1_var),
+                    (raw1, idx1, b1, t1, s1_mode, s1_host, s1_var, strict1), (raw2, idx2, b2, t2, s2_mode, s2_host, s2_var, strict2) = (
+                        (raw2, idx2, b2, t2, s2_mode, s2_host, s2_var, strict2),
+                        (raw1, idx1, b1, t1, s1_mode, s1_host, s1_var, strict1),
                     )
                 s1_in = s1_var if s1_var is not None else base
                 s2_in = s2_var if s2_var is not None else base
@@ -1437,7 +1416,9 @@ def try_fused_masked_gather_softmax(a):
                 out = jt.code(
                     shape,
                     "float32",
-                    [base, raw1, idx1, raw2, idx2, mask_var, s1_in, s2_in],
+                    [base, raw1, idx1, raw2, idx2, mask_var, s1_in, s2_in]
+                    + _fusion_bounds_inputs(idx1, raw1.shape[-1], strict1,
+                                            idx2, raw2.shape[-1], strict2),
                     data={
                         "H": int(H), "L": int(L),
                         "S1": int(raw1.shape[-1]), "S2": int(raw2.shape[-1]),
@@ -2480,6 +2461,8 @@ def _match_fused_2bmm_gather_masked_softmax_train_impl(a):
     D4 = D // 4
     sub = 8 if D4 <= 8 else (16 if D4 <= 16 else 32)
     # Release consumed provenance entries so matched intermediates do not pin graph vars.
+    strict1 = _PENDING_LAST_DIM_GATHER[int(g1.var_ptr)][4]
+    strict2 = _PENDING_LAST_DIM_GATHER[int(g2.var_ptr)][4]
     _PENDING_LAST_DIM_GATHER.pop(int(g1.var_ptr), None)
     _PENDING_LAST_DIM_GATHER.pop(int(g2.var_ptr), None)
     _PENDING_BMM_NT.pop(int(raw1.var_ptr), None)
@@ -2496,7 +2479,7 @@ def _match_fused_2bmm_gather_masked_softmax_train_impl(a):
     spec = {
         "shape": shape,
         "B": B, "H": H, "BH": BH, "L": L, "D": D, "D4": D4, "sub": sub,
-        "S1": S1, "S2": S2,
+        "S1": S1, "S2": S2, "strict1": strict1, "strict2": strict2,
         "b1_sh": b1_sh, "b2_sh": b2_sh, "ib1": ib1, "ib2": ib2,
         "fuse_c2c": fuse_c2c,
         "s0_mode": s0_mode, "s0_host": s0_host,
@@ -2707,7 +2690,12 @@ def run_fused_2bmm_gather_masked_softmax_fwd(spec, args):
     return jt.code(
         spec["shape"],
         "float32",
-        [A1, B1, idx1, A2, B2, idx2, mask_var, base_in, s0_in, s1_in, s2_in],
+        [A1, B1, idx1, A2, B2, idx2, mask_var, base_in, s0_in, s1_in, s2_in]
+        # The relative-position training kernels and CSR backward check
+        # upper bounds in int64 and omit missing positions (zero gradient).
+        # Reject negative Torch indices before either kernel can wrap them.
+        + _fusion_bounds_inputs(idx1, spec["S1"], spec["strict1"],
+                                idx2, spec["S2"], spec["strict2"], check_upper=False),
         data={
             "H": int(spec["H"]), "L": int(spec["L"]), "D4": int(spec["D4"]),
             "S1": int(spec["S1"]), "S2": int(spec["S2"]),

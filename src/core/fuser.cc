@@ -16,6 +16,8 @@
 #include "core/fused_op.h"
 #include "runtime/graph_capture.h"
 #include "ops/reduce_op.h"
+#include "ops/op_register.h"
+#include <unordered_map>
 #include <algorithm>
 
 namespace jittor {
@@ -166,9 +168,11 @@ void count_fuse(int64_t tt, int start_var_num, const vector<Op*>& ops, const vec
     op_scalar_rank.resize(ops.size());
     vector<int8_t>& op_tiny_numel = work.op_tiny_numel;
     op_tiny_numel.resize(ops.size());
+    int reduction_count = 0;
     for (uint i = 0; i < ops.size(); i++) {
         if (i + 8 < ops.size()) __builtin_prefetch(ops[i + 8]);
         Op* o = ops[i];
+        reduction_count += o->type() == OpType::reduce;
         if (!uniform_backend) op_backend[i] = o->requested_backend();
         char scalar = o->outputs().size() != 0;
         int8_t scalar_rank = -1;
@@ -952,6 +956,110 @@ void count_fuse(int64_t tt, int start_var_num, const vector<Op*>& ops, const vec
                     gm_head[gp] = gm_tail[gp] = -1;
                 }
             }
+        }
+    }
+
+    // Stage 3d. Readers separated by another consumer, or followed by
+    // different epilogues (e.g. a mean lowered to sum/divide), can still
+    // share a pass. Restrict cross-level unions to groups rooted exclusively
+    // at one finished tensor. No other group can reach either candidate,
+    // even indirectly: reject every control or external producer edge.
+    auto has_separate_reductions = [&]() {
+        int first = -1;
+        for (uint i = 0; i < ops.size(); ++i) {
+            if (ops[i]->type() != OpType::reduce) continue;
+            int g = find_father(i);
+            if (first >= 0 && first != g) return true;
+            first = g;
+        }
+        return false;
+    };
+    if (reduction_count >= 2 && (!uniform_backend || execution_target_backend() == BackendId::Cuda)
+        && has_separate_reductions()) {
+        auto& head = work.gm_head;
+        auto& next = work.gm_next;
+        head.assign(ops.size(), -1);
+        next.resize(ops.size());
+        for (uint i = 0; i < ops.size(); ++i) {
+            int g = find_father(i);
+            next[i] = head[g];
+            head[g] = i;
+        }
+        struct RowGroup {
+            ReduceOp* first = nullptr;
+            Var* input = nullptr;
+            int count = 0;
+            int root = -1;
+        };
+        auto inspect = [&](int g, RowGroup& row) {
+            row.root = g;
+            for (int i = head[g]; i >= 0; i = next[i]) {
+                Op* o = ops[i];
+                if (!uniform_backend && op_backend[i] != BackendId::Cuda) return false;
+                if (o->outputs().size() != 1) return false;
+                auto dt = o->output(0)->dtype();
+                if (dt != ns_float32 && dt != ns_float16 && dt != ns_bfloat16) return false;
+                if (o->is_op(op_ids::reduce())) {
+                    auto* r = static_cast<ReduceOp*>(o);
+                    if (r->ns != ns_add && r->ns != ns_mean && r->ns != ns_maximum &&
+                        r->ns != ns_minimum && r->ns != ns_multiply) return false;
+                    if (!row.first) row.first = r;
+                    if (++row.count > 4 || r->reduce_mask != row.first->reduce_mask ||
+                        r->x->shape != row.first->x->shape || r->y->shape != row.first->y->shape)
+                        return false;
+                } else if (!(o->is_op(op_ids::unary()) && o->ns == ns_cast) &&
+                           !(o->is_op(op_ids::binary()) && o->ns == ns_multiply &&
+                             o->input(0) == o->input(1))) return false;
+                for (auto e : o->_inputs) {
+                    Var* v = e.node->var();
+                    if (!v || e.is_control() || v->flag(VarFlags::_stop_fuse)) return false;
+                    if (v->is_finished()) {
+                        if (row.input && row.input != v) return false;
+                        row.input = v;
+                    } else {
+                        Op* p = v->input();
+                        if (!p || p->tflag != tt || find_father(p->batch_index_at(tt)) != g ||
+                            p->type() == OpType::reduce || v->_inputs.size() != 1 ||
+                            v->_inputs.front().is_control()) return false;
+                    }
+                }
+            }
+            Var* v = row.input;
+            if (!row.first || !v || v->num <= 1 || v->shape.size() > 8 ||
+                v->shape != row.first->x->shape || (!is_half(v) && v->dtype() != ns_float32))
+                return false;
+            unsigned mask = row.first->reduce_mask;
+            unsigned prefix = ((1u << v->shape.size()) - 1) ^ mask;
+            return mask && prefix && !(prefix & (prefix + 1));
+        };
+        std::unordered_map<Var*, RowGroup> rows;
+        for (uint i = 0; i < ops.size(); ++i) {
+            if (ops[i]->type() != OpType::reduce) continue;
+            int g = find_father(i);
+            if (head[g] < 0) continue;
+            RowGroup row;
+            bool eligible = inspect(g, row);
+            head[g] = -1;
+            if (!eligible) continue;
+            auto entry = rows.emplace(row.input, row);
+            if (entry.second) continue;
+            auto& prev = entry.first->second;
+            int size = group_size[prev.root] + group_size[g];
+            // Widened half reductions followed by narrowing casts on
+            // different levels would keep both FP32 results live across
+            // the earlier cast. Preserve their original peak allocation.
+            if (is_half(row.input) && prev.first->y->dtype() == ns_float32 &&
+                row.first->y->dtype() == ns_float32 &&
+                fuse_level[prev.first->batch_index_at(tt)] != fuse_level[i]) continue;
+            if (prev.count + row.count > 4 ||
+                prev.first->reduce_mask != row.first->reduce_mask ||
+                prev.first->y->shape != row.first->y->shape ||
+                !edge_fusable(row.input, prev.first, row.first, 0) ||
+                (fuse_op_hard_limit > 0 && size > fuse_op_hard_limit) ||
+                (is_half(row.input) && fuse_op_limit > 0 && size > fuse_op_limit)) continue;
+            father[g] = prev.root;
+            group_size[prev.root] = size;
+            prev.count += row.count;
         }
     }
 

@@ -19,6 +19,12 @@
 namespace jittor {
 
 enum OpType {other=0, element=1, broadcast=2, reduce=3};
+enum class FusionRole : uint8_t { kOpaque = 0, kFusible = 1, kEpilogueFusible = 2 };
+
+// Read the current producer without synchronizing. A leaf has no role (-1).
+// @pyjt(_fusion_role)
+int producer_fusion_role(VarHolder* value);
+
 // Selection belongs to the execution plan / compiler invocation, never to an
 // operator's capability flags. Nested preparation restores its caller's target.
 BackendId execution_target_backend();
@@ -76,6 +82,8 @@ struct Op : Node {
     // `rematerialization_owner`:
     //   bit 0: this op incremented `g_unresolved_layout_ops` in Op::init()
     //   bit 1: the inline disabled-gradient edge below is an unrecorded view
+    //   bit 2: an opaque op explicitly accepts a fused epilogue
+    static constexpr uint8_t kEpilogueFusible = 1u << 2;
     static constexpr uint8_t kTrackedUnresolvedLayout = 1u << 0;
     static constexpr uint8_t kInlineDisabledUnrecorded = 1u << 1;
     uint8_t init_tracking_flags = 0;
@@ -145,6 +153,13 @@ struct Op : Node {
         { return flags.get_bit((int)f, nbits); }
     inline uint type() const { CHECK_EXIST; return flag(OpFlags::_op_type, OpFlags::_op_type_nbits); }
     inline void set_type(OpType t) { CHECK_EXIST; set_flag(OpFlags::_op_type, t, OpFlags::_op_type_nbits); }
+    inline FusionRole fusion_role() const noexcept {
+        if (type() != OpType::other) return FusionRole::kFusible;
+        return (init_tracking_flags & kEpilogueFusible)
+            ? FusionRole::kEpilogueFusible : FusionRole::kOpaque;
+    }
+    // Constructor opt-in only. The op remains an opaque boundary to count_fuse.
+    inline void enable_fused_epilogue() noexcept { init_tracking_flags |= kEpilogueFusible; }
     inline bool has_inline_unrecorded_view_edge() const noexcept {
         return (init_tracking_flags & kInlineDisabledUnrecorded) != 0;
     }

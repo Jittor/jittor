@@ -10,6 +10,7 @@
 #include <set>
 #include <cmath>
 #include <cstring>
+#include <dlfcn.h>
 #include <mutex>
 #include "core/common.h"
 #include "core/op.h"
@@ -344,13 +345,28 @@ namespace jittor
 
     void RmsNormGradOpRunner::executeOp(AclOpRegistry::const_iterator &it)
     {
+        aclTensor *dsum_tensor = inputTensors.size() >= 5 ? inputTensors[4] : nullptr;
+        auto add_dsum_inplace = [&]() {
+            if (!dsum_tensor) return;
+            float one = 1.0f;
+            std::unique_ptr<aclScalar, decltype(&aclDestroyScalar)> alpha(
+                aclCreateScalar(&one, ACL_FLOAT), aclDestroyScalar);
+            CHECK(alpha != nullptr);
+            workspaceSize = 0;
+            executor = nullptr;
+            ret = aclnnAddGetWorkspaceSize(
+                outputTensors[0], dsum_tensor, alpha.get(), outputTensors[0],
+                &workspaceSize, &executor);
+            launch(ret, aclnnAdd, true);
+        };
         if (out_[1]->dtype() == ns_float32)
         {
             ret = aclnnRmsNormGradGetWorkspaceSize(
                 inputTensors[0], inputTensors[1], inputTensors[2], inputTensors[3],
                 outputTensors[0], outputTensors[1], &workspaceSize, &executor);
 
-            launch(ret, aclnnRmsNormGrad, true);
+            launch(ret, aclnnRmsNormGrad, dsum_tensor == nullptr);
+            add_dsum_inplace();
             return;
         }
 
@@ -386,9 +402,227 @@ namespace jittor
         ret = aclnnCastGetWorkspaceSize(
             dgamma_fp32.tensor, get_dtype(dg_var->dtype()), outputTensors[1],
             &workspaceSize, &executor);
-        launch(ret, aclnnCast, true);
+        launch(ret, aclnnCast, dsum_tensor == nullptr);
+        add_dsum_inplace();
 
         return;
+    }
+
+
+    namespace
+    {
+        using AddLayerNormWsFn = aclnnStatus (*)(
+            const aclTensor *, const aclTensor *, const aclTensor *, const aclTensor *,
+            const aclTensor *, double, bool, const aclTensor *, const aclTensor *,
+            const aclTensor *, const aclTensor *, uint64_t *, aclOpExecutor **);
+        using AddLayerNormExecFn = aclnnStatus (*)(void *, uint64_t, aclOpExecutor *, aclrtStream);
+
+        using AddLayerNormGradWsFn = aclnnStatus (*)(
+            const aclTensor *, const aclTensor *, const aclTensor *, const aclTensor *,
+            const aclTensor *, const aclTensor *, const aclTensor *,
+            const aclTensor *, const aclTensor *, const aclTensor *,
+            uint64_t *, aclOpExecutor **);
+        using AddLayerNormGradExecFn = aclnnStatus (*)(void *, uint64_t, aclOpExecutor *, aclrtStream);
+
+        struct AddLayerNormApi
+        {
+            AddLayerNormWsFn fwd_ws = nullptr;
+            AddLayerNormExecFn fwd_exec = nullptr;
+            AddLayerNormGradWsFn bwd_ws = nullptr;
+            AddLayerNormGradExecFn bwd_exec = nullptr;
+        };
+
+        const AddLayerNormApi &add_layer_norm_api()
+        {
+            static const AddLayerNormApi api = []() {
+                AddLayerNormApi a;
+                a.fwd_ws = reinterpret_cast<AddLayerNormWsFn>(
+                    dlsym(RTLD_DEFAULT, "aclnnAddLayerNormGetWorkspaceSize"));
+                a.fwd_exec = reinterpret_cast<AddLayerNormExecFn>(
+                    dlsym(RTLD_DEFAULT, "aclnnAddLayerNorm"));
+                a.bwd_ws = reinterpret_cast<AddLayerNormGradWsFn>(
+                    dlsym(RTLD_DEFAULT, "aclnnAddLayerNormGradGetWorkspaceSize"));
+                a.bwd_exec = reinterpret_cast<AddLayerNormGradExecFn>(
+                    dlsym(RTLD_DEFAULT, "aclnnAddLayerNormGrad"));
+                return a;
+            }();
+            return api;
+        }
+    } // namespace
+
+    AddLayerNormOpRunner::AddLayerNormOpRunner() : BaseOpRunner("LayerNorm")
+    {
+    }
+
+    void AddLayerNormOpRunner::executeOp(AclOpRegistry::const_iterator &it)
+    {
+        // inputs : x1(0), x2(1), gamma(2), beta(3)
+        // outputs: yOut(0), xOut(1), meanOut(2), rstdOut(3)
+        ASSERT(inputTensors.size() == 4 && outputTensors.size() == 4)
+            << "AddLayerNormOpRunner expects 4 inputs and 4 outputs";
+        const auto &api = add_layer_norm_api();
+        const bool try_fused = api.fwd_ws && api.fwd_exec
+            && (std::strncmp(acl_soc_name(), "Ascend310", 9) != 0);
+        if (try_fused)
+        {
+            ret = api.fwd_ws(
+                inputTensors[0], inputTensors[1], inputTensors[2], inputTensors[3],
+                /*biasOptional=*/nullptr, eps, additional_output,
+                outputTensors[0], outputTensors[2], outputTensors[3], outputTensors[1],
+                &workspaceSize, &executor);
+            if (ret == ACL_SUCCESS)
+            {
+                launch(ret, api.fwd_exec, true);
+                return;
+            }
+        }
+        // Portable NPU fallback: xOut = x1 + x2, then LayerNorm(xOut, gamma, beta)
+        float one = 1.0f;
+        std::unique_ptr<aclScalar, decltype(&aclDestroyScalar)> alpha(
+            aclCreateScalar(&one, ACL_FLOAT), aclDestroyScalar);
+        CHECK(alpha != nullptr);
+        workspaceSize = 0;
+        executor = nullptr;
+        ret = aclnnAddGetWorkspaceSize(
+            inputTensors[0], inputTensors[1], alpha.get(), outputTensors[1],
+            &workspaceSize, &executor);
+        launch(ret, aclnnAdd, false);
+        int64_t hidden = in_[2]->shape[0];
+        aclIntArray *norm_shape = aclCreateIntArray(&hidden, 1);
+        ScopedIntArrayGuard norm_guard{norm_shape};
+        workspaceSize = 0;
+        executor = nullptr;
+        ret = aclnnLayerNormGetWorkspaceSize(
+            outputTensors[1], norm_shape, inputTensors[2], inputTensors[3], eps,
+            outputTensors[0], outputTensors[2], outputTensors[3],
+            &workspaceSize, &executor);
+        launch(ret, aclnnLayerNorm, true);
+    }
+
+    AddLayerNormGradOpRunner::AddLayerNormGradOpRunner() : BaseOpRunner("LayerNormBackward")
+    {
+    }
+
+    void AddLayerNormGradOpRunner::executeOp(AclOpRegistry::const_iterator &it)
+    {
+        // inputs : dy(0), x1(1), x2(2), rstd(3), mean(4), gamma(5), [dsum(6)]
+        // outputs: dxOut(0), dgammaOut(1), dbetaOut(2)
+        ASSERT((inputTensors.size() == 6 || inputTensors.size() == 7) && outputTensors.size() == 3)
+            << "AddLayerNormGradOpRunner expects 6 or 7 inputs and 3 outputs";
+        aclTensor *dsum_tensor = inputTensors.size() == 7 ? inputTensors[6] : nullptr;
+        const auto &api = add_layer_norm_api();
+        const bool try_fused = api.bwd_ws && api.bwd_exec
+            && (std::strncmp(acl_soc_name(), "Ascend310", 9) != 0);
+        if (try_fused)
+        {
+            if (out_[1]->dtype() == ns_float32 && out_[2]->dtype() == ns_float32)
+            {
+                ret = api.bwd_ws(
+                    inputTensors[0], inputTensors[1], inputTensors[2],
+                    inputTensors[3], inputTensors[4], inputTensors[5], dsum_tensor,
+                    outputTensors[0], outputTensors[1], outputTensors[2],
+                    &workspaceSize, &executor);
+                if (ret == ACL_SUCCESS)
+                {
+                    launch(ret, api.bwd_exec, true);
+                    return;
+                }
+            }
+            else
+            {
+                // aclnnAddLayerNormGrad writes dgamma/dbeta in FP32 when inputs are fp16/bf16.
+                Var *dg_var = out_[1];
+                const size_t raw_bytes = std::max<size_t>(1, static_cast<size_t>(dg_var->num) * sizeof(float));
+                const size_t aligned_bytes = (raw_bytes + 31u) & ~size_t(31u);
+                const int dev = acl_runtime_current_device();
+                Allocator *alloc = runtime_executor().allocator;
+                if (!alloc || alloc->device() != dev)
+                    alloc = get_allocator(dev, false);
+                INTERNAL_ASSERT(alloc && alloc->device() == dev)
+                    << "AddLayerNormGrad: device scratch allocator unavailable for device " << dev;
+                ScopedDeviceScratch scratch_buf;
+                scratch_buf.init(alloc, aligned_bytes * 2u, "AddLayerNormGrad");
+                void *dg_ptr = scratch_buf.ptr;
+                void *db_ptr = static_cast<char *>(scratch_buf.ptr) + aligned_bytes;
+                ScopedRecycledTensor dg_fp32{&scratch->descriptors, nullptr};
+                ScopedRecycledTensor db_fp32{&scratch->descriptors, nullptr};
+                auto r1 = AcquireAclTensor(
+                    scratch->descriptors, outputShapes[1], dg_ptr,
+                    static_cast<int64_t>(raw_bytes), ACL_FLOAT, &dg_fp32.tensor,
+                    /*use_nchw=*/false, /*storage=*/nullptr);
+                auto r2 = AcquireAclTensor(
+                    scratch->descriptors, outputShapes[2], db_ptr,
+                    static_cast<int64_t>(raw_bytes), ACL_FLOAT, &db_fp32.tensor,
+                    /*use_nchw=*/false, /*storage=*/nullptr);
+                if (r1 == ACL_SUCCESS && r2 == ACL_SUCCESS)
+                {
+                    ret = api.bwd_ws(
+                        inputTensors[0], inputTensors[1], inputTensors[2],
+                        inputTensors[3], inputTensors[4], inputTensors[5], dsum_tensor,
+                        outputTensors[0], dg_fp32.tensor, db_fp32.tensor,
+                        &workspaceSize, &executor);
+                    if (ret == ACL_SUCCESS)
+                    {
+                        launch(ret, api.bwd_exec, false);
+                        workspaceSize = 0; executor = nullptr;
+                        ret = aclnnCastGetWorkspaceSize(
+                            dg_fp32.tensor, get_dtype(out_[1]->dtype()), outputTensors[1],
+                            &workspaceSize, &executor);
+                        launch(ret, aclnnCast, false);
+                        workspaceSize = 0; executor = nullptr;
+                        ret = aclnnCastGetWorkspaceSize(
+                            db_fp32.tensor, get_dtype(out_[2]->dtype()), outputTensors[2],
+                            &workspaceSize, &executor);
+                        launch(ret, aclnnCast, true);
+                        return;
+                    }
+                }
+            }
+        }
+        // Portable NPU fallback: x_sum = x1 + x2 -> aclnnLayerNormBackward (+ dsum)
+        const int dev = acl_runtime_current_device();
+        Allocator *alloc = runtime_executor().allocator;
+        if (!alloc || alloc->device() != dev)
+            alloc = get_allocator(dev, false);
+        INTERNAL_ASSERT(alloc && alloc->device() == dev)
+            << "AddLayerNormGrad fallback: allocator unavailable";
+        ScopedDeviceScratch sum_buf;
+        sum_buf.init(alloc, std::max<size_t>(32, static_cast<size_t>(in_[1]->size)), "AddLayerNormGradSum");
+        ScopedRecycledTensor xsum_t{&scratch->descriptors, nullptr};
+        auto rsum = AcquireAclTensor(
+            scratch->descriptors, inputShapes[1], sum_buf.ptr, in_[1]->size,
+            get_dtype(in_[1]->dtype()), &xsum_t.tensor, false, nullptr);
+        CHECK(rsum == ACL_SUCCESS);
+        float one = 1.0f;
+        std::unique_ptr<aclScalar, decltype(&aclDestroyScalar)> alpha(
+            aclCreateScalar(&one, ACL_FLOAT), aclDestroyScalar);
+        CHECK(alpha != nullptr);
+        workspaceSize = 0; executor = nullptr;
+        ret = aclnnAddGetWorkspaceSize(
+            inputTensors[1], inputTensors[2], alpha.get(), xsum_t.tensor,
+            &workspaceSize, &executor);
+        launch(ret, aclnnAdd, false);
+        int64_t hidden = in_[5]->shape[0];
+        aclIntArray *norm_shape = aclCreateIntArray(&hidden, 1);
+        ScopedIntArrayGuard norm_guard{norm_shape};
+        bool mask_vals[3] = {true, true, true};
+        std::unique_ptr<aclBoolArray, decltype(&aclDestroyBoolArray)> out_mask(
+            aclCreateBoolArray(mask_vals, 3), aclDestroyBoolArray);
+        workspaceSize = 0; executor = nullptr;
+        ret = aclnnLayerNormBackwardGetWorkspaceSize(
+            inputTensors[0], xsum_t.tensor, norm_shape, inputTensors[4], inputTensors[3],
+            inputTensors[5], /*bias=*/nullptr, out_mask.get(),
+            outputTensors[0], outputTensors[1], outputTensors[2],
+            &workspaceSize, &executor);
+        launch(ret, aclnnLayerNormBackward, dsum_tensor == nullptr);
+        if (dsum_tensor)
+        {
+            workspaceSize = 0; executor = nullptr;
+            ret = aclnnAddGetWorkspaceSize(
+                outputTensors[0], dsum_tensor, alpha.get(), outputTensors[0],
+                &workspaceSize, &executor);
+            launch(ret, aclnnAdd, true);
+        }
     }
 
 } // namespace jittor

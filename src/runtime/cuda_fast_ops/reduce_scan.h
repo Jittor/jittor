@@ -7,3 +7,11 @@
 // Included by src/runtime/cuda_fast_ops.h inside
 // `#if defined(IS_CUDA) && !defined(IS_COREX)` and `namespace jittor`.
 #pragma once
+
+// ScanOp::Kind = add, mul, max, min, affine. Dtypes follow the fast
+// reduction convention (float, half, bfloat), then int32, int64, double.
+EXTERN_LIB size_t cuda_scan_workspace(int64_t outer, int64_t length, int64_t inner,
+                           int dtype, int kind);
+EXTERN_LIB void cuda_associative_scan(const void* x, const void* b, void* y, void* scratch,
+                           int64_t outer, int64_t length, int64_t inner,
+                           int dtype, int kind, bool reverse, bool exclusive);

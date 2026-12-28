@@ -1597,6 +1597,7 @@ def test_p1_6_torch_gather_negative_index_rejected_across_all_paths():
         ("plain_2d_nograd", "8192"),
         ("plain_dim0_nograd", "4"),
         ("direct_cuda", "32"),
+        ("direct_cuda_ls", "4096"),
         ("relative_train", "32"),
         ("relative_train_retained", "32"),
         ("relative_nograd", "32"),
@@ -1637,8 +1638,14 @@ def test_p1_6_torch_gather_negative_index_rejected_across_all_paths():
         "elif mode == 'direct_cuda':\n"
         "    from jittor.backends.cuda.kernels.indexing.gather_cuda import _gather_last_dim_cuda\n"
         "    with torch.no_grad():\n"
-        "        x = torch.zeros((2, 32), device='cuda')\n"
-        "        idx = torch.full((2, 1), -1, device='cuda', dtype=torch.long)\n"
+        "        x = torch.zeros((1, 2, 32), device='cuda')\n"
+        "        idx = torch.full((1, 2, 1), -1, device='cuda', dtype=torch.long)\n"
+        "        _gather_last_dim_cuda(x, -1, idx).sync(device_sync=True)\n"
+        "elif mode == 'direct_cuda_ls':\n"
+        "    from jittor.backends.cuda.kernels.indexing.gather_cuda import _gather_last_dim_cuda\n"
+        "    with torch.no_grad():\n"
+        "        x = F.log_softmax(torch.zeros((2, 4096), device='cuda') + 0.0, dim=-1)\n"
+        "        idx = torch.full((2, 2), -1, device='cuda', dtype=torch.long)\n"
         "        _gather_last_dim_cuda(x, -1, idx).sync(device_sync=True)\n"
         "elif mode == 'plain_dim0_nograd':\n"
         "    with torch.no_grad():\n"
@@ -1708,7 +1715,7 @@ def test_p1_6_torch_gather_negative_index_rejected_across_all_paths():
             f"Negative index should have failed for {case}; output={combined!r}"
         )
         assert "UNEXPECTED_SUCCESS" not in proc.stdout
-        axis = 2 if case.startswith("relative_") else (0 if case == "plain_dim0_nograd" else 1)
+        axis = 2 if (case.startswith("relative_") or case == "direct_cuda") else (0 if case == "plain_dim0_nograd" else 1)
         assert f"index -1 is out of bounds for dimension {axis} with size {expected_size}" in combined, (
             f"Expected explicit bounds diagnostic for {case} (size {expected_size}), got:\n{combined}"
         )

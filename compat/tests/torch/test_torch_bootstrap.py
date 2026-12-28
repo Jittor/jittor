@@ -1150,6 +1150,519 @@ class TestTorchBootstrap(unittest.TestCase):
             extensions = scan_extension_dirs(project_root=root)
             self.assertEqual([item.setup_py for item in extensions], [str(root / "setup.py")])
 
+    @unittest.skipUnless(os.name == "posix" and shutil.which("c++"), "requires a POSIX C++ compiler")
+    def test_setuptools_recompiles_after_toolchain_change(self):
+        from jittor.compat.shim import build_extension_dirs
+
+        with tempfile.TemporaryDirectory(dir=_TEST_STATE_ROOT) as directory, \
+                mock.patch.dict(os.environ, JITTOR_TORCH_EXTENSIONS_DIR=directory):
+            root = pathlib.Path(directory) / "project"
+            root.mkdir()
+            (root / "setup.py").write_text(
+                "from setuptools import Extension, setup\n"
+                "setup(name='probe', ext_modules=[Extension('probe', ['probe.cpp'])])\n"
+            )
+            (root / "probe.cpp").write_text('extern "C" int marker() { return MARKER; }\n')
+
+            for value in (41, 73):
+                compiler = pathlib.Path(directory) / f"compiler-{value}"
+                compiler.write_text(f'#!/bin/sh\nexec c++ -DMARKER={value} "$@"\n')
+                compiler.chmod(0o755)
+                env = dict(os.environ, CC=str(compiler), CXX=str(compiler))
+                self.assertEqual(build_extension_dirs([root], env=env), [str(root)])
+                # Load in a fresh process so dlopen cannot return the previous library.
+                output, = root.glob("probe*.so")
+                result = run_python_child([
+                    "-c", "import ctypes, sys; print(ctypes.CDLL(sys.argv[1]).marker())",
+                    str(output),
+                ])
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), str(value))
+                self.assertEqual(build_extension_dirs([root], env=env), [])
+
+    def test_setuptools_recovery_checks_deleted_output_stamp(self):
+        from jittor.compat.shim import build, cpp_extension
+
+        with tempfile.TemporaryDirectory(dir=_TEST_STATE_ROOT) as directory, \
+                mock.patch.dict(os.environ, JITTOR_TORCH_EXTENSIONS_DIR=directory), \
+                mock.patch.object(cpp_extension, "toolchain_signature") as signature, \
+                mock.patch.object(build.subprocess, "run") as run:
+            root = pathlib.Path(directory).resolve() / "project"
+            root.mkdir()
+            (root / "setup.py").touch()
+            _, lib = build._setuptools_build_dirs(root)
+            cached = lib / "pkg" / "probe.so"
+            cached.parent.mkdir(parents=True)
+            cached.write_bytes(b"old binary")
+            output = root / "pkg" / "probe.so"
+            signature.return_value = {"cc_path": "old"}
+            output.parent.mkdir()
+            run.side_effect = lambda *args, **kwargs: shutil.copyfile(cached, output)
+            # Start with a verified mapping and toolchain for the cached library.
+            self.assertEqual(build.build_extension_dirs([root]), [str(root)])
+            output.unlink()
+
+            # Only build-lib and the out-of-tree stamp survived cleanup.
+            self.assertEqual(build.build_extension_dirs([root]), [str(root)])
+            self.assertNotIn("--force", run.call_args.args[0])
+            output.unlink()
+            # A contradictory destination stamp must override incremental recovery.
+            signature.return_value = {"cc_path": "other"}
+            cpp_extension.write_toolchain_stamp(output)
+            signature.return_value = {"cc_path": "old"}
+            self.assertEqual(build.build_extension_dirs([root]), [str(root)])
+            self.assertIn("--force", run.call_args.args[0])
+            output.unlink()
+            signature.return_value = {"cc_path": "new"}
+            self.assertEqual(build.build_extension_dirs([root]), [str(root)])
+            self.assertIn("--force", run.call_args.args[0])
+
+            # Custom BuildExtension manages its own cached output and objects.
+            output.unlink()
+            cpp_extension.write_toolchain_stamp(cached)
+            self.assertEqual(build.build_extension_dirs([root]), [str(root)])
+            self.assertNotIn("--force", run.call_args.args[0])
+
+    def test_setuptools_restore_remapped_package_dir(self):
+        from jittor.compat.shim import build, cpp_extension
+
+        with tempfile.TemporaryDirectory(dir=_TEST_STATE_ROOT) as directory, \
+                mock.patch.dict(os.environ, JITTOR_TORCH_EXTENSIONS_DIR=directory), \
+                mock.patch.object(cpp_extension, "toolchain_signature") as signature, \
+                mock.patch.object(build.subprocess, "run") as run:
+            root = pathlib.Path(directory).resolve() / "project"
+            root.mkdir()
+            (root / "setup.py").touch()
+            _, lib = build._setuptools_build_dirs(root)
+            cached = lib / "pkg" / "probe.so"
+            output = root / "bindings" / "native" / "probe.so"
+
+            def build_ext(cmd, **kwargs):
+                # Model package_dir={"pkg": "bindings/native"} and setuptools'
+                # timestamp-only reuse of build-lib on an in-place restore.
+                cached.parent.mkdir(parents=True, exist_ok=True)
+                output.parent.mkdir(parents=True, exist_ok=True)
+                if not cached.exists() or "--force" in cmd:
+                    cached.write_text(signature.return_value["cc_path"])
+                shutil.copyfile(cached, output)
+
+            run.side_effect = build_ext
+            signature.return_value = {"cc_path": "old"}
+            self.assertEqual(build.build_extension_dirs([root]), [str(root)])
+            output.unlink()
+            self.assertEqual(build.build_extension_dirs([root]), [str(root)])
+            self.assertNotIn("--force", run.call_args.args[0])
+            output.unlink()
+            signature.return_value = {"cc_path": "new"}
+            self.assertEqual(build.build_extension_dirs([root]), [str(root)])
+            self.assertEqual(output.read_text(), "new")
+            self.assertEqual(build.build_extension_dirs([root]), [])
+
+            # A later switch to BuildExtension supersedes the recorded copy.
+            output.unlink()
+            cpp_extension.write_toolchain_stamp(cached)
+            signature.return_value = {"cc_path": "other"}
+            self.assertEqual(build.build_extension_dirs([root]), [str(root)])
+            self.assertNotIn("--force", run.call_args.args[0])
+
+    def test_setuptools_restores_one_missing_inplace_extension(self):
+        from jittor.compat.shim import build, cpp_extension
+
+        with tempfile.TemporaryDirectory(dir=_TEST_STATE_ROOT) as directory, \
+                mock.patch.dict(os.environ, JITTOR_TORCH_EXTENSIONS_DIR=directory), \
+                mock.patch.object(cpp_extension, "toolchain_signature", return_value={}), \
+                mock.patch.object(build.subprocess, "run") as run:
+            root = pathlib.Path(directory).resolve() / "project"
+            root.mkdir()
+            (root / "setup.py").touch()
+            _, lib = build._setuptools_build_dirs(root)
+            packages = ["first", "second"]
+
+            def build_ext(cmd, **kwargs):
+                self.assertNotIn("--force", cmd)
+                for pkg in packages:
+                    cached = lib / pkg / "probe.so"
+                    output = root / "src" / pkg / "probe.so"
+                    cached.parent.mkdir(parents=True, exist_ok=True)
+                    output.parent.mkdir(parents=True, exist_ok=True)
+                    if not cached.exists():
+                        cached.write_text(pkg)
+                    shutil.copyfile(cached, output)
+
+            run.side_effect = build_ext
+            unrelated = root / "probe.so"
+            unrelated.write_text("unrelated")
+            self.assertEqual(build.build_extension_dirs([root]), [str(root)])
+            unrelated.unlink()
+            self.assertEqual(build.build_extension_dirs([root]), [])
+
+            first = root / "src" / "first" / "probe.so"
+            first.unlink()
+            self.assertEqual(build.build_extension_dirs([root]), [str(root)])
+            self.assertEqual(first.read_text(), "first")
+            self.assertEqual(build.build_extension_dirs([root]), [])
+
+            # Dropping an extension can leave both its library and stamp behind.
+            packages.remove("first")
+            first.unlink()
+            self.assertEqual(build.build_extension_dirs([root]), [str(root)])
+            self.assertFalse(first.exists())
+            self.assertEqual(build.build_extension_dirs([root]), [])
+
+    @unittest.skipUnless(os.name == "posix" and shutil.which("cc"), "requires a POSIX C compiler")
+    def test_setuptools_rechecks_retired_library_before_restore(self):
+        self._check_retired_library(keep_copy=False)
+
+    @unittest.skipUnless(os.name == "posix" and shutil.which("cc"), "requires a POSIX C compiler")
+    def test_setuptools_rechecks_retired_library_with_inplace_copy(self):
+        self._check_retired_library(keep_copy=True)
+
+    def _check_retired_library(self, keep_copy):
+        from jittor.compat.shim import build
+
+        with tempfile.TemporaryDirectory(dir=_TEST_STATE_ROOT) as directory, \
+                mock.patch.dict(os.environ, JITTOR_TORCH_EXTENSIONS_DIR=directory):
+            root = pathlib.Path(directory).resolve() / "project"
+            root.mkdir()
+            _, lib = build._setuptools_build_dirs(root)
+            for name in ("a", "b"):
+                (root / f"{name}.c").write_text("int marker(void) { return MARKER; }\n")
+
+            def marker(folder, name):
+                binary, = folder.glob(f"{name}.*.so")
+                result = run_python_child([
+                    "-c", "import ctypes, sys; print(ctypes.CDLL(sys.argv[1]).marker())",
+                    str(binary),
+                ])
+                self.assertEqual(result.returncode, 0, result.stderr)
+                return int(result.stdout.strip())
+
+            def compile_modules(names, compiler):
+                modules = ", ".join(f"Extension('{name}', ['{name}.c'])" for name in names)
+                (root / "setup.py").write_text(
+                    "from setuptools import Extension, setup\n"
+                    f"setup(name='probe', ext_modules=[{modules}])\n"
+                )
+                env = dict(os.environ, CC=f"cc -DMARKER={compiler}")
+                self.assertEqual(build.build_extension_dirs([root], env), [str(root)])
+                self.assertEqual(build.build_extension_dirs([root], env), [])
+
+            compile_modules(["a", "b"], 1)
+            if not keep_copy:
+                next(root.glob("a.*.so")).unlink()
+            compile_modules(["b"], 2)
+            self.assertEqual(marker(root, "b"), 2)
+            self.assertEqual(marker(lib, "a"), 1)
+            if keep_copy:
+                self.assertEqual(marker(root, "a"), 1)
+            # The native sources are unchanged. Without --force setuptools
+            # would just copy the surviving compiler-1 library back into place.
+            compile_modules(["a", "b"], 2)
+            self.assertEqual(marker(root, "a"), 2)
+
+    def test_setuptools_replaces_custom_builder_binary(self):
+        self._check_custom_builder_transition(replace=True)
+
+    def test_setuptools_reuses_custom_builder_binary(self):
+        self._check_custom_builder_transition(replace=False)
+
+    def test_setuptools_reuses_custom_builder_binary_via_pyproject_toml(self):
+        self._check_custom_builder_transition(replace=False, config_name="pyproject.toml")
+
+    def test_setuptools_invalidates_custom_builder_on_config_rename(self):
+        from jittor.compat.shim import build, cpp_extension
+
+        with tempfile.TemporaryDirectory(dir=_TEST_STATE_ROOT) as directory, \
+                mock.patch.dict(os.environ, JITTOR_TORCH_EXTENSIONS_DIR=directory), \
+                mock.patch.object(cpp_extension, "toolchain_signature", return_value={}), \
+                mock.patch.object(build.subprocess, "run") as run:
+            root = pathlib.Path(directory).resolve() / "project"
+            root.mkdir()
+            (root / "setup.py").write_text("from setuptools import setup\n")
+            pyproject = root / "pyproject.toml"
+            setup_cfg = root / "setup.cfg"
+            _, lib = build._setuptools_build_dirs(root)
+            cached = lib / "probe.so"
+            output = root / cached.name
+            env = dict(os.environ, CC="cc1", CXX="cxx1")
+
+            def setup(cmd, **kwargs):
+                if pyproject.is_file():
+                    cached.write_text("custom")
+                    cpp_extension.write_toolchain_stamp(cached)
+                elif kwargs["env"]["CXX"] == "cxx2" and "--force" in cmd:
+                    cached.write_text("cxx2")
+                shutil.copyfile(cached, output)
+
+            run.side_effect = setup
+            pyproject.write_text("BuildExtension")
+            self.assertEqual(build.build_extension_dirs([root], env), [str(root)])
+            self.assertTrue(cpp_extension._output_matches_build(cached, {}))
+            self.assertEqual(build.build_extension_dirs([root], env), [])
+
+            pyproject.rename(setup_cfg)
+            self.assertEqual(build.build_extension_dirs([root], env), [str(root)])
+            self.assertFalse(cpp_extension._output_matches_build(cached, {}))
+            self.assertEqual(build.build_extension_dirs([root], env), [])
+
+            env.update(CC="cc2", CXX="cxx2")
+            self.assertEqual(build.build_extension_dirs([root], env), [str(root)])
+            self.assertIn("--force", run.call_args.args[0])
+            self.assertEqual(output.read_text(), "cxx2")
+
+    def _check_custom_builder_transition(self, replace, config_name="setup.py"):
+        from jittor.compat.shim import build, cpp_extension
+
+        with tempfile.TemporaryDirectory(dir=_TEST_STATE_ROOT) as directory, \
+                mock.patch.dict(os.environ, JITTOR_TORCH_EXTENSIONS_DIR=directory), \
+                mock.patch.object(cpp_extension, "toolchain_signature", return_value={}), \
+                mock.patch.object(build.subprocess, "run") as run:
+            root = pathlib.Path(directory).resolve() / "project"
+            root.mkdir()
+            (root / "setup.py").write_text("from setuptools import setup\n")
+            config_file = root / config_name
+            _, lib = build._setuptools_build_dirs(root)
+            cached = lib / "probe.so"
+            output = root / cached.name
+            env = dict(os.environ, CC="cc1", CXX="cxx1")
+
+            def setup(cmd, **kwargs):
+                if config_file.read_text() == "BuildExtension":
+                    cached.write_text("custom")
+                    cpp_extension.write_toolchain_stamp(cached)
+                elif replace or (kwargs["env"]["CXX"] == "cxx2" and "--force" in cmd):
+                    cached.write_text(kwargs["env"]["CXX"])
+                shutil.copyfile(cached, output)
+
+            run.side_effect = setup
+            config_file.write_text("BuildExtension")
+            self.assertEqual(build.build_extension_dirs([root], env), [str(root)])
+            self.assertTrue(cpp_extension._output_matches_build(cached, {}))
+            self.assertEqual(build.build_extension_dirs([root], env), [])
+            config_file.write_text("setuptools")
+            self.assertEqual(build.build_extension_dirs([root], env), [str(root)])
+            self.assertEqual(output.read_text(), "cxx1" if replace else "custom")
+            self.assertFalse(cpp_extension._output_matches_build(cached, {}))
+            self.assertEqual(build.build_extension_dirs([root], env), [])
+
+            env.update(CC="cc2", CXX="cxx2")
+            self.assertEqual(build.build_extension_dirs([root], env), [str(root)])
+            self.assertIn("--force", run.call_args.args[0])
+            self.assertEqual(output.read_text(), "cxx2")
+            self.assertEqual(build.build_extension_dirs([root], env), [])
+
+    def test_toolchain_signature_is_lazy_and_local_to_one_build_check(self):
+        from jittor.compat.shim import build, cpp_extension
+
+        with tempfile.TemporaryDirectory(dir=_TEST_STATE_ROOT) as directory, \
+                mock.patch.dict(os.environ, {"JITTOR_TORCH_EXTENSIONS_DIR": directory}), \
+                mock.patch.object(cpp_extension, "toolchain_signature", return_value={"v": 1}) as scan:
+            root = pathlib.Path(directory) / "project"
+            root.mkdir()
+            (root / "setup.py").touch()
+            ext = build._extension_from_user_item(root)
+            outputs = [root / "a.so", root / "b.so"]
+            for path in outputs:
+                path.touch()
+            self.assertTrue(build._needs_build(ext))
+            scan.assert_not_called()
+
+            for path in outputs:
+                cpp_extension.write_toolchain_stamp(path)
+            scan.reset_mock()
+            self.assertFalse(build._needs_build(ext))
+            scan.assert_called_once_with()
+
+            # A cached output can also supply the missing in-place stamp.
+            _, lib = build._setuptools_build_dirs(root.resolve())
+            lib.mkdir(parents=True)
+            cached = lib / outputs[0].name
+            cached.touch()
+            cpp_extension.write_toolchain_stamp(cached)
+            os.unlink(cpp_extension.stamp_path(outputs[0]))
+            scan.reset_mock()
+            self.assertFalse(build._needs_build(ext))
+            scan.assert_called_once_with()
+            self.assertTrue(cpp_extension.output_matches_toolchain(outputs[0]))
+
+            scan.return_value = {"v": 2}
+            scan.reset_mock()
+            self.assertTrue(build._needs_build(ext))
+            scan.assert_called_once_with()
+
+    def test_setuptools_timeout_rechecks_with_a_fresh_signature(self):
+        from jittor.compat.shim import build, cpp_extension
+
+        with tempfile.TemporaryDirectory(dir=_TEST_STATE_ROOT) as directory, \
+                mock.patch.dict(os.environ, JITTOR_TORCH_EXTENSIONS_DIR=directory), \
+                mock.patch.object(cpp_extension, "toolchain_signature") as signature, \
+                mock.patch.object(build.subprocess, "run") as setup:
+            root = pathlib.Path(directory).resolve() / "project"
+            root.mkdir()
+            script = root / "setup.py"
+            script.touch()
+            output = root / "probe.so"
+            output.touch()
+            signature.return_value = {"v": 1}
+            cpp_extension.write_toolchain_stamp(output)
+            os.utime(script, (output.stat().st_mtime + 10,) * 2)
+
+            def timed_out(cmd, **kwargs):
+                os.utime(output, (script.stat().st_mtime + 10,) * 2)
+                signature.return_value = {"v": 2}
+                raise build.subprocess.TimeoutExpired(cmd, 1)
+
+            setup.side_effect = timed_out
+            signature.reset_mock()
+            with self.assertRaises(build.subprocess.TimeoutExpired):
+                build.build_extension_dirs([root])
+            self.assertEqual(signature.call_count, 2)
+
+    def test_setuptools_rejects_unknown_or_invalid_cache_provenance(self):
+        from jittor.compat.shim import build, cpp_extension
+
+        with tempfile.TemporaryDirectory(dir=_TEST_STATE_ROOT) as directory, \
+                mock.patch.dict(os.environ, JITTOR_TORCH_EXTENSIONS_DIR=directory), \
+                mock.patch.object(cpp_extension, "toolchain_signature", return_value={"v": 2}), \
+                mock.patch.object(build.subprocess, "run") as run:
+            root = pathlib.Path(directory).resolve() / "project"
+            root.mkdir()
+            (root / "setup.py").touch()
+            _, lib = build._setuptools_build_dirs(root)
+            cached = lib / "pkg" / "probe.so"
+            cached.parent.mkdir(parents=True)
+            index = lib.parent / "plain-outputs.json"
+
+            def setup(cmd, **kwargs):
+                if "--force" in cmd and cached.read_bytes() == b"legacy":
+                    cached.write_bytes(b"current")
+                output.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(cached, output)
+
+            run.side_effect = setup
+            for dest in ("pkg/probe.so", "src/pkg/probe.so"):
+                output = root / dest
+                cached.write_bytes(b"legacy")
+                if dest.startswith("src/"):
+                    cpp_extension.write_toolchain_stamp(output)
+                if index.exists():
+                    index.unlink()
+                self.assertEqual(build.build_extension_dirs([root]), [str(root)])
+                self.assertEqual(output.read_bytes(), b"current")
+                self.assertEqual(build.build_extension_dirs([root]), [])
+                output.unlink()
+
+            valid = json.loads(index.read_text())
+            corrupt = ["{", "null", "[]", "{}", json.dumps(dict(valid, outputs=[]))]
+            for path in (None, "/outside/probe.so", "../probe.so", "nested/../../probe.so"):
+                for pair in ([path, dest], ["pkg/probe.so", path]):
+                    corrupt.append(json.dumps(dict(valid, outputs=[pair])))
+            for text in corrupt:
+                with self.subTest(manifest=text):
+                    index.write_text(text)
+                    self.assertEqual(build.build_extension_dirs([root]), [str(root)])
+                    self.assertEqual(run.call_args.args[0].count("--force"), 1)
+                    self.assertEqual(build.build_extension_dirs([root]), [])
+                    output.unlink()
+
+    def test_setuptools_local_cache_and_toolchain_precedence(self):
+        from jittor.compat.shim import build, cpp_extension
+
+        with tempfile.TemporaryDirectory(dir=_TEST_STATE_ROOT) as directory, \
+                mock.patch.object(cpp_extension, "toolchain_signature", return_value={}) as scan, \
+                mock.patch.object(build.subprocess, "run") as run:
+            root = pathlib.Path(directory).resolve()
+            (root / "setup.py").touch()
+            cache = root / ".cache" / "extensions"
+            env = dict(os.environ, JITTOR_TORCH_EXTENSIONS_DIR=str(cache), CC="first")
+            _, lib = build._setuptools_build_dirs(root, env)
+            a, b = root / "a.so", root / "b.so"
+
+            def setup(cmd, **kwargs):
+                for output in (a, b):
+                    cached = lib / output.name
+                    if not cached.exists() or "--force" in cmd:
+                        cached.write_text(kwargs["env"]["CC"])
+                    shutil.copyfile(cached, output)
+                    # Some setuptools versions truncate the copied mtime.
+                    os.utime(output, (int((root / "setup.py").stat().st_mtime),) * 2)
+
+            run.side_effect = setup
+            self.assertEqual(build.build_extension_dirs([root], env), [str(root)])
+            with mock.patch.dict(os.environ, env):
+                self.assertFalse(os.path.exists(cpp_extension.stamp_path(lib / a.name)))
+            self.assertEqual(build.build_extension_dirs([root], env), [])
+            a.unlink()
+            scan.reset_mock()
+            self.assertTrue(build._needs_build(build._extension_from_user_item(root), env=env))
+            scan.assert_called_once_with()
+            self.assertEqual(build.build_extension_dirs([root], env), [str(root)])
+            self.assertNotIn("--force", run.call_args.args[0])
+            self.assertEqual(a.read_text(), "first")
+            a.unlink()
+            env["CC"] = "second"
+            self.assertEqual(build.build_extension_dirs([root], env), [str(root)])
+            self.assertEqual(run.call_args.args[0].count("--force"), 1)
+            self.assertEqual([a.read_text(), b.read_text()], ["second", "second"])
+            self.assertEqual(build.build_extension_dirs([root], env), [])
+            (root / "setup.py").write_text("# changed input")
+            self.assertEqual(build.build_extension_dirs([root], env), [str(root)])
+            self.assertNotIn("--force", run.call_args.args[0])
+            self.assertEqual(build.build_extension_dirs([root], env), [])
+            self.assertEqual(build.build_extension_dirs([root], env, force=True), [str(root)])
+            self.assertEqual(run.call_args.args[0].count("--force"), 1)
+
+    @unittest.skipUnless(os.name == "posix", "requires flock")
+    def test_setuptools_serializes_publication_across_cache_roots(self):
+        from jittor.compat.shim import build, cpp_extension
+
+        # Probe from another process at each boundary, without timing sleeps.
+        probe = textwrap.dedent("""
+            import fcntl, sys
+            with open(sys.argv[1], 'a+b') as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    sys.exit(0)
+                sys.exit(1)
+        """)
+        with tempfile.TemporaryDirectory(dir=_TEST_STATE_ROOT) as directory, \
+                mock.patch.object(cpp_extension, "toolchain_signature", return_value={}):
+            root = pathlib.Path(directory).resolve() / "project"
+            root.mkdir()
+            (root / "setup.py").touch()
+            output = root / "probe.so"
+            lock = str(root / ".jittor-build.lock")
+            publish = cpp_extension._atomic_write_json
+            scan = build._extension_outputs
+
+            def assert_locked():
+                result = run_python_child(["-c", probe, lock])
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+            def enumerate_outputs(*args, **kwargs):
+                assert_locked()
+                return scan(*args, **kwargs)
+
+            def setup(cmd, **kwargs):
+                assert_locked()
+                cached = pathlib.Path(cmd[cmd.index("--build-lib") + 1]) / output.name
+                cached.write_text(kwargs["env"]["CC"])
+                shutil.copyfile(cached, output)
+
+            def write(path, data):
+                assert_locked()
+                publish(path, data)
+
+            with mock.patch.object(build, "_extension_outputs", enumerate_outputs), \
+                    mock.patch.object(cpp_extension, "_atomic_write_json", write), \
+                    mock.patch.object(build, "subprocess", mock.Mock(run=setup)):
+                for cc in ("first", "other", "first"):
+                    env = dict(os.environ, CC=cc, JITTOR_TORCH_EXTENSIONS_DIR=str(root.parent / cc))
+                    self.assertEqual(build.build_extension_dirs([root], env), [str(root)])
+                    self.assertEqual(output.read_text(), cc)
+            self.assertEqual(run_python_child(["-c", probe, lock]).returncode, 1)
+
     def test_setuptools_rechecks_declared_headers_and_c_sources(self):
         self._check_setuptools_inputs(
             "setup(ext_modules=[Extension('probe', sources=['probe.cpp', 'helper.c'], "

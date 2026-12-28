@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <queue>
 #include <set>
+#include <dlfcn.h>
 #include "core/common.h"
 #include "core/op.h"
 #include "acl_jittor.h"
@@ -87,6 +88,60 @@ namespace jittor
 
         launch(ret, aclnnLogSoftmaxBackward, true);
         return;
+    }
+
+
+    namespace
+    {
+        using ScaledMaskedSoftmaxWsFn = aclnnStatus (*)(
+            const aclTensor *, const aclTensor *, double, bool,
+            aclTensor *, uint64_t *, aclOpExecutor **);
+        using ScaledMaskedSoftmaxExecFn = aclnnStatus (*)(
+            void *, uint64_t, aclOpExecutor *, aclrtStream);
+
+        struct ScaledMaskedSoftmaxApi
+        {
+            ScaledMaskedSoftmaxWsFn ws = nullptr;
+            ScaledMaskedSoftmaxExecFn exec = nullptr;
+        };
+
+        const ScaledMaskedSoftmaxApi &scaled_masked_softmax_api()
+        {
+            static const ScaledMaskedSoftmaxApi api = []() {
+                ScaledMaskedSoftmaxApi a;
+                a.ws = reinterpret_cast<ScaledMaskedSoftmaxWsFn>(
+                    dlsym(RTLD_DEFAULT, "aclnnScaledMaskedSoftmaxGetWorkspaceSize"));
+                a.exec = reinterpret_cast<ScaledMaskedSoftmaxExecFn>(
+                    dlsym(RTLD_DEFAULT, "aclnnScaledMaskedSoftmax"));
+                return a;
+            }();
+            return api;
+        }
+    } // namespace
+
+    ScaledMaskedSoftmaxOpRunner::ScaledMaskedSoftmaxOpRunner() : BaseOpRunner("Softmax")
+    {
+    }
+
+    void ScaledMaskedSoftmaxOpRunner::executeOp(AclOpRegistry::const_iterator &it)
+    {
+        ASSERT((inputTensors.size() == 1 || inputTensors.size() == 2) && outputTensors.size() == 1)
+            << "ScaledMaskedSoftmaxOpRunner expects 1 or 2 inputs and 1 output";
+        aclTensor *mask_t = inputTensors.size() == 2 ? inputTensors[1] : nullptr;
+        const auto &api = scaled_masked_softmax_api();
+        if (api.ws && api.exec)
+        {
+            ret = api.ws(
+                inputTensors[0], mask_t, scale, fixed_triu_mask,
+                outputTensors[0], &workspaceSize, &executor);
+            if (ret == ACL_SUCCESS)
+            {
+                launch(ret, api.exec, true);
+                return;
+            }
+        }
+        // Fallback path when aclnnScaledMaskedSoftmax is unavailable or declines shape.
+        LOGf << "ScaledMaskedSoftmaxOpRunner: aclnnScaledMaskedSoftmax failed with status " << ret;
     }
 
 }
