@@ -132,7 +132,7 @@ def _interpolate_antialiased(image, size, scale_factor, mode, align_corners,
         return result if tracks_grad else result.stop_grad()
     byte_image = dtype == "uint8"
     compute_dtype = "float64" if byte_image or dtype == "float64" else "float32"
-    with device_scope_like(image):
+    with device_scope_like(image, prefer_reference=True):
         result = image.cast(compute_dtype)
         for axis in (3, 2):
             in_size = input_size[axis - 2]
@@ -251,6 +251,11 @@ def _interpolate(img, x, y, ids, mode):
 def resize(img, size, mode="nearest", align_corners=False, tf_mode=False):
     if img.dim() != 4:
         raise ValueError("Input shape must be `(N, C, H, W)`!")
+    with device_scope_like(img, prefer_reference=True):
+        return _resize_impl(img, size, mode, align_corners, tf_mode)
+
+
+def _resize_impl(img, size, mode="nearest", align_corners=False, tf_mode=False):
     n, c, h, w = img.shape
     H, W = size
     if h <= 0 or w <= 0 or H <= 0 or W <= 0:

@@ -177,6 +177,53 @@ def conv_acl(
     return runner(x, weight, bias, stride, padding, dilation, groups)
 
 
+def _conv3d_single_patch_gemm_acl(x, weight, stride, padding, dilation, groups):
+    """Reduce single-patch non-overlapping 3D patch-embedding conv to 2D GEMM on 910B.
+
+    Matches ViT patch embeddings where ``x`` has shape ``[N, C, kd, kh, kw]``
+    and ``weight`` has shape ``[OC, C, kd, kh, kw]`` with ``stride == kernel``,
+    zero padding, unit dilation, and ``groups == 1``.
+    """
+    if (
+        not soc_name().startswith("Ascend910B")
+        or not jt.flags.no_grad
+        or jt.flags.amp_reg
+        or groups != 1
+        or x.ndim != 5
+        or weight.ndim != 5
+    ):
+        return None
+    x_dt = _jittor_dtype_name(x.dtype)
+    if x_dt not in ("float16", "bfloat16") or x_dt != _jittor_dtype_name(weight.dtype):
+        return None
+    if x_dt == "bfloat16" and not supports_bfloat16():
+        return None
+    stride_t = (int(stride), int(stride), int(stride)) if isinstance(stride, Integral) else tuple(int(v) for v in stride)
+    pad_t = (int(padding), int(padding), int(padding)) if isinstance(padding, Integral) else tuple(int(v) for v in padding)
+    dil_t = (int(dilation), int(dilation), int(dilation)) if isinstance(dilation, Integral) else tuple(int(v) for v in dilation)
+    if pad_t != (0, 0, 0) or dil_t != (1, 1, 1):
+        return None
+    x_shape = tuple(int(d) for d in x.shape)
+    w_shape = tuple(int(d) for d in weight.shape)
+    if min(*x_shape, *w_shape) <= 0:
+        return None
+    if x_shape[1] != w_shape[1] or x_shape[2:] != w_shape[2:] or stride_t != w_shape[2:]:
+        return None
+    if not (x._storage_is_contiguous() and weight._storage_is_contiguous()):
+        return None
+    from jittor._runtime.dispatch import dispatch_context
+    if dispatch_context(x).backend != "acl" or dispatch_context(weight).backend != "acl":
+        return None
+    x_dev = getattr(x, "device_id", None)
+    w_dev = getattr(weight, "device_id", None)
+    if x_dev is not None and w_dev is not None and int(x_dev) >= 0 and int(w_dev) >= 0 and int(x_dev) != int(w_dev):
+        return None
+    n, oc = x_shape[0], w_shape[0]
+    k_dim = x_shape[1] * x_shape[2] * x_shape[3] * x_shape[4]
+    y = jt.nn.matmul_transpose(x.reshape((n, k_dim)), weight.reshape((oc, k_dim)))
+    return y.reshape((n, oc, 1, 1, 1))
+
+
 def conv3d_acl(x, weight, stride=1, padding=0, dilation=1, groups=1):
     # nn.functional.conv3d owns its separately rounded bias addition, and its
     # selected kernel receives no bias argument. Both dimensions use the same
@@ -191,6 +238,9 @@ def conv3d_acl(x, weight, stride=1, padding=0, dilation=1, groups=1):
             "ACL Conv3d gradients are unavailable on Ascend310P via "
             "aclnnConvolutionBackward; this path supports inference only "
             "(use no_grad or stop gradients on both input and weight)")
+    fast = _conv3d_single_patch_gemm_acl(x, weight, stride, padding, dilation, groups)
+    if fast is not None:
+        return fast
     return ConvACL()(x, weight, None, stride, padding, dilation, groups)
 
 

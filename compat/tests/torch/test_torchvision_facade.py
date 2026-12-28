@@ -136,6 +136,69 @@ class TestTorchvisionFacade(unittest.TestCase):
                 np.testing.assert_allclose(y.cpu().numpy(), np.full((3, 6, 8), 0.5, dtype=np.float32), rtol=1e-6)
                 np.testing.assert_allclose(y_scalar.cpu().numpy(), np.full((3, 6, 8), 0.5, dtype=np.float32), rtol=1e-6)
 
+    def test_vlm_resize_max_size_nearest_and_normalize_guards(self):
+        from PIL import Image
+        import torchvision.transforms as tvT
+        import torchvision.transforms.v2.functional as tvF
+
+        # Exact max_size long-edge preservation (no float truncation off-by-one)
+        for (h, w), sz, ms, exp in [
+            ((224, 570), 224, 336, (132, 336)),
+            ((224, 535), 224, 384, (160, 384)),
+            ((256, 561), 256, 512, (233, 512)),
+            ((480, 854), 224, 336, (189, 336)),
+            ((854, 480), 224, 336, (336, 189)),
+            ((3, 4), 2, None, (2, 2)),
+        ]:
+            dummy = torch.zeros((3, h, w), dtype=torch.uint8, device="cpu")
+            out = tvF.resize(dummy, sz, max_size=ms, interpolation="bilinear", antialias=True)
+            self.assertEqual(tuple(out.shape), (3, exp[0], exp[1]))
+
+        # PIL int 0 (NEAREST) preserves floor nearest semantics: [0, 255] -> 0
+        pair = torch.tensor([[[0, 255]]], dtype=torch.uint8, device="cpu")
+        n0 = tvF.resize(pair, [1, 1], interpolation=0)
+        self.assertEqual(int(n0.numpy().reshape(-1)[0]), 0)
+
+        # CPU FP16 with default antialias=True stays compatible and preserves dtype
+        cpu_f16 = torch.randn((3, 12, 16), dtype=torch.float16, device="cpu")
+        r_f16 = tvF.resize(cpu_f16, [8, 8], interpolation="bilinear", antialias=True)
+        self.assertEqual(str(r_f16.device), "cpu")
+        self.assertEqual(r_f16.dtype, torch.float16)
+        self.assertEqual(tuple(r_f16.shape), (3, 8, 8))
+
+        # 5D video tensor [B, T, C, H, W] and invalid interpolation rejection
+        vid = torch.zeros((2, 2, 3, 16, 20), dtype=torch.uint8, device="cpu")
+        vid_r = tvF.resize(vid, [8, 10], interpolation="bicubic", antialias=True)
+        self.assertEqual(tuple(vid_r.shape), (2, 2, 3, 8, 10))
+        with self.assertRaises(ValueError):
+            tvF.resize(vid, [8, 10], interpolation="not_a_mode")
+        with self.assertRaises(ValueError):
+            tvF.resize(Image.new("RGB", (8, 8)), [4, 4], interpolation="not_a_mode")
+
+        # Normalize: non-trivial inplace mutates tensor, rejects FP16 std underflow and mean overflow
+        f16 = torch.full((2, 3, 8, 8), 2.0, dtype=torch.float16, device="cpu")
+        n_out = tvT.Normalize([0.5, 0.5, 0.5], [0.5, 0.5, 0.5], inplace=True)(f16)
+        self.assertIs(n_out, f16)
+        np.testing.assert_allclose(f16.numpy(), 3.0, atol=1e-3)
+        with self.assertRaises(ValueError):
+            tvF.normalize(f16, [0.5, 0.5, 0.5], [0.5, 1e-8, 0.5], inplace=True)
+        with self.assertRaises(ValueError):
+            tvF.normalize(f16, [1e5, 0.5, 0.5], [0.5, 0.5, 0.5], inplace=True)
+        np.testing.assert_allclose(f16.numpy(), 3.0, atol=1e-3)
+
+        # In-place normalize on leaf requiring grad must raise RuntimeError
+        leaf = torch.ones((3, 4, 4), dtype=torch.float32, device="cpu", requires_grad=True)
+        with self.assertRaises(RuntimeError):
+            tvF.normalize(leaf, [0.5, 0.5, 0.5], [0.5, 0.5, 0.5], inplace=True)
+
+        # Autograd preserved through resize with non-zero finite grad
+        x = torch.randn((1, 3, 8, 8), dtype=torch.float32, device="cpu", requires_grad=True)
+        y = tvF.resize(x, [12, 12], interpolation="bilinear", antialias=False)
+        y.sum().backward()
+        self.assertIsNotNone(x.grad)
+        g = x.grad.numpy()
+        self.assertTrue(np.isfinite(g).all() and np.any(g > 0))
+
 
 if __name__ == "__main__":
     unittest.main()
