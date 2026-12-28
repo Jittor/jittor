@@ -170,6 +170,36 @@ class TestLegacySchedulerSingleLRStore(unittest.TestCase):
                         got.append(self._effective(opt)[0])
                     np.testing.assert_allclose(got, expect, rtol=1e-9)
 
+    def test_closed_form_schedulers_handle_groups_added_after_decay(self):
+        for make, scale in (
+                (lambda opt: jt.lr_scheduler.ExponentialLR(opt, gamma=0.5),
+                 lambda epoch: 0.5 ** epoch),
+                (lambda opt: jt.lr_scheduler.CosineAnnealingLR(opt, T_max=4),
+                 lambda epoch: (1 + np.cos(np.pi * epoch / 4)) / 2)):
+            opt = self._opt(1)
+            scheduler = make(opt)
+            scheduler.step()
+            scheduler.step()
+            opt.add_param_group({"params": [jt.array([2.])], "lr": 4.})
+            opt.add_param_group({"params": [jt.array([3.])], "lr": 0.2, "initial_lr": 3.})
+            opt.add_param_group({"params": [jt.array([4.])]})
+            opt.param_groups[-1].pop("lr", None)
+            bases = np.array([1., 4., 3., 1.])
+            with self.subTest(scheduler=type(scheduler).__name__):
+                before = scheduler.state_dict()
+                self.assertEqual(len(scheduler.get_lr()), len(opt.param_groups))
+                np.testing.assert_allclose(scheduler.get_lr(), bases * scale(1))
+                self.assertEqual(before, scheduler.state_dict())
+                scheduler.update_lr()
+                np.testing.assert_allclose(self._effective(opt), bases * scale(1))
+                state = scheduler.state_dict()
+                restored = make(opt)
+                restored.load_state_dict(state)
+                state["base_lrs"][1] = -100.
+                restored.step()
+                np.testing.assert_allclose(self._effective(opt), bases * scale(2))
+                self.assertNotIn("lr", opt.param_groups[-1])
+
     def test_get_lr_returns_what_update_lr_will_set(self):
         """One get_lr contract, matching jt.optim.LRScheduler.get_lr.
 

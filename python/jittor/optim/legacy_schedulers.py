@@ -169,7 +169,46 @@ class ReduceLROnPlateau(object):
         _legacy_load_state_dict(self, state_dict)
 
 
-class CosineAnnealingLR(object):
+class _ClosedFormLR:
+    """One base rate per group, including groups added between updates."""
+
+    def _group_bases(self):
+        groups = self.optimizer.param_groups
+        if len(groups) == len(self.base_lrs):
+            return self.base_lrs
+
+        # A preview must not commit a base rate. Shared groups read one
+        # optimizer-wide value and must not decay that value a second time.
+        bases = self.base_lrs[:len(groups)]
+        shared = next((base for pg, base in zip(groups, bases)
+                       if pg.get("lr") is None), None)
+        for pg in groups[len(bases):]:
+            if pg.get("lr") is None and shared is not None:
+                bases.append(shared)
+                continue
+            base = (float(pg["initial_lr"]) if "initial_lr" in pg
+                    else _effective_lr(self.optimizer, pg))
+            if pg.get("lr") is None:
+                shared = base
+            bases.append(base)
+        return bases
+
+    def step(self):
+        self.last_epoch += 1
+        self.update_lr()
+
+    def update_lr(self):
+        self.base_lrs = self._group_bases()
+        _apply_lrs(self.optimizer, self.get_lr())
+
+    def state_dict(self):
+        return _legacy_state_dict(self)
+
+    def load_state_dict(self, state_dict):
+        _legacy_load_state_dict(self, state_dict)
+
+
+class CosineAnnealingLR(_ClosedFormLR):
     """Cosine annealing learning-rate scheduler.
 
     When resuming via ``last_epoch >= 0``, each param group's ``"initial_lr"``
@@ -185,9 +224,6 @@ class CosineAnnealingLR(object):
         self.eta_min = eta_min
         self.optimizer = optimizer
         self.last_epoch = last_epoch
-        # One base lr per group, read through the single _effective_lr rule.
-        # (Was: a separate self.base_lr for optimizer.lr plus a self.base_lr_pg
-        # list, which is what let the two stores decay independently.)
         self.base_lrs = [
             float(pg["initial_lr"])
             if (last_epoch >= 0 and "initial_lr" in pg)
@@ -195,59 +231,15 @@ class CosineAnnealingLR(object):
             for pg in optimizer.param_groups
         ]
 
-    def _next_lr(self, base_lr, now_lr=None):
-        del now_lr
-        return (
-            self.eta_min
-            + (base_lr - self.eta_min)
-            * (1.0 + math.cos(math.pi * self.last_epoch / self.T_max))
-            / 2.0
-        )
-
     def get_lr(self):
-        """The lr each param group will train with after the next update.
-
-        Same contract as :meth:`jittor.optim.LRScheduler.get_lr`: no arguments,
-        one value per param group, and exactly what ``step()`` goes on to set.
-        """
-        opt = self.optimizer
-        base_lrs = list(self.base_lrs)
-        if len(base_lrs) < len(opt.param_groups):
-            for pg in opt.param_groups[len(base_lrs):]:
-                base_lrs.append(
-                    float(pg["initial_lr"]) if "initial_lr" in pg else _effective_lr(opt, pg)
-                )
-        return [
-            self.eta_min
-            + (base - self.eta_min)
-            * (1.0 + math.cos(math.pi * self.last_epoch / self.T_max))
-            / 2.0
-            for base in base_lrs[: len(opt.param_groups)]
-        ]
-
-    def step(self):
-        self.last_epoch += 1
-        self.update_lr()
-
-    def update_lr(self):
-        opt = self.optimizer
-        if len(self.base_lrs) < len(opt.param_groups):
-            for pg in opt.param_groups[len(self.base_lrs):]:
-                self.base_lrs.append(
-                    float(pg["initial_lr"]) if "initial_lr" in pg else _effective_lr(opt, pg)
-                )
-        _apply_lrs(opt, self.get_lr())
-
-    def state_dict(self):
-        return _legacy_state_dict(self)
-
-    def load_state_dict(self, state_dict):
-        _legacy_load_state_dict(self, state_dict)
+        """The lr each param group will train with after the next update."""
+        scale = (1.0 + math.cos(math.pi * self.last_epoch / self.T_max)) / 2.0
+        return [self.eta_min + (base - self.eta_min) * scale
+                for base in self._group_bases()]
 
 
-class ExponentialLR(object):
-    """ learning rate is multiplied by gamma in each step.
-    """
+class ExponentialLR(_ClosedFormLR):
+    """Multiply each group rate by gamma at each step."""
     def __init__(self, optimizer, gamma, last_epoch=-1):
         self.optimizer = optimizer
         self.gamma = gamma
@@ -257,22 +249,11 @@ class ExponentialLR(object):
 
     def get_lr(self):
         """The lr each param group will train with after the next update."""
+        bases = self._group_bases()
         if self.last_epoch == 0:
-            return list(self.base_lrs)
-        return [base * self.gamma ** self.last_epoch for base in self.base_lrs]
-
-    def step(self):
-        self.last_epoch += 1
-        self.update_lr()
-
-    def update_lr(self):
-        _apply_lrs(self.optimizer, self.get_lr())
-
-    def state_dict(self):
-        return _legacy_state_dict(self)
-
-    def load_state_dict(self, state_dict):
-        _legacy_load_state_dict(self, state_dict)
+            return list(bases)
+        scale = self.gamma ** self.last_epoch
+        return [base * scale for base in bases]
 
 
 class StepLR(object):
