@@ -194,17 +194,9 @@ PyObject* cuda_dispatch_reduce_ext(PyObject* const* args, Py_ssize_t nargs) {
                             switch (kind) {
                                 case 0:
                                 case 1:
-                                    if (eff_dt == 0) {
-                                        cuda_fast_var_std_lastdim_f32(
-                                            static_cast<const float*>(xv->mem_ptr),
-                                            static_cast<float*>(out->mem_ptr),
-                                            rows, width, eff_param, kind == 1 ? 1 : 0);
-                                    } else {
-                                        cuda_fast_var_std_lastdim_16f(
-                                            xv->mem_ptr, out->mem_ptr,
-                                            rows, width, eff_param, kind == 1 ? 1 : 0,
-                                            eff_dt == 2 ? 1 : 0);
-                                    }
+                                    cuda_fast_var_std_welford_typed(
+                                        xv->mem_ptr, out->mem_ptr, rows, width, param,
+                                        kind == 1 ? 1 : 0, eff_dt);
                                     return true;
                                 case 2:
                                     cuda_fast_norm_p2_lastdim(

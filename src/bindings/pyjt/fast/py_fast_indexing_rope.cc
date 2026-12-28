@@ -2920,8 +2920,13 @@ PyObject* cuda_eager_var_std_fast(
     if (runtime_flag_cuda_kernel_math() != "strict") return none();
     Var* xv = nullptr;
     int dev_id = -1;
-    if (!can_eager_cuda_readable_var(x, xv, dev_id) || xv->dtype() != ns_float32)
+    if (!can_eager_cuda_readable_var(x, xv, dev_id))
         return none();
+    int dt_id = -1;
+    if (xv->dtype() == ns_float32) dt_id = 0;
+    else if (xv->dtype() == ns_float16) dt_id = 1;
+    else if (xv->dtype() == ns_bfloat16) dt_id = 2;
+    else return none();
     const int nd = static_cast<int>(xv->shape.size());
     if (nd < 1 || xv->num <= 0) return none();
 
@@ -2952,13 +2957,11 @@ PyObject* cuda_eager_var_std_fast(
         return none();
 
     FastEagerCudaScope scope(dev_id, true);
-    VarPtr out = alloc_cuda_var(out_shape, ns_float32, dev_id, out_shape.size() == 0);
+    VarPtr out = alloc_cuda_var(out_shape, xv->dtype(), dev_id, out_shape.size() == 0);
     StepTraceDirectOpScope trace(
         take_sqrt ? "cuda_eager_std_fast" : "cuda_eager_var_fast", dev_id, out->size);
-    cuda_fast_var_std_welford_f32(
-        static_cast<const float*>(xv->mem_ptr),
-        static_cast<float*>(out->mem_ptr),
-        rows, width, correction, take_sqrt ? 1 : 0);
+    cuda_fast_var_std_welford_typed(
+        xv->mem_ptr, out->mem_ptr, rows, width, correction, take_sqrt ? 1 : 0, dt_id);
     return wrap_like(x, new VarHolder(std::move(out)));
 #else
     (void)x; (void)dim_obj; (void)correction; (void)keepdim; (void)take_sqrt;

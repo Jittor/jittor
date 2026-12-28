@@ -4681,103 +4681,388 @@ __device__ __forceinline__ void welford_merge_f64(
     cA = c;
 }
 
-__device__ __forceinline__ float welford_finalize_f32(
-    double mean, double m2, float f_denom, int take_sqrt
+template <int DTYPE>
+__device__ __forceinline__ void welford_finalize_store(
+    void* out, int64_t row, double mean, double m2, float f_denom, int take_sqrt
 ) {
-    if (!::isfinite(mean)) return CUDART_NAN_F;
-    if (!(f_denom > 0.0f)) {
-        if (!(m2 > 0.0)) return CUDART_NAN_F;
-        return CUDART_INF_F;
+    float res;
+    if (!::isfinite(mean)) {
+        res = CUDART_NAN_F;
+    } else if (!(f_denom > 0.0f)) {
+        res = (!(m2 > 0.0)) ? CUDART_NAN_F : CUDART_INF_F;
+    } else {
+        double v = m2 / static_cast<double>(f_denom);
+        if (v < 0.0) v = 0.0;
+        res = take_sqrt ? static_cast<float>(::sqrt(v)) : static_cast<float>(v);
     }
-    double v = m2 / static_cast<double>(f_denom);
-    if (v < 0.0) v = 0.0;
-    return take_sqrt ? static_cast<float>(::sqrt(v)) : static_cast<float>(v);
+    store_elem_f32<DTYPE>(out, row, res);
 }
 
-__global__ __launch_bounds__(256, 2) void k_var_std_welford_warp_f32(
-    const float* __restrict__ xp, float* __restrict__ out,
+// Exact FP64 Welford fallback for rows containing Inf/NaN or extreme magnitudes
+// (>1e19) whose FP32 shifted sum-of-squares overflows. Invoked only after all
+// fast-path registers are dead so inlining requires zero stack frame / spills.
+template <int DTYPE>
+__device__ __forceinline__ void welford_row_fallback_warp(
+    const void* __restrict__ xp, void* __restrict__ out,
+    int64_t row, int64_t width, float f_denom, int take_sqrt
+) {
+    const int lane = threadIdx.x & 31;
+    const int64_t base = row * width;
+    double count = 0.0, mean = 0.0, m2 = 0.0;
+    for (int64_t c = lane; c < width; c += 32) {
+        welford_add_f64(count, mean, m2, static_cast<double>(load_elem_f32<DTYPE>(xp, base + c)));
+    }
+    #pragma unroll
+    for (int d = 16; d > 0; d >>= 1) {
+        double cB = welford_shfl_down_f64(count, d);
+        double mB = welford_shfl_down_f64(mean, d);
+        double sB = welford_shfl_down_f64(m2, d);
+        welford_merge_f64(count, mean, m2, cB, mB, sB);
+    }
+    if (lane == 0) {
+        welford_finalize_store<DTYPE>(out, row, mean, m2, f_denom, take_sqrt);
+    }
+}
+
+template <int DTYPE>
+__device__ __forceinline__ void welford_row_fallback_block(
+    const void* __restrict__ xp, void* __restrict__ out,
+    int64_t row, int64_t width, float f_denom, int take_sqrt,
+    double* sc, double* sm, double* ss
+) {
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    const int64_t base = row * width;
+    double count = 0.0, mean = 0.0, m2 = 0.0;
+    for (int64_t c = tid; c < width; c += 256) {
+        welford_add_f64(count, mean, m2, static_cast<double>(load_elem_f32<DTYPE>(xp, base + c)));
+    }
+    #pragma unroll
+    for (int d = 16; d > 0; d >>= 1) {
+        double cB = welford_shfl_down_f64(count, d);
+        double mB = welford_shfl_down_f64(mean, d);
+        double sB = welford_shfl_down_f64(m2, d);
+        welford_merge_f64(count, mean, m2, cB, mB, sB);
+    }
+    if (lane == 0) {
+        sc[wid] = count;
+        sm[wid] = mean;
+        ss[wid] = m2;
+    }
+    __syncthreads();
+    if (wid == 0) {
+        double c = (lane < 8) ? sc[lane] : 0.0;
+        double m = (lane < 8) ? sm[lane] : 0.0;
+        double s = (lane < 8) ? ss[lane] : 0.0;
+        #pragma unroll
+        for (int d = 4; d > 0; d >>= 1) {
+            double cB = welford_shfl_down_f64(c, d);
+            double mB = welford_shfl_down_f64(m, d);
+            double sB = welford_shfl_down_f64(s, d);
+            welford_merge_f64(c, m, s, cB, mB, sB);
+        }
+        if (lane == 0) {
+            welford_finalize_store<DTYPE>(out, row, m, s, f_denom, take_sqrt);
+        }
+    }
+    __syncthreads();
+}
+
+// Single-pass register-cached warp kernel for aligned vectorized rows up to
+// width <= 32 * MAX_PER_LANE. Every array index is a compile-time constant so
+// vals[] stays 100% in registers with 0 bytes stack frame and 0 spills.
+template <int DTYPE, int MAX_PER_LANE>
+__global__ __launch_bounds__(256) void k_var_std_reg_warp_vec(
+    const void* __restrict__ xp, void* __restrict__ out,
+    int64_t rows, int64_t width, float f_denom, int take_sqrt
+) {
+    constexpr int VEC_ELEMS = (DTYPE == 0) ? 4 : 8;
+    constexpr int MAX_PACKS = MAX_PER_LANE / VEC_ELEMS;
+    const int lane = threadIdx.x & 31;
+    const int64_t warp_id = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+    const int64_t warp_stride = (static_cast<int64_t>(gridDim.x) * blockDim.x) >> 5;
+    const int w_packs = static_cast<int>(width / VEC_ELEMS);
+    const float inv_w = 1.0f / static_cast<float>(width);
+
+    for (int64_t row = warp_id; row < rows; row += warp_stride) {
+        const int64_t base = row * width;
+        float vals[MAX_PER_LANE];
+        unsigned valid_mask = 0u;
+
+        if constexpr (DTYPE == 0) {
+            const float4* r4 = reinterpret_cast<const float4*>(static_cast<const float*>(xp) + base);
+            #pragma unroll
+            for (int p = 0; p < MAX_PACKS; ++p) {
+                const int c = lane + p * 32;
+                if (c < w_packs) {
+                    float4 v = __ldg(r4 + c);
+                    vals[p * 4 + 0] = v.x;
+                    vals[p * 4 + 1] = v.y;
+                    vals[p * 4 + 2] = v.z;
+                    vals[p * 4 + 3] = v.w;
+                    valid_mask |= (1u << p);
+                } else {
+                    vals[p * 4 + 0] = 0.0f;
+                    vals[p * 4 + 1] = 0.0f;
+                    vals[p * 4 + 2] = 0.0f;
+                    vals[p * 4 + 3] = 0.0f;
+                }
+            }
+        } else {
+            constexpr bool IS_BF16 = (DTYPE == 2);
+            const uint4* r8 = reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(xp) + base);
+            #pragma unroll
+            for (int p = 0; p < MAX_PACKS; ++p) {
+                const int c = lane + p * 32;
+                if (c < w_packs) {
+                    uint4 v = __ldg(r8 + c);
+                    unpack_pair_16f<IS_BF16>(v.x, vals[p * 8 + 0], vals[p * 8 + 1]);
+                    unpack_pair_16f<IS_BF16>(v.y, vals[p * 8 + 2], vals[p * 8 + 3]);
+                    unpack_pair_16f<IS_BF16>(v.z, vals[p * 8 + 4], vals[p * 8 + 5]);
+                    unpack_pair_16f<IS_BF16>(v.w, vals[p * 8 + 6], vals[p * 8 + 7]);
+                    valid_mask |= (1u << p);
+                } else {
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) vals[p * 8 + j] = 0.0f;
+                }
+            }
+        }
+
+        const float anchor = __shfl_sync(0xffffffffu, vals[0], 0);
+        float sum_d = 0.0f;
+        #pragma unroll
+        for (int p = 0; p < MAX_PACKS; ++p) {
+            if (valid_mask & (1u << p)) {
+                #pragma unroll
+                for (int j = 0; j < VEC_ELEMS; ++j) {
+                    float d = vals[p * VEC_ELEMS + j] - anchor;
+                    vals[p * VEC_ELEMS + j] = d;
+                    sum_d += d;
+                }
+            }
+        }
+        sum_d = warp_allsum_f32(sum_d);
+        const float mean_d = sum_d * inv_w;
+
+        float m2 = 0.0f;
+        #pragma unroll
+        for (int p = 0; p < MAX_PACKS; ++p) {
+            if (valid_mask & (1u << p)) {
+                #pragma unroll
+                for (int j = 0; j < VEC_ELEMS; ++j) {
+                    float diff = vals[p * VEC_ELEMS + j] - mean_d;
+                    m2 = ::fmaf(diff, diff, m2);
+                }
+            }
+        }
+        m2 = warp_allsum_f32(m2);
+
+        if (::isfinite(anchor) && ::isfinite(sum_d) && ::isfinite(m2)) {
+            if (lane == 0) {
+                welford_finalize_store<DTYPE>(
+                    out, row, static_cast<double>(anchor) + static_cast<double>(mean_d),
+                    static_cast<double>(m2), f_denom, take_sqrt);
+            }
+        } else {
+            welford_row_fallback_warp<DTYPE>(xp, out, row, width, f_denom, take_sqrt);
+        }
+    }
+}
+
+template <int DTYPE, int STRIDE>
+__device__ __forceinline__ float shifted_var_pass1(
+    const void* __restrict__ xp, int64_t base, int64_t width,
+    int tid, bool vec_ok, float anchor
+) {
+    float acc = 0.0f;
+    if (vec_ok) {
+        if constexpr (DTYPE == 0) {
+            const float4* r4 = reinterpret_cast<const float4*>(static_cast<const float*>(xp) + base);
+            const int64_t w4 = width >> 2;
+            for (int64_t c = tid; c < w4; c += STRIDE) {
+                float4 v = __ldg(r4 + c);
+                acc += ((v.x - anchor) + (v.y - anchor)) + ((v.z - anchor) + (v.w - anchor));
+            }
+        } else {
+            constexpr bool IS_BF16 = (DTYPE == 2);
+            const uint4* r8 = reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(xp) + base);
+            const int64_t w8 = width >> 3;
+            for (int64_t c = tid; c < w8; c += STRIDE) {
+                uint4 v = __ldg(r8 + c);
+                float f0, f1;
+                auto accum2 = [&](uint32_t pair) {
+                    unpack_pair_16f<IS_BF16>(pair, f0, f1);
+                    acc += (f0 - anchor) + (f1 - anchor);
+                };
+                accum2(v.x); accum2(v.y); accum2(v.z); accum2(v.w);
+            }
+        }
+    } else {
+        for (int64_t c = tid; c < width; c += STRIDE) {
+            acc += load_elem_f32<DTYPE>(xp, base + c) - anchor;
+        }
+    }
+    return acc;
+}
+
+template <int DTYPE, int STRIDE>
+__device__ __forceinline__ float shifted_var_pass2(
+    const void* __restrict__ xp, int64_t base, int64_t width,
+    int tid, bool vec_ok, float anchor, float mean_d
+) {
+    float m2 = 0.0f;
+    if (vec_ok) {
+        if constexpr (DTYPE == 0) {
+            const float4* r4 = reinterpret_cast<const float4*>(static_cast<const float*>(xp) + base);
+            const int64_t w4 = width >> 2;
+            for (int64_t c = tid; c < w4; c += STRIDE) {
+                float4 v = __ldg(r4 + c);
+                float d0 = (v.x - anchor) - mean_d;
+                float d1 = (v.y - anchor) - mean_d;
+                float d2 = (v.z - anchor) - mean_d;
+                float d3 = (v.w - anchor) - mean_d;
+                m2 = ::fmaf(d0, d0, ::fmaf(d1, d1, ::fmaf(d2, d2, ::fmaf(d3, d3, m2))));
+            }
+        } else {
+            constexpr bool IS_BF16 = (DTYPE == 2);
+            const uint4* r8 = reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(xp) + base);
+            const int64_t w8 = width >> 3;
+            for (int64_t c = tid; c < w8; c += STRIDE) {
+                uint4 v = __ldg(r8 + c);
+                float f0, f1;
+                auto acc2 = [&](uint32_t pair) {
+                    unpack_pair_16f<IS_BF16>(pair, f0, f1);
+                    float d0 = (f0 - anchor) - mean_d;
+                    float d1 = (f1 - anchor) - mean_d;
+                    m2 = ::fmaf(d0, d0, ::fmaf(d1, d1, m2));
+                };
+                acc2(v.x); acc2(v.y); acc2(v.z); acc2(v.w);
+            }
+        }
+    } else {
+        for (int64_t c = tid; c < width; c += STRIDE) {
+            float d = (load_elem_f32<DTYPE>(xp, base + c) - anchor) - mean_d;
+            m2 = ::fmaf(d, d, m2);
+        }
+    }
+    return m2;
+}
+
+template <int DTYPE>
+__global__ __launch_bounds__(256) void k_var_std_2pass_warp(
+    const void* __restrict__ xp, void* __restrict__ out,
     int64_t rows, int64_t width, float f_denom, int take_sqrt
 ) {
     const int lane = threadIdx.x & 31;
     const int64_t warp_id = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
     const int64_t warp_stride = (static_cast<int64_t>(gridDim.x) * blockDim.x) >> 5;
+    constexpr int VEC_ELEMS = (DTYPE == 0) ? 4 : 8;
+    const bool vec_ok = ((width & (VEC_ELEMS - 1)) == 0) && is_aligned16(xp);
+    const float inv_w = 1.0f / static_cast<float>(width);
+
     for (int64_t row = warp_id; row < rows; row += warp_stride) {
-        const float* r = xp + row * width;
-        double count = 0.0, mean = 0.0, m2 = 0.0;
-        for (int64_t c = lane; c < width; c += 32) {
-            welford_add_f64(count, mean, m2, static_cast<double>(__ldg(r + c)));
-        }
-        #pragma unroll
-        for (int d = 16; d > 0; d >>= 1) {
-            double cB = welford_shfl_down_f64(count, d);
-            double mB = welford_shfl_down_f64(mean, d);
-            double sB = welford_shfl_down_f64(m2, d);
-            welford_merge_f64(count, mean, m2, cB, mB, sB);
-        }
-        if (lane == 0) {
-            out[row] = welford_finalize_f32(mean, m2, f_denom, take_sqrt);
+        const int64_t base = row * width;
+        const float anchor = load_elem_f32<DTYPE>(xp, base);
+        float sum_d = shifted_var_pass1<DTYPE, 32>(xp, base, width, lane, vec_ok, anchor);
+        sum_d = warp_allsum_f32(sum_d);
+        const float mean_d = sum_d * inv_w;
+        float m2 = shifted_var_pass2<DTYPE, 32>(xp, base, width, lane, vec_ok, anchor, mean_d);
+        m2 = warp_allsum_f32(m2);
+        if (::isfinite(anchor) && ::isfinite(sum_d) && ::isfinite(m2)) {
+            if (lane == 0) {
+                welford_finalize_store<DTYPE>(
+                    out, row, static_cast<double>(anchor) + static_cast<double>(mean_d),
+                    static_cast<double>(m2), f_denom, take_sqrt);
+            }
+        } else {
+            welford_row_fallback_warp<DTYPE>(xp, out, row, width, f_denom, take_sqrt);
         }
     }
 }
 
-__global__ __launch_bounds__(256, 2) void k_var_std_welford_block_f32(
-    const float* __restrict__ xp, float* __restrict__ out,
+template <int DTYPE>
+__global__ __launch_bounds__(256) void k_var_std_2pass_block(
+    const void* __restrict__ xp, void* __restrict__ out,
     int64_t rows, int64_t width, float f_denom, int take_sqrt
 ) {
+    __shared__ float s_f32[8];
+    __shared__ float s_bcast[2];
     __shared__ double sc[8];
     __shared__ double sm[8];
     __shared__ double ss[8];
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int wid = tid >> 5;
-    const bool vec4_ok = ((width & 3) == 0) && is_aligned16(xp);
-    const int64_t w4 = width >> 2;
-    for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
-        const float* r = xp + row * width;
-        double count = 0.0, mean = 0.0, m2 = 0.0;
-        if (vec4_ok) {
-            const float4* r4 = reinterpret_cast<const float4*>(r);
-            for (int64_t c = tid; c < w4; c += 256) {
-                float4 v = __ldg(r4 + c);
-                welford_add_f64(count, mean, m2, static_cast<double>(v.x));
-                welford_add_f64(count, mean, m2, static_cast<double>(v.y));
-                welford_add_f64(count, mean, m2, static_cast<double>(v.z));
-                welford_add_f64(count, mean, m2, static_cast<double>(v.w));
-            }
-        } else {
-            for (int64_t c = tid; c < width; c += 256) {
-                welford_add_f64(count, mean, m2, static_cast<double>(__ldg(r + c)));
-            }
-        }
-        #pragma unroll
-        for (int d = 16; d > 0; d >>= 1) {
-            double cB = welford_shfl_down_f64(count, d);
-            double mB = welford_shfl_down_f64(mean, d);
-            double sB = welford_shfl_down_f64(m2, d);
-            welford_merge_f64(count, mean, m2, cB, mB, sB);
-        }
-        if (lane == 0) {
-            sc[wid] = count;
-            sm[wid] = mean;
-            ss[wid] = m2;
-        }
+    constexpr int VEC_ELEMS = (DTYPE == 0) ? 4 : 8;
+    const bool vec_ok = ((width & (VEC_ELEMS - 1)) == 0) && is_aligned16(xp);
+
+    auto block_reduce_sum_f32 = [&](float val) -> float {
+        val = warp_allsum_f32(val);
+        if (lane == 0) s_f32[wid] = val;
         __syncthreads();
         if (wid == 0) {
-            double c = (lane < 8) ? sc[lane] : 0.0;
-            double m = (lane < 8) ? sm[lane] : 0.0;
-            double s = (lane < 8) ? ss[lane] : 0.0;
+            float v = (lane < 8) ? s_f32[lane] : 0.0f;
             #pragma unroll
-            for (int d = 4; d > 0; d >>= 1) {
-                double cB = welford_shfl_down_f64(c, d);
-                double mB = welford_shfl_down_f64(m, d);
-                double sB = welford_shfl_down_f64(s, d);
-                welford_merge_f64(c, m, s, cB, mB, sB);
-            }
-            if (lane == 0) {
-                out[row] = welford_finalize_f32(m, s, f_denom, take_sqrt);
-            }
+            for (int o = 4; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+            if (lane == 0) s_bcast[0] = v;
         }
         __syncthreads();
+        return s_bcast[0];
+    };
+
+    for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
+        const int64_t base = row * width;
+        const float anchor = load_elem_f32<DTYPE>(xp, base);
+        float sum_d = shifted_var_pass1<DTYPE, 256>(xp, base, width, tid, vec_ok, anchor);
+        sum_d = block_reduce_sum_f32(sum_d);
+        const float mean_d = static_cast<float>(static_cast<double>(sum_d) / static_cast<double>(width));
+        float m2 = shifted_var_pass2<DTYPE, 256>(xp, base, width, tid, vec_ok, anchor, mean_d);
+        m2 = block_reduce_sum_f32(m2);
+
+        if (::isfinite(anchor) && ::isfinite(sum_d) && ::isfinite(m2)) {
+            if (tid == 0) {
+                welford_finalize_store<DTYPE>(
+                    out, row, static_cast<double>(anchor) + static_cast<double>(mean_d),
+                    static_cast<double>(m2), f_denom, take_sqrt);
+            }
+            if (row + gridDim.x < rows) __syncthreads();
+        } else {
+            welford_row_fallback_block<DTYPE>(xp, out, row, width, f_denom, take_sqrt, sc, sm, ss);
+        }
+    }
+}
+
+template <int DTYPE>
+static void launch_var_std_typed(
+    const void* x, void* out, int64_t rows, int64_t width,
+    float f_denom, int take_sqrt, cudaStream_t stream
+) {
+    constexpr int VEC_ELEMS = (DTYPE == 0) ? 4 : 8;
+    const bool vec_ok = ((width & (VEC_ELEMS - 1)) == 0) && is_aligned16(x);
+    if (vec_ok && width <= 512 && rows >= 8) {
+        const int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
+        if constexpr (DTYPE == 0) {
+            if (width <= 128) {
+                k_var_std_reg_warp_vec<0, 4><<<blocks, 256, 0, stream>>>(x, out, rows, width, f_denom, take_sqrt);
+            } else if (width <= 256) {
+                k_var_std_reg_warp_vec<0, 8><<<blocks, 256, 0, stream>>>(x, out, rows, width, f_denom, take_sqrt);
+            } else {
+                k_var_std_reg_warp_vec<0, 16><<<blocks, 256, 0, stream>>>(x, out, rows, width, f_denom, take_sqrt);
+            }
+        } else {
+            if (width <= 256) {
+                k_var_std_reg_warp_vec<DTYPE, 8><<<blocks, 256, 0, stream>>>(x, out, rows, width, f_denom, take_sqrt);
+            } else {
+                k_var_std_reg_warp_vec<DTYPE, 16><<<blocks, 256, 0, stream>>>(x, out, rows, width, f_denom, take_sqrt);
+            }
+        }
+    } else if (width <= 2048 && rows >= 8) {
+        const int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
+        k_var_std_2pass_warp<DTYPE><<<blocks, 256, 0, stream>>>(x, out, rows, width, f_denom, take_sqrt);
+    } else {
+        const int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
+        k_var_std_2pass_block<DTYPE><<<blocks, 256, 0, stream>>>(x, out, rows, width, f_denom, take_sqrt);
     }
 }
 
@@ -4848,24 +5133,29 @@ static inline float to_f32_ieee_host(double v) {
     return static_cast<float>(v);
 }
 
-void cuda_fast_var_std_welford_f32(
-    const float* x, float* out, int64_t rows, int64_t width,
-    double correction, int take_sqrt
+void cuda_fast_var_std_welford_typed(
+    const void* x, void* out, int64_t rows, int64_t width,
+    double correction, int take_sqrt, int dtype_id
 ) {
     if (rows <= 0 || width <= 0) return;
     // Match PyTorch 2.11 CUDA FP32 denominator policy: max(0.0f, float(width) - float(correction)).
     const float f_denom = to_f32_ieee_host(static_cast<double>(width)) - to_f32_ieee_host(correction);
     cudaStream_t stream = fast_ops_stream();
-    if (width <= 64) {
-        int blocks = static_cast<int>(std::min<int64_t>((rows + 7) / 8, 65535));
-        k_var_std_welford_warp_f32<<<blocks, 256, 0, stream>>>(
-            x, out, rows, width, f_denom, take_sqrt);
-    } else {
-        int blocks = static_cast<int>(std::min<int64_t>(rows, 65535));
-        k_var_std_welford_block_f32<<<blocks, 256, 0, stream>>>(
-            x, out, rows, width, f_denom, take_sqrt);
+    if (dtype_id == 0) {
+        launch_var_std_typed<0>(x, out, rows, width, f_denom, take_sqrt, stream);
+    } else if (dtype_id == 1) {
+        launch_var_std_typed<1>(x, out, rows, width, f_denom, take_sqrt, stream);
+    } else if (dtype_id == 2) {
+        launch_var_std_typed<2>(x, out, rows, width, f_denom, take_sqrt, stream);
     }
     checkCudaErrors(cudaGetLastError());
+}
+
+void cuda_fast_var_std_welford_f32(
+    const float* x, float* out, int64_t rows, int64_t width,
+    double correction, int take_sqrt
+) {
+    cuda_fast_var_std_welford_typed(x, out, rows, width, correction, take_sqrt, 0);
 }
 
 void cuda_fast_sum_lastdim_f32(

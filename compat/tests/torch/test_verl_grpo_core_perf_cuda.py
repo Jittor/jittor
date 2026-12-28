@@ -783,6 +783,73 @@ class TestEndToEndVerlGrpoPattern:
                     go_ov = torch.autograd.grad(so, (xo,), create_graph=cg)[0].detach().float().cpu().numpy()
                     np.testing.assert_array_equal(go_ov, np.array([0.0, 0.0], dtype=np.float32))
 
+    def test_typed_shifted_var_std_multi_width_and_extreme_fallback(self):
+        """FP32/FP16/BF16 shifted 2-pass register/warp/block kernels + FP64 overflow fallback."""
+        rng = np.random.default_rng(2026)
+        with torch.no_grad():
+            for dt, rtol, atol in (
+                (torch.float32, 1e-5, 1e-5),
+                (torch.float16, 2e-3, 2e-3),
+                (torch.bfloat16, 2e-2, 2e-2),
+            ):
+                for shape in ((1, 1), (4, 2), (16, 17), (16, 64), (16, 128),
+                              (32, 128, 256), (16, 512), (16, 1024), (16, 2048), (4, 4097)):
+                    arr = rng.standard_normal(shape).astype(np.float32)
+                    x = torch.tensor(arr, device="cuda", dtype=dt)
+                    x.sync(True)
+                    assert x.is_finished
+                    x_q = x.float().cpu().numpy().astype(np.float64)
+                    for corr in (0.0, 1.0, 0.5):
+                        for take_sqrt, fn in ((False, torch.var), (True, torch.std)):
+                            ye = fn(x, dim=-1, correction=corr)
+                            assert ye.is_finished
+                            ye_np = ye.float().cpu().numpy()
+                            xp = torch.tensor(arr, device="cuda", dtype=dt) + 0.0
+                            assert not xp.is_finished
+                            yp = fn(xp, dim=-1, correction=corr)
+                            assert not yp.is_finished
+                            yp_np = yp.float().cpu().numpy()
+                            if shape[-1] - corr > 0:
+                                ref_e = np.var(x_q, axis=-1, ddof=corr)
+                                if take_sqrt:
+                                    ref_e = np.sqrt(ref_e)
+                                np.testing.assert_allclose(ye_np, ref_e, rtol=rtol, atol=atol)
+                                np.testing.assert_allclose(yp_np, ref_e, rtol=rtol, atol=atol)
+                            else:
+                                assert np.all(np.isnan(ye.float().cpu().numpy())) or np.all(np.isinf(ye.float().cpu().numpy()))
+
+            # Extreme +-1e38 overflow, constant 1e38, near-constant 1e5, NaN/Inf across all 3 launch tiers
+            for w in (4, 256, 1024, 4097):
+                arr = np.full((16, w), 1e38, dtype=np.float32)
+                arr[:, 1::2] = -1e38
+                x = torch.tensor(arr, device="cuda", dtype=torch.float32)
+                jt.sync_all(True)
+                s = torch.std(x, dim=-1, correction=0)
+                assert s.is_finished
+                ref_s = float(np.std(arr[0].astype(np.float64), ddof=0))
+                np.testing.assert_allclose(s.cpu().numpy(), np.full((16,), ref_s), rtol=1e-5, atol=0)
+
+                xc = torch.full((16, w), 1e38, device="cuda", dtype=torch.float32)
+                jt.sync_all(True)
+                assert torch.var(xc, dim=-1).max().item() == 0.0
+                assert torch.std(xc, dim=-1).max().item() == 0.0
+
+                arr_nc = np.full((16, w), 100000.0, dtype=np.float32)
+                arr_nc[:, ::2] = 100001.0
+                xnc = torch.tensor(arr_nc, device="cuda", dtype=torch.float32)
+                jt.sync_all(True)
+                ref_v = float(np.var(arr_nc[0].astype(np.float64), ddof=1))
+                np.testing.assert_allclose(torch.var(xnc, dim=-1).cpu().numpy(), np.full((16,), ref_v), rtol=1e-5)
+
+                arr_sp = np.ones((16, w), dtype=np.float32)
+                arr_sp[0, w // 2] = np.nan
+                arr_sp[1, w // 2] = np.inf
+                arr_sp[2, w // 2] = -np.inf
+                xsp = torch.tensor(arr_sp, device="cuda", dtype=torch.float32)
+                jt.sync_all(True)
+                vsp = torch.var(xsp, dim=-1).cpu().numpy()
+                assert np.all(np.isnan(vsp[:3])) and np.all(vsp[3:] == 0.0)
+
     def test_fp16_bf16_std_no_pre_sqrt_overflow_underflow(self):
         """Astra #189 P1-1: apply _std_sqrt in FP64 before casting to FP16/BF16."""
         # FP16 [-500, 500] has var=500000 (overflows FP16 65504) but std=707.0 (fits FP16).
