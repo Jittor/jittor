@@ -13,7 +13,7 @@ class TestCudaStreams(unittest.TestCase):
     def test_cuda_api_objects_are_pickleable_and_describe_limits(self):
         import pickle
         from jittor.compat.torch.fidelity import Fidelity, fidelity_of
-        for name in ("Stream", "Event", "device", "device_of", "FloatTensor",
+        for name in ("Stream", "StreamContext", "Event", "device", "device_of", "FloatTensor",
                      "current_stream", "set_stream", "default_stream", "memory_stats",
                      "memory_allocated", "empty_cache", "get_rng_state"):
             implementation = getattr(torch.cuda, name)
@@ -117,6 +117,25 @@ class TestCudaStreams(unittest.TestCase):
         stream = torch.cuda.Stream(device=0, priority=-1)
         self.assertEqual(stream.device, torch.device("cuda", 0))
         self.assertEqual(stream.priority, -1)
+
+    def test_public_stream_context_restores_after_exception(self):
+        from jittor.compat.torch.fidelity import Fidelity, fidelity_of
+
+        def context(stream: torch.cuda.Stream) -> torch.cuda.StreamContext:
+            return torch.cuda.stream(stream)
+
+        before = torch.cuda.current_stream()
+        stream = torch.cuda.Stream()
+        ctx = context(stream)
+        self.assertIsInstance(ctx, torch.cuda.StreamContext)
+        self.assertIs(fidelity_of("torch.cuda.StreamContext").level, Fidelity.APPROXIMATE)
+        with self.assertRaisesRegex(RuntimeError, "abort"):
+            with ctx, torch.cuda.StreamContext(None):
+                self.assertIs(torch.cuda.current_stream(), stream)
+                raise RuntimeError("abort")
+        self.assertIs(torch.cuda.current_stream(), before)
+        with self.assertRaises(TypeError):
+            torch.cuda.StreamContext(object())
 
     def test_stream_context_restores_nested_state(self):
         default = torch.cuda.default_stream()

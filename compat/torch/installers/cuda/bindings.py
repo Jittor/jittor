@@ -228,7 +228,8 @@ def _install_cuda(g, registry=None):
     # Jittor currently launches CUDA/ACL work on one physical backend stream.
     # Keep the Python-visible current-stream identity coherent while all logical
     # streams remain serialized on that physical stream.
-    cuda.stream = _StreamContext
+    cuda.StreamContext = _StreamContext
+    cuda.stream = cuda.StreamContext
     cuda.set_stream = _set_stream
     cuda.current_stream = _current_stream
     cuda.default_stream = _api_cuda_default_stream
