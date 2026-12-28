@@ -54,7 +54,7 @@ _FLASH_BACKWARD_GEN_DROPOUT_SRC = code_program(
 
 
 from ._code import acl_code as flashattention_cmd
-from .._soc import kernel_available, soc_name
+from .._soc import acl_enabled, kernel_available, soc_name
 
 
 def _dummy_var(tensor):
@@ -1185,7 +1185,7 @@ def scaled_dot_product_attention_acl(
     query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None, enable_gqa=False
 ):
     """Return fused ACL SDPA for verified inference and training regimes."""
-    if not (compiler.has_acl and jt.flags.use_cuda and jt.flags.use_acl):
+    if not acl_enabled(jt):
         return None
     training = not getattr(jt.flags, "no_grad", 0)
     drop_p = float(dropout_p or 0.0)
