@@ -703,6 +703,148 @@ struct PlanScratchCleanup {
     }
 };
 
+// Cache misses write the exact key and hits compare one descriptor at a
+// time. Keep both encodings identical without allocating a key on hits.
+static inline bool describe_plan_op(
+        const ExecPlan& plan, int i, bool uniform_backend,
+        PlanOpDesc& desc, int8_t& tiny_numel) {
+    Op* o = plan.ops[i];
+    const int in_b = plan.op_inputs_begin[i];
+    const int in_e = plan.op_inputs_begin[i + 1];
+    const int out_b = plan.op_outputs_begin[i];
+    const int out_e = plan.op_outputs_begin[i + 1];
+    const int in_cnt = in_e - in_b;
+    const int out_cnt = out_e - out_b;
+    if (out_cnt == 0 || in_cnt > 65535 || out_cnt > 65535)
+        return false;
+    const auto otype = o->type();
+    desc.op_type = (uint8_t)otype;
+    if (o->float32_precision.matmul < -1 || o->float32_precision.matmul > 14
+            || o->float32_precision.cudnn < -1 || o->float32_precision.cudnn > 14)
+        return false;
+    desc.float32_precision = (uint8_t)(((o->float32_precision.matmul + 1) & 0xf)
+        | (((o->float32_precision.cudnn + 1) & 0xf) << 4));
+    desc.op_backend = uniform_backend ? 0 : (uint8_t)o->requested_backend();
+    desc.in_count = (uint16_t)in_cnt;
+    desc.out_count = (uint16_t)out_cnt;
+    if (otype == OpType::reduce)
+        desc.reduce_mask = plan_reduce_mask(o);
+
+    // Match the fuser's scalar and tiny sibling classification.
+    char scalar = 1;
+    int8_t scalar_rank = -1;
+    tiny_numel = 0;
+    if (otype == OpType::element) {
+        int64 numel = -1;
+        int rank = -1;
+        bool all_same_num = true;
+        bool all_same_rank = true;
+        for (int k = out_b; k < out_e; ++k) {
+            Var* out = plan.op_outputs[k];
+            if (out->num != 1) scalar = 0;
+            if (numel < 0) {
+                numel = out->num;
+                rank = (int)out->shape.size();
+                if (numel < 1 || numel > kTinyVarNumel) all_same_num = false;
+            } else {
+                if (out->num != numel) all_same_num = false;
+                if ((int)out->shape.size() != rank) all_same_rank = false;
+            }
+            if (!scalar && !all_same_num) break;
+        }
+        if (all_same_num) {
+            for (int k = in_b; k < in_e; ++k) {
+                Var* in = plan.op_inputs[k].first;
+                if (numel < 0) {
+                    numel = in->num;
+                    rank = (int)in->shape.size();
+                    if (numel < 1 || numel > kTinyVarNumel) { all_same_num = false; break; }
+                } else {
+                    if (in->num != numel) { all_same_num = false; break; }
+                    if (numel == 1 && (int)in->shape.size() != rank) all_same_rank = false;
+                }
+            }
+            if (all_same_num && numel >= 1 && numel <= kTinyVarNumel) {
+                tiny_numel = (int8_t)numel;
+                if (numel == 1 && all_same_rank && rank >= 0 && rank <= 127)
+                    scalar_rank = (int8_t)rank;
+            }
+        }
+    } else {
+        for (int k = out_b; k < out_e; ++k)
+            if (plan.op_outputs[k]->num != 1) { scalar = 0; break; }
+    }
+    desc.op_scalar_rank = scalar_rank;
+    desc.pad0 = 0;
+
+    uint8_t oflags = 0;
+    if (o->flags.get(NodeFlags::_node_order_low)) oflags |= 1u << 0;
+    if (o->flags.get(NodeFlags::_node_order_high)) oflags |= 1u << 1;
+    if (o->flag(OpFlags::_manual_set_vnbb) && out_cnt >= 3) oflags |= 1u << 2;
+    if (scalar) oflags |= 1u << 3;
+    if (in_cnt == 0) oflags |= 1u << 4;
+    if (in_cnt > 2) oflags |= 1u << 5;
+    if (in_cnt == 2) {
+        Op* a = plan.op_inputs[in_b].first->input();
+        Op* b = plan.op_inputs[in_b + 1].first->input();
+        if ((a && a->type() == OpType::broadcast) || (b && b->type() == OpType::broadcast))
+            oflags |= 1u << 6;
+    }
+    if (out_cnt == 1) oflags |= 1u << 7;
+    desc.flags = oflags;
+    return true;
+}
+
+static inline uint16_t plan_var_flags(
+        Var* v, bool has_ext_data_cons, bool has_int_ctrl_cons,
+        bool has_terminal_other_cons) {
+    uint16_t vflags = 0;
+    if (v->dtype() == ns_float16 || v->dtype() == ns_bfloat16) vflags |= 1u << 0;
+    if (v->dtype() == ns_bool) vflags |= 1u << 1;
+    if (v->flag(VarFlags::_stop_fuse)) vflags |= 1u << 2;
+    if (v->flag(VarFlags::_out_hint)) vflags |= 1u << 3;
+    if (v->flag(VarFlags::_force_fuse)) vflags |= 1u << 4;
+    if (v->flag(VarFlags::_kept)) vflags |= 1u << 5;
+    if (v->holder) vflags |= 1u << 6;
+    if (v->flag(VarFlags::_fused_before)) vflags |= 1u << 7;
+    if (v->flag(VarFlags::_needed_by_backward) && v->liveness.backward.active()) vflags |= 1u << 8;
+    if (v->outputs().size() >= 16) vflags |= 1u << 9;
+    if (has_ext_data_cons) vflags |= 1u << 10;
+    if (has_int_ctrl_cons) vflags |= 1u << 11;
+    if (v->num == 1 && is_number_constant_var(v)) vflags |= 1u << 12;
+    if (has_terminal_other_cons && v->size >= 16384) vflags |= 1u << 13;
+    if (v->num == 0) vflags |= 1u << 14;
+    if (v->num <= 1) vflags |= 1u << 15;
+    return vflags;
+}
+
+// The first five properties are known while visiting the input. The tiny
+// sibling bit needs both op descriptors, including the forward sibling.
+static constexpr uint32_t kPlanTinySibling = 1u << 5;
+
+static inline uint32_t plan_sibling_properties(Var* v, bool control, int64 tt) {
+    uint32_t props = 0;
+    if (control) props |= 1u << 0;
+    if (v->flag(VarFlags::_stop_fuse)) props |= 1u << 1;
+    if (v->dtype() == ns_float16 || v->dtype() == ns_bfloat16) props |= 1u << 2;
+    if (v->outputs().size() >= 16) props |= 1u << 3;
+    if (v->tflag == tt) props |= 1u << 4;
+    return props;
+}
+
+static inline bool is_plan_tiny_sibling(
+        const ExecPlanKey& key, const PlanSiblingEdge& edge,
+        const vector<int8_t>& tiny_numel, Var* v) {
+    if (v->num == 1) {
+        const int rank = (int)v->shape.size();
+        return key.ops[edge.op_i].op_scalar_rank == rank
+            && key.ops[edge.other_id].op_scalar_rank == rank;
+    }
+    return v->outputs().size() < 16
+        && tiny_numel[edge.op_i] == v->num
+        && tiny_numel[edge.other_id] == v->num;
+}
+
 static bool extract_exec_plan_key(
         ExecPlan& plan,
         int64 tt,
@@ -768,99 +910,15 @@ static bool extract_exec_plan_key(
     PlanScratchCleanup cleanup{ext_var_map, tiny_sib_edges, scratch.shape_classes};
     int32_t next_ext_id = 0;
 
-    bool ok = true;
     for (int i = 0; i < op_num; ++i) {
         if (i + 8 < op_num) __builtin_prefetch(ops[i + 8]);
         Op* o = ops[i];
         const int in_b = in_begin[i];
-        const int in_e = in_begin[i + 1];
-        const int out_b = out_begin[i];
-        const int out_e = out_begin[i + 1];
-        const int in_cnt = in_e - in_b;
-        const int out_cnt = out_e - out_b;
-        if (out_cnt == 0 || in_cnt > 65535 || out_cnt > 65535) {
-            ok = false;
-            break;
-        }
-        const auto otype = o->type();
         PlanOpDesc desc;
-        desc.op_type = (uint8_t)otype;
-        if (o->float32_precision.matmul < -1 || o->float32_precision.matmul > 14
-                || o->float32_precision.cudnn < -1 || o->float32_precision.cudnn > 14) {
-            ok = false;
-            break;
-        }
-        desc.float32_precision = (uint8_t)(((o->float32_precision.matmul + 1) & 0xf)
-            | (((o->float32_precision.cudnn + 1) & 0xf) << 4));
-        desc.op_backend = uniform_backend ? 0 : (uint8_t)o->requested_backend();
-        desc.in_count = (uint16_t)in_cnt;
-        desc.out_count = (uint16_t)out_cnt;
-        if (otype == OpType::reduce)
-            desc.reduce_mask = plan_reduce_mask(o);
-
-        // Exact scalar / tiny traits matching fuser.cc:173-216.
-        char scalar = 1;
-        int8_t scalar_rank = -1;
-        int8_t tiny_numel = 0;
-        if (otype == OpType::element) {
-            int64 numel = -1;
-            int rank = -1;
-            bool all_same_num = true;
-            bool all_same_rank = true;
-            for (int k = out_b; k < out_e; ++k) {
-                Var* out = plan.op_outputs[k];
-                if (out->num != 1) scalar = 0;
-                if (numel < 0) {
-                    numel = out->num;
-                    rank = (int)out->shape.size();
-                    if (numel < 1 || numel > kTinyVarNumel) all_same_num = false;
-                } else {
-                    if (out->num != numel) all_same_num = false;
-                    if ((int)out->shape.size() != rank) all_same_rank = false;
-                }
-                if (!scalar && !all_same_num) break;
-            }
-            if (all_same_num) {
-                for (int k = in_b; k < in_e; ++k) {
-                    Var* in = plan.op_inputs[k].first;
-                    if (numel < 0) {
-                        numel = in->num;
-                        rank = (int)in->shape.size();
-                        if (numel < 1 || numel > kTinyVarNumel) { all_same_num = false; break; }
-                    } else {
-                        if (in->num != numel) { all_same_num = false; break; }
-                        if (numel == 1 && (int)in->shape.size() != rank) all_same_rank = false;
-                    }
-                }
-                if (all_same_num && numel >= 1 && numel <= kTinyVarNumel) {
-                    tiny_numel = (int8_t)numel;
-                    if (numel == 1 && all_same_rank && rank >= 0 && rank <= 127)
-                        scalar_rank = (int8_t)rank;
-                }
-            }
-        } else {
-            for (int k = out_b; k < out_e; ++k)
-                if (plan.op_outputs[k]->num != 1) { scalar = 0; break; }
-        }
-        desc.op_scalar_rank = scalar_rank;
-        desc.pad0 = 0;
+        int8_t tiny_numel;
+        if (!describe_plan_op(plan, i, uniform_backend, desc, tiny_numel))
+            return false;
         op_tiny_numel[i] = tiny_numel;
-
-        uint8_t oflags = 0;
-        if (o->flags.get(NodeFlags::_node_order_low)) oflags |= 1u << 0;
-        if (o->flags.get(NodeFlags::_node_order_high)) oflags |= 1u << 1;
-        if (o->flag(OpFlags::_manual_set_vnbb) && out_cnt >= 3) oflags |= 1u << 2;
-        if (scalar) oflags |= 1u << 3;
-        if (in_cnt == 0) oflags |= 1u << 4;
-        if (in_cnt > 2) oflags |= 1u << 5;
-        if (in_cnt == 2) {
-            Op* a = plan.op_inputs[in_b].first->input();
-            Op* b = plan.op_inputs[in_b + 1].first->input();
-            if ((a && a->type() == OpType::broadcast) || (b && b->type() == OpType::broadcast))
-                oflags |= 1u << 6;
-        }
-        if (out_cnt == 1) oflags |= 1u << 7;
-        desc.flags = oflags;
         key.ops[i] = desc;
 
         // Walk live `_inputs` in lockstep with `plan.op_inputs[in_b..in_e)`
@@ -890,14 +948,8 @@ static bool extract_exec_plan_key(
                 if (other && other->tflag == tt) {
                     const int other_id = other->batch_index_at(tt);
                     if (other_id != i) {
-                        uint32_t vprops = 0;
-                        if (self.index < 0 || sib.index < 0) vprops |= 1u << 0;
-                        if (v->flag(VarFlags::_stop_fuse)) vprops |= 1u << 1;
-                        if (v->dtype() == ns_float16 || v->dtype() == ns_bfloat16) vprops |= 1u << 2;
-                        if (v->outputs().size() >= 16) vprops |= 1u << 3;
-                        if (v->tflag == tt) vprops |= 1u << 4;
-                        // bit 5 (is_tiny_sibling) is resolved right after this loop
-                        // once all ops' op_scalar_rank and op_tiny_numel are populated.
+                        const auto vprops = plan_sibling_properties(
+                            v, self.index < 0 || sib.index < 0, tt);
                         const uint32_t edge_idx = (uint32_t)key.sibling_edges.size();
                         key.sibling_edges.push_back({(uint32_t)i, (uint32_t)other_id, vprops});
                         if (fuse_scalar_chains && fuse_tiny_op_limit > 0
@@ -909,27 +961,14 @@ static bool extract_exec_plan_key(
             }
             ++k;
         }
-        if (!ok) break;
     }
-
-    if (!ok) return false;
 
     // Resolve exact 1-bit tiny_sibling_edge predicate (matching fuser.cc:248-264)
     // instead of encoding exact 2..16 element counts on every op and var.
     for (const auto& te : tiny_sib_edges) {
         auto& se = key.sibling_edges[te.first];
-        Var* v = te.second;
-        bool is_tiny_sib = false;
-        if (v->num == 1) {
-            const int rank = (int)v->shape.size();
-            is_tiny_sib = (int)key.ops[se.op_i].op_scalar_rank == rank
-                && (int)key.ops[se.other_id].op_scalar_rank == rank;
-        } else if (v->outputs().size() < 16) {
-            const int8_t numel = (int8_t)v->num;
-            is_tiny_sib = op_tiny_numel[se.op_i] == numel
-                && op_tiny_numel[se.other_id] == numel;
-        }
-        if (is_tiny_sib) se.var_props |= 1u << 5;
+        if (is_plan_tiny_sibling(key, se, op_tiny_numel, te.second))
+            se.var_props |= kPlanTinySibling;
     }
     tiny_sib_edges.clear();
 
@@ -971,23 +1010,8 @@ static bool extract_exec_plan_key(
 
         PlanVarDesc vdesc;
         vdesc.producer_op_idx = prod_idx;
-        uint16_t vflags = 0;
-        if (v->dtype() == ns_float16 || v->dtype() == ns_bfloat16) vflags |= 1u << 0;
-        if (v->dtype() == ns_bool) vflags |= 1u << 1;
-        if (v->flag(VarFlags::_stop_fuse)) vflags |= 1u << 2;
-        if (v->flag(VarFlags::_out_hint)) vflags |= 1u << 3;
-        if (v->flag(VarFlags::_force_fuse)) vflags |= 1u << 4;
-        if (v->flag(VarFlags::_kept)) vflags |= 1u << 5;
-        if (v->holder) vflags |= 1u << 6;
-        if (v->flag(VarFlags::_fused_before)) vflags |= 1u << 7;
-        if (v->flag(VarFlags::_needed_by_backward) && v->liveness.backward.active()) vflags |= 1u << 8;
-        if (v->outputs().size() >= 16) vflags |= 1u << 9;
-        if (has_ext_data_cons) vflags |= 1u << 10;
-        if (has_int_ctrl_cons) vflags |= 1u << 11;
-        if (v->num == 1 && is_number_constant_var(v)) vflags |= 1u << 12;
-        if (has_terminal_other_cons && v->size >= 16384) vflags |= 1u << 13;
-        if (v->num == 0) vflags |= 1u << 14;
-        if (v->num <= 1) vflags |= 1u << 15;
+        const uint16_t vflags = plan_var_flags(
+            v, has_ext_data_cons, has_int_ctrl_cons, has_terminal_other_cons);
         vdesc.flags = vflags;
         vdesc.pad0 = 0;
         vdesc.rank = (uint8_t)v->shape.size();
@@ -1123,16 +1147,12 @@ static bool extract_exec_plan_key(
                         int ovi = out_var[out_begin[u]];
                         if (ovi < 0 || all_vars[ovi]->num == 1) continue;
                         uint16_t sc = 0;
-                        if (!get_shape_class(all_vars[ovi]->shape, sc)) {
-                            ok = false;
-                            break;
-                        }
+                        if (!get_shape_class(all_vars[ovi]->shape, sc))
+                            return false;
                         key.vars[ovi].shape_class = (uint16_t)(sc + 1);
                     }
-                    if (!ok) break;
                 }
                 shape_classes.clear();
-                if (!ok) return false;
             }
         }
     }
@@ -1196,89 +1216,11 @@ static bool verify_cached_plan_direct(
         if (i + 8 < op_num) __builtin_prefetch(ops[i + 8]);
         Op* o = ops[i];
         const int in_b = in_begin[i];
-        const int in_e = in_begin[i + 1];
-        const int out_b = out_begin[i];
-        const int out_e = out_begin[i + 1];
-        const int in_cnt = in_e - in_b;
-        const int out_cnt = out_e - out_b;
-        if (out_cnt == 0 || in_cnt > 65535 || out_cnt > 65535)
-            return false;
-        const auto otype = o->type();
         PlanOpDesc desc;
-        desc.op_type = (uint8_t)otype;
-        if (o->float32_precision.matmul < -1 || o->float32_precision.matmul > 14
-                || o->float32_precision.cudnn < -1 || o->float32_precision.cudnn > 14)
+        int8_t tiny_numel;
+        if (!describe_plan_op(plan, i, uniform_backend, desc, tiny_numel))
             return false;
-        desc.float32_precision = (uint8_t)(((o->float32_precision.matmul + 1) & 0xf)
-            | (((o->float32_precision.cudnn + 1) & 0xf) << 4));
-        desc.op_backend = uniform_backend ? 0 : (uint8_t)o->requested_backend();
-        desc.in_count = (uint16_t)in_cnt;
-        desc.out_count = (uint16_t)out_cnt;
-        if (otype == OpType::reduce)
-            desc.reduce_mask = plan_reduce_mask(o);
-
-        char scalar = 1;
-        int8_t scalar_rank = -1;
-        int8_t tiny_numel = 0;
-        if (otype == OpType::element) {
-            int64 numel = -1;
-            int rank = -1;
-            bool all_same_num = true;
-            bool all_same_rank = true;
-            for (int k = out_b; k < out_e; ++k) {
-                Var* out = plan.op_outputs[k];
-                if (out->num != 1) scalar = 0;
-                if (numel < 0) {
-                    numel = out->num;
-                    rank = (int)out->shape.size();
-                    if (numel < 1 || numel > kTinyVarNumel) all_same_num = false;
-                } else {
-                    if (out->num != numel) all_same_num = false;
-                    if ((int)out->shape.size() != rank) all_same_rank = false;
-                }
-                if (!scalar && !all_same_num) break;
-            }
-            if (all_same_num) {
-                for (int k = in_b; k < in_e; ++k) {
-                    Var* in = plan.op_inputs[k].first;
-                    if (numel < 0) {
-                        numel = in->num;
-                        rank = (int)in->shape.size();
-                        if (numel < 1 || numel > kTinyVarNumel) { all_same_num = false; break; }
-                    } else {
-                        if (in->num != numel) { all_same_num = false; break; }
-                        if (numel == 1 && (int)in->shape.size() != rank) all_same_rank = false;
-                    }
-                }
-                if (all_same_num && numel >= 1 && numel <= kTinyVarNumel) {
-                    tiny_numel = (int8_t)numel;
-                    if (numel == 1 && all_same_rank && rank >= 0 && rank <= 127)
-                        scalar_rank = (int8_t)rank;
-                }
-            }
-        } else {
-            for (int k = out_b; k < out_e; ++k)
-                if (plan.op_outputs[k]->num != 1) { scalar = 0; break; }
-        }
-        desc.op_scalar_rank = scalar_rank;
-        desc.pad0 = 0;
         if (check_tiny) op_tiny_numel[i] = tiny_numel;
-
-        uint8_t oflags = 0;
-        if (o->flags.get(NodeFlags::_node_order_low)) oflags |= 1u << 0;
-        if (o->flags.get(NodeFlags::_node_order_high)) oflags |= 1u << 1;
-        if (o->flag(OpFlags::_manual_set_vnbb) && out_cnt >= 3) oflags |= 1u << 2;
-        if (scalar) oflags |= 1u << 3;
-        if (in_cnt == 0) oflags |= 1u << 4;
-        if (in_cnt > 2) oflags |= 1u << 5;
-        if (in_cnt == 2) {
-            Op* a = plan.op_inputs[in_b].first->input();
-            Op* b = plan.op_inputs[in_b + 1].first->input();
-            if ((a && a->type() == OpType::broadcast) || (b && b->type() == OpType::broadcast))
-                oflags |= 1u << 6;
-        }
-        if (out_cnt == 1) oflags |= 1u << 7;
-        desc.flags = oflags;
         if (std::memcmp(&desc, &ckey.ops[i], sizeof(PlanOpDesc)) != 0)
             return false;
 
@@ -1305,19 +1247,15 @@ static bool verify_cached_plan_direct(
                     const int other_id = other->batch_index_at(tt);
                     if (other_id != i) {
                         if (sib_cur >= sib_total) return false;
-                        uint32_t vprops = 0;
-                        if (self.index < 0 || sib.index < 0) vprops |= 1u << 0;
-                        if (v->flag(VarFlags::_stop_fuse)) vprops |= 1u << 1;
-                        if (v->dtype() == ns_float16 || v->dtype() == ns_bfloat16) vprops |= 1u << 2;
-                        if (v->outputs().size() >= 16) vprops |= 1u << 3;
-                        if (v->tflag == tt) vprops |= 1u << 4;
+                        const auto vprops = plan_sibling_properties(
+                            v, self.index < 0 || sib.index < 0, tt);
                         const auto& cse = ckey.sibling_edges[sib_cur];
                         if (cse.op_i != (uint32_t)i || cse.other_id != (uint32_t)other_id
-                                || (cse.var_props & 0x1fu) != vprops)
+                                || (cse.var_props & (kPlanTinySibling - 1)) != vprops)
                             return false;
                         if (check_tiny && v->num >= 1 && v->num <= kTinyVarNumel) {
                             tiny_sib_edges.emplace_back((uint32_t)sib_cur, v);
-                        } else if (cse.var_props & (1u << 5)) {
+                        } else if (cse.var_props & kPlanTinySibling) {
                             return false;
                         }
                         ++sib_cur;
@@ -1331,18 +1269,8 @@ static bool verify_cached_plan_direct(
 
     for (const auto& te : tiny_sib_edges) {
         const auto& cse = ckey.sibling_edges[te.first];
-        Var* v = te.second;
-        bool is_tiny_sib = false;
-        if (v->num == 1) {
-            const int rank = (int)v->shape.size();
-            is_tiny_sib = (int)ckey.ops[cse.op_i].op_scalar_rank == rank
-                && (int)ckey.ops[cse.other_id].op_scalar_rank == rank;
-        } else if (v->outputs().size() < 16) {
-            const int8_t numel = (int8_t)v->num;
-            is_tiny_sib = op_tiny_numel[cse.op_i] == numel
-                && op_tiny_numel[cse.other_id] == numel;
-        }
-        if (((cse.var_props >> 5) & 1u) != (is_tiny_sib ? 1u : 0u))
+        if (bool(cse.var_props & kPlanTinySibling)
+                != is_plan_tiny_sibling(ckey, cse, op_tiny_numel, te.second))
             return false;
     }
 
@@ -1385,23 +1313,8 @@ static bool verify_cached_plan_direct(
         const PlanVarDesc& cv = ckey.vars[i];
         PlanVarDesc vdesc;
         vdesc.producer_op_idx = prod_idx;
-        uint16_t vflags = 0;
-        if (v->dtype() == ns_float16 || v->dtype() == ns_bfloat16) vflags |= 1u << 0;
-        if (v->dtype() == ns_bool) vflags |= 1u << 1;
-        if (v->flag(VarFlags::_stop_fuse)) vflags |= 1u << 2;
-        if (v->flag(VarFlags::_out_hint)) vflags |= 1u << 3;
-        if (v->flag(VarFlags::_force_fuse)) vflags |= 1u << 4;
-        if (v->flag(VarFlags::_kept)) vflags |= 1u << 5;
-        if (v->holder) vflags |= 1u << 6;
-        if (v->flag(VarFlags::_fused_before)) vflags |= 1u << 7;
-        if (v->flag(VarFlags::_needed_by_backward) && v->liveness.backward.active()) vflags |= 1u << 8;
-        if (v->outputs().size() >= 16) vflags |= 1u << 9;
-        if (has_ext_data_cons) vflags |= 1u << 10;
-        if (has_int_ctrl_cons) vflags |= 1u << 11;
-        if (v->num == 1 && is_number_constant_var(v)) vflags |= 1u << 12;
-        if (has_terminal_other_cons && v->size >= 16384) vflags |= 1u << 13;
-        if (v->num == 0) vflags |= 1u << 14;
-        if (v->num <= 1) vflags |= 1u << 15;
+        const uint16_t vflags = plan_var_flags(
+            v, has_ext_data_cons, has_int_ctrl_cons, has_terminal_other_cons);
         vdesc.flags = vflags;
         vdesc.pad0 = 0;
         vdesc.rank = (uint8_t)v->shape.size();
