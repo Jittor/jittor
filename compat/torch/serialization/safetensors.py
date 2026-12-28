@@ -4,11 +4,11 @@ import os
 import struct
 import threading
 from types import MappingProxyType
-import mmap as _mmap
 
 import numpy as np
 import jittor as jt
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
+from ._range_reader import RangeReader
 from ..context import get_install_context, registry_for
 from ..fidelity import Fidelity, register_api_bindings
 from ...diagnostics import EXPECTED, swallowed
@@ -74,14 +74,8 @@ def _to_tensor(array, st_dtype, device):
     return tensor.to(device=target_device)
 
 
-def _read_range(filename, offset, length):
-    with open(filename, "rb") as fh:
-        fh.seek(offset)
-        raw = fh.read(length)
-    if len(raw) != length:
-        raise EOFError("short safetensors payload: expected %d bytes, got %d"
-                       % (length, len(raw)))
-    return raw
+def _read_range(source, offset, length):
+    return source.read(offset, length)
 
 
 def _contiguous_span(shape, idx):
@@ -145,13 +139,21 @@ def _raw_to_tensor(raw, st_dtype, shape, device):
     return tensor.to(device=target_device)
 
 
+def _read_payload(key, reader, offset, length):
+    # Only the checkpoint codec knows the name of the affected tensor.
+    try:
+        return _read_range(reader, offset, length)
+    except EOFError as error:
+        raise EOFError("%s for %r" % (error, key)) from error
+
+
 class _PySafeSlice:
     def __init__(self, raw, st_dtype, shape, device="cpu", source=None):
         self._raw = raw
         self._dtype = st_dtype
         self._shape = shape
         self._device = device
-        # ``source`` is (filename, byte offset, byte length). Bytes stay on
+        # ``source`` is (tensor key, reader, byte offset, byte length). Bytes stay on
         # disk until a selection needs them, matching the native reader.
         self._source = source
 
@@ -163,8 +165,7 @@ class _PySafeSlice:
 
     def _read_all(self):
         if self._raw is None:
-            filename, offset, length = self._source
-            self._raw = _read_range(filename, offset, length)
+            self._raw = _read_payload(*self._source)
         return self._raw
 
     def __getitem__(self, idx):
@@ -172,8 +173,8 @@ class _PySafeSlice:
         if span is not None:
             start, count, out_shape = span
             itemsize = _ST[self._dtype][1]
-            filename, offset, _length = self._source
-            raw = _read_range(filename, offset + start * itemsize, count * itemsize)
+            key, reader, offset, _length = self._source
+            raw = _read_payload(key, reader, offset + start * itemsize, count * itemsize)
             return _raw_to_tensor(raw, self._dtype, out_shape, self._device)
         raw = self._read_all()
         if idx is Ellipsis:
@@ -258,12 +259,10 @@ def _parse_header(prefix, read_header, total_size):
 
 class _PySafeOpen:
     def __init__(self, filename, framework="pt", device="cpu", backend="mmap", mmap_handle=None):
-        self._filename = filename
+        self._reader = RangeReader(filename)
         self._device = device
         self._mmap = mmap_handle
         self._backend = backend
-        self._owned_fh = None
-        self._fh_lock = threading.Lock()
         with open(filename, "rb") as fh:
             size = os.fstat(fh.fileno()).st_size
             self._header, n = _parse_header(fh.read(8), fh.read, size)
@@ -280,41 +279,9 @@ class _PySafeOpen:
     def metadata(self):
         return self._meta
 
-    def _read_range(self, fh, absolute, length):
-        if length == 0:
-            return bytearray()
-        buf = bytearray(length)
-        if hasattr(os, "preadv"):
-            fd = fh.fileno()
-            with memoryview(buf) as view:
-                got = 0
-                while got < length:
-                    n = os.preadv(fd, [view[got:]], absolute + got)
-                    if not n:
-                        break
-                    got += n
-            return buf if got == length else buf[:got]
-        if hasattr(os, "pread"):
-            fd = fh.fileno()
-            with memoryview(buf) as view:
-                got = 0
-                while got < length:
-                    chunk = os.pread(fd, length - got, absolute + got)
-                    if not chunk:
-                        break
-                    view[got:got + len(chunk)] = chunk
-                    got += len(chunk)
-            return buf if got == length else buf[:got]
-        with self._fh_lock:
-            fh.seek(absolute)
-            with memoryview(buf) as view:
-                got = 0
-                while got < length:
-                    n = fh.readinto(view[got:])
-                    if not n:
-                        break
-                    got += n
-        return buf if got == length else buf[:got]
+    @property
+    def _owned_fh(self):
+        return self._reader.file
 
     def _entry(self, key):
         entry = self._header[key]
@@ -323,11 +290,8 @@ class _PySafeOpen:
         length = end - start
         if self._mmap is not None:
             raw = memoryview(self._mmap)[absolute:absolute + length]
-        elif self._owned_fh is not None:
-            raw = self._read_range(self._owned_fh, absolute, length)
         else:
-            with open(self._filename, "rb") as fh:
-                raw = self._read_range(fh, absolute, length)
+            raw = _read_payload(key, self._reader, absolute, length)
         if len(raw) != length:
             # The header was checked against the file at open; it shrank since.
             raise EOFError("short safetensors payload for %r: expected %d bytes, got %d"
@@ -338,7 +302,7 @@ class _PySafeOpen:
         entry = self._header[key]
         start, end = entry["data_offsets"]
         return _PySafeSlice(None, entry["dtype"], entry["shape"], self._device,
-                            source=(self._filename, self._data_offset + start, end - start))
+                            source=(key, self._reader, self._data_offset + start, end - start))
 
     def get_tensor(self, key):
         st_dtype, shape, raw = self._entry(key)
@@ -348,15 +312,13 @@ class _PySafeOpen:
         return self._header[key]["dtype"]
 
     def __enter__(self):
-        if self._mmap is None and self._owned_fh is None:
-            self._owned_fh = open(self._filename, "rb", buffering=0)
+        if self._mmap is None:
+            self._reader.__enter__()
         return self
 
     def __exit__(self, *args):
-        if self._owned_fh is not None:
-            self._owned_fh.close()
-            self._owned_fh = None
-        return False
+        if self._mmap is None:
+            self._reader.__exit__(*args)
 
 
 def _load_bytes(data):
@@ -373,10 +335,7 @@ def _load_bytes(data):
 def _load_file(filename, device="cpu", *, backend="mmap"):
     # ``safetensors.torch.load_model`` calls ``load_file`` with ``backend=``;
     # accepting only ``device`` raised TypeError before any weight loaded.
-    # Read sequentially via a single kept-open file handle into writeable
-    # bytearrays rather than mmap: on network filesystems (NFSv4/FUSE),
-    # multi-threaded mmap page-faults stall at ~40 MB/s whereas sequential
-    # readinto() sustains full link bandwidth (>1.5 GB/s) without extra copies.
+    # Walk tensors in file order. Large spans can fill one buffer in parallel.
     with _PySafeOpen(filename, device=device, backend=backend) as safe:
         ordered = sorted(safe._header.keys(), key=lambda k: safe._header[k]["data_offsets"][0])
         return {key: safe.get_tensor(key) for key in ordered}
