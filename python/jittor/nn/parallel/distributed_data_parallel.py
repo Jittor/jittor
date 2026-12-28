@@ -259,10 +259,14 @@ def _collective_result(result, original):
     return original if result is None else result
 
 
-def _chain_dependency(value, dependency):
-    producer = value._input(0)
-    producer._add_dependency(dependency)
-    return [producer]
+def _chain_dependency(value, dependency, *, through_input=True):
+    # A mean reduction wraps the collective with scaling. A broadcast
+    # is already the target. Eager backends can finish either before
+    # assignment, so retain the previous lazy tail in that case.
+    targets = value._inputs()[:1] if through_input else [value]
+    if targets and targets[0]._try_add_dependency(dependency):
+        return targets
+    return dependency
 
 
 class DistributedDataParallel(Module):
