@@ -37,6 +37,31 @@ def test_slice_program_follows_capability_in_both_directions(monkeypatch, first_
     assert len(index._SLICE_PROGRAMS) == 2
 
 
+def test_generated_slice_fills_follow_the_explicit_input(monkeypatch):
+    from _helpers import capability as devices
+    from _helpers.devices import explicit_tensor_placement
+    if not devices.check_accelerator("acl", backend=jt).enabled:
+        pytest.skip("ACL backend is unavailable")
+
+    cache = OrderedDict()
+    monkeypatch.setattr(index, "_slice_zero_cache", cache)
+    monkeypatch.setattr(index, "kernel_available", lambda name: False)
+    # Check the operands before CodeOp can retarget pending constants.
+    monkeypatch.setattr(index, "acl_emit", lambda program, inputs, *rest: [inputs])
+    with jt.flag_scope(use_acl=1, use_cuda=1):
+        with explicit_tensor_placement(2, jt.current_device()):  # ACL
+            x = jt.zeros((2, 3, 7), "float32").start_grad()
+            x.sync()
+        with explicit_tensor_placement(0):  # CPU-default frontend
+            operands = index.basic_slice_acl(x, (..., slice(1, 4)))
+        assert len(operands) == 3
+        for fill in operands[1:]:
+            fill.sync()
+            assert fill.location() == "device" and fill.device_id == x.device_id
+            assert fill.placement_backend == x.placement_backend
+        assert len(cache) == 2
+
+
 def test_cached_general_slice_cannot_grant_unavailable_kernel(monkeypatch):
     enabled = {"StridedSliceAssignV2"}
     monkeypatch.setattr(index, "_SLICE_PROGRAMS", {})

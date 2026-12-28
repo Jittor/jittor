@@ -193,14 +193,18 @@ def single_axis_gather_acl(x, slices):
     return IndexSelectACL()(x, axis, index.int64())
 
 
-def _cached_slice_zero(shape, dtype):
-    device_id = int(getattr(jt.flags, "device_id", -1))
-    key = (device_id, tuple(shape), _jittor_dtype_name(dtype))
+def _cached_slice_zero(shape, ref):
+    # Explicit placement and .to_device() can differ from the ambient device.
+    device = jt.core.dispatch_context([ref])[:2]
+    key = (device, tuple(shape), _jittor_dtype_name(ref.dtype))
     value = _slice_zero_cache.get(key)
     if value is not None:
         _slice_zero_cache.move_to_end(key)
         return value
-    value = jt.zeros(shape, dtype=dtype).stop_grad()
+    from jittor._core.var import device_scope_like
+
+    with device_scope_like(ref, prefer_reference=True):
+        value = jt.zeros(shape, dtype=ref.dtype).stop_grad()
     _slice_zero_cache[key] = value
     if len(_slice_zero_cache) > 32:
         _slice_zero_cache.popitem(last=False)
@@ -221,10 +225,10 @@ class _LastAxisCropACL(jt.Function):
         shape = tuple(dout.shape[:-1])
         parts = []
         if self.start:
-            parts.append(_cached_slice_zero(shape + (self.start,), self.dtype))
+            parts.append(_cached_slice_zero(shape + (self.start,), dout))
         parts.append(dout)
         if self.tail:
-            parts.append(_cached_slice_zero(shape + (self.tail,), self.dtype))
+            parts.append(_cached_slice_zero(shape + (self.tail,), dout))
         return jt.concat(parts, dim=-1), None, None
 
 
@@ -618,7 +622,7 @@ def basic_slice_acl(x, slices, *, as_view=False):
     program, output_shape, fill_shapes = entry
     inputs = [x]
     for fill_shape in fill_shapes:
-        inputs.append(_cached_slice_zero(fill_shape, x.dtype))
+        inputs.append(_cached_slice_zero(fill_shape, x))
     return acl_emit(program, inputs, [x.dtype], [output_shape])[0]
 
 
