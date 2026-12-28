@@ -4,6 +4,7 @@ import pickle
 from types import MethodType
 from typing import Any, cast
 
+from .distribution_family import ExponentialFamilyMethods, family_members
 from .frontend import tensor_frontend
 
 
@@ -180,19 +181,48 @@ class DistributionAdapterState:
             ) if cls is not None
         )
 
+    @property
+    def exponential_family(self):
+        if not hasattr(self, "_family"):
+            self._family = type("ExponentialFamily", (
+                ExponentialFamilyMethods, self.adapt(self.native.Distribution),
+            ), {"__module__": "torch.distributions.exp_family",
+                "__doc__": ExponentialFamilyMethods.__doc__, "_frontend": self.target})
+        return self._family
+
     def adapt(self, original):
         if original in self.adapters:
             return self.adapters[original]
         bases = (original,)
-        if original is not self.native.Distribution:
+        # Chi2 inherits the public family through the adapted Gamma class.
+        from .distribution_extra import ContinuousBernoulli
+        family = original in (
+            self.native.Normal, self.native.Bernoulli, self.native.Beta,
+            self.native.Dirichlet, self.native.Exponential, self.native.Gamma,
+            self.native.Poisson, self.native.Wishart, ContinuousBernoulli,
+        )
+        if family:
+            bases += (self.exponential_family,)
+        elif original is not self.native.Distribution:
             bases += tuple(self.adapt(base) for base in original.__bases__
                            if issubclass(base, self.native.Distribution))
         constructor = DistributionConstructor(self, original.__init__, "__init__")
         owned = [constructor]
         attributes = {"__module__": "torch.distributions", "__init__": constructor}
+        # Dynamically constructed classes do not inherit class docstrings.
+        # When the native class is undocumented, expose the actual constructor.
+        doc = original.__doc__
+        if not doc or not doc.strip():
+            signature = constructor.__signature__
+            params = list(signature.parameters.values())[1:]
+            doc = f"{original.__name__}{signature.replace(parameters=params)}\n\n" \
+                  f"Distribution backed by {original.__module__}.{original.__qualname__}."
+        attributes["__doc__"] = doc
         if original is self.native.Normal:
             attributes["loc"] = property(normal_loc, set_normal_loc)
             attributes["scale"] = property(normal_scale, set_normal_scale)
+        if family:
+            attributes.update(family_members(self.native, original))
         for name in dir(original):
             if name.startswith("_"):
                 continue
