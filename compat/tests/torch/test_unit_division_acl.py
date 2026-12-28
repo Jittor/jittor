@@ -4,6 +4,8 @@
 mathematical identity instead; the expected special values here come from the
 independent CPU arithmetic contract, not the vendor's saturation behavior.
 """
+import warnings
+
 import numpy as np
 import pytest
 import torch
@@ -19,10 +21,23 @@ def target(request):
     if acl and not _test_capability.check_accelerator("acl", backend=jt).enabled:
         pytest.skip("real ACL device required")
     before = jt.core.backend_fallback_count()
-    with jt.runtime.scope(use_cuda=int(acl), use_acl=int(acl),
-                          transpose_storage_view=1), forbid_backend_fallbacks():
+    with jt.runtime.scope(use_cuda=int(acl), transpose_storage_view=1), forbid_backend_fallbacks():
         yield "cuda" if acl else "cpu"
     assert jt.core.backend_fallback_count() == before
+
+
+def test_cpu_division_does_not_query_a_deprecated_accelerator_alias(monkeypatch):
+    # An ACL-enabled build can run its CPU path without opting into ACL.
+    with jt.runtime.scope(use_cuda=0), torch.no_grad(), warnings.catch_warnings():
+        source = torch.tensor([-0., 2., np.inf, np.nan], dtype=torch.float32, device="cpu")
+        positive = torch.tensor([2., 4.], dtype=torch.float32, device="cpu")
+        monkeypatch.setattr(jt.compiler, "has_acl", True)
+        warnings.simplefilter("error", DeprecationWarning)
+        quotient = source / 1.0
+        reciprocal = 1.0 / positive
+        _same(_host(quotient), np.array([-0., 2., np.inf, np.nan], dtype=np.float32))
+        _same(_host(reciprocal), np.array([.5, .25], dtype=np.float32))
+        assert source.data_ptr() != quotient.data_ptr()
 
 
 def _special(dtype):
@@ -87,7 +102,8 @@ def test_unit_division_storage_and_weighted_gradient(target, dtype):
     _same(_host(gradient), np.array([[.125, -.25], [.375, -.5]], dtype=dtype))
 
 
-@pytest.mark.parametrize("kind", ("unit", "reflected", "integer", "boolean", "numpy",
+@pytest.mark.parametrize("kind", ("unit", "reflected", "integer", "boolean",
+                                  "numpy", "numpy16", "numpy32",
                                   "tensor", "other_float", "strided", "integer_input", "explicit_cpu"))
 def test_unit_copy_guard_leaves_other_division_contracts_on_their_path(target, kind, monkeypatch):
     from jittor.compat.torch.installers.tensor import method_api
@@ -101,6 +117,8 @@ def test_unit_copy_guard_leaves_other_division_contracts_on_their_path(target, k
     elif kind == "integer": divisor = 1
     elif kind == "boolean": divisor = True
     elif kind == "numpy": divisor = np.float64(1.)
+    elif kind == "numpy16": divisor = np.float16(1.)
+    elif kind == "numpy32": divisor = np.float32(1.)
     elif kind == "tensor": divisor = torch.tensor(1., device=device)
     elif kind == "other_float": divisor = 2.; expected /= 2.
     elif kind == "strided":

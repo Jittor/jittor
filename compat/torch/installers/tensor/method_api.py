@@ -3598,7 +3598,10 @@ def _promoting_binary(self, other, opname, reflected):
 
 def _true_division(self, other, opname):
     _check_meta_binary_devices(self, other)
-    if isinstance(other, _owner.np.generic) and other.dtype.kind in "biuf":
+    # item() can turn a NumPy scalar into a Python float. Preserve its origin
+    # for the narrow ACL copy path without changing promotion below.
+    numpy_scalar = isinstance(other, _owner.np.generic)
+    if numpy_scalar and other.dtype.kind in "biuf":
         other = other.item()
     if isinstance(other, _owner.np.ndarray) and other.dtype.kind in "biufc":
         out = _true_division(self, _ndarray_operand_var(other, self), opname)
@@ -3652,10 +3655,9 @@ def _true_division(self, other, opname):
             get_install_context(_owner.jt).target_namespace.result_type(self, other))
         tgt = _truediv_target(rt, rt)
         src_dt = _jittor_dtype_name(self.dtype)
-        acl_active = bool(getattr(_owner.jt.compiler, "has_acl", 0)) and (
-            bool(getattr(_owner.jt.flags, "use_acl", 0)) and bool(_owner.jt.flags.use_cuda))
-        if (acl_active and opname == '__truediv__' and type(other) is float
-                and other == 1.0 and src_dt in ("float16", "float32")
+        if (opname == '__truediv__' and not numpy_scalar and type(other) is float and other == 1.0
+                and src_dt in ("float16", "float32")
+                and _owner.jt.flags.use_cuda and getattr(_owner.jt.compiler, "has_acl", False)
                 and self.is_contiguous()
                 and _owner.jt.core.dispatch_context([self])[0] in ("acl", "acl_legacy")):
             # A unit quotient is exact, including NaN/Inf and signed zero.
