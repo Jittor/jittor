@@ -888,17 +888,7 @@ __global__ void k_ce_fwd_f32(
         const bool ignored = (has_ignore && t == ignore_idx);
         if (!ignored && (t < 0 || t >= C)) {
             if (tid == 0) {
-                if (fault && atomicCAS(&fault->claimed, 0, 1) == 0) {
-                    fault->index = t;
-                    fault->size = C;
-                    __threadfence_system();
-                    fault->dim = 1;
-                    __threadfence_system();
-                } else {
-                    printf("[jittor] index %lld is out of bounds for dimension 1 with size %lld\n",
-                           (long long)t, (long long)C);
-                }
-                __trap();
+                trap_class_index(t, C, fault);
             }
             return;
         }
@@ -1014,20 +1004,6 @@ __global__ void k_loss_reduce_f32(
     }
 }
 
-__device__ __noinline__ void nll_f32_trap_oob(int64_t t, int64_t C, IndexFault* fault) {
-    if (fault && atomicCAS(&fault->claimed, 0, 1) == 0) {
-        fault->index = t;
-        fault->size = C;
-        __threadfence_system();
-        fault->dim = 1;
-        __threadfence_system();
-    } else {
-        printf("[jittor] index %lld is out of bounds for dimension 1 with size %lld\n",
-               (long long)t, (long long)C);
-    }
-    __trap();
-}
-
 template <typename TType>
 __global__ __launch_bounds__(256) void k_nll_fwd_reduce_1blk_f32(
     const float* __restrict__ xp, const TType* __restrict__ tp,
@@ -1045,7 +1021,7 @@ __global__ __launch_bounds__(256) void k_nll_fwd_reduce_1blk_f32(
         int64_t t = (int64_t)tp[row];
         if (t == ignore_idx) continue;
         if (t < 0 || t >= C) {
-            nll_f32_trap_oob(t, C, fault);
+            trap_class_index(t, C, fault);
             return;
         }
         float w = wp ? wp[t] : 1.0f;
@@ -1091,17 +1067,7 @@ __global__ void k_nll_fwd_f32(
             continue;
         }
         if (t < 0 || t >= C) {
-            if (fault && atomicCAS(&fault->claimed, 0, 1) == 0) {
-                fault->index = t;
-                fault->size = C;
-                __threadfence_system();
-                fault->dim = 1;
-                __threadfence_system();
-            } else {
-                printf("[jittor] index %lld is out of bounds for dimension 1 with size %lld\n",
-                       (long long)t, (long long)C);
-            }
-            __trap();
+            trap_class_index(t, C, fault);
             return;
         }
         float w = wp ? wp[t] : 1.0f;

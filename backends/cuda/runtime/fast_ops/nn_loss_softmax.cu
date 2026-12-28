@@ -2153,17 +2153,7 @@ __global__ void k_ce_fwd_t(
         }
         if (t < 0 || t >= C) {
             if (tid == 0) {
-                if (fault && atomicCAS(&fault->claimed, 0, 1) == 0) {
-                    fault->index = t;
-                    fault->size = C;
-                    __threadfence_system();
-                    fault->dim = 1;
-                    __threadfence_system();
-                } else {
-                    printf("[jittor] index %lld is out of bounds for dimension 1 with size %lld\n",
-                           (long long)t, (long long)C);
-                }
-                __trap();
+                trap_class_index(t, C, fault);
             }
             return;
         }
@@ -2235,20 +2225,6 @@ __global__ void k_loss_reduce_t(
     }
 }
 
-__device__ __noinline__ void nll_trap_oob(int64_t t, int64_t C, IndexFault* fault) {
-    if (fault && atomicCAS(&fault->claimed, 0, 1) == 0) {
-        fault->index = t;
-        fault->size = C;
-        __threadfence_system();
-        fault->dim = 1;
-        __threadfence_system();
-    } else {
-        printf("[jittor] index %lld is out of bounds for dimension 1 with size %lld\n",
-               (long long)t, (long long)C);
-    }
-    __trap();
-}
-
 template <int DTYPE, typename TType>
 __global__ __launch_bounds__(256) void k_nll_fwd_reduce_1blk(
     const void* __restrict__ xp, const TType* __restrict__ tp,
@@ -2266,7 +2242,7 @@ __global__ __launch_bounds__(256) void k_nll_fwd_reduce_1blk(
         int64_t t = static_cast<int64_t>(tp[row]);
         if (t == ignore_idx) continue;
         if (t < 0 || t >= C) {
-            nll_trap_oob(t, C, fault);
+            trap_class_index(t, C, fault);
             return;
         }
         float w = wp ? load_elem_f32<DTYPE>(wp, t) : 1.0f;
@@ -2307,17 +2283,7 @@ __global__ void k_nll_fwd_t(
             continue;
         }
         if (t < 0 || t >= C) {
-            if (fault && atomicCAS(&fault->claimed, 0, 1) == 0) {
-                fault->index = t;
-                fault->size = C;
-                __threadfence_system();
-                fault->dim = 1;
-                __threadfence_system();
-            } else {
-                printf("[jittor] index %lld is out of bounds for dimension 1 with size %lld\n",
-                       (long long)t, (long long)C);
-            }
-            __trap();
+            trap_class_index(t, C, fault);
             return;
         }
         float w = wp ? load_elem_f32<DTYPE>(wp, t) : 1.0f;
@@ -2465,20 +2431,6 @@ void cuda_fast_nll_loss_t(
 // materializing full (N, C) log_softmax and d_log_p tensors.
 namespace {
 
-__device__ __noinline__ void ce_trap_oob(int64_t t, int64_t C, IndexFault* fault) {
-    if (fault && atomicCAS(&fault->claimed, 0, 1) == 0) {
-        fault->index = t;
-        fault->size = C;
-        __threadfence_system();
-        fault->dim = 1;
-        __threadfence_system();
-    } else {
-        printf("[jittor] index %lld is out of bounds for dimension 1 with size %lld\n",
-               (long long)t, (long long)C);
-    }
-    __trap();
-}
-
 template <int DTYPE, typename TType, int WRITE_F32>
 __global__ __launch_bounds__(256) void k_ce_fused_fwd_warp(
     const void* __restrict__ xp, const TType* __restrict__ tp,
@@ -2505,7 +2457,7 @@ __global__ __launch_bounds__(256) void k_ce_fused_fwd_warp(
             continue;
         }
         if (t < 0 || t >= C) {
-            if (lane == 0) ce_trap_oob(t, C, fault);
+            if (lane == 0) trap_class_index(t, C, fault);
             return;
         }
         const int64_t base = row * C;
@@ -2603,7 +2555,7 @@ __global__ __launch_bounds__(THREADS) void k_ce_fused_fwd_block(
             continue;
         }
         if (t < 0 || t >= C) {
-            if (tid == 0) ce_trap_oob(t, C, fault);
+            if (tid == 0) trap_class_index(t, C, fault);
             return;
         }
         const int64_t base = row * C;
@@ -2720,7 +2672,7 @@ __global__ __launch_bounds__(256) void k_ce_fused_fwd_warp_reg(
             continue;
         }
         if (t < 0 || t >= C) {
-            if (lane == 0) ce_trap_oob(t, C, fault);
+            if (lane == 0) trap_class_index(t, C, fault);
             return;
         }
         const int64_t base = row * C;
@@ -2871,7 +2823,7 @@ __global__ __launch_bounds__(256) void k_ce_fused_fwd_block_reg(
             continue;
         }
         if (t < 0 || t >= C) {
-            if (tid == 0) ce_trap_oob(t, C, fault);
+            if (tid == 0) trap_class_index(t, C, fault);
             return;
         }
         const int64_t base = row * C;

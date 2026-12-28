@@ -319,7 +319,8 @@ def test_softmax_warp_vec8_nan_and_accuracy(dtype):
     ("nll", 64),
     ("nll", 4294967297),
 ])
-def test_p2_2_oob_target_raises_in_subprocess(op_kind, bad_target):
+@pytest.mark.parametrize("dtype,reduction", [("float32", "mean"), ("float16", "none")])
+def test_p2_2_oob_target_raises_in_subprocess(op_kind, bad_target, dtype, reduction):
     _skip_if_no_cuda()
     script = textwrap.dedent(f"""
         import numpy as np
@@ -327,20 +328,21 @@ def test_p2_2_oob_target_raises_in_subprocess(op_kind, bad_target):
         from jittor import nn
         jt.flags.use_cuda = 1
         jt.flags.backend_fallback = "error"
-        x = jt.zeros((4, 64), dtype="float32")
+        x = jt.zeros((4, 64), dtype="{dtype}")
         t = jt.array(np.array([0, {bad_target}, 1, 2], dtype=np.int64), dtype="int64")
         x.sync()
         assert x.location() == "device", x.location()
         before = jt.core.backend_fallback_count()
         try:
             if "{op_kind}" == "ce":
-                y = nn.cross_entropy_loss(x, t, ignore_index=-100, reduction="mean")
+                y = nn.cross_entropy_loss(x, t, ignore_index=-100, reduction="{reduction}")
             else:
-                y = nn.nll_loss(x, t, ignore_index=-100, reduction="mean")
+                y = nn.nll_loss(x, t, ignore_index=-100, reduction="{reduction}")
             y.numpy()
         except IndexError as exc:
             msg = str(exc)
             assert "{bad_target}" in msg and "64" in msg, msg
+            assert "dimension 1" in msg, msg
             assert jt.core.backend_fallback_count() == before
             print("OOB-TARGET-CAUGHT", flush=True)
         else:
@@ -350,7 +352,7 @@ def test_p2_2_oob_target_raises_in_subprocess(op_kind, bad_target):
         script,
         text=True,
         crash_isolated=True,
-        name=f"oob_{op_kind}_{bad_target}",
+        name=f"oob_{op_kind}_{bad_target}_{dtype}_{reduction}",
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert "OOB-TARGET-CAUGHT" in result.stdout, result.stdout + result.stderr

@@ -29,6 +29,13 @@
 namespace jittor {
 namespace fast_ops_detail {
 
+// Keep the diagnostic path out of register-sensitive loss kernels. A class
+// target is strict even when a negative value would be a valid Python index.
+static __device__ __noinline__ void trap_class_index(
+        int64_t target, int64_t classes, IndexFault* fault) {
+    trap_index_fault(target, classes, 1, fault);
+}
+
 // Active compute stream for precompiled fast_ops kernels: honors the thread's
 // current torch.cuda.Stream on `dev_id` (or current device) with a single TLS
 // check on the default-stream hot path.
