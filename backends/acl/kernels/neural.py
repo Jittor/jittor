@@ -6,7 +6,7 @@ from numbers import Integral
 
 import jittor as jt
 from .ops._code import ACL_FLOAT_DTYPES
-from .ops.conv_op import ConvACL, ConvTranspose2dACL
+from .ops.conv_op import ConvACL, ConvTranspose2dACL as _ConvTransposeACL
 from .ops.bmm_op import BmmACL
 import os
 from ._soc import _LAZY_OPS, _lazy_op
@@ -244,15 +244,15 @@ def conv3d_acl(x, weight, stride=1, padding=0, dilation=1, groups=1):
     return ConvACL()(x, weight, None, stride, padding, dilation, groups)
 
 
-def conv_transpose2d_supported(x, weight, bias, stride, padding, output_padding,
-                               dilation, groups):
+def _conv_transpose_supported(x, weight, bias, stride, padding, output_padding,
+                              dilation, groups, dims):
     soc = soc_name()
     is_310p = soc.startswith("Ascend310P")
     is_910b = soc.startswith("Ascend910B")
     if (not (is_310p or is_910b)
-            or (is_310p and not jt.flags.no_grad)
+            or (is_310p and (dims == 3 or not jt.flags.no_grad))
             or (not jt.flags.no_grad and not kernel_available("ConvTranspose2dBackward"))
-            or x.ndim != 4 or weight.ndim != 4
+            or x.ndim != dims + 2 or weight.ndim != dims + 2
             or not _dtype_in(x, _F16_F32_BF16)
             or (_dtype_in(x, ("bfloat16",)) and not supports_bfloat16())
             or str(weight.dtype) != str(x.dtype)
@@ -263,7 +263,7 @@ def conv_transpose2d_supported(x, weight, bias, stride, padding, output_padding,
     if _dtype_in(x, ("float32",)) and not (supports_fp32_cube() or allow_reduced_precision()):
         return False
     for values in (stride, padding, output_padding, dilation):
-        if (not isinstance(values, (tuple, list)) or len(values) != 2
+        if (not isinstance(values, (tuple, list)) or len(values) != dims
                 or any(not isinstance(value, Integral) or isinstance(value, bool) for value in values)):
             return False
     for size, kernel, step, pad, out_pad, dil in zip(
@@ -277,13 +277,57 @@ def conv_transpose2d_supported(x, weight, bias, stride, padding, output_padding,
         and str(bias.dtype) == str(x.dtype))
 
 
-def conv_transpose2d_acl(x, weight, bias, stride, padding, output_padding,
+def conv_transpose2d_supported(x, weight, bias, stride, padding, output_padding,
+                               dilation, groups):
+    return _conv_transpose_supported(
+        x, weight, bias, stride, padding, output_padding, dilation, groups, 2)
+
+
+def _volume_output_padding(x, weight, output_shape, stride, padding, dilation):
+    # The shared 3-D frontend passes the requested spatial shape so backends
+    # implementing the input gradient of a convolution can use it directly.
+    if x.ndim != 5 or weight.ndim != 5:
+        return None
+    for values in (output_shape, stride, padding, dilation):
+        if (not isinstance(values, (tuple, list)) or len(values) != 3
+                or any(not isinstance(v, Integral) or isinstance(v, bool) for v in values)):
+            return None
+    return tuple(
+        out - ((size - 1) * step - 2 * pad + dil * (kernel - 1) + 1)
+        for out, size, kernel, step, pad, dil in zip(
+            output_shape, x.shape[2:], weight.shape[2:], stride, padding, dilation)
+    )
+
+
+def conv_transpose3d_supported(x, weight, output_shape, stride, padding, dilation, groups):
+    out_pad = _volume_output_padding(x, weight, output_shape, stride, padding, dilation)
+    return out_pad is not None and _conv_transpose_supported(
+        x, weight, None, stride, padding, out_pad, dilation, groups, 3)
+
+
+def _conv_transpose_acl(x, weight, bias, stride, padding, output_padding,
                          dilation, groups):
     x_c = x if x._storage_is_contiguous() else x.contiguous()
     w_c = weight if weight._storage_is_contiguous() else weight.contiguous()
     b_c = None if bias is None else (bias if bias._storage_is_contiguous() else bias.contiguous())
-    return ConvTranspose2dACL()(x_c, w_c, b_c, stride, padding,
-                                output_padding, dilation, groups)
+    # The native Conv2d/ConvTranspose2dBackward runners accept NCHW and
+    # NCDHW. Both directions use the length of the spatial attributes.
+    return _ConvTransposeACL()(x_c, w_c, b_c, stride, padding,
+                               output_padding, dilation, groups)
+
+
+def conv_transpose2d_acl(x, weight, bias, stride, padding, output_padding,
+                         dilation, groups):
+    return _conv_transpose_acl(x, weight, bias, stride, padding, output_padding,
+                               dilation, groups)
+
+
+def conv_transpose3d_acl(x, weight, output_shape, stride, padding, dilation, groups):
+    # Bias and its rounding belong to nn.functional.conv_transpose3d.
+    out_pad = _volume_output_padding(x, weight, output_shape, stride, padding, dilation)
+    if out_pad is None:
+        raise ValueError("ACL conv_transpose3d requires three spatial dimensions")
+    return _conv_transpose_acl(x, weight, None, stride, padding, out_pad, dilation, groups)
 
 
 def bmm_acl(x1, x2, trans_a=False, trans_b=False):

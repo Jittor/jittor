@@ -214,10 +214,12 @@ def test_acl_install_publishes_real_owners_idempotently_without_facade_writes(pr
     # 105: +nn.add_rms_norm.training.
     # 107: +tensor.cummax, +tensor.cumprod.
     # 109: +nn.rms_norm.weightless.{inference,training}.
-    assert len(operations) == 109, "ACL kernel count changed; update deliberately"
+    # 110: +conv_transpose3d.
+    assert len(operations) == 110, "ACL kernel count changed; update deliberately"
     assert len(first) == len(operations)
     assert providers.dispatch.registered_kernel("conv3d", "acl") is providers.neural.conv3d_acl
     assert providers.dispatch.registered_kernel("conv_transpose2d", "acl") is providers.neural.conv_transpose2d_acl
+    assert providers.dispatch.registered_kernel("conv_transpose3d", "acl") is providers.neural.conv_transpose3d_acl
     for operation, implementation in providers.install.KERNELS:
         assert providers.dispatch.registered_kernel(operation, "acl") is implementation
         assert implementation.__module__.startswith("jittor.backends.acl.kernels.") or (
