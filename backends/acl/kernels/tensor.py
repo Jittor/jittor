@@ -756,6 +756,14 @@ def _get_insert_positions(x, slices):
 def setitem_acl(x, slices, value, reduce=None):
     if reduce not in (None, "void"):
         return None
+    # A single-axis boolean selection has a one-dimensional result. Allow
+    # a length-one RHS to broadcast along that axis. Keep the reshape in the
+    # graph so its gradient returns to the original vector. Full masks on
+    # higher-rank inputs still require an exact-length vector or a scalar.
+    if (x.ndim == 1 and isinstance(slices, jt.Var) and slices.ndim == 1
+            and _jittor_dtype_name(slices.dtype) == "bool"
+            and isinstance(value, jt.Var) and tuple(value.shape) == (1,)):
+        value = value.reshape(())
     return SetItemACL()(x, slices, value)
 
 
