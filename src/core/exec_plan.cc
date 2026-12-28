@@ -8,6 +8,7 @@
 #include <cstring>
 #include <mutex>
 #include "core/exec_plan.h"
+#include "utils/cache_index.h"
 #include "core/exec_runner.h"
 #include "runtime/launch_diagnostics.h"
 #include "core/var.h"
@@ -90,11 +91,8 @@ struct ExecPlanCache {
         int32_t prev = -1;
         int32_t next = -1;
     };
-    struct Bucket {
-        uint64_t hash = 0;
-        int32_t idx = -1;
-    };
-    static constexpr int32_t kEmpty = -1;
+    using Bucket = cache_index::Bucket;
+    static constexpr int32_t kEmpty = cache_index::kEmpty;
 
     std::mutex mu;
     vector<Entry> entries;
@@ -102,8 +100,7 @@ struct ExecPlanCache {
     // Secondary open-addressing index keyed by `quick_hash`, enabling zero-key-build
     // direct candidate verification on steady-state cache hits.
     vector<Bucket> quick_buckets;
-    int32_t head = -1; // MRU
-    int32_t tail = -1; // LRU
+    cache_index::Recency order;
     size_t total_bytes = 0;
 
     // Lock-free preliminary filter (P1-4):
@@ -223,109 +220,46 @@ struct ExecPlanCache {
     }
 
     inline int32_t find_index_unlocked(const ExecPlanKey& key, uint64_t h) const noexcept {
-        const size_t cap = buckets.size();
-        if (!cap) return kEmpty;
-        const size_t mask = cap - 1;
-        size_t pos = (size_t)h & mask;
-        for (;;) {
-            const Bucket& b = buckets[pos];
-            if (b.idx == kEmpty) return kEmpty;
-            if (b.hash == h && entries[b.idx].plan->key == key)
-                return b.idx;
-            pos = (pos + 1) & mask;
-        }
+        return cache_index::find(buckets, h, [&](int32_t i) {
+            return entries[i].plan->key == key;
+        });
     }
 
-    inline void unlink_unlocked(int32_t idx) noexcept {
-        int32_t p = entries[idx].prev;
-        int32_t n = entries[idx].next;
-        if (p >= 0) entries[p].next = n; else head = n;
-        if (n >= 0) entries[n].prev = p; else tail = p;
-        entries[idx].prev = -1;
-        entries[idx].next = -1;
-    }
-
-    inline void push_front_unlocked(int32_t idx) noexcept {
-        entries[idx].prev = -1;
-        entries[idx].next = head;
-        if (head >= 0) entries[head].prev = idx; else tail = idx;
-        head = idx;
-    }
-
-    inline void touch_unlocked(int32_t idx) noexcept {
-        if (idx == head) return;
-        unlink_unlocked(idx);
-        push_front_unlocked(idx);
-    }
-
-    static inline void insert_table_unlocked(
-            vector<Bucket>& table, uint64_t h, int32_t idx) noexcept {
-        const size_t mask = table.size() - 1;
-        size_t pos = (size_t)h & mask;
-        while (table[pos].idx != kEmpty) pos = (pos + 1) & mask;
-        table[pos].hash = h;
-        table[pos].idx = idx;
-    }
-
-    static inline void erase_table_unlocked(
-            vector<Bucket>& table, uint64_t h, int32_t idx) noexcept {
-        const size_t mask = table.size() - 1;
-        size_t pos = (size_t)h & mask;
-        while (table[pos].idx != idx) pos = (pos + 1) & mask;
-        size_t hole = pos;
-        size_t cur = (hole + 1) & mask;
-        while (table[cur].idx != kEmpty) {
-            size_t ideal = (size_t)table[cur].hash & mask;
-            if (((hole - ideal) & mask) < ((cur - ideal) & mask)) {
-                table[hole] = table[cur];
-                hole = cur;
-            }
-            cur = (cur + 1) & mask;
-        }
-        table[hole].idx = kEmpty;
-        table[hole].hash = 0;
-    }
-
-    static inline void update_table_idx_unlocked(
-            vector<Bucket>& table, uint64_t h, int32_t old_idx, int32_t new_idx) noexcept {
-        const size_t mask = table.size() - 1;
-        size_t pos = (size_t)h & mask;
-        while (table[pos].idx != old_idx) pos = (pos + 1) & mask;
-        table[pos].idx = new_idx;
+    int32_t find_plan_unlocked(const CachedExecPlan* plan) const noexcept {
+        return cache_index::find(buckets, plan->hash, [&](int32_t i) {
+            return entries[i].plan.get() == plan;
+        });
     }
 
     inline void insert_bucket_unlocked(uint64_t h, uint64_t qh, int32_t idx) noexcept {
-        insert_table_unlocked(buckets, h, idx);
-        insert_table_unlocked(quick_buckets, qh, idx);
+        cache_index::insert(buckets, h, idx);
+        cache_index::insert(quick_buckets, qh, idx);
     }
 
     void rehash_unlocked(size_t new_cap) {
         vector<Bucket> new_buckets(new_cap, Bucket{0, kEmpty});
         vector<Bucket> new_quick(new_cap, Bucket{0, kEmpty});
         for (int32_t i = 0; i < (int32_t)entries.size(); ++i) {
-            insert_table_unlocked(new_buckets, entries[i].hash, i);
-            insert_table_unlocked(new_quick, entries[i].plan->quick_hash, i);
+            cache_index::insert(new_buckets, entries[i].hash, i);
+            cache_index::insert(new_quick, entries[i].plan->quick_hash, i);
         }
         buckets.swap(new_buckets);
         quick_buckets.swap(new_quick);
     }
 
     void evict_lru_one_unlocked() {
-        if (tail < 0) return;
-        int32_t victim = tail;
-        unlink_unlocked(victim);
-        erase_table_unlocked(buckets, entries[victim].hash, victim);
-        erase_table_unlocked(quick_buckets, entries[victim].plan->quick_hash, victim);
+        if (order.tail < 0) return;
+        const int32_t victim = order.tail;
+        order.unlink(entries, victim);
+        cache_index::erase(buckets, entries[victim].hash, victim);
+        cache_index::erase(quick_buckets, entries[victim].plan->quick_hash, victim);
         total_bytes -= entries[victim].bytes;
         int32_t last = (int32_t)entries.size() - 1;
         if (victim != last) {
             entries[victim] = std::move(entries[last]);
-            if (entries[victim].prev >= 0) entries[entries[victim].prev].next = victim;
-            else head = victim;
-            if (entries[victim].next >= 0) entries[entries[victim].next].prev = victim;
-            else tail = victim;
-            update_table_idx_unlocked(buckets, entries[victim].hash, last, victim);
-            update_table_idx_unlocked(quick_buckets, entries[victim].plan->quick_hash, last, victim);
+            order.link(entries, victim);
+            cache_index::relocate(buckets, entries[victim].hash, last, victim);
+            cache_index::relocate(quick_buckets, entries[victim].plan->quick_hash, last, victim);
         }
         entries.pop_back();
         ++evictions_since_bloom_rebuild;
@@ -336,7 +270,7 @@ struct ExecPlanCache {
             vector<Entry>().swap(entries);
             vector<Bucket>().swap(buckets);
             vector<Bucket>().swap(quick_buckets);
-            head = tail = -1;
+            order = {};
             bloom_rebuild_unlocked();
             return;
         }
@@ -414,20 +348,10 @@ struct ExecPlanCache {
     bool promote_if_resident(const CachedExecPlan* plan_ptr) {
         if (!plan_ptr) return false;
         std::lock_guard<std::mutex> lock(mu);
-        const size_t cap = buckets.size();
-        if (!cap) return false;
-        const uint64_t h = plan_ptr->hash;
-        const size_t mask = cap - 1;
-        size_t pos = (size_t)h & mask;
-        for (;;) {
-            const Bucket& b = buckets[pos];
-            if (b.idx == kEmpty) return false;
-            if (b.hash == h && entries[b.idx].plan.get() == plan_ptr) {
-                touch_unlocked(b.idx);
-                return true;
-            }
-            pos = (pos + 1) & mask;
-        }
+        const int32_t idx = find_plan_unlocked(plan_ptr);
+        if (idx == kEmpty) return false;
+        order.touch(entries, idx);
+        return true;
     }
 
     shared_ptr<CachedExecPlan> lookup(
@@ -435,7 +359,7 @@ struct ExecPlanCache {
         std::lock_guard<std::mutex> lock(mu);
         int32_t idx = find_index_unlocked(key, h);
         if (idx != kEmpty) {
-            touch_unlocked(idx);
+            order.touch(entries, idx);
             admit_on_miss = false;
             return entries[idx].plan;
         }
@@ -469,10 +393,10 @@ struct ExecPlanCache {
             entries[idx].bytes = bytes;
             total_bytes += bytes;
             if (old_qh != qh) {
-                erase_table_unlocked(quick_buckets, old_qh, idx);
-                insert_table_unlocked(quick_buckets, qh, idx);
+                cache_index::erase(quick_buckets, old_qh, idx);
+                cache_index::insert(quick_buckets, qh, idx);
             }
-            touch_unlocked(idx);
+            order.touch(entries, idx);
             bloom_add_unlocked(qh);
             enforce_limits_unlocked();
             return;
@@ -499,7 +423,7 @@ struct ExecPlanCache {
         entries.push_back(Entry{std::move(plan), h, bytes, -1, -1});
         total_bytes += bytes;
         insert_bucket_unlocked(h, qh, idx);
-        push_front_unlocked(idx);
+        order.push_front(entries, idx);
         bloom_add_unlocked(qh);
         // Enforce strict byte cap AFTER entries.push_back() capacity growth too.
         enforce_limits_unlocked();
@@ -509,21 +433,7 @@ struct ExecPlanCache {
             const CachedExecPlan* plan_ptr, size_t old_bytes, size_t new_bytes) {
         if (!plan_ptr || old_bytes == new_bytes) return;
         std::lock_guard<std::mutex> lock(mu);
-        const size_t cap = buckets.size();
-        if (!cap) return;
-        const uint64_t h = plan_ptr->hash;
-        const size_t mask = cap - 1;
-        size_t pos = (size_t)h & mask;
-        int32_t found = kEmpty;
-        for (;;) {
-            const Bucket& b = buckets[pos];
-            if (b.idx == kEmpty) break;
-            if (b.hash == h && entries[b.idx].plan.get() == plan_ptr) {
-                found = b.idx;
-                break;
-            }
-            pos = (pos + 1) & mask;
-        }
+        const int32_t found = find_plan_unlocked(plan_ptr);
         if (found == kEmpty) return;
         size_t cur = entries[found].bytes;
         size_t adj_old = old_bytes <= cur ? old_bytes : cur;
@@ -547,7 +457,7 @@ struct ExecPlanCache {
         vector<Entry>().swap(entries);
         vector<Bucket>().swap(buckets);
         vector<Bucket>().swap(quick_buckets);
-        head = tail = -1;
+        order = {};
         total_bytes = 0;
         for (auto& st : seen) st = SeenSet{};
         for (size_t i = 0; i < kBloomWords; ++i)

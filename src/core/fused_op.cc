@@ -5,6 +5,7 @@
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
 #include "core/fused_op.h"
+#include "utils/cache_index.h"
 #include "core/var.h"
 #include "codegen/op_compiler.h"
 #include "codegen/nvrtc_compiler.h"
@@ -595,17 +596,13 @@ struct FusedKernelCache {
         int32_t prev = -1;
         int32_t next = -1;
     };
-    struct Bucket {
-        uint64_t hash = 0;
-        int32_t idx = -1;
-    };
-    static constexpr int32_t kEmpty = -1;
+    using Bucket = cache_index::Bucket;
+    static constexpr int32_t kEmpty = cache_index::kEmpty;
 
     std::mutex mu;
     vector<Entry> entries;
     vector<Bucket> buckets;
-    int32_t head = -1;
-    int32_t tail = -1;
+    cache_index::Recency order;
     size_t total_bytes = 0;
 
     static FusedKernelCache& instance() {
@@ -618,100 +615,29 @@ struct FusedKernelCache {
     }
 
     inline int32_t find_index_unlocked(const FusedKernelKey& key, uint64_t h) const noexcept {
-        const size_t cap = buckets.size();
-        if (!cap) return kEmpty;
-        const size_t mask = cap - 1;
-        size_t pos = (size_t)h & mask;
-        for (;;) {
-            const Bucket& b = buckets[pos];
-            if (b.idx == kEmpty) return kEmpty;
-            if (b.hash == h && entries[b.idx].key == key)
-                return b.idx;
-            pos = (pos + 1) & mask;
-        }
-    }
-
-    inline void unlink_unlocked(int32_t idx) noexcept {
-        int32_t p = entries[idx].prev;
-        int32_t n = entries[idx].next;
-        if (p >= 0) entries[p].next = n; else head = n;
-        if (n >= 0) entries[n].prev = p; else tail = p;
-        entries[idx].prev = -1;
-        entries[idx].next = -1;
-    }
-
-    inline void push_front_unlocked(int32_t idx) noexcept {
-        entries[idx].prev = -1;
-        entries[idx].next = head;
-        if (head >= 0) entries[head].prev = idx; else tail = idx;
-        head = idx;
-    }
-
-    inline void touch_unlocked(int32_t idx) noexcept {
-        if (idx == head) return;
-        unlink_unlocked(idx);
-        push_front_unlocked(idx);
-    }
-
-    inline void insert_bucket_unlocked(uint64_t h, int32_t idx) noexcept {
-        const size_t mask = buckets.size() - 1;
-        size_t pos = (size_t)h & mask;
-        while (buckets[pos].idx != kEmpty) pos = (pos + 1) & mask;
-        buckets[pos].hash = h;
-        buckets[pos].idx = idx;
+        return cache_index::find(buckets, h, [&](int32_t i) {
+            return entries[i].key == key;
+        });
     }
 
     void rehash_unlocked(size_t new_cap) {
-        vector<Bucket> new_buckets(new_cap, Bucket{0, kEmpty});
-        const size_t mask = new_cap - 1;
-        for (int32_t i = 0; i < (int32_t)entries.size(); ++i) {
-            size_t pos = (size_t)entries[i].hash & mask;
-            while (new_buckets[pos].idx != kEmpty) pos = (pos + 1) & mask;
-            new_buckets[pos].hash = entries[i].hash;
-            new_buckets[pos].idx = i;
-        }
+        vector<Bucket> new_buckets(new_cap);
+        for (int32_t i = 0; i < (int32_t)entries.size(); ++i)
+            cache_index::insert(new_buckets, entries[i].hash, i);
         buckets.swap(new_buckets);
     }
 
-    void erase_bucket_unlocked(uint64_t h, int32_t idx) noexcept {
-        const size_t mask = buckets.size() - 1;
-        size_t pos = (size_t)h & mask;
-        while (buckets[pos].idx != idx) pos = (pos + 1) & mask;
-        size_t hole = pos;
-        size_t cur = (hole + 1) & mask;
-        while (buckets[cur].idx != kEmpty) {
-            size_t ideal = (size_t)buckets[cur].hash & mask;
-            if (((hole - ideal) & mask) < ((cur - ideal) & mask)) {
-                buckets[hole] = buckets[cur];
-                hole = cur;
-            }
-            cur = (cur + 1) & mask;
-        }
-        buckets[hole].idx = kEmpty;
-        buckets[hole].hash = 0;
-    }
-
-    void update_bucket_idx_unlocked(uint64_t h, int32_t old_idx, int32_t new_idx) noexcept {
-        const size_t mask = buckets.size() - 1;
-        size_t pos = (size_t)h & mask;
-        while (buckets[pos].idx != old_idx) pos = (pos + 1) & mask;
-        buckets[pos].idx = new_idx;
-    }
-
     void evict_lru_one_unlocked() {
-        if (tail < 0) return;
-        int32_t victim = tail;
-        unlink_unlocked(victim);
-        erase_bucket_unlocked(entries[victim].hash, victim);
+        if (order.tail < 0) return;
+        const int32_t victim = order.tail;
+        order.unlink(entries, victim);
+        cache_index::erase(buckets, entries[victim].hash, victim);
         total_bytes -= entries[victim].bytes;
         int32_t last = (int32_t)entries.size() - 1;
         if (victim != last) {
             entries[victim] = std::move(entries[last]);
-            if (entries[victim].prev >= 0) entries[entries[victim].prev].next = victim;
-            else head = victim;
-            if (entries[victim].next >= 0) entries[entries[victim].next].prev = victim;
-            else tail = victim;
-            update_bucket_idx_unlocked(entries[victim].hash, last, victim);
+            order.link(entries, victim);
+            cache_index::relocate(buckets, entries[victim].hash, last, victim);
         }
         entries.pop_back();
     }
@@ -722,7 +648,7 @@ struct FusedKernelCache {
         if (idx == kEmpty) return nullptr;
         auto ctx = entries[idx].ctx_weak.lock();
         if (!ctx) return nullptr;
-        touch_unlocked(idx);
+        order.touch(entries, idx);
         return ctx;
     }
 
@@ -736,7 +662,7 @@ struct FusedKernelCache {
         if (entries.empty()) {
             vector<Entry>().swap(entries);
             vector<Bucket>().swap(buckets);
-            head = tail = -1;
+            order = {};
             return;
         }
         if (buckets.size() > 256 && entries.size() * 8 < buckets.size()) {
@@ -775,7 +701,7 @@ struct FusedKernelCache {
         int32_t idx = find_index_unlocked(key, h);
         if (idx != kEmpty) {
             entries[idx].ctx_weak = ctx;
-            touch_unlocked(idx);
+            order.touch(entries, idx);
             enforce_limits_unlocked();
             return;
         }
@@ -796,8 +722,8 @@ struct FusedKernelCache {
         idx = (int32_t)entries.size();
         entries.push_back(Entry{std::move(key), ctx, h, bytes, -1, -1});
         total_bytes += bytes;
-        insert_bucket_unlocked(h, idx);
-        push_front_unlocked(idx);
+        cache_index::insert(buckets, h, idx);
+        order.push_front(entries, idx);
         // Enforce strict cap AFTER entries.push_back() capacity growth too.
         enforce_limits_unlocked();
     }
@@ -816,7 +742,7 @@ struct FusedKernelCache {
         std::lock_guard<std::mutex> lock(mu);
         vector<Entry>().swap(entries);
         vector<Bucket>().swap(buckets);
-        head = tail = -1;
+        order = {};
         total_bytes = 0;
     }
 };
