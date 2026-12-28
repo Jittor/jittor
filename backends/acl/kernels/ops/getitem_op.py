@@ -207,6 +207,27 @@ def _cached_slice_zero(shape, dtype):
     return value
 
 
+class _LastAxisCropACL(jt.Function):
+    """Keep an irregular crop as a view, padding its gradient in one Concat."""
+
+    def execute(self, x, start, stop):
+        self.start, self.tail = start, x.shape[-1] - stop
+        self.dtype = x.dtype
+        return jt.core.ops.getitem(x, (..., slice(start, stop)))
+
+    def grad(self, dout):
+        if canonical_dtype_name(dout.dtype) != canonical_dtype_name(self.dtype):
+            dout = dout.cast(self.dtype)
+        shape = tuple(dout.shape[:-1])
+        parts = []
+        if self.start:
+            parts.append(_cached_slice_zero(shape + (self.start,), self.dtype))
+        parts.append(dout)
+        if self.tail:
+            parts.append(_cached_slice_zero(shape + (self.tail,), self.dtype))
+        return jt.concat(parts, dim=-1), None, None
+
+
 #: Assembled slice programs by everything they are derived from: the dtype,
 #: the shape, bounds and gradient kernel. A decode step slices the same q/k heads on
 #: every layer of every token, and deriving the program again -- a key per
@@ -215,7 +236,6 @@ def _cached_slice_zero(shape, dtype):
 #: since a slice tracking a growing cache has a new bound every step.
 _SLICE_PROGRAMS = {}
 _SLICE_PROGRAM_LIMIT = 4096
-
 
 
 _ACL_MAX_SLICE_RANK = 8
@@ -521,14 +541,22 @@ def high_rank_slice_acl(x, slices):
             cur = cur.reshape(final_shape)
         return cur
 
-def basic_slice_acl(x, slices):
-    """Use a native CodeOp gradient for basic, unit-stride slices."""
+
+def basic_slice_acl(x, slices, *, as_view=False):
+    """Select a backward path for a unit-stride slice or return None."""
     if not isinstance(slices, tuple):
         slices = (slices,)
     if not all(
         item is Ellipsis or (isinstance(item, slice) and item.step in (None, 1)) for item in slices
     ):
         return None
+    # Integer prefixes have been normalized into non-negative unit slices.
+    # A native view keeps the forward storage alias and the slice adjoint,
+    # bypassing Core's all-integer batch scatter on this backend.
+    if slices and all(isinstance(item, slice) and type(item.start) is int
+                      and type(item.stop) is int and item.stop == item.start + 1
+                      and item.start >= 0 for item in slices):
+        return jt.core.ops.getitem(x, slices)
     slices = expand_slices(slices, x.ndim)
     if slices is None:
         return None
@@ -540,6 +568,19 @@ def basic_slice_acl(x, slices):
         start, stop, _step = item.indices(shape[dim])
         begins.append(start)
         ends.append(stop)
+
+    if as_view:
+        # Keep possible equal-width partitions (e.g. Q/K/V) visible to
+        # Core. Its partition adjoint builds just one full gradient. A crop
+        # outside that grid can avoid a strided write for every source row.
+        width = ends[-1] - begins[-1]
+        if (0 < width < shape[-1]
+                and (shape[-1] % width or begins[-1] % width)
+                and all(b == 0 and e == n and n > 0
+                        for b, e, n in zip(begins[:-1], ends[:-1], shape[:-1]))
+                and canonical_dtype_name(x.dtype) in ("float16", "bfloat16", "float32")):
+            return _LastAxisCropACL()(x, begins[-1], ends[-1])
+        return None
 
     if all(start == 0 and stop == size
            for start, stop, size in zip(begins, ends, shape)):

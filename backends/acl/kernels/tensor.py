@@ -696,12 +696,27 @@ def _reverse_basic_slice(x, slices):
     return jt.core.ops.getitem(flip_acl(x, axes), tuple(forward))
 
 
+def _integer_prefix(items):
+    return (type(items) is tuple and bool(items)
+            and all(type(i) is int for i in items))
+
+
 def getitem_acl(x, slices, return_x=None):
     if return_x is not None:
         return None
     inserts_axis = slices is None or (
         type(slices) is tuple and any(item is None for item in slices))
-    if (jt.flags.no_grad or x.is_stop_grad() or inserts_axis) and _static_basic_view_index(slices):
+    if _static_basic_view_index(slices):
+        # Preserve a writable view even when the input requires gradients.
+        if not inserts_axis and not jt.flags.no_grad and not x.is_stop_grad():
+            # Preserve the unit-slice adjoint. Batching all-integer scalar
+            # reads would require an advanced scatter in Core's backward.
+            if _integer_prefix(slices) or type(slices) is int:
+                return _getitem_without_none(x, slices)
+            if x.ndim > 1:
+                view = basic_slice_acl(x, slices, as_view=True)
+                if view is not None:
+                    return view
         # Keep GetitemOp's offset and positive slice strides. Only native
         # Var indexing follows NumPy's zero stride for inserted axes. Tensor
         # frontends retain the core unsqueeze layout.
@@ -736,21 +751,8 @@ def getitem_acl(x, slices, return_x=None):
     selected = single_axis_gather_acl(x, slices)
     if selected is not None:
         return selected
-    # A tuple of plain slices and ellipses -- `q[..., :64]` in a rotary
-    # embedding, `cache[:, :, :n]` in an attention -- is what the decode
-    # loop indexes with, and none of the shapes below apply to it.
-    if type(slices) is tuple and x.ndim > 1:
-        for item in slices:
-            if item is not Ellipsis and item.__class__ is not slice:
-                break
-        else:
-            return _getitem_without_none(x, slices)
-    # ZeRO unflattens one dense 1-D parameter buffer with unit-stride slices.
-    # The native getitem represents those slices as storage views, while the
-    # ACL SliceV2 lowering materializes every result.  Materializing hundreds
-    # of views multiplies the full flat-buffer footprint and can OOM before the
-    # first training step.  Leave this exact view-safe case to native getitem;
-    # ACL still handles tensor indices, masks and multi-dimensional slices.
+    # Non-Python bounds can still reach this path. Leave flat ZeRO
+    # parameter windows as native storage views as well.
     flat_slice = None
     if x.ndim == 1 and isinstance(slices, slice):
         flat_slice = slices
@@ -765,12 +767,8 @@ def getitem_acl(x, slices, return_x=None):
     if isinstance(slices, np.integer) and not isinstance(slices, np.bool_):
         slices = int(slices)
 
-    if slices is not None and (not isinstance(slices, Iterable) or isinstance(slices, str)):
+    if not isinstance(slices, Iterable) or isinstance(slices, str):
         return _getitem_without_none(x, slices)
-    # `x[None]` is a bare None, which is neither Iterable nor a tuple; without
-    # this it reached the TypeError below instead of adding an axis.
-    if slices is None or isinstance(slices, (int, slice)):
-        slices = (slices,)
     if not isinstance(slices, tuple):
         raise TypeError("ACL getitem slices must be a tuple, integer, slice, or tensor")
 
@@ -798,8 +796,7 @@ def _getitem_without_none(x, items):
     if type(items) is int:
         items = (items,)
     removed = 0
-    if (type(items) is tuple and items and type(items[0]) is int
-            and all(type(i) is int for i in items)):
+    if _integer_prefix(items):
         from .ops._slices import normalize_indices
 
         removed = len(items)
