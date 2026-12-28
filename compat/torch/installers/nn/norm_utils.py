@@ -1,5 +1,6 @@
 """Gradient lookup and norm clipping shared by nn.utils and FSDP."""
 import jittor as jt
+from jittor.optim.base import _update_preserve_dtype
 
 from .... import fsdp_hooks as _fsdp_hooks
 from ....diagnostics import EXPECTED, swallowed
@@ -8,6 +9,7 @@ from ...grad import (
     _clip_grad_norm_device,
     _clip_grads_with_norm_device,
     _get_total_norm_device,
+    _preserve_grad_readers,
 )
 from ...tensor_state import latest_optimizer
 
@@ -200,10 +202,11 @@ def clip_grad_norm_(parameters, max_norm, norm_type=2.0,
 
 def clip_grad_value_(parameters, clip_value, foreach=None, **k):
     del foreach
-    if isinstance(parameters, jt.Var):
-        parameters = [parameters]
-    for g in _grads_of(parameters):
-        g.update(g.clamp(-clip_value, clip_value))
+    with jt.no_grad():
+        grads = _grads_of(_tensor_list(parameters))
+        _preserve_grad_readers(grads)
+        for grad in grads:
+            _update_preserve_dtype(grad, grad.clamp(-clip_value, clip_value))
 
 
 def _get_total_norm(tensors, norm_type=2.0, error_if_nonfinite=False,

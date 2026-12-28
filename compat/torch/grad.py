@@ -8,6 +8,7 @@ resolving to the same objects.
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 from jittor._core.var import device_scope_like as _device_scope_like
 from jittor._runtime.dispatch import backend_op as _backend_op
+from jittor.optim.base import _update_preserve_dtype
 
 _BACKEND_MT_L2_NORM = _backend_op("multi_tensor_l2_norm")
 _BACKEND_MT_CLIP_SCALE = _backend_op("multi_tensor_clip_scale")
@@ -390,6 +391,16 @@ def _portable_total_norm(grads, p, _across, acc_dtype):
     return total
 
 
+def _preserve_grad_readers(grads):
+    # Independent DLPack imports may overlap even when they have unrelated
+    # storage tokens. Resolve pending readers across the entire batch before
+    # the first write, then apply the writes in parameter order.
+    if len(grads) > 1:
+        from jittor._runtime import step_capture
+        if not step_capture.active() and not step_capture.tracing():
+            jt.core._preserve_step_readers(grads)
+
+
 def _clip_grads_with_norm_device(grads, max_norm, total_norm):
     """Scale gradient Vars using an already-computed total norm."""
     grads = [g for g in grads if isinstance(g, jt.Var)]
@@ -415,9 +426,11 @@ def _clip_grads_with_norm_device(grads, max_norm, total_norm):
                   if _use_clip_slot(1) else None)
         if scaled is not None:
             for g, ng in zip(grads, scaled):
+                # The fused writer already aliases the destination storage.
                 g.update(ng)
             return
 
+        _preserve_grad_readers(grads)
         if len(grads) > 1 and getattr(grads[0], "is_cuda", False):
             # Keep the original write order for aliases. Batch contiguous
             # runs and let view writeback handle strided destinations.
@@ -465,7 +478,7 @@ def _clip_grads_with_norm_device(grads, max_norm, total_norm):
             if c is None:
                 c = target_coef if _jittor_dtype_name(target_coef.dtype) == scale_dtype else target_coef.cast(scale_dtype)
                 cast_cache[scale_dtype] = c
-            g.update(g * c)
+            _update_preserve_dtype(g, g * c)
 
 
 _ROCM_CLIP_OPS = ('nn.grad_norm.l2_squared', 'nn.clip_grad.scale')
