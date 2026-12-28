@@ -9,10 +9,12 @@ import unittest
 import jittor as jt
 import torch
 
+from _device_assertions import active_accelerator
 from _helpers import capability as _test_capability
 
-_DEVICES = [("cpu", 0)] + (
-    [("cuda", 1)] if _test_capability.any_accelerator_enabled(backend=jt) else [])
+_DEVICES = [("cpu", 0)]
+if _test_capability.any_accelerator_enabled(backend=jt):
+    _DEVICES.append((active_accelerator(), 1))
 
 
 class TestModuleDictViews(unittest.TestCase):

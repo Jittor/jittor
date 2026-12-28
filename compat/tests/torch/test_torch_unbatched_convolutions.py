@@ -7,10 +7,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from _helpers import capability
-
-
-DEVICES = ['cpu'] + (['cuda'] if capability.any_accelerator_enabled(backend=jt) else [])
+from _device_assertions import DEVICES, require_physical_device, require_residency
 
 
 @pytest.mark.parametrize('device', DEVICES)
@@ -23,7 +20,8 @@ def test_unbatched_function_module_alias_and_keywords(device, ndim, transposed):
     kw = {'stride': 2, 'padding': 1, 'groups': 1}
     if transposed:
         kw['output_padding'] = 1
-    with jt.flag_scope(use_cuda=int(device == 'cuda')), torch.no_grad():
+    require_physical_device(device)
+    with jt.flag_scope(use_cuda=int(device != 'cpu')), torch.no_grad():
         layer = cls(2, 3, 2, **kw).to(device)
         x = torch.tensor(np.arange(2 * np.prod(spatial), dtype='float32').reshape((2,) + spatial) / 13, device=device)
         fn = getattr(F, name)
@@ -44,6 +42,7 @@ def test_unbatched_function_module_alias_and_keywords(device, ndim, transposed):
             assert calls == [(1, 2, *spatial)] * len(outputs)
         for out in outputs:
             assert out.device.type == device and out.dtype == x.dtype
+            require_residency(out, device)
             np.testing.assert_allclose(out.detach().cpu().numpy(), reference, rtol=1e-5, atol=1e-5)
 
 
@@ -51,11 +50,13 @@ def test_unbatched_function_module_alias_and_keywords(device, ndim, transposed):
 @pytest.mark.parametrize('ndim', [1, 2, 3])
 def test_unbatched_module_padding_mode(device, ndim):
     cls = getattr(torch.nn, f'Conv{ndim}d')
-    with jt.flag_scope(use_cuda=int(device == 'cuda')), torch.no_grad():
+    require_physical_device(device)
+    with jt.flag_scope(use_cuda=int(device != 'cpu')), torch.no_grad():
         layer = cls(2, 2, 3, padding=1, padding_mode='replicate').to(device)
         x = torch.randn((2,) + (4,) * ndim, device=device)
         expected = layer(x.unsqueeze(0))[0]
         actual = layer(x)
+        require_residency(actual, device)
         np.testing.assert_allclose(actual.cpu().numpy(), expected.cpu().numpy(), rtol=1e-5, atol=1e-5)
 
 
@@ -129,7 +130,8 @@ def test_conv_overrides_run_before_unbatching_and_can_delegate():
 @pytest.mark.parametrize('transposed', [False, True])
 def test_unbatched_gradients_match_explicit_batch(device, ndim, transposed):
     fn = getattr(F, f'conv{"_transpose" if transposed else ""}{ndim}d')
-    with jt.flag_scope(use_cuda=int(device == 'cuda')), torch.enable_grad():
+    require_physical_device(device)
+    with jt.flag_scope(use_cuda=int(device != 'cpu')), torch.enable_grad():
         x = torch.randn((2,) + (3,) * ndim, device=device, requires_grad=True)
         w = torch.randn((2, 2) + (2,) * ndim, device=device, requires_grad=True)
         b = torch.randn((2,), device=device, requires_grad=True)
@@ -138,6 +140,8 @@ def test_unbatched_gradients_match_explicit_batch(device, ndim, transposed):
             return torch.autograd.grad(loss, (x, w, b))
         first = grads(x); second = grads(x.unsqueeze(0))
         for a, b_grad in zip(first, second):
+            require_residency(a, device)
+            require_residency(b_grad, device)
             np.testing.assert_allclose(a.detach().cpu().numpy(), b_grad.detach().cpu().numpy(), rtol=2e-5, atol=2e-5)
 
 
@@ -166,7 +170,8 @@ def test_unbatched_convolutions_observe_the_batched_autocast_policy():
 def test_unbatched_grouped_convolution(device, ndim, transposed):
     cls = getattr(torch.nn, f'Conv{"Transpose" if transposed else ""}{ndim}d')
     fn = getattr(F, f'conv{"_transpose" if transposed else ""}{ndim}d')
-    with jt.flag_scope(use_cuda=int(device == 'cuda')), torch.no_grad():
+    require_physical_device(device)
+    with jt.flag_scope(use_cuda=int(device != 'cpu')), torch.no_grad():
         layer = cls(4, 4, 2, groups=2).to(device)
         x = torch.randn((4,) + (4,) * ndim, device=device)
         expected = fn(x.unsqueeze(0), layer.weight, layer.bias, groups=2)[0]
@@ -187,7 +192,8 @@ def test_logical_1d_convolution_metadata(device, transpose, sequence):
     kw = dict(stride=arg(2), padding=arg(1), dilation=arg(2), groups=2)
     if transpose:
         kw['output_padding'] = arg(1)
-    with jt.flag_scope(use_cuda=int(device == 'cuda')), torch.no_grad():
+    require_physical_device(device)
+    with jt.flag_scope(use_cuda=int(device != 'cpu')), torch.no_grad():
         layer = cls(4, 6, arg(3), **kw).to(device)
         assert layer.kernel_size == (3,)
         assert layer.stride == (2,) and layer.padding == (1,) and layer.dilation == (2,)

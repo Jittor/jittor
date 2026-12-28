@@ -9,15 +9,16 @@ import pytest
 import jittor as jt
 from jittor._runtime.fallback import forbid_backend_fallbacks
 import torch
+from _device_assertions import DEVICES, require_physical_device, require_residency
 
 
-@pytest.fixture(params=["cpu", "cuda"])
+@pytest.fixture(params=DEVICES)
 def device(request):
-    cuda = request.param == "cuda"
-    if cuda and not jt.has_cuda:
-        pytest.skip("CUDA unavailable")
-    with jt.flag_scope(use_cuda=int(cuda)), (forbid_backend_fallbacks() if cuda else nullcontext()):
-        yield request.param
+    physical_device = require_physical_device(request.param)
+    accelerator = physical_device != "cpu"
+    guard = forbid_backend_fallbacks() if accelerator else nullcontext()
+    with jt.flag_scope(use_cuda=int(accelerator)), guard:
+        yield physical_device
         jt.sync_all(True)
 
 
@@ -36,14 +37,16 @@ def test_clip_many_gradients(device, order, monkeypatch):
     jt.sync_all(True)
     expected = np.linalg.norm(values.ravel(), ord=order)
     limit = expected * 0.375
-    if device == "cuda" and order != 3.5:
+    if device != "cpu" and order != 3.5:
         def reject_concat(*args, **kwargs):
             pytest.fail("batch clipping concatenated the gradients")
         monkeypatch.setattr(jt, "concat", reject_concat)
 
     norm = torch.nn.utils.clip_grad_norm_(iter(params), limit, norm_type=order)
     assert isinstance(norm, torch.Tensor) and norm.dtype == torch.float32
-    assert norm.device.type == device
+    require_residency(norm, device)
+    for grad in grads:
+        require_residency(grad, device)
     assert norm.item() == pytest.approx(expected, rel=2e-5)
     assert params[-1].grad is None
     assert all(p.grad is g is slot for p, g, slot in
