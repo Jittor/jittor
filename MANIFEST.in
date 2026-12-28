@@ -14,6 +14,7 @@ include backends/acl/include/aclnn/aclnn.h
 include backends/acl/include/aclops/acl_code_attributes.h
 include backends/acl/include/aclops/acl_code_data.h
 include backends/acl/include/aclops/acl_data_channel.h
+include backends/acl/include/aclops/acl_execution_runner.h
 include backends/acl/include/aclops/aclops.h
 include backends/acl/include/aclops/adamw_op_acl.h
 include backends/acl/include/aclops/arg_reduce_op_acl.h

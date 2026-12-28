@@ -29,46 +29,10 @@
 #include "aclnn/aclnn.h"
 #include "aclops/aclops.h"
 #include "aclops/reindex_op_acl.h"
+#include "aclops/acl_execution_runner.h"
 
 namespace jittor
 {
-    namespace
-    {
-        template<class Runner, bool UsesRegistry = true>
-        class AclExecutionRunner : public Runner
-        {
-        public:
-            using Runner::Runner;
-
-            void run()
-            {
-                auto entry = acl_op_registry().end();
-                if (UsesRegistry)
-                {
-                    entry = acl_op_registry().find(this->name);
-                    INTERNAL_ASSERT(entry != acl_op_registry().end())
-                        << "ACL launcher disappeared after preflight:" << this->name;
-                }
-                try
-                {
-                    this->setupInputDesc();
-                    this->setupOutputDesc();
-                    this->executeOp(entry);
-                    this->cleanupDesc();
-                }
-                catch (...)
-                {
-                    aclrtSynchronizeStream(aclstream);
-                    for (auto *tensor : this->inputTensors)
-                        if (tensor) aclDestroyTensor(tensor);
-                    for (auto *tensor : this->outputTensors)
-                        if (tensor) aclDestroyTensor(tensor);
-                    throw;
-                }
-            }
-        };
-    } // namespace
-
     struct SmallOpQueue
     {
         SmallVector<Op *, 32> buf;
