@@ -8,7 +8,7 @@ namespace jittor {
 // Opaque, shape-preserving prefix operation. The generated constructors
 // materialize non-dense storage views before entering either backend.
 struct ScanOp : Op {
-#if !defined(IS_CUDA) || defined(IS_COREX)
+#if (!defined(IS_CUDA) && !defined(IS_ACL)) || defined(IS_COREX)
     static constexpr uint32 backend_mask = OpBackendCpu;
 #endif
     enum Kind { Add, Mul, Max, Min, Affine };

@@ -49,6 +49,7 @@ include backends/acl/include/aclops/reindex_op_acl.h
 include backends/acl/include/aclops/relu_op_acl.h
 include backends/acl/include/aclops/roll_op_acl.h
 include backends/acl/include/aclops/rope_op_acl.h
+include backends/acl/include/aclops/scan_op_acl.h
 include backends/acl/include/aclops/setitem_op_acl.h
 include backends/acl/include/aclops/sigmoid_op_acl.h
 include backends/acl/include/aclops/silu_op_acl.h
@@ -102,6 +103,7 @@ include backends/acl/kernels/native/reindex_op_acl.cc
 include backends/acl/kernels/native/relu_op_acl.cc
 include backends/acl/kernels/native/roll_op_acl.cc
 include backends/acl/kernels/native/rope_op_acl.cc
+include backends/acl/kernels/native/scan_op_acl.cc
 include backends/acl/kernels/native/setitem_op_acl.cc
 include backends/acl/kernels/native/sigmoid_op_acl.cc
 include backends/acl/kernels/native/silu_op_acl.cc
