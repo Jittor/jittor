@@ -1730,6 +1730,7 @@ include src/codegen/opt/tuner/broadcast_tuner.cc
 include src/codegen/opt/tuner/broadcast_tuner.h
 include src/codegen/opt/tuner/conv_tuner.cc
 include src/codegen/opt/tuner/conv_tuner.h
+include src/codegen/opt/tuner/cpu_cache.h
 include src/codegen/opt/tuner/matmul_tuner.cc
 include src/codegen/opt/tuner/matmul_tuner.h
 include src/codegen/opt/tuner/reduce_tuner.cc
