@@ -224,6 +224,23 @@ class TestACL(unittest.TestCase):
                             np.testing.assert_allclose(value.numpy(), reference, atol=tolerance, rtol=tolerance)
 
     @jt.flag_scope(use_acl=1, use_cuda=1)
+    def test_clamp_int64_keeps_adjacent_integer_bounds(self):
+        from jittor._runtime.fallback import forbid_backend_fallbacks
+
+        edge = 1 << 53
+        high = (1 << 63) - 1
+        raw = np.array([-high, -edge, 0, edge, edge + 2, high], dtype=np.int64)
+        with forbid_backend_fallbacks():
+            for lo, hi in ((edge, None), (edge + 1, None), (None, -edge - 1),
+                           (edge + 1, high), (high, None)):
+                with self.subTest(lo=lo, hi=hi):
+                    x = jt.array(raw.copy(), dtype="int64")
+                    out = x.clamp(lo, hi)
+                    _assert_acl_device(self, out)
+                    self.assertEqual(str(out.dtype), "int64")
+                    np.testing.assert_array_equal(out.numpy(), np.clip(raw, lo, hi))
+
+    @jt.flag_scope(use_acl=1, use_cuda=1)
     def test_clamp_scalar_forward_backward_uses_cann(self):
         source_np = np.array(
             [-2.0, -1.0, -0.5, 0.0, 1.0, 2.0, np.nan],

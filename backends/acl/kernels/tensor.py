@@ -856,6 +856,13 @@ def clamp_acl(x, min_v=None, max_v=None):
         isinstance(min_v, float) or isinstance(max_v, float)
     ):
         x = x.cast("float32")
+    elif dt not in _ACL_MATH_FLOATS:
+        # ClampScalar packs bounds as doubles before casting to the tensor
+        # type. Let the integer graph handle a lossy or out-of-range cast.
+        limits = np.iinfo(dt)
+        for bound in (min_v, max_v):
+            if bound is not None and (not limits.min <= bound <= limits.max or float(bound) != bound):
+                return None
     has_min = min_v is not None
     has_max = max_v is not None
     lo = float(min_v) if has_min else 0.0
