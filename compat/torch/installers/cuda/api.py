@@ -12,6 +12,7 @@ import types as _types
 
 import jittor as jt
 
+from ..._device_memory import driver_mem_info
 from ...context import get_install_context
 from ...fidelity import Fidelity, register_fidelity
 from ....stub_policy import unimplemented as _unimplemented
@@ -224,34 +225,12 @@ def _cuda_sm_count(device=None):
     return n
 
 
-def _cuda_total_memory(device=None):
-    index = _cuda_device_index(device)
+def _cuda_total_memory(index):
+    # Capacity is stable per ordinal. Free bytes must always be queried live.
     key = ("total_memory", index)
-    total = _cuda_props_cache.get(key)
-    if total is not None:
-        return total
-    total = 64 * 1024 ** 3
-    try:
-        lib, ctypes = _cuda_driver()
-        if lib is not None:
-            dev = ctypes.c_int(0)
-            lib.cuDeviceGet(ctypes.byref(dev), index)
-            val = ctypes.c_size_t(0)
-            fn = getattr(lib, "cuDeviceTotalMem_v2", None) or getattr(lib, "cuDeviceTotalMem", None)
-            if fn is not None:
-                fn(ctypes.byref(val), dev)
-            if val.value > 0:
-                total = int(val.value)
-        else:
-            hlib, ctypes = _hip_driver()
-            if hlib is not None:
-                val = ctypes.c_size_t(0)
-                if hlib.hipDeviceTotalMem(ctypes.byref(val), index) == 0 and val.value > 0:
-                    total = int(val.value)
-    except EXPECTED as exc:
-        swallowed("torch/installers/cuda/api.py _cuda_total_memory: lib, ctypes = _cuda_driver()", exc)
-    _cuda_props_cache[key] = total
-    return total
+    if key not in _cuda_props_cache:
+        _cuda_props_cache[key] = driver_mem_info(index)[1]
+    return _cuda_props_cache[key]
 
 
 class _CUuuid:
@@ -536,7 +515,6 @@ class CudaRuntimeState:
         self.nvtx_state = threading.local()
         self.nvtx_handles = itertools.count(1)
         self.native_nvtx = [None]
-        self.memgetinfo = [None]
         self.matmul_precision = "highest"
         self.cudnn_precision = "high"
         self.matmul_refinement = "high"
@@ -1403,88 +1381,8 @@ def _reset_peak(device=None, *a, **k):
     _cuda_runtime().device_mem_peak[index] = _mem_bytes(index)
 
 
-def _cuda_mem_get_info_fn():
-    if _cuda_runtime().memgetinfo[0] is not None:
-        return _cuda_runtime().memgetinfo[0]
-    fn = False
-    try:
-        import ctypes as _ct
-        lib = None
-        for _n in ("libcudart.so", "libcudart.so.12", "libcudart.so.11.0"):
-            try:
-                lib = _ct.CDLL(_n)
-                break
-            except OSError:
-                lib = None
-        if lib is not None:
-            lib.cudaMemGetInfo.argtypes = [_ct.POINTER(_ct.c_size_t),
-                                           _ct.POINTER(_ct.c_size_t)]
-            lib.cudaMemGetInfo.restype = _ct.c_int
-            def fn(_lib=lib, _ct=_ct):
-                free, total = _ct.c_size_t(0), _ct.c_size_t(0)
-                if _lib.cudaMemGetInfo(_ct.byref(free), _ct.byref(total)) != 0:
-                    return None
-                return (int(free.value), int(total.value))
-    except EXPECTED as exc:
-        swallowed("torch/installers/cuda/api.py _cuda_mem_get_info_fn: import ctypes as _ct", exc)
-        fn = False
-    _cuda_runtime().memgetinfo[0] = fn
-    return fn
-
-
-_ACL_MEM_GET_INFO_CACHE = [False, None]
-
-
-def _acl_mem_get_info_fn():
-    if _ACL_MEM_GET_INFO_CACHE[0]:
-        return _ACL_MEM_GET_INFO_CACHE[1]
-    _ACL_MEM_GET_INFO_CACHE[0] = True
-    try:
-        import ctypes as _ct
-        _lib = _ct.CDLL("libascendcl.so")
-        _fn = _lib.aclrtGetMemInfo
-        _fn.argtypes = [_ct.c_int, _ct.POINTER(_ct.c_size_t), _ct.POINTER(_ct.c_size_t)]
-        _fn.restype = _ct.c_int
-        def _query():
-            free_b, total_b = _ct.c_size_t(), _ct.c_size_t()
-            if _fn(1, _ct.byref(free_b), _ct.byref(total_b)) == 0 and total_b.value > 0:
-                return (int(free_b.value), int(total_b.value))
-            return None
-        _ACL_MEM_GET_INFO_CACHE[1] = _query
-        return _query
-    except (OSError, AttributeError, TypeError, ValueError) as exc:
-        swallowed("torch/installers/cuda/api.py _acl_mem_get_info_fn: aclrtGetMemInfo", exc)
-        return None
-
-
-def _mem_get_info(device=None, *a, **k):
-    """torch.cuda.mem_get_info(device): the driver's free/total for *that* card.
-
-    ``cudaMemGetInfo`` reports the *current* device, so asking about another
-    one has to make it current for the call -- it used to ignore the argument
-    and report whichever device happened to be current, i.e. device 0's free
-    memory presented as device N's.
-    """
-    fn = _cuda_mem_get_info_fn()
-    index = _cuda_device_index(device)
-    if not fn and jt.compiler.has_acl:
-        fn = _acl_mem_get_info_fn()
-    if fn:
-        previous = current_device()
-        try:
-            if index != previous:
-                set_device(index)
-            got = fn()
-        finally:
-            if index != previous:
-                set_device(previous)
-        if got and got[1] > 0:
-            return got
-    # No cudart to ask: fall back to jittor's own accounting. This knows the
-    # device total exactly and jittor's live bytes, but not the context's or
-    # another process's, so it reads slightly optimistic rather than fictional.
-    total = _cuda_total_memory(index)
-    return (max(0, total - _mem_bytes(index, reserved=True)), total)
+def _mem_get_info(device=None):
+    return driver_mem_info(_cuda_device_index(device))
 
 
 class CUDAPluggableAllocator:
@@ -2780,7 +2678,7 @@ _CUDA_FIDELITY_DETAILS = {
     _api_cuda_reset_accumulated_memory_stats: "Restarts the allocated/freed totals and counters of jittor's pool statistics.",
     _mem_summary: "PyTorch's table layout over jittor's pool statistics, titled Jittor.",
     _mem_max_reserved: "Per-device high-water of what jittor's pools hold from the driver; excludes the CUDA context and library workspaces.",
-    _mem_get_info: "cudaMemGetInfo on the device asked about; the fallback reports jittor's pools only, so it excludes other processes.",
+    _mem_get_info: "Backend driver free and total bytes for the requested device. A failed query raises RuntimeError.",
     _api_cuda_synchronize: "Waits for every device this run touched, which is stronger than torch's per-device synchronize.",
     _api_cuda_can_device_access_peer: "Answered by the CUDA driver for the named pair; raises where the driver cannot be loaded rather than guessing.",
     _device_name: "Queried per device ordinal from the CUDA driver, cached per ordinal.",
