@@ -785,6 +785,78 @@ with forbid_backend_fallbacks():
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("ACL-SEARCHSORTED-FLOAT64-CLEAN", result.stdout)
 
+    @jt.flag_scope(use_acl=1, use_cuda=1)
+    def test_where_acl_higher_order_grad(self):
+        result = run_child_script(
+            """
+import os
+import numpy as np
+import jittor as jt
+from jittor._runtime.fallback import forbid_backend_fallbacks
+from jittor.backends.acl.kernels.ops.where_op import WhereACL
+
+assert jt.compiler.has_acl
+jt.flags.use_acl = 1
+jt.flags.use_cuda = 1
+
+cond_np = np.array([[False, True, False], [True, False, True]])
+x_np = np.array([[0.3, -0.5, 0.7]], dtype=np.float32)
+y_np = np.array([[0.4], [-0.6]], dtype=np.float32)
+
+with jt.enable_grad(), forbid_backend_fallbacks():
+    cond = jt.array(cond_np)
+    x = jt.array(x_np).start_grad()
+    y = jt.array(y_np).start_grad()
+    z = jt.zeros((2, 3), dtype="float32").stop_grad()
+
+    # Nonlinear op downstream of jt.where requires differentiable WhereACL.grad
+    # so 2nd- and 3rd-order derivatives do not collapse to zero.
+    u = jt.where(cond, z, x / 2.0)
+    loss = jt.cos(u).sum()
+    g1 = jt.grad(loss, x, retain_graph=True)
+    g2 = jt.grad(g1.sum(), x, retain_graph=True)
+    g3 = jt.grad(g2.sum(), x)
+
+    # Also check both-branch differentiable broadcasted where + 2nd derivative.
+    w = jt.where(cond, x, y)
+    loss2 = jt.sin(w).sum()
+    gx1, gy1 = jt.grad(loss2, [x, y], retain_graph=True)
+    gx2 = jt.grad(gx1.sum(), x, retain_graph=True)
+    gy2 = jt.grad(gy1.sum(), y)
+    jt.sync_all(True)
+
+    # Unused cotangent (grad_output=None) must return (None, None, None).
+    fn = WhereACL()
+    _ = fn(cond, x, y)
+    assert fn.grad(None) == (None, None, None)
+
+    mask_f = (~cond_np).astype(np.float32)
+    x_b = np.broadcast_to(x_np, cond_np.shape)
+    y_b = np.broadcast_to(y_np, cond_np.shape)
+    np.testing.assert_allclose(
+        g1.numpy(), (-0.5 * np.sin(x_b / 2.0) * mask_f).sum(axis=0, keepdims=True), atol=1e-5, rtol=1e-5
+    )
+    np.testing.assert_allclose(
+        g2.numpy(), (-0.25 * np.cos(x_b / 2.0) * mask_f).sum(axis=0, keepdims=True), atol=1e-5, rtol=1e-5
+    )
+    np.testing.assert_allclose(
+        g3.numpy(), (0.125 * np.sin(x_b / 2.0) * mask_f).sum(axis=0, keepdims=True), atol=1e-5, rtol=1e-5
+    )
+    np.testing.assert_allclose(
+        gx2.numpy(), (-np.sin(x_b) * cond_np).sum(axis=0, keepdims=True), atol=1e-5, rtol=1e-5
+    )
+    np.testing.assert_allclose(
+        gy2.numpy(), (-np.sin(y_b) * (~cond_np)).sum(axis=1, keepdims=True), atol=1e-5, rtol=1e-5
+    )
+    print("ACL-WHERE-HIGHER-ORDER-GRAD-OK", flush=True)
+    os._exit(0)
+""",
+            text=True, timeout=180, crash_isolated=True,
+            without_torch_mode=True, name="acl_where_higher_order_grad",
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("ACL-WHERE-HIGHER-ORDER-GRAD-OK", result.stdout)
+
     @jt.flag_scope(use_acl=1)
     def test_array(self):
         a = jt.array([1, 2, 3])

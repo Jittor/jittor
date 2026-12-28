@@ -50,6 +50,16 @@ def where_acl_emit(condition, x, y):
     return acl_emit(_where_program(), [condition, x, y], [x.dtype], [x.shape])[0]
 
 
+def where_acl_select(condition, x, y):
+    fast = getattr(WhereACL, "_acl_fast_emit", None)
+    if fast is not None:
+        x_stop = (not isinstance(x, jt.Var)) or x.is_stop_grad()
+        y_stop = (not isinstance(y, jt.Var)) or y.is_stop_grad()
+        if getattr(jt.flags, "no_grad", 0) or (x_stop and y_stop):
+            return fast(condition, x, y)
+    return WhereACL()(condition, x, y)
+
+
 class NonzeroACL(jt.Function):
     def __init__(self):
         super(NonzeroACL, self).__init__()
@@ -103,12 +113,12 @@ class WhereACL(jt.Function):
             result = NonzeroACL()(condition).t()
             result = [result[i] for i in range(result.size(0))]
             return result
-        self.x_is_var = isinstance(x, jt.Var)
-        self.y_is_var = isinstance(y, jt.Var)
-        self.x_orig_shape = tuple(int(s) for s in x.shape) if self.x_is_var else None
-        self.y_orig_shape = tuple(int(s) for s in y.shape) if self.y_is_var else None
-        self.x_orig_dtype = x.dtype if self.x_is_var else None
-        self.y_orig_dtype = y.dtype if self.y_is_var else None
+        self.x_needs_grad = isinstance(x, jt.Var) and not x.is_stop_grad()
+        self.y_needs_grad = isinstance(y, jt.Var) and not y.is_stop_grad()
+        self.x_orig_shape = tuple(int(s) for s in x.shape) if self.x_needs_grad else None
+        self.y_orig_shape = tuple(int(s) for s in y.shape) if self.y_needs_grad else None
+        self.x_orig_dtype = x.dtype if self.x_needs_grad else None
+        self.y_orig_dtype = y.dtype if self.y_needs_grad else None
         condition, x, y = _prepare_where_args(condition, x, y)
         self.condition = condition
         self.x = x
@@ -118,17 +128,18 @@ class WhereACL(jt.Function):
     def grad(self, grad_output):
         if hasattr(self, "unary") and self.unary:
             return grad_output
+        if grad_output is None:
+            return None, None, None
         from jittor._core.var import device_scope_like
         with device_scope_like(grad_output, prefer_reference=True):
-            tmp = jt.zeros(grad_output.shape, dtype=grad_output.dtype)
-            prog = _where_program()
+            tmp = jt.zeros(grad_output.shape, dtype=grad_output.dtype).stop_grad()
             grad_x = None
-            if self.x_is_var:
-                grad_x = acl_emit(prog, [self.condition, grad_output, tmp], [self.x.dtype], [self.x.shape])[0]
+            if self.x_needs_grad:
+                grad_x = where_acl_select(self.condition, grad_output, tmp)
                 grad_x = _reduce_broadcast_grad(grad_x, self.x_orig_shape, self.x_orig_dtype)
             grad_y = None
-            if self.y_is_var:
-                grad_y = acl_emit(prog, [self.condition, tmp, grad_output], [self.y.dtype], [self.y.shape])[0]
+            if self.y_needs_grad:
+                grad_y = where_acl_select(self.condition, tmp, grad_output)
                 grad_y = _reduce_broadcast_grad(grad_y, self.y_orig_shape, self.y_orig_dtype)
         return None, grad_x, grad_y
 
