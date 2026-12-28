@@ -597,6 +597,10 @@ def _validate_scalar_reduce_dims(requested):
 def _plain_reduce(name, self, *a, **k):
     orig = get_install_context(jt).state["tensor_shape_api"]["reductions"][name]
     a, k = _norm_reduce_kw(a, k)
+    if name == "mean":
+        # Preserve the dtype selected by mean (including explicit dtype/out).
+        # Narrowing the divisor also rounds every incoming gradient.
+        return _autocast_fp32_call(orig, self, *a, eligible=False, **k)
     return orig(self, *a, **k)
 
 
