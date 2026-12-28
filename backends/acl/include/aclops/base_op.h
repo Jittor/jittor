@@ -39,6 +39,8 @@ namespace jittor
     AclRunnerScratch *acl_scratch_acquire();
     void acl_scratch_release(AclRunnerScratch *scratch) noexcept;
 
+    bool acl_dense_double_equal(const Var *x, const Var *y, const Var *z);
+
     class BaseOpRunner
     {
     protected:
@@ -116,6 +118,7 @@ namespace jittor
         // Only pointwise runners may erase logical axes. The shared check
         // additionally requires dense full-size or single-element operands.
         virtual bool allowsFlattenedElementwise() const { return false; }
+        bool isDoubleEqual() const;
         bool flattenDenseElementwise() const;
 
         virtual void executeOp(AclOpRegistry::const_iterator &it) = 0;

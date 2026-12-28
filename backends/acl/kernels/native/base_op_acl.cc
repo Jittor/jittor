@@ -130,6 +130,22 @@ namespace jittor
         return;
     }
 
+    // FP64 support is local to EqTensor. Use matching flat ND descriptors
+    // for dense operands, including two rank-zero inputs represented as [1].
+    bool acl_dense_double_equal(const Var *x, const Var *y, const Var *z)
+    {
+        return x->dtype() == ns_float64 && y->dtype() == ns_float64
+            && z->dtype() == ns_bool && x->num > 0
+            && x->shape == y->shape && x->shape == z->shape
+            && x->is_contiguous() && y->is_contiguous() && z->is_contiguous();
+    }
+
+    bool BaseOpRunner::isDoubleEqual() const
+    {
+        return in_.size() == 2 && out_.size() == 1 && in_[0]->dtype() == ns_float64
+            && name == "Equal" && acl_dense_double_equal(in_[0], in_[1], out_[0]);
+    }
+
     bool BaseOpRunner::flattenDenseElementwise() const
     {
         if (out_.empty() || out_[0]->shape.size() <= 8
@@ -146,7 +162,8 @@ namespace jittor
     void BaseOpRunner::setupInputDesc()
     {
         auto input_num = in_.size();
-        const bool flattened = flattenDenseElementwise();
+        const bool double_eq = isDoubleEqual();
+        const bool flattened = double_eq || flattenDenseElementwise();
         inputShapes.resize(input_num);
         // CANN infers the result shape from the operands, so collapsing *every*
         // operand to one element would make it infer a one-element result and
@@ -198,7 +215,10 @@ namespace jittor
             // tensor, so it must not carry the expanded/rank-0 var as its
             // storage -- apply_storage_strides expects matching logical rank.
             const bool collapsed = collapse && is_scalar_expansion(in_[idx]);
-            auto ret = AcquireAclTensor(scratch->descriptors, inputShapes[idx], in_[idx]->mem_ptr, in_[idx]->size, get_dtype(in_[idx]->dtype()), &inputTensors[idx], use_nchw, (collapsed || flattened) ? nullptr : in_[idx]);
+            const auto dtype = double_eq ? ACL_DOUBLE : get_dtype(in_[idx]->dtype());
+            auto ret = AcquireAclTensor(scratch->descriptors, inputShapes[idx],
+                in_[idx]->mem_ptr, in_[idx]->size, dtype, &inputTensors[idx], use_nchw,
+                (collapsed || flattened) ? nullptr : in_[idx]);
             if (ret != ACL_SUCCESS) LOGf << name << ": input tensor creation failed. ERROR:" << ret;
         }
     }
@@ -225,7 +245,7 @@ namespace jittor
     void BaseOpRunner::setupOutputDesc()
     {
         auto output_num = out_.size();
-        const bool flattened = flattenDenseElementwise();
+        const bool flattened = isDoubleEqual() || flattenDenseElementwise();
 
         outputShapes.resize(output_num);
         for (size_t output_idx = 0; output_idx < output_num; output_idx++)
