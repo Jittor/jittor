@@ -662,6 +662,40 @@ def _static_basic_view_index(index):
     return True
 
 
+def _reverse_basic_slice(x, slices):
+    """Map negative steps to forward coordinates on the reversed input."""
+    items = slices if type(slices) is tuple else (slices,)
+    if not any(isinstance(i, slice) and type(i.step) is int and i.step < 0
+               for i in items):
+        return None
+    consumed = sum(i is not None and i is not Ellipsis for i in items)
+    if consumed > x.ndim or sum(i is Ellipsis for i in items) > 1:
+        return None
+    axes, forward = [], list(items)
+    axis = 0
+    for pos, item in enumerate(items):
+        if item is None:
+            continue
+        if item is Ellipsis:
+            axis += x.ndim - consumed
+            continue
+        if isinstance(item, slice):
+            if any(v is not None and type(v) is not int
+                   for v in (item.start, item.stop, item.step)):
+                return None
+            if item.step is not None and item.step < 0:
+                size = x.shape[axis]
+                start, stop, step = item.indices(size)
+                # Each source position i becomes size - 1 - i. Normalize
+                # before reflecting so an omitted stop stays exclusive.
+                forward[pos] = slice(size - 1 - start, size - 1 - stop, -step)
+                axes.append(axis)
+        elif type(item) is not int:
+            return None
+        axis += 1
+    return jt.core.ops.getitem(flip_acl(x, axes), tuple(forward))
+
+
 def getitem_acl(x, slices, return_x=None):
     if return_x is not None:
         return None
@@ -682,6 +716,10 @@ def getitem_acl(x, slices, return_x=None):
             result._set_view_of(x, slices)
             return result._strided_view(result.shape, strides, 0, follow_source_dtype=True)
         return result
+    # ACL SliceV2 does not accept a negative stride.
+    reverse = _reverse_basic_slice(x, slices)
+    if reverse is not None:
+        return reverse
     selected = single_axis_gather_acl(x, slices)
     if selected is not None:
         return selected
