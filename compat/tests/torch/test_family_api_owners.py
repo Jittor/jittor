@@ -72,6 +72,35 @@ def test_public_family_objects_have_real_importable_owners():
         assert pickle.loads(pickle.dumps(actual)) is actual
 
 
+def test_dynamo_timing_context_has_one_importable_owner():
+    compiler = importlib.import_module("jittor.compat.torch.installers.compiler")
+    timed = importlib.import_module("torch._dynamo.utils").dynamo_timed
+    assert timed is compiler._DynamoTimed
+    assert pickle.loads(pickle.dumps(timed)) is timed
+    context = timed("compile", log_pt2_compile_event=True)
+    with context as active:
+        assert active is context
+    assert context.__exit__(ValueError, ValueError(), None) is False
+
+
+def test_functional_fallbacks_are_importable_and_preserve_keywords():
+    functional = importlib.import_module("jittor.compat.torch.installers.nn.functional")
+    torch = compatibility_owner(jt)
+    value = torch.tensor([[1., -2., 3.]])
+    for function in (functional._dropout, functional._torch_gelu, functional._torch_layer_norm):
+        assert pickle.loads(pickle.dumps(function)) is function
+    assert functional._dropout(input=value, p=0.5, training=False) is value
+    assert functional._dropout(input=value, p=0., inplace=True) is value
+    for function, reference, args in (
+        (functional._torch_gelu, torch.nn.functional.gelu, dict(approximate="tanh")),
+        (functional._torch_layer_norm, torch.nn.functional.layer_norm,
+         dict(normalized_shape=(3,), weight=torch.ones(3), bias=torch.zeros(3), eps=1e-4)),
+    ):
+        actual = function(input=value, **args)
+        expected = reference(value, **args)
+        np.testing.assert_allclose(actual.numpy(), expected.numpy(), atol=1e-6)
+
+
 def test_imported_apis_preserve_training_shapes_and_data_values():
     torch = compatibility_owner(jt)
     tensor = importlib.import_module("jittor.compat.torch.installers.tensor")

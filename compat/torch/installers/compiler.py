@@ -1057,6 +1057,19 @@ class _JitEnabledProxy:
         return bool(self.enabled)
 
 
+class _DynamoTimed(_contextlib.ContextDecorator):
+    """Accept Dynamo timing arguments without enabling a compiler profiler."""
+
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
 def _dynamo_record_pregraph_bytecode_enter():
     import time
     return time.time_ns()
@@ -1663,13 +1676,6 @@ def install(ctx):
     _dynamo_utils.call_size = _dynamo_call_size
     _dynamo_utils.object_setattr_ignore_descriptor = _dynamo_object_setattr_ignore_descriptor
     _dynamo_utils.dict_keys_getitem = _dynamo_dict_keys_getitem
-    class _DynamoTimed(_contextlib.ContextDecorator):
-        def __init__(self, *args, **kwargs):
-            pass
-        def __enter__(self):
-            return self
-        def __exit__(self, *exc):
-            return False
     _dynamo_utils.dynamo_timed = _DynamoTimed
     _dynamo.utils = _dynamo_utils
     _modules["torch._dynamo.utils"] = _dynamo_utils
