@@ -1,13 +1,14 @@
 """Behaviour of the bundled torch_xla emulation on Jittor devices.
 
-The emulation is a deployed stub, so the test forces the maintainable source
-tree onto ``sys.path`` instead of whatever copy an environment happens to
-have installed.  Multi-rank cases spawn real Jittor processes and are skipped
+Load the opt-in emulator by package name without changing device discovery
+in other tests. Multi-rank cases spawn real Jittor processes and are skipped
 unless at least two CUDA devices are visible to this process.
 """
 
 from __future__ import print_function
 
+import importlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -15,25 +16,19 @@ import shutil
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import torch
 
-_SOURCE = Path(__file__).resolve().parents[2] / "shim" / "resources" / "stubs"
-_SOURCE_STR = str(_SOURCE)
-if _SOURCE_STR in sys.path:
-    sys.path.remove(_SOURCE_STR)
-sys.path.insert(0, _SOURCE_STR)
-for _name in list(sys.modules):
-    if _name == "torch_xla" or _name.startswith("torch_xla."):
-        del sys.modules[_name]
+from jittor.compat.shim.resources.stubs import torch_xla
+from jittor.compat.shim.resources.stubs.torch_xla import runtime as xr
+from jittor.compat.shim.resources.stubs.torch_xla.core import xla_model as xm
+from jittor.compat.shim.resources.stubs.torch_xla.debug import metrics as met
+from jittor.compat.shim.resources.stubs.torch_xla.distributed import (
+    parallel_loader as xpl, spmd as xs, xla_multiprocessing as xmp,
+)
 
-import torch_xla  # noqa: E402
-import torch_xla.core.xla_model as xm  # noqa: E402
-import torch_xla.distributed.parallel_loader as xpl  # noqa: E402
-import torch_xla.distributed.spmd as xs  # noqa: E402
-import torch_xla.distributed.xla_multiprocessing as xmp  # noqa: E402
-import torch_xla.debug.metrics as met  # noqa: E402
-import torch_xla.runtime as xr  # noqa: E402
+_SOURCE = Path(__file__).resolve().parents[2] / "shim" / "resources" / "stubs"
 
 if Path(torch_xla.__file__).resolve().parent != (_SOURCE / "torch_xla").resolve():
     raise RuntimeError(
@@ -79,6 +74,25 @@ def _rank_body(rank, output_dir):
 
 
 class TestTorchXlaEmulationSurface(unittest.TestCase):
+    def test_optional_emulator_requires_an_explicit_import_path(self):
+        expected = Path(torch_xla.__file__).resolve()
+        default = importlib.util.find_spec("torch_xla")
+        if default is not None and default.origin:
+            self.assertNotEqual(Path(default.origin).resolve(), expected)
+        # Test the deployed spellings in isolation, including when a user
+        # already has a different torch_xla package in this process.
+        with patch.dict(sys.modules), patch.object(sys, "path", [str(_SOURCE), *sys.path]):
+            for name in tuple(sys.modules):
+                if name == "torch_xla" or name.startswith("torch_xla."):
+                    del sys.modules[name]
+            import torch_xla as public
+            import torch_xla.core.xla_model as model
+            for submodule in ("distributed.parallel_loader", "distributed.spmd",
+                              "distributed.xla_multiprocessing", "debug.metrics", "runtime"):
+                importlib.import_module("torch_xla." + submodule)
+            self.assertEqual(Path(public.__file__).resolve(), expected)
+            self.assertEqual(Path(model.__file__).resolve(), Path(xm.__file__).resolve())
+
     def test_identity_and_fidelity_statement(self):
         self.assertTrue(torch_xla.__jittor_emulation__)
         self.assertEqual(torch_xla.__version__, "2.9.0")
