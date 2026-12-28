@@ -10,6 +10,17 @@ import time
 from _helpers.assertions import expect_error
 
 class TestNanoVector(unittest.TestCase):
+    def test_shape_is_iterable(self):
+        from collections.abc import Iterable
+        for dims in ([], [0, 3], [2, 3], [1 << 40, 2]):
+            shape = jt.NanoVector(dims)
+            self.assertIsInstance(shape, Iterable)
+            self.assertEqual(list(iter(shape)), dims)
+        shape = jt.ones((2, 3)).shape
+        self.assertIsInstance(shape, jt.NanoVector)
+        self.assertIsInstance(shape, Iterable)
+        self.assertEqual(tuple(shape), (2, 3))
+
     def test(self):
         nvector = jt.NanoVector
         nv = nvector()
