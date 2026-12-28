@@ -428,139 +428,82 @@ def min(input, *args, **kwargs):
     return _owner._maxmin("min", input, *args, **kwargs)
 
 
-def _correction_to_unbiased(unbiased, correction):
-    """Collapse Torch's legacy ``unbiased=`` and modern ``correction=``."""
-    _owner = _get_owner()
-    if correction is not None:
-        return correction != 0
+class _ConflictingVarianceOptions(TypeError, RuntimeError):
+    """Torch overload errors are TypeError. Older shim callers catch RuntimeError."""
+
+
+def _variance_args(dim=None, unbiased=None, keepdim=False, *, keepdims=None,
+                   correction=None, axis=None):
     if unbiased is not None:
-        return bool(unbiased)
-    return True                       # torch default
+        if correction is not None:
+            raise _ConflictingVarianceOptions("cannot specify both 'unbiased' and 'correction'")
+        if not isinstance(unbiased, bool):
+            raise TypeError("unbiased must be a bool")
+        correction = int(unbiased)
+    if isinstance(correction, (str, bytes)):
+        raise TypeError("correction must be a number")
+    if not isinstance(keepdim, bool):
+        raise TypeError("keepdim must be a bool")
+    return (axis if axis is not None else dim,
+            1.0 if correction is None else float(correction),
+            keepdim or bool(keepdims))
 
 
-def _resolve_correction(unbiased, correction, op_name):
-    if correction is not None and unbiased is not None:
-        raise RuntimeError(f"{op_name}(): cannot specify both 'unbiased' and 'correction'")
-    if correction is not None:
-        return float(correction)
-    if unbiased is not None:
-        return 1.0 if bool(unbiased) else 0.0
-    return 1.0
-
-
-def _multidim_var(input, dims, unbiased, keepdim, correction=None):
-    """Variance over a LIST/TUPLE of axes, which the native op cannot do.
-
-    jittor's native ``var()`` ``dim=`` slot is scalar-only (a list crashes with
-    ``is_type<int64>(oi)``), and its separate ``dims=`` path returns a
-    wrong-shaped/valued result for partial multi-axis reductions. Compute
-    directly from mean/sum (which DO accept a tuple) so every axis subset
-    matches torch exactly, preserving correction/Bessel + keepdim semantics.
-    """
-    _owner = _get_owner()
-    dims = [int(d) % input.ndim for d in dims]
-    mean = _owner.jt.mean(input, dims, keepdims=True)
-    diff = input - mean
-    sq = (diff * diff.conj()).real if input.dtype.is_complex() else diff.sqr()
-    out = _owner.jt.sum(sq, dims=dims, keepdims=keepdim)
-    count = 1
-    for d in dims:
-        count *= input.shape[d]
-    eff_corr = float(correction) if correction is not None else (1.0 if unbiased else 0.0)
-    denom = float(count) - eff_corr
-    if denom < 0.0:
-        denom = 0.0
-    return out / denom
-
-
-def var(input, dim=None, unbiased=None, keepdim=False, keepdims=None,
-        correction=None, axis=None, **kwargs):
-    """Return Torch's variance, unbiased unless told otherwise."""
-    if axis is not None:
-        dim = axis
-    corr_val = _resolve_correction(unbiased, correction, "var")
-    kept = bool(keepdim) or bool(keepdims)
-    if not _CUDA_EAGER_RED_PROBED:
-        _probe_eager_red()
-    if _CUDA_EAGER_VAR_STD_FAST is not None and not kwargs:
-        _ed = None if (isinstance(dim, (tuple, list)) and len(dim) == 0) else dim
-        if _ed is None or type(_ed) is int:
-            fast_e = _CUDA_EAGER_VAR_STD_FAST(input, _ed, corr_val, kept, False)
-            if fast_e is not None:
-                return fast_e
-    _owner = _get_owner()
-    biased = corr_val != 0.0
-    is_complex = isinstance(input, _owner.jt.Var) and input.dtype.is_complex()
-    if not is_complex:
-        if dim is None or (isinstance(dim, (tuple, list)) and len(dim) == 0):
-            fast_v = _try_fast_var_std_cuda(_owner.jt, input, None, corr_val, kept, False)
-            if fast_v is not None:
-                return fast_v
-        elif isinstance(dim, int) and not isinstance(dim, bool):
-            fast_v = _try_fast_var_std_cuda(_owner.jt, input, dim, corr_val, kept, False)
-            if fast_v is not None:
-                return fast_v
-            from jittor._runtime.dispatch import try_dispatch
-            from jittor.backends.cuda.kernels.math import pointwise_cuda as _pw_cuda  # noqa: F401
-            fast = try_dispatch("math.var_std_lastdim", input, dim, corr_val, kept, False)
-            if fast is not None:
-                return fast
-        from jittor._runtime.dispatch import try_dispatch
-        fast = try_dispatch("math.var_std", input, dim, corr_val, kept, False)
-        if fast is not None:
-            return fast
-    if isinstance(dim, (list, tuple)):
-        if len(dim) == 0:
-            dim = None
-        else:
-            return _owner._multidim_var(input, dim, biased, kept, correction=corr_val)
-    return _owner._NATIVE_VAR_METHOD(
-        input, dim=dim, unbiased=(corr_val == 1.0), keepdims=kept, correction=corr_val
-    )
-
-
-def std(input, dim=None, unbiased=None, keepdim=False, keepdims=None,
-        correction=None, axis=None, **kwargs):
-    """Return Torch's standard deviation, derived from ``var``.
-
-    Apply Torch's configurable correction in ``var`` and share the native
-    zero-gradient convention at zero variance.
-    """
-    eff_dim = axis if axis is not None else dim
-    corr_val = _resolve_correction(unbiased, correction, "std")
-    kept = bool(keepdim) or bool(keepdims)
-    if not _CUDA_EAGER_RED_PROBED:
-        _probe_eager_red()
-    if _CUDA_EAGER_VAR_STD_FAST is not None and not kwargs:
-        _ed = None if (isinstance(eff_dim, (tuple, list)) and len(eff_dim) == 0) else eff_dim
-        if _ed is None or type(_ed) is int:
-            fast_e = _CUDA_EAGER_VAR_STD_FAST(input, _ed, corr_val, kept, True)
-            if fast_e is not None:
-                return fast_e
+def _variance(input, take_sqrt, args, kwargs):
     from jittor._core.var import _std_sqrt
+    from jittor._runtime.dispatch import try_dispatch
+    from ..numerical.reductions import _reduction_dims
     _owner = _get_owner()
-    is_complex = isinstance(input, _owner.jt.Var) and input.dtype.is_complex()
-    if not is_complex:
-        kept = bool(keepdim) or bool(keepdims)
-        if eff_dim is None or (isinstance(eff_dim, (tuple, list)) and len(eff_dim) == 0):
-            fast_s = _try_fast_var_std_cuda(_owner.jt, input, None, corr_val, kept, True)
-            if fast_s is not None:
-                return fast_s
-        elif isinstance(eff_dim, int) and not isinstance(eff_dim, bool):
-            fast_s = _try_fast_var_std_cuda(_owner.jt, input, eff_dim, corr_val, kept, True)
-            if fast_s is not None:
-                return fast_s
-            from jittor._runtime.dispatch import try_dispatch
-            from jittor.backends.cuda.kernels.math import pointwise_cuda as _pw_cuda  # noqa: F401
-            fast = try_dispatch("math.var_std_lastdim", input, eff_dim, corr_val, kept, True)
+    jt = _owner.jt
+
+    # var(x, False) selects the no-dimension overload. A keyword dim=False
+    # is still an invalid dimension, as is a bool inside an axis tuple.
+    if len(args) == 1 and isinstance(args[0], bool):
+        dim, correction, kept = _variance_args(None, args[0], **kwargs)
+    else:
+        dim, correction, kept = _variance_args(*args, **kwargs)
+    if not isinstance(input, jt.Var):
+        raise TypeError("var and std expect a Tensor")
+    is_complex = input.dtype.is_complex()
+    if not is_complex and not input.dtype.is_float():
+        raise RuntimeError("std and var only support floating point and complex dtypes")
+
+    # Variance treats an empty list as all axes. A scalar also accepts the
+    # logical axis 0 or -1, but the native reduction must see no physical axes.
+    dims = _reduction_dims(input.ndim, dim) if dim is not None else ()
+    if not input.ndim or not dims:
+        dims = None
+    if not is_complex and input.ndim:
+        axis = dims[0] if dims and len(dims) == 1 else dims
+        if axis is None or isinstance(axis, int):
+            # Probe only after parsing the overload and validating its axes.
+            # Both routes use CUDA's correction and rounding policy.
+            if not _CUDA_EAGER_RED_PROBED:
+                _probe_eager_red()
+            if _CUDA_EAGER_VAR_STD_FAST is not None:
+                fast = _CUDA_EAGER_VAR_STD_FAST(input, axis, correction, kept, take_sqrt)
+                if fast is not None:
+                    return fast
+            fast = _try_fast_var_std_cuda(jt, input, axis, correction, kept, take_sqrt)
             if fast is not None:
                 return fast
-        from jittor._runtime.dispatch import try_dispatch
-        fast = try_dispatch("math.var_std", input, eff_dim, corr_val, kept, True)
+        if isinstance(axis, int):
+            from jittor.backends.cuda.kernels.math import pointwise_cuda  # noqa: F401
+            fast = try_dispatch("math.var_std_lastdim", input, axis, correction, kept, take_sqrt)
+            if fast is not None:
+                return fast
+        fast = try_dispatch("math.var_std", input, axis, correction, kept, take_sqrt)
         if fast is not None:
             return fast
-    variance = _owner.var(
-        input, dim=dim, unbiased=unbiased, keepdim=keepdim,
-        keepdims=keepdims, correction=correction, axis=axis,
-    )
-    return _std_sqrt(variance)
+    variance = _owner._NATIVE_VAR_METHOD(input, dims=dims, keepdims=kept, correction=correction)
+    return _std_sqrt(variance) if take_sqrt else variance
+
+
+def var(input, *args, **kwargs):
+    """Compute variance with a default correction of one."""
+    return _variance(input, False, args, kwargs)
+
+
+def std(input, *args, **kwargs):
+    """Compute standard deviation with zero derivative at zero variance."""
+    return _variance(input, True, args, kwargs)
