@@ -40,6 +40,27 @@ namespace jittor
 
     public:
         FusedInferAttentionOpRunner();
+        void run();
+    };
+
+    class LightningIndexerOpRunner : public BaseOpRunner
+    {
+    protected:
+        void executeOp(AclOpRegistry::const_iterator &it) override;
+
+    public:
+        LightningIndexerOpRunner();
+        void run();
+    };
+
+    class SparseFlashAttentionOpRunner : public BaseOpRunner
+    {
+    protected:
+        void executeOp(AclOpRegistry::const_iterator &it) override;
+
+    public:
+        SparseFlashAttentionOpRunner();
+        void run();
     };
 
     class IncreFlashAttentionOpRunner : public BaseOpRunner

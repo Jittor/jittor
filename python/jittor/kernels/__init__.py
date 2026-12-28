@@ -14,11 +14,14 @@ __all__ = [
     "prepared_bf16_linear_bytes", "tilelang_call", "batch_triton_launches",
     "copy_prefix_async",
     "has_acl_fused_infer_attention", "acl_fused_infer_attention",
+    "acl_flash_attention",
+    "has_acl_lightning_indexer", "acl_lightning_indexer",
+    "has_acl_sparse_flash_attention", "acl_sparse_flash_attention",
     "acl_paged_incre_flash_attention", "acl_incre_flash_attention",
     "acl_rotary_position_embedding",
     "acl_pack_linear_weight", "acl_packed_linear",
     "acl_pack_int8_weight_nz", "acl_weight_quant_matmul_nz",
-    "acl_gemma_rms_norm",
+    "acl_rms_norm", "acl_gemma_rms_norm", "acl_swiglu",
     "fused_linear_cross_entropy",
 ]
 
@@ -325,6 +328,48 @@ def acl_fused_infer_attention(*args, **kwargs):
     return FusedInferAttentionACL(*args, **kwargs)
 
 
+def acl_flash_attention(*args, **kwargs):
+    """Construct an ACL FlashAttentionScoreV2 operator instance."""
+    from jittor.backends.acl.kernels.ops.flashattention_op import FlashAttentionACL
+    return FlashAttentionACL(*args, **kwargs)
+
+
+def has_acl_lightning_indexer():
+    """Return whether the active Ascend runtime provides CANN LightningIndexer."""
+    if not getattr(jt.compiler, "has_acl", False):
+        return False
+    from jittor.backends.acl.kernels._soc import optional_aclnn_available, soc_name
+    return (
+        soc_name().startswith("Ascend910B")
+        and optional_aclnn_available("aclnnLightningIndexerGetWorkspaceSize")
+        and optional_aclnn_available("aclnnLightningIndexer")
+    )
+
+
+def acl_lightning_indexer(*args, **kwargs):
+    """Construct an ACL LightningIndexer operator instance."""
+    from jittor.backends.acl.kernels.ops.flashattention_op import LightningIndexerACL
+    return LightningIndexerACL(*args, **kwargs)
+
+
+def has_acl_sparse_flash_attention():
+    """Return whether the active Ascend runtime provides CANN SparseFlashAttention."""
+    if not getattr(jt.compiler, "has_acl", False):
+        return False
+    from jittor.backends.acl.kernels._soc import optional_aclnn_available, soc_name
+    return (
+        soc_name().startswith("Ascend910B")
+        and optional_aclnn_available("aclnnSparseFlashAttentionGetWorkspaceSize")
+        and optional_aclnn_available("aclnnSparseFlashAttention")
+    )
+
+
+def acl_sparse_flash_attention(*args, **kwargs):
+    """Construct an ACL SparseFlashAttention operator instance."""
+    from jittor.backends.acl.kernels.ops.flashattention_op import SparseFlashAttentionACL
+    return SparseFlashAttentionACL(*args, **kwargs)
+
+
 def acl_paged_incre_flash_attention(*args, **kwargs):
     """Construct an ACL paged IncreFlashAttention operator instance."""
     from jittor.backends.acl.kernels.ops.flashattention_op import PagedIncreFlashAttentionACL
@@ -370,10 +415,24 @@ def acl_weight_quant_matmul_nz(x, packed_weight, antiquant_scale, antiquant_offs
     )
 
 
+def acl_rms_norm(x, weight, eps=1e-6, residual=None):
+    """Run native ACL RmsNorm (or fused AddRmsNorm when residual is provided)."""
+    from jittor.backends.acl.kernels.ops.norms_op import GroupedAddRmsNormACL, RmsNormACL
+    if residual is None:
+        return RmsNormACL._fast_call(x, weight, float(eps))
+    return GroupedAddRmsNormACL()(x, residual, weight, float(eps))
+
+
 def acl_gemma_rms_norm(x, weight, eps=1e-6, residual=None):
     """Run native ACL GemmaRmsNorm (optionally fused with residual add)."""
     from jittor.backends.acl.kernels.ops.norms_op import gemma_rms_norm_acl
     return gemma_rms_norm_acl(x, weight, eps=eps, residual=residual)
+
+
+def acl_swiglu(x, dim=-1):
+    """Run native ACL SwiGLU (silu(x[..., :d]) * x[..., d:]) along ``dim``."""
+    from jittor.backends.acl.kernels.ops.silu_op import SwiGluACL
+    return SwiGluACL()(x, dim=dim)
 
 
 def fused_linear_cross_entropy(hidden, weight, target, *, bias=None,

@@ -9,7 +9,7 @@ inline string acl_code_text(const acl_data::AclDataValue& value, bool layout) {
         if (byte < 0 || byte > 255) acl_data::user_error("ACL text attribute byte out of range");
         text.push_back(static_cast<char>(byte));
     }
-    if (layout ? (text != "BSH" && text != "SBH" && text != "BSND" && text != "BNSD" && text != "TND")
+    if (layout ? (text != "BSH" && text != "SBH" && text != "BSND" && text != "BNSD" && text != "TND" && text != "PA_BSND")
         : (text != "ReLU" && text != "Rsqrt" && text != "Log2" && text != "Exp" && text != "Expm1"
            && text != "Reciprocal" && text != "Sign" && text != "Trunc"
            && text != "IsFinite" && text != "IsInf"))
@@ -138,7 +138,9 @@ inline acl_data::AclAttrSchema acl_code_attribute_schema(const string& name) {
     if (name == "FlashAttention") return {{"scale", required(Type::float64)}, {"keepProb", required(Type::float64)}, {"preToken", required(Type::int64)}, {"nextToken", required(Type::int64)}, {"headNum", required(Type::int64)}, {"inputLayout", required(Type::int64_vector)}, {"innerPrecise", required(Type::int64)}, {"sparseMode", required(Type::int64)}, {"psetype", required(Type::int64)}, {"prefix", required(Type::int64_vector)}, {"qStartIdx", required(Type::int64_vector)}, {"kvStartIdx", required(Type::int64_vector)}, {"hasRealshift", required(Type::boolean)}, {"hasDropmask", required(Type::boolean)}, {"hasPaddingmask", required(Type::boolean)}, {"hasAttentmask", required(Type::boolean)}};
     if (name == "FlashAttentionBackward") return {{"scale", required(Type::float64)}, {"keepProb", required(Type::float64)}, {"preToken", required(Type::int64)}, {"nextToken", required(Type::int64)}, {"headNum", required(Type::int64)}, {"inputLayout", required(Type::int64_vector)}, {"innerPrecise", required(Type::int64)}, {"sparseMode", required(Type::int64)}, {"psetype", required(Type::int64)}, {"prefix", required(Type::int64_vector)}, {"qStartIdx", required(Type::int64_vector)}, {"kvStartIdx", required(Type::int64_vector)}, {"hasRealshift", required(Type::boolean)}, {"hasDropmask", required(Type::boolean)}, {"hasPaddingmask", required(Type::boolean)}, {"hasAttentmask", required(Type::boolean)}};
     if (name == "PromptFlashAttention") return {{"scale", required(Type::float64)}, {"headNum", required(Type::int64)}, {"causal", defaulted(acl_data::AclDataValue::bool_value_of(true))}, {"keyValueHeadNum", defaulted(acl_data::AclDataValue::int64_value(0))}, {"sparseMode", defaulted(acl_data::AclDataValue::int64_value(0))}, {"innerPrecise", defaulted(acl_data::AclDataValue::int64_value(0))}};
-    if (name == "FusedInferAttention") return {{"scale", required(Type::float64)}, {"headNum", required(Type::int64)}, {"keyValueHeadNum", required(Type::int64)}, {"sparseMode", defaulted(acl_data::AclDataValue::int64_value(0))}, {"innerPrecise", defaulted(acl_data::AclDataValue::int64_value(1))}, {"preToken", defaulted(acl_data::AclDataValue::int64_value(2147483647))}, {"nextToken", defaulted(acl_data::AclDataValue::int64_value(2147483647))}, {"inputLayout", defaulted(acl_data::AclDataValue::int64_vector({66, 78, 83, 68}))}, {"hasPse", defaulted(acl_data::AclDataValue::bool_value_of(false))}, {"hasAttenMask", defaulted(acl_data::AclDataValue::bool_value_of(false))}, {"actualSeqLengths", defaulted(acl_data::AclDataValue::int64_vector({}))}, {"actualSeqLengthsKv", defaulted(acl_data::AclDataValue::int64_vector({}))}};
+    if (name == "FusedInferAttention") return {{"scale", required(Type::float64)}, {"headNum", required(Type::int64)}, {"keyValueHeadNum", required(Type::int64)}, {"sparseMode", defaulted(acl_data::AclDataValue::int64_value(0))}, {"innerPrecise", defaulted(acl_data::AclDataValue::int64_value(1))}, {"preToken", defaulted(acl_data::AclDataValue::int64_value(2147483647))}, {"nextToken", defaulted(acl_data::AclDataValue::int64_value(2147483647))}, {"inputLayout", defaulted(acl_data::AclDataValue::int64_vector({66, 78, 83, 68}))}, {"hasPse", defaulted(acl_data::AclDataValue::bool_value_of(false))}, {"hasAttenMask", defaulted(acl_data::AclDataValue::bool_value_of(false))}, {"blockSize", defaulted(acl_data::AclDataValue::int64_value(0))}, {"hasBlockTable", defaulted(acl_data::AclDataValue::bool_value_of(false))}, {"actualSeqLengths", defaulted(acl_data::AclDataValue::int64_vector({}))}, {"actualSeqLengthsKv", defaulted(acl_data::AclDataValue::int64_vector({}))}};
+    if (name == "LightningIndexer") return {{"sparseCount", defaulted(acl_data::AclDataValue::int64_value(512))}, {"sparseMode", defaulted(acl_data::AclDataValue::int64_value(3))}, {"preTokens", defaulted(acl_data::AclDataValue::int64_value(-1))}, {"nextTokens", defaulted(acl_data::AclDataValue::int64_value(-1))}, {"returnValues", defaulted(acl_data::AclDataValue::bool_value_of(false))}, {"layoutQuery", required(Type::int64_vector)}, {"layoutKey", required(Type::int64_vector)}, {"hasBlockTable", defaulted(acl_data::AclDataValue::bool_value_of(true))}, {"hasDepToken", defaulted(acl_data::AclDataValue::bool_value_of(false))}};
+    if (name == "SparseFlashAttention") return {{"scale", required(Type::float64)}, {"sparseBlockSize", defaulted(acl_data::AclDataValue::int64_value(4))}, {"sparseMode", defaulted(acl_data::AclDataValue::int64_value(3))}, {"preTokens", defaulted(acl_data::AclDataValue::int64_value(-1))}, {"nextTokens", defaulted(acl_data::AclDataValue::int64_value(-1))}, {"attentionMode", defaulted(acl_data::AclDataValue::int64_value(2))}, {"returnSoftmaxLse", defaulted(acl_data::AclDataValue::bool_value_of(false))}, {"layoutQuery", required(Type::int64_vector)}, {"layoutKv", required(Type::int64_vector)}, {"hasBlockTable", defaulted(acl_data::AclDataValue::bool_value_of(false))}, {"hasQueryRope", defaulted(acl_data::AclDataValue::bool_value_of(false))}, {"hasKeyRope", defaulted(acl_data::AclDataValue::bool_value_of(false))}, {"hasDepToken", defaulted(acl_data::AclDataValue::bool_value_of(false))}};
     if (name == "IncreFlashAttention") return {{"scale", required(Type::float64)}, {"headNum", required(Type::int64)}, {"keyValueHeadNum", required(Type::int64)}, {"inputLayout", required(Type::int64_vector)}, {"innerPrecise", required(Type::int64)}, {"blockSize", defaulted(acl_data::AclDataValue::int64_value(0))}, {"hasBlockTable", defaulted(acl_data::AclDataValue::bool_value_of(false))}, {"actualSeqLengths", defaulted(acl_data::AclDataValue::int64_vector({}))}};
     if (name == "KVCacheMemcpy") return {{"blockSize", required(Type::int64)}, {"slots", required(Type::int64_vector)}};
     if (name == "Roll") return {{"shifts", required(Type::int64_vector)}, {"dims", required(Type::int64_vector)}};
@@ -849,12 +851,50 @@ void assign_acl_code_attributes(Runner& op, const acl_data::AclDecodedData& deco
         attr->inputLayout = acl_code_text(fields.at("inputLayout"), true);
         attr->hasPse = fields.at("hasPse").bool_value;
         attr->hasAttenMask = fields.at("hasAttenMask").bool_value;
+        auto bs_it = fields.find("blockSize");
+        if (bs_it != fields.end()) attr->blockSize = bs_it->second.int_value;
+        auto hbt_it = fields.find("hasBlockTable");
+        if (hbt_it != fields.end()) attr->hasBlockTable = hbt_it->second.bool_value;
         auto seq_q_it = fields.find("actualSeqLengths");
         if (seq_q_it != fields.end()) attr->actualSeqLengths = seq_q_it->second.int_values;
         auto seq_kv_it = fields.find("actualSeqLengthsKv");
         if (seq_kv_it != fields.end()) attr->actualSeqLengthsKv = seq_kv_it->second.int_values;
         op.op_attr=std::move(attr);
         op.jt_name="fusedinferattention";
+        return;
+    }
+    if (name == "LightningIndexer") {
+        auto attr=std::unique_ptr<LightningIndexerAttr>(new LightningIndexerAttr());
+        attr->sparseCount = fields.at("sparseCount").int_value;
+        attr->sparseMode = fields.at("sparseMode").int_value;
+        attr->preTokens = fields.at("preTokens").int_value;
+        attr->nextTokens = fields.at("nextTokens").int_value;
+        attr->returnValues = fields.at("returnValues").bool_value;
+        attr->layoutQuery = acl_code_text(fields.at("layoutQuery"), true);
+        attr->layoutKey = acl_code_text(fields.at("layoutKey"), true);
+        attr->hasBlockTable = fields.at("hasBlockTable").bool_value;
+        attr->hasDepToken = fields.at("hasDepToken").bool_value;
+        op.op_attr=std::move(attr);
+        op.jt_name="lightningindexer";
+        return;
+    }
+    if (name == "SparseFlashAttention") {
+        auto attr=std::unique_ptr<SparseFlashAttentionAttr>(new SparseFlashAttentionAttr());
+        attr->scale = fields.at("scale").float_value;
+        attr->sparseBlockSize = fields.at("sparseBlockSize").int_value;
+        attr->sparseMode = fields.at("sparseMode").int_value;
+        attr->preTokens = fields.at("preTokens").int_value;
+        attr->nextTokens = fields.at("nextTokens").int_value;
+        attr->attentionMode = fields.at("attentionMode").int_value;
+        attr->returnSoftmaxLse = fields.at("returnSoftmaxLse").bool_value;
+        attr->layoutQuery = acl_code_text(fields.at("layoutQuery"), true);
+        attr->layoutKv = acl_code_text(fields.at("layoutKv"), true);
+        attr->hasBlockTable = fields.at("hasBlockTable").bool_value;
+        attr->hasQueryRope = fields.at("hasQueryRope").bool_value;
+        attr->hasKeyRope = fields.at("hasKeyRope").bool_value;
+        attr->hasDepToken = fields.at("hasDepToken").bool_value;
+        op.op_attr=std::move(attr);
+        op.jt_name="sparseflashattention";
         return;
     }
     if (name == "IncreFlashAttention") {

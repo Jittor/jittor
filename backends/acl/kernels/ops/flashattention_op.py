@@ -279,8 +279,12 @@ class PromptFlashAttentionACL:
         return acl_emit(program, inputs, [query.dtype], [query.shape])[0]
 
 
+_lightning_indexer_programs = {}
+_sparse_flash_attention_programs = {}
+
+
 class FusedInferAttentionACL:
-    """CANN FusedInferAttentionScoreV2 BNSD inference (BF16/FP16, GQA, causal/masked)."""
+    """CANN FusedInferAttentionScoreV2 inference (BF16/FP16, GQA, dense or paged)."""
 
     def __init__(
         self,
@@ -294,6 +298,7 @@ class FusedInferAttentionACL:
         next_tokens=2147483647,
         actual_seq_lengths=None,
         actual_seq_lengths_kv=None,
+        block_size=0,
     ):
         self.headnum = int(headnum)
         self.key_value_headnum = int(key_value_headnum)
@@ -305,15 +310,32 @@ class FusedInferAttentionACL:
         self.next_tokens = int(next_tokens)
         self.actual_seq_lengths = tuple(int(v) for v in actual_seq_lengths) if actual_seq_lengths else ()
         self.actual_seq_lengths_kv = tuple(int(v) for v in actual_seq_lengths_kv) if actual_seq_lengths_kv else ()
+        self.block_size = int(block_size)
 
-    def __call__(self, query, key, value, pse=None, atten_mask=None):
-        inputs = [query, key, value]
+    def __call__(self, query, key, value=None, pse=None, atten_mask=None, block_table=None):
+        has_block_table = block_table is not None
+        if has_block_table and value is None:
+            if key.ndim != 5:
+                raise ValueError("Unified paged kv_cache must be 5D")
+            inputs = [query, key]
+            eff_block_size = self.block_size if self.block_size > 0 else int(key.shape[2])
+        else:
+            if value is None:
+                raise ValueError("value is required unless a 5D paged kv_cache is passed with block_table")
+            inputs = [query, key, value]
+            eff_block_size = self.block_size if (has_block_table and self.block_size > 0) else (
+                int(key.shape[1]) if has_block_table and key.ndim >= 2 else 0
+            )
         has_pse = pse is not None
         has_atten_mask = atten_mask is not None
         if has_pse:
             inputs.append(pse)
         if has_atten_mask:
             inputs.append(atten_mask)
+        if has_block_table:
+            if eff_block_size <= 0:
+                raise ValueError("Paged FusedInferAttention requires a positive block_size")
+            inputs.append(block_table)
         cache_key = (
             self.headnum,
             self.key_value_headnum,
@@ -325,6 +347,9 @@ class FusedInferAttentionACL:
             self.next_tokens,
             has_pse,
             has_atten_mask,
+            has_block_table,
+            eff_block_size,
+            len(inputs),
             self.actual_seq_lengths,
             self.actual_seq_lengths_kv,
         )
@@ -341,6 +366,8 @@ class FusedInferAttentionACL:
                 "inputLayout": self.layout,
                 "hasPse": has_pse,
                 "hasAttenMask": has_atten_mask,
+                "blockSize": eff_block_size,
+                "hasBlockTable": has_block_table,
             }
             if self.actual_seq_lengths:
                 attrs["actualSeqLengths"] = list(self.actual_seq_lengths)
@@ -356,6 +383,196 @@ class FusedInferAttentionACL:
                 _fused_infer_attention_programs.clear()
             _fused_infer_attention_programs[cache_key] = program
         return acl_emit(program, inputs, [query.dtype], [query.shape])[0]
+
+
+class LightningIndexerACL:
+    """CANN 8.5+ aclnnLightningIndexer for sparse top-k block selection (decode & prefill)."""
+
+    def __init__(
+        self,
+        sparse_count=512,
+        sparse_mode=3,
+        layout_query="TND",
+        layout_key="PA_BSND",
+        pre_tokens=-1,
+        next_tokens=-1,
+        return_values=False,
+    ):
+        self.sparse_count = int(sparse_count)
+        self.sparse_mode = int(sparse_mode)
+        self.layout_query = str(layout_query)
+        self.layout_key = str(layout_key)
+        self.pre_tokens = int(pre_tokens)
+        self.next_tokens = int(next_tokens)
+        self.return_values = bool(return_values)
+
+    def __call__(
+        self,
+        query,
+        key,
+        weights,
+        actual_seq_lengths_query,
+        actual_seq_lengths_key,
+        block_table=None,
+        dep_token=None,
+    ):
+        has_block_table = block_table is not None
+        has_dep_token = dep_token is not None
+        inputs = [query, key, weights, actual_seq_lengths_query, actual_seq_lengths_key]
+        if has_block_table:
+            inputs.append(block_table)
+        if has_dep_token:
+            inputs.append(dep_token)
+        cache_key = (
+            self.sparse_count,
+            self.sparse_mode,
+            self.layout_query,
+            self.layout_key,
+            self.pre_tokens,
+            self.next_tokens,
+            self.return_values,
+            has_block_table,
+            has_dep_token,
+        )
+        program = _lightning_indexer_programs.get(cache_key)
+        if program is None:
+            attrs = {
+                "sparseCount": self.sparse_count,
+                "sparseMode": self.sparse_mode,
+                "preTokens": self.pre_tokens,
+                "nextTokens": self.next_tokens,
+                "returnValues": self.return_values,
+                "layoutQuery": self.layout_query,
+                "layoutKey": self.layout_key,
+                "hasBlockTable": has_block_table,
+                "hasDepToken": has_dep_token,
+            }
+            program = acl_program(
+                "LightningIndexer",
+                len(inputs),
+                2,
+                attributes=attrs,
+            )
+            if len(_lightning_indexer_programs) >= 64:
+                _lightning_indexer_programs.clear()
+            _lightning_indexer_programs[cache_key] = program
+        num_tokens = int(query.shape[0])
+        out_shape = (num_tokens, 1, self.sparse_count)
+        indices, values = acl_emit(
+            program, inputs, ["int32", query.dtype], [out_shape, out_shape]
+        )
+        if self.return_values:
+            return indices, values
+        return indices
+
+
+class SparseFlashAttentionACL:
+    """CANN 8.5+ aclnnSparseFlashAttention (TND or PA_BSND paged KV)."""
+
+    def __init__(
+        self,
+        scale,
+        sparse_block_size=4,
+        sparse_mode=3,
+        layout_query="TND",
+        layout_kv="PA_BSND",
+        pre_tokens=-1,
+        next_tokens=-1,
+        attention_mode=2,
+        return_softmax_lse=False,
+    ):
+        self.scale = float(scale)
+        self.sparse_block_size = int(sparse_block_size)
+        self.sparse_mode = int(sparse_mode)
+        self.layout_query = str(layout_query)
+        self.layout_kv = str(layout_kv)
+        self.pre_tokens = int(pre_tokens)
+        self.next_tokens = int(next_tokens)
+        self.attention_mode = int(attention_mode)
+        self.return_softmax_lse = bool(return_softmax_lse)
+
+    def __call__(
+        self,
+        query,
+        key,
+        value,
+        sparse_indices,
+        actual_seq_lengths_query,
+        actual_seq_lengths_kv,
+        block_table=None,
+        query_rope=None,
+        key_rope=None,
+        dep_token=None,
+    ):
+        has_block_table = block_table is not None
+        has_query_rope = query_rope is not None
+        has_key_rope = key_rope is not None
+        has_dep_token = dep_token is not None
+        inputs = [
+            query, key, value, sparse_indices,
+            actual_seq_lengths_query, actual_seq_lengths_kv,
+        ]
+        if has_block_table:
+            inputs.append(block_table)
+        if has_query_rope:
+            inputs.append(query_rope)
+        if has_key_rope:
+            inputs.append(key_rope)
+        if has_dep_token:
+            inputs.append(dep_token)
+        cache_key = (
+            scalar_key(self.scale),
+            self.sparse_block_size,
+            self.sparse_mode,
+            self.layout_query,
+            self.layout_kv,
+            self.pre_tokens,
+            self.next_tokens,
+            self.attention_mode,
+            self.return_softmax_lse,
+            has_block_table,
+            has_query_rope,
+            has_key_rope,
+            has_dep_token,
+        )
+        program = _sparse_flash_attention_programs.get(cache_key)
+        if program is None:
+            attrs = {
+                "scale": self.scale,
+                "sparseBlockSize": self.sparse_block_size,
+                "sparseMode": self.sparse_mode,
+                "preTokens": self.pre_tokens,
+                "nextTokens": self.next_tokens,
+                "attentionMode": self.attention_mode,
+                "returnSoftmaxLse": self.return_softmax_lse,
+                "layoutQuery": self.layout_query,
+                "layoutKv": self.layout_kv,
+                "hasBlockTable": has_block_table,
+                "hasQueryRope": has_query_rope,
+                "hasKeyRope": has_key_rope,
+                "hasDepToken": has_dep_token,
+            }
+            program = acl_program(
+                "SparseFlashAttention",
+                len(inputs),
+                3,
+                attributes=attrs,
+            )
+            if len(_sparse_flash_attention_programs) >= 64:
+                _sparse_flash_attention_programs.clear()
+            _sparse_flash_attention_programs[cache_key] = program
+        num_tokens = int(query.shape[0])
+        num_heads = int(query.shape[1])
+        lse_shape = (num_tokens, num_heads, 1)
+        out, smax, ssum = acl_emit(
+            program,
+            inputs,
+            [query.dtype, "float32", "float32"],
+            [query.shape, lse_shape, lse_shape],
+        )
+        if self.return_softmax_lse:
+            return out, smax, ssum
+        return out
 
 
 class IncreFlashAttentionACL:

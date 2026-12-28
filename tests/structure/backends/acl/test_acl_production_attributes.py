@@ -657,3 +657,79 @@ def test_incremental_attention_programs_keep_optional_mask_input_separate(pipeli
     assert calls[1]["data"] is calls[3]["data"]
     assert calls[1]["inputs"][3].shape == (1, 1, 1, 64)
     assert calls[3]["inputs"][3].shape == (1, 502)
+
+
+def test_paged_fused_infer_attention_and_sparse_ops_use_typed_channel(pipeline):
+    load, Tensor, calls = pipeline
+    mod = load("flashattention_op")
+    attrs = load("_attributes").attribute_data
+
+    # 1. Paged FusedInferAttentionACL: unified 5D kv_cache and separate 4D key/value
+    q = Tensor((8192, 12, 256), "bfloat16")
+    kv5 = Tensor((2, 512, 128, 2, 256), "bfloat16")
+    k4 = Tensor((512, 128, 2, 256), "bfloat16")
+    v4 = Tensor((512, 128, 2, 256), "bfloat16")
+    mask = Tensor((2048, 2048), "bool")
+    bt = Tensor((1, 512), "int32")
+
+    out5 = mod.FusedInferAttentionACL(
+        12, 2, 256 ** -0.5, layout="TND", sparse_mode=3, inner_precise=0,
+        next_tokens=0, actual_seq_lengths=[8192], actual_seq_lengths_kv=[65536],
+        block_size=128,
+    )(q, kv5, atten_mask=mask, block_table=bt)
+    assert out5.shape == q.shape and out5.dtype == "bfloat16"
+    assert calls[-1]["inputs"] == [q, kv5, mask, bt]
+    assert calls[-1]["data"] == attrs("FusedInferAttention", {
+        "headNum": 12, "keyValueHeadNum": 2, "scale": 256 ** -0.5,
+        "sparseMode": 3, "innerPrecise": 0, "preToken": 2147483647, "nextToken": 0,
+        "inputLayout": "TND", "hasPse": False, "hasAttenMask": True,
+        "blockSize": 128, "hasBlockTable": True,
+        "actualSeqLengths": [8192], "actualSeqLengthsKv": [65536],
+    })
+    src5 = calls[-1]["cuda_src"]
+
+    # Varying seq lengths must preserve identical cuda_src (zero recompile)
+    mod.FusedInferAttentionACL(
+        12, 2, 256 ** -0.5, layout="TND", sparse_mode=3, inner_precise=0,
+        next_tokens=0, actual_seq_lengths=[8192], actual_seq_lengths_kv=[32768],
+        block_size=128,
+    )(q, kv5, atten_mask=mask, block_table=bt)
+    assert calls[-1]["cuda_src"] == src5
+    assert calls[-1]["data"] != calls[-2]["data"]
+
+    out4 = mod.FusedInferAttentionACL(
+        12, 2, 256 ** -0.5, layout="TND", sparse_mode=3, inner_precise=0,
+        next_tokens=0, actual_seq_lengths=[8192], actual_seq_lengths_kv=[65536],
+    )(q, k4, v4, atten_mask=mask, block_table=bt)
+    assert out4.shape == q.shape
+    assert calls[-1]["inputs"] == [q, k4, v4, mask, bt]
+
+    # 2. LightningIndexerACL: decode & prefill reuse identical cuda_src
+    qi = Tensor((8192, 4, 128), "bfloat16")
+    ki = Tensor((200, 128, 1, 128), "bfloat16")
+    wi = Tensor((8192, 4), "bfloat16")
+    aq = Tensor((4,), "int32")
+    ak = Tensor((4,), "int32")
+    bti = Tensor((4, 128), "int32")
+    dep = Tensor((1,), "int8")
+    li = mod.LightningIndexerACL(sparse_count=512, sparse_mode=3)
+    idx_out = li(qi, ki, wi, aq, ak, block_table=bti)
+    assert idx_out.shape == (8192, 1, 512) and idx_out.dtype == "int32"
+    assert calls[-1]["inputs"] == [qi, ki, wi, aq, ak, bti]
+    li_src = calls[-1]["cuda_src"]
+    assert "attr->" not in li_src
+    idx_dep = li(qi, ki, wi, aq, ak, block_table=bti, dep_token=dep)
+    assert idx_dep.shape == (8192, 1, 512)
+    assert calls[-1]["inputs"] == [qi, ki, wi, aq, ak, bti, dep]
+
+    # 3. SparseFlashAttentionACL: PA_BSND paged & TND dense
+    qs = Tensor((8192, 4, 512), "bfloat16")
+    kv512 = Tensor((560, 128, 1, 512), "bfloat16")
+    sidx = Tensor((8192, 1, 513), "int32")
+    qr = Tensor((8192, 4, 64), "bfloat16")
+    kr = Tensor((560, 128, 1, 64), "bfloat16")
+    sfa = mod.SparseFlashAttentionACL(256 ** -0.5, sparse_block_size=4, layout_kv="PA_BSND")
+    sout = sfa(qs, kv512, kv512, sidx, aq, ak, block_table=bti, query_rope=qr, key_rope=kr, dep_token=dep)
+    assert sout.shape == qs.shape and sout.dtype == "bfloat16"
+    assert calls[-1]["inputs"] == [qs, kv512, kv512, sidx, aq, ak, bti, qr, kr, dep]
+    assert "attr->" not in calls[-1]["cuda_src"]
