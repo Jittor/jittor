@@ -93,6 +93,16 @@ def _single_axis_index_copy(x, slices, value):
     return IndexCopyACL()(x, indexed_axis, norm_idx, value)
 
 
+def _masked_scatter(x, mask, value):
+    """Scatter a validated source into a copy of x, tracking the base read."""
+    return setitem_cmd(
+        "InplaceMaskedScatter",
+        inputs=[x.contiguous(), mask, value.contiguous()],
+        outputs=[jt.empty(x.shape, x.dtype)],
+        attr_code='op.jt_name = "inplacemaskedscatter";',
+    )[0]
+
+
 def _positive_slice_index_copy(x, slices, value):
     """Avoid coordinate grids for exact-shape 310P inference slices.
 
@@ -218,17 +228,7 @@ class SetItemACL(jt.Function):
                         raise ValueError("setitem value length must equal selected elements")
                 self.type_ = "mask"
                 self.value_shape = () if scalar_value else value.shape
-                # base x is an explicit input so its data is materialized before
-                # the in-place masked-scatter (the runner copies base->out first).
-                inputs = [x.contiguous(), slices, value]
-                outputs = [jt.empty(x.shape, x.dtype)]
-                attr_code = f"""
-                op.jt_name = "inplacemaskedscatter";
-                """
-                result = setitem_cmd(
-                    "InplaceMaskedScatter", inputs=inputs, outputs=outputs, attr_code=attr_code
-                )[0]
-                return result
+                return _masked_scatter(x, slices, value)
 
         bool_payload = _jittor_dtype_name(x.dtype) == "bool"
         if bool_payload and not (

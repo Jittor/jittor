@@ -817,26 +817,19 @@ class GetItemACL(jt.Function):
                 idx = slices.nonzero()  # [num_true, mask.ndim]
                 index_list = tuple(idx[:, i] for i in range(len(slices.shape)))
                 return self.execute(x, index_list, return_x)
-            # assert False, "not support bool type now"
             if x.shape != slices.shape:
                 raise ValueError("getitem mask shape must match input shape")
-            output_len = slices.sum().item()
-            # output = jt.empty((output_len,),dtype=x.dtype)
-            x_len = x.numel()
-            output = jt.empty((x_len), dtype=x.dtype)
-            outputs = [output]
-            inputs = [x, slices]
             self.mask = slices
             self.type_ = "mask"
-            attr_code = f"""
-            op.jt_name = "maskedselect";
-            """
+            output_len = slices.int32().sum().item() if slices.numel() else 0
+            if not output_len:
+                return jt.empty((0,), dtype=x.dtype)
             result = getitem_cmd(
-                "MaskedSelect", inputs=inputs, outputs=outputs, attr_code=attr_code
+                "MaskedSelect", inputs=[x, slices],
+                outputs=[jt.empty((x.numel(),), dtype=x.dtype)],
+                attr_code='op.jt_name = "maskedselect";',
             )[0]
-            result = result[:output_len]
-            result.sync()
-            return result
+            return result[:output_len]
         self.x_shape = x.shape
         slices = normalize_indices(slices, x.shape)
         for i, s in enumerate(slices):
@@ -1041,7 +1034,14 @@ class GetItemACL(jt.Function):
                     result = result.squeeze(-1)
                 return result, None
         elif self.type_ == "mask":
-            return self.mask.float()
+            from .setitem_op import _masked_scatter
+
+            # MaskedSelect already established the source length. Scatter its
+            # derivative in selection order without recounting the mask.
+            base = jt.zeros(self.mask.shape, dtype=grad_output.dtype)
+            if grad_output.numel() == 0:
+                return base, None
+            return _masked_scatter(base, self.mask, grad_output), None
         else:
             raise NotImplementedError(f"ACL getitem backward does not support {self.type_!r} gradients")
 
