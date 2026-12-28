@@ -616,7 +616,7 @@ def _transpose(x):
 
 def _conj_transpose(x):
     """Batched conjugate transpose (the Hermitian adjoint)."""
-    return np.conj(np.swapaxes(x, -1, -2))
+    return x.swapaxes(-1, -2).conj()
 
 
 def _matmul(a, b):
