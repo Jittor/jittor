@@ -1419,16 +1419,50 @@ def _dense_arithmetic_operand(other):
     return other.to_dense() if isinstance(other, _SparseCOO) else other
 
 
+def _add_number(value):
+    if isinstance(value, _NativeVar):
+        if value.ndim or value.requires_grad:
+            raise TypeError("add expects a number for alpha")
+        return value.item()
+    if isinstance(value, _owner.np.generic) and value.dtype.kind in "biufc":
+        value = value.item()
+    if not isinstance(value, (int, float, complex)):
+        raise TypeError("add expects numeric scalars")
+    return value
+
+
 def _add(input, other, *, alpha=1, out=None):
     input = _dense_arithmetic_operand(input)
     other = _dense_arithmetic_operand(other)
     _check_meta_binary_devices(input, other)
-    _context = get_install_context(_owner.jt)
-    _native = _context.state["tensor_native_api"]
-    _native_add = _native['_native_add']
+    numbers_only = not isinstance(input, _NativeVar) and not isinstance(other, _NativeVar)
+    if numbers_only or type(alpha) is not int or alpha != 1:
+        # Check the promoted dtype before value shortcuts such as 1.0 == 1.
+        if not isinstance(input, _NativeVar):
+            input = _add_number(input)
+        if not isinstance(other, _NativeVar):
+            other = _add_number(other)
+        alpha = _add_number(alpha)
+        namespace = get_install_context(_owner.jt).target_namespace
+        dtype = namespace.result_type(input, other)
+        if isinstance(alpha, int) and not -(1 << 63) <= alpha < (1 << 64):
+            raise OverflowError("alpha is outside the integer scalar range")
+        if isinstance(alpha, bool) and dtype != namespace.bool:
+            raise RuntimeError("Boolean alpha only supported for Boolean results.")
+        if isinstance(alpha, float) and not (dtype.is_floating_point or dtype.is_complex):
+            raise RuntimeError("For integral input tensors, alpha must not be a floating point number.")
+        if isinstance(alpha, complex) and not dtype.is_complex:
+            raise RuntimeError("For non-complex input tensors, alpha must not be a complex number.")
+        if numbers_only:
+            input = namespace.tensor(input, dtype=dtype)
+        if dtype == namespace.bool:
+            # Keep the right operand's broadcast shape when zeroing its contribution.
+            if not alpha:
+                other = other * False if isinstance(other, _NativeVar) else False
+            alpha = 1
     if alpha != 1:
         input, other = _scaled_add_operands(input, other, alpha)
-    result = _native_add(input, other)
+    result = input + other
     if out is not None:
         return _owner._assign_out(out, result)
     return result
@@ -3535,44 +3569,30 @@ def _promoting_binary(self, other, opname, reflected):
     # `_extend_tokens` list concatenation). Match torch: defer to the sequence.
     if isinstance(other, (list, tuple)):
         return NotImplemented
-    if reflected and isinstance(other, (bool, int, float)):
-        # For ``base ** tensor`` the Python base would be built on the host
-        # while the tensor may live on the accelerator; materialize it beside
-        # the tensor. Torch's weak-scalar rule then keeps a float/complex
-        # tensor's dtype (float16 ** 2 stays float16), while an integer tensor
-        # takes the promoted type (int32 * 1.5 is float32).
-        own = _own_dtype_name(self, native_api)
-        if own.startswith(("float", "bfloat", "complex")):
-            scalar_dtype = own
-        else:
-            scalar_dtype = _owner._dtype_to_str(g.result_type(self, other))
-        scalar = _owner.jt.array(other, dtype=scalar_dtype)
-        if bool(getattr(self, "is_cuda", False)):
-            scalar = _move_to_accel_like(scalar, self)
-        elif bool(getattr(self, "is_cpu", False)) or bool(getattr(self, "_is_meta", False)):
-            scalar = scalar.cpu()
-        # Python numbers are constants in Torch autograd. Placement conversion
-        # creates a new native Var, so stop gradients after that conversion.
-        scalar.stop_grad()
-        result = _promoting_binary(self, scalar, opname, reflected)
-        # CUDA native binary ops may mark an output trainable even when both
-        # inputs are stopped. The Python scalar contributes no autograd edge.
-        if not bool(self.requires_grad):
-            result.stop_grad()
-        return result
-    out = _binary_native(opname, self, other, native_api)
-    if isinstance(other, (bool, int, float)) and isinstance(out, _NativeVar):
-        # A Python number contributes no autograd edge (see the reflected
-        # branch above); the native op may still mark the result trainable.
-        if not bool(self.requires_grad):
-            out.stop_grad()
-        own = _own_dtype_name(self, native_api)
-        if own in _SCALAR_KEEPS_DTYPE.get(type(other), ()):
-            expected = own
-        else:
-            expected = _owner._dtype_to_str(g.result_type(self, other))
-        if expected is not None and _own_dtype_name(out, native_api) != expected:
+    if not isinstance(other, (bool, int, float)):
+        return _binary_native(opname, self, other, native_api)
+
+    own = _own_dtype_name(self, native_api)
+    if own in _SCALAR_KEEPS_DTYPE.get(type(other), ()):
+        expected = own
+    else:
+        expected = _owner._dtype_to_str(g.result_type(self, other))
+
+    if reflected or expected != own:
+        # Promote before arithmetic. An int64 and a Python float can otherwise
+        # round in a different precision, or require an unavailable FP64 op.
+        # Materializing the scalar on the operand's device also handles rpow.
+        scalar = g.tensor(other, dtype=expected, device=self.device)
+        # The tensor path owns the result dtype, including explicit AMP
+        # widening of a scalar base raised to a low-precision tensor.
+        out = _promoting_binary(self, scalar, opname, reflected)
+    else:
+        out = _binary_native(opname, self, other, native_api)
+        if isinstance(out, _NativeVar) and _own_dtype_name(out, native_api) != expected:
             out = out.cast(expected)
+    # The Python scalar never contributes an autograd edge.
+    if isinstance(out, _NativeVar) and not bool(self.requires_grad):
+        out.stop_grad()
     return out
 
 

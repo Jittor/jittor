@@ -605,7 +605,6 @@ def _install_tensor_methods(g, Var, _DTYPE_OBJS=None):
     if not hasattr(Var, "is_contiguous"):
         Var.is_contiguous = _api_is_contiguous
 
-    _native_add = g.add
     g.add = _add
     g.sub = _sub
     g.subtract = _sub
@@ -949,7 +948,6 @@ def _install_tensor_methods(g, Var, _DTYPE_OBJS=None):
         'operators': MappingProxyType(_native_operators),
         '_DTYPE_OBJS': locals().get('_DTYPE_OBJS'),
         '_jt_var_where': locals().get('_jt_var_where'),
-        '_native_add': locals().get('_native_add'),
         '_native_clamp': locals().get('_native_clamp'),
         '_native_data_descriptor': locals().get('_native_data_descriptor'),
         '_native_desc': locals().get('_native_desc'),
