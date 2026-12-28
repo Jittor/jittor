@@ -269,15 +269,6 @@ class TestCleanupStructure(unittest.TestCase):
                 }
             ),
         }
-        acl_shared_helpers = {
-            frozenset(
-                {
-                    ("backends/acl/kernels/ops/getitem_op.py", name),
-                    ("backends/acl/kernels/ops/setitem_op.py", name),
-                }
-            )
-            for name in ("caculate_shape", "can_broadcast_and_shape")
-        }
         acl_forward_helpers = frozenset(
             {
                 ("backends/acl/kernels/ops/index_op.py", "range_forward"),
@@ -307,7 +298,7 @@ class TestCleanupStructure(unittest.TestCase):
                 acl_forward_helpers,
             ):
                 return True
-            if group in model_local_groups or group in acl_shared_helpers:
+            if group in model_local_groups:
                 return True
             paths = {path for path, _name in group}
             names = {name for _path, name in group}

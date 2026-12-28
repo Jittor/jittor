@@ -1,5 +1,6 @@
 from collections import OrderedDict
 
+from ._indexing import broadcast_indices, indexed_shape
 from ._attributes import attribute_program
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 from jittor._core.var import device_scope_like
@@ -16,60 +17,6 @@ from ._slices import normalize_indices
 
 
 from .._soc import kernel_available, soc_name
-
-
-def caculate_shape(tensors):
-    if isinstance(tensors, jt.Var):
-        # tensors = tensors[0]
-        return tensors.shape
-    elif isinstance(tensors, (int, float)):
-        return []
-    elif isinstance(tensors, (list, tuple)):
-        # return [caculate_shape(tensor) for tensor in tensors]
-        sub_shape = caculate_shape(tensors[0])
-        return [len(tensors)] + sub_shape
-    else:
-        raise TypeError("setitem does not support shape metadata for {}".format(type(tensors)))
-
-
-def can_broadcast_and_shape(shape1, shape2):
-    """
-    检查两个张量是否可以广播，并返回广播后的形状。
-
-    参数:
-    - shape1: 第一个张量的形状（tuple 或 list）
-    - shape2: 第二个张量的形状（tuple 或 list）
-
-    返回:
-    - can_broadcast: 布尔值，表示是否可以广播
-    - broadcast_shape: 如果可以广播，返回广播后的形状；否则返回 None
-    """
-    # 将形状转换为元组，以防输入是列表
-    shape1 = tuple(shape1)
-    shape2 = tuple(shape2)
-
-    # 使两个形状的长度一致，通过在前面补1
-    len1, len2 = len(shape1), len(shape2)
-    if len1 < len2:
-        shape1 = (1,) * (len2 - len1) + shape1
-    elif len2 < len1:
-        shape2 = (1,) * (len1 - len2) + shape2
-
-    broadcast_shape = []
-
-    # 从最后一维开始检查每一维度
-    for dim1, dim2 in zip(shape1, shape2):
-        if dim1 == dim2:
-            broadcast_shape.append(dim1)
-        elif dim1 == 1:
-            broadcast_shape.append(dim2)
-        elif dim2 == 1:
-            broadcast_shape.append(dim1)
-        else:
-            # 如果在某一维度上不兼容，则不能广播
-            return False, None
-
-    return True, tuple(broadcast_shape)
 
 
 _SINGLE_AXIS_NORM_CACHE = OrderedDict()
@@ -349,13 +296,7 @@ class SetItemACL(jt.Function):
                         raise IndexError(
                             f"index is out of bounds for dimension {dim} with size {dim_size}"
                         )
-            adv_shape = ()
-            for dim in adv_dims:
-                s = active_slices[dim]
-                s_shape = tuple(int(d) for d in s.shape) if isinstance(s, jt.Var) else ()
-                can, adv_shape = can_broadcast_and_shape(adv_shape, s_shape)
-                if not can:
-                    raise ValueError("setitem indices cannot be broadcast")
+            adv_shape = broadcast_indices((active_slices[d] for d in adv_dims), "setitem")
 
             non_scalar_var_dims = [
                 dim for dim, s in enumerate(active_slices)
@@ -498,19 +439,7 @@ class SetItemACL(jt.Function):
             contains_slice = True
         if not contains_slice:
             indices = []
-            value_shape = []
-            slices_len = len(slices)
-            boardcast_shape = caculate_shape(slices_list[0])
-            for ii in range(1, len(slices)):
-                dd, boardcast_shape = can_broadcast_and_shape(
-                    boardcast_shape, caculate_shape(slices_list[ii])
-                )
-                if dd is not True:
-                    raise ValueError("setitem indices cannot be broadcast")
-            value_shape = boardcast_shape
-            value_shape += x.shape[slices_len:]
-            if value_shape == []:
-                value_shape = [1]
+            value_shape = indexed_shape(x.shape, slices, "setitem")
             if isinstance(value, int) or isinstance(value, float):
                 value = jt.full(value_shape, value)
                 self.value_shape = value_shape

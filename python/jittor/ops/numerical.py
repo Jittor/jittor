@@ -1,4 +1,5 @@
 """Numerical tensor operations."""
+from jittor._core.shapes import broadcast_shape as _broadcast_shape
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 
 import numpy as np
@@ -146,25 +147,6 @@ def normalize(input, p=2, dim=1, eps=1e-12):
     '''
     from jittor.nn.functional.vector import normalize as _normalize
     return _normalize(input, p=p, dim=dim, eps=eps)
-
-
-def _broadcast_shapes_num(a_shape, b_shape):
-    sa = [int(s) for s in a_shape]
-    sb = [int(s) for s in b_shape]
-    nd = max(len(sa), len(sb))
-    out = []
-    for k in range(nd):
-        da = sa[len(sa) - nd + k] if k >= nd - len(sa) else 1
-        db = sb[len(sb) - nd + k] if k >= nd - len(sb) else 1
-        if da == db:
-            out.append(da)
-        elif da == 1:
-            out.append(db)
-        elif db == 1:
-            out.append(da)
-        else:
-            raise RuntimeError(f"Shapes {sa} and {sb} are not broadcastable")
-    return tuple(out)
 
 
 def _reduce_broadcast_num(grad, target_shape):
@@ -329,7 +311,9 @@ def arctan2(y,x):
         y = y.cast(out_dn)
     if str(x.dtype).replace("torch.", "") != out_dn:
         x = x.cast(out_dn)
-    out_shape = _broadcast_shapes_num(y.shape, x.shape)
+    out_shape = _broadcast_shape(y.shape, x.shape)
+    if out_shape is None:
+        raise RuntimeError(f"Shapes {list(y.shape)} and {list(x.shape)} are not broadcastable")
 
     class _Atan2(jt.Function):
         def execute(self, y_in, x_in):

@@ -1,6 +1,7 @@
 """Native CANN aclnn pointwise math, predicate, clamp, and stat-reduction kernels."""
 
 import jittor as jt
+from jittor._core.shapes import broadcast_shape
 from jittor.nn.functional.loss import _reduce_broadcast_grad
 from ._code import acl_emit, acl_program, cached_program, canonical_dtype_name, scalar_key
 
@@ -129,27 +130,11 @@ def isinf_emit(x):
     return _unary_emit("IsInf", x, out_dtype="bool")
 
 
-def _broadcast_shape(s1, s2):
-    r1, r2 = len(s1), len(s2)
-    ndim = max(r1, r2)
-    out = []
-    for i in range(ndim):
-        d1 = int(s1[i - (ndim - r1)]) if i >= ndim - r1 else 1
-        d2 = int(s2[i - (ndim - r2)]) if i >= ndim - r2 else 1
-        if d1 == d2 or d1 == 1:
-            out.append(d2)
-        elif d2 == 1:
-            out.append(d1)
-        else:
-            return None
-    return out
-
-
 class LogAddExpACL(jt.Function):
     @classmethod
     def apply(cls, a, b):
         if jt.flags.no_grad or (a.is_stop_grad() and b.is_stop_grad()):
-            out_shape = _broadcast_shape(a.shape, b.shape)
+            out_shape = broadcast_shape(a.shape, b.shape)
             if out_shape is None:
                 raise ValueError(f"logaddexp shapes {tuple(a.shape)} and {tuple(b.shape)} cannot broadcast")
             prog = cached_program(_PROGRAMS, "logaddexp", lambda: acl_program("LogAddExp", 2, 1))
@@ -157,7 +142,7 @@ class LogAddExpACL(jt.Function):
         return cls()._run_call(a, b)
 
     def execute(self, a, b):
-        out_shape = _broadcast_shape(a.shape, b.shape)
+        out_shape = broadcast_shape(a.shape, b.shape)
         if out_shape is None:
             raise ValueError(f"logaddexp shapes {tuple(a.shape)} and {tuple(b.shape)} cannot broadcast")
         prog = cached_program(_PROGRAMS, "logaddexp", lambda: acl_program("LogAddExp", 2, 1))

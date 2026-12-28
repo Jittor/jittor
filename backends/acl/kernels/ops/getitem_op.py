@@ -1,3 +1,5 @@
+from jittor._core.shapes import broadcast_shape
+from ._indexing import indexed_shape
 from ._attributes import attribute_program, code_program
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 import jittor as jt
@@ -114,22 +116,6 @@ def _index_program(n_indices):
     return prog
 
 
-def _broadcast_index_shapes(shapes):
-    out = []
-    max_nd = max(len(s) for s in shapes)
-    for k in range(1, max_nd + 1):
-        dim_sz = 1
-        for s in shapes:
-            d = s[-k] if k <= len(s) else 1
-            if d != dim_sz:
-                if dim_sz == 1:
-                    dim_sz = d
-                elif d != 1:
-                    return None
-        out.append(dim_sz)
-    return tuple(reversed(out))
-
-
 def _leading_fancy_index_acl(x, slices):
     """Single-launch aclnnIndex for leading int32/int64 tensor indices under no_grad."""
     if not (getattr(jt.flags, "no_grad", 0) or x.is_stop_grad()) or not kernel_available("Index"):
@@ -167,7 +153,7 @@ def _leading_fancy_index_acl(x, slices):
     for idx in indices:
         if dispatch_context(idx).backend != "acl":
             return None
-    bcast_shape = _broadcast_index_shapes([tuple(int(s) for s in idx.shape) for idx in indices])
+    bcast_shape = broadcast_shape(*(idx.shape for idx in indices))
     if bcast_shape is None:
         return None
     out_shape = bcast_shape + tuple(int(s) for s in x.shape[len(indices):])
@@ -744,60 +730,6 @@ def _build_slice_program(shape, begins, ends, dtype):
     return program, output_shape, fill_shapes, (None if contiguous_last_axis else "StridedSliceAssignV2")
 
 
-def caculate_shape(tensors):
-    if isinstance(tensors, jt.Var):
-        # tensors = tensors[0]
-        return tensors.shape
-    elif isinstance(tensors, (int, float)):
-        return []
-    elif isinstance(tensors, (list, tuple)):
-        # return [caculate_shape(tensor) for tensor in tensors]
-        sub_shape = caculate_shape(tensors[0])
-        return [len(tensors)] + sub_shape
-    else:
-        raise TypeError("getitem does not support shape metadata for {}".format(type(tensors)))
-
-
-def can_broadcast_and_shape(shape1, shape2):
-    """
-    检查两个张量是否可以广播，并返回广播后的形状。
-
-    参数:
-    - shape1: 第一个张量的形状（tuple 或 list）
-    - shape2: 第二个张量的形状（tuple 或 list）
-
-    返回:
-    - can_broadcast: 布尔值，表示是否可以广播
-    - broadcast_shape: 如果可以广播，返回广播后的形状；否则返回 None
-    """
-    # 将形状转换为元组，以防输入是列表
-    shape1 = tuple(shape1)
-    shape2 = tuple(shape2)
-
-    # 使两个形状的长度一致，通过在前面补1
-    len1, len2 = len(shape1), len(shape2)
-    if len1 < len2:
-        shape1 = (1,) * (len2 - len1) + shape1
-    elif len2 < len1:
-        shape2 = (1,) * (len1 - len2) + shape2
-
-    broadcast_shape = []
-
-    # 从最后一维开始检查每一维度
-    for dim1, dim2 in zip(shape1, shape2):
-        if dim1 == dim2:
-            broadcast_shape.append(dim1)
-        elif dim1 == 1:
-            broadcast_shape.append(dim2)
-        elif dim2 == 1:
-            broadcast_shape.append(dim1)
-        else:
-            # 如果在某一维度上不兼容，则不能广播
-            return False, None
-
-    return True, tuple(broadcast_shape)
-
-
 class GetItemACL(jt.Function):
     def __init__(self):
         self.type_ = "notype"
@@ -916,8 +848,6 @@ class GetItemACL(jt.Function):
             return jt.empty(self.empty_index_shape, dtype=x.dtype)
         if expanded_indices is not None:
             slices = expanded_indices
-        slices_list = list(slices)
-        # if not isinstance(slices[0], slice):
         # check slices contains slice type
         contains_slice = False
         for s in slices:
@@ -926,19 +856,7 @@ class GetItemACL(jt.Function):
                 break
         if not contains_slice:
             indices = []
-            output_shape = []
-            slices_len = len(slices)
-            boardcast_shape = caculate_shape(slices_list[0])
-            for ii in range(1, len(slices)):
-                dd, boardcast_shape = can_broadcast_and_shape(
-                    boardcast_shape, caculate_shape(slices_list[ii])
-                )
-                if dd is not True:
-                    raise ValueError("getitem indices cannot be broadcast")
-            output_shape = boardcast_shape
-            output_shape += x.shape[slices_len:]
-            if output_shape == []:
-                output_shape = [1]
+            output_shape = indexed_shape(x.shape, slices, "getitem")
             for dim, ii in enumerate(slices):
                 index = ii if isinstance(ii, jt.Var) else jt.Var(ii)
                 index = jt.ternary(index < 0, index + x.shape[dim], index)
