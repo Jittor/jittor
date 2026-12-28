@@ -90,7 +90,7 @@ VarPtr device_copy(Var* x, int device);
  * this record would outlive.
  */
 struct VarViewStep {
-    enum Kind { Slice, Transpose, Expand, Reshape, Reinterpret, Strided } kind;
+    enum Kind { Slice, Transpose, Expand, Reshape, Reinterpret, Strided, Detach } kind;
     VarSlices slices;
     NanoVector axes;
     NanoVector strides;
@@ -100,8 +100,8 @@ struct VarViewStep {
         : kind(Slice), slices(move(value)) {}
     explicit VarViewStep(NanoVector value)
         : kind(Transpose), slices(0), axes(move(value)) {}
-    VarViewStep(Kind kind, NanoVector value)
-        : kind(kind), slices(0), axes(move(value)) {}
+    VarViewStep(Kind kind, NanoVector value, NanoString type = ns_void)
+        : kind(kind), slices(0), axes(move(value)), dtype(type) {}
     VarViewStep(NanoVector shape, NanoString dtype)
         : kind(Reinterpret), slices(0), axes(move(shape)), dtype(dtype) {}
     VarViewStep(NanoVector shape, NanoVector strides, int64 storage_offset,
@@ -134,6 +134,9 @@ struct VarView {
     // CPython weakref mirroring `base_owner` so cyclic GC weakref callbacks
     // also observe expiry before `tp_clear` drops the strong `base_owner`.
     PyObject* base_owner_weakref = nullptr;
+    bool ends_in_detach() const {
+        return !steps.empty() && steps.back().kind == VarViewStep::Detach;
+    }
     ~VarView();
 };
 
@@ -569,9 +572,7 @@ struct VarHolder {
 
     /* detach the grad */
     // @pyjt(detach)
-    inline VarHolder* detach() {
-        return new VarHolder(jittor::detach(var));
-    }
+    VarHolder* detach();
 
 
     /**

@@ -121,6 +121,24 @@ def test_temporary_source_and_destination_rebind(accelerator):
     np.testing.assert_array_equal(alias.numpy().reshape(-1), values)
 
 
+def test_wait_on_a_detached_view_keeps_the_submitted_destination(accelerator):
+    src = ready([2, 3, 5, 7])
+    dst = ready([0, 0, 0, 0], True)
+    original = dst.detach()
+    matrix = original.reshape(2, 2)
+    original.sync(False, False)
+    matrix.sync(False, False)
+    address = dst._storage_address
+    replacement = ready([-1, -2, -3, -4], True)
+    jt.core._copy_into_async(dst, src)
+    dst.assign(replacement)
+    jt.core._copy_wait(matrix)
+    assert matrix._storage_address == original._storage_address == address
+    np.testing.assert_array_equal(matrix.numpy(), [[2, 3], [5, 7]])
+    np.testing.assert_array_equal(original.numpy(), [2, 3, 5, 7])
+    np.testing.assert_array_equal(dst.numpy(), [-1, -2, -3, -4])
+
+
 def test_device_producer_order_and_repeated_copies(accelerator):
     values = np.arange(1024 * 1024, dtype=np.float32)
     src = ready(values, True)
