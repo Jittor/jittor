@@ -183,12 +183,22 @@ def _get_autograd_mod():
     return _CACHED_AUTOGRAD_MOD
 
 
+def _accumulate_existing_grad(previous, grad, create_graph):
+    # Higher derivatives need a new edge. First-order accumulation writes
+    # through the original storage so external aliases observe the update.
+    if create_graph:
+        return previous + grad
+    with _owner.jt.no_grad():
+        previous.add_(grad)
+    return previous
+
+
 def _fill_opt_grads(opt, grad_by_id, filled_param_ids=None, create_graph=False):
     # Replicate the grad-storage half of jittor's Optimizer.backward() but
     # from an already-computed {id(param): grad} map (so a SINGLE jt.grad
     # pass feeds every optimizer + every leaf — no N-times-repeated backward).
     # Tolerates a param whose shape changed (3DGS densify replaces params) by
-    # replacing — not .update()-ing — the stored grad Var.
+    # replacing the stored grad Var.
     if filled_param_ids is None:
         filled_param_ids = set()
     # The common zero_grad()/backward() cycle publishes into empty slots.
@@ -261,18 +271,7 @@ def _fill_opt_grads(opt, grad_by_id, filled_param_ids=None, create_graph=False):
                 if not isinstance(existing, _NativeVar):
                     existing = getattr(p, "_torch_grad", None)
                 if isinstance(existing, _NativeVar) and existing.shape == g.shape:
-                    if create_graph:
-                        stored = existing + g
-                    else:
-                        # zero_grad(set_to_none=False) already zeroes existing in
-                        # place; accumulating here preserves any manual .grad edits
-                        # performed after zero_grad(set_to_none=False).
-                        if can_fast_add and fast_add(existing, g, 1.0):
-                            stored = existing
-                        else:
-                            g = existing + g
-                            existing.update(g)
-                            stored = existing
+                    stored = _accumulate_existing_grad(existing, g, create_graph)
                 else:
                     stored = g
             if i >= g_len:
@@ -589,28 +588,13 @@ def _backward_impl(self, gradient=None, retain_graph=None, create_graph=False, i
                         gr = gr.detach()
                 grad_by_id[id(p)] = gr
                 if id(p) not in opt_ids:
-                    # non-optimizer leaf (retain_grad screenspace etc.): accumulate
-                    # onto .grad like torch (zeroed externally / per render).
-                    #
-                    # In place, the way torch's AccumulateGrad does it: when .grad
-                    # already exists, torch adds into that very tensor. Rebuilding it
-                    # with ``prev + gr`` is numerically identical but hands back a new
-                    # object, and a caller that already holds the previous ``.grad``
-                    # (a training loop keeping ``[p.grad for p in model.parameters()]``,
-                    # for instance) then keeps a full gradient set alive per step. That
-                    # is a memory regression against torch, not a rounding detail.
                     prev = getattr(p, "_torch_grad", None)
                     if prev is None:
-                        object.__setattr__(p, "_torch_grad", _initial_leaf_gradient(p, gr))
+                        stored = _initial_leaf_gradient(p, gr)
                     else:
-                        if create_graph:
-                            object.__setattr__(p, "_torch_grad", prev + gr)
-                        else:
-                            # AccumulateGrad writes without recording another graph.
-                            # Besides accepting a trainable existing .grad, this lets
-                            # ordinary stopped gradients use ordered native writes.
-                            with _owner.jt.no_grad():
-                                prev.add_(gr)
+                        stored = _accumulate_existing_grad(prev, gr, create_graph)
+                    if stored is not prev:
+                        object.__setattr__(p, "_torch_grad", stored)
         # fill each optimizer's pg["grads"] so its step(loss=None) consumes them
         if _fsdp2_backward is not None and fsdp_opts:
             _fsdp2_backward.fill_fsdp_optimizer_grads_from_grad_map(fsdp_opts, grad_by_id)

@@ -1876,7 +1876,8 @@ def _zero_grad(self, set_to_none=True):
 
     params = None
     if stock and set_to_none is True:
-        from ...optimizer_adam import _clear_module_grad_slots, _grad_slot_protocol_intact
+        from ...optimizer_adam import _grad_slot_protocol_intact
+        from ...zero_grad import _clear_module_grad_slots
         from ...context import get_install_context
         frontend = get_install_context(jt).target_namespace
         if _grad_slot_protocol_intact(frontend, check_grad_setter=True):
@@ -1895,10 +1896,19 @@ def _zero_grad(self, set_to_none=True):
         params = _zero_grad_live_params(self) if stock else parameters()
 
     pending = []
+    slot_ids = None
     for p in params:
         grad = getattr(p, "_torch_grad", None)
         if grad is None:
-            continue
+            # Avoid a full optimizer-map rebuild for every unused parameter.
+            if slot_ids is None:
+                from ...zero_grad import _optimizer_grad_ids
+                slot_ids = set(_optimizer_grad_ids())
+            if id(p) not in slot_ids:
+                continue
+            grad = getattr(p, "grad", None)
+            if grad is None:
+                continue
         if set_to_none is False:
             # Keep tensor identity and resolve pending readers in one batch.
             pending.append(grad)

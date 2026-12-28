@@ -6,7 +6,6 @@ and an import at module level here would put both on an import-time cycle.
 from contextlib import nullcontext
 import jittor as jt
 from types import GetSetDescriptorType
-from weakref import getweakrefcount
 from jittor.optim.algorithms.adam import adam_update, _cuda_adam_updates, _supports_cuda_adam
 from jittor.optim.base import _effective_device, _update_preserve_dtype
 from jittor._runtime import dispatch as _dispatch
@@ -16,7 +15,6 @@ from .installers.tensor.method_api import (
     _optimizer_write_scope, _optimizer_update, _optimizer_update_many,
 )
 from .installers.tensor.autograd_api import _grad_set, _rg_get
-from .tensor_state import get_tensor_state
 from ..diagnostics import EXPECTED, swallowed
 _TENSOR_OBJECT_STATE = _tensor_object_state.TensorObjectState
 _ORIG_GRAD_SLOT = _tensor_object_state._GRAD_PUBLICATION_PROTOCOL[1]
@@ -47,70 +45,6 @@ def _grad_slot_protocol_intact(frontend, *, check_grad_setter=False):
             if not isinstance(gprop, property) or gprop.fset is not _grad_set:
                 return False
     return True
-def _can_fast_clear_grads(opt, frontend):
-    if _grad_slot_protocol_intact(frontend, check_grad_setter=True):
-        return (frontend.Tensor, frontend.nn.Parameter)
-    return ()
-def _clear_module_grad_slots(params, canonical_types):
-    """Clear stock gradient slots only for parameters in this module."""
-    states = {}
-    for p in params:
-        if type(p) not in canonical_types:
-            return False
-        attrs = p.__dict__
-        if "_jittor_fsdp2_entry" in attrs:
-            return False
-        state = attrs.get("_torch_object_state")
-        if state is None and "_torch_grad" not in attrs:
-            continue
-        if type(state) is not _TENSOR_OBJECT_STATE:
-            return False
-        grad = state.grad
-        if grad is not None:
-            # A finalizer can replace a child before its turn in the walk.
-            if type(grad) not in canonical_types or getweakrefcount(grad):
-                return False
-            states[id(p)] = state
-    if not states:
-        return True
-    # Re-read groups on every call so parameter replacements, aliases and
-    # multiple optimizers are all reflected. Invalidate each index just once.
-    for ref in get_tensor_state(jt).active_optimizers:
-        opt = ref() if callable(ref) else ref
-        if opt is None:
-            continue
-        changed = False
-        for group in opt.param_groups:
-            grads = group.get("grads")
-            for i, p in enumerate(group["params"]):
-                if id(p) in states:
-                    if grads is not None and i < len(grads):
-                        grads[i] = None
-                    changed = True
-        if changed:
-            object.__setattr__(opt, "_grad_map", {})
-            object.__setattr__(opt, "_torch_backward_advanced_n_step", False)
-    for state in states.values():
-        state.grad = None
-    return True
-def _fast_clear_param_grads(params, canonical_types):
-    for param in params:
-        if type(param) in canonical_types:
-            pdict = param.__dict__
-            if "_jittor_fsdp2_entry" not in pdict:
-                state = pdict.get("_torch_object_state")
-                if type(state) is _TENSOR_OBJECT_STATE:
-                    state.grad = None
-                    continue
-                if state is None and "_torch_grad" not in pdict:
-                    continue
-        if not isinstance(param, jt.Var):
-            continue
-        try:
-            param.grad = None
-        except (AttributeError, TypeError) as exc:
-            swallowed("torch/optimizers.py _zero_grad_compat: _p.grad = _value", exc)
-            object.__setattr__(param, "_torch_grad", None)
 _NATIVE_SHAPE = jt.core.Var.__dict__["shape"]
 _NATIVE_GETATTRIBUTE = jt.core.Var.__getattribute__
 _NATIVE_REQUIRES_GRAD = jt.core.Var.__dict__["requires_grad"]

@@ -5,12 +5,12 @@ import weakref as _weakref
 import jittor as jt
 import numpy as np
 from .context import get_install_context
+from .zero_grad import _clear_optimizer_grad_slots
 from .optimizer_adam import (
     _AdamStep, _AdamSteps, _adam_state_shape_changes,
-    _can_fast_clear_grads, _fast_clear_param_grads,
 )
 from ..diagnostics import EXPECTED, swallowed
-from typing import Any, Dict, List
+from typing import Dict
 from .. import fsdp_hooks as _fsdp_hooks
 from .optimizer_state import (
     _adam_state_realigned, _write_adamw_variance,
@@ -440,69 +440,18 @@ def _load_state_dict_torch(self, state_dict):
 
 
 def _zero_grad_compat(self, set_to_none=True):
-    _context = get_install_context(jt)
-    _orig_zero = _context.state["optimizer_native_api"]['_orig_zero']
-    _canonical_types = _can_fast_clear_grads(self, _context.target_namespace) if set_to_none else ()
-    _has_other_opts = False
-    if _canonical_types:
-        for _ref in get_tensor_state(jt).active_optimizers:
-            _other = _ref() if callable(_ref) else _ref
-            if _other is not None and _other is not self:
-                _has_other_opts = True
-                break
-    _cleared_ids = set() if _has_other_opts else None
-    for _pg in getattr(self, "param_groups", []):
-        _params = list(_pg.get("params", []))
-        _new_grads: List[Any] = []
-        if set_to_none:
-            if "grads" in _pg:
-                _pg["grads"] = [None] * len(_params)
-        else:
-            _old_grads = list(_pg.get("grads") or [])
-            for _i, _p in enumerate(_params):
-                _old = _old_grads[_i] if _i < len(_old_grads) else None
-                _published = getattr(_p, "_torch_grad", None) if isinstance(_p, jt.Var) else None
-                if isinstance(_p, jt.Var) and (isinstance(_old, jt.Var) or isinstance(_published, jt.Var)):
-                    _existing = _old if isinstance(_old, jt.Var) else _published
-                    _existing.update(jt.zeros_like(_existing))
-                    _existing.stop_grad().stop_fuse()
-                    _new_grads.append(_existing)
-                else:
-                    _new_grads.append(None)
-            if any(isinstance(_g, jt.Var) for _g in _new_grads):
-                _pg["grads"] = _new_grads
-            else:
-                _pg.pop("grads", None)
-        if _canonical_types:
-            if _cleared_ids is not None:
-                for _p in _params:
-                    if isinstance(_p, jt.Var):
-                        _cleared_ids.add(id(_p))
-            _fast_clear_param_grads(_params, _canonical_types)
-            continue
-        for _i, _p in enumerate(_params):
-            if not isinstance(_p, jt.Var):
-                continue
-            _value = None
-            if not set_to_none and _i < len(_new_grads):
-                _value = _new_grads[_i]
-            try:
-                _p.grad = _value
-            except (AttributeError, TypeError) as exc:
-                swallowed("torch/optimizers.py _zero_grad_compat: _p.grad = _value", exc)
-                object.__setattr__(_p, "_torch_grad", _value)
-    if _cleared_ids:
-        _clear_other_optimizers_grads(self, _cleared_ids)
+    cleared_ids = _clear_optimizer_grad_slots(self, set_to_none)
+    if cleared_ids:
+        _clear_other_optimizers_grads(self, cleared_ids)
     try:
         object.__setattr__(self, "_grad_map", {})
     except (AttributeError, TypeError) as exc:
-        swallowed("torch/optimizers.py _zero_grad_compat: object.__setattr__(self, '_grad_map', {})", exc)
-    result = _orig_zero(self)
-    _fsdp2_zero = _fsdp_hooks.provider()
-    if _fsdp2_zero is not None and _fsdp2_zero.optimizer_has_fsdp_params(self):
-        _fsdp2_zero.refresh_visible_full_grads(self)
+        swallowed("torch/optimizer_api.py _zero_grad_compat: reset gradient map", exc)
+    self._finish_zero_grad()
+    provider = _fsdp_hooks.provider()
+    if provider is not None and provider.optimizer_has_fsdp_params(self):
+        provider.refresh_visible_full_grads(self)
     object.__setattr__(self, "_torch_backward_advanced_n_step", False)
-    return result
 
 
 def _backward_with_step_marker(self, *args, **kwargs):

@@ -769,6 +769,10 @@ class Optimizer(object):
                     zero_lists[id(pg)] = new_zlist
                 else:
                     zero_lists.pop(id(pg), None)
+        self._finish_zero_grad()
+
+    def _finish_zero_grad(self):
+        """Reset accumulation and DDP state after the frontend clears its slots."""
         seen_ddp_states = None
         for pg in self.param_groups:
             pg_params = pg["params"]
