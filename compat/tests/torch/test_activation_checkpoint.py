@@ -292,6 +292,30 @@ def test_nonreentrant_tensor_replay_matches_plain_execution(native_device):
     assert len(calls) == 3
 
 
+def test_checkpoint_describes_the_shared_replay_subset():
+    from jittor.compat.torch.fidelity import Fidelity, fidelity_of
+
+    record = fidelity_of("torch.utils.checkpoint.checkpoint")
+    assert record.implementation is torch.utils.checkpoint.checkpoint
+    assert record.level is Fidelity.APPROXIMATE
+    for mode in ("use_reentrant=True", "use_reentrant=False"):
+        assert mode in record.detail
+    assert "Full non-reentrant semantics" in record.detail
+
+
+@pytest.mark.parametrize("option", ["context_fn", "debug", "determinism_check"])
+def test_nonreentrant_refuses_unsupported_options_before_forward(native_device, option):
+    def unexpected(*args):
+        pytest.fail("checkpoint invoked the function or its context before rejecting options")
+
+    value = torch.ones(1, device=native_device, requires_grad=True)
+    options = {"context_fn": unexpected, "debug": True, "determinism_check": "none"}
+    with pytest.raises(NotImplementedError, match="default replay contexts"):
+        torch.utils.checkpoint.checkpoint(
+            unexpected, value, use_reentrant=False, **{option: options[option]})
+    assert value.grad is None
+
+
 def test_identity_output_does_not_freeze_captured_parameter(native_device):
     class Identity(torch.nn.Module):
         def __init__(self):

@@ -2025,8 +2025,9 @@ for _name, _implementation in _DATA_APIS.items():
     )
 register_fidelity(
     "torch.utils.checkpoint.checkpoint", _checkpoint, Fidelity.APPROXIMATE,
-    "native first-order reentrant activation replay with RNG and captured parameter gradients; "
-    "non-reentrant and debug/context_fn variants are not implemented",
+    "Native first-order tensor replay with RNG and captured parameter gradients for "
+    "both use_reentrant=True and use_reentrant=False. Full non-reentrant semantics, "
+    "explicit context_fn, debug=True and non-default determinism_check are unsupported.",
 )
 register_fidelity(
     "torchdata.stateful_dataloader.StatefulDataLoader", StatefulDataLoader,
