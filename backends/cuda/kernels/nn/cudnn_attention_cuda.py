@@ -1945,30 +1945,64 @@ class _CudnnRoundedAttention(_CudnnAttention):
         return tuple(gradients) + (None, None, None, None)
 
 
-def _mask_bias(attn_mask, query_dims, key_dims, dtype):
-    """The mask as a float32 [b or 1, h or 1, Lq, Lk] bias, or None to decline.
-
-    `query_dims` and `key_dims` are the logical [b, h, s, d] shapes.
-    """
-    shape = tuple(int(size) for size in attn_mask.shape)
-    if len(shape) < 1 or len(shape) > 4:
+def _broadcast_mask(mask, query_dims, key_dims):
+    """Keep singleton batch/head dimensions while expanding both token axes."""
+    if not 1 <= mask.ndim <= 4:
         return None
-    shape = (1,) * (4 - len(shape)) + shape
-    batch, heads, query_length = query_dims[:3]
-    target = (batch, heads, query_length, key_dims[2])
+    shape = (1,) * (4 - mask.ndim) + tuple(mask.shape)
+    target = (*query_dims[:3], key_dims[2])
     if any(size not in (1, full) for size, full in zip(shape, target)):
         return None
-    shape = shape[:2] + target[2:]
-    original = (1,) * (4 - len(attn_mask.shape)) + tuple(attn_mask.shape)
-    mask = attn_mask.reshape(original).broadcast(shape)
-    if _jittor_dtype_name(mask.dtype) == "bool":
-        negative = jt.array(float("-inf")).float32().broadcast(shape)
-        return jt.ternary(mask, jt.zeros(shape, "float32"), negative)
-    if "float" not in _jittor_dtype_name(mask.dtype):
-        return None
-    # Match the softmax compute domain. Casting a float32 -1e9 padding
-    # bias to half would turn a finite value into an infinity.
-    return mask.float32()
+    return mask.reshape(shape).broadcast((*shape[:2], *target[2:]))
+
+
+def _prepare_mask_terms(mask, causal, check_absorbed, replace_infinity):
+    """Compute FP32 bias and nonempty rows, guarding only additive offsets."""
+    hidden = None
+    if causal:
+        hidden = jt.triu(jt.ones(mask.shape[-2:], dtype="bool"), diagonal=1)
+    kind = _jittor_dtype_name(mask.dtype)
+    if kind == "bool":
+        # Bias is exactly zero or -inf. Neither large finite offsets nor a
+        # conflict with the finite sentinel is possible. A host predicate
+        # would reject graph capture for masks that change on every replay.
+        visible = mask if hidden is None else mask & jt.logical_not(hidden)
+        live = visible.any(dim=-1, keepdims=True)
+        negative = -1e9 if replace_infinity else float("-inf")
+        bias = jt.ternary(mask, jt.zeros(mask.shape, "float32"),
+                          jt.full(mask.shape, negative, dtype="float32"))
+    elif "float" in kind:
+        # Preserve the softmax compute domain. A finite -1e9 would become
+        # -inf if converted to half before the data-dependent checks.
+        from jittor._runtime import step_capture
+
+        def safe_to_fuse(hazard):
+            flag = hazard.any()
+            if step_capture.active():
+                return step_capture.guarded_predicate(flag) is False
+            return not bool(flag.item())
+
+        bias = mask.float32()
+        effective = bias
+        if hidden is not None:
+            negative = jt.array(float("-inf")).float32().broadcast(bias.shape)
+            effective = jt.ternary(hidden, negative, bias)
+        top = effective.max([-1], keepdims=True)
+        live = jt.logical_not(jt.isinf(top) & (top < 0))
+        if check_absorbed and mask.shape[-1] > 1:
+            # Fused backward needs log(Lk) to survive the FP32 row offset.
+            absorbed = jt.isfinite(top) & (top + math.log(mask.shape[-1]) == top)
+            if not safe_to_fuse(absorbed):
+                return None, None
+        if replace_infinity:
+            neg_inf = jt.isinf(bias) & (bias < 0)
+            # A large negative finite entry must never lose to a masked key.
+            if not safe_to_fuse(live & neg_inf.any(dim=-1, keepdims=True) & (top <= -1e8)):
+                return None, None
+            bias = jt.ternary(neg_inf, jt.array(-1e9).float32().broadcast(bias.shape), bias)
+    else:
+        return None, None
+    return jt.ternary(live, bias, jt.zeros_like(bias)), live
 
 
 def _accuracy_admitted(query):
@@ -2273,50 +2307,10 @@ def _mask_terms(attn_mask, query_dims, key_dims, dtype, causal=False, *,
     # Bias and saved statistics have a float32 ABI, independent of an
     # outer autocast preference.
     with jt.flag_scope(amp_reg=0):
-        bias = _mask_bias(attn_mask, query_dims, key_dims, dtype)
-        if bias is None:
+        mask = _broadcast_mask(attn_mask, query_dims, key_dims)
+        if mask is None:
             return None, None
-        effective = bias
-        if causal:
-            hidden = jt.triu(jt.ones((query_dims[2], key_dims[2]), dtype="bool"), diagonal=1)
-            negative = jt.array(float("-inf")).float32().broadcast(bias.shape)
-            effective = jt.ternary(hidden, negative, bias)
-        top = effective.max([-1], keepdims=True)
-        live = jt.logical_not(jt.isinf(top) & (top < 0))
-        def _mask_flag(expr):
-            if cap is not None:
-                return step_capture.guarded_predicate(expr)
-            return bool(expr.item())
-
-        if check_absorbed and key_dims[2] > 1:
-            # The fused backward reconstructs exp(score - logsumexp). If a
-            # finite row offset absorbs log(Lk) in float32, that subtraction
-            # loses its normalizer. Keep the explicit-softmax path for these
-            # rows; -inf rows are handled separately below.
-            absorbed = jt.isfinite(top) & (top + math.log(key_dims[2]) == top)
-            has_absorbed = _mask_flag(absorbed.any())
-            if has_absorbed is None or has_absorbed:
-                if cap is not None:
-                    cap.mask_terms[key] = (attn_mask if base < 0 else None, None, None)
-                elif not tracing:
-                    _MASK_TERMS.append((key, attn_mask if base < 0 else None, None, None))
-                return None, None
-        # Preserve the FP32-bias path's finite sentinel. The IO-typed path
-        # accepts -inf and can preserve it exactly, including in float16.
-        if replace_infinity:
-            neg_inf = jt.isinf(bias) & (bias < 0)
-            has_neg_inf_row = neg_inf.any(dim=-1, keepdims=True)
-            # If a live row has a finite bias <= -1e8 alongside -inf, replacing
-            # -inf with -1e9 could let the masked key beat valid entries.
-            has_conflict = _mask_flag((live & has_neg_inf_row & (top <= -1e8)).any())
-            if has_conflict is None or has_conflict:
-                if cap is not None:
-                    cap.mask_terms[key] = (attn_mask if base < 0 else None, None, None)
-                elif not tracing:
-                    _MASK_TERMS.append((key, attn_mask if base < 0 else None, None, None))
-                return None, None
-            bias = jt.ternary(neg_inf, jt.array(-1e9).float32().broadcast(bias.shape), bias)
-        bias = jt.ternary(live, bias, jt.zeros_like(bias))
+        bias, live = _prepare_mask_terms(mask, causal, check_absorbed, replace_infinity)
     if cap is not None:
         cap.mask_terms[key] = (attn_mask if base < 0 else None, bias, live)
     elif not tracing:
