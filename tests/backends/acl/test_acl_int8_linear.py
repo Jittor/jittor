@@ -11,7 +11,6 @@ import jittor as jt
 def _require_acl_910b_quant():
     if not getattr(jt.compiler, "has_acl", False):
         pytest.skip("ACL backend not built")
-    jt.flags.use_cuda = 1
     from jittor.kernels import has_acl_w8a8_linear, has_acl_w8a16_linear
     if not (has_acl_w8a8_linear() and has_acl_w8a16_linear()):
         pytest.skip("Ascend 910B CANN INT8 linear symbols unavailable")
@@ -70,7 +69,7 @@ class TestAclInt8Linear(unittest.TestCase):
         )
 
         rng = np.random.default_rng(7)
-        with jt.no_grad():
+        with jt.flag_scope(use_cuda=1), jt.no_grad():
             # Dynamic quant on 3D non-contiguous, zero row, outlier row, empty batch
             x3_np = rng.standard_normal((2, 5, 128)).astype(np.float32) * 0.5
             x3_np[0, 0, :] = 0.0
@@ -159,7 +158,7 @@ class TestAclInt8Linear(unittest.TestCase):
         from jittor.kernels import acl_int8_linear_nz, acl_pack_linear_int8_nz
 
         rng = np.random.default_rng(13)
-        with jt.no_grad():
+        with jt.flag_scope(use_cuda=1), jt.no_grad():
             w_np = rng.standard_normal((128, 128)).astype(np.float32) * 0.05
             wnz, wsc = acl_pack_linear_int8_nz(jt.array(w_np).bfloat16())
             for mode in ("w8a16_nz", "w8a8_nz"):

@@ -388,5 +388,50 @@ class TestOptimizerBatchWriteback:
                 with patch.object(step_capture, name, return_value=True):
                     assert not optimizer_adam._try_batch_update(active, updates)
 
+    def test_tracked_param_list_and_tuple_values_commit_cleanly(self, device):
+        from jittor.compat.torch.optim_frontend import _TrackedParamList
+        from jittor.optim.base import _update_many_preserve_dtype
+
+        p0 = torch.nn.Parameter(torch.tensor([1., 2.], device=device))
+        p1 = torch.nn.Parameter(torch.tensor([3., 4.], device=device))
+        a0, a1 = p0.detach(), p1.detach()
+        v0 = torch.tensor([5., 6.], device=device)
+        v1 = torch.tensor([7., 8.], device=device)
+        jt.sync_all()
+
+        targets = _TrackedParamList([p0, p1])
+        # Shared-storage tuple values (as returned by ACL fused SGD) commit via C++ fast path
+        ver0, ver1 = p0._autograd_version(), p1._autograd_version()
+        assert tensor_methods._optimizer_write_batch(targets, (a0, a1))
+        assert p0._autograd_version() == ver0 + 1
+        assert p1._autograd_version() == ver1 + 1
+
+        # Separate-storage tuple values decline cleanly (no JittorTypeError) and update via fallback
+        assert not tensor_methods._optimizer_write_batch(targets, (v0, v1))
+        _update_many_preserve_dtype(targets, (v0, v1))
+        np.testing.assert_allclose(_arrays([p0])[0], [5., 6.], atol=1e-6)
+        np.testing.assert_allclose(_arrays([p1])[0], [7., 8.], atol=1e-6)
+
+        # End-to-end Torch SGD step with _TrackedParamList param_group
+        opt = torch.optim.SGD([p0, p1], lr=0.1, momentum=0.9)
+        p0.grad = torch.ones_like(p0)
+        p1.grad = torch.full_like(p1, 2.0)
+        opt.step()
+        np.testing.assert_allclose(_arrays([p0])[0], [4.9, 5.9], atol=1e-5)
+        np.testing.assert_allclose(_arrays([p1])[0], [6.8, 7.8], atol=1e-5)
+
+        # Native trainable jt.Var params updated inside no_grad must retain start_grad
+        nv0 = jt.array([1.0, 2.0]).float32()
+        nv1 = jt.array([3.0, 4.0]).float32()
+        nv0.start_grad()
+        nv1.start_grad()
+        with jt.no_grad():
+            u0 = (nv0 + 1.0).stop_grad()
+            u1 = (nv1 + 1.0).stop_grad()
+            _update_many_preserve_dtype([nv0, nv1], (u0, u1))
+        assert not nv0.is_stop_grad() and not nv1.is_stop_grad()
+        np.testing.assert_allclose(nv0.numpy(), [2.0, 3.0], atol=1e-6)
+        np.testing.assert_allclose(nv1.numpy(), [4.0, 5.0], atol=1e-6)
+
 
 instantiate_device_type_tests(TestOptimizerBatchWriteback, globals(), only_for=('cpu', 'cuda'))

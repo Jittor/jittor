@@ -128,10 +128,19 @@ def optional_aclnn_available(symbol_name):
     return ok
 
 
+def optional_aclnn_pair_available(op_name: str) -> bool:
+    """Return whether both ``<op_name>GetWorkspaceSize`` and ``<op_name>`` are resolvable."""
+    return (
+        optional_aclnn_available(f"{op_name}GetWorkspaceSize")
+        and optional_aclnn_available(op_name)
+    )
+
+
 __all__ = [
     "soc_name",
     "kernel_available",
     "optional_aclnn_available",
+    "optional_aclnn_pair_available",
     "supports_bfloat16",
     "supports_fp32_cube",
     "ieee_comparisons",

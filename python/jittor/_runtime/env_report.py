@@ -47,7 +47,9 @@ from .flag_policy import STARTUP_FLAGS
 #: jittor reads; ``tests/structure/runtime/test_env_variable_registry.py``
 #: checks the source tree against this list.
 DIRECT_VARIABLES = frozenset((
-    "JT_ACL_DISABLE_P2P", "JT_ACL_FUSED_LINEAR_CE",
+    "JT_ACL_AUTO_PACK_LINEAR", "JT_ACL_DISABLE_P2P",
+    "JT_ACL_FUSED_ADD_GEMMA_NORM", "JT_ACL_FUSED_LINEAR_CE",
+    "JT_ACL_FUSED_VIT_ROPE",
     "JT_AUTO_BUILD_ONEDNN", "JT_AUTO_INSTALL_CUTT",
     "JT_BACKEND", "JT_BUILD_NCCL_FROM_SOURCE",
     "JT_CCACHE", "JT_CHECK_NAN", "JT_DEFAULT_PARA_OPT_LEVEL",

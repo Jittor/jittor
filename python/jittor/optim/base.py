@@ -189,7 +189,10 @@ def _update_preserve_dtype(target, value):
     if value.dtype != target.dtype and _jittor_dtype_name(value.dtype) != _jittor_dtype_name(target.dtype):
         value = value.to(target.dtype)
     if type(target) is jt.Var:
+        keep_grad = not target.is_stop_grad()
         target.update(value)
+        if keep_grad and target.is_stop_grad():
+            target.start_grad()
         return
     # Frontends may require writes into retained storage rather than native
     # holder rebinding. The tensor type owns that policy, not each optimizer.
@@ -205,11 +208,15 @@ def _update_many_preserve_dtype(targets, values):
         return
     first_t = type(targets[0])
     if first_t is jt.Var:
-        if (
-            _OPTIM_BATCH_UPDATE_VARS is not None
-            and _OPTIM_BATCH_UPDATE_VARS(targets, values, jt.Var)
-        ):
-            return
+        if _OPTIM_BATCH_UPDATE_VARS is not None:
+            t_list = targets if type(targets) is list else list(targets)
+            v_list = values if type(values) is list else list(values)
+            keep_grad = [t for t in t_list if not t.is_stop_grad()]
+            if _OPTIM_BATCH_UPDATE_VARS(t_list, v_list, jt.Var):
+                for t in keep_grad:
+                    if t.is_stop_grad():
+                        t.start_grad()
+                return
     else:
         writer = getattr(first_t, "_optimizer_update", None)
         batch_commit = getattr(writer, "_batch_commit", None)
