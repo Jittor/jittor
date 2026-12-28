@@ -3180,6 +3180,10 @@ PyObject* fast_expand_from_vec(PyObject* self, PyObject* const* args, Py_ssize_t
     if (PyObject* res = make_strided_storage_view(self, holder, out_shape, out_strides))
         return res;
     if (PyErr_Occurred()) return nullptr;
+    // BroadcastToOp intentionally leaves 1-element sources non-view so scalar
+    // constants fuse; delegate explicit widening Tensor.expand on 1-element
+    // tensors to Python's strided-view adapter so 0-strides persist lazily.
+    if (var->num == 1 && total_numel > 1) return nullptr;
     if (!has_blocking_torch_wrapper_state(self, false)
             && var->placement.explicit_backend
             && (var->placement.device.backend == BackendId::Cuda
