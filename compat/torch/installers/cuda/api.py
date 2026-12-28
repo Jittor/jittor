@@ -530,6 +530,15 @@ class CUDAGraph:
     """Annotation placeholder; graph capture and replay are unsupported."""
 
 
+class _CUDAGraphContext:
+    """Annotation boundary for torch.cuda.graph. There is no eager fallback."""
+
+    def __init__(self, cuda_graph, pool=None, stream=None, capture_error_mode="global"):
+        raise NotImplementedError(
+            "torch.cuda.graph requires explicit CUDA graph capture, which is unsupported"
+        )
+
+
 # torch.OutOfMemoryError is jittor's own error for a refused device
 # allocation, so ``except torch.cuda.OutOfMemoryError`` catches what the
 # allocator raises and the traceback still names jittor.
@@ -2691,7 +2700,7 @@ _CUDA_FIDELITY_DETAILS = {
 }
 
 _CUDA_PLACEHOLDERS = frozenset((
-    CUDAGraph, CUDAPluggableAllocator, TorchFunctionMode,
+    CUDAGraph, _CUDAGraphContext, CUDAPluggableAllocator, TorchFunctionMode,
     _api_cuda_ipc_collect, _api_cuda_memory__set_allocator_settings,
     _api_mp_reductions_rebuild_cuda_tensor,
     _api_g__C__autograd__push_saved_tensors_default_hooks,

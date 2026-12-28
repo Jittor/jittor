@@ -1922,6 +1922,11 @@ torch.cuda.BFloat16Tensor	@return	返回 bfloat16 类型的 CUDA 张量。传入
 torch.cuda.BoolTensor	@return	返回 bool 类型的 CUDA 张量。传入一组整数维度时创建全零张量，无参时形状为 (0,)。	Returns a CUDA tensor of dtype bool. Integer dimensions create a zero-filled tensor. With no arguments the shape is (0,).
 torch.cuda.ByteTensor	@return	返回 uint8 类型的 CUDA 张量。传入一组整数维度时创建全零张量，无参时形状为 (0,)。	Returns a CUDA tensor of dtype uint8. Integer dimensions create a zero-filled tensor. With no arguments the shape is (0,).
 torch.cuda.CUDAGraph	@return	返回供类型标注使用的占位对象，当前没有图捕获或回放方法。	Returns a placeholder for type annotations. This object provides no graph capture or replay methods.
+torch.cuda.graph	cuda_graph	用于捕获的图对象。	Graph object intended for capture.
+torch.cuda.graph	pool	可选的内存池句柄。	Optional memory pool handle.
+torch.cuda.graph	stream	用于捕获的可选流。	Optional capture stream.
+torch.cuda.graph	capture_error_mode	请求的捕获错误处理模式，默认为 global。	Requested capture error mode. Defaults to global.
+torch.cuda.graph	@return	构造上下文时抛出 NotImplementedError。不会进入 with 语句体。	Construction raises NotImplementedError before the body of the with statement can run.
 torch.cuda.CUDAPluggableAllocator	@return	当前构造时直接抛出 NotImplementedError，不会加载共享库。	Construction currently raises NotImplementedError before loading the shared library.
 torch.cuda.CUDAPluggableAllocator	alloc_fn_name	分配函数的导出符号名。	Exported allocation function name.
 torch.cuda.CUDAPluggableAllocator	free_fn_name	释放函数的导出符号名。	Exported deallocation function name.
