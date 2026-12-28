@@ -133,6 +133,30 @@ def _positive_slice_index_copy(x, slices, value):
     return IndexCopyACL()(x, axis, index, value)
 
 
+def _is_basic_slice(index):
+    indices = index if isinstance(index, tuple) else (index,)
+    return all(isinstance(s, (slice, int)) or s is Ellipsis for s in indices)
+
+
+def _slice_value(x, value, logical_shape, sizes, bool_payload):
+    """Build a dense RHS in the strided writer's shape and storage dtype."""
+    with device_scope_like(x, prefer_reference=True):
+        if isinstance(value, (int, float)):
+            # StridedSliceAssignV2 supports int8, but not bool. Cast to
+            # truth *before* narrowing so both 256 and 0.5 stay true.
+            if bool_payload:
+                return (), jt.full(sizes, int(bool(value)), dtype="int8")
+            return (), jt.full(sizes, value, dtype=x.dtype)
+        if not isinstance(value, jt.Var):
+            value = jt.array(value, dtype=x.dtype)
+        shape = tuple(value.shape)
+        if bool_payload:
+            value = value.cast("bool").cast("int8")
+        elif value.dtype != x.dtype:
+            value = value.cast(x.dtype)
+        return shape, value.broadcast(logical_shape).reshape(sizes).contiguous()
+
+
 class SetItemACL(jt.Function):
     def __init__(self):
         self.type_ = "notype"
@@ -206,14 +230,19 @@ class SetItemACL(jt.Function):
                 )[0]
                 return result
 
-        if _jittor_dtype_name(x.dtype) == "bool":
-            # CANN StridedSliceAssignV2 has no bool signature. Use its int32
-            # signature, then restore the public bool result on the device.
-            cast_value = value.int32() if isinstance(value, jt.Var) else value
-            return SetItemACL()(x.int32(), slices, cast_value).cast("bool")
+        bool_payload = _jittor_dtype_name(x.dtype) == "bool"
+        if bool_payload and not (
+            _is_basic_slice(slices)
+            and kernel_available("StridedSliceAssignV2")
+        ):
+            # IndexPut and SoCs without the strided writer still need int32.
+            # Normalize before narrowing, including fractional tensor values.
+            if isinstance(value, jt.Var):
+                value = value.cast("bool").int32()
+            elif isinstance(value, (int, float)):
+                value = int(bool(value))
+            return SetItemACL()(x.int32(), slices, value).cast("bool")
 
-        # assert isinstance(value,jt.Var), "value must be jt.Var"
-        # self.value_shape = value.shape
         if not isinstance(slices, tuple):
             slices = (slices,)
         slices_list = normalize_indices(slices, x.shape)
@@ -508,7 +537,7 @@ class SetItemACL(jt.Function):
                 if isinstance(s, jt.Var):
                     raise NotImplementedError("ACL setitem does not support Var slice indices")
                 start, stop, step = s.indices(x_shape[dim])
-                size = (stop - start - 1) // step + 1
+                size = len(range(start, stop, step))
                 sizes.append(size)
                 begins.append(start)
                 ends.append(stop)
@@ -517,15 +546,15 @@ class SetItemACL(jt.Function):
         else:
             sizes = [1]
             steps = [1]
-        if not isinstance(value, jt.Var):
-            value = jt.array(value, dtype=x.dtype)
-        self.value_shape = tuple(value.shape)
-        # Broadcast in the public (integer-index axes removed) slice shape,
-        # then restore singleton axes required by the CANN assignment ABI.
+        self.type_ = "slicev2"
+        # Integer indices drop an axis in the public result. CANN keeps it
+        # and may add a final unit-stride axis. Broadcast before restoring both.
         logical_shape = tuple(size for dim, size in enumerate(sizes)
                               if dim not in squeeze_dims and not (expand_dim and dim == len(sizes) - 1))
-        value = value.broadcast(logical_shape).reshape(sizes).contiguous()
-        self.type_ = "slicev2"
+        self.value_shape, value = _slice_value(x, value, logical_shape, sizes, bool_payload)
+        if 0 in sizes:
+            self._empty_index = True
+            return x.squeeze(-1).clone() if expand_dim else x.clone()
         attr_code = attribute_program(
             "StridedSliceAssignV2",
             {
@@ -537,14 +566,7 @@ class SetItemACL(jt.Function):
         )
         # A partial writer must depend on the entire initialized base. A
         # write-only clone output loses this dependency and may be zero-strided.
-        # CANN's StridedSliceAssignV2 takes int8 but refuses bool, so a boolean
-        # assignment goes through int8 and comes back. The value is normalized
-        # to bool first: narrowing 256 straight to int8 would store a 0.
-        bool_payload = _jittor_dtype_name(x.dtype) == "bool"
-        base = x
-        if bool_payload:
-            base = x.cast("int8")
-            value = value.cast("bool").cast("int8")
+        base = x.cast("int8") if bool_payload else x
         inputs = [value, base.contiguous()]
         outputs = [jt.empty(base.shape, base.dtype)]
         result = setitem_forward(
