@@ -79,3 +79,18 @@ def test_clip_live_slots_discard_removed_optimizer_entries():
     clip([b, c], 100.).item()
     assert clip([a], 1.).item() == 0.
     assert old.item() == 3.
+
+
+def test_clip_matching_tracked_slots_uses_the_published_gradients(monkeypatch):
+    p, q = [torch.nn.Parameter(torch.zeros(1)) for _ in range(2)]
+    opt = torch.optim.SGD([p, q], lr=.1)
+    p.grad = torch.tensor([3.])
+    q.grad = torch.tensor([4.])
+
+    def unexpected_rebuild():
+        pytest.fail("matching ordered slots must not trigger a second parameter walk")
+
+    monkeypatch.setattr(opt, "_build_grad_map", unexpected_rebuild)
+    assert torch.nn.utils.clip_grad_norm_([p, q], 2.5).item() == pytest.approx(5.)
+    assert p.grad.item() == pytest.approx(1.5)
+    assert q.grad.item() == pytest.approx(2.)

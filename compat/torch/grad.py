@@ -400,13 +400,16 @@ def _clip_grads_with_norm_device(grads, max_norm, total_norm):
     for g in grads:
         placement = tuple(jt.core.dispatch_context([g]))
         device_groups.setdefault(placement, []).append(g)
+    source = tuple(jt.core.dispatch_context([total_norm]))
     if len(device_groups) > 1:
-        source = tuple(jt.core.dispatch_context([total_norm]))
         for placement, dev_grads in device_groups.items():
             tn = _norm_to_placement(total_norm, source, placement)
             _clip_grads_with_norm_device(dev_grads, max_norm, tn)
         return
 
+    # A precomputed norm may be on the accelerator while all gradients
+    # are offloaded. Only move the scalar, using the actual gradient device.
+    total_norm = _norm_to_placement(total_norm, source, next(iter(device_groups)))
     with _device_scope_like(grads[0]):
         scaled = (_BACKEND_MT_CLIP_SCALE(grads, total_norm, float(max_norm), 1e-6)
                   if _use_clip_slot(1) else None)

@@ -569,17 +569,18 @@ def fill_fsdp_optimizer_grads_from_grad_map(optimizers, grad_by_id, *,
     return True
 
 
-def _foreach_norm(self, ord=2, dtype=None):
-    """Combine per-rank powers before returning an offloaded DTensor norm."""
-    from ..torch.foreach import _foreach_norm as local_norm
-    norms = list(local_norm(self, ord, dtype))
+def _reduce_foreach_norms(items, norms, ord):
+    """Combine matching shard scalars without changing ordinary entries."""
     groups = {}
-    for index, grad in enumerate(self):
+    for index, grad in enumerate(items):
         group = getattr(grad, "_fsdp_norm_group", None)
         if group is not None and group.size() > 1:
-            groups.setdefault(group, []).append(index)
-    p = float(ord)
-    for group, indices in groups.items():
+            # A mesh can own both offloaded and resident tensors. Do not
+            # coerce another tensor's result to the first one's dtype/device.
+            norm = norms[index]
+            groups.setdefault((group, norm.device, norm.dtype), []).append(index)
+    for (group, device, _), indices in groups.items():
+        p = float(ord)
         values = jt.concat([norms[i].reshape((1,)) for i in indices])
         if group._get_backend_name() in ("nccl", "hccl"):
             values = values.cuda(jt.current_device())
@@ -589,33 +590,6 @@ def _foreach_norm(self, ord=2, dtype=None):
             values = group._all_reduce(values, "sum")
         else:
             values = group._all_reduce(values ** p, "sum") ** (1 / p)
-        values = values.to(norms[indices[0]].device)
+        values = values.to(device)
         for offset, index in enumerate(indices):
             norms[index] = values[offset].reshape(norms[index].shape)
-    return tuple(norms)
-
-
-def _clip_grads_with_norm_(parameters, max_norm, total_norm, foreach=None):
-    from ..torch.installers.nn.norm_utils import _clip_grads_with_norm_ as clip
-    parameters = [parameters] if isinstance(parameters, jt.Var) else list(parameters)
-    if parameters:
-        total_norm = total_norm.to(parameters[0].device)
-    return clip(parameters, max_norm, total_norm, foreach)
-
-
-def _clip_grad_norm_(parameters, max_norm, norm_type=2.0, error_if_nonfinite=False, **kwargs):
-    """Reduce offloaded shards' norms on their mesh before scaling CPU gradients."""
-    from ..torch.installers.nn.extra_api import _grads_of, clip_grad_norm_
-    from ..torch.grad import _clip_grads_with_norm_device, _get_total_norm_device
-
-    params = [parameters] if isinstance(parameters, jt.Var) else list(parameters)
-    if not any(getattr(getattr(p, "_jittor_fsdp2_state", None), "offload_params", False)
-               for p in params):
-        return clip_grad_norm_(params, max_norm, norm_type, error_if_nonfinite, **kwargs)
-    grads = _grads_of(params)
-    # NCCL cannot gather a CPU scalar. The mesh-aware foreach implementation
-    # stages only the vector of local norms, keeping the shards on the host.
-    norms = _foreach_norm(grads, norm_type) if grads else ()
-    total = _get_total_norm_device(norms, norm_type, error_if_nonfinite)
-    _clip_grads_with_norm_device(grads, max_norm, total)
-    return total

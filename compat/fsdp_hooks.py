@@ -59,6 +59,8 @@ REQUIRED = (
     "optimizer_step",
     "clear_fsdp_optimizer_grads",
     "refresh_visible_full_grads",
+    # torch/foreach.py combines only entries carrying shard metadata.
+    "_reduce_foreach_norms",
     # installers/nn.py, from Module.__call__: run one forward with this
     # module's parameters unsharded.
     "_execute_with_true_fsdp",

@@ -11,6 +11,7 @@ from itertools import repeat as _repeat
 
 import jittor as jt
 from .tensor_state import compatibility_owner
+from .. import fsdp_hooks as _fsdp_hooks
 
 
 def _validate_tensor_list(tensors, op_name):
@@ -612,6 +613,14 @@ _FOREACH_NORM_SAFE_CONVERT = {
 }
 
 
+def _finish_foreach_norm(items, norms, order):
+    # Both the eager CUDA path and the portable loop produce local scalars.
+    fsdp = _fsdp_hooks.provider()
+    if fsdp is not None:
+        fsdp._reduce_foreach_norms(items, norms, order)
+    return tuple(norms)
+
+
 def _foreach_norm(self, ord=2, dtype=None):
     items = _validate_tensor_list(self, "_foreach_norm")
     if not items:
@@ -701,7 +710,7 @@ def _foreach_norm(self, ord=2, dtype=None):
                     res = res.cast(res_dt)
                 out.append(res)
             if fast_ok:
-                return tuple(out)
+                return _finish_foreach_norm(items, out, ord)
     out = []
     for t in items:
         x = t.to(dtype) if dtype is not None else t
@@ -709,7 +718,7 @@ def _foreach_norm(self, ord=2, dtype=None):
             out.append(torch_mod.linalg.vector_norm(x.reshape(-1), ord=ord))
         else:
             out.append(torch_mod.norm(x, p=ord))
-    return tuple(out)
+    return _finish_foreach_norm(items, out, ord)
 
 
 def _foreach_copy_(self, src, non_blocking=False):
