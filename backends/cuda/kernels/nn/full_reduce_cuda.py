@@ -298,6 +298,17 @@ def _explicit_axes(x, args, kwargs):
     return normalized, keep
 
 
+@lru_cache(maxsize=4)
+def _has_reduction_candidate(generation, mean, explicit_cpu):
+    # Four (operation, placement) pairs per registry generation. The
+    # dispatcher includes wildcard kernels and invalidates on override.
+    backends = ("cpu",) if explicit_cpu else ("cpu", "acl")
+    return any(_dispatch._candidates("nn.full_reduce", backend)
+               or _dispatch._candidates("nn.axis_reduce", backend)
+               or (mean and _dispatch._candidates("nn.spatial_mean", backend))
+               for backend in backends)
+
+
 def _route(native, mean):
     """Route admitted whole-Var reductions and frozen spatial means.
 
@@ -306,18 +317,18 @@ def _route(native, mean):
     so the decision to take the fast path is made in exactly one place.
     """
 
+    # An automatically placed input can still follow the active scope.
+    # Probe only CPU and ACL when the build has no CUDA-style reductions.
+    local_only = not (jt.compiler.is_cuda or jt.compiler.has_rocm or jt.compiler.has_corex)
+
     def reduce_entry(x, *args, **kwargs):
         is_var = isinstance(x, jt.Var)
         if is_var:
-            # Only explicit CPU placement is independent of the runtime and
-            # frontend device scopes. The registry includes wildcard entries
-            # and invalidates its candidate lists on mutation.
-            if (x.placement_backend == 0
+            explicit_cpu = x.placement_backend == 0
+            if ((explicit_cpu or local_only)
                     and _dispatch.select_kernel is _dispatch._NATIVE_SELECT_OWNER
                     and _dispatch.dispatch_context is _dispatch._NATIVE_DISPATCH_CONTEXT
-                    and not _dispatch._candidates("nn.full_reduce", "cpu")
-                    and (not mean or not _dispatch._candidates("nn.spatial_mean", "cpu"))
-                    and not _dispatch._candidates("nn.axis_reduce", "cpu")):
+                    and not _has_reduction_candidate(_dispatch.generation, mean, explicit_cpu)):
                 return native(x, *args, **kwargs)
             # Avoid building a generator for every accelerator reduction.
             for size in x.uncertain_shape:
