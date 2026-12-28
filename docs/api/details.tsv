@@ -1991,8 +1991,8 @@ torch.cuda.set_rng_state	state	由同一 Jittor 后端的 get_rng_state 保存�
 torch.cuda.set_rng_state_all	@return	按设备顺序恢复生成器，返回 None。空序列不改变状态。	Restores generators in device order and returns None. An empty sequence leaves the states unchanged.
 torch.cuda.set_rng_state_all	states	按设备序号排列的 CPU uint8 状态张量序列，通常由 get_rng_state_all 返回。	Sequence of CPU uint8 state tensors ordered by device ordinal, typically from get_rng_state_all.
 torch.cuda.set_stream	@return	将指定流设为该线程的当前流，必要时切换到流所属设备，返回 None。	Selects this thread’s current stream, switching to its device if needed, and returns None.
-torch.cuda.set_stream torch.cuda.stream	stream	目标 torch.cuda.Stream 对象，None 表示不切换。	Target torch.cuda.Stream object. None leaves the stream unchanged.
-torch.cuda.stream	@return	返回上下文管理器，在作用域内选择指定流，退出时恢复原设备和相关设备的流。	Returns a context manager selecting a stream for the scope and restoring the previous device and affected streams on exit.
+torch.cuda.set_stream torch.cuda.stream torch.cuda.StreamContext	stream	目标 torch.cuda.Stream 对象，None 表示不切换。	Target torch.cuda.Stream object. None leaves the stream unchanged.
+torch.cuda.stream torch.cuda.StreamContext	@return	返回上下文管理器，在作用域内选择指定流，退出时恢复原设备和相关设备的流。	Returns a context manager selecting a stream for the scope and restoring the previous device and affected streams on exit.
 torch.cuda.synchronize	@return	等待本次运行涉及的所有设备完成计算并返回 None。传入设备只用于校验，不会缩小等待范围。	Waits for all devices used by this run and returns None. The device argument is validated without narrowing the wait.
 torch.cummax torch.cummin	@note	传入张量 x，可用 dim 指定累积轴，默认取最后一轴。	Pass a tensor x and optionally dim to select the scan axis, which defaults to the last axis.
 torch.deg2rad	@note	传入一个以度为单位的角度张量。	Pass a single tensor of angles in degrees.

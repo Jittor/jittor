@@ -816,6 +816,7 @@
   "OutOfMemoryError",
   "ShortTensor",
   "Stream",
+  "StreamContext",
   "current_device",
   "current_stream",
   "default_stream",

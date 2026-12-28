@@ -1250,7 +1250,7 @@ stop_fuse	阻止算子跨过该张量融合。	Prevent fusion across this tensor
 stop_grad	阻断经过该张量的梯度传播。	Block gradients through this tensor.
 storage_offset	查询首个元素相对存储起点的偏移。	Read the first element’s offset within storage.
 storage_window	描述底层存储中参与读写的区间。	Describe a region of storage for kernel access.
-stream	在局部范围使用给定流。	Select a stream for a scope.
+stream torch.cuda.StreamContext	在局部范围使用给定流。	Select a stream for a scope.
 stride	返回沿各维移动一步跨过的元素数。	Read the step per axis in elements.
 sub subtract	从第一个输入逐元素减去第二个输入。	Subtract the second input from the first elementwise.
 submanifold_conv3d	只在已有活跃体素处计算三维卷积。	Compute 3D convolution at existing active voxels.
