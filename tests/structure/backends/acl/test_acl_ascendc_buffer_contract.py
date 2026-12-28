@@ -18,6 +18,7 @@ def generator(tmp_path_factory):
     def section(start, end):
         return text[text.index(start):text.index(end, text.index(start))]
     source = r'''
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -32,7 +33,7 @@ using LaunchFn = void (*)(void**, uint32_t, uint32_t, void*);
 using LaunchRedFn = void (*)(void**, uint32_t, uint32_t, uint32_t, void*);
 enum NanoString { ns_float32, ns_float16, ns_bfloat16, ns_bool, ns_add, ns_subtract,
     ns_multiply, ns_divide, ns_maximum, ns_minimum, ns_abs, ns_negative, ns_cast,
-    ns_exp, ns_log, ns_sqrt, ns_sigmoid, ns_tanh, ns_mean,
+    ns_exp, ns_log, ns_sqrt, ns_sigmoid, ns_tanh, ns_relu, ns_mean,
     ns_less, ns_less_equal, ns_greater, ns_greater_equal, ns_equal, ns_not_equal };
 string S(int n) { return std::to_string(n); }
 '''
@@ -77,6 +78,19 @@ int main(int argc, char** argv) {
         Node th{}; th.kind = kUnary; th.ns = ns_tanh; th.nin = 1; th.src[0] = -2; th.out_mat = -1; th.dtype = dtype; th.round = p.widen;
         Node sel{}; sel.kind = kTernary; sel.ns = ns_add; sel.nin = 3; sel.src[0] = 0; sel.src[1] = 1; sel.src[2] = 2; sel.out_mat = 0; sel.dtype = dtype; sel.round = p.widen;
         p.nodes = {cmp, sig, th, sel};
+    } else if (mode == 3) {
+        // Large trailing broadcast (period > kMaxPreloadPeriod) streamed per tile
+        p.input_period = {0, 32768};
+        p.input_mode = {kInDense, kInLargeTrailingBcast};
+        p.input_dtype = {dtype, dtype};
+        p.output_dtype = {dtype};
+        p.widen = dtype != ns_float32;
+        p.wide_dtype = dtype;
+        p.scratch = p.widen;
+        p.align = p.widen ? 16 : 8;
+        Node mul{}; mul.kind = kBinary; mul.ns = ns_multiply; mul.nin = 2; mul.src[0] = -1; mul.src[1] = -2; mul.out_mat = -1; mul.dtype = dtype; mul.round = p.widen;
+        Node rl{}; rl.kind = kUnary; rl.ns = ns_relu; rl.nin = 1; rl.src[0] = 0; rl.out_mat = 0; rl.dtype = dtype; rl.round = p.widen;
+        p.nodes = {mul, rl};
     } else {
         // Row-broadcast + Exp + trailing ReduceSum
         p.has_reduce = true;
@@ -144,7 +158,7 @@ def test_generated_buffers_are_initialized_and_fit_ub(generator, dtype, period):
 
 
 @pytest.mark.parametrize('dtype', [0, 1, 2], ids=['fp32', 'fp16', 'bf16'])
-@pytest.mark.parametrize('mode', [1, 2], ids=['cmp_sel_math', 'row_bcast_reduce'])
+@pytest.mark.parametrize('mode', [1, 2, 3], ids=['cmp_sel_math', 'row_bcast_reduce', 'large_trailing_bcast'])
 def test_broadened_ascendc_buffers_are_initialized_and_fit_ub(generator, dtype, mode):
     source = subprocess.check_output([str(generator), str(dtype), '0', str(mode)], text=True)
     _check_buffers(source)
