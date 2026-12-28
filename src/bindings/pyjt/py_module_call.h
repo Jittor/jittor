@@ -2,6 +2,7 @@
 
 #include <Python.h>
 #include "core/common.h"
+#include "type/nano_string.h"
 
 namespace jittor {
 
@@ -68,6 +69,11 @@ void set_module_call_bypass(bool bypass);
 
 // Shared internal helpers for fast functional linear dispatch.
 bool is_parallel_linear_scope_active();
+
+// The bias-taking cuBLAS constructor only accepts FP32 products.
+inline bool use_cublas_training_bias(NanoString dtype, int64 rows, int64 cin, int64 cout) {
+    return dtype == ns_float32 && rows >= 64 && rows <= 512 && cin >= 512 && cout >= 512;
+}
 
 // The inference group norm of a dense [N, H, W, C] `source` with activation
 // `act` ("" for none) applied in its last pass, as the NCHW view of its

@@ -909,7 +909,7 @@ PyObject* linear_with_bias_training(PyObject* module, PyObject* dict, PyObject* 
         auto sum32 = make_linear_bias_add(product32.ptr, bias32.ptr, ns_add);
         return to_py_object<VarHolder*>(new VarHolder(make_cast_lt(sum32.ptr, ns_bfloat16)));
     }
-    if (dt == ns_float32 && rows >= 64 && rows <= 512 && wh->var->shape[0] >= 512 && wh->var->shape[1] >= 512) {
+    if (use_cublas_training_bias(dt, rows, wh->var->shape[1], wh->var->shape[0])) {
         static auto make_biased = op_constructor<VarPtr, Var*, Var*, bool, bool, bool, Var*>(
             "cublas_matmul");
         return to_py_object<VarHolder*>(new VarHolder(
