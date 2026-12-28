@@ -2,6 +2,7 @@
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 
 import jittor as jt
+from .._soc import acl_enabled
 
 
 _FUSED_ADAMW_DTYPES = (
@@ -38,7 +39,7 @@ def fused_adamw_acl(parameters, moments, variances, gradients, step, lr,
     elif not (step_dt == "float32" and step_n in (1, 2, 3, 7)):
         raise TypeError("fused AdamW step must be a float32 scalar/live header (1, 2, 3, or 7 elems) or int64 scalar")
 
-    if not jt.flags.use_acl:
+    if not acl_enabled(jt):
         raise RuntimeError("fused AdamW ACL op requires the ACL backend")
     result = jt.fused_adamw(
         list(parameters), list(moments), list(variances), list(gradients),
