@@ -1,6 +1,9 @@
 """PyTorch-compatible quantization schemes, observers, and quantized_decomposed ops."""
 from __future__ import annotations
 
+from abc import ABC, abstractmethod
+from collections import namedtuple
+from functools import partial
 from typing import Any, cast
 
 import jittor as jt
@@ -43,6 +46,92 @@ def _resolve_qscheme(name: str) -> qscheme:
 
 def _torch_ns():
     return get_install_context(jt).target_namespace
+
+
+class QConfig(namedtuple("QConfig", ("activation", "weight"))):
+    """Factories for activation and weight observers, not shared module instances."""
+
+    __slots__ = ()
+
+    def __new__(cls, activation, weight):
+        if isinstance(activation, jt.nn.Module) or isinstance(weight, jt.nn.Module):
+            raise ValueError("Expected observer factories instead of observer instances")
+        return super().__new__(cls, activation, weight)
+
+
+class _QuantizerFactory:
+    """Bind defaults while computing deferred arguments for each new module."""
+
+    def __init__(self, factory, deferred=None):
+        self.p = factory
+        self.callable_args = deferred or {}
+
+    def __call__(self, *args, **kwargs):
+        for name, make in self.callable_args.items():
+            if name not in kwargs:
+                kwargs[name] = make()
+        return self.p(*args, **kwargs)
+
+    def with_args(self, **kwargs):
+        return _QuantizerFactory(partial(self, **kwargs))
+
+    def with_callable_args(self, **kwargs):
+        return _QuantizerFactory(self.p, {**self.callable_args, **kwargs})
+
+
+class _FakeQuantizeMethods(ABC):
+    """State and controls for a subclass implementing the quantization rule."""
+
+    def __init__(self):
+        super().__init__()
+        torch = _torch_ns()
+        for name in ("fake_quant_enabled", "observer_enabled"):
+            self.register_buffer(name, torch.tensor([1], dtype=torch.uint8))
+
+    @abstractmethod
+    def forward(self, x):
+        raise NotImplementedError
+
+    @abstractmethod
+    def calculate_qparams(self, **kwargs):
+        raise NotImplementedError
+
+    def enable_fake_quant(self, enabled=True):
+        self.fake_quant_enabled[0] = int(bool(enabled))
+
+    def disable_fake_quant(self):
+        self.enable_fake_quant(False)
+
+    def enable_observer(self, enabled=True):
+        self.observer_enabled[0] = int(bool(enabled))
+
+    def disable_observer(self):
+        self.enable_observer(False)
+
+    @classmethod
+    def with_args(cls, **kwargs):
+        return _QuantizerFactory(partial(cls, **kwargs))
+
+
+def bind_quantization_protocols(ctx, namespace):
+    """Bind both import paths to the same per-frontend abstract module."""
+    module_type = ctx.state["Module"]
+    base = ctx.state.get("fake_quantize_base")
+    if base is None or not issubclass(base, module_type):
+        base = type("FakeQuantizeBase", (_FakeQuantizeMethods, module_type), {
+            "__module__": "torch.ao.quantization.fake_quantize",
+            "__doc__": _FakeQuantizeMethods.__doc__,
+        })
+        ctx.state["fake_quantize_base"] = base
+
+    legacy = ctx.registry.ensure("torch.quantization")
+    legacy.__path__ = getattr(legacy, "__path__", [])
+    ctx.target_namespace.quantization = legacy
+    for parent, path in ((namespace, "torch.ao.quantization"), (legacy, "torch.quantization")):
+        parent.qconfig = ctx.registry.ensure(path + ".qconfig")
+        parent.fake_quantize = ctx.registry.ensure(path + ".fake_quantize")
+        parent.QConfig = parent.qconfig.QConfig = QConfig
+        parent.FakeQuantizeBase = parent.fake_quantize.FakeQuantizeBase = base
 
 
 def _dtype_key(dtype) -> str:
