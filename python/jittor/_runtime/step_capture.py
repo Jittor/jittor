@@ -63,7 +63,6 @@ import ctypes
 import sys
 import threading
 import weakref
-from contextvars import copy_context
 from contextlib import contextmanager
 
 import numpy as np
@@ -77,7 +76,7 @@ from .graph_replay import (_TRACING, _ModuleBindings, _auto_inputs, _capture_bar
                            _native_dtype, _object_ids, _training,
                            _graph_has_nondeterministic_op,
                            _input_vars, _map_inputs, _no_auto, _output_template,
-                           _rebuild, _signature)
+                           _rebuild, _release_capture_on_gc, _signature)
 
 
 
@@ -1241,11 +1240,7 @@ class StepCapture:
         self.stats = {"eager": 0, "captured": 0, "replayed": 0, "graph": 0}
 
     def __del__(self):
-        try:
-            # Releasing graphs during GC may re-enter a frontend context update.
-            copy_context().run(self.invalidate)
-        except Exception:
-            pass
+        _release_capture_on_gc(self)
 
     @property
     def refused(self):
