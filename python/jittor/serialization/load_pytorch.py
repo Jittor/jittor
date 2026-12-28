@@ -5,47 +5,56 @@ from jittor.serialization._torch_layout import checked_layout as _checked_layout
 import pickle
 import os
 import io
-import shutil
+from contextlib import nullcontext as _nullcontext
+from functools import partial as _partial
 from zipfile import ZipFile
 import jittor as jt
 import numpy as np
-from typing import Any, BinaryIO, cast, Dict, Optional, Type, Tuple, Union, IO, List
+from typing import Union
 
+# Compatibility state for callers of the original low-level callbacks.
+# File loads always bind a private storage table to each unpickler.
 loaded_storages = {}
 deserialized_objects = {}
+contents = None
+prefix = ""
+
 
 def _maybe_decode_ascii(bytes_str: Union[bytes, str]) -> str:
     if isinstance(bytes_str, bytes):
-        return bytes_str.decode('ascii')
+        return bytes_str.decode("ascii")
     return bytes_str
 
+
+def _read_tensor(archive, folder, dtype, key):
+    if dtype == np.uint16:
+        dtype = "bfloat16"
+    return archive.read_var(f"{folder}data/{key}", dtype)
+
+
 def load_tensor(contents, dtype, numel, key, location):
-    if dtype == np.uint16: dtype = "bfloat16"
-    name = os.path.join(prefix, "data", str(key))
-    name = name.replace("\\", "/")
-    loaded_storages[key] = contents.read_var(name, dtype)
+    loaded_storages[key] = _read_tensor(contents, prefix, dtype, key)
+
 
 def get_dtype_size(dtype):
     return jt.NanoString(dtype).dsize()
 
-def persistent_load(saved_id):
-    global contents
+
+def _zip_storage(archive, folder, storages, saved_id):
     if not isinstance(saved_id, tuple):
         raise TypeError("persistent_load: saved id must be a tuple")
     typename = _maybe_decode_ascii(saved_id[0])
-    data = saved_id[1:]
     if typename != "storage":
-        raise ValueError(
-            "Unknown typename for persistent_load, expected 'storage' but got '{}'".format(
-                typename
-            )
-        )
-    storage_type, key, location, numel = data
-    dtype = storage_type.dtype
-    if key not in loaded_storages:
-        nbytes = numel
-        load_tensor(contents, dtype, nbytes, key, _maybe_decode_ascii(location))
-    return loaded_storages[key]
+        raise ValueError(f"Expected storage for persistent_load, got {typename!r}")
+    storage_type, key, _location, _numel = saved_id[1:]
+    if key not in storages:
+        storages[key] = _read_tensor(archive, folder, storage_type.dtype, key)
+    return storages[key]
+
+
+def persistent_load(saved_id):
+    return _zip_storage(contents, prefix, loaded_storages, saved_id)
+
 
 def _dtype_to_storage_type_map():
     return {
@@ -182,7 +191,6 @@ class DirectUnpicklerWrapper(pickle.Unpickler):  # type: ignore[name-defined]
             try:
                 return StorageType(name)
             except KeyError:
-                print("wrong type: ", name)
                 pass
         if type(name) is str and '_rebuild_tensor_v2' in name:
             return jittor_rebuild_direct
@@ -192,68 +200,34 @@ class DirectUnpicklerWrapper(pickle.Unpickler):  # type: ignore[name-defined]
             return jittor_rebuild_var_direct
         return super().find_class(mod_name, name)
 
-def _check_seekable(f) -> bool:
-    def raise_err_msg(patterns, e):
-        for p in patterns:
-            if p in str(e):
-                msg = (str(e) + ". You can only load from a file that is seekable."
-                                + " Please pre-load the data into a buffer like io.BytesIO and"
-                                + " try to load from it instead.")
-                raise type(e)(msg)
-        raise e
-
-    try:
-        f.seek(f.tell())
-        return True
-    except (io.UnsupportedOperation, AttributeError) as e:
-        raise_err_msg(["seek", "tell"], e)
-    return False
-
 def extract_zip(input_zip):
-    input_zip = ZipFile(input_zip)
-    return {name: input_zip.read(name) for name in input_zip.namelist()}
+    with ZipFile(input_zip) as archive:
+        return {name: archive.read(name) for name in archive.namelist()}
 
-def _is_compressed_file(f):
-    compress_modules = ['gzip']
-    try:
-        return f.__module__ in compress_modules
-    except AttributeError:
-        return False
 
-def _should_read_directly(f):
-    if _is_compressed_file(f):
-        return False
-    try:
-        return f.fileno() >= 0
-    except io.UnsupportedOperation:
-        return False
-    except AttributeError:
-        return False
-
-def persistent_load_direct(saved_id):
-    global deserialized_objects
+def _direct_storage(storages, saved_id):
     if not isinstance(saved_id, tuple):
         raise TypeError("persistent_load_direct: saved id must be a tuple")
     typename = _maybe_decode_ascii(saved_id[0])
-    data = saved_id[1:]
-    if typename == 'module':
-        # Ignore containers that don't have any sources saved
-        return data[0]
-    elif typename == 'storage':
-        data_type, root_key, location, size, view_metadata = data
-        location = _maybe_decode_ascii(location)
-        if root_key not in deserialized_objects:
-            deserialized_objects[root_key] = np.zeros(size, dtype=data_type)
-        storage = deserialized_objects[root_key]
-        if view_metadata is not None:
-            view_key, offset, view_size = view_metadata
-            if view_key not in deserialized_objects:
-                deserialized_objects[view_key] = storage[offset:offset + view_size]
-            return deserialized_objects[view_key]
-        else:
-            return storage
-    else:
-        raise RuntimeError("Unknown saved id type: %s" % saved_id[0])
+    if typename == "module":
+        return saved_id[1]
+    if typename != "storage":
+        raise RuntimeError(f"Unknown saved id type: {saved_id[0]}")
+    dtype, root_key, _location, size, view = saved_id[1:]
+    if root_key not in storages:
+        storages[root_key] = np.zeros(size, dtype=dtype)
+    storage = storages[root_key]
+    if view is None:
+        return storage
+    view_key, offset, view_size = view
+    if view_key not in storages:
+        storages[view_key] = storage[offset:offset + view_size]
+    return storages[view_key]
+
+
+def persistent_load_direct(saved_id):
+    return _direct_storage(deserialized_objects, saved_id)
+
 
 def clean_globals():
     global contents, deserialized_objects, loaded_storages, prefix
@@ -288,75 +262,55 @@ def materialize_wrappers(result):
     return result
 
 
-def load_pytorch(fn_name):
-    import jittor as jt
+def _load_zip(archive, fn_name):
+    for name in archive.list():
+        if name == "data.pkl" or name.endswith("/data.pkl"):
+            prefix = name[:-8]
+            break
+    else:
+        raise RuntimeError(f"zipfile <{fn_name}> format error, data.pkl not found")
+
+    data = archive.read_var(prefix + "data.pkl")
+    raw = data.numpy() if _jittor_dtype_name(data.dtype) == "uint8" else data.data
+    unpickler = UnpicklerWrapper(io.BytesIO(raw.tobytes()), encoding="utf-8")
+    unpickler.persistent_load = _partial(_zip_storage, archive, prefix, {})
+    return materialize_wrappers(unpickler.load())
+
+
+def _load_direct(f):
+    if pickle.load(f) != 0x1950a86a20f9469cfc6c:
+        raise RuntimeError("Invalid magic number; corrupt file?")
+    if pickle.load(f) != 1001:
+        raise RuntimeError("Invalid protocol version.")
+    pickle.load(f, encoding="utf-8")  # system info
+    unpickler = DirectUnpicklerWrapper(f, encoding="utf-8")
+    storages = {}
+    unpickler.persistent_load = _partial(_direct_storage, storages)
+    result = unpickler.load()
+    for key in pickle.load(f, encoding="utf-8"):
+        storage = storages[key]
+        count = f.read(8)
+        if len(count) != 8 or int.from_bytes(count, "little") != storage.size:
+            raise RuntimeError(f"Invalid checkpoint storage length for {key!r}")
+        data = f.read(storage.nbytes)
+        if len(data) != storage.nbytes:
+            raise RuntimeError(f"Truncated checkpoint storage {key!r}")
+        storage[:] = np.frombuffer(data, storage.dtype)
+    return materialize_wrappers(result)
+
+
+def _load_pytorch(fn_name, *, zip_on_cpu):
     fn_name = os.fsdecode(os.fspath(fn_name))
-    global contents, deserialized_objects, loaded_storages, prefix
-    loaded_storages = {}
-    deserialized_objects = {}
-    if not (fn_name.endswith(".pth") or fn_name.endswith(".pt") or fn_name.endswith(".bin")):
+    if not fn_name.endswith((".pth", ".pt", ".bin")):
         print("This function is designed to load pytorch pth format files.")
         return None
-    else:
-        contents = jt.ZipFile(fn_name)
-        if contents.valid():
-            loaded_storages = {}
-            deserialized_objects = {}
-            for name in contents.list():
-                if "data.pkl" in name:
-                    prefix = name[:-8]
-                    break
-            else:
-                raise RuntimeError(f"zipfile <{fn_name}> format error, data.pkl not found")
+    archive = jt.ZipFile(fn_name)
+    if archive.valid():
+        with jt.flag_scope(use_cuda=0) if zip_on_cpu else _nullcontext():
+            return _load_zip(archive, fn_name)
+    with open(fn_name, "rb") as f:
+        return _load_direct(f)
 
-            data_file = contents.read_var(prefix+"data.pkl")
-           #import pdb; pdb.set_trace();
-           #print(data_file)
-            if _jittor_dtype_name(data_file.dtype) == "uint8":
-                data_file = data_file.numpy().tobytes()
-            else:
-                data_file = data_file.data.tobytes()
-            data_file = io.BytesIO(data_file)
-            pickle_load_args = {'encoding': 'utf-8'}
-            unpickler = UnpicklerWrapper(data_file,  **pickle_load_args)
-            unpickler.persistent_load = persistent_load
-            result = unpickler.load()
-            result = materialize_wrappers(result)
-        else:
-            deserialized_objects = {}
-            f = open(fn_name, "rb")
-            f_should_read_directly = _should_read_directly(f)
-            MAGIC_NUMBER = 0x1950a86a20f9469cfc6c
-            PROTOCOL_VERSION = 1001
-            pickle_load_args = {'encoding': 'utf-8'}
-            magic_number = pickle.load(f, **pickle_load_args)
-            if magic_number != MAGIC_NUMBER:
-                raise RuntimeError("Invalid magic number; corrupt file?")
-            protocol_version = pickle.load(f, **pickle_load_args)
-            if PROTOCOL_VERSION != protocol_version:
-                raise RuntimeError("Invalid protocal version.")
-            _sys_info = pickle.load(f, **pickle_load_args)
-            unpickler = DirectUnpicklerWrapper(f, **pickle_load_args)
-            unpickler.persistent_load = persistent_load_direct
-            result = unpickler.load()
-            offset = f.tell() if f_should_read_directly else None
-            deserialized_storage_keys = pickle.load(f, **pickle_load_args)
-            f.read(8)
-            for key in deserialized_storage_keys:
-                assert key in deserialized_objects
-                dtype = deserialized_objects[key].dtype
-                size = deserialized_objects[key].size * get_dtype_size(dtype)
-                byte_data = f.read(size)
-                deserialized_objects[key][:] = np.frombuffer(byte_data, dtype).copy()
-                f.read(8)
-                if offset is not None:
-                    offset = f.tell()
 
-            result = materialize_wrappers(result)
-        clean_globals()
-        return result
-
-if __name__ == "__main__":
-    result = load_pytorch("van_base.pth")
-    for key, val in result.items():
-        print(key, val.shape)
+def load_pytorch(fn_name):
+    return _load_pytorch(fn_name, zip_on_cpu=False)
