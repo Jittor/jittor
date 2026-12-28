@@ -390,6 +390,38 @@ class TestIndexAdd(Base):
 
         both_devices(body)
 
+    def test_index_add_inplace_noncontiguous_duplicate_columns(self):
+        def body(dev):
+            data = np.arange(12, dtype="float32").reshape(4, 3)
+            ix = np.array([1, 0, 1, 3], dtype="int32")
+            ref = np.ones((3, 5), dtype="float32")
+            np.add.at(ref.T, ix, -0.5 * data)
+            for needs_grad in (False, True):
+                src = torch.tensor(data, device=dev, requires_grad=needs_grad)
+                out = torch.ones((3, 5), device=dev)
+                idx = torch.tensor(ix, device=dev)
+                result = out.index_add_(-1, idx, src.transpose(0, 1), alpha=-0.5)
+                self.assertIs(result, out)
+                self.assertEqual(result.requires_grad, needs_grad)
+                self.ac(result.numpy(), ref, msg=f"index_add_ noncontiguous {dev}")
+                if needs_grad:
+                    coeff = torch.arange(5, dtype=out.dtype, device=dev)
+                    (out * coeff).sum().backward()
+                    expected = -0.5 * np.broadcast_to(ix[:, None], data.shape)
+                    self.ac(src.grad.numpy(), expected, msg=f"index_add_ source {dev}")
+
+        both_devices(body)
+
+    def test_empty_index_add_is_a_value_noop(self):
+        def body(dev):
+            dst = torch.ones((2, 3), device=dev)
+            idx = torch.empty(0, dtype=torch.int64, device=dev)
+            src = torch.empty((0, 3), device=dev)
+            self.assertIs(dst.index_add_(0, idx, src), dst)
+            self.ac(dst.numpy(), np.ones((2, 3)), msg=f"empty index_add_ {dev}")
+
+        both_devices(body)
+
     def test_index_add_alpha(self):
         base = np.ones((3, 2), dtype="float32")
         index = np.array([0, 0], dtype="int64")
