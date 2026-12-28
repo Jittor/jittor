@@ -40,6 +40,7 @@ struct BackendExecutionPolicy {
     bool supports_parallel_compile = true;
     bool requires_pinned_host_storage = false;
     bool preserve_reduction_dtype = false;
+    bool decompose_left_shift = false;
     bool native_low_precision_reduction = false;
     // Auto-flush only a batch the async worker takes (see `may_run_async`).
     // For a backend whose every extra batch costs the calling thread more than

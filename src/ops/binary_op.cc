@@ -9,6 +9,7 @@
 #include "core/var.h"
 #include "ops/binary_op.h"
 #include "ops/layout_propagation.h"
+#include "runtime/backend.h"
 #include "ops/broadcast_to_op.h"
 #include "ops/op_register.h"
 #include "ops/composite/array_op.h"
@@ -16,7 +17,6 @@
 #if defined(IS_CUDA) && !defined(IS_COREX)
 #include "mem/allocator.h"
 #include "runtime/async_exec.h"
-#include "runtime/backend.h"
 #include "runtime/backend_streams.h"
 #include "runtime/cuda_fast_ops.h"
 #include "runtime/device.h"
@@ -781,6 +781,29 @@ VarPtr BinaryOp::forward_before_construct(Var* x, Var* y, NanoString op) {
     return broadcast_binary(x, y, op);
 }
 
+// Use integer power-of-two factors when a device has no left-shift
+// instruction. Splitting the count into bits avoids a floating pow/cast
+// (inexact at the sign bit) and never reads shift counts back to the host.
+static VarPtr left_shift_by_factors(Var* x, Var* y, NanoString dtype) {
+    const int width = dtype.dsize() * 8;
+    const auto work = width > 32 ? ns_int64 : ns_int32;
+    auto value = make_unary(x, work);
+    auto count = make_unary(y, work);
+    auto zero = make_number(0, count);
+    for (int bit = 1; bit < width; bit *= 2) {
+        auto selected = make_binary(count, make_number(bit, count), ns_bitwise_and);
+        auto enabled = make_binary(selected, zero, ns_not_equal);
+        auto factor = make_number(static_cast<float>(uint64(1) << bit), value);
+        auto shifted = make_binary(value, factor, ns_multiply);
+        value = make_ternary(enabled, shifted, value);
+    }
+    auto valid = make_binary(count, make_number(width, count), ns_less);
+    auto nonnegative = make_binary(count, zero, ns_greater_equal);
+    auto mask = make_binary(valid, nonnegative, ns_logical_and);
+    auto result = make_ternary(mask, value, zero);
+    return make_unary(result, dtype);
+}
+
 BinaryOp::BinaryOp(Var* x, Var* y, NanoString op) : x(x), y(y) {
     const bool any_dyn = binary_var_is_dynamic(x) || binary_var_is_dynamic(y);
     if (any_dyn) {
@@ -929,6 +952,14 @@ BinaryOp::BinaryOp(Var* x, Var* y, NanoString op) : x(x), y(y) {
             "' requires integer or boolean dtypes, but got x:" >> x->dtype().to_cstring() <<
             "y:" >> y->dtype().to_cstring() <<
             "(bitwise/shift ops are not defined for floating-point or complex types).";
+    }
+    if (ns == ns_left_shift && backend_ops(construction_target_backend(x)).execution.decompose_left_shift) {
+        auto dtype = binary_dtype_infer(ns, x->ns, y->ns, x->flag(VarFlags::_is_scalar),
+                                        y->flag(VarFlags::_is_scalar));
+        if (dtype.is_int()) {
+            forward(left_shift_by_factors(x, y, dtype));
+            return;
+        }
     }
     // Complex numbers have no order, so there is no kernel to generate: the
     // build used to fail inside the compiler. torch.maximum/minimum reject

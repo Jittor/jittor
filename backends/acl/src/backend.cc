@@ -1166,6 +1166,7 @@ BackendOps make_acl_backend() {
     ops.execution.raw_free_is_synchronous = true;
     ops.execution.per_thread_compute_stream = false;
     ops.execution.preserve_reduction_dtype = true;
+    ops.execution.decompose_left_shift = true;
     ops.execution.native_low_precision_reduction = true;
     ops.execution.supports_generated_device_kernels = false;
     ops.execution.warp_shuffle_width = 0;

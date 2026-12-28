@@ -6,6 +6,9 @@
 // ACL operator registry has one owner; query adapters erase only the four
 // live grouped query signatures. Direct runners retain their own SDK queries.
 #include "acl_op_registry.h"
+#if __has_include(<aclnnop/aclnn_right_shift.h>)
+#include <aclnnop/aclnn_right_shift.h>
+#endif
 #include <aclnnop/aclnn_adaptive_avg_pool2d.h>
 #include <aclnnop/aclnn_adaptive_avg_pool2d_backward.h>
 #include <aclnnop/aclnn_index_copy.h>
@@ -63,6 +66,9 @@ const AclOpRegistry& acl_op_registry() {
         {"LogicalAnd", AclOpFunctions::binary(aclnnLogicalAndGetWorkspaceSize, aclnnLogicalAnd)},
         {"LogicalOr", AclOpFunctions::binary(aclnnLogicalOrGetWorkspaceSize, aclnnLogicalOr)},
         {"LogicalXor", AclOpFunctions::binary(aclnnLogicalXorGetWorkspaceSize, aclnnLogicalXor)},
+#if __has_include(<aclnnop/aclnn_right_shift.h>)
+        {"RightShift", AclOpFunctions::binary(aclnnRightShiftGetWorkspaceSize, aclnnRightShift)},
+#endif
         {"BitwiseAnd", AclOpFunctions::binary(aclnnBitwiseAndTensorGetWorkspaceSize, aclnnBitwiseAndTensor)},
         {"BitwiseOr", AclOpFunctions::binary(aclnnBitwiseOrTensorGetWorkspaceSize, aclnnBitwiseOrTensor)},
         {"BitwiseXor", AclOpFunctions::binary(aclnnBitwiseXorTensorGetWorkspaceSize, aclnnBitwiseXorTensor)},
