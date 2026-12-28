@@ -166,3 +166,84 @@ def test_acl_segmented_empty_tokens():
         y_sm = jt.segmented_softmax(x, off)
         jt.sync_all(True)
         assert tuple(y_sm.shape) == (0, 16)
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float16", "bfloat16"])
+@pytest.mark.parametrize("mode", ["sum", "mean", "max", "min", "softmax"])
+@pytest.mark.parametrize("width", [64, 128, 256])
+def test_acl_segmented_batched_burst_short_and_long_segments(dtype, mode, width):
+    _require_acl()
+    lengths = [0, 1, 7, 19, 85, 3, 140, 12]
+    offsets_np = np.concatenate([[0], np.cumsum(lengths)]).astype(np.int64)
+    total_tokens = int(offsets_np[-1])
+    rng = np.random.default_rng(19041 + width)
+    x_np = rng.uniform(-1.5, 1.5, size=(total_tokens, width)).astype(np.float32)
+    if mode in ("max", "min"):
+        s3 = int(offsets_np[3])
+        x_np[s3 + 2, :16] = 4.0 if mode == "max" else -4.0
+        x_np[s3 + 9, :16] = 4.0 if mode == "max" else -4.0
+        s2 = int(offsets_np[2])
+        x_np[s2 + 3, :8] = np.nan
+    w_shape = (total_tokens, width) if mode == "softmax" else (len(lengths), width)
+    w_np = rng.uniform(-1.0, 1.0, size=w_shape).astype(np.float32)
+
+    with jt.flag_scope(use_cuda=1, amp_reg=0), forbid_backend_fallbacks():
+        x = jt.array(x_np, dtype=dtype)
+        off = jt.array(offsets_np, dtype="int64")
+        w = jt.array(w_np, dtype=dtype)
+        x_q = _fetch_segmented_npu(x).astype(np.float32)
+        w_q = _fetch_segmented_npu(w).astype(np.float32)
+        fn = {
+            "sum": jt.segmented_sum,
+            "mean": jt.segmented_mean,
+            "max": jt.segmented_max,
+            "min": jt.segmented_min,
+            "softmax": jt.segmented_softmax,
+        }[mode]
+        y = fn(x, off)
+        dx = jt.grad((y * w).sum(), x)
+        got_y = _fetch_segmented_npu(y).astype(np.float32)
+        got_dx = _fetch_segmented_npu(dx).astype(np.float32)
+        jt.sync_all(True)
+
+    ref_y = np.zeros(w_shape, dtype=np.float64)
+    ref_dx = np.zeros_like(x_q, dtype=np.float64)
+    for s, l in enumerate(lengths):
+        a, b = int(offsets_np[s]), int(offsets_np[s + 1])
+        if l == 0:
+            if mode == "max":
+                ref_y[s] = -np.inf
+            elif mode == "min":
+                ref_y[s] = np.inf
+            continue
+        seg = x_q[a:b].astype(np.float64)
+        if mode == "sum":
+            ref_y[s] = seg.sum(axis=0)
+            ref_dx[a:b] = w_q[s]
+        elif mode == "mean":
+            ref_y[s] = seg.mean(axis=0)
+            ref_dx[a:b] = w_q[s] / float(l)
+        elif mode in ("max", "min"):
+            best = seg.max(axis=0) if mode == "max" else seg.min(axis=0)
+            has_nan = np.isnan(seg).any(axis=0)
+            best = np.where(has_nan, np.nan, best)
+            ref_y[s] = best
+            is_best = np.where(np.isnan(best)[None, :], np.isnan(seg), seg == best[None, :])
+            cnt = np.maximum(is_best.sum(axis=0), 1.0)
+            ref_dx[a:b] = np.where(is_best, w_q[s][None, :] / cnt[None, :], 0.0)
+        else:
+            mx = seg.max(axis=0, keepdims=True)
+            ex = np.exp(seg - mx)
+            sm = ex / ex.sum(axis=0, keepdims=True)
+            ref_y[a:b] = sm
+            dy = w_q[a:b].astype(np.float64)
+            dot = (sm * dy).sum(axis=0, keepdims=True)
+            ref_dx[a:b] = sm * (dy - dot)
+
+    tol = 1e-4 if dtype == "float32" else (2e-2 if dtype == "bfloat16" else 1e-2)
+    fin_y = np.isfinite(ref_y)
+    np.testing.assert_allclose(got_y[fin_y], ref_y[fin_y], rtol=tol, atol=tol)
+    assert np.array_equal(np.isnan(got_y), np.isnan(ref_y))
+    assert np.array_equal(np.isinf(got_y), np.isinf(ref_y))
+    fin_dx = np.isfinite(ref_dx)
+    np.testing.assert_allclose(got_dx[fin_dx], ref_dx[fin_dx], rtol=tol, atol=tol)

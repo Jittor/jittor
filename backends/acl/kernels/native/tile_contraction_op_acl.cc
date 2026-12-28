@@ -21,6 +21,8 @@
 #include "acl_jittor.h"
 #include "acl_runtime.h"
 #include "acl_workspace.h"
+#include "acl_fused_ascendc.h"
+#include <algorithm>
 #include "aclnn/aclnn.h"
 #include <aclnnop/aclnn_gelu_v2.h>
 #include <aclnnop/aclnn_gelu_backward_v2.h>
@@ -248,6 +250,288 @@ void add_inplace(const std::vector<int64_t> &self_shape, void *self_ptr,
 
 // Compute forward activation or activation derivative on flat contiguous buffers.
 // `pre_ptr` holds the pre-activation tensor (may alias `out_ptr` for forward).
+
+// =========================================================================
+// Native Ascend C AIV Zero-Scratch Activation Epilogue (ReLU / SiLU / GELU)
+//   Executes FP32 math in UB SRAM directly from/to FP32/FP16/BF16 HBM with
+//   ZERO intermediate FP32 HBM scratch allocations and ZERO Cast passes.
+// =========================================================================
+using TileActLaunchFn = void (*)(
+    void *pre_ptr, void *up_ptr, void *out_ptr,
+    uint64_t total, uint32_t bd, void *stream);
+
+int tile_acl_dt_code(aclDataType dt) {
+    if (dt == ACL_FLOAT) return 0;
+    if (dt == ACL_FLOAT16) return 1;
+    if (dt == ACL_BF16) return 2;
+    return -1;
+}
+
+const char *tile_ctype(int dt_code) {
+    if (dt_code == 1) return "half";
+    if (dt_code == 2) return "bfloat16_t";
+    return "float";
+}
+
+int tile_dsize(int dt_code) {
+    return (dt_code == 0) ? 4 : 2;
+}
+
+std::string build_tile_act_src(int pre_dt, int out_dt, int act, bool is_bwd) {
+    const char *PT = tile_ctype(pre_dt);
+    const char *OT = tile_ctype(out_dt);
+    const int psz = tile_dsize(pre_dt);
+    const int osz = tile_dsize(out_dt);
+    const bool pre_narrow = (pre_dt != 0);
+    const bool out_narrow = (out_dt != 0);
+
+    std::string s;
+    s += "#include \"kernel_operator.h\"\n#include <acl/acl.h>\nusing namespace AscendC;\n\n";
+    s += "constexpr uint32_t CHUNK = 4096;\n\n";
+    s += "extern \"C\" __global__ __aicore__ void jt_tile_act_kernel(\n";
+    s += "    GM_ADDR g_pre, GM_ADDR g_up, GM_ADDR g_out, uint64_t total)\n{\n";
+    s += "    uint32_t blocks = GetBlockNum();\n";
+    s += "    uint32_t bid = GetBlockIdx();\n";
+    s += "    uint64_t n_chunks = (total + (uint64_t)CHUNK - 1ULL) / (uint64_t)CHUNK;\n";
+    s += "    if ((uint64_t)bid >= n_chunks) return;\n";
+    s += "    TPipe pipe;\n";
+    s += "    TBuf<QuePosition::VECCALC> b_x, b_y, b_t0, b_t1, b_t2;\n";
+    s += "    pipe.InitBuffer(b_x, CHUNK * 4u);\n";
+    s += "    pipe.InitBuffer(b_y, CHUNK * 4u);\n";
+    s += "    pipe.InitBuffer(b_t0, CHUNK * 4u);\n";
+    s += "    pipe.InitBuffer(b_t1, CHUNK * 4u);\n";
+    s += "    pipe.InitBuffer(b_t2, CHUNK * 4u);\n";
+    s += "    LocalTensor<float> x_f = b_x.Get<float>();\n";
+    s += "    LocalTensor<float> y_f = b_y.Get<float>();\n";
+    s += "    LocalTensor<float> t0 = b_t0.Get<float>();\n";
+    s += "    LocalTensor<float> t1 = b_t1.Get<float>();\n";
+    s += "    LocalTensor<float> t2 = b_t2.Get<float>();\n";
+    if (is_bwd) {
+        s += "    TBuf<QuePosition::VECCALC> b_u;\n";
+        s += "    pipe.InitBuffer(b_u, CHUNK * 4u);\n";
+        s += "    LocalTensor<float> u_f = b_u.Get<float>();\n";
+    }
+    if (act == Tile::Relu || act == Tile::Gelu) {
+        s += "    TBuf<QuePosition::VECCALC> b_z, b_m0, b_m1;\n";
+        s += "    pipe.InitBuffer(b_z, CHUNK * 4u);\n";
+        s += "    pipe.InitBuffer(b_m0, 640u);\n";
+        s += "    pipe.InitBuffer(b_m1, 640u);\n";
+        s += "    LocalTensor<float> zero_f = b_z.Get<float>();\n";
+        s += "    LocalTensor<uint8_t> m0 = b_m0.Get<uint8_t>();\n";
+        s += "    LocalTensor<uint8_t> m1 = b_m1.Get<uint8_t>();\n";
+        s += "    Duplicate(zero_f, 0.0f, CHUNK);\n";
+    }
+    if (pre_narrow) {
+        s += "    TBuf<QuePosition::VECCALC> b_pr;\n";
+        s += "    pipe.InitBuffer(b_pr, CHUNK * 2u);\n";
+        s += std::string("    LocalTensor<") + PT + "> pre_raw = b_pr.Get<" + PT + ">();\n";
+    }
+    if (out_narrow) {
+        s += "    TBuf<QuePosition::VECCALC> b_or;\n";
+        s += "    pipe.InitBuffer(b_or, CHUNK * 2u);\n";
+        s += std::string("    LocalTensor<") + OT + "> out_raw = b_or.Get<" + OT + ">();\n";
+        if (is_bwd) {
+            s += "    TBuf<QuePosition::VECCALC> b_ur;\n";
+            s += "    pipe.InitBuffer(b_ur, CHUNK * 2u);\n";
+            s += std::string("    LocalTensor<") + OT + "> up_raw = b_ur.Get<" + OT + ">();\n";
+        }
+    }
+    s += std::string("    GlobalTensor<") + PT + "> gm_pre;\n";
+    s += std::string("    GlobalTensor<") + OT + "> gm_up, gm_out;\n";
+    s += std::string("    gm_pre.SetGlobalBuffer((__gm__ ") + PT + "*)g_pre);\n";
+    s += std::string("    gm_up.SetGlobalBuffer((__gm__ ") + OT + "*)g_up);\n";
+    s += std::string("    gm_out.SetGlobalBuffer((__gm__ ") + OT + "*)g_out);\n";
+    s += "    PipeBarrier<PIPE_ALL>();\n\n";
+
+    s += "    for (uint64_t ci = (uint64_t)bid; ci < n_chunks; ci += (uint64_t)blocks) {\n";
+    s += "        uint64_t off = ci * (uint64_t)CHUNK;\n";
+    s += "        uint32_t cnt = (uint32_t)((total - off) < (uint64_t)CHUNK ? (total - off) : (uint64_t)CHUNK);\n";
+    s += "        uint32_t cnt_al = (cnt + 63u) & ~63u;\n";
+    s += "        DataCopyExtParams ep_p{1, cnt * " + std::to_string(psz) + "u, 0, 0, 0};\n";
+    s += "        DataCopyExtParams ep_o{1, cnt * " + std::to_string(osz) + "u, 0, 0, 0};\n";
+    s += std::string("        DataCopyPadExtParams<") + PT + "> pp_p{false, 0, 0, 0};\n";
+    s += std::string("        DataCopyPadExtParams<") + OT + "> pp_o{false, 0, 0, 0};\n";
+
+    if (pre_narrow) {
+        s += "        DataCopyPad(pre_raw, gm_pre[off], ep_p, pp_p);\n";
+    } else {
+        s += "        DataCopyPad(x_f, gm_pre[off], ep_p, pp_p);\n";
+    }
+    if (is_bwd) {
+        if (out_narrow) {
+            s += "        DataCopyPad(up_raw, gm_up[off], ep_o, pp_o);\n";
+        } else {
+            s += "        DataCopyPad(u_f, gm_up[off], ep_o, pp_o);\n";
+        }
+    }
+    s += "        PipeBarrier<PIPE_ALL>();\n";
+    if (pre_narrow) {
+        s += "        Cast(x_f, pre_raw, RoundMode::CAST_NONE, cnt);\n";
+    }
+    if (is_bwd && out_narrow) {
+        s += "        Cast(u_f, up_raw, RoundMode::CAST_NONE, cnt);\n";
+    }
+    if (pre_narrow || (is_bwd && out_narrow)) {
+        s += "        PipeBarrier<PIPE_V>();\n";
+    }
+
+    if (act == Tile::Identity) {
+        if (is_bwd) {
+            s += "        DataCopy(y_f, u_f, cnt_al);\n";
+        } else {
+            s += "        DataCopy(y_f, x_f, cnt_al);\n";
+        }
+        s += "        PipeBarrier<PIPE_V>();\n";
+    } else if (act == Tile::Relu) {
+        if (!is_bwd) {
+            s += "        Compare(m0, x_f, x_f, CMPMODE::EQ, cnt_al);\n";
+            s += "        Maxs(t0, x_f, 0.0f, cnt);\n";
+            s += "        PipeBarrier<PIPE_V>();\n";
+            s += "        Select(y_f, m0, t0, x_f, SELMODE::VSEL_TENSOR_TENSOR_MODE, cnt_al);\n";
+            s += "        PipeBarrier<PIPE_V>();\n";
+        } else {
+            s += "        Compare(m0, x_f, zero_f, CMPMODE::GT, cnt_al);\n";
+            s += "        Compare(m1, x_f, x_f, CMPMODE::EQ, cnt_al);\n";
+            s += "        PipeBarrier<PIPE_V>();\n";
+            s += "        Select(t0, m0, u_f, zero_f, SELMODE::VSEL_TENSOR_TENSOR_MODE, cnt_al);\n";
+            s += "        PipeBarrier<PIPE_V>();\n";
+            s += "        Select(y_f, m1, t0, x_f, SELMODE::VSEL_TENSOR_TENSOR_MODE, cnt_al);\n";
+            s += "        PipeBarrier<PIPE_V>();\n";
+        }
+    } else if (act == Tile::Silu) {
+        s += "        Muls(t0, x_f, -1.0f, cnt);\n";
+        s += "        PipeBarrier<PIPE_V>();\n";
+        s += "        Exp(t0, t0, cnt);\n";
+        s += "        PipeBarrier<PIPE_V>();\n";
+        s += "        Adds(t0, t0, 1.0f, cnt);\n";
+        s += "        PipeBarrier<PIPE_V>();\n";
+        if (!is_bwd) {
+            s += "        Duplicate(t1, 1.0f, cnt_al);\n";
+            s += "        PipeBarrier<PIPE_V>();\n";
+            s += "        Div(t1, t1, t0, cnt);\n";
+            s += "        PipeBarrier<PIPE_V>();\n";
+            s += "        Mul(y_f, x_f, t1, cnt);\n";
+            s += "        PipeBarrier<PIPE_V>();\n";
+        } else {
+            s += "        Duplicate(t1, 1.0f, cnt_al);\n";
+            s += "        PipeBarrier<PIPE_V>();\n";
+            s += "        Div(t1, t1, t0, cnt);\n";
+            s += "        PipeBarrier<PIPE_V>();\n";
+            s += "        Muls(t2, t1, -1.0f, cnt);\n";
+            s += "        PipeBarrier<PIPE_V>();\n";
+            s += "        Adds(t2, t2, 1.0f, cnt);\n";
+            s += "        PipeBarrier<PIPE_V>();\n";
+            s += "        Mul(t2, x_f, t2, cnt);\n";
+            s += "        PipeBarrier<PIPE_V>();\n";
+            s += "        Adds(t2, t2, 1.0f, cnt);\n";
+            s += "        PipeBarrier<PIPE_V>();\n";
+            s += "        Mul(t2, t1, t2, cnt);\n";
+            s += "        PipeBarrier<PIPE_V>();\n";
+            s += "        Mul(y_f, u_f, t2, cnt);\n";
+            s += "        PipeBarrier<PIPE_V>();\n";
+        }
+    } else if (act == Tile::Gelu) {
+        s += "        Abs(t0, x_f, cnt); PipeBarrier<PIPE_V>();\n";
+        s += "        Muls(t0, t0, 0.7071067811865475f, cnt); PipeBarrier<PIPE_V>();\n";
+        s += "        Muls(t1, t0, 0.3275911f, cnt); PipeBarrier<PIPE_V>();\n";
+        s += "        Adds(t1, t1, 1.0f, cnt); PipeBarrier<PIPE_V>();\n";
+        s += "        Duplicate(t2, 1.0f, cnt_al); PipeBarrier<PIPE_V>();\n";
+        s += "        Div(t1, t2, t1, cnt); PipeBarrier<PIPE_V>();\n";
+        s += "        Muls(t2, t1, 1.061405429f, cnt); PipeBarrier<PIPE_V>();\n";
+        s += "        Adds(t2, t2, -1.453152027f, cnt); PipeBarrier<PIPE_V>();\n";
+        s += "        Mul(t2, t2, t1, cnt); PipeBarrier<PIPE_V>();\n";
+        s += "        Adds(t2, t2, 1.421413741f, cnt); PipeBarrier<PIPE_V>();\n";
+        s += "        Mul(t2, t2, t1, cnt); PipeBarrier<PIPE_V>();\n";
+        s += "        Adds(t2, t2, -0.284496736f, cnt); PipeBarrier<PIPE_V>();\n";
+        s += "        Mul(t2, t2, t1, cnt); PipeBarrier<PIPE_V>();\n";
+        s += "        Adds(t2, t2, 0.254829592f, cnt); PipeBarrier<PIPE_V>();\n";
+        s += "        Mul(t2, t2, t1, cnt); PipeBarrier<PIPE_V>();\n";
+        s += "        Mul(t0, t0, t0, cnt); PipeBarrier<PIPE_V>();\n";
+        s += "        Muls(t0, t0, -1.0f, cnt); PipeBarrier<PIPE_V>();\n";
+        s += "        Exp(t0, t0, cnt); PipeBarrier<PIPE_V>();\n";
+        s += "        Mul(t2, t2, t0, cnt); PipeBarrier<PIPE_V>();\n";
+        s += "        Muls(t2, t2, -1.0f, cnt); PipeBarrier<PIPE_V>();\n";
+        s += "        Adds(t2, t2, 1.0f, cnt); PipeBarrier<PIPE_V>();\n";
+        s += "        Compare(m0, x_f, zero_f, CMPMODE::LT, cnt_al);\n";
+        s += "        Muls(y_f, t2, -1.0f, cnt);\n";
+        s += "        PipeBarrier<PIPE_V>();\n";
+        s += "        Select(t1, m0, y_f, t2, SELMODE::VSEL_TENSOR_TENSOR_MODE, cnt_al);\n";
+        s += "        PipeBarrier<PIPE_V>();\n";
+        s += "        Adds(t1, t1, 1.0f, cnt); PipeBarrier<PIPE_V>();\n";
+        s += "        Muls(t1, t1, 0.5f, cnt); PipeBarrier<PIPE_V>();\n";
+        if (!is_bwd) {
+            s += "        Mul(y_f, x_f, t1, cnt); PipeBarrier<PIPE_V>();\n";
+        } else {
+            s += "        Muls(t0, t0, 0.3989422804014327f, cnt); PipeBarrier<PIPE_V>();\n";
+            s += "        Mul(t0, x_f, t0, cnt); PipeBarrier<PIPE_V>();\n";
+            s += "        Add(t1, t1, t0, cnt); PipeBarrier<PIPE_V>();\n";
+            s += "        Mul(y_f, u_f, t1, cnt); PipeBarrier<PIPE_V>();\n";
+        }
+    }
+
+    if (out_narrow) {
+        s += "        Cast(out_raw, y_f, RoundMode::CAST_RINT, cnt);\n";
+        s += "        PipeBarrier<PIPE_ALL>();\n";
+        s += "        DataCopyPad(gm_out[off], out_raw, ep_o);\n";
+    } else {
+        s += "        PipeBarrier<PIPE_ALL>();\n";
+        s += "        DataCopyPad(gm_out[off], y_f, ep_o);\n";
+    }
+    s += "        PipeBarrier<PIPE_ALL>();\n";
+    s += "    }\n}\n\n";
+    s += "extern \"C\" void jt_tile_act_launch(void* pre, void* up, void* out, uint64_t total, uint32_t bd, void* stream)\n{\n";
+    s += "    jt_tile_act_kernel<<<bd, nullptr, (aclrtStream)stream>>>((GM_ADDR)pre, (GM_ADDR)up, (GM_ADDR)out, total);\n}\n";
+    return s;
+}
+
+TileActLaunchFn get_tile_act_kernel(int pre_dt, int out_dt, int act, bool is_bwd) {
+    static TileActLaunchFn cache[72] = {};
+    static bool tried[72] = {};
+    const int key = (((pre_dt * 3 + out_dt) * 4) + act) * 2 + (is_bwd ? 1 : 0);
+    if (!tried[key]) {
+        tried[key] = true;
+        static const char *dnames[3] = {"f32", "f16", "bf16"};
+        static const char *anames[4] = {"id", "relu", "gelu", "silu"};
+        std::string tag = std::string("acl_tile_act_") + dnames[pre_dt] + "_to_"
+            + dnames[out_dt] + "_" + anames[act] + (is_bwd ? "_bwd" : "_fwd");
+        std::string code = build_tile_act_src(pre_dt, out_dt, act, is_bwd);
+        cache[key] = reinterpret_cast<TileActLaunchFn>(
+            acl_compile_ascendc_kernel(tag, code, "jt_tile_act_launch"));
+    }
+    return cache[key];
+}
+
+bool try_run_ascendc_tile_act(
+    void *pre_ptr, void *up_ptr, void *out_ptr,
+    int64_t total, aclDataType pre_acl_dt, aclDataType out_acl_dt, int act) {
+    if (total <= 0) return true;
+    const int pre_dt = tile_acl_dt_code(pre_acl_dt);
+    const int out_dt = tile_acl_dt_code(out_acl_dt);
+    if (pre_dt < 0 || out_dt < 0) return false;
+    if (act < Tile::Identity || act > Tile::Silu) return false;
+    const bool is_bwd = (up_ptr != nullptr);
+    auto launcher = get_tile_act_kernel(pre_dt, out_dt, act, is_bwd);
+    if (!launcher) return false;
+    const int ncores = std::max(1, acl_ascendc_vector_cores());
+    const uint64_t n_chunks = (static_cast<uint64_t>(total) + 4095ULL) / 4096ULL;
+    const uint32_t bd = static_cast<uint32_t>(
+        std::max<uint64_t>(1, std::min<uint64_t>(static_cast<uint64_t>(ncores), n_chunks)));
+    launcher(pre_ptr, up_ptr, out_ptr, static_cast<uint64_t>(total), bd, aclstream);
+    acl_ascendc_maybe_sync();
+    return true;
+}
+
+int8_t &gmm_packed_cap(int dt_code, bool tb, bool has_bias, int act) {
+    static int8_t table[3 * 2 * 2 * 4] = {};
+    int idx = (((dt_code * 2 + (tb ? 1 : 0)) * 2 + (has_bias ? 1 : 0)) * 4) + act;
+    return table[idx];
+}
+
+int8_t &gmm_wg_ta_cap(int dt_code) {
+    static int8_t table[3] = {};
+    return table[dt_code];
+}
+
 void run_activation_op(void *pre_ptr, void *up_ptr, void *out_ptr,
                        int64_t numel, aclDataType dt, int act) {
     std::vector<int64_t> shape{numel};
@@ -480,14 +764,18 @@ void exec_acl_tile_contraction(Op *op) {
         void *gl_ptr = prepare_group_list_i64(p->offsets, p->groups, off_sc, gl_sc, alloc);
         TensorGuard gl_t(make_contig_tensor({p->groups}, gl_ptr, ACL_INT64));
 
-        // Try direct transposed view of a[K, M] -> [M, K] via strides {1, M} first.
-        aclTensor *x_t = make_trans2d_tensor({p->k, p->m}, a_ptr, dt);
-        aclTensor *w_t = make_contig_tensor({p->k, p->n}, b_ptr, dt);
-        aclTensor *o_t = make_contig_tensor({p->groups, p->m, p->n}, p->y->mem_ptr, dt);
-        aclnnStatus st = try_grouped_matmul(
-            x_t, w_t, nullptr, gl_t.t, o_t,
-            /*splitItem=*/3, /*groupType=*/2, /*actType=*/0, /*allow_fail=*/true);
-        if (st == ACL_SUCCESS) return;
+        // Probe transposed A descriptor once per dtype and cache support.
+        const int wg_dt_code = tile_acl_dt_code(dt);
+        if (wg_dt_code < 0 || gmm_wg_ta_cap(wg_dt_code) >= 0) {
+            aclTensor *x_t = make_trans2d_tensor({p->k, p->m}, a_ptr, dt);
+            aclTensor *w_t = make_contig_tensor({p->k, p->n}, b_ptr, dt);
+            aclTensor *o_t = make_contig_tensor({p->groups, p->m, p->n}, p->y->mem_ptr, dt);
+            aclnnStatus st = try_grouped_matmul(
+                x_t, w_t, nullptr, gl_t.t, o_t,
+                /*splitItem=*/3, /*groupType=*/2, /*actType=*/0, /*allow_fail=*/true);
+            if (wg_dt_code >= 0) gmm_wg_ta_cap(wg_dt_code) = (st == ACL_SUCCESS) ? 1 : -1;
+            if (st == ACL_SUCCESS) return;
+        }
 
         // If transposed x descriptor is rejected for this dtype/SoC, materialize a^T cleanly.
         ScopedDeviceScratch at_sc;
@@ -552,20 +840,31 @@ void exec_acl_tile_contraction(Op *op) {
                        ws, exec, aclnnPermute, "PermutePackedW");
         };
 
-        // Direct single-launch fused Cube fast path when forward with no FP16/BF16 widening needed
-        // (or no bias+nonlinear epilogue). Note: probe fused actType cleanly; fallback to pre + epilogue if unsupported.
+        const int pk_dt_code = tile_acl_dt_code(dt);
+        const bool has_bias = (gmm_bias_ptr != nullptr);
+        if (p->tb && pk_dt_code >= 0 && gmm_packed_cap(pk_dt_code, true, has_bias, Tile::Identity) < 0) {
+            materialize_bt();
+        }
+        const bool use_tb_desc = p->tb && !bt_sc.ptr;
+
         const bool can_try_fused_act = !up_ptr && (p->act == Tile::Identity || dt == ACL_FLOAT);
         if (can_try_fused_act && p->k > 0) {
-            aclTensor *x_t = make_contig_tensor({p->m, p->k}, a_ptr, dt);
-            aclTensor *w_t = make_w_desc();
-            aclTensor *b_t = make_bias_desc();
-            aclTensor *o_t = make_contig_tensor({p->m, p->n}, p->y->mem_ptr, dt);
-            aclnnStatus st = try_grouped_matmul(
-                x_t, w_t, b_t, gl_t.t, o_t,
-                /*splitItem=*/3, /*groupType=*/0, map_gmm_act(p->act), /*allow_fail=*/true);
-            if (st == ACL_SUCCESS) return;
-            // Retry once with materialized b^T if tb=true and act==Identity
-            if (p->tb && p->act == Tile::Identity) {
+            const bool allow_probe = (pk_dt_code < 0)
+                || (gmm_packed_cap(pk_dt_code, use_tb_desc, has_bias, p->act) >= 0);
+            if (allow_probe) {
+                aclTensor *x_t = make_contig_tensor({p->m, p->k}, a_ptr, dt);
+                aclTensor *w_t = make_w_desc();
+                aclTensor *b_t = make_bias_desc();
+                aclTensor *o_t = make_contig_tensor({p->m, p->n}, p->y->mem_ptr, dt);
+                aclnnStatus st = try_grouped_matmul(
+                    x_t, w_t, b_t, gl_t.t, o_t,
+                    /*splitItem=*/3, /*groupType=*/0, map_gmm_act(p->act), /*allow_fail=*/true);
+                if (pk_dt_code >= 0) {
+                    gmm_packed_cap(pk_dt_code, use_tb_desc, has_bias, p->act) = (st == ACL_SUCCESS) ? 1 : -1;
+                }
+                if (st == ACL_SUCCESS) return;
+            }
+            if (use_tb_desc && p->act == Tile::Identity) {
                 materialize_bt();
                 aclTensor *x2_t = make_contig_tensor({p->m, p->k}, a_ptr, dt);
                 aclTensor *w2_t = make_w_desc();
@@ -576,7 +875,6 @@ void exec_acl_tile_contraction(Op *op) {
             }
         }
 
-        // General path: compute pre = A_g @ W_g (+ bias_g) into pre_buf, then run epilogue/bwd.
         const int64_t total = p->m * p->n;
         ScopedDeviceScratch pre_sc;
         void *pre_ptr = p->y->mem_ptr;
@@ -587,8 +885,6 @@ void exec_acl_tile_contraction(Op *op) {
         if (p->k == 0) {
             zero_device_buf(pre_ptr, static_cast<size_t>(total) * elem_bytes, "Packed.k0");
             if (bias_ptr) {
-                // Degenerate k=0 with bias: copy each group's bias rows via grouped matmul with 0-k fallback not needed;
-                // use a 1-element dummy K=1 of zeros if needed, or copy via bias expansion.
                 ScopedDeviceScratch dummy_a, dummy_w;
                 dummy_a.init(alloc, static_cast<size_t>(p->m) * elem_bytes, "Packed.k0.a");
                 dummy_w.init(alloc, static_cast<size_t>(p->groups) * p->n * elem_bytes, "Packed.k0.w");
@@ -601,11 +897,15 @@ void exec_acl_tile_contraction(Op *op) {
                 try_grouped_matmul(x_t, w_t, b_t, gl_t.t, o_t, 3, 0, 0, false);
             }
         } else {
+            const bool cur_tb_desc = p->tb && !bt_sc.ptr;
             aclTensor *x_t = make_contig_tensor({p->m, p->k}, a_ptr, dt);
             aclTensor *w_t = make_w_desc();
             aclTensor *b_t = make_bias_desc();
             aclTensor *o_t = make_contig_tensor({p->m, p->n}, pre_ptr, dt);
-            aclnnStatus st = try_grouped_matmul(x_t, w_t, b_t, gl_t.t, o_t, 3, 0, 0, true);
+            aclnnStatus st = try_grouped_matmul(x_t, w_t, b_t, gl_t.t, o_t, 3, 0, 0, cur_tb_desc);
+            if (cur_tb_desc && pk_dt_code >= 0) {
+                gmm_packed_cap(pk_dt_code, true, has_bias, Tile::Identity) = (st == ACL_SUCCESS) ? 1 : -1;
+            }
             if (st != ACL_SUCCESS) {
                 materialize_bt();
                 aclTensor *x2_t = make_contig_tensor({p->m, p->k}, a_ptr, dt);
@@ -622,10 +922,12 @@ void exec_acl_tile_contraction(Op *op) {
             }
             return;
         }
+        if (try_run_ascendc_tile_act(pre_ptr, up_ptr, p->y->mem_ptr, total, dt, dt, p->act)) {
+            return;
+        }
         if (dt == ACL_FLOAT) {
             run_activation_op(pre_ptr, up_ptr, p->y->mem_ptr, total, ACL_FLOAT, p->act);
         } else {
-            // Keep nonlinear epilogue & derivative in FP32 matching CPU/CUDA semantics.
             ScopedDeviceScratch pre32, up32, out32;
             const size_t f32_bytes = static_cast<size_t>(total) * sizeof(float);
             pre32.init(alloc, f32_bytes, "Packed.pre32");
@@ -740,7 +1042,7 @@ void exec_acl_tile_contraction(Op *op) {
         }
         if (p->act == Tile::Identity && !up_ptr) {
             cast_buffer(pre32.ptr, ACL_FLOAT, p->y->mem_ptr, dt, total);
-        } else {
+        } else if (!try_run_ascendc_tile_act(pre32.ptr, up_ptr, p->y->mem_ptr, total, ACL_FLOAT, dt, p->act)) {
             out32.init(alloc, f32_bytes, "Dense.out32");
             if (up_ptr) {
                 up32.init(alloc, f32_bytes, "Dense.up32");
