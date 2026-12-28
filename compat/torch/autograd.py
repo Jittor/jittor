@@ -571,8 +571,12 @@ def backward(tensors, grad_tensors=None, retain_graph=None,
     with jt.enable_grad():
         loss = _build_vjp_loss(ts, gts, create_graph=bool(create_graph),
                                allow_non_scalar_none=False)
-    loss.backward(retain_graph=retain_graph, create_graph=create_graph,
-                  inputs=inputs)
+    # A direct VJP seed may reduce to a native Var. Its backward method
+    # is not the Torch accumulator. Use the installed Tensor entry point
+    # for the synthetic root, keeping the original graph and callbacks.
+    tensor_type = get_install_context(jt).target_namespace.Tensor
+    tensor_type.backward(loss, retain_graph=retain_graph, create_graph=create_graph,
+                         inputs=inputs)
     return None
 
 
