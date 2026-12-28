@@ -131,3 +131,26 @@ def test_cuda_gamma_kernels_follow_the_element_type():
         np.testing.assert_allclose(
             gamma.lgamma.apply(double).numpy(), [math.lgamma(v) for v in (0.5, 1.5, 3.0)],
             rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.skipif(not _test_capability.check_accelerator("cuda", backend=jt).enabled
+                    or not jt.compiler.is_cuda, reason="requires CUDA")
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_cuda_lgamma_values_and_derivatives(dtype):
+    gamma = importlib.import_module("jittor.math_util.gamma")
+    points = [0.5, 1.5, 3.0]
+    # psi(1/2) = -EulerGamma - 2 log(2), psi(x + 1) = psi(x) + 1/x.
+    half = -np.euler_gamma - 2 * math.log(2)
+    with jt.flag_scope(use_cuda=1, backend_fallback="error"):
+        single = jt.array(points, dtype="float32")
+        x = (single if dtype == "float32" else single.float64()).start_grad()
+        value = gamma.lgamma.apply(x)
+        derivative = jt.grad(value.sum(), x)
+        jt.sync([value, derivative], device_sync=True)
+        assert value.location() == derivative.location() == "device"
+        assert value.dtype == derivative.dtype == x.dtype
+        np.testing.assert_allclose(
+            value.numpy(), [math.lgamma(v) for v in points], rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(
+            derivative.numpy(), [half, half + 2, 1.5 - np.euler_gamma],
+            rtol=1e-5, atol=1e-5)
