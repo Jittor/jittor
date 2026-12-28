@@ -806,6 +806,7 @@ namespace jittor
 
     static unordered_map<string, std::function<void(Op *)>> acl_ops = {
         {"getitem", exec_native_acl_getitem},
+        {"where", [](Op* op) { NonzeroOpRunner().coordinates(op); }},
         {"tile_contraction", exec_acl_tile_contraction},
         {"reindex", exec_acl_reindex},
         {"reindex_reduce", exec_acl_reindex_reduce},
