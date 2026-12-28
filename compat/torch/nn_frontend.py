@@ -1,4 +1,5 @@
 """Installation-owned NN types; implementation lives outside type factories."""
+import collections.abc
 import types
 import inspect
 from contextlib import contextmanager
@@ -7,6 +8,7 @@ from threading import Lock
 
 from jittor._core.dtypes import dtype_name
 from jittor._runtime.graph_replay import _module_regions
+from jittor.nn.modules.container import _sequential_layers_map
 from .frontend import _default_tensor_dtype, make_parameter_type, tensor_frontend
 from .parameter_containers import make_parameter_containers
 from .nn_adoption import (
@@ -50,18 +52,51 @@ def _recurrent_all_weights(module):
     ]
 
 
+_SEQUENTIAL_BOOL_STATE_ATTRS = frozenset(("is_train", "training", "_requires_grad"))
+_SEQUENTIAL_MAPPING_STATE_ATTRS = frozenset((
+    "layers",
+    "_modules",
+    "_parameters",
+    "_forward_hooks",
+    "_forward_pre_hooks",
+    "_backward_hooks",
+    "_backward_pre_hooks",
+))
+
+
 def module_setattr(module, name, value):
     owner = type(module)._nn_frontend_owner
     attributes = vars(module)
     if attributes.get("_native_parameter_construction", False):
         return owner.native_module.__setattr__(module, name, value)
-    layers = attributes.get("layers")
-    if layers is not None and isinstance(module, owner.sequential_type) and name in layers:
-        if value is not None and not isinstance(value, owner.native_module):
-            raise TypeError(f"cannot assign '{type(value).__name__}' as child module '{name}'")
-        # Sequential's registry, traversal and forward all read this mapping.
-        layers[name] = value
-        return
+    sync_sequential_modules = False
+    if isinstance(module, owner.sequential_type) and isinstance(name, str):
+        is_child_value = value is None or isinstance(value, owner.native_module)
+        is_mapping = (
+            not is_child_value and isinstance(value, collections.abc.MutableMapping)
+        )
+        is_internal_state_write = (
+            not is_child_value
+            and (
+                (name in _SEQUENTIAL_BOOL_STATE_ATTRS and type(value) is bool)
+                or (name == "_amp_level" and type(value) is int)
+                or (name in _SEQUENTIAL_MAPPING_STATE_ATTRS and is_mapping)
+            )
+        )
+        if is_internal_state_write:
+            if name == "layers" and is_mapping:
+                sync_sequential_modules = True
+        else:
+            layers = _sequential_layers_map(module)
+            if layers is not None:
+                if is_mapping and attributes.get(name) is layers:
+                    sync_sequential_modules = True
+                elif name in layers:
+                    if not is_child_value:
+                        raise TypeError(f"cannot assign '{type(value).__name__}' as child module '{name}'")
+                    # Sequential's registry, traversal and forward all read this mapping.
+                    layers[name] = value
+                    return
     tv = type(value)
     if tv is int or tv is float or tv is bool or tv is str or tv is bytes:
         object.__setattr__(module, name, value)
@@ -105,6 +140,10 @@ def module_setattr(module, name, value):
             del attributes[name]
         return owner.native_module.__setattr__(module, name, value)
     object.__setattr__(module, name, value)
+    if sync_sequential_modules:
+        synced = _sequential_layers_map(module)
+        if synced is not None:
+            attributes["_modules"] = synced
 
 
 #: The native module call (`src/bindings/pyjt/py_module_call.h`), once the

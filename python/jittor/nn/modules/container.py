@@ -1,7 +1,9 @@
 """Neural-network module containers."""
 
 import collections
+import collections.abc
 import inspect
+import threading
 import types
 
 import jittor as jt
@@ -76,6 +78,42 @@ def _slice_container_cls(cls):
         ):
             return candidate
     return Sequential
+
+
+_RESERVED_SEQUENTIAL_ATTRS = frozenset((
+    "layers", "_modules", "is_train", "training", "_requires_grad", "_amp_level",
+))
+_LAYERS_LOOKUP_STATE = threading.local()
+
+
+def _is_data_descriptor(cls, key):
+    desc = inspect.getattr_static(cls, key, _MISSING)
+    return desc is not _MISSING and (
+        hasattr(desc, "__set__") or hasattr(desc, "__delete__")
+    )
+
+
+def _sequential_layers_map(container):
+    layers = container.__dict__.get("layers")
+    if (
+        layers is None
+        and inspect.getattr_static(type(container), "layers", _MISSING) is not _MISSING
+    ):
+        active = getattr(_LAYERS_LOOKUP_STATE, "active", None)
+        if active is None:
+            active = set()
+            _LAYERS_LOOKUP_STATE.active = active
+        cid = id(container)
+        if cid in active:
+            return None
+        active.add(cid)
+        try:
+            layers = getattr(container, "layers")
+        except (AttributeError, KeyError):
+            return None
+        finally:
+            active.discard(cid)
+    return layers if isinstance(layers, collections.abc.MutableMapping) else None
 
 
 def _layer_children(container):
@@ -231,12 +269,13 @@ class Sequential(jt.Module):
         return self
 
     def add_module(self, name, mod):
+        key = str(name)
         if mod is None:
-            self.layers[str(name)] = None
+            self.layers[key] = None
             return
         assert callable(mod), f"Module <{type(mod)}> is not callable"
         assert not isinstance(mod, type), "Module is not a type"
-        self.layers[str(name)] = mod
+        self.layers[key] = mod
 
     def __len__(self):
         return len(self.layers)
@@ -247,25 +286,83 @@ class Sequential(jt.Module):
 
     @property
     def _modules(self):
-        return self.layers
+        layers = self.layers
+        self.__dict__["_modules"] = layers
+        return layers
 
     @_modules.setter
     def _modules(self, value):
         self.layers = value
-        self.__dict__["_modules"] = value
+        synced = _sequential_layers_map(self)
+        self.__dict__["_modules"] = value if synced is None else synced
 
     def __setattr__(self, key, value) -> None:
-        if isinstance(key, str) and key.isdigit():
-            if int(key) < len(self.layers):
-                self.add_module(key, value)
-            else:
-                super().__setattr__(key, value)
-        else:
+        if getattr(type(self), "_nn_frontend_owner", None) is not None:
             super().__setattr__(key, value)
+            return
+        sync_modules = False
+        if isinstance(key, str):
+            is_mapping = (
+                isinstance(value, collections.abc.MutableMapping)
+                and not isinstance(value, jt.Module)
+            )
+            if key == "layers" and is_mapping:
+                sync_modules = True
+            elif (
+                key not in _RESERVED_SEQUENTIAL_ATTRS
+                and not _is_data_descriptor(type(self), key)
+            ):
+                layers = _sequential_layers_map(self)
+                if layers is not None:
+                    if is_mapping and self.__dict__.get(key) is layers:
+                        sync_modules = True
+                    elif key in layers:
+                        self.add_module(key, value)
+                        return
+        super().__setattr__(key, value)
+        if sync_modules:
+            synced = _sequential_layers_map(self)
+            if synced is not None:
+                self.__dict__["_modules"] = synced
+
+    def __delattr__(self, key) -> None:
+        if isinstance(key, str):
+            if key == "layers":
+                layers = _sequential_layers_map(self)
+                if layers is not None and "layers" in layers:
+                    del layers["layers"]
+                    return
+                if getattr(type(self), "_nn_frontend_owner", None) is not None:
+                    raise AttributeError(
+                        f"'{type(self).__name__}' object has no attribute 'layers'"
+                    )
+                super().__delattr__(key)
+                return
+            if not _is_data_descriptor(type(self), key):
+                layers = _sequential_layers_map(self)
+                if layers is not None and key in layers:
+                    attrs = self.__dict__
+                    if (
+                        key in attrs
+                        and attrs[key] is not layers
+                        and (
+                            key in attrs.get("_buffer_names", ())
+                            or key in attrs.get("_parameter_names", ())
+                            or key in attrs.get("_non_parameter_names", ())
+                        )
+                    ):
+                        super().__delattr__(key)
+                        attrs.get("_parameter_names", set()).discard(key)
+                        attrs.get("_non_parameter_names", set()).discard(key)
+                    del layers[key]
+                    return
+        super().__delattr__(key)
 
     def __getattr__(self, key):
-        if "layers" in self.__dict__ and key in self.__dict__["layers"]:
-            return self.__dict__["layers"][key]
+        if isinstance(key, str) and key not in _RESERVED_SEQUENTIAL_ATTRS:
+            layers = _sequential_layers_map(self)
+            if layers is not None and key in layers:
+                return layers[key]
         return super().__getattr__(key)
 
 
