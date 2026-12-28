@@ -27,6 +27,7 @@ from .attention import (
     varlen_scaled_dot_product_attention,
 )
 from .fused_moe import fused_moe
+from .hadamard import hadamard_transform
 from .paged_attention import paged_attention, reshape_and_cache
 from .serving_ops import (
     dual_rms_norm,
