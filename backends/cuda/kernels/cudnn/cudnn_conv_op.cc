@@ -15,37 +15,13 @@
 #include "core/executor.h"
 #include "ops/op_register.h"
 
+#include "ops/conv2d_layout.h"
+
 using namespace std;
 
 namespace jittor {
 
-static inline int findc(const char* format, const char& c) {
-    if (c==format[0]) return 0;
-    if (c==format[1]) return 1;
-    if (c==format[2]) return 2;
-    USER_CHECKop(c,==,format[3]) << "Not a valid format" << format << c;
-    return 3;
-}
-
 #ifndef JIT
-
-static inline void get_shape(Var* x, const char* f, const string& format, int& a, int& b, int &c, int& d) {
-    auto& shape = x->shape;
-    a = shape[findc(format.c_str(), f[0])];
-    b = shape[findc(format.c_str(), f[1])];
-    c = shape[findc(format.c_str(), f[2])];
-    d = shape[findc(format.c_str(), f[3])];
-}
-
-static inline void set_shape(Var* x, const char* f, const string& format, int a, int b, int c, int d) {
-    int64 shape[4];
-    shape[findc(format.c_str(), f[0])] = a;
-    shape[findc(format.c_str(), f[1])] = b;
-    shape[findc(format.c_str(), f[2])] = c;
-    shape[findc(format.c_str(), f[3])] = d;
-    x->set_shape(NanoVector(
-        shape[0], shape[1], shape[2], shape[3]));
-}
 
 static auto make_conv = op_constructor<VarPtr, Var*, Var*, int, int, int, int, int, int, int, string, string, string>("cudnn_conv");
 
@@ -85,14 +61,13 @@ CudnnConvOp::CudnnConvOp(Var* x, Var* w, int strideh, int stridew, int paddingh,
 void CudnnConvOp::infer_shape() {
     USER_CHECKop(x->shape.size(),==,4);
     USER_CHECKop(w->shape.size(),==,4);
-    int xn, xc, xh, xw, wh, ww, wci, wco, yn, yc, yh, yw;
-    get_shape(x, "abcd", xformat, xn, xc, xh, xw);
-    get_shape(w, "oihw", wformat, wco, wci, wh, ww);
+    const auto input = conv2d::activation(xformat).read(x);
+    const auto weight = conv2d::filter(wformat).read(w);
+    const auto wci = weight[1], xc = input[1];
     USER_CHECKop(wci * groups,==,xc);
-    yn = xn, yc = wco;
-    yh = (xh+paddingh*2-wh*dilationh+dilationh-1)/strideh+1;
-    yw = (xw+paddingw*2-ww*dilationw+dilationw-1)/stridew+1;
-    set_shape(y, "abcd", yformat, yn, yc, yh, yw);
+    const auto height = conv2d::output_size(input[2], weight[2], strideh, paddingh, dilationh);
+    const auto width = conv2d::output_size(input[3], weight[3], stridew, paddingw, dilationw);
+    conv2d::activation(yformat).write(y, {input[0], weight[0], height, width});
 }
 
 void CudnnConvOp::jit_prepare(JK& jk) {
@@ -106,17 +81,12 @@ void CudnnConvOp::jit_prepare(JK& jk) {
 static auto make_backwardx = op_constructor<VarPtr, Var*, Var*, int, int, int, int, int, int, int, int, int, string, string, string>("cudnn_conv_backward_x");
 static auto make_backwardw = op_constructor<VarPtr, Var*, Var*, int, int, int, int, int, int, int, int, int, string, string, string>("cudnn_conv_backward_w");
 VarPtr CudnnConvOp::grad(Var* out, Var* dout, Var* v, int v_index) {
-    int xn, xc, xh, xw, wh, ww, wci, wco;
-    // Read the spatial sizes through the layout strings ("abcd" is NCHW,
-    // "acdb" NHWC; "oihw"/"ohwi" for the filter), as infer_shape does.
-    // Comparing against a layout name the op never receives handed the
-    // backward ops NHWC positions for an NCHW input.
-    get_shape(x, "abcd", xformat, xn, xc, xh, xw);
-    get_shape(w, "oihw", wformat, wco, wci, wh, ww);
+    const auto input = conv2d::activation(xformat).read(x);
+    const auto weight = conv2d::filter(wformat).read(w);
     if (v_index == 0) {
-        return make_backwardx(w, dout, xh, xw, strideh, stridew, paddingh, paddingw, dilationh, dilationw, groups, xformat, wformat, yformat);
+        return make_backwardx(w, dout, input[2], input[3], strideh, stridew, paddingh, paddingw, dilationh, dilationw, groups, xformat, wformat, yformat);
     } else {
-        return make_backwardw(x, dout, wh, ww, strideh, stridew, paddingh, paddingw, dilationh, dilationw, groups, xformat, wformat, yformat);
+        return make_backwardw(x, dout, weight[2], weight[3], strideh, stridew, paddingh, paddingw, dilationh, dilationw, groups, xformat, wformat, yformat);
     }
 }
 
@@ -140,25 +110,25 @@ void CudnnConvOp::jit_run() {
     // seven Sets and four Destroys per call, for a path that never looks at
     // them. They are built further down, only when the fallback needs them.
     int dimX[] = {
-        (int)x->shape[findc("@XFORMAT", 'a')], // n
-        (int)x->shape[findc("@XFORMAT", 'b')], // c
-        (int)x->shape[findc("@XFORMAT", 'c')], // h
-        (int)x->shape[findc("@XFORMAT", 'd')], // w
+        (int)x->shape[conv2d::axis("@XFORMAT", 'a')], // n
+        (int)x->shape[conv2d::axis("@XFORMAT", 'b')], // c
+        (int)x->shape[conv2d::axis("@XFORMAT", 'c')], // h
+        (int)x->shape[conv2d::axis("@XFORMAT", 'd')], // w
     };
     int _strideX[] = {0,0,0,1};
     for (int i=2; i>=0; i--) _strideX[i] = _strideX[i+1] * x->shape[i+1];
     int strideX[] = {
-        _strideX[findc("@XFORMAT", 'a')], // n
-        _strideX[findc("@XFORMAT", 'b')], // c
-        _strideX[findc("@XFORMAT", 'c')], // h
-        _strideX[findc("@XFORMAT", 'd')], // w
+        _strideX[conv2d::axis("@XFORMAT", 'a')], // n
+        _strideX[conv2d::axis("@XFORMAT", 'b')], // c
+        _strideX[conv2d::axis("@XFORMAT", 'c')], // h
+        _strideX[conv2d::axis("@XFORMAT", 'd')], // w
     };
     auto ws = w->shape;
     // cuDNN takes filter dimensions in KCRS order whatever the memory layout;
     // read them through the layout string, as infer_shape does.
     int dimW[] = {
-        (int)ws[findc("@WFORMAT", 'o')], (int)ws[findc("@WFORMAT", 'i')],
-        (int)ws[findc("@WFORMAT", 'h')], (int)ws[findc("@WFORMAT", 'w')],
+        (int)ws[conv2d::axis("@WFORMAT", 'o')], (int)ws[conv2d::axis("@WFORMAT", 'i')],
+        (int)ws[conv2d::axis("@WFORMAT", 'h')], (int)ws[conv2d::axis("@WFORMAT", 'w')],
     };
     // cudnn only support this two format
     // https://docs.nvidia.com/deeplearning/sdk/cudnn-api/index.html#cudnnSetFilterNdDescriptor
@@ -194,18 +164,18 @@ void CudnnConvOp::jit_run() {
         << "mathType=" >> cudnn_math_type_name(conv_math_key);
 
     int dimY[] = {
-        (int)y->shape[findc("@YFORMAT", 'a')], // n
-        (int)y->shape[findc("@YFORMAT", 'b')], // c
-        (int)y->shape[findc("@YFORMAT", 'c')], // h
-        (int)y->shape[findc("@YFORMAT", 'd')], // w
+        (int)y->shape[conv2d::axis("@YFORMAT", 'a')], // n
+        (int)y->shape[conv2d::axis("@YFORMAT", 'b')], // c
+        (int)y->shape[conv2d::axis("@YFORMAT", 'c')], // h
+        (int)y->shape[conv2d::axis("@YFORMAT", 'd')], // w
     };
     int _strideY[] = {0,0,0,1};
     for (int i=2; i>=0; i--) _strideY[i] = _strideY[i+1] * y->shape[i+1];
     int strideY[] = {
-        _strideY[findc("@YFORMAT", 'a')], // n
-        _strideY[findc("@YFORMAT", 'b')], // c
-        _strideY[findc("@YFORMAT", 'c')], // h
-        _strideY[findc("@YFORMAT", 'd')], // w
+        _strideY[conv2d::axis("@YFORMAT", 'a')], // n
+        _strideY[conv2d::axis("@YFORMAT", 'b')], // c
+        _strideY[conv2d::axis("@YFORMAT", 'c')], // h
+        _strideY[conv2d::axis("@YFORMAT", 'd')], // w
     };
 
 #ifndef IS_ROCM

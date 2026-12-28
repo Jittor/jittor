@@ -1,5 +1,5 @@
 #include "onednn_runtime.h"
-#include "core/var.h"
+#include "ops/conv2d_layout.h"
 #include <dnnl.hpp>
 #include <dnnl_version.h>
 #include <list>
@@ -208,11 +208,9 @@ OneDnnConvSpec onednn_conv_spec(int kind, Var* x, Var* w, Var* y,
     OneDnnConvSpec spec;
     spec.kind=kind; spec.stride={sh,sw}; spec.padding={ph,pw}; spec.dilation={dh,dw};
     spec.groups=groups; spec.xformat=xf; spec.wformat=wf; spec.yformat=yf;
-    for (int i=0; i<4; ++i) {
-        spec.source[i]=x->shape[xf.find("abcd"[i])];
-        spec.weights[i]=w->shape[wf.find("oihw"[i])];
-        spec.destination[i]=y->shape[yf.find("abcd"[i])];
-    }
+    spec.source = conv2d::activation(xf).read(x);
+    spec.weights = conv2d::filter(wf).read(w);
+    spec.destination = conv2d::activation(yf).read(y);
     return spec;
 }
 void onednn_conv_execute(const OneDnnConvSpec& spec, void* x, void* w, void* y) {
