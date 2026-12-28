@@ -4,13 +4,12 @@ Each exported operation is a stable module object. Its implementation remains
 the native backend's function, executed under the frontend's result-type and
 autograd policy. Native-only utilities are not exposed through missing reads.
 """
-import functools
 from typing import Any
 from .api_delegates import bind_delegates
 from .context import get_install_context
 from .frontend import tensor_frontend, check_meta_binary_devices
 from . import frontend as _frontend
-from .fidelity import Fidelity, register_fidelity
+from .fidelity import Fidelity, refresh_native_bindings, register_fidelity
 from ..diagnostics import swallowed
 from .amp import _preserve_autocast_arithmetic, _cuda_autocast_fp32_input
 
@@ -497,6 +496,7 @@ def install(context):
     # its C++ descriptors again. A view would call itself as its fallback.
     if not target._sealed:
         _install_cpp_fast_dispatch(context, target)
+        refresh_native_bindings(context)
     # Version identity must not fall through to the backend after publication.
     reported_version = vars(target).get("__version__", getattr(target, "__jittor_version__", ""))
     target.__version__ = _TorchVersion(reported_version)
@@ -517,42 +517,11 @@ def _install_cpp_fast_dispatch(context, target):
     from .amp import _autocast_state
     autocast_order = _autocast_state.order
 
-    _plain_types = {tensor_type, jt.Var, int, float, bool, str, type(None)}
+    from .wrapper_subclass import wrap_torch_function_fallback
+
+    plain_types = {tensor_type, jt.Var, int, float, bool, str, type(None)}
     if param_type is not None:
-        _plain_types.add(param_type)
-
-    def _has_non_plain(args, kwargs, _plain=_plain_types):
-        for a in args:
-            t = type(a)
-            if t not in _plain:
-                if t is tuple or t is list:
-                    for e in a:
-                        if type(e) not in _plain:
-                            return True
-                else:
-                    return True
-        if kwargs:
-            for v in kwargs.values():
-                t = type(v)
-                if t not in _plain:
-                    if t is tuple or t is list:
-                        for e in v:
-                            if type(e) not in _plain:
-                                return True
-                    else:
-                        return True
-        return False
-
-    def _wrap_fallback_with_tf(pub_ref, orig_fn):
-        @functools.wraps(orig_fn)
-        def _tf_fallback(*args, **kwargs):
-            if _has_non_plain(args, kwargs):
-                from .wrapper_subclass import dispatch_torch_function
-                handled, res = dispatch_torch_function(pub_ref[0], args, kwargs)
-                if handled:
-                    return res
-            return orig_fn(*args, **kwargs)
-        return _tf_fallback
+        plain_types.add(param_type)
 
     def _sole_cuda_impl(op_name):
         try:
@@ -574,7 +543,7 @@ def _install_cpp_fast_dispatch(context, target):
             if callable(_orig_v):
                 _ref = [_orig_v]
                 _view_pub_refs[_vname] = _ref
-                setattr(tensor_type, _vname, _wrap_fallback_with_tf(_ref, _orig_v))
+                setattr(tensor_type, _vname, wrap_torch_function_fallback(_ref, _orig_v, plain_types))
         from jittor.ops.tensor_protocol import contiguous as native_contiguous
         install_views(tensor_type, param_type, vars(jt), native_contiguous)
         for _vname, _ref in _view_pub_refs.items():
@@ -601,7 +570,7 @@ def _install_cpp_fast_dispatch(context, target):
     if make_tmm is not None and hasattr(tensor_type, "__matmul__"):
         orig_tmm = getattr(tensor_type, "__matmul__")
         tmm_ref = [orig_tmm]
-        tmm_fb = _wrap_fallback_with_tf(tmm_ref, orig_tmm)
+        tmm_fb = wrap_torch_function_fallback(tmm_ref, orig_tmm, plain_types)
         wrapped_tmm = make_tmm(
             tmm_fb, tensor_type, param_type, autocast_order, cublas_mm, cublas_bmm
         )
@@ -621,12 +590,15 @@ def _install_cpp_fast_dispatch(context, target):
         if builder is not None and callable(orig):
             if need_tf:
                 pub_ref = [orig]
-                fb = _wrap_fallback_with_tf(pub_ref, orig)
+                fb = wrap_torch_function_fallback(pub_ref, orig, plain_types)
                 wrapped = builder(fb, tensor_type, param_type, autocast_order)
                 pub_ref[0] = wrapped
             else:
                 wrapped = builder(orig, tensor_type, param_type, autocast_order)
             setattr(target, attr_name, wrapped)
+            # Rebinding a family must retain this installation's public
+            # object and its __torch_function__ dispatch.
+            context.state.setdefault("published_torch_functions", {})[attr_name] = wrapped
             if attr_name == "clamp" and hasattr(target, "clip"):
                 setattr(target, "clip", wrapped)
 
@@ -782,7 +754,7 @@ def _install_cpp_fast_dispatch(context, target):
                 orig_f = getattr(F, fname, None)
                 if callable(orig_f):
                     f_ref = [orig_f]
-                    f_fb = _wrap_fallback_with_tf(f_ref, orig_f)
+                    f_fb = wrap_torch_function_fallback(f_ref, orig_f, plain_types)
                     wrapped_f = make_fn(fname, f_fb, tensor_type, param_type,
                                         autocast_order, extra)
                     f_ref[0] = wrapped_f

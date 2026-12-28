@@ -3342,28 +3342,20 @@ PyObject* make_fast_grad_mode(PyObject* fallback, int mode) {
         return nullptr;
     }
     static PyMethodDef defs[3] = {
-        {"no_grad", reinterpret_cast<PyCFunction>(fast_grad_mode_call),
+        {"no_grad", reinterpret_cast<PyCFunction>(compat_fast_detail::PublicDispatch::invoke<fast_grad_mode_call>),
          METH_FASTCALL | METH_KEYWORDS,
          "no_grad($self, /, func=None)\n--\n\nContext-manager that disables gradient calculation."},
-        {"enable_grad", reinterpret_cast<PyCFunction>(fast_grad_mode_call),
+        {"enable_grad", reinterpret_cast<PyCFunction>(compat_fast_detail::PublicDispatch::invoke<fast_grad_mode_call>),
          METH_FASTCALL | METH_KEYWORDS,
          "enable_grad($self, /, func=None)\n--\n\nContext-manager that enables gradient calculation."},
-        {"inference_mode", reinterpret_cast<PyCFunction>(fast_grad_mode_call),
+        {"inference_mode", reinterpret_cast<PyCFunction>(compat_fast_detail::PublicDispatch::invoke<fast_grad_mode_call>),
          METH_FASTCALL | METH_KEYWORDS,
          "inference_mode($self, /, mode=True)\n--\n\nContext-manager that enables or disables inference mode."},
     };
     int idx = (mode >= 0 && mode <= 2) ? mode : 0;
     PyObjHolder mode_obj(PyLong_FromLong(idx));
     PyObjHolder state(PyTuple_Pack(2, fallback, mode_obj.obj));
-    if (!state.obj) return nullptr;
-    PyObject* owner = PyObject_GetAttrString(fallback, "__module__");
-    if (!owner) {
-        PyErr_Clear();
-        owner = Py_None;
-        Py_INCREF(owner);
-    }
-    PyObjHolder owner_hold(owner);
-    return PyCFunction_NewEx(&defs[idx], state.obj, owner_hold.obj);
+    return compat_fast_detail::PublicDispatch::bind(&defs[idx], state.obj, "torch");
 }
 
 bool is_inference_mode_enabled() {

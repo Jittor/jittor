@@ -4,6 +4,7 @@ from __future__ import absolute_import
 
 from dataclasses import dataclass
 from enum import Enum
+from types import BuiltinFunctionType, MethodDescriptorType
 from typing import Dict, Iterable
 from ..transaction import current_transaction, _MISSING
 
@@ -62,6 +63,27 @@ def register_api_bindings(namespace, prefix, names, level, detail):
         previous = _REGISTRY.get(api)
         if previous is None or previous.implementation is not implementation:
             register_fidelity(api, implementation, level, detail)
+
+
+def refresh_native_bindings(context):
+    """Preserve each recorded contract when its frontend gains a native owner."""
+    torch = context.target_namespace
+    nn = vars(torch).get("nn")
+    for prefix, namespace in (
+        ("torch", torch),
+        ("torch.Tensor", context.state.get("Var")),
+        ("torch.autograd", vars(torch).get("autograd")),
+        ("torch.nn", nn),
+        ("torch.nn.functional", getattr(nn, "functional", None)),
+    ):
+        if namespace is None:
+            continue
+        for name, implementation in vars(namespace).items():
+            if not isinstance(implementation, (BuiltinFunctionType, MethodDescriptorType)):
+                continue
+            previous = _REGISTRY.get(prefix + "." + name)
+            if previous is not None and previous.implementation is not implementation:
+                register_fidelity(previous.api, implementation, previous.level, previous.detail)
 
 
 def fidelity_of(api):

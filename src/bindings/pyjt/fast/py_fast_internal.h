@@ -72,6 +72,54 @@ extern PyObject* eager_tensor_type;
 void maybe_install_eager_mean();
 #endif
 
+// CPython derives a builtin's qualified name and pickle reducer from
+// __self__. A tuple makes it look like a method named "tuple.cat" and
+// serializes the private fallback closure. Give each installation its own
+// module state instead. Its only strong reference participates in cyclic GC.
+struct PublicDispatch {
+    PyObject* state;
+
+    static PublicDispatch* get(PyObject* module) {
+        return static_cast<PublicDispatch*>(PyModule_GetState(module));
+    }
+    static int traverse(PyObject* module, visitproc visit, void* arg) {
+        if (auto* slot = get(module)) Py_VISIT(slot->state);
+        return 0;
+    }
+    static int clear(PyObject* module) {
+        if (auto* slot = get(module)) Py_CLEAR(slot->state);
+        return 0;
+    }
+    static void release(void* module) {
+        clear(static_cast<PyObject*>(module));
+    }
+
+    static PyObject* bind(PyMethodDef* method, PyObject* state, const char* path) {
+        if (!state) return nullptr;
+        static PyModuleDef definition = {
+            PyModuleDef_HEAD_INIT, "jittor_core._dispatch", nullptr, sizeof(PublicDispatch),
+            nullptr, nullptr, traverse, clear, release
+        };
+        PyObjHolder module(PyModule_Create(&definition));
+        if (!module.obj) return nullptr;
+        PyObjHolder name(PyUnicode_FromString(path));
+        if (!name.obj) return nullptr;
+        Py_INCREF(state);
+        get(module.obj)->state = state;
+        return PyCFunction_NewEx(method, module.obj, name.obj);
+    }
+
+    template<PyObject* (*Call)(PyObject*, PyObject* const*, Py_ssize_t, PyObject*)>
+    static PyObject* invoke(PyObject* module, PyObject* const* args, Py_ssize_t n, PyObject* kw) {
+        auto* slot = get(module);
+        if (!slot || !slot->state) {
+            PyErr_SetString(PyExc_RuntimeError, "cleared Torch dispatch state");
+            return nullptr;
+        }
+        return Call(slot->state, args, n, kw);
+    }
+};
+
 // Shared helpers across fast modules
 extern PyObject* eager_param_type;
 bool extract_pending_host_f32(Var* v, float& out_f32);

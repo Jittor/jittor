@@ -5,6 +5,7 @@ subclasses on first construction, leaving plain ``torch.Tensor``, ``jt.Var``,
 and ``nn.Parameter`` fast paths untouched.
 """
 from copy import deepcopy as _deepcopy
+from functools import wraps
 import operator as _operator
 import threading
 
@@ -174,6 +175,32 @@ def _bind_linear_args(args, kwargs):
         return input, weight, bias
 
     return linear(*args, **kwargs)
+
+
+def _has_non_plain_argument(values, plain_types):
+    for value in values:
+        kind = type(value)
+        if kind in plain_types:
+            continue
+        if kind is not tuple and kind is not list:
+            return True
+        for item in value:
+            if type(item) not in plain_types:
+                return True
+    return False
+
+
+def wrap_torch_function_fallback(public_ref, original, plain_types):
+    """Route a native miss through the final public function exactly once."""
+    @wraps(original)
+    def dispatch(*args, **kwargs):
+        if (_has_non_plain_argument(args, plain_types)
+                or (kwargs and _has_non_plain_argument(kwargs.values(), plain_types))):
+            handled, result = dispatch_torch_function(public_ref[0], args, kwargs)
+            if handled:
+                return result
+        return original(*args, **kwargs)
+    return dispatch
 
 
 def dispatch_linear_fallback(public_fn, fallback, args, kwargs):

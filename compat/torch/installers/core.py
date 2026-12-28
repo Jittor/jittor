@@ -5,6 +5,7 @@ changing the compatibility semantics.
 """
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 
+from collections.abc import Mapping as _Mapping
 from functools import lru_cache
 from importlib import import_module as _import_module
 from typing import List, Tuple, Union
@@ -1479,7 +1480,7 @@ class _ForkRng:
         return False
 
 
-_MISC_BINDINGS = {
+_MISC_DEFAULTS = {
     "manual_seed": manual_seed,
     "initial_seed": initial_seed,
     "seed": seed,
@@ -1567,7 +1568,30 @@ _MISC_DETAILS = {
     "empty_strided": "contiguous allocation; the requested strides are not honored",
     "set_printoptions": "delegates precision, threshold, edgeitems, linewidth, profile, and sci_mode to NumPy print options",
 }
-for _name, _implementation in _MISC_BINDINGS.items():
+
+
+class _MiscBindings(_Mapping):
+    """The published family, including native replacements in this installation."""
+
+    def __iter__(self):
+        return iter(_MISC_DEFAULTS)
+
+    def __len__(self):
+        return len(_MISC_DEFAULTS)
+
+    def __getitem__(self, name):
+        return self.resolve(name, get_install_context(jt, required=False))
+
+    @staticmethod
+    def resolve(name, ctx):
+        default = _MISC_DEFAULTS[name]
+        if ctx is None:
+            return default
+        return ctx.state.get("published_torch_functions", {}).get(name, default)
+
+
+_MISC_BINDINGS = _MiscBindings()
+for _name, _implementation in _MISC_DEFAULTS.items():
     _level = (
         Fidelity.UNIMPLEMENTED
         if _name == "use_deterministic_algorithms"
@@ -1647,11 +1671,11 @@ def install_misc(ctx):
         random = modules["torch.random"] = _RandomModule("torch.random")
     for name in ("manual_seed", "initial_seed", "get_rng_state",
                  "set_rng_state", "fork_rng", "default_generator"):
-        setattr(random, name, _MISC_BINDINGS[name])
+        setattr(random, name, _MISC_DEFAULTS[name])
     random.seed = _torch_seed
     owner.random = random
-    for name, implementation in _MISC_BINDINGS.items():
-        setattr(owner, name, implementation)
+    for name in _MISC_BINDINGS:
+        setattr(owner, name, _MISC_BINDINGS.resolve(name, ctx))
     var_type.bincount = bincount
     owner.Tensor.bincount = bincount
     for name, implementation in (

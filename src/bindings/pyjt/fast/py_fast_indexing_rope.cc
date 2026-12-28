@@ -2817,14 +2817,11 @@ PyObject* make_fast_unbind(PyObject* fallback, PyObject* tensor_type, PyObject* 
             "expected a callable fallback, a Var type and a callable split or None");
         return nullptr;
     }
-    static PyMethodDef def = {"unbind", reinterpret_cast<PyCFunction>(fast_unbind_cfunc),
+    static PyMethodDef def = {"unbind", reinterpret_cast<PyCFunction>(compat_fast_detail::PublicDispatch::invoke<fast_unbind_cfunc>),
         METH_FASTCALL | METH_KEYWORDS,
         "unbind($self, /, input, dim=0)\n--\n\nReturn views with one axis removed."};
     PyObjHolder state(PyTuple_Pack(3, fallback, tensor_type, split));
-    if (!state.obj) return nullptr;
-    PyObjHolder owner(PyObject_GetAttrString(fallback, "__module__"));
-    if (!owner.obj) return nullptr;
-    return PyCFunction_NewEx(&def, state.obj, owner.obj);
+    return compat_fast_detail::PublicDispatch::bind(&def, state.obj, "torch");
 }
 
 PyObject* make_fast_chunk(PyObject* fallback, PyObject* tensor_type, PyObject* param_type) {
