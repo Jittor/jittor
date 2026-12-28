@@ -10,13 +10,6 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _fallback_count():
-    fn = getattr(jt.core, "backend_fallback_count", None)
-    if fn is None:
-        fn = getattr(jt, "backend_fallback_count", None)
-    return int(fn()) if callable(fn) else 0
-
-
 def _ref_scatter_np(x_np, dim, idx_np, src_val, is_add):
     out = x_np.copy()
     it = np.nditer(idx_np, flags=["multi_index"])
@@ -69,7 +62,7 @@ def test_scalar_scatter_strided_fwd_no_sigsegv_and_parity(dtype, reduce):
         assert not idx_t._storage_is_contiguous()
 
         val = True if dtype == torch.bool else (3 if dtype in (torch.int32, torch.int64) else 1.5)
-        fb0 = _fallback_count()
+        fb0 = int(jt.core.backend_fallback_count())
         if reduce == "void":
             y = x_strided.scatter(1, idx_t, val)
             y_ip = x_strided.clone()
@@ -79,7 +72,7 @@ def test_scalar_scatter_strided_fwd_no_sigsegv_and_parity(dtype, reduce):
             y_ip = x_strided.clone()
             y_ip.scatter_(1, idx_t, val, reduce="add")
         jt.sync_all()
-        assert _fallback_count() == fb0
+        assert int(jt.core.backend_fallback_count()) == fb0
 
         x_ref = x_strided.float().cpu().numpy() if dtype == torch.bfloat16 else x_strided.cpu().numpy()
         val_ref = float(val) if dtype in (torch.float32, torch.float16, torch.bfloat16) else val
@@ -328,14 +321,14 @@ def test_moe_1d_broadcast_gather_and_scatter_add_fwd_bwd(dtype):
         idx_exp = idx_1d[:, None].expand(M, D)
         assert not idx_exp._storage_is_contiguous()
 
-        fb0 = _fallback_count()
+        fb0 = int(jt.core.backend_fallback_count())
         gathered = x.gather(0, idx_exp)
         combined = torch.zeros((T, D), device="cuda", dtype=dtype)
         out = combined.scatter_add(0, idx_exp, gathered * src)
         loss = (out * torch.tensor(w_np, device="cuda", dtype=dtype)).sum()
         gx, gsrc = torch.autograd.grad(loss, (x, src))
         jt.sync_all()
-        assert _fallback_count() == fb0
+        assert int(jt.core.backend_fallback_count()) == fb0
 
         # FP64 reference
         x_f = x.detach().float().cpu().numpy().astype(np.float64)
@@ -380,10 +373,10 @@ def test_row_broadcast_masked_select_parity(dtype, E, N):
             assert not x_bcast._storage_is_contiguous()
         mask = torch.tensor(mask_np, device="cuda", dtype=torch.bool)
 
-        fb0 = _fallback_count()
+        fb0 = int(jt.core.backend_fallback_count())
         got = torch.masked_select(x_bcast, mask)
         jt.sync_all()
-        assert _fallback_count() == fb0
+        assert int(jt.core.backend_fallback_count()) == fb0
 
         row_ref = row_t.float().cpu().numpy() if dtype == torch.bfloat16 else row_t.cpu().numpy()
         want = np.broadcast_to(row_ref, (E, N))[mask_np]
@@ -453,10 +446,10 @@ def test_warp_topk_small_k_parity_and_tie_breaking(dtype, largest, w, k):
             x_np[2, 3] = 0.5
 
         x = torch.tensor(x_np, device="cuda", dtype=dtype)
-        fb0 = _fallback_count()
+        fb0 = int(jt.core.backend_fallback_count())
         vals, idxs = torch.topk(x, k, dim=-1, largest=largest, sorted=True)
         jt.sync_all()
-        assert _fallback_count() == fb0
+        assert int(jt.core.backend_fallback_count()) == fb0
 
         xf = x.float().cpu().numpy()
         v_np = vals.float().cpu().numpy()
@@ -510,7 +503,7 @@ def test_moe_scatter_gather_topk_cuda_graph_step_capture(dtype):
             comb = dst.scatter_add(0, tidx_exp, gath)
             return comb.sum() + mask.sum() + top_v.sum()
 
-        fb0 = _fallback_count()
+        fb0 = int(jt.core.backend_fallback_count())
         got = []
         want = []
         for step in range(7):
@@ -530,7 +523,7 @@ def test_moe_scatter_gather_topk_cuda_graph_step_capture(dtype):
             np.add.at(comb_ref, tok_idx_np, hf[tok_idx_np])
             want.append(float(comb_ref.sum()) + float(T * K) + top_sum)
 
-        assert _fallback_count() == fb0
+        assert int(jt.core.backend_fallback_count()) == fb0
         assert moe_step.stats["replayed"] > 0, f"Expected replay, stats={moe_step.stats}"
         assert moe_step.stats["graph"] > 0, (
             f"Expected CUDA Graph capture/replay, stats={moe_step.stats} "

@@ -10,7 +10,7 @@ from pathlib import Path
 import jittor as jt
 
 from ._code import canonical_dtype_name
-from .._soc import optional_aclnn_available, soc_name
+from .._soc import optional_aclnn_pair_available, soc_name
 from ...inference import fp8_e4m3_to_bf16
 
 _ASCENDC_DIR = Path(__file__).resolve().parent.parent / "ascendc"
@@ -375,25 +375,18 @@ _MOE_GATED_SRC = r"""
 """
 
 
-def _moe_op_pair_available(op_name: str) -> bool:
-    return (
-        optional_aclnn_available(f"{op_name}GetWorkspaceSize")
-        and optional_aclnn_available(op_name)
-    )
-
-
 def has_acl_moe() -> bool:
     """Return whether Ascend 910B CANN MoE BF16_NZ operators are available."""
     if not getattr(jt.compiler, "has_acl", False):
         return False
     return (
         soc_name().startswith("Ascend910B")
-        and _moe_op_pair_available("aclnnMoeGatingTopKSoftmaxV2")
-        and _moe_op_pair_available("aclnnMoeInitRoutingV2")
-        and _moe_op_pair_available("aclnnGroupedMatmulWeightNz")
-        and _moe_op_pair_available("aclnnSwiGlu")
-        and _moe_op_pair_available("aclnnMoeTokenUnpermute")
-        and _moe_op_pair_available("aclnnCast")
+        and optional_aclnn_pair_available("aclnnMoeGatingTopKSoftmaxV2")
+        and optional_aclnn_pair_available("aclnnMoeInitRoutingV2")
+        and optional_aclnn_pair_available("aclnnGroupedMatmulWeightNz")
+        and optional_aclnn_pair_available("aclnnSwiGlu")
+        and optional_aclnn_pair_available("aclnnMoeTokenUnpermute")
+        and optional_aclnn_pair_available("aclnnCast")
     )
 
 
@@ -403,12 +396,12 @@ def has_acl_moe_w8a8() -> bool:
         return False
     return (
         soc_name().startswith("Ascend910B")
-        and _moe_op_pair_available("aclnnMoeGatingTopKSoftmaxV2")
-        and _moe_op_pair_available("aclnnMoeInitRoutingQuantV2")
-        and _moe_op_pair_available("aclnnGroupedMatmulSwigluQuantWeightNZ")
-        and _moe_op_pair_available("aclnnGroupedMatmulWeightNz")
-        and _moe_op_pair_available("aclnnMoeTokenUnpermute")
-        and _moe_op_pair_available("aclnnCast")
+        and optional_aclnn_pair_available("aclnnMoeGatingTopKSoftmaxV2")
+        and optional_aclnn_pair_available("aclnnMoeInitRoutingQuantV2")
+        and optional_aclnn_pair_available("aclnnGroupedMatmulSwigluQuantWeightNZ")
+        and optional_aclnn_pair_available("aclnnGroupedMatmulWeightNz")
+        and optional_aclnn_pair_available("aclnnMoeTokenUnpermute")
+        and optional_aclnn_pair_available("aclnnCast")
     )
 
 

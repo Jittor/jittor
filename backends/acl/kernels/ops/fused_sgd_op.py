@@ -33,9 +33,9 @@ def fused_sgd_acl(parameters, velocities, gradients, lr, momentum,
         and type(dampening) in (float, int)
     ):
         fast = _OPTIM_FUSED_SGD_ACL_FAST(
-            parameters,
-            velocities,
-            gradients,
+            parameters if type(parameters) is list else list(parameters),
+            velocities if type(velocities) is list else list(velocities),
+            gradients if type(gradients) is list else list(gradients),
             float(lr),
             float(momentum),
             float(weight_decay),

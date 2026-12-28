@@ -846,6 +846,10 @@ def _optimizer_update_many(targets, values):
     from jittor._runtime import step_capture
     if not _OPTIMIZER_WRITES[0] or step_capture.active():
         return False
+    if type(targets) is not list:
+        targets = list(targets)
+    if type(values) is not list:
+        values = list(values)
     writers = _owner.jt.core._try_optimizer_writers(
         targets, _optimizer_update, _BATCH_WRITE_PROTOCOL)
     if writers is None:

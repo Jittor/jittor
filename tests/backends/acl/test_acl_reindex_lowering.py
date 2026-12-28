@@ -426,8 +426,7 @@ def test_acl_reindex_reduce_scatter_maxmin_int32(op_name, pattern):
 def test_acl_reindex_unsupported_pattern_falls_back_cleanly():
     """Complex symbolic patterns (im2col i1+i2, overflow_conditions) still work via fallback."""
     _require_acl()
-    import subprocess
-    import sys
+    from _helpers.child_process import run_python_child
 
     code = """
 import numpy as np
@@ -446,5 +445,5 @@ with jt.flag_scope(use_cuda=1), jt.runtime.scope(backend_fallback="allow"):
     np.testing.assert_allclose(tri.numpy(), ref_tri, rtol=1e-5, atol=1e-5)
 print("FALLBACK_OK")
 """
-    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+    proc = run_python_child(["-c", code], check=True)
     assert "FALLBACK_OK" in proc.stdout

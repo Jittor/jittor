@@ -20,18 +20,11 @@ import math
 import jittor as jt
 
 from ._code import canonical_dtype_name
-from .._soc import optional_aclnn_available, soc_name
+from .._soc import optional_aclnn_pair_available, soc_name
 
 
 def _a512(n: int) -> int:
     return (n + 511) & ~511
-
-
-def _op_pair_available(op_name: str) -> bool:
-    return (
-        optional_aclnn_available(f"{op_name}GetWorkspaceSize")
-        and optional_aclnn_available(op_name)
-    )
 
 
 _QUANT_LINEAR_HDR = r"""
@@ -201,8 +194,8 @@ def has_acl_w8a8_linear() -> bool:
         return False
     return (
         soc_name().startswith("Ascend910B")
-        and _op_pair_available("aclnnDynamicQuant")
-        and _op_pair_available("aclnnQuantMatmulWeightNz")
+        and optional_aclnn_pair_available("aclnnDynamicQuant")
+        and optional_aclnn_pair_available("aclnnQuantMatmulWeightNz")
     )
 
 
@@ -212,7 +205,7 @@ def has_acl_w8a16_linear() -> bool:
         return False
     return (
         soc_name().startswith("Ascend910B")
-        and _op_pair_available("aclnnWeightQuantBatchMatmulV2")
+        and optional_aclnn_pair_available("aclnnWeightQuantBatchMatmulV2")
     )
 
 

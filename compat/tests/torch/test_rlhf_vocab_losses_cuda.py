@@ -11,13 +11,6 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _fallback_count():
-    fn = getattr(jt.core, "backend_fallback_count", None)
-    if fn is None:
-        fn = getattr(jt, "backend_fallback_count", None)
-    return int(fn()) if callable(fn) else 0
-
-
 def _ref_log_softmax_np(x_np):
     x64 = x_np.astype(np.float64)
     m = np.max(x64, axis=-1, keepdims=True)
@@ -44,7 +37,7 @@ def test_log_softmax_gather_fused_fwd_bwd_parity(dtype, tol_y, tol_g, k):
             idx_np[:, :, 1] = idx_np[:, :, 0]
         w_np = rng.standard_normal((B, S, k)).astype(np.float32)
 
-        fb0 = _fallback_count()
+        fb0 = int(jt.core.backend_fallback_count())
         x = torch.tensor(x_np, device="cuda", dtype=dtype).requires_grad_(True)
         idx = torch.tensor(idx_np, device="cuda", dtype=torch.long)
         w = torch.tensor(w_np, device="cuda", dtype=torch.float32)
@@ -56,7 +49,7 @@ def test_log_softmax_gather_fused_fwd_bwd_parity(dtype, tol_y, tol_g, k):
         assert g.device.type == "cuda"
         assert g.dtype == dtype
         jt.sync_all(True)
-        assert _fallback_count() == fb0
+        assert int(jt.core.backend_fallback_count()) == fb0
 
         # Analytic FP64 reference evaluated on quantized input values
         xq = x.detach().float().cpu().numpy().astype(np.float64)
@@ -797,13 +790,13 @@ def test_verl_strided_entropy_from_logits_fwd_bwd_parity(dtype, tol_y, tol_g, st
         if strided:
             assert not logits._storage_is_contiguous()
 
-        fb0 = _fallback_count()
+        fb0 = int(jt.core.backend_fallback_count())
         ent = _verl_entropy_from_logits(logits)
         assert ent.device.type == "cuda" and ent.dtype == dtype and ent.requires_grad
         g_base = torch.autograd.grad((ent.float() * w).sum(), (base,))[0]
         assert g_base.device.type == "cuda" and g_base.dtype == dtype
         jt.sync_all(True)
-        assert _fallback_count() == fb0
+        assert int(jt.core.backend_fallback_count()) == fb0
 
         # Exact FP64 analytical reference on quantized values
         xq = logits.detach().float().cpu().numpy().astype(np.float64)
@@ -1036,7 +1029,7 @@ def test_rlhf_vocab_losses_cuda_graph_step_capture_and_replay():
             g4 = lp.gather(-1, i4)
             return ent, g1, g4
 
-        fb0 = _fallback_count()
+        fb0 = int(jt.core.backend_fallback_count())
         ent_snaps = []
         g1_snaps = []
         g4_snaps = []
@@ -1067,7 +1060,7 @@ def test_rlhf_vocab_losses_cuda_graph_step_capture_and_replay():
             np.testing.assert_allclose(g1_got, g1_ref, rtol=2e-2, atol=5e-2)
             np.testing.assert_allclose(g4_got, g4_ref, rtol=2e-2, atol=5e-2)
 
-        assert _fallback_count() == fb0
+        assert int(jt.core.backend_fallback_count()) == fb0
         assert step_fn.stats["replayed"] > 0, f"Expected replay, stats={step_fn.stats}"
         assert step_fn.stats["graph"] > 0, (
             f"Expected CUDA Graph capture/replay, stats={step_fn.stats} "
