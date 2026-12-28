@@ -6,6 +6,10 @@
 
 namespace jittor {
 
+// @pyjt(_cuda_direct_launch_guard)
+PyObject* cuda_direct_launch_guard();
+
+
 // @pyjt(_make_plain_data_metadata)
 PyObject* make_plain_data_metadata(PyObject* types);
 // @pyjt(_plain_data_metadata)
