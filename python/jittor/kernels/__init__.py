@@ -483,6 +483,55 @@ def has_acl_moe():
     return _fn()
 
 
+def has_acl_moe_w8a8():
+    """Return whether Ascend 910B CANN MoE W8A8_NZ operators are available."""
+    from jittor.backends.acl.kernels.ops.moe_op import has_acl_moe_w8a8 as _fn
+    return _fn()
+
+
+def has_acl_w8a8_linear():
+    """Return whether Ascend 910B dynamic W8A8 FRACTAL_NZ linear ops are available."""
+    from jittor.backends.acl.kernels.ops.quant_linear_op import has_acl_w8a8_linear as _fn
+    return _fn()
+
+
+def has_acl_w8a16_linear():
+    """Return whether Ascend 910B W8A16 FRACTAL_NZ linear op is available."""
+    from jittor.backends.acl.kernels.ops.quant_linear_op import has_acl_w8a16_linear as _fn
+    return _fn()
+
+
+def acl_dynamic_quant(x):
+    """Per-token symmetric dynamic INT8 quantization via CANN ``aclnnDynamicQuant``."""
+    from jittor.backends.acl.kernels.ops.quant_linear_op import acl_dynamic_quant as _fn
+    return _fn(x)
+
+
+def acl_pack_linear_int8_nz(weight, *, scale_dtype="bfloat16", chunk_rows=4096):
+    """Quantize and pack a 2D BF16 weight [N, K] into INT8 FRACTAL_NZ on device."""
+    from jittor.backends.acl.kernels.ops.quant_linear_op import acl_pack_linear_int8_nz as _fn
+    return _fn(weight, scale_dtype=scale_dtype, chunk_rows=chunk_rows)
+
+
+def acl_int8_linear_nz(
+    x,
+    weight_nz,
+    weight_scale,
+    in_features,
+    out_features,
+    bias=None,
+    *,
+    mode="auto",
+    w8a16_max_m=64,
+):
+    """Run BF16 linear GEMM against an INT8 FRACTAL_NZ weight (hybrid W8A16/W8A8)."""
+    from jittor.backends.acl.kernels.ops.quant_linear_op import acl_int8_linear_nz as _fn
+    return _fn(
+        x, weight_nz, weight_scale, in_features, out_features,
+        bias=bias, mode=mode, w8a16_max_m=w8a16_max_m,
+    )
+
+
 def acl_moe_gating_topk_softmax(logits, top_k, renormalize=True):
     """Run CANN fused softmax + top-k + optional renormalization router."""
     from jittor.backends.acl.kernels.ops.moe_op import acl_moe_gating_topk_softmax as _fn
