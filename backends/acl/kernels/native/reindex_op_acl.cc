@@ -1151,7 +1151,8 @@ void prepare_sanitized_index(
     int64_t dim_len,
     bool wrap_neg,
     Allocator *alloc,
-    SanitizedIndex &out
+    SanitizedIndex &out,
+    bool widen
 ) {
     const auto &s = syms();
     ScopedDeviceScratch e0_contig_guard;
@@ -1198,7 +1199,7 @@ void prepare_sanitized_index(
     const int64_t n = numel_of(cur_shape);
     std::vector<int64_t> flat{n};
     if (n <= 0) {
-        out.idx_dt = (e0->dtype() == ns_int32) ? ACL_INT32 : ACL_INT64;
+        out.idx_dt = (e0->dtype() == ns_int32 && !widen) ? ACL_INT32 : ACL_INT64;
         return;
     }
 
@@ -1207,7 +1208,7 @@ void prepare_sanitized_index(
     aclDataType idt = ACL_INT64;
     size_t elem_bytes = 8;
     void *idx_cur = raw_ptr;
-    if (e0->dtype() == ns_int32) {
+    if (e0->dtype() == ns_int32 && !widen) {
         idt = ACL_INT32;
         elem_bytes = 4;
     } else if (e0->dtype() == ns_int64) {
@@ -1288,6 +1289,81 @@ void prepare_sanitized_index(
     }
 }
 
+
+// reindex_var generates one direct coordinate per input axis. Accept only
+// that mapping: arbitrary symbolic expressions need their own bounds rules.
+template <class OpT>
+std::string plan_coordinate_select(const OpT *op, ReindexPlan &plan) {
+    const auto &coords = op->extras;
+    const auto &shape = op->y->shape;
+    if (op->check_bounds || coords.size() != op->x->shape.size() ||
+        coords.size() != op->indexes.size() || !shape.size())
+        return "expected one unchecked reindex coordinate per input axis";
+    const auto &s = syms();
+    if (!s.lt_scalar_ws || !s.lt_scalar || !s.ge_scalar_ws || !s.ge_scalar ||
+        !s.logical_or_ws || !s.logical_or || !s.masked_fill_ws || !s.masked_fill)
+        return "required ACL indexing helper symbols unavailable";
+
+    std::string args = "(";
+    for (size_t d = 0; d < shape.size(); ++d)
+        args += (d ? ",i" : "i") + std::to_string(d);
+    args += ")";
+    for (size_t d = 0; d < coords.size(); ++d) {
+        if (!coords[d] || !supported_index_dtype(coords[d]->dtype()) ||
+            coords[d]->shape != shape || op->indexes[d] != "@e" + std::to_string(d) + args)
+            return "expected equal-shaped direct integer reindex coordinates";
+    }
+    plan.kind = LowerKind::GatherSelect;
+    plan.target_dim = 0;
+    return {};
+}
+
+// Flatten logical coordinates only after per-axis sanitization. For example,
+// (i, -1) must not silently select the last element of the preceding row.
+template <class OpT>
+void prepare_gather_index(const OpT *op, const ReindexPlan &plan, Allocator *alloc,
+                          std::vector<int64_t> &x_shape, SanitizedIndex &out) {
+    const auto &coords = op->extras;
+    SanitizedIndex temp;
+    auto *src = &out, *dst = &temp;
+    // Alternate the two scratch buffers so the last result is owned by out.
+    if (coords.size() % 2 == 0) std::swap(src, dst);
+    prepare_sanitized_index(coords[0], plan.extra_call, plan.needs_e0_slice,
+                            x_shape[plan.target_dim], op->wrap_neg, alloc, *src,
+                            coords.size() > 1);
+    if (coords.size() == 1) return;
+
+    const auto &s = syms();
+    const int64_t n = op->y->num;
+    const std::vector<int64_t> flat{n};
+    dst->idx_shape = src->idx_shape;
+    dst->idx_storage.init(alloc, n * sizeof(int64_t), "reindex_offset");
+    dst->oob_storage.init(alloc, n, "reindex_any_oob");
+    dst->safe_idx_ptr = dst->idx_storage.ptr;
+    dst->oob_ptr = dst->oob_storage.ptr;
+    for (size_t d = 1; d < coords.size(); ++d) {
+        SanitizedIndex axis;
+        prepare_sanitized_index(coords[d], plan.extra_call, false, x_shape[d],
+                                op->wrap_neg, alloc, axis, true);
+        // Row-major offset = coordinate[d] + width[d] * preceding offset.
+        TensorGuard coord(make_contig_tensor(flat, axis.safe_idx_ptr, ACL_INT64));
+        TensorGuard prev(make_contig_tensor(flat, src->safe_idx_ptr, ACL_INT64));
+        TensorGuard next(make_contig_tensor(flat, dst->safe_idx_ptr, ACL_INT64));
+        ScalarGuard width(make_int_scalar(ACL_INT64, x_shape[d]));
+        uint64_t ws = 0;
+        aclOpExecutor *exec = nullptr;
+        auto ret = aclnnAddGetWorkspaceSize(coord.t, prev.t, width.s, next.t, &ws, &exec);
+        exec_aclnn(ret, ws, exec, aclnnAdd, "Add(reindex offset)");
+
+        TensorGuard bad(make_contig_tensor(flat, axis.oob_ptr, ACL_BOOL));
+        TensorGuard old_mask(make_contig_tensor(flat, src->oob_ptr, ACL_BOOL));
+        TensorGuard new_mask(make_contig_tensor(flat, dst->oob_ptr, ACL_BOOL));
+        ret = s.logical_or_ws(bad.t, old_mask.t, new_mask.t, &ws, &exec);
+        exec_aclnn(ret, ws, exec, s.logical_or, "LogicalOr(reindex bounds)");
+        std::swap(src, dst);
+    }
+    x_shape.assign(1, op->x->num);
+}
 
 // =========================================================================
 // Native Ascend C AIV Scatter Max / Min Kernels (CANN 9.1 aclnnScatterMax/Min
@@ -1558,7 +1634,7 @@ std::string plan_reindex(ReindexOp *op, ReindexPlan &plan) {
         return {};
     }
 
-    return "reindex with multiple extras not lowered on ACL";
+    return plan_coordinate_select(op, plan);
 }
 
 // =========================================================================
@@ -1640,7 +1716,8 @@ std::string plan_reindex_reduce(ReindexReduceOp *op, ReindexPlan &plan) {
         return {};
     }
 
-    return "reindex_reduce with multiple extras not lowered on ACL";
+    if (rop != ns_add) return "only additive multi-coordinate scatter is lowered on ACL";
+    return plan_coordinate_select(op, plan);
 }
 
 // =========================================================================
@@ -1857,7 +1934,7 @@ void run_affine_reindex(ReindexOp *op, const ReindexPlan &plan) {
 }
 
 // =========================================================================
-// Execution: Single-Extra Gather / IndexSelect ReindexOp
+// Execution: Gather / IndexSelect ReindexOp
 // =========================================================================
 void run_gather_reindex(ReindexOp *op, const ReindexPlan &plan) {
     const auto &s = syms();
@@ -1879,10 +1956,8 @@ void run_gather_reindex(ReindexOp *op, const ReindexPlan &plan) {
     }
 
     const int dim = plan.target_dim;
-    const int64_t dim_len = x_shape[dim];
     SanitizedIndex sidx;
-    prepare_sanitized_index(op->extras[0], plan.extra_call, plan.needs_e0_slice,
-                            dim_len, op->wrap_neg, alloc, sidx);
+    prepare_gather_index(op, plan, alloc, x_shape, sidx);
 
     ScopedDeviceScratch x_contig_guard;
     void *x_ptr = ensure_contiguous(op->x, x_contig_guard, alloc, "reindex_gather_x");
@@ -2218,7 +2293,7 @@ void run_affine_reindex_reduce(ReindexReduceOp *op, const ReindexPlan &plan) {
 }
 
 // =========================================================================
-// Execution: Single-Extra Scatter ReindexReduceOp (add / mul / max / min)
+// Execution: Scatter ReindexReduceOp (add / mul / max / min)
 // =========================================================================
 void run_scatter_reindex_reduce(ReindexReduceOp *op, const ReindexPlan &plan) {
     const auto &s = syms();
@@ -2252,10 +2327,8 @@ void run_scatter_reindex_reduce(ReindexReduceOp *op, const ReindexPlan &plan) {
     }
 
     const int dim = plan.target_dim;
-    const int64_t dim_len = x_shape[dim];
     SanitizedIndex sidx;
-    prepare_sanitized_index(op->extras[0], plan.extra_call, plan.needs_e0_slice,
-                            dim_len, op->wrap_neg, alloc, sidx);
+    prepare_gather_index(op, plan, alloc, x_shape, sidx);
 
     ScopedDeviceScratch y_contig_guard;
     void *y_raw_ptr = ensure_contiguous(op->y, y_contig_guard, alloc, "rr_scatter_y");
