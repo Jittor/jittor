@@ -112,14 +112,20 @@ namespace jittor
 
     void ExpandOpRunner::executeOp(AclOpRegistry::const_iterator &it)
     {
-        aclIntArray *size = nullptr;
-        size = aclCreateIntArray(&outputShapes[0][0], outputShapes[0].size());
+        // CANN 8.5 Expand rejects int16 even when both tensors have that
+        // dtype. Copy into the fresh result using the same broadcast view.
+        // Keeping the actual dtype preserves every bit, including the sign.
+        if (in_[0]->dtype() == ns_int16)
+        {
+            ret = aclnnInplaceCopyGetWorkspaceSize(outputTensors[0], inputTensors[0], &workspaceSize, &executor);
+            launch(ret, aclnnInplaceCopy, false);
+            return;
+        }
+
+        aclIntArray *size = aclCreateIntArray(outputShapes[0].data(), outputShapes[0].size());
+        ScopedIntArrayGuard size_guard{size};
+        USER_CHECK(size != nullptr) << "ACL Expand output shape creation failed";
         ret = aclnnExpandGetWorkspaceSize(inputTensors[0], size, outputTensors[0], &workspaceSize, &executor);
-
         launch(ret, aclnnExpand, false);
-
-        aclDestroyIntArray(size);
-
-        return;
     }
 }
