@@ -3822,6 +3822,7 @@ struct FastAdamwLaunch {
 struct FastAdamwStep {
     float step_size;
     float correction;
+    float inv_correction;
     float decay;
     float beta1;
     float beta2;
@@ -3840,12 +3841,16 @@ __device__ __forceinline__ bool adamw_pos_zero_u4(uint4 value) {
     return (value.x | value.y | value.z | value.w) == 0u;
 }
 
-template <bool TorchForeach>
+template <int RoundingMode>
 __device__ __forceinline__ void fast_adamw_elem_f32(
     const FastAdamwStep& s, float grad, float& p, float& m, float& v
 ) {
-    if constexpr (TorchForeach) {
-        adamw_foreach_element(s, grad, p, m, v);
+    if constexpr (RoundingMode == 2) {
+        adamw_foreach_element<true>(s, grad, p, m, v);
+        return;
+    }
+    if constexpr (RoundingMode == 1) {
+        adamw_foreach_element<false>(s, grad, p, m, v);
         return;
     }
     const float param = p * s.decay;
@@ -3880,7 +3885,7 @@ __device__ __forceinline__ void fast_adamw_elem_16f(
     pt = IS_BF16 ? f32_to_bf16_bits(p_out) : f32_to_fp16_bits(p_out);
 }
 
-template <bool TorchForeach>
+template <int RoundingMode>
 __global__ void __launch_bounds__(kAdamwThreads) k_fast_adamw_f32(
     FastAdamwLaunch launch, FastAdamwStep scalars
 ) {
@@ -3915,10 +3920,10 @@ __global__ void __launch_bounds__(kAdamwThreads) k_fast_adamw_f32(
                 continue;
             }
             float4 pv = reinterpret_cast<const float4*>(p)[i];
-            fast_adamw_elem_f32<TorchForeach>(scalars, gv.x, pv.x, mv.x, vv.x);
-            fast_adamw_elem_f32<TorchForeach>(scalars, gv.y, pv.y, mv.y, vv.y);
-            fast_adamw_elem_f32<TorchForeach>(scalars, gv.z, pv.z, mv.z, vv.z);
-            fast_adamw_elem_f32<TorchForeach>(scalars, gv.w, pv.w, mv.w, vv.w);
+            fast_adamw_elem_f32<RoundingMode>(scalars, gv.x, pv.x, mv.x, vv.x);
+            fast_adamw_elem_f32<RoundingMode>(scalars, gv.y, pv.y, mv.y, vv.y);
+            fast_adamw_elem_f32<RoundingMode>(scalars, gv.z, pv.z, mv.z, vv.z);
+            fast_adamw_elem_f32<RoundingMode>(scalars, gv.w, pv.w, mv.w, vv.w);
             reinterpret_cast<float4*>(p)[i] = pv;
             reinterpret_cast<float4*>(m)[i] = mv;
             reinterpret_cast<float4*>(v)[i] = vv;
@@ -3928,7 +3933,7 @@ __global__ void __launch_bounds__(kAdamwThreads) k_fast_adamw_f32(
             const int64_t i = base + static_cast<int64_t>(k) * kAdamwThreads + threadIdx.x;
             if (i >= launch.numel[t]) break;
             float param = p[i], moment = m[i], variance = v[i];
-            fast_adamw_elem_f32<TorchForeach>(scalars, g[i], param, moment, variance);
+            fast_adamw_elem_f32<RoundingMode>(scalars, g[i], param, moment, variance);
             m[i] = moment;
             v[i] = variance;
             p[i] = param;
@@ -4029,13 +4034,15 @@ void cuda_fast_fused_adamw(
     void* const* params, void* const* moments, void* const* variances,
     const void* const* grads, const int64_t* numels, int count,
     int dtype_id, double step_val, double lr, double beta1, double beta2,
-    double weight_decay, double eps, bool torch_foreach
+    double weight_decay, double eps, bool torch_foreach, bool scalar_recip
 ) {
     if (count <= 0) return;
     constexpr float kFltMin = 1.1754943508222875e-38f;
     FastAdamwStep scalars;
     scalars.step_size = static_cast<float>(lr / (1.0 - ::pow(beta1, step_val)));
-    scalars.correction = static_cast<float>(::sqrt(1.0 - ::pow(beta2, step_val)));
+    const double bc2_sqrt = ::sqrt(1.0 - ::pow(beta2, step_val));
+    scalars.correction = static_cast<float>(bc2_sqrt);
+    scalars.inv_correction = static_cast<float>(1.0 / bc2_sqrt);
     scalars.decay = static_cast<float>(1.0 - lr * weight_decay);
     scalars.beta1 = static_cast<float>(beta1);
     scalars.beta2 = static_cast<float>(beta2);
@@ -4057,10 +4064,12 @@ void cuda_fast_fused_adamw(
     auto flush = [&]() {
         if (!launch.count) return;
         launch.first_block[launch.count] = blocks;
-        if (dtype_id == 0 && torch_foreach) {
-            k_fast_adamw_f32<true><<<blocks, kAdamwThreads, 0, fast_ops_stream()>>>(launch, scalars);
+        if (dtype_id == 0 && torch_foreach && scalar_recip) {
+            k_fast_adamw_f32<2><<<blocks, kAdamwThreads, 0, fast_ops_stream()>>>(launch, scalars);
+        } else if (dtype_id == 0 && torch_foreach) {
+            k_fast_adamw_f32<1><<<blocks, kAdamwThreads, 0, fast_ops_stream()>>>(launch, scalars);
         } else if (dtype_id == 0) {
-            k_fast_adamw_f32<false><<<blocks, kAdamwThreads, 0, fast_ops_stream()>>>(launch, scalars);
+            k_fast_adamw_f32<0><<<blocks, kAdamwThreads, 0, fast_ops_stream()>>>(launch, scalars);
         } else if (dtype_id == 1) {
             k_fast_adamw_16f<false><<<blocks, kAdamwThreads, 0, fast_ops_stream()>>>(launch, scalars);
         } else {

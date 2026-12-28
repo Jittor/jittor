@@ -2483,8 +2483,23 @@ PyObject* wrap_mapped_matmul_operand_grads(
     return to_py_object<VarHolder*>(taped.release());
 }
 
+static bool is_plain_or_tracked_list(PyObject* obj) {
+    if (PyList_CheckExact(obj)) return true;
+    if (!PyList_Check(obj)) return false;
+    PyTypeObject* tp = Py_TYPE(obj);
+    static PyObject* k_getitem = PyUnicode_InternFromString("__getitem__");
+    static PyObject* k_len = PyUnicode_InternFromString("__len__");
+    static PyObject* k_iter = PyUnicode_InternFromString("__iter__");
+    static PyObject* list_getitem = _PyType_Lookup(&PyList_Type, k_getitem);
+    static PyObject* list_len = _PyType_Lookup(&PyList_Type, k_len);
+    static PyObject* list_iter = _PyType_Lookup(&PyList_Type, k_iter);
+    return _PyType_Lookup(tp, k_getitem) == list_getitem
+        && _PyType_Lookup(tp, k_len) == list_len
+        && _PyType_Lookup(tp, k_iter) == list_iter;
+}
+
 bool optim_params_plain(PyObject* params, PyObject* exact_var_type, bool require_trainable) {
-    if (!PyList_CheckExact(params) && !PyTuple_CheckExact(params)) return false;
+    if (!is_plain_or_tracked_list(params) && !PyTuple_CheckExact(params)) return false;
     if (!PyType_Check(exact_var_type)) return false;
     auto* vtype = reinterpret_cast<PyTypeObject*>(exact_var_type);
     if (!PyType_IsSubtype(vtype, &PyjtVarHolder.ht_type)) return false;
@@ -2503,7 +2518,7 @@ bool optim_params_plain(PyObject* params, PyObject* exact_var_type, bool require
 
 bool optim_state_buffers_aligned(PyObject* params, PyObject* state_lists, PyObject* var_type) {
     (void)var_type;
-    if (!PyList_CheckExact(params) || !PyList_CheckExact(state_lists)) return false;
+    if (!is_plain_or_tracked_list(params) || !PyList_CheckExact(state_lists)) return false;
     const Py_ssize_t n = PyList_GET_SIZE(params);
     const Py_ssize_t m = PyList_GET_SIZE(state_lists);
     for (Py_ssize_t i = 0; i < n; ++i) {
