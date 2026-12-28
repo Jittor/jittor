@@ -2106,6 +2106,7 @@ include src/type/rocm_bfloat16.h
 include src/type/stream_load.h
 include src/utils/cache_compile.cc
 include src/utils/cache_compile.h
+include src/utils/cache_index.h
 include src/utils/cgroup_memory.h
 include src/utils/cross_platform.h
 include src/utils/cstr.h
