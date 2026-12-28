@@ -263,6 +263,21 @@ def _diff(x, n=1, dim=-1, prepend=None, append=None):
                 ):
                     raise RuntimeError("diff: prepend/append shape does not match input shape")
         return x.clone()
+    if n == 1 and prepend is not None and append is None:
+        pv = prepend if isinstance(prepend, jt.Var) else jt.array(prepend)
+        if (pv.ndim == x.ndim and int(pv.shape[d]) == 1 and int(x.shape[d]) > 0
+                and all(i == d or int(pv.shape[i]) == int(x.shape[i]) for i in range(x.ndim))):
+            seq_len = int(x.shape[d])
+            col = jt.arange(seq_len)
+            prev_col = jt.maximum(col - 1, 0)
+            idx_prev = [slice(None)] * x.ndim
+            idx_prev[d] = prev_col
+            shifted = x[tuple(idx_prev)]
+            col_shape = [1] * x.ndim
+            col_shape[d] = seq_len
+            is_first = (col.reshape(col_shape) == 0).broadcast(x.shape)
+            prev = jt.ternary(is_first, pv.broadcast(x.shape), shifted)
+            return x - prev
     if prepend is not None or append is not None:
         parts = []
         if prepend is not None:

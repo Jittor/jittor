@@ -16,11 +16,11 @@ FusedAdamwOp::FusedAdamwOp(
     vector<Var*>&& parameters, vector<Var*>&& moments,
     vector<Var*>&& variances, vector<Var*>&& gradients, Var* step,
     float64 lr, float64 beta1, float64 beta2,
-    float64 weight_decay, float64 eps, bool torch_bf16_rounds, bool torch_foreach)
+    float64 weight_decay, float64 eps, bool torch_bf16_rounds, bool torch_foreach, bool scalar_recip)
     : parameters(parameters), moments(moments), variances(variances),
       gradients(gradients), step(step), lr(lr), beta1(beta1), beta2(beta2),
       weight_decay(weight_decay), eps(eps), torch_bf16_rounds(torch_bf16_rounds),
-      torch_foreach(torch_foreach) {
+      torch_foreach(torch_foreach), scalar_recip(scalar_recip) {
     USER_CHECKop(parameters.size(),>,0);
     USER_CHECKop(parameters.size(),==,moments.size());
     USER_CHECKop(parameters.size(),==,variances.size());
@@ -81,6 +81,7 @@ void FusedAdamwOp::jit_prepare(JK& jk) {
     add_jit_define(jk, "T", parameters[0]->dtype());
     add_jit_define(jk, "StepT", step->dtype());
     if (torch_foreach && parameters[0]->dtype() == ns_float32) jk << "«TORCH_FOREACH=1";
+    if (scalar_recip && parameters[0]->dtype() == ns_float32) jk << "«SCALAR_RECIP=1";
     if (torch_bf16_rounds) jk << "«BF16_STAGED=1";
 }
 
@@ -139,6 +140,7 @@ using AccT = typename std::conditional<sizeof(T) == 8, double, float>::type;
 
 struct AdamwStep {
     AccT step_size, correction, decay, beta1, beta2, one_minus_beta1, one_minus_beta2, eps;
+    AccT inv_correction = AccT(1);
 };
 
 #if !defined(IS_ROCM) || !defined(BF16_STAGED)
@@ -167,8 +169,10 @@ __device__ __forceinline__ bool positive_zero(uint4 value) {
 template <typename ElemT>
 __device__ __forceinline__ void adamw_element(const AdamwStep& s, ElemT grad, ElemT& p,
                                               ElemT& m, ElemT& v) {
-#ifdef TORCH_FOREACH
-    adamw_foreach_element(s, grad, p, m, v);
+#ifdef SCALAR_RECIP
+    adamw_foreach_element<true>(s, grad, p, m, v);
+#elif defined(TORCH_FOREACH)
+    adamw_foreach_element<false>(s, grad, p, m, v);
 #else
     const AccT param = AccT(T(AccT(p) * s.decay));
     const AccT moment = s.beta1 * AccT(m) + s.one_minus_beta1 * AccT(grad);
@@ -446,6 +450,7 @@ __global__ void __launch_bounds__(Threads) fused_adamw_kernel(
         if (correction_in_step) {
             shared_scalars.step_size = step[7];
             shared_scalars.correction = step[8];
+            shared_scalars.inv_correction = AccT(1) / shared_scalars.correction;
         } else {
 #ifdef IS_ROCM
             // Some ROCm devices do not implement FP64 arithmetic. The normal
@@ -460,12 +465,15 @@ __global__ void __launch_bounds__(Threads) fused_adamw_kernel(
                 : log_beta2;
             shared_scalars.step_size = float(rate) / -expm1f(float(*step) * lb1);
             shared_scalars.correction = sqrtf(-expm1f(float(*step) * lb2));
+            shared_scalars.inv_correction = AccT(1) / shared_scalars.correction;
 #else
             (void)log_beta1;
             (void)log_beta2;
             const double n = *step;
             shared_scalars.step_size = rate / (1.0 - ::pow(b1, n));
-            shared_scalars.correction = sqrt(1.0 - ::pow(b2, n));
+            const double bc2_sqrt = sqrt(1.0 - ::pow(b2, n));
+            shared_scalars.correction = bc2_sqrt;
+            shared_scalars.inv_correction = 1.0 / bc2_sqrt;
 #endif
         }
         shared_scalars.decay = 1.0 - rate * decay;
