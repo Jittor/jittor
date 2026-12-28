@@ -3,22 +3,23 @@
 // This file is subject to the terms and conditions defined in
 // file 'LICENSE.txt', which is part of this source code package.
 // ***************************************************************
-// One generated AscendC kernel per eligible floating-point elementwise group.
+// One generated AscendC kernel per eligible floating-point elementwise or
+// trailing-axis reduction fused group.
 //
 // The generic ACL path (exec_acl_sequence) issues one aclnn launch per node of
-// a fused group: a five-node activation costs five launches, each carrying a
-// tensor-descriptor build, a workspace query and a kernel launch. This file is
-// the ACL analogue of what the CUDA backend does with nvcc: it turns the whole
-// group into a single device kernel, compiles it with ccec, and launches it
-// once.
+// a fused group: a five-node activation or prologue+reduction costs five
+// launches, each carrying a tensor-descriptor build, a workspace query, a
+// kernel launch, and a full HBM round-trip. This file is the ACL analogue of
+// what the CUDA backend does with nvcc: it turns the whole group into a single
+// device kernel, compiles it with ccec, and launches it once.
 //
-// It is deliberately narrow. A group is eligible only when every fact needed
-// for a bit-exact result is checked, never assumed:
-//   * vars use supported float32/float16/bfloat16 combinations, device storage
-//     and checked dense or broadcast layouts with compatible element counts;
-//   * every node is a unary/binary/copy whose AscendC intrinsic was measured
-//     bit-identical to the aclnn op the generic path would have run
-//     (add/sub/mul/max/min/abs/neg are exact; div is within 1 ulp);
+// A group is eligible only when every fact needed for an accurate result is
+// checked, never assumed:
+//   * vars use supported float32/float16/bfloat16 (plus bool for compare/where)
+//     combinations, device storage, and checked dense or broadcast layouts;
+//   * every node is an elementwise unary/binary/compare/ternary/copy or a
+//     terminal trailing-axis reduce (sum/mean/max/min) with verified AscendC
+//     vector lowering;
 //   * a node output is written to global memory exactly when the executor
 //     allocated it, and lives only in unified buffer otherwise.
 // Anything else returns false and the caller runs its normal per-node path.
@@ -55,6 +56,8 @@ extern char **environ;
 #include "ops/unary_op.h"
 #include "ops/composite/array_op.h"
 #include "ops/binary_op.h"
+#include "ops/ternary_op.h"
+#include "ops/reduce_op.h"
 #include "mem/allocator.h"
 #include "runtime/device_state.h"
 #include "utils/cache_compile.h"
@@ -65,26 +68,25 @@ namespace jittor
 {
     DECLARE_FLAG(string, cache_path);
 
-    // Off by default: a generated kernel that is wrong is a silent wrong-result
-    // bug across the whole framework, so the per-node path stays the default
-    // until this one has been through a full acceptance run.
     DEFINE_FLAG(int, use_acl_ascendc_fusion, 1,
-        "Run eligible floating-point elementwise fused groups as one generated AscendC kernel");
+        "Run eligible floating-point elementwise/reduction fused groups as one generated AscendC kernel");
     DEFINE_FLAG(int, acl_ascendc_min_nodes, 2,
         "Smallest fused group the AscendC path takes over (1 also replaces single-node groups)");
     DEFINE_FLAG(int, acl_ascendc_min_hits, 4,
-        "Minimum invocations of an uncached fused group before background AscendC compilation (0 compiles synchronously on first hit)");
+        "Minimum invocations of an uncached fused group before synchronous AscendC compilation (0 compiles on first hit)");
 
     namespace
     {
-        constexpr int kMaxNodes = 16;
+        constexpr int kMaxNodes = 32;
         constexpr int kMaxArgs = 12;      // pointer parameters of one kernel
         constexpr int kUbBudget = 160 * 1024;
         constexpr int kMaxTile = 8192;
         constexpr int kMinTile = 256;
         constexpr int kElemsPerBlock = 2048;
+        constexpr int kReduceOutChunk = 64;
 
         typedef void (*LaunchFn)(void **, uint32_t, uint32_t, void *);
+        typedef void (*LaunchRedFn)(void **, uint32_t, uint32_t, uint32_t, void *);
 
         int64 fused_count = 0;
         int64 fused_node_count = 0;
@@ -102,9 +104,6 @@ namespace jittor
                 std::lock_guard<std::mutex> lock(reject_mutex);
                 int64 &n = reject_counts[why];
                 n++;
-                // First hits of each reason on stderr: the counter alone is
-                // unreachable from python, and "why was this chain not fused"
-                // is the first question a coverage run asks.
                 if (n <= 3)
                     std::fprintf(stderr, "ACL_ASCENDC_REJECT %s\n", why);
             }
@@ -112,7 +111,29 @@ namespace jittor
         }
 
         // ---- node model -------------------------------------------------
-        enum NodeKind { kCopy = 0, kUnary = 1, kBinary = 2, kConst = 3 };
+        enum NodeKind
+        {
+            kCopy = 0,
+            kUnary = 1,
+            kBinary = 2,
+            kConst = 3,
+            kCompare = 4,
+            kTernary = 5,
+            kReduce = 6
+        };
+
+        // Input layout mode inside a fused group:
+        //   0: dense [N] (or [M, R] for reduce groups)
+        //   1: scalar (1 element broadcast across entire domain)
+        //   2: trailing broadcast with period P > 1 (flat index i reads base[i % P])
+        //   3: row broadcast [M, 1] inside a trailing-axis reduce group (row r reads base[r])
+        enum InputMode
+        {
+            kInDense = 0,
+            kInScalar = 1,
+            kInTrailingBcast = 2,
+            kInRowBcast = 3
+        };
 
         struct Node
         {
@@ -120,7 +141,7 @@ namespace jittor
             NanoString ns;      // the operation this node performs
             int op_idx;         // index into FusedOp::ops
             int nin;
-            int src[2];         // >=0 value index, <0 -(group input index + 1)
+            int src[3];         // >=0 value index, <0 -(group input index + 1)
             int out_mat;        // materialized output index, or -1
             NanoString dtype;   // dtype of this node's output in the graph
             double cval = 0.0;  // value of a kConst node (one-element array)
@@ -141,10 +162,10 @@ namespace jittor
             bool ok = false;
             vector<Node> nodes;
             vector<VarSlot> inputs;
-            // 0: dense operand read at the element the tile is on.
-            // P>0: broadcast operand whose value at flat index i is base[i % P]
-            //      -- the only strided views this path accepts.
+            // 0: dense (or row-broadcast when input_mode[i] == kInRowBcast).
+            // P>0: broadcast operand whose value at flat index i is base[i % P].
             vector<int> input_period;
+            vector<int> input_mode;
             vector<VarSlot> outputs;
             vector<NanoString> input_dtype;
             vector<NanoString> output_dtype;
@@ -152,7 +173,13 @@ namespace jittor
             bool widen = false;            // compute in float32 for half/bfloat16
             NanoString wide_dtype = ns_float32;  // 2-byte type used for rounding
             bool scratch = false;          // at least one node rounds
+            bool has_reduce = false;
+            NanoString reduce_ns = ns_add;
+            int reduce_node = -1;
+            int reduce_out_idx = -1;
+            int reduce_trailing_dims = 0;  // count of trailing reduced axes
             LaunchFn launch = nullptr;
+            LaunchRedFn launch_red = nullptr;
         };
 
         Var *locate(FusedOp *fop, const vector<Node> &nodes, const VarSlot &s)
@@ -161,11 +188,7 @@ namespace jittor
             return s.port < 0 ? op->output(0) : op->input(s.port);
         }
 
-        // ---- what the AscendC vector API can reproduce exactly -----------
-        // Every entry was measured against the aclnn op the generic path runs
-        // (benchmarks/acl/probes/asc_numerics.cc): add/sub/mul/maximum/minimum/abs/neg
-        // are bit-identical over 1e6 mixed values including signed zeros and
-        // denormals; div differs by at most 1 ulp.
+        // ---- supported AscendC vector intrinsics -------------------------
         const char *binary_intrinsic(NanoString ns)
         {
             if (ns == ns_add) return "Add";
@@ -177,15 +200,30 @@ namespace jittor
             return nullptr;
         }
 
-        bool unary_supported(NanoString ns)
+        const char *compare_cmpmode(NanoString ns)
         {
-            return ns == ns_abs || ns == ns_negative || ns == ns_cast;
+            if (ns == ns_less) return "CMPMODE::LT";
+            if (ns == ns_less_equal) return "CMPMODE::LE";
+            if (ns == ns_greater) return "CMPMODE::GT";
+            if (ns == ns_greater_equal) return "CMPMODE::GE";
+            if (ns == ns_equal) return "CMPMODE::EQ";
+            if (ns == ns_not_equal) return "CMPMODE::NE";
+            return nullptr;
         }
 
-        // The dtype the generated kernel works in.  float32 was the only
-        // admitted type; the H3 DiT runs bfloat16 and its chains were left to
-        // the per-node path -- measured 17-20 ms against 0.31 ms of torch_npu
-        // for a three-node 3600x4096 bf16 chain.
+        bool unary_supported(NanoString ns)
+        {
+            return ns == ns_abs || ns == ns_negative || ns == ns_cast
+                || ns == ns_exp || ns == ns_log || ns == ns_sqrt
+                || ns == ns_sigmoid || ns == ns_tanh;
+        }
+
+        bool reduce_supported(NanoString ns)
+        {
+            return ns == ns_add || ns == ns_mean
+                || ns == ns_maximum || ns == ns_minimum;
+        }
+
         bool supported_dtype(NanoString ns, int &esize, string &ctype)
         {
             if (ns == ns_float32) { esize = 4; ctype = "float"; return true; }
@@ -195,14 +233,25 @@ namespace jittor
         }
 
         // Elements in one 32-byte vector lane.
-        int vec_lane(NanoString ns) { return ns == ns_float32 ? 8 : 16; }
+        int vec_lane(NanoString ns)
+        {
+            if (ns == ns_float32) return 8;
+            if (ns == ns_bool) return 32;
+            return 16;
+        }
 
         bool is_2byte(NanoString ns) { return ns == ns_float16 || ns == ns_bfloat16; }
-        int dtype_size(NanoString ns) { return ns == ns_float32 ? 4 : 2; }
+        int dtype_size(NanoString ns)
+        {
+            if (ns == ns_float32) return 4;
+            if (ns == ns_bool) return 1;
+            return 2;
+        }
         const char *ctype_of(NanoString ns)
         {
             if (ns == ns_float32) return "float";
             if (ns == ns_float16) return "half";
+            if (ns == ns_bool) return "uint8_t";
             return "bfloat16_t";
         }
 
@@ -215,7 +264,6 @@ namespace jittor
         // A pure broadcast view: some leading axes repeat (stride 0) and the
         // trailing axes are densely packed. Returns the period P, so the value
         // at flat index i is base[i % P]; 0 when the view is anything else.
-        // A transposed or otherwise permuted view is not accepted here.
         int broadcast_period(Var *v, int vec = 8)
         {
             const int nd = (int)v->shape.size();
@@ -231,12 +279,33 @@ namespace jittor
             for (int k = d; k >= 0; k--)
                 if (v->shape[k] != 1 && v->storage_strides[k] != 0) return 0;
             if (e <= 0 || e > (int64)0x40000000) return 0;
-            // The buffer must really hold those P elements and nothing of the
-            // logical shape beyond them.
             if (v->storage_span_bytes() != e * v->dtype().dsize()) return 0;
             if (e == v->num) return 0;               // dense, not a broadcast
             if (e != 1 && (e % vec) != 0) return 0;  // 32-byte copies only
             return (int)e;
+        }
+
+        // Row broadcast view for a trailing-axis reduce group with `k` outer
+        // axes (product M) and `nd - k` trailing reduced axes (product R):
+        // trailing axes all have stride 0 (or size 1), while outer axes form a
+        // contiguous M-element buffer (storage_span_bytes == M * dsize).
+        bool is_row_broadcast_view(Var *v, int outer_dims, int64 rows)
+        {
+            if (!v || v->storage_offset_bytes != 0 || outer_dims <= 0 || rows <= 1)
+                return false;
+            const int nd = (int)v->shape.size();
+            if (nd <= outer_dims || (int)v->storage_strides.size() != nd) return false;
+            for (int d = outer_dims; d < nd; d++)
+                if (v->shape[d] != 1 && v->storage_strides[d] != 0) return false;
+            int64 stride = 1;
+            for (int d = outer_dims - 1; d >= 0; d--)
+            {
+                if (v->shape[d] == 1) continue;
+                if (v->storage_strides[d] != stride) return false;
+                stride *= v->shape[d];
+            }
+            if (stride != rows) return false;
+            return v->storage_span_bytes() == rows * v->dtype().dsize();
         }
 
         bool var_on_device(Var *v)
@@ -285,14 +354,28 @@ namespace jittor
         NodeKind classify(Op *op)
         {
             const char *n = op->name();
-            if (std::strcmp(n, "binary") == 0) return kBinary;
+            if (std::strcmp(n, "binary") == 0)
+                return compare_cmpmode(op->ns) ? kCompare : kBinary;
             if (std::strcmp(n, "unary") == 0) return kUnary;
+            if (std::strcmp(n, "ternary") == 0) return kTernary;
+            if (std::strcmp(n, "reduce") == 0) return kReduce;
             if (std::strcmp(n, "array") == 0) return kConst;
-            return kCopy;   // only reached for "contiguous", checked by caller
+            return kCopy;   // "contiguous" or "broadcast_to"
         }
 
         // ---- source generation -------------------------------------------
         int64 gcd64(int64 a, int64 b) { while (b) { int64 t = a % b; a = b; b = t; } return a; }
+
+        bool can_inline_const_binary(const Node &nd, int const_port)
+        {
+            if (nd.kind != kBinary) return false;
+            if (nd.ns == ns_add || nd.ns == ns_multiply
+                || nd.ns == ns_maximum || nd.ns == ns_minimum)
+                return true;
+            if (nd.ns == ns_subtract && const_port == 1)
+                return true;
+            return false;
+        }
 
         string generate_source(const Plan &plan, int &tile_out)
         {
@@ -301,24 +384,130 @@ namespace jittor
             const vector<NanoString> &idtype = plan.input_dtype;
             const vector<NanoString> &odtype = plan.output_dtype;
             const bool widen = plan.widen;
+            const bool has_reduce = plan.has_reduce;
             const int nn = (int)nodes.size();
             const int n_in = (int)period.size();
             const int n_out = (int)odtype.size();
 
-            // Temporary-slot allocation: a value that is not written to global
-            // memory lives in unified buffer until its last consumer.
-            vector<int> last_use(nn, -1);
+            auto imode = [&](int i) -> int {
+                if (i < (int)plan.input_mode.size()) return plan.input_mode[i];
+                if (period[i] == 0) return kInDense;
+                return period[i] == 1 ? kInScalar : kInTrailingBcast;
+            };
+
+            // Determine whether a kConst node (or a kCopy broadcast of a kConst)
+            // can be folded directly into scalar vector ops (Adds/Muls/Maxs/Mins)
+            // instead of materializing a full JT_TILE temp buffer via Duplicate.
+            vector<bool> const_inlined(nn, false);
+            vector<double> const_val_of(nn, 0.0);
+            vector<bool> is_const_like(nn, false);
             for (int i = 0; i < nn; i++)
+            {
+                if (nodes[i].kind == kConst)
+                {
+                    is_const_like[i] = true;
+                    const_val_of[i] = nodes[i].cval;
+                }
+                else if (nodes[i].kind == kCopy && nodes[i].nin == 1
+                         && nodes[i].src[0] >= 0 && is_const_like[nodes[i].src[0]]
+                         && nodes[i].out_mat < 0 && !nodes[i].round)
+                {
+                    is_const_like[i] = true;
+                    const_val_of[i] = const_val_of[nodes[i].src[0]];
+                }
+            }
+            for (int i = 0; i < nn; i++)
+            {
+                if (!is_const_like[i] || nodes[i].out_mat >= 0) continue;
+                bool all_foldable = true;
+                bool has_user = false;
+                for (int u = 0; u < nn; u++)
+                {
+                    for (int j = 0; j < nodes[u].nin; j++)
+                    {
+                        if (nodes[u].src[j] != i) continue;
+                        has_user = true;
+                        if (is_const_like[u] && nodes[u].kind == kCopy) continue;
+                        if (!can_inline_const_binary(nodes[u], j))
+                            all_foldable = false;
+                        // If both operands of a binary op are constants, keep one materialized.
+                        if (nodes[u].kind == kBinary
+                            && nodes[u].src[1 - j] >= 0
+                            && is_const_like[nodes[u].src[1 - j]])
+                            all_foldable = false;
+                    }
+                }
+                if (has_user && all_foldable)
+                    const_inlined[i] = true;
+            }
+
+            // Temporary-slot allocation: float values live in bt<slot>,
+            // compare bitmasks live in bm<slot>.
+            vector<int> last_use(nn, -1);
+            vector<int> use_count(nn, 0);
+            for (int i = 0; i < nn; i++)
+            {
+                if (const_inlined[i]) continue;
                 for (int j = 0; j < nodes[i].nin; j++)
-                    if (nodes[i].src[j] >= 0) last_use[nodes[i].src[j]] = i;
+                    if (nodes[i].src[j] >= 0 && !const_inlined[nodes[i].src[j]])
+                    {
+                        last_use[nodes[i].src[j]] = i;
+                        use_count[nodes[i].src[j]]++;
+                    }
+            }
+            // Avoid redundant double-round on terminal outputs (store already casts
+            // with CAST_RINT) and skip intermediate round on single-use sigmoid inside
+            // x * sigmoid(x) (matching CANN aclnnSiLU's internal FP32 multiplication).
+            vector<bool> node_round(nn, false);
+            for (int i = 0; i < nn; i++)
+            {
+                bool r = nodes[i].round && plan.scratch;
+                if (r && nodes[i].out_mat >= 0 && use_count[i] == 0)
+                    r = false;
+                if (r && nodes[i].kind == kUnary && nodes[i].ns == ns_sigmoid
+                    && nodes[i].out_mat < 0 && use_count[i] == 1)
+                {
+                    int u = last_use[i];
+                    if (u >= 0 && nodes[u].kind == kBinary && nodes[u].ns == ns_multiply)
+                    {
+                        int x_src = nodes[i].src[0];
+                        if (nodes[u].src[0] == x_src || nodes[u].src[1] == x_src)
+                            r = false;
+                    }
+                }
+                node_round[i] = r;
+            }
 
             vector<int> slot_of(nn, -1);
+            vector<int> mask_slot_of(nn, -1);
             int n_temp = 0;
+            int n_mask = 0;
+            bool any_bool_input = false;
+            bool any_cmp_or_sel = false;
+            bool need_one = false;
+            bool any_round = false;
+            for (int i = 0; i < n_in; i++)
+                if (idtype[i] == ns_bool) any_bool_input = true;
+            for (int i = 0; i < nn; i++)
+            {
+                if (node_round[i]) any_round = true;
+                if (nodes[i].kind == kUnary && (nodes[i].ns == ns_sigmoid || nodes[i].ns == ns_tanh))
+                    need_one = true;
+            }
             {
                 vector<int> pool;
+                vector<int> mpool;
                 for (int i = 0; i < nn; i++)
                 {
-                    if (nodes[i].out_mat < 0)
+                    if (nodes[i].kind == kCompare || nodes[i].kind == kTernary)
+                        any_cmp_or_sel = true;
+                    if (const_inlined[i] || nodes[i].kind == kReduce) continue;
+                    if (nodes[i].kind == kCompare)
+                    {
+                        if (mpool.empty()) { mask_slot_of[i] = n_mask++; }
+                        else { mask_slot_of[i] = mpool.back(); mpool.pop_back(); }
+                    }
+                    else if (nodes[i].out_mat < 0)
                     {
                         if (pool.empty()) { slot_of[i] = n_temp++; }
                         else { slot_of[i] = pool.back(); pool.pop_back(); }
@@ -326,8 +515,11 @@ namespace jittor
                     for (int j = 0; j < nodes[i].nin; j++)
                     {
                         int v = nodes[i].src[j];
-                        if (v >= 0 && last_use[v] == i && slot_of[v] >= 0)
-                            pool.push_back(slot_of[v]);
+                        if (v >= 0 && last_use[v] == i)
+                        {
+                            if (slot_of[v] >= 0) pool.push_back(slot_of[v]);
+                            if (mask_slot_of[v] >= 0) mpool.push_back(mask_slot_of[v]);
+                        }
                     }
                 }
             }
@@ -337,32 +529,61 @@ namespace jittor
             int64 fixed_bytes = 0;
             for (int i = 0; i < n_in; i++)
             {
+                int m = imode(i);
                 int d = dtype_size(idtype[i]);
-                if (!period[i]) bytes += 2 * d + ((widen && d < 4) ? 4 : 0);
-                else {
-                    // Every broadcast owns a tile-sized bp (and optionally
-                    // bx). A scalar also needs one 32-byte load buffer bs.
-                    bytes += d + ((widen && d < 4) ? 4 : 0);
-                    if (period[i] == 1) fixed_bytes += 32;
+                if (m == kInDense)
+                {
+                    bytes += 2 * d;
+                    if (idtype[i] == ns_bool)
+                        bytes += 2 + 4 + 1;   // half cast + float cast + uint8 bitmask (upper bound 1B/elem)
+                    else if (widen && d < 4)
+                        bytes += 4;
+                }
+                else
+                {
+                    // Broadcast / scalar / row-broadcast owns bp (and bx if widened).
+                    bytes += d + ((widen && d < 4 && idtype[i] != ns_bool) ? 4 : 0);
+                    if (idtype[i] == ns_bool) bytes += 2 + 4 + 1;
+                    if (m == kInScalar || m == kInRowBcast) fixed_bytes += 32;
                 }
             }
             for (int i = 0; i < n_out; i++)
             {
+                if (has_reduce && i == plan.reduce_out_idx)
+                {
+                    // Batched reduced output queue (kReduceOutChunk elements) + float staging.
+                    int d = dtype_size(odtype[i]);
+                    fixed_bytes += 2 * kReduceOutChunk * d + kReduceOutChunk * 4;
+                    continue;
+                }
                 int d = dtype_size(odtype[i]);
                 bytes += 2 * d + ((d < 4) ? 4 : 0);
             }
             bytes += (int64)n_temp * 4;
-            if (plan.scratch) bytes += 2;   // the 2-byte round-trip buffer
+            if (n_mask > 0) bytes += (int64)n_mask * 1;  // exact is 1/8 B/elem; conservative 1B/elem
+            if (any_round) bytes += 2;      // 2-byte round-trip buffer
+            if (need_one) bytes += 4;       // exact 1.0f buffer for Div in sigmoid/tanh
+            if (has_reduce)
+            {
+                // bacc (JT_TILE * 4) + bwork (JT_TILE * 1) + bred (32B)
+                bytes += 4 + 1;
+                fixed_bytes += 32;
+            }
             if (bytes <= 0) return string();
+            int tile_gran = (any_cmp_or_sel || any_bool_input) ? 256 : 64;
+            int eff_align = plan.align;
+            if (any_cmp_or_sel || any_bool_input)
+                eff_align = (int)(eff_align / gcd64(eff_align, 256) * 256);
             int tile = (int)((kUbBudget - fixed_bytes) / bytes);
-            tile = tile / 64 * 64;
+            tile = tile / tile_gran * tile_gran;
             if (tile > kMaxTile) tile = kMaxTile;
-            tile = tile / plan.align * plan.align;
-            if (tile < plan.align || tile < kMinTile) return string();
+            tile = tile / eff_align * eff_align;
+            if (tile < eff_align || tile < kMinTile) return string();
             tile_out = tile;
 
             auto value_name = [&](int v) -> string
             {
+                if (nodes[v].kind == kCompare) return "m" + S(mask_slot_of[v]);
                 if (nodes[v].out_mat >= 0) return "y" + S(nodes[v].out_mat);
                 return "t" + S(slot_of[v]);
             };
@@ -370,83 +591,459 @@ namespace jittor
             {
                 if (nd.src[j] >= 0) return value_name(nd.src[j]);
                 int g = -nd.src[j] - 1;
-                if (!period[g]) return "x" + S(g);
+                if (idtype[g] == ns_bool) return "mi_msk" + S(g);
+                if (imode(g) == kInDense) return "x" + S(g);
                 return (widen ? "pf" : "p") + S(g);
             };
 
             const char *WT = ctype_of(plan.wide_dtype);
-
             std::ostringstream s;
             s << "// generated by jittor backends/acl/src/acl_fused_ascendc.cc\n"
               << "#include \"kernel_operator.h\"\n#include <acl/acl.h>\nusing namespace AscendC;\n\n"
               << "constexpr int32_t JT_TILE = " << tile << ";\n"
-              << "constexpr uint32_t JT_ALIGN = " << plan.align << ";\n\n"
-              << "extern \"C\" __global__ __aicore__ void jt_asc_kernel(\n    ";
+              << "constexpr uint32_t JT_ALIGN = " << eff_align << ";\n\n";
+
+            auto emit_round = [&](const string &dst, const char *indent)
+            {
+                s << indent << "Cast(scr, " << dst << ", RoundMode::CAST_RINT, cur);\n"
+                  << indent << "Cast(" << dst << ", scr, RoundMode::CAST_NONE, cur);\n";
+            };
+
+            auto emit_node_body = [&](const char *indent)
+            {
+                if (any_cmp_or_sel)
+                    s << indent << "uint32_t cur64 = (cur + 63u) & ~63u;\n";
+                for (int i = 0; i < nn; i++)
+                {
+                    const Node &nd = nodes[i];
+                    if (const_inlined[i] || nd.kind == kReduce) continue;
+                    string dst = value_name(i);
+                    if (nd.kind == kConst)
+                    {
+                        char cbuf[48];
+                        std::snprintf(cbuf, sizeof(cbuf), "%.17g", nd.cval);
+                        s << indent << "Duplicate(" << dst << ", (float)(" << cbuf << "), cur);\n";
+                        continue;
+                    }
+                    if (nd.kind == kCompare)
+                    {
+                        s << indent << "Compare(" << dst << ", " << operand(nd, 0) << ", "
+                          << operand(nd, 1) << ", " << compare_cmpmode(nd.ns) << ", cur64);\n";
+                        continue;
+                    }
+                    if (nd.kind == kTernary)
+                    {
+                        s << indent << "Select(" << dst << ", " << operand(nd, 0) << ", "
+                          << operand(nd, 1) << ", " << operand(nd, 2)
+                          << ", SELMODE::VSEL_TENSOR_TENSOR_MODE, cur64);\n";
+                        if (node_round[i]) emit_round(dst, indent);
+                        continue;
+                    }
+                    if (nd.kind == kBinary)
+                    {
+                        int cport = -1;
+                        if (nd.src[0] >= 0 && const_inlined[nd.src[0]]) cport = 0;
+                        else if (nd.src[1] >= 0 && const_inlined[nd.src[1]]) cport = 1;
+                        if (cport >= 0 && can_inline_const_binary(nd, cport))
+                        {
+                            double cv = const_val_of[nd.src[cport]];
+                            string other = operand(nd, 1 - cport);
+                            char cbuf[48];
+                            if (nd.ns == ns_maximum && cv == 0.0)
+                            {
+                                s << indent << "Relu(" << dst << ", " << other << ", cur);\n";
+                            }
+                            else
+                            {
+                                double eff_c = (nd.ns == ns_subtract) ? -cv : cv;
+                                std::snprintf(cbuf, sizeof(cbuf), "%.17g", eff_c);
+                                const char *sop = (nd.ns == ns_add || nd.ns == ns_subtract) ? "Adds"
+                                    : (nd.ns == ns_multiply) ? "Muls"
+                                    : (nd.ns == ns_maximum) ? "Maxs" : "Mins";
+                                s << indent << sop << "(" << dst << ", " << other
+                                  << ", (float)(" << cbuf << "), cur);\n";
+                            }
+                        }
+                        else
+                        {
+                            s << indent << binary_intrinsic(nd.ns) << "(" << dst << ", "
+                              << operand(nd, 0) << ", " << operand(nd, 1) << ", cur);\n";
+                        }
+                    }
+                    else if (nd.kind == kUnary && nd.ns == ns_abs)
+                    {
+                        s << indent << "Abs(" << dst << ", " << operand(nd, 0) << ", cur);\n";
+                    }
+                    else if (nd.kind == kUnary && nd.ns == ns_negative)
+                    {
+                        s << indent << "Muls(" << dst << ", " << operand(nd, 0) << ", -1.0f, cur);\n";
+                    }
+                    else if (nd.kind == kUnary && nd.ns == ns_exp)
+                    {
+                        s << indent << "Exp(" << dst << ", " << operand(nd, 0) << ", cur);\n";
+                    }
+                    else if (nd.kind == kUnary && nd.ns == ns_log)
+                    {
+                        s << indent << "Ln(" << dst << ", " << operand(nd, 0) << ", cur);\n";
+                    }
+                    else if (nd.kind == kUnary && nd.ns == ns_sqrt)
+                    {
+                        s << indent << "Sqrt(" << dst << ", " << operand(nd, 0) << ", cur);\n";
+                    }
+                    else if (nd.kind == kUnary && nd.ns == ns_sigmoid)
+                    {
+                        string src0 = operand(nd, 0);
+                        s << indent << "Muls(" << dst << ", " << src0 << ", -1.0f, cur);\n"
+                          << indent << "Maxs(" << dst << ", " << dst << ", -88.0f, cur);\n"
+                          << indent << "Mins(" << dst << ", " << dst << ", 88.0f, cur);\n"
+                          << indent << "Exp(" << dst << ", " << dst << ", cur);\n"
+                          << indent << "Adds(" << dst << ", " << dst << ", 1.0f, cur);\n"
+                          << indent << "Div(" << dst << ", one_v, " << dst << ", cur);\n";
+                    }
+                    else if (nd.kind == kUnary && nd.ns == ns_tanh)
+                    {
+                        string src0 = operand(nd, 0);
+                        s << indent << "Muls(" << dst << ", " << src0 << ", -2.0f, cur);\n"
+                          << indent << "Maxs(" << dst << ", " << dst << ", -88.0f, cur);\n"
+                          << indent << "Mins(" << dst << ", " << dst << ", 88.0f, cur);\n"
+                          << indent << "Exp(" << dst << ", " << dst << ", cur);\n"
+                          << indent << "Adds(" << dst << ", " << dst << ", 1.0f, cur);\n"
+                          << indent << "Div(" << dst << ", one_v, " << dst << ", cur);\n"
+                          << indent << "Muls(" << dst << ", " << dst << ", 2.0f, cur);\n"
+                          << indent << "Adds(" << dst << ", " << dst << ", -1.0f, cur);\n";
+                    }
+                    else
+                    {
+                        // Copy / same-space cast.
+                        s << indent << "Muls(" << dst << ", " << operand(nd, 0) << ", 1.0f, cur);\n";
+                    }
+                    if (node_round[i]) emit_round(dst, indent);
+                }
+            };
+
+            auto emit_bool_mask_convert = [&](int i, const string &src_u8, const char *indent)
+            {
+                s << indent << "uint32_t cur128_" << i << " = (cur + 127u) & ~127u;\n"
+                  << indent << "LocalTensor<half> bh_t" << i << " = bh" << i << ".Get<half>();\n"
+                  << indent << "LocalTensor<float> bf_t" << i << " = bx" << i << ".Get<float>();\n"
+                  << indent << "LocalTensor<uint8_t> mi_msk" << i << " = bm_in" << i << ".Get<uint8_t>();\n"
+                  << indent << "Cast(bh_t" << i << ", " << src_u8 << ", RoundMode::CAST_NONE, cur128_" << i << ");\n"
+                  << indent << "Cast(bf_t" << i << ", bh_t" << i << ", RoundMode::CAST_NONE, cur128_" << i << ");\n"
+                  << indent << "CompareScalar(mi_msk" << i << ", bf_t" << i << ", 0.0f, CMPMODE::NE, cur128_" << i << ");\n";
+            };
+
+            auto emit_buffers = [&](bool red_mode)
+            {
+                s << "    TPipe pipe;\n";
+                for (int i = 0; i < n_in; i++)
+                    if (imode(i) == kInDense) s << "    TQue<QuePosition::VECIN, 2> qi" << i << ";\n";
+                for (int i = 0; i < n_out; i++)
+                    s << "    TQue<QuePosition::VECOUT, 2> qo" << i << ";\n";
+                for (int i = 0; i < n_in; i++)
+                    if (imode(i) != kInDense) s << "    TBuf<QuePosition::VECCALC> bp" << i << ";\n";
+                for (int i = 0; i < n_in; i++)
+                    if (imode(i) == kInScalar || imode(i) == kInRowBcast)
+                        s << "    TBuf<QuePosition::VECCALC> bs" << i << ";\n";
+                for (int i = 0; i < n_temp; i++)
+                    s << "    TBuf<QuePosition::VECCALC> bt" << i << ";\n";
+                for (int i = 0; i < n_mask; i++)
+                    s << "    TBuf<QuePosition::VECCALC> bm" << i << ";\n";
+                for (int i = 0; i < n_in; i++)
+                {
+                    if (idtype[i] == ns_bool)
+                    {
+                        s << "    TBuf<QuePosition::VECCALC> bh" << i << ";\n";
+                        s << "    TBuf<QuePosition::VECCALC> bx" << i << ";\n";
+                        s << "    TBuf<QuePosition::VECCALC> bm_in" << i << ";\n";
+                    }
+                    else if (widen && dtype_size(idtype[i]) < 4)
+                    {
+                        s << "    TBuf<QuePosition::VECCALC> bx" << i << ";\n";
+                    }
+                }
+                for (int i = 0; i < n_out; i++)
+                {
+                    if (red_mode && i == plan.reduce_out_idx)
+                    {
+                        s << "    TBuf<QuePosition::VECCALC> by" << i << ";\n";
+                        continue;
+                    }
+                    if (dtype_size(odtype[i]) < 4) s << "    TBuf<QuePosition::VECCALC> by" << i << ";\n";
+                }
+                if (any_round) s << "    TBuf<QuePosition::VECCALC> bsc;\n";
+                if (need_one) s << "    TBuf<QuePosition::VECCALC> bone;\n";
+                if (red_mode)
+                {
+                    s << "    TBuf<QuePosition::VECCALC> bacc;\n"
+                      << "    TBuf<QuePosition::VECCALC> bwork;\n"
+                      << "    TBuf<QuePosition::VECCALC> bred;\n";
+                }
+
+                // InitBuffer calls (kept in explicit integer/JT_TILE product form).
+                for (int i = 0; i < n_in; i++)
+                    if (imode(i) == kInDense)
+                        s << "    pipe.InitBuffer(qi" << i << ", 2, JT_TILE * " << dtype_size(idtype[i]) << ");\n";
+                for (int i = 0; i < n_out; i++)
+                {
+                    if (red_mode && i == plan.reduce_out_idx)
+                        s << "    pipe.InitBuffer(qo" << i << ", 2, " << kReduceOutChunk << " * " << dtype_size(odtype[i]) << ");\n";
+                    else
+                        s << "    pipe.InitBuffer(qo" << i << ", 2, JT_TILE * " << dtype_size(odtype[i]) << ");\n";
+                }
+                for (int i = 0; i < n_in; i++)
+                    if (imode(i) != kInDense)
+                        s << "    pipe.InitBuffer(bp" << i << ", JT_TILE * " << dtype_size(idtype[i]) << ");\n";
+                for (int i = 0; i < n_in; i++)
+                    if (imode(i) == kInScalar || imode(i) == kInRowBcast)
+                        s << "    pipe.InitBuffer(bs" << i << ", 32);\n";
+                for (int i = 0; i < n_temp; i++)
+                    s << "    pipe.InitBuffer(bt" << i << ", JT_TILE * 4);\n";
+                for (int i = 0; i < n_mask; i++)
+                    s << "    pipe.InitBuffer(bm" << i << ", JT_TILE * 1);\n";
+                for (int i = 0; i < n_in; i++)
+                {
+                    if (idtype[i] == ns_bool)
+                    {
+                        s << "    pipe.InitBuffer(bh" << i << ", JT_TILE * 2);\n";
+                        s << "    pipe.InitBuffer(bx" << i << ", JT_TILE * 4);\n";
+                        s << "    pipe.InitBuffer(bm_in" << i << ", JT_TILE * 1);\n";
+                    }
+                    else if (widen && dtype_size(idtype[i]) < 4)
+                    {
+                        s << "    pipe.InitBuffer(bx" << i << ", JT_TILE * 4);\n";
+                    }
+                }
+                for (int i = 0; i < n_out; i++)
+                {
+                    if (red_mode && i == plan.reduce_out_idx)
+                        s << "    pipe.InitBuffer(by" << i << ", " << kReduceOutChunk << " * 4);\n";
+                    else if (dtype_size(odtype[i]) < 4)
+                        s << "    pipe.InitBuffer(by" << i << ", JT_TILE * 4);\n";
+                }
+                if (any_round) s << "    pipe.InitBuffer(bsc, JT_TILE * 2);\n";
+                if (need_one) s << "    pipe.InitBuffer(bone, JT_TILE * 4);\n";
+                if (red_mode)
+                {
+                    s << "    pipe.InitBuffer(bacc, JT_TILE * 4);\n"
+                      << "    pipe.InitBuffer(bwork, JT_TILE * 1);\n"
+                      << "    pipe.InitBuffer(bred, 32);\n";
+                }
+            };
+
+            if (!has_reduce)
+            {
+                s << "extern \"C\" __global__ __aicore__ void jt_asc_kernel(\n    ";
+                for (int i = 0; i < n_in; i++) s << "GM_ADDR gi" << i << ", ";
+                for (int i = 0; i < n_out; i++) s << "GM_ADDR go" << i << ", ";
+                s << "uint32_t n)\n{\n"
+                  << "    uint32_t blocks = GetBlockNum();\n"
+                  << "    uint32_t bid = GetBlockIdx();\n"
+                  << "    uint32_t chunk = ((n + blocks - 1) / blocks + JT_ALIGN - 1) / JT_ALIGN * JT_ALIGN;\n"
+                  << "    uint32_t start = bid * chunk;\n"
+                  << "    if (start >= n) return;\n"
+                  << "    uint32_t len = (n - start) < chunk ? (n - start) : chunk;\n\n";
+                emit_buffers(false);
+                s << "\n";
+                for (int i = 0; i < n_in; i++)
+                {
+                    s << "    GlobalTensor<" << ctype_of(idtype[i]) << "> mi" << i << ";\n";
+                    if (period[i])
+                        s << "    mi" << i << ".SetGlobalBuffer((__gm__ " << ctype_of(idtype[i])
+                          << "*)gi" << i << ", " << period[i] << ");\n";
+                    else
+                        s << "    mi" << i << ".SetGlobalBuffer((__gm__ " << ctype_of(idtype[i])
+                          << "*)gi" << i << " + start, len);\n";
+                }
+                for (int i = 0; i < n_out; i++)
+                    s << "    GlobalTensor<" << ctype_of(odtype[i]) << "> mo" << i << ";\n"
+                      << "    mo" << i << ".SetGlobalBuffer((__gm__ " << ctype_of(odtype[i])
+                      << "*)go" << i << " + start, len);\n";
+
+                bool any_bcast = false;
+                for (int i = 0; i < n_in; i++) if (period[i]) any_bcast = true;
+                if (any_bcast) s << "\n";
+                for (int i = 0; i < n_in; i++)
+                {
+                    if (!period[i]) continue;
+                    const char *CT = ctype_of(idtype[i]);
+                    if (period[i] == 1)
+                    {
+                        s << "    LocalTensor<" << CT << "> p" << i << " = bp" << i << ".Get<" << CT << ">();\n"
+                          << "    {\n"
+                          << "        LocalTensor<" << CT << "> sv = bs" << i << ".Get<" << CT << ">();\n"
+                          << "        DataCopyExtParams sep{1, (uint32_t)" << dtype_size(idtype[i]) << ", 0, 0, 0};\n"
+                          << "        DataCopyPadExtParams<" << CT << "> spp{false, 0, 0, 0};\n"
+                          << "        DataCopyPad(sv, mi" << i << ", sep, spp);\n"
+                          << "        event_t ev = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::MTE2_S));\n"
+                          << "        SetFlag<HardEvent::MTE2_S>(ev);\n"
+                          << "        WaitFlag<HardEvent::MTE2_S>(ev);\n"
+                          << "        Duplicate(p" << i << ", sv.GetValue(0), JT_TILE);\n"
+                          << "    }\n";
+                    }
+                    else
+                    {
+                        s << "    LocalTensor<" << CT << "> p" << i << " = bp" << i << ".Get<" << CT << ">();\n"
+                          << "    for (int32_t r = 0; r < JT_TILE / " << period[i] << "; r++)\n"
+                          << "        DataCopy(p" << i << "[r * " << period[i] << "], mi" << i
+                          << ", " << period[i] << ");\n"
+                          << "    {\n"
+                          << "        event_t evb" << i << " = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::MTE2_V));\n"
+                          << "        SetFlag<HardEvent::MTE2_V>(evb" << i << ");\n"
+                          << "        WaitFlag<HardEvent::MTE2_V>(evb" << i << ");\n"
+                          << "    }\n";
+                    }
+                    if (idtype[i] == ns_bool)
+                    {
+                        s << "    {\n        uint32_t cur = JT_TILE;\n";
+                        emit_bool_mask_convert(i, "p" + S(i), "        ");
+                        s << "    }\n"
+                          << "    LocalTensor<uint8_t> mi_msk" << i << " = bm_in" << i << ".Get<uint8_t>();\n";
+                    }
+                    else if (widen && dtype_size(idtype[i]) < 4)
+                        s << "    LocalTensor<float> pf" << i << " = bx" << i << ".Get<float>();\n"
+                          << "    Cast(pf" << i << ", p" << i << ", RoundMode::CAST_NONE, JT_TILE);\n";
+                    else if (widen)
+                        s << "    LocalTensor<float> pf" << i << " = p" << i << ";\n";
+                }
+
+                if (need_one)
+                    s << "    LocalTensor<float> one_v = bone.Get<float>();\n"
+                      << "    Duplicate(one_v, 1.0f, JT_TILE);\n";
+                s << "\n    for (uint32_t off = 0; off < len; off += JT_TILE) {\n"
+                  << "        uint32_t cur = (len - off) < (uint32_t)JT_TILE ? (len - off) : (uint32_t)JT_TILE;\n";
+                for (int i = 0; i < n_in; i++)
+                {
+                    if (period[i]) continue;
+                    const char *CT = ctype_of(idtype[i]);
+                    int d = dtype_size(idtype[i]);
+                    int lane = vec_lane(idtype[i]);
+                    s << "        LocalTensor<" << CT << "> xr" << i << " = qi" << i << ".AllocTensor<" << CT << ">();\n"
+                      << "        if (cur % " << lane << " == 0) DataCopy(xr" << i << ", mi" << i << "[off], cur);\n"
+                      << "        else {\n"
+                      << "            DataCopyExtParams ep{1, cur * " << d << ", 0, 0, 0};\n"
+                      << "            DataCopyPadExtParams<" << CT << "> pp{false, 0, 0, 0};\n"
+                      << "            DataCopyPad(xr" << i << ", mi" << i << "[off], ep, pp);\n"
+                      << "        }\n"
+                      << "        qi" << i << ".EnQue(xr" << i << ");\n";
+                }
+                for (int i = 0; i < n_in; i++)
+                    if (!period[i]) s << "        xr" << i << " = qi" << i << ".DeQue<" << ctype_of(idtype[i]) << ">();\n";
+                for (int i = 0; i < n_in; i++)
+                {
+                    if (period[i]) continue;
+                    if (idtype[i] == ns_bool)
+                        emit_bool_mask_convert(i, "xr" + S(i), "        ");
+                    else if (widen && dtype_size(idtype[i]) < 4)
+                        s << "        LocalTensor<float> x" << i << " = bx" << i << ".Get<float>();\n"
+                          << "        Cast(x" << i << ", xr" << i << ", RoundMode::CAST_NONE, cur);\n";
+                    else
+                        s << "        LocalTensor<float> x" << i << " = xr" << i << ";\n";
+                }
+                for (int i = 0; i < n_out; i++)
+                {
+                    const char *CT = ctype_of(odtype[i]);
+                    s << "        LocalTensor<" << CT << "> yr" << i << " = qo" << i << ".AllocTensor<" << CT << ">();\n";
+                    if (dtype_size(odtype[i]) < 4)
+                        s << "        LocalTensor<float> y" << i << " = by" << i << ".Get<float>();\n";
+                    else
+                        s << "        LocalTensor<float> y" << i << " = yr" << i << ";\n";
+                }
+                for (int i = 0; i < n_temp; i++)
+                    s << "        LocalTensor<float> t" << i << " = bt" << i << ".Get<float>();\n";
+                for (int i = 0; i < n_mask; i++)
+                    s << "        LocalTensor<uint8_t> m" << i << " = bm" << i << ".Get<uint8_t>();\n";
+                if (any_round)
+                    s << "        LocalTensor<" << WT << "> scr = bsc.Get<" << WT << ">();\n";
+
+                emit_node_body("        ");
+
+                for (int i = 0; i < n_in; i++)
+                    if (!period[i]) s << "        qi" << i << ".FreeTensor(xr" << i << ");\n";
+                for (int i = 0; i < n_out; i++)
+                {
+                    const char *CT = ctype_of(odtype[i]);
+                    int lane = vec_lane(odtype[i]);
+                    int d = dtype_size(odtype[i]);
+                    if (d < 4)
+                        s << "        Cast(yr" << i << ", y" << i << ", RoundMode::CAST_RINT, cur);\n";
+                    s << "        qo" << i << ".EnQue(yr" << i << ");\n"
+                      << "        yr" << i << " = qo" << i << ".DeQue<" << CT << ">();\n"
+                      << "        if (cur % " << lane << " == 0) DataCopy(mo" << i << "[off], yr" << i << ", cur);\n"
+                      << "        else {\n"
+                      << "            DataCopyExtParams ep{1, cur * " << d << ", 0, 0, 0};\n"
+                      << "            DataCopyPad(mo" << i << "[off], yr" << i << ", ep);\n"
+                      << "        }\n"
+                      << "        qo" << i << ".FreeTensor(yr" << i << ");\n";
+                }
+                s << "    }\n}\n\n";
+
+                s << "extern \"C\" void jt_asc_launch(void** p, uint32_t n, uint32_t bd, void* stream)\n{\n"
+                  << "    jt_asc_kernel<<<bd, nullptr, (aclrtStream)stream>>>(\n        ";
+                for (int i = 0; i < n_in + n_out; i++) s << "(GM_ADDR)p[" << i << "], ";
+                s << "n);\n}\n";
+                return s.str();
+            }
+
+            // ---- Trailing-axis fused elementwise + reduction kernel --------
+            const int ro = plan.reduce_out_idx;
+            const Node &rnd = nodes[plan.reduce_node];
+            const string red_src = operand(rnd, 0);
+            const char *red_fn = (plan.reduce_ns == ns_maximum) ? "ReduceMax"
+                : (plan.reduce_ns == ns_minimum) ? "ReduceMin" : "ReduceSum";
+            const char *comb_vec_fn = (plan.reduce_ns == ns_maximum) ? "Max"
+                : (plan.reduce_ns == ns_minimum) ? "Min" : "Add";
+            const char *red_out_ct = ctype_of(odtype[ro]);
+            const int red_out_d = dtype_size(odtype[ro]);
+
+            s << "extern \"C\" __global__ __aicore__ void jt_asc_red_kernel(\n    ";
             for (int i = 0; i < n_in; i++) s << "GM_ADDR gi" << i << ", ";
             for (int i = 0; i < n_out; i++) s << "GM_ADDR go" << i << ", ";
-            s << "uint32_t n)\n{\n"
+            s << "uint32_t rows, uint32_t width)\n{\n"
               << "    uint32_t blocks = GetBlockNum();\n"
               << "    uint32_t bid = GetBlockIdx();\n"
-              << "    uint32_t chunk = ((n + blocks - 1) / blocks + JT_ALIGN - 1) / JT_ALIGN * JT_ALIGN;\n"
-              << "    uint32_t start = bid * chunk;\n"
-              << "    if (start >= n) return;\n"
-              << "    uint32_t len = (n - start) < chunk ? (n - start) : chunk;\n\n"
-              << "    TPipe pipe;\n";
-            for (int i = 0; i < n_in; i++)
-                if (!period[i]) s << "    TQue<QuePosition::VECIN, 2> qi" << i << ";\n";
-            for (int i = 0; i < n_out; i++)
-                s << "    TQue<QuePosition::VECOUT, 2> qo" << i << ";\n";
-            for (int i = 0; i < n_in; i++)
-                if (period[i]) s << "    TBuf<QuePosition::VECCALC> bp" << i << ";\n";
-            for (int i = 0; i < n_in; i++)
-                if (period[i] == 1) s << "    TBuf<QuePosition::VECCALC> bs" << i << ";\n";
-            for (int i = 0; i < n_temp; i++)
-                s << "    TBuf<QuePosition::VECCALC> bt" << i << ";\n";
-            for (int i = 0; i < n_in; i++)
-                if (widen && dtype_size(idtype[i]) < 4) s << "    TBuf<QuePosition::VECCALC> bx" << i << ";\n";
-            for (int i = 0; i < n_out; i++)
-                if (dtype_size(odtype[i]) < 4) s << "    TBuf<QuePosition::VECCALC> by" << i << ";\n";
-            if (plan.scratch) s << "    TBuf<QuePosition::VECCALC> bsc;\n";
-            for (int i = 0; i < n_in; i++)
-                if (!period[i]) s << "    pipe.InitBuffer(qi" << i << ", 2, JT_TILE * " << dtype_size(idtype[i]) << ");\n";
-            for (int i = 0; i < n_out; i++)
-                s << "    pipe.InitBuffer(qo" << i << ", 2, JT_TILE * " << dtype_size(odtype[i]) << ");\n";
-            for (int i = 0; i < n_in; i++)
-                if (period[i]) s << "    pipe.InitBuffer(bp" << i << ", JT_TILE * " << dtype_size(idtype[i]) << ");\n";
-            for (int i = 0; i < n_in; i++)
-                if (period[i] == 1) s << "    pipe.InitBuffer(bs" << i << ", 32);\n";
-            for (int i = 0; i < n_temp; i++)
-                s << "    pipe.InitBuffer(bt" << i << ", JT_TILE * 4);\n";
-            for (int i = 0; i < n_in; i++)
-                if (widen && dtype_size(idtype[i]) < 4) s << "    pipe.InitBuffer(bx" << i << ", JT_TILE * 4);\n";
-            for (int i = 0; i < n_out; i++)
-                if (dtype_size(odtype[i]) < 4) s << "    pipe.InitBuffer(by" << i << ", JT_TILE * 4);\n";
-            if (plan.scratch) s << "    pipe.InitBuffer(bsc, JT_TILE * 2);\n";
+              << "    uint32_t rows_per_blk = (rows + blocks - 1) / blocks;\n"
+              << "    uint32_t r_start = bid * rows_per_blk;\n"
+              << "    if (r_start >= rows) return;\n"
+              << "    uint32_t r_end = r_start + rows_per_blk;\n"
+              << "    if (r_end > rows) r_end = rows;\n"
+              << "    uint64_t width64 = (uint64_t)width;\n\n";
+            emit_buffers(true);
             s << "\n";
+
             for (int i = 0; i < n_in; i++)
             {
-                s << "    GlobalTensor<" << ctype_of(idtype[i]) << "> mi" << i << ";\n";
-                if (period[i])
-                    s << "    mi" << i << ".SetGlobalBuffer((__gm__ " << ctype_of(idtype[i])
-                      << "*)gi" << i << ", " << period[i] << ");\n";
+                int m = imode(i);
+                const char *CT = ctype_of(idtype[i]);
+                s << "    GlobalTensor<" << CT << "> mi" << i << ";\n";
+                if (m == kInDense)
+                    s << "    mi" << i << ".SetGlobalBuffer((__gm__ " << CT << "*)gi" << i
+                      << ", (uint64_t)rows * width64);\n";
+                else if (m == kInRowBcast)
+                    s << "    mi" << i << ".SetGlobalBuffer((__gm__ " << CT << "*)gi" << i
+                      << ", (uint64_t)rows);\n";
                 else
-                    s << "    mi" << i << ".SetGlobalBuffer((__gm__ " << ctype_of(idtype[i])
-                      << "*)gi" << i << " + start, len);\n";
+                    s << "    mi" << i << ".SetGlobalBuffer((__gm__ " << CT << "*)gi" << i
+                      << ", " << period[i] << ");\n";
             }
             for (int i = 0; i < n_out; i++)
-                s << "    GlobalTensor<" << ctype_of(odtype[i]) << "> mo" << i << ";\n"
-                  << "    mo" << i << ".SetGlobalBuffer((__gm__ " << ctype_of(odtype[i])
-                  << "*)go" << i << " + start, len);\n";
+            {
+                const char *CT = ctype_of(odtype[i]);
+                s << "    GlobalTensor<" << CT << "> mo" << i << ";\n";
+                if (i == ro)
+                    s << "    mo" << i << ".SetGlobalBuffer((__gm__ " << CT << "*)go" << i
+                      << ", (uint64_t)rows);\n";
+                else
+                    s << "    mo" << i << ".SetGlobalBuffer((__gm__ " << CT << "*)go" << i
+                      << ", (uint64_t)rows * width64);\n";
+            }
 
-            // Materialise every broadcast operand once, tiled to JT_TILE.
-            bool any_bcast = false;
-            for (int i = 0; i < n_in; i++) if (period[i]) any_bcast = true;
-            if (any_bcast) s << "\n";
+            // Preload scalar and trailing-broadcast operands once per core.
             for (int i = 0; i < n_in; i++)
             {
-                if (!period[i]) continue;
+                int m = imode(i);
+                if (m != kInScalar && m != kInTrailingBcast) continue;
                 const char *CT = ctype_of(idtype[i]);
-                if (period[i] == 1)
+                if (m == kInScalar)
                 {
                     s << "    LocalTensor<" << CT << "> p" << i << " = bp" << i << ".Get<" << CT << ">();\n"
                       << "    {\n"
@@ -463,133 +1060,229 @@ namespace jittor
                 else
                 {
                     s << "    LocalTensor<" << CT << "> p" << i << " = bp" << i << ".Get<" << CT << ">();\n"
-                      << "    for (int32_t r = 0; r < JT_TILE / " << period[i] << "; r++)\n"
-                      << "        DataCopy(p" << i << "[r * " << period[i] << "], mi" << i
+                      << "    for (int32_t rep = 0; rep < JT_TILE / " << period[i] << "; rep++)\n"
+                      << "        DataCopy(p" << i << "[rep * " << period[i] << "], mi" << i
                       << ", " << period[i] << ");\n"
-                      // A plain TBuf has no queue events, and --cce-auto-sync
-                      // does not order this MTE2 fill before the vector reads
-                      // of the same buffer: without the barrier the first
-                      // tile used uninitialized UB (NaN results on 910B3).
                       << "    {\n"
-                      << "        event_t evb" << i << " = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::MTE2_V));\n"
-                      << "        SetFlag<HardEvent::MTE2_V>(evb" << i << ");\n"
-                      << "        WaitFlag<HardEvent::MTE2_V>(evb" << i << ");\n"
+                      << "        event_t evb = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::MTE2_V));\n"
+                      << "        SetFlag<HardEvent::MTE2_V>(evb);\n"
+                      << "        WaitFlag<HardEvent::MTE2_V>(evb);\n"
                       << "    }\n";
                 }
-                if (widen && dtype_size(idtype[i]) < 4)
+                if (idtype[i] == ns_bool)
+                {
+                    s << "    {\n        uint32_t cur = JT_TILE;\n";
+                    emit_bool_mask_convert(i, "p" + S(i), "        ");
+                    s << "    }\n"
+                      << "    LocalTensor<uint8_t> mi_msk" << i << " = bm_in" << i << ".Get<uint8_t>();\n";
+                }
+                else if (widen && dtype_size(idtype[i]) < 4)
                     s << "    LocalTensor<float> pf" << i << " = bx" << i << ".Get<float>();\n"
                       << "    Cast(pf" << i << ", p" << i << ", RoundMode::CAST_NONE, JT_TILE);\n";
                 else if (widen)
                     s << "    LocalTensor<float> pf" << i << " = p" << i << ";\n";
             }
 
-            s << "\n    for (uint32_t off = 0; off < len; off += JT_TILE) {\n"
-              << "        uint32_t cur = (len - off) < (uint32_t)JT_TILE ? (len - off) : (uint32_t)JT_TILE;\n";
+            s << "\n    LocalTensor<float> acc_v = bacc.Get<float>();\n"
+              << "    LocalTensor<float> work_v = bwork.Get<float>();\n"
+              << "    LocalTensor<float> red_v = bred.Get<float>();\n"
+              << "    LocalTensor<float> out_f = by" << ro << ".Get<float>();\n";
+            for (int i = 0; i < n_temp; i++)
+                s << "    LocalTensor<float> t" << i << " = bt" << i << ".Get<float>();\n";
+            for (int i = 0; i < n_mask; i++)
+                s << "    LocalTensor<uint8_t> m" << i << " = bm" << i << ".Get<uint8_t>();\n";
+            if (any_round)
+                s << "    LocalTensor<" << WT << "> scr = bsc.Get<" << WT << ">();\n";
+            if (need_one)
+                s << "    LocalTensor<float> one_v = bone.Get<float>();\n"
+                  << "    Duplicate(one_v, 1.0f, JT_TILE);\n";
             for (int i = 0; i < n_in; i++)
             {
-                if (period[i]) continue;
+                if (imode(i) != kInRowBcast) continue;
+                const char *CT = ctype_of(idtype[i]);
+                s << "    LocalTensor<" << CT << "> p" << i << " = bp" << i << ".Get<" << CT << ">();\n";
+                if (widen && dtype_size(idtype[i]) < 4)
+                    s << "    LocalTensor<float> pf" << i << " = bx" << i << ".Get<float>();\n";
+                else if (widen)
+                    s << "    LocalTensor<float> pf" << i << " = p" << i << ";\n";
+            }
+
+            s << "\n    for (uint32_t rb = r_start; rb < r_end; rb += " << kReduceOutChunk << ") {\n"
+              << "        uint32_t bcnt = (r_end - rb) < (uint32_t)" << kReduceOutChunk
+              << " ? (r_end - rb) : (uint32_t)" << kReduceOutChunk << ";\n"
+              << "        for (uint32_t bi = 0; bi < bcnt; bi++) {\n"
+              << "            uint32_t r = rb + bi;\n"
+              << "            uint64_t row_base = (uint64_t)r * width64;\n";
+
+            // Per-row scalar load for row-broadcast inputs [M, 1].
+            for (int i = 0; i < n_in; i++)
+            {
+                if (imode(i) != kInRowBcast) continue;
+                const char *CT = ctype_of(idtype[i]);
+                s << "            {\n"
+                  << "                LocalTensor<" << CT << "> sv = bs" << i << ".Get<" << CT << ">();\n"
+                  << "                DataCopyExtParams sep{1, (uint32_t)" << dtype_size(idtype[i]) << ", 0, 0, 0};\n"
+                  << "                DataCopyPadExtParams<" << CT << "> spp{false, 0, 0, 0};\n"
+                  << "                DataCopyPad(sv, mi" << i << "[r], sep, spp);\n"
+                  << "                event_t evm = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::MTE2_S));\n"
+                  << "                SetFlag<HardEvent::MTE2_S>(evm);\n"
+                  << "                WaitFlag<HardEvent::MTE2_S>(evm);\n"
+                  << "                " << CT << " rval = sv.GetValue(0);\n"
+                  << "                event_t evs = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::S_MTE2));\n"
+                  << "                SetFlag<HardEvent::S_MTE2>(evs);\n"
+                  << "                WaitFlag<HardEvent::S_MTE2>(evs);\n"
+                  << "                Duplicate(p" << i << ", rval, JT_TILE);\n";
+                if (widen && dtype_size(idtype[i]) < 4)
+                    s << "                Cast(pf" << i << ", p" << i << ", RoundMode::CAST_NONE, JT_TILE);\n";
+                s << "            }\n";
+            }
+
+            s << "            bool has_full = false;\n"
+              << "            bool has_tail = false;\n"
+              << "            float tail_val = 0.0f;\n"
+              << "            for (uint32_t off = 0; off < width; off += JT_TILE) {\n"
+              << "                uint32_t cur = (width - off) < (uint32_t)JT_TILE ? (width - off) : (uint32_t)JT_TILE;\n";
+
+            for (int i = 0; i < n_in; i++)
+            {
+                if (imode(i) != kInDense) continue;
                 const char *CT = ctype_of(idtype[i]);
                 int d = dtype_size(idtype[i]);
                 int lane = vec_lane(idtype[i]);
-                s << "        LocalTensor<" << CT << "> xr" << i << " = qi" << i << ".AllocTensor<" << CT << ">();\n"
-                  << "        if (cur % " << lane << " == 0) DataCopy(xr" << i << ", mi" << i << "[off], cur);\n"
-                  << "        else {\n"
-                  << "            DataCopyExtParams ep{1, cur * " << d << ", 0, 0, 0};\n"
-                  << "            DataCopyPadExtParams<" << CT << "> pp{false, 0, 0, 0};\n"
-                  << "            DataCopyPad(xr" << i << ", mi" << i << "[off], ep, pp);\n"
-                  << "        }\n"
-                  << "        qi" << i << ".EnQue(xr" << i << ");\n";
+                s << "                LocalTensor<" << CT << "> xr" << i << " = qi" << i << ".AllocTensor<" << CT << ">();\n"
+                  << "                if ((row_base + off) % " << lane << " == 0 && cur % " << lane << " == 0)\n"
+                  << "                    DataCopy(xr" << i << ", mi" << i << "[row_base + off], cur);\n"
+                  << "                else {\n"
+                  << "                    DataCopyExtParams ep{1, cur * " << d << ", 0, 0, 0};\n"
+                  << "                    DataCopyPadExtParams<" << CT << "> pp{false, 0, 0, 0};\n"
+                  << "                    DataCopyPad(xr" << i << ", mi" << i << "[row_base + off], ep, pp);\n"
+                  << "                }\n"
+                  << "                qi" << i << ".EnQue(xr" << i << ");\n";
             }
             for (int i = 0; i < n_in; i++)
-                if (!period[i]) s << "        xr" << i << " = qi" << i << ".DeQue<" << ctype_of(idtype[i]) << ">();\n";
+                if (imode(i) == kInDense)
+                    s << "                xr" << i << " = qi" << i << ".DeQue<" << ctype_of(idtype[i]) << ">();\n";
             for (int i = 0; i < n_in; i++)
             {
-                if (period[i]) continue;
-                if (widen && dtype_size(idtype[i]) < 4)
-                    s << "        LocalTensor<float> x" << i << " = bx" << i << ".Get<float>();\n"
-                      << "        Cast(x" << i << ", xr" << i << ", RoundMode::CAST_NONE, cur);\n";
+                if (imode(i) != kInDense) continue;
+                if (idtype[i] == ns_bool)
+                    emit_bool_mask_convert(i, "xr" + S(i), "                ");
+                else if (widen && dtype_size(idtype[i]) < 4)
+                    s << "                LocalTensor<float> x" << i << " = bx" << i << ".Get<float>();\n"
+                      << "                Cast(x" << i << ", xr" << i << ", RoundMode::CAST_NONE, cur);\n";
                 else
-                    s << "        LocalTensor<float> x" << i << " = xr" << i << ";\n";
+                    s << "                LocalTensor<float> x" << i << " = xr" << i << ";\n";
             }
             for (int i = 0; i < n_out; i++)
             {
+                if (i == ro) continue;
                 const char *CT = ctype_of(odtype[i]);
-                s << "        LocalTensor<" << CT << "> yr" << i << " = qo" << i << ".AllocTensor<" << CT << ">();\n";
+                s << "                LocalTensor<" << CT << "> yr" << i << " = qo" << i << ".AllocTensor<" << CT << ">();\n";
                 if (dtype_size(odtype[i]) < 4)
-                    s << "        LocalTensor<float> y" << i << " = by" << i << ".Get<float>();\n";
+                    s << "                LocalTensor<float> y" << i << " = by" << i << ".Get<float>();\n";
                 else
-                    s << "        LocalTensor<float> y" << i << " = yr" << i << ";\n";
+                    s << "                LocalTensor<float> y" << i << " = yr" << i << ";\n";
             }
-            for (int i = 0; i < n_temp; i++)
-                s << "        LocalTensor<float> t" << i << " = bt" << i << ".Get<float>();\n";
-            if (plan.scratch)
-                s << "        LocalTensor<" << WT << "> scr = bsc.Get<" << WT << ">();\n";
 
-            auto emit_round = [&](const string &dst)
-            {
-                s << "        Cast(scr, " << dst << ", RoundMode::CAST_RINT, cur);\n"
-                  << "        Cast(" << dst << ", scr, RoundMode::CAST_NONE, cur);\n";
-            };
+            emit_node_body("                ");
 
-            for (int i = 0; i < nn; i++)
-            {
-                const Node &nd = nodes[i];
-                string dst = value_name(i);
-                s << "        ";
-                if (nd.kind == kConst)
-                {
-                    char cbuf[48];
-                    std::snprintf(cbuf, sizeof(cbuf), "%.17g", nd.cval);
-                    s << "Duplicate(" << dst << ", (float)(" << cbuf << "), cur);\n";
-                    continue;
-                }
-                if (nd.kind == kBinary)
-                {
-                    s << binary_intrinsic(nd.ns) << "(" << dst << ", "
-                      << operand(nd, 0) << ", " << operand(nd, 1) << ", cur);\n";
-                }
-                else if (nd.kind == kUnary && nd.ns == ns_abs)
-                {
-                    s << "Abs(" << dst << ", " << operand(nd, 0) << ", cur);\n";
-                }
-                else if (nd.kind == kUnary && nd.ns == ns_negative)
-                {
-                    s << "Muls(" << dst << ", " << operand(nd, 0) << ", -1.0f, cur);\n";
-                }
-                else
-                {
-                    // Copy / same-space cast. Multiplying by one is exact for
-                    // float32 and for every half/bf16 value the vector unit
-                    // passes through.
-                    s << "Muls(" << dst << ", " << operand(nd, 0) << ", 1.0f, cur);\n";
-                }
-                if (nd.round && plan.scratch) emit_round(dst);
-            }
+            // Accumulate tile into row reduction.
+            s << "                if (width <= (uint32_t)JT_TILE) {\n"
+              << "                    " << red_fn << "(red_v, " << red_src << ", work_v, (int32_t)cur);\n"
+              << "                    event_t evr = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::V_S));\n"
+              << "                    SetFlag<HardEvent::V_S>(evr);\n"
+              << "                    WaitFlag<HardEvent::V_S>(evr);\n"
+              << "                    tail_val = red_v.GetValue(0);\n"
+              << "                    event_t evr2 = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::S_V));\n"
+              << "                    SetFlag<HardEvent::S_V>(evr2);\n"
+              << "                    WaitFlag<HardEvent::S_V>(evr2);\n"
+              << "                    has_tail = true;\n"
+              << "                } else if (cur == (uint32_t)JT_TILE) {\n"
+              << "                    if (!has_full) {\n"
+              << "                        Muls(acc_v, " << red_src << ", 1.0f, JT_TILE);\n"
+              << "                        has_full = true;\n"
+              << "                    } else {\n"
+              << "                        " << comb_vec_fn << "(acc_v, acc_v, " << red_src << ", JT_TILE);\n"
+              << "                    }\n"
+              << "                } else {\n"
+              << "                    " << red_fn << "(red_v, " << red_src << ", work_v, (int32_t)cur);\n"
+              << "                    event_t evr = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::V_S));\n"
+              << "                    SetFlag<HardEvent::V_S>(evr);\n"
+              << "                    WaitFlag<HardEvent::V_S>(evr);\n"
+              << "                    tail_val = red_v.GetValue(0);\n"
+              << "                    event_t evr2 = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::S_V));\n"
+              << "                    SetFlag<HardEvent::S_V>(evr2);\n"
+              << "                    WaitFlag<HardEvent::S_V>(evr2);\n"
+              << "                    has_tail = true;\n"
+              << "                }\n";
 
             for (int i = 0; i < n_in; i++)
-                if (!period[i]) s << "        qi" << i << ".FreeTensor(xr" << i << ");\n";
+                if (imode(i) == kInDense) s << "                qi" << i << ".FreeTensor(xr" << i << ");\n";
             for (int i = 0; i < n_out; i++)
             {
+                if (i == ro) continue;
                 const char *CT = ctype_of(odtype[i]);
                 int lane = vec_lane(odtype[i]);
                 int d = dtype_size(odtype[i]);
                 if (d < 4)
-                    s << "        Cast(yr" << i << ", y" << i << ", RoundMode::CAST_RINT, cur);\n";
-                s << "        qo" << i << ".EnQue(yr" << i << ");\n"
-                  << "        yr" << i << " = qo" << i << ".DeQue<" << CT << ">();\n"
-                  << "        if (cur % " << lane << " == 0) DataCopy(mo" << i << "[off], yr" << i << ", cur);\n"
-                  << "        else {\n"
-                  << "            DataCopyExtParams ep{1, cur * " << d << ", 0, 0, 0};\n"
-                  << "            DataCopyPad(mo" << i << "[off], yr" << i << ", ep);\n"
-                  << "        }\n"
-                  << "        qo" << i << ".FreeTensor(yr" << i << ");\n";
+                    s << "                Cast(yr" << i << ", y" << i << ", RoundMode::CAST_RINT, cur);\n";
+                s << "                qo" << i << ".EnQue(yr" << i << ");\n"
+                  << "                yr" << i << " = qo" << i << ".DeQue<" << CT << ">();\n"
+                  << "                if ((row_base + off) % " << lane << " == 0 && cur % " << lane << " == 0)\n"
+                  << "                    DataCopy(mo" << i << "[row_base + off], yr" << i << ", cur);\n"
+                  << "                else {\n"
+                  << "                    DataCopyExtParams ep{1, cur * " << d << ", 0, 0, 0};\n"
+                  << "                    DataCopyPad(mo" << i << "[row_base + off], yr" << i << ", ep);\n"
+                  << "                }\n"
+                  << "                qo" << i << ".FreeTensor(yr" << i << ");\n";
             }
-            s << "    }\n}\n\n";
 
-            s << "extern \"C\" void jt_asc_launch(void** p, uint32_t n, uint32_t bd, void* stream)\n{\n"
-              << "    jt_asc_kernel<<<bd, nullptr, (aclrtStream)stream>>>(\n        ";
+            s << "            }\n"
+              << "            float row_val = tail_val;\n"
+              << "            if (has_full) {\n"
+              << "                " << red_fn << "(red_v, acc_v, work_v, JT_TILE);\n"
+              << "                event_t evf = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::V_S));\n"
+              << "                SetFlag<HardEvent::V_S>(evf);\n"
+              << "                WaitFlag<HardEvent::V_S>(evf);\n"
+              << "                float fval = red_v.GetValue(0);\n"
+              << "                event_t evf2 = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::S_V));\n"
+              << "                SetFlag<HardEvent::S_V>(evf2);\n"
+              << "                WaitFlag<HardEvent::S_V>(evf2);\n";
+            if (plan.reduce_ns == ns_maximum)
+                s << "                row_val = has_tail ? ((tail_val != tail_val || fval != fval) ? (tail_val + fval) : (tail_val > fval ? tail_val : fval)) : fval;\n";
+            else if (plan.reduce_ns == ns_minimum)
+                s << "                row_val = has_tail ? ((tail_val != tail_val || fval != fval) ? (tail_val + fval) : (tail_val < fval ? tail_val : fval)) : fval;\n";
+            else
+                s << "                row_val = has_tail ? (fval + tail_val) : fval;\n";
+            s << "            }\n";
+            if (plan.reduce_ns == ns_mean)
+                s << "            row_val = row_val / (float)(int32_t)width;\n";
+            s << "            out_f.SetValue(bi, row_val);\n"
+              << "        }\n"
+              << "        event_t evout = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::S_V));\n"
+              << "        SetFlag<HardEvent::S_V>(evout);\n"
+              << "        WaitFlag<HardEvent::S_V>(evout);\n"
+              << "        LocalTensor<" << red_out_ct << "> yr" << ro << " = qo" << ro << ".AllocTensor<" << red_out_ct << ">();\n";
+            if (red_out_d < 4)
+                s << "        Cast(yr" << ro << ", out_f, RoundMode::CAST_RINT, " << kReduceOutChunk << ");\n";
+            else
+                s << "        Muls(yr" << ro << ", out_f, 1.0f, " << kReduceOutChunk << ");\n";
+            s << "        qo" << ro << ".EnQue(yr" << ro << ");\n"
+              << "        yr" << ro << " = qo" << ro << ".DeQue<" << red_out_ct << ">();\n"
+              << "        {\n"
+              << "            DataCopyExtParams ep{1, bcnt * " << red_out_d << ", 0, 0, 0};\n"
+              << "            DataCopyPad(mo" << ro << "[rb], yr" << ro << ", ep);\n"
+              << "        }\n"
+              << "        qo" << ro << ".FreeTensor(yr" << ro << ");\n"
+              << "        event_t evvs = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::V_S));\n"
+              << "        SetFlag<HardEvent::V_S>(evvs);\n"
+              << "        WaitFlag<HardEvent::V_S>(evvs);\n"
+              << "    }\n}\n\n";
+
+            s << "extern \"C\" void jt_asc_launch_red(void** p, uint32_t rows, uint32_t width, uint32_t bd, void* stream)\n{\n"
+              << "    jt_asc_red_kernel<<<bd, nullptr, (aclrtStream)stream>>>(\n        ";
             for (int i = 0; i < n_in + n_out; i++) s << "(GM_ADDR)p[" << i << "], ";
-            s << "n);\n}\n";
+            s << "rows, width);\n}\n";
             return s.str();
         }
 
@@ -617,12 +1310,6 @@ namespace jittor
             return string();
         }
 
-        // clang picks the newest /usr/lib/gcc/<triple>/<n> directory, which on
-        // this image holds no C++ headers at all; name the real ones instead.
-        // The directory is not always the integer major version: openEuler's
-        // GCC 10.3 installs its headers under "/usr/include/c++/10.3.1", and
-        // the old integer scan found nothing there -- which silently disabled
-        // AscendC fusion for every group on the machine.
         string host_cxx_includes()
         {
             static const char *triples[] = {
@@ -657,8 +1344,6 @@ namespace jittor
             return out;
         }
 
-        // dav-c310-vec for Ascend950, dav-c220-vec for 910B, ... read from the
-        // installed platform config rather than guessed from the chip name.
         string ccec_arch(const string &home, const string &devkit)
         {
             const char *soc = aclrtGetSocName();
@@ -681,10 +1366,6 @@ namespace jittor
             return text.substr(pos, end == string::npos ? end : end - pos);
         }
 
-        // How many vector cores to spread a kernel over. Measured on
-        // Ascend950PR (benchmarks/acl/probes/asc_fuse_bench.cc): using all 56 rather
-        // than 48 is worth ~10% at 4M elements and neutral below that; using
-        // half of them costs ~80%.
         int vector_cores()
         {
             static const int cached = []() -> int {
@@ -798,9 +1479,6 @@ namespace jittor
 
         int spawn_shell_to_log(const string &cmd, const string &log_path)
         {
-            // posix_spawn uses clone(CLONE_VFORK) on Linux and never runs
-            // pthread_atfork handlers, avoiding any async-worker self-deadlock
-            // when a cold ccec compile runs on the async execution thread.
             posix_spawn_file_actions_t actions;
             if (posix_spawn_file_actions_init(&actions) != 0)
                 return -1;
@@ -852,9 +1530,6 @@ namespace jittor
             Toolchain &tc = toolchain();
             if (!tc.ready) { lib_cache[cache_key] = KernelLib(); return nullptr; }
 
-            // Scope the on-disk kernel cache by compiler path, target ISA flags,
-            // and link flags so a cache directory shared across SoCs or CANN
-            // versions can never collide or reuse an incompatible .so binary.
             string disk_payload = "// jittor_ascendc_tc: ccec=" + tc.ccec
                 + " flags=" + tc.flags + " link=" + tc.link + "\n" + src;
             string tag = hex64(fnv1a(disk_payload));
@@ -862,9 +1537,6 @@ namespace jittor
             string cc = base + ".cc";
             string so = base + ".so";
 
-            // Reuse a kernel an earlier process built, but only after proving
-            // the cached source + toolchain header matches exactly: the file
-            // name is a hash, and a hash is not an identity.
             bool reusable = false;
             if (jit_compiler::file_exist(so) && jit_compiler::file_exist(cc))
             {
@@ -893,8 +1565,6 @@ namespace jittor
                     lib_cache[cache_key] = KernelLib();
                     return nullptr;
                 }
-                // Publish .cc before .so so concurrent readers checking both
-                // files never observe a published .so without its matching .cc.
                 std::rename(cc_tmp.c_str(), cc.c_str());
                 std::rename(so_tmp.c_str(), so.c_str());
                 std::remove(log.c_str());
@@ -923,26 +1593,33 @@ namespace jittor
         std::mutex hit_mutex;
         std::unordered_map<string, int> hit_counts;
 
-        // Fork-safe hot-group compilation (zero persistent background threads):
-        // - Already in memory or cached on disk (.so exists): load & return immediately.
-        // - acl_ascendc_min_hits <= 0: compile on first hit.
-        // - Otherwise run via aclnn for the first (min_hits - 1) calls so 1-shot graphs
-        //   and unit tests pay zero ccec compile cost; compile synchronously on hit == min_hits.
-        LaunchFn build_or_get(const string &src, bool &pending_out)
+        void *build_or_get_symbol(const string &tag_prefix, const string &src,
+                                  const char *symbol_name, bool &pending_out)
         {
             pending_out = false;
-            const string tag = "acl_asc_" + hex64(fnv1a(src));
-            const string cache_key = tag + ":jt_asc_launch";
+            const string tag = tag_prefix + "_" + hex64(fnv1a(src));
+            const string cache_key = tag + ":" + symbol_name;
             {
                 std::lock_guard<std::mutex> lock(lib_mutex);
-                auto it = lib_cache.find(cache_key);
+                string full_key;
+                full_key.reserve(tag_prefix.size() + std::strlen(symbol_name) + src.size() + 2);
+                full_key += tag_prefix;
+                full_key.push_back('\0');
+                full_key += symbol_name;
+                full_key.push_back('\0');
+                full_key += src;
+                auto it = lib_cache.find(full_key);
                 if (it != lib_cache.end())
-                    return reinterpret_cast<LaunchFn>(it->second.symbol);
+                    return it->second.symbol;
             }
             if (acl_ascendc_min_hits > 1)
             {
-                const string jit_dir = cache_path + "/jit";
-                const string so = jit_dir + "/" + tag + ".so";
+                Toolchain &tc = toolchain();
+                if (!tc.ready) return nullptr;
+                string disk_payload = "// jittor_ascendc_tc: ccec=" + tc.ccec
+                    + " flags=" + tc.flags + " link=" + tc.link + "\n" + src;
+                const string so = cache_path + "/jit/" + tag_prefix + "_"
+                    + hex64(fnv1a(disk_payload)) + ".so";
                 if (access(so.c_str(), R_OK) != 0)
                 {
                     if (capture_held_frees != nullptr)
@@ -962,8 +1639,38 @@ namespace jittor
                     }
                 }
             }
-            return reinterpret_cast<LaunchFn>(
-                compile_or_get_symbol("acl_asc", src, "jt_asc_launch"));
+            return compile_or_get_symbol(tag_prefix, src, symbol_name);
+        }
+
+        // Check whether a ReduceOp reduces strictly trailing contiguous axes.
+        bool check_trailing_reduce(ReduceOp *rop, int &trailing_dims, int64 &rows, int64 &width)
+        {
+            if (!rop || !reduce_supported(rop->ns)) return false;
+            Var *x = rop->x;
+            Var *y = rop->y;
+            if (!x || !y) return false;
+            const int rank = (int)x->shape.size();
+            if (rank <= 0 || rank > 30) return false;
+            const uint32 mask = rop->reduce_mask;
+            if (mask == 0) return false;
+            int k = rank;
+            while (k > 0 && (mask & (1u << (k - 1)))) k--;
+            if (k == rank) return false;
+            // Ensure no earlier bit below k is set.
+            if (k > 0 && (mask & ((1u << k) - 1u)) != 0) return false;
+            int64 m = 1, r = 1;
+            for (int d = 0; d < k; d++) m *= x->shape[d];
+            for (int d = k; d < rank; d++) r *= x->shape[d];
+            if (m <= 0 || r < 2 || m > (int64)0x7fffffff || r > (int64)0x7fffffff)
+                return false;
+            if (y->num != m) return false;
+            // Avoid regressing huge single-row reductions where CANN's multi-core
+            // tree reduce beats a single-block loop.
+            if (m < 8 && r > 65536) return false;
+            trailing_dims = rank - k;
+            rows = m;
+            width = r;
+            return true;
         }
 
         // ---- analysis -----------------------------------------------------
@@ -974,12 +1681,26 @@ namespace jittor
             if (nn == 0 || nn > kMaxNodes) return reject("group too large");
             if (nn < acl_ascendc_min_nodes) return reject("group below acl_ascendc_min_nodes");
 
-            // Dtypes present.  A group with any half/bfloat16 var computes in
-            // float32 (this arch has no bfloat16 vector arithmetic through
-            // these intrinsics) and re-rounds where the graph does, so the
-            // result is the one the per-node path produces.
+            // Check for at most one terminal trailing-axis ReduceOp.
+            int reduce_op_idx = -1;
+            int trailing_dims = 0;
+            int64 red_rows = 0, red_width = 0;
+            for (int i = 0; i < nn; i++)
+            {
+                if (std::strcmp(ops[i]->name(), "reduce") == 0)
+                {
+                    if (reduce_op_idx >= 0) return reject("multiple reduce nodes");
+                    auto *rop = static_cast<ReduceOp *>(ops[i]);
+                    if (!check_trailing_reduce(rop, trailing_dims, red_rows, red_width))
+                        return reject("unsupported reduce axes/size");
+                    reduce_op_idx = i;
+                }
+            }
+            if (reduce_op_idx >= 0 && nn < 2)
+                return reject("standalone reduce without prologue");
+
             bool any_f16 = false, any_bf16 = false;
-            auto note_dtype = [&](NanoString d) -> bool
+            auto note_float_dtype = [&](NanoString d) -> bool
             {
                 int es; string ct;
                 if (!supported_dtype(d, es, ct)) return false;
@@ -989,35 +1710,44 @@ namespace jittor
             };
             for (Op *op : ops)
             {
-                if (std::strcmp(op->name(), "array") == 0)
+                const char *name = op->name();
+                if (std::strcmp(name, "array") == 0)
                 {
-                    // A Python number an operator met: one element, float32,
-                    // host value available.  It becomes a Duplicate in the
-                    // kernel instead of a group input.
                     ArrayOp *aop = static_cast<ArrayOp *>(op);
                     Var *cst = op->output(0);
                     if (cst->num != 1) return reject("non-scalar constant");
-                    int cbytes = 4;
-                    string ctype_name;
+                    int cbytes = 4; string ctype_name;
                     if (!supported_dtype(cst->dtype(), cbytes, ctype_name))
                         return reject((string("constant dtype ") + cst->dtype().to_cstring()).c_str());
                     if (!aop->host_value_known()) return reject("constant not on host");
                     continue;
                 }
-                for (Var *v : op->inputs())
-                    if (!note_dtype(v->dtype()))
-                        return reject((string("input dtype ") + v->dtype().to_cstring()).c_str());
-                for (Var *v : op->outputs())
-                    if (!note_dtype(v->dtype()))
-                        return reject((string("output dtype ") + v->dtype().to_cstring()).c_str());
                 if (op->outputs().size() != 1) return reject("multi-output node");
-                // Casts between the two 2-byte types would have to convert in
-                // float space and re-round; both directions are legal but no
-                // model emits them, and refusing keeps the scratch single-typed.
-                if (std::strcmp(op->name(), "unary") == 0 && op->ns == ns_cast)
+                const bool is_cmp = std::strcmp(name, "binary") == 0 && compare_cmpmode(op->ns) != nullptr;
+                const bool is_tern = std::strcmp(name, "ternary") == 0;
+                for (size_t j = 0; j < op->inputs().size(); j++)
                 {
-                    if (is_2byte(op->input(0)->dtype()) && is_2byte(op->output(0)->dtype())
-                            && op->input(0)->dtype() != op->output(0)->dtype())
+                    Var *v = op->input(j);
+                    if (is_tern && j == 0)
+                    {
+                        if (v->dtype() != ns_bool) return reject("ternary cond not bool");
+                        continue;
+                    }
+                    if (!note_float_dtype(v->dtype()))
+                        return reject((string("input dtype ") + v->dtype().to_cstring()).c_str());
+                }
+                Var *ov = op->output(0);
+                if (is_cmp)
+                {
+                    if (ov->dtype() != ns_bool) return reject("compare output not bool");
+                    if (ov->mem_ptr) return reject("materialized bool compare");
+                }
+                else if (!note_float_dtype(ov->dtype()))
+                    return reject((string("output dtype ") + ov->dtype().to_cstring()).c_str());
+                if (std::strcmp(name, "unary") == 0 && op->ns == ns_cast)
+                {
+                    if (is_2byte(op->input(0)->dtype()) && is_2byte(ov->dtype())
+                            && op->input(0)->dtype() != ov->dtype())
                         return reject("cast between half and bfloat16");
                 }
             }
@@ -1025,17 +1755,34 @@ namespace jittor
             plan.widen = any_f16 || any_bf16;
             plan.wide_dtype = any_bf16 ? ns_bfloat16 : (any_f16 ? ns_float16 : ns_float32);
 
-            // Only elementwise nodes with an exact intrinsic.
-            for (Op *op : ops)
+            // Check op kinds and layouts.
+            int outer_dims = 0;
+            if (reduce_op_idx >= 0)
             {
+                Var *rx = ops[reduce_op_idx]->input(0);
+                outer_dims = (int)rx->shape.size() - trailing_dims;
+            }
+            for (int i = 0; i < nn; i++)
+            {
+                Op *op = ops[i];
                 const char *name = op->name();
                 if (std::strcmp(name, "binary") == 0)
                 {
-                    if (!binary_intrinsic(op->ns)) return reject((string("binary ") + op->ns.to_cstring()).c_str());
+                    if (!binary_intrinsic(op->ns) && !compare_cmpmode(op->ns))
+                        return reject((string("binary ") + op->ns.to_cstring()).c_str());
                 }
                 else if (std::strcmp(name, "unary") == 0)
                 {
-                    if (!unary_supported(op->ns)) return reject((string("unary ") + op->ns.to_cstring()).c_str());
+                    if (!unary_supported(op->ns))
+                        return reject((string("unary ") + op->ns.to_cstring()).c_str());
+                }
+                else if (std::strcmp(name, "ternary") == 0)
+                {
+                    if (op->inputs().size() != 3) return reject("ternary arity");
+                }
+                else if (std::strcmp(name, "reduce") == 0)
+                {
+                    // already checked above
                 }
                 else if (std::strcmp(name, "contiguous") != 0
                         && std::strcmp(name, "array") != 0
@@ -1048,6 +1795,9 @@ namespace jittor
                 {
                     if (var_is_plain(v, v->dtype())) continue;
                     if (broadcast_period(v, vec_lane(v->dtype())) > 0) continue;
+                    if (reduce_op_idx >= 0 && v->dtype() != ns_bool
+                        && is_row_broadcast_view(v, outer_dims, red_rows))
+                        continue;
                     std::ostringstream d;
                     d << "input is a strided view shape=" << v->shape
                       << " strides=" << v->storage_strides
@@ -1060,16 +1810,21 @@ namespace jittor
             }
 
             // Topological order over the group.
-            std::unordered_map<Var *, int> producer;   // var -> node index in `ops`
+            std::unordered_map<Var *, int> producer;
             for (int i = 0; i < nn; i++) producer[ops[i]->output(0)] = i;
 
-            int64 numel = -1;
-            for (Op *op : ops)
+            int64 numel = (reduce_op_idx >= 0) ? (red_rows * red_width) : -1;
+            for (int i = 0; i < nn; i++)
             {
+                Op *op = ops[i];
                 if (std::strcmp(op->name(), "array") == 0) continue;
-                // Outputs define the iteration domain. A computed scalar
-                // broadcast has one external input element and N outputs;
-                // the scalar is loaded once through the period-one buffer.
+                if (i == reduce_op_idx)
+                {
+                    Var *rx = op->input(0);
+                    if (rx->num != numel) return reject("reduce input numel mismatch");
+                    if (!op->output(0)->mem_ptr) return reject("unmaterialized reduce output");
+                    continue;
+                }
                 for (Var *v : op->outputs())
                 {
                     if (numel < 0) numel = v->num;
@@ -1077,13 +1832,19 @@ namespace jittor
                 }
                 for (Var *v : op->inputs())
                 {
-                    if (producer.count(v)) continue;   // produced in-group
+                    if (producer.count(v)) continue;
                     if (v->num != numel && !(v->num == 1 &&
                             std::strcmp(op->name(), "broadcast_to") == 0))
-                        return reject("mixed element counts (broadcast)");
+                    {
+                        if (!(reduce_op_idx >= 0 && v->num == red_rows
+                              && std::strcmp(op->name(), "broadcast_to") == 0
+                              && var_is_plain(v, v->dtype())))
+                            return reject("mixed element counts (broadcast)");
+                    }
                 }
             }
             if (numel <= 0 || numel > (int64)0x7fffffff) return reject("element count out of range");
+
             vector<int> indeg(nn, 0);
             vector<vector<int>> succ(nn);
             for (int i = 0; i < nn; i++)
@@ -1094,6 +1855,10 @@ namespace jittor
                     succ[f->second].push_back(i);
                     indeg[i]++;
                 }
+            // Reduce node must be terminal (no in-group consumer).
+            if (reduce_op_idx >= 0 && !succ[reduce_op_idx].empty())
+                return reject("non-terminal reduce node");
+
             vector<int> order;
             order.reserve(nn);
             std::queue<int> q;
@@ -1104,7 +1869,7 @@ namespace jittor
                 order.push_back(i);
                 for (int j : succ[i]) if (--indeg[j] == 0) q.push(j);
             }
-            if ((int)order.size() != nn) return reject("cyclic group");   // not ours to run
+            if ((int)order.size() != nn) return reject("cyclic group");
 
             vector<int> pos(nn, -1);
             for (int k = 0; k < nn; k++) pos[order[k]] = k;
@@ -1112,9 +1877,16 @@ namespace jittor
             plan.nodes.assign(nn, Node());
             plan.inputs.clear();
             plan.input_period.clear();
+            plan.input_mode.clear();
             plan.input_dtype.clear();
             plan.outputs.clear();
             plan.output_dtype.clear();
+            plan.has_reduce = (reduce_op_idx >= 0);
+            plan.reduce_node = -1;
+            plan.reduce_out_idx = -1;
+            plan.reduce_trailing_dims = trailing_dims;
+            if (reduce_op_idx >= 0) plan.reduce_ns = ops[reduce_op_idx]->ns;
+
             int64 align = plan.widen ? 16 : 8;
             std::unordered_map<Var *, int> input_index;
             int n_out = 0;
@@ -1126,6 +1898,7 @@ namespace jittor
                 nd.ns = op->ns;
                 nd.op_idx = order[k];
                 nd.nin = (int)op->inputs().size();
+                nd.src[0] = nd.src[1] = nd.src[2] = 0;
                 Var *out = op->output(0);
                 if (nd.kind == kConst)
                 {
@@ -1138,8 +1911,10 @@ namespace jittor
                     nd.out_mat = -1;
                     continue;
                 }
-                if (nd.kind == kBinary && nd.nin != 2) return reject("binary arity");
-                if (nd.kind != kBinary && nd.nin != 1) return reject("unary arity");
+                if ((nd.kind == kBinary || nd.kind == kCompare) && nd.nin != 2) return reject("binary arity");
+                if (nd.kind == kTernary && nd.nin != 3) return reject("ternary arity");
+                if ((nd.kind == kUnary || nd.kind == kCopy || nd.kind == kReduce) && nd.nin != 1)
+                    return reject("unary arity");
                 if (std::strcmp(op->name(), "broadcast_to") == 0)
                 {
                     auto f = producer.find(op->input(0));
@@ -1147,18 +1922,17 @@ namespace jittor
                         if (plan.nodes[pos[f->second]].kind != kConst)
                             return reject("broadcast of a non-constant");
                     } else if (op->input(0)->num != 1) {
-                        return reject("computed broadcast of a non-scalar input");
+                        if (!(plan.has_reduce && op->input(0)->num == red_rows
+                              && op->input(0)->dtype() != ns_bool))
+                            return reject("computed broadcast of a non-scalar input");
                     }
                 }
                 nd.dtype = out->dtype();
-                // Where the graph's value is half/bf16 but we compute in float,
-                // round the same way the per-node op does before the next node
-                // (or the store) reads it.  A copy of an already-rounded value
-                // is exact and needs no second rounding.
-                nd.round = plan.widen && is_2byte(nd.dtype) && nd.kind != kCopy;
+                nd.round = plan.widen && is_2byte(nd.dtype)
+                    && nd.kind != kCopy && nd.kind != kCompare && nd.kind != kReduce;
                 if (std::strcmp(op->name(), "unary") == 0 && op->ns == ns_cast
                         && op->input(0)->dtype() == out->dtype())
-                    nd.round = false;   // same-dtype cast is a copy
+                    nd.round = false;
                 if (nd.round) plan.scratch = true;
 
                 for (int j = 0; j < nd.nin; j++)
@@ -1175,11 +1949,42 @@ namespace jittor
                     if (g == input_index.end())
                     {
                         int idx = (int)plan.inputs.size();
-                        int per = v->num == 1 && numel > 1 ? 1 :
-                            (var_is_plain(v, v->dtype()) ? 0 : broadcast_period(v, vec_lane(v->dtype())));
+                        int per = 0;
+                        int mode = kInDense;
+                        if (v->num == 1 && numel > 1)
+                        {
+                            per = 1;
+                            mode = kInScalar;
+                        }
+                        else if (plan.has_reduce && v->num == red_rows
+                                 && std::strcmp(op->name(), "broadcast_to") == 0
+                                 && var_is_plain(v, v->dtype()))
+                        {
+                            per = 0;
+                            mode = kInRowBcast;
+                        }
+                        else if (var_is_plain(v, v->dtype()))
+                        {
+                            per = 0;
+                            mode = kInDense;
+                        }
+                        else if (plan.has_reduce && is_row_broadcast_view(v, outer_dims, red_rows))
+                        {
+                            per = 0;
+                            mode = kInRowBcast;
+                        }
+                        else
+                        {
+                            per = broadcast_period(v, vec_lane(v->dtype()));
+                            if (per <= 0) return reject("unsupported broadcast view");
+                            if (plan.has_reduce && per > 1 && (red_width % per) != 0)
+                                return reject("trailing broadcast period does not divide reduce width");
+                            mode = (per == 1) ? kInScalar : kInTrailingBcast;
+                        }
                         input_index[v] = idx;
                         plan.inputs.push_back(VarSlot{k, j});
                         plan.input_period.push_back(per);
+                        plan.input_mode.push_back(mode);
                         plan.input_dtype.push_back(v->dtype());
                         int lane = vec_lane(v->dtype());
                         align = align / gcd64(align, lane) * lane;
@@ -1198,6 +2003,11 @@ namespace jittor
                     nd.out_mat = n_out++;
                     plan.outputs.push_back(VarSlot{k, -1});
                     plan.output_dtype.push_back(out->dtype());
+                    if (nd.kind == kReduce)
+                    {
+                        plan.reduce_node = k;
+                        plan.reduce_out_idx = nd.out_mat;
+                    }
                 }
                 else
                 {
@@ -1206,9 +2016,10 @@ namespace jittor
                 }
             }
             if (plan.outputs.empty()) return reject("no materialized output");
+            if (plan.has_reduce && (plan.reduce_node < 0 || plan.reduce_out_idx < 0))
+                return reject("invalid reduce output");
             if ((int)plan.inputs.size() + n_out > kMaxArgs) return reject("too many kernel arguments");
 
-            // Every intermediate must be consumed, otherwise the node is dead.
             vector<char> consumed(nn, 0);
             for (int k = 0; k < nn; k++)
                 for (int j = 0; j < plan.nodes[k].nin; j++)
@@ -1220,21 +2031,47 @@ namespace jittor
             int tile = 0;
             string src = generate_source(plan, tile);
             if (src.empty()) return reject("unified buffer budget exceeded");
-            LaunchFn fn = build_or_get(src, compile_pending);
-            if (!fn) return compile_pending ? false : reject("ccec compile/load failed");
-            plan.launch = fn;
+            if (!plan.has_reduce)
+            {
+                LaunchFn fn = reinterpret_cast<LaunchFn>(
+                    build_or_get_symbol("acl_asc", src, "jt_asc_launch", compile_pending));
+                if (!fn) return compile_pending ? false : reject("ccec compile/load failed");
+                plan.launch = fn;
+            }
+            else
+            {
+                LaunchRedFn fn = reinterpret_cast<LaunchRedFn>(
+                    build_or_get_symbol("acl_ascr", src, "jt_asc_launch_red", compile_pending));
+                if (!fn) return compile_pending ? false : reject("ccec compile/load failed");
+                plan.launch_red = fn;
+            }
             plan.ok = true;
             return true;
         }
 
         // Re-checks, against the vars of this execution, every fact the plan
         // was built on.
-        bool validate(FusedOp *fop, const Plan &plan, int64 &numel_out)
+        bool validate(FusedOp *fop, const Plan &plan, int64 &numel_out,
+                      int64 &rows_out, int64 &width_out)
         {
             const auto &ops = fop->ops;
             if (ops.size() != plan.nodes.size()) return false;
             const int nn = (int)plan.nodes.size();
             int64 numel = -1;
+            int64 rows = 0, width = 0;
+            int outer_dims = 0;
+            if (plan.has_reduce)
+            {
+                if (plan.reduce_node < 0 || plan.reduce_node >= nn) return false;
+                Op *rop_base = ops[plan.nodes[plan.reduce_node].op_idx];
+                if (std::strcmp(rop_base->name(), "reduce") != 0) return false;
+                auto *rop = static_cast<ReduceOp *>(rop_base);
+                int tdims = 0;
+                if (!check_trailing_reduce(rop, tdims, rows, width)) return false;
+                if (tdims != plan.reduce_trailing_dims || rop->ns != plan.reduce_ns) return false;
+                numel = rows * width;
+                outer_dims = (int)rop->x->shape.size() - tdims;
+            }
             for (int k = 0; k < nn; k++)
             {
                 const Node &nd = plan.nodes[k];
@@ -1247,14 +2084,19 @@ namespace jittor
                 if (nd.kind == kConst)
                 {
                     ArrayOp *aop = static_cast<ArrayOp *>(op);
-                    if (out->num != 1 || out->dtype() != ns_float32) return false;
+                    if (out->num != 1 || out->dtype() != nd.dtype) return false;
                     if (!aop->host_value_known()) return false;
                     if (array_scalar_value(aop) != nd.cval) return false;
                     continue;
                 }
                 if (out->dtype() != nd.dtype) return false;
-                if (out->num != numel && numel >= 0) return false;
-                if (numel < 0) numel = out->num;
+                if (nd.kind != kReduce)
+                {
+                    if (out->num != numel && numel >= 0) return false;
+                    if (numel < 0) numel = out->num;
+                }
+                else if (out->num != rows) return false;
+
                 for (int j = 0; j < nd.nin; j++)
                 {
                     Var *v = op->input(j);
@@ -1266,16 +2108,48 @@ namespace jittor
                     }
                     else
                     {
-                        if (v->num != numel && !(v->num == 1 &&
-                                std::strcmp(op->name(), "broadcast_to") == 0)) return false;
                         int g = -nd.src[j] - 1;
                         if (g >= (int)plan.inputs.size()) return false;
                         if (v != locate(fop, plan.nodes, plan.inputs[g])) return false;
                         if (!var_on_device(v)) return false;
                         if (v->dtype() != plan.input_dtype[g]) return false;
-                        int per = v->num == 1 && numel > 1 ? 1 :
-                            (var_is_plain(v, v->dtype()) ? 0 : broadcast_period(v, vec_lane(v->dtype())));
-                        if (per != plan.input_period[g]) return false;
+                        int expected_mode = plan.input_mode[g];
+                        int actual_per = 0;
+                        int actual_mode = kInDense;
+                        if (v->num == 1 && numel > 1)
+                        {
+                            actual_per = 1;
+                            actual_mode = kInScalar;
+                        }
+                        else if (plan.has_reduce && v->num == rows
+                                 && std::strcmp(op->name(), "broadcast_to") == 0
+                                 && var_is_plain(v, v->dtype()))
+                        {
+                            actual_per = 0;
+                            actual_mode = kInRowBcast;
+                        }
+                        else if (var_is_plain(v, v->dtype()))
+                        {
+                            if (v->num != numel) return false;
+                            actual_per = 0;
+                            actual_mode = kInDense;
+                        }
+                        else if (plan.has_reduce && is_row_broadcast_view(v, outer_dims, rows))
+                        {
+                            actual_per = 0;
+                            actual_mode = kInRowBcast;
+                        }
+                        else
+                        {
+                            if (v->num != numel) return false;
+                            actual_per = broadcast_period(v, vec_lane(v->dtype()));
+                            actual_mode = (actual_per == 1) ? kInScalar : kInTrailingBcast;
+                        }
+                        if (actual_mode != expected_mode || actual_per != plan.input_period[g])
+                            return false;
+                        if (plan.has_reduce && actual_mode == kInTrailingBcast
+                            && actual_per > 1 && (width % actual_per) != 0)
+                            return false;
                     }
                 }
                 if (!var_is_plain(out, out->dtype())) return false;
@@ -1289,31 +2163,40 @@ namespace jittor
             }
             if (numel <= 0 || numel > (int64)0x7fffffff) return false;
 
-            // Elementwise in place is safe only when an input and an output are
-            // the *same* buffer.
+            // Alias check: elementwise in-place is safe only when input and output
+            // are the exact same dense buffer; reduced output cannot alias any input.
             for (int oi = 0; oi < (int)plan.outputs.size(); oi++)
             {
                 Var *ov = locate(fop, plan.nodes, plan.outputs[oi]);
                 char *ob = (char *)ov->mem_ptr;
-                const int64 out_bytes = numel * dtype_size(ov->dtype());
+                const bool is_red_out = plan.has_reduce && oi == plan.reduce_out_idx;
+                const int64 out_elems = is_red_out ? rows : numel;
+                const int64 out_bytes = out_elems * dtype_size(ov->dtype());
                 for (int ii = 0; ii < (int)plan.inputs.size(); ii++)
                 {
                     Var *iv = locate(fop, plan.nodes, plan.inputs[ii]);
                     char *ib = (char *)iv->mem_ptr;
-                    int64 in_bytes = plan.input_period[ii]
-                        ? (int64)plan.input_period[ii] * dtype_size(iv->dtype()) : out_bytes;
-                    if (ib == ob && in_bytes == out_bytes) continue;   // exact alias
+                    int64 in_elems = numel;
+                    if (plan.input_mode[ii] == kInScalar) in_elems = 1;
+                    else if (plan.input_mode[ii] == kInTrailingBcast) in_elems = plan.input_period[ii];
+                    else if (plan.input_mode[ii] == kInRowBcast) in_elems = rows;
+                    int64 in_bytes = in_elems * dtype_size(iv->dtype());
+                    if (!is_red_out && !plan.has_reduce && ib == ob && in_bytes == out_bytes)
+                        continue;
                     if (ib < ob + out_bytes && ob < ib + in_bytes) return false;
                 }
                 for (int oj = oi + 1; oj < (int)plan.outputs.size(); oj++)
                 {
                     Var *o2v = locate(fop, plan.nodes, plan.outputs[oj]);
                     char *o2 = (char *)o2v->mem_ptr;
-                    int64 o2_bytes = numel * dtype_size(o2v->dtype());
+                    const bool is_red2 = plan.has_reduce && oj == plan.reduce_out_idx;
+                    const int64 o2_bytes = (is_red2 ? rows : numel) * dtype_size(o2v->dtype());
                     if (o2 < ob + out_bytes && ob < o2 + o2_bytes) return false;
                 }
             }
             numel_out = numel;
+            rows_out = rows;
+            width_out = width;
             return true;
         }
 
@@ -1338,10 +2221,18 @@ namespace jittor
                     mix((uint64)(iv->mem_ptr ? 1u : 0u));
                     mix((uint64)(iv->num == 1 ? 1u : 0u));
                     mix((uint64)(var_is_plain(iv, iv->dtype()) ? 1u : 0u));
+                    int per = var_is_plain(iv, iv->dtype()) ? 0 : broadcast_period(iv, vec_lane(iv->dtype()));
+                    mix((uint64)per);
                 }
                 Var *ov = op->output(0);
                 mix((uint64)ov->dtype().index());
                 mix((uint64)(ov->mem_ptr ? 1u : 0u));
+                if (std::strcmp(op->name(), "reduce") == 0)
+                {
+                    auto *rop = static_cast<ReduceOp *>(op);
+                    mix((uint64)rop->reduce_mask);
+                    mix((uint64)rop->x->shape.size());
+                }
                 if (std::strcmp(op->name(), "array") == 0)
                 {
                     auto *aop = static_cast<ArrayOp *>(op);
@@ -1358,10 +2249,6 @@ namespace jittor
         }
 
         std::mutex plan_mutex;
-        // Keyed by 64-bit structural fingerprint so groups with fop->context == nullptr
-        // (all non-relay ACL fused groups) hit the plan cache without regenerating source.
-        // A null entry is a group this path structurally declined; compile-pending groups
-        // are NOT cached as null so they seamlessly promote once background ccec completes.
         std::unordered_map<uint64, std::shared_ptr<const Plan>> plan_cache;
 
     } // namespace
@@ -1430,12 +2317,13 @@ namespace jittor
             }
         }
 
-        int64 numel = 0;
-        if (!plan || !validate(fop, *plan, numel))
+        int64 numel = 0, rows = 0, width = 0;
+        if (!plan || !validate(fop, *plan, numel, rows, width))
         {
             auto fresh = std::make_shared<Plan>();
             bool compile_pending = false;
-            if (!analyze(fop, *fresh, compile_pending) || !validate(fop, *fresh, numel))
+            if (!analyze(fop, *fresh, compile_pending)
+                || !validate(fop, *fresh, numel, rows, width))
             {
                 if (!compile_pending)
                 {
@@ -1460,28 +2348,39 @@ namespace jittor
         for (const auto &slot : plan->outputs)
             args[na++] = locate(fop, plan->nodes, slot)->mem_ptr;
 
-        uint32_t n = (uint32_t)numel;
-        uint32_t bd = (uint32_t)((numel + kElemsPerBlock - 1) / kElemsPerBlock);
         const uint32_t cores = (uint32_t)vector_cores();
-        if (bd < 1) bd = 1;
-        if (bd > cores) bd = cores;
-        plan->launch(args, n, bd, aclstream);
+        if (!plan->has_reduce)
+        {
+            uint32_t n = (uint32_t)numel;
+            uint32_t bd = (uint32_t)((numel + kElemsPerBlock - 1) / kElemsPerBlock);
+            if (bd < 1) bd = 1;
+            if (bd > cores) bd = cores;
+            plan->launch(args, n, bd, aclstream);
+        }
+        else
+        {
+            uint32_t r = (uint32_t)rows;
+            uint32_t w = (uint32_t)width;
+            uint32_t bd = r < cores ? r : cores;
+            if (bd < 1) bd = 1;
+            plan->launch_red(args, r, w, bd, aclstream);
+        }
+        acl_ascendc_maybe_sync();
         fused_count++;
         fused_node_count += (int64)plan->nodes.size();
         if (reject_trace)
         {
             static int64 said = 0;
             if (said++ < 20)
-                std::fprintf(stderr, "ACL_ASCENDC_TAKE wide=%s nodes=%d numel=%u\n",
-                             plan->wide_dtype.to_cstring(), (int)plan->nodes.size(), n);
+                std::fprintf(stderr, "ACL_ASCENDC_TAKE wide=%s red=%d nodes=%d numel=%lld\n",
+                             plan->wide_dtype.to_cstring(), (int)plan->has_reduce,
+                             (int)plan->nodes.size(), (long long)numel);
         }
         return true;
     }
 
 } // jittor
 
-// Lets a benchmark A/B the two paths inside one process, where the machine's
-// background load is the same for both halves.
 extern "C" void jt_acl_ascendc_set_enabled(int on)
 {
     jittor::use_acl_ascendc_fusion = on;

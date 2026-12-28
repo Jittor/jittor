@@ -29,8 +29,11 @@ using std::string;
 using std::vector;
 using int64 = int64_t;
 using LaunchFn = void (*)(void**, uint32_t, uint32_t, void*);
-enum NanoString { ns_float32, ns_float16, ns_bfloat16, ns_add, ns_subtract,
-    ns_multiply, ns_divide, ns_maximum, ns_minimum, ns_abs, ns_negative, ns_cast };
+using LaunchRedFn = void (*)(void**, uint32_t, uint32_t, uint32_t, void*);
+enum NanoString { ns_float32, ns_float16, ns_bfloat16, ns_bool, ns_add, ns_subtract,
+    ns_multiply, ns_divide, ns_maximum, ns_minimum, ns_abs, ns_negative, ns_cast,
+    ns_exp, ns_log, ns_sqrt, ns_sigmoid, ns_tanh, ns_mean,
+    ns_less, ns_less_equal, ns_greater, ns_greater_equal, ns_equal, ns_not_equal };
 string S(int n) { return std::to_string(n); }
 '''
     source += section('constexpr int kMaxNodes', 'typedef void (*LaunchFn)')
@@ -39,38 +42,76 @@ string S(int n) { return std::to_string(n); }
     source += section('int64 gcd64(', '// ---- ccec toolchain')
     source += r'''
 int main(int argc, char** argv) {
-    Plan p;
+    int mode = argc > 3 ? std::atoi(argv[3]) : 0;
     auto dtype = static_cast<NanoString>(std::atoi(argv[1]));
     int period = std::atoi(argv[2]);
-    p.input_period = {0, period};
-    p.input_dtype = {ns_float32, dtype};
-    p.output_dtype = {ns_float32};
-    p.widen = dtype != ns_float32;
-    p.wide_dtype = dtype;
-    p.align = period > 1 ? period : 16;
-    Node n{};
-    n.kind = kBinary; n.ns = ns_add; n.nin = 2;
-    n.src[0] = -1; n.src[1] = -2; n.out_mat = 0;
-    n.dtype = ns_float32;
-    p.nodes.push_back(n);
+    Plan p;
+    if (mode == 0) {
+        p.input_period = {0, period};
+        p.input_dtype = {ns_float32, dtype};
+        p.output_dtype = {ns_float32};
+        p.widen = dtype != ns_float32;
+        p.wide_dtype = dtype;
+        p.align = period > 1 ? period : (p.widen ? 16 : 8);
+        Node n{};
+        n.kind = kBinary;
+        n.ns = ns_add;
+        n.nin = 2;
+        n.src[0] = -1;
+        n.src[1] = -2;
+        n.out_mat = 0;
+        n.dtype = ns_float32;
+        p.nodes.push_back(n);
+    } else if (mode == 1) {
+        // Compare + Ternary + Exp/Sigmoid/Tanh elementwise chain
+        p.input_period = {0, 0};
+        p.input_mode = {kInDense, kInDense};
+        p.input_dtype = {dtype, dtype};
+        p.output_dtype = {dtype};
+        p.widen = dtype != ns_float32;
+        p.wide_dtype = dtype;
+        p.scratch = p.widen;
+        p.align = p.widen ? 16 : 8;
+        Node cmp{}; cmp.kind = kCompare; cmp.ns = ns_greater; cmp.nin = 2; cmp.src[0] = -1; cmp.src[1] = -2; cmp.out_mat = -1; cmp.dtype = ns_bool;
+        Node sig{}; sig.kind = kUnary; sig.ns = ns_sigmoid; sig.nin = 1; sig.src[0] = -1; sig.out_mat = -1; sig.dtype = dtype; sig.round = p.widen;
+        Node th{}; th.kind = kUnary; th.ns = ns_tanh; th.nin = 1; th.src[0] = -2; th.out_mat = -1; th.dtype = dtype; th.round = p.widen;
+        Node sel{}; sel.kind = kTernary; sel.ns = ns_add; sel.nin = 3; sel.src[0] = 0; sel.src[1] = 1; sel.src[2] = 2; sel.out_mat = 0; sel.dtype = dtype; sel.round = p.widen;
+        p.nodes = {cmp, sig, th, sel};
+    } else {
+        // Row-broadcast + Exp + trailing ReduceSum
+        p.has_reduce = true;
+        p.reduce_ns = ns_add;
+        p.reduce_node = 2;
+        p.reduce_out_idx = 0;
+        p.input_period = {0, 0};
+        p.input_mode = {kInDense, kInRowBcast};
+        p.input_dtype = {dtype, dtype};
+        p.output_dtype = {dtype};
+        p.widen = dtype != ns_float32;
+        p.wide_dtype = dtype;
+        p.scratch = p.widen;
+        p.align = p.widen ? 16 : 8;
+        Node sub{}; sub.kind = kBinary; sub.ns = ns_subtract; sub.nin = 2; sub.src[0] = -1; sub.src[1] = -2; sub.out_mat = -1; sub.dtype = dtype; sub.round = p.widen;
+        Node ex{}; ex.kind = kUnary; ex.ns = ns_exp; ex.nin = 1; ex.src[0] = 0; ex.out_mat = -1; ex.dtype = dtype; ex.round = p.widen;
+        Node red{}; red.kind = kReduce; red.ns = ns_add; red.nin = 1; red.src[0] = 1; red.out_mat = 0; red.dtype = dtype;
+        p.nodes = {sub, ex, red};
+    }
     int tile = 0;
     std::cout << generate_source(p, tile);
+    return 0;
 }
 '''
-    directory = tmp_path_factory.mktemp('ascendc-generator')
-    cpp = directory / 'generator.cc'
-    binary = directory / 'generator'
+    tmp = tmp_path_factory.mktemp('acl_ascendc')
+    cpp = tmp / 'gen.cc'
+    binary = tmp / 'gen'
     cpp.write_text(source)
-    subprocess.run([*shlex.split(os.environ.get('CXX', 'c++')), '-std=c++17',
+    subprocess.run([*shlex.split(os.environ.get('CXX', 'g++')), '-std=c++14',
                     str(cpp), '-o', str(binary)], check=True, capture_output=True, text=True)
     return binary
 
 
-@pytest.mark.parametrize('dtype', [0, 1, 2], ids=['fp32', 'fp16', 'bf16'])
-@pytest.mark.parametrize('period', [0, 1, 16, 256], ids=['dense', 'scalar', 'row16', 'row256'])
-def test_generated_buffers_are_initialized_and_fit_ub(generator, dtype, period):
-    source = subprocess.check_output([str(generator), str(dtype), str(period)], text=True)
-    assert source, 'valid broadcast plan was declined'
+def _check_buffers(source):
+    assert source, 'valid plan was declined'
     tile = int(re.search(r'JT_TILE = (\d+)', source)[1])
     declared = set(re.findall(r'(?:TBuf|TQue)<[^;]+> (\w+);', source))
     initialized = set()
@@ -83,7 +124,7 @@ def test_generated_buffers_are_initialized_and_fit_ub(generator, dtype, period):
         values = []
         for size in sizes:
             factors = size.replace('JT_TILE', str(tile)).split(' * ')
-            assert all(factor.isdigit() for factor in factors)
+            assert all(factor.isdigit() for factor in factors), (name, size)
             value = 1
             for factor in factors:
                 value *= int(factor)
@@ -91,5 +132,19 @@ def test_generated_buffers_are_initialized_and_fit_ub(generator, dtype, period):
         total += values[0] if len(values) == 1 else values[0] * values[1]
     used = set(re.findall(r'\b(\w+)\.(?:Get|AllocTensor)<', source))
     assert used <= initialized, f'unallocated buffers: {used - initialized}'
-    assert declared == initialized
+    assert declared == initialized, f'mismatch: decl={declared - initialized}, init={initialized - declared}'
     assert total <= 160 * 1024, f'generated buffers exceed UB budget: {total}'
+
+
+@pytest.mark.parametrize('dtype', [0, 1, 2], ids=['fp32', 'fp16', 'bf16'])
+@pytest.mark.parametrize('period', [0, 1, 16, 256], ids=['dense', 'scalar', 'row16', 'row256'])
+def test_generated_buffers_are_initialized_and_fit_ub(generator, dtype, period):
+    source = subprocess.check_output([str(generator), str(dtype), str(period), '0'], text=True)
+    _check_buffers(source)
+
+
+@pytest.mark.parametrize('dtype', [0, 1, 2], ids=['fp32', 'fp16', 'bf16'])
+@pytest.mark.parametrize('mode', [1, 2], ids=['cmp_sel_math', 'row_bcast_reduce'])
+def test_broadened_ascendc_buffers_are_initialized_and_fit_ub(generator, dtype, mode):
+    source = subprocess.check_output([str(generator), str(dtype), '0', str(mode)], text=True)
+    _check_buffers(source)
