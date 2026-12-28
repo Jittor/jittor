@@ -320,3 +320,106 @@ def test_shared_pool_preserves_array_constants(device):
         for _ in range(2):
             first.launch()
             np.testing.assert_array_equal(second.launch()[0].cpu().numpy(), 9.)
+
+
+class BufferedScale(Scale):
+    def __init__(self, *, persistent=True):
+        super().__init__()
+        self.register_buffer("factor", torch.full((8,), 2.), persistent=persistent)
+
+    def forward(self, x):
+        return super().forward(x) * self.factor
+
+
+@pytest.mark.parametrize("persistent", [True, False])
+def test_buffered_replay_invalidates_on_change(device, persistent):
+    layer = BufferedScale(persistent=persistent).to(device)
+
+    def run(factor, before_backward=None):
+        x = torch.ones(4, 8, device=device, requires_grad=True)
+        y = checkpoint(layer, x, use_reentrant=True)
+        if before_backward:
+            before_backward()
+        y.sum().backward()
+        np.testing.assert_array_equal(y.detach().cpu().numpy(), factor)
+        np.testing.assert_array_equal(x.grad.cpu().numpy(), factor)
+
+    for _ in range(3):
+        run(2.)
+    if device == "cuda":
+        original = replay._sites[layer]
+        assert [original.plans[b].replays for b in (False, True)] == [2, 2]
+    run(2., lambda: layer.factor.fill_(3.))
+    if device == "cuda":
+        assert original.plans[True].replays == 2
+    run(3.)
+    if device == "cuda":
+        assert replay._sites[layer] is not original
+        assert not replay._sites[layer].plans
+    run(3.)
+    layer.factor = torch.full_like(layer.factor, 4.)
+    run(4.)
+    if device == "cuda":
+        assert not replay._sites[layer].plans
+    run(4.)
+    run(4.)
+    if device == "cuda":
+        assert all(replay._sites[layer].plans[b].replays for b in (False, True))
+
+
+def test_buffer_write_during_forward_remains_eager(device):
+    class Counter(BufferedScale):
+        def forward(self, x):
+            self.factor.add_(1)
+            return super().forward(x)
+
+    layer = Counter().to(device)
+    for step in range(4):
+        x = torch.ones(4, 8, device=device, requires_grad=True)
+        y = checkpoint(layer, x, use_reentrant=True)
+        y.sum().backward()
+        np.testing.assert_array_equal(y.detach().cpu().numpy(), step + 3.)
+        np.testing.assert_array_equal(x.grad.cpu().numpy(), step + 3.)
+        np.testing.assert_array_equal(layer.factor.cpu().numpy(), step + 3.)
+    if device == "cuda":
+        assert not any(replay._sites[layer].plans.values())
+
+
+def test_buffer_guard_rejects_untrackable_storage():
+    class Buffer:
+        requires_grad = False
+        placement_backend = 1
+        device_id = 0
+        shape = (2,)
+        dtype = "float32"
+        version = (15, 42, 2)
+
+        def numel(self):
+            return 2
+
+        def _step_guarded_storage_version(self):
+            return self.version
+
+        def _storage_strides(self):
+            return (1,)
+
+    class Owner:
+        pass
+
+    owner = Owner()
+    buf = owner.buf = Buffer()
+    slots = [(owner, "buf", 15, buf)]
+    sig = replay._buffer_signature(slots, 0)
+    assert sig and replay._buffer_signature(slots, 1) is None
+    buf.version = (15, 42, 3)
+    assert replay._buffer_signature(slots, 0) != sig
+    for buf.version in [(), (16, 42, 2)]:
+        assert replay._buffer_signature(slots, 0) is None
+    buf.version = (15, 42, 3)
+    buf.requires_grad = True
+    assert replay._buffer_signature(slots, 0) is None
+    buf.requires_grad = False
+    owner.buf = Buffer()
+    assert replay._buffer_signature(slots, 0) is None
+    del owner.buf
+    assert replay._buffer_signature(slots, 0) is None
