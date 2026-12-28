@@ -375,16 +375,40 @@ _MOE_GATED_SRC = r"""
 """
 
 
+def _moe_op_pair_available(op_name: str) -> bool:
+    return (
+        optional_aclnn_available(f"{op_name}GetWorkspaceSize")
+        and optional_aclnn_available(op_name)
+    )
+
+
 def has_acl_moe() -> bool:
     """Return whether Ascend 910B CANN MoE BF16_NZ operators are available."""
     if not getattr(jt.compiler, "has_acl", False):
         return False
     return (
         soc_name().startswith("Ascend910B")
-        and optional_aclnn_available("aclnnMoeGatingTopKSoftmaxV2")
-        and optional_aclnn_available("aclnnMoeInitRoutingV2")
-        and optional_aclnn_available("aclnnGroupedMatmulWeightNz")
-        and optional_aclnn_available("aclnnMoeTokenUnpermute")
+        and _moe_op_pair_available("aclnnMoeGatingTopKSoftmaxV2")
+        and _moe_op_pair_available("aclnnMoeInitRoutingV2")
+        and _moe_op_pair_available("aclnnGroupedMatmulWeightNz")
+        and _moe_op_pair_available("aclnnSwiGlu")
+        and _moe_op_pair_available("aclnnMoeTokenUnpermute")
+        and _moe_op_pair_available("aclnnCast")
+    )
+
+
+def has_acl_moe_w8a8() -> bool:
+    """Return whether Ascend 910B CANN MoE W8A8_NZ operators are available."""
+    if not getattr(jt.compiler, "has_acl", False):
+        return False
+    return (
+        soc_name().startswith("Ascend910B")
+        and _moe_op_pair_available("aclnnMoeGatingTopKSoftmaxV2")
+        and _moe_op_pair_available("aclnnMoeInitRoutingQuantV2")
+        and _moe_op_pair_available("aclnnGroupedMatmulSwigluQuantWeightNZ")
+        and _moe_op_pair_available("aclnnGroupedMatmulWeightNz")
+        and _moe_op_pair_available("aclnnMoeTokenUnpermute")
+        and _moe_op_pair_available("aclnnCast")
     )
 
 
@@ -449,6 +473,8 @@ def acl_pack_moe_weights_nz(w_bf_enk, mode="bf16_nz", chunk_experts=64, scale_dt
         raise NotImplementedError(f"ACL native MoE NZ packing requires bfloat16 weights, got {w_bf_enk.dtype}")
     if mode not in ("bf16_nz", "w8a8_nz"):
         raise ValueError(f"Unsupported ACL MoE packing mode: {mode!r}")
+    if scale_dtype not in ("float32", "bfloat16"):
+        raise ValueError(f"Unsupported ACL MoE scale_dtype: {scale_dtype!r}")
     e_dim, n_dim, k_dim = int(w_bf_enk.shape[0]), int(w_bf_enk.shape[1]), int(w_bf_enk.shape[2])
     c0 = 16 if mode == "bf16_nz" else 32
     if k_dim % 16 != 0 or n_dim % c0 != 0:
@@ -500,6 +526,8 @@ def acl_pack_fp8_moe_weights_nz(
         )
     if mode not in ("bf16_nz", "w8a8_nz"):
         raise ValueError(f"Unsupported ACL MoE packing mode: {mode!r}")
+    if scale_dtype not in ("float32", "bfloat16"):
+        raise ValueError(f"Unsupported ACL MoE scale_dtype: {scale_dtype!r}")
     e_dim, n_dim, k_dim = int(w_u8_enk.shape[0]), int(w_u8_enk.shape[1]), int(w_u8_enk.shape[2])
     if (int(scale_inv.shape[0]) != e_dim
             or int(scale_inv.shape[1]) != (n_dim + bn - 1) // bn
