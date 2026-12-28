@@ -4,6 +4,8 @@
 
 namespace jittor
 {
+    struct Op;
+
     class WhereOpRunner : public BaseOpRunner
     {
 
@@ -22,5 +24,6 @@ namespace jittor
 
     public:
         NonzeroOpRunner();
+        void coordinates(Op* op);
     };
 }
