@@ -71,6 +71,28 @@ class TestCudnnFusedAttention(unittest.TestCase):
         # it then served.
         return any(self.kernel._supported_shapes.values())
 
+    def test_packed_logical_gradients(self):
+        rng = np.random.default_rng(82)
+        for d in (32, 64):
+            with self.subTest(d=d), jt.flag_scope(transpose_storage_view=1):
+                data = rng.normal(size=(1, 128, 3, 2, d)).astype("float16")
+                dy = rng.normal(size=(1, 2, 128, d)).astype("float16")
+                packed = jt.array(data).start_grad()
+                packed.sync()
+                views = [packed[:, :, i].transpose(0, 2, 1, 3) for i in range(3)]
+                target = [data[:, :, i].transpose(0, 2, 1, 3) for i in range(3)]
+                ref, *grad = _reference(*target, None, False, dy)
+                op = self.kernel._CudnnPackedAttention
+                with patch.object(op, "apply", wraps=op.apply) as run:
+                    out = self.kernel._cudnn_fused_attention(*views)
+                    run.assert_called_once()
+                grads = jt.grad((out * jt.array(dy)).sum(), [*views, packed])
+                expected = np.stack([g.transpose(0, 2, 1, 3) for g in grad], axis=2)
+                for actual, want in zip([out, *grads], [ref, *grad, expected]):
+                    actual.sync()
+                    self.assertEqual(actual.location(), "device")
+                    np.testing.assert_allclose(actual.numpy(), want, rtol=6e-3, atol=5e-3)
+
     def _check_training(self, dtype, b, h, hk, sq, skv, d, causal, tolerance):
         rng = np.random.RandomState(0)
         q, dout = (rng.randn(b, h, sq, d).astype("float32") for _ in range(2))
