@@ -1032,6 +1032,21 @@ def _all_reduce(tensor, op=None, group=None, async_op=False):
     return _collective_result(tensor, async_op, issued=size > 1)
 
 
+def _all_to_all_single(output, input, output_split_sizes=None, input_split_sizes=None,
+                       group=None, async_op=False):
+    from ...functional_collectives import _validate_single_exchange
+
+    _opaque_for_graph_replay("torch.distributed.all_to_all_single")
+    _require_supported_group(group)
+    _validate_single_exchange(input, output_split_sizes, input_split_sizes, group)
+    if output.dtype != input.dtype or output.device != input.device:
+        raise ValueError("all_to_all_single output must match input dtype and device")
+    if tuple(output.shape) != tuple(input.shape):
+        raise ValueError("all_to_all_single output shape must match the single-process result")
+    _copy_tensor(output, input)
+    return _collective_result(output, async_op, issued=False)
+
+
 def _all_gather(tensor_list, tensor, group=None, async_op=False):
 
     _opaque_for_graph_replay("torch.distributed.all_gather")
@@ -2119,6 +2134,7 @@ def _install_distributed(g, registry=None):
     dist.barrier = _barrier
     dist.all_reduce = _all_reduce
     dist.all_gather = _all_gather
+    dist.all_to_all_single = _all_to_all_single
     dist.all_gather_into_tensor = _all_gather_into_tensor
     dist.reduce_scatter = _reduce_scatter
     dist.reduce_scatter_tensor = _reduce_scatter_tensor
@@ -2390,6 +2406,8 @@ def _install_distributed(g, registry=None):
         Fidelity.APPROXIMATE,
         "Reuses native ProcessGroup, store and collective owners; group, reduction "
         "and backend capability limits and existing Work semantics apply")
+    register_api_bindings(dist, "torch.distributed", ("all_to_all_single",),
+        Fidelity.APPROXIMATE, "Single process only. Copies into the supplied output and supports Work")
     register_api_bindings(dist, "torch.distributed", ("GradBucket",),
         Fidelity.UNIMPLEMENTED, "Importable type; construction refuses unavailable native DDP buckets")
     register_api_bindings(dist, "torch.distributed",
