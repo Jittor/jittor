@@ -88,9 +88,8 @@ def _parameter_names(model):
     return names
 
 
-def _parameter_aliases(model):
+def _parameter_aliases(model, names):
     """Resolve every public alias through the native parameter traversal."""
-    names = _parameter_names(model)
     aliases = {name: names[id(parameter)] for name, parameter in
                _unwrapped_model(model).named_parameters(remove_duplicate=False)
                if id(parameter) in names}
@@ -108,8 +107,7 @@ def _submodule_prefixes(model, submodules):
                  if id(module) in selected)
 
 
-def _normalize_optimizer_aliases(state, model):
-    aliases = _parameter_aliases(model)
+def _normalize_optimizer_aliases(state, aliases):
     if "state" not in state:
         result = {}
         # Parameter names can contain dots; resolve the whole known prefix.
@@ -135,10 +133,15 @@ def _normalize_optimizer_aliases(state, model):
             raise ValueError("duplicate optimizer checkpoint parameter alias: " + canonical)
         fields[canonical] = value
     groups = []
+    grouped = set()
     for group in state["param_groups"]:
         params = [aliases.get(name, name) for name in group["params"]]
-        if len(set(params)) != len(params):
-            raise ValueError("duplicate optimizer checkpoint parameter aliases in one group")
+        # A named checkpoint has only one state slot per canonical parameter.
+        # A second group would silently overwrite the first group's options.
+        for name in params:
+            if name in grouped:
+                raise ValueError("duplicate optimizer checkpoint parameter alias: " + str(name))
+            grouped.add(name)
         groups.append(dict(group, params=params))
     return {"state": fields, "param_groups": groups}
 
@@ -184,8 +187,42 @@ def _flatten(state):
     return result
 
 
-def _unflatten(state, model, optimizers):
-    names = _parameter_names(model)
+def _set_group_option(options, key, value):
+    if key in options and options[key] != value:
+        raise ValueError("inconsistent optimizer parameter-group option: " + key)
+    options[key] = value
+
+
+def _require_optimizer_state(parameter, name, fields):
+    if parameter.requires_grad and name not in fields:
+        raise RuntimeError("Missing optimizer state for parameter '" + name +
+                           "' in checkpoint. To load anyway, use StateDictOptions(strict=False).")
+
+
+def _validate_optimizer_groups(names, optimizers, saved=()):
+    """A named checkpoint has one owner per FQN and one option set per target group."""
+    sources = {name: i for i, group in enumerate(saved) for name in group["params"]}
+    claimed = set()
+    for optimizer in optimizers:
+        for group in optimizer.param_groups:
+            matches = set()
+            for parameter in group["params"]:
+                # A stale FSDP view is rebound by the provider at load time.
+                name = names.get(id(parameter), id(parameter))
+                if name in claimed:
+                    raise ValueError("duplicate optimizer checkpoint parameter owner: " + str(name))
+                claimed.add(name)
+                if name in sources:
+                    matches.add(sources[name])
+            if len(matches) > 1:
+                options = {}
+                for index in matches:
+                    for key, value in saved[index].items():
+                        if key != "params":
+                            _set_group_option(options, key, value)
+
+
+def _unflatten(state, names, optimizers):
     result = {"state": {}, "param_groups": []}
     for optimizer in optimizers:
         for group in optimizer.param_groups:
@@ -204,9 +241,7 @@ def _unflatten(state, model, optimizers):
                         target[path[-1]] = value
                     elif key.startswith(group_prefix):
                         field = key[len(group_prefix):]
-                        if field in loaded and loaded[field] != value:
-                            raise ValueError("inconsistent optimizer parameter-group option: " + field)
-                        loaded[field] = value
+                        _set_group_option(loaded, field, value)
                 if fields:
                     result["state"][name] = fields
             result["param_groups"].append(loaded)
@@ -347,6 +382,9 @@ def get_optimizer_state_dict(model, optimizers, *, submodules=None, options=None
     optimizers = _optimizers(optimizers)
     if not optimizers:
         raise RuntimeError("Optimizers are not passed in but optim_only is set to True.")
+    if len(optimizers) > 1:
+        # Reject lossy merges before even the first optimizer allocates moments.
+        _validate_optimizer_groups(_parameter_names(model), optimizers)
     result = {"state": {}, "param_groups": []}
     for optimizer in optimizers:
         _initialize(optimizer)
@@ -391,13 +429,38 @@ def set_optimizer_state_dict(model, optimizers, optim_state_dict, *, options=Non
     optimizers = _optimizers(optimizers)
     if not optimizers:
         raise RuntimeError("Optimizers are not passed in but optim_only is set to True.")
+    prepared = _prepare_optimizer_state(model, optimizers, optim_state_dict, options)
+    _load_optimizer_state(model, optimizers, prepared, options)
+
+
+def _prepare_optimizer_state(model, optimizers, optim_state_dict, options):
     state = _broadcast_state(optim_state_dict, options)
     if not state:
         raise RuntimeError("optimizer state_dict is empty but an optimizer was supplied")
-    state = _normalize_optimizer_aliases(state, model)
+    names = _parameter_names(model)
+    state = _normalize_optimizer_aliases(state, _parameter_aliases(model, names))
     if "state" not in state:
-        state = _unflatten(state, model, optimizers)
+        state = _unflatten(state, names, optimizers)
+    if len(optimizers) > 1 or len(state["param_groups"]) > 1:
+        _validate_optimizer_groups(names, optimizers, state["param_groups"])
+    # Validate load targets before a joint restore writes model weights.
+    # Only FSDP can still bind a stale shard view after loading the model.
     provider = _fsdp(model)
+    for optimizer in optimizers:
+        for group in optimizer.param_groups:
+            for parameter in group["params"]:
+                name = names.get(id(parameter))
+                if name is None:
+                    if provider is not None:
+                        continue
+                    raise ValueError("optimizer parameter does not belong to the model")
+                if options.strict and state["state"]:
+                    _require_optimizer_state(parameter, name, state["state"])
+    return state, names, provider
+
+
+def _load_optimizer_state(model, optimizers, prepared, options):
+    state, names, provider = prepared
     if provider is not None and options.full_state_dict:
         state = provider._shard_optimizer_state_dict(model, state)
     if provider is not None:
@@ -405,7 +468,7 @@ def set_optimizer_state_dict(model, optimizers, optim_state_dict, *, options=Non
         # live optimizer through its existing owner before resolving FQNs.
         for optimizer in optimizers:
             provider.refresh_optimizer_fsdp_params(optimizer)
-    names = _parameter_names(model)
+        names = _parameter_names(model)
     plans = []
     for optimizer in optimizers:
         current = optimizer.state_dict()
@@ -418,9 +481,9 @@ def set_optimizer_state_dict(model, optimizers, optim_state_dict, *, options=Non
                     loaded_group.update((key, value) for key, value in saved.items() if key != "params")
             groups.append(loaded_group)
             for parameter, pid, name in zip(group["params"], current_group["params"], fqns):
-                if options.strict and state["state"] and parameter.requires_grad and name not in state["state"]:
-                    raise RuntimeError("Missing optimizer state for parameter '" + name +
-                                       "' in checkpoint. To load anyway, use StateDictOptions(strict=False).")
+                # A stale FSDP view may only now have a canonical FQN.
+                if provider is not None and options.strict and state["state"]:
+                    _require_optimizer_state(parameter, name, state["state"])
                 if name in state["state"]:
                     # A host-offloaded checkpoint must resume with its moments
                     # on the parameter's actual device, never a CPU fallback.
@@ -442,12 +505,12 @@ def get_state_dict(model, optimizers=None, *, submodules=None, options=None):
 def set_state_dict(model, optimizers=None, *, model_state_dict, optim_state_dict, options=None):
     optimizers = _optimizers(optimizers)
     options = _optimizer_load_options(options) if optimizers else _options(options)
-    if optimizers and not optim_state_dict and not options.broadcast_from_rank0:
-        raise RuntimeError("optimizer state_dict is empty but an optimizer was supplied")
+    if optimizers:
+        prepared = _prepare_optimizer_state(model, optimizers, optim_state_dict, options)
     if model_state_dict or options.broadcast_from_rank0:
         incompatible = set_model_state_dict(model, model_state_dict, options=options)
     else:
         incompatible = _torch().nn.modules.module._IncompatibleKeys([], [])
     if optimizers:
-        set_optimizer_state_dict(model, optimizers, optim_state_dict, options=options)
+        _load_optimizer_state(model, optimizers, prepared, options)
     return incompatible

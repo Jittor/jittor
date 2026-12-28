@@ -209,6 +209,37 @@ class TestCheckpointStateOptions(unittest.TestCase):
             set_optimizer_state_dict(model, optim, partial, options=StateDictOptions(strict=True))
         self.assert_tree(get_optimizer_state_dict(model, optim), original)
 
+    def test_joint_strict_missing_optimizer_state_preserves_model_and_optimizer(self):
+        if self.jt is None:
+            self.skipTest("Jittor checks optimizer FQNs before publishing model weights")
+        model = Blocks()
+        optim = optimizer(model)
+        update(model, optim)
+        before = snapshot(get_state_dict(model, optim))
+        partial = snapshot(before[1])
+        del partial["state"]["a.weight"]
+        partial["param_groups"][0]["lr"] = .9
+        replacement = {key: torch.zeros_like(value) for key, value in before[0].items()}
+        with self.assertRaisesRegex(RuntimeError, "a.weight"):
+            set_state_dict(model, optim, model_state_dict=replacement,
+                           optim_state_dict=partial, options=StateDictOptions(strict=True))
+        self.assert_tree(get_state_dict(model, optim), before)
+
+    def test_joint_restore_rejects_a_foreign_optimizer_before_writing_weights(self):
+        if self.jt is None:
+            self.skipTest("Jittor validates optimizer owners before publishing new weights")
+        model, other = Blocks(), Blocks()
+        optim = optimizer(other)
+        update(other, optim)
+        before = snapshot(get_model_state_dict(model))
+        prior = snapshot(get_optimizer_state_dict(other, optim))
+        replacement = {key: torch.zeros_like(value) for key, value in before.items()}
+        with self.assertRaisesRegex(ValueError, "does not belong"):
+            set_state_dict(model, optim, model_state_dict=replacement,
+                           optim_state_dict=prior, options=StateDictOptions(strict=False))
+        self.assert_tree(get_model_state_dict(model), before)
+        self.assert_tree(get_optimizer_state_dict(other, optim), prior)
+
     def test_nonstrict_missing_optimizer_state_resets_only_that_parameter(self):
         model = Blocks()
         optim = optimizer(model)
@@ -323,6 +354,81 @@ class TestCheckpointStateOptions(unittest.TestCase):
         state["param_groups"][0]["params"].append("ab.weight")
         with self.assertRaises(ValueError):
             set_optimizer_state_dict(model, optim, state)
+
+    def test_duplicate_group_aliases_rejected_before_joint_restore(self):
+        if self.jt is None:
+            self.skipTest("Jittor's stricter malformed-checkpoint validation")
+        model = Blocks(tied=True)
+        optim = optimizer(model)
+        update(model, optim)
+        original = snapshot(get_state_dict(model, optim))
+        replacement = {key: torch.zeros_like(value) for key, value in original[0].items()}
+        for duplicate in ("a.weight", "ab.weight"):
+            invalid = snapshot(original[1])
+            invalid["param_groups"][0]["lr"] = .9
+            invalid["param_groups"].append({"params": [duplicate], "lr": .5})
+            with self.assertRaisesRegex(ValueError, "duplicate optimizer checkpoint"):
+                set_optimizer_state_dict(model, optim, invalid)
+            self.assert_tree(get_state_dict(model, optim), original)
+            with self.assertRaisesRegex(ValueError, "duplicate optimizer checkpoint"):
+                set_state_dict(model, optim, model_state_dict=replacement, optim_state_dict=invalid)
+            self.assert_tree(get_state_dict(model, optim), original)
+
+    def test_shared_optimizer_owners_rejected_before_save_or_restore(self):
+        if self.jt is None:
+            self.skipTest("Jittor rejects lossy named optimizer checkpoints")
+        model = Blocks(tied=True)
+        source = optimizer(model)
+        update(model, source)
+        source.zero_grad(set_to_none=True)
+        model_state = snapshot(get_model_state_dict(model))
+        replacement = {key: torch.zeros_like(value) for key, value in model_state.items()}
+        for flat in (False, True):
+            options = StateDictOptions(flatten_optimizer_state_dict=flat)
+            saved = snapshot(get_optimizer_state_dict(model, source, options=options))
+            for action in ("save", "load", "joint"):
+                with self.subTest(flat=flat, action=action):
+                    first = torch.optim.AdamW(model.a.parameters(), lr=.01)
+                    second = torch.optim.AdamW(model.ab.parameters(), lr=.02)
+                    targets = (first, second)
+                    before = snapshot([opt.state_dict() for opt in targets])
+                    with self.assertRaisesRegex(ValueError, "duplicate optimizer checkpoint parameter owner"):
+                        if action == "save":
+                            get_optimizer_state_dict(model, targets, options=options)
+                        elif action == "load":
+                            set_optimizer_state_dict(model, targets, saved, options=options)
+                        else:
+                            set_state_dict(model, targets, model_state_dict=replacement,
+                                           optim_state_dict=saved, options=options)
+                    self.assert_tree(get_model_state_dict(model), model_state)
+                    self.assert_tree([opt.state_dict() for opt in targets], before)
+                    self.assertIs(model.a.weight, model.ab.weight)
+
+    def test_conflicting_saved_options_fail_before_joint_model_restore(self):
+        if self.jt is None:
+            self.skipTest("Jittor rejects ambiguous group merges")
+        for flat in (False, True):
+            with self.subTest(flat=flat):
+                model = Blocks()
+                first = torch.optim.AdamW(model.a.parameters(), lr=.01)
+                second = torch.optim.AdamW(model.ab.parameters(), lr=.02)
+                update(model, first)
+                update(model, second)
+                options = StateDictOptions(flatten_optimizer_state_dict=flat)
+                saved = snapshot(get_optimizer_state_dict(model, (first, second), options=options))
+                # Reversing independent optimizers is valid. A merged group
+                # cannot express both learning rates.
+                first.param_groups[0]["lr"] = 4.
+                set_optimizer_state_dict(model, (second, first), saved, options=options)
+                self.assertEqual(first.param_groups[0]["lr"], .01)
+                self.assertEqual(second.param_groups[0]["lr"], .02)
+                merged = optimizer(model)
+                before = snapshot((get_model_state_dict(model), merged.state_dict()))
+                replacement = {key: torch.zeros_like(value) for key, value in before[0].items()}
+                with self.assertRaisesRegex(ValueError, "inconsistent optimizer parameter-group option"):
+                    set_state_dict(model, merged, model_state_dict=replacement,
+                                   optim_state_dict=saved, options=options)
+                self.assert_tree((get_model_state_dict(model), merged.state_dict()), before)
 
     def test_strict_failure_does_not_load_an_earlier_optimizer(self):
         model = Blocks()
