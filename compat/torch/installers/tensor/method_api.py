@@ -23,6 +23,7 @@ from jittor._runtime.graph_replay import (
     _capture_state as _GRAPH_REPLAY_STATE,
     capture_barrier_entry_id as _CAPTURE_BARRIER_ENTRY_ID,
 )
+from jittor.ops.tensor_protocol import tolist as _tensor_tolist
 from jittor._runtime.host_cache import (
     _HOST_TAGS as _JT_HOST_TAGS,
     _capture_allows_host_eval as _capture_allows_host_eval,
@@ -4848,7 +4849,7 @@ def _api_tolist(self):
         array = guarded_array(self)
         if array is not None:
             return array.tolist()
-    return self.numpy().tolist()
+    return _tensor_tolist(self)
 
 
 _FAST_CONTIGUOUS = None

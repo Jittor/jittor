@@ -45,6 +45,14 @@ def __index__(x):
 
 
 def tolist(x):
+    # Floating point lists never use the integer iteration cache. Keep
+    # this common case off the lazy import and storage validation path.
+    if not x.dtype.is_float() and x.ndim == 1 and x.placement_backend in (1, 2):
+        from jittor._runtime.host_cache import try_small_tolist
+
+        values = try_small_tolist(x)
+        if values is not None:
+            return values
     return x.numpy().tolist()
 
 
