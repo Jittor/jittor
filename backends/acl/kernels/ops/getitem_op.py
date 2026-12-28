@@ -6,6 +6,7 @@ import jittor as jt
 import numpy as np
 
 from collections import OrderedDict
+from functools import lru_cache
 
 
 from ._slices import expand_slices, normalize_indices
@@ -105,15 +106,20 @@ def _single_axis_index_select_spec(x, slices):
     return axis, index, idtype
 
 
-_INDEX_PROGRAMS = {}
-
-
+# The ABI varies with index count and scatter mode, never tensor values.
+# Keep the compiled handle for each of CANN's eight supported axes.
+@lru_cache(maxsize=8)
 def _index_program(n_indices):
-    prog = _INDEX_PROGRAMS.get(n_indices)
-    if prog is None:
-        prog = acl_program("Index", 1 + n_indices, 1)
-        _INDEX_PROGRAMS[n_indices] = prog
-    return prog
+    return acl_program("Index", 1 + n_indices, 1)
+
+
+@lru_cache(maxsize=16)
+def _index_grad_program(n_indices, accumulate):
+    flag = "true" if accumulate else "false"
+    return acl_program(
+        "IndexPutImplAccumulate", 1 + n_indices, 1,
+        attr_code=f'op.accumulate = {flag}; op.jt_name = "indexputimplaccumulate";',
+    )
 
 
 def _leading_fancy_index_acl(x, slices):
@@ -868,19 +874,10 @@ class GetItemACL(jt.Function):
                 or isinstance(slices[0], tuple)
             ):
                 self.indices = indices
-                inputs = [x] + indices
-                attr_code = f"""
-                op.jt_name = "index";
-                """
                 self.type_ = "index"
-                result = getitem_cmd(
-                    "Index",
-                    inputs=inputs,
-                    output_dtypes=[x.dtype],
-                    output_shapes=[output_shape],
-                    attr_code=attr_code,
+                return acl_emit(
+                    _index_program(len(indices)), [x] + indices, [x.dtype], [tuple(output_shape)]
                 )[0]
-                return result
         if not contains_slice:
             raise TypeError("getitem expects at least one slice index")
         x_dim = len(x.shape)
@@ -955,15 +952,9 @@ class GetItemACL(jt.Function):
             # its zero-fill was an untracked dependency, so it could run after
             # the accumulate or reuse a stale buffer -> wrong, run-order-dependent
             # gradients (a trailing .sync() did not fix it).
-            inputs = [grad_output] + indices
-            accum_flag = "false" if getattr(self, "_unique_indices", False) else "true"
-            attr_code = f"""
-            op.accumulate = {accum_flag};
-            op.jt_name = "indexputimplaccumulate";
-            """
-            outputs = [jt.empty(self.x_shape, dtype=grad_output.dtype)]
-            result = getitem_cmd(
-                "IndexPutImplAccumulate", inputs=inputs, outputs=outputs, attr_code=attr_code
+            program = _index_grad_program(len(indices), not getattr(self, "_unique_indices", False))
+            result = acl_emit(
+                program, [grad_output] + indices, [grad_output.dtype], [tuple(self.x_shape)]
             )[0]
             return result, None
         elif self.type_ == "slicev2":
