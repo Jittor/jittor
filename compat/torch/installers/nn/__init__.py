@@ -56,7 +56,6 @@ from .module_methods import (
     _get_submodule,
     _get_parameter,
     _get_buffer,
-    _register_parameter,
     _module_type,
     _nonpersist_set,
     _install_module_methods,

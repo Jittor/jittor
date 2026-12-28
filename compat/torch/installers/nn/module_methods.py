@@ -2001,22 +2001,6 @@ def _get_buffer(self, target):
     raise AttributeError(f"`{target}` is not a buffer")
 
 
-def _register_parameter(self, name, param):
-    """Torch's ``register_parameter``: an explicit "this is a parameter"."""
-    # This is torch's explicit "this attribute is a parameter" call, so
-    # it carries the same weight as wrapping the value in nn.Parameter --
-    # a torch-authored class otherwise only registers by that wrapper, and
-    # the value handed here need not have gone through it (vLLM builds its
-    # typed ModelWeightParameter through its own metaclass __call__).
-    if param is not None and not isinstance(param, jt.Var):
-        raise TypeError("registered parameter must be a tensor or None")
-    self.__dict__.setdefault("_parameter_names", set()).add(name)
-    self.__dict__.setdefault("_non_parameter_names", set()).discard(name)
-    self.__dict__.setdefault("_buffer_names", set()).discard(name)
-    self.__dict__.setdefault("_non_persistent_buffer_names", set()).discard(name)
-    object.__setattr__(self, name, param)
-
-
 def _module_type(self, dst_type=None):
     """Torch's ``Module.type``: cast parameters and buffers to ``dst_type``."""
     if dst_type is None:
@@ -2526,8 +2510,6 @@ def _install_module_methods(nn, registry=None):
         M.get_parameter = _get_parameter
     if not hasattr(M, "get_buffer"):
         M.get_buffer = _get_buffer
-    if not hasattr(M, "register_parameter"):
-        M.register_parameter = _register_parameter
     if not hasattr(M, "type"):
         M.type = _module_type
     if not isinstance(M.__dict__.get("_non_persistent_buffers_set"), property):

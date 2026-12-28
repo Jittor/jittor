@@ -1784,8 +1784,11 @@ def linear_init(self, in_features, out_features, bias=True,
         self.out_features = out_features
         self.weight = target.nn.Parameter(target.empty(
             (out_features, in_features), device=device, dtype=target_dtype))
-        self.bias = (target.nn.Parameter(target.empty(
-            (out_features,), device=device, dtype=target_dtype)) if bias else None)
+        if bias:
+            self.bias = target.nn.Parameter(target.empty(
+                (out_features,), device=device, dtype=target_dtype))
+        else:
+            self.register_parameter("bias", None)
         self.reset_parameters()
 
 
@@ -1834,8 +1837,9 @@ def embedding_init(self, num_embeddings, embedding_dim, padding_idx=None,
         )
     if device is not None or dtype is not None or needs_initialization:
         self.to(device=device, dtype=target_dtype)
-    if not needs_initialization:
-        self.weight = _torch_target.nn.Parameter(self.weight, requires_grad=not _freeze)
+    weight = self.weight if needs_initialization else _torch_target.nn.Parameter(
+        self.weight, requires_grad=not _freeze)
+    self.register_parameter("weight", weight)
     if needs_initialization:
         with device_scope_like(self.weight), tensor_frontend(
                 _torch_target.Tensor, like=self.weight, default_placement=False):

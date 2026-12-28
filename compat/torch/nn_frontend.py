@@ -8,6 +8,7 @@ from threading import Lock
 from jittor._core.dtypes import dtype_name
 from jittor._runtime.graph_replay import _module_regions
 from .frontend import _default_tensor_dtype, make_parameter_type, tensor_frontend
+from .nn_registration import module_setattr, register_parameter
 from .parameter_containers import make_parameter_containers
 from .nn_adoption import (
     _EMPTY_EXTERNAL, _can_skip_sequential_external_scan, _constructor_external_objects,
@@ -48,63 +49,6 @@ def _recurrent_all_weights(module):
         for layer in range(module.num_layers)
         for direction in directions
     ]
-
-
-def module_setattr(module, name, value):
-    owner = type(module)._nn_frontend_owner
-    attributes = vars(module)
-    if attributes.get("_native_parameter_construction", False):
-        return owner.native_module.__setattr__(module, name, value)
-    layers = attributes.get("layers")
-    if layers is not None and isinstance(module, owner.sequential_type) and name in layers:
-        if value is not None and not isinstance(value, owner.native_module):
-            raise TypeError(f"cannot assign '{type(value).__name__}' as child module '{name}'")
-        # Sequential's registry, traversal and forward all read this mapping.
-        layers[name] = value
-        return
-    tv = type(value)
-    if tv is int or tv is float or tv is bool or tv is str or tv is bytes:
-        object.__setattr__(module, name, value)
-        return
-    if value is None:
-        return owner.native_module.__setattr__(module, name, value)
-    if getattr(tv, "_torch_is_buffer", False) and not name.startswith("_"):
-        module.register_buffer(name, value, persistent=getattr(value, "persistent", True))
-        return
-    param_type = owner.Parameter
-    is_param = tv is param_type
-    is_var = is_param or tv is owner.tensor_type or isinstance(value, owner.var_type)
-    if is_var:
-        if not is_param:
-            is_param = isinstance(value, param_type)
-        if not name.startswith("_"):
-            parameters = attributes.setdefault("_parameter_names", set())
-            non_parameters = attributes.setdefault("_non_parameter_names", set())
-            if is_param:
-                parameters.add(name)
-                non_parameters.discard(name)
-                attributes.setdefault("_buffer_names", set()).discard(name)
-                attributes.setdefault("_non_persistent_buffer_names", set()).discard(name)
-            elif name not in attributes.get("_buffer_names", ()):
-                if name not in parameters:
-                    non_parameters.add(name)
-        if is_param and name in attributes and not isinstance(attributes[name], owner.module_or_var):
-            del attributes[name]
-        object.__setattr__(module, name, value)
-        return
-    # torch registers a submodule or parameter when one is first assigned. A
-    # name that held something else until then -- diffusers writes
-    # `self.mid_block = None` and builds the block later -- is registered at
-    # that point, after everything registered in between. Attributes keep the
-    # position of their first assignment, so move the name to the end: without
-    # it `named_parameters()` listed an SD UNet's mid block before its up
-    # blocks, where torch lists it after, and anything pairing parameters by
-    # position paired the wrong ones.
-    if isinstance(value, owner.native_module):
-        if name in attributes and not isinstance(attributes[name], owner.module_or_var):
-            del attributes[name]
-        return owner.native_module.__setattr__(module, name, value)
-    object.__setattr__(module, name, value)
 
 
 #: The native module call (`src/bindings/pyjt/py_module_call.h`), once the
@@ -535,7 +479,7 @@ class LayerInitializer:
                 if padding_mode is not None:
                     # torch layers expose what they were built with.
                     object.__setattr__(module, "padding_mode", padding_mode)
-                adopt_owned_children(owner, module, external, frozen)
+                adopted = adopt_owned_children(owner, module, external, frozen)
                 for _view_attr in ("_modules", "_parameters", "_buffers"):
                     getattr(module, _view_attr, None)
                 if self._is_batch_norm:
@@ -563,6 +507,10 @@ class LayerInitializer:
                     vars(module).pop("_native_parameter_construction", None)
                 else:
                     object.__setattr__(module, "_native_parameter_construction", previous)
+            # The native initializer bypasses registration. An override must
+            # see the final constructor dtype before it takes ownership.
+            for name in adopted:
+                module.register_parameter(name, vars(module)[name])
 
     def _take_torch_only_kwargs(self, kwargs):
         """Remove torch-only keyword arguments the native ``__init__`` lacks.
@@ -636,6 +584,7 @@ class NNFrontendOwner:
             "__module__": "torch.nn", "__slots__": (),
             "_frontend_tensor_type": tensor_type, "_nn_frontend_owner": self,
             "_torch_native_module": self.native_module,
+            "register_parameter": register_parameter,
             "__setattr__": module_setattr, "__call__": module_call,
             "__init__": module_init, "register_full_backward_hook": register_full_backward_hook,
         })

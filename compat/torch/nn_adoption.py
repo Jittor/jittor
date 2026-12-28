@@ -215,9 +215,16 @@ def adopt_owned_children(owner, module, external, frozen=False):
                 "float16", "bfloat16", "float32", "float64", "complex64", "complex128")
             replacements[id(parameter)] = owner.Parameter(
                 parameter, requires_grad=not frozen and differentiable)
-    if replacements:
-        rewrite = ParameterRewrite(adoption.protected, replacements)
-        for name, value in tuple(vars(module).items()):
-            replacement = rewrite.replace(value)
-            if replacement is not value:
-                setattr(module, name, replacement)
+    if not replacements:
+        return ()
+    # Only direct attributes have a registration slot in this module.
+    # Container entries and parameters owned by children keep their own owner.
+    names = []
+    rewrite = ParameterRewrite(adoption.protected, replacements)
+    for name, value in tuple(vars(module).items()):
+        replacement = rewrite.replace(value)
+        if replacement is not value:
+            setattr(module, name, replacement)
+            if isinstance(replacement, owner.Parameter):
+                names.append(name)
+    return tuple(names)
