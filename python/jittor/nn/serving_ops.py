@@ -140,6 +140,18 @@ def rms_norm(x, weight, eps=1e-6, *, round_before_weight=True, weight_offset=0.0
         fused = try_dispatch(operation, x, backend_weight, eps, offset)
     if fused is not None:
         return fused
+    # A dense permutation of complete rows only changes their traversal
+    # order. Reduce in physical order to keep CPU vectorization (and hence
+    # FP32 summation order) identical to that of the underlying dense input.
+    layout = None
+    if (not x._storage_is_contiguous() and len(x.shape) >= 3
+            and isinstance(weight, jt.Var) and tuple(weight.shape) == (x.shape[-1],)
+            and not _output_requires_grad(x, weight)
+            and _query_backend(dispatch_context, x, weight) == "cpu"):
+        from .functional._layout import physical_row_order
+        layout = physical_row_order(x)
+        if layout is not None:
+            x = layout[0]
     dtype = x.dtype
     # The upcast protects a *narrow* input: fp16/bf16 accumulate the sum of
     # squares badly, so the normalisation is computed in float32 and cast back.
@@ -154,11 +166,13 @@ def rms_norm(x, weight, eps=1e-6, *, round_before_weight=True, weight_offset=0.0
     scale = jt.rsqrt((value * value).mean(-1, keepdims=True) + eps)
     normalized = value * scale
     if round_before_weight:
-        return normalized.cast(dtype) * weight
-    scale_weight = weight.cast(value.dtype)
-    if offset:
-        scale_weight = offset + scale_weight
-    return (normalized * scale_weight).cast(dtype)
+        result = normalized.cast(dtype) * weight
+    else:
+        scale_weight = weight.cast(value.dtype)
+        if offset:
+            scale_weight = offset + scale_weight
+        result = (normalized * scale_weight).cast(dtype)
+    return result if layout is None else result._storage_permute(layout[1])
 
 
 def rms_norm_gated(x, weight, gate, eps=1e-6, *, round_before_weight=True):

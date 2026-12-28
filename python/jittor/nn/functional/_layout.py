@@ -1,4 +1,6 @@
-"""Channels-last activations: an NCHW view of dense NHWC storage.
+"""Metadata-only layouts for neural network operations.
+
+Channels-last activations use an NCHW view of dense NHWC storage.
 
 A half-precision convolution that records no gradient hands its result out
 this way (see ``jittor.nn.backends.cudnn``), and the elementwise operators
@@ -10,6 +12,22 @@ and undo the layout for the next convolution too.
 import jittor as jt
 from jittor._core.dtypes import dtype_name as _dtype_name
 from ._parallel_linear import lookup_packed_slice, packed_linear_slices
+
+
+def physical_row_order(x):
+    """A dense permutation of the row axes, plus its inverse, if one exists."""
+    strides = tuple(x._storage_strides())
+    last = len(strides) - 1
+    if last < 2 or strides[last] != 1 or any(s <= 0 for s in strides):
+        return None
+    axes = tuple(sorted(range(last), key=strides.__getitem__, reverse=True)) + (last,)
+    if axes == tuple(range(last + 1)):
+        return None
+    matrix = x._storage_permute(jt.NanoVector(axes))
+    if not matrix._storage_is_contiguous():
+        return None
+    inverse = jt.NanoVector(tuple(axes.index(axis) for axis in range(last + 1)))
+    return matrix, inverse
 
 
 def channels_last_source(x):

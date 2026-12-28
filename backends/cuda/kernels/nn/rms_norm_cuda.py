@@ -12,6 +12,8 @@ from jittor._runtime.core_api import _output_requires_grad, _stop_grad_outputs
 from jittor._runtime import dispatch as _dispatch_mod
 from jittor._runtime.dispatch import _NATIVE_DISPATCH_CONTEXT, backend_op, dispatch_context, native_rule, optional_kernel
 
+from jittor.nn.functional._layout import physical_row_order as _physical_row_order
+
 from ._inference import cached_source
 
 _BACKEND_RMS_NORM = backend_op("rms_norm")
@@ -1504,22 +1506,6 @@ def _rms_norm_single_round_cuda(x, gamma, epsilon=1e-6):
                 return _tag_rms_norm_src(out, base, strides, offset, gamma, epsilon)
             return None
     return _rms_norm_cuda_code(x, gamma, epsilon, round_before_weight=False)
-
-
-def _physical_row_order(x):
-    """A dense permutation of the row axes, plus its inverse, if one exists."""
-    strides = tuple(x._storage_strides())
-    last = len(strides) - 1
-    if strides[last] != 1 or any(s <= 0 for s in strides):
-        return None
-    axes = tuple(sorted(range(last), key=strides.__getitem__, reverse=True)) + (last,)
-    if axes == tuple(range(last + 1)):
-        return None
-    matrix = x._storage_permute(jt.NanoVector(axes))
-    if not matrix._storage_is_contiguous():
-        return None
-    inverse = jt.NanoVector(tuple(axes.index(axis) for axis in range(last + 1)))
-    return matrix, inverse
 
 
 def _rms_norm_cuda_code(x, gamma, epsilon, *, round_before_weight):
