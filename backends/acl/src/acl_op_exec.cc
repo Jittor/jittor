@@ -544,8 +544,11 @@ namespace jittor
                 std::strcmp(cname, "Add") == 0 || std::strcmp(cname, "Sub") == 0
                 ? AclOpFunctions::QueryKind::Add : AclOpFunctions::QueryKind::Binary))
                 << "Wrong registered binary launcher signature:" << cname;
+        const bool double_eq = op->ns == ns_equal && op->is_op(op_ids::binary())
+            && acl_dense_double_equal(op->input(0), op->input(1), op->output(0));
         for (auto *input : op->inputs())
-            if (!acl_has_dtype(input->dtype()))
+            if (!acl_has_dtype(input->dtype())
+                && !(double_eq && (input == op->input(0) || input == op->input(1))))
                 return string(cname) + " does not support input dtype " + string(input->dtype().to_cstring());
         for (auto *output : op->outputs())
             if (!acl_has_dtype(output->dtype()))
