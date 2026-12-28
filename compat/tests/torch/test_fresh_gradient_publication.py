@@ -135,3 +135,65 @@ def test_disconnected_optimizer_keeps_its_slot_during_fresh_backward(device, cle
         np.testing.assert_array_equal(_array(previous), [1., 1.])
     assert right.param_groups[0]["grads"][0] is second.grad
     np.testing.assert_array_equal(_array(second.grad), [2., 4.])
+
+
+@pytest.mark.parametrize("create_graph", [False, True])
+def test_unrelated_leaf_preserves_an_uninitialized_optimizer(device, create_graph):
+    parameter, optimizer = _prepared(device)
+    group = optimizer.param_groups[0]
+    group.pop("grads", None)
+    previous_map = optimizer._grad_map
+    assert optimizer._Optimizer__zero_grad
+    other = torch.tensor([2., -1.], device=device, requires_grad=True)
+    other.square().sum().backward(create_graph=create_graph)
+    # Reading a missing .grad is itself allowed to rebuild the lazy map.
+    assert optimizer._grad_map is previous_map
+    assert optimizer._Optimizer__zero_grad
+    assert "grads" not in group
+    np.testing.assert_array_equal(_array(other.grad), [4., -2.])
+    assert parameter.grad is None
+
+
+def test_filtered_backward_leaves_idle_groups_uninitialized(device):
+    first = torch.nn.Parameter(torch.tensor([1., 2.], device=device))
+    second = torch.nn.Parameter(torch.tensor([3., 4.], device=device))
+    optimizer = torch.optim.SGD([{"params": [first]}, {"params": [second]}], lr=.125)
+    left, right = optimizer.param_groups
+    left.pop("grads", None)
+    right.pop("grads", None)
+    previous_map = optimizer._grad_map
+    (first.square() + second.square()).sum().backward(inputs=[second])
+    assert first.grad is None
+    assert "grads" not in left
+    assert right["grads"][0] is second.grad
+    assert not optimizer._Optimizer__zero_grad
+    assert optimizer._grad_map is not previous_map
+    np.testing.assert_array_equal(_array(second.grad), [6., 8.])
+    optimizer.step()
+    np.testing.assert_array_equal(_array(first), [1., 2.])
+    np.testing.assert_array_equal(_array(second), [2.25, 3.])
+
+
+def test_shared_parameter_is_accumulated_once_and_reaches_both_optimizers(device):
+    parameter, left = _prepared(device)
+    right = torch.optim.SGD([parameter], lr=.125)
+    for scale in (1., 2.):
+        parameter.square().sum().backward()
+        np.testing.assert_array_equal(_array(parameter.grad), [2. * scale, 4. * scale])
+        for optimizer in (left, right):
+            assert optimizer.param_groups[0]["grads"][0] is parameter.grad
+            assert not optimizer._Optimizer__zero_grad
+
+
+def test_empty_optimizer_group_keeps_its_unpublished_state(device):
+    _, optimizer = _prepared(device)
+    group = optimizer.param_groups[0]
+    group["params"] = []
+    group["grads"] = []
+    previous_map = optimizer._grad_map
+    other = torch.tensor([2.], device=device, requires_grad=True)
+    other.square().sum().backward()
+    assert optimizer._grad_map is previous_map
+    assert optimizer._Optimizer__zero_grad
+    assert group["grads"] == []
+    np.testing.assert_array_equal(_array(other.grad), [4.])

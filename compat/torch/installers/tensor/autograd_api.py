@@ -214,7 +214,10 @@ def _fill_opt_grads(opt, grad_by_id, filled_param_ids=None, create_graph=False):
             _get_adam_metadata_protocol(), _FRESH_GRAD_PROTOCOL,
         )
         if published:
-            _finish_opt_gradient_publication(opt)
+            # The native batch only accepts an initially empty set and
+            # can succeed with zero rows when all groups are empty.
+            if filled_param_ids:
+                _finish_opt_gradient_publication(opt)
             return
     can_fast_add = (
         not create_graph
@@ -234,11 +237,12 @@ def _fill_opt_grads(opt, grad_by_id, filled_param_ids=None, create_graph=False):
     default_grad_slot = _FRESH_GRAD_PROTOCOL[2]
     default_state_cls = _FRESH_GRAD_PROTOCOL[0]
     default_tensor_prop = _FRESH_GRAD_PROTOCOL[3]
+    # An idle group must not acquire slots. A shared parameter still
+    # needs a slot in each participating optimizer, even on a repeat visit.
+    changed = False
     for pg in param_groups:
         grads_list = pg.get("grads")
-        if grads_list is None:
-            grads_list = pg["grads"] = [None] * len(pg["params"])
-        g_len = len(grads_list)
+        g_len = 0 if grads_list is None else len(grads_list)
         for i, p in enumerate(pg["params"]):
             pid = id(p)
             g = grad_get(pid)
@@ -246,6 +250,10 @@ def _fill_opt_grads(opt, grad_by_id, filled_param_ids=None, create_graph=False):
                 continue
             if not isinstance(p, _NativeVar) or not p.requires_grad:
                 continue
+            changed = True
+            if grads_list is None:
+                g_len = len(pg["params"])
+                grads_list = pg["grads"] = [None] * g_len
             if pid in filled_param_ids:
                 while g_len <= i:
                     grads_list.append(None)
@@ -286,7 +294,8 @@ def _fill_opt_grads(opt, grad_by_id, filled_param_ids=None, create_graph=False):
                 if getattr(p, "_torch_grad", None) is not stored:
                     object.__setattr__(p, "_torch_grad", stored)
             filled_add(pid)
-    _finish_opt_gradient_publication(opt)
+    if changed:
+        _finish_opt_gradient_publication(opt)
 
 
 def _finish_opt_gradient_publication(opt):
@@ -598,16 +607,9 @@ def _backward_impl(self, gradient=None, retain_graph=None, create_graph=False, i
         # fill each optimizer's pg["grads"] so its step(loss=None) consumes them
         if _fsdp2_backward is not None and fsdp_opts:
             _fsdp2_backward.fill_fsdp_optimizer_grads_from_grad_map(fsdp_opts, grad_by_id)
-        multi_opt = len(opts) > 1
         for o in opts:
             if _fsdp2_backward is not None and id(o) in fsdp_opt_ids \
                     and not _fsdp2_backward.optimizer_has_non_fsdp_params(o):
-                continue
-            if (inputs is not None or multi_opt) and not any(
-                id(p) in grad_by_id
-                for pg in getattr(o, "param_groups", ())
-                for p in pg.get("params", ())
-            ):
                 continue
             _fill_opt_grads(o, grad_by_id, filled_param_ids, create_graph=_cg)
         # DDP's synchronisation point, deliberately here rather than next to
@@ -825,21 +827,12 @@ def _grad_set(self, value):
                         if isinstance(grad_map, dict) and grad_map:
                             grad_map.pop(pid, None)
                         continue
-                    grads = pg0.get("grads")
-                    if grads is None:
-                        grads = [None] * len(pl0)
-                        pg0["grads"] = grads
+                    # Clear through the same slot writer as plain groups so
+                    # p.grad = None never allocates or extends a gradient list.
                     if type(slot) is int:
-                        while len(grads) <= slot:
-                            grads.append(None)
-                        grads[slot] = value
+                        slots = ((pg0, slot),)
                     else:
-                        for i in slot:
-                            while len(grads) <= i:
-                                grads.append(None)
-                            grads[i] = value
-                    changed = True
-                    slots = ()
+                        slots = ((pg0, i) for i in slot)
                 elif type(pl0) is list and len(pl0) <= 8:
                     if len(pl0) == 1:
                         if pl0[0] is self:
