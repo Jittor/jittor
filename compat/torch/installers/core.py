@@ -829,6 +829,15 @@ def _category(name):
     return 2
 
 
+def _join_weaker_dtype(strong, weak):
+    """A wrapped complex scalar changes category without widening a real tensor."""
+    if _category(weak) <= _category(strong):
+        return strong
+    if weak.startswith("complex") and strong in ("float32", "float64"):
+        return "complex128" if strong == "float64" else "complex64"
+    return _promote_pair(strong, weak)
+
+
 def _result_type_many(*operands):
     """Torch c10 ResultTypeState across 1+ tensors/scalars; returns dtype name string."""
     tiers = [None, None, None]
@@ -841,8 +850,8 @@ def _result_type_many(*operands):
             continue
         if res is None:
             res = name
-        elif _category(name) > _category(res):
-            res = _promote_pair(res, name)
+        else:
+            res = _join_weaker_dtype(res, name)
     return res or "float32"
 
 
@@ -871,9 +880,9 @@ def result_type(a, b):
     _DTYPE_OBJS = ctx.state["dtypes"]
     (na, la), (nb, lb) = (_result_type_info(a), _result_type_info(b))
     if la > lb:
-        res = _promote_pair(na, nb) if _category(na) > _category(nb) else nb
+        res = _join_weaker_dtype(nb, na)
     elif lb > la:
-        res = _promote_pair(na, nb) if _category(nb) > _category(na) else na
+        res = _join_weaker_dtype(na, nb)
     else:
         res = _promote_pair(na, nb)
     return _DTYPE_OBJS.get(res, res)
@@ -1188,7 +1197,8 @@ def _result_type_info(x):
     if isinstance(x, float):
         return (_dtype_to_str(g.get_default_dtype()) or "float32", 2)
     if isinstance(x, complex):
-        return ("complex64", 2)
+        default = _dtype_to_str(g.get_default_dtype())
+        return ("complex128" if default == "float64" else "complex64", 2)
     return (_dtype_to_str(x) or "float32", 0)
 
 
