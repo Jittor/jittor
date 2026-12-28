@@ -25,8 +25,10 @@ import os
 import threading
 import unittest
 import warnings
+from unittest.mock import patch
 
 import numpy as np
+import pytest
 
 import jittor as jt
 import torch
@@ -1030,25 +1032,22 @@ class TestDistributedStubs(StubPolicyBase):
         with self.assertRaisesRegex(ValueError, "file_name"):
             dist.FileStore()
 
+    @pytest.mark.usefixtures("single_rank_world")
     def test_whole_world_subgroup_enumeration_is_allowed(self):
         dist = self._dist()
         cur, groups = dist.new_subgroups_by_enumeration([[0]])
         self.assertIs(cur, dist.group.WORLD)
         self.assertEqual(groups, [dist.group.WORLD])
 
+    @pytest.mark.usefixtures("single_rank_world")
     def test_partitioning_subgroup_enumeration_is_refused(self):
         dist = self._dist()
-        saved = getattr(jt, "world_size", 1)
-        jt.world_size = 4
-        os.environ.setdefault("JT_NCCL_WORLD_SIZE", "4")
-        try:
+        with patch.object(jt, "world_size", 4), patch.dict(os.environ, JT_NCCL_WORLD_SIZE="4"):
             self.assertRefuses(
                 lambda: dist.new_subgroups_by_enumeration([[0, 1], [2, 3]]),
                 "new_subgroups_by_enumeration")
-        finally:
-            jt.world_size = saved
-            os.environ.pop("JT_NCCL_WORLD_SIZE", None)
 
+    @pytest.mark.usefixtures("single_rank_world")
     def test_single_rank_autograd_all_reduce_is_the_identity(self):
         dist = self._dist()
         x = jt.ones((3,))
