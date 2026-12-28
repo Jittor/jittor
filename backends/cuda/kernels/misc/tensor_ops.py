@@ -757,9 +757,52 @@ __global__ void _jt_cumsum_strided_k(
         }
     }
 }
+"""
+
+
+_CUMPROD_HEADER = r"""
+#include <type/fp16_compute.h>
+
+namespace jt_cumprod {
+
+// A lazy CUDA code kernel can be built with --use_fast_math. Its FP32
+// prefix and reverse recurrence must retain tiny intermediates: a later
+// factor can bring them back into normal range. Keep the integer scan's
+// unsigned wraparound and the other backends' arithmetic unchanged.
+template <class T>
+__device__ inline T mul(T x, T y) { return x * y; }
+
+template <class T>
+__device__ inline T madd(T x, T y, T z) { return z + x * y; }
+
+#if defined(__CUDA_ARCH__) && !defined(IS_ROCM) && !defined(IS_COREX)
+__device__ inline float madd(float x, float y, float z) {
+    return __fmaf_ieee_rn(x, y, z);
+}
+
+__device__ inline float mul(float x, float y) {
+    // A negative zero addend preserves the sign of an exact zero product.
+    return madd(x, y, -0.0f);
+}
+#endif
+
+template <class T>
+__device__ inline T splat(float x) { return T(x); }
+
+template <>
+__device__ inline float4 splat<float4>(float x) { return make_float4(x, x, x, x); }
+
+__device__ inline float4 mul(float4 x, float4 y) {
+    return make_float4(mul(x.x, y.x), mul(x.y, y.y), mul(x.z, y.z), mul(x.w, y.w));
+}
+
+__device__ inline float4 madd(float4 x, float4 y, float4 z) {
+    return make_float4(madd(x.x, y.x, z.x), madd(x.y, y.y, z.y),
+                       madd(x.z, y.z, z.z), madd(x.w, y.w, z.w));
+}
 
 template <typename T, typename AccT, int EXCLUSIVE>
-__global__ void _jt_cumprod_warp_k(
+__global__ void warp_k(
     const T* __restrict__ xp,
     T* __restrict__ yp,
     int64_t rows, int64_t width
@@ -780,12 +823,12 @@ __global__ void _jt_cumprod_warp_k(
             #pragma unroll
             for (int delta = 1; delta < 32; delta <<= 1) {
                 AccT n = __shfl_up_sync(0xffffffffu, v, delta);
-                if (lane >= delta) v = v * n;
+                if (lane >= delta) v = mul(v, n);
             }
             AccT prev = __shfl_up_sync(0xffffffffu, v, 1);
             if (lane == 0) prev = (AccT)1;
-            AccT v_incl = v * carry;
-            AccT out_v = EXCLUSIVE ? (prev * carry) : v_incl;
+            AccT v_incl = mul(v, carry);
+            AccT out_v = EXCLUSIVE ? mul(prev, carry) : v_incl;
             if (active) yp[row_start + col] = (T)out_v;
             carry = __shfl_sync(0xffffffffu, v_incl, 31);
         }
@@ -793,7 +836,7 @@ __global__ void _jt_cumprod_warp_k(
 }
 
 template <typename T, typename AccT, int EXCLUSIVE>
-__global__ void _jt_cumprod_strided_k(
+__global__ void strided_k(
     const T* __restrict__ xp,
     T* __restrict__ yp,
     int64_t outer, int64_t dim_size, int64_t inner
@@ -805,55 +848,12 @@ __global__ void _jt_cumprod_strided_k(
         const int64_t o = f / inner;
         const int64_t in_i = f - o * inner;
         const int64_t base = o * dim_size * inner + in_i;
-        AccT acc = (AccT)1;
+        AccT acc = splat<AccT>(1);
         for (int64_t k = 0; k < dim_size; ++k) {
             const int64_t idx = base + k * inner;
-            if (EXCLUSIVE) {
-                yp[idx] = (T)acc;
-                if (k + 1 < dim_size) {
-                    acc = acc * (AccT)xp[idx];
-                }
-            } else {
-                acc = acc * (AccT)xp[idx];
-                yp[idx] = (T)acc;
-            }
-        }
-    }
-}
-
-template <int EXCLUSIVE>
-__global__ void _jt_cumprod_strided_vec4_k(
-    const float4* __restrict__ xp,
-    float4* __restrict__ yp,
-    int64_t outer, int64_t dim_size, int64_t inner4
-) {
-    const int64_t total_fibers = outer * inner4;
-    for (int64_t f = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-         f < total_fibers;
-         f += (int64_t)gridDim.x * blockDim.x) {
-        const int64_t o = f / inner4;
-        const int64_t in_i = f - o * inner4;
-        const int64_t base = o * dim_size * inner4 + in_i;
-        float4 acc = make_float4(1.0f, 1.0f, 1.0f, 1.0f);
-        for (int64_t k = 0; k < dim_size; ++k) {
-            const int64_t idx = base + k * inner4;
-            if (EXCLUSIVE) {
-                yp[idx] = acc;
-                if (k + 1 < dim_size) {
-                    float4 xv = xp[idx];
-                    acc.x *= xv.x;
-                    acc.y *= xv.y;
-                    acc.z *= xv.z;
-                    acc.w *= xv.w;
-                }
-            } else {
-                float4 xv = xp[idx];
-                acc.x *= xv.x;
-                acc.y *= xv.y;
-                acc.z *= xv.z;
-                acc.w *= xv.w;
-                yp[idx] = acc;
-            }
+            if (EXCLUSIVE) yp[idx] = (T)acc;
+            if (!EXCLUSIVE || k + 1 < dim_size) acc = mul(acc, (AccT)xp[idx]);
+            if (!EXCLUSIVE) yp[idx] = (T)acc;
         }
     }
 }
@@ -864,7 +864,7 @@ __global__ void _jt_cumprod_strided_vec4_k(
 //   Exclusive: dx_{D-1} = 0; for i < D-1, S_i = g_{i+1} + x_{i+1} * S_{i+1}
 //              (S_{D-1} = 0), dx_i = y_i * S_i  (y_i = prod_{j<i} x_j).
 template <typename T, typename AccT, int EXCLUSIVE>
-__global__ void _jt_cumprod_bwd_warp_k(
+__global__ void bwd_warp_k(
     const T* __restrict__ xp,
     const T* __restrict__ yp,
     const T* __restrict__ gp,
@@ -910,19 +910,19 @@ __global__ void _jt_cumprod_bwd_warp_k(
                 AccT a_hi = __shfl_down_sync(0xffffffffu, a, delta);
                 AccT m_hi = __shfl_down_sync(0xffffffffu, m, delta);
                 if (lane + delta < 32) {
-                    a = a + m * a_hi;
-                    m = m * m_hi;
+                    a = madd(m, a_hi, a);
+                    m = mul(m, m_hi);
                 }
             }
-            AccT s = a + m * carry_s;
+            AccT s = madd(m, carry_s, a);
             if (active) {
                 if (EXCLUSIVE) {
                     dxp[row_start + col] = (col == width - 1)
                         ? (T)0
-                        : (T)((AccT)yp[row_start + col] * s);
+                        : (T)mul((AccT)yp[row_start + col], s);
                 } else {
                     AccT excl = (col == 0) ? (AccT)1 : (AccT)yp[row_start + col - 1];
-                    dxp[row_start + col] = (T)(excl * s);
+                    dxp[row_start + col] = (T)mul(excl, s);
                 }
             }
             carry_s = __shfl_sync(0xffffffffu, s, 0);
@@ -931,7 +931,7 @@ __global__ void _jt_cumprod_bwd_warp_k(
 }
 
 template <typename T, typename AccT, int EXCLUSIVE>
-__global__ void _jt_cumprod_bwd_k(
+__global__ void bwd_k(
     const T* __restrict__ xp,
     const T* __restrict__ yp,
     const T* __restrict__ gp,
@@ -945,99 +945,23 @@ __global__ void _jt_cumprod_bwd_k(
         const int64_t o = f / inner;
         const int64_t in_i = f - o * inner;
         const int64_t base = o * dim_size * inner + in_i;
-        AccT suffix = (AccT)0;
-        if (EXCLUSIVE) {
-            for (int64_t k = dim_size - 1; k >= 0; --k) {
-                const int64_t idx = base + k * inner;
-                if (k == dim_size - 1) {
-                    dxp[idx] = (T)0;
-                } else {
-                    AccT g_next = (AccT)gp[idx + inner];
-                    if (k == dim_size - 2) {
-                        suffix = g_next;
-                    } else {
-                        suffix = g_next + (AccT)xp[idx + inner] * suffix;
-                    }
-                    dxp[idx] = (T)((AccT)yp[idx] * suffix);
-                }
-            }
-        } else {
-            for (int64_t k = dim_size - 1; k >= 0; --k) {
-                const int64_t idx = base + k * inner;
-                AccT g = (AccT)gp[idx];
-                if (k == dim_size - 1) {
-                    suffix = g;
-                } else {
-                    suffix = g + (AccT)xp[idx + inner] * suffix;
-                }
-                AccT excl = (k == 0) ? (AccT)1 : (AccT)yp[idx - inner];
-                dxp[idx] = (T)(excl * suffix);
-            }
+        // An exclusive scan never consumes its last input. Its incoming
+        // gradients and saved inclusive prefixes are shifted by one.
+        const int64_t last = dim_size - 1 - EXCLUSIVE;
+        if (EXCLUSIVE) dxp[base + (dim_size - 1) * inner] = splat<T>(0);
+        AccT suffix = splat<AccT>(0);
+        for (int64_t k = last; k >= 0; --k) {
+            const int64_t idx = base + k * inner;
+            const int64_t out = idx + EXCLUSIVE * inner;
+            const AccT g = (AccT)gp[out];
+            suffix = k == last ? g : madd((AccT)xp[idx + inner], suffix, g);
+            const AccT prefix = out == base ? splat<AccT>(1) : (AccT)yp[out - inner];
+            dxp[idx] = (T)mul(prefix, suffix);
         }
     }
 }
 
-template <int EXCLUSIVE>
-__global__ void _jt_cumprod_bwd_vec4_k(
-    const float4* __restrict__ xp,
-    const float4* __restrict__ yp,
-    const float4* __restrict__ gp,
-    float4* __restrict__ dxp,
-    int64_t outer, int64_t dim_size, int64_t inner4
-) {
-    const int64_t total_fibers = outer * inner4;
-    for (int64_t f = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-         f < total_fibers;
-         f += (int64_t)gridDim.x * blockDim.x) {
-        const int64_t o = f / inner4;
-        const int64_t in_i = f - o * inner4;
-        const int64_t base = o * dim_size * inner4 + in_i;
-        float4 suffix = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        if (EXCLUSIVE) {
-            for (int64_t k = dim_size - 1; k >= 0; --k) {
-                const int64_t idx = base + k * inner4;
-                if (k == dim_size - 1) {
-                    dxp[idx] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-                } else {
-                    float4 gn = gp[idx + inner4];
-                    if (k == dim_size - 2) {
-                        suffix = gn;
-                    } else {
-                        float4 xn = xp[idx + inner4];
-                        suffix.x = gn.x + xn.x * suffix.x;
-                        suffix.y = gn.y + xn.y * suffix.y;
-                        suffix.z = gn.z + xn.z * suffix.z;
-                        suffix.w = gn.w + xn.w * suffix.w;
-                    }
-                    float4 yv = yp[idx];
-                    dxp[idx] = make_float4(
-                        yv.x * suffix.x, yv.y * suffix.y,
-                        yv.z * suffix.z, yv.w * suffix.w);
-                }
-            }
-        } else {
-            for (int64_t k = dim_size - 1; k >= 0; --k) {
-                const int64_t idx = base + k * inner4;
-                float4 g = gp[idx];
-                if (k == dim_size - 1) {
-                    suffix = g;
-                } else {
-                    float4 xn = xp[idx + inner4];
-                    suffix.x = g.x + xn.x * suffix.x;
-                    suffix.y = g.y + xn.y * suffix.y;
-                    suffix.z = g.z + xn.z * suffix.z;
-                    suffix.w = g.w + xn.w * suffix.w;
-                }
-                float4 excl = (k == 0)
-                    ? make_float4(1.0f, 1.0f, 1.0f, 1.0f)
-                    : yp[idx - inner4];
-                dxp[idx] = make_float4(
-                    excl.x * suffix.x, excl.y * suffix.y,
-                    excl.z * suffix.z, excl.w * suffix.w);
-            }
-        }
-    }
-}
+}  // namespace jt_cumprod
 """
 
 
@@ -1165,13 +1089,13 @@ def _cumprod_fwd_kernel(dname, exclusive):
                 const int64_t total_fibers4 = outer * inner4;
                 const int64_t raw_blocks = (total_fibers4 + threads - 1) / threads;
                 const int blocks = (int)(raw_blocks > 65535 ? 65535 : raw_blocks);
-                _jt_cumprod_strided_vec4_k<{excl_flag}><<<blocks, threads>>>(
+                jt_cumprod::strided_k<float4, float4, {excl_flag}><<<blocks, threads>>>(
                     reinterpret_cast<const float4*>(in0_p),
                     reinterpret_cast<float4*>(out0_p),
                     outer, dim_size, inner4);
             }} '''
     return jt.compile_code(
-        cuda_header=_SCAN_STRIDED_HEADER,
+        cuda_header=_CUMPROD_HEADER,
         cuda_src=f'''
         const int64_t outer = (int64_t)s_outer;
         const int64_t dim_size = (int64_t)s_dim_size;
@@ -1181,13 +1105,13 @@ def _cumprod_fwd_kernel(dname, exclusive):
             if (inner == 1 && dim_size <= 256) {{
                 const int64_t raw_blocks = (outer + 7) / 8;
                 const int blocks = (int)(raw_blocks > 65535 ? 65535 : raw_blocks);
-                _jt_cumprod_warp_k<in0_type, {acc_t}, {excl_flag}><<<blocks, 256>>>(
+                jt_cumprod::warp_k<in0_type, {acc_t}, {excl_flag}><<<blocks, 256>>>(
                     in0_p, out0_p, outer, dim_size);
             }} {vec4_branch}else {{
                 constexpr int threads = 256;
                 const int64_t raw_blocks = (total_fibers + threads - 1) / threads;
                 const int blocks = (int)(raw_blocks > 65535 ? 65535 : raw_blocks);
-                _jt_cumprod_strided_k<in0_type, {acc_t}, {excl_flag}><<<blocks, threads>>>(
+                jt_cumprod::strided_k<in0_type, {acc_t}, {excl_flag}><<<blocks, threads>>>(
                     in0_p, out0_p, outer, dim_size, inner);
             }}
             CHECK(0 == cudaGetLastError());
@@ -1216,7 +1140,7 @@ def _cumprod_bwd_kernel(dname, exclusive):
                 const int64_t total_fibers4 = outer * inner4;
                 const int64_t raw_blocks = (total_fibers4 + threads - 1) / threads;
                 const int blocks = (int)(raw_blocks > 65535 ? 65535 : raw_blocks);
-                _jt_cumprod_bwd_vec4_k<{excl_flag}><<<blocks, threads>>>(
+                jt_cumprod::bwd_k<float4, float4, {excl_flag}><<<blocks, threads>>>(
                     reinterpret_cast<const float4*>(in0_p),
                     reinterpret_cast<const float4*>(in1_p),
                     reinterpret_cast<const float4*>(in2_p),
@@ -1224,7 +1148,7 @@ def _cumprod_bwd_kernel(dname, exclusive):
                     outer, dim_size, inner4);
             }} '''
     return jt.compile_code(
-        cuda_header=_SCAN_STRIDED_HEADER,
+        cuda_header=_CUMPROD_HEADER,
         cuda_src=f'''
         const int64_t outer = (int64_t)s_outer;
         const int64_t dim_size = (int64_t)s_dim_size;
@@ -1234,13 +1158,13 @@ def _cumprod_bwd_kernel(dname, exclusive):
             if (inner == 1 && dim_size <= 256) {{
                 const int64_t raw_blocks = (outer + 7) / 8;
                 const int blocks = (int)(raw_blocks > 65535 ? 65535 : raw_blocks);
-                _jt_cumprod_bwd_warp_k<in0_type, {acc_t}, {excl_flag}><<<blocks, 256>>>(
+                jt_cumprod::bwd_warp_k<in0_type, {acc_t}, {excl_flag}><<<blocks, 256>>>(
                     in0_p, in1_p, in2_p, out0_p, outer, dim_size);
             }} {vec4_branch}else {{
                 constexpr int threads = 256;
                 const int64_t raw_blocks = (total_fibers + threads - 1) / threads;
                 const int blocks = (int)(raw_blocks > 65535 ? 65535 : raw_blocks);
-                _jt_cumprod_bwd_k<in0_type, {acc_t}, {excl_flag}><<<blocks, threads>>>(
+                jt_cumprod::bwd_k<in0_type, {acc_t}, {excl_flag}><<<blocks, threads>>>(
                     in0_p, in1_p, in2_p, out0_p, outer, dim_size, inner);
             }}
             CHECK(0 == cudaGetLastError());

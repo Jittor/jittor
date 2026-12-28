@@ -106,6 +106,39 @@ class TestCumprodFastScanCuda(unittest.TestCase):
         self.assertTrue(np.isfinite(dx2[0, 0]))
         np.testing.assert_allclose(dx2[0, 0], 1.0, rtol=1e-6, atol=1e-6)
 
+    def test_gradual_underflow_in_prefix_and_reverse_scan(self):
+        from jittor.backends.cuda.kernels.misc import tensor_ops as top
+
+        small, large = 2.0**-70, 2.0**70
+        for inner in (1, 3, 4):
+            data = np.ones((2, 257, inner), dtype=np.float32)
+            # Row 0 has a recoverable subnormal prefix. Row 1 has a
+            # recoverable subnormal suffix in the reverse recurrence.
+            data[0, 30:32] = small
+            data[0, 32] = large
+            data[1, 30] = large
+            data[1, 31:33] = small
+            data[1, 65] = -0.0
+            inclusive = np.cumprod(data, axis=1)
+            for exclusive in (False, True):
+                with self.subTest(inner=inner, exclusive=exclusive):
+                    x = jt.array(data).start_grad()
+                    y = top._CumprodCuda(2, 257, inner, exclusive=exclusive)(x)
+                    upstream = np.zeros_like(data)
+                    upstream[:, 32 + int(exclusive)] = 1
+                    dx = jt.grad((y * jt.array(upstream)).sum(), x)
+                    expected = inclusive
+                    if exclusive:
+                        expected = np.ones_like(data)
+                        expected[:, 1:] = inclusive[:, :-1]
+                    got = y.numpy()
+                    np.testing.assert_array_equal(got, expected)
+                    np.testing.assert_array_equal(np.signbit(got), np.signbit(expected))
+                    # Each tested coefficient is exactly a power of two.
+                    grad = dx.numpy()
+                    np.testing.assert_array_equal(grad[0, 32], small * small)
+                    np.testing.assert_array_equal(grad[1, 29], small)
+
     def test_float_dtypes_shapes_and_noncontig(self):
         rng = np.random.default_rng(42)
         cases = [
