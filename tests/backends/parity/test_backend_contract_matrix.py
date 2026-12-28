@@ -186,6 +186,33 @@ def test_operator_contract_agrees_across_every_runnable_backend(snapshot, op):
     )
 
 
+def test_strided_view_probe_uses_physical_offsets():
+    reference = contract._fixed((4, 6))[:, 1::2].T
+    actual = _run_probe(contract.PROBES["strided_view"], use_cuda=0)
+    np.testing.assert_array_equal(actual, reference)
+
+
+def test_scan_probe_excludes_the_current_element_along_the_middle_axis():
+    source = contract._fixed((3, 7, 2))
+    expected = np.zeros_like(source)
+    expected[:, :-1] = source[:, :0:-1].cumsum(axis=1)[:, ::-1]
+    actual = _run_probe(contract.PROBES["scan"], use_cuda=0)
+    np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-6)
+
+
+def test_segmented_probe_includes_an_empty_segment():
+    source = contract._fixed((7, 3))
+    expected = np.stack([part.sum(axis=0) for part in np.split(source, [2, 2, 6])])
+    actual = _run_probe(contract.PROBES["segmented"], use_cuda=0)
+    np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-6)
+
+
+def test_tile_contraction_probe_transposes_the_weight_and_applies_bias():
+    expected = contract._fixed((3, 5)) @ contract._fixed((4, 5), 1.).T + contract._fixed((4,), 2.)
+    actual = _run_probe(contract.PROBES["tile_contraction"], use_cuda=0)
+    np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-6)
+
+
 def test_every_declared_operator_is_probed_or_excused(snapshot):
     """The ratchet: the registry decides what needs covering, not this file.
 
@@ -381,6 +408,18 @@ def test_a_registered_backend_without_a_device_is_unverified_not_passed():
     assert "ascend" in report and contract.NO_DEVICE in report
     assert "elsewhere" in report and contract.NOT_BUILT in report
     assert "cutt -- compile failed" in report
+
+
+def test_cuda_probe_references_are_available_without_a_cuda_runtime():
+    # Run the oracle branch even in builds where the CUDA names are absent.
+    values = {name: _run_probe(probe, use_cuda=0)
+              for name, probe in contract.CUDA_PROBES.items()}
+    for name, value in values.items():
+        assert value.size and np.isfinite(value).all(), name
+    np.testing.assert_array_equal(values["fast_max_pool"], [[[[5., 4.]]]])
+    np.testing.assert_array_equal(values["fast_cumprod_bwd"], [[1., 32., 0., 0.]])
+    np.testing.assert_array_equal(values["fast_arg_reduce"], [3, 1])
+    np.testing.assert_allclose(values["sdpa_decode"], values["fast_sdpa"][:, :, :1])
 
 
 def test_matrix_report_states_the_coverage_it_achieved(snapshot, capsys):
