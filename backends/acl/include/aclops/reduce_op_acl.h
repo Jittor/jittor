@@ -51,4 +51,12 @@ namespace jittor
     public:
         VarCorrectionOpRunner();
     };
+
+    bool acl_launch_var_std_ascendc(
+        const void *x_ptr, void *out_ptr, int64 rows, int64 width,
+        double correction, bool take_sqrt, NanoString dtype, aclrtStream stream);
+
+    bool acl_try_var_std_ascendc(
+        const void *x_ptr, void *out_ptr, int64 rows, int64 width,
+        double correction, bool take_sqrt, NanoString dtype);
 }
