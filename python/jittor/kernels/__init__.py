@@ -23,6 +23,12 @@ __all__ = [
     "acl_rotary_position_embedding",
     "acl_pack_linear_weight", "acl_packed_linear",
     "acl_pack_int8_weight_nz", "acl_weight_quant_matmul_nz",
+    "has_acl_mc2", "acl_bf16_matmul_all_reduce", "acl_w8a16_nz_matmul_all_reduce",
+    "has_acl_moe", "acl_moe_gating_topk_softmax",
+    "acl_pack_moe_weights_nz", "acl_pack_fp8_moe_weights_nz", "acl_unpack_bf16_moe_weights_nz",
+    "acl_fused_moe_bf16_nz", "acl_fused_moe_w8a8_nz", "acl_moe_add_gated_shared",
+    "GdnPrefillPlan", "acl_gdn_build_prefill_plan",
+    "acl_gdn_decode_fused", "acl_gdn_prefill_chunked",
     "acl_rms_norm", "acl_gemma_rms_norm", "acl_swiglu",
     "fused_linear_cross_entropy",
 ]
@@ -451,6 +457,107 @@ def acl_weight_quant_matmul_nz(x, packed_weight, antiquant_scale, antiquant_offs
         x, packed_weight, antiquant_scale,
         antiquant_offset=antiquant_offset, out_features=out_features,
     )
+
+
+def has_acl_mc2():
+    """Return whether Ascend 910B CANN MC2 Matmul+AllReduce ops are available."""
+    from jittor.backends.acl.kernels.ops.mc2_op import has_acl_mc2 as _has_acl_mc2
+    return _has_acl_mc2()
+
+
+def acl_bf16_matmul_all_reduce(x, w_nd, out_features, group_id=0):
+    """Run fused BF16 Matmul + HCCL AllReduce via CANN MC2."""
+    from jittor.backends.acl.kernels.ops.mc2_op import acl_bf16_matmul_all_reduce as _fn
+    return _fn(x, w_nd, out_features, group_id=group_id)
+
+
+def acl_w8a16_nz_matmul_all_reduce(x, w_i8_nz, scale, offset, out_features, group_id=0):
+    """Run fused W8A16 FRACTAL_NZ Matmul + HCCL AllReduce via CANN MC2."""
+    from jittor.backends.acl.kernels.ops.mc2_op import acl_w8a16_nz_matmul_all_reduce as _fn
+    return _fn(x, w_i8_nz, scale, offset, out_features, group_id=group_id)
+
+
+def has_acl_moe():
+    """Return whether Ascend 910B CANN MoE BF16_NZ operators are available."""
+    from jittor.backends.acl.kernels.ops.moe_op import has_acl_moe as _fn
+    return _fn()
+
+
+def acl_moe_gating_topk_softmax(logits, top_k, renormalize=True):
+    """Run CANN fused softmax + top-k + optional renormalization router."""
+    from jittor.backends.acl.kernels.ops.moe_op import acl_moe_gating_topk_softmax as _fn
+    return _fn(logits, top_k, renormalize=renormalize)
+
+
+def acl_pack_moe_weights_nz(w_bf_enk, mode="bf16_nz", chunk_experts=64, scale_dtype="bfloat16"):
+    """Pack native BF16 expert weights [E, N, K] into 5D FRACTAL_NZ layout."""
+    from jittor.backends.acl.kernels.ops.moe_op import acl_pack_moe_weights_nz as _fn
+    return _fn(w_bf_enk, mode=mode, chunk_experts=chunk_experts, scale_dtype=scale_dtype)
+
+
+def acl_pack_fp8_moe_weights_nz(
+    w_u8_enk, scale_inv, mode="bf16_nz", block_size=(128, 128), chunk_experts=32, scale_dtype="bfloat16"
+):
+    """Convert block-FP8 expert weights [E, N, K] into 5D FRACTAL_NZ layout."""
+    from jittor.backends.acl.kernels.ops.moe_op import acl_pack_fp8_moe_weights_nz as _fn
+    return _fn(
+        w_u8_enk, scale_inv, mode=mode, block_size=block_size,
+        chunk_experts=chunk_experts, scale_dtype=scale_dtype,
+    )
+
+
+def acl_unpack_bf16_moe_weights_nz(w_nz, num_experts, out_features, in_features):
+    """Exact bit-for-bit inverse of ``acl_pack_moe_weights_nz(..., mode='bf16_nz')``."""
+    from jittor.backends.acl.kernels.ops.moe_op import acl_unpack_bf16_moe_weights_nz as _fn
+    return _fn(w_nz, num_experts, out_features, in_features)
+
+
+def acl_fused_moe_bf16_nz(x, w13_nz, w2_nz, topk_weights, topk_ids, num_experts, intermediate_size):
+    """Run single-dispatch CANN BF16_NZ FusedMoE."""
+    from jittor.backends.acl.kernels.ops.moe_op import acl_fused_moe_bf16_nz as _fn
+    return _fn(x, w13_nz, w2_nz, topk_weights, topk_ids, num_experts, intermediate_size)
+
+
+def acl_fused_moe_w8a8_nz(
+    x, w13_i8_nz, w13_sc, w2_i8_nz, w2_sc_bf16, topk_weights, topk_ids, num_experts, intermediate_size
+):
+    """Run single-dispatch CANN W8A8_NZ FusedMoE."""
+    from jittor.backends.acl.kernels.ops.moe_op import acl_fused_moe_w8a8_nz as _fn
+    return _fn(
+        x, w13_i8_nz, w13_sc, w2_i8_nz, w2_sc_bf16,
+        topk_weights, topk_ids, num_experts, intermediate_size,
+    )
+
+
+def acl_moe_add_gated_shared(routed, shared, gate_logit):
+    """Run fused BF16 ``routed + sigmoid(gate_logit) * shared`` AscendC kernel."""
+    from jittor.backends.acl.kernels.ops.moe_op import acl_moe_add_gated_shared as _fn
+    return _fn(routed, shared, gate_logit)
+
+
+def acl_gdn_build_prefill_plan(cu_seqlens, state_idx_list, has_init_list):
+    """Build reusable chunk/tile metadata for :func:`acl_gdn_prefill_chunked`."""
+    from jittor.backends.acl.kernels.ops.gdn_op import acl_gdn_build_prefill_plan as _fn
+    return _fn(cu_seqlens, state_idx_list, has_init_list)
+
+
+def acl_gdn_decode_fused(*args, **kwargs):
+    """Run 2-kernel fused AscendC Gated DeltaNet decode."""
+    from jittor.backends.acl.kernels.ops.gdn_op import acl_gdn_decode_fused as _fn
+    return _fn(*args, **kwargs)
+
+
+def acl_gdn_prefill_chunked(*args, **kwargs):
+    """Run chunked WY AscendC + MIX Cube Gated DeltaNet prefill."""
+    from jittor.backends.acl.kernels.ops.gdn_op import acl_gdn_prefill_chunked as _fn
+    return _fn(*args, **kwargs)
+
+
+def __getattr__(name):
+    if name == "GdnPrefillPlan":
+        from jittor.backends.acl.kernels.ops.gdn_op import GdnPrefillPlan
+        return GdnPrefillPlan
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def acl_rms_norm(x, weight, eps=1e-6, residual=None):
