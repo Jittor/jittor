@@ -375,7 +375,7 @@ aclTensor *make_contig_tensor(const std::vector<int64_t> &shape, void *ptr, aclD
     return t;
 }
 
-void exec_aclnn(aclnnStatus ws_ret, uint64_t ws_size, aclOpExecutor *exec,
+void exec_aclnn(aclnnStatus ws_ret, const uint64_t &ws_size, aclOpExecutor *const &exec,
                 AclExecFn launcher, const char *ctx) {
     USER_CHECK(ws_ret == ACL_SUCCESS)
         << "reindex(acl): " << ctx << " GetWorkspaceSize failed: "
