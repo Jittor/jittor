@@ -10,6 +10,30 @@
 
 namespace jittor {
 
+JIT_TEST(jit_cache_key_segments) {
+    // Include an unaligned start, all tail lengths, binary bytes and a
+    // chain of variable-length records like the plan and kernel tables.
+    constexpr uint64_t plan_seed = 0x84222325cbf29ce4ULL;
+    constexpr uint64_t fused_seed = 0x9e3779b97f4a7c15ULL;
+    unsigned char input[33];
+    for (size_t i = 0; i < sizeof(input); ++i) input[i] = (i * 67) % 256;
+    auto plan = plan_seed, fused = fused_seed;
+    for (size_t n = 0; n < sizeof(input); ++n) {
+        const auto* data = reinterpret_cast<const char*>(input + 1);
+        ASSERTop(jit_cache_map<int>::hash_bytes(data, n), ==,
+                 mix_jit_key_bytes(plan_seed, data, n));
+        plan = mix_jit_key_bytes(plan, data, n);
+        fused = mix_jit_key_bytes(fused, data, n);
+    }
+    ASSERTop(mix_jit_key_bytes(plan_seed, nullptr, 0), ==, 0x1489ab319dab0833ULL);
+    // The original implementation reads whole words in native byte order.
+    uint16_t one = 1;
+    if (*reinterpret_cast<const unsigned char*>(&one) == 1) {
+        ASSERTop(plan, ==, 0x902de34d196bf4cdULL);
+        ASSERTop(fused, ==, 0x8ddb0dff7ddabd92ULL);
+    }
+}
+
 static string short_key(int i) { return string("k") + S(i); }
 
 // Keys of 15 characters or fewer must survive being stored.
