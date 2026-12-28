@@ -15,7 +15,7 @@ from ...types import _PYTHON_SCALAR_DTYPES, _make_cpu_resident, _make_cuda_resid
 from ....stub_policy import degraded as _degraded, unimplemented as _unimplemented
 from ..core import _promote_pair
 from . import interleaved_rope
-from .arithmetic import _half_scalar_product, _scaled_add_operands
+from .arithmetic import _reduced_scalar_product, _scaled_add_operands
 
 _owner = import_module(__package__)
 _NativeVar = _owner.jt.Var
@@ -3508,15 +3508,23 @@ def _promoting_binary(self, other, opname, reflected):
                 if autocast_dtype() is None and _own_dtype_name(out, native_api) != da:
                     out = out.cast(da)
             return out
-        # The CPU reduced-float mul kernel reads a scalar RHS in FP32.
-        # Keep the tensor edge (including its gradient), and round only the
-        # product. A scalar LHS or a CUDA device scalar follows promotion.
-        if (opname == '__mul__' and not self_scalar and other_scalar
-                and da == "float16" and db == "float32"
-                and not self_cuda and not other_cuda and _device(self).type == "cpu"):
-            if not _owner.jt.flags.no_grad and not other.is_stop_grad():
-                return _half_scalar_product(self, other)
-            return _binary_native(opname, self.float32(), other, native_api).cast(da)
+        # Keep the original placement flags. After moving a CPU scalar to
+        # the device, its origin still determines how the product is rounded.
+        if opname == '__mul__' and self_scalar != other_scalar:
+            vector, scalar, dtype, coeff = ((other, self, db, da) if self_scalar
+                                            else (self, other, da, db))
+            if coeff == "float32" and dtype in ("float16", "bfloat16"):
+                host_scale = not (self_cuda if self_scalar else other_cuda)
+                # CUDA uses opmath precision for a host scale. Ascend uses
+                # it for a device scale. CPU Half does so only on the RHS.
+                if host_scale and vector.placement_backend == 1:
+                    return _reduced_scalar_product(vector, scalar, dtype)
+                if (not host_scale and vector.placement_backend == 2
+                        and scalar.placement_backend == 2):
+                    return _reduced_scalar_product(vector, scalar, dtype)
+                if (not self_scalar and dtype == "float16" and not self_cuda
+                        and not other_cuda and _device(self).type == "cpu"):
+                    return _reduced_scalar_product(vector, scalar, dtype)
         # `result_type`, not `_promote_pair`: a 0-dim operand promotes only
         # from a higher category, so half_tensor * tensor(2.0) stays half.
         res = _owner._dtype_to_str(g.result_type(self, other))
@@ -3929,8 +3937,8 @@ def _tensor_rsub(self, other):
     return _promoting_binary(self, other, '__rsub__', True)
 
 
-def _cuda_scalar_multiply(self, other):
-    """Torch CUDA half scalar opmath, without changing native arithmetic.
+def _accelerator_scalar_multiply(self, other):
+    """Apply the device's opmath rules for weak Python coefficients.
 
     A Python number keeps the Tensor's result dtype, but the CUDA coefficient
     is FP32. Native mixed-half codegen otherwise narrows that coefficient
@@ -3942,6 +3950,12 @@ def _cuda_scalar_multiply(self, other):
         if not -(1 << 63) <= other < (1 << 64):
             return None
         other = float(other)
+    if self.placement_backend == 2:
+        if _jittor_dtype_name(self.dtype) != "float16":
+            return None
+        with _owner.np.errstate(over="ignore"):
+            coeff = float(_owner.np.float16(other))
+        return _binary_native("__mul__", self, coeff).float16()
     if not self.__dict__:
         product = _owner.jt.core._cuda_half_scalar_product(self, other)
         if product is not None:
@@ -4118,7 +4132,7 @@ def _tensor_mul(self, other):
         if gated is not None:
             return gated
     if type(other) in (int, float):
-        scalar = _cuda_scalar_multiply(self, other)
+        scalar = _accelerator_scalar_multiply(self, other)
         if scalar is not None:
             return scalar
     if type(other) in (int, float) and _preserve_autocast_arithmetic():
@@ -4157,7 +4171,7 @@ def _tensor_rmul(self, other):
         if gated is not None:
             return gated
     if type(other) in (int, float):
-        scalar = _cuda_scalar_multiply(self, other)
+        scalar = _accelerator_scalar_multiply(self, other)
         if scalar is not None:
             return scalar
     if type(other) in (int, float) and _preserve_autocast_arithmetic():
