@@ -40,10 +40,13 @@ from .serving_ops import (
     fused_add_rms_norm,
     has_qk_rms_norm_rotary,
     qk_rms_norm_rotary,
+    qkv_split_qk_rms_norm_rotary,
     rms_norm,
     rotary_emb,
     rotary_embedding,
     silu_and_mul,
+    silu_and_mul_with_clamp,
+    swiglu_oai,
 )
 from .dual_grid import finalize_dual_grid_mesh_cuda
 from .functional import *

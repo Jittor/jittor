@@ -11,6 +11,8 @@ Entry points with a portable implementation use ordinary ops when no fused
 kernel is eligible. The ``try_`` entry point delegates unsupported inputs to
 its caller by returning ``None``.
 """
+import math
+
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 
 import jittor as jt
@@ -27,10 +29,12 @@ from jittor.backends.cuda.kernels.nn.rope_cuda import _rotary_embedding_cuda
 from jittor.backends.cuda.kernels.nn.swiglu_cuda import _silu_and_mul_cuda
 
 __all__ = [
-    "silu_and_mul", "rms_norm", "rms_norm_gated", "dual_rms_norm",
+    "silu_and_mul", "silu_and_mul_with_clamp", "swiglu_oai",
+    "rms_norm", "rms_norm_gated", "dual_rms_norm",
     "fused_add_rms_norm", "rotary_embedding", "rotary_emb",
-    "has_qk_rms_norm_rotary", "qk_rms_norm_rotary", "try_causal_conv1d_decode",
-    "try_gated_delta_decode",
+    "has_qk_rms_norm_rotary", "qk_rms_norm_rotary",
+    "qkv_split_qk_rms_norm_rotary",
+    "try_causal_conv1d_decode", "try_gated_delta_decode",
 ]
 
 
@@ -102,6 +106,82 @@ def silu_and_mul(x):
     return jt.nn.silu(x[..., :d]) * x[..., d:]
 
 
+def _shape_numel(shape):
+    total = 1
+    for dim in shape:
+        total *= dim
+    return total
+
+
+def _require_finite_scalar(value, name, *, non_negative=False):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{name} must be a real number, got {type(value).__name__}")
+    out = float(value)
+    if not math.isfinite(out) or (non_negative and out < 0.0):
+        raise ValueError(
+            f"{name} must be finite" + (" and non-negative" if non_negative else "")
+        )
+    return out
+
+
+def silu_and_mul_with_clamp(x, limit, alpha=1.0, beta=0.0):
+    """Return clamped split-half SwiGLU ``silu_alpha(min(gate, limit)) * (clamp(up, -limit, limit) + beta)``.
+
+    Matches the low-dtype intermediate rounding boundaries used by inference
+    serving kernels while providing a differentiable portable fallback.
+    """
+    if not isinstance(x, jt.Var) or x.ndim < 1 or int(x.shape[-1]) % 2 != 0:
+        raise ValueError("silu_and_mul_with_clamp requires a tensor with even last dimension")
+    limit_f = _require_finite_scalar(limit, "limit", non_negative=True)
+    alpha_f = _require_finite_scalar(alpha, "alpha")
+    beta_f = _require_finite_scalar(beta, "beta")
+    fused = try_dispatch("nn.silu_and_mul_with_clamp.inference", x, limit_f, alpha_f, beta_f)
+    if fused is not None:
+        return fused
+    dtype = x.dtype
+    d = int(x.shape[-1]) // 2
+    accum = "float64" if _jittor_dtype_name(dtype) == "float64" else "float32"
+    g = x[..., :d].cast(accum)
+    u = x[..., d:].cast(accum)
+    lim = jt.array(limit_f, dtype=accum)
+    neg_lim = jt.array(-limit_f, dtype=accum)
+    # Match C fminf/fmaxf: select the numeric bound when the input is NaN.
+    g = jt.ternary(g != g, lim, jt.minimum(g, lim))
+    g = g.cast(dtype).cast(accum)
+    u = jt.ternary(u != u, lim, jt.minimum(u, lim))
+    u = jt.maximum(u, neg_lim)
+    activated = (g / (1.0 + jt.exp(-g * alpha_f))).cast(dtype).cast(accum)
+    return (activated * (u + beta_f)).cast(dtype)
+
+
+def swiglu_oai(x, alpha=1.702, limit=7.0):
+    """Return interleaved clamped SwiGLU-OAI over ``[..., 2 * d]`` inputs.
+
+    Even entries hold the gate and odd entries hold the value:
+    ``((clamp(up, -limit, limit) + 1) * min(gate, limit)) / (1 + exp(-alpha * min(gate, limit)))``.
+    """
+    if not isinstance(x, jt.Var) or x.ndim < 1 or int(x.shape[-1]) % 2 != 0:
+        raise ValueError("swiglu_oai requires a tensor with even last dimension")
+    alpha_f = _require_finite_scalar(alpha, "alpha")
+    limit_f = _require_finite_scalar(limit, "limit", non_negative=True)
+    fused = try_dispatch("nn.swiglu_oai.inference", x, alpha_f, limit_f)
+    if fused is not None:
+        return fused
+    dtype = x.dtype
+    shape = tuple(int(s) for s in x.shape)
+    d = shape[-1] // 2
+    accum = "float64" if _jittor_dtype_name(dtype) == "float64" else "float32"
+    pairs = x.reshape(shape[:-1] + (d, 2))
+    g = pairs[..., 0].cast(accum)
+    u = pairs[..., 1].cast(accum)
+    lim = jt.array(limit_f, dtype=accum)
+    neg_lim = jt.array(-limit_f, dtype=accum)
+    g = jt.ternary(g != g, lim, jt.minimum(g, lim))
+    u = jt.ternary(u != u, lim, jt.minimum(u, lim))
+    u = jt.maximum(u, neg_lim)
+    return (((u + 1.0) * g) / (1.0 + jt.exp(-g * alpha_f))).cast(dtype)
+
+
 def rms_norm(x, weight, eps=1e-6, *, round_before_weight=True, weight_offset=0.0):
     """Normalize the last axis and scale.
 
@@ -136,7 +216,7 @@ def rms_norm(x, weight, eps=1e-6, *, round_before_weight=True, weight_offset=0.0
     fused = None
     if not offset:
         fused = try_dispatch(operation, x, backend_weight, eps)
-    elif _query_backend(dispatch_context, x, weight) == "rocm":
+    elif _query_backend(dispatch_context, x, weight) in ("cuda", "rocm"):
         fused = try_dispatch(operation, x, backend_weight, eps, offset)
     if fused is not None:
         return fused
@@ -206,9 +286,11 @@ def fused_add_rms_norm(x, residual, weight, eps=1e-6, *, round_before_weight=Tru
     returning both is what lets the two steps share one pass over the data.
     ``round_before_weight`` has the same meaning as in ``rms_norm``.
     With ``fp32_residual=True``, normalize and scale the unrounded sum in
-    the accumulation dtype, regardless of ``round_before_weight``. Both
-    results are cast to the input dtype. ``weight_offset`` is added to the
-    scale before multiplication.
+    the accumulation dtype, regardless of ``round_before_weight``, and cast
+    both results to ``x.dtype``. For ``fp32_residual=False``, both outputs
+    share the promoted residual dtype ``(x + residual).dtype`` (matching
+    ``weight_offset=0.0``), while ``weight_offset`` is always added to the
+    weight in the accumulation dtype before casting to that output dtype.
     """
     offset = float(weight_offset)
     if fp32_residual:
@@ -224,30 +306,43 @@ def fused_add_rms_norm(x, residual, weight, eps=1e-6, *, round_before_weight=Tru
         if offset:
             weight = weight + offset
         return (total * scale * weight).cast(dtype), total.cast(dtype)
-    if not _output_requires_grad(x, residual, weight) and _query_backend(dispatch_context, x, residual, weight) == "rocm":
+    if not _output_requires_grad(x, residual, weight) and _query_backend(dispatch_context, x, residual, weight) in ("cuda", "rocm"):
         operation = ("nn.add_rms_norm.inference" if round_before_weight
                      else "nn.add_rms_norm.single_round.inference")
-        fused = try_dispatch(operation, x, residual, weight, eps, offset)
+        fused = (try_dispatch(operation, x, residual, weight, eps, offset)
+                 if offset else try_dispatch(operation, x, residual, weight, eps))
         if fused is not None:
             return fused
-    if offset:
-        weight = weight + offset
-    if round_before_weight and _output_requires_grad(x, residual, weight):
-        fused = try_dispatch("nn.add_rms_norm.training", x, residual, weight, eps)
-        if fused is not None:
-            return fused
-    acl_backend = _backend_hooks.acl_grouped_add_rms_norm
-    if round_before_weight and acl_backend is not None:
-        fused = acl_backend(x, residual, weight, eps)
-        if fused is not None:
-            return fused
+    if not offset:
+        if round_before_weight and _output_requires_grad(x, residual, weight):
+            fused = try_dispatch("nn.add_rms_norm.training", x, residual, weight, eps)
+            if fused is not None:
+                return fused
+        acl_backend = _backend_hooks.acl_grouped_add_rms_norm
+        if round_before_weight and acl_backend is not None:
+            fused = acl_backend(x, residual, weight, eps)
+            if fused is not None:
+                return fused
     kernel = (_fused_add_rms_norm_cuda if round_before_weight
               else _fused_add_rms_norm_single_round_cuda)
-    fused = kernel(x, residual, weight, eps)
+    if offset:
+        fused = kernel(x, residual, weight, eps, offset)
+    else:
+        fused = kernel(x, residual, weight, eps)
     if fused is not None:
         return fused
     total = x + residual
-    return rms_norm(total, weight, eps, round_before_weight=round_before_weight), total
+    if offset and round_before_weight:
+        dtype = total.dtype
+        value = total if _jittor_dtype_name(dtype) in ("float32", "float64") else total.float32()
+        scale = jt.rsqrt((value * value).mean(-1, keepdims=True) + eps)
+        normalized = (value * scale).cast(dtype).cast(value.dtype)
+        scale_weight = weight.cast(value.dtype) + offset
+        return (normalized * scale_weight).cast(dtype), total
+    return rms_norm(
+        total, weight, eps, round_before_weight=round_before_weight,
+        weight_offset=offset,
+    ).cast(total.dtype), total
 
 
 def has_qk_rms_norm_rotary():
@@ -280,6 +375,91 @@ def qk_rms_norm_rotary(positions, query, key, query_weight, key_weight,
         return None
     return acl_backend(positions, query, key, query_weight, key_weight,
                        cos_sin_cache, head_size, rotary_dim, is_neox, eps)
+
+
+def qkv_split_qk_rms_norm_rotary(
+    qkv,
+    query_weight,
+    key_weight,
+    positions,
+    cos_sin_cache,
+    head_size,
+    num_q_heads,
+    num_kv_heads,
+    rotary_dim=None,
+    is_neox=True,
+    eps=1e-6,
+    *,
+    round_before_weight=False,
+):
+    """Split packed ``qkv``, apply per-head Q/K RMSNorm, and rotate Q/K in one pass.
+
+    ``qkv`` has shape ``[..., (num_q_heads + 2 * num_kv_heads) * head_size]``.
+    Returns ``(query, key, value)`` with packed head last dimensions. Uses a
+    fused CUDA inference kernel when eligible and falls back to portable
+    ``rms_norm`` + ``rotary_embedding`` otherwise (including autograd).
+    """
+    if not isinstance(qkv, jt.Var) or qkv.ndim < 2:
+        raise ValueError("qkv_split_qk_rms_norm_rotary requires a >=2D qkv tensor")
+    for name, val in (
+        ("head_size", head_size),
+        ("num_q_heads", num_q_heads),
+        ("num_kv_heads", num_kv_heads),
+    ):
+        if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+            raise ValueError(f"{name} must be a positive integer")
+    if rotary_dim is None:
+        rotary_dim = head_size
+    if isinstance(rotary_dim, bool) or not isinstance(rotary_dim, int) or rotary_dim <= 0 or rotary_dim > head_size or rotary_dim % 2 != 0:
+        raise ValueError("rotary_dim must be a positive even integer <= head_size")
+    eps_f = _require_finite_scalar(eps, "eps")
+    if eps_f <= 0.0:
+        raise ValueError("eps must be positive")
+    q_size = num_q_heads * head_size
+    kv_size = num_kv_heads * head_size
+    if int(qkv.shape[-1]) != q_size + 2 * kv_size:
+        raise ValueError(
+            f"qkv last dim {int(qkv.shape[-1])} does not match "
+            f"(num_q_heads + 2 * num_kv_heads) * head_size = {q_size + 2 * kv_size}"
+        )
+    leading = tuple(int(s) for s in qkv.shape[:-1])
+    num_tokens = _shape_numel(leading)
+    if not isinstance(query_weight, jt.Var) or tuple(int(s) for s in query_weight.shape) != (head_size,):
+        raise ValueError(f"query_weight must have shape ({head_size},)")
+    if not isinstance(key_weight, jt.Var) or tuple(int(s) for s in key_weight.shape) != (head_size,):
+        raise ValueError(f"key_weight must have shape ({head_size},)")
+    if not isinstance(positions, jt.Var) or _jittor_dtype_name(positions.dtype) not in ("int32", "int64"):
+        raise ValueError("positions must be an int32 or int64 tensor")
+    if int(positions.numel()) != num_tokens:
+        raise ValueError(
+            f"positions count {int(positions.numel())} does not match qkv tokens {num_tokens}"
+        )
+    if (not isinstance(cos_sin_cache, jt.Var) or cos_sin_cache.ndim != 2
+            or int(cos_sin_cache.shape[0]) <= 0 or int(cos_sin_cache.shape[1]) < rotary_dim):
+        raise ValueError(
+            f"cos_sin_cache must be 2D with positive rows and width >= rotary_dim ({rotary_dim})"
+        )
+    fused = try_dispatch(
+        "nn.qkv_split_qk_rms_norm_rotary.inference",
+        qkv, query_weight, key_weight, positions, cos_sin_cache,
+        head_size, num_q_heads, num_kv_heads, rotary_dim, bool(is_neox), eps_f,
+        round_before_weight=bool(round_before_weight),
+    )
+    if fused is not None:
+        return fused
+    q, k, v = qkv.split([q_size, kv_size, kv_size], dim=-1)
+    q_shape, k_shape = tuple(int(s) for s in q.shape), tuple(int(s) for s in k.shape)
+    if num_tokens == 0:
+        return q, k, v
+    q_heads_view = q.reshape(leading + (num_q_heads, head_size))
+    k_heads_view = k.reshape(leading + (num_kv_heads, head_size))
+    q = rms_norm(q_heads_view, query_weight, eps_f, round_before_weight=bool(round_before_weight)).cast(qkv.dtype).reshape(q_shape)
+    k = rms_norm(k_heads_view, key_weight, eps_f, round_before_weight=bool(round_before_weight)).cast(qkv.dtype).reshape(k_shape)
+    q, k = rotary_embedding(
+        positions, q, k, cos_sin_cache,
+        head_size=head_size, is_neox=bool(is_neox), rotary_dim=rotary_dim,
+    )
+    return q.cast(qkv.dtype), k.cast(qkv.dtype), v
 
 
 def rotary_embedding(positions, query, key, cos_sin_cache, head_size=None,

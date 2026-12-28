@@ -1,4 +1,5 @@
 """Private CUDA inference kernels for gated activations."""
+import math
 from jittor._core.dtypes import dtype_name as _jittor_dtype_name
 
 import jittor as jt
@@ -191,6 +192,245 @@ def _gelu_and_mul_cuda(gate, value, *, dense_gate):
         width = gate.shape[-1]
         return _silu_and_mul_rows(gate, gate.shape, width, width, 0, value=value, gelu=True)
     return None
+
+
+_FP32_MAX = 3.4028234663852886e38
+
+
+def _valid_fp32_scalar(value, *, non_negative=False):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    val = float(value)
+    if not math.isfinite(val) or abs(val) > _FP32_MAX:
+        return False
+    if non_negative and val < 0.0:
+        return False
+    return True
+
+
+def _autocast_blocked(x):
+    amp_reg = getattr(jt.flags, "amp_reg", 0)
+    active = bool(amp_reg and (amp_reg & (jt.amp_flags.prefer16 | jt.amp_flags.prefer_bfloat16)))
+    if not active:
+        probe = getattr(jt, "is_autocast_enabled", None)
+        if callable(probe):
+            try:
+                active = bool(probe())
+            except Exception:
+                active = True
+    if not active:
+        return False
+    return _jittor_dtype_name(x.dtype) != "float32"
+
+
+def _silu_and_mul_with_clamp_supported(x, limit, alpha=1.0, beta=0.0):
+    if not _silu_and_mul_supported(x):
+        return False
+    if _autocast_blocked(x):
+        return False
+    return (
+        _valid_fp32_scalar(limit, non_negative=True)
+        and _valid_fp32_scalar(alpha)
+        and _valid_fp32_scalar(beta)
+    )
+
+
+_SILU_AND_MUL_WITH_CLAMP_SRC = r"""
+__global__ static void silu_and_mul_with_clamp_vec16(
+        const in0_type* __restrict__ x,
+        out0_type* __restrict__ y,
+        int64_t total_vecs,
+        int64_t gated_vecs,
+        float limit,
+        float alpha,
+        float beta) {
+    constexpr int VEC = 16 / sizeof(in0_type);
+    const uint4* __restrict__ xv = reinterpret_cast<const uint4*>(x);
+    uint4* __restrict__ yv = reinterpret_cast<uint4*>(y);
+    const int64_t input_vecs = 2 * gated_vecs;
+    int64_t index = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t stride = (int64_t)blockDim.x * gridDim.x;
+    for (; index < total_vecs; index += stride) {
+        const int64_t row = index / gated_vecs;
+        const int64_t col = index - row * gated_vecs;
+        const int64_t base = row * input_vecs + col;
+        uint4 g_raw = xv[base];
+        uint4 u_raw = xv[base + gated_vecs];
+        uint4 out_raw;
+        const in0_type* ge = reinterpret_cast<const in0_type*>(&g_raw);
+        const in0_type* ue = reinterpret_cast<const in0_type*>(&u_raw);
+        out0_type* oe = reinterpret_cast<out0_type*>(&out_raw);
+        #pragma unroll
+        for (int k = 0; k < VEC; ++k) {
+            float g = fminf(static_cast<float>(ge[k]), limit);
+            g = static_cast<float>(in0_type(g));
+            float u = fmaxf(fminf(static_cast<float>(ue[k]), limit), -limit);
+            float act = static_cast<float>(in0_type(g / (1.0f + expf(-g * alpha))));
+            oe[k] = out0_type(act * (u + beta));
+        }
+        yv[index] = out_raw;
+    }
+}
+__global__ static void silu_and_mul_with_clamp_scalar(
+        const in0_type* __restrict__ x,
+        out0_type* __restrict__ y,
+        int64_t total,
+        int64_t gated_size,
+        float limit,
+        float alpha,
+        float beta) {
+    const int64_t input_size = 2 * gated_size;
+    int64_t index = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t stride = (int64_t)blockDim.x * gridDim.x;
+    for (; index < total; index += stride) {
+        const int64_t row = index / gated_size;
+        const int64_t col = index - row * gated_size;
+        const int64_t base = row * input_size + col;
+        float g = fminf(static_cast<float>(x[base]), limit);
+        g = static_cast<float>(in0_type(g));
+        float u = fmaxf(fminf(static_cast<float>(x[base + gated_size]), limit), -limit);
+        float act = static_cast<float>(in0_type(g / (1.0f + expf(-g * alpha))));
+        y[index] = out0_type(act * (u + beta));
+    }
+}
+const int64_t total = out0->num;
+const int64_t gated_size = out0->shape[out0->shape.size() - 1];
+const float limit = static_cast<float>(data["limit"]);
+const float alpha = static_cast<float>(data["alpha"]);
+const float beta = static_cast<float>(data["beta"]);
+const int threads = 256;
+constexpr int VEC = 16 / sizeof(in0_type);
+if (total > 0 && gated_size > 0) {
+    if (VEC > 1 && (gated_size % VEC == 0)
+            && ((((size_t)in0_p | (size_t)out0_p) & 15u) == 0)) {
+        const int64_t total_vecs = total / VEC;
+        const int64_t raw_blocks = (total_vecs + threads - 1) / threads;
+        const unsigned blocks = static_cast<unsigned>(raw_blocks < 4096LL ? raw_blocks : 4096LL);
+        silu_and_mul_with_clamp_vec16<<<blocks, threads>>>(
+            in0_p, out0_p, total_vecs, gated_size / VEC, limit, alpha, beta);
+    } else {
+        const int64_t raw_blocks = (total + threads - 1) / threads;
+        const unsigned blocks = static_cast<unsigned>(raw_blocks < 4096LL ? raw_blocks : 4096LL);
+        silu_and_mul_with_clamp_scalar<<<blocks, threads>>>(
+            in0_p, out0_p, total, gated_size, limit, alpha, beta);
+    }
+}
+CHECK(0 == cudaGetLastError());
+"""
+
+
+@optional_kernel("nn.silu_and_mul_with_clamp.inference", "cuda",
+                 supports=_silu_and_mul_with_clamp_supported)
+def _silu_and_mul_with_clamp_cuda(x, limit, alpha=1.0, beta=0.0):
+    """Fused CUDA inference kernel for clamped split-half SwiGLU."""
+    shape = tuple(int(size) for size in x.shape)
+    output_shape = shape[:-1] + (shape[-1] // 2,)
+    return _stop_grad_outputs(jt.code(
+        output_shape,
+        x.dtype,
+        [x],
+        cuda_src=_SILU_AND_MUL_WITH_CLAMP_SRC,
+        data={"limit": float(limit), "alpha": float(alpha), "beta": float(beta)},
+        backend="cuda",
+    ))
+
+
+def _swiglu_oai_supported(x, alpha=1.702, limit=7.0):
+    if not _silu_and_mul_supported(x):
+        return False
+    if _autocast_blocked(x):
+        return False
+    return (
+        _valid_fp32_scalar(alpha)
+        and _valid_fp32_scalar(limit, non_negative=True)
+    )
+
+
+_SWIGLU_OAI_SRC = r"""
+__global__ static void swiglu_oai_vec16(
+        const in0_type* __restrict__ x,
+        out0_type* __restrict__ y,
+        int64_t total_vecs,
+        float alpha,
+        float limit) {
+    constexpr int VEC = 16 / sizeof(in0_type);
+    constexpr int HALF_VEC = VEC / 2;
+    const uint4* __restrict__ xv = reinterpret_cast<const uint4*>(x);
+    uint4* __restrict__ yv = reinterpret_cast<uint4*>(y);
+    int64_t index = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t stride = (int64_t)blockDim.x * gridDim.x;
+    for (; index < total_vecs; index += stride) {
+        uint4 lo_raw = xv[2 * index];
+        uint4 hi_raw = xv[2 * index + 1];
+        uint4 out_raw;
+        const in0_type* lo = reinterpret_cast<const in0_type*>(&lo_raw);
+        const in0_type* hi = reinterpret_cast<const in0_type*>(&hi_raw);
+        out0_type* oe = reinterpret_cast<out0_type*>(&out_raw);
+        #pragma unroll
+        for (int k = 0; k < HALF_VEC; ++k) {
+            float g = fminf(static_cast<float>(lo[2 * k]), limit);
+            float u = fmaxf(fminf(static_cast<float>(lo[2 * k + 1]), limit), -limit);
+            oe[k] = out0_type(((u + 1.0f) * g) / (1.0f + expf(-g * alpha)));
+        }
+        #pragma unroll
+        for (int k = 0; k < HALF_VEC; ++k) {
+            float g = fminf(static_cast<float>(hi[2 * k]), limit);
+            float u = fmaxf(fminf(static_cast<float>(hi[2 * k + 1]), limit), -limit);
+            oe[HALF_VEC + k] = out0_type(((u + 1.0f) * g) / (1.0f + expf(-g * alpha)));
+        }
+        yv[index] = out_raw;
+    }
+}
+__global__ static void swiglu_oai_scalar(
+        const in0_type* __restrict__ x,
+        out0_type* __restrict__ y,
+        int64_t total,
+        float alpha,
+        float limit) {
+    int64_t index = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t stride = (int64_t)blockDim.x * gridDim.x;
+    for (; index < total; index += stride) {
+        float g = fminf(static_cast<float>(x[2 * index]), limit);
+        float u = fmaxf(fminf(static_cast<float>(x[2 * index + 1]), limit), -limit);
+        y[index] = out0_type(((u + 1.0f) * g) / (1.0f + expf(-g * alpha)));
+    }
+}
+const int64_t total = out0->num;
+const float alpha = static_cast<float>(data["alpha"]);
+const float limit = static_cast<float>(data["limit"]);
+const int threads = 256;
+constexpr int VEC = 16 / sizeof(in0_type);
+if (total > 0) {
+    if (VEC > 1 && (total % VEC == 0)
+            && ((((size_t)in0_p | (size_t)out0_p) & 15u) == 0)) {
+        const int64_t total_vecs = total / VEC;
+        const int64_t raw_blocks = (total_vecs + threads - 1) / threads;
+        const unsigned blocks = static_cast<unsigned>(raw_blocks < 4096LL ? raw_blocks : 4096LL);
+        swiglu_oai_vec16<<<blocks, threads>>>(in0_p, out0_p, total_vecs, alpha, limit);
+    } else {
+        const int64_t raw_blocks = (total + threads - 1) / threads;
+        const unsigned blocks = static_cast<unsigned>(raw_blocks < 4096LL ? raw_blocks : 4096LL);
+        swiglu_oai_scalar<<<blocks, threads>>>(in0_p, out0_p, total, alpha, limit);
+    }
+}
+CHECK(0 == cudaGetLastError());
+"""
+
+
+@optional_kernel("nn.swiglu_oai.inference", "cuda",
+                 supports=_swiglu_oai_supported)
+def _swiglu_oai_cuda(x, alpha=1.702, limit=7.0):
+    """Fused CUDA inference kernel for interleaved clamped SwiGLU-OAI."""
+    shape = tuple(int(size) for size in x.shape)
+    output_shape = shape[:-1] + (shape[-1] // 2,)
+    return _stop_grad_outputs(jt.code(
+        output_shape,
+        x.dtype,
+        [x],
+        cuda_src=_SWIGLU_OAI_SRC,
+        data={"alpha": float(alpha), "limit": float(limit)},
+        backend="cuda",
+    ))
 
 
 __all__ = []
