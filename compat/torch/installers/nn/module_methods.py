@@ -1204,6 +1204,11 @@ def _set_is_train(self, mode):
             swallowed("torch/installers/nn.py _set_is_train: m.is_train = mode", exc)
 
 
+def _children(self):
+    """Expose direct children as a fresh iterator without changing native traversal."""
+    yield from jt.Module.children(self)
+
+
 def _train(self, mode=True):
     """Torch's ``train(mode)``, recursing through each child's own ``train``."""
     # torch semantics: set this module's flag, then recurse into DIRECT
@@ -1247,7 +1252,7 @@ def _train(self, mode=True):
 
 
 _TRAIN_METHODS = {
-    "train": _train, "children": jt.Module.children, "dfs": jt.Module.dfs,
+    "train": _train, "children": _children, "dfs": jt.Module.dfs,
     "_set_training_mode": jt.Module._set_training_mode,
     "__getattribute__": object.__getattribute__,
 }
@@ -2489,6 +2494,7 @@ def _install_module_methods(nn, registry=None):
     M._load_from_state_dict = _load_from_state_dict
     M._parameters = property(_parameter_map_get, _parameter_map_set)
     M.parameters = _parameters
+    M.children = _children
     M.train = _train
     M.eval = _eval
     M._apply = _module_apply

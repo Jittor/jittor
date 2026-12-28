@@ -512,7 +512,8 @@ def _amp_cast(value, device_type, dtype):
         eligible = (current in ("float32", "float16", "bfloat16")
                     and _var_device_type(value) == device_type)
         return value.cast(name) if eligible and current != name else value
-    if isinstance(value, (str, bytes, np.ndarray)):
+    # Shapes carry dimensions, not tensor payloads. Preserve repeatable iteration.
+    if isinstance(value, (str, bytes, np.ndarray, jt.NanoVector)):
         return value
     if isinstance(value, _collections_abc.Mapping):
         return {_amp_cast(k, device_type, dtype): _amp_cast(v, device_type, dtype)

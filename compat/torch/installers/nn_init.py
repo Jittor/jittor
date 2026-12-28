@@ -403,6 +403,14 @@ def _sparse(tensor, sparsity, std=0.01, generator=None):
 
 class _GuardedInit(_types_init.ModuleType):
     _protected = set()
+
+    def __reduce__(self):
+        import importlib
+        # Only the installed singleton can be restored by its public name.
+        if self.__name__ == "torch.nn.init" and registry_for(jt).get(self.__name__) is self:
+            return importlib.import_module, (self.__name__,)
+        return super().__reduce__()
+
     def __setattr__(self, key, value):
         if key in self._protected:
             name = getattr(value, "__name__", "")
