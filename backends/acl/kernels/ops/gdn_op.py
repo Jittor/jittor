@@ -80,32 +80,32 @@ static GdnChunkHMixFn jt_gdn_chunk_h_mix_fn() {{
 }}
 static GdnConvV2Fn jt_gdn_conv_v2_fn() {{
     static auto fn = reinterpret_cast<GdnConvV2Fn>(
-        acl_compile_ascendc_kernel("acl_asc_gdn_v6f", jt_gdn_prefill_v2_src(), "acl_gdn_conv1d_prefill_v2_launch"));
+        acl_compile_ascendc_kernel("acl_asc_gdn_v7a", jt_gdn_prefill_v2_src(), "acl_gdn_conv1d_prefill_v2_launch"));
     return fn;
 }}
 static GdnPrepV2Fn jt_gdn_prep_v2_fn() {{
     static auto fn = reinterpret_cast<GdnPrepV2Fn>(
-        acl_compile_ascendc_kernel("acl_asc_gdn_v6f", jt_gdn_prefill_v2_src(), "acl_gdn_prefill_prep_v2_launch"));
+        acl_compile_ascendc_kernel("acl_asc_gdn_v7a", jt_gdn_prefill_v2_src(), "acl_gdn_prefill_prep_v2_launch"));
     return fn;
 }}
 static GdnSolveV3Fn jt_gdn_solve64_v3_fn() {{
     static auto fn = reinterpret_cast<GdnSolveV3Fn>(
-        acl_compile_ascendc_kernel("acl_asc_gdn_v6f", jt_gdn_prefill_v2_src(), "acl_gdn_solve_tril_64_v3_launch"));
+        acl_compile_ascendc_kernel("acl_asc_gdn_v7a", jt_gdn_prefill_v2_src(), "acl_gdn_solve_tril_64_v3_launch"));
     return fn;
 }}
 static GdnSolveV3Fn jt_gdn_solve16_split_fn() {{
     static auto fn = reinterpret_cast<GdnSolveV3Fn>(
-        acl_compile_ascendc_kernel("acl_asc_gdn_v6f", jt_gdn_prefill_v2_src(), "acl_gdn_solve_tril_16_split_launch"));
+        acl_compile_ascendc_kernel("acl_asc_gdn_v7a", jt_gdn_prefill_v2_src(), "acl_gdn_solve_tril_16_split_launch"));
     return fn;
 }}
 static GdnMulCastFn jt_gdn_mul_cast_fn() {{
     static auto fn = reinterpret_cast<GdnMulCastFn>(
-        acl_compile_ascendc_kernel("acl_asc_gdn_v6f", jt_gdn_prefill_v2_src(), "acl_gdn_mul_cast_bf16_launch"));
+        acl_compile_ascendc_kernel("acl_asc_gdn_v7a", jt_gdn_prefill_v2_src(), "acl_gdn_mul_cast_bf16_launch"));
     return fn;
 }}
 static GdnOutV2Fn jt_gdn_out_v2_fn() {{
     static auto fn = reinterpret_cast<GdnOutV2Fn>(
-        acl_compile_ascendc_kernel("acl_asc_gdn_v6f", jt_gdn_prefill_v2_src(), "acl_gdn_prefill_out_norm_v2_launch"));
+        acl_compile_ascendc_kernel("acl_asc_gdn_v7a", jt_gdn_prefill_v2_src(), "acl_gdn_prefill_out_norm_v2_launch"));
     return fn;
 }}
 
