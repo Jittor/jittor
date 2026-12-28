@@ -28,7 +28,7 @@ struct FastReduceExtOp : Op {
     Var* x;
     Var* out;
     int kind;
-    float param;
+    double param;
     bool keepdims;
 
     FastReduceExtOp(Var* x, int kind, float64 param=0.0, bool keepdims=false);

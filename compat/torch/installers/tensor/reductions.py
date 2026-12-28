@@ -272,6 +272,14 @@ def _try_fast_var_std_cuda(jt, x, dim, corr_val, kept, take_sqrt):
     else:
         return None
     if jt.flags.no_grad or x.is_stop_grad():
+        if x.ndim >= 1 and x.is_contiguous():
+            if norm_dim is None:
+                flat = x if x.ndim == 1 else x.reshape(-1)
+                out = _BACKEND_REDUCE_EXT(flat, 1 if take_sqrt else 0, float(corr_val), False)
+                if kept and x.ndim > 0:
+                    out = out.reshape((1,) * x.ndim)
+                return out
+            return _BACKEND_REDUCE_EXT(x, 1 if take_sqrt else 0, float(corr_val), bool(kept))
         out, _ = _cuda_var_std_f64_forward(jt, x, norm_dim, corr_val, kept, take_sqrt)
         return out
     fn_cls = _get_cuda_var_std_f64_fn_cls(jt)
