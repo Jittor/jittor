@@ -2546,9 +2546,15 @@ class _PolicyStep(StepCapture):
         return cap, result
 
 
-def capture_step(fn, *, record=True):
+def capture_step(fn, *, record=True, record_delay=2):
     """Replay `fn`'s step instead of rebuilding it. See the module docstring."""
-    return StepCapture(fn, record=record)
+    import operator as _operator
+    if isinstance(record_delay, bool):
+        raise TypeError(f"record_delay must be an integer, got bool ({record_delay!r})")
+    delay = _operator.index(record_delay)
+    if delay < 0:
+        raise ValueError(f"record_delay must be >= 0, got {record_delay}")
+    return StepCapture(fn, record=record, _record_delay=delay)
 
 
 def _lt_fp32_nn_linear(value, w_t, bias, rows, cin, cout, orig_weight=None, packed_transpose=False):

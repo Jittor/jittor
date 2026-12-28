@@ -9,6 +9,7 @@
 #include <list>
 #include <algorithm>
 #include <sstream>
+#include <cstdio>
 #include <limits>
 #include "core/var_holder.h"
 #include "core/step_readouts.h"
@@ -1162,6 +1163,287 @@ bool try_stage_cuda_step_inputs(const vector<VarHolder*>& targets,
     }
     if (device.index >= 0 && device.index < 64)
         backend_compute_stream_release(1ull << device.index);
+    return true;
+}
+
+bool try_stage_padded_step_inputs(const vector<VarHolder*>& targets,
+                                  const vector<VarHolder*>& sources,
+                                  const vector<VarHolder*>& tails,
+                                  const vector<int>& axes,
+                                  bool resolve_pending) {
+    if (!runtime_flag_no_grad()
+            || targets.size() != sources.size()
+            || targets.size() != tails.size()
+            || targets.size() != axes.size()
+            || state_capture_active() || graph_capture_active()
+            || !runtime_use_cuda() || !backend_graph_supported())
+        return false;
+    if (targets.empty()) return true;
+
+    const BackendId backend = accelerator_backend_id();
+    if (backend == BackendId::Cpu) return false;
+    const int dev_idx = current_device();
+    if (dev_idx < 0 || dev_idx >= 64) return false;
+
+    async_exec_wait();
+    ExecutorEntryScope entry;
+    const Device device{backend, dev_idx};
+    auto ready_on_device = [device](Var* value) {
+        if (!value || value->is_meta || !value->is_finished() || !value->is_contiguous()
+                || !value->size || !value->mem_ptr || !value->allocator
+                || value->flag(VarFlags::_execution_failed))
+            return false;
+        const Device owner = allocation_device(value->allocator);
+        return owner.backend == device.backend && owner.index == device.index;
+    };
+
+    struct PlanItem {
+        bool padded = false;
+        int axis = 0;
+        int64 rows = 1;
+        size_t row_dst = 0;
+        size_t row_src = 0;
+        size_t row_tail = 0;
+        Var* expected_src = nullptr;
+        Var* expected_tail = nullptr;
+        NanoVector expected_dst_shape;
+        NanoVector expected_src_shape;
+        NanoVector expected_tail_shape;
+        NanoString expected_dtype;
+    };
+    vector<PlanItem> plan(targets.size());
+    vector<Var*> destinations, pending;
+    destinations.reserve(targets.size());
+
+    for (size_t i = 0; i < targets.size(); ++i) {
+        if (!targets[i] || !sources[i] || !targets[i]->var || !sources[i]->var)
+            return false;
+        Var* target = targets[i]->var;
+        Var* source = sources[i]->var;
+        const int axis = axes[i];
+        if (target->is_meta || source->is_meta
+                || targets[i]->is_view() || targets[i]->views || target->share_next
+                || target->flag(VarFlags::_kept)
+                || !ready_on_device(target)
+                || target->dtype() != source->dtype())
+            return false;
+
+        if (target->shape == source->shape) {
+            if (axis != 0 && axis != 1)
+                return false;
+            plan[i].padded = false;
+            plan[i].axis = axis;
+            plan[i].expected_src = source;
+            plan[i].expected_dst_shape = target->shape;
+            plan[i].expected_src_shape = source->shape;
+            plan[i].expected_dtype = target->dtype();
+        } else {
+            if ((axis != 0 && axis != 1) || !tails[i] || !tails[i]->var
+                    || tails[i]->var->is_meta)
+                return false;
+            Var* tail = tails[i]->var;
+            if (!ready_on_device(tail) || tail->dtype() != target->dtype())
+                return false;
+            const auto& tsh = target->shape;
+            const auto& ssh = source->shape;
+            const auto& lsh = tail->shape;
+            if (ssh.size() != tsh.size() || lsh.size() != tsh.size())
+                return false;
+            const size_t elem = static_cast<size_t>(target->dsize());
+            if (elem == 0)
+                return false;
+            if (axis == 0) {
+                if (tsh.size() < 1 || ssh[0] <= 0 || lsh[0] <= 0
+                        || ssh[0] > tsh[0] || lsh[0] != tsh[0] - ssh[0])
+                    return false;
+                size_t inner = elem;
+                for (size_t d = 1; d < tsh.size(); ++d) {
+                    if (ssh[d] != tsh[d] || lsh[d] != tsh[d] || tsh[d] <= 0)
+                        return false;
+                    const size_t dim = static_cast<size_t>(tsh[d]);
+                    if (dim > std::numeric_limits<size_t>::max() / inner)
+                        return false;
+                    inner *= dim;
+                }
+                const size_t s0 = static_cast<size_t>(ssh[0]);
+                const size_t l0 = static_cast<size_t>(lsh[0]);
+                if (s0 > std::numeric_limits<size_t>::max() / inner
+                        || l0 > std::numeric_limits<size_t>::max() / inner)
+                    return false;
+                const size_t sb = s0 * inner;
+                const size_t lb = l0 * inner;
+                if (sb > static_cast<size_t>(target->size)
+                        || lb != static_cast<size_t>(target->size) - sb
+                        || lb != static_cast<size_t>(tail->size))
+                    return false;
+                plan[i] = {true, 0, 1, static_cast<size_t>(target->size), sb, lb,
+                           source, tail, target->shape, source->shape, tail->shape, target->dtype()};
+            } else {
+                // axis == 1: 2D tensors such as [3, B] M-RoPE positions
+                if (tsh.size() != 2 || tsh[0] <= 0 || tsh[0] > 16
+                        || ssh[0] != tsh[0] || lsh[0] != tsh[0]
+                        || ssh[1] <= 0 || lsh[1] <= 0
+                        || ssh[1] > tsh[1] || lsh[1] != tsh[1] - ssh[1])
+                    return false;
+                const size_t t1 = static_cast<size_t>(tsh[1]);
+                const size_t s1 = static_cast<size_t>(ssh[1]);
+                const size_t l1 = static_cast<size_t>(lsh[1]);
+                if (t1 > std::numeric_limits<size_t>::max() / elem)
+                    return false;
+                const size_t rdst = t1 * elem;
+                const size_t rsrc = s1 * elem;
+                const size_t rtail = l1 * elem;
+                const size_t rcnt = static_cast<size_t>(tsh[0]);
+                if (rsrc + rtail != rdst
+                        || rdst > std::numeric_limits<size_t>::max() / rcnt
+                        || rcnt * rdst != static_cast<size_t>(target->size)
+                        || rcnt * rtail != static_cast<size_t>(tail->size))
+                    return false;
+                plan[i] = {true, 1, tsh[0], rdst, rsrc, rtail,
+                           source, tail, target->shape, source->shape, tail->shape, target->dtype()};
+            }
+        }
+
+        destinations.push_back(target);
+        if (ready_on_device(source)) continue;
+        if (!resolve_pending || source->is_finished() || source->flag(VarFlags::_kept)
+                || source->flag(VarFlags::_execution_failed) || !source->is_contiguous()
+                || source->device_id != device.index
+                || (source->placement.explicit_backend
+                    && source->placement.device.backend != device.backend))
+            return false;
+        pending.push_back(source);
+    }
+
+    if (!pending.empty()) {
+        if (any_may_have_saved_storage_readers(destinations)
+                && !saved_storage_readers(destinations).empty())
+            return false;
+        for (Var* source : pending) {
+            auto owner = source->peek_storage_version();
+            if (owner)
+                for (Var* target : destinations)
+                    if (target->peek_storage_version() == owner) return false;
+        }
+        struct KeepGraphScope {
+            int previous = keep_graph;
+            KeepGraphScope() { keep_graph = 0; }
+            ~KeepGraphScope() { keep_graph = previous; }
+        } scope;
+        materialize_step_values(pending, false);
+    }
+
+    // Re-validate ALL destinations, ALL sources (including previously ready
+    // ones that CPU fallback or save_mem swap could have migrated), and all
+    // active tails before issuing any device copy.
+    for (size_t i = 0; i < targets.size(); ++i) {
+        Var* dst = targets[i]->var;
+        Var* src = sources[i]->var;
+        if (dst != destinations[i] || src != plan[i].expected_src
+                || targets[i]->is_view() || targets[i]->views
+                || dst->share_next || dst->flag(VarFlags::_kept)
+                || !ready_on_device(dst) || !ready_on_device(src)
+                || dst->dtype() != plan[i].expected_dtype
+                || src->dtype() != plan[i].expected_dtype
+                || dst->shape != plan[i].expected_dst_shape
+                || src->shape != plan[i].expected_src_shape)
+            return false;
+        if (plan[i].padded) {
+            if (!tails[i] || tails[i]->var != plan[i].expected_tail)
+                return false;
+            Var* tail = tails[i]->var;
+            if (!ready_on_device(tail)
+                    || tail->dtype() != plan[i].expected_dtype
+                    || tail->shape != plan[i].expected_tail_shape
+                    || static_cast<size_t>(plan[i].rows) * plan[i].row_dst != static_cast<size_t>(dst->size)
+                    || static_cast<size_t>(plan[i].rows) * plan[i].row_src != static_cast<size_t>(src->size)
+                    || static_cast<size_t>(plan[i].rows) * plan[i].row_tail != static_cast<size_t>(tail->size))
+                return false;
+        } else {
+            if (src->size != dst->size)
+                return false;
+        }
+    }
+
+    auto overlaps = [](const Var* a, const Var* b) {
+        auto x = reinterpret_cast<uintptr_t>(a->mem_ptr);
+        auto y = reinterpret_cast<uintptr_t>(b->mem_ptr);
+        return x <= y ? y - x < a->size : x - y < b->size;
+    };
+    for (size_t i = 0; i < targets.size(); ++i) {
+        for (size_t j = 0; j < targets.size(); ++j) {
+            if (overlaps(destinations[i], sources[j]->var)
+                    || (plan[j].padded && overlaps(destinations[i], tails[j]->var))
+                    || (i < j && overlaps(destinations[i], destinations[j])))
+                return false;
+        }
+    }
+    if (any_may_have_saved_storage_readers(destinations)
+            && !saved_storage_readers(destinations).empty())
+        return false;
+
+    vector<VarPtr> held_targets, held_sources, held_tails;
+    held_targets.reserve(targets.size());
+    held_sources.reserve(sources.size());
+    held_tails.resize(targets.size());
+    for (size_t i = 0; i < targets.size(); ++i) {
+        targets[i]->check_inplace_autograd();
+        held_targets.emplace_back(destinations[i]);
+        held_sources.emplace_back(sources[i]->var);
+        if (plan[i].padded)
+            held_tails[i] = VarPtr(tails[i]->var);
+    }
+
+    struct ComputeHandoffGuard {
+        uint64_t mask;
+        bool active = true;
+        explicit ComputeHandoffGuard(int idx) : mask(1ull << idx) {
+            backend_compute_stream_acquire();
+        }
+        void complete() {
+            if (!active) return;
+            active = false;
+            backend_compute_stream_release(mask);
+        }
+        ~ComputeHandoffGuard() noexcept {
+            if (!active) return;
+            active = false;
+            try {
+                backend_compute_stream_release(mask);
+            } catch (const std::exception& error) {
+                std::fprintf(stderr, "Staging compute stream handoff failed during unwind: %s\n",
+                             error.what());
+            } catch (...) {
+                std::fprintf(stderr, "Staging compute stream handoff failed during unwind: unknown error\n");
+            }
+        }
+        ComputeHandoffGuard(const ComputeHandoffGuard&) = delete;
+        ComputeHandoffGuard& operator=(const ComputeHandoffGuard&) = delete;
+    } handoff(device.index);
+
+    for (size_t i = 0; i < targets.size(); ++i) {
+        targets[i]->record_inplace_write();
+        auto* dst_p = static_cast<char*>(held_targets[i]->mem_ptr);
+        auto* src_p = static_cast<char*>(held_sources[i]->mem_ptr);
+        if (!plan[i].padded) {
+            backend_copy(dst_p, device, src_p, device, held_targets[i]->size, true);
+        } else {
+            auto* tail_p = static_cast<char*>(held_tails[i]->mem_ptr);
+            if (plan[i].axis == 0) {
+                backend_copy(dst_p, device, src_p, device, plan[i].row_src, true);
+                backend_copy(dst_p + plan[i].row_src, device, tail_p, device, plan[i].row_tail, true);
+            } else {
+                for (int64 r = 0; r < plan[i].rows; ++r) {
+                    const size_t doff = static_cast<size_t>(r) * plan[i].row_dst;
+                    const size_t soff = static_cast<size_t>(r) * plan[i].row_src;
+                    const size_t toff = static_cast<size_t>(r) * plan[i].row_tail;
+                    backend_copy(dst_p + doff, device, src_p + soff, device, plan[i].row_src, true);
+                    backend_copy(dst_p + doff + plan[i].row_src, device, tail_p + toff, device, plan[i].row_tail, true);
+                }
+            }
+        }
+    }
+    handoff.complete();
     return true;
 }
 

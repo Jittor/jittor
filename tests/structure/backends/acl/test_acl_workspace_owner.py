@@ -44,6 +44,7 @@ namespace jittor {
 aclrtStream acl_current_stream();
 int acl_runtime_current_device();
 int acl_live_graphs();
+bool acl_graph_capture_active();
 bool acl_backend_is_alive();
 }
 ''',
@@ -163,7 +164,9 @@ aclrtStream acl_current_stream() {
 }
 int acl_runtime_current_device() { return current; }
 int live_graphs = 0;
+bool graph_capturing = false;
 int acl_live_graphs() { return live_graphs; }
+bool acl_graph_capture_active() { return graph_capturing; }
 bool acl_backend_is_alive() { return true; }
 std::atomic<int> async_exec_inflight{0};
 bool on_async_worker() { return false; }
@@ -233,19 +236,47 @@ int main() {
     expect_error([] { releaseWorkSpace(); }, "gc failure");
     assert(acl_workspace_address() == nullptr && first.blocks.empty());
     first.fail_gc = false;
-    // A recorded graph reads the workspace it saw: growing while one lives
-    // keeps the old block and waits on nothing; after the last graph, the
-    // kept block is synchronized and freed.
-    auto* kept = mallocWorkSpace(40);
+    // Eager workspaces vs capture workspaces:
+    // 1. Growing an eager workspace while a live graph exists frees the old eager
+    //    block immediately without accumulating retired HBM.
+    // 2. Growing a capture workspace while capturing with a live graph retires the
+    //    old capture block without waiting; releasing the last graph frees both
+    //    retired and capture blocks safely without throwing on sync/free/gc failure.
+    auto* eager_small = mallocWorkSpace(40);
+    graph_capturing = true;
+    auto* cap_kept = mallocWorkSpace(48);
+    assert(cap_kept != eager_small && acl_workspace_address() == cap_kept);
+    graph_capturing = false;
+    assert(acl_workspace_address() == eager_small);
     live_graphs = 1;
     events.clear();
-    auto* grown = mallocWorkSpace(400);
-    assert(grown != kept && first.blocks.count(kept) && acl_workspace_address() == grown);
+    // Eager grow while live_graphs == 1: frees eager_small immediately, zero retired.
+    auto* eager_big = mallocWorkSpace(400);
+    assert(eager_big != eager_small && !first.blocks.count(eager_small));
+    assert(first.blocks.count(eager_big) && first.blocks.count(cap_kept));
+    assert((events == std::vector<std::string>{"sync0", "free0"}));
+    assert(acl_workspace_stats().retired_count == 0);
+    // Capture grow while capturing && live_graphs == 1: retires cap_kept, waits on nothing.
+    graph_capturing = true;
+    events.clear();
+    auto* cap_grown = mallocWorkSpace(512);
+    assert(cap_grown != cap_kept && first.blocks.count(cap_kept) && acl_workspace_address() == cap_grown);
     assert(events.empty());
+    assert(acl_workspace_stats().retired_count == 1);
+    graph_capturing = false;
+    // Last graph released: sync failure must not propagate and failed retired block stays retryable.
     live_graphs = 0;
+    sync_failure = 0;
     acl_workspace_release_retired();
-    assert(!first.blocks.count(kept) && first.blocks.count(grown));
-    assert((events == std::vector<std::string>{"sync0", "free0", "gc0"}));
+    assert(first.blocks.count(cap_kept) && first.blocks.count(cap_grown));
+    assert(acl_workspace_stats().retired_count == 1);
+    sync_failure = -1;
+    events.clear();
+    acl_workspace_release_retired();
+    assert(!first.blocks.count(cap_kept) && !first.blocks.count(cap_grown));
+    assert(first.blocks.count(eager_big));
+    assert(acl_workspace_stats().retired_count == 0 && acl_workspace_stats().capture_bytes == 0);
+    assert((events == std::vector<std::string>{"sync0", "free0", "gc0", "sync0", "free0", "gc0"}));
     releaseWorkSpace();
     expect_error([] { mallocWorkSpace(std::numeric_limits<uint64_t>::max()); }, "overflow");
     mallocWorkSpace(80);
@@ -258,14 +289,26 @@ int main() {
     release_all_acl_workspaces();
     assert(current == 1 && first.blocks.empty() && second.blocks.empty());
     release_all_acl_workspaces();
-    // Verify GC hook registration, live_graphs guard, and RAII device restore on sync failure.
+    // Verify GC hook reclaims eager workspaces while preserving capture workspaces during live_graphs > 0.
     assert(registered_gc_hook != nullptr);
     current = 0;
     mallocWorkSpace(80);
-    assert(first.blocks.size() == 1);
+    graph_capturing = true;
+    auto* cap_live = mallocWorkSpace(96);
+    graph_capturing = false;
+    assert(first.blocks.size() == 2);
     live_graphs = 1;
     registered_gc_hook();
-    assert(first.blocks.size() == 1);
+    // Eager block reclaimed even with live_graphs == 1; capture block stays pinned!
+    assert(first.blocks.size() == 1 && first.blocks.count(cap_live));
+    assert(acl_workspace_stats().eager_bytes == 0 && acl_workspace_stats().capture_bytes > 0);
+    // GC hook skipped while actively capturing a graph.
+    mallocWorkSpace(80);
+    assert(first.blocks.size() == 2);
+    graph_capturing = true;
+    registered_gc_hook();
+    assert(first.blocks.size() == 2);
+    graph_capturing = false;
     live_graphs = 0;
     current = 1;
     sync_failure = 0;
