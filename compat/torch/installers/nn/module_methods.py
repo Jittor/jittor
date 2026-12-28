@@ -507,14 +507,8 @@ def _call(self, *args, **kwargs):
 def _named_parameters(self, prefix="", recurse=True, remove_duplicate=True):
     """Torch's ``named_parameters``: an iterator, with prefix/dedup."""
     reg = get_tensor_state(jt).leaf_params
-    seen = set()
-    for name, v in self._iter_named_vars(
-            "parameters", recurse, remove_duplicate=False):
+    for name, v in self._iter_named_vars("parameters", recurse, remove_duplicate):
         vid = id(v)
-        if remove_duplicate:
-            if vid in seen:
-                continue
-            seen.add(vid)
         # register trainable params as autograd leaves so the no-optimizer
         # loss.backward() path can populate their .grad (see parameters()).
         try:
@@ -527,17 +521,24 @@ def _named_parameters(self, prefix="", recurse=True, remove_duplicate=True):
 
 def _named_buffers(self, prefix="", recurse=True, remove_duplicate=True):
     """Torch's ``named_buffers``, which defaults ``recurse=True``."""
-    seen = set()
-    native_named_vars = getattr(self, "_named_vars", None)
-    if callable(native_named_vars):
-        items = native_named_vars("buffers", recurse=recurse, remove_duplicate=False)
+    # Use the same lazy traversal as parameters. Keep explicit custom
+    # enumeration hooks in charge of modules that supply them.
+    base = prefix + "." if prefix else ""
+    if type(self)._named_vars is jt.Module._named_vars and "_named_vars" not in vars(self):
+        for name, v in self._iter_named_vars("buffers", recurse, remove_duplicate):
+            yield base + name, v
+        return
+    custom = getattr(self, "_named_vars", None)
+    if callable(custom):
+        items = custom("buffers", recurse=recurse, remove_duplicate=False)
     else:
         items = _ORIG_MODULE_NAMED_BUFFERS(self, recurse=recurse)
+    seen = set()
     for name, v in items:
         if remove_duplicate and id(v) in seen:
             continue
         seen.add(id(v))
-        yield (prefix + ("." if prefix else "") + name, v)
+        yield base + name, v
 
 
 def _named_modules(self, memo=None, prefix="", remove_duplicate=True):
@@ -1064,8 +1065,8 @@ class _ParamList:
     def __iter__(self):
         if self._cursor > 0:
             return self._iter_from_cursor()
-        if self._owner is not None and self._try_fast_materialize():
-            return iter(self._items)
+        # Iteration alone does not request a snapshot. len(), indexing and
+        # list()'s length hint still use the bulk collector through _all().
         if self._source is None and self._owner is None:
             return iter(self._items)
         return self._iter_lazy()
@@ -1078,6 +1079,9 @@ class _ParamList:
                 return
 
     def _iter_lazy(self):
+        if self._source is None and self._owner is None:
+            yield from self._items
+            return
         index = 0
         items = self._items
         while True:

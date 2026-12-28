@@ -86,73 +86,62 @@ _SEQ_DFS = None
 
 
 def _walk(module, recurse=True, memo=None):
-    """``(prefix, module)`` in ``dfs`` pre-order, produced as it goes.
-
-    ``dfs`` fills a list through callbacks, so ``next(model.named_parameters())``
-    -- how Hugging Face and diffusers read ``model.dtype`` and ``model.device``,
-    several times per forward -- paid for every Var of every module in the
-    tree: 1.1 ms on the DDPM UNet, against 2 us in torch, whose views are
-    generators. The root's own key never appears in a prefix.
-    """
-    todo = [("", module, recurse)]
-    ancestors = set()
-    while todo:
-        prefix, current, descend = todo.pop()
-        if descend is None:
-            ancestors.remove(id(current))
-            continue
-        cid = id(current)
-        if cid in ancestors:
-            continue
-        if memo is not None:
-            if current in memo:
-                continue
-            memo.add(current)
-        children = _WALK_CHILDREN.get(type(current).dfs)
-        if children is None:
-            yield from _walk_by_dfs(current, prefix, descend)
-            continue
-        yield prefix, current
-        if descend:
-            child_pairs = children(current)
-            if type(child_pairs) is list and not child_pairs:
-                del child_pairs
-                continue
-            dot = prefix + "." if prefix else ""
-            ancestors.add(cid)
-            todo.append(("", current, None))
-            for key, child in reversed(child_pairs):
-                todo.append((dot + str(key), child, True))
-            del child_pairs
+    """Yield named modules in DFS order, starting with an empty root name."""
+    return _walk_impl(module, recurse, memo, named=True)
 
 
 def _walk_modules(module, recurse=True):
-    """Yield every reachable module in ``dfs`` pre-order without building prefix strings."""
-    todo = [(module, recurse)]
+    """Walk the same slots without constructing parameter name prefixes."""
+    return _walk_impl(module, recurse, None, named=False)
+
+
+def _walk_impl(module, recurse, memo, named):
+    # Snapshot keys only. A paused consumer can replace a sibling and
+    # release its parameters before requesting the next one.
+    if memo is not None:
+        if module in memo:
+            return
+        memo.add(module)
+    stack = []
     ancestors = set()
-    walk_children = _WALK_CHILDREN
-    while todo:
-        current, descend = todo.pop()
-        if descend is None:
-            ancestors.remove(id(current))
-            continue
-        cid = id(current)
-        if cid in ancestors:
-            continue
-        children = walk_children.get(type(current).dfs)
+    prefix = ""
+    current = module
+    while current is not None:
+        dfs = type(current).dfs
+        children = _WALK_CHILDREN.get(dfs)
         if children is None:
-            for _, mod in _walk_by_dfs(current, "", descend):
-                yield mod
-            continue
-        yield current
-        if descend:
-            child_pairs = children(current)
-            if type(child_pairs) is list and not child_pairs:
-                continue
-            ancestors.add(cid)
-            todo.append((current, None))
-            for _, child in reversed(child_pairs):
-                todo.append((child, True))
+            for name, child in _walk_by_dfs(current, prefix, recurse):
+                yield (name, child) if named else child
+        else:
+            yield (prefix, current) if named else current
+            if recurse:
+                seq = dfs is _SEQ_DFS
+                slots = tuple(current.layers) if seq else children(current)
+                if slots:
+                    if not seq:
+                        slots = [key for key, _ in slots]
+                    ancestors.add(id(current))
+                    stack.append((current, seq, iter(slots), prefix + "." if prefix else ""))
+
+        current = None
+        while current is None and stack:
+            parent, seq, keys, base = stack[-1]
+            for key in keys:
+                # Deletion can replace a Sequential's entire layers mapping.
+                child = (parent.layers if seq else parent.__dict__).get(key)
+                if not isinstance(child, Module) or id(child) in ancestors:
+                    continue
+                if memo is not None:
+                    if child in memo:
+                        continue
+                    memo.add(child)
+                if named:
+                    prefix = base + str(key)
+                current = child
+                break
+            else:
+                ancestors.remove(id(parent))
+                stack.pop()
 
 
 def _walk_by_dfs(module, prefix, recurse):
