@@ -97,12 +97,14 @@ def _scaled_add_sub(left, right, alpha, common, subtract):
     return result.cast(common) if work != common else result
 
 
-def _round_half_gradient(grad):
-    return grad.float16().float32()
+def _reduced_scalar_product(x, scale, dtype):
+    """Multiply with a typed FP32 scale, retaining reduced-dtype gradients."""
+    if jt.flags.no_grad or scale.is_stop_grad():
+        return (x.float32() * scale).cast(dtype)
 
+    def round_gradient(grad):
+        return grad.cast(dtype).float32()
 
-def _half_scalar_product(x, scale):
-    """Keep the FP32 multiply differentiable, including its mixed derivatives."""
     # Round each product before the broadcast reduction and its sum after
     # reduction. Both hooks belong to this use only, never to the caller's
     # scalar, which may also feed unrelated FP32 expressions.
@@ -110,9 +112,9 @@ def _half_scalar_product(x, scale):
     # A broadcast can be cloned for a higher derivative. Give its
     # consumer a private view so the hook stays on the differentiated path.
     expanded = jt.ops.reshape(local.broadcast(x), x.shape)
-    local._set_grad_hook(_round_half_gradient)
-    expanded._set_grad_hook(_round_half_gradient)
-    return (x.float32() * expanded).float16()
+    local._set_grad_hook(round_gradient)
+    expanded._set_grad_hook(round_gradient)
+    return (x.float32() * expanded).cast(dtype)
 
 
 _EAGER_SHIFT = getattr(jt.core, "_cuda_eager_bitwise", None)
